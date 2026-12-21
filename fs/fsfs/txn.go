@@ -18,6 +18,17 @@ import (
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
+const (
+	legacyTxnFormatCutoff = 3
+	maxLegacyTxnSuffix    = 99999
+	txnSequenceBase       = 36
+	txnDirMode            = 0o777
+	txnFileMode           = 0o666
+	txnHashFileMode       = 0o444
+	txnTempFileMode       = 0o600
+)
+
+// Transaction represents an open, mutable FSFS commit transaction.
 type Transaction struct {
 	filesystem *FS
 	name       string
@@ -41,9 +52,10 @@ type Transaction struct {
 	syncCurrentDir func(string) error // test override for the sync after renaming current
 }
 
+// BeginTxn creates a new FSFS transaction rooted at base revision.
 func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("begin txn: %w", err)
 	}
 	if filesystem.config.EnableRepSharing {
 		if _, err := resolveRepCacheDriver(filesystem.repCacheDriver); err != nil {
@@ -57,30 +69,35 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 	if base < 0 || base > youngest {
 		return nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, base)
 	}
-	if filesystem.format.Number < 3 {
+	if filesystem.format.Number < legacyTxnFormatCutoff {
 		t := &Transaction{filesystem: filesystem, base: base}
-		if err := t.create(ctx); err != nil {
-			return nil, err
+		if createErr := t.create(ctx); createErr != nil {
+			return nil, createErr
 		}
 		return t, nil
 	}
+	return filesystem.beginSequencedTxn(ctx, base)
+}
+
+func (filesystem *FS) beginSequencedTxn(ctx context.Context, base svn.Revnum) (*Transaction, error) {
 	var transaction *Transaction
-	err = filesystem.withDBLock(ctx, "txn-current-lock", func() error {
+	err := filesystem.withDBLock(ctx, "txn-current-lock", func() error {
 		currentPath := filepath.Join(filesystem.path, "db", "txn-current")
-		data, readErr := os.ReadFile(currentPath)
+		data, readErr := os.ReadFile(currentPath) //nolint:gosec // repository-internal db/txn-current path
 		if readErr != nil {
-			return readErr
+			return fmt.Errorf("read txn-current: %w", readErr)
 		}
-		sequence, parseErr := strconv.ParseInt(string(trimSpace(data)), 36, 64)
+		sequence, parseErr := strconv.ParseInt(string(bytes.Trim(data, " \n\r\t")), txnSequenceBase, 64)
 		if parseErr != nil || sequence < 0 {
 			return fmt.Errorf("%w: invalid transaction sequence", svn.ErrFSCorrupt)
 		}
-		name := strconv.FormatInt(int64(base), 10) + "-" + strconv.FormatInt(sequence, 36)
+		name := strconv.FormatInt(int64(base), 10) + "-" + strconv.FormatInt(sequence, txnSequenceBase)
 		transaction = &Transaction{filesystem: filesystem, name: name, base: base, batchReps: true}
 		if createErr := transaction.create(ctx); createErr != nil {
 			return createErr
 		}
-		if writeErr := writeFileAtomic(currentPath, []byte(strconv.FormatInt(sequence+1, 36)+"\n"), 0o666); writeErr != nil {
+		nextSeq := []byte(strconv.FormatInt(sequence+1, txnSequenceBase) + "\n")
+		if writeErr := writeFileAtomic(currentPath, nextSeq, txnFileMode); writeErr != nil {
 			_ = transaction.remove()
 			return writeErr
 		}
@@ -89,16 +106,20 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 	return transaction, err
 }
 
+// Name returns the unique FSFS transaction identifier.
 func (transaction *Transaction) Name() string { return transaction.name }
+
+// BaseRevision returns the revision this transaction is based on.
 func (transaction *Transaction) BaseRevision() svn.Revnum {
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
 	return transaction.base
 }
 
+// Root returns the mutable root handle for this transaction.
 func (transaction *Transaction) Root(ctx context.Context) (fsapi.TxnRoot, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("txn root: %w", err)
 	}
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
@@ -108,18 +129,24 @@ func (transaction *Transaction) Root(ctx context.Context) (fsapi.TxnRoot, error)
 	return transaction.root, nil
 }
 
+// Properties reads the current transaction properties from disk.
 func (transaction *Transaction) Properties(ctx context.Context) (svn.Props, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("txn properties: %w", err)
 	}
 	file, err := os.Open(transaction.path("props"))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open txn props: %w", err)
 	}
-	defer file.Close()
-	return hashfile.Read(file)
+	defer func() { _ = file.Close() }()
+	props, err := hashfile.Read(file)
+	if err != nil {
+		return nil, fmt.Errorf("read txn props: %w", err)
+	}
+	return props, nil
 }
 
+// ChangeProperty sets or deletes (when value is nil) a transaction property.
 func (transaction *Transaction) ChangeProperty(ctx context.Context, name string, value []byte) error {
 	// libsvn_fs/fs-loader.c:941-946,976-1001. Only FS flags may preserve a client date.
 	switch name {
@@ -143,12 +170,38 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 	})
 }
 
+// Abort discards the transaction and removes its on-disk state.
 func (transaction *Transaction) Abort(ctx context.Context) error {
-	defer transaction.filesystem.Close()
+	defer func() { _ = transaction.filesystem.Close() }()
 	if err := transaction.withLock(context.WithoutCancel(ctx), transaction.removeData); err != nil {
 		return err
 	}
 	return transaction.finishRemoval()
+}
+
+func (transaction *Transaction) createDirectory(ctx context.Context) error {
+	if transaction.filesystem.format.Number >= legacyTxnFormatCutoff {
+		if err := os.Mkdir(transaction.directory(), txnDirMode); err != nil {
+			return fmt.Errorf("create txn directory: %w", err)
+		}
+		return nil
+	}
+	// transaction.c:1093: mkdir reserves a decimal suffix, not a base-36 sequence.
+	for i := 1; i <= maxLegacyTxnSuffix; i++ {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("create legacy txn directory: %w", err)
+		}
+		transaction.name = fmt.Sprintf("%d-%d", transaction.base, i)
+		err := os.Mkdir(transaction.directory(), txnDirMode)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("create legacy txn directory: %w", err)
+		}
+		return nil
+	}
+	return svn.ErrIOUniqueNamesExhausted
 }
 
 func (transaction *Transaction) create(ctx context.Context) error {
@@ -159,61 +212,47 @@ func (transaction *Transaction) create(ctx context.Context) error {
 	node := newTxnNode(revisionRoot, "/", revisionRoot.root)
 	transaction.root = &TxnRoot{transaction: transaction, node: node}
 	transaction.changes = make(map[string]fsapi.PathChange)
-	if transaction.filesystem.format.Number < 3 {
-		// transaction.c:1093: mkdir reserves a decimal suffix, not a base-36 sequence.
-		for i := 1; ; i++ {
-			if i > 99999 {
-				return svn.ErrIOUniqueNamesExhausted
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			transaction.name = fmt.Sprintf("%d-%d", transaction.base, i)
-			err := os.Mkdir(transaction.directory(), 0o777)
-			if errors.Is(err, os.ErrExist) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			break
-		}
-	} else if err := os.Mkdir(transaction.directory(), 0o777); err != nil {
-		return err
+	if dirErr := transaction.createDirectory(ctx); dirErr != nil {
+		return dirErr
 	}
 	properties := svn.Props{"svn:date": []byte(svn.FormatDate(time.Now().UTC()))}
-	if err := writeTxnHash(transaction.path("props"), properties); err != nil {
+	if propErr := writeTxnHash(transaction.path("props"), properties); propErr != nil {
 		_ = transaction.remove()
-		return err
+		return propErr
 	}
+	if initErr := transaction.writeInitialFiles(node); initErr != nil {
+		_ = transaction.remove()
+		return initErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return errors.Join(ctxErr, transaction.remove())
+	}
+	return nil
+}
+
+func (transaction *Transaction) writeInitialFiles(node *txnNode) error {
 	for name, data := range map[string][]byte{
 		"node.0.0": transaction.nodeRecord(node, node.baseNode.Text, node.baseNode.Properties),
 		"changes":  nil,
 		"next-ids": []byte("0 0\n\x00"),
 	} {
-		if err := os.WriteFile(transaction.path(name), data, 0o666); err != nil {
-			_ = transaction.remove()
-			return err
+		if err := os.WriteFile(transaction.path(name), data, txnFileMode); err != nil {
+			return fmt.Errorf("write txn %s: %w", name, err)
 		}
 	}
-	if transaction.filesystem.format.Number < 3 {
-		transaction.legacyChanges, err = os.Stat(transaction.path("changes"))
+	if transaction.filesystem.format.Number < legacyTxnFormatCutoff {
+		info, err := os.Stat(transaction.path("changes"))
 		if err != nil {
-			_ = transaction.remove()
-			return err
+			return fmt.Errorf("stat legacy txn changes: %w", err)
 		}
+		transaction.legacyChanges = info
 	}
 	protorev := transaction.protorevPath()
-	if err := os.WriteFile(protorev, nil, 0o666); err != nil {
-		_ = transaction.remove()
-		return err
+	if err := os.WriteFile(protorev, nil, txnFileMode); err != nil {
+		return fmt.Errorf("create protorev: %w", err)
 	}
-	if err := os.WriteFile(protorev+"-lock", nil, 0o666); err != nil {
-		_ = transaction.remove()
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return errors.Join(err, transaction.remove())
+	if err := os.WriteFile(protorev+"-lock", nil, txnFileMode); err != nil {
+		return fmt.Errorf("create protorev lock: %w", err)
 	}
 	return nil
 }
@@ -233,7 +272,7 @@ func (transaction *Transaction) withLock(ctx context.Context, action func() erro
 }
 
 func (transaction *Transaction) remove() error {
-	if transaction.filesystem.format.Number >= 3 {
+	if transaction.filesystem.format.Number >= legacyTxnFormatCutoff {
 		if err := transaction.removeData(); err != nil {
 			return err
 		}
@@ -242,8 +281,11 @@ func (transaction *Transaction) remove() error {
 }
 
 func (transaction *Transaction) finishRemoval() error {
-	if transaction.filesystem.format.Number < 3 {
-		return os.RemoveAll(transaction.directory())
+	if transaction.filesystem.format.Number < legacyTxnFormatCutoff {
+		if err := os.RemoveAll(transaction.directory()); err != nil {
+			return fmt.Errorf("remove legacy txn directory: %w", err)
+		}
+		return nil
 	}
 	return removeIfExists(transaction.protorevPath() + "-lock")
 }
@@ -251,17 +293,20 @@ func (transaction *Transaction) finishRemoval() error {
 func (transaction *Transaction) removeData() error {
 	// A failed edit may abandon a window handler without calling Close.
 	for base := range transaction.deltaBases {
-		base.Close()
+		_ = base.Close()
 	}
 	transaction.deltaBases = nil
-	if transaction.filesystem.format.Number < 3 {
+	if transaction.filesystem.format.Number < legacyTxnFormatCutoff {
 		// Invalidate under lock; Windows needs rev-lock closed before removing the directory.
-		return os.Remove(transaction.path("changes"))
+		if err := os.Remove(transaction.path("changes")); err != nil {
+			return fmt.Errorf("remove legacy txn changes: %w", err)
+		}
+		return nil
 	}
 	var result error
 	for _, name := range []string{transaction.directory(), transaction.protorevPath()} {
 		if err := os.RemoveAll(name); err != nil && !errors.Is(err, os.ErrNotExist) && result == nil {
-			result = err
+			result = fmt.Errorf("remove txn artifact %s: %w", name, err)
 		}
 	}
 	return result
@@ -272,7 +317,10 @@ func removeIfExists(name string) error {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("remove %s: %w", name, err)
+	}
+	return nil
 }
 
 func (transaction *Transaction) directory() string {
@@ -288,7 +336,7 @@ func (transaction *Transaction) protorevPath() string {
 }
 
 func (transaction *Transaction) protoRelative() string {
-	if transaction.filesystem.format.Number < 3 {
+	if transaction.filesystem.format.Number < legacyTxnFormatCutoff {
 		return filepath.Join("transactions", transaction.name+".txn", "rev")
 	}
 	return filepath.Join("txn-protorevs", transaction.name+".rev")
@@ -297,9 +345,9 @@ func (transaction *Transaction) protoRelative() string {
 func writeHashAtomic(name string, properties svn.Props) error {
 	var data bytes.Buffer
 	if err := hashfile.Write(&data, properties); err != nil {
-		return err
+		return fmt.Errorf("encode hashfile %s: %w", name, err)
 	}
-	return writeFileAtomic(name, data.Bytes(), 0o444)
+	return writeFileAtomic(name, data.Bytes(), txnHashFileMode)
 }
 
 func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
@@ -317,17 +365,17 @@ func replaceFileAtomic(name string, data []byte, mode os.FileMode, flush bool) e
 	dir := filepath.Dir(name)
 	info, err := os.Stat(name)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return fmt.Errorf("stat %s: %w", name, err)
 	}
 	if info != nil {
-		mode = 0o600
+		mode = txnTempFileMode
 	}
 	temporaryName := filepath.Join(dir, ".tmp-"+randomUUID())
-	temporary, err := os.OpenFile(temporaryName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	temporary, err := os.OpenFile(temporaryName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode) //nolint:gosec // atomic temp file in repository dir
 	if err != nil {
-		return err
+		return fmt.Errorf("create temp file %s: %w", temporaryName, err)
 	}
-	defer os.Remove(temporaryName)
+	defer func() { _ = os.Remove(temporaryName) }()
 	_, err = temporary.Write(data)
 	if err == nil && info != nil {
 		err = temporary.Chmod(info.Mode().Perm())
@@ -339,7 +387,7 @@ func replaceFileAtomic(name string, data []byte, mode os.FileMode, flush bool) e
 		err = closeErr
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("write temp file %s: %w", temporaryName, err)
 	}
 	if err := svnio.Rename(temporaryName, name); err != nil {
 		return fmt.Errorf("replace %s: %w", name, err)
@@ -351,21 +399,10 @@ func syncDirectory(dir string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	parent, err := os.Open(dir)
+	parent, err := os.Open(dir) //nolint:gosec // repository directory fsync
 	if err != nil {
-		return err
+		return fmt.Errorf("open directory %s: %w", dir, err)
 	}
-	defer parent.Close()
+	defer func() { _ = parent.Close() }()
 	return syncFile(parent)
-}
-
-func trimSpace(data []byte) []byte {
-	start, end := 0, len(data)
-	for start < end && (data[start] == ' ' || data[start] == '\n' || data[start] == '\r' || data[start] == '\t') {
-		start++
-	}
-	for end > start && (data[end-1] == ' ' || data[end-1] == '\n' || data[end-1] == '\r' || data[end-1] == '\t') {
-		end--
-	}
-	return data[start:end]
 }
