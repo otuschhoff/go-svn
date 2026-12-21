@@ -432,11 +432,12 @@ func (o DiffOptions) externalDiff(ctx context.Context, out io.Writer, left, righ
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("%w: %v", svn.ErrExternalProgram, err)
+		return fmt.Errorf("%w: %w", svn.ErrExternalProgram, err)
 	}
 	return nil
 }

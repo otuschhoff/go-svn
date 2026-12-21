@@ -56,7 +56,8 @@ func main() {
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	options, remaining, err := parseOptions(args, stdin)
-	if _, ok := err.(*optionError); ok {
+	var optErr *optionError
+	if errors.As(err, &optErr) {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}

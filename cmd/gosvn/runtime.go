@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -385,7 +386,7 @@ func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Wri
 			return nil, svn.NewError(svn.ErrCLArgParsingError, "--password-from-stdin requires --non-interactive")
 		}
 		password, err := readLine(stdin)
-		if err != nil && err != io.EOF {
+		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
 		}
 		options.password, options.passwordSet = password, true

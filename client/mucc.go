@@ -334,7 +334,7 @@ func sendMuccContent(ctx context.Context, file delta.FileEditor, content []byte)
 	windows := delta.NewTxDeltaStream(bytes.NewReader(nil), bytes.NewReader(content))
 	for {
 		window, err := windows.NextWindow()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {

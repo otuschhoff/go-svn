@@ -38,7 +38,8 @@ func (d diagnostic) Error() string { return string(d) }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err := serve(ctx, args, stdin, stdout, stderr); err != nil {
-		if _, ok := err.(diagnostic); !ok {
+		var diag diagnostic
+		if !errors.As(err, &diag) {
 			fmt.Fprint(stderr, "gosvnserve: ")
 		}
 		fmt.Fprintln(stderr, err)
