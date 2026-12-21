@@ -217,7 +217,7 @@ func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopyS
 }
 func (i *item) ChangeProp(_ context.Context, k string, v []byte) error {
 	if !i.added || i.inline || v == nil {
-		prop(i.b, "set-prop", k, v)
+		return prop(i.b, "set-prop", k, v)
 	}
 	return nil
 }

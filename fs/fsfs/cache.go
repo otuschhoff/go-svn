@@ -18,9 +18,12 @@ func DefaultCacheConfig() CacheConfig {
 	return CacheConfig{Size: 16, TxDeltas: true, Fulltexts: true, NodeProps: true}
 }
 
+const repoMetaCacheBudget = 64 << 10
+
 // Cache is a bounded, concurrency-safe set of FSFS read caches that may be
 // shared across multiple *FS handles opened with OpenWithCache.
 type Cache struct {
+	repos       readCache[string, cachedRepoMeta]
 	headers     readCache[string, *l2pHeader]
 	pages       readCache[pageKey, []int64]
 	directories readCache[repKey, map[string]directoryEntry]
@@ -49,6 +52,7 @@ func NewCache(cfg CacheConfig) *Cache {
 	// Separate LRUs keep sequential text reads from evicting indexes and nodes
 	// (libsvn_fs_fs/caching.c:442,474,519,534,628,681).
 	c := new(Cache)
+	c.repos.budget = repoMetaCacheBudget
 	unit := min(size, int(^uint(0)>>1)>>20) << 20 / 16
 	c.headers.budget = 2 * unit
 	c.pages.budget = unit
@@ -209,5 +213,19 @@ func (c *readCache[K, V]) put(key K, value V, cost int) {
 		s.unlink(old)
 		delete(s.entries, old.key)
 		s.used -= old.cost
+	}
+}
+
+func (c *readCache[K, V]) remove(key K) {
+	if c.budget <= 0 {
+		return
+	}
+	s, _ := c.shardFor(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.entries[key]; e != nil {
+		s.unlink(e)
+		delete(s.entries, key)
+		s.used -= e.cost
 	}
 }

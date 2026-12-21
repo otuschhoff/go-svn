@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -73,14 +74,14 @@ func (q *request) propfind() error {
 			return err
 		}
 		if kind != svn.NodeFile {
-			q.w.WriteHeader(403)
+			q.w.WriteHeader(http.StatusForbidden)
 			return nil
 		}
 	default:
 		return svn.ErrIncorrectParams
 	}
 	var f find
-	if e := q.decodeProperties(&f); e != nil && e != io.EOF {
+	if e := q.decodeProperties(&f); e != nil && !errors.Is(e, io.EOF) {
 		return e
 	}
 	if q.started {
@@ -184,6 +185,27 @@ func encoded(v []byte, prefix string) (string, string) {
 // posts/create_txn.c:84-99 accepts skel keys verbatim. deadprops.c:404-444,654-676
 // prints them directly as tags. Preserve Apache's extra colons but never emit markup.
 func safePropTag(local string) bool {
+	if local == "" {
+		return false
+	}
+	hasNonASCII := false
+	for i := range len(local) {
+		c := local[i]
+		if c >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && (c < '0' || c > '9') && c != '.' && c != '-' {
+			return false
+		}
+	}
+	if !hasNonASCII {
+		return true
+	}
 	name := strings.ReplaceAll(local, ":", "_")
 	token, err := xml.NewDecoder(strings.NewReader("<" + name + "/>")).RawToken()
 	start, ok := token.(xml.StartElement)
@@ -191,301 +213,426 @@ func safePropTag(local string) bool {
 }
 
 // mod_dav_svn/liveprops.c:87-115, between mod_dav's resource type and lock properties.
-var liveOrder = [...]string{
+var liveOrder = [...]string{ //nolint:gochecknoglobals // immutable DAV live-property ordering table
 	"resourcetype", "getcontentlength", "getcontenttype", "getetag", "creationdate", "getlastmodified",
 	"baseline-collection", "checked-in", "version-controlled-configuration", "version-name", "creator-displayname",
 	"baseline-relative-path", "md5-checksum", "repository-uuid", "deadprop-count", "sha1-checksum",
 	"supportedlock", "lockdiscovery",
 }
 
-// Keep duplicate getcontenttype values for allprop: httpd also contributes the public MIME mapping.
-func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent, error) {
-	var ok, missing strings.Builder
-	var ordered [len(liveOrder)]string
-	seen := map[xml.Name]bool{}
-	add := func(ns, key, attrs, value string) {
-		n := xml.Name{Space: ns, Local: key}
-		seen[n] = true
-		if f.Prop != nil && !slices.ContainsFunc(f.Prop.Items, func(i element) bool { return i.XMLName == n }) {
+func (f *find) wantsProp(ns, key string) bool {
+	if f.Prop == nil {
+		return true
+	}
+	target := xml.Name{Space: ns, Local: key}
+	return slices.ContainsFunc(f.Prop.Items, func(i element) bool { return i.XMLName == target })
+}
+
+func propNSPrefix(ns, key string) string {
+	switch ns {
+	case davxml.DAV:
+		if key == "supportedlock" || key == "lockdiscovery" {
+			return "D:"
+		}
+		return "lp1:"
+	case davxml.DAVSVN:
+		return "lp2:"
+	case davxml.SVNProp:
+		return "S:"
+	case davxml.Custom:
+		return "C:"
+	default:
+		return ""
+	}
+}
+
+type propCollector struct {
+	f          *find
+	ok         strings.Builder
+	missing    strings.Builder
+	ordered    [len(liveOrder)]string
+	seen       map[xml.Name]bool
+	props      svn.Props
+	children   []svn.Dirent
+	d          *svn.Dirent
+	hrefURI    string
+	date       string
+	author     string
+	lockXML    string
+	collection bool
+	wantsLock  bool
+}
+
+func (pc *propCollector) add(ns, key, attrs, value string) {
+	n := xml.Name{Space: ns, Local: key}
+	pc.seen[n] = true
+	if !pc.f.wantsProp(ns, key) {
+		return
+	}
+	tag := propNSPrefix(ns, key) + key
+	if pc.f.Names != nil {
+		value = ""
+		attrs = ""
+	}
+	line := "<" + tag + attrs + "/>\n"
+	if value != "" {
+		line = "<" + tag + attrs + ">" + value + "</" + tag + ">\n"
+	}
+	if ns == davxml.DAV || ns == davxml.DAVSVN {
+		if idx := slices.Index(liveOrder[:], key); idx >= 0 {
+			pc.ordered[idx] += line
 			return
 		}
-		prefix := map[string]string{davxml.DAV: "lp1:", davxml.DAVSVN: "lp2:", davxml.SVNProp: "S:", davxml.Custom: "C:"}[ns]
-		if ns == davxml.DAV && (key == "supportedlock" || key == "lockdiscovery") {
-			prefix = "D:"
-		}
-		tag := prefix + key
-		if f.Names != nil {
-			value = ""
-			attrs = ""
-		}
-		line := "<" + tag + attrs + "/>\n"
-		if value != "" {
-			line = "<" + tag + attrs + ">" + value + "</" + tag + ">\n"
-		}
-		if ns == davxml.DAV || ns == davxml.DAVSVN {
-			if i := slices.Index(liveOrder[:], key); i >= 0 {
-				ordered[i] += line
-				return
-			}
-		}
-		ok.WriteString(line)
 	}
-	live := func(k, v string) { add(davxml.DAV, k, "", v) }
-	vendor := func(k, v string) { add(davxml.DAVSVN, k, "", v) }
-	var props svn.Props
-	var children []svn.Dirent
-	var lockXML string
-	wantsLock := f.Prop == nil || slices.ContainsFunc(f.Prop.Items, func(i element) bool { return i.XMLName == (xml.Name{Space: davxml.DAV, Local: "lockdiscovery"}) })
-	var e error
-	u := q.root + "/!svn/" + q.kind
+	pc.ok.WriteString(line)
+}
+
+func (pc *propCollector) live(k, v string)   { pc.add(davxml.DAV, k, "", v) }
+func (pc *propCollector) vendor(k, v string) { pc.add(davxml.DAVSVN, k, "", v) }
+
+// Keep duplicate getcontenttype values for allprop: httpd also contributes the public MIME mapping.
+func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent, error) {
+	pc := &propCollector{
+		f:         f,
+		seen:      make(map[xml.Name]bool),
+		hrefURI:   q.root + "/!svn/" + q.kind,
+		wantsLock: f.wantsProp(davxml.DAV, "lockdiscovery"),
+	}
 	bln := fmt.Sprintf("%s/!svn/bln/%d", q.root, q.rev)
-	var d *svn.Dirent
-	var date, author string
-	collection := false
+	if err := q.collectResourceProps(pc, name, bln); err != nil {
+		return nil, err
+	}
+	q.collectDeadAndCommonProps(pc)
+	if err := q.collectLockAndFallbackType(pc, name); err != nil {
+		return nil, err
+	}
+	pc.writeXML(b)
+	return pc.children, nil
+}
+
+func (q *request) collectResourceProps(pc *propCollector, name, bln string) error {
+	var err error
 	switch q.kind {
 	// deadprops.c:120-156 and liveprops.c:365-405,628-700.
 	case "txn", "vtxn":
-		u += "/" + publicURI(q.id)
-		props, e = q.txn.Properties(q.ctx)
-		if e != nil {
-			return nil, e
+		pc.hrefURI += "/" + publicURI(q.id)
+		pc.props, err = q.txn.Properties(q.ctx)
+		if err != nil {
+			return fmt.Errorf("read txn props: %w", err)
 		}
 		// libsvn_fs/fs-loader.c:964-972: don't expose private transaction flags.
-		delete(props, "svn:check-ood")
-		delete(props, "svn:check-locks")
-		delete(props, "svn:client-date")
+		delete(pc.props, "svn:check-ood")
+		delete(pc.props, "svn:check-locks")
+		delete(pc.props, "svn:client-date")
+		return nil
 	case "vcc", "me":
 		if q.kind == "vcc" {
-			u += "/default"
+			pc.hrefURI += "/default"
 		}
-		live("checked-in", href(bln))
+		pc.live("checked-in", href(bln))
+		return nil
 	case "rev", "bln":
-		u = bln
-		props, e = q.RevProps(q.ctx, q.rev)
-		if e != nil {
-			return nil, e
+		pc.hrefURI = bln
+		pc.props, err = q.RevProps(q.ctx, q.rev)
+		if err != nil {
+			return fmt.Errorf("read rev props: %w", err)
 		}
-		live("resourcetype", "<D:baseline/>")
-		live("getetag", "")
-		live("baseline-collection", href(fmt.Sprintf("%s/!svn/bc/%d/", q.root, q.rev)))
-		live("version-name", fmt.Sprint(q.rev))
+		pc.live("resourcetype", "<D:baseline/>")
+		pc.live("getetag", "")
+		pc.live("baseline-collection", href(fmt.Sprintf("%s/!svn/bc/%d/", q.root, q.rev)))
+		pc.live("version-name", fmt.Sprint(q.rev))
+		return nil
 	default:
-		var stable svn.Revnum
-		if q.tree != nil {
-			p := "/" + name
-			kind, err := q.tree.CheckPath(q.ctx, p)
-			if err != nil {
-				return nil, err
-			}
-			if kind == svn.NodeNone {
-				return nil, svn.ErrFSNotFound
-			}
-			cr, err := q.createdRev(p)
-			if err != nil {
-				return nil, err
-			}
-			d = &svn.Dirent{Kind: kind, CreatedRev: cr, Size: -1}
-			if kind == svn.NodeFile {
-				md, sha := md5.New(), sha1.New()
-				var n byteCount
-				if err = q.tree.FileContents(q.ctx, p, io.MultiWriter(md, sha, &n)); err != nil {
-					return nil, err
-				}
-				d.Size = int64(n)
-				vendor("md5-checksum", fmt.Sprintf("%x", md.Sum(nil)))
-				vendor("sha1-checksum", fmt.Sprintf("%x", sha.Sum(nil)))
-			}
-			props, e = q.tree.NodeProps(q.ctx, p)
-		} else {
-			d, props, stable, e = q.node(name)
-			// lock.c:590-640: a deleted path can retain its lock after --no-unlock.
-			if e == svn.ErrFSNotFound && q.kind == "" && wantsLock {
-				l, err := q.GetLock(q.ctx, name)
-				if err != nil {
-					return nil, err
-				}
-				if l != nil {
-					q.lockHeaders(l)
-					lockXML = activeLock(l, "0")
-					u = q.root + "/" + publicURI(name)
-					break
-				}
-			}
-		}
-		if e != nil {
-			return nil, e
-		}
-		date, author = string(props["svn:entry:committed-date"]), string(props["svn:entry:last-author"])
-		for k := range props {
-			if strings.HasPrefix(k, "svn:entry:") {
-				delete(props, k)
-			}
-		}
-		if q.tree != nil {
-			u += "/" + publicURI(q.id)
-			author = "###error###"
-			if d.CreatedRev.IsValid() {
-				rp, err := q.RevProps(q.ctx, d.CreatedRev)
-				if err != nil {
-					return nil, err
-				}
-				date, author = string(rp["svn:date"]), string(rp["svn:author"])
-			}
-		} else if q.kind == "" {
-			u = q.root
-		} else {
-			u += fmt.Sprintf("/%d", q.rev)
-		}
-		u += "/" + publicURI(name)
-		collection = d.Kind == svn.NodeDir && q.kind != "ver"
-		if collection {
-			if name == q.name && q.r.Header.Get(davxml.Depth) == "1" {
-				if q.tree != nil {
-					entries, err := q.tree.DirEntries(q.ctx, "/"+name)
-					if err != nil {
-						return nil, err
-					}
-					for _, entry := range entries {
-						if q.allowed(path.Join("/", name, entry.Name), authz.Read) {
-							children = append(children, svn.Dirent{Path: entry.Name})
-						}
-					}
-				} else {
-					children, _, _, e = q.GetDir(q.ctx, name, q.rev, svn.DirentKind)
-				}
-				if e != nil {
-					return nil, e
-				}
-			}
-			u = strings.TrimSuffix(u, "/") + "/"
-			live("resourcetype", "<D:collection/>")
-			live("getcontenttype", q.indexType())
-		} else {
-			live("resourcetype", "")
-			length := fmt.Sprint(d.Size)
-			if d.Kind == svn.NodeDir {
-				length = "###error###"
-				children = nil
-			}
-			live("getcontentlength", length)
-			typ := string(props["svn:mime-type"])
-			if typ == "" {
-				typ = xmlType
-				if strings.HasPrefix(q.r.UserAgent(), "SVN/") {
-					typ = "text/plain"
-				}
-			}
-			live("getcontenttype", escape(typ))
-		}
-		if q.kind == "ver" {
-			u = bln
-			d.Kind = svn.NodeFile
-		} else if q.tree == nil {
-			live("checked-in", href(fmt.Sprintf("%s/!svn/ver/%d/%s", q.root, stable, uri(name))))
-			live("version-controlled-configuration", href(q.root+"/!svn/vcc/default"))
-			vendor("baseline-relative-path", escape(name))
-			// liveprops.c:765 returns presence, not the count, since 1.9.
-			if len(props) > 0 {
-				vendor("deadprop-count", "1")
-			} else {
-				vendor("deadprop-count", "0")
-			}
-		}
-		if q.tree != nil {
-			live("getetag", "")
-		} else {
-			live("getetag", strings.ReplaceAll(escape(etag(d, name)), "&#34;", `"`))
-		}
-		live("version-name", fmt.Sprint(d.CreatedRev))
-		if d.Size >= 0 && q.tree == nil {
-			for _, kind := range []svn.ChecksumKind{svn.ChecksumMD5, svn.ChecksumSHA1} {
-				sum, e := q.FileChecksum(q.ctx, name, q.rev, kind)
-				if e != nil {
-					return nil, e
-				}
-				if sum != nil {
-					vendor(kind.String()+"-checksum", sum.Hex())
-				}
-			}
+		return q.collectNodeResourceProps(pc, name, bln)
+	}
+}
+
+func (q *request) collectNodeResourceProps(pc *propCollector, name, bln string) error {
+	stable, orphanLocked, err := q.loadPropTargetNode(pc, name)
+	if err != nil || orphanLocked {
+		return err
+	}
+	pc.date, pc.author = string(pc.props["svn:entry:committed-date"]), string(pc.props["svn:entry:last-author"])
+	for k := range pc.props {
+		if strings.HasPrefix(k, "svn:entry:") {
+			delete(pc.props, k)
 		}
 	}
-	for _, k := range slices.Sorted(maps.Keys(props)) {
+	if err := q.resolveNodeHrefAndMeta(pc, name); err != nil {
+		return err
+	}
+	pc.collection = pc.d.Kind == svn.NodeDir && q.kind != "ver"
+	if pc.collection {
+		if err := q.loadCollectionChildren(pc, name); err != nil {
+			return err
+		}
+		pc.hrefURI = strings.TrimSuffix(pc.hrefURI, "/") + "/"
+		pc.live("resourcetype", "<D:collection/>")
+		pc.live("getcontenttype", q.indexType())
+	} else {
+		q.addNonCollectionTypeAndSize(pc)
+	}
+	q.addNodeVersionAndETag(pc, name, bln, stable)
+	return q.addCommittedFileChecksums(pc, name)
+}
+
+func (q *request) loadPropTargetNode(pc *propCollector, name string) (svn.Revnum, bool, error) {
+	if q.tree != nil {
+		return -1, false, q.loadTxnPropNode(pc, name)
+	}
+	d, props, stable, err := q.node(name)
+	// lock.c:590-640: a deleted path can retain its lock after --no-unlock.
+	if errors.Is(err, svn.ErrFSNotFound) && q.kind == "" && pc.wantsLock {
+		l, lockErr := q.GetLock(q.ctx, name)
+		if lockErr != nil {
+			return -1, false, fmt.Errorf("get lock %s: %w", name, lockErr)
+		}
+		if l != nil {
+			q.lockHeaders(l)
+			pc.lockXML = activeLock(l, "0")
+			pc.hrefURI = q.root + "/" + publicURI(name)
+			return -1, true, nil
+		}
+	}
+	if err != nil {
+		return -1, false, err
+	}
+	pc.d, pc.props = d, props
+	return stable, false, nil
+}
+
+func (q *request) loadTxnPropNode(pc *propCollector, name string) error {
+	p := "/" + name
+	kind, err := q.tree.CheckPath(q.ctx, p)
+	if err != nil {
+		return fmt.Errorf("check txn path %s: %w", p, err)
+	}
+	if kind == svn.NodeNone {
+		return svn.ErrFSNotFound
+	}
+	cr, err := q.createdRev(p)
+	if err != nil {
+		return err
+	}
+	pc.d = &svn.Dirent{Kind: kind, CreatedRev: cr, Size: -1}
+	if kind == svn.NodeFile {
+		md, sha := md5.New(), sha1.New()
+		var n byteCount
+		if err = q.tree.FileContents(q.ctx, p, io.MultiWriter(md, sha, &n)); err != nil {
+			return fmt.Errorf("read txn file %s: %w", p, err)
+		}
+		pc.d.Size = int64(n)
+		pc.vendor("md5-checksum", fmt.Sprintf("%x", md.Sum(nil)))
+		pc.vendor("sha1-checksum", fmt.Sprintf("%x", sha.Sum(nil)))
+	}
+	pc.props, err = q.tree.NodeProps(q.ctx, p)
+	if err != nil {
+		return fmt.Errorf("read txn node props %s: %w", p, err)
+	}
+	return nil
+}
+
+func (q *request) resolveNodeHrefAndMeta(pc *propCollector, name string) error {
+	switch {
+	case q.tree != nil:
+		pc.hrefURI += "/" + publicURI(q.id)
+		pc.author = "###error###"
+		if pc.d.CreatedRev.IsValid() {
+			rp, err := q.RevProps(q.ctx, pc.d.CreatedRev)
+			if err != nil {
+				return fmt.Errorf("read created rev props: %w", err)
+			}
+			pc.date, pc.author = string(rp["svn:date"]), string(rp["svn:author"])
+		}
+	case q.kind == "":
+		pc.hrefURI = q.root
+	default:
+		pc.hrefURI += fmt.Sprintf("/%d", q.rev)
+	}
+	pc.hrefURI += "/" + publicURI(name)
+	return nil
+}
+
+func (q *request) loadCollectionChildren(pc *propCollector, name string) error {
+	if name != q.name || q.r.Header.Get(davxml.Depth) != "1" {
+		return nil
+	}
+	if q.tree != nil {
+		entries, err := q.tree.DirEntries(q.ctx, "/"+name)
+		if err != nil {
+			return fmt.Errorf("read txn dir entries: %w", err)
+		}
+		for _, entry := range entries {
+			if q.allowed(path.Join("/", name, entry.Name), authz.Read) {
+				pc.children = append(pc.children, svn.Dirent{Path: entry.Name})
+			}
+		}
+		return nil
+	}
+	var err error
+	pc.children, _, _, err = q.GetDir(q.ctx, name, q.rev, svn.DirentKind)
+	if err != nil {
+		return fmt.Errorf("get dir %s: %w", name, err)
+	}
+	return nil
+}
+
+func (q *request) addNonCollectionTypeAndSize(pc *propCollector) {
+	pc.live("resourcetype", "")
+	length := fmt.Sprint(pc.d.Size)
+	if pc.d.Kind == svn.NodeDir {
+		length = "###error###"
+		pc.children = nil
+	}
+	pc.live("getcontentlength", length)
+	typ := string(pc.props["svn:mime-type"])
+	if typ == "" {
+		typ = xmlType
+		if strings.HasPrefix(q.r.UserAgent(), "SVN/") {
+			typ = "text/plain"
+		}
+	}
+	pc.live("getcontenttype", escape(typ))
+}
+
+func (q *request) addNodeVersionAndETag(pc *propCollector, name, bln string, stable svn.Revnum) {
+	if q.kind == "ver" {
+		pc.hrefURI = bln
+		pc.d.Kind = svn.NodeFile
+	} else if q.tree == nil {
+		pc.live("checked-in", href(fmt.Sprintf("%s/!svn/ver/%d/%s", q.root, stable, uri(name))))
+		pc.live("version-controlled-configuration", href(q.root+"/!svn/vcc/default"))
+		pc.vendor("baseline-relative-path", escape(name))
+		// liveprops.c:765 returns presence, not the count, since 1.9.
+		if len(pc.props) > 0 {
+			pc.vendor("deadprop-count", "1")
+		} else {
+			pc.vendor("deadprop-count", "0")
+		}
+	}
+	if q.tree != nil {
+		pc.live("getetag", "")
+	} else {
+		pc.live("getetag", strings.ReplaceAll(escape(etag(pc.d, name)), "&#34;", `"`))
+	}
+	pc.live("version-name", fmt.Sprint(pc.d.CreatedRev))
+}
+
+func (q *request) addCommittedFileChecksums(pc *propCollector, name string) error {
+	if pc.d.Size < 0 || q.tree != nil {
+		return nil
+	}
+	for _, kind := range [2]svn.ChecksumKind{svn.ChecksumMD5, svn.ChecksumSHA1} {
+		propKey := kind.String() + "-checksum"
+		if !pc.f.wantsProp(davxml.DAVSVN, propKey) {
+			continue
+		}
+		sum, err := q.FileChecksum(q.ctx, name, q.rev, kind)
+		if err != nil {
+			return fmt.Errorf("file checksum %s: %w", name, err)
+		}
+		if sum != nil {
+			pc.vendor(propKey, sum.Hex())
+		}
+	}
+	return nil
+}
+
+func (q *request) collectDeadAndCommonProps(pc *propCollector) {
+	for _, k := range slices.Sorted(maps.Keys(pc.props)) {
 		wire := davxml.WireName(k)
 		if !safePropTag(wire.Local) {
 			continue
 		}
-		a, v := encoded(props[k], "V:")
-		add(wire.Space, wire.Local, a, v)
+		a, v := encoded(pc.props[k], "V:")
+		pc.add(wire.Space, wire.Local, a, v)
 	}
-	if d != nil || props != nil && !q.stub() {
-		if d == nil {
-			date, author = string(props["svn:date"]), string(props["svn:author"])
-		}
-		if date != "" {
-			live("creationdate", escape(date))
-			if t, e := svn.ParseDate(strings.TrimSpace(date)); e == nil {
-				live("getlastmodified", t.UTC().Format(http.TimeFormat))
-			}
-		}
-		if author != "" {
-			live("creator-displayname", q.author(author))
+	q.addCommitMetadata(pc)
+	pc.vendor("repository-uuid", escape(q.uuid))
+	if !pc.collection {
+		pc.live("supportedlock", "<D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>")
+	}
+}
+
+func (q *request) addCommitMetadata(pc *propCollector) {
+	if pc.d == nil && (pc.props == nil || q.stub()) {
+		return
+	}
+	if pc.d == nil {
+		pc.date, pc.author = string(pc.props["svn:date"]), string(pc.props["svn:author"])
+	}
+	if pc.date != "" {
+		pc.live("creationdate", escape(pc.date))
+		if t, err := svn.ParseDate(strings.TrimSpace(pc.date)); err == nil {
+			pc.live("getlastmodified", t.UTC().Format(http.TimeFormat))
 		}
 	}
-	vendor("repository-uuid", escape(q.uuid))
-	if !collection {
-		live("supportedlock", "<D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>")
+	if pc.author != "" {
+		pc.live("creator-displayname", q.author(pc.author))
 	}
-	if d != nil && d.Kind == svn.NodeFile && wantsLock {
+}
+
+func (q *request) collectLockAndFallbackType(pc *propCollector, name string) error {
+	if pc.d != nil && pc.d.Kind == svn.NodeFile && pc.wantsLock {
 		lock, err := q.GetLock(q.ctx, name)
 		if err != nil {
-			return nil, err
+			return fmt.Errorf("get file lock %s: %w", name, err)
 		}
 		if lock != nil {
 			q.lockHeaders(lock)
-			lockXML = activeLock(lock, "0")
+			pc.lockXML = activeLock(lock, "0")
 		}
 	}
-	live("lockdiscovery", lockXML)
-	if f.Prop == nil && d != nil && !collection && q.kind != "ver" {
+	pc.live("lockdiscovery", pc.lockXML)
+	if pc.f.Prop == nil && pc.d != nil && !pc.collection && q.kind != "ver" {
 		if typ := mappedType(name); typ != "" {
-			live("getcontenttype", typ)
+			pc.live("getcontenttype", typ)
 		}
 	}
+	return nil
+}
+
+func (pc *propCollector) writeXML(b *bytes.Buffer) {
 	b.WriteString("<D:response")
-	if f.Prop == nil || ok.Len() > 0 {
+	if pc.f.Prop == nil || pc.ok.Len() > 0 {
 		b.WriteString(` xmlns:S="` + davxml.SVNProp + `" xmlns:C="` + davxml.Custom + `" xmlns:V="` + davxml.DAVSVN + `"`)
 	}
-	if ordered != [len(liveOrder)]string{} {
+	if pc.ordered != [len(liveOrder)]string{} {
 		b.WriteString(` xmlns:lp1="DAV:" xmlns:lp2="` + davxml.DAVSVN + `"`)
-		for _, line := range ordered {
-			ok.WriteString(line)
+		for _, line := range pc.ordered {
+			pc.ok.WriteString(line)
 		}
 	}
-	if f.Prop != nil {
-		spaces := make(map[string]int)
-		for _, el := range f.Prop.Items {
-			n := el.XMLName
-			if !seen[n] {
-				if n.Space == "" {
-					fmt.Fprintf(&missing, "<%s/>\n", n.Local)
-					continue
-				}
-				i, found := spaces[n.Space]
-				if !found {
-					i = len(spaces)
-					spaces[n.Space] = i
-					fmt.Fprintf(b, ` xmlns:g%d="%s"`, i, escape(n.Space))
-				}
-				fmt.Fprintf(&missing, "<g%d:%s/>\n", i, n.Local)
-			}
-		}
-	}
-	b.WriteString(">\n" + href(u) + "\n")
-	for _, s := range []struct{ props, status string }{{ok.String(), "200 OK"}, {missing.String(), "404 Not Found"}} {
+	pc.writeMissingProps(b)
+	b.WriteString(">\n" + href(pc.hrefURI) + "\n")
+	for _, s := range [2]struct{ props, status string }{{pc.ok.String(), "200 OK"}, {pc.missing.String(), "404 Not Found"}} {
 		if s.props != "" {
 			fmt.Fprintf(b, "<D:propstat>\n<D:prop>\n%s</D:prop>\n<D:status>HTTP/1.1 %s</D:status>\n</D:propstat>\n", s.props, s.status)
 		}
 	}
 	b.WriteString("</D:response>\n")
-	return children, nil
+}
+
+func (pc *propCollector) writeMissingProps(b *bytes.Buffer) {
+	if pc.f.Prop == nil {
+		return
+	}
+	spaces := make(map[string]int)
+	for _, el := range pc.f.Prop.Items {
+		n := el.XMLName
+		if pc.seen[n] {
+			continue
+		}
+		if n.Space == "" {
+			fmt.Fprintf(&pc.missing, "<%s/>\n", n.Local)
+			continue
+		}
+		idx, found := spaces[n.Space]
+		if !found {
+			idx = len(spaces)
+			spaces[n.Space] = idx
+			fmt.Fprintf(b, ` xmlns:g%d="%s"`, idx, escape(n.Space))
+		}
+		fmt.Fprintf(&pc.missing, "<g%d:%s/>\n", idx, n.Local)
+	}
 }

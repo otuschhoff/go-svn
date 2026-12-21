@@ -2,6 +2,7 @@ package dav
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,15 +10,14 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-
-	"github.com/otuschhoff/go-svn/repos"
-	"github.com/otuschhoff/go-svn/server/authz"
 	"strconv"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
 	subst "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/radav/davxml"
+	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server/authz"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -138,27 +138,41 @@ func (h *Handler) parentIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fmt.Fprint(w, "<html><head><title>Collection of Repositories</title></head>\n<body>\n <h2>Collection of Repositories</h2>\n <ul>\n")
+	ctx := r.Context()
 	for _, d := range dirs {
+		if ctx.Err() != nil {
+			return
+		}
 		dir := filepath.Join(h.ParentPath, d.Name())
 		if info, e := os.Stat(dir); e != nil || !info.IsDir() {
 			continue
 		}
-		if h.AuthzFile != "" && !h.Access.member(user) {
-			q := request{ctx: r.Context(), youngest: svn.InvalidRevnum}
-			if strings.HasPrefix(h.AuthzFile, "^/") {
-				q.repository, err = repos.Open(q.ctx, dir)
-				if err != nil {
-					continue
-				}
-			}
-			rules, e := q.loadRules(h.AuthzFile)
-			if e != nil || !rules.Check(d.Name(), "/", h.Access.username(user), authz.Read) {
-				continue
-			}
+		if !h.parentEntryAllowed(ctx, dir, d.Name(), user) {
+			continue
 		}
 		fmt.Fprintf(w, "  <li><a href=\"%s/\">%s/</a></li>\n", escape(uri(d.Name())), escape(d.Name()))
 	}
 	fmt.Fprint(w, " </ul>\n</body></html>")
+}
+
+func (h *Handler) parentEntryAllowed(ctx context.Context, dir, name, user string) bool {
+	if h.AuthzFile == "" || h.Access.member(user) {
+		return true
+	}
+	q := request{ctx: ctx, youngest: svn.InvalidRevnum}
+	if strings.HasPrefix(h.AuthzFile, "^/") {
+		repo, err := repos.OpenWithOptions(ctx, dir, repos.OpenOptions{
+			Cache:          h.Cache,
+			RepCacheDriver: h.RepCacheDriver,
+		})
+		if err != nil {
+			return false
+		}
+		defer func() { _ = repo.Close() }()
+		q.repository = repo
+	}
+	rules, err := q.loadRules(h.AuthzFile)
+	return err == nil && rules.Check(name, "/", h.Access.username(user), authz.Read)
 }
 
 func redirectDir(w http.ResponseWriter, r *http.Request) {

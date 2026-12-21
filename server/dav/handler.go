@@ -265,7 +265,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !valid(p) {
 		// mod_dav_svn/repos.c:2931,4133. COPY validates Destination in target.
 		if (r.Method == "MKCOL" || r.Method == "PUT") && hasControl(p) {
-			sendError(w, 400, svn.ErrFSPathSyntax, "Request specifies an invalid path.")
+			sendError(w, http.StatusBadRequest, svn.ErrFSPathSyntax, "Request specifies an invalid path.")
 		} else {
 			http.NotFound(w, r)
 		}

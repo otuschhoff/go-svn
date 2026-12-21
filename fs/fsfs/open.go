@@ -77,6 +77,100 @@ func OpenWithCache(ctx context.Context, path string, cache *Cache) (*FS, error) 
 	return OpenWithOptions(ctx, path, OpenOptions{Cache: cache})
 }
 
+type fileStamp struct {
+	exists  bool
+	modTime int64
+	size    int64
+}
+
+type repoMetaStamps struct {
+	repoFormat fileStamp
+	fsType     fileStamp
+	dbFormat   fileStamp
+	fsfsConf   fileStamp
+	uuid       fileStamp
+}
+
+type cachedRepoMeta struct {
+	stamps      repoMetaStamps
+	format      Format
+	config      Config
+	uuid        string
+	instanceID  string
+	cachePrefix string
+}
+
+func statFileStamp(filePath string) (fileStamp, error) {
+	info, err := os.Stat(filePath) //nolint:gosec // repository-internal metadata path
+	if errors.Is(err, os.ErrNotExist) {
+		return fileStamp{}, nil
+	}
+	if err != nil {
+		return fileStamp{}, fmt.Errorf("stat %s: %w", filePath, err)
+	}
+	return fileStamp{exists: true, modTime: info.ModTime().UnixNano(), size: info.Size()}, nil
+}
+
+func readRepoMetaStamps(absolute string) (repoMetaStamps, bool) {
+	var s repoMetaStamps
+	var err error
+	if s.repoFormat, err = statFileStamp(filepath.Join(absolute, "format")); err != nil || !s.repoFormat.exists {
+		return repoMetaStamps{}, false
+	}
+	if s.fsType, err = statFileStamp(filepath.Join(absolute, "db", "fs-type")); err != nil || !s.fsType.exists {
+		return repoMetaStamps{}, false
+	}
+	if s.dbFormat, err = statFileStamp(filepath.Join(absolute, "db", "format")); err != nil {
+		return repoMetaStamps{}, false
+	}
+	if s.fsfsConf, err = statFileStamp(filepath.Join(absolute, "db", "fsfs.conf")); err != nil {
+		return repoMetaStamps{}, false
+	}
+	if s.uuid, err = statFileStamp(filepath.Join(absolute, "db", "uuid")); err != nil || !s.uuid.exists {
+		return repoMetaStamps{}, false
+	}
+	return s, true
+}
+
+func loadRepoMeta(absolute string, cache *Cache) (cachedRepoMeta, error) {
+	var stamps repoMetaStamps
+	var haveStamps bool
+	if cache != nil {
+		stamps, haveStamps = readRepoMetaStamps(absolute)
+		if haveStamps {
+			if meta, ok := cache.repos.get(absolute); ok && meta.stamps == stamps {
+				return meta, nil
+			}
+		}
+	}
+	format, err := readFSFSFormat(absolute)
+	if err != nil {
+		return cachedRepoMeta{}, err
+	}
+	configuration, err := readConfig(filepath.Join(absolute, "db", "fsfs.conf"), format.Number)
+	if err != nil {
+		return cachedRepoMeta{}, err
+	}
+	uuidData, uuidLines, err := readUUIDLines(absolute)
+	if err != nil {
+		return cachedRepoMeta{}, err
+	}
+	meta := cachedRepoMeta{
+		stamps:      stamps,
+		format:      format,
+		config:      configuration,
+		uuid:        uuidLines[0],
+		cachePrefix: absolute + "\x00" + string(uuidData),
+	}
+	if len(uuidLines) > 1 {
+		meta.instanceID = uuidLines[1]
+	}
+	if cache != nil && haveStamps {
+		cache.repos.put(absolute, meta, 512+len(absolute)+len(meta.cachePrefix))
+	}
+	return meta, nil
+}
+
 // OpenWithOptions opens an FSFS repository with explicit cache and rep-cache
 // driver settings.
 func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, error) {
@@ -87,33 +181,29 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 	if err != nil {
 		return nil, err
 	}
-	format, err := readFSFSFormat(absolute)
+	meta, err := loadRepoMeta(absolute, opts.Cache)
 	if err != nil {
 		return nil, err
 	}
-	configuration, err := readConfig(filepath.Join(absolute, "db", "fsfs.conf"), format.Number)
+	minimum, err := readMinUnpackedRev(absolute, meta.format)
 	if err != nil {
 		return nil, err
 	}
-	minimum, err := readMinUnpackedRev(absolute, format)
-	if err != nil {
-		return nil, err
-	}
-	uuidData, uuidLines, err := readUUIDLines(absolute)
-	if err != nil {
-		return nil, err
-	}
-	filesystem := &FS{path: absolute, format: format, config: configuration, uuid: uuidLines[0], repCacheDriver: opts.RepCacheDriver}
 	cache := opts.Cache
 	if cache == nil {
 		cache = NewCache(DefaultCacheConfig())
 	}
-	filesystem.Cache = cache
-	filesystem.cachePrefix = absolute + "\x00" + string(uuidData)
-	filesystem.minUnpackedRev.Store(minimum)
-	if len(uuidLines) > 1 {
-		filesystem.instanceID = uuidLines[1]
+	filesystem := &FS{
+		Cache:          cache,
+		path:           absolute,
+		format:         meta.format,
+		config:         meta.config,
+		uuid:           meta.uuid,
+		instanceID:     meta.instanceID,
+		cachePrefix:    meta.cachePrefix,
+		repCacheDriver: opts.RepCacheDriver,
 	}
+	filesystem.minUnpackedRev.Store(minimum)
 	return filesystem, nil
 }
 
@@ -207,6 +297,9 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 		filesystem.uuidMu.Lock()
 		filesystem.uuid = uuid
 		filesystem.uuidMu.Unlock()
+		if filesystem.Cache != nil {
+			filesystem.repos.remove(filesystem.path)
+		}
 		return nil
 	})
 }

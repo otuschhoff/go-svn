@@ -190,3 +190,59 @@ func extractFixture(t *testing.T, number int) string {
 	}
 	return filepath.Join(destination, "format"+strconv.Itoa(number))
 }
+
+func TestOpenWithCacheReusesRepoMetadataAndDetectsChanges(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	created, err := Create(t.Context(), dir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = created.Close()
+
+	cache := NewCache(DefaultCacheConfig())
+	f1, err := OpenWithCache(t.Context(), dir, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origUUID, _ := f1.UUID(t.Context())
+	if cache.repos.entryCount() != 1 {
+		t.Fatalf("expected 1 cached repo metadata entry, got %d", cache.repos.entryCount())
+	}
+	_ = f1.Close()
+
+	// Second open hits cached metadata.
+	f2, err := OpenWithCache(t.Context(), dir, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f2.UUID(t.Context()); got != origUUID {
+		t.Fatalf("cached UUID = %q, want %q", got, origUUID)
+	}
+	if setErr := f2.SetUUID(t.Context(), "11111111-2222-3333-4444-555555555555"); setErr != nil {
+		t.Fatal(setErr)
+	}
+	_ = f2.Close()
+
+	// SetUUID must invalidate cached repo metadata even within the same mtime tick.
+	f3, err := OpenWithCache(t.Context(), dir, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f3.UUID(t.Context()); got != "11111111-2222-3333-4444-555555555555" {
+		t.Fatalf("updated UUID = %q", got)
+	}
+	_ = f3.Close()
+
+	// fsfs.conf modifications must also be detected via file stamp change.
+	if writeErr := os.WriteFile(filepath.Join(dir, "db", "fsfs.conf"), []byte("[rep-sharing]\nenable-rep-sharing = false\n"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	f4, err := OpenWithCache(t.Context(), dir, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f4.Config().EnableRepSharing {
+		t.Fatal("expected EnableRepSharing=false after fsfs.conf update")
+	}
+	_ = f4.Close()
+}

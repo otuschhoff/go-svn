@@ -84,3 +84,17 @@ const (
 	TristateFalse
 	TristateTrue
 )
+
+// String returns the Subversion wire representation ("false", "true", or "unknown").
+func (value Tristate) String() string {
+	switch value {
+	case TristateFalse:
+		return "false"
+	case TristateTrue:
+		return "true"
+	case TristateUnknown:
+		return "unknown"
+	default:
+		return "unknown"
+	}
+}

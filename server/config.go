@@ -332,6 +332,7 @@ func readAccessFile(ctx context.Context, loc *Location, name string) (configData
 		if err != nil {
 			return configData{}, err
 		}
+		defer func() { _ = repo.Close() }()
 	}
 	rel, ok := svnpath.DirentIsChild(root, path)
 	if !ok || !validPath(rel) {

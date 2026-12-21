@@ -119,11 +119,11 @@ func (q *request) authorize(h *Handler) bool {
 		return true
 	}
 	if !allowed(a.username(user)) {
-		status := 403
+		status := http.StatusForbidden
 		if a != nil && user != "" {
 			q.w.Header().Set("WWW-Authenticate", basicRealm)
 			if a.GroupFallback != nil {
-				status = 401
+				status = http.StatusUnauthorized
 			}
 		}
 		h.sendHTML(q.w, q.r, status, "")
