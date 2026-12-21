@@ -39,6 +39,9 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 	if err != nil {
 		return nil, corrected, err
 	}
+	if err := transport.pinOrigin(corrected); err != nil {
+		return nil, corrected, err
+	}
 	session := &Session{transport: transport, url: corrected, optionsURL: corrected, info: info}
 	if parsed.String() != corrected {
 		session.redirect = corrected
@@ -108,9 +111,12 @@ func (session *Session) URL() string { return session.url }
 func (session *Session) Reparent(_ context.Context, rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	root, rootErr := url.Parse(session.info.RepositoryRoot)
+	if err != nil || rootErr != nil || canonicalOrigin(parsed) == "" || canonicalOrigin(parsed) != canonicalOrigin(root) || parsed.User != nil {
+		return fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
+	}
 	rootPath := strings.TrimSuffix(path.Clean(root.Path), "/")
 	parsedPath := path.Clean(parsed.Path)
-	if err != nil || rootErr != nil || parsed.Scheme != root.Scheme || parsed.Host != root.Host || parsed.User != nil || parsedPath != rootPath && !strings.HasPrefix(parsedPath, rootPath+"/") {
+	if parsedPath != rootPath && !strings.HasPrefix(parsedPath, rootPath+"/") {
 		return fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
 	}
 	session.url = rawURL

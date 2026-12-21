@@ -31,6 +31,9 @@ func responseError(response *http.Response) error {
 
 func statusCode(status int) svn.Code {
 	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		// libsvn_ra_serf/util.c:795 (svn_ra_serf__error_on_status).
+		return svn.ErrRADAVRelocated
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return svn.ErrRANotAuthorized
 	case http.StatusNotFound:

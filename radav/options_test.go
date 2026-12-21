@@ -140,3 +140,77 @@ func mustURL(t *testing.T, raw string) *url.URL {
 	}
 	return parsed
 }
+
+func TestOriginPinningAndRelocatedParity(t *testing.T) {
+	// 1. Default-port and case normalization in resolveURL, plus fragment/cross-origin rejection.
+	resolved, err := resolveURL("http://Example.COM/repo", "http://example.com:80/repo/!svn/me")
+	if err != nil || resolved != "http://example.com:80/repo/!svn/me" {
+		t.Fatalf("same-origin default port resolveURL = %q, err = %v", resolved, err)
+	}
+	for _, bad := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"//evil.example/repo",
+		"https://example.com/repo",
+		"mailto:admin@example.com",
+		"/repo#frag",
+	} {
+		if _, badErr := resolveURL("http://example.com/repo", bad); !errors.Is(badErr, svn.ErrRAIllegalURL) {
+			t.Fatalf("resolveURL(%q) err = %v, want ErrRAIllegalURL", bad, badErr)
+		}
+	}
+
+	// 2. Cross-origin OPTIONS stub header is rejected at session open.
+	foreignHit := atomic.Bool{}
+	foreign := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		foreignHit.Store(true)
+	}))
+	defer foreign.Close()
+
+	badStubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("SVN-Repository-Root", "/repo")
+		w.Header().Set("SVN-Me-Resource", foreign.URL+"/!svn/me")
+	}))
+	defer badStubServer.Close()
+	if _, _, openErr := openSession(t.Context(), mustURL(t, badStubServer.URL+"/repo"), &ra.Callbacks{}); !errors.Is(openErr, svn.ErrRAIllegalURL) {
+		t.Fatalf("cross-origin OPTIONS stub err = %v, want ErrRAIllegalURL", openErr)
+	}
+
+	// 3. Cross-origin PROPFIND VCC <D:href> is rejected without dialing foreign host.
+	badPropServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = io.WriteString(w, `<D:multistatus xmlns:D="DAV:"><D:response><D:href>/repo</D:href><D:propstat><D:prop><D:version-controlled-configuration><D:href>`+foreign.URL+`/vcc</D:href></D:version-controlled-configuration></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`)
+	}))
+	defer badPropServer.Close()
+	v1Sess, _, err := openSession(t.Context(), mustURL(t, badPropServer.URL+"/repo"), &ra.Callbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, revErr := v1Sess.LatestRevision(t.Context()); !errors.Is(revErr, svn.ErrRAIllegalURL) || foreignHit.Load() {
+		t.Fatalf("cross-origin PROPFIND href err = %v, foreignHit = %v", revErr, foreignHit.Load())
+	}
+
+	// 4. Once a session is open, subsequent 301 redirects (even on OPTIONS) are not followed and return ErrRADAVRelocated.
+	relocate := atomic.Bool{}
+	pinnedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if relocate.Load() {
+			http.Redirect(w, r, foreign.URL+"/repo", http.StatusMovedPermanently)
+			return
+		}
+		w.Header().Set("SVN-Repository-Root", "/repo")
+		w.Header().Set("SVN-Rev-Root-Stub", "/repo/!svn/rvr")
+		w.Header().Set("SVN-Youngest-Rev", "5")
+	}))
+	defer pinnedServer.Close()
+	sess, _, err := openSession(t.Context(), mustURL(t, pinnedServer.URL+"/repo"), &ra.Callbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relocate.Store(true)
+	if _, latestErr := sess.LatestRevision(t.Context()); !errors.Is(latestErr, svn.ErrRADAVRelocated) || foreignHit.Load() {
+		t.Fatalf("post-open 301 err = %v, foreignHit = %v, want ErrRADAVRelocated", latestErr, foreignHit.Load())
+	}
+}

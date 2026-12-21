@@ -58,7 +58,7 @@ func (roundTripper *authRoundTripper) RoundTrip(original *http.Request) (*http.R
 	if original.Body != nil {
 		defer func() { _ = original.Body.Close() }()
 	}
-	originKey := authOriginKey(original.URL.Scheme, original.URL.Host)
+	originKey := canonicalOrigin(original.URL)
 	proxyKey := "proxy|" + originKey
 	originState, proxyState := roundTripper.state(originKey), roundTripper.state(proxyKey)
 	request, err := roundTripper.prepareRequest(original, originKey, proxyKey, originState, proxyState)
@@ -233,7 +233,7 @@ func (roundTripper *authRoundTripper) credentials(ctx context.Context, request *
 	baton := *roundTripper.auth
 	for redirect := request.Response; redirect != nil && redirect.Request != nil; redirect = redirect.Request.Response {
 		u := redirect.Request.URL
-		if authOriginKey(u.Scheme, u.Host) != authOriginKey(request.URL.Scheme, request.URL.Host) {
+		if canonicalOrigin(u) != canonicalOrigin(request.URL) {
 			baton.DefaultPassword = nil
 			baton.DefaultUsername = ""
 			break
@@ -332,19 +332,30 @@ func cloneAuthRequest(request *http.Request) (*http.Request, error) {
 }
 
 func serverRealm(u *url.URL) string {
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
 	port := u.Port()
 	if port == "" {
-		if u.Scheme == "https" {
+		switch scheme {
+		case "https":
 			port = "443"
-		} else {
+		case "http":
 			port = "80"
+		default:
+			return scheme + "://" + strings.ToLower(u.Host)
 		}
 	}
-	return u.Scheme + "://" + net.JoinHostPort(u.Hostname(), port)
+	return scheme + "://" + net.JoinHostPort(host, port)
 }
 
-func authOriginKey(scheme, host string) string {
-	return strings.ToLower(scheme + "://" + host)
+func canonicalOrigin(u *url.URL) string {
+	if u == nil || u.Hostname() == "" {
+		return ""
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return ""
+	}
+	return serverRealm(u)
 }
 
 func parseAuthChallenges(values []string) []authChallenge {

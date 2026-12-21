@@ -873,16 +873,7 @@ func (session *Session) resolveSkeltaURL(href string) (string, error) {
 	if href == "" {
 		return "", malformed("fetch-file without href")
 	}
-	resource, err := resolveURL(session.url, href)
-	if err != nil {
-		return "", err
-	}
-	baseURL, baseErr := url.Parse(session.url)
-	targetURL, targetErr := url.Parse(resource)
-	if baseErr != nil || targetErr != nil || authOriginKey(baseURL.Scheme, baseURL.Host) != authOriginKey(targetURL.Scheme, targetURL.Host) {
-		return "", fmt.Errorf("%w: cross-origin skelta href %q", svn.ErrRAIllegalURL, href)
-	}
-	return resource, nil
+	return resolveURL(session.url, href)
 }
 
 func (session *Session) openDeltaResponse(ctx context.Context, href, deltaBase string) (*http.Response, error) {

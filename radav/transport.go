@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otuschhoff/go-svn/auth"
@@ -28,18 +29,40 @@ import (
 )
 
 type transport struct {
-	client *http.Client
-	owned  *http.Transport
+	client       *http.Client
+	owned        *http.Transport
+	pinnedOrigin atomic.Pointer[string]
+}
+
+func (transport *transport) pinOrigin(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("parse session origin %q: %w", rawURL, err)
+	}
+	origin := canonicalOrigin(parsed)
+	if origin == "" {
+		return fmt.Errorf("%w: invalid session origin %q", svn.ErrRAIllegalURL, rawURL)
+	}
+	transport.pinnedOrigin.Store(&origin)
+	return nil
+}
+
+func (transport *transport) origin() string {
+	if p := transport.pinnedOrigin.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 	if callbacks != nil && callbacks.HTTP != nil {
-		copy := *callbacks.HTTP
-		installRedirectPolicy(&copy)
+		copyClient := *callbacks.HTTP
+		t := &transport{client: &copyClient}
+		t.installRedirectPolicy(&copyClient)
 		if hasHTTPAuthProvider(callbacks) {
-			copy.Transport = newAuthRoundTripper(copy.Transport, &callbacks.Auth)
+			copyClient.Transport = newAuthRoundTripper(copyClient.Transport, &callbacks.Auth)
 		}
-		return &transport{client: &copy}, nil
+		return t, nil
 	}
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -47,9 +70,10 @@ func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 	}
 	httpTransport := base.Clone()
 	client := &http.Client{Transport: httpTransport}
-	installRedirectPolicy(client)
+	t := &transport{client: client, owned: httpTransport}
+	t.installRedirectPolicy(client)
 	if callbacks == nil {
-		return &transport{client: client, owned: httpTransport}, nil
+		return t, nil
 	}
 	servers := callbacks.Config
 	if servers == nil {
@@ -119,7 +143,7 @@ func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 	if hasHTTPAuthProvider(callbacks) {
 		client.Transport = newAuthRoundTripper(client.Transport, &callbacks.Auth)
 	}
-	return &transport{client: client, owned: httpTransport}, nil
+	return t, nil
 }
 
 func newCustomDefaultTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
@@ -127,9 +151,10 @@ func newCustomDefaultTransport(callbacks *ra.Callbacks, host string) (*transport
 		return nil, fmt.Errorf("%w: http.DefaultTransport is nil; supply an HTTP client via ra.Callbacks.HTTP", svn.ErrRADAVInvalidConfigValue)
 	}
 	client := &http.Client{Transport: http.DefaultTransport}
-	installRedirectPolicy(client)
+	t := &transport{client: client}
+	t.installRedirectPolicy(client)
 	if callbacks == nil {
-		return &transport{client: client}, nil
+		return t, nil
 	}
 	servers := callbacks.Config
 	if servers == nil {
@@ -152,7 +177,7 @@ func newCustomDefaultTransport(callbacks *ra.Callbacks, host string) (*transport
 	if hasHTTPAuthProvider(callbacks) {
 		client.Transport = newAuthRoundTripper(client.Transport, &callbacks.Auth)
 	}
-	return &transport{client: client}, nil
+	return t, nil
 }
 
 func customDefaultNeedsTransport(callbacks *ra.Callbacks, servers *config.Config, host string) (bool, error) {
@@ -370,12 +395,20 @@ func proxyExcluded(host, patterns string) bool {
 	return false
 }
 
-func installRedirectPolicy(client *http.Client) {
+func canFollowDiscoveryRedirect(request, previous *http.Request, viaCount int) bool {
+	if previous.Method != http.MethodOptions || request.Response.StatusCode != http.StatusMovedPermanently || viaCount >= 3 || request.URL.User != nil {
+		return false
+	}
+	return !strings.EqualFold(previous.URL.Scheme, "https") || strings.EqualFold(request.URL.Scheme, "https")
+}
+
+func (transport *transport) installRedirectPolicy(client *http.Client) {
 	policy := client.CheckRedirect
 	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
+		// Once session discovery finishes, C ra_serf pins all traffic to the
+		// session's serf_connection_t and treats any 30x as SVN_ERR_RA_DAV_RELOCATED.
 		previous := via[len(via)-1]
-		// libsvn_ra_serf/options.c and libsvn_client/ra.c: only discovery can move.
-		if previous.Method != "OPTIONS" || request.Response.StatusCode != http.StatusMovedPermanently || len(via) >= 3 || request.URL.User != nil {
+		if transport.origin() != "" || !canFollowDiscoveryRedirect(request, previous, len(via)) {
 			return http.ErrUseLastResponse
 		}
 		for _, prior := range via {
@@ -431,8 +464,12 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	}
 	request, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
-		body.Close()
-		return nil, fmt.Errorf("%w: %v", svn.ErrRADAVCreatingRequest, err)
+		_ = body.Close()
+		return nil, fmt.Errorf("%w: %w", svn.ErrRADAVCreatingRequest, err)
+	}
+	if pinned := transport.origin(); pinned != "" && canonicalOrigin(request.URL) != pinned {
+		_ = body.Close()
+		return nil, fmt.Errorf("%w: cross-origin DAV request %q (session pinned to %s)", svn.ErrRAIllegalURL, rawURL, pinned)
 	}
 	request.ContentLength = length
 	request.GetBody = getBody

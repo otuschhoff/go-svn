@@ -64,6 +64,16 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 	if err != nil {
 		return ServerInfo{}, corrected, err
 	}
+	for _, stub := range []string{
+		info.MeResource, info.RevRootStub, info.RevStub,
+		info.TxnRootStub, info.TxnStub, info.VTxnRootStub, info.VTxnStub,
+	} {
+		if stub != "" {
+			if _, stubErr := resolveURL(corrected, stub); stubErr != nil {
+				return ServerInfo{}, corrected, stubErr
+			}
+		}
+	}
 	if raw := response.Header.Get(davxml.YoungestRev); raw != "" {
 		number, parseErr := strconv.ParseInt(raw, 10, 64)
 		if parseErr != nil || number < 0 {
@@ -92,12 +102,20 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 func resolveURL(base, reference string) (string, error) {
 	baseURL, err := url.Parse(base)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("parse base url: %w", err)
 	}
 	referenceURL, err := url.Parse(reference)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("parse reference url: %w", err)
+	}
+	if referenceURL.Opaque != "" || referenceURL.Fragment != "" {
+		return "", fmt.Errorf("%w: invalid DAV reference %q", svn.ErrRAIllegalURL, reference)
 	}
 	referenceURL.User = nil
-	return baseURL.ResolveReference(referenceURL).String(), nil
+	resolved := baseURL.ResolveReference(referenceURL)
+	baseOrigin := canonicalOrigin(baseURL)
+	if baseOrigin == "" || canonicalOrigin(resolved) != baseOrigin {
+		return "", fmt.Errorf("%w: cross-origin DAV reference %q", svn.ErrRAIllegalURL, reference)
+	}
+	return resolved.String(), nil
 }
