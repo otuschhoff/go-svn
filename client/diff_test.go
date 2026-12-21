@@ -189,3 +189,26 @@ func TestEmitGitDiffAndPatchCompatible(t *testing.T) {
 		t.Fatalf("patch-compatible property output=%q", output.String())
 	}
 }
+
+func TestSafeExternalDiffPathAndEmptyCommand(t *testing.T) {
+	if got := safeExternalDiffPath("-flag.txt"); got != "./-flag.txt" {
+		t.Fatalf("got %q, want ./-flag.txt", got)
+	}
+	if got := safeExternalDiffPath("normal.txt"); got != "normal.txt" {
+		t.Fatalf("got %q, want normal.txt", got)
+	}
+	var out bytes.Buffer
+	if err := (DiffOptions{}).externalDiff(t.Context(), &out, "a", "b", diffNode{}, diffNode{}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("empty external diff err = %v, want ErrIncorrectParams", err)
+	}
+}
+
+func TestEmitPropertyDiffRespectsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var out bytes.Buffer
+	err := emitPropertyDiff(ctx, &out, ".", svn.Props{"a": []byte("1")}, svn.Props{"a": []byte("2")})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}

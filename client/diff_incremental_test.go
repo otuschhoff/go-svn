@@ -156,7 +156,7 @@ func TestIncrementalDiff(t *testing.T) {
 	if err := c.Diff(canceled, target(1), target(2), diffSink(func(p []byte) (int, error) { cancel(); return len(p), nil }), opts); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancel: %v", err)
 	}
-	if err := c.Diff(ctx, target(1), target(2), diffSink(func([]byte) (int, error) { return 0, nil }), opts); err != io.ErrShortWrite {
+	if err := c.Diff(ctx, target(1), target(2), diffSink(func([]byte) (int, error) { return 0, nil }), opts); !errors.Is(err, io.ErrShortWrite) {
 		t.Errorf("short write: %v", err)
 	}
 	if paths, err := filepath.Glob(filepath.Join(temp, "svn-diff-*")); err != nil || len(paths) != 0 {
