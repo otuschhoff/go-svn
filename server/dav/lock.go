@@ -1,10 +1,10 @@
 package dav
 
 import (
-	"bytes"
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -177,8 +177,9 @@ func (q *request) lockRequest() error {
 	if !refresh {
 		q.w.Header().Set(davxml.LockToken, "<"+l.Token+">")
 	}
-	var b bytes.Buffer
+	b := acquireBuffer()
+	defer releaseBuffer(b)
 	b.WriteString(declaration + `<D:prop xmlns:D="DAV:"><D:lockdiscovery>` + activeLock(l, depth) + "</D:lockdiscovery></D:prop>")
-	q.send(200, xmlType, &b)
+	q.send(http.StatusOK, xmlType, b)
 	return nil
 }

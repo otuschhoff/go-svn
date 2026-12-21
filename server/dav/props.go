@@ -97,25 +97,26 @@ func (q *request) propfind() error {
 	if q.r.Header.Get(davxml.Label) != "" {
 		q.w.Header().Set("Vary", davxml.Label)
 	}
-	var b bytes.Buffer
+	b := acquireBuffer()
+	defer releaseBuffer(b)
 	b.WriteString(declaration + `<D:multistatus xmlns:D="DAV:"`)
 	if f.Prop != nil && slices.ContainsFunc(f.Prop.Items, func(i element) bool { return i.XMLName.Space == davxml.DAVSVN }) {
 		b.WriteString(` xmlns:ns1="` + davxml.DAVSVN + `"`)
 	}
 	b.WriteString(` xmlns:ns0="DAV:">` + "\n")
-	children, e := q.response(&b, &f, q.name)
+	children, e := q.response(b, &f, q.name)
 	if e != nil {
 		return e
 	}
 	if depth == "1" {
 		for _, child := range children {
-			if _, e = q.response(&b, &f, path.Join(q.name, child.Path)); e != nil {
+			if _, e = q.response(b, &f, path.Join(q.name, child.Path)); e != nil {
 				return e
 			}
 		}
 	}
 	b.WriteString("</D:multistatus>\n")
-	q.send(207, xmlType, &b)
+	q.send(http.StatusMultiStatus, xmlType, b)
 	return nil
 }
 

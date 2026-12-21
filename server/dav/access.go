@@ -30,7 +30,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request, anonOK bool) (st
 	if a.Header != "" {
 		match := r.Header.Get(a.Header) == a.Value
 		if a.RequireAll && !match {
-			h.sendHTML(w, r, 403, "")
+			h.sendHTML(w, r, http.StatusForbidden, "")
 			return "", false
 		}
 		if !a.RequireAll && match && r.Header.Get("Authorization") == "" {
@@ -39,7 +39,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request, anonOK bool) (st
 	}
 	if a.NoAuthWhenAnonymousAllowed && anonOK {
 		// httpd 2.4 rejects OK with a null user (mod_authz_svn_tests.py:325-330).
-		h.sendHTML(w, r, 500, "")
+		h.sendHTML(w, r, http.StatusInternalServerError, "")
 		return "", false
 	}
 	if a.Verify == nil || a.SatisfyAny && r.Header.Get("Authorization") == "" && anonOK {
@@ -48,7 +48,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request, anonOK bool) (st
 	name, pw, ok := r.BasicAuth()
 	if !ok || !a.Verify(name, pw) {
 		w.Header().Set("WWW-Authenticate", basicRealm)
-		h.sendHTML(w, r, 401, "")
+		h.sendHTML(w, r, http.StatusUnauthorized, "")
 		return "", false
 	}
 	return name, true
