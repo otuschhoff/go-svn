@@ -60,7 +60,8 @@ func (encoder *Encoder) WriteWindow(window Window) error {
 	}
 	instructions := encodeInstructions(window.Ops)
 	newData := window.NewData
-	if encoder.version == 1 {
+	switch encoder.version {
+	case 1:
 		var err error
 		instructions, err = encodeZlibSection(instructions, encoder.compression)
 		if err != nil {
@@ -70,7 +71,7 @@ func (encoder *Encoder) WriteWindow(window Window) error {
 		if err != nil {
 			return err
 		}
-	} else if encoder.version == 2 {
+	case 2:
 		instructions = encodeLZ4Section(instructions)
 		newData = encodeLZ4Section(newData)
 	}

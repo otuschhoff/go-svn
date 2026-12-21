@@ -211,7 +211,7 @@ func (client *Client) Relocate(ctx context.Context, targetPath, repositoryRoot s
 	if u := redirectedURL(session); u != "" {
 		expected = u
 	}
-	if strings.TrimSuffix(expected, "/") != root && !(strings.HasPrefix(repositoryRoot, "file://localhost/") && strings.Replace(repositoryRoot, "file://localhost/", "file:///", 1) == root) {
+	if strings.TrimSuffix(expected, "/") != root && (!strings.HasPrefix(repositoryRoot, "file://localhost/") || strings.Replace(repositoryRoot, "file://localhost/", "file:///", 1) != root) {
 		return svn.NewError(svn.ErrClientInvalidRelocation, fmt.Sprintf("'%s' is not the root of the repository", repositoryRoot))
 	}
 	if uuid != database.RepositoryUUID() {

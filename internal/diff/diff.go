@@ -165,10 +165,12 @@ func unified(ctx context.Context, output io.Writer, a, b []byte, options Options
 		}
 		for _, operation := range operations[start:end] {
 			prefix := byte(' ')
-			if operation.Kind == Delete {
+			switch operation.Kind {
+			case Delete:
 				prefix = '-'
-			} else if operation.Kind == Add {
+			case Add:
 				prefix = '+'
+			case Equal:
 			}
 			if err := ctx.Err(); err != nil {
 				return err

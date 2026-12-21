@@ -92,7 +92,8 @@ func record(svnPath, svnservePath, repository, output, operation string) error {
 	}
 	defer os.RemoveAll(configDir)
 
-	if operation == "info" {
+	switch operation {
+	case "info":
 		client := exec.CommandContext(ctx, svnPath,
 			"--non-interactive", "--no-auth-cache", "--config-dir", configDir,
 			"info", repositoryURL,
@@ -101,11 +102,11 @@ func record(svnPath, svnservePath, repository, output, operation string) error {
 		if clientErr != nil {
 			return fmt.Errorf("svn info: %w: %s", clientErr, clientOutput)
 		}
-	} else if operation == "read-matrix" {
+	case "read-matrix":
 		if err := runReadMatrix(ctx, repositoryURL); err != nil {
 			return err
 		}
-	} else {
+	default:
 		return fmt.Errorf("unknown operation %q", operation)
 	}
 

@@ -295,11 +295,12 @@ func driveMuccNode(ctx context.Context, parent delta.DirEditor, name string, bas
 		case ActionSetProperty:
 			if directory == nil && file == nil {
 				var err error
-				if node.kind == svn.NodeDir {
+				switch node.kind {
+				case svn.NodeDir:
 					directory, err = parent.OpenDirectory(ctx, name, base)
-				} else if node.kind == svn.NodeFile {
+				case svn.NodeFile:
 					file, err = parent.OpenFile(ctx, name, base)
-				} else {
+				case svn.NodeNone, svn.NodeUnknown, svn.NodeSymlink:
 					return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, name)
 				}
 				if err != nil {

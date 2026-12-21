@@ -140,15 +140,16 @@ func (q *request) report() error {
 		}
 	}
 	b := bufio.NewWriterSize(q, 32<<10)
-	if name == "replay-report" {
+	switch name {
+	case "replay-report":
 		if e := q.replay(b, &x); e != nil {
 			return e
 		}
-	} else if name == "update-report" {
+	case "update-report":
 		if e := q.update(b, &x); e != nil {
 			return e
 		}
-	} else {
+	default:
 		if q.name != "" {
 			if e := q.Reparent(q.ctx, q.URL()+"/"+uri(q.name)); e != nil {
 				return e

@@ -472,13 +472,14 @@ func assignTupleValue(item Item, code byte, values []any, valueIndex *int) error
 		if item.Kind != WordKind || item.Word != "true" && item.Word != "false" {
 			return malformed("tuple item is not a boolean")
 		}
-		if code == 'b' {
+		switch code {
+		case 'b':
 			pointer, ok := destination.(*bool)
 			if !ok {
 				return malformed("destination for b is %T", destination)
 			}
 			*pointer = item.Word == "true"
-		} else if code == 'B' {
+		case 'B':
 			pointer, ok := destination.(*uint64)
 			if !ok {
 				return malformed("destination for B is %T", destination)
@@ -488,7 +489,7 @@ func assignTupleValue(item Item, code byte, values []any, valueIndex *int) error
 			} else {
 				*pointer = 0
 			}
-		} else {
+		default:
 			pointer, ok := destination.(*TriState)
 			if !ok {
 				return malformed("destination for 3 is %T", destination)

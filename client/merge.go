@@ -436,9 +436,10 @@ func (m *mergeDriver) followMove(ctx context.Context, name, missing string) erro
 	var previous string
 	var moved svn.Revnum
 	err := m.base.GetLocationSegments(ctx, key, m.start, m.start, 0, func(s ra.LocationSegment) error {
-		if s.RangeEnd == m.start {
+		switch s.RangeEnd { //nolint:exhaustive // compares against dynamic revision bounds
+		case m.start:
 			moved = s.RangeStart
-		} else if s.RangeEnd == moved-1 {
+		case moved - 1:
 			previous = strings.TrimPrefix(s.Path, "/")
 		}
 		return nil

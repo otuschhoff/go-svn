@@ -237,7 +237,7 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 	}
 	propertiesChanged := !options.IgnoreProperties && !equalProps(oldNode.properties, newNode.properties)
 	textChanged := !bytes.Equal(oldNode.content, newNode.content) || oldExists != newExists || options.Git && (oldNode.incomingText || newNode.incomingText)
-	if !textChanged && !propertiesChanged && !(newNode.copied && (options.Git || options.NoDiffAdded)) {
+	if !textChanged && !propertiesChanged && (!newNode.copied || !options.Git && !options.NoDiffAdded) {
 		if options.workingCopy && newNode.kind == svn.NodeFile && newNode.copied && !options.PropertiesOnly && oldNode.labelSuffix == "" && newNode.labelSuffix == "" {
 			if _, err := fmt.Fprintf(output, "Index: %s\n===================================================================\n", displayName); err != nil {
 				return err

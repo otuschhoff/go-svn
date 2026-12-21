@@ -414,7 +414,7 @@ func (m *mergeDriver) fixDeletedSubtreeRanges(ctx context.Context, source *resol
 			parent = path.Dir(parent)
 		}
 		p, child := m.paths[parent], m.paths[name]
-		if p == nil || slices.Equal(p.remaining, child.remaining) && !(child.explicit && m.start < m.end) {
+		if p == nil || slices.Equal(p.remaining, child.remaining) && (!child.explicit || m.start >= m.end) {
 			continue
 		}
 		key := path.Join(source.path, name)
