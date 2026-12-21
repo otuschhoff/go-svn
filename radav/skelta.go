@@ -24,6 +24,8 @@ const (
 	encodingSvndiff       = "svndiff"
 	skeltaPrefetchWorkers = 4
 	maxPrefetchMemBytes   = 256 << 10
+	maxPrefetchCap        = maxPrefetchMemBytes + 1
+	minPrefetchCap        = 16 << 10
 	maxSkeltaFileBytes    = 4 << 30
 	fetchChunkSize        = 32 << 10
 	skeltaTempPattern     = "gosvn-skelta-*"
@@ -37,9 +39,12 @@ var fetchBufPool = sync.Pool{
 	},
 }
 
-//nolint:gochecknoglobals // process-wide sync.Pool for in-memory prefetched skelta bodies
+//nolint:gochecknoglobals // process-wide sync.Pool for bounded <=256 KiB+1 skelta prefetch slices
 var prefetchBufPool = sync.Pool{
-	New: func() any { return new(bytes.Buffer) },
+	New: func() any {
+		buf := make([]byte, 0, minPrefetchCap)
+		return &buf
+	},
 }
 
 func applyEncodedDelta(ctx context.Context, file delta.FileEditor, baseChecksum, encoded string) error {
@@ -122,17 +127,21 @@ func applyDeltaBody(ctx context.Context, file delta.FileEditor, baseChecksum, co
 type prefetchedSkelta struct {
 	done        chan struct{}
 	contentType string
-	mem         *bytes.Buffer
+	mem         *[]byte
 	spill       *os.File
 	err         error
 }
 
+func releasePrefetchBuf(bufPtr *[]byte) {
+	if bufPtr != nil && cap(*bufPtr) <= maxPrefetchCap {
+		*bufPtr = (*bufPtr)[:0]
+		prefetchBufPool.Put(bufPtr)
+	}
+}
+
 func (p *prefetchedSkelta) close() {
 	if p.mem != nil {
-		if p.mem.Cap() <= maxPrefetchMemBytes+fetchChunkSize {
-			p.mem.Reset()
-			prefetchBufPool.Put(p.mem)
-		}
+		releasePrefetchBuf(p.mem)
 		p.mem = nil
 	}
 	if p.spill != nil {
@@ -188,9 +197,11 @@ func (session *Session) flushBatchConcurrently(ctx context.Context, batch []edit
 		if slots[i].err != nil {
 			return slots[i].err
 		}
-		var reader io.Reader = slots[i].mem
+		var reader io.Reader
 		if slots[i].spill != nil {
 			reader = slots[i].spill
+		} else {
+			reader = bytes.NewReader(*slots[i].mem)
 		}
 		err := applyDeltaBody(ctx, node.file, node.baseChecksum, slots[i].contentType, reader)
 		slots[i].close()
@@ -204,6 +215,34 @@ func (session *Session) flushBatchConcurrently(ctx context.Context, batch []edit
 	return nil
 }
 
+func readPrefetchHead(r io.Reader, contentLength int64, bufPtr *[]byte) error {
+	b := (*bufPtr)[:0]
+	if contentLength > 0 {
+		if want := int(min(contentLength+1, int64(maxPrefetchCap))); cap(b) < want {
+			b = make([]byte, 0, want)
+		}
+	}
+	for len(b) < maxPrefetchCap {
+		if len(b) == cap(b) {
+			nextCap := min(max(2*cap(b), minPrefetchCap), maxPrefetchCap)
+			grown := make([]byte, len(b), nextCap)
+			copy(grown, b)
+			b = grown
+		}
+		n, err := r.Read(b[len(b):min(cap(b), maxPrefetchCap)])
+		b = b[:len(b)+n]
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			*bufPtr = b
+			return fmt.Errorf("read prefetch head: %w", err)
+		}
+	}
+	*bufPtr = b
+	return nil
+}
+
 func (p *prefetchedSkelta) prefetch(ctx context.Context, session *Session, href, deltaBase string) {
 	response, err := session.openDeltaResponse(ctx, href, deltaBase) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
 	if err != nil {
@@ -213,29 +252,22 @@ func (p *prefetchedSkelta) prefetch(ctx context.Context, session *Session, href,
 	defer drainAndClose(response.Body)
 	p.contentType = response.Header.Get("Content-Type")
 
-	buf, ok := prefetchBufPool.Get().(*bytes.Buffer)
-	if !ok || buf == nil {
-		buf = new(bytes.Buffer)
+	bufPtr, ok := prefetchBufPool.Get().(*[]byte)
+	if !ok || bufPtr == nil {
+		b := make([]byte, 0, minPrefetchCap)
+		bufPtr = &b
 	}
-	buf.Reset()
-	if _, copyErr := io.CopyN(buf, response.Body, maxPrefetchMemBytes+1); copyErr != nil && !errors.Is(copyErr, io.EOF) {
-		if buf.Cap() <= maxPrefetchMemBytes+fetchChunkSize {
-			buf.Reset()
-			prefetchBufPool.Put(buf)
-		}
-		p.err = fmt.Errorf("prefetch skelta body: %w", copyErr)
+	if readErr := readPrefetchHead(response.Body, response.ContentLength, bufPtr); readErr != nil {
+		releasePrefetchBuf(bufPtr)
+		p.err = readErr
 		return
 	}
-	if buf.Len() <= maxPrefetchMemBytes {
-		p.mem = buf
+	if len(*bufPtr) <= maxPrefetchMemBytes {
+		p.mem = bufPtr
 		return
 	}
-	head := buf.Bytes()
-	p.spillToTemp(head, response.Body)
-	if buf.Cap() <= maxPrefetchMemBytes+fetchChunkSize {
-		buf.Reset()
-		prefetchBufPool.Put(buf)
-	}
+	p.spillToTemp(*bufPtr, response.Body)
+	releasePrefetchBuf(bufPtr)
 }
 
 func (p *prefetchedSkelta) spillToTemp(head []byte, rest io.Reader) {

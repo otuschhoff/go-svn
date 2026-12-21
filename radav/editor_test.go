@@ -396,3 +396,50 @@ func TestCheckedInHrefScopingSpillAndAbortCleanup(t *testing.T) {
 		t.Fatalf("AbortEdit received canceled context: %v", ed.abortCtxErr)
 	}
 }
+
+func TestPrefetchBufferCapAndPoolReuse(t *testing.T) {
+	exact256K := strings.Repeat("a", maxPrefetchMemBytes)
+	spillInput := strings.Repeat("b", maxPrefetchMemBytes+4096)
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+		cl      int64
+		wantLen int
+	}{
+		{"chunked-exact-256k", exact256K, -1, maxPrefetchMemBytes},
+		{"known-len-exact-256k", exact256K, int64(len(exact256K)), maxPrefetchMemBytes},
+		{"chunked-spill-head", spillInput, -1, maxPrefetchCap},
+	} {
+		buf := make([]byte, 0, minPrefetchCap)
+		if err := readPrefetchHead(strings.NewReader(tc.payload), tc.cl, &buf); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(buf) != tc.wantLen || cap(buf) > maxPrefetchCap {
+			t.Fatalf("%s: len=%d cap=%d (maxCap=%d)", tc.name, len(buf), cap(buf), maxPrefetchCap)
+		}
+		releasePrefetchBuf(&buf)
+	}
+
+	// Verify releasePrefetchBuf retains maxPrefetchCap buffers and warm reads make 0 heap allocations.
+	warm := make([]byte, 0, maxPrefetchCap)
+	var reader strings.Reader
+	allocs := testing.AllocsPerRun(50, func() {
+		reader.Reset(spillInput)
+		if err := readPrefetchHead(&reader, -1, &warm); err != nil {
+			t.Fatal(err)
+		}
+		if cap(warm) != maxPrefetchCap {
+			t.Fatalf("cap=%d, want %d", cap(warm), maxPrefetchCap)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op on warm 256 KiB+1 prefetch head, got %v", allocs)
+	}
+
+	// Verify releasePrefetchBuf resets and retains maxPrefetchCap buffers.
+	releasePrefetchBuf(&warm)
+	if len(warm) != 0 || cap(warm) != maxPrefetchCap {
+		t.Fatalf("after releasePrefetchBuf: len=%d cap=%d", len(warm), cap(warm))
+	}
+}
