@@ -262,7 +262,7 @@ func (p *prefetchedSkelta) spillToTemp(head []byte, rest io.Reader) {
 		return
 	}
 	if written > limit {
-		p.err = fmt.Errorf("%w: skelta response exceeds %d bytes", svn.ErrRADAVMalformedData, maxSkeltaFileBytes)
+		p.err = fmt.Errorf("%w: skelta response exceeds %d bytes", svn.ErrRADAVMalformedData, int64(maxSkeltaFileBytes))
 		cleanup()
 		return
 	}
