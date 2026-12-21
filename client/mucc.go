@@ -241,11 +241,12 @@ func driveMuccNode(ctx context.Context, parent delta.DirEditor, name string, bas
 				return nil, fmt.Errorf("%w: duplicate add for %s", svn.ErrIncorrectParams, name)
 			}
 			var err error
-			if node.kind == svn.NodeDir && action.AllowExisting {
+			switch {
+			case node.kind == svn.NodeDir && action.AllowExisting:
 				directory, err = parent.OpenDirectory(ctx, name, base)
-			} else if node.kind != svn.NodeNone {
+			case node.kind != svn.NodeNone:
 				return nil, svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("File already exists: path '/%s'", name))
-			} else {
+			default:
 				directory, err = parent.AddDirectory(ctx, name, nil)
 			}
 			if err != nil {

@@ -55,106 +55,163 @@ func newAuthRoundTripper(transport http.RoundTripper, baton *auth.Baton) http.Ro
 }
 
 func (roundTripper *authRoundTripper) RoundTrip(original *http.Request) (*http.Response, error) {
-	originKey := authOriginKey(original.URL.Scheme, original.URL.Host)
-	originLock := roundTripper.originLock(originKey)
-	originLock.Lock()
-	defer originLock.Unlock()
 	if original.Body != nil {
-		defer original.Body.Close()
+		defer func() { _ = original.Body.Close() }()
 	}
+	originKey := authOriginKey(original.URL.Scheme, original.URL.Host)
+	proxyKey := "proxy|" + originKey
+	originState, proxyState := roundTripper.state(originKey), roundTripper.state(proxyKey)
+	request, err := roundTripper.prepareRequest(original, originKey, proxyKey, originState, proxyState)
+	if err != nil {
+		return nil, err
+	}
+	rejected := map[bool][]*auth.Credentials{false: nil, true: nil}
+	for range maxAuthAttempts {
+		response, rtErr := roundTripper.transport.RoundTrip(request)
+		if rtErr != nil {
+			return nil, fmt.Errorf("http round trip: %w", rtErr)
+		}
+		proxy := response.StatusCode == http.StatusProxyAuthRequired
+		if response.StatusCode != http.StatusUnauthorized && !proxy {
+			roundTripper.recordAuthSuccess(request.Context(), response, originKey, proxyKey, originState, proxyState)
+			return response, nil
+		}
+		nextState, retry, chErr := roundTripper.handleChallenge(request, response, originKey, proxyKey, originState, proxyState, proxy, rejected)
+		if chErr != nil || !retry {
+			return response, chErr
+		}
+		if proxy {
+			proxyState = nextState
+		} else {
+			originState = nextState
+		}
+		if request, err = roundTripper.prepareRequest(original, originKey, proxyKey, originState, proxyState); err != nil {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("%w: too many HTTP authentication attempts", svn.ErrRANotAuthorized)
+}
+
+func (roundTripper *authRoundTripper) prepareRequest(original *http.Request, originKey, proxyKey string, originState, proxyState *authState) (*http.Request, error) {
 	request, err := cloneAuthRequest(original)
 	if err != nil {
 		return nil, err
 	}
-	proxyKey := "proxy|" + originKey
-	originState := roundTripper.state(originKey)
-	proxyState := roundTripper.state(proxyKey)
 	if originState != nil {
-		if err := roundTripper.authorize(request, originState, false); err != nil {
+		if err := roundTripper.authorizeWithNonce(request, originKey, originState, false); err != nil {
 			return nil, err
 		}
 	}
 	if proxyState != nil {
-		if err := roundTripper.authorize(request, proxyState, true); err != nil {
+		if err := roundTripper.authorizeWithNonce(request, proxyKey, proxyState, true); err != nil {
 			return nil, err
 		}
 	}
-	rejected := map[bool][]*auth.Credentials{false: nil, true: nil}
-	for attempt := 0; attempt < maxAuthAttempts; attempt++ {
-		response, err := roundTripper.transport.RoundTrip(request)
-		if err != nil {
-			return nil, err
+	return request, nil
+}
+
+func (roundTripper *authRoundTripper) authorizeWithNonce(request *http.Request, key string, state *authState, proxy bool) error {
+	if state.challenge.scheme == "digest" {
+		roundTripper.mutex.Lock()
+		if stored := roundTripper.states[key]; stored != nil && stored.challenge.parameters["nonce"] == state.challenge.parameters["nonce"] {
+			stored.nonceCount++
+			state.nonceCount = stored.nonceCount - 1
 		}
-		proxy := response.StatusCode == http.StatusProxyAuthRequired
-		if response.StatusCode != http.StatusUnauthorized && !proxy {
-			if originState != nil {
-				roundTripper.applyNextNonce(response, originState, false)
-				if response.StatusCode < 400 && originState.credentials.MaySave {
-					roundTripper.auth.Accepted(request.Context(), originState.credentials)
-					saved := *originState.credentials
-					saved.MaySave = false
-					originState.credentials = &saved
-				}
-				roundTripper.remember(originKey, originState)
-			}
-			if proxyState != nil {
-				roundTripper.applyNextNonce(response, proxyState, true)
-				roundTripper.remember(proxyKey, proxyState)
-			}
-			return response, nil
+		roundTripper.mutex.Unlock()
+	}
+	return roundTripper.authorize(request, state, proxy)
+}
+
+func (roundTripper *authRoundTripper) recordAuthSuccess(ctx context.Context, response *http.Response, originKey, proxyKey string, originState, proxyState *authState) {
+	if originState != nil {
+		roundTripper.applyNextNonce(response, originState, false)
+		if response.StatusCode < http.StatusBadRequest && originState.credentials.MaySave {
+			roundTripper.auth.Accepted(ctx, originState.credentials)
+			saved := *originState.credentials
+			saved.MaySave = false
+			originState.credentials = &saved
 		}
-		header := "WWW-Authenticate"
-		state := originState
-		if proxy {
-			header = "Proxy-Authenticate"
-			state = proxyState
-		}
-		challenge, ok := selectAuthChallenge(parseAuthChallenges(response.Header.Values(header)))
-		if !ok {
-			return response, nil
-		}
-		stale := strings.EqualFold(challenge.parameters["stale"], "true")
-		reuse := stale && state != nil && state.challenge.scheme == challenge.scheme && state.challenge.parameters["realm"] == challenge.parameters["realm"]
-		if !reuse {
-			if state != nil && state.credentials != nil {
-				rejected[proxy] = append(rejected[proxy], state.credentials)
-			}
-			credentials, credentialErr := roundTripper.credentials(request.Context(), request, challenge, proxy, rejected[proxy])
-			if credentialErr != nil {
-				if errors.Is(credentialErr, svn.ErrAuthnProvidersExhausted) || errors.Is(credentialErr, svn.ErrAuthnNoProvider) || errors.Is(credentialErr, svn.ErrAuthnCredsUnavailable) {
-					drainAndClose(response.Body)
-					return nil, fmt.Errorf("%w: HTTP credentials exhausted for %s", svn.ErrRANotAuthorized, request.URL.Host)
-				}
-				drainAndClose(response.Body)
-				return nil, credentialErr
-			}
-			state = &authState{challenge: challenge, credentials: credentials}
-		} else {
-			state.challenge = challenge
-			state.nonceCount = 0
-		}
-		if proxy {
-			proxyState = state
-		} else {
-			originState = state
-		}
+		roundTripper.remember(originKey, originState)
+	}
+	if proxyState != nil {
+		roundTripper.applyNextNonce(response, proxyState, true)
+		roundTripper.remember(proxyKey, proxyState)
+	}
+}
+
+func (roundTripper *authRoundTripper) handleChallenge(
+	request *http.Request,
+	response *http.Response,
+	originKey, proxyKey string,
+	originState, proxyState *authState,
+	proxy bool,
+	rejected map[bool][]*auth.Credentials,
+) (*authState, bool, error) {
+	header, state, key := "WWW-Authenticate", originState, originKey
+	if proxy {
+		header, state, key = "Proxy-Authenticate", proxyState, proxyKey
+	}
+	challenge, ok := selectAuthChallenge(parseAuthChallenges(response.Header.Values(header)))
+	if !ok {
+		return nil, false, nil
+	}
+	originLock := roundTripper.originLock(originKey)
+	originLock.Lock()
+	defer originLock.Unlock()
+	// If a peer goroutine already refreshed credentials while we were in-flight, reuse them.
+	if latest := roundTripper.state(key); latest != nil && authStateChanged(state, latest) {
 		drainAndClose(response.Body)
-		request, err = cloneAuthRequest(original)
-		if err != nil {
-			return nil, err
-		}
-		if originState != nil {
-			if err := roundTripper.authorize(request, originState, false); err != nil {
-				return nil, err
-			}
-		}
-		if proxyState != nil {
-			if err := roundTripper.authorize(request, proxyState, true); err != nil {
-				return nil, err
-			}
-		}
+		return latest, true, nil
 	}
-	return nil, fmt.Errorf("%w: too many HTTP authentication attempts", svn.ErrRANotAuthorized)
+	nextState, err := roundTripper.resolveChallengeState(request, challenge, state, proxy, rejected)
+	if err != nil {
+		drainAndClose(response.Body)
+		return nil, false, err
+	}
+	roundTripper.remember(key, nextState)
+	drainAndClose(response.Body)
+	return nextState, true, nil
+}
+
+func authStateChanged(prev, latest *authState) bool {
+	if prev == nil {
+		return latest != nil
+	}
+	if latest.challenge.scheme != prev.challenge.scheme || latest.challenge.parameters["nonce"] != prev.challenge.parameters["nonce"] {
+		return true
+	}
+	return prev.credentials != latest.credentials &&
+		(prev.credentials == nil || latest.credentials == nil ||
+			prev.credentials.Username != latest.credentials.Username ||
+			prev.credentials.Password != latest.credentials.Password)
+}
+
+func (roundTripper *authRoundTripper) resolveChallengeState(
+	request *http.Request,
+	challenge authChallenge,
+	state *authState,
+	proxy bool,
+	rejected map[bool][]*auth.Credentials,
+) (*authState, error) {
+	stale := strings.EqualFold(challenge.parameters["stale"], "true")
+	reuse := stale && state != nil && state.challenge.scheme == challenge.scheme && state.challenge.parameters["realm"] == challenge.parameters["realm"]
+	if reuse {
+		reused := *state
+		reused.challenge = challenge
+		reused.nonceCount = 0
+		return &reused, nil
+	}
+	if state != nil && state.credentials != nil {
+		rejected[proxy] = append(rejected[proxy], state.credentials)
+	}
+	credentials, err := roundTripper.credentials(request.Context(), request, challenge, proxy, rejected[proxy])
+	if err != nil {
+		if errors.Is(err, svn.ErrAuthnProvidersExhausted) || errors.Is(err, svn.ErrAuthnNoProvider) || errors.Is(err, svn.ErrAuthnCredsUnavailable) {
+			return nil, fmt.Errorf("%w: HTTP credentials exhausted for %s", svn.ErrRANotAuthorized, request.URL.Host)
+		}
+		return nil, err
+	}
+	return &authState{challenge: challenge, credentials: credentials}, nil
 }
 
 func (roundTripper *authRoundTripper) originLock(key string) *sync.Mutex {

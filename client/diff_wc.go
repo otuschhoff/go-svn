@@ -263,14 +263,15 @@ func (e *diffEditor) compareWorking(ctx context.Context, name string, remote dif
 	}
 	defer delete(w.pending, name)
 	var disk diffNode
-	if s != nil && w.local && (s.NodeStatus == wc.StatusMissing || s.NodeStatus == wc.StatusObstructed) {
+	switch {
+	case s != nil && w.local && (s.NodeStatus == wc.StatusMissing || s.NodeStatus == wc.StatusObstructed):
 		info, err := w.db.Info(ctx, s.Path)
 		if err != nil {
 			return err
 		}
 		disk = remote
 		disk.properties = info.WorkingProperties
-	} else if s != nil && e.options.baseOnly && s.NodeStatus != wc.StatusAdded && (s.NodeStatus != wc.StatusDeleted || w.deleted[name]) {
+	case s != nil && e.options.baseOnly && s.NodeStatus != wc.StatusAdded && (s.NodeStatus != wc.StatusDeleted || w.deleted[name]):
 		info, err := w.db.BaseInfo(ctx, s.Path)
 		if err != nil {
 			return err
@@ -286,7 +287,7 @@ func (e *diffEditor) compareWorking(ctx context.Context, name string, remote dif
 			return err
 		}
 		disk.content = buf.Bytes()
-	} else if s != nil && !e.options.baseOnly && s.NodeStatus != wc.StatusDeleted && s.NodeStatus != wc.StatusMissing {
+	case s != nil && !e.options.baseOnly && s.NodeStatus != wc.StatusDeleted && s.NodeStatus != wc.StatusMissing:
 		info, err := w.db.Info(ctx, s.Path)
 		if err != nil {
 			return err

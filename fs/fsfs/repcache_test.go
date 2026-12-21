@@ -6,7 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -70,7 +70,7 @@ func cacheNode(t *testing.T, f *FS, rev svn.Revnum, p string) NodeRevision {
 func TestRepSharing(t *testing.T) {
 	f := concurrentRepo(t)
 	data := make([]byte, 256<<10)
-	rand.New(rand.NewSource(42)).Read(data)
+	_, _ = rand.NewChaCha8([32]byte{42}).Read(data)
 	cacheCommit(t, f, data, "/a", "/b")
 	cacheCommit(t, f, data, "/c")
 	a := cacheNode(t, f, 1, "/a")

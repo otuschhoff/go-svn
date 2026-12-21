@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -220,291 +221,442 @@ func (reporter *updateReporter) requestBody() []byte {
 	return []byte(body.String())
 }
 
+const diffSkeltaFlushBatch = 50
+
+type editorDriver struct {
+	session       *Session
+	decoder       *xml.Decoder
+	editor        delta.Editor
+	operation     string
+	textDeltas    bool
+	explicitClose bool
+	skelta        bool
+	rootOpened    bool
+	reportEnded   bool
+	stack         []editorNode
+	pending       []editorNode
+}
+
 func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, editor delta.Editor, operation string, textDeltas bool) error {
-	explicitClose := operation == "replay"
-	// Serf processes inline deletions while skelta GETs are pending
-	// (libsvn_ra_serf/update.c:243-256,1846-1864). Queue batons, not bodies.
-	var pending []editorNode
-	flush := func() error {
-		for _, node := range pending {
-			if err := session.fetchDelta(ctx, node.file, node.checkedIn, node.deltaBase, node.baseChecksum); err != nil {
-				return err
-			}
-			if err := node.file.Close(ctx, nil); err != nil {
-				return err
-			}
-		}
-		clear(pending)
-		pending = pending[:0]
-		return nil
+	d := &editorDriver{
+		session:       session,
+		decoder:       decoder,
+		editor:        editor,
+		operation:     operation,
+		textDeltas:    textDeltas,
+		explicitClose: operation == "replay",
 	}
-	var stack []editorNode
-	var skelta bool
-	rootOpened, reportEnded := false, false
 	for {
-		token, err := decoder.Token()
-		if err == io.EOF {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("editor drive canceled: %w", err)
+		}
+		token, err := d.decoder.Token()
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
+			return fmt.Errorf("decode editor xml: %w", err)
+		}
+		if err := d.handleToken(ctx, token); err != nil {
 			return err
 		}
-		switch value := token.(type) {
-		case xml.CharData:
-			if explicitClose && strings.TrimSpace(string(value)) != "" {
-				return malformed("unexpected replay text")
-			}
-		case xml.StartElement:
-			if explicitClose {
-				if reportEnded {
-					return malformed("multiple replay reports")
-				}
-				if value.Name.Space != nsSVN {
-					if err := decoder.Skip(); err != nil {
-						return err
-					}
-					continue
-				}
-				if err := validateReplayCommand(decoder, value, stack); err != nil {
-					return err
-				}
-			}
-			if value.Name.Space == nsDAV && value.Name.Local == "href" {
-				if len(stack) > 0 && stack[len(stack)-1].file != nil {
-					var href string
-					if err := decoder.DecodeElement(&href, &value); err != nil {
-						return err
-					}
-					stack[len(stack)-1].checkedIn = strings.TrimSpace(href)
-				}
-				continue
-			}
-			if value.Name.Space != nsSVN {
-				continue
-			}
-			name := attribute(value, "name")
-			callbackName := name
-			if !explicitClose && len(stack) > 0 && stack[len(stack)-1].name != "" {
-				callbackName = path.Join(stack[len(stack)-1].name, name)
-			}
-			revision := revisionAttribute(value, "rev")
-			switch value.Name.Local {
-			case "update-report":
-				skelta = attribute(value, "send-all") != "true"
-			case "target-revision":
-				if err := editor.SetTargetRevision(ctx, revision); err != nil {
-					return err
-				}
-			case "open-root":
-				if rootOpened {
-					return malformed("multiple editor roots")
-				}
-				rootOpened = true
-				directory, err := editor.OpenRoot(ctx, revision)
-				if err != nil {
-					return err
-				}
-				stack = append(stack, editorNode{dir: directory})
-			case "open-directory":
-				if len(stack) == 0 && !explicitClose {
-					directory, err := editor.OpenRoot(ctx, revision)
-					if err != nil {
-						return err
-					}
-					stack = append(stack, editorNode{dir: directory})
-					continue
-				}
-				if len(stack) == 0 || stack[len(stack)-1].dir == nil {
-					return malformed("open-directory without parent")
-				}
-				directory, err := stack[len(stack)-1].dir.OpenDirectory(ctx, callbackName, revision)
-				if err != nil {
-					return err
-				}
-				stack = append(stack, editorNode{name: callbackName, dir: directory})
-			case "add-directory":
-				if len(stack) == 0 || stack[len(stack)-1].dir == nil {
-					return malformed("add-directory without parent")
-				}
-				directory, err := stack[len(stack)-1].dir.AddDirectory(ctx, callbackName, copySource(value))
-				if err != nil {
-					return err
-				}
-				stack = append(stack, editorNode{name: callbackName, dir: directory})
-			case "open-file":
-				if len(stack) == 0 || stack[len(stack)-1].dir == nil {
-					return malformed("open-file without parent")
-				}
-				file, err := stack[len(stack)-1].dir.OpenFile(ctx, callbackName, revision)
-				if err != nil {
-					return err
-				}
-				stack = append(stack, editorNode{name: callbackName, file: file, deltaBase: session.httpV2RevisionURL(revision, callbackName)})
-			case "add-file":
-				if len(stack) == 0 || stack[len(stack)-1].dir == nil {
-					return malformed("add-file without parent")
-				}
-				copyFrom := copySource(value)
-				file, err := stack[len(stack)-1].dir.AddFile(ctx, callbackName, copyFrom)
-				if err != nil {
-					return err
-				}
-				deltaBase := ""
-				if copyFrom != nil {
-					deltaBase = session.httpV2RevisionURL(copyFrom.Rev, strings.TrimPrefix(copyFrom.Path, "/"))
-				}
-				// libsvn_ra_serf/update.c:1622: skelta adds imply a GET.
-				stack = append(stack, editorNode{name: callbackName, file: file, deltaBase: deltaBase, fetchFile: skelta})
-			case "delete-entry":
-				if len(stack) == 0 || stack[len(stack)-1].dir == nil {
-					return malformed("delete-entry without parent")
-				}
-				if err := stack[len(stack)-1].dir.DeleteEntry(ctx, callbackName, revision); err != nil {
-					return err
-				}
-			case "absent-directory":
-				if err := stack[len(stack)-1].dir.AbsentDirectory(ctx, callbackName); err != nil {
-					return err
-				}
-			case "absent-file":
-				if err := stack[len(stack)-1].dir.AbsentFile(ctx, callbackName); err != nil {
-					return err
-				}
-			case "set-prop", "remove-prop", "change-dir-prop", "change-file-prop":
-				var text string
-				deleted := value.Name.Local == "remove-prop" || attribute(value, "del") != ""
-				if !deleted {
-					if err := decoder.DecodeElement(&text, &value); err != nil {
-						return err
-					}
-				}
-				var data []byte
-				if !deleted {
-					data = []byte(text)
-					if explicitClose || attribute(value, "encoding") == "base64" {
-						decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))
-						if err != nil {
-							return malformed("invalid property encoding")
-						}
-						data = decoded
-					}
-				}
-				if len(stack) == 0 {
-					return malformed("property without node")
-				}
-				if stack[len(stack)-1].file != nil {
-					if err := stack[len(stack)-1].file.ChangeProp(ctx, name, data); err != nil {
-						return err
-					}
-				} else if err := stack[len(stack)-1].dir.ChangeProp(ctx, name, data); err != nil {
-					return err
-				}
-			case "txdelta", "apply-textdelta":
-				if len(stack) == 0 || stack[len(stack)-1].file == nil {
-					return malformed("txdelta without file")
-				}
-				var text string
-				if err := decoder.DecodeElement(&text, &value); err != nil {
-					return err
-				}
-				checksum := attribute(value, "base-checksum")
-				if checksum == "" {
-					checksum = attribute(value, "checksum")
-				}
-				stack[len(stack)-1].fetchFile = false
-				if err := applyEncodedDelta(ctx, stack[len(stack)-1].file, checksum, text); err != nil {
-					return err
-				}
-			case "fetch-file":
-				if len(stack) == 0 || stack[len(stack)-1].file == nil {
-					return malformed("fetch-file without file")
-				}
-				stack[len(stack)-1].fetchFile = true
-				stack[len(stack)-1].baseChecksum = attribute(value, "base-checksum")
-			case "close-file":
-				if explicitClose {
-					if len(stack) == 0 || stack[len(stack)-1].file == nil {
-						return malformed("close-file without file")
-					}
-					node := stack[len(stack)-1]
-					stack = stack[:len(stack)-1]
-					var checksum *svn.Checksum
-					if raw := attribute(value, "checksum"); raw != "" {
-						parsed, err := svn.ParseChecksum(raw)
-						if err != nil {
-							return err
-						}
-						checksum = &parsed
-					}
-					if err := node.file.Close(ctx, checksum); err != nil {
-						return err
-					}
-				}
-			case "close-directory":
-				if explicitClose {
-					if len(stack) == 0 || stack[len(stack)-1].dir == nil {
-						return malformed("close-directory without directory")
-					}
-					node := stack[len(stack)-1]
-					stack = stack[:len(stack)-1]
-					if err := node.dir.Close(ctx); err != nil {
-						return err
-					}
-				}
-			}
-		case xml.EndElement:
-			if value.Name.Space != nsSVN {
-				continue
-			}
-			if explicitClose {
-				if value.Name.Local == "editor-report" {
-					reportEnded = true
-				}
-				continue
-			}
-			switch value.Name.Local {
-			case "open-file", "add-file":
-				node := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if node.fetchFile && !textDeltas {
-					h, err := node.file.ApplyTextDelta(ctx, nil)
-					if err != nil {
-						return err
-					}
-					if err := h.Close(); err != nil {
-						return err
-					}
-				} else if node.fetchFile {
-					pending = append(pending, node)
-					if operation != "diff" || len(pending) == 50 {
-						if err := flush(); err != nil {
-							return err
-						}
-					}
-					continue
-				}
-				if err := node.file.Close(ctx, nil); err != nil {
-					return err
-				}
-			case "open-directory", "add-directory", "open-root":
-				if err := flush(); err != nil {
-					return err
-				}
-				node := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if err := node.dir.Close(ctx); err != nil {
-					return err
-				}
-			}
-		}
 	}
-	if len(stack) != 0 {
+	if len(d.stack) != 0 {
 		return malformed("unclosed editor nodes")
 	}
-	if explicitClose {
+	if d.explicitClose {
 		return nil
 	}
-	return editor.CloseEdit(ctx)
+	if err := d.editor.CloseEdit(ctx); err != nil {
+		return fmt.Errorf("close edit: %w", err)
+	}
+	return nil
+}
+
+func (d *editorDriver) flush(ctx context.Context) error {
+	// Serf processes inline deletions while skelta GETs are pending
+	// (libsvn_ra_serf/update.c:243-256,1846-1864). Queue batons, not bodies.
+	for _, node := range d.pending {
+		if err := d.session.fetchDelta(ctx, node.file, node.checkedIn, node.deltaBase, node.baseChecksum); err != nil {
+			return err
+		}
+		if err := node.file.Close(ctx, nil); err != nil {
+			return fmt.Errorf("close fetched file: %w", err)
+		}
+	}
+	clear(d.pending)
+	d.pending = d.pending[:0]
+	return nil
+}
+
+func (d *editorDriver) parentDir(action string) (delta.DirEditor, error) {
+	if len(d.stack) == 0 || d.stack[len(d.stack)-1].dir == nil {
+		return nil, malformed("%s without parent", action)
+	}
+	return d.stack[len(d.stack)-1].dir, nil
+}
+
+func (d *editorDriver) topFile(action string) (*editorNode, error) {
+	if len(d.stack) == 0 || d.stack[len(d.stack)-1].file == nil {
+		return nil, malformed("%s without file", action)
+	}
+	return &d.stack[len(d.stack)-1], nil
+}
+
+func (d *editorDriver) handleToken(ctx context.Context, token xml.Token) error {
+	switch value := token.(type) {
+	case xml.CharData:
+		if d.explicitClose && strings.TrimSpace(string(value)) != "" {
+			return malformed("unexpected replay text")
+		}
+	case xml.StartElement:
+		return d.handleStartElement(ctx, value)
+	case xml.EndElement:
+		return d.handleEndElement(ctx, value)
+	}
+	return nil
+}
+
+func (d *editorDriver) handleStartElement(ctx context.Context, value xml.StartElement) error {
+	if d.explicitClose {
+		skip, err := d.validateReplayStart(value)
+		if err != nil || skip {
+			return err
+		}
+	}
+	if value.Name.Space == nsDAV && value.Name.Local == "href" {
+		return d.handleHref(value)
+	}
+	if value.Name.Space != nsSVN {
+		return nil
+	}
+	return d.handleSVNStart(ctx, value)
+}
+
+func (d *editorDriver) validateReplayStart(value xml.StartElement) (bool, error) {
+	if d.reportEnded {
+		return false, malformed("multiple replay reports")
+	}
+	if value.Name.Space != nsSVN {
+		if err := d.decoder.Skip(); err != nil {
+			return false, fmt.Errorf("skip replay element: %w", err)
+		}
+		return true, nil
+	}
+	return false, validateReplayCommand(d.decoder, value, d.stack)
+}
+
+func (d *editorDriver) handleHref(value xml.StartElement) error {
+	if len(d.stack) == 0 || d.stack[len(d.stack)-1].file == nil {
+		return nil
+	}
+	var href string
+	if err := d.decoder.DecodeElement(&href, &value); err != nil {
+		return fmt.Errorf("decode href: %w", err)
+	}
+	d.stack[len(d.stack)-1].checkedIn = strings.TrimSpace(href)
+	return nil
+}
+
+func (d *editorDriver) handleSVNStart(ctx context.Context, value xml.StartElement) error {
+	name := attribute(value, "name")
+	callbackName := name
+	if !d.explicitClose && len(d.stack) > 0 && d.stack[len(d.stack)-1].name != "" {
+		callbackName = path.Join(d.stack[len(d.stack)-1].name, name)
+	}
+	revision := revisionAttribute(value, "rev")
+	switch value.Name.Local {
+	case "update-report":
+		d.skelta = attribute(value, "send-all") != "true"
+		return nil
+	case "target-revision":
+		if err := d.editor.SetTargetRevision(ctx, revision); err != nil {
+			return fmt.Errorf("set target revision: %w", err)
+		}
+		return nil
+	case "open-root", "open-directory", "add-directory":
+		return d.handleDirStart(ctx, value, callbackName, revision)
+	case "open-file", "add-file":
+		return d.handleFileStart(ctx, value, callbackName, revision)
+	case "delete-entry", "absent-directory", "absent-file":
+		return d.handleDirEntryStart(ctx, value.Name.Local, callbackName, revision)
+	case "set-prop", "remove-prop", "change-dir-prop", "change-file-prop":
+		return d.handlePropStart(ctx, value, name)
+	case "txdelta", "apply-textdelta":
+		return d.handleDeltaStart(ctx, value)
+	case "fetch-file":
+		node, err := d.topFile("fetch-file")
+		if err != nil {
+			return err
+		}
+		node.fetchFile = true
+		node.baseChecksum = attribute(value, "base-checksum")
+		return nil
+	case "close-file", "close-directory":
+		return d.handleExplicitClose(ctx, value)
+	default:
+		return nil
+	}
+}
+
+func (d *editorDriver) handleDirStart(ctx context.Context, value xml.StartElement, callbackName string, revision svn.Revnum) error {
+	switch value.Name.Local {
+	case "open-root":
+		return d.openRootDir(ctx, revision)
+	case "open-directory":
+		return d.openSubDir(ctx, callbackName, revision)
+	case "add-directory":
+		parent, err := d.parentDir("add-directory")
+		if err != nil {
+			return err
+		}
+		directory, err := parent.AddDirectory(ctx, callbackName, copySource(value))
+		if err != nil {
+			return fmt.Errorf("add directory %s: %w", callbackName, err)
+		}
+		d.stack = append(d.stack, editorNode{name: callbackName, dir: directory})
+	}
+	return nil
+}
+
+func (d *editorDriver) openRootDir(ctx context.Context, revision svn.Revnum) error {
+	if d.rootOpened {
+		return malformed("multiple editor roots")
+	}
+	d.rootOpened = true
+	directory, err := d.editor.OpenRoot(ctx, revision)
+	if err != nil {
+		return fmt.Errorf("open root: %w", err)
+	}
+	d.stack = append(d.stack, editorNode{dir: directory})
+	return nil
+}
+
+func (d *editorDriver) openSubDir(ctx context.Context, callbackName string, revision svn.Revnum) error {
+	if len(d.stack) == 0 && !d.explicitClose {
+		directory, err := d.editor.OpenRoot(ctx, revision)
+		if err != nil {
+			return fmt.Errorf("open root directory: %w", err)
+		}
+		d.stack = append(d.stack, editorNode{dir: directory})
+		return nil
+	}
+	parent, err := d.parentDir("open-directory")
+	if err != nil {
+		return err
+	}
+	directory, err := parent.OpenDirectory(ctx, callbackName, revision)
+	if err != nil {
+		return fmt.Errorf("open directory %s: %w", callbackName, err)
+	}
+	d.stack = append(d.stack, editorNode{name: callbackName, dir: directory})
+	return nil
+}
+
+func (d *editorDriver) handleFileStart(ctx context.Context, value xml.StartElement, callbackName string, revision svn.Revnum) error {
+	parent, err := d.parentDir(value.Name.Local)
+	if err != nil {
+		return err
+	}
+	if value.Name.Local == "open-file" {
+		file, openErr := parent.OpenFile(ctx, callbackName, revision)
+		if openErr != nil {
+			return fmt.Errorf("open file %s: %w", callbackName, openErr)
+		}
+		d.stack = append(d.stack, editorNode{name: callbackName, file: file, deltaBase: d.session.httpV2RevisionURL(revision, callbackName)})
+		return nil
+	}
+	copyFrom := copySource(value)
+	file, addErr := parent.AddFile(ctx, callbackName, copyFrom)
+	if addErr != nil {
+		return fmt.Errorf("add file %s: %w", callbackName, addErr)
+	}
+	deltaBase := ""
+	if copyFrom != nil {
+		deltaBase = d.session.httpV2RevisionURL(copyFrom.Rev, strings.TrimPrefix(copyFrom.Path, "/"))
+	}
+	// libsvn_ra_serf/update.c:1622: skelta adds imply a GET.
+	d.stack = append(d.stack, editorNode{name: callbackName, file: file, deltaBase: deltaBase, fetchFile: d.skelta})
+	return nil
+}
+
+func (d *editorDriver) handleDirEntryStart(ctx context.Context, local, callbackName string, revision svn.Revnum) error {
+	parent, err := d.parentDir(local)
+	if err != nil {
+		return err
+	}
+	switch local {
+	case "delete-entry":
+		if err := parent.DeleteEntry(ctx, callbackName, revision); err != nil {
+			return fmt.Errorf("delete entry %s: %w", callbackName, err)
+		}
+	case "absent-directory":
+		if err := parent.AbsentDirectory(ctx, callbackName); err != nil {
+			return fmt.Errorf("absent directory %s: %w", callbackName, err)
+		}
+	case "absent-file":
+		if err := parent.AbsentFile(ctx, callbackName); err != nil {
+			return fmt.Errorf("absent file %s: %w", callbackName, err)
+		}
+	}
+	return nil
+}
+
+func (d *editorDriver) decodePropValue(value xml.StartElement, name string) ([]byte, error) {
+	if value.Name.Local == "remove-prop" || attribute(value, "del") != "" {
+		return nil, nil
+	}
+	var text string
+	if err := d.decoder.DecodeElement(&text, &value); err != nil {
+		return nil, fmt.Errorf("decode property %s: %w", name, err)
+	}
+	if !d.explicitClose && attribute(value, "encoding") != "base64" {
+		return []byte(text), nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))
+	if err != nil {
+		return nil, malformed("invalid property encoding")
+	}
+	return decoded, nil
+}
+
+func (d *editorDriver) handlePropStart(ctx context.Context, value xml.StartElement, name string) error {
+	data, err := d.decodePropValue(value, name)
+	if err != nil {
+		return err
+	}
+	if len(d.stack) == 0 {
+		return malformed("property without node")
+	}
+	top := d.stack[len(d.stack)-1]
+	if top.file != nil {
+		if err := top.file.ChangeProp(ctx, name, data); err != nil {
+			return fmt.Errorf("change file prop %s: %w", name, err)
+		}
+		return nil
+	}
+	if err := top.dir.ChangeProp(ctx, name, data); err != nil {
+		return fmt.Errorf("change dir prop %s: %w", name, err)
+	}
+	return nil
+}
+
+func (d *editorDriver) handleDeltaStart(ctx context.Context, value xml.StartElement) error {
+	node, err := d.topFile("txdelta")
+	if err != nil {
+		return err
+	}
+	var text string
+	if err := d.decoder.DecodeElement(&text, &value); err != nil {
+		return fmt.Errorf("decode txdelta: %w", err)
+	}
+	checksum := attribute(value, "base-checksum")
+	if checksum == "" {
+		checksum = attribute(value, "checksum")
+	}
+	node.fetchFile = false
+	return applyEncodedDelta(ctx, node.file, checksum, text)
+}
+
+func (d *editorDriver) handleExplicitClose(ctx context.Context, value xml.StartElement) error {
+	if !d.explicitClose {
+		return nil
+	}
+	if value.Name.Local == "close-file" {
+		return d.closeExplicitFile(ctx, value)
+	}
+	if _, err := d.parentDir("close-directory"); err != nil {
+		return err
+	}
+	node := d.stack[len(d.stack)-1]
+	d.stack = d.stack[:len(d.stack)-1]
+	if err := node.dir.Close(ctx); err != nil {
+		return fmt.Errorf("close directory: %w", err)
+	}
+	return nil
+}
+
+func (d *editorDriver) closeExplicitFile(ctx context.Context, value xml.StartElement) error {
+	if _, err := d.topFile("close-file"); err != nil {
+		return err
+	}
+	node := d.stack[len(d.stack)-1]
+	d.stack = d.stack[:len(d.stack)-1]
+	var checksum *svn.Checksum
+	if raw := attribute(value, "checksum"); raw != "" {
+		parsed, err := svn.ParseChecksum(raw)
+		if err != nil {
+			return fmt.Errorf("parse close-file checksum: %w", err)
+		}
+		checksum = &parsed
+	}
+	if err := node.file.Close(ctx, checksum); err != nil {
+		return fmt.Errorf("close file: %w", err)
+	}
+	return nil
+}
+
+func (d *editorDriver) handleEndElement(ctx context.Context, value xml.EndElement) error {
+	if value.Name.Space != nsSVN {
+		return nil
+	}
+	if d.explicitClose {
+		if value.Name.Local == "editor-report" {
+			d.reportEnded = true
+		}
+		return nil
+	}
+	switch value.Name.Local {
+	case "open-file", "add-file":
+		if _, err := d.topFile(value.Name.Local); err != nil {
+			return err
+		}
+		node := d.stack[len(d.stack)-1]
+		d.stack = d.stack[:len(d.stack)-1]
+		return d.finishFile(ctx, node)
+	case "open-directory", "add-directory", "open-root":
+		if err := d.flush(ctx); err != nil {
+			return err
+		}
+		if _, err := d.parentDir(value.Name.Local); err != nil {
+			return err
+		}
+		node := d.stack[len(d.stack)-1]
+		d.stack = d.stack[:len(d.stack)-1]
+		if err := node.dir.Close(ctx); err != nil {
+			return fmt.Errorf("close directory: %w", err)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (d *editorDriver) finishFile(ctx context.Context, node editorNode) error {
+	if node.fetchFile && !d.textDeltas {
+		h, err := node.file.ApplyTextDelta(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("apply empty text delta: %w", err)
+		}
+		if err := h.Close(); err != nil {
+			return fmt.Errorf("close empty text delta: %w", err)
+		}
+		if err := node.file.Close(ctx, nil); err != nil {
+			return fmt.Errorf("close file: %w", err)
+		}
+		return nil
+	}
+	if node.fetchFile {
+		d.pending = append(d.pending, node)
+		if d.operation != "diff" || len(d.pending) == diffSkeltaFlushBatch {
+			return d.flush(ctx)
+		}
+		return nil
+	}
+	if err := node.file.Close(ctx, nil); err != nil {
+		return fmt.Errorf("close file: %w", err)
+	}
+	return nil
 }
 
 func applyEncodedDelta(ctx context.Context, file delta.FileEditor, baseChecksum, encoded string) error {

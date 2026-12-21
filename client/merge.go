@@ -786,14 +786,15 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 	}
 	if info == nil || info.Schedule == wc.ScheduleDelete || info.Presence == wc.PresenceNotPresent {
 		reason := "missing"
-		if info != nil && info.Schedule == wc.ScheduleDelete {
+		switch {
+		case info != nil && info.Schedule == wc.ScheduleDelete:
 			reason = "deleted"
 			if info.MovedTo != "" && info.OperationDepth > 1 && info.CopyFromPath != "" {
 				reason = "moved-away"
 			}
-		} else if stat != nil {
+		case stat != nil:
 			return m.skip(name, '~')
-		} else if name != "." {
+		case name != ".":
 			parent, err := database.Info(ctx, filepath.Dir(local))
 			if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
 				return err
