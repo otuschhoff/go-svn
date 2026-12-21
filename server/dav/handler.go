@@ -192,8 +192,33 @@ func (h *Handler) sendHTML(w http.ResponseWriter, r *http.Request, status int, e
 `, status, message, message, detail, separator)
 }
 
+type responseTracker struct {
+	http.ResponseWriter
+	committed bool
+}
+
+func (rt *responseTracker) WriteHeader(statusCode int) {
+	rt.committed = true
+	rt.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (rt *responseTracker) Write(p []byte) (int, error) {
+	rt.committed = true
+	n, err := rt.ResponseWriter.Write(p)
+	if err != nil {
+		return n, fmt.Errorf("write response: %w", err)
+	}
+	return n, nil
+}
+
+func (rt *responseTracker) Unwrap() http.ResponseWriter {
+	return rt.ResponseWriter
+}
+
 // ServeHTTP opens a separate authenticated RA session for each request.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rt := &responseTracker{ResponseWriter: w}
+	w = rt
 	defer func() {
 		rec := recover()
 		if rec == nil {
@@ -203,10 +228,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 		// Never log raw panic values or request headers/credentials.
-		if h.Logger != nil {
-			h.Logger.Error("dav: request panic")
+		logger := h.Logger
+		if logger == nil {
+			logger = slog.Default()
 		}
-		h.sendHTML(w, r, http.StatusInternalServerError, "")
+		logger.Error("dav: request panic")
+		if rt.committed {
+			panic(http.ErrAbortHandler)
+		}
+		hdr := rt.Header()
+		hdr.Del("Content-Length")
+		hdr.Del("Content-Encoding")
+		hdr.Del("Content-Disposition")
+		hdr.Del("ETag")
+		hdr.Del("Last-Modified")
+		hdr.Del("Accept-Ranges")
+		h.sendHTML(rt, r, http.StatusInternalServerError, "")
 	}()
 	if h.MaxRequestSize > 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, h.MaxRequestSize)

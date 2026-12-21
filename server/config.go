@@ -106,6 +106,8 @@ type configPool[T any] struct {
 	inflight map[[2]configStamp]*configCall[T]
 }
 
+var errConfigParseAborted = errors.New("config parse aborted")
+
 func (p *configPool[T]) get(file, groups configData, parse func() (*T, error)) (*T, error) {
 	key := [2]configStamp{file.stamp, groups.stamp}
 	p.mu.Lock()
@@ -125,25 +127,36 @@ func (p *configPool[T]) get(file, groups configData, parse func() (*T, error)) (
 	p.inflight[key] = call
 	p.mu.Unlock()
 
-	call.val, call.err = parse()
+	completed := false
+	defer func() {
+		p.mu.Lock()
+		delete(p.inflight, key)
+		if !completed {
+			call.val = nil
+			call.err = errConfigParseAborted
+		} else if call.err == nil && call.val != nil {
+			p.storeLocked(key, call.val)
+		}
+		p.mu.Unlock()
+		close(call.done)
+	}()
 
-	p.mu.Lock()
-	delete(p.inflight, key)
-	if call.err == nil && call.val != nil {
-		if p.entries == nil {
-			p.entries = make(map[[2]configStamp]*T)
-		}
-		if len(p.entries) >= maxConfigPoolEntries {
-			for k := range p.entries {
-				delete(p.entries, k)
-				break
-			}
-		}
-		p.entries[key] = call.val
-	}
-	p.mu.Unlock()
-	close(call.done)
+	call.val, call.err = parse()
+	completed = true
 	return call.val, call.err
+}
+
+func (p *configPool[T]) storeLocked(key [2]configStamp, val *T) {
+	if p.entries == nil {
+		p.entries = make(map[[2]configStamp]*T)
+	}
+	if len(p.entries) >= maxConfigPoolEntries {
+		for k := range p.entries {
+			delete(p.entries, k)
+			break
+		}
+	}
+	p.entries[key] = val
 }
 
 var configs configPool[config.Document]

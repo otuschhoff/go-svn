@@ -5,8 +5,9 @@ package authz
 import "sync"
 
 type treeCall struct {
-	done chan struct{}
-	tree *filteredTree
+	done   chan struct{}
+	tree   *filteredTree
+	failed bool
 }
 
 // Authz is an immutable authorization model. ACLs are sorted by path and

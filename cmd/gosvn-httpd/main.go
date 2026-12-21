@@ -34,7 +34,7 @@ func main() {
 	require := flag.Bool("require-user", false, "require Basic authentication for reads as well as writes")
 	config := flag.String("locations", "", "JSON location and redirect configuration (see cmd/gosvn-httpd/README.md)")
 	maxReq := flag.Uint64("max-request-size", 0, "maximum HTTP request body in MiB (0 disables)")
-	maxConns := flag.Int("max-connections", 0, "maximum concurrent HTTP requests (0 unlimited)")
+	maxConcurrentRequests := flag.Int("max-concurrent-requests", 0, "maximum concurrent HTTP requests (0 unlimited)")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate file (PEM)")
 	tlsKey := flag.String("tls-key", "", "TLS private key file (PEM)")
 	readTimeout := flag.Duration("read-timeout", 0, "HTTP read timeout (0 unlimited)")
@@ -115,11 +115,11 @@ func main() {
 	if (*tlsCert == "") != (*tlsKey == "") {
 		log.Fatal("specify both --tls-cert and --tls-key")
 	}
-	if *maxConns < 0 || *readTimeout < 0 || *writeTimeout < 0 {
-		log.Fatal("connection limit and timeouts must not be negative")
+	if *maxConcurrentRequests < 0 || *readTimeout < 0 || *writeTimeout < 0 {
+		log.Fatal("concurrency limit and timeouts must not be negative")
 	}
-	if *maxConns > 0 {
-		handler = limitConcurrency(*maxConns, handler)
+	if *maxConcurrentRequests > 0 {
+		handler = limitConcurrency(*maxConcurrentRequests, handler)
 	}
 	s := &http.Server{
 		Addr:              *addr,

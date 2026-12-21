@@ -119,6 +119,9 @@ func (a *Authz) tree(repo, user string) *filteredTree {
 	if call := a.inflight[key]; call != nil {
 		a.mu.Unlock()
 		<-call.done
+		if call.failed || call.tree == nil {
+			panic("authz: filtered tree build failed")
+		}
 		return call.tree
 	}
 	if a.inflight == nil {
@@ -128,22 +131,30 @@ func (a *Authz) tree(repo, user string) *filteredTree {
 	a.inflight[key] = call
 	a.mu.Unlock()
 
-	call.tree = a.buildFilteredTree(repo, user)
-
-	a.mu.Lock()
-	delete(a.inflight, key)
-	if a.filtered == nil {
-		a.filtered = make(map[[2]string]*filteredTree)
-	}
-	if len(a.filtered) >= maxFilteredTrees {
-		for k := range a.filtered {
-			delete(a.filtered, k)
-			break
+	completed := false
+	defer func() {
+		a.mu.Lock()
+		delete(a.inflight, key)
+		if completed && call.tree != nil {
+			if a.filtered == nil {
+				a.filtered = make(map[[2]string]*filteredTree)
+			}
+			if len(a.filtered) >= maxFilteredTrees {
+				for k := range a.filtered {
+					delete(a.filtered, k)
+					break
+				}
+			}
+			a.filtered[key] = call.tree
+		} else {
+			call.failed = true
 		}
-	}
-	a.filtered[key] = call.tree
-	a.mu.Unlock()
-	close(call.done)
+		a.mu.Unlock()
+		close(call.done)
+	}()
+
+	call.tree = a.buildFilteredTree(repo, user)
+	completed = true
 	return call.tree
 }
 

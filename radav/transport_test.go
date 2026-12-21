@@ -6,17 +6,19 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/otuschhoff/go-svn/auth"
-
 	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestTrustRequiresEveryFailure(t *testing.T) {
@@ -95,6 +97,72 @@ func TestTransportUsesHostServerGroupAndProxyException(t *testing.T) {
 	proxy, err := httpTransport.Proxy(request)
 	if err != nil || proxy != nil {
 		t.Fatalf("proxy=%v error=%v", proxy, err)
+	}
+}
+
+type stubRoundTripper struct{}
+
+func (stubRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("unused")
+}
+
+func TestCustomDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = orig })
+	custom := stubRoundTripper{}
+	http.DefaultTransport = custom
+
+	tr, err := newTransport(nil, "example.test")
+	if err != nil {
+		t.Fatalf("nil callbacks failed: %v", err)
+	}
+	if tr.client.Transport != custom {
+		t.Fatalf("transport = %T, want custom DefaultTransport", tr.client.Transport)
+	}
+
+	settings := config.New()
+	if overrideErr := settings.ApplyOverride("servers:global:http-max-connections=4"); overrideErr != nil {
+		t.Fatal(overrideErr)
+	}
+	_, err = newTransport(&ra.Callbacks{Config: settings}, "example.test")
+	if !errors.Is(err, svn.ErrRADAVInvalidConfigValue) || !strings.Contains(err.Error(), "ra.Callbacks.HTTP") {
+		t.Fatalf("err = %v, want ErrRADAVInvalidConfigValue mentioning ra.Callbacks.HTTP", err)
+	}
+}
+
+type countingReadCloser struct {
+	r      io.Reader
+	reads  int
+	closed bool
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	c.reads++
+	return c.r.Read(p)
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestReadDAVMetadataBodyOversized(t *testing.T) {
+	body := &countingReadCloser{r: strings.NewReader("0123456789EXTRA")}
+	if _, err := readDAVMetadataBody(body, 10); err == nil {
+		t.Fatal("expected oversized metadata error")
+	}
+
+	// Verify checkProppatchResponse rejects an oversized 207 response without draining.
+	oversized := &countingReadCloser{r: io.MultiReader(
+		strings.NewReader(`<D:multistatus xmlns:D="DAV:"><D:response><D:status>HTTP/1.1 200 OK</D:status></D:response></D:multistatus>`),
+		strings.NewReader(strings.Repeat("x", maxDAVMetadataBytes+1024)),
+	)}
+	resp := &http.Response{StatusCode: http.StatusMultiStatus, Body: oversized}
+	if err := checkProppatchResponse(resp); err == nil {
+		t.Fatal("expected oversized PROPPATCH response to be rejected")
+	}
+	if !oversized.closed {
+		t.Fatal("expected oversized PROPPATCH response body to be closed")
 	}
 }
 

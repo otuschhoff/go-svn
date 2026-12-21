@@ -45,7 +45,7 @@ func configure(file string, base dav.Handler, passwords string, mount func(strin
 	if dec.Decode(new(any)) != io.EOF {
 		log.Fatal("trailing location configuration")
 	}
-	verify := userdb.SHAFile(passwords)
+	verify := userdb.HTPasswdFile(passwords)
 	for _, loc := range cfg.Locations {
 		if loc.Prefix == "" {
 			log.Fatal("missing location prefix")

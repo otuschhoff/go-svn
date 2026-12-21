@@ -145,3 +145,21 @@ func TestHTPasswdFileBcryptAndSHA(t *testing.T) {
 		t.Fatal("unknown user authenticated")
 	}
 }
+
+func TestSHAFileRemainsSHAOnly(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("new-secret"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\nalice:" + string(hash) + "\nbob:" + string(hash) + "\n"
+	verify := SHAFile(data)
+	if !verify("alice", "password") {
+		t.Fatal("SHA entry for alice should not be overwritten by later bcrypt entry")
+	}
+	if verify("alice", "new-secret") {
+		t.Fatal("SHAFile must not accept bcrypt hash")
+	}
+	if verify("bob", "new-secret") {
+		t.Fatal("SHAFile must not authenticate bcrypt-only user")
+	}
+}

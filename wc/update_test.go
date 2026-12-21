@@ -1781,3 +1781,47 @@ func TestCheckoutRecordsExternalDefinitions(t *testing.T) {
 		t.Fatalf("ignored externals = %#v, error = %v", externals, err)
 	}
 }
+
+type failingRestoreSession struct {
+	ra.Session
+	failTarget string
+	restoreErr error
+}
+
+func (s *failingRestoreSession) Reparent(ctx context.Context, targetURL string) error {
+	if targetURL == s.failTarget {
+		return s.restoreErr
+	}
+	return s.Session.Reparent(ctx, targetURL)
+}
+
+func TestUpdatePropagatesReparentRestoreError(t *testing.T) {
+	ctx := t.Context()
+	repo := inmem.NewRepository("memory://restore", "uuid")
+	repo.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{
+		"dir": inmem.Directory(map[string]*inmem.Node{"f": inmem.File([]byte("one\n"))}),
+	})})
+	baseSession, err := repo.Open("memory://restore")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = baseSession.Close() }()
+	root := filepath.Join(t.TempDir(), "wc")
+	db, err := Checkout(ctx, baseSession, root, 1, UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// Updating dir/f anchors at dir (memory://restore/dir), so Update reparents
+	// away from memory://restore and must restore memory://restore on exit.
+	wantErr := errors.New("reparent restore timed out")
+	wrapped := &failingRestoreSession{
+		Session:    baseSession,
+		failTarget: "memory://restore",
+		restoreErr: wantErr,
+	}
+	if _, err := db.Update(ctx, wrapped, filepath.Join(root, "dir", "f"), 1, UpdateOptions{Depth: svn.DepthInfinity}); !errors.Is(err, wantErr) {
+		t.Fatalf("Update err = %v, want %v", err, wantErr)
+	}
+}

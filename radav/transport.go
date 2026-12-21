@@ -41,12 +41,11 @@ func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 		}
 		return &transport{client: &copy}, nil
 	}
-	var httpTransport *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		httpTransport = base.Clone()
-	} else {
-		httpTransport = &http.Transport{}
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return newCustomDefaultTransport(callbacks, host)
 	}
+	httpTransport := base.Clone()
 	client := &http.Client{Transport: httpTransport}
 	installRedirectPolicy(client)
 	if callbacks == nil {
@@ -121,6 +120,62 @@ func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 		client.Transport = newAuthRoundTripper(client.Transport, &callbacks.Auth)
 	}
 	return &transport{client: client, owned: httpTransport}, nil
+}
+
+func newCustomDefaultTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
+	if http.DefaultTransport == nil {
+		return nil, fmt.Errorf("%w: http.DefaultTransport is nil; supply an HTTP client via ra.Callbacks.HTTP", svn.ErrRADAVInvalidConfigValue)
+	}
+	client := &http.Client{Transport: http.DefaultTransport}
+	installRedirectPolicy(client)
+	if callbacks == nil {
+		return &transport{client: client}, nil
+	}
+	servers := callbacks.Config
+	if servers == nil {
+		servers = &config.Config{}
+	}
+	if raw := servers.ServerOption(host, "http-timeout", ""); raw != "" {
+		seconds, err := strconv.Atoi(raw)
+		if err != nil || seconds < 0 {
+			return nil, fmt.Errorf("%w: invalid http-timeout %q", svn.ErrRADAVInvalidConfigValue, raw)
+		}
+		client.Timeout = time.Duration(seconds) * time.Second
+	}
+	needsTransport, err := customDefaultNeedsTransport(callbacks, servers, host)
+	if err != nil {
+		return nil, err
+	}
+	if needsTransport {
+		return nil, fmt.Errorf("%w: custom http.DefaultTransport (%T) does not support per-host HTTP/TLS settings; supply an HTTP client via ra.Callbacks.HTTP", svn.ErrRADAVInvalidConfigValue, http.DefaultTransport)
+	}
+	if hasHTTPAuthProvider(callbacks) {
+		client.Transport = newAuthRoundTripper(client.Transport, &callbacks.Auth)
+	}
+	return &transport{client: client}, nil
+}
+
+func customDefaultNeedsTransport(callbacks *ra.Callbacks, servers *config.Config, host string) (bool, error) {
+	proxyHost := servers.ServerOption(host, "http-proxy-host", "")
+	if proxyHost == "" {
+		proxyHost = servers.ServerOption(host, "proxy-host", "")
+	}
+	needsTransport := proxyHost != "" && !proxyExcluded(host, servers.ServerOption(host, "http-proxy-exceptions", ""))
+	if raw := servers.ServerOption(host, "http-max-connections", ""); raw != "" {
+		count, err := strconv.Atoi(raw)
+		if err != nil || count < 1 {
+			return false, fmt.Errorf("%w: invalid http-max-connections %q", svn.ErrRADAVInvalidConfigValue, raw)
+		}
+		needsTransport = true
+	}
+	trustDefault, err := parseConfigBool(servers.ServerOption(host, "ssl-trust-default-ca", "yes"))
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", svn.ErrRADAVInvalidConfigValue, err)
+	}
+	if !trustDefault || len(splitAuthorityFiles(servers.ServerOption(host, "ssl-authority-files", ""))) > 0 || hasSSLTrustProvider(callbacks) {
+		needsTransport = true
+	}
+	return needsTransport, nil
 }
 
 func hasHTTPAuthProvider(callbacks *ra.Callbacks) bool {

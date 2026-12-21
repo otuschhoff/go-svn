@@ -70,6 +70,17 @@ func (session *Session) propfind(ctx context.Context, rawURL, depth string) ([]p
 
 const maxDAVMetadataBytes = 64 << 20
 
+func readDAVMetadataBody(body io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read DAV metadata response: %w", err)
+	}
+	if int64(len(data)) > limit {
+		return nil, malformed("DAV metadata response exceeds %d bytes", limit)
+	}
+	return data, nil
+}
+
 func (session *Session) propfindHeaders(ctx context.Context, rawURL, depth string, extra http.Header) ([]propResponse, error) {
 	body := []byte(`<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`)
 	headers := http.Header{"Content-Type": []string{contentXML}, davxml.Depth: []string{depth}}
@@ -80,11 +91,12 @@ func (session *Session) propfindHeaders(ctx context.Context, rawURL, depth strin
 	if err != nil {
 		return nil, err
 	}
-	defer drainAndClose(response.Body)
 	if response.StatusCode != http.StatusMultiStatus {
+		defer drainAndClose(response.Body)
 		return nil, responseError(response)
 	}
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxDAVMetadataBytes))
+	defer response.Body.Close()
+	responseBody, err := readDAVMetadataBody(response.Body, maxDAVMetadataBytes)
 	if err != nil {
 		return nil, err
 	}

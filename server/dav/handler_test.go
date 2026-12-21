@@ -3,6 +3,8 @@ package dav
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -204,5 +206,64 @@ func TestResourceAccess(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest("GET", "/trunk/README.txt", nil))
 	if w.Code != 200 || w.Body.String() != "go-svn fixture\nsecond line\n" {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}
+
+type panickingWriter struct {
+	*httptest.ResponseRecorder
+	panicOnWrite bool
+}
+
+func (p *panickingWriter) Write(b []byte) (int, error) {
+	if p.panicOnWrite {
+		panic("secret-stream-panic")
+	}
+	return p.ResponseRecorder.Write(b)
+}
+
+func TestServeHTTPPanicRecovery(t *testing.T) {
+	root := fixture(t)
+	var logBuf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+	// Uncommitted panic: falls back to default logger, clears staged headers, returns 500.
+	h := &Handler{
+		ParentPath: root,
+		User: func(*http.Request) string {
+			panic("secret-auth-panic")
+		},
+	}
+	w := httptest.NewRecorder()
+	w.Header().Set("Content-Length", "99999")
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/basic/trunk/README.txt", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
+	}
+	if w.Header().Get("Content-Length") != "" {
+		t.Fatalf("staged Content-Length was not cleared: %q", w.Header().Get("Content-Length"))
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "dav: request panic") || strings.Contains(logged, "secret-auth-panic") {
+		t.Fatalf("unexpected log output: %q", logged)
+	}
+
+	// Committed panic: re-panics with http.ErrAbortHandler without appending HTML.
+	logBuf.Reset()
+	h2 := &Handler{ParentPath: root}
+	rec := httptest.NewRecorder()
+	pw := &panickingWriter{ResponseRecorder: rec, panicOnWrite: true}
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		h2.ServeHTTP(pw, httptest.NewRequest("GET", "/basic/trunk/README.txt", nil))
+	}()
+	err, ok := recovered.(error)
+	if !ok || !errors.Is(err, http.ErrAbortHandler) {
+		t.Fatalf("recovered = %v, want http.ErrAbortHandler", recovered)
+	}
+	if strings.Contains(rec.Body.String(), "<html>") {
+		t.Fatalf("committed response must not have HTML error appended: %q", rec.Body.String())
 	}
 }

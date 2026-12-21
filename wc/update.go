@@ -19,10 +19,13 @@ import (
 
 const reparentTeardownTimeout = 5 * time.Second
 
-func reparentRestore(ctx context.Context, session ra.Session, originalURL string) {
+func reparentRestore(ctx context.Context, session ra.Session, originalURL string) error {
 	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reparentTeardownTimeout)
 	defer cancel()
-	_ = session.Reparent(restoreCtx, originalURL)
+	if err := session.Reparent(restoreCtx, originalURL); err != nil {
+		return fmt.Errorf("restore session URL %s: %w", originalURL, err)
+	}
+	return nil
 }
 
 func Checkout(ctx context.Context, session ra.Session, destination string, revision svn.Revnum, options UpdateOptions) (*Database, error) {
@@ -184,6 +187,13 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	// libsvn_client/{update,switch}.c: the editor and RA share an anchor.
 	targetPath = filepath.Join(database.wcRoot, filepath.FromSlash(target))
 	editorAnchor := targetPath
+	var restoreURL string
+	restored := false
+	defer func() {
+		if !restored && restoreURL != "" {
+			_ = reparentRestore(ctx, session, restoreURL)
+		}
+	}()
 	if target != "" {
 		info, err := database.Info(ctx, targetPath)
 		if switchURL == "" {
@@ -236,7 +246,7 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 			if err := session.Reparent(ctx, anchor.URL); err != nil {
 				return svn.InvalidRevnum, err
 			}
-			defer reparentRestore(ctx, session, originalURL)
+			restoreURL = originalURL
 		}
 	}
 	var preserve map[string]bool
@@ -304,6 +314,12 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	if err := database.refreshInherited(ctx, session, target, revision, options.Depth); err != nil {
 		return svn.InvalidRevnum, err
 	}
+	if restoreURL != "" {
+		restored = true
+		if err := reparentRestore(ctx, session, restoreURL); err != nil {
+			return svn.InvalidRevnum, err
+		}
+	}
 	return revision, nil
 }
 
@@ -329,9 +345,10 @@ func (database *Database) refreshInherited(ctx context.Context, session ra.Sessi
 		return err
 	}
 	original := session.URL()
+	restored := false
 	defer func() {
-		if session.URL() != original {
-			reparentRestore(ctx, session, original)
+		if !restored && session.URL() != original {
+			_ = reparentRestore(ctx, session, original)
 		}
 	}()
 	for rel, repos := range paths {
@@ -356,6 +373,12 @@ func (database *Database) refreshInherited(ctx context.Context, session ra.Sessi
 			return err
 		}
 		if err := database.CacheInheritedProps(ctx, local, items); err != nil {
+			return err
+		}
+	}
+	if session.URL() != original {
+		restored = true
+		if err := reparentRestore(ctx, session, original); err != nil {
 			return err
 		}
 	}

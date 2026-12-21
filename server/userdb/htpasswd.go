@@ -48,19 +48,48 @@ func parseHTPasswdHash(value string) (htpasswdEntry, bool) {
 	if strings.HasPrefix(value, "$2a$") || strings.HasPrefix(value, "$2b$") || strings.HasPrefix(value, "$2y$") {
 		return htpasswdEntry{bcryptHash: []byte(value)}, true
 	}
-	encoded, ok := strings.CutPrefix(value, "{SHA}")
+	sum, ok := parseSHAHash(value)
 	if !ok {
-		return htpasswdEntry{}, false
-	}
-	sum, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(sum) != sha1.Size {
 		return htpasswdEntry{}, false
 	}
 	return htpasswdEntry{sha1Sum: sum}, true
 }
 
+func parseSHAHash(value string) ([]byte, bool) {
+	encoded, ok := strings.CutPrefix(value, "{SHA}")
+	if !ok {
+		return nil, false
+	}
+	sum, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(sum) != sha1.Size {
+		return nil, false
+	}
+	return sum, true
+}
+
 // SHAFile parses htpasswd {SHA} entries and returns a Basic password verifier.
 // These unsalted hashes are intended only for compatibility with test fixtures.
 func SHAFile(data string) func(string, string) bool {
-	return HTPasswdFile(data)
+	users := map[string][]byte{}
+	for line := range strings.Lines(data) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		name, value, ok := strings.Cut(trimmed, ":")
+		if !ok || name == "" {
+			continue
+		}
+		if sum, valid := parseSHAHash(value); valid {
+			users[name] = sum
+		}
+	}
+	return func(name, password string) bool {
+		want, ok := users[name]
+		if !ok {
+			return false
+		}
+		sum := sha1.Sum([]byte(password))
+		return subtle.ConstantTimeCompare(sum[:], want) == 1
+	}
 }

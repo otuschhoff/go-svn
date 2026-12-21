@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -624,18 +623,19 @@ type proppatchMultiStatus struct {
 }
 
 func checkProppatchResponse(response *http.Response) error {
-	defer drainAndClose(response.Body)
 	if response.StatusCode != http.StatusMultiStatus {
+		defer drainAndClose(response.Body)
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			return nil
 		}
 		return responseError(response)
 	}
-	var multistatus proppatchMultiStatus
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxDAVMetadataBytes))
+	defer response.Body.Close()
+	body, err := readDAVMetadataBody(response.Body, maxDAVMetadataBytes)
 	if err != nil {
 		return err
 	}
+	var multistatus proppatchMultiStatus
 	if err := davxml.PropertyDecoder(body).Decode(&multistatus); err != nil {
 		if valid, statusErr := malformedProppatchStatuses(body); valid {
 			return statusErr
