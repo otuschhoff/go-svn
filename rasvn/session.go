@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"sort"
 	"strings"
@@ -107,7 +108,7 @@ func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) 
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
-	if len(items) != 1 || items[0].Kind != NumberKind || items[0].Number > uint64(^uint64(0)>>1) {
+	if len(items) != 1 || items[0].Kind != NumberKind || items[0].Number > math.MaxInt64 {
 		return svn.InvalidRevnum, malformed("invalid latest revision response")
 	}
 	return svn.Revnum(items[0].Number), nil

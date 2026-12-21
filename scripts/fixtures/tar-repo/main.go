@@ -46,8 +46,8 @@ func writeArchive(source, output string) error {
 		_ = temporary.Close()
 		return err
 	}
-	gzipWriter.Header.ModTime = time.Unix(0, 0)
-	gzipWriter.Header.OS = 255
+	gzipWriter.ModTime = time.Unix(0, 0)
+	gzipWriter.OS = 255
 	tarWriter := tar.NewWriter(gzipWriter)
 
 	walkErr := filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {

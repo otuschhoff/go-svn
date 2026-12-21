@@ -20,7 +20,6 @@ func TestLoadFixturesAllWritableFormats(t *testing.T) {
 	}
 	for _, format := range []int{6, 7, 8} {
 		for _, fixture := range fixtures {
-			format, fixture := format, fixture
 			t.Run(filepath.Base(fixture)+"-format"+string(rune('0'+format)), func(t *testing.T) {
 				repositoryPath := filepath.Join(t.TempDir(), "repository")
 				repository, err := Create(context.Background(), repositoryPath, CreateOptions{Format: format})

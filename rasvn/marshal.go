@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -451,7 +452,7 @@ func assignTupleValue(item Item, code byte, values []any, valueIndex *int) error
 		}
 		*pointer = item.Word
 	case 'r':
-		if item.Kind != NumberKind || item.Number > uint64(^uint64(0)>>1) {
+		if item.Kind != NumberKind || item.Number > math.MaxInt64 {
 			return malformed("tuple item is not a valid revision")
 		}
 		pointer, ok := destination.(*svn.Revnum)

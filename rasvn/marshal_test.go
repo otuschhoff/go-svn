@@ -164,7 +164,6 @@ func TestReferenceTranscriptItemGoldens(t *testing.T) {
 		t.Fatal("no ra_svn transcripts")
 	}
 	for _, path := range paths {
-		path := path
 		t.Run(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)), func(t *testing.T) {
 			testTranscriptGolden(t, path)
 		})

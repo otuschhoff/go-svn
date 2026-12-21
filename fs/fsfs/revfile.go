@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -471,7 +472,7 @@ func parseP2L(index []byte, fileSize int64, first svn.Revnum) ([]p2lEntry, error
 			if readErr != nil || checksum > 1<<32-1 || lastRevision < 0 {
 				return nil, fmt.Errorf("%w: invalid P2L entry", svn.ErrFSCorrupt)
 			}
-			if size > uint64(^uint64(0)>>1) || offset > int64(^uint64(0)>>1)-int64(size) {
+			if size > math.MaxInt64 || offset > math.MaxInt64-int64(size) {
 				return nil, fmt.Errorf("%w: overflowing P2L item range", svn.ErrFSCorrupt)
 			}
 			entry := p2lEntry{offset: offset, size: int64(size), kind: uint64(lastCompound & 7), checksum: uint32(checksum), revision: svn.Revnum(lastRevision), item: lastCompound / 8}

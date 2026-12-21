@@ -30,7 +30,6 @@ import (
 
 func TestConformanceAcrossFSFSFormats(t *testing.T) {
 	for _, number := range []int{1, 2, 3, 4, 6, 7, 8} {
-		number := number
 		t.Run(strconv.Itoa(number), func(t *testing.T) {
 			repository := extractFixture(t, number)
 			rootURL := fileURL(repository)

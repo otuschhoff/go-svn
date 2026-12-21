@@ -92,7 +92,7 @@ func (session *Session) GetLocations(ctx context.Context, name string, peg svn.R
 			if !ok || start.Name.Space != nsSVN || start.Name.Local != "location" {
 				continue
 			}
-			var revision svn.Revnum = svn.InvalidRevnum
+			revision := svn.InvalidRevnum
 			var location string
 			for _, attribute := range start.Attr {
 				switch attribute.Name.Local {

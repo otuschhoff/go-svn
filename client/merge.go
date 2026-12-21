@@ -367,7 +367,7 @@ func commonRevision(a, b mergeinfo.Mergeinfo) svn.Revnum {
 }
 
 func requireSingleRevision(ctx context.Context, database *wc.Database, targetPath string, depth svn.Depth) error {
-	var revision svn.Revnum = svn.InvalidRevnum
+	revision := svn.InvalidRevnum
 	return database.Status(ctx, targetPath, wc.StatusOptions{Depth: depth, Verbose: true}, func(status *wc.Status) error {
 		if status.FileExternal || status.NodeStatus == wc.StatusExternal || status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusIgnored || status.NodeStatus == wc.StatusAdded || status.Copied || !status.Revision.IsValid() {
 			return nil
