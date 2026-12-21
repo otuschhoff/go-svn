@@ -251,8 +251,8 @@ func TestLogicalIndexCacheIsBounded(t *testing.T) {
 	if _, found := cache.get("two"); found {
 		t.Fatal("least recently used entry was retained")
 	}
-	if cache.order.Len() != 2 {
-		t.Fatalf("cache size = %d", cache.order.Len())
+	if len(cache.entries) != 2 {
+		t.Fatalf("cache size = %d", len(cache.entries))
 	}
 }
 

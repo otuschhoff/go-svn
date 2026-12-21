@@ -632,7 +632,7 @@ func checkProppatchResponse(response *http.Response) error {
 		return responseError(response)
 	}
 	var multistatus proppatchMultiStatus
-	body, err := io.ReadAll(response.Body)
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxDAVMetadataBytes))
 	if err != nil {
 		return err
 	}

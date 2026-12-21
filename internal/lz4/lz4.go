@@ -73,7 +73,10 @@ func EncodeBlock(source []byte) []byte {
 	if len(source) < matchFindLimit {
 		return appendLastLiterals(nil, source)
 	}
-	table := matchTables.Get().(*[1 << hashBits]int)
+	table, ok := matchTables.Get().(*[1 << hashBits]int)
+	if !ok {
+		table = new([1 << hashBits]int)
+	}
 	defer matchTables.Put(table)
 	for index := range table {
 		table[index] = -1

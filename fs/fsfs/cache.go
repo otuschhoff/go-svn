@@ -1,7 +1,6 @@
 package fsfs
 
 import (
-	"container/list"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -77,23 +76,52 @@ func NewCache(cfg CacheConfig) *Cache {
 // overhead so even tiny revisions have a bounded entry count.
 type readCache[K comparable, V any] struct {
 	mu           sync.Mutex
-	order        list.List
-	entries      map[K]*list.Element
+	head, tail   *cacheEntry[K, V]
+	entries      map[K]*cacheEntry[K, V]
 	used, budget int
 }
 
 type cacheEntry[K comparable, V any] struct {
-	key   K
-	value V
-	cost  int
+	prev, next *cacheEntry[K, V]
+	key        K
+	value      V
+	cost       int
+}
+
+func (c *readCache[K, V]) pushFront(e *cacheEntry[K, V]) {
+	e.prev = nil
+	e.next = c.head
+	if c.head != nil {
+		c.head.prev = e
+	} else {
+		c.tail = e
+	}
+	c.head = e
+}
+
+func (c *readCache[K, V]) unlink(e *cacheEntry[K, V]) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		c.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		c.tail = e.prev
+	}
+	e.prev, e.next = nil, nil
 }
 
 func (c *readCache[K, V]) get(key K) (V, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e := c.entries[key]; e != nil {
-		c.order.MoveToFront(e)
-		return e.Value.(cacheEntry[K, V]).value, true
+		if e != c.head {
+			c.unlink(e)
+			c.pushFront(e)
+		}
+		return e.value, true
 	}
 	var zero V
 	return zero, false
@@ -106,17 +134,19 @@ func (c *readCache[K, V]) put(key K, value V, cost int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		c.entries = make(map[K]*list.Element)
+		c.entries = make(map[K]*cacheEntry[K, V])
 	}
 	if e := c.entries[key]; e != nil {
-		c.used -= e.Value.(cacheEntry[K, V]).cost
-		c.order.Remove(e)
+		c.used -= e.cost
+		c.unlink(e)
 	}
-	c.entries[key] = c.order.PushFront(cacheEntry[K, V]{key, value, cost})
+	entry := &cacheEntry[K, V]{key: key, value: value, cost: cost}
+	c.pushFront(entry)
+	c.entries[key] = entry
 	c.used += cost
-	for c.used > c.budget {
-		e := c.order.Back()
-		old := c.order.Remove(e).(cacheEntry[K, V])
+	for c.used > c.budget && c.tail != nil {
+		old := c.tail
+		c.unlink(old)
 		delete(c.entries, old.key)
 		c.used -= old.cost
 	}

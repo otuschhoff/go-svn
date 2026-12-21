@@ -68,6 +68,8 @@ func (session *Session) propfind(ctx context.Context, rawURL, depth string) ([]p
 	return session.propfindHeaders(ctx, rawURL, depth, nil)
 }
 
+const maxDAVMetadataBytes = 64 << 20
+
 func (session *Session) propfindHeaders(ctx context.Context, rawURL, depth string, extra http.Header) ([]propResponse, error) {
 	body := []byte(`<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`)
 	headers := http.Header{"Content-Type": []string{contentXML}, davxml.Depth: []string{depth}}
@@ -82,7 +84,7 @@ func (session *Session) propfindHeaders(ctx context.Context, rawURL, depth strin
 	if response.StatusCode != http.StatusMultiStatus {
 		return nil, responseError(response)
 	}
-	responseBody, err := io.ReadAll(response.Body)
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxDAVMetadataBytes))
 	if err != nil {
 		return nil, err
 	}

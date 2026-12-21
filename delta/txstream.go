@@ -21,6 +21,10 @@ type TxDeltaStream struct {
 }
 
 func NewTxDeltaStream(source, target io.Reader) WindowReader {
+	return newTxDeltaStream(source, target)
+}
+
+func newTxDeltaStream(source, target io.Reader) *TxDeltaStream {
 	if source == nil {
 		source = bytes.NewReader(nil)
 	}
@@ -30,12 +34,19 @@ func NewTxDeltaStream(source, target io.Reader) WindowReader {
 	return &TxDeltaStream{source: source, target: target, digest: md5.New()}
 }
 
+func acquireWindowBuffer() *[MaxWindowSize]byte {
+	if buf, ok := windowBuffers.Get().(*[MaxWindowSize]byte); ok {
+		return buf
+	}
+	return new([MaxWindowSize]byte)
+}
+
 func (stream *TxDeltaStream) NextWindow() (*Window, error) {
 	if stream.done {
 		return nil, io.EOF
 	}
 	// buildWindow copies literals; neither scratch buffer escapes into the window.
-	targetBuf := windowBuffers.Get().(*[MaxWindowSize]byte)
+	targetBuf := acquireWindowBuffer()
 	defer windowBuffers.Put(targetBuf)
 	target, targetErr := readWindowChunk(stream.target, targetBuf[:])
 	if targetErr != nil && targetErr != io.EOF {
@@ -47,7 +58,7 @@ func (stream *TxDeltaStream) NextWindow() (*Window, error) {
 		stream.checksum = &svn.Checksum{Kind: svn.ChecksumMD5, Digest: digest}
 		return nil, io.EOF
 	}
-	sourceBuf := windowBuffers.Get().(*[MaxWindowSize]byte)
+	sourceBuf := acquireWindowBuffer()
 	defer windowBuffers.Put(sourceBuf)
 	source, sourceErr := readWindowChunk(stream.source, sourceBuf[:])
 	if sourceErr != nil && sourceErr != io.EOF {
@@ -69,7 +80,7 @@ func (stream *TxDeltaStream) MD5() *svn.Checksum {
 }
 
 func SendStream(source, target io.Reader, handler WindowHandler) (svn.Checksum, error) {
-	stream := NewTxDeltaStream(source, target).(*TxDeltaStream)
+	stream := newTxDeltaStream(source, target)
 	for {
 		window, err := stream.NextWindow()
 		if err == io.EOF {

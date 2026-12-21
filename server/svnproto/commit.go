@@ -226,8 +226,11 @@ func editError(err error, kind string) error {
 		}
 		return svn.NewError(svn.ErrFSTxnOutOfDate, fmt.Sprintf("%s'%s' is out of date", kind, path))
 	}
-	if err == svn.ErrAuthzUnwritable || err == svn.ErrAuthzUnreadable {
-		return svn.NewError(err.(svn.Code), "Access denied")
+	if errors.Is(err, svn.ErrAuthzUnwritable) {
+		return fmt.Errorf("%w", svn.NewError(svn.ErrAuthzUnwritable, "Access denied"))
+	}
+	if errors.Is(err, svn.ErrAuthzUnreadable) {
+		return fmt.Errorf("%w", svn.NewError(svn.ErrAuthzUnreadable, "Access denied"))
 	}
 	return err
 }

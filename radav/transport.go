@@ -41,7 +41,12 @@ func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 		}
 		return &transport{client: &copy}, nil
 	}
-	httpTransport := http.DefaultTransport.(*http.Transport).Clone()
+	var httpTransport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		httpTransport = base.Clone()
+	} else {
+		httpTransport = &http.Transport{}
+	}
 	client := &http.Client{Transport: httpTransport}
 	installRedirectPolicy(client)
 	if callbacks == nil {

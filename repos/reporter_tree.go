@@ -216,8 +216,13 @@ func (b *Report) optimalOrder(ctx context.Context, to string, entries map[string
 		slices.Sort(names)
 		return names, nil
 	}
-	if err := b.root.(*fsfs.Root).SortDirEntries(ctx, to, names); err != nil {
-		return nil, err
+	fsRoot, ok := b.root.(*fsfs.Root)
+	if !ok {
+		slices.Sort(names)
+		return names, nil
+	}
+	if err := fsRoot.SortDirEntries(ctx, to, names); err != nil {
+		return nil, fmt.Errorf("sort dir entries: %w", err)
 	}
 	return names, nil
 }
