@@ -1,9 +1,11 @@
 package dav
 
 import (
+	"bytes"
 	"crypto/md5"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 
@@ -12,11 +14,65 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const maxInMemPutBytes = 256 << 10
+
+// spillBuffer stages small PUT payloads in memory and spills to a temp file
+// only when they exceed maxInMemPutBytes.
+type spillBuffer struct {
+	buf  bytes.Buffer
+	file *os.File
+}
+
+func (s *spillBuffer) Write(p []byte) (int, error) {
+	if s.file != nil {
+		n, err := s.file.Write(p)
+		if err != nil {
+			return n, fmt.Errorf("write spilled put: %w", err)
+		}
+		return n, nil
+	}
+	if s.buf.Len()+len(p) <= maxInMemPutBytes {
+		n, _ := s.buf.Write(p)
+		return n, nil
+	}
+	f, err := os.CreateTemp("", "dav-put-")
+	if err != nil {
+		return 0, fmt.Errorf("create put temp file: %w", err)
+	}
+	s.file = f
+	if _, err = s.buf.WriteTo(f); err != nil {
+		return 0, fmt.Errorf("spill put buffer: %w", err)
+	}
+	n, err := f.Write(p)
+	if err != nil {
+		return n, fmt.Errorf("write spilled put: %w", err)
+	}
+	return n, nil
+}
+
+func (s *spillBuffer) reader() (io.Reader, error) {
+	if s.file == nil {
+		return bytes.NewReader(s.buf.Bytes()), nil
+	}
+	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("seek put temp file: %w", err)
+	}
+	return s.file, nil
+}
+
+func (s *spillBuffer) close() {
+	if s.file != nil {
+		name := s.file.Name()
+		_ = s.file.Close()
+		_ = os.Remove(name)
+	}
+}
+
 // repos.c:2935-3025,3047-3086. Stage the fulltext before editing the
 // transaction so a truncated request cannot install partial data.
 func (q *request) put(p string, kind svn.NodeKind) error {
 	if kind == svn.NodeDir {
-		q.w.WriteHeader(405)
+		q.w.WriteHeader(http.StatusMethodNotAllowed)
 		return nil
 	}
 	diff := q.r.Header.Get("Content-Type") == davxml.Svndiff
@@ -25,68 +81,73 @@ func (q *request) put(p string, kind svn.NodeKind) error {
 	if diff || base != "" {
 		f, e := os.CreateTemp("", "dav-source-")
 		if e != nil {
-			return e
+			return fmt.Errorf("create base temp file: %w", e)
 		}
-		defer os.Remove(f.Name())
-		defer f.Close()
+		defer func() {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+		}()
 		source = f
 		h := md5.New()
 		if kind == svn.NodeFile {
 			if e = q.tree.FileContents(q.ctx, p, io.MultiWriter(f, h)); e != nil {
-				return e
+				return fmt.Errorf("read base file %s: %w", p, e)
 			}
 		}
 		if e = checkMD5(p, "Base checksum mismatch on", base, fmt.Sprintf("%x", h.Sum(nil))); e != nil {
 			return e
 		}
 	}
-	out, e := os.CreateTemp("", "dav-put-")
-	if e != nil {
-		return e
+	var out spillBuffer
+	defer out.close()
+	sum, err := stagePutPayload(q.r.Body, diff, source, &out)
+	if err != nil {
+		return err
 	}
-	defer os.Remove(out.Name())
-	defer out.Close()
-	var sum string
-	if diff {
-		windows, e := delta.NewSvndiffReader(q.r.Body)
-		if e != nil {
-			return e
-		}
-		digest, e := delta.Apply(source, out, windows, nil)
-		if e != nil {
-			return e
-		}
-		sum = digest.Hex()
-	} else {
-		h := md5.New()
-		if _, e = io.Copy(io.MultiWriter(out, h), q.r.Body); e != nil {
-			return e
-		}
-		sum = fmt.Sprintf("%x", h.Sum(nil))
-	}
-	if _, e = out.Seek(0, 0); e != nil {
-		return e
+	reader, err := out.reader()
+	if err != nil {
+		return err
 	}
 	if kind == svn.NodeNone {
-		if e = q.tree.MakeFile(q.ctx, p); e != nil {
-			return e
+		if err = q.tree.MakeFile(q.ctx, p); err != nil {
+			return fmt.Errorf("make file %s: %w", p, err)
 		}
 	}
-	if e = q.tree.ApplyText(q.ctx, p, out); e != nil {
-		return e
+	if err = q.tree.ApplyText(q.ctx, p, reader); err != nil {
+		return fmt.Errorf("apply text %s: %w", p, err)
 	}
 	// libsvn_fs_fs/dag.c:1085-1110 verifies the result after finalizing the edit.
-	if e = checkMD5(p, "Checksum mismatch for", q.r.Header.Get("X-SVN-Result-Fulltext-MD5"), sum); e != nil {
-		return e
+	if err = checkMD5(p, "Checksum mismatch for", q.r.Header.Get("X-SVN-Result-Fulltext-MD5"), sum); err != nil {
+		return err
 	}
 	q.w.Header().Set("X-SVN-Result-Fulltext-MD5", sum)
 	if kind == svn.NodeNone {
 		q.created()
 	} else {
-		q.w.WriteHeader(204)
+		q.w.WriteHeader(http.StatusNoContent)
 	}
 	return nil
 }
+
+func stagePutPayload(body io.Reader, diff bool, source io.ReadSeeker, out io.Writer) (string, error) {
+	if diff {
+		windows, err := delta.NewSvndiffReader(body)
+		if err != nil {
+			return "", fmt.Errorf("read svndiff header: %w", err)
+		}
+		digest, err := delta.Apply(source, out, windows, nil)
+		if err != nil {
+			return "", fmt.Errorf("apply svndiff: %w", err)
+		}
+		return digest.Hex(), nil
+	}
+	h := md5.New()
+	if _, err := io.Copy(io.MultiWriter(out, h), body); err != nil {
+		return "", fmt.Errorf("stage put body: %w", err)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
 func checkMD5(p, which, want, got string) error {
 	if want == "" || strings.EqualFold(want, got) {
 		return nil

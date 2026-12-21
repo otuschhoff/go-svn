@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"os/signal"
 	"path"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -53,16 +55,21 @@ func main() {
 		log.Fatal("specify exactly one of --parent-path and --root-path")
 	}
 	var passwords string
+	var verify func(string, string) bool
 	if *file != "" {
 		data, e := os.ReadFile(*file)
 		if e != nil {
 			log.Fatal(e)
 		}
 		passwords = string(data)
+		verify, e = reloadingVerifier(*file)
+		if e != nil {
+			log.Fatal(e)
+		}
 	}
 	wrap := func(loc dav.Handler) http.Handler {
-		if *file != "" {
-			return basic(loc, passwords, *require)
+		if verify != nil {
+			return basicWithVerifier(loc, verify, *require)
 		}
 		return &loc
 	}
@@ -166,8 +173,37 @@ func (w challenge) WriteHeader(n int) {
 	w.ResponseWriter.WriteHeader(n)
 }
 
+func reloadingVerifier(filePath string) (func(string, string) bool, error) {
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("stat password file: %w", err)
+	}
+	data, err := os.ReadFile(filePath) //nolint:gosec // operator-configured --password-file
+	if err != nil {
+		return nil, fmt.Errorf("read password file: %w", err)
+	}
+	var mu sync.Mutex
+	modTime, size := info.ModTime(), info.Size()
+	verify := userdb.HTPasswdFile(string(data))
+	return func(name, password string) bool {
+		mu.Lock()
+		if st, statErr := os.Stat(filePath); statErr == nil && (st.ModTime() != modTime || st.Size() != size) {
+			if raw, readErr := os.ReadFile(filePath); readErr == nil { //nolint:gosec // operator-configured --password-file
+				verify = userdb.HTPasswdFile(string(raw))
+				modTime, size = st.ModTime(), st.Size()
+			}
+		}
+		fn := verify
+		mu.Unlock()
+		return fn(name, password)
+	}, nil
+}
+
 func basic(h dav.Handler, data string, require bool) http.Handler {
-	verify := userdb.HTPasswdFile(data)
+	return basicWithVerifier(h, userdb.HTPasswdFile(data), require)
+}
+
+func basicWithVerifier(h dav.Handler, verify func(string, string) bool, require bool) http.Handler {
 	h.User = func(r *http.Request) string { user, _, _ := r.BasicAuth(); return user }
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Keep anonymous reads, but require a known author for commits when
