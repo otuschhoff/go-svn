@@ -188,7 +188,7 @@ func (editor *commitEditor) sessionAnchor() string {
 func (session *Session) sessionAnchor() string {
 	repository, repositoryErr := url.Parse(session.info.RepositoryRoot)
 	current, currentErr := url.Parse(session.url)
-	if repositoryErr != nil || currentErr != nil || repository.Scheme != current.Scheme || repository.Host != current.Host {
+	if repositoryErr != nil || currentErr != nil || canonicalOrigin(repository) == "" || canonicalOrigin(repository) != canonicalOrigin(current) {
 		return ""
 	}
 	return strings.TrimPrefix(strings.TrimPrefix(current.Path, strings.TrimSuffix(repository.Path, "/")), "/")
@@ -541,7 +541,7 @@ func (editor *commitEditor) copySourceURL(ctx context.Context, source *delta.Cop
 	if err != nil {
 		return "", err
 	}
-	if candidate.Scheme != root.Scheme || candidate.Host != root.Host {
+	if canonicalOrigin(candidate) == "" || canonicalOrigin(candidate) != canonicalOrigin(root) {
 		return "", fmt.Errorf("%w: copy source is outside repository", svn.ErrRAIllegalURL)
 	}
 	rootPath := strings.TrimSuffix(root.Path, "/")
