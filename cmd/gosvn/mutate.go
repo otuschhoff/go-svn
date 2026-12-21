@@ -537,7 +537,7 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 	}
 	for _, target := range flags.Args() {
 		if err := cmd.client.Mkdir(ctx, target, *parents); err != nil {
-			if os.IsNotExist(err) {
+			if errors.Is(err, os.ErrNotExist) {
 				return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Try 'svn mkdir --parents' instead: %v", err))
 			}
 			return err

@@ -83,7 +83,7 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 				if !selected {
 					continue
 				}
-				if _, err := os.Stat(filepath.Join(externalPath, ".svn", "wc.db")); os.IsNotExist(err) {
+				if _, statErr := os.Stat(filepath.Join(externalPath, ".svn", "wc.db")); errors.Is(statErr, os.ErrNotExist) {
 					continue
 				} else if err != nil {
 					return err

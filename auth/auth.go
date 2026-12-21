@@ -322,7 +322,7 @@ func (provider *DiskProvider) Clear(kind Kind, realm string) error {
 		return err
 	}
 	err = os.Remove(path)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	return err

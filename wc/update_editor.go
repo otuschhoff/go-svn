@@ -342,7 +342,7 @@ func (editor *updateEditor) bumpRevisions(ctx context.Context) error {
 				continue
 			}
 			st, err := os.Lstat(local)
-			if os.IsNotExist(err) {
+			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			if err != nil {
@@ -920,7 +920,7 @@ func (directory *updateDirectory) AddDirectory(ctx context.Context, name string,
 					fn(notify.Notify{Action: notify.ActionSkip, ContentState: 'W', Path: directory.editor.localPath(name)})
 				}
 				return delta.Noop().OpenRoot(ctx, directory.editor.target)
-			} else if !os.IsNotExist(err) {
+			} else if !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
 		}

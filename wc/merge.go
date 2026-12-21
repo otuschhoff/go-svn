@@ -2,6 +2,7 @@ package wc
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -71,7 +72,7 @@ func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, le
 		}
 		candidate := filepath.Join(dir, name)
 		f, err := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-		for n := 1; os.IsExist(err); n++ {
+		for n := 1; errors.Is(err, os.ErrExist); n++ {
 			f, err = os.OpenFile(candidate+"."+strconv.Itoa(n), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 		}
 		if err != nil {

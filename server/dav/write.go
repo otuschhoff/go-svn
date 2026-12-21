@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -126,7 +127,7 @@ func (q *request) beginActivity(id string, props svn.Props) error {
 	if id != "" {
 		if e = q.storeActivity(id, txn.Name()); e != nil {
 			_ = txn.Abort(q.ctx)
-			if os.IsExist(e) {
+			if errors.Is(e, os.ErrExist) {
 				return httpError(http.StatusConflict)
 			}
 			return e

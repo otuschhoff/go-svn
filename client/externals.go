@@ -284,12 +284,12 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 			return err
 		}
 		return client.processExternals(ctx, database, destination, externalOptions, visited, false)
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if _, err := os.Lstat(destination); err == nil {
 		return svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy", destination))
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	database, err := wc.Checkout(ctx, session, destination, revision, externalOptions)

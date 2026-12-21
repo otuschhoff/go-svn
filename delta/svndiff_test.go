@@ -5,7 +5,7 @@ import (
 	"compress/zlib"
 	"errors"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -98,7 +98,7 @@ func storedSvndiffWindow(version byte, targetLength int, data []byte) []byte {
 
 func TestSvndiffAcceptsFullWindowWithStoredSections(t *testing.T) {
 	want := make([]byte, MaxWindowSize)
-	rand.New(rand.NewSource(1)).Read(want)
+	_, _ = rand.NewChaCha8([32]byte{1}).Read(want)
 	for _, version := range []byte{1, 2} {
 		t.Run(string('0'+version), func(t *testing.T) {
 			stream := storedSvndiffWindow(version, len(want), want)

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -266,7 +267,7 @@ func (filesystem *FS) revisionPropData(revision svn.Revnum) ([]byte, error) {
 		}
 		if manifest == nil {
 			data, err := os.ReadFile(name)
-			if os.IsNotExist(err) && attempt == 0 {
+			if errors.Is(err, os.ErrNotExist) && attempt == 0 {
 				continue
 			}
 			if err != nil {
@@ -275,7 +276,7 @@ func (filesystem *FS) revisionPropData(revision svn.Revnum) ([]byte, error) {
 			return data, nil
 		}
 		start, values, err := filesystem.readRevpropPack(name, revision)
-		if os.IsNotExist(err) && attempt < 9 {
+		if errors.Is(err, os.ErrNotExist) && attempt < 9 {
 			continue
 		}
 		if err != nil {

@@ -3,6 +3,7 @@ package wc
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -47,7 +48,7 @@ func Create(ctx context.Context, rootPath string, options CreateOptions) (*Datab
 	adminPath := filepath.Join(absolute, ".svn")
 	if _, err := os.Lstat(adminPath); err == nil {
 		return nil, svn.ErrWCObstructedUpdate
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Join(adminPath, "pristine"), 0o755); err != nil {

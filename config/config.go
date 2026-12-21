@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -30,11 +31,19 @@ type line struct {
 	removed      bool
 }
 
+const maxConfigBytes = 16 << 20
+
+// ErrConfigTooLarge is returned when a configuration file exceeds maxConfigBytes.
+var ErrConfigTooLarge = errors.New("config exceeds maximum size")
+
 func Parse(reader io.Reader) (*Document, error) {
 	document := &Document{values: make(map[string]map[string]string)}
-	data, err := io.ReadAll(reader)
+	data, err := io.ReadAll(io.LimitReader(reader, maxConfigBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	if len(data) > maxConfigBytes {
+		return nil, fmt.Errorf("%w (%d bytes)", ErrConfigTooLarge, maxConfigBytes)
 	}
 	section := ""
 	currentOption := ""
@@ -139,7 +148,7 @@ func Load(configDir string) (*Config, error) {
 	result.directory = configDir
 	for _, name := range []string{"config", "servers"} {
 		file, err := os.Open(filepath.Join(configDir, name))
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
@@ -396,11 +405,12 @@ func (document *Document) expand(section, value string, seen map[string]bool) (s
 		name := normalize(value[start+2 : end])
 		replacement, ok := document.rawValue(section, name)
 		key := section + "\x00" + name
-		if !ok {
+		switch {
+		case !ok:
 			result.WriteString(value[start : end+2])
-		} else if seen[key] {
+		case seen[key]:
 			return "", false
-		} else {
+		default:
 			seen[key] = true
 			expanded, valid := document.expand(section, replacement, seen)
 			delete(seen, key)

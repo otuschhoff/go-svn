@@ -251,7 +251,7 @@ func (client *Client) exportWorkingTree(ctx context.Context, db *wc.Database, ro
 		}
 		out := filepath.Join(destination, rel)
 		stat, err := os.Lstat(node.Path)
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		if err != nil {

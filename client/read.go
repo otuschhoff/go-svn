@@ -148,15 +148,15 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 		if err != nil {
 			return against, err
 		}
-		if stat, err := os.Lstat(p); os.IsNotExist(err) || err == nil && !stat.IsDir() {
+		if stat, statErr := os.Lstat(p); errors.Is(statErr, os.ErrNotExist) || statErr == nil && !stat.IsDir() {
 			continue
-		} else if err != nil {
-			return against, err
+		} else if statErr != nil {
+			return against, fmt.Errorf("stat external %s: %w", p, statErr)
 		}
-		if _, err := os.Stat(filepath.Join(p, ".svn", "wc.db")); os.IsNotExist(err) {
+		if _, statErr := os.Stat(filepath.Join(p, ".svn", "wc.db")); errors.Is(statErr, os.ErrNotExist) {
 			continue
-		} else if err != nil {
-			return against, err
+		} else if statErr != nil {
+			return against, fmt.Errorf("stat external wc.db %s: %w", p, statErr)
 		}
 		externalRev := revision
 		if ext.Operative.Kind != svn.RevisionUnspecified {

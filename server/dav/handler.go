@@ -310,7 +310,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// mod_dav_svn/repos.c:2475-2487: sanitize storage errors.
-		if _, err := os.Stat(dir); os.IsNotExist(err) {
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 			sendError(w, http.StatusNotFound, svn.ErrAPRNoEnt, "Could not find the requested SVN filesystem")
 		} else {
 			http.NotFound(w, r)

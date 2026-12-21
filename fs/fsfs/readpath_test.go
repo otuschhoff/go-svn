@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,7 +31,7 @@ func checkoutRepo(t testing.TB, files int) *FS {
 	if err != nil {
 		t.Fatal(err)
 	}
-	random := rand.New(rand.NewSource(1))
+	random := rand.NewChaCha8([32]byte{1})
 	data := make([]byte, 64<<10)
 	for i := range files {
 		name := fmt.Sprintf("/file%d", i)

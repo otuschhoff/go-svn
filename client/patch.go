@@ -43,7 +43,7 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 		return err
 	}
 	file, err := os.Stat(patchFile)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' does not exist", patchFile))
 	}
 	if err != nil {
@@ -57,7 +57,7 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 		return err
 	}
 	st, err := os.Lstat(root)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' does not exist", root))
 	}
 	if err != nil {
@@ -153,11 +153,11 @@ func (r *patchRun) resolve(name string, strip int) (string, bool) {
 		if path != r.root {
 			st, err := os.Lstat(path)
 			if err == nil && st.IsDir() {
-				if _, e := os.Lstat(filepath.Join(path, ".svn")); !os.IsNotExist(e) {
+				if _, e := os.Lstat(filepath.Join(path, ".svn")); !errors.Is(e, os.ErrNotExist) { //nolint:gosec // path is validated within working copy
 					return name, false
 				}
 			}
-			if err == nil && !st.IsDir() || err != nil && !os.IsNotExist(err) {
+			if err == nil && !st.IsDir() || err != nil && !errors.Is(err, os.ErrNotExist) {
 				return filepath.Join(r.root, name), false
 			}
 		}
@@ -246,7 +246,7 @@ func (r *patchRun) apply(ctx context.Context, p filePatch) error {
 		}
 	}
 	st, err := os.Lstat(path)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	err = nil
@@ -286,7 +286,7 @@ func (r *patchRun) apply(ctx context.Context, p filePatch) error {
 		if !ok || !exists || dst == r.root {
 			return r.skip(dst, "missing")
 		}
-		if _, e := os.Lstat(dst); !os.IsNotExist(e) || r.added[dst] {
+		if _, e := os.Lstat(dst); !errors.Is(e, os.ErrNotExist) || r.added[dst] {
 			if p.move {
 				return r.skip(path, "")
 			}
@@ -519,7 +519,7 @@ func (r *patchRun) apply(ctx context.Context, p filePatch) error {
 // Never overwrite a versioned file, a symlink or an earlier reject.
 func writePatchReject(path, body string) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-	if os.IsExist(err) {
+	if errors.Is(err, os.ErrExist) {
 		f, err = os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
 	}
 	if err != nil {
@@ -569,7 +569,7 @@ func (r *patchRun) parents(ctx context.Context, path string) error {
 				return err
 			}
 			break
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		if i, e := r.db.Info(ctx, d); e == nil && i.Schedule != wc.ScheduleDelete {

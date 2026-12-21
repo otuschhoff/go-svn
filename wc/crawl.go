@@ -3,6 +3,7 @@ package wc
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path"
 	"path/filepath"
@@ -164,7 +165,7 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 		return nil
 	}
 	name := filepath.Join(db.wcRoot, filepath.FromSlash(row.relpath))
-	if _, err := os.Lstat(name); !os.IsNotExist(err) {
+	if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	info, err := db.Info(ctx, name)
@@ -180,11 +181,12 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 			return nil
 		}
 	}
-	if info.Kind == svn.NodeDir {
+	switch {
+	case info.Kind == svn.NodeDir:
 		err = os.Mkdir(name, 0755)
-	} else if info.Checksum != nil {
+	case info.Checksum != nil:
 		err = db.installFile(ctx, row.relpath, "", opts.UseCommitTimes, true)
-	} else {
+	default:
 		return nil
 	}
 	if c := info.Conflict; err == nil && c != nil {
@@ -208,7 +210,7 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 				if filepath.Dir(marker) != filepath.Dir(name) || !strings.HasPrefix(marker, name+".") {
 					return svn.ErrWCCorrupt
 				}
-				if e := os.Remove(marker); e != nil && !os.IsNotExist(e) {
+				if e := os.Remove(marker); e != nil && !errors.Is(e, os.ErrNotExist) {
 					return e
 				}
 			}

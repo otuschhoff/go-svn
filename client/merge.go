@@ -456,7 +456,7 @@ func (m *mergeDriver) followMove(ctx context.Context, name, missing string) erro
 	}
 	candidate := filepath.Join(filepath.Dir(missing), sibling)
 	stat, err := os.Lstat(candidate)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
@@ -601,7 +601,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 	leftRevision, rightRevision := m.start, m.end
 	local := mergeLocalPath(m.root, name)
 	if options.FollowMove != nil && m.single && m.sameRepository && m.start < m.end && before.kind == svn.NodeDir && after.kind == svn.NodeDir && name != "." {
-		if _, err := os.Lstat(local); os.IsNotExist(err) {
+		if _, err := os.Lstat(local); errors.Is(err, os.ErrNotExist) {
 			if _, err := database.InfoIncludingConflicts(ctx, local); errors.Is(err, svn.ErrWCPathNotFound) {
 				if err := m.followMove(ctx, name, local); err != nil {
 					return err
@@ -620,7 +620,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			continue
 		}
 		stat, err := os.Lstat(dir)
-		if err != nil && !os.IsNotExist(err) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		if err != nil || !stat.IsDir() {
@@ -635,7 +635,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		return m.skip(name, 'C')
 	}
 	stat, err := os.Lstat(local)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	conflict := func(reason, action string, kind svn.NodeKind) error {

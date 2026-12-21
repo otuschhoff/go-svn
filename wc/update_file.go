@@ -600,7 +600,7 @@ func (editor *updateEditor) writeMarker(base, suffix string, contents []byte) (s
 	for n := 2; ; n++ {
 		local := filepath.FromSlash(name)
 		f, openErr := root.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if os.IsExist(openErr) {
+		if errors.Is(openErr, os.ErrExist) {
 			name = base + "." + strconv.Itoa(n) + suffix
 			continue
 		}
@@ -651,7 +651,7 @@ func (database *Database) installPristine(ctx context.Context, source string, sh
 		return fmt.Errorf("create pristine dir: %w", err)
 	}
 	destination := filepath.Join(directory, hexValue+".svn-base")
-	if _, err := os.Stat(destination); os.IsNotExist(err) { //nolint:gosec // hexValue is a validated SHA-1 hex digest
+	if _, err := os.Stat(destination); errors.Is(err, os.ErrNotExist) { //nolint:gosec // hexValue is a validated SHA-1 hex digest
 		if err = copyFile(source, destination, 0o444); err != nil {
 			return err
 		}

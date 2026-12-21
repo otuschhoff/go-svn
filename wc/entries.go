@@ -154,7 +154,7 @@ func oldHash(data []byte) (svn.Props, []byte, error) {
 
 func oldProps(admin *os.Root, name string) (svn.Props, error) {
 	data, err := admin.ReadFile(name)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
@@ -308,7 +308,7 @@ func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[
 	defer admin.Close()
 	if _, err := admin.Lstat("log"); err == nil {
 		return svn.NewError(svn.ErrWCUnsupportedFormat, "Cannot upgrade with existing logs; run a cleanup operation on this working copy using a client version which is compatible with this working copy's format (such as the version you are upgrading from), then retry the upgrade with the current version")
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	u.dirs = append(u.dirs, dir)
@@ -353,10 +353,10 @@ func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[
 					}
 					continue
 				}
-				if !os.IsNotExist(err) {
+				if !errors.Is(err, os.ErrNotExist) {
 					return err
 				}
-			} else if err != nil && !os.IsNotExist(err) {
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 			missing = true
@@ -390,7 +390,7 @@ func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[
 		}
 	}
 	data, err := admin.ReadFile("all-wcprops")
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	for name := ""; len(data) > 0; {
@@ -550,11 +550,12 @@ func (u *entriesUpgrade) node(ctx context.Context, admin *os.Root, rel string, e
 	}
 	if schedule == "replace" || e["deleted"] != "" && schedule == "add" {
 		state := "normal"
-		if e["deleted"] != "" {
+		switch {
+		case e["deleted"] != "":
 			state = "not-present"
-		} else if missing {
+		case missing:
 			state = "incomplete"
-		} else if revert == nil && e["copyfrom-url"] != "" {
+		case revert == nil && e["copyfrom-url"] != "":
 			format, err := entriesFormat(filepath.Dir(admin.Name()))
 			if err != nil {
 				return loc, err

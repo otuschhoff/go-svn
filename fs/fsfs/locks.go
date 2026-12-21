@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 
 	"os"
@@ -27,7 +28,7 @@ func (filesystem *FS) GetLock(ctx context.Context, nodePath string) (*svn.Lock, 
 		return nil, err
 	}
 	lock, _, err := readLockFile(filesystem.lockPath(lockDigest(canonical)))
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
@@ -139,7 +140,7 @@ func (filesystem *FS) Unlock(ctx context.Context, nodePath, token string, breakL
 			}
 		}
 		digest := lockDigest(canonical)
-		if err := os.Remove(filesystem.lockPath(digest)); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(filesystem.lockPath(digest)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return filesystem.updateLockParents(canonical, digest, false)
@@ -159,7 +160,7 @@ func (filesystem *FS) updateLockParents(nodePath, childDigest string, add bool) 
 			if err != nil {
 				return err
 			}
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		children := strings.Fields(string(values["children"]))
@@ -178,7 +179,7 @@ func (filesystem *FS) updateLockParents(nodePath, childDigest string, add bool) 
 		}
 		sort.Strings(children)
 		if len(children) == 0 {
-			if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+			if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		} else {
@@ -218,7 +219,7 @@ func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.D
 		return nil, err
 	}
 	lock, children, err := readLockFile(filesystem.lockPath(digest))
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
 	}
 	if err != nil {
@@ -253,7 +254,7 @@ func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.D
 			return nil, fmt.Errorf("%w: invalid lock digest", svn.ErrFSCorrupt)
 		}
 		lock, _, err := readLockFile(filesystem.lockPath(child))
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {

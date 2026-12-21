@@ -113,10 +113,18 @@ func (m *matcher) insert(i int) int {
 	return j
 }
 
+func (m *matcher) matchLen(i, j, end int) int {
+	n := 0
+	for n < end && m.data[i+n] == m.data[j+n] {
+		n++
+	}
+	return n
+}
+
 // deflate.c: longest_match, level 6 (good=8, lazy=16, nice=128, chain=128).
-func (m *matcher) match(i, j, previous int) (length, distance int) {
+func (m *matcher) match(i, j, previous int) (int, int) {
 	if previous >= 16 || j == 0 || i-j > maxDist {
-		return
+		return 0, 0
 	}
 	limit := max(0, i-maxDist)
 	chain := 128
@@ -124,29 +132,23 @@ func (m *matcher) match(i, j, previous int) (length, distance int) {
 		chain /= 4
 	}
 	end := min(258, len(m.data)-i)
-	length = max(previous, 2)
-	for ; chain > 0 && length < end; chain-- {
-		if m.data[j+length] == m.data[i+length] {
-			n := 0
-			for n < end && m.data[i+n] == m.data[j+n] {
-				n++
-			}
-			if n > length {
-				length, distance = n, i-j
-				if n >= 128 {
-					break
-				}
-			}
+	length := max(previous, 2)
+	distance := 0
+	for ; chain > 0 && length < end && j > limit; chain, j = chain-1, m.prev[j%window] {
+		if m.data[j+length] != m.data[i+length] {
+			continue
 		}
-		j = m.prev[j%window]
-		if j <= limit {
-			break
+		if n := m.matchLen(i, j, end); n > length {
+			length, distance = n, i-j
+			if n >= 128 {
+				break
+			}
 		}
 	}
 	if distance == 0 || length == 3 && distance > 4096 {
 		return 0, 0
 	}
-	return
+	return length, distance
 }
 
 // Compress uses deflate_slow's one-byte lookahead and memLevel 8 block size.

@@ -170,7 +170,7 @@ func (transaction *Transaction) create(ctx context.Context) error {
 			}
 			transaction.name = fmt.Sprintf("%d-%d", transaction.base, i)
 			err := os.Mkdir(transaction.directory(), 0o777)
-			if os.IsExist(err) {
+			if errors.Is(err, os.ErrExist) {
 				continue
 			}
 			if err != nil {
@@ -316,7 +316,7 @@ func replaceFile(name string, data []byte, mode os.FileMode) error {
 func replaceFileAtomic(name string, data []byte, mode os.FileMode, flush bool) error {
 	dir := filepath.Dir(name)
 	info, err := os.Stat(name)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if info != nil {

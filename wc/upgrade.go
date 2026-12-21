@@ -3,6 +3,7 @@ package wc
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -84,7 +85,7 @@ func Upgrade(ctx context.Context, target string, format int, cb *ra.Callbacks, n
 	if statErr == nil && !stat.Mode().IsRegular() {
 		return svn.ErrWCObstructedUpdate
 	}
-	if statErr != nil && !os.IsNotExist(statErr) {
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return statErr
 	}
 	if statErr == nil {
@@ -118,28 +119,29 @@ func Upgrade(ctx context.Context, target string, format int, cb *ra.Callbacks, n
 		if err != nil {
 			return err
 		}
-		if _, err := os.Lstat(filepath.Join(dir, ".svn")); os.IsNotExist(err) {
+		if _, svnStatErr := os.Lstat(filepath.Join(dir, ".svn")); errors.Is(svnStatErr, os.ErrNotExist) {
 			continue
-		} else if err != nil {
-			return err
+		} else if svnStatErr != nil {
+			return fmt.Errorf("stat external .svn %s: %w", dir, svnStatErr)
 		}
 		if err := Upgrade(ctx, dir, format, cb, notify); err != nil {
 			return err
 		}
-		if os.IsNotExist(statErr) && !strings.Contains(ext.DefinitionReposPath, "://") {
-			child, err := Open(ctx, dir, Options{})
-			if err != nil {
+		if !errors.Is(statErr, os.ErrNotExist) || strings.Contains(ext.DefinitionReposPath, "://") {
+			continue
+		}
+		child, err := Open(ctx, dir, Options{})
+		if err != nil {
+			return err
+		}
+		info, err := child.Info(ctx, dir)
+		_ = child.Close()
+		if err != nil {
+			return err
+		}
+		if info.RepositoryPath != ext.DefinitionReposPath || info.RepositoryRoot != db.RepositoryRoot() {
+			if _, err := db.sql.ExecContext(ctx, "UPDATE EXTERNALS SET kind='unknown' WHERE wc_id=? AND local_relpath=?", db.wcID, ext.LocalPath); err != nil {
 				return err
-			}
-			info, err := child.Info(ctx, dir)
-			child.Close()
-			if err != nil {
-				return err
-			}
-			if info.RepositoryPath != ext.DefinitionReposPath || info.RepositoryRoot != db.RepositoryRoot() {
-				if _, err := db.sql.ExecContext(ctx, "UPDATE EXTERNALS SET kind='unknown' WHERE wc_id=? AND local_relpath=?", db.wcID, ext.LocalPath); err != nil {
-					return err
-				}
 			}
 		}
 	}

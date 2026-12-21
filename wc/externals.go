@@ -47,7 +47,7 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 		}
 	} else if !errors.Is(err, svn.ErrWCPathNotFound) {
 		return err
-	} else if _, err := os.Lstat(targetPath); !os.IsNotExist(err) {
+	} else if _, err := os.Lstat(targetPath); !errors.Is(err, os.ErrNotExist) {
 		if err != nil {
 			return err
 		}
@@ -353,7 +353,7 @@ func (database *Database) ExternalPath(local string) (string, error) {
 		}
 		name = filepath.Join(name, part)
 		stat, err := os.Lstat(name)
-		if err != nil && !os.IsNotExist(err) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
 		if err == nil && stat.Mode()&os.ModeSymlink != 0 {
@@ -368,7 +368,7 @@ func (database *Database) ExternalPath(local string) (string, error) {
 func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
 	for _, dir := range []string{targetPath, filepath.Join(targetPath, ".svn")} {
 		st, err := os.Lstat(dir)
-		if os.IsNotExist(err) || err == nil && !st.IsDir() {
+		if errors.Is(err, os.ErrNotExist) || err == nil && !st.IsDir() {
 			return svn.ErrWCObstructedUpdate
 		}
 		if err != nil {
@@ -425,12 +425,12 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 		return err
 	}
 	_, statErr := os.Lstat(targetPath)
-	if statErr != nil && !os.IsNotExist(statErr) {
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return statErr
 	}
 	if external.Kind == svn.NodeFile {
 		info, err := database.Info(ctx, targetPath)
-		if errors.Is(err, svn.ErrWCPathNotFound) && os.IsNotExist(statErr) {
+		if errors.Is(err, svn.ErrWCPathNotFound) && errors.Is(statErr, os.ErrNotExist) {
 			return nil
 		}
 		if err != nil {

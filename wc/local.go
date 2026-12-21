@@ -57,7 +57,7 @@ func (database *Database) Add(ctx context.Context, targetPath string, options Ad
 		return svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("'%s' is an existing item in conflict; please mark the conflict as resolved before adding a new item here", targetPath))
 	}
 	stat, err := os.Lstat(targetPath)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%w: '%s' not found", svn.ErrWCPathNotFound, targetPath)
 	}
 	if err != nil {
@@ -124,14 +124,8 @@ func (database *Database) addPath(ctx context.Context, relpath string, stat os.F
 			continue
 		}
 		childRelpath := path.Join(relpath, entry.Name())
-		if !options.NoIgnore {
-			ignored, err := database.isIgnored(ctx, childRelpath, options.GlobalIgnores)
-			if err != nil {
-				return err
-			}
-			if ignored {
-				continue
-			}
+		if !options.NoIgnore && database.isIgnored(ctx, childRelpath, options.GlobalIgnores) {
+			continue
 		}
 		if err := database.addPath(ctx, childRelpath, info, childDepth, options); err != nil {
 			return err
@@ -621,7 +615,7 @@ func (database *Database) MoveWithRevisions(ctx context.Context, sourcePath, des
 	}
 	sourceInfo, err := database.Info(ctx, sourcePath)
 	if errors.Is(err, svn.ErrWCPathNotFound) {
-		if _, statErr := os.Lstat(sourcePath); os.IsNotExist(statErr) {
+		if _, statErr := os.Lstat(sourcePath); errors.Is(statErr, os.ErrNotExist) {
 			return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath))
 		}
 		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' is not under version control", sourcePath))

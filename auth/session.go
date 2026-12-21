@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -145,7 +146,7 @@ func (d *DiskProvider) Walk(ctx context.Context, visit func(Kind, string, svn.Pr
 	for _, kind := range []Kind{Simple, Username, SSLServerTrust, SSLClientCert, SSLClientCertPassword} {
 		dir := filepath.Join(d.Directory, string(kind))
 		entries, err := os.ReadDir(dir)
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {

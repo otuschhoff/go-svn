@@ -315,7 +315,7 @@ func (database *Database) removeRevertedAdditions(addedPaths []string, copiedDir
 			err = root.Remove(name)
 		}
 		_ = root.Close()
-		if err != nil && !os.IsNotExist(err) && (!copiedDirs[added] || !errors.Is(err, os.ErrExist)) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) && (!copiedDirs[added] || !errors.Is(err, os.ErrExist)) {
 			return fmt.Errorf("remove reverted addition %s: %w", added, err)
 		}
 	}
@@ -572,7 +572,7 @@ func removeConflictMarkers(markers []string) error {
 		if marker == "" {
 			continue
 		}
-		if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove conflict marker %s: %w", marker, err)
 		}
 	}

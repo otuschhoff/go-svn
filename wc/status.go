@@ -486,7 +486,7 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 				return true
 			}
 			_, err := os.Lstat(p)
-			return os.IsNotExist(err)
+			return errors.Is(err, os.ErrNotExist)
 		}
 		if c.Text && (c.OldPath != "" || c.NewPath != "" || c.WorkingPath != "") && gone(c.OldPath) && gone(c.NewPath) && gone(c.WorkingPath) {
 			c.Text = false
@@ -550,7 +550,7 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 
 func (database *Database) filesystemStatus(ctx context.Context, info *Info) (StatusKind, error) {
 	stat, err := os.Lstat(info.Path)
-	if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return StatusMissing, nil
 	}
 	if err != nil {
@@ -650,7 +650,7 @@ func (database *Database) addUnversioned(ctx context.Context, target string, opt
 	root := filepath.Join(database.wcRoot, filepath.FromSlash(target))
 	return filepath.WalkDir(root, func(localPath string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			if os.IsNotExist(walkErr) {
+			if errors.Is(walkErr, os.ErrNotExist) {
 				return nil
 			}
 			return walkErr
@@ -687,10 +687,7 @@ func (database *Database) addUnversioned(ctx context.Context, target string, opt
 				return filepath.SkipDir
 			}
 		}
-		ignored, err := database.isIgnored(ctx, relpath, options.GlobalIgnores)
-		if err != nil {
-			return err
-		}
+		ignored := database.isIgnored(ctx, relpath, options.GlobalIgnores)
 		if ignored && !options.NoIgnore && relpath != target && !options.ShowUpdates {
 			if entry.IsDir() {
 				return filepath.SkipDir
@@ -715,7 +712,7 @@ func (database *Database) addUnversioned(ctx context.Context, target string, opt
 	})
 }
 
-func (database *Database) isIgnored(ctx context.Context, relpath string, global []string) (bool, error) {
+func (database *Database) isIgnored(ctx context.Context, relpath string, global []string) bool {
 	name := path.Base(relpath)
 	patterns := append([]string(nil), global...)
 	parent := path.Dir(relpath)
@@ -735,10 +732,10 @@ func (database *Database) isIgnored(ctx context.Context, relpath string, global 
 	}
 	for _, pattern := range patterns {
 		if matched, _ := path.Match(pattern, name); matched {
-			return true, nil
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 func propertyIgnorePatterns(value []byte) []string {

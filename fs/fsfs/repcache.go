@@ -16,6 +16,32 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func ensureRepCacheFile(dir, path string) error {
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		return nil
+	}
+	current, err := os.Stat(filepath.Join(dir, "current"))
+	if err != nil {
+		return fmt.Errorf("stat current: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, current.Mode().Perm()) //nolint:gosec // repository-internal rep-cache.db path
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("create rep-cache.db: %w", err)
+	}
+	chmodErr := f.Chmod(current.Mode().Perm())
+	closeErr := f.Close()
+	if chmodErr != nil {
+		return fmt.Errorf("chmod rep-cache.db: %w", chmodErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close rep-cache.db: %w", closeErr)
+	}
+	return nil
+}
+
 func resolveRepCacheDriver(name string) (string, error) {
 	if name == "" {
 		name = "sqlite"
@@ -37,24 +63,8 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 	}
 	dir := filepath.Join(fs.path, "db")
 	path := filepath.Join(dir, "rep-cache.db")
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		current, err := os.Stat(filepath.Join(dir, "current"))
-		if err != nil {
-			return err
-		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, current.Mode().Perm())
-		if err == nil {
-			err = f.Chmod(current.Mode().Perm())
-			closeErr := f.Close()
-			if err != nil {
-				return err
-			}
-			if closeErr != nil {
-				return closeErr
-			}
-		} else if !os.IsExist(err) {
-			return err
-		}
+	if err = ensureRepCacheFile(dir, path); err != nil {
+		return err
 	}
 	name := filepath.ToSlash(path)
 	if name[0] != '/' {

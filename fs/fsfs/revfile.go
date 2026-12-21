@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -124,7 +125,7 @@ func (filesystem *FS) openRevisionData(revision svn.Revnum) (*revisionFile, os.F
 	// Keep this descriptor through index and payload reads: pack may unlink path.
 	reader, err := os.Open(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			if revision >= minimum && filesystem.format.Layout == LayoutSharded && filesystem.format.Number >= 4 {
 				n, e := readNumber(filepath.Join(filesystem.path, "db", "min-unpacked-rev"))
 				if e != nil || n < 0 || n%filesystem.format.ShardSize != 0 {

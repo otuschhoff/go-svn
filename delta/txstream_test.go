@@ -5,7 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"strconv"
 	"strings"
@@ -63,12 +63,13 @@ func TestWindowOwnership(t *testing.T) {
 }
 
 func TestTxDeltaRandomProperty(t *testing.T) {
-	random := rand.New(rand.NewSource(1))
+	stream := rand.NewChaCha8([32]byte{1})
+	random := rand.New(stream) //nolint:gosec // deterministic PRNG for unit test
 	for iteration := 0; iteration < 200; iteration++ {
-		source := make([]byte, random.Intn(8192))
-		target := make([]byte, random.Intn(8192))
-		_, _ = random.Read(source)
-		_, _ = random.Read(target)
+		source := make([]byte, random.IntN(8192))
+		target := make([]byte, random.IntN(8192))
+		_, _ = stream.Read(source)
+		_, _ = stream.Read(target)
 		if iteration%2 == 0 && len(source) > 128 && len(target) > 128 {
 			copy(target[32:], source[64:])
 		}
@@ -85,7 +86,7 @@ func TestTxDeltaRandomProperty(t *testing.T) {
 
 func TestRollingHashUpdateMatchesRecomputation(t *testing.T) {
 	data := make([]byte, xdeltaBlockSize*4)
-	random := rand.New(rand.NewSource(2))
+	random := rand.NewChaCha8([32]byte{2})
 	_, _ = random.Read(data)
 	hash := rollingHash(data[:xdeltaBlockSize])
 	for position := 1; position+xdeltaBlockSize <= len(data); position++ {

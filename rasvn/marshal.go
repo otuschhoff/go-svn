@@ -336,8 +336,8 @@ func malformed(format string, args ...any) error {
 	return &ProtocolError{Message: fmt.Sprintf(format, args...)}
 }
 
-func malformedCause(cause error, format string, args ...any) error {
-	return &ProtocolError{Message: fmt.Sprintf(format, args...), Cause: cause}
+func malformedCause(cause error, message string) error {
+	return &ProtocolError{Message: message, Cause: cause}
 }
 
 const UnspecifiedNumber = ^uint64(0)

@@ -246,7 +246,7 @@ func (database *Database) resolveWorkPath(relpath string) (string, error) {
 		for _, component := range strings.Split(parent, string(filepath.Separator)) {
 			current = filepath.Join(current, component)
 			info, err := os.Lstat(current)
-			if os.IsNotExist(err) {
+			if errors.Is(err, os.ErrNotExist) {
 				break
 			}
 			if err != nil {
@@ -267,7 +267,7 @@ func workBool(node *skel.Node) (bool, error) {
 
 func removeFile(name string) error {
 	err := os.Remove(name)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	return err
@@ -280,14 +280,14 @@ func removeDirectory(name string, recursive bool) error {
 	} else {
 		err = os.Remove(name)
 	}
-	if os.IsNotExist(err) || (!recursive && err != nil) {
+	if errors.Is(err, os.ErrNotExist) || (!recursive && err != nil) {
 		return nil
 	}
 	return err
 }
 
 func movePath(source, destination string) error {
-	if _, err := os.Lstat(source); os.IsNotExist(err) {
+	if _, err := os.Lstat(source); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
@@ -307,7 +307,7 @@ func (database *Database) commitFile(ctx context.Context, relpath string) error 
 		return err
 	}
 	stat, err := os.Lstat(name)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
@@ -457,7 +457,7 @@ func (database *Database) repairTimestamps(ctx context.Context, target string) e
 			return nil
 		}
 		st, err := os.Lstat(info.Path)
-		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return nil
 		}
 		if err != nil {

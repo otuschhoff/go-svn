@@ -1,7 +1,9 @@
 package fsfs
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -60,7 +62,7 @@ func defaultConfig(format int) Config {
 func readConfig(path string, format int) (Config, error) {
 	result := defaultConfig(format)
 	file, err := os.Open(path)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
 	}
 	if err != nil {
@@ -87,31 +89,31 @@ func readConfig(path string, format int) (Config, error) {
 		if result.EnablePropsDeltification, err = configBool(document, "deltification", "enable-props-deltification", result.EnablePropsDeltification); err != nil {
 			return Config{}, err
 		}
-		if result.MaxDeltificationWalk, err = configInt(document, "deltification", "max-deltification-walk", result.MaxDeltificationWalk, -1<<31, 1<<31-1); err != nil {
+		if result.MaxDeltificationWalk, err = configInt(document, "deltification", "max-deltification-walk", result.MaxDeltificationWalk, math.MinInt32); err != nil {
 			return Config{}, err
 		}
-		if result.MaxLinearDeltification, err = configInt(document, "deltification", "max-linear-deltification", result.MaxLinearDeltification, -1<<31, 1<<31-1); err != nil {
+		if result.MaxLinearDeltification, err = configInt(document, "deltification", "max-linear-deltification", result.MaxLinearDeltification, math.MinInt32); err != nil {
 			return Config{}, err
 		}
 		if err = parseCompression(document, format, &result); err != nil {
 			return Config{}, err
 		}
 	}
-	if result.RevPropPackSize, err = configInt(document, "packed-revprops", "revprop-pack-size", result.RevPropPackSize/1024, 1, 1<<31-1); err != nil {
+	if result.RevPropPackSize, err = configInt(document, "packed-revprops", "revprop-pack-size", result.RevPropPackSize/1024, 1); err != nil {
 		return Config{}, err
 	}
 	result.RevPropPackSize *= 1024
 	if result.CompressPackedRevProps, err = configBool(document, "packed-revprops", "compress-packed-revprops", result.CompressPackedRevProps); err != nil {
 		return Config{}, err
 	}
-	if result.BlockSize, err = configInt(document, "io", "block-size", result.BlockSize/1024, 1, 1<<31-1); err != nil {
+	if result.BlockSize, err = configInt(document, "io", "block-size", result.BlockSize/1024, 1); err != nil {
 		return Config{}, err
 	}
 	result.BlockSize *= 1024
-	if result.L2PPageSize, err = configInt(document, "io", "l2p-page-size", result.L2PPageSize, 1, 1<<31-1); err != nil {
+	if result.L2PPageSize, err = configInt(document, "io", "l2p-page-size", result.L2PPageSize, 1); err != nil {
 		return Config{}, err
 	}
-	if result.P2LPageSize, err = configInt(document, "io", "p2l-page-size", result.P2LPageSize/1024, 1, 1<<31-1); err != nil {
+	if result.P2LPageSize, err = configInt(document, "io", "p2l-page-size", result.P2LPageSize/1024, 1); err != nil {
 		return Config{}, err
 	}
 	result.P2LPageSize *= 1024
@@ -139,13 +141,13 @@ func configBool(document *config.Document, section, option string, fallback bool
 	}
 }
 
-func configInt(document *config.Document, section, option string, fallback, minimum, maximum int64) (int64, error) {
+func configInt(document *config.Document, section, option string, fallback, minimum int64) (int64, error) {
 	value := strings.TrimSpace(document.Get(section, option, ""))
 	if value == "" {
 		return fallback, nil
 	}
 	parsed, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || parsed < minimum || parsed > maximum {
+	if err != nil || parsed < minimum || parsed > math.MaxInt32 {
 		return fallback, fmt.Errorf("%w: invalid integer %q for [%s] %s", svn.ErrFSCorrupt, value, section, option)
 	}
 	return parsed, nil
@@ -158,7 +160,7 @@ func parseCompression(document *config.Document, format int, result *Config) err
 		if value != "" {
 			return fmt.Errorf("%w: compression and compression-level are mutually exclusive", svn.ErrFSCorrupt)
 		}
-		level, err := configInt(document, "deltification", "compression-level", 5, -1<<31, 1<<31-1)
+		level, err := configInt(document, "deltification", "compression-level", 5, math.MinInt32)
 		result.Compression, result.CompressionLevel = CompressionZlib, int(max(0, min(9, level)))
 		return err
 	}

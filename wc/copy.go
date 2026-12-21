@@ -124,7 +124,7 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 	if err = visit("", *entry); err != nil {
 		return err
 	}
-	if _, err := os.Lstat(destination); !os.IsNotExist(err) {
+	if _, statErr := os.Lstat(destination); !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("%w: %s", svn.ErrEntryExists, destination)
 	}
 	if _, err = db.sql.ExecContext(ctx, "COMMIT"); err != nil {
@@ -246,7 +246,7 @@ func (db *Database) prepareCopyDestination(ctx context.Context, dst string, pare
 		current = path.Join(current, part)
 		file := filepath.Join(db.wcRoot, filepath.FromSlash(current))
 		stat, err := os.Lstat(file)
-		if err != nil && !os.IsNotExist(err) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		info, err := db.Info(ctx, file)

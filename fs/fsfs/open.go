@@ -133,7 +133,7 @@ func readFSFSFormat(absolute string) (Format, error) {
 		return Format{}, formatError("filesystem type is not fsfs")
 	}
 	data, err := os.ReadFile(filepath.Join(absolute, "db", "format"))
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		data, err = []byte("1\n"), nil
 	}
 	if err != nil {

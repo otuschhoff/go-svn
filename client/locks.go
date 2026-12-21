@@ -50,8 +50,8 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 		if err := target.workingCopy.RecordLock(ctx, target.workingInfo.RepositoryPath, result); err != nil {
 			return nil, err
 		}
-		if err := setNeedsLockWritable(target.workingInfo, true); err != nil && !os.IsNotExist(err) {
-			return result, err
+		if permErr := setNeedsLockWritable(target.workingInfo, true); permErr != nil && !errors.Is(permErr, os.ErrNotExist) {
+			return result, permErr
 		}
 	}
 	client.notify(notify.Notify{Action: notify.ActionLocked, Path: targetValue, Lock: result})
@@ -96,8 +96,8 @@ func (client *Client) Unlock(ctx context.Context, targetValue string, force bool
 		if err := target.workingCopy.RemoveLock(ctx, target.workingInfo.RepositoryPath); err != nil {
 			return err
 		}
-		if err := setNeedsLockWritable(target.workingInfo, false); err != nil && !os.IsNotExist(err) {
-			return err
+		if permErr := setNeedsLockWritable(target.workingInfo, false); permErr != nil && !errors.Is(permErr, os.ErrNotExist) {
+			return permErr
 		}
 	}
 	client.notify(notify.Notify{Action: notify.ActionUnlocked, Path: targetValue})

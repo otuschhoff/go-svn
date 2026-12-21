@@ -100,7 +100,7 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 		} else if !errors.Is(err, svn.ErrWCNotWorkingCopy) {
 			return nil, err
 		}
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	if options.Depth == svn.DepthUnknown {
@@ -468,7 +468,7 @@ func (database *Database) pruneDepth(ctx context.Context, target string, depth s
 		}
 		defer root.Close()
 		for i := len(candidates) - 1; i >= 0; i-- {
-			if err := root.Remove(filepath.FromSlash(candidates[i])); err != nil && !os.IsNotExist(err) {
+			if err := root.Remove(filepath.FromSlash(candidates[i])); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}

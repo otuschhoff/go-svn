@@ -224,7 +224,7 @@ func ToRevs(ranges Rangelist) []svn.Revnum {
 }
 
 func Merge(first, second Mergeinfo) Mergeinfo {
-	return combineMergeinfo(first, second, func(a, b Rangelist) Rangelist { return MergeRangelists(a, b) })
+	return combineMergeinfo(first, second, MergeRangelists)
 }
 func Intersect(first, second Mergeinfo, considerInheritance bool) Mergeinfo {
 	return combineMergeinfo(first, second, func(a, b Rangelist) Rangelist { return IntersectRangelists(a, b, considerInheritance) })

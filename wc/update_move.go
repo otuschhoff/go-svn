@@ -215,7 +215,7 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 					return err
 				}
 				continue
-			} else if !os.IsNotExist(err) {
+			} else if !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		} else if err != nil {
@@ -395,7 +395,7 @@ func (editor *updateEditor) replayMovedAdds(ctx context.Context, name string) er
 			}
 			adds = append(adds, add{change.Path, target, layer, hidden, change.Kind})
 			if hidden == 0 {
-				if _, err := os.Lstat(filepath.Join(db.wcRoot, target)); !os.IsNotExist(err) {
+				if _, err := os.Lstat(filepath.Join(db.wcRoot, target)); !errors.Is(err, os.ErrNotExist) {
 					return nil
 				}
 				break
