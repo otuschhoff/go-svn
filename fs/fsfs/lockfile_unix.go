@@ -1,4 +1,4 @@
-//go:build !windows && !linux
+//go:build !windows && !js && !wasip1 && !linux
 
 package fsfs
 
