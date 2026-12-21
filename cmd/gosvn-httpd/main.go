@@ -208,13 +208,9 @@ func basicWithVerifier(h dav.Handler, verify func(string, string) bool, require 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Keep anonymous reads, but require a known author for commits when
 		// a password file is configured (davautocheck.sh:605-609).
-		if !require && r.Header.Get("Authorization") == "" {
-			switch r.Method {
-			case "MKACTIVITY", "CHECKOUT", "POST", "PUT", "MKCOL", "DELETE", "COPY", "PROPPATCH", "MERGE", "LOCK", "UNLOCK":
-			default:
-				h.ServeHTTP(challenge{w}, r)
-				return
-			}
+		if !require && r.Header.Get("Authorization") == "" && !dav.IsWriteMethod(r.Method) {
+			h.ServeHTTP(challenge{w}, r)
+			return
 		}
 		name, password, ok := r.BasicAuth()
 		if !ok || !verify(name, password) {

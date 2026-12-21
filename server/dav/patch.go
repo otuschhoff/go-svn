@@ -135,12 +135,13 @@ func (q *request) patch() error {
 	if q.kind == "rev" {
 		u = fmt.Sprintf("%s/!svn/bln/%d", q.root, q.rev)
 	}
-	var b bytes.Buffer
+	b := acquireBuffer()
+	defer releaseBuffer(b)
 	b.WriteString(declaration + `<D:multistatus xmlns:D="DAV:" xmlns:S="` + davxml.SVNProp + `" xmlns:C="` + davxml.Custom + `"><D:response>` + href(u) + `<D:propstat><D:prop>` + tags.String() + `</D:prop><D:status>HTTP/1.1 ` + status + `</D:status>`)
 	if description != "" {
 		b.WriteString("<D:responsedescription>\n" + escape(description) + "</D:responsedescription>")
 	}
 	b.WriteString("</D:propstat></D:response></D:multistatus>")
-	q.send(207, xmlType, &b)
+	q.send(http.StatusMultiStatus, xmlType, b)
 	return nil
 }

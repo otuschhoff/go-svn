@@ -1,7 +1,6 @@
 package dav
 
 import (
-	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -166,12 +165,13 @@ func (q *request) merge() error {
 
 // merge.c:78-207,254-396. The first response identifies the VCC, not a node.
 func (q *request) mergeResponse(info *ra.CommitInfo, brief bool) {
-	var b bytes.Buffer
+	b := acquireBuffer()
+	defer releaseBuffer(b)
 	b.WriteString(declaration + `<D:merge-response xmlns:D="DAV:" xmlns:S="svn:"><D:updated-set><D:response>` + href(q.root+"/!svn/vcc/default") + `<D:propstat><D:prop><D:resourcetype><D:baseline/></D:resourcetype>`)
 	if info.PostCommitError != "" {
 		b.WriteString("<S:post-commit-err>" + escape(info.PostCommitError) + "</S:post-commit-err>")
 	}
-	fmt.Fprintf(&b, "<D:version-name>%d</D:version-name>", info.Revision)
+	fmt.Fprintf(b, "<D:version-name>%d</D:version-name>", info.Revision)
 	if !info.Date.IsZero() {
 		b.WriteString("<D:creationdate>" + svn.FormatDate(info.Date) + "</D:creationdate>")
 	}
@@ -208,5 +208,5 @@ func (q *request) mergeResponse(info *ra.CommitInfo, brief bool) {
 		}
 	}
 	b.WriteString(`</D:updated-set></D:merge-response>`)
-	q.send(200, xmlType, &b)
+	q.send(http.StatusOK, xmlType, b)
 }

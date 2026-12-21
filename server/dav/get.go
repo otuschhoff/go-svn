@@ -2,7 +2,6 @@ package dav
 
 import (
 	"bufio"
-	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -235,12 +234,13 @@ func (q *request) get() error {
 		q.w.WriteHeader(http.StatusNotModified)
 		return nil
 	}
-	var b bytes.Buffer
 	if d.Kind == svn.NodeDir {
 		if !strings.HasSuffix(q.r.URL.Path, "/") {
 			redirectDir(q.w, q.r)
 			return nil
 		}
+		b := acquireBuffer()
+		defer releaseBuffer(b)
 		title := fmt.Sprintf("%s - Revision %d: /%s", escape(q.repo), q.rev, escape(q.name))
 		children, _, _, e := q.GetDir(q.ctx, q.name, q.rev, svn.DirentKind)
 		if e != nil {
@@ -249,14 +249,14 @@ func (q *request) get() error {
 		typ := q.indexType()
 		xmlListing := q.indexXSLT != ""
 		if xmlListing {
-			fmt.Fprintf(&b, `<?xml version="1.0"?>
+			fmt.Fprintf(b, `<?xml version="1.0"?>
 <?xml-stylesheet type="text/xsl" href="%s"?>
 %s<svn version="1.15.0 (r1937767)"
      href="https://subversion.apache.org/">
   <index rev="%d" path="/%s" base="%s">
 `, escape(q.indexXSLT), indexDTD, q.rev, escape(q.name), escape(q.repo))
 		} else {
-			fmt.Fprintf(&b, "<html><head><title>%s</title></head>\n<body>\n <h2>%s</h2>\n <ul>\n", title, title)
+			fmt.Fprintf(b, "<html><head><title>%s</title></head>\n<body>\n <h2>%s</h2>\n <ul>\n", title, title)
 		}
 		if q.name != "" || q.root != "" {
 			up := "../"
@@ -264,9 +264,9 @@ func (q *request) get() error {
 				up += "?p=" + n
 			}
 			if xmlListing {
-				fmt.Fprintf(&b, "    <updir href=\"%s\"/>\n", up)
+				fmt.Fprintf(b, "    <updir href=\"%s\"/>\n", up)
 			} else {
-				fmt.Fprintf(&b, "  <li><a href=\"%s\">..</a></li>\n", up)
+				fmt.Fprintf(b, "  <li><a href=\"%s\">..</a></li>\n", up)
 			}
 		}
 		for _, c := range children {
@@ -279,9 +279,9 @@ func (q *request) get() error {
 				link += "?p=" + n
 			}
 			if xmlListing {
-				fmt.Fprintf(&b, "    <%s name=\"%s\" href=\"%s\" />\n", c.Kind, escape(c.Path), escape(link))
+				fmt.Fprintf(b, "    <%s name=\"%s\" href=\"%s\" />\n", c.Kind, escape(c.Path), escape(link))
 			} else {
-				fmt.Fprintf(&b, "  <li><a href=\"%s\">%s</a></li>\n", escape(link), escape(label))
+				fmt.Fprintf(b, "  <li><a href=\"%s\">%s</a></li>\n", escape(link), escape(label))
 			}
 		}
 		if xmlListing {
@@ -292,7 +292,7 @@ func (q *request) get() error {
 			b.WriteString(" </ul>\n <hr noshade><em>Powered by <a href=\"https://subversion.apache.org/\">Apache Subversion</a> version 1.15.0 (r1937767).</em>\n</body></html>")
 		}
 		h.Set("Vary", "Accept-Encoding")
-		q.send(200, typ, &b)
+		q.send(http.StatusOK, typ, b)
 		return nil
 	}
 	if base := q.r.Header.Get(davxml.DeltaBase); base != "" {

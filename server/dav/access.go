@@ -23,6 +23,16 @@ type AccessPolicy struct {
 
 const basicRealm = `Basic realm="Subversion Repository"`
 
+// IsWriteMethod reports whether method mutates repository state or locks.
+func IsWriteMethod(method string) bool {
+	switch method {
+	case "MKACTIVITY", "CHECKOUT", "POST", "PUT", "MKCOL", "DELETE", "COPY", "PROPPATCH", "MERGE", "LOCK", "UNLOCK":
+		return true
+	default:
+		return false
+	}
+}
+
 // mod_authz_svn.c:949-1105. Explicit credentials force authentication
 // under Satisfy Any; check_user_id runs before Basic for NoAuthWhenAnonymousAllowed.
 func (h *Handler) login(w http.ResponseWriter, r *http.Request, anonOK bool) (string, bool) {
