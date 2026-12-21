@@ -333,7 +333,12 @@ func cloneAuthRequest(request *http.Request) (*http.Request, error) {
 
 func serverRealm(u *url.URL) string {
 	scheme := strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Hostname())
+	host := u.Hostname()
+	if zone := strings.LastIndexByte(host, '%'); zone >= 0 {
+		host = strings.ToLower(host[:zone]) + host[zone:]
+	} else {
+		host = strings.ToLower(host)
+	}
 	port := u.Port()
 	if port == "" {
 		switch scheme {
