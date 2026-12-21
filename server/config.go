@@ -98,22 +98,59 @@ type configCall[T any] struct {
 	err  error
 }
 
+type configEntry[T any] struct {
+	prev, next *configEntry[T]
+	key        [2]configStamp
+	val        *T
+}
+
 // Cache immutable parse results only; each connection gets its own access flags.
 // Concurrent misses for the same stamp are coalesced so only one goroutine parses.
 type configPool[T any] struct {
-	mu       sync.Mutex
-	entries  map[[2]configStamp]*T
-	inflight map[[2]configStamp]*configCall[T]
+	mu         sync.Mutex
+	head, tail *configEntry[T]
+	entries    map[[2]configStamp]*configEntry[T]
+	inflight   map[[2]configStamp]*configCall[T]
 }
 
 var errConfigParseAborted = errors.New("config parse aborted")
 
+func (p *configPool[T]) pushFront(e *configEntry[T]) {
+	e.prev = nil
+	e.next = p.head
+	if p.head != nil {
+		p.head.prev = e
+	} else {
+		p.tail = e
+	}
+	p.head = e
+}
+
+func (p *configPool[T]) unlink(e *configEntry[T]) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		p.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		p.tail = e.prev
+	}
+	e.prev, e.next = nil, nil
+}
+
 func (p *configPool[T]) get(file, groups configData, parse func() (*T, error)) (*T, error) {
 	key := [2]configStamp{file.stamp, groups.stamp}
 	p.mu.Lock()
-	if v := p.entries[key]; v != nil {
+	if e := p.entries[key]; e != nil {
+		if e != p.head {
+			p.unlink(e)
+			p.pushFront(e)
+		}
+		val := e.val
 		p.mu.Unlock()
-		return v, nil
+		return val, nil
 	}
 	if call := p.inflight[key]; call != nil {
 		p.mu.Unlock()
@@ -148,15 +185,19 @@ func (p *configPool[T]) get(file, groups configData, parse func() (*T, error)) (
 
 func (p *configPool[T]) storeLocked(key [2]configStamp, val *T) {
 	if p.entries == nil {
-		p.entries = make(map[[2]configStamp]*T)
+		p.entries = make(map[[2]configStamp]*configEntry[T])
 	}
-	if len(p.entries) >= maxConfigPoolEntries {
-		for k := range p.entries {
-			delete(p.entries, k)
-			break
-		}
+	if existing := p.entries[key]; existing != nil {
+		p.unlink(existing)
 	}
-	p.entries[key] = val
+	for len(p.entries) >= maxConfigPoolEntries && p.tail != nil {
+		old := p.tail
+		p.unlink(old)
+		delete(p.entries, old.key)
+	}
+	entry := &configEntry[T]{key: key, val: val}
+	p.pushFront(entry)
+	p.entries[key] = entry
 }
 
 var configs configPool[config.Document]

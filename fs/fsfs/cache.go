@@ -1,6 +1,7 @@
 package fsfs
 
 import (
+	"hash/maphash"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -72,13 +73,27 @@ func NewCache(cfg CacheConfig) *Cache {
 	return c
 }
 
+const (
+	cacheShards        = 16
+	cacheMediumShards  = 4
+	minShardBudgetSize = 256 << 10
+)
+
 // Charge immutable entries by estimated retained bytes, including fixed
-// overhead so even tiny revisions have a bounded entry count.
+// overhead so even tiny revisions have a bounded entry count. Sharded across
+// cacheShards buckets to avoid mutex contention under concurrent checkouts.
 type readCache[K comparable, V any] struct {
-	mu           sync.Mutex
-	head, tail   *cacheEntry[K, V]
-	entries      map[K]*cacheEntry[K, V]
-	used, budget int
+	budget   int
+	seedOnce sync.Once
+	seed     maphash.Seed
+	shards   [cacheShards]cacheShard[K, V]
+}
+
+type cacheShard[K comparable, V any] struct {
+	mu         sync.Mutex
+	head, tail *cacheEntry[K, V]
+	entries    map[K]*cacheEntry[K, V]
+	used       int
 }
 
 type cacheEntry[K comparable, V any] struct {
@@ -88,38 +103,82 @@ type cacheEntry[K comparable, V any] struct {
 	cost       int
 }
 
-func (c *readCache[K, V]) pushFront(e *cacheEntry[K, V]) {
-	e.prev = nil
-	e.next = c.head
-	if c.head != nil {
-		c.head.prev = e
-	} else {
-		c.tail = e
+func (c *readCache[K, V]) shardSpec() (uint64, int) {
+	switch {
+	case c.budget >= cacheShards*minShardBudgetSize:
+		return cacheShards - 1, c.budget / cacheShards
+	case c.budget >= cacheMediumShards*minShardBudgetSize:
+		return cacheMediumShards - 1, c.budget / cacheMediumShards
+	default:
+		return 0, c.budget
 	}
-	c.head = e
 }
 
-func (c *readCache[K, V]) unlink(e *cacheEntry[K, V]) {
+func (c *readCache[K, V]) shardFor(key K) (*cacheShard[K, V], int) {
+	mask, shardBudget := c.shardSpec()
+	if mask == 0 {
+		return &c.shards[0], shardBudget
+	}
+	c.seedOnce.Do(func() { c.seed = maphash.MakeSeed() })
+	idx := maphash.Comparable(c.seed, key) & mask
+	return &c.shards[idx], shardBudget
+}
+
+func (c *readCache[K, V]) usedBytes() int {
+	total := 0
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		total += s.used
+		s.mu.Unlock()
+	}
+	return total
+}
+
+func (c *readCache[K, V]) entryCount() int {
+	total := 0
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		total += len(s.entries)
+		s.mu.Unlock()
+	}
+	return total
+}
+
+func (s *cacheShard[K, V]) pushFront(e *cacheEntry[K, V]) {
+	e.prev = nil
+	e.next = s.head
+	if s.head != nil {
+		s.head.prev = e
+	} else {
+		s.tail = e
+	}
+	s.head = e
+}
+
+func (s *cacheShard[K, V]) unlink(e *cacheEntry[K, V]) {
 	if e.prev != nil {
 		e.prev.next = e.next
 	} else {
-		c.head = e.next
+		s.head = e.next
 	}
 	if e.next != nil {
 		e.next.prev = e.prev
 	} else {
-		c.tail = e.prev
+		s.tail = e.prev
 	}
 	e.prev, e.next = nil, nil
 }
 
 func (c *readCache[K, V]) get(key K) (V, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if e := c.entries[key]; e != nil {
-		if e != c.head {
-			c.unlink(e)
-			c.pushFront(e)
+	s, _ := c.shardFor(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.entries[key]; e != nil {
+		if e != s.head {
+			s.unlink(e)
+			s.pushFront(e)
 		}
 		return e.value, true
 	}
@@ -128,26 +187,27 @@ func (c *readCache[K, V]) get(key K) (V, bool) {
 }
 
 func (c *readCache[K, V]) put(key K, value V, cost int) {
-	if cost <= 0 || cost > c.budget {
+	s, shardBudget := c.shardFor(key)
+	if cost <= 0 || cost > shardBudget {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.entries == nil {
-		c.entries = make(map[K]*cacheEntry[K, V])
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entries == nil {
+		s.entries = make(map[K]*cacheEntry[K, V])
 	}
-	if e := c.entries[key]; e != nil {
-		c.used -= e.cost
-		c.unlink(e)
+	if e := s.entries[key]; e != nil {
+		s.used -= e.cost
+		s.unlink(e)
 	}
 	entry := &cacheEntry[K, V]{key: key, value: value, cost: cost}
-	c.pushFront(entry)
-	c.entries[key] = entry
-	c.used += cost
-	for c.used > c.budget && c.tail != nil {
-		old := c.tail
-		c.unlink(old)
-		delete(c.entries, old.key)
-		c.used -= old.cost
+	s.pushFront(entry)
+	s.entries[key] = entry
+	s.used += cost
+	for s.used > shardBudget && s.tail != nil {
+		old := s.tail
+		s.unlink(old)
+		delete(s.entries, old.key)
+		s.used -= old.cost
 	}
 }

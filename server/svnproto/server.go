@@ -61,6 +61,8 @@ func (s *Server) Serve(l net.Listener) error {
 		s.mu.Unlock()
 		s.wg.Done()
 	}()
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	defer cancelServe()
 	var slots chan struct{}
 	if s.MaxConnections > 0 {
 		slots = make(chan struct{}, s.MaxConnections)
@@ -98,7 +100,7 @@ func (s *Server) Serve(l net.Listener) error {
 		delay = 0
 		// Account for accepted sockets even before ServeConn registers them.
 		s.wg.Go(func() {
-			_ = s.ServeConn(context.Background(), rw, "")
+			_ = s.ServeConn(serveCtx, rw, "")
 			if slots != nil {
 				<-slots
 			}

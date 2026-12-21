@@ -10,6 +10,12 @@ type treeCall struct {
 	failed bool
 }
 
+type filteredEntry struct {
+	prev, next *filteredEntry
+	key        [2]string
+	tree       *filteredTree
+}
+
 // Authz is an immutable authorization model. ACLs are sorted by path and
 // repository; seq preserves definition order for resolving equivalent matches.
 type Authz struct {
@@ -17,7 +23,8 @@ type Authz struct {
 	anon, authn, neg *globalRights
 	users            map[string]*globalRights
 	mu               sync.Mutex
-	filtered         map[[2]string]*filteredTree
+	lruHead, lruTail *filteredEntry
+	filtered         map[[2]string]*filteredEntry
 	inflight         map[[2]string]*treeCall
 }
 

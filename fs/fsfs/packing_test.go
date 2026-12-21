@@ -67,7 +67,7 @@ func TestExternalPack(t *testing.T) {
 	if _, err := f.RevisionProps(ctx, 2); err != nil {
 		t.Fatal(err)
 	}
-	if f.revprops.used == 0 {
+	if f.revprops.usedBytes() == 0 {
 		t.Fatal("packed revprops not cached")
 	}
 	// Apache 1.15 invalidates its local cache, not a revprop-generation file.

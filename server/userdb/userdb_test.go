@@ -133,13 +133,16 @@ func TestHTPasswdFileBcryptAndSHA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := "# comment\nbob:" + string(hash) + "\nalice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n"
+	data := "# comment\nbob:" + string(hash) + "\nalice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\ncarol:$apr1$r31.....$HqJZimcKQFAMYayBlzkrA/\n"
 	verify := HTPasswdFile(data)
 	if !verify("bob", "s3cr3t") || verify("bob", "wrong") {
 		t.Fatal("bcrypt verification failed")
 	}
 	if !verify("alice", "password") || verify("alice", "wrong") {
 		t.Fatal("SHA verification failed")
+	}
+	if !verify("carol", "myPassword") || verify("carol", "wrong") {
+		t.Fatal("APR1-MD5 verification failed")
 	}
 	if verify("missing", "password") {
 		t.Fatal("unknown user authenticated")

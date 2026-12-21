@@ -142,7 +142,7 @@ func TestSharedReadCaches(t *testing.T) {
 			t.Fatal("fulltext changed")
 		}
 	}
-	if cache.texts.used == 0 || cache.nodes.used == 0 || cache.props.used == 0 || cache.blocks.used == 0 {
+	if cache.texts.usedBytes() == 0 || cache.nodes.usedBytes() == 0 || cache.props.usedBytes() == 0 || cache.blocks.usedBytes() == 0 {
 		t.Fatal("expected cache fills")
 	}
 	c := cache
