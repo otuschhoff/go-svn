@@ -49,8 +49,9 @@ type Handler struct {
 }
 
 const (
-	xmlType     = `text/xml; charset="utf-8"`
-	declaration = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+	xmlType          = `text/xml; charset="utf-8"`
+	declaration      = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+	maxIfHeaderBytes = 8190 // httpd.h LimitRequestFieldSize
 )
 
 type resource struct {
@@ -213,8 +214,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// httpd.h:197-198 LimitRequestFieldSize; ra_serf/commit.c:1450-1468
 	// retries a DELETE with a lock-token-list body after a 400.
 	for _, v := range r.Header.Values("If") {
-		if len("If: ")+len(v) > 8190 {
-			h.sendHTML(w, r, 400, "Size of a request header field exceeds server limit.")
+		if len("If: ")+len(v) > maxIfHeaderBytes {
+			h.sendHTML(w, r, http.StatusBadRequest, "Size of a request header field exceeds server limit.")
 			return
 		}
 	}
@@ -273,7 +274,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// mod_dav_svn/repos.c:2475-2487: sanitize storage errors.
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
-			sendError(w, 404, 2, "Could not find the requested SVN filesystem")
+			sendError(w, http.StatusNotFound, svn.ErrAPRNoEnt, "Could not find the requested SVN filesystem")
 		} else {
 			http.NotFound(w, r)
 		}

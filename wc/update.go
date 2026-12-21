@@ -74,7 +74,7 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 				}
 				if (options.StorePristine == nil || *options.StorePristine) != db.StorePristine() {
 					db.Close()
-					return nil, svn.NewError(svn.Code(155042), fmt.Sprintf("'%s' is an existing working copy with different 'store-pristine' setting", info.Path))
+					return nil, fmt.Errorf("%w", svn.NewError(svn.ErrWCDifferentStorePristine, fmt.Sprintf("'%s' is an existing working copy with different 'store-pristine' setting", info.Path)))
 				}
 				if options.Depth != svn.DepthUnknown {
 					depth := options.Depth

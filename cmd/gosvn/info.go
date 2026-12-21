@@ -816,9 +816,15 @@ func printInfoConflict(output io.Writer, info *client.Info, c *wc.Conflict) {
 		return
 	}
 	if c.Text {
-		printInfoPathField(output, "Conflict Previous Base File", c.OldPath)
-		printInfoPathField(output, "Conflict Previous Working File", c.WorkingPath)
-		printInfoPathField(output, "Conflict Current Base File", c.NewPath)
+		if c.OldPath != "" {
+			printInfoField(output, "Conflict Previous Base File", displayPath(c.OldPath))
+		}
+		if c.WorkingPath != "" {
+			printInfoField(output, "Conflict Previous Working File", displayPath(c.WorkingPath))
+		}
+		if c.NewPath != "" {
+			printInfoField(output, "Conflict Current Base File", displayPath(c.NewPath))
+		}
 	}
 	if c.Tree {
 		printInfoField(output, "Tree conflict", treeDescription(c, victimKind(c, info.Path, info.Kind)))
@@ -833,12 +839,6 @@ func printInfoConflict(output io.Writer, info *client.Info, c *wc.Conflict) {
 		fmt.Fprintf(output, "  Source  left: (%s) ^/%s@%d\n", c.Left.Kind, c.Left.Path, c.Left.Revision)
 	}
 	fmt.Fprintf(output, "  Source right: (%s) ^/%s@%d\n", c.Right.Kind, c.Right.Path, c.Right.Revision)
-}
-
-func printInfoPathField(output io.Writer, label, p string) {
-	if p != "" {
-		printInfoField(output, label, displayPath(p))
-	}
 }
 
 func printInfoLock(output io.Writer, l *svn.Lock) {

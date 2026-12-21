@@ -153,7 +153,7 @@ func (cmd *command) export(ctx context.Context, args []string) error {
 		IgnoreKeywords:  *ignoreKeywords,
 	})
 	if errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("%w", svn.NewError(svn.Code(17), fmt.Sprintf("Can't create directory '%s': File exists", flags.Arg(1))))
+		return fmt.Errorf("%w", svn.NewError(svn.ErrAPRExist, fmt.Sprintf("Can't create directory '%s': File exists", flags.Arg(1))))
 	}
 	if err != nil {
 		return fmt.Errorf("export: %w", err)

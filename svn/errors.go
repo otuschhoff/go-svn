@@ -9,6 +9,13 @@ import (
 
 type Code int32
 
+// Well-known APR/Subversion error codes not present in the generated table.
+const (
+	ErrAPRNoEnt                 Code = 2      // APR_ENOENT (POSIX ENOENT)
+	ErrAPRExist                 Code = 17     // APR_EEXIST (POSIX EEXIST)
+	ErrWCDifferentStorePristine Code = 155042 // SVN_ERR_WC_INCOMPATIBLE_SETTINGS
+)
+
 func (code Code) String() string {
 	if definition, ok := errorDefinitions[code]; ok {
 		return definition.name

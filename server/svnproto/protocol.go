@@ -52,10 +52,15 @@ func (c *connection) logEvent(level slog.Level, message string, code int) {
 	}
 }
 
+const (
+	maxControlItems = 4096
+	maxControlBytes = 64 << 10
+)
+
 func (c *connection) read(pattern string, values ...any) error {
 	// In addition to rasvn's 64 levels, 31-byte words and 64 MiB strings,
 	// cap aggregate allocations for these small control messages.
-	item, err := c.reader.DecodeLimited(4096, 64<<10)
+	item, err := c.reader.DecodeLimited(maxControlItems, maxControlBytes)
 	if err != nil {
 		return err
 	}

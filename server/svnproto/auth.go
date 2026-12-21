@@ -90,7 +90,7 @@ func (c *connection) cram() (user, failure string, err error) {
 	if err := c.reply("w(c)", "step", challenge); err != nil {
 		return "", "", err
 	}
-	item, err := c.reader.DecodeLimited(4096, 64<<10)
+	item, err := c.reader.DecodeLimited(maxControlItems, maxControlBytes)
 	if err != nil || item.Kind != rasvn.StringKind {
 		return "", "", err
 	}

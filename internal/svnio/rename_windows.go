@@ -8,18 +8,23 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const (
+	maxWin32Retries    = 100
+	maxWin32RetryDelay = 128 * time.Millisecond
+)
+
 // libsvn_subr/io.c:92-138,4533-4614. Never unlink the destination first.
 func Rename(from, to string) error {
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
 		err := renameOnce(from, to)
-		if retries == 100 || !(errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		if retries == maxWin32Retries || !(errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
 			errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
 			errors.Is(err, windows.ERROR_DIR_NOT_EMPTY)) {
 			return err
 		}
 		time.Sleep(delay)
-		delay = min(2*delay, 128*time.Millisecond)
+		delay = min(2*delay, maxWin32RetryDelay)
 	}
 }
 
@@ -29,12 +34,12 @@ func ReadFile(path string) ([]byte, error) {
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
 		data, err := os.ReadFile(path) //nolint:gosec // callers pass validated repository paths
-		if retries == 100 || !(errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		if retries == maxWin32Retries || !(errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
 			errors.Is(err, windows.ERROR_SHARING_VIOLATION)) {
 			return data, err
 		}
 		time.Sleep(delay)
-		delay = min(2*delay, 128*time.Millisecond)
+		delay = min(2*delay, maxWin32RetryDelay)
 	}
 }
 
