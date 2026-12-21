@@ -12,6 +12,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
@@ -56,18 +57,22 @@ type editorNode struct {
 	deltaBase    string
 }
 
+// DoUpdate starts a DAV update report driving editor.
 func (session *Session) DoUpdate(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, sendCopyfrom, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
 	return session.newReporter(ctx, "update", revision, target, depth, "", sendCopyfrom, ignoreAncestry, true, editor)
 }
 
+// DoSwitch starts a DAV switch report driving editor.
 func (session *Session) DoSwitch(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, switchURL string, sendCopyfrom, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
 	return session.newReporter(ctx, "switch", revision, target, depth, switchURL, sendCopyfrom, ignoreAncestry, true, editor)
 }
 
+// DoStatus starts a DAV status report driving editor.
 func (session *Session) DoStatus(ctx context.Context, target string, revision svn.Revnum, depth svn.Depth, editor delta.Editor) (ra.Reporter, error) {
 	return session.newReporter(ctx, "status", revision, target, depth, "", false, false, false, editor)
 }
 
+// DoDiff starts a DAV diff report driving editor.
 func (session *Session) DoDiff(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, ignoreAncestry, textDeltas bool, versusURL string, editor delta.Editor) (ra.Reporter, error) {
 	return session.newReporter(ctx, "diff", revision, target, depth, versusURL, false, ignoreAncestry, textDeltas, editor)
 }
@@ -186,39 +191,43 @@ func (reporter *updateReporter) requestBody() []byte {
 	}
 	xmlText(&body, "S:depth", reporter.depth.String())
 	for _, entry := range reporter.entries {
-		if entry.deleted {
-			body.WriteString(`<S:missing>`)
-			_ = xml.EscapeText(&body, []byte(entry.path))
-			body.WriteString(`</S:missing>`)
-			continue
-		}
-		body.WriteString(`<S:entry rev="`)
-		body.WriteString(strconv.FormatInt(int64(entry.revision), 10))
-		body.WriteByte('"')
-		if entry.depth != svn.DepthUnknown {
-			body.WriteString(` depth="`)
-			body.WriteString(entry.depth.String())
-			body.WriteByte('"')
-		}
-		if entry.startEmpty {
-			body.WriteString(` start-empty="true"`)
-		}
-		if entry.lockToken != "" {
-			body.WriteString(` lock-token="`)
-			_ = xml.EscapeText(&body, []byte(entry.lockToken))
-			body.WriteByte('"')
-		}
-		if entry.url != "" {
-			body.WriteString(` linkpath="`)
-			_ = xml.EscapeText(&body, []byte(entry.url))
-			body.WriteByte('"')
-		}
-		body.WriteByte('>')
-		_ = xml.EscapeText(&body, []byte(entry.path))
-		body.WriteString(`</S:entry>`)
+		writeReportEntry(&body, entry)
 	}
 	body.WriteString(`</S:update-report>`)
 	return []byte(body.String())
+}
+
+func writeReportEntry(body *strings.Builder, entry reportEntry) {
+	if entry.deleted {
+		body.WriteString(`<S:missing>`)
+		_ = xml.EscapeText(body, []byte(entry.path))
+		body.WriteString(`</S:missing>`)
+		return
+	}
+	body.WriteString(`<S:entry rev="`)
+	body.WriteString(strconv.FormatInt(int64(entry.revision), 10))
+	body.WriteByte('"')
+	if entry.depth != svn.DepthUnknown {
+		body.WriteString(` depth="`)
+		body.WriteString(entry.depth.String())
+		body.WriteByte('"')
+	}
+	if entry.startEmpty {
+		body.WriteString(` start-empty="true"`)
+	}
+	if entry.lockToken != "" {
+		body.WriteString(` lock-token="`)
+		_ = xml.EscapeText(body, []byte(entry.lockToken))
+		body.WriteByte('"')
+	}
+	if entry.url != "" {
+		body.WriteString(` linkpath="`)
+		_ = xml.EscapeText(body, []byte(entry.url))
+		body.WriteByte('"')
+	}
+	body.WriteByte('>')
+	_ = xml.EscapeText(body, []byte(entry.path))
+	body.WriteString(`</S:entry>`)
 }
 
 const diffSkeltaFlushBatch = 50
@@ -703,6 +712,16 @@ func (session *Session) httpV2RevisionURL(revision svn.Revnum, name string) stri
 	return appendURLPath(stub, strconv.FormatInt(int64(revision), 10), name)
 }
 
+const fetchChunkSize = 32 << 10
+
+//nolint:gochecknoglobals // process-wide sync.Pool for skelta GET scratch buffers
+var fetchBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, fetchChunkSize)
+		return &buf
+	},
+}
+
 func (session *Session) fetchDelta(ctx context.Context, file delta.FileEditor, href, deltaBase, baseChecksum string) error {
 	if href == "" {
 		return malformed("fetch-file without href")
@@ -716,12 +735,12 @@ func (session *Session) fetchDelta(ctx context.Context, file delta.FileEditor, h
 		headers.Set("SVN-Delta-Base", deltaBase)
 		headers.Set("Accept-Encoding", "svndiff")
 	}
-	response, err := session.transport.request(ctx, "GET", resource, nil, headers)
+	response, err := session.transport.request(ctx, http.MethodGet, resource, nil, headers) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
 	if err != nil {
 		return err
 	}
 	defer drainAndClose(response.Body)
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return responseError(response)
 	}
 	if returnedBase := response.Header.Get("SVN-Delta-Base"); returnedBase != "" && returnedBase != deltaBase {
@@ -729,52 +748,84 @@ func (session *Session) fetchDelta(ctx context.Context, file delta.FileEditor, h
 	}
 	var base *svn.Checksum
 	if baseChecksum != "" {
-		parsed, err := svn.ParseChecksum(baseChecksum)
-		if err != nil {
-			return err
+		parsed, parseErr := svn.ParseChecksum(baseChecksum)
+		if parseErr != nil {
+			return fmt.Errorf("parse base checksum: %w", parseErr)
 		}
 		base = &parsed
 	}
 	handler, err := file.ApplyTextDelta(ctx, base)
 	if err != nil {
-		return err
+		return fmt.Errorf("apply text delta: %w", err)
 	}
-	if !strings.EqualFold(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]), davxml.Svndiff) {
-		buffer := make([]byte, 32<<10)
-		for {
-			count, readErr := response.Body.Read(buffer)
-			if count > 0 {
-				data := append([]byte(nil), buffer[:count]...)
-				window := &delta.Window{TargetLength: count, Ops: []delta.Op{{Kind: delta.OpNew, Length: count}}, NewData: data}
-				if err := handler.Window(window); err != nil {
-					return err
-				}
-			}
-			if readErr == io.EOF {
-				return handler.Close()
-			}
-			if readErr != nil {
-				return readErr
+	mediaType, _, _ := strings.Cut(response.Header.Get("Content-Type"), ";")
+	if !strings.EqualFold(strings.TrimSpace(mediaType), davxml.Svndiff) {
+		return streamPlainDelta(ctx, response.Body, handler)
+	}
+	return streamSvndiffDelta(ctx, response.Body, handler)
+}
+
+func acquireFetchBuf() *[]byte {
+	if bufPtr, ok := fetchBufPool.Get().(*[]byte); ok && bufPtr != nil {
+		return bufPtr
+	}
+	b := make([]byte, fetchChunkSize)
+	return &b
+}
+
+func streamPlainDelta(ctx context.Context, body io.Reader, handler delta.WindowHandler) error {
+	bufPtr := acquireFetchBuf()
+	defer fetchBufPool.Put(bufPtr)
+	buffer := *bufPtr
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("fetch file canceled: %w", err)
+		}
+		count, readErr := body.Read(buffer)
+		if count > 0 {
+			data := append([]byte(nil), buffer[:count]...)
+			window := &delta.Window{TargetLength: count, Ops: []delta.Op{{Kind: delta.OpNew, Length: count}}, NewData: data}
+			if winErr := handler.Window(window); winErr != nil {
+				return fmt.Errorf("write plain delta window: %w", winErr)
 			}
 		}
-	}
-	windows, err := delta.NewSvndiffReader(response.Body)
-	if err != nil {
-		return err
-	}
-	for {
-		window, err := windows.NextWindow()
-		if err == io.EOF {
+		if errors.Is(readErr, io.EOF) {
 			break
 		}
-		if err != nil {
-			return err
-		}
-		if err := handler.Window(window); err != nil {
-			return err
+		if readErr != nil {
+			return fmt.Errorf("read fetched file: %w", readErr)
 		}
 	}
-	return handler.Close()
+	if closeErr := handler.Close(); closeErr != nil {
+		return fmt.Errorf("close plain delta handler: %w", closeErr)
+	}
+	return nil
+}
+
+func streamSvndiffDelta(ctx context.Context, body io.Reader, handler delta.WindowHandler) error {
+	windows, err := delta.NewSvndiffReader(body)
+	if err != nil {
+		return fmt.Errorf("decode fetched svndiff: %w", err)
+	}
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("fetch svndiff canceled: %w", ctxErr)
+		}
+		window, winErr := windows.NextWindow()
+		if errors.Is(winErr, io.EOF) {
+			break
+		}
+		if winErr != nil {
+			return fmt.Errorf("read fetched svndiff window: %w", winErr)
+		}
+		if applyErr := handler.Window(window); applyErr != nil {
+			return fmt.Errorf("apply fetched svndiff window: %w", applyErr)
+		}
+	}
+	if err := handler.Close(); err != nil {
+		return fmt.Errorf("close svndiff delta handler: %w", err)
+	}
+	return nil
 }
 
 func attribute(element xml.StartElement, name string) string {

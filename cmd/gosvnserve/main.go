@@ -48,6 +48,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	return 0
 }
 
+const serverVersion = "0.1.0"
+
 // Subversion 1.15.0 svnserve.c: svnserve__options and sub_main.
 func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	var s svnproto.Server
@@ -76,7 +78,7 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 	if runtime.GOOS == "windows" {
 		f.BoolFunc("service", "Windows service mode (Service Control Manager)", func(string) error {
 			// APR rejects even --service=true for a no-argument option.
-			if strings.Contains(args[len(args)-f.NArg()-1], "=") {
+			if i := len(args) - f.NArg() - 1; i >= 0 && i < len(args) && strings.Contains(args[i], "=") {
 				return flag.ErrHelp
 			}
 			service = true
@@ -133,7 +135,7 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		if !quiet {
 			fmt.Fprint(stdout, "gosvnserve, version ")
 		}
-		fmt.Fprintln(stdout, "0.1.0")
+		fmt.Fprintln(stdout, serverVersion)
 		return nil
 	}
 	var optionErr error
