@@ -9,12 +9,21 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
+
+const reparentTeardownTimeout = 5 * time.Second
+
+func reparentRestore(ctx context.Context, session ra.Session, originalURL string) {
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reparentTeardownTimeout)
+	defer cancel()
+	_ = session.Reparent(restoreCtx, originalURL)
+}
 
 func Checkout(ctx context.Context, session ra.Session, destination string, revision svn.Revnum, options UpdateOptions) (*Database, error) {
 	if session == nil {
@@ -227,7 +236,7 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 			if err := session.Reparent(ctx, anchor.URL); err != nil {
 				return svn.InvalidRevnum, err
 			}
-			defer session.Reparent(context.Background(), originalURL)
+			defer reparentRestore(ctx, session, originalURL)
 		}
 	}
 	var preserve map[string]bool
@@ -322,7 +331,7 @@ func (database *Database) refreshInherited(ctx context.Context, session ra.Sessi
 	original := session.URL()
 	defer func() {
 		if session.URL() != original {
-			_ = session.Reparent(context.Background(), original)
+			reparentRestore(ctx, session, original)
 		}
 	}()
 	for rel, repos := range paths {

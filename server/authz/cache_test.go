@@ -14,10 +14,10 @@ func TestFilteredCache(t *testing.T) {
 	if a.tree("r", "bob") == first || a.tree("s", "alice") == first || a.tree("r", "alice") != first {
 		t.Fatal("filtered tree not retained per repository and user")
 	}
-	for i := range 100 {
+	for i := range maxFilteredTrees + 50 {
 		a.tree("r", string(rune('a'+i)))
 	}
-	if len(a.filtered) > 32 {
+	if len(a.filtered) > maxFilteredTrees {
 		t.Fatal("unbounded filtered tree cache")
 	}
 }

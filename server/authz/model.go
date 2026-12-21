@@ -4,6 +4,11 @@ package authz
 
 import "sync"
 
+type treeCall struct {
+	done chan struct{}
+	tree *filteredTree
+}
+
 // Authz is an immutable authorization model. ACLs are sorted by path and
 // repository; seq preserves definition order for resolving equivalent matches.
 type Authz struct {
@@ -12,6 +17,7 @@ type Authz struct {
 	users            map[string]*globalRights
 	mu               sync.Mutex
 	filtered         map[[2]string]*filteredTree
+	inflight         map[[2]string]*treeCall
 }
 
 type acl struct {

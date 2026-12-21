@@ -105,16 +105,49 @@ type node struct {
 	prefixes, suffixes, complex []*node
 }
 
+const maxFilteredTrees = 256
+
 // Ported from subversion/libsvn_repos/authz.c (1.15.0): get_user_rules, filter_tree, create_user_authz, process_acl, insert_path
 func (a *Authz) tree(repo, user string) *filteredTree {
 	// authz.c:filter_tree also caches filtered rules by repository and user.
 	key := [2]string{repo, user}
 	a.mu.Lock()
-	cached := a.filtered[key]
-	a.mu.Unlock()
-	if cached != nil {
+	if cached := a.filtered[key]; cached != nil {
+		a.mu.Unlock()
 		return cached
 	}
+	if call := a.inflight[key]; call != nil {
+		a.mu.Unlock()
+		<-call.done
+		return call.tree
+	}
+	if a.inflight == nil {
+		a.inflight = make(map[[2]string]*treeCall)
+	}
+	call := &treeCall{done: make(chan struct{})}
+	a.inflight[key] = call
+	a.mu.Unlock()
+
+	call.tree = a.buildFilteredTree(repo, user)
+
+	a.mu.Lock()
+	delete(a.inflight, key)
+	if a.filtered == nil {
+		a.filtered = make(map[[2]string]*filteredTree)
+	}
+	if len(a.filtered) >= maxFilteredTrees {
+		for k := range a.filtered {
+			delete(a.filtered, k)
+			break
+		}
+	}
+	a.filtered[key] = call.tree
+	a.mu.Unlock()
+	close(call.done)
+	return call.tree
+}
+
+func (a *Authz) buildFilteredTree(repo, user string) *filteredTree {
 	t := &filteredTree{}
 	var branch []*node
 	for index := range a.acls {
@@ -147,21 +180,6 @@ func (a *Authz) tree(repo, user string) *filteredTree {
 		n.localRule = localRule{c.seq, g.bits}
 	}
 	t.root.finish(-1)
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.filtered == nil {
-		a.filtered = make(map[[2]string]*filteredTree)
-	}
-	if existing := a.filtered[key]; existing != nil {
-		return existing
-	}
-	if len(a.filtered) >= 32 {
-		for k := range a.filtered {
-			delete(a.filtered, k)
-			break
-		}
-	}
-	a.filtered[key] = t
 	return t
 }
 
