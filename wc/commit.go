@@ -632,7 +632,7 @@ func sendTextDelta(ctx context.Context, file delta.FileEditor, base, working []b
 	stream := delta.NewTxDeltaStream(bytes.NewReader(deltaBase), bytes.NewReader(working))
 	for {
 		window, err := stream.NextWindow()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {

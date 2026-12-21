@@ -122,7 +122,7 @@ func (h *Handler) parentIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != "GET" && r.Method != "HEAD" {
 		w.Header().Set("Allow", "GET,HEAD")
-		h.sendHTML(w, r, 405, "")
+		h.sendHTML(w, r, http.StatusMethodNotAllowed, "")
 		return
 	}
 	if !strings.HasSuffix(r.URL.Path, "/") {
@@ -131,7 +131,7 @@ func (h *Handler) parentIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	dirs, err := os.ReadDir(h.ParentPath)
 	if err != nil {
-		h.sendHTML(w, r, 500, "")
+		h.sendHTML(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=UTF-8")
@@ -178,7 +178,7 @@ func redirectDir(w http.ResponseWriter, r *http.Request) {
 func (q *request) get() error {
 	switch q.kind {
 	case "me", "vcc", "rev", "bln":
-		q.w.WriteHeader(409)
+		q.w.WriteHeader(http.StatusConflict)
 		return nil
 	}
 	h := q.w.Header()

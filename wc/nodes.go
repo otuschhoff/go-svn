@@ -214,7 +214,7 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 			if lower.presence != string(PresenceNormal) {
 				base = nil
 			}
-		} else if err != sql.ErrNoRows {
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
 	}

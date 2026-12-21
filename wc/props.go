@@ -3,11 +3,12 @@ package wc
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"github.com/otuschhoff/go-svn/ra"
 	"path/filepath"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
@@ -61,7 +62,7 @@ func (database *Database) InheritedPropList(ctx context.Context, targetPath stri
 	database.mu.Unlock()
 	var data []byte
 	err = database.sql.QueryRowContext(ctx, `SELECT inherited_props FROM NODES_CURRENT WHERE wc_id = ? AND local_relpath = ?`, database.wcID, relpath).Scan(&data)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: %s", svn.ErrWCPathNotFound, targetPath)
 	}
 	if err != nil {

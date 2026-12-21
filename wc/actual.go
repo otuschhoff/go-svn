@@ -53,7 +53,7 @@ func (database *Database) readActual(ctx context.Context, relpath string) (*actu
 		if len(conflictData) != 0 {
 			parsed, err := skel.Parse(conflictData)
 			if err != nil {
-				return nil, fmt.Errorf("%w: conflict skeleton: %v", svn.ErrWCCorrupt, err)
+				return nil, fmt.Errorf("%w: conflict skeleton: %w", svn.ErrWCCorrupt, err)
 			}
 			conflict.Data = parsed
 			decodeConflictRecords(parsed, conflict)
@@ -135,7 +135,7 @@ func parseProperties(data []byte) (svn.Props, error) {
 	}
 	parsed, err := skel.Parse(data)
 	if err != nil {
-		return nil, fmt.Errorf("%w: properties skeleton: %v", svn.ErrWCCorrupt, err)
+		return nil, fmt.Errorf("%w: properties skeleton: %w", svn.ErrWCCorrupt, err)
 	}
 	properties, err := skel.ProplistToProps(parsed)
 	if err != nil {

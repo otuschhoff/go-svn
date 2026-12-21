@@ -74,14 +74,14 @@ func (q *request) storeActivity(id, name string) error {
 func (q *request) createTxn() error {
 	// repos.c:4956-4984: POST accepts only a skel on the me resource.
 	if q.r.Header.Get("Content-Type") != "application/vnd.svn-skel" {
-		return davError{400, "Unsupported POST request type."}
+		return davError{http.StatusBadRequest, "Unsupported POST request type."}
 	}
 	n, e := skel.Read(q.r.Body)
 	if e != nil {
-		return davError{400, "Error parsing skel POST request body."}
+		return davError{http.StatusBadRequest, "Error parsing skel POST request body."}
 	}
 	if len(n.Children) == 0 {
-		return davError{400, "Unable to identify skel POST request flavor."}
+		return davError{http.StatusBadRequest, "Unable to identify skel POST request flavor."}
 	}
 	var props svn.Props
 	switch string(n.Children[0].Atom) {
@@ -104,7 +104,7 @@ func (q *request) createTxn() error {
 			}
 		}
 	default:
-		return davError{400, "Unsupported skel POST request flavor."}
+		return davError{http.StatusBadRequest, "Unsupported skel POST request flavor."}
 	}
 	id := q.r.Header.Get("SVN-VTxn-Name")
 	if !valid(id) || strings.Contains(id, "/") {
@@ -127,7 +127,7 @@ func (q *request) beginActivity(id string, props svn.Props) error {
 		if e = q.storeActivity(id, txn.Name()); e != nil {
 			_ = txn.Abort(q.ctx)
 			if os.IsExist(e) {
-				return httpError(409)
+				return httpError(http.StatusConflict)
 			}
 			return e
 		}
@@ -139,7 +139,7 @@ func (q *request) beginActivity(id string, props svn.Props) error {
 	} else {
 		q.w.Header().Set("SVN-Txn-Name", txn.Name())
 	}
-	q.w.WriteHeader(201)
+	q.w.WriteHeader(http.StatusCreated)
 	return nil
 }
 
@@ -174,7 +174,7 @@ func (q *request) openTxn() error {
 		}
 		if author, ok := props["svn:author"]; ok {
 			if string(author) != user {
-				return davError{501, "Multi-author commits not supported."}
+				return davError{http.StatusNotImplemented, "Multi-author commits not supported."}
 			}
 		} else if !q.stub() {
 			if e = q.txn.ChangeProperty(q.ctx, "svn:author", []byte(user)); e != nil {
@@ -209,14 +209,14 @@ func (q *request) created() {
 		scheme = "https"
 	}
 	q.w.Header().Set("Location", scheme+"://"+q.r.Host+q.root+"/!svn/"+q.kind+"/"+uri(strings.TrimSuffix(q.id+"/"+q.name, "/")))
-	q.w.WriteHeader(201)
+	q.w.WriteHeader(http.StatusCreated)
 }
 
 // mod_dav_svn/version.c:596-794. CHECKOUT selects a working URL; the
 // transaction belongs to the activity, not to the HTTP connection.
 func (q *request) checkout() error {
 	if q.kind != "ver" && q.kind != "bln" {
-		return httpError(405)
+		return httpError(http.StatusMethodNotAllowed)
 	}
 	var body struct {
 		XMLName xml.Name `xml:"DAV: checkout"`
@@ -274,17 +274,17 @@ func (q *request) writeRequest() error {
 		if q.kind == "act" {
 			return q.beginActivity(q.id, nil)
 		}
-		return httpError(405)
+		return httpError(http.StatusMethodNotAllowed)
 	case "CHECKOUT":
 		return q.checkout()
 	case "POST":
 		if !q.v2 {
-			return httpError(405)
+			return httpError(http.StatusMethodNotAllowed)
 		}
 		if q.kind == "me" {
 			return q.createTxn()
 		}
-		q.w.WriteHeader(400)
+		q.w.WriteHeader(http.StatusBadRequest)
 		return nil
 	case "MERGE":
 		if q.kind == "" {
@@ -294,7 +294,7 @@ func (q *request) writeRequest() error {
 		return q.copyResource()
 	case "PROPPATCH":
 		if q.kind == "rev" && !q.v2 {
-			return httpError(405)
+			return httpError(http.StatusMethodNotAllowed)
 		}
 		if q.kind == "bln" {
 			q.kind = "rev"
@@ -319,13 +319,13 @@ func (q *request) writeRequest() error {
 					return e
 				}
 			}
-			q.w.WriteHeader(204)
+			q.w.WriteHeader(http.StatusNoContent)
 			return nil
 		}
 	}
 	// repos.c:4424-4448: MOVE requires two public URLs and autoversioning.
 	if q.tree == nil {
-		q.w.WriteHeader(405)
+		q.w.WriteHeader(http.StatusMethodNotAllowed)
 		return nil
 	}
 	p := "/" + q.name
@@ -349,7 +349,7 @@ func (q *request) writeRequest() error {
 			if strings.HasPrefix(q.r.UserAgent(), "SVN/") {
 				return svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("Path already exists, path '%s'", p))
 			}
-			q.w.WriteHeader(405)
+			q.w.WriteHeader(http.StatusMethodNotAllowed)
 			return nil
 		}
 		if e = q.tree.MakeDir(q.ctx, p); e != nil {
@@ -371,14 +371,14 @@ func (q *request) writeRequest() error {
 				return e
 			}
 		}
-		q.w.WriteHeader(204)
+		q.w.WriteHeader(http.StatusNoContent)
 	case "PROPPATCH":
 		if kind == svn.NodeNone {
 			return svn.ErrFSNotFound
 		}
 		return q.patch()
 	default:
-		q.w.WriteHeader(405)
+		q.w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 	return nil
 }
@@ -448,7 +448,7 @@ func (q *request) checkVersion(p string, kind svn.NodeKind) error {
 // repos.c:4165-4250: svn_fs_copy always copies the whole subtree.
 func (q *request) copyResource() error {
 	if q.kind != "" && q.kind != "rvr" && q.kind != "bc" {
-		q.w.WriteHeader(405)
+		q.w.WriteHeader(http.StatusMethodNotAllowed)
 		return nil
 	}
 	dst, e := q.target(q.r.Header.Get("Destination"))
@@ -456,7 +456,7 @@ func (q *request) copyResource() error {
 		return e
 	}
 	if dst.kind != "txr" && dst.kind != "vtxr" && dst.kind != "wrk" {
-		q.w.WriteHeader(405)
+		q.w.WriteHeader(http.StatusMethodNotAllowed)
 		return nil
 	}
 	src := q.resource
@@ -509,7 +509,7 @@ func (q *request) copyResource() error {
 		return e
 	}
 	if old != svn.NodeNone && q.r.Header.Get("Overwrite") == "F" {
-		q.w.WriteHeader(412)
+		q.w.WriteHeader(http.StatusPreconditionFailed)
 		return nil
 	}
 	if _, e = q.checkLocks(p, true); e != nil {

@@ -109,7 +109,8 @@ func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum,
 			msg = fmt.Sprintf("'%s' is not a file in filesystem '%s'", full, uuid)
 		}
 	case svn.ErrFSBadLockToken:
-		if _, ok := err.(*svn.Error); ok {
+		var svnErr *svn.Error
+		if errors.As(err, &svnErr) {
 			return err
 		}
 		fallthrough

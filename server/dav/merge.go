@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"maps"
+	"net/http"
 	"os"
 	"path"
 	"slices"
@@ -132,7 +133,7 @@ func (q *request) merge() error {
 		return e
 	}
 	if !a.stub() || a.kind == "wbl" {
-		return davError{405, "MERGE can only be performed using an activity or transaction resource as the source"}
+		return davError{http.StatusMethodNotAllowed, "MERGE can only be performed using an activity or transaction resource as the source"}
 	}
 	tokens, e := q.tokens("/"+q.name, m.List)
 	if e != nil {

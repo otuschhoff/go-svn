@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"path"
 	"slices"
 	"strconv"
@@ -79,18 +80,18 @@ func (q *request) report() error {
 			return e
 		}
 		if k == svn.NodeNone {
-			return httpError(404)
+			return httpError(http.StatusNotFound)
 		}
 	}
 	x := report{values: map[string][]string{}, revs: map[string]svn.Revnum{}}
 	if q.decode(&x) != nil {
 		if q.denyRecursiveRoot {
-			return httpError(403)
+			return httpError(http.StatusForbidden)
 		}
 		return svn.ErrIncorrectParams
 	}
 	if q.denyRecursiveRoot && q.blocked(&x) {
-		return httpError(403)
+		return httpError(http.StatusForbidden)
 	}
 	if x.XMLName.Space != davxml.SVN {
 		return svn.ErrIncorrectParams
@@ -124,18 +125,18 @@ func (q *request) report() error {
 	switch name {
 	case "update-report":
 		if q.kind != "me" && q.kind != "vcc" {
-			return davError{409, "This report can only be run against a VCC or root-stub URI"}
+			return davError{http.StatusConflict, "This report can only be run against a VCC or root-stub URI"}
 		}
 		if !x.has("src-path") {
-			return davError{400, "The request did not contain the '<src-path>' element.\nThis may indicate that your client is too old"}
+			return davError{http.StatusBadRequest, "The request did not contain the '<src-path>' element.\nThis may indicate that your client is too old"}
 		}
 	case "get-locations", "get-deleted-rev-report", "get-location-segments", "file-revs-report":
 		if !x.has("path") || ((name == "get-locations" || name == "get-deleted-rev-report") && !x.has("peg-revision")) || (name == "get-deleted-rev-report" && !x.has("end-revision")) {
-			return davError{400, "Not all parameters passed"}
+			return davError{http.StatusBadRequest, "Not all parameters passed"}
 		}
 	case "list-report":
 		if !x.has("path") {
-			return davError{400, "Request was missing the path argument"}
+			return davError{http.StatusBadRequest, "Request was missing the path argument"}
 		}
 	}
 	b := bufio.NewWriterSize(q, 32<<10)

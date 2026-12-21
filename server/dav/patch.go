@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/xml"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/mergeinfo"
@@ -21,7 +22,7 @@ func (x element) value() ([]byte, error) {
 			return nil, nil
 		case "encoding":
 			if a.Value != "base64" {
-				return nil, davError{500, "Unknown property encoding"}
+				return nil, davError{http.StatusInternalServerError, "Unknown property encoding"}
 			}
 			v, e := base64.StdEncoding.DecodeString(x.Text)
 			if e != nil {
