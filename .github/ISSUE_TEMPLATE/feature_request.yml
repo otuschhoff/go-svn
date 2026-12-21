@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest a Subversion compatibility feature, library API improvement, or enhancement.
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe what you are trying to accomplish and why it is currently difficult or unsupported.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI flag, Go API, protocol capability, or server behavior you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: svn-reference
+    attributes:
+      label: Apache Subversion reference (optional)
+      description: Link or note the corresponding Apache Subversion command, format, or specification behavior if applicable.

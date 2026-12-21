@@ -1,7 +1,7 @@
 GO ?= go
 GOFMT ?= gofmt
 
-.PHONY: all build check test race lint vet format-check fuzz integration benchmark fixtures fixtures-check transcripts
+.PHONY: all build check test race lint golangci-lint vet format-check fuzz integration benchmark fixtures fixtures-check transcripts
 
 all: check
 
@@ -30,11 +30,15 @@ format-check:
 		if [ -n "$$unformatted" ]; then printf 'unformatted files:\n%s\n' "$$unformatted"; exit 1; fi; \
 	fi
 
-lint: vet
+lint: vet golangci-lint
 	@command -v staticcheck >/dev/null 2>&1 || { echo 'staticcheck is required for make lint'; exit 1; }
 	CGO_ENABLED=0 staticcheck ./...
 	@command -v govulncheck >/dev/null 2>&1 || { echo 'govulncheck is required for make lint'; exit 1; }
 	CGO_ENABLED=0 govulncheck ./...
+
+golangci-lint:
+	@command -v golangci-lint >/dev/null 2>&1 || { echo 'golangci-lint is required for make golangci-lint'; exit 1; }
+	CGO_ENABLED=0 golangci-lint run --new-from-rev=HEAD~1 ./...
 
 fuzz:
 	@while read package target; do \

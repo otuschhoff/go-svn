@@ -1,5 +1,10 @@
 # go-svn — Design Specification
 
+> **Status note:** This document captures the initial client, RA, WC-NG, and FSFS
+> architecture. Server implementations (`cmd/gosvnserve`, `cmd/gosvn-httpd`, and
+> `server/`), originally listed under initial non-goals below, have since been
+> added and are specified in [docs/design-server.md](docs/design-server.md).
+
 A pure-Go (`CGO_ENABLED=0`) Subversion client library that is wire- and
 on-disk-compatible with the Apache Subversion reference implementation
 (1.7 servers or newer, 1.8+ working copies), supporting `file://`, `svn://`,

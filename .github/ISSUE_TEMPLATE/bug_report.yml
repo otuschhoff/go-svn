@@ -1,0 +1,58 @@
+name: Bug report
+description: Report an interoperability issue, crash, or unexpected behavior in go-svn.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please follow [SECURITY.md](../../SECURITY.md) instead of opening a public issue.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen (including how Apache `svn` behaves, if applicable).
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Minimal commands or Go snippet to reproduce the issue.
+      placeholder: |
+        1. Run `gosvn ...`
+        2. Observe error ...
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected surface
+      multiple: true
+      options:
+        - "CLI (cmd/gosvn)"
+        - "Mirroring (cmd/gosvnsync / svnsync)"
+        - "Server (cmd/gosvnserve / server/svnproto)"
+        - "Server (cmd/gosvn-httpd / server/dav)"
+        - "Client / Working Copy library (client / wc)"
+        - "RA backend: file:// (ra/ralocal)"
+        - "RA backend: svn:// / svn+ssh:// (rasvn)"
+        - "RA backend: http:// / https:// (radav)"
+        - "FSFS / Repository layer (fs / repos)"
+        - "Other"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, Go version, go-svn commit/version, and Subversion server/WC format (if known).
+      placeholder: "macOS arm64, Go 1.26.0, Apache svn 1.14.3, FSFS format 8, WC format 31"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or error output
+      description: Paste any error messages or stack traces (redact credentials and private URLs).
+      render: shell

@@ -23,10 +23,31 @@ methods open and close WC-NG databases internally. If an application opens a
 
 ## Credentials
 
-Construct an `auth.Baton` from providers appropriate to the application. Avoid
-embedding passwords in repository URLs. Interactive applications can provide
-prompt callbacks; services should use bounded, non-interactive providers and
-fail when credentials are unavailable.
+Library sessions do **not** load user configuration or register a disk auth
+provider automatically. To opt into the same defaults as `gosvn` and
+`gosvnsync`, load configuration explicitly and pass a command-line baton:
+
+```go
+cfg, err := config.Load("") // or pass a custom config directory
+if err != nil {
+    return err
+}
+callbacks := &ra.Callbacks{
+    Config: cfg,
+    Auth:   auth.NewCommandLineBaton(cfg, false), // true for --no-auth-cache (read, do not save)
+}
+```
+
+The baton is non-interactive unless you set its `Prompt` callbacks. Supplying
+only `Config` does not enable the disk cache, and `DisableDiskCache` is
+deprecated and ignored. You can also construct an `auth.Baton` from custom
+providers appropriate to your application. Avoid embedding passwords in
+repository URLs; services should use bounded, non-interactive providers and
+fail when credentials are unavailable. Callers driving authentication
+themselves should call `Baton.Accepted` only after a credential succeeds.
+
+For local replay, `ra.Open` with a `file:` URL and nil callbacks preserves the
+caller's revision author.
 
 For `svn://`, providers now receive Apache's `<svn://host:port> server realm`
 (including port 3690 when omitted) instead of the bare server realm. Use
