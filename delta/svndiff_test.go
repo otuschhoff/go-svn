@@ -174,10 +174,12 @@ func TestSvndiffRejectsMalformedStreams(t *testing.T) {
 		data []byte
 		code svn.Code
 	}{
+		{"empty stream", nil, svn.ErrSvndiffInvalidHeader},
 		{"bad header", []byte("BAD\x00"), svn.ErrSvndiffInvalidHeader},
 		{"unknown version", []byte("SVN\x03"), svn.ErrSvndiffInvalidHeader},
 		{"truncated header", []byte("SVN\x00\x00"), svn.ErrSvndiffUnexpectedEnd},
 		{"truncated section", []byte("SVN\x00\x00\x00\x01\x01\x00"), svn.ErrSvndiffUnexpectedEnd},
+		{"truncated new data", []byte("SVN\x00\x00\x00\x01\x01\x01\x81"), svn.ErrSvndiffUnexpectedEnd},
 		{"invalid selector", []byte("SVN\x00\x00\x00\x01\x01\x00\xff"), svn.ErrSvndiffInvalidOps},
 		{"oversized window", oversizedWindow, svn.ErrSvndiffCorruptWindow},
 	}
@@ -189,6 +191,37 @@ func TestSvndiffRejectsMalformedStreams(t *testing.T) {
 			}
 			if !errors.Is(err, test.code) {
 				t.Fatalf("error = %v, want %s", err, test.code)
+			}
+			if errors.Is(err, io.EOF) {
+				t.Fatalf("malformed stream error must not match io.EOF: %v", err)
+			}
+		})
+	}
+}
+
+func TestApplyRejectsTruncatedSvndiff(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+		code svn.Code
+	}{
+		{"truncated instruction section", []byte("SVN\x00\x00\x00\x01\x01\x00"), svn.ErrSvndiffUnexpectedEnd},
+		{"truncated new data section", []byte("SVN\x00\x00\x00\x01\x01\x01\x81"), svn.ErrSvndiffUnexpectedEnd},
+		{"empty zlib section payload", []byte("SVN\x01\x00\x00\x01\x01\x00\x01"), svn.ErrSvndiffInvalidCompressedData},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			decoder, err := NewDecoder(bytes.NewReader(test.data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got bytes.Buffer
+			_, err = Apply(nil, &got, decoder, nil)
+			if !errors.Is(err, test.code) {
+				t.Fatalf("Apply() error = %v, want %s", err, test.code)
+			}
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("Apply() error = %v, want io.ErrUnexpectedEOF", err)
 			}
 		})
 	}

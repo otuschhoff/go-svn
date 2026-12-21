@@ -27,11 +27,18 @@ type Decoder struct {
 	started          bool
 }
 
+func normalizeEOF(err error) error {
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
 func NewDecoder(input io.Reader) (*Decoder, error) {
 	reader := bufio.NewReaderSize(input, 512)
 	header := make([]byte, 4)
 	if _, err := io.ReadFull(reader, header); err != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidHeader, err)
+		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidHeader, normalizeEOF(err))
 	}
 	if !bytes.Equal(header[:3], []byte("SVN")) || header[3] > 2 {
 		return nil, fmt.Errorf("%w: %q", svn.ErrSvndiffInvalidHeader, header)
@@ -55,10 +62,7 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 	for index := range header {
 		value, err := readVarint(decoder.reader)
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				err = io.ErrUnexpectedEOF
-			}
-			return nil, fmt.Errorf("%w: window header: %w", svn.ErrSvndiffUnexpectedEnd, err)
+			return nil, fmt.Errorf("%w: window header: %w", svn.ErrSvndiffUnexpectedEnd, normalizeEOF(err))
 		}
 		header[index] = value
 	}
@@ -100,7 +104,7 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 func readSection(reader io.Reader, encodedLength int, version byte, limit int) ([]byte, error) {
 	encoded := make([]byte, encodedLength)
 	if _, err := io.ReadFull(reader, encoded); err != nil {
-		return nil, fmt.Errorf("%w: section: %w", svn.ErrSvndiffUnexpectedEnd, err)
+		return nil, fmt.Errorf("%w: section: %w", svn.ErrSvndiffUnexpectedEnd, normalizeEOF(err))
 	}
 	if version == 0 {
 		return encoded, nil
@@ -124,15 +128,15 @@ func readSection(reader io.Reader, encodedLength int, version byte, limit int) (
 	payloadReader := bytes.NewReader(payload)
 	zlibReader, err := zlib.NewReader(payloadReader)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidCompressedData, err)
+		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidCompressedData, normalizeEOF(err))
 	}
 	decoded, readErr := io.ReadAll(io.LimitReader(zlibReader, int64(originalLength)+1))
 	closeErr := zlibReader.Close()
 	if readErr != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidCompressedData, readErr)
+		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidCompressedData, normalizeEOF(readErr))
 	}
 	if closeErr != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidCompressedData, closeErr)
+		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidCompressedData, normalizeEOF(closeErr))
 	}
 	if payloadReader.Len() != 0 {
 		return nil, fmt.Errorf("%w: trailing compressed data", svn.ErrSvndiffInvalidCompressedData)
