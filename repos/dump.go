@@ -3,6 +3,7 @@ package repos
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -207,7 +208,7 @@ func (repository *Repository) dumpNode(ctx context.Context, writer io.Writer, re
 						err = encoder.WriteWindow(*window)
 					}
 				}
-				if err != io.EOF {
+				if !errors.Is(err, io.EOF) {
 					return err
 				}
 				if err := encoder.Close(); err != nil {

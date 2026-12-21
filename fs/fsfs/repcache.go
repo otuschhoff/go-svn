@@ -128,7 +128,7 @@ func (t *Transaction) cacheReps(ctx context.Context, reps []*Representation) (er
 	}
 	// transaction.c:4008: never reuse a connection after a failed rollback.
 	defer func() {
-		if rollback := tx.Rollback(); rollback != nil && rollback != sql.ErrTxDone {
+		if rollback := tx.Rollback(); rollback != nil && !errors.Is(rollback, sql.ErrTxDone) {
 			err = errors.Join(err, rollback, fs.closeRepCache())
 		}
 	}()

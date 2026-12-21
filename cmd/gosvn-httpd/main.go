@@ -166,9 +166,9 @@ const realm = `Basic realm="Subversion Repository"`
 type challenge struct{ http.ResponseWriter }
 
 func (w challenge) WriteHeader(n int) {
-	if n == 403 {
+	if n == http.StatusForbidden {
 		w.Header().Set("WWW-Authenticate", realm)
-		n = 401
+		n = http.StatusUnauthorized
 	}
 	w.ResponseWriter.WriteHeader(n)
 }
@@ -219,7 +219,7 @@ func basicWithVerifier(h dav.Handler, verify func(string, string) bool, require 
 		name, password, ok := r.BasicAuth()
 		if !ok || !verify(name, password) {
 			w.Header().Set("WWW-Authenticate", realm)
-			w.WriteHeader(401)
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		h.ServeHTTP(w, r)

@@ -255,7 +255,7 @@ func Run(t *testing.T, fixture Fixture) {
 		err := session.GetFileRevs(context.Background(), fixture.FilePath, 0, fixture.Latest, false, func(_ context.Context, revision ra.FileRevision) error {
 			revisions = append(revisions, revision.Revision)
 			for revision.Delta != nil {
-				if _, err := revision.Delta.NextWindow(); err == io.EOF {
+				if _, err := revision.Delta.NextWindow(); errors.Is(err, io.EOF) {
 					break
 				} else if err != nil {
 					return err

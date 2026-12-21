@@ -69,7 +69,7 @@ func readConfig(path string, format int) (Config, error) {
 	document, parseErr := config.Parse(file)
 	closeErr := file.Close()
 	if parseErr != nil {
-		return Config{}, fmt.Errorf("%w: parse fsfs.conf: %v", svn.ErrFSCorrupt, parseErr)
+		return Config{}, fmt.Errorf("%w: parse fsfs.conf: %w", svn.ErrFSCorrupt, parseErr)
 	}
 	if closeErr != nil {
 		return Config{}, closeErr

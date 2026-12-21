@@ -273,7 +273,7 @@ func readLockFile(name string) (*svn.Lock, []string, error) {
 	}
 	values, err := hashfile.Read(bytes.NewReader(data))
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: parse lock file: %v", svn.ErrFSCorrupt, err)
+		return nil, nil, fmt.Errorf("%w: parse lock file: %w", svn.ErrFSCorrupt, err)
 	}
 	lock, err := parseLock(values)
 	return lock, strings.Fields(string(values["children"])), err

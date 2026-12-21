@@ -4,6 +4,7 @@ package inmem
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -827,7 +828,7 @@ func diffDir(ctx context.Context, output delta.DirEditor, old, current *Node, pr
 				}
 				for {
 					window, err := windows.NextWindow()
-					if err == io.EOF {
+					if errors.Is(err, io.EOF) {
 						break
 					}
 					if err != nil {

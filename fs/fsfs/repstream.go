@@ -181,7 +181,7 @@ func (r *baseStream) next(w *delta.Window) error {
 		skip := w.SourceOffset - r.offset
 		if skip > int64(len(r.view)) {
 			if _, err := io.CopyN(io.Discard, r.parent, skip-int64(len(r.view))); err != nil {
-				return fmt.Errorf("%w: short delta base: %v", svn.ErrFSCorrupt, err)
+				return fmt.Errorf("%w: short delta base: %w", svn.ErrFSCorrupt, err)
 			}
 			r.view = r.view[:0]
 		} else {
@@ -192,7 +192,7 @@ func (r *baseStream) next(w *delta.Window) error {
 			n := len(r.view)
 			r.view = append(r.view, make([]byte, extra)...)
 			if _, err := io.ReadFull(r.parent, r.view[n:]); err != nil {
-				return fmt.Errorf("%w: short delta base: %v", svn.ErrFSCorrupt, err)
+				return fmt.Errorf("%w: short delta base: %w", svn.ErrFSCorrupt, err)
 			}
 		}
 	}

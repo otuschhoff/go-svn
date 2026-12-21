@@ -275,7 +275,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	dir := h.RootPath
 	name := filepath.Base(dir)
 	if (dir == "") == (h.ParentPath == "") {
-		http.Error(w, "configure one repository root", 500)
+		http.Error(w, "configure one repository root", http.StatusInternalServerError)
 		return
 	}
 	if h.ParentPath != "" {
@@ -306,7 +306,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if h.Access != nil && h.Access.Verify != nil {
 				w.Header().Set("WWW-Authenticate", basicRealm)
 			}
-			h.sendHTML(w, r, 403, "")
+			h.sendHTML(w, r, http.StatusForbidden, "")
 			return
 		}
 		// mod_dav_svn/repos.c:2475-2487: sanitize storage errors.
@@ -322,7 +322,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	base := "http://localhost" + root
 	s, e := ralocal.NewSession(repo, base, base)
 	if e != nil {
-		http.Error(w, "cannot open session", 500)
+		http.Error(w, "cannot open session", http.StatusInternalServerError)
 		return
 	}
 	defer s.Close()
@@ -346,10 +346,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case q.kind == "act":
 			if r.Method != "MKACTIVITY" && r.Method != "DELETE" {
-				e = httpError(405)
+				e = httpError(http.StatusMethodNotAllowed)
 			}
 		case q.kind == "wbl" && r.Method != "PROPPATCH":
-			e = httpError(405)
+			e = httpError(http.StatusMethodNotAllowed)
 		default:
 			e = q.openTxn()
 		}
@@ -374,84 +374,120 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e = q.report()
 		default:
 			w.Header().Set("Allow", "OPTIONS,GET,HEAD,PROPFIND,REPORT")
-			w.WriteHeader(405)
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	}
 	if e != nil {
-		if q.started {
-			panic(http.ErrAbortHandler)
-		}
-		var maxBytes *http.MaxBytesError
-		if errors.As(e, &maxBytes) {
-			h.sendHTML(w, r, http.StatusRequestEntityTooLarge, "")
-			return
-		}
-		code, _ := svn.ErrorCode(e)
-		status := 500
-		switch code {
-		case svn.ErrAuthzUnwritable, svn.ErrAuthzUnreadable, svn.ErrAuthzRootUnreadable, svn.ErrRANotAuthorized:
-			status = 403
-		case svn.ErrFSAlreadyExists:
-			status = 405
-		case svn.ErrRAOutOfDate, svn.ErrFSConflict:
-			status = 409
-		case svn.ErrFSLockOwnerMismatch, svn.ErrFSPathAlreadyLocked:
-			status = 423
-		case svn.ErrFSPropBasevalueMismatch:
-			status = 412
-		case svn.ErrFSNoSuchTransaction, svn.ErrFSMalformedTxnID, svn.ErrFSNotFound, svn.ErrFSNoSuchRevision:
-			status = 404
-		case svn.ErrUnsupportedFeature:
-			status = 501
-		case svn.ErrIncorrectParams:
-			status = 400
-		}
-		message := http.StatusText(status)
-		// mod_dav_svn/util.c:139-166. Only protocol and hook messages are public.
-		switch code {
-		case svn.ErrReposPostUnlockHookFailed, svn.ErrFSAlreadyExists, svn.ErrReposHookFailure, svn.ErrRAOutOfDate, svn.ErrFSBadLockToken, svn.ErrFSLockOwnerMismatch, svn.ErrChecksumMismatch, svn.ErrFSConflict, svn.ErrReposDisabledFeature:
-			message = e.Error()
-		}
-		if de, ok := e.(davError); ok {
-			status, message, code = de.status, de.message, svn.ErrRADAVRequestFailed
-		}
-		if h.Logger != nil {
-			h.Logger.DebugContext(ctx, "DAV request failed", "status", status, "code", int(code))
-		}
-		// repos.c:4243-4250: COPY errors identify the missing destination, not the source URI.
-		copyTargetMissing := code == svn.ErrFSNotFound && r.Method == "COPY" && q.tree != nil
-		if copyTargetMissing {
-			message = fmt.Sprintf("File not found: transaction '%s', path '/%s'", q.txn.Name(), q.name)
-		}
-		// mod_dav delegates these errors to httpd. Omit its server signature.
-		if htmlStatus, ok := e.(httpError); ok {
-			h.sendHTML(w, r, int(htmlStatus), "")
-			return
-		}
-		if r.Method == "LOCK" && (code == svn.ErrFSPathAlreadyLocked || code == svn.ErrFSNotFile || code == svn.ErrFSOutOfDate) {
-			message = e.Error()
-		}
-		if code == svn.ErrFSPathAlreadyLocked && r.Method != "LOCK" || status == 403 || code == svn.ErrFSNoSuchTransaction || code == svn.ErrFSNotFound && r.Method != "REPORT" && !copyTargetMissing {
-			h.sendHTML(w, r, status, "")
-			return
-		}
-		if code == svn.ErrUnsupportedFeature {
-			message = "The requested report is unknown"
-		}
-		if code == svn.ErrFSNoSuchRevision {
-			message = fmt.Sprintf("No such revision %d", q.rev)
-		}
-		if r.Method == "COPY" && code == svn.ErrFSPathSyntax {
-			status, message = 400, "Request specifies an invalid path."
-		}
-		if r.Method == "REPORT" {
-			if public, ok := e.(*svn.Error); ok && (code == svn.ErrFSPathSyntax || code == svn.ErrFSNotFile || code == svn.ErrFSNotFound) {
-				message = public.Message
-			}
-		}
-		sendError(w, status, code, message)
+		h.writeError(w, r, q, e)
 	}
 }
+
+func davErrorStatus(code svn.Code) int {
+	switch code { //nolint:exhaustive // only DAV-mapped SVN error codes override 500
+	case svn.ErrAuthzUnwritable, svn.ErrAuthzUnreadable, svn.ErrAuthzRootUnreadable, svn.ErrRANotAuthorized:
+		return http.StatusForbidden
+	case svn.ErrFSAlreadyExists:
+		return http.StatusMethodNotAllowed
+	case svn.ErrRAOutOfDate, svn.ErrFSConflict:
+		return http.StatusConflict
+	case svn.ErrFSLockOwnerMismatch, svn.ErrFSPathAlreadyLocked:
+		return http.StatusLocked
+	case svn.ErrFSPropBasevalueMismatch:
+		return http.StatusPreconditionFailed
+	case svn.ErrFSNoSuchTransaction, svn.ErrFSMalformedTxnID, svn.ErrFSNotFound, svn.ErrFSNoSuchRevision:
+		return http.StatusNotFound
+	case svn.ErrUnsupportedFeature:
+		return http.StatusNotImplemented
+	case svn.ErrIncorrectParams:
+		return http.StatusBadRequest
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+// mod_dav_svn/util.c:139-166. Only protocol and hook messages are public.
+func isPublicDAVError(code svn.Code) bool {
+	switch code { //nolint:exhaustive // only protocol and hook error messages are exposed
+	case svn.ErrReposPostUnlockHookFailed, svn.ErrFSAlreadyExists, svn.ErrReposHookFailure,
+		svn.ErrRAOutOfDate, svn.ErrFSBadLockToken, svn.ErrFSLockOwnerMismatch,
+		svn.ErrChecksumMismatch, svn.ErrFSConflict, svn.ErrReposDisabledFeature:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, q *request, e error) {
+	if q.started {
+		panic(http.ErrAbortHandler)
+	}
+	var maxBytes *http.MaxBytesError
+	if errors.As(e, &maxBytes) {
+		h.sendHTML(w, r, http.StatusRequestEntityTooLarge, "")
+		return
+	}
+	code, _ := svn.ErrorCode(e)
+	status := davErrorStatus(code)
+	message := http.StatusText(status)
+	if isPublicDAVError(code) {
+		message = e.Error()
+	}
+	var de davError
+	if errors.As(e, &de) {
+		status, message, code = de.status, de.message, svn.ErrRADAVRequestFailed
+	}
+	if h.Logger != nil {
+		h.Logger.DebugContext(q.ctx, "DAV request failed", "status", status, "code", int(code))
+	}
+	// repos.c:4243-4250: COPY errors identify the missing destination, not the source URI.
+	copyTargetMissing := code == svn.ErrFSNotFound && r.Method == "COPY" && q.tree != nil
+	if copyTargetMissing {
+		message = fmt.Sprintf("File not found: transaction '%s', path '/%s'", q.txn.Name(), q.name)
+	}
+	// mod_dav delegates these errors to httpd. Omit its server signature.
+	var htmlStatus httpError
+	if errors.As(e, &htmlStatus) {
+		h.sendHTML(w, r, int(htmlStatus), "")
+		return
+	}
+	if r.Method == "LOCK" && (code == svn.ErrFSPathAlreadyLocked || code == svn.ErrFSNotFile || code == svn.ErrFSOutOfDate) {
+		message = e.Error()
+	}
+	if shouldSendHTMLStatus(r.Method, status, code, copyTargetMissing) {
+		h.sendHTML(w, r, status, "")
+		return
+	}
+	status, message = refineDAVErrorMessage(r.Method, q, e, status, code, message)
+	sendError(w, status, code, message)
+}
+
+func shouldSendHTMLStatus(method string, status int, code svn.Code, copyTargetMissing bool) bool {
+	if status == http.StatusForbidden || code == svn.ErrFSNoSuchTransaction {
+		return true
+	}
+	if code == svn.ErrFSPathAlreadyLocked && method != "LOCK" {
+		return true
+	}
+	return code == svn.ErrFSNotFound && method != "REPORT" && !copyTargetMissing
+}
+
+func refineDAVErrorMessage(method string, q *request, e error, status int, code svn.Code, message string) (int, string) {
+	switch {
+	case code == svn.ErrUnsupportedFeature:
+		return status, "The requested report is unknown"
+	case code == svn.ErrFSNoSuchRevision:
+		return status, fmt.Sprintf("No such revision %d", q.rev)
+	case method == "COPY" && code == svn.ErrFSPathSyntax:
+		return http.StatusBadRequest, "Request specifies an invalid path."
+	case method == "REPORT":
+		var public *svn.Error
+		if errors.As(e, &public) && (code == svn.ErrFSPathSyntax || code == svn.ErrFSNotFile || code == svn.ErrFSNotFound) {
+			return status, public.Message
+		}
+	}
+	return status, message
+}
+
 func sendError(w http.ResponseWriter, status int, code svn.Code, message string) {
 	w.Header().Set("Content-Type", xmlType)
 	w.WriteHeader(status)
