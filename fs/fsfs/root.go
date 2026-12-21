@@ -15,6 +15,10 @@ type Root struct {
 }
 
 func (filesystem *FS) RevisionRoot(ctx context.Context, revision svn.Revnum) (fsapi.Root, error) {
+	return filesystem.revisionRoot(ctx, revision)
+}
+
+func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*Root, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

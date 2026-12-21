@@ -81,7 +81,7 @@ func (t *Transaction) load(ctx context.Context) error {
 		return svn.ErrFSCorrupt
 	}
 	t.base = root.Predecessor.Revision
-	base, err := t.filesystem.RevisionRoot(ctx, t.base)
+	base, err := t.filesystem.revisionRoot(ctx, t.base)
 	if err != nil {
 		return err
 	}
@@ -112,7 +112,7 @@ func (t *Transaction) load(ctx context.Context) error {
 	if _, err = readChanges(data, t.root); err != nil {
 		return err
 	}
-	t.root.node, err = t.restoreNode(ctx, base.(*Root), "/", "/", root)
+	t.root.node, err = t.restoreNode(ctx, base, "/", "/", root)
 	return err
 }
 
@@ -149,11 +149,11 @@ func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest 
 		return nil, svn.ErrFSCorrupt
 	}
 	if r.CopyFromRev.IsValid() {
-		v, err := t.filesystem.RevisionRoot(ctx, r.CopyFromRev)
+		v, err := t.filesystem.revisionRoot(ctx, r.CopyFromRev)
 		if err != nil {
 			return nil, err
 		}
-		base, source = v.(*Root), r.CopyFromPath
+		base, source = v, r.CopyFromPath
 	}
 	var pred NodeRevision
 	var err error

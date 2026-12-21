@@ -26,13 +26,9 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 			}
 		}
 	}
-	rootValue, err := transaction.filesystem.RevisionRoot(ctx, youngest)
+	latest, err := transaction.filesystem.revisionRoot(ctx, youngest)
 	if err != nil {
 		return err
-	}
-	latest, ok := rootValue.(*Root)
-	if !ok {
-		return fmt.Errorf("%w: unexpected root type %T", svn.ErrFSGeneral, rootValue)
 	}
 	if err := mergeTxnDirectory(ctx, transaction.root.node, latest, "/"); err != nil {
 		return err

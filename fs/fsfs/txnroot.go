@@ -83,11 +83,11 @@ func (root *TxnRoot) NodeCreatedRevision(ctx context.Context, nodePath string) (
 func (root *TxnRoot) BaseNodeUnchanged(ctx context.Context, p string, rev svn.Revnum) (bool, error) {
 	t := root.transaction
 	id := func(r svn.Revnum) (ID, error) {
-		base, e := t.filesystem.RevisionRoot(ctx, r)
+		base, e := t.filesystem.revisionRoot(ctx, r)
 		if e != nil {
 			return ID{}, e
 		}
-		n, e := base.(*Root).NodeRevisionAt(ctx, p)
+		n, e := base.NodeRevisionAt(ctx, p)
 		return n.ID, e
 	}
 	a, e := id(t.BaseRevision())
@@ -231,11 +231,10 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 		if err != nil {
 			return err
 		}
-		sourceValue, err := root.transaction.filesystem.RevisionRoot(ctx, sourceRevision)
+		sourceRoot, err := root.transaction.filesystem.revisionRoot(ctx, sourceRevision)
 		if err != nil {
 			return err
 		}
-		sourceRoot := sourceValue.(*Root)
 		sourceNode, err := sourceRoot.nodeAt(ctx, sourcePath)
 		if err != nil {
 			return err
@@ -507,11 +506,11 @@ func (t *Transaction) assignCopyIDs(ctx context.Context, nodes []*txnNode) error
 	base := &child.baseNode
 	branch := child.copyFromRev.IsValid()
 	if !branch && !child.newNode {
-		root, err := t.filesystem.RevisionRoot(ctx, base.CopyRootRev)
+		root, err := t.filesystem.revisionRoot(ctx, base.CopyRootRev)
 		if err != nil {
 			return err
 		}
-		copyRoot, err := root.(*Root).nodeAt(ctx, base.CopyRootPath)
+		copyRoot, err := root.nodeAt(ctx, base.CopyRootPath)
 		if err != nil {
 			return err
 		}

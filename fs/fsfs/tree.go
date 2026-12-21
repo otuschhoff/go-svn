@@ -192,8 +192,12 @@ func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.Ch
 	}
 	valueBytes := digest.Sum(nil)
 	if kind == svn.ChecksumFNV1a32 {
+		h32, ok := digest.(hash.Hash32)
+		if !ok {
+			return nil, fmt.Errorf("%w: unexpected FNV-1a hash type %T", svn.ErrFSGeneral, digest)
+		}
 		valueBytes = make([]byte, 4)
-		binary.BigEndian.PutUint32(valueBytes, digest.(hash.Hash32).Sum32())
+		binary.BigEndian.PutUint32(valueBytes, h32.Sum32())
 	}
 	checksum := svn.Checksum{Kind: kind, Digest: valueBytes}
 	return &checksum, nil
@@ -356,11 +360,11 @@ func (root *Root) ClosestCopy(ctx context.Context, nodePath string) (string, svn
 	if !closestRevision.IsValid() {
 		return "", svn.InvalidRevnum, nil
 	}
-	dst, err := root.filesystem.RevisionRoot(ctx, closestRevision)
+	dst, err := root.filesystem.revisionRoot(ctx, closestRevision)
 	if err != nil {
 		return "", svn.InvalidRevnum, err
 	}
-	node, found, err := dst.(*Root).findNode(ctx, cleaned)
+	node, found, err := dst.findNode(ctx, cleaned)
 	if err != nil {
 		return "", svn.InvalidRevnum, err
 	}
@@ -416,11 +420,10 @@ func (root *Root) nodeHistory(ctx context.Context, nodePath string, crossCopies 
 	if !crossCopies {
 		return history, nil
 	}
-	copyRootValue, err := root.filesystem.RevisionRoot(ctx, copyRevision)
+	copyRoot, err := root.filesystem.revisionRoot(ctx, copyRevision)
 	if err != nil {
 		return nil, err
 	}
-	copyRoot := copyRootValue.(*Root)
 	changes, err := copyRoot.readChangedPaths(ctx)
 	if err != nil {
 		return nil, err
@@ -434,11 +437,11 @@ func (root *Root) nodeHistory(ctx context.Context, nodePath string, crossCopies 
 	}
 	suffix := strings.TrimPrefix(strings.TrimPrefix(nodePath, copyPath), "/")
 	sourcePath := path.Join(change.CopyFromPath, suffix)
-	sourceRootValue, err := root.filesystem.RevisionRoot(ctx, change.CopyFromRev)
+	sourceRoot, err := root.filesystem.revisionRoot(ctx, change.CopyFromRev)
 	if err != nil {
 		return nil, err
 	}
-	sourceHistory, err := sourceRootValue.(*Root).nodeHistory(ctx, sourcePath, true, seen)
+	sourceHistory, err := sourceRoot.nodeHistory(ctx, sourcePath, true, seen)
 	if err != nil {
 		return nil, err
 	}

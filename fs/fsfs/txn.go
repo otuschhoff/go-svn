@@ -152,11 +152,10 @@ func (transaction *Transaction) Abort(ctx context.Context) error {
 }
 
 func (transaction *Transaction) create(ctx context.Context) error {
-	base, err := transaction.filesystem.RevisionRoot(ctx, transaction.base)
+	revisionRoot, err := transaction.filesystem.revisionRoot(ctx, transaction.base)
 	if err != nil {
 		return err
 	}
-	revisionRoot := base.(*Root)
 	node := newTxnNode(revisionRoot, "/", revisionRoot.root)
 	transaction.root = &TxnRoot{transaction: transaction, node: node}
 	transaction.changes = make(map[string]fsapi.PathChange)
