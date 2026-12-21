@@ -15,6 +15,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// DumpOptions configures repository dump stream generation.
 type DumpOptions struct {
 	StartRevision svn.Revnum
 	EndRevision   svn.Revnum
@@ -22,6 +23,7 @@ type DumpOptions struct {
 	UseDeltas     bool
 }
 
+// Dump writes a Subversion dumpfile stream for repository to writer.
 func Dump(ctx context.Context, repository *Repository, writer io.Writer, options DumpOptions) error {
 	return repository.Dump(ctx, writer, options)
 }
@@ -128,122 +130,205 @@ func collectDumpSnapshot(ctx context.Context, root fs.Root, directoryPath string
 
 func (repository *Repository) dumpNode(ctx context.Context, writer io.Writer, revision svn.Revnum, root fs.Root, change fs.PathChange, useDeltas bool) error {
 	nodePath := "/" + strings.TrimPrefix(change.Path, "/")
-	if _, err := fmt.Fprintf(writer, "Node-path: %s\n", strings.TrimPrefix(nodePath, "/")); err != nil {
+	if err := writeDumpNodeHeader(writer, nodePath, change); err != nil {
 		return err
-	}
-	if change.Kind != fs.ChangeDelete {
-		if _, err := fmt.Fprintf(writer, "Node-kind: %s\n", change.NodeKind); err != nil {
-			return err
-		}
-	}
-	if _, err := fmt.Fprintf(writer, "Node-action: %s\n", dumpAction(change.Kind)); err != nil {
-		return err
-	}
-	if change.CopyFromRev.IsValid() && change.CopyFromPath != "" {
-		if _, err := fmt.Fprintf(writer, "Node-copyfrom-rev: %d\nNode-copyfrom-path: %s\n", change.CopyFromRev, strings.TrimPrefix(change.CopyFromPath, "/")); err != nil {
-			return err
-		}
 	}
 	if change.Kind == fs.ChangeDelete {
-		_, err := io.WriteString(writer, "\n\n")
-		return err
+		if _, err := io.WriteString(writer, "\n\n"); err != nil {
+			return fmt.Errorf("write dump delete separator: %w", err)
+		}
+		return nil
 	}
-	includeProperties := change.PropsModified || (change.Kind == fs.ChangeAdd || change.Kind == fs.ChangeReplace) && !change.CopyFromRev.IsValid()
-	includeText := change.NodeKind == svn.NodeFile && (change.TextModified || (change.Kind == fs.ChangeAdd || change.Kind == fs.ChangeReplace) && !change.CopyFromRev.IsValid())
-	var propertyData, textData []byte
-	var err error
+	isFreshAdd := (change.Kind == fs.ChangeAdd || change.Kind == fs.ChangeReplace) && !change.CopyFromRev.IsValid()
+	includeProperties := change.PropsModified || isFreshAdd
+	includeText := change.NodeKind == svn.NodeFile && (change.TextModified || isFreshAdd)
+	var propertyData []byte
 	if includeProperties {
 		properties, readErr := root.NodeProps(ctx, nodePath)
 		if readErr != nil {
-			return readErr
+			return fmt.Errorf("read dump node props %s: %w", nodePath, readErr)
 		}
-		propertyData, err = encodeDumpProperties(properties)
-		if err != nil {
+		var err error
+		if propertyData, err = encodeDumpProperties(properties); err != nil {
 			return err
 		}
 	}
+	var textData []byte
 	if change.NodeKind == svn.NodeFile {
-		var content bytes.Buffer
-		if err := root.FileContents(ctx, nodePath, &content); err != nil {
+		var err error
+		if textData, err = repository.dumpFilePayload(ctx, writer, revision, root, nodePath, change, includeText, useDeltas); err != nil {
 			return err
 		}
-		fulltext := content.Bytes()
-		if includeText {
-			textData = fulltext
-			if useDeltas {
-				var sourceRoot fs.Root
-				sourcePath := nodePath
-				sourceRevision := revision - 1
-				if change.CopyFromRev.IsValid() {
-					sourceRevision, sourcePath = change.CopyFromRev, change.CopyFromPath
-				}
-				if change.Kind == fs.ChangeModify || change.CopyFromRev.IsValid() {
-					sourceRoot, err = repository.fs.RevisionRoot(ctx, sourceRevision)
-					if err != nil {
-						return err
-					}
-					baseMD5, err := sourceRoot.FileChecksum(ctx, sourcePath, svn.ChecksumMD5)
-					if err != nil {
-						return err
-					}
-					baseSHA1, err := sourceRoot.FileChecksum(ctx, sourcePath, svn.ChecksumSHA1)
-					if err != nil {
-						return err
-					}
-					fmt.Fprintf(writer, "Text-delta-base-md5: %s\nText-delta-base-sha1: %s\n", baseMD5.Hex(), baseSHA1.Hex())
-				}
-				var encoded bytes.Buffer
-				encoder, err := delta.NewEncoder(&encoded, 1)
-				if err != nil {
-					return err
-				}
-				windows, err := root.GetFileDelta(ctx, sourceRoot, sourcePath, nodePath)
-				if err != nil {
-					return err
-				}
-				for err == nil {
-					var window *delta.Window
-					window, err = windows.NextWindow()
-					if err == nil {
-						err = encoder.WriteWindow(*window)
-					}
-				}
-				if !errors.Is(err, io.EOF) {
-					return err
-				}
-				if err := encoder.Close(); err != nil {
-					return err
-				}
-				textData = encoded.Bytes()
-			}
-			fmt.Fprintf(writer, "Text-content-md5: %s\nText-content-sha1: %s\n", svn.Sum(svn.ChecksumMD5, fulltext).Hex(), svn.Sum(svn.ChecksumSHA1, fulltext).Hex())
-			if useDeltas {
-				fmt.Fprintln(writer, "Text-delta: true")
-			}
-		} else if change.CopyFromRev.IsValid() {
-			fmt.Fprintf(writer, "Text-copy-source-md5: %s\nText-copy-source-sha1: %s\n", svn.Sum(svn.ChecksumMD5, fulltext).Hex(), svn.Sum(svn.ChecksumSHA1, fulltext).Hex())
+	}
+	return writeDumpNodeBody(writer, includeProperties, includeText, propertyData, textData)
+}
+
+func writeDumpNodeHeader(writer io.Writer, nodePath string, change fs.PathChange) error {
+	if _, err := fmt.Fprintf(writer, "Node-path: %s\n", strings.TrimPrefix(nodePath, "/")); err != nil {
+		return fmt.Errorf("write Node-path: %w", err)
+	}
+	if change.Kind != fs.ChangeDelete {
+		if _, err := fmt.Fprintf(writer, "Node-kind: %s\n", change.NodeKind); err != nil {
+			return fmt.Errorf("write Node-kind: %w", err)
 		}
 	}
+	if _, err := fmt.Fprintf(writer, "Node-action: %s\n", dumpAction(change.Kind)); err != nil {
+		return fmt.Errorf("write Node-action: %w", err)
+	}
+	if change.CopyFromRev.IsValid() && change.CopyFromPath != "" {
+		if _, err := fmt.Fprintf(writer, "Node-copyfrom-rev: %d\nNode-copyfrom-path: %s\n", change.CopyFromRev, strings.TrimPrefix(change.CopyFromPath, "/")); err != nil {
+			return fmt.Errorf("write Node-copyfrom: %w", err)
+		}
+	}
+	return nil
+}
+
+func (repository *Repository) dumpFilePayload(ctx context.Context, writer io.Writer, revision svn.Revnum, root fs.Root, nodePath string, change fs.PathChange, includeText, useDeltas bool) ([]byte, error) {
+	if !includeText {
+		if !change.CopyFromRev.IsValid() {
+			return nil, nil
+		}
+		md5Sum, sha1Sum, err := fileChecksums(ctx, root, nodePath)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := fmt.Fprintf(writer, "Text-copy-source-md5: %s\nText-copy-source-sha1: %s\n", md5Sum.Hex(), sha1Sum.Hex()); err != nil {
+			return nil, fmt.Errorf("write copy source checksums: %w", err)
+		}
+		return nil, nil
+	}
+	textData, md5Sum, sha1Sum, err := repository.prepareDumpFileText(ctx, writer, revision, root, nodePath, change, useDeltas)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := fmt.Fprintf(writer, "Text-content-md5: %s\nText-content-sha1: %s\n", md5Sum.Hex(), sha1Sum.Hex()); err != nil {
+		return nil, fmt.Errorf("write text checksums: %w", err)
+	}
+	if useDeltas {
+		if _, err := fmt.Fprintln(writer, "Text-delta: true"); err != nil {
+			return nil, fmt.Errorf("write Text-delta: %w", err)
+		}
+	}
+	return textData, nil
+}
+
+func (repository *Repository) prepareDumpFileText(ctx context.Context, writer io.Writer, revision svn.Revnum, root fs.Root, nodePath string, change fs.PathChange, useDeltas bool) ([]byte, *svn.Checksum, *svn.Checksum, error) {
+	if useDeltas {
+		textData, err := repository.encodeDumpDelta(ctx, writer, revision, root, nodePath, change)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		md5Sum, sha1Sum, err := fileChecksums(ctx, root, nodePath)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return textData, md5Sum, sha1Sum, nil
+	}
+	var content bytes.Buffer
+	if err := root.FileContents(ctx, nodePath, &content); err != nil {
+		return nil, nil, nil, fmt.Errorf("read dump file %s: %w", nodePath, err)
+	}
+	textData := content.Bytes()
+	m, s := svn.Sum(svn.ChecksumMD5, textData), svn.Sum(svn.ChecksumSHA1, textData)
+	return textData, &m, &s, nil
+}
+
+func fileChecksums(ctx context.Context, root fs.Root, nodePath string) (*svn.Checksum, *svn.Checksum, error) {
+	md5Sum, err := root.FileChecksum(ctx, nodePath, svn.ChecksumMD5)
+	if err != nil {
+		return nil, nil, fmt.Errorf("md5 checksum %s: %w", nodePath, err)
+	}
+	sha1Sum, err := root.FileChecksum(ctx, nodePath, svn.ChecksumSHA1)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sha1 checksum %s: %w", nodePath, err)
+	}
+	return md5Sum, sha1Sum, nil
+}
+
+func (repository *Repository) openDumpDeltaBase(ctx context.Context, writer io.Writer, revision svn.Revnum, nodePath string, change fs.PathChange) (fs.Root, string, error) {
+	sourcePath := nodePath
+	sourceRevision := revision - 1
+	if change.CopyFromRev.IsValid() {
+		sourceRevision, sourcePath = change.CopyFromRev, change.CopyFromPath
+	}
+	if change.Kind != fs.ChangeModify && !change.CopyFromRev.IsValid() {
+		return nil, sourcePath, nil
+	}
+	sourceRoot, err := repository.fs.RevisionRoot(ctx, sourceRevision)
+	if err != nil {
+		return nil, "", fmt.Errorf("open delta base rev %d: %w", sourceRevision, err)
+	}
+	baseMD5, baseSHA1, err := fileChecksums(ctx, sourceRoot, sourcePath)
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := fmt.Fprintf(writer, "Text-delta-base-md5: %s\nText-delta-base-sha1: %s\n", baseMD5.Hex(), baseSHA1.Hex()); err != nil {
+		return nil, "", fmt.Errorf("write delta base checksums: %w", err)
+	}
+	return sourceRoot, sourcePath, nil
+}
+
+func (repository *Repository) encodeDumpDelta(ctx context.Context, writer io.Writer, revision svn.Revnum, root fs.Root, nodePath string, change fs.PathChange) ([]byte, error) {
+	sourceRoot, sourcePath, err := repository.openDumpDeltaBase(ctx, writer, revision, nodePath, change)
+	if err != nil {
+		return nil, err
+	}
+	var encoded bytes.Buffer
+	encoder, err := delta.NewEncoder(&encoded, 1)
+	if err != nil {
+		return nil, fmt.Errorf("create delta encoder: %w", err)
+	}
+	windows, err := root.GetFileDelta(ctx, sourceRoot, sourcePath, nodePath)
+	if err != nil {
+		return nil, fmt.Errorf("get file delta %s: %w", nodePath, err)
+	}
+	for {
+		window, winErr := windows.NextWindow()
+		if errors.Is(winErr, io.EOF) {
+			break
+		}
+		if winErr != nil {
+			return nil, fmt.Errorf("read delta window %s: %w", nodePath, winErr)
+		}
+		if err := encoder.WriteWindow(*window); err != nil {
+			return nil, fmt.Errorf("encode delta window %s: %w", nodePath, err)
+		}
+	}
+	if err := encoder.Close(); err != nil {
+		return nil, fmt.Errorf("close delta encoder: %w", err)
+	}
+	return encoded.Bytes(), nil
+}
+
+func writeDumpNodeBody(writer io.Writer, includeProperties, includeText bool, propertyData, textData []byte) error {
 	if includeProperties {
-		fmt.Fprintf(writer, "Prop-content-length: %d\n", len(propertyData))
+		if _, err := fmt.Fprintf(writer, "Prop-content-length: %d\n", len(propertyData)); err != nil {
+			return fmt.Errorf("write Prop-content-length: %w", err)
+		}
 	}
 	if includeText {
-		fmt.Fprintf(writer, "Text-content-length: %d\n", len(textData))
+		if _, err := fmt.Fprintf(writer, "Text-content-length: %d\n", len(textData)); err != nil {
+			return fmt.Errorf("write Text-content-length: %w", err)
+		}
 	}
-	if len(propertyData)+len(textData) != 0 {
-		fmt.Fprintf(writer, "Content-length: %d\n", len(propertyData)+len(textData))
+	if total := len(propertyData) + len(textData); total != 0 {
+		if _, err := fmt.Fprintf(writer, "Content-length: %d\n", total); err != nil {
+			return fmt.Errorf("write Content-length: %w", err)
+		}
 	}
 	if _, err := io.WriteString(writer, "\n"); err != nil {
-		return err
+		return fmt.Errorf("write dump header end: %w", err)
 	}
 	if _, err := writer.Write(propertyData); err != nil {
-		return err
+		return fmt.Errorf("write dump props: %w", err)
 	}
 	if _, err := writer.Write(textData); err != nil {
-		return err
+		return fmt.Errorf("write dump text: %w", err)
 	}
-	_, err = io.WriteString(writer, "\n\n")
-	return err
+	if _, err := io.WriteString(writer, "\n\n"); err != nil {
+		return fmt.Errorf("write dump record end: %w", err)
+	}
+	return nil
 }
 
 func dumpAction(kind fs.ChangeKind) string {

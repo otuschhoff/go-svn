@@ -150,7 +150,8 @@ func (a *Authz) tree(repo, user string) *filteredTree {
 		a.mu.Unlock()
 		<-call.done
 		if call.failed || call.tree == nil {
-			panic("authz: filtered tree build failed")
+			// Safe fail-closed fallback if the leader panicked while building.
+			return &filteredTree{}
 		}
 		return call.tree
 	}

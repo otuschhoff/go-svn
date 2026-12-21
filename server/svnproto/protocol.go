@@ -35,6 +35,7 @@ type connection struct {
 	cfg                  *server.RepoConfig
 	repo, user           string
 	allowed              ralocal.AuthzFunc
+	ctx                  context.Context
 }
 
 func (c *connection) Write(p []byte) (int, error) {
@@ -47,9 +48,14 @@ func (c *connection) Write(p []byte) (int, error) {
 }
 
 func (c *connection) logEvent(level slog.Level, message string, code int) {
-	if c.logger != nil {
-		c.logger.Log(context.Background(), level, message, "host", c.host, "user", c.user, "repo", c.logRepo, "apr_err", code)
+	if c.logger == nil {
+		return
 	}
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.logger.Log(ctx, level, message, "host", c.host, "user", c.user, "repo", c.logRepo, "apr_err", code)
 }
 
 const (

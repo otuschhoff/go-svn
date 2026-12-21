@@ -153,7 +153,7 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser str
 		rw = timed
 	}
 	c := &connection{reader: rasvn.NewLimitedReader(rw, s.MaxRequestSize), tunnelUser: tunnelUser, maxAuthAttempts: s.MaxAuthAttempts,
-		logger: s.Logger, compression: 5, output: rw, maxResponse: s.MaxResponseSize}
+		logger: s.Logger, compression: 5, output: rw, maxResponse: s.MaxResponseSize, ctx: ctx}
 	if s.Compression != nil {
 		c.compression = *s.Compression
 	}
