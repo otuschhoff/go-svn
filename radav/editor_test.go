@@ -2,6 +2,7 @@ package radav
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -207,4 +208,107 @@ func (file *recordingDAVFile) ChangeProp(_ context.Context, name string, value [
 func (file *recordingDAVFile) Close(context.Context, *svn.Checksum) error {
 	file.editor.calls = append(file.editor.calls, "close-file")
 	return nil
+}
+
+func TestUpdateEditorSecurityAndCancellation(t *testing.T) {
+	foreignHit := false
+	foreign := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		foreignHit = true
+	}))
+	defer foreign.Close()
+
+	var reportXML string
+	mode := "ssrf"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			w.Header().Set("SVN-Repository-Root", "/repo")
+			w.Header().Set("SVN-Repository-UUID", "uuid")
+			w.Header().Set("SVN-Youngest-Rev", "2")
+			w.Header().Set("SVN-Me-Resource", "/repo/!svn/me")
+			w.Header().Set("SVN-Rev-Root-Stub", "/repo/!svn/rvr")
+			w.Header().Set("SVN-Allow-Bulk-Updates", "Off")
+			return
+		}
+		if r.Method == http.MethodGet {
+			payloads := map[string]string{
+				"/repo/one":    "content-1",
+				"/repo/two2":   "content-22",
+				"/repo/three3": "content-3333",
+			}
+			_, _ = io.WriteString(w, payloads[r.URL.Path])
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		reportXML = string(raw)
+		w.Header().Set("Content-Type", "application/xml")
+		switch mode {
+		case "ssrf":
+			_, _ = io.WriteString(w, `<S:update-report xmlns:S="svn:" xmlns:D="DAV:"><S:open-directory rev="1"><S:add-file name="f"><D:checked-in><D:href>`+foreign.URL+`/secret</D:href></D:checked-in></S:add-file></S:open-directory></S:update-report>`)
+		case "traversal":
+			_, _ = io.WriteString(w, `<S:update-report xmlns:S="svn:"><S:open-directory rev="1"><S:add-file name="../evil"/></S:open-directory></S:update-report>`)
+		case "batch":
+			_, _ = io.WriteString(w, `<S:update-report xmlns:S="svn:" xmlns:D="DAV:"><S:open-directory rev="1">`+
+				`<S:add-file name="f1"><D:checked-in><D:href>/repo/one</D:href></D:checked-in></S:add-file>`+
+				`<S:add-file name="f2"><D:checked-in><D:href>/repo/two2</D:href></D:checked-in></S:add-file>`+
+				`<S:add-file name="f3"><D:checked-in><D:href>/repo/three3</D:href></D:checked-in></S:add-file>`+
+				`<S:delete-entry name="gone" rev="1"/></S:open-directory></S:update-report>`)
+		}
+	}))
+	defer server.Close()
+
+	session := openTestSession(t, server.URL+"/repo")
+
+	// 1. Reject cross-origin skelta <D:href> (SSRF guard) and verify single <S:depth>.
+	ed := &recordingDAVEditor{}
+	rep, err := session.DoUpdate(t.Context(), 2, "", svn.DepthInfinity, false, false, ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if setErr := rep.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, ""); setErr != nil {
+		t.Fatal(setErr)
+	}
+	if finishErr := rep.FinishReport(t.Context()); !errors.Is(finishErr, svn.ErrRAIllegalURL) || foreignHit {
+		t.Fatalf("cross-origin href err=%v foreignHit=%v", finishErr, foreignHit)
+	}
+	if strings.Count(reportXML, "<S:depth>") != 1 {
+		t.Fatalf("expected exactly 1 <S:depth> tag, got %q", reportXML)
+	}
+
+	// 2. Reject path traversal in update-report entry name.
+	mode = "traversal"
+	rep, err = session.DoUpdate(t.Context(), 2, "", svn.DepthInfinity, false, false, &recordingDAVEditor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rep.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, "")
+	if finishErr := rep.FinishReport(t.Context()); finishErr == nil {
+		t.Fatal("expected traversal entry name to fail")
+	}
+
+	// 3. Parent DoUpdate context cancellation and AbortReport cancel reporter methods.
+	parentCtx, cancelParent := context.WithCancel(t.Context())
+	rep, err = session.DoUpdate(parentCtx, 2, "", svn.DepthInfinity, false, false, &recordingDAVEditor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelParent()
+	if setErr := rep.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, ""); !errors.Is(setErr, context.Canceled) {
+		t.Fatalf("expected parent ctx cancellation in SetPath, got %v", setErr)
+	}
+
+	// 4. Batched concurrent skelta prefetch preserves deterministic editor ordering.
+	mode = "batch"
+	ed = &recordingDAVEditor{}
+	rep, err = session.DoDiff(t.Context(), 2, "", svn.DepthInfinity, true, true, server.URL+"/repo", ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rep.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, "")
+	if finishErr := rep.FinishReport(t.Context()); finishErr != nil {
+		t.Fatal(finishErr)
+	}
+	want := "root:1,add-file:f1,add-file:f2,add-file:f3,delete,delta:9,delta-close,close-file,delta:10,delta-close,close-file,delta:12,delta-close,close-file,close-dir,close-edit"
+	if got := strings.Join(ed.calls, ","); got != want {
+		t.Fatalf("batched diff calls = %s, want %s", got, want)
+	}
 }

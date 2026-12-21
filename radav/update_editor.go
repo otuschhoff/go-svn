@@ -1,6 +1,7 @@
 package radav
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -19,6 +21,25 @@ import (
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
+)
+
+const (
+	opUpdate = "update"
+	opSwitch = "switch"
+	opStatus = "status"
+	opDiff   = "diff"
+	opReplay = "replay"
+
+	headerDeltaBase      = "SVN-Delta-Base"
+	headerAcceptEncoding = "Accept-Encoding"
+	encodingSvndiff      = "svndiff"
+	encodingBase64       = "base64"
+
+	maxEditorDepth        = 4096
+	diffSkeltaFlushBatch  = 50
+	skeltaPrefetchWorkers = 4
+	maxPrefetchMemBytes   = 256 << 10
+	fetchChunkSize        = 32 << 10
 )
 
 type reportEntry struct {
@@ -33,7 +54,6 @@ type reportEntry struct {
 
 type updateReporter struct {
 	session      *Session
-	ctx          context.Context
 	editor       delta.Editor
 	operation    string
 	revision     svn.Revnum
@@ -43,8 +63,13 @@ type updateReporter struct {
 	sendCopyfrom bool
 	ignore       bool
 	textDeltas   bool
-	entries      []reportEntry
-	done         bool
+
+	mu         sync.Mutex
+	entries    []reportEntry
+	done       bool
+	cancel     context.CancelFunc
+	abortErr   func() error
+	afterAbort func(func()) func() bool
 }
 
 type editorNode struct {
@@ -59,37 +84,71 @@ type editorNode struct {
 
 // DoUpdate starts a DAV update report driving editor.
 func (session *Session) DoUpdate(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, sendCopyfrom, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
-	return session.newReporter(ctx, "update", revision, target, depth, "", sendCopyfrom, ignoreAncestry, true, editor)
+	return session.startReport(ctx, &updateReporter{
+		session: session, operation: opUpdate, revision: revision, target: target,
+		depth: depth, sendCopyfrom: sendCopyfrom, ignore: ignoreAncestry, textDeltas: true, editor: editor,
+	})
 }
 
 // DoSwitch starts a DAV switch report driving editor.
 func (session *Session) DoSwitch(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, switchURL string, sendCopyfrom, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
-	return session.newReporter(ctx, "switch", revision, target, depth, switchURL, sendCopyfrom, ignoreAncestry, true, editor)
+	return session.startReport(ctx, &updateReporter{
+		session: session, operation: opSwitch, revision: revision, target: target,
+		depth: depth, switchURL: switchURL, sendCopyfrom: sendCopyfrom, ignore: ignoreAncestry, textDeltas: true, editor: editor,
+	})
 }
 
 // DoStatus starts a DAV status report driving editor.
 func (session *Session) DoStatus(ctx context.Context, target string, revision svn.Revnum, depth svn.Depth, editor delta.Editor) (ra.Reporter, error) {
-	return session.newReporter(ctx, "status", revision, target, depth, "", false, false, false, editor)
+	return session.startReport(ctx, &updateReporter{
+		session: session, operation: opStatus, revision: revision, target: target,
+		depth: depth, editor: editor,
+	})
 }
 
 // DoDiff starts a DAV diff report driving editor.
 func (session *Session) DoDiff(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, ignoreAncestry, textDeltas bool, versusURL string, editor delta.Editor) (ra.Reporter, error) {
-	return session.newReporter(ctx, "diff", revision, target, depth, versusURL, false, ignoreAncestry, textDeltas, editor)
+	return session.startReport(ctx, &updateReporter{
+		session: session, operation: opDiff, revision: revision, target: target,
+		depth: depth, switchURL: versusURL, ignore: ignoreAncestry, textDeltas: textDeltas, editor: editor,
+	})
 }
 
-func (session *Session) newReporter(ctx context.Context, operation string, revision svn.Revnum, target string, depth svn.Depth, switchURL string, sendCopyfrom, ignore, textDeltas bool, editor delta.Editor) (ra.Reporter, error) {
-	if editor == nil {
+func (session *Session) startReport(ctx context.Context, r *updateReporter) (ra.Reporter, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("start %s report: %w", r.operation, err)
+	}
+	if r.editor == nil {
 		return nil, fmt.Errorf("%w: nil editor", svn.ErrIncorrectParams)
 	}
-	if err := validateRelpath(target); err != nil {
+	if err := validateRelpath(r.target); err != nil {
 		return nil, err
 	}
-	return &updateReporter{session: session, ctx: ctx, operation: operation, revision: revision, target: target, depth: depth, switchURL: switchURL, sendCopyfrom: sendCopyfrom, ignore: ignore, textDeltas: textDeltas, editor: editor}, nil
+	reportCtx, cancel := context.WithCancel(ctx)
+	r.cancel = cancel
+	r.abortErr = reportCtx.Err
+	r.afterAbort = func(fn func()) func() bool { return context.AfterFunc(reportCtx, fn) }
+	return r, nil
 }
 
-func (reporter *updateReporter) SetPath(_ context.Context, name string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
+func (reporter *updateReporter) checkActive(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("report canceled: %w", err)
+	}
+	if err := reporter.abortErr(); err != nil {
+		return fmt.Errorf("report canceled: %w", err)
+	}
 	if reporter.done {
 		return fmt.Errorf("%w: report complete", svn.ErrIncorrectParams)
+	}
+	return nil
+}
+
+func (reporter *updateReporter) SetPath(ctx context.Context, name string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	if err := reporter.checkActive(ctx); err != nil {
+		return err
 	}
 	if err := validateRelpath(name); err != nil {
 		return err
@@ -98,9 +157,11 @@ func (reporter *updateReporter) SetPath(_ context.Context, name string, revision
 	return nil
 }
 
-func (reporter *updateReporter) LinkPath(_ context.Context, name, rawURL string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
-	if reporter.done {
-		return fmt.Errorf("%w: report complete", svn.ErrIncorrectParams)
+func (reporter *updateReporter) LinkPath(ctx context.Context, name, rawURL string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	if err := reporter.checkActive(ctx); err != nil {
+		return err
 	}
 	if err := validateRelpath(name); err != nil {
 		return err
@@ -117,9 +178,11 @@ func (reporter *updateReporter) LinkPath(_ context.Context, name, rawURL string,
 	return nil
 }
 
-func (reporter *updateReporter) DeletePath(_ context.Context, name string) error {
-	if reporter.done {
-		return fmt.Errorf("%w: report complete", svn.ErrIncorrectParams)
+func (reporter *updateReporter) DeletePath(ctx context.Context, name string) error {
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	if err := reporter.checkActive(ctx); err != nil {
+		return err
 	}
 	if err := validateRelpath(name); err != nil {
 		return err
@@ -128,31 +191,74 @@ func (reporter *updateReporter) DeletePath(_ context.Context, name string) error
 	return nil
 }
 
-func (reporter *updateReporter) AbortReport(context.Context) error { reporter.done = true; return nil }
+func (reporter *updateReporter) AbortReport(ctx context.Context) error {
+	reporter.mu.Lock()
+	reporter.done = true
+	cancel := reporter.cancel
+	reporter.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("abort report: %w", err)
+	}
+	return nil
+}
 
 func (reporter *updateReporter) FinishReport(ctx context.Context) error {
-	if reporter.done {
-		return fmt.Errorf("%w: report complete", svn.ErrIncorrectParams)
+	reporter.mu.Lock()
+	if err := reporter.checkActive(ctx); err != nil {
+		reporter.mu.Unlock()
+		return err
 	}
 	reporter.done = true
 	body := reporter.requestBody()
-	reportURL, err := reporter.session.reportResource(ctx)
+	reporter.mu.Unlock()
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	stopAfter := reporter.afterAbort(runCancel)
+	defer func() {
+		stopAfter()
+		runCancel()
+		reporter.cancel()
+	}()
+
+	reportURL, err := reporter.session.reportResource(runCtx)
 	if err != nil {
 		return err
 	}
-	err = reporter.session.report(ctx, reportURL, body, func(decoder *xml.Decoder) error {
-		return reporter.session.driveEditor(ctx, decoder, reporter.editor, reporter.operation, reporter.textDeltas)
+	err = reporter.session.report(runCtx, reportURL, body, func(decoder *xml.Decoder) error {
+		return reporter.session.driveEditor(runCtx, decoder, reporter.editor, reporter.operation, reporter.textDeltas)
 	})
 	if err != nil {
 		if abortErr := reporter.editor.AbortEdit(ctx); abortErr != nil {
-			return fmt.Errorf("%w; abort edit: %v", err, abortErr)
+			return errors.Join(err, fmt.Errorf("abort edit: %w", abortErr))
 		}
 	}
 	return err
 }
 
+func writeXMLTag(buf *bytes.Buffer, name, value string) {
+	buf.WriteByte('<')
+	buf.WriteString(name)
+	buf.WriteByte('>')
+	writeXMLEscaped(buf, value)
+	buf.WriteString("</")
+	buf.WriteString(name)
+	buf.WriteByte('>')
+}
+
+func writeXMLEscaped(buf *bytes.Buffer, value string) {
+	if !strings.ContainsAny(value, "&<>'\"") {
+		buf.WriteString(value)
+		return
+	}
+	_ = xml.EscapeText(buf, []byte(value))
+}
+
 func (reporter *updateReporter) requestBody() []byte {
-	var body strings.Builder
+	var body bytes.Buffer
+	body.Grow(256 + 64*len(reporter.entries))
 	bulk := strings.EqualFold(reporter.session.info.BulkUpdates, "prefer")
 	body.WriteString(`<S:update-report xmlns:S="svn:"`)
 	if bulk {
@@ -160,52 +266,53 @@ func (reporter *updateReporter) requestBody() []byte {
 	}
 	body.WriteByte('>')
 	if !bulk {
-		xmlText(&body, "S:include-props", "yes")
+		writeXMLTag(&body, "S:include-props", "yes")
 	}
 	source := reporter.session.url
 	if parsed, err := url.Parse(source); err == nil {
 		source = parsed.EscapedPath()
 	}
-	xmlText(&body, "S:src-path", source)
+	writeXMLTag(&body, "S:src-path", source)
 	if reporter.switchURL != "" {
-		xmlText(&body, "S:dst-path", reporter.switchURL)
+		writeXMLTag(&body, "S:dst-path", reporter.switchURL)
 	}
 	if reporter.revision.IsValid() {
-		xmlText(&body, "S:target-revision", strconv.FormatInt(int64(reporter.revision), 10))
+		var revBuf [20]byte
+		writeXMLTag(&body, "S:target-revision", string(strconv.AppendInt(revBuf[:0], int64(reporter.revision), 10)))
 	}
 	if reporter.target != "" {
-		xmlText(&body, "S:update-target", reporter.target)
+		writeXMLTag(&body, "S:update-target", reporter.target)
 	}
-	xmlText(&body, "S:depth", reporter.depth.String())
+	writeXMLTag(&body, "S:depth", reporter.depth.String())
 	if reporter.depth == svn.DepthFiles || reporter.depth == svn.DepthEmpty {
-		xmlText(&body, "S:recursive", "no")
+		writeXMLTag(&body, "S:recursive", "no")
 	}
 	if reporter.ignore {
-		xmlText(&body, "S:ignore-ancestry", "yes")
+		writeXMLTag(&body, "S:ignore-ancestry", "yes")
 	}
 	if reporter.sendCopyfrom {
-		xmlText(&body, "S:send-copyfrom-args", "yes")
+		writeXMLTag(&body, "S:send-copyfrom-args", "yes")
 	}
 	if !reporter.textDeltas {
-		xmlText(&body, "S:text-deltas", "no")
+		writeXMLTag(&body, "S:text-deltas", "no")
 	}
-	xmlText(&body, "S:depth", reporter.depth.String())
 	for _, entry := range reporter.entries {
 		writeReportEntry(&body, entry)
 	}
 	body.WriteString(`</S:update-report>`)
-	return []byte(body.String())
+	return body.Bytes()
 }
 
-func writeReportEntry(body *strings.Builder, entry reportEntry) {
+func writeReportEntry(body *bytes.Buffer, entry reportEntry) {
 	if entry.deleted {
 		body.WriteString(`<S:missing>`)
-		_ = xml.EscapeText(body, []byte(entry.path))
+		writeXMLEscaped(body, entry.path)
 		body.WriteString(`</S:missing>`)
 		return
 	}
+	var revBuf [20]byte
 	body.WriteString(`<S:entry rev="`)
-	body.WriteString(strconv.FormatInt(int64(entry.revision), 10))
+	body.Write(strconv.AppendInt(revBuf[:0], int64(entry.revision), 10))
 	body.WriteByte('"')
 	if entry.depth != svn.DepthUnknown {
 		body.WriteString(` depth="`)
@@ -217,20 +324,18 @@ func writeReportEntry(body *strings.Builder, entry reportEntry) {
 	}
 	if entry.lockToken != "" {
 		body.WriteString(` lock-token="`)
-		_ = xml.EscapeText(body, []byte(entry.lockToken))
+		writeXMLEscaped(body, entry.lockToken)
 		body.WriteByte('"')
 	}
 	if entry.url != "" {
 		body.WriteString(` linkpath="`)
-		_ = xml.EscapeText(body, []byte(entry.url))
+		writeXMLEscaped(body, entry.url)
 		body.WriteByte('"')
 	}
 	body.WriteByte('>')
-	_ = xml.EscapeText(body, []byte(entry.path))
+	writeXMLEscaped(body, entry.path)
 	body.WriteString(`</S:entry>`)
 }
-
-const diffSkeltaFlushBatch = 50
 
 type editorDriver struct {
 	session       *Session
@@ -253,7 +358,7 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 		editor:        editor,
 		operation:     operation,
 		textDeltas:    textDeltas,
-		explicitClose: operation == "replay",
+		explicitClose: operation == opReplay,
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -282,20 +387,35 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 	return nil
 }
 
+func (d *editorDriver) pushNode(node editorNode) error {
+	if len(d.stack) >= maxEditorDepth {
+		return malformed("editor directory nesting exceeds %d levels", maxEditorDepth)
+	}
+	d.stack = append(d.stack, node)
+	return nil
+}
+
 func (d *editorDriver) flush(ctx context.Context) error {
 	// Serf processes inline deletions while skelta GETs are pending
 	// (libsvn_ra_serf/update.c:243-256,1846-1864). Queue batons, not bodies.
-	for _, node := range d.pending {
+	if len(d.pending) == 0 {
+		return nil
+	}
+	if len(d.pending) == 1 {
+		node := d.pending[0]
+		clear(d.pending)
+		d.pending = d.pending[:0]
 		if err := d.session.fetchDelta(ctx, node.file, node.checkedIn, node.deltaBase, node.baseChecksum); err != nil {
 			return err
 		}
 		if err := node.file.Close(ctx, nil); err != nil {
 			return fmt.Errorf("close fetched file: %w", err)
 		}
+		return nil
 	}
-	clear(d.pending)
-	d.pending = d.pending[:0]
-	return nil
+	batch := d.pending
+	d.pending = nil
+	return d.session.flushBatchConcurrently(ctx, batch)
 }
 
 func (d *editorDriver) parentDir(action string) (delta.DirEditor, error) {
@@ -367,11 +487,44 @@ func (d *editorDriver) handleHref(value xml.StartElement) error {
 	return nil
 }
 
+func validateUpdateEntryName(op, name string) error {
+	if name == "" || strings.Contains(name, "/") || !svnpath.RelpathIsCanonical(name) {
+		return malformed("%s has invalid entry name %q", op, name)
+	}
+	return nil
+}
+
+func (d *editorDriver) resolveCallbackName(local, name string) (string, error) {
+	if d.explicitClose {
+		return name, nil
+	}
+	switch local {
+	case "open-directory":
+		if len(d.stack) == 0 {
+			if name != "" {
+				return "", malformed("root open-directory has unexpected name %q", name)
+			}
+			return "", nil
+		}
+		if err := validateUpdateEntryName(local, name); err != nil {
+			return "", err
+		}
+	case "add-directory", "open-file", "add-file", "delete-entry", "absent-directory", "absent-file":
+		if err := validateUpdateEntryName(local, name); err != nil {
+			return "", err
+		}
+	}
+	if len(d.stack) > 0 && d.stack[len(d.stack)-1].name != "" {
+		return path.Join(d.stack[len(d.stack)-1].name, name), nil
+	}
+	return name, nil
+}
+
 func (d *editorDriver) handleSVNStart(ctx context.Context, value xml.StartElement) error {
 	name := attribute(value, "name")
-	callbackName := name
-	if !d.explicitClose && len(d.stack) > 0 && d.stack[len(d.stack)-1].name != "" {
-		callbackName = path.Join(d.stack[len(d.stack)-1].name, name)
+	callbackName, err := d.resolveCallbackName(value.Name.Local, name)
+	if err != nil {
+		return err
 	}
 	revision := revisionAttribute(value, "rev")
 	switch value.Name.Local {
@@ -394,9 +547,9 @@ func (d *editorDriver) handleSVNStart(ctx context.Context, value xml.StartElemen
 	case "txdelta", "apply-textdelta":
 		return d.handleDeltaStart(ctx, value)
 	case "fetch-file":
-		node, err := d.topFile("fetch-file")
-		if err != nil {
-			return err
+		node, fetchErr := d.topFile("fetch-file")
+		if fetchErr != nil {
+			return fetchErr
 		}
 		node.fetchFile = true
 		node.baseChecksum = attribute(value, "base-checksum")
@@ -419,11 +572,15 @@ func (d *editorDriver) handleDirStart(ctx context.Context, value xml.StartElemen
 		if err != nil {
 			return err
 		}
-		directory, err := parent.AddDirectory(ctx, callbackName, copySource(value))
+		copyFrom, err := parseCopySource(value)
+		if err != nil {
+			return err
+		}
+		directory, err := parent.AddDirectory(ctx, callbackName, copyFrom)
 		if err != nil {
 			return fmt.Errorf("add directory %s: %w", callbackName, err)
 		}
-		d.stack = append(d.stack, editorNode{name: callbackName, dir: directory})
+		return d.pushNode(editorNode{name: callbackName, dir: directory})
 	}
 	return nil
 }
@@ -437,18 +594,12 @@ func (d *editorDriver) openRootDir(ctx context.Context, revision svn.Revnum) err
 	if err != nil {
 		return fmt.Errorf("open root: %w", err)
 	}
-	d.stack = append(d.stack, editorNode{dir: directory})
-	return nil
+	return d.pushNode(editorNode{dir: directory})
 }
 
 func (d *editorDriver) openSubDir(ctx context.Context, callbackName string, revision svn.Revnum) error {
 	if len(d.stack) == 0 && !d.explicitClose {
-		directory, err := d.editor.OpenRoot(ctx, revision)
-		if err != nil {
-			return fmt.Errorf("open root directory: %w", err)
-		}
-		d.stack = append(d.stack, editorNode{dir: directory})
-		return nil
+		return d.openRootDir(ctx, revision)
 	}
 	parent, err := d.parentDir("open-directory")
 	if err != nil {
@@ -458,8 +609,7 @@ func (d *editorDriver) openSubDir(ctx context.Context, callbackName string, revi
 	if err != nil {
 		return fmt.Errorf("open directory %s: %w", callbackName, err)
 	}
-	d.stack = append(d.stack, editorNode{name: callbackName, dir: directory})
-	return nil
+	return d.pushNode(editorNode{name: callbackName, dir: directory})
 }
 
 func (d *editorDriver) handleFileStart(ctx context.Context, value xml.StartElement, callbackName string, revision svn.Revnum) error {
@@ -472,10 +622,12 @@ func (d *editorDriver) handleFileStart(ctx context.Context, value xml.StartEleme
 		if openErr != nil {
 			return fmt.Errorf("open file %s: %w", callbackName, openErr)
 		}
-		d.stack = append(d.stack, editorNode{name: callbackName, file: file, deltaBase: d.session.httpV2RevisionURL(revision, callbackName)})
-		return nil
+		return d.pushNode(editorNode{name: callbackName, file: file, deltaBase: d.session.httpV2RevisionURL(revision, callbackName)})
 	}
-	copyFrom := copySource(value)
+	copyFrom, err := parseCopySource(value)
+	if err != nil {
+		return err
+	}
 	file, addErr := parent.AddFile(ctx, callbackName, copyFrom)
 	if addErr != nil {
 		return fmt.Errorf("add file %s: %w", callbackName, addErr)
@@ -485,8 +637,7 @@ func (d *editorDriver) handleFileStart(ctx context.Context, value xml.StartEleme
 		deltaBase = d.session.httpV2RevisionURL(copyFrom.Rev, strings.TrimPrefix(copyFrom.Path, "/"))
 	}
 	// libsvn_ra_serf/update.c:1622: skelta adds imply a GET.
-	d.stack = append(d.stack, editorNode{name: callbackName, file: file, deltaBase: deltaBase, fetchFile: d.skelta})
-	return nil
+	return d.pushNode(editorNode{name: callbackName, file: file, deltaBase: deltaBase, fetchFile: d.skelta})
 }
 
 func (d *editorDriver) handleDirEntryStart(ctx context.Context, local, callbackName string, revision svn.Revnum) error {
@@ -519,7 +670,7 @@ func (d *editorDriver) decodePropValue(value xml.StartElement, name string) ([]b
 	if err := d.decoder.DecodeElement(&text, &value); err != nil {
 		return nil, fmt.Errorf("decode property %s: %w", name, err)
 	}
-	if !d.explicitClose && attribute(value, "encoding") != "base64" {
+	if !d.explicitClose && attribute(value, "encoding") != encodingBase64 {
 		return []byte(text), nil
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))
@@ -538,11 +689,18 @@ func (d *editorDriver) handlePropStart(ctx context.Context, value xml.StartEleme
 		return malformed("property without node")
 	}
 	top := d.stack[len(d.stack)-1]
+	local := value.Name.Local
 	if top.file != nil {
+		if local == "change-dir-prop" {
+			return malformed("change-dir-prop on file node")
+		}
 		if err := top.file.ChangeProp(ctx, name, data); err != nil {
 			return fmt.Errorf("change file prop %s: %w", name, err)
 		}
 		return nil
+	}
+	if top.dir == nil || local == "change-file-prop" {
+		return malformed("invalid %s without directory node", local)
 	}
 	if err := top.dir.ChangeProp(ctx, name, data); err != nil {
 		return fmt.Errorf("change dir prop %s: %w", name, err)
@@ -657,7 +815,7 @@ func (d *editorDriver) finishFile(ctx context.Context, node editorNode) error {
 	}
 	if node.fetchFile {
 		d.pending = append(d.pending, node)
-		if d.operation != "diff" || len(d.pending) == diffSkeltaFlushBatch {
+		if d.operation != opDiff || len(d.pending) == diffSkeltaFlushBatch {
 			return d.flush(ctx)
 		}
 		return nil
@@ -669,36 +827,27 @@ func (d *editorDriver) finishFile(ctx context.Context, node editorNode) error {
 }
 
 func applyEncodedDelta(ctx context.Context, file delta.FileEditor, baseChecksum, encoded string) error {
-	var base *svn.Checksum
-	if baseChecksum != "" {
-		parsed, err := svn.ParseChecksum(baseChecksum)
-		if err != nil {
-			return err
-		}
-		base = &parsed
+	base, err := parseOptionalChecksum(baseChecksum)
+	if err != nil {
+		return err
 	}
 	handler, err := file.ApplyTextDelta(ctx, base)
 	if err != nil {
-		return err
+		return fmt.Errorf("apply inline text delta: %w", err)
 	}
 	reader := base64.NewDecoder(base64.StdEncoding, strings.NewReader(strings.TrimSpace(encoded)))
-	windows, err := delta.NewSvndiffReader(reader)
+	return streamSvndiffDelta(ctx, reader, handler)
+}
+
+func parseOptionalChecksum(raw string) (*svn.Checksum, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	parsed, err := svn.ParseChecksum(raw)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("parse base checksum: %w", err)
 	}
-	for {
-		window, err := windows.NextWindow()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		if err := handler.Window(window); err != nil {
-			return err
-		}
-	}
-	return handler.Close()
+	return &parsed, nil
 }
 
 func (session *Session) httpV2RevisionURL(revision svn.Revnum, name string) string {
@@ -712,8 +861,6 @@ func (session *Session) httpV2RevisionURL(revision svn.Revnum, name string) stri
 	return appendURLPath(stub, strconv.FormatInt(int64(revision), 10), name)
 }
 
-const fetchChunkSize = 32 << 10
-
 //nolint:gochecknoglobals // process-wide sync.Pool for skelta GET scratch buffers
 var fetchBufPool = sync.Pool{
 	New: func() any {
@@ -722,47 +869,192 @@ var fetchBufPool = sync.Pool{
 	},
 }
 
-func (session *Session) fetchDelta(ctx context.Context, file delta.FileEditor, href, deltaBase, baseChecksum string) error {
+func (session *Session) resolveSkeltaURL(href string) (string, error) {
 	if href == "" {
-		return malformed("fetch-file without href")
+		return "", malformed("fetch-file without href")
 	}
 	resource, err := resolveURL(session.url, href)
 	if err != nil {
-		return err
+		return "", err
+	}
+	baseURL, baseErr := url.Parse(session.url)
+	targetURL, targetErr := url.Parse(resource)
+	if baseErr != nil || targetErr != nil || authOriginKey(baseURL.Scheme, baseURL.Host) != authOriginKey(targetURL.Scheme, targetURL.Host) {
+		return "", fmt.Errorf("%w: cross-origin skelta href %q", svn.ErrRAIllegalURL, href)
+	}
+	return resource, nil
+}
+
+func (session *Session) openDeltaResponse(ctx context.Context, href, deltaBase string) (*http.Response, error) {
+	resource, err := session.resolveSkeltaURL(href)
+	if err != nil {
+		return nil, err
 	}
 	headers := make(http.Header)
 	if deltaBase != "" {
-		headers.Set("SVN-Delta-Base", deltaBase)
-		headers.Set("Accept-Encoding", "svndiff")
+		headers.Set(headerDeltaBase, deltaBase)
+		headers.Set(headerAcceptEncoding, encodingSvndiff)
 	}
-	response, err := session.transport.request(ctx, http.MethodGet, resource, nil, headers) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
+	response, err := session.transport.request(ctx, http.MethodGet, resource, nil, headers)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		defer drainAndClose(response.Body)
+		return nil, responseError(response)
+	}
+	if returnedBase := response.Header.Get(headerDeltaBase); returnedBase != "" && returnedBase != deltaBase {
+		defer drainAndClose(response.Body)
+		return nil, fmt.Errorf("%w: unexpected delta base %q", svn.ErrRADAVRequestFailed, returnedBase)
+	}
+	return response, nil
+}
+
+func (session *Session) fetchDelta(ctx context.Context, file delta.FileEditor, href, deltaBase, baseChecksum string) error {
+	response, err := session.openDeltaResponse(ctx, href, deltaBase) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
 	if err != nil {
 		return err
 	}
 	defer drainAndClose(response.Body)
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return responseError(response)
-	}
-	if returnedBase := response.Header.Get("SVN-Delta-Base"); returnedBase != "" && returnedBase != deltaBase {
-		return fmt.Errorf("%w: unexpected delta base %q", svn.ErrRADAVRequestFailed, returnedBase)
-	}
-	var base *svn.Checksum
-	if baseChecksum != "" {
-		parsed, parseErr := svn.ParseChecksum(baseChecksum)
-		if parseErr != nil {
-			return fmt.Errorf("parse base checksum: %w", parseErr)
-		}
-		base = &parsed
+	return applyDeltaBody(ctx, file, baseChecksum, response.Header.Get("Content-Type"), response.Body)
+}
+
+func applyDeltaBody(ctx context.Context, file delta.FileEditor, baseChecksum, contentType string, body io.Reader) error {
+	base, err := parseOptionalChecksum(baseChecksum)
+	if err != nil {
+		return err
 	}
 	handler, err := file.ApplyTextDelta(ctx, base)
 	if err != nil {
 		return fmt.Errorf("apply text delta: %w", err)
 	}
-	mediaType, _, _ := strings.Cut(response.Header.Get("Content-Type"), ";")
+	mediaType, _, _ := strings.Cut(contentType, ";")
 	if !strings.EqualFold(strings.TrimSpace(mediaType), davxml.Svndiff) {
-		return streamPlainDelta(ctx, response.Body, handler)
+		return streamPlainDelta(ctx, body, handler)
 	}
-	return streamSvndiffDelta(ctx, response.Body, handler)
+	return streamSvndiffDelta(ctx, body, handler)
+}
+
+type prefetchedSkelta struct {
+	done        chan struct{}
+	contentType string
+	mem         []byte
+	spill       *os.File
+	err         error
+}
+
+func (p *prefetchedSkelta) close() {
+	if p.spill != nil {
+		name := p.spill.Name()
+		_ = p.spill.Close()
+		_ = os.Remove(name)
+		p.spill = nil
+	}
+}
+
+func (p *prefetchedSkelta) reader() io.Reader {
+	if p.spill != nil {
+		return p.spill
+	}
+	return bytes.NewReader(p.mem)
+}
+
+func (session *Session) flushBatchConcurrently(ctx context.Context, batch []editorNode) error {
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	slots := make([]prefetchedSkelta, len(batch))
+	for i := range slots {
+		slots[i].done = make(chan struct{})
+	}
+	defer func() {
+		for i := range slots {
+			<-slots[i].done
+			slots[i].close()
+		}
+	}()
+
+	sem := make(chan struct{}, skeltaPrefetchWorkers)
+	for i := range batch {
+		go func(idx int, node editorNode) {
+			defer close(slots[idx].done)
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-fetchCtx.Done():
+				slots[idx].err = fmt.Errorf("prefetch canceled: %w", fetchCtx.Err())
+				return
+			}
+			slots[idx].prefetch(fetchCtx, session, node.checkedIn, node.deltaBase)
+		}(i, batch[i])
+	}
+
+	for i, node := range batch {
+		<-slots[i].done
+		if slots[i].err != nil {
+			cancel()
+			return slots[i].err
+		}
+		err := applyDeltaBody(ctx, node.file, node.baseChecksum, slots[i].contentType, slots[i].reader())
+		slots[i].close()
+		if err != nil {
+			cancel()
+			return err
+		}
+		if closeErr := node.file.Close(ctx, nil); closeErr != nil {
+			cancel()
+			return fmt.Errorf("close fetched file: %w", closeErr)
+		}
+	}
+	return nil
+}
+
+func (p *prefetchedSkelta) prefetch(ctx context.Context, session *Session, href, deltaBase string) {
+	response, err := session.openDeltaResponse(ctx, href, deltaBase) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
+	if err != nil {
+		p.err = err
+		return
+	}
+	defer drainAndClose(response.Body)
+	p.contentType = response.Header.Get("Content-Type")
+
+	head, readErr := io.ReadAll(io.LimitReader(response.Body, maxPrefetchMemBytes+1))
+	if readErr != nil {
+		p.err = fmt.Errorf("prefetch skelta body: %w", readErr)
+		return
+	}
+	if len(head) <= maxPrefetchMemBytes {
+		p.mem = head
+		return
+	}
+	p.spillToTemp(head, response.Body)
+}
+
+func (p *prefetchedSkelta) spillToTemp(head []byte, rest io.Reader) {
+	f, err := os.CreateTemp("", "gosvn-skelta-*")
+	if err != nil {
+		p.err = fmt.Errorf("create skelta temp file: %w", err)
+		return
+	}
+	if _, err := f.Write(head); err != nil {
+		p.err = fmt.Errorf("write skelta temp file: %w", err)
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return
+	}
+	if _, err := io.Copy(f, rest); err != nil {
+		p.err = fmt.Errorf("copy skelta temp file: %w", err)
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		p.err = fmt.Errorf("rewind skelta temp file: %w", err)
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return
+	}
+	p.spill = f
 }
 
 func acquireFetchBuf() *[]byte {
@@ -783,8 +1075,7 @@ func streamPlainDelta(ctx context.Context, body io.Reader, handler delta.WindowH
 		}
 		count, readErr := body.Read(buffer)
 		if count > 0 {
-			data := append([]byte(nil), buffer[:count]...)
-			window := &delta.Window{TargetLength: count, Ops: []delta.Op{{Kind: delta.OpNew, Length: count}}, NewData: data}
+			window := &delta.Window{TargetLength: count, Ops: []delta.Op{{Kind: delta.OpNew, Length: count}}, NewData: bytes.Clone(buffer[:count])}
 			if winErr := handler.Window(window); winErr != nil {
 				return fmt.Errorf("write plain delta window: %w", winErr)
 			}
@@ -805,21 +1096,21 @@ func streamPlainDelta(ctx context.Context, body io.Reader, handler delta.WindowH
 func streamSvndiffDelta(ctx context.Context, body io.Reader, handler delta.WindowHandler) error {
 	windows, err := delta.NewSvndiffReader(body)
 	if err != nil {
-		return fmt.Errorf("decode fetched svndiff: %w", err)
+		return fmt.Errorf("decode svndiff: %w", err)
 	}
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("fetch svndiff canceled: %w", ctxErr)
+			return fmt.Errorf("svndiff canceled: %w", ctxErr)
 		}
 		window, winErr := windows.NextWindow()
 		if errors.Is(winErr, io.EOF) {
 			break
 		}
 		if winErr != nil {
-			return fmt.Errorf("read fetched svndiff window: %w", winErr)
+			return fmt.Errorf("read svndiff window: %w", winErr)
 		}
 		if applyErr := handler.Window(window); applyErr != nil {
-			return fmt.Errorf("apply fetched svndiff window: %w", applyErr)
+			return fmt.Errorf("apply svndiff window: %w", applyErr)
 		}
 	}
 	if err := handler.Close(); err != nil {
@@ -845,10 +1136,16 @@ func revisionAttribute(element xml.StartElement, name string) svn.Revnum {
 	return svn.Revnum(value)
 }
 
-func copySource(element xml.StartElement) *delta.CopySource {
+func parseCopySource(element xml.StartElement) (*delta.CopySource, error) {
 	name := attribute(element, "copyfrom-path")
-	if name == "" {
-		return nil
+	rawRev := attribute(element, "copyfrom-rev")
+	if name == "" && rawRev == "" {
+		return nil, nil
 	}
-	return &delta.CopySource{Path: name, Rev: revisionAttribute(element, "copyfrom-rev")}
+	rev := revisionAttribute(element, "copyfrom-rev")
+	rel := strings.TrimPrefix(name, "/")
+	if name == "" || !rev.IsValid() || !svnpath.RelpathIsCanonical(rel) {
+		return nil, malformed("invalid copy source %q@%s", name, rawRev)
+	}
+	return &delta.CopySource{Path: name, Rev: rev}, nil
 }
