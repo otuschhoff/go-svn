@@ -28,10 +28,15 @@ func main() {
 	flag.StringVar(&h.RootPath, "root-path", "", "single repository")
 	flag.StringVar(&h.AuthzFile, "authz-file", "", "Subversion access rules")
 	flag.BoolVar(&h.DisableV2, "disable-v2", false, "advertise HTTPv1 only")
-	file := flag.String("password-file", "", "htpasswd {SHA} file for Basic authentication")
+	file := flag.String("password-file", "", "htpasswd file (bcrypt or {SHA}) for Basic authentication")
 	require := flag.Bool("require-user", false, "require Basic authentication for reads as well as writes")
 	config := flag.String("locations", "", "JSON location and redirect configuration (see cmd/gosvn-httpd/README.md)")
 	maxReq := flag.Uint64("max-request-size", 0, "maximum HTTP request body in MiB (0 disables)")
+	maxConns := flag.Int("max-connections", 0, "maximum concurrent HTTP requests (0 unlimited)")
+	tlsCert := flag.String("tls-cert", "", "TLS certificate file (PEM)")
+	tlsKey := flag.String("tls-key", "", "TLS private key file (PEM)")
+	readTimeout := flag.Duration("read-timeout", 0, "HTTP read timeout (0 unlimited)")
+	writeTimeout := flag.Duration("write-timeout", 0, "HTTP write timeout (0 unlimited)")
 	var locations []string
 	flag.Func("location", "repeatable /mount=parent:DIR or /mount=repo:DIR", func(s string) error { locations = append(locations, s); return nil })
 	buildCache := cacheflags.Register(flag.CommandLine)
@@ -100,10 +105,21 @@ func main() {
 			handler = configure(*config, h, passwords, mount, mux)
 		}
 	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		log.Fatal("specify both --tls-cert and --tls-key")
+	}
+	if *maxConns < 0 || *readTimeout < 0 || *writeTimeout < 0 {
+		log.Fatal("connection limit and timeouts must not be negative")
+	}
+	if *maxConns > 0 {
+		handler = limitConcurrency(*maxConns, handler)
+	}
 	s := &http.Server{
 		Addr:              *addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       *readTimeout,
+		WriteTimeout:      *writeTimeout,
 		IdleTimeout:       60 * time.Second,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -114,9 +130,28 @@ func main() {
 		defer cancel()
 		_ = s.Shutdown(shutdownCtx)
 	}()
-	if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	var err error
+	if *tlsCert != "" {
+		err = s.ListenAndServeTLS(*tlsCert, *tlsKey)
+	} else {
+		err = s.ListenAndServe()
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+}
+
+func limitConcurrency(limit int, next http.Handler) http.Handler {
+	sem := make(chan struct{}, limit)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+			next.ServeHTTP(w, r)
+		default:
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		}
+	})
 }
 
 const realm = `Basic realm="Subversion Repository"`
@@ -132,7 +167,7 @@ func (w challenge) WriteHeader(n int) {
 }
 
 func basic(h dav.Handler, data string, require bool) http.Handler {
-	verify := userdb.SHAFile(data)
+	verify := userdb.HTPasswdFile(data)
 	h.User = func(r *http.Request) string { user, _, _ := r.BasicAuth(); return user }
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Keep anonymous reads, but require a known author for commits when

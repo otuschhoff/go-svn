@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -65,7 +67,7 @@ func TestLoad(t *testing.T) {
 	if _, err := Load(path); !os.IsNotExist(err) {
 		t.Fatal("expected missing file error")
 	}
-	if err := os.WriteFile(path, []byte("[users]\ntim = tanstaaftanstaaf\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("[users]\ntim = tanstaaftanstaaf\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	db, err := Load(path)
@@ -124,4 +126,22 @@ func FuzzVerifyCRAM(f *testing.F) {
 			t.Fatal("authenticated a missing user")
 		}
 	})
+}
+
+func TestHTPasswdFileBcryptAndSHA(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("s3cr3t"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := "# comment\nbob:" + string(hash) + "\nalice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n"
+	verify := HTPasswdFile(data)
+	if !verify("bob", "s3cr3t") || verify("bob", "wrong") {
+		t.Fatal("bcrypt verification failed")
+	}
+	if !verify("alice", "password") || verify("alice", "wrong") {
+		t.Fatal("SHA verification failed")
+	}
+	if verify("missing", "password") {
+		t.Fatal("unknown user authenticated")
+	}
 }

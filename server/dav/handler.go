@@ -193,6 +193,20 @@ func (h *Handler) sendHTML(w http.ResponseWriter, r *http.Request, status int, e
 
 // ServeHTTP opens a separate authenticated RA session for each request.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		rec := recover()
+		if rec == nil {
+			return
+		}
+		if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+			panic(http.ErrAbortHandler)
+		}
+		// Never log raw panic values or request headers/credentials.
+		if h.Logger != nil {
+			h.Logger.Error("dav: request panic")
+		}
+		h.sendHTML(w, r, http.StatusInternalServerError, "")
+	}()
 	if h.MaxRequestSize > 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, h.MaxRequestSize)
 	}
