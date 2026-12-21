@@ -32,6 +32,7 @@ func (database *Database) AcquireLock(ctx context.Context, targetPath string, le
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var existing string
 		var existingLevels int

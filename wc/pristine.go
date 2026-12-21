@@ -142,6 +142,7 @@ func (db *Database) syncPristines(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = rows.Close() }()
 	type ref struct {
 		rel   string
 		depth int

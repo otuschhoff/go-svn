@@ -313,6 +313,7 @@ func (editor *updateEditor) bumpRevisions(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		defer func() { _ = rows.Close() }()
 		var files []string
 		for rows.Next() {
 			var name string
@@ -520,6 +521,7 @@ func (editor *updateEditor) materializeCopyDirectory(ctx context.Context, editor
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var row nodeRow
 		if err := scanNode(rows, &row); err != nil {

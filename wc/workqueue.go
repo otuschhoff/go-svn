@@ -605,6 +605,7 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 	if err != nil {
 		return err
 	}
+	defer func() { _ = rows.Close() }()
 	var checksums []string
 	for rows.Next() {
 		var checksum string

@@ -356,6 +356,7 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 	if err != nil {
 		return err
 	}
+	defer func() { _ = rows.Close() }()
 	var nodes []nodeRow
 	for rows.Next() {
 		var node nodeRow

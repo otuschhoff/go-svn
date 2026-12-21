@@ -39,6 +39,7 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 	if err != nil {
 		return err
 	}
+	defer func() { _ = rows.Close() }()
 	var nodes []reportNode
 	for rows.Next() {
 		row := &nodeRow{}
