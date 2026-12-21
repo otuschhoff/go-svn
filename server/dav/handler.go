@@ -84,6 +84,17 @@ type davError struct {
 func (e davError) Error() string { return e.message }
 
 func escape(s string) string {
+	clean := true
+	for i := range len(s) {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f || c == '&' || c == '<' || c == '>' || c == '\'' || c == '"' {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
 	var b strings.Builder
 	_ = xml.EscapeText(&b, []byte(s))
 	return b.String()
@@ -543,7 +554,7 @@ func decodeXML(d *xml.Decoder, v any) error {
 		}
 		return svn.ErrIncorrectParams
 	}
-	if d.Decode(new(any)) != io.EOF {
+	if !errors.Is(d.Decode(new(any)), io.EOF) {
 		return svn.ErrIncorrectParams
 	}
 	return nil
@@ -603,7 +614,7 @@ func (q *request) options(v1 bool) error {
 		Activity *struct{} `xml:"DAV: activity-collection-set"`
 	}
 	if e := q.decode(&x); e != nil {
-		if e == io.EOF {
+		if errors.Is(e, io.EOF) {
 			if typ := mappedType(q.name); typ != "" {
 				h.Set("Content-Type", typ)
 			}
@@ -611,7 +622,8 @@ func (q *request) options(v1 bool) error {
 		}
 		return e
 	}
-	var b bytes.Buffer
+	b := acquireBuffer()
+	defer releaseBuffer(b)
 	b.WriteString(declaration + `<D:options-response xmlns:D="` + davxml.DAV + `">` + "\n")
 	if x.Activity != nil {
 		// Preserve svn_dav.h spelling: SVNKit matches OPTIONS header names case-sensitively.
@@ -621,17 +633,25 @@ func (q *request) options(v1 bool) error {
 		if !v1 {
 			caps("replay-rev-resource")
 			h[davxml.RepositoryRoot] = []string{q.root}
-			for k, v := range map[string]string{davxml.MeResource: "me", davxml.RevRootStub: "rvr", davxml.RevStub: "rev", davxml.TxnRootStub: "txr", davxml.TxnStub: "txn", davxml.VTxnRootStub: "vtxr", davxml.VTxnStub: "vtxn"} {
-				h[k] = []string{q.root + "/!svn/" + v}
+			for _, stub := range [7]struct{ header, suffix string }{
+				{davxml.MeResource, "me"},
+				{davxml.RevRootStub, "rvr"},
+				{davxml.RevStub, "rev"},
+				{davxml.TxnRootStub, "txr"},
+				{davxml.TxnStub, "txn"},
+				{davxml.VTxnRootStub, "vtxr"},
+				{davxml.VTxnStub, "vtxn"},
+			} {
+				h[stub.header] = []string{q.root + "/!svn/" + stub.suffix}
 			}
 			h[davxml.AllowBulkUpdates] = []string{"Prefer"}
 			h[davxml.SupportedPosts] = []string{"create-txn", "create-txn-with-props"}
 		}
 		caps("ephemeral-txnprops svndiff1 svndiff2 put-result-checksum")
-		fmt.Fprintf(&b, "<D:activity-collection-set><D:href>%s/!svn/act/</D:href></D:activity-collection-set>", escape(q.root))
+		fmt.Fprintf(b, "<D:activity-collection-set><D:href>%s/!svn/act/</D:href></D:activity-collection-set>", escape(q.root))
 	}
 	b.WriteString("</D:options-response>\n")
 	h.Set("Vary", "Accept-Encoding")
-	q.send(200, xmlType, &b)
+	q.send(http.StatusOK, xmlType, b)
 	return nil
 }

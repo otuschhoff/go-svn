@@ -14,16 +14,17 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const maxInMemPutBytes = 256 << 10
-
-// spillBuffer stages small PUT payloads in memory and spills to a temp file
-// only when they exceed maxInMemPutBytes.
+// spillBuffer stages small PUT payloads in pooled memory and spills to a temp
+// file only when they exceed maxInMemPutBytes.
 type spillBuffer struct {
-	buf  bytes.Buffer
+	buf  *[]byte
 	file *os.File
 }
 
 func (s *spillBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if s.file != nil {
 		n, err := s.file.Write(p)
 		if err != nil {
@@ -31,17 +32,41 @@ func (s *spillBuffer) Write(p []byte) (int, error) {
 		}
 		return n, nil
 	}
-	if s.buf.Len()+len(p) <= maxInMemPutBytes {
-		n, _ := s.buf.Write(p)
-		return n, nil
+	curLen := 0
+	if s.buf != nil {
+		curLen = len(*s.buf)
 	}
+	if curLen+len(p) <= maxInMemPutBytes {
+		if s.buf == nil {
+			s.buf = acquirePutBuffer()
+		}
+		b := *s.buf
+		if len(b)+len(p) > cap(b) {
+			nextCap := min(max(2*cap(b), len(b)+len(p), minPooledPutBytes), maxInMemPutBytes)
+			grown := make([]byte, len(b), nextCap)
+			copy(grown, b)
+			b = grown
+		}
+		b = append(b, p...)
+		*s.buf = b
+		return len(p), nil
+	}
+	return s.spillAndWrite(p)
+}
+
+func (s *spillBuffer) spillAndWrite(p []byte) (int, error) {
 	f, err := os.CreateTemp("", "dav-put-")
 	if err != nil {
 		return 0, fmt.Errorf("create put temp file: %w", err)
 	}
 	s.file = f
-	if _, err = s.buf.WriteTo(f); err != nil {
-		return 0, fmt.Errorf("spill put buffer: %w", err)
+	if s.buf != nil {
+		_, writeErr := f.Write(*s.buf)
+		releasePutBuffer(s.buf)
+		s.buf = nil
+		if writeErr != nil {
+			return 0, fmt.Errorf("spill put buffer: %w", writeErr)
+		}
 	}
 	n, err := f.Write(p)
 	if err != nil {
@@ -52,7 +77,10 @@ func (s *spillBuffer) Write(p []byte) (int, error) {
 
 func (s *spillBuffer) reader() (io.Reader, error) {
 	if s.file == nil {
-		return bytes.NewReader(s.buf.Bytes()), nil
+		if s.buf == nil {
+			return bytes.NewReader(nil), nil
+		}
+		return bytes.NewReader(*s.buf), nil
 	}
 	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("seek put temp file: %w", err)
@@ -61,10 +89,15 @@ func (s *spillBuffer) reader() (io.Reader, error) {
 }
 
 func (s *spillBuffer) close() {
+	if s.buf != nil {
+		releasePutBuffer(s.buf)
+		s.buf = nil
+	}
 	if s.file != nil {
 		name := s.file.Name()
 		_ = s.file.Close()
 		_ = os.Remove(name)
+		s.file = nil
 	}
 }
 
