@@ -494,10 +494,12 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	return response, nil
 }
 
+const maxDrainBytes = 64 << 10
+
 func drainAndClose(body io.ReadCloser) {
 	if body == nil {
 		return
 	}
-	_, _ = io.Copy(io.Discard, body)
+	_, _ = io.CopyN(io.Discard, body, maxDrainBytes)
 	_ = body.Close()
 }
