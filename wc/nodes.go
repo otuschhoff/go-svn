@@ -14,8 +14,10 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Presence describes how a node is represented in a working copy layer.
 type Presence string
 
+// Presence values match the NODES presence column.
 const (
 	PresenceNormal         Presence = "normal"
 	PresenceIncomplete     Presence = "incomplete"
@@ -25,8 +27,10 @@ const (
 	PresenceBaseDeleted    Presence = "base-deleted"
 )
 
+// Schedule describes the local tree change pending on a node.
 type Schedule string
 
+// ScheduleNormal indicates no tree change; the other schedules name the pending change.
 const (
 	ScheduleNormal  Schedule = "normal"
 	ScheduleAdd     Schedule = "add"
@@ -34,6 +38,7 @@ const (
 	ScheduleReplace Schedule = "replace"
 )
 
+// Info combines repository metadata with the working copy state of a node.
 type Info struct {
 	Path              string
 	RelativePath      string
@@ -115,7 +120,7 @@ func (database *Database) WalkInfo(ctx context.Context, target string, depth svn
 	if root.Kind == svn.NodeUnknown && root.Presence == PresenceIncomplete {
 		return svn.NewError(svn.ErrNodeUnknownKind, fmt.Sprintf("'%s' has unrecognized node kind", target))
 	}
-	if err := visit(root); err != nil {
+	if err = visit(root); err != nil {
 		return err
 	}
 	if root.Kind != svn.NodeDir || depth == svn.DepthEmpty {
@@ -132,7 +137,7 @@ func (database *Database) WalkInfo(ctx context.Context, target string, depth svn
 		paths = append(paths, info.RelativePath)
 	}
 	victims := map[string]*Status{}
-	if err := database.addConflictVictims(ctx, root.RelativePath, depth, victims); err != nil {
+	if err = database.addConflictVictims(ctx, root.RelativePath, depth, victims); err != nil {
 		return err
 	}
 	for victimPath := range victims {
@@ -141,12 +146,17 @@ func (database *Database) WalkInfo(ctx context.Context, target string, depth svn
 		}
 	}
 	slices.Sort(paths)
-	for i, relpath := range paths {
-		if relpath == root.RelativePath || i > 0 && paths[i-1] == relpath {
+	return database.visitInfoPaths(ctx, root, slices.Compact(paths), byPath, visit)
+}
+
+func (database *Database) visitInfoPaths(ctx context.Context, root *Info, paths []string, byPath map[string]*Info, visit func(*Info) error) error {
+	for _, relpath := range paths {
+		if relpath == root.RelativePath {
 			continue
 		}
 		info := byPath[relpath]
 		if info == nil {
+			var err error
 			info, err = database.InfoIncludingConflicts(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
 			if err != nil {
 				return err
@@ -301,6 +311,7 @@ func (database *Database) BaseInfo(ctx context.Context, targetPath string) (*Inf
 	return database.infoFromRows(ctx, row, row, nil)
 }
 
+// Info reads the current node, including local changes and conflicts.
 func (database *Database) Info(ctx context.Context, targetPath string) (*Info, error) {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
