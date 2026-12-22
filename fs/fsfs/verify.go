@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -26,14 +27,14 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 	// libsvn_fs_fs/verify.c:820-849. Never trust cached data during verification.
 	for rev := start; ; {
 		if err := ctx.Err(); err != nil {
-			return err
+			return errctx.Wrap("verify revisions", err)
 		}
 		file, _, err := filesystem.openRevisionData(rev)
 		if err != nil {
 			return err
 		}
 		err = verifyIndexes(ctx, file.reader, file.size, file.first, file.count)
-		file.reader.Close()
+		_ = file.reader.Close()
 		if err != nil {
 			return fmt.Errorf("r%d: %w", rev, err)
 		}
@@ -69,19 +70,27 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 	if err != nil {
 		return err
 	}
+	locations, err := h.readLocations(ctx, reader)
+	if err != nil {
+		return err
+	}
+	return validateLogicalIndexesReader(ctx, reader, f.l2pOffset, locations, entries)
+}
+
+func (h *l2pHeader) readLocations(ctx context.Context, reader io.ReaderAt) (map[svn.Revnum][]int64, error) {
 	locations := make(map[svn.Revnum][]int64)
 	for i, group := range h.revisions {
-		rev := first + svn.Revnum(i)
+		rev := h.first + svn.Revnum(i)
 		for _, p := range group {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, errctx.Wrap("verify L2P pages", err)
 			}
 			items, err := h.readPage(reader, p)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			locations[rev] = append(locations[rev], items...)
 		}
 	}
-	return validateLogicalIndexesReader(ctx, reader, f.l2pOffset, locations, entries)
+	return locations, nil
 }

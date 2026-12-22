@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -57,7 +58,7 @@ type representationHeader struct {
 
 func (filesystem *FS) writeRepresentation(ctx context.Context, representation *Representation, writer io.Writer) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return errctx.Wrap("write representation", err)
 	}
 	if representation == nil {
 		return nil
@@ -77,7 +78,7 @@ func (filesystem *FS) expand(ctx context.Context, rep *Representation, h represe
 	defer stream.close()
 	stream.verify(rep)
 	_, err = io.Copy(writer, stream)
-	return err
+	return err //nolint:wrapcheck // FileContents must pass through the caller's writer error.
 }
 
 func (filesystem *FS) recordRepBase(rep *Representation, base *Representation) {
@@ -285,9 +286,9 @@ type contextWriter struct {
 
 func (writer *contextWriter) Write(data []byte) (int, error) {
 	if err := writer.ctx.Err(); err != nil {
-		return 0, err
+		return 0, errctx.Wrap("write representation digest", err)
 	}
-	return writer.writer.Write(data)
+	return writer.writer.Write(data) //nolint:wrapcheck // The context guard must not change the underlying writer error.
 }
 
 type countingWriter struct {
@@ -298,5 +299,5 @@ type countingWriter struct {
 func (writer *countingWriter) Write(data []byte) (int, error) {
 	written, err := writer.writer.Write(data)
 	writer.count += int64(written)
-	return written, err
+	return written, err //nolint:wrapcheck // Counting bytes must preserve the writer's partial-write error.
 }

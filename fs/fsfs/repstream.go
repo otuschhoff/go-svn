@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -50,7 +51,7 @@ func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStre
 	var err error
 	for depth := 0; ; depth++ {
 		if depth >= maxRepresentationDepth {
-			h.close()
+			_ = h.close()
 			top.close()
 			return nil, fmt.Errorf("%w: excessive delta depth", svn.ErrFSCorrupt)
 		}
@@ -65,7 +66,7 @@ func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStre
 			r.windows, err = delta.NewDecoder(h.data)
 			if err != nil {
 				top.close()
-				return nil, err
+				return nil, errctx.Wrap("open representation decoder", err)
 			}
 		}
 		if h.base == nil {
@@ -82,7 +83,7 @@ func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStre
 
 func (r *baseStream) close() {
 	for ; r != nil; r = r.parent {
-		r.header.close()
+		_ = r.header.close()
 	}
 }
 
@@ -106,7 +107,7 @@ func (r *baseStream) finish() error {
 	// Even a shorter target must validate the unused tail and ENDREP of its base.
 	if r.parent != nil {
 		if _, err := io.Copy(io.Discard, r.parent); err != nil {
-			return err
+			return errctx.Wrap("verify delta base tail", err)
 		}
 	}
 	if rep := r.rep; rep != nil {
@@ -129,14 +130,14 @@ func (r *baseStream) NextWindow() (*delta.Window, error) {
 		return nil, io.EOF
 	}
 	if err := r.ctx.Err(); err != nil {
-		return nil, err
+		return nil, errctx.Wrap("read representation window", err)
 	}
 	w, err := r.windows.NextWindow()
 	if errors.Is(err, io.EOF) {
 		return nil, r.finish()
 	}
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("decode representation window", err)
 	}
 	if err = r.next(w); err != nil {
 		return nil, err
@@ -151,17 +152,17 @@ func (r *baseStream) Read(p []byte) (int, error) {
 	}
 	if r.header.plain {
 		if err := r.ctx.Err(); err != nil {
-			return 0, err
+			return 0, errctx.Wrap("read plain representation", err)
 		}
 		n, err := r.header.data.Read(p)
 		r.record(p[:n])
-		if errors.Is(err, io.EOF) {
-			if n > 0 {
-				return n, nil
-			}
-			err = r.finish()
+		if !errors.Is(err, io.EOF) {
+			return n, errctx.Wrap("read representation data", err)
 		}
-		return n, err
+		if n > 0 {
+			return n, nil
+		}
+		return n, r.finish()
 	}
 	for len(r.pending) == 0 {
 		if _, err := r.NextWindow(); err != nil {
@@ -173,28 +174,35 @@ func (r *baseStream) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+func (r *baseStream) readSource(w *delta.Window) error {
+	if r.parent == nil || w.SourceOffset < r.offset {
+		return fmt.Errorf("%w: missing delta source", svn.ErrFSCorrupt)
+	}
+	// Source views advance monotonically but may overlap.
+	skip := w.SourceOffset - r.offset
+	if skip > int64(len(r.view)) {
+		if _, err := io.CopyN(io.Discard, r.parent, skip-int64(len(r.view))); err != nil {
+			return fmt.Errorf("%w: short delta base: %w", svn.ErrFSCorrupt, err)
+		}
+		r.view = r.view[:0]
+	} else {
+		r.view = r.view[:copy(r.view, r.view[skip:])]
+	}
+	r.offset = w.SourceOffset
+	if extra := w.SourceLength - len(r.view); extra > 0 {
+		n := len(r.view)
+		r.view = append(r.view, make([]byte, extra)...)
+		if _, err := io.ReadFull(r.parent, r.view[n:]); err != nil {
+			return fmt.Errorf("%w: short delta base: %w", svn.ErrFSCorrupt, err)
+		}
+	}
+	return nil
+}
+
 func (r *baseStream) next(w *delta.Window) error {
 	if w.SourceLength != 0 {
-		if r.parent == nil || w.SourceOffset < r.offset {
-			return fmt.Errorf("%w: missing delta source", svn.ErrFSCorrupt)
-		}
-		// Source views advance monotonically but may overlap.
-		skip := w.SourceOffset - r.offset
-		if skip > int64(len(r.view)) {
-			if _, err := io.CopyN(io.Discard, r.parent, skip-int64(len(r.view))); err != nil {
-				return fmt.Errorf("%w: short delta base: %w", svn.ErrFSCorrupt, err)
-			}
-			r.view = r.view[:0]
-		} else {
-			r.view = r.view[:copy(r.view, r.view[skip:])]
-		}
-		r.offset = w.SourceOffset
-		if extra := w.SourceLength - len(r.view); extra > 0 {
-			n := len(r.view)
-			r.view = append(r.view, make([]byte, extra)...)
-			if _, err := io.ReadFull(r.parent, r.view[n:]); err != nil {
-				return fmt.Errorf("%w: short delta base: %w", svn.ErrFSCorrupt, err)
-			}
+		if err := r.readSource(w); err != nil {
+			return err
 		}
 	}
 	// The decoder already validated the window. A literal needs no second copy.
@@ -209,21 +217,25 @@ func (r *baseStream) next(w *delta.Window) error {
 	}
 	var err error
 	r.pending, err = delta.ApplyWindow(r.view[:w.SourceLength], *w)
-	return err
+	return errctx.Wrap("apply representation window", err)
 }
 
 func (t *Transaction) sendDelta(ctx context.Context, base *Representation, target io.Reader, encoder delta.WindowHandler) (svn.Checksum, error) {
-	if base == nil {
-		return delta.SendStream(nil, target, encoder)
+	var source io.Reader
+	if base != nil {
+		stream, err := t.filesystem.openBase(ctx, base)
+		if err != nil {
+			return svn.Checksum{}, err
+		}
+		defer stream.close()
+		source = stream
 	}
-	stream, err := t.filesystem.openBase(ctx, base)
+	sum, err := delta.SendStream(source, target, encoder)
 	if err != nil {
-		return svn.Checksum{}, err
+		return sum, err //nolint:wrapcheck // SendStream forwards target reader and window handler errors.
 	}
-	defer stream.close()
-	sum, err := delta.SendStream(stream, target, encoder)
-	if err == nil {
-		_, err = io.Copy(io.Discard, stream)
+	if source != nil {
+		_, err = io.Copy(io.Discard, source)
 	}
-	return sum, err
+	return sum, errctx.Wrap("verify remaining delta base", err)
 }
