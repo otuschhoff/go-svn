@@ -65,6 +65,10 @@ type DiffOptions struct {
 	display               string
 }
 
+func (o DiffOptions) diffAncestry() bool {
+	return o.Git || o.ShowCopiesAsAdds || o.NoticeAncestry
+}
+
 // DiffSummary describes the summarized change to a single path.
 type DiffSummary struct {
 	Path              string
@@ -593,6 +597,10 @@ func (o DiffOptions) externalDiff(ctx context.Context, out io.Writer, left, righ
 		}
 		args = append(args, safeExternalDiffPath(f.Name()))
 	}
+	return o.runExternalDiff(ctx, out, args)
+}
+
+func (o DiffOptions) runExternalDiff(ctx context.Context, out io.Writer, args []string) error {
 	cmd := exec.CommandContext(ctx, o.ExternalDiff[0], args...) //nolint:gosec // ExternalDiff is explicitly caller-trusted
 	cmd.Stdout, cmd.Stderr = out, o.ExternalStderr
 	err := cmd.Run()
@@ -647,22 +655,25 @@ func emitPropertyDiff(ctx context.Context, output io.Writer, name string, oldPro
 			}
 			wroteHeader = true
 		}
-		action := propertyDiffAction(oldExists, newExists)
-		if _, err := fmt.Fprintf(output, "%s: %s\n", action, propertyName); err != nil {
-			return fmt.Errorf("write property diff action: %w", err)
+		if err := writePropertyChange(ctx, output, propertyName, propertyDiffAction(oldExists, newExists), oldValue, newValue); err != nil {
+			return err
 		}
-		if propertyName == props.Mergeinfo {
-			wrote, err := writeMergeinfoDiff(output, oldValue, newValue)
-			if err != nil {
-				return err
-			}
-			if wrote {
-				continue
-			}
+	}
+	return nil
+}
+
+func writePropertyChange(ctx context.Context, output io.Writer, propertyName, action string, oldValue, newValue []byte) error {
+	if _, err := fmt.Fprintf(output, "%s: %s\n", action, propertyName); err != nil {
+		return fmt.Errorf("write property diff action: %w", err)
+	}
+	if propertyName == props.Mergeinfo {
+		wrote, err := writeMergeinfoDiff(output, oldValue, newValue)
+		if err != nil || wrote {
+			return err
 		}
-		if err := internaldiff.WriteProperty(ctx, output, oldValue, newValue); err != nil {
-			return fmt.Errorf("write property diff: %w", err)
-		}
+	}
+	if err := internaldiff.WriteProperty(ctx, output, oldValue, newValue); err != nil {
+		return fmt.Errorf("write property diff: %w", err)
 	}
 	return nil
 }
