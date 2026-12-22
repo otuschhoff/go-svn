@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -21,8 +22,10 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// StatusKind describes the state of a node, its text, or its properties.
 type StatusKind string
 
+// Status values apply to both working copy and repository changes.
 const (
 	StatusNone        StatusKind = "none"
 	StatusNormal      StatusKind = "normal"
@@ -39,6 +42,7 @@ const (
 	StatusIncomplete  StatusKind = "incomplete"
 )
 
+// StatusOptions controls which paths to report and whether to check the repository.
 type StatusOptions struct {
 	Excluded             func(path string) // Report sparse or server-excluded nodes without probing disk.
 	IncludeNotPresent    bool              // Report missing BASE children as deletions when copying a WC snapshot.
@@ -55,6 +59,7 @@ type StatusOptions struct {
 	Session              ra.Session
 }
 
+// Status describes a working copy path and any changes reported by the repository.
 type Status struct {
 	Path                     string
 	RelativePath             string
@@ -87,6 +92,7 @@ type Status struct {
 
 var errShowUpdatesRequiresSession = errors.New("show updates requires an RA session")
 
+// Status visits matching paths in relative path order until callback returns an error.
 func (database *Database) Status(ctx context.Context, targetPath string, options StatusOptions, callback func(*Status) error) error {
 	reportDepth := options.Depth
 	if options.Depth == svn.DepthUnknown {
@@ -105,39 +111,9 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	if err != nil {
 		return err
 	}
-	if targetRelpath != "" && !options.ShowUpdates {
-		if _, err := database.Info(ctx, filepath.Dir(filepath.Join(database.wcRoot, filepath.FromSlash(targetRelpath)))); err != nil {
-			return err
-		}
-	}
-	versionedInfos, err := database.readSubtreeInfos(ctx, targetRelpath, options.Depth, options.IncludeHiddenDeletes)
+	statuses, targetBelowDelete, err := database.versionedStatus(ctx, targetRelpath, &options)
 	if err != nil {
 		return err
-	}
-	statuses := make(map[string]*Status, len(versionedInfos))
-	targetBelowDelete := false
-	for _, info := range versionedInfos {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		relpath := info.RelativePath
-		if info.Presence == PresenceExcluded || info.Presence == PresenceServerExcluded || info.Presence == PresenceNotPresent && info.OperationDepth == 0 {
-			if options.IncludeNotPresent && info.Presence == PresenceNotPresent {
-				statuses[relpath] = &Status{Path: info.Path, RelativePath: relpath, Kind: info.Kind, NodeStatus: StatusDeleted, TextStatus: StatusDeleted}
-			}
-			if options.Excluded != nil && info.Presence != PresenceNotPresent {
-				options.Excluded(info.Path)
-			}
-			continue
-		}
-		status, statusErr := database.statusForInfo(ctx, info)
-		if statusErr != nil {
-			return statusErr
-		}
-		if relpath == targetRelpath && info.Schedule == ScheduleDelete {
-			targetBelowDelete = info.OperationDepth < relpathDepth(relpath)
-		}
-		statuses[relpath] = status
 	}
 	if err := database.addUnversioned(ctx, targetRelpath, options, statuses); err != nil {
 		return err
@@ -154,22 +130,77 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 			return err
 		}
 	}
+	return reportStatuses(statuses, targetRelpath, targetBelowDelete, &options, callback)
+}
+
+func (database *Database) versionedStatus(ctx context.Context, targetRelpath string, options *StatusOptions) (map[string]*Status, bool, error) {
+	if targetRelpath != "" && !options.ShowUpdates {
+		if _, err := database.Info(ctx, filepath.Dir(filepath.Join(database.wcRoot, filepath.FromSlash(targetRelpath)))); err != nil {
+			return nil, false, err
+		}
+	}
+	versionedInfos, err := database.readSubtreeInfos(ctx, targetRelpath, options.Depth, options.IncludeHiddenDeletes)
+	if err != nil {
+		return nil, false, err
+	}
+	statuses := make(map[string]*Status, len(versionedInfos))
+	targetBelowDelete := false
+	for _, info := range versionedInfos {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		relpath := info.RelativePath
+		if options.handleAbsent(info, statuses) {
+			continue
+		}
+		status, statusErr := database.statusForInfo(ctx, info)
+		if statusErr != nil {
+			return nil, false, statusErr
+		}
+		if relpath == targetRelpath && info.Schedule == ScheduleDelete {
+			targetBelowDelete = info.OperationDepth < relpathDepth(relpath)
+		}
+		statuses[relpath] = status
+	}
+	return statuses, targetBelowDelete, nil
+}
+
+func (options *StatusOptions) handleAbsent(info *Info, statuses map[string]*Status) bool {
+	if info.Presence == PresenceExcluded || info.Presence == PresenceServerExcluded {
+		if options.Excluded != nil {
+			options.Excluded(info.Path)
+		}
+		return true
+	}
+	if info.Presence != PresenceNotPresent || info.OperationDepth != 0 {
+		return false
+	}
+	if options.IncludeNotPresent {
+		statuses[info.RelativePath] = &Status{Path: info.Path, RelativePath: info.RelativePath, Kind: info.Kind, NodeStatus: StatusDeleted, TextStatus: StatusDeleted}
+	}
+	return true
+}
+
+func reportStatuses(statuses map[string]*Status, targetRelpath string, targetBelowDelete bool, options *StatusOptions, callback func(*Status) error) error {
 	paths := make([]string, 0, len(statuses))
 	for relpath := range statuses {
 		paths = append(paths, relpath)
 	}
 	slices.Sort(paths)
+	target := statuses[targetRelpath]
 	for _, relpath := range paths {
 		status := statuses[relpath]
-		if !options.Verbose && options.ShowUpdates && (relpath != targetRelpath || targetBelowDelete) && status.NodeStatus == StatusDeleted && !status.Conflicted && status.RepositoryStatus == StatusNone {
-			if parent := statuses[targetRelpath]; parent != nil && parent.NodeStatus == StatusDeleted {
-				continue
-			}
+		if !options.Verbose && options.ShowUpdates && target != nil && target.NodeStatus == StatusDeleted &&
+			(relpath != targetRelpath || targetBelowDelete) && status.NodeStatus == StatusDeleted && !status.Conflicted && status.RepositoryStatus == StatusNone {
+			continue
 		}
 		if status.NodeStatus == StatusIgnored && !options.NoIgnore && relpath != targetRelpath && status.RepositoryStatus == StatusNone {
 			continue
 		}
-		if !options.Verbose && status.Changelist == "" && !status.Conflicted && status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal && !status.WCInfoLocked && !status.Switched && status.Lock == nil && status.RepositoryStatus == StatusNone && status.RepositoryLock == nil {
+		if !options.Verbose && status.Changelist == "" && !status.Conflicted &&
+			status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal &&
+			!status.WCInfoLocked && !status.Switched && status.Lock == nil &&
+			status.RepositoryStatus == StatusNone && status.RepositoryLock == nil {
 			continue
 		}
 		if err := callback(status); err != nil {
@@ -207,18 +238,21 @@ func (database *Database) remoteStatus(ctx context.Context, targetPath, targetRe
 	if err != nil {
 		return err
 	}
-	if err := database.Crawl(ctx, targetPath, options.Depth, reporter); err != nil {
+	if err = database.Crawl(ctx, targetPath, options.Depth, reporter); err != nil {
 		return err
 	}
 	// A deleted file no longer has a lock URL (DAV would return 404).
 	if status := statuses[targetRelpath]; target != "" && status != nil && status.RepositoryStatus == StatusDeleted {
 		return nil
 	}
-	depth := options.Depth
+	return editor.addRepositoryLocks(ctx, options.Session, target, options.Depth)
+}
+
+func (editor *statusEditor) addRepositoryLocks(ctx context.Context, session ra.Session, target string, depth svn.Depth) error {
 	if depth == svn.DepthUnknown {
 		depth = svn.DepthInfinity
 	}
-	locks, err := options.Session.GetLocks(ctx, target, depth)
+	locks, err := session.GetLocks(ctx, target, depth)
 	if err != nil {
 		return err
 	}
@@ -227,7 +261,7 @@ func (database *Database) remoteStatus(ctx context.Context, targetPath, targetRe
 			continue
 		}
 		repositoryPath := strings.TrimPrefix(lock.Path, "/")
-		for _, status := range statuses {
+		for _, status := range editor.statuses {
 			if status.RepositoryPath == repositoryPath {
 				status.RepositoryLock = lock
 			}
@@ -325,11 +359,8 @@ func (file *statusFile) Close(context.Context, *svn.Checksum) error { return nil
 func (editor *statusEditor) mark(name string, kind svn.NodeKind, item StatusKind) *Status {
 	relpath := path.Join(editor.target, name)
 	if item == StatusAdded || item == StatusDeleted {
-		parent := ""
-		if i := strings.LastIndexByte(relpath, '/'); i >= 0 {
-			parent = relpath[:i]
-		}
-		if dir := editor.statuses[parent]; dir != nil {
+		parent, _ := path.Split(relpath)
+		if dir := editor.statuses[strings.TrimSuffix(parent, "/")]; dir != nil {
 			dir.RepositoryTextStatus = StatusModified
 			if dir.RepositoryStatus == StatusNone {
 				dir.RepositoryStatus = StatusModified
@@ -355,7 +386,7 @@ func (editor *statusEditor) mark(name string, kind svn.NodeKind, item StatusKind
 func (database *Database) versionedPaths(ctx context.Context, target string, depth svn.Depth) ([]string, error) {
 	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath, kind FROM NODES_CURRENT WHERE wc_id = ? ORDER BY local_relpath`, database.wcID)
 	if err != nil {
-		return nil, err
+		return nil, sqlTargetError("query versioned paths under", target, err)
 	}
 	defer func() { _ = rows.Close() }()
 	var result []string
@@ -363,7 +394,7 @@ func (database *Database) versionedPaths(ctx context.Context, target string, dep
 	for rows.Next() {
 		var candidate, kind string
 		if err := rows.Scan(&candidate, &kind); err != nil {
-			return nil, err
+			return nil, sqlTargetError("scan versioned path under", target, err)
 		}
 		// A replacement file hides deleted descendants of the old directory.
 		if i := strings.LastIndexByte(candidate, '/'); i >= 0 && files[candidate[:i]] {
@@ -382,22 +413,8 @@ func (database *Database) versionedPaths(ctx context.Context, target string, dep
 
 // A merge can conflict on a path which never existed in this working copy.
 func (database *Database) addConflictVictims(ctx context.Context, target string, depth svn.Depth, statuses map[string]*Status) error {
-	rows, err := database.sql.QueryContext(ctx, "SELECT local_relpath FROM ACTUAL_NODE WHERE wc_id=? AND conflict_data IS NOT NULL", database.wcID)
+	victims, err := database.conflictVictimPaths(ctx, target, depth, statuses)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var victims []string
-	for rows.Next() {
-		var rel string
-		if err := rows.Scan(&rel); err != nil {
-			return err
-		}
-		if s := statuses[rel]; (s == nil || s.NodeStatus == StatusUnversioned || s.NodeStatus == StatusIgnored) && withinDepth(target, rel, depth, true) {
-			victims = append(victims, rel)
-		}
-	}
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	for _, rel := range victims {
@@ -412,32 +429,54 @@ func (database *Database) addConflictVictims(ctx context.Context, target string,
 		if !withinDepth(target, rel, depth, c.Left.Kind != svn.NodeDir && c.Right.Kind != svn.NodeDir) {
 			continue
 		}
-		// A replacement file hides ordinary children, but not their tree conflicts.
-		if statuses[rel] == nil {
-			info, err := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(rel)))
-			if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
-				return err
-			}
-			if info != nil && info.Schedule == ScheduleDelete {
-				statuses[rel], err = database.statusForInfo(ctx, info)
-				if err != nil {
-					return err
-				}
-				continue
-			}
+		status, err := database.treeConflictStatus(ctx, rel, c, statuses[rel])
+		if err != nil {
+			return err
 		}
-		item := StatusMissing
-		if statuses[rel] != nil {
-			item = StatusUnversioned
-		}
-		statuses[rel] = &Status{
-			Path: filepath.Join(database.wcRoot, filepath.FromSlash(rel)), RelativePath: rel,
-			Kind: svn.NodeNone, Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum,
-			NodeStatus: item, TextStatus: StatusNone, PropertyStatus: StatusNone, RepositoryStatus: StatusNone,
-			Conflict: c, TreeConflicted: true, Conflicted: true,
-		}
+		statuses[rel] = status
 	}
 	return nil
+}
+
+func (database *Database) conflictVictimPaths(ctx context.Context, target string, depth svn.Depth, statuses map[string]*Status) ([]string, error) {
+	rows, err := database.sql.QueryContext(ctx, "SELECT local_relpath FROM ACTUAL_NODE WHERE wc_id=? AND conflict_data IS NOT NULL", database.wcID)
+	if err != nil {
+		return nil, sqlTargetError("query conflict victims under", target, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var victims []string
+	for rows.Next() {
+		var rel string
+		if err := rows.Scan(&rel); err != nil {
+			return nil, sqlTargetError("scan conflict victim under", target, err)
+		}
+		if s := statuses[rel]; (s == nil || s.NodeStatus == StatusUnversioned || s.NodeStatus == StatusIgnored) && withinDepth(target, rel, depth, true) {
+			victims = append(victims, rel)
+		}
+	}
+	return victims, rows.Err()
+}
+
+func (database *Database) treeConflictStatus(ctx context.Context, rel string, c *Conflict, existing *Status) (*Status, error) {
+	localPath := filepath.Join(database.wcRoot, filepath.FromSlash(rel))
+	item := StatusUnversioned
+	// A replacement file hides ordinary children, but not their tree conflicts.
+	if existing == nil {
+		info, err := database.Info(ctx, localPath)
+		if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
+			return nil, err
+		}
+		if info != nil && info.Schedule == ScheduleDelete {
+			return database.statusForInfo(ctx, info)
+		}
+		item = StatusMissing
+	}
+	return &Status{
+		Path: localPath, RelativePath: rel,
+		Kind: svn.NodeNone, Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum,
+		NodeStatus: item, TextStatus: StatusNone, PropertyStatus: StatusNone, RepositoryStatus: StatusNone,
+		Conflict: c, TreeConflicted: true, Conflicted: true,
+	}, nil
 }
 
 func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Status, error) {
@@ -648,7 +687,7 @@ func propertyStatus(base, working svn.Props) StatusKind {
 
 func (database *Database) addUnversioned(ctx context.Context, target string, options StatusOptions, statuses map[string]*Status) error {
 	root := filepath.Join(database.wcRoot, filepath.FromSlash(target))
-	return filepath.WalkDir(root, func(localPath string, entry os.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(root, func(localPath string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if errors.Is(walkErr, os.ErrNotExist) {
 				return nil
@@ -661,55 +700,62 @@ func (database *Database) addUnversioned(ctx context.Context, target string, opt
 		if entry.IsDir() && entry.Name() == ".svn" {
 			return filepath.SkipDir
 		}
-		relative, err := filepath.Rel(database.wcRoot, localPath)
-		if err != nil {
-			return err
-		}
-		relpath := filepath.ToSlash(relative)
-		if relpath == "." {
-			relpath = ""
-		}
-		if !withinDepth(target, relpath, options.Depth, !entry.IsDir()) {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if s := statuses[relpath]; s != nil {
-			if entry.IsDir() && s.Kind != svn.NodeDir {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if entry.IsDir() && relpath != target {
-			if info, err := os.Stat(filepath.Join(localPath, ".svn", "wc.db")); err == nil && !info.IsDir() {
-				statuses[relpath] = &Status{Path: localPath, RelativePath: relpath, Kind: svn.NodeDir, NodeStatus: StatusExternal, TextStatus: StatusExternal, PropertyStatus: StatusNone, RepositoryStatus: StatusNone}
-				return filepath.SkipDir
-			}
-		}
-		ignored := database.isIgnored(ctx, relpath, options.GlobalIgnores)
-		if ignored && !options.NoIgnore && relpath != target && !options.ShowUpdates {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		kind := svn.NodeFile
-		if entry.IsDir() {
-			kind = svn.NodeDir
-		} else if entry.Type()&os.ModeSymlink != 0 {
-			kind = svn.NodeSymlink
-		}
-		item := StatusUnversioned
-		if ignored {
-			item = StatusIgnored
-		}
-		statuses[relpath] = &Status{Path: localPath, RelativePath: relpath, Kind: kind, NodeStatus: item, TextStatus: item, PropertyStatus: StatusNone, RepositoryStatus: StatusNone}
-		if entry.IsDir() {
-			return filepath.SkipDir
-		}
-		return nil
+		return database.visitStatusPath(ctx, target, localPath, entry, &options, statuses)
 	})
+	if err != nil {
+		return sqlTargetError("walk working copy", target, err)
+	}
+	return nil
+}
+
+func (database *Database) visitStatusPath(ctx context.Context, target, localPath string, entry os.DirEntry, options *StatusOptions, statuses map[string]*Status) error {
+	relative, err := filepath.Rel(database.wcRoot, localPath)
+	if err != nil {
+		return fmt.Errorf("make status path relative: %w", err)
+	}
+	relpath := filepath.ToSlash(relative)
+	if relpath == "." {
+		relpath = ""
+	}
+	var skip error
+	if entry.IsDir() {
+		skip = filepath.SkipDir
+	}
+	if !withinDepth(target, relpath, options.Depth, !entry.IsDir()) {
+		return skip
+	}
+	if s := statuses[relpath]; s != nil {
+		if s.Kind == svn.NodeDir {
+			return nil
+		}
+		return skip
+	}
+	if status := database.unversionedStatus(ctx, localPath, relpath, entry, relpath == target, options); status != nil {
+		statuses[relpath] = status
+	}
+	return skip
+}
+
+func (database *Database) unversionedStatus(ctx context.Context, localPath, relpath string, entry os.DirEntry, isTarget bool, options *StatusOptions) *Status {
+	kind := svn.NodeFile
+	if entry.IsDir() {
+		kind = svn.NodeDir
+	} else if entry.Type()&os.ModeSymlink != 0 {
+		kind = svn.NodeSymlink
+	}
+	item := StatusUnversioned
+	if kind == svn.NodeDir && !isTarget {
+		if info, err := os.Stat(filepath.Join(localPath, ".svn", "wc.db")); err == nil && !info.IsDir() {
+			item = StatusExternal
+		}
+	}
+	if item != StatusExternal && database.isIgnored(ctx, relpath, options.GlobalIgnores) {
+		if !options.NoIgnore && !isTarget && !options.ShowUpdates {
+			return nil
+		}
+		item = StatusIgnored
+	}
+	return &Status{Path: localPath, RelativePath: relpath, Kind: kind, NodeStatus: item, TextStatus: item, PropertyStatus: StatusNone, RepositoryStatus: StatusNone}
 }
 
 func (database *Database) isIgnored(ctx context.Context, relpath string, global []string) bool {
@@ -767,14 +813,14 @@ func (database *Database) isSwitched(ctx context.Context, info *Info) bool {
 func (database *Database) isWCLocked(ctx context.Context, relpath string) (bool, error) {
 	rows, err := database.sql.QueryContext(ctx, `SELECT local_dir_relpath, locked_levels FROM WC_LOCK WHERE wc_id = ?`, database.wcID)
 	if err != nil {
-		return false, err
+		return false, sqlTargetError("list working-copy locks", relpath, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var lockPath string
 		var levels int
 		if err := rows.Scan(&lockPath, &levels); err != nil {
-			return false, err
+			return false, sqlTargetError("scan working-copy lock", relpath, err)
 		}
 		if relpath == lockPath {
 			return true, nil
@@ -814,7 +860,8 @@ func withinDepth(target, candidate string, depth svn.Depth, file bool) bool {
 		return level == 1 && file
 	case svn.DepthImmediates:
 		return level == 1
-	default:
-		return true
+	case svn.DepthUnknown, svn.DepthInfinity:
+		// No limit on descendant depth.
 	}
+	return true
 }

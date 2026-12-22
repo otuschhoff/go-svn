@@ -165,7 +165,7 @@ func (database *Database) visitInfoPaths(ctx context.Context, root *Info, paths 
 				return err
 			}
 		}
-		if info.Presence == PresenceServerExcluded || info.Presence == PresenceNotPresent && info.Conflict == nil {
+		if info.hiddenFromWalk() {
 			continue
 		}
 		if err := visit(info); err != nil {
@@ -173,6 +173,10 @@ func (database *Database) visitInfoPaths(ctx context.Context, root *Info, paths 
 		}
 	}
 	return nil
+}
+
+func (info *Info) hiddenFromWalk() bool {
+	return info.Presence == PresenceServerExcluded || info.Presence == PresenceNotPresent && info.Conflict == nil
 }
 
 type joinedSubtreeRow struct {
