@@ -25,28 +25,10 @@ func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) 
 	if node.newNode || walk <= 0 || walk > fs.config.MaxDeltificationWalk {
 		return nil, nil
 	}
-	base := node.baseNode
 	shardSize := svn.Revnum(max(1, fs.format.ShardSize))
-	last := t.base / shardSize
-	jumps := 0
-	for i := int64(0); i < walk; i++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if i > 0 {
-			if base.Predecessor == nil {
-				return nil, fmt.Errorf("%w: missing predecessor for %s", svn.ErrFSCorrupt, base.ID.String())
-			}
-			var err error
-			base, err = fs.readNode(*base.Predecessor)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if shard := base.ID.Revision / shardSize; shard != last {
-			jumps++
-			last = shard
-		}
+	base, jumps, err := t.walkPredecessors(ctx, node.baseNode, walk, shardSize)
+	if err != nil {
+		return nil, err
 	}
 	if walk < fs.config.MaxLinearDeltification && jumps < bits.Len64(uint64(walk)) {
 		base = node.baseNode
@@ -58,9 +40,38 @@ func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) 
 	if rep == nil || rep.ExpandedSize < 64 {
 		return nil, nil
 	}
-	// Shared representations can have a different chain than the noderev.
+	return fs.checkDeltaChain(rep, shardSize)
+}
+
+func (t *Transaction) walkPredecessors(ctx context.Context, base NodeRevision, walk int64, shardSize svn.Revnum) (NodeRevision, int, error) {
+	last := t.base / shardSize
+	jumps := 0
+	for i := int64(0); i < walk; i++ {
+		if err := ctx.Err(); err != nil {
+			return NodeRevision{}, 0, err
+		}
+		if i > 0 {
+			if base.Predecessor == nil {
+				return NodeRevision{}, 0, svn.NewError(svn.ErrFSCorrupt, "missing predecessor for "+base.ID.String())
+			}
+			var err error
+			base, err = t.filesystem.readNode(*base.Predecessor)
+			if err != nil {
+				return NodeRevision{}, 0, err
+			}
+		}
+		if shard := base.ID.Revision / shardSize; shard != last {
+			jumps++
+			last = shard
+		}
+	}
+	return base, jumps, nil
+}
+
+// Shared representations can have a different chain than the noderev.
+func (fs *FS) checkDeltaChain(rep *Representation, shardSize svn.Revnum) (*Representation, error) {
 	shards := 1
-	last = rep.Revision / shardSize
+	last := rep.Revision / shardSize
 	for r, n := rep, int64(1); r != nil; n++ {
 		if n >= 2*fs.config.MaxLinearDeltification+2 || n >= maxRepresentationDepth {
 			return nil, nil
@@ -100,35 +111,18 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 			header = fmt.Sprintf("DELTA %d %d %d\n", base.Revision, base.Item, base.Length)
 		}
 	}
-	if _, err := io.WriteString(out, header); err != nil {
+	if _, err = io.WriteString(out, header); err != nil {
 		return nil, err
 	}
 	data := &countingWriter{writer: out}
 	sha := sha1.New()
 	expanded := &countingWriter{writer: &contextWriter{ctx: ctx, writer: sha}}
 	target := io.TeeReader(src, expanded)
-	var digest string
-	if plain {
-		h := md5.New()
-		if _, err := io.Copy(io.MultiWriter(data, h), target); err != nil {
-			return nil, err
-		}
-		digest = hex.EncodeToString(h.Sum(nil))
-	} else {
-		version := 0
-		switch cfg.Compression {
-		case CompressionZlib:
-			version = 1
-		case CompressionLZ4:
-			version = 2
-		}
-		sum, err := t.sendDelta(ctx, base, target, delta.NewSvndiffWriter(data, version, cfg.CompressionLevel))
-		if err != nil {
-			return nil, err
-		}
-		digest = sum.Hex()
+	digest, err := t.writeRepPayload(ctx, plain, base, target, data)
+	if err != nil {
+		return nil, err
 	}
-	if _, err := io.WriteString(out, "ENDREP\n"); err != nil {
+	if _, err = io.WriteString(out, "ENDREP\n"); err != nil {
 		return nil, err
 	}
 	rep := &Representation{Revision: svn.InvalidRevnum, Length: data.count, ExpandedSize: expanded.count, MD5: digest}
@@ -140,36 +134,63 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 	return rep, nil
 }
 
+func (t *Transaction) writeRepPayload(ctx context.Context, plain bool, base *Representation, target io.Reader, data io.Writer) (string, error) {
+	if plain {
+		h := md5.New()
+		if _, err := io.Copy(io.MultiWriter(data, h), target); err != nil {
+			return "", err
+		}
+		return hex.EncodeToString(h.Sum(nil)), nil
+	}
+	cfg := t.filesystem.config
+	var version int
+	switch cfg.Compression {
+	case CompressionNone:
+		version = 0
+	case CompressionZlib:
+		version = 1
+	case CompressionLZ4:
+		version = 2
+	}
+	sum, err := t.sendDelta(ctx, base, target, delta.NewSvndiffWriter(data, version, cfg.CompressionLevel))
+	if err != nil {
+		return "", err
+	}
+	return sum.Hex(), nil
+}
+
 func (t *Transaction) appendText(ctx context.Context, node *txnNode, src io.Reader) (err error) {
 	f, err := os.OpenFile(t.protorevPath(), os.O_RDWR, 0)
 	if err != nil {
+		return fmt.Errorf("open protorev for append: %w", err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close protorev: %w", closeErr))
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat protorev: %w", err)
+	}
+	if err = t.prepareProto(f, info.Size()); err != nil {
 		return err
 	}
 	start := t.protoSize
-	info, err := f.Stat()
-	if err == nil {
-		err = t.prepareProto(f, info.Size())
+	if _, err = f.Seek(start, io.SeekStart); err != nil {
+		return fmt.Errorf("seek to protorev offset %d: %w", start, err)
 	}
-	if err == nil {
-		_, err = f.Seek(start, io.SeekStart)
-	}
-	if err != nil {
-		f.Close()
-		return err
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, f.Truncate(start))
+	// Only roll back an append after prepareProto has validated the indexes.
+	if err = t.writeText(ctx, f, node, src); err != nil {
+		if truncateErr := f.Truncate(start); truncateErr != nil {
+			err = errors.Join(err, fmt.Errorf("restore protorev to %d bytes: %w", start, truncateErr))
 		}
-		if closeErr := f.Close(); closeErr != nil {
-			err = errors.Join(err, closeErr)
-		}
-	}()
-	item := start
-	logical := t.filesystem.format.Addressing == AddressingLogical
-	if logical {
-		item = int64(len(t.entries)) + 3
 	}
+	return err
+}
+
+func (t *Transaction) writeText(ctx context.Context, f *os.File, node *txnNode, src io.Reader) error {
+	start := t.protoSize
 	out := &countingWriter{writer: f}
 	rep, err := t.encodeRep(ctx, node, p2lFileRepresentation, src, out)
 	if err != nil {
@@ -178,39 +199,48 @@ func (t *Transaction) appendText(ctx context.Context, node *txnNode, src io.Read
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	fresh := repCandidate{rep: rep, offset: start, end: start + out.count}
+	var old repCandidate
 	if t.filesystem.config.EnableRepSharing {
-		old, err := t.sharedRep(ctx, repCandidate{rep: rep, offset: start, end: start + out.count}, nil)
+		old, err = t.sharedRep(ctx, fresh, nil)
 		if err != nil {
 			return err
-		}
-		if old.rep != nil {
-			if err = f.Truncate(start); err != nil {
-				return err
-			}
-			node.text, node.offset = old.rep, old.offset
-			return nil
 		}
 	}
-	rep.Item = item
-	if logical {
-		checksum, err := fnv1a32x4Reader(f, start, out.count)
+	if old.rep != nil {
+		if err = f.Truncate(start); err != nil {
+			return fmt.Errorf("discard duplicate file text at offset %d: %w", start, err)
+		}
+		node.text, node.offset = old.rep, old.offset
+		return nil
+	}
+	return t.recordText(f, node, fresh)
+}
+
+// Publish the new text only after its indexes have been appended.
+func (t *Transaction) recordText(f *os.File, node *txnNode, fresh repCandidate) error {
+	fresh.rep.Item = fresh.offset
+	if t.filesystem.format.Addressing == AddressingLogical {
+		fresh.rep.Item = int64(len(t.entries)) + 3
+		size := fresh.end - fresh.offset
+		checksum, err := fnv1a32x4Reader(f, fresh.offset, size)
 		if err != nil {
 			return err
 		}
-		entry := p2lEntry{offset: start, size: out.count, item: item, kind: p2lFileRepresentation, checksum: checksum}
+		entry := p2lEntry{offset: fresh.offset, size: size, item: fresh.rep.Item, kind: p2lFileRepresentation, checksum: checksum}
 		if err = t.appendIndexes(entry); err != nil {
 			return err
 		}
 		t.entries = append(t.entries, entry)
 	}
-	node.text = rep
-	node.offset = start
-	t.protoSize += out.count
+	node.text = fresh.rep
+	node.offset = fresh.offset
+	t.protoSize = fresh.end
 	if t.filesystem.config.EnableRepSharing {
 		if t.textReps == nil {
 			t.textReps = make(map[string]repCandidate)
 		}
-		t.textReps[rep.SHA1] = repCandidate{rep: rep, offset: start, end: t.protoSize}
+		t.textReps[fresh.rep.SHA1] = fresh
 	}
 	return nil
 }
@@ -224,7 +254,7 @@ func (t *Transaction) fileContents(ctx context.Context, node *txnNode, w io.Writ
 	}
 	f, err := os.Open(t.protorevPath())
 	if err != nil {
-		return err
+		return fmt.Errorf("open protorev for reading: %w", err)
 	}
 	h, err := headerAt(f, node.offset, t.protoSize, node.text)
 	if err != nil {
@@ -245,10 +275,10 @@ func (b *commitBuilder) container(ctx context.Context, node *txnNode, kind uint6
 		if err != nil {
 			return nil, err
 		}
+		if old.rep != nil && !old.rep.Revision.IsValid() {
+			old.rep.Revision = b.revision
+		}
 		if old.rep != nil {
-			if !old.rep.Revision.IsValid() {
-				old.rep.Revision = b.revision
-			}
 			return old.rep, nil
 		}
 		b.props[rep.SHA1] = fresh

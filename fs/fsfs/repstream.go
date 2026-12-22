@@ -50,7 +50,7 @@ func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStre
 	var err error
 	for depth := 0; ; depth++ {
 		if depth >= maxRepresentationDepth {
-			h.close()
+			_ = h.close()
 			top.close()
 			return nil, fmt.Errorf("%w: excessive delta depth", svn.ErrFSCorrupt)
 		}
@@ -82,7 +82,7 @@ func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStre
 
 func (r *baseStream) close() {
 	for ; r != nil; r = r.parent {
-		r.header.close()
+		_ = r.header.close()
 	}
 }
 
@@ -155,13 +155,13 @@ func (r *baseStream) Read(p []byte) (int, error) {
 		}
 		n, err := r.header.data.Read(p)
 		r.record(p[:n])
-		if errors.Is(err, io.EOF) {
-			if n > 0 {
-				return n, nil
-			}
-			err = r.finish()
+		if !errors.Is(err, io.EOF) {
+			return n, err
 		}
-		return n, err
+		if n > 0 {
+			return n, nil
+		}
+		return n, r.finish()
 	}
 	for len(r.pending) == 0 {
 		if _, err := r.NextWindow(); err != nil {
@@ -173,28 +173,35 @@ func (r *baseStream) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+func (r *baseStream) readSource(w *delta.Window) error {
+	if r.parent == nil || w.SourceOffset < r.offset {
+		return svn.NewError(svn.ErrFSCorrupt, "missing delta source")
+	}
+	// Source views advance monotonically but may overlap.
+	skip := w.SourceOffset - r.offset
+	if skip > int64(len(r.view)) {
+		if _, err := io.CopyN(io.Discard, r.parent, skip-int64(len(r.view))); err != nil {
+			return svn.Wrap(svn.ErrFSCorrupt, "short delta base", err)
+		}
+		r.view = r.view[:0]
+	} else {
+		r.view = r.view[:copy(r.view, r.view[skip:])]
+	}
+	r.offset = w.SourceOffset
+	if extra := w.SourceLength - len(r.view); extra > 0 {
+		n := len(r.view)
+		r.view = append(r.view, make([]byte, extra)...)
+		if _, err := io.ReadFull(r.parent, r.view[n:]); err != nil {
+			return svn.Wrap(svn.ErrFSCorrupt, "short delta base", err)
+		}
+	}
+	return nil
+}
+
 func (r *baseStream) next(w *delta.Window) error {
 	if w.SourceLength != 0 {
-		if r.parent == nil || w.SourceOffset < r.offset {
-			return fmt.Errorf("%w: missing delta source", svn.ErrFSCorrupt)
-		}
-		// Source views advance monotonically but may overlap.
-		skip := w.SourceOffset - r.offset
-		if skip > int64(len(r.view)) {
-			if _, err := io.CopyN(io.Discard, r.parent, skip-int64(len(r.view))); err != nil {
-				return fmt.Errorf("%w: short delta base: %w", svn.ErrFSCorrupt, err)
-			}
-			r.view = r.view[:0]
-		} else {
-			r.view = r.view[:copy(r.view, r.view[skip:])]
-		}
-		r.offset = w.SourceOffset
-		if extra := w.SourceLength - len(r.view); extra > 0 {
-			n := len(r.view)
-			r.view = append(r.view, make([]byte, extra)...)
-			if _, err := io.ReadFull(r.parent, r.view[n:]); err != nil {
-				return fmt.Errorf("%w: short delta base: %w", svn.ErrFSCorrupt, err)
-			}
+		if err := r.readSource(w); err != nil {
+			return err
 		}
 	}
 	// The decoder already validated the window. A literal needs no second copy.

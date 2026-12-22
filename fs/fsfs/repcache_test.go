@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -110,7 +111,7 @@ func TestRepCacheRows(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer db.Close()
+			defer testutil.Close(t, db)
 			var version, count int
 			if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 				t.Fatal(err)
@@ -128,7 +129,7 @@ func TestRepCacheRows(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer tx.Abort(ctx)
+			defer func() { txnOK(t, tx.Abort(ctx)) }()
 			root, err := tx.Root(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -225,12 +226,12 @@ func TestRepCachePublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer testutil.Close(t, db)
 	checkEmpty := func() {
 		t.Helper()
 		var count int
-		if err := db.QueryRow("SELECT COUNT(*) FROM rep_cache").Scan(&count); err != nil || count != 0 {
-			t.Fatalf("unexpected rows: %d, %v", count, err)
+		if scanErr := db.QueryRow("SELECT COUNT(*) FROM rep_cache").Scan(&count); scanErr != nil || count != 0 {
+			t.Fatalf("unexpected rows: %d, %v", count, scanErr)
 		}
 	}
 	checkEmpty()
@@ -263,7 +264,7 @@ func TestRepCachePublication(t *testing.T) {
 
 func TestRepCacheFailedRollback(t *testing.T) {
 	f := concurrentRepo(t)
-	defer f.Close()
+	defer testutil.Close(t, f)
 	ctx := t.Context()
 	tx := &Transaction{filesystem: f}
 	txnOK(t, tx.cacheReps(ctx, nil))
@@ -299,7 +300,11 @@ func TestRepCacheConcurrentApache(t *testing.T) {
 		defer close(done)
 		for j := range 5 {
 			target := fmt.Sprintf("file://%s/f0-%d", f.path, j)
-			cmd := exec.CommandContext(ctx, "svnmucc", "-m", "add", "put", file, target, "propset", "unique", target, target)
+			cmd, cmdErr := testutil.SVNCommand(ctx, "svnmucc", "-m", "add", "put", file, target, "propset", "unique", target, target)
+			if cmdErr != nil {
+				t.Error(cmdErr)
+				return
+			}
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Errorf("%v: %s", err, out)
 				return
@@ -312,7 +317,9 @@ func TestRepCacheConcurrentApache(t *testing.T) {
 		cacheCommit(t, f, []byte(fmt.Sprint(j)), fmt.Sprintf("/unique%d", j))
 	}
 	<-done
-	if out, err := exec.CommandContext(ctx, "svnadmin", "verify", "-q", f.path).CombinedOutput(); err != nil {
+	verify, commandErr := testutil.SVNCommand(ctx, "svnadmin", "verify", "-q", f.path)
+	txnOK(t, commandErr)
+	if out, err := verify.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
 	for i := range 2 {
