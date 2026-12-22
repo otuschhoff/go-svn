@@ -12,26 +12,29 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Opener attempts to open a repository with one filesystem backend.
 type Opener func(context.Context, string) (FS, error)
 
-var (
-	openerMu sync.RWMutex
-	openers  []Opener
-)
+var registry struct { //nolint:gochecknoglobals // Backends register once at package initialization for all callers of Open.
+	mu      sync.RWMutex
+	openers []Opener
+}
 
+// RegisterOpener adds a backend to the end of the search order. It panics for a nil opener.
 func RegisterOpener(opener Opener) {
 	if opener == nil {
 		panic("fs: nil opener")
 	}
-	openerMu.Lock()
-	openers = append(openers, opener)
-	openerMu.Unlock()
+	registry.mu.Lock()
+	registry.openers = append(registry.openers, opener)
+	registry.mu.Unlock()
 }
 
+// Open tries registered backends in order and returns the first error if none succeed.
 func Open(ctx context.Context, path string) (FS, error) {
-	openerMu.RLock()
-	registered := append([]Opener(nil), openers...)
-	openerMu.RUnlock()
+	registry.mu.RLock()
+	registered := append([]Opener(nil), registry.openers...)
+	registry.mu.RUnlock()
 	if len(registered) == 0 {
 		return nil, fmt.Errorf("%w: no filesystem backend registered", svn.ErrFSUnsupportedFormat)
 	}
@@ -48,8 +51,10 @@ func Open(ctx context.Context, path string) (FS, error) {
 	return nil, firstErr
 }
 
+// ChangeKind describes how a path changed in a revision or transaction.
 type ChangeKind string
 
+// Path changes include resets that cancel earlier changes to the same path.
 const (
 	ChangeAdd     ChangeKind = "add"
 	ChangeDelete  ChangeKind = "delete"
@@ -58,6 +63,7 @@ const (
 	ChangeReset   ChangeKind = "reset"
 )
 
+// PathChange records a change and, for copies, the source path and revision.
 type PathChange struct {
 	Path          string
 	Kind          ChangeKind
@@ -68,17 +74,20 @@ type PathChange struct {
 	CopyFromRev   svn.Revnum
 }
 
+// DirEntry identifies a directory child by its name and node kind.
 type DirEntry struct {
 	Name string
 	Kind svn.NodeKind
 }
 
+// HistoryEntry locates a node at one point in its revision history.
 type HistoryEntry struct {
 	Path     string
 	Revision svn.Revnum
 }
 
-type FS interface {
+// FS provides access to repository revisions, transactions, and locks.
+type FS interface { //nolint:interfacebloat // Open must expose the full public backend contract to repository callers.
 	Path() string
 	UUID(context.Context) (string, error)
 	YoungestRevision(context.Context) (svn.Revnum, error)
@@ -97,7 +106,8 @@ type TxnOpener interface {
 	OpenTxn(context.Context, string) (Txn, error)
 }
 
-type Txn interface {
+// Txn collects edits against a base revision until commit or abort.
+type Txn interface { //nolint:interfacebloat // BeginTxn and OpenTxn return the same public transaction lifecycle and property API.
 	Name() string
 	BaseRevision() svn.Revnum
 	Properties(context.Context) (svn.Props, error)
@@ -108,7 +118,8 @@ type Txn interface {
 	Abort(context.Context) error
 }
 
-type TxnRoot interface {
+// TxnRoot is the editable tree of a transaction.
+type TxnRoot interface { //nolint:interfacebloat // Txn.Root exposes reads and edits on one public transaction tree.
 	CheckPath(context.Context, string) (svn.NodeKind, error)
 	NodeProps(context.Context, string) (svn.Props, error)
 	DirEntries(context.Context, string) ([]DirEntry, error)
@@ -122,7 +133,8 @@ type TxnRoot interface {
 	ApplyTextDelta(context.Context, string, *svn.Checksum) (delta.WindowHandler, error)
 }
 
-type Root interface {
+// Root is a read-only view of a committed revision tree.
+type Root interface { //nolint:interfacebloat // RevisionRoot exposes both tree reads and history on the same public snapshot.
 	Revision() svn.Revnum
 	CheckPath(context.Context, string) (svn.NodeKind, error)
 	NodeProps(context.Context, string) (svn.Props, error)

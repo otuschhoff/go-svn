@@ -1,3 +1,4 @@
+// Package fsfs implements Subversion's filesystem-backed repository format.
 package fsfs
 
 import (
