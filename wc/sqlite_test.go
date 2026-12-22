@@ -128,6 +128,14 @@ func TestCleanupLocked(t *testing.T) {
 	}
 }
 
+func TestSQLiteDSNForUnixPath(t *testing.T) {
+	t.Parallel()
+	got := sqliteDSNForOS("/home/runner/working #1/.svn/wc.db", "ro", "linux")
+	if got != "file:///home/runner/working%20%231/.svn/wc.db?mode=ro" {
+		t.Fatalf("DSN = %q", got)
+	}
+}
+
 func TestSQLiteDSNForWindowsDrive(t *testing.T) {
 	t.Parallel()
 	got := sqliteDSNForOS(`C:\Users\runner\working\.svn\wc.db`, "rwc", "windows")
