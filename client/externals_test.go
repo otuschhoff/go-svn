@@ -233,8 +233,9 @@ func TestCommitIncludesDirectoryExternal(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(working, "vendor", "file"), []byte("two\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := instance.Commit(ctx, working, wc.CommitOptions{Depth: svn.DepthInfinity, IncludeExternals: true, RevisionProperties: svn.Props{"svn:log": []byte("external change")}}); err != nil {
-		t.Fatal(err)
+	committed, commitErr := instance.Commit(ctx, working, wc.CommitOptions{Depth: svn.DepthInfinity, IncludeExternals: true, RevisionProperties: svn.Props{"svn:log": []byte("external change")}})
+	if commitErr != nil || committed == nil || committed.Revision != 2 {
+		t.Fatalf("external-only commit = %+v, error = %v", committed, commitErr)
 	}
 	var contents bytes.Buffer
 	if err := instance.Cat(ctx, rootURL+"/library/file", &contents, client.CatOptions{IgnoreKeywords: true}); err != nil || contents.String() != "two\n" {
