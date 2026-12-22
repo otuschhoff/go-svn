@@ -105,12 +105,13 @@ func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, err
 			}
 			change.CopyFromRev, change.CopyFromPath = revision, path
 		}
-		if root == nil {
+		switch {
+		case root == nil:
 			result[change.Path] = change
-		} else if change.Kind == fs.ChangeReset {
+		case change.Kind == fs.ChangeReset:
 			delete(root.transaction.changes, name)
 			delete(root.deletions, name)
-		} else {
+		default:
 			root.transaction.rememberLegacyID(name, fields[0])
 			root.recordChange(name, change.Kind, kind, change.TextModified, change.PropsModified, change.CopyFromPath, change.CopyFromRev)
 		}

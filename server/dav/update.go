@@ -51,7 +51,8 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 	}
 	copyfrom, ignore := x.get("send-copyfrom-args") == "yes", x.get("ignore-ancestry") == "yes"
 	var rp ra.Reporter
-	if x.has("dst-path") {
+	switch {
+	case x.has("dst-path"):
 		ed.dst, e = q.relative(x.get("dst-path"))
 		if e != nil {
 			return e
@@ -63,9 +64,9 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 		} else {
 			rp, e = q.DoDiff(ctx, rev, target, d, ignore, ed.bulk && x.get("text-deltas") != "no", dst, ed)
 		}
-	} else if !ed.bulk && !copyfrom && !ignore {
+	case !ed.bulk && !copyfrom && !ignore:
 		rp, e = q.DoStatus(ctx, target, rev, d, ed)
-	} else {
+	default:
 		rp, e = q.DoUpdate(ctx, rev, target, d, copyfrom, ignore, ed)
 	}
 	if e != nil {

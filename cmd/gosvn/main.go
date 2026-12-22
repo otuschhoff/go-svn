@@ -509,11 +509,12 @@ func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
 	}
 	switch {
 	case updates && status.RepositoryLock != nil:
-		if status.Lock == nil {
+		switch {
+		case status.Lock == nil:
 			line[5] = 'O'
-		} else if status.Lock.Token != status.RepositoryLock.Token {
+		case status.Lock.Token != status.RepositoryLock.Token:
 			line[5] = 'T'
-		} else {
+		default:
 			line[5] = 'K'
 		}
 	case updates && status.Lock != nil:

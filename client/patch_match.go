@@ -35,7 +35,8 @@ func applyHunks(src string, exists bool, hunks []patchHunk, ignore bool) (string
 			}
 			return true
 		}
-		if h.start == 0 {
+		switch {
+		case h.start == 0:
 			if h.penalty == 0 && len(h.old) == 0 {
 				if !exists || src == "" {
 					m.line, m.state = 1, 'U'
@@ -43,11 +44,12 @@ func applyHunks(src string, exists bool, hunks []patchHunk, ignore bool) (string
 					m.state = 'G'
 				}
 			}
-		} else if !exists {
+		case !exists:
 			if h.next == 0 {
 				m.state = 'G'
 			}
-		} else {
+		default:
+		fuzz:
 			for f := h.penalty; f <= 2; f++ {
 				fits := func(line int) bool {
 					if !equal(line, h.old, f-h.penalty) {
@@ -65,12 +67,13 @@ func applyHunks(src string, exists bool, hunks []patchHunk, ignore bool) (string
 					m.state = 'G'
 					break
 				}
-				if fits(center) {
+				switch {
+				case fits(center):
 					m.line = center
-				} else if f == 0 && len(h.new) > 0 && equal(h.next, h.new, 0) {
+				case f == 0 && len(h.new) > 0 && equal(h.next, h.new, 0):
 					m.state = 'G'
-					break
-				} else {
+					break fuzz
+				default:
 					for i := 1; i <= len(lines)+1; i++ {
 						curDist := max(i-center, center-i)
 						bestDist := max(m.line-center, center-m.line)

@@ -134,11 +134,12 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 			return nil
 		}
 		if !*xmlOut && !*quiet && (!get || *verbose) {
-			if *revprop {
+			switch {
+			case *revprop:
 				fmt.Fprintf(cmd.stdout, "Unversioned properties on revision %d:\n", rev.Number)
-			} else if inheritedBy != "" {
+			case inheritedBy != "":
 				fmt.Fprintf(cmd.stdout, "Inherited properties on '%s',\nfrom '%s':\n", inheritedBy, target)
-			} else {
+			default:
 				fmt.Fprintf(cmd.stdout, "Properties on '%s':\n", target)
 			}
 		}
@@ -474,12 +475,13 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 			fmt.Fprintf(cmd.stdout, "No changes to property '%s' on %s\n", name, where)
 			continue
 		}
-		if *revprop {
+		switch {
+		case *revprop:
 			err = cmd.client.ChangeRevisionProperty(ctx, target, rev, name, value, &old, *force)
 			if err == nil {
 				fmt.Fprintf(cmd.stdout, "Set new value for property '%s' on %s\n", name, where)
 			}
-		} else if info != nil {
+		case info != nil:
 			if !*force {
 				value, err = props.Canonicalize(name, value, info.Kind)
 				if err != nil {
@@ -495,7 +497,7 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 				return fmt.Errorf("commit property: %w", commitErr)
 			}
 			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", commit.Revision)
-		} else {
+		default:
 			err = cmd.client.SetProperty(ctx, target, name, value, *force)
 		}
 		if err != nil {

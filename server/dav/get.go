@@ -338,11 +338,12 @@ func (q *request) get() error {
 				fmt.Fprintf(b, "  <li><a href=\"%s\">%s</a></li>\n", escape(link), escape(label))
 			}
 		}
-		if xmlListing {
+		switch {
+		case xmlListing:
 			b.WriteString("  </index>\n</svn>\n")
-		} else if q.hideSignature {
+		case q.hideSignature:
 			b.WriteString(" </ul>\n</body></html>")
-		} else {
+		default:
 			b.WriteString(" </ul>\n <hr noshade><em>Powered by <a href=\"https://subversion.apache.org/\">Apache Subversion</a> version 1.15.0 (r1937767).</em>\n</body></html>")
 		}
 		h.Set("Vary", "Accept-Encoding")

@@ -75,11 +75,12 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionExternalBegin:
 		fmt.Fprintf(cmd.stdout, "\nFetching external item into '%s':\n", event.Path)
 	case notify.ActionExternalEnd:
-		if event.Copied {
+		switch {
+		case event.Copied:
 			fmt.Fprintf(cmd.stdout, "Checked out external at revision %d.\n\n", event.Revision)
-		} else if cmd.updateChanged {
+		case cmd.updateChanged:
 			fmt.Fprintf(cmd.stdout, "Updated external to revision %d.\n\n", event.Revision)
-		} else {
+		default:
 			fmt.Fprintf(cmd.stdout, "External at revision %d.\n\n", event.Revision)
 		}
 		cmd.updateChanged = false
@@ -122,11 +123,12 @@ func (cmd *command) notify(event notify.Notify) {
 			}
 		}
 	case notify.ActionCommitDeleted:
-		if event.Copied && event.Revision > 0 {
+		switch {
+		case event.Copied && event.Revision > 0:
 			fmt.Fprintf(cmd.stdout, "Deleting copy of      %s\n", event.Path)
-		} else if event.Revision == 0 {
+		case event.Revision == 0:
 			fmt.Fprintf(cmd.stdout, "D         %s\n", event.Path)
-		} else if !event.Revision.IsValid() {
+		case !event.Revision.IsValid():
 			fmt.Fprintf(cmd.stdout, "Deleting       %s\n", event.Path)
 		}
 	case notify.ActionCommitModified:

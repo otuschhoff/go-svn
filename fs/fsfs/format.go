@@ -50,16 +50,17 @@ func parseFormat(data []byte) (Format, error) {
 			if number < 3 {
 				return Format{}, formatError("FSFS format %d does not support layout options", number)
 			}
-			if len(fields) == 2 && fields[1] == string(LayoutLinear) {
+			switch {
+			case len(fields) == 2 && fields[1] == string(LayoutLinear):
 				format.Layout = LayoutLinear
 				format.ShardSize = 0
-			} else if len(fields) == 3 && fields[1] == string(LayoutSharded) {
+			case len(fields) == 3 && fields[1] == string(LayoutSharded):
 				shardSize, parseErr := strconv.ParseInt(fields[2], 10, 64)
 				if parseErr != nil || shardSize <= 0 {
 					return Format{}, formatError("invalid sharded layout %q", scanner.Text())
 				}
 				format.Layout, format.ShardSize = LayoutSharded, shardSize
-			} else {
+			default:
 				return Format{}, formatError("invalid layout %q", scanner.Text())
 			}
 		case "addressing":

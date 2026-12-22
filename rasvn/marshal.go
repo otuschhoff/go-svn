@@ -560,11 +560,14 @@ func setMissingTupleValue(code byte, pattern string, patternIndex *int, values [
 		for *patternIndex < len(pattern) && depth > 0 {
 			nestedCode := pattern[*patternIndex]
 			*patternIndex++
-			if nestedCode == '(' {
+			switch nestedCode {
+			case '(':
 				depth++
-			} else if nestedCode == ')' {
+			case ')':
 				depth--
-			} else if nestedCode != '?' {
+			case '?':
+				continue
+			default:
 				if err := setMissingTupleValue(nestedCode, pattern, patternIndex, values, valueIndex); err != nil {
 					return err
 				}

@@ -203,7 +203,8 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 			old, t, layer = moved, next, relpathDepth(next)
 		}
 		add := errors.Is(err, svn.ErrWCPathNotFound)
-		if add {
+		switch {
+		case add:
 			if t == dst {
 				return svn.ErrClientConflictOptionNotApplicable
 			}
@@ -218,9 +219,9 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
-		} else if err != nil {
+		case err != nil:
 			return err
-		} else if old.Conflict == nil && old.OperationDepth > layer && old.Schedule == ScheduleAdd {
+		case old.Conflict == nil && old.OperationDepth > layer && old.Schedule == ScheduleAdd:
 			if err := db.copyMovedBase(ctx, s, t, depth, true); err != nil {
 				return err
 			}
@@ -228,12 +229,12 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 				return err
 			}
 			continue
-		} else if old.Conflict == nil && old.OperationDepth == layer && old.Kind != base.Kind && !propsEqual(old.BaseProperties, old.WorkingProperties) {
+		case old.Conflict == nil && old.OperationDepth == layer && old.Kind != base.Kind && !propsEqual(old.BaseProperties, old.WorkingProperties):
 			if err := treeConflict(t, "edited", "replaced", old.Kind, base.Kind); err != nil {
 				return err
 			}
 			continue
-		} else if old.OperationDepth != layer || old.Conflict != nil || old.Kind != base.Kind || old.CopyFromPath != base.RepositoryPath || t == dst && old.MovedFrom != victim.Path {
+		case old.OperationDepth != layer || old.Conflict != nil || old.Kind != base.Kind || old.CopyFromPath != base.RepositoryPath || t == dst && old.MovedFrom != victim.Path:
 			return svn.ErrClientConflictOptionNotApplicable
 		}
 		text := base.Kind == svn.NodeFile && (add || base.Checksum == nil || old.Checksum == nil || !old.Checksum.Equal(*base.Checksum))

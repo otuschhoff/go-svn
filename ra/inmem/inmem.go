@@ -498,11 +498,12 @@ func (session *Session) Unlock(_ context.Context, pathTokens map[string]string, 
 		session.repository.mu.Lock()
 		lock := session.repository.locks[fullPath]
 		var itemErr error
-		if lock == nil {
+		switch {
+		case lock == nil:
 			itemErr = fmt.Errorf("%w: %s", svn.ErrFSNoSuchLock, name)
-		} else if !breakLock && pathTokens[name] != lock.Token {
+		case !breakLock && pathTokens[name] != lock.Token:
 			itemErr = fmt.Errorf("%w: %s", svn.ErrFSBadLockToken, name)
-		} else {
+		default:
 			delete(session.repository.locks, fullPath)
 		}
 		session.repository.mu.Unlock()
