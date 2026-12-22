@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/inmem"
 	_ "github.com/otuschhoff/go-svn/ra/ralocal"
@@ -27,13 +29,13 @@ func TestCrawlSubtreeBeforeSibling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer testutil.Close(t, s)
 	root := filepath.Join(t.TempDir(), "wc")
 	db, err := Checkout(ctx, s, root, 1, UpdateOptions{Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer testutil.Close(t, db)
 	if _, err := db.sql.Exec("UPDATE NODES SET revision=2 WHERE local_relpath IN ('A','A-b')"); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +51,7 @@ func TestCrawlSubtreeBeforeSibling(t *testing.T) {
 func TestUpdatePathErrors(t *testing.T) {
 	t.Parallel()
 	db := createTestWorkingCopy(t)
-	defer func() { _ = db.Close() }()
+	defer testutil.Close(t, db)
 	opts := UpdateOptions{AddsAsModification: true}
 	editor := updateEditor{database: db, options: opts}
 	info := &Info{Path: filepath.Join(db.RootPath(), "missing"), Kind: svn.NodeFile}
@@ -79,13 +81,13 @@ func TestEmptyUpdateBumpsBase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	root := filepath.Join(t.TempDir(), "wc")
 	db, err := Checkout(ctx, session, root, 1, UpdateOptions{Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer testutil.Close(t, db)
 	if _, err := db.sql.Exec(`UPDATE NODES SET repos_path='branch/child' WHERE local_relpath='dir/child';
         UPDATE NODES SET presence='not-present' WHERE local_relpath='gone';
         UPDATE NODES SET presence='server-excluded' WHERE local_relpath='hidden';
@@ -125,7 +127,7 @@ func TestEmptyUpdateBumpsBase(t *testing.T) {
 
 func TestInMemorySparseCheckoutAndUpdate(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	repository := inmem.NewRepository("memory://wc-update", "wc-update-uuid")
 	repository.AddRevision(inmem.Revision{
 		Root: inmem.Directory(map[string]*inmem.Node{
@@ -139,15 +141,15 @@ func TestInMemorySparseCheckoutAndUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	working := filepath.Join(t.TempDir(), "working")
 	database, err := Checkout(ctx, session, working, 1, UpdateOptions{Depth: svn.DepthFiles})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
-	if contents, err := os.ReadFile(filepath.Join(working, "root-file")); err != nil || string(contents) != "one\n" {
-		t.Fatalf("root file = %q, error = %v", contents, err)
+	defer testutil.Close(t, database)
+	if contents := testutil.ReadFile(t, filepath.Join(working, "root-file")); string(contents) != "one\n" {
+		t.Fatalf("root file = %q", contents)
 	}
 	if _, err := os.Stat(filepath.Join(working, "dir")); !os.IsNotExist(err) {
 		t.Fatalf("depth-files directory exists, error = %v", err)
@@ -171,9 +173,9 @@ func TestInMemorySparseCheckoutAndUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{"root-file": "two\n", "added": "added\n"} {
-		contents, err := os.ReadFile(filepath.Join(working, name))
-		if err != nil || string(contents) != want {
-			t.Fatalf("%s = %q, error = %v", name, contents, err)
+		contents := testutil.ReadFile(t, filepath.Join(working, name))
+		if string(contents) != want {
+			t.Fatalf("%s = %q", name, contents)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(working, "dir")); !os.IsNotExist(err) {
@@ -193,14 +195,14 @@ func (failingReporterSession) DoSwitch(context.Context, svn.Revnum, string, svn.
 
 func TestReporterSetupFailureRollsBackTransaction(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	repository := inmem.NewRepository("memory://reporter-failure", "uuid")
 	repository.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{"trunk": inmem.Directory(nil)})})
 	session, err := repository.Open("memory://reporter-failure/trunk")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	for _, operation := range []struct {
 		name string
 		run  func(*Database, ra.Session, string) error
@@ -220,7 +222,7 @@ func TestReporterSetupFailureRollsBackTransaction(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer database.Close()
+			defer testutil.Close(t, database)
 			if err := operation.run(database, failingReporterSession{session}, working); err == nil {
 				t.Fatal("reporter setup failure was ignored")
 			}
@@ -242,12 +244,12 @@ func TestUpdateEntryMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer testutil.Close(t, db)
 	editor, err := NewUpdateEditor(ctx, db, working, UpdateOptions{Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := editor.SetTargetRevision(ctx, 4); err != nil {
+	if err = editor.SetTargetRevision(ctx, 4); err != nil {
 		t.Fatal(err)
 	}
 	root, err := editor.OpenRoot(ctx, 1)
@@ -294,15 +296,19 @@ func TestUpdateEntryMetadata(t *testing.T) {
 func TestServerExcludedSubtree(t *testing.T) {
 	t.Parallel()
 	db := createTestWorkingCopy(t)
-	defer db.Close()
+	defer testutil.Close(t, db)
 	ctx := t.Context()
 	root := db.RootPath()
 	ed, err := NewUpdateEditor(ctx, db, root, UpdateOptions{Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ed.AbortEdit(ctx)
-	if err := ed.SetTargetRevision(ctx, 1); err != nil {
+	defer func() {
+		if abortErr := ed.AbortEdit(ctx); abortErr != nil {
+			t.Errorf("abort edit: %v", abortErr)
+		}
+	}()
+	if err = ed.SetTargetRevision(ctx, 1); err != nil {
 		t.Fatal(err)
 	}
 	parent, err := ed.OpenRoot(ctx, 0)
@@ -338,13 +344,13 @@ func TestServerExcludedSubtree(t *testing.T) {
 
 func TestUpdateEditorRejectsPathTraversal(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	working := filepath.Join(t.TempDir(), "working")
 	database, err := Create(ctx, working, CreateOptions{RepositoryRoot: "memory://repository", RepositoryUUID: "uuid", RepositoryPath: "trunk", Revision: 1, Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer testutil.Close(t, database)
 	editor, err := NewUpdateEditor(ctx, database, working, UpdateOptions{Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
@@ -372,13 +378,13 @@ func TestUpdateEditorRejectsPathTraversal(t *testing.T) {
 
 func TestUpdateEditorRejectsBadResultChecksum(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	working := filepath.Join(t.TempDir(), "working")
 	database, err := Create(ctx, working, CreateOptions{RepositoryRoot: "memory://repository", RepositoryUUID: "uuid", RepositoryPath: "trunk", Revision: 0, Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer testutil.Close(t, database)
 	editor, err := NewUpdateEditor(ctx, database, working, UpdateOptions{Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
@@ -406,7 +412,9 @@ func TestUpdateEditorRejectsBadResultChecksum(t *testing.T) {
 	if err := file.Close(ctx, &wrong); !errors.Is(err, svn.ErrChecksumMismatch) {
 		t.Fatalf("close error = %v", err)
 	}
-	_ = editor.AbortEdit(ctx)
+	if err := editor.AbortEdit(ctx); err != nil {
+		t.Errorf("abort edit: %v", err)
+	}
 }
 
 func TestInMemoryCheckoutAndSetDepthMatrices(t *testing.T) {
@@ -433,7 +441,7 @@ func TestInMemoryCheckoutAndSetDepthMatrices(t *testing.T) {
 
 func runCheckoutDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	tests := []struct {
 		name               string
 		depth              svn.Depth
@@ -447,19 +455,19 @@ func runCheckoutDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			session := open(t)
-			defer session.Close()
+			defer testutil.Close(t, session)
 			working := filepath.Join(t.TempDir(), "working")
 			database, err := Checkout(ctx, session, working, 1, UpdateOptions{Depth: test.depth})
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer database.Close()
+			defer testutil.Close(t, database)
 			for name, want := range map[string]bool{
 				"root-file": test.rootFile,
 				"dir":       test.dir,
 				"dir/child": test.kid,
 			} {
-				_, err := os.Lstat(filepath.Join(working, filepath.FromSlash(name)))
+				_, err = os.Lstat(filepath.Join(working, filepath.FromSlash(name)))
 				if exists := err == nil; exists != want || err != nil && !os.IsNotExist(err) {
 					t.Fatalf("%s exists = %t, error = %v, want %t", name, exists, err, want)
 				}
@@ -474,7 +482,7 @@ func runCheckoutDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 
 func runSetDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	depths := []struct {
 		name               string
 		depth              svn.Depth
@@ -489,14 +497,14 @@ func runSetDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 		for _, to := range depths {
 			t.Run(from.name+"-to-"+to.name, func(t *testing.T) {
 				session := open(t)
-				defer session.Close()
+				defer testutil.Close(t, session)
 				working := filepath.Join(t.TempDir(), "working")
 				database, err := Checkout(ctx, session, working, 1, UpdateOptions{Depth: from.depth})
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer database.Close()
-				if _, err := database.Update(ctx, session, working, 1, UpdateOptions{Depth: to.depth, SetDepth: &to.depth}); err != nil {
+				defer testutil.Close(t, database)
+				if _, err = database.Update(ctx, session, working, 1, UpdateOptions{Depth: to.depth, SetDepth: &to.depth}); err != nil {
 					t.Fatal(err)
 				}
 				for name, want := range map[string]bool{
@@ -504,7 +512,7 @@ func runSetDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 					"dir":       to.dir,
 					"dir/child": to.kid,
 				} {
-					_, err := os.Lstat(filepath.Join(working, filepath.FromSlash(name)))
+					_, err = os.Lstat(filepath.Join(working, filepath.FromSlash(name)))
 					if exists := err == nil; exists != want || err != nil && !os.IsNotExist(err) {
 						t.Fatalf("%s exists = %t, error = %v, want %t", name, exists, err, want)
 					}
@@ -602,7 +610,7 @@ func TestLocalDepthMatrices(t *testing.T) {
 		t.Fatalf("svn commit: %v\n%s", err, output)
 	}
 	open := func(t *testing.T) ra.Session {
-		session, _, err := ra.Open(context.Background(), repositoryURL+"/trunk", nil)
+		session, _, err := ra.Open(t.Context(), repositoryURL+"/trunk", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -615,7 +623,7 @@ func TestLocalDepthMatrices(t *testing.T) {
 
 func runUpdateDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	tests := []struct {
 		name                       string
 		depth                      svn.Depth
@@ -629,13 +637,13 @@ func runUpdateDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			session := open(t)
-			defer session.Close()
+			defer testutil.Close(t, session)
 			working := filepath.Join(t.TempDir(), "working")
 			database, err := Checkout(ctx, session, working, 1, UpdateOptions{Depth: svn.DepthInfinity})
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer database.Close()
+			defer testutil.Close(t, database)
 			if _, err := database.Update(ctx, session, working, 2, UpdateOptions{Depth: test.depth}); err != nil {
 				t.Fatal(err)
 			}
@@ -655,13 +663,15 @@ func runUpdateDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 				if file.updated {
 					want = file.after
 				}
-				contents, err := os.ReadFile(filepath.Join(working, filepath.FromSlash(file.name)))
 				if want == "" {
-					if !os.IsNotExist(err) {
+					if contents, err := fs.ReadFile(os.DirFS(working), file.name); !os.IsNotExist(err) {
 						t.Fatalf("%s exists with %q, error = %v", file.name, contents, err)
 					}
-				} else if err != nil || string(contents) != want {
-					t.Fatalf("%s = %q, error = %v, want %q", file.name, contents, err, want)
+					continue
+				}
+				contents := testutil.ReadFile(t, filepath.Join(working, filepath.FromSlash(file.name)))
+				if string(contents) != want {
+					t.Fatalf("%s = %q, want %q", file.name, contents, want)
 				}
 			}
 		})
@@ -670,7 +680,7 @@ func runUpdateDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 
 func TestInMemorySwitch(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	repository := inmem.NewRepository("memory://wc-switch", "wc-switch-uuid")
 	repository.AddRevision(inmem.Revision{
 		Root: inmem.Directory(map[string]*inmem.Node{
@@ -688,30 +698,30 @@ func TestInMemorySwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	working := filepath.Join(t.TempDir(), "working")
 	database, err := Checkout(ctx, session, working, 1, UpdateOptions{Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer testutil.Close(t, database)
 	target := filepath.Join(working, "switched")
-	if _, err := database.Switch(ctx, session, target, "memory://wc-switch/branches/other", 1, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+	if _, err = database.Switch(ctx, session, target, "memory://wc-switch/branches/other", 1, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	if contents, err := os.ReadFile(filepath.Join(target, "file")); err != nil || string(contents) != "branch\n" {
-		t.Fatalf("switched content = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, filepath.Join(target, "file")); string(contents) != "branch\n" {
+		t.Fatalf("switched content = %q", contents)
 	}
 	info, err := database.Info(ctx, target)
 	if err != nil || info.RepositoryPath != "branches/other" {
 		t.Fatalf("switched info = %#v, error = %v", info, err)
 	}
 	fileTarget := filepath.Join(working, "target-file")
-	if _, err := database.Switch(ctx, session, fileTarget, "memory://wc-switch/branches/source-file", 1, UpdateOptions{Depth: svn.DepthEmpty}); err != nil {
+	if _, err = database.Switch(ctx, session, fileTarget, "memory://wc-switch/branches/source-file", 1, UpdateOptions{Depth: svn.DepthEmpty}); err != nil {
 		t.Fatal(err)
 	}
-	if contents, err := os.ReadFile(fileTarget); err != nil || string(contents) != "branch file\n" {
-		t.Fatalf("switched file content = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, fileTarget); string(contents) != "branch file\n" {
+		t.Fatalf("switched file content = %q", contents)
 	}
 	info, err = database.Info(ctx, fileTarget)
 	if err != nil || info.RepositoryPath != "branches/source-file" {
@@ -739,9 +749,9 @@ func TestInMemorySwitch(t *testing.T) {
 		"switched/file": "branch two\n",
 		"target-file":   "branch file two\n",
 	} {
-		contents, err := os.ReadFile(filepath.Join(working, filepath.FromSlash(name)))
-		if err != nil || string(contents) != want {
-			t.Fatalf("updated switched %s = %q, error = %v", name, contents, err)
+		contents := testutil.ReadFile(t, filepath.Join(working, filepath.FromSlash(name)))
+		if string(contents) != want {
+			t.Fatalf("updated switched %s = %q", name, contents)
 		}
 	}
 }
@@ -835,7 +845,7 @@ func TestLocalSwitchDepthMatrix(t *testing.T) {
 		t.Fatalf("svn commit: %v\n%s", err, output)
 	}
 	open := func(t *testing.T) ra.Session {
-		session, _, err := ra.Open(context.Background(), repositoryURL+"/trunk", nil)
+		session, _, err := ra.Open(t.Context(), repositoryURL+"/trunk", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -848,7 +858,7 @@ func TestLocalSwitchDepthMatrix(t *testing.T) {
 
 func runSwitchDepthMatrix(t *testing.T, rootURL string, revision svn.Revnum, open func(*testing.T) ra.Session) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	tests := []struct {
 		name                       string
 		depth                      svn.Depth
@@ -862,15 +872,15 @@ func runSwitchDepthMatrix(t *testing.T, rootURL string, revision svn.Revnum, ope
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			session := open(t)
-			defer session.Close()
+			defer testutil.Close(t, session)
 			working := filepath.Join(t.TempDir(), "working")
 			database, err := Checkout(ctx, session, working, revision, UpdateOptions{Depth: svn.DepthInfinity})
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer database.Close()
+			defer testutil.Close(t, database)
 			target := filepath.Join(working, "target")
-			if _, err := database.Switch(ctx, session, target, rootURL+"/branches/other", revision, UpdateOptions{Depth: test.depth}); err != nil {
+			if _, err = database.Switch(ctx, session, target, rootURL+"/branches/other", revision, UpdateOptions{Depth: test.depth}); err != nil {
 				t.Fatal(err)
 			}
 			rootPrefix := "trunk"
@@ -885,9 +895,9 @@ func runSwitchDepthMatrix(t *testing.T, rootURL string, revision svn.Revnum, ope
 				"root-file": rootPrefix + " root\n",
 				"dir/child": childPrefix + " child\n",
 			} {
-				contents, err := os.ReadFile(filepath.Join(target, filepath.FromSlash(name)))
-				if err != nil || string(contents) != want {
-					t.Fatalf("%s = %q, error = %v, want %q", name, contents, err, want)
+				contents := testutil.ReadFile(t, filepath.Join(target, filepath.FromSlash(name)))
+				if string(contents) != want {
+					t.Fatalf("%s = %q, want %q", name, contents, want)
 				}
 			}
 			info, err := database.Info(ctx, target)
@@ -900,7 +910,7 @@ func runSwitchDepthMatrix(t *testing.T, rootURL string, revision svn.Revnum, ope
 
 func runSwitchSetDepthMatrix(t *testing.T, rootURL string, revision svn.Revnum, open func(*testing.T) ra.Session) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	depths := []struct {
 		name               string
 		depth              svn.Depth
@@ -915,18 +925,18 @@ func runSwitchSetDepthMatrix(t *testing.T, rootURL string, revision svn.Revnum, 
 		for _, to := range depths {
 			t.Run(from.name+"-to-"+to.name, func(t *testing.T) {
 				session := open(t)
-				defer session.Close()
+				defer testutil.Close(t, session)
 				working := filepath.Join(t.TempDir(), "working")
 				database, err := Checkout(ctx, session, working, revision, UpdateOptions{Depth: svn.DepthInfinity})
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer database.Close()
+				defer testutil.Close(t, database)
 				target := filepath.Join(working, "target")
-				if _, err := database.Update(ctx, session, target, revision, UpdateOptions{Depth: from.depth, SetDepth: &from.depth}); err != nil {
+				if _, err = database.Update(ctx, session, target, revision, UpdateOptions{Depth: from.depth, SetDepth: &from.depth}); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := database.Switch(ctx, session, target, rootURL+"/branches/other", revision, UpdateOptions{Depth: to.depth, SetDepth: &to.depth}); err != nil {
+				if _, err = database.Switch(ctx, session, target, rootURL+"/branches/other", revision, UpdateOptions{Depth: to.depth, SetDepth: &to.depth}); err != nil {
 					t.Fatal(err)
 				}
 				for name, want := range map[string]struct {
@@ -938,20 +948,20 @@ func runSwitchSetDepthMatrix(t *testing.T, rootURL string, revision svn.Revnum, 
 					"dir/child": {exists: to.kid, text: "branch child\n"},
 				} {
 					filename := filepath.Join(target, filepath.FromSlash(name))
-					info, err := os.Lstat(filename)
+					info, statErr := os.Lstat(filename)
 					if !want.exists {
-						if !os.IsNotExist(err) {
-							t.Fatalf("%s exists as %#v, error = %v", name, info, err)
+						if !os.IsNotExist(statErr) {
+							t.Fatalf("%s exists as %#v, error = %v", name, info, statErr)
 						}
 						continue
 					}
-					if err != nil {
-						t.Fatalf("%s missing: %v", name, err)
+					if statErr != nil {
+						t.Fatalf("%s missing: %v", name, statErr)
 					}
 					if want.text != "" {
-						contents, err := os.ReadFile(filename)
-						if err != nil || string(contents) != want.text {
-							t.Fatalf("%s = %q, error = %v, want %q", name, contents, err, want.text)
+						contents := testutil.ReadFile(t, filename)
+						if string(contents) != want.text {
+							t.Fatalf("%s = %q, want %q", name, contents, want.text)
 						}
 					}
 				}
@@ -966,7 +976,7 @@ func runSwitchSetDepthMatrix(t *testing.T, rootURL string, revision svn.Revnum, 
 
 func runSwitchedUpdateDepthMatrix(t *testing.T, rootURL string, oldRevision, newRevision svn.Revnum, open func(*testing.T) ra.Session) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	depths := []struct {
 		name               string
 		depth              svn.Depth
@@ -981,18 +991,18 @@ func runSwitchedUpdateDepthMatrix(t *testing.T, rootURL string, oldRevision, new
 		for _, to := range depths {
 			t.Run(from.name+"-to-"+to.name, func(t *testing.T) {
 				session := open(t)
-				defer session.Close()
+				defer testutil.Close(t, session)
 				working := filepath.Join(t.TempDir(), "working")
 				database, err := Checkout(ctx, session, working, oldRevision, UpdateOptions{Depth: svn.DepthInfinity})
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer database.Close()
+				defer testutil.Close(t, database)
 				target := filepath.Join(working, "target")
-				if _, err := database.Switch(ctx, session, target, rootURL+"/branches/other", oldRevision, UpdateOptions{Depth: from.depth, SetDepth: &from.depth}); err != nil {
+				if _, err = database.Switch(ctx, session, target, rootURL+"/branches/other", oldRevision, UpdateOptions{Depth: from.depth, SetDepth: &from.depth}); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := database.Update(ctx, session, target, newRevision, UpdateOptions{Depth: to.depth, SetDepth: &to.depth}); err != nil {
+				if _, err = database.Update(ctx, session, target, newRevision, UpdateOptions{Depth: to.depth, SetDepth: &to.depth}); err != nil {
 					t.Fatal(err)
 				}
 				for name, want := range map[string]struct {
@@ -1004,20 +1014,20 @@ func runSwitchedUpdateDepthMatrix(t *testing.T, rootURL string, oldRevision, new
 					"dir/child": {exists: to.kid, text: "branch two child\n"},
 				} {
 					filename := filepath.Join(target, filepath.FromSlash(name))
-					info, err := os.Lstat(filename)
+					info, statErr := os.Lstat(filename)
 					if !want.exists {
-						if !os.IsNotExist(err) {
-							t.Fatalf("%s exists as %#v, error = %v", name, info, err)
+						if !os.IsNotExist(statErr) {
+							t.Fatalf("%s exists as %#v, error = %v", name, info, statErr)
 						}
 						continue
 					}
-					if err != nil {
-						t.Fatalf("%s missing: %v", name, err)
+					if statErr != nil {
+						t.Fatalf("%s missing: %v", name, statErr)
 					}
 					if want.text != "" {
-						contents, err := os.ReadFile(filename)
-						if err != nil || string(contents) != want.text {
-							t.Fatalf("%s = %q, error = %v, want %q", name, contents, err, want.text)
+						contents := testutil.ReadFile(t, filename)
+						if string(contents) != want.text {
+							t.Fatalf("%s = %q, want %q", name, contents, want.text)
 						}
 					}
 				}
@@ -1670,7 +1680,7 @@ func TestUpdateEditorUsesLocalCopySource(t *testing.T) {
 	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
-	ctx := context.Background()
+	ctx := t.Context()
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
 	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
@@ -1699,28 +1709,28 @@ func TestUpdateEditorUsesLocalCopySource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	working := filepath.Join(root, "working")
 	database, err := Checkout(ctx, session, working, 1, UpdateOptions{Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer testutil.Close(t, database)
 	editor, err := NewUpdateEditor(ctx, database, working, UpdateOptions{Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := editor.SetTargetRevision(ctx, 1); err != nil {
+	if err = editor.SetTargetRevision(ctx, 1); err != nil {
 		t.Fatal(err)
 	}
 	rootEditor, err := editor.OpenRoot(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rootEditor.DeleteEntry(ctx, "source", 1); err != nil {
+	if err = rootEditor.DeleteEntry(ctx, "source", 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := rootEditor.DeleteEntry(ctx, "source-directory", 1); err != nil {
+	if err = rootEditor.DeleteEntry(ctx, "source-directory", 1); err != nil {
 		t.Fatal(err)
 	}
 	file, err := rootEditor.AddFile(ctx, "copy", &delta.CopySource{Path: "/trunk/source", Rev: 1})
@@ -1728,7 +1738,7 @@ func TestUpdateEditorUsesLocalCopySource(t *testing.T) {
 		t.Fatal(err)
 	}
 	checksum := svn.Sum(svn.ChecksumMD5, contents)
-	if err := file.Close(ctx, &checksum); err != nil {
+	if err = file.Close(ctx, &checksum); err != nil {
 		t.Fatal(err)
 	}
 	directory, err := rootEditor.AddDirectory(ctx, "copied-directory", &delta.CopySource{Path: "/trunk/source-directory", Rev: 1})
@@ -1750,13 +1760,13 @@ func TestUpdateEditorUsesLocalCopySource(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(working, "source-directory")); !os.IsNotExist(err) {
 		t.Fatalf("deleted directory copy source remains: %v", err)
 	}
-	actual, err := os.ReadFile(filepath.Join(working, "copy"))
-	if err != nil || !bytes.Equal(actual, contents) {
-		t.Fatalf("copied contents = %q, error = %v", actual, err)
+	actual := testutil.ReadFile(t, filepath.Join(working, "copy"))
+	if !bytes.Equal(actual, contents) {
+		t.Fatalf("copied contents = %q", actual)
 	}
-	actual, err = os.ReadFile(filepath.Join(working, "copied-directory", "child"))
-	if err != nil || !bytes.Equal(actual, childContents) {
-		t.Fatalf("copied child contents = %q, error = %v", actual, err)
+	actual = testutil.ReadFile(t, filepath.Join(working, "copied-directory", "child"))
+	if !bytes.Equal(actual, childContents) {
+		t.Fatalf("copied child contents = %q", actual)
 	}
 }
 
@@ -1764,7 +1774,7 @@ func TestCheckoutRecordsExternalDefinitions(t *testing.T) {
 	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
-	ctx := context.Background()
+	ctx := t.Context()
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
 	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
@@ -1796,14 +1806,14 @@ func TestCheckoutRecordsExternalDefinitions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	working := filepath.Join(root, "working")
 	database, err := Checkout(ctx, session, working, 2, UpdateOptions{Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
 	externals, err := database.Externals(ctx)
-	database.Close()
+	testutil.Close(t, database)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1817,7 +1827,7 @@ func TestCheckoutRecordsExternalDefinitions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ignoredDatabase.Close()
+	defer testutil.Close(t, ignoredDatabase)
 	externals, err = ignoredDatabase.Externals(ctx)
 	if err != nil || len(externals) != 0 {
 		t.Fatalf("ignored externals = %#v, error = %v", externals, err)
@@ -1848,13 +1858,13 @@ func TestUpdatePropagatesReparentRestoreError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = baseSession.Close() }()
+	defer testutil.Close(t, baseSession)
 	root := filepath.Join(t.TempDir(), "wc")
 	db, err := Checkout(ctx, baseSession, root, 1, UpdateOptions{Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = db.Close() }()
+	defer testutil.Close(t, db)
 
 	// Updating dir/f anchors at dir (memory://restore/dir), so Update reparents
 	// away from memory://restore and must restore memory://restore on exit.
