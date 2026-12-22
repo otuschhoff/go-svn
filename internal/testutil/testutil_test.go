@@ -8,6 +8,15 @@ import (
 	"testing"
 )
 
+func TestSVNCommandRejectsUnknownTool(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("accepted a non-SVN tool")
+		}
+	}()
+	SVNCommand(t.Context(), "not-svn")
+}
+
 func TestGoldenUpdateFlow(t *testing.T) {
 	original := *updateGoldens
 	t.Cleanup(func() { *updateGoldens = original })

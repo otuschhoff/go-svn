@@ -5,14 +5,17 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/otuschhoff/go-svn/internal/testutil"
 )
 
 func TestReplaceReadOnlyFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "file")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "file")
 	if err := os.WriteFile(path, []byte("old"), 0o444); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.Open(path)
+	f, err := os.OpenInRoot(dir, "file")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,8 +29,8 @@ func TestReplaceReadOnlyFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(path); err != nil || string(got) != "new" {
-		t.Fatalf("replacement: %q, %v", got, err)
+	if got := testutil.ReadFile(t, path); string(got) != "new" {
+		t.Fatalf("replacement: %q", got)
 	}
 	if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0o200 != 0 {
 		t.Fatalf("read-only mode lost: %v, %v", info, err)

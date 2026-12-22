@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -31,19 +32,19 @@ func TestExternalPack(t *testing.T) {
 		t.Fatal(e)
 	}
 	for i := svn.Revnum(0); i < 3; i++ {
-		txn, e := f.BeginTxn(ctx, i)
-		if e != nil {
-			t.Fatal(e)
+		txn, txnErr := f.BeginTxn(ctx, i)
+		if txnErr != nil {
+			t.Fatal(txnErr)
 		}
-		r, e := txn.Root(ctx)
-		if e != nil {
-			t.Fatal(e)
+		r, txnErr := txn.Root(ctx)
+		if txnErr != nil {
+			t.Fatal(txnErr)
 		}
-		if e = r.MakeFile(ctx, "/x"+string(rune('a'+i))); e != nil {
-			t.Fatal(e)
+		if txnErr = r.MakeFile(ctx, "/x"+string(rune('a'+i))); txnErr != nil {
+			t.Fatal(txnErr)
 		}
-		if _, e = txn.Commit(ctx, nil, false); e != nil {
-			t.Fatal(e)
+		if _, txnErr = txn.Commit(ctx, nil, false); txnErr != nil {
+			t.Fatal(txnErr)
 		}
 	}
 	before, err := f.openRevision(1)
@@ -51,28 +52,28 @@ func TestExternalPack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer before.reader.Close()
-	if out, e := exec.Command("svnadmin", "pack", f.path).CombinedOutput(); e != nil {
-		t.Fatalf("%v: %s", e, out)
+	if out, packErr := testutil.SVNCommand(t.Context(), "svnadmin", "pack", f.path).CombinedOutput(); packErr != nil {
+		t.Fatalf("%v: %s", packErr, out)
 	}
-	if _, err := before.readRange(0, 1); err != nil {
-		t.Errorf("in-flight read: %v", err)
+	if _, readRangeErr := before.readRange(0, 1); readRangeErr != nil {
+		t.Errorf("in-flight read: %v", readRangeErr)
 	}
 	if _, e = f.RevisionRoot(ctx, 1); e != nil {
 		t.Error(e)
 	}
-	if err := f.Verify(ctx, 1, 2); err != nil {
-		t.Fatal(err)
+	if verifyErr := f.Verify(ctx, 1, 2); verifyErr != nil {
+		t.Fatal(verifyErr)
 	}
 	manifest := filepath.Join(f.path, "db", "revprops", "0.pack", "manifest")
-	if _, err := f.RevisionProps(ctx, 2); err != nil {
-		t.Fatal(err)
+	if _, revisionPropsErr := f.RevisionProps(ctx, 2); revisionPropsErr != nil {
+		t.Fatal(revisionPropsErr)
 	}
 	if f.revprops.usedBytes() == 0 {
 		t.Fatal("packed revprops not cached")
 	}
 	// Apache 1.15 invalidates its local cache, not a revprop-generation file.
-	if out, err := exec.Command("svnadmin", "setrevprop", f.path, "-r2", "oracle", os.DevNull).CombinedOutput(); err != nil {
-		t.Fatalf("setrevprop: %v: %s", err, out)
+	if out, combinedOutputErr := testutil.SVNCommand(t.Context(), "svnadmin", "setrevprop", f.path, "-r2", "oracle", os.DevNull).CombinedOutput(); combinedOutputErr != nil {
+		t.Fatalf("setrevprop: %v: %s", combinedOutputErr, out)
 	}
 	props, err := f.RevisionProps(ctx, 2)
 	if err != nil {
@@ -89,10 +90,7 @@ func TestExternalPack(t *testing.T) {
 		if e = f.ChangeRevisionProp(ctx, 2, "test", value, nil, true); e != nil {
 			t.Fatal(e)
 		}
-		data, e := os.ReadFile(manifest)
-		if e != nil {
-			t.Fatal(e)
-		}
+		data := testutil.ReadFile(t, manifest)
 		want := "1.0\n1.0\n1.0\n"
 		if size > 1 {
 			want = "1.1\n2.1\n3.1\n"
@@ -100,7 +98,7 @@ func TestExternalPack(t *testing.T) {
 		if string(data) != want {
 			t.Errorf("manifest %q, want %q", data, want)
 		}
-		if out, e := exec.Command("svnlook", "propget", "--revprop", "-r2", f.path, "test").Output(); e != nil || !bytes.Equal(out, value) {
+		if out, e := testutil.SVNCommand(t.Context(), "svnlook", "propget", "--revprop", "-r2", f.path, "test").Output(); e != nil || !bytes.Equal(out, value) {
 			t.Errorf("svnlook: %v, %d bytes", e, len(out))
 		}
 	}
@@ -110,7 +108,7 @@ func TestExternalPack(t *testing.T) {
 			t.Fatalf("r%d: %v %v", i, props, err)
 		}
 	}
-	if out, e := exec.Command("svnadmin", "verify", "-q", f.path).CombinedOutput(); e != nil {
+	if out, e := testutil.SVNCommand(t.Context(), "svnadmin", "verify", "-q", f.path).CombinedOutput(); e != nil {
 		t.Fatalf("%v: %s", e, out)
 	}
 }

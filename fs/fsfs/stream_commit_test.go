@@ -12,6 +12,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -19,7 +20,7 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 	ctx := t.Context()
 	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{ShardSize: 3})
 	txnOK(t, err)
-	defer f.Close()
+	defer testutil.Close(t, f)
 	data := bytes.Repeat([]byte("abcdef"), 50000)
 	cacheCommit(t, f, data, "/a", "/shared")
 	tx, err := f.BeginTxn(ctx, 1)
@@ -35,9 +36,9 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 	dst, err := f.RevisionRoot(ctx, 2)
 	txnOK(t, err)
 	// Exercise the same stream through a pack when stock tools are available.
-	if admin, err := exec.LookPath("svnadmin"); err == nil {
-		if out, err := exec.Command(admin, "pack", f.path).CombinedOutput(); err != nil {
-			t.Fatalf("%v: %s", err, out)
+	if admin, lookPathErr := exec.LookPath("svnadmin"); lookPathErr == nil {
+		if out, combinedOutputErr := testutil.SVNCommand(t.Context(), admin, "pack", f.path).CombinedOutput(); combinedOutputErr != nil {
+			t.Fatalf("%v: %s", combinedOutputErr, out)
 		}
 		txnOK(t, f.Verify(ctx, 0, 2))
 	}
@@ -57,14 +58,14 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 	}{
 		{nil, src, nil, data, true}, {src, dst, data, want, true}, {dst, src, data, data, false}, {nil, dst, nil, want, false},
 	} {
-		stream, err := tc.to.GetFileDelta(ctx, tc.from, "/shared", "/a")
-		txnOK(t, err)
+		stream, getFileDeltaErr := tc.to.GetFileDelta(ctx, tc.from, "/shared", "/a")
+		txnOK(t, getFileDeltaErr)
 		if _, stored := stream.(*cleanupWindowReader).WindowReader.(*baseStream); stored != tc.stored {
 			t.Fatalf("stored=%v, want %v", stored, tc.stored)
 		}
 		var out bytes.Buffer
-		_, err = delta.Apply(bytes.NewReader(tc.source), &out, stream, nil)
-		txnOK(t, err)
+		_, getFileDeltaErr = delta.Apply(bytes.NewReader(tc.source), &out, stream, nil)
+		txnOK(t, getFileDeltaErr)
 		if r := stream.(*cleanupWindowReader); r.target != nil || r.source != nil {
 			t.Fatal("delta readers still open at EOF")
 		}
@@ -95,11 +96,11 @@ func TestCommitConfiguredPages(t *testing.T) {
 	txnOK(t, os.WriteFile(config, []byte("[io]\nl2p-page-size = 4\np2l-page-size = 1\n"), 0o644))
 	f, err := Open(ctx, repo)
 	txnOK(t, err)
-	defer f.Close()
+	defer testutil.Close(t, f)
 	data := make([]byte, 8192)
 	rng := rand.New(rand.NewPCG(1, 2))
 	for i := range data {
-		data[i] = byte(rng.Uint32())
+		data[i] = byte(rng.Uint32() & 0xff)
 	}
 	cacheCommit(t, f, data, "/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h")
 	txnOK(t, f.Verify(ctx, 0, 1))
@@ -141,7 +142,7 @@ func TestCommitConfiguredPages(t *testing.T) {
 		if _, err := exec.LookPath("svnadmin"); err != nil {
 			t.Skip(err)
 		}
-		if out, err := exec.Command("svnadmin", "verify", f.path).CombinedOutput(); err != nil {
+		if out, err := testutil.SVNCommand(t.Context(), "svnadmin", "verify", f.path).CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
 	})
@@ -150,7 +151,7 @@ func TestCommitConfiguredPages(t *testing.T) {
 func TestTxnDeltaCleanupAndLazyChildren(t *testing.T) {
 	ctx := t.Context()
 	f := concurrentRepo(t)
-	defer f.Close()
+	defer testutil.Close(t, f)
 	cacheCommit(t, f, []byte("abc"), "/a", "/b")
 	tx, err := f.BeginTxn(ctx, 1)
 	txnOK(t, err)
@@ -170,8 +171,8 @@ func TestTxnDeltaCleanupAndLazyChildren(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, prefix := range []string{"source-", "delta-"} {
-		names, err := filepath.Glob(tx.(*Transaction).path(prefix + "*"))
-		txnOK(t, err)
+		names, globErr := filepath.Glob(tx.(*Transaction).path(prefix + "*"))
+		txnOK(t, globErr)
 		if len(names) != 0 {
 			t.Fatal(names)
 		}
