@@ -37,9 +37,9 @@ func TestHookStartFailure(t *testing.T) {
 
 func TestRevisionPropHooks(t *testing.T) {
 	ctx := t.Context()
-	repo, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
-	if err != nil {
-		t.Fatal(err)
+	repo, createErr := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
+	if createErr != nil {
+		t.Fatal(createErr)
 	}
 	marker := filepath.Join(repo.Path(), "ran-post")
 	if runtime.GOOS == "windows" {

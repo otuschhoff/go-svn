@@ -47,7 +47,7 @@ exit "$2"
 			start := time.Now()
 			_, err := repo.RunHook(t.Context(), "post-commit", []string{pidFile, code}, nil)
 			elapsed := time.Since(start)
-			if data, readErr := os.ReadFile(pidFile); readErr == nil {
+			if data, readErr := os.ReadFile(pidFile); readErr == nil { //nolint:gosec // PID file written by the test hook in t.TempDir()
 				if pid, _ := strconv.Atoi(strings.TrimSpace(string(data))); pid > 0 {
 					proc, _ := os.FindProcess(pid)
 					_ = proc.Kill()
@@ -88,13 +88,14 @@ func TestHookCancellation(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	cancel()
+	var hookErr error
 	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("cancel succeeded")
-		}
+	case hookErr = <-done:
 	case <-time.After(2 * time.Second):
 		t.Error("descendant held pipes open")
-		<-done
+		hookErr = <-done
+	}
+	if hookErr == nil {
+		t.Fatal("cancel succeeded")
 	}
 }

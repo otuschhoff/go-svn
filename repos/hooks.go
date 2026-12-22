@@ -69,6 +69,8 @@ func postHookContext(ctx context.Context) (context.Context, context.CancelFunc) 
 	return context.WithTimeout(context.WithoutCancel(ctx), postHookTimeout)
 }
 
+// RunHook invokes the configured runner or repository script. A missing script
+// succeeds unless it is pre-revprop-change, which must explicitly allow edits.
 // Ported from subversion/libsvn_repos/hooks.c (1.15.0): run_hook_cmd, svn_repos__hooks_pre_revprop_change
 func (repository *Repository) RunHook(ctx context.Context, name string, arguments []string, stdin []byte) (string, error) {
 	switch name {
@@ -95,6 +97,10 @@ func (repository *Repository) RunHook(ctx context.Context, name string, argument
 	if err != nil {
 		return "", err
 	}
+	return runHookCommand(command, name, hookPath, stdin)
+}
+
+func runHookCommand(command *exec.Cmd, name, hookPath string, stdin []byte) (string, error) {
 	command.Stdin = bytes.NewReader(stdin)
 	command.WaitDelay = time.Second
 	var stdout, stderr hookOutput
@@ -162,14 +168,25 @@ func (repository *Repository) hookEnvironment(hookName string) ([]string, error)
 	if path == "" {
 		path = filepath.Join(repository.path, "conf", "hooks-env")
 	}
-	file, err := os.Open(path)
+	file, err := os.Open(path) //nolint:gosec // Administrator-selected WithHooksEnv path or repository conf/hooks-env.
 	if errors.Is(err, os.ErrNotExist) {
 		return environment, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open hooks environment: %w", err)
 	}
 	defer file.Close()
+	values, err := readHookEnvironment(file, hookName)
+	if err != nil {
+		return nil, err
+	}
+	for name, value := range values {
+		environment = append(environment, name+"="+value)
+	}
+	return environment, nil
+}
+
+func readHookEnvironment(file *os.File, hookName string) (map[string]string, error) {
 	sections := map[string]map[string]string{"default": {}, hookName: {}}
 	section := ""
 	scanner := bufio.NewScanner(file)
@@ -193,12 +210,8 @@ func (repository *Repository) hookEnvironment(hookName string) ([]string, error)
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	values := sections[hookName]
-	if len(values) == 0 {
-		values = sections["default"]
+	if len(sections[hookName]) == 0 {
+		return sections["default"], nil
 	}
-	for name, value := range values {
-		environment = append(environment, name+"="+value)
-	}
-	return environment, nil
+	return sections[hookName], nil
 }

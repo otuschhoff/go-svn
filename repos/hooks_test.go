@@ -1,7 +1,9 @@
 package repos
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -21,7 +24,7 @@ func TestAnonymousCommitOmitsAuthor(t *testing.T) {
 		t.Fatal(err)
 	}
 	// commitHookFile supplies an author that the anonymous view must remove.
-	if err := commitHookFile(repository.WithUser(""), nil); err != nil {
+	if err = commitHookFile(repository.WithUser(""), nil); err != nil {
 		t.Fatal(err)
 	}
 	props, err := repository.RevisionProps(t.Context(), 1)
@@ -74,10 +77,7 @@ func TestCommitHooks(t *testing.T) {
 		if err := commitHookFile(repository, func(value *ra.CommitInfo) error { info = value; return nil }); err != nil {
 			t.Fatal(err)
 		}
-		output, err := os.ReadFile(startOutput)
-		if err != nil {
-			t.Fatal(err)
-		}
+		output := testutil.ReadFile(t, startOutput)
 		if fields := strings.Split(string(output), "|"); len(fields) != 6 || fields[0] != "4" || fields[1] != repositoryPath || fields[2] != "author" || fields[4] != "" || fields[5] != "selected" {
 			t.Fatalf("start-commit output = %q", output)
 		}
@@ -114,6 +114,18 @@ func TestHookEnvironmentSectionNames(t *testing.T) {
 		if strings.Join(got, " ") != want {
 			t.Errorf("%s: got %q, want %q", header, got, want)
 		}
+	}
+}
+
+func TestHookEnvironmentScanError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hooks-env")
+	contents := "[default]\nFALLBACK=yes\n[pre-commit]\nVALUE=" + strings.Repeat("x", bufio.MaxScanTokenSize)
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo := Repository{}.WithHooksEnv(path)
+	if got, err := repo.hookEnvironment("pre-commit"); got != nil || !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("oversized line: got %q, %v; want no environment and a scanner error", got, err)
 	}
 }
 
