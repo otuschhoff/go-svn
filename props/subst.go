@@ -28,8 +28,10 @@ var translateWriters = sync.Pool{
 	New: func() any { return bufio.NewWriterSize(io.Discard, translateBufSize) },
 }
 
+// KeywordValues maps enabled keyword spellings to their expansion text.
 type KeywordValues map[string]string
 
+// KeywordContext supplies repository and last-change metadata for keyword expansion.
 type KeywordContext struct {
 	Author   string
 	Basename string
@@ -40,6 +42,7 @@ type KeywordContext struct {
 	URL      string
 }
 
+// ParseKeywords resolves standard aliases and custom formats in an svn:keywords value.
 func ParseKeywords(spec string, context KeywordContext) KeywordValues {
 	return parseKeywords(spec, context, fmt.Sprint(context.Revision))
 }
@@ -64,21 +67,24 @@ func parseKeywords(spec string, context KeywordContext, revision string) Keyword
 		name, format, custom := strings.Cut(field, "=")
 		if custom {
 			values[name] = expandKeywordFormat(format, context, revision)
-		} else {
-			// libsvn_subr/subst.c enables every spelling in a standard keyword family.
-			for _, aliases := range [][]string{{"Rev", "Revision", "LastChangedRevision"}, {"Date", "LastChangedDate"}, {"Author", "LastChangedBy"}, {"URL", "HeadURL"}, {"Id"}, {"Header"}} {
-				if strings.EqualFold(name, aliases[0]) || slices.Contains(aliases[1:], name) {
-					for _, alias := range aliases {
-						values[alias] = standard[alias]
-					}
-					break
-				}
+			continue
+		}
+		// libsvn_subr/subst.c enables every spelling in a standard keyword family.
+		for _, aliases := range [][]string{{"Rev", "Revision", "LastChangedRevision"}, {"Date", "LastChangedDate"}, {"Author", "LastChangedBy"}, {"URL", "HeadURL"}, {"Id"}, {"Header"}} {
+			if !strings.EqualFold(name, aliases[0]) && !slices.Contains(aliases[1:], name) {
+				continue
 			}
+			for _, alias := range aliases {
+				values[alias] = standard[alias]
+			}
+			break
 		}
 	}
 	return values
 }
 
+// Translate copies text from reader to writer, converting line endings and expanding
+// or contracting keywords. With a target EOL, repair allows mixed input line endings.
 func Translate(reader io.Reader, writer io.Writer, eol string, keywords KeywordValues, expand, repair bool) error {
 	targetEOL, err := canonicalEOL(eol)
 	if err != nil {
@@ -113,6 +119,16 @@ func Translate(reader io.Reader, writer io.Writer, eol string, keywords KeywordV
 	}()
 
 	state := &translationState{writer: bw, eol: targetEOL, keywords: keywords, expand: expand, repair: repair}
+	if err := state.translate(buffered); err != nil {
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("flush translation stream: %w", err)
+	}
+	return nil
+}
+
+func (state *translationState) translate(buffered *bufio.Reader) error {
 	for {
 		value, readErr := buffered.ReadByte()
 		if errors.Is(readErr, io.EOF) {
@@ -125,15 +141,10 @@ func Translate(reader io.Reader, writer io.Writer, eol string, keywords KeywordV
 			return err
 		}
 	}
-	if err := state.close(); err != nil {
-		return err
-	}
-	if err := bw.Flush(); err != nil {
-		return fmt.Errorf("flush translation stream: %w", err)
-	}
-	return nil
+	return state.close()
 }
 
+// DetranslateFile contracts keywords and uses LF for the native EOL style.
 func DetranslateFile(reader io.Reader, writer io.Writer, eol string, keywords KeywordValues, repair bool) error {
 	if strings.EqualFold(eol, "native") {
 		eol = "LF"
@@ -141,8 +152,10 @@ func DetranslateFile(reader io.Reader, writer io.Writer, eol string, keywords Ke
 	return Translate(reader, writer, eol, keywords, false, repair)
 }
 
+// EncodeSpecial encodes a symlink target in Subversion repository format.
 func EncodeSpecial(target string) []byte { return []byte("link " + target) }
 
+// DecodeSpecial extracts the target from a repository symlink representation.
 func DecodeSpecial(contents []byte) (string, error) {
 	if !bytes.HasPrefix(contents, []byte("link ")) {
 		return "", fmt.Errorf("%w: special file does not start with link marker", svn.ErrBadPropertyValue)
@@ -166,10 +179,7 @@ func (state *translationState) consume(value byte) error {
 	if state.pendingCR {
 		state.pendingCR = false
 		if value == '\n' {
-			if err := state.emitEOL(2); err != nil {
-				return err
-			}
-			return nil
+			return state.emitEOL(2)
 		}
 		if err := state.emitEOL(1); err != nil {
 			return err
@@ -226,14 +236,14 @@ func (state *translationState) emitTextByte(value byte) error {
 		result := translateKeyword(state.keyword, state.keywords, state.expand)
 		state.inKeyword = false
 		state.keyword = state.keyword[:0]
-		if _, err := state.writer.Write(result); err != nil {
+		if err := writeAll(state.writer, result); err != nil {
 			return fmt.Errorf("write translated keyword: %w", err)
 		}
 		return nil
 	}
 	if len(state.keyword) > 255 || value == '\n' || value == '\r' {
 		state.inKeyword = false
-		_, err := state.writer.Write(state.keyword)
+		err := writeAll(state.writer, state.keyword)
 		state.keyword = state.keyword[:0]
 		if err != nil {
 			return fmt.Errorf("write unclosed keyword: %w", err)
@@ -249,7 +259,7 @@ func (state *translationState) close() error {
 		}
 	}
 	if state.inKeyword {
-		if _, err := state.writer.Write(state.keyword); err != nil {
+		if err := writeAll(state.writer, state.keyword); err != nil {
 			return fmt.Errorf("write trailing keyword: %w", err)
 		}
 	}
@@ -331,6 +341,21 @@ func formatKeywordDate(value time.Time) string {
 	return value.UTC().Format("2006-01-02 15:04:05 +0000 (Mon, 02 Jan 2006)")
 }
 
+func writeAll(writer io.Writer, data []byte) error {
+	for len(data) > 0 {
+		written, err := writer.Write(data)
+		if err != nil {
+			return err
+		}
+		if written == 0 {
+			return io.ErrShortWrite
+		}
+		data = data[written:]
+	}
+	return nil
+}
+
+// KeywordNames returns the enabled keyword spellings in sorted order.
 func KeywordNames(values KeywordValues) []string {
 	names := make([]string, 0, len(values))
 	for name := range values {

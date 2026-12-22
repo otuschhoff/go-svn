@@ -14,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Subversion node and revision property names recognized by Canonicalize.
 const (
 	Executable    = "svn:executable"
 	NeedsLock     = "svn:needs-lock"
@@ -30,21 +31,26 @@ const (
 	Log           = "svn:log"
 )
 
-var fileOnly = map[string]bool{
-	Executable: true, NeedsLock: true, Special: true, MIMEType: true, EOLStyle: true, Keywords: true,
+func fileProperty(name string) bool {
+	switch name {
+	case Executable, NeedsLock, Special, MIMEType, EOLStyle, Keywords:
+		return true
+	}
+	return false
 }
 
-var directoryOnly = map[string]bool{
-	Ignore: true, GlobalIgnores: true, Externals: true, AutoProps: true,
-}
-
-var knownNodeProps = map[string]bool{
-	Executable: true, NeedsLock: true, Special: true, MIMEType: true, EOLStyle: true, Keywords: true,
-	Ignore: true, GlobalIgnores: true, Externals: true, Mergeinfo: true, AutoProps: true,
+func directoryProperty(name string) bool {
+	switch name {
+	case Ignore, GlobalIgnores, Externals, AutoProps:
+		return true
+	}
+	return false
 }
 
 // KnownNodeProperty reports whether name is a built-in svn: node property.
-func KnownNodeProperty(name string) bool { return knownNodeProps[name] }
+func KnownNodeProperty(name string) bool {
+	return fileProperty(name) || directoryProperty(name) || name == Mergeinfo
+}
 
 // Canonicalize validates a property and returns its canonical Subversion value.
 func Canonicalize(name string, value []byte, kind svn.NodeKind) ([]byte, error) {
@@ -54,92 +60,87 @@ func Canonicalize(name string, value []byte, kind svn.NodeKind) ([]byte, error) 
 	if !svn.IsSVNProp(name) {
 		return bytes.Clone(value), nil
 	}
-	if name == Date || name == Log {
+	switch {
+	case name == Date || name == Log:
 		if kind != svn.NodeNone {
 			return nil, wrongKind(name, kind)
 		}
-		if name == Date {
-			parsed, err := svn.ParseDate(string(value))
-			if err != nil {
-				return nil, err
-			}
-			return []byte(svn.FormatDate(parsed)), nil
+	case fileProperty(name):
+		if kind != svn.NodeFile && kind != svn.NodeSymlink {
+			return nil, wrongKind(name, kind)
 		}
-		return normalizeText(value, true)
-	}
-	if !knownNodeProps[name] {
+	case directoryProperty(name):
+		if kind != svn.NodeDir {
+			return nil, wrongKind(name, kind)
+		}
+	case name != Mergeinfo:
 		return nil, fmt.Errorf("%w: reserved property %q", svn.ErrClientPropertyName, name)
 	}
-	if fileOnly[name] && kind != svn.NodeFile && kind != svn.NodeSymlink {
-		return nil, wrongKind(name, kind)
-	}
-	if directoryOnly[name] && kind != svn.NodeDir {
-		return nil, wrongKind(name, kind)
-	}
 	switch name {
+	case Date:
+		parsed, err := svn.ParseDate(string(value))
+		if err != nil {
+			return nil, err
+		}
+		return []byte(svn.FormatDate(parsed)), nil
+	case Log:
+		return normalizeText(value, true)
 	case Executable, NeedsLock, Special:
 		return []byte("*"), nil
 	case MIMEType:
 		return canonicalMIME(value)
 	case EOLStyle:
-		style := strings.TrimSpace(string(value))
-		switch strings.ToLower(style) {
-		case "native":
-			return []byte("native"), nil
-		case "lf":
-			return []byte("LF"), nil
-		case "crlf":
-			return []byte("CRLF"), nil
-		case "cr":
-			return []byte("CR"), nil
-		default:
-			return nil, fmt.Errorf("%w: unknown EOL style %q", svn.ErrIOUnknownEol, style)
-		}
+		return canonicalEOLStyle(value)
 	case Keywords:
 		fields := strings.Fields(string(value))
 		return []byte(strings.Join(fields, " ")), nil
-	case Mergeinfo:
-		text, err := normalizeText(value, false)
-		if err != nil {
-			return nil, err
-		}
-		parsed, err := mergeinfo.Parse(string(text))
-		if err != nil {
-			return nil, err
-		}
-		return []byte(mergeinfo.String(parsed)), nil
-	case Externals:
-		text, err := normalizeText(value, false)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateExternals(string(text)); err != nil {
-			return nil, err
-		}
-		return text, nil
-	case AutoProps:
-		text, err := normalizeText(value, false)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateAutoProps(string(text)); err != nil {
-			return nil, err
-		}
-		return text, nil
-	case Ignore, GlobalIgnores:
-		text, err := normalizeText(value, false)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateIgnore(string(text)); err != nil {
-			return nil, err
-		}
-		return text, nil
 	default:
-		return normalizeText(value, false)
+		return canonicalText(name, value)
 	}
 }
 
+func canonicalEOLStyle(value []byte) ([]byte, error) {
+	style := strings.TrimSpace(string(value))
+	switch strings.ToLower(style) {
+	case "native":
+		return []byte("native"), nil
+	case "lf":
+		return []byte("LF"), nil
+	case "crlf":
+		return []byte("CRLF"), nil
+	case "cr":
+		return []byte("CR"), nil
+	default:
+		return nil, fmt.Errorf("%w: unknown EOL style %q", svn.ErrIOUnknownEol, style)
+	}
+}
+
+func canonicalText(name string, value []byte) ([]byte, error) {
+	text, err := normalizeText(value, false)
+	if err != nil {
+		return nil, err
+	}
+	switch name {
+	case Mergeinfo:
+		parsed, parseErr := mergeinfo.Parse(string(text))
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		return []byte(mergeinfo.String(parsed)), nil
+	case Externals:
+		err = validateExternals(string(text))
+	case AutoProps:
+		err = validateAutoProps(string(text))
+	case Ignore, GlobalIgnores:
+		err = validateIgnore(string(text))
+	}
+	if err != nil {
+		return nil, err
+	}
+	return text, nil
+}
+
+// ValidPropertyName reports whether name follows Subversion's property name syntax.
 func ValidPropertyName(name string) bool {
 	if name == "" || !isNameStart(name[0]) {
 		return false
@@ -157,11 +158,13 @@ func isNameStart(value byte) bool {
 	return value >= 'A' && value <= 'Z' || value >= 'a' && value <= 'z' || value == ':' || value == '_'
 }
 
+// Validate checks a property name, node kind and value without retaining the canonical value.
 func Validate(name string, value []byte, kind svn.NodeKind) error {
 	_, err := Canonicalize(name, value, kind)
 	return err
 }
 
+// IsBinaryMIMEType reports whether Subversion treats a valid MIME type as binary.
 func IsBinaryMIMEType(value string) bool {
 	mediaType, _, err := mime.ParseMediaType(value)
 	if err != nil {
@@ -171,6 +174,7 @@ func IsBinaryMIMEType(value string) bool {
 	return !strings.HasPrefix(mediaType, "text/") && mediaType != "image/x-xbitmap" && mediaType != "image/x-xpixmap"
 }
 
+// DetectMIMEType uses the filename extension, falling back to a check for binary control bytes.
 func DetectMIMEType(name string, data []byte) string {
 	if extension := filepath.Ext(name); extension != "" {
 		if detected := mime.TypeByExtension(extension); detected != "" {
@@ -216,21 +220,26 @@ func validateAutoProps(value string) error {
 			return fmt.Errorf("%w: invalid auto-props line %q", svn.ErrBadPropertyValue, line)
 		}
 		for _, assignment := range strings.Split(assignments, ";") {
-			assignment = strings.TrimSpace(assignment)
-			if assignment == "" {
-				continue
-			}
-			name, rawValue, hasValue := strings.Cut(assignment, "=")
-			name = strings.TrimSpace(name)
-			if name == "" || strings.ContainsAny(name, " \t\r\n") {
-				return fmt.Errorf("%w: invalid auto-props assignment %q", svn.ErrBadPropertyValue, assignment)
-			}
-			if hasValue && name == MIMEType {
-				if _, err := canonicalMIME([]byte(strings.TrimSpace(rawValue))); err != nil {
-					return err
-				}
+			if err := validateAutoPropAssignment(strings.TrimSpace(assignment)); err != nil {
+				return err
 			}
 		}
+	}
+	return nil
+}
+
+func validateAutoPropAssignment(assignment string) error {
+	if assignment == "" {
+		return nil
+	}
+	name, rawValue, hasValue := strings.Cut(assignment, "=")
+	name = strings.TrimSpace(name)
+	if name == "" || strings.ContainsAny(name, " \t\r\n") {
+		return fmt.Errorf("%w: invalid auto-props assignment %q", svn.ErrBadPropertyValue, assignment)
+	}
+	if hasValue && name == MIMEType {
+		_, err := canonicalMIME([]byte(strings.TrimSpace(rawValue)))
+		return err
 	}
 	return nil
 }
@@ -241,37 +250,46 @@ func validateExternals(value string) error {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			return fmt.Errorf("%w: invalid external %q", svn.ErrBadPropertyValue, line)
+		if err := validateExternal(line); err != nil {
+			return err
 		}
-		for len(fields) > 0 && (fields[0] == "-r" || strings.HasPrefix(fields[0], "-r")) {
-			if fields[0] == "-r" {
-				fields = fields[1:]
-				if len(fields) == 0 {
-					return fmt.Errorf("%w: missing external revision", svn.ErrBadPropertyValue)
-				}
-			}
-			revision := strings.TrimPrefix(fields[0], "-r")
-			if _, err := strconv.ParseInt(revision, 10, 64); err != nil {
-				return fmt.Errorf("%w: invalid external revision %q", svn.ErrBadPropertyValue, revision)
-			}
+	}
+	return nil
+}
+
+func validateExternal(line string) error {
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return fmt.Errorf("%w: invalid external %q", svn.ErrBadPropertyValue, line)
+	}
+	for len(fields) > 0 && strings.HasPrefix(fields[0], "-r") {
+		if fields[0] == "-r" {
 			fields = fields[1:]
-		}
-		if len(fields) != 2 {
-			return fmt.Errorf("%w: invalid external %q", svn.ErrBadPropertyValue, line)
-		}
-		if strings.Contains(fields[1], "@") {
-			base, peg, _ := strings.Cut(fields[1], "@")
-			if base != "" && peg != "" {
-				if _, err := strconv.ParseInt(peg, 10, 64); err != nil {
-					return fmt.Errorf("%w: invalid peg revision %q", svn.ErrBadPropertyValue, peg)
-				}
+			if len(fields) == 0 {
+				return svn.NewError(svn.ErrBadPropertyValue, "missing external revision")
 			}
 		}
-		if parsed, err := url.Parse(fields[1]); err != nil || parsed.Scheme != "" && parsed.Host == "" {
-			return fmt.Errorf("%w: invalid external URL %q", svn.ErrBadPropertyValue, fields[1])
+		revision := strings.TrimPrefix(fields[0], "-r")
+		if _, err := strconv.ParseInt(revision, 10, 64); err != nil {
+			return fmt.Errorf("%w: invalid external revision %q", svn.ErrBadPropertyValue, revision)
 		}
+		fields = fields[1:]
+	}
+	if len(fields) != 2 {
+		return fmt.Errorf("%w: invalid external %q", svn.ErrBadPropertyValue, line)
+	}
+	return validateExternalURL(fields[1])
+}
+
+func validateExternalURL(value string) error {
+	base, peg, _ := strings.Cut(value, "@")
+	if base != "" && peg != "" {
+		if _, err := strconv.ParseInt(peg, 10, 64); err != nil {
+			return fmt.Errorf("%w: invalid peg revision %q", svn.ErrBadPropertyValue, peg)
+		}
+	}
+	if parsed, err := url.Parse(value); err != nil || parsed.Scheme != "" && parsed.Host == "" {
+		return fmt.Errorf("%w: invalid external URL %q", svn.ErrBadPropertyValue, value)
 	}
 	return nil
 }
