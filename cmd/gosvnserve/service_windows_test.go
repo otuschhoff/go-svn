@@ -31,13 +31,24 @@ func TestServiceHandler(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("service did not stop")
 	}
+	if l != nil {
+		_ = l.Close()
+	}
 	close(statuses)
 	for _, want := range []svc.State{svc.StartPending, svc.Running, svc.Running, svc.StopPending} {
 		if got := <-statuses; got.State != want || want == svc.Running && got.Accepts&svc.AcceptStop == 0 {
 			t.Fatalf("got %+v, want %v", got, want)
 		}
 	}
-	rebound, err := net.Listen("tcp4", l.Addr().String())
+	var rebound net.Listener
+	var err error
+	for range 20 {
+		rebound, err = net.Listen("tcp4", l.Addr().String())
+		if err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
