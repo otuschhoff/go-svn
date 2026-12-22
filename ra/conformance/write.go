@@ -6,95 +6,113 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// WriteFixture supplies an empty, writable repository. Open follows the same
+// convention as Fixture.Open and must allow revision property changes.
 type WriteFixture struct {
 	Open    any
 	RootURL string
 }
 
+// RunWrites checks commits, aborts, revision properties, and locks in one session.
 func RunWrites(t *testing.T, fixture WriteFixture) {
 	t.Helper()
 	session := open(t, Fixture{Open: fixture.Open})
-	defer session.Close()
-	ctx := context.Background()
+	defer testutil.Close(t, session)
+	ctx := t.Context()
 	large := make([]byte, 96*1024)
 	for index := range large {
 		large[index] = byte(index % 251)
 	}
 
 	var firstInfo *ra.CommitInfo
-	commit(t, ctx, session, 0, svn.Props{"svn:log": []byte("write conformance add"), "custom:revision": []byte("one")}, nil, false, func(root delta.DirEditor) error {
-		directory, err := root.AddDirectory(ctx, "project", nil)
-		if err != nil {
-			return err
-		}
-		if err := directory.ChangeProp(ctx, "custom:directory", []byte("set")); err != nil {
-			return err
-		}
-		file, err := directory.AddFile(ctx, "project/data.bin", nil)
-		if err != nil {
-			return err
-		}
-		if err := file.ChangeProp(ctx, "custom:file", []byte("set")); err != nil {
-			return err
-		}
-		if err := writeFulltext(ctx, file, nil, large); err != nil {
-			return err
-		}
-		replace, err := directory.AddFile(ctx, "project/replace.txt", nil)
-		if err != nil {
-			return err
-		}
-		if err := writeFulltext(ctx, replace, nil, []byte("old")); err != nil {
-			return err
-		}
-		return directory.Close(ctx)
+	commit(ctx, t, session, 0, svn.Props{"svn:log": []byte("write conformance add"), "custom:revision": []byte("one")}, nil, false, func(root delta.DirEditor) error {
+		return addProject(ctx, root, large)
 	}, func(info *ra.CommitInfo) error { firstInfo = info; return nil })
 	if firstInfo == nil || firstInfo.Revision != 1 || firstInfo.ReposRoot != fixture.RootURL {
 		t.Fatalf("first commit info=%#v", firstInfo)
 	}
-	assertFile(t, ctx, session, "project/data.bin", 1, large)
+	assertFile(ctx, t, session, "project/data.bin", 1, large)
 	_, _, directoryProps, err := session.GetDir(ctx, "project", 1, 0)
 	if err != nil || string(directoryProps["custom:directory"]) != "set" {
 		t.Fatalf("directory props=%v error=%v", directoryProps, err)
 	}
 
-	commit(t, ctx, session, 1, svn.Props{"svn:log": []byte("write conformance changes")}, nil, false, func(root delta.DirEditor) error {
-		directory, err := root.OpenDirectory(ctx, "project", 1)
-		if err != nil {
-			return err
-		}
-		copy, err := directory.AddFile(ctx, "project/moved.bin", &delta.CopySource{Path: fixture.RootURL + "/project/data.bin", Rev: 1})
-		if err != nil {
-			return err
-		}
-		if err := copy.Close(ctx, nil); err != nil {
-			return err
-		}
-		if err := directory.DeleteEntry(ctx, "project/data.bin", 1); err != nil {
-			return err
-		}
-		if err := directory.DeleteEntry(ctx, "project/replace.txt", 1); err != nil {
-			return err
-		}
-		replace, err := directory.AddFile(ctx, "project/replace.txt", nil)
-		if err != nil {
-			return err
-		}
-		if err := writeFulltext(ctx, replace, nil, []byte("new")); err != nil {
-			return err
-		}
-		return directory.Close(ctx)
+	commit(ctx, t, session, 1, svn.Props{"svn:log": []byte("write conformance changes")}, nil, false, func(root delta.DirEditor) error {
+		return fixture.changeProject(ctx, root)
 	}, nil)
-	assertFile(t, ctx, session, "project/moved.bin", 2, large)
-	assertFile(t, ctx, session, "project/replace.txt", 2, []byte("new"))
-	if kind, err := session.CheckPath(ctx, "project/data.bin", 2); err != nil || kind != svn.NodeNone {
-		t.Fatalf("deleted path kind=%v error=%v", kind, err)
+	assertFile(ctx, t, session, "project/moved.bin", 2, large)
+	assertFile(ctx, t, session, "project/replace.txt", 2, []byte("new"))
+	if kind, pathErr := session.CheckPath(ctx, "project/data.bin", 2); pathErr != nil || kind != svn.NodeNone {
+		t.Fatalf("deleted path kind=%v error=%v", kind, pathErr)
 	}
 
+	checkAbort(ctx, t, session)
+	checkRevProps(ctx, t, session)
+	checkLocks(ctx, t, session, large)
+}
+
+func addProject(ctx context.Context, root delta.DirEditor, large []byte) error {
+	directory, err := root.AddDirectory(ctx, "project", nil)
+	if err != nil {
+		return err
+	}
+	if propErr := directory.ChangeProp(ctx, "custom:directory", []byte("set")); propErr != nil {
+		return propErr
+	}
+	file, err := directory.AddFile(ctx, "project/data.bin", nil)
+	if err != nil {
+		return err
+	}
+	if propErr := file.ChangeProp(ctx, "custom:file", []byte("set")); propErr != nil {
+		return propErr
+	}
+	if writeErr := writeFulltext(ctx, file, nil, large); writeErr != nil {
+		return writeErr
+	}
+	if addErr := addReplaceFile(ctx, directory, "old"); addErr != nil {
+		return addErr
+	}
+	return directory.Close(ctx)
+}
+
+func (fixture WriteFixture) changeProject(ctx context.Context, root delta.DirEditor) error {
+	directory, err := root.OpenDirectory(ctx, "project", 1)
+	if err != nil {
+		return err
+	}
+	moved, err := directory.AddFile(ctx, "project/moved.bin", &delta.CopySource{Path: fixture.RootURL + "/project/data.bin", Rev: 1})
+	if err != nil {
+		return err
+	}
+	if closeErr := moved.Close(ctx, nil); closeErr != nil {
+		return closeErr
+	}
+	if deleteErr := directory.DeleteEntry(ctx, "project/data.bin", 1); deleteErr != nil {
+		return deleteErr
+	}
+	if deleteErr := directory.DeleteEntry(ctx, "project/replace.txt", 1); deleteErr != nil {
+		return deleteErr
+	}
+	if addErr := addReplaceFile(ctx, directory, "new"); addErr != nil {
+		return addErr
+	}
+	return directory.Close(ctx)
+}
+
+func addReplaceFile(ctx context.Context, directory delta.DirEditor, content string) error {
+	file, err := directory.AddFile(ctx, "project/replace.txt", nil)
+	if err != nil {
+		return err
+	}
+	return writeFulltext(ctx, file, nil, []byte(content))
+}
+
+func checkAbort(ctx context.Context, t *testing.T, session ra.Session) {
 	editor, err := session.GetCommitEditor(ctx, svn.Props{"svn:log": []byte("abort")}, nil, false, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +130,9 @@ func RunWrites(t *testing.T, fixture WriteFixture) {
 	if latest, err := session.LatestRevision(ctx); err != nil || latest != 2 {
 		t.Fatalf("latest after abort=%d error=%v", latest, err)
 	}
+}
 
+func checkRevProps(ctx context.Context, t *testing.T, session ra.Session) {
 	if err := session.ChangeRevProp(ctx, 2, "custom:cas", []byte("one"), nil, false); err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +142,9 @@ func RunWrites(t *testing.T, fixture WriteFixture) {
 	if err := session.ChangeRevProp(ctx, 2, "custom:cas", nil, []byte("one"), false); err != nil {
 		t.Fatal(err)
 	}
+}
 
+func checkLocks(ctx context.Context, t *testing.T, session ra.Session, large []byte) {
 	var lock *svn.Lock
 	if err := session.Lock(ctx, map[string]svn.Revnum{"project/moved.bin": 2}, "conformance", false, func(_ string, value *svn.Lock, callbackErr error) error {
 		lock = value
@@ -130,7 +152,7 @@ func RunWrites(t *testing.T, fixture WriteFixture) {
 	}); err != nil || lock == nil {
 		t.Fatalf("lock=%#v error=%v", lock, err)
 	}
-	commit(t, ctx, session, 2, svn.Props{"svn:log": []byte("keep lock")}, map[string]string{"project/moved.bin": lock.Token}, true, func(root delta.DirEditor) error {
+	commit(ctx, t, session, 2, svn.Props{"svn:log": []byte("keep lock")}, map[string]string{"project/moved.bin": lock.Token}, true, func(root delta.DirEditor) error {
 		directory, err := root.OpenDirectory(ctx, "project", 2)
 		if err != nil {
 			return err
@@ -155,7 +177,7 @@ func RunWrites(t *testing.T, fixture WriteFixture) {
 	}
 }
 
-func commit(t *testing.T, ctx context.Context, session ra.Session, base svn.Revnum, props svn.Props, tokens map[string]string, keepLocks bool, edit func(delta.DirEditor) error, callback func(*ra.CommitInfo) error) {
+func commit(ctx context.Context, t *testing.T, session ra.Session, base svn.Revnum, props svn.Props, tokens map[string]string, keepLocks bool, edit func(delta.DirEditor) error, callback func(*ra.CommitInfo) error) {
 	t.Helper()
 	editor, err := session.GetCommitEditor(ctx, props, tokens, keepLocks, callback)
 	if err != nil {
@@ -200,7 +222,7 @@ func writeFulltext(ctx context.Context, file delta.FileEditor, base *svn.Checksu
 	return file.Close(ctx, &checksum)
 }
 
-func assertFile(t *testing.T, ctx context.Context, session ra.Session, name string, revision svn.Revnum, want []byte) {
+func assertFile(ctx context.Context, t *testing.T, session ra.Session, name string, revision svn.Revnum, want []byte) {
 	t.Helper()
 	var content bytes.Buffer
 	if _, _, err := session.GetFile(ctx, name, revision, &content, false); err != nil || !bytes.Equal(content.Bytes(), want) {
