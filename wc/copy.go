@@ -296,10 +296,10 @@ func (db *Database) prepareCopyDestination(ctx context.Context, dst string, pare
 
 func checkCopyDestination(file string, stat os.FileInfo, info *Info) error {
 	if info != nil && info.Presence == PresenceExcluded {
-		return errctx.Wrap("check copy destination", svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("Path '%s' exists, but is excluded", file)))
+		return &svn.Error{Code: svn.ErrWCObstructedUpdate, Message: fmt.Sprintf("Path '%s' exists, but is excluded", file)}
 	}
 	if stat == nil && info != nil && info.Kind == svn.NodeDir && info.Presence == PresenceNormal && info.Schedule != ScheduleDelete {
-		return errctx.Wrap("check copy destination", svn.NewError(svn.ErrWCNotDirectory, fmt.Sprintf("Path '%s' is not a directory", file)))
+		return &svn.Error{Code: svn.ErrWCNotDirectory, Message: fmt.Sprintf("Path '%s' is not a directory", file)}
 	}
 	if stat != nil || info != nil && info.Presence != PresenceNotPresent && info.Schedule != ScheduleDelete {
 		return fmt.Errorf("%w: %s", svn.ErrEntryExists, file)

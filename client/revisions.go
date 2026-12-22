@@ -101,7 +101,7 @@ func (client *Client) commonRepositoryRoot(ctx context.Context, targets []string
 			return "", err
 		}
 		if root != "" && root != info.RepositoryRoot {
-			return "", errctx.Wrap("resolve relative targets", svn.NewError(svn.ErrIllegalTarget, "All non-relative targets must have the same root URL"))
+			return "", &svn.Error{Code: svn.ErrIllegalTarget, Message: "All non-relative targets must have the same root URL"}
 		}
 		root = info.RepositoryRoot
 	}
@@ -154,7 +154,7 @@ func resolveWCRevision(ctx context.Context, session ra.Session, info *wc.Info, r
 		return info.Revision, nil
 	case svn.RevisionCommitted, svn.RevisionPrevious:
 		if !info.ChangedRevision.IsValid() {
-			return svn.InvalidRevnum, errctx.Wrap("resolve working-copy revision", svn.NewError(svn.ErrClientBadRevision, fmt.Sprintf("Path '%s' has no committed revision", info.Path)))
+			return svn.InvalidRevnum, &svn.Error{Code: svn.ErrClientBadRevision, Message: fmt.Sprintf("Path '%s' has no committed revision", info.Path)}
 		}
 		if revision.Kind == svn.RevisionCommitted {
 			return info.ChangedRevision, nil
@@ -230,7 +230,7 @@ func (client *Client) openWorkingTarget(ctx context.Context, targetValue string)
 		_ = database.Close()
 		if errors.Is(err, svn.ErrWCPathNotFound) {
 			p, _ := filepath.Abs(targetValue)
-			return nil, errctx.Wrap("locate working-copy target", svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", p)))
+			return nil, &svn.Error{Code: svn.ErrWCPathNotFound, Message: fmt.Sprintf("The node '%s' was not found.", p)}
 		}
 		return nil, errctx.Wrap("read working-copy target", err)
 	}
@@ -278,7 +278,7 @@ func (target *resolvedTarget) resolveLocation(ctx context.Context, originalURL s
 	}
 	location, ok := locations[revision]
 	if !ok {
-		return errctx.Wrap("resolve target location", svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("Unable to find repository location for '%s' in revision %d", originalURL, revision)))
+		return &svn.Error{Code: svn.ErrClientUnrelatedResources, Message: fmt.Sprintf("Unable to find repository location for '%s' in revision %d", originalURL, revision)}
 	}
 	target.url = joinRepositoryURL(target.repositoryRoot, location)
 	return errctx.Wrap("reparent session to target location", target.session.Reparent(ctx, target.url))
@@ -380,7 +380,7 @@ func externalBelow(base, local string) bool {
 
 func workingInfo(ctx context.Context, db *wc.Database, w *wc.Info) (*Info, error) {
 	if w.Presence == wc.PresenceServerExcluded || w.Presence == wc.PresenceNotPresent && w.OperationDepth == 0 && w.Conflict == nil {
-		return nil, errctx.Wrap("read working-copy info", svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", w.Path)))
+		return nil, &svn.Error{Code: svn.ErrWCPathNotFound, Message: fmt.Sprintf("The node '%s' was not found.", w.Path)}
 	}
 	if w.Presence == wc.PresenceNotPresent && w.OperationDepth > 0 {
 		w.Kind = svn.NodeUnknown
@@ -437,7 +437,7 @@ func (client *Client) Info(ctx context.Context, targetValue string, options Info
 		return nil, errctx.Wrap("stat repository target", err)
 	}
 	if entry == nil {
-		return nil, errctx.Wrap("stat repository target", svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("URL '%s' non-existent in revision %d", target.url, target.revision)))
+		return nil, &svn.Error{Code: svn.ErrFSNotFound, Message: fmt.Sprintf("URL '%s' non-existent in revision %d", target.url, target.revision)}
 	}
 	uuid, err := target.session.UUID(ctx)
 	if err != nil {

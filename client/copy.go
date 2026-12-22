@@ -132,7 +132,7 @@ func (plan *copyPlan) destinationFor(ctx context.Context, raw string, remote boo
 			return "", errctx.Wrap("check copy destination child", err)
 		}
 		if existing != svn.NodeNone {
-			return "", errctx.Wrap("validate copy destination", svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("Path '/%s' already exists", dst)))
+			return "", &svn.Error{Code: svn.ErrFSAlreadyExists, Message: fmt.Sprintf("Path '/%s' already exists", dst)}
 		}
 	}
 	return dst, nil
@@ -168,7 +168,7 @@ func (client *Client) addRepositoryCopy(ctx context.Context, plan *copyPlan, src
 			return pathErr
 		}
 		if source == "" || dst == source || strings.HasPrefix(dst, source+"/") {
-			return errctx.Wrap("validate move destination", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move path '%s' into its own child '%s'", raw, joinRepositoryURL(plan.root, plan.destination))))
+			return &svn.Error{Code: svn.ErrUnsupportedFeature, Message: fmt.Sprintf("Cannot move path '%s' into its own child '%s'", raw, joinRepositoryURL(plan.root, plan.destination))}
 		}
 		plan.actions = append(plan.actions, Action{Kind: ActionDelete, Path: source, Revision: plan.head})
 	}
@@ -196,7 +196,7 @@ func (client *Client) repositoryCopySource(ctx context.Context, root, src, dst s
 	}
 	defer target.close()
 	if u := redirectedURL(target.session); u != "" {
-		return Action{}, nil, errctx.Wrap("resolve copy source", svn.NewError(svn.ErrRASessionURLMismatch, fmt.Sprintf("Repository moved permanently to '%s'", u)))
+		return Action{}, nil, &svn.Error{Code: svn.ErrRASessionURLMismatch, Message: fmt.Sprintf("Repository moved permanently to '%s'", u)}
 	}
 	kind, err := target.session.CheckPath(ctx, target.path, target.revision)
 	if err != nil {

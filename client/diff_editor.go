@@ -123,7 +123,7 @@ func diffTargetKinds(ctx context.Context, a, b *resolvedTarget, merging bool) (s
 			missing = b
 		}
 		message := fmt.Sprintf("'%s' was not found in the repository at revision %d", missing.url, missing.revision)
-		return svn.NodeNone, svn.NodeNone, errctx.Wrap("check diff targets", svn.NewError(svn.ErrFSNotFound, message))
+		return svn.NodeNone, svn.NodeNone, &svn.Error{Code: svn.ErrFSNotFound, Message: message}
 	}
 	if kind == svn.NodeNone && right == svn.NodeNone {
 		return svn.NodeNone, svn.NodeNone, svn.ErrFSNotFound

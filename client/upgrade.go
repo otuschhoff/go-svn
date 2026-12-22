@@ -35,10 +35,10 @@ func (client *Client) WorkingCopyFormat(version string) (int, error) {
 	}
 	a, b := numbers[0], numbers[1]
 	if a < 1 || a == 1 && b < 8 {
-		return 0, errctx.Wrap("check working copy compatibility", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot make working copies compatible with the requested version %s; the oldest supported version is 1.8", version)))
+		return 0, &svn.Error{Code: svn.ErrUnsupportedFeature, Message: fmt.Sprintf("Cannot make working copies compatible with the requested version %s; the oldest supported version is 1.8", version)}
 	}
 	if a > 1 || b > 15 {
-		return 0, errctx.Wrap("check working copy compatibility", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot guarantee working copy compatibility with the requested version %s; the latest supported version is 1.15", version)))
+		return 0, &svn.Error{Code: svn.ErrUnsupportedFeature, Message: fmt.Sprintf("Cannot guarantee working copy compatibility with the requested version %s; the latest supported version is 1.15", version)}
 	}
 	if b == 15 {
 		return wc.MaxFormat, nil

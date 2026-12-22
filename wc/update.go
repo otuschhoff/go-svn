@@ -65,10 +65,10 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 		return nil, errctx.Wrap("check checkout URL", err)
 	}
 	if kind == svn.NodeNone {
-		return nil, errctx.Wrap("validate checkout URL", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' doesn't exist", session.URL())))
+		return nil, &svn.Error{Code: svn.ErrRAIllegalURL, Message: fmt.Sprintf("URL '%s' doesn't exist", session.URL())}
 	}
 	if kind != svn.NodeDir {
-		return nil, errctx.Wrap("validate checkout URL", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("URL '%s' refers to a file, not a directory", session.URL())))
+		return nil, &svn.Error{Code: svn.ErrUnsupportedFeature, Message: fmt.Sprintf("URL '%s' refers to a file, not a directory", session.URL())}
 	}
 	options.AddsAsModification = true
 	database, err := openCheckout(ctx, session, destination, uuid, &options)
@@ -105,7 +105,7 @@ func openCheckout(ctx context.Context, session ra.Session, destination, uuid str
 		return nil, errctx.Wrap("inspect checkout destination", err)
 	}
 	if !stat.IsDir() {
-		return nil, errctx.Wrap("validate checkout destination", svn.NewError(svn.ErrWCNodeKindChange, fmt.Sprintf("'%s' already exists and is not a directory", destination)))
+		return nil, &svn.Error{Code: svn.ErrWCNodeKindChange, Message: fmt.Sprintf("'%s' already exists and is not a directory", destination)}
 	}
 	database, err := Open(ctx, destination, Options{Writable: true, Callbacks: options.Callbacks})
 	if errors.Is(err, svn.ErrWCNotWorkingCopy) {
@@ -131,7 +131,7 @@ func openCheckout(ctx context.Context, session ra.Session, destination, uuid str
 
 func (database *Database) checkResume(ctx context.Context, info *Info, destination, url, uuid string, options *UpdateOptions) error {
 	if info.URL != strings.TrimSuffix(url, "/") || info.RepositoryUUID != uuid {
-		return errctx.Wrap("resume checkout", svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("'%s' is already a working copy for a different URL", destination)))
+		return &svn.Error{Code: svn.ErrWCObstructedUpdate, Message: fmt.Sprintf("'%s' is already a working copy for a different URL", destination)}
 	}
 	if (options.StorePristine == nil || *options.StorePristine) != database.StorePristine() {
 		return fmt.Errorf("%w", svn.NewError(svn.ErrWCDifferentStorePristine, fmt.Sprintf("'%s' is an existing working copy with different 'store-pristine' setting", info.Path)))
@@ -206,7 +206,7 @@ func (database *Database) excludeTarget(ctx context.Context, target, targetPath 
 		if target == "" {
 			reason = "working copy root"
 		}
-		return errctx.Wrap("exclude working copy path", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot exclude '%s': it is a %s", info.Path, reason)))
+		return &svn.Error{Code: svn.ErrUnsupportedFeature, Message: fmt.Sprintf("Cannot exclude '%s': it is a %s", info.Path, reason)}
 	}
 	if !options.IgnoreExternals {
 		if removeErr := database.removeExcludedExternals(ctx, target, options.Notify); removeErr != nil {
@@ -310,7 +310,7 @@ func (database *Database) updateAnchorInfo(ctx context.Context, session ra.Sessi
 		return nil, nil
 	}
 	if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && (anchor.Presence == PresenceNotPresent || anchor.Presence == PresenceExcluded) {
-		return nil, errctx.Wrap("validate update anchor", svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy", editorAnchor)))
+		return nil, &svn.Error{Code: svn.ErrWCNotWorkingCopy, Message: fmt.Sprintf("'%s' is not a working copy", editorAnchor)}
 	}
 	return anchor, err
 }

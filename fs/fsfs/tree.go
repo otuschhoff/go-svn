@@ -654,7 +654,7 @@ func (root *Root) nodeAt(ctx context.Context, nodePath string) (NodeRevision, er
 		return NodeRevision{}, err
 	}
 	if !found {
-		return NodeRevision{}, errctx.Wrap("look up node", svn.NewError(svn.ErrFSNotFound, nodePath))
+		return NodeRevision{}, &svn.Error{Code: svn.ErrFSNotFound, Message: nodePath}
 	}
 	return node, nil
 }

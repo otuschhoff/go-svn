@@ -648,7 +648,7 @@ func (database *Database) preserveBase(ctx context.Context, rel string) error {
 	var hidden string
 	err := database.sql.QueryRowContext(ctx, `SELECT local_relpath FROM NODES_BASE WHERE wc_id=? AND presence='server-excluded' AND local_relpath LIKE ? ESCAPE '#' LIMIT 1`, database.wcID, descendantPattern(rel)).Scan(&hidden)
 	if err == nil {
-		return errctx.Wrap("preserve base subtree", svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", filepath.Join(database.wcRoot, filepath.FromSlash(hidden)))))
+		return &svn.Error{Code: svn.ErrWCPathUnexpectedStatus, Message: fmt.Sprintf("Cannot copy '%s' excluded by server", filepath.Join(database.wcRoot, filepath.FromSlash(hidden)))}
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return errctx.Wrap("check excluded descendants", err)
@@ -969,7 +969,7 @@ func (editor *updateEditor) adoptAdd(ctx context.Context, info *Info, kind svn.N
 
 func (directory *updateDirectory) AddDirectory(ctx context.Context, name string, source *delta.CopySource) (delta.DirEditor, error) {
 	if strings.EqualFold(path.Base(name), ".svn") {
-		return nil, errctx.Wrap("add update directory", svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("Failed to add directory '%s': object of the same name as the administrative directory", directory.editor.localPath(name))))
+		return nil, &svn.Error{Code: svn.ErrWCObstructedUpdate, Message: fmt.Sprintf("Failed to add directory '%s': object of the same name as the administrative directory", directory.editor.localPath(name))}
 	}
 	if err := validateEditorPath(name); err != nil {
 		return nil, err

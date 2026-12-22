@@ -55,11 +55,11 @@ func (database *Database) Add(ctx context.Context, targetPath string, options Ad
 	}
 	for _, part := range strings.Split(relpath, "/") {
 		if strings.EqualFold(part, ".svn") {
-			return errctx.Wrap("validate add path", svn.NewError(svn.ErrReservedFilenameSpecified, fmt.Sprintf("'%s' is a reserved name", part)))
+			return &svn.Error{Code: svn.ErrReservedFilenameSpecified, Message: fmt.Sprintf("'%s' is a reserved name", part)}
 		}
 	}
 	if info, infoIncludingConflictsErr := database.InfoIncludingConflicts(ctx, targetPath); infoIncludingConflictsErr == nil && info.Conflict != nil && info.Conflict.Tree {
-		return errctx.Wrap("check add conflicts", svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("'%s' is an existing item in conflict; please mark the conflict as resolved before adding a new item here", targetPath)))
+		return &svn.Error{Code: svn.ErrWCFoundConflict, Message: fmt.Sprintf("'%s' is an existing item in conflict; please mark the conflict as resolved before adding a new item here", targetPath)}
 	}
 	stat, err := os.Lstat(targetPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -103,7 +103,7 @@ func (database *Database) addPath(ctx context.Context, relpath string, stat os.F
 	}
 	if info != nil && info.Presence != PresenceNotPresent && info.Schedule != ScheduleDelete {
 		if !options.Force {
-			return errctx.Wrap("check versioned add target", svn.NewError(svn.ErrEntryExists, fmt.Sprintf("'%s' is already under version control", name)))
+			return &svn.Error{Code: svn.ErrEntryExists, Message: fmt.Sprintf("'%s' is already under version control", name)}
 		}
 	} else if scheduleAddErr := database.scheduleAdd(ctx, relpath, stat, options); scheduleAddErr != nil {
 		return scheduleAddErr
@@ -316,7 +316,7 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 		}
 		defer func() { _ = dst.Close() }()
 		if dst.RepositoryUUID() != database.RepositoryUUID() {
-			return errctx.Wrap("check copy repository", svn.NewError(svn.ErrWCInvalidSchedule, fmt.Sprintf("Cannot copy to '%s', as it is not from repository '%s'", destinationPath, database.RepositoryRoot())))
+			return &svn.Error{Code: svn.ErrWCInvalidSchedule, Message: fmt.Sprintf("Cannot copy to '%s', as it is not from repository '%s'", destinationPath, database.RepositoryRoot())}
 		}
 	}
 	destinationRelpath, err := dst.localRelpath(destinationPath)
@@ -327,7 +327,7 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 	dstAbs := filepath.Join(dst.wcRoot, filepath.FromSlash(destinationRelpath))
 	rel, err := filepath.Rel(srcAbs, dstAbs)
 	if destinationRelpath == "" || err == nil && filepath.IsLocal(rel) {
-		return errctx.Wrap("check copy destination", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot copy path '%s' into its own child '%s'", sourcePath, destinationPath)))
+		return &svn.Error{Code: svn.ErrUnsupportedFeature, Message: fmt.Sprintf("Cannot copy path '%s' into its own child '%s'", sourcePath, destinationPath)}
 	}
 	source, err := database.copySource(ctx, sourcePath)
 	if err != nil {
@@ -340,19 +340,19 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 func (database *Database) copySource(ctx context.Context, sourcePath string) (*Info, error) {
 	source, err := database.Info(ctx, sourcePath)
 	if errors.Is(err, svn.ErrWCPathNotFound) {
-		return nil, errctx.Wrap("locate copy source", svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath)))
+		return nil, &svn.Error{Code: svn.ErrWCPathNotFound, Message: fmt.Sprintf("Path '%s' does not exist", sourcePath)}
 	}
 	if err != nil {
 		return nil, err
 	}
 	if source.Schedule == ScheduleDelete {
-		return nil, errctx.Wrap("check copy source schedule", svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", source.Path)))
+		return nil, &svn.Error{Code: svn.ErrWCPathNotFound, Message: fmt.Sprintf("Path '%s' does not exist", source.Path)}
 	}
 	if source.Presence == PresenceServerExcluded {
-		return nil, errctx.Wrap("check copy source access", svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", source.Path)))
+		return nil, &svn.Error{Code: svn.ErrWCPathUnexpectedStatus, Message: fmt.Sprintf("Cannot copy '%s' excluded by server", source.Path)}
 	}
 	if source.Presence != PresenceNormal {
-		return nil, errctx.Wrap("check copy source status", svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot handle status of '%s'", sourcePath)))
+		return nil, &svn.Error{Code: svn.ErrWCPathUnexpectedStatus, Message: fmt.Sprintf("Cannot handle status of '%s'", sourcePath)}
 	}
 	return source, nil
 }
@@ -749,7 +749,7 @@ func (database *Database) MoveWithRevisions(ctx context.Context, sourcePath, des
 		return err
 	}
 	if sourceRelpath == "" || strings.HasPrefix(destinationRelpath, sourceRelpath+"/") {
-		return errctx.Wrap("check move destination", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move path '%s' into its own child '%s'", filepath.Join(database.wcRoot, sourceRelpath), filepath.Join(database.wcRoot, destinationRelpath))))
+		return &svn.Error{Code: svn.ErrUnsupportedFeature, Message: fmt.Sprintf("Cannot move path '%s' into its own child '%s'", filepath.Join(database.wcRoot, sourceRelpath), filepath.Join(database.wcRoot, destinationRelpath))}
 	}
 	sourceInfo, err := database.moveSource(ctx, sourcePath, destinationPath)
 	if err != nil {
@@ -781,21 +781,21 @@ func (database *Database) moveSource(ctx context.Context, sourcePath, destinatio
 	sourceInfo, err := database.Info(ctx, sourcePath)
 	if errors.Is(err, svn.ErrWCPathNotFound) {
 		if _, statErr := os.Lstat(sourcePath); errors.Is(statErr, os.ErrNotExist) {
-			return nil, errctx.Wrap("locate move source", svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath)))
+			return nil, &svn.Error{Code: svn.ErrWCPathNotFound, Message: fmt.Sprintf("Path '%s' does not exist", sourcePath)}
 		}
-		return nil, errctx.Wrap("check move source versioning", svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' is not under version control", sourcePath)))
+		return nil, &svn.Error{Code: svn.ErrWCPathNotFound, Message: fmt.Sprintf("'%s' is not under version control", sourcePath)}
 	}
 	if err != nil {
 		return nil, err
 	}
 	if sourceInfo.FileExternal {
-		return nil, errctx.Wrap("check move source external", svn.NewError(svn.ErrWCCannotMoveFileExternal, fmt.Sprintf("Cannot move the external at '%s'; please edit the svn:externals property on '%s'.", sourceInfo.Path, filepath.Dir(sourceInfo.Path))))
+		return nil, &svn.Error{Code: svn.ErrWCCannotMoveFileExternal, Message: fmt.Sprintf("Cannot move the external at '%s'; please edit the svn:externals property on '%s'.", sourceInfo.Path, filepath.Dir(sourceInfo.Path))}
 	}
 	if sourceInfo.RepositoryPath == "" && sourceInfo.Schedule == ScheduleNormal {
-		return nil, errctx.Wrap("check move source root", svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' represents the repository root and cannot be moved", sourcePath)))
+		return nil, &svn.Error{Code: svn.ErrWCPathUnexpectedStatus, Message: fmt.Sprintf("'%s' represents the repository root and cannot be moved", sourcePath)}
 	}
 	if _, err := os.Lstat(sourcePath); err != nil {
-		return nil, errctx.Wrap("inspect move source", svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Can't move '%s' to '%s': %v", sourcePath, destinationPath, err)))
+		return nil, &svn.Error{Code: svn.ErrWCPathNotFound, Message: fmt.Sprintf("Can't move '%s' to '%s': %v", sourcePath, destinationPath, err)}
 	}
 	return sourceInfo, nil
 }
@@ -811,7 +811,7 @@ AND presence IN ('normal','incomplete') AND file_external IS NULL`, database.wcI
 		}
 		recordMove = lo.Int64 == hi.Int64
 		if !recordMove && !allowMixed {
-			return false, errctx.Wrap("check mixed-revision move", svn.NewError(svn.ErrWCMixedRevisions, fmt.Sprintf("Cannot move mixed-revision subtree '%s' [%d:%d]; try updating it first", sourceInfo.Path, lo.Int64, hi.Int64)))
+			return false, &svn.Error{Code: svn.ErrWCMixedRevisions, Message: fmt.Sprintf("Cannot move mixed-revision subtree '%s' [%d:%d]; try updating it first", sourceInfo.Path, lo.Int64, hi.Int64)}
 		}
 	}
 	// copyTree deliberately omits administrative data; never delete a nested WC.
@@ -897,11 +897,11 @@ func (database *Database) DeleteWithNotify(ctx context.Context, targetPath strin
 		return err
 	}
 	if relpath == "" {
-		return errctx.Wrap("check working copy root for deletion", svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' is the root of a working copy and cannot be deleted", database.wcRoot)))
+		return &svn.Error{Code: svn.ErrWCPathUnexpectedStatus, Message: fmt.Sprintf("'%s' is the root of a working copy and cannot be deleted", database.wcRoot)}
 	}
 	info, err := database.InfoIncludingConflicts(ctx, targetPath)
 	if err == nil && info.Presence == PresenceNotPresent && info.Conflict != nil && info.Kind == svn.NodeNone {
-		return errctx.Wrap("check conflicted deletion target", svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", info.Path)))
+		return &svn.Error{Code: svn.ErrUnversionedResource, Message: fmt.Sprintf("'%s' is not under version control", info.Path)}
 	}
 	if errors.Is(err, svn.ErrWCPathNotFound) {
 		return database.deleteUnversioned(relpath, options)
@@ -928,7 +928,7 @@ func (database *Database) deleteUnversioned(relpath string, options DeleteOption
 		return nil
 	}
 	if !options.Force {
-		return errctx.Wrap("check delete target versioning", svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", filepath.Join(database.wcRoot, relpath))))
+		return &svn.Error{Code: svn.ErrUnversionedResource, Message: fmt.Sprintf("'%s' is not under version control", filepath.Join(database.wcRoot, relpath))}
 	}
 	for current := relpath; current != ""; current = svnpath.RelpathDirname(current) {
 		if strings.EqualFold(path.Base(current), ".svn") {
@@ -947,23 +947,23 @@ func (database *Database) deleteUnversioned(relpath string, options DeleteOption
 
 func (database *Database) checkDeleteTarget(ctx context.Context, info *Info, relpath, targetPath string) error {
 	if info.FileExternal {
-		return errctx.Wrap("check external for deletion", svn.NewError(svn.ErrWCCannotDeleteFileExternal, fmt.Sprintf("Cannot remove the external at '%s'; please edit or delete the svn:externals property on '%s'", info.Path, filepath.Dir(info.Path))))
+		return &svn.Error{Code: svn.ErrWCCannotDeleteFileExternal, Message: fmt.Sprintf("Cannot remove the external at '%s'; please edit or delete the svn:externals property on '%s'", info.Path, filepath.Dir(info.Path))}
 	}
 	if info.Presence == PresenceServerExcluded {
-		return errctx.Wrap("check delete target access", svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot delete '%s' as it is excluded by server", info.Path)))
+		return &svn.Error{Code: svn.ErrWCPathUnexpectedStatus, Message: fmt.Sprintf("Cannot delete '%s' as it is excluded by server", info.Path)}
 	}
 	if info.Kind == svn.NodeDir {
 		var hidden string
 		err := database.sql.QueryRowContext(ctx, `SELECT local_relpath FROM NODES_BASE WHERE wc_id=? AND presence='server-excluded' AND local_relpath LIKE ? ESCAPE '#' LIMIT 1`, database.wcID, descendantPattern(relpath)).Scan(&hidden)
 		if err == nil {
-			return errctx.Wrap("check excluded descendants", svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot delete '%s' as '%s' is excluded by server", info.Path, filepath.Join(database.wcRoot, filepath.FromSlash(hidden)))))
+			return &svn.Error{Code: svn.ErrWCPathUnexpectedStatus, Message: fmt.Sprintf("Cannot delete '%s' as '%s' is excluded by server", info.Path, filepath.Join(database.wcRoot, filepath.FromSlash(hidden)))}
 		}
 		if err != sql.ErrNoRows {
 			return errctx.Wrap("query excluded descendants", err)
 		}
 	}
 	if info.RepositoryPath == "" && info.Schedule == ScheduleNormal {
-		return errctx.Wrap("check repository root for deletion", svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' represents the repository root and cannot be deleted", targetPath)))
+		return &svn.Error{Code: svn.ErrWCPathUnexpectedStatus, Message: fmt.Sprintf("'%s' represents the repository root and cannot be deleted", targetPath)}
 	}
 	return nil
 }
@@ -1117,7 +1117,7 @@ func canonicalExternals(target string, value []byte) ([]byte, error) {
 	seen := map[string]bool{}
 	for _, d := range definitions {
 		if seen[d.LocalPath] {
-			return nil, errctx.Wrap("validate external targets", svn.NewError(svn.ErrWCDuplicateExternalsTarget, fmt.Sprintf("Invalid svn:externals property on '%s': target '%s' appears more than once", target, d.LocalPath)))
+			return nil, &svn.Error{Code: svn.ErrWCDuplicateExternalsTarget, Message: fmt.Sprintf("Invalid svn:externals property on '%s': target '%s' appears more than once", target, d.LocalPath)}
 		}
 		seen[d.LocalPath] = true
 	}
@@ -1139,7 +1139,7 @@ func invalidWorkingProperty(info *Info, name string, value []byte, force bool, e
 		if force {
 			return value, nil
 		}
-		return nil, errctx.Wrap("check reserved property name", svn.NewError(svn.ErrClientPropertyName, fmt.Sprintf("'%s' is not a valid svn: property name; use '--force' to set it", name)))
+		return nil, &svn.Error{Code: svn.ErrClientPropertyName, Message: fmt.Sprintf("'%s' is not a valid svn: property name; use '--force' to set it", name)}
 	}
 	if errors.Is(err, svn.ErrBadPropKind) {
 		kind := "file"
@@ -1153,7 +1153,7 @@ func invalidWorkingProperty(info *Info, name string, value []byte, force bool, e
 
 func checkEOLStyle(info *Info) error {
 	if props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType])) {
-		return errctx.Wrap("check MIME type for EOL style", svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Can't set '%s': file '%s' has binary mime type property", props.EOLStyle, info.Path)))
+		return &svn.Error{Code: svn.ErrIllegalTarget, Message: fmt.Sprintf("Can't set '%s': file '%s' has binary mime type property", props.EOLStyle, info.Path)}
 	}
 	f, err := os.Open(info.Path)
 	if err != nil {
@@ -1173,7 +1173,7 @@ func checkMergeinfoInheritance(info *Info, canonical []byte) error {
 	if info.Kind != svn.NodeDir && strings.ContainsAny(string(canonical), "*") {
 		for _, line := range strings.Split(string(canonical), "\n") {
 			if strings.Contains(line[strings.LastIndexByte(line, ':')+1:], "*") {
-				return errctx.Wrap("validate file mergeinfo", svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Cannot set non-inheritable mergeinfo on a non-directory ('%s')", info.Path)))
+				return &svn.Error{Code: svn.ErrMergeinfoParseError, Message: fmt.Sprintf("Cannot set non-inheritable mergeinfo on a non-directory ('%s')", info.Path)}
 			}
 		}
 	}
@@ -1195,7 +1195,7 @@ func (database *Database) SetProperty(ctx context.Context, targetPath, name stri
 		return err
 	}
 	if info.Schedule == ScheduleDelete {
-		return errctx.Wrap("check property target schedule", svn.NewError(svn.ErrWCInvalidSchedule, fmt.Sprintf("Can't set properties on '%s': invalid status for updating properties.", info.Path)))
+		return &svn.Error{Code: svn.ErrWCInvalidSchedule, Message: fmt.Sprintf("Can't set properties on '%s': invalid status for updating properties.", info.Path)}
 	}
 	if value != nil {
 		value, err = canonicalWCProperty(info, name, value, force)

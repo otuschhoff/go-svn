@@ -141,14 +141,14 @@ func checkSwitchTarget(ctx context.Context, database *wc.Database, targetPath st
 	if errors.Is(err, svn.ErrWCPathNotFound) {
 		name, _ := filepath.Abs(targetPath)
 		message := fmt.Sprintf("The node '%s' was not found.", name)
-		return errctx.Wrap("locate switch target", svn.NewError(svn.ErrWCPathNotFound, message))
+		return &svn.Error{Code: svn.ErrWCPathNotFound, Message: message}
 	}
 	if err != nil {
 		return errctx.Wrap("read switch target", err)
 	}
 	if target.Schedule == wc.ScheduleAdd && !target.Copied {
 		message := fmt.Sprintf("Cannot switch '%s' because it is not in the repository yet", target.Path)
-		return errctx.Wrap("check switch target schedule", svn.NewError(svn.ErrUnsupportedFeature, message))
+		return &svn.Error{Code: svn.ErrUnsupportedFeature, Message: message}
 	}
 	return nil
 }
@@ -163,7 +163,7 @@ func checkSwitchAncestry(ctx context.Context, database *wc.Database, from, to *r
 			return svn.ErrRAReposRootURLMismatch
 		}
 		message := fmt.Sprintf("'svn switch' does not support switching a working copy to a different repository: Repository UUID '%s' doesn't match expected UUID '%s'", uuid, database.RepositoryUUID())
-		return errctx.Wrap("check switch repository UUID", svn.NewError(svn.ErrRAUUIDMismatch, message))
+		return &svn.Error{Code: svn.ErrRAUUIDMismatch, Message: message}
 	}
 	if ignoreAncestry {
 		return nil
@@ -174,7 +174,7 @@ func checkSwitchAncestry(ctx context.Context, database *wc.Database, from, to *r
 	}
 	if !common.IsValid() {
 		message := fmt.Sprintf("'%s' shares no common ancestry with '%s'", switchURL, targetPath)
-		return errctx.Wrap("check switch ancestry", svn.NewError(svn.ErrClientUnrelatedResources, message))
+		return &svn.Error{Code: svn.ErrClientUnrelatedResources, Message: message}
 	}
 	return nil
 }

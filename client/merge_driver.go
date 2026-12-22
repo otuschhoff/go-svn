@@ -241,7 +241,7 @@ func (m *mergeDriver) scanTargets(ctx context.Context, target *wc.Info) (*mergeS
 		return nil, errctx.Wrap("scan merge target status", err)
 	}
 	if len(missing) > 0 {
-		return nil, errctx.Wrap("check for missing merge subtrees", svn.NewError(svn.ErrClientNotReadyToMerge, "Merge tracking not allowed with missing subtrees; try restoring these items first:\n"+strings.Join(missing, "\n")))
+		return nil, &svn.Error{Code: svn.ErrClientNotReadyToMerge, Message: "Merge tracking not allowed with missing subtrees; try restoring these items first:\n" + strings.Join(missing, "\n")}
 	}
 	return scan, nil
 }
@@ -751,7 +751,7 @@ func (m *mergeDriver) finishRange(ctx context.Context, c *Client, report *mergeR
 			return err
 		}
 		if m.conflicted {
-			return errctx.Wrap("stop merge at conflict", svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("One or more conflicts were produced while merging r%d:%d into\n'%s' --\nresolve all conflicts and rerun the merge to apply the remaining\nunmerged revisions", report.rangeStart, m.end, m.root)))
+			return &svn.Error{Code: svn.ErrWCFoundConflict, Message: fmt.Sprintf("One or more conflicts were produced while merging r%d:%d into\n'%s' --\nresolve all conflicts and rerun the merge to apply the remaining\nunmerged revisions", report.rangeStart, m.end, m.root)}
 		}
 		for _, n := range m.resolved {
 			m.options.Notify(n)

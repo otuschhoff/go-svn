@@ -145,7 +145,7 @@ func (database *Database) lockCommitRoot(ctx context.Context, db *Database, root
 		return nil, err
 	}
 	if !svnpath.URIIsAncestor(baseURL, info.URL) || db.RepositoryRoot() != database.RepositoryRoot() || db.RepositoryUUID() != database.RepositoryUUID() {
-		return nil, errctx.Wrap("check commit roots", svn.NewError(svn.ErrWCNotWorkingCopy, "Are all targets part of the same working copy?"))
+		return nil, &svn.Error{Code: svn.ErrWCNotWorkingCopy, Message: "Are all targets part of the same working copy?"}
 	}
 	return db.AcquireLock(ctx, root, -1)
 }
@@ -219,7 +219,7 @@ func (g *commitGroup) harvest(ctx context.Context, session ra.Session, plan *com
 	for _, target := range g.paths {
 		_, err := g.db.InfoIncludingConflicts(ctx, target)
 		if errors.Is(err, svn.ErrWCPathNotFound) {
-			return errctx.Wrap("validate commit target", svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not under version control", target)))
+			return &svn.Error{Code: svn.ErrIllegalTarget, Message: fmt.Sprintf("'%s' is not under version control", target)}
 		}
 		if err != nil {
 			return err
@@ -341,7 +341,7 @@ func (g *commitGroup) checkCommitMoves(ctx context.Context, session ra.Session, 
 			return err
 		}
 		if g.nodes[other] == nil {
-			return errctx.Wrap("check commit move", svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Cannot commit '%s' because it was moved %s '%s' which is not part of the commit; both sides of the move must be committed together", info.Path, move.direction, move.partner)))
+			return &svn.Error{Code: svn.ErrIllegalTarget, Message: fmt.Sprintf("Cannot commit '%s' because it was moved %s '%s' which is not part of the commit; both sides of the move must be committed together", info.Path, move.direction, move.partner)}
 		}
 		if move.direction == "from" {
 			if err := promoteMoveSource(ctx, session, info, g.nodes[other], anchor, youngest); err != nil {
@@ -404,7 +404,7 @@ func (g *commitGroup) resolveCommitPath(ctx context.Context, node *commitNode) e
 	parent := info
 	for parent.OperationDepth > 0 {
 		if parent != info && parent.OperationDepth == relpathDepth(parent.RelativePath) && g.nodes[parent.RelativePath] == nil {
-			return errctx.Wrap("check commit parent", svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not known to exist in the repository and is not part of the commit, yet its child '%s' is part of the commit", parent.Path, info.Path)))
+			return &svn.Error{Code: svn.ErrIllegalTarget, Message: fmt.Sprintf("'%s' is not known to exist in the repository and is not part of the commit, yet its child '%s' is part of the commit", parent.Path, info.Path)}
 		}
 		parent, err = g.db.Info(ctx, filepath.Dir(parent.Path))
 		if err != nil {
@@ -423,7 +423,7 @@ func (g *commitGroup) recordEdit(ctx context.Context, plan *commitPlan, node *co
 		return svn.ErrUnsupportedFeature
 	}
 	if other := plan.edits[name]; other != nil {
-		return errctx.Wrap("check commit URL", svn.NewError(svn.ErrClientDuplicateCommitURL, fmt.Sprintf("Cannot commit both '%s' and '%s' as they refer to the same URL", other.info.Path, info.Path)))
+		return &svn.Error{Code: svn.ErrClientDuplicateCommitURL, Message: fmt.Sprintf("Cannot commit both '%s' and '%s' as they refer to the same URL", other.info.Path, info.Path)}
 	}
 	plan.edits[name] = node
 	for p := path.Dir(local); p != "."; p = path.Dir(p) {
@@ -637,17 +637,17 @@ func (g *commitGroup) harvestCommit(ctx context.Context, targetPath string, opti
 
 func validateCommitNode(s *Status, info *Info) (bool, error) {
 	if s.Conflicted {
-		return false, errctx.Wrap("validate commit node", svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("Aborting commit: '%s' remains in conflict", s.Path)))
+		return false, &svn.Error{Code: svn.ErrWCFoundConflict, Message: fmt.Sprintf("Aborting commit: '%s' remains in conflict", s.Path)}
 	}
 	if s.NodeStatus == StatusIncomplete {
 		return s.PropertyStatus == StatusModified, nil
 	}
 	if s.NodeStatus == StatusObstructed {
-		return false, errctx.Wrap("validate commit node", svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("Node '%s' has unexpectedly changed kind", s.Path)))
+		return false, &svn.Error{Code: svn.ErrNodeUnexpectedKind, Message: fmt.Sprintf("Node '%s' has unexpectedly changed kind", s.Path)}
 	}
 	if s.NodeStatus == StatusMissing {
 		if info.OperationDepth > 0 && info.OperationDepth == relpathDepth(s.RelativePath) {
-			return false, errctx.Wrap("validate commit node", svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' is scheduled for addition, but is missing", s.Path)))
+			return false, &svn.Error{Code: svn.ErrWCPathNotFound, Message: fmt.Sprintf("'%s' is scheduled for addition, but is missing", s.Path)}
 		}
 		return false, nil
 	}

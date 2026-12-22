@@ -236,7 +236,7 @@ func (client *Client) catBase(ctx context.Context, name string, destination io.W
 		return svn.ErrWCPathNotFound
 	}
 	if info.Kind == svn.NodeDir {
-		return errctx.Wrap("resolve cat target", svn.NewError(svn.ErrClientIsDirectory, fmt.Sprintf("'%s' refers to a directory", info.Path)))
+		return &svn.Error{Code: svn.ErrClientIsDirectory, Message: fmt.Sprintf("'%s' refers to a directory", info.Path)}
 	}
 	base, err := db.OpenTextBase(ctx, name)
 	if err != nil {
@@ -285,7 +285,7 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 		catBaseErr := client.catBase(ctx, name, destination, options)
 		if errors.Is(catBaseErr, svn.ErrWCPathNotFound) || errors.Is(catBaseErr, svn.ErrWCNotWorkingCopy) {
 			abs, _ := filepath.Abs(name)
-			return errctx.Wrap("resolve cat target", svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", abs)))
+			return &svn.Error{Code: svn.ErrUnversionedResource, Message: fmt.Sprintf("'%s' is not under version control", abs)}
 		}
 		return catBaseErr
 	}
@@ -295,7 +295,7 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 	}
 	defer target.close()
 	if target.workingInfo != nil && target.workingInfo.Kind == svn.NodeDir {
-		return errctx.Wrap("resolve cat target", svn.NewError(svn.ErrClientIsDirectory, fmt.Sprintf("'%s' refers to a directory", target.workingInfo.Path)))
+		return &svn.Error{Code: svn.ErrClientIsDirectory, Message: fmt.Sprintf("'%s' refers to a directory", target.workingInfo.Path)}
 	}
 	if target.workingInfo != nil && rev == svn.RevisionWorking {
 		return catWorking(target.workingInfo, destination)
@@ -325,7 +325,7 @@ func (target *resolvedTarget) catRepository(ctx context.Context, targetValue str
 	var contents bytes.Buffer
 	_, properties, err := target.session.GetFile(ctx, target.path, target.revision, &contents, true)
 	if errors.Is(err, svn.ErrFSNotFile) {
-		return errctx.Wrap("resolve cat target", svn.NewError(svn.ErrClientIsDirectory, fmt.Sprintf("URL '%s' refers to a directory", svnpath.URICanonicalize(target.url))))
+		return &svn.Error{Code: svn.ErrClientIsDirectory, Message: fmt.Sprintf("URL '%s' refers to a directory", svnpath.URICanonicalize(target.url))}
 	}
 	if err != nil {
 		return errctx.Wrap("read repository file", err)
@@ -695,7 +695,7 @@ func (target *resolvedTarget) anchorLog(ctx context.Context, younger svn.Revnum)
 		}
 		loc, ok := locations[younger]
 		if !ok {
-			return errctx.Wrap("trace log target", svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("Unable to find repository location for '%s' in revision %d", target.url, younger)))
+			return &svn.Error{Code: svn.ErrClientUnrelatedResources, Message: fmt.Sprintf("Unable to find repository location for '%s' in revision %d", target.url, younger)}
 		}
 		anchor = svnpath.URIJoin(target.repositoryRoot, strings.TrimPrefix(loc, "/"))
 	}
@@ -888,9 +888,9 @@ func (client *Client) readProperties(ctx context.Context, targetValue string, op
 		return regularProps(properties), errctx.Wrap("read directory properties", err)
 	}
 	if get && kind == svn.NodeNone {
-		return nil, errctx.Wrap("check property target", svn.NewError(svn.ErrEntryNotFound, fmt.Sprintf("'%s' does not exist in revision %d", target.url, target.revision)))
+		return nil, &svn.Error{Code: svn.ErrEntryNotFound, Message: fmt.Sprintf("'%s' does not exist in revision %d", target.url, target.revision)}
 	}
-	return nil, errctx.Wrap("check property target", svn.NewError(svn.ErrNodeUnknownKind, fmt.Sprintf("Unknown node kind for '%s'", target.url)))
+	return nil, &svn.Error{Code: svn.ErrNodeUnknownKind, Message: fmt.Sprintf("Unknown node kind for '%s'", target.url)}
 }
 
 // PropGet returns a copy of the named property and whether it exists.

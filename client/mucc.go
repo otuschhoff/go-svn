@@ -325,7 +325,7 @@ func (edit *muccEdit) mkdir(ctx context.Context, allowExisting bool) error {
 	case edit.kind == svn.NodeDir && allowExisting:
 		edit.directory, err = edit.parent.OpenDirectory(ctx, edit.name, edit.base)
 	case edit.kind != svn.NodeNone:
-		return errctx.Wrap("create repository directory", svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("File already exists: path '/%s'", edit.name)))
+		return &svn.Error{Code: svn.ErrFSAlreadyExists, Message: fmt.Sprintf("File already exists: path '/%s'", edit.name)}
 	default:
 		edit.directory, err = edit.parent.AddDirectory(ctx, edit.name, nil)
 	}
@@ -449,7 +449,7 @@ func (client *Client) openEditorSession(ctx context.Context, anchor, change stri
 	}
 	if u := redirectedURL(session); u != "" {
 		_ = session.Close()
-		return nil, errctx.Wrap("open commit session", svn.NewError(svn.ErrRASessionURLMismatch, fmt.Sprintf("Repository moved permanently to '%s'", u)))
+		return nil, &svn.Error{Code: svn.ErrRASessionURLMismatch, Message: fmt.Sprintf("Repository moved permanently to '%s'", u)}
 	}
 	return session, nil
 }
@@ -469,7 +469,7 @@ func (client *Client) DeleteURLs(ctx context.Context, targets []string, revprops
 			return err
 		}
 		if name == "" {
-			return errctx.Wrap("validate deletion URL", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' not within a repository", target)))
+			return &svn.Error{Code: svn.ErrRAIllegalURL, Message: fmt.Sprintf("URL '%s' not within a repository", target)}
 		}
 		if groups[root] == nil {
 			groups[root] = &group{revision: rev}

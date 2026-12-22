@@ -61,7 +61,7 @@ func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string,
 	}
 	if len(sources) > 1 && !dir {
 		if !parents || stat != nil {
-			return errctx.Wrap("check copy destination", svn.NewError(svn.ErrWCNotDirectory, fmt.Sprintf("Path '%s' is not a directory", destination)))
+			return &svn.Error{Code: svn.ErrWCNotDirectory, Message: fmt.Sprintf("Path '%s' is not a directory", destination)}
 		}
 		if err := client.Mkdir(ctx, destination, true); err != nil {
 			return err
@@ -96,7 +96,7 @@ func (client *Client) copySourceToWC(ctx context.Context, source, destination st
 		return client.copyURLToWC(ctx, source, destination, revision, parents, opts)
 	}
 	if move && filepath.Clean(raw) == filepath.Clean(destination) {
-		return errctx.Wrap("check move destination", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move path '%s' into itself", raw)))
+		return &svn.Error{Code: svn.ErrUnsupportedFeature, Message: fmt.Sprintf("Cannot move path '%s' into itself", raw)}
 	}
 	if dir {
 		abs, absErr := filepath.Abs(raw)

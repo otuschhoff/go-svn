@@ -224,7 +224,7 @@ type entriesUpgrade struct {
 
 func upgradeEntries(ctx context.Context, root string, format int, cb *ra.Callbacks, notify func(string, bool)) error {
 	if parent, err := readEntries(filepath.Dir(root)); err == nil && parent[filepath.Base(root)] != nil {
-		return errctx.Wrap("validate legacy upgrade root", svn.NewError(svn.ErrWCInvalidOpOnCwd, fmt.Sprintf("Can't upgrade '%s' as it is not a working copy root", root)))
+		return &svn.Error{Code: svn.ErrWCInvalidOpOnCwd, Message: fmt.Sprintf("Can't upgrade '%s' as it is not a working copy root", root)}
 	}
 	entries, err := readEntries(root)
 	if err != nil {
@@ -408,7 +408,7 @@ func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[
 
 func checkEntriesLog(admin *os.Root) error {
 	if _, err := admin.Lstat("log"); err == nil {
-		return errctx.Wrap("check for pending legacy operations", svn.NewError(svn.ErrWCUnsupportedFormat, "Cannot upgrade with existing logs; run a cleanup operation on this working copy using a client version which is compatible with this working copy's format (such as the version you are upgrading from), then retry the upgrade with the current version"))
+		return &svn.Error{Code: svn.ErrWCUnsupportedFormat, Message: "Cannot upgrade with existing logs; run a cleanup operation on this working copy using a client version which is compatible with this working copy's format (such as the version you are upgrading from), then retry the upgrade with the current version"}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return errctx.Wrap("inspect legacy operations log", err)
 	}
@@ -733,7 +733,7 @@ func (n *entryNode) insertReplaced(ctx context.Context, root string, lower oldLo
 			return entriesFormatErr
 		}
 		if format > 4 {
-			return errctx.Wrap("validate replacement properties", svn.NewError(svn.ErrWCCorrupt, fmt.Sprintf("The properties of '%s' are in an indeterminate state and cannot be upgraded. See issue #2530.", filepath.Join(root, n.rel))))
+			return &svn.Error{Code: svn.ErrWCCorrupt, Message: fmt.Sprintf("The properties of '%s' are in an indeterminate state and cannot be upgraded. See issue #2530.", filepath.Join(root, n.rel))}
 		}
 	}
 	return n.insert(ctx, lower, state, revert, "revert")

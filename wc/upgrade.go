@@ -23,7 +23,7 @@ func checkoutFormat(format int, store *bool) (int, error) {
 			return MaxFormat, nil
 		}
 		if format != MaxFormat {
-			return 0, errctx.Wrap("validate checkout format", svn.NewError(svn.ErrWCUnsupportedFormat, fmt.Sprintf("Working copy format %d does not support the requested capabilities", format)))
+			return 0, &svn.Error{Code: svn.ErrWCUnsupportedFormat, Message: fmt.Sprintf("Working copy format %d does not support the requested capabilities", format)}
 		}
 	}
 	if format == 0 {
@@ -102,7 +102,7 @@ func checkUpgradeRoot(root string) (bool, error) {
 	admin := filepath.Join(root, ".svn")
 	stat, err := os.Lstat(admin)
 	if err != nil {
-		return false, errctx.Wrap("validate upgrade target", svn.NewError(svn.ErrWCInvalidOpOnCwd, fmt.Sprintf("Can't upgrade '%s' as it is not a working copy root", root)))
+		return false, &svn.Error{Code: svn.ErrWCInvalidOpOnCwd, Message: fmt.Sprintf("Can't upgrade '%s' as it is not a working copy root", root)}
 	}
 	if !stat.IsDir() {
 		return false, svn.ErrWCObstructedUpdate
@@ -118,7 +118,7 @@ func checkUpgradeRoot(root string) (bool, error) {
 		return false, errctx.Wrap("inspect working copy database", err)
 	}
 	if _, err = os.Stat(filepath.Join(admin, "entries")); err != nil {
-		return false, errctx.Wrap("validate upgrade target", svn.NewError(svn.ErrWCInvalidOpOnCwd, fmt.Sprintf("Can't upgrade '%s' as it is not a working copy root", root)))
+		return false, &svn.Error{Code: svn.ErrWCInvalidOpOnCwd, Message: fmt.Sprintf("Can't upgrade '%s' as it is not a working copy root", root)}
 	}
 	return true, nil
 }
@@ -235,7 +235,7 @@ func upgradeFormat(target, root string, old, format int) (int, error) {
 		if old < 19 {
 			step = "use a format 18 client, then use 'tools/dev/wc-ng/bump-to-19.py'"
 		}
-		return 0, errctx.Wrap("check upgrade compatibility", svn.NewError(svn.ErrWCUpgradeRequired, fmt.Sprintf("Working copy '%s' is an old development version (format %d); to upgrade it, %s, then use the current client", root, old, step)))
+		return 0, &svn.Error{Code: svn.ErrWCUpgradeRequired, Message: fmt.Sprintf("Working copy '%s' is an old development version (format %d); to upgrade it, %s, then use the current client", root, old, step)}
 	}
 	if old < 29 || old > MaxFormat {
 		return 0, formatError(root, old)
@@ -244,7 +244,7 @@ func upgradeFormat(target, root string, old, format int) (int, error) {
 		format = max(old, CurrentFormat)
 	}
 	if old > format {
-		return 0, errctx.Wrap("check upgrade compatibility", svn.NewError(svn.ErrWCUnsupportedFormat, fmt.Sprintf("Working copy '%s' is already at version 1.15 (format 32) and cannot be downgraded to version 1.8 (format 31)", target)))
+		return 0, &svn.Error{Code: svn.ErrWCUnsupportedFormat, Message: fmt.Sprintf("Working copy '%s' is already at version 1.15 (format 32) and cannot be downgraded to version 1.8 (format 31)", target)}
 	}
 	return format, nil
 }

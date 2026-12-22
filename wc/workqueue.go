@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
@@ -627,7 +626,7 @@ func (database *Database) cleanupTarget(ctx context.Context, target string) (str
 	}
 	info, err := database.Info(ctx, target)
 	if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && info.Kind != svn.NodeDir {
-		return "", errctx.Wrap("check cleanup target", svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy directory", target)))
+		return "", &svn.Error{Code: svn.ErrWCNotWorkingCopy, Message: fmt.Sprintf("'%s' is not a working copy directory", target)}
 	}
 	return target, err
 }

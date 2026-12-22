@@ -39,7 +39,7 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 	}
 	defer target.close()
 	if target.workingInfo != nil && target.workingInfo.Kind != svn.NodeFile {
-		return nil, errctx.Wrap("validate lock target", svn.NewError(svn.ErrWCNotFile, fmt.Sprintf("The node '%s' is not a file", target.workingInfo.Path)))
+		return nil, &svn.Error{Code: svn.ErrWCNotFile, Message: fmt.Sprintf("The node '%s' is not a file", target.workingInfo.Path)}
 	}
 	if err = target.reopenForLock(ctx); err != nil {
 		return nil, err
@@ -106,7 +106,7 @@ func (target *resolvedTarget) unlockToken(ctx context.Context, targetValue strin
 		return "", nil
 	}
 	if info != nil {
-		return "", errctx.Wrap("find working copy lock token", svn.NewError(svn.ErrClientMissingLockToken, fmt.Sprintf("'%s' is not locked in this working copy", targetValue)))
+		return "", &svn.Error{Code: svn.ErrClientMissingLockToken, Message: fmt.Sprintf("'%s' is not locked in this working copy", targetValue)}
 	}
 	lock, err := target.session.GetLock(ctx, target.path)
 	if err != nil {
@@ -150,18 +150,18 @@ func (client *Client) RelocatePrefix(ctx context.Context, target, from, to strin
 		return errctx.Wrap("read relocation target", err)
 	}
 	if info.RelativePath != "" {
-		return errctx.Wrap("validate relocation", svn.NewError(svn.ErrWCInvalidRelocation, "Cannot relocate a path that is not the root of a working copy"))
+		return &svn.Error{Code: svn.ErrWCInvalidRelocation, Message: "Cannot relocate a path that is not the root of a working copy"}
 	}
 	if from == "" {
 		from = info.URL
 	}
 	if !strings.HasPrefix(info.URL, from) {
-		return errctx.Wrap("validate relocation", svn.NewError(svn.ErrWCInvalidRelocation, fmt.Sprintf("'%s' is not a prefix of '%s'", from, info.URL)))
+		return &svn.Error{Code: svn.ErrWCInvalidRelocation, Message: fmt.Sprintf("'%s' is not a prefix of '%s'", from, info.URL)}
 	}
 	suffix := strings.TrimPrefix(info.URL, info.RepositoryRoot)
 	next := strings.TrimSuffix(to+strings.TrimPrefix(info.URL, from), "/")
 	if !strings.HasSuffix(next, suffix) {
-		return errctx.Wrap("validate relocation", svn.NewError(svn.ErrWCInvalidRelocation, fmt.Sprintf("Invalid relocation destination: '%s' (does not point to target)", next)))
+		return &svn.Error{Code: svn.ErrWCInvalidRelocation, Message: fmt.Sprintf("Invalid relocation destination: '%s' (does not point to target)", next)}
 	}
 	root := strings.TrimSuffix(next, suffix)
 	if err := client.Relocate(ctx, target, root); err != nil {
@@ -227,7 +227,7 @@ func (client *Client) Relocate(ctx context.Context, targetPath, repositoryRoot s
 		expected = u
 	}
 	if strings.TrimSuffix(expected, "/") != root && (!strings.HasPrefix(repositoryRoot, "file://localhost/") || strings.Replace(repositoryRoot, "file://localhost/", "file:///", 1) != root) {
-		return errctx.Wrap("validate relocation", svn.NewError(svn.ErrClientInvalidRelocation, fmt.Sprintf("'%s' is not the root of the repository", repositoryRoot)))
+		return &svn.Error{Code: svn.ErrClientInvalidRelocation, Message: fmt.Sprintf("'%s' is not the root of the repository", repositoryRoot)}
 	}
 	if uuid != database.RepositoryUUID() {
 		return fmt.Errorf("%w: repository UUID %s does not match working copy UUID %s", svn.ErrClientInvalidRelocation, uuid, database.RepositoryUUID())

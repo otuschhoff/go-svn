@@ -124,7 +124,7 @@ func (database *Database) modifiedFileExternal(ctx context.Context, targetPath, 
 		if statErr != nil {
 			return nil, errctx.Wrap("inspect file external target", statErr)
 		}
-		return nil, errctx.Wrap("validate file external target", svn.NewError(svn.ErrWCPathFound, fmt.Sprintf("The file external '%s' can not be created because the node exists.", targetPath)))
+		return nil, &svn.Error{Code: svn.ErrWCPathFound, Message: fmt.Sprintf("The file external '%s' can not be created because the node exists.", targetPath)}
 	}
 	if err != nil {
 		return nil, err
@@ -188,9 +188,9 @@ func parseExternals(value, defining string) ([]ExternalDefinition, error) {
 		if err != nil {
 			if defining != "" {
 				if errors.Is(err, svn.ErrClientInvalidExternalsDescription) {
-					return nil, errctx.Wrap("parse svn:externals", svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("Invalid svn:externals property on '%s': %v", defining, err)))
+					return nil, &svn.Error{Code: svn.ErrClientInvalidExternalsDescription, Message: fmt.Sprintf("Invalid svn:externals property on '%s': %v", defining, err)}
 				}
-				return nil, errctx.Wrap("parse svn:externals", svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("Error parsing svn:externals property on '%s': '%s'", defining, line)))
+				return nil, &svn.Error{Code: svn.ErrClientInvalidExternalsDescription, Message: fmt.Sprintf("Error parsing svn:externals property on '%s': '%s'", defining, line)}
 			}
 			return nil, fmt.Errorf("invalid svn:externals line %d: %w", lineNumber+1, err)
 		}
@@ -214,7 +214,7 @@ func parseExternalLine(line string) (ExternalDefinition, error) {
 	remote, local := fields[0], fields[1]
 	// libsvn_wc/externals.c: -r position disambiguates legacy DIR URL.
 	if strings.Contains(remote, "://") && strings.Contains(local, "://") {
-		return ExternalDefinition{}, errctx.Wrap("parse svn:externals", svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("cannot use two absolute URLs ('%s' and '%s') in an external; one must be a path where an absolute or relative URL is checked out to", remote, local)))
+		return ExternalDefinition{}, &svn.Error{Code: svn.ErrClientInvalidExternalsDescription, Message: fmt.Sprintf("cannot use two absolute URLs ('%s' and '%s') in an external; one must be a path where an absolute or relative URL is checked out to", remote, local)}
 	}
 	legacy := revIndex == 1 || revIndex < 0 && strings.Contains(local, "://")
 	if legacy {
@@ -256,13 +256,13 @@ func externalRevisionOption(fields []string) ([]string, svn.Revision, int, error
 
 func externalTarget(local string) (string, error) {
 	if strings.Contains(local, "://") {
-		return "", errctx.Wrap("parse svn:externals", svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("cannot use a URL '%s' as the target directory for an external definition", local)))
+		return "", &svn.Error{Code: svn.ErrClientInvalidExternalsDescription, Message: fmt.Sprintf("cannot use a URL '%s' as the target directory for an external definition", local)}
 	}
 	if path.Clean(local) == "." && !strings.Contains(local, "..") {
 		local = ""
 	}
 	if local == "" || path.IsAbs(local) || strings.Contains("/"+local+"/", "/../") {
-		return "", errctx.Wrap("parse svn:externals", svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("target '%s' is an absolute path or involves '..'", local)))
+		return "", &svn.Error{Code: svn.ErrClientInvalidExternalsDescription, Message: fmt.Sprintf("target '%s' is an absolute path or involves '..'", local)}
 	}
 	local = path.Clean(local)
 	for _, part := range strings.Split(local, "/") {
