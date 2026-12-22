@@ -19,11 +19,6 @@ import (
 
 const protocolVersion = 2
 
-var clientCapabilities = []string{
-	"edit-pipeline", "svndiff1", "accepts-svndiff2", "absent-entries",
-	"depth", "mergeinfo", "log-revprops",
-}
-
 type connection struct {
 	stream             io.ReadWriteCloser
 	reader             *Reader
@@ -45,7 +40,7 @@ type handshakeInfo struct {
 	capabilities  map[string]bool
 }
 
-func svnEndpoint(parsed *url.URL) (address, realmPrefix string) {
+func svnEndpoint(parsed *url.URL) (string, string) {
 	port := strings.TrimLeft(parsed.Port(), "0")
 	if port == "" {
 		port = "3690"
@@ -58,7 +53,7 @@ func dialConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callback
 	host, prefix := svnEndpoint(parsed)
 	stream, err := (&net.Dialer{}).DialContext(ctx, "tcp", host)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("dial svn server %s: %w", host, err)
 	}
 	username, password := "", ""
 	if parsed.User != nil {
@@ -80,7 +75,7 @@ func newConnection(stream io.ReadWriteCloser, callbacks *ra.Callbacks, username,
 	}
 }
 
-func (conn *connection) handshake(ctx context.Context, rawURL string) (info *handshakeInfo, resultErr error) {
+func (conn *connection) handshake(ctx context.Context, rawURL string) (_ *handshakeInfo, resultErr error) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	defer func() { resultErr = normalizeContextError(ctx, resultErr) }()
@@ -102,21 +97,18 @@ func (conn *connection) handshake(ctx context.Context, rawURL string) (info *han
 	if greeting[3].Kind != ListKind {
 		return nil, malformed("server capabilities are not a list")
 	}
-	for _, item := range greeting[3].List {
-		if item.Kind != WordKind {
-			return nil, malformed("server capability is not a word")
-		}
-		negotiated[item.Word] = true
-	}
-	capabilities := make([]Item, 0, len(clientCapabilities))
-	for _, capability := range clientCapabilities {
-		capabilities = append(capabilities, Word(capability))
-	}
-	response := List(Number(protocolVersion), List(capabilities...), String([]byte(rawURL)), String([]byte("go-svn/0")), List())
-	if err := conn.write(response); err != nil {
+	if err = addCapabilities(negotiated, greeting[3].List, "server"); err != nil {
 		return nil, err
 	}
-	if err := conn.authenticate(ctx); err != nil {
+	capabilities := List(
+		Word("edit-pipeline"), Word("svndiff1"), Word("accepts-svndiff2"), Word("absent-entries"),
+		Word("depth"), Word("mergeinfo"), Word("log-revprops"),
+	)
+	response := List(Number(protocolVersion), capabilities, String([]byte(rawURL)), String([]byte("go-svn/0")), List())
+	if err = conn.write(response); err != nil {
+		return nil, err
+	}
+	if err = conn.authenticate(ctx); err != nil {
 		return nil, err
 	}
 	repository, err := conn.readResponse()
@@ -126,34 +118,32 @@ func (conn *connection) handshake(ctx context.Context, rawURL string) (info *han
 	if len(repository) < 3 || repository[0].Kind != StringKind || repository[1].Kind != StringKind || repository[2].Kind != ListKind {
 		return nil, malformed("invalid repository information")
 	}
-	info = &handshakeInfo{
+	if err = addCapabilities(negotiated, repository[2].List, "repository"); err != nil {
+		return nil, err
+	}
+	return &handshakeInfo{
 		uuid: string(repository[0].String), repositoryURL: string(repository[1].String), capabilities: negotiated,
-	}
-	for _, item := range repository[2].List {
-		if item.Kind != WordKind {
-			return nil, malformed("repository capability is not a word")
-		}
-		info.capabilities[item.Word] = true
-	}
-	return info, nil
+	}, nil
 }
 
-func (conn *connection) command(ctx context.Context, name string, parameters ...Item) (result []Item, resultErr error) {
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	defer func() { resultErr = normalizeContextError(ctx, resultErr) }()
-	stop, err := conn.interruptOnCancel(ctx)
-	if err != nil {
-		return nil, err
+func addCapabilities(negotiated map[string]bool, items []Item, source string) error {
+	for _, item := range items {
+		if item.Kind != WordKind {
+			return malformed("%s capability is not a word", source)
+		}
+		negotiated[item.Word] = true
 	}
-	defer stop()
-	if err := conn.write(List(Word(name), List(parameters...))); err != nil {
-		return nil, err
-	}
-	if err := conn.authenticate(ctx); err != nil {
-		return nil, err
-	}
-	return conn.readResponse()
+	return nil
+}
+
+func (conn *connection) command(ctx context.Context, name string, parameters ...Item) ([]Item, error) {
+	var result []Item
+	err := conn.streamCommand(ctx, name, func() error {
+		var err error
+		result, err = conn.readResponse()
+		return err
+	}, parameters...)
+	return result, err
 }
 
 func (conn *connection) streamCommand(ctx context.Context, name string, body func() error, parameters ...Item) (resultErr error) {
