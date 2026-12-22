@@ -583,19 +583,22 @@ func (session *Session) addMergedFileRevisions(ctx context.Context, mainline []f
 			}
 		}
 	}
-	slices.SortStableFunc(result, func(first, second fileRevisionPoint) int {
-		if c := cmp.Compare(first.revision, second.revision); c != 0 {
-			return c
-		}
-		if first.merged == second.merged {
-			return 0
-		}
-		if !first.merged {
-			return -1
-		}
-		return 1
-	})
+	slices.SortStableFunc(result, compareFileRevisions)
 	return result, nil
+}
+
+// Deliver mainline revisions before merged revisions at the same revision number.
+func compareFileRevisions(first, second fileRevisionPoint) int {
+	if order := cmp.Compare(first.revision, second.revision); order != 0 {
+		return order
+	}
+	if first.merged == second.merged {
+		return 0
+	}
+	if first.merged {
+		return 1
+	}
+	return -1
 }
 
 func (session *Session) appendMergedRanges(ctx context.Context, result []fileRevisionPoint, seen map[fs.HistoryEntry]struct{}, source string, ranges mergeinfo.Rangelist, start svn.Revnum) ([]fileRevisionPoint, error) {
@@ -667,16 +670,12 @@ func (session *Session) sendFileRevision(ctx context.Context, point fileRevision
 		}
 	}
 	revprops, err := session.repository.RevisionProps(ctx, point.revision)
+	if err == nil && handler != nil {
+		err = handler(ctx, ra.FileRevision{Path: point.path, Revision: point.revision, RevProps: revprops, PropDiffs: propertyDiff(base.props, props), Merged: point.merged, Delta: deltaReader})
+	}
 	if err != nil {
 		closeTemporaryFile(currentFile)
 		return err
-	}
-	fileRevision := ra.FileRevision{Path: point.path, Revision: point.revision, RevProps: revprops, PropDiffs: propertyDiff(base.props, props), Merged: point.merged, Delta: deltaReader}
-	if handler != nil {
-		if err := handler(ctx, fileRevision); err != nil {
-			closeTemporaryFile(currentFile)
-			return err
-		}
 	}
 	if textChanged {
 		closeTemporaryFile(base.file)
