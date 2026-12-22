@@ -392,19 +392,7 @@ func (q *request) getFile(h http.Header, d *svn.Dirent, props svn.Props, expand 
 			return err
 		}
 		if a.kind == "ver" || a.kind == "rvr" || a.kind == "bc" {
-			var out io.Writer = q
-			if q.r.Method == "HEAD" {
-				out = io.Discard
-			}
-			buf := acquireReportWriter(out)
-			defer releaseReportWriter(buf)
-			h.Set("Content-Type", davxml.Svndiff)
-			h.Set("Vary", davxml.DeltaBase)
-			h.Set(davxml.DeltaBase, base)
-			if err = q.sendDelta(a, delta.NewSvndiffWriter(buf, q.diffVersion(), -1)); err != nil {
-				return err
-			}
-			return buf.Flush()
+			return q.getDelta(h, base, a)
 		}
 	}
 	typ := q.fileHeaders(h, props)

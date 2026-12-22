@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -75,16 +74,6 @@ func (q *request) installPut(p string, kind svn.NodeKind, reader io.Reader, sum 
 		q.w.WriteHeader(http.StatusNoContent)
 	}
 	return nil
-}
-
-func (q *request) stagePutBase(f *os.File, p string, kind svn.NodeKind, base string) error {
-	h := md5.New()
-	if kind == svn.NodeFile {
-		if e := q.tree.FileContents(q.ctx, p, io.MultiWriter(f, h)); e != nil {
-			return fmt.Errorf("read base file %s: %w", p, e)
-		}
-	}
-	return checkMD5(p, "Base checksum mismatch on", base, fmt.Sprintf("%x", h.Sum(nil)))
 }
 
 func stagePutPayload(body io.Reader, diff bool, source io.ReadSeeker, out io.Writer) (string, error) {

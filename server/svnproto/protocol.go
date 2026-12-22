@@ -19,7 +19,7 @@ import (
 )
 
 func wireNumber(value int64) rasvn.Item {
-	return rasvn.Number(uint64(value))
+	return rasvn.Number(uint64(value)) //nolint:gosec // protocol numbers are non-negative sizes and revisions
 }
 
 type connection struct {

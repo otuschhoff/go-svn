@@ -34,17 +34,24 @@ type Item struct {
 	List   []Item
 }
 
+// Number constructs a protocol number item.
 func Number(value uint64) Item { return Item{Kind: NumberKind, Number: value} }
 func revisionItem(revision svn.Revnum) Item {
-	return Number(uint64(revision))
+	return Number(uint64(revision)) //nolint:gosec // invalid revisions are rejected by protocol callers
 }
+
+// Word constructs a protocol word item.
 func Word(value string) Item { return Item{Kind: WordKind, Word: value} }
+
+// String constructs a protocol string item.
 func String(value []byte) Item {
 	if value == nil {
 		value = []byte{}
 	}
 	return Item{Kind: StringKind, String: value}
 }
+
+// List constructs a protocol list item.
 func List(values ...Item) Item { return Item{Kind: ListKind, List: values} }
 
 func parseItemRevnum(item Item) (svn.Revnum, error) {
