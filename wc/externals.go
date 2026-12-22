@@ -2,6 +2,7 @@ package wc
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -11,9 +12,12 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
+// ExternalDefinition describes one svn:externals entry before URL resolution.
 type ExternalDefinition struct {
 	Legacy            bool
 	LocalPath         string
@@ -22,77 +26,52 @@ type ExternalDefinition struct {
 	PegRevision       svn.Revision
 }
 
-func (database *Database) InstallFileExternal(ctx context.Context, targetPath, repositoryRoot, repositoryUUID, repositoryPath string, revision svn.Revnum, properties svn.Props, contents []byte, changedRevision svn.Revnum, changedDate time.Time, changedAuthor string, force bool) error {
+// InstallFileExternal installs or updates a file external, merging compatible local edits.
+// The force flag does not override obstructions or incompatible edits.
+func (database *Database) InstallFileExternal(ctx context.Context, targetPath, repositoryRoot, repositoryUUID, repositoryPath string, revision svn.Revnum, properties svn.Props, contents []byte, changedRevision svn.Revnum, changedDate time.Time, changedAuthor string, _ bool) error {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
 	}
-	var modified *Info
-	if info, err := database.Info(ctx, targetPath); err == nil {
-		if !info.FileExternal {
-			return svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("The file external '%s' cannot overwrite a versioned node", targetPath))
-		}
-		st, err := database.statusForInfo(ctx, info)
-		if err != nil {
-			return err
-		}
-		if st.PropertyStatus == StatusModified || st.Conflicted {
-			return svn.ErrWCLeftLocalMod
-		}
-		if st.TextStatus == StatusModified {
-			if info.Checksum == nil || repositoryUUID != database.RepositoryUUID() || info.RepositoryUUID != repositoryUUID || !propsEqual(info.BaseProperties, properties) || len(properties["svn:special"]) != 0 {
-				return svn.ErrWCLeftLocalMod
-			}
-			modified = info
-		}
-	} else if !errors.Is(err, svn.ErrWCPathNotFound) {
+	modified, err := database.modifiedFileExternal(ctx, targetPath, repositoryUUID, properties)
+	if err != nil {
 		return err
-	} else if _, err := os.Lstat(targetPath); !errors.Is(err, os.ErrNotExist) {
-		if err != nil {
-			return err
-		}
-		return svn.NewError(svn.ErrWCPathFound, fmt.Sprintf("The file external '%s' can not be created because the node exists.", targetPath))
 	}
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-		return err
+	if err = os.MkdirAll(filepath.Dir(targetPath), workingDirectoryMode); err != nil {
+		return fmt.Errorf("create file external parent: %w", err)
 	}
 	sha1Checksum, err := database.installPristineBytes(ctx, contents)
 	if err != nil {
 		return err
 	}
-	if _, err := database.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return err
+	if _, err = database.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return sqlTargetError("begin file external installation for", relpath, err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = database.sql.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
-		}
-	}()
-	// A file external switches independently of its defining directory.
+	editor := &updateEditor{
+		database: database, target: revision, transactionOpen: true,
+		repositoryTarget: relpath, repositoryBase: strings.TrimPrefix(repositoryPath, "/"),
+	}
+	defer editor.rollback(ctx)
+	file := updateFile{editor: editor, path: relpath, props: properties, localModified: modified != nil}
 	var source string
 	if modified != nil && !modified.Checksum.Equal(sha1Checksum) {
-		editor := &updateEditor{database: database, target: revision, repositoryTarget: relpath, repositoryBase: strings.TrimPrefix(repositoryPath, "/"), original: map[string]nodeRow{relpath: {reposPath: modified.RepositoryPath, revision: modified.Revision}}}
+		// A file external switches independently of its defining directory.
+		editor.original = map[string]nodeRow{relpath: {reposPath: modified.RepositoryPath, revision: modified.Revision}}
 		editor.options.SwitchURL = repositoryRoot + "/" + editor.repositoryBase
-		file := updateFile{editor: editor, path: relpath, baseChecksum: modified.Checksum, baseRevision: modified.Revision, baseProps: modified.BaseProperties, workingProps: modified.WorkingProperties, props: properties}
+		file.baseChecksum, file.baseRevision = modified.Checksum, modified.Revision
+		file.baseProps, file.workingProps = modified.BaseProperties, modified.WorkingProperties
 		source, err = file.mergeLocalChanges(ctx, contents)
 		if err != nil {
 			return err
 		}
 	}
-	parent := path.Dir(relpath)
-	if parent == "." {
-		parent = ""
-	}
+	parent := svnpath.RelpathDirname(relpath)
 	changedMicros := int64(0)
 	if !changedDate.IsZero() {
 		changedMicros = changedDate.UnixMicro()
 	}
-	if _, err := database.sql.ExecContext(ctx, `INSERT OR IGNORE INTO REPOSITORY (root, uuid) VALUES (?, ?)`, strings.TrimSuffix(repositoryRoot, "/"), repositoryUUID); err != nil {
-		return err
-	}
-	var repositoryID int64
-	if err := database.sql.QueryRowContext(ctx, `SELECT id FROM REPOSITORY WHERE root=?`, strings.TrimSuffix(repositoryRoot, "/")).Scan(&repositoryID); err != nil {
+	repositoryID, err := database.externalRepositoryID(ctx, repositoryRoot, repositoryUUID)
+	if err != nil {
 		return err
 	}
 	_, err = database.sql.ExecContext(ctx, `INSERT INTO NODES
@@ -103,31 +82,76 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 		revision=excluded.revision, presence='normal', kind='file', properties=excluded.properties, checksum=excluded.checksum,
 		changed_revision=excluded.changed_revision, changed_date=excluded.changed_date, changed_author=excluded.changed_author,
 		file_external=1, translated_size=NULL, last_mod_time=NULL`, database.wcID, relpath, nullableParent(relpath, parent),
-		repositoryID, strings.TrimPrefix(repositoryPath, "/"), revision, propertyBytes(properties), sha1Checksum.Serialize(),
+		repositoryID, editor.repositoryBase, revision, propertyBytes(properties), sha1Checksum.Serialize(),
 		changedRevision, changedMicros, changedAuthor)
 	if err != nil {
+		return sqlTargetError("save file external node", relpath, err)
+	}
+	if _, err = database.sql.ExecContext(ctx, `UPDATE EXTERNALS SET kind='file', repos_id=? WHERE wc_id=? AND local_relpath=?`, repositoryID, database.wcID, relpath); err != nil {
+		return sqlTargetError("update file external registration", relpath, err)
+	}
+	if err = file.enqueueInstall(ctx, source, false); err != nil {
 		return err
 	}
-	if _, err := database.sql.ExecContext(ctx, `UPDATE EXTERNALS SET kind='file', repos_id=? WHERE wc_id=? AND local_relpath=?`, repositoryID, database.wcID, relpath); err != nil {
-		return err
+	if _, err = database.sql.ExecContext(ctx, "COMMIT"); err != nil {
+		return sqlTargetError("commit file external installation for", relpath, err)
 	}
-	if modified == nil || source != "" {
-		if _, err := database.Enqueue(ctx, FileInstallWork(relpath, false, source == "", source)); err != nil {
-			return err
-		}
-		if source != "" {
-			if _, err := database.Enqueue(ctx, FileRemoveWork(source)); err != nil {
-				return err
-			}
-		}
-	}
-	if _, err := database.sql.ExecContext(ctx, "COMMIT"); err != nil {
-		return err
-	}
-	committed = true
+	editor.transactionOpen = false
 	return database.RunWorkQueue(ctx)
 }
 
+// modifiedFileExternal returns the existing file only for mergeable local text changes.
+func (database *Database) modifiedFileExternal(ctx context.Context, targetPath, repositoryUUID string, properties svn.Props) (*Info, error) {
+	info, err := database.Info(ctx, targetPath)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		_, statErr := os.Lstat(targetPath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil, nil
+		}
+		if statErr != nil {
+			return nil, fmt.Errorf("inspect file external target: %w", statErr)
+		}
+		return nil, svn.NewError(svn.ErrWCPathFound, fmt.Sprintf("The file external '%s' can not be created because the node exists.", targetPath))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.FileExternal {
+		return nil, svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("The file external '%s' cannot overwrite a versioned node", targetPath))
+	}
+	st, err := database.statusForInfo(ctx, info)
+	if err != nil {
+		return nil, err
+	}
+	if st.PropertyStatus == StatusModified || st.Conflicted {
+		return nil, svn.ErrWCLeftLocalMod
+	}
+	if st.TextStatus != StatusModified {
+		return nil, nil
+	}
+	if info.Checksum == nil || repositoryUUID != database.RepositoryUUID() || info.RepositoryUUID != repositoryUUID || !propsEqual(info.BaseProperties, properties) || len(properties[props.Special]) != 0 {
+		return nil, svn.ErrWCLeftLocalMod
+	}
+	return info, nil
+}
+
+func (database *Database) externalRepositoryID(ctx context.Context, root, uuid string) (int64, error) {
+	root = strings.TrimSuffix(root, "/")
+	if _, err := database.sql.ExecContext(ctx, `INSERT OR IGNORE INTO REPOSITORY (root, uuid) VALUES (?, ?)`, root, uuid); err != nil {
+		return 0, sqlTargetError("register external repository for", database.wcRoot, err)
+	}
+	var id int64
+	err := database.sql.QueryRowContext(ctx, `SELECT id FROM REPOSITORY WHERE root=?`, root).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, sql.ErrNoRows
+	}
+	if err != nil {
+		return 0, sqlTargetError("look up external repository for", database.wcRoot, err)
+	}
+	return id, nil
+}
+
+// ParseExternals parses URL-first and legacy path-first svn:externals definitions.
 func ParseExternals(value string) ([]ExternalDefinition, error) {
 	return parseExternals(value, "")
 }
@@ -167,22 +191,23 @@ func parseExternalLine(line string) (ExternalDefinition, error) {
 	}
 	var operative svn.Revision
 	revIndex := -1
-	for index := 0; index < len(fields) && index < 2; index++ {
-		if fields[index] == "-r" {
-			if index+1 >= len(fields) {
+	for index := range min(len(fields), 2) {
+		value, ok := strings.CutPrefix(fields[index], "-r")
+		if !ok {
+			continue
+		}
+		next := index + 1
+		if value == "" {
+			if next == len(fields) {
 				return ExternalDefinition{}, errExternalMissingRevision
 			}
-			revIndex = index
-			operative, err = svn.ParseRevision(fields[index+1])
-			fields = append(fields[:index], fields[index+2:]...)
-			break
+			value = fields[next]
+			next++
 		}
-		if strings.HasPrefix(fields[index], "-r") && len(fields[index]) > 2 {
-			revIndex = index
-			operative, err = svn.ParseRevision(fields[index][2:])
-			fields = append(fields[:index], fields[index+1:]...)
-			break
-		}
+		revIndex = index
+		operative, err = svn.ParseRevision(value)
+		fields = append(fields[:index], fields[next:]...)
+		break
 	}
 	if err != nil {
 		return ExternalDefinition{}, err
@@ -196,6 +221,10 @@ func parseExternalLine(line string) (ExternalDefinition, error) {
 		return ExternalDefinition{}, svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("cannot use two absolute URLs ('%s' and '%s') in an external; one must be a path where an absolute or relative URL is checked out to", remote, local))
 	}
 	legacy := revIndex == 1 || revIndex < 0 && strings.Contains(local, "://")
+	return buildExternalDefinition(remote, local, operative, legacy)
+}
+
+func buildExternalDefinition(remote, local string, operative svn.Revision, legacy bool) (ExternalDefinition, error) {
 	if legacy {
 		local, remote = remote, local
 	}
@@ -209,7 +238,7 @@ func parseExternalLine(line string) (ExternalDefinition, error) {
 		return ExternalDefinition{}, svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("target '%s' is an absolute path or involves '..'", local))
 	}
 	local = path.Clean(local)
-	for _, part := range strings.Split(local, "/") {
+	for part := range strings.SplitSeq(local, "/") {
 		if !validCopyName(part) {
 			return ExternalDefinition{}, fmt.Errorf("invalid local path %q", local)
 		}
@@ -236,32 +265,23 @@ func splitExternalFields(line string) ([]string, error) {
 		}
 	}
 	for _, character := range line {
-		if escaped {
+		switch {
+		case escaped:
 			field.WriteRune(character)
 			escaped = false
-			continue
-		}
-		if character == '\\' {
+		case character == '\\':
 			escaped = true
-			continue
-		}
-		if quote != 0 {
-			if character == quote {
-				quote = 0
-			} else {
-				field.WriteRune(character)
-			}
-			continue
-		}
-		if field.Len() == 0 && (character == '\'' || character == '"') {
+		case quote != 0 && character == quote:
+			quote = 0
+		case quote != 0:
+			field.WriteRune(character)
+		case field.Len() == 0 && (character == '\'' || character == '"'):
 			quote = character
-			continue
-		}
-		if unicode.IsSpace(character) {
+		case unicode.IsSpace(character):
 			flush()
-			continue
+		default:
+			field.WriteRune(character)
 		}
-		field.WriteRune(character)
 	}
 	if escaped || quote != 0 {
 		return nil, errExternalUnterminated
@@ -285,6 +305,7 @@ func splitExternalPeg(remote string) (string, svn.Revision, error) {
 	return remote[:index], peg, nil
 }
 
+// External describes an external registered in the working copy database.
 type External struct {
 	LocalPath           string
 	ParentPath          string
@@ -299,13 +320,14 @@ type External struct {
 	Peg                 svn.Revision
 }
 
+// Externals lists registrations in local path order.
 func (database *Database) Externals(ctx context.Context) ([]External, error) {
 	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath, parent_relpath, COALESCE(repos_id, 0),
 		presence, kind, def_local_relpath, def_repos_relpath,
 		COALESCE(def_operational_revision, ''), COALESCE(def_revision, '')
 		FROM EXTERNALS WHERE wc_id = ? ORDER BY local_relpath`, database.wcID)
 	if err != nil {
-		return nil, err
+		return nil, sqlTargetError("query externals in", database.wcRoot, err)
 	}
 	defer func() { _ = rows.Close() }()
 	var result []External
@@ -313,34 +335,16 @@ func (database *Database) Externals(ctx context.Context) ([]External, error) {
 		var external External
 		var kind string
 		var operative, peg string
-		if err := rows.Scan(&external.LocalPath, &external.ParentPath, &external.RepositoryID, &external.Presence, &kind, &external.DefinitionPath, &external.DefinitionReposPath, &operative, &peg); err != nil {
-			return nil, err
+		if err = rows.Scan(&external.LocalPath, &external.ParentPath, &external.RepositoryID, &external.Presence, &kind, &external.DefinitionPath, &external.DefinitionReposPath, &operative, &peg); err != nil {
+			return nil, sqlTargetError("read external in", database.wcRoot, err)
 		}
-		if operative != "" {
-			external.Operative, err = svn.ParseRevision(operative)
-			if err != nil {
-				return nil, svn.Wrap(svn.ErrWCCorrupt, "external operative revision: "+err.Error(), err)
-			}
-			if external.Operative.Kind == svn.RevisionNumber {
-				external.OperativeRevision = external.Operative.Number
-			} else {
-				external.OperativeRevision = svn.InvalidRevnum
-			}
-		} else {
-			external.OperativeRevision = svn.InvalidRevnum
+		external.Operative, external.OperativeRevision, err = storedExternalRevision(operative)
+		if err != nil {
+			return nil, svn.Wrap(svn.ErrWCCorrupt, "external operative revision: "+err.Error(), err)
 		}
-		if peg != "" {
-			external.Peg, err = svn.ParseRevision(peg)
-			if err != nil {
-				return nil, svn.Wrap(svn.ErrWCCorrupt, "external peg revision: "+err.Error(), err)
-			}
-			if external.Peg.Kind == svn.RevisionNumber {
-				external.PegRevision = external.Peg.Number
-			} else {
-				external.PegRevision = svn.InvalidRevnum
-			}
-		} else {
-			external.PegRevision = svn.InvalidRevnum
+		external.Peg, external.PegRevision, err = storedExternalRevision(peg)
+		if err != nil {
+			return nil, svn.Wrap(svn.ErrWCCorrupt, "external peg revision: "+err.Error(), err)
 		}
 		external.Kind, err = svn.ParseNodeKind(kind)
 		if err != nil {
@@ -351,17 +355,28 @@ func (database *Database) Externals(ctx context.Context) ([]External, error) {
 	return result, rows.Err()
 }
 
+func storedExternalRevision(value string) (svn.Revision, svn.Revnum, error) {
+	if value == "" {
+		return svn.Revision{}, svn.InvalidRevnum, nil
+	}
+	revision, err := svn.ParseRevision(value)
+	if revision.Kind == svn.RevisionNumber {
+		return revision, revision.Number, err
+	}
+	return revision, svn.InvalidRevnum, err
+}
+
 // ExternalPath rejects paths through symlinks and working copy metadata.
 func (database *Database) ExternalPath(local string) (string, error) {
 	name := database.wcRoot
-	for _, part := range strings.Split(local, "/") {
+	for part := range strings.SplitSeq(local, "/") {
 		if !validCopyName(part) {
 			return "", svn.ErrBadFilename
 		}
 		name = filepath.Join(name, part)
 		stat, err := os.Lstat(name)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", err
+			return "", fmt.Errorf("inspect external path component: %w", err)
 		}
 		if err == nil && stat.Mode()&os.ModeSymlink != 0 {
 			return "", svn.ErrWCObstructedUpdate
@@ -370,25 +385,24 @@ func (database *Database) ExternalPath(local string) (string, error) {
 	return name, nil
 }
 
-// RemoveDirectoryExternal detaches a clean nested WC, leaving unversioned
-// files and independently registered child externals in place.
-func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
+// Close the nested working copy before removing any of its files.
+func directoryExternalPaths(ctx context.Context, targetPath string) ([]*Status, error) {
 	for _, dir := range []string{targetPath, filepath.Join(targetPath, ".svn")} {
 		st, err := os.Lstat(dir)
-		if errors.Is(err, os.ErrNotExist) || err == nil && !st.IsDir() {
-			return svn.ErrWCObstructedUpdate
-		}
-		if err != nil {
-			return err
+		switch {
+		case errors.Is(err, os.ErrNotExist), err == nil && !st.IsDir():
+			return nil, svn.ErrWCObstructedUpdate
+		case err != nil:
+			return nil, fmt.Errorf("inspect directory external: %w", err)
 		}
 	}
 	nested, err := Open(ctx, targetPath, Options{})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if nested.RootPath() != targetPath {
 		_ = nested.Close()
-		return svn.ErrWCObstructedUpdate
+		return nil, svn.ErrWCObstructedUpdate
 	}
 	var paths []*Status
 	err = nested.Status(ctx, targetPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *Status) error {
@@ -400,15 +414,23 @@ func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
 				paths = append(paths, s)
 				return nil
 			}
+		case StatusNone, StatusModified, StatusAdded, StatusDeleted, StatusReplaced, StatusObstructed, StatusConflicted, StatusIncomplete:
 		}
 		return svn.NewError(svn.ErrClientModified, fmt.Sprintf("%s has local modifications", s.Path))
 	})
 	closeErr := nested.Close()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if closeErr != nil {
-		return closeErr
+	return paths, closeErr
+}
+
+// RemoveDirectoryExternal detaches a clean nested WC, leaving unversioned
+// files and independently registered child externals in place.
+func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
+	paths, err := directoryExternalPaths(ctx, targetPath)
+	if err != nil {
+		return err
 	}
 	for i := len(paths) - 1; i >= 0; i-- {
 		s := paths[i]
@@ -416,16 +438,17 @@ func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
 			if s.Path != targetPath {
 				_ = removeDirectory(s.Path, false)
 			}
-		} else if err := removeFile(s.Path); err != nil {
+		} else if err = removeFile(s.Path); err != nil {
 			return err
 		}
 	}
-	if err := os.RemoveAll(filepath.Join(targetPath, ".svn")); err != nil {
-		return err
+	if err = os.RemoveAll(filepath.Join(targetPath, ".svn")); err != nil {
+		return fmt.Errorf("remove external administrative directory: %w", err)
 	}
 	return removeDirectory(targetPath, false)
 }
 
+// RemoveExternal removes a registered external, protecting local file edits unless forced.
 func (database *Database) RemoveExternal(ctx context.Context, external External, force bool) error {
 	targetPath, err := database.ExternalPath(external.LocalPath)
 	if err != nil {
@@ -433,42 +456,55 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	}
 	_, statErr := os.Lstat(targetPath)
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return statErr
+		return fmt.Errorf("inspect external before removal: %w", statErr)
 	}
-	if external.Kind == svn.NodeFile {
-		info, err := database.Info(ctx, targetPath)
-		if errors.Is(err, svn.ErrWCPathNotFound) && errors.Is(statErr, os.ErrNotExist) {
-			return nil
+	switch {
+	case external.Kind == svn.NodeFile:
+		remove, checkErr := database.canRemoveFileExternal(ctx, targetPath, errors.Is(statErr, os.ErrNotExist), force)
+		if checkErr != nil || !remove {
+			return checkErr
 		}
-		if err != nil {
+		if _, err = database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND file_external=1`, database.wcID, external.LocalPath); err != nil {
+			return sqlTargetError("delete file external node", external.LocalPath, err)
+		}
+		if err = removeFile(targetPath); err != nil {
 			return err
 		}
-		if !info.FileExternal {
-			if info.Presence == PresenceNotPresent {
-				return nil
-			}
-			return svn.ErrWCObstructedUpdate
-		}
-		if !force {
-			status, statusErr := database.statusForInfo(ctx, info)
-			if statusErr != nil {
-				return statusErr
-			}
-			if status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted {
-				return svn.NewError(svn.ErrWCLeftLocalMod, fmt.Sprintf("modified file external %s", targetPath))
-			}
-		}
-		if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND file_external=1`, database.wcID, external.LocalPath); err != nil {
-			return err
-		}
-		if err := removeFile(targetPath); err != nil {
-			return err
-		}
-	} else if statErr == nil {
-		if err := RemoveDirectoryExternal(ctx, targetPath); err != nil {
+	case statErr == nil:
+		if err = RemoveDirectoryExternal(ctx, targetPath); err != nil {
 			return err
 		}
 	}
 	_, err = database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath)
-	return err
+	if err != nil {
+		return sqlTargetError("delete external registration", external.LocalPath, err)
+	}
+	return nil
+}
+
+func (database *Database) canRemoveFileExternal(ctx context.Context, targetPath string, missing, force bool) (bool, error) {
+	info, err := database.Info(ctx, targetPath)
+	if missing && errors.Is(err, svn.ErrWCPathNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.FileExternal {
+		if info.Presence == PresenceNotPresent {
+			return false, nil
+		}
+		return false, svn.ErrWCObstructedUpdate
+	}
+	if force {
+		return true, nil
+	}
+	status, err := database.statusForInfo(ctx, info)
+	if err != nil {
+		return false, err
+	}
+	if status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted {
+		return false, svn.NewError(svn.ErrWCLeftLocalMod, fmt.Sprintf("modified file external %s", targetPath))
+	}
+	return true, nil
 }
