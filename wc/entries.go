@@ -2,6 +2,7 @@ package wc
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -413,12 +414,18 @@ func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[
 	return nil
 }
 
+// An entry's layers share paths and metadata but can have different origins.
+type entryNode struct {
+	upgrade              *entriesUpgrade
+	admin                *os.Root
+	entry                oldEntry
+	rel, dir, base, path string
+	parent               oldLocation
+	changed              any
+}
+
 func (u *entriesUpgrade) node(ctx context.Context, admin *os.Root, rel string, e oldEntry, parent oldLocation, missing bool) (oldLocation, error) {
-	db := u.db
-	kind, name, schedule := e["kind"], e["name"], e["schedule"]
-	dir, base := svnpath.RelpathSplit(rel)
-	parentRel := nullableParent(rel, dir)
-	path, ok := svnpath.URISkipAncestor(db.repository.Root, e["url"])
+	path, ok := svnpath.URISkipAncestor(u.db.repository.Root, e["url"])
 	if !ok {
 		return parent, svn.NewError(svn.ErrWCCorrupt, e["url"])
 	}
@@ -429,19 +436,40 @@ func (u *entriesUpgrade) node(ctx context.Context, admin *os.Root, rel string, e
 		}
 		path = strings.TrimPrefix(parts[2], "/")
 	}
+	dir, base := svnpath.RelpathSplit(rel)
+	n := entryNode{upgrade: u, admin: admin, entry: e, rel: rel, dir: dir, base: base, path: path, parent: parent}
+	loc, lower, err := n.locations()
+	if err != nil {
+		return loc, err
+	}
+	props, work, revert, err := e.properties(admin)
+	if err != nil {
+		return loc, err
+	}
+	if err := n.datesAndLock(ctx); err != nil {
+		return loc, err
+	}
+	if err := n.insertLayers(ctx, loc, lower, missing, props, revert); err != nil {
+		return loc, err
+	}
+	return loc, n.actual(ctx, work, props)
+}
+
+func (n *entryNode) locations() (oldLocation, oldLocation, error) {
+	e, parent := n.entry, n.parent
 	loc := parent
-	loc.origin = path
+	loc.origin = n.path
 	loc.revision = e["revision"]
 	if parent.depth > 0 {
-		loc.origin = svnpath.RelpathJoin(parent.origin, base)
+		loc.origin = svnpath.RelpathJoin(parent.origin, n.base)
 		loc.revision = parent.revision
 	}
 	lower := loc
-	depth := relpathDepth(rel)
-	switch schedule {
+	depth := relpathDepth(n.rel)
+	switch e["schedule"] {
 	case "delete":
 		if parent.depth > 0 && parent.deleted == 0 && e["copied"] != "" {
-			loc = oldLocation{origin: path, revision: e["revision"], deleted: parent.depth}
+			loc = oldLocation{origin: n.path, revision: e["revision"], deleted: parent.depth}
 		}
 		if loc.deleted == 0 {
 			loc.deleted = depth
@@ -449,143 +477,184 @@ func (u *entriesUpgrade) node(ctx context.Context, admin *os.Root, rel string, e
 	case "add", "replace":
 		loc.depth = depth
 		loc.revision = e["copyfrom-rev"]
-		if e["copyfrom-url"] != "" {
-			loc.origin, ok = svnpath.URISkipAncestor(db.repository.Root, e["copyfrom-url"])
-			if !ok {
-				return loc, svn.ErrWCCorrupt
-			}
-			if parent.depth > 0 && loc.origin == lower.origin && loc.revision == lower.revision {
-				loc.depth = parent.depth
-			}
-		} else {
+		if e["copyfrom-url"] == "" {
 			loc.origin = ""
+			break
+		}
+		var ok bool
+		loc.origin, ok = svnpath.URISkipAncestor(n.upgrade.db.repository.Root, e["copyfrom-url"])
+		if !ok {
+			return loc, lower, svn.ErrWCCorrupt
+		}
+		if parent.depth > 0 && loc.origin == lower.origin && loc.revision == lower.revision {
+			loc.depth = parent.depth
 		}
 	case "", "normal":
 	default:
-		return loc, svn.ErrWCCorrupt
+		return loc, lower, svn.ErrWCCorrupt
 	}
-	presence := "normal"
+	return loc, lower, nil
+}
+
+func (e oldEntry) presence(missing bool) string {
 	switch {
 	case e["depth"] == "exclude":
-		presence = "excluded"
+		return "excluded"
 	case e["absent"] != "":
-		presence = "server-excluded"
-	case e["deleted"] != "" && schedule != "add":
-		presence = "not-present"
+		return "server-excluded"
+	case e["deleted"] != "" && e["schedule"] != "add":
+		return "not-present"
 	case missing || e["incomplete"] != "":
-		presence = "incomplete"
+		return "incomplete"
 	}
-	propBase, propWork, propRevert := "dir-prop-base", "dir-props", "dir-prop-revert"
-	depthWord := e["depth"]
-	if kind == "file" {
-		propBase = "prop-base/" + name + ".svn-base"
-		propWork = "props/" + name + ".svn-work"
-		propRevert = "prop-base/" + name + ".svn-revert"
-		depthWord = ""
-	} else if depthWord == "" {
-		depthWord = "infinity"
+	return "normal"
+}
+
+func (e oldEntry) properties(admin *os.Root) (svn.Props, svn.Props, svn.Props, error) {
+	name := e["name"]
+	if e["kind"] != "file" && name != "" {
+		return nil, nil, nil, nil
 	}
-	var work, props, revert svn.Props
-	var err error
-	if kind == "file" || name == "" {
-		props, err = oldProps(admin, propBase)
-		if err != nil {
-			return loc, err
-		}
-		work, err = oldProps(admin, propWork)
-		if err != nil {
-			return loc, err
-		}
-		revert, err = oldProps(admin, propRevert)
-		if err != nil {
-			return loc, err
-		}
+	base, work, revert := "dir-prop-base", "dir-props", "dir-prop-revert"
+	if e["kind"] == "file" {
+		base = "prop-base/" + name + ".svn-base"
+		work = "props/" + name + ".svn-work"
+		revert = "prop-base/" + name + ".svn-revert"
 	}
-	var changed, locked any
-	for k, dst := range map[string]*any{"committed-date": &changed, "lock-creation-date": &locked} {
+	props, err := oldProps(admin, base)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	working, err := oldProps(admin, work)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	reverted, err := oldProps(admin, revert)
+	return props, working, reverted, err
+}
+
+func (n *entryNode) datesAndLock(ctx context.Context) error {
+	e, db := n.entry, n.upgrade.db
+	var locked any
+	for k, dst := range map[string]*any{"committed-date": &n.changed, "lock-creation-date": &locked} {
 		if v := e[k]; v != "" {
 			t, err := svn.ParseDate(v)
 			if err != nil {
-				return loc, err
+				return err
 			}
 			*dst = t.UnixMicro()
 		}
 	}
 	if e["lock-token"] != "" {
-		if _, err := db.sql.ExecContext(ctx, "INSERT INTO LOCK VALUES(?,?,?,?,?,?)", db.repository.ID, path, e["lock-token"], e["lock-owner"], e["lock-comment"], locked); err != nil {
-			return loc, err
+		if _, err := db.sql.ExecContext(ctx, "INSERT INTO LOCK VALUES(?,?,?,?,?,?)", db.repository.ID, n.path, e["lock-token"], e["lock-owner"], e["lock-comment"], locked); err != nil {
+			return sqlError("store migrated lock", err)
 		}
 	}
-	insert := func(layer oldLocation, state string, p svn.Props, suffix string) error {
-		var sum, repoID, repoPath, revision, properties, external, iprops any
-		if layer.revision != "" && state != "base-deleted" {
-			repoID, repoPath, revision = db.repository.ID, layer.origin, layer.revision
-			if layer.depth == 0 && layer.origin != "" && (rel == "" || layer.origin != svnpath.RelpathJoin(parent.origin, base)) {
-				iprops = []byte("()")
-			}
-			if kind == "file" && state == "normal" {
-				data, err := admin.ReadFile("text-base/" + name + ".svn-" + suffix)
-				if err != nil {
-					return err
-				}
-				if suffix == "base" && e["checksum"] != "" && !strings.EqualFold(e["checksum"], svn.Sum(svn.ChecksumMD5, data).Hex()) {
-					return svn.NewError(svn.ErrChecksumMismatch, rel)
-				}
-				hash, err := db.installPristineBytes(ctx, data)
-				if err != nil {
-					return err
-				}
-				sum = hash.Serialize()
-			}
-		}
-		if e["file-external"] != "" {
-			external = 1
-		}
-		if state == "normal" || state == "incomplete" {
-			properties = propertyBytes(p)
-		}
-		_, err := db.sql.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,parent_relpath,op_depth,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author,file_external,inherited_props)
- VALUES(?,?,?,?,?,?,?,?,?,?,NULLIF(?,''),?,NULLIF(?,''),?,NULLIF(?,''),?,?)`, db.wcID, rel, parentRel, layer.depth, repoID, repoPath, revision, state, kind, properties, depthWord, sum, e["committed-rev"], changed, e["last-author"], external, iprops)
-		return err
+	return nil
+}
+
+func (n *entryNode) insert(ctx context.Context, layer oldLocation, state string, p svn.Props, suffix string) error {
+	db, e, rel := n.upgrade.db, n.entry, n.rel
+	kind, parentRel := e["kind"], nullableParent(rel, n.dir)
+	depthWord := cmp.Or(e["depth"], "infinity")
+	if kind == "file" {
+		depthWord = ""
 	}
+	var sum, repoID, repoPath, revision, properties, external, iprops any
+	if layer.revision != "" && state != "base-deleted" {
+		repoID, repoPath, revision = db.repository.ID, layer.origin, layer.revision
+		if layer.depth == 0 && layer.origin != "" && (rel == "" || layer.origin != svnpath.RelpathJoin(n.parent.origin, n.base)) {
+			iprops = []byte("()")
+		}
+	}
+	if layer.revision != "" && kind == "file" && state == "normal" {
+		checksum, err := n.pristine(ctx, suffix)
+		if err != nil {
+			return err
+		}
+		sum = checksum
+	}
+	if e["file-external"] != "" {
+		external = 1
+	}
+	if state == "normal" || state == "incomplete" {
+		properties = propertyBytes(p)
+	}
+	_, err := db.sql.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,parent_relpath,op_depth,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author,file_external,inherited_props)
+ VALUES(?,?,?,?,?,?,?,?,?,?,NULLIF(?,''),?,NULLIF(?,''),?,NULLIF(?,''),?,?)`, db.wcID, rel, parentRel, layer.depth, repoID, repoPath, revision, state, kind, properties, depthWord, sum, e["committed-rev"], n.changed, e["last-author"], external, iprops)
+	return sqlError("insert migrated node layer", err)
+}
+
+func (n *entryNode) pristine(ctx context.Context, suffix string) (string, error) {
+	e := n.entry
+	data, err := n.admin.ReadFile("text-base/" + e["name"] + ".svn-" + suffix)
+	if err != nil {
+		return "", fmt.Errorf("read legacy pristine text: %w", err)
+	}
+	if suffix == "base" && e["checksum"] != "" && !strings.EqualFold(e["checksum"], svn.Sum(svn.ChecksumMD5, data).Hex()) {
+		return "", svn.NewError(svn.ErrChecksumMismatch, n.rel)
+	}
+	hash, err := n.upgrade.db.installPristineBytes(ctx, data)
+	if err != nil {
+		return "", err
+	}
+	return hash.Serialize(), nil
+}
+
+func (n *entryNode) replacedPresence(missing bool, revert svn.Props) (string, error) {
+	e := n.entry
+	switch {
+	case e["deleted"] != "":
+		return "not-present", nil
+	case missing:
+		return "incomplete", nil
+	case revert == nil && e["copyfrom-url"] != "":
+		format, err := entriesFormat(filepath.Dir(n.admin.Name()))
+		if err != nil {
+			return "", err
+		}
+		if format > 4 {
+			return "", svn.NewError(svn.ErrWCCorrupt, fmt.Sprintf("The properties of '%s' are in an indeterminate state and cannot be upgraded. See issue #2530.", filepath.Join(n.upgrade.root, n.rel)))
+		}
+	}
+	return "normal", nil
+}
+
+func (n *entryNode) insertLayers(ctx context.Context, loc, lower oldLocation, missing bool, props, revert svn.Props) error {
+	e := n.entry
+	schedule := e["schedule"]
 	if schedule == "replace" || e["deleted"] != "" && schedule == "add" {
-		state := "normal"
-		switch {
-		case e["deleted"] != "":
-			state = "not-present"
-		case missing:
-			state = "incomplete"
-		case revert == nil && e["copyfrom-url"] != "":
-			format, err := entriesFormat(filepath.Dir(admin.Name()))
-			if err != nil {
-				return loc, err
-			}
-			if format > 4 {
-				return loc, svn.NewError(svn.ErrWCCorrupt, fmt.Sprintf("The properties of '%s' are in an indeterminate state and cannot be upgraded. See issue #2530.", filepath.Join(u.root, rel)))
-			}
+		state, err := n.replacedPresence(missing, revert)
+		if err != nil {
+			return err
 		}
 		if lower.depth == loc.depth {
 			lower.depth = 0
-			lower.origin = path
+			lower.origin = n.path
 			lower.revision = e["revision"]
 		}
-		if err := insert(lower, state, revert, "revert"); err != nil {
-			return loc, err
+		if err := n.insert(ctx, lower, state, revert, "revert"); err != nil {
+			return err
 		}
 	}
 	if loc.revision == "" {
 		e["committed-rev"] = ""
 		e["last-author"] = ""
-		changed = nil
+		n.changed = nil
 	}
-	if err := insert(loc, presence, props, "base"); err != nil {
-		return loc, err
+	presence := e.presence(missing)
+	if err := n.insert(ctx, loc, presence, props, "base"); err != nil {
+		return err
 	}
 	if loc.deleted != 0 && presence != "excluded" {
-		if err := insert(oldLocation{depth: loc.deleted}, "base-deleted", nil, ""); err != nil {
-			return loc, err
-		}
+		return n.insert(ctx, oldLocation{depth: loc.deleted}, "base-deleted", nil, "")
 	}
+	return nil
+}
+
+func (n *entryNode) actual(ctx context.Context, work, props svn.Props) error {
+	e, db := n.entry, n.upgrade.db
+	var err error
 	var actual, conflict []byte
 	if work != nil && !propsEqual(work, props) {
 		actual = propertyBytes(work)
@@ -594,16 +663,16 @@ func (u *entriesUpgrade) node(ctx context.Context, admin *os.Root, rel string, e
 		if e[k] == "" {
 			return ""
 		}
-		return svnpath.RelpathJoin(dir, e[k])
+		return svnpath.RelpathJoin(n.dir, e[k])
 	}
 	if e["conflict-old"] != "" || e["prop-reject-file"] != "" || e["conflict-wrk"] != "" || e["conflict-new"] != "" {
 		conflict, err = oldConflict(marker("conflict-old"), marker("conflict-wrk"), marker("conflict-new"), marker("prop-reject-file"), nil)
 		if err != nil {
-			return loc, err
+			return err
 		}
 	}
 	if actual != nil || conflict != nil || e["changelist"] != "" {
-		_, err = db.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties,changelist,conflict_data) VALUES(?,?,?,?,NULLIF(?,''),?)`, db.wcID, rel, parentRel, actual, e["changelist"], conflict)
+		_, err = db.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties,changelist,conflict_data) VALUES(?,?,?,?,NULLIF(?,''),?)`, db.wcID, n.rel, nullableParent(n.rel, n.dir), actual, e["changelist"], conflict)
 	}
-	return loc, err
+	return sqlError("store migrated working node", err)
 }
