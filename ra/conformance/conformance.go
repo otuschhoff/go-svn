@@ -19,6 +19,8 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Fixture describes the repository state checked by Run. Open must accept
+// *testing.T and return a fresh ra.Session or a type implementing it.
 type Fixture struct {
 	Open       any
 	RootURL    string
@@ -36,12 +38,27 @@ type Fixture struct {
 	InheritVal string
 }
 
+// Run checks read operations, opening a separate session for each subtest.
 func Run(t *testing.T, fixture Fixture) {
 	t.Helper()
+	fixture.runMetadataTests(t)
+	fixture.runTreeTests(t)
+	fixture.runHistoryTests(t)
+	fixture.runEditorTests(t)
+}
+
+func closeSession(t *testing.T, session ra.Session) {
+	t.Helper()
+	if err := session.Close(); err != nil {
+		t.Errorf("close session: %v", err)
+	}
+}
+
+func (fixture Fixture) runMetadataTests(t *testing.T) {
 	t.Run("Identity", func(t *testing.T) {
 		session := open(t, fixture)
-		defer session.Close()
-		ctx := context.Background()
+		defer closeSession(t, session)
+		ctx := t.Context()
 		if root, err := session.RepositoryRoot(ctx); err != nil || root != fixture.RootURL {
 			t.Fatalf("root=%q error=%v", root, err)
 		}
@@ -51,47 +68,58 @@ func Run(t *testing.T, fixture Fixture) {
 		if latest, err := session.LatestRevision(ctx); err != nil || latest != fixture.Latest {
 			t.Fatalf("latest=%d error=%v", latest, err)
 		}
-		childURL := fixture.RootURL + "/" + path.Dir(fixture.FilePath)
-		if err := session.Reparent(ctx, childURL); err != nil || session.URL() != childURL {
-			t.Fatalf("reparent child URL=%q error=%v", session.URL(), err)
-		}
-		if err := session.Reparent(ctx, fixture.RootURL); err != nil || session.URL() != fixture.RootURL {
-			t.Fatalf("reparent root URL=%q error=%v", session.URL(), err)
-		}
-		if err := session.Reparent(ctx, "invalid://outside/repository"); !errors.Is(err, svn.ErrRAIllegalURL) {
-			t.Fatalf("outside reparent error=%v", err)
-		}
+		fixture.checkReparent(t, session)
 	})
 
 	t.Run("RevisionMetadata", func(t *testing.T) {
 		session := open(t, fixture)
-		defer session.Close()
-		ctx := context.Background()
-		if props, err := session.RevProps(ctx, 0); err != nil || props == nil {
-			t.Fatalf("r0 props=%v error=%v", props, err)
-		}
-		props, err := session.RevProps(ctx, fixture.Latest)
-		if err != nil || string(props[fixture.RevProp]) != fixture.RevValue {
-			t.Fatalf("latest props=%v error=%v", props, err)
-		}
-		value, found, err := session.RevProp(ctx, fixture.Latest, fixture.RevProp)
-		if err != nil || !found || string(value) != fixture.RevValue {
-			t.Fatalf("revprop=%q found=%v error=%v", value, found, err)
-		}
-		if _, found, err := session.RevProp(ctx, fixture.Latest, "go-svn:missing"); err != nil || found {
-			t.Fatalf("missing revprop found=%v error=%v", found, err)
-		}
+		defer closeSession(t, session)
+		fixture.checkRevProps(t, session)
 		if !fixture.LatestTime.IsZero() {
-			if revision, err := session.DatedRevision(ctx, fixture.LatestTime); err != nil || revision != fixture.Latest {
+			if revision, err := session.DatedRevision(t.Context(), fixture.LatestTime); err != nil || revision != fixture.Latest {
 				t.Fatalf("dated revision=%d error=%v", revision, err)
 			}
 		}
 	})
+}
 
+func (fixture Fixture) checkReparent(t *testing.T, session ra.Session) {
+	ctx := t.Context()
+	childURL := fixture.RootURL + "/" + path.Dir(fixture.FilePath)
+	if err := session.Reparent(ctx, childURL); err != nil || session.URL() != childURL {
+		t.Fatalf("reparent child URL=%q error=%v", session.URL(), err)
+	}
+	if err := session.Reparent(ctx, fixture.RootURL); err != nil || session.URL() != fixture.RootURL {
+		t.Fatalf("reparent root URL=%q error=%v", session.URL(), err)
+	}
+	if err := session.Reparent(ctx, "invalid://outside/repository"); !errors.Is(err, svn.ErrRAIllegalURL) {
+		t.Fatalf("outside reparent error=%v", err)
+	}
+}
+
+func (fixture Fixture) checkRevProps(t *testing.T, session ra.Session) {
+	ctx := t.Context()
+	if props, err := session.RevProps(ctx, 0); err != nil || props == nil {
+		t.Fatalf("r0 props=%v error=%v", props, err)
+	}
+	props, err := session.RevProps(ctx, fixture.Latest)
+	if err != nil || string(props[fixture.RevProp]) != fixture.RevValue {
+		t.Fatalf("latest props=%v error=%v", props, err)
+	}
+	value, found, err := session.RevProp(ctx, fixture.Latest, fixture.RevProp)
+	if err != nil || !found || string(value) != fixture.RevValue {
+		t.Fatalf("revprop=%q found=%v error=%v", value, found, err)
+	}
+	if _, found, err := session.RevProp(ctx, fixture.Latest, "go-svn:missing"); err != nil || found {
+		t.Fatalf("missing revprop found=%v error=%v", found, err)
+	}
+}
+
+func (fixture Fixture) runTreeTests(t *testing.T) {
 	t.Run("HistoricalReads", func(t *testing.T) {
 		session := open(t, fixture)
-		defer session.Close()
-		ctx := context.Background()
+		defer closeSession(t, session)
+		ctx := t.Context()
 		var current bytes.Buffer
 		revision, props, err := session.GetFile(ctx, fixture.FilePath, fixture.Latest, &current, true)
 		if err != nil || revision != fixture.Latest || current.String() != fixture.Content || props == nil {
@@ -101,121 +129,16 @@ func Run(t *testing.T, fixture Fixture) {
 		if _, _, err := session.GetFile(ctx, fixture.FilePath, fixture.Latest-1, &old, false); err != nil || old.String() != fixture.OldContent {
 			t.Fatalf("old content=%q error=%v", old.String(), err)
 		}
-		if kind, err := session.CheckPath(ctx, fixture.Deleted, fixture.Latest); err != nil || kind != svn.NodeNone {
-			t.Fatalf("deleted kind=%v error=%v", kind, err)
-		}
-		if kind, err := session.CheckPath(ctx, fixture.FilePath, fixture.Latest); err != nil || kind != svn.NodeFile {
-			t.Fatalf("file kind=%v error=%v", kind, err)
-		}
-		if kind, err := session.CheckPath(ctx, path.Dir(fixture.FilePath), fixture.Latest); err != nil || kind != svn.NodeDir {
-			t.Fatalf("directory kind=%v error=%v", kind, err)
-		}
-		if entry, err := session.Stat(ctx, fixture.FilePath, fixture.Latest); err != nil || entry == nil || entry.Kind != svn.NodeFile {
-			t.Fatalf("file stat=%v error=%v", entry, err)
-		}
-		if entry, err := session.Stat(ctx, "go-svn-missing", fixture.Latest); err != nil || entry != nil {
-			t.Fatalf("missing stat=%v error=%v", entry, err)
-		}
-		if _, _, err := session.GetFile(ctx, "go-svn-missing", fixture.Latest, io.Discard, false); !errors.Is(err, svn.ErrFSNotFound) {
-			t.Fatalf("missing file error=%v", err)
-		}
-		if revision, err := session.GetDeletedRev(ctx, fixture.Deleted, fixture.Latest-1, fixture.Latest); err != nil || revision != fixture.Latest {
-			t.Fatalf("deleted revision=%d error=%v", revision, err)
-		}
+		fixture.checkPaths(t, session)
 	})
 
 	t.Run("DirectoryListAndLog", func(t *testing.T) {
 		session := open(t, fixture)
-		defer session.Close()
-		ctx := context.Background()
-		entries, revision, _, err := session.GetDir(ctx, "", fixture.Latest, svn.DirentAll)
-		if err != nil || revision != fixture.Latest || len(entries) == 0 {
-			t.Fatalf("entries=%v revision=%d error=%v", entries, revision, err)
-		}
-		if !sort.SliceIsSorted(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path }) {
-			t.Fatalf("directory entries are not sorted: %v", entries)
-		}
-		for fields := svn.DirentFields(0); fields <= svn.DirentAll; fields++ {
-			masked, _, _, err := session.GetDir(ctx, "", fixture.Latest, fields)
-			if err != nil || len(masked) != len(entries) {
-				t.Fatalf("fields=%#x entries=%v error=%v", fields, masked, err)
-			}
-			for _, entry := range masked {
-				if fields&svn.DirentKind == 0 && entry.Kind != svn.NodeUnknown {
-					t.Fatalf("fields=%#x unmasked kind in %#v", fields, entry)
-				}
-				if fields&svn.DirentSize == 0 && entry.Size != 0 {
-					t.Fatalf("fields=%#x unmasked size in %#v", fields, entry)
-				}
-				if fields&svn.DirentHasProps == 0 && entry.HasProps {
-					t.Fatalf("fields=%#x unmasked has-props in %#v", fields, entry)
-				}
-				if fields&svn.DirentCreatedRev == 0 && entry.CreatedRev != svn.InvalidRevnum {
-					t.Fatalf("fields=%#x unmasked revision in %#v", fields, entry)
-				}
-				if fields&svn.DirentTime == 0 && !entry.Time.IsZero() {
-					t.Fatalf("fields=%#x unmasked time in %#v", fields, entry)
-				}
-				if fields&svn.DirentLastAuthor == 0 && entry.LastAuthor != "" {
-					t.Fatalf("fields=%#x unmasked author in %#v", fields, entry)
-				}
-			}
-		}
-		listed := 0
-		if err := session.List(ctx, "", fixture.Latest, nil, svn.DepthInfinity, svn.DirentAll, func(string, *svn.Dirent) error { listed++; return nil }); err != nil || listed == 0 {
-			t.Fatalf("listed=%d error=%v", listed, err)
-		}
-		matched := 0
-		if err := session.List(ctx, path.Dir(fixture.FilePath), fixture.Latest, []string{"*"}, svn.DepthFiles, svn.DirentKind, func(name string, _ *svn.Dirent) error {
-			if path.Base(name) == path.Base(fixture.FilePath) {
-				matched++
-			}
-			return nil
-		}); err != nil || matched != 1 {
-			t.Fatalf("pattern matches=%d error=%v", matched, err)
-		}
-		for _, depth := range []svn.Depth{svn.DepthEmpty, svn.DepthFiles, svn.DepthImmediates, svn.DepthInfinity} {
-			if err := session.List(ctx, "", fixture.Latest, nil, depth, svn.DirentKind, func(name string, _ *svn.Dirent) error {
-				relative := strings.Trim(strings.TrimPrefix(name, "/"), "/")
-				components := 0
-				if relative != "" {
-					components = strings.Count(relative, "/") + 1
-				}
-				if depth == svn.DepthEmpty && components > 0 || depth == svn.DepthFiles && components > 1 || depth == svn.DepthImmediates && components > 1 {
-					t.Fatalf("depth=%s returned %q", depth, name)
-				}
-				return nil
-			}); err != nil {
-				t.Fatalf("depth=%s error=%v", depth, err)
-			}
-		}
-		logs := 0
-		if err := session.Log(ctx, ra.LogOptions{Start: fixture.Latest, End: 0, DiscoverChangedPaths: true}, func(entry *svn.LogEntry) error {
-			logs++
-			if entry.RevProps == nil {
-				t.Fatal("nil revprops")
-			}
-			return nil
-		}); err != nil || logs != int(fixture.Latest)+1 {
-			t.Fatalf("logs=%d error=%v", logs, err)
-		}
-		limited := 0
-		if err := session.Log(ctx, ra.LogOptions{Paths: []string{fixture.FilePath}, Start: fixture.Latest, End: 0, Limit: 1, StrictNodeHistory: true, RevProps: []string{fixture.RevProp}}, func(entry *svn.LogEntry) error {
-			limited++
-			if _, ok := entry.RevProps[fixture.RevProp]; !ok {
-				t.Fatalf("requested revprop missing from %v", entry.RevProps)
-			}
-			return nil
-		}); err != nil || limited != 1 {
-			t.Fatalf("limited logs=%d error=%v", limited, err)
-		}
-		var ascending []svn.Revnum
-		if err := session.Log(ctx, ra.LogOptions{Start: 0, End: fixture.Latest}, func(entry *svn.LogEntry) error {
-			ascending = append(ascending, entry.Revision)
-			return nil
-		}); err != nil || len(ascending) != int(fixture.Latest)+1 || !sort.SliceIsSorted(ascending, func(i, j int) bool { return ascending[i] < ascending[j] }) {
-			t.Fatalf("ascending logs=%v error=%v", ascending, err)
-		}
+		defer closeSession(t, session)
+		fixture.checkDirectory(t, session)
+		fixture.checkList(t, session)
+		fixture.checkListDepths(t, session)
+		fixture.checkLog(t, session)
 	})
 
 	t.Run("MergeinfoAndInheritedProperties", func(t *testing.T) {
@@ -223,51 +146,180 @@ func Run(t *testing.T, fixture Fixture) {
 			t.Skip("fixture has no mergeinfo or inherited properties")
 		}
 		session := open(t, fixture)
-		defer session.Close()
-		ctx := context.Background()
+		defer closeSession(t, session)
 		if fixture.MergePath != "" {
-			info, err := session.GetMergeinfo(ctx, []string{fixture.MergePath}, fixture.Latest, mergeinfo.InheritanceExplicit, true)
+			info, err := session.GetMergeinfo(t.Context(), []string{fixture.MergePath}, fixture.Latest, mergeinfo.InheritanceExplicit, true)
 			if err != nil || len(info) == 0 {
 				t.Fatalf("mergeinfo=%v error=%v", info, err)
 			}
 		}
-		if fixture.InheritKey != "" {
-			inherited, err := session.GetInheritedProps(ctx, fixture.FilePath, fixture.Latest)
-			if err != nil {
-				t.Fatal(err)
-			}
-			found := false
-			for _, item := range inherited {
-				if string(item.Props[fixture.InheritKey]) == fixture.InheritVal {
-					found = true
-				}
-			}
-			if !found {
-				t.Fatalf("inherited properties=%v", inherited)
-			}
-		}
+		fixture.checkInheritedProps(t, session)
 	})
+}
 
-	t.Run("FileRevisions", func(t *testing.T) {
-		session := open(t, fixture)
-		defer session.Close()
-		var revisions []svn.Revnum
-		err := session.GetFileRevs(context.Background(), fixture.FilePath, 0, fixture.Latest, false, func(_ context.Context, revision ra.FileRevision) error {
-			revisions = append(revisions, revision.Revision)
-			for revision.Delta != nil {
-				if _, err := revision.Delta.NextWindow(); errors.Is(err, io.EOF) {
-					break
-				} else if err != nil {
-					return err
-				}
+func (fixture Fixture) checkPaths(t *testing.T, session ra.Session) {
+	ctx := t.Context()
+	if kind, err := session.CheckPath(ctx, fixture.Deleted, fixture.Latest); err != nil || kind != svn.NodeNone {
+		t.Fatalf("deleted kind=%v error=%v", kind, err)
+	}
+	if kind, err := session.CheckPath(ctx, fixture.FilePath, fixture.Latest); err != nil || kind != svn.NodeFile {
+		t.Fatalf("file kind=%v error=%v", kind, err)
+	}
+	if kind, err := session.CheckPath(ctx, path.Dir(fixture.FilePath), fixture.Latest); err != nil || kind != svn.NodeDir {
+		t.Fatalf("directory kind=%v error=%v", kind, err)
+	}
+	if entry, err := session.Stat(ctx, fixture.FilePath, fixture.Latest); err != nil || entry == nil || entry.Kind != svn.NodeFile {
+		t.Fatalf("file stat=%v error=%v", entry, err)
+	}
+	if entry, err := session.Stat(ctx, "go-svn-missing", fixture.Latest); err != nil || entry != nil {
+		t.Fatalf("missing stat=%v error=%v", entry, err)
+	}
+	if _, _, err := session.GetFile(ctx, "go-svn-missing", fixture.Latest, io.Discard, false); !errors.Is(err, svn.ErrFSNotFound) {
+		t.Fatalf("missing file error=%v", err)
+	}
+	if revision, err := session.GetDeletedRev(ctx, fixture.Deleted, fixture.Latest-1, fixture.Latest); err != nil || revision != fixture.Latest {
+		t.Fatalf("deleted revision=%d error=%v", revision, err)
+	}
+}
+
+func (fixture Fixture) checkDirectory(t *testing.T, session ra.Session) {
+	ctx := t.Context()
+	entries, revision, _, err := session.GetDir(ctx, "", fixture.Latest, svn.DirentAll)
+	if err != nil || revision != fixture.Latest || len(entries) == 0 {
+		t.Fatalf("entries=%v revision=%d error=%v", entries, revision, err)
+	}
+	if !sort.SliceIsSorted(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path }) {
+		t.Fatalf("directory entries are not sorted: %v", entries)
+	}
+	for fields := svn.DirentFields(0); fields <= svn.DirentAll; fields++ {
+		masked, _, _, err := session.GetDir(ctx, "", fixture.Latest, fields)
+		if err != nil || len(masked) != len(entries) {
+			t.Fatalf("fields=%#x entries=%v error=%v", fields, masked, err)
+		}
+		for _, entry := range masked {
+			checkMaskedFields(t, fields, entry)
+		}
+	}
+}
+
+func checkMaskedFields(t *testing.T, fields svn.DirentFields, entry svn.Dirent) {
+	if fields&svn.DirentKind == 0 && entry.Kind != svn.NodeUnknown {
+		t.Fatalf("fields=%#x unmasked kind in %#v", fields, entry)
+	}
+	if fields&svn.DirentSize == 0 && entry.Size != 0 {
+		t.Fatalf("fields=%#x unmasked size in %#v", fields, entry)
+	}
+	if fields&svn.DirentHasProps == 0 && entry.HasProps {
+		t.Fatalf("fields=%#x unmasked has-props in %#v", fields, entry)
+	}
+	if fields&svn.DirentCreatedRev == 0 && entry.CreatedRev != svn.InvalidRevnum {
+		t.Fatalf("fields=%#x unmasked revision in %#v", fields, entry)
+	}
+	if fields&svn.DirentTime == 0 && !entry.Time.IsZero() {
+		t.Fatalf("fields=%#x unmasked time in %#v", fields, entry)
+	}
+	if fields&svn.DirentLastAuthor == 0 && entry.LastAuthor != "" {
+		t.Fatalf("fields=%#x unmasked author in %#v", fields, entry)
+	}
+}
+
+func (fixture Fixture) checkList(t *testing.T, session ra.Session) {
+	ctx := t.Context()
+	listed := 0
+	if err := session.List(ctx, "", fixture.Latest, nil, svn.DepthInfinity, svn.DirentAll, func(string, *svn.Dirent) error { listed++; return nil }); err != nil || listed == 0 {
+		t.Fatalf("listed=%d error=%v", listed, err)
+	}
+	matched := 0
+	if err := session.List(ctx, path.Dir(fixture.FilePath), fixture.Latest, []string{"*"}, svn.DepthFiles, svn.DirentKind, func(name string, _ *svn.Dirent) error {
+		if path.Base(name) == path.Base(fixture.FilePath) {
+			matched++
+		}
+		return nil
+	}); err != nil || matched != 1 {
+		t.Fatalf("pattern matches=%d error=%v", matched, err)
+	}
+}
+
+func (fixture Fixture) checkListDepths(t *testing.T, session ra.Session) {
+	ctx := t.Context()
+	for _, depth := range []svn.Depth{svn.DepthEmpty, svn.DepthFiles, svn.DepthImmediates, svn.DepthInfinity} {
+		if err := session.List(ctx, "", fixture.Latest, nil, depth, svn.DirentKind, func(name string, _ *svn.Dirent) error {
+			relative := strings.Trim(strings.TrimPrefix(name, "/"), "/")
+			components := 0
+			if relative != "" {
+				components = strings.Count(relative, "/") + 1
+			}
+			if depth == svn.DepthEmpty && components > 0 || depth == svn.DepthFiles && components > 1 || depth == svn.DepthImmediates && components > 1 {
+				t.Fatalf("depth=%s returned %q", depth, name)
 			}
 			return nil
+		}); err != nil {
+			t.Fatalf("depth=%s error=%v", depth, err)
+		}
+	}
+}
+
+func (fixture Fixture) checkLog(t *testing.T, session ra.Session) {
+	ctx := t.Context()
+	logs := 0
+	if err := session.Log(ctx, ra.LogOptions{Start: fixture.Latest, End: 0, DiscoverChangedPaths: true}, func(entry *svn.LogEntry) error {
+		logs++
+		if entry.RevProps == nil {
+			t.Fatal("nil revprops")
+		}
+		return nil
+	}); err != nil || logs != int(fixture.Latest)+1 {
+		t.Fatalf("logs=%d error=%v", logs, err)
+	}
+	limited := 0
+	if err := session.Log(ctx, ra.LogOptions{Paths: []string{fixture.FilePath}, Start: fixture.Latest, End: 0, Limit: 1, StrictNodeHistory: true, RevProps: []string{fixture.RevProp}}, func(entry *svn.LogEntry) error {
+		limited++
+		if _, ok := entry.RevProps[fixture.RevProp]; !ok {
+			t.Fatalf("requested revprop missing from %v", entry.RevProps)
+		}
+		return nil
+	}); err != nil || limited != 1 {
+		t.Fatalf("limited logs=%d error=%v", limited, err)
+	}
+	var ascending []svn.Revnum
+	if err := session.Log(ctx, ra.LogOptions{Start: 0, End: fixture.Latest}, func(entry *svn.LogEntry) error {
+		ascending = append(ascending, entry.Revision)
+		return nil
+	}); err != nil || len(ascending) != int(fixture.Latest)+1 || !sort.SliceIsSorted(ascending, func(i, j int) bool { return ascending[i] < ascending[j] }) {
+		t.Fatalf("ascending logs=%v error=%v", ascending, err)
+	}
+}
+
+func (fixture Fixture) checkInheritedProps(t *testing.T, session ra.Session) {
+	if fixture.InheritKey == "" {
+		return
+	}
+	inherited, err := session.GetInheritedProps(t.Context(), fixture.FilePath, fixture.Latest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range inherited {
+		if string(item.Props[fixture.InheritKey]) == fixture.InheritVal {
+			return
+		}
+	}
+	t.Fatalf("inherited properties=%v", inherited)
+}
+
+func (fixture Fixture) runHistoryTests(t *testing.T) {
+	t.Run("FileRevisions", func(t *testing.T) {
+		session := open(t, fixture)
+		defer closeSession(t, session)
+		var revisions []svn.Revnum
+		err := session.GetFileRevs(t.Context(), fixture.FilePath, 0, fixture.Latest, false, func(_ context.Context, revision ra.FileRevision) error {
+			revisions = append(revisions, revision.Revision)
+			return consumeWindows(revision.Delta)
 		})
 		if err != nil || len(revisions) < 2 {
 			t.Fatalf("revisions=%v error=%v", revisions, err)
 		}
 		var reverse []svn.Revnum
-		err = session.GetFileRevs(context.Background(), fixture.FilePath, fixture.Latest, 0, false, func(_ context.Context, revision ra.FileRevision) error {
+		err = session.GetFileRevs(t.Context(), fixture.FilePath, fixture.Latest, 0, false, func(_ context.Context, revision ra.FileRevision) error {
 			reverse = append(reverse, revision.Revision)
 			return consumeWindows(revision.Delta)
 		})
@@ -278,8 +330,8 @@ func Run(t *testing.T, fixture Fixture) {
 
 	t.Run("Locations", func(t *testing.T) {
 		session := open(t, fixture)
-		defer session.Close()
-		ctx := context.Background()
+		defer closeSession(t, session)
+		ctx := t.Context()
 		locations, err := session.GetLocations(ctx, fixture.FilePath, fixture.Latest, []svn.Revnum{fixture.Latest - 1, fixture.Latest})
 		if err != nil || len(locations) != 2 {
 			t.Fatalf("locations=%v error=%v", locations, err)
@@ -292,33 +344,14 @@ func Run(t *testing.T, fixture Fixture) {
 			t.Fatalf("segments=%v error=%v", segments, err)
 		}
 	})
+}
 
+func (fixture Fixture) runEditorTests(t *testing.T) {
 	t.Run("UpdateAndReplay", func(t *testing.T) {
 		session := open(t, fixture)
-		defer session.Close()
-		ctx := context.Background()
-		updated := delta.NewTreeBuilder()
-		reporter, err := session.DoUpdate(ctx, fixture.Latest, "", svn.DepthInfinity, true, false, updated)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := reporter.SetPath(ctx, "", 0, svn.DepthInfinity, true, ""); err != nil {
-			t.Fatal(err)
-		}
-		if err := reporter.FinishReport(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if got := treeFile(updated.Root(), fixture.FilePath); got != fixture.Content {
-			t.Fatalf("updated content=%q", got)
-		}
-		replayed := delta.NewTreeBuilder()
-		replayRevision := fixture.Latest
-		if replayRevision > 1 {
-			replayRevision = 1
-		}
-		if err := session.Replay(ctx, replayRevision, 0, true, replayed); err != nil {
-			t.Fatal(err)
-		}
+		defer closeSession(t, session)
+		ctx := t.Context()
+		fixture.checkUpdateAndReplay(t, session)
 
 		operations := []struct {
 			name  string
@@ -346,24 +379,54 @@ func Run(t *testing.T, fixture Fixture) {
 				t.Fatalf("%s finish: %v", operation.name, err)
 			}
 		}
-		begun, finished := 0, 0
-		if err := session.ReplayRange(ctx, 1, fixture.Latest, 0, true, func(svn.Revnum, svn.Props) (delta.Editor, error) {
-			begun++
-			return discardEditor{}, nil
-		}, func(svn.Revnum, svn.Props, delta.Editor) error {
-			finished++
-			return nil
-		}); err != nil || begun != int(fixture.Latest) || finished != begun {
-			t.Fatalf("replay range begun=%d finished=%d error=%v", begun, finished, err)
-		}
+		fixture.checkReplayRange(t, session)
 
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
-		err = session.List(cancelled, "", fixture.Latest, nil, svn.DepthInfinity, svn.DirentKind, func(string, *svn.Dirent) error { return nil })
+		err := session.List(cancelled, "", fixture.Latest, nil, svn.DepthInfinity, svn.DirentKind, func(string, *svn.Dirent) error { return nil })
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled list error=%v", err)
 		}
 	})
+}
+
+func (fixture Fixture) checkUpdateAndReplay(t *testing.T, session ra.Session) {
+	ctx := t.Context()
+	updated := delta.NewTreeBuilder()
+	reporter, err := session.DoUpdate(ctx, fixture.Latest, "", svn.DepthInfinity, true, false, updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.SetPath(ctx, "", 0, svn.DepthInfinity, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.FinishReport(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := treeFile(updated.Root(), fixture.FilePath); got != fixture.Content {
+		t.Fatalf("updated content=%q", got)
+	}
+	replayed := delta.NewTreeBuilder()
+	replayRevision := fixture.Latest
+	if replayRevision > 1 {
+		replayRevision = 1
+	}
+	if err := session.Replay(ctx, replayRevision, 0, true, replayed); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (fixture Fixture) checkReplayRange(t *testing.T, session ra.Session) {
+	begun, finished := 0, 0
+	if err := session.ReplayRange(t.Context(), 1, fixture.Latest, 0, true, func(svn.Revnum, svn.Props) (delta.Editor, error) {
+		begun++
+		return discardEditor{}, nil
+	}, func(svn.Revnum, svn.Props, delta.Editor) error {
+		finished++
+		return nil
+	}); err != nil || begun != int(fixture.Latest) || finished != begun {
+		t.Fatalf("replay range begun=%d finished=%d error=%v", begun, finished, err)
+	}
 }
 
 func consumeWindows(windows delta.WindowReader) error {
