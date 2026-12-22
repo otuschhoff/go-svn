@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -150,201 +151,250 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 	if len(sources) == 0 || sources[0] != src {
 		return svn.ErrClientConflictOptionNotApplicable
 	}
-	treeConflict := func(t, reason, action string, old, newKind svn.NodeKind) error {
-		left, right := victim.Conflict.Left, victim.Conflict.Right
-		suffix := strings.TrimPrefix(t, dst)
-		left.Path, right.Path = path.Join(left.Path, suffix), path.Join(right.Path, suffix)
-		left.Kind, right.Kind = old, newKind
-		record := skel.NewList(skel.NewString("tree"), skel.NewList(), skel.NewString(reason), skel.NewString(action))
-		emit(notify.Notify{Action: notify.ActionTreeConflict, Path: filepath.Join(db.wcRoot, t)})
-		return db.storeConflict(ctx, t, conflictSkeleton("update", left, right), record)
-	}
-	present := map[string]bool{}
-	for _, s := range sources {
-		t := dst + strings.TrimPrefix(s, src)
-		present[t] = true
-		base, err := db.BaseInfo(ctx, filepath.Join(db.wcRoot, s))
+	replay := moveReplay{db: db, victim: victim, dst: dst, depth: depth, emit: emit}
+	present := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		base, err := db.BaseInfo(ctx, filepath.Join(db.wcRoot, source))
 		if err != nil {
 			return err
 		}
 		if base.Presence == PresenceNotPresent {
-			delete(present, t)
 			continue
 		}
 		if base.Presence != PresenceNormal {
 			return svn.ErrClientConflictOptionNotApplicable
 		}
-		local, err := db.resolveWorkPath(t)
-		if err != nil {
+		target := dst + strings.TrimPrefix(source, src)
+		present[target] = true
+		if err := replay.updateNode(ctx, source, target, base); err != nil {
 			return err
-		}
-		layer := depth
-		old, err := db.Info(ctx, local)
-		if err == nil && t != dst && old.Schedule == ScheduleDelete && old.MovedTo != "" && base.Kind == svn.NodeFile && old.Conflict == nil {
-			// Preserve the hidden copy layer beneath a second file move.
-			next, err := db.localRelpath(old.MovedTo)
-			if err != nil {
-				return err
-			}
-			nextPath, err := db.resolveWorkPath(next)
-			if err != nil {
-				return err
-			}
-			moved, err := db.Info(ctx, nextPath)
-			if err != nil {
-				return err
-			}
-			if moved.MovedFrom != local || old.OperationDepth <= depth || old.CopyFromPath != base.RepositoryPath {
-				return svn.ErrClientConflictOptionNotApplicable
-			}
-			if err := db.copyMovedBase(ctx, s, t, depth, true); err != nil {
-				return err
-			}
-			old, t, layer = moved, next, relpathDepth(next)
-		}
-		add := errors.Is(err, svn.ErrWCPathNotFound)
-		if add {
-			if t == dst {
-				return svn.ErrClientConflictOptionNotApplicable
-			}
-			if _, err := os.Lstat(local); err == nil {
-				if err := db.copyMovedBase(ctx, s, t, depth, true); err != nil {
-					return err
-				}
-				if err := treeConflict(t, "unversioned", "added", svn.NodeNone, base.Kind); err != nil {
-					return err
-				}
-				continue
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		} else if err != nil {
-			return err
-		} else if old.Conflict == nil && old.OperationDepth > layer && old.Schedule == ScheduleAdd {
-			if err := db.copyMovedBase(ctx, s, t, depth, true); err != nil {
-				return err
-			}
-			if err := treeConflict(t, "added", "added", svn.NodeNone, base.Kind); err != nil {
-				return err
-			}
-			continue
-		} else if old.Conflict == nil && old.OperationDepth == layer && old.Kind != base.Kind && !propsEqual(old.BaseProperties, old.WorkingProperties) {
-			if err := treeConflict(t, "edited", "replaced", old.Kind, base.Kind); err != nil {
-				return err
-			}
-			continue
-		} else if old.OperationDepth != layer || old.Conflict != nil || old.Kind != base.Kind || old.CopyFromPath != base.RepositoryPath || t == dst && old.MovedFrom != victim.Path {
-			return svn.ErrClientConflictOptionNotApplicable
-		}
-		text := base.Kind == svn.NodeFile && (add || base.Checksum == nil || old.Checksum == nil || !old.Checksum.Equal(*base.Checksum))
-		merged := ""
-		event := notify.Notify{Action: notify.ActionUpdateUpdate, Path: filepath.Join(db.wcRoot, t), Kind: base.Kind}
-		if text {
-			event.ContentState = 'U'
-		}
-		if add {
-			event.Action = notify.ActionUpdateAdd
-		}
-		if !add && text {
-			if status, err := db.filesystemStatus(ctx, old); err != nil {
-				return err
-			} else if status == StatusModified && old.Checksum != nil && base.Checksum != nil && len(old.WorkingProperties[props.Special]) == 0 && len(base.BaseProperties[props.Special]) == 0 {
-				reader, err := db.OpenPristine(ctx, *base.Checksum)
-				if err != nil {
-					return err
-				}
-				incoming, err := io.ReadAll(reader)
-				reader.Close()
-				if err != nil {
-					return err
-				}
-				editor := updateEditor{database: db, target: base.Revision, links: map[string]string{t: base.RepositoryPath}, original: map[string]nodeRow{t: {reposPath: old.CopyFromPath, revision: old.CopyFromRevision}}}
-				file := updateFile{editor: &editor, path: t, baseRevision: old.CopyFromRevision, baseChecksum: old.Checksum, props: base.BaseProperties, workingProps: old.WorkingProperties}
-				merged, err = file.mergeLocalChanges(ctx, incoming)
-				if err != nil {
-					return err
-				}
-				event.ContentState = file.textState
-				if merged == "" {
-					text = false
-				}
-			} else if status != StatusNormal {
-				return svn.ErrClientConflictOptionNotApplicable
-			}
-		}
-		if !add && !propsEqual(old.BaseProperties, base.BaseProperties) {
-			editor := updateEditor{database: db, target: base.Revision, links: map[string]string{t: base.RepositoryPath}, original: map[string]nodeRow{t: {reposPath: old.CopyFromPath, revision: old.CopyFromRevision}}}
-			if err := db.reconcileUpdateProperties(ctx, &editor, t, base.Kind, old.BaseProperties, old.WorkingProperties, base.BaseProperties, &event.PropertyState); err != nil {
-				return err
-			}
-		}
-		if err := db.copyMovedBase(ctx, s, t, layer, true); err != nil {
-			return err
-		}
-		if add || event.ContentState != 0 || event.PropertyState != 0 {
-			emit(event)
-		}
-		if add || text {
-			work := DirectoryInstallWork(t)
-			if text {
-				work = FileInstallWork(t, false, merged == "", merged)
-			}
-			if _, err := db.Enqueue(ctx, work); err != nil {
-				return err
-			}
-			if merged != "" {
-				if _, err := db.Enqueue(ctx, FileRemoveWork(merged)); err != nil {
-					return err
-				}
-			}
 		}
 	}
-	for _, t := range targets {
-		if present[t] {
-			continue
-		}
-		local, err := db.resolveWorkPath(t)
+	return replay.deleteMissing(ctx, targets, present)
+}
+
+type moveReplay struct {
+	db     *Database
+	victim *Info
+	dst    string
+	depth  int
+	emit   notify.Func
+}
+
+func (r *moveReplay) treeConflict(ctx context.Context, target, reason, action string, old, newKind svn.NodeKind) error {
+	left, right := r.victim.Conflict.Left, r.victim.Conflict.Right
+	suffix := strings.TrimPrefix(target, r.dst)
+	left.Path, right.Path = path.Join(left.Path, suffix), path.Join(right.Path, suffix)
+	left.Kind, right.Kind = old, newKind
+	record := skel.NewList(skel.NewString(conflictKindTree), skel.NewList(), skel.NewString(reason), skel.NewString(action))
+	r.emit(notify.Notify{Action: notify.ActionTreeConflict, Path: filepath.Join(r.db.wcRoot, target)})
+	return r.db.storeConflict(ctx, target, conflictSkeleton("update", left, right), record)
+}
+
+func (r *moveReplay) updateNode(ctx context.Context, source, target string, base *Info) error {
+	local, err := r.db.resolveWorkPath(target)
+	if err != nil {
+		return err
+	}
+	old, err := r.db.Info(ctx, local)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return r.addNode(ctx, source, target, local, base)
+	}
+	if err != nil {
+		return err
+	}
+	layer := r.depth
+	if target != r.dst && old.Schedule == ScheduleDelete && old.MovedTo != "" && base.Kind == svn.NodeFile && old.Conflict == nil {
+		old, target, err = r.followFileMove(ctx, source, target, local, old, base)
 		if err != nil {
 			return err
 		}
-		old, err := db.Info(ctx, local)
-		if err != nil {
+		layer = relpathDepth(target)
+	}
+	switch {
+	case old.Conflict == nil && old.OperationDepth > layer && old.Schedule == ScheduleAdd:
+		return r.addConflict(ctx, source, target, "added", base.Kind)
+	case old.Conflict == nil && old.OperationDepth == layer && old.Kind != base.Kind && !propsEqual(old.BaseProperties, old.WorkingProperties):
+		return r.treeConflict(ctx, target, "edited", "replaced", old.Kind, base.Kind)
+	case old.OperationDepth != layer || old.Conflict != nil || old.Kind != base.Kind || old.CopyFromPath != base.RepositoryPath || target == r.dst && old.MovedFrom != r.victim.Path:
+		return svn.ErrClientConflictOptionNotApplicable
+	}
+	return r.installNode(ctx, source, target, layer, old, base)
+}
+
+// Preserve the hidden copy layer beneath a second file move.
+func (r *moveReplay) followFileMove(ctx context.Context, source, target, local string, old, base *Info) (*Info, string, error) {
+	next, err := r.db.localRelpath(old.MovedTo)
+	if err != nil {
+		return nil, "", err
+	}
+	nextPath, err := r.db.resolveWorkPath(next)
+	if err != nil {
+		return nil, "", err
+	}
+	moved, err := r.db.Info(ctx, nextPath)
+	if err != nil {
+		return nil, "", err
+	}
+	if moved.MovedFrom != local || old.OperationDepth <= r.depth || old.CopyFromPath != base.RepositoryPath {
+		return nil, "", svn.ErrClientConflictOptionNotApplicable
+	}
+	if err := r.db.copyMovedBase(ctx, source, target, r.depth, true); err != nil {
+		return nil, "", err
+	}
+	return moved, next, nil
+}
+
+func (r *moveReplay) addNode(ctx context.Context, source, target, local string, base *Info) error {
+	if target == r.dst {
+		return svn.ErrClientConflictOptionNotApplicable
+	}
+	_, err := os.Lstat(local)
+	if err == nil {
+		return r.addConflict(ctx, source, target, "unversioned", base.Kind)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect move destination %q: %w", target, err)
+	}
+	return r.installNode(ctx, source, target, r.depth, nil, base)
+}
+
+func (r *moveReplay) addConflict(ctx context.Context, source, target, reason string, kind svn.NodeKind) error {
+	if err := r.db.copyMovedBase(ctx, source, target, r.depth, true); err != nil {
+		return err
+	}
+	return r.treeConflict(ctx, target, reason, "added", svn.NodeNone, kind)
+}
+
+func (r *moveReplay) installNode(ctx context.Context, source, target string, layer int, old, base *Info) error {
+	event := notify.Notify{Action: notify.ActionUpdateUpdate, Path: filepath.Join(r.db.wcRoot, target), Kind: base.Kind}
+	merged, text, err := r.db.prepareMovedText(ctx, target, old, base, &event.ContentState)
+	if err != nil {
+		return err
+	}
+	if old == nil {
+		event.Action = notify.ActionUpdateAdd
+	} else if !propsEqual(old.BaseProperties, base.BaseProperties) {
+		editor := r.db.movedUpdateEditor(target, old, base)
+		if err = r.db.reconcileUpdateProperties(ctx, &editor, target, base.Kind, old.BaseProperties, old.WorkingProperties, base.BaseProperties, &event.PropertyState); err != nil {
 			return err
 		}
-		if old.Conflict == nil && old.Schedule == ScheduleDelete && old.MovedTo != "" {
-			if err := treeConflict(t, "moved-away", "deleted", old.Kind, svn.NodeNone); err != nil {
-				return err
-			}
+	}
+	if err = r.db.copyMovedBase(ctx, source, target, layer, true); err != nil {
+		return err
+	}
+	if old == nil || event.ContentState != 0 || event.PropertyState != 0 {
+		r.emit(event)
+	}
+	if old != nil && !text {
+		return nil
+	}
+	work := DirectoryInstallWork(target)
+	if text {
+		work = FileInstallWork(target, false, merged == "", merged)
+	}
+	if _, err = r.db.Enqueue(ctx, work); err != nil {
+		return err
+	}
+	if merged != "" {
+		_, err = r.db.Enqueue(ctx, FileRemoveWork(merged))
+	}
+	return err
+}
+
+func (db *Database) movedUpdateEditor(target string, old, base *Info) updateEditor {
+	return updateEditor{
+		database: db, target: base.Revision,
+		links:    map[string]string{target: base.RepositoryPath},
+		original: map[string]nodeRow{target: {reposPath: old.CopyFromPath, revision: old.CopyFromRevision}},
+	}
+}
+
+// A binary conflict can change the notification state without installing text.
+func (db *Database) prepareMovedText(ctx context.Context, target string, old, base *Info, state *byte) (string, bool, error) {
+	if base.Kind != svn.NodeFile || old != nil && base.Checksum != nil && old.Checksum != nil && old.Checksum.Equal(*base.Checksum) {
+		return "", false, nil
+	}
+	*state = 'U'
+	if old == nil {
+		return "", true, nil
+	}
+	status, err := db.filesystemStatus(ctx, old)
+	if err != nil {
+		return "", false, err
+	}
+	if status == StatusNormal {
+		return "", true, nil
+	}
+	if status != StatusModified || old.Checksum == nil || base.Checksum == nil || len(old.WorkingProperties[props.Special]) != 0 || len(base.BaseProperties[props.Special]) != 0 {
+		return "", false, svn.ErrClientConflictOptionNotApplicable
+	}
+	reader, err := db.OpenPristine(ctx, *base.Checksum)
+	if err != nil {
+		return "", false, err
+	}
+	incoming, err := io.ReadAll(reader)
+	_ = reader.Close()
+	if err != nil {
+		return "", false, fmt.Errorf("read incoming pristine for %q: %w", target, err)
+	}
+	editor := db.movedUpdateEditor(target, old, base)
+	file := updateFile{editor: &editor, path: target, baseRevision: old.CopyFromRevision, baseChecksum: old.Checksum, props: base.BaseProperties, workingProps: old.WorkingProperties}
+	merged, err := file.mergeLocalChanges(ctx, incoming)
+	if err != nil {
+		return "", false, err
+	}
+	*state = file.textState
+	return merged, merged != "", nil
+}
+
+func (r *moveReplay) deleteMissing(ctx context.Context, targets []string, present map[string]bool) error {
+	for _, target := range targets {
+		if present[target] {
 			continue
 		}
-		if old.OperationDepth != depth || old.Conflict != nil || !old.Copied || old.Kind == svn.NodeFile && old.Checksum == nil {
-			return svn.ErrClientConflictOptionNotApplicable
-		}
-		status, err := db.filesystemStatus(ctx, old)
-		if err != nil {
-			return err
-		}
-		if status == StatusModified || status == StatusNormal && !propsEqual(old.BaseProperties, old.WorkingProperties) {
-			// A locally edited victim survives as a separate copy.
-			if _, err := db.sql.ExecContext(ctx, "UPDATE NODES SET op_depth=?,moved_here=NULL WHERE wc_id=? AND local_relpath=? AND op_depth=?", relpathDepth(t), db.wcID, t, depth); err != nil {
-				return err
-			}
-			if err := treeConflict(t, "edited", "deleted", old.Kind, svn.NodeNone); err != nil {
-				return err
-			}
-			continue
-		}
-		if status != StatusNormal || old.Kind != svn.NodeFile {
-			return svn.ErrClientConflictOptionNotApplicable
-		}
-		if _, err := db.sql.ExecContext(ctx, "DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=?", db.wcID, t, depth); err != nil {
-			return err
-		}
-		if _, err := db.Enqueue(ctx, FileRemoveWork(t)); err != nil {
+		if err := r.deleteNode(ctx, target); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (r *moveReplay) deleteNode(ctx context.Context, target string) error {
+	db := r.db
+	local, err := db.resolveWorkPath(target)
+	if err != nil {
+		return err
+	}
+	old, err := db.Info(ctx, local)
+	if err != nil {
+		return err
+	}
+	if old.Conflict == nil && old.Schedule == ScheduleDelete && old.MovedTo != "" {
+		return r.treeConflict(ctx, target, "moved-away", "deleted", old.Kind, svn.NodeNone)
+	}
+	if old.OperationDepth != r.depth || old.Conflict != nil || !old.Copied || old.Kind == svn.NodeFile && old.Checksum == nil {
+		return svn.ErrClientConflictOptionNotApplicable
+	}
+	status, err := db.filesystemStatus(ctx, old)
+	if err != nil {
+		return err
+	}
+	switch {
+	case status == StatusModified || status == StatusNormal && !propsEqual(old.BaseProperties, old.WorkingProperties):
+		// A locally edited victim survives as a separate copy.
+		if _, err = db.sql.ExecContext(ctx, "UPDATE NODES SET op_depth=?,moved_here=NULL WHERE wc_id=? AND local_relpath=? AND op_depth=?", relpathDepth(target), db.wcID, target, r.depth); err != nil {
+			return sqlTargetError("preserve edited move destination", target, err)
+		}
+		return r.treeConflict(ctx, target, "edited", "deleted", old.Kind, svn.NodeNone)
+	case status != StatusNormal || old.Kind != svn.NodeFile:
+		return svn.ErrClientConflictOptionNotApplicable
+	}
+	if _, err = db.sql.ExecContext(ctx, "DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=?", db.wcID, target, r.depth); err != nil {
+		return sqlTargetError("delete move destination", target, err)
+	}
+	_, err = db.Enqueue(ctx, FileRemoveWork(target))
+	return err
 }
 
 // wc_db_update_move.c: an addition under a moved directory belongs to the
