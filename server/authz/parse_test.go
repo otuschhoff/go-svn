@@ -72,6 +72,16 @@ func TestStreamErrors(t *testing.T) {
 	}
 }
 
+func TestStreamContinuationErrorLocation(t *testing.T) {
+	const want = "authz: line 2: The access mode 'x' in access entry 'alice' of rule [/] is not valid"
+	for _, end := range []string{"", "\n[/next]"} {
+		a, err := Parse(strings.NewReader("[/]\nalice = r\n x"+end), nil)
+		if a != nil || !errors.Is(err, svn.ErrAuthzInvalidConfig) || err.Error() != want {
+			t.Fatalf("got %v, %v; want %q", a, err, want)
+		}
+	}
+}
+
 func TestAliasInversionCollision(t *testing.T) {
 	// merge_alias_ace asserts that equal keys have equal inversion flags.
 	a, err := Parse(strings.NewReader("[aliases]\nx=~u\n[/]\n~u=r\n&x=rw"), nil)
@@ -140,8 +150,13 @@ func FuzzParse(f *testing.F) {
 			return
 		}
 		b, err := parse()
-		if err != nil || !reflect.DeepEqual(a, b) {
+		if err != nil || a == nil || b == nil {
 			t.Fatalf("inconsistent parse: %v", err)
+		}
+		// Compare the parsed policy, not the mutable filtered-tree cache.
+		if !reflect.DeepEqual(a.acls, b.acls) || !reflect.DeepEqual(a.users, b.users) ||
+			!reflect.DeepEqual(a.anon, b.anon) || !reflect.DeepEqual(a.authn, b.authn) || !reflect.DeepEqual(a.neg, b.neg) {
+			t.Fatal("inconsistent authorization policy")
 		}
 	})
 }

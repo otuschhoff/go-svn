@@ -144,20 +144,9 @@ func (p *parser) addAccess(section, option, value string, loc location) error {
 	case strings.HasPrefix(name, "$"):
 		return invalid("Access entry token '%s' is not valid; should be '$anonymous' or '$authenticated'", option)
 	}
-	var bits access
-	for i := 0; i < len(value); i++ {
-		switch value[i] {
-		case 'r':
-			bits |= read
-		case 'w':
-			bits |= writeFlag
-		case ' ', '\t', '\v', '\f', '\r', '\n':
-		default:
-			return invalid("The access mode '%c' in access entry '%s' of rule [%s] is not valid", value[i], option, section)
-		}
-	}
-	if bits == writeFlag {
-		return invalid("Write-only access entry '%s' of rule [%s] is not valid", option, section)
+	bits, err := parseAccessMode(section, option, value)
+	if err != nil {
+		return err
 	}
 	if anon {
 		c.anon.add(bits)
@@ -178,13 +167,31 @@ func (p *parser) addAccess(section, option, value string, loc location) error {
 	return nil
 }
 
+func parseAccessMode(section, option, value string) (access, error) {
+	var bits access
+	for i := 0; i < len(value); i++ {
+		switch value[i] {
+		case 'r':
+			bits |= read
+		case 'w':
+			bits |= writeFlag
+		case ' ', '\t', '\v', '\f', '\r', '\n':
+		default:
+			return 0, invalid("The access mode '%c' in access entry '%s' of rule [%s] is not valid", value[i], option, section)
+		}
+	}
+	if bits == writeFlag {
+		return 0, invalid("Write-only access entry '%s' of rule [%s] is not valid", option, section)
+	}
+	return bits, nil
+}
+
 // Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): expand_group_callback, add_to_group
 // Use an explicit DFS stack and reuse completed groups, including empty ones.
 func (p *parser) expandGroup(name string) error {
-	stack := []string{name}
+	stack := []*group{p.groups[name]}
 	for len(stack) > 0 {
-		key := stack[len(stack)-1]
-		g := p.groups[key]
+		g := stack[len(stack)-1]
 		if g.members == nil {
 			g.members = make(map[string]bool)
 		}
@@ -194,58 +201,77 @@ func (p *parser) expandGroup(name string) error {
 			continue
 		}
 		g.visiting = true
-		member := g.pending[0]
-		switch member[0] {
-		case '@':
-			child := p.groups[member]
-			if child == nil {
-				return g.loc.wrap(invalid("Undefined group '%s'", member))
-			}
-			if child.visiting {
-				return g.loc.wrap(invalid("Recursive definition of group '%s'", member))
-			}
-			if child.members == nil {
-				stack = append(stack, member)
-				continue
-			}
-			maps.Copy(g.members, child.members)
-		case '&':
-			user, ok := p.aliases[member]
-			if !ok {
-				return g.loc.wrap(invalid("Alias '%s' was never defined", member))
-			}
-			g.members[user] = true
-		default:
-			g.members[member] = true
-			p.model.prepare(member)
+		child, err := p.addMember(g, g.pending[0])
+		if err != nil {
+			return g.loc.wrap(err)
+		}
+		if child != nil {
+			stack = append(stack, child)
+			continue
 		}
 		g.pending = g.pending[1:]
 	}
 	return nil
 }
 
-// Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): expand_acl_callback, merge_alias_ace, array_insert_ace
+// addMember returns a child to expand first if its members are not yet known.
+func (p *parser) addMember(g *group, member string) (*group, error) {
+	switch member[0] {
+	case '@':
+		child := p.groups[member]
+		if child == nil {
+			return nil, invalid("Undefined group '%s'", member)
+		}
+		if child.visiting {
+			return nil, invalid("Recursive definition of group '%s'", member)
+		}
+		if child.members == nil {
+			return child, nil
+		}
+		maps.Copy(g.members, child.members)
+	case '&':
+		user, ok := p.aliases[member]
+		if !ok {
+			return nil, invalid("Alias '%s' was never defined", member)
+		}
+		g.members[user] = true
+	default:
+		g.members[member] = true
+		p.model.prepare(member)
+	}
+	return nil, nil
+}
+
+// Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): merge_alias_ace
+func (p *parser) mergeAlias(merged map[string]pendingACE, e pendingACE) error {
+	if strings.HasPrefix(e.name, "&") {
+		user, ok := p.aliases[e.name]
+		if !ok {
+			return e.loc.wrap(invalid("Alias '%s' was never defined", e.name))
+		}
+		e.name = user
+	}
+	key := e.name
+	if e.inverted {
+		key = "~" + key
+	}
+	if prev, ok := merged[key]; ok {
+		if prev.inverted != e.inverted {
+			return e.loc.wrap(svn.NewError(svn.ErrAssertionFail, "Conflicting alias inversion"))
+		}
+		e.bits |= prev.bits
+	}
+	merged[key] = e
+	return nil
+}
+
+// Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): expand_acl_callback, array_insert_ace
 func (p *parser) expandACL(c *parsedACL) error {
 	merged := make(map[string]pendingACE)
 	for _, e := range c.pending {
-		if strings.HasPrefix(e.name, "&") {
-			user, ok := p.aliases[e.name]
-			if !ok {
-				return e.loc.wrap(invalid("Alias '%s' was never defined", e.name))
-			}
-			e.name = user
+		if err := p.mergeAlias(merged, e); err != nil {
+			return err
 		}
-		key := e.name
-		if e.inverted {
-			key = "~" + key
-		}
-		if prev, ok := merged[key]; ok {
-			if prev.inverted != e.inverted {
-				return e.loc.wrap(svn.NewError(svn.ErrAssertionFail, "Conflicting alias inversion"))
-			}
-			e.bits |= prev.bits
-		}
-		merged[key] = e
 	}
 	for _, key := range slices.Sorted(maps.Keys(merged)) {
 		e := merged[key]

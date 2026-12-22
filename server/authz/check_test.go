@@ -133,6 +133,17 @@ func TestConcurrentCheck(t *testing.T) {
 	}
 }
 
+func TestLookupSharesReversedSegment(t *testing.T) {
+	// The literal branch's suffix lookup reverses the segment before the * branch sees it.
+	a, err := Parse(strings.NewReader("[:glob:/alpha/*zz]\n* = r\n[:glob:/*/ba]\n* = rw\n"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.Check("", "/alpha/ab", "", Write) || a.Check("", "/alpha/ba", "", Write) {
+		t.Fatal("suffix search did not preserve Apache's shared segment order")
+	}
+}
+
 func TestNestedRecursive(t *testing.T) {
 	rules := "[:glob:" + strings.Repeat("/**/x", 12) + "/end]\n* = r\n"
 	a, err := Parse(strings.NewReader(rules), nil)

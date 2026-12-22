@@ -11,7 +11,7 @@ import (
 
 func fixture(t testing.TB, name string) string {
 	t.Helper()
-	data, err := os.ReadFile("../../testdata/authz/" + name)
+	data, err := os.ReadFile("../../testdata/authz/" + name) //nolint:gosec // fixture names come from the authz test tables
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,53 +67,53 @@ func ruleString(path []segment) string {
 func (a *Authz) dump() string {
 	const user, repo = "wunga", "bloop"
 	var b strings.Builder
-	print := func(format string, args ...any) { fmt.Fprintf(&b, format, args...) }
-	print("Access check for ('%s', '%s')\n", user, repo)
+	printf := func(format string, args ...any) { fmt.Fprintf(&b, format, args...) }
+	printf("Access check for ('%s', '%s')\n", user, repo)
 	r, found := a.global(repo, user)
 	status := "implicit"
 	if found {
 		status = "explicit"
 	}
-	print("Global rights: min=%s, max=%s (%s)\n\n[rules]\n", mode(r.min), mode(r.max), status)
+	printf("Global rights: min=%s, max=%s (%s)\n\n[rules]\n", mode(r.min), mode(r.max), status)
 	groups := map[string]map[string]bool{}
 	for _, c := range a.acls {
 		if x := c.forUser(user); x.set && (c.repo == "" || c.repo == repo) {
-			print("Match = %s\n", mode(x.bits))
+			printf("Match = %s\n", mode(x.bits))
 		}
-		print("   Sequence:   %d\n   Repository: [%s]\n   Rule:  %s\n", c.seq, c.repo, ruleString(c.path))
+		printf("   Sequence:   %d\n   Repository: [%s]\n   Rule:  %s\n", c.seq, c.repo, ruleString(c.path))
 		all := c.anon.bits & c.authn.bits
 		if c.anon.set && c.authn.set {
-			print("       * = %s\n", mode(all))
+			printf("       * = %s\n", mode(all))
 		}
 		if c.anon.bits&^all != 0 {
-			print("       $anonymous = %s\n", mode(c.anon.bits))
+			printf("       $anonymous = %s\n", mode(c.anon.bits))
 		}
 		if c.authn.bits&^all != 0 {
-			print("       $authenticated = %s\n", mode(c.authn.bits))
+			printf("       $authenticated = %s\n", mode(c.authn.bits))
 		}
 		for _, e := range c.entries {
 			sign := " "
 			if e.inverted {
 				sign = "~"
 			}
-			print("      %s%s = %s\n", sign, e.name, mode(e.bits))
+			printf("      %s%s = %s\n", sign, e.name, mode(e.bits))
 			if e.members != nil {
 				groups[e.name] = e.members
 			}
 		}
-		print("\n\n")
+		printf("\n\n")
 	}
-	print("[groups]\n")
+	printf("[groups]\n")
 	for _, g := range slices.Sorted(maps.Keys(groups)) {
-		print("   %s = %s\n", g, strings.Join(slices.Sorted(maps.Keys(groups[g])), ", "))
+		printf("   %s = %s\n", g, strings.Join(slices.Sorted(maps.Keys(groups[g])), ", "))
 	}
-	print("\n\n[users]\n")
+	printf("\n\n[users]\n")
 	show := func(name string, g *globalRights) {
 		if g == nil {
 			return
 		}
-		print("   %s\n", name)
-		line := func(k string, r rights) { print("      %s = all:%s  some:%s\n", k, mode(r.min), mode(r.max)) }
+		printf("   %s\n", name)
+		line := func(k string, r rights) { printf("      %s = all:%s  some:%s\n", k, mode(r.min), mode(r.max)) }
 		line("[all]", g.all)
 		line("[any]", g.any)
 		for _, k := range slices.Sorted(maps.Keys(g.perRepo)) {
@@ -125,6 +125,6 @@ func (a *Authz) dump() string {
 	for _, u := range slices.Sorted(maps.Keys(a.users)) {
 		show(u, a.users[u])
 	}
-	print("\n\n")
+	printf("\n\n")
 	return b.String()
 }
