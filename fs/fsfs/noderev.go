@@ -142,7 +142,7 @@ func readRepresentationField(value string, mutable bool) (*Representation, error
 	numbers := make([]int64, 4)
 	for index := range numbers {
 		parsed, err := strconv.ParseInt(fields[index], 10, 64)
-		if err != nil || parsed < 0 && !(mutable && index == 0 && parsed == -1) {
+		if err != nil || parsed < 0 && (!mutable || index != 0 || parsed != -1) {
 			return nil, fmt.Errorf("%w: invalid representation %q", svn.ErrFSCorrupt, value)
 		}
 		numbers[index] = parsed
@@ -173,7 +173,7 @@ func readRevisionPath(value string, mutable bool) (svn.Revnum, string, error) {
 		return svn.InvalidRevnum, "", fmt.Errorf("%w: invalid revision path %q", svn.ErrFSCorrupt, value)
 	}
 	revision, err := strconv.ParseInt(revisionText, 10, 64)
-	if err != nil || revision < 0 && !(mutable && revision == -1) || !canonicalAbsolutePath(path) {
+	if err != nil || revision < 0 && (!mutable || revision != -1) || !canonicalAbsolutePath(path) {
 		return svn.InvalidRevnum, "", fmt.Errorf("%w: invalid revision path %q", svn.ErrFSCorrupt, value)
 	}
 	return svn.Revnum(revision), path, nil

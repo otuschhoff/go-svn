@@ -139,7 +139,7 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 		configFile = filepath.Join(conf, "svnserve.conf")
 	}
 	data, err := diskConfig(configFile)
-	if err != nil && !(local && errors.Is(err, os.ErrNotExist)) {
+	if err != nil && (!local || !errors.Is(err, os.ErrNotExist)) {
 		return nil, err
 	}
 	doc, err := configs.get(data, configData{}, func() (*config.Document, error) { return config.Parse(bytes.NewReader(data.data)) })

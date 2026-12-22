@@ -12,9 +12,13 @@ func IsURL(value string) bool {
 		return false
 	}
 	for index, char := range value[:separator] {
-		if !((char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || (index > 0 && (char >= '0' && char <= '9' || char == '+' || char == '-' || char == '.'))) {
-			return false
+		if char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' {
+			continue
 		}
+		if index > 0 && (char >= '0' && char <= '9' || char == '+' || char == '-' || char == '.') {
+			continue
+		}
+		return false
 	}
 	return true
 }

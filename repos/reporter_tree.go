@@ -20,7 +20,7 @@ func depthUpgrade(wc, requested svn.Depth, kind svn.NodeKind) bool {
 	if kind == svn.NodeFile && wc == svn.DepthFiles {
 		return false
 	}
-	return !(kind == svn.NodeDir && wc == svn.DepthEmpty && requested == svn.DepthFiles)
+	return kind != svn.NodeDir || wc != svn.DepthEmpty || requested != svn.DepthFiles
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): DEPTH_BELOW_HERE

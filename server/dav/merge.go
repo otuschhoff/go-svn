@@ -100,7 +100,7 @@ func (q *request) checkLocks(p string, recursive bool) (*svn.Lock, error) {
 		}
 	}
 	for name, l := range locks {
-		if tokens[name] != l.Token && !(name != p && submitted[l.Token]) {
+		if tokens[name] != l.Token && (name == p || !submitted[l.Token]) {
 			if name != p {
 				return nil, svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("Cannot verify lock on path '%s'; no matching lock-token available", name))
 			}

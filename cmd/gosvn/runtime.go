@@ -156,7 +156,7 @@ func parseOptions(args []string, stdin io.Reader) (globalOptions, []string, erro
 	if allowed, ok := acceptedOptions[command]; ok {
 		for _, flag := range flags {
 			name, _, _ := strings.Cut(flag[2:], "=")
-			if knownOption(name) && !containsOption(allowed, name) && !(command == "import" && name == "parents") {
+			if knownOption(name) && !containsOption(allowed, name) && (command != "import" || name != "parents") {
 				return options, nil, &optionError{command, name}
 			}
 		}

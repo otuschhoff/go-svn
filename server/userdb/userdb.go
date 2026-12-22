@@ -72,9 +72,10 @@ func (db *DB) VerifyCRAMResponse(challenge, response string) (user, failure stri
 	}
 	digest := response[sep+1:]
 	for _, c := range digest {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return "", malformed
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+			continue
 		}
+		return "", malformed
 	}
 	user = response[:sep]
 	// Lookup trims option names, but whitespace in the response is significant.

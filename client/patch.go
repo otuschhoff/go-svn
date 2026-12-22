@@ -274,7 +274,7 @@ func (r *patchRun) apply(ctx context.Context, p filePatch) error {
 	if !exists && info != nil && info.Schedule == wc.ScheduleDelete && !p.del && (!adding && len(hunks) == 0 && len(p.binary) == 0 || adding && p.git && !p.add) {
 		return r.skip(path, "")
 	}
-	if !exists && !adding && (info == nil || info.Schedule != wc.ScheduleDelete) && !(len(hunks) > 0 && hunks[0].next == 0) {
+	if !exists && !adding && (info == nil || info.Schedule != wc.ScheduleDelete) && (len(hunks) == 0 || hunks[0].next != 0) {
 		return r.skip(path, "missing")
 	}
 	if info == nil {

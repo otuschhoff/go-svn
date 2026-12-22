@@ -716,7 +716,7 @@ func (m *mergeDriver) recordRange(ctx context.Context, c *Client, names []string
 	}
 	for _, name := range names {
 		p := m.paths[name]
-		if m.deleted[name] || m.blocked[name] != "" && !(name == "." && m.blocked[name] == "obstructed") || p.removed {
+		if m.deleted[name] || m.blocked[name] != "" && (name != "." || m.blocked[name] != "obstructed") || p.removed {
 			continue
 		}
 		if name == "." || m.options.RecordOnly || p.touched || p.operative {

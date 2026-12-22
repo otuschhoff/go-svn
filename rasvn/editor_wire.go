@@ -78,7 +78,7 @@ func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor,
 			if writeErr != nil {
 				return fmt.Errorf("%w; send failure: %v", err, writeErr)
 			}
-			if command != "close-edit" && command != "abort-edit" && !(forReplay && command == "finish-replay") {
+			if command != "close-edit" && command != "abort-edit" && (!forReplay || command != "finish-replay") {
 				if drainErr := drainEditor(r); drainErr != nil {
 					return fmt.Errorf("%w; drain: %v", err, drainErr)
 				}
