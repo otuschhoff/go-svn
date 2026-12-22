@@ -15,6 +15,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn/notify"
 )
 
+// Session provides repository access relative to a URL that Reparent can change.
 type Session interface {
 	URL() string
 	Reparent(context.Context, string) error
@@ -56,6 +57,8 @@ type Session interface {
 	Close() error
 }
 
+// Reporter describes the client tree before FinishReport drives the delta editor.
+// Call AbortReport instead to discard an unfinished report.
 type Reporter interface {
 	SetPath(context.Context, string, svn.Revnum, svn.Depth, bool, string) error
 	LinkPath(context.Context, string, string, svn.Revnum, svn.Depth, bool, string) error
@@ -64,12 +67,14 @@ type Reporter interface {
 	AbortReport(context.Context) error
 }
 
+// LocationSegment describes the path of a node over an inclusive revision range.
 type LocationSegment struct {
 	Path       string
 	RangeStart svn.Revnum
 	RangeEnd   svn.Revnum
 }
 
+// FileRevision carries the metadata and text delta for one step in a file's history.
 type FileRevision struct {
 	Path      string
 	Revision  svn.Revnum
@@ -79,13 +84,16 @@ type FileRevision struct {
 	Delta     delta.WindowReader
 }
 
+// FileRevHandler receives each revision streamed by Session.GetFileRevs.
 type FileRevHandler func(context.Context, FileRevision) error
 
+// InheritedProps pairs an ancestor path with the properties inherited from it.
 type InheritedProps struct {
 	Path  string
 	Props svn.Props
 }
 
+// CommitInfo identifies a committed revision and any post-commit error.
 type CommitInfo struct {
 	Revision        svn.Revnum
 	Date            time.Time
@@ -94,10 +102,13 @@ type CommitInfo struct {
 	ReposRoot       string
 }
 
+// LockCallback receives the per-path result of Lock or Unlock.
 type LockCallback func(path string, lock *svn.Lock, err error) error
 
+// TunnelFunc opens a duplex stream given a tunnel name, username, port, and host.
 type TunnelFunc func(context.Context, string, string, int, string) (io.ReadWriteCloser, error)
 
+// Callbacks supplies optional authentication, transport, and reporting hooks to Open.
 type Callbacks struct {
 	Auth     auth.Baton
 	Config   *config.Config

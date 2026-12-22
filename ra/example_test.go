@@ -16,7 +16,11 @@ func ExampleOpen() {
 	if err != nil {
 		return
 	}
-	defer os.RemoveAll(directory)
+	defer func() {
+		if removeErr := os.RemoveAll(directory); removeErr != nil {
+			fmt.Println(removeErr)
+		}
+	}()
 	repository, err := repos.Create(ctx, directory+"/repository", repos.CreateOptions{})
 	if err != nil {
 		return
@@ -26,7 +30,11 @@ func ExampleOpen() {
 	if err != nil {
 		return
 	}
-	defer session.Close()
+	defer func() {
+		if closeErr := session.Close(); closeErr != nil {
+			fmt.Println(closeErr)
+		}
+	}()
 	revision, err := session.LatestRevision(ctx)
 	if err != nil {
 		return

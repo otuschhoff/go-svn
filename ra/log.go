@@ -4,6 +4,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// LogOptions selects the paths, inclusive revision range, and details for Session.Log.
 type LogOptions struct {
 	Paths                []string
 	Start                svn.Revnum

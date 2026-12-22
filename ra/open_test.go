@@ -10,6 +10,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -33,7 +34,7 @@ func TestOpenUsesRegisteredScheme(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	if session.URL() != "ra-test://example.com/repo" {
 		t.Fatalf("URL = %q", session.URL())
 	}
@@ -51,8 +52,8 @@ func TestOpenUserDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	disk := auth.NewDiskProvider(filepath.Join(dir, "auth"))
-	if err := disk.Save(t.Context(), &auth.Credentials{Kind: auth.Simple, Realm: "realm", Username: "alice", Password: "secret", MaySave: true}); err != nil {
-		t.Fatal(err)
+	if saveErr := disk.Save(t.Context(), &auth.Credentials{Kind: auth.Simple, Realm: "realm", Username: "alice", Password: "secret", MaySave: true}); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	if writeErr := os.WriteFile(filepath.Join(dir, "config"), []byte("[auth]\nstore-auth-creds=no\n"), 0o600); writeErr != nil {
 		t.Fatal(writeErr)
@@ -64,18 +65,18 @@ func TestOpenUserDefaults(t *testing.T) {
 	})
 	open := func(cb *Callbacks) {
 		t.Helper()
-		s, _, err := Open(t.Context(), "ra-defaults://host", cb)
-		if err != nil {
-			t.Fatal(err)
+		s, _, openErr := Open(t.Context(), "ra-defaults://host", cb)
+		if openErr != nil {
+			t.Fatal(openErr)
 		}
-		s.Close()
+		testutil.Close(t, s)
 	}
 	open(nil)
 	if got.Auth.NoAuthCache || got.Config != nil {
 		t.Error("loaded user config implicitly")
 	}
-	if _, err := got.Auth.GetCredentials(t.Context(), auth.Simple, "realm", ""); !errors.Is(err, svn.ErrAuthnNoProvider) {
-		t.Errorf("implicit cache lookup: %v", err)
+	if _, getCredentialsErr := got.Auth.GetCredentials(t.Context(), auth.Simple, "realm", ""); !errors.Is(getCredentialsErr, svn.ErrAuthnNoProvider) {
+		t.Errorf("implicit cache lookup: %v", getCredentialsErr)
 	}
 	cfg, err := config.Load("")
 	if err != nil {
