@@ -18,6 +18,10 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
+func wireNumber(value int64) rasvn.Item {
+	return rasvn.Number(uint64(value))
+}
+
 type connection struct {
 	reader               *rasvn.Reader
 	readers              sync.WaitGroup

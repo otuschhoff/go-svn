@@ -35,7 +35,10 @@ type Item struct {
 }
 
 func Number(value uint64) Item { return Item{Kind: NumberKind, Number: value} }
-func Word(value string) Item   { return Item{Kind: WordKind, Word: value} }
+func revisionItem(revision svn.Revnum) Item {
+	return Number(uint64(revision))
+}
+func Word(value string) Item { return Item{Kind: WordKind, Word: value} }
 func String(value []byte) Item {
 	if value == nil {
 		value = []byte{}

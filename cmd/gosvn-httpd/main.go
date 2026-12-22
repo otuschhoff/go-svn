@@ -50,78 +50,12 @@ func main() {
 		return
 	}
 	h.Cache = buildCache()
-	if *maxReq >= 1<<43 {
+	if limit := *maxReq; limit < 1<<43 {
+		h.MaxRequestSize = int64(limit) << 20
+	} else {
 		log.Fatal("--max-request-size out of range")
 	}
-	h.MaxRequestSize = int64(*maxReq << 20)
-	if *require && *file == "" {
-		log.Fatal("--require-user needs --password-file")
-	}
-	if h.ParentPath != "" && h.RootPath != "" || *config == "" && len(locations) == 0 && h.ParentPath == "" && h.RootPath == "" {
-		log.Fatal("specify exactly one of --parent-path and --root-path")
-	}
-	var passwords string
-	var verify func(string, string) bool
-	if *file != "" {
-		data, e := os.ReadFile(*file)
-		if e != nil {
-			log.Fatal(e)
-		}
-		passwords = string(data)
-		verify, e = reloadingVerifier(*file)
-		if e != nil {
-			log.Fatal(e)
-		}
-	}
-	wrap := func(loc dav.Handler) http.Handler {
-		if verify != nil {
-			return basicWithVerifier(loc, verify, *require)
-		}
-		return &loc
-	}
-	var handler http.Handler
-	if len(locations) == 0 && *config == "" {
-		handler = wrap(h)
-	} else {
-		mux := http.NewServeMux()
-		mount := func(prefix string, next http.Handler) {
-			prefix = strings.TrimSuffix(prefix, "/")
-			if prefix != "" && (!strings.HasPrefix(prefix, "/") || path.Clean(prefix) != prefix) {
-				log.Fatalf("invalid mount %q", prefix)
-			}
-			pattern := (&url.URL{Path: prefix}).EscapedPath()
-			if pattern != "" {
-				mux.Handle(pattern, next)
-			}
-			mux.Handle(pattern+"/", next)
-		}
-		if h.RootPath != "" || h.ParentPath != "" {
-			mount(h.MountPath, wrap(h))
-		}
-		for _, spec := range locations {
-			loc := h
-			prefix, target, _ := strings.Cut(spec, "=")
-			kind, dir, _ := strings.Cut(target, ":")
-			if prefix == "" || dir == "" || (kind != "repo" && kind != "parent") {
-				log.Fatalf("invalid location %q", spec)
-			}
-			loc.MountPath, loc.RootPath, loc.ParentPath = prefix, "", ""
-			if kind == "repo" {
-				loc.RootPath = dir
-			} else {
-				loc.ParentPath = dir
-			}
-			mount(prefix, wrap(loc))
-		}
-		handler = mux
-		if *config != "" {
-			var cfgErr error
-			handler, cfgErr = configure(*config, h, passwords, mount, mux)
-			if cfgErr != nil {
-				log.Fatal(cfgErr)
-			}
-		}
-	}
+	handler := buildHandler(h, *file, *require, locations, *config)
 	if (*tlsCert == "") != (*tlsKey == "") {
 		log.Fatal("specify both --tls-cert and --tls-key")
 	}
@@ -139,6 +73,10 @@ func main() {
 		WriteTimeout:      *writeTimeout,
 		IdleTimeout:       60 * time.Second,
 	}
+	serve(s, *tlsCert, *tlsKey)
+}
+
+func serve(s *http.Server, tlsCert, tlsKey string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-ctx.Done()
@@ -147,8 +85,8 @@ func main() {
 		_ = s.Shutdown(shutdownCtx)
 	}()
 	var err error
-	if *tlsCert != "" {
-		err = s.ListenAndServeTLS(*tlsCert, *tlsKey)
+	if tlsCert != "" {
+		err = s.ListenAndServeTLS(tlsCert, tlsKey)
 	} else {
 		err = s.ListenAndServe()
 	}
@@ -156,6 +94,83 @@ func main() {
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+}
+
+func buildHandler(h dav.Handler, file string, require bool, locations []string, config string) http.Handler {
+	if require && file == "" {
+		log.Fatal("--require-user needs --password-file")
+	}
+	if h.ParentPath != "" && h.RootPath != "" || config == "" && len(locations) == 0 && h.ParentPath == "" && h.RootPath == "" {
+		log.Fatal("specify exactly one of --parent-path and --root-path")
+	}
+	var passwords string
+	var verify func(string, string) bool
+	if file != "" {
+		data, e := os.ReadFile(file) //nolint:gosec // operator-configured --password-file
+		if e != nil {
+			log.Fatal(e)
+		}
+		passwords = string(data)
+		verify, e = reloadingVerifier(file)
+		if e != nil {
+			log.Fatal(e)
+		}
+	}
+	wrap := func(loc dav.Handler) http.Handler {
+		if verify != nil {
+			return basicWithVerifier(loc, verify, require)
+		}
+		return &loc
+	}
+	if len(locations) == 0 && config == "" {
+		return wrap(h)
+	}
+	return mountLocations(h, locations, config, passwords, wrap)
+}
+
+func mountLocations(h dav.Handler, locations []string, config, passwords string, wrap func(dav.Handler) http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mount := func(prefix string, next http.Handler) {
+		prefix = strings.TrimSuffix(prefix, "/")
+		if prefix != "" && (!strings.HasPrefix(prefix, "/") || path.Clean(prefix) != prefix) {
+			log.Fatalf("invalid mount %q", prefix)
+		}
+		pattern := (&url.URL{Path: prefix}).EscapedPath()
+		if pattern != "" {
+			mux.Handle(pattern, next)
+		}
+		mux.Handle(pattern+"/", next)
+	}
+	if h.RootPath != "" || h.ParentPath != "" {
+		mount(h.MountPath, wrap(h))
+	}
+	for _, spec := range locations {
+		loc := parseLocation(h, spec)
+		mount(loc.MountPath, wrap(loc))
+	}
+	if config != "" {
+		configured, err := configure(config, h, passwords, mount, mux)
+		if err != nil {
+			log.Fatal(err)
+		}
+		return configured
+	}
+	return mux
+}
+
+func parseLocation(loc dav.Handler, spec string) dav.Handler {
+	prefix, target, _ := strings.Cut(spec, "=")
+	kind, dir, _ := strings.Cut(target, ":")
+	if prefix == "" || dir == "" || (kind != "repo" && kind != "parent") {
+		log.Fatalf("invalid location %q", spec)
+	}
+	loc.MountPath, loc.RootPath, loc.ParentPath = prefix, "", ""
+	if kind == "repo" {
+		loc.RootPath = dir
+	} else {
+		loc.ParentPath = dir
+	}
+	return loc
 }
 
 func limitConcurrency(limit int, next http.Handler) http.Handler {

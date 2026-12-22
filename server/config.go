@@ -363,7 +363,10 @@ func readAccessFile(ctx context.Context, loc *Location, name string) (configData
 		return configData{}, errctx.Wrap("open HEAD for access file", err)
 	}
 	data, err := repos.ReadFile(ctx, head, "/"+rel)
-	return configData{data, configStamp{digest: sha256.Sum256(data)}}, errctx.Wrap("read versioned access file", err)
+	return configData{
+		data:  data,
+		stamp: configStamp{digest: sha256.Sum256(data)},
+	}, errctx.Wrap("read versioned access file", err)
 }
 
 // LoadAuthzFile loads and parses an authz file from disk or a repository-relative

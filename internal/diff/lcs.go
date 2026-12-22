@@ -1,4 +1,3 @@
-// Package diff computes line edits, unified diffs and blame origins.
 // Adapted from Apache Subversion libsvn_diff/lcs.c (Apache License 2.0).
 package diff
 
@@ -75,32 +74,9 @@ func midpoint(ctx context.Context, a, b []token, scratch *[]snake) (point, error
 	}
 }
 
-func advance(fp []snake, a, b []token, k int) {
-	m, n := len(a), len(b)
-	i := n + 1 + k
-	s := fp[i-1]
-	if s.y >= fp[i+1].y {
-		s.y++
-	} else {
-		s = fp[i+1]
-		s.x++
-	}
-	for {
-		if s.middle == (point{}) && s.x+s.y >= (m+n)/2 {
-			s.middle = s.point
-		}
-		if s.x >= m || s.y >= n || a[s.x].key != b[s.y].key {
-			break
-		}
-		s.x++
-		s.y++
-	}
-	fp[i] = s
-}
-
 func operations(ctx context.Context, oldData, newData []byte, o Options) ([]Operation, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, errctx.Wrap("tokenize diff inputs", err)
+		return nil, err
 	}
 	old, next := Lines(oldData), Lines(newData)
 	// libsvn_diff/diff_file.c:367-457,578-622 compares raw bytes, leaving
@@ -114,34 +90,6 @@ func operations(ctx context.Context, oldData, newData []byte, o Options) ([]Oper
 		suffix++
 	}
 	suffix = max(0, suffix-50)
-	a, b := commonTokens(old, next, prefix, suffix, o)
-	ops := make([]Operation, 0, len(old)+len(next))
-	i, j := 0, 0
-	gap := func(x, y int) {
-		for ; i < x; i++ {
-			ops = append(ops, Operation{Delete, old[i]})
-		}
-		for ; j < y; j++ {
-			ops = append(ops, Operation{Add, next[j]})
-		}
-	}
-	match := func() { ops = append(ops, Operation{Equal, old[i]}); i++; j++ }
-	for i < prefix {
-		match()
-	}
-	err := trace(ctx, a, b, func(x, y int) { gap(x, y); match() })
-	if err != nil {
-		return nil, err
-	}
-	gap(len(old)-suffix, len(next)-suffix)
-	for i < len(old) {
-		match()
-	}
-	return ops, nil
-}
-
-// Only lines present on both sides can contribute to the common subsequence.
-func commonTokens(old, next []string, prefix, suffix int, o Options) ([]token, []token) {
 	seen := map[string]byte{}
 	tokens := func(lines []string, mask byte) []token {
 		var result []token
@@ -162,16 +110,19 @@ func commonTokens(old, next []string, prefix, suffix int, o Options) ([]token, [
 		}
 		return out
 	}
-	return common(a), common(b)
-}
-
-func trace(ctx context.Context, a, b []token, match func(int, int)) error {
-	if err := ctx.Err(); err != nil {
-		return errctx.Wrap("trace common lines", err)
+	ops := make([]Operation, 0, len(old)+len(next))
+	i, j := 0, 0
+	gap := func(x, y int) {
+		for ; i < x; i++ {
+			ops = append(ops, Operation{Delete, old[i]})
+		}
+		for ; j < y; j++ {
+			ops = append(ops, Operation{Add, next[j]})
+		}
 	}
-	for len(a) > 0 && len(b) > 0 && a[0].key == b[0].key {
-		match(a[0].line, b[0].line)
-		a, b = a[1:], b[1:]
+	match := func() { ops = append(ops, Operation{Equal, old[i]}); i++; j++ }
+	for i < prefix {
+		match()
 	}
 	var scratch []snake
 	var trace func([]token, []token) error
@@ -196,12 +147,12 @@ func trace(ctx context.Context, a, b []token, match func(int, int)) error {
 		}
 		return trace(a[p.x:], b[p.y:])
 	}
-	p, err := midpoint(ctx, a, b)
-	if err != nil {
-		return err
+	if err := trace(common(a), common(b)); err != nil {
+		return nil, err
 	}
-	if err := trace(ctx, a[:p.x], b[:p.y], match); err != nil {
-		return err
+	gap(len(old)-suffix, len(next)-suffix)
+	for i < len(old) {
+		match()
 	}
-	return trace(ctx, a[p.x:], b[p.y:], match)
+	return ops, nil
 }
