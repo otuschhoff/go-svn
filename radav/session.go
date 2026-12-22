@@ -16,6 +16,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Session accesses a Subversion repository over HTTP or HTTPS.
 type Session struct {
 	transport  *transport
 	url        string
@@ -58,7 +59,7 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 func (session *Session) legacyAncestor(ctx context.Context) (string, []propResponse, error) {
 	u, err := url.Parse(session.url)
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("parse legacy session URL: %w", err)
 	}
 	for {
 		responses, err := session.propfind(ctx, u.String(), "0")
@@ -84,31 +85,36 @@ func (session *Session) completeLegacyIdentity(ctx context.Context) error {
 			session.info.UUID = strings.TrimSpace(value.Text)
 		}
 	}
-	if value, ok := findProperty(properties, nsDAVSVN, "baseline-relative-path"); ok {
-		parsed, parseErr := url.Parse(ancestor)
-		if parseErr != nil {
-			return parseErr
-		}
-		relative := strings.Trim(strings.TrimSpace(value.Text), "/")
-		rootPath := strings.TrimSuffix(path.Clean(parsed.Path), "/")
-		if relative != "" {
-			suffix := "/" + relative
-			if !strings.HasSuffix(rootPath, suffix) {
-				return malformed("baseline-relative-path %q does not match session URL", relative)
-			}
-			rootPath = strings.TrimSuffix(rootPath, suffix)
-		}
-		parsed.Path = rootPath
-		parsed.RawPath = ""
-		session.info.RepositoryRoot = parsed.String()
+	value, ok := findProperty(properties, nsDAVSVN, "baseline-relative-path")
+	if !ok {
+		return nil
 	}
+	parsed, parseErr := url.Parse(ancestor)
+	if parseErr != nil {
+		return fmt.Errorf("parse legacy repository ancestor: %w", parseErr)
+	}
+	relative := strings.Trim(strings.TrimSpace(value.Text), "/")
+	rootPath := strings.TrimSuffix(path.Clean(parsed.Path), "/")
+	if relative != "" {
+		suffix := "/" + relative
+		if !strings.HasSuffix(rootPath, suffix) {
+			return malformed("baseline-relative-path %q does not match session URL", relative)
+		}
+		rootPath = strings.TrimSuffix(rootPath, suffix)
+	}
+	parsed.Path = rootPath
+	parsed.RawPath = ""
+	session.info.RepositoryRoot = parsed.String()
 	return nil
 }
 
 // RedirectedURL is the final OPTIONS redirect destination, or empty if not redirected.
 func (session *Session) RedirectedURL() string { return session.redirect }
 
+// URL returns the current session anchor.
 func (session *Session) URL() string { return session.url }
+
+// Reparent moves the session anchor within the same repository.
 func (session *Session) Reparent(_ context.Context, rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	root, rootErr := url.Parse(session.info.RepositoryRoot)
@@ -124,15 +130,21 @@ func (session *Session) Reparent(_ context.Context, rawURL string) error {
 	return nil
 }
 
+// RepositoryRoot returns the repository root URL discovered at open time.
 func (session *Session) RepositoryRoot(context.Context) (string, error) {
 	return session.info.RepositoryRoot, nil
 }
+
+// UUID returns the repository identifier advertised by the server.
 func (session *Session) UUID(context.Context) (string, error) { return session.info.UUID, nil }
+
+// HasCapability reports whether the server supports the requested operation.
 func (session *Session) HasCapability(_ context.Context, capability ra.Capability) (bool, error) {
 	// libsvn_ra_serf/options.c:701: both commit protocols accept revprops.
 	return capability == ra.CapabilityCommitRevprops || session.info.Capabilities[capability], nil
 }
 
+// LatestRevision queries the server for the youngest repository revision.
 func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) {
 	if !session.info.Youngest.IsValid() {
 		return session.legacyLatestRevision(ctx)
@@ -147,19 +159,20 @@ func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) 
 	return info.Youngest, nil
 }
 
+// RevProps returns revision properties without DAV metadata.
 func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
 	// libsvn_ra_serf/serf.c: serf__rev_proplist. A labelled VCC
 	// PROPFIND returns the baseline's properties, not a checked-in href.
 	var resource string
 	var headers http.Header
 	var err error
-	if session.info.RevStub == "" {
-		if !revision.IsValid() {
-			revision, err = session.LatestRevision(ctx)
-			if err != nil {
-				return nil, err
-			}
+	if session.info.RevStub == "" && !revision.IsValid() {
+		revision, err = session.LatestRevision(ctx)
+		if err != nil {
+			return nil, err
 		}
+	}
+	if session.info.RevStub == "" {
 		resource, err = session.legacyVCC(ctx)
 		headers = http.Header{davxml.Label: {fmt.Sprint(revision)}}
 	} else {
@@ -180,6 +193,7 @@ func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.
 	return versionedProps(successfulProperties(responses[0]))
 }
 
+// RevProp returns a revision property and whether it exists.
 func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name string) ([]byte, bool, error) {
 	props, err := session.RevProps(ctx, revision)
 	if err != nil {
@@ -189,10 +203,12 @@ func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name s
 	return value, found, nil
 }
 
+// ChangeRevProp sets or removes a revision property, checking oldValue unless dontCare is true.
 func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	return session.changeRevProp(ctx, revision, name, value, oldValue, dontCare)
 }
 
+// CheckPath returns the node kind, or svn.NodeNone if the path is missing.
 func (session *Session) CheckPath(ctx context.Context, name string, revision svn.Revnum) (svn.NodeKind, error) {
 	entry, err := session.Stat(ctx, name, revision)
 	if err == nil && entry == nil {
@@ -204,6 +220,7 @@ func (session *Session) CheckPath(ctx context.Context, name string, revision svn
 	return entry.Kind, nil
 }
 
+// Stat returns a directory entry, or nil for a missing path.
 func (session *Session) Stat(ctx context.Context, name string, revision svn.Revnum) (*svn.Dirent, error) {
 	resource, _, err := session.revisionURL(ctx, revision, name)
 	if err != nil {
@@ -223,6 +240,7 @@ func (session *Session) Stat(ctx context.Context, name string, revision svn.Revn
 	return direntFromProperties(path.Base(strings.TrimSuffix(name, "/")), successfulProperties(responses[0]))
 }
 
+// GetDir returns sorted children, the resolved revision and the directory properties.
 func (session *Session) GetDir(ctx context.Context, name string, revision svn.Revnum, fields svn.DirentFields) ([]svn.Dirent, svn.Revnum, svn.Props, error) {
 	resource, resolved, err := session.revisionURL(ctx, revision, name)
 	if err != nil {
@@ -257,45 +275,59 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 	return entries, resolved, props, nil
 }
 
+// List visits matching paths relative to name, respecting the requested depth.
 func (session *Session) List(ctx context.Context, name string, revision svn.Revnum, patterns []string, depth svn.Depth, fields svn.DirentFields, handler func(string, *svn.Dirent) error) error {
 	if depth == svn.DepthEmpty {
 		return nil
 	}
-	var walk func(string) error
-	walk = func(current string) error {
-		entries, _, _, err := session.GetDir(ctx, current, revision, svn.DirentAll)
-		if err != nil {
-			return err
+	recurse := depth == svn.DepthInfinity || depth == svn.DepthUnknown
+	visit := func(current string, entry svn.Dirent) error {
+		relative := strings.TrimPrefix(path.Join(strings.TrimPrefix(current, name), entry.Path), "/")
+		if !svnutf.Matches(patterns, relative) {
+			return nil
 		}
-		for _, entry := range entries {
-			relative := strings.TrimPrefix(path.Join(strings.TrimPrefix(current, name), entry.Path), "/")
-			if svnutf.Matches(patterns, relative) {
-				masked := maskDirent(entry, fields)
-				masked.Path = relative
-				if err := handler(relative, &masked); err != nil {
-					return err
-				}
-			}
-			if entry.Kind == svn.NodeDir && (depth == svn.DepthInfinity || depth == svn.DepthUnknown) {
-				if err := walk(path.Join(current, entry.Path)); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		masked := maskDirent(entry, fields)
+		masked.Path = relative
+		return handler(relative, &masked)
 	}
-	return walk(name)
+	return session.walkDir(ctx, name, revision, recurse, visit)
 }
 
+func (session *Session) walkDir(ctx context.Context, current string, revision svn.Revnum, recurse bool, visit func(string, svn.Dirent) error) error {
+	entries, _, _, err := session.GetDir(ctx, current, revision, svn.DirentAll)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := visit(current, entry); err != nil {
+			return err
+		}
+		if recurse && entry.Kind == svn.NodeDir {
+			if err := session.walkDir(ctx, path.Join(current, entry.Path), revision, recurse, visit); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// GetCommitEditor creates an editor that starts a DAV transaction on OpenRoot.
 func (session *Session) GetCommitEditor(_ context.Context, revprops svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
 	return session.startCommit(revprops, lockTokens, keepLocks, callback)
 }
 
+// Lock locks paths in sorted order and reports each result to callback if provided.
 func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.Revnum, comment string, steal bool, callback ra.LockCallback) error {
 	return session.lock(ctx, pathRevisions, comment, steal, callback)
 }
 
+// Unlock releases locks, looking up missing tokens when breaking locks.
 func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string, breakLock bool, callback ra.LockCallback) error {
 	return session.unlock(ctx, pathTokens, breakLock, callback)
 }
+
+// Close is a no-op; HTTP connection lifetimes are managed by the transport.
 func (*Session) Close() error { return nil }
