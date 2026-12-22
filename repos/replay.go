@@ -8,6 +8,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
@@ -43,7 +44,7 @@ func (r *Repository) Replay(ctx context.Context, root fs.Root, basePath string, 
 	}
 	rev := root.Revision()
 	if rev == 0 {
-		return editor.SetTargetRevision(ctx, 0)
+		return editor.SetTargetRevision(ctx, 0) //nolint:wrapcheck // Revision zero consists solely of this editor callback.
 	}
 	b := replay{repo: r, root: root, base: strings.TrimPrefix(basePath, "/"), low: max(0, lowWaterMark), authz: authzRead, changes: make(map[string]fs.PathChange)}
 	paths, err := b.relevantChanges(ctx)
@@ -53,12 +54,16 @@ func (r *Repository) Replay(ctx context.Context, root fs.Root, basePath string, 
 	if sendDeltas {
 		b.previous, err = r.fs.RevisionRoot(ctx, rev-1)
 		if err != nil {
-			return err
+			return errctx.Wrap("open replay delta base", err)
 		}
 	}
 	if err = editor.SetTargetRevision(ctx, rev); err != nil {
-		return err
+		return err //nolint:wrapcheck // Return the editor's target revision rejection unchanged.
 	}
+	return b.driveRoot(ctx, editor, paths)
+}
+
+func (b *replay) driveRoot(ctx context.Context, editor delta.Editor, paths []string) error {
 	// libsvn_delta/path_driver.c: svn_delta_path_driver3, _step, _finish.
 	// Go's PathDriver takes an already open root and only non-root paths.
 	change, changed := b.changes[""]
@@ -70,7 +75,7 @@ func (r *Repository) Replay(ctx context.Context, root fs.Root, basePath string, 
 	}
 	dir, err := editor.OpenRoot(ctx, svn.InvalidRevnum)
 	if err != nil {
-		return err
+		return err //nolint:wrapcheck // OpenRoot may return a caller-defined stop sentinel.
 	}
 	if change.PropsModified {
 		if err = b.props(ctx, replaySource{b.previous, "/"}, "/", dir.ChangeProp); err != nil {
@@ -78,16 +83,16 @@ func (r *Repository) Replay(ctx context.Context, root fs.Root, basePath string, 
 		}
 	}
 	if err = delta.PathDriver(ctx, dir, paths, svn.InvalidRevnum, b.drive); err != nil {
-		return err
+		return err //nolint:wrapcheck // PathDriver forwards both authz and editor callback failures.
 	}
-	return dir.Close(ctx)
+	return dir.Close(ctx) //nolint:wrapcheck // The final root close is an editor callback.
 }
 
 // Ported from subversion/libsvn_repos/replay.c (1.15.0): get_relevant_changes.
 func (b *replay) relevantChanges(ctx context.Context) ([]string, error) {
 	changes, err := b.root.PathsChanged(ctx)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("read replay changes", err)
 	}
 	var paths []string
 	for name, change := range changes {
@@ -102,11 +107,12 @@ func (b *replay) relevantChanges(ctx context.Context) ([]string, error) {
 			}
 		}
 		// Include changes to ancestors as well as descendants of the session path.
-		if svnpath.RelpathIsAncestor(b.base, name) || svnpath.RelpathIsAncestor(name, b.base) {
-			b.changes[name] = change
-			if name != "" {
-				paths = append(paths, name)
-			}
+		if !svnpath.RelpathIsAncestor(b.base, name) && !svnpath.RelpathIsAncestor(name, b.base) {
+			continue
+		}
+		b.changes[name] = change
+		if name != "" {
+			paths = append(paths, name)
 		}
 	}
 	return paths, nil
@@ -121,7 +127,7 @@ func (b *replay) copyFrom(ctx context.Context, c fs.PathChange) (replaySource, *
 	}
 	root, err := b.repo.fs.RevisionRoot(ctx, c.CopyFromRev)
 	if err != nil {
-		return replaySource{}, nil, err
+		return replaySource{}, nil, errctx.Wrap("open replay copy source", err)
 	}
 	src := replaySource{root, c.CopyFromPath}
 	if b.authz != nil {
@@ -143,6 +149,27 @@ func (b *replay) drive(ctx context.Context, parent delta.DirEditor, name string)
 		return nil, nil // already handled by addSubdir
 	}
 	to := "/" + name
+	src := b.sourceFor(name, to)
+	if c.Kind == fs.ChangeDelete || c.Kind == fs.ChangeReplace {
+		if err := b.deleteEntry(ctx, parent, name, src); err != nil || c.Kind == fs.ChangeDelete {
+			return nil, err
+		}
+	}
+	var err error
+	if c.NodeKind == svn.NodeUnknown {
+		c.NodeKind, err = b.root.CheckPath(ctx, to)
+		if err != nil {
+			return nil, errctx.Wrap("check replay node kind", err)
+		}
+	}
+	if c.NodeKind != svn.NodeDir && c.NodeKind != svn.NodeFile {
+		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, to)
+	}
+	return b.editNode(ctx, parent, name, to, c, src)
+}
+
+// Drop completed copies and resolve the source relative to the innermost one.
+func (b *replay) sourceFor(name, to string) replaySource {
 	src := replaySource{b.previous, to}
 	for len(b.copies) > 0 {
 		top := b.copies[len(b.copies)-1]
@@ -155,35 +182,22 @@ func (b *replay) drive(ctx context.Context, parent delta.DirEditor, name string)
 		}
 		b.copies = b.copies[:len(b.copies)-1]
 	}
-	if c.Kind == fs.ChangeDelete || c.Kind == fs.ChangeReplace {
-		// A deletion under a copy must have been readable at the source (#4121).
-		readable := true
-		var err error
-		if b.authz != nil {
-			readable, err = b.authz(ctx, src.name)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if readable {
-			if err = parent.DeleteEntry(ctx, name, svn.InvalidRevnum); err != nil {
-				return nil, err
-			}
-		}
-		if c.Kind == fs.ChangeDelete {
-			return nil, nil
+	return src
+}
+
+// A deletion under a copy must have been readable at the source (#4121).
+func (b *replay) deleteEntry(ctx context.Context, parent delta.DirEditor, name string, src replaySource) error {
+	if b.authz != nil {
+		readable, err := b.authz(ctx, src.name)
+		if err != nil || !readable {
+			return err
 		}
 	}
+	return parent.DeleteEntry(ctx, name, svn.InvalidRevnum) //nolint:wrapcheck // Preserve the editor's deletion callback error.
+}
+
+func (b *replay) editNode(ctx context.Context, parent delta.DirEditor, name, to string, c fs.PathChange, src replaySource) (delta.DirEditor, error) {
 	var err error
-	if c.NodeKind == svn.NodeUnknown {
-		c.NodeKind, err = b.root.CheckPath(ctx, to)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if c.NodeKind != svn.NodeDir && c.NodeKind != svn.NodeFile {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, to)
-	}
 	add := c.Kind == fs.ChangeAdd || c.Kind == fs.ChangeReplace
 	var copyFrom *delta.CopySource
 	var expanded replaySource
@@ -198,25 +212,7 @@ func (b *replay) drive(ctx context.Context, parent delta.DirEditor, name string)
 		}
 	}
 	if c.NodeKind == svn.NodeDir {
-		var dir delta.DirEditor
-		switch {
-		case expanded.root != nil:
-			dir, err = b.addSubdir(ctx, parent, name, expanded)
-		case add:
-			dir, err = parent.AddDirectory(ctx, name, copyFrom)
-		default:
-			dir, err = parent.OpenDirectory(ctx, name, svn.InvalidRevnum)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if add && (copyFrom != nil || len(b.copies) > 0) {
-			b.copies = append(b.copies, replayCopy{name, src})
-		}
-		if c.PropsModified {
-			err = b.props(ctx, src, to, dir.ChangeProp)
-		}
-		return dir, err
+		return b.editDirectory(ctx, parent, name, to, src, expanded, copyFrom, add, c.PropsModified)
 	}
 	var file delta.FileEditor
 	if add {
@@ -225,7 +221,7 @@ func (b *replay) drive(ctx context.Context, parent delta.DirEditor, name string)
 		file, err = parent.OpenFile(ctx, name, svn.InvalidRevnum)
 	}
 	if err != nil {
-		return nil, err
+		return nil, err //nolint:wrapcheck // Forward AddFile or OpenFile callback sentinels.
 	}
 	if c.PropsModified {
 		if err = b.props(ctx, src, to, file.ChangeProp); err != nil {
@@ -233,6 +229,29 @@ func (b *replay) drive(ctx context.Context, parent delta.DirEditor, name string)
 		}
 	}
 	return nil, b.finishFile(ctx, file, src, to, c.TextModified, b.previous != nil)
+}
+
+func (b *replay) editDirectory(ctx context.Context, parent delta.DirEditor, name, to string, src, expanded replaySource, copyFrom *delta.CopySource, add, propsModified bool) (delta.DirEditor, error) {
+	var err error
+	var dir delta.DirEditor
+	switch {
+	case expanded.root != nil:
+		dir, err = b.addSubdir(ctx, parent, name, expanded)
+	case add:
+		dir, err = parent.AddDirectory(ctx, name, copyFrom)
+	default:
+		dir, err = parent.OpenDirectory(ctx, name, svn.InvalidRevnum)
+	}
+	if err != nil {
+		return nil, err //nolint:wrapcheck // Opening or expanding a directory invokes caller-owned editor callbacks.
+	}
+	if add && (copyFrom != nil || len(b.copies) > 0) {
+		b.copies = append(b.copies, replayCopy{name, src})
+	}
+	if propsModified {
+		err = b.props(ctx, src, to, dir.ChangeProp)
+	}
+	return dir, err
 }
 
 // Ported from subversion/libsvn_repos/replay.c (1.15.0): path_driver_cb_func.
@@ -245,24 +264,24 @@ func (b *replay) props(ctx context.Context, src replaySource, to string, change 
 
 // Ported from subversion/libsvn_repos/replay.c (1.15.0): path_driver_cb_func, add_subdir.
 func (b *replay) finishFile(ctx context.Context, file delta.FileEditor, src replaySource, to string, modified, send bool) error {
-	if modified {
-		var base *svn.Checksum
-		var err error
-		if send && src.root != nil {
-			base, err = src.root.FileChecksum(ctx, src.name, svn.ChecksumMD5)
-			if err != nil {
-				return err
-			}
+	var base *svn.Checksum
+	var err error
+	if modified && send && src.root != nil {
+		base, err = src.root.FileChecksum(ctx, src.name, svn.ChecksumMD5)
+		if err != nil {
+			return errctx.Wrap("checksum replay delta base", err)
 		}
+	}
+	if modified {
 		if err = sendTextDelta(ctx, file, base, src.root, src.name, b.root, to, send); err != nil {
 			return err
 		}
 	}
 	sum, err := b.root.FileChecksum(ctx, to, svn.ChecksumMD5)
 	if err != nil {
-		return err
+		return errctx.Wrap("checksum replay target", err)
 	}
-	return file.Close(ctx, sum)
+	return file.Close(ctx, sum) //nolint:wrapcheck // File close can return a caller-defined checksum failure.
 }
 
 // Ported from subversion/libsvn_repos/replay.c (1.15.0): add_subdir.
@@ -271,7 +290,7 @@ func (b *replay) finishFile(ctx context.Context, file delta.FileEditor, src repl
 func (b *replay) addSubdir(ctx context.Context, parent delta.DirEditor, name string, src replaySource) (delta.DirEditor, error) {
 	dir, err := parent.AddDirectory(ctx, name, nil)
 	if err != nil {
-		return nil, err
+		return nil, err //nolint:wrapcheck // The expanded copy begins with a directory editor callback.
 	}
 	if err = sendPropDiffs(ctx, nil, "", b.root, "/"+name, dir.ChangeProp); err != nil {
 		return nil, err
@@ -281,55 +300,56 @@ func (b *replay) addSubdir(ctx context.Context, parent delta.DirEditor, name str
 		return nil, err
 	}
 	for _, key := range reportKeys(kinds) {
-		child := name + "/" + key
-		to := "/" + child
-		c := b.changes[child]
-		delete(b.changes, child)
-		if c.Kind == fs.ChangeDelete {
-			continue
-		}
-		if b.authz != nil {
-			ok, authzErr := b.authz(ctx, to)
-			if authzErr != nil {
-				return nil, authzErr
-			}
-			if !ok {
-				continue
-			}
-		}
-		if kinds[key] == svn.NodeFile {
-			file, err := dir.AddFile(ctx, child, nil)
-			if err != nil {
-				return nil, err
-			}
-			if err = sendPropDiffs(ctx, nil, "", b.root, to, file.ChangeProp); err != nil {
-				return nil, err
-			}
-			if err = b.finishFile(ctx, file, replaySource{}, to, true, true); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		var sub delta.DirEditor
-		if c.Kind == fs.ChangeReplace && c.CopyFromPath == "" {
-			sub, err = dir.AddDirectory(ctx, child, nil)
-		} else {
-			next := replaySource{src.root, path.Join(src.name, key)}
-			if c.Kind == fs.ChangeReplace {
-				next.root, err = b.repo.fs.RevisionRoot(ctx, c.CopyFromRev)
-				if err != nil {
-					return nil, err
-				}
-				next.name = c.CopyFromPath
-			}
-			sub, err = b.addSubdir(ctx, dir, child, next)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if err = sub.Close(ctx); err != nil {
+		if err = b.addChild(ctx, dir, name+"/"+key, kinds[key], src, key); err != nil {
 			return nil, err
 		}
 	}
 	return dir, nil
+}
+
+func (b *replay) addChild(ctx context.Context, dir delta.DirEditor, child string, kind svn.NodeKind, src replaySource, key string) error {
+	c := b.changes[child]
+	delete(b.changes, child)
+	if c.Kind == fs.ChangeDelete {
+		return nil
+	}
+	to := "/" + child
+	if b.authz != nil {
+		ok, err := b.authz(ctx, to)
+		if err != nil || !ok {
+			return err
+		}
+	}
+	if kind == svn.NodeFile {
+		file, err := dir.AddFile(ctx, child, nil)
+		if err != nil {
+			return err //nolint:wrapcheck // Keep the AddFile callback's stop sentinel on expanded copies.
+		}
+		if err = sendPropDiffs(ctx, nil, "", b.root, to, file.ChangeProp); err != nil {
+			return err
+		}
+		return b.finishFile(ctx, file, replaySource{}, to, true, true)
+	}
+	return b.addChildDir(ctx, dir, child, c, src, key)
+}
+
+func (b *replay) addChildDir(ctx context.Context, dir delta.DirEditor, child string, c fs.PathChange, src replaySource, key string) error {
+	var sub delta.DirEditor
+	var err error
+	switch {
+	case c.Kind == fs.ChangeReplace && c.CopyFromPath == "":
+		sub, err = dir.AddDirectory(ctx, child, nil)
+	case c.Kind == fs.ChangeReplace:
+		root, rootErr := b.repo.fs.RevisionRoot(ctx, c.CopyFromRev)
+		if rootErr != nil {
+			return errctx.Wrap("open replacement directory source", rootErr)
+		}
+		sub, err = b.addSubdir(ctx, dir, child, replaySource{root, c.CopyFromPath})
+	default:
+		sub, err = b.addSubdir(ctx, dir, child, replaySource{src.root, path.Join(src.name, key)})
+	}
+	if err != nil {
+		return err
+	}
+	return sub.Close(ctx) //nolint:wrapcheck // Propagate the nested directory close callback unchanged.
 }

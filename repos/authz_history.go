@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -46,11 +47,7 @@ func (repository *Repository) revisionAccess(ctx context.Context, rev svn.Revnum
 	if repository.readHistory == nil {
 		return fullAccess, nil
 	}
-	root, _, err := repository.Root(ctx, rev)
-	if err != nil {
-		return noAccess, err
-	}
-	changes, err := root.PathsChanged(ctx)
+	_, changes, err := repository.revisionChanges(ctx, rev)
 	if err != nil {
 		return noAccess, err
 	}
@@ -74,16 +71,17 @@ func (repository *Repository) detectChanged(ctx context.Context, changes map[str
 			access = partialAccess
 			continue
 		}
-		if change.CopyFromPath != "" && change.CopyFromRev.IsValid() {
-			ok, err = repository.readable(ctx, change.CopyFromPath)
-			if err != nil {
-				return noAccess, err
-			}
-			if !ok {
-				change.CopyFromPath, change.CopyFromRev = "", svn.InvalidRevnum
-				changes[key] = change
-				access = partialAccess
-			}
+		if change.CopyFromPath == "" || !change.CopyFromRev.IsValid() {
+			continue
+		}
+		ok, err = repository.readable(ctx, change.CopyFromPath)
+		if err != nil {
+			return noAccess, err
+		}
+		if !ok {
+			change.CopyFromPath, change.CopyFromRev = "", svn.InvalidRevnum
+			changes[key] = change
+			access = partialAccess
 		}
 	}
 	if len(changes) == 0 {
@@ -100,7 +98,7 @@ func (repository *Repository) visibleProps(ctx context.Context, rev svn.Revnum, 
 	}
 	props, err := repository.fs.RevisionProps(ctx, rev)
 	if err != nil || access == fullAccess {
-		return props, err
+		return props, errctx.Wrap("read visible revision properties", err)
 	}
 	return filterProps(props, []string{"svn:author", "svn:date"}), nil
 }
