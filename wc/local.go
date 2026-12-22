@@ -588,10 +588,12 @@ WHERE wc_id=? AND moved_to LIKE ? ESCAPE '#' AND local_relpath NOT LIKE ? ESCAPE
 	return partial
 }
 
-func (database *Database) Move(ctx context.Context, sourcePath, destinationPath string, force bool) error {
+// Move relocates a path, allowing mixed-revision copies. The legacy force flag is ignored.
+func (database *Database) Move(ctx context.Context, sourcePath, destinationPath string, _ bool) error {
 	return database.MoveWithParents(ctx, sourcePath, destinationPath, false, nil)
 }
 
+// MoveWithParents optionally creates and reports missing destination parents.
 func (database *Database) MoveWithParents(ctx context.Context, sourcePath, destinationPath string, parents bool, fn notify.Func) error {
 	return database.MoveWithRevisions(ctx, sourcePath, destinationPath, parents, true, fn)
 }
@@ -614,75 +616,112 @@ func (database *Database) MoveWithRevisions(ctx context.Context, sourcePath, des
 	if sourceRelpath == "" || strings.HasPrefix(destinationRelpath, sourceRelpath+"/") {
 		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move path '%s' into its own child '%s'", filepath.Join(database.wcRoot, sourceRelpath), filepath.Join(database.wcRoot, destinationRelpath)))
 	}
-	sourceInfo, err := database.Info(ctx, sourcePath)
-	if errors.Is(err, svn.ErrWCPathNotFound) {
-		if _, statErr := os.Lstat(sourcePath); errors.Is(statErr, os.ErrNotExist) {
-			return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath))
-		}
-		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' is not under version control", sourcePath))
-	}
+	sourceInfo, err := database.moveSource(ctx, sourcePath, destinationPath)
 	if err != nil {
 		return err
 	}
-	if sourceInfo.FileExternal {
-		return svn.NewError(svn.ErrWCCannotMoveFileExternal, fmt.Sprintf("Cannot move the external at '%s'; please edit the svn:externals property on '%s'.", sourceInfo.Path, filepath.Dir(sourceInfo.Path)))
-	}
-	if sourceInfo.RepositoryPath == "" && sourceInfo.Schedule == ScheduleNormal {
-		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' represents the repository root and cannot be moved", sourcePath))
-	}
-	if _, err := os.Lstat(sourcePath); err != nil {
-		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Can't move '%s' to '%s': %v", sourcePath, destinationPath, err))
-	}
-	recordMove := !crossWC
-	if sourceInfo.Kind == svn.NodeDir {
-		if recordMove && sourceInfo.Schedule == ScheduleNormal {
-			var lo, hi sql.NullInt64
-			err := database.sql.QueryRowContext(ctx, `SELECT min(revision),max(revision) FROM NODES_BASE
-WHERE wc_id=? AND (local_relpath=? OR (local_relpath>? || '/' AND local_relpath<? || '0'))
-AND presence IN ('normal','incomplete') AND file_external IS NULL`, database.wcID, sourceRelpath, sourceRelpath, sourceRelpath).Scan(&lo, &hi)
-			if err != nil {
-				return err
-			}
-			if lo.Int64 != hi.Int64 {
-				if !allowMixed {
-					return svn.NewError(svn.ErrWCMixedRevisions, fmt.Sprintf("Cannot move mixed-revision subtree '%s' [%d:%d]; try updating it first", sourceInfo.Path, lo.Int64, hi.Int64))
-				}
-				recordMove = false
-			}
-		}
-		// copyTree deliberately omits administrative data; never delete a nested WC.
-		if err := filepath.WalkDir(sourcePath, func(name string, entry os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if strings.EqualFold(entry.Name(), ".svn") {
-				return svn.ErrWCObstructedUpdate
-			}
-			return ctx.Err()
-		}); err != nil {
-			return err
-		}
-	}
-	if err := database.copyWithParents(ctx, sourcePath, destinationPath, parents, recordMove, fn); err != nil {
+	recordMove, err := database.checkMoveTree(ctx, sourcePath, sourceInfo, !crossWC, allowMixed)
+	if err != nil {
 		return err
 	}
-	if err := database.Delete(ctx, sourcePath, DeleteOptions{Force: true}); err != nil {
+	if err = database.copyWithParents(ctx, sourcePath, destinationPath, parents, recordMove, fn); err != nil {
+		return err
+	}
+	if err = database.Delete(ctx, sourcePath, DeleteOptions{Force: true}); err != nil {
 		return err
 	}
 	if !recordMove {
 		return nil
 	}
-	if sourceInfo.Changelist != "" {
-		if err := database.SetChangelist(ctx, destinationPath, sourceInfo.Changelist); err != nil {
-			return err
+	if err = database.moveChangelist(ctx, sourcePath, destinationPath, sourceInfo); err != nil {
+		return err
+	}
+	return database.recordMove(ctx, sourceRelpath, destinationRelpath, sourceInfo)
+}
+
+func (database *Database) moveSource(ctx context.Context, sourcePath, destinationPath string) (*Info, error) {
+	sourceInfo, err := database.Info(ctx, sourcePath)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		if _, statErr := os.Lstat(sourcePath); errors.Is(statErr, os.ErrNotExist) {
+			return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath))
 		}
-		if sourceInfo.Schedule == ScheduleAdd {
-			if err := database.SetChangelist(ctx, sourcePath, ""); err != nil {
-				return err
-			}
+		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' is not under version control", sourcePath))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if sourceInfo.FileExternal {
+		return nil, svn.NewError(svn.ErrWCCannotMoveFileExternal, fmt.Sprintf("Cannot move the external at '%s'; please edit the svn:externals property on '%s'.", sourceInfo.Path, filepath.Dir(sourceInfo.Path)))
+	}
+	if sourceInfo.RepositoryPath == "" && sourceInfo.Schedule == ScheduleNormal {
+		return nil, svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' represents the repository root and cannot be moved", sourcePath))
+	}
+	if _, err = os.Lstat(sourcePath); err != nil {
+		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Can't move '%s' to '%s': %v", sourcePath, destinationPath, err))
+	}
+	return sourceInfo, nil
+}
+
+func (database *Database) checkMoveTree(ctx context.Context, sourcePath string, sourceInfo *Info, recordMove, allowMixed bool) (bool, error) {
+	if sourceInfo.Kind != svn.NodeDir {
+		return recordMove, nil
+	}
+	if recordMove && sourceInfo.Schedule == ScheduleNormal {
+		sourceRelpath := sourceInfo.RelativePath
+		var lo, hi sql.NullInt64
+		err := database.sql.QueryRowContext(ctx, `SELECT min(revision),max(revision) FROM NODES_BASE
+WHERE wc_id=? AND (local_relpath=? OR (local_relpath>? || '/' AND local_relpath<? || '0'))
+AND presence IN ('normal','incomplete') AND file_external IS NULL`, database.wcID, sourceRelpath, sourceRelpath, sourceRelpath).Scan(&lo, &hi)
+		if err != nil {
+			return false, sqlTargetError("read move revisions for", sourceRelpath, err)
+		}
+		recordMove = lo.Int64 == hi.Int64
+		if !recordMove && !allowMixed {
+			return false, svn.NewError(svn.ErrWCMixedRevisions, fmt.Sprintf("Cannot move mixed-revision subtree '%s' [%d:%d]; try updating it first", sourceInfo.Path, lo.Int64, hi.Int64))
 		}
 	}
+	return recordMove, checkMoveObstructions(ctx, sourcePath)
+}
+
+// copyTree omits administrative data; never delete a nested working copy.
+func checkMoveObstructions(ctx context.Context, sourcePath string) error {
+	err := filepath.WalkDir(sourcePath, func(_ string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if strings.EqualFold(entry.Name(), ".svn") {
+			return svn.ErrWCObstructedUpdate
+		}
+		return ctx.Err()
+	})
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, svn.ErrWCObstructedUpdate) {
+		return svn.ErrWCObstructedUpdate
+	}
+	if cancelErr := ctx.Err(); errors.Is(err, cancelErr) {
+		return cancelErr
+	}
+	return fmt.Errorf("walk move source %q: %w", sourcePath, err)
+}
+
+func (database *Database) moveChangelist(ctx context.Context, sourcePath, destinationPath string, sourceInfo *Info) error {
+	if sourceInfo.Changelist == "" {
+		return nil
+	}
+	if err := database.SetChangelist(ctx, destinationPath, sourceInfo.Changelist); err != nil {
+		return err
+	}
+	if sourceInfo.Schedule == ScheduleAdd {
+		return database.SetChangelist(ctx, sourcePath, "")
+	}
+	return nil
+}
+
+func (database *Database) recordMove(ctx context.Context, sourceRelpath, destinationRelpath string, sourceInfo *Info) error {
 	if sourceInfo.MovedFrom != "" {
+		var err error
 		sourceRelpath, err = database.localRelpath(sourceInfo.MovedFrom)
 		if err != nil {
 			return err
@@ -691,16 +730,16 @@ AND presence IN ('normal','incomplete') AND file_external IS NULL`, database.wcI
 			// Cancel only matching move layers; leave nested changes intact.
 			_, err = database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth=? AND EXISTS
  (SELECT 1 FROM NODES_BASE b WHERE b.wc_id=NODES.wc_id AND b.local_relpath=NODES.local_relpath AND b.repos_path=NODES.repos_path AND b.revision=NODES.revision)`, database.wcID, destinationRelpath, descendantPattern(destinationRelpath), relpathDepth(destinationRelpath))
-			return err
+			return sqlTargetError("cancel move to", destinationRelpath, err)
 		}
 	} else if !sourceInfo.Revision.IsValid() || sourceInfo.Schedule == ScheduleAdd && sourceInfo.OperationDepth == relpathDepth(sourceRelpath) {
 		return nil
 	}
 	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_here=1 WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth=?`, database.wcID, destinationRelpath, descendantPattern(destinationRelpath), relpathDepth(destinationRelpath)); err != nil {
-		return err
+		return sqlTargetError("mark move destination", destinationRelpath, err)
 	}
-	_, err = database.sql.ExecContext(ctx, `UPDATE NODES SET moved_to=? WHERE wc_id=? AND local_relpath=? AND op_depth=?`, destinationRelpath, database.wcID, sourceRelpath, relpathDepth(sourceRelpath))
-	return err
+	_, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_to=? WHERE wc_id=? AND local_relpath=? AND op_depth=?`, destinationRelpath, database.wcID, sourceRelpath, relpathDepth(sourceRelpath))
+	return sqlTargetError("mark move source", sourceRelpath, err)
 }
 
 func (database *Database) conflictVictims(ctx context.Context, rel string) ([]string, error) {
