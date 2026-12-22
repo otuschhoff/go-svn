@@ -46,3 +46,15 @@ func TestMalformedRead(t *testing.T) {
 		}
 	}
 }
+
+func TestDirentWireSentinels(t *testing.T) {
+	entry := svn.Dirent{Kind: svn.NodeDir, Size: -1, CreatedRev: svn.InvalidRevnum}
+	stat := direntItems(entry, false)
+	if stat[1].Number != rasvn.UnspecifiedNumber || stat[3].Number != rasvn.UnspecifiedNumber {
+		t.Fatalf("stat lost an unspecified field: %v", stat)
+	}
+	named := direntItems(entry, true)
+	if named[2].Number != rasvn.UnspecifiedNumber || named[4].Number != 0 {
+		t.Fatalf("get-dir should normalize only the revision: %v", named)
+	}
+}

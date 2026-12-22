@@ -235,7 +235,10 @@ func TestReportClientAbort(t *testing.T) {
 			default:
 				send("( abort-edit ( ) ) ")
 			}
-			for read().List[0].Word != "abort-edit" {
+			for item := read(); item.List[0].Word != "abort-edit"; item = read() {
+				if item.List[0].Word == "failure" {
+					t.Fatal("failure before abort-edit", item)
+				}
 			}
 			expect("failure")
 			if response == "failure" {

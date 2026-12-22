@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
@@ -17,7 +18,7 @@ import (
 // Streaming commands terminate the item list even on a repository failure.
 func (c *connection) done(err error) error {
 	if e := c.writer.Encode(rasvn.Word("done")); e != nil {
-		return e
+		return errctx.Wrap("end response stream", e)
 	}
 	if err != nil {
 		return c.failure(err)
@@ -35,14 +36,15 @@ func (c *connection) historyError(ctx context.Context, err error, start, end svn
 	if errors.Is(err, svn.ErrFSNoSuchRevision) {
 		// log.c checks start before end; rev_hunt.c checks the older revision
 		// first for deleted-rev, but the youngest first for file-revs.
-		if start.IsValid() && start < end {
-			head, e := c.session.LatestRevision(ctx)
-			if e != nil {
-				return e
-			}
-			if start > head {
-				rev = start
-			}
+		if !start.IsValid() || start >= end {
+			return readError(err, rev, "")
+		}
+		head, e := c.session.LatestRevision(ctx)
+		if e != nil {
+			return errctx.Wrap("check history start revision", e)
+		}
+		if start > head {
+			rev = start
 		}
 		return readError(err, rev, "")
 	}
@@ -53,7 +55,7 @@ func (c *connection) historyError(ctx context.Context, err error, start, end svn
 	if !start.IsValid() || !end.IsValid() {
 		head, e := c.session.LatestRevision(ctx)
 		if e != nil {
-			return e
+			return errctx.Wrap("resolve file history revision", e)
 		}
 		rev = max(rev, head)
 	}
@@ -61,7 +63,7 @@ func (c *connection) historyError(ctx context.Context, err error, start, end svn
 	if e != nil {
 		return e
 	}
-	return svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'%s' is not a file in revision %d", full, rev))
+	return &svn.Error{Code: svn.ErrFSNotFile, Message: fmt.Sprintf("'%s' is not a file in revision %d", full, rev)}
 }
 
 func stringsFrom(items []rasvn.Item, paths bool) ([]string, error) {
@@ -91,7 +93,7 @@ func parseLog(params []rasvn.Item) (ra.LogOptions, error) {
 	var mode string
 	err := rasvn.ParseTuple(params, "l(?r)(?r)bb?nbwl", &paths, &o.Start, &o.End, &o.DiscoverChangedPaths, &o.StrictNodeHistory, &limit, &o.IncludeMerged, &mode, &props)
 	if err != nil {
-		return o, err
+		return o, errctx.Wrap("parse log request", err)
 	}
 	if limit <= math.MaxInt32 {
 		o.Limit = int(limit)
@@ -139,7 +141,7 @@ func (c *connection) log(ctx context.Context, params []rasvn.Item) error {
 		for _, ch := range entry.ChangedPaths {
 			from := rasvn.List()
 			if ch.CopyfromPath != "" {
-				from = rasvn.List(str(ch.CopyfromPath), rasvn.Number(uint64(ch.CopyfromRev)))
+				from = rasvn.List(str(ch.CopyfromPath), wireNumber(int64(ch.CopyfromRev)))
 			}
 			flags := rasvn.List(str(ch.NodeKind.String()), boolean(ch.TextModified == svn.TristateTrue), boolean(ch.PropsModified == svn.TristateTrue))
 			changes = append(changes, rasvn.List(str(ch.Path), rasvn.Word(string(ch.Action)), from, flags))
@@ -170,7 +172,7 @@ func (c *connection) getLocations(ctx context.Context, params []rasvn.Item) erro
 	var peg svn.Revnum
 	var items []rasvn.Item
 	if err := rasvn.ParseTuple(params, "crl", &name, &peg, &items); err != nil {
-		return err
+		return errctx.Wrap("parse get-locations", err)
 	}
 	name, err := readName(name)
 	if err != nil {
@@ -187,20 +189,19 @@ func (c *connection) getLocations(ctx context.Context, params []rasvn.Item) erro
 		return err
 	}
 	locations, err := c.session.GetLocations(ctx, name, peg, revs)
-	if err == nil {
-		for rev, path := range locations {
-			if e := c.writer.WriteTuple("rc", rev, path); e != nil {
-				return e
-			}
-		}
-	}
-	// svn_repos_trace_node_locations checks younger revisions in descending order.
 	if err != nil {
+		// svn_repos_trace_node_locations checks younger revisions in descending order.
 		for _, rev := range revs {
 			peg = max(peg, rev)
 		}
+		return c.locationDone(ctx, err, peg)
 	}
-	return c.locationDone(ctx, err, peg)
+	for rev, path := range locations {
+		if e := c.writer.WriteTuple("rc", rev, path); e != nil {
+			return errctx.Wrap("write location", e)
+		}
+	}
+	return c.done(nil)
 }
 
 // serve.c: get_location_segments, gls_receiver.
@@ -208,7 +209,7 @@ func (c *connection) getLocationSegments(ctx context.Context, params []rasvn.Ite
 	var name string
 	var peg, start, end svn.Revnum
 	if err := rasvn.ParseTuple(params, "c(?r)(?r)(?r)", &name, &peg, &start, &end); err != nil {
-		return err
+		return errctx.Wrap("parse get-location-segments", err)
 	}
 	name, err := readName(name)
 	if err != nil {
@@ -217,17 +218,9 @@ func (c *connection) getLocationSegments(ctx context.Context, params []rasvn.Ite
 	if err = c.trivialAuthRequest(); err != nil {
 		return err
 	}
-	if !start.IsValid() || !peg.IsValid() {
-		head, latestRevisionErr := c.session.LatestRevision(ctx)
-		if latestRevisionErr != nil {
-			return c.done(latestRevisionErr)
-		}
-		if !start.IsValid() {
-			start = head
-		}
-		if !peg.IsValid() {
-			peg = head
-		}
+	peg, start, err = c.segmentRevisions(ctx, peg, start)
+	if err != nil {
+		return c.done(err)
 	}
 	if end > start {
 		return c.done(svn.NewError(svn.ErrFSNoSuchRevision, "Get-location-segments end revision must not be younger than start revision"))
@@ -248,13 +241,29 @@ func (c *connection) getLocationSegments(ctx context.Context, params []rasvn.Ite
 	return c.locationDone(ctx, err, peg)
 }
 
+func (c *connection) segmentRevisions(ctx context.Context, peg, start svn.Revnum) (svn.Revnum, svn.Revnum, error) {
+	if !start.IsValid() || !peg.IsValid() {
+		head, err := c.session.LatestRevision(ctx)
+		if err != nil {
+			return peg, start, errctx.Wrap("resolve location segment revisions", err)
+		}
+		if !start.IsValid() {
+			start = head
+		}
+		if !peg.IsValid() {
+			peg = head
+		}
+	}
+	return peg, start, nil
+}
+
 // serve.c: get_file_revs, file_rev_handler, svndiff_handler.
 func (c *connection) getFileRevs(ctx context.Context, params []rasvn.Item) error {
 	var name string
 	var start, end svn.Revnum
 	var merged bool
 	if err := rasvn.ParseTuple(params, "c(?r)(?r)?b", &name, &start, &end, &merged); err != nil {
-		return err
+		return errctx.Wrap("parse get-file-revs", err)
 	}
 	name, err := readName(name)
 	if err != nil {
@@ -278,7 +287,7 @@ func (w deltaChunks) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	if err := w.writer.Encode(rasvn.String(p)); err != nil {
-		return 0, err
+		return 0, errctx.Wrap("write svndiff chunk", err)
 	}
 	return len(p), nil
 }
@@ -289,30 +298,34 @@ func (c *connection) fileRev(ctx context.Context, rev ra.FileRevision) error {
 		diffs = append(diffs, rasvn.List(str(name), optionalValue(value)))
 	}
 	if err := c.writer.WriteTuple("crllb", rev.Path, rev.Revision, propItems(rev.RevProps), diffs, rev.Merged); err != nil {
-		return err
+		return errctx.Wrap("write file revision", err)
 	}
 	if rev.Delta != nil {
-		encoder := delta.NewSvndiffWriter(deltaChunks{c.writer}, c.svndiff, c.compression)
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			window, err := rev.Delta.NextWindow()
-			if errors.Is(err, io.EOF) && !errors.Is(err, svn.ErrFSCorrupt) {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if err = encoder.Window(window); err != nil {
-				return err
-			}
-		}
-		if err := encoder.Close(); err != nil {
+		if err := c.fileDelta(ctx, rev.Delta); err != nil {
 			return err
 		}
 	}
-	return c.writer.Encode(rasvn.String(nil))
+	return errctx.Wrap("end file revision", c.writer.Encode(rasvn.String(nil)))
+}
+
+func (c *connection) fileDelta(ctx context.Context, reader delta.WindowReader) error {
+	encoder := delta.NewSvndiffWriter(deltaChunks{c.writer}, c.svndiff, c.compression)
+	for {
+		if err := ctx.Err(); err != nil {
+			return errctx.Wrap("stream file delta", err)
+		}
+		window, err := reader.NextWindow()
+		if errors.Is(err, io.EOF) && !errors.Is(err, svn.ErrFSCorrupt) {
+			break
+		}
+		if err != nil {
+			return errctx.Wrap("read file delta window", err)
+		}
+		if err = encoder.Window(window); err != nil {
+			return errctx.Wrap("write file delta window", err)
+		}
+	}
+	return errctx.Wrap("finish file delta", encoder.Close())
 }
 
 // serve.c: get_deleted_rev.
@@ -320,7 +333,7 @@ func (c *connection) getDeletedRev(ctx context.Context, params []rasvn.Item) err
 	var name string
 	var peg, end svn.Revnum
 	if err := rasvn.ParseTuple(params, "crr", &name, &peg, &end); err != nil {
-		return err
+		return errctx.Wrap("parse get-deleted-rev", err)
 	}
 	name, err := readName(name)
 	if err != nil {

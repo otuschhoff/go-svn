@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
@@ -18,7 +19,7 @@ func (c *connection) getMergeinfo(ctx context.Context, params []rasvn.Item) erro
 	var word string
 	var descendants bool
 	if err := rasvn.ParseTuple(params, "l(?r)wb", &items, &rev, &word, &descendants); err != nil {
-		return err
+		return errctx.Wrap("parse get-mergeinfo", err)
 	}
 	paths, err := stringsFrom(items, true)
 	if err != nil {
@@ -74,7 +75,7 @@ func (c *connection) getInheritedProps(ctx context.Context, params []rasvn.Item)
 }
 
 func pathNotFound(full string) error {
-	return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("'%s' path not found", full))
+	return &svn.Error{Code: svn.ErrFSNotFound, Message: fmt.Sprintf("'%s' path not found", full)}
 }
 
 // serve.c: list, list_receiver. Unlike get-dir, list masks each field separately.
@@ -83,7 +84,7 @@ func (c *connection) list(ctx context.Context, params []rasvn.Item) error {
 	var rev svn.Revnum
 	var requested, patterns []rasvn.Item
 	if err := rasvn.ParseTuple(params, "c(?r)w?ll", &name, &rev, &word, &requested, &patterns); err != nil {
-		return err
+		return errctx.Wrap("parse list", err)
 	}
 	name, err := readName(name)
 	if err != nil {
@@ -112,30 +113,7 @@ func (c *connection) list(ctx context.Context, params []rasvn.Item) error {
 		return err
 	}
 	err = c.session.List(ctx, name, rev, globs, depth, fields, func(path string, entry *svn.Dirent) error {
-		kind := svn.NodeUnknown
-		if fields&svn.DirentKind != 0 {
-			kind = entry.Kind
-		}
-		if fields&^svn.DirentKind == 0 {
-			return c.writer.WriteTuple("cw", path, kind.String())
-		}
-		var size, props, created, date, author []rasvn.Item
-		if fields&svn.DirentSize != 0 {
-			size = []rasvn.Item{rasvn.Number(uint64(entry.Size))}
-		}
-		if fields&svn.DirentHasProps != 0 {
-			props = []rasvn.Item{boolean(entry.HasProps)}
-		}
-		if fields&svn.DirentCreatedRev != 0 {
-			created = []rasvn.Item{rasvn.Number(uint64(entry.CreatedRev))}
-		}
-		if fields&svn.DirentTime != 0 {
-			date = []rasvn.Item{str(svn.FormatDate(entry.Time))}
-		}
-		if fields&svn.DirentLastAuthor != 0 && entry.LastAuthor != "" {
-			author = []rasvn.Item{str(entry.LastAuthor)}
-		}
-		return c.writer.WriteTuple("cwlllll", path, kind.String(), size, props, created, date, author)
+		return c.listEntry(path, entry, fields)
 	})
 	if errors.Is(err, svn.ErrFSNoSuchRevision) {
 		return c.readFailure(err, rev, full)
@@ -147,6 +125,33 @@ func (c *connection) list(ctx context.Context, params []rasvn.Item) error {
 		err = svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("Path '%s' not found", full))
 	}
 	return c.done(err)
+}
+
+func (c *connection) listEntry(path string, entry *svn.Dirent, fields svn.DirentFields) error {
+	kind := svn.NodeUnknown
+	if fields&svn.DirentKind != 0 {
+		kind = entry.Kind
+	}
+	if fields&^svn.DirentKind == 0 {
+		return errctx.Wrap("write list entry", c.writer.WriteTuple("cw", path, kind.String()))
+	}
+	var size, props, created, date, author []rasvn.Item
+	if fields&svn.DirentSize != 0 {
+		size = []rasvn.Item{wireNumber(entry.Size)}
+	}
+	if fields&svn.DirentHasProps != 0 {
+		props = []rasvn.Item{boolean(entry.HasProps)}
+	}
+	if fields&svn.DirentCreatedRev != 0 {
+		created = []rasvn.Item{wireNumber(int64(entry.CreatedRev))}
+	}
+	if fields&svn.DirentTime != 0 {
+		date = []rasvn.Item{str(svn.FormatDate(entry.Time))}
+	}
+	if fields&svn.DirentLastAuthor != 0 && entry.LastAuthor != "" {
+		author = []rasvn.Item{str(entry.LastAuthor)}
+	}
+	return errctx.Wrap("write list fields", c.writer.WriteTuple("cwlllll", path, kind.String(), size, props, created, date, author))
 }
 
 // serve.c: write_lock, get_lock, get_locks.
@@ -164,7 +169,7 @@ func lockItem(lock *svn.Lock) rasvn.Item {
 func (c *connection) getLock(ctx context.Context, params []rasvn.Item) error {
 	var name string
 	if err := rasvn.ParseTuple(params, "c", &name); err != nil {
-		return err
+		return errctx.Wrap("parse get-lock", err)
 	}
 	name, err := readName(name)
 	if err != nil {
@@ -190,7 +195,7 @@ func (c *connection) getLock(ctx context.Context, params []rasvn.Item) error {
 func (c *connection) getLocks(ctx context.Context, params []rasvn.Item) error {
 	var name, word string
 	if err := rasvn.ParseTuple(params, "c?(?w)", &name, &word); err != nil {
-		return err
+		return errctx.Wrap("parse get-locks", err)
 	}
 	depth := svn.DepthInfinity
 	if word != "" {

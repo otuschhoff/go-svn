@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/server"
 	"github.com/otuschhoff/go-svn/server/userdb"
@@ -13,17 +14,14 @@ import (
 // serve.c (1.15.0): send_mechs, internal_auth_request and auth. Advertise
 // once; a rejected attempt starts again at mechanism selection.
 func (c *connection) authRequest(required server.Access, needsUsername bool) error {
-	anon := !needsUsername && c.cfg.AnonAccess >= required
-	external := c.tunnelUser != "" && c.cfg.AuthAccess >= required
-	cram := c.cfg.Users != nil && c.cfg.AuthAccess >= required
 	var mechs []rasvn.Item
-	if anon {
+	if !needsUsername && c.cfg.AnonAccess >= required {
 		mechs = append(mechs, rasvn.Word("ANONYMOUS"))
 	}
-	if external {
+	if c.tunnelUser != "" && c.cfg.AuthAccess >= required {
 		mechs = append(mechs, rasvn.Word("EXTERNAL"))
 	}
-	if cram {
+	if c.cfg.Users != nil && c.cfg.AuthAccess >= required {
 		mechs = append(mechs, rasvn.Word("CRAM-MD5"))
 	}
 	if len(mechs) == 0 {
@@ -32,38 +30,12 @@ func (c *connection) authRequest(required server.Access, needsUsername bool) err
 	if err := c.reply("w(lc)", "success", mechs, c.cfg.Realm); err != nil {
 		return err
 	}
-	for attempts := 0; ; attempts++ {
-		if c.maxAuthAttempts > 0 && attempts >= c.maxAuthAttempts {
-			return svn.ErrAuthnFailed
-		}
-		var mech, token, user, failure string
-		if err := c.read("w(?c)", &mech, &token); err != nil {
+	for attempts := 0; c.maxAuthAttempts <= 0 || attempts < c.maxAuthAttempts; attempts++ {
+		user, accepted, err := c.authAttempt(mechs)
+		if err != nil {
 			return err
 		}
-		switch {
-		case external && mech == "EXTERNAL":
-			if token != "" && token != c.tunnelUser {
-				failure = "Requested username does not match"
-			}
-			user = c.tunnelUser
-		case anon && mech == "ANONYMOUS":
-			// Empty user selects anonymous access.
-		case cram && mech == "CRAM-MD5":
-			var err error
-			user, failure, err = c.cram()
-			if err != nil {
-				return err
-			}
-			if user == "" && failure == "" {
-				continue // Non-string response: no failure tuple (cram.c).
-			}
-		default:
-			failure = "Must authenticate with listed mechanism"
-		}
-		if failure != "" {
-			if err := c.reply("w(c)", "failure", failure); err != nil {
-				return err
-			}
+		if !accepted {
 			continue
 		}
 		// create_fs_access and commit use the original name, not authz_user.
@@ -73,29 +45,58 @@ func (c *connection) authRequest(required server.Access, needsUsername bool) err
 		c.session.SetAuthz(c.allowed)
 		return c.reply("w()", "success")
 	}
+	return svn.ErrAuthnFailed
+}
+
+func (c *connection) authAttempt(mechs []rasvn.Item) (string, bool, error) {
+	var mech, token string
+	if err := c.read("w(?c)", &mech, &token); err != nil {
+		return "", false, err
+	}
+	for _, offered := range mechs {
+		if offered.Word != mech {
+			continue
+		}
+		switch mech {
+		case "ANONYMOUS":
+			return "", true, nil
+		case "EXTERNAL":
+			if token != "" && token != c.tunnelUser {
+				return "", false, c.reply("w(c)", "failure", "Requested username does not match")
+			}
+			return c.tunnelUser, true, nil
+		case "CRAM-MD5":
+			return c.cram()
+		}
+	}
+	return "", false, c.reply("w(c)", "failure", "Must authenticate with listed mechanism")
 }
 
 // libsvn_ra_svn/cram.c: svn_ra_svn_cram_server. The response is a bare
 // string, not a tuple. Only transport errors end the authentication loop.
-func (c *connection) cram() (user, failure string, err error) {
+func (c *connection) cram() (string, bool, error) {
 	const internal = "Internal server error in authentication"
 	host, err := os.Hostname()
 	if err != nil {
-		return "", internal, nil
+		return "", false, c.reply("w(c)", "failure", internal)
 	}
 	challenge, err := userdb.Challenge(host)
 	if err != nil {
-		return "", internal, nil
+		return "", false, c.reply("w(c)", "failure", internal)
 	}
 	if replyErr := c.reply("w(c)", "step", challenge); replyErr != nil {
-		return "", "", replyErr
+		return "", false, replyErr
 	}
 	item, err := c.reader.DecodeLimited(maxControlItems, maxControlBytes)
 	if err != nil || item.Kind != rasvn.StringKind {
-		return "", "", err
+		// A non-string response restarts selection without a failure tuple.
+		return "", false, errctx.Wrap("read CRAM-MD5 response", err)
 	}
-	user, failure = c.cfg.Users.VerifyCRAMResponse(challenge, string(item.String))
-	return user, failure, nil
+	user, failure := c.cfg.Users.VerifyCRAMResponse(challenge, string(item.String))
+	if failure != "" {
+		return "", false, c.reply("w(c)", "failure", failure)
+	}
+	return user, user != "", nil
 }
 
 // serve.c: trivial_auth_request.

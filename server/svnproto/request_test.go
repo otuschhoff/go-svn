@@ -13,7 +13,8 @@ import (
 
 func TestCommandsTruncatedInput(t *testing.T) {
 	c := connection{reader: rasvn.NewReader(strings.NewReader("( get-latest-rev ( "))}
-	if err := c.commands(t.Context()); !errors.Is(err, svn.ErrRASvnMalformedData) {
+	err := c.commands(t.Context())
+	if !errors.Is(err, svn.ErrRASvnMalformedData) || !errors.Is(err, io.EOF) || err.Error() != "ra_svn: unterminated list: EOF" {
 		t.Fatalf("truncated command: %v", err)
 	}
 }

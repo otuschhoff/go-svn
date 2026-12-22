@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
@@ -19,7 +20,9 @@ type reportRequest struct {
 }
 
 // svnserve/serve.c (1.15.0): update, switch_cmd, status, diff.
-func parseReport(command string, params []rasvn.Item) (r reportRequest, err error) {
+func parseReport(command string, params []rasvn.Item) (reportRequest, error) {
+	var r reportRequest
+	var err error
 	var recurse bool
 	var depth string
 	var copyfrom, ignore rasvn.TriState
@@ -41,7 +44,7 @@ func parseReport(command string, params []rasvn.Item) (r reportRequest, err erro
 		}
 	}
 	if err != nil {
-		return r, err
+		return r, errctx.Wrap("parse report request", err)
 	}
 	r.copyfrom = copyfrom == rasvn.TriStateTrue
 	if r.target, err = readName(r.target); err != nil {
@@ -70,7 +73,7 @@ func parseReport(command string, params []rasvn.Item) (r reportRequest, err erro
 func (c *connection) illegalURL(url string) error {
 	target, _ := svnpath.URIDecode(url)
 	root, _ := svnpath.URIDecode(c.root)
-	return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("'%s' is not the same repository as '%s'", target, root))
+	return &svn.Error{Code: svn.ErrRAIllegalURL, Message: fmt.Sprintf("'%s' is not the same repository as '%s'", target, root)}
 }
 
 func reportCommand(command string) func(*connection, context.Context, []rasvn.Item) error {
@@ -79,15 +82,7 @@ func reportCommand(command string) func(*connection, context.Context, []rasvn.It
 		if err != nil {
 			return err
 		}
-		if command == "update" {
-			full, fullPathErr := c.fullPath(r.target)
-			if fullPathErr != nil {
-				return fullPathErr
-			}
-			if fullPathErr = c.mustHaveAccess(ctx, full, false, false); fullPathErr != nil {
-				return fullPathErr
-			}
-		} else if err = c.trivialAuthRequest(); err != nil {
+		if err = c.reportAccess(ctx, command, r.target); err != nil {
 			return err
 		}
 
@@ -114,6 +109,17 @@ func reportCommand(command string) func(*connection, context.Context, []rasvn.It
 	}
 }
 
+func (c *connection) reportAccess(ctx context.Context, command, target string) error {
+	if command != "update" {
+		return c.trivialAuthRequest()
+	}
+	full, err := c.fullPath(target)
+	if err != nil {
+		return err
+	}
+	return c.mustHaveAccess(ctx, full, false, false)
+}
+
 // serve.c: accept_report, report_commands. Parse the entire pipeline even
 // after a reporter failure, but never apply another entry after that failure.
 func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, peer *editPeer) error {
@@ -123,58 +129,73 @@ func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, pee
 		}
 	}()
 	var first error
+	var finish bool
+	for {
+		name, entry, err := c.nextReportEntry()
+		if err != nil {
+			return err
+		}
+		if name == "finish-report" || name == "abort-report" {
+			finish = name == "finish-report"
+			break
+		}
+		if first == nil {
+			first = c.applyReportEntry(ctx, reporter, name, entry)
+		}
+	}
+	if finish && first == nil {
+		first = reporter.FinishReport(ctx)
+		reporter = nil
+		return peer.finish(ctx, first)
+	}
+	if err := reporter.AbortReport(ctx); first == nil {
+		first = err
+	}
+	reporter = nil
+	if first != nil {
+		return c.failure(first)
+	}
+	return c.reply("w()", "success")
+}
+
+func (c *connection) nextReportEntry() (string, reportEntry, error) {
 	for {
 		var name string
 		var params []rasvn.Item
 		if err := c.read("wl", &name, &params); err != nil {
-			return err
+			return "", reportEntry{}, err
 		}
 		switch name {
-		case "abort-report":
 		case "finish-report":
-			if err := c.trivialAuthRequest(); err != nil {
-				return err
-			}
-			if first == nil {
-				first = reporter.FinishReport(ctx)
-				reporter = nil
-				return peer.finish(ctx, first)
-			}
-		default:
-			entry, err := parseReportEntry(name, params)
-			if errors.Is(err, svn.ErrRASvnUnknownCmd) {
-				if failureErr := c.failure(svn.NewError(svn.ErrRASvnUnknownCmd, fmt.Sprintf("Unknown editor command '%s'", name))); failureErr != nil {
-					return failureErr
-				}
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if first == nil {
-				switch name {
-				case "set-path":
-					first = reporter.SetPath(ctx, entry.path, entry.rev, entry.depth, entry.empty, entry.token)
-				case "delete-path":
-					first = reporter.DeletePath(ctx, entry.path)
-				case "link-path":
-					first = reporter.LinkPath(ctx, entry.path, entry.url, entry.rev, entry.depth, entry.empty, entry.token)
-					if errors.Is(first, svn.ErrRAIllegalURL) {
-						first = c.illegalURL(entry.url)
-					}
-				}
-			}
-			continue
+			// The auth response precedes even a previously recorded failure.
+			return name, reportEntry{}, c.trivialAuthRequest()
+		case "abort-report":
+			return name, reportEntry{}, nil
 		}
-		if err := reporter.AbortReport(ctx); first == nil {
-			first = err
+		entry, err := parseReportEntry(name, params)
+		if !errors.Is(err, svn.ErrRASvnUnknownCmd) {
+			return name, entry, err
 		}
-		reporter = nil
-		if first != nil {
-			return c.failure(first)
+		if err = c.failure(svn.NewError(svn.ErrRASvnUnknownCmd, fmt.Sprintf("Unknown editor command '%s'", name))); err != nil {
+			return "", reportEntry{}, err
 		}
-		return c.reply("w()", "success")
 	}
+}
+
+func (c *connection) applyReportEntry(ctx context.Context, reporter ra.Reporter, name string, entry reportEntry) error {
+	var err error
+	switch name {
+	case "set-path":
+		err = reporter.SetPath(ctx, entry.path, entry.rev, entry.depth, entry.empty, entry.token)
+	case "delete-path":
+		err = reporter.DeletePath(ctx, entry.path)
+	case "link-path":
+		err = reporter.LinkPath(ctx, entry.path, entry.url, entry.rev, entry.depth, entry.empty, entry.token)
+		if errors.Is(err, svn.ErrRAIllegalURL) {
+			return c.illegalURL(entry.url)
+		}
+	}
+	return errctx.Wrap(name, err)
 }
 
 type reportEntry struct {
@@ -184,7 +205,9 @@ type reportEntry struct {
 	empty            bool
 }
 
-func parseReportEntry(name string, params []rasvn.Item) (e reportEntry, err error) {
+func parseReportEntry(name string, params []rasvn.Item) (reportEntry, error) {
+	var e reportEntry
+	var err error
 	var depth string
 	switch name {
 	case "set-path":
@@ -197,7 +220,7 @@ func parseReportEntry(name string, params []rasvn.Item) (e reportEntry, err erro
 		return e, svn.ErrRASvnUnknownCmd
 	}
 	if err != nil {
-		return e, err
+		return e, errctx.Wrap("parse report entry", err)
 	}
 	if name == "link-path" {
 		e.url = svnpath.URICanonicalize(e.url)
@@ -285,24 +308,25 @@ func (p *editPeer) finish(ctx context.Context, driveErr error) error {
 		return svn.ErrRASvnRequestSize
 	}
 	if err := c.writer.Flush(); err != nil {
-		return err
+		return errctx.Wrap("flush editor commands", err)
 	}
+	var peerErr error
 	if !p.early && p.status != nil {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case err := <-p.status:
-			if requestLimitExceeded(err) {
-				return err
-			}
-			if err != nil && driveErr == nil {
-				// The failure raced close-edit. The peer may still be draining.
-				if writeErr := c.reply("w()", "abort-edit"); writeErr != nil {
-					return writeErr
-				}
-				driveErr = err
-			}
+			return errctx.Wrap("wait for editor status", ctx.Err())
+		case peerErr = <-p.status:
 		}
+	}
+	if requestLimitExceeded(peerErr) {
+		return peerErr
+	}
+	if peerErr != nil && driveErr == nil {
+		// The failure raced close-edit. The peer may still be draining.
+		if err := c.reply("w()", "abort-edit"); err != nil {
+			return err
+		}
+		driveErr = peerErr
 	}
 	if driveErr != nil {
 		return c.failure(driveErr)
