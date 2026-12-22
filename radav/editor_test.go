@@ -117,10 +117,10 @@ func TestSkeltaUpdateFetchesFulltext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reporter.SetPath(context.Background(), "", 1, svn.DepthInfinity, false, ""); err != nil {
+	if err = reporter.SetPath(context.Background(), "", 1, svn.DepthInfinity, false, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := reporter.FinishReport(context.Background()); err != nil {
+	if err = reporter.FinishReport(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(editor.calls, ","); got != "root:1,add-file:file,delta:8,delta-close,close-file,delete,close-dir,close-edit" {

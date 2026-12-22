@@ -30,6 +30,30 @@ func (session *Session) report(ctx context.Context, rawURL string, body []byte, 
 	return decode(xml.NewDecoder(response.Body))
 }
 
+// reportElements streams matching SVN elements without buffering the report.
+// Only the decoder's EOF ends the report; visitor errors pass through unchanged.
+func (session *Session) reportElements(ctx context.Context, rawURL string, body []byte, local string, visit func(*xml.Decoder, xml.StartElement) error) error {
+	return session.report(ctx, rawURL, body, func(decoder *xml.Decoder) error {
+		for ctx.Err() == nil {
+			token, err := decoder.Token()
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("read DAV %s element: %w", local, err)
+			}
+			start, ok := token.(xml.StartElement)
+			if !ok || start.Name.Space != nsSVN || start.Name.Local != local {
+				continue
+			}
+			if err := visit(decoder, start); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	})
+}
+
 func xmlText(builder *strings.Builder, name, value string) {
 	builder.WriteByte('<')
 	builder.WriteString(name)
@@ -45,6 +69,7 @@ func (session *Session) reportURL(ctx context.Context, revision svn.Revnum) (str
 	return rawURL, err
 }
 
+// DatedRevision finds the youngest revision committed at or before date.
 func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.Revnum, error) {
 	rawURL, err := session.reportResource(ctx)
 	if err != nil {
@@ -62,6 +87,7 @@ func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.
 	return response.Revision, err
 }
 
+// GetLocations maps requested revisions to the historical paths of name at peg.
 func (session *Session) GetLocations(ctx context.Context, name string, peg svn.Revnum, revisions []svn.Revnum) (map[svn.Revnum]string, error) {
 	if err := validateRelpath(name); err != nil {
 		return nil, err
@@ -79,42 +105,31 @@ func (session *Session) GetLocations(ctx context.Context, name string, peg svn.R
 	}
 	body.WriteString(`</S:get-locations>`)
 	result := make(map[svn.Revnum]string)
-	err = session.report(ctx, rawURL, []byte(body.String()), func(decoder *xml.Decoder) error {
-		for {
-			token, err := decoder.Token()
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					return nil
+	err = session.reportElements(ctx, rawURL, []byte(body.String()), "location", func(_ *xml.Decoder, start xml.StartElement) error {
+		revision := svn.InvalidRevnum
+		var location string
+		for _, attribute := range start.Attr {
+			switch attribute.Name.Local {
+			case "rev":
+				value, parseErr := strconv.ParseInt(attribute.Value, 10, 64)
+				if parseErr != nil {
+					return fmt.Errorf("parse location revision: %w", parseErr)
 				}
-				return err
+				revision = svn.Revnum(value)
+			case "path":
+				location = attribute.Value
 			}
-			start, ok := token.(xml.StartElement)
-			if !ok || start.Name.Space != nsSVN || start.Name.Local != "location" {
-				continue
-			}
-			revision := svn.InvalidRevnum
-			var location string
-			for _, attribute := range start.Attr {
-				switch attribute.Name.Local {
-				case "rev":
-					value, parseErr := strconv.ParseInt(attribute.Value, 10, 64)
-					if parseErr != nil {
-						return parseErr
-					}
-					revision = svn.Revnum(value)
-				case "path":
-					location = attribute.Value
-				}
-			}
-			if !revision.IsValid() {
-				return malformed("location has invalid revision")
-			}
-			result[revision] = location
 		}
+		if !revision.IsValid() {
+			return malformed("location has invalid revision")
+		}
+		result[revision] = location
+		return nil
 	})
 	return result, err
 }
 
+// GetLocationSegments reports consecutive ranges of revisions sharing the same path.
 func (session *Session) GetLocationSegments(ctx context.Context, name string, peg, start, end svn.Revnum, handler func(ra.LocationSegment) error) error {
 	if err := validateRelpath(name); err != nil {
 		return err
@@ -130,50 +145,40 @@ func (session *Session) GetLocationSegments(ctx context.Context, name string, pe
 	xmlText(&body, "S:start-revision", strconv.FormatInt(int64(start), 10))
 	xmlText(&body, "S:end-revision", strconv.FormatInt(int64(end), 10))
 	body.WriteString(`</S:get-location-segments>`)
-	return session.report(ctx, rawURL, []byte(body.String()), func(decoder *xml.Decoder) error {
-		for {
-			token, err := decoder.Token()
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					return nil
-				}
-				return err
-			}
-			startElement, ok := token.(xml.StartElement)
-			if !ok || startElement.Name.Space != nsSVN || startElement.Name.Local != "location-segment" {
-				continue
-			}
-			segment := ra.LocationSegment{RangeStart: svn.InvalidRevnum, RangeEnd: svn.InvalidRevnum}
-			for _, attribute := range startElement.Attr {
-				switch attribute.Name.Local {
-				case "path":
-					segment.Path = attribute.Value
-				case "range-start":
-					value, parseErr := strconv.ParseInt(attribute.Value, 10, 64)
-					if parseErr != nil {
-						return parseErr
-					}
-					segment.RangeStart = svn.Revnum(value)
-				case "range-end":
-					value, parseErr := strconv.ParseInt(attribute.Value, 10, 64)
-					if parseErr != nil {
-						return parseErr
-					}
-					segment.RangeEnd = svn.Revnum(value)
-				}
-			}
-			if !segment.RangeStart.IsValid() || !segment.RangeEnd.IsValid() {
-				return malformed("location segment has invalid range")
-			}
-			if handler != nil {
-				if err := handler(segment); err != nil {
-					return err
-				}
-			}
+	return session.reportElements(ctx, rawURL, []byte(body.String()), "location-segment", func(_ *xml.Decoder, startElement xml.StartElement) error {
+		segment, parseErr := decodeLocationSegment(startElement)
+		if parseErr != nil || handler == nil {
+			return parseErr
 		}
+		return handler(segment)
 	})
 }
 
+func decodeLocationSegment(startElement xml.StartElement) (ra.LocationSegment, error) {
+	segment := ra.LocationSegment{RangeStart: svn.InvalidRevnum, RangeEnd: svn.InvalidRevnum}
+	for _, attribute := range startElement.Attr {
+		switch attribute.Name.Local {
+		case "path":
+			segment.Path = attribute.Value
+		case "range-start", "range-end":
+			value, err := strconv.ParseInt(attribute.Value, 10, 64)
+			if err != nil {
+				return segment, fmt.Errorf("parse location %s: %w", attribute.Name.Local, err)
+			}
+			if attribute.Name.Local == "range-start" {
+				segment.RangeStart = svn.Revnum(value)
+			} else {
+				segment.RangeEnd = svn.Revnum(value)
+			}
+		}
+	}
+	if !segment.RangeStart.IsValid() || !segment.RangeEnd.IsValid() {
+		return segment, malformed("location segment has invalid range")
+	}
+	return segment, nil
+}
+
+// GetDeletedRev finds the revision that deleted name between peg and end.
 func (session *Session) GetDeletedRev(ctx context.Context, name string, peg, end svn.Revnum) (svn.Revnum, error) {
 	if err := validateRelpath(name); err != nil {
 		return svn.InvalidRevnum, err
@@ -199,6 +204,7 @@ func (session *Session) GetDeletedRev(ctx context.Context, name string, peg, end
 	return response.Revision, err
 }
 
+// GetMergeinfo fetches merge tracking data using the requested inheritance mode.
 func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revision svn.Revnum, inheritance mergeinfo.Inheritance, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
 	for _, name := range paths {
 		if err := validateRelpath(name); err != nil {
@@ -247,6 +253,7 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 	return result, nil
 }
 
+// GetInheritedProps returns ancestor properties grouped by path in report order.
 func (session *Session) GetInheritedProps(ctx context.Context, name string, revision svn.Revnum) ([]ra.InheritedProps, error) {
 	if err := validateRelpath(name); err != nil {
 		return nil, err
@@ -283,18 +290,18 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 			byPath[item.Path] = make(svn.Props)
 			order = append(order, item.Path)
 		}
-		if item.Value.Encoding != "" && item.Value.Encoding != "base64" {
-			return nil, malformed("unsupported inherited property encoding %q", item.Value.Encoding)
-		}
-		value := []byte(item.Value.Text)
-		if item.Value.Encoding == "base64" {
+		switch item.Value.Encoding {
+		case "":
+			byPath[item.Path][item.Name] = []byte(item.Value.Text)
+		case "base64":
 			decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(item.Value.Text))
 			if err != nil {
 				return nil, malformed("invalid inherited property encoding")
 			}
-			value = decoded
+			byPath[item.Path][item.Name] = decoded
+		default:
+			return nil, malformed("unsupported inherited property encoding %q", item.Value.Encoding)
 		}
-		byPath[item.Path][item.Name] = value
 	}
 	result := make([]ra.InheritedProps, 0, len(order))
 	for _, itemPath := range order {
@@ -303,6 +310,7 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 	return result, nil
 }
 
+// GetLocks returns locks under name within the requested depth.
 func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Depth) (map[string]*svn.Lock, error) {
 	if err := validateRelpath(name); err != nil {
 		return nil, err
@@ -368,6 +376,7 @@ func lockMatchesDepth(requested, locked string, depth svn.Depth) bool {
 	return false
 }
 
+// GetLock returns the lock on name, or nil if the path is not locked.
 func (session *Session) GetLock(ctx context.Context, name string) (*svn.Lock, error) {
 	locks, err := session.GetLocks(ctx, name, svn.DepthEmpty)
 	if err != nil {
