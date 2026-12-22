@@ -40,8 +40,10 @@ func TestWireLimit(t *testing.T) {
 			t.Errorf("%q: %v", input, err)
 		}
 	}
-	if _, err := NewLimitedReader(strings.NewReader("50000000:"), 100).Decode(); !errors.Is(err, svn.ErrRASvnRequestSize) {
-		t.Fatal(err)
+	for _, prefix := range []string{"50000000:", "18446744073709551615:"} {
+		if _, err := NewLimitedReader(strings.NewReader(prefix), 100).Decode(); !errors.Is(err, svn.ErrRASvnRequestSize) {
+			t.Errorf("%q: %v", prefix, err)
+		}
 	}
 }
 
@@ -155,8 +157,10 @@ func TestTupleBangSuppressesOuterList(t *testing.T) {
 	}
 }
 
+const transcriptDir = "../testdata/transcripts/rasvn"
+
 func TestReferenceTranscriptItemGoldens(t *testing.T) {
-	paths, err := filepath.Glob("../testdata/transcripts/rasvn/*.transcript")
+	paths, err := filepath.Glob(filepath.Join(transcriptDir, "*.transcript"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +176,7 @@ func TestReferenceTranscriptItemGoldens(t *testing.T) {
 
 func testTranscriptGolden(t *testing.T, path string) {
 	t.Helper()
-	file, err := os.Open(path)
+	file, err := os.OpenInRoot(transcriptDir, filepath.Base(path))
 	if err != nil {
 		t.Fatal(err)
 	}
