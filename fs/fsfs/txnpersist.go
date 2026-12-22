@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -19,7 +20,7 @@ import (
 // Only the first mutation of a child changes its ID in the parent.
 func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *txnNode, kind fsapi.ChangeKind, text, props bool) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return errctx.Wrap("persist transaction change", err)
 	}
 	t := root.transaction
 	name := node.createdPath
@@ -35,7 +36,6 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 	if err := t.assignCopyIDs(ctx, nodes); err != nil {
 		return err
 	}
-	changed := node
 	root.recordChange(name, kind, node.kind, text, props, copyPath, rev)
 	update := !node.dirty || kind != fsapi.ChangeModify
 	if kind != fsapi.ChangeDelete {
@@ -44,40 +44,25 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 			return err
 		}
 	}
-	for i := len(ancestors) - 1; i >= 0 && update; i-- {
-		parent := ancestors[i]
-		update = !parent.dirty
-		parent.dirty = true
-		if !parent.childrenWritten {
-			if err := t.putNode(parent, false); err != nil {
-				return err
-			}
-		} else {
-			key := path.Base(node.createdPath)
-			record := fmt.Sprintf("D %d\n%s\n", len(key), key)
-			if kind != fsapi.ChangeDelete || i != len(ancestors)-1 {
-				value := node.kind.String() + " " + t.txnNodeID(node)
-				record = fmt.Sprintf("K %d\n%s\nV %d\n%s\n", len(key), key, len(value), value)
-			}
-			if err := appendFile(t.nodePath(parent)+".children", []byte(record)); err != nil {
-				return err
-			}
-		}
-		node = parent
-	}
-	if kind == fsapi.ChangeAdd || text || nextCopy != t.nextCopy {
-		if err := os.WriteFile(t.path("next-ids"), []byte(strconv.FormatInt(t.nextNode, 36)+" "+strconv.FormatInt(t.nextCopy, 36)+"\n\x00"), 0o666); err != nil { //nolint:gosec // repository-internal txn file respecting umask
+	if update {
+		if err := t.persistParents(ancestors, node, kind == fsapi.ChangeDelete); err != nil {
 			return err
 		}
 	}
+	if kind == fsapi.ChangeAdd || text || nextCopy != t.nextCopy {
+		if err := os.WriteFile(t.path("next-ids"), []byte(strconv.FormatInt(t.nextNode, 36)+" "+strconv.FormatInt(t.nextCopy, 36)+"\n\x00"), 0o666); err != nil { //nolint:gosec // repository-internal txn file respecting umask
+			return errctx.Wrap("write next transaction IDs", err)
+		}
+	}
+	return t.appendChange(node, fsapi.PathChange{Path: name, Kind: kind, NodeKind: node.kind, TextModified: text, PropsModified: props, CopyFromPath: copyPath, CopyFromRev: rev})
+}
+
+func (t *Transaction) appendChange(node *txnNode, change fsapi.PathChange) error {
 	var data bytes.Buffer
 	// tree.c:2601 uses the deleted node's own ID so prior edits fold.
-	id := changed.baseNode.ID.String()
-	if changed.dirty {
-		id = t.txnNodeID(changed)
-	}
-	t.rememberLegacyID(name, id)
-	t.writeChange(&data, id, fsapi.PathChange{Path: name, Kind: kind, NodeKind: changed.kind, TextModified: text, PropsModified: props, CopyFromPath: copyPath, CopyFromRev: rev})
+	id := t.currentNodeID(node)
+	t.rememberLegacyID(change.Path, id)
+	t.writeChange(&data, id, change)
 	if err := appendFile(t.path("changes"), data.Bytes()); err != nil {
 		return err
 	}
@@ -85,29 +70,55 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 	return nil
 }
 
+// Propagate new child IDs up to and including the first already-dirty parent.
+func (t *Transaction) persistParents(ancestors []*txnNode, child *txnNode, deleting bool) error {
+	for i := len(ancestors) - 1; i >= 0; i-- {
+		parent := ancestors[i]
+		wasDirty := parent.dirty
+		parent.dirty = true
+		if err := t.updateChild(parent, child, deleting); err != nil {
+			return err
+		}
+		if wasDirty {
+			break
+		}
+		child, deleting = parent, false
+	}
+	return nil
+}
+
+func (t *Transaction) updateChild(parent, child *txnNode, deleting bool) error {
+	if !parent.childrenWritten {
+		return t.putNode(parent, false)
+	}
+	key := path.Base(child.createdPath)
+	file := t.nodePath(parent) + ".children"
+	if deleting {
+		return appendFile(file, fmt.Appendf(nil, "D %d\n%s\n", len(key), key))
+	}
+	value := child.kind.String() + " " + t.txnNodeID(child)
+	return appendFile(file, fmt.Appendf(nil, "K %d\n%s\nV %d\n%s\n", len(key), key, len(value), value))
+}
+
 func (t *Transaction) putNode(node *txnNode, props bool) error {
 	file := t.nodePath(node)
 	if node.kind == svn.NodeDir && node.childrenReady && !node.childrenWritten {
 		values := make(svn.Props, len(node.children))
 		for name, child := range node.children {
-			id := child.baseNode.ID.String()
-			if child.dirty {
-				id = t.txnNodeID(child)
-			}
-			values[name] = []byte(child.kind.String() + " " + id)
+			values[name] = []byte(child.kind.String() + " " + t.currentNodeID(child))
 		}
 		if err := writeTxnHash(file+".children", values); err != nil {
 			return err
 		}
 		node.childrenWritten = true
 	}
+	if node.propsModified && props {
+		if err := writeTxnHash(file+".props", node.properties); err != nil {
+			return err
+		}
+	}
 	properties := node.baseNode.Properties
 	if node.propsModified {
-		if props {
-			if err := writeTxnHash(file+".props", node.properties); err != nil {
-				return err
-			}
-		}
 		properties = &Representation{Revision: -1}
 	}
 	text := node.baseNode.Text
@@ -123,31 +134,38 @@ func (t *Transaction) putNode(node *txnNode, props bool) error {
 func appendFile(name string, data []byte) error {
 	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o666) //nolint:gosec // repository-internal txn append respecting umask
 	if err != nil {
-		return err
+		return errctx.Wrap("open transaction file for append", err)
 	}
 	if _, err = f.Write(data); err != nil {
-		f.Close()
-		return err
+		_ = f.Close()
+		return errctx.Wrap("append transaction data", err)
 	}
-	return f.Close()
+	return errctx.Wrap("close appended transaction file", f.Close())
 }
 
-func (transaction *Transaction) txnNodeID(node *txnNode) string {
+func (t *Transaction) currentNodeID(node *txnNode) string {
+	if node.dirty {
+		return t.txnNodeID(node)
+	}
+	return node.baseNode.ID.String()
+}
+
+func (t *Transaction) txnNodeID(node *txnNode) string {
 	nodeID, copyID := node.baseNode.ID.Node, node.copyID()
 	if node.newNode {
 		nodeID = node.temporaryID
 	}
-	return fmt.Sprintf("%s.%s.t%s", nodeID, copyID, transaction.name)
+	return fmt.Sprintf("%s.%s.t%s", nodeID, copyID, t.name)
 }
 
-func (transaction *Transaction) nodePath(node *txnNode) string {
-	parts := strings.Split(transaction.txnNodeID(node), ".")
-	return transaction.path("node." + parts[0] + "." + parts[1])
+func (t *Transaction) nodePath(node *txnNode) string {
+	parts := strings.Split(t.txnNodeID(node), ".")
+	return t.path("node." + parts[0] + "." + parts[1])
 }
 
-func (transaction *Transaction) nodeRecord(node *txnNode, text, properties *Representation) []byte {
+func (t *Transaction) nodeRecord(node *txnNode, text, properties *Representation) []byte {
 	var record bytes.Buffer
-	fmt.Fprintf(&record, "id: %s\ntype: %s\n", transaction.txnNodeID(node), node.kind.String())
+	fmt.Fprintf(&record, "id: %s\ntype: %s\n", t.txnNodeID(node), node.kind.String())
 	if !node.newNode {
 		fmt.Fprintf(&record, "pred: %s\ncount: %d\n", node.baseNode.ID.String(), node.baseNode.Count+1)
 	} else {
@@ -184,11 +202,19 @@ func (node *txnNode) writeMergeinfoHeaders(record *bytes.Buffer) {
 
 func (t *Transaction) appendIndexes(e p2lEntry) error {
 	var l2p, p2l bytes.Buffer
-	binary.Write(&l2p, binary.LittleEndian, [2]int64{e.offset + 1, e.item})
-	binary.Write(&p2l, binary.LittleEndian, [2]int64{e.offset, e.size})
+	if err := binary.Write(&l2p, binary.LittleEndian, [2]int64{e.offset + 1, e.item}); err != nil {
+		return errctx.Wrap("encode transaction L2P entry", err)
+	}
 	// index.c:1836-1872 writes six uint64s, including revision + 1.
-	binary.Write(&p2l, binary.LittleEndian, [3]uint64{e.kind, uint64(e.checksum), 0})
-	binary.Write(&p2l, binary.LittleEndian, e.item)
+	if err := binary.Write(&p2l, binary.LittleEndian, [2]int64{e.offset, e.size}); err != nil {
+		return errctx.Wrap("encode transaction P2L range", err)
+	}
+	if err := binary.Write(&p2l, binary.LittleEndian, [3]uint64{e.kind, uint64(e.checksum), 0}); err != nil {
+		return errctx.Wrap("encode transaction P2L metadata", err)
+	}
+	if err := binary.Write(&p2l, binary.LittleEndian, e.item); err != nil {
+		return errctx.Wrap("encode transaction P2L item", err)
+	}
 	if err := appendFile(t.path("index.l2p"), l2p.Bytes()); err != nil {
 		return err
 	}
@@ -204,7 +230,7 @@ func (t *Transaction) appendIndexes(e p2lEntry) error {
 func writeTxnHash(name string, values svn.Props) error {
 	var data bytes.Buffer
 	if err := hashfile.Write(&data, values); err != nil {
-		return err
+		return errctx.Wrap("encode transaction hash", err)
 	}
 	// transaction.c:1214: txn state needs atomic replacement, not durability.
 	return replaceFileAtomic(name, data.Bytes(), 0o666, false)
