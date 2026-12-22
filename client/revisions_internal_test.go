@@ -27,6 +27,9 @@ func TestExternalSiblingRepository(t *testing.T) {
 }
 
 func TestTargetIsURLRejectsWindowsDrivePaths(t *testing.T) {
+	if !targetIsURL("c:relative", "linux") {
+		t.Error("a single-letter URI scheme should be accepted on Unix")
+	}
 	for _, value := range []string{`C:\working\file`, "C:/working/file", `c:working\file`} {
 		if targetIsURL(value, "windows") {
 			t.Errorf("targetIsURL(%q, windows) = true", value)
