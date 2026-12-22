@@ -56,17 +56,19 @@ func TestEditorCodecRoundTrip(t *testing.T) {
 	for version := 0; version <= 2; version++ {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			r, w := io.Pipe()
-			defer w.Close()
+			defer closeTestStream(t, w)
 			got := delta.NewTreeBuilder()
 			var replies bytes.Buffer
 			done := make(chan error, 1)
 			go func() {
 				err := DriveEditor(t.Context(), NewReader(r), NewWriter(&replies), got, false)
-				r.CloseWithError(err)
+				if closeErr := r.CloseWithError(err); closeErr != nil {
+					t.Error(closeErr)
+				}
 				done <- err
 			}()
 			sendTree(t, NewEditor(NewWriter(w), version, nil))
-			w.Close()
+			closeTestStream(t, w)
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
@@ -83,15 +85,17 @@ func TestEditorCodecRoundTrip(t *testing.T) {
 func TestEditorCodecPendingFailure(t *testing.T) {
 	ctx := t.Context()
 	r, w := io.Pipe()
-	defer w.Close()
+	defer closeTestStream(t, w)
 	responses, replies := io.Pipe()
-	defer responses.Close()
+	defer closeTestStream(t, responses)
 	receiver := &failingEditor{err: svn.ErrIncorrectParams}
 	done := make(chan error, 1)
 	go func() {
 		err := DriveEditor(ctx, NewReader(r), NewWriter(replies), receiver, false)
-		r.CloseWithError(err)
-		replies.Close()
+		if closeErr := r.CloseWithError(err); closeErr != nil {
+			t.Error(closeErr)
+		}
+		closeTestStream(t, replies)
 		done <- err
 	}()
 	var pending error
@@ -113,7 +117,7 @@ func TestEditorCodecPendingFailure(t *testing.T) {
 	if err := sender.AbortEdit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	w.Close()
+	closeTestStream(t, w)
 	if err := <-done; !errors.Is(err, receiver.err) || receiver.aborts != 1 {
 		t.Fatalf("receiver: %v, aborts %d", err, receiver.aborts)
 	}

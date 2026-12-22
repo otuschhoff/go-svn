@@ -7,6 +7,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net"
 	"net/url"
 	"runtime"
@@ -38,8 +39,8 @@ func TestSVNEndpoint(t *testing.T) {
 
 func TestAnonymousHandshake(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer closeTestStream(t, clientStream)
+	defer closeTestStream(t, serverStream)
 	serverDone := make(chan error, 1)
 	go func() {
 		reader, writer := NewReader(serverStream), NewWriter(serverStream)
@@ -56,7 +57,7 @@ func TestAnonymousHandshake(t *testing.T) {
 			serverDone <- malformed("unexpected client greeting")
 			return
 		}
-		if err := writeTestItem(writer, response("success", List(Word("ANONYMOUS")), String([]byte("realm")))); err != nil {
+		if err = writeTestItem(writer, response("success", List(Word("ANONYMOUS")), String([]byte("realm")))); err != nil {
 			serverDone <- err
 			return
 		}
@@ -172,8 +173,8 @@ func TestSASLAuthorizationErrors(t *testing.T) {
 
 func TestCRAMMD5RFC2195Vector(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer closeTestStream(t, clientStream)
+	defer closeTestStream(t, serverStream)
 	serverDone := make(chan error, 1)
 	challenge := "<1896.697170952@postoffice.reston.mci.net>"
 	go func() {
@@ -184,11 +185,11 @@ func TestCRAMMD5RFC2195Vector(t *testing.T) {
 			return
 		}
 		if response.List[0].Word != "CRAM-MD5" || len(response.List[1].List) != 0 {
-			defer serverStream.Close()
+			defer closeTestStream(t, serverStream)
 			serverDone <- malformed("unexpected mechanism")
 			return
 		}
-		if err := writeTestItem(writer, List(Word("step"), List(String([]byte(challenge))))); err != nil {
+		if err = writeTestItem(writer, List(Word("step"), List(String([]byte(challenge))))); err != nil {
 			serverDone <- err
 			return
 		}
@@ -214,8 +215,8 @@ func TestCRAMMD5RFC2195Vector(t *testing.T) {
 
 func TestCRAMMD5RetriesNextCredential(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer closeTestStream(t, clientStream)
+	defer closeTestStream(t, serverStream)
 	serverDone := make(chan error, 1)
 	challenge := "<retry@example>"
 	go func() {
@@ -230,7 +231,7 @@ func TestCRAMMD5RetriesNextCredential(t *testing.T) {
 				serverDone <- malformed("unexpected mechanism")
 				return
 			}
-			if err := writeTestItem(writer, List(Word("step"), List(String([]byte(challenge))))); err != nil {
+			if err = writeTestItem(writer, List(Word("step"), List(String([]byte(challenge))))); err != nil {
 				serverDone <- err
 				return
 			}
@@ -275,8 +276,8 @@ func TestCRAMMD5RetriesNextCredential(t *testing.T) {
 
 func TestSASLReturnsCredentialProviderError(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer closeTestStream(t, clientStream)
+	defer closeTestStream(t, serverStream)
 	go func() {
 		reader, writer := NewReader(serverStream), NewWriter(serverStream)
 		_, _ = reader.Decode()
@@ -295,7 +296,7 @@ func TestSASLReturnsCredentialProviderError(t *testing.T) {
 
 func TestHandshakeCancellationInterruptsRead(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer serverStream.Close()
+	defer closeTestStream(t, serverStream)
 	conn := newConnection(clientStream, &ra.Callbacks{}, "", "", false)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
@@ -313,8 +314,8 @@ func TestCanceledReadsDoNotLeakGoroutines(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 		_, err := conn.handshake(ctx, "svn://host/repo")
 		cancel()
-		clientStream.Close()
-		serverStream.Close()
+		closeTestStream(t, clientStream)
+		closeTestStream(t, serverStream)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("handshake error = %v", err)
 		}
@@ -325,6 +326,13 @@ func TestCanceledReadsDoNotLeakGoroutines(t *testing.T) {
 	}
 	if current := runtime.NumGoroutine(); current > baseline+2 {
 		t.Fatalf("goroutines grew from %d to %d", baseline, current)
+	}
+}
+
+func closeTestStream(t *testing.T, stream io.Closer) {
+	t.Helper()
+	if err := stream.Close(); err != nil {
+		t.Errorf("close test stream: %v", err)
 	}
 }
 

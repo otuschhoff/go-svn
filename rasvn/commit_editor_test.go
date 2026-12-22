@@ -15,8 +15,8 @@ import (
 
 func TestCommitEditorStreamsDeltaAndCommitInfo(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer closeTestStream(t, clientStream)
+	defer closeTestStream(t, serverStream)
 	session := &Session{
 		conn:          newConnection(clientStream, nil, "", "", false),
 		repositoryURL: "svn://host/repo",
@@ -33,7 +33,7 @@ func TestCommitEditorStreamsDeltaAndCommitInfo(t *testing.T) {
 	}
 	go func() {
 		serverDone <- serveCommitExchange(serverStream, content)
-		_ = serverStream.Close()
+		closeTestStream(t, serverStream)
 	}()
 
 	var info *ra.CommitInfo
@@ -87,9 +87,9 @@ func TestCommitEditorStreamsDeltaAndCommitInfo(t *testing.T) {
 
 func serveCommitExchange(stream net.Conn, expected []byte) error {
 	reader, writer := NewReader(stream), NewWriter(stream)
-	command, err := reader.Decode()
-	if err != nil {
-		return err
+	command, commandErr := reader.Decode()
+	if commandErr != nil {
+		return commandErr
 	}
 	if command.Kind != ListKind || len(command.List) != 2 || command.List[0].Word != "commit" {
 		return malformed("expected commit command")
@@ -98,9 +98,9 @@ func serveCommitExchange(stream net.Conn, expected []byte) error {
 	if len(params) != 4 || params[0].Kind != StringKind || string(params[0].String) != "add a" || params[1].Kind != ListKind || params[2].Word != "true" || params[3].Kind != ListKind {
 		return malformed("invalid commit parameters")
 	}
-	props, err := parseProps(params[3].List)
-	if err != nil {
-		return err
+	props, propsErr := parseProps(params[3].List)
+	if propsErr != nil {
+		return propsErr
 	}
 	if string(props["custom:ticket"]) != "42" || len(props["svn:txn-client-compat-version"]) == 0 || len(props["svn:txn-user-agent"]) == 0 {
 		return malformed("missing commit properties")
@@ -194,8 +194,8 @@ func TestParseCommitInfoRejectsMalformedDate(t *testing.T) {
 
 func TestCommitEditorEarlyErrorSendsAbort(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer closeTestStream(t, client)
+	defer closeTestStream(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: map[string]bool{}}
 	done := make(chan error, 1)
 	go func() {
@@ -250,8 +250,8 @@ func TestCommitEditorEarlyErrorSendsAbort(t *testing.T) {
 
 func TestCommitAbortReleasesConnection(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer closeTestStream(t, client)
+	defer closeTestStream(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: map[string]bool{}}
 	done := make(chan error, 1)
 	go func() {
@@ -273,7 +273,7 @@ func TestCommitAbortReleasesConnection(t *testing.T) {
 			done <- errors.Join(err, malformed("expected abort-edit"))
 			return
 		}
-		if err := writeTestItem(writer, response("success")); err != nil {
+		if err = writeTestItem(writer, response("success")); err != nil {
 			done <- err
 			return
 		}
@@ -305,8 +305,8 @@ func TestCommitAbortReleasesConnection(t *testing.T) {
 
 func TestCancelledCommitAbort(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer closeTestStream(t, client)
+	defer closeTestStream(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false)}
 	go func() {
 		reader, writer := NewReader(server), NewWriter(server)

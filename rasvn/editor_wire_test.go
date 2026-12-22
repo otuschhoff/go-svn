@@ -17,8 +17,8 @@ import (
 
 func TestEditorCallbackFailureDrainsThroughAbort(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer closeTestStream(t, clientStream)
+	defer closeTestStream(t, serverStream)
 	conn := newConnection(clientStream, nil, "", "", false)
 	want := errors.New("editor rejected revision")
 	editor := &failingEditor{err: want}
@@ -56,7 +56,7 @@ func TestEditorCallbackFailureDrainsThroughAbort(t *testing.T) {
 	if err := conn.driveEditor(context.Background(), editor, false); !errors.Is(err, want) {
 		t.Fatalf("drive error = %v", err)
 	}
-	clientStream.Close()
+	closeTestStream(t, clientStream)
 	if editor.aborts != 1 {
 		t.Fatalf("abort calls = %d", editor.aborts)
 	}
@@ -67,8 +67,8 @@ func TestEditorCallbackFailureDrainsThroughAbort(t *testing.T) {
 
 func TestCloseEditFailureDoesNotWaitForAbort(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer closeTestStream(t, clientStream)
+	defer closeTestStream(t, serverStream)
 	conn := newConnection(clientStream, nil, "", "", false)
 	want := errors.New("close rejected")
 	editor := &closeFailingEditor{err: want}
@@ -103,8 +103,8 @@ func TestCloseEditFailureDoesNotWaitForAbort(t *testing.T) {
 
 func TestReportEarlyServerFailure(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer closeTestStream(t, client)
+	defer closeTestStream(t, server)
 	conn := newConnection(client, nil, "", "", false)
 	go func() {
 		_, _ = NewReader(server).Decode()
@@ -123,8 +123,8 @@ func TestReportEarlyServerFailure(t *testing.T) {
 
 func TestReportCallbackFailureConsumesOuterResponse(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer closeTestStream(t, clientStream)
+	defer closeTestStream(t, serverStream)
 	conn := newConnection(clientStream, nil, "", "", false)
 	want := errors.New("editor rejected revision")
 	serverDone := make(chan error, 1)

@@ -12,8 +12,8 @@ import (
 
 func TestChangeRevProp2Wire(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer closeTestStream(t, client)
+	defer closeTestStream(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: map[string]bool{"atomic-revprops": true}}
 	done := make(chan error, 1)
 	go func() {
@@ -44,8 +44,8 @@ func TestChangeRevProp2Wire(t *testing.T) {
 
 func TestChangeRevProp2ExpectedAbsentWire(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer closeTestStream(t, client)
+	defer closeTestStream(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: map[string]bool{"atomic-revprops": true}}
 	done := make(chan error, 1)
 	go func() {
@@ -76,8 +76,8 @@ func TestChangeRevProp2ExpectedAbsentWire(t *testing.T) {
 
 func TestLockManyMixedResults(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer closeTestStream(t, client)
+	defer closeTestStream(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: make(map[string]bool)}
 	done := make(chan error, 1)
 	go func() {
@@ -130,8 +130,8 @@ func TestLockManyMixedResults(t *testing.T) {
 
 func TestLockFallsBackToSingleCommand(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer closeTestStream(t, client)
+	defer closeTestStream(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: make(map[string]bool)}
 	done := make(chan error, 1)
 	go func() {
@@ -142,7 +142,7 @@ func TestLockFallsBackToSingleCommand(t *testing.T) {
 			return
 		}
 		unknown := List(Number(uint64(svn.ErrRASvnUnknownCmd)), String([]byte("unknown")), String(nil), Number(0))
-		if err := writeTestItem(writer, List(Word("failure"), List(unknown))); err != nil {
+		if err = writeTestItem(writer, List(Word("failure"), List(unknown))); err != nil {
 			done <- err
 			return
 		}
@@ -175,15 +175,15 @@ func TestLockFallsBackToSingleCommand(t *testing.T) {
 
 func TestUnlockManyAndCallbackErrorDrain(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer closeTestStream(t, client)
+	defer closeTestStream(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: make(map[string]bool)}
 	done := make(chan error, 1)
 	go func() {
 		reader, writer := NewReader(server), NewWriter(server)
-		command, err := reader.Decode()
-		if err != nil || command.List[0].Word != "unlock-many" {
-			done <- errors.Join(err, malformed("expected unlock-many"))
+		command, decodeErr := reader.Decode()
+		if decodeErr != nil || command.List[0].Word != "unlock-many" {
+			done <- errors.Join(decodeErr, malformed("expected unlock-many"))
 			return
 		}
 		if err := writeTestItem(writer, response("success", List(), String(nil))); err != nil {
