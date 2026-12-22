@@ -20,7 +20,7 @@ import (
 
 // Field order in libsvn_wc/old-and-busted.c:read_entry. XML uses the same
 // names, but omits trailing defaults individually rather than by record.
-var entryFields = strings.Fields("name kind revision url repos schedule text-time checksum committed-date committed-rev last-author has-props has-prop-mods cachable-props present-props prop-reject-file conflict-old conflict-new conflict-wrk copied copyfrom-url copyfrom-rev deleted absent incomplete uuid lock-token lock-owner lock-comment lock-creation-date changelist keep-local working-size depth tree-conflict-data file-external")
+const entryFields = "name kind revision url repos schedule text-time checksum committed-date committed-rev last-author has-props has-prop-mods cachable-props present-props prop-reject-file conflict-old conflict-new conflict-wrk copied copyfrom-url copyfrom-rev deleted absent incomplete uuid lock-token lock-owner lock-comment lock-creation-date changelist keep-local working-size depth tree-conflict-data file-external"
 
 type oldEntry map[string]string
 
@@ -32,82 +32,25 @@ func readEntries(dir string) (map[string]oldEntry, error) {
 	if format != 4 && (format < 8 || format > 10) {
 		return nil, formatError(dir, format)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, ".svn", "entries"))
+	path := filepath.Join(dir, ".svn", "entries")
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read legacy entries: %w", err)
 	}
 	var entries []oldEntry
 	if format == 4 {
-		var doc struct {
-			Entries []struct {
-				Attrs []xml.Attr `xml:",any,attr"`
-			} `xml:"entry"`
-		}
-		if err := xml.Unmarshal(data, &doc); err != nil {
-			return nil, err
-		}
-		for _, item := range doc.Entries {
-			e := oldEntry{}
-			for _, a := range item.Attrs {
-				e[a.Name.Local] = a.Value
-			}
-			entries = append(entries, e)
-		}
+		entries, err = parseXMLEntries(data)
 	} else {
-		_, body, _ := strings.Cut(string(data), "\n")
-		for body != "" {
-			record, rest, ok := strings.Cut(body, "\f\n")
-			if !ok {
-				return nil, svn.ErrWCCorrupt
-			}
-			body = rest
-			e := oldEntry{}
-			for i, value := range strings.Split(strings.TrimSuffix(record, "\n"), "\n") {
-				if i >= len(entryFields) {
-					break
-				}
-				if strings.Contains(value, "\\") {
-					var decoded strings.Builder
-					for value != "" {
-						head, tail, found := strings.Cut(value, "\\")
-						decoded.WriteString(head)
-						if !found {
-							break
-						}
-						if len(tail) < 3 || tail[0] != 'x' {
-							return nil, svn.ErrWCCorrupt
-						}
-						n, err := strconv.ParseUint(tail[1:3], 16, 8)
-						if err != nil {
-							return nil, err
-						}
-						decoded.WriteByte(byte(n))
-						value = tail[3:]
-					}
-					value = decoded.String()
-				}
-				e[entryFields[i]] = value
-			}
-			entries = append(entries, e)
-		}
+		entries, err = parseFlatEntries(data)
 	}
-	result := make(map[string]oldEntry)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]oldEntry, len(entries))
 	for _, e := range entries {
 		name := e["name"]
-		if name != "" && !entryName(name) || result[name] != nil || e["kind"] != "file" && e["kind"] != "dir" {
+		if result[name] != nil || !e.valid() {
 			return nil, svn.ErrWCCorrupt
-		}
-		for _, k := range []string{"prop-reject-file", "conflict-old", "conflict-new", "conflict-wrk"} {
-			if e[k] != "" && !entryName(e[k]) {
-				return nil, svn.ErrWCCorrupt
-			}
-		}
-		for _, k := range []string{"revision", "committed-rev", "copyfrom-rev"} {
-			if e[k] != "" {
-				if _, err := strconv.ParseUint(e[k], 10, 63); err != nil {
-					return nil, svn.ErrWCCorrupt
-				}
-			}
 		}
 		result[name] = e
 	}
@@ -115,6 +58,98 @@ func readEntries(dir string) (map[string]oldEntry, error) {
 		return nil, svn.ErrWCCorrupt
 	}
 	return result, nil
+}
+
+func parseXMLEntries(data []byte) ([]oldEntry, error) {
+	var doc struct {
+		Entries []struct {
+			Attrs []xml.Attr `xml:",any,attr"`
+		} `xml:"entry"`
+	}
+	if err := xml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse legacy XML entries: %w", err)
+	}
+	entries := make([]oldEntry, 0, len(doc.Entries))
+	for _, item := range doc.Entries {
+		e := oldEntry{}
+		for _, a := range item.Attrs {
+			e[a.Name.Local] = a.Value
+		}
+		entries = append(entries, e)
+	}
+	return entries, nil
+}
+
+func parseFlatEntries(data []byte) ([]oldEntry, error) {
+	var entries []oldEntry
+	_, body, _ := strings.Cut(string(data), "\n")
+	for body != "" {
+		record, rest, ok := strings.Cut(body, "\f\n")
+		if !ok {
+			return nil, svn.ErrWCCorrupt
+		}
+		body = rest
+		e := oldEntry{}
+		record = strings.TrimSuffix(record, "\n")
+		for field := range strings.SplitSeq(entryFields, " ") {
+			value, tail, more := strings.Cut(record, "\n")
+			decoded, err := decodeEntryField(value)
+			if err != nil {
+				return nil, err
+			}
+			e[field] = decoded
+			if !more {
+				break
+			}
+			record = tail
+		}
+		entries = append(entries, e)
+	}
+	return entries, nil
+}
+
+func decodeEntryField(value string) (string, error) {
+	if !strings.Contains(value, "\\") {
+		return value, nil
+	}
+	var decoded strings.Builder
+	for value != "" {
+		head, tail, found := strings.Cut(value, "\\")
+		decoded.WriteString(head)
+		if !found {
+			break
+		}
+		if len(tail) < 3 || tail[0] != 'x' {
+			return "", svn.ErrWCCorrupt
+		}
+		n, err := strconv.ParseUint(tail[1:3], 16, 8)
+		if err != nil {
+			return "", fmt.Errorf("decode legacy entry escape: %w", err)
+		}
+		decoded.WriteByte(byte(n))
+		value = tail[3:]
+	}
+	return decoded.String(), nil
+}
+
+func (e oldEntry) valid() bool {
+	if e["name"] != "" && !entryName(e["name"]) || e["kind"] != "file" && e["kind"] != "dir" {
+		return false
+	}
+	for _, k := range []string{"prop-reject-file", "conflict-old", "conflict-new", "conflict-wrk"} {
+		if e[k] != "" && !entryName(e[k]) {
+			return false
+		}
+	}
+	for _, k := range []string{"revision", "committed-rev", "copyfrom-rev"} {
+		if e[k] == "" {
+			continue
+		}
+		if _, err := strconv.ParseUint(e[k], 10, 63); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func entryName(name string) bool {
@@ -128,28 +163,33 @@ func oldHash(data []byte) (svn.Props, []byte, error) {
 		if rest, ok := bytes.CutPrefix(data, []byte("END\n")); ok {
 			return p, rest, nil
 		}
-		var key string
-		for _, tag := range []string{"K ", "V "} {
-			header, rest, ok := bytes.Cut(data, []byte("\n"))
-			if !ok || !bytes.HasPrefix(header, []byte(tag)) {
-				return nil, nil, svn.ErrWCCorrupt
-			}
-			n, err := strconv.Atoi(string(header[2:]))
-			if err != nil || n < 0 || n >= len(rest) || rest[n] != '\n' {
-				return nil, nil, svn.ErrWCCorrupt
-			}
-			if tag == "K " {
-				key = string(rest[:n])
-			} else {
-				p[key] = rest[:n]
-			}
-			data = rest[n+1:]
+		key, rest, err := oldHashField(data, "K ")
+		if err != nil {
+			return nil, nil, err
 		}
+		value, rest, err := oldHashField(rest, "V ")
+		if err != nil {
+			return nil, nil, err
+		}
+		p[string(key)] = value
+		data = rest
 	}
 	if len(p) > 0 {
 		return nil, nil, svn.ErrWCCorrupt
 	}
 	return p, nil, nil
+}
+
+func oldHashField(data []byte, tag string) ([]byte, []byte, error) {
+	header, rest, ok := bytes.Cut(data, []byte("\n"))
+	if !ok || !bytes.HasPrefix(header, []byte(tag)) {
+		return nil, nil, svn.ErrWCCorrupt
+	}
+	n, err := strconv.Atoi(string(header[len(tag):]))
+	if err != nil || n < 0 || n >= len(rest) || rest[n] != '\n' {
+		return nil, nil, svn.ErrWCCorrupt
+	}
+	return rest[:n], rest[n+1:], nil
 }
 
 func oldProps(admin *os.Root, name string) (svn.Props, error) {
@@ -158,7 +198,7 @@ func oldProps(admin *os.Root, name string) (svn.Props, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read legacy properties: %w", err)
 	}
 	p, rest, err := oldHash(data)
 	if len(rest) > 0 {
