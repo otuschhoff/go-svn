@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/server/authz"
 	"github.com/otuschhoff/go-svn/svn"
@@ -87,14 +88,11 @@ func (q *request) propfind() error {
 	if q.started {
 		return nil
 	}
-	if f.Prop != nil {
-		for i := range f.Prop.Items {
-			n := &f.Prop.Items[i].XMLName
-			if n.Space == davxml.Custom {
-				n.Local = davxml.PropertyName(*n)
-			}
-		}
-	}
+	f.normalizeCustomNames()
+	return q.sendProperties(&f, depth == "1")
+}
+
+func (q *request) sendProperties(f *find, includeChildren bool) error {
 	if q.r.Header.Get(davxml.Label) != "" {
 		q.w.Header().Set("Vary", davxml.Label)
 	}
@@ -105,13 +103,13 @@ func (q *request) propfind() error {
 		b.WriteString(` xmlns:ns1="` + davxml.DAVSVN + `"`)
 	}
 	b.WriteString(` xmlns:ns0="DAV:">` + "\n")
-	children, e := q.response(b, &f, q.name)
+	children, e := q.response(b, f, q.name)
 	if e != nil {
 		return e
 	}
-	if depth == "1" {
+	if includeChildren {
 		for _, child := range children {
-			if _, e = q.response(b, &f, path.Join(q.name, child.Path)); e != nil {
+			if _, e = q.response(b, f, path.Join(q.name, child.Path)); e != nil {
 				return e
 			}
 		}
@@ -121,19 +119,30 @@ func (q *request) propfind() error {
 	return nil
 }
 
+func (f *find) normalizeCustomNames() {
+	if f.Prop != nil {
+		for i := range f.Prop.Items {
+			n := &f.Prop.Items[i].XMLName
+			if n.Space == davxml.Custom {
+				n.Local = davxml.PropertyName(*n)
+			}
+		}
+	}
+}
+
 func (q *request) node(name string) (*svn.Dirent, svn.Props, svn.Revnum, error) {
 	d, e := q.Stat(q.ctx, name, q.rev)
 	if code, _ := svn.ErrorCode(e); code == svn.ErrFSNotDirectory {
 		return nil, nil, -1, svn.ErrFSNotFound
 	}
 	if e != nil {
-		return nil, nil, -1, e
+		return nil, nil, -1, errctx.Wrap("stat property target", e)
 	}
 	if d == nil {
 		return nil, nil, -1, svn.ErrFSNotFound
 	}
 	props, stable, e := q.NodeMetadata(q.ctx, name, q.rev)
-	return d, props, stable, e
+	return d, props, stable, errctx.Wrap("read node metadata", e)
 }
 
 // mod_dav_svn/util.c:960-1001 drops control characters in unsafe author names.
@@ -189,24 +198,22 @@ func safePropTag(local string) bool {
 	if local == "" {
 		return false
 	}
-	hasNonASCII := false
 	for i := range len(local) {
 		c := local[i]
 		if c >= 0x80 {
-			hasNonASCII = true
-			break
+			return safeUnicodePropTag(local)
 		}
-		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':'
-		if i == 0 && !isAlpha {
-			return false
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':' {
+			continue
 		}
-		if !isAlpha && (c < '0' || c > '9') && c != '.' && c != '-' {
+		if i == 0 || (c < '0' || c > '9') && c != '.' && c != '-' {
 			return false
 		}
 	}
-	if !hasNonASCII {
-		return true
-	}
+	return true
+}
+
+func safeUnicodePropTag(local string) bool {
 	name := strings.ReplaceAll(local, ":", "_")
 	token, err := xml.NewDecoder(strings.NewReader("<" + name + "/>")).RawToken()
 	start, ok := token.(xml.StartElement)

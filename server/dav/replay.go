@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -37,6 +38,21 @@ func (q *request) replay(b *bufio.Writer, x *report) error {
 	if x.has("send-deltas") && send != "0" && send != "1" {
 		return malformed("send-deltas")
 	}
+	if err := q.replayRoot(x); err != nil {
+		return err
+	}
+	q.rev = rev
+	if _, err := b.WriteString(declaration + `<S:editor-report xmlns:S="` + davxml.SVN + `">`); err != nil {
+		return fmt.Errorf("write replay report header: %w", err)
+	}
+	if err := q.Replay(q.ctx, rev, low, send != "0", replayEditor{b, q.diffVersion()}); err != nil {
+		return errctx.Wrap("replay revision", err)
+	}
+	_, err := b.WriteString("</S:editor-report>")
+	return errctx.Wrap("write replay report footer", err)
+}
+
+func (q *request) replayRoot(x *report) error {
 	base := q.name
 	if x.has("include-path") {
 		base = strings.TrimPrefix(x.get("include-path"), "/")
@@ -44,20 +60,10 @@ func (q *request) replay(b *bufio.Writer, x *report) error {
 			return svn.ErrIncorrectParams
 		}
 	}
-	if base != "" {
-		if err := q.Reparent(q.ctx, q.URL()+"/"+uri(base)); err != nil {
-			return err
-		}
+	if base == "" {
+		return nil
 	}
-	q.rev = rev
-	if _, err := b.WriteString(declaration + `<S:editor-report xmlns:S="` + davxml.SVN + `">`); err != nil {
-		return fmt.Errorf("write replay report header: %w", err)
-	}
-	if err := q.Replay(q.ctx, rev, low, send != "0", replayEditor{b, q.diffVersion()}); err != nil {
-		return err
-	}
-	_, err := b.WriteString("</S:editor-report>")
-	return err
+	return errctx.Wrap("reparent replay session", q.Reparent(q.ctx, q.URL()+"/"+uri(base)))
 }
 
 // replay.c:97-364 emits a flat command stream with repository-relative paths.
@@ -69,18 +75,18 @@ type replayFile struct{ replayEditor }
 
 func (e replayEditor) SetTargetRevision(_ context.Context, n svn.Revnum) error {
 	_, err := fmt.Fprintf(e.b, `<S:target-revision rev="%d"/>`, n)
-	return err
+	return errctx.Wrap("write replay target revision", err)
 }
 
 func (e replayEditor) OpenRoot(_ context.Context, n svn.Revnum) (delta.DirEditor, error) {
 	_, err := fmt.Fprintf(e.b, `<S:open-root rev="%d"/>`, n)
-	return e, err
+	return e, errctx.Wrap("write replay root", err)
 }
 func (replayEditor) CloseEdit(context.Context) error { return nil }
 func (replayEditor) AbortEdit(context.Context) error { return nil }
 func (e replayEditor) open(tag, p string, n svn.Revnum) error {
 	_, err := fmt.Fprintf(e.b, `<S:%s name="%s" rev="%d"/>`, tag, escape(p), n)
-	return err
+	return errctx.Wrap("write replay entry", err)
 }
 
 func (e replayEditor) add(kind, p string, c *delta.CopySource) error {
@@ -89,7 +95,7 @@ func (e replayEditor) add(kind, p string, c *delta.CopySource) error {
 		fmt.Fprintf(e.b, ` copyfrom-path="%s" copyfrom-rev="%d"`, escape(c.Path), c.Rev)
 	}
 	_, err := e.b.WriteString("/>")
-	return err
+	return errctx.Wrap("write replay addition", err)
 }
 
 func (e replayEditor) DeleteEntry(_ context.Context, p string, n svn.Revnum) error {
@@ -134,7 +140,7 @@ func (e replayEditor) prop(kind, k string, v []byte) error {
 		v = v[n:]
 	}
 	_, err := fmt.Fprintf(e.b, "</S:change-%s-prop>", kind)
-	return err
+	return errctx.Wrap("write replay property footer", err)
 }
 
 func (e replayEditor) ChangeProp(_ context.Context, k string, v []byte) error {
@@ -168,5 +174,5 @@ func (e replayFile) Close(_ context.Context, sum *svn.Checksum) error {
 
 func (e replayEditor) Close(context.Context) error {
 	_, err := e.b.WriteString("<S:close-directory/>")
-	return err
+	return errctx.Wrap("write replay directory close", err)
 }

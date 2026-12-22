@@ -100,16 +100,11 @@ func (q *request) authorize(h *Handler) bool {
 		q.authzUser = user
 		return err == nil && q.requestAllowed()
 	}
-	user := ""
 	a := h.Access
-	if a != nil {
-		var ok bool
-		user, ok = h.login(q.w, q.r, (a.SatisfyAny || a.NoAuthWhenAnonymousAllowed) && allowed(""))
-		if !ok {
-			return false
-		}
-	} else if h.User != nil {
-		user = h.User(q.r)
+	anonOK := a != nil && (a.SatisfyAny || a.NoAuthWhenAnonymousAllowed) && allowed("")
+	user, ok := h.requestUser(q.w, q.r, anonOK)
+	if !ok {
+		return false
 	}
 	q.SetUser(user)
 	q.repository = q.repository.WithUser(user)
@@ -130,16 +125,28 @@ func (q *request) authorize(h *Handler) bool {
 		return false
 	}
 	if q.rules != nil {
-		q.SetAuthz(func(_ context.Context, p string, write, recursive bool) (bool, error) {
-			need := authz.Read
-			if recursive {
-				need |= authz.Recursive
-			}
-			if write {
-				need |= authz.Write
-			}
-			return q.allowed(p, need), nil
-		})
+		q.SetAuthz(q.authorizePath)
 	}
 	return true
+}
+
+func (h *Handler) requestUser(w http.ResponseWriter, r *http.Request, anonOK bool) (string, bool) {
+	if h.Access != nil {
+		return h.login(w, r, anonOK)
+	}
+	if h.User != nil {
+		return h.User(r), true
+	}
+	return "", true
+}
+
+func (q *request) authorizePath(_ context.Context, p string, write, recursive bool) (bool, error) {
+	need := authz.Read
+	if recursive {
+		need |= authz.Recursive
+	}
+	if write {
+		need |= authz.Write
+	}
+	return q.allowed(p, need), nil
 }

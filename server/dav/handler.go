@@ -23,6 +23,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/fs/fsfs"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
@@ -128,37 +129,34 @@ func revision(s string) (svn.Revnum, error) {
 // repos.c: parse the special URI space separately from public paths.
 func parseResource(p, label string, head svn.Revnum) (resource, error) {
 	a := resource{name: p, rev: head}
-	if strings.HasPrefix(p, "!svn/") {
-		var rest string
-		a.kind, rest, _ = strings.Cut(p[5:], "/")
-		a.name = ""
-		switch a.kind {
-		case "vcc", "me":
-			if a.kind == "vcc" && rest != "default" || a.kind == "me" && rest != "" {
-				return a, svn.ErrFSNotFound
-			}
-		case "txn", "txr", "vtxn", "vtxr", "act", "wrk", "wbl":
-			a.id, a.name, _ = strings.Cut(rest, "/")
-			if a.kind == "wbl" {
-				if _, e := revision(a.name); e != nil {
-					return a, svn.ErrFSNotFound
-				}
-				a.name = ""
-			}
-			if a.id == "" || a.stub() && a.name != "" {
-				return a, svn.ErrFSNotFound
-			}
-		case "rev", "bln", "rvr", "bc", "ver":
-			n, name, _ := strings.Cut(rest, "/")
-			v, e := revision(n)
-			if e != nil || name != "" && (a.kind == "rev" || a.kind == "bln") {
-				return a, svn.ErrFSNotFound
-			}
-			a.name = name
-			a.rev = v
-		default:
+	special, ok := strings.CutPrefix(p, "!svn/")
+	if !ok {
+		return a, nil
+	}
+	var rest string
+	a.kind, rest, _ = strings.Cut(special, "/")
+	a.name = ""
+	switch a.kind {
+	case "vcc":
+		if rest != "default" {
 			return a, svn.ErrFSNotFound
 		}
+	case "me":
+		if rest != "" {
+			return a, svn.ErrFSNotFound
+		}
+	case "txn", "txr", "vtxn", "vtxr", "act", "wrk", "wbl":
+		return a.transactionResource(rest)
+	case "rev", "bln", "rvr", "bc", "ver":
+		n, name, _ := strings.Cut(rest, "/")
+		v, e := revision(n)
+		if e != nil || name != "" && (a.kind == "rev" || a.kind == "bln") {
+			return a, svn.ErrFSNotFound
+		}
+		a.name = name
+		a.rev = v
+	default:
+		return a, svn.ErrFSNotFound
 	}
 	if label != "" && a.kind == "vcc" {
 		v, e := revision(label)
@@ -167,6 +165,20 @@ func parseResource(p, label string, head svn.Revnum) (resource, error) {
 		}
 		a.rev = v
 		a.kind = "bln"
+	}
+	return a, nil
+}
+
+func (a resource) transactionResource(rest string) (resource, error) {
+	a.id, a.name, _ = strings.Cut(rest, "/")
+	if a.kind == "wbl" {
+		if _, e := revision(a.name); e != nil {
+			return a, svn.ErrFSNotFound
+		}
+		a.name = ""
+	}
+	if a.id == "" || a.stub() && a.name != "" {
+		return a, svn.ErrFSNotFound
 	}
 	return a, nil
 }
@@ -248,32 +260,7 @@ func (rt *responseTracker) Unwrap() http.ResponseWriter {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rt := &responseTracker{ResponseWriter: w}
 	w = rt
-	defer func() {
-		rec := recover()
-		if rec == nil {
-			return
-		}
-		if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
-			panic(http.ErrAbortHandler)
-		}
-		// Never log raw panic values or request headers/credentials.
-		logger := h.Logger
-		if logger == nil {
-			logger = slog.Default()
-		}
-		logger.Error("dav: request panic")
-		if rt.committed {
-			panic(http.ErrAbortHandler)
-		}
-		hdr := rt.Header()
-		hdr.Del("Content-Length")
-		hdr.Del("Content-Encoding")
-		hdr.Del("Content-Disposition")
-		hdr.Del("ETag")
-		hdr.Del("Last-Modified")
-		hdr.Del("Accept-Ranges")
-		h.sendHTML(rt, r, http.StatusInternalServerError, "")
-	}()
+	defer h.recoverRequest(rt, r)
 	if h.MaxRequestSize > 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, h.MaxRequestSize)
 	}
@@ -285,6 +272,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	h.route(w, r)
+}
+
+func (h *Handler) recoverRequest(rt *responseTracker, r *http.Request) {
+	rec := recover()
+	if rec == nil {
+		return
+	}
+	if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+		panic(http.ErrAbortHandler)
+	}
+	// Never log raw panic values or request headers/credentials.
+	logger := h.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Error("dav: request panic")
+	if rt.committed {
+		panic(http.ErrAbortHandler)
+	}
+	hdr := rt.Header()
+	hdr.Del("Content-Length")
+	hdr.Del("Content-Encoding")
+	hdr.Del("Content-Disposition")
+	hdr.Del("ETag")
+	hdr.Del("Last-Modified")
+	hdr.Del("Accept-Ranges")
+	h.sendHTML(rt, r, http.StatusInternalServerError, "")
+}
+
+func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
 	mount := strings.TrimSuffix(h.MountPath, "/")
 	p := strings.TrimSuffix(r.URL.Path, "/")
 	if p != mount && !strings.HasPrefix(p, mount+"/") || strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%2f") {
@@ -307,46 +325,56 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "configure one repository root", http.StatusInternalServerError)
 		return
 	}
-	if h.ParentPath != "" {
-		if p == "" && h.ListParentPath {
-			h.parentIndex(w, r)
-			return
-		}
-		name, p, _ = strings.Cut(p, "/")
-		if !filepath.IsLocal(name) || name == "." || !validRepoSegment.MatchString(name) {
-			http.NotFound(w, r)
-			return
-		}
-		dir = filepath.Join(h.ParentPath, name)
-		mount += "/" + name
+	if h.ParentPath == "" {
+		h.serveRepository(w, r, dir, name, mount, p)
+		return
 	}
+	if p == "" && h.ListParentPath {
+		h.parentIndex(w, r)
+		return
+	}
+	name, p, _ = strings.Cut(p, "/")
+	if !filepath.IsLocal(name) || name == "." || !validRepoSegment.MatchString(name) {
+		http.NotFound(w, r)
+		return
+	}
+	dir = filepath.Join(h.ParentPath, name)
+	mount += "/" + name
+	h.serveRepository(w, r, dir, name, mount, p)
+}
+
+func (h *Handler) repositoryUnavailable(w http.ResponseWriter, r *http.Request, dir string) {
+	if h.Access != nil {
+		if _, ok := h.login(w, r, false); !ok {
+			return
+		}
+	}
+	if strings.HasPrefix(h.AuthzFile, "^/") {
+		if h.Access != nil && h.Access.Verify != nil {
+			w.Header().Set("WWW-Authenticate", basicRealm)
+		}
+		h.sendHTML(w, r, http.StatusForbidden, "")
+		return
+	}
+	// mod_dav_svn/repos.c:2475-2487: sanitize storage errors.
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) { //nolint:gosec // route accepts only a configured root or one validated local repository segment
+		sendError(w, http.StatusNotFound, svn.ErrAPRNoEnt, "Could not find the requested SVN filesystem")
+	} else {
+		http.NotFound(w, r)
+	}
+}
+
+func (h *Handler) serveRepository(w http.ResponseWriter, r *http.Request, dir, name, mount, p string) {
 	ctx := r.Context()
 	repo, e := repos.OpenWithOptions(ctx, dir, repos.OpenOptions{
 		Cache:          h.Cache,
 		RepCacheDriver: h.RepCacheDriver,
 	})
 	if e != nil {
-		if h.Access != nil {
-			if _, ok := h.login(w, r, false); !ok {
-				return
-			}
-		}
-		if strings.HasPrefix(h.AuthzFile, "^/") {
-			if h.Access != nil && h.Access.Verify != nil {
-				w.Header().Set("WWW-Authenticate", basicRealm)
-			}
-			h.sendHTML(w, r, http.StatusForbidden, "")
-			return
-		}
-		// mod_dav_svn/repos.c:2475-2487: sanitize storage errors.
-		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-			sendError(w, http.StatusNotFound, svn.ErrAPRNoEnt, "Could not find the requested SVN filesystem")
-		} else {
-			http.NotFound(w, r)
-		}
+		h.repositoryUnavailable(w, r, dir)
 		return
 	}
-	defer repo.Close()
+	defer func() { _ = repo.Close() }()
 	root := uri(mount)
 	base := "http://localhost" + root
 	s, e := ralocal.NewSession(repo, base, base)
@@ -354,7 +382,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot open session", http.StatusInternalServerError)
 		return
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	q := &request{Session: s, repository: repo, hideSignature: h.HideSignature, denyRecursiveRoot: h.DenyRecursiveRoot, ctx: ctx, r: r, w: w, root: root, repo: name, indexXSLT: h.IndexXSLT, v2: !h.DisableV2, logger: h.Logger}
 	q.youngest, e = s.LatestRevision(ctx)
 	if e == nil {
@@ -371,43 +399,49 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if e == nil && !q.authorize(h) {
 		return
 	}
-	if e == nil && q.id != "" {
-		switch {
-		case q.kind == "act":
-			if r.Method != "MKACTIVITY" && r.Method != "DELETE" {
-				e = httpError(http.StatusMethodNotAllowed)
-			}
-		case q.kind == "wbl" && r.Method != "PROPPATCH":
-			e = httpError(http.StatusMethodNotAllowed)
-		default:
-			e = q.openTxn()
-		}
-	}
 	if e == nil {
-		switch r.Method {
-		case "MKACTIVITY", "CHECKOUT", "POST", "PUT", "DELETE", "COPY", "MKCOL", "MERGE", "PROPPATCH":
-			e = q.writeRequest()
-		case "LOCK", "UNLOCK":
-			e = q.lockRequest()
-		case "OPTIONS":
-			e = q.options(h.DisableV2)
-		case "PROPFIND":
-			e = q.propfind()
-		case "GET", "HEAD":
-			if q.id != "" {
-				e = svn.ErrFSNotFound
-			} else {
-				e = q.get()
-			}
-		case "REPORT":
-			e = q.report()
-		default:
-			w.Header().Set("Allow", "OPTIONS,GET,HEAD,PROPFIND,REPORT")
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		}
+		e = q.dispatch(h.DisableV2)
 	}
 	if e != nil {
 		h.writeError(w, r, q, e)
+	}
+}
+
+func (q *request) dispatch(v1 bool) error {
+	if q.id != "" {
+		switch {
+		case q.kind == "act":
+			if q.r.Method != "MKACTIVITY" && q.r.Method != "DELETE" {
+				return httpError(http.StatusMethodNotAllowed)
+			}
+		case q.kind == "wbl" && q.r.Method != "PROPPATCH":
+			return httpError(http.StatusMethodNotAllowed)
+		default:
+			if err := q.openTxn(); err != nil {
+				return err
+			}
+		}
+	}
+	switch q.r.Method {
+	case "MKACTIVITY", "CHECKOUT", "POST", "PUT", "DELETE", "COPY", "MKCOL", "MERGE", "PROPPATCH":
+		return q.writeRequest()
+	case "LOCK", "UNLOCK":
+		return q.lockRequest()
+	case "OPTIONS":
+		return q.options(v1)
+	case "PROPFIND":
+		return q.propfind()
+	case "GET", "HEAD":
+		if q.id != "" {
+			return svn.ErrFSNotFound
+		}
+		return q.get()
+	case "REPORT":
+		return q.report()
+	default:
+		q.w.Header().Set("Allow", "OPTIONS,GET,HEAD,PROPFIND,REPORT")
+		q.w.WriteHeader(http.StatusMethodNotAllowed)
+		return nil
 	}
 }
 
@@ -521,6 +555,7 @@ func sendError(w http.ResponseWriter, status int, code svn.Code, message string)
 	w.Header().Set("Content-Type", xmlType)
 	w.WriteHeader(status)
 	// util.c:775-794. ra_serf's multistatus parser needs explicit prefixes.
+	//nolint:gosec // the only dynamic text is XML-escaped; namespaces are constants and the error code is numeric
 	fmt.Fprintf(w, declaration+`<D:error xmlns:D="%s" xmlns:m="http://apache.org/dav/xmlns" xmlns:C="%s"><C:error/><m:human-readable errcode="%d">
 %s
 </m:human-readable></D:error>`, davxml.DAV, davxml.SVN, code, escape(message))
@@ -558,7 +593,7 @@ func (q *request) Write(p []byte) (int, error) {
 		q.w.Header().Set("Vary", vary)
 	}
 	q.started = true
-	return q.w.Write(p)
+	return q.w.Write(p) //nolint:wrapcheck // forward the tracked response writer's byte count and error unchanged
 }
 
 func (q *request) decode(v any) error {
@@ -569,7 +604,7 @@ func decodeXML(d *xml.Decoder, v any) error {
 	if e := d.Decode(v); e != nil {
 		var maxBytes *http.MaxBytesError
 		if errors.Is(e, io.EOF) || errors.As(e, &maxBytes) {
-			return e
+			return errctx.Wrap("decode DAV request body", e)
 		}
 		return svn.ErrIncorrectParams
 	}
@@ -595,7 +630,7 @@ func (q *request) resourceKind() (svn.NodeKind, error) {
 	if code, _ := svn.ErrorCode(e); code == svn.ErrFSNotDirectory {
 		return svn.NodeNone, nil
 	}
-	return k, e
+	return k, errctx.Wrap("check DAV resource kind", e)
 }
 
 // version.c: get_vsn_options and get_option.
@@ -611,36 +646,21 @@ func (q *request) options(v1 bool) error {
 	}
 	caps("depth log-revprops atomic-revprops partial-replay inherited-props inline-props reverse-file-revs list mergeinfo")
 	h.Set("MS-Author-Via", davxml.DAVHeader)
-	kind := svn.NodeFile
-	switch q.kind {
-	case "", "rvr", "bc":
-		var err error
-		kind, err = q.resourceKind()
-		if err != nil {
-			return err
-		}
+	if err := q.allowMethods(h); err != nil {
+		return err
 	}
-	allow := "OPTIONS,GET,HEAD,POST,DELETE,PROPFIND,PROPPATCH,COPY,MOVE,"
-	if kind == svn.NodeFile {
-		allow += "PUT,"
-	}
-	allow += "LOCK,UNLOCK,CHECKOUT"
-	if kind == svn.NodeNone {
-		allow = "OPTIONS,MKCOL,PUT,LOCK"
-	}
-	h.Set("Allow", allow)
 	var x struct {
 		XMLName  xml.Name  `xml:"DAV: options"`
 		Activity *struct{} `xml:"DAV: activity-collection-set"`
 	}
 	if e := q.decode(&x); e != nil {
-		if errors.Is(e, io.EOF) {
-			if typ := mappedType(q.name); typ != "" {
-				h.Set("Content-Type", typ)
-			}
-			return nil
+		if !errors.Is(e, io.EOF) {
+			return e
 		}
-		return e
+		if typ := mappedType(q.name); typ != "" {
+			h.Set("Content-Type", typ)
+		}
+		return nil
 	}
 	b := acquireBuffer()
 	defer releaseBuffer(b)
@@ -673,5 +693,27 @@ func (q *request) options(v1 bool) error {
 	b.WriteString("</D:options-response>\n")
 	h.Set("Vary", "Accept-Encoding")
 	q.send(http.StatusOK, xmlType, b)
+	return nil
+}
+
+func (q *request) allowMethods(h http.Header) error {
+	kind := svn.NodeFile
+	switch q.kind {
+	case "", "rvr", "bc":
+		var err error
+		kind, err = q.resourceKind()
+		if err != nil {
+			return err
+		}
+	}
+	allow := "OPTIONS,GET,HEAD,POST,DELETE,PROPFIND,PROPPATCH,COPY,MOVE,"
+	if kind == svn.NodeFile {
+		allow += "PUT,"
+	}
+	allow += "LOCK,UNLOCK,CHECKOUT"
+	if kind == svn.NodeNone {
+		allow = "OPTIONS,MKCOL,PUT,LOCK"
+	}
+	h.Set("Allow", allow)
 	return nil
 }

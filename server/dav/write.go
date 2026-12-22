@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
@@ -65,27 +66,27 @@ func (q *request) storeActivity(id, name string) error {
 	file := q.activity(id)
 	dir := filepath.Dir(file)
 	if e := os.MkdirAll(dir, 0o750); e != nil {
-		return e
+		return errctx.Wrap("create activity directory", e)
 	}
 	maybeSweepActivities(q.ctx, q.repository, dir, time.Now())
 	f, e := os.CreateTemp(dir, "activity-")
 	if e != nil {
-		return e
+		return errctx.Wrap("create temporary activity file", e)
 	}
-	defer os.Remove(f.Name())
+	defer func() { _ = os.Remove(f.Name()) }()
 	_, e = fmt.Fprintf(f, "%s\n%s\n", name, id)
 	closeErr := f.Close()
 	if e != nil {
-		return e
+		return errctx.Wrap("write activity file", e)
 	}
 	if closeErr != nil {
-		return closeErr
+		return errctx.Wrap("close activity file", closeErr)
 	}
 	if name != "" {
 		// Never replace another client's live activity.
-		return os.Link(f.Name(), file)
+		return errctx.Wrap("link new activity", os.Link(f.Name(), file))
 	}
-	return os.Rename(f.Name(), file)
+	return errctx.Wrap("replace activity", os.Rename(f.Name(), file))
 }
 
 func maybeSweepActivities(ctx context.Context, repo *repos.Repository, dir string, now time.Time) {
@@ -142,6 +143,13 @@ func abortActivityTxn(ctx context.Context, repo *repos.Repository, activityPath 
 
 // posts/create_txn.c:35-123 and activity.c:231-273.
 func (q *request) createTxn() error {
+	if !q.v2 {
+		return httpError(http.StatusMethodNotAllowed)
+	}
+	if q.kind != "me" {
+		q.w.WriteHeader(http.StatusBadRequest)
+		return nil
+	}
 	// repos.c:4956-4984: POST accepts only a skel on the me resource.
 	if q.r.Header.Get("Content-Type") != "application/vnd.svn-skel" {
 		return davError{http.StatusBadRequest, "Unsupported POST request type."}
@@ -164,14 +172,8 @@ func (q *request) createTxn() error {
 		if e != nil {
 			return svn.ErrIncorrectParams
 		}
-		for k, v := range props {
-			if v == nil {
-				v = []byte{}
-				props[k] = v
-			}
-			if e = repos.ValidateWriteProp(k, v); e != nil {
-				return e
-			}
+		if e = validateTxnProps(props); e != nil {
+			return e
 		}
 	default:
 		return davError{http.StatusBadRequest, "Unsupported skel POST request flavor."}
@@ -183,6 +185,19 @@ func (q *request) createTxn() error {
 	return q.beginActivity(id, props)
 }
 
+func validateTxnProps(props svn.Props) error {
+	for k, v := range props {
+		if v == nil {
+			v = []byte{}
+			props[k] = v
+		}
+		if e := repos.ValidateWriteProp(k, v); e != nil {
+			return errctx.Wrap("validate transaction property", e)
+		}
+	}
+	return nil
+}
+
 func (q *request) beginActivity(id string, props svn.Props) error {
 	// repos.c:2418-2424.
 	repo := q.repository
@@ -191,24 +206,25 @@ func (q *request) beginActivity(id string, props svn.Props) error {
 	}
 	txn, e := repo.BeginTxnForCommit(q.ctx, repos.CommitOptions{Properties: props})
 	if e != nil {
+		return errctx.Wrap("begin commit transaction", e)
+	}
+	if id == "" {
+		q.w.Header().Set("SVN-Txn-Name", txn.Name())
+		q.w.WriteHeader(http.StatusCreated)
+		return nil
+	}
+	if e = q.storeActivity(id, txn.Name()); e != nil {
+		_ = txn.Abort(q.ctx)
+		if errors.Is(e, os.ErrExist) {
+			return httpError(http.StatusConflict)
+		}
 		return e
 	}
-	if id != "" {
-		if e = q.storeActivity(id, txn.Name()); e != nil {
-			_ = txn.Abort(q.ctx)
-			if errors.Is(e, os.ErrExist) {
-				return httpError(http.StatusConflict)
-			}
-			return e
-		}
-		if q.kind == "act" {
-			q.created()
-			return nil
-		}
-		q.w.Header().Set("SVN-VTxn-Name", id)
-	} else {
-		q.w.Header().Set("SVN-Txn-Name", txn.Name())
+	if q.kind == "act" {
+		q.created()
+		return nil
 	}
+	q.w.Header().Set("SVN-VTxn-Name", id)
 	q.w.WriteHeader(http.StatusCreated)
 	return nil
 }
@@ -225,38 +241,47 @@ func (q *request) openTxn() error {
 			return svn.ErrFSNotFound
 		}
 		name, _, _ = strings.Cut(string(data), "\n")
+		if name == "" && q.kind == "act" && q.r.Method == "DELETE" {
+			return nil
+		}
 		if name == "" {
-			if q.kind == "act" && q.r.Method == "DELETE" {
-				return nil
-			}
 			return svn.ErrFSNotFound
 		}
 	}
 	var e error
 	q.txn, e = q.repository.OpenTxn(q.ctx, name)
 	if e != nil {
-		return e
+		return errctx.Wrap("open commit transaction", e)
 	}
-	if user := q.repository.Username(); user != "" {
-		props, e := q.txn.Properties(q.ctx)
-		if e != nil {
-			return e
-		}
-		if author, ok := props["svn:author"]; ok {
-			if string(author) != user {
-				return davError{http.StatusNotImplemented, "Multi-author commits not supported."}
-			}
-		} else if !q.stub() {
-			if e = q.txn.ChangeProperty(q.ctx, "svn:author", []byte(user)); e != nil {
-				return e
-			}
-		}
+	if e = q.checkTxnAuthor(); e != nil {
+		return e
 	}
 	q.rev = q.txn.BaseRevision()
 	if !q.stub() {
 		q.tree, e = q.txn.Root(q.ctx)
 	}
-	return e
+	return errctx.Wrap("open transaction root", e)
+}
+
+func (q *request) checkTxnAuthor() error {
+	user := q.repository.Username()
+	if user == "" {
+		return nil
+	}
+	props, e := q.txn.Properties(q.ctx)
+	if e != nil {
+		return errctx.Wrap("read transaction properties", e)
+	}
+	if author, ok := props["svn:author"]; ok {
+		if string(author) != user {
+			return davError{http.StatusNotImplemented, "Multi-author commits not supported."}
+		}
+		return nil
+	}
+	if !q.stub() {
+		return errctx.Wrap("set transaction author", q.txn.ChangeProperty(q.ctx, "svn:author", []byte(user)))
+	}
+	return nil
 }
 
 func (q *request) target(raw string) (resource, error) {
@@ -317,26 +342,31 @@ func (q *request) checkout() error {
 	}
 	if q.kind == "wbl" {
 		q.name = fmt.Sprint(v)
-	} else {
-		p := "/" + q.name
-		cr, err := q.createdRev(p)
+	} else if err = q.checkCheckoutVersion(v); err != nil {
+		return err
+	}
+	q.created()
+	return nil
+}
+
+func (q *request) checkCheckoutVersion(v svn.Revnum) error {
+	p := "/" + q.name
+	cr, err := q.createdRev(p)
+	if err != nil {
+		return err
+	}
+	if v < cr {
+		return &svn.Error{Code: svn.ErrFSConflict, Message: "resource out of date; try updating"}
+	}
+	if cr.IsValid() && v > cr {
+		same, err := q.baseUnchanged(p, v)
 		if err != nil {
 			return err
 		}
-		if v < cr {
-			return svn.NewError(svn.ErrFSConflict, "resource out of date; try updating")
-		}
-		if cr.IsValid() && v > cr {
-			same, err := q.baseUnchanged(p, v)
-			if err != nil {
-				return err
-			}
-			if !same {
-				return svn.NewError(svn.ErrFSConflict, "version resource newer than txn (restart the commit)")
-			}
+		if !same {
+			return &svn.Error{Code: svn.ErrFSConflict, Message: "version resource newer than txn (restart the commit)"}
 		}
 	}
-	q.created()
 	return nil
 }
 
@@ -350,14 +380,7 @@ func (q *request) writeRequest() error {
 	case "CHECKOUT":
 		return q.checkout()
 	case "POST":
-		if !q.v2 {
-			return httpError(http.StatusMethodNotAllowed)
-		}
-		if q.kind == "me" {
-			return q.createTxn()
-		}
-		q.w.WriteHeader(http.StatusBadRequest)
-		return nil
+		return q.createTxn()
 	case "MERGE":
 		if q.kind == "" {
 			return q.merge()
@@ -365,36 +388,50 @@ func (q *request) writeRequest() error {
 	case "COPY":
 		return q.copyResource()
 	case "PROPPATCH":
-		if q.kind == "rev" && !q.v2 {
-			return httpError(http.StatusMethodNotAllowed)
-		}
-		if q.kind == "bln" {
-			q.kind = "rev"
-		}
-		if q.stub() || q.kind == "rev" {
-			return q.patch()
-		}
+		return q.patchResource()
 	case "DELETE":
-		if q.kind == "act" {
-			if e := q.openTxn(); e != nil {
-				return e
-			}
-		}
-		if q.stub() { // repos.c:4297-4315.
-			if q.txn != nil {
-				if e := q.txn.Abort(q.ctx); e != nil {
-					return e
-				}
-			}
-			if q.kind == "vtxn" || q.kind == "act" {
-				if e := os.Remove(q.activity(q.id)); e != nil {
-					return e
-				}
-			}
-			q.w.WriteHeader(http.StatusNoContent)
-			return nil
+		if q.stub() {
+			return q.deleteTxn()
 		}
 	}
+	return q.editNode()
+}
+
+func (q *request) patchResource() error {
+	if q.kind == "rev" && !q.v2 {
+		return httpError(http.StatusMethodNotAllowed)
+	}
+	if q.kind == "bln" {
+		q.kind = "rev"
+	}
+	if q.stub() || q.kind == "rev" {
+		return q.patch()
+	}
+	return q.editNode()
+}
+
+// repos.c:4297-4315. A published activity has an alias but no transaction.
+func (q *request) deleteTxn() error {
+	if q.kind == "act" {
+		if e := q.openTxn(); e != nil {
+			return e
+		}
+	}
+	if q.txn != nil {
+		if e := q.txn.Abort(q.ctx); e != nil {
+			return errctx.Wrap("abort transaction", e)
+		}
+	}
+	if q.kind == "vtxn" || q.kind == "act" {
+		if e := os.Remove(q.activity(q.id)); e != nil {
+			return errctx.Wrap("remove activity", e)
+		}
+	}
+	q.w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (q *request) editNode() error {
 	// repos.c:4424-4448: MOVE requires two public URLs and autoversioning.
 	if q.tree == nil {
 		q.w.WriteHeader(http.StatusMethodNotAllowed)
@@ -403,7 +440,7 @@ func (q *request) writeRequest() error {
 	p := "/" + q.name
 	kind, e := q.tree.CheckPath(q.ctx, p)
 	if e != nil {
-		return e
+		return errctx.Wrap("check transaction path", e)
 	}
 	if q.r.Method != "MKCOL" {
 		if e = q.checkVersion(p, kind); e != nil {
@@ -416,34 +453,11 @@ func (q *request) writeRequest() error {
 	}
 	switch q.r.Method {
 	case "MKCOL":
-		if kind != svn.NodeNone {
-			// repos.c:1063-1082.
-			if strings.HasPrefix(q.r.UserAgent(), "SVN/") {
-				return svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("Path already exists, path '%s'", p))
-			}
-			q.w.WriteHeader(http.StatusMethodNotAllowed)
-			return nil
-		}
-		if e = q.tree.MakeDir(q.ctx, p); e != nil {
-			return e
-		}
-		q.created()
+		return q.makeCollection(p, kind)
 	case "PUT":
 		return q.put(p, kind)
 	case "DELETE":
-		if kind == svn.NodeNone {
-			return svn.ErrFSNotFound
-		}
-		if e = q.tree.Delete(q.ctx, p); e != nil {
-			return e
-		}
-		// mod_dav_svn/lock.c:885-935: DELETE releases a direct lock before MERGE.
-		if lock != nil && !strings.Contains(q.r.Header.Get(davxml.Options), "keep-locks") {
-			if e = q.repository.Unlock(q.ctx, p, lock.Token, false); e != nil {
-				return e
-			}
-		}
-		q.w.WriteHeader(http.StatusNoContent)
+		return q.deleteNode(p, kind, lock)
 	case "PROPPATCH":
 		if kind == svn.NodeNone {
 			return svn.ErrFSNotFound
@@ -455,6 +469,39 @@ func (q *request) writeRequest() error {
 	return nil
 }
 
+func (q *request) makeCollection(p string, kind svn.NodeKind) error {
+	if kind != svn.NodeNone {
+		// repos.c:1063-1082.
+		if strings.HasPrefix(q.r.UserAgent(), "SVN/") {
+			return &svn.Error{Code: svn.ErrFSAlreadyExists, Message: fmt.Sprintf("Path already exists, path '%s'", p)}
+		}
+		q.w.WriteHeader(http.StatusMethodNotAllowed)
+		return nil
+	}
+	if e := q.tree.MakeDir(q.ctx, p); e != nil {
+		return errctx.Wrap("create transaction directory", e)
+	}
+	q.created()
+	return nil
+}
+
+func (q *request) deleteNode(p string, kind svn.NodeKind, lock *svn.Lock) error {
+	if kind == svn.NodeNone {
+		return svn.ErrFSNotFound
+	}
+	if e := q.tree.Delete(q.ctx, p); e != nil {
+		return errctx.Wrap("delete transaction path", e)
+	}
+	// mod_dav_svn/lock.c:885-935: DELETE releases a direct lock before MERGE.
+	if lock != nil && !strings.Contains(q.r.Header.Get(davxml.Options), "keep-locks") {
+		if e := q.repository.Unlock(q.ctx, p, lock.Token, false); e != nil {
+			return errctx.Wrap("unlock deleted path", e)
+		}
+	}
+	q.w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
 func (q *request) createdRev(p string) (svn.Revnum, error) {
 	root, ok := q.tree.(interface {
 		NodeCreatedRevision(context.Context, string) (svn.Revnum, error)
@@ -462,7 +509,8 @@ func (q *request) createdRev(p string) (svn.Revnum, error) {
 	if !ok {
 		return -1, svn.ErrUnsupportedFeature
 	}
-	return root.NodeCreatedRevision(q.ctx, p)
+	rev, err := root.NodeCreatedRevision(q.ctx, p)
+	return rev, errctx.Wrap("read node creation revision", err)
 }
 
 func (q *request) baseUnchanged(p string, v svn.Revnum) (bool, error) {
@@ -472,7 +520,8 @@ func (q *request) baseUnchanged(p string, v svn.Revnum) (bool, error) {
 	if !ok {
 		return false, svn.ErrUnsupportedFeature
 	}
-	return root.BaseNodeUnchanged(q.ctx, p, v)
+	same, err := root.BaseNodeUnchanged(q.ctx, p, v)
+	return same, errctx.Wrap("compare transaction base node", err)
 }
 
 // repos.c:1919-2052,4337-4378. Mutable directories still need the
@@ -513,7 +562,7 @@ func (q *request) checkVersion(p string, kind svn.NodeKind) error {
 		if kind == svn.NodeDir {
 			noun = "Directory"
 		}
-		return svn.NewError(svn.ErrRAOutOfDate, fmt.Sprintf("%s '%s' is out of date", noun, p))
+		return &svn.Error{Code: svn.ErrRAOutOfDate, Message: fmt.Sprintf("%s '%s' is out of date", noun, p)}
 	}
 	return nil
 }
@@ -537,36 +586,8 @@ func (q *request) copyResource() error {
 	if !q.allowed(p, authz.Write|authz.Recursive) {
 		return svn.ErrAuthzUnwritable
 	}
-	kind, e := q.CheckPath(q.ctx, src.name, src.rev)
-	if e != nil {
+	if e = q.checkCopySource(src); e != nil {
 		return e
-	}
-	if kind == svn.NodeNone {
-		return svn.ErrFSNotFound
-	}
-	if kind == svn.NodeFile {
-		l, err := q.GetLock(q.ctx, src.name)
-		if err != nil {
-			return err
-		}
-		if l != nil {
-			q.lockHeaders(l)
-		}
-	}
-	if src.name == "" && q.rules != nil {
-		root, _, e := q.repository.Root(q.ctx, src.rev)
-		if e != nil {
-			return e
-		}
-		entries, e := root.DirEntries(q.ctx, "/")
-		if e != nil {
-			return e
-		}
-		for _, d := range entries {
-			if !q.allowed("/"+d.Name, authz.Read|authz.Recursive) {
-				return svn.ErrAuthzUnreadable
-			}
-		}
 	}
 	switch q.r.Header.Get("Depth") {
 	case "", "infinity", "0":
@@ -577,9 +598,49 @@ func (q *request) copyResource() error {
 	if e = q.openTxn(); e != nil {
 		return e
 	}
+	return q.copyToTxn(src, p)
+}
+
+func (q *request) checkCopySource(src resource) error {
+	kind, e := q.CheckPath(q.ctx, src.name, src.rev)
+	if e != nil {
+		return errctx.Wrap("check copy source", e)
+	}
+	if kind == svn.NodeNone {
+		return svn.ErrFSNotFound
+	}
+	if kind == svn.NodeFile {
+		l, err := q.GetLock(q.ctx, src.name)
+		if err != nil {
+			return errctx.Wrap("read copy source lock", err)
+		}
+		if l != nil {
+			q.lockHeaders(l)
+		}
+	}
+	if src.name != "" || q.rules == nil {
+		return nil
+	}
+	root, _, e := q.repository.Root(q.ctx, src.rev)
+	if e != nil {
+		return errctx.Wrap("open copy source revision", e)
+	}
+	entries, e := root.DirEntries(q.ctx, "/")
+	if e != nil {
+		return errctx.Wrap("list copy source root", e)
+	}
+	for _, d := range entries {
+		if !q.allowed("/"+d.Name, authz.Read|authz.Recursive) {
+			return svn.ErrAuthzUnreadable
+		}
+	}
+	return nil
+}
+
+func (q *request) copyToTxn(src resource, p string) error {
 	old, e := q.tree.CheckPath(q.ctx, p)
 	if e != nil {
-		return e
+		return errctx.Wrap("check copy destination", e)
 	}
 	if old != svn.NodeNone && q.r.Header.Get("Overwrite") == "F" {
 		q.w.WriteHeader(http.StatusPreconditionFailed)
@@ -590,11 +651,11 @@ func (q *request) copyResource() error {
 	}
 	if old != svn.NodeNone {
 		if e = q.tree.Delete(q.ctx, p); e != nil {
-			return e
+			return errctx.Wrap("delete copy destination", e)
 		}
 	}
 	if e = q.tree.Copy(q.ctx, src.rev, "/"+src.name, p); e != nil {
-		return e
+		return errctx.Wrap("copy into transaction", e)
 	}
 	if old == svn.NodeNone {
 		q.created()

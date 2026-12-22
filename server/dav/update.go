@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
@@ -23,7 +24,7 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 	base := q.URL()
 	ctx := q.ctx
 	if e = q.Reparent(ctx, base+"/"+uri(src)); e != nil {
-		return e
+		return errctx.Wrap("reparent update session", e)
 	}
 	d, e := depth(x.get("depth"))
 	if e != nil {
@@ -38,93 +39,20 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 		rev = q.youngest
 	}
 	ed := &updateEditor{q: q, b: b, rev: rev, src: src, target: target, bulk: x.SendAll == "true", inline: x.SendAll == "true" || x.get("include-props") == "yes"}
-	const header = declaration + `<S:update-report xmlns:S="` + davxml.SVN + `" xmlns:D="` + davxml.DAV + `" xmlns:V="` + davxml.DAVSVN + `"`
-	var attrs string
-	if ed.bulk {
-		attrs += ` send-all="true"`
-	}
-	if ed.inline {
-		attrs += ` inline-props="true"`
-	}
-	if _, err := b.WriteString(header + attrs + ">"); err != nil {
-		return fmt.Errorf("write update report header: %w", err)
-	}
-	copyfrom, ignore := x.get("send-copyfrom-args") == "yes", x.get("ignore-ancestry") == "yes"
-	var rp ra.Reporter
-	switch {
-	case x.has("dst-path"):
-		ed.dst, e = q.relative(x.get("dst-path"))
-		if e != nil {
-			return e
-		}
-		ed.switched = true
-		dst := base + "/" + uri(ed.dst)
-		if copyfrom {
-			rp, e = q.DoSwitch(ctx, rev, target, d, dst, true, ignore, ed)
-		} else {
-			rp, e = q.DoDiff(ctx, rev, target, d, ignore, ed.bulk && x.get("text-deltas") != "no", dst, ed)
-		}
-	case !ed.bulk && !copyfrom && !ignore:
-		rp, e = q.DoStatus(ctx, target, rev, d, ed)
-	default:
-		rp, e = q.DoUpdate(ctx, rev, target, d, copyfrom, ignore, ed)
-	}
+	rp, e := ed.beginReport(x, base, d)
 	if e != nil {
 		return e
 	}
-	defer rp.AbortReport(ctx)
+	defer func() { _ = rp.AbortReport(ctx) }()
 	// BeginReport captured the source. Checked-in URLs refer to repository paths.
 	if e = q.Reparent(ctx, base); e != nil {
+		return errctx.Wrap("restore update session root", e)
+	}
+	if e = ed.reportPaths(rp, x, base); e != nil {
 		return e
-	}
-	for _, i := range x.Items {
-		if i.XMLName.Space != davxml.SVN {
-			continue
-		}
-		switch i.XMLName.Local {
-		case "missing":
-			e = rp.DeletePath(ctx, i.Text)
-		case "entry":
-			n, err := revision(i.attr("rev"))
-			if err != nil {
-				return err
-			}
-			dep, err := depth(i.attr("depth"))
-			if err != nil {
-				return err
-			}
-			empty, token := i.attr("start-empty") == "true", i.attr("lock-token")
-			if link := i.attr("linkpath"); link != "" {
-				if strings.Contains(link, "://") {
-					v, err := q.relative(link)
-					if err != nil {
-						return err
-					}
-					link = "/" + v
-				}
-				if !valid(link) || !strings.HasPrefix(link, "/") {
-					return svn.ErrIncorrectParams
-				}
-				if !ed.switched {
-					if ed.links == nil {
-						ed.links = map[string]string{}
-					}
-					ed.links[i.Text] = strings.TrimPrefix(link, "/")
-				}
-				e = rp.LinkPath(ctx, i.Text, base+uri(link), n, dep, empty, token)
-			} else {
-				e = rp.SetPath(ctx, i.Text, n, dep, empty, token)
-			}
-		}
-		if e != nil {
-			return e
-		}
-	}
-	if !x.has("entry") {
-		return svn.ErrIncorrectParams
 	}
 	if e = rp.FinishReport(ctx); e != nil {
-		return e
+		return errctx.Wrap("finish update report", e)
 	}
 	if _, err := b.WriteString("</S:update-report>\n"); err != nil {
 		return fmt.Errorf("write update report footer: %w", err)
@@ -150,6 +78,99 @@ type (
 	file      struct{ *item }
 )
 
+func (ed *updateEditor) beginReport(x *report, base string, d svn.Depth) (ra.Reporter, error) {
+	const header = declaration + `<S:update-report xmlns:S="` + davxml.SVN + `" xmlns:D="` + davxml.DAV + `" xmlns:V="` + davxml.DAVSVN + `"`
+	var attrs string
+	if ed.bulk {
+		attrs += ` send-all="true"`
+	}
+	if ed.inline {
+		attrs += ` inline-props="true"`
+	}
+	if _, err := ed.b.WriteString(header + attrs + ">"); err != nil {
+		return nil, fmt.Errorf("write update report header: %w", err)
+	}
+	copyfrom, ignore := x.get("send-copyfrom-args") == "yes", x.get("ignore-ancestry") == "yes"
+	var rp ra.Reporter
+	var e error
+	q, ctx, rev, target := ed.q, ed.q.ctx, ed.rev, ed.target
+	switch {
+	case x.has("dst-path"):
+		ed.dst, e = q.relative(x.get("dst-path"))
+		if e != nil {
+			return nil, e
+		}
+		ed.switched = true
+		dst := base + "/" + uri(ed.dst)
+		if copyfrom {
+			rp, e = q.DoSwitch(ctx, rev, target, d, dst, true, ignore, ed)
+		} else {
+			rp, e = q.DoDiff(ctx, rev, target, d, ignore, ed.bulk && x.get("text-deltas") != "no", dst, ed)
+		}
+	case !ed.bulk && !copyfrom && !ignore:
+		rp, e = q.DoStatus(ctx, target, rev, d, ed)
+	default:
+		rp, e = q.DoUpdate(ctx, rev, target, d, copyfrom, ignore, ed)
+	}
+	return rp, errctx.Wrap("begin update report", e)
+}
+
+func (ed *updateEditor) reportPaths(rp ra.Reporter, x *report, base string) error {
+	for _, i := range x.Items {
+		if i.XMLName.Space != davxml.SVN {
+			continue
+		}
+		switch i.XMLName.Local {
+		case "missing":
+			if err := rp.DeletePath(ed.q.ctx, i.Text); err != nil {
+				return errctx.Wrap("report missing path", err)
+			}
+		case "entry":
+			if err := ed.reportEntry(rp, i, base); err != nil {
+				return err
+			}
+		}
+	}
+	if !x.has("entry") {
+		return svn.ErrIncorrectParams
+	}
+	return nil
+}
+
+func (ed *updateEditor) reportEntry(rp ra.Reporter, i element, base string) error {
+	q := ed.q
+	n, err := revision(i.attr("rev"))
+	if err != nil {
+		return err
+	}
+	dep, err := depth(i.attr("depth"))
+	if err != nil {
+		return err
+	}
+	empty, token := i.attr("start-empty") == "true", i.attr("lock-token")
+	link := i.attr("linkpath")
+	if link == "" {
+		return errctx.Wrap("report update path", rp.SetPath(q.ctx, i.Text, n, dep, empty, token))
+	}
+	if strings.Contains(link, "://") {
+		v, err := q.relative(link)
+		if err != nil {
+			return err
+		}
+		link = "/" + v
+	}
+	if !valid(link) || !strings.HasPrefix(link, "/") {
+		return svn.ErrIncorrectParams
+	}
+	if !ed.switched {
+		if ed.links == nil {
+			ed.links = map[string]string{}
+		}
+		ed.links[i.Text] = strings.TrimPrefix(link, "/")
+	}
+	return errctx.Wrap("report linked path", rp.LinkPath(q.ctx, i.Text, base+uri(link), n, dep, empty, token))
+}
+
 func (ed *updateEditor) SetTargetRevision(_ context.Context, n svn.Revnum) error {
 	fmt.Fprintf(ed.b, `<S:target-revision rev="%d"/>`, n)
 	return nil
@@ -161,8 +182,8 @@ func (ed *updateEditor) OpenRoot(_ context.Context, n svn.Revnum) (delta.DirEdit
 }
 func (*updateEditor) CloseEdit(context.Context) error { return nil }
 func (*updateEditor) AbortEdit(context.Context) error { return nil }
-func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopySource) (*item, error) {
-	q := ed.q
+
+func (ed *updateEditor) repositoryPath(p string) string {
 	full := path.Join(ed.src, p)
 	if ed.switched && (ed.target == "" || p == ed.target || strings.HasPrefix(p, ed.target+"/")) {
 		full = path.Join(ed.dst, strings.TrimPrefix(p, ed.target))
@@ -182,6 +203,12 @@ func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopyS
 	if full == "." {
 		full = ""
 	}
+	return full
+}
+
+func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopySource) (*item, error) {
+	q := ed.q
+	full := ed.repositoryPath(p)
 	i := &item{updateEditor: ed, tag: "open-" + kind, added: !n.IsValid()}
 	if i.added {
 		i.tag = "add-" + kind
@@ -201,20 +228,11 @@ func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopyS
 	if code, _ := svn.ErrorCode(e); p == "" && code == svn.ErrFSNotFound {
 		created = ed.rev
 	} else if e != nil {
-		return nil, e
+		return nil, errctx.Wrap("read update node metadata", e)
 	}
 	if kind == "file" {
-		sum, e := q.FileChecksum(q.ctx, full, ed.rev, svn.ChecksumSHA1)
-		if e != nil {
-			return nil, e
-		}
-		if sum != nil {
-			i.sha = ` sha1-checksum="` + sum.Hex() + `"`
-		}
-		if i.added {
-			if _, err := ed.b.WriteString(i.sha); err != nil {
-				return nil, fmt.Errorf("write update file checksum: %w", err)
-			}
+		if err := i.fileChecksum(full); err != nil {
+			return nil, err
 		}
 	} else if i.added {
 		fmt.Fprintf(ed.b, ` bc-url="%s/!svn/bc/%d/%s"`, escape(q.root), created, escape(uri(full)))
@@ -225,6 +243,22 @@ func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopyS
 	}
 	fmt.Fprintf(ed.b, "><D:checked-in>%s</D:checked-in>", href(fmt.Sprintf("%s/!svn/%s/%d/%s", q.root, stub, created, uri(full))))
 	return i, nil
+}
+
+func (i *item) fileChecksum(full string) error {
+	sum, e := i.q.FileChecksum(i.q.ctx, full, i.rev, svn.ChecksumSHA1)
+	if e != nil {
+		return errctx.Wrap("read update file checksum", e)
+	}
+	if sum != nil {
+		i.sha = ` sha1-checksum="` + sum.Hex() + `"`
+	}
+	if i.added {
+		if _, err := i.b.WriteString(i.sha); err != nil {
+			return fmt.Errorf("write update file checksum: %w", err)
+		}
+	}
+	return nil
 }
 
 func (i *item) ChangeProp(_ context.Context, k string, v []byte) error {
@@ -291,13 +325,13 @@ func textDelta(b *bufio.Writer, version int, end string) delta.WindowHandler {
 			return w.Window(win)
 		}
 		if e := w.Close(); e != nil {
-			return e
+			return errctx.Wrap("close svndiff writer", e)
 		}
 		if e := enc.Close(); e != nil {
-			return e
+			return errctx.Wrap("close base64 delta encoder", e)
 		}
 		_, e := b.WriteString(end)
-		return e
+		return errctx.Wrap("write text delta footer", e)
 	})
 }
 

@@ -1,6 +1,7 @@
 package dav
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
@@ -37,31 +39,8 @@ func (q *request) tokens(p string, list lockList) (map[string]string, error) {
 		}
 		tokens[path.Join(p, l.Path)] = strings.TrimSpace(l.Token)
 	}
-	s := strings.TrimSpace(strings.Join(q.r.Header.Values("If"), " "))
-	for s != "" {
-		name := p
-		if strings.HasPrefix(s, "<") {
-			tag, rest, ok := strings.Cut(s[1:], ">")
-			if !ok {
-				return nil, svn.ErrIncorrectParams
-			}
-			a, e := q.target(tag)
-			if e != nil {
-				return nil, e
-			}
-			name = "/" + a.name
-			s = strings.TrimSpace(rest)
-		}
-		if !strings.HasPrefix(s, "(") {
-			return nil, svn.ErrIncorrectParams
-		}
-		condition, rest, ok := strings.Cut(s[1:], ")")
-		condition = strings.TrimSpace(condition)
-		if !ok || len(condition) < 3 || condition[0] != '<' || condition[len(condition)-1] != '>' {
-			return nil, svn.ErrIncorrectParams
-		}
-		tokens[name] = condition[1 : len(condition)-1]
-		s = strings.TrimSpace(rest)
+	if err := q.readIfTokens(p, tokens); err != nil {
+		return nil, err
 	}
 	for name, t := range tokens {
 		if strings.ContainsAny(t, "\r\n\x00|<>") || !q.allowed(name, authz.Write) {
@@ -69,6 +48,36 @@ func (q *request) tokens(p string, list lockList) (map[string]string, error) {
 		}
 	}
 	return tokens, nil
+}
+
+func (q *request) readIfTokens(p string, tokens map[string]string) error {
+	s := strings.TrimSpace(strings.Join(q.r.Header.Values("If"), " "))
+	for s != "" {
+		name := p
+		if strings.HasPrefix(s, "<") {
+			tag, rest, ok := strings.Cut(s[1:], ">")
+			if !ok {
+				return svn.ErrIncorrectParams
+			}
+			a, e := q.target(tag)
+			if e != nil {
+				return e
+			}
+			name = "/" + a.name
+			s = strings.TrimSpace(rest)
+		}
+		if !strings.HasPrefix(s, "(") {
+			return svn.ErrIncorrectParams
+		}
+		condition, rest, ok := strings.Cut(s[1:], ")")
+		condition = strings.TrimSpace(condition)
+		if !ok || len(condition) < 3 || condition[0] != '<' || condition[len(condition)-1] != '>' {
+			return svn.ErrIncorrectParams
+		}
+		tokens[name] = condition[1 : len(condition)-1]
+		s = strings.TrimSpace(rest)
+	}
+	return nil
 }
 
 func (q *request) checkLocks(p string, recursive bool) (*svn.Lock, error) {
@@ -88,12 +97,22 @@ func (q *request) checkLocks(p string, recursive bool) (*svn.Lock, error) {
 	}
 	locks, e := q.repository.GetLocks(q.ctx, p, depth)
 	if e != nil {
+		return nil, errctx.Wrap("read locks for edit", e)
+	}
+	if e = q.verifyLocks(p, locks, tokens, len(list.Locks) > 0); e != nil {
 		return nil, e
 	}
+	if locks[p] != nil {
+		q.lockHeaders(locks[p])
+	}
+	return locks[p], nil
+}
+
+func (q *request) verifyLocks(p string, locks map[string]*svn.Lock, tokens map[string]string, fromBody bool) error {
 	// ra_serf/merge.c:311-334 keeps commit-relative paths for DELETE.
 	// FSFS verifies descendants by token, not path (lock.c:622).
 	var submitted map[string]bool
-	if len(list.Locks) > 0 {
+	if fromBody {
 		submitted = make(map[string]bool, len(tokens))
 		for _, token := range tokens {
 			submitted[token] = true
@@ -102,18 +121,15 @@ func (q *request) checkLocks(p string, recursive bool) (*svn.Lock, error) {
 	for name, l := range locks {
 		if tokens[name] != l.Token && (name == p || !submitted[l.Token]) {
 			if name != p {
-				return nil, svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("Cannot verify lock on path '%s'; no matching lock-token available", name))
+				return &svn.Error{Code: svn.ErrFSBadLockToken, Message: fmt.Sprintf("Cannot verify lock on path '%s'; no matching lock-token available", name)}
 			}
-			return nil, svn.ErrFSPathAlreadyLocked
+			return svn.ErrFSPathAlreadyLocked
 		}
-		if e = fsaccess.CheckOwner(fsaccess.WithUser(q.ctx, q.repository.Username()), l); e != nil {
-			return nil, e
+		if e := fsaccess.CheckOwner(fsaccess.WithUser(q.ctx, q.repository.Username()), l); e != nil {
+			return errctx.Wrap("verify lock owner", e)
 		}
 	}
-	if locks[p] != nil {
-		q.lockHeaders(locks[p])
-	}
-	return locks[p], nil
+	return nil
 }
 
 // version.c:1458-1626. Lock release runs through repositories after publication.
@@ -145,7 +161,7 @@ func (q *request) merge() error {
 	}
 	info, e := q.repository.CommitTxn(q.ctx, q.txn, repos.CommitOptions{LockTokens: tokens, KeepLocks: true})
 	if e != nil {
-		return e
+		return errctx.Wrap("commit MERGE transaction", e)
 	}
 	q.ctx = context.WithoutCancel(q.ctx)
 	switch a.kind {
@@ -180,35 +196,41 @@ func (q *request) mergeResponse(info *ra.CommitInfo, brief bool) {
 	if info.Author != "" {
 		b.WriteString("<D:creator-displayname>" + escape(info.Author) + "</D:creator-displayname>")
 	}
-	const end = `</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`
-	b.WriteString(end)
+	b.WriteString(mergeResponseEnd)
 	if !brief {
-		root, _, e := q.repository.Root(q.ctx, info.Revision)
-		if e == nil {
-			changes, _ := root.PathsChanged(q.ctx)
-			sent := map[string]bool{}
-			send := func(p string, dir bool) {
-				if sent[p] || !q.allowed(p, authz.Read) {
-					return
-				}
-				sent[p] = true
-				typ := ""
-				if dir {
-					typ = "<D:collection/>"
-				}
-				b.WriteString("<D:response>" + href(q.root+uri(p)) + "<D:propstat><D:prop><D:resourcetype>" + typ + "</D:resourcetype><D:checked-in>" + href(fmt.Sprintf("%s/!svn/ver/%d%s", q.root, info.Revision, uri(p))) + "</D:checked-in>" + end)
-			}
-			for _, p := range slices.Sorted(maps.Keys(changes)) {
-				c := changes[p]
-				if c.Kind != fs.ChangeDelete {
-					send(p, c.NodeKind == svn.NodeDir)
-				}
-				if c.Kind != fs.ChangeModify {
-					send(path.Dir(p), true)
-				}
-			}
-		}
+		q.mergeChanges(b, info.Revision)
 	}
 	b.WriteString(`</D:updated-set></D:merge-response>`)
 	q.send(http.StatusOK, xmlType, b)
+}
+
+const mergeResponseEnd = `</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`
+
+func (q *request) mergeChanges(b *bytes.Buffer, rev svn.Revnum) {
+	root, _, e := q.repository.Root(q.ctx, rev)
+	if e != nil {
+		return
+	}
+	changes, _ := root.PathsChanged(q.ctx)
+	sent := map[string]bool{}
+	send := func(p string, dir bool) {
+		if sent[p] || !q.allowed(p, authz.Read) {
+			return
+		}
+		sent[p] = true
+		typ := ""
+		if dir {
+			typ = "<D:collection/>"
+		}
+		b.WriteString("<D:response>" + href(q.root+uri(p)) + "<D:propstat><D:prop><D:resourcetype>" + typ + "</D:resourcetype><D:checked-in>" + href(fmt.Sprintf("%s/!svn/ver/%d%s", q.root, rev, uri(p))) + "</D:checked-in>" + mergeResponseEnd)
+	}
+	for _, p := range slices.Sorted(maps.Keys(changes)) {
+		c := changes[p]
+		if c.Kind != fs.ChangeDelete {
+			send(p, c.NodeKind == svn.NodeDir)
+		}
+		if c.Kind != fs.ChangeModify {
+			send(path.Dir(p), true)
+		}
+	}
 }

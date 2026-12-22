@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -51,16 +52,20 @@ func (q *request) put(p string, kind svn.NodeKind) error {
 	if err != nil {
 		return fmt.Errorf("open staged put buffer: %w", err)
 	}
+	return q.installPut(p, kind, reader, sum)
+}
+
+func (q *request) installPut(p string, kind svn.NodeKind, reader io.Reader, sum string) error {
 	if kind == svn.NodeNone {
-		if err = q.tree.MakeFile(q.ctx, p); err != nil {
+		if err := q.tree.MakeFile(q.ctx, p); err != nil {
 			return fmt.Errorf("make file %s: %w", p, err)
 		}
 	}
-	if err = q.tree.ApplyText(q.ctx, p, reader); err != nil {
+	if err := q.tree.ApplyText(q.ctx, p, reader); err != nil {
 		return fmt.Errorf("apply text %s: %w", p, err)
 	}
 	// libsvn_fs_fs/dag.c:1085-1110 verifies the result after finalizing the edit.
-	if err = checkMD5(p, "Checksum mismatch for", q.r.Header.Get("X-SVN-Result-Fulltext-MD5"), sum); err != nil {
+	if err := checkMD5(p, "Checksum mismatch for", q.r.Header.Get("X-SVN-Result-Fulltext-MD5"), sum); err != nil {
 		return err
 	}
 	q.w.Header().Set("X-SVN-Result-Fulltext-MD5", sum)
@@ -70,6 +75,16 @@ func (q *request) put(p string, kind svn.NodeKind) error {
 		q.w.WriteHeader(http.StatusNoContent)
 	}
 	return nil
+}
+
+func (q *request) stagePutBase(f *os.File, p string, kind svn.NodeKind, base string) error {
+	h := md5.New()
+	if kind == svn.NodeFile {
+		if e := q.tree.FileContents(q.ctx, p, io.MultiWriter(f, h)); e != nil {
+			return fmt.Errorf("read base file %s: %w", p, e)
+		}
+	}
+	return checkMD5(p, "Base checksum mismatch on", base, fmt.Sprintf("%x", h.Sum(nil)))
 }
 
 func stagePutPayload(body io.Reader, diff bool, source io.ReadSeeker, out io.Writer) (string, error) {
@@ -98,5 +113,5 @@ func checkMD5(p, which, want, got string) error {
 	if _, e := svn.ParseChecksumHex(svn.ChecksumMD5, want); e != nil {
 		return svn.ErrIncorrectParams
 	}
-	return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("%s '%s':\n   expected:  %s\n     actual:  %s\n", which, p, want, got))
+	return &svn.Error{Code: svn.ErrChecksumMismatch, Message: fmt.Sprintf("%s '%s':\n   expected:  %s\n     actual:  %s\n", which, p, want, got)}
 }

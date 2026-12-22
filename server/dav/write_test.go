@@ -70,3 +70,34 @@ func TestDAVWrites(t *testing.T) {
 		return remote
 	}})
 }
+
+func TestDAVLockRefresh(t *testing.T) {
+	h := Handler{ParentPath: fixture(t), User: func(*http.Request) string { return "fixture" }}
+	const target = "/basic/trunk/README.txt"
+	const body = `<lockinfo xmlns="DAV:"><lockscope><exclusive/></lockscope><locktype><write/></locktype><owner><href>a&amp;b</href></owner></lockinfo>`
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("LOCK", target, strings.NewReader(body)))
+	token := w.Header().Get("Lock-Token")
+	if w.Code != http.StatusOK || token == "" {
+		t.Fatalf("LOCK: %d %s", w.Code, w.Body)
+	}
+	for condition, want := range map[string]int{"": 400, "(<wrong>)": 412, "(" + token + ")": 200} {
+		r := httptest.NewRequest("LOCK", target, nil)
+		r.Header.Set("If", condition)
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("refresh %q: %d %s, want %d", condition, w.Code, w.Body, want)
+		}
+		if want == 200 && (w.Header().Get("Lock-Token") != "" || !strings.Contains(w.Body.String(), "<D:depth>0</D:depth>") || !strings.Contains(w.Body.String(), "<ns0:href>a&amp;b</ns0:href>")) {
+			t.Errorf("refresh changed lock metadata: %v %s", w.Header(), w.Body)
+		}
+	}
+	r := httptest.NewRequest("UNLOCK", target, nil)
+	r.Header.Set("Lock-Token", token)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("UNLOCK with original token: %d %s", w.Code, w.Body)
+	}
+}
