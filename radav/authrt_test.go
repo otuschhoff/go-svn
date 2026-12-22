@@ -314,9 +314,12 @@ func TestAuthRoundTripperReportsCredentialExhaustion(t *testing.T) {
 	}))
 	defer server.Close()
 	client := &http.Client{Transport: newAuthRoundTripper(http.DefaultTransport, &auth.Baton{})}
-	res, err := client.Get(server.URL)
-	if res != nil && res.Body != nil {
-		_ = res.Body.Close()
+	response, err := client.Get(server.URL)
+	if response != nil && response.Body != nil {
+		_ = response.Body.Close()
+	}
+	if err == nil {
+		t.Fatalf("expected credential exhaustion, got %s", response.Status)
 	}
 	if !errors.Is(err, svn.ErrRANotAuthorized) {
 		t.Fatalf("error=%v", err)
