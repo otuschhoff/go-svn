@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -73,7 +74,7 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 	u := url.URL{Scheme: "file", Path: name}
 	db, err := sql.Open(driver, u.String())
 	if err != nil {
-		return err
+		return errctx.Wrap("open representation cache", err)
 	}
 	db.SetMaxOpenConns(1)
 	// libsvn_subr/sqlite.c: svn_sqlite__open.
@@ -94,12 +95,12 @@ func (fs *FS) openRepCache(ctx context.Context) error {
  size INTEGER NOT NULL, expanded_size INTEGER NOT NULL)`+suffix)
 	}
 	if err != nil {
-		db.Close()
-		return err
+		_ = db.Close()
+		return errctx.Wrap("initialize representation cache", err)
 	}
 	fs.cache = db
 	// Older FS callers have no Close method in their interface.
-	fs.cacheCleanup = runtime.AddCleanup(fs, func(db *sql.DB) { db.Close() }, db)
+	fs.cacheCleanup = runtime.AddCleanup(fs, func(db *sql.DB) { _ = db.Close() }, db)
 	return nil
 }
 
@@ -117,7 +118,7 @@ func (fs *FS) closeRepCache() error {
 	fs.cacheCleanup.Stop()
 	db := fs.cache
 	fs.cache = nil
-	return db.Close()
+	return errctx.Wrap("close representation cache", db.Close())
 }
 
 // Like svn_fs_fs__commit, populate the cache only after publishing current
@@ -134,7 +135,7 @@ func (t *Transaction) cacheReps(ctx context.Context, reps []*Representation) (er
 	}
 	tx, err := fs.cache.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return errctx.Wrap("begin representation cache update", err)
 	}
 	// transaction.c:4008: never reuse a connection after a failed rollback.
 	defer func() {
@@ -144,12 +145,12 @@ func (t *Transaction) cacheReps(ctx context.Context, reps []*Representation) (er
 	}()
 	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO rep_cache (hash,revision,offset,size,expanded_size) VALUES (?,?,?,?,?)`)
 	if err != nil {
-		return err
+		return errctx.Wrap("prepare representation cache insert", err)
 	}
-	defer stmt.Close()
+	defer func() { _ = stmt.Close() }()
 	for _, r := range reps {
 		if _, err = stmt.ExecContext(ctx, r.SHA1, r.Revision, r.Item, r.Length, r.ExpandedSize); err != nil {
-			return err
+			return errctx.Wrap("insert cached representation", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -171,35 +172,14 @@ func (t *Transaction) sharedRep(ctx context.Context, fresh repCandidate, props m
 	hash := fresh.rep.SHA1
 	old, ok := props[hash]
 	if !ok {
-		r := &Representation{SHA1: hash}
-		fs := t.filesystem
-		fs.cacheMu.Lock()
-		err := fs.openRepCache(ctx)
-		if err == nil {
-			err = fs.cache.QueryRowContext(ctx, `SELECT revision,offset,size,expanded_size FROM rep_cache WHERE hash=?`, hash).Scan(&r.Revision, &r.Item, &r.Length, &r.ExpandedSize)
-		}
-		// Property lookups always run inside Commit, even on a resumed txn.
-		if !t.batchReps && props == nil {
-			fs.closeRepCache()
-		}
-		fs.cacheMu.Unlock()
-		if err == nil {
-			head, err := t.filesystem.YoungestRevision(ctx)
-			if err != nil {
-				return repCandidate{}, err
-			}
-			if !r.Revision.IsValid() || r.Revision > head {
-				return repCandidate{}, fmt.Errorf("%w: checksum %s in rep-cache is beyond HEAD", svn.ErrFSCorrupt, hash)
-			}
-			// Legacy PLAIN reps used zero to denote an uncompressed payload.
-			if r.ExpandedSize == 0 && hash != "da39a3ee5e6b4b0d3255bfef95601890afd80709" {
-				r.ExpandedSize = r.Length
-			}
-			old = repCandidate{rep: r}
+		var err error
+		old, err = t.lookupRepCache(ctx, hash, props != nil)
+		if err != nil {
+			return repCandidate{}, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return repCandidate{}, err
+		return repCandidate{}, errctx.Wrap("look up shared representation", err)
 	}
 	if old.rep == nil {
 		old = t.textReps[hash]
@@ -220,10 +200,50 @@ func (t *Transaction) sharedRep(ctx context.Context, fresh repCandidate, props m
 		return repCandidate{}, err
 	}
 	defer closeNew()
+	if err = compareRepContents(ctx, previous, current, fresh.rep.ExpandedSize, hash); err != nil {
+		return repCandidate{}, err
+	}
+	r := *old.rep
+	r.MD5, r.Uniquifier = fresh.rep.MD5, fresh.rep.Uniquifier
+	old.rep = &r
+	return old, nil
+}
+
+func (t *Transaction) lookupRepCache(ctx context.Context, hash string, properties bool) (repCandidate, error) {
+	r := &Representation{SHA1: hash}
+	fs := t.filesystem
+	fs.cacheMu.Lock()
+	err := fs.openRepCache(ctx)
+	if err == nil {
+		err = fs.cache.QueryRowContext(ctx, `SELECT revision,offset,size,expanded_size FROM rep_cache WHERE hash=?`, hash).Scan(&r.Revision, &r.Item, &r.Length, &r.ExpandedSize)
+	}
+	// Property lookups always run inside Commit, even on a resumed txn.
+	if !t.batchReps && !properties {
+		_ = fs.closeRepCache()
+	}
+	fs.cacheMu.Unlock()
+	if err != nil {
+		return repCandidate{}, nil //nolint:nilerr // FSFS treats SQLite lookup failures as misses and still checks transaction-local reps.
+	}
+	head, err := fs.YoungestRevision(ctx)
+	if err != nil {
+		return repCandidate{}, err
+	}
+	if !r.Revision.IsValid() || r.Revision > head {
+		return repCandidate{}, fmt.Errorf("%w: checksum %s in rep-cache is beyond HEAD", svn.ErrFSCorrupt, hash)
+	}
+	// Legacy PLAIN reps used zero to denote an uncompressed payload.
+	if r.ExpandedSize == 0 && hash != "da39a3ee5e6b4b0d3255bfef95601890afd80709" {
+		r.ExpandedSize = r.Length
+	}
+	return repCandidate{rep: r}, nil
+}
+
+func compareRepContents(ctx context.Context, previous, current io.Reader, length int64, hash string) error {
 	// Compare fulltexts, not just digests: a corrupt cache or a SHA1 collision
 	// must never turn into a noderev pointing at different contents.
 	var a, b [32768]byte
-	for left := fresh.rep.ExpandedSize; ; {
+	for left := length; ; {
 		size := min(int64(len(a)), left)
 		if size == 0 {
 			size = 1
@@ -231,20 +251,16 @@ func (t *Transaction) sharedRep(ctx context.Context, fresh repCandidate, props m
 		_, e := io.ReadFull(previous, a[:size])
 		_, f := io.ReadFull(current, b[:size])
 		if err := ctx.Err(); err != nil {
-			return repCandidate{}, err
+			return errctx.Wrap("compare representation contents", err)
 		}
 		if left == 0 && e == io.EOF && f == io.EOF {
-			break
+			return nil
 		}
 		if left == 0 || e != nil || f != nil || !bytes.Equal(a[:size], b[:size]) {
-			return repCandidate{}, fmt.Errorf("%w: SHA1 %s matches but contents differ", svn.ErrFSAmbiguousChecksumRep, hash)
+			return fmt.Errorf("%w: SHA1 %s matches but contents differ", svn.ErrFSAmbiguousChecksumRep, hash)
 		}
 		left -= size
 	}
-	r := *old.rep
-	r.MD5, r.Uniquifier = fresh.rep.MD5, fresh.rep.Uniquifier
-	old.rep = &r
-	return old, nil
 }
 
 func (t *Transaction) repReader(ctx context.Context, c repCandidate) (io.Reader, func(), error) {
@@ -258,7 +274,7 @@ func (t *Transaction) repReader(ctx context.Context, c repCandidate) (io.Reader,
 	} else {
 		f, errOpen := os.Open(t.protorevPath())
 		if errOpen != nil {
-			return nil, nil, errOpen
+			return nil, nil, errctx.Wrap("open protorevision for comparison", errOpen)
 		}
 		h, err = headerAt(f, c.offset, c.end, c.rep)
 	}

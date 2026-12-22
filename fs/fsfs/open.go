@@ -14,10 +14,12 @@ import (
 	"sync/atomic"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// FS is a handle to an FSFS repository and its read and representation caches.
 type FS struct {
 	path           string
 	format         Format
@@ -67,6 +69,7 @@ func init() {
 	})
 }
 
+// Open opens an FSFS repository with a private read cache and the default SQLite driver.
 func Open(ctx context.Context, path string) (*FS, error) {
 	return OpenWithOptions(ctx, path, OpenOptions{})
 }
@@ -189,11 +192,11 @@ func readRepoMetaFromDisk(absolute string, stamps repoMetaStamps) (cachedRepoMet
 // driver settings.
 func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, errctx.Wrap("open FSFS repository", err)
 	}
 	absolute, err := filepath.Abs(path)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("resolve repository path", err)
 	}
 	meta, err := loadRepoMeta(ctx, absolute, opts.Cache)
 	if err != nil {
@@ -229,14 +232,14 @@ func readFSFSFormat(absolute string) (Format, error) {
 	if repositoryFormat != 5 && repositoryFormat != 3 {
 		return Format{}, formatError("unsupported repository format %d", repositoryFormat)
 	}
-	fsType, err := os.ReadFile(filepath.Join(absolute, "db", "fs-type"))
+	fsType, err := os.ReadFile(filepath.Join(absolute, "db", "fs-type")) //nolint:gosec // Fixed metadata path under the caller-selected repository.
 	if err != nil {
 		return Format{}, fmt.Errorf("%w: read fs-type: %w", svn.ErrFSNotFound, err)
 	}
 	if strings.TrimSpace(string(fsType)) != "fsfs" {
 		return Format{}, formatError("filesystem type is not fsfs")
 	}
-	data, err := os.ReadFile(filepath.Join(absolute, "db", "format"))
+	data, err := os.ReadFile(filepath.Join(absolute, "db", "format")) //nolint:gosec // Fixed metadata path under the caller-selected repository.
 	if errors.Is(err, os.ErrNotExist) {
 		data, err = []byte("1\n"), nil
 	}
@@ -261,7 +264,7 @@ func readMinUnpackedRev(absolute string, format Format) (int64, error) {
 }
 
 func readUUIDLines(absolute string) ([]byte, []string, error) {
-	uuidData, err := os.ReadFile(filepath.Join(absolute, "db", "uuid"))
+	uuidData, err := os.ReadFile(filepath.Join(absolute, "db", "uuid")) //nolint:gosec // Fixed metadata path under the caller-selected repository.
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: read UUID: %w", svn.ErrFSCorrupt, err)
 	}
@@ -272,17 +275,27 @@ func readUUIDLines(absolute string) ([]byte, []string, error) {
 	return uuidData, uuidLines, nil
 }
 
-func (filesystem *FS) Path() string   { return filesystem.path }
+// Path returns the absolute path of the repository directory.
+func (filesystem *FS) Path() string { return filesystem.path }
+
+// Format returns the on-disk format read when the repository was opened.
 func (filesystem *FS) Format() Format { return filesystem.format }
+
+// Config returns the effective FSFS settings, including format-specific defaults.
 func (filesystem *FS) Config() Config { return filesystem.config }
+
+// MinUnpackedRevision returns the last observed boundary between packed and loose revisions.
 func (filesystem *FS) MinUnpackedRevision() svn.Revnum {
 	return svn.Revnum(filesystem.minUnpackedRev.Load())
 }
+
+// InstanceID returns the identifier of this repository instance, or an empty string if absent.
 func (filesystem *FS) InstanceID() string { return filesystem.instanceID }
 
+// UUID returns the repository UUID known to this handle.
 func (filesystem *FS) UUID(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", errctx.Wrap("read repository UUID", err)
 	}
 	return filesystem.currentUUID(), nil
 }
@@ -293,9 +306,10 @@ func (filesystem *FS) currentUUID() string {
 	return filesystem.uuid
 }
 
+// SetUUID replaces the repository UUID without changing its instance ID.
 func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return errctx.Wrap("set repository UUID", err)
 	}
 	if strings.TrimSpace(uuid) == "" || strings.ContainsAny(uuid, "\r\n") {
 		return fmt.Errorf("%w: invalid repository UUID", svn.ErrIncorrectParams)
@@ -318,6 +332,7 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 	})
 }
 
+// YoungestRevision reads the most recently published revision number.
 func (filesystem *FS) YoungestRevision(ctx context.Context) (svn.Revnum, error) {
 	rev, _, _, err := filesystem.readCurrent(ctx)
 	return rev, err
@@ -327,7 +342,7 @@ func (filesystem *FS) YoungestRevision(ctx context.Context) (svn.Revnum, error) 
 // Only formats 1 and 2 need those counters to allocate the next revision.
 func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint64, error) {
 	if err := ctx.Err(); err != nil {
-		return svn.InvalidRevnum, 0, 0, err
+		return svn.InvalidRevnum, 0, 0, errctx.Wrap("read current revision", err)
 	}
 	path := filepath.Join(filesystem.path, "db", "current")
 	if filesystem.format.Number >= 3 {
@@ -337,9 +352,9 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 		}
 		return svn.Revnum(number), 0, 0, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // Legacy db/current under the opened repository.
 	if err != nil {
-		return svn.InvalidRevnum, 0, 0, err
+		return svn.InvalidRevnum, 0, 0, errctx.Wrap("read legacy current file", err)
 	}
 	line, ok := strings.CutSuffix(string(data), "\n")
 	fields := strings.Split(line, " ")
@@ -358,11 +373,12 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 func readNumber(path string) (int64, error) {
 	data, err := svnio.ReadFile(path)
 	if err != nil {
-		return 0, err
+		return 0, errctx.Wrap("read FSFS number", err)
 	}
 	fields := strings.Fields(string(data))
 	if len(fields) == 0 {
 		return 0, fmt.Errorf("empty file")
 	}
-	return strconv.ParseInt(fields[0], 10, 64)
+	number, err := strconv.ParseInt(fields[0], 10, 64)
+	return number, errctx.Wrap("parse FSFS number", err)
 }
