@@ -20,9 +20,9 @@ func TestFormat32StatusWithoutPristineFile(t *testing.T) {
 	if err := os.WriteFile(file, []byte("base\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sha1Checksum, md5Checksum, size, err := checksumsForFile(file)
-	if err != nil {
-		t.Fatal(err)
+	sha1Checksum, md5Checksum, size, checksumErr := checksumsForFile(file)
+	if checksumErr != nil {
+		t.Fatal(checksumErr)
 	}
 	if err := database.installPristine(context.Background(), file, sha1Checksum, md5Checksum, size); err != nil {
 		t.Fatal(err)
@@ -38,12 +38,12 @@ func TestFormat32StatusWithoutPristineFile(t *testing.T) {
 	if _, err := database.sql.Exec(upgrade32 + "UPDATE SETTINGS SET store_pristine=0; UPDATE PRISTINE SET hydrated=0;"); err != nil {
 		t.Fatal(err)
 	}
-	database.Close()
-	database, err = Open(context.Background(), root, Options{AllowFormat32: true})
+	closeTestResource(t, database)
+	database, err := Open(context.Background(), root, Options{AllowFormat32: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer closeTestResource(t, database)
 	if err := os.WriteFile(file, []byte("changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestDamagedDatabase(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			db.Close()
+			closeTestResource(t, db)
 			switch name {
 			case "missing":
 				err = os.Remove(db.path)
@@ -89,7 +89,7 @@ func TestCleanupLocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer closeTestResource(t, db)
 	if _, err := db.AcquireLock(ctx, root, -1); err != nil {
 		t.Fatal(err)
 	}
@@ -118,9 +118,9 @@ func TestOpenDatabaseFormat(t *testing.T) {
 		want   error
 	}{{30, svn.ErrWCUpgradeRequired}, {31, nil}, {32, nil}, {33, svn.ErrWCUnsupportedFormat}} {
 		databasePath := filepath.Join(t.TempDir(), "wc.db")
-		handle, err := sql.Open("sqlite", databasePath)
-		if err != nil {
-			t.Fatal(err)
+		handle, openErr := sql.Open("sqlite", databasePath)
+		if openErr != nil {
+			t.Fatal(openErr)
 		}
 		if _, err := handle.Exec("PRAGMA user_version = " + strconv.Itoa(test.format)); err != nil {
 			t.Fatal(err)
@@ -136,16 +136,16 @@ func TestOpenDatabaseFormat(t *testing.T) {
 			if database.Format() != test.format {
 				t.Fatalf("format = %d, want %d", database.Format(), test.format)
 			}
-			database.Close()
+			closeTestResource(t, database)
 		}
 	}
 }
 
 func TestOpenDatabaseFormat32Writable(t *testing.T) {
 	databasePath := filepath.Join(t.TempDir(), "wc.db")
-	handle, err := sql.Open("sqlite", databasePath)
-	if err != nil {
-		t.Fatal(err)
+	handle, openErr := sql.Open("sqlite", databasePath)
+	if openErr != nil {
+		t.Fatal(openErr)
 	}
 	if _, err := handle.Exec("PRAGMA user_version = 32"); err != nil {
 		t.Fatal(err)
@@ -157,12 +157,12 @@ func TestOpenDatabaseFormat32Writable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	database.Close()
+	closeTestResource(t, database)
 	database, err = OpenDatabase(context.Background(), databasePath, Options{AllowFormat32: true, Writable: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	database.Close()
+	closeTestResource(t, database)
 }
 
 func TestOpenReferenceWorkingCopy(t *testing.T) {
@@ -186,7 +186,7 @@ func TestOpenReferenceWorkingCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer closeTestResource(t, database)
 	if database.Format() != CurrentFormat {
 		t.Fatalf("format = %d, want %d", database.Format(), CurrentFormat)
 	}

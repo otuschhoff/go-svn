@@ -39,7 +39,7 @@ func TestProtocolWorkingCopyMatrices(t *testing.T) {
 			server := servers.StartSvnserve(t, repository, servers.SvnserveOptions{AnonymousAccess: servers.AccessWrite})
 			defer server.Close()
 			session := openProtocolSession(t, server.URL+"trunk/", protocolCallbacks(server.Username, server.Password))
-			defer session.Close()
+			defer closeTestResource(t, session)
 			runCommitDepthMatrix(t, session, 1)
 		})
 		t.Run("switch", func(t *testing.T) {
@@ -73,7 +73,7 @@ func TestProtocolWorkingCopyMatrices(t *testing.T) {
 		})
 		t.Run("commit", func(t *testing.T) {
 			session := openProtocolSession(t, serverURL+"commit/trunk", callbacks)
-			defer session.Close()
+			defer closeTestResource(t, session)
 			runCommitDepthMatrix(t, session, 1)
 		})
 		t.Run("switch", func(t *testing.T) {

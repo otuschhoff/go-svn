@@ -22,7 +22,7 @@ func BenchmarkCheckout10kFiles(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer session.Close()
+	defer closeTestResource(b, session)
 	root := b.TempDir()
 	b.ReportAllocs()
 	b.ResetTimer()

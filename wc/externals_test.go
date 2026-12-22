@@ -59,7 +59,7 @@ func TestParseExternalsRejectsInvalidDefinitions(t *testing.T) {
 
 func TestRecordUpdateExternalsKeepsRegistrationsOnParseError(t *testing.T) {
 	db := createTestWorkingCopy(t)
-	defer func() { _ = db.Close() }()
+	defer closeTestResource(t, db)
 	ctx := t.Context()
 	if err := db.recordUpdateExternals(ctx, "", "trunk", []byte("^/lib vendor")); err != nil {
 		t.Fatal(err)

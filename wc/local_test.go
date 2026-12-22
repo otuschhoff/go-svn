@@ -14,7 +14,7 @@ import (
 
 func TestMoveMixedRevisions(t *testing.T) {
 	db := createTestWorkingCopy(t)
-	defer db.Close()
+	defer closeTestResource(t, db)
 	src, dst := filepath.Join(db.RootPath(), "src"), filepath.Join(db.RootPath(), "dst")
 	if err := os.MkdirAll(filepath.Join(src, "child"), 0o755); err != nil {
 		t.Fatal(err)
@@ -86,11 +86,11 @@ func TestLocalOperationsReferenceCompatible(t *testing.T) {
 	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/trunk", working).CombinedOutput(); err != nil {
 		t.Fatalf("svn checkout: %v\n%s", err, output)
 	}
-	database, err := Open(context.Background(), working, Options{Writable: true})
-	if err != nil {
-		t.Fatal(err)
+	database, openErr := Open(context.Background(), working, Options{Writable: true})
+	if openErr != nil {
+		t.Fatal(openErr)
 	}
-	defer database.Close()
+	defer closeTestResource(t, database)
 	deleteTree := filepath.Join(working, "delete-tree")
 	deleteChild := filepath.Join(deleteTree, "child")
 	if err := os.WriteFile(deleteChild, []byte("locally modified\n"), 0o644); err != nil {

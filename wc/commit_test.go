@@ -71,17 +71,14 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 			}),
 		}),
 	})
-	session, err := repository.Open("memory://wc-commit/trunk")
-	if err != nil {
-		t.Fatal(err)
+	session, openErr := repository.Open("memory://wc-commit/trunk")
+	if openErr != nil {
+		t.Fatal(openErr)
 	}
-	defer session.Close()
+	defer closeTestResource(t, session)
 	working := filepath.Join(t.TempDir(), "working")
-	database, err := Checkout(ctx, session, working, 1, UpdateOptions{Depth: svn.DepthInfinity})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := checkoutTestWorkingCopy(ctx, t, session, working, 1, UpdateOptions{Depth: svn.DepthInfinity})
+	defer closeTestResource(t, database)
 	if err := os.WriteFile(filepath.Join(working, "modified"), []byte("new\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -99,11 +96,8 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := filepath.Join(t.TempDir(), "second")
-	other, err := Checkout(ctx, session, second, 1, UpdateOptions{Depth: svn.DepthInfinity})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
+	other := checkoutTestWorkingCopy(ctx, t, session, second, 1, UpdateOptions{Depth: svn.DepthInfinity})
+	defer closeTestResource(t, other)
 	child := filepath.Join(second, "directory", "child")
 	if writeErr := os.WriteFile(child, []byte("other\n"), 0o644); writeErr != nil {
 		t.Fatal(writeErr)
@@ -233,7 +227,7 @@ func TestCommitDepthMatrixInMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer closeTestResource(t, session)
 	runCommitDepthMatrix(t, session, 1)
 }
 
@@ -264,11 +258,8 @@ func TestCommitDepthMatrixLocal(t *testing.T) {
 	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
 		t.Fatalf("svn import: %v\n%s", err, output)
 	}
-	session, _, err := ra.Open(context.Background(), repositoryURL+"/trunk", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
+	session := openTestSession(context.Background(), t, repositoryURL+"/trunk")
+	defer closeTestResource(t, session)
 	runCommitDepthMatrix(t, session, 1)
 }
 
@@ -276,11 +267,8 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 	t.Helper()
 	ctx := context.Background()
 	working := filepath.Join(t.TempDir(), "working")
-	database, err := Checkout(ctx, session, working, revision, UpdateOptions{Depth: svn.DepthInfinity})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := checkoutTestWorkingCopy(ctx, t, session, working, revision, UpdateOptions{Depth: svn.DepthInfinity})
+	defer closeTestResource(t, database)
 	rootFile := filepath.Join(working, "root-file")
 	child := filepath.Join(working, "dir", "child")
 	if err := os.WriteFile(rootFile, []byte("root changed\n"), 0o644); err != nil {
@@ -871,17 +859,11 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
 		t.Fatalf("svn import: %v\n%s", err, output)
 	}
-	session, _, err := ra.Open(context.Background(), repositoryURL+"/trunk", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
+	session := openTestSession(context.Background(), t, repositoryURL+"/trunk")
+	defer closeTestResource(t, session)
 	working := filepath.Join(root, "working")
-	database, err := Checkout(context.Background(), session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := checkoutTestWorkingCopy(context.Background(), t, session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity})
+	defer closeTestResource(t, database)
 	eol := filepath.Join(working, "eol")
 	if err := database.SetProperty(context.Background(), eol, "svn:eol-style", []byte("LF"), false); err != nil {
 		t.Fatal(err)
@@ -983,7 +965,7 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	pristineContents, readErr := io.ReadAll(pristine)
-	pristine.Close()
+	closeTestResource(t, pristine)
 	if readErr != nil || string(pristineContents) != "$Rev$\r\nchanged\r\n" {
 		t.Fatalf("translated pristine = %q, error = %v", pristineContents, readErr)
 	}
@@ -1168,17 +1150,11 @@ func TestCommitChangelistFiltering(t *testing.T) {
 	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
 		t.Fatalf("svn import: %v\n%s", err, output)
 	}
-	session, _, err := ra.Open(ctx, repositoryURL+"/trunk", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
+	session := openTestSession(ctx, t, repositoryURL+"/trunk")
+	defer closeTestResource(t, session)
 	working := filepath.Join(root, "working")
-	database, err := Checkout(ctx, session, working, 1, UpdateOptions{Depth: svn.DepthInfinity})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := checkoutTestWorkingCopy(ctx, t, session, working, 1, UpdateOptions{Depth: svn.DepthInfinity})
+	defer closeTestResource(t, database)
 	selected := filepath.Join(working, "selected")
 	excluded := filepath.Join(working, "excluded")
 	if err := os.WriteFile(selected, []byte("selected one\n"), 0o644); err != nil {
