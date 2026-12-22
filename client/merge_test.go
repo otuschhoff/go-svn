@@ -100,9 +100,9 @@ func TestMergeRangeAppliesChangesAndRecordsMergeinfo(t *testing.T) {
 		if removeErr := os.Remove(name); removeErr != nil {
 			t.Fatal(removeErr)
 		}
-		err := instance.Merge(ctx, rootURL+"/source", working, client.MergeOptions{Ranges: ranges, Depth: svn.DepthInfinity, DryRun: true})
-		if !errors.Is(err, svn.ErrClientNotReadyToMerge) || !strings.Contains(err.Error(), name) {
-			t.Errorf("missing subtree: %v", err)
+		dryRunErr := instance.Merge(ctx, rootURL+"/source", working, client.MergeOptions{Ranges: ranges, Depth: svn.DepthInfinity, DryRun: true})
+		if !errors.Is(dryRunErr, svn.ErrClientNotReadyToMerge) || !strings.Contains(dryRunErr.Error(), name) {
+			t.Errorf("missing subtree: %v", dryRunErr)
 		}
 		if err := os.WriteFile(name, []byte("two\n"), 0o644); err != nil {
 			t.Fatal(err)

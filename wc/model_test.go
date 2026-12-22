@@ -193,13 +193,13 @@ func TestReferenceWorkingModel(t *testing.T) {
 	foundDiff := false
 	if diffErr := database.Diff(context.Background(), filepath.Join(workingPath, "b.txt"), svn.DepthEmpty, func(_ context.Context, difference *Difference) error {
 		foundDiff = true
-		base, err := io.ReadAll(difference.Base)
-		if err != nil {
-			return err
+		base, readErr := io.ReadAll(difference.Base)
+		if readErr != nil {
+			return readErr
 		}
-		working, err := io.ReadAll(difference.Working)
-		if err != nil {
-			return err
+		working, readErr := io.ReadAll(difference.Working)
+		if readErr != nil {
+			return readErr
 		}
 		if string(base) != "beta\n" || string(working) != "beta changed\n" || string(difference.WorkingProperties["custom"]) != "value" {
 			t.Fatalf("diff base=%q working=%q properties=%v", base, working, difference.WorkingProperties)
@@ -212,13 +212,13 @@ func TestReferenceWorkingModel(t *testing.T) {
 		t.Fatal("modified file was omitted from diff")
 	}
 	if diffErr := database.Diff(context.Background(), filepath.Join(workingPath, "replace.txt"), svn.DepthEmpty, func(_ context.Context, difference *Difference) error {
-		base, err := io.ReadAll(difference.Base)
-		if err != nil {
-			return err
+		base, readErr := io.ReadAll(difference.Base)
+		if readErr != nil {
+			return readErr
 		}
-		working, err := io.ReadAll(difference.Working)
-		if err != nil {
-			return err
+		working, readErr := io.ReadAll(difference.Working)
+		if readErr != nil {
+			return readErr
 		}
 		if string(base) != "alpha\n" || string(working) != "replacement\n" {
 			t.Fatalf("replacement diff base=%q working=%q", base, working)
@@ -391,14 +391,14 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 	for _, depth := range []svn.Depth{svn.DepthEmpty, svn.DepthImmediates, svn.DepthInfinity} {
 		depthPath := filepath.Join(temporary, "depth-"+depth.String())
 		runCommand(t, svnTool, "checkout", "--quiet", "--depth", depth.String(), rootURL+"/trunk", depthPath)
-		depthDatabase, err := Open(context.Background(), depthPath, Options{})
-		if err != nil {
-			t.Fatal(err)
+		depthDatabase, depthErr := Open(context.Background(), depthPath, Options{})
+		if depthErr != nil {
+			t.Fatal(depthErr)
 		}
-		depthInfo, err := depthDatabase.Info(context.Background(), depthPath)
+		depthInfo, depthErr := depthDatabase.Info(context.Background(), depthPath)
 		closeErr := depthDatabase.Close()
-		if err != nil || closeErr != nil || depthInfo.Depth != depth {
-			t.Fatalf("depth %s root = %#v, info error = %v, close error = %v", depth, depthInfo, err, closeErr)
+		if depthErr != nil || closeErr != nil || depthInfo.Depth != depth {
+			t.Fatalf("depth %s root = %#v, info error = %v, close error = %v", depth, depthInfo, depthErr, closeErr)
 		}
 	}
 	runCommand(t, svnTool, "checkout", "--quiet", rootURL+"/trunk", excludedPath)

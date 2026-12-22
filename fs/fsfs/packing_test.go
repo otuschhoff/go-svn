@@ -31,19 +31,19 @@ func TestExternalPack(t *testing.T) {
 		t.Fatal(e)
 	}
 	for i := svn.Revnum(0); i < 3; i++ {
-		txn, e := f.BeginTxn(ctx, i)
-		if e != nil {
-			t.Fatal(e)
+		txn, txnErr := f.BeginTxn(ctx, i)
+		if txnErr != nil {
+			t.Fatal(txnErr)
 		}
-		r, e := txn.Root(ctx)
-		if e != nil {
-			t.Fatal(e)
+		r, txnErr := txn.Root(ctx)
+		if txnErr != nil {
+			t.Fatal(txnErr)
 		}
-		if e = r.MakeFile(ctx, "/x"+string(rune('a'+i))); e != nil {
-			t.Fatal(e)
+		if txnErr = r.MakeFile(ctx, "/x"+string(rune('a'+i))); txnErr != nil {
+			t.Fatal(txnErr)
 		}
-		if _, e = txn.Commit(ctx, nil, false); e != nil {
-			t.Fatal(e)
+		if _, txnErr = txn.Commit(ctx, nil, false); txnErr != nil {
+			t.Fatal(txnErr)
 		}
 	}
 	before, err := f.openRevision(1)

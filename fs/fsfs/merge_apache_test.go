@@ -125,12 +125,12 @@ func TestMergeApacheRevision(t *testing.T) {
 						if rootErr != nil {
 							t.Fatal(rootErr)
 						}
-						if err := r.MakeDir(ctx, "/seed"); err != nil {
-							t.Fatal(err)
+						if mkdirErr := r.MakeDir(ctx, "/seed"); mkdirErr != nil {
+							t.Fatal(mkdirErr)
 						}
 					}
-					if _, err := seed.Commit(ctx, nil, false); err != nil {
-						t.Fatal(err)
+					if _, commitErr := seed.Commit(ctx, nil, false); commitErr != nil {
+						t.Fatal(commitErr)
 					}
 				}
 			}

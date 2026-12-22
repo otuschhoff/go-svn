@@ -1280,14 +1280,14 @@ func TestClientParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		url := repo.URL()
-		runCLI(t, "mkdir", url+"/dir", "-mseed")
-		runCLI(t, "co", url, "primary")
-		runCLI(t, "co", url+"/dir", "nested")
+		nestedURL := repo.URL()
+		runCLI(t, "mkdir", nestedURL+"/dir", "-mseed")
+		runCLI(t, "co", nestedURL, "primary")
+		runCLI(t, "co", nestedURL+"/dir", "nested")
 		write("nested/new", "content")
 		runCLI(t, "add", "nested/new")
 		runCLI(t, "ci", "-mchild", "primary", "nested")
-		if got := runCLI(t, "cat", url+"/dir/new"); got != "content" {
+		if got := runCLI(t, "cat", nestedURL+"/dir/new"); got != "content" {
 			t.Error(got)
 		}
 	})

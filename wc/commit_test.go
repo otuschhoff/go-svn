@@ -949,9 +949,9 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 			t.Skipf("symlinks unavailable: %v", symlinkErr)
 		}
 		var specialContents bytes.Buffer
-		_, specialProperties, err := session.GetFile(context.Background(), "special", 2, &specialContents, true)
-		if err != nil || specialContents.String() != "link modified" || string(specialProperties["svn:special"]) != "*" {
-			t.Fatalf("repository special = %q, properties = %#v, error = %v", specialContents.String(), specialProperties, err)
+		_, specialProperties, specialErr := session.GetFile(context.Background(), "special", 2, &specialContents, true)
+		if specialErr != nil || specialContents.String() != "link modified" || string(specialProperties["svn:special"]) != "*" {
+			t.Fatalf("repository special = %q, properties = %#v, error = %v", specialContents.String(), specialProperties, specialErr)
 		}
 	})
 	translatedInfo, err := database.Info(context.Background(), translated)

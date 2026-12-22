@@ -62,8 +62,8 @@ func TestConcurrentDeleteReplaceCopy(t *testing.T) {
 		}
 		done <- e
 	}()
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	if mergeErr := <-done; mergeErr != nil {
+		t.Fatal(mergeErr)
 	}
 	if _, lookPathErr := exec.LookPath("svnmucc"); lookPathErr == nil {
 		target := url.URL{Scheme: "file", Path: f.path + "/external"}
