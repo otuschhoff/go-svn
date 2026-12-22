@@ -3,12 +3,28 @@ package hashfile
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestWriteFlushError(t *testing.T) {
+	reader, writer := io.Pipe()
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err := Write(writer, nil)
+	if !errors.Is(err, io.ErrClosedPipe) || err.Error() != io.ErrClosedPipe.Error() {
+		t.Fatalf("unexpected write error: %v", err)
+	}
+	if got := fmt.Sprintf("%+v", err); !strings.HasPrefix(got, "flush hash file: ") {
+		t.Fatalf("missing flush context: %s", got)
+	}
+}
 
 func TestReadWrite(t *testing.T) {
 	fixture := "K 7\nsvn:log\nV 11\nline1\nline2\nK 10\nsvn:author\nV 3\noli\nEND\n"
@@ -20,8 +36,8 @@ func TestReadWrite(t *testing.T) {
 		t.Fatalf("svn:log = %q", got)
 	}
 	var encoded bytes.Buffer
-	if err := Write(&encoded, properties); err != nil {
-		t.Fatal(err)
+	if writeErr := Write(&encoded, properties); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	want := "K 10\nsvn:author\nV 3\noli\nK 7\nsvn:log\nV 11\nline1\nline2\nEND\n"
 	if encoded.String() != want {
@@ -82,7 +98,9 @@ func TestReadRejectsMalformedInput(t *testing.T) {
 		{"empty", "", svn.ErrIncompleteData},
 		{"truncated header", "K 3", svn.ErrIncompleteData},
 		{"unknown record", "X 1\na\nEND\n", svn.ErrMalformedFile},
-		{"signed length", "K -1\n", svn.ErrMalformedFile},
+		{"negative length", "K -1\n", svn.ErrMalformedFile},
+		{"positive sign", "K +1\n", svn.ErrMalformedFile},
+		{"empty length", "K \n", svn.ErrMalformedFile},
 		{"nondecimal length", "K x\n", svn.ErrMalformedFile},
 		{"missing payload", "K 3\nab", svn.ErrIncompleteData},
 		{"missing payload newline", "K 3\nabcX", svn.ErrMalformedFile},
@@ -104,7 +122,7 @@ func TestReadRejectsMalformedInput(t *testing.T) {
 func FuzzRead(f *testing.F) {
 	f.Add([]byte("END\n"))
 	f.Add([]byte("K 1\na\nV 1\nb\nEND\n"))
-	f.Fuzz(func(t *testing.T, input []byte) {
+	f.Fuzz(func(_ *testing.T, input []byte) {
 		_, _ = Read(bytes.NewReader(input))
 	})
 }
