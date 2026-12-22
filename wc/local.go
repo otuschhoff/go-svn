@@ -2,6 +2,8 @@ package wc
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -251,10 +253,209 @@ func (database *Database) MkdirWithNotify(ctx context.Context, targetPath string
 	return database.Add(ctx, targetPath, AddOptions{Depth: svn.DepthEmpty, Parents: parents, Notify: fn})
 }
 
+func (database *Database) copyExclusions(ctx context.Context, sourceRelpath string, kind svn.NodeKind, victims []string, markers map[string]bool) error {
+	if kind == svn.NodeDir {
+		if err := database.excludeCopyExternals(ctx, sourceRelpath, markers); err != nil {
+			return err
+		}
+	}
+	for _, p := range victims {
+		info, err := database.InfoIncludingConflicts(ctx, p)
+		if err != nil {
+			return err
+		}
+		if c := info.Conflict; c != nil {
+			for _, marker := range []string{c.OldPath, c.NewPath, c.WorkingPath, c.PropertyPath} {
+				markers[marker] = true
+			}
+		}
+	}
+	return nil
+}
+
+func (database *Database) excludeCopyExternals(ctx context.Context, sourceRelpath string, markers map[string]bool) error {
+	externals, err := database.Externals(ctx)
+	if err != nil {
+		return err
+	}
+	for _, ext := range externals {
+		if ext.Kind != svn.NodeDir || ext.LocalPath == sourceRelpath || !svnpath.RelpathIsAncestor(sourceRelpath, ext.LocalPath) {
+			continue
+		}
+		local, err := database.ExternalPath(ext.LocalPath)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(filepath.Join(local, ".svn", "wc.db")); err == nil {
+			markers[local] = true
+		}
+	}
+	return nil
+}
+
+func (database *Database) copySourceNodes(ctx context.Context, sourceRelpath string, kind svn.NodeKind, victims []string, markers map[string]bool) ([]nodeRow, error) {
+	if err := database.copyExclusions(ctx, sourceRelpath, kind, victims, markers); err != nil {
+		return nil, err
+	}
+	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_CURRENT WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`, database.wcID, sourceRelpath, descendantPattern(sourceRelpath))
+	if err != nil {
+		return nil, sqlTargetError("query copy source", sourceRelpath, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var nodes []nodeRow
+	for rows.Next() {
+		var node nodeRow
+		if err := scanNode(rows, &node); err != nil {
+			return nil, sqlTargetError("scan copy source", sourceRelpath, err)
+		}
+		if !svnpath.RelpathIsCanonical(node.relpath) || !svnpath.RelpathIsAncestor(sourceRelpath, node.relpath) {
+			return nil, svn.ErrWCCorrupt
+		}
+		if node.fileExternal && node.relpath != sourceRelpath {
+			markers[filepath.Join(database.wcRoot, filepath.FromSlash(node.relpath))] = true
+			continue
+		}
+		nodes = append(nodes, node)
+	}
+	return nodes, sqlTargetError("iterate copy source", sourceRelpath, rows.Err())
+}
+
+// A copy preserves the visited prefix on error; a move must stop before writing.
+func (database *Database) copyableNodes(nodes []nodeRow, markers map[string]bool, moving bool) ([]nodeRow, error) {
+	var partial error
+	for _, node := range nodes {
+		if node.presence != string(PresenceServerExcluded) && node.presence != string(PresenceIncomplete) {
+			continue
+		}
+		victim := filepath.Join(database.wcRoot, node.relpath)
+		switch {
+		case node.presence == string(PresenceServerExcluded):
+			partial = svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", victim))
+		case node.kind == "unknown":
+			partial = svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("cannot handle node kind for '%s'", victim))
+		default:
+			partial = svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot handle status of '%s'", victim))
+		}
+		if !moving {
+			nodes = database.partialCopyNodes(nodes, node.relpath, markers)
+		}
+		return nodes, partial
+	}
+	return nodes, nil
+}
+
+func (database *Database) partialCopyNodes(nodes []nodeRow, stop string, markers map[string]bool) []nodeRow {
+	// copy.c creates each directory with incomplete placeholders before descending.
+	visited := nodes[:0]
+	for _, child := range nodes {
+		if child.relpath < stop {
+			visited = append(visited, child)
+			continue
+		}
+		parent := svnpath.RelpathDirname(child.relpath)
+		if parent >= stop {
+			continue
+		}
+		markers[filepath.Join(database.wcRoot, child.relpath)] = true
+		if child.opDepth == 0 || child.presence == string(PresenceIncomplete) {
+			visited = append(visited, nodeRow{relpath: child.relpath, kind: "unknown", presence: "incomplete", revision: svn.InvalidRevnum, changedRevision: svn.InvalidRevnum, translatedSize: -1})
+		}
+	}
+	return visited
+}
+
+func (database *Database) copyLayers(ctx context.Context, dst *Database, nodes []nodeRow) ([]nodeRow, map[string][]byte, error) {
+	if dst == database {
+		return nodes, nil, nil
+	}
+	actual := make(map[string][]byte)
+	layers := make([]nodeRow, 0, len(nodes))
+	for _, node := range nodes {
+		if node.presence == string(PresenceBaseDeleted) {
+			var lower nodeRow
+			err := scanNode(database.sql.QueryRowContext(ctx, "SELECT "+nodeColumns+" FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1", database.wcID, node.relpath, node.opDepth), &lower)
+			if err != nil {
+				return nil, nil, sqlTargetError("read layer below deletion", node.relpath, err)
+			}
+			layers = append(layers, lower)
+		}
+		layers = append(layers, node)
+		row, err := database.readActual(ctx, node.relpath)
+		if err != nil {
+			return nil, nil, err
+		}
+		if row != nil {
+			actual[node.relpath] = row.properties
+		}
+	}
+	// Finish reading the source layers before installing any pristines.
+	for i := range layers {
+		if err := database.importCopyLayer(ctx, dst, &layers[i]); err != nil {
+			return nil, nil, err
+		}
+	}
+	return layers, actual, nil
+}
+
+func (database *Database) importCopyLayer(ctx context.Context, dst *Database, node *nodeRow) error {
+	if node.reposID != 0 {
+		if node.reposID != database.repository.ID {
+			return svn.ErrWCInvalidSchedule
+		}
+		node.reposID = dst.repository.ID
+	}
+	if node.checksum == "" {
+		return nil
+	}
+	sum, err := svn.ParseChecksum(node.checksum)
+	if err != nil {
+		return err
+	}
+	if database.optional {
+		return database.copyOptionalPristine(ctx, dst, sum)
+	}
+	p, err := database.Pristine(ctx, sum)
+	if err != nil {
+		return err
+	}
+	if sum.Kind != svn.ChecksumSHA1 || len(sum.Digest) != sha1.Size {
+		return svn.ErrWCCorruptTextBase
+	}
+	return dst.installPristine(ctx, database.pristinePath(sum), sum, p.MD5, p.Size)
+}
+
+func (database *Database) copyOptionalPristine(ctx context.Context, dst *Database, sum svn.Checksum) error {
+	source, err := database.OpenPristine(ctx, sum)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = source.Close() }()
+	file, err := os.CreateTemp(filepath.Join(dst.wcRoot, ".svn", "tmp"), "pristine-")
+	if err != nil {
+		return fmt.Errorf("stage copied pristine: %w", err)
+	}
+	defer func() { _ = os.Remove(file.Name()) }()
+	sha1Hash, md5Hash := sha1.New(), md5.New()
+	size, copyErr := io.Copy(io.MultiWriter(file, sha1Hash, md5Hash), source)
+	closeErr := file.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close staged pristine: %w", closeErr)
+	}
+	if !sum.Equal(svn.Checksum{Kind: svn.ChecksumSHA1, Digest: sha1Hash.Sum(nil)}) {
+		return svn.ErrChecksumMismatch
+	}
+	return dst.installPristine(ctx, file.Name(), sum, svn.Checksum{Kind: svn.ChecksumMD5, Digest: md5Hash.Sum(nil)}, size)
+}
+
+// Copy copies a versioned path with history and local changes.
 func (database *Database) Copy(ctx context.Context, sourcePath, destinationPath string) error {
 	return database.CopyWithParents(ctx, sourcePath, destinationPath, false, nil)
 }
 
+// CopyWithParents optionally creates and reports missing destination parents.
 func (database *Database) CopyWithParents(ctx context.Context, sourcePath, destinationPath string, parents bool, fn notify.Func) error {
 	return database.copyWithParents(ctx, sourcePath, destinationPath, parents, false, fn)
 }
@@ -319,164 +520,17 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 		return err
 	}
 	markers := map[string]bool{}
-	if source.Kind == svn.NodeDir {
-		externals, err := database.Externals(ctx)
-		if err != nil {
-			return err
-		}
-		for _, ext := range externals {
-			if ext.Kind == svn.NodeDir && ext.LocalPath != sourceRelpath && svnpath.RelpathIsAncestor(sourceRelpath, ext.LocalPath) {
-				local, err := database.ExternalPath(ext.LocalPath)
-				if err != nil {
-					return err
-				}
-				if _, err := os.Stat(filepath.Join(local, ".svn", "wc.db")); err == nil {
-					markers[local] = true
-				}
-			}
-		}
-	}
-	for _, p := range victims {
-		info, err := database.InfoIncludingConflicts(ctx, p)
-		if err != nil {
-			return err
-		}
-		if c := info.Conflict; c != nil {
-			for _, marker := range []string{c.OldPath, c.NewPath, c.WorkingPath, c.PropertyPath} {
-				markers[marker] = true
-			}
-		}
-	}
-	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_CURRENT WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`, database.wcID, sourceRelpath, descendantPattern(sourceRelpath))
+	nodes, err := database.copySourceNodes(ctx, sourceRelpath, source.Kind, victims, markers)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = rows.Close() }()
-	var nodes []nodeRow
-	for rows.Next() {
-		var node nodeRow
-		if err := scanNode(rows, &node); err != nil {
-			rows.Close()
-			return err
-		}
-		if !svnpath.RelpathIsCanonical(node.relpath) || !svnpath.RelpathIsAncestor(sourceRelpath, node.relpath) {
-			rows.Close()
-			return svn.ErrWCCorrupt
-		}
-		if node.fileExternal && node.relpath != sourceRelpath {
-			markers[filepath.Join(database.wcRoot, filepath.FromSlash(node.relpath))] = true
-			continue
-		}
-		nodes = append(nodes, node)
+	nodes, partial := database.copyableNodes(nodes, markers, moving)
+	if partial != nil && moving {
+		return partial
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
+	nodes, actual, err := database.copyLayers(ctx, dst, nodes)
+	if err != nil {
 		return err
-	}
-	rows.Close()
-	var partial error
-	for _, node := range nodes {
-		if node.presence != string(PresenceServerExcluded) && node.presence != string(PresenceIncomplete) {
-			continue
-		}
-		victim := filepath.Join(database.wcRoot, node.relpath)
-		switch {
-		case node.presence == string(PresenceServerExcluded):
-			partial = svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", victim))
-		case node.kind == "unknown":
-			partial = svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("cannot handle node kind for '%s'", victim))
-		default:
-			partial = svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot handle status of '%s'", victim))
-		}
-		if moving {
-			return partial
-		}
-		// copy.c creates each directory with incomplete placeholders before descending.
-		visited := nodes[:0]
-		for _, child := range nodes {
-			if child.relpath < node.relpath {
-				visited = append(visited, child)
-				continue
-			}
-			parent := svnpath.RelpathDirname(child.relpath)
-			if parent >= node.relpath {
-				continue
-			}
-			markers[filepath.Join(database.wcRoot, child.relpath)] = true
-			if child.opDepth == 0 || child.presence == string(PresenceIncomplete) {
-				visited = append(visited, nodeRow{relpath: child.relpath, kind: "unknown", presence: "incomplete", revision: svn.InvalidRevnum, changedRevision: svn.InvalidRevnum, translatedSize: -1})
-			}
-		}
-		nodes = visited
-		break
-	}
-	actual := make(map[string][]byte)
-	if dst != database {
-		var layers []nodeRow
-		for _, node := range nodes {
-			if node.presence == string(PresenceBaseDeleted) {
-				var lower nodeRow
-				err := scanNode(database.sql.QueryRowContext(ctx, "SELECT "+nodeColumns+" FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1", database.wcID, node.relpath, node.opDepth), &lower)
-				if err != nil {
-					return err
-				}
-				layers = append(layers, lower)
-			}
-			layers = append(layers, node)
-			row, err := database.readActual(ctx, node.relpath)
-			if err != nil {
-				return err
-			}
-			if row != nil {
-				actual[node.relpath] = row.properties
-			}
-		}
-		nodes = layers
-		for i := range nodes {
-			node := &nodes[i]
-			if node.reposID != 0 {
-				if node.reposID != database.repository.ID {
-					return svn.ErrWCInvalidSchedule
-				}
-				node.reposID = dst.repository.ID
-			}
-			if node.checksum == "" {
-				continue
-			}
-			sum, err := svn.ParseChecksum(node.checksum)
-			if err != nil {
-				return err
-			}
-			if database.optional {
-				f, err := database.OpenPristine(ctx, sum)
-				if err != nil {
-					return err
-				}
-				data, err := io.ReadAll(f)
-				f.Close()
-				if err != nil {
-					return err
-				}
-				if !sum.Equal(svn.Sum(svn.ChecksumSHA1, data)) {
-					return svn.ErrChecksumMismatch
-				}
-				if _, err := dst.installPristineBytes(ctx, data); err != nil {
-					return err
-				}
-				continue
-			}
-			p, err := database.Pristine(ctx, sum)
-			if err != nil {
-				return err
-			}
-			if sum.Kind != svn.ChecksumSHA1 || len(sum.Digest) != 20 {
-				return svn.ErrWCCorruptTextBase
-			}
-			file := filepath.Join(database.wcRoot, ".svn", "pristine", sum.Hex()[:2], sum.Hex()+".svn-base")
-			if err := dst.installPristine(ctx, file, sum, p.MD5, p.Size); err != nil {
-				return err
-			}
-		}
 	}
 	if err := copyTree(source.Path, dstAbs, markers); err != nil {
 		return err
@@ -1064,24 +1118,20 @@ func copyTree(source, destination string, markers map[string]bool) error {
 	}
 	info, err := os.Lstat(source)
 	if err != nil {
-		return err
+		return fmt.Errorf("stat copy source %q: %w", source, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(source)
-		if err != nil {
-			return err
-		}
-		return os.Symlink(target, destination)
+		return copyTreeSymlink(source, destination)
 	}
 	if !info.IsDir() {
 		return copyFile(source, destination, info.Mode().Perm())
 	}
-	if err := os.MkdirAll(destination, info.Mode().Perm()); err != nil {
-		return err
+	if err = os.MkdirAll(destination, info.Mode().Perm()); err != nil {
+		return fmt.Errorf("create copy directory %q: %w", destination, err)
 	}
 	entries, err := os.ReadDir(source)
 	if err != nil {
-		return err
+		return fmt.Errorf("read copy directory %q: %w", source, err)
 	}
 	for _, entry := range entries {
 		if entry.Name() == ".svn" {
@@ -1090,6 +1140,17 @@ func copyTree(source, destination string, markers map[string]bool) error {
 		if err := copyTree(filepath.Join(source, entry.Name()), filepath.Join(destination, entry.Name()), markers); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func copyTreeSymlink(source, destination string) error {
+	target, err := os.Readlink(source)
+	if err != nil {
+		return fmt.Errorf("read copy symlink %q: %w", source, err)
+	}
+	if err = os.Symlink(target, destination); err != nil {
+		return fmt.Errorf("create copied symlink %q: %w", destination, err)
 	}
 	return nil
 }
