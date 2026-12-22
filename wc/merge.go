@@ -3,6 +3,7 @@ package wc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
+// RecordPropertyConflict records conflicting property values relative to the working copy base.
 func (database *Database) RecordPropertyConflict(ctx context.Context, targetPath string, propertyNames []string, mine, theirs svn.Props) error {
 	return database.RecordPropertyMergeConflict(ctx, targetPath, propertyNames, nil, mine, theirs)
 }
@@ -22,6 +24,7 @@ func (database *Database) RecordPropertyMergeConflict(ctx context.Context, targe
 	return database.RecordPropertyConflictWithSources(ctx, targetPath, propertyNames, original, mine, theirs, ConflictVersion{}, ConflictVersion{})
 }
 
+// RecordPropertyConflictWithSources writes a reject file and records both merge endpoints.
 func (database *Database) RecordPropertyConflictWithSources(ctx context.Context, targetPath string, propertyNames []string, original, mine, theirs svn.Props, left, right ConflictVersion) error {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
@@ -61,41 +64,9 @@ func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, le
 			}
 		}
 	}()
-	markers := skel.NewList()
-	dir := filepath.Dir(info.Path)
-	if info.Kind == svn.NodeDir {
-		dir = info.Path
-	}
-	for i, name := range names {
-		if i == 0 && info.Kind == svn.NodeDir && name != "" {
-			name = "dir_conflicts.prej"
-		}
-		if name == "" {
-			markers.Children = append(markers.Children, skel.NewList())
-			continue
-		}
-		candidate := filepath.Join(dir, name)
-		f, err := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // working-copy conflict reject marker respects umask
-		for n := 1; errors.Is(err, os.ErrExist); n++ {
-			f, err = os.OpenFile(candidate+"."+strconv.Itoa(n), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // working-copy conflict reject marker respects umask
-		}
-		if err != nil {
-			return err
-		}
-		created = append(created, f.Name())
-		_, writeErr := f.Write(contents[i])
-		closeErr := f.Close()
-		if writeErr != nil {
-			return writeErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		rel, err := database.localRelpath(f.Name())
-		if err != nil {
-			return err
-		}
-		markers.Children = append(markers.Children, skel.NewString(rel))
+	markers, err := database.writeMergeMarkers(info, names, contents, &created)
+	if err != nil {
+		return err
 	}
 	conflict := conflictSkeleton("merge", left, right)
 	if info.Conflict != nil && info.Conflict.Data != nil {
@@ -104,6 +75,57 @@ func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, le
 	record := skel.NewList(skel.NewString(kind), markers)
 	record.Children = append(record.Children, details...)
 	return database.storeConflict(ctx, info.RelativePath, conflict, record)
+}
+
+func (database *Database) writeMergeMarkers(info *Info, names []string, contents [][]byte, created *[]string) (*skel.Node, error) {
+	markers := skel.NewList()
+	dir := filepath.Dir(info.Path)
+	if info.Kind == svn.NodeDir {
+		dir = info.Path
+	}
+	for i, data := range contents {
+		name := names[i]
+		if i == 0 && info.Kind == svn.NodeDir && name != "" {
+			name = "dir_conflicts.prej"
+		}
+		if name == "" {
+			markers.Children = append(markers.Children, skel.NewList())
+			continue
+		}
+		f, err := createMergeMarker(filepath.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		*created = append(*created, f.Name())
+		_, writeErr := f.Write(data)
+		closeErr := f.Close()
+		if writeErr != nil {
+			return nil, fmt.Errorf("write merge marker: %w", writeErr)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("close merge marker: %w", closeErr)
+		}
+		rel, err := database.localRelpath(f.Name())
+		if err != nil {
+			return nil, err
+		}
+		markers.Children = append(markers.Children, skel.NewString(rel))
+	}
+	return markers, nil
+}
+
+func createMergeMarker(candidate string) (*os.File, error) {
+	name := candidate
+	for n := 1; ; n++ {
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // Working-copy conflict markers respect the user umask.
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("create merge marker: %w", err)
+		}
+		name = candidate + "." + strconv.Itoa(n)
+	}
 }
 
 // ConflictVersion identifies one repository endpoint of a merge conflict.
@@ -132,6 +154,7 @@ func conflictSkeleton(operation string, left, right ConflictVersion) *skel.Node 
 	return skel.NewList(header, skel.NewList())
 }
 
+// RecordTreeConflict records a tree conflict for an update to revision.
 func (database *Database) RecordTreeConflict(ctx context.Context, targetPath string, kind svn.NodeKind, reason, action string, revision svn.Revnum) error {
 	root, err := database.Info(ctx, database.wcRoot)
 	if err != nil {
@@ -159,10 +182,12 @@ func (database *Database) ConflictExtension(name string) string {
 	return ""
 }
 
+// RecordTextConflict records the working text and the two incoming revisions of a text conflict.
 func (database *Database) RecordTextConflict(ctx context.Context, targetPath string, base, mine, theirs []byte, start, end svn.Revnum) error {
 	return database.RecordTextConflictWithSources(ctx, targetPath, base, mine, theirs, ConflictVersion{Revision: start}, ConflictVersion{Revision: end})
 }
 
+// RecordTextConflictWithSources writes conflict markers and records their merge endpoints.
 func (database *Database) RecordTextConflictWithSources(ctx context.Context, targetPath string, base, mine, theirs []byte, left, right ConflictVersion) error {
 	start, end := left.Revision, right.Revision
 	info, err := database.Info(ctx, targetPath)
