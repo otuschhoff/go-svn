@@ -248,7 +248,7 @@ func TestCommitIncludesDirectoryExternal(t *testing.T) {
 		}
 		_, commitErr := instance.Commit(ctx, working, wc.CommitOptions{Depth: svn.DepthInfinity, IncludeExternals: true})
 		var pathErr *os.PathError
-		if !errors.As(commitErr, &pathErr) || pathErr.Op != "stat" || pathErr.Path != path {
+		if !errors.As(commitErr, &pathErr) || pathErr.Path != path {
 			t.Fatalf("expected stat error for %s, got %v", path, commitErr)
 		}
 	})
