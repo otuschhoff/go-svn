@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"os"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -69,58 +70,29 @@ func readHeader(reader io.ReaderAt, size int64, first svn.Revnum, count int64) (
 	r := bufio.NewReader(section)
 	const marker = "L2P-INDEX\n"
 	var prefix [len(marker)]byte
-	if _, err := io.ReadFull(r, prefix[:]); err != nil || string(prefix[:]) != marker {
-		return nil, fmt.Errorf("%w: missing L2P index marker", svn.ErrFSCorrupt)
+	if _, err = io.ReadFull(r, prefix[:]); err != nil || string(prefix[:]) != marker {
+		return nil, corruptIndex("missing L2P index marker")
 	}
 	start, err := binary.ReadUvarint(r)
-	if err != nil || start != uint64(first) {
-		return nil, fmt.Errorf("%w: invalid L2P first revision", svn.ErrFSCorrupt)
+	if err != nil || first < 0 || start != uint64(first) {
+		return nil, corruptIndex("invalid L2P first revision")
 	}
 	pageSize, err := binary.ReadUvarint(r)
 	if err != nil || !powerOfTwoUnsigned(pageSize) {
-		return nil, fmt.Errorf("%w: invalid L2P page size", svn.ErrFSCorrupt)
+		return nil, corruptIndex("invalid L2P page size")
 	}
-	revisions, err := binary.ReadUvarint(r)
-	if err != nil || revisions != uint64(count) || revisions == 0 || revisions > uint64(length) {
-		return nil, fmt.Errorf("%w: invalid L2P revision count", svn.ErrFSCorrupt)
-	}
-	pages, err := binary.ReadUvarint(r)
-	if err != nil || pages < revisions || pages > uint64(length)/2 {
-		return nil, fmt.Errorf("%w: invalid L2P page count", svn.ErrFSCorrupt)
+	counts, err := readL2PCounts(r, count, length)
+	if err != nil {
+		return nil, err
 	}
 	h := &l2pHeader{footer: footer, first: first, pageSize: pageSize}
-	var counts []uint64
-	for range revisions {
-		n, err := binary.ReadUvarint(r)
-		if err != nil || n == 0 || n > pages {
-			return nil, fmt.Errorf("%w: invalid L2P revision page count", svn.ErrFSCorrupt)
-		}
-		pages -= n
-		counts = append(counts, n)
-	}
-	if pages != 0 {
-		return nil, fmt.Errorf("%w: incomplete L2P page table", svn.ErrFSCorrupt)
-	}
-	var total int64
-	for _, n := range counts {
-		group := make([]l2pPage, 0, min(n, 4096))
-		for i := range n {
-			bytes, err := binary.ReadUvarint(r)
-			if err != nil || bytes == 0 || bytes > uint64(length-total) {
-				return nil, fmt.Errorf("%w: invalid L2P page size", svn.ErrFSCorrupt)
-			}
-			entries, err := binary.ReadUvarint(r)
-			if err != nil || entries == 0 || entries > pageSize || entries > bytes || i < n-1 && entries != pageSize {
-				return nil, fmt.Errorf("%w: invalid L2P page header", svn.ErrFSCorrupt)
-			}
-			group = append(group, l2pPage{total, int64(bytes), int64(entries)})
-			total += int64(bytes)
-		}
-		h.revisions = append(h.revisions, group)
+	total, err := h.readPageTable(r, counts, length)
+	if err != nil {
+		return nil, err
 	}
 	pos, err := section.Seek(0, io.SeekCurrent)
 	if err != nil || pos-int64(r.Buffered()) != length-total {
-		return nil, fmt.Errorf("%w: incomplete L2P index", svn.ErrFSCorrupt)
+		return nil, corruptIndex("incomplete L2P index")
 	}
 	for _, group := range h.revisions {
 		for i := range group {
@@ -128,6 +100,52 @@ func readHeader(reader io.ReaderAt, size int64, first svn.Revnum, count int64) (
 		}
 	}
 	return h, nil
+}
+
+func readL2PCounts(r *bufio.Reader, count, length int64) ([]uint64, error) {
+	revisions, err := binary.ReadUvarint(r)
+	if err != nil || count <= 0 || count > length || revisions != uint64(count) {
+		return nil, corruptIndex("invalid L2P revision count")
+	}
+	pages, err := binary.ReadUvarint(r)
+	if err != nil || pages < revisions || pages > math.MaxInt64 || int64(pages) > length/2 {
+		return nil, corruptIndex("invalid L2P page count")
+	}
+	var counts []uint64
+	for range revisions {
+		n, readErr := binary.ReadUvarint(r)
+		if readErr != nil || n == 0 || n > pages {
+			return nil, corruptIndex("invalid L2P revision page count")
+		}
+		pages -= n
+		counts = append(counts, n)
+	}
+	if pages != 0 {
+		return nil, corruptIndex("incomplete L2P page table")
+	}
+	return counts, nil
+}
+
+// The table stores sizes; offsets stay relative until the total payload size is known.
+func (h *l2pHeader) readPageTable(r *bufio.Reader, counts []uint64, length int64) (int64, error) {
+	var total int64
+	for _, n := range counts {
+		group := make([]l2pPage, 0, min(n, 4096))
+		for i := range n {
+			bytes, err := binary.ReadUvarint(r)
+			if err != nil || bytes == 0 || bytes > math.MaxInt64 || int64(bytes) > length-total {
+				return 0, corruptIndex("invalid L2P page size")
+			}
+			entries, err := binary.ReadUvarint(r)
+			if err != nil || entries == 0 || entries > math.MaxInt64 || entries > h.pageSize || entries > bytes || i < n-1 && entries != h.pageSize {
+				return 0, corruptIndex("invalid L2P page header")
+			}
+			group = append(group, l2pPage{total, int64(bytes), int64(entries)})
+			total += int64(bytes)
+		}
+		h.revisions = append(h.revisions, group)
+	}
+	return total, nil
 }
 
 func (h *l2pHeader) readPage(reader io.ReaderAt, p l2pPage) ([]int64, error) {
@@ -153,9 +171,15 @@ func (file *revisionFile) itemOffset(revision svn.Revnum, item int64) (int64, er
 	if h == nil {
 		return file.start + item, nil
 	}
+	missingItem := func() error {
+		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("%s: item %d in revision %d", svn.ErrFSNoSuchRevision, item, revision))
+	}
 	rev := revision - h.first
+	if item < 0 || rev < 0 || int64(rev) >= int64(len(h.revisions)) {
+		return 0, missingItem()
+	}
 	page := uint64(item) / h.pageSize
-	if rev >= 0 && int64(rev) < int64(len(h.revisions)) && item >= 0 && page < uint64(len(h.revisions[rev])) {
+	if page < uint64(len(h.revisions[rev])) {
 		p := h.revisions[rev][page]
 		key := pageKey{h.generation, p.offset}
 		offsets, err := file.pages.getOrLoad(context.Background(), key, func(context.Context) ([]int64, int, error) {
@@ -172,5 +196,5 @@ func (file *revisionFile) itemOffset(revision svn.Revnum, item int64) (int64, er
 			return offsets[n], nil
 		}
 	}
-	return 0, fmt.Errorf("%w: item %d in revision %d", svn.ErrFSNoSuchRevision, item, revision)
+	return 0, missingItem()
 }

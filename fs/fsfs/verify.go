@@ -33,7 +33,7 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 			return err
 		}
 		err = verifyIndexes(ctx, file.reader, file.size, file.first, file.count)
-		file.reader.Close()
+		_ = file.reader.Close()
 		if err != nil {
 			return fmt.Errorf("r%d: %w", rev, err)
 		}
@@ -50,7 +50,7 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 		return err
 	}
 	f := h.footer
-	if err := checkMD5(io.NewSectionReader(reader, f.l2pOffset, f.p2lOffset-f.l2pOffset), f.l2pDigest, "L2P"); err != nil {
+	if err = checkMD5(io.NewSectionReader(reader, f.l2pOffset, f.p2lOffset-f.l2pOffset), f.l2pDigest, "L2P"); err != nil {
 		return err
 	}
 	const maxVerifyP2LBytes = 256 << 20
@@ -62,26 +62,34 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 	if _, readErr := io.ReadFull(io.NewSectionReader(reader, f.p2lOffset, p2lLen), p2l); readErr != nil {
 		return fmt.Errorf("read P2L section: %w", readErr)
 	}
-	if err := checkMD5(bytes.NewReader(p2l), f.p2lDigest, "P2L"); err != nil {
+	if err = checkMD5(bytes.NewReader(p2l), f.p2lDigest, "P2L"); err != nil {
 		return err
 	}
 	entries, err := parseP2L(p2l, f.l2pOffset, first)
 	if err != nil {
 		return err
 	}
+	locations, err := h.readLocations(ctx, reader)
+	if err != nil {
+		return err
+	}
+	return validateLogicalIndexesReader(ctx, reader, f.l2pOffset, locations, entries)
+}
+
+func (h *l2pHeader) readLocations(ctx context.Context, reader io.ReaderAt) (map[svn.Revnum][]int64, error) {
 	locations := make(map[svn.Revnum][]int64)
 	for i, group := range h.revisions {
-		rev := first + svn.Revnum(i)
+		rev := h.first + svn.Revnum(i)
 		for _, p := range group {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, err
 			}
 			items, err := h.readPage(reader, p)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			locations[rev] = append(locations[rev], items...)
 		}
 	}
-	return validateLogicalIndexesReader(ctx, reader, f.l2pOffset, locations, entries)
+	return locations, nil
 }

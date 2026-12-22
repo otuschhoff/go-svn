@@ -70,7 +70,7 @@ func (file *revisionFile) readRange(start, end int64) ([]byte, error) {
 	}
 	data := make([]byte, int(end-start))
 	if _, err := file.reader.ReadAt(data, start); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read revision data at offset %d: %w", start, err)
 	}
 	return data, nil
 }
@@ -108,7 +108,7 @@ func (filesystem *FS) openRevision(revision svn.Revnum) (*revisionFile, error) {
 			file.blockSize = size
 		}
 		if err := filesystem.readIndex(file, file.reader.Name(), info); err != nil {
-			file.reader.Close()
+			_ = file.reader.Close()
 			return nil, err
 		}
 	}
@@ -269,6 +269,10 @@ func readFooter(reader io.ReaderAt, size int64) (logicalFooter, error) {
 	return parseLogicalFooterAt(footerData, size-footerLength-1)
 }
 
+func corruptIndex(detail string) error {
+	return svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.Error()+": "+detail)
+}
+
 func validateLogicalIndexesReader(ctx context.Context, reader io.ReaderAt, dataSize int64, locations map[svn.Revnum][]int64, entries []p2lEntry) error {
 	var end int64
 	buffer := make([]byte, 64*1024)
@@ -276,56 +280,67 @@ func validateLogicalIndexesReader(ctx context.Context, reader io.ReaderAt, dataS
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if (entry.kind == p2lChanges) != (entry.item == 1) {
-			return fmt.Errorf("%w: invalid changes item type", svn.ErrFSCorrupt)
-		}
-		if entry.offset != end {
-			return fmt.Errorf("%w: P2L entries do not cover the revision data", svn.ErrFSCorrupt)
-		}
-		if entry.size < 0 || entry.offset > int64(^uint64(0)>>1)-entry.size {
-			return fmt.Errorf("%w: invalid P2L item range", svn.ErrFSCorrupt)
-		}
-		end = entry.offset + entry.size
-		if entry.kind == 0 {
-			valid := entry.item == 0 && entry.checksum == 0
-			if valid && entry.offset < dataSize {
-				var err error
-				valid, err = readerRangeAllZero(reader, entry.offset, min(end, dataSize)-entry.offset, buffer)
-				if err != nil {
-					return err
-				}
-			}
-			if !valid {
-				return fmt.Errorf("%w: invalid unused P2L entry", svn.ErrFSCorrupt)
-			}
-			continue
-		}
-		if end > dataSize {
-			return fmt.Errorf("%w: P2L item extends beyond revision data", svn.ErrFSCorrupt)
-		}
-		items := locations[entry.revision]
-		if entry.item < 0 || entry.item >= int64(len(items)) || items[entry.item] != entry.offset {
-			return fmt.Errorf("%w: L2P and P2L indexes disagree", svn.ErrFSCorrupt)
-		}
-		// Consume only verified mappings; any left over fail the reverse check.
-		items[entry.item] = -1
-		checksum, err := checksumRange(reader, entry.offset, entry.size, buffer)
-		if err != nil {
+		if err := entry.validate(reader, end, dataSize, locations, buffer); err != nil {
 			return err
 		}
-		if checksum != entry.checksum {
-			return fmt.Errorf("%w: P2L item checksum mismatch", svn.ErrFSCorrupt)
-		}
+		end = entry.offset + entry.size
 	}
 	if end < dataSize || len(entries) == 0 || entries[len(entries)-1].kind != 0 {
-		return fmt.Errorf("%w: P2L index does not cover the final page", svn.ErrFSCorrupt)
+		return corruptIndex("P2L index does not cover the final page")
 	}
 	for _, items := range locations {
 		for _, offset := range items {
 			if offset >= 0 {
-				return fmt.Errorf("%w: L2P item missing from P2L", svn.ErrFSCorrupt)
+				return corruptIndex("L2P item missing from P2L")
 			}
 		}
+	}
+	return nil
+}
+
+func (entry p2lEntry) validate(reader io.ReaderAt, start, dataSize int64, locations map[svn.Revnum][]int64, buffer []byte) error {
+	if (entry.kind == p2lChanges) != (entry.item == 1) {
+		return corruptIndex("invalid changes item type")
+	}
+	if entry.offset != start {
+		return corruptIndex("P2L entries do not cover the revision data")
+	}
+	if entry.size < 0 || entry.offset > math.MaxInt64-entry.size {
+		return corruptIndex("invalid P2L item range")
+	}
+	if entry.kind == 0 {
+		return entry.validateUnused(reader, dataSize, buffer)
+	}
+	if entry.offset+entry.size > dataSize {
+		return corruptIndex("P2L item extends beyond revision data")
+	}
+	items := locations[entry.revision]
+	if entry.item < 0 || entry.item >= int64(len(items)) || items[entry.item] != entry.offset {
+		return corruptIndex("L2P and P2L indexes disagree")
+	}
+	// Consume only verified mappings; any left over fail the reverse check.
+	items[entry.item] = -1
+	checksum, err := checksumRange(reader, entry.offset, entry.size, buffer)
+	if err != nil {
+		return err
+	}
+	if checksum != entry.checksum {
+		return corruptIndex("P2L item checksum mismatch")
+	}
+	return nil
+}
+
+func (entry p2lEntry) validateUnused(reader io.ReaderAt, dataSize int64, buffer []byte) error {
+	valid := entry.item == 0 && entry.checksum == 0
+	if valid && entry.offset < dataSize {
+		var err error
+		valid, err = readerRangeAllZero(reader, entry.offset, min(entry.size, dataSize-entry.offset), buffer)
+		if err != nil {
+			return err
+		}
+	}
+	if !valid {
+		return corruptIndex("invalid unused P2L entry")
 	}
 	return nil
 }
@@ -433,110 +448,140 @@ func checkMD5(reader io.Reader, want, name string) error {
 
 func parseP2L(index []byte, fileSize int64, first svn.Revnum) ([]p2lEntry, error) {
 	if !bytes.HasPrefix(index, []byte("P2L-INDEX\n")) {
-		return nil, fmt.Errorf("%w: missing P2L index marker", svn.ErrFSCorrupt)
+		return nil, corruptIndex("missing P2L index marker")
 	}
 	reader := varintReader{data: index[len("P2L-INDEX\n"):]}
-	firstRevision, err := reader.unsigned()
-	if err != nil || firstRevision != uint64(first) {
-		return nil, fmt.Errorf("%w: invalid P2L first revision", svn.ErrFSCorrupt)
+	pageSizes, indexedSize, err := reader.readP2LHeader(fileSize, first)
+	if err != nil {
+		return nil, err
 	}
-	declaredSize, err := reader.unsigned()
-	if err != nil || declaredSize != uint64(fileSize) {
-		return nil, fmt.Errorf("%w: P2L file size mismatch", svn.ErrFSCorrupt)
-	}
-	pageSize, err := reader.unsigned()
-	if err != nil || !powerOfTwoUnsigned(pageSize) {
-		return nil, fmt.Errorf("%w: invalid P2L page size", svn.ErrFSCorrupt)
-	}
-	pageCount, err := reader.unsigned()
-	wantPages := (declaredSize-1)/pageSize + 1
-	if err != nil || declaredSize == 0 || pageCount != wantPages || pageCount > uint64(len(reader.data)-reader.index) {
-		return nil, fmt.Errorf("%w: invalid P2L page count", svn.ErrFSCorrupt)
-	}
-	pageSizes := make([]uint64, pageCount)
-	for page := range pageSizes {
-		pageSizes[page], err = reader.unsigned()
-		if err != nil {
-			return nil, err
-		}
-	}
-	if pageCount > ^uint64(0)/pageSize {
-		return nil, fmt.Errorf("%w: overflowing P2L index size", svn.ErrFSCorrupt)
-	}
-	pageDataStart := reader.index
-	indexedSize := pageCount * pageSize
+	data := reader.data[reader.index:]
 	byOffset := make(map[int64]p2lEntry)
 	for _, encodedSize := range pageSizes {
-		if encodedSize > uint64(len(reader.data)-pageDataStart) {
-			return nil, fmt.Errorf("%w: truncated P2L page", svn.ErrFSCorrupt)
+		if encodedSize > uint64(len(data)) {
+			return nil, corruptIndex("truncated P2L page")
 		}
 		if encodedSize == 0 {
 			continue
 		}
-		pageReader := varintReader{data: reader.data[pageDataStart : pageDataStart+int(encodedSize)]}
-		offsetValue, readErr := pageReader.unsigned()
-		if readErr != nil || offsetValue > uint64(fileSize) {
-			return nil, fmt.Errorf("%w: invalid P2L item offset", svn.ErrFSCorrupt)
+		page := p2lPageReader{varintReader: varintReader{data: data[:encodedSize]}, revision: int64(first)}
+		if pageErr := page.readEntries(fileSize, indexedSize, byOffset); pageErr != nil {
+			return nil, pageErr
 		}
-		offset := int64(offsetValue)
-		lastRevision := int64(firstRevision)
-		var lastCompound int64
-		for pageReader.index < len(pageReader.data) {
-			size, readErr := pageReader.unsigned()
-			if readErr != nil || offset < 0 || uint64(offset) > indexedSize || size > indexedSize-uint64(offset) {
-				return nil, fmt.Errorf("%w: invalid P2L item size", svn.ErrFSCorrupt)
-			}
-			compoundDelta, readErr := pageReader.signed()
-			if readErr != nil {
-				return nil, readErr
-			}
-			if compoundDelta > 0 && lastCompound > int64(^uint64(0)>>1)-compoundDelta || compoundDelta < 0 && lastCompound < -int64(^uint64(0)>>1)-1-compoundDelta {
-				return nil, fmt.Errorf("%w: overflowing P2L item", svn.ErrFSCorrupt)
-			}
-			lastCompound += compoundDelta
-			if lastCompound < 0 || lastCompound&7 > 6 {
-				return nil, fmt.Errorf("%w: invalid P2L item type", svn.ErrFSCorrupt)
-			}
-			revisionDelta, readErr := pageReader.signed()
-			if readErr != nil {
-				return nil, readErr
-			}
-			if revisionDelta > 0 && lastRevision > int64(^uint64(0)>>1)-revisionDelta || revisionDelta < 0 && lastRevision < -int64(^uint64(0)>>1)-1-revisionDelta {
-				return nil, fmt.Errorf("%w: overflowing P2L revision", svn.ErrFSCorrupt)
-			}
-			lastRevision += revisionDelta
-			checksum, readErr := pageReader.unsigned()
-			if readErr != nil || checksum > 1<<32-1 || lastRevision < 0 {
-				return nil, fmt.Errorf("%w: invalid P2L entry", svn.ErrFSCorrupt)
-			}
-			if size > math.MaxInt64 || offset > math.MaxInt64-int64(size) {
-				return nil, fmt.Errorf("%w: overflowing P2L item range", svn.ErrFSCorrupt)
-			}
-			entry := p2lEntry{offset: offset, size: int64(size), kind: uint64(lastCompound & 7), checksum: uint32(checksum), revision: svn.Revnum(lastRevision), item: lastCompound / 8}
-			// index.c:2023-2032 emits a zero-length filler on exact page boundaries.
-			if size == 0 && (entry.kind != 0 || offset != fileSize || uint64(offset) != indexedSize) {
-				return nil, fmt.Errorf("%w: invalid zero-sized P2L item", svn.ErrFSCorrupt)
-			}
-			if previous, exists := byOffset[offset]; exists && previous != entry {
-				return nil, fmt.Errorf("%w: inconsistent duplicate P2L entry", svn.ErrFSCorrupt)
-			}
-			byOffset[offset] = entry
-			offset += int64(size)
-		}
-		pageDataStart += int(encodedSize)
+		data = data[encodedSize:]
 	}
-	if pageDataStart != len(reader.data) {
-		return nil, fmt.Errorf("%w: P2L page size mismatch", svn.ErrFSCorrupt)
+	if len(data) != 0 {
+		return nil, corruptIndex("P2L page size mismatch")
 	}
 	result := make([]p2lEntry, 0, len(byOffset))
 	for _, entry := range byOffset {
 		result = append(result, entry)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].offset < result[j].offset })
-	if len(result) == 0 || uint64(result[len(result)-1].offset+result[len(result)-1].size) != indexedSize {
-		return nil, fmt.Errorf("%w: incomplete P2L page coverage", svn.ErrFSCorrupt)
+	if len(result) == 0 || result[len(result)-1].offset+result[len(result)-1].size != indexedSize {
+		return nil, corruptIndex("incomplete P2L page coverage")
 	}
 	return result, nil
+}
+
+func (reader *varintReader) readP2LHeader(fileSize int64, first svn.Revnum) ([]uint64, int64, error) {
+	firstRevision, err := reader.unsigned()
+	if err != nil || first < 0 || firstRevision != uint64(first) {
+		return nil, 0, corruptIndex("invalid P2L first revision")
+	}
+	declaredSize, err := reader.unsigned()
+	if err != nil || fileSize < 0 || declaredSize != uint64(fileSize) {
+		return nil, 0, corruptIndex("P2L file size mismatch")
+	}
+	pageSize, err := reader.unsigned()
+	if err != nil || !powerOfTwoUnsigned(pageSize) {
+		return nil, 0, corruptIndex("invalid P2L page size")
+	}
+	pageCount, err := reader.unsigned()
+	wantPages := (declaredSize-1)/pageSize + 1
+	if err != nil || declaredSize == 0 || pageCount != wantPages || pageCount > uint64(len(reader.data[reader.index:])) {
+		return nil, 0, corruptIndex("invalid P2L page count")
+	}
+	pageSizes := make([]uint64, pageCount)
+	for page := range pageSizes {
+		pageSizes[page], err = reader.unsigned()
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	indexedSize := pageCount * pageSize
+	if pageCount > math.MaxUint64/pageSize || indexedSize > math.MaxInt64 {
+		return nil, 0, corruptIndex("overflowing P2L index size")
+	}
+	return pageSizes, int64(indexedSize), nil
+}
+
+// Both deltas restart on each page, even for entries spanning multiple pages.
+type p2lPageReader struct {
+	varintReader
+	compound int64
+	revision int64
+}
+
+func (page *p2lPageReader) readEntries(fileSize, indexedSize int64, byOffset map[int64]p2lEntry) error {
+	start, err := page.unsigned()
+	if err != nil || start > math.MaxInt64 || int64(start) > fileSize {
+		return corruptIndex("invalid P2L item offset")
+	}
+	offset := int64(start)
+	for page.index < len(page.data) {
+		entry, readErr := page.readEntry(offset, indexedSize)
+		if readErr != nil {
+			return readErr
+		}
+		// index.c:2023-2032 emits a zero-length filler on exact page boundaries.
+		if entry.size == 0 && (entry.kind != 0 || offset != fileSize || offset != indexedSize) {
+			return corruptIndex("invalid zero-sized P2L item")
+		}
+		if previous, exists := byOffset[offset]; exists && previous != entry {
+			return corruptIndex("inconsistent duplicate P2L entry")
+		}
+		byOffset[offset] = entry
+		offset += entry.size
+	}
+	return nil
+}
+
+func (page *p2lPageReader) readEntry(offset, indexedSize int64) (p2lEntry, error) {
+	size, err := page.unsigned()
+	if err != nil || size > math.MaxInt64 || offset > indexedSize-int64(size) {
+		return p2lEntry{}, corruptIndex("invalid P2L item size")
+	}
+	page.compound, err = page.readDelta(page.compound, "item")
+	if err != nil {
+		return p2lEntry{}, err
+	}
+	if page.compound < 0 || page.compound&7 > 6 {
+		return p2lEntry{}, corruptIndex("invalid P2L item type")
+	}
+	page.revision, err = page.readDelta(page.revision, "revision")
+	if err != nil {
+		return p2lEntry{}, err
+	}
+	checksum, err := page.unsigned()
+	if err != nil || checksum > math.MaxUint32 || page.revision < 0 {
+		return p2lEntry{}, corruptIndex("invalid P2L entry")
+	}
+	return p2lEntry{
+		offset: offset, size: int64(size), kind: uint64(page.compound & 7),
+		checksum: uint32(checksum), revision: svn.Revnum(page.revision), item: page.compound / 8,
+	}, nil
+}
+
+func (page *p2lPageReader) readDelta(previous int64, field string) (int64, error) {
+	delta, err := page.signed()
+	if err != nil {
+		return 0, err
+	}
+	if delta > 0 && previous > math.MaxInt64-delta || delta < 0 && previous < math.MinInt64-delta {
+		return 0, corruptIndex("overflowing P2L " + field)
+	}
+	return previous + delta, nil
 }
 
 func allZero(data []byte) bool {

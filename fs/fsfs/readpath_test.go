@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/svnio"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -38,7 +39,9 @@ func checkoutRepo(t testing.TB, files int) *FS {
 		if err := root.MakeFile(ctx, name); err != nil {
 			t.Fatal(err)
 		}
-		random.Read(data)
+		if _, err := random.Read(data); err != nil {
+			t.Fatal(err)
+		}
 		if err := root.ApplyText(ctx, name, bytes.NewReader(data)); err != nil {
 			t.Fatal(err)
 		}
@@ -188,13 +191,28 @@ func TestCheckoutReusesIndex(t *testing.T) {
 	}
 }
 
+func TestReadRangeTruncatedRevision(t *testing.T) {
+	f := checkoutRepo(t, 1)
+	file, _, err := f.openRevisionData(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.reader.Close()
+	file.size++ // Simulate a file shortened by one byte after Stat.
+	start := file.size - 2
+	_, err = file.readRange(start, file.size)
+	if !errors.Is(err, io.EOF) || !strings.Contains(err.Error(), fmt.Sprintf("offset %d", start)) {
+		t.Fatalf("readRange at %d: %v", start, err)
+	}
+}
+
 func TestReplacedRevisionInvalidatesIndex(t *testing.T) {
 	ctx := t.Context()
 	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.RevisionRoot(ctx, 0); err != nil {
+	if _, err = f.RevisionRoot(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
 	path := f.unpackedRevisionPath(0)
@@ -202,14 +220,11 @@ func TestReplacedRevisionInvalidatesIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := testutil.ReadFile(t, path)
 	// Same path, size and timestamp, different file identity and broken footer.
 	data[len(data)-1] = 0
 	replacement := path + ".new"
-	if err := os.WriteFile(replacement, data, 0o600); err != nil { //nolint:gosec // test replaces temp repository file in t.TempDir()
+	if err := os.WriteFile(replacement, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
@@ -238,7 +253,11 @@ func TestVerifyItemAgainstSVNAdmin(t *testing.T) {
 		if corrupt && (!errors.Is(err, svn.ErrFSCorrupt) || !strings.Contains(err.Error(), "item checksum")) || !corrupt && err != nil {
 			t.Fatalf("corrupt=%v: Verify: %v", corrupt, err)
 		}
-		out, err := exec.Command("svnadmin", "verify", f.path).CombinedOutput()
+		cmd, err := testutil.SVNCommand(ctx, "svnadmin", "verify", f.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := cmd.CombinedOutput()
 		if (err != nil) != corrupt {
 			t.Fatalf("corrupt=%v: svnadmin verify: %v %s", corrupt, err, out)
 		}
@@ -246,15 +265,12 @@ func TestVerifyItemAgainstSVNAdmin(t *testing.T) {
 	verify(false)
 	checkoutTree(t, f)
 	name := f.unpackedRevisionPath(1)
-	data, err := os.ReadFile(name)
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := testutil.ReadFile(t, name)
 	data[100] ^= 1 // first file representation, not the root or either index
 	if err := os.Chmod(name, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if writeErr := os.WriteFile(name, data, 0o600); writeErr != nil { //nolint:gosec // test corrupts temp repository file in t.TempDir()
+	if writeErr := os.WriteFile(name, data, 0o600); writeErr != nil {
 		t.Fatal(writeErr)
 	}
 	if _, err := f.RevisionRoot(ctx, 1); err != nil {
