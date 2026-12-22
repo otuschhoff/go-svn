@@ -889,31 +889,62 @@ func canonicalWCProperty(info *Info, name string, value []byte, force bool) ([]b
 		return nil, svn.ErrClientPropertyName
 	}
 	if name == props.Externals && info.Kind == svn.NodeDir {
-		definitions, err := parseExternals(string(value), info.Path)
-		if err != nil {
-			return nil, err
-		}
-		seen := map[string]bool{}
-		for _, d := range definitions {
-			if seen[d.LocalPath] {
-				return nil, svn.NewError(svn.ErrWCDuplicateExternalsTarget, fmt.Sprintf("Invalid svn:externals property on '%s': target '%s' appears more than once", info.Path, d.LocalPath))
-			}
-			seen[d.LocalPath] = true
-		}
-		return lineProperty(value), nil
+		return canonicalExternals(info.Path, value)
 	}
 	if force && info.Kind == svn.NodeFile && (name == props.MIMEType || name == props.EOLStyle) {
 		return value, nil
 	}
 	if name == props.Mergeinfo {
-		lines := strings.Split(string(value), "\n")
-		for i, line := range lines {
-			if line != "" && !strings.HasPrefix(line, "/") {
-				lines[i] = "/" + line
-			}
-		}
-		value = []byte(strings.Join(lines, "\n"))
+		value = absoluteMergeinfoPaths(value)
 	}
+	canonical, err := canonicalNodeProperty(info, name, value, force)
+	if err != nil {
+		return nil, err
+	}
+	switch name {
+	case props.Ignore, props.GlobalIgnores, props.AutoProps:
+		return lineProperty(canonical), nil
+	case props.Keywords, props.MIMEType:
+		return []byte(strings.TrimSpace(string(value))), nil
+	case props.EOLStyle:
+		if err = checkEOLStyle(info); err != nil {
+			return nil, err
+		}
+	case props.Mergeinfo:
+		if err = checkMergeinfoInheritance(info, canonical); err != nil {
+			return nil, err
+		}
+	}
+	return canonical, nil
+}
+
+func canonicalExternals(target string, value []byte) ([]byte, error) {
+	definitions, err := parseExternals(string(value), target)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(definitions))
+	for _, d := range definitions {
+		if seen[d.LocalPath] {
+			return nil, svn.NewError(svn.ErrWCDuplicateExternalsTarget, fmt.Sprintf("Invalid svn:externals property on '%s': target '%s' appears more than once", target, d.LocalPath))
+		}
+		seen[d.LocalPath] = true
+	}
+	return lineProperty(value), nil
+}
+
+func absoluteMergeinfoPaths(value []byte) []byte {
+	result := make([]byte, 0, len(value))
+	for line := range strings.SplitAfterSeq(string(value), "\n") {
+		if line != "" && line != "\n" && !strings.HasPrefix(line, "/") {
+			result = append(result, '/')
+		}
+		result = append(result, line...)
+	}
+	return result
+}
+
+func canonicalNodeProperty(info *Info, name string, value []byte, force bool) ([]byte, error) {
 	canonical, err := props.Canonicalize(name, value, info.Kind)
 	if errors.Is(err, svn.ErrClientPropertyName) {
 		if force {
@@ -928,39 +959,35 @@ func canonicalWCProperty(info *Info, name string, value []byte, force bool) ([]b
 		}
 		return nil, svn.Wrap(svn.ErrIllegalTarget, fmt.Sprintf("Cannot set '%s' on a %s ('%s')", name, kind, info.Path), err)
 	}
+	return canonical, err
+}
+
+func checkEOLStyle(info *Info) error {
+	if props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType])) {
+		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Can't set '%s': file '%s' has binary mime type property", props.EOLStyle, info.Path))
+	}
+	f, err := os.Open(info.Path)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("open %q to check line endings: %w", info.Path, err)
 	}
-	switch name {
-	case props.Ignore, props.GlobalIgnores, props.AutoProps:
-		return lineProperty(canonical), nil
-	case props.Keywords, props.MIMEType:
-		return []byte(strings.TrimSpace(string(value))), nil
-	case props.EOLStyle:
-		if props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType])) {
-			return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Can't set '%s': file '%s' has binary mime type property", name, info.Path))
-		}
-		f, err := os.Open(info.Path)
-		if err != nil {
-			return nil, err
-		}
-		defer f.Close()
-		if err = props.Translate(f, io.Discard, "LF", nil, false, false); err != nil {
-			if errors.Is(err, svn.ErrIOInconsistentEol) {
-				return nil, svn.Wrap(svn.ErrIllegalTarget, fmt.Sprintf("File '%s' has inconsistent newlines", info.Path), err)
-			}
-			return nil, err
-		}
-	case props.Mergeinfo:
-		if info.Kind != svn.NodeDir && strings.ContainsAny(string(canonical), "*") {
-			for _, line := range strings.Split(string(canonical), "\n") {
-				if strings.Contains(line[strings.LastIndexByte(line, ':')+1:], "*") {
-					return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Cannot set non-inheritable mergeinfo on a non-directory ('%s')", info.Path))
-				}
-			}
+	defer f.Close()
+	err = props.Translate(f, io.Discard, "LF", nil, false, false)
+	if errors.Is(err, svn.ErrIOInconsistentEol) {
+		return svn.Wrap(svn.ErrIllegalTarget, fmt.Sprintf("File '%s' has inconsistent newlines", info.Path), err)
+	}
+	return err
+}
+
+func checkMergeinfoInheritance(info *Info, canonical []byte) error {
+	if info.Kind == svn.NodeDir || !strings.Contains(string(canonical), "*") {
+		return nil
+	}
+	for line := range strings.SplitSeq(string(canonical), "\n") {
+		if strings.Contains(line[strings.LastIndexByte(line, ':')+1:], "*") {
+			return svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Cannot set non-inheritable mergeinfo on a non-directory ('%s')", info.Path))
 		}
 	}
-	return canonical, nil
+	return nil
 }
 
 func lineProperty(value []byte) []byte {
@@ -971,6 +998,7 @@ func lineProperty(value []byte) []byte {
 	return []byte(text)
 }
 
+// SetProperty sets a working property or deletes it when value is nil.
 func (database *Database) SetProperty(ctx context.Context, targetPath, name string, value []byte, force bool) error {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
@@ -989,43 +1017,34 @@ func (database *Database) SetProperty(ctx context.Context, targetPath, name stri
 	if properties == nil {
 		properties = svn.Props{}
 	}
-	if value == nil {
-		delete(properties, name)
-	} else {
-		properties[name] = append([]byte(nil), value...)
-	}
+	setPropertyValue(properties, name, value, value != nil)
 	if info.OperationDepth > 0 && info.Schedule == ScheduleAdd && !info.Copied {
 		_, err = database.sql.ExecContext(ctx, `UPDATE NODES SET properties=? WHERE wc_id=? AND local_relpath=? AND op_depth=?`, propertyBytes(properties), database.wcID, info.RelativePath, info.OperationDepth)
 	} else {
-		parent := path.Dir(info.RelativePath)
-		if parent == "." {
-			parent = ""
-		}
+		parent := svnpath.RelpathDirname(info.RelativePath)
 		_, err = database.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE (wc_id, local_relpath, parent_relpath, properties)
 		VALUES (?, ?, ?, ?) ON CONFLICT(wc_id, local_relpath) DO UPDATE SET properties=excluded.properties`, database.wcID, info.RelativePath, nullableParent(info.RelativePath, parent), propertyBytes(properties))
 	}
 	if err == nil && info.Kind == svn.NodeFile && (name == props.Executable || name == props.NeedsLock && value == nil) {
 		return database.syncFileFlags(ctx, info.RelativePath)
 	}
-	return err
+	return sqlTargetError("set working property on", info.RelativePath, err)
 }
 
+// SetChangelist assigns a changelist or removes the assignment for an empty name.
 func (database *Database) SetChangelist(ctx context.Context, targetPath, changelist string) error {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
 	}
-	parent := path.Dir(relpath)
-	if parent == "." {
-		parent = ""
-	}
 	if changelist == "" {
 		_, err = database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET changelist=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath)
 	} else {
+		parent := svnpath.RelpathDirname(relpath)
 		_, err = database.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE (wc_id, local_relpath, parent_relpath, changelist)
 			VALUES (?, ?, ?, ?) ON CONFLICT(wc_id, local_relpath) DO UPDATE SET changelist=excluded.changelist`, database.wcID, relpath, nullableParent(relpath, parent), changelist)
 	}
-	return err
+	return sqlTargetError("set changelist on", relpath, err)
 }
 
 func relpathDepth(relpath string) int {
