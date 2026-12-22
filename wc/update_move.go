@@ -25,29 +25,33 @@ func (db *Database) copyMovedBase(ctx context.Context, src, dst string, depth in
 	_, err := db.sql.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,moved_here,kind,properties,depth,checksum,changed_revision,changed_date,changed_author)
  SELECT wc_id,?,?,?,repos_id,repos_path,revision,presence,1,kind,properties,depth,checksum,changed_revision,changed_date,changed_author FROM NODES_BASE WHERE wc_id=? AND local_relpath=?
  ON CONFLICT(wc_id,local_relpath,op_depth) DO UPDATE SET repos_id=excluded.repos_id,repos_path=excluded.repos_path,revision=excluded.revision,presence='normal',moved_here=1,kind=excluded.kind,properties=excluded.properties,depth=excluded.depth,checksum=excluded.checksum,changed_revision=excluded.changed_revision,changed_date=excluded.changed_date,changed_author=excluded.changed_author,translated_size=CASE WHEN NODES.checksum=excluded.checksum THEN NODES.translated_size END,last_mod_time=CASE WHEN NODES.checksum=excluded.checksum THEN NODES.last_mod_time END WHERE NODES.presence='base-deleted' OR ?`, dst, depth, parent, db.wcID, src, replace)
-	return err
+	return sqlTargetError("copy moved base to", dst, err)
 }
 
-// wc_db_update_move.c: replay a postponed edit from the updated BASE onto
-// the copy layer. Roll back the whole replay if a local change cannot be merged.
-// wc_db_update_move.c: raise conflicts on moves hidden by an enclosing delete.
-func (db *Database) movedChildren(ctx context.Context, root string, revision svn.Revnum, fn notify.Func) (bool, error) {
+// Release the query before reading node info on the same connection.
+func (db *Database) movedChildPaths(ctx context.Context, root string) ([]string, error) {
 	rows, err := db.sql.QueryContext(ctx, `SELECT n.local_relpath FROM NODES_CURRENT n
  WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND moved_to IS NOT NULL
  AND presence='base-deleted' AND op_depth=? ORDER BY local_relpath`, db.wcID, descendantPattern(root), relpathDepth(root))
 	if err != nil {
-		return false, err
+		return nil, sqlTargetError("query moved children under", root, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var children []string
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			return false, err
+			return nil, sqlTargetError("scan moved child under", root, err)
 		}
 		children = append(children, name)
 	}
-	if err := rows.Err(); err != nil {
+	return children, sqlTargetError("read moved children under", root, rows.Err())
+}
+
+// wc_db_update_move.c: raise conflicts on moves hidden by an enclosing delete.
+func (db *Database) movedChildren(ctx context.Context, root string, revision svn.Revnum, fn notify.Func) (bool, error) {
+	children, err := db.movedChildPaths(ctx, root)
+	if err != nil {
 		return false, err
 	}
 	for _, name := range children {
@@ -74,7 +78,11 @@ func (db *Database) movedChildren(ctx context.Context, root string, revision svn
 }
 
 func (db *Database) resolveMovedUpdate(ctx context.Context, victim *Info, breakMove bool) error {
-	if !breakMove && victim.Kind == svn.NodeDir && victim.Conflict.Operation == "update" && victim.Conflict.TreeReason == "deleted" && victim.Conflict.TreeAction == "edited" && !victim.Conflict.Property && !victim.Conflict.Text {
+	conflict := victim.Conflict
+	if conflict == nil || conflict.Operation != "update" || conflict.Property || conflict.Text {
+		return svn.ErrClientConflictOptionNotApplicable
+	}
+	if !breakMove && victim.Kind == svn.NodeDir && conflict.TreeReason == "deleted" && conflict.TreeAction == "edited" {
 		found, err := db.movedChildren(ctx, victim.RelativePath, victim.Revision, nil)
 		if err != nil {
 			return err
@@ -84,11 +92,31 @@ func (db *Database) resolveMovedUpdate(ctx context.Context, victim *Info, breakM
 		}
 		return db.clearConflict(ctx, victim.RelativePath)
 	}
-	if victim.Conflict.Operation != "update" || victim.Conflict.TreeReason != "moved-away" || victim.MovedTo == "" || victim.Conflict.Property || victim.Conflict.Text {
+	if conflict.TreeReason != "moved-away" || victim.MovedTo == "" {
 		return svn.ErrClientConflictOptionNotApplicable
 	}
-	if _, err := db.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	events, err := db.applyMovedUpdate(ctx, victim, breakMove)
+	if err != nil {
 		return err
+	}
+	if err := db.RunWorkQueue(ctx); err != nil {
+		return err
+	}
+	if breakMove || db.callbacks == nil || db.callbacks.Notify == nil {
+		return nil
+	}
+	slices.SortStableFunc(events, func(a, b notify.Notify) int { return strings.Compare(a.Path, b.Path) })
+	for _, n := range events {
+		db.callbacks.Notify(n)
+	}
+	db.callbacks.Notify(notify.Notify{Action: notify.ActionUpdateCompleted, Revision: victim.Revision, Path: victim.MovedTo})
+	return nil
+}
+
+// wc_db_update_move.c: roll back the whole replay if a local change cannot be merged.
+func (db *Database) applyMovedUpdate(ctx context.Context, victim *Info, breakMove bool) ([]notify.Notify, error) {
+	if _, err := db.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return nil, sqlError("begin move resolution", err)
 	}
 	committed := false
 	defer func() {
@@ -99,41 +127,37 @@ func (db *Database) resolveMovedUpdate(ctx context.Context, victim *Info, breakM
 	src := victim.RelativePath
 	dst, err := db.localRelpath(victim.MovedTo)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if src == "" || dst == "" || victim.Conflict.TreeAction != "edited" {
-		return svn.ErrClientConflictOptionNotApplicable
+		return nil, svn.ErrClientConflictOptionNotApplicable
 	}
 	var events []notify.Notify
 	if breakMove {
-		_, err = db.sql.ExecContext(ctx, "UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND local_relpath=? AND moved_to=?", db.wcID, src, dst)
-		if err == nil {
-			_, err = db.sql.ExecContext(ctx, "UPDATE NODES SET moved_here=NULL WHERE wc_id=? AND op_depth=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')", db.wcID, relpathDepth(dst), dst, descendantPattern(dst))
-		}
+		err = db.breakUpdateMove(ctx, src, dst)
 	} else {
 		err = db.replayMovedUpdate(ctx, victim, dst, func(n notify.Notify) { events = append(events, n) })
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := db.clearConflict(ctx, src); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := db.sql.ExecContext(ctx, "COMMIT"); err != nil {
-		return err
+		return nil, sqlError("commit move resolution", err)
 	}
 	committed = true
-	if err := db.RunWorkQueue(ctx); err != nil {
-		return err
+	return events, nil
+}
+
+func (db *Database) breakUpdateMove(ctx context.Context, src, dst string) error {
+	_, err := db.sql.ExecContext(ctx, "UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND local_relpath=? AND moved_to=?", db.wcID, src, dst)
+	if err != nil {
+		return sqlTargetError("clear move source", src, err)
 	}
-	if !breakMove && db.callbacks != nil && db.callbacks.Notify != nil {
-		slices.SortStableFunc(events, func(a, b notify.Notify) int { return strings.Compare(a.Path, b.Path) })
-		for _, n := range events {
-			db.callbacks.Notify(n)
-		}
-		db.callbacks.Notify(notify.Notify{Action: notify.ActionUpdateCompleted, Revision: victim.Revision, Path: victim.MovedTo})
-	}
-	return nil
+	_, err = db.sql.ExecContext(ctx, "UPDATE NODES SET moved_here=NULL WHERE wc_id=? AND op_depth=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')", db.wcID, relpathDepth(dst), dst, descendantPattern(dst))
+	return sqlTargetError("clear move destination", dst, err)
 }
 
 func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst string, emit notify.Func) error {
@@ -364,63 +388,80 @@ func (editor *updateEditor) replayMovedAdds(ctx context.Context, name string) er
 		return err
 	}
 	// Only replay additions. Edits and deletes need a three-way merge.
-	type add struct {
-		source, target string
-		depth, hidden  int
-		kind           svn.NodeKind
-	}
-	var adds []add
-	var conflicts []string
+	var plan movedAddPlan
+	prefix := src + "/"
+	depth := relpathDepth(dst)
 	for _, change := range editor.shadowChanges {
-		if !strings.HasPrefix(change.Path, src+"/") {
+		suffix, ok := strings.CutPrefix(change.Path, prefix)
+		if !ok {
 			continue
 		}
 		if change.ContentState != 'A' {
 			return nil
 		}
-		target := path.Join(dst, strings.TrimPrefix(change.Path, src+"/"))
-		layer := relpathDepth(dst)
-		seen := map[string]bool{}
-		for {
-			if seen[target] || !filepath.IsLocal(filepath.FromSlash(target)) {
-				return svn.ErrWCCorrupt
-			}
-			seen[target] = true
-			parent := path.Dir(target)
-			var hidden int
-			var next string
-			err := db.sql.QueryRowContext(ctx, `SELECT op_depth,COALESCE(moved_to,'') FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>? ORDER BY op_depth LIMIT 1`, db.wcID, parent, layer).Scan(&hidden, &next)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			adds = append(adds, add{change.Path, target, layer, hidden, change.Kind})
-			if hidden == 0 {
-				if _, err := os.Lstat(filepath.Join(db.wcRoot, target)); !errors.Is(err, os.ErrNotExist) {
-					return nil
-				}
-				break
-			}
-			if next == "" {
-				return nil
-			}
-			if hidden < relpathDepth(parent) {
-				conflicts = append(conflicts, strings.Join(strings.Split(parent, "/")[:hidden], "/"))
-			}
-			conflicts = append(conflicts, parent)
-			layer = relpathDepth(next)
-			target = path.Join(next, path.Base(target))
+		ready, err := plan.followMoves(ctx, db, path.Join(dst, suffix), depth, change)
+		if err != nil || !ready {
+			return err
 		}
 	}
-	if len(adds) == 0 {
+	if len(plan.adds) == 0 {
 		return nil
 	}
-	for _, a := range adds {
+	return plan.apply(ctx, db, src, editor.options.Notify)
+}
+
+type movedAdd struct {
+	source, target string
+	depth, hidden  int
+	kind           svn.NodeKind
+}
+
+type movedAddPlan struct {
+	adds      []movedAdd
+	conflicts []string
+}
+
+// Check every destination before writing any layer. A local obstruction or
+// deletion without another move prevents replay of the entire set of adds.
+func (plan *movedAddPlan) followMoves(ctx context.Context, db *Database, target string, layer int, change notify.Notify) (bool, error) {
+	seen := map[string]bool{}
+	for {
+		if seen[target] || !filepath.IsLocal(filepath.FromSlash(target)) {
+			return false, svn.ErrWCCorrupt
+		}
+		seen[target] = true
+		parent := path.Dir(target)
+		var hidden int
+		var next string
+		err := db.sql.QueryRowContext(ctx, `SELECT op_depth,COALESCE(moved_to,'') FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>? ORDER BY op_depth LIMIT 1`, db.wcID, parent, layer).Scan(&hidden, &next)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, sqlTargetError("read hidden move layer for", parent, err)
+		}
+		plan.adds = append(plan.adds, movedAdd{change.Path, target, layer, hidden, change.Kind})
+		if hidden == 0 {
+			_, statErr := os.Lstat(filepath.Join(db.wcRoot, target))
+			return errors.Is(statErr, os.ErrNotExist), nil
+		}
+		if next == "" {
+			return false, nil
+		}
+		if hidden < relpathDepth(parent) {
+			plan.conflicts = append(plan.conflicts, strings.Join(strings.Split(parent, "/")[:hidden], "/"))
+		}
+		plan.conflicts = append(plan.conflicts, parent)
+		layer = relpathDepth(next)
+		target = path.Join(next, path.Base(target))
+	}
+}
+
+func (plan *movedAddPlan) apply(ctx context.Context, db *Database, src string, fn notify.Func) error {
+	for _, a := range plan.adds {
 		if err := db.copyMovedBase(ctx, a.source, a.target, a.depth, false); err != nil {
 			return err
 		}
 		if a.hidden != 0 {
 			if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,presence,kind) VALUES(?,?,?,?,'base-deleted',?)`, db.wcID, a.target, a.hidden, path.Dir(a.target), a.kind.String()); err != nil {
-				return err
+				return sqlTargetError("hide moved addition", a.target, err)
 			}
 			continue
 		}
@@ -435,18 +476,23 @@ func (editor *updateEditor) replayMovedAdds(ctx context.Context, name string) er
 	if err := db.clearConflict(ctx, src); err != nil {
 		return err
 	}
-	if fn := editor.options.Notify; fn != nil {
-		for _, p := range conflicts {
-			fn(notify.Notify{Action: notify.ActionTreeConflict, Path: filepath.Join(db.wcRoot, p)})
-		}
-		for _, a := range adds {
-			if a.hidden == 0 {
-				fn(notify.Notify{Action: notify.ActionUpdateAdd, Path: filepath.Join(db.wcRoot, a.target), Kind: a.kind})
-			}
-		}
-		for _, p := range append([]string{src}, conflicts...) {
-			fn(notify.Notify{Action: notify.ActionResolvedTree, Path: filepath.Join(db.wcRoot, p)})
-		}
+	if fn != nil {
+		plan.notify(db.wcRoot, src, fn)
 	}
 	return nil
+}
+
+func (plan *movedAddPlan) notify(root, src string, fn notify.Func) {
+	for _, p := range plan.conflicts {
+		fn(notify.Notify{Action: notify.ActionTreeConflict, Path: filepath.Join(root, p)})
+	}
+	for _, a := range plan.adds {
+		if a.hidden == 0 {
+			fn(notify.Notify{Action: notify.ActionUpdateAdd, Path: filepath.Join(root, a.target), Kind: a.kind})
+		}
+	}
+	fn(notify.Notify{Action: notify.ActionResolvedTree, Path: filepath.Join(root, src)})
+	for _, p := range plan.conflicts {
+		fn(notify.Notify{Action: notify.ActionResolvedTree, Path: filepath.Join(root, p)})
+	}
 }
