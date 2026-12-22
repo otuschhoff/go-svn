@@ -624,7 +624,7 @@ func (cursor *tupleCursor) setMissing(code byte) error {
 			case '!':
 				return malformed("invalid ! in tuple pattern")
 			default:
-				if err := cursor.setMissing(nestedCode); err != nil {
+				if err := cursor.setMissingValue(nestedCode); err != nil {
 					return err
 				}
 			}
@@ -634,6 +634,10 @@ func (cursor *tupleCursor) setMissing(code byte) error {
 		}
 		return nil
 	}
+	return cursor.setMissingValue(code)
+}
+
+func (cursor *tupleCursor) setMissingValue(code byte) error {
 	if cursor.index >= len(cursor.values) {
 		return malformed("missing destination for optional tuple item %c", code)
 	}

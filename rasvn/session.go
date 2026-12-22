@@ -819,15 +819,16 @@ func parseChangedPath(item Item) (svn.ChangedPath, error) {
 		return changed, nil
 	}
 	flags := item.List[3].List
-	if len(flags) > 0 {
-		nodeKind := flags[0].Word
-		if flags[0].Kind == StringKind {
-			nodeKind = string(flags[0].String)
-		} else if flags[0].Kind != WordKind {
-			return svn.ChangedPath{}, malformed("invalid changed path node kind")
-		}
-		changed.NodeKind, _ = svn.ParseNodeKind(nodeKind)
+	if len(flags) == 0 {
+		return changed, nil
 	}
+	nodeKind := flags[0].Word
+	if flags[0].Kind == StringKind {
+		nodeKind = string(flags[0].String)
+	} else if flags[0].Kind != WordKind {
+		return svn.ChangedPath{}, malformed("invalid changed path node kind")
+	}
+	changed.NodeKind, _ = svn.ParseNodeKind(nodeKind)
 	if len(flags) > 1 {
 		changed.TextModified = parseTristate(flags[1])
 	}

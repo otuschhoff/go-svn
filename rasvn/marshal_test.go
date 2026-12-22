@@ -175,6 +175,17 @@ func TestTupleOptionalPointersAndBooleanForms(t *testing.T) {
 	}
 }
 
+func TestMissingNestedTuple(t *testing.T) {
+	t.Parallel()
+	name, number := "old", uint64(3)
+	if err := ParseTuple(nil, "?((c)n)", &name, &number); err != nil {
+		t.Fatal(err)
+	}
+	if name != "" || number != UnspecifiedNumber {
+		t.Fatalf("missing nested values = %q, %d", name, number)
+	}
+}
+
 func TestTupleGroupErrors(t *testing.T) {
 	for pattern, message := range map[string]string{
 		")":    "unmatched tuple close",
