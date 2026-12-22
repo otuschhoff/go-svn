@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"sort"
 	"strings"
@@ -681,7 +682,7 @@ func parseListDirent(item Item, fields svn.DirentFields) (string, *svn.Dirent, e
 		}
 		switch field {
 		case svn.DirentSize:
-			size, sizeErr := parseItemInt64(optional[0])
+			size, sizeErr := parseDirentSize(optional[0], kind)
 			if sizeErr != nil {
 				return "", nil, malformed("invalid list entry size")
 			}
@@ -929,18 +930,26 @@ func parseProps(items []Item) (svn.Props, error) {
 	return props, nil
 }
 
+func parseDirentSize(item Item, kind svn.NodeKind) (int64, error) {
+	// svnserve encodes SVN_INVALID_FILESIZE (-1) as an unsigned number for directories.
+	if kind == svn.NodeDir && item.Kind == NumberKind && item.Number == math.MaxUint64 {
+		return -1, nil
+	}
+	return parseItemInt64(item)
+}
+
 func parseDirent(items []Item, path string) (*svn.Dirent, error) {
 	if len(items) < 4 || items[0].Kind != WordKind || items[2].Kind != WordKind {
-		return nil, malformed("invalid directory entry %#v", items)
-	}
-	size, sizeErr := parseItemInt64(items[1])
-	createdRev, revErr := parseItemRevnum(items[3])
-	if sizeErr != nil || revErr != nil {
 		return nil, malformed("invalid directory entry %#v", items)
 	}
 	kind, err := svn.ParseNodeKind(items[0].Word)
 	if err != nil {
 		return nil, malformedCause(err, "invalid directory entry kind")
+	}
+	size, sizeErr := parseDirentSize(items[1], kind)
+	createdRev, revErr := parseItemRevnum(items[3])
+	if sizeErr != nil || revErr != nil {
+		return nil, malformed("invalid directory entry %#v", items)
 	}
 	dirent := &svn.Dirent{Path: path, Kind: kind, Size: size, HasProps: items[2].Word == "true", CreatedRev: createdRev}
 	if items[2].Word != "true" && items[2].Word != "false" {
