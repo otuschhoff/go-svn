@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -39,7 +40,7 @@ func (session *Session) GetFileRevs(ctx context.Context, name string, startRevis
 	return session.report(ctx, rawURL, []byte(body.String()), func(decoder *xml.Decoder) error {
 		for {
 			token, err := decoder.Token()
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				return nil
 			}
 			if err != nil {

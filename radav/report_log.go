@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -94,7 +95,7 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 	return session.report(ctx, rawURL, []byte(body.String()), func(decoder *xml.Decoder) error {
 		for {
 			token, err := decoder.Token()
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				return nil
 			}
 			if err != nil {

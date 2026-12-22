@@ -106,6 +106,21 @@ func (stubRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("unused")
 }
 
+func TestRequestPreservesTransportError(t *testing.T) {
+	cause := errors.New("transport failed")
+	tr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, cause
+	})}}
+	resp, err := tr.request(t.Context(), http.MethodGet, "https://example.test/", nil, nil)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("request unexpectedly succeeded")
+	}
+	if !errors.Is(err, svn.ErrRADAVRequestFailed) || !errors.Is(err, cause) {
+		t.Fatalf("expected DAV request failure wrapping transport error, got %v", err)
+	}
+}
+
 func TestCustomDefaultTransport(t *testing.T) {
 	orig := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = orig })

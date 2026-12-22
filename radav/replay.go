@@ -108,7 +108,7 @@ func (session *Session) replay(ctx context.Context, revision, lowWaterMark svn.R
 func replayTag(decoder *xml.Decoder) (xml.Token, error) {
 	for {
 		token, err := decoder.Token()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return nil, malformed("missing replay tag")
 		}
 		if err != nil {

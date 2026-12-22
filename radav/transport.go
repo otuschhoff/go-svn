@@ -310,7 +310,7 @@ func (roundTripper *trustRoundTripper) RoundTrip(request *http.Request) (*http.R
 	realm := serverRealm(request.URL)
 	credentials, credentialErr := roundTripper.credentials(request.Context(), realm, certificate, trustErr.failures)
 	if credentialErr != nil || credentials == nil || credentials.Failures&trustErr.failures != trustErr.failures {
-		return nil, fmt.Errorf("%w: %v", svn.ErrRASerfSSLCertUntrusted, err)
+		return nil, fmt.Errorf("%w: %w", svn.ErrRASerfSSLCertUntrusted, err)
 	}
 	key := certificateKey(trustErr.host, trustErr.certificate)
 	roundTripper.verifier.mutex.Lock()
@@ -486,7 +486,7 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 		if errors.As(err, &redirect) {
 			return nil, redirect
 		}
-		return nil, fmt.Errorf("%w: %v", svn.ErrRADAVRequestFailed, err)
+		return nil, fmt.Errorf("%w: %w", svn.ErrRADAVRequestFailed, err)
 	}
 	return response, nil
 }
