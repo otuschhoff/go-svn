@@ -441,6 +441,41 @@ func (database *Database) addConflictVictims(ctx context.Context, target string,
 	return nil
 }
 
+func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Status, error) {
+	status, err := database.scheduledStatus(ctx, info)
+	if err != nil {
+		return nil, err
+	}
+	status.checkConflictMarkers(info)
+	status.HasProperties = len(info.WorkingProperties) != 0
+	if info.Schedule != ScheduleDelete {
+		status.PropertyStatus = propertyStatus(info.BaseProperties, info.WorkingProperties)
+	}
+	if info.Schedule != ScheduleDelete && info.Presence != PresenceNotPresent && info.Presence != PresenceExcluded && info.Presence != PresenceServerExcluded {
+		filesystemStatus, err := database.filesystemStatus(ctx, info)
+		if err != nil {
+			return nil, err
+		}
+		status.applyFilesystemStatus(filesystemStatus)
+	}
+	if info.Conflict != nil && info.Conflict.Property {
+		status.PropertyStatus = StatusConflicted
+		if status.NodeStatus == StatusAdded && status.Copied {
+			status.NodeStatus = StatusConflicted
+			status.TextStatus = StatusNormal
+		}
+	}
+	if info.Conflict != nil && info.Conflict.Text {
+		status.NodeStatus = StatusConflicted
+		status.TextStatus = StatusConflicted
+	}
+	status.Switched = database.isSwitched(ctx, info)
+	if info.Kind == svn.NodeDir {
+		status.WCInfoLocked, _ = database.isWCLocked(ctx, info.RelativePath)
+	}
+	return status, nil
+}
+
 func (database *Database) scheduledStatus(ctx context.Context, info *Info) (*Status, error) {
 	status := &Status{
 		Path: info.Path, RelativePath: info.RelativePath, Kind: info.Kind,
@@ -514,41 +549,6 @@ func (status *Status) checkConflictMarkers(info *Info) {
 	if status.NodeStatus == StatusNormal && (c.Text || c.Property) {
 		status.NodeStatus = StatusConflicted
 	}
-}
-
-func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Status, error) {
-	status, err := database.scheduledStatus(ctx, info)
-	if err != nil {
-		return nil, err
-	}
-	status.checkConflictMarkers(info)
-	status.HasProperties = len(info.WorkingProperties) != 0
-	if info.Schedule != ScheduleDelete {
-		status.PropertyStatus = propertyStatus(info.BaseProperties, info.WorkingProperties)
-	}
-	if info.Schedule != ScheduleDelete && info.Presence != PresenceNotPresent && info.Presence != PresenceExcluded && info.Presence != PresenceServerExcluded {
-		filesystemStatus, err := database.filesystemStatus(ctx, info)
-		if err != nil {
-			return nil, err
-		}
-		status.applyFilesystemStatus(filesystemStatus)
-	}
-	if info.Conflict != nil && info.Conflict.Property {
-		status.PropertyStatus = StatusConflicted
-		if status.NodeStatus == StatusAdded && status.Copied {
-			status.NodeStatus = StatusConflicted
-			status.TextStatus = StatusNormal
-		}
-	}
-	if info.Conflict != nil && info.Conflict.Text {
-		status.NodeStatus = StatusConflicted
-		status.TextStatus = StatusConflicted
-	}
-	status.Switched = database.isSwitched(ctx, info)
-	if info.Kind == svn.NodeDir {
-		status.WCInfoLocked, _ = database.isWCLocked(ctx, info.RelativePath)
-	}
-	return status, nil
 }
 
 func (status *Status) applyFilesystemStatus(item StatusKind) {
