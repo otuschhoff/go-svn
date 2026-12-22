@@ -8,23 +8,28 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
+// PropertyLayer selects the version of a node's properties to read.
 type PropertyLayer uint8
 
+// PropertiesWorking includes local edits; PropertiesBase excludes them.
 const (
 	PropertiesWorking PropertyLayer = iota
 	PropertiesBase
 )
 
+// InheritedProperties holds properties supplied by one repository ancestor.
 type InheritedProperties struct {
 	RepositoryPath string
 	Properties     svn.Props
 }
 
+// PropList returns a copy of the node's explicit properties at the requested layer.
 func (database *Database) PropList(ctx context.Context, targetPath string, layer PropertyLayer) (svn.Props, error) {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
@@ -39,6 +44,7 @@ func (database *Database) PropList(ctx context.Context, targetPath string, layer
 	return info.WorkingProperties.Clone(), nil
 }
 
+// PropGet returns a property value and whether the property was set.
 func (database *Database) PropGet(ctx context.Context, targetPath, name string, layer PropertyLayer) ([]byte, bool, error) {
 	properties, err := database.PropList(ctx, targetPath, layer)
 	if err != nil {
@@ -48,6 +54,7 @@ func (database *Database) PropGet(ctx context.Context, targetPath, name string, 
 	return append([]byte(nil), value...), ok, nil
 }
 
+// InheritedPropList reads the inherited properties cached for targetPath.
 func (database *Database) InheritedPropList(ctx context.Context, targetPath string) ([]InheritedProperties, error) {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
@@ -66,7 +73,7 @@ func (database *Database) InheritedPropList(ctx context.Context, targetPath stri
 		return nil, fmt.Errorf("%w: %s", svn.ErrWCPathNotFound, targetPath)
 	}
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("read inherited properties", err)
 	}
 	result, err := decodeInheritedProperties(data)
 	if err != nil {
@@ -90,10 +97,10 @@ func (database *Database) CacheInheritedProps(ctx context.Context, targetPath st
 	}
 	data, err := list.MarshalBinary()
 	if err != nil {
-		return err
+		return errctx.Wrap("encode inherited properties", err)
 	}
 	if _, err = database.sql.ExecContext(ctx, `UPDATE NODES SET inherited_props=? WHERE wc_id=? AND local_relpath=? AND op_depth=0`, data, database.wcID, rel); err != nil {
-		return err
+		return errctx.Wrap("cache inherited properties", err)
 	}
 	database.mu.Lock()
 	delete(database.inherited, rel)
@@ -161,6 +168,7 @@ func (database *Database) propWalk(ctx context.Context, targetPath string, depth
 	return nil
 }
 
+// WalkProperties visits versioned paths and their properties using working-copy-relative names.
 func (database *Database) WalkProperties(ctx context.Context, targetPath string, depth svn.Depth, layer PropertyLayer, callback func(string, svn.Props) error) error {
 	return database.propWalk(ctx, targetPath, depth, layer, callback)
 }

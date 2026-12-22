@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -25,6 +26,7 @@ const (
 	sqliteErrNotADB   = 26
 )
 
+// Options controls how a working copy database is opened.
 type Options struct {
 	AllowNewerFormat bool
 	AllowFormat32    bool // Deprecated: format 32 is always supported.
@@ -82,6 +84,7 @@ const (
 		ORDER BY c.local_relpath`
 )
 
+// Database holds an open working copy database and its cached statements.
 type Database struct {
 	sql           *sql.DB
 	path          string
@@ -98,13 +101,14 @@ type Database struct {
 	mu            sync.Mutex
 }
 
+// OpenDatabase opens a wc.db file and checks its schema without loading the working copy root.
 func OpenDatabase(ctx context.Context, databasePath string, options Options) (*Database, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, errctx.Wrap("open working copy database", err)
 	}
 	absolute, err := filepath.Abs(databasePath)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("resolve working copy database path", err)
 	}
 	mode := "ro"
 	if options.Writable {
@@ -153,12 +157,8 @@ func (database *Database) initialize(ctx context.Context, options Options) error
 	}
 	for _, pragma := range pragmas {
 		if _, err := database.sql.ExecContext(ctx, pragma); err != nil {
-			var sqliteErr interface{ Code() int }
-			if errors.As(err, &sqliteErr) {
-				switch sqliteErr.Code() & 0xff {
-				case sqliteErrCorrupt, sqliteErrCantOpen, sqliteErrNotADB:
-					return svn.NewError(svn.ErrWCCorrupt, fmt.Sprintf("The working copy database at '%s' is corrupt", filepath.Dir(filepath.Dir(database.path))))
-				}
+			if isCorruptDatabase(err) {
+				return &svn.Error{Code: svn.ErrWCCorrupt, Message: fmt.Sprintf("The working copy database at '%s' is corrupt", filepath.Dir(filepath.Dir(database.path)))}
 			}
 			return fmt.Errorf("configure working copy database: %w", err)
 		}
@@ -167,7 +167,7 @@ func (database *Database) initialize(ctx context.Context, options Options) error
 		return fmt.Errorf("read working copy format: %w", err)
 	}
 	if database.format == 0 {
-		return svn.NewError(svn.ErrSQLiteError, "Working copy database has no schema")
+		return &svn.Error{Code: svn.ErrSQLiteError, Message: "Working copy database has no schema"}
 	}
 	if database.format < CurrentFormat || database.format > MaxFormat && !options.AllowNewerFormat {
 		return formatError(filepath.Dir(filepath.Dir(database.path)), database.format)
@@ -175,20 +175,36 @@ func (database *Database) initialize(ctx context.Context, options Options) error
 	return nil
 }
 
-func formatError(root string, format int) error {
-	if format < 4 {
-		return svn.NewError(svn.ErrWCUnsupportedFormat, fmt.Sprintf("Working copy format of '%s' is too old (%d); please check out your working copy again", root, format))
+func isCorruptDatabase(err error) bool {
+	var sqliteErr interface{ Code() int }
+	if !errors.As(err, &sqliteErr) {
+		return false
 	}
-	if format > MaxFormat {
-		return svn.NewError(svn.ErrWCUnsupportedFormat, fmt.Sprintf("This client is too old to work with the working copy at\n'%s' (format %d).\nYou need to get a newer Subversion client. For more details, see\n  https://subversion.apache.org/faq.html#working-copy-format-change\n", root, format))
+	switch sqliteErr.Code() & 0xff {
+	case sqliteErrCorrupt, sqliteErrCantOpen, sqliteErrNotADB:
+		return true
 	}
-	return svn.NewError(svn.ErrWCUpgradeRequired, fmt.Sprintf("The working copy at '%s'\nis too old (format %d) to work with client version '1.15.0 (r1937767)' (expects format 31 to 32). You need to upgrade the working copy first.\n", root, format))
+	return false
 }
 
+func formatError(root string, format int) error {
+	if format < 4 {
+		return &svn.Error{Code: svn.ErrWCUnsupportedFormat, Message: fmt.Sprintf("Working copy format of '%s' is too old (%d); please check out your working copy again", root, format)}
+	}
+	if format > MaxFormat {
+		return &svn.Error{Code: svn.ErrWCUnsupportedFormat, Message: fmt.Sprintf("This client is too old to work with the working copy at\n'%s' (format %d).\nYou need to get a newer Subversion client. For more details, see\n  https://subversion.apache.org/faq.html#working-copy-format-change\n", root, format)}
+	}
+	return &svn.Error{Code: svn.ErrWCUpgradeRequired, Message: fmt.Sprintf("The working copy at '%s'\nis too old (format %d) to work with client version '1.15.0 (r1937767)' (expects format 31 to 32). You need to upgrade the working copy first.\n", root, format)}
+}
+
+// StorePristine reports whether the working copy requires local pristine texts.
 func (database *Database) StorePristine() bool { return !database.optional }
 
+// DatabasePath returns the absolute path to wc.db.
 func (database *Database) DatabasePath() string { return database.path }
-func (database *Database) Format() int          { return database.format }
+
+// Format returns the working copy schema version.
+func (database *Database) Format() int { return database.format }
 
 func (database *Database) prepare(ctx context.Context, query statement) (*sql.Stmt, error) {
 	database.mu.Lock()
@@ -200,7 +216,7 @@ func (database *Database) prepare(ctx context.Context, query statement) (*sql.St
 
 	prepared, err := database.sql.PrepareContext(ctx, string(query))
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("prepare working copy statement", err)
 	}
 
 	database.mu.Lock()
@@ -214,6 +230,7 @@ func (database *Database) prepare(ctx context.Context, query statement) (*sql.St
 	return prepared, nil
 }
 
+// Close closes cached statements and the underlying database.
 func (database *Database) Close() error {
 	database.mu.Lock()
 	defer database.mu.Unlock()

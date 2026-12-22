@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// OpenTextBase opens the pristine contents of a file or symlink.
 func (database *Database) OpenTextBase(ctx context.Context, targetPath string) (io.ReadCloser, error) {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
@@ -30,6 +32,7 @@ func (database *Database) openTextBaseForInfo(ctx context.Context, targetPath st
 	return database.OpenPristine(ctx, *info.Checksum)
 }
 
+// OpenTranslatedTextBase applies base properties to present pristine text in working form.
 func (database *Database) OpenTranslatedTextBase(ctx context.Context, targetPath string) (io.ReadCloser, error) {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
@@ -43,11 +46,11 @@ func (database *Database) OpenTranslatedTextBase(ctx context.Context, targetPath
 		data, readErr := io.ReadAll(base)
 		_ = base.Close()
 		if readErr != nil {
-			return nil, readErr
+			return nil, errctx.Wrap("read special file text base", readErr)
 		}
 		target, decodeErr := props.DecodeSpecial(data)
 		if decodeErr != nil {
-			return nil, decodeErr
+			return nil, errctx.Wrap("decode special file text base", decodeErr)
 		}
 		return io.NopCloser(strings.NewReader(target)), nil
 	}
