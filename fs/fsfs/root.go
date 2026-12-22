@@ -8,12 +8,14 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Root provides a read-only view of a committed FSFS revision.
 type Root struct {
 	filesystem *FS
 	revision   svn.Revnum
 	root       NodeRevision
 }
 
+// RevisionRoot opens the directory tree at revision.
 func (filesystem *FS) RevisionRoot(ctx context.Context, revision svn.Revnum) (fsapi.Root, error) {
 	return filesystem.revisionRoot(ctx, revision)
 }
@@ -60,4 +62,5 @@ func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*R
 	return &Root{filesystem: filesystem, revision: revision, root: node}, nil
 }
 
+// Revision returns the revision number of this snapshot.
 func (root *Root) Revision() svn.Revnum { return root.revision }

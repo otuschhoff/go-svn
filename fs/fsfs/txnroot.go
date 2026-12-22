@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/fnv"
@@ -20,6 +21,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// TxnRoot provides a mutable view of the tree in an open FSFS transaction.
 type TxnRoot struct {
 	transaction *Transaction
 	node        *txnNode
@@ -53,6 +55,7 @@ func newTxnNode(root *Root, nodePath string, node NodeRevision) *txnNode {
 	return &txnNode{base: root, baseNode: node, basePath: nodePath, kind: node.Kind, createdPath: nodePath, copyFromRev: svn.InvalidRevnum}
 }
 
+// CheckPath returns the node kind, or svn.NodeNone if the path is absent.
 func (root *TxnRoot) CheckPath(ctx context.Context, nodePath string) (svn.NodeKind, error) {
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
@@ -98,6 +101,7 @@ func (root *TxnRoot) BaseNodeUnchanged(ctx context.Context, p string, rev svn.Re
 	return a == b, e
 }
 
+// NodeProps returns a copy of the current node properties.
 func (root *TxnRoot) NodeProps(ctx context.Context, nodePath string) (svn.Props, error) {
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
@@ -111,6 +115,7 @@ func (root *TxnRoot) NodeProps(ctx context.Context, nodePath string) (svn.Props,
 	return node.properties.Clone(), nil
 }
 
+// DirEntries lists immediate children in name order.
 func (root *TxnRoot) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirEntry, error) {
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
@@ -132,6 +137,7 @@ func (root *TxnRoot) DirEntries(ctx context.Context, nodePath string) ([]fsapi.D
 	return entries, nil
 }
 
+// FileContents writes the current full text of a file to writer.
 func (root *TxnRoot) FileContents(ctx context.Context, nodePath string, writer io.Writer) error {
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
@@ -145,10 +151,12 @@ func (root *TxnRoot) FileContents(ctx context.Context, nodePath string, writer i
 	return root.transaction.fileContents(ctx, node, writer)
 }
 
+// MakeDir creates an empty directory under an existing parent.
 func (root *TxnRoot) MakeDir(ctx context.Context, nodePath string) error {
 	return root.makeNode(ctx, nodePath, svn.NodeDir)
 }
 
+// MakeFile creates an empty file under an existing parent.
 func (root *TxnRoot) MakeFile(ctx context.Context, nodePath string) error {
 	return root.makeNode(ctx, nodePath, svn.NodeFile)
 }
@@ -196,6 +204,7 @@ func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.Nod
 	})
 }
 
+// Delete removes a node and its descendants from the transaction.
 func (root *TxnRoot) Delete(ctx context.Context, nodePath string) error {
 	return root.transaction.withLock(ctx, func() error {
 		cleaned, parentPath, name, err := splitTxnPath(nodePath)
@@ -221,6 +230,7 @@ func (root *TxnRoot) Delete(ctx context.Context, nodePath string) error {
 	})
 }
 
+// Copy adds a copy of a committed node, preserving its history.
 func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, sourcePath, destinationPath string) error {
 	return root.transaction.withLock(ctx, func() error {
 		cleaned, parentPath, name, err := splitTxnPath(destinationPath)
@@ -252,6 +262,7 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 	})
 }
 
+// ChangeNodeProp sets a node property or deletes it when value is nil.
 func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, value []byte) error {
 	if name == "" {
 		return fmt.Errorf("%w: empty node property name", svn.ErrIncorrectParams)
@@ -274,6 +285,7 @@ func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, 
 	})
 }
 
+// ApplyText replaces the file contents with the full text from reader.
 func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.Reader) error {
 	t := root.transaction
 	return root.transaction.withLock(ctx, func() error {
@@ -294,9 +306,9 @@ func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.R
 	})
 }
 
-// Keep seekable source views and unfinished deltas in the txn directory.
+// ApplyTextDelta checks the optional base checksum and stages windows in the transaction directory.
 // The handler owns the base descriptor until completion or a window error.
-func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checksum *svn.Checksum) (handler delta.WindowHandler, err error) {
+func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checksum *svn.Checksum) (_ delta.WindowHandler, err error) {
 	t := root.transaction
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -310,12 +322,13 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	h := &txnWindowHandler{root: root, ctx: ctx, path: nodePath, target: t.path("delta-" + randomUUID())}
 	base, err := os.CreateTemp(t.directory(), "source-")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create delta source: %w", err)
 	}
 	h.base = base
+	ready := false
 	defer func() {
-		if handler == nil {
-			h.removeFiles()
+		if !ready {
+			err = h.removeFiles(err)
 		}
 	}()
 	var out io.Writer = base
@@ -343,12 +356,13 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 		return nil, fmt.Errorf("%w: base checksum", svn.ErrChecksumMismatch)
 	}
 	if err = os.WriteFile(h.target, nil, 0o600); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create delta target: %w", err)
 	}
 	if t.deltaBases == nil {
 		t.deltaBases = make(map[*os.File]struct{})
 	}
 	t.deltaBases[base] = struct{}{}
+	ready = true
 	return h, nil
 }
 
@@ -361,34 +375,46 @@ type txnWindowHandler struct {
 	closed       bool
 }
 
-func (h *txnWindowHandler) cleanup() {
+func (h *txnWindowHandler) cleanup(err error) error {
 	t := h.root.transaction
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.deltaBases, h.base)
-	h.removeFiles()
+	return h.removeFiles(err)
 }
 
-func (h *txnWindowHandler) removeFiles() {
+func (h *txnWindowHandler) removeFiles(err error) error {
 	h.closed = true
-	h.base.Close()
-	os.Remove(h.base.Name())
-	os.Remove(h.target)
+	closeErr := h.base.Close()
+	if closeErr != nil {
+		closeErr = fmt.Errorf("close delta source: %w", closeErr)
+	}
+	baseErr := removeIfExists(h.base.Name())
+	targetErr := removeIfExists(h.target)
+	if closeErr != nil || baseErr != nil || targetErr != nil {
+		return errors.Join(err, closeErr, baseErr, targetErr)
+	}
+	return err
 }
+
+var (
+	errDeltaClosed        = errors.New("text delta is closed")
+	errDeltaAlreadyClosed = errors.New("text delta is already closed")
+)
 
 func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
 	if w == nil {
 		return h.Close()
 	}
 	if h.closed {
-		return fmt.Errorf("text delta is closed")
+		return errDeltaClosed
 	}
 	defer func() {
 		if err != nil {
-			h.cleanup()
+			err = h.cleanup(err)
 		}
 	}()
-	if err := h.ctx.Err(); err != nil {
+	if err = h.ctx.Err(); err != nil {
 		return err
 	}
 	if w.SourceLength < 0 || w.SourceLength > delta.MaxWindowSize || w.TargetLength > delta.MaxWindowSize || w.SourceOffset < 0 || w.SourceOffset > h.size-int64(w.SourceLength) {
@@ -397,7 +423,7 @@ func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
 	source := make([]byte, w.SourceLength)
 	if len(source) > 0 {
 		if _, err = h.base.ReadAt(source, w.SourceOffset); err != nil {
-			return err
+			return fmt.Errorf("read delta source at offset %d: %w", w.SourceOffset, err)
 		}
 	}
 	data, err := delta.ApplyWindow(source, *w)
@@ -407,14 +433,14 @@ func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
 	return appendFile(h.target, data)
 }
 
-func (h *txnWindowHandler) Close() error {
+func (h *txnWindowHandler) Close() (err error) {
 	if h.closed {
-		return fmt.Errorf("text delta is already closed")
+		return errDeltaAlreadyClosed
 	}
-	defer h.cleanup()
+	defer func() { err = h.cleanup(err) }()
 	f, err := os.Open(h.target)
 	if err != nil {
-		return err
+		return fmt.Errorf("open delta target: %w", err)
 	}
 	defer f.Close()
 	return h.root.ApplyText(h.ctx, h.path, f)
@@ -445,18 +471,26 @@ func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*
 		if current == nil {
 			return nil, ancestors, nil
 		}
-		if current.lazy {
-			child, err := current.base.filesystem.readNode(current.baseNode.ID)
-			if err != nil {
-				return nil, nil, err
-			}
-			if child.Kind != current.kind {
-				return nil, nil, svn.ErrFSCorrupt
-			}
-			current.baseNode, current.lazy = child, false
+		if err := current.loadBaseNode(); err != nil {
+			return nil, nil, err
 		}
 	}
 	return current, ancestors, nil
+}
+
+func (node *txnNode) loadBaseNode() error {
+	if !node.lazy {
+		return nil
+	}
+	child, err := node.base.filesystem.readNode(node.baseNode.ID)
+	if err != nil {
+		return err
+	}
+	if child.Kind != node.kind {
+		return svn.ErrFSCorrupt
+	}
+	node.baseNode, node.lazy = child, false
+	return nil
 }
 
 func (root *TxnRoot) require(ctx context.Context, nodePath string) (*txnNode, []*txnNode, error) {
@@ -575,14 +609,7 @@ func (node *txnNode) loadProperties(ctx context.Context) error {
 func (root *TxnRoot) recordChange(nodePath string, kind fsapi.ChangeKind, nodeKind svn.NodeKind, text, properties bool, copyPath string, copyRevision svn.Revnum) {
 	change := fsapi.PathChange{Path: nodePath, Kind: kind, NodeKind: nodeKind, TextModified: text, PropsModified: properties, CopyFromPath: copyPath, CopyFromRev: copyRevision}
 	changes := root.transaction.changes
-	if kind == fsapi.ChangeDelete && nodeKind != svn.NodeFile {
-		for p := range changes {
-			if strings.HasPrefix(p, nodePath+"/") {
-				delete(changes, p)
-				delete(root.deletions, p)
-			}
-		}
-	}
+	root.pruneDeletedDescendants(change)
 	if previous, found := changes[nodePath]; found {
 		switch kind {
 		case fsapi.ChangeModify:
@@ -604,9 +631,24 @@ func (root *TxnRoot) recordChange(nodePath string, kind fsapi.ChangeKind, nodeKi
 			}
 			root.deletions[nodePath] = previous
 			change.Kind = fsapi.ChangeReplace
+		case fsapi.ChangeReplace, fsapi.ChangeReset:
+			// These records supersede the prior change without folding.
 		}
 	}
-	root.transaction.changes[nodePath] = change
+	changes[nodePath] = change
+}
+
+func (root *TxnRoot) pruneDeletedDescendants(change fsapi.PathChange) {
+	if change.Kind != fsapi.ChangeDelete || change.NodeKind == svn.NodeFile {
+		return
+	}
+	prefix := change.Path + "/"
+	for p := range root.transaction.changes {
+		if strings.HasPrefix(p, prefix) {
+			delete(root.transaction.changes, p)
+			delete(root.deletions, p)
+		}
+	}
 }
 
 func splitTxnPath(value string) (string, string, string, error) {

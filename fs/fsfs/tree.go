@@ -24,6 +24,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
+// CheckPath returns the node kind, or svn.NodeNone if the path is absent.
 func (root *Root) CheckPath(ctx context.Context, nodePath string) (svn.NodeKind, error) {
 	node, found, err := root.findNode(ctx, nodePath)
 	if err != nil {
@@ -35,6 +36,7 @@ func (root *Root) CheckPath(ctx context.Context, nodePath string) (svn.NodeKind,
 	return node.Kind, nil
 }
 
+// NodeProps returns a private copy of the properties stored on the node.
 func (root *Root) NodeProps(ctx context.Context, nodePath string) (svn.Props, error) {
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
@@ -53,7 +55,7 @@ func (root *Root) NodeProps(ctx context.Context, nodePath string) (svn.Props, er
 		cost := key.cost() + data.Len()
 		parsed, readErr := hashfile.Read(&data)
 		if readErr != nil {
-			return nil, 0, fmt.Errorf("read node properties: %w", readErr)
+			return nil, 0, readErr
 		}
 		cost += 96 * len(parsed)
 		return parsed, cost, nil
@@ -64,6 +66,7 @@ func (root *Root) NodeProps(ctx context.Context, nodePath string) (svn.Props, er
 	return props.Clone(), nil
 }
 
+// DirEntries lists immediate children in name order.
 func (root *Root) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirEntry, error) {
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
@@ -105,6 +108,7 @@ func (root *Root) SortDirEntries(ctx context.Context, nodePath string, names []s
 	return nil
 }
 
+// FileContents writes the expanded file contents to writer.
 func (root *Root) FileContents(ctx context.Context, nodePath string, writer io.Writer) error {
 	rep, err := root.fileRep(ctx, nodePath)
 	if err != nil {
@@ -127,12 +131,10 @@ func (root *Root) FileContents(ctx context.Context, nodePath string, writer io.W
 		return err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return fmt.Errorf("file contents canceled: %w", ctxErr)
+		return ctxErr
 	}
-	if _, err = bytes.NewReader(data).WriteTo(writer); err != nil {
-		return fmt.Errorf("write cached file contents: %w", err)
-	}
-	return nil
+	_, err = io.Copy(writer, bytes.NewReader(data))
+	return err
 }
 
 // Bound the extra copy even if a corrupt rep understates its expanded size.
@@ -158,6 +160,7 @@ func (root *Root) fileRep(ctx context.Context, nodePath string) (*Representation
 	return node.Text, nil
 }
 
+// FileLength returns the expanded file size in bytes.
 func (root *Root) FileLength(ctx context.Context, nodePath string) (int64, error) {
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
@@ -172,6 +175,7 @@ func (root *Root) FileLength(ctx context.Context, nodePath string) (int64, error
 	return node.Text.ExpandedSize, nil
 }
 
+// FileChecksum returns a stored checksum when available or computes one from the file contents.
 func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.ChecksumKind) (*svn.Checksum, error) {
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
@@ -189,8 +193,8 @@ func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.Ch
 		value = node.Text.SHA1
 	}
 	if value != "" {
-		checksum, err := svn.ParseChecksumHex(kind, value)
-		return &checksum, err
+		checksum, parseErr := svn.ParseChecksumHex(kind, value)
+		return &checksum, parseErr
 	}
 	digest, err := checksumHash(kind)
 	if err != nil {
@@ -225,6 +229,7 @@ func checksumHash(kind svn.ChecksumKind) (hash.Hash, error) {
 	}
 }
 
+// PathsChanged returns this revision's path changes, including node kinds for legacy revisions.
 func (root *Root) PathsChanged(ctx context.Context) (map[string]fsapi.PathChange, error) {
 	changes, err := root.readChangedPaths(ctx)
 	if err != nil {
@@ -235,19 +240,11 @@ func (root *Root) PathsChanged(ctx context.Context) (map[string]fsapi.PathChange
 		if change.NodeKind != svn.NodeUnknown {
 			continue
 		}
-		var checkRoot fsapi.Root = root
-		checkPath := name
+		checkRoot, checkPath := root, name
 		if change.Kind == fsapi.ChangeDelete {
-			// Follow the parent's history across a copy made in this revision.
-			rev := root.revision - 1
-			for parent := path.Dir(name); parent != "/"; parent = path.Dir(parent) {
-				if src := changes[parent]; src.CopyFromPath != "" {
-					rev = src.CopyFromRev
-					checkPath = path.Join(src.CopyFromPath, strings.TrimPrefix(name, parent))
-					break
-				}
-			}
-			checkRoot, err = root.filesystem.RevisionRoot(ctx, rev)
+			var rev svn.Revnum
+			rev, checkPath = root.deletedPathSource(name, changes)
+			checkRoot, err = root.filesystem.revisionRoot(ctx, rev)
 			if err != nil {
 				return nil, err
 			}
@@ -261,6 +258,16 @@ func (root *Root) PathsChanged(ctx context.Context) (map[string]fsapi.PathChange
 	return changes, nil
 }
 
+// A deletion below a directory copied in this revision refers to the copy source.
+func (root *Root) deletedPathSource(name string, changes map[string]fsapi.PathChange) (svn.Revnum, string) {
+	for parent := path.Dir(name); parent != "/"; parent = path.Dir(parent) {
+		if src := changes[parent]; src.CopyFromPath != "" {
+			return src.CopyFromRev, path.Join(src.CopyFromPath, strings.TrimPrefix(name, parent))
+		}
+	}
+	return root.revision - 1, name
+}
+
 func (root *Root) readChangedPaths(ctx context.Context) (map[string]fsapi.PathChange, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -270,32 +277,30 @@ func (root *Root) readChangedPaths(ctx context.Context) (map[string]fsapi.PathCh
 		return nil, err
 	}
 	defer file.reader.Close()
-	var data []byte
 	if root.filesystem.format.Addressing == AddressingLogical {
 		offset, err := file.itemOffset(root.revision, 1)
 		if err != nil {
 			return nil, err
 		}
 		return scanChanges(io.NewSectionReader(file.reader, offset, file.index.footer.l2pOffset-offset), nil)
-	} else {
-		_, offset, trailerErr := file.physicalTrailer()
-		if trailerErr != nil {
-			return nil, trailerErr
-		}
-		remaining, readErr := file.readRange(offset, file.end)
-		if readErr != nil {
-			return nil, readErr
-		}
-		trimmed := bytes.TrimSuffix(remaining, []byte("\n"))
-		end := bytes.LastIndexByte(trimmed, '\n')
-		if end < 0 {
-			return nil, fmt.Errorf("%w: invalid changed paths range", svn.ErrFSCorrupt)
-		}
-		data = trimmed[:end]
 	}
-	return parseChanges(data)
+	_, offset, trailerErr := file.physicalTrailer()
+	if trailerErr != nil {
+		return nil, trailerErr
+	}
+	remaining, readErr := file.readRange(offset, file.end)
+	if readErr != nil {
+		return nil, readErr
+	}
+	trimmed := bytes.TrimSuffix(remaining, []byte("\n"))
+	end := bytes.LastIndexByte(trimmed, '\n')
+	if end < 0 {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "invalid changed paths range")
+	}
+	return parseChanges(trimmed[:end])
 }
 
+// NodeCreatedRevision returns the revision that created the current node version.
 func (root *Root) NodeCreatedRevision(ctx context.Context, nodePath string) (svn.Revnum, error) {
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
@@ -304,6 +309,7 @@ func (root *Root) NodeCreatedRevision(ctx context.Context, nodePath string) (svn
 	return node.ID.Revision, nil
 }
 
+// NodeID returns the lineage identifier shared across revisions and copies.
 func (root *Root) NodeID(ctx context.Context, nodePath string) (string, error) {
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
@@ -312,6 +318,7 @@ func (root *Root) NodeID(ctx context.Context, nodePath string) (string, error) {
 	return node.ID.Node, nil
 }
 
+// NodeCreatedPath returns the path where the current node version was created.
 func (root *Root) NodeCreatedPath(ctx context.Context, nodePath string) (string, error) {
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
@@ -320,6 +327,7 @@ func (root *Root) NodeCreatedPath(ctx context.Context, nodePath string) (string,
 	return node.CreatedPath, nil
 }
 
+// NodeOrigin follows predecessors to the oldest revision in the node's lineage.
 func (root *Root) NodeOrigin(ctx context.Context, nodePath string) (svn.Revnum, error) {
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
@@ -327,14 +335,10 @@ func (root *Root) NodeOrigin(ctx context.Context, nodePath string) (svn.Revnum, 
 	}
 	seen := make(map[ID]struct{})
 	for node.Predecessor != nil {
-		if err := ctx.Err(); err != nil {
-			return svn.InvalidRevnum, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return svn.InvalidRevnum, ctxErr
 		}
-		if _, duplicate := seen[*node.Predecessor]; duplicate {
-			return svn.InvalidRevnum, fmt.Errorf("%w: cyclic node predecessor chain", svn.ErrFSCorrupt)
-		}
-		seen[*node.Predecessor] = struct{}{}
-		node, err = root.filesystem.readNode(*node.Predecessor)
+		node, err = root.filesystem.readPredecessor(*node.Predecessor, seen)
 		if err != nil {
 			return svn.InvalidRevnum, err
 		}
@@ -342,6 +346,15 @@ func (root *Root) NodeOrigin(ctx context.Context, nodePath string) (svn.Revnum, 
 	return node.ID.Revision, nil
 }
 
+func (filesystem *FS) readPredecessor(id ID, seen map[ID]struct{}) (NodeRevision, error) {
+	if _, duplicate := seen[id]; duplicate {
+		return NodeRevision{}, svn.NewError(svn.ErrFSCorrupt, "cyclic node predecessor chain")
+	}
+	seen[id] = struct{}{}
+	return filesystem.readNode(id)
+}
+
+// ClosestCopy returns the youngest copy affecting nodePath, or svn.InvalidRevnum if none exists.
 // Ported from subversion/libsvn_fs_fs/tree.c (1.15.0): fs_closest_copy, find_youngest_copyroot.
 func (root *Root) ClosestCopy(ctx context.Context, nodePath string) (string, svn.Revnum, error) {
 	cleaned, err := cleanPath(nodePath)
@@ -373,17 +386,23 @@ func (root *Root) ClosestCopy(ctx context.Context, nodePath string) (string, svn
 	if err != nil {
 		return "", svn.InvalidRevnum, err
 	}
-	node, found, err := dst.findNode(ctx, cleaned)
-	if err != nil {
+	copied, err := dst.wasCopied(ctx, cleaned, nodeID)
+	if err != nil || !copied {
 		return "", svn.InvalidRevnum, err
-	}
-	// Exclude later additions, replacements and children created alongside the copy.
-	if !found || node.ID.Node != nodeID || (node.ID.Revision == closestRevision && node.Predecessor == nil) {
-		return "", svn.InvalidRevnum, nil
 	}
 	return closestPath, closestRevision, nil
 }
 
+// Exclude later additions, replacements and children created alongside the copy.
+func (root *Root) wasCopied(ctx context.Context, nodePath, nodeID string) (bool, error) {
+	node, found, err := root.findNode(ctx, nodePath)
+	if err != nil || !found {
+		return false, err
+	}
+	return node.ID.Node == nodeID && (node.ID.Revision != root.revision || node.Predecessor != nil), nil
+}
+
+// NodeHistory lists node revisions newest first, optionally following copy sources.
 func (root *Root) NodeHistory(ctx context.Context, nodePath string, crossCopies bool) ([]fsapi.HistoryEntry, error) {
 	cleaned, err := cleanPath(nodePath)
 	if err != nil {
@@ -401,26 +420,9 @@ func (root *Root) nodeHistory(ctx context.Context, nodePath string, crossCopies 
 	if err != nil {
 		return nil, err
 	}
-	history := make([]fsapi.HistoryEntry, 0, node.Count+1)
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if copyRevision.IsValid() && node.ID.Revision <= copyRevision {
-			break
-		}
-		history = append(history, fsapi.HistoryEntry{Path: node.CreatedPath, Revision: node.ID.Revision})
-		if node.Predecessor == nil {
-			break
-		}
-		if _, duplicate := seen[*node.Predecessor]; duplicate {
-			return nil, fmt.Errorf("%w: cyclic node predecessor chain", svn.ErrFSCorrupt)
-		}
-		seen[*node.Predecessor] = struct{}{}
-		node, err = root.filesystem.readNode(*node.Predecessor)
-		if err != nil {
-			return nil, err
-		}
+	history, err := root.historySinceCopy(ctx, node, copyRevision, seen)
+	if err != nil {
+		return nil, err
 	}
 	if !copyRevision.IsValid() {
 		return history, nil
@@ -457,6 +459,29 @@ func (root *Root) nodeHistory(ctx context.Context, nodePath string, crossCopies 
 	return append(history, sourceHistory...), nil
 }
 
+func (root *Root) historySinceCopy(ctx context.Context, node NodeRevision, copyRevision svn.Revnum, seen map[ID]struct{}) ([]fsapi.HistoryEntry, error) {
+	history := make([]fsapi.HistoryEntry, 0, node.Count+1)
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if copyRevision.IsValid() && node.ID.Revision <= copyRevision {
+			break
+		}
+		history = append(history, fsapi.HistoryEntry{Path: node.CreatedPath, Revision: node.ID.Revision})
+		if node.Predecessor == nil {
+			break
+		}
+		var err error
+		node, err = root.filesystem.readPredecessor(*node.Predecessor, seen)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return history, nil
+}
+
+// Mergeinfo returns explicit mergeinfo for nodePath and, if requested, its descendants.
 func (root *Root) Mergeinfo(ctx context.Context, nodePath string, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
 	cleaned, err := cleanPath(nodePath)
 	if err != nil {
@@ -485,9 +510,9 @@ func (root *Root) collectMergeinfo(ctx context.Context, nodePath string, descend
 		return err
 	}
 	if raw, found := props["svn:mergeinfo"]; found {
-		parsed, err := mergeinfo.Parse(string(raw))
-		if err != nil {
-			return err
+		parsed, parseErr := mergeinfo.Parse(string(raw))
+		if parseErr != nil {
+			return parseErr
 		}
 		result[strings.TrimPrefix(nodePath, "/")] = parsed
 	}
@@ -506,6 +531,7 @@ func (root *Root) collectMergeinfo(ctx context.Context, nodePath string, descend
 	return nil
 }
 
+// GetFileDelta streams changes from the source file to targetPath, using an empty source when source is nil.
 func (root *Root) GetFileDelta(ctx context.Context, source fsapi.Root, sourcePath, targetPath string) (delta.WindowReader, error) {
 	rep, err := root.fileRep(ctx, targetPath)
 	if err != nil {
@@ -525,49 +551,61 @@ func (root *Root) GetFileDelta(ctx context.Context, source fsapi.Root, sourcePat
 		dest = target
 	}
 	if src, ok := source.(*Root); ok {
-		base, err := src.fileRep(ctx, sourcePath)
-		if err != nil {
+		if err = reader.openDeltaSource(ctx, src, sourcePath, root.filesystem); err != nil {
 			target.close()
 			return nil, err
 		}
-		// cached_data.c:2476: reuse the stored delta only for the same base.
-		if target != nil && target.parent != nil && base != nil && src.filesystem == root.filesystem {
-			if b := target.header.base; b.Revision == base.Revision && b.Item == base.Item && b.Length == base.Length {
-				target.parent.verify(base)
-				reader.WindowReader = target
-				return reader, nil
-			}
-		}
-		if base != nil {
-			stream, err := src.filesystem.openBase(ctx, base)
-			if err != nil {
-				target.close()
-				return nil, err
-			}
-			reader.source = stream
+		if reader.WindowReader != nil {
+			return reader, nil
 		}
 	} else if source != nil {
-		pr, pw := io.Pipe()
-		reader.source = pr
-		go func() {
-			var pipeErr error
-			defer func() {
-				if recover() != nil {
-					pipeErr = errors.New("fsfs: source stream panic")
-				}
-				_ = pw.CloseWithError(pipeErr)
-			}()
-			pipeErr = source.FileContents(ctx, sourcePath, pw)
-		}()
+		reader.source = pipeFileContents(ctx, source, sourcePath)
 	}
 	reader.WindowReader = delta.NewTxDeltaStream(reader.source, dest)
 	return reader, nil
+}
+
+func pipeFileContents(ctx context.Context, source fsapi.Root, sourcePath string) *io.PipeReader {
+	pr, pw := io.Pipe()
+	go func() {
+		var pipeErr error
+		defer func() {
+			if recover() != nil {
+				pipeErr = errors.New("fsfs: source stream panic")
+			}
+			_ = pw.CloseWithError(pipeErr)
+		}()
+		pipeErr = source.FileContents(ctx, sourcePath, pw)
+	}()
+	return pr
 }
 
 type cleanupWindowReader struct {
 	delta.WindowReader
 	target *baseStream
 	source io.Reader
+}
+
+func (reader *cleanupWindowReader) openDeltaSource(ctx context.Context, src *Root, sourcePath string, targetFS *FS) error {
+	base, err := src.fileRep(ctx, sourcePath)
+	if err != nil || base == nil {
+		return err
+	}
+	// cached_data.c:2476: reuse the stored delta only for the same base.
+	target := reader.target
+	if target != nil && target.parent != nil && src.filesystem == targetFS {
+		if b := target.header.base; b.Revision == base.Revision && b.Item == base.Item && b.Length == base.Length {
+			target.parent.verify(base)
+			reader.WindowReader = target
+			return nil
+		}
+	}
+	stream, err := src.filesystem.openBase(ctx, base)
+	if err != nil {
+		return err
+	}
+	reader.source = stream
+	return nil
 }
 
 func (reader *cleanupWindowReader) NextWindow() (*delta.Window, error) {
@@ -578,7 +616,7 @@ func (reader *cleanupWindowReader) NextWindow() (*delta.Window, error) {
 				err = e
 			}
 		}
-		reader.Close()
+		_ = reader.Close()
 	}
 	return window, err
 }
@@ -590,7 +628,7 @@ func (reader *cleanupWindowReader) Close() error {
 	case *baseStream:
 		s.close()
 	case *io.PipeReader:
-		s.Close()
+		_ = s.Close()
 	}
 	reader.source = nil
 	return nil
