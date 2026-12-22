@@ -1,12 +1,12 @@
 package wc
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
@@ -39,7 +39,7 @@ func TestWorkItemReferenceGrammar(t *testing.T) {
 func TestWorkQueueReplayAndIdempotence(t *testing.T) {
 	t.Parallel()
 	database := createTestWorkingCopy(t)
-	defer database.Close()
+	defer testutil.Close(t, database)
 	root := database.RootPath()
 	if err := os.WriteFile(filepath.Join(root, "source"), []byte("source"), 0o644); err != nil {
 		t.Fatal(err)
@@ -54,20 +54,20 @@ func TestWorkQueueReplayAndIdempotence(t *testing.T) {
 		WorkItem(workPostUpgrade),
 	}
 	for _, item := range items {
-		if _, err := database.Enqueue(context.Background(), item); err != nil {
+		if _, err := database.Enqueue(t.Context(), item); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := database.RunWorkQueue(context.Background()); err != nil {
+	if err := database.RunWorkQueue(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if contents, err := os.ReadFile(filepath.Join(root, "dir", "moved")); err != nil || string(contents) != "source" {
-		t.Fatalf("moved = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, filepath.Join(root, "dir", "moved")); string(contents) != "source" {
+		t.Fatalf("moved = %q", contents)
 	}
-	if err := database.RunWorkQueue(context.Background()); err != nil {
+	if err := database.RunWorkQueue(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.Cleanup(context.Background()); err != nil {
+	if err := database.Cleanup(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -75,7 +75,7 @@ func TestWorkQueueReplayAndIdempotence(t *testing.T) {
 func TestWorkQueueDirectoryRemoveFailureRetained(t *testing.T) {
 	t.Parallel()
 	db := createTestWorkingCopy(t)
-	defer func() { _ = db.Close() }()
+	defer testutil.Close(t, db)
 	if _, err := db.Enqueue(t.Context(), DirectoryRemoveWork("invalid\x00name", false)); err != nil {
 		t.Fatal(err)
 	}
@@ -89,11 +89,11 @@ func TestWorkQueueDirectoryRemoveFailureRetained(t *testing.T) {
 func TestWorkQueueFailureRetained(t *testing.T) {
 	t.Parallel()
 	database := createTestWorkingCopy(t)
-	defer database.Close()
-	if _, err := database.Enqueue(context.Background(), WorkItem("unknown-operation")); err != nil {
+	defer testutil.Close(t, database)
+	if _, err := database.Enqueue(t.Context(), WorkItem("unknown-operation")); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.RunWorkQueue(context.Background()); !errors.Is(err, svn.ErrWCBadAdmLog) {
+	if err := database.RunWorkQueue(t.Context()); !errors.Is(err, svn.ErrWCBadAdmLog) {
 		t.Fatalf("RunWorkQueue error = %v", err)
 	}
 	var count int
@@ -105,7 +105,7 @@ func TestWorkQueueFailureRetained(t *testing.T) {
 func TestWorkQueueFileError(t *testing.T) {
 	t.Parallel()
 	database := createTestWorkingCopy(t)
-	defer func() { _ = database.Close() }()
+	defer testutil.Close(t, database)
 	if _, err := database.Enqueue(t.Context(), RecordFileInfoWork("missing")); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestWorkQueueFileError(t *testing.T) {
 func TestWorkQueueMalformedSkeleton(t *testing.T) {
 	t.Parallel()
 	database := createTestWorkingCopy(t)
-	defer func() { _ = database.Close() }()
+	defer testutil.Close(t, database)
 	if _, err := database.sql.ExecContext(t.Context(), `INSERT INTO WORK_QUEUE (work) VALUES (?)`, []byte("(")); err != nil {
 		t.Fatal(err)
 	}
@@ -133,21 +133,21 @@ func TestWorkQueueCrashResumeAfterReopen(t *testing.T) {
 	database := createTestWorkingCopy(t)
 	root := database.RootPath()
 	bundle := skel.NewList(DirectoryInstallWork("directory"), FileRemoveWork("already-missing"))
-	if _, err := database.Enqueue(context.Background(), bundle); err != nil {
+	if _, err := database.Enqueue(t.Context(), bundle); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.runWorkItem(context.Background(), DirectoryInstallWork("directory")); err != nil {
+	if err := database.runWorkItem(t.Context(), DirectoryInstallWork("directory")); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.Close(); err != nil {
 		t.Fatal(err)
 	}
-	database, err := Open(context.Background(), root, Options{Writable: true})
+	database, err := Open(t.Context(), root, Options{Writable: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
-	if err := database.Cleanup(context.Background()); err != nil {
+	defer testutil.Close(t, database)
+	if err := database.Cleanup(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if stat, err := os.Stat(filepath.Join(root, "directory")); err != nil || !stat.IsDir() {
@@ -161,7 +161,7 @@ func TestWorkQueueCrashResumeAfterReopen(t *testing.T) {
 
 func createTestWorkingCopy(t *testing.T) *Database {
 	t.Helper()
-	database, err := Create(context.Background(), filepath.Join(t.TempDir(), "wc"), CreateOptions{
+	database, err := Create(t.Context(), filepath.Join(t.TempDir(), "wc"), CreateOptions{
 		RepositoryRoot: "file:///tmp/repository", RepositoryUUID: "00000000-0000-0000-0000-000000000001",
 		RepositoryPath: "trunk", Revision: 0,
 	})
@@ -174,7 +174,7 @@ func createTestWorkingCopy(t *testing.T) *Database {
 func TestResolveWorkPathRejectsSymlinkAncestor(t *testing.T) {
 	t.Parallel()
 	database := createTestWorkingCopy(t)
-	defer database.Close()
+	defer testutil.Close(t, database)
 	outside := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outside, "victim"), []byte("outside"), 0o644); err != nil {
 		t.Fatal(err)
@@ -185,13 +185,13 @@ func TestResolveWorkPathRejectsSymlinkAncestor(t *testing.T) {
 	if _, err := database.resolveWorkPath("link/victim"); err == nil {
 		t.Fatal("symlink ancestor accepted")
 	}
-	if _, err := database.Enqueue(context.Background(), DirectoryRemoveWork("link/victim", true)); err != nil {
+	if _, err := database.Enqueue(t.Context(), DirectoryRemoveWork("link/victim", true)); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.RunWorkQueue(context.Background()); err == nil {
+	if err := database.RunWorkQueue(t.Context()); err == nil {
 		t.Fatal("unsafe work item succeeded")
 	}
-	if contents, err := os.ReadFile(filepath.Join(outside, "victim")); err != nil || string(contents) != "outside" {
-		t.Fatalf("outside file=%q error=%v", contents, err)
+	if contents := testutil.ReadFile(t, filepath.Join(outside, "victim")); string(contents) != "outside" {
+		t.Fatalf("outside file=%q", contents)
 	}
 }

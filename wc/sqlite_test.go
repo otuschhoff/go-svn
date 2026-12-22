@@ -1,15 +1,14 @@
 package wc
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -21,11 +20,11 @@ func TestFormat32StatusWithoutPristineFile(t *testing.T) {
 	if err := os.WriteFile(file, []byte("base\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sha1Checksum, md5Checksum, size, err := checksumsForFile(file)
-	if err != nil {
-		t.Fatal(err)
+	sha1Checksum, md5Checksum, size, checksumErr := checksumsForFile(file)
+	if checksumErr != nil {
+		t.Fatal(checksumErr)
 	}
-	if err := database.installPristine(context.Background(), file, sha1Checksum, md5Checksum, size); err != nil {
+	if err := database.installPristine(t.Context(), file, sha1Checksum, md5Checksum, size); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.sql.Exec(`INSERT INTO NODES (wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, kind, properties, checksum, changed_revision)
@@ -39,17 +38,17 @@ func TestFormat32StatusWithoutPristineFile(t *testing.T) {
 	if _, err := database.sql.Exec(upgrade32 + "UPDATE SETTINGS SET store_pristine=0; UPDATE PRISTINE SET hydrated=0;"); err != nil {
 		t.Fatal(err)
 	}
-	database.Close()
-	database, err = Open(context.Background(), root, Options{AllowFormat32: true})
+	testutil.Close(t, database)
+	database, err := Open(t.Context(), root, Options{AllowFormat32: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer testutil.Close(t, database)
 	if err := os.WriteFile(file, []byte("changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var status *Status
-	if err := database.Status(context.Background(), file, StatusOptions{Depth: svn.DepthEmpty, Verbose: true}, func(value *Status) error { status = value; return nil }); err != nil {
+	if err := database.Status(t.Context(), file, StatusOptions{Depth: svn.DepthEmpty, Verbose: true}, func(value *Status) error { status = value; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if status == nil || status.TextStatus != StatusModified {
@@ -66,7 +65,7 @@ func TestDamagedDatabase(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			db.Close()
+			testutil.Close(t, db)
 			switch name {
 			case "missing":
 				err = os.Remove(db.path)
@@ -92,7 +91,7 @@ func TestCleanupLocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer testutil.Close(t, db)
 	if _, err := db.AcquireLock(ctx, root, -1); err != nil {
 		t.Fatal(err)
 	}
@@ -123,9 +122,9 @@ func TestOpenDatabaseFormat(t *testing.T) {
 		want   error
 	}{{30, svn.ErrWCUpgradeRequired}, {31, nil}, {32, nil}, {33, svn.ErrWCUnsupportedFormat}} {
 		databasePath := filepath.Join(t.TempDir(), "wc.db")
-		handle, err := sql.Open("sqlite", databasePath)
-		if err != nil {
-			t.Fatal(err)
+		handle, openErr := sql.Open("sqlite", databasePath)
+		if openErr != nil {
+			t.Fatal(openErr)
 		}
 		if _, err := handle.Exec("PRAGMA user_version = " + strconv.Itoa(test.format)); err != nil {
 			t.Fatal(err)
@@ -133,7 +132,7 @@ func TestOpenDatabaseFormat(t *testing.T) {
 		if err := handle.Close(); err != nil {
 			t.Fatal(err)
 		}
-		database, err := OpenDatabase(context.Background(), databasePath, Options{})
+		database, err := OpenDatabase(t.Context(), databasePath, Options{})
 		if !errors.Is(err, test.want) {
 			t.Fatalf("format %d error = %v, want %v", test.format, err, test.want)
 		}
@@ -141,7 +140,7 @@ func TestOpenDatabaseFormat(t *testing.T) {
 			if database.Format() != test.format {
 				t.Fatalf("format = %d, want %d", database.Format(), test.format)
 			}
-			database.Close()
+			testutil.Close(t, database)
 		}
 	}
 }
@@ -149,9 +148,9 @@ func TestOpenDatabaseFormat(t *testing.T) {
 func TestOpenDatabaseFormat32Writable(t *testing.T) {
 	t.Parallel()
 	databasePath := filepath.Join(t.TempDir(), "wc.db")
-	handle, err := sql.Open("sqlite", databasePath)
-	if err != nil {
-		t.Fatal(err)
+	handle, openErr := sql.Open("sqlite", databasePath)
+	if openErr != nil {
+		t.Fatal(openErr)
 	}
 	if _, err := handle.Exec("PRAGMA user_version = 32"); err != nil {
 		t.Fatal(err)
@@ -159,41 +158,31 @@ func TestOpenDatabaseFormat32Writable(t *testing.T) {
 	if err := handle.Close(); err != nil {
 		t.Fatal(err)
 	}
-	database, err := OpenDatabase(context.Background(), databasePath, Options{AllowFormat32: true})
+	database, err := OpenDatabase(t.Context(), databasePath, Options{AllowFormat32: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	database.Close()
-	database, err = OpenDatabase(context.Background(), databasePath, Options{AllowFormat32: true, Writable: true})
+	testutil.Close(t, database)
+	database, err = OpenDatabase(t.Context(), databasePath, Options{AllowFormat32: true, Writable: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	database.Close()
+	testutil.Close(t, database)
 }
 
 func TestOpenReferenceWorkingCopy(t *testing.T) {
 	t.Parallel()
-	svn, err := exec.LookPath("svn")
-	if err != nil {
-		t.Skip("svn is not installed")
-	}
-	svnadmin, err := exec.LookPath("svnadmin")
-	if err != nil {
-		t.Skip("svnadmin is not installed")
-	}
+	svnTool := requireTool(t, "svn")
+	svnadmin := requireTool(t, "svnadmin")
 	repositoryPath := filepath.Join(t.TempDir(), "repository")
 	workingPath := filepath.Join(t.TempDir(), "working")
-	if output, err := exec.Command(svnadmin, "create", repositoryPath).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svn, "checkout", "--quiet", fileURL(t, repositoryPath), workingPath).CombinedOutput(); err != nil {
-		t.Fatalf("svn checkout: %v\n%s", err, output)
-	}
-	database, err := OpenDatabase(context.Background(), filepath.Join(workingPath, ".svn", "wc.db"), Options{})
+	runCommand(t, svnadmin, "create", repositoryPath)
+	runCommand(t, svnTool, "checkout", "--quiet", fileURL(t, repositoryPath), workingPath)
+	database, err := OpenDatabase(t.Context(), filepath.Join(workingPath, ".svn", "wc.db"), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer testutil.Close(t, database)
 	if database.Format() != CurrentFormat {
 		t.Fatalf("format = %d, want %d", database.Format(), CurrentFormat)
 	}

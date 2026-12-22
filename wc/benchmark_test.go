@@ -1,12 +1,12 @@
 package wc
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra/inmem"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -22,13 +22,13 @@ func BenchmarkCheckout10kFiles(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(b, session)
 	root := b.TempDir()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for index := range b.N {
 		destination := filepath.Join(root, fmt.Sprintf("checkout-%d", index))
-		database, err := Checkout(context.Background(), session, destination, 1, UpdateOptions{Depth: svn.DepthInfinity})
+		database, err := Checkout(b.Context(), session, destination, 1, UpdateOptions{Depth: svn.DepthInfinity})
 		if err != nil {
 			b.Fatal(err)
 		}
