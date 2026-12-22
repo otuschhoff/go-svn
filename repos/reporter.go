@@ -73,6 +73,8 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 	}, nil
 }
 
+// SetPath records the working-copy revision, depth and lock token for name.
+//
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_set_path3
 func (b *Report) SetPath(ctx context.Context, name string, rev svn.Revnum, depth svn.Depth, startEmpty bool, token string) error {
 	return b.writePathInfo(ctx, pathInfo{name, "", rev, depth, startEmpty, token})
@@ -88,6 +90,8 @@ func (b *Report) LinkPath(ctx context.Context, name, link string, rev svn.Revnum
 	return b.writePathInfo(ctx, pathInfo{name, path.Join("/", link), rev, depth, startEmpty, token})
 }
 
+// DeletePath reports that name is missing from the working copy.
+//
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_delete_path
 func (b *Report) DeletePath(ctx context.Context, name string) error {
 	return b.writePathInfo(ctx, pathInfo{name: name, rev: svn.InvalidRevnum, depth: svn.DepthInfinity})
@@ -163,12 +167,16 @@ func (b *Report) checkAuth(ctx context.Context, name string) (bool, error) {
 	return b.authz(ctx, name)
 }
 
+// AbortReport discards the report and releases its temporary storage.
+//
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_abort_report
 func (b *Report) AbortReport(context.Context) error {
 	b.done = true
 	return b.paths.close()
 }
 
+// FinishReport drives the editor from the recorded paths and releases temporary storage.
+//
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_finish_report, finish_report
 func (b *Report) FinishReport(ctx context.Context) (err error) {
 	if b.done {
@@ -203,6 +211,11 @@ func (b *Report) FinishReport(ctx context.Context) (err error) {
 		}
 		info = next
 	}
+	return b.editReport(ctx, rev, info)
+}
+
+func (b *Report) editReport(ctx context.Context, rev svn.Revnum, info *pathInfo) error {
+	var err error
 	b.root, err = b.repo.fs.RevisionRoot(ctx, b.revision)
 	if err != nil {
 		return err
@@ -247,13 +260,8 @@ func (b *Report) drive(ctx context.Context, rev svn.Revnum, info *pathInfo) erro
 	if info.rev.IsValid() && info.link == "" && sk == svn.NodeNone {
 		from = ""
 	}
-	if b.target == "" {
-		if tk == svn.NodeNone {
-			return fmt.Errorf("%w: target %q does not exist", svn.ErrFSPathSyntax, b.dest)
-		}
-		if sk != svn.NodeDir || tk != svn.NodeDir {
-			return fmt.Errorf("%w: cannot replace a directory from within", svn.ErrFSPathSyntax)
-		}
+	if err = b.validateRoot(sk, tk); err != nil {
+		return err
 	}
 	if err = b.editor.SetTargetRevision(ctx, b.revision); err != nil {
 		return err
@@ -271,4 +279,17 @@ func (b *Report) drive(ctx context.Context, rev svn.Revnum, info *pathInfo) erro
 		return err
 	}
 	return dir.Close(ctx)
+}
+
+func (b *Report) validateRoot(sk, tk svn.NodeKind) error {
+	if b.target != "" {
+		return nil
+	}
+	if tk == svn.NodeNone {
+		return fmt.Errorf("%w: target %q does not exist", svn.ErrFSPathSyntax, b.dest)
+	}
+	if sk != svn.NodeDir || tk != svn.NodeDir {
+		return fmt.Errorf("%w: cannot replace a directory from within", svn.ErrFSPathSyntax)
+	}
+	return nil
 }

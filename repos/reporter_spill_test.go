@@ -22,6 +22,9 @@ func TestReportSpill(t *testing.T) {
 		if err := b.LinkPath(ctx, "child", "/other", 7, svn.DepthFiles, true, token); err != nil {
 			t.Fatal(err)
 		}
+		if err := b.SetPath(ctx, "excluded", svn.InvalidRevnum, svn.DepthExclude, false, ""); err != nil {
+			t.Fatal(err)
+		}
 		if err := b.DeletePath(ctx, "gone"); err != nil {
 			t.Fatal(err)
 		}
@@ -30,37 +33,48 @@ func TestReportSpill(t *testing.T) {
 			t.Fatal("no spill file")
 		}
 		if truncate {
-			if err := b.paths.writer.Flush(); err != nil {
-				t.Fatal(err)
-			}
-			if err := f.Truncate(0); err != nil {
-				t.Fatal(err)
-			}
-			if err := b.FinishReport(ctx); !errors.Is(err, io.ErrUnexpectedEOF) {
-				t.Fatalf("truncated report: %v", err)
-			}
+			checkTruncatedReport(t, &b)
 		} else {
-			if err := b.paths.rewind(); err != nil {
-				t.Fatal(err)
-			}
-			for _, want := range []pathInfo{
-				{rev: 42, depth: svn.DepthInfinity},
-				{"child", "/other", 7, svn.DepthFiles, true, token},
-				{name: "gone", rev: svn.InvalidRevnum, depth: svn.DepthInfinity},
-			} {
-				if got := b.paths.lookahead; got == nil || *got != want {
-					t.Fatalf("wrong record for %q", want.name)
-				}
-				if err := b.paths.advance(); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := b.AbortReport(ctx); err != nil {
-				t.Fatal(err)
-			}
+			checkSpilledReport(t, &b, token)
 		}
 		if _, err := os.Stat(f.Name()); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("spill cleanup: %v", err)
 		}
+	}
+}
+
+func checkTruncatedReport(t *testing.T, b *Report) {
+	t.Helper()
+	if err := b.paths.writer.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.paths.file.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.FinishReport(t.Context()); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated report: %v", err)
+	}
+}
+
+func checkSpilledReport(t *testing.T, b *Report, token string) {
+	t.Helper()
+	if err := b.paths.rewind(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []pathInfo{
+		{rev: 42, depth: svn.DepthInfinity},
+		{"child", "/other", 7, svn.DepthFiles, true, token},
+		{name: "excluded", rev: svn.InvalidRevnum, depth: svn.DepthExclude},
+		{name: "gone", rev: svn.InvalidRevnum, depth: svn.DepthInfinity},
+	} {
+		if got := b.paths.lookahead; got == nil || *got != want {
+			t.Fatalf("wrong record for %q", want.name)
+		}
+		if err := b.paths.advance(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.AbortReport(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }

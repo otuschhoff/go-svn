@@ -3,6 +3,8 @@ package repos
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"path/filepath"
 	"testing"
 
@@ -40,10 +42,10 @@ func TestSendTextDeltaBoundsLargeFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := root.MakeFile(ctx, "/large"); err != nil {
+	if err = root.MakeFile(ctx, "/large"); err != nil {
 		t.Fatal(err)
 	}
-	if err := root.ApplyText(ctx, "/large", bytes.NewReader(make([]byte, size))); err != nil {
+	if err = root.ApplyText(ctx, "/large", bytes.NewReader(make([]byte, size))); err != nil {
 		t.Fatal(err)
 	}
 	rev, err := txn.Commit(ctx, nil, false)
@@ -60,5 +62,31 @@ func TestSendTextDeltaBoundsLargeFiles(t *testing.T) {
 	}
 	if file.total != size || file.maximum > delta.MaxWindowSize {
 		t.Fatalf("total=%d maximum=%d", file.total, file.maximum)
+	}
+}
+
+type corruptReportStream struct{}
+
+func (corruptReportStream) NextWindow() (*delta.Window, error) {
+	return nil, svn.Wrap(svn.ErrFSCorrupt, "truncated delta", io.EOF)
+}
+
+func TestSendReportWindows(t *testing.T) {
+	ctx := t.Context()
+	stop := errors.New("stop receiving windows")
+	handler := delta.WindowHandlerFunc(func(*delta.Window) error { return stop })
+	if err := sendReportWindows(ctx, delta.Windows(), handler); err != nil {
+		t.Fatalf("empty stream: %v", err)
+	}
+	if err := sendReportWindows(ctx, delta.Windows(delta.Window{}), handler); err != stop { //nolint:errorlint // The caller must receive the callback's stop sentinel, not a wrapper.
+		t.Fatalf("window callback: %v", err)
+	}
+	if err := sendReportWindows(ctx, corruptReportStream{}, handler); !errors.Is(err, svn.ErrFSCorrupt) || !errors.Is(err, io.EOF) || err.Error() != "truncated delta" {
+		t.Fatalf("corrupt EOF: %v", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := sendReportWindows(canceled, delta.Windows(), handler); err != context.Canceled { //nolint:errorlint // Check cancellation identity and precedence over EOF.
+		t.Fatalf("canceled stream: %v", err)
 	}
 }
