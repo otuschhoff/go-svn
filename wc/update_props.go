@@ -11,11 +11,47 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
+
+// mergeUpdateProperty reports whether the property needs a conflict record.
+func mergeUpdateProperty(merged, base, mine, theirs svn.Props, name string, accept ConflictChoice, state *byte) bool {
+	baseValue, baseOK := base[name]
+	mineValue, mineOK := mine[name]
+	theirsValue, theirsOK := theirs[name]
+	localChange := !propertyEqual(mineValue, mineOK, baseValue, baseOK)
+	incomingChange := !propertyEqual(theirsValue, theirsOK, baseValue, baseOK)
+	if incomingChange {
+		if localChange {
+			*state = 'G'
+		} else if *state == 0 {
+			*state = 'U'
+		}
+	}
+	if !localChange {
+		return false
+	}
+	if !incomingChange || propertyEqual(mineValue, mineOK, theirsValue, theirsOK) {
+		setPropertyValue(merged, name, mineValue, mineOK)
+		return false
+	}
+	if name == props.Mergeinfo && mineOK && theirsOK {
+		if value, ok := mergeinfo.CombineForked(baseValue, mineValue, theirsValue); ok {
+			merged[name] = value
+			return false
+		}
+	}
+	if accept == ConflictBase {
+		setPropertyValue(merged, name, baseValue, baseOK)
+	} else if accept != ConflictTheirs {
+		setPropertyValue(merged, name, mineValue, mineOK)
+	}
+	return accept == ConflictPostpone
+}
 
 func (database *Database) reconcileUpdateProperties(ctx context.Context, editor *updateEditor, editorPath string, kind svn.NodeKind, base, mine, theirs svn.Props, state *byte) error {
 	merged := theirs.Clone()
@@ -23,43 +59,17 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 	original := make(svn.Props)
 	mineConflict := make(svn.Props)
 	theirsConflict := make(svn.Props)
-	names := propertyNames(base, mine, theirs)
-	for _, name := range names {
+	for _, name := range propertyNames(base, mine, theirs) {
+		if !mergeUpdateProperty(merged, base, mine, theirs, name, editor.options.Accept, state) {
+			continue
+		}
+		conflicted[name] = nil
 		baseValue, baseOK := base[name]
+		setPropertyValue(original, name, baseValue, baseOK)
 		mineValue, mineOK := mine[name]
+		setPropertyValue(mineConflict, name, mineValue, mineOK)
 		theirsValue, theirsOK := theirs[name]
-		if !propertyEqual(theirsValue, theirsOK, baseValue, baseOK) {
-			if !propertyEqual(mineValue, mineOK, baseValue, baseOK) {
-				*state = 'G'
-			} else if *state == 0 {
-				*state = 'U'
-			}
-		}
-		switch {
-		case propertyEqual(mineValue, mineOK, baseValue, baseOK):
-		case propertyEqual(theirsValue, theirsOK, baseValue, baseOK), propertyEqual(mineValue, mineOK, theirsValue, theirsOK):
-			setPropertyValue(merged, name, mineValue, mineOK)
-		default:
-			if name == props.Mergeinfo && mineOK && theirsOK {
-				if value, ok := mergeinfo.CombineForked(baseValue, mineValue, theirsValue); ok {
-					merged[name] = value
-					continue
-				}
-			}
-			switch editor.options.Accept {
-			case ConflictBase:
-				setPropertyValue(merged, name, baseValue, baseOK)
-			case ConflictTheirs:
-			default:
-				setPropertyValue(merged, name, mineValue, mineOK)
-			}
-			if editor.options.Accept == ConflictPostpone {
-				conflicted[name] = nil
-				setPropertyValue(original, name, baseValue, baseOK)
-				setPropertyValue(mineConflict, name, mineValue, mineOK)
-				setPropertyValue(theirsConflict, name, theirsValue, theirsOK)
-			}
-		}
+		setPropertyValue(theirsConflict, name, theirsValue, theirsOK)
 	}
 	relpath := editor.relpath(editorPath)
 	parent := path.Dir(relpath)
@@ -68,13 +78,13 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 	}
 	if propsEqual(merged, theirs) && len(conflicted) == 0 {
 		_, err := database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET properties=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath)
-		return err
+		return errctx.Wrap("clear updated properties", err)
 	}
 	_, err := database.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE (wc_id, local_relpath, parent_relpath, properties)
 		VALUES (?, ?, ?, ?) ON CONFLICT(wc_id, local_relpath) DO UPDATE SET properties=excluded.properties`,
 		database.wcID, relpath, nullableParent(relpath, parent), propertyBytes(merged))
 	if err != nil || len(conflicted) == 0 {
-		return err
+		return errctx.Wrap("store updated properties", err)
 	}
 	*state = 'C'
 	baseName := relpath
@@ -97,27 +107,27 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 	return database.appendConflictRecord(ctx, editor, editorPath, kind, record)
 }
 
-// Include locally set and just-committed definitions even on an empty edit.
-// RefreshExternals registers definitions inherited by a repository copy.
-func (db *Database) RefreshExternals(ctx context.Context, targetPath string) error {
-	target, err := db.localRelpath(targetPath)
+// RefreshExternals registers inherited, locally set and just-committed
+// definitions even when the update editor received no changes.
+func (database *Database) RefreshExternals(ctx context.Context, targetPath string) error {
+	target, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
 	}
-	return db.collectExternals(ctx, target, "", "")
+	return database.collectExternals(ctx, target, "", "")
 }
 
-func (db *Database) collectExternals(ctx context.Context, target, base, anchor string) error {
-	rows, err := db.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),COALESCE(a.properties,n.properties)
+func (database *Database) collectExternals(ctx context.Context, target, base, anchor string) error {
+	rows, err := database.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),COALESCE(a.properties,n.properties)
  FROM NODES_CURRENT n LEFT JOIN ACTUAL_NODE a ON n.wc_id=a.wc_id AND n.local_relpath=a.local_relpath
  WHERE n.wc_id=? AND n.kind='dir' AND n.presence='normal'
  AND (n.local_relpath=? OR n.local_relpath LIKE ? ESCAPE '#')
  AND (instr(COALESCE(a.properties,n.properties),'svn:externals')>0 OR n.local_relpath IN
- (SELECT def_local_relpath FROM EXTERNALS WHERE wc_id=?))`, db.wcID, target, descendantPattern(target), db.wcID)
+ (SELECT def_local_relpath FROM EXTERNALS WHERE wc_id=?))`, database.wcID, target, descendantPattern(target), database.wcID)
 	if err != nil {
-		return err
+		return errctx.Wrap("query external definitions", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	type definition struct {
 		local, repos string
 		value        []byte
@@ -127,7 +137,7 @@ func (db *Database) collectExternals(ctx context.Context, target, base, anchor s
 		var d definition
 		var data []byte
 		if err := rows.Scan(&d.local, &d.repos, &data); err != nil {
-			return err
+			return errctx.Wrap("scan external definition", err)
 		}
 		properties, err := parseProperties(data)
 		if err != nil {
@@ -140,10 +150,10 @@ func (db *Database) collectExternals(ctx context.Context, target, base, anchor s
 		dirs = append(dirs, d)
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return errctx.Wrap("read external definitions", err)
 	}
 	for _, d := range dirs {
-		if err := db.recordUpdateExternals(ctx, d.local, d.repos, d.value); err != nil {
+		if err := database.recordUpdateExternals(ctx, d.local, d.repos, d.value); err != nil {
 			return err
 		}
 	}
@@ -174,7 +184,7 @@ func (database *Database) recordUpdateExternals(ctx context.Context, definitionP
 			def_revision=excluded.def_revision`, database.wcID, localRelpath, nullableParent(localRelpath, parent), database.repository.ID,
 			definitionPath, repositoryPath, externalRevisionValue(definition.OperativeRevision), externalRevisionValue(definition.PegRevision))
 		if err != nil {
-			return err
+			return errctx.Wrap("register external definition", err)
 		}
 	}
 	return nil
@@ -208,7 +218,7 @@ func (database *Database) appendConflictRecord(ctx context.Context, editor *upda
 	if len(data) != 0 {
 		parsed, err := skel.Parse(data)
 		if err != nil {
-			return err
+			return errctx.Wrap("parse existing conflict", err)
 		}
 		conflict = parsed
 	} else {
@@ -254,7 +264,7 @@ func (database *Database) storeConflict(ctx context.Context, relpath string, con
 	conflict.Children[1].Children = append(conflict.Children[1].Children, record)
 	serialized, err := conflict.MarshalBinary()
 	if err != nil {
-		return err
+		return errctx.Wrap("encode conflict", err)
 	}
 	parent := path.Dir(relpath)
 	if parent == "." {
@@ -263,7 +273,7 @@ func (database *Database) storeConflict(ctx context.Context, relpath string, con
 	_, err = database.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE (wc_id, local_relpath, parent_relpath, conflict_data)
 		VALUES (?, ?, ?, ?) ON CONFLICT(wc_id, local_relpath) DO UPDATE SET conflict_data=excluded.conflict_data`,
 		database.wcID, relpath, nullableParent(relpath, parent), serialized)
-	return err
+	return errctx.Wrap("store conflict", err)
 }
 
 func (database *Database) recordTreeConflict(ctx context.Context, editor *updateEditor, editorPath string, kind svn.NodeKind, reason, action string) error {
