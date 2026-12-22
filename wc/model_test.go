@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	_ "github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/svn"
@@ -69,11 +70,11 @@ func TestReferenceWorkingModel(t *testing.T) {
 	}
 	runCommand(t, svnmucc, "-U", repositoryURL, "put", remotePath, "trunk/remote.txt", "put", remotePath, "trunk/remote-mod.txt", "rm", "trunk/remote-del.txt", "-m", "remote change")
 
-	database, err := Open(context.Background(), filepath.Join(workingPath, "b.txt"), Options{})
+	database, err := Open(t.Context(), filepath.Join(workingPath, "b.txt"), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer testutil.Close(t, database)
 	if database.RootPath() != workingPath || database.RepositoryRoot() != repositoryURL || database.RepositoryUUID() == "" {
 		t.Fatalf("root metadata = %q, %q, %q", database.RootPath(), database.RepositoryRoot(), database.RepositoryUUID())
 	}
@@ -94,9 +95,9 @@ func TestReferenceWorkingModel(t *testing.T) {
 		{"replace.txt", ScheduleReplace, false, "", "", ""},
 	}
 	for _, test := range tests {
-		info, err := database.Info(context.Background(), filepath.Join(workingPath, test.name))
-		if err != nil {
-			t.Fatalf("Info(%s): %v", test.name, err)
+		info, infoErr := database.Info(t.Context(), filepath.Join(workingPath, test.name))
+		if infoErr != nil {
+			t.Fatalf("Info(%s): %v", test.name, infoErr)
 		}
 		if info.Schedule != test.schedule || info.Copied != test.copied || info.MovedFrom != test.movedFrom || info.MovedTo != test.movedTo || info.Changelist != test.changelist {
 			t.Errorf("Info(%s) = schedule %s copied %t moved-from %q moved-to %q changelist %q", test.name, info.Schedule, info.Copied, info.MovedFrom, info.MovedTo, info.Changelist)
@@ -105,25 +106,25 @@ func TestReferenceWorkingModel(t *testing.T) {
 			t.Errorf("copy source = %q@%d", info.CopyFromPath, info.CopyFromRevision)
 		}
 	}
-	deletedInfo, err := database.Info(context.Background(), filepath.Join(workingPath, "a.txt"))
+	deletedInfo, err := database.Info(t.Context(), filepath.Join(workingPath, "a.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if deletedInfo.RepositoryPath != "trunk/a.txt" || deletedInfo.Revision != 1 || deletedInfo.Checksum == nil {
 		t.Fatalf("deleted metadata = repository path %q, revision %d, checksum %#v", deletedInfo.RepositoryPath, deletedInfo.Revision, deletedInfo.Checksum)
 	}
-	bInfo, err := database.Info(context.Background(), filepath.Join(workingPath, "b.txt"))
+	bInfo, err := database.Info(t.Context(), filepath.Join(workingPath, "b.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(bInfo.WorkingProperties["custom"]) != "value" || string(bInfo.BaseProperties["svn:eol-style"]) != "CRLF" || bInfo.BaseProperties["custom"] != nil {
 		t.Fatalf("working props = %v, base props = %v", bInfo.WorkingProperties, bInfo.BaseProperties)
 	}
-	value, found, err := database.PropGet(context.Background(), filepath.Join(workingPath, "b.txt"), "custom", PropertiesWorking)
+	value, found, err := database.PropGet(t.Context(), filepath.Join(workingPath, "b.txt"), "custom", PropertiesWorking)
 	if err != nil || !found || string(value) != "value" {
 		t.Fatalf("working PropGet = %q, %t, %v", value, found, err)
 	}
-	_, found, err = database.PropGet(context.Background(), filepath.Join(workingPath, "b.txt"), "custom", PropertiesBase)
+	_, found, err = database.PropGet(t.Context(), filepath.Join(workingPath, "b.txt"), "custom", PropertiesBase)
 	if err != nil || found {
 		t.Fatalf("base PropGet custom found = %t, error = %v", found, err)
 	}
@@ -136,39 +137,39 @@ func TestReferenceWorkingModel(t *testing.T) {
 	if bInfo.Lock == nil || bInfo.Lock.Token == "" || bInfo.Lock.Comment != "test lock" {
 		t.Fatalf("b.txt lock = %#v", bInfo.Lock)
 	}
-	pristine, err := database.OpenPristine(context.Background(), *bInfo.Checksum)
+	pristine, err := database.OpenPristine(t.Context(), *bInfo.Checksum)
 	if err != nil {
 		t.Fatal(err)
 	}
 	contents, err := io.ReadAll(pristine)
-	pristine.Close()
+	testutil.Close(t, pristine)
 	if err != nil || string(contents) != "beta\n" {
 		t.Fatalf("pristine = %q, error = %v", contents, err)
 	}
-	translated, err := database.OpenTranslatedTextBase(context.Background(), filepath.Join(workingPath, "b.txt"))
+	translated, err := database.OpenTranslatedTextBase(t.Context(), filepath.Join(workingPath, "b.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	contents, err = io.ReadAll(translated)
-	translated.Close()
+	testutil.Close(t, translated)
 	if err != nil || string(contents) != "beta\r\n" {
 		t.Fatalf("translated text base = %q, error = %v", contents, err)
 	}
 	recorder := &reportRecorder{}
-	if err := database.Crawl(context.Background(), workingPath, svn.DepthInfinity, recorder); err != nil {
+	if err = database.Crawl(t.Context(), workingPath, svn.DepthInfinity, recorder); err != nil {
 		t.Fatal(err)
 	}
 	if !recorder.finished || recorder.aborted || len(recorder.calls) != 2 || recorder.calls[0].path != "" || recorder.calls[0].revision != 1 || recorder.calls[1].path != "b.txt" || recorder.calls[1].lockToken != bInfo.Lock.Token {
 		t.Fatalf("crawl calls = %#v, finished=%t aborted=%t", recorder.calls, recorder.finished, recorder.aborted)
 	}
-	if err := os.WriteFile(filepath.Join(workingPath, "b.txt"), []byte("beta changed\n"), 0o666); err != nil {
+	if err = os.WriteFile(filepath.Join(workingPath, "b.txt"), []byte("beta changed\n"), 0o666); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(workingPath, "new.txt")); err != nil {
+	if err = os.Remove(filepath.Join(workingPath, "new.txt")); err != nil {
 		t.Fatal(err)
 	}
 	statuses := make(map[string]*Status)
-	err = database.Status(context.Background(), workingPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true, NoIgnore: true}, func(status *Status) error {
+	err = database.Status(t.Context(), workingPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true, NoIgnore: true}, func(status *Status) error {
 		statuses[status.RelativePath] = status
 		return nil
 	})
@@ -191,15 +192,15 @@ func TestReferenceWorkingModel(t *testing.T) {
 		t.Fatalf("copy/move status = copied %t, moved-to %q, moved-from %q", statuses["copied.txt"].Copied, statuses["dir"].MovedTo, statuses["moved-dir"].MovedFrom)
 	}
 	foundDiff := false
-	if err := database.Diff(context.Background(), filepath.Join(workingPath, "b.txt"), svn.DepthEmpty, func(_ context.Context, difference *Difference) error {
+	if err = database.Diff(t.Context(), filepath.Join(workingPath, "b.txt"), svn.DepthEmpty, func(_ context.Context, difference *Difference) error {
 		foundDiff = true
-		base, err := io.ReadAll(difference.Base)
-		if err != nil {
-			return err
+		base, readErr := io.ReadAll(difference.Base)
+		if readErr != nil {
+			return readErr
 		}
-		working, err := io.ReadAll(difference.Working)
-		if err != nil {
-			return err
+		working, readErr := io.ReadAll(difference.Working)
+		if readErr != nil {
+			return readErr
 		}
 		if string(base) != "beta\n" || string(working) != "beta changed\n" || string(difference.WorkingProperties["custom"]) != "value" {
 			t.Fatalf("diff base=%q working=%q properties=%v", base, working, difference.WorkingProperties)
@@ -211,14 +212,14 @@ func TestReferenceWorkingModel(t *testing.T) {
 	if !foundDiff {
 		t.Fatal("modified file was omitted from diff")
 	}
-	if err := database.Diff(context.Background(), filepath.Join(workingPath, "replace.txt"), svn.DepthEmpty, func(_ context.Context, difference *Difference) error {
-		base, err := io.ReadAll(difference.Base)
-		if err != nil {
-			return err
+	if err = database.Diff(t.Context(), filepath.Join(workingPath, "replace.txt"), svn.DepthEmpty, func(_ context.Context, difference *Difference) error {
+		base, readErr := io.ReadAll(difference.Base)
+		if readErr != nil {
+			return readErr
 		}
-		working, err := io.ReadAll(difference.Working)
-		if err != nil {
-			return err
+		working, readErr := io.ReadAll(difference.Working)
+		if readErr != nil {
+			return readErr
 		}
 		if string(base) != "alpha\n" || string(working) != "replacement\n" {
 			t.Fatalf("replacement diff base=%q working=%q", base, working)
@@ -227,13 +228,13 @@ func TestReferenceWorkingModel(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	session, _, err := ra.Open(context.Background(), repositoryURL+"/trunk", nil)
+	session, _, err := ra.Open(t.Context(), repositoryURL+"/trunk", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	remoteStatuses := make(map[string]*Status)
-	err = database.Status(context.Background(), workingPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true, ShowUpdates: true, Session: session}, func(status *Status) error {
+	err = database.Status(t.Context(), workingPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true, ShowUpdates: true, Session: session}, func(status *Status) error {
 		remoteStatuses[status.RelativePath] = status
 		return nil
 	})
@@ -283,13 +284,13 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 	runCommand(t, svnTool, "checkout", "--quiet", rootURL+"/trunk", workingPath)
 	runCommand(t, svnTool, "switch", "--quiet", "--ignore-ancestry", rootURL+"/branch/dir", filepath.Join(workingPath, "dir"))
 
-	database, err := Open(context.Background(), filepath.Join(workingPath, "dir", "file.txt"), Options{})
+	database, err := Open(t.Context(), filepath.Join(workingPath, "dir", "file.txt"), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer testutil.Close(t, database)
 	statuses := make(map[string]*Status)
-	if err := database.Status(context.Background(), workingPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *Status) error {
+	if err = database.Status(t.Context(), workingPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *Status) error {
 		statuses[status.RelativePath] = status
 		return nil
 	}); err != nil {
@@ -302,7 +303,7 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 		t.Fatalf("directory external statuses: root=%#v child=%#v", statuses["ext"], statuses["ext/external.txt"])
 	}
 	switchedReport := &reportRecorder{}
-	if err := database.Crawl(context.Background(), workingPath, svn.DepthInfinity, switchedReport); err != nil {
+	if err = database.Crawl(t.Context(), workingPath, svn.DepthInfinity, switchedReport); err != nil {
 		t.Fatal(err)
 	}
 	foundSwitch := false
@@ -312,112 +313,112 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 	if !foundSwitch {
 		t.Fatalf("switched crawl calls = %#v", switchedReport.calls)
 	}
-	linkInfo, err := database.Info(context.Background(), filepath.Join(workingPath, "link"))
+	linkInfo, err := database.Info(t.Context(), filepath.Join(workingPath, "link"))
 	if err != nil || linkInfo.Kind != svn.NodeFile {
 		t.Fatalf("special link info = %#v, error = %v", linkInfo, err)
 	}
-	translatedLink, err := database.OpenTranslatedTextBase(context.Background(), filepath.Join(workingPath, "link"))
+	translatedLink, err := database.OpenTranslatedTextBase(t.Context(), filepath.Join(workingPath, "link"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	linkTarget, err := io.ReadAll(translatedLink)
-	translatedLink.Close()
+	testutil.Close(t, translatedLink)
 	if err != nil || string(linkTarget) != "missing-target" {
 		t.Fatalf("translated special = %q, error = %v", linkTarget, err)
 	}
 	t.Run("changed-special", func(t *testing.T) {
-		if err := os.Remove(filepath.Join(workingPath, "link")); err != nil {
-			t.Fatal(err)
+		if removeErr := os.Remove(filepath.Join(workingPath, "link")); removeErr != nil {
+			t.Fatal(removeErr)
 		}
-		if err := os.Symlink("changed-target", filepath.Join(workingPath, "link")); err != nil {
+		if symlinkErr := os.Symlink("changed-target", filepath.Join(workingPath, "link")); symlinkErr != nil {
 			if runtime.GOOS == "windows" {
-				t.Skipf("symlinks unavailable: %v", err)
+				t.Skipf("symlinks unavailable: %v", symlinkErr)
 			}
-			t.Fatal(err)
+			t.Fatal(symlinkErr)
 		}
 		var linkStatus *Status
-		if err := database.Status(context.Background(), filepath.Join(workingPath, "link"), StatusOptions{Depth: svn.DepthEmpty, Verbose: true}, func(status *Status) error {
+		if statusErr := database.Status(t.Context(), filepath.Join(workingPath, "link"), StatusOptions{Depth: svn.DepthEmpty, Verbose: true}, func(status *Status) error {
 			linkStatus = status
 			return nil
-		}); err != nil {
-			t.Fatal(err)
+		}); statusErr != nil {
+			t.Fatal(statusErr)
 		}
 		if linkStatus == nil || linkStatus.NodeStatus != StatusModified {
 			t.Fatalf("changed special status = %#v", linkStatus)
 		}
 	})
-	externals, err := database.Externals(context.Background())
+	externals, err := database.Externals(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(externals) != 2 {
 		t.Fatalf("externals = %#v", externals)
 	}
-	fileExternal, err := database.Info(context.Background(), filepath.Join(workingPath, "file-ext"))
+	fileExternal, err := database.Info(t.Context(), filepath.Join(workingPath, "file-ext"))
 	if err != nil || !fileExternal.FileExternal {
 		t.Fatalf("file external = %#v, error = %v", fileExternal, err)
 	}
-	externalRoot, err := FindRoot(context.Background(), filepath.Join(workingPath, "ext", "external.txt"))
+	externalRoot, err := FindRoot(t.Context(), filepath.Join(workingPath, "ext", "external.txt"))
 	if err != nil || externalRoot != filepath.Join(workingPath, "ext") {
 		t.Fatalf("external root = %q, error = %v", externalRoot, err)
 	}
 	runCommand(t, svnTool, "checkout", "--quiet", rootURL+"/trunk/dir", inheritedPath)
-	inheritedDatabase, err := Open(context.Background(), inheritedPath, Options{})
+	inheritedDatabase, err := Open(t.Context(), inheritedPath, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer inheritedDatabase.Close()
-	inherited, err := inheritedDatabase.InheritedPropList(context.Background(), inheritedPath)
+	defer testutil.Close(t, inheritedDatabase)
+	inherited, err := inheritedDatabase.InheritedPropList(t.Context(), inheritedPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(inherited) != 1 || inherited[0].RepositoryPath != "trunk" || string(inherited[0].Properties["custom:inherited"]) != "value" {
 		t.Fatalf("inherited properties = %#v", inherited)
 	}
-	cached, err := inheritedDatabase.InheritedPropList(context.Background(), inheritedPath)
+	cached, err := inheritedDatabase.InheritedPropList(t.Context(), inheritedPath)
 	if err != nil || len(cached) != 1 || string(cached[0].Properties["custom:inherited"]) != "value" {
 		t.Fatalf("cached inherited properties = %#v, error = %v", cached, err)
 	}
 
 	runCommand(t, svnTool, "checkout", "--quiet", "--depth", "files", rootURL+"/trunk", sparsePath)
-	sparse, err := Open(context.Background(), sparsePath, Options{})
+	sparse, err := Open(t.Context(), sparsePath, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sparse.Close()
-	rootInfo, err := sparse.Info(context.Background(), sparsePath)
+	defer testutil.Close(t, sparse)
+	rootInfo, err := sparse.Info(t.Context(), sparsePath)
 	if err != nil || rootInfo.Depth != svn.DepthFiles {
 		t.Fatalf("sparse root = %#v, error = %v", rootInfo, err)
 	}
-	if _, err := sparse.Info(context.Background(), filepath.Join(sparsePath, "dir")); !errors.Is(err, svn.ErrWCPathNotFound) {
-		t.Fatalf("unmaterialized sparse child error = %v", err)
+	if _, childErr := sparse.Info(t.Context(), filepath.Join(sparsePath, "dir")); !errors.Is(childErr, svn.ErrWCPathNotFound) {
+		t.Fatalf("unmaterialized sparse child error = %v", childErr)
 	}
 	for _, depth := range []svn.Depth{svn.DepthEmpty, svn.DepthImmediates, svn.DepthInfinity} {
 		depthPath := filepath.Join(temporary, "depth-"+depth.String())
 		runCommand(t, svnTool, "checkout", "--quiet", "--depth", depth.String(), rootURL+"/trunk", depthPath)
-		depthDatabase, err := Open(context.Background(), depthPath, Options{})
-		if err != nil {
-			t.Fatal(err)
+		depthDatabase, openErr := Open(t.Context(), depthPath, Options{})
+		if openErr != nil {
+			t.Fatal(openErr)
 		}
-		depthInfo, err := depthDatabase.Info(context.Background(), depthPath)
+		depthInfo, infoErr := depthDatabase.Info(t.Context(), depthPath)
 		closeErr := depthDatabase.Close()
-		if err != nil || closeErr != nil || depthInfo.Depth != depth {
-			t.Fatalf("depth %s root = %#v, info error = %v, close error = %v", depth, depthInfo, err, closeErr)
+		if infoErr != nil || closeErr != nil || depthInfo.Depth != depth {
+			t.Fatalf("depth %s root = %#v, info error = %v, close error = %v", depth, depthInfo, infoErr, closeErr)
 		}
 	}
 	runCommand(t, svnTool, "checkout", "--quiet", rootURL+"/trunk", excludedPath)
 	runCommand(t, svnTool, "update", "--quiet", "--set-depth", "exclude", filepath.Join(excludedPath, "dir"))
-	excluded, err := Open(context.Background(), excludedPath, Options{})
+	excluded, err := Open(t.Context(), excludedPath, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer excluded.Close()
-	dirInfo, err := excluded.Info(context.Background(), filepath.Join(excludedPath, "dir"))
+	defer testutil.Close(t, excluded)
+	dirInfo, err := excluded.Info(t.Context(), filepath.Join(excludedPath, "dir"))
 	if err != nil || dirInfo.Presence != PresenceExcluded {
 		t.Fatalf("explicitly excluded dir = %#v, error = %v", dirInfo, err)
 	}
 	excludedStatuses := make(map[string]*Status)
-	if err := excluded.Status(context.Background(), excludedPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *Status) error {
+	if err = excluded.Status(t.Context(), excludedPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *Status) error {
 		excludedStatuses[status.RelativePath] = status
 		return nil
 	}); err != nil {
@@ -431,28 +432,28 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writable.Exec(`UPDATE NODES SET presence = 'incomplete' WHERE local_relpath = 'dir' AND op_depth = 0`); err != nil {
-		writable.Close()
+	if _, err = writable.ExecContext(t.Context(), `UPDATE NODES SET presence = 'incomplete' WHERE local_relpath = 'dir' AND op_depth = 0`); err != nil {
+		testutil.Close(t, writable)
 		t.Fatal(err)
 	}
-	if _, err := writable.Exec(`INSERT INTO WC_LOCK (wc_id, local_dir_relpath, locked_levels) VALUES (1, '', -1)`); err != nil {
-		writable.Close()
+	if _, err = writable.ExecContext(t.Context(), `INSERT INTO WC_LOCK (wc_id, local_dir_relpath, locked_levels) VALUES (1, '', -1)`); err != nil {
+		testutil.Close(t, writable)
 		t.Fatal(err)
 	}
-	if err := writable.Close(); err != nil {
+	if err = writable.Close(); err != nil {
 		t.Fatal(err)
 	}
-	incomplete, err := Open(context.Background(), incompletePath, Options{})
+	incomplete, err := Open(t.Context(), incompletePath, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer incomplete.Close()
-	incompleteInfo, err := incomplete.Info(context.Background(), filepath.Join(incompletePath, "dir"))
+	defer testutil.Close(t, incomplete)
+	incompleteInfo, err := incomplete.Info(t.Context(), filepath.Join(incompletePath, "dir"))
 	if err != nil || incompleteInfo.Presence != PresenceIncomplete {
 		t.Fatalf("incomplete dir = %#v, error = %v", incompleteInfo, err)
 	}
 	incompleteStatuses := make(map[string]*Status)
-	if err := incomplete.Status(context.Background(), incompletePath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *Status) error {
+	if err = incomplete.Status(t.Context(), incompletePath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *Status) error {
 		incompleteStatuses[status.RelativePath] = status
 		return nil
 	}); err != nil {
@@ -462,7 +463,7 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 		t.Fatalf("incomplete/locked status = %#v", incompleteStatuses["dir"])
 	}
 	incompleteReport := &reportRecorder{}
-	if err := incomplete.Crawl(context.Background(), incompletePath, svn.DepthInfinity, incompleteReport); err != nil {
+	if err = incomplete.Crawl(t.Context(), incompletePath, svn.DepthInfinity, incompleteReport); err != nil {
 		t.Fatal(err)
 	}
 	foundStartEmpty := false
@@ -504,12 +505,12 @@ func TestReferenceConflicts(t *testing.T) {
 	runCommand(t, svnmucc, "-U", rootURL, "put", remotePath, "trunk/file", "propset", "shared", "remote", "trunk/file", "rm", "trunk/tree", "-m", "conflicts")
 	runCommand(t, svnTool, "update", "--quiet", "--accept", "postpone", "--non-interactive", workingPath)
 
-	database, err := Open(context.Background(), workingPath, Options{})
+	database, err := Open(t.Context(), workingPath, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
-	fileInfo, err := database.Info(context.Background(), filepath.Join(workingPath, "file"))
+	defer testutil.Close(t, database)
+	fileInfo, err := database.Info(t.Context(), filepath.Join(workingPath, "file"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +522,7 @@ func TestReferenceConflicts(t *testing.T) {
 			t.Fatalf("conflict marker is not absolute: %q", marker)
 		}
 	}
-	treeInfo, err := database.Info(context.Background(), filepath.Join(workingPath, "tree"))
+	treeInfo, err := database.Info(t.Context(), filepath.Join(workingPath, "tree"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -529,7 +530,7 @@ func TestReferenceConflicts(t *testing.T) {
 		t.Fatalf("tree conflict = %#v", treeInfo.Conflict)
 	}
 	statuses := make(map[string]*Status)
-	if err := database.Status(context.Background(), workingPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *Status) error {
+	if err = database.Status(t.Context(), workingPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *Status) error {
 		statuses[status.RelativePath] = status
 		return nil
 	}); err != nil {
@@ -600,7 +601,12 @@ func requireTool(t *testing.T, name string) string {
 
 func runCommand(t *testing.T, name string, arguments ...string) {
 	t.Helper()
-	if output, err := exec.Command(name, arguments...).CombinedOutput(); err != nil {
+	cmd, err := testutil.SVNCommand(t.Context(), name, arguments...)
+	if err != nil {
+		t.Fatalf("%s %v: %v", name, arguments, err)
+	}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("%s %v: %v\n%s", name, arguments, err, output)
 	}
 }
