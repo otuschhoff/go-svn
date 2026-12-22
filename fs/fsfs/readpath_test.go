@@ -38,7 +38,9 @@ func checkoutRepo(t testing.TB, files int) *FS {
 		if err := root.MakeFile(ctx, name); err != nil {
 			t.Fatal(err)
 		}
-		random.Read(data)
+		if _, err := random.Read(data); err != nil {
+			t.Fatal(err)
+		}
 		if err := root.ApplyText(ctx, name, bytes.NewReader(data)); err != nil {
 			t.Fatal(err)
 		}

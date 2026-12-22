@@ -480,7 +480,11 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer lock.Release(ctx)
+				defer func() {
+					if releaseErr := lock.Release(ctx); releaseErr != nil {
+						t.Errorf("release working copy lock: %v", releaseErr)
+					}
+				}()
 				if _, err := client.New(nil).Commit(ctx, w, wc.CommitOptions{Depth: svn.DepthInfinity}); !errors.Is(err, svn.ErrWCLocked) {
 					t.Fatalf("locked commit: %v", err)
 				}

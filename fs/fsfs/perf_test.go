@@ -73,7 +73,7 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 	})
 	tx, err := f.BeginTxn(ctx, 3)
 	check(err)
-	defer tx.Abort(ctx)
+	defer abortTxn(b, tx)
 	t := tx.(*Transaction)
 	b.Run("LookupMiss", func(b *testing.B) {
 		candidate := repCandidate{rep: &Representation{SHA1: "absent"}}
@@ -99,7 +99,7 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 	b.Run("Merge", func(b *testing.B) {
 		other, err := f.BeginTxn(ctx, 0)
 		check(err)
-		defer other.Abort(ctx)
+		defer abortTxn(b, other)
 		local := other.(*Transaction)
 		for i := range 1024 {
 			local.changes[fmt.Sprintf("/local%d", i)] = fs.PathChange{Kind: fs.ChangeAdd}

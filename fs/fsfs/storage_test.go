@@ -23,7 +23,7 @@ func TestProtoStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer txn.Abort(ctx)
+	defer abortTxn(t, txn)
 	r, err := txn.Root(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func TestInterruptedProtoWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer txn.Abort(ctx)
+	defer abortTxn(t, txn)
 	r, err := txn.Root(ctx)
 	if err != nil {
 		t.Fatal(err)

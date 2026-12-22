@@ -12,8 +12,16 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func abortTxn(t testing.TB, txn fs.Txn) {
+	t.Helper()
+	if err := txn.Abort(t.Context()); err != nil {
+		t.Errorf("abort transaction %s: %v", txn.Name(), err)
+	}
+}
 
 func TestTransactionLifecycleWithSVNAdmin(t *testing.T) {
 	svnadmin, err := exec.LookPath("svnadmin")
@@ -75,7 +83,7 @@ func TestLiveTransactionWithSVNLook(t *testing.T) {
 				t.Fatal(err)
 			}
 			transaction := transactionValue.(*Transaction)
-			defer transaction.Abort(t.Context())
+			defer abortTxn(t, transaction)
 			rootValue, err := transaction.Root(context.Background())
 			if err != nil {
 				t.Fatal(err)

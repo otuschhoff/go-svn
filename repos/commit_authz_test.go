@@ -51,7 +51,11 @@ func TestCommitAuthz(t *testing.T) {
 	denied = request{}
 	ed, err := repo.GetCommitEditor(ctx, opts)
 	check(err)
-	defer ed.AbortEdit(ctx)
+	defer func() {
+		if abortErr := ed.AbortEdit(ctx); abortErr != nil {
+			t.Errorf("abort edit: %v", abortErr)
+		}
+	}()
 	root, err := ed.OpenRoot(ctx, 1)
 	check(err)
 	expect(global)

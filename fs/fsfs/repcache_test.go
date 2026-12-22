@@ -129,7 +129,7 @@ func TestRepCacheRows(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer tx.Abort(ctx)
+			defer abortTxn(t, tx)
 			root, err := tx.Root(ctx)
 			if err != nil {
 				t.Fatal(err)

@@ -1755,7 +1755,11 @@ func TestParityEdges(t *testing.T) {
 		if err := os.Rename(name, name+".offline"); err != nil {
 			t.Fatal(err)
 		}
-		defer os.Rename(name+".offline", name)
+		defer func() {
+			if err := os.Rename(name+".offline", name); err != nil {
+				t.Error(err)
+			}
+		}()
 		if got := runCLI(t, "cat", "wc/dir/file@BASE"); got != "wc\n" {
 			t.Fatal(got)
 		}
@@ -1777,11 +1781,19 @@ func TestParityEdges(t *testing.T) {
 		if err := os.Rename("wc/dir", "saved"); err != nil {
 			t.Fatal(err)
 		}
-		defer os.Rename("saved", "wc/dir")
+		defer func() {
+			if err := os.Rename("saved", "wc/dir"); err != nil {
+				t.Error(err)
+			}
+		}()
 		if err := os.WriteFile("wc/dir", nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		defer os.Remove("wc/dir")
+		defer func() {
+			if err := os.Remove("wc/dir"); err != nil {
+				t.Error(err)
+			}
+		}()
 		if got := runCLI(t, "st", "wc"); !strings.Contains(got, "~") {
 			t.Fatal(got)
 		}

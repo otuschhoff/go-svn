@@ -18,7 +18,11 @@ func TestRejectBackpaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ed.AbortEdit(ctx)
+	defer func() {
+		if abortErr := ed.AbortEdit(ctx); abortErr != nil {
+			t.Errorf("abort edit: %v", abortErr)
+		}
+	}()
 	root, err := ed.OpenRoot(ctx, 0)
 	if err != nil {
 		t.Fatal(err)
