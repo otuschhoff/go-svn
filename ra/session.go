@@ -16,7 +16,7 @@ import (
 )
 
 // Session provides repository access relative to a URL that Reparent can change.
-type Session interface {
+type Session interface { //nolint:interfacebloat // Open returns the same public session contract for all RA drivers.
 	URL() string
 	Reparent(context.Context, string) error
 	RepositoryRoot(context.Context) (string, error)
