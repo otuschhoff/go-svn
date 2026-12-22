@@ -20,34 +20,15 @@ import (
 )
 
 type property struct {
-	Name  xml.Name
-	Attr  []xml.Attr
-	Text  string `xml:",chardata"`
-	Inner string `xml:",innerxml"`
-	Href  string `xml:"href"`
+	XMLName xml.Name
+	Attr    []xml.Attr `xml:",any,attr"`
+	Text    string     `xml:",chardata"`
+	Inner   string     `xml:",innerxml"`
+	Href    string     `xml:"href"`
 }
 
-type propertySet struct{ Values []property }
-
-func (set *propertySet) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
-	for {
-		token, err := decoder.Token()
-		if err != nil {
-			return err
-		}
-		switch value := token.(type) {
-		case xml.StartElement:
-			item := property{Name: value.Name, Attr: append([]xml.Attr(nil), value.Attr...)}
-			if err := decoder.DecodeElement(&item, &value); err != nil {
-				return err
-			}
-			set.Values = append(set.Values, item)
-		case xml.EndElement:
-			if value.Name == start.Name {
-				return nil
-			}
-		}
-	}
+type propertySet struct {
+	Values []property `xml:",any"`
 }
 
 type propstat struct {
@@ -192,13 +173,13 @@ func (session *Session) legacyLatestRevision(ctx context.Context) (svn.Revnum, e
 	if len(responses) == 0 {
 		return svn.InvalidRevnum, malformed("baseline PROPFIND returned no responses")
 	}
-	property, ok := findProperty(successfulProperties(responses[0]), nsDAV, "version-name")
+	prop, ok := findProperty(successfulProperties(responses[0]), nsDAV, "version-name")
 	if !ok {
 		return svn.InvalidRevnum, malformed("baseline version-name is missing")
 	}
-	value, err := strconv.ParseInt(strings.TrimSpace(property.Text), 10, 64)
+	value, err := strconv.ParseInt(strings.TrimSpace(prop.Text), 10, 64)
 	if err != nil || value < 0 {
-		return svn.InvalidRevnum, malformed("invalid baseline version-name %q", property.Text)
+		return svn.InvalidRevnum, malformed("invalid baseline version-name %q", prop.Text)
 	}
 	return svn.Revnum(value), nil
 }
@@ -255,8 +236,9 @@ func responsePropertyHref(responses []propResponse, space, local string) (string
 	if len(responses) == 0 {
 		return "", false
 	}
-	property, ok := findProperty(successfulProperties(responses[0]), space, local)
-	return strings.TrimSpace(property.Href), ok && strings.TrimSpace(property.Href) != ""
+	prop, ok := findProperty(successfulProperties(responses[0]), space, local)
+	href := strings.TrimSpace(prop.Href)
+	return href, ok && href != ""
 }
 
 func appendURLPath(rawURL string, elements ...string) string {
@@ -282,7 +264,7 @@ func successfulProperties(response propResponse) []property {
 
 func findProperty(properties []property, space, local string) (property, bool) {
 	for _, value := range properties {
-		if value.Name.Space == space && value.Name.Local == local {
+		if value.XMLName.Space == space && value.XMLName.Local == local {
 			return value, true
 		}
 	}
@@ -292,7 +274,7 @@ func findProperty(properties []property, space, local string) (property, bool) {
 func versionedProps(properties []property) (svn.Props, error) {
 	result := make(svn.Props)
 	for _, value := range properties {
-		name := davxml.PropertyName(value.Name)
+		name := davxml.PropertyName(value.XMLName)
 		if name == "" {
 			continue
 		}
@@ -317,10 +299,9 @@ func direntFromProperties(name string, properties []property) (*svn.Dirent, erro
 	if !ok {
 		return nil, malformed("resource %s has no type", name)
 	}
+	entry.Kind = svn.NodeFile
 	if strings.Contains(resource.Inner, "collection") {
 		entry.Kind = svn.NodeDir
-	} else {
-		entry.Kind = svn.NodeFile
 	}
 	if value, ok := findProperty(properties, nsDAV, "getcontentlength"); ok && strings.TrimSpace(value.Text) != "" {
 		size, err := strconv.ParseInt(strings.TrimSpace(value.Text), 10, 64)
@@ -346,16 +327,20 @@ func direntFromProperties(name string, properties []property) (*svn.Dirent, erro
 	if value, ok := findProperty(properties, nsDAV, "creator-displayname"); ok {
 		entry.LastAuthor = value.Text
 	}
-	if value, ok := findProperty(properties, nsDAVSVN, "deadprop-count"); ok {
-		entry.HasProps = strings.TrimSpace(value.Text) != "0"
-	} else {
-		props, err := versionedProps(properties)
-		if err != nil {
-			return nil, err
-		}
-		entry.HasProps = len(props) > 0
+	hasProps, err := hasVersionedProps(properties)
+	if err != nil {
+		return nil, err
 	}
+	entry.HasProps = hasProps
 	return entry, nil
+}
+
+func hasVersionedProps(properties []property) (bool, error) {
+	if value, ok := findProperty(properties, nsDAVSVN, "deadprop-count"); ok {
+		return strings.TrimSpace(value.Text) != "0", nil
+	}
+	props, err := versionedProps(properties)
+	return len(props) > 0, err
 }
 
 func maskDirent(entry svn.Dirent, fields svn.DirentFields) svn.Dirent {

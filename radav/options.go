@@ -13,6 +13,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// ServerInfo describes the repository and DAV endpoints advertised by OPTIONS.
 type ServerInfo struct {
 	RepositoryRoot string
 	UUID           string
@@ -27,15 +28,6 @@ type ServerInfo struct {
 	BulkUpdates    string
 	SupportedPosts map[string]bool
 	Capabilities   map[ra.Capability]bool
-}
-
-var capabilityURIs = map[string]ra.Capability{
-	"replay-rev-resource": "replay-rev-resource",
-	"depth":               ra.CapabilityDepth, "mergeinfo": ra.CapabilityMergeinfo,
-	"log-revprops": ra.CapabilityLogRevprops, "partial-replay": ra.CapabilityPartialReplay,
-	"atomic-revprops": ra.CapabilityAtomicRevprops, "inherited-props": ra.CapabilityInheritedProps,
-	"ephemeral-txnprops": ra.CapabilityEphemeralTxnprops, "reverse-file-revs": ra.CapabilityFileRevsReverse,
-	"list": ra.CapabilityList, "svndiff1": ra.CapabilitySvndiff1, "svndiff2": ra.CapabilitySvndiff2,
 }
 
 func discover(ctx context.Context, transport *transport, rawURL string) (ServerInfo, string, error) {
@@ -54,7 +46,8 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 		RevRootStub: response.Header.Get(davxml.RevRootStub), RevStub: response.Header.Get(davxml.RevStub),
 		TxnRootStub: response.Header.Get(davxml.TxnRootStub), TxnStub: response.Header.Get(davxml.TxnStub),
 		VTxnRootStub: response.Header.Get(davxml.VTxnRootStub), VTxnStub: response.Header.Get(davxml.VTxnStub),
-		BulkUpdates: response.Header.Get(davxml.AllowBulkUpdates), SupportedPosts: make(map[string]bool), Capabilities: make(map[ra.Capability]bool),
+		BulkUpdates: response.Header.Get(davxml.AllowBulkUpdates), SupportedPosts: make(map[string]bool),
+		Youngest: svn.InvalidRevnum,
 	}
 	root := response.Header.Get(davxml.RepositoryRoot)
 	if root == "" {
@@ -64,15 +57,8 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 	if err != nil {
 		return ServerInfo{}, corrected, err
 	}
-	for _, stub := range []string{
-		info.MeResource, info.RevRootStub, info.RevStub,
-		info.TxnRootStub, info.TxnStub, info.VTxnRootStub, info.VTxnStub,
-	} {
-		if stub != "" {
-			if _, stubErr := resolveURL(corrected, stub); stubErr != nil {
-				return ServerInfo{}, corrected, stubErr
-			}
-		}
+	if err := info.validateStubs(corrected); err != nil {
+		return ServerInfo{}, corrected, err
 	}
 	if raw := response.Header.Get(davxml.YoungestRev); raw != "" {
 		number, parseErr := strconv.ParseInt(raw, 10, 64)
@@ -80,23 +66,53 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 			return ServerInfo{}, corrected, fmt.Errorf("%w: invalid youngest revision %q", svn.ErrRADAVResponseHeaderBadness, raw)
 		}
 		info.Youngest = svn.Revnum(number)
-	} else {
-		info.Youngest = svn.InvalidRevnum
 	}
 	for _, token := range strings.FieldsFunc(strings.Join(response.Header.Values(davxml.SupportedPosts), ","), func(r rune) bool { return r == ',' || r == ' ' }) {
 		info.SupportedPosts[token] = true
 	}
-	for _, value := range response.Header.Values(davxml.DAVHeader) {
+	info.Capabilities = advertisedCapabilities(response.Header.Values(davxml.DAVHeader))
+	return info, corrected, nil
+}
+
+func (info *ServerInfo) validateStubs(corrected string) error {
+	for _, stub := range []string{
+		info.MeResource, info.RevRootStub, info.RevStub,
+		info.TxnRootStub, info.TxnStub, info.VTxnRootStub, info.VTxnStub,
+	} {
+		if stub == "" {
+			continue
+		}
+		if _, stubErr := resolveURL(corrected, stub); stubErr != nil {
+			return stubErr
+		}
+	}
+	return nil
+}
+
+func advertisedCapabilities(headers []string) map[ra.Capability]bool {
+	known := [...]ra.Capability{
+		"replay-rev-resource", ra.CapabilityDepth, ra.CapabilityMergeinfo,
+		ra.CapabilityLogRevprops, ra.CapabilityPartialReplay, ra.CapabilityAtomicRevprops,
+		ra.CapabilityInheritedProps, ra.CapabilityEphemeralTxnprops, ra.CapabilityList,
+		ra.CapabilitySvndiff1, ra.CapabilitySvndiff2,
+	}
+	capabilities := make(map[ra.Capability]bool)
+	for _, value := range headers {
 		for token := range strings.SplitSeq(value, ",") {
 			token = strings.TrimSpace(token)
-			for suffix, capability := range capabilityURIs {
-				if strings.HasSuffix(token, "/"+suffix) {
-					info.Capabilities[capability] = true
+			if strings.HasSuffix(token, "/reverse-file-revs") {
+				capabilities[ra.CapabilityFileRevsReverse] = true
+				continue
+			}
+			for _, capability := range known {
+				if strings.HasSuffix(token, "/"+string(capability)) {
+					capabilities[capability] = true
+					break
 				}
 			}
 		}
 	}
-	return info, corrected, nil
+	return capabilities
 }
 
 func resolveURL(base, reference string) (string, error) {
