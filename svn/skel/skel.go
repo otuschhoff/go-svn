@@ -1,3 +1,4 @@
+// Package skel encodes and decodes Subversion skeletons, nested lists of binary atoms.
 package skel
 
 import (
@@ -7,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -15,26 +17,34 @@ const (
 	maxDepth = 64
 )
 
+// Node is either a byte-string atom or an ordered list of nodes.
+// The zero value is an empty atom.
 type Node struct {
 	Atom     []byte
 	Children []*Node
 	list     bool
 }
 
+// NewAtom makes an atom from a copy of value.
 func NewAtom(value []byte) *Node {
 	return &Node{Atom: append([]byte(nil), value...)}
 }
 
+// NewString makes an atom from the bytes of value.
 func NewString(value string) *Node { return NewAtom([]byte(value)) }
 
+// NewList copies the slice of children but shares the nodes it contains.
 func NewList(children ...*Node) *Node {
 	return &Node{Children: append([]*Node(nil), children...), list: true}
 }
 
+// IsAtom reports whether node is a non-nil atom.
 func (node *Node) IsAtom() bool { return node != nil && !node.list }
 
+// IsList reports whether node is a non-nil list, including an empty list.
 func (node *Node) IsList() bool { return node != nil && node.list }
 
+// IsValidProplist reports whether node is a list of name-value atom pairs.
 func IsValidProplist(node *Node) bool {
 	if !node.IsList() || len(node.Children)%2 != 0 {
 		return false
@@ -47,6 +57,7 @@ func IsValidProplist(node *Node) bool {
 	return true
 }
 
+// PropsToProplist copies the properties into a list ordered by name.
 func PropsToProplist(properties svn.Props) *Node {
 	keys := make([]string, 0, len(properties))
 	for key := range properties {
@@ -60,6 +71,7 @@ func PropsToProplist(properties svn.Props) *Node {
 	return NewList(children...)
 }
 
+// ProplistToProps copies name-value pairs from node, keeping the last value for each name.
 func ProplistToProps(node *Node) (svn.Props, error) {
 	if !IsValidProplist(node) {
 		return nil, malformed("invalid property-list skeleton")
@@ -71,6 +83,7 @@ func ProplistToProps(node *Node) (svn.Props, error) {
 	return properties, nil
 }
 
+// Parse decodes one skeleton and rejects trailing non-whitespace data.
 func Parse(data []byte) (*Node, error) {
 	if len(data) == 0 || len(data) > maxSize {
 		return nil, malformed("invalid skeleton size %d", len(data))
@@ -87,6 +100,7 @@ func Parse(data []byte) (*Node, error) {
 	return node, nil
 }
 
+// Read reads and parses a single skeleton of at most 64 MiB.
 func Read(reader io.Reader) (*Node, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, maxSize+1))
 	if err != nil {
@@ -95,6 +109,7 @@ func Read(reader io.Reader) (*Node, error) {
 	return Parse(data)
 }
 
+// MarshalBinary encodes node using implicit atoms where possible.
 func (node *Node) MarshalBinary() ([]byte, error) {
 	if node == nil {
 		return nil, malformed("nil skeleton")
@@ -109,13 +124,14 @@ func (node *Node) MarshalBinary() ([]byte, error) {
 	return output.Bytes(), nil
 }
 
+// Write writes the binary skeleton to writer after validating the entire tree.
 func (node *Node) Write(writer io.Writer) error {
 	data, err := node.MarshalBinary()
 	if err != nil {
 		return err
 	}
 	_, err = io.Copy(writer, bytes.NewReader(data))
-	return err
+	return errctx.Wrap("write skeleton", err)
 }
 
 func (node *Node) write(output *bytes.Buffer, depth int) error {
@@ -216,7 +232,7 @@ func (parser *parser) parseExplicit() (*Node, error) {
 		return nil, malformed("invalid atom length at byte %d", start)
 	}
 	parser.position++
-	if uint64(len(parser.data)-parser.position) < length {
+	if len(parser.data)-parser.position < int(length) {
 		return nil, malformed("truncated explicit atom at byte %d", start)
 	}
 	end := parser.position + int(length)
@@ -256,5 +272,5 @@ func isParen(value byte) bool {
 }
 
 func malformed(format string, arguments ...any) error {
-	return svn.NewError(svn.ErrFSMalformedSkel, fmt.Sprintf(format, arguments...))
+	return &svn.Error{Code: svn.ErrFSMalformedSkel, Message: fmt.Sprintf(format, arguments...)}
 }

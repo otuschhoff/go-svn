@@ -2,6 +2,7 @@ package svn
 
 import "time"
 
+// Dirent describes a repository directory entry and its last change.
 type Dirent struct {
 	Path       string
 	Kind       NodeKind
@@ -12,8 +13,10 @@ type Dirent struct {
 	LastAuthor string
 }
 
+// DirentFields is a bit mask selecting which directory entry fields to fetch.
 type DirentFields uint32
 
+// Combine field flags with bitwise OR, or use DirentAll for every field.
 const (
 	DirentKind DirentFields = 1 << iota
 	DirentSize

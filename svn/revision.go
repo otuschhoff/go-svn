@@ -7,14 +7,19 @@ import (
 	"time"
 )
 
+// Revnum identifies a numbered repository revision, starting at zero.
 type Revnum int64
 
+// InvalidRevnum marks a missing or unresolved revision number.
 const InvalidRevnum Revnum = -1
 
+// IsValid reports whether r is nonnegative, not whether the revision exists.
 func (r Revnum) IsValid() bool { return r >= 0 }
 
+// RevisionKind specifies how to resolve a revision selector.
 type RevisionKind uint8
 
+// A selector can be unspecified, numeric, date-based or symbolic.
 const (
 	RevisionUnspecified RevisionKind = iota
 	RevisionNumber
@@ -26,17 +31,22 @@ const (
 	RevisionHead
 )
 
+// Revision selects a revision by number, date or keyword. Kind determines
+// which of Number and Date, if either, is used.
 type Revision struct {
 	Kind   RevisionKind
 	Number Revnum
 	Date   time.Time
 }
 
+// RevisionRange holds the two endpoints of a revision selection in input order.
 type RevisionRange struct {
 	Start Revision
 	End   Revision
 }
 
+// ParseRevision accepts a number with an optional r prefix, a date in braces
+// or a case-insensitive revision keyword such as HEAD.
 func ParseRevision(value string) (Revision, error) {
 	value = strings.TrimSpace(value)
 	switch strings.ToUpper(value) {
@@ -69,6 +79,7 @@ func ParseRevision(value string) (Revision, error) {
 	return Revision{Kind: RevisionNumber, Number: Revnum(parsed)}, nil
 }
 
+// ParseRevisionRange parses START:END or uses a single revision for both endpoints.
 func ParseRevisionRange(value string) (RevisionRange, error) {
 	separator := revisionRangeSeparator(value)
 	if separator < 0 {

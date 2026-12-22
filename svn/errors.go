@@ -7,6 +7,7 @@ import (
 
 //go:generate go run ./internal/generrors -header ../testdata/svn_error_codes.h -output errors_codes.go
 
+// Code is an APR or Subversion error number that can serve as an errors.Is target.
 type Code int32
 
 // Well-known APR/Subversion error codes not present in the generated table.
@@ -30,18 +31,22 @@ func (code Code) Error() string {
 	return code.String()
 }
 
+// DefaultMessage returns the standard message for code or its symbolic name if unknown.
 func (code Code) DefaultMessage() string { return code.Error() }
 
+// Error associates a Subversion code and optional message with an underlying error.
 type Error struct {
 	Code    Code
 	Message string
 	Child   error
 }
 
+// NewError constructs an error that uses the default code message if message is empty.
 func NewError(code Code, message string) *Error {
 	return &Error{Code: code, Message: message}
 }
 
+// Wrap adds a Subversion code and message to child, returning nil if child is nil.
 func Wrap(code Code, message string, child error) error {
 	if child == nil {
 		return nil
@@ -49,6 +54,8 @@ func Wrap(code Code, message string, child error) error {
 	return &Error{Code: code, Message: message, Child: child}
 }
 
+// Trace wraps err with the code of the first *Error in its chain.
+// It returns err unchanged if there is no such error.
 func Trace(err error) error {
 	if err == nil {
 		return nil
@@ -81,6 +88,7 @@ func (err *Error) Unwrap() error {
 	return err.Child
 }
 
+// Is matches a Code or another *Error by code alone.
 func (err *Error) Is(target error) bool {
 	if err == nil || target == nil {
 		return false
@@ -100,6 +108,7 @@ type errorDefinition struct {
 	message string
 }
 
+// ErrorCode returns the first *Error code in err, falling back to a bare Code.
 func ErrorCode(err error) (Code, bool) {
 	var svnError *Error
 	if errors.As(err, &svnError) {

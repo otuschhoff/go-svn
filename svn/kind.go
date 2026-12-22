@@ -2,8 +2,10 @@ package svn
 
 import "fmt"
 
+// NodeKind describes the type of node at a path.
 type NodeKind uint8
 
+// NodeNone denotes an absent node; NodeUnknown denotes an undetermined kind.
 const (
 	NodeNone NodeKind = iota
 	NodeFile
@@ -29,6 +31,7 @@ func (kind NodeKind) String() string {
 	}
 }
 
+// ParseNodeKind parses a lowercase node kind such as "file" or "dir".
 func ParseNodeKind(value string) (NodeKind, error) {
 	for _, kind := range []NodeKind{NodeNone, NodeFile, NodeDir, NodeUnknown, NodeSymlink} {
 		if value == kind.String() {
@@ -38,8 +41,10 @@ func ParseNodeKind(value string) (NodeKind, error) {
 	return NodeUnknown, fmt.Errorf("unknown node kind %q", value)
 }
 
+// Depth controls how far an operation descends into a directory tree.
 type Depth int8
 
+// DepthEmpty selects just the target; DepthInfinity includes all descendants.
 const (
 	DepthUnknown    Depth = -2
 	DepthExclude    Depth = -1
@@ -68,6 +73,7 @@ func (depth Depth) String() string {
 	}
 }
 
+// ParseDepth parses a lowercase depth name such as "files" or "infinity".
 func ParseDepth(value string) (Depth, error) {
 	for _, depth := range []Depth{DepthUnknown, DepthExclude, DepthEmpty, DepthFiles, DepthImmediates, DepthInfinity} {
 		if value == depth.String() {
@@ -77,8 +83,10 @@ func ParseDepth(value string) (Depth, error) {
 	return DepthUnknown, fmt.Errorf("unknown depth %q", value)
 }
 
+// Tristate represents a boolean whose value may be unknown.
 type Tristate uint8
 
+// The zero value indicates that neither true nor false was reported.
 const (
 	TristateUnknown Tristate = iota
 	TristateFalse

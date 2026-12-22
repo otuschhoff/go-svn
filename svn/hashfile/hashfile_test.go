@@ -82,7 +82,9 @@ func TestReadRejectsMalformedInput(t *testing.T) {
 		{"empty", "", svn.ErrIncompleteData},
 		{"truncated header", "K 3", svn.ErrIncompleteData},
 		{"unknown record", "X 1\na\nEND\n", svn.ErrMalformedFile},
-		{"signed length", "K -1\n", svn.ErrMalformedFile},
+		{"negative length", "K -1\n", svn.ErrMalformedFile},
+		{"positive sign", "K +1\n", svn.ErrMalformedFile},
+		{"empty length", "K \n", svn.ErrMalformedFile},
 		{"nondecimal length", "K x\n", svn.ErrMalformedFile},
 		{"missing payload", "K 3\nab", svn.ErrIncompleteData},
 		{"missing payload newline", "K 3\nabcX", svn.ErrMalformedFile},
@@ -104,7 +106,7 @@ func TestReadRejectsMalformedInput(t *testing.T) {
 func FuzzRead(f *testing.F) {
 	f.Add([]byte("END\n"))
 	f.Add([]byte("K 1\na\nV 1\nb\nEND\n"))
-	f.Fuzz(func(t *testing.T, input []byte) {
+	f.Fuzz(func(_ *testing.T, input []byte) {
 		_, _ = Read(bytes.NewReader(input))
 	})
 }

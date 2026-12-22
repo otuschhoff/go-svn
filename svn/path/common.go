@@ -1,3 +1,5 @@
+// Package path handles Subversion local paths (dirents), relative paths (relpaths),
+// absolute repository paths (fspaths) and URIs. Canonicalization preserves .. components.
 package path
 
 import (
@@ -104,26 +106,26 @@ func condense(targets []string, canonicalize func(string) string, longest func(s
 	}
 	result := make([]string, 0, len(canonical))
 	for index, target := range canonical {
+		if removeRedundant && hasAncestor(canonical, index, skip) {
+			continue
+		}
 		remainder, ok := skip(common, target)
 		if common == "" || !ok {
 			remainder = target
 		}
-		if removeRedundant {
-			redundant := false
-			for otherIndex, other := range canonical {
-				if index == otherIndex {
-					continue
-				}
-				if child, related := skip(other, target); related && child != "" {
-					redundant = true
-					break
-				}
-			}
-			if redundant {
-				continue
-			}
-		}
 		result = append(result, remainder)
 	}
 	return common, result
+}
+
+func hasAncestor(targets []string, index int, skip func(string, string) (string, bool)) bool {
+	for i, other := range targets {
+		if i == index {
+			continue
+		}
+		if child, related := skip(other, targets[index]); related && child != "" {
+			return true
+		}
+	}
+	return false
 }

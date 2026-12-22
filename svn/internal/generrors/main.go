@@ -1,3 +1,4 @@
+// Command generrors generates Go error codes and messages from svn_error_codes.h.
 package main
 
 import (
@@ -9,11 +10,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/otuschhoff/go-svn/internal/errctx"
 )
 
 var (
-	headerPath        = flag.String("header", "", "path to svn_error_codes.h")
-	outputPath        = flag.String("output", "", "path to generated Go file")
 	definitionPattern = regexp.MustCompile(`(?s)SVN_ERRDEF\s*\(\s*(SVN_ERR_[A-Z0-9_]+)\s*,\s*([^,]+?)\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+)\)`)
 	stringPattern     = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
 )
@@ -26,6 +27,8 @@ type definition struct {
 }
 
 func main() {
+	headerPath := flag.String("header", "", "path to svn_error_codes.h")
+	outputPath := flag.String("output", "", "path to generated Go file")
 	flag.Parse()
 	if *headerPath == "" || *outputPath == "" {
 		fatalf("both -header and -output are required")
@@ -42,7 +45,7 @@ func main() {
 	if err != nil {
 		fatalf("render: %v", err)
 	}
-	if err := os.WriteFile(*outputPath, generated, 0o644); err != nil {
+	if err := os.WriteFile(*outputPath, generated, 0o644); err != nil { //nolint:gosec // Generated Go source contains only public SVN codes and messages.
 		fatalf("write output: %v", err)
 	}
 }
@@ -96,7 +99,7 @@ func parseMessage(value []byte) (string, error) {
 	for _, match := range stringPattern.FindAllSubmatch(value, -1) {
 		part, err := strconv.Unquote(`"` + string(match[1]) + `"`)
 		if err != nil {
-			return "", err
+			return "", errctx.Wrap("unquote SVN error message", err)
 		}
 		message.WriteString(part)
 	}
@@ -119,7 +122,8 @@ func render(definitions []definition) ([]byte, error) {
 		fmt.Fprintf(&output, "\t%s: {%q, %q},\n", definition.goName, definition.cName, definition.message)
 	}
 	output.WriteString("}\n")
-	return format.Source(output.Bytes())
+	source, err := format.Source(output.Bytes())
+	return source, errctx.Wrap("format generated error definitions", err)
 }
 
 func goName(name string) string {

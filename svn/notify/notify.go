@@ -1,11 +1,14 @@
+// Package notify defines progress events and callbacks for Subversion operations.
 package notify
 
 import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Action identifies the event reported by a notification.
 type Action uint16
 
+// Events emitted during client operations, including progress and failures.
 const (
 	ActionSkip Action = iota
 	ActionUpdateDelete
@@ -56,6 +59,7 @@ const (
 	ActionUpdateBrokenLock
 )
 
+// Notify describes one event. Action determines which detail fields apply.
 type Notify struct {
 	Action                      Action
 	MergeRange                  *svn.RevisionRange
@@ -74,4 +78,5 @@ type Notify struct {
 	Lock                        *svn.Lock
 }
 
+// Func receives a notification as an operation progresses.
 type Func func(Notify)

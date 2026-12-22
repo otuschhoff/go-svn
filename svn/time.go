@@ -14,10 +14,12 @@ var (
 	legacyDatePattern    = regexp.MustCompile(`^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2})\.(\d{1,6}) \(day (\d{3}), dst ([01]), gmt_off ([+-]?\d{1,6})\)$`)
 )
 
+// FormatDate returns a canonical Subversion timestamp in UTC, truncated to microseconds.
 func FormatDate(value time.Time) string {
 	return value.UTC().Truncate(time.Microsecond).Format(dateLayout)
 }
 
+// ParseDate accepts canonical and legacy Subversion timestamps and returns UTC.
 func ParseDate(value string) (time.Time, error) {
 	if match := canonicalDatePattern.FindStringSubmatch(value); match != nil {
 		microseconds := match[7]

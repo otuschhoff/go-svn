@@ -11,23 +11,27 @@ import (
 	"strings"
 )
 
+// ChecksumKind identifies a Subversion content checksum algorithm.
 type ChecksumKind uint8
 
+// Supported algorithms, including FNV-1a in its 32-bit form.
 const (
 	ChecksumMD5 ChecksumKind = iota
 	ChecksumSHA1
 	ChecksumFNV1a32
 )
 
+// Checksum pairs a digest in binary form with the algorithm that produced it.
 type Checksum struct {
 	Kind   ChecksumKind
 	Digest []byte
 }
 
+// Checksums of empty content. Treat the shared digests as read-only.
 var (
-	EmptyMD5     = Sum(ChecksumMD5, nil)
-	EmptySHA1    = Sum(ChecksumSHA1, nil)
-	EmptyFNV1a32 = Sum(ChecksumFNV1a32, nil)
+	EmptyMD5     = Sum(ChecksumMD5, nil)     //nolint:gochecknoglobals // Delta editors take the address of the exported MD5 checksum.
+	EmptySHA1    = Sum(ChecksumSHA1, nil)    //nolint:gochecknoglobals // The public empty checksum is a struct and cannot be a Go constant.
+	EmptyFNV1a32 = Sum(ChecksumFNV1a32, nil) //nolint:gochecknoglobals // The public empty checksum is a struct and cannot be a Go constant.
 )
 
 func (kind ChecksumKind) String() string {
@@ -43,6 +47,7 @@ func (kind ChecksumKind) String() string {
 	}
 }
 
+// Sum computes the checksum of data, leaving the digest nil for an unknown kind.
 func Sum(kind ChecksumKind, data []byte) Checksum {
 	var digest []byte
 	switch kind {
@@ -63,6 +68,8 @@ func Sum(kind ChecksumKind, data []byte) Checksum {
 	return Checksum{Kind: kind, Digest: digest}
 }
 
+// ParseChecksum accepts a serialized Subversion checksum or a bare hex digest
+// whose length identifies the algorithm.
 func ParseChecksum(value string) (Checksum, error) {
 	prefixes := []struct {
 		prefix string
@@ -90,6 +97,7 @@ func ParseChecksum(value string) (Checksum, error) {
 	}
 }
 
+// ParseChecksumHex decodes a hex digest of the exact size required by kind.
 func ParseChecksumHex(kind ChecksumKind, value string) (Checksum, error) {
 	want := checksumSize(kind)
 	if want == 0 {
@@ -118,10 +126,12 @@ func checksumSize(kind ChecksumKind) int {
 	}
 }
 
+// Hex returns the lowercase hex digest without an algorithm prefix.
 func (checksum Checksum) Hex() string { return hex.EncodeToString(checksum.Digest) }
 
 func (checksum Checksum) String() string { return checksum.Hex() }
 
+// Serialize returns the algorithm-prefixed checksum used by Subversion.
 func (checksum Checksum) Serialize() string {
 	prefix := "$" + checksum.Kind.String() + "$"
 	if checksum.Kind == ChecksumMD5 {
@@ -130,10 +140,12 @@ func (checksum Checksum) Serialize() string {
 	return prefix + checksum.Hex()
 }
 
+// Equal reports whether both the algorithms and digest bytes match.
 func (checksum Checksum) Equal(other Checksum) bool {
 	return checksum.Kind == other.Kind && bytes.Equal(checksum.Digest, other.Digest)
 }
 
+// IsEmpty reports whether the digest matches that of empty content.
 func (checksum Checksum) IsEmpty() bool {
 	return checksum.Equal(Sum(checksum.Kind, nil))
 }

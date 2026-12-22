@@ -3,6 +3,7 @@ package path
 import (
 	"os"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -381,6 +382,33 @@ func TestLongestAncestorReferenceTables(t *testing.T) {
 	for _, test := range uriCases {
 		if got := URILongestAncestor(test.first, test.second); got != test.want {
 			t.Errorf("URILongestAncestor(%q, %q) = %q, want %q", test.first, test.second, got, test.want)
+		}
+	}
+}
+
+func TestDirentCondenseRedundantTargets(t *testing.T) {
+	targets := []string{"/a/b/c", "/a/b", "/a/./b", "/a/bc"}
+	for _, test := range []struct {
+		remove bool
+		want   []string
+	}{
+		{false, []string{"b/c", "b", "b", "bc"}},
+		{true, []string{"b", "b", "bc"}},
+	} {
+		common, got, err := DirentCondense(targets, test.remove)
+		if err != nil || common != "/a" || !slices.Equal(got, test.want) {
+			t.Errorf("DirentCondense(%q, %v) = (%q, %q, %v), want /a and %q", targets, test.remove, common, got, err, test.want)
+		}
+	}
+}
+
+func TestURIDecodeEscapes(t *testing.T) {
+	if got, err := URIDecode("%00+%aF%FF"); err != nil || got != "\x00+\xaf\xff" {
+		t.Fatalf("URIDecode returned %q, %v", got, err)
+	}
+	for _, input := range []string{"a%", "a%0", "a%g0", "a%0g"} {
+		if _, err := URIDecode(input); err == nil || err.Error() != "invalid URI escape at byte 1" {
+			t.Errorf("URIDecode(%q) error = %v", input, err)
 		}
 	}
 }

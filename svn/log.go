@@ -2,8 +2,10 @@ package svn
 
 import "time"
 
+// LogChangeAction is the single-letter change code in a Subversion log.
 type LogChangeAction byte
 
+// Actions reported for paths changed in a revision.
 const (
 	LogAdded    LogChangeAction = 'A'
 	LogDeleted  LogChangeAction = 'D'
@@ -11,6 +13,7 @@ const (
 	LogReplaced LogChangeAction = 'R'
 )
 
+// ChangedPath records a path change and, for copies, its source path and revision.
 type ChangedPath struct {
 	Path          string
 	Action        LogChangeAction
@@ -21,6 +24,7 @@ type ChangedPath struct {
 	PropsModified Tristate
 }
 
+// LogEntry describes a revision, its properties and any reported path changes.
 type LogEntry struct {
 	Revision         Revnum
 	Author           string
