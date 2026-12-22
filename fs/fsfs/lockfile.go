@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -36,7 +37,7 @@ func (filesystem *FS) withRepoLock(ctx context.Context, base string, try bool, a
 			key, err = filepath.EvalSymlinks(key)
 		}
 		if err != nil {
-			return err
+			return errctx.Wrap("resolve repository lock key", err)
 		}
 	}
 	key += ":" + base
@@ -46,14 +47,14 @@ func (filesystem *FS) withRepoLock(ctx context.Context, base string, try bool, a
 func withWriteLock(ctx context.Context, name string, action func() error) error {
 	key, err := filepath.Abs(name)
 	if err != nil {
-		return err
+		return errctx.Wrap("resolve write lock path", err)
 	}
 	return withKeyedLock(ctx, key, name, false, action)
 }
 
 func withKeyedLock(ctx context.Context, key, name string, try bool, action func() error) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return errctx.Wrap("enter lock gate", err)
 	}
 	gatesMu.Lock()
 	gate := lockGates[key]
@@ -74,46 +75,51 @@ func withKeyedLock(ctx context.Context, key, name string, try bool, action func(
 	if try {
 		select {
 		case gate.busy <- struct{}{}:
-			defer func() { <-gate.busy }()
 		default:
 			return svn.ErrFSRepBeingWritten
 		}
 	} else {
 		select {
 		case gate.busy <- struct{}{}:
-			defer func() { <-gate.busy }()
 		case <-ctx.Done():
-			return ctx.Err()
+			return errctx.Wrap("wait for lock gate", ctx.Err())
 		}
 	}
+	defer func() { <-gate.busy }()
+	return withFileLock(ctx, name, try, action)
+}
+
+func withFileLock(ctx context.Context, name string, try bool, action func() error) error {
 	flags := os.O_RDWR
 	if !try {
 		flags |= os.O_CREATE
-		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
-			return err
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil { //nolint:gosec // FSFS repository directories use 0755 subject to umask.
+			return errctx.Wrap("create repository lock directory", err)
 		}
 	}
-	file, err := os.OpenFile(name, flags, 0o666)
+	file, err := os.OpenFile(name, flags, 0o666) //nolint:gosec // Repository-internal lock file shared with native SVN writers.
 	if try && errors.Is(err, os.ErrNotExist) {
 		return svn.ErrFSNoSuchTransaction
 	}
 	if err != nil {
-		return err
+		return errctx.Wrap("open repository lock file", err)
 	}
 	defer file.Close()
 	if try {
-		if err := tryLockFile(file); err != nil {
-			if lockBusy(err) {
-				return svn.ErrFSRepBeingWritten
-			}
-			return err
+		err = tryLockFile(file)
+		if err != nil && lockBusy(err) {
+			return svn.ErrFSRepBeingWritten
 		}
-	} else if err := lockFile(file); err != nil {
+	} else {
+		err = lockFile(file)
+	}
+	if err != nil {
 		return err
 	}
-	defer unlockFile(file)
+	// Closing the file also releases the lock; preserve the action's result.
+	defer func() { _ = unlockFile(file) }()
 	if err := ctx.Err(); err != nil {
-		return err
+		return errctx.Wrap("acquire repository lock", err)
 	}
 	return action()
 }

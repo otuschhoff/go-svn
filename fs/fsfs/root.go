@@ -5,22 +5,25 @@ import (
 	"fmt"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Root provides a read-only view of a committed FSFS revision.
 type Root struct {
 	filesystem *FS
 	revision   svn.Revnum
 	root       NodeRevision
 }
 
+// RevisionRoot opens the directory tree at revision.
 func (filesystem *FS) RevisionRoot(ctx context.Context, revision svn.Revnum) (fsapi.Root, error) {
 	return filesystem.revisionRoot(ctx, revision)
 }
 
 func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*Root, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, errctx.Wrap("open revision root", err)
 	}
 	youngest, err := filesystem.YoungestRevision(ctx)
 	if err != nil {
@@ -60,4 +63,5 @@ func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*R
 	return &Root{filesystem: filesystem, revision: revision, root: node}, nil
 }
 
+// Revision returns the revision number of this snapshot.
 func (root *Root) Revision() svn.Revnum { return root.revision }

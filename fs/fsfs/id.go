@@ -8,6 +8,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// ID identifies a node revision by its lineage, copy and location in FSFS.
 type ID struct {
 	Node     string
 	Copy     string
@@ -15,6 +16,7 @@ type ID struct {
 	Item     int64
 }
 
+// ParseID decodes a committed FSFS node-revision ID of the form node.copy.rREV/ITEM.
 func ParseID(value string) (ID, error) {
 	parts := strings.Split(value, ".")
 	if len(parts) != 3 || !strings.HasPrefix(parts[2], "r") {

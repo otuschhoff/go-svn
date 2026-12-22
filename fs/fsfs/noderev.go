@@ -9,9 +9,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Representation describes the location, sizes and checksums of stored node data.
 type Representation struct {
 	Revision     svn.Revnum
 	Item         int64
@@ -22,6 +24,7 @@ type Representation struct {
 	Uniquifier   string
 }
 
+// NodeRevision records a file or directory version and its ancestry in FSFS.
 type NodeRevision struct {
 	ID                ID
 	Kind              svn.NodeKind
@@ -59,8 +62,31 @@ func readNodeRevision(data []byte, txn string) (NodeRevision, error) {
 		fields[name] = value
 	}
 	if err := scanner.Err(); err != nil {
+		return NodeRevision{}, errctx.Wrap("scan node-revision fields", err)
+	}
+	node, err := parseNodeHeader(fields, txn)
+	if err != nil {
 		return NodeRevision{}, err
 	}
+	if value := fields["text"]; value != "" {
+		node.Text, err = readRepresentationField(value, txn != "")
+		if err != nil {
+			return NodeRevision{}, err
+		}
+	}
+	if value := fields["props"]; value != "" {
+		node.Properties, err = readRepresentationField(value, txn != "")
+		if err != nil {
+			return NodeRevision{}, err
+		}
+	}
+	if err := node.readCopyAndMergeinfo(fields, txn != ""); err != nil {
+		return NodeRevision{}, err
+	}
+	return node, nil
+}
+
+func parseNodeHeader(fields map[string]string, txn string) (NodeRevision, error) {
 	id, err := parseNodeID(fields["id"], txn)
 	if err != nil {
 		return NodeRevision{}, err
@@ -92,39 +118,32 @@ func readNodeRevision(data []byte, txn string) (NodeRevision, error) {
 			return NodeRevision{}, fmt.Errorf("%w: invalid predecessor count %q", svn.ErrFSCorrupt, value)
 		}
 	}
-	if value := fields["text"]; value != "" {
-		node.Text, err = readRepresentationField(value, txn != "")
-		if err != nil {
-			return NodeRevision{}, err
-		}
-	}
-	if value := fields["props"]; value != "" {
-		node.Properties, err = readRepresentationField(value, txn != "")
-		if err != nil {
-			return NodeRevision{}, err
-		}
-	}
+	return node, nil
+}
+
+func (node *NodeRevision) readCopyAndMergeinfo(fields map[string]string, mutable bool) error {
+	var err error
 	if value := fields["copyroot"]; value != "" {
-		node.CopyRootRev, node.CopyRootPath, err = readRevisionPath(value, txn != "")
+		node.CopyRootRev, node.CopyRootPath, err = readRevisionPath(value, mutable)
 		if err != nil {
-			return NodeRevision{}, err
+			return err
 		}
 	}
 	if value := fields["copyfrom"]; value != "" {
 		node.CopyFromRev, node.CopyFromPath, err = parseRevisionPath(value)
 		if err != nil {
-			return NodeRevision{}, err
+			return err
 		}
 	}
 	if value := fields["minfo-cnt"]; value != "" {
 		node.HasMergeinfoCount = true
 		node.MergeinfoCount, err = strconv.ParseInt(value, 10, 64)
 		if err != nil || node.MergeinfoCount < 0 {
-			return NodeRevision{}, fmt.Errorf("%w: invalid mergeinfo count %q", svn.ErrFSCorrupt, value)
+			return fmt.Errorf("%w: invalid mergeinfo count %q", svn.ErrFSCorrupt, value)
 		}
 	}
 	_, node.MergeinfoHere = fields["minfo-here"]
-	return node, nil
+	return nil
 }
 
 func parseRepresentation(value string) (*Representation, error) {
@@ -139,10 +158,10 @@ func readRepresentationField(value string, mutable bool) (*Representation, error
 	if len(fields) < 5 || len(fields) > 7 {
 		return nil, fmt.Errorf("%w: invalid representation %q", svn.ErrFSCorrupt, value)
 	}
-	numbers := make([]int64, 4)
+	var numbers [4]int64
 	for index := range numbers {
 		parsed, err := strconv.ParseInt(fields[index], 10, 64)
-		if err != nil || parsed < 0 && (!mutable || index != 0 || parsed != -1) {
+		if err != nil || !validRepNumber(parsed, index, mutable) {
 			return nil, fmt.Errorf("%w: invalid representation %q", svn.ErrFSCorrupt, value)
 		}
 		numbers[index] = parsed
@@ -161,6 +180,11 @@ func readRepresentationField(value string, mutable bool) (*Representation, error
 		representation.Uniquifier = fields[6]
 	}
 	return representation, nil
+}
+
+// Only a transaction representation may use -1 in the revision slot.
+func validRepNumber(value int64, index int, mutable bool) bool {
+	return value >= 0 || (mutable && index == 0 && value == -1)
 }
 
 func parseRevisionPath(value string) (svn.Revnum, string, error) {
