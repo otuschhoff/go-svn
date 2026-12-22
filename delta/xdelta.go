@@ -44,42 +44,7 @@ func buildWindow(source, target []byte, sourceOffset int64) Window {
 	} else {
 		position = 0
 	}
-	literalStart := position
-	var index map[uint32][]int
-	if len(source) >= xdeltaBlockSize && len(target)-position >= xdeltaBlockSize {
-		index = buildSourceIndex(source)
-	}
-	for index != nil && position+xdeltaBlockSize <= len(target) {
-		matchOffset, matchLength := -1, 0
-		hash := rollingHash(target[position : position+xdeltaBlockSize])
-		candidates := index[hash]
-		if len(candidates) > xdeltaMaxCandidates {
-			candidates = candidates[:xdeltaMaxCandidates]
-		}
-		for _, candidate := range candidates {
-			if !bytes.Equal(source[candidate:candidate+xdeltaBlockSize], target[position:position+xdeltaBlockSize]) {
-				continue
-			}
-			length := xdeltaBlockSize
-			for candidate+length < len(source) && position+length < len(target) && source[candidate+length] == target[position+length] {
-				length++
-			}
-			if length > matchLength {
-				matchOffset, matchLength = candidate, length
-				if matchLength >= xdeltaGoodMatch {
-					break
-				}
-			}
-		}
-		if matchLength == 0 {
-			position++
-			continue
-		}
-		appendLiteral(&window, target[literalStart:position])
-		window.Ops = append(window.Ops, Op{Kind: OpSource, Offset: matchOffset, Length: matchLength})
-		position += matchLength
-		literalStart = position
-	}
+	literalStart := appendSourceMatches(&window, source, target, position)
 	// store_delta_trailer only examines the pending insert.
 	end := 0
 	for end < min(len(source), len(target)-literalStart) && source[len(source)-1-end] == target[len(target)-1-end] {
@@ -95,6 +60,47 @@ func buildWindow(source, target []byte, sourceOffset int64) Window {
 	return window
 }
 
+func appendSourceMatches(window *Window, source, target []byte, position int) int {
+	if len(source) < xdeltaBlockSize || len(target)-position < xdeltaBlockSize {
+		return position
+	}
+	literalStart := position
+	index := buildSourceIndex(source)
+	for position+xdeltaBlockSize <= len(target) {
+		block := target[position : position+xdeltaBlockSize]
+		matchOffset, matchLength := findSourceMatch(source, target[position:], index[rollingHash(block)])
+		if matchLength == 0 {
+			position++
+			continue
+		}
+		appendLiteral(window, target[literalStart:position])
+		window.Ops = append(window.Ops, Op{Kind: OpSource, Offset: matchOffset, Length: matchLength})
+		position += matchLength
+		literalStart = position
+	}
+	return literalStart
+}
+
+func findSourceMatch(source, target []byte, candidates []int) (int, int) {
+	matchOffset, matchLength := -1, 0
+	for _, candidate := range candidates[:min(len(candidates), xdeltaMaxCandidates)] {
+		if !bytes.Equal(source[candidate:candidate+xdeltaBlockSize], target[:xdeltaBlockSize]) {
+			continue
+		}
+		length := xdeltaBlockSize
+		for candidate+length < len(source) && length < len(target) && source[candidate+length] == target[length] {
+			length++
+		}
+		if length >= xdeltaGoodMatch {
+			return candidate, length
+		}
+		if length > matchLength {
+			matchOffset, matchLength = candidate, length
+		}
+	}
+	return matchOffset, matchLength
+}
+
 func appendLiteral(window *Window, literal []byte) {
 	if len(literal) == 0 {
 		return
@@ -106,15 +112,15 @@ func appendLiteral(window *Window, literal []byte) {
 
 func rollingHash(block []byte) uint32 {
 	var low, high uint32
-	for index, value := range block {
+	for _, value := range block {
 		low += uint32(value)
-		high += uint32(len(block)-index) * uint32(value)
+		high += low
 	}
 	return low | high<<16
 }
 
 func rollHash(hash uint32, outgoing, incoming byte) uint32 {
-	low := uint32(uint16(hash)) - uint32(outgoing) + uint32(incoming)
-	high := uint32(uint16(hash>>16)) - uint32(xdeltaBlockSize)*uint32(outgoing) + low
-	return uint32(uint16(low)) | uint32(uint16(high))<<16
+	low := hash&0xffff - uint32(outgoing) + uint32(incoming)
+	high := hash>>16 - uint32(xdeltaBlockSize)*uint32(outgoing) + low
+	return low&0xffff | high<<16
 }

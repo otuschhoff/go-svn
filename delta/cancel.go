@@ -3,9 +3,12 @@ package delta
 import (
 	"context"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Cancel checks ctx and each operation's context before forwarding the edit.
+// Window callbacks check ctx alone, and AbortEdit always reaches editor.
 func Cancel(ctx context.Context, editor Editor) Editor {
 	return &cancelEditor{ctx: ctx, editor: editor}
 }
@@ -29,16 +32,16 @@ type cancelWindows struct {
 
 func checkContexts(fixed, current context.Context) error {
 	if err := fixed.Err(); err != nil {
-		return err
+		return errctx.Wrap("check edit context", err)
 	}
-	return current.Err()
+	return errctx.Wrap("check operation context", current.Err())
 }
 
 func (wrapper *cancelEditor) SetTargetRevision(ctx context.Context, rev svn.Revnum) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
-	return wrapper.editor.SetTargetRevision(ctx, rev)
+	return errctx.Wrap("cancelable edit: set target revision", wrapper.editor.SetTargetRevision(ctx, rev))
 }
 
 func (wrapper *cancelEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (DirEditor, error) {
@@ -47,7 +50,7 @@ func (wrapper *cancelEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (DirE
 	}
 	child, err := wrapper.editor.OpenRoot(ctx, rev)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("cancelable edit: open edit root", err)
 	}
 	return &cancelDir{ctx: wrapper.ctx, editor: child}, nil
 }
@@ -56,18 +59,18 @@ func (wrapper *cancelEditor) CloseEdit(ctx context.Context) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
-	return wrapper.editor.CloseEdit(ctx)
+	return errctx.Wrap("cancelable edit: close edit", wrapper.editor.CloseEdit(ctx))
 }
 
 func (wrapper *cancelEditor) AbortEdit(ctx context.Context) error {
-	return wrapper.editor.AbortEdit(ctx)
+	return errctx.Wrap("cancelable edit: abort edit", wrapper.editor.AbortEdit(ctx))
 }
 
 func (wrapper *cancelDir) DeleteEntry(ctx context.Context, path string, rev svn.Revnum) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
-	return wrapper.editor.DeleteEntry(ctx, path, rev)
+	return errctx.Wrap("cancelable edit: delete entry", wrapper.editor.DeleteEntry(ctx, path, rev))
 }
 
 func (wrapper *cancelDir) AddDirectory(ctx context.Context, path string, source *CopySource) (DirEditor, error) {
@@ -76,7 +79,7 @@ func (wrapper *cancelDir) AddDirectory(ctx context.Context, path string, source 
 	}
 	child, err := wrapper.editor.AddDirectory(ctx, path, source)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("cancelable edit: add directory", err)
 	}
 	return &cancelDir{ctx: wrapper.ctx, editor: child}, nil
 }
@@ -87,7 +90,7 @@ func (wrapper *cancelDir) OpenDirectory(ctx context.Context, path string, rev sv
 	}
 	child, err := wrapper.editor.OpenDirectory(ctx, path, rev)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("cancelable edit: open directory", err)
 	}
 	return &cancelDir{ctx: wrapper.ctx, editor: child}, nil
 }
@@ -96,14 +99,14 @@ func (wrapper *cancelDir) ChangeProp(ctx context.Context, name string, value []b
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
-	return wrapper.editor.ChangeProp(ctx, name, value)
+	return errctx.Wrap("cancelable edit: change directory property", wrapper.editor.ChangeProp(ctx, name, value))
 }
 
 func (wrapper *cancelDir) AbsentDirectory(ctx context.Context, path string) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
-	return wrapper.editor.AbsentDirectory(ctx, path)
+	return errctx.Wrap("cancelable edit: report absent directory", wrapper.editor.AbsentDirectory(ctx, path))
 }
 
 func (wrapper *cancelDir) AddFile(ctx context.Context, path string, source *CopySource) (FileEditor, error) {
@@ -112,7 +115,7 @@ func (wrapper *cancelDir) AddFile(ctx context.Context, path string, source *Copy
 	}
 	child, err := wrapper.editor.AddFile(ctx, path, source)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("cancelable edit: add file", err)
 	}
 	return &cancelFile{ctx: wrapper.ctx, editor: child}, nil
 }
@@ -123,7 +126,7 @@ func (wrapper *cancelDir) OpenFile(ctx context.Context, path string, rev svn.Rev
 	}
 	child, err := wrapper.editor.OpenFile(ctx, path, rev)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("cancelable edit: open file", err)
 	}
 	return &cancelFile{ctx: wrapper.ctx, editor: child}, nil
 }
@@ -132,14 +135,14 @@ func (wrapper *cancelDir) AbsentFile(ctx context.Context, path string) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
-	return wrapper.editor.AbsentFile(ctx, path)
+	return errctx.Wrap("cancelable edit: report absent file", wrapper.editor.AbsentFile(ctx, path))
 }
 
 func (wrapper *cancelDir) Close(ctx context.Context) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
-	return wrapper.editor.Close(ctx)
+	return errctx.Wrap("cancelable edit: close directory", wrapper.editor.Close(ctx))
 }
 
 func (wrapper *cancelFile) ApplyTextDelta(ctx context.Context, checksum *svn.Checksum) (WindowHandler, error) {
@@ -148,7 +151,7 @@ func (wrapper *cancelFile) ApplyTextDelta(ctx context.Context, checksum *svn.Che
 	}
 	handler, err := wrapper.editor.ApplyTextDelta(ctx, checksum)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("cancelable edit: apply text delta", err)
 	}
 	return &cancelWindows{ctx: wrapper.ctx, handler: handler}, nil
 }
@@ -157,26 +160,26 @@ func (wrapper *cancelFile) ChangeProp(ctx context.Context, name string, value []
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
-	return wrapper.editor.ChangeProp(ctx, name, value)
+	return errctx.Wrap("cancelable edit: change file property", wrapper.editor.ChangeProp(ctx, name, value))
 }
 
 func (wrapper *cancelFile) Close(ctx context.Context, checksum *svn.Checksum) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
-	return wrapper.editor.Close(ctx, checksum)
+	return errctx.Wrap("cancelable edit: close file", wrapper.editor.Close(ctx, checksum))
 }
 
 func (wrapper *cancelWindows) Window(window *Window) error {
 	if err := wrapper.ctx.Err(); err != nil {
-		return err
+		return errctx.Wrap("check text delta context", err)
 	}
-	return wrapper.handler.Window(window)
+	return wrapper.handler.Window(window) //nolint:wrapcheck // Cancellation checks must preserve the window callback sentinel.
 }
 
 func (wrapper *cancelWindows) Close() error {
 	if err := wrapper.ctx.Err(); err != nil {
-		return err
+		return errctx.Wrap("check text delta context", err)
 	}
-	return wrapper.handler.Close()
+	return wrapper.handler.Close() //nolint:wrapcheck // Close invokes WindowHandlerFunc(nil); pass its sentinel through.
 }

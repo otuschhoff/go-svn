@@ -6,6 +6,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Noop returns an editor that accepts and discards all changes.
 func Noop() Editor { return noopEditor{} }
 
 type (

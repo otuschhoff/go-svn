@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -24,8 +25,11 @@ type WindowHandler interface {
 // WindowHandlerFunc adapts a function to a WindowHandler.
 type WindowHandlerFunc func(*Window) error
 
+// Window passes a delta window to the function.
 func (handler WindowHandlerFunc) Window(window *Window) error { return handler(window) }
-func (handler WindowHandlerFunc) Close() error                { return handler(nil) }
+
+// Close signals the end of the delta by passing nil to the function.
+func (handler WindowHandlerFunc) Close() error { return handler(nil) }
 
 // Apply streams reconstructed target data to target and returns its MD5.
 func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expectedMD5 *svn.Checksum) (svn.Checksum, error) {
@@ -42,23 +46,11 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 			break
 		}
 		if err != nil {
+			return svn.Checksum{}, errctx.Wrap("read delta window", err)
+		}
+		sourceView, err = readSourceView(source, sourceView, window)
+		if err != nil {
 			return svn.Checksum{}, err
-		}
-		if window == nil {
-			return svn.Checksum{}, fmt.Errorf("%w: nil window before end of stream", svn.ErrSvndiffCorruptWindow)
-		}
-		if cap(sourceView) < window.SourceLength {
-			sourceView = make([]byte, window.SourceLength)
-		} else {
-			sourceView = sourceView[:window.SourceLength]
-		}
-		if window.SourceLength > 0 {
-			if _, seekErr := source.Seek(window.SourceOffset, io.SeekStart); seekErr != nil {
-				return svn.Checksum{}, fmt.Errorf("seek source view: %w", seekErr)
-			}
-			if _, readFullErr := io.ReadFull(source, sourceView); readFullErr != nil {
-				return svn.Checksum{}, fmt.Errorf("read source view: %w", readFullErr)
-			}
 		}
 		contents, err := ApplyWindow(sourceView, *window)
 		if err != nil {
@@ -74,6 +66,27 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 		return actual, fmt.Errorf("%w: expected %s, got %s", svn.ErrChecksumMismatch, expectedMD5.Hex(), actual.Hex())
 	}
 	return actual, nil
+}
+
+func readSourceView(source io.ReadSeeker, buffer []byte, window *Window) ([]byte, error) {
+	if window == nil {
+		return nil, fmt.Errorf("%w: nil window before end of stream", svn.ErrSvndiffCorruptWindow)
+	}
+	if cap(buffer) < window.SourceLength {
+		buffer = make([]byte, window.SourceLength)
+	} else {
+		buffer = buffer[:window.SourceLength]
+	}
+	if len(buffer) == 0 {
+		return buffer, nil
+	}
+	if _, err := source.Seek(window.SourceOffset, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("seek source view: %w", err)
+	}
+	if _, err := io.ReadFull(source, buffer); err != nil {
+		return nil, fmt.Errorf("read source view: %w", err)
+	}
+	return buffer, nil
 }
 
 type sliceWindowReader struct {

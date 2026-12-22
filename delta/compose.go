@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Compose forwards edits to each non-nil editor in order. Opening a child stops
+// at the first failure; operations that return only an error join all failures.
 func Compose(editors ...Editor) Editor {
 	filtered := make([]Editor, 0, len(editors))
 	for _, editor := range editors {
@@ -37,7 +40,7 @@ func (editor *composedEditor) OpenRoot(ctx context.Context, revision svn.Revnum)
 	for _, child := range editor.editors {
 		opened, err := child.OpenRoot(ctx, revision)
 		if err != nil {
-			return nil, err
+			return nil, errctx.Wrap("open composed edit root", err)
 		}
 		children = append(children, opened)
 	}
@@ -145,7 +148,7 @@ func (file *composedFile) ApplyTextDelta(ctx context.Context, checksum *svn.Chec
 	for _, child := range file.editors {
 		handler, err := child.ApplyTextDelta(ctx, checksum)
 		if err != nil {
-			return nil, err
+			return nil, errctx.Wrap("start composed text delta", err)
 		}
 		handlers = append(handlers, handler)
 	}

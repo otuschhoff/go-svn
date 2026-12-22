@@ -4,6 +4,8 @@ import (
 	"errors"
 	"io"
 	"math"
+
+	"github.com/otuschhoff/go-svn/internal/errctx"
 )
 
 var errVarintOverflow = errors.New("svndiff integer overflow")
@@ -24,7 +26,7 @@ func readVarint(reader io.ByteReader) (uint64, error) {
 	for index := 0; index < 10; index++ {
 		current, err := reader.ReadByte()
 		if err != nil {
-			return 0, err
+			return 0, errctx.Wrap("read svndiff integer", err)
 		}
 		if value > math.MaxUint64>>7 {
 			return 0, errVarintOverflow
