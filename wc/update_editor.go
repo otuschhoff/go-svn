@@ -24,6 +24,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
+// UpdateOptions controls checkout, update, and switch operations.
 type UpdateOptions struct {
 	Format             int
 	StorePristine      *bool
@@ -45,8 +46,10 @@ type UpdateOptions struct {
 	Notify             notify.Func
 }
 
+// ConflictChoice selects how to resolve incoming conflicts.
 type ConflictChoice uint8
 
+// Conflict resolution choices; the default leaves conflicts for later resolution.
 const (
 	ConflictPostpone ConflictChoice = iota
 	ConflictWorking
@@ -133,6 +136,8 @@ type updateWindows struct {
 	closed bool
 }
 
+// NewUpdateEditor starts an update transaction anchored at anchorPath.
+// The caller must finish the edit with CloseEdit or AbortEdit.
 func NewUpdateEditor(ctx context.Context, database *Database, anchorPath string, options UpdateOptions) (delta.Editor, error) {
 	if database == nil || !database.writable {
 		return nil, svn.NewError(svn.ErrWCNotLocked, "writable working copy required")
@@ -153,7 +158,7 @@ func NewUpdateEditor(ctx context.Context, database *Database, anchorPath string,
 		}
 	}
 	if _, err := database.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return nil, err
+		return nil, sqlTargetError("begin update at", anchor, err)
 	}
 	return &updateEditor{database: database, anchor: anchor, repositoryBase: repositoryBase, repositoryTarget: options.switchTarget, options: options, target: svn.InvalidRevnum, deleted: make(map[string]bool), copySources: make(map[string]nodeRow), original: make(map[string]nodeRow), transactionOpen: true}, nil
 }
@@ -190,7 +195,7 @@ func (editor *updateEditor) retireFileExternal(ctx context.Context, name string)
 	rel := editor.relpath(name)
 	var active bool
 	if err := db.sql.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM EXTERNALS WHERE wc_id=? AND local_relpath=?)", db.wcID, rel).Scan(&active); err != nil || active {
-		return err
+		return sqlTargetError("check file external", rel, err)
 	}
 	info, err := db.Info(ctx, editor.localPath(name))
 	if err != nil {
@@ -203,8 +208,8 @@ func (editor *updateEditor) retireFileExternal(ctx context.Context, name string)
 	if s.NodeStatus != StatusNormal || s.PropertyStatus == StatusModified || s.Conflicted {
 		return svn.ErrWCLeftLocalMod
 	}
-	if _, err := db.sql.ExecContext(ctx, `UPDATE NODES SET presence='not-present',file_external=NULL,checksum=NULL,properties=NULL,repos_path=?,revision=? WHERE wc_id=? AND local_relpath=? AND op_depth=0 AND file_external=1`, editor.repositoryPath(name), editor.target, db.wcID, rel); err != nil {
-		return err
+	if _, err = db.sql.ExecContext(ctx, `UPDATE NODES SET presence='not-present',file_external=NULL,checksum=NULL,properties=NULL,repos_path=?,revision=? WHERE wc_id=? AND local_relpath=? AND op_depth=0 AND file_external=1`, editor.repositoryPath(name), editor.target, db.wcID, rel); err != nil {
+		return sqlTargetError("retire file external", rel, err)
 	}
 	_, err = db.Enqueue(ctx, FileRemoveWork(rel))
 	return err
@@ -214,44 +219,7 @@ func (editor *updateEditor) CloseEdit(ctx context.Context) error {
 	if editor.aborted {
 		return svn.NewError(svn.ErrCancelled, "update was aborted")
 	}
-	if err := editor.bumpRevisions(ctx); err != nil {
-		editor.rollback(ctx)
-		return err
-	}
-	for _, child := range editor.options.dirents {
-		if !validCopyName(child.Path) {
-			editor.rollback(ctx)
-			return svn.ErrBadFilename
-		}
-		if child.Kind != svn.NodeDir && editor.options.Depth == svn.DepthFiles {
-			continue
-		}
-		parent := editor.relpath(editor.repositoryTarget)
-		if _, err := editor.database.sql.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind)
- SELECT wc_id,?,0,local_relpath,repos_id,?,revision,'not-present',? FROM NODES_BASE
- WHERE wc_id=? AND local_relpath=? AND presence='normal' AND kind='dir'
- ON CONFLICT(wc_id,local_relpath,op_depth) DO NOTHING`, path.Join(parent, child.Path), editor.repositoryPath(path.Join(editor.repositoryTarget, child.Path)), child.Kind.String(), editor.database.wcID, parent); err != nil {
-			editor.rollback(ctx)
-			return err
-		}
-	}
-	if !editor.options.IgnoreExternals && editor.options.Depth == svn.DepthInfinity {
-		if err := editor.database.collectExternals(ctx, editor.relpath(editor.repositoryTarget), editor.repositoryBase, editor.anchor); err != nil {
-			editor.rollback(ctx)
-			return err
-		}
-		for _, name := range editor.externalObstructions {
-			if err := editor.retireFileExternal(ctx, name); err != nil {
-				editor.rollback(ctx)
-				return err
-			}
-		}
-	}
-	if err := editor.database.runWorkQueue(ctx); err != nil {
-		editor.rollback(ctx)
-		return err
-	}
-	if _, err := editor.database.sql.ExecContext(ctx, "COMMIT"); err != nil {
+	if err := editor.commitUpdate(ctx); err != nil {
 		editor.rollback(ctx)
 		return err
 	}
@@ -264,6 +232,60 @@ func (editor *updateEditor) CloseEdit(ctx context.Context) error {
 	}
 	return nil
 }
+
+func (editor *updateEditor) commitUpdate(ctx context.Context) error {
+	if err := editor.bumpRevisions(ctx); err != nil {
+		return err
+	}
+	if err := editor.recordMissingChildren(ctx); err != nil {
+		return err
+	}
+	if !editor.options.IgnoreExternals && editor.options.Depth == svn.DepthInfinity {
+		if err := editor.database.collectExternals(ctx, editor.relpath(editor.repositoryTarget), editor.repositoryBase, editor.anchor); err != nil {
+			return err
+		}
+		for _, name := range editor.externalObstructions {
+			if err := editor.retireFileExternal(ctx, name); err != nil {
+				return err
+			}
+		}
+	}
+	if err := editor.database.runWorkQueue(ctx); err != nil {
+		return err
+	}
+	_, err := editor.database.sql.ExecContext(ctx, "COMMIT")
+	return sqlError("commit working copy update", err)
+}
+
+func (editor *updateEditor) recordMissingChildren(ctx context.Context) error {
+	for _, child := range editor.options.dirents {
+		if !validCopyName(child.Path) {
+			return svn.ErrBadFilename
+		}
+		if child.Kind != svn.NodeDir && editor.options.Depth == svn.DepthFiles {
+			continue
+		}
+		parent := editor.relpath(editor.repositoryTarget)
+		if _, err := editor.database.sql.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind)
+ SELECT wc_id,?,0,local_relpath,repos_id,?,revision,'not-present',? FROM NODES_BASE
+ WHERE wc_id=? AND local_relpath=? AND presence='normal' AND kind='dir'
+ ON CONFLICT(wc_id,local_relpath,op_depth) DO NOTHING`, path.Join(parent, child.Path), editor.repositoryPath(path.Join(editor.repositoryTarget, child.Path)), child.Kind.String(), editor.database.wcID, parent); err != nil {
+			return sqlTargetError("record missing update child", child.Path, err)
+		}
+	}
+	return nil
+}
+
+const updateTree = `WITH RECURSIVE tree(local_relpath, presence, level) AS (
+ SELECT local_relpath, presence, 0 FROM NODES_BASE WHERE wc_id=?1 AND local_relpath=?2
+ AND presence IN ('normal','incomplete')
+ UNION ALL
+ SELECT n.local_relpath,n.presence,t.level+1 FROM tree t JOIN NODES_BASE n
+ ON n.wc_id=?1 AND n.parent_relpath=t.local_relpath
+ WHERE t.presence IN ('normal','incomplete') AND COALESCE(n.file_external,0)=0
+ AND n.local_relpath NOT IN (SELECT value FROM json_each(?5) WHERE value IS NOT NULL)
+ AND (?3='infinity' OR (t.level=0 AND (?3='immediates' OR (?3='files' AND n.kind!='dir'))))
+ ) `
 
 // Like libsvn_wc/wc_db.c:bump_node_revision, visit BASE even for an empty edit.
 func (editor *updateEditor) bumpRevisions(ctx context.Context) error {
@@ -281,87 +303,93 @@ func (editor *updateEditor) bumpRevisions(ctx context.Context) error {
 		}
 	}
 	depth := editor.options.Depth
-	const tree = `WITH RECURSIVE tree(local_relpath, presence, level) AS (
- SELECT local_relpath, presence, 0 FROM NODES_BASE WHERE wc_id=?1 AND local_relpath=?2
- AND presence IN ('normal','incomplete')
- UNION ALL
- SELECT n.local_relpath,n.presence,t.level+1 FROM tree t JOIN NODES_BASE n
- ON n.wc_id=?1 AND n.parent_relpath=t.local_relpath
- WHERE t.presence IN ('normal','incomplete') AND COALESCE(n.file_external,0)=0
- AND n.local_relpath NOT IN (SELECT value FROM json_each(?5) WHERE value IS NOT NULL)
- AND (?3='infinity' OR (t.level=0 AND (?3='immediates' OR (?3='files' AND n.kind!='dir'))))
- ) `
 	skipped, err := json.Marshal(editor.skipped)
 	if err != nil {
-		return err
+		return fmt.Errorf("encode skipped update paths: %w", err)
 	}
 	args := []any{db.wcID, target, depth.String(), editor.target, string(skipped)}
-	if _, err := db.sql.ExecContext(ctx, tree+`DELETE FROM NODES WHERE wc_id=?1 AND op_depth=0
+	if _, err = db.sql.ExecContext(ctx, updateTree+`DELETE FROM NODES WHERE wc_id=?1 AND op_depth=0
  AND (presence='server-excluded' AND revision IS NOT ?4 OR presence='not-present' AND
  (revision IS NOT ?4 OR EXISTS (SELECT 1 FROM NODES_BASE p WHERE p.wc_id=?1 AND p.local_relpath=NODES.parent_relpath
  AND NODES.repos_path=trim(p.repos_path||'/'||ltrim(substr(NODES.local_relpath,length(p.local_relpath)+1),'/'),'/'))
  AND NOT EXISTS(SELECT 1 FROM ACTUAL_NODE a WHERE a.wc_id=?1 AND a.local_relpath=NODES.local_relpath AND a.conflict_data IS NOT NULL)))
  AND local_relpath IN (SELECT local_relpath FROM tree)`, args...); err != nil {
-		return err
+		return sqlTargetError("remove stale update markers under", target, err)
 	}
 	// A normal update follows links reported by Crawl; only switch rewrites their URLs.
 	var switchRoot any
 	if editor.options.SwitchURL != "" {
 		switchRoot = editor.repositoryBase
-		// An unchanged file may not receive an editor callback on switch.
-		rows, err := db.sql.QueryContext(ctx, tree+`SELECT local_relpath FROM NODES_BASE WHERE wc_id=?1 AND presence='normal' AND kind='file'
- AND local_relpath IN (SELECT local_relpath FROM tree) AND instr(properties,'svn:keywords')>0
- AND repos_path != trim(?6 || '/' || ltrim(substr(local_relpath,length(?2)+1),'/'),'/')`, append(args, switchRoot)...)
-		if err != nil {
+	}
+	args = append(args, switchRoot)
+	if switchRoot != nil {
+		if err = db.refreshSwitchedKeywords(ctx, args...); err != nil {
 			return err
-		}
-		defer func() { _ = rows.Close() }()
-		var files []string
-		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				rows.Close()
-				return err
-			}
-			files = append(files, name)
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		for _, name := range files {
-			local, err := db.resolveWorkPath(name)
-			if err != nil {
-				return err
-			}
-			info, err := db.Info(ctx, local)
-			if err != nil {
-				return err
-			}
-			if info.OperationDepth != 0 || info.Conflict != nil || len(info.WorkingProperties[props.Keywords]) == 0 || len(info.WorkingProperties[props.Special]) != 0 {
-				continue
-			}
-			st, err := os.Lstat(local)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if st.Mode().IsRegular() {
-				if _, err := db.Enqueue(ctx, FileInstallWork(name, false, false, name)); err != nil {
-					return err
-				}
-			}
 		}
 	}
-	_, err = db.sql.ExecContext(ctx, tree+`UPDATE NODES SET revision=?4,
+	_, err = db.sql.ExecContext(ctx, updateTree+`UPDATE NODES SET revision=?4,
  repos_path=CASE WHEN ?6 IS NULL THEN repos_path ELSE
  trim(?6 || '/' || ltrim(substr(local_relpath,length(?2)+1),'/'),'/') END
  WHERE wc_id=?1 AND op_depth=0 AND (revision IS NOT ?4 OR ?6 IS NOT NULL)
- AND local_relpath IN (SELECT local_relpath FROM tree)`, append(args, switchRoot)...)
+ AND local_relpath IN (SELECT local_relpath FROM tree)`, args...)
+	return sqlTargetError("update base revisions under", target, err)
+}
+
+// Unchanged files may not receive an editor callback on switch. Close the
+// query before looking up working properties on the same connection.
+func (database *Database) refreshSwitchedKeywords(ctx context.Context, args ...any) error {
+	rows, err := database.sql.QueryContext(ctx, updateTree+`SELECT local_relpath FROM NODES_BASE WHERE wc_id=?1 AND presence='normal' AND kind='file'
+ AND local_relpath IN (SELECT local_relpath FROM tree) AND instr(properties,'svn:keywords')>0
+ AND repos_path != trim(?6 || '/' || ltrim(substr(local_relpath,length(?2)+1),'/'),'/')`, args...)
+	if err != nil {
+		return sqlError("list switched keyword files", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var files []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return sqlError("scan switched keyword file", err)
+		}
+		files = append(files, name)
+	}
+	if err := rows.Close(); err != nil {
+		return sqlError("close switched keyword query", err)
+	}
+	if err := rows.Err(); err != nil {
+		return sqlError("iterate switched keyword files", err)
+	}
+	for _, name := range files {
+		if err := database.queueKeywordRefresh(ctx, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (database *Database) queueKeywordRefresh(ctx context.Context, name string) error {
+	local, err := database.resolveWorkPath(name)
+	if err != nil {
+		return err
+	}
+	info, err := database.Info(ctx, local)
+	if err != nil {
+		return err
+	}
+	if info.OperationDepth != 0 || info.Conflict != nil || len(info.WorkingProperties[props.Keywords]) == 0 || len(info.WorkingProperties[props.Special]) != 0 {
+		return nil
+	}
+	st, err := os.Lstat(local)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check switched keyword file %q: %w", name, err)
+	}
+	if !st.Mode().IsRegular() {
+		return nil
+	}
+	_, err = database.Enqueue(ctx, FileInstallWork(name, false, false, name))
 	return err
 }
 
@@ -377,7 +405,7 @@ func (editor *updateEditor) AbortEdit(ctx context.Context) error {
 WHERE wc_id=? AND op_depth=0 AND kind='dir' AND presence IN ('normal','incomplete')
 AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')
 AND (local_relpath='' OR instr(?,local_relpath||'/')=1)`, editor.target, editor.database.wcID, editor.relpath(editor.repositoryTarget), descendantPattern(editor.relpath(editor.repositoryTarget)), editor.corruptPath)
-		return err
+		return sqlTargetError("mark incomplete update ancestors for", editor.corruptPath, err)
 	}
 	return nil
 }
