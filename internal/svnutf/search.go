@@ -23,26 +23,31 @@ func SearchKey(s string) (string, bool) {
 			if r >= 'A' && r <= 'Z' {
 				r += 'a' - 'A'
 			}
-		} else {
-			i := sort.Search(len(ranges), func(i int) bool { return ranges[i].hi >= r })
-			if i < len(ranges) && ranges[i].lo <= r {
-				span := ranges[i]
-				switch {
-				case span.to == 0:
-					continue
-				case span.to < 0:
-					for _, c := range expansions[-span.to-1] {
-						out = compose(out, c)
-					}
-					continue
-				default:
-					r = span.to + r - span.lo
-				}
-			}
+			out = append(out, r)
+			continue
 		}
-		out = compose(out, r)
+		out = appendFolded(out, r)
 	}
 	return string(out), true
+}
+
+func appendFolded(out []rune, r rune) []rune {
+	i := sort.Search(len(ranges), func(i int) bool { return ranges[i].hi >= r })
+	if i == len(ranges) || ranges[i].lo > r {
+		return compose(out, r)
+	}
+	span := ranges[i]
+	switch {
+	case span.to == 0:
+		return out
+	case span.to < 0:
+		for _, c := range expansions[-span.to-1] {
+			out = compose(out, c)
+		}
+		return out
+	default:
+		return compose(out, span.to+r-span.lo)
+	}
 }
 
 // After STRIPMARK only Hangul can compose (checked by the generator).

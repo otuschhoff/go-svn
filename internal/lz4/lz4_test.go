@@ -101,7 +101,7 @@ func TestDecodeRejectsMalformedBlocks(t *testing.T) {
 func FuzzDecodeBlock(f *testing.F) {
 	f.Add([]byte{0}, 0)
 	f.Add([]byte{0x10, 'a'}, 1)
-	f.Fuzz(func(t *testing.T, data []byte, size int) {
+	f.Fuzz(func(_ *testing.T, data []byte, size int) {
 		if size < 0 || size > 1<<20 {
 			return
 		}

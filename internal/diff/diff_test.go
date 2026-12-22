@@ -63,3 +63,27 @@ func TestUnifiedPropertyFormat(t *testing.T) {
 		t.Fatalf("property diff:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+type failingWriter struct {
+	remaining int
+	err       error
+}
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	w.remaining--
+	if w.remaining <= 0 {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+func TestWriteUnifiedStopsOnWriterError(t *testing.T) {
+	// Fail each write in turn: file header, hunk header, prefix, line, missing EOL marker.
+	for n := 1; n <= 5; n++ {
+		w := &failingWriter{remaining: n, err: errors.New("stop diff")}
+		err := WriteUnified(t.Context(), w, nil, []byte("a"), "old", "new", Options{}, nil)
+		if !errors.Is(err, w.err) || errors.Unwrap(err) != nil || w.remaining != 0 {
+			t.Fatalf("write %d: got %+v, remaining %d", n, err, w.remaining)
+		}
+	}
+}

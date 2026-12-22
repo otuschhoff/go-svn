@@ -1,3 +1,4 @@
+// Package diff3 merges local and incoming line edits against a common base.
 package diff3
 
 import (
@@ -7,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/otuschhoff/go-svn/internal/diff"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/props"
 )
 
@@ -28,7 +30,7 @@ func TranslateEOL(style string, texts ...*[]byte) error {
 	for _, data := range texts {
 		var buf bytes.Buffer
 		if err := props.Translate(bytes.NewReader(*data), &buf, style, nil, false, true); err != nil {
-			return err
+			return errctx.Wrap("translate merge line endings", err)
 		}
 		*data = buf.Bytes()
 	}
@@ -77,7 +79,7 @@ func MergeWithFavorContext(ctx context.Context, base, mine, theirs []byte, mineL
 
 func mergeHunks(baseLines []string, mineHunks, theirHunks []hunk, mineLabel, oldLabel, newLabel string, favor Favor) Result {
 	var output bytes.Buffer
-	position, mineIndex, theirIndex := 0, 0, 0
+	position := 0
 	conflicted := false
 	for mineIndex < len(mineHunks) || theirIndex < len(theirHunks) {
 		next := nextHunkStart(len(baseLines), mineHunks, mineIndex, theirHunks, theirIndex)
@@ -90,7 +92,8 @@ func mergeHunks(baseLines []string, mineHunks, theirHunks []hunk, mineLabel, old
 		if renderHunkChoice(&output, baseLines[next:end], mineResult, theirResult, mineChanged, theirsChanged, mineLabel, oldLabel, newLabel, favor) {
 			conflicted = true
 		}
-		position, mineIndex, theirIndex = end, mineEnd, theirEnd
+		position = end
+		mineHunks, theirHunks = mineHunks[mineEnd:], theirHunks[theirEnd:]
 	}
 	writeLines(&output, baseLines[position:])
 	return Result{Contents: output.Bytes(), Conflicted: conflicted}
@@ -161,7 +164,6 @@ func renderHunkChoice(output *bytes.Buffer, baseSlice, mineResult, theirResult [
 		return true
 	}
 }
-
 func touches(change hunk, start, end int) bool {
 	if start == end {
 		return change.start == start

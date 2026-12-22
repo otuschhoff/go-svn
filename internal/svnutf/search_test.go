@@ -20,7 +20,12 @@ func TestSearchKeyScalars(t *testing.T) {
 		if !ok {
 			t.Fatalf("rejected %U", r)
 		}
-		h.Write([]byte{byte(len(key))})
+		n := len(key)
+		if n <= 255 {
+			h.Write([]byte{byte(n)})
+		} else {
+			t.Fatalf("%U search key exceeds one-byte length", r)
+		}
 		h.Write([]byte(key))
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != "8e29d4a0d6f1cec242efaf1afd14fbbbcfd2e6cfda64b2ca2062545e92b0df66" {

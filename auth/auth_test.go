@@ -130,7 +130,7 @@ func TestWalkCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := filepath.Join(provider.Directory, string(Simple), CacheKey("one"))
-	data, err := os.ReadFile(name)
+	data, err := os.ReadFile(name) //nolint:gosec // fixed realm in the test provider's temporary cache
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,12 +184,13 @@ func TestDiskProviderReadsSVN114KeychainFixture(t *testing.T) {
 	}
 	realm := string(properties["svn:realmstring"])
 	directory := t.TempDir()
-	path := filepath.Join(directory, string(Simple), CacheKey(realm))
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
+	dir := filepath.Join(directory, string(Simple))
+	if mkdirErr := os.MkdirAll(dir, 0o700); mkdirErr != nil {
+		t.Fatal(mkdirErr)
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
+	path := filepath.Join(dir, CacheKey(realm))
+	if writeErr := os.WriteFile(path, data, 0o600); writeErr != nil { //nolint:gosec // the fixture realm contributes only its hex digest to the temporary path
+		t.Fatal(writeErr)
 	}
 	_, err = NewDiskProvider(directory).Get(context.Background(), Simple, realm, "alice")
 	if !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
@@ -210,7 +211,7 @@ func TestSVNClientReadsDiskProviderCache(t *testing.T) {
 	if saveErr := provider.Save(context.Background(), &Credentials{Kind: Simple, Realm: realm, Username: "alice", Password: "test-password"}); saveErr != nil {
 		t.Fatal(saveErr)
 	}
-	output, err := exec.Command(svnPath, "auth", "--show-passwords", "--config-dir", configDir).CombinedOutput()
+	output, err := exec.Command(svnPath, "auth", "--show-passwords", "--config-dir", configDir).CombinedOutput() //nolint:gosec // LookPath resolves the fixed svn executable for this interoperability test
 	if err != nil {
 		t.Fatalf("svn auth: %v\n%s", err, output)
 	}
@@ -229,15 +230,14 @@ func TestDiskProviderRejectsNonSimplePassType(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.Create(path)
-	if err != nil {
+	var encoded bytes.Buffer
+	if err := hashfile.Write(&encoded, svn.Props{"svn:realmstring": []byte(realm), "username": []byte("user"), "passtype": []byte("keychain")}); err != nil {
 		t.Fatal(err)
 	}
-	if writeErr := hashfile.Write(file, svn.Props{"svn:realmstring": []byte(realm), "username": []byte("user"), "passtype": []byte("keychain")}); writeErr != nil {
-		t.Fatal(writeErr)
+	if err := os.WriteFile(path, encoded.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	_ = file.Close()
-	_, err = NewDiskProvider(directory).Get(context.Background(), Simple, realm, "")
+	_, err := NewDiskProvider(directory).Get(context.Background(), Simple, realm, "")
 	if !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
 		t.Fatalf("error = %v", err)
 	}

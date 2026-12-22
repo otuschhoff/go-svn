@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -15,9 +16,9 @@ import (
 func External(ctx context.Context, tool string, mine, base, theirs []byte, mineLabel, baseLabel, theirsLabel string) (Result, error) {
 	dir, err := os.MkdirTemp("", "diff3-")
 	if err != nil {
-		return Result{}, err
+		return Result{}, errctx.Wrap("create diff3 input directory", err)
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	args := []string{"-E", "-m", "-L", mineLabel, "-L", baseLabel, "-L", theirsLabel}
 	for i, data := range [][]byte{mine, base, theirs} {
 		path := filepath.Join(dir, []string{"mine", "base", "theirs"}[i])
@@ -26,9 +27,9 @@ func External(ctx context.Context, tool string, mine, base, theirs []byte, mineL
 		}
 		args = append(args, path)
 	}
-	out, err := exec.CommandContext(ctx, tool, args...).Output()
+	out, err := exec.CommandContext(ctx, tool, args...).Output() //nolint:gosec // the caller selects the diff3 executable; labels and filenames are separate arguments
 	if ctx.Err() != nil {
-		return Result{}, ctx.Err()
+		return Result{}, errctx.Wrap("run external diff3", ctx.Err())
 	}
 	if err != nil {
 		var exit *exec.ExitError

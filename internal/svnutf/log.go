@@ -29,6 +29,23 @@ func (s LogSearch) Match(entry *svn.LogEntry, human, quiet bool) bool {
 	if len(s) == 0 {
 		return true
 	}
+	fields := logFields(entry, human, quiet)
+	for _, group := range s {
+		matched := true
+		for _, pattern := range group {
+			if !slices.ContainsFunc(fields, func(field string) bool { return apr.Match(pattern, field) }) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func logFields(entry *svn.LogEntry, human, quiet bool) []string {
 	var fields []string
 	add := func(value string) {
 		if key, ok := SearchKey(value); ok {
@@ -58,17 +75,5 @@ func (s LogSearch) Match(entry *svn.LogEntry, human, quiet bool) bool {
 			add(change.CopyfromPath)
 		}
 	}
-	for _, group := range s {
-		matched := true
-		for _, pattern := range group {
-			if !slices.ContainsFunc(fields, func(field string) bool { return apr.Match(pattern, field) }) {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return true
-		}
-	}
-	return false
+	return fields
 }

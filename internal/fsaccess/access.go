@@ -54,11 +54,14 @@ func CheckUnlockOwner(ctx context.Context, lock *svn.Lock, unlockUUID string) er
 		return svn.ErrFSNoUser
 	}
 	if user != lock.Owner {
+		var message string
 		if unlockUUID != "" {
-			return svn.NewError(svn.ErrFSLockOwnerMismatch, fmt.Sprintf("User '%s' is trying to use a lock owned by '%s' in filesystem '%s'", user, lock.Owner, unlockUUID))
+			message = fmt.Sprintf("User '%s' is trying to use a lock owned by '%s' in filesystem '%s'", user, lock.Owner, unlockUUID)
+		} else {
+			// libsvn_fs_fs/lock.c: verify_lock.
+			message = fmt.Sprintf("User '%s' does not own lock on path '%s' (currently locked by '%s')", user, lock.Path, lock.Owner)
 		}
-		// libsvn_fs_fs/lock.c: verify_lock.
-		return svn.NewError(svn.ErrFSLockOwnerMismatch, fmt.Sprintf("User '%s' does not own lock on path '%s' (currently locked by '%s')", user, lock.Path, lock.Owner))
+		return svn.NewError(svn.ErrFSLockOwnerMismatch, message) //nolint:wrapcheck // construct the native SVN error with the exact FSFS diagnostic
 	}
 	return nil
 }

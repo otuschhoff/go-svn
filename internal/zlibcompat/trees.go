@@ -7,7 +7,7 @@ type (
 	tree []code
 )
 
-var fixedLit, fixedDist = func() (tree, tree) {
+var fixedLit, fixedDist = func() (tree, tree) { //nolint:gochecknoglobals // RFC 1951 fixed trees are built once and read by every block
 	l, d := make(tree, 288), make(tree, 32)
 	for i := range l {
 		switch {
@@ -28,7 +28,7 @@ var fixedLit, fixedDist = func() (tree, tree) {
 }()
 
 func (t tree) canonical() tree {
-	var count, next [16]int
+	var count, next [16]uint16
 	for _, c := range t {
 		if c.width > 0 {
 			count[c.width]++
@@ -39,17 +39,38 @@ func (t tree) canonical() tree {
 	}
 	for i, c := range t {
 		if c.width > 0 {
-			t[i].value = int(bits.Reverse16(uint16(next[c.width]))) >> (16 - c.width)
+			t[i].value = int(bits.Reverse16(next[c.width])) >> (16 - c.width)
 			next[c.width]++
 		}
 	}
 	return t
 }
 
+type node struct{ freq, depth, parent, width int }
+
 // zlib trees.c build_tree/pqdownheap: equally deep ties choose the right
 // child, but do not displace an equal parent. container/heap differs here.
+func down(nodes []node, heap []int, i int) {
+	smaller := func(i, j int) bool {
+		a, b := nodes[i], nodes[j]
+		return a.freq < b.freq || a.freq == b.freq && a.depth <= b.depth
+	}
+	v := heap[i]
+	for 2*i < len(heap) {
+		j := 2 * i
+		if j+1 < len(heap) && smaller(heap[j+1], heap[j]) {
+			j++
+		}
+		if smaller(v, heap[j]) {
+			break
+		}
+		heap[i] = heap[j]
+		i = j
+	}
+	heap[i] = v
+}
+
 func build(freq []int, limit int) tree {
-	type node struct{ freq, depth, parent, width int }
 	nodes := make([]node, len(freq), 2*len(freq))
 	heap := []int{0}
 	size := 0
@@ -69,44 +90,29 @@ func build(freq []int, limit int) tree {
 		heap = append(heap, i)
 		nodes[i].freq = 1
 	}
-	smaller := func(i, j int) bool {
-		a, b := nodes[i], nodes[j]
-		return a.freq < b.freq || a.freq == b.freq && a.depth <= b.depth
-	}
-	down := func(i int) {
-		v := heap[i]
-		for 2*i < len(heap) {
-			j := 2 * i
-			if j+1 < len(heap) && smaller(heap[j+1], heap[j]) {
-				j++
-			}
-			if smaller(v, heap[j]) {
-				break
-			}
-			heap[i] = heap[j]
-			i = j
-		}
-		heap[i] = v
-	}
 	for i := (len(heap) - 1) / 2; i > 0; i-- {
-		down(i)
+		down(nodes, heap, i)
 	}
 	var order []int
 	for len(heap) > 2 {
 		a := heap[1]
 		heap[1] = heap[len(heap)-1]
 		heap = heap[:len(heap)-1]
-		down(1)
+		down(nodes, heap, 1)
 		b := heap[1]
 		order = append(order, a, b)
 		nodes[a].parent = len(nodes)
 		nodes[b].parent = len(nodes)
 		heap[1] = len(nodes)
 		nodes = append(nodes, node{freq: nodes[a].freq + nodes[b].freq, depth: max(nodes[a].depth, nodes[b].depth) + 1})
-		down(1)
+		down(nodes, heap, 1)
 	}
-	// gen_bitlen caps internal nodes too, then redistributes overflow from
-	// the least frequent leaves in heap extraction order.
+	return codeLengths(nodes, order, size, limit).canonical()
+}
+
+// gen_bitlen caps internal nodes too, then redistributes overflow from
+// the least frequent leaves in heap extraction order.
+func codeLengths(nodes []node, order []int, size, limit int) tree {
 	var counts [16]int
 	overflow := 0
 	t := make(tree, size)
@@ -123,32 +129,57 @@ func build(freq []int, limit int) tree {
 			t[j].width = n
 		}
 	}
-	if overflow > 0 {
-		for ; overflow > 0; overflow -= 2 {
-			n := limit - 1
-			for counts[n] == 0 {
-				n--
-			}
-			counts[n]--
-			counts[n+1] += 2
-			counts[limit]--
-		}
-		n := limit
-		for _, j := range order {
-			if j >= size {
-				continue
-			}
-			for counts[n] == 0 {
-				n--
-			}
-			counts[n]--
-			t[j].width = n
-		}
+	if overflow == 0 {
+		return t
 	}
-	return t.canonical()
+	for ; overflow > 0; overflow -= 2 {
+		n := limit - 1
+		for counts[n] == 0 {
+			n--
+		}
+		counts[n]--
+		counts[n+1] += 2
+		counts[limit]--
+	}
+	n := limit
+	for _, j := range order {
+		if j >= size {
+			continue
+		}
+		for counts[n] == 0 {
+			n--
+		}
+		counts[n]--
+		t[j].width = n
+	}
+	return t
 }
 
-var permutation = []int{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
+// RFC 1951 §3.2.7: code 16 repeats a nonzero width; 17 and 18 repeat zeroes.
+func emitRun(w, n int, emit func(symbol)) {
+	if w != 0 {
+		emit(symbol{code: w})
+		n--
+		for n >= 3 {
+			k := min(n, 6)
+			emit(symbol{16, k - 3, 2})
+			n -= k
+		}
+	} else {
+		for n >= 11 {
+			k := min(n, 138)
+			emit(symbol{18, k - 11, 7})
+			n -= k
+		}
+		if n >= 3 {
+			emit(symbol{17, n - 3, 3})
+			n = 0
+		}
+	}
+	for range n {
+		emit(symbol{code: w})
+	}
+}
 
 func (b *block) header(s *stream) (tree, tree) {
 	l, d := build(b.lit[:], 15), build(b.dist[:], 15)
@@ -162,35 +193,14 @@ func (b *block) header(s *stream) (tree, tree) {
 			for j < len(t) && t[j].width == w {
 				j++
 			}
-			n := j - i
+			emitRun(w, j-i, emit)
 			i = j
-			if w != 0 {
-				emit(symbol{code: w})
-				n--
-				for n >= 3 {
-					k := min(n, 6)
-					emit(symbol{16, k - 3, 2})
-					n -= k
-				}
-			} else {
-				for n >= 11 {
-					k := min(n, 138)
-					emit(symbol{18, k - 11, 7})
-					n -= k
-				}
-				if n >= 3 {
-					emit(symbol{17, n - 3, 3})
-					n = 0
-				}
-			}
-			for range n {
-				emit(symbol{code: w})
-			}
 		}
 	}
 	h := build(freq[:], 7)
 	h = append(h, make(tree, 19-len(h))...)
-	n := 19
+	permutation := [...]int{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
+	n := len(permutation)
 	for n > 4 && h[permutation[n-1]].width == 0 {
 		n--
 	}

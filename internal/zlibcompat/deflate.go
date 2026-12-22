@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"hash/adler32"
 	"math/bits"
+
+	"github.com/otuschhoff/go-svn/internal/errctx"
 )
 
 type stream struct {
@@ -19,7 +21,7 @@ func (s *stream) put(v, n int) {
 	s.pending |= uint(v) << s.count
 	s.count += n
 	for s.count >= 8 {
-		s.data = append(s.data, byte(s.pending))
+		s.data = append(s.data, byte(s.pending&0xff))
 		s.pending >>= 8
 		s.count -= 8
 	}
@@ -154,6 +156,18 @@ func (m *matcher) match(i, j, previous int) (int, int) {
 	return length, distance
 }
 
+func (m *matcher) emitMatch(b *block, i, n, d int) {
+	l := encode(n-3, 2)
+	l.code += 257
+	if n == 258 {
+		l = symbol{code: 285}
+	}
+	b.add(l, encode(d-1, 1))
+	for j := i + 2; j < i+n; j++ {
+		m.insert(j)
+	}
+}
+
 // Compress uses deflate_slow's one-byte lookahead and memLevel 8 block size.
 func Compress(ctx context.Context, data []byte) ([]byte, error) {
 	s := stream{data: []byte{0x78, 0x9c}}
@@ -162,7 +176,7 @@ func Compress(ctx context.Context, data []byte) ([]byte, error) {
 	start, n, d, count := 0, 0, 0, 0
 	for i := 0; i < len(data); {
 		if count%1024 == 0 && ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, errctx.Wrap("compress Git patch", ctx.Err())
 		}
 		if n == 0 {
 			n, d = m.match(i, m.insert(i), 0)
@@ -175,15 +189,7 @@ func Compress(ctx context.Context, data []byte) ([]byte, error) {
 			b.add(symbol{code: int(data[i])}, symbol{})
 			i++
 		} else {
-			l := encode(n-3, 2)
-			l.code += 257
-			if n == 258 {
-				l = symbol{code: 285}
-			}
-			b.add(l, encode(d-1, 1))
-			for j := i + 2; j < i+n; j++ {
-				m.insert(j)
-			}
+			m.emitMatch(&b, i, n, d)
 			i += n
 		}
 		n, d = next, dist

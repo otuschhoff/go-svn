@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/otuschhoff/go-svn/internal/errctx"
 )
 
 type Options struct {
@@ -108,7 +110,7 @@ func WriteUnified(ctx context.Context, w io.Writer, a, b []byte, oldLabel, newLa
 			}
 		}
 		_, err := fmt.Fprintf(w, "--- %s\n+++ %s\n", oldLabel, newLabel)
-		return err
+		return err //nolint:wrapcheck // file header errors belong to the caller-supplied writer
 	}, "@@", "file")
 }
 
@@ -134,68 +136,57 @@ func unified(ctx context.Context, output io.Writer, a, b []byte, options Options
 	previous, oldStart, newStart := 0, 1, 1
 	contextLines := 3
 	if options.ContextSet {
-		contextLines = options.ContextLines
-		if contextLines < 0 {
-			contextLines = 0
-		}
+		contextLines = max(0, options.ContextLines)
 	}
-	for changeIndex := 0; changeIndex < len(changes); {
-		start := changes[changeIndex] - contextLines
-		if start < 0 {
-			start = 0
+	for len(changes) > 0 {
+		last := changes[0]
+		start := max(0, last-contextLines)
+		changes = changes[1:]
+		for len(changes) > 0 && changes[0]-last <= 2*contextLines+1 {
+			last = changes[0]
+			changes = changes[1:]
 		}
-		last := changes[changeIndex]
-		changeIndex++
-		for changeIndex < len(changes) && changes[changeIndex]-last <= 2*contextLines+1 {
-			last = changes[changeIndex]
-			changeIndex++
-		}
-		end := last + contextLines + 1
-		if end > len(operations) {
-			end = len(operations)
-		}
+		end := min(len(operations), last+contextLines+1)
 		dx, dy := linePositions(operations[previous:start])
 		oldStart += dx
 		newStart += dy
 		previous = start
-		oldCount, newCount := 0, 0
-		for _, operation := range operations[start:end] {
-			if operation.Kind != Add {
-				oldCount++
-			}
-			if operation.Kind != Delete {
-				newCount++
-			}
-		}
-		if _, err := fmt.Fprintf(output, "%s -%s +%s %s\n", marker, formatRange(oldStart, oldCount), formatRange(newStart, newCount), marker); err != nil {
+		if err := writeHunk(ctx, output, operations[start:end], oldStart, newStart, marker, noun); err != nil {
 			return err
 		}
-		for _, operation := range operations[start:end] {
-			prefix := byte(' ')
-			switch operation.Kind {
-			case Delete:
-				prefix = '-'
-			case Add:
-				prefix = '+'
-			case Equal:
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if _, err := output.Write([]byte{prefix}); err != nil {
-				return err
-			}
-			if _, err := io.WriteString(output, operation.Line); err != nil {
-				return err
-			}
-			if !strings.HasSuffix(operation.Line, "\n") && !strings.HasSuffix(operation.Line, "\r") {
-				if _, err := fmt.Fprintf(output, "\n\\ No newline at end of %s\n", noun); err != nil {
-					return err
-				}
-			}
+	}
+	return errctx.Wrap("finish unified diff", ctx.Err())
+}
+
+func writeHunk(ctx context.Context, output io.Writer, hunk []Operation, oldStart, newStart int, marker, noun string) error {
+	oldCount, newCount := linePositions(hunk)
+	if _, err := fmt.Fprintf(output, "%s -%s +%s %s\n", marker, formatRange(oldStart, oldCount), formatRange(newStart, newCount), marker); err != nil {
+		return err //nolint:wrapcheck // preserve the writer error on a failed hunk header
+	}
+	for _, operation := range hunk {
+		prefix := byte(' ')
+		switch operation.Kind {
+		case Delete:
+			prefix = '-'
+		case Add:
+			prefix = '+'
+		case Equal:
+		}
+		if err := ctx.Err(); err != nil {
+			return errctx.Wrap("write diff line", err)
+		}
+		_, err := output.Write([]byte{prefix})
+		if err == nil {
+			_, err = io.WriteString(output, operation.Line)
+		}
+		if err == nil && !strings.HasSuffix(operation.Line, "\n") && !strings.HasSuffix(operation.Line, "\r") {
+			_, err = fmt.Fprintf(output, "\n\\ No newline at end of %s\n", noun)
+		}
+		if err != nil {
+			return err //nolint:wrapcheck // callers must receive the first writer error unchanged
 		}
 	}
-	return ctx.Err()
+	return nil
 }
 
 func linePositions(operations []Operation) (int, int) {
@@ -248,5 +239,5 @@ func CarryOriginsContext(ctx context.Context, oldData, newData []byte, oldOrigin
 			result = append(result, revision)
 		}
 	}
-	return result, ctx.Err()
+	return result, errctx.Wrap("carry line origins", ctx.Err())
 }

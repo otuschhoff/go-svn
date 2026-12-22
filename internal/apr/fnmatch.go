@@ -1,3 +1,4 @@
+// Package apr implements APR byte-wise filename matching for Subversion patterns.
 package apr
 
 // Ported from Apache APR 1.7.x strings/apr_fnmatch.c: apr_fnmatch (flags=0).
@@ -40,39 +41,36 @@ func matchByte(p string, b byte) (int, bool) {
 			return 2, p[1] == b
 		}
 	case '[':
-		i := 1
-		neg := i < len(p) && (p[i] == '!' || p[i] == '^')
-		if neg {
-			i++
-		}
-		first := i
-		matched := false
-		for i < len(p) {
-			if p[i] == ']' && i != first {
-				return i + 1, matched != neg
-			}
-			if p[i] == '\\' {
-				i++
-				if i == len(p) {
-					break
-				}
-			}
-			lo := p[i]
-			i++
-			hi := lo
-			if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
-				i++
-				if p[i] == '\\' {
-					i++
-					if i == len(p) {
-						break
-					}
-				}
-				hi = p[i]
-				i++
-			}
-			matched = matched || lo <= b && b <= hi
-		}
+		return matchClass(p, b)
 	}
 	return 1, p[0] == b
+}
+
+func matchClass(p string, b byte) (int, bool) {
+	first := 1
+	neg := len(p) > 1 && (p[1] == '!' || p[1] == '^')
+	if neg {
+		first++
+	}
+	matched := false
+	for i := first; i < len(p); {
+		if p[i] == ']' && i != first {
+			return i + 1, matched != neg
+		}
+		lo, next := classByte(p, i)
+		i = next
+		hi := lo
+		if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
+			hi, i = classByte(p, i+1)
+		}
+		matched = matched || lo <= b && b <= hi
+	}
+	return 1, b == '['
+}
+
+func classByte(p string, i int) (byte, int) {
+	if p[i] == '\\' && i+1 < len(p) {
+		i++
+	}
+	return p[i], i + 1
 }
