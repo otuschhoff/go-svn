@@ -53,8 +53,8 @@ func readFixture(t *testing.T) *Session {
 	repo, err := repos.Open(ctx, dir)
 	check(err)
 	for _, name := range []string{"trunk/a", "trunk/hidden/b", "trunk/hidden/open"} {
-		_, err := repo.Lock(ctx, name, newLockToken(), "alice", "", time.Time{}, false)
-		check(err)
+		_, lockErr := repo.Lock(ctx, name, newLockToken(), "alice", "", time.Time{}, false)
+		check(lockErr)
 	}
 	session, err := NewSession(repo, clientRoot, clientRoot+"/trunk")
 	check(err)

@@ -57,11 +57,11 @@ func TestSvndiffRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := encoder.WriteWindow(window); err != nil {
-				t.Fatal(err)
+			if writeWindowErr := encoder.WriteWindow(window); writeWindowErr != nil {
+				t.Fatal(writeWindowErr)
 			}
-			if err := encoder.Close(); err != nil {
-				t.Fatal(err)
+			if closeErr := encoder.Close(); closeErr != nil {
+				t.Fatal(closeErr)
 			}
 			decoder, err := NewDecoder(bytes.NewReader(encoded.Bytes()))
 			if err != nil {

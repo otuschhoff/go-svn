@@ -194,8 +194,8 @@ func TestReplacedRevisionInvalidatesIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.RevisionRoot(ctx, 0); err != nil {
-		t.Fatal(err)
+	if _, revisionRootErr := f.RevisionRoot(ctx, 0); revisionRootErr != nil {
+		t.Fatal(revisionRootErr)
 	}
 	path := f.unpackedRevisionPath(0)
 	info, err := os.Stat(path)

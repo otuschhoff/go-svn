@@ -140,8 +140,8 @@ func TestEscapedURLReparentAndSwitch(t *testing.T) {
 	branch := repo.URL() + "/b%20one"
 	check(session.Reparent(ctx, branch))
 	var buf strings.Builder
-	if _, _, err := session.GetFile(ctx, "file", 1, &buf, false); err != nil || buf.String() != "contents" {
-		t.Errorf("GetFile after Reparent = %q, %v", buf.String(), err)
+	if _, _, getFileErr := session.GetFile(ctx, "file", 1, &buf, false); getFileErr != nil || buf.String() != "contents" {
+		t.Errorf("GetFile after Reparent = %q, %v", buf.String(), getFileErr)
 	}
 
 	check(session.Reparent(ctx, repo.URL()))

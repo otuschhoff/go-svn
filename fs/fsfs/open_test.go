@@ -82,8 +82,8 @@ func TestReadTreesInFixtureFormats(t *testing.T) {
 				t.Fatalf("entries=%v", entries)
 			}
 			var contents bytes.Buffer
-			if err := root.FileContents(context.Background(), "/trunk/README.txt", &contents); err != nil {
-				t.Fatal(err)
+			if fileContentsErr := root.FileContents(context.Background(), "/trunk/README.txt", &contents); fileContentsErr != nil {
+				t.Fatal(fileContentsErr)
 			}
 			if !bytes.Equal(contents.Bytes(), wantReadme) {
 				t.Fatalf("README=%q", contents.Bytes())
@@ -146,9 +146,9 @@ func TestRevisionPropsInFixtureFormats(t *testing.T) {
 				t.Fatal(err)
 			}
 			for revision := svn.Revnum(0); revision <= 4; revision++ {
-				properties, err := filesystem.RevisionProps(context.Background(), revision)
-				if err != nil {
-					t.Fatalf("r%d: %v", revision, err)
+				properties, revisionPropsErr := filesystem.RevisionProps(context.Background(), revision)
+				if revisionPropsErr != nil {
+					t.Fatalf("r%d: %v", revision, revisionPropsErr)
 				}
 				if revision > 0 && strings.TrimSpace(string(properties["svn:author"])) != "fixture" {
 					t.Fatalf("r%d properties=%v", revision, properties)
@@ -186,13 +186,13 @@ func extractFixture(t *testing.T, number int) string {
 		}
 		path := filepath.Join(destination, filepath.FromSlash(header.Name))
 		if header.FileInfo().IsDir() {
-			if err := os.MkdirAll(path, 0o755); err != nil {
-				t.Fatal(err)
+			if mkdirAllErr := os.MkdirAll(path, 0o755); mkdirAllErr != nil {
+				t.Fatal(mkdirAllErr)
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
+		if mkdirAllErr := os.MkdirAll(filepath.Dir(path), 0o755); mkdirAllErr != nil {
+			t.Fatal(mkdirAllErr)
 		}
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, header.FileInfo().Mode())
 		if err != nil {

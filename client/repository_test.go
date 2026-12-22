@@ -98,18 +98,18 @@ func TestCopyFromRepository(t *testing.T) {
 		t.Fatal(writeErr)
 	}
 	log := svn.Props{props.Log: []byte("copy")}
-	if _, err := c.Import(ctx, src, repo.URL(), "src", client.ImportOptions{Depth: svn.DepthInfinity, RevisionProperties: log}); err != nil {
-		t.Fatal(err)
+	if _, importErr := c.Import(ctx, src, repo.URL(), "src", client.ImportOptions{Depth: svn.DepthInfinity, RevisionProperties: log}); importErr != nil {
+		t.Fatal(importErr)
 	}
 	root := filepath.Join(t.TempDir(), "wc")
-	if _, err := c.Checkout(ctx, repo.URL(), root, 1, wc.UpdateOptions{Depth: svn.DepthEmpty}); err != nil {
-		t.Fatal(err)
+	if _, checkoutErr := c.Checkout(ctx, repo.URL(), root, 1, wc.UpdateOptions{Depth: svn.DepthEmpty}); checkoutErr != nil {
+		t.Fatal(checkoutErr)
 	}
-	if err := c.CopyURLToWC(ctx, repo.URL()+"/src", filepath.Join(root, "parent", "copy"), svn.Revision{}, true); err != nil {
-		t.Fatal(err)
+	if copyURLToWCErr := c.CopyURLToWC(ctx, repo.URL()+"/src", filepath.Join(root, "parent", "copy"), svn.Revision{}, true); copyURLToWCErr != nil {
+		t.Fatal(copyURLToWCErr)
 	}
-	if err := c.Copy(ctx, repo.URL()+"/src/file@1", root); err != nil {
-		t.Fatal(err)
+	if copyErr := c.Copy(ctx, repo.URL()+"/src/file@1", root); copyErr != nil {
+		t.Fatal(copyErr)
 	}
 	db, err := wc.Open(ctx, root, wc.Options{})
 	if err != nil {
@@ -117,36 +117,36 @@ func TestCopyFromRepository(t *testing.T) {
 	}
 	for _, name := range []string{"parent/copy/file", "file"} {
 		file := filepath.Join(root, name)
-		info, err := db.Info(ctx, file)
-		if err != nil || !info.Copied || info.CopyFromPath != "src/file" || info.CopyFromRevision != 1 {
-			t.Fatalf("%s: %+v %v", name, info, err)
+		info, infoErr := db.Info(ctx, file)
+		if infoErr != nil || !info.Copied || info.CopyFromPath != "src/file" || info.CopyFromRevision != 1 {
+			t.Fatalf("%s: %+v %v", name, info, infoErr)
 		}
 		if contents, err := os.ReadFile(file); err != nil || string(contents) != "original" {
 			t.Fatalf("%s: %q %v", name, contents, err)
 		}
 	}
 	child := filepath.Join(root, "parent", "copy", "file")
-	if err := db.Status(ctx, child, wc.StatusOptions{Verbose: true}, func(s *wc.Status) error {
+	if statusErr := db.Status(ctx, child, wc.StatusOptions{Verbose: true}, func(s *wc.Status) error {
 		if !s.Copied || s.NodeStatus != wc.StatusNormal {
 			t.Errorf("copied child = %+v", s)
 		}
 		return nil
-	}); err != nil {
-		t.Fatal(err)
+	}); statusErr != nil {
+		t.Fatal(statusErr)
 	}
 	db.Close()
 	if writeErr := os.WriteFile(child, []byte("changed"), 0o644); writeErr != nil {
 		t.Fatal(writeErr)
 	}
-	if _, err := c.Commit(ctx, root, wc.CommitOptions{Depth: svn.DepthInfinity, RevisionProperties: log}); err != nil {
-		t.Fatal(err)
+	if _, commitErr := c.Commit(ctx, root, wc.CommitOptions{Depth: svn.DepthInfinity, RevisionProperties: log}); commitErr != nil {
+		t.Fatal(commitErr)
 	}
 	var out bytes.Buffer
-	if err := c.Cat(ctx, repo.URL()+"/parent/copy/file", &out, client.CatOptions{}); err != nil || out.String() != "changed" {
-		t.Fatalf("committed %q: %v", out.String(), err)
+	if catErr := c.Cat(ctx, repo.URL()+"/parent/copy/file", &out, client.CatOptions{}); catErr != nil || out.String() != "changed" {
+		t.Fatalf("committed %q: %v", out.String(), catErr)
 	}
-	if err := c.Copy(ctx, repo.URL()+"/src/file@1", filepath.Join(root, "old")); err != nil {
-		t.Fatal(err)
+	if copyErr := c.Copy(ctx, repo.URL()+"/src/file@1", filepath.Join(root, "old")); copyErr != nil {
+		t.Fatal(copyErr)
 	}
 	db, err = wc.Open(ctx, root, wc.Options{})
 	if err != nil {
@@ -167,8 +167,8 @@ func TestCommitTargets(t *testing.T) {
 	}
 	c := client.New(nil)
 	root := filepath.Join(t.TempDir(), "wc")
-	if _, err := c.Checkout(ctx, repo.URL(), root, svn.InvalidRevnum, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
-		t.Fatal(err)
+	if _, checkoutErr := c.Checkout(ctx, repo.URL(), root, svn.InvalidRevnum, wc.UpdateOptions{Depth: svn.DepthInfinity}); checkoutErr != nil {
+		t.Fatal(checkoutErr)
 	}
 	a, b, other := filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "other")
 	for _, name := range []string{a, b, other} {
@@ -219,21 +219,21 @@ func TestCopyURLPinsExternals(t *testing.T) {
 	rootURL := repository.URL()
 	instance := client.New(nil)
 	revprops := svn.Props{"svn:log": []byte("test")}
-	if _, err := instance.MkdirURL(ctx, rootURL, []string{"trunk/source/nested", "trunk/external"}, true, revprops); err != nil {
-		t.Fatal(err)
+	if _, mkdirURLErr := instance.MkdirURL(ctx, rootURL, []string{"trunk/source/nested", "trunk/external"}, true, revprops); mkdirURLErr != nil {
+		t.Fatal(mkdirURLErr)
 	}
-	if _, err := instance.Mucc(ctx, rootURL, []client.Action{{
+	if _, muccErr := instance.Mucc(ctx, rootURL, []client.Action{{
 		Kind: client.ActionSetProperty, Path: "trunk/source", PropertyName: props.Externals, PropertyValue: []byte("^/trunk/external ext\n"),
 	}, {
 		Kind: client.ActionSetProperty, Path: "trunk/source/nested", PropertyName: props.Externals, PropertyValue: []byte("../../external nested-ext\n"),
-	}}, client.MuccOptions{RevisionProperties: revprops, BaseRevision: 1}); err != nil {
-		t.Fatal(err)
+	}}, client.MuccOptions{RevisionProperties: revprops, BaseRevision: 1}); muccErr != nil {
+		t.Fatal(muccErr)
 	}
-	if _, err := instance.CopyURLWithOptions(ctx, rootURL, rootURL+"/trunk/source", "trunk/copied", 2, svn.NodeDir, client.CopyURLOptions{
+	if _, copyURLWithOptionsErr := instance.CopyURLWithOptions(ctx, rootURL, rootURL+"/trunk/source", "trunk/copied", 2, svn.NodeDir, client.CopyURLOptions{
 		RevisionProperties: revprops,
 		PinExternals:       true,
-	}); err != nil {
-		t.Fatal(err)
+	}); copyURLWithOptionsErr != nil {
+		t.Fatal(copyURLWithOptionsErr)
 	}
 	properties, err := instance.PropList(ctx, rootURL+"/trunk/copied", client.PropertyOptions{})
 	if err != nil {
@@ -277,19 +277,19 @@ func TestRepositoryReadAndMutationSequence(t *testing.T) {
 	}
 
 	var contents bytes.Buffer
-	if err := instance.Cat(ctx, rootURL+"/trunk/readme.txt@2", &contents, client.CatOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 2}}, IgnoreKeywords: true}); err != nil || contents.String() != "hello\n" {
-		t.Fatalf("cat=%q error=%v", contents.String(), err)
+	if catErr := instance.Cat(ctx, rootURL+"/trunk/readme.txt@2", &contents, client.CatOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 2}}, IgnoreKeywords: true}); catErr != nil || contents.String() != "hello\n" {
+		t.Fatalf("cat=%q error=%v", contents.String(), catErr)
 	}
 	properties, err := instance.PropList(ctx, rootURL+"/trunk/readme.txt", client.PropertyOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 2}}})
 	if err != nil || string(properties["custom:name"]) != "readme" {
 		t.Fatalf("properties=%v error=%v", properties, err)
 	}
 	var listed []string
-	if err := instance.List(ctx, rootURL+"/trunk", client.ListOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 2}}, Depth: svn.DepthImmediates}, func(entry client.ListEntry) error {
+	if listErr := instance.List(ctx, rootURL+"/trunk", client.ListOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 2}}, Depth: svn.DepthImmediates}, func(entry client.ListEntry) error {
 		listed = append(listed, entry.Path)
 		return nil
-	}); err != nil || len(listed) != 2 {
-		t.Fatalf("listed=%v error=%v", listed, err)
+	}); listErr != nil || len(listed) != 2 {
+		t.Fatalf("listed=%v error=%v", listed, listErr)
 	}
 
 	info, err = instance.CopyURL(ctx, rootURL, rootURL+"/trunk/readme.txt", "trunk/copied.txt", 2, svn.NodeFile, revprops("copy"))
@@ -306,29 +306,29 @@ func TestRepositoryReadAndMutationSequence(t *testing.T) {
 	}
 
 	var logs []*svn.LogEntry
-	if err := instance.Log(ctx, rootURL+"/trunk", client.LogOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionHead}}, DiscoverChangedPaths: true, Search: []string{"move"}}, func(entry *svn.LogEntry) error {
+	if logErr := instance.Log(ctx, rootURL+"/trunk", client.LogOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionHead}}, DiscoverChangedPaths: true, Search: []string{"move"}}, func(entry *svn.LogEntry) error {
 		logs = append(logs, entry)
 		return nil
-	}); err != nil || len(logs) != 1 || logs[0].Revision != 4 {
-		t.Fatalf("logs=%#v error=%v", logs, err)
+	}); logErr != nil || len(logs) != 1 || logs[0].Revision != 4 {
+		t.Fatalf("logs=%#v error=%v", logs, logErr)
 	}
 	var logDiff bytes.Buffer
-	if err := instance.Log(ctx, rootURL+"/trunk", client.LogOptions{
+	if logErr := instance.Log(ctx, rootURL+"/trunk", client.LogOptions{
 		Ranges:     []svn.RevisionRange{{Start: svn.Revision{Kind: svn.RevisionNumber, Number: 2}, End: svn.Revision{Kind: svn.RevisionNumber, Number: 2}}},
 		DiffOutput: &logDiff, DiffOptions: client.DiffOptions{Depth: svn.DepthInfinity},
-	}, func(*svn.LogEntry) error { return nil }); err != nil || !bytes.Contains(logDiff.Bytes(), []byte("+hello\n")) {
-		t.Fatalf("log diff=%q error=%v", logDiff.String(), err)
+	}, func(*svn.LogEntry) error { return nil }); logErr != nil || !bytes.Contains(logDiff.Bytes(), []byte("+hello\n")) {
+		t.Fatalf("log diff=%q error=%v", logDiff.String(), logErr)
 	}
 
 	importSource := filepath.Join(t.TempDir(), "import")
-	if err := os.MkdirAll(filepath.Join(importSource, "nested"), 0o755); err != nil {
-		t.Fatal(err)
+	if mkdirAllErr := os.MkdirAll(filepath.Join(importSource, "nested"), 0o755); mkdirAllErr != nil {
+		t.Fatal(mkdirAllErr)
 	}
-	if err := os.WriteFile(filepath.Join(importSource, "nested", "script.sh"), []byte("echo imported\n"), 0o755); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(filepath.Join(importSource, "nested", "script.sh"), []byte("echo imported\n"), 0o755); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
-	if err := os.WriteFile(filepath.Join(importSource, "ignored.tmp"), []byte("ignored"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(filepath.Join(importSource, "ignored.tmp"), []byte("ignored"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
 	info, err = instance.Import(ctx, importSource, rootURL, "imported", client.ImportOptions{
 		RevisionProperties: revprops("import"), Depth: svn.DepthInfinity, Parents: true, GlobalIgnores: []string{"*.tmp"},
@@ -338,14 +338,14 @@ func TestRepositoryReadAndMutationSequence(t *testing.T) {
 		t.Fatalf("import info=%#v error=%v", info, err)
 	}
 	exportDestination := filepath.Join(t.TempDir(), "export")
-	if _, err := instance.Export(ctx, rootURL+"/imported", exportDestination, client.ExportOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 6}}}); err != nil {
-		t.Fatal(err)
+	if _, exportErr := instance.Export(ctx, rootURL+"/imported", exportDestination, client.ExportOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 6}}}); exportErr != nil {
+		t.Fatal(exportErr)
 	}
 	if content, err := os.ReadFile(filepath.Join(exportDestination, "nested", "script.sh")); err != nil || string(content) != "echo imported\n" {
 		t.Fatalf("exported content=%q error=%v", content, err)
 	}
-	if _, err := os.Stat(filepath.Join(exportDestination, "ignored.tmp")); !os.IsNotExist(err) {
-		t.Fatalf("ignored export stat error=%v", err)
+	if _, statErr := os.Stat(filepath.Join(exportDestination, "ignored.tmp")); !os.IsNotExist(statErr) {
+		t.Fatalf("ignored export stat error=%v", statErr)
 	}
 	properties, err = instance.PropList(ctx, rootURL+"/imported/nested/script.sh", client.PropertyOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 6}}})
 	if _, executable := properties["svn:executable"]; err != nil || string(properties["custom:script"]) != "yes" || runtime.GOOS != "windows" && !executable {
@@ -360,8 +360,8 @@ func TestRepositoryReadAndMutationSequence(t *testing.T) {
 	if err != nil || lockedInfo.Lock == nil || lockedInfo.Lock.Token != lock.Token {
 		t.Fatalf("locked info=%#v error=%v", lockedInfo, err)
 	}
-	if err := instance.Unlock(ctx, rootURL+"/trunk/moved.txt", false); err != nil {
-		t.Fatal(err)
+	if unlockErr := instance.Unlock(ctx, rootURL+"/trunk/moved.txt", false); unlockErr != nil {
+		t.Fatal(unlockErr)
 	}
 
 	info, err = instance.Mucc(ctx, rootURL, []client.Action{{Kind: client.ActionPut, Path: "imported/nested/script.sh", Content: []byte("first\nsecond\n")}}, client.MuccOptions{RevisionProperties: revprops("rewrite"), BaseRevision: 6})
@@ -375,25 +375,25 @@ func TestRepositoryReadAndMutationSequence(t *testing.T) {
 	var difference bytes.Buffer
 	left := client.DiffTarget{Target: rootURL + "/imported/nested/script.sh", Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 7}}
 	right := client.DiffTarget{Target: rootURL + "/imported/nested/script.sh", Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 8}}
-	if err := instance.Diff(ctx, left, right, &difference, client.DiffOptions{}); err != nil || !bytes.Contains(difference.Bytes(), []byte("-second\n+changed\n+third\n")) {
-		t.Fatalf("diff=%q error=%v", difference.String(), err)
+	if diffErr := instance.Diff(ctx, left, right, &difference, client.DiffOptions{}); diffErr != nil || !bytes.Contains(difference.Bytes(), []byte("-second\n+changed\n+third\n")) {
+		t.Fatalf("diff=%q error=%v", difference.String(), diffErr)
 	}
 	var summaries []client.DiffSummary
-	if err := instance.DiffSummarize(ctx, left, right, client.DiffOptions{}, func(summary client.DiffSummary) error {
+	if diffSummarizeErr := instance.DiffSummarize(ctx, left, right, client.DiffOptions{}, func(summary client.DiffSummary) error {
 		summaries = append(summaries, summary)
 		return nil
-	}); err != nil || len(summaries) != 1 || summaries[0].NodeStatus != 'M' {
-		t.Fatalf("summaries=%#v error=%v", summaries, err)
+	}); diffSummarizeErr != nil || len(summaries) != 1 || summaries[0].NodeStatus != 'M' {
+		t.Fatalf("summaries=%#v error=%v", summaries, diffSummarizeErr)
 	}
 	var blame []client.BlameLine
-	if err := instance.Blame(ctx, rootURL+"/imported/nested/script.sh", client.BlameOptions{
+	if blameErr := instance.Blame(ctx, rootURL+"/imported/nested/script.sh", client.BlameOptions{
 		InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 8}},
 		Start:       svn.Revision{Kind: svn.RevisionNumber, Number: 6}, End: svn.Revision{Kind: svn.RevisionNumber, Number: 8},
 	}, func(line client.BlameLine) error {
 		blame = append(blame, line)
 		return nil
-	}); err != nil || len(blame) != 3 || blame[0].Revision != 7 || blame[1].Revision != 8 || blame[2].Revision != 8 {
-		t.Fatalf("blame=%#v error=%v", blame, err)
+	}); blameErr != nil || len(blame) != 3 || blame[0].Revision != 7 || blame[1].Revision != 8 || blame[2].Revision != 8 {
+		t.Fatalf("blame=%#v error=%v", blame, blameErr)
 	}
 
 	info, err = instance.Mucc(ctx, rootURL, []client.Action{
@@ -405,31 +405,31 @@ func TestRepositoryReadAndMutationSequence(t *testing.T) {
 		t.Fatalf("needs-lock info=%#v error=%v", info, err)
 	}
 	working := filepath.Join(t.TempDir(), "working")
-	if _, err := instance.Checkout(ctx, rootURL, working, 9, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
-		t.Fatal(err)
+	if _, checkoutErr := instance.Checkout(ctx, rootURL, working, 9, wc.UpdateOptions{Depth: svn.DepthInfinity}); checkoutErr != nil {
+		t.Fatal(checkoutErr)
 	}
 	translatedFile := filepath.Join(working, "trunk", "translated.txt")
 	var cleanSummary []client.DiffSummary
-	if err := instance.DiffSummarize(ctx,
+	if diffSummarizeErr := instance.DiffSummarize(ctx,
 		client.DiffTarget{Target: translatedFile, Revision: svn.Revision{Kind: svn.RevisionBase}},
 		client.DiffTarget{Target: translatedFile, Revision: svn.Revision{Kind: svn.RevisionWorking}},
 		client.DiffOptions{}, func(summary client.DiffSummary) error {
 			cleanSummary = append(cleanSummary, summary)
 			return nil
-		}); err != nil || len(cleanSummary) != 0 {
-		t.Fatalf("clean translated diff=%#v error=%v", cleanSummary, err)
+		}); diffSummarizeErr != nil || len(cleanSummary) != 0 {
+		t.Fatalf("clean translated diff=%#v error=%v", cleanSummary, diffSummarizeErr)
 	}
 	workingScript := filepath.Join(working, "imported", "nested", "script.sh")
-	if err := os.WriteFile(workingScript, []byte("local modification\n"), 0o755); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(workingScript, []byte("local modification\n"), 0o755); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
 	contents.Reset()
-	if err := instance.Cat(ctx, workingScript, &contents, client.CatOptions{IgnoreKeywords: true}); err != nil || contents.String() != "first\nchanged\nthird\n" {
-		t.Fatalf("default WC cat=%q error=%v", contents.String(), err)
+	if catErr := instance.Cat(ctx, workingScript, &contents, client.CatOptions{IgnoreKeywords: true}); catErr != nil || contents.String() != "first\nchanged\nthird\n" {
+		t.Fatalf("default WC cat=%q error=%v", contents.String(), catErr)
 	}
 	contents.Reset()
-	if err := instance.Cat(ctx, workingScript, &contents, client.CatOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionWorking}}, IgnoreKeywords: true}); err != nil || contents.String() != "local modification\n" {
-		t.Fatalf("working WC cat=%q error=%v", contents.String(), err)
+	if catErr := instance.Cat(ctx, workingScript, &contents, client.CatOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionWorking}}, IgnoreKeywords: true}); catErr != nil || contents.String() != "local modification\n" {
+		t.Fatalf("working WC cat=%q error=%v", contents.String(), catErr)
 	}
 	workingFile := filepath.Join(working, "trunk", "moved.txt")
 	lock, err = instance.Lock(ctx, workingFile, client.LockOptions{Comment: "working lock"})
@@ -440,18 +440,18 @@ func TestRepositoryReadAndMutationSequence(t *testing.T) {
 	if err != nil || workingInfo.WorkingCopy == nil || workingInfo.WorkingCopy.Lock == nil || workingInfo.WorkingCopy.Lock.Token != lock.Token {
 		t.Fatalf("working lock info=%#v error=%v", workingInfo, err)
 	}
-	if mode, err := os.Stat(workingFile); err != nil || mode.Mode().Perm()&0o200 == 0 {
-		t.Fatalf("locked file mode=%v error=%v", mode, err)
+	if mode, statErr := os.Stat(workingFile); statErr != nil || mode.Mode().Perm()&0o200 == 0 {
+		t.Fatalf("locked file mode=%v error=%v", mode, statErr)
 	}
-	if err := instance.Unlock(ctx, workingFile, false); err != nil {
-		t.Fatal(err)
+	if unlockErr := instance.Unlock(ctx, workingFile, false); unlockErr != nil {
+		t.Fatal(unlockErr)
 	}
-	if mode, err := os.Stat(workingFile); err != nil || mode.Mode().Perm()&0o222 != 0 {
-		t.Fatalf("unlocked file mode=%v error=%v", mode, err)
+	if mode, statErr := os.Stat(workingFile); statErr != nil || mode.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("unlocked file mode=%v error=%v", mode, statErr)
 	}
 	localhostRoot := strings.Replace(rootURL, "file://", "file://localhost", 1)
-	if err := instance.Relocate(ctx, working, localhostRoot); err != nil {
-		t.Fatal(err)
+	if relocateErr := instance.Relocate(ctx, working, localhostRoot); relocateErr != nil {
+		t.Fatal(relocateErr)
 	}
 	database, err := wc.Open(ctx, working, wc.Options{})
 	if err != nil {
@@ -471,14 +471,14 @@ func TestRepositoryReadAndMutationSequence(t *testing.T) {
 		t.Fatalf("root properties=%v error=%v", properties, err)
 	}
 	var rootSummary []client.DiffSummary
-	if err := instance.DiffSummarize(ctx,
+	if diffSummarizeErr := instance.DiffSummarize(ctx,
 		client.DiffTarget{Target: rootURL, Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 9}},
 		client.DiffTarget{Target: rootURL, Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 10}},
 		client.DiffOptions{}, func(summary client.DiffSummary) error {
 			rootSummary = append(rootSummary, summary)
 			return nil
-		}); err != nil || len(rootSummary) != 1 || rootSummary[0].Path != "." || !rootSummary[0].PropertiesChanged {
-		t.Fatalf("root property diff=%#v error=%v", rootSummary, err)
+		}); diffSummarizeErr != nil || len(rootSummary) != 1 || rootSummary[0].Path != "." || !rootSummary[0].PropertiesChanged {
+		t.Fatalf("root property diff=%#v error=%v", rootSummary, diffSummarizeErr)
 	}
 	info, err = instance.MkdirURL(ctx, rootURL, []string{"trunk/new/deep"}, true, revprops("parents"))
 	if err != nil || info.Revision != 11 {
@@ -504,26 +504,26 @@ func TestImportMergesDirectoriesWithoutOverwritingFiles(t *testing.T) {
 	rootURL := repository.URL()
 	instance := client.New(nil)
 	revprops := func(message string) svn.Props { return svn.Props{"svn:log": []byte(message)} }
-	if _, err := instance.MkdirURL(ctx, rootURL, []string{"existing"}, false, revprops("mkdir")); err != nil {
-		t.Fatal(err)
+	if _, mkdirURLErr := instance.MkdirURL(ctx, rootURL, []string{"existing"}, false, revprops("mkdir")); mkdirURLErr != nil {
+		t.Fatal(mkdirURLErr)
 	}
 	source := t.TempDir()
-	if err := os.WriteFile(filepath.Join(source, "file"), []byte("original\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(filepath.Join(source, "file"), []byte("original\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
-	if info, err := instance.Import(ctx, source, rootURL, "existing", client.ImportOptions{RevisionProperties: revprops("import"), Depth: svn.DepthInfinity}); err != nil || info.Revision != 2 {
-		t.Fatalf("import info=%#v error=%v", info, err)
+	if info, importErr := instance.Import(ctx, source, rootURL, "existing", client.ImportOptions{RevisionProperties: revprops("import"), Depth: svn.DepthInfinity}); importErr != nil || info.Revision != 2 {
+		t.Fatalf("import info=%#v error=%v", info, importErr)
 	}
-	if _, err := instance.Import(ctx, source, rootURL, "existing", client.ImportOptions{RevisionProperties: revprops("duplicate"), Depth: svn.DepthInfinity, Force: true}); err == nil {
+	if _, importErr := instance.Import(ctx, source, rootURL, "existing", client.ImportOptions{RevisionProperties: revprops("duplicate"), Depth: svn.DepthInfinity, Force: true}); importErr == nil {
 		t.Fatal("forced import overwrote an existing repository file")
 	}
 	var contents bytes.Buffer
-	if err := instance.Cat(ctx, rootURL+"/existing/file", &contents, client.CatOptions{IgnoreKeywords: true}); err != nil || contents.String() != "original\n" {
-		t.Fatalf("repository content=%q error=%v", contents.String(), err)
+	if catErr := instance.Cat(ctx, rootURL+"/existing/file", &contents, client.CatOptions{IgnoreKeywords: true}); catErr != nil || contents.String() != "original\n" {
+		t.Fatalf("repository content=%q error=%v", contents.String(), catErr)
 	}
 	single := filepath.Join(t.TempDir(), "script.sh")
-	if err := os.WriteFile(single, []byte("echo single\n"), 0o755); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(single, []byte("echo single\n"), 0o755); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
 	ignored, err := instance.Import(ctx, single, rootURL, "existing/script.sh", client.ImportOptions{
 		RevisionProperties: revprops("ignored"), Parents: true, GlobalIgnores: []string{"*.sh"},

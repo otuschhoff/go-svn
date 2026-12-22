@@ -47,8 +47,8 @@ func TestAuthzWriteCommands(t *testing.T) {
 	defer ed.AbortEdit(ctx)
 	root, err := ed.OpenRoot(ctx, 2)
 	hookCheck(t, err)
-	if _, err := root.AddFile(ctx, "denied", nil); !errors.Is(err, svn.ErrAuthzUnwritable) {
-		t.Fatalf("editor denial: %v", err)
+	if _, addFileErr := root.AddFile(ctx, "denied", nil); !errors.Is(addFileErr, svn.ErrAuthzUnwritable) {
+		t.Fatalf("editor denial: %v", addFileErr)
 	}
 	if !slices.Equal(paths, []string{"", "/trunk/hidden/b", "", "/trunk/a", "", "/trunk/denied"}) {
 		t.Fatalf("commit checks %q", paths)

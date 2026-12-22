@@ -40,11 +40,11 @@ func TestSendTextDeltaBoundsLargeFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := root.MakeFile(ctx, "/large"); err != nil {
-		t.Fatal(err)
+	if makeFileErr := root.MakeFile(ctx, "/large"); makeFileErr != nil {
+		t.Fatal(makeFileErr)
 	}
-	if err := root.ApplyText(ctx, "/large", bytes.NewReader(make([]byte, size))); err != nil {
-		t.Fatal(err)
+	if applyTextErr := root.ApplyText(ctx, "/large", bytes.NewReader(make([]byte, size))); applyTextErr != nil {
+		t.Fatal(applyTextErr)
 	}
 	rev, err := txn.Commit(ctx, nil, false)
 	if err != nil {

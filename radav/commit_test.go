@@ -82,8 +82,8 @@ func TestHTTPv2CommitEditorRequestSequence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := directory.ChangeProp(context.Background(), "custom:directory", []byte("set")); err != nil {
-		t.Fatal(err)
+	if changePropErr := directory.ChangeProp(context.Background(), "custom:directory", []byte("set")); changePropErr != nil {
+		t.Fatal(changePropErr)
 	}
 	file, err := directory.AddFile(context.Background(), "project/data.txt", nil)
 	if err != nil {

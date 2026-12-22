@@ -223,8 +223,8 @@ func TestCredentialDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.GetCredentials(t.Context(), auth.SSLServerTrust, "realm", ""); !errors.Is(err, svn.ErrAuthnNoProvider) {
-		t.Fatal(err)
+	if _, getCredentialsErr := b.GetCredentials(t.Context(), auth.SSLServerTrust, "realm", ""); !errors.Is(getCredentialsErr, svn.ErrAuthnNoProvider) {
+		t.Fatal(getCredentialsErr)
 	}
 	c, err := b.GetCredentials(t.Context(), auth.Simple, "realm", "")
 	if err != nil || !c.MaySave || c.Username != "alice" {

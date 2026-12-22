@@ -21,8 +21,8 @@ func TestMergedLogMarkers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dump.Close()
-	if err := repo.Load(ctx, dump, repos.LoadOptions{}); err != nil {
-		t.Fatal(err)
+	if loadErr := repo.Load(ctx, dump, repos.LoadOptions{}); loadErr != nil {
+		t.Fatal(loadErr)
 	}
 	c := client.New(nil)
 	branch := repo.URL() + "/branches/feature"

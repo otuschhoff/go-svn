@@ -44,8 +44,8 @@ func TestCommitAuthz(t *testing.T) {
 	global := request{"", true, false}
 	parent := request{"/", true, false}
 	denied = global
-	if _, err := repo.GetCommitEditor(ctx, opts); !errors.Is(err, svn.ErrAuthzUnwritable) {
-		t.Fatalf("global: %v", err)
+	if _, getCommitEditorErr := repo.GetCommitEditor(ctx, opts); !errors.Is(getCommitEditorErr, svn.ErrAuthzUnwritable) {
+		t.Fatalf("global: %v", getCommitEditorErr)
 	}
 	expect(global)
 	denied = request{}

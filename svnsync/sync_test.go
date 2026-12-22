@@ -107,8 +107,8 @@ func TestHooklessMirror(t *testing.T) {
 			cancel()
 		}
 	}
-	if err := m.Sync(interrupted); !errors.Is(err, context.Canceled) || prop(t, m.Destination, 0, copying) != "1" || prop(t, m.Destination, 0, lock) != "<absent>" {
-		t.Fatal("interruption or lock cleanup failed", err)
+	if syncErr := m.Sync(interrupted); !errors.Is(syncErr, context.Canceled) || prop(t, m.Destination, 0, copying) != "1" || prop(t, m.Destination, 0, lock) != "<absent>" {
+		t.Fatal("interruption or lock cleanup failed", syncErr)
 	}
 	m = Mirror{Source: m.Source, Destination: privateDestination(t, repo)}
 	check(t, m.Sync(ctx))

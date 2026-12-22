@@ -34,10 +34,10 @@ func TestReplay(t *testing.T) {
 	store, err := fs.Open(ctx, dir)
 	mustHistory(t, err)
 	for rev := svn.Revnum(1); rev <= 4; rev++ {
-		txn, err := store.BeginTxn(ctx, rev-1)
-		mustHistory(t, err)
-		root, err := txn.Root(ctx)
-		mustHistory(t, err)
+		txn, beginTxnErr := store.BeginTxn(ctx, rev-1)
+		mustHistory(t, beginTxnErr)
+		root, beginTxnErr := txn.Root(ctx)
+		mustHistory(t, beginTxnErr)
 		switch rev {
 		case 1:
 			mustHistory(t, root.MakeDir(ctx, "/src"))
@@ -57,15 +57,15 @@ func TestReplay(t *testing.T) {
 			mustHistory(t, root.Delete(ctx, "/dst"))
 			mustHistory(t, root.ChangeNodeProp(ctx, "/", "root", []byte("v")))
 		}
-		_, err = txn.Commit(ctx, nil, false)
-		mustHistory(t, err)
+		_, beginTxnErr = txn.Commit(ctx, nil, false)
+		mustHistory(t, beginTxnErr)
 	}
 	repo, err := repos.Open(ctx, dir)
 	mustHistory(t, err)
 	replay := func(t *testing.T, rev svn.Revnum, base string, low svn.Revnum, send bool, auth func(context.Context, string) (bool, error)) string {
 		t.Helper()
-		root, _, err := repo.Root(ctx, rev)
-		mustHistory(t, err)
+		root, _, rootErr := repo.Root(ctx, rev)
+		mustHistory(t, rootErr)
 		var trace strings.Builder
 		mustHistory(t, repo.Replay(ctx, root, base, low, send, delta.Trace(&trace, delta.Noop()), auth))
 		return trace.String()

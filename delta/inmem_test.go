@@ -19,8 +19,8 @@ func TestTreeBuilderBuildsSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := root.ChangeProp(ctx, "root", []byte("yes")); err != nil {
-		t.Fatal(err)
+	if changePropErr := root.ChangeProp(ctx, "root", []byte("yes")); changePropErr != nil {
+		t.Fatal(changePropErr)
 	}
 	directory, err := root.AddDirectory(ctx, "trunk", &CopySource{Path: "/branches/a", Rev: 3})
 	if err != nil {
@@ -30,8 +30,8 @@ func TestTreeBuilderBuildsSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := file.ChangeProp(ctx, "mime", []byte("text/plain")); err != nil {
-		t.Fatal(err)
+	if changePropErr := file.ChangeProp(ctx, "mime", []byte("text/plain")); changePropErr != nil {
+		t.Fatal(changePropErr)
 	}
 	handler, err := file.ApplyTextDelta(ctx, &svn.EmptyMD5)
 	if err != nil {

@@ -27,10 +27,10 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 	f.config.L2PPageSize = 8
 	data := bytes.Repeat([]byte("abcd"), 65536)
 	for rev := svn.Revnum(0); rev < 3; rev++ {
-		tx, err := f.BeginTxn(ctx, rev)
-		check(err)
-		root, err := tx.Root(ctx)
-		check(err)
+		tx, beginTxnErr := f.BeginTxn(ctx, rev)
+		check(beginTxnErr)
+		root, beginTxnErr := tx.Root(ctx)
+		check(beginTxnErr)
 		if rev == 0 {
 			for i := range 128 {
 				check(root.MakeFile(ctx, fmt.Sprintf("/file%d", i)))
@@ -38,8 +38,8 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 		}
 		data[0] = byte(rev)
 		check(root.ApplyText(ctx, "/file0", bytes.NewReader(data)))
-		_, err = tx.Commit(ctx, nil, false)
-		check(err)
+		_, beginTxnErr = tx.Commit(ctx, nil, false)
+		check(beginTxnErr)
 	}
 	source, err := f.RevisionRoot(ctx, 2)
 	check(err)
@@ -52,14 +52,14 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 	})
 	b.Run("Delta", func(b *testing.B) {
 		for b.Loop() {
-			stream, err := target.GetFileDelta(ctx, source, "/file0", "/file0")
-			check(err)
+			stream, getFileDeltaErr := target.GetFileDelta(ctx, source, "/file0", "/file0")
+			check(getFileDeltaErr)
 			for {
-				_, err = stream.NextWindow()
-				if errors.Is(err, io.EOF) {
+				_, getFileDeltaErr = stream.NextWindow()
+				if errors.Is(getFileDeltaErr, io.EOF) {
 					break
 				}
-				check(err)
+				check(getFileDeltaErr)
 			}
 		}
 	})

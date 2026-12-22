@@ -31,8 +31,8 @@ func TestWorkingCopyMergeinfoInheritanceAndElision(t *testing.T) {
 		t.Fatal(err)
 	}
 	working := filepath.Join(t.TempDir(), "working")
-	if _, err := instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
-		t.Fatal(err)
+	if _, checkoutErr := instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); checkoutErr != nil {
+		t.Fatal(checkoutErr)
 	}
 	child := filepath.Join(working, "child")
 	inherited, err := instance.WorkingCopyMergeinfo(ctx, child, mergeinfo.InheritanceInherited)
@@ -49,8 +49,8 @@ func TestWorkingCopyMergeinfoInheritanceAndElision(t *testing.T) {
 	if got := mergeinfo.String(nearest.Mergeinfo); got != "/source/child:1-3,5*" {
 		t.Fatalf("nearest mergeinfo = %q", got)
 	}
-	if err := instance.SetWorkingCopyMergeinfo(ctx, child, inherited.Mergeinfo, true); err != nil {
-		t.Fatal(err)
+	if setWorkingCopyMergeinfoErr := instance.SetWorkingCopyMergeinfo(ctx, child, inherited.Mergeinfo, true); setWorkingCopyMergeinfoErr != nil {
+		t.Fatal(setWorkingCopyMergeinfoErr)
 	}
 	database, err := wc.Open(ctx, working, wc.Options{})
 	if err != nil {
@@ -64,15 +64,15 @@ func TestWorkingCopyMergeinfoInheritanceAndElision(t *testing.T) {
 	if len(info.WorkingProperties[props.Mergeinfo]) != 0 {
 		t.Fatalf("redundant explicit mergeinfo was not elided: %q", info.WorkingProperties[props.Mergeinfo])
 	}
-	if _, err := instance.Switch(ctx, child, rootURL+"/other", 1, wc.UpdateOptions{Depth: svn.DepthInfinity, IgnoreAncestry: true}); err != nil {
-		t.Fatal(err)
+	if _, switchErr := instance.Switch(ctx, child, rootURL+"/other", 1, wc.UpdateOptions{Depth: svn.DepthInfinity, IgnoreAncestry: true}); switchErr != nil {
+		t.Fatal(switchErr)
 	}
 	switched, err := instance.WorkingCopyMergeinfo(ctx, child, mergeinfo.InheritanceInherited)
 	if err != nil || switched.Inherited {
 		t.Fatalf("switched inheritance = %+v, %v", switched, err)
 	}
-	if err := instance.SetWorkingCopyMergeinfo(ctx, child, inherited.Mergeinfo, true); err != nil {
-		t.Fatal(err)
+	if setWorkingCopyMergeinfoErr := instance.SetWorkingCopyMergeinfo(ctx, child, inherited.Mergeinfo, true); setWorkingCopyMergeinfoErr != nil {
+		t.Fatal(setWorkingCopyMergeinfoErr)
 	}
 	explicit, err := instance.WorkingCopyMergeinfo(ctx, child, mergeinfo.InheritanceExplicit)
 	if err != nil || mergeinfo.String(explicit.Mergeinfo) != "/source/child:1-3" {

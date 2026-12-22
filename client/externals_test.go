@@ -36,15 +36,15 @@ func TestCheckoutProcessesDirectoryExternals(t *testing.T) {
 	}
 
 	working := filepath.Join(t.TempDir(), "working")
-	if _, err := instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
-		t.Fatal(err)
+	if _, checkoutErr := instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); checkoutErr != nil {
+		t.Fatal(checkoutErr)
 	}
 	contents, err := os.ReadFile(filepath.Join(working, "vendor", "library", "file"))
 	if err != nil || string(contents) != "external\n" {
 		t.Fatalf("external contents = %q, error = %v", contents, err)
 	}
-	if _, err := os.Stat(filepath.Join(working, "vendor", "library", ".svn", "wc.db")); err != nil {
-		t.Fatalf("external is not a nested working copy: %v", err)
+	if _, statErr := os.Stat(filepath.Join(working, "vendor", "library", ".svn", "wc.db")); statErr != nil {
+		t.Fatalf("external is not a nested working copy: %v", statErr)
 	}
 	fileInfo, err := instance.Info(ctx, filepath.Join(working, "external-file"), client.InfoOptions{})
 	if err != nil || fileInfo.WorkingCopy == nil || !fileInfo.WorkingCopy.FileExternal {

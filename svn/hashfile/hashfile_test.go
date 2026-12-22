@@ -20,8 +20,8 @@ func TestReadWrite(t *testing.T) {
 		t.Fatalf("svn:log = %q", got)
 	}
 	var encoded bytes.Buffer
-	if err := Write(&encoded, properties); err != nil {
-		t.Fatal(err)
+	if writeErr := Write(&encoded, properties); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	want := "K 10\nsvn:author\nV 3\noli\nK 7\nsvn:log\nV 11\nline1\nline2\nEND\n"
 	if encoded.String() != want {

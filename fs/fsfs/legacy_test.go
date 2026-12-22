@@ -136,13 +136,13 @@ func TestLegacyWrites(t *testing.T) {
 			f, err := Open(ctx, repo)
 			check(err)
 			for base := svn.Revnum(0); base < 3; base++ {
-				txn, err := f.BeginTxn(ctx, base)
-				check(err)
+				txn, beginTxnErr := f.BeginTxn(ctx, base)
+				check(beginTxnErr)
 				if got := run("svnadmin", "lstxns", repo); got != txn.Name() {
 					t.Fatalf("lstxns: %s", got)
 				}
-				root, err := txn.Root(ctx)
-				check(err)
+				root, beginTxnErr := txn.Root(ctx)
+				check(beginTxnErr)
 				switch base {
 				case 0:
 					check(root.MakeDir(ctx, "/A"))
@@ -158,14 +158,14 @@ func TestLegacyWrites(t *testing.T) {
 					run("svnmucc", "-m", "delete", "rm", u+"/B")
 				}
 				if base != 0 {
-					txn, err = f.OpenTxn(ctx, txn.Name())
-					check(err)
+					txn, beginTxnErr = f.OpenTxn(ctx, txn.Name())
+					check(beginTxnErr)
 				}
 				if got := run("svnlook", "cat", "-t", txn.Name(), repo, "A/f"); got != "contents" {
 					t.Fatalf("svnlook: %s", got)
 				}
-				rev, err := txn.Commit(ctx, nil, false)
-				check(err)
+				rev, beginTxnErr := txn.Commit(ctx, nil, false)
+				check(beginTxnErr)
 				for _, path := range []string{filepath.Join(repo, "db", "current"), f.unpackedRevisionPath(rev)} {
 					got, err := os.ReadFile(path)
 					check(err)

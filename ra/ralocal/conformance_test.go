@@ -176,8 +176,8 @@ func TestSubversionClientOracle(t *testing.T) {
 		t.Fatal(err)
 	}
 	var content bytes.Buffer
-	if _, _, err := session.GetFile(context.Background(), "trunk/README.txt", 4, &content, false); err != nil {
-		t.Fatal(err)
+	if _, _, getFileErr := session.GetFile(context.Background(), "trunk/README.txt", 4, &content, false); getFileErr != nil {
+		t.Fatal(getFileErr)
 	}
 	oracleContent, err := exec.Command(svnPath, "cat", rootURL+"/trunk/README.txt@4").Output()
 	if err != nil || !bytes.Equal(content.Bytes(), oracleContent) {
@@ -205,11 +205,11 @@ func TestSubversionClientOracle(t *testing.T) {
 		t.Fatalf("svn list = %v, local = %v", wantNames, gotNames)
 	}
 	var localRevisions []svn.Revnum
-	if err := session.Log(context.Background(), ra.LogOptions{Start: 4, End: 1}, func(entry *svn.LogEntry) error {
+	if logErr := session.Log(context.Background(), ra.LogOptions{Start: 4, End: 1}, func(entry *svn.LogEntry) error {
 		localRevisions = append(localRevisions, entry.Revision)
 		return nil
-	}); err != nil {
-		t.Fatal(err)
+	}); logErr != nil {
+		t.Fatal(logErr)
 	}
 	oracleLog, err := exec.Command(svnPath, "log", "--xml", "-r", "4:1", rootURL).Output()
 	if err != nil {
@@ -246,11 +246,11 @@ func TestReporterDeletePathRestoresCurrentNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reporter.SetPath(ctx, "", 0, svn.DepthInfinity, true, ""); err != nil {
-		t.Fatal(err)
+	if setPathErr := reporter.SetPath(ctx, "", 0, svn.DepthInfinity, true, ""); setPathErr != nil {
+		t.Fatal(setPathErr)
 	}
-	if err := reporter.FinishReport(ctx); err != nil {
-		t.Fatal(err)
+	if finishReportErr := reporter.FinishReport(ctx); finishReportErr != nil {
+		t.Fatal(finishReportErr)
 	}
 	trunk := initial.Root().Children["trunk"]
 	delete(trunk.Children, "README.txt")
@@ -317,8 +317,8 @@ func TestLogIncludesMergedRevisions(t *testing.T) {
 	defer dump.Close()
 	command := exec.Command(svnadmin, "load", "--quiet", repository)
 	command.Stdin = dump
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin load: %v:\n%s", err, output)
+	if output, combinedOutputErr := command.CombinedOutput(); combinedOutputErr != nil {
+		t.Fatalf("svnadmin load: %v:\n%s", combinedOutputErr, output)
 	}
 	session, _, err := ra.Open(context.Background(), fileURL(repository), nil)
 	if err != nil {
@@ -370,8 +370,8 @@ func TestSwitchUsesRequestedRepositoryPath(t *testing.T) {
 	defer dump.Close()
 	command := exec.Command(svnadmin, "load", "--quiet", repository)
 	command.Stdin = dump
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin load: %v:\n%s", err, output)
+	if output, combinedOutputErr := command.CombinedOutput(); combinedOutputErr != nil {
+		t.Fatalf("svnadmin load: %v:\n%s", combinedOutputErr, output)
 	}
 	rootURL := fileURL(repository)
 	session, _, err := ra.Open(context.Background(), rootURL, nil)
@@ -489,11 +489,11 @@ func TestReporterHonorsIgnoreAncestry(t *testing.T) {
 	}
 	command := exec.Command(svnadmin, "load", "--quiet", repository)
 	command.Stdin = dump
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin load: %v:\n%s", err, output)
+	if output, combinedOutputErr := command.CombinedOutput(); combinedOutputErr != nil {
+		t.Fatalf("svnadmin load: %v:\n%s", combinedOutputErr, output)
 	}
-	if err := dump.Close(); err != nil {
-		t.Fatal(err)
+	if closeErr := dump.Close(); closeErr != nil {
+		t.Fatal(closeErr)
 	}
 	session, _, err := ra.Open(context.Background(), fileURL(repository), nil)
 	if err != nil {
@@ -563,12 +563,12 @@ func fileRevisionTuples(t *testing.T, rawURL, name string) []fileRevisionTuple {
 		result = append(result, fileRevisionTuple{path: revision.Path, revision: revision.Revision, merged: revision.Merged})
 		if revision.Delta != nil {
 			for {
-				_, err := revision.Delta.NextWindow()
-				if errors.Is(err, io.EOF) {
+				_, nextWindowErr := revision.Delta.NextWindow()
+				if errors.Is(nextWindowErr, io.EOF) {
 					break
 				}
-				if err != nil {
-					return err
+				if nextWindowErr != nil {
+					return nextWindowErr
 				}
 			}
 		}
@@ -642,13 +642,13 @@ func extractFixture(t *testing.T, number int) string {
 		}
 		filePath := filepath.Join(destination, name)
 		if header.FileInfo().IsDir() {
-			if err := os.MkdirAll(filePath, 0o755); err != nil {
-				t.Fatal(err)
+			if mkdirAllErr := os.MkdirAll(filePath, 0o755); mkdirAllErr != nil {
+				t.Fatal(mkdirAllErr)
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
-			t.Fatal(err)
+		if mkdirAllErr := os.MkdirAll(filepath.Dir(filePath), 0o755); mkdirAllErr != nil {
+			t.Fatal(mkdirAllErr)
 		}
 		file, err := os.OpenFile(filePath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, header.FileInfo().Mode())
 		if err != nil {

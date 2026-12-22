@@ -30,12 +30,12 @@ func historyFixture(t *testing.T) *Session {
 	check(err)
 	testutil.InstallAcceptingHook(t, dir, "pre-revprop-change")
 	for rev := svn.Revnum(1); rev <= 5; rev++ {
-		txn, err := filesystem.BeginTxn(ctx, rev-1)
-		check(err)
+		txn, beginTxnErr := filesystem.BeginTxn(ctx, rev-1)
+		check(beginTxnErr)
 		check(txn.ChangeProperty(ctx, "svn:author", []byte("alice")))
 		check(txn.ChangeProperty(ctx, "svn:log", []byte("message")))
-		root, err := txn.Root(ctx)
-		check(err)
+		root, beginTxnErr := txn.Root(ctx)
+		check(beginTxnErr)
 		switch rev {
 		case 1:
 			check(root.MakeFile(ctx, "secret"))
@@ -51,8 +51,8 @@ func historyFixture(t *testing.T) *Session {
 			check(root.ApplyText(ctx, "target", strings.NewReader("two")))
 			check(root.ChangeNodeProp(ctx, "target", "svn:mergeinfo", []byte("/secret:2")))
 		}
-		_, err = txn.Commit(ctx, nil, false)
-		check(err)
+		_, beginTxnErr = txn.Commit(ctx, nil, false)
+		check(beginTxnErr)
 	}
 	repo, err := repos.Open(ctx, dir)
 	check(err)
@@ -87,9 +87,9 @@ func TestAuthzRevisionProperties(t *testing.T) {
 			t.Errorf("RevProps r%d: %v, %v", tc.rev, props, err)
 		}
 		for _, key := range []string{"svn:author", "svn:date", "svn:log"} {
-			v, ok, err := s.RevProp(ctx, tc.rev, key)
-			if err != nil || ok != slices.Contains(tc.keys, key) || !slices.Equal(v, props[key]) {
-				t.Errorf("RevProp r%d %s: %q %t, %v", tc.rev, key, v, ok, err)
+			v, ok, revPropErr := s.RevProp(ctx, tc.rev, key)
+			if revPropErr != nil || ok != slices.Contains(tc.keys, key) || !slices.Equal(v, props[key]) {
+				t.Errorf("RevProp r%d %s: %q %t, %v", tc.rev, key, v, ok, revPropErr)
 			}
 		}
 		err = s.ChangeRevProp(ctx, tc.rev, "test:key", []byte("value"), nil, true)

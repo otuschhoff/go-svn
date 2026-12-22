@@ -229,8 +229,8 @@ func TestRepCachePublication(t *testing.T) {
 	checkEmpty := func() {
 		t.Helper()
 		var count int
-		if err := db.QueryRow("SELECT COUNT(*) FROM rep_cache").Scan(&count); err != nil || count != 0 {
-			t.Fatalf("unexpected rows: %d, %v", count, err)
+		if scanErr := db.QueryRow("SELECT COUNT(*) FROM rep_cache").Scan(&count); scanErr != nil || count != 0 {
+			t.Fatalf("unexpected rows: %d, %v", count, scanErr)
 		}
 	}
 	checkEmpty()

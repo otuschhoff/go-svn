@@ -69,11 +69,11 @@ func TestPropfindAndGetReads(t *testing.T) {
 	if err != nil || revision != 3 || len(entries) != 1 || entries[0].Path != "file.txt" || entries[0].Kind != svn.NodeFile || entries[0].Size != 10 || entries[0].CreatedRev != 2 || entries[0].LastAuthor != "bob" || string(props["project"]) != "yes" {
 		t.Fatalf("entries=%#v revision=%d props=%v error=%v", entries, revision, props, err)
 	}
-	if _, p, err := session.GetFile(t.Context(), "trunk/file.txt", 3, nil, true); err != nil || string(p["svn:eol-style"]) != "LF" || gets.Load() != 0 {
-		t.Fatalf("props-only: %v GETs=%d err=%v", p, gets.Load(), err)
+	if _, p, getFileErr := session.GetFile(t.Context(), "trunk/file.txt", 3, nil, true); getFileErr != nil || string(p["svn:eol-style"]) != "LF" || gets.Load() != 0 {
+		t.Fatalf("props-only: %v GETs=%d err=%v", p, gets.Load(), getFileErr)
 	}
-	if _, _, err := session.GetFile(t.Context(), "trunk/file.txt", 3, io.Discard, false); err != nil || gets.Load() != 1 {
-		t.Fatalf("discard: GETs=%d err=%v", gets.Load(), err)
+	if _, _, getFileErr := session.GetFile(t.Context(), "trunk/file.txt", 3, io.Discard, false); getFileErr != nil || gets.Load() != 1 {
+		t.Fatalf("discard: GETs=%d err=%v", gets.Load(), getFileErr)
 	}
 	var output bytes.Buffer
 	fileRevision, fileProps, err := session.GetFile(context.Background(), "trunk/file.txt", 3, &output, true)

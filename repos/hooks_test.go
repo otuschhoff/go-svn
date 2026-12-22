@@ -21,8 +21,8 @@ func TestAnonymousCommitOmitsAuthor(t *testing.T) {
 		t.Fatal(err)
 	}
 	// commitHookFile supplies an author that the anonymous view must remove.
-	if err := commitHookFile(repository.WithUser(""), nil); err != nil {
-		t.Fatal(err)
+	if commitHookFileErr := commitHookFile(repository.WithUser(""), nil); commitHookFileErr != nil {
+		t.Fatal(commitHookFileErr)
 	}
 	props, err := repository.RevisionProps(t.Context(), 1)
 	if err != nil {
@@ -64,15 +64,15 @@ func TestCommitHooks(t *testing.T) {
 			t.Fatal(err)
 		}
 		environment := "[default]\nHOOK_DEFAULT = inherited\nHOOK_OVERRIDE = default\n[start-commit]\nHOOK_OVERRIDE = selected\n"
-		if err := os.WriteFile(filepath.Join(repositoryPath, "conf", "hooks-env"), []byte(environment), 0o666); err != nil {
-			t.Fatal(err)
+		if writeFileErr := os.WriteFile(filepath.Join(repositoryPath, "conf", "hooks-env"), []byte(environment), 0o666); writeFileErr != nil {
+			t.Fatal(writeFileErr)
 		}
 		startOutput := filepath.Join(repositoryPath, "start-hook-output")
 		writeHook(t, repositoryPath, "start-commit", "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s' \"$#\" \"$1\" \"$2\" \"$4\" \"$HOOK_DEFAULT\" \"$HOOK_OVERRIDE\" > \"$1/start-hook-output\"\n")
 		writeHook(t, repositoryPath, "post-commit", "#!/bin/sh\necho post-warning >&2\nexit 1\n")
 		var info *ra.CommitInfo
-		if err := commitHookFile(repository, func(value *ra.CommitInfo) error { info = value; return nil }); err != nil {
-			t.Fatal(err)
+		if commitHookFileErr := commitHookFile(repository, func(value *ra.CommitInfo) error { info = value; return nil }); commitHookFileErr != nil {
+			t.Fatal(commitHookFileErr)
 		}
 		output, err := os.ReadFile(startOutput)
 		if err != nil {

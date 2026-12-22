@@ -139,12 +139,12 @@ func TestTxDeltaCompressionRatio(t *testing.T) {
 				if streamErr != nil {
 					t.Fatal(streamErr)
 				}
-				if err := encoder.WriteWindow(*window); err != nil {
-					t.Fatal(err)
+				if writeWindowErr := encoder.WriteWindow(*window); writeWindowErr != nil {
+					t.Fatal(writeWindowErr)
 				}
 			}
-			if err := encoder.Close(); err != nil {
-				t.Fatal(err)
+			if closeErr := encoder.Close(); closeErr != nil {
+				t.Fatal(closeErr)
 			}
 			if encoded.Len() > referenceSize*120/100 {
 				t.Fatalf("encoded size %d exceeds 120%% of reference size %d", encoded.Len(), referenceSize)

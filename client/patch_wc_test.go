@@ -41,17 +41,17 @@ func TestPatchWorkingCopy(t *testing.T) {
 	}
 	apply := func(options client.PatchOptions) {
 		t.Helper()
-		if err := c.Patch(ctx, patch, root, options); err != nil {
-			t.Fatal(err)
+		if patchErr := c.Patch(ctx, patch, root, options); patchErr != nil {
+			t.Fatal(patchErr)
 		}
 	}
 	write("--- /dev/null\n+++ file\n@@ -0,0 +1 @@\n+before\n")
-	if err := c.Patch(ctx, patch, root, client.PatchOptions{Strip: 2}); !errors.Is(err, svn.ErrClientPatchBadStripCount) {
-		t.Fatalf("strip: %v", err)
+	if patchErr := c.Patch(ctx, patch, root, client.PatchOptions{Strip: 2}); !errors.Is(patchErr, svn.ErrClientPatchBadStripCount) {
+		t.Fatalf("strip: %v", patchErr)
 	}
 	apply(client.PatchOptions{DryRun: true})
-	if _, err := os.Lstat(file); !os.IsNotExist(err) {
-		t.Fatalf("dry run created file: %v", err)
+	if _, lstatErr := os.Lstat(file); !os.IsNotExist(lstatErr) {
+		t.Fatalf("dry run created file: %v", lstatErr)
 	}
 	apply(client.PatchOptions{})
 	check(file, "before\n")

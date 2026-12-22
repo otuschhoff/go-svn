@@ -57,9 +57,9 @@ func TestDumpLoadsWithSVNAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := source.Load(context.Background(), fixture, LoadOptions{UUID: UUIDForce}); err != nil {
+	if loadErr := source.Load(context.Background(), fixture, LoadOptions{UUID: UUIDForce}); loadErr != nil {
 		fixture.Close()
-		t.Fatal(err)
+		t.Fatal(loadErr)
 	}
 	fixture.Close()
 	revisionZero, err := source.RevisionProps(context.Background(), 0)
@@ -67,8 +67,8 @@ func TestDumpLoadsWithSVNAdmin(t *testing.T) {
 		t.Fatalf("revision zero properties = %v, error = %v", revisionZero, err)
 	}
 	var fulltextDump bytes.Buffer
-	if err := source.Dump(context.Background(), &fulltextDump, DumpOptions{}); err != nil {
-		t.Fatal(err)
+	if dumpErr := source.Dump(context.Background(), &fulltextDump, DumpOptions{}); dumpErr != nil {
+		t.Fatal(dumpErr)
 	}
 	referenceDump, err := exec.Command(svnadmin, "dump", "--quiet", sourcePath).Output()
 	if err != nil {
@@ -78,8 +78,8 @@ func TestDumpLoadsWithSVNAdmin(t *testing.T) {
 		t.Fatalf("dump differs from svnadmin output\nGo dump:\n%s\nReference dump:\n%s", fulltextDump.Bytes(), referenceDump)
 	}
 	var rangeDump bytes.Buffer
-	if err := source.Dump(context.Background(), &rangeDump, DumpOptions{StartRevision: 3, EndRevision: 3}); err != nil {
-		t.Fatal(err)
+	if dumpErr := source.Dump(context.Background(), &rangeDump, DumpOptions{StartRevision: 3, EndRevision: 3}); dumpErr != nil {
+		t.Fatal(dumpErr)
 	}
 	rangeTargetPath := filepath.Join(t.TempDir(), "range-target")
 	rangeTarget, err := Create(context.Background(), rangeTargetPath, CreateOptions{Format: 8})

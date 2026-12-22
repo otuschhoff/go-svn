@@ -54,18 +54,18 @@ func TestExternalPack(t *testing.T) {
 	if out, e := exec.Command("svnadmin", "pack", f.path).CombinedOutput(); e != nil {
 		t.Fatalf("%v: %s", e, out)
 	}
-	if _, err := before.readRange(0, 1); err != nil {
-		t.Errorf("in-flight read: %v", err)
+	if _, readRangeErr := before.readRange(0, 1); readRangeErr != nil {
+		t.Errorf("in-flight read: %v", readRangeErr)
 	}
 	if _, e = f.RevisionRoot(ctx, 1); e != nil {
 		t.Error(e)
 	}
-	if err := f.Verify(ctx, 1, 2); err != nil {
-		t.Fatal(err)
+	if verifyErr := f.Verify(ctx, 1, 2); verifyErr != nil {
+		t.Fatal(verifyErr)
 	}
 	manifest := filepath.Join(f.path, "db", "revprops", "0.pack", "manifest")
-	if _, err := f.RevisionProps(ctx, 2); err != nil {
-		t.Fatal(err)
+	if _, revisionPropsErr := f.RevisionProps(ctx, 2); revisionPropsErr != nil {
+		t.Fatal(revisionPropsErr)
 	}
 	if f.revprops.usedBytes() == 0 {
 		t.Fatal("packed revprops not cached")

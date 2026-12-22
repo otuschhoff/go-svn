@@ -112,8 +112,8 @@ func TestUpgradeSQLite(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := client.New(nil)
-	if err := c.Upgrade(ctx, root); !errors.Is(err, svn.ErrWCCleanupRequired) {
-		t.Fatalf("pending work: %v", err)
+	if upgradeErr := c.Upgrade(ctx, root); !errors.Is(upgradeErr, svn.ErrWCCleanupRequired) {
+		t.Fatalf("pending work: %v", upgradeErr)
 	}
 	if _, err = sqlDB.Exec("DELETE FROM work_queue"); err != nil {
 		t.Fatal(err)

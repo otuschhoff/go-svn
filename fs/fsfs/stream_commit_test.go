@@ -35,7 +35,7 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 	dst, err := f.RevisionRoot(ctx, 2)
 	txnOK(t, err)
 	// Exercise the same stream through a pack when stock tools are available.
-	if admin, err := exec.LookPath("svnadmin"); err == nil {
+	if admin, lookPathErr := exec.LookPath("svnadmin"); lookPathErr == nil {
 		if out, err := exec.Command(admin, "pack", f.path).CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
@@ -57,14 +57,14 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 	}{
 		{nil, src, nil, data, true}, {src, dst, data, want, true}, {dst, src, data, data, false}, {nil, dst, nil, want, false},
 	} {
-		stream, err := tc.to.GetFileDelta(ctx, tc.from, "/shared", "/a")
-		txnOK(t, err)
+		stream, getFileDeltaErr := tc.to.GetFileDelta(ctx, tc.from, "/shared", "/a")
+		txnOK(t, getFileDeltaErr)
 		if _, stored := stream.(*cleanupWindowReader).WindowReader.(*baseStream); stored != tc.stored {
 			t.Fatalf("stored=%v, want %v", stored, tc.stored)
 		}
 		var out bytes.Buffer
-		_, err = delta.Apply(bytes.NewReader(tc.source), &out, stream, nil)
-		txnOK(t, err)
+		_, getFileDeltaErr = delta.Apply(bytes.NewReader(tc.source), &out, stream, nil)
+		txnOK(t, getFileDeltaErr)
 		if r := stream.(*cleanupWindowReader); r.target != nil || r.source != nil {
 			t.Fatal("delta readers still open at EOF")
 		}
@@ -170,8 +170,8 @@ func TestTxnDeltaCleanupAndLazyChildren(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, prefix := range []string{"source-", "delta-"} {
-		names, err := filepath.Glob(tx.(*Transaction).path(prefix + "*"))
-		txnOK(t, err)
+		names, globErr := filepath.Glob(tx.(*Transaction).path(prefix + "*"))
+		txnOK(t, globErr)
 		if len(names) != 0 {
 			t.Fatal(names)
 		}

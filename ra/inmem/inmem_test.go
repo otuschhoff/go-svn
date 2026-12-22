@@ -91,8 +91,8 @@ func TestWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := trunk.ChangeProp(ctx, "custom:dir", []byte("yes")); err != nil {
-		t.Fatal(err)
+	if changePropErr := trunk.ChangeProp(ctx, "custom:dir", []byte("yes")); changePropErr != nil {
+		t.Fatal(changePropErr)
 	}
 	file, err := trunk.AddFile(ctx, "trunk/new.txt", nil)
 	if err != nil {
@@ -103,59 +103,59 @@ func TestWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, value := range []string{"hello ", "world"} {
-		if err := windows.Window(&delta.Window{TargetLength: len(value), Ops: []delta.Op{{Kind: delta.OpNew, Length: len(value)}}, NewData: []byte(value)}); err != nil {
-			t.Fatal(err)
+		if windowErr := windows.Window(&delta.Window{TargetLength: len(value), Ops: []delta.Op{{Kind: delta.OpNew, Length: len(value)}}, NewData: []byte(value)}); windowErr != nil {
+			t.Fatal(windowErr)
 		}
 	}
-	if err := windows.Close(); err != nil {
-		t.Fatal(err)
+	if closeErr := windows.Close(); closeErr != nil {
+		t.Fatal(closeErr)
 	}
 	wantChecksum := svn.Sum(svn.ChecksumMD5, []byte("hello world"))
-	if err := file.Close(ctx, &wantChecksum); err != nil {
-		t.Fatal(err)
+	if closeErr := file.Close(ctx, &wantChecksum); closeErr != nil {
+		t.Fatal(closeErr)
 	}
 	copy, err := trunk.AddFile(ctx, "trunk/copy.txt", &delta.CopySource{Path: "trunk/base.txt", Rev: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := copy.Close(ctx, nil); err != nil {
-		t.Fatal(err)
+	if closeErr := copy.Close(ctx, nil); closeErr != nil {
+		t.Fatal(closeErr)
 	}
-	if err := trunk.DeleteEntry(ctx, "trunk/base.txt", 1); err != nil {
-		t.Fatal(err)
+	if deleteEntryErr := trunk.DeleteEntry(ctx, "trunk/base.txt", 1); deleteEntryErr != nil {
+		t.Fatal(deleteEntryErr)
 	}
-	if err := trunk.Close(ctx); err != nil {
-		t.Fatal(err)
+	if closeErr := trunk.Close(ctx); closeErr != nil {
+		t.Fatal(closeErr)
 	}
-	if err := root.Close(ctx); err != nil {
-		t.Fatal(err)
+	if closeErr := root.Close(ctx); closeErr != nil {
+		t.Fatal(closeErr)
 	}
-	if err := editor.CloseEdit(ctx); err != nil {
-		t.Fatal(err)
+	if closeEditErr := editor.CloseEdit(ctx); closeEditErr != nil {
+		t.Fatal(closeEditErr)
 	}
 	if info == nil || info.Revision != 2 || info.Author != "bob" || info.ReposRoot != "memory://writes" {
 		t.Fatalf("commit info=%#v", info)
 	}
 	var content bytes.Buffer
-	if _, _, err := session.GetFile(ctx, "trunk/new.txt", 2, &content, false); err != nil || content.String() != "hello world" {
-		t.Fatalf("new content=%q error=%v", content.String(), err)
+	if _, _, getFileErr := session.GetFile(ctx, "trunk/new.txt", 2, &content, false); getFileErr != nil || content.String() != "hello world" {
+		t.Fatalf("new content=%q error=%v", content.String(), getFileErr)
 	}
 	content.Reset()
-	if _, _, err := session.GetFile(ctx, "trunk/copy.txt", 2, &content, false); err != nil || content.String() != "base" {
-		t.Fatalf("copy content=%q error=%v", content.String(), err)
+	if _, _, getFileErr := session.GetFile(ctx, "trunk/copy.txt", 2, &content, false); getFileErr != nil || content.String() != "base" {
+		t.Fatalf("copy content=%q error=%v", content.String(), getFileErr)
 	}
-	if _, _, err := session.GetFile(ctx, "trunk/base.txt", 2, io.Discard, false); !errors.Is(err, svn.ErrFSNotFound) {
-		t.Fatalf("deleted file error=%v", err)
+	if _, _, getFileErr := session.GetFile(ctx, "trunk/base.txt", 2, io.Discard, false); !errors.Is(getFileErr, svn.ErrFSNotFound) {
+		t.Fatalf("deleted file error=%v", getFileErr)
 	}
 
-	if err := session.ChangeRevProp(ctx, 2, "custom:p", []byte("one"), nil, false); err != nil {
-		t.Fatal(err)
+	if changeRevPropErr := session.ChangeRevProp(ctx, 2, "custom:p", []byte("one"), nil, false); changeRevPropErr != nil {
+		t.Fatal(changeRevPropErr)
 	}
-	if err := session.ChangeRevProp(ctx, 2, "custom:p", []byte("two"), []byte("wrong"), false); !errors.Is(err, svn.ErrFSPropBasevalueMismatch) {
-		t.Fatalf("CAS mismatch error=%v", err)
+	if changeRevPropErr := session.ChangeRevProp(ctx, 2, "custom:p", []byte("two"), []byte("wrong"), false); !errors.Is(changeRevPropErr, svn.ErrFSPropBasevalueMismatch) {
+		t.Fatalf("CAS mismatch error=%v", changeRevPropErr)
 	}
-	if err := session.ChangeRevProp(ctx, 2, "custom:p", nil, []byte("one"), false); err != nil {
-		t.Fatal(err)
+	if changeRevPropErr := session.ChangeRevProp(ctx, 2, "custom:p", nil, []byte("one"), false); changeRevPropErr != nil {
+		t.Fatal(changeRevPropErr)
 	}
 
 	aborted, err := session.GetCommitEditor(ctx, svn.Props{"svn:log": []byte("abort")}, nil, false, nil)
@@ -183,11 +183,11 @@ func TestCommitConsumesLock(t *testing.T) {
 	}
 	defer session.Close()
 	var lock *svn.Lock
-	if err := session.Lock(ctx, map[string]svn.Revnum{"file": 1}, "", false, func(_ string, value *svn.Lock, callbackErr error) error {
+	if lockErr := session.Lock(ctx, map[string]svn.Revnum{"file": 1}, "", false, func(_ string, value *svn.Lock, callbackErr error) error {
 		lock = value
 		return callbackErr
-	}); err != nil {
-		t.Fatal(err)
+	}); lockErr != nil {
+		t.Fatal(lockErr)
 	}
 	editor, err := session.GetCommitEditor(ctx, svn.Props{"svn:log": []byte("locked")}, map[string]string{"file": lock.Token}, false, nil)
 	if err != nil {
@@ -205,20 +205,20 @@ func TestCommitConsumesLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := windows.Window(&delta.Window{TargetLength: 3, Ops: []delta.Op{{Kind: delta.OpNew, Length: 3}}, NewData: []byte("new")}); err != nil {
-		t.Fatal(err)
+	if windowErr := windows.Window(&delta.Window{TargetLength: 3, Ops: []delta.Op{{Kind: delta.OpNew, Length: 3}}, NewData: []byte("new")}); windowErr != nil {
+		t.Fatal(windowErr)
 	}
-	if err := windows.Close(); err != nil {
-		t.Fatal(err)
+	if closeErr := windows.Close(); closeErr != nil {
+		t.Fatal(closeErr)
 	}
-	if err := file.Close(ctx, nil); err != nil {
-		t.Fatal(err)
+	if closeErr := file.Close(ctx, nil); closeErr != nil {
+		t.Fatal(closeErr)
 	}
-	if err := root.Close(ctx); err != nil {
-		t.Fatal(err)
+	if closeErr := root.Close(ctx); closeErr != nil {
+		t.Fatal(closeErr)
 	}
-	if err := editor.CloseEdit(ctx); err != nil {
-		t.Fatal(err)
+	if closeEditErr := editor.CloseEdit(ctx); closeEditErr != nil {
+		t.Fatal(closeEditErr)
 	}
 	locks, err := session.GetLocks(ctx, "", svn.DepthInfinity)
 	if err != nil || len(locks) != 0 {
