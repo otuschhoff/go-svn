@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/auth"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -36,10 +37,23 @@ func TestSVNEndpoint(t *testing.T) {
 	}
 }
 
+func TestHandshakeRejectsNonWordCapability(t *testing.T) {
+	for _, tc := range []struct{ source, reply string }{
+		{"server", "( success ( 2 2 ( ) ( 1 ) ) ) "},
+		{"repository", "( success ( 2 2 ( ) ( ) ) ) ( success ( ( ) 0: ) ) ( success ( 4:uuid 0: ( 1 ) ) ) "},
+	} {
+		conn := newConnection(&bufferStream{bytes.NewBufferString(tc.reply)}, nil, "", "", false)
+		_, err := conn.handshake(t.Context(), "svn://host/repo")
+		if !errors.Is(err, svn.ErrRASvnMalformedData) || err.Error() != "ra_svn: "+tc.source+" capability is not a word" {
+			t.Errorf("%s capability error = %v", tc.source, err)
+		}
+	}
+}
+
 func TestAnonymousHandshake(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer testutil.Close(t, clientStream)
+	defer testutil.Close(t, serverStream)
 	serverDone := make(chan error, 1)
 	go func() {
 		reader, writer := NewReader(serverStream), NewWriter(serverStream)
@@ -56,7 +70,7 @@ func TestAnonymousHandshake(t *testing.T) {
 			serverDone <- malformed("unexpected client greeting")
 			return
 		}
-		if err := writeTestItem(writer, response("success", List(Word("ANONYMOUS")), String([]byte("realm")))); err != nil {
+		if err = writeTestItem(writer, response("success", List(Word("ANONYMOUS")), String([]byte("realm")))); err != nil {
 			serverDone <- err
 			return
 		}
@@ -81,7 +95,7 @@ func TestAnonymousHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.uuid != "uuid" || info.repositoryURL != "svn://host/repo" || !info.capabilities["mergeinfo"] {
+	if info.uuid != "uuid" || info.repositoryURL != "svn://host/repo" || !info.capabilities["edit-pipeline"] || !info.capabilities["mergeinfo"] {
 		t.Fatalf("handshake info = %#v", info)
 	}
 	if err := <-serverDone; err != nil {
@@ -172,8 +186,8 @@ func TestSASLAuthorizationErrors(t *testing.T) {
 
 func TestCRAMMD5RFC2195Vector(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer testutil.Close(t, clientStream)
+	defer testutil.Close(t, serverStream)
 	serverDone := make(chan error, 1)
 	challenge := "<1896.697170952@postoffice.reston.mci.net>"
 	go func() {
@@ -184,11 +198,11 @@ func TestCRAMMD5RFC2195Vector(t *testing.T) {
 			return
 		}
 		if response.List[0].Word != "CRAM-MD5" || len(response.List[1].List) != 0 {
-			defer serverStream.Close()
+			defer testutil.Close(t, serverStream)
 			serverDone <- malformed("unexpected mechanism")
 			return
 		}
-		if err := writeTestItem(writer, List(Word("step"), List(String([]byte(challenge))))); err != nil {
+		if err = writeTestItem(writer, List(Word("step"), List(String([]byte(challenge))))); err != nil {
 			serverDone <- err
 			return
 		}
@@ -214,8 +228,8 @@ func TestCRAMMD5RFC2195Vector(t *testing.T) {
 
 func TestCRAMMD5RetriesNextCredential(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer testutil.Close(t, clientStream)
+	defer testutil.Close(t, serverStream)
 	serverDone := make(chan error, 1)
 	challenge := "<retry@example>"
 	go func() {
@@ -230,7 +244,7 @@ func TestCRAMMD5RetriesNextCredential(t *testing.T) {
 				serverDone <- malformed("unexpected mechanism")
 				return
 			}
-			if err := writeTestItem(writer, List(Word("step"), List(String([]byte(challenge))))); err != nil {
+			if err = writeTestItem(writer, List(Word("step"), List(String([]byte(challenge))))); err != nil {
 				serverDone <- err
 				return
 			}
@@ -275,8 +289,8 @@ func TestCRAMMD5RetriesNextCredential(t *testing.T) {
 
 func TestSASLReturnsCredentialProviderError(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer testutil.Close(t, clientStream)
+	defer testutil.Close(t, serverStream)
 	go func() {
 		reader, writer := NewReader(serverStream), NewWriter(serverStream)
 		_, _ = reader.Decode()
@@ -295,7 +309,7 @@ func TestSASLReturnsCredentialProviderError(t *testing.T) {
 
 func TestHandshakeCancellationInterruptsRead(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer serverStream.Close()
+	defer testutil.Close(t, serverStream)
 	conn := newConnection(clientStream, &ra.Callbacks{}, "", "", false)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
@@ -313,8 +327,8 @@ func TestCanceledReadsDoNotLeakGoroutines(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
 		_, err := conn.handshake(ctx, "svn://host/repo")
 		cancel()
-		clientStream.Close()
-		serverStream.Close()
+		testutil.Close(t, clientStream)
+		testutil.Close(t, serverStream)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("handshake error = %v", err)
 		}
