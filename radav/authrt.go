@@ -165,16 +165,16 @@ func (roundTripper *authRoundTripper) handleChallenge(
 	defer originLock.Unlock()
 	// If a peer goroutine already refreshed credentials while we were in-flight, reuse them.
 	if latest := roundTripper.state(key); latest != nil && authStateChanged(state, latest) {
-		drainAndClose(response.Body)
+		drainAndClose(response)
 		return latest, true, nil
 	}
 	nextState, err := roundTripper.resolveChallengeState(request, challenge, state, proxy, rejected)
 	if err != nil {
-		drainAndClose(response.Body)
+		drainAndClose(response)
 		return nil, false, err
 	}
 	roundTripper.remember(key, nextState)
-	drainAndClose(response.Body)
+	drainAndClose(response)
 	return nextState, true, nil
 }
 

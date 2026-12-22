@@ -38,7 +38,7 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 	if err != nil {
 		return svn.InvalidRevnum, nil, err
 	}
-	defer drainAndClose(response.Body)
+	defer drainAndClose(response)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return svn.InvalidRevnum, nil, responseError(response)
 	}

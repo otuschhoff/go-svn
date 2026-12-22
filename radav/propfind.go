@@ -92,7 +92,7 @@ func (session *Session) propfindHeaders(ctx context.Context, rawURL, depth strin
 		return nil, err
 	}
 	if response.StatusCode != http.StatusMultiStatus {
-		defer drainAndClose(response.Body)
+		defer drainAndClose(response)
 		return nil, responseError(response)
 	}
 	defer response.Body.Close()

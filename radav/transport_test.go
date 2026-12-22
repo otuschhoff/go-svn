@@ -146,6 +146,15 @@ func (c *countingReadCloser) Close() error {
 	return nil
 }
 
+func TestDrainAndCloseBoundsResponseReads(t *testing.T) {
+	r := strings.NewReader(strings.Repeat("x", maxDrainBytes+1))
+	body := &countingReadCloser{r: r}
+	drainAndClose(&http.Response{Body: body})
+	if !body.closed || r.Len() != 1 {
+		t.Fatalf("closed=%v remaining=%d, want true and 1", body.closed, r.Len())
+	}
+}
+
 func TestReadDAVMetadataBodyOversized(t *testing.T) {
 	body := &countingReadCloser{r: strings.NewReader("0123456789EXTRA")}
 	if _, err := readDAVMetadataBody(body, 10); err == nil {

@@ -44,7 +44,7 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 	if err != nil {
 		return ServerInfo{}, rawURL, err
 	}
-	defer drainAndClose(response.Body)
+	defer drainAndClose(response)
 	corrected := response.Request.URL.String()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return ServerInfo{}, corrected, responseError(response)

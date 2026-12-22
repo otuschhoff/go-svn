@@ -127,7 +127,7 @@ func TestResponseErrorUsesSVNCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = responseError(response)
-	drainAndClose(response.Body)
+	drainAndClose(response)
 	if !errors.Is(err, svn.Code(160013)) || !strings.Contains(err.Error(), "missing path") {
 		t.Fatalf("error=%v", err)
 	}

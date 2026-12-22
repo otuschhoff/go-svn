@@ -78,22 +78,22 @@ func (session *Session) openDeltaResponse(ctx context.Context, href, deltaBase s
 		return nil, err
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		defer drainAndClose(response.Body)
+		defer drainAndClose(response)
 		return nil, responseError(response)
 	}
 	if returnedBase := response.Header.Get(headerDeltaBase); returnedBase != "" && returnedBase != deltaBase {
-		defer drainAndClose(response.Body)
+		defer drainAndClose(response)
 		return nil, fmt.Errorf("%w: unexpected delta base %q", svn.ErrRADAVRequestFailed, returnedBase)
 	}
 	return response, nil
 }
 
 func (session *Session) fetchDelta(ctx context.Context, file delta.FileEditor, href, deltaBase, baseChecksum string) error {
-	response, err := session.openDeltaResponse(ctx, href, deltaBase) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
+	response, err := session.openDeltaResponse(ctx, href, deltaBase)
 	if err != nil {
 		return err
 	}
-	defer drainAndClose(response.Body)
+	defer drainAndClose(response)
 	return applyDeltaBody(ctx, file, baseChecksum, response.Header.Get("Content-Type"), response.Body)
 }
 
@@ -196,12 +196,12 @@ func (session *Session) flushBatchConcurrently(ctx context.Context, batch []edit
 }
 
 func (p *prefetchedSkelta) prefetch(ctx context.Context, session *Session, href, deltaBase string) {
-	response, err := session.openDeltaResponse(ctx, href, deltaBase) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
+	response, err := session.openDeltaResponse(ctx, href, deltaBase)
 	if err != nil {
 		p.err = err
 		return
 	}
-	defer drainAndClose(response.Body)
+	defer drainAndClose(response)
 	p.contentType = response.Header.Get("Content-Type")
 
 	if readErr := p.buf.ReadFromLimit(response.Body, response.ContentLength, maxSkeltaFileBytes); readErr != nil {

@@ -493,7 +493,8 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 
 const maxDrainBytes = 64 << 10
 
-func drainAndClose(body io.ReadCloser) {
+func drainAndClose(response *http.Response) {
+	body := response.Body
 	if body == nil {
 		return
 	}

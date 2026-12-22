@@ -143,11 +143,11 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	response, err := editor.session.transport.request(ctx, http.MethodPost, resource, body, http.Header{"Content-Type": []string{"application/vnd.svn-skel"}}) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
+	response, err := editor.session.transport.request(ctx, http.MethodPost, resource, body, http.Header{"Content-Type": []string{"application/vnd.svn-skel"}})
 	if err != nil {
 		return err
 	}
-	defer drainAndClose(response.Body)
+	defer drainAndClose(response)
 	if response.StatusCode != http.StatusCreated {
 		return responseError(response)
 	}
@@ -201,11 +201,11 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 	if !editor.keepLocks && len(editor.lockTokens) > 0 {
 		headers.Set("X-SVN-Options", "release-locks")
 	}
-	response, err := editor.session.transport.request(ctx, "MERGE", editor.session.url, body, headers) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
+	response, err := editor.session.transport.request(ctx, "MERGE", editor.session.url, body, headers)
 	if err != nil {
 		return err
 	}
-	defer drainAndClose(response.Body)
+	defer drainAndClose(response)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return responseError(response)
 	}
@@ -243,11 +243,11 @@ func (editor *commitEditor) AbortEdit(ctx context.Context) error {
 }
 
 func (editor *commitEditor) deleteTransaction(ctx context.Context) error {
-	response, err := editor.session.transport.request(ctx, http.MethodDelete, editor.txnURL, nil, nil) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
+	response, err := editor.session.transport.request(ctx, http.MethodDelete, editor.txnURL, nil, nil)
 	if err != nil {
 		return err
 	}
-	defer drainAndClose(response.Body)
+	defer drainAndClose(response)
 	if response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusForbidden && response.StatusCode != http.StatusNotFound {
 		return responseError(response)
 	}
@@ -327,7 +327,7 @@ func (directory *commitDir) AddFile(ctx context.Context, name string, source *de
 		if err != nil {
 			return nil, err
 		}
-		defer drainAndClose(response.Body)
+		defer drainAndClose(response)
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			return nil, fmt.Errorf("%w: file %s already exists", svn.ErrFSAlreadyExists, name)
 		}
@@ -441,7 +441,7 @@ func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error
 	return nil
 }
 
-func (file *commitFile) put(ctx context.Context, checksum *svn.Checksum) error {
+func (file *commitFile) putRequest(ctx context.Context, checksum *svn.Checksum) (*http.Response, error) {
 	headers := file.editor.mutationHeaders(file.name, file.baseRevision)
 	if file.deltaBuf == nil {
 		headers.Set("Content-Type", "text/plain")
@@ -454,17 +454,19 @@ func (file *commitFile) put(ctx context.Context, checksum *svn.Checksum) error {
 	if checksum != nil {
 		headers.Set("X-SVN-Result-Fulltext-MD5", checksum.Hex())
 	}
-	var response *http.Response
-	var err error
+	target := file.editor.nodeURL(file.name)
 	if file.deltaBuf != nil {
-		response, err = file.editor.session.transport.requestSpill(ctx, http.MethodPut, file.editor.nodeURL(file.name), file.deltaBuf, headers) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
-	} else {
-		response, err = file.editor.session.transport.request(ctx, http.MethodPut, file.editor.nodeURL(file.name), nil, headers) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
+		return file.editor.session.transport.requestSpill(ctx, http.MethodPut, target, file.deltaBuf, headers)
 	}
+	return file.editor.session.transport.request(ctx, http.MethodPut, target, nil, headers)
+}
+
+func (file *commitFile) put(ctx context.Context, checksum *svn.Checksum) error {
+	response, err := file.putRequest(ctx, checksum)
 	if err != nil {
 		return err
 	}
-	defer drainAndClose(response.Body)
+	defer drainAndClose(response)
 	expected := http.StatusNoContent
 	if file.added && !file.copied {
 		expected = http.StatusCreated
@@ -579,7 +581,7 @@ func (editor *commitEditor) expectEmpty(ctx context.Context, method, resource st
 	if err != nil {
 		return err
 	}
-	defer drainAndClose(response.Body)
+	defer drainAndClose(response)
 	for _, status := range statuses {
 		if response.StatusCode == status {
 			return nil
@@ -613,7 +615,7 @@ type proppatchMultiStatus struct {
 
 func checkProppatchResponse(response *http.Response) error {
 	if response.StatusCode != http.StatusMultiStatus {
-		defer drainAndClose(response.Body)
+		defer drainAndClose(response)
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			return nil
 		}

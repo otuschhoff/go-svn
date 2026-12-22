@@ -66,7 +66,7 @@ func (session *Session) lockPath(ctx context.Context, name string, revision svn.
 	if err != nil {
 		return nil, err
 	}
-	defer drainAndClose(response.Body)
+	defer drainAndClose(response)
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusCreated {
 		return nil, lockStatusError(response, name)
 	}
@@ -142,7 +142,7 @@ func (session *Session) unlockPath(ctx context.Context, name, token string, brea
 	if err != nil {
 		return err
 	}
-	defer drainAndClose(response.Body)
+	defer drainAndClose(response)
 	if response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusOK {
 		return lockStatusError(response, name)
 	}
@@ -215,7 +215,7 @@ func (session *Session) changeRevProp(ctx context.Context, revision svn.Revnum, 
 		return err
 	}
 	if response.StatusCode == http.StatusPreconditionFailed {
-		defer drainAndClose(response.Body)
+		defer drainAndClose(response)
 		_ = responseError(response)
 		return fmt.Errorf("%w: revision property %s", svn.ErrFSPropBasevalueMismatch, name)
 	}

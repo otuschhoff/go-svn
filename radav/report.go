@@ -23,7 +23,7 @@ func (session *Session) report(ctx context.Context, rawURL string, body []byte, 
 	if err != nil {
 		return err
 	}
-	defer drainAndClose(response.Body)
+	defer drainAndClose(response)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return responseError(response)
 	}
