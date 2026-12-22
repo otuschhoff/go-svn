@@ -28,6 +28,7 @@ func reparentRestore(ctx context.Context, session ra.Session, originalURL string
 	return nil
 }
 
+// Checkout creates or resumes a matching working copy. The caller closes the returned database.
 func Checkout(ctx context.Context, session ra.Session, destination string, revision svn.Revnum, options UpdateOptions) (*Database, error) {
 	if session == nil {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "nil RA session")
@@ -47,84 +48,108 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 	if err != nil {
 		return nil, err
 	}
-	reposPath, ok := svnpath.URISkipAncestor(root, session.URL())
-	if !ok {
-		return nil, svn.NewError(svn.ErrRAIllegalURL, session.URL())
-	}
-	kind, err := session.CheckPath(ctx, "", revision)
+	reposPath, err := checkoutRepositoryPath(ctx, session, root, revision)
 	if err != nil {
 		return nil, err
-	}
-	if kind == svn.NodeNone {
-		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' doesn't exist", session.URL()))
-	}
-	if kind != svn.NodeDir {
-		return nil, svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("URL '%s' refers to a file, not a directory", session.URL()))
 	}
 	options.AddsAsModification = true
-	// libsvn_client/checkout.c: resume a matching WC instead of reinitializing it.
-	if stat, err := os.Lstat(destination); err == nil {
-		if !stat.IsDir() {
-			return nil, svn.NewError(svn.ErrWCNodeKindChange, fmt.Sprintf("'%s' already exists and is not a directory", destination))
-		}
-		db, err := Open(ctx, destination, Options{Writable: true, Callbacks: options.Callbacks})
-		if err == nil {
-			info, err := db.Info(ctx, destination)
-			if err == nil {
-				if info.URL != strings.TrimSuffix(session.URL(), "/") || info.RepositoryUUID != uuid {
-					db.Close()
-					return nil, svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("'%s' is already a working copy for a different URL", destination))
-				}
-				if (options.StorePristine == nil || *options.StorePristine) != db.StorePristine() {
-					db.Close()
-					return nil, fmt.Errorf("%w", svn.NewError(svn.ErrWCDifferentStorePristine, fmt.Sprintf("'%s' is an existing working copy with different 'store-pristine' setting", info.Path)))
-				}
-				if options.Depth != svn.DepthUnknown {
-					depth := options.Depth
-					options.SetDepth = &depth
-					if err := db.checkDepthPrune(ctx, info.RelativePath, depth, nil); err != nil {
-						db.Close()
-						return nil, err
-					}
-				}
-				if _, err = db.Update(ctx, session, destination, revision, options); err != nil {
-					db.Close()
-					return nil, err
-				}
-				return db, nil
-			}
-			db.Close()
-			if !errors.Is(err, svn.ErrWCPathNotFound) {
-				return nil, err
-			}
-		} else if !errors.Is(err, svn.ErrWCNotWorkingCopy) {
-			return nil, err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if options.Depth == svn.DepthUnknown {
-		options.Depth = svn.DepthInfinity
-	}
-	database, err := Create(ctx, destination, CreateOptions{
-		RepositoryRoot: root, RepositoryUUID: uuid, RepositoryPath: reposPath,
-		Revision: revision, Depth: options.Depth, Format: options.Format, StorePristine: options.StorePristine,
-	})
+	database, err := resumeCheckout(ctx, session, destination, uuid, &options)
 	if err != nil {
 		return nil, err
 	}
-	database.callbacks = options.Callbacks
-	if _, err := database.Update(ctx, session, destination, revision, options); err != nil {
-		database.Close()
+	if database == nil {
+		if options.Depth == svn.DepthUnknown {
+			options.Depth = svn.DepthInfinity
+		}
+		database, err = Create(ctx, destination, CreateOptions{
+			RepositoryRoot: root, RepositoryUUID: uuid, RepositoryPath: reposPath,
+			Revision: revision, Depth: options.Depth, Format: options.Format, StorePristine: options.StorePristine,
+		})
+		if err != nil {
+			return nil, err
+		}
+		database.callbacks = options.Callbacks
+	}
+	if _, err = database.Update(ctx, session, destination, revision, options); err != nil {
+		_ = database.Close()
 		return nil, err
 	}
 	return database, nil
 }
 
+func checkoutRepositoryPath(ctx context.Context, session ra.Session, root string, revision svn.Revnum) (string, error) {
+	reposPath, ok := svnpath.URISkipAncestor(root, session.URL())
+	if !ok {
+		return "", svn.NewError(svn.ErrRAIllegalURL, session.URL())
+	}
+	kind, err := session.CheckPath(ctx, "", revision)
+	if err != nil {
+		return "", err
+	}
+	if kind == svn.NodeNone {
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' doesn't exist", session.URL()))
+	}
+	if kind != svn.NodeDir {
+		return "", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("URL '%s' refers to a file, not a directory", session.URL()))
+	}
+	return reposPath, nil
+}
+
+// libsvn_client/checkout.c: resume a matching WC instead of reinitializing it.
+// A nil database with no error means the destination needs a fresh checkout.
+func resumeCheckout(ctx context.Context, session ra.Session, destination, uuid string, options *UpdateOptions) (*Database, error) {
+	stat, err := os.Lstat(destination)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("inspect checkout destination %q: %w", destination, err)
+	}
+	if !stat.IsDir() {
+		return nil, svn.NewError(svn.ErrWCNodeKindChange, fmt.Sprintf("'%s' already exists and is not a directory", destination))
+	}
+	database, err := Open(ctx, destination, Options{Writable: true, Callbacks: options.Callbacks})
+	if errors.Is(err, svn.ErrWCNotWorkingCopy) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	info, err := database.Info(ctx, destination)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return nil, database.Close()
+	}
+	if err == nil {
+		err = database.checkCheckoutResume(ctx, info, destination, session.URL(), uuid, options)
+	}
+	if err != nil {
+		_ = database.Close()
+		return nil, err
+	}
+	return database, nil
+}
+
+func (database *Database) checkCheckoutResume(ctx context.Context, info *Info, destination, url, uuid string, options *UpdateOptions) error {
+	if info.URL != strings.TrimSuffix(url, "/") || info.RepositoryUUID != uuid {
+		return svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("'%s' is already a working copy for a different URL", destination))
+	}
+	if (options.StorePristine == nil || *options.StorePristine) != database.StorePristine() {
+		return svn.NewError(svn.ErrWCDifferentStorePristine, fmt.Sprintf("'%s' is an existing working copy with different 'store-pristine' setting", info.Path))
+	}
+	if options.Depth == svn.DepthUnknown {
+		return nil
+	}
+	depth := options.Depth
+	options.SetDepth = &depth
+	return database.checkDepthPrune(ctx, info.RelativePath, depth, nil)
+}
+
+// Update brings targetPath to revision, respecting the working copy's ambient depth.
 func (database *Database) Update(ctx context.Context, session ra.Session, targetPath string, revision svn.Revnum, options UpdateOptions) (svn.Revnum, error) {
 	return database.update(ctx, session, targetPath, "", revision, options)
 }
 
+// Switch updates targetPath to refer to switchURL at revision.
 func (database *Database) Switch(ctx context.Context, session ra.Session, targetPath, switchURL string, revision svn.Revnum, options UpdateOptions) (svn.Revnum, error) {
 	options.SwitchURL = switchURL
 	return database.update(ctx, session, targetPath, switchURL, revision, options)
