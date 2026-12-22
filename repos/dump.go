@@ -28,6 +28,8 @@ func Dump(ctx context.Context, repository *Repository, writer io.Writer, options
 	return repository.Dump(ctx, writer, options)
 }
 
+// Dump writes the requested revision range, starting with a complete snapshot
+// for a non-incremental range that starts after revision zero.
 func (repository *Repository) Dump(ctx context.Context, writer io.Writer, options DumpOptions) error {
 	youngest, err := repository.Youngest(ctx)
 	if err != nil {
@@ -37,9 +39,7 @@ func (repository *Repository) Dump(ctx context.Context, writer io.Writer, option
 	if start == 0 && end == 0 {
 		end = youngest
 	}
-	if start < 0 {
-		start = 0
-	}
+	start = max(start, 0)
 	if end < 0 {
 		end = youngest
 	}
@@ -61,54 +61,62 @@ func (repository *Repository) Dump(ctx context.Context, writer io.Writer, option
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		properties, err := repository.RevisionProps(ctx, revision)
-		if err != nil {
+		if err := repository.dumpRevision(ctx, writer, revision, revision == start && !options.Incremental, options.UseDeltas); err != nil {
 			return err
-		}
-		propertyData, err := encodeDumpProperties(properties)
-		if err != nil {
-			return err
-		}
-		if _, err := fmt.Fprintf(writer, "Revision-number: %d\nProp-content-length: %d\nContent-length: %d\n\n", revision, len(propertyData), len(propertyData)); err != nil {
-			return err
-		}
-		if _, err := writer.Write(propertyData); err != nil {
-			return err
-		}
-		if _, err := io.WriteString(writer, "\n"); err != nil {
-			return err
-		}
-		if revision == 0 {
-			continue
-		}
-		rootValue, err := repository.fs.RevisionRoot(ctx, revision)
-		if err != nil {
-			return err
-		}
-		var changes map[string]fs.PathChange
-		if revision == start && start > 0 && !options.Incremental {
-			changes = make(map[string]fs.PathChange)
-			if err := collectDumpSnapshot(ctx, rootValue, "/", changes); err != nil {
-				return err
-			}
-		} else {
-			changes, err = rootValue.PathsChanged(ctx)
-			if err != nil {
-				return err
-			}
-		}
-		paths := make([]string, 0, len(changes))
-		for nodePath := range changes {
-			paths = append(paths, nodePath)
-		}
-		sort.Strings(paths)
-		for _, nodePath := range paths {
-			if err := repository.dumpNode(ctx, writer, revision, rootValue, changes[nodePath], options.UseDeltas); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
+}
+
+func (repository *Repository) dumpRevision(ctx context.Context, writer io.Writer, revision svn.Revnum, snapshot, useDeltas bool) error {
+	properties, err := repository.RevisionProps(ctx, revision)
+	if err != nil {
+		return err
+	}
+	if writeErr := writeDumpRevisionHeader(writer, revision, encodeDumpProperties(properties)); writeErr != nil {
+		return writeErr
+	}
+	if revision == 0 {
+		return nil
+	}
+	root, err := repository.fs.RevisionRoot(ctx, revision)
+	if err != nil {
+		return err
+	}
+	var changes map[string]fs.PathChange
+	if snapshot {
+		changes = make(map[string]fs.PathChange)
+		if snapshotErr := collectDumpSnapshot(ctx, root, "/", changes); snapshotErr != nil {
+			return snapshotErr
+		}
+	} else {
+		changes, err = root.PathsChanged(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	paths := make([]string, 0, len(changes))
+	for nodePath := range changes {
+		paths = append(paths, nodePath)
+	}
+	sort.Strings(paths)
+	for _, nodePath := range paths {
+		if err := repository.dumpNode(ctx, writer, revision, root, changes[nodePath], useDeltas); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeDumpRevisionHeader(writer io.Writer, revision svn.Revnum, propertyData []byte) error {
+	if _, err := fmt.Fprintf(writer, "Revision-number: %d\nProp-content-length: %d\nContent-length: %d\n\n", revision, len(propertyData), len(propertyData)); err != nil {
+		return err
+	}
+	if _, err := writer.Write(propertyData); err != nil {
+		return err
+	}
+	_, err := io.WriteString(writer, "\n")
+	return err
 }
 
 func collectDumpSnapshot(ctx context.Context, root fs.Root, directoryPath string, changes map[string]fs.PathChange) error {
@@ -148,10 +156,7 @@ func (repository *Repository) dumpNode(ctx context.Context, writer io.Writer, re
 		if readErr != nil {
 			return fmt.Errorf("read dump node props %s: %w", nodePath, readErr)
 		}
-		var err error
-		if propertyData, err = encodeDumpProperties(properties); err != nil {
-			return err
-		}
+		propertyData = encodeDumpProperties(properties)
 	}
 	var textData []byte
 	if change.NodeKind == svn.NodeFile {
@@ -338,7 +343,7 @@ func dumpAction(kind fs.ChangeKind) string {
 	return string(kind)
 }
 
-func encodeDumpProperties(properties svn.Props) ([]byte, error) {
+func encodeDumpProperties(properties svn.Props) []byte {
 	var data bytes.Buffer
 	keys := make([]string, 0, len(properties))
 	for name := range properties {
@@ -347,14 +352,10 @@ func encodeDumpProperties(properties svn.Props) ([]byte, error) {
 	sort.Strings(keys)
 	for _, name := range keys {
 		value := properties[name]
-		if _, err := fmt.Fprintf(&data, "K %d\n%s\nV %d\n", len(name), name, len(value)); err != nil {
-			return nil, err
-		}
-		if _, err := data.Write(value); err != nil {
-			return nil, err
-		}
+		fmt.Fprintf(&data, "K %d\n%s\nV %d\n", len(name), name, len(value))
+		data.Write(value)
 		data.WriteByte('\n')
 	}
 	data.WriteString("PROPS-END\n")
-	return data.Bytes(), nil
+	return data.Bytes()
 }

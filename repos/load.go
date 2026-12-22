@@ -25,6 +25,8 @@ const (
 // UUIDAction controls how Load handles a UUID header in a dump stream.
 type UUIDAction string
 
+// UUIDDefault adopts the dump UUID only in an empty repository. UUIDIgnore
+// keeps the existing UUID, and UUIDForce always adopts the dump UUID.
 const (
 	UUIDDefault UUIDAction = "default"
 	UUIDIgnore  UUIDAction = "ignore"
@@ -453,9 +455,7 @@ func (repository *Repository) finishLoadRevision(ctx context.Context, revision *
 	}
 	revisions[revision.number] = committed
 	if date, exists := revision.properties["svn:date"]; exists {
-		if err := repository.fs.ChangeRevisionProp(ctx, committed, "svn:date", date, nil, true); err != nil {
-			return err
-		}
+		return repository.fs.ChangeRevisionProp(ctx, committed, "svn:date", date, nil, true)
 	}
 	return nil
 }
@@ -467,33 +467,42 @@ func abortLoad(ctx context.Context, revision *loadRevision, err error) error {
 	return err
 }
 
+// readDumpHeader consumes one line and reports whether it ends the header block.
+func readDumpHeader(reader *bufio.Reader, headers map[string]string) (bool, error) {
+	line, err := reader.ReadString('\n')
+	if err != nil && line == "" {
+		return false, err
+	}
+	line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+	if line == "" {
+		if len(headers) == 0 {
+			return false, err
+		}
+		return true, nil
+	}
+	name, value, found := strings.Cut(line, ": ")
+	if _, duplicate := headers[name]; !found || duplicate {
+		return false, fmt.Errorf("%w: invalid dump header %q", svn.ErrMalformedFile, line)
+	}
+	if len(headers) >= maxDumpHeaders {
+		return false, fmt.Errorf("%w: too many dump headers", svn.ErrMalformedFile)
+	}
+	headers[name] = value
+	if err != nil {
+		return false, svn.Wrap(svn.ErrIncompleteData, "dump header is truncated", err)
+	}
+	return false, nil
+}
+
 func readDumpRecord(reader *bufio.Reader) (dumpRecord, error) {
 	headers := make(map[string]string)
 	for {
-		line, err := reader.ReadString('\n')
-		if err != nil && line == "" {
+		done, err := readDumpHeader(reader, headers)
+		if err != nil {
 			return dumpRecord{}, err
 		}
-		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-		if line == "" {
-			if len(headers) == 0 {
-				if err != nil {
-					return dumpRecord{}, err
-				}
-				continue
-			}
+		if done {
 			break
-		}
-		name, value, found := strings.Cut(line, ": ")
-		if _, duplicate := headers[name]; !found || duplicate {
-			return dumpRecord{}, fmt.Errorf("%w: invalid dump header %q", svn.ErrMalformedFile, line)
-		}
-		if len(headers) >= maxDumpHeaders {
-			return dumpRecord{}, fmt.Errorf("%w: too many dump headers", svn.ErrMalformedFile)
-		}
-		headers[name] = value
-		if err != nil {
-			return dumpRecord{}, svn.Wrap(svn.ErrIncompleteData, "dump header is truncated", err)
 		}
 	}
 	length, err := dumpLength(headers, "Content-length")
