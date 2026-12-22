@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -27,12 +28,12 @@ func (session *Session) NodeMetadata(ctx context.Context, name string, revision 
 	// point is the later of the node change and the enclosing copy.
 	created, err := root.NodeCreatedRevision(ctx, full)
 	if err != nil {
-		return nil, svn.InvalidRevnum, err
+		return nil, svn.InvalidRevnum, errctx.Wrap("read node creation revision", err)
 	}
 	if created < rev {
 		_, copied, err := root.ClosestCopy(ctx, full)
 		if err != nil {
-			return props, rev, nil
+			return props, rev, nil //nolint:nilerr // The node is reachable at the requested revision even if copy history is unavailable.
 		}
 		created = max(created, copied)
 	}
@@ -50,7 +51,7 @@ func (session *Session) FileChecksum(ctx context.Context, name string, revision 
 	if errors.Is(err, svn.ErrFSNotDirectory) {
 		return nil, session.notDirectory(ctx, root, full, rev)
 	}
-	return sum, err
+	return sum, errctx.Wrap("read file checksum", err)
 }
 
 // FSFS tree.c: distinguish a file target from a non-directory ancestor.
@@ -74,7 +75,7 @@ func (session *Session) notDirectory(ctx context.Context, root fs.Root, full str
 		child := svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("'/%s' is not a directory in filesystem '%s'", parent, uuid))
 		return svn.Wrap(svn.ErrFSNotDirectory, fmt.Sprintf("Failure opening '/%s' in revision %d", parent, rev), child)
 	}
-	return svn.NewError(svn.ErrFSNotDirectory, "Can't get entries of non-directory")
+	return &svn.Error{Code: svn.ErrFSNotDirectory, Message: "Can't get entries of non-directory"}
 }
 
 // serve.c: get_props. Committed info belongs to the authorized node, not
@@ -82,15 +83,15 @@ func (session *Session) notDirectory(ctx context.Context, root fs.Root, full str
 func (session *Session) entryProps(ctx context.Context, root fs.Root, full string) (svn.Props, error) {
 	props, err := root.NodeProps(ctx, full)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("read entry properties", err)
 	}
 	created, err := root.NodeCreatedRevision(ctx, full)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("read entry creation revision", err)
 	}
 	info, err := session.repository.RevisionProps(ctx, created)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("read entry commit metadata", err)
 	}
 	uuid, err := session.UUID(ctx)
 	if err != nil {

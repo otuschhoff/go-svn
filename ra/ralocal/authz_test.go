@@ -109,7 +109,7 @@ func TestAuthzReads(t *testing.T) {
 			if err != nil || rev != 2 {
 				t.Errorf("deleted %d: %v", rev, err)
 			}
-			s.SetAuthz(func(_ context.Context, path string, write, recursive bool) (bool, error) {
+			s.SetAuthz(func(_ context.Context, path string, _, _ bool) (bool, error) {
 				return path != "/trunk/hidden" || test.allow, nil
 			})
 			_, _, _, err = s.GetDir(ctx, target, 2, svn.DirentAll)

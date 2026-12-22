@@ -74,7 +74,7 @@ func TestSessionUser(t *testing.T) {
 	hookCheck(t, err)
 	calls := 0
 	cb := &ra.Callbacks{}
-	cb.Auth.Prompt.Username = func(_ context.Context, realm, user string, save bool) (*auth.Credentials, error) {
+	cb.Auth.Prompt.Username = func(_ context.Context, realm, _ string, _ bool) (*auth.Credentials, error) {
 		calls++
 		if realm != uuid {
 			t.Fatalf("realm %q, want %q", realm, uuid)
@@ -183,7 +183,7 @@ func runHookSequence(t *testing.T, s *Session) {
 
 func hookEvents(t *testing.T, dir string) string {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(dir, "events"))
+	data, err := os.ReadFile(filepath.Join(dir, "events")) //nolint:gosec // G304: the hook writes this fixed log in the test repository.
 	hookCheck(t, err)
 	return strings.ReplaceAll(string(data), dir, "REPO")
 }

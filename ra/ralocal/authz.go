@@ -1,3 +1,4 @@
+// Package ralocal implements Subversion repository access for file URLs and open local repositories.
 package ralocal
 
 import (
@@ -8,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -111,9 +113,12 @@ func (session *Session) readRoot(ctx context.Context, fullPath string, revision 
 	if !session.lookupRead(ctx, fullPath) {
 		return nil, svn.InvalidRevnum, svn.ErrRANotAuthorized
 	}
-	return session.repository.Root(ctx, revision)
+	root, resolved, err := session.repository.Root(ctx, revision)
+	return root, resolved, errctx.Wrap("open revision for reading", err)
 }
 
+// GetInheritedProps returns properties of readable ancestors, starting at the repository root.
+//
 // Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): svn_ra_local__get_inherited_props.
 // Ported from subversion/svnserve/serve.c (1.15.0): get_inherited_props.
 // Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_get_inherited_props.
@@ -125,10 +130,10 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 	}
 	kind, err := root.CheckPath(ctx, fullPath)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("check inherited property target", err)
 	}
 	if kind == svn.NodeNone {
-		return nil, svn.NewError(svn.ErrFSNotFound, name)
+		return nil, &svn.Error{Code: svn.ErrFSNotFound, Message: name}
 	}
 	result := make([]ra.InheritedProps, 0)
 	for parent := "/" + fullPath; parent != "/"; {
@@ -142,7 +147,7 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 		}
 		props, err := root.NodeProps(ctx, parent[1:])
 		if err != nil {
-			return nil, err
+			return nil, errctx.Wrap("read ancestor properties", err)
 		}
 		if len(props) != 0 {
 			result = append(result, ra.InheritedProps{Path: parent[1:], Props: props})
@@ -152,6 +157,8 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 	return result, nil
 }
 
+// GetMergeinfo returns merge tracking information for readable targets relative to this session.
+//
 // Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): svn_ra_local__get_mergeinfo.
 // Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_get_mergeinfo2.
 // Ported from subversion/svnserve/serve.c (1.15.0): get_mergeinfo, mergeinfo_receiver.
@@ -159,7 +166,7 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 	fullPaths := session.paths(paths)
 	resolved, err := session.repository.ResolveRevision(ctx, revision)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("resolve mergeinfo revision", err)
 	}
 	// Apache filters only requested targets, not returned sources or descendants.
 	readable := fullPaths[:0]
@@ -174,7 +181,7 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 	}
 	catalog, err := session.repository.GetMergeinfo(ctx, readable, resolved, inheritance, descendants)
 	if err != nil || session.base == "" {
-		return catalog, err
+		return catalog, errctx.Wrap("read mergeinfo", err)
 	}
 	result := make(map[string]mergeinfo.Mergeinfo, len(catalog))
 	for target, info := range catalog {
@@ -185,20 +192,25 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 	return result, nil
 }
 
+// GetLock returns the lock on a readable path, or nil if it is not locked.
+//
 // Ported from subversion/svnserve/serve.c (1.15.0): get_lock.
 func (session *Session) GetLock(ctx context.Context, name string) (*svn.Lock, error) {
 	fullPath := session.join(name)
 	if !session.lookupRead(ctx, fullPath) {
 		return nil, svn.ErrRANotAuthorized
 	}
-	return session.repository.GetLock(ctx, fullPath)
+	lock, err := session.repository.GetLock(ctx, fullPath)
+	return lock, errctx.Wrap("read repository lock", err)
 }
 
+// GetLocks returns locks on readable paths within the requested depth.
+//
 // Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_get_locks2, get_locks_callback.
 func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Depth) (map[string]*svn.Lock, error) {
 	locks, err := session.repository.GetLocks(ctx, session.join(name), depth)
 	if err != nil || session.authz == nil {
-		return locks, err
+		return locks, errctx.Wrap("list repository locks", err)
 	}
 	for target := range locks {
 		allowed, err := session.authz(ctx, target, false, false)
