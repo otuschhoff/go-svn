@@ -12,14 +12,17 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Compression specifies how FSFS compresses new deltas.
 type Compression string
 
+// FSFS supports uncompressed deltas, zlib, and (from format 8) LZ4.
 const (
 	CompressionNone Compression = "none"
 	CompressionZlib Compression = "zlib"
 	CompressionLZ4  Compression = "lz4"
 )
 
+// Config combines the defaults for an FSFS format with overrides from db/fsfs.conf.
 type Config struct {
 	FailStop                 bool
 	EnableRepSharing         bool
@@ -61,12 +64,12 @@ func defaultConfig(format int) Config {
 
 func readConfig(path string, format int) (Config, error) {
 	result := defaultConfig(format)
-	file, err := os.Open(path)
+	file, err := os.Open(path) //nolint:gosec // Only db/fsfs.conf under the selected repository is opened.
 	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
 	}
 	if err != nil {
-		return Config{}, err
+		return Config{}, fmt.Errorf("open fsfs.conf: %w", err)
 	}
 	document, parseErr := config.Parse(file)
 	closeErr := file.Close()
@@ -74,30 +77,13 @@ func readConfig(path string, format int) (Config, error) {
 		return Config{}, fmt.Errorf("%w: parse fsfs.conf: %w", svn.ErrFSCorrupt, parseErr)
 	}
 	if closeErr != nil {
-		return Config{}, closeErr
+		return Config{}, fmt.Errorf("close fsfs.conf: %w", closeErr)
 	}
 	if result.FailStop, err = configBool(document, "caches", "fail-stop", result.FailStop); err != nil {
 		return Config{}, err
 	}
-	if format >= 4 {
-		if result.EnableRepSharing, err = configBool(document, "rep-sharing", "enable-rep-sharing", result.EnableRepSharing); err != nil {
-			return Config{}, err
-		}
-		if result.EnableDirDeltification, err = configBool(document, "deltification", "enable-dir-deltification", result.EnableDirDeltification); err != nil {
-			return Config{}, err
-		}
-		if result.EnablePropsDeltification, err = configBool(document, "deltification", "enable-props-deltification", result.EnablePropsDeltification); err != nil {
-			return Config{}, err
-		}
-		if result.MaxDeltificationWalk, err = configInt(document, "deltification", "max-deltification-walk", result.MaxDeltificationWalk, math.MinInt32); err != nil {
-			return Config{}, err
-		}
-		if result.MaxLinearDeltification, err = configInt(document, "deltification", "max-linear-deltification", result.MaxLinearDeltification, math.MinInt32); err != nil {
-			return Config{}, err
-		}
-		if err = parseCompression(document, format, &result); err != nil {
-			return Config{}, err
-		}
+	if err = parseRepSettings(document, format, &result); err != nil {
+		return Config{}, err
 	}
 	if result.RevPropPackSize, err = configInt(document, "packed-revprops", "revprop-pack-size", result.RevPropPackSize/1024, 1); err != nil {
 		return Config{}, err
@@ -124,6 +110,29 @@ func readConfig(path string, format int) (Config, error) {
 		return Config{}, err
 	}
 	return result, nil
+}
+
+func parseRepSettings(document *config.Document, format int, result *Config) error {
+	if format < 4 {
+		return nil
+	}
+	var err error
+	if result.EnableRepSharing, err = configBool(document, "rep-sharing", "enable-rep-sharing", result.EnableRepSharing); err != nil {
+		return err
+	}
+	if result.EnableDirDeltification, err = configBool(document, "deltification", "enable-dir-deltification", result.EnableDirDeltification); err != nil {
+		return err
+	}
+	if result.EnablePropsDeltification, err = configBool(document, "deltification", "enable-props-deltification", result.EnablePropsDeltification); err != nil {
+		return err
+	}
+	if result.MaxDeltificationWalk, err = configInt(document, "deltification", "max-deltification-walk", result.MaxDeltificationWalk, math.MinInt32); err != nil {
+		return err
+	}
+	if result.MaxLinearDeltification, err = configInt(document, "deltification", "max-linear-deltification", result.MaxLinearDeltification, math.MinInt32); err != nil {
+		return err
+	}
+	return parseCompression(document, format, result)
 }
 
 func configBool(document *config.Document, section, option string, fallback bool) (bool, error) {

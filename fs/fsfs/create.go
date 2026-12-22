@@ -16,12 +16,15 @@ import (
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
+// CreateOptions selects the FSFS format, shard size, and compression for a new repository.
+// Zero values select format 8, 1000 revisions per shard, and the format default compression.
 type CreateOptions struct {
 	Format      int
 	ShardSize   int64
 	Compression Compression
 }
 
+// Create initializes a new repository directory with an empty revision zero.
 func Create(ctx context.Context, repositoryPath string, options CreateOptions) (*FS, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -40,10 +43,10 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 	}
 	absolute, err := filepath.Abs(repositoryPath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("resolve new repository path %q: %w", repositoryPath, err)
 	}
-	if err := os.Mkdir(absolute, 0o755); err != nil {
-		return nil, err
+	if err = os.Mkdir(absolute, 0o755); err != nil { //nolint:gosec // Repository directories allow shared traversal subject to umask.
+		return nil, err //nolint:wrapcheck // Preserve *os.PathError for callers using os.IsExist on an existing destination.
 	}
 	cleanup := true
 	defer func() {
@@ -51,6 +54,14 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 			_ = os.RemoveAll(absolute)
 		}
 	}()
+	if err = initializeRepository(absolute, options); err != nil {
+		return nil, err
+	}
+	cleanup = false
+	return Open(ctx, absolute)
+}
+
+func initializeRepository(absolute string, options CreateOptions) error {
 	// fs_fs.c:1827-1906: before format 3, r0 is a file directly under revs.
 	revs, revprops := "db/revs", "db/revprops"
 	formatData := fmt.Sprintf("%d\n", options.Format)
@@ -62,13 +73,38 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 	}
 	directories = append(directories, revs, revprops)
 	for _, directory := range directories {
-		if err := os.MkdirAll(filepath.Join(absolute, directory), 0o755); err != nil {
-			return nil, err
+		if err := os.MkdirAll(filepath.Join(absolute, directory), 0o755); err != nil { //nolint:gosec // Match the repository directory mode subject to umask.
+			return fmt.Errorf("create repository subdirectory: %w", err)
 		}
 	}
 	if options.Format >= 7 {
 		formatData += "addressing logical\n"
 	}
+	if err := writeRepositoryMetadata(absolute, options, formatData); err != nil {
+		return err
+	}
+	format, err := parseFormat([]byte(formatData))
+	if err != nil {
+		return err
+	}
+	revisionData, err := initialRevision(format)
+	if err != nil {
+		return err
+	}
+	if err = os.WriteFile(filepath.Join(absolute, revs, "0"), revisionData, 0o444); err != nil { //nolint:gosec // Published FSFS revisions are shared read-only files.
+		return fmt.Errorf("write revision zero: %w", err)
+	}
+	var props bytes.Buffer
+	if err = writeInitialRevprops(&props); err != nil {
+		return err
+	}
+	if err = os.WriteFile(filepath.Join(absolute, revprops, "0"), props.Bytes(), 0o444); err != nil { //nolint:gosec // Revision properties are shared read-only files replaced atomically.
+		return fmt.Errorf("write revision zero properties: %w", err)
+	}
+	return nil
+}
+
+func writeRepositoryMetadata(absolute string, options CreateOptions, formatData string) error {
 	uuid := randomUUID()
 	uuidData := uuid + "\n"
 	if options.Format >= 7 {
@@ -117,29 +153,10 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 			mode = 0o755
 		}
 		if err := os.WriteFile(filepath.Join(absolute, name), []byte(data), mode); err != nil {
-			return nil, err
+			return fmt.Errorf("write repository metadata: %w", err)
 		}
 	}
-	format, err := parseFormat([]byte(formatData))
-	if err != nil {
-		return nil, err
-	}
-	revisionData, err := initialRevision(format)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(absolute, revs, "0"), revisionData, 0o444); err != nil {
-		return nil, err
-	}
-	var props bytes.Buffer
-	if err := writeInitialRevprops(&props); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(absolute, revprops, "0"), props.Bytes(), 0o444); err != nil {
-		return nil, err
-	}
-	cleanup = false
-	return Open(ctx, absolute)
+	return nil
 }
 
 func initialRevision(format Format) ([]byte, error) {

@@ -13,8 +13,21 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestOpenInvalidRepositoryFormatNumber(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "format")
+	if err := os.WriteFile(path, []byte("invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Open(t.Context(), dir)
+	if !errors.Is(err, svn.ErrFSNotFound) || !errors.Is(err, strconv.ErrSyntax) || !strings.Contains(err.Error(), path) {
+		t.Fatalf("expected repository format error with path and parse cause, got %v", err)
+	}
+}
 
 func TestOpenFixtureFormats(t *testing.T) {
 	for _, number := range []int{1, 2, 3, 4, 6, 7, 8} {
@@ -82,7 +95,7 @@ func TestReadTreesInFixtureFormats(t *testing.T) {
 				t.Fatalf("entries=%v", entries)
 			}
 			var contents bytes.Buffer
-			if err := root.FileContents(context.Background(), "/trunk/README.txt", &contents); err != nil {
+			if err = root.FileContents(context.Background(), "/trunk/README.txt", &contents); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(contents.Bytes(), wantReadme) {
@@ -146,9 +159,9 @@ func TestRevisionPropsInFixtureFormats(t *testing.T) {
 				t.Fatal(err)
 			}
 			for revision := svn.Revnum(0); revision <= 4; revision++ {
-				properties, err := filesystem.RevisionProps(context.Background(), revision)
-				if err != nil {
-					t.Fatalf("r%d: %v", revision, err)
+				properties, propsErr := filesystem.RevisionProps(context.Background(), revision)
+				if propsErr != nil {
+					t.Fatalf("r%d: %v", revision, propsErr)
 				}
 				if revision > 0 && strings.TrimSpace(string(properties["svn:author"])) != "fixture" {
 					t.Fatalf("r%d properties=%v", revision, properties)
@@ -168,13 +181,18 @@ func extractFixture(t *testing.T, number int) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer archive.Close()
+	defer testutil.Close(t, archive)
 	compressed, err := gzip.NewReader(archive)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer compressed.Close()
+	defer testutil.Close(t, compressed)
 	destination := t.TempDir()
+	root, err := os.OpenRoot(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, root)
 	reader := tar.NewReader(compressed)
 	for {
 		header, err := reader.Next()
@@ -184,26 +202,27 @@ func extractFixture(t *testing.T, number int) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		path := filepath.Join(destination, filepath.FromSlash(header.Name))
+		path := filepath.FromSlash(header.Name)
 		if header.FileInfo().IsDir() {
-			if err := os.MkdirAll(path, 0o755); err != nil {
+			if err = root.MkdirAll(path, 0o755); err != nil {
 				t.Fatal(err)
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		if err = root.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, header.FileInfo().Mode())
+		if header.Typeflag != tar.TypeReg || header.Size > 64<<20 {
+			t.Fatalf("unexpected fixture entry %q (%d bytes)", path, header.Size)
+		}
+		file, err := root.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, header.FileInfo().Mode())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := io.Copy(file, reader); err != nil {
-			file.Close()
-			t.Fatal(err)
-		}
-		if err := file.Close(); err != nil {
-			t.Fatal(err)
+		_, copyErr := io.CopyN(file, reader, header.Size)
+		testutil.Close(t, file)
+		if copyErr != nil {
+			t.Fatal(copyErr)
 		}
 	}
 	return filepath.Join(destination, "format"+strconv.Itoa(number))
@@ -215,7 +234,7 @@ func TestOpenWithCacheReusesRepoMetadataAndDetectsChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = created.Close()
+	testutil.Close(t, created)
 
 	cache := NewCache(DefaultCacheConfig())
 	f1, err := OpenWithCache(t.Context(), dir, cache)
@@ -226,7 +245,7 @@ func TestOpenWithCacheReusesRepoMetadataAndDetectsChanges(t *testing.T) {
 	if cache.repos.entryCount() != 1 {
 		t.Fatalf("expected 1 cached repo metadata entry, got %d", cache.repos.entryCount())
 	}
-	_ = f1.Close()
+	testutil.Close(t, f1)
 
 	// Second open hits cached metadata.
 	f2, err := OpenWithCache(t.Context(), dir, cache)
@@ -239,7 +258,7 @@ func TestOpenWithCacheReusesRepoMetadataAndDetectsChanges(t *testing.T) {
 	if setErr := f2.SetUUID(t.Context(), "11111111-2222-3333-4444-555555555555"); setErr != nil {
 		t.Fatal(setErr)
 	}
-	_ = f2.Close()
+	testutil.Close(t, f2)
 
 	// SetUUID must invalidate cached repo metadata even within the same mtime tick.
 	f3, err := OpenWithCache(t.Context(), dir, cache)
@@ -249,7 +268,7 @@ func TestOpenWithCacheReusesRepoMetadataAndDetectsChanges(t *testing.T) {
 	if got, _ := f3.UUID(t.Context()); got != "11111111-2222-3333-4444-555555555555" {
 		t.Fatalf("updated UUID = %q", got)
 	}
-	_ = f3.Close()
+	testutil.Close(t, f3)
 
 	// fsfs.conf modifications must also be detected via file stamp change.
 	if writeErr := os.WriteFile(filepath.Join(dir, "db", "fsfs.conf"), []byte("[rep-sharing]\nenable-rep-sharing = false\n"), 0o600); writeErr != nil {
@@ -262,5 +281,5 @@ func TestOpenWithCacheReusesRepoMetadataAndDetectsChanges(t *testing.T) {
 	if f4.Config().EnableRepSharing {
 		t.Fatal("expected EnableRepSharing=false after fsfs.conf update")
 	}
-	_ = f4.Close()
+	testutil.Close(t, f4)
 }
