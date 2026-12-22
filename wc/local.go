@@ -706,20 +706,21 @@ AND presence IN ('normal','incomplete') AND file_external IS NULL`, database.wcI
 func (database *Database) conflictVictims(ctx context.Context, rel string) ([]string, error) {
 	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath FROM ACTUAL_NODE WHERE wc_id=? AND conflict_data IS NOT NULL AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`, database.wcID, rel, descendantPattern(rel))
 	if err != nil {
-		return nil, err
+		return nil, sqlTargetError("query conflict victims under", rel, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var paths []string
 	for rows.Next() {
 		var p string
 		if err := rows.Scan(&p); err != nil {
-			return nil, err
+			return nil, sqlTargetError("scan conflict victim under", rel, err)
 		}
 		paths = append(paths, filepath.Join(database.wcRoot, filepath.FromSlash(p)))
 	}
-	return paths, rows.Err()
+	return paths, sqlTargetError("iterate conflict victims under", rel, rows.Err())
 }
 
+// Delete schedules a path for deletion and optionally keeps its local contents.
 func (database *Database) Delete(ctx context.Context, targetPath string, options DeleteOptions) error {
 	return database.DeleteWithNotify(ctx, targetPath, options, nil)
 }
@@ -734,32 +735,57 @@ func (database *Database) DeleteWithNotify(ctx context.Context, targetPath strin
 		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' is the root of a working copy and cannot be deleted", database.wcRoot))
 	}
 	info, err := database.InfoIncludingConflicts(ctx, targetPath)
-	if err == nil && info.Presence == PresenceNotPresent && info.Conflict != nil && info.Kind == svn.NodeNone {
-		return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", info.Path))
-	}
 	if errors.Is(err, svn.ErrWCPathNotFound) {
-		if options.KeepLocal {
-			return nil
-		}
-		if options.Force {
-			for current := relpath; current != ""; current = svnpath.RelpathDirname(current) {
-				if strings.EqualFold(path.Base(current), ".svn") {
-					return svn.ErrReservedFilenameSpecified
-				}
-				st, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(current)))
-				if err != nil {
-					return err
-				}
-				if current != relpath && !st.IsDir() {
-					return svn.ErrWCObstructedUpdate
-				}
-			}
-			return os.Remove(filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
-		}
-		return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", filepath.Join(database.wcRoot, relpath)))
+		return database.deleteUnversioned(ctx, relpath, options)
 	}
 	if err != nil {
 		return err
+	}
+	if err = database.checkDeleteTarget(ctx, info, relpath, targetPath); err != nil {
+		return err
+	}
+	if options.Force || options.KeepLocal {
+		err = database.resolveDeleteConflicts(ctx, relpath)
+	} else {
+		err = database.checkDeleteSafe(ctx, targetPath)
+	}
+	if err != nil {
+		return err
+	}
+	return database.deleteVersioned(ctx, targetPath, relpath, info.Kind, options.KeepLocal, fn)
+}
+
+func (database *Database) deleteUnversioned(ctx context.Context, relpath string, options DeleteOptions) error {
+	if options.KeepLocal {
+		return nil
+	}
+	if !options.Force {
+		return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", filepath.Join(database.wcRoot, relpath)))
+	}
+	for current := relpath; current != ""; current = svnpath.RelpathDirname(current) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if strings.EqualFold(path.Base(current), ".svn") {
+			return svn.ErrReservedFilenameSpecified
+		}
+		st, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(current)))
+		if err != nil {
+			return fmt.Errorf("stat unversioned path %q: %w", current, err)
+		}
+		if current != relpath && !st.IsDir() {
+			return svn.ErrWCObstructedUpdate
+		}
+	}
+	if err := os.Remove(filepath.Join(database.wcRoot, filepath.FromSlash(relpath))); err != nil {
+		return fmt.Errorf("remove unversioned path %q: %w", relpath, err)
+	}
+	return nil
+}
+
+func (database *Database) checkDeleteTarget(ctx context.Context, info *Info, relpath, targetPath string) error {
+	if info.Presence == PresenceNotPresent && info.Conflict != nil && info.Kind == svn.NodeNone {
+		return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", info.Path))
 	}
 	if info.FileExternal {
 		return svn.NewError(svn.ErrWCCannotDeleteFileExternal, fmt.Sprintf("Cannot remove the external at '%s'; please edit or delete the svn:externals property on '%s'", info.Path, filepath.Dir(info.Path)))
@@ -774,55 +800,57 @@ func (database *Database) DeleteWithNotify(ctx context.Context, targetPath strin
 			return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot delete '%s' as '%s' is excluded by server", info.Path, filepath.Join(database.wcRoot, filepath.FromSlash(hidden))))
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
-			return err
+			return sqlTargetError("check excluded descendants of", relpath, err)
 		}
 	}
 	if info.RepositoryPath == "" && info.Schedule == ScheduleNormal {
 		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' represents the repository root and cannot be deleted", targetPath))
 	}
-	if !options.Force && !options.KeepLocal {
-		if err := database.checkDeleteSafe(ctx, targetPath); err != nil {
+	return nil
+}
+
+func (database *Database) resolveDeleteConflicts(ctx context.Context, relpath string) error {
+	paths, err := database.conflictVictims(ctx, relpath)
+	if err != nil {
+		return err
+	}
+	for _, p := range paths {
+		if err = database.ResolveWithChoice(ctx, p, ConflictWorking); err != nil {
 			return err
 		}
 	}
-	if options.Force || options.KeepLocal {
-		paths, err := database.conflictVictims(ctx, relpath)
-		if err != nil {
-			return err
-		}
-		for _, p := range paths {
-			if err := database.ResolveWithChoice(ctx, p, ConflictWorking); err != nil {
-				return err
-			}
-		}
-	}
+	return nil
+}
+
+func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpath string, kind svn.NodeKind, keepLocal bool, fn notify.Func) error {
+	var err error
 	var deleted []string
-	if fn != nil && info.Kind == svn.NodeDir {
+	if fn != nil && kind == svn.NodeDir {
 		deleted, err = database.versionedPaths(ctx, relpath, svn.DepthInfinity)
 		if err != nil {
 			return err
 		}
 	}
-	err = database.insertDeleteLayer(ctx, relpath)
-	if err != nil {
+	if err := database.insertDeleteLayer(ctx, relpath); err != nil {
 		return err
 	}
-	if info.Kind == svn.NodeFile {
-		if _, err = database.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET properties=NULL WHERE wc_id=? AND local_relpath=?", database.wcID, relpath); err != nil {
-			return err
+	if kind == svn.NodeFile {
+		if _, err := database.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET properties=NULL WHERE wc_id=? AND local_relpath=?", database.wcID, relpath); err != nil {
+			return sqlTargetError("clear working properties of", relpath, err)
 		}
 	}
-	if !options.KeepLocal {
+	if !keepLocal {
 		if err := os.RemoveAll(targetPath); err != nil {
-			return err
+			return fmt.Errorf("remove working path %q: %w", targetPath, err)
 		}
 	}
-	if fn != nil {
-		fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: targetPath})
-		for _, p := range deleted {
-			if p != relpath {
-				fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: filepath.Join(database.wcRoot, filepath.FromSlash(p))})
-			}
+	if fn == nil {
+		return nil
+	}
+	fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: targetPath})
+	for _, p := range deleted {
+		if p != relpath {
+			fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: filepath.Join(database.wcRoot, filepath.FromSlash(p))})
 		}
 	}
 	return nil
@@ -849,38 +877,42 @@ func (database *Database) insertDeleteLayer(ctx context.Context, relpath string)
 	}
 	// Deleting a copied child must leave the parent copy layer below it.
 	if _, err := database.sql.ExecContext(ctx, `SAVEPOINT insert_delete_layer`); err != nil {
-		return err
+		return sqlTargetError("create delete savepoint for", relpath, err)
 	}
-	rollback := func() {
-		_, _ = database.sql.ExecContext(ctx, `ROLLBACK TO insert_delete_layer`)
-		_, _ = database.sql.ExecContext(ctx, `RELEASE insert_delete_layer`)
-	}
+	released := false
+	defer func() {
+		if !released {
+			noCancel := context.WithoutCancel(ctx)
+			_, _ = database.sql.ExecContext(noCancel, `ROLLBACK TO insert_delete_layer`)
+			_, _ = database.sql.ExecContext(noCancel, `RELEASE insert_delete_layer`)
+		}
+	}()
+	descendants := descendantPattern(relpath)
 	// Removing the destination breaks the move, not the source deletion.
-	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND (moved_to=? OR moved_to LIKE ? ESCAPE '#')`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
-		rollback()
-		return err
+	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND (moved_to=? OR moved_to LIKE ? ESCAPE '#')`, database.wcID, relpath, descendants); err != nil {
+		return sqlTargetError("clear moves to", relpath, err)
 	}
 	// Keep move-out links when an enclosing delete subsumes a child delete.
 	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES AS n SET op_depth=?1 WHERE wc_id=?2 AND local_relpath LIKE ?3 ESCAPE '#'
  AND op_depth>?1 AND presence='base-deleted' AND moved_to IS NOT NULL AND moved_to NOT LIKE ?3 ESCAPE '#'
- AND NOT EXISTS(SELECT 1 FROM NODES x WHERE x.wc_id=n.wc_id AND x.local_relpath=n.local_relpath AND x.op_depth>=?1 AND x.op_depth<n.op_depth)`, opDepth, database.wcID, descendantPattern(relpath)); err != nil {
-		rollback()
-		return err
+ AND NOT EXISTS(SELECT 1 FROM NODES x WHERE x.wc_id=n.wc_id AND x.local_relpath=n.local_relpath AND x.op_depth>=?1 AND x.op_depth<n.op_depth)`, opDepth, database.wcID, descendants); err != nil {
+		return sqlTargetError("preserve outgoing moves under", relpath, err)
 	}
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND
- (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth>=? AND NOT (op_depth=? AND presence='base-deleted' AND moved_to IS NOT NULL)`, database.wcID, relpath, descendantPattern(relpath), opDepth, opDepth); err != nil {
-		rollback()
-		return err
+ (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth>=? AND NOT (op_depth=? AND presence='base-deleted' AND moved_to IS NOT NULL)`, database.wcID, relpath, descendants, opDepth, opDepth); err != nil {
+		return sqlTargetError("delete working layers under", relpath, err)
 	}
 	if _, err := database.sql.ExecContext(ctx, `INSERT OR REPLACE INTO NODES
 		(wc_id, local_relpath, op_depth, parent_relpath, presence, kind)
 		SELECT wc_id, local_relpath, ?, parent_relpath, 'base-deleted', kind FROM NODES_CURRENT
-		WHERE wc_id=? AND presence IN ('normal','incomplete') AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, opDepth, database.wcID, relpath, descendantPattern(relpath)); err != nil {
-		rollback()
-		return err
+		WHERE wc_id=? AND presence IN ('normal','incomplete') AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, opDepth, database.wcID, relpath, descendants); err != nil {
+		return sqlTargetError("insert delete layer for", relpath, err)
 	}
-	_, err := database.sql.ExecContext(ctx, `RELEASE insert_delete_layer`)
-	return err
+	if _, err := database.sql.ExecContext(ctx, `RELEASE insert_delete_layer`); err != nil {
+		return sqlTargetError("release delete savepoint for", relpath, err)
+	}
+	released = true
+	return nil
 }
 
 // libsvn_wc/props.c: force skips MIME/EOL checks, not kind or structural validation.
