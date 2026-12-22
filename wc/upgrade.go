@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -38,20 +39,23 @@ func entriesFormat(root string) (int, error) {
 	path := filepath.Join(root, ".svn", "entries")
 	stat, err := os.Lstat(path)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("inspect legacy entries: %w", err)
 	}
 	if !stat.Mode().IsRegular() {
 		return 0, svn.ErrWCCorrupt
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(filepath.Clean(path))
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("open legacy entries: %w", err)
 	}
 	defer f.Close()
 	var b [16]byte
 	n, err := f.Read(b[:])
+	if errors.Is(err, io.EOF) {
+		return 0, io.EOF
+	}
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("read legacy entries format: %w", err)
 	}
 	line, _, _ := strings.Cut(string(b[:n]), "\n")
 	if strings.HasPrefix(line, "<?xml") {
@@ -65,37 +69,22 @@ func entriesFormat(root string) (int, error) {
 }
 
 // Upgrade migrates a working copy root; zero selects the default without downgrading.
-func Upgrade(ctx context.Context, target string, format int, cb *ra.Callbacks, notify func(string, bool)) error {
+func Upgrade(ctx context.Context, target string, format int, cb *ra.Callbacks, notify func(string, bool)) (resultErr error) {
 	root, err := filepath.Abs(target)
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve upgrade target %q: %w", target, err)
 	}
 	if format != 0 && format != CurrentFormat && format != MaxFormat {
 		return svn.ErrWCUnsupportedFormat
 	}
-	admin := filepath.Join(root, ".svn")
-	stat, err := os.Lstat(admin)
+	legacy, err := checkUpgradeRoot(root)
 	if err != nil {
-		return svn.NewError(svn.ErrWCInvalidOpOnCwd, fmt.Sprintf("Can't upgrade '%s' as it is not a working copy root", root))
+		return err
 	}
-	if !stat.IsDir() {
-		return svn.ErrWCObstructedUpdate
-	}
-	name := filepath.Join(admin, "wc.db")
-	stat, statErr := os.Lstat(name)
-	if statErr == nil && !stat.Mode().IsRegular() {
-		return svn.ErrWCObstructedUpdate
-	}
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return statErr
-	}
-	if statErr == nil {
-		err = upgradeRoot(ctx, target, root, format, notify)
-	} else {
-		if _, err := os.Stat(filepath.Join(admin, "entries")); err != nil {
-			return svn.NewError(svn.ErrWCInvalidOpOnCwd, fmt.Sprintf("Can't upgrade '%s' as it is not a working copy root", root))
-		}
+	if legacy {
 		err = upgradeEntries(ctx, root, format, cb, notify)
+	} else {
+		err = upgradeRoot(ctx, target, root, format, notify)
 	}
 	if err != nil {
 		return err
@@ -104,7 +93,11 @@ func Upgrade(ctx context.Context, target string, format int, cb *ra.Callbacks, n
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() {
+		if closeErr := db.Close(); resultErr == nil {
+			resultErr = closeErr
+		}
+	}()
 	if db.RootPath() != root {
 		return svn.ErrWCCorrupt
 	}
@@ -113,130 +106,205 @@ func Upgrade(ctx context.Context, target string, format int, cb *ra.Callbacks, n
 		return err
 	}
 	for _, ext := range externals {
-		if ext.Kind != svn.NodeDir {
-			continue
-		}
-		dir, err := db.ExternalPath(ext.LocalPath)
-		if err != nil {
+		if err = db.upgradeExternal(ctx, ext, legacy, format, cb, notify); err != nil {
 			return err
-		}
-		if _, svnStatErr := os.Lstat(filepath.Join(dir, ".svn")); errors.Is(svnStatErr, os.ErrNotExist) {
-			continue
-		} else if svnStatErr != nil {
-			return fmt.Errorf("stat external .svn %s: %w", dir, svnStatErr)
-		}
-		if err := Upgrade(ctx, dir, format, cb, notify); err != nil {
-			return err
-		}
-		if !errors.Is(statErr, os.ErrNotExist) || strings.Contains(ext.DefinitionReposPath, "://") {
-			continue
-		}
-		child, err := Open(ctx, dir, Options{})
-		if err != nil {
-			return err
-		}
-		info, err := child.Info(ctx, dir)
-		_ = child.Close()
-		if err != nil {
-			return err
-		}
-		if info.RepositoryPath != ext.DefinitionReposPath || info.RepositoryRoot != db.RepositoryRoot() {
-			if _, err := db.sql.ExecContext(ctx, "UPDATE EXTERNALS SET kind='unknown' WHERE wc_id=? AND local_relpath=?", db.wcID, ext.LocalPath); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
 }
 
-func upgradeRoot(ctx context.Context, target, root string, format int, notify func(string, bool)) error {
+// checkUpgradeRoot reports whether the root uses legacy per-directory entries.
+func checkUpgradeRoot(root string) (bool, error) {
+	admin := filepath.Join(root, ".svn")
+	stat, err := os.Lstat(admin)
+	if err != nil {
+		return false, svn.NewError(svn.ErrWCInvalidOpOnCwd, fmt.Sprintf("Can't upgrade '%s' as it is not a working copy root", root))
+	}
+	if !stat.IsDir() {
+		return false, svn.ErrWCObstructedUpdate
+	}
+	stat, err = os.Lstat(filepath.Join(admin, "wc.db"))
+	if err == nil {
+		if !stat.Mode().IsRegular() {
+			return false, svn.ErrWCObstructedUpdate
+		}
+		return false, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("inspect working copy database: %w", err)
+	}
+	if _, err = os.Stat(filepath.Join(admin, "entries")); err != nil {
+		return false, svn.NewError(svn.ErrWCInvalidOpOnCwd, fmt.Sprintf("Can't upgrade '%s' as it is not a working copy root", root))
+	}
+	return true, nil
+}
+
+func (db *Database) upgradeExternal(ctx context.Context, ext External, legacy bool, format int, cb *ra.Callbacks, notify func(string, bool)) error {
+	if ext.Kind != svn.NodeDir {
+		return nil
+	}
+	dir, err := db.ExternalPath(ext.LocalPath)
+	if err != nil {
+		return err
+	}
+	_, err = os.Lstat(filepath.Join(dir, ".svn"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat external .svn %s: %w", dir, err)
+	}
+	if err = Upgrade(ctx, dir, format, cb, notify); err != nil {
+		return err
+	}
+	if !legacy || strings.Contains(ext.DefinitionReposPath, "://") {
+		return nil
+	}
+	child, err := Open(ctx, dir, Options{})
+	if err != nil {
+		return err
+	}
+	info, err := child.Info(ctx, dir)
+	if closeErr := child.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if info.RepositoryPath == ext.DefinitionReposPath && info.RepositoryRoot == db.RepositoryRoot() {
+		return nil
+	}
+	_, err = db.sql.ExecContext(ctx, "UPDATE EXTERNALS SET kind='unknown' WHERE wc_id=? AND local_relpath=?", db.wcID, ext.LocalPath)
+	return upgradeSQLError("mark mismatched directory external", err)
+}
+
+func upgradeSQLError(op string, err error) error {
+	// Cancellation may surface as ErrTxDone if database/sql already rolled back.
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrTxDone) {
+		return err
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+
+func upgradeRoot(ctx context.Context, target, root string, format int, notify func(string, bool)) (resultErr error) {
 	name := filepath.Join(root, ".svn", "wc.db")
 	db, err := sql.Open("sqlite", sqliteDSNForOS(name, "rw", runtime.GOOS))
 	if err != nil {
-		return err
+		return fmt.Errorf("open %q for upgrade: %w", name, err)
 	}
-	defer db.Close()
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil && resultErr == nil {
+			resultErr = fmt.Errorf("close %q after upgrade: %w", name, closeErr)
+		}
+	}()
 	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return upgradeSQLError("begin working copy upgrade", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var old int
+	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&old); err != nil {
+		return upgradeSQLError("read working copy format", err)
+	}
+	format, err = upgradeFormat(target, root, old, format)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	var old int
-	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&old); err != nil {
+	if err = upgradeSchema(ctx, tx, old, format); err != nil {
 		return err
 	}
+	if _, err = tx.ExecContext(ctx, "ANALYZE"); err != nil {
+		return upgradeSQLError("analyze working copy database", err)
+	}
+	if err = tx.Commit(); err != nil {
+		return upgradeSQLError("commit working copy upgrade", err)
+	}
+	return finishUpgrade(ctx, root, old, format, notify)
+}
+
+func upgradeFormat(target, root string, old, format int) (int, error) {
 	if old >= 12 && old < 29 {
 		step := "use a Subversion 1.7-1.9 client"
 		if old < 19 {
 			step = "use a format 18 client, then use 'tools/dev/wc-ng/bump-to-19.py'"
 		}
-		return svn.NewError(svn.ErrWCUpgradeRequired, fmt.Sprintf("Working copy '%s' is an old development version (format %d); to upgrade it, %s, then use the current client", root, old, step))
+		return 0, svn.NewError(svn.ErrWCUpgradeRequired, fmt.Sprintf("Working copy '%s' is an old development version (format %d); to upgrade it, %s, then use the current client", root, old, step))
 	}
 	if old < 29 || old > MaxFormat {
-		return formatError(root, old)
+		return 0, formatError(root, old)
 	}
 	if format == 0 {
 		format = max(old, CurrentFormat)
 	}
 	if old > format {
-		return svn.NewError(svn.ErrWCUnsupportedFormat, fmt.Sprintf("Working copy '%s' is already at version 1.15 (format 32) and cannot be downgraded to version 1.8 (format 31)", target))
+		return 0, svn.NewError(svn.ErrWCUnsupportedFormat, fmt.Sprintf("Working copy '%s' is already at version 1.15 (format 32) and cannot be downgraded to version 1.8 (format 31)", target))
 	}
-	if old < format {
-		var pending bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM WORK_QUEUE)").Scan(&pending); err != nil {
-			return svn.Wrap(svn.ErrWCUpgradeRequired, err.Error(), err)
+	return format, nil
+}
+
+func upgradeSchema(ctx context.Context, tx *sql.Tx, old, format int) error {
+	if old == format {
+		return nil
+	}
+	var pending bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM WORK_QUEUE)").Scan(&pending); err != nil {
+		return svn.Wrap(svn.ErrWCUpgradeRequired, err.Error(), err)
+	}
+	if pending {
+		return svn.ErrWCCleanupRequired
+	}
+	if old == 29 {
+		if _, err := tx.ExecContext(ctx, upgrade30); err != nil {
+			return upgradeSQLError("upgrade schema to format 30", err)
 		}
-		if pending {
-			return svn.ErrWCCleanupRequired
-		}
-		if old == 29 {
-			if _, err := tx.ExecContext(ctx, upgrade30); err != nil {
-				return err
-			}
-			if err := upgradeConflicts(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if old < 31 {
-			if _, err := tx.ExecContext(ctx, upgrade31); err != nil {
-				return err
-			}
-		}
-		if format == MaxFormat {
-			if _, err := tx.ExecContext(ctx, upgrade32); err != nil {
-				return err
-			}
+		if err := upgradeConflicts(ctx, tx); err != nil {
+			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "ANALYZE"); err != nil {
-		return err
+	if old < 31 {
+		if _, err := tx.ExecContext(ctx, upgrade31); err != nil {
+			return upgradeSQLError("upgrade schema to format 31", err)
+		}
 	}
-	if err := tx.Commit(); err != nil {
-		return err
+	if format == MaxFormat {
+		if _, err := tx.ExecContext(ctx, upgrade32); err != nil {
+			return upgradeSQLError("upgrade schema to format 32", err)
+		}
 	}
+	return nil
+}
+
+func finishUpgrade(ctx context.Context, root string, old, format int, notify func(string, bool)) (resultErr error) {
 	if old < 31 {
 		migrated, err := Open(ctx, root, Options{Writable: true})
 		if err != nil {
 			return err
 		}
-		defer migrated.Close()
-		externals, err := migrated.Externals(ctx)
-		if err != nil {
+		defer func() {
+			if closeErr := migrated.Close(); resultErr == nil {
+				resultErr = closeErr
+			}
+		}()
+		if err = migrated.restoreExternals(ctx, root); err != nil {
 			return err
-		}
-		if len(externals) == 0 {
-			if err := migrated.RefreshExternals(ctx, root); err != nil {
-				return err
-			}
-			if _, err := migrated.sql.ExecContext(ctx, markFileExternals); err != nil {
-				return err
-			}
 		}
 	}
 	if old != format && notify != nil {
 		notify(root, false)
 	}
 	return nil
+}
+
+func (db *Database) restoreExternals(ctx context.Context, root string) error {
+	externals, err := db.Externals(ctx)
+	if err != nil || len(externals) != 0 {
+		return err
+	}
+	if err = db.RefreshExternals(ctx, root); err != nil {
+		return err
+	}
+	_, err = db.sql.ExecContext(ctx, markFileExternals)
+	return upgradeSQLError("restore file external registrations", err)
 }
 
 const markFileExternals = "UPDATE EXTERNALS SET kind='file' WHERE local_relpath IN(SELECT local_relpath FROM NODES WHERE file_external=1)"
@@ -279,25 +347,25 @@ WHERE op_depth=0 AND repos_path!='' AND NOT EXISTS (
 func upgradeConflicts(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT wc_id,local_relpath,ifnull(conflict_old,''),ifnull(conflict_working,''),ifnull(conflict_new,''),ifnull(prop_reject,''),tree_conflict_data FROM actual_node WHERE conflict_old IS NOT NULL OR conflict_working IS NOT NULL OR conflict_new IS NOT NULL OR prop_reject IS NOT NULL OR tree_conflict_data IS NOT NULL`)
 	if err != nil {
-		return err
+		return upgradeSQLError("query legacy conflicts", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var id int
 		var rel, old, mine, theirs, reject string
 		var tree []byte
 		if err := rows.Scan(&id, &rel, &old, &mine, &theirs, &reject, &tree); err != nil {
-			return err
+			return upgradeSQLError("read legacy conflict", err)
 		}
 		data, err := oldConflict(old, mine, theirs, reject, tree)
 		if err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE actual_node SET conflict_data=?, conflict_old=NULL,conflict_working=NULL,conflict_new=NULL,prop_reject=NULL,tree_conflict_data=NULL WHERE wc_id=? AND local_relpath=?", data, id, rel); err != nil {
-			return err
+			return upgradeSQLError("migrate legacy conflict", err)
 		}
 	}
-	return rows.Err()
+	return upgradeSQLError("iterate legacy conflicts", rows.Err())
 }
 
 func oldConflict(old, mine, theirs, reject string, tree []byte) ([]byte, error) {
