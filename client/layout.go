@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/wc"
 )
@@ -20,15 +21,15 @@ type LayoutItem struct {
 func (c *Client) Layout(ctx context.Context, target string, visit func(LayoutItem) error) error {
 	db, err := wc.Open(ctx, target, wc.Options{Callbacks: c.Callbacks})
 	if err != nil {
-		return err
+		return errctx.Wrap("open working copy for layout", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	root, err := db.BaseInfo(ctx, target)
 	if err != nil {
-		return err
+		return errctx.Wrap("read layout root", err)
 	}
 	report := &layoutReporter{root: root, visit: visit}
-	return db.Crawl(ctx, target, svn.DepthInfinity, report)
+	return db.Crawl(ctx, target, svn.DepthInfinity, report) //nolint:wrapcheck // Crawl propagates the caller's visit error verbatim.
 }
 
 type layoutReporter struct {
