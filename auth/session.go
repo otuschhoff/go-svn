@@ -1,8 +1,10 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -32,18 +34,19 @@ func (b Baton) ForSession(cfg *config.Config, host string) (Baton, error) {
 	for _, opt := range []string{"store-passwords", "store-auth-creds"} {
 		enabled, err := cfg.GetBool("auth", opt, true)
 		if err != nil {
-			return b, err
+			return b, fmt.Errorf("auth option %s: %w", opt, err)
 		}
 		server, err := config.ParseBool(cfg.ServerOption(host, opt, ""), true)
 		if err != nil {
-			return b, err
+			return b, fmt.Errorf("server option %s: %w", opt, err)
 		}
-		if !enabled || !server {
-			if opt == "store-passwords" {
-				b.StorePasswords = false
-			} else {
-				b.NoAuthCache = true
-			}
+		if enabled && server {
+			continue
+		}
+		if opt == "store-passwords" {
+			b.StorePasswords = false
+		} else {
+			b.NoAuthCache = true
 		}
 	}
 	b.serverUsername = cfg.ServerOption(host, "username", "")
@@ -54,7 +57,7 @@ func (b Baton) ForSession(cfg *config.Config, host string) (Baton, error) {
 	}
 	enabled, err := config.ParseBool(cfg.ServerOption(host, "store-ssl-client-cert-pp", ""), true)
 	if err != nil {
-		return b, err
+		return b, fmt.Errorf("server option store-ssl-client-cert-pp: %w", err)
 	}
 	b.passphrasePolicy = PlaintextNever
 	if enabled {
@@ -71,10 +74,13 @@ func plaintextPolicy(value string, fallback PlaintextPolicy) (PlaintextPolicy, e
 		return PlaintextAsk, nil
 	}
 	yes, err := config.ParseBool(value, false)
+	if err != nil {
+		return PlaintextNever, fmt.Errorf("plaintext storage policy: %w", err)
+	}
 	if yes {
 		return PlaintextAlways, nil
 	}
-	return PlaintextNever, err
+	return PlaintextNever, nil
 }
 
 // Username-only records supply a prompt default, never an empty password.
@@ -85,13 +91,13 @@ func (b *Baton) defaults(d *DiskProvider, kind Kind, realm, name string) (*Crede
 	}
 	cached := string(p["username"])
 	supplied := name != ""
-	if !supplied {
-		name = cached
+	name = cmp.Or(name, cached)
+	if kind == Simple {
+		name = cmp.Or(name, b.serverUsername)
 	}
-	if name == "" && kind == Simple {
-		name = b.serverUsername
-	}
-	if name == "" && (kind == Username || b.DefaultPassword != nil) && (kind != Username || b.Prompt.Username == nil) {
+	useCurrent := kind == Username && b.Prompt.Username == nil ||
+		kind == Simple && b.DefaultPassword != nil
+	if name == "" && useCurrent {
 		if current, err := user.Current(); err == nil {
 			name = current.Username
 		}
@@ -104,13 +110,14 @@ func (b *Baton) defaults(d *DiskProvider, kind Kind, realm, name string) (*Crede
 		c.MaySave = supplied
 		return c, name
 	}
-	have := name == cached && string(p["passtype"]) == "simple" && p["password"] != nil
-	if b.DefaultPassword != nil {
+	hasCachedPassword := name == cached && string(p["passtype"]) == "simple" && p["password"] != nil
+	switch {
+	case b.DefaultPassword != nil:
 		c.Password = *b.DefaultPassword
-		c.MaySave = name != cached || have && c.Password != string(p["password"])
-	} else if have {
+		c.MaySave = name != cached || hasCachedPassword && c.Password != string(p["password"])
+	case hasCachedPassword:
 		c.Password = string(p["password"])
-	} else {
+	default:
 		return nil, name
 	}
 	return c, name
@@ -144,29 +151,36 @@ func (d *DiskProvider) List(ctx context.Context) ([]CacheEntry, error) {
 // Walk visits validated disk records. Values may include plaintext secrets.
 func (d *DiskProvider) Walk(ctx context.Context, visit func(Kind, string, svn.Props) error) error {
 	for _, kind := range []Kind{Simple, Username, SSLServerTrust, SSHServerTrust, SSLClientCert, SSLClientCertPassword} {
-		dir := filepath.Join(d.Directory, string(kind))
-		entries, err := os.ReadDir(dir)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
+		if err := d.walkKind(ctx, kind, visit); err != nil {
 			return err
 		}
-		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if !entry.Type().IsRegular() || len(entry.Name()) != 32 {
-				continue
-			}
-			p, err := readAuthFile(filepath.Join(dir, entry.Name()))
-			realm := string(p["svn:realmstring"])
-			if err != nil || realm == "" || CacheKey(realm) != entry.Name() {
-				continue
-			}
-			if err := visit(kind, realm, p); err != nil {
-				return err
-			}
+	}
+	return nil
+}
+
+func (d *DiskProvider) walkKind(ctx context.Context, kind Kind, visit func(Kind, string, svn.Props) error) error {
+	dir := filepath.Join(d.Directory, string(kind))
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("list auth cache: %w", err)
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("walk auth cache: %w", err)
+		}
+		if !entry.Type().IsRegular() || len(entry.Name()) != 32 {
+			continue
+		}
+		p, err := readAuthFile(filepath.Join(dir, entry.Name()))
+		realm := string(p["svn:realmstring"])
+		if err != nil || realm == "" || CacheKey(realm) != entry.Name() {
+			continue
+		}
+		if err := visit(kind, realm, p); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -175,10 +189,14 @@ func (d *DiskProvider) Walk(ctx context.Context, visit func(Kind, string, svn.Pr
 func readAuthFile(path string) (svn.Props, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open auth cache file: %w", err)
 	}
 	defer f.Close()
-	return hashfile.Read(f)
+	p, err := hashfile.Read(f)
+	if err != nil {
+		return nil, fmt.Errorf("read auth cache file: %w", err)
+	}
+	return p, nil
 }
 
 func (d *DiskProvider) read(kind Kind, realm string) (svn.Props, error) {

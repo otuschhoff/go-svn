@@ -57,8 +57,8 @@ func TestSessionStoragePolicy(t *testing.T) {
 			}
 			if tc.override != "" {
 				for _, o := range []string{"config:auth:password-stores=", "servers:groups:team=*.example", "servers:global:store-plaintext-passwords=yes", tc.override} {
-					if err := cfg.ApplyOverride(o); err != nil {
-						t.Fatal(err)
+					if applyOverrideErr := cfg.ApplyOverride(o); applyOverrideErr != nil {
+						t.Fatal(applyOverrideErr)
 					}
 				}
 			}
@@ -207,8 +207,8 @@ func TestSVNClientReadsDiskProviderCache(t *testing.T) {
 	configDir := t.TempDir()
 	realm := "<svn://example.invalid:3690> go-svn-fixture"
 	provider := NewDiskProvider(filepath.Join(configDir, "auth"))
-	if err := provider.Save(context.Background(), &Credentials{Kind: Simple, Realm: realm, Username: "alice", Password: "test-password"}); err != nil {
-		t.Fatal(err)
+	if saveErr := provider.Save(context.Background(), &Credentials{Kind: Simple, Realm: realm, Username: "alice", Password: "test-password"}); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	output, err := exec.Command(svnPath, "auth", "--show-passwords", "--config-dir", configDir).CombinedOutput()
 	if err != nil {
@@ -233,8 +233,8 @@ func TestDiskProviderRejectsNonSimplePassType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := hashfile.Write(file, svn.Props{"svn:realmstring": []byte(realm), "username": []byte("user"), "passtype": []byte("keychain")}); err != nil {
-		t.Fatal(err)
+	if writeErr := hashfile.Write(file, svn.Props{"svn:realmstring": []byte(realm), "username": []byte("user"), "passtype": []byte("keychain")}); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	_ = file.Close()
 	_, err = NewDiskProvider(directory).Get(context.Background(), Simple, realm, "")
@@ -248,6 +248,9 @@ func TestBatonProviderPromptAndSavePolicy(t *testing.T) {
 	promptCalls := 0
 	baton := &Baton{Providers: []Provider{provider}, StorePasswords: true, StorePlaintext: PlaintextAsk}
 	baton.Prompt.Simple = func(_ context.Context, realm, username string, maySave bool) (*Credentials, error) {
+		if realm != "realm" || username != "alice" {
+			t.Fatalf("unexpected prompt for %q in %q", username, realm)
+		}
 		promptCalls++
 		return &Credentials{Username: username, Password: "secret", MaySave: maySave}, nil
 	}
@@ -256,15 +259,21 @@ func TestBatonProviderPromptAndSavePolicy(t *testing.T) {
 	if err != nil || got.Password != "secret" || promptCalls != 1 {
 		t.Fatalf("credentials = %#v, calls %d, error %v", got, promptCalls, err)
 	}
-	if _, err := provider.Get(t.Context(), Simple, "realm", "alice"); !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
+	if _, getErr := provider.Get(t.Context(), Simple, "realm", "alice"); !errors.Is(getErr, svn.ErrAuthnCredsUnavailable) {
 		t.Fatal("unverified password persisted")
 	}
-	if err := baton.SaveCredentials(t.Context(), got); err != nil {
-		t.Fatal(err)
+	if saveCredentialsErr := baton.SaveCredentials(t.Context(), got); saveCredentialsErr != nil {
+		t.Fatal(saveCredentialsErr)
 	}
 	got, err = baton.GetCredentials(context.Background(), Simple, "realm", "alice")
 	if err != nil || got.Password != "secret" || promptCalls != 1 {
 		t.Fatalf("cached credentials = %#v, calls %d, error %v", got, promptCalls, err)
+	}
+
+	// A rejected cache entry still supplies the username for the next prompt.
+	_, err = baton.GetCredentialsAfter(t.Context(), Simple, "realm", "", got)
+	if !errors.Is(err, svn.ErrAuthnProvidersExhausted) || promptCalls != 2 {
+		t.Fatalf("repeated credentials: calls %d, error %v", promptCalls, err)
 	}
 }
 
