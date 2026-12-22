@@ -32,11 +32,11 @@ func historyWithCopy(t *testing.T, source svn.Revnum) *repos.Repository {
 	mustHistory(t, err)
 	store, err := fs.Open(ctx, dir)
 	mustHistory(t, err)
-	for rev := svn.Revnum(1); rev <= 6; rev++ {
-		txn, err := store.BeginTxn(ctx, rev-1)
-		mustHistory(t, err)
-		root, err := txn.Root(ctx)
-		mustHistory(t, err)
+	for rev := 1; rev <= 6; rev++ {
+		txn, txnErr := store.BeginTxn(ctx, svn.Revnum(rev-1))
+		mustHistory(t, txnErr)
+		root, txnErr := txn.Root(ctx)
+		mustHistory(t, txnErr)
 		switch rev {
 		case 1:
 			mustHistory(t, root.MakeDir(ctx, "/other"))
@@ -51,8 +51,8 @@ func historyWithCopy(t *testing.T, source svn.Revnum) *repos.Repository {
 		case 5:
 			mustHistory(t, root.Delete(ctx, "/old"))
 		}
-		_, err = txn.Commit(ctx, nil, false)
-		mustHistory(t, err)
+		_, txnErr = txn.Commit(ctx, nil, false)
+		mustHistory(t, txnErr)
 	}
 	repo, err := repos.Open(ctx, dir)
 	mustHistory(t, err)

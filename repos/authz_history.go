@@ -74,16 +74,17 @@ func (repository *Repository) detectChanged(ctx context.Context, changes map[str
 			access = partialAccess
 			continue
 		}
-		if change.CopyFromPath != "" && change.CopyFromRev.IsValid() {
-			ok, err = repository.readable(ctx, change.CopyFromPath)
-			if err != nil {
-				return noAccess, err
-			}
-			if !ok {
-				change.CopyFromPath, change.CopyFromRev = "", svn.InvalidRevnum
-				changes[key] = change
-				access = partialAccess
-			}
+		if change.CopyFromPath == "" || !change.CopyFromRev.IsValid() {
+			continue
+		}
+		ok, err = repository.readable(ctx, change.CopyFromPath)
+		if err != nil {
+			return noAccess, err
+		}
+		if !ok {
+			change.CopyFromPath, change.CopyFromRev = "", svn.InvalidRevnum
+			changes[key] = change
+			access = partialAccess
 		}
 	}
 	if len(changes) == 0 {
