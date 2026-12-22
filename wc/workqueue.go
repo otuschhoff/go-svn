@@ -75,13 +75,17 @@ func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, 
 	}
 	data, err := item.MarshalBinary()
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("encode work item: %w", err)
 	}
 	result, err := database.sql.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES (?)`, data)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("enqueue work item: %w", err)
 	}
-	return result.LastInsertId()
+	id, err := result.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("read enqueued work item ID: %w", err)
+	}
+	return id, nil
 }
 
 func (database *Database) RunWorkQueue(ctx context.Context) error {
@@ -97,26 +101,27 @@ func (database *Database) runWorkQueue(ctx context.Context) error {
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return fmt.Errorf("run work queue: %w", err)
 		}
 		var id int64
 		var data []byte
 		err := database.sql.QueryRowContext(ctx, `SELECT id, work FROM WORK_QUEUE ORDER BY id LIMIT 1`).Scan(&id, &data)
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("read next work item: %w", err)
 		}
 		item, err := skel.Parse(data)
-		if err != nil {
-			return fmt.Errorf("%w: work item %d: %v", svn.ErrWCBadAdmLog, id, err)
+		if err == nil {
+			err = database.runWorkItem(ctx, item)
 		}
-		if err := database.runWorkItem(ctx, item); err != nil {
-			return fmt.Errorf("%w: work item %d: %v", svn.ErrWCBadAdmLog, id, err)
+		if err != nil {
+			// Keep the work queue code primary even when the cause is an *svn.Error.
+			return fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), id, err)
 		}
 		if _, err := database.sql.ExecContext(ctx, `DELETE FROM WORK_QUEUE WHERE id = ?`, id); err != nil {
-			return err
+			return fmt.Errorf("delete completed work item %d: %w", id, err)
 		}
 	}
 }
@@ -186,7 +191,10 @@ func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) erro
 		}
 		return movePath(database.workPath(arguments, 2, 0), database.workPath(arguments, 2, 1))
 	case workDirInstall:
-		return os.MkdirAll(database.workPath(arguments, 1, 0), 0o755)
+		if err := os.MkdirAll(database.workPath(arguments, 1, 0), 0o755); err != nil { //nolint:gosec // working-copy directory respects user umask
+			return fmt.Errorf("install working directory: %w", err)
+		}
+		return nil
 	case workSyncFlags:
 		return database.syncFileFlags(ctx, string(arguments[0].Atom))
 	case workPrejInstall:
@@ -198,7 +206,7 @@ func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) erro
 		if len(arguments) == 2 {
 			microseconds, err := strconv.ParseInt(string(arguments[1].Atom), 10, 64)
 			if err != nil {
-				return err
+				return fmt.Errorf("parse record-fileinfo timestamp: %w", err)
 			}
 			name, err := database.resolveWorkPath(string(arguments[0].Atom))
 			if err != nil {
@@ -206,14 +214,14 @@ func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) erro
 			}
 			stamp := time.UnixMicro(microseconds)
 			if err := os.Chtimes(name, stamp, stamp); err != nil {
-				return err
+				return fmt.Errorf("set working file timestamp: %w", err)
 			}
 		}
 		return database.recordFileInfo(ctx, string(arguments[0].Atom))
 	case workPostUpgrade:
 		for _, name := range []string{"format", "entries"} {
 			if err := os.WriteFile(filepath.Join(database.wcRoot, ".svn", name), []byte("12\n"), 0o644); err != nil {
-				return err
+				return fmt.Errorf("write post-upgrade .svn/%s: %w", name, err)
 			}
 		}
 		return nil
@@ -242,7 +250,7 @@ func (database *Database) resolveWorkPath(relpath string) (string, error) {
 	current := database.wcRoot
 	parent, err := filepath.Rel(database.wcRoot, filepath.Dir(resolved))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("resolve parent of work path %q: %w", relpath, err)
 	}
 	if parent != "." {
 		for _, component := range strings.Split(parent, string(filepath.Separator)) {
@@ -252,7 +260,7 @@ func (database *Database) resolveWorkPath(relpath string) (string, error) {
 				break
 			}
 			if err != nil {
-				return "", err
+				return "", fmt.Errorf("check parent of work path %q: %w", relpath, err)
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
 				return "", fmt.Errorf("work path %q traverses symlink %s", relpath, current)
@@ -264,28 +272,33 @@ func (database *Database) resolveWorkPath(relpath string) (string, error) {
 
 func workBool(node *skel.Node) (bool, error) {
 	value, err := strconv.ParseInt(string(node.Atom), 10, 64)
-	return value != 0, err
+	if err != nil {
+		return false, fmt.Errorf("parse work item boolean: %w", err)
+	}
+	return value != 0, nil
 }
 
 func removeFile(name string) error {
-	err := os.Remove(name)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove working file: %w", err)
 	}
-	return err
+	return nil
 }
 
 func removeDirectory(name string, recursive bool) error {
-	var err error
+	remove := os.Remove
 	if recursive {
-		err = os.RemoveAll(name)
-	} else {
-		err = os.Remove(name)
+		remove = os.RemoveAll
 	}
-	if errors.Is(err, os.ErrNotExist) || (!recursive && err != nil) {
+	err := remove(name)
+	// Leave nonempty working directories and local obstructions in place.
+	if !recursive && (errors.Is(err, os.ErrExist) || errors.Is(err, syscall.ENOTDIR)) {
 		return nil
 	}
-	return err
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove working directory: %w", err)
+	}
+	return nil
 }
 
 func movePath(source, destination string) error {
@@ -293,9 +306,12 @@ func movePath(source, destination string) error {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
-		return err
+		return fmt.Errorf("create destination directory for %q: %w", destination, err)
 	}
-	return svnio.Rename(source, destination)
+	if err := svnio.Rename(source, destination); err != nil {
+		return fmt.Errorf("move working path: %w", err)
+	}
+	return nil
 }
 
 // Like libsvn_wc/workqueue.c, don't overwrite or cache edits made during commit.
@@ -313,14 +329,14 @@ func (database *Database) commitFile(ctx context.Context, relpath string) error 
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("check working file after commit: %w", err)
 	}
 	if !stat.Mode().IsRegular() {
 		return nil
 	}
 	file, err := os.Open(name)
 	if err != nil {
-		return err
+		return fmt.Errorf("open working file after commit: %w", err)
 	}
 	contents, err := canonicalWorking(info, file)
 	file.Close()
@@ -351,16 +367,16 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 		source, err = database.OpenTextBase(ctx, info.Path)
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("open installation source for %q: %w", relpath, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(info.Path), 0o755); err != nil {
 		source.Close()
-		return err
+		return fmt.Errorf("create parent directory for %q: %w", relpath, err)
 	}
 	temporary, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "install-")
 	if err != nil {
 		source.Close()
-		return err
+		return fmt.Errorf("create temporary file for %q: %w", relpath, err)
 	}
 	temporaryName := temporary.Name()
 	defer os.Remove(temporaryName)
@@ -407,10 +423,10 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 		err = closeErr
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("prepare working file %q: %w", relpath, err)
 	}
 	if err := svnio.Rename(temporaryName, info.Path); err != nil {
-		return err
+		return fmt.Errorf("install working file %q: %w", relpath, err)
 	}
 	if useCommitTimes && !info.ChangedDate.IsZero() && !special {
 		_ = os.Chtimes(info.Path, info.ChangedDate, info.ChangedDate)
@@ -434,7 +450,7 @@ func (database *Database) syncFileFlags(ctx context.Context, relpath string) err
 	}
 	stat, err := os.Lstat(info.Path)
 	if err != nil {
-		return err
+		return fmt.Errorf("check working file before syncing flags: %w", err)
 	}
 	if !stat.Mode().IsRegular() {
 		return svn.ErrNodeUnexpectedKind
@@ -446,13 +462,16 @@ func (database *Database) syncFileFlags(ctx context.Context, relpath string) err
 	if info.Schedule == ScheduleNormal && len(info.BaseProperties[props.NeedsLock]) != 0 && len(info.WorkingProperties[props.NeedsLock]) != 0 && info.Lock == nil {
 		mode &^= 0o222
 	}
-	return os.Chmod(info.Path, mode)
+	if err := os.Chmod(info.Path, mode); err != nil {
+		return fmt.Errorf("sync working file flags: %w", err)
+	}
+	return nil
 }
 
 func (database *Database) recordFileInfo(ctx context.Context, relpath string) error {
 	stat, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
 	if err != nil {
-		return err
+		return fmt.Errorf("record working file info: %w", err)
 	}
 	return database.saveFileInfo(ctx, relpath, stat)
 }
@@ -469,7 +488,7 @@ func (database *Database) repairTimestamps(ctx context.Context, target string) e
 			return nil
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("check working file timestamp: %w", err)
 		}
 		if !st.Mode().IsRegular() || st.Size() == info.TranslatedSize && st.ModTime().UnixMicro() == info.LastModified.UnixMicro() {
 			return nil
@@ -487,7 +506,10 @@ func (database *Database) repairTimestamps(ctx context.Context, target string) e
 
 func (database *Database) saveFileInfo(ctx context.Context, relpath string, stat os.FileInfo) error {
 	_, err := database.sql.ExecContext(ctx, `UPDATE NODES SET translated_size = ?, last_mod_time = ? WHERE wc_id = ? AND local_relpath = ? AND op_depth = (SELECT MAX(op_depth) FROM NODES WHERE wc_id = ? AND local_relpath = ?)`, stat.Size(), stat.ModTime().UnixMicro(), database.wcID, relpath, database.wcID, relpath)
-	return err
+	if err != nil {
+		return fmt.Errorf("save file info for %q: %w", relpath, err)
+	}
+	return nil
 }
 
 func (database *Database) installPropertyReject(ctx context.Context, relpath string) error {
@@ -499,7 +521,10 @@ func (database *Database) installPropertyReject(ctx context.Context, relpath str
 	if !filepath.IsAbs(name) {
 		name = filepath.Join(filepath.Dir(filepath.Join(database.wcRoot, filepath.FromSlash(relpath))), name)
 	}
-	return os.WriteFile(name, []byte("Property conflicts remain unresolved.\n"), 0o644)
+	if err := os.WriteFile(name, []byte("Property conflicts remain unresolved.\n"), 0o644); err != nil { //nolint:gosec // working-copy conflict reject marker respects umask
+		return fmt.Errorf("write property reject file for %q: %w", relpath, err)
+	}
+	return nil
 }
 
 type CleanupOptions struct {
@@ -551,7 +576,7 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 			return err
 		}
 		if _, err := database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ?`, database.wcID); err != nil {
-			return err
+			return fmt.Errorf("clear working copy locks: %w", err)
 		}
 	}
 	if options.RemoveUnversioned || options.RemoveIgnored || options.IncludeExternals {
@@ -584,7 +609,7 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 		sort.Slice(removals, func(left, right int) bool { return len(removals[left]) > len(removals[right]) })
 		for _, name := range removals {
 			if err := os.RemoveAll(name); err != nil {
-				return err
+				return fmt.Errorf("remove unversioned or ignored path: %w", err)
 			}
 			if options.Notify != nil {
 				options.Notify(name, false)
@@ -611,7 +636,7 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 	}
 	rows, err := database.sql.QueryContext(ctx, `SELECT checksum FROM PRISTINE WHERE refcount <= 0`)
 	if err != nil {
-		return err
+		return fmt.Errorf("query unreferenced pristines: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	var checksums []string
@@ -619,13 +644,13 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 		var checksum string
 		if err := rows.Scan(&checksum); err != nil {
 			rows.Close()
-			return err
+			return fmt.Errorf("scan unreferenced pristine checksum: %w", err)
 		}
 		checksums = append(checksums, checksum)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
+		return fmt.Errorf("iterate unreferenced pristines: %w", err)
 	}
 	rows.Close()
 	for _, serialized := range checksums {

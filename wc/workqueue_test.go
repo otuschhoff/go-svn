@@ -46,6 +46,8 @@ func TestWorkQueueReplayAndIdempotence(t *testing.T) {
 		WorkItem(workDirInstall, "dir"),
 		WorkItem(workFileMove, "source", "dir/moved"),
 		WorkItem(workFileRemove, "missing"),
+		DirectoryRemoveWork("dir", false),
+		DirectoryRemoveWork("missing-dir", false),
 		WorkItem(workDirRemove, "missing-dir", "1"),
 		WorkItem(workPostUpgrade),
 	}
@@ -68,6 +70,19 @@ func TestWorkQueueReplayAndIdempotence(t *testing.T) {
 	}
 }
 
+func TestWorkQueueDirectoryRemoveFailureRetained(t *testing.T) {
+	db := createTestWorkingCopy(t)
+	defer func() { _ = db.Close() }()
+	if _, err := db.Enqueue(t.Context(), DirectoryRemoveWork("invalid\x00name", false)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := db.RunWorkQueue(t.Context()); !errors.Is(err, svn.ErrWCBadAdmLog) {
+			t.Fatalf("RunWorkQueue error = %v", err)
+		}
+	}
+}
+
 func TestWorkQueueFailureRetained(t *testing.T) {
 	database := createTestWorkingCopy(t)
 	defer database.Close()
@@ -80,6 +95,30 @@ func TestWorkQueueFailureRetained(t *testing.T) {
 	var count int
 	if err := database.sql.QueryRow(`SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("queued count = %d, error = %v", count, err)
+	}
+}
+
+func TestWorkQueueFileError(t *testing.T) {
+	database := createTestWorkingCopy(t)
+	defer func() { _ = database.Close() }()
+	if _, err := database.Enqueue(t.Context(), RecordFileInfoWork("missing")); err != nil {
+		t.Fatal(err)
+	}
+	err := database.RunWorkQueue(t.Context())
+	if !errors.Is(err, svn.ErrWCBadAdmLog) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RunWorkQueue error = %v, want bad admin log and missing file", err)
+	}
+}
+
+func TestWorkQueueMalformedSkeleton(t *testing.T) {
+	database := createTestWorkingCopy(t)
+	defer func() { _ = database.Close() }()
+	if _, err := database.sql.ExecContext(t.Context(), `INSERT INTO WORK_QUEUE (work) VALUES (?)`, []byte("(")); err != nil {
+		t.Fatal(err)
+	}
+	err := database.RunWorkQueue(t.Context())
+	if code, _ := svn.ErrorCode(err); code != svn.ErrWCBadAdmLog || !errors.Is(err, svn.ErrFSMalformedSkel) {
+		t.Fatalf("RunWorkQueue error = %v, want bad admin log wrapping malformed skeleton", err)
 	}
 }
 
