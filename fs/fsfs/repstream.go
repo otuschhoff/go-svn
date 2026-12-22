@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -113,11 +114,21 @@ func (r *baseStream) finish() error {
 		if rep.ExpandedSize >= 0 && r.count != rep.ExpandedSize {
 			return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded to %d bytes, want %d", r.count, rep.ExpandedSize))
 		}
-		if rep.MD5 != "" && !strings.EqualFold(hex.EncodeToString(r.md.Sum(nil)), rep.MD5) {
-			return svn.NewError(svn.ErrChecksumMismatch, "representation MD5 mismatch")
+		if rep.MD5 != "" {
+			var mdSum [md5.Size]byte
+			var mdHex [md5.Size * 2]byte
+			hex.Encode(mdHex[:], r.md.Sum(mdSum[:0]))
+			if !strings.EqualFold(string(mdHex[:]), rep.MD5) {
+				return svn.NewError(svn.ErrChecksumMismatch, "representation MD5 mismatch")
+			}
 		}
-		if rep.SHA1 != "" && !strings.EqualFold(hex.EncodeToString(r.sha.Sum(nil)), rep.SHA1) {
-			return svn.NewError(svn.ErrChecksumMismatch, "representation SHA1 mismatch")
+		if rep.SHA1 != "" {
+			var shaSum [sha1.Size]byte
+			var shaHex [sha1.Size * 2]byte
+			hex.Encode(shaHex[:], r.sha.Sum(shaSum[:0]))
+			if !strings.EqualFold(string(shaHex[:]), rep.SHA1) {
+				return svn.NewError(svn.ErrChecksumMismatch, "representation SHA1 mismatch")
+			}
 		}
 	}
 	return io.EOF
@@ -190,7 +201,7 @@ func (r *baseStream) readSource(w *delta.Window) error {
 	r.offset = w.SourceOffset
 	if extra := w.SourceLength - len(r.view); extra > 0 {
 		n := len(r.view)
-		r.view = append(r.view, make([]byte, extra)...)
+		r.view = slices.Grow(r.view, extra)[:n+extra]
 		if _, err := io.ReadFull(r.parent, r.view[n:]); err != nil {
 			return svn.Wrap(svn.ErrFSCorrupt, "short delta base", err)
 		}

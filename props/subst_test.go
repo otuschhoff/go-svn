@@ -3,6 +3,7 @@ package props
 import (
 	"bytes"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -79,10 +80,35 @@ func TestTranslatePreservesEOLWithoutStyle(t *testing.T) {
 
 func TestParseKeywordsCustomFormats(t *testing.T) {
 	context := KeywordContext{Author: "alice", Basename: "f", Date: time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC), Path: "trunk/f", Revision: 7, RootURL: "https://host/repo", URL: "https://host/repo/trunk/f"}
+	if got := ParseKeywords(" \t ", context); got != nil {
+		t.Fatalf("empty ParseKeywords = %#v, want nil", got)
+	}
 	values := ParseKeywords("Rev Id Custom=%a%_%r%_%%", context)
 	if values["Rev"] != "7" || values["LastChangedRevision"] != "7" || values["Revision"] != "7" || values["Custom"] != "alice 7 %" || !strings.HasPrefix(values["Id"], "f 7 ") {
 		t.Fatalf("values = %#v", values)
 	}
+}
+
+func BenchmarkParseKeywordsAndTranslate(b *testing.B) {
+	ctx := KeywordContext{Author: "alice", Basename: "file.go", Date: time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC), Revision: 42}
+	b.Run("ParseEmpty", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = ParseKeywords("", ctx)
+		}
+	})
+	b.Run("TranslateEOL64KiB", func(b *testing.B) {
+		payload := []byte(strings.Repeat("package main // plain source line without keywords\r\n", 1280))
+		b.SetBytes(int64(len(payload)))
+		b.ReportAllocs()
+		var reader bytes.Reader
+		for b.Loop() {
+			reader.Reset(payload)
+			if err := Translate(&reader, io.Discard, "LF", nil, true, true); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestSpecialConversion(t *testing.T) {

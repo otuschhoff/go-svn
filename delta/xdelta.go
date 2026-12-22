@@ -1,25 +1,97 @@
 package delta
 
-import "bytes"
-
-const (
-	xdeltaBlockSize     = 64
-	xdeltaMaxCandidates = 64
-	xdeltaGoodMatch     = 1024
+import (
+	"bytes"
+	"sync"
 )
 
-func buildSourceIndex(source []byte) map[uint32][]int {
-	index := make(map[uint32][]int)
+const (
+	xdeltaBlockSize      = 64
+	xdeltaMaxCandidates  = 64
+	xdeltaMaxBucketChain = xdeltaMaxCandidates * 4
+	xdeltaGoodMatch      = 1024
+	xdeltaHashBits       = 16
+	xdeltaHashBuckets    = 1 << xdeltaHashBits
+	xdeltaHashMultiplier = 2654435761
+	xdeltaMinCopyLen     = 4
+)
+
+// xdeltaIndex stores rolling-hash candidate chains in flat arrays so 100 KiB
+// source windows index with zero map or slice allocations. A generation stamp
+// avoids clearing the 64K bucket table between windows.
+type xdeltaIndex struct {
+	gen   uint32
+	stamp [xdeltaHashBuckets]uint32
+	head  [xdeltaHashBuckets]int32
+	tail  [xdeltaHashBuckets]int32
+	chain [xdeltaHashBuckets]uint16
+	next  []int32
+	hash  []uint32
+}
+
+//nolint:gochecknoglobals // process-wide sync.Pool reusing flat xdelta source indexes across windows
+var xdeltaIndexPool = sync.Pool{
+	New: func() any {
+		return &xdeltaIndex{
+			next: make([]int32, MaxWindowSize),
+			hash: make([]uint32, MaxWindowSize),
+		}
+	},
+}
+
+func acquireSourceIndex(source []byte) *xdeltaIndex {
+	idx, ok := xdeltaIndexPool.Get().(*xdeltaIndex)
+	if !ok || idx == nil {
+		idx = &xdeltaIndex{
+			next: make([]int32, max(len(source), MaxWindowSize)),
+			hash: make([]uint32, max(len(source), MaxWindowSize)),
+		}
+	} else if len(idx.next) < len(source) {
+		idx.next = make([]int32, len(source))
+		idx.hash = make([]uint32, len(source))
+	}
+	idx.gen++
+	if idx.gen == 0 {
+		clear(idx.stamp[:])
+		idx.gen = 1
+	}
 	if len(source) < xdeltaBlockSize {
-		return index
+		return idx
 	}
 	hash := rollingHash(source[:xdeltaBlockSize])
-	index[hash] = append(index[hash], 0)
+	idx.insert(hash, 0)
 	for position := 1; position+xdeltaBlockSize <= len(source); position++ {
 		hash = rollHash(hash, source[position-1], source[position+xdeltaBlockSize-1])
-		index[hash] = append(index[hash], position)
+		idx.insert(hash, position)
 	}
-	return index
+	return idx
+}
+
+func releaseSourceIndex(idx *xdeltaIndex) {
+	if idx == nil || len(idx.next) != MaxWindowSize {
+		return
+	}
+	xdeltaIndexPool.Put(idx)
+}
+
+func (idx *xdeltaIndex) insert(hash uint32, position int) {
+	bucket := (hash * xdeltaHashMultiplier) >> (32 - xdeltaHashBits)
+	pos := int32(position) //nolint:gosec // window positions are bounded by len(source)
+	idx.hash[position] = hash
+	idx.next[position] = -1
+	if idx.stamp[bucket] != idx.gen {
+		idx.stamp[bucket] = idx.gen
+		idx.head[bucket] = pos
+		idx.tail[bucket] = pos
+		idx.chain[bucket] = 1
+		return
+	}
+	if idx.chain[bucket] >= xdeltaMaxBucketChain {
+		return
+	}
+	idx.next[idx.tail[bucket]] = pos
+	idx.tail[bucket] = pos
+	idx.chain[bucket]++
 }
 
 func buildWindow(source, target []byte, sourceOffset int64) Window {
@@ -39,7 +111,7 @@ func buildWindow(source, target []byte, sourceOffset int64) Window {
 	for position < min(len(source), len(target)) && source[position] == target[position] {
 		position++
 	}
-	if position > 4 {
+	if position > xdeltaMinCopyLen {
 		window.Ops = append(window.Ops, Op{Kind: OpSource, Length: position})
 	} else {
 		position = 0
@@ -50,7 +122,7 @@ func buildWindow(source, target []byte, sourceOffset int64) Window {
 	for end < min(len(source), len(target)-literalStart) && source[len(source)-1-end] == target[len(target)-1-end] {
 		end++
 	}
-	if end <= 4 {
+	if end <= xdeltaMinCopyLen {
 		end = 0
 	}
 	appendLiteral(&window, target[literalStart:len(target)-end])
@@ -65,10 +137,11 @@ func appendSourceMatches(window *Window, source, target []byte, position int) in
 		return position
 	}
 	literalStart := position
-	index := buildSourceIndex(source)
+	index := acquireSourceIndex(source)
+	defer releaseSourceIndex(index)
 	for position+xdeltaBlockSize <= len(target) {
 		block := target[position : position+xdeltaBlockSize]
-		matchOffset, matchLength := findSourceMatch(source, target[position:], index[rollingHash(block)])
+		matchOffset, matchLength := index.findMatch(source, target[position:], rollingHash(block))
 		if matchLength == 0 {
 			position++
 			continue
@@ -81,16 +154,23 @@ func appendSourceMatches(window *Window, source, target []byte, position int) in
 	return literalStart
 }
 
-func findSourceMatch(source, target []byte, candidates []int) (int, int) {
+func (idx *xdeltaIndex) findMatch(source, target []byte, hash uint32) (int, int) {
+	bucket := (hash * xdeltaHashMultiplier) >> (32 - xdeltaHashBits)
+	if idx.stamp[bucket] != idx.gen {
+		return -1, 0
+	}
 	matchOffset, matchLength := -1, 0
-	for _, candidate := range candidates[:min(len(candidates), xdeltaMaxCandidates)] {
+	checked := 0
+	for cand := idx.head[bucket]; cand >= 0 && checked < xdeltaMaxCandidates; cand = idx.next[cand] {
+		candidate := int(cand)
+		if idx.hash[candidate] != hash {
+			continue
+		}
+		checked++
 		if !bytes.Equal(source[candidate:candidate+xdeltaBlockSize], target[:xdeltaBlockSize]) {
 			continue
 		}
-		length := xdeltaBlockSize
-		for candidate+length < len(source) && length < len(target) && source[candidate+length] == target[length] {
-			length++
-		}
+		length := extendMatch(source[candidate:], target)
 		if length >= xdeltaGoodMatch {
 			return candidate, length
 		}
@@ -99,6 +179,15 @@ func findSourceMatch(source, target []byte, candidates []int) (int, int) {
 		}
 	}
 	return matchOffset, matchLength
+}
+
+func extendMatch(source, target []byte) int {
+	limit := min(len(source), len(target))
+	length := xdeltaBlockSize
+	for length < limit && source[length] == target[length] {
+		length++
+	}
+	return length
 }
 
 func appendLiteral(window *Window, literal []byte) {

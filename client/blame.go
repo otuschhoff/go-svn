@@ -135,7 +135,7 @@ func (client *Client) Blame(ctx context.Context, targetValue string, options Bla
 			next = textBufs[nextBuf].Bytes()
 		}
 		entry := blameRevision{revision: revision.Revision, author: string(revision.RevProps["svn:author"]), path: revision.Path}
-		entry.date, _ = time.Parse(time.RFC3339Nano, string(revision.RevProps["svn:date"]))
+		entry.date, _ = svn.ParseDate(string(revision.RevProps["svn:date"]))
 		origin := len(metadata)
 		metadata = append(metadata, entry)
 		if backward {
@@ -191,9 +191,13 @@ func (client *Client) Blame(ctx context.Context, targetValue string, options Bla
 		current = next
 	}
 	for i, line := range internaldiff.Lines(current) {
-		entry := metadata[origins[i]]
+		originIdx := 0
+		if i < len(origins) && origins[i] >= 0 && origins[i] < len(metadata) {
+			originIdx = origins[i]
+		}
+		entry := metadata[originIdx]
 		result := BlameLine{LineNumber: i + 1, Line: line, MergedRevision: svn.InvalidRevnum}
-		if options.IncludeMerged && i < len(mainOrigins) {
+		if options.IncludeMerged && i < len(mainOrigins) && mainOrigins[i] >= 0 && mainOrigins[i] < len(metadata) {
 			result.MergedRevision, result.MergedAuthor, result.MergedDate, result.MergedPath = entry.revision, entry.author, entry.date, entry.path
 			entry = metadata[mainOrigins[i]]
 			result.Merged = result.MergedRevision.IsValid() && result.MergedRevision < entry.revision

@@ -8,6 +8,7 @@ import (
 	"io"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,12 @@ import (
 )
 
 const translateBufSize = 32 << 10
+
+var (
+	eolCRBytes   = []byte{'\r'}       //nolint:gochecknoglobals // immutable EOL token
+	eolCRLFBytes = []byte{'\r', '\n'} //nolint:gochecknoglobals // immutable EOL token
+	eolLFBytes   = []byte{'\n'}       //nolint:gochecknoglobals // immutable EOL token
+)
 
 //nolint:gochecknoglobals // process-wide sync.Pool for keyword/EOL translation readers
 var translateReaders = sync.Pool{
@@ -42,44 +49,53 @@ type KeywordContext struct {
 }
 
 // ParseKeywords resolves standard aliases and custom formats in an svn:keywords value.
+// An empty or whitespace-only spec returns nil without allocating.
 func ParseKeywords(spec string, context KeywordContext) KeywordValues {
-	return parseKeywords(spec, context, fmt.Sprint(context.Revision))
+	if strings.TrimSpace(spec) == "" {
+		return nil
+	}
+	return parseKeywords(spec, context, strconv.FormatInt(int64(context.Revision), 10))
 }
 
 // ParseModifiedKeywords uses the local author and revision marker for WC exports.
 func ParseModifiedKeywords(spec string, context KeywordContext) KeywordValues {
+	if strings.TrimSpace(spec) == "" {
+		return nil
+	}
 	context.Author = "(local)"
-	return parseKeywords(spec, context, fmt.Sprintf("%dM", context.Revision))
+	return parseKeywords(spec, context, strconv.FormatInt(int64(context.Revision), 10)+"M")
 }
 
 func parseKeywords(spec string, context KeywordContext, revision string) KeywordValues {
 	values := make(KeywordValues)
-	standard := map[string]string{
-		"Rev": revision, "Revision": revision, "LastChangedRevision": revision,
-		"Date": formatKeywordDate(context.Date), "LastChangedDate": formatKeywordDate(context.Date),
-		"Author": context.Author, "LastChangedBy": context.Author,
-		"URL": context.URL, "HeadURL": context.URL,
-		"Id":     strings.TrimSpace(fmt.Sprintf("%s %s %s %s", context.Basename, revision, formatKeywordDate(context.Date), context.Author)),
-		"Header": strings.TrimSpace(fmt.Sprintf("%s %s %s %s", context.URL, revision, formatKeywordDate(context.Date), context.Author)),
-	}
-	for _, field := range strings.Fields(spec) {
+	dateText := formatKeywordDate(context.Date)
+	for field := range strings.FieldsSeq(spec) {
 		name, format, custom := strings.Cut(field, "=")
 		if custom {
-			values[name] = expandKeywordFormat(format, context, revision)
+			values[name] = expandKeywordFormat(format, context, revision, dateText)
 			continue
 		}
-		// libsvn_subr/subst.c enables every spelling in a standard keyword family.
-		for _, aliases := range [][]string{{"Rev", "Revision", "LastChangedRevision"}, {"Date", "LastChangedDate"}, {"Author", "LastChangedBy"}, {"URL", "HeadURL"}, {"Id"}, {"Header"}} {
-			if !strings.EqualFold(name, aliases[0]) && !slices.Contains(aliases[1:], name) {
-				continue
-			}
-			for _, alias := range aliases {
-				values[alias] = standard[alias]
-			}
-			break
-		}
+		addStandardKeywords(values, name, revision, dateText, context)
 	}
 	return values
+}
+
+// libsvn_subr/subst.c enables every spelling in a standard keyword family.
+func addStandardKeywords(values KeywordValues, name, revision, dateText string, context KeywordContext) {
+	switch {
+	case strings.EqualFold(name, "Rev") || name == "Revision" || name == "LastChangedRevision":
+		values["Rev"], values["Revision"], values["LastChangedRevision"] = revision, revision, revision
+	case strings.EqualFold(name, "Date") || name == "LastChangedDate":
+		values["Date"], values["LastChangedDate"] = dateText, dateText
+	case strings.EqualFold(name, "Author") || name == "LastChangedBy":
+		values["Author"], values["LastChangedBy"] = context.Author, context.Author
+	case strings.EqualFold(name, "URL") || name == "HeadURL":
+		values["URL"], values["HeadURL"] = context.URL, context.URL
+	case strings.EqualFold(name, "Id"):
+		values["Id"] = strings.TrimSpace(context.Basename + " " + revision + " " + dateText + " " + context.Author)
+	case strings.EqualFold(name, "Header"):
+		values["Header"] = strings.TrimSpace(context.URL + " " + revision + " " + dateText + " " + context.Author)
+	}
 }
 
 // Translate copies text from reader to writer, converting line endings and expanding
@@ -129,6 +145,13 @@ func Translate(reader io.Reader, writer io.Writer, eol string, keywords KeywordV
 
 func (state *translationState) translate(buffered *bufio.Reader) error {
 	for {
+		wrote, spanErr := state.writePlainPrefix(buffered)
+		if spanErr != nil {
+			return spanErr
+		}
+		if wrote && buffered.Buffered() == 0 {
+			continue
+		}
 		value, readErr := buffered.ReadByte()
 		if errors.Is(readErr, io.EOF) {
 			break
@@ -141,6 +164,36 @@ func (state *translationState) translate(buffered *bufio.Reader) error {
 		}
 	}
 	return state.close()
+}
+
+func (state *translationState) writePlainPrefix(buffered *bufio.Reader) (bool, error) {
+	if state.pendingCR || state.inKeyword {
+		return false, nil
+	}
+	if buffered.Buffered() == 0 {
+		if _, err := buffered.Peek(1); err != nil {
+			return false, nil //nolint:nilerr // ReadByte handles EOF and read errors immediately after
+		}
+	}
+	chunk, _ := buffered.Peek(buffered.Buffered())
+	span := plainSpanLen(chunk, len(state.keywords) > 0)
+	if span == 0 {
+		return false, nil
+	}
+	if _, err := state.writer.Write(chunk[:span]); err != nil {
+		return false, fmt.Errorf("write translated span: %w", err)
+	}
+	_, _ = buffered.Discard(span)
+	return true, nil
+}
+
+func plainSpanLen(chunk []byte, hasKeywords bool) int {
+	for i, b := range chunk {
+		if b == '\r' || b == '\n' || (hasKeywords && b == '$') {
+			return i
+		}
+	}
+	return len(chunk)
 }
 
 // DetranslateFile contracts keywords and uses LF for the native EOL style.
@@ -215,11 +268,11 @@ func (state *translationState) emitEOL(style eolKind) error {
 	if eol == nil {
 		switch style {
 		case eolCR:
-			eol = []byte{'\r'}
+			eol = eolCRBytes
 		case eolCRLF:
-			eol = []byte{'\r', '\n'}
+			eol = eolCRLFBytes
 		case eolNone, eolLF:
-			eol = []byte{'\n'}
+			eol = eolLFBytes
 		}
 	}
 	for _, value := range eol {
@@ -303,7 +356,7 @@ func translateKeyword(candidate []byte, values KeywordValues, expand bool) []byt
 	if value == "" {
 		return []byte("$" + name + ": $")
 	}
-	return []byte("$" + name + ": " + value[:min(len(value), 250-len(name))] + " $")
+	return []byte("$" + name + ": " + value[:min(len(value), maxKeywordNameBytes-len(name))] + " $")
 }
 
 func canonicalEOL(style string) ([]byte, error) {
@@ -312,29 +365,25 @@ func canonicalEOL(style string) ([]byte, error) {
 		return nil, nil
 	case "native":
 		if runtime.GOOS == "windows" {
-			return []byte("\r\n"), nil
+			return eolCRLFBytes, nil
 		}
-		return []byte("\n"), nil
+		return eolLFBytes, nil
 	case "lf":
-		return []byte("\n"), nil
+		return eolLFBytes, nil
 	case "crlf":
-		return []byte("\r\n"), nil
+		return eolCRLFBytes, nil
 	case "cr":
-		return []byte("\r"), nil
+		return eolCRBytes, nil
 	default:
 		return nil, svn.NewError(svn.ErrIOUnknownEol, fmt.Sprintf("%q", style))
 	}
 }
 
-func expandKeywordFormat(format string, context KeywordContext, revision string) string {
-	values := map[byte]string{
-		'a': context.Author, 'b': context.Basename, 'd': formatKeywordDate(context.Date), 'D': context.Date.UTC().Format(time.RFC3339),
-		'P': context.Path, 'r': revision, 'R': context.RootURL, 'u': context.URL, '_': " ", '%': "%",
-	}
+func expandKeywordFormat(format string, context KeywordContext, revision, dateText string) string {
 	var result strings.Builder
 	for index := 0; index < len(format); index++ {
 		if format[index] == '%' && index+1 < len(format) {
-			if replacement, ok := values[format[index+1]]; ok {
+			if replacement, ok := keywordFormatSpecifier(format[index+1], context, revision, dateText); ok {
 				result.WriteString(replacement)
 				index++
 				continue
@@ -343,6 +392,33 @@ func expandKeywordFormat(format string, context KeywordContext, revision string)
 		result.WriteByte(format[index])
 	}
 	return result.String()
+}
+
+func keywordFormatSpecifier(code byte, context KeywordContext, revision, dateText string) (string, bool) {
+	switch code {
+	case 'a':
+		return context.Author, true
+	case 'b':
+		return context.Basename, true
+	case 'd':
+		return dateText, true
+	case 'D':
+		return context.Date.UTC().Format(time.RFC3339), true
+	case 'P':
+		return context.Path, true
+	case 'r':
+		return revision, true
+	case 'R':
+		return context.RootURL, true
+	case 'u':
+		return context.URL, true
+	case '_':
+		return " ", true
+	case '%':
+		return "%", true
+	default:
+		return "", false
+	}
 }
 
 func formatKeywordDate(value time.Time) string {

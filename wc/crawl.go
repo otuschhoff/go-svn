@@ -1,8 +1,8 @@
 package wc
 
 import (
+	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -23,6 +23,35 @@ type reportNode struct {
 	lock string
 }
 
+type lockKey struct {
+	reposID   int64
+	reposPath string
+}
+
+func (database *Database) loadCachedLockTokens(ctx context.Context) (map[lockKey]string, error) {
+	rows, err := database.sql.QueryContext(ctx, `SELECT repos_id, repos_relpath, lock_token FROM LOCK`)
+	if err != nil {
+		return nil, sqlError("list cached repository locks", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var locks map[lockKey]string
+	for rows.Next() {
+		var key lockKey
+		var token string
+		if err = rows.Scan(&key.reposID, &key.reposPath, &token); err != nil {
+			return nil, sqlError("scan cached repository lock", err)
+		}
+		if locks == nil {
+			locks = make(map[lockKey]string)
+		}
+		locks[key] = token
+	}
+	if err = rows.Err(); err != nil {
+		return nil, sqlError("iterate cached repository locks", err)
+	}
+	return locks, sqlError("close cached repository locks", rows.Close())
+}
+
 func (database *Database) Crawl(ctx context.Context, targetPath string, depth svn.Depth, reporter ra.Reporter) error {
 	return database.crawl(ctx, targetPath, depth, reporter, nil)
 }
@@ -40,14 +69,14 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 	// Reports are depth first: A/child must precede siblings such as A-copy.
 	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE WHERE wc_id = ? ORDER BY replace(local_relpath,'/',char(0))`, database.wcID)
 	if err != nil {
-		return err
+		return sqlError("query working-copy base nodes", err)
 	}
 	defer func() { _ = rows.Close() }()
 	var nodes []reportNode
 	for rows.Next() {
 		row := &nodeRow{}
 		if err := rows.Scan(&row.relpath, &row.opDepth, &row.reposID, &row.reposPath, &row.revision, &row.presence, &row.movedHere, &row.movedTo, &row.kind, &row.properties, &row.depth, &row.checksum, &row.symlinkTarget, &row.changedRevision, &row.changedDate, &row.changedAuthor, &row.translatedSize, &row.lastModified, &row.fileExternal); err != nil {
-			return err
+			return sqlError("scan working-copy base node", err)
 		}
 		if row.fileExternal && row.relpath != target {
 			continue
@@ -58,22 +87,25 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 		nodes = append(nodes, reportNode{row: row})
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
+		return sqlError("iterate working-copy base nodes", err)
 	}
 	if err := rows.Close(); err != nil {
+		return sqlError("close working-copy base query", err)
+	}
+	locks, err := database.loadCachedLockTokens(ctx)
+	if err != nil {
 		return err
 	}
 	for index := range nodes {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if update != nil {
-			if err := database.restoreMissing(ctx, nodes[index].row, update); err != nil {
+			if err = database.restoreMissing(ctx, nodes[index].row, update); err != nil {
 				return err
 			}
 		}
-		err := database.sql.QueryRowContext(ctx, `SELECT lock_token FROM LOCK WHERE repos_id = ? AND repos_relpath = ?`, nodes[index].row.reposID, nodes[index].row.reposPath).Scan(&nodes[index].lock)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
+		nodes[index].lock = locks[lockKey{reposID: nodes[index].row.reposID, reposPath: nodes[index].row.reposPath}]
 	}
 	// Matches libsvn_wc/adm_crawler.c: svn_wc_crawl_revisions6 always starts
 	// with set_path, even when the target is absent or linked.
@@ -92,7 +124,14 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 	}
 	depths := make(map[string]svn.Depth, len(nodes))
 	revisions := make(map[string]svn.Revnum, len(nodes))
+	reposPaths := make(map[string]string, len(nodes))
+	for _, item := range nodes {
+		reposPaths[item.row.relpath] = item.row.reposPath
+	}
 	for index, item := range nodes {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		row := item.row
 		reportPath := strings.TrimPrefix(strings.TrimPrefix(row.relpath, target), "/")
 		nodeDepth := svn.DepthInfinity
@@ -123,11 +162,12 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 		if row.presence == string(PresenceIncomplete) {
 			depths[row.relpath] = svn.DepthEmpty
 		}
-		parentReposPath := parentRepositoryPath(nodes, parent)
-		if row.relpath != "" && parentReposPath == "" {
+		parentReposPath, parentKnownPath := reposPaths[parent]
+		if row.relpath != "" && !parentKnownPath {
 			if err := database.sql.QueryRowContext(ctx, `SELECT repos_path FROM NODES_BASE WHERE wc_id=? AND local_relpath=?`, database.wcID, parent).Scan(&parentReposPath); err != nil {
-				return err
+				return sqlTargetError("read parent repository path for", parent, err)
 			}
+			reposPaths[parent] = parentReposPath
 		}
 		expectedReposPath := path.Join(parentReposPath, path.Base(row.relpath))
 		switched := row.relpath != "" && expectedReposPath != row.reposPath
@@ -193,7 +233,7 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 	}
 	switch {
 	case info.Kind == svn.NodeDir:
-		err = os.Mkdir(name, 0o755) //nolint:gosec // working-copy directory respects user umask
+		err = os.Mkdir(name, workingDirectoryMode)
 	case info.Checksum != nil:
 		err = db.installFile(ctx, row.relpath, "", opts.UseCommitTimes, true)
 	default:
@@ -204,11 +244,13 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 			err = db.Resolve(ctx, name)
 		} else {
 			// Removing the victim resolves text, but not a simultaneous property conflict.
-			if c.Data == nil || len(c.Data.Children) != 2 {
+			if c.Data == nil || len(c.Data.Children) != 2 || c.Data.Children[1] == nil {
 				return svn.ErrWCCorrupt
 			}
 			records := c.Data.Children[1]
-			records.Children = slices.DeleteFunc(records.Children, func(n *skel.Node) bool { return len(n.Children) > 0 && string(n.Children[0].Atom) == "text" })
+			records.Children = slices.DeleteFunc(records.Children, func(n *skel.Node) bool {
+				return n != nil && len(n.Children) > 0 && n.Children[0] != nil && bytes.Equal(n.Children[0].Atom, []byte("text"))
+			})
 			data, e := c.Data.MarshalBinary()
 			if e != nil {
 				return e
@@ -225,19 +267,11 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 				}
 			}
 			_, err = db.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET conflict_data=? WHERE wc_id=? AND local_relpath=?", data, db.wcID, row.relpath)
+			err = sqlTargetError("update restored conflict data for", row.relpath, err)
 		}
 	}
 	if err == nil && opts.Notify != nil {
 		opts.Notify(notify.Notify{Action: notify.ActionRestore, Path: name, Kind: info.Kind})
 	}
 	return err
-}
-
-func parentRepositoryPath(nodes []reportNode, relpath string) string {
-	for _, item := range nodes {
-		if item.row.relpath == relpath {
-			return item.row.reposPath
-		}
-	}
-	return ""
 }
