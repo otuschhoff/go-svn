@@ -1,3 +1,4 @@
+// Package ralocal provides Subversion access through file URLs and open local repositories.
 package ralocal
 
 import (
@@ -114,6 +115,8 @@ func (session *Session) readRoot(ctx context.Context, fullPath string, revision 
 	return session.repository.Root(ctx, revision)
 }
 
+// GetInheritedProps returns properties of readable ancestors in root-to-parent order.
+//
 // Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): svn_ra_local__get_inherited_props.
 // Ported from subversion/svnserve/serve.c (1.15.0): get_inherited_props.
 // Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_get_inherited_props.
@@ -152,6 +155,8 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 	return result, nil
 }
 
+// GetMergeinfo returns merge information for readable targets, keyed by session-relative path.
+//
 // Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): svn_ra_local__get_mergeinfo.
 // Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_get_mergeinfo2.
 // Ported from subversion/svnserve/serve.c (1.15.0): get_mergeinfo, mergeinfo_receiver.
@@ -164,9 +169,9 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 	// Apache filters only requested targets, not returned sources or descendants.
 	readable := fullPaths[:0]
 	for _, target := range fullPaths {
-		allowed, err := session.canRead(ctx, "/"+target)
-		if err != nil {
-			return nil, err
+		allowed, authzErr := session.canRead(ctx, "/"+target)
+		if authzErr != nil {
+			return nil, authzErr
 		}
 		if allowed {
 			readable = append(readable, target)
@@ -185,6 +190,8 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 	return result, nil
 }
 
+// GetLock returns the lock on a readable path, or nil if the path is unlocked.
+//
 // Ported from subversion/svnserve/serve.c (1.15.0): get_lock.
 func (session *Session) GetLock(ctx context.Context, name string) (*svn.Lock, error) {
 	fullPath := session.join(name)
@@ -194,6 +201,8 @@ func (session *Session) GetLock(ctx context.Context, name string) (*svn.Lock, er
 	return session.repository.GetLock(ctx, fullPath)
 }
 
+// GetLocks returns locks on readable paths within the requested depth.
+//
 // Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_get_locks2, get_locks_callback.
 func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Depth) (map[string]*svn.Lock, error) {
 	locks, err := session.repository.GetLocks(ctx, session.join(name), depth)

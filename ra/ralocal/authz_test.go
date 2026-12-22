@@ -53,7 +53,7 @@ func readFixture(t *testing.T) *Session {
 	repo, err := repos.Open(ctx, dir)
 	check(err)
 	for _, name := range []string{"trunk/a", "trunk/hidden/b", "trunk/hidden/open"} {
-		_, err := repo.Lock(ctx, name, newLockToken(), "alice", "", time.Time{}, false)
+		_, err = repo.Lock(ctx, name, newLockToken(), "alice", "", time.Time{}, false)
 		check(err)
 	}
 	session, err := NewSession(repo, clientRoot, clientRoot+"/trunk")
@@ -109,7 +109,7 @@ func TestAuthzReads(t *testing.T) {
 			if err != nil || rev != 2 {
 				t.Errorf("deleted %d: %v", rev, err)
 			}
-			s.SetAuthz(func(_ context.Context, path string, write, recursive bool) (bool, error) {
+			s.SetAuthz(func(_ context.Context, path string, _, _ bool) (bool, error) {
 				return path != "/trunk/hidden" || test.allow, nil
 			})
 			_, _, _, err = s.GetDir(ctx, target, 2, svn.DirentAll)
@@ -219,8 +219,8 @@ func TestAuthzLookupErrors(t *testing.T) {
 	if _, err := s.GetLocks(ctx, "", svn.DepthInfinity); !errors.Is(err, failure) {
 		t.Errorf("locks: %v", err)
 	}
-	if _, err := s.GetMergeinfo(ctx, []string{"hidden"}, 2, mergeinfo.InheritanceExplicit, false); !errors.Is(err, failure) {
-		t.Errorf("mergeinfo: %v", err)
+	if catalog, err := s.GetMergeinfo(ctx, []string{"", "hidden"}, 2, mergeinfo.InheritanceExplicit, false); !errors.Is(err, failure) || catalog != nil {
+		t.Errorf("mergeinfo after lookup failure: %v, %v", catalog, err)
 	}
 	s.SetAuthz(nil)
 	if d, err := s.Stat(ctx, "a", 2); err != nil || d == nil {
