@@ -32,7 +32,8 @@ func (session *Session) NodeMetadata(ctx context.Context, name string, revision 
 	if created < rev {
 		_, copied, err := root.ClosestCopy(ctx, full)
 		if err != nil {
-			return props, rev, nil
+			// Without copy history, only the requested revision is known to be reachable.
+			copied = rev
 		}
 		created = max(created, copied)
 	}

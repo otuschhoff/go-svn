@@ -15,6 +15,7 @@ type report struct {
 	rootURL string
 }
 
+// DoUpdate starts a report to update target to revision.
 func (session *Session) DoUpdate(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, sendCopyfrom bool, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
 	// svnserve/serve.c (1.15.0): only update calls must_have_access before accept_report.
 	allowed, err := session.canRead(ctx, "/"+session.join(target))
@@ -27,6 +28,7 @@ func (session *Session) DoUpdate(ctx context.Context, revision svn.Revnum, targe
 	return session.newReporter(ctx, revision, target, "", depth, true, sendCopyfrom, ignoreAncestry, editor)
 }
 
+// DoSwitch starts a report to switch target to another URL in the same repository.
 func (session *Session) DoSwitch(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, switchURL string, sendCopyfrom bool, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
 	source, ok := relativeURL(session.rootURL, switchURL)
 	if !ok {
@@ -35,10 +37,12 @@ func (session *Session) DoSwitch(ctx context.Context, revision svn.Revnum, targe
 	return session.newReporter(ctx, revision, target, "/"+source, depth, true, sendCopyfrom, ignoreAncestry, editor)
 }
 
+// DoStatus starts a status report without sending text deltas.
 func (session *Session) DoStatus(ctx context.Context, target string, revision svn.Revnum, depth svn.Depth, editor delta.Editor) (ra.Reporter, error) {
 	return session.newReporter(ctx, revision, target, "", depth, false, false, false, editor)
 }
 
+// DoDiff starts a report comparing target with versusURL at revision.
 func (session *Session) DoDiff(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, ignoreAncestry bool, textDeltas bool, versusURL string, editor delta.Editor) (ra.Reporter, error) {
 	source, ok := relativeURL(session.rootURL, versusURL)
 	if !ok {
@@ -73,6 +77,8 @@ func (r *report) LinkPath(ctx context.Context, name, rawURL string, revision svn
 	return r.Report.LinkPath(ctx, name, "/"+source, revision, depth, startEmpty, lockToken)
 }
 
+// Replay drives editor with the changes in a single revision under the session URL.
+//
 // Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): svn_ra_local__replay
 func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor) error {
 	if !revision.IsValid() || !lowWaterMark.IsValid() || editor == nil {
@@ -86,6 +92,8 @@ func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.R
 	return session.repository.Replay(ctx, current, session.base, lowWaterMark, sendDeltas, editor, session.authzRead())
 }
 
+// ReplayRange replays revisions from start through end, opening a new editor for each.
+//
 // Ported from subversion/libsvn_ra/ra_loader.c (1.15.0): replay_range_from_replays
 // libsvn_ra_local/ra_plugin.c: svn_ra_local__replay_range selects this fallback.
 func (session *Session) ReplayRange(ctx context.Context, start, end, low svn.Revnum, send bool, begin func(svn.Revnum, svn.Props) (delta.Editor, error), finish func(svn.Revnum, svn.Props, delta.Editor) error) error {
@@ -110,12 +118,13 @@ func (session *Session) ReplayRange(ctx context.Context, start, end, low svn.Rev
 		if err == nil {
 			err = finish(revision, props.Clone(), editor)
 		}
-		if err != nil {
-			if editor != nil {
-				_ = editor.AbortEdit(context.WithoutCancel(ctx))
-			}
-			return err
+		if err == nil {
+			continue
 		}
+		if editor != nil {
+			_ = editor.AbortEdit(context.WithoutCancel(ctx))
+		}
+		return err
 	}
 	return nil
 }
