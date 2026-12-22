@@ -20,3 +20,19 @@ func TestNormalizeClientIdentityMalformed(t *testing.T) {
 		t.Fatalf("malformed input changed: %q", got)
 	}
 }
+
+func TestCanonicalizeWireSortsOnlyAdjacentPropertyCommands(t *testing.T) {
+	const (
+		first     = "( change-file-prop ( 1:f 1:a ( ) ) ) "
+		second    = "( change-file-prop ( 1:f 1:b ( ) ) ) "
+		closeFile = "( close-file ( 1:f ( ) ) ) "
+		after     = "( change-dir-prop ( 1:d 1:c ( ) ) ) "
+	)
+	got, err := canonicalizeWire([]byte(second + first + closeFile + after))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := first + second + closeFile + after; string(got) != want {
+		t.Fatalf("canonicalizeWire() = %q, want %q", got, want)
+	}
+}
