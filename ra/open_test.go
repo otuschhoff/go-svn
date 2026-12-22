@@ -10,6 +10,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -33,7 +34,7 @@ func TestOpenUsesRegisteredScheme(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	if session.URL() != "ra-test://example.com/repo" {
 		t.Fatalf("URL = %q", session.URL())
 	}
@@ -68,7 +69,7 @@ func TestOpenUserDefaults(t *testing.T) {
 		if openErr != nil {
 			t.Fatal(openErr)
 		}
-		s.Close()
+		testutil.Close(t, s)
 	}
 	open(nil)
 	if got.Auth.NoAuthCache || got.Config != nil {

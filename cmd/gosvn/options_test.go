@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -36,7 +37,7 @@ func TestPartialWCCopy(t *testing.T) {
 	if _, err = db.Exec("UPDATE nodes SET presence='incomplete' WHERE local_relpath IN ('d/e','d/f')"); err != nil {
 		t.Fatal(err)
 	}
-	db.Close()
+	testutil.Close(t, db)
 	if got := filepath.ToSlash(runCLI(t, "ci", "-mprop", "wc")); !strings.Contains(got, "wc/d/e") || strings.Contains(got, "wc/d/f") {
 		t.Fatal(got)
 	}
@@ -667,7 +668,7 @@ func TestInterruptedUpdateAndAncestry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer testutil.Close(t, db)
 	files, err := filepath.Glob("other/.svn/pristine/*/*.svn-base")
 	if err != nil || len(files) != 1 {
 		t.Fatalf("%v %v", files, err)

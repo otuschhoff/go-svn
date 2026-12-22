@@ -9,14 +9,15 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestCommitEditorStreamsDeltaAndCommitInfo(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer closeTestStream(t, clientStream)
-	defer closeTestStream(t, serverStream)
+	defer testutil.Close(t, clientStream)
+	defer testutil.Close(t, serverStream)
 	session := &Session{
 		conn:          newConnection(clientStream, nil, "", "", false),
 		repositoryURL: "svn://host/repo",
@@ -33,7 +34,7 @@ func TestCommitEditorStreamsDeltaAndCommitInfo(t *testing.T) {
 	}
 	go func() {
 		serverDone <- serveCommitExchange(serverStream, content)
-		closeTestStream(t, serverStream)
+		testutil.Close(t, serverStream)
 	}()
 
 	var info *ra.CommitInfo
@@ -194,8 +195,8 @@ func TestParseCommitInfoRejectsMalformedDate(t *testing.T) {
 
 func TestCommitEditorEarlyErrorSendsAbort(t *testing.T) {
 	client, server := net.Pipe()
-	defer closeTestStream(t, client)
-	defer closeTestStream(t, server)
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: map[string]bool{}}
 	done := make(chan error, 1)
 	go func() {
@@ -250,8 +251,8 @@ func TestCommitEditorEarlyErrorSendsAbort(t *testing.T) {
 
 func TestCommitAbortReleasesConnection(t *testing.T) {
 	client, server := net.Pipe()
-	defer closeTestStream(t, client)
-	defer closeTestStream(t, server)
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: map[string]bool{}}
 	done := make(chan error, 1)
 	go func() {
@@ -305,8 +306,8 @@ func TestCommitAbortReleasesConnection(t *testing.T) {
 
 func TestCancelledCommitAbort(t *testing.T) {
 	client, server := net.Pipe()
-	defer closeTestStream(t, client)
-	defer closeTestStream(t, server)
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false)}
 	go func() {
 		reader, writer := NewReader(server), NewWriter(server)

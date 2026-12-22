@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	_ "github.com/otuschhoff/go-svn/ra/ralocal"
@@ -134,7 +135,7 @@ func TestCopyFromRepository(t *testing.T) {
 	}); statusErr != nil {
 		t.Fatal(statusErr)
 	}
-	db.Close()
+	testutil.Close(t, db)
 	if writeErr := os.WriteFile(child, []byte("changed"), 0o644); writeErr != nil {
 		t.Fatal(writeErr)
 	}
@@ -152,7 +153,7 @@ func TestCopyFromRepository(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer testutil.Close(t, db)
 	info, err := db.Info(ctx, filepath.Join(root, "old"))
 	if err != nil || info.CopyFromRevision != 1 {
 		t.Fatalf("peg: %+v %v", info, err)
@@ -198,7 +199,7 @@ func TestCommitTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer testutil.Close(t, db)
 	for name, want := range map[string]svn.Revnum{root: 0, a: 1, b: 1, other: svn.InvalidRevnum} {
 		info, err := db.Info(ctx, name)
 		if err != nil || info.Revision != want {
@@ -457,7 +458,7 @@ func TestRepositoryReadAndMutationSequence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer testutil.Close(t, database)
 	if database.RepositoryRoot() != localhostRoot {
 		t.Fatalf("relocated root=%q, want %q", database.RepositoryRoot(), localhostRoot)
 	}

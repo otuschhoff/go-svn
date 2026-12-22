@@ -133,7 +133,7 @@ func TestFileURLForms(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer session.Close()
+			defer testutil.Close(t, session)
 			if actual != test.want {
 				t.Fatalf("URL = %q, want %q", actual, test.want)
 			}
@@ -238,7 +238,7 @@ func TestReporterDeletePathRestoresCurrentNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 
 	ctx := context.Background()
 	initial := delta.NewTreeBuilder()
@@ -280,7 +280,7 @@ func TestReporterHonorsExcludedPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	ctx := context.Background()
 	tree := delta.NewTreeBuilder()
 	reporter, err := session.DoUpdate(ctx, 4, "", svn.DepthInfinity, true, false, tree)
@@ -324,7 +324,7 @@ func TestLogIncludesMergedRevisions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 
 	var entries []*svn.LogEntry
 	err = session.Log(context.Background(), ra.LogOptions{
@@ -378,7 +378,7 @@ func TestSwitchUsesRequestedRepositoryPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 
 	tree := delta.NewTreeBuilder()
 	reporter, err := session.DoSwitch(context.Background(), 4, "", svn.DepthInfinity, rootURL+"/branches/feature", true, false, tree)
@@ -463,7 +463,7 @@ func TestMergedFileRevisionsMatchSvnserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	localSession.Close()
+	testutil.Close(t, localSession)
 	if len(sourcePoints) != 2 {
 		t.Fatalf("merge changes = %v, source points = %v", mergeChanges, sourcePoints)
 	}
@@ -499,7 +499,7 @@ func TestReporterHonorsIgnoreAncestry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 
 	buildAtTwo := func() *delta.TreeBuilder {
 		tree := delta.NewTreeBuilder()
@@ -557,7 +557,7 @@ func fileRevisionTuples(t *testing.T, rawURL, name string) []fileRevisionTuple {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	var result []fileRevisionTuple
 	err = session.GetFileRevs(context.Background(), name, 0, svn.InvalidRevnum, true, func(_ context.Context, revision ra.FileRevision) error {
 		result = append(result, fileRevisionTuple{path: revision.Path, revision: revision.Revision, merged: revision.Merged})
@@ -625,7 +625,7 @@ func extractFixture(t *testing.T, number int) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer compressed.Close()
+	defer testutil.Close(t, compressed)
 	destination := t.TempDir()
 	reader := tar.NewReader(compressed)
 	for {

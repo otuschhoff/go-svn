@@ -7,6 +7,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/otuschhoff/go-svn/internal/testutil"
 )
 
 type retryListener struct {
@@ -44,7 +46,7 @@ func TestAcceptRetry(t *testing.T) {
 func TestAcceptResourceBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		conn, peer := net.Pipe()
-		peer.Close()
+		testutil.Close(t, peer)
 		l := &retryListener{first: syscall.EMFILE, conn: conn}
 		start := time.Now()
 		err := (&Server{MaxConnections: 1}).Serve(l)

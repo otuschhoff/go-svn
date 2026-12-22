@@ -25,11 +25,7 @@ func TestSplitTunnelCommand(t *testing.T) {
 }
 
 func TestProcessStreamCloseKillsUnresponsiveChild(t *testing.T) {
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	command := exec.Command(executable, "-test.run=^TestTunnelUnresponsiveHelper$") //nolint:gosec // Re-run this test binary with a fixed helper name.
+	command := exec.Command(os.Args[0], "-test.run=TestTunnelUnresponsiveHelper")
 	command.Env = append(os.Environ(), "GOSVN_UNRESPONSIVE_TUNNEL=1")
 	stdin, err := command.StdinPipe()
 	if err != nil {

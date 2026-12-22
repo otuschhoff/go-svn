@@ -7,13 +7,14 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestChangeRevProp2Wire(t *testing.T) {
 	client, server := net.Pipe()
-	defer closeTestStream(t, client)
-	defer closeTestStream(t, server)
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: map[string]bool{"atomic-revprops": true}}
 	done := make(chan error, 1)
 	go func() {
@@ -44,8 +45,8 @@ func TestChangeRevProp2Wire(t *testing.T) {
 
 func TestChangeRevProp2ExpectedAbsentWire(t *testing.T) {
 	client, server := net.Pipe()
-	defer closeTestStream(t, client)
-	defer closeTestStream(t, server)
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: map[string]bool{"atomic-revprops": true}}
 	done := make(chan error, 1)
 	go func() {
@@ -76,8 +77,8 @@ func TestChangeRevProp2ExpectedAbsentWire(t *testing.T) {
 
 func TestLockManyMixedResults(t *testing.T) {
 	client, server := net.Pipe()
-	defer closeTestStream(t, client)
-	defer closeTestStream(t, server)
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: make(map[string]bool)}
 	done := make(chan error, 1)
 	go func() {
@@ -130,8 +131,8 @@ func TestLockManyMixedResults(t *testing.T) {
 
 func TestLockFallsBackToSingleCommand(t *testing.T) {
 	client, server := net.Pipe()
-	defer closeTestStream(t, client)
-	defer closeTestStream(t, server)
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: make(map[string]bool)}
 	done := make(chan error, 1)
 	go func() {
@@ -175,8 +176,8 @@ func TestLockFallsBackToSingleCommand(t *testing.T) {
 
 func TestUnlockManyAndCallbackErrorDrain(t *testing.T) {
 	client, server := net.Pipe()
-	defer closeTestStream(t, client)
-	defer closeTestStream(t, server)
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: make(map[string]bool)}
 	done := make(chan error, 1)
 	go func() {

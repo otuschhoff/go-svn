@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
@@ -92,7 +93,7 @@ func startUpdate(t *testing.T) (net.Conn, <-chan error, func(string), func() ras
 	s := newServer(t)
 	s.MaxRequestSize = 4096
 	client, peer := net.Pipe()
-	t.Cleanup(func() { client.Close() })
+	t.Cleanup(func() { testutil.Close(t, client) })
 	client.SetDeadline(time.Now().Add(2 * time.Minute))
 	done := make(chan error, 1)
 	go func() { done <- s.ServeConn(t.Context(), peer, "") }()
@@ -190,7 +191,7 @@ func TestLargeReport(t *testing.T) {
 			case "malformed":
 				send("( set-path ( ) ) ")
 			}
-			client.Close()
+			testutil.Close(t, client)
 			select {
 			case <-done:
 			case <-time.After(5 * time.Second):
@@ -210,7 +211,7 @@ func TestReportClientAbort(t *testing.T) {
 			expect("target-rev")
 			switch response {
 			case "disconnect":
-				client.Close()
+				testutil.Close(t, client)
 				select {
 				case <-done:
 				case <-time.After(5 * time.Second):
@@ -232,7 +233,7 @@ func TestReportClientAbort(t *testing.T) {
 			send("( get-latest-rev ( ) ) ")
 			expect("success")
 			expect("success")
-			client.Close()
+			testutil.Close(t, client)
 			if err := <-done; err != nil && !errors.Is(err, io.EOF) {
 				t.Fatal(err)
 			}

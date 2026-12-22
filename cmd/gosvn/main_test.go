@@ -15,6 +15,7 @@ import (
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/internal/buildinfo"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
@@ -474,7 +475,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer db.Close()
+				defer testutil.Close(t, db)
 				lock, err := db.AcquireLock(ctx, src, -1)
 				if err != nil {
 					t.Fatal(err)

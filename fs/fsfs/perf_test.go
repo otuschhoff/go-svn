@@ -10,6 +10,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -23,7 +24,7 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 	}
 	f, err := Create(ctx, filepath.Join(b.TempDir(), "repo"), CreateOptions{})
 	check(err)
-	defer f.Close()
+	defer testutil.Close(b, f)
 	f.config.L2PPageSize = 8
 	data := bytes.Repeat([]byte("abcd"), 65536)
 	for rev := svn.Revnum(0); rev < 3; rev++ {

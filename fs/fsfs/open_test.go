@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -173,7 +174,7 @@ func extractFixture(t *testing.T, number int) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer compressed.Close()
+	defer testutil.Close(t, compressed)
 	destination := t.TempDir()
 	reader := tar.NewReader(compressed)
 	for {

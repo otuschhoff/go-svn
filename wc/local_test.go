@@ -9,12 +9,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestMoveMixedRevisions(t *testing.T) {
 	db := createTestWorkingCopy(t)
-	defer closeTestResource(t, db)
+	defer testutil.Close(t, db)
 	src, dst := filepath.Join(db.RootPath(), "src"), filepath.Join(db.RootPath(), "dst")
 	if err := os.MkdirAll(filepath.Join(src, "child"), 0o755); err != nil {
 		t.Fatal(err)
@@ -90,7 +91,7 @@ func TestLocalOperationsReferenceCompatible(t *testing.T) {
 	if openErr != nil {
 		t.Fatal(openErr)
 	}
-	defer closeTestResource(t, database)
+	defer testutil.Close(t, database)
 	deleteTree := filepath.Join(working, "delete-tree")
 	deleteChild := filepath.Join(deleteTree, "child")
 	if err := os.WriteFile(deleteChild, []byte("locally modified\n"), 0o644); err != nil {

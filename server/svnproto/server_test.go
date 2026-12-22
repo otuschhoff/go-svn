@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/rasvn"
@@ -81,7 +82,7 @@ func TestClientShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	if err = session.Reparent(ctx, url+"/trunk"); err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +133,7 @@ func TestCommandLogCode(t *testing.T) {
 func TestPipe(t *testing.T) {
 	s := newServer(t)
 	client, peer := net.Pipe()
-	defer client.Close()
+	defer testutil.Close(t, client)
 	client.SetDeadline(time.Now().Add(5 * time.Second))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -253,7 +254,7 @@ func TestLargeLockMany(t *testing.T) {
 	if err := c.handshake(t.Context(), newServer(t)); err != nil {
 		t.Fatal(err)
 	}
-	defer c.session.Close()
+	defer testutil.Close(t, c.session)
 	if err := c.commands(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -268,8 +269,8 @@ func TestHandshakeStringLimit(t *testing.T) {
 
 func TestDriveIdleTimeout(t *testing.T) {
 	server, client := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	c := timedConn{Conn: server, idle: 200 * time.Millisecond}
 	peer := editPeer{c: &connection{reader: rasvn.NewReader(&c), writer: rasvn.NewWriter(&c)}}
 	go io.Copy(io.Discard, client)

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server/svnproto"
 )
@@ -95,22 +96,21 @@ func TestListenOnce(t *testing.T) {
 	if err != nil {
 		t.Skipf("no IPv6 loopback: %v", err)
 	}
-	defer l.Close()
 	done := make(chan error, 1)
 	go func() { done <- serveConnections(ctx, &svnproto.Server{}, l, true, "", nil, nil) }()
 	conn, err := net.DialTimeout("tcp", l.Addr().String(), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(time.Second))
+	if deadlineErr := conn.SetDeadline(time.Now().Add(time.Second)); deadlineErr != nil {
+		testutil.Close(t, conn)
+		t.Fatal(deadlineErr)
+	}
 	var buf [10]byte
 	n, err := io.ReadFull(conn, buf[:])
+	testutil.Close(t, conn)
 	if err != nil || !strings.HasPrefix(string(buf[:n]), "( success ") {
 		t.Fatalf("%q: %v", buf[:n], err)
-	}
-	if err := conn.Close(); err != nil {
-		t.Fatal(err)
 	}
 	select {
 	case <-done:

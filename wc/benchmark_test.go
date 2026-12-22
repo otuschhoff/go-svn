@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra/inmem"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -22,7 +23,7 @@ func BenchmarkCheckout10kFiles(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer closeTestResource(b, session)
+	defer testutil.Close(b, session)
 	root := b.TempDir()
 	b.ReportAllocs()
 	b.ResetTimer()

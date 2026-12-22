@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/auth"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/server"
@@ -46,7 +47,7 @@ func TestCRAMClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	if rev, err := session.LatestRevision(ctx); err != nil || rev != 0 || calls != 2 {
 		t.Fatalf("latest %d, prompts %d: %v", rev, calls, err)
 	}
@@ -81,7 +82,7 @@ func TestMustHaveAccess(t *testing.T) {
 	if err := c.handshake(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	defer c.session.Close()
+	defer testutil.Close(t, c.session)
 	rules, err := authz.Parse(strings.NewReader("[/]\n* = r\néVE = rw\n[/denied]\n* =\n"), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +118,7 @@ func TestDemandRechecksAuthz(t *testing.T) {
 	if err := c.handshake(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}
-	defer c.session.Close()
+	defer testutil.Close(t, c.session)
 	out.Reset()
 	if err := c.mustHaveAccess(t.Context(), "/", false, false); !errors.Is(err, svn.ErrRANotAuthorized) || c.user != "alice" {
 		t.Fatalf("expected authenticated denial: %v", err)

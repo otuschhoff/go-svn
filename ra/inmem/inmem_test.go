@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/conformance"
 	"github.com/otuschhoff/go-svn/ra/inmem"
@@ -73,7 +74,7 @@ func TestWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 
 	var info *ra.CommitInfo
 	editor, err := session.GetCommitEditor(ctx, svn.Props{"svn:author": []byte("bob"), "svn:log": []byte("write")}, nil, false, func(value *ra.CommitInfo) error {
@@ -181,7 +182,7 @@ func TestCommitConsumesLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	var lock *svn.Lock
 	if lockErr := session.Lock(ctx, map[string]svn.Revnum{"file": 1}, "", false, func(_ string, value *svn.Lock, callbackErr error) error {
 		lock = value

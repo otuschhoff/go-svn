@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/fs/fsfs"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 )
 
 func physicalReport(b testing.TB) *Report {
@@ -14,7 +15,7 @@ func physicalReport(b testing.TB) *Report {
 	if err != nil {
 		b.Fatal(err)
 	}
-	b.Cleanup(func() { store.Close() })
+	b.Cleanup(func() { testutil.Close(b, store) })
 	tx, err := store.BeginTxn(ctx, 0)
 	if err != nil {
 		b.Fatal(err)

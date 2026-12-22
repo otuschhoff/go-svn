@@ -12,6 +12,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/wc"
 )
@@ -100,12 +101,12 @@ func TestUpgradeSQLite(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := db.DatabasePath()
-	db.Close()
+	testutil.Close(t, db)
 	sqlDB, err := sql.Open("sqlite", name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sqlDB.Close()
+	defer testutil.Close(t, sqlDB)
 	if _, err = sqlDB.Exec(`ALTER TABLE NODES DROP COLUMN inherited_props; PRAGMA user_version=29;
  INSERT INTO actual_node(wc_id,local_relpath,parent_relpath,conflict_old,conflict_working,conflict_new) VALUES(1,'f','','f.r1','f.mine','f.r2');
  INSERT INTO work_queue(work) VALUES(X'2829')`); err != nil {

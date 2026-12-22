@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -56,7 +57,7 @@ func TestEditorCodecRoundTrip(t *testing.T) {
 	for version := 0; version <= 2; version++ {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			r, w := io.Pipe()
-			defer closeTestStream(t, w)
+			defer testutil.Close(t, w)
 			got := delta.NewTreeBuilder()
 			var replies bytes.Buffer
 			done := make(chan error, 1)
@@ -68,7 +69,7 @@ func TestEditorCodecRoundTrip(t *testing.T) {
 				done <- err
 			}()
 			sendTree(t, NewEditor(NewWriter(w), version, nil))
-			closeTestStream(t, w)
+			testutil.Close(t, w)
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
@@ -85,9 +86,9 @@ func TestEditorCodecRoundTrip(t *testing.T) {
 func TestEditorCodecPendingFailure(t *testing.T) {
 	ctx := t.Context()
 	r, w := io.Pipe()
-	defer closeTestStream(t, w)
+	defer testutil.Close(t, w)
 	responses, replies := io.Pipe()
-	defer closeTestStream(t, responses)
+	defer testutil.Close(t, responses)
 	receiver := &failingEditor{err: svn.ErrIncorrectParams}
 	done := make(chan error, 1)
 	go func() {
@@ -95,7 +96,7 @@ func TestEditorCodecPendingFailure(t *testing.T) {
 		if closeErr := r.CloseWithError(err); closeErr != nil {
 			t.Error(closeErr)
 		}
-		closeTestStream(t, replies)
+		testutil.Close(t, replies)
 		done <- err
 	}()
 	var pending error
@@ -117,7 +118,7 @@ func TestEditorCodecPendingFailure(t *testing.T) {
 	if err := sender.AbortEdit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	closeTestStream(t, w)
+	testutil.Close(t, w)
 	if err := <-done; !errors.Is(err, receiver.err) || receiver.aborts != 1 {
 		t.Fatalf("receiver: %v, aborts %d", err, receiver.aborts)
 	}

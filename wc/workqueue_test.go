@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
@@ -37,7 +38,7 @@ func TestWorkItemReferenceGrammar(t *testing.T) {
 
 func TestWorkQueueReplayAndIdempotence(t *testing.T) {
 	database := createTestWorkingCopy(t)
-	defer closeTestResource(t, database)
+	defer testutil.Close(t, database)
 	root := database.RootPath()
 	if err := os.WriteFile(filepath.Join(root, "source"), []byte("source"), 0o644); err != nil {
 		t.Fatal(err)
@@ -72,7 +73,7 @@ func TestWorkQueueReplayAndIdempotence(t *testing.T) {
 
 func TestWorkQueueDirectoryRemoveFailureRetained(t *testing.T) {
 	db := createTestWorkingCopy(t)
-	defer closeTestResource(t, db)
+	defer testutil.Close(t, db)
 	if _, err := db.Enqueue(t.Context(), DirectoryRemoveWork("invalid\x00name", false)); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +86,7 @@ func TestWorkQueueDirectoryRemoveFailureRetained(t *testing.T) {
 
 func TestWorkQueueFailureRetained(t *testing.T) {
 	database := createTestWorkingCopy(t)
-	defer closeTestResource(t, database)
+	defer testutil.Close(t, database)
 	if _, err := database.Enqueue(context.Background(), WorkItem("unknown-operation")); err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +101,7 @@ func TestWorkQueueFailureRetained(t *testing.T) {
 
 func TestWorkQueueFileError(t *testing.T) {
 	database := createTestWorkingCopy(t)
-	defer closeTestResource(t, database)
+	defer testutil.Close(t, database)
 	if _, err := database.Enqueue(t.Context(), RecordFileInfoWork("missing")); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +113,7 @@ func TestWorkQueueFileError(t *testing.T) {
 
 func TestWorkQueueMalformedSkeleton(t *testing.T) {
 	database := createTestWorkingCopy(t)
-	defer closeTestResource(t, database)
+	defer testutil.Close(t, database)
 	if _, err := database.sql.ExecContext(t.Context(), `INSERT INTO WORK_QUEUE (work) VALUES (?)`, []byte("(")); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +140,7 @@ func TestWorkQueueCrashResumeAfterReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeTestResource(t, database)
+	defer testutil.Close(t, database)
 	if err := database.Cleanup(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +167,7 @@ func createTestWorkingCopy(t *testing.T) *Database {
 
 func TestResolveWorkPathRejectsSymlinkAncestor(t *testing.T) {
 	database := createTestWorkingCopy(t)
-	defer closeTestResource(t, database)
+	defer testutil.Close(t, database)
 	outside := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outside, "victim"), []byte("outside"), 0o644); err != nil {
 		t.Fatal(err)

@@ -2,19 +2,11 @@ package wc
 
 import (
 	"context"
-	"io"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
-
-func closeTestResource(t testing.TB, resource io.Closer) {
-	t.Helper()
-	if err := resource.Close(); err != nil {
-		t.Errorf("close %T: %v", resource, err)
-	}
-}
 
 func openTestSession(ctx context.Context, t *testing.T, rawURL string) ra.Session {
 	t.Helper()

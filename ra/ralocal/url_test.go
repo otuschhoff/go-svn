@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
@@ -130,10 +131,10 @@ func TestEscapedURLReparentAndSwitch(t *testing.T) {
 
 	session, _, err := ra.Open(ctx, repo.URL(), nil)
 	check(err)
-	defer session.Close()
+	defer testutil.Close(t, session)
 	child, actual, err := ra.Open(ctx, repo.URL()+"/%2520", nil)
 	check(err)
-	defer child.Close()
+	defer testutil.Close(t, child)
 	if actual != repo.URL()+"/%20" || child.URL() != actual || child.(*Session).base != "%20" {
 		t.Fatalf("file URL decoded twice: %q, %+v", actual, child)
 	}

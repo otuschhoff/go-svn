@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -87,7 +88,7 @@ func TestLatestRevisionAfterReparentToForbiddenRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	if err := session.Reparent(t.Context(), root); err != nil {
 		t.Fatal(err)
 	}

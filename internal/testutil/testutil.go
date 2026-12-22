@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,14 @@ func InstallAcceptingHook(t testing.TB, repoPath, name string) {
 	}
 	if err := os.WriteFile(filepath.Join(repoPath, "hooks", name), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Close reports cleanup errors without interrupting the remaining test cleanup.
+func Close(t testing.TB, resource io.Closer) {
+	t.Helper()
+	if err := resource.Close(); err != nil {
+		t.Errorf("close %T: %v", resource, err)
 	}
 }
 

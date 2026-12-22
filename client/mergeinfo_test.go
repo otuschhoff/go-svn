@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/repos"
@@ -56,7 +57,7 @@ func TestWorkingCopyMergeinfoInheritanceAndElision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer testutil.Close(t, database)
 	info, err := database.Info(ctx, child)
 	if err != nil {
 		t.Fatal(err)

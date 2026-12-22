@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	_ "github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/repos"
@@ -47,7 +48,7 @@ func TestCancelUnlockSVN(t *testing.T) {
 	defer s.Shutdown(t.Context())
 	dst, _, err := ra.Open(t.Context(), "svn://"+l.Addr().String()+"/repo", nil)
 	check(t, err)
-	defer dst.Close()
+	defer testutil.Close(t, dst)
 	m := mirror(t)
 	m.Destination = dst
 	ctx, cancel := context.WithCancel(t.Context())

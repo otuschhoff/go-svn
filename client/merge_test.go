@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
@@ -120,7 +121,7 @@ func TestMergeRangeAppliesChangesAndRecordsMergeinfo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer testutil.Close(t, database)
 	info, err := database.Info(ctx, working)
 	if err != nil || !strings.Contains(string(info.WorkingProperties[props.Mergeinfo]), "/source:2") {
 		t.Fatalf("mergeinfo = %q, error = %v", info.WorkingProperties[props.Mergeinfo], err)
@@ -264,7 +265,7 @@ func TestMergeRecordOnlyDryRunAndReverse(t *testing.T) {
 			t.Fatal(err)
 		}
 		info, infoErr := database.Info(ctx, working)
-		database.Close()
+		testutil.Close(t, database)
 		if infoErr != nil {
 			t.Fatal(infoErr)
 		}
@@ -481,7 +482,7 @@ func TestUpdateConflictReplay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer db.Close()
+		defer testutil.Close(t, db)
 		info, err := db.Info(ctx, bin)
 		if err != nil || info.Conflict == nil || info.Conflict.WorkingPath != "" {
 			t.Fatalf("binary conflict: %+v %v", info, err)
@@ -996,7 +997,7 @@ func TestMergeEditor(t *testing.T) {
 					t.Fatal(err)
 				}
 				info, err := db.Info(ctx, sub)
-				db.Close()
+				testutil.Close(t, db)
 				if err != nil || string(info.WorkingProperties["p"]) != "v" {
 					t.Fatalf("directory props: %v %v", info, err)
 				}
@@ -1161,7 +1162,11 @@ func TestAutomaticMergeUsesCommonHistoryAndEligibleRevisions(t *testing.T) {
 		if setPropertyErr := instance.SetProperty(ctx, working, props.Mergeinfo, []byte("/branch:3"), false); setPropertyErr != nil {
 			t.Fatal(setPropertyErr)
 		}
-		defer instance.SetProperty(ctx, working, props.Mergeinfo, nil, false)
+		defer func() {
+			if clearErr := instance.SetProperty(ctx, working, props.Mergeinfo, nil, false); clearErr != nil {
+				t.Error(clearErr)
+			}
+		}()
 		for _, peg := range []string{"", "@2"} {
 			revs, mergeinfoRevisionsErr := instance.MergeinfoRevisions(ctx, filepath.Join(old, "branch"), working+peg, svn.Revision{}, true, 1, svn.InvalidRevnum)
 			if mergeinfoRevisionsErr != nil || peg == "" && (len(revs) != 1 || revs[0] != 3) || peg != "" && len(revs) != 0 {

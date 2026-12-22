@@ -12,6 +12,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -19,7 +20,7 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 	ctx := t.Context()
 	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{ShardSize: 3})
 	txnOK(t, err)
-	defer f.Close()
+	defer testutil.Close(t, f)
 	data := bytes.Repeat([]byte("abcdef"), 50000)
 	cacheCommit(t, f, data, "/a", "/shared")
 	tx, err := f.BeginTxn(ctx, 1)
@@ -95,7 +96,7 @@ func TestCommitConfiguredPages(t *testing.T) {
 	txnOK(t, os.WriteFile(config, []byte("[io]\nl2p-page-size = 4\np2l-page-size = 1\n"), 0o644))
 	f, err := Open(ctx, repo)
 	txnOK(t, err)
-	defer f.Close()
+	defer testutil.Close(t, f)
 	data := make([]byte, 8192)
 	rng := rand.New(rand.NewPCG(1, 2))
 	for i := range data {
@@ -150,7 +151,7 @@ func TestCommitConfiguredPages(t *testing.T) {
 func TestTxnDeltaCleanupAndLazyChildren(t *testing.T) {
 	ctx := t.Context()
 	f := concurrentRepo(t)
-	defer f.Close()
+	defer testutil.Close(t, f)
 	cacheCommit(t, f, []byte("abc"), "/a", "/b")
 	tx, err := f.BeginTxn(ctx, 1)
 	txnOK(t, err)

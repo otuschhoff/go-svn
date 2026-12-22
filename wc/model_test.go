@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	_ "github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/svn"
@@ -72,7 +73,7 @@ func TestReferenceWorkingModel(t *testing.T) {
 	if openErr != nil {
 		t.Fatal(openErr)
 	}
-	defer closeTestResource(t, database)
+	defer testutil.Close(t, database)
 	if database.RootPath() != workingPath || database.RepositoryRoot() != repositoryURL || database.RepositoryUUID() == "" {
 		t.Fatalf("root metadata = %q, %q, %q", database.RootPath(), database.RepositoryRoot(), database.RepositoryUUID())
 	}
@@ -140,7 +141,7 @@ func TestReferenceWorkingModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	contents, err := io.ReadAll(pristine)
-	closeTestResource(t, pristine)
+	testutil.Close(t, pristine)
 	if err != nil || string(contents) != "beta\n" {
 		t.Fatalf("pristine = %q, error = %v", contents, err)
 	}
@@ -149,7 +150,7 @@ func TestReferenceWorkingModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	contents, err = io.ReadAll(translated)
-	closeTestResource(t, translated)
+	testutil.Close(t, translated)
 	if err != nil || string(contents) != "beta\r\n" {
 		t.Fatalf("translated text base = %q, error = %v", contents, err)
 	}
@@ -227,7 +228,7 @@ func TestReferenceWorkingModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := openTestSession(context.Background(), t, repositoryURL+"/trunk")
-	defer closeTestResource(t, session)
+	defer testutil.Close(t, session)
 	remoteStatuses := make(map[string]*Status)
 	err = database.Status(context.Background(), workingPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true, ShowUpdates: true, Session: session}, func(status *Status) error {
 		remoteStatuses[status.RelativePath] = status
@@ -282,7 +283,7 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 	if openErr != nil {
 		t.Fatal(openErr)
 	}
-	defer closeTestResource(t, database)
+	defer testutil.Close(t, database)
 	statuses := make(map[string]*Status)
 	if err := database.Status(context.Background(), workingPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *Status) error {
 		statuses[status.RelativePath] = status
@@ -316,7 +317,7 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 		t.Fatal(err)
 	}
 	linkTarget, err := io.ReadAll(translatedLink)
-	closeTestResource(t, translatedLink)
+	testutil.Close(t, translatedLink)
 	if err != nil || string(linkTarget) != "missing-target" {
 		t.Fatalf("translated special = %q, error = %v", linkTarget, err)
 	}
@@ -361,7 +362,7 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeTestResource(t, inheritedDatabase)
+	defer testutil.Close(t, inheritedDatabase)
 	inherited, err := inheritedDatabase.InheritedPropList(context.Background(), inheritedPath)
 	if err != nil {
 		t.Fatal(err)
@@ -379,7 +380,7 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeTestResource(t, sparse)
+	defer testutil.Close(t, sparse)
 	rootInfo, err := sparse.Info(context.Background(), sparsePath)
 	if err != nil || rootInfo.Depth != svn.DepthFiles {
 		t.Fatalf("sparse root = %#v, error = %v", rootInfo, err)
@@ -406,7 +407,7 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeTestResource(t, excluded)
+	defer testutil.Close(t, excluded)
 	dirInfo, err := excluded.Info(context.Background(), filepath.Join(excludedPath, "dir"))
 	if err != nil || dirInfo.Presence != PresenceExcluded {
 		t.Fatalf("explicitly excluded dir = %#v, error = %v", dirInfo, err)
@@ -427,11 +428,11 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = writable.Exec(`UPDATE NODES SET presence = 'incomplete' WHERE local_relpath = 'dir' AND op_depth = 0`); err != nil {
-		closeTestResource(t, writable)
+		testutil.Close(t, writable)
 		t.Fatal(err)
 	}
 	if _, err = writable.Exec(`INSERT INTO WC_LOCK (wc_id, local_dir_relpath, locked_levels) VALUES (1, '', -1)`); err != nil {
-		closeTestResource(t, writable)
+		testutil.Close(t, writable)
 		t.Fatal(err)
 	}
 	if err = writable.Close(); err != nil {
@@ -441,7 +442,7 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeTestResource(t, incomplete)
+	defer testutil.Close(t, incomplete)
 	incompleteInfo, err := incomplete.Info(context.Background(), filepath.Join(incompletePath, "dir"))
 	if err != nil || incompleteInfo.Presence != PresenceIncomplete {
 		t.Fatalf("incomplete dir = %#v, error = %v", incompleteInfo, err)
@@ -502,7 +503,7 @@ func TestReferenceConflicts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeTestResource(t, database)
+	defer testutil.Close(t, database)
 	fileInfo, err := database.Info(context.Background(), filepath.Join(workingPath, "file"))
 	if err != nil {
 		t.Fatal(err)

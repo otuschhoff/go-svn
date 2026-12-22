@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -59,7 +60,7 @@ func TestParseExternalsRejectsInvalidDefinitions(t *testing.T) {
 
 func TestRecordUpdateExternalsKeepsRegistrationsOnParseError(t *testing.T) {
 	db := createTestWorkingCopy(t)
-	defer closeTestResource(t, db)
+	defer testutil.Close(t, db)
 	ctx := t.Context()
 	if err := db.recordUpdateExternals(ctx, "", "trunk", []byte("^/lib vendor")); err != nil {
 		t.Fatal(err)

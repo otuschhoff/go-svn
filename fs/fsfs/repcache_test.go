@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -110,7 +111,7 @@ func TestRepCacheRows(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer db.Close()
+			defer testutil.Close(t, db)
 			var version, count int
 			if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 				t.Fatal(err)
@@ -225,7 +226,7 @@ func TestRepCachePublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer testutil.Close(t, db)
 	checkEmpty := func() {
 		t.Helper()
 		var count int
@@ -263,7 +264,7 @@ func TestRepCachePublication(t *testing.T) {
 
 func TestRepCacheFailedRollback(t *testing.T) {
 	f := concurrentRepo(t)
-	defer f.Close()
+	defer testutil.Close(t, f)
 	ctx := t.Context()
 	tx := &Transaction{filesystem: f}
 	txnOK(t, tx.cacheReps(ctx, nil))

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -42,7 +43,7 @@ func TestConnectionTimeouts(t *testing.T) {
 				s.WriteTimeout = timeout
 			}
 			client, peer := net.Pipe()
-			defer client.Close()
+			defer testutil.Close(t, client)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			done := make(chan error, 1)

@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -217,7 +218,7 @@ func TestOpenTxnWriters(t *testing.T) {
 	cmd.Env = append(os.Environ(), "GO_SVN_TEST_BUSY_REPO="+repo, "GO_SVN_TEST_BUSY_NAME="+tx.Name())
 	out, subErr := cmd.CombinedOutput()
 	err = s.MakeDir(ctx, "/lost")
-	wr.Close()
+	testutil.Close(t, wr)
 	txnOK(t, <-done)
 	if subErr != nil {
 		t.Fatalf("subprocess: %v: %s", subErr, out)

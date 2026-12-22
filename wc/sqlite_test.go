@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -38,12 +39,12 @@ func TestFormat32StatusWithoutPristineFile(t *testing.T) {
 	if _, err := database.sql.Exec(upgrade32 + "UPDATE SETTINGS SET store_pristine=0; UPDATE PRISTINE SET hydrated=0;"); err != nil {
 		t.Fatal(err)
 	}
-	closeTestResource(t, database)
+	testutil.Close(t, database)
 	database, err := Open(context.Background(), root, Options{AllowFormat32: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeTestResource(t, database)
+	defer testutil.Close(t, database)
 	if err := os.WriteFile(file, []byte("changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +65,7 @@ func TestDamagedDatabase(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			closeTestResource(t, db)
+			testutil.Close(t, db)
 			switch name {
 			case "missing":
 				err = os.Remove(db.path)
@@ -89,7 +90,7 @@ func TestCleanupLocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeTestResource(t, db)
+	defer testutil.Close(t, db)
 	if _, err := db.AcquireLock(ctx, root, -1); err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +137,7 @@ func TestOpenDatabaseFormat(t *testing.T) {
 			if database.Format() != test.format {
 				t.Fatalf("format = %d, want %d", database.Format(), test.format)
 			}
-			closeTestResource(t, database)
+			testutil.Close(t, database)
 		}
 	}
 }
@@ -157,12 +158,12 @@ func TestOpenDatabaseFormat32Writable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	closeTestResource(t, database)
+	testutil.Close(t, database)
 	database, err = OpenDatabase(context.Background(), databasePath, Options{AllowFormat32: true, Writable: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	closeTestResource(t, database)
+	testutil.Close(t, database)
 }
 
 func TestOpenReferenceWorkingCopy(t *testing.T) {
@@ -186,7 +187,7 @@ func TestOpenReferenceWorkingCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeTestResource(t, database)
+	defer testutil.Close(t, database)
 	if database.Format() != CurrentFormat {
 		t.Fatalf("format = %d, want %d", database.Format(), CurrentFormat)
 	}
