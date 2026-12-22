@@ -726,8 +726,8 @@ func (database *Database) addUnversioned(ctx context.Context, target string, opt
 		return database.visitStatusPath(ctx, target, localPath, entry, &options, statuses)
 	})
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
+		if ctxErr := ctx.Err(); errors.Is(err, ctxErr) {
+			return ctxErr
 		}
 		return fmt.Errorf("walk working copy %q: %w", target, err)
 	}
