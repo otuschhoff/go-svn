@@ -21,6 +21,46 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestTrustRoundTripperPreservesSchemeMismatch(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	target := mustURL(t, server.URL)
+	target.Scheme = "https"
+	client := &http.Client{Transport: &trustRoundTripper{
+		transport: &http.Transport{},
+		verifier:  &certificateVerifier{host: target.Hostname()},
+	}}
+	response, err := client.Get(target.String())
+	if err == nil {
+		_ = response.Body.Close()
+		t.Fatal("HTTPS request to plain HTTP succeeded")
+	}
+	if !errors.Is(err, http.ErrSchemeMismatch) {
+		t.Fatalf("expected net/http scheme mismatch, got %v", err)
+	}
+}
+
+func TestDiscoveryRedirectPreservesGetBodySentinel(t *testing.T) {
+	server := httptest.NewServer(http.RedirectHandler("/repo/", http.StatusMovedPermanently))
+	defer server.Close()
+	client := server.Client()
+	tr := &transport{client: client}
+	tr.installRedirectPolicy(client)
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodOptions, server.URL, strings.NewReader("body"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.GetBody = func() (io.ReadCloser, error) { return nil, http.ErrUseLastResponse }
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainAndClose(response)
+	if response.StatusCode != http.StatusMovedPermanently {
+		t.Fatalf("status = %d, want original redirect", response.StatusCode)
+	}
+}
+
 func TestTrustRequiresEveryFailure(t *testing.T) {
 	server := httptest.NewTLSServer(http.NotFoundHandler())
 	defer server.Close()

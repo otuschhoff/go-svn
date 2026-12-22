@@ -82,12 +82,12 @@ func (roundTripper *authRoundTripper) RoundTrip(original *http.Request) (*http.R
 			return response, nil
 		}
 		nextState, retry, chErr := roundTripper.handleChallenge(request, response, originKey, proxyKey, originState, proxyState, proxy, rejected)
-		if chErr != nil || !retry {
+		switch {
+		case chErr != nil || !retry:
 			return response, chErr
-		}
-		if proxy {
+		case proxy:
 			proxyState = nextState
-		} else {
+		default:
 			originState = nextState
 		}
 		if request, err = roundTripper.prepareRequest(original, originKey, proxyKey, originState, proxyState); err != nil {
@@ -285,16 +285,16 @@ func (roundTripper *authRoundTripper) state(key string) *authState {
 	if stored == nil {
 		return nil
 	}
-	copy := *stored
-	copy.challenge.parameters = cloneAuthParameters(stored.challenge.parameters)
-	return &copy
+	snapshot := *stored
+	snapshot.challenge.parameters = cloneStrings(stored.challenge.parameters)
+	return &snapshot
 }
 
 func (roundTripper *authRoundTripper) remember(key string, state *authState) {
 	roundTripper.mutex.Lock()
 	defer roundTripper.mutex.Unlock()
 	cloned := *state
-	cloned.challenge.parameters = cloneAuthParameters(state.challenge.parameters)
+	cloned.challenge.parameters = cloneStrings(state.challenge.parameters)
 	if _, exists := roundTripper.states[key]; !exists {
 		if len(roundTripper.states) >= maxAuthStates && len(roundTripper.stateOrder) > 0 {
 			evict := roundTripper.stateOrder[0]
@@ -305,14 +305,6 @@ func (roundTripper *authRoundTripper) remember(key string, state *authState) {
 		roundTripper.stateOrder = append(roundTripper.stateOrder, key)
 	}
 	roundTripper.states[key] = &cloned
-}
-
-func cloneAuthParameters(parameters map[string]string) map[string]string {
-	copy := make(map[string]string, len(parameters))
-	for name, value := range parameters {
-		copy[name] = value
-	}
-	return copy
 }
 
 func (roundTripper *authRoundTripper) applyNextNonce(response *http.Response, state *authState, proxy bool) {
@@ -334,11 +326,9 @@ func cloneAuthRequest(request *http.Request) (*http.Request, error) {
 		if request.GetBody == nil {
 			return nil, fmt.Errorf("%w: authenticated request body is not replayable", svn.ErrRADAVCreatingRequest)
 		}
-		body, err := request.GetBody()
-		if err != nil {
+		if err := replayRequestBody(clone, request.GetBody); err != nil {
 			return nil, err
 		}
-		clone.Body = body
 	}
 	return clone, nil
 }
@@ -472,11 +462,9 @@ func selectAuthChallenge(challenges []authChallenge) (authChallenge, bool) {
 		if challenge.scheme != "digest" || strings.EqualFold(challenge.parameters["userhash"], "true") {
 			continue
 		}
-		algorithm := strings.ToUpper(challenge.parameters["algorithm"])
-		if algorithm == "" {
-			algorithm = "MD5"
-		}
-		if algorithm != "MD5" && algorithm != "MD5-SESS" && algorithm != "SHA-256" && algorithm != "SHA-256-SESS" {
+		switch strings.ToUpper(challenge.parameters["algorithm"]) {
+		case "", "MD5", "MD5-SESS", "SHA-256", "SHA-256-SESS":
+		default:
 			continue
 		}
 		qop := challenge.parameters["qop"]

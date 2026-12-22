@@ -346,8 +346,8 @@ func TestAuthRoundTripperStateEvictionBound(t *testing.T) {
 type fixedAuthProvider struct{ credentials *auth.Credentials }
 
 func (provider fixedAuthProvider) Get(context.Context, auth.Kind, string, string) (*auth.Credentials, error) {
-	copy := *provider.credentials
-	return &copy, nil
+	credentials := *provider.credentials
+	return &credentials, nil
 }
 
 func (fixedAuthProvider) Save(context.Context, *auth.Credentials) error {

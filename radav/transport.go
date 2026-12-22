@@ -292,19 +292,19 @@ func (verifier *certificateVerifier) verifyConnection(state tls.ConnectionState)
 }
 
 func (roundTripper *trustRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	transport := roundTripper.transport
 	// TLS omits SNI for IP literals. A redirected IP cannot use the original
 	// host's fallback name or trust exceptions.
 	if host := request.URL.Hostname(); request.URL.Scheme == "https" && host != roundTripper.verifier.host && net.ParseIP(host) != nil {
-		transport := roundTripper.transport.Clone()
+		transport = transport.Clone()
 		transport.TLSClientConfig.InsecureSkipVerify = false
 		transport.TLSClientConfig.VerifyConnection = nil
 		transport.DisableKeepAlives = true
-		return transport.RoundTrip(request)
 	}
-	response, err := roundTripper.transport.RoundTrip(request)
+	response, err := transport.RoundTrip(request)
 	var trustErr *certificateTrustError
-	if err == nil || !errors.As(err, &trustErr) || trustErr.certificate == nil {
-		return response, err
+	if transport != roundTripper.transport || err == nil || !errors.As(err, &trustErr) || trustErr.certificate == nil {
+		return response, err //nolint:wrapcheck // net/http checks for a concrete tls.RecordHeaderError to report scheme mismatches.
 	}
 	certificate := base64.StdEncoding.EncodeToString(trustErr.certificate.Raw)
 	realm := serverRealm(request.URL)
@@ -323,13 +323,10 @@ func (roundTripper *trustRoundTripper) RoundTrip(request *http.Request) (*http.R
 		_ = roundTripper.verifier.auth.SaveCredentials(request.Context(), credentials)
 	}
 	retry := request.Clone(request.Context())
-	if request.GetBody != nil {
-		retry.Body, err = request.GetBody()
-		if err != nil {
-			return nil, err
-		}
+	if err := replayRequestBody(retry, request.GetBody); err != nil {
+		return nil, err
 	}
-	return roundTripper.transport.RoundTrip(retry)
+	return roundTripper.transport.RoundTrip(retry) //nolint:wrapcheck // Preserve net/http's tls.RecordHeaderError check on retry.
 }
 
 func (roundTripper *trustRoundTripper) credentials(ctx context.Context, realm, certificate string, failures uint32) (*auth.Credentials, error) {
@@ -363,15 +360,11 @@ func certificateFailures(err error) uint32 {
 		return auth.SSLTrustUnknownCA
 	}
 	var invalid x509.CertificateInvalidError
-	if errors.As(err, &invalid) {
-		switch invalid.Reason {
-		case x509.Expired:
-			now := time.Now()
-			if now.Before(invalid.Cert.NotBefore) {
-				return auth.SSLTrustNotYetValid
-			}
-			return auth.SSLTrustExpired
+	if errors.As(err, &invalid) && invalid.Reason == x509.Expired {
+		if time.Now().Before(invalid.Cert.NotBefore) {
+			return auth.SSLTrustNotYetValid
 		}
+		return auth.SSLTrustExpired
 	}
 	return auth.SSLTrustOther
 }
@@ -420,19 +413,28 @@ func (transport *transport) installRedirectPolicy(client *http.Client) {
 		}
 		request.Method = previous.Method
 		request.ContentLength = previous.ContentLength
-		if previous.GetBody != nil {
-			body, err := previous.GetBody()
-			if err != nil {
-				return err
-			}
-			request.Body = body
-			request.GetBody = previous.GetBody
+		if err := replayRequestBody(request, previous.GetBody); err != nil {
+			return err
 		}
 		if policy != nil {
 			return policy(request, via)
 		}
 		return nil
 	}
+}
+
+// Retain the body factory for subsequent authentication retries or redirects.
+func replayRequestBody(request *http.Request, getBody func() (io.ReadCloser, error)) error {
+	if getBody == nil {
+		return nil
+	}
+	body, err := getBody()
+	if err != nil {
+		return err
+	}
+	request.Body = body
+	request.GetBody = getBody
+	return nil
 }
 
 func splitAuthorityFiles(value string) []string {
