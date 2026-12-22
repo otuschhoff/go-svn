@@ -1,6 +1,8 @@
 package fsfs
 
 import (
+	"errors"
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -20,19 +22,25 @@ func lockFile(file *os.File) error {
 
 func tryLockFile(file *os.File) error {
 	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return err
+		return fmt.Errorf("try flock %s: %w", file.Name(), err)
 	}
-	return unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_WRLCK})
+	if err := unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_WRLCK}); err != nil {
+		return fmt.Errorf("try record lock on %s: %w", file.Name(), err)
+	}
+	return nil
 }
 
 func lockBusy(err error) bool {
-	return err == unix.EACCES || err == unix.EAGAIN || err == unix.EWOULDBLOCK
+	return errors.Is(err, unix.EACCES) || errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK)
 }
 
 func unlockFile(file *os.File) error {
 	// Both locks are also released by the deferred Close on any error.
 	if err := unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_UNLCK}); err != nil {
-		return err
+		return fmt.Errorf("release record lock on %s: %w", file.Name(), err)
 	}
-	return unix.Flock(int(file.Fd()), unix.LOCK_UN)
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_UN); err != nil {
+		return fmt.Errorf("release flock on %s: %w", file.Name(), err)
+	}
+	return nil
 }

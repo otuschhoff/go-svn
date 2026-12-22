@@ -4,6 +4,7 @@ package fsfs
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -18,7 +19,10 @@ func lockFile(file *os.File) error {
 }
 
 func tryLockFile(file *os.File) error {
-	return unix.FcntlFlock(file.Fd(), unix.F_SETLK, &unix.Flock_t{Type: unix.F_WRLCK})
+	if err := unix.FcntlFlock(file.Fd(), unix.F_SETLK, &unix.Flock_t{Type: unix.F_WRLCK}); err != nil {
+		return fmt.Errorf("try record lock on %s: %w", file.Name(), err)
+	}
+	return nil
 }
 
 func lockBusy(err error) bool {
@@ -26,5 +30,8 @@ func lockBusy(err error) bool {
 }
 
 func unlockFile(file *os.File) error {
-	return unix.FcntlFlock(file.Fd(), unix.F_SETLK, &unix.Flock_t{Type: unix.F_UNLCK, Whence: 0, Start: 0, Len: 0})
+	if err := unix.FcntlFlock(file.Fd(), unix.F_SETLK, &unix.Flock_t{Type: unix.F_UNLCK, Whence: 0, Start: 0, Len: 0}); err != nil {
+		return fmt.Errorf("release record lock on %s: %w", file.Name(), err)
+	}
+	return nil
 }

@@ -3,10 +3,24 @@ package fsfs
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestReadLockFileTruncatedHash(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "lock")
+	if err := os.WriteFile(name, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := readLockFile(name)
+	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrFSCorrupt || !errors.Is(err, svn.ErrIncompleteData) {
+		t.Fatalf("truncated lock: code = %v, error = %v", code, err)
+	}
+}
 
 func TestWithWriteLockSerializes(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "write-lock")

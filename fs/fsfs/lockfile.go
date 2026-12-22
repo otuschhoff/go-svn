@@ -3,6 +3,7 @@ package fsfs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -36,7 +37,7 @@ func (filesystem *FS) withRepoLock(ctx context.Context, base string, try bool, a
 			key, err = filepath.EvalSymlinks(key)
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("resolve repository lock key: %w", err)
 		}
 	}
 	key += ":" + base
@@ -46,7 +47,7 @@ func (filesystem *FS) withRepoLock(ctx context.Context, base string, try bool, a
 func withWriteLock(ctx context.Context, name string, action func() error) error {
 	key, err := filepath.Abs(name)
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve write lock path: %w", err)
 	}
 	return withKeyedLock(ctx, key, name, false, action)
 }
@@ -74,46 +75,61 @@ func withKeyedLock(ctx context.Context, key, name string, try bool, action func(
 	if try {
 		select {
 		case gate.busy <- struct{}{}:
-			defer func() { <-gate.busy }()
 		default:
 			return svn.ErrFSRepBeingWritten
 		}
 	} else {
 		select {
 		case gate.busy <- struct{}{}:
-			defer func() { <-gate.busy }()
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
+	defer func() { <-gate.busy }()
+	return withFileLock(ctx, name, try, action)
+}
+
+func withFileLock(ctx context.Context, name string, try bool, action func() error) (err error) {
 	flags := os.O_RDWR
 	if !try {
 		flags |= os.O_CREATE
-		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
-			return err
+		if mkdirErr := os.MkdirAll(filepath.Dir(name), 0o755); mkdirErr != nil { //nolint:gosec // FSFS directories use 0755 subject to umask.
+			return fmt.Errorf("create repository lock directory: %w", mkdirErr)
 		}
 	}
-	file, err := os.OpenFile(name, flags, 0o666)
+	file, err := os.OpenFile(name, flags, 0o666) //nolint:gosec // Repository-internal lock shared with native SVN writers.
 	if try && errors.Is(err, os.ErrNotExist) {
 		return svn.ErrFSNoSuchTransaction
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("open repository lock: %w", err)
 	}
-	defer file.Close()
-	if try {
-		if err := tryLockFile(file); err != nil {
-			if lockBusy(err) {
-				return svn.ErrFSRepBeingWritten
-			}
-			return err
+	defer func() {
+		if closeErr := file.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close repository lock: %w", closeErr)
 		}
-	} else if err := lockFile(file); err != nil {
+	}()
+	if err = acquireFileLock(file, try); err != nil {
 		return err
 	}
-	defer unlockFile(file)
-	if err := ctx.Err(); err != nil {
+	defer func() {
+		if unlockErr := unlockFile(file); err == nil {
+			err = unlockErr
+		}
+	}()
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	return action()
+}
+
+func acquireFileLock(file *os.File, try bool) error {
+	if !try {
+		return lockFile(file)
+	}
+	err := tryLockFile(file)
+	if lockBusy(err) {
+		return svn.ErrFSRepBeingWritten
+	}
+	return err
 }

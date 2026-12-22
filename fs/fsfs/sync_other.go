@@ -2,6 +2,14 @@
 
 package fsfs
 
-import "os"
+import (
+	"fmt"
+	"os"
+)
 
-func syncFile(f *os.File) error { return f.Sync() }
+func syncFile(f *os.File) error {
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync FSFS file: %w", err)
+	}
+	return nil
+}

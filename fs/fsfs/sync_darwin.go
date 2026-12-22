@@ -1,6 +1,8 @@
 package fsfs
 
 import (
+	"errors"
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -10,8 +12,12 @@ import (
 func syncFile(f *os.File) error {
 	for {
 		err := unix.Fsync(int(f.Fd()))
-		if err != unix.EINTR {
-			return err
+		if errors.Is(err, unix.EINTR) {
+			continue
 		}
+		if err != nil {
+			return fmt.Errorf("sync %s: %w", f.Name(), err)
+		}
+		return nil
 	}
 }
