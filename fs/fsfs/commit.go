@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -55,8 +57,16 @@ type commitBuilder struct {
 	reps        []*Representation
 }
 
-func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[string]string, keepLocks bool) (svn.Revnum, error) {
-	defer transaction.filesystem.Close()
+// Commit publishes the transaction as a new revision. A valid revision means
+// publication succeeded even if a later sync or cleanup returned an error.
+func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[string]string, keepLocks bool) (_ svn.Revnum, resultErr error) {
+	defer func() {
+		if closeErr := transaction.filesystem.Close(); resultErr == nil {
+			resultErr = closeErr
+		} else if closeErr != nil {
+			resultErr = errors.Join(resultErr, closeErr)
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return svn.InvalidRevnum, err
 	}
@@ -91,116 +101,27 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 			return err
 		}
 		if youngest != transaction.base {
-			if err := transaction.mergeYoungest(ctx, youngest); err != nil {
+			if err = transaction.mergeYoungest(ctx, youngest); err != nil {
 				return err
 			}
 		}
-		locked := make(map[string]*svn.Lock)
-		for nodePath, change := range transaction.changes {
-			if change.Kind == fsapi.ChangeReplace || change.Kind == fsapi.ChangeDelete && change.NodeKind == svn.NodeDir {
-				// Removing a directory also touches locked descendants.
-				locks, err := transaction.filesystem.GetLocks(ctx, nodePath, svn.DepthInfinity)
-				if err != nil {
-					return err
-				}
-				maps.Copy(locked, locks)
-				continue
-			}
-			lock, err := transaction.filesystem.GetLock(ctx, nodePath)
-			if err != nil {
-				return err
-			}
-			if lock != nil {
-				locked[nodePath] = lock
-			}
+		locked, err := transaction.commitLocks(ctx, lockTokens)
+		if err != nil {
+			return err
 		}
-		for nodePath, lock := range locked {
-			if err := fsaccess.CheckOwner(ctx, lock); err != nil {
-				return err
-			}
-			if lockTokens[nodePath] != lock.Token {
-				return fmt.Errorf("%w: %s", svn.ErrFSBadLockToken, nodePath)
-			}
+		builder := &commitBuilder{
+			transaction: transaction, revision: youngest + 1, nextItem: 3 + int64(len(transaction.entries)),
+			nodes: make(map[*txnNode]*commitNode), offset: transaction.protoSize,
+			physical: transaction.filesystem.format.Addressing == AddressingPhysical,
 		}
-		next := youngest + 1
-		builder := &commitBuilder{transaction: transaction, revision: next, nextItem: 3 + int64(len(transaction.entries)), nodes: make(map[*txnNode]*commitNode), offset: transaction.protoSize, physical: transaction.filesystem.format.Addressing == AddressingPhysical}
 		currentPath := filepath.Join(transaction.filesystem.path, "db", "current")
-		current := strconv.FormatInt(int64(next), 10) + "\n"
-		if transaction.filesystem.format.Number < 3 {
-			// transaction.c:3509: count even IDs of nodes deleted in the transaction.
-			builder.startNode, builder.startCopy = startNode, startCopy
-			node, copyID := startNode+uint64(transaction.nextNode), startCopy+uint64(transaction.nextCopy)
-			if node < startNode || copyID < startCopy {
-				return svn.ErrFSCorrupt
-			}
-			current = fmt.Sprintf("%d %s %s\n", next, strconv.FormatUint(node, 36), strconv.FormatUint(copyID, 36))
-		}
-		if transaction.filesystem.config.EnableRepSharing {
-			builder.props = make(map[string]repCandidate)
-		}
-		if err := builder.buildNode(ctx, transaction.root.node); err != nil {
-			return err
-		}
-		reps = builder.reps
-		changes, err := builder.buildChanges(ctx)
-		if err != nil {
-			return err
-		}
-		if builder.physical {
-			changes = fmt.Appendf(changes, "%d %d\n", builder.nodes[transaction.root.node].id.Item, builder.offset)
-		}
-		builder.addItem(1, p2lChanges, changes)
-		revisionData, err := builder.revisionSuffix()
-		if err != nil {
-			return err
-		}
-		revisionPath := transaction.filesystem.unpackedRevisionPath(next)
-		if err := os.MkdirAll(filepath.Dir(revisionPath), 0o755); err != nil {
-			return err
-		}
-		properties, err := transaction.Properties(ctx)
-		if err != nil {
-			return err
-		}
-		// transaction.c:3614-3630: flags are not revision properties.
-		delete(properties, "svn:check-ood")
-		delete(properties, "svn:check-locks")
-		if string(properties["svn:client-date"]) != "1" {
-			properties["svn:date"] = []byte(svn.FormatDate(time.Now().UTC()))
-		}
-		delete(properties, "svn:client-date")
-		revpropPath := transaction.filesystem.unpackedRevpropPath(next)
-		if err := os.MkdirAll(filepath.Dir(revpropPath), 0o750); err != nil {
-			return err
-		}
-		if err := writeHashAtomic(revpropPath, properties); err != nil {
-			return err
-		}
-		if err := transaction.finalize(revisionPath, revisionData, youngest); err != nil {
-			_ = os.Remove(revpropPath)
-			return err
-		}
-		if err := replaceFile(currentPath, []byte(current), 0o666); err != nil {
+		if err = builder.publish(ctx, currentPath, startNode, startCopy); err != nil {
 			return err
 		}
 		// libsvn_fs_fs/transaction.c:3916-3926. The rename publishes the revision,
 		// even if syncing the directory or cleaning up fails.
-		committed = next
-		syncDir := transaction.syncCurrentDir
-		if syncDir == nil {
-			syncDir = syncDirectory
-		}
-		if err := syncDir(filepath.Dir(currentPath)); err != nil {
-			return err
-		}
-		if !keepLocks {
-			for nodePath := range locked {
-				digest := lockDigest(nodePath)
-				_ = os.Remove(transaction.filesystem.lockPath(digest))
-				_ = transaction.filesystem.updateLockParents(nodePath, digest, false)
-			}
-		}
-		return transaction.removeData()
+		committed, reps = builder.revision, builder.reps
+		return transaction.finishCommit(currentPath, locked, keepLocks)
 	})
 	if err == nil && transaction.filesystem.config.EnableRepSharing {
 		err = transaction.cacheReps(context.WithoutCancel(ctx), reps)
@@ -208,64 +129,191 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 	return committed, err
 }
 
+func (transaction *Transaction) commitLocks(ctx context.Context, lockTokens map[string]string) (map[string]*svn.Lock, error) {
+	locked := make(map[string]*svn.Lock)
+	for nodePath, change := range transaction.changes {
+		if change.Kind == fsapi.ChangeReplace || change.Kind == fsapi.ChangeDelete && change.NodeKind == svn.NodeDir {
+			// Removing a directory also touches locked descendants.
+			locks, err := transaction.filesystem.GetLocks(ctx, nodePath, svn.DepthInfinity)
+			if err != nil {
+				return nil, err
+			}
+			maps.Copy(locked, locks)
+			continue
+		}
+		lock, err := transaction.filesystem.GetLock(ctx, nodePath)
+		if err != nil {
+			return nil, err
+		}
+		if lock != nil {
+			locked[nodePath] = lock
+		}
+	}
+	return locked, validateCommitLocks(ctx, locked, lockTokens)
+}
+
+func validateCommitLocks(ctx context.Context, locked map[string]*svn.Lock, lockTokens map[string]string) error {
+	for nodePath, lock := range locked {
+		if err := fsaccess.CheckOwner(ctx, lock); err != nil {
+			return err
+		}
+		if lockTokens[nodePath] != lock.Token {
+			return svn.NewError(svn.ErrFSBadLockToken, svn.ErrFSBadLockToken.Error()+": "+nodePath)
+		}
+	}
+	return nil
+}
+
+func (builder *commitBuilder) publish(ctx context.Context, currentPath string, startNode, startCopy uint64) error {
+	transaction := builder.transaction
+	current := strconv.FormatInt(int64(builder.revision), 10) + "\n"
+	if transaction.filesystem.format.Number < legacyTxnFormatCutoff {
+		// transaction.c:3509: count even IDs of nodes deleted in the transaction.
+		builder.startNode, builder.startCopy = startNode, startCopy
+		if transaction.nextNode < 0 || transaction.nextCopy < 0 {
+			return svn.ErrFSCorrupt
+		}
+		node, copyID := startNode+uint64(transaction.nextNode), startCopy+uint64(transaction.nextCopy)
+		if node < startNode || copyID < startCopy {
+			return svn.ErrFSCorrupt
+		}
+		current = fmt.Sprintf("%d %s %s\n", builder.revision, strconv.FormatUint(node, 36), strconv.FormatUint(copyID, 36))
+	}
+	if transaction.filesystem.config.EnableRepSharing {
+		builder.props = make(map[string]repCandidate)
+	}
+	if err := builder.buildNode(ctx, transaction.root.node); err != nil {
+		return err
+	}
+	changes := builder.buildChanges(ctx)
+	if builder.physical {
+		changes = fmt.Appendf(changes, "%d %d\n", builder.nodes[transaction.root.node].id.Item, builder.offset)
+	}
+	builder.addItem(1, p2lChanges, changes)
+	revisionData, err := builder.revisionSuffix()
+	if err != nil {
+		return err
+	}
+	if err := transaction.writeRevision(ctx, builder.revision, revisionData); err != nil {
+		return err
+	}
+	return replaceFile(currentPath, []byte(current), txnFileMode)
+}
+
+func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revnum, revisionData []byte) error {
+	revisionPath := transaction.filesystem.unpackedRevisionPath(next)
+	if err := os.MkdirAll(filepath.Dir(revisionPath), 0o755); err != nil { //nolint:gosec // Revision shards must remain traversable by read-only repository users, subject to umask.
+		return fmt.Errorf("create revision shard: %w", err)
+	}
+	properties, err := transaction.Properties(ctx)
+	if err != nil {
+		return err
+	}
+	// transaction.c:3614-3630: flags are not revision properties.
+	delete(properties, "svn:check-ood")
+	delete(properties, "svn:check-locks")
+	if string(properties["svn:client-date"]) != "1" {
+		properties["svn:date"] = []byte(svn.FormatDate(time.Now().UTC()))
+	}
+	delete(properties, "svn:client-date")
+	revpropPath := transaction.filesystem.unpackedRevpropPath(next)
+	if err := os.MkdirAll(filepath.Dir(revpropPath), 0o750); err != nil {
+		return fmt.Errorf("create revision property shard: %w", err)
+	}
+	if err := writeHashAtomic(revpropPath, properties); err != nil {
+		return err
+	}
+	if err := transaction.finalize(revisionPath, revisionData, next-1); err != nil {
+		_ = os.Remove(revpropPath)
+		return err
+	}
+	return nil
+}
+
+func (transaction *Transaction) finishCommit(currentPath string, locked map[string]*svn.Lock, keepLocks bool) error {
+	syncDir := transaction.syncCurrentDir
+	if syncDir == nil {
+		syncDir = syncDirectory
+	}
+	if err := syncDir(filepath.Dir(currentPath)); err != nil {
+		return err
+	}
+	if !keepLocks {
+		for nodePath := range locked {
+			digest := lockDigest(nodePath)
+			_ = os.Remove(transaction.filesystem.lockPath(digest))
+			_ = transaction.filesystem.updateLockParents(nodePath, digest, false)
+		}
+	}
+	return transaction.removeData()
+}
+
 // transaction.c: write_final_rev. Append only metadata and publish the
 // synced protorev before advancing current.
-func (t *Transaction) finalize(dest string, suffix []byte, previous svn.Revnum) (err error) {
+func (transaction *Transaction) finalize(dest string, suffix []byte, previous svn.Revnum) error {
 	// libsvn_fs_fs/transaction.c:3890-3895, util.c:631: inherit the previous revision (possibly packed).
-	ref, _, _, err := t.filesystem.revisionPath(previous)
+	ref, _, _, err := transaction.filesystem.revisionPath(previous)
 	if err != nil {
 		return err
 	}
 	perms, err := os.Stat(ref)
 	if err != nil {
-		return err
+		return fmt.Errorf("stat previous revision: %w", err)
 	}
-	name := t.protorevPath()
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0)
+	name := transaction.protorevPath()
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0) //nolint:gosec // protorevPath derives this path from the repository and transaction ID.
 	if err != nil {
-		return err
+		return fmt.Errorf("open prototype revision: %w", err)
 	}
 	info, err := f.Stat()
 	if err != nil {
-		f.Close()
-		return err
+		return closeProto(f, fmt.Errorf("stat prototype revision: %w", err))
 	}
-	if err = t.prepareProto(f, info.Size()); err != nil {
-		f.Close()
-		return err
+	if err = transaction.prepareProto(f, info.Size()); err != nil {
+		return closeProto(f, err)
 	}
-	if _, err = f.Write(suffix); err == nil {
-		err = f.Chmod(perms.Mode().Perm())
-	}
-	if err == nil {
+	if _, err = f.Write(suffix); err != nil {
+		err = fmt.Errorf("append revision metadata: %w", err)
+	} else if err = f.Chmod(perms.Mode().Perm()); err != nil {
+		err = fmt.Errorf("set revision permissions: %w", err)
+	} else {
 		err = syncFile(f)
 	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
+	if err = closeProto(f, err); err == nil {
 		err = svnio.Rename(name, dest)
 	}
 	if err != nil {
 		_ = os.Chmod(name, info.Mode().Perm())
-		_ = os.Truncate(name, t.protoSize)
+		_ = os.Truncate(name, transaction.protoSize)
 		return err
 	}
 	return syncDirectory(filepath.Dir(dest))
 }
 
-func (b *commitBuilder) nextNumber() int64 {
-	if b.physical {
-		return b.offset
+func closeProto(f *os.File, err error) error {
+	closeErr := f.Close()
+	if closeErr == nil {
+		return err
 	}
-	n := b.nextItem
-	b.nextItem++
+	closeErr = fmt.Errorf("close prototype revision: %w", closeErr)
+	if err != nil {
+		return errors.Join(err, closeErr)
+	}
+	return closeErr
+}
+
+func (builder *commitBuilder) nextNumber() int64 {
+	if builder.physical {
+		return builder.offset
+	}
+	n := builder.nextItem
+	builder.nextItem++
 	return n
 }
 
-func (b *commitBuilder) addItem(number int64, kind uint64, data []byte) {
-	b.items = append(b.items, &revisionItem{number: number, kind: kind, data: data})
-	b.offset += int64(len(data))
+func (builder *commitBuilder) addItem(number int64, kind uint64, data []byte) {
+	builder.items = append(builder.items, &revisionItem{number: number, kind: kind, data: data})
+	builder.offset += int64(len(data))
 }
 
 func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) error {
@@ -276,27 +324,7 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 	builder.nodes[node] = info
 	var err error
 	if node.kind == svn.NodeDir && node.childrenWritten {
-		for _, name := range sortedTxnChildren(node.children) {
-			if node.children[name].dirty {
-				if err := builder.buildNode(ctx, node.children[name]); err != nil {
-					return err
-				}
-			}
-		}
-		var directory bytes.Buffer
-		values := make(svn.Props, len(node.children))
-		for name, child := range node.children {
-			childID := child.baseNode.ID
-			if childInfo := builder.nodes[child]; childInfo != nil {
-				childID = childInfo.id
-			}
-			values[name] = []byte(child.kind.String() + " " + childID.String())
-		}
-		if err := hashfile.Write(&directory, values); err != nil {
-			return err
-		}
-
-		info.text, err = builder.container(ctx, node, p2lDirRepresentation, directory.Bytes())
+		info.text, err = builder.buildDirectory(ctx, node)
 		if err != nil {
 			return err
 		}
@@ -308,22 +336,16 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 		info.text = &rep
 	}
 	if node.propsModified {
-		info.properties = nil
-		if len(node.properties) != 0 {
-			var properties bytes.Buffer
-			if err := hashfile.Write(&properties, node.properties); err != nil {
-				return err
-			}
-			kind := uint64(p2lFileProperties)
-			if node.kind == svn.NodeDir {
-				kind = p2lDirProperties
-			}
-			info.properties, err = builder.container(ctx, node, kind, properties.Bytes())
-			if err != nil {
-				return err
-			}
+		info.properties, err = builder.buildProperties(ctx, node)
+		if err != nil {
+			return err
 		}
 	}
+	builder.addNode(node, info)
+	return nil
+}
+
+func (builder *commitBuilder) addNode(node *txnNode, info *commitNode) {
 	if builder.props != nil {
 		for _, r := range []*Representation{info.text, info.properties} {
 			if r != nil && r.SHA1 != "" && r.Revision == builder.revision {
@@ -345,7 +367,49 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 	info.id = ID{Node: nodeID, Copy: copyID, Revision: builder.revision, Item: item}
 
 	builder.addItem(item, p2lNodeRevision, builder.nodeRecord(node, info))
-	return nil
+}
+
+func (builder *commitBuilder) buildDirectory(ctx context.Context, node *txnNode) (*Representation, error) {
+	for _, name := range sortedTxnChildren(node.children) {
+		child := node.children[name]
+		if !child.dirty {
+			continue
+		}
+		if err := builder.buildNode(ctx, child); err != nil {
+			return nil, err
+		}
+	}
+	var directory bytes.Buffer
+	values := make(svn.Props, len(node.children))
+	for name, child := range node.children {
+		values[name] = []byte(child.kind.String() + " " + builder.nodeID(child).String())
+	}
+	if err := hashfile.Write(&directory, values); err != nil {
+		return nil, err
+	}
+	return builder.container(ctx, node, p2lDirRepresentation, directory.Bytes())
+}
+
+func (builder *commitBuilder) buildProperties(ctx context.Context, node *txnNode) (*Representation, error) {
+	if len(node.properties) == 0 {
+		return nil, nil
+	}
+	var properties bytes.Buffer
+	if err := hashfile.Write(&properties, node.properties); err != nil {
+		return nil, err
+	}
+	kind := uint64(p2lFileProperties)
+	if node.kind == svn.NodeDir {
+		kind = p2lDirProperties
+	}
+	return builder.container(ctx, node, kind, properties.Bytes())
+}
+
+func (builder *commitBuilder) nodeID(node *txnNode) ID {
+	if info := builder.nodes[node]; info != nil {
+		return info.id
+	}
+	return node.baseNode.ID
 }
 
 func (builder *commitBuilder) nodeRecord(node *txnNode, info *commitNode) []byte {
@@ -387,7 +451,7 @@ func formatRepresentation(representation *Representation) string {
 	return fmt.Sprintf("%d %d %d %d %s %s %s", representation.Revision, representation.Item, representation.Length, representation.ExpandedSize, representation.MD5, sha1Value, uniquifier)
 }
 
-func (builder *commitBuilder) buildChanges(ctx context.Context) ([]byte, error) {
+func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
 	paths := make([]string, 0, len(builder.transaction.changes))
 	for nodePath := range builder.transaction.changes {
 		paths = append(paths, nodePath)
@@ -400,17 +464,13 @@ func (builder *commitBuilder) buildChanges(ctx context.Context) ([]byte, error) 
 		if id == "" {
 			id = "0.0.r0/2"
 			if node, _, err := builder.transaction.root.lookup(ctx, nodePath); err == nil && node != nil {
-				if info := builder.nodes[node]; info != nil {
-					id = info.id.String()
-				} else {
-					id = node.baseNode.ID.String()
-				}
+				id = builder.nodeID(node).String()
 			}
 		}
 		builder.transaction.writeChange(&data, id, change)
 	}
 	fmt.Fprintln(&data)
-	return data.Bytes(), nil
+	return data.Bytes()
 }
 
 func (builder *commitBuilder) revisionSuffix() ([]byte, error) {
@@ -449,11 +509,12 @@ func (builder *commitBuilder) revisionSuffix() ([]byte, error) {
 	data.Write(p2l)
 	l2pDigest, p2lDigest := md5.Sum(l2p), md5.Sum(p2l)
 	footer := fmt.Sprintf("%d %x %d %x", l2pOffset, l2pDigest, p2lOffset, p2lDigest)
-	if len(footer) > 255 {
-		return nil, fmt.Errorf("%w: logical footer is too long", svn.ErrFSCorrupt)
+	footerSize := len(footer)
+	if footerSize > 255 {
+		return nil, svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.Error()+": logical footer is too long")
 	}
 	data.WriteString(footer)
-	data.WriteByte(byte(len(footer)))
+	data.WriteByte(byte(footerSize))
 	return data.Bytes(), nil
 }
 
@@ -468,11 +529,11 @@ func encodeL2P(revision svn.Revnum, locations map[int64]int64, pageSize int64) [
 	pages := maximum/pageSize + 1
 	var index, page bytes.Buffer
 	index.WriteString("L2P-INDEX\n")
-	writeUnsigned(&index, uint64(revision))
-	writeUnsigned(&index, uint64(pageSize))
+	writeUnsigned(&index, int64(revision))
+	writeUnsigned(&index, pageSize)
 	writeUnsigned(&index, 1)
-	writeUnsigned(&index, uint64(pages))
-	writeUnsigned(&index, uint64(pages))
+	writeUnsigned(&index, pages)
+	writeUnsigned(&index, pages)
 	for first := int64(0); first <= maximum; first += pageSize {
 		size := min(pageSize, maximum+1-first)
 		start := page.Len()
@@ -485,8 +546,8 @@ func encodeL2P(revision svn.Revnum, locations map[int64]int64, pageSize int64) [
 			writeSigned(&page, current-previous)
 			previous = current
 		}
-		writeUnsigned(&index, uint64(page.Len()-start))
-		writeUnsigned(&index, uint64(size))
+		writeUnsigned(&index, int64(page.Len()-start))
+		writeUnsigned(&index, size)
 	}
 	index.Write(page.Bytes())
 	return index.Bytes()
@@ -497,49 +558,41 @@ func encodeP2L(revision svn.Revnum, dataSize int64, entries []p2lEntry, pageSize
 	entries = append(entries, p2lEntry{offset: dataSize, size: pages*pageSize - dataSize, revision: revision})
 	var index, page bytes.Buffer
 	index.WriteString("P2L-INDEX\n")
-	writeUnsigned(&index, uint64(revision))
-	writeUnsigned(&index, uint64(dataSize))
-	writeUnsigned(&index, uint64(pageSize))
-	writeUnsigned(&index, uint64(pages))
+	writeUnsigned(&index, int64(revision))
+	writeUnsigned(&index, dataSize)
+	writeUnsigned(&index, pageSize)
+	writeUnsigned(&index, pages)
 	start, end := 0, pageSize
 	lastCompound, lastRevision := int64(0), int64(revision)
 	for _, entry := range entries {
 		// index.c:2043-2063: an item belongs to the page where it ends.
 		for entry.offset+entry.size > end {
-			writeUnsigned(&index, uint64(page.Len()-start))
+			writeUnsigned(&index, int64(page.Len()-start))
 			start = page.Len()
 			end += pageSize
 		}
 		if page.Len() == start {
-			writeUnsigned(&page, uint64(entry.offset))
+			writeUnsigned(&page, entry.offset)
 			lastCompound, lastRevision = 0, int64(revision)
 		}
-		writeUnsigned(&page, uint64(entry.size))
-		compound := entry.item*8 + int64(entry.kind)
+		writeUnsigned(&page, entry.size)
+		compound := entry.item*8 + int64(entry.kind) //nolint:gosec // FSFS reserves the low three bits for the item kind (0 through 6).
 		writeSigned(&page, compound-lastCompound)
 		writeSigned(&page, int64(entry.revision)-lastRevision)
-		writeUnsigned(&page, uint64(entry.checksum))
+		writeUnsigned(&page, int64(entry.checksum))
 		lastCompound, lastRevision = compound, int64(entry.revision)
 	}
-	writeUnsigned(&index, uint64(page.Len()-start))
+	writeUnsigned(&index, int64(page.Len()-start))
 	index.Write(page.Bytes())
 	return index.Bytes()
 }
 
-func writeUnsigned(writer *bytes.Buffer, value uint64) {
-	for value >= 0x80 {
-		writer.WriteByte(byte(value) | 0x80)
-		value >>= 7
-	}
-	writer.WriteByte(byte(value))
+func writeUnsigned(writer *bytes.Buffer, value int64) {
+	writer.Write(binary.AppendUvarint(writer.AvailableBuffer(), uint64(value))) //nolint:gosec // FSFS index counts, sizes, revisions and offsets are nonnegative.
 }
 
 func writeSigned(writer *bytes.Buffer, value int64) {
-	encoded := uint64(value << 1)
-	if value < 0 {
-		encoded = uint64(-value<<1 - 1)
-	}
-	writeUnsigned(writer, encoded)
+	writer.Write(binary.AppendVarint(writer.AvailableBuffer(), value))
 }
 
 func sortedTxnChildren(children map[string]*txnNode) []string {
@@ -552,7 +605,7 @@ func sortedTxnChildren(children map[string]*txnNode) []string {
 }
 
 // transaction.c:3091: global base-36 IDs before format 3, revision-local thereafter.
-func (b *commitBuilder) permanentIDPart(temporary string, start uint64) string {
+func (builder *commitBuilder) permanentIDPart(temporary string, start uint64) string {
 	counter := strings.TrimPrefix(temporary, "_")
 	if counter == "" {
 		counter = "0"
@@ -562,7 +615,7 @@ func (b *commitBuilder) permanentIDPart(temporary string, start uint64) string {
 		return strconv.FormatUint(start+n, 36)
 	}
 	// Apache libsvn_fs_fs/id.c:171-175 uses a base-36 counter but a decimal revision.
-	return counter + "-" + strconv.FormatInt(int64(b.revision), 10)
+	return counter + "-" + strconv.FormatInt(int64(builder.revision), 10)
 }
 
 func (filesystem *FS) unpackedRevisionPath(revision svn.Revnum) string {
