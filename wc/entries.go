@@ -186,20 +186,17 @@ func upgradeEntries(ctx context.Context, root string, format int, cb *ra.Callbac
 	self := entries[""]
 	repos, uuid := self["repos"], self["uuid"]
 	if repos == "" || uuid == "" {
-		session, _, err := ra.Open(ctx, svnpath.URICanonicalize(self["url"]), cb)
-		if err != nil {
-			return err
+		session, _, openErr := ra.Open(ctx, svnpath.URICanonicalize(self["url"]), cb)
+		if openErr != nil {
+			return openErr
 		}
-		defer session.Close()
+		defer func() { _ = session.Close() }()
 		repos, err = session.RepositoryRoot(ctx)
+		if err == nil && uuid == "" {
+			uuid, err = session.UUID(ctx)
+		}
 		if err != nil {
 			return err
-		}
-		if uuid == "" {
-			uuid, err = session.UUID(ctx)
-			if err != nil {
-				return err
-			}
 		}
 	}
 	repos = svnpath.URICanonicalize(repos)
@@ -207,9 +204,15 @@ func upgradeEntries(ctx context.Context, root string, format int, cb *ra.Callbac
 	if !ok {
 		return svn.ErrWCCorrupt
 	}
-	stage, err := os.MkdirTemp(root, ".svn-upgrade-")
+	u := entriesUpgrade{root: root}
+	opts := CreateOptions{RepositoryRoot: repos, RepositoryUUID: uuid, RepositoryPath: rel, Revision: 0, Format: format}
+	return u.stage(ctx, entries, opts, notify)
+}
+
+func (u *entriesUpgrade) stage(ctx context.Context, entries map[string]oldEntry, opts CreateOptions, notify func(string, bool)) error {
+	stage, err := os.MkdirTemp(u.root, ".svn-upgrade-")
 	if err != nil {
-		return err
+		return fmt.Errorf("create upgrade staging directory: %w", err)
 	}
 	cleanup := true
 	defer func() {
@@ -217,25 +220,7 @@ func upgradeEntries(ctx context.Context, root string, format int, cb *ra.Callbac
 			_ = os.RemoveAll(stage)
 		}
 	}()
-	db, err := Create(ctx, stage, CreateOptions{RepositoryRoot: repos, RepositoryUUID: uuid, RepositoryPath: rel, Revision: 0, Format: format})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = db.Close() }()
-	if _, err := db.sql.ExecContext(ctx, "DELETE FROM NODES"); err != nil {
-		return err
-	}
-	u := entriesUpgrade{db: db, root: root}
-	if err := u.directory(ctx, "", entries, oldLocation{}); err != nil {
-		return err
-	}
-	if err := db.RefreshExternals(ctx, stage); err != nil {
-		return err
-	}
-	if _, err := db.sql.ExecContext(ctx, markFileExternals+"; ANALYZE"); err != nil {
-		return err
-	}
-	if err := db.Close(); err != nil {
+	if err := u.populate(ctx, stage, entries, opts); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -244,31 +229,13 @@ func upgradeEntries(ctx context.Context, root string, format int, cb *ra.Callbac
 
 	// Publish only a complete WC. Preserve the original admin areas and roll
 	// back renames on failure; never remove a stage holding original metadata.
-	admin := filepath.Join(stage, ".svn")
 	backup := filepath.Join(stage, "legacy")
 	if err := os.Mkdir(backup, 0o700); err != nil {
-		return err
+		return fmt.Errorf("create legacy metadata backup: %w", err)
 	}
 	cleanup = false
-	var moves [][2]string
-	rollback := func(err error) error {
-		for i := len(moves) - 1; i >= 0; i-- {
-			err = errors.Join(err, os.Rename(moves[i][1], moves[i][0]))
-		}
+	if err := u.publish(stage, backup); err != nil {
 		return err
-	}
-	for _, dir := range u.dirs {
-		src, dst := filepath.Join(dir, ".svn"), filepath.Join(backup, strings.TrimPrefix(dir, root), ".svn")
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			return rollback(err)
-		}
-		if err := os.Rename(src, dst); err != nil {
-			return rollback(err)
-		}
-		moves = append(moves, [2]string{src, dst})
-	}
-	if err := os.Rename(admin, filepath.Join(root, ".svn")); err != nil {
-		return rollback(err)
 	}
 	cleanup = true
 	for i := len(u.removed) - 1; i >= 0; i-- {
@@ -285,6 +252,55 @@ func upgradeEntries(ctx context.Context, root string, format int, cb *ra.Callbac
 	return nil
 }
 
+func (u *entriesUpgrade) populate(ctx context.Context, stage string, entries map[string]oldEntry, opts CreateOptions) (resultErr error) {
+	db, err := Create(ctx, stage, opts)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := db.Close(); resultErr == nil {
+			resultErr = closeErr
+		}
+	}()
+	u.db = db
+	if _, err = db.sql.ExecContext(ctx, "DELETE FROM NODES"); err != nil {
+		return sqlError("clear initial working copy node", err)
+	}
+	if err = u.directory(ctx, "", entries, oldLocation{}); err != nil {
+		return err
+	}
+	if err = db.RefreshExternals(ctx, stage); err != nil {
+		return err
+	}
+	_, err = db.sql.ExecContext(ctx, markFileExternals+"; ANALYZE")
+	return sqlError("finalize legacy upgrade", err)
+}
+
+func (u *entriesUpgrade) publish(stage, backup string) error {
+	admin := filepath.Join(stage, ".svn")
+	var moves [][2]string
+	rollback := func(err error) error {
+		for i := len(moves) - 1; i >= 0; i-- {
+			err = errors.Join(err, os.Rename(moves[i][1], moves[i][0]))
+		}
+		return err
+	}
+	for _, dir := range u.dirs {
+		src, dst := filepath.Join(dir, ".svn"), filepath.Join(backup, strings.TrimPrefix(dir, u.root), ".svn")
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return rollback(err)
+		}
+		if err := os.Rename(src, dst); err != nil {
+			return rollback(err)
+		}
+		moves = append(moves, [2]string{src, dst})
+	}
+	if err := os.Rename(admin, filepath.Join(u.root, ".svn")); err != nil {
+		return rollback(err)
+	}
+	return nil
+}
+
 type oldLocation struct {
 	origin         string
 	depth, deleted int
@@ -296,20 +312,20 @@ func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[
 	adminPath := filepath.Join(dir, ".svn")
 	st, err := os.Lstat(adminPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("inspect legacy administrative area: %w", err)
 	}
 	if !st.IsDir() {
 		return svn.ErrWCCorrupt
 	}
 	admin, err := os.OpenRoot(adminPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("open legacy administrative area: %w", err)
 	}
 	defer admin.Close()
-	if _, err := admin.Lstat("log"); err == nil {
+	if _, err = admin.Lstat("log"); err == nil {
 		return svn.NewError(svn.ErrWCUnsupportedFormat, "Cannot upgrade with existing logs; run a cleanup operation on this working copy using a client version which is compatible with this working copy's format (such as the version you are upgrading from), then retry the upgrade with the current version")
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return fmt.Errorf("inspect legacy operations log: %w", err)
 	}
 	u.dirs = append(u.dirs, dir)
 	self := entries[""]
@@ -320,7 +336,7 @@ func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[
 	if err != nil {
 		return err
 	}
-	var names []string
+	names := make([]string, 0, len(entries))
 	for name := range entries {
 		if name != "" {
 			names = append(names, name)
@@ -328,70 +344,97 @@ func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		e := entries[name]
 		child := svnpath.RelpathJoin(rel, name)
-		if e["revision"] == "" {
-			e["revision"] = self["revision"]
-		}
-		if e["url"] == "" {
-			e["url"] = svnpath.URIJoin(self["url"], name)
-		}
-		missing := false
-		if e["kind"] == "dir" && e["depth"] != "exclude" && e["absent"] == "" && (e["deleted"] == "" || e["schedule"] == "add") {
-			p := filepath.Join(dir, name)
-			st, err := os.Lstat(p)
-			if err == nil && st.IsDir() {
-				sub, err := readEntries(p)
-				if err == nil {
-					for _, k := range []string{"deleted", "schedule", "copyfrom-url", "copyfrom-rev", "url", "revision"} {
-						if sub[""][k] == "" {
-							sub[""][k] = e[k]
-						}
-					}
-					if err := u.directory(ctx, child, sub, loc); err != nil {
-						return err
-					}
-					continue
-				}
-				if !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			missing = true
-			u.skipped = append(u.skipped, p)
-		}
-		if _, err := u.node(ctx, admin, child, e, loc, missing); err != nil {
+		if err := u.child(ctx, admin, child, entries[name], self, loc); err != nil {
 			return err
 		}
 	}
-	if raw := self["tree-conflict-data"]; raw != "" {
-		trees, err := skel.Parse([]byte(raw))
+	if err := u.treeConflicts(ctx, rel, self["tree-conflict-data"]); err != nil {
+		return err
+	}
+	return u.davCache(ctx, admin, rel)
+}
+
+func (u *entriesUpgrade) child(ctx context.Context, admin *os.Root, rel string, e, self oldEntry, loc oldLocation) error {
+	if e["revision"] == "" {
+		e["revision"] = self["revision"]
+	}
+	if e["url"] == "" {
+		e["url"] = svnpath.URIJoin(self["url"], e["name"])
+	}
+	missing := false
+	if e["kind"] == "dir" && e["depth"] != "exclude" && e["absent"] == "" && (e["deleted"] == "" || e["schedule"] == "add") {
+		path := filepath.Join(u.root, filepath.FromSlash(rel))
+		sub, err := childEntries(path, e)
 		if err != nil {
 			return err
 		}
-		for _, tree := range trees.Children {
-			if len(tree.Children) != 8 || !entryName(string(tree.Children[1].Atom)) {
-				return svn.ErrWCCorrupt
-			}
-			child := svnpath.RelpathJoin(rel, string(tree.Children[1].Atom))
-			data, err := tree.MarshalBinary()
-			if err != nil {
-				return err
-			}
-			conflict, err := oldConflict("", "", "", "", data)
-			if err != nil {
-				return err
-			}
-			if _, err := u.db.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,conflict_data) VALUES(?,?,?,?) ON CONFLICT(wc_id,local_relpath) DO UPDATE SET conflict_data=excluded.conflict_data`, u.db.wcID, child, rel, conflict); err != nil {
-				return err
-			}
+		if sub != nil {
+			return u.directory(ctx, rel, sub, loc)
+		}
+		missing = true
+		u.skipped = append(u.skipped, path)
+	}
+	_, err := u.node(ctx, admin, rel, e, loc, missing)
+	return err
+}
+
+// Missing or obstructed directories still need an incomplete node.
+func childEntries(path string, e oldEntry) (map[string]oldEntry, error) {
+	st, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) || err == nil && !st.IsDir() {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("inspect legacy child directory: %w", err)
+	}
+	sub, err := readEntries(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, k := range []string{"deleted", "schedule", "copyfrom-url", "copyfrom-rev", "url", "revision"} {
+		if sub[""][k] == "" {
+			sub[""][k] = e[k]
 		}
 	}
+	return sub, nil
+}
+
+func (u *entriesUpgrade) treeConflicts(ctx context.Context, rel, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	trees, err := skel.Parse([]byte(raw))
+	if err != nil {
+		return err
+	}
+	for _, tree := range trees.Children {
+		if len(tree.Children) != 8 || !entryName(string(tree.Children[1].Atom)) {
+			return svn.ErrWCCorrupt
+		}
+		child := svnpath.RelpathJoin(rel, string(tree.Children[1].Atom))
+		data, err := tree.MarshalBinary()
+		if err != nil {
+			return err
+		}
+		conflict, err := oldConflict("", "", "", "", data)
+		if err != nil {
+			return err
+		}
+		if _, err := u.db.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,conflict_data) VALUES(?,?,?,?) ON CONFLICT(wc_id,local_relpath) DO UPDATE SET conflict_data=excluded.conflict_data`, u.db.wcID, child, rel, conflict); err != nil {
+			return sqlError("store migrated tree conflict", err)
+		}
+	}
+	return nil
+}
+
+func (u *entriesUpgrade) davCache(ctx context.Context, admin *os.Root, rel string) error {
 	data, err := admin.ReadFile("all-wcprops")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return fmt.Errorf("read legacy DAV cache: %w", err)
 	}
 	for name := ""; len(data) > 0; {
 		p, rest, err := oldHash(data)
@@ -399,7 +442,7 @@ func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[
 			return err
 		}
 		if _, err := u.db.sql.ExecContext(ctx, "UPDATE NODES SET dav_cache=? WHERE wc_id=? AND local_relpath=? AND op_depth=0", propertyBytes(p), u.db.wcID, svnpath.RelpathJoin(rel, name)); err != nil {
-			return err
+			return sqlError("store migrated DAV cache", err)
 		}
 		if len(rest) == 0 {
 			break
