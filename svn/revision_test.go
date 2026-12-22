@@ -37,6 +37,14 @@ func TestParseRevision(t *testing.T) {
 	}
 }
 
+func TestRevisionStringUnspecifiedAndUnknown(t *testing.T) {
+	for _, kind := range []RevisionKind{RevisionUnspecified, 255} {
+		if got := (Revision{Kind: kind}).String(); got != "" {
+			t.Errorf("revision kind %d formatted as %q, want empty string", kind, got)
+		}
+	}
+}
+
 func TestParseRevisionRejectsInvalid(t *testing.T) {
 	for _, input := range []string{"", "r", "-1", "1.2", "{today}", "{2024-99-99}"} {
 		if _, err := ParseRevision(input); err == nil {

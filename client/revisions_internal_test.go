@@ -1,6 +1,23 @@
 package client
 
-import "testing"
+import (
+	"errors"
+	"testing"
+
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+func TestResolveInvalidRevisionKind(t *testing.T) {
+	revision := svn.Revision{Kind: 255}
+	got, err := resolveRARevision(t.Context(), nil, revision)
+	if got != svn.InvalidRevnum || !errors.Is(err, svn.ErrClientBadRevision) {
+		t.Fatalf("resolveRARevision = %v, %v", got, err)
+	}
+	got, err = resolveWCRevision(t.Context(), nil, nil, revision)
+	if got != svn.InvalidRevnum || !errors.Is(err, svn.ErrClientBadRevision) {
+		t.Fatalf("resolveWCRevision = %v, %v", got, err)
+	}
+}
 
 func TestExternalSiblingRepository(t *testing.T) {
 	got, err := resolveExternalURL("svn://host/repos/main", "../other/a #b")

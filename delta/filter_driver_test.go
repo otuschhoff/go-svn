@@ -14,6 +14,9 @@ func TestDepthFilterMatrix(t *testing.T) {
 		depth svn.Depth
 		want  []string
 	}{
+		{svn.Depth(99), nil},
+		{svn.DepthUnknown, []string{"dir", "dir/nested", "file"}},
+		{svn.DepthExclude, nil},
 		{svn.DepthEmpty, nil},
 		{svn.DepthFiles, []string{"file"}},
 		{svn.DepthImmediates, []string{"dir", "file"}},

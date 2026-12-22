@@ -129,6 +129,8 @@ func (r Revision) String() string {
 		return "WORKING"
 	case RevisionHead:
 		return "HEAD"
+	case RevisionUnspecified:
+		return ""
 	default:
 		return ""
 	}

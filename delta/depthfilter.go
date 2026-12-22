@@ -142,6 +142,8 @@ func allowsDirectory(depth svn.Depth, level int) bool {
 		return level <= 1
 	case svn.DepthEmpty, svn.DepthFiles:
 		return level == 0
+	case svn.DepthExclude:
+		return false
 	default:
 		return false
 	}
@@ -158,6 +160,8 @@ func allowsFile(depth svn.Depth, level int) bool {
 		return level <= 1
 	case svn.DepthEmpty:
 		return level == 0
+	case svn.DepthExclude:
+		return false
 	default:
 		return false
 	}
