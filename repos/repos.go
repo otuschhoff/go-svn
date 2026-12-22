@@ -314,6 +314,8 @@ type mergeinfoChange struct {
 	deleted mergeinfo.Rangelist
 }
 
+// MergeinfoChanges collects ranges added to or removed from the effective mergeinfo of the targets.
+//
 // Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): get_merged_mergeinfo.
 func (repository *Repository) MergeinfoChanges(ctx context.Context, revision svn.Revnum, targetPaths []string) (map[string]mergeinfo.Rangelist, error) {
 	result := make(mergeinfo.Mergeinfo)
@@ -330,41 +332,56 @@ func (repository *Repository) MergeinfoChanges(ctx context.Context, revision svn
 	}
 	for _, target := range targetPaths {
 		name := "/" + clean(target)
-		for changed, c := range changes {
-			if !c.PropsModified || !svnpath.FspathIsAncestor(changed, name) {
-				continue
-			}
-			previous, _, err := repository.Root(ctx, revision-1)
-			if err != nil {
-				return nil, err
-			}
-			kind, err := previous.CheckPath(ctx, name)
-			if err != nil {
-				return nil, err
-			}
-			if kind == svn.NodeNone {
-				break
-			}
-			before, err := inheritedMergeinfo(ctx, previous, name)
-			if errors.Is(err, svn.ErrMergeinfoParseError) {
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-			after, err := inheritedMergeinfo(ctx, current, name)
-			if errors.Is(err, svn.ErrMergeinfoParseError) {
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-			deleted, added := mergeinfo.Diff(before, after, false)
-			result = mergeinfo.Merge(result, mergeinfo.Merge(added, deleted))
-			break
+		if !ancestorPropsChanged(changes, name) {
+			continue
+		}
+		delta, err := repository.targetMergeinfoChanges(ctx, current, revision, name)
+		if err != nil {
+			return nil, err
+		}
+		if delta != nil {
+			result = mergeinfo.Merge(result, delta)
 		}
 	}
 	return result, nil
+}
+
+func ancestorPropsChanged(changes map[string]fs.PathChange, name string) bool {
+	for changed, c := range changes {
+		if c.PropsModified && svnpath.FspathIsAncestor(changed, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func (repository *Repository) targetMergeinfoChanges(ctx context.Context, current fs.Root, revision svn.Revnum, name string) (mergeinfo.Mergeinfo, error) {
+	previous, _, err := repository.Root(ctx, revision-1)
+	if err != nil {
+		return nil, err
+	}
+	kind, err := previous.CheckPath(ctx, name)
+	if err != nil || kind == svn.NodeNone {
+		return nil, err
+	}
+	before, after, err := inheritedMergeinfoPair(ctx, previous, current, name)
+	if errors.Is(err, svn.ErrMergeinfoParseError) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	deleted, added := mergeinfo.Diff(before, after, false)
+	return mergeinfo.Merge(added, deleted), nil
+}
+
+func inheritedMergeinfoPair(ctx context.Context, previous, current fs.Root, name string) (mergeinfo.Mergeinfo, mergeinfo.Mergeinfo, error) {
+	before, err := inheritedMergeinfo(ctx, previous, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	after, err := inheritedMergeinfo(ctx, current, name)
+	return before, after, err
 }
 
 func inheritedMergeinfo(ctx context.Context, root fs.Root, name string) (mergeinfo.Mergeinfo, error) {
@@ -388,95 +405,108 @@ func inheritedMergeinfo(ctx context.Context, root fs.Root, name string) (mergein
 
 // Ported from subversion/libsvn_repos/log.c (1.15.0): fs_mergeinfo_changed, get_combined_mergeinfo_changes.
 func (repository *Repository) mergeinfoChanges(ctx context.Context, current fs.Root, changes map[string]fs.PathChange, targetPaths []string) (map[string]mergeinfoChange, error) {
-	revision := current.Revision()
-	previous, _, err := repository.Root(ctx, revision-1)
+	previous, _, err := repository.Root(ctx, current.Revision()-1)
 	if err != nil {
 		return nil, err
 	}
-	result := make(map[string]mergeinfoChange)
+	diff := mergeinfoComparison{previous: previous, current: current, targets: targetPaths, result: make(map[string]mergeinfoChange)}
 	for changedPath, change := range changes {
 		if !change.PropsModified || change.Kind == fs.ChangeDelete {
 			continue
 		}
-		base, basePath := previous, changedPath
-		if change.Kind == fs.ChangeAdd || change.Kind == fs.ChangeReplace {
-			base = nil
-			if change.CopyFromRev.IsValid() {
-				base, _, err = repository.Root(ctx, change.CopyFromRev)
-				if err != nil {
-					return nil, err
-				}
-				basePath = change.CopyFromPath
-			}
-		}
-		if change.Kind == fs.ChangeModify {
-			appeared, prev, err := repository.previousLocation(ctx, current, changedPath)
-			if err != nil {
-				return nil, err
-			}
-			if appeared == revision {
-				base, _, err = repository.Root(ctx, prev.Revision)
-				if err != nil {
-					return nil, err
-				}
-				basePath = prev.Path
-			}
+		base, basePath, err := repository.mergeinfoBase(ctx, previous, current, changedPath, change)
+		if err != nil {
+			return nil, err
 		}
 		before, err := nodeMergeinfo(ctx, base, basePath)
+		var after mergeinfo.Mergeinfo
+		if err == nil {
+			after, err = nodeMergeinfo(ctx, current, changedPath)
+		}
 		if errors.Is(err, svn.ErrMergeinfoParseError) {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
 		}
-		after, err := nodeMergeinfo(ctx, current, changedPath)
-		if errors.Is(err, svn.ErrMergeinfoParseError) {
-			return nil, nil
-		}
-		if err != nil {
+		if err = diff.collect(ctx, base, basePath, changedPath, before, after); err != nil {
 			return nil, err
-		}
-		if before == nil && after == nil {
-			continue
-		}
-		if before == nil && base != nil {
-			before, err = inheritedMergeinfo(ctx, base, basePath)
-		} else if after == nil {
-			after, err = inheritedMergeinfo(ctx, current, changedPath)
-		}
-		if err != nil {
-			return nil, err
-		}
-		for _, target := range targetPaths {
-			from, to := before, after
-			if !svnpath.FspathIsAncestor(target, changedPath) {
-				// Issue #4022: a first inherited mergeinfo value isn't a merge on the child.
-				if len(before) == 0 || !svnpath.FspathIsAncestor(changedPath, target) {
-					continue
-				}
-				from, err = inheritedMergeinfo(ctx, previous, target)
-				if err != nil {
-					return nil, err
-				}
-				to, err = inheritedMergeinfo(ctx, current, target)
-				if err != nil {
-					return nil, err
-				}
-			}
-			deleted, added := mergeinfo.Diff(from, to, false)
-			for source, ranges := range added {
-				item := result[source]
-				item.added = mergeinfo.MergeRangelists(item.added, ranges)
-				result[source] = item
-			}
-			for source, ranges := range deleted {
-				item := result[source]
-				item.deleted = mergeinfo.MergeRangelists(item.deleted, ranges)
-				result[source] = item
-			}
 		}
 	}
-	return result, nil
+	return diff.result, nil
+}
+
+// Compare a copied node against its source, including copies of its parent.
+func (repository *Repository) mergeinfoBase(ctx context.Context, previous, current fs.Root, changedPath string, change fs.PathChange) (fs.Root, string, error) {
+	if change.Kind == fs.ChangeAdd || change.Kind == fs.ChangeReplace {
+		if !change.CopyFromRev.IsValid() {
+			return nil, changedPath, nil
+		}
+		base, _, err := repository.Root(ctx, change.CopyFromRev)
+		return base, change.CopyFromPath, err
+	}
+	if change.Kind == fs.ChangeModify {
+		appeared, prev, err := repository.previousLocation(ctx, current, changedPath)
+		if err != nil {
+			return nil, "", err
+		}
+		if appeared == current.Revision() {
+			base, _, rootErr := repository.Root(ctx, prev.Revision)
+			return base, prev.Path, rootErr
+		}
+	}
+	return previous, changedPath, nil
+}
+
+type mergeinfoComparison struct {
+	previous, current fs.Root
+	targets           []string
+	result            map[string]mergeinfoChange
+}
+
+func (diff *mergeinfoComparison) collect(ctx context.Context, base fs.Root, basePath, changedPath string, before, after mergeinfo.Mergeinfo) error {
+	var err error
+	if before == nil && after == nil {
+		return nil
+	}
+	if before == nil && base != nil {
+		before, err = inheritedMergeinfo(ctx, base, basePath)
+	} else if after == nil {
+		after, err = inheritedMergeinfo(ctx, diff.current, changedPath)
+	}
+	if err != nil {
+		return err
+	}
+	for _, target := range diff.targets {
+		if svnpath.FspathIsAncestor(target, changedPath) {
+			diff.addRanges(before, after)
+			continue
+		}
+		// Issue #4022: a first inherited mergeinfo value isn't a merge on the child.
+		if len(before) == 0 || !svnpath.FspathIsAncestor(changedPath, target) {
+			continue
+		}
+		from, to, err := inheritedMergeinfoPair(ctx, diff.previous, diff.current, target)
+		if err != nil {
+			return err
+		}
+		diff.addRanges(from, to)
+	}
+	return nil
+}
+
+func (diff *mergeinfoComparison) addRanges(from, to mergeinfo.Mergeinfo) {
+	deleted, added := mergeinfo.Diff(from, to, false)
+	for source, ranges := range added {
+		item := diff.result[source]
+		item.added = mergeinfo.MergeRangelists(item.added, ranges)
+		diff.result[source] = item
+	}
+	for source, ranges := range deleted {
+		item := diff.result[source]
+		item.deleted = mergeinfo.MergeRangelists(item.deleted, ranges)
+		diff.result[source] = item
+	}
 }
 
 func nodeMergeinfo(ctx context.Context, root fs.Root, nodePath string) (mergeinfo.Mergeinfo, error) {
@@ -498,6 +528,9 @@ func nodeMergeinfo(ctx context.Context, root fs.Root, nodePath string) (mergeinf
 	return mergeinfo.Parse(string(raw))
 }
 
+// GetDeletedRev finds the first revision that deleted or replaced nodePath in the range.
+// It returns svn.InvalidRevnum if no such change is found.
+//
 // Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_deleted_rev.
 func (repository *Repository) GetDeletedRev(ctx context.Context, nodePath string, peg, end svn.Revnum) (svn.Revnum, error) {
 	if !peg.IsValid() || !end.IsValid() {
@@ -533,6 +566,10 @@ func (repository *Repository) GetDeletedRev(ctx context.Context, nodePath string
 		origin, err := root.NodeOrigin(ctx, nodePath)
 		return origin > peg, err
 	}
+	return firstDeletedRev(peg, end, deleted)
+}
+
+func firstDeletedRev(peg, end svn.Revnum, deleted func(svn.Revnum) (bool, error)) (svn.Revnum, error) {
 	if gone, err := deleted(end); err != nil || !gone {
 		return svn.InvalidRevnum, err
 	}
@@ -585,6 +622,9 @@ func (repository *Repository) copyLocation(ctx context.Context, name, copyPath s
 	return appeared, fs.HistoryEntry{Path: source, Revision: change.CopyFromRev}, nil
 }
 
+// GetLocations traces nodePath at peg through copies to the requested revisions.
+// Revisions outside its visible history are omitted.
+//
 // Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_trace_node_locations
 func (repository *Repository) GetLocations(ctx context.Context, nodePath string, peg svn.Revnum, revisions []svn.Revnum) (map[svn.Revnum]string, error) {
 	root, peg, err := repository.Root(ctx, peg)
@@ -592,38 +632,46 @@ func (repository *Repository) GetLocations(ctx context.Context, nodePath string,
 		return nil, err
 	}
 	name := "/" + clean(nodePath)
-	if err := repository.requireReadable(ctx, name); err != nil {
+	if err = repository.requireReadable(ctx, name); err != nil {
 		return nil, err
 	}
 	pending := slices.Clone(revisions)
 	slices.Sort(pending)
 	slices.Reverse(pending)
-	// Start at the youngest requested descendant of the peg, if any.
+	root, pending, err = repository.youngestDescendant(ctx, root, name, peg, pending)
+	if err != nil {
+		return nil, err
+	}
+	if err = repository.requireReadable(ctx, name); err != nil {
+		return nil, err
+	}
+	return repository.traceLocations(ctx, root, name, pending)
+}
+
+// Start at the youngest requested descendant of the peg, if any.
+func (repository *Repository) youngestDescendant(ctx context.Context, root fs.Root, name string, peg svn.Revnum, pending []svn.Revnum) (fs.Root, []svn.Revnum, error) {
 	for len(pending) > 0 && pending[0] > peg {
 		future, err := repository.fs.RevisionRoot(ctx, pending[0])
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		history, err := future.NodeHistory(ctx, name, true)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		for _, entry := range history {
-			if entry.Revision <= peg {
-				if entry.Path == name {
-					root = future
-				}
-				break
-			}
+		i := slices.IndexFunc(history, func(entry fs.HistoryEntry) bool { return entry.Revision <= peg })
+		if i >= 0 && history[i].Path == name {
+			root = future
 		}
 		if root.Revision() > peg {
 			break
 		}
 		pending = pending[1:]
 	}
-	if err := repository.requireReadable(ctx, name); err != nil {
-		return nil, err
-	}
+	return root, pending, nil
+}
+
+func (repository *Repository) traceLocations(ctx context.Context, root fs.Root, name string, pending []svn.Revnum) (map[svn.Revnum]string, error) {
 	result := make(map[svn.Revnum]string)
 	for len(pending) > 0 {
 		appeared, prev, err := repository.previousLocation(ctx, root, name)
@@ -633,13 +681,7 @@ func (repository *Repository) GetLocations(ctx context.Context, nodePath string,
 		if !appeared.IsValid() {
 			break
 		}
-		for len(pending) > 0 && pending[0] >= appeared {
-			result[pending[0]] = name
-			pending = pending[1:]
-		}
-		for len(pending) > 0 && pending[0] > prev.Revision {
-			pending = pending[1:]
-		}
+		pending = recordCopyLocations(result, pending, name, appeared, prev.Revision)
 		name = prev.Path
 		ok, err := repository.readable(ctx, name)
 		if err != nil {
@@ -653,6 +695,22 @@ func (repository *Repository) GetLocations(ctx context.Context, nodePath string,
 			return nil, err
 		}
 	}
+	return repository.traceNodeID(ctx, root, name, pending, result)
+}
+
+// Record revisions on the copy and skip the gap back to its source.
+func recordCopyLocations(result map[svn.Revnum]string, pending []svn.Revnum, name string, appeared, source svn.Revnum) []svn.Revnum {
+	for len(pending) > 0 && pending[0] >= appeared {
+		result[pending[0]] = name
+		pending = pending[1:]
+	}
+	for len(pending) > 0 && pending[0] > source {
+		pending = pending[1:]
+	}
+	return pending
+}
+
+func (repository *Repository) traceNodeID(ctx context.Context, root fs.Root, name string, pending []svn.Revnum, result map[svn.Revnum]string) (map[svn.Revnum]string, error) {
 	id, err := root.NodeID(ctx, name)
 	if err != nil {
 		return nil, err
@@ -681,18 +739,16 @@ func (repository *Repository) GetLocations(ctx context.Context, nodePath string,
 	return result, nil
 }
 
+// GetLocationSegments reports contiguous path ranges from start back to end.
+// Gaps between a copy and its source are reported with an empty path.
+//
 // Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_node_location_segments
 func (repository *Repository) GetLocationSegments(ctx context.Context, nodePath string, peg, start, end svn.Revnum, handler func(ra.LocationSegment) error) error {
 	root, peg, err := repository.Root(ctx, peg)
 	if err != nil {
 		return err
 	}
-	if !start.IsValid() {
-		start = peg
-	}
-	if !end.IsValid() {
-		end = 0
-	}
+	start, end = resolve(start, peg), resolve(end, 0)
 	if start > peg || end > start {
 		return fmt.Errorf("%w: range %d:%d at peg %d", svn.ErrFSNoSuchRevision, start, end, peg)
 	}
@@ -712,21 +768,8 @@ func (repository *Repository) GetLocationSegments(ctx context.Context, nodePath 
 		if err != nil || !ok {
 			return err
 		}
-		appeared, prev, err := repository.previousLocation(ctx, root, name)
-		if err != nil {
-			return err
-		}
-		if !appeared.IsValid() {
-			origin, err := root.NodeOrigin(ctx, name)
-			if err != nil {
-				return err
-			}
-			return send(name, origin, root.Revision())
-		}
-		if err := send(name, appeared, root.Revision()); err != nil {
-			return err
-		}
-		if err := send("", prev.Revision+1, appeared-1); err != nil {
+		prev, err := repository.sendLocationSegment(ctx, root, name, send)
+		if err != nil || !prev.Revision.IsValid() {
 			return err
 		}
 		name = prev.Path
@@ -738,6 +781,25 @@ func (repository *Repository) GetLocationSegments(ctx context.Context, nodePath 
 	return nil
 }
 
+func (repository *Repository) sendLocationSegment(ctx context.Context, root fs.Root, name string, send func(string, svn.Revnum, svn.Revnum) error) (fs.HistoryEntry, error) {
+	appeared, prev, err := repository.previousLocation(ctx, root, name)
+	if err != nil {
+		return fs.HistoryEntry{}, err
+	}
+	if !appeared.IsValid() {
+		origin, originErr := root.NodeOrigin(ctx, name)
+		if originErr != nil {
+			return fs.HistoryEntry{}, originErr
+		}
+		return fs.HistoryEntry{Revision: svn.InvalidRevnum}, send(name, origin, root.Revision())
+	}
+	if err = send(name, appeared, root.Revision()); err != nil {
+		return fs.HistoryEntry{}, err
+	}
+	return prev, send("", prev.Revision+1, appeared-1)
+}
+
+// GetInheritedProps lists nonempty ancestor properties from the root down, excluding nodePath.
 func (repository *Repository) GetInheritedProps(ctx context.Context, nodePath string, revision svn.Revnum) ([]ra.InheritedProps, error) {
 	root, _, err := repository.Root(ctx, revision)
 	if err != nil {
@@ -773,6 +835,8 @@ func adjustMergeinfo(info mergeinfo.Mergeinfo, suffix string) mergeinfo.Mergeinf
 	return result
 }
 
+// GetMergeinfo returns mergeinfo for paths under the requested inheritance rules.
+// If descendants is true, it also includes explicit mergeinfo below each target.
 func (repository *Repository) GetMergeinfo(ctx context.Context, paths []string, revision svn.Revnum, inheritance mergeinfo.Inheritance, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
 	root, _, err := repository.Root(ctx, revision)
 	if err != nil {
@@ -781,28 +845,12 @@ func (repository *Repository) GetMergeinfo(ctx context.Context, paths []string, 
 	result := make(map[string]mergeinfo.Mergeinfo)
 	for _, nodePath := range paths {
 		target := clean(nodePath)
-		for current := target; ; current = clean(path.Dir("/" + current)) {
-			props, err := root.NodeProps(ctx, current)
-			if err != nil {
-				return nil, err
-			}
-			if raw, ok := props["svn:mergeinfo"]; ok && (current != target || inheritance != mergeinfo.InheritanceNearestAncestor) {
-				info, err := mergeinfo.Parse(string(raw))
-				if errors.Is(err, svn.ErrMergeinfoParseError) {
-					break // FSFS issue #3896: invalid mergeinfo masks ancestors.
-				}
-				if err != nil {
-					return nil, err
-				}
-				if current != target {
-					info = adjustMergeinfo(info, strings.TrimPrefix(target, current))
-				}
-				result[nodePath] = info
-				break
-			}
-			if inheritance == mergeinfo.InheritanceExplicit || current == "" {
-				break
-			}
+		info, err := mergeinfoForPath(ctx, root, target, inheritance)
+		if err != nil {
+			return nil, err
+		}
+		if info != nil {
+			result[nodePath] = info
 		}
 		if descendants {
 			catalog, err := root.Mergeinfo(ctx, target, true)
@@ -815,6 +863,36 @@ func (repository *Repository) GetMergeinfo(ctx context.Context, paths []string, 
 		}
 	}
 	return result, nil
+}
+
+func mergeinfoForPath(ctx context.Context, root fs.Root, target string, inheritance mergeinfo.Inheritance) (mergeinfo.Mergeinfo, error) {
+	for current := target; ; current = clean(path.Dir("/" + current)) {
+		props, err := root.NodeProps(ctx, current)
+		if err != nil {
+			return nil, err
+		}
+		raw, ok := props["svn:mergeinfo"]
+		if ok && (current != target || inheritance != mergeinfo.InheritanceNearestAncestor) {
+			return parsePathMergeinfo(raw, current, target)
+		}
+		if inheritance == mergeinfo.InheritanceExplicit || current == "" {
+			return nil, nil
+		}
+	}
+}
+
+func parsePathMergeinfo(raw []byte, current, target string) (mergeinfo.Mergeinfo, error) {
+	info, err := mergeinfo.Parse(string(raw))
+	if errors.Is(err, svn.ErrMergeinfoParseError) {
+		return nil, nil // FSFS issue #3896: invalid mergeinfo masks ancestors.
+	}
+	if err != nil {
+		return nil, err
+	}
+	if current != target {
+		info = adjustMergeinfo(info, strings.TrimPrefix(target, current))
+	}
+	return info, nil
 }
 
 func revisionDate(props svn.Props) (time.Time, error) {
