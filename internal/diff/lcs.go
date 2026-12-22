@@ -1,3 +1,4 @@
+// Package diff computes line differences and renders unified patches.
 // Adapted from Apache Subversion libsvn_diff/lcs.c (Apache License 2.0).
 package diff
 
@@ -74,11 +75,7 @@ func midpoint(ctx context.Context, a, b []token, scratch *[]snake) (point, error
 	}
 }
 
-func operations(ctx context.Context, oldData, newData []byte, o Options) ([]Operation, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	old, next := Lines(oldData), Lines(newData)
+func alignedTokens(old, next []string, o Options) (int, int, []token, []token) {
 	// libsvn_diff/diff_file.c:367-457,578-622 compares raw bytes, leaving
 	// fifty suffix lines available for alignment.
 	prefix, suffix := 0, 0
@@ -110,20 +107,10 @@ func operations(ctx context.Context, oldData, newData []byte, o Options) ([]Oper
 		}
 		return out
 	}
-	ops := make([]Operation, 0, len(old)+len(next))
-	i, j := 0, 0
-	gap := func(x, y int) {
-		for ; i < x; i++ {
-			ops = append(ops, Operation{Delete, old[i]})
-		}
-		for ; j < y; j++ {
-			ops = append(ops, Operation{Add, next[j]})
-		}
-	}
-	match := func() { ops = append(ops, Operation{Equal, old[i]}); i++; j++ }
-	for i < prefix {
-		match()
-	}
+	return prefix, suffix, common(a), common(b)
+}
+
+func traceMatches(ctx context.Context, a, b []token, gap func(int, int), match func()) error {
 	var scratch []snake
 	var trace func([]token, []token) error
 	trace = func(a, b []token) error {
@@ -147,7 +134,30 @@ func operations(ctx context.Context, oldData, newData []byte, o Options) ([]Oper
 		}
 		return trace(a[p.x:], b[p.y:])
 	}
-	if err := trace(common(a), common(b)); err != nil {
+	return trace(a, b)
+}
+
+func operations(ctx context.Context, oldData, newData []byte, o Options) ([]Operation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	old, next := Lines(oldData), Lines(newData)
+	prefix, suffix, a, b := alignedTokens(old, next, o)
+	ops := make([]Operation, 0, len(old)+len(next))
+	i, j := 0, 0
+	gap := func(x, y int) {
+		for ; i < x; i++ {
+			ops = append(ops, Operation{Delete, old[i]})
+		}
+		for ; j < y; j++ {
+			ops = append(ops, Operation{Add, next[j]})
+		}
+	}
+	match := func() { ops = append(ops, Operation{Equal, old[i]}); i++; j++ }
+	for i < prefix {
+		match()
+	}
+	if err := traceMatches(ctx, a, b, gap, match); err != nil {
 		return nil, err
 	}
 	gap(len(old)-suffix, len(next)-suffix)

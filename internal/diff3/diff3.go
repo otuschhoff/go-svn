@@ -1,3 +1,4 @@
+// Package diff3 merges two sets of line edits against a common base.
 package diff3
 
 import (
