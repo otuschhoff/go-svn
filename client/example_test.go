@@ -19,7 +19,11 @@ func ExampleClient_Checkout() {
 	if err != nil {
 		return
 	}
-	defer os.RemoveAll(directory)
+	defer func() {
+		if removeErr := os.RemoveAll(directory); removeErr != nil {
+			fmt.Println(removeErr)
+		}
+	}()
 	repository, err := repos.Create(ctx, filepath.Join(directory, "repository"), repos.CreateOptions{})
 	if err != nil {
 		return
