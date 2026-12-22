@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -54,48 +53,58 @@ func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor,
 	}
 	defer driver.abortDeltas(io.ErrUnexpectedEOF)
 	for {
-		if err := ctx.Err(); err != nil {
-			driver.abortDeltas(err)
-			_ = editcleanup.Abort(ctx, editor)
-			return err
-		}
-		item, err := r.DecodeLimited(maxEditorCommandItems, MaxStringLength)
-		if err == nil && (item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[1].Kind != ListKind) {
-			err = malformed("invalid editor command")
-		}
-		if err == nil && item.List[0].Word == "failure" {
-			err = peerFailure{decodeFailure(item.List[1].List)}
-		}
+		command, params, err := readEditorCommand(ctx, r)
 		if err != nil {
 			driver.abortDeltas(err)
 			_ = editcleanup.Abort(ctx, editor)
 			return err
 		}
-		command := item.List[0].Word
 		if command == "finish-replay" && forReplay && len(driver.deltas) == 0 {
 			return nil
 		}
-		finished, err := driver.dispatch(ctx, command, item.List[1].List)
+		finished, err := driver.dispatch(ctx, command, params)
 		if err != nil {
-			writeErr := w.writeFailure(err)
-			driver.abortDeltas(err)
-			if command != "abort-edit" {
-				_ = editcleanup.Abort(ctx, editor)
-			}
-			if writeErr != nil {
-				return fmt.Errorf("%w; send failure: %w", err, writeErr)
-			}
-			if command != "close-edit" && command != "abort-edit" && (!forReplay || command != "finish-replay") {
-				if drainErr := drainEditor(r); drainErr != nil {
-					return fmt.Errorf("%w; drain: %w", err, drainErr)
-				}
-			}
-			return err
+			return driver.fail(ctx, r, w, command, forReplay, err)
 		}
 		if finished {
 			return nil
 		}
 	}
+}
+
+func readEditorCommand(ctx context.Context, r *Reader) (string, []Item, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	item, err := r.DecodeLimited(maxEditorCommandItems, MaxStringLength)
+	if err != nil {
+		return "", nil, err
+	}
+	if item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[1].Kind != ListKind {
+		return "", nil, malformed("invalid editor command")
+	}
+	if item.List[0].Word == "failure" {
+		return "", nil, peerFailure{decodeFailure(item.List[1].List)}
+	}
+	return item.List[0].Word, item.List[1].List, nil
+}
+
+func (driver *editorDriver) fail(ctx context.Context, r *Reader, w *Writer, command string, forReplay bool, err error) error {
+	writeErr := w.writeFailure(err)
+	driver.abortDeltas(err)
+	if command != "abort-edit" {
+		_ = editcleanup.Abort(ctx, driver.editor)
+	}
+	if writeErr != nil {
+		return fmt.Errorf("%w; send failure: %w", err, writeErr)
+	}
+	if command == "close-edit" || command == "abort-edit" || forReplay && command == "finish-replay" {
+		return err
+	}
+	if drainErr := drainEditor(r); drainErr != nil {
+		return fmt.Errorf("%w; drain: %w", err, drainErr)
+	}
+	return err
 }
 
 func (driver *editorDriver) dispatch(ctx context.Context, command string, params []Item) (bool, error) {
@@ -105,43 +114,11 @@ func (driver *editorDriver) dispatch(ctx context.Context, command string, params
 	}
 	switch command {
 	case "target-rev":
-		if len(params) != 1 {
-			return false, malformed("invalid target-rev")
-		}
-		rev, err := parseItemRevnum(params[0])
-		if err != nil {
-			return false, malformed("invalid target-rev")
-		}
-		if setErr := driver.editor.SetTargetRevision(ctx, rev); setErr != nil {
-			return false, setErr
-		}
-		return false, nil
+		return false, driver.setTargetRevision(ctx, params)
 	case "open-root":
-		if len(params) != 2 || params[0].Kind != ListKind || params[1].Kind != StringKind {
-			return false, malformed("invalid open-root")
-		}
-		revision, err := optionalRevisionValue(params[0])
-		if err != nil {
-			return false, err
-		}
-		directory, err := driver.editor.OpenRoot(ctx, revision)
-		if err == nil {
-			driver.dirs[string(params[1].String)] = directory
-		}
-		return false, err
+		return false, driver.openRoot(ctx, params)
 	case "delete-entry":
-		if len(params) != 3 || params[0].Kind != StringKind || params[1].Kind != ListKind || params[2].Kind != StringKind {
-			return false, malformed("invalid delete-entry")
-		}
-		revision, err := optionalRevisionValue(params[1])
-		if err != nil {
-			return false, err
-		}
-		parent, err := driver.directory(params[2])
-		if err != nil {
-			return false, err
-		}
-		return false, parent.DeleteEntry(ctx, string(params[0].String), revision)
+		return false, driver.deleteEntry(ctx, params)
 	case "add-dir", "add-file":
 		return false, driver.addNode(ctx, command, params)
 	case "open-dir", "open-file":
@@ -149,28 +126,9 @@ func (driver *editorDriver) dispatch(ctx context.Context, command string, params
 	case "change-dir-prop", "change-file-prop":
 		return false, driver.changeProp(ctx, command, params)
 	case "close-dir":
-		if len(params) != 1 || params[0].Kind != StringKind {
-			return false, malformed("invalid close-dir")
-		}
-		token := string(params[0].String)
-		directory, err := driver.directory(params[0])
-		if err == nil {
-			err = directory.Close(ctx)
-			delete(driver.dirs, token)
-		}
-		return false, err
+		return false, driver.closeDir(ctx, params)
 	case "absent-dir", "absent-file":
-		if len(params) != 2 || params[0].Kind != StringKind || params[1].Kind != StringKind {
-			return false, malformed("invalid absent node")
-		}
-		parent, err := driver.directory(params[1])
-		if err != nil {
-			return false, err
-		}
-		if command == "absent-dir" {
-			return false, parent.AbsentDirectory(ctx, string(params[0].String))
-		}
-		return false, parent.AbsentFile(ctx, string(params[0].String))
+		return false, driver.absentNode(ctx, command, params)
 	case "apply-textdelta":
 		return false, driver.applyTextDelta(ctx, params)
 	case "textdelta-chunk":
@@ -195,6 +153,74 @@ func (driver *editorDriver) dispatch(ctx context.Context, command string, params
 	}
 }
 
+func (driver *editorDriver) setTargetRevision(ctx context.Context, params []Item) error {
+	if len(params) != 1 {
+		return malformed("invalid target-rev")
+	}
+	rev, err := parseItemRevnum(params[0])
+	if err != nil {
+		return malformed("invalid target-rev")
+	}
+	return driver.editor.SetTargetRevision(ctx, rev)
+}
+
+func (driver *editorDriver) openRoot(ctx context.Context, params []Item) error {
+	if len(params) != 2 || params[0].Kind != ListKind || params[1].Kind != StringKind {
+		return malformed("invalid open-root")
+	}
+	revision, err := optionalRevisionValue(params[0])
+	if err != nil {
+		return err
+	}
+	directory, err := driver.editor.OpenRoot(ctx, revision)
+	if err == nil {
+		driver.dirs[string(params[1].String)] = directory
+	}
+	return err
+}
+
+func (driver *editorDriver) deleteEntry(ctx context.Context, params []Item) error {
+	if len(params) != 3 || params[0].Kind != StringKind || params[1].Kind != ListKind || params[2].Kind != StringKind {
+		return malformed("invalid delete-entry")
+	}
+	revision, err := optionalRevisionValue(params[1])
+	if err != nil {
+		return err
+	}
+	parent, err := driver.directory(params[2])
+	if err != nil {
+		return err
+	}
+	return parent.DeleteEntry(ctx, string(params[0].String), revision)
+}
+
+func (driver *editorDriver) closeDir(ctx context.Context, params []Item) error {
+	if len(params) != 1 || params[0].Kind != StringKind {
+		return malformed("invalid close-dir")
+	}
+	token := string(params[0].String)
+	directory, err := driver.directory(params[0])
+	if err == nil {
+		err = directory.Close(ctx)
+		delete(driver.dirs, token)
+	}
+	return err
+}
+
+func (driver *editorDriver) absentNode(ctx context.Context, command string, params []Item) error {
+	if len(params) != 2 || params[0].Kind != StringKind || params[1].Kind != StringKind {
+		return malformed("invalid absent node")
+	}
+	parent, err := driver.directory(params[1])
+	if err != nil {
+		return err
+	}
+	if command == "absent-dir" {
+		return parent.AbsentDirectory(ctx, string(params[0].String))
+	}
+	return parent.AbsentFile(ctx, string(params[0].String))
+}
+
 func (driver *editorDriver) addNode(ctx context.Context, command string, params []Item) error {
 	if len(params) != 4 || params[0].Kind != StringKind || params[1].Kind != StringKind || params[2].Kind != StringKind || params[3].Kind != ListKind {
 		return malformed("invalid %s", command)
@@ -209,11 +235,11 @@ func (driver *editorDriver) addNode(ctx context.Context, command string, params 
 	}
 	path, token := string(params[0].String), string(params[2].String)
 	if command == "add-dir" {
-		directory, err := parent.AddDirectory(ctx, path, copySource)
-		if err == nil {
+		directory, dirErr := parent.AddDirectory(ctx, path, copySource)
+		if dirErr == nil {
 			driver.dirs[token] = directory
 		}
-		return err
+		return dirErr
 	}
 	file, err := parent.AddFile(ctx, path, copySource)
 	if err == nil {
@@ -236,11 +262,11 @@ func (driver *editorDriver) openNode(ctx context.Context, command string, params
 	}
 	path, token := string(params[0].String), string(params[2].String)
 	if command == "open-dir" {
-		directory, err := parent.OpenDirectory(ctx, path, revision)
-		if err == nil {
+		directory, dirErr := parent.OpenDirectory(ctx, path, revision)
+		if dirErr == nil {
 			driver.dirs[token] = directory
 		}
-		return err
+		return dirErr
 	}
 	file, err := parent.OpenFile(ctx, path, revision)
 	if err == nil {
@@ -294,37 +320,37 @@ func (driver *editorDriver) applyTextDelta(ctx context.Context, params []Item) e
 	reader, writer := io.Pipe()
 	stream := &deltaStream{writer: writer, done: make(chan error, 1)}
 	driver.deltas[token] = stream
-	go func() {
-		var err error
-		defer func() {
-			if recover() != nil {
-				err = errors.New("rasvn: textdelta handler panic")
-			}
-			_ = reader.CloseWithError(err)
-			stream.done <- err
-		}()
-		windows, openErr := delta.NewSvndiffReader(reader)
-		err = openErr
-		if err == nil {
-			for {
-				window, readErr := windows.NextWindow()
-				if errors.Is(readErr, io.EOF) {
-					break
-				}
-				if readErr != nil {
-					err = readErr
-					break
-				}
-				if err = handler.Window(window); err != nil {
-					break
-				}
-			}
-		}
-		if err == nil {
-			err = handler.Close()
-		}
-	}()
+	go stream.apply(reader, handler)
 	return nil
+}
+
+func (stream *deltaStream) apply(reader *io.PipeReader, handler delta.WindowHandler) {
+	var err error
+	defer func() {
+		if recover() != nil {
+			err = errors.New("rasvn: textdelta handler panic")
+		}
+		_ = reader.CloseWithError(err)
+		stream.done <- err
+	}()
+	windows, err := delta.NewSvndiffReader(reader)
+	if err != nil {
+		return
+	}
+	for {
+		window, readErr := windows.NextWindow()
+		if errors.Is(readErr, io.EOF) {
+			err = handler.Close()
+			return
+		}
+		if readErr != nil {
+			err = readErr
+			return
+		}
+		if err = handler.Window(window); err != nil {
+			return
+		}
+	}
 }
 
 func (driver *editorDriver) textDeltaChunk(params []Item) error {
@@ -348,16 +374,19 @@ func (driver *editorDriver) textDeltaEnd(params []Item) error {
 	if stream == nil {
 		return malformed("unknown text delta token")
 	}
-	_ = stream.writer.Close()
-	err := <-stream.done
+	err := stream.finish(nil)
 	delete(driver.deltas, token)
 	return err
 }
 
+func (stream *deltaStream) finish(cause error) error {
+	_ = stream.writer.CloseWithError(cause)
+	return <-stream.done
+}
+
 func (driver *editorDriver) abortDeltas(cause error) {
 	for token, stream := range driver.deltas {
-		_ = stream.writer.CloseWithError(cause)
-		<-stream.done
+		_ = stream.finish(cause) // The abort cause takes precedence.
 		delete(driver.deltas, token)
 	}
 }
@@ -408,10 +437,11 @@ func parseCopySource(item Item) (*delta.CopySource, error) {
 	if len(item.List) == 0 {
 		return nil, nil
 	}
-	if item.List[0].Kind != StringKind || item.List[1].Kind != NumberKind || item.List[1].Number > math.MaxInt64 {
+	rev, err := parseItemRevnum(item.List[1])
+	if item.List[0].Kind != StringKind || err != nil {
 		return nil, malformed("invalid copy source")
 	}
-	return &delta.CopySource{Path: string(item.List[0].String), Rev: svn.Revnum(item.List[1].Number)}, nil
+	return &delta.CopySource{Path: string(item.List[0].String), Rev: rev}, nil
 }
 
 func optionalRevisionValue(item Item) (svn.Revnum, error) {
@@ -421,10 +451,11 @@ func optionalRevisionValue(item Item) (svn.Revnum, error) {
 	if len(item.List) == 0 {
 		return svn.InvalidRevnum, nil
 	}
-	if item.List[0].Kind != NumberKind || item.List[0].Number > math.MaxInt64 {
+	rev, err := parseItemRevnum(item.List[0])
+	if err != nil {
 		return svn.InvalidRevnum, malformed("invalid revision")
 	}
-	return svn.Revnum(item.List[0].Number), nil
+	return rev, nil
 }
 
 func optionalChecksum(item Item) (*svn.Checksum, error) {
@@ -461,7 +492,7 @@ func commandResponse(status string, items ...Item) Item { return List(Word(statu
 
 func drainEditor(r *Reader) error {
 	for {
-		item, err := r.DecodeLimited(4096, MaxStringLength)
+		item, err := r.DecodeLimited(maxEditorCommandItems, MaxStringLength)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, svn.ErrRASvnConnectionClosed) {
 				return nil

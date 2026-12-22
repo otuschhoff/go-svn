@@ -12,6 +12,7 @@ import (
 )
 
 // NewEditor encodes ra_svn editor commands on w using svndiff version 0, 1 or 2.
+// Target revisions and non-nil copy sources require non-negative revisions.
 // Before each command, a non-nil pending callback can report a peer failure.
 // In that case the editor sends abort-edit once and returns the failure.
 // The caller is responsible for reading the peer's final response.
@@ -108,6 +109,9 @@ type deltaChunkWriter struct {
 }
 
 func (editor *wireEditor) SetTargetRevision(ctx context.Context, revision svn.Revnum) error {
+	if revision < 0 {
+		return svn.NewError(svn.ErrIncorrectParams, "invalid target revision")
+	}
 	return editor.send(ctx, "target-rev", Number(uint64(revision)))
 }
 
@@ -132,8 +136,12 @@ func (directory *wireDir) DeleteEntry(ctx context.Context, path string, revision
 }
 
 func (directory *wireDir) AddDirectory(ctx context.Context, path string, source *delta.CopySource) (delta.DirEditor, error) {
+	copySource, err := copySourceItem(source)
+	if err != nil {
+		return nil, err
+	}
 	token := directory.editor.token("d")
-	if err := directory.editor.send(ctx, "add-dir", String([]byte(path)), String([]byte(directory.token)), String([]byte(token)), copySourceItem(source)); err != nil {
+	if err = directory.editor.send(ctx, "add-dir", String([]byte(path)), String([]byte(directory.token)), String([]byte(token)), copySource); err != nil {
 		return nil, err
 	}
 	return &wireDir{editor: directory.editor, token: token}, nil
@@ -156,8 +164,12 @@ func (directory *wireDir) AbsentDirectory(ctx context.Context, path string) erro
 }
 
 func (directory *wireDir) AddFile(ctx context.Context, path string, source *delta.CopySource) (delta.FileEditor, error) {
+	copySource, err := copySourceItem(source)
+	if err != nil {
+		return nil, err
+	}
 	token := directory.editor.token("c")
-	if err := directory.editor.send(ctx, "add-file", String([]byte(path)), String([]byte(directory.token)), String([]byte(token)), copySourceItem(source)); err != nil {
+	if err = directory.editor.send(ctx, "add-file", String([]byte(path)), String([]byte(directory.token)), String([]byte(token)), copySource); err != nil {
 		return nil, err
 	}
 	return &wireFile{editor: directory.editor, token: token}, nil
@@ -234,11 +246,15 @@ func (deltaStream *wireDelta) Close() error {
 	return deltaStream.file.editor.send(deltaStream.ctx, "textdelta-end", String([]byte(deltaStream.file.token)))
 }
 
-func copySourceItem(source *delta.CopySource) Item {
+func copySourceItem(source *delta.CopySource) (Item, error) {
 	if source == nil {
-		return List()
+		return List(), nil
 	}
-	return List(String([]byte(source.Path)), Number(uint64(source.Rev)))
+	revision := source.Rev
+	if revision < 0 {
+		return Item{}, svn.NewError(svn.ErrIncorrectParams, "invalid copy source revision")
+	}
+	return List(String([]byte(source.Path)), Number(uint64(revision))), nil
 }
 
 func optionalBytes(value []byte) Item {

@@ -11,14 +11,15 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestEditorCallbackFailureDrainsThroughAbort(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer testutil.Close(t, clientStream)
+	defer testutil.Close(t, serverStream)
 	conn := newConnection(clientStream, nil, "", "", false)
 	want := errors.New("editor rejected revision")
 	editor := &failingEditor{err: want}
@@ -53,10 +54,10 @@ func TestEditorCallbackFailureDrainsThroughAbort(t *testing.T) {
 		}
 		serverDone <- nil
 	}()
-	if err := conn.driveEditor(t.Context(), editor, false); !errors.Is(err, want) {
+	if err := conn.driveEditor(t.Context(), editor, false); !errors.Is(err, want) || errors.Unwrap(err) != nil {
 		t.Fatalf("drive error = %v", err)
 	}
-	clientStream.Close()
+	testutil.Close(t, clientStream)
 	if editor.aborts != 1 {
 		t.Fatalf("abort calls = %d", editor.aborts)
 	}
@@ -67,8 +68,8 @@ func TestEditorCallbackFailureDrainsThroughAbort(t *testing.T) {
 
 func TestCloseEditFailureDoesNotWaitForAbort(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer testutil.Close(t, clientStream)
+	defer testutil.Close(t, serverStream)
 	conn := newConnection(clientStream, nil, "", "", false)
 	want := errors.New("close rejected")
 	editor := &closeFailingEditor{err: want}
@@ -103,8 +104,8 @@ func TestCloseEditFailureDoesNotWaitForAbort(t *testing.T) {
 
 func TestReportEarlyServerFailure(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	conn := newConnection(client, nil, "", "", false)
 	go func() {
 		_, _ = NewReader(server).Decode()
@@ -123,8 +124,8 @@ func TestReportEarlyServerFailure(t *testing.T) {
 
 func TestReportCallbackFailureConsumesOuterResponse(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer testutil.Close(t, clientStream)
+	defer testutil.Close(t, serverStream)
 	conn := newConnection(clientStream, nil, "", "", false)
 	want := errors.New("editor rejected revision")
 	serverDone := make(chan error, 1)

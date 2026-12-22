@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -56,17 +57,19 @@ func TestEditorCodecRoundTrip(t *testing.T) {
 	for version := 0; version <= 2; version++ {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			r, w := io.Pipe()
-			defer w.Close()
+			defer testutil.Close(t, w)
 			got := delta.NewTreeBuilder()
 			var replies bytes.Buffer
 			done := make(chan error, 1)
 			go func() {
 				err := DriveEditor(t.Context(), NewReader(r), NewWriter(&replies), got, false)
-				r.CloseWithError(err)
+				if closeErr := r.CloseWithError(err); closeErr != nil {
+					t.Error(closeErr)
+				}
 				done <- err
 			}()
 			sendTree(t, NewEditor(NewWriter(w), version, nil))
-			w.Close()
+			testutil.Close(t, w)
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
@@ -80,18 +83,43 @@ func TestEditorCodecRoundTrip(t *testing.T) {
 	}
 }
 
+func TestEditorCodecRejectsNegativeRequiredRevisions(t *testing.T) {
+	ctx := t.Context()
+	var wire bytes.Buffer
+	editor := NewEditor(NewWriter(&wire), 0, nil)
+	if err := editor.SetTargetRevision(ctx, svn.InvalidRevnum); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("target revision: %v", err)
+	}
+	root, err := editor.OpenRoot(ctx, svn.InvalidRevnum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &delta.CopySource{Path: "/trunk", Rev: -2}
+	if _, err := root.AddDirectory(ctx, "dir", source); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("directory copy: %v", err)
+	}
+	if _, err := root.AddFile(ctx, "file", source); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("file copy: %v", err)
+	}
+	if got := wire.String(); got != "( open-root ( ( ) 2:d0 ) ) " {
+		t.Fatalf("expected only open-root with omitted revision, got %q", got)
+	}
+}
+
 func TestEditorCodecPendingFailure(t *testing.T) {
 	ctx := t.Context()
 	r, w := io.Pipe()
-	defer w.Close()
+	defer testutil.Close(t, w)
 	responses, replies := io.Pipe()
-	defer responses.Close()
+	defer testutil.Close(t, responses)
 	receiver := &failingEditor{err: svn.ErrIncorrectParams}
 	done := make(chan error, 1)
 	go func() {
 		err := DriveEditor(ctx, NewReader(r), NewWriter(replies), receiver, false)
-		r.CloseWithError(err)
-		replies.Close()
+		if closeErr := r.CloseWithError(err); closeErr != nil {
+			t.Error(closeErr)
+		}
+		testutil.Close(t, replies)
 		done <- err
 	}()
 	var pending error
@@ -113,7 +141,7 @@ func TestEditorCodecPendingFailure(t *testing.T) {
 	if err := sender.AbortEdit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	w.Close()
+	testutil.Close(t, w)
 	if err := <-done; !errors.Is(err, receiver.err) || receiver.aborts != 1 {
 		t.Fatalf("receiver: %v, aborts %d", err, receiver.aborts)
 	}
