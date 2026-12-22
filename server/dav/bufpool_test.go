@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/internal/spillbuf"
+	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -138,6 +140,48 @@ func TestSweepStaleActivities(t *testing.T) {
 	}
 	if _, err := os.Stat(freshPath); err != nil {
 		t.Fatalf("expected fresh activity to remain, got %v", err)
+	}
+}
+
+func TestSweepAbortsOnlyStaleTransactions(t *testing.T) {
+	ctx := t.Context()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := repo.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	}()
+	q := request{ctx: ctx, repository: repo}
+	start := func(id string) string {
+		t.Helper()
+		txn, beginErr := repo.BeginTxnForCommit(ctx, repos.CommitOptions{})
+		if beginErr != nil {
+			t.Fatal(beginErr)
+		}
+		if storeErr := q.storeActivity(id, txn.Name()); storeErr != nil {
+			t.Fatal(storeErr)
+		}
+		return txn.Name()
+	}
+	stale, fresh := start("stale"), start("fresh")
+	path := q.activity("stale")
+	past := time.Now().Add(-2 * staleActivityTTL)
+	if timeErr := os.Chtimes(path, past, past); timeErr != nil {
+		t.Fatal(timeErr)
+	}
+	maybeSweepActivities(ctx, repo, filepath.Dir(path), time.Now().Add(activitySweepInterval))
+	if _, openErr := repo.OpenTxn(ctx, stale); !errors.Is(openErr, svn.ErrFSNoSuchTransaction) {
+		t.Fatalf("stale transaction: got %v, want no such transaction", openErr)
+	}
+	live, openErr := repo.OpenTxn(ctx, fresh)
+	if openErr != nil {
+		t.Fatalf("fresh transaction: %v", openErr)
+	}
+	if abortErr := live.Abort(ctx); abortErr != nil {
+		t.Fatal(abortErr)
 	}
 }
 
