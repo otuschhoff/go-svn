@@ -676,8 +676,8 @@ func TestInMemorySwitch(t *testing.T) {
 		t.Fatalf("switched info = %#v, error = %v", info, err)
 	}
 	fileTarget := filepath.Join(working, "target-file")
-	if _, err := database.Switch(ctx, session, fileTarget, "memory://wc-switch/branches/source-file", 1, UpdateOptions{Depth: svn.DepthEmpty}); err != nil {
-		t.Fatal(err)
+	if _, switchErr := database.Switch(ctx, session, fileTarget, "memory://wc-switch/branches/source-file", 1, UpdateOptions{Depth: svn.DepthEmpty}); switchErr != nil {
+		t.Fatal(switchErr)
 	}
 	if contents, err := os.ReadFile(fileTarget); err != nil || string(contents) != "branch file\n" {
 		t.Fatalf("switched file content = %q, error = %v", contents, err)
@@ -1308,8 +1308,8 @@ func TestUpdateTreeConflictReferenceCompatible(t *testing.T) {
 		current, _ := database.Info(context.Background(), target)
 		t.Fatalf("tree conflict status: %v\n%s\nskel=%s\ninfo=%#v", err, output, conflictData, current)
 	}
-	if _, err := os.Stat(target); !os.IsNotExist(err) {
-		t.Fatalf("locally deleted file was recreated: %v", err)
+	if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+		t.Fatalf("locally deleted file was recreated: %v", statErr)
 	}
 	info, err := database.Info(context.Background(), target)
 	if err != nil || info.Conflict == nil || !info.Conflict.Tree {
@@ -1318,8 +1318,8 @@ func TestUpdateTreeConflictReferenceCompatible(t *testing.T) {
 	if info.Conflict.TreeReason != "deleted" || info.Conflict.TreeAction != "edited" {
 		t.Fatalf("tree conflict details = %#v", info.Conflict)
 	}
-	if err := database.ResolveWithChoice(context.Background(), target, ConflictTheirs); err != nil {
-		t.Fatal(err)
+	if resolveWithChoiceErr := database.ResolveWithChoice(context.Background(), target, ConflictTheirs); resolveWithChoiceErr != nil {
+		t.Fatal(resolveWithChoiceErr)
 	}
 	contents, err := os.ReadFile(target)
 	if err != nil || string(contents) != "remote\n" {
@@ -1464,18 +1464,18 @@ func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
 		t.Fatalf("directory tree conflict status: %v\n%s", err, output)
 	}
 	var baseDescendants int
-	if err := database.sql.QueryRow(`SELECT COUNT(*) FROM NODES WHERE wc_id=? AND local_relpath LIKE 'directory/%' AND op_depth=0`, database.wcID).Scan(&baseDescendants); err != nil {
-		t.Fatal(err)
+	if scanErr := database.sql.QueryRow(`SELECT COUNT(*) FROM NODES WHERE wc_id=? AND local_relpath LIKE 'directory/%' AND op_depth=0`, database.wcID).Scan(&baseDescendants); scanErr != nil {
+		t.Fatal(scanErr)
 	}
 	if baseDescendants != 0 {
 		t.Fatalf("orphaned BASE descendants = %d", baseDescendants)
 	}
-	if _, err := os.Stat(filepath.Join(working, "clean-directory")); !os.IsNotExist(err) {
-		t.Fatalf("clean deleted directory remains: %v", err)
+	if _, statErr := os.Stat(filepath.Join(working, "clean-directory")); !os.IsNotExist(statErr) {
+		t.Fatalf("clean deleted directory remains: %v", statErr)
 	}
 	var cleanRows int
-	if err := database.sql.QueryRow(`SELECT COUNT(*) FROM NODES WHERE wc_id=? AND (local_relpath='clean-directory' OR local_relpath LIKE 'clean-directory/%')`, database.wcID).Scan(&cleanRows); err != nil {
-		t.Fatal(err)
+	if scanErr := database.sql.QueryRow(`SELECT COUNT(*) FROM NODES WHERE wc_id=? AND (local_relpath='clean-directory' OR local_relpath LIKE 'clean-directory/%')`, database.wcID).Scan(&cleanRows); scanErr != nil {
+		t.Fatal(scanErr)
 	}
 	if cleanRows != 0 {
 		t.Fatalf("clean deleted directory metadata rows = %d", cleanRows)
@@ -1504,37 +1504,37 @@ func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
 	if err != nil || !bytes.Contains(output, []byte("D     C")) {
 		t.Fatalf("directory obstruction status: %v\n%s", err, output)
 	}
-	if _, err := os.Stat(filepath.Join(directoryObstructionTarget, "local")); err != nil {
-		t.Fatalf("local obstruction child: %v", err)
+	if _, statErr := os.Stat(filepath.Join(directoryObstructionTarget, "local")); statErr != nil {
+		t.Fatalf("local obstruction child: %v", statErr)
 	}
-	if _, err := os.Stat(filepath.Join(directoryObstructionTarget, "remote")); !os.IsNotExist(err) {
-		t.Fatalf("suppressed remote obstruction child: %v", err)
+	if _, statErr := os.Stat(filepath.Join(directoryObstructionTarget, "remote")); !os.IsNotExist(statErr) {
+		t.Fatalf("suppressed remote obstruction child: %v", statErr)
 	}
 	forcedWorking := filepath.Join(root, "forced-working")
 	forcedDatabase := checkoutTestWorkingCopy(context.Background(), t, session, forcedWorking, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity})
 	defer testutil.Close(t, forcedDatabase)
 	forcedTarget := filepath.Join(forcedWorking, "forced-obstruction")
-	if err := os.WriteFile(forcedTarget, []byte("forced local\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(forcedTarget, []byte("forced local\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
 	forcedDirectoryTarget := filepath.Join(forcedWorking, "forced-directory-obstruction")
-	if err := os.Mkdir(forcedDirectoryTarget, 0o755); err != nil {
-		t.Fatal(err)
+	if mkdirErr := os.Mkdir(forcedDirectoryTarget, 0o755); mkdirErr != nil {
+		t.Fatal(mkdirErr)
 	}
-	if err := os.WriteFile(filepath.Join(forcedDirectoryTarget, "local"), []byte("local\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(filepath.Join(forcedDirectoryTarget, "local"), []byte("local\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
-	if err := os.WriteFile(filepath.Join(reference, "forced-obstruction"), []byte("forced remote\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(filepath.Join(reference, "forced-obstruction"), []byte("forced remote\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
 	if output, err := exec.Command(svnTool, "add", "-q", filepath.Join(reference, "forced-obstruction")).CombinedOutput(); err != nil {
 		t.Fatalf("svn add forced obstruction: %v\n%s", err, output)
 	}
-	if err := os.Mkdir(filepath.Join(reference, "forced-directory-obstruction"), 0o755); err != nil {
-		t.Fatal(err)
+	if mkdirErr := os.Mkdir(filepath.Join(reference, "forced-directory-obstruction"), 0o755); mkdirErr != nil {
+		t.Fatal(mkdirErr)
 	}
-	if err := os.WriteFile(filepath.Join(reference, "forced-directory-obstruction", "remote"), []byte("remote\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(filepath.Join(reference, "forced-directory-obstruction", "remote"), []byte("remote\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
 	if output, err := exec.Command(svnTool, "add", "-q", filepath.Join(reference, "forced-directory-obstruction")).CombinedOutput(); err != nil {
 		t.Fatalf("svn add forced directory obstruction: %v\n%s", err, output)
@@ -1542,8 +1542,8 @@ func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
 	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "forced obstruction", reference).CombinedOutput(); err != nil {
 		t.Fatalf("svn commit forced obstruction: %v\n%s", err, output)
 	}
-	if _, err := forcedDatabase.Update(context.Background(), session, forcedWorking, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity, Force: true}); err != nil {
-		t.Fatal(err)
+	if _, updateErr := forcedDatabase.Update(context.Background(), session, forcedWorking, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity, Force: true}); updateErr != nil {
+		t.Fatal(updateErr)
 	}
 	contents, err = os.ReadFile(forcedTarget)
 	if err != nil || string(contents) != "forced local\n" {
@@ -1554,12 +1554,12 @@ func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
 		t.Fatalf("forced obstruction status: %v\n%s", err, output)
 	}
 	for _, name := range []string{"local", "remote"} {
-		if _, err := os.Stat(filepath.Join(forcedDirectoryTarget, name)); err != nil {
-			t.Fatalf("forced directory obstruction child %s: %v", name, err)
+		if _, statErr := os.Stat(filepath.Join(forcedDirectoryTarget, name)); statErr != nil {
+			t.Fatalf("forced directory obstruction child %s: %v", name, statErr)
 		}
 	}
-	if _, err := database.Update(context.Background(), session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
-		t.Fatalf("update with unresolved tree conflicts: %v", err)
+	if _, updateErr := database.Update(context.Background(), session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); updateErr != nil {
+		t.Fatalf("update with unresolved tree conflicts: %v", updateErr)
 	}
 	output, err = exec.Command(svnTool, "status", collisionTarget).CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("R     C")) {
@@ -1612,45 +1612,45 @@ func TestUpdateEditorUsesLocalCopySource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := editor.SetTargetRevision(ctx, 1); err != nil {
-		t.Fatal(err)
+	if setTargetRevisionErr := editor.SetTargetRevision(ctx, 1); setTargetRevisionErr != nil {
+		t.Fatal(setTargetRevisionErr)
 	}
 	rootEditor, err := editor.OpenRoot(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rootEditor.DeleteEntry(ctx, "source", 1); err != nil {
-		t.Fatal(err)
+	if deleteEntryErr := rootEditor.DeleteEntry(ctx, "source", 1); deleteEntryErr != nil {
+		t.Fatal(deleteEntryErr)
 	}
-	if err := rootEditor.DeleteEntry(ctx, "source-directory", 1); err != nil {
-		t.Fatal(err)
+	if deleteEntryErr := rootEditor.DeleteEntry(ctx, "source-directory", 1); deleteEntryErr != nil {
+		t.Fatal(deleteEntryErr)
 	}
 	file, err := rootEditor.AddFile(ctx, "copy", &delta.CopySource{Path: "/trunk/source", Rev: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	checksum := svn.Sum(svn.ChecksumMD5, contents)
-	if err := file.Close(ctx, &checksum); err != nil {
-		t.Fatal(err)
+	if closeErr := file.Close(ctx, &checksum); closeErr != nil {
+		t.Fatal(closeErr)
 	}
 	directory, err := rootEditor.AddDirectory(ctx, "copied-directory", &delta.CopySource{Path: "/trunk/source-directory", Rev: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := directory.Close(ctx); err != nil {
-		t.Fatal(err)
+	if closeErr := directory.Close(ctx); closeErr != nil {
+		t.Fatal(closeErr)
 	}
-	if err := rootEditor.Close(ctx); err != nil {
-		t.Fatal(err)
+	if closeErr := rootEditor.Close(ctx); closeErr != nil {
+		t.Fatal(closeErr)
 	}
-	if err := editor.CloseEdit(ctx); err != nil {
-		t.Fatal(err)
+	if closeEditErr := editor.CloseEdit(ctx); closeEditErr != nil {
+		t.Fatal(closeEditErr)
 	}
-	if _, err := os.Stat(filepath.Join(working, "source")); !os.IsNotExist(err) {
-		t.Fatalf("deleted copy source remains: %v", err)
+	if _, statErr := os.Stat(filepath.Join(working, "source")); !os.IsNotExist(statErr) {
+		t.Fatalf("deleted copy source remains: %v", statErr)
 	}
-	if _, err := os.Stat(filepath.Join(working, "source-directory")); !os.IsNotExist(err) {
-		t.Fatalf("deleted directory copy source remains: %v", err)
+	if _, statErr := os.Stat(filepath.Join(working, "source-directory")); !os.IsNotExist(statErr) {
+		t.Fatalf("deleted directory copy source remains: %v", statErr)
 	}
 	actual, err := os.ReadFile(filepath.Join(working, "copy"))
 	if err != nil || !bytes.Equal(actual, contents) {

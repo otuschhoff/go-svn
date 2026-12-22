@@ -110,17 +110,17 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 	if info.Revision != 2 {
 		t.Fatalf("commit revision = %d", info.Revision)
 	}
-	if i, err := other.Info(ctx, child); err != nil || i.Revision != info.Revision {
-		t.Fatalf("second WC: %+v %v", i, err)
+	if i, infoErr := other.Info(ctx, child); infoErr != nil || i.Revision != info.Revision {
+		t.Fatalf("second WC: %+v %v", i, infoErr)
 	}
 	for name, want := range map[string]string{"modified": "new\n", "added": "added\n", "directory/child": "other\n"} {
 		var contents bytes.Buffer
-		if _, _, err := session.GetFile(ctx, name, 2, &contents, false); err != nil || contents.String() != want {
-			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), err)
+		if _, _, getFileErr := session.GetFile(ctx, name, 2, &contents, false); getFileErr != nil || contents.String() != want {
+			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), getFileErr)
 		}
 	}
-	if kind, err := session.CheckPath(ctx, "deleted", 2); err != nil || kind != svn.NodeNone {
-		t.Fatalf("deleted kind = %v, error = %v", kind, err)
+	if kind, checkPathErr := session.CheckPath(ctx, "deleted", 2); checkPathErr != nil || kind != svn.NodeNone {
+		t.Fatalf("deleted kind = %v, error = %v", kind, checkPathErr)
 	}
 	_, addedProperties, err := session.GetFile(ctx, "added", 2, nil, true)
 	if err != nil || string(addedProperties["custom"]) != "value" {
@@ -130,24 +130,24 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 	if err != nil || string(rootProperties["root-property"]) != "root-value" {
 		t.Fatalf("root properties = %#v, error = %v", rootProperties, err)
 	}
-	if err := database.Status(ctx, working, StatusOptions{Depth: svn.DepthInfinity}, func(status *Status) error {
+	if statusErr := database.Status(ctx, working, StatusOptions{Depth: svn.DepthInfinity}, func(status *Status) error {
 		if status.NodeStatus != StatusNormal || status.PropertyStatus != StatusNormal {
 			t.Fatalf("post-commit status = %#v", status)
 		}
 		return nil
-	}); err != nil {
-		t.Fatal(err)
+	}); statusErr != nil {
+		t.Fatal(statusErr)
 	}
 	copied := filepath.Join(working, "copied")
-	if err := database.Copy(ctx, filepath.Join(working, "a b%20c"), filepath.Join(working, "literal")); err != nil {
-		t.Fatal(err)
+	if copyErr := database.Copy(ctx, filepath.Join(working, "a b%20c"), filepath.Join(working, "literal")); copyErr != nil {
+		t.Fatal(copyErr)
 	}
-	if err := database.Copy(ctx, filepath.Join(working, "modified"), copied); err != nil {
-		t.Fatal(err)
+	if copyErr := database.Copy(ctx, filepath.Join(working, "modified"), copied); copyErr != nil {
+		t.Fatal(copyErr)
 	}
 	moved := filepath.Join(working, "moved")
-	if err := database.Move(ctx, filepath.Join(working, "directory"), moved, false); err != nil {
-		t.Fatal(err)
+	if moveErr := database.Move(ctx, filepath.Join(working, "directory"), moved, false); moveErr != nil {
+		t.Fatal(moveErr)
 	}
 	info, err = database.Commit(ctx, session, working, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("copy and move")}, Depth: svn.DepthInfinity})
 	if err != nil {
@@ -158,26 +158,26 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 	}
 	for name, want := range map[string]string{"copied": "new\n", "moved/child": "child\n"} {
 		var contents bytes.Buffer
-		if _, _, err := session.GetFile(ctx, name, 3, &contents, false); err != nil || contents.String() != want {
-			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), err)
+		if _, _, getFileErr := session.GetFile(ctx, name, 3, &contents, false); getFileErr != nil || contents.String() != want {
+			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), getFileErr)
 		}
 	}
 	var maxRevision svn.Revnum
-	if err := database.sql.QueryRowContext(ctx, `SELECT MAX(revision) FROM NODES_BASE WHERE file_external IS NULL AND presence='normal'`).Scan(&maxRevision); err != nil || maxRevision != 3 {
-		t.Errorf("svnversion max revision = %d, %v", maxRevision, err)
+	if scanErr := database.sql.QueryRowContext(ctx, `SELECT MAX(revision) FROM NODES_BASE WHERE file_external IS NULL AND presence='normal'`).Scan(&maxRevision); scanErr != nil || maxRevision != 3 {
+		t.Errorf("svnversion max revision = %d, %v", maxRevision, scanErr)
 	}
 	assertRepositoryFile(t, ctx, session, "literal", 3, "literal\n")
-	if kind, err := session.CheckPath(ctx, "directory", 3); err != nil || kind != svn.NodeNone {
-		t.Fatalf("moved source kind = %v, error = %v", kind, err)
+	if kind, checkPathErr := session.CheckPath(ctx, "directory", 3); checkPathErr != nil || kind != svn.NodeNone {
+		t.Fatalf("moved source kind = %v, error = %v", kind, checkPathErr)
 	}
-	if err := database.Delete(ctx, copied, DeleteOptions{}); err != nil {
-		t.Fatal(err)
+	if deleteErr := database.Delete(ctx, copied, DeleteOptions{}); deleteErr != nil {
+		t.Fatal(deleteErr)
 	}
-	if err := os.WriteFile(copied, []byte("replacement\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(copied, []byte("replacement\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
-	if err := database.Add(ctx, copied, AddOptions{Force: true}); err != nil {
-		t.Fatal(err)
+	if addErr := database.Add(ctx, copied, AddOptions{Force: true}); addErr != nil {
+		t.Fatal(addErr)
 	}
 	info, err = database.Commit(ctx, session, copied, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("replace")}, Depth: svn.DepthEmpty})
 	if err != nil {
@@ -187,18 +187,18 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 		t.Fatalf("replacement revision = %d", info.Revision)
 	}
 	var replacement bytes.Buffer
-	if _, _, err := session.GetFile(ctx, "copied", 4, &replacement, false); err != nil || replacement.String() != "replacement\n" {
-		t.Fatalf("replacement = %q, error = %v", replacement.String(), err)
+	if _, _, getFileErr := session.GetFile(ctx, "copied", 4, &replacement, false); getFileErr != nil || replacement.String() != "replacement\n" {
+		t.Fatalf("replacement = %q, error = %v", replacement.String(), getFileErr)
 	}
 	special := filepath.Join(working, "special")
-	if err := os.Symlink("modified", special); err != nil {
+	if symlinkErr := os.Symlink("modified", special); symlinkErr != nil {
 		if runtime.GOOS == "windows" {
-			t.Skipf("symlinks unavailable: %v", err)
+			t.Skipf("symlinks unavailable: %v", symlinkErr)
 		}
-		t.Fatal(err)
+		t.Fatal(symlinkErr)
 	}
-	if err := database.Add(ctx, special, AddOptions{}); err != nil {
-		t.Fatal(err)
+	if addErr := database.Add(ctx, special, AddOptions{}); addErr != nil {
+		t.Fatal(addErr)
 	}
 	info, err = database.Commit(ctx, session, special, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("special")}, Depth: svn.DepthEmpty})
 	if err != nil {
@@ -932,8 +932,8 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 	}
 	for name, want := range map[string]string{"modified": "new\n", "added": "added\n", "translated": "$Rev$\r\nchanged\r\n"} {
 		var contents bytes.Buffer
-		if _, _, err := session.GetFile(context.Background(), name, 2, &contents, false); err != nil || contents.String() != want {
-			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), err)
+		if _, _, getFileErr := session.GetFile(context.Background(), name, 2, &contents, false); getFileErr != nil || contents.String() != want {
+			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), getFileErr)
 		}
 	}
 	_, addedProperties, err := session.GetFile(context.Background(), "added", 2, nil, true)
@@ -973,8 +973,8 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 	if workingContents, err := os.ReadFile(translated); err != nil || string(workingContents) != "$Rev: 2 $\r\nchanged\r\n" {
 		t.Fatalf("translated working file = %q, error = %v", workingContents, err)
 	}
-	if kind, err := session.CheckPath(context.Background(), "deleted", 2); err != nil || kind != svn.NodeNone {
-		t.Fatalf("deleted kind = %v, error = %v", kind, err)
+	if kind, checkPathErr := session.CheckPath(context.Background(), "deleted", 2); checkPathErr != nil || kind != svn.NodeNone {
+		t.Fatalf("deleted kind = %v, error = %v", kind, checkPathErr)
 	}
 	if output, err := exec.Command(svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
 		difference, _ := exec.Command(svnTool, "diff", translated).CombinedOutput()
@@ -984,11 +984,11 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 		t.Fatalf("svnadmin verify: %v\n%s", err, output)
 	}
 
-	if err := database.Copy(context.Background(), modified, filepath.Join(working, "copied")); err != nil {
-		t.Fatal(err)
+	if copyErr := database.Copy(context.Background(), modified, filepath.Join(working, "copied")); copyErr != nil {
+		t.Fatal(copyErr)
 	}
-	if err := database.Move(context.Background(), filepath.Join(working, "directory"), filepath.Join(working, "moved"), false); err != nil {
-		t.Fatal(err)
+	if moveErr := database.Move(context.Background(), filepath.Join(working, "directory"), filepath.Join(working, "moved"), false); moveErr != nil {
+		t.Fatal(moveErr)
 	}
 	info, err = database.Commit(context.Background(), session, working, CommitOptions{
 		RevisionProperties: svn.Props{"svn:log": []byte("copy and move")}, Depth: svn.DepthInfinity,
@@ -1001,25 +1001,25 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 	}
 	for name, want := range map[string]string{"copied": "new\n", "moved/child": "child\n"} {
 		var contents bytes.Buffer
-		if _, _, err := session.GetFile(context.Background(), name, 3, &contents, false); err != nil || contents.String() != want {
-			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), err)
+		if _, _, getFileErr := session.GetFile(context.Background(), name, 3, &contents, false); getFileErr != nil || contents.String() != want {
+			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), getFileErr)
 		}
 	}
-	if kind, err := session.CheckPath(context.Background(), "directory", 3); err != nil || kind != svn.NodeNone {
-		t.Fatalf("moved source kind = %v, error = %v", kind, err)
+	if kind, checkPathErr := session.CheckPath(context.Background(), "directory", 3); checkPathErr != nil || kind != svn.NodeNone {
+		t.Fatalf("moved source kind = %v, error = %v", kind, checkPathErr)
 	}
 	if output, err := exec.Command(svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
 		t.Fatalf("svn status after copy/move commit: %v\n%s", err, output)
 	}
 	replaced := filepath.Join(working, "copied")
-	if err := database.Delete(context.Background(), replaced, DeleteOptions{}); err != nil {
-		t.Fatal(err)
+	if deleteErr := database.Delete(context.Background(), replaced, DeleteOptions{}); deleteErr != nil {
+		t.Fatal(deleteErr)
 	}
-	if err := os.WriteFile(replaced, []byte("replacement\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(replaced, []byte("replacement\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
-	if err := database.Add(context.Background(), replaced, AddOptions{Force: true}); err != nil {
-		t.Fatal(err)
+	if addErr := database.Add(context.Background(), replaced, AddOptions{Force: true}); addErr != nil {
+		t.Fatal(addErr)
 	}
 	info, err = database.Commit(context.Background(), session, working, CommitOptions{
 		RevisionProperties: svn.Props{"svn:log": []byte("replacement")}, Depth: svn.DepthInfinity,
@@ -1031,18 +1031,18 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 		t.Fatalf("replacement revision = %d", info.Revision)
 	}
 	var replacement bytes.Buffer
-	if _, _, err := session.GetFile(context.Background(), "copied", 4, &replacement, false); err != nil || replacement.String() != "replacement\n" {
-		t.Fatalf("repository replacement = %q, error = %v", replacement.String(), err)
+	if _, _, getFileErr := session.GetFile(context.Background(), "copied", 4, &replacement, false); getFileErr != nil || replacement.String() != "replacement\n" {
+		t.Fatalf("repository replacement = %q, error = %v", replacement.String(), getFileErr)
 	}
 	if output, err := exec.Command(svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
 		t.Fatalf("svn status after replacement commit: %v\n%s", err, output)
 	}
-	if err := os.WriteFile(eol, []byte("root depth\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(eol, []byte("root depth\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
 	nested := filepath.Join(working, "moved", "child")
-	if err := os.WriteFile(nested, []byte("nested depth\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(nested, []byte("nested depth\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
 	info, err = database.Commit(context.Background(), session, working, CommitOptions{
 		RevisionProperties: svn.Props{"svn:log": []byte("files depth")}, Depth: svn.DepthFiles,
@@ -1055,8 +1055,8 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 	}
 	for name, want := range map[string]string{"eol": "root depth\n", "moved/child": "child\n"} {
 		var contents bytes.Buffer
-		if _, _, err := session.GetFile(context.Background(), name, 5, &contents, false); err != nil || contents.String() != want {
-			t.Fatalf("files-depth repository %s = %q, error = %v", name, contents.String(), err)
+		if _, _, getFileErr := session.GetFile(context.Background(), name, 5, &contents, false); getFileErr != nil || contents.String() != want {
+			t.Fatalf("files-depth repository %s = %q, error = %v", name, contents.String(), getFileErr)
 		}
 	}
 	if output, err := exec.Command(svnTool, "status", working).CombinedOutput(); err != nil || !bytes.Contains(output, []byte("M       "+nested)) || bytes.Contains(output, []byte("M       "+eol)) {
@@ -1075,44 +1075,44 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 		t.Fatalf("svn status after depth commits: %v\n%s", err, output)
 	}
 	var lock *svn.Lock
-	if err := session.Lock(context.Background(), map[string]svn.Revnum{"moved/child": 6}, "commit lock", false, func(_ string, value *svn.Lock, callbackErr error) error {
+	if lockErr := session.Lock(context.Background(), map[string]svn.Revnum{"moved/child": 6}, "commit lock", false, func(_ string, value *svn.Lock, callbackErr error) error {
 		lock = value
 		return callbackErr
-	}); err != nil || lock == nil {
-		t.Fatalf("lock = %#v, error = %v", lock, err)
+	}); lockErr != nil || lock == nil {
+		t.Fatalf("lock = %#v, error = %v", lock, lockErr)
 	}
-	if _, err := database.sql.Exec(`INSERT INTO LOCK (repos_id, repos_relpath, lock_token, lock_owner, lock_comment)
-		VALUES (?, ?, ?, ?, ?)`, database.repository.ID, "trunk/moved/child", lock.Token, lock.Owner, lock.Comment); err != nil {
-		t.Fatal(err)
+	if _, execErr := database.sql.Exec(`INSERT INTO LOCK (repos_id, repos_relpath, lock_token, lock_owner, lock_comment)
+		VALUES (?, ?, ?, ?, ?)`, database.repository.ID, "trunk/moved/child", lock.Token, lock.Owner, lock.Comment); execErr != nil {
+		t.Fatal(execErr)
 	}
-	if err := os.WriteFile(nested, []byte("keep lock\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(nested, []byte("keep lock\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
-	if _, err := database.Commit(context.Background(), session, working, CommitOptions{
+	if _, commitErr := database.Commit(context.Background(), session, working, CommitOptions{
 		RevisionProperties: svn.Props{"svn:log": []byte("keep lock")}, Depth: svn.DepthInfinity, KeepLocks: true,
-	}); err != nil {
-		t.Fatal(err)
+	}); commitErr != nil {
+		t.Fatal(commitErr)
 	}
-	if current, err := session.GetLock(context.Background(), "moved/child"); err != nil || current == nil || current.Token != lock.Token {
-		t.Fatalf("kept repository lock = %#v, error = %v", current, err)
+	if current, getLockErr := session.GetLock(context.Background(), "moved/child"); getLockErr != nil || current == nil || current.Token != lock.Token {
+		t.Fatalf("kept repository lock = %#v, error = %v", current, getLockErr)
 	}
-	if err := os.WriteFile(nested, []byte("release lock\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(nested, []byte("release lock\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
-	if _, err := database.Commit(context.Background(), session, working, CommitOptions{
+	if _, commitErr := database.Commit(context.Background(), session, working, CommitOptions{
 		RevisionProperties: svn.Props{"svn:log": []byte("release lock")}, Depth: svn.DepthInfinity,
-	}); err != nil {
-		t.Fatal(err)
+	}); commitErr != nil {
+		t.Fatal(commitErr)
 	}
-	if current, err := session.GetLock(context.Background(), "moved/child"); err != nil || current != nil {
-		t.Fatalf("repository lock after commit = %#v, error = %v", current, err)
+	if current, getLockErr := session.GetLock(context.Background(), "moved/child"); getLockErr != nil || current != nil {
+		t.Fatalf("repository lock after commit = %#v, error = %v", current, getLockErr)
 	}
 	nestedInfo, err := database.Info(context.Background(), nested)
 	if err != nil || nestedInfo.Lock != nil {
 		t.Fatalf("working-copy lock after commit = %#v, error = %v", nestedInfo.Lock, err)
 	}
-	if err := os.WriteFile(nested, []byte("single target\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(nested, []byte("single target\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
 	info, err = database.Commit(context.Background(), session, nested, CommitOptions{
 		RevisionProperties: svn.Props{"svn:log": []byte("single file")}, Depth: svn.DepthEmpty,
@@ -1182,8 +1182,8 @@ func TestCommitChangelistFiltering(t *testing.T) {
 	}
 	for name, want := range map[string]string{"selected": "selected one\n", "excluded": "base\n"} {
 		var contents bytes.Buffer
-		if _, _, err := session.GetFile(ctx, name, 2, &contents, false); err != nil || contents.String() != want {
-			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), err)
+		if _, _, getFileErr := session.GetFile(ctx, name, 2, &contents, false); getFileErr != nil || contents.String() != want {
+			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), getFileErr)
 		}
 	}
 	selectedInfo, err := database.Info(ctx, selected)
@@ -1194,14 +1194,14 @@ func TestCommitChangelistFiltering(t *testing.T) {
 	if err != nil || excludedInfo.Changelist != "later" {
 		t.Fatalf("excluded changelist = %q, error = %v", excludedInfo.Changelist, err)
 	}
-	if err := os.WriteFile(selected, []byte("selected two\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(selected, []byte("selected two\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
-	if _, err := database.Commit(ctx, session, working, CommitOptions{
+	if _, commitErr := database.Commit(ctx, session, working, CommitOptions{
 		RevisionProperties: svn.Props{"svn:log": []byte("clear selected changelist")}, Depth: svn.DepthInfinity,
 		Changelists: []string{"commit-me"},
-	}); err != nil {
-		t.Fatal(err)
+	}); commitErr != nil {
+		t.Fatal(commitErr)
 	}
 	selectedInfo, err = database.Info(ctx, selected)
 	if err != nil || selectedInfo.Changelist != "" {
@@ -1215,8 +1215,8 @@ func TestCommitChangelistFiltering(t *testing.T) {
 	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/trunk", reference).CombinedOutput(); err != nil {
 		t.Fatalf("svn checkout reference: %v\n%s", err, output)
 	}
-	if err := os.WriteFile(filepath.Join(reference, "excluded"), []byte("repository change\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(filepath.Join(reference, "excluded"), []byte("repository change\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
 	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "concurrent", reference).CombinedOutput(); err != nil {
 		t.Fatalf("svn commit concurrent: %v\n%s", err, output)
@@ -1232,11 +1232,11 @@ func TestCommitChangelistFiltering(t *testing.T) {
 	if readErr != nil || string(contents) != "excluded one\n" {
 		t.Fatalf("local contents after failed commit = %q, error = %v", contents, readErr)
 	}
-	if err := os.WriteFile(selected, []byte("local after delete\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(selected, []byte("local after delete\n"), 0o644); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
-	if err := database.SetChangelist(ctx, selected, "delete-case"); err != nil {
-		t.Fatal(err)
+	if setChangelistErr := database.SetChangelist(ctx, selected, "delete-case"); setChangelistErr != nil {
+		t.Fatal(setChangelistErr)
 	}
 	if output, err := exec.Command(svnTool, "delete", "-q", filepath.Join(reference, "selected")).CombinedOutput(); err != nil {
 		t.Fatalf("svn delete concurrent target: %v\n%s", err, output)

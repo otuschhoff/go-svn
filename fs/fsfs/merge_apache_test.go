@@ -121,9 +121,9 @@ func TestMergeApacheRevision(t *testing.T) {
 						t.Fatal(beginTxnErr)
 					}
 					if rev == 10 {
-						r, err := seed.Root(ctx)
-						if err != nil {
-							t.Fatal(err)
+						r, rootErr := seed.Root(ctx)
+						if rootErr != nil {
+							t.Fatal(rootErr)
 						}
 						if err := r.MakeDir(ctx, "/seed"); err != nil {
 							t.Fatal(err)

@@ -117,8 +117,8 @@ func TestConcurrentTransactionMergeAndConflict(t *testing.T) {
 		if beginTxnErr != nil {
 			t.Fatal(beginTxnErr)
 		}
-		if err := rootValue.MakeFile(context.Background(), name); err != nil {
-			t.Fatal(err)
+		if makeFileErr := rootValue.MakeFile(context.Background(), name); makeFileErr != nil {
+			t.Fatal(makeFileErr)
 		}
 		return transaction
 	}

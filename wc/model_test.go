@@ -155,17 +155,17 @@ func TestReferenceWorkingModel(t *testing.T) {
 		t.Fatalf("translated text base = %q, error = %v", contents, err)
 	}
 	recorder := &reportRecorder{}
-	if err := database.Crawl(context.Background(), workingPath, svn.DepthInfinity, recorder); err != nil {
-		t.Fatal(err)
+	if crawlErr := database.Crawl(context.Background(), workingPath, svn.DepthInfinity, recorder); crawlErr != nil {
+		t.Fatal(crawlErr)
 	}
 	if !recorder.finished || recorder.aborted || len(recorder.calls) != 2 || recorder.calls[0].path != "" || recorder.calls[0].revision != 1 || recorder.calls[1].path != "b.txt" || recorder.calls[1].lockToken != bInfo.Lock.Token {
 		t.Fatalf("crawl calls = %#v, finished=%t aborted=%t", recorder.calls, recorder.finished, recorder.aborted)
 	}
-	if err := os.WriteFile(filepath.Join(workingPath, "b.txt"), []byte("beta changed\n"), 0o666); err != nil {
-		t.Fatal(err)
+	if writeFileErr := os.WriteFile(filepath.Join(workingPath, "b.txt"), []byte("beta changed\n"), 0o666); writeFileErr != nil {
+		t.Fatal(writeFileErr)
 	}
-	if err := os.Remove(filepath.Join(workingPath, "new.txt")); err != nil {
-		t.Fatal(err)
+	if removeErr := os.Remove(filepath.Join(workingPath, "new.txt")); removeErr != nil {
+		t.Fatal(removeErr)
 	}
 	statuses := make(map[string]*Status)
 	err = database.Status(context.Background(), workingPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true, NoIgnore: true}, func(status *Status) error {
@@ -191,7 +191,7 @@ func TestReferenceWorkingModel(t *testing.T) {
 		t.Fatalf("copy/move status = copied %t, moved-to %q, moved-from %q", statuses["copied.txt"].Copied, statuses["dir"].MovedTo, statuses["moved-dir"].MovedFrom)
 	}
 	foundDiff := false
-	if err := database.Diff(context.Background(), filepath.Join(workingPath, "b.txt"), svn.DepthEmpty, func(_ context.Context, difference *Difference) error {
+	if diffErr := database.Diff(context.Background(), filepath.Join(workingPath, "b.txt"), svn.DepthEmpty, func(_ context.Context, difference *Difference) error {
 		foundDiff = true
 		base, err := io.ReadAll(difference.Base)
 		if err != nil {
@@ -205,13 +205,13 @@ func TestReferenceWorkingModel(t *testing.T) {
 			t.Fatalf("diff base=%q working=%q properties=%v", base, working, difference.WorkingProperties)
 		}
 		return nil
-	}); err != nil {
-		t.Fatal(err)
+	}); diffErr != nil {
+		t.Fatal(diffErr)
 	}
 	if !foundDiff {
 		t.Fatal("modified file was omitted from diff")
 	}
-	if err := database.Diff(context.Background(), filepath.Join(workingPath, "replace.txt"), svn.DepthEmpty, func(_ context.Context, difference *Difference) error {
+	if diffErr := database.Diff(context.Background(), filepath.Join(workingPath, "replace.txt"), svn.DepthEmpty, func(_ context.Context, difference *Difference) error {
 		base, err := io.ReadAll(difference.Base)
 		if err != nil {
 			return err
@@ -224,8 +224,8 @@ func TestReferenceWorkingModel(t *testing.T) {
 			t.Fatalf("replacement diff base=%q working=%q", base, working)
 		}
 		return nil
-	}); err != nil {
-		t.Fatal(err)
+	}); diffErr != nil {
+		t.Fatal(diffErr)
 	}
 	session := openTestSession(context.Background(), t, repositoryURL+"/trunk")
 	defer testutil.Close(t, session)
@@ -322,21 +322,21 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 		t.Fatalf("translated special = %q, error = %v", linkTarget, err)
 	}
 	t.Run("changed-special", func(t *testing.T) {
-		if err := os.Remove(filepath.Join(workingPath, "link")); err != nil {
-			t.Fatal(err)
+		if removeErr := os.Remove(filepath.Join(workingPath, "link")); removeErr != nil {
+			t.Fatal(removeErr)
 		}
-		if err := os.Symlink("changed-target", filepath.Join(workingPath, "link")); err != nil {
+		if symlinkErr := os.Symlink("changed-target", filepath.Join(workingPath, "link")); symlinkErr != nil {
 			if runtime.GOOS == "windows" {
-				t.Skipf("symlinks unavailable: %v", err)
+				t.Skipf("symlinks unavailable: %v", symlinkErr)
 			}
-			t.Fatal(err)
+			t.Fatal(symlinkErr)
 		}
 		var linkStatus *Status
-		if err := database.Status(context.Background(), filepath.Join(workingPath, "link"), StatusOptions{Depth: svn.DepthEmpty, Verbose: true}, func(status *Status) error {
+		if statusErr := database.Status(context.Background(), filepath.Join(workingPath, "link"), StatusOptions{Depth: svn.DepthEmpty, Verbose: true}, func(status *Status) error {
 			linkStatus = status
 			return nil
-		}); err != nil {
-			t.Fatal(err)
+		}); statusErr != nil {
+			t.Fatal(statusErr)
 		}
 		if linkStatus == nil || linkStatus.NodeStatus != StatusModified {
 			t.Fatalf("changed special status = %#v", linkStatus)
@@ -385,8 +385,8 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 	if err != nil || rootInfo.Depth != svn.DepthFiles {
 		t.Fatalf("sparse root = %#v, error = %v", rootInfo, err)
 	}
-	if _, err := sparse.Info(context.Background(), filepath.Join(sparsePath, "dir")); !errors.Is(err, svn.ErrWCPathNotFound) {
-		t.Fatalf("unmaterialized sparse child error = %v", err)
+	if _, infoErr := sparse.Info(context.Background(), filepath.Join(sparsePath, "dir")); !errors.Is(infoErr, svn.ErrWCPathNotFound) {
+		t.Fatalf("unmaterialized sparse child error = %v", infoErr)
 	}
 	for _, depth := range []svn.Depth{svn.DepthEmpty, svn.DepthImmediates, svn.DepthInfinity} {
 		depthPath := filepath.Join(temporary, "depth-"+depth.String())
@@ -413,11 +413,11 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 		t.Fatalf("explicitly excluded dir = %#v, error = %v", dirInfo, err)
 	}
 	excludedStatuses := make(map[string]*Status)
-	if err := excluded.Status(context.Background(), excludedPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *Status) error {
+	if statusErr := excluded.Status(context.Background(), excludedPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *Status) error {
 		excludedStatuses[status.RelativePath] = status
 		return nil
-	}); err != nil {
-		t.Fatal(err)
+	}); statusErr != nil {
+		t.Fatal(statusErr)
 	}
 	if excludedStatuses["dir"] != nil {
 		t.Fatalf("excluded dir appeared in status: %#v", excludedStatuses["dir"])
