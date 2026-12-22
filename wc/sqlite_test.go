@@ -1,6 +1,7 @@
 package wc
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -53,6 +54,26 @@ func TestFormat32StatusWithoutPristineFile(t *testing.T) {
 	}
 	if status == nil || status.TextStatus != StatusModified {
 		t.Fatalf("format 32 status = %#v", status)
+	}
+}
+
+func TestPrepareCanceledStatement(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	const query statement = "SELECT 1"
+	stmt, err := db.prepare(ctx, query)
+	if stmt != nil {
+		defer testutil.Close(t, stmt)
+		t.Fatal("prepare returned a statement after cancellation")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("prepare: %v, want cancellation", err)
+	}
+	if db.statements[query] != nil {
+		t.Fatal("canceled statement was cached")
 	}
 }
 

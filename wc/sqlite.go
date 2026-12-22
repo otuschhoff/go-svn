@@ -25,6 +25,7 @@ const (
 	sqliteErrNotADB   = 26
 )
 
+// Options controls working copy access and SQLite driver selection.
 type Options struct {
 	AllowNewerFormat bool
 	AllowFormat32    bool // Deprecated: format 32 is always supported.
@@ -82,6 +83,7 @@ const (
 		ORDER BY c.local_relpath`
 )
 
+// Database holds a working copy database and its cached statements.
 type Database struct {
 	sql           *sql.DB
 	path          string
@@ -98,13 +100,14 @@ type Database struct {
 	mu            sync.Mutex
 }
 
+// OpenDatabase opens an existing WC-NG database file, read-only unless Writable is set.
 func OpenDatabase(ctx context.Context, databasePath string, options Options) (*Database, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	absolute, err := filepath.Abs(databasePath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("resolve working copy database path: %w", err)
 	}
 	mode := "ro"
 	if options.Writable {
@@ -153,14 +156,7 @@ func (database *Database) initialize(ctx context.Context, options Options) error
 	}
 	for _, pragma := range pragmas {
 		if _, err := database.sql.ExecContext(ctx, pragma); err != nil {
-			var sqliteErr interface{ Code() int }
-			if errors.As(err, &sqliteErr) {
-				switch sqliteErr.Code() & 0xff {
-				case sqliteErrCorrupt, sqliteErrCantOpen, sqliteErrNotADB:
-					return svn.NewError(svn.ErrWCCorrupt, fmt.Sprintf("The working copy database at '%s' is corrupt", filepath.Dir(filepath.Dir(database.path))))
-				}
-			}
-			return fmt.Errorf("configure working copy database: %w", err)
+			return database.configurationError(err)
 		}
 	}
 	if err := database.sql.QueryRowContext(ctx, "PRAGMA user_version").Scan(&database.format); err != nil {
@@ -175,6 +171,17 @@ func (database *Database) initialize(ctx context.Context, options Options) error
 	return nil
 }
 
+func (database *Database) configurationError(err error) error {
+	var sqliteErr interface{ Code() int }
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.Code() & 0xff {
+		case sqliteErrCorrupt, sqliteErrCantOpen, sqliteErrNotADB:
+			return svn.NewError(svn.ErrWCCorrupt, fmt.Sprintf("The working copy database at '%s' is corrupt", filepath.Dir(filepath.Dir(database.path))))
+		}
+	}
+	return fmt.Errorf("configure working copy database: %w", err)
+}
+
 func formatError(root string, format int) error {
 	if format < 4 {
 		return svn.NewError(svn.ErrWCUnsupportedFormat, fmt.Sprintf("Working copy format of '%s' is too old (%d); please check out your working copy again", root, format))
@@ -185,10 +192,14 @@ func formatError(root string, format int) error {
 	return svn.NewError(svn.ErrWCUpgradeRequired, fmt.Sprintf("The working copy at '%s'\nis too old (format %d) to work with client version '1.15.0 (r1937767)' (expects format 31 to 32). You need to upgrade the working copy first.\n", root, format))
 }
 
+// StorePristine reports whether the working copy requires local pristine files.
 func (database *Database) StorePristine() bool { return !database.optional }
 
+// DatabasePath returns the absolute path of the SQLite file.
 func (database *Database) DatabasePath() string { return database.path }
-func (database *Database) Format() int          { return database.format }
+
+// Format returns the schema version read when opening the database.
+func (database *Database) Format() int { return database.format }
 
 func (database *Database) prepare(ctx context.Context, query statement) (*sql.Stmt, error) {
 	database.mu.Lock()
@@ -200,7 +211,7 @@ func (database *Database) prepare(ctx context.Context, query statement) (*sql.St
 
 	prepared, err := database.sql.PrepareContext(ctx, string(query))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("prepare working copy statement: %w", err)
 	}
 
 	database.mu.Lock()
@@ -214,6 +225,7 @@ func (database *Database) prepare(ctx context.Context, query statement) (*sql.St
 	return prepared, nil
 }
 
+// Close releases cached statements and closes the database.
 func (database *Database) Close() error {
 	database.mu.Lock()
 	defer database.mu.Unlock()
