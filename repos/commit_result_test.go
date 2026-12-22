@@ -121,16 +121,16 @@ func TestCommitResult(t *testing.T) {
 			e.transaction = txn
 			mapping := make(map[svn.Revnum]svn.Revnum)
 			warning := "post commit FS processing had error:\ncommit processing failed"
+			if !tc.load && tc.hookFailure {
+				if runtime.GOOS == "windows" {
+					t.Skip("POSIX hook")
+				}
+				writeHook(t, r.path, "post-commit", "#!/bin/sh\necho warning >&2\nexit 1\n")
+				warning += "\npost-commit hook failed (exit code 1) with output:\nwarning\n"
+			}
 			if tc.load {
 				err = r.finishLoadRevision(ctx, &loadRevision{number: 5, transaction: txn}, mapping)
 			} else {
-				if tc.hookFailure {
-					if runtime.GOOS == "windows" {
-						t.Skip("POSIX hook")
-					}
-					writeHook(t, r.path, "post-commit", "#!/bin/sh\necho warning >&2\nexit 1\n")
-					warning += "\npost-commit hook failed (exit code 1) with output:\nwarning\n"
-				}
 				err = e.CloseEdit(ctx)
 			}
 			if !txn.publish {

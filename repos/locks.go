@@ -33,6 +33,7 @@ type lockTarget struct {
 	revision          svn.Revnum
 }
 
+// Lock acquires a file lock, replacing an existing lock only if steal is true.
 func (repository *Repository) Lock(ctx context.Context, nodePath, token, owner, comment string, expiration time.Time, steal bool) (*svn.Lock, error) {
 	var lock *svn.Lock
 	target := lockTarget{path: "/" + strings.TrimPrefix(nodePath, "/"), token: token, revision: svn.InvalidRevnum}
@@ -40,6 +41,7 @@ func (repository *Repository) Lock(ctx context.Context, nodePath, token, owner, 
 	return lock, err
 }
 
+// Unlock releases the file lock identified by token, or breaks it when requested.
 func (repository *Repository) Unlock(ctx context.Context, nodePath, token string, breakLock bool) error {
 	target := lockTarget{path: "/" + strings.TrimPrefix(nodePath, "/"), token: token}
 	return repository.changeLocks(ctx, []lockTarget{target}, "", "", time.Time{}, true, breakLock, false, nil)
@@ -87,33 +89,59 @@ func (repository *Repository) changeLocks(ctx context.Context, targets []lockTar
 	if force {
 		flag = "1"
 	}
-	var callbackErr error
-	report := func(name string, lock *svn.Lock, err error) {
-		if callbackErr != nil {
-			return
+	batch := lockBatch{repo: repository, user: user, comment: comment, action: action, unlock: unlock, callback: callback}
+	ready := batch.prepare(ctx, targets, flag)
+	// FSFS checks the username even for breaks, after pre-unlock hooks.
+	if unlock && len(ready) > 0 && repository.user != nil && user == "" {
+		if batch.callbackErr != nil {
+			return errors.Join(svn.ErrFSNoUser, batch.callbackErr)
 		}
-		if callback != nil {
-			callbackErr = callback(name, lock, err)
-		} else {
-			callbackErr = err
-		}
+		return svn.ErrFSNoUser
 	}
+	paths := batch.apply(ctx, ready, expiration, force, checkRevision)
+	if paths == "" {
+		return batch.callbackErr
+	}
+	return batch.postHook(ctx, paths)
+}
+
+// The first callback error stops reporting, but not hooks or filesystem changes.
+type lockBatch struct {
+	repo                  *Repository
+	user, comment, action string
+	unlock                bool
+	callback              ra.LockCallback
+	callbackErr           error
+}
+
+func (batch *lockBatch) report(name string, lock *svn.Lock, err error) {
+	if batch.callbackErr != nil {
+		return
+	}
+	if batch.callback != nil {
+		batch.callbackErr = batch.callback(name, lock, err)
+	} else {
+		batch.callbackErr = err
+	}
+}
+
+func (batch *lockBatch) prepare(ctx context.Context, targets []lockTarget, flag string) []lockTarget {
 	ready := targets[:0]
 	for _, target := range targets {
-		arg := comment
-		if unlock {
+		arg := batch.comment
+		if batch.unlock {
 			arg = target.token
 		}
-		output, err := repository.RunHook(ctx, "pre-"+action, []string{repository.path, target.path, user, arg, flag}, nil)
+		output, err := batch.repo.RunHook(ctx, "pre-"+batch.action, []string{batch.repo.path, target.path, batch.user, arg, flag}, nil)
 		if err != nil {
-			report(target.name, nil, err)
+			batch.report(target.name, nil, err)
 			continue
 		}
-		if !unlock {
+		if !batch.unlock {
 			// hooks.c returns buf->data as a C string without trimming whitespace.
 			if token, _, _ := strings.Cut(output, "\x00"); token != "" {
-				if err := validateLockToken(token); err != nil {
-					report(target.name, nil, err)
+				if tokenErr := validateLockToken(token); tokenErr != nil {
+					batch.report(target.name, nil, tokenErr)
 					continue
 				}
 				target.token = token
@@ -121,49 +149,47 @@ func (repository *Repository) changeLocks(ctx context.Context, targets []lockTar
 		}
 		ready = append(ready, target)
 	}
-	// FSFS checks the username even for breaks, after pre-unlock hooks.
-	if unlock && len(ready) > 0 && repository.user != nil && user == "" {
-		if callbackErr != nil {
-			return errors.Join(svn.ErrFSNoUser, callbackErr)
-		}
-		return svn.ErrFSNoUser
-	}
+	return ready
+}
+
+func (batch *lockBatch) apply(ctx context.Context, ready []lockTarget, expiration time.Time, force, checkRevision bool) string {
 	var paths strings.Builder
 	for _, target := range ready {
 		var lock *svn.Lock
 		var err error
-		if unlock {
-			err = repository.fs.Unlock(ctx, target.path, target.token, force)
+		if batch.unlock {
+			err = batch.repo.fs.Unlock(ctx, target.path, target.token, force)
 		} else {
 			if checkRevision {
-				err = repository.checkLockTarget(ctx, target)
+				err = batch.repo.checkLockTarget(ctx, target)
 			}
 			if err == nil {
-				lock, err = repository.fs.Lock(ctx, target.path, target.token, user, comment, expiration, force)
+				lock, err = batch.repo.fs.Lock(ctx, target.path, target.token, batch.user, batch.comment, expiration, force)
 			}
 		}
 		if err == nil {
 			paths.WriteString(target.path)
 			paths.WriteByte('\n')
 		}
-		report(target.name, lock, err)
+		batch.report(target.name, lock, err)
 	}
-	if paths.Len() == 0 {
-		return callbackErr
-	}
+	return paths.String()
+}
+
+func (batch *lockBatch) postHook(ctx context.Context, paths string) error {
 	postCtx, cancelPost := postHookContext(ctx)
 	defer cancelPost()
-	_, err := repository.RunHook(postCtx, "post-"+action, []string{repository.path, user}, []byte(paths.String()))
+	_, err := batch.repo.RunHook(postCtx, "post-"+batch.action, []string{batch.repo.path, batch.user}, []byte(paths))
 	if err == nil {
-		return callbackErr
+		return batch.callbackErr
 	}
-	if unlock {
+	if batch.unlock {
 		err = svn.Wrap(svn.ErrReposPostUnlockHookFailed, "Unlock succeeded, but post-unlock hook failed", err)
 	} else {
 		err = svn.Wrap(svn.ErrReposPostLockHookFailed, "Locking succeeded, but post-lock hook failed", err)
 	}
-	if callbackErr != nil {
-		return errors.Join(err, callbackErr)
+	if batch.callbackErr != nil {
+		return errors.Join(err, batch.callbackErr)
 	}
 	return err
 }

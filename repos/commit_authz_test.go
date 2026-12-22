@@ -44,14 +44,18 @@ func TestCommitAuthz(t *testing.T) {
 	global := request{"", true, false}
 	parent := request{"/", true, false}
 	denied = global
-	if _, err := repo.GetCommitEditor(ctx, opts); !errors.Is(err, svn.ErrAuthzUnwritable) {
+	if _, err = repo.GetCommitEditor(ctx, opts); !errors.Is(err, svn.ErrAuthzUnwritable) {
 		t.Fatalf("global: %v", err)
 	}
 	expect(global)
 	denied = request{}
 	ed, err := repo.GetCommitEditor(ctx, opts)
 	check(err)
-	defer ed.AbortEdit(ctx)
+	defer func() {
+		if abortErr := ed.AbortEdit(ctx); abortErr != nil {
+			t.Errorf("abort edit: %v", abortErr)
+		}
+	}()
 	root, err := ed.OpenRoot(ctx, 1)
 	check(err)
 	expect(global)
@@ -80,6 +84,11 @@ func TestCommitAuthz(t *testing.T) {
 		t.Fatalf("directory via AddFile: %v", err)
 	}
 	expect(request{"/copy", true, false}, parent, request{"/", false, false})
+	denied = request{"/file", false, false}
+	if _, err := root.AddDirectory(ctx, "copy", src); !errors.Is(err, svn.ErrAuthzUnreadable) {
+		t.Fatalf("root copy with unreadable child: %v", err)
+	}
+	expect(request{"/copy", true, true}, parent, request{"/", false, true}, denied)
 	denied = parent
 	if _, err := root.AddFile(ctx, "new", nil); !errors.Is(err, svn.ErrAuthzUnwritable) {
 		t.Fatalf("parent: %v", err)
