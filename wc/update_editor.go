@@ -796,39 +796,47 @@ func (editor *updateEditor) closeShadow(ctx context.Context, name string, kind s
 		editor.shadowChanges = append(editor.shadowChanges, notify.Notify{ContentState: action, Path: editor.relpath(name), Kind: kind})
 	}
 	if action == 'A' && editor.shadowDeleted[name] {
-		// The editor sends a replacement as delete followed by add.
-		db := editor.database
-		rel := editor.relpath(name)
-		actual, err := db.readActual(ctx, rel)
-		if err != nil {
-			return err
-		}
-		if actual == nil || actual.conflict == nil || !actual.conflict.Tree || actual.conflict.Data == nil || len(actual.conflict.Data.Children) != 2 {
-			return svn.ErrWCCorrupt
-		}
-		c := actual.conflict
-		records := skel.NewList()
-		for _, record := range c.Data.Children[1].Children {
-			if len(record.Children) == 0 || string(record.Children[0].Atom) != "tree" {
-				records.Children = append(records.Children, record)
-			}
-		}
-		conflict := skel.NewList(editor.conflictHeader(name, c.Left.Revision, c.Left.Kind, kind), records)
-		tree := skel.NewList(skel.NewString("tree"), skel.NewList(), skel.NewString(c.TreeReason), skel.NewString("replaced"))
-		if err := db.storeConflict(ctx, rel, conflict, tree); err != nil {
+		if err := editor.recordShadowReplacement(ctx, name, kind); err != nil {
 			return err
 		}
 	} else if action == 'A' && depth > 0 {
 		db := editor.database
+		rel := editor.relpath(name)
 		if _, err := db.sql.ExecContext(ctx, `INSERT OR IGNORE INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,presence,kind)
- SELECT wc_id,local_relpath,?,parent_relpath,'base-deleted',kind FROM NODES_BASE WHERE wc_id=? AND local_relpath=?`, depth, db.wcID, editor.relpath(name)); err != nil {
-			return err
+ SELECT wc_id,local_relpath,?,parent_relpath,'base-deleted',kind FROM NODES_BASE WHERE wc_id=? AND local_relpath=?`, depth, db.wcID, rel); err != nil {
+			return sqlTargetError("insert shadow delete layer for", rel, err)
 		}
 	}
 	if fn := editor.options.Notify; fn != nil {
 		fn(notify.Notify{Action: notify.ActionUpdateShadowed, ContentState: action, Path: editor.localPath(name), Kind: kind})
 	}
 	return nil
+}
+
+// The editor sends a replacement as delete followed by add. Keep non-tree conflicts.
+func (editor *updateEditor) recordShadowReplacement(ctx context.Context, name string, kind svn.NodeKind) error {
+	db := editor.database
+	rel := editor.relpath(name)
+	actual, err := db.readActual(ctx, rel)
+	if err != nil {
+		return err
+	}
+	if actual == nil || actual.conflict == nil || !actual.conflict.Tree || actual.conflict.Data == nil || len(actual.conflict.Data.Children) != 2 || actual.conflict.Data.Children[1] == nil {
+		return svn.ErrWCCorrupt
+	}
+	c := actual.conflict
+	records := skel.NewList()
+	for _, record := range c.Data.Children[1].Children {
+		if record == nil {
+			return svn.ErrWCCorrupt
+		}
+		if len(record.Children) == 0 || skelAtom(record.Children[0]) != conflictKindTree {
+			records.Children = append(records.Children, record)
+		}
+	}
+	conflict := skel.NewList(editor.conflictHeader(name, c.Left.Revision, c.Left.Kind, kind), records)
+	tree := skel.NewList(skel.NewString(conflictKindTree), skel.NewList(), skel.NewString(c.TreeReason), skel.NewString("replaced"))
+	return db.storeConflict(ctx, rel, conflict, tree)
 }
 
 // Leave a not-present BASE row so a skipped add is retried on the next crawl.
@@ -1175,17 +1183,7 @@ func (directory *updateDirectory) Close(ctx context.Context) error {
 		return err
 	}
 	if directory.shadowDepth != 0 {
-		if directory.conflicted {
-			return nil
-		}
-		if !directory.added && !propsEqual(directory.props, directory.baseProps) {
-			directory.editor.shadowChanges = append(directory.editor.shadowChanges, notify.Notify{Path: directory.editor.relpath(directory.path)})
-		}
-		action := byte('A')
-		if !directory.added {
-			action = 'U'
-		}
-		return directory.editor.closeShadow(ctx, directory.path, svn.NodeDir, action, directory.shadowDepth)
+		return directory.closeShadow(ctx)
 	}
 	var prop byte
 	if !directory.added || directory.adopted {
@@ -1197,34 +1195,65 @@ func (directory *updateDirectory) Close(ctx context.Context) error {
 	if directory.localDeleted && prop == 0 && !directory.childEdited {
 		return nil
 	}
+	if err := directory.recordDirectoryConflicts(ctx); err != nil {
+		return err
+	}
+	directory.editor.notifyChange(directory.path, svn.NodeDir, directory.added, directory.existed, directory.localDeleted || directory.localAdded || directory.obstructed, directory.shadowed || directory.conflicted, 0, prop)
 	if directory.localDeleted {
-		if err := directory.editor.database.recordTreeConflict(ctx, directory.editor, directory.path, svn.NodeDir, "deleted", "edited"); err != nil {
+		return directory.updateMovedChildren(ctx, prop)
+	}
+	return nil
+}
+
+func (directory *updateDirectory) closeShadow(ctx context.Context) error {
+	if directory.conflicted {
+		return nil
+	}
+	editor := directory.editor
+	action := byte('A')
+	if !directory.added {
+		action = 'U'
+		if !propsEqual(directory.props, directory.baseProps) {
+			editor.shadowChanges = append(editor.shadowChanges, notify.Notify{Path: editor.relpath(directory.path)})
+		}
+	}
+	return editor.closeShadow(ctx, directory.path, svn.NodeDir, action, directory.shadowDepth)
+}
+
+func (directory *updateDirectory) recordDirectoryConflicts(ctx context.Context) error {
+	editor := directory.editor
+	db := editor.database
+	if directory.localDeleted {
+		if err := db.recordTreeConflict(ctx, editor, directory.path, svn.NodeDir, "deleted", "edited"); err != nil {
 			return err
 		}
 	}
 	if directory.localAdded && !directory.conflicted {
-		if err := directory.editor.database.recordTreeConflict(ctx, directory.editor, directory.path, svn.NodeDir, "added", "added"); err != nil {
+		if err := db.recordTreeConflict(ctx, editor, directory.path, svn.NodeDir, "added", "added"); err != nil {
 			return err
 		}
 	}
-	if directory.obstructed {
-		if err := directory.editor.database.insertDeleteLayer(ctx, directory.editor.relpath(directory.path)); err != nil {
+	if !directory.obstructed {
+		return nil
+	}
+	if err := db.insertDeleteLayer(ctx, editor.relpath(directory.path)); err != nil {
+		return err
+	}
+	if directory.shadowed {
+		return nil
+	}
+	return db.recordTreeConflict(ctx, editor, directory.path, svn.NodeDir, "unversioned", "added")
+}
+
+func (directory *updateDirectory) updateMovedChildren(ctx context.Context, prop byte) error {
+	editor := directory.editor
+	if directory.path == editor.repositoryTarget && editor.options.SwitchURL == "" {
+		if _, err := editor.database.movedChildren(ctx, editor.relpath(directory.path), editor.target, editor.options.Notify); err != nil {
 			return err
 		}
-		if !directory.shadowed {
-			if err := directory.editor.database.recordTreeConflict(ctx, directory.editor, directory.path, svn.NodeDir, "unversioned", "added"); err != nil {
-				return err
-			}
-		}
 	}
-	directory.editor.notifyChange(directory.path, svn.NodeDir, directory.added, directory.existed, directory.localDeleted || directory.localAdded || directory.obstructed, directory.shadowed || directory.conflicted, 0, prop)
-	if directory.localDeleted && directory.path == directory.editor.repositoryTarget && directory.editor.options.SwitchURL == "" {
-		if _, err := directory.editor.database.movedChildren(ctx, directory.editor.relpath(directory.path), directory.editor.target, directory.editor.options.Notify); err != nil {
-			return err
-		}
-	}
-	if directory.localDeleted && prop == 0 && directory.editor.options.Accept == ConflictMineConflict {
-		return directory.editor.replayMovedAdds(ctx, directory.path)
+	if prop == 0 && editor.options.Accept == ConflictMineConflict {
+		return editor.replayMovedAdds(ctx, directory.path)
 	}
 	return nil
 }
@@ -1256,7 +1285,7 @@ func (directory *updateDirectory) writeNode(ctx context.Context, presence Presen
 		changed_author=COALESCE(excluded.changed_author, NODES.changed_author)`, directory.editor.database.wcID, relpath, nullableParent(relpath, parent),
 		directory.editor.database.repository.ID, directory.editor.repositoryPath(directory.path), directory.editor.target,
 		string(presence), propertyBytes(directory.props), directory.depth.String(), directory.entry.revision, directory.editor.target, directory.entry.date, directory.entry.author, directory.entry.revision)
-	return err
+	return sqlTargetError("write updated directory", relpath, err)
 }
 
 // update_editor.c:absent_node. Losing read access is a delete for an
@@ -1275,27 +1304,26 @@ func (directory *updateDirectory) absentNode(ctx context.Context, name string, k
 	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
 		return err
 	}
-	if info != nil && info.Presence == PresenceNormal {
-		switch {
-		case info.FileExternal:
-			if e.options.Notify != nil {
-				e.options.Notify(notify.Notify{Action: notify.ActionSkip, Path: local})
-			}
-			return nil
-		case info.Schedule == ScheduleNormal:
-			if err := directory.DeleteEntry(ctx, name, info.Revision); err != nil {
-				return err
-			}
-		case info.Schedule == ScheduleAdd && directory.deletedAncestor() == 0:
-			if err := db.recordTreeConflict(ctx, e, name, kind, "added", "added"); err != nil {
-				return err
-			}
-			e.notifyChange(name, kind, false, false, true, false, 0, 0)
+	normal := info != nil && info.Presence == PresenceNormal
+	switch {
+	case normal && info.FileExternal:
+		if e.options.Notify != nil {
+			e.options.Notify(notify.Notify{Action: notify.ActionSkip, Path: local})
 		}
+		return nil
+	case normal && info.Schedule == ScheduleNormal:
+		if err = directory.DeleteEntry(ctx, name, info.Revision); err != nil {
+			return err
+		}
+	case normal && info.Schedule == ScheduleAdd && directory.deletedAncestor() == 0:
+		if err = db.recordTreeConflict(ctx, e, name, kind, "added", "added"); err != nil {
+			return err
+		}
+		e.notifyChange(name, kind, false, false, true, false, 0, 0)
 	}
 	rel := e.relpath(name)
 	_, err = db.sql.ExecContext(ctx, `INSERT OR REPLACE INTO NODES
  (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind)
  VALUES(?,?,0,?,?,?,?,'server-excluded',?)`, db.wcID, rel, svnpath.RelpathDirname(rel), db.repository.ID, e.repositoryPath(name), e.target, kind.String())
-	return err
+	return sqlTargetError("record server-excluded node", rel, err)
 }
