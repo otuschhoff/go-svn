@@ -336,6 +336,7 @@ func (session *Session) GetLocks(ctx context.Context, path string, depth svn.Dep
 	return locks, nil
 }
 
+// GetDeletedRev finds the deletion of path after pegRevision, or returns svn.InvalidRevnum if none was found.
 func (session *Session) GetDeletedRev(ctx context.Context, path string, pegRevision, endRevision svn.Revnum) (svn.Revnum, error) {
 	items, err := session.conn.command(ctx, "get-deleted-rev", String([]byte(path)), revisionNumber(pegRevision), revisionNumber(endRevision))
 	if errors.Is(err, svn.ErrEntryMissingRevision) {
