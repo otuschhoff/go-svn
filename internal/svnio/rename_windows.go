@@ -1,3 +1,4 @@
+// Package svnio implements Subversion's platform-specific file operations.
 package svnio
 
 import (
@@ -6,6 +7,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/otuschhoff/go-svn/internal/errctx"
 )
 
 const (
@@ -18,9 +21,7 @@ func Rename(from, to string) error {
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
 		err := renameOnce(from, to)
-		if retries == maxWin32Retries || !(errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
-			errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
-			errors.Is(err, windows.ERROR_DIR_NOT_EMPTY)) {
+		if retries == maxWin32Retries || !sharingConflict(err) && !errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) {
 			return err
 		}
 		time.Sleep(delay)
@@ -34,29 +35,32 @@ func ReadFile(path string) ([]byte, error) {
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
 		data, err := os.ReadFile(path) //nolint:gosec // callers pass validated repository paths
-		if retries == maxWin32Retries || !(errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
-			errors.Is(err, windows.ERROR_SHARING_VIOLATION)) {
-			return data, err
+		if retries == maxWin32Retries || !sharingConflict(err) {
+			return data, errctx.Wrap("read repository metadata", err)
 		}
 		time.Sleep(delay)
 		delay = min(2*delay, maxWin32RetryDelay)
 	}
 }
 
+func sharingConflict(err error) bool {
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
+}
+
 func renameOnce(from, to string) error {
 	err := os.Rename(from, to)
 	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) &&
 		!errors.Is(err, windows.ERROR_ALREADY_EXISTS) && !errors.Is(err, windows.ERROR_FILE_EXISTS) {
-		return err
+		return errctx.Wrap("rename file", err)
 	}
 	info, statErr := os.Lstat(to)
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return err
+		return errctx.Wrap("rename file", err)
 	}
 	if info != nil && info.Mode().IsRegular() && info.Mode().Perm()&0o200 == 0 {
-		if err := os.Chmod(to, 0o666); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+		if chmodErr := os.Chmod(to, 0o600); chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
+			return errctx.Wrap("clear read-only attribute", chmodErr)
 		}
 	}
-	return os.Rename(from, to)
+	return errctx.Wrap("replace destination", os.Rename(from, to))
 }

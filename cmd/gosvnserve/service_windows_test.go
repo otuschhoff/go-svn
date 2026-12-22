@@ -41,5 +41,7 @@ func TestServiceHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rebound.Close()
+	if closeErr := rebound.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
 }

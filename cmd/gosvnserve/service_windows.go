@@ -8,6 +8,7 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/server/svnproto"
 )
 
@@ -24,7 +25,7 @@ func runService(ctx context.Context, server *svnproto.Server, open func() (net.L
 		if errors.Is(err, windows.ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) {
 			return diagnostic("gosvnserve: The --service flag is only valid if the process is started by the Service Control Manager.")
 		}
-		return err
+		return errctx.Wrap("run svnserve service", err)
 	}
 	return h.err
 }
@@ -37,7 +38,6 @@ func (h *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, 
 		h.err = err
 		return true, 1
 	}
-	defer l.Close()
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
 	done := make(chan error, 1)
@@ -47,10 +47,11 @@ func (h *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, 
 	for {
 		select {
 		case req := <-requests:
-			switch req.Cmd {
-			case svc.Interrogate:
+			if req.Cmd == svc.Interrogate {
 				status <- current
-			case svc.Stop:
+				continue
+			}
+			if req.Cmd == svc.Stop {
 				current = svc.Status{State: svc.StopPending}
 				status <- current
 				cancel() // Server.Shutdown closes the listener and cancels active sessions.

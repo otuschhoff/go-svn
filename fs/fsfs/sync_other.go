@@ -2,6 +2,10 @@
 
 package fsfs
 
-import "os"
+import (
+	"os"
 
-func syncFile(f *os.File) error { return f.Sync() }
+	"github.com/otuschhoff/go-svn/internal/errctx"
+)
+
+func syncFile(f *os.File) error { return errctx.Wrap("sync FSFS file", f.Sync()) }

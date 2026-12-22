@@ -9,9 +9,15 @@ import (
 )
 
 func TestWriteLockExcludesAPR(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "write-lock")
+	dir := t.TempDir()
+	name := filepath.Join(dir, "write-lock")
 	err := withWriteLock(t.Context(), name, func() error {
-		other, err := os.OpenFile(name, os.O_RDWR, 0)
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		other, err := root.OpenFile("write-lock", os.O_RDWR, 0)
 		if err != nil {
 			return err
 		}
