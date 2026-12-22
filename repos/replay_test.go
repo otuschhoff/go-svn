@@ -33,8 +33,8 @@ func TestReplay(t *testing.T) {
 	mustHistory(t, err)
 	store, err := fs.Open(ctx, dir)
 	mustHistory(t, err)
-	for rev := svn.Revnum(1); rev <= 4; rev++ {
-		txn, beginTxnErr := store.BeginTxn(ctx, rev-1)
+	for rev := 1; rev <= 4; rev++ {
+		txn, beginTxnErr := store.BeginTxn(ctx, svn.Revnum(rev-1))
 		mustHistory(t, beginTxnErr)
 		root, beginTxnErr := txn.Root(ctx)
 		mustHistory(t, beginTxnErr)

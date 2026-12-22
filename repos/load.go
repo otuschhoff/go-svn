@@ -13,6 +13,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -25,6 +26,8 @@ const (
 // UUIDAction controls how Load handles a UUID header in a dump stream.
 type UUIDAction string
 
+// UUIDDefault adopts the dump UUID only in an empty repository. UUIDIgnore
+// keeps the existing UUID, and UUIDForce always adopts the dump UUID.
 const (
 	UUIDDefault UUIDAction = "default"
 	UUIDIgnore  UUIDAction = "ignore"
@@ -247,7 +250,7 @@ func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadR
 		return err
 	}
 	if propertyLength > len(record.content) || textLength > len(record.content)-propertyLength {
-		return svn.NewError(svn.ErrIncompleteData, "node content is truncated")
+		return &svn.Error{Code: svn.ErrIncompleteData, Message: "node content is truncated"}
 	}
 	if propertyLength+textLength != len(record.content) {
 		return fmt.Errorf("%w: node content lengths do not match Content-length", svn.ErrMalformedFile)
@@ -453,9 +456,8 @@ func (repository *Repository) finishLoadRevision(ctx context.Context, revision *
 	}
 	revisions[revision.number] = committed
 	if date, exists := revision.properties["svn:date"]; exists {
-		if err := repository.fs.ChangeRevisionProp(ctx, committed, "svn:date", date, nil, true); err != nil {
-			return err
-		}
+		err = repository.fs.ChangeRevisionProp(ctx, committed, "svn:date", date, nil, true)
+		return errctx.Wrap("restore loaded revision date", err)
 	}
 	return nil
 }
@@ -467,33 +469,42 @@ func abortLoad(ctx context.Context, revision *loadRevision, err error) error {
 	return err
 }
 
+// readDumpHeader consumes one line and reports whether it ends the header block.
+func readDumpHeader(reader *bufio.Reader, headers map[string]string) (bool, error) {
+	line, err := reader.ReadString('\n')
+	if err != nil && line == "" {
+		return false, errctx.Wrap("read dump header", err)
+	}
+	line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+	if line == "" {
+		if len(headers) == 0 {
+			return false, errctx.Wrap("read dump separator", err)
+		}
+		return true, nil
+	}
+	name, value, found := strings.Cut(line, ": ")
+	if _, duplicate := headers[name]; !found || duplicate {
+		return false, fmt.Errorf("%w: invalid dump header %q", svn.ErrMalformedFile, line)
+	}
+	if len(headers) >= maxDumpHeaders {
+		return false, fmt.Errorf("%w: too many dump headers", svn.ErrMalformedFile)
+	}
+	headers[name] = value
+	if err != nil {
+		return false, svn.Wrap(svn.ErrIncompleteData, "dump header is truncated", err)
+	}
+	return false, nil
+}
+
 func readDumpRecord(reader *bufio.Reader) (dumpRecord, error) {
 	headers := make(map[string]string)
 	for {
-		line, err := reader.ReadString('\n')
-		if err != nil && line == "" {
+		done, err := readDumpHeader(reader, headers)
+		if err != nil {
 			return dumpRecord{}, err
 		}
-		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-		if line == "" {
-			if len(headers) == 0 {
-				if err != nil {
-					return dumpRecord{}, err
-				}
-				continue
-			}
+		if done {
 			break
-		}
-		name, value, found := strings.Cut(line, ": ")
-		if _, duplicate := headers[name]; !found || duplicate {
-			return dumpRecord{}, fmt.Errorf("%w: invalid dump header %q", svn.ErrMalformedFile, line)
-		}
-		if len(headers) >= maxDumpHeaders {
-			return dumpRecord{}, fmt.Errorf("%w: too many dump headers", svn.ErrMalformedFile)
-		}
-		headers[name] = value
-		if err != nil {
-			return dumpRecord{}, svn.Wrap(svn.ErrIncompleteData, "dump header is truncated", err)
 		}
 	}
 	length, err := dumpLength(headers, "Content-length")
@@ -540,9 +551,11 @@ func parseDumpProperties(data []byte, incremental bool, base svn.Props) (svn.Pro
 	converted := append([]byte(nil), data[:len(data)-len("PROPS-END\n")]...)
 	converted = append(converted, "END\n"...)
 	if incremental {
-		return hashfile.ReadIncremental(bytes.NewReader(converted), base)
+		props, err := hashfile.ReadIncremental(bytes.NewReader(converted), base)
+		return props, errctx.Wrap("read incremental dump properties", err)
 	}
-	return hashfile.Read(bytes.NewReader(converted))
+	props, err := hashfile.Read(bytes.NewReader(converted))
+	return props, errctx.Wrap("read dump properties", err)
 }
 
 func parseDumpNodeKind(value string) svn.NodeKind {

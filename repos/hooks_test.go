@@ -67,14 +67,13 @@ func TestCommitHooks(t *testing.T) {
 		if writeFileErr := os.WriteFile(filepath.Join(repositoryPath, "conf", "hooks-env"), []byte(environment), 0o666); writeFileErr != nil {
 			t.Fatal(writeFileErr)
 		}
-		startOutput := filepath.Join(repositoryPath, "start-hook-output")
 		writeHook(t, repositoryPath, "start-commit", "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s' \"$#\" \"$1\" \"$2\" \"$4\" \"$HOOK_DEFAULT\" \"$HOOK_OVERRIDE\" > \"$1/start-hook-output\"\n")
 		writeHook(t, repositoryPath, "post-commit", "#!/bin/sh\necho post-warning >&2\nexit 1\n")
 		var info *ra.CommitInfo
 		if commitHookFileErr := commitHookFile(repository, func(value *ra.CommitInfo) error { info = value; return nil }); commitHookFileErr != nil {
 			t.Fatal(commitHookFileErr)
 		}
-		output, err := os.ReadFile(startOutput)
+		output, err := os.ReadFile(filepath.Join(repositoryPath, "start-hook-output")) //nolint:gosec // start-commit writes this file under t.TempDir()
 		if err != nil {
 			t.Fatal(err)
 		}

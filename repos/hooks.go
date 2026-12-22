@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -33,7 +34,7 @@ func checkHookCmd(path string) (string, error) {
 			return candidate, nil
 		}
 		if info, err := os.Lstat(candidate); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return "", svn.NewError(svn.ErrReposHookFailure, fmt.Sprintf("Failed to run '%s' hook; broken symlink", candidate))
+			return "", &svn.Error{Code: svn.ErrReposHookFailure, Message: fmt.Sprintf("Failed to run '%s' hook; broken symlink", candidate)}
 		}
 	}
 	return "", nil
@@ -69,12 +70,14 @@ func postHookContext(ctx context.Context) (context.Context, context.CancelFunc) 
 	return context.WithTimeout(context.WithoutCancel(ctx), postHookTimeout)
 }
 
+// RunHook invokes the configured runner or repository script. A missing hook
+// succeeds unless it is pre-revprop-change, which must explicitly allow edits.
 // Ported from subversion/libsvn_repos/hooks.c (1.15.0): run_hook_cmd, svn_repos__hooks_pre_revprop_change
 func (repository *Repository) RunHook(ctx context.Context, name string, arguments []string, stdin []byte) (string, error) {
 	switch name {
 	case "start-commit", "pre-commit", "post-commit", "pre-revprop-change", "post-revprop-change", "pre-lock", "post-lock", "pre-unlock", "post-unlock":
 	default:
-		return "", svn.NewError(svn.ErrReposBadArgs, "Invalid hook name")
+		return "", &svn.Error{Code: svn.ErrReposBadArgs, Message: "Invalid hook name"}
 	}
 	if repository.hookRunner != nil {
 		return repository.hookRunner(ctx, name, arguments, stdin)
@@ -85,8 +88,8 @@ func (repository *Repository) RunHook(ctx context.Context, name string, argument
 	}
 	if hookPath == "" {
 		if name == "pre-revprop-change" {
-			return "", svn.NewError(svn.ErrReposDisabledFeature, "Repository has not been enabled to accept revision propchanges;\n"+
-				"ask the administrator to create a pre-revprop-change hook")
+			return "", &svn.Error{Code: svn.ErrReposDisabledFeature, Message: "Repository has not been enabled to accept revision propchanges;\n" +
+				"ask the administrator to create a pre-revprop-change hook"}
 		}
 		return "", nil
 	}
@@ -95,6 +98,10 @@ func (repository *Repository) RunHook(ctx context.Context, name string, argument
 	if err != nil {
 		return "", err
 	}
+	return runHookCommand(command, name, hookPath, stdin)
+}
+
+func runHookCommand(command *exec.Cmd, name, hookPath string, stdin []byte) (string, error) {
 	command.Stdin = bytes.NewReader(stdin)
 	command.WaitDelay = time.Second
 	var stdout, stderr hookOutput
@@ -121,7 +128,7 @@ func (repository *Repository) RunHook(ctx context.Context, name string, argument
 		}
 	}
 	if stdout.overflow {
-		return "", svn.NewError(svn.ErrReposHookFailure, "Hook output exceeds size limit")
+		return "", &svn.Error{Code: svn.ErrReposHookFailure, Message: "Hook output exceeds size limit"}
 	}
 	return stdout.buf.String(), nil
 }
@@ -149,7 +156,7 @@ func hookFailure(name string, code int, stderr string) error {
 	} else {
 		message += " with output:\n" + stderr
 	}
-	return svn.NewError(svn.ErrReposHookFailure, message)
+	return &svn.Error{Code: svn.ErrReposHookFailure, Message: message}
 }
 
 func (repository *Repository) hookEnvironment(hookName string) ([]string, error) {
@@ -162,14 +169,25 @@ func (repository *Repository) hookEnvironment(hookName string) ([]string, error)
 	if path == "" {
 		path = filepath.Join(repository.path, "conf", "hooks-env")
 	}
-	file, err := os.Open(path)
+	file, err := os.Open(path) //nolint:gosec // administrator-selected WithHooksEnv path or repository conf/hooks-env
 	if errors.Is(err, os.ErrNotExist) {
 		return environment, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("open hooks environment", err)
 	}
 	defer file.Close()
+	values, err := readHookEnvironment(file, hookName)
+	if err != nil {
+		return nil, err
+	}
+	for name, value := range values {
+		environment = append(environment, name+"="+value)
+	}
+	return environment, nil
+}
+
+func readHookEnvironment(file *os.File, hookName string) (map[string]string, error) {
 	sections := map[string]map[string]string{"default": {}, hookName: {}}
 	section := ""
 	scanner := bufio.NewScanner(file)
@@ -191,14 +209,10 @@ func (repository *Repository) hookEnvironment(hookName string) ([]string, error)
 		sections[section][strings.TrimSpace(line[:separator])] = strings.TrimSpace(line[separator+1:])
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, errctx.Wrap("read hooks environment", err)
 	}
-	values := sections[hookName]
-	if len(values) == 0 {
-		values = sections["default"]
+	if len(sections[hookName]) == 0 {
+		return sections["default"], nil
 	}
-	for name, value := range values {
-		environment = append(environment, name+"="+value)
-	}
-	return environment, nil
+	return sections[hookName], nil
 }

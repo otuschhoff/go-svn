@@ -8,6 +8,13 @@ import (
 	"testing"
 )
 
+func verifyRepository(t *testing.T, svnadmin, repositoryPath string) {
+	t.Helper()
+	if output, err := exec.Command(svnadmin, "verify", repositoryPath).CombinedOutput(); err != nil { //nolint:gosec // svnadmin from LookPath verifies a test-created repository in t.TempDir()
+		t.Fatalf("svnadmin verify: %v\n%s", err, output)
+	}
+}
+
 func TestCreateReferenceCompatibility(t *testing.T) {
 	svnadmin, adminErr := exec.LookPath("svnadmin")
 	svn, svnErr := exec.LookPath("svn")
@@ -24,11 +31,9 @@ func TestCreateReferenceCompatibility(t *testing.T) {
 			if youngest, err := repository.Youngest(context.Background()); err != nil || youngest != 0 {
 				t.Fatalf("youngest = %d, error = %v", youngest, err)
 			}
-			if output, err := exec.Command(svnadmin, "verify", repositoryPath).CombinedOutput(); err != nil {
-				t.Fatalf("svnadmin verify: %v\n%s", err, output)
-			}
+			verifyRepository(t, svnadmin, repositoryPath)
 			checkoutPath := filepath.Join(t.TempDir(), "checkout")
-			if output, err := exec.Command(svn, "checkout", "--non-interactive", repository.URL(), checkoutPath).CombinedOutput(); err != nil {
+			if output, err := exec.Command(svn, "checkout", "--non-interactive", repository.URL(), checkoutPath).CombinedOutput(); err != nil { //nolint:gosec // svn from LookPath checks out a local file URL into t.TempDir()
 				t.Fatalf("svn checkout: %v\n%s", err, output)
 			}
 		})
