@@ -8,7 +8,7 @@ import (
 
 func TestDockerComposePath(t *testing.T) {
 	path := dockerComposePath(t)
-	content, err := os.ReadFile(path)
+	content, err := os.ReadFile(path) //nolint:gosec // dockerComposePath resolves the checked-in fixture from this package
 	if err != nil {
 		t.Fatal(err)
 	}

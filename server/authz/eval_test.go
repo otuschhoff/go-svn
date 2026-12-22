@@ -48,7 +48,7 @@ func oracle(t *testing.T, tool, name, repo, user, path string, recursive bool) s
 	if name == "external" {
 		args = append(args, "--groups-file="+evalDir+name+".groups")
 	}
-	cmd := exec.Command(tool, append(args, evalDir+name+".authz")...)
+	cmd := exec.Command(tool, append(args, evalDir+name+".authz")...) //nolint:gosec // test-selected svnauthz and fixed oracle queries
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

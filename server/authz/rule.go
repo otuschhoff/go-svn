@@ -91,22 +91,27 @@ func (c *acl) parsePath(path, section string, glob bool) error {
 			}
 			return invalid("Non-canonical path '%s' in authz rule [%s]: Found %s in authz rule path", path, section, reason)
 		}
-		s := segment{literal, part}
 		if glob {
-			s = globSegment(part)
-			if n := len(c.path); n > 0 && c.path[n-1].kind == recursive {
-				switch s.kind {
-				case recursive:
-					continue
-				case anySegment:
-					c.path[n-1].kind = anySegment
-					s.kind = recursive
-				}
-			}
+			c.appendGlob(globSegment(part))
+		} else {
+			c.path = append(c.path, segment{literal, part})
 		}
-		c.path = append(c.path, s)
 	}
 	return nil
+}
+
+// Collapse adjacent ** segments and normalize **/* to */**.
+func (c *acl) appendGlob(s segment) {
+	if n := len(c.path); n > 0 && c.path[n-1].kind == recursive {
+		if s.kind == recursive {
+			return
+		}
+		if s.kind == anySegment {
+			c.path[n-1].kind = anySegment
+			s.kind = recursive
+		}
+	}
+	c.path = append(c.path, s)
 }
 
 // Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): check_unique_rule

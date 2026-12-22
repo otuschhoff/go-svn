@@ -159,7 +159,7 @@ func TestRepoConfigPasswordPermission(t *testing.T) {
 	if err := os.Chmod(path, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.ReadFile(path); !errors.Is(err, os.ErrPermission) {
+	if _, err := os.ReadFile(path); !errors.Is(err, os.ErrPermission) { //nolint:gosec // probe the chmod-denied password fixture in the temporary repository
 		t.Fatalf("expected permission denied, got %v", err)
 	}
 	c, err := server.LoadRepoConfig(t.Context(), loc, "")
@@ -263,7 +263,7 @@ func TestRepoConfigOracle(t *testing.T) {
 			if tc.login {
 				args = append(args, "--username", "alice", "--password", "secret")
 			}
-			out, err := exec.CommandContext(t.Context(), cli, args...).CombinedOutput()
+			out, err := exec.CommandContext(t.Context(), cli, args...).CombinedOutput() //nolint:gosec // RequireTool resolves svn for the local fixture query
 			if (err == nil) != allowed || (err != nil && !strings.Contains(string(out), "E170001")) {
 				t.Fatalf("svn ls: %v: %s", err, out)
 			}

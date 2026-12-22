@@ -36,7 +36,7 @@ func TestGoldenMismatch(t *testing.T) {
 	if err := os.WriteFile(name, []byte("expected\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command(os.Args[0], "-test.run=^TestGoldenMismatch$")
+	command := exec.Command(os.Args[0], "-test.run=^TestGoldenMismatch$") //nolint:gosec // re-run this test binary to observe its fatal mismatch output
 	command.Env = append(os.Environ(),
 		"GO_SVN_GOLDEN_MISMATCH_HELPER=1",
 		"GO_SVN_GOLDEN_PATH="+name,

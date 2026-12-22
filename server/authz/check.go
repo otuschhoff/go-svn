@@ -12,6 +12,7 @@ import (
 // requires the permission on all possible descendants.
 type Access uint8
 
+// Access flags can be combined to request a recursive read or write check.
 const (
 	None      Access = 0
 	Read      Access = 1
@@ -241,7 +242,7 @@ func (l *level) add(n *node) {
 func (t *filteredTree) lookup(path string, need access, recurse bool) bool {
 	current := level{localRule: localRule{seq: -1}, limits: rights{min: write}}
 	current.add(&t.root)
-	var repeated map[*node]bool
+	var repeated recursiveVisits
 	var next level
 	// Apache consumes one empty segment when looking up the root.
 	for part := range strings.SplitSeq(path, "/") {
@@ -254,35 +255,10 @@ func (t *filteredTree) lookup(path string, need access, recurse bool) bool {
 		next = level{nodes: next.nodes[:0], localRule: localRule{seq: -1}, limits: rights{min: write}}
 		clear(repeated)
 		for _, n := range current.nodes {
-			// Nested ** can reach the same state combinatorially. Coalesce
-			// repeats unless suffix reversal makes visit order observable.
-			if n.kind == recursive && !t.hasSuffix {
-				if repeated[n] {
-					continue
-				}
-				if repeated == nil {
-					repeated = make(map[*node]bool)
-				}
-				repeated[n] = true
+			if repeated.skip(n, t.hasSuffix) {
+				continue
 			}
-			next.add(n.literals[part])
-			next.add(n.any)
-			if n.kind == recursive {
-				next.add(n)
-			}
-			next.matchPrefixes(n.prefixes, part)
-			for _, p := range n.complex {
-				if apr.Match(p.pattern, part) {
-					next.add(p)
-				}
-			}
-			// Apache reverses the shared segment in place for suffix lookup.
-			if len(n.suffixes) > 0 {
-				b := []byte(part)
-				slices.Reverse(b)
-				part = string(b)
-				next.matchPrefixes(n.suffixes, part)
-			}
+			part = next.matchChildren(n, part)
 		}
 		if next.seq < 0 {
 			next.localRule = current.localRule
@@ -297,6 +273,46 @@ func (t *filteredTree) lookup(path string, need access, recurse bool) bool {
 		return current.limits.min&need == need
 	}
 	return current.bits&need == need
+}
+
+// Nested ** can reach the same state combinatorially. Coalesce repeats
+// unless suffix reversal makes visit order observable.
+type recursiveVisits map[*node]bool
+
+func (v *recursiveVisits) skip(n *node, hasSuffix bool) bool {
+	if n.kind != recursive || hasSuffix {
+		return false
+	}
+	if (*v)[n] {
+		return true
+	}
+	if *v == nil {
+		*v = make(recursiveVisits)
+	}
+	(*v)[n] = true
+	return false
+}
+
+func (l *level) matchChildren(n *node, part string) string {
+	l.add(n.literals[part])
+	l.add(n.any)
+	if n.kind == recursive {
+		l.add(n)
+	}
+	l.matchPrefixes(n.prefixes, part)
+	for _, p := range n.complex {
+		if apr.Match(p.pattern, part) {
+			l.add(p)
+		}
+	}
+	// Apache reverses the shared segment in place for suffix lookup.
+	if len(n.suffixes) > 0 {
+		b := []byte(part)
+		slices.Reverse(b)
+		part = string(b)
+		l.matchPrefixes(n.suffixes, part)
+	}
+	return part
 }
 
 // Ported from subversion/libsvn_repos/authz.c (1.15.0): add_prefix_matches

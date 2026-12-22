@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/otuschhoff/go-svn/internal/errctx"
 )
 
 const (
@@ -31,7 +33,7 @@ func startProcess(t testing.TB, executable string, args ...string) *process {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	output := &lockedBuffer{}
-	command := exec.CommandContext(ctx, executable, args...)
+	command := exec.CommandContext(ctx, executable, args...) //nolint:gosec // server binary and arguments are selected by the test harness
 	command.Stdout = output
 	command.Stderr = output
 	command.WaitDelay = processWaitDelay
@@ -103,15 +105,15 @@ func (p *process) waitForTCP(address string, timeout time.Duration) error {
 func reserveAddress(host string) (string, string, error) {
 	listener, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
 	if err != nil {
-		return "", "", err
+		return "", "", errctx.Wrap("reserve TCP address", err)
 	}
 	address := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		return "", "", err
+	if err = listener.Close(); err != nil {
+		return "", "", errctx.Wrap("release reserved TCP address", err)
 	}
 	_, port, err := net.SplitHostPort(address)
 	if err != nil {
-		return "", "", err
+		return "", "", errctx.Wrap("split reserved TCP address", err)
 	}
 	return address, port, nil
 }
@@ -124,7 +126,7 @@ type lockedBuffer struct {
 func (b *lockedBuffer) Write(data []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buffer.Write(data)
+	return b.buffer.Write(data) //nolint:wrapcheck // bytes.Buffer.Write always returns a nil error
 }
 
 func (b *lockedBuffer) String() string {

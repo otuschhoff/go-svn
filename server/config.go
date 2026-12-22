@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server/authz"
@@ -24,6 +25,7 @@ import (
 // Access is the repository-wide access level before path authorization.
 type Access uint8
 
+// Repository access levels are ordered from no access through read/write.
 const (
 	NoAccess Access = iota
 	ReadAccess
@@ -201,13 +203,56 @@ var (
 // load_authz_config, handle_config_error, set_access.
 func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*RepoConfig, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, errctx.Wrap("load repository config", err)
 	}
 	conf := filepath.Join(loc.ReposRoot, "conf")
 	local := configFile == ""
 	if local {
 		configFile = filepath.Join(conf, "svnserve.conf")
 	}
+	doc, err := loadServerConfig(configFile, local)
+	if err != nil {
+		return nil, err
+	}
+	base := filepath.Dir(configFile)
+	c := &RepoConfig{}
+	c.Users, err = loadPasswordDB(doc, base)
+	if err != nil {
+		return nil, err
+	}
+	if name, ok := doc.Lookup("general", "authz-db"); ok {
+		c.Authz, err = loadAuthzDB(ctx, loc, doc, base, name)
+		if err != nil {
+			return nil, err
+		}
+		force := doc.Get("general", "force-username-case", "")
+		if force == "upper" || force == "lower" {
+			c.ForceUsernameCase = force
+		}
+	}
+	switch strings.ToLower(doc.Get("sasl", "use-sasl", "false")) {
+	case "true", "yes", "on", "1":
+		saslErr := svn.NewError(svn.ErrBadConfigValue, "SASL requested but not compiled in; set 'use-sasl' to 'false' or recompile svnserve with SASL support")
+		return nil, errctx.Wrap("check svnserve SASL setting", saslErr)
+	case "false", "no", "off", "0":
+	default:
+		return nil, svn.ErrBadConfigValue
+	}
+	uuid, err := loc.Repository.UUID(ctx)
+	if err != nil {
+		return nil, errctx.Wrap("get repository UUID for realm", err)
+	}
+	c.Realm = doc.Get("general", "realm", uuid)
+	c.AnonAccess = access(doc.Get("general", "anon-access", "read"))
+	c.AuthAccess = access(doc.Get("general", "auth-access", "write"))
+	if name, ok := doc.Lookup("general", "hooks-env"); ok {
+		// svn_repos_hooks_setenv always uses the repository's conf directory.
+		c.HooksEnv = configPath(conf, name)
+	}
+	return c, nil
+}
+
+func loadServerConfig(configFile string, local bool) (*config.Document, error) {
 	data, err := diskConfig(configFile)
 	if err != nil && (!local || !errors.Is(err, os.ErrNotExist)) {
 		return nil, err
@@ -221,71 +266,54 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 		}
 		return nil, fmt.Errorf("%w: %s: %w", svn.ErrMalformedFile, configFile, err)
 	}
-	base := filepath.Dir(configFile)
-	c := &RepoConfig{}
-	if name, ok := doc.Lookup("general", "password-db"); ok {
-		path := configPath(base, name)
-		file, diskConfigErr := diskConfig(path)
-		if diskConfigErr == nil {
-			c.Users, diskConfigErr = passwords.get(file, configData{}, func() (*userdb.DB, error) { return userdb.Parse(bytes.NewReader(file.data)) })
-		}
-		file.release()
-		// Like load_pwdb_config, omit password authentication in these two cases.
-		if diskConfigErr != nil && !errors.Is(diskConfigErr, os.ErrPermission) && !errors.Is(diskConfigErr, svn.ErrBadFilename) {
-			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthnFailed, path, diskConfigErr)
-		}
+	return doc, nil
+}
+
+func loadPasswordDB(doc *config.Document, base string) (*userdb.DB, error) {
+	name, ok := doc.Lookup("general", "password-db")
+	if !ok {
+		return nil, nil
 	}
-	if name, ok := doc.Lookup("general", "authz-db"); ok {
-		path := accessPath(base, name)
-		rules, readAccessFileErr := readAccessFile(ctx, loc, path)
-		if readAccessFileErr != nil {
-			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, readAccessFileErr)
-		}
-		defer rules.release()
-		var groups configData
-		if name, ok := doc.Lookup("general", "groups-db"); ok {
-			groupPath := accessPath(base, name)
-			groups, readAccessFileErr = readAccessFile(ctx, loc, groupPath)
-			if readAccessFileErr != nil {
-				return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, groupPath, readAccessFileErr)
-			}
-			defer groups.release()
-			path += " (groups: " + groupPath + ")"
-		}
-		c.Authz, readAccessFileErr = rulesets.get(rules, groups, func() (*authz.Authz, error) {
-			var g io.Reader
-			if groups.stamp != (configStamp{}) {
-				g = bytes.NewReader(groups.data)
-			}
-			return authz.Parse(bytes.NewReader(rules.data), g)
-		})
-		if readAccessFileErr != nil {
-			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, readAccessFileErr)
-		}
-		force := doc.Get("general", "force-username-case", "")
-		if force == "upper" || force == "lower" {
-			c.ForceUsernameCase = force
-		}
+	path := configPath(base, name)
+	file, err := diskConfig(path)
+	var users *userdb.DB
+	if err == nil {
+		defer file.release()
+		users, err = passwords.get(file, configData{}, func() (*userdb.DB, error) { return userdb.Parse(bytes.NewReader(file.data)) })
 	}
-	switch strings.ToLower(doc.Get("sasl", "use-sasl", "false")) {
-	case "true", "yes", "on", "1":
-		return nil, svn.NewError(svn.ErrBadConfigValue, "SASL requested but not compiled in; set 'use-sasl' to 'false' or recompile svnserve with SASL support")
-	case "false", "no", "off", "0":
-	default:
-		return nil, svn.ErrBadConfigValue
+	// Like load_pwdb_config, omit password authentication in these two cases.
+	if err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, svn.ErrBadFilename) {
+		return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthnFailed, path, err)
 	}
-	uuid, err := loc.Repository.UUID(ctx)
+	return users, nil
+}
+
+func loadAuthzDB(ctx context.Context, loc *Location, doc *config.Document, base, name string) (*authz.Authz, error) {
+	path := accessPath(base, name)
+	rules, err := readAccessFile(ctx, loc, path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, err)
 	}
-	c.Realm = doc.Get("general", "realm", uuid)
-	c.AnonAccess = access(doc.Get("general", "anon-access", "read"))
-	c.AuthAccess = access(doc.Get("general", "auth-access", "write"))
-	if name, ok := doc.Lookup("general", "hooks-env"); ok {
-		// svn_repos_hooks_setenv always uses the repository's conf directory.
-		c.HooksEnv = configPath(conf, name)
+	var groups configData
+	if groupName, ok := doc.Lookup("general", "groups-db"); ok {
+		groupPath := accessPath(base, groupName)
+		groups, err = readAccessFile(ctx, loc, groupPath)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, groupPath, err)
+		}
+		path += " (groups: " + groupPath + ")"
 	}
-	return c, nil
+	policy, err := rulesets.get(rules, groups, func() (*authz.Authz, error) {
+		var g io.Reader
+		if groups.stamp != (configStamp{}) {
+			g = bytes.NewReader(groups.data)
+		}
+		return authz.Parse(bytes.NewReader(rules.data), g)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, err)
+	}
+	return policy, nil
 }
 
 func accessPath(base, name string) string {
@@ -322,7 +350,7 @@ func readAccessFile(ctx context.Context, loc *Location, name string) (configData
 		}
 		repo, err = repos.Open(ctx, filepath.FromSlash(root))
 		if err != nil {
-			return configData{}, err
+			return configData{}, errctx.Wrap("open access file repository", err)
 		}
 		defer func() { _ = repo.Close() }()
 	}
@@ -332,13 +360,10 @@ func readAccessFile(ctx context.Context, loc *Location, name string) (configData
 	}
 	head, _, err := repo.Root(ctx, svn.InvalidRevnum)
 	if err != nil {
-		return configData{}, err
+		return configData{}, errctx.Wrap("open HEAD for access file", err)
 	}
 	data, err := repos.ReadFile(ctx, head, "/"+rel)
-	if err != nil {
-		return configData{}, fmt.Errorf("read repository config %s: %w", rel, err)
-	}
-	return configData{data: data, stamp: configStamp{digest: sha256.Sum256(data)}}, nil
+	return configData{data, configStamp{digest: sha256.Sum256(data)}}, errctx.Wrap("read versioned access file", err)
 }
 
 // LoadAuthzFile loads and parses an authz file from disk or a repository-relative

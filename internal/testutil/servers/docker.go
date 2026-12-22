@@ -1,3 +1,4 @@
+// Package servers runs local and containerized Subversion servers for integration tests.
 package servers
 
 import (
@@ -36,9 +37,7 @@ type DockerServers struct {
 	once     sync.Once
 }
 
-func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOptions) *DockerServers {
-	t.Helper()
-	docker := testutil.RequireTool(t, "docker", "GOSVN_DOCKER_BIN")
+func (options *DockerOptions) applyDefaults() {
 	if options.Username == "" {
 		options.Username = "fixture"
 	}
@@ -48,10 +47,16 @@ func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 	if options.StartupTimeout <= 0 {
 		options.StartupTimeout = 2 * time.Minute
 	}
+}
+
+func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOptions) *DockerServers {
+	t.Helper()
+	docker := testutil.RequireTool(t, "docker", "GOSVN_DOCKER_BIN")
+	options.applyDefaults()
 	repositoriesRoot = absoluteDirectory(t, repositoriesRoot)
 	composePath := dockerComposePath(t)
 
-	if output, err := exec.Command(docker, "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil {
+	if output, err := exec.Command(docker, "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil { //nolint:gosec // RequireTool resolves Docker for this fixed daemon probe
 		t.Skipf("Docker daemon is unavailable: %v: %s", err, output)
 	}
 	_, svnPort, err := reserveAddress("127.0.0.1")
@@ -97,24 +102,21 @@ func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 		"GOSVN_PASSWORD="+options.Password,
 	)
 	composeArgs := []string{"compose", "-f", composePath, "-p", project}
-	up := exec.Command(docker, append(composeArgs, "up", "-d", "--build")...)
-	up.Env = environment
-	if output, err := up.CombinedOutput(); err != nil {
+	compose := func(args ...string) *exec.Cmd {
+		cmd := exec.Command(docker, append(composeArgs, args...)...) //nolint:gosec // test-selected Docker runs the checked-in Compose project with fixed subcommands
+		cmd.Env = environment
+		return cmd
+	}
+	if output, err := compose("up", "-d", "--build").CombinedOutput(); err != nil {
 		t.Fatalf("start Docker integration servers: %v:\n%s", err, output)
 	}
 
 	closeServers := func() {
-		down := exec.Command(docker, append(composeArgs, "down", "--volumes", "--remove-orphans")...)
-		down.Env = environment
-		_, _ = down.CombinedOutput()
+		_, _ = compose("down", "--volumes", "--remove-orphans").CombinedOutput()
 	}
 	serverOutput := func() string {
-		logs := exec.Command(docker, append(composeArgs, "logs", "--no-color")...)
-		logs.Env = environment
-		composeOutput, _ := logs.CombinedOutput()
-		errorLog := exec.Command(docker, append(composeArgs, "exec", "-T", "httpd", "cat", "/var/log/apache2/error.log")...)
-		errorLog.Env = environment
-		apacheOutput, _ := errorLog.CombinedOutput()
+		composeOutput, _ := compose("logs", "--no-color").CombinedOutput()
+		apacheOutput, _ := compose("exec", "-T", "httpd", "cat", "/var/log/apache2/error.log").CombinedOutput()
 		return string(composeOutput) + string(apacheOutput)
 	}
 	servers := &DockerServers{
