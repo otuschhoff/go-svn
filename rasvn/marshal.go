@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -390,205 +391,214 @@ func malformedCause(cause error, message string) error {
 	return &ProtocolError{Message: message, Cause: cause}
 }
 
+// UnspecifiedNumber represents a missing optional numeric tuple field.
 const UnspecifiedNumber = ^uint64(0)
 
+// TriState distinguishes an omitted tuple boolean from false.
 type TriState int8
 
+// The three possible states of an optional boolean.
 const (
 	TriStateUnknown TriState = iota
 	TriStateFalse
 	TriStateTrue
 )
 
+// ParseTuple fills destinations from items. Parentheses delimit sublists and ? marks optional fields.
 func ParseTuple(items []Item, pattern string, values ...any) error {
-	patternIndex, valueIndex := 0, 0
-	if len(pattern) > 0 && pattern[0] == '!' {
-		patternIndex++
-	}
-	_, err := parseTupleItems(items, pattern, &patternIndex, values, &valueIndex, false)
-	if err != nil {
+	cursor := tupleCursor{pattern: strings.TrimPrefix(pattern, "!"), values: values}
+	if err := cursor.parse(items, false); err != nil {
 		return err
 	}
-	if valueIndex != len(values) {
-		return malformed("tuple pattern consumed %d of %d destinations", valueIndex, len(values))
+	if cursor.index != len(values) {
+		return malformed("tuple pattern consumed %d of %d destinations", cursor.index, len(values))
 	}
 	return nil
 }
 
-func parseTupleItems(items []Item, pattern string, patternIndex *int, values []any, valueIndex *int, nested bool) (int, error) {
-	itemIndex := 0
-	optional := false
-	for *patternIndex < len(pattern) {
-		code := pattern[*patternIndex]
-		*patternIndex++
-		switch code {
-		case '?':
-			optional = true
-			continue
-		case ')':
-			if nested {
-				return itemIndex, nil
-			}
-			return 0, malformed("unmatched tuple close")
-		case '!':
-			if *patternIndex == len(pattern) {
-				return itemIndex, nil
-			}
-			return 0, malformed("invalid ! in tuple pattern")
-		}
-		if itemIndex == len(items) {
-			if !optional {
-				return 0, malformed("tuple ended before required %c item", code)
-			}
-			if err := setMissingTupleValue(code, pattern, patternIndex, values, valueIndex); err != nil {
-				return 0, err
-			}
-			continue
-		}
-		if code == '(' {
-			if items[itemIndex].Kind != ListKind {
-				return 0, malformed("tuple item %d is not a list", itemIndex)
-			}
-			if _, err := parseTupleItems(items[itemIndex].List, pattern, patternIndex, values, valueIndex, true); err != nil {
-				return 0, err
-			}
-			itemIndex++
-			optional = false
-			continue
-		}
-		if err := assignTupleValue(items[itemIndex], code, values, valueIndex); err != nil {
-			return 0, err
-		}
-		itemIndex++
-	}
-	if nested {
-		return 0, malformed("unterminated tuple group")
-	}
-	return itemIndex, nil
+type tupleCursor struct {
+	pattern string
+	values  []any
+	index   int
 }
 
-func assignTupleValue(item Item, code byte, values []any, valueIndex *int) error {
-	if *valueIndex >= len(values) {
+// next consumes the next code and reports the end of the current group.
+func (cursor *tupleCursor) next(nested bool) (byte, bool, error) {
+	if len(cursor.pattern) == 0 {
+		if nested {
+			return 0, true, malformed("unterminated tuple group")
+		}
+		return 0, true, nil
+	}
+	code := cursor.pattern[0]
+	cursor.pattern = cursor.pattern[1:]
+	switch code {
+	case ')':
+		if !nested {
+			return 0, true, malformed("unmatched tuple close")
+		}
+		return code, true, nil
+	case '!':
+		if len(cursor.pattern) != 0 {
+			return 0, true, malformed("invalid ! in tuple pattern")
+		}
+		return code, true, nil
+	}
+	return code, false, nil
+}
+
+func (cursor *tupleCursor) parse(items []Item, nested bool) error {
+	index := 0
+	optional := false
+	for {
+		code, done, err := cursor.next(nested)
+		if done {
+			return err
+		}
+		if code == '?' {
+			optional = true
+			continue
+		}
+		switch {
+		case index < len(items):
+			err = cursor.parseItem(items[index], code, index)
+			index++
+			optional = optional && code != '('
+		case optional:
+			err = cursor.setMissing(code)
+		default:
+			return malformed("tuple ended before required %c item", code)
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (cursor *tupleCursor) parseItem(item Item, code byte, index int) error {
+	if code == '(' {
+		if item.Kind != ListKind {
+			return malformed("tuple item %d is not a list", index)
+		}
+		return cursor.parse(item.List, true)
+	}
+	if cursor.index >= len(cursor.values) {
 		return malformed("missing destination for tuple item %c", code)
 	}
-	destination := values[*valueIndex]
-	*valueIndex++
+	destination := cursor.values[cursor.index]
+	cursor.index++
+	return assignTupleValue(item, code, destination)
+}
+
+func assignTupleValue(item Item, code byte, destination any) error {
 	switch code {
-	case 'c':
-		if item.Kind != StringKind {
-			return malformed("tuple item is not a string")
+	case 'c', 's':
+		return assignTupleString(item, code, destination)
+	case 'w':
+		if item.Kind != WordKind {
+			return malformed("tuple item is not a word")
 		}
+		return setTupleValue(code, destination, item.Word)
+	case 'r':
+		if item.Kind != NumberKind || item.Number > math.MaxInt64 {
+			return malformed("tuple item is not a valid revision")
+		}
+		return setTupleValue(code, destination, svn.Revnum(item.Number))
+	case 'n':
+		if item.Kind != NumberKind {
+			return malformed("tuple item is not a number")
+		}
+		return setTupleValue(code, destination, item.Number)
+	case 'b', 'B', '3':
+		return assignTupleBool(item, code, destination)
+	case 'l':
+		if item.Kind != ListKind {
+			return malformed("tuple item is not a list")
+		}
+		return setTupleValue(code, destination, item.List)
+	default:
+		return malformed("unknown tuple pattern %c", code)
+	}
+}
+
+func setTupleValue[T any](code byte, destination any, value T) error {
+	pointer, ok := destination.(*T)
+	if !ok {
+		return malformed("destination for %c is %T", code, destination)
+	}
+	*pointer = value
+	return nil
+}
+
+func assignTupleString(item Item, code byte, destination any) error {
+	if item.Kind != StringKind {
+		return malformed("tuple item is not a string")
+	}
+	if code == 'c' {
 		pointer, ok := destination.(*string)
 		if !ok {
 			return malformed("destination for c is %T", destination)
 		}
 		*pointer = string(item.String)
-	case 's':
-		if item.Kind != StringKind {
-			return malformed("tuple item is not a string")
-		}
-		pointer, ok := destination.(*[]byte)
-		if !ok {
-			return malformed("destination for s is %T", destination)
-		}
-		*pointer = append((*pointer)[:0], item.String...)
-	case 'w':
-		if item.Kind != WordKind {
-			return malformed("tuple item is not a word")
-		}
-		pointer, ok := destination.(*string)
-		if !ok {
-			return malformed("destination for w is %T", destination)
-		}
-		*pointer = item.Word
-	case 'r':
-		if item.Kind != NumberKind || item.Number > math.MaxInt64 {
-			return malformed("tuple item is not a valid revision")
-		}
-		pointer, ok := destination.(*svn.Revnum)
-		if !ok {
-			return malformed("destination for r is %T", destination)
-		}
-		*pointer = svn.Revnum(item.Number)
-	case 'n':
-		if item.Kind != NumberKind {
-			return malformed("tuple item is not a number")
-		}
-		pointer, ok := destination.(*uint64)
-		if !ok {
-			return malformed("destination for n is %T", destination)
-		}
-		*pointer = item.Number
-	case 'b', 'B', '3':
-		if item.Kind != WordKind || item.Word != "true" && item.Word != "false" {
-			return malformed("tuple item is not a boolean")
-		}
-		switch code {
-		case 'b':
-			pointer, ok := destination.(*bool)
-			if !ok {
-				return malformed("destination for b is %T", destination)
-			}
-			*pointer = item.Word == "true"
-		case 'B':
-			pointer, ok := destination.(*uint64)
-			if !ok {
-				return malformed("destination for B is %T", destination)
-			}
-			if item.Word == "true" {
-				*pointer = 1
-			} else {
-				*pointer = 0
-			}
-		default:
-			pointer, ok := destination.(*TriState)
-			if !ok {
-				return malformed("destination for 3 is %T", destination)
-			}
-			if item.Word == "true" {
-				*pointer = TriStateTrue
-			} else {
-				*pointer = TriStateFalse
-			}
-		}
-	case 'l':
-		if item.Kind != ListKind {
-			return malformed("tuple item is not a list")
-		}
-		pointer, ok := destination.(*[]Item)
-		if !ok {
-			return malformed("destination for l is %T", destination)
-		}
-		*pointer = item.List
-	default:
-		return malformed("unknown tuple pattern %c", code)
+		return nil
 	}
+	pointer, ok := destination.(*[]byte)
+	if !ok {
+		return malformed("destination for s is %T", destination)
+	}
+	*pointer = append((*pointer)[:0], item.String...)
 	return nil
 }
 
-func setMissingTupleValue(code byte, pattern string, patternIndex *int, values []any, valueIndex *int) error {
+func assignTupleBool(item Item, code byte, destination any) error {
+	if item.Kind != WordKind || item.Word != "true" && item.Word != "false" {
+		return malformed("tuple item is not a boolean")
+	}
+	value := item.Word == "true"
+	switch code {
+	case 'b':
+		return setTupleValue(code, destination, value)
+	case 'B':
+		var n uint64
+		if value {
+			n = 1
+		}
+		return setTupleValue(code, destination, n)
+	default:
+		state := TriStateFalse
+		if value {
+			state = TriStateTrue
+		}
+		return setTupleValue(code, destination, state)
+	}
+}
+
+func (cursor *tupleCursor) setMissing(code byte) error {
 	if code == '(' {
 		depth := 1
-		for *patternIndex < len(pattern) && depth > 0 {
-			nestedCode := pattern[*patternIndex]
-			*patternIndex++
-			if nestedCode == '(' {
+		for len(cursor.pattern) > 0 && depth > 0 {
+			nestedCode := cursor.pattern[0]
+			cursor.pattern = cursor.pattern[1:]
+			switch nestedCode {
+			case '(':
 				depth++
-			} else if nestedCode == ')' {
+			case ')':
 				depth--
-			} else if nestedCode != '?' {
-				if err := setMissingTupleValue(nestedCode, pattern, patternIndex, values, valueIndex); err != nil {
+			case '?':
+				continue
+			default:
+				if err := cursor.setMissing(nestedCode); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
 	}
-	if *valueIndex >= len(values) {
+	if cursor.index >= len(cursor.values) {
 		return malformed("missing destination for optional tuple item %c", code)
 	}
-	destination := values[*valueIndex]
-	*valueIndex++
+	destination := cursor.values[cursor.index]
+	cursor.index++
 	switch pointer := destination.(type) {
 	case *string:
 		*pointer = ""
@@ -611,97 +621,66 @@ func setMissingTupleValue(code byte, pattern string, patternIndex *int, values [
 }
 
 func buildTuple(pattern string, values []any) ([]Item, bool, error) {
-	wrapped := true
-	patternIndex := 0
-	if len(pattern) > 0 && pattern[0] == '!' {
-		wrapped = false
-		patternIndex++
-	}
-	valueIndex := 0
-	items, _, err := buildTupleItems(pattern, &patternIndex, values, &valueIndex, false)
+	pattern, unwrapped := strings.CutPrefix(pattern, "!")
+	cursor := tupleCursor{pattern: pattern, values: values}
+	items, _, err := cursor.build(false)
 	if err != nil {
 		return nil, false, err
 	}
-	if valueIndex != len(values) {
-		return nil, false, malformed("tuple pattern consumed %d of %d values", valueIndex, len(values))
+	if cursor.index != len(values) {
+		return nil, false, malformed("tuple pattern consumed %d of %d values", cursor.index, len(values))
 	}
-	return items, wrapped, nil
+	return items, !unwrapped, nil
 }
 
-func buildTupleItems(pattern string, patternIndex *int, values []any, valueIndex *int, nested bool) ([]Item, bool, error) {
+func (cursor *tupleCursor) build(nested bool) ([]Item, bool, error) {
 	items := make([]Item, 0)
 	optional := false
-	for *patternIndex < len(pattern) {
-		code := pattern[*patternIndex]
-		*patternIndex++
-		switch code {
-		case '?':
+	for {
+		code, done, err := cursor.next(nested)
+		if done {
+			return items, code != '!', err
+		}
+		if code == '?' {
 			optional = true
 			continue
-		case ')':
-			if !nested {
-				return nil, false, malformed("unmatched tuple close")
-			}
-			return items, true, nil
-		case '!':
-			if *patternIndex == len(pattern) {
-				return items, false, nil
-			}
-			return nil, false, malformed("invalid ! in tuple pattern")
-		case '(':
-			nestedItems, present, err := buildTupleItems(pattern, patternIndex, values, valueIndex, true)
-			if err != nil {
-				return nil, false, err
-			}
-			if present || !optional {
-				items = append(items, List(nestedItems...))
-			}
-			optional = false
-			continue
 		}
-		if *valueIndex >= len(values) {
-			return nil, false, malformed("missing value for tuple item %c", code)
-		}
-		value := values[*valueIndex]
-		*valueIndex++
-		item, present, err := tupleItem(code, value)
+		item, present, err := cursor.buildItem(code, optional)
 		if err != nil {
 			return nil, false, err
 		}
 		if present {
 			items = append(items, item)
-		} else if !optional {
-			return nil, false, malformed("required tuple item %c is absent", code)
 		}
+		optional = optional && code != '('
 	}
-	if nested {
-		return nil, false, malformed("unterminated tuple group")
+}
+
+func (cursor *tupleCursor) buildItem(code byte, optional bool) (Item, bool, error) {
+	if code == '(' {
+		items, present, err := cursor.build(true)
+		return List(items...), present || !optional, err
 	}
-	return items, true, nil
+	if cursor.index >= len(cursor.values) {
+		return Item{}, false, malformed("missing value for tuple item %c", code)
+	}
+	value := cursor.values[cursor.index]
+	cursor.index++
+	item, present, err := tupleItem(code, value)
+	if err == nil && !present && !optional {
+		return Item{}, false, malformed("required tuple item %c is absent", code)
+	}
+	return item, present, err
 }
 
 func tupleItem(code byte, value any) (Item, bool, error) {
 	switch code {
 	case 'c':
-		switch value := value.(type) {
-		case string:
-			return String([]byte(value)), true, nil
-		case *string:
-			if value == nil {
-				return Item{}, false, nil
-			}
-			return String([]byte(*value)), true, nil
-		}
+		return optionalTupleItem(code, value, func(s string) Item { return String([]byte(s)) })
 	case 's':
-		switch value := value.(type) {
-		case []byte:
-			return String(value), true, nil
-		case *[]byte:
-			if value == nil {
-				return Item{}, false, nil
-			}
-			return String(*value), true, nil
-		}
+		return optionalTupleItem(code, value, String)
+	case 'l':
+		return optionalTupleItem(code, value, func(items []Item) Item { return List(items...) })
 	case 'w':
 		if word, ok := value.(string); ok {
 			return Word(word), true, nil
@@ -722,25 +701,27 @@ func tupleItem(code byte, value any) (Item, bool, error) {
 		}
 	case 'b':
 		if boolean, ok := value.(bool); ok {
-			if boolean {
-				return Word("true"), true, nil
-			}
-			return Word("false"), true, nil
-		}
-	case 'l':
-		switch value := value.(type) {
-		case []Item:
-			return List(value...), true, nil
-		case *[]Item:
-			if value == nil {
-				return Item{}, false, nil
-			}
-			return List((*value)...), true, nil
+			return Word(boolWord(boolean)), true, nil
 		}
 	}
 	return Item{}, false, malformed("value %T does not match tuple pattern %c", value, code)
 }
 
+func optionalTupleItem[T any](code byte, value any, encode func(T) Item) (Item, bool, error) {
+	switch v := value.(type) {
+	case *T:
+		if v == nil {
+			return Item{}, false, nil
+		}
+		return encode(*v), true, nil
+	case T:
+		return encode(v), true, nil
+	default:
+		return Item{}, false, malformed("value %T does not match tuple pattern %c", value, code)
+	}
+}
+
+// ProtocolError reports malformed ra_svn data and retains the underlying read error.
 type ProtocolError struct {
 	Message string
 	Cause   error
