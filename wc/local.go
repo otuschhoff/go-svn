@@ -17,6 +17,7 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
+// AddOptions controls traversal, ignore rules, and automatic properties for Add.
 type AddOptions struct {
 	Depth           svn.Depth
 	Force           bool
@@ -30,11 +31,13 @@ type AddOptions struct {
 	Notify          notify.Func
 }
 
+// DeleteOptions controls local file removal and checks for modifications.
 type DeleteOptions struct {
 	KeepLocal bool
 	Force     bool
 }
 
+// RevertOptions selects which local changes to undo and how to report them.
 type RevertOptions struct {
 	Depth       svn.Depth
 	RemoveAdded bool
@@ -43,17 +46,18 @@ type RevertOptions struct {
 	Skip        func(path string)
 }
 
+// Add schedules a working path and selected descendants for addition.
 func (database *Database) Add(ctx context.Context, targetPath string, options AddOptions) error {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
 	}
-	for _, part := range strings.Split(relpath, "/") {
+	for part := range strings.SplitSeq(relpath, "/") {
 		if strings.EqualFold(part, ".svn") {
 			return svn.NewError(svn.ErrReservedFilenameSpecified, fmt.Sprintf("'%s' is a reserved name", part))
 		}
 	}
-	if info, err := database.InfoIncludingConflicts(ctx, targetPath); err == nil && info.Conflict != nil && info.Conflict.Tree {
+	if info, infoErr := database.InfoIncludingConflicts(ctx, targetPath); infoErr == nil && info.Conflict != nil && info.Conflict.Tree {
 		return svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("'%s' is an existing item in conflict; please mark the conflict as resolved before adding a new item here", targetPath))
 	}
 	stat, err := os.Lstat(targetPath)
@@ -61,29 +65,36 @@ func (database *Database) Add(ctx context.Context, targetPath string, options Ad
 		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' not found", targetPath))
 	}
 	if err != nil {
+		return fmt.Errorf("stat add target %q: %w", targetPath, err)
+	}
+	if err = database.ensureAddParent(ctx, targetPath, svnpath.RelpathDirname(relpath), options); err != nil {
 		return err
-	}
-	parentRelpath := path.Dir(relpath)
-	if parentRelpath == "." {
-		parentRelpath = ""
-	}
-	parent, err := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(parentRelpath)))
-	if (err != nil || parent.Kind != svn.NodeDir) && options.Parents {
-		if err := database.addParents(ctx, parentRelpath, options.Notify); err != nil {
-			return err
-		}
-		parent, err = database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(parentRelpath)))
-	}
-	if err != nil || parent.Kind != svn.NodeDir {
-		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("parent of %s is not versioned", targetPath))
 	}
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity
 	}
-	return database.addPath(ctx, relpath, stat, options.Depth, options)
+	return database.addPath(ctx, relpath, stat, options)
 }
 
-func (database *Database) addPath(ctx context.Context, relpath string, stat os.FileInfo, depth svn.Depth, options AddOptions) error {
+func (database *Database) ensureAddParent(ctx context.Context, targetPath, parentRelpath string, options AddOptions) error {
+	name := filepath.Join(database.wcRoot, filepath.FromSlash(parentRelpath))
+	parent, err := database.Info(ctx, name)
+	if (err != nil || parent.Kind != svn.NodeDir) && options.Parents {
+		if err = database.addParents(ctx, parentRelpath, options.Notify); err != nil {
+			return err
+		}
+		parent, err = database.Info(ctx, name)
+	}
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return cancelErr
+	}
+	if err != nil || parent.Kind != svn.NodeDir {
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("parent of %s is not versioned", targetPath))
+	}
+	return nil
+}
+
+func (database *Database) addPath(ctx context.Context, relpath string, stat os.FileInfo, options AddOptions) error {
 	name := filepath.Join(database.wcRoot, filepath.FromSlash(relpath))
 	info, err := database.Info(ctx, name)
 	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
@@ -93,118 +104,150 @@ func (database *Database) addPath(ctx context.Context, relpath string, stat os.F
 		if !options.Force {
 			return svn.NewError(svn.ErrEntryExists, fmt.Sprintf("'%s' is already under version control", name))
 		}
-	} else if err := database.scheduleAdd(ctx, relpath, stat, options); err != nil {
+	} else if err = database.scheduleAdd(ctx, relpath, stat, options); err != nil {
 		return err
 	}
-	if !stat.IsDir() || depth == svn.DepthEmpty {
+	if !stat.IsDir() || options.Depth == svn.DepthEmpty {
 		return nil
 	}
-	entries, err := os.ReadDir(filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
+	filesOnly := options.Depth == svn.DepthFiles
+	if filesOnly || options.Depth == svn.DepthImmediates {
+		options.Depth = svn.DepthEmpty
+	}
+	return database.addChildren(ctx, name, relpath, filesOnly, options)
+}
+
+func (database *Database) addChildren(ctx context.Context, name, relpath string, filesOnly bool, options AddOptions) error {
+	entries, err := os.ReadDir(name)
 	if err != nil {
-		return err
+		return fmt.Errorf("read add directory %q: %w", name, err)
 	}
 	for _, entry := range entries {
-		if entry.Name() == ".svn" {
-			continue
-		}
-		if entry.IsDir() {
-			if _, err := os.Lstat(filepath.Join(name, entry.Name(), ".svn")); err == nil {
-				continue
-			}
-		}
-		childDepth := depth
-		if depth == svn.DepthFiles || depth == svn.DepthImmediates {
-			childDepth = svn.DepthEmpty
-		}
-		info, err := entry.Info()
-		if err != nil {
+		if err = ctx.Err(); err != nil {
 			return err
 		}
-		if depth == svn.DepthFiles && info.IsDir() {
+		info, infoErr := addEntryInfo(name, entry)
+		if infoErr != nil {
+			return infoErr
+		}
+		if info == nil || filesOnly && info.IsDir() {
 			continue
 		}
 		childRelpath := path.Join(relpath, entry.Name())
 		if !options.NoIgnore && database.isIgnored(ctx, childRelpath, options.GlobalIgnores) {
 			continue
 		}
-		if err := database.addPath(ctx, childRelpath, info, childDepth, options); err != nil {
+		if err = database.addPath(ctx, childRelpath, info, options); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// Skip administrative directories and nested working copies before statting children.
+func addEntryInfo(parent string, entry os.DirEntry) (os.FileInfo, error) {
+	if entry.Name() == ".svn" {
+		return nil, nil
+	}
+	if entry.IsDir() {
+		if _, err := os.Lstat(filepath.Join(parent, entry.Name(), ".svn")); err == nil {
+			return nil, nil
+		}
+	}
+	info, err := entry.Info()
+	if err != nil {
+		return nil, fmt.Errorf("stat add child %q: %w", filepath.Join(parent, entry.Name()), err)
+	}
+	return info, nil
+}
+
 func (database *Database) scheduleAdd(ctx context.Context, relpath string, stat os.FileInfo, options AddOptions) error {
-	kind := "file"
+	kind := svn.NodeFile
 	nodeDepth := ""
 	properties := make(svn.Props)
 	if stat.IsDir() {
-		kind, nodeDepth = "dir", svn.DepthInfinity.String()
-	} else {
-		if !stat.Mode().IsRegular() && stat.Mode()&os.ModeSymlink == 0 {
-			return svn.ErrUnsupportedFeature
-		}
-		if !options.NoAutoProps && stat.Mode().IsRegular() {
-			for pattern, values := range options.AutoProps {
-				if matched, _ := path.Match(strings.ToLower(pattern), strings.ToLower(path.Base(relpath))); matched {
-					for name, value := range values {
-						properties[name] = append([]byte(nil), value...)
-					}
-				}
-			}
-			if err := database.inheritedAutoProps(ctx, relpath, properties, options.ConfigAutoProps); err != nil {
-				return err
-			}
-		}
-		if stat.Mode()&os.ModeSymlink != 0 {
-			properties[props.Special] = []byte("*")
-		} else if options.DetectMIMEType && len(properties[props.MIMEType]) == 0 {
-			file, err := os.Open(filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
-			if err != nil {
-				return err
-			}
-			const binaryProbeBytes = 8192
-			data, readErr := io.ReadAll(io.LimitReader(file, binaryProbeBytes))
-			file.Close()
-			if readErr != nil {
-				return readErr
-			}
-			if mimeType := props.DetectMIMEType("", data); props.IsBinaryMIMEType(mimeType) {
-				properties[props.MIMEType] = []byte(mimeType)
-			}
-		}
-		if stat.Mode().IsRegular() {
-			if stat.Mode()&0o100 != 0 {
-				properties[props.Executable] = []byte("*")
-			}
-			if style, ok := properties[props.EOLStyle]; ok {
-				info := &Info{Path: filepath.Join(database.wcRoot, filepath.FromSlash(relpath)), Kind: svn.NodeFile, WorkingProperties: properties}
-				if _, err := canonicalWCProperty(info, props.EOLStyle, style, false); err != nil {
-					return err
-				}
-			}
-		}
+		kind, nodeDepth = svn.NodeDir, svn.DepthInfinity.String()
+	} else if err := database.addFileProperties(ctx, relpath, stat.Mode(), options, properties); err != nil {
+		return err
 	}
-	parent := path.Dir(relpath)
-	if parent == "." {
-		parent = ""
-	}
+	parent := svnpath.RelpathDirname(relpath)
 	_, err := database.sql.ExecContext(ctx, `INSERT INTO NODES
 		(wc_id, local_relpath, op_depth, parent_relpath, presence, kind, properties, depth)
 		VALUES (?, ?, ?, ?, 'normal', ?, ?, NULLIF(?, ''))
 		ON CONFLICT(wc_id, local_relpath, op_depth) DO UPDATE SET presence='normal', kind=excluded.kind, properties=excluded.properties`,
-		database.wcID, relpath, relpathDepth(relpath), parent, kind, propertyBytes(properties), nodeDepth)
-	if err == nil && stat.IsDir() {
+		database.wcID, relpath, relpathDepth(relpath), parent, kind.String(), propertyBytes(properties), nodeDepth)
+	if err != nil {
+		return sqlTargetError("schedule addition of", relpath, err)
+	}
+	if stat.IsDir() {
 		err = database.SetChangelist(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(relpath)), "")
 	}
 	if err == nil && options.Notify != nil {
-		k := svn.NodeFile
-		if stat.IsDir() {
-			k = svn.NodeDir
-		}
-		options.Notify(notify.Notify{Action: notify.ActionCommitAdded, Path: filepath.Join(database.wcRoot, filepath.FromSlash(relpath)), Kind: k, MimeType: string(properties[props.MIMEType])})
+		options.Notify(notify.Notify{Action: notify.ActionCommitAdded, Path: filepath.Join(database.wcRoot, filepath.FromSlash(relpath)), Kind: kind, MimeType: string(properties[props.MIMEType])})
 	}
 	return err
+}
+
+func (database *Database) addFileProperties(ctx context.Context, relpath string, mode os.FileMode, options AddOptions, properties svn.Props) error {
+	if mode&os.ModeSymlink != 0 {
+		properties[props.Special] = []byte("*")
+		return nil
+	}
+	if !mode.IsRegular() {
+		return svn.ErrUnsupportedFeature
+	}
+	if !options.NoAutoProps {
+		if len(options.AutoProps) > 0 {
+			applyAddAutoProps(relpath, options.AutoProps, properties)
+		}
+		if err := database.inheritedAutoProps(ctx, relpath, properties, options.ConfigAutoProps); err != nil {
+			return err
+		}
+	}
+	if options.DetectMIMEType && len(properties[props.MIMEType]) == 0 {
+		if err := database.detectAddMIMEType(relpath, properties); err != nil {
+			return err
+		}
+	}
+	const ownerExecute = 0o100
+	if mode&ownerExecute != 0 {
+		properties[props.Executable] = []byte("*")
+	}
+	if style, ok := properties[props.EOLStyle]; ok {
+		info := &Info{Path: filepath.Join(database.wcRoot, filepath.FromSlash(relpath)), Kind: svn.NodeFile, WorkingProperties: properties}
+		_, err := canonicalWCProperty(info, props.EOLStyle, style, false)
+		return err
+	}
+	return nil
+}
+
+func applyAddAutoProps(relpath string, patterns map[string]svn.Props, properties svn.Props) {
+	base := strings.ToLower(path.Base(relpath))
+	for pattern, values := range patterns {
+		if matched, _ := path.Match(strings.ToLower(pattern), base); !matched {
+			continue
+		}
+		for name, value := range values {
+			properties[name] = append([]byte(nil), value...)
+		}
+	}
+}
+
+func (database *Database) detectAddMIMEType(relpath string, properties svn.Props) error {
+	file, err := os.Open(filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
+	if err != nil {
+		return fmt.Errorf("open %q for MIME detection: %w", relpath, err)
+	}
+	defer file.Close()
+	const binaryProbeBytes = 8192
+	data, err := io.ReadAll(io.LimitReader(file, binaryProbeBytes))
+	if err != nil {
+		return fmt.Errorf("probe MIME type of %q: %w", relpath, err)
+	}
+	if mimeType := props.DetectMIMEType("", data); props.IsBinaryMIMEType(mimeType) {
+		properties[props.MIMEType] = []byte(mimeType)
+	}
+	return nil
 }
 
 func (database *Database) addParents(ctx context.Context, parentRelpath string, fn notify.Func) error {
@@ -223,30 +266,31 @@ func (database *Database) addParents(ctx context.Context, parentRelpath string, 
 		if err != nil || !stat.IsDir() {
 			return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("missing parent %s", missing[index]))
 		}
-		if err := database.addPath(ctx, missing[index], stat, svn.DepthEmpty, AddOptions{Notify: fn}); err != nil {
+		if err := database.addPath(ctx, missing[index], stat, AddOptions{Depth: svn.DepthEmpty, Notify: fn}); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// Mkdir creates a directory and schedules it for addition.
 func (database *Database) Mkdir(ctx context.Context, targetPath string, parents bool) error {
 	return database.MkdirWithNotify(ctx, targetPath, parents, nil)
 }
 
+// MkdirWithNotify also reports additions, including newly versioned parents.
 func (database *Database) MkdirWithNotify(ctx context.Context, targetPath string, parents bool, fn notify.Func) error {
-	mode := os.FileMode(0o755)
-	if info, err := database.InfoIncludingConflicts(ctx, targetPath); err == nil && info.Conflict != nil && info.Conflict.Tree {
+	if info, infoErr := database.InfoIncludingConflicts(ctx, targetPath); infoErr == nil && info.Conflict != nil && info.Conflict.Tree {
 		return database.Add(ctx, targetPath, AddOptions{})
 	}
 	var err error
 	if parents {
-		err = os.MkdirAll(targetPath, mode)
+		err = os.MkdirAll(targetPath, workingDirectoryMode)
 	} else {
-		err = os.Mkdir(targetPath, mode)
+		err = os.Mkdir(targetPath, workingDirectoryMode)
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("create working directory %q: %w", targetPath, err)
 	}
 	return database.Add(ctx, targetPath, AddOptions{Depth: svn.DepthEmpty, Parents: parents, Notify: fn})
 }
