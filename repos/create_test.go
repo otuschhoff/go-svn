@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"github.com/otuschhoff/go-svn/internal/testutil"
 )
 
 func TestCreateReferenceCompatibility(t *testing.T) {
@@ -24,11 +26,19 @@ func TestCreateReferenceCompatibility(t *testing.T) {
 			if youngest, err := repository.Youngest(context.Background()); err != nil || youngest != 0 {
 				t.Fatalf("youngest = %d, error = %v", youngest, err)
 			}
-			if output, err := exec.Command(svnadmin, "verify", repositoryPath).CombinedOutput(); err != nil {
+			verify, verifyErr := testutil.SVNCommand(t.Context(), svnadmin, "verify", repositoryPath)
+			if verifyErr != nil {
+				t.Fatal(verifyErr)
+			}
+			if output, err := verify.CombinedOutput(); err != nil {
 				t.Fatalf("svnadmin verify: %v\n%s", err, output)
 			}
 			checkoutPath := filepath.Join(t.TempDir(), "checkout")
-			if output, err := exec.Command(svn, "checkout", "--non-interactive", repository.URL(), checkoutPath).CombinedOutput(); err != nil {
+			checkout, checkoutErr := testutil.SVNCommand(t.Context(), svn, "checkout", "--non-interactive", repository.URL(), checkoutPath)
+			if checkoutErr != nil {
+				t.Fatal(checkoutErr)
+			}
+			if output, err := checkout.CombinedOutput(); err != nil {
 				t.Fatalf("svn checkout: %v\n%s", err, output)
 			}
 		})

@@ -24,6 +24,8 @@ import (
 // HookFunc executes a repository hook in-process instead of spawning <repo>/hooks/* scripts.
 type HookFunc func(ctx context.Context, name string, arguments []string, stdin []byte) (string, error)
 
+// Repository coordinates filesystem access, hooks and history authorization.
+// Views created by With methods share the underlying filesystem.
 type Repository struct {
 	path                            string
 	fs                              fs.FS
@@ -72,12 +74,14 @@ func (repository *Repository) Username() string {
 	return ""
 }
 
+// CreateOptions selects the FSFS storage format, sharding and compression.
 type CreateOptions struct {
 	Format      int
 	ShardSize   int64
 	Compression fsfs.Compression
 }
 
+// Create initializes an FSFS repository at repositoryPath and opens it.
 func Create(ctx context.Context, repositoryPath string, options CreateOptions) (*Repository, error) {
 	filesystem, err := fsfs.Create(ctx, repositoryPath, fsfs.CreateOptions{Format: options.Format, ShardSize: options.ShardSize, Compression: options.Compression})
 	if err != nil {
@@ -86,6 +90,7 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 	return &Repository{path: filesystem.Path(), fs: filesystem}, nil
 }
 
+// Open opens an existing repository using a registered filesystem backend.
 func Open(ctx context.Context, repositoryPath string) (*Repository, error) {
 	filesystem, err := fs.Open(ctx, repositoryPath)
 	if err != nil {
@@ -136,8 +141,10 @@ func (repository *Repository) Close() error {
 	return nil
 }
 
+// Path returns the repository directory on disk.
 func (repository *Repository) Path() string { return repository.path }
 
+// URL returns the repository file URL, or an empty string if conversion fails.
 func (repository *Repository) URL() string {
 	value, err := svnpath.DirentToFileURL(repository.path)
 	if err != nil {
@@ -146,6 +153,7 @@ func (repository *Repository) URL() string {
 	return value
 }
 
+// UUID returns the repository identifier stored by the filesystem.
 func (repository *Repository) UUID(ctx context.Context) (string, error) {
 	return repository.fs.UUID(ctx)
 }
@@ -160,10 +168,12 @@ func (repository *Repository) applyLoadUUID(ctx context.Context, uuid string, ac
 	return fmt.Errorf("%w: filesystem does not support changing UUID", svn.ErrFSUnsupportedFormat)
 }
 
+// Youngest returns the most recently committed revision number.
 func (repository *Repository) Youngest(ctx context.Context) (svn.Revnum, error) {
 	return repository.fs.YoungestRevision(ctx)
 }
 
+// RevisionProps returns the revision properties visible to this history view.
 func (repository *Repository) RevisionProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
 	access, err := repository.revisionAccess(ctx, revision)
 	if err != nil {
@@ -172,6 +182,8 @@ func (repository *Repository) RevisionProps(ctx context.Context, revision svn.Re
 	return repository.visibleProps(ctx, revision, access)
 }
 
+// ChangeRevisionProp sets or deletes a revision property, running the enabled hooks.
+// Unless dontCare is true, the current value must match oldValue.
 func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	// Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_change_rev_prop4.
 	access, err := repository.revisionAccess(ctx, revision)
@@ -209,19 +221,23 @@ func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision s
 	if !repository.skipPostRevprop {
 		postCtx, cancel := postHookContext(ctx)
 		defer cancel()
-		_, err = repository.RunHook(postCtx, "post-revprop-change", arguments, oldValue)
+		_, err := repository.RunHook(postCtx, "post-revprop-change", arguments, oldValue)
+		return err
 	}
-	return err
+	return nil
 }
 
+// GetLock looks up the lock on nodePath.
 func (repository *Repository) GetLock(ctx context.Context, nodePath string) (*svn.Lock, error) {
 	return repository.fs.GetLock(ctx, nodePath)
 }
 
+// GetLocks lists locks at and below nodePath up to the requested depth.
 func (repository *Repository) GetLocks(ctx context.Context, nodePath string, depth svn.Depth) (map[string]*svn.Lock, error) {
 	return repository.fs.GetLocks(ctx, nodePath, depth)
 }
 
+// Root returns the filesystem root and resolved revision number for revision.
 func (repository *Repository) Root(ctx context.Context, revision svn.Revnum) (fs.Root, svn.Revnum, error) {
 	resolved, err := repository.ResolveRevision(ctx, revision)
 	if err != nil {
@@ -231,6 +247,7 @@ func (repository *Repository) Root(ctx context.Context, revision svn.Revnum) (fs
 	return root, resolved, err
 }
 
+// ResolveRevision checks that revision exists, treating an invalid number as HEAD.
 func (repository *Repository) ResolveRevision(ctx context.Context, revision svn.Revnum) (svn.Revnum, error) {
 	if revision.IsValid() {
 		youngest, err := repository.Youngest(ctx)
@@ -245,6 +262,7 @@ func (repository *Repository) ResolveRevision(ctx context.Context, revision svn.
 	return repository.Youngest(ctx)
 }
 
+// DatedRevision finds the youngest revision at or before date, falling back to r0.
 func (repository *Repository) DatedRevision(ctx context.Context, date time.Time) (svn.Revnum, error) {
 	youngest, err := repository.Youngest(ctx)
 	if err != nil {
@@ -270,6 +288,7 @@ func (repository *Repository) DatedRevision(ctx context.Context, date time.Time)
 	return high, nil
 }
 
+// Dirent returns the requested fields for nodePath, or nil for a missing node.
 func (repository *Repository) Dirent(ctx context.Context, root fs.Root, nodePath string, fields svn.DirentFields) (*svn.Dirent, error) {
 	kind, err := root.CheckPath(ctx, nodePath)
 	if err != nil || kind == svn.NodeNone {
@@ -293,20 +312,27 @@ func (repository *Repository) Dirent(ctx context.Context, root fs.Root, nodePath
 			created, err = root.NodeCreatedRevision(ctx, nodePath)
 		}
 		if err == nil {
-			var props svn.Props
-			props, err = repository.RevisionProps(ctx, created)
-			if fields&svn.DirentLastAuthor != 0 {
-				entry.LastAuthor = strings.TrimSpace(string(props["svn:author"]))
-			}
-			if fields&svn.DirentTime != 0 {
-				entry.Time, err = revisionDate(props)
-			}
+			err = repository.direntRevProps(ctx, created, fields, entry)
 		}
 	}
 	if fields&svn.DirentKind == 0 {
 		entry.Kind = svn.NodeUnknown
 	}
 	return entry, err
+}
+
+func (repository *Repository) direntRevProps(ctx context.Context, created svn.Revnum, fields svn.DirentFields, entry *svn.Dirent) error {
+	props, err := repository.RevisionProps(ctx, created)
+	if err != nil {
+		return err
+	}
+	if fields&svn.DirentLastAuthor != 0 {
+		entry.LastAuthor = strings.TrimSpace(string(props["svn:author"]))
+	}
+	if fields&svn.DirentTime != 0 {
+		entry.Time, err = revisionDate(props)
+	}
+	return err
 }
 
 type mergeinfoChange struct {
@@ -860,6 +886,8 @@ func svnChanges(changes map[string]fs.PathChange) []svn.ChangedPath {
 			action = svn.LogDeleted
 		case fs.ChangeReplace:
 			action = svn.LogReplaced
+		case fs.ChangeModify, fs.ChangeReset:
+			// Both use the default modification action.
 		}
 		result = append(result, svn.ChangedPath{Path: change.Path, Action: action, CopyfromPath: change.CopyFromPath, CopyfromRev: change.CopyFromRev, NodeKind: change.NodeKind, TextModified: tristate(change.TextModified), PropsModified: tristate(change.PropsModified)})
 	}
@@ -874,6 +902,7 @@ func tristate(value bool) svn.Tristate {
 	return svn.TristateFalse
 }
 
+// ReadFile returns the complete contents of a file in root.
 func ReadFile(ctx context.Context, root fs.Root, nodePath string) ([]byte, error) {
 	var data bytes.Buffer
 	if err := root.FileContents(ctx, nodePath, &data); err != nil {
@@ -882,6 +911,7 @@ func ReadFile(ctx context.Context, root fs.Root, nodePath string) ([]byte, error
 	return data.Bytes(), nil
 }
 
+// CopyFile streams the contents of a file in root to writer.
 func CopyFile(ctx context.Context, root fs.Root, nodePath string, writer io.Writer) error {
 	return root.FileContents(ctx, nodePath, writer)
 }
