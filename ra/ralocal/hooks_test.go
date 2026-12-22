@@ -13,6 +13,7 @@ import (
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
@@ -74,7 +75,7 @@ func TestSessionUser(t *testing.T) {
 	hookCheck(t, err)
 	calls := 0
 	cb := &ra.Callbacks{}
-	cb.Auth.Prompt.Username = func(_ context.Context, realm, user string, save bool) (*auth.Credentials, error) {
+	cb.Auth.Prompt.Username = func(_ context.Context, realm, _ string, _ bool) (*auth.Credentials, error) {
 		calls++
 		if realm != uuid {
 			t.Fatalf("realm %q, want %q", realm, uuid)
@@ -83,6 +84,7 @@ func TestSessionUser(t *testing.T) {
 	}
 	opened, _, err := ra.Open(ctx, original.URL(), cb)
 	hookCheck(t, err)
+	defer testutil.Close(t, opened)
 	s := opened.(*Session)
 	if calls != 0 {
 		t.Fatal("prompted on open")
@@ -183,8 +185,7 @@ func runHookSequence(t *testing.T, s *Session) {
 
 func hookEvents(t *testing.T, dir string) string {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(dir, "events"))
-	hookCheck(t, err)
+	data := testutil.ReadFile(t, filepath.Join(dir, "events"))
 	return strings.ReplaceAll(string(data), dir, "REPO")
 }
 
@@ -245,7 +246,7 @@ func TestInvalidHookToken(t *testing.T) {
 	s.SetUser("bob")
 	hookCheck(t, hookCommit(t, s, 0, nil))
 	for _, token := range []string{"wrong:token", "opaquelocktoken:é", "opaquelocktoken:x\n"} {
-		hookCheck(t, os.WriteFile(filepath.Join(s.repository.Path(), "hooks", "pre-lock"), []byte("#!/bin/sh\nprintf '"+token+"'"), 0o755)) //nolint:gosec // hook scripts must be executable
+		hookCheck(t, os.WriteFile(filepath.Join(s.repository.Path(), "hooks", "pre-lock"), []byte("#!/bin/sh\nprintf '"+token+"'"), 0o755))
 		if err := s.Lock(t.Context(), map[string]svn.Revnum{hookFile: 1}, "", false, nil); !errors.Is(err, svn.ErrFSBadLockToken) {
 			t.Fatalf("%q: %v", token, err)
 		}

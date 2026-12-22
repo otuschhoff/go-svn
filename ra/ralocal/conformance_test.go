@@ -36,7 +36,7 @@ func TestConformanceAcrossFSFSFormats(t *testing.T) {
 			fixture := conformance.Fixture{
 				Open: func(t *testing.T) ra.Session {
 					t.Helper()
-					session, _, err := ra.Open(context.Background(), rootURL, nil)
+					session, _, err := ra.Open(t.Context(), rootURL, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -91,21 +91,40 @@ func TestNewSessionWrites(t *testing.T) {
 	conformance.RunWrites(t, conformance.WriteFixture{Open: clientOpener(repo), RootURL: clientRoot})
 }
 
-func TestWriteConformance(t *testing.T) {
+func createTestRepository(t *testing.T, dumpName string) string {
+	t.Helper()
 	svnadmin, err := exec.LookPath("svnadmin")
 	if err != nil {
 		t.Skip("svnadmin is not installed")
 	}
 	repository := filepath.Join(t.TempDir(), "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
+	if output, createErr := svnCommand(t, svnadmin, "create", repository).CombinedOutput(); createErr != nil {
+		t.Fatalf("svnadmin create: %v\n%s", createErr, output)
 	}
+	if dumpName == "" {
+		return repository
+	}
+	dump, err := os.OpenInRoot(filepath.Join("..", "..", "testdata", "repos"), dumpName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, dump)
+	command := svnCommand(t, svnadmin, "load", "--quiet", repository)
+	command.Stdin = dump
+	if output, loadErr := command.CombinedOutput(); loadErr != nil {
+		t.Fatalf("svnadmin load: %v:\n%s", loadErr, output)
+	}
+	return repository
+}
+
+func TestWriteConformance(t *testing.T) {
+	repository := createTestRepository(t, "")
 	rootURL := fileURL(repository)
 	testutil.InstallAcceptingHook(t, repository, "pre-revprop-change")
 	conformance.RunWrites(t, conformance.WriteFixture{
 		Open: func(t *testing.T) ra.Session {
 			t.Helper()
-			session, _, err := ra.Open(context.Background(), rootURL, nil)
+			session, _, err := ra.Open(t.Context(), rootURL, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -129,33 +148,37 @@ func TestFileURLForms(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			session, actual, err := ra.Open(context.Background(), test.url, nil)
+			session, actual, err := ra.Open(t.Context(), test.url, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer session.Close()
+			defer testutil.Close(t, session)
 			if actual != test.want {
 				t.Fatalf("URL = %q, want %q", actual, test.want)
 			}
 		})
 	}
-	if _, _, err := ra.Open(context.Background(), strings.Replace(root, "file://", "file://remote.example", 1), nil); err == nil {
+	if _, _, err := ra.Open(t.Context(), strings.Replace(root, "file://", "file://remote.example", 1), nil); err == nil {
 		t.Fatal("remote file authority was accepted")
 	}
-	session, _, err := ra.Open(context.Background(), root, nil)
+	session, _, err := ra.Open(t.Context(), root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := session.Reparent(context.Background(), root+"-other"); err == nil {
+	err = session.Reparent(t.Context(), root+"-other")
+	testutil.Close(t, session)
+	if err == nil {
 		t.Fatal("reparent outside repository was accepted")
 	}
 	spacedParent := filepath.Join(t.TempDir(), "repository with spaces")
-	if err := os.Rename(repository, spacedParent); err != nil {
+	if err = os.Rename(repository, spacedParent); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ra.Open(context.Background(), fileURL(spacedParent)+"/trunk", nil); err != nil {
+	child, _, err := ra.Open(t.Context(), fileURL(spacedParent)+"/trunk", nil)
+	if err != nil {
 		t.Fatalf("escaped file URL: %v", err)
 	}
+	testutil.Close(t, child)
 }
 
 func TestLocalFilePathWindowsDrive(t *testing.T) {
@@ -171,23 +194,24 @@ func TestSubversionClientOracle(t *testing.T) {
 	}
 	repository := extractFixture(t, 8)
 	rootURL := fileURL(repository)
-	session, _, err := ra.Open(context.Background(), rootURL, nil)
+	session, _, err := ra.Open(t.Context(), rootURL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer testutil.Close(t, session)
 	var content bytes.Buffer
-	if _, _, err := session.GetFile(context.Background(), "trunk/README.txt", 4, &content, false); err != nil {
+	if _, _, err = session.GetFile(t.Context(), "trunk/README.txt", 4, &content, false); err != nil {
 		t.Fatal(err)
 	}
-	oracleContent, err := exec.Command(svnPath, "cat", rootURL+"/trunk/README.txt@4").Output()
+	oracleContent, err := svnCommand(t, svnPath, "cat", rootURL+"/trunk/README.txt@4").Output()
 	if err != nil || !bytes.Equal(content.Bytes(), oracleContent) {
 		t.Fatalf("svn cat mismatch: error=%v", err)
 	}
-	entries, _, _, err := session.GetDir(context.Background(), "trunk", 4, svn.DirentKind)
+	entries, _, _, err := session.GetDir(t.Context(), "trunk", 4, svn.DirentKind)
 	if err != nil {
 		t.Fatal(err)
 	}
-	oracleList, err := exec.Command(svnPath, "list", "-r", "4", rootURL+"/trunk").Output()
+	oracleList, err := svnCommand(t, svnPath, "list", "-r", "4", rootURL+"/trunk").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,13 +229,13 @@ func TestSubversionClientOracle(t *testing.T) {
 		t.Fatalf("svn list = %v, local = %v", wantNames, gotNames)
 	}
 	var localRevisions []svn.Revnum
-	if err := session.Log(context.Background(), ra.LogOptions{Start: 4, End: 1}, func(entry *svn.LogEntry) error {
+	if err = session.Log(t.Context(), ra.LogOptions{Start: 4, End: 1}, func(entry *svn.LogEntry) error {
 		localRevisions = append(localRevisions, entry.Revision)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	oracleLog, err := exec.Command(svnPath, "log", "--xml", "-r", "4:1", rootURL).Output()
+	oracleLog, err := svnCommand(t, svnPath, "log", "--xml", "-r", "4:1", rootURL).Output()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,22 +258,22 @@ func TestSubversionClientOracle(t *testing.T) {
 
 func TestReporterDeletePathRestoresCurrentNode(t *testing.T) {
 	repository := extractFixture(t, 8)
-	session, _, err := ra.Open(context.Background(), fileURL(repository), nil)
+	session, _, err := ra.Open(t.Context(), fileURL(repository), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	initial := delta.NewTreeBuilder()
 	reporter, err := session.DoUpdate(ctx, 4, "", svn.DepthInfinity, true, false, initial)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reporter.SetPath(ctx, "", 0, svn.DepthInfinity, true, ""); err != nil {
+	if err = reporter.SetPath(ctx, "", 0, svn.DepthInfinity, true, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := reporter.FinishReport(ctx); err != nil {
+	if err = reporter.FinishReport(ctx); err != nil {
 		t.Fatal(err)
 	}
 	trunk := initial.Root().Children["trunk"]
@@ -276,12 +300,12 @@ func TestReporterDeletePathRestoresCurrentNode(t *testing.T) {
 
 func TestReporterHonorsExcludedPath(t *testing.T) {
 	repository := extractFixture(t, 8)
-	session, _, err := ra.Open(context.Background(), fileURL(repository), nil)
+	session, _, err := ra.Open(t.Context(), fileURL(repository), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
-	ctx := context.Background()
+	defer testutil.Close(t, session)
+	ctx := t.Context()
 	tree := delta.NewTreeBuilder()
 	reporter, err := session.DoUpdate(ctx, 4, "", svn.DepthInfinity, true, false, tree)
 	if err != nil {
@@ -302,32 +326,15 @@ func TestReporterHonorsExcludedPath(t *testing.T) {
 }
 
 func TestLogIncludesMergedRevisions(t *testing.T) {
-	svnadmin, err := exec.LookPath("svnadmin")
-	if err != nil {
-		t.Skip("svnadmin is not installed")
-	}
-	repository := filepath.Join(t.TempDir(), "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v:\n%s", err, output)
-	}
-	dump, err := os.Open(filepath.Join("..", "..", "testdata", "repos", "mergeinfo.dump"))
+	repository := createTestRepository(t, "mergeinfo.dump")
+	session, _, err := ra.Open(t.Context(), fileURL(repository), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dump.Close()
-	command := exec.Command(svnadmin, "load", "--quiet", repository)
-	command.Stdin = dump
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin load: %v:\n%s", err, output)
-	}
-	session, _, err := ra.Open(context.Background(), fileURL(repository), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 
 	var entries []*svn.LogEntry
-	err = session.Log(context.Background(), ra.LogOptions{
+	err = session.Log(t.Context(), ra.LogOptions{
 		Paths:                []string{"branches/feature"},
 		Start:                4,
 		End:                  1,
@@ -355,40 +362,23 @@ func TestLogIncludesMergedRevisions(t *testing.T) {
 }
 
 func TestSwitchUsesRequestedRepositoryPath(t *testing.T) {
-	svnadmin, err := exec.LookPath("svnadmin")
-	if err != nil {
-		t.Skip("svnadmin is not installed")
-	}
-	repository := filepath.Join(t.TempDir(), "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v:\n%s", err, output)
-	}
-	dump, err := os.Open(filepath.Join("..", "..", "testdata", "repos", "copies.dump"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dump.Close()
-	command := exec.Command(svnadmin, "load", "--quiet", repository)
-	command.Stdin = dump
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin load: %v:\n%s", err, output)
-	}
+	repository := createTestRepository(t, "copies.dump")
 	rootURL := fileURL(repository)
-	session, _, err := ra.Open(context.Background(), rootURL, nil)
+	session, _, err := ra.Open(t.Context(), rootURL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 
 	tree := delta.NewTreeBuilder()
-	reporter, err := session.DoSwitch(context.Background(), 4, "", svn.DepthInfinity, rootURL+"/branches/feature", true, false, tree)
+	reporter, err := session.DoSwitch(t.Context(), 4, "", svn.DepthInfinity, rootURL+"/branches/feature", true, false, tree)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reporter.SetPath(context.Background(), "", 0, svn.DepthInfinity, true, ""); err != nil {
+	if err := reporter.SetPath(t.Context(), "", 0, svn.DepthInfinity, true, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := reporter.FinishReport(context.Background()); err != nil {
+	if err := reporter.FinishReport(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := string(tree.Root().Children["moved.txt"].Content); got != "copy source\n" {
@@ -414,7 +404,7 @@ func TestSwitchUsesRequestedRepositoryPath(t *testing.T) {
 			t.Fatalf("copy source below low-water mark = %+v", source)
 		}
 	}
-	if err := session.Replay(context.Background(), 4, svn.InvalidRevnum, true, delta.NewTreeBuilder()); !errors.Is(err, svn.ErrIncorrectParams) {
+	if err := session.Replay(t.Context(), 4, svn.InvalidRevnum, true, delta.NewTreeBuilder()); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Fatalf("invalid replay low-water error = %v", err)
 	}
 }
@@ -450,20 +440,20 @@ func TestMergedFileRevisionsMatchSvnserve(t *testing.T) {
 
 	server := servers.StartSvnserve(t, repository, servers.SvnserveOptions{Path: svnserve})
 	defer server.Close()
-	localSessionValue, _, err := ra.Open(context.Background(), rootURL, nil)
+	localSessionValue, _, err := ra.Open(t.Context(), rootURL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer testutil.Close(t, localSessionValue)
 	localSession := localSessionValue.(*Session)
-	mergeChanges, err := localSession.repository.MergeinfoChanges(context.Background(), 5, []string{"trunk/file.txt"})
+	mergeChanges, err := localSession.repository.MergeinfoChanges(t.Context(), 5, []string{"trunk/file.txt"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sourcePoints, err := localSession.interestingFileRevisions(context.Background(), "branches/feature/file.txt", 3, 4, true)
+	sourcePoints, err := localSession.interestingFileRevisions(t.Context(), "branches/feature/file.txt", 3, 4, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	localSession.Close()
 	if len(sourcePoints) != 2 {
 		t.Fatalf("merge changes = %v, source points = %v", mergeChanges, sourcePoints)
 	}
@@ -475,42 +465,24 @@ func TestMergedFileRevisionsMatchSvnserve(t *testing.T) {
 }
 
 func TestReporterHonorsIgnoreAncestry(t *testing.T) {
-	svnadmin, err := exec.LookPath("svnadmin")
-	if err != nil {
-		t.Skip("svnadmin is not installed")
-	}
-	repository := filepath.Join(t.TempDir(), "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v:\n%s", err, output)
-	}
-	dump, err := os.Open(filepath.Join("..", "..", "testdata", "repos", "symlinks.dump"))
+	repository := createTestRepository(t, "symlinks.dump")
+	session, _, err := ra.Open(t.Context(), fileURL(repository), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command(svnadmin, "load", "--quiet", repository)
-	command.Stdin = dump
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin load: %v:\n%s", err, output)
-	}
-	if err := dump.Close(); err != nil {
-		t.Fatal(err)
-	}
-	session, _, err := ra.Open(context.Background(), fileURL(repository), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 
-	buildAtTwo := func() *delta.TreeBuilder {
+	buildAtTwo := func(t *testing.T) *delta.TreeBuilder {
+		t.Helper()
 		tree := delta.NewTreeBuilder()
-		reporter, err := session.DoUpdate(context.Background(), 2, "", svn.DepthInfinity, true, false, tree)
+		reporter, err := session.DoUpdate(t.Context(), 2, "", svn.DepthInfinity, true, false, tree)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := reporter.SetPath(context.Background(), "", 0, svn.DepthInfinity, true, ""); err != nil {
+		if err := reporter.SetPath(t.Context(), "", 0, svn.DepthInfinity, true, ""); err != nil {
 			t.Fatal(err)
 		}
-		if err := reporter.FinishReport(context.Background()); err != nil {
+		if err := reporter.FinishReport(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		return tree
@@ -524,17 +496,17 @@ func TestReporterHonorsIgnoreAncestry(t *testing.T) {
 		{name: "ignore ancestry", ignoreAncestry: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			tree := buildAtTwo()
+			tree := buildAtTwo(t)
 			oldNode := tree.Root().Children["trunk"].Children["link.txt"]
 			updated := delta.NewTreeBuilderFrom(tree.Root())
-			reporter, err := session.DoUpdate(context.Background(), 3, "", svn.DepthInfinity, true, test.ignoreAncestry, updated)
+			reporter, err := session.DoUpdate(t.Context(), 3, "", svn.DepthInfinity, true, test.ignoreAncestry, updated)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := reporter.SetPath(context.Background(), "", 2, svn.DepthInfinity, false, ""); err != nil {
+			if err := reporter.SetPath(t.Context(), "", 2, svn.DepthInfinity, false, ""); err != nil {
 				t.Fatal(err)
 			}
-			if err := reporter.FinishReport(context.Background()); err != nil {
+			if err := reporter.FinishReport(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			newNode := tree.Root().Children["trunk"].Children["link.txt"]
@@ -553,22 +525,22 @@ type fileRevisionTuple struct {
 
 func fileRevisionTuples(t *testing.T, rawURL, name string) []fileRevisionTuple {
 	t.Helper()
-	session, _, err := ra.Open(context.Background(), rawURL, nil)
+	session, _, err := ra.Open(t.Context(), rawURL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	var result []fileRevisionTuple
-	err = session.GetFileRevs(context.Background(), name, 0, svn.InvalidRevnum, true, func(_ context.Context, revision ra.FileRevision) error {
+	err = session.GetFileRevs(t.Context(), name, 0, svn.InvalidRevnum, true, func(_ context.Context, revision ra.FileRevision) error {
 		result = append(result, fileRevisionTuple{path: revision.Path, revision: revision.Revision, merged: revision.Merged})
 		if revision.Delta != nil {
 			for {
-				_, err := revision.Delta.NextWindow()
-				if errors.Is(err, io.EOF) {
+				_, windowErr := revision.Delta.NextWindow()
+				if errors.Is(windowErr, io.EOF) {
 					break
 				}
-				if err != nil {
-					return err
+				if windowErr != nil {
+					return windowErr
 				}
 			}
 		}
@@ -580,9 +552,18 @@ func fileRevisionTuples(t *testing.T, rawURL, name string) []fileRevisionTuple {
 	return result
 }
 
+func svnCommand(t *testing.T, tool string, args ...string) *exec.Cmd {
+	t.Helper()
+	cmd, err := testutil.SVNCommand(t.Context(), tool, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cmd
+}
+
 func runCommand(t *testing.T, directory, name string, arguments ...string) {
 	t.Helper()
-	command := exec.Command(name, arguments...)
+	command := svnCommand(t, name, arguments...)
 	command.Dir = directory
 	command.Env = append(os.Environ(), "LC_ALL=C")
 	if output, err := command.CombinedOutput(); err != nil {
@@ -620,48 +601,87 @@ func extractFixture(t *testing.T, number int) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer archive.Close()
+	defer testutil.Close(t, archive)
 	compressed, err := gzip.NewReader(archive)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer compressed.Close()
+	defer testutil.Close(t, compressed)
 	destination := t.TempDir()
-	reader := tar.NewReader(compressed)
+	root, err := os.OpenRoot(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, root)
+	if err := unpackFixture(root, tar.NewReader(compressed)); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(destination, "format"+strconv.Itoa(number))
+}
+
+func unpackFixture(root *os.Root, reader *tar.Reader) error {
+	remaining := int64(1 << 20) // Each checked-in fixture expands to less than 110 KiB.
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
-			break
+			return nil
 		}
 		if err != nil {
-			t.Fatal(err)
+			return fmt.Errorf("read fixture header: %w", err)
 		}
-		name := filepath.Clean(filepath.FromSlash(header.Name))
-		if filepath.IsAbs(name) || name == ".." || len(name) > 3 && name[:3] == ".."+string(filepath.Separator) {
-			t.Fatalf("unsafe archive path %q", header.Name)
+		name := filepath.FromSlash(header.Name)
+		if !filepath.IsLocal(name) {
+			return fmt.Errorf("unsafe archive path %q", header.Name)
 		}
-		filePath := filepath.Join(destination, name)
-		if header.FileInfo().IsDir() {
-			if err := os.MkdirAll(filePath, 0o755); err != nil {
-				t.Fatal(err)
+		if header.Typeflag == tar.TypeDir {
+			if err = root.MkdirAll(name, 0o755); err != nil {
+				return err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
-			t.Fatal(err)
+		if header.Typeflag != tar.TypeReg {
+			return fmt.Errorf("unexpected fixture entry %q (type %q)", name, header.Typeflag)
 		}
-		file, err := os.OpenFile(filePath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, header.FileInfo().Mode())
+		if header.Size > remaining {
+			return fmt.Errorf("fixture exceeds 1 MiB at %q", name)
+		}
+		remaining -= header.Size
+		if err = root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			return err
+		}
+		file, err := root.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, header.FileInfo().Mode())
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
-		_, copyErr := io.Copy(file, reader)
-		closeErr := file.Close()
-		if copyErr != nil {
-			t.Fatal(copyErr)
-		}
-		if closeErr != nil {
-			t.Fatal(closeErr)
+		_, copyErr := io.CopyN(file, reader, header.Size)
+		if err := errors.Join(copyErr, file.Close()); err != nil {
+			return fmt.Errorf("extract %q: %w", name, err)
 		}
 	}
-	return filepath.Join(destination, "format"+strconv.Itoa(number))
+}
+
+func TestUnpackFixtureLimitsTotalSize(t *testing.T) {
+	var archive bytes.Buffer
+	w := tar.NewWriter(&archive)
+	data := make([]byte, 600<<10)
+	for _, name := range []string{"first", "second"} {
+		if err := w.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(data))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testutil.Close(t, w)
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, root)
+	if err := unpackFixture(root, tar.NewReader(&archive)); err == nil || !strings.Contains(err.Error(), `exceeds 1 MiB at "second"`) {
+		t.Fatalf("expected rejection of second entry, got %v", err)
+	}
+	if _, err := root.Stat("second"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("oversized entry stat: %v", err)
+	}
 }
