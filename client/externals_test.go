@@ -3,6 +3,7 @@ package client_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -236,4 +237,19 @@ func TestCommitIncludesDirectoryExternal(t *testing.T) {
 	if err := instance.Cat(ctx, rootURL+"/library/file", &contents, client.CatOptions{IgnoreKeywords: true}); err != nil || contents.String() != "two\n" {
 		t.Fatalf("committed external = %q, error = %v", contents.String(), err)
 	}
+
+	t.Run("external database stat failure", func(t *testing.T) {
+		path := filepath.Join(working, "vendor", ".svn", "wc.db")
+		if removeErr := os.Remove(path); removeErr != nil {
+			t.Fatal(removeErr)
+		}
+		if linkErr := os.Symlink("wc.db", path); linkErr != nil {
+			t.Skipf("cannot create symlink loop: %v", linkErr)
+		}
+		_, commitErr := instance.Commit(ctx, working, wc.CommitOptions{Depth: svn.DepthInfinity, IncludeExternals: true})
+		var pathErr *os.PathError
+		if !errors.As(commitErr, &pathErr) || pathErr.Op != "stat" || pathErr.Path != path {
+			t.Fatalf("expected stat error for %s, got %v", path, commitErr)
+		}
+	})
 }

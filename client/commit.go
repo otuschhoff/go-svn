@@ -85,8 +85,8 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 				}
 				if _, statErr := os.Stat(filepath.Join(externalPath, ".svn", "wc.db")); errors.Is(statErr, os.ErrNotExist) {
 					continue
-				} else if err != nil {
-					return err
+				} else if statErr != nil {
+					return fmt.Errorf("check external working copy: %w", statErr)
 				}
 				info, err := client.WorkingInfo(ctx, externalPath)
 				if err != nil {
