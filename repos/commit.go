@@ -449,11 +449,11 @@ func (directory *commitDir) OpenFile(ctx context.Context, name string, revision 
 	if err != nil {
 		return nil, err
 	}
-	if err := directory.editor.options.checkAuthz(ctx, nodePath, false, false); err != nil {
-		return nil, err
+	if checkAuthzErr := directory.editor.options.checkAuthz(ctx, nodePath, false, false); checkAuthzErr != nil {
+		return nil, checkAuthzErr
 	}
-	if err := directory.editor.checkOutOfDate(ctx, nodePath, revision); err != nil {
-		return nil, err
+	if checkOutOfDateErr := directory.editor.checkOutOfDate(ctx, nodePath, revision); checkOutOfDateErr != nil {
+		return nil, checkOutOfDateErr
 	}
 	kind, err := directory.editor.root.CheckPath(ctx, nodePath)
 	if err != nil {

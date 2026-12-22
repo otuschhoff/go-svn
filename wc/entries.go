@@ -341,20 +341,20 @@ func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[
 			p := filepath.Join(dir, name)
 			st, err := os.Lstat(p)
 			if err == nil && st.IsDir() {
-				sub, err := readEntries(p)
-				if err == nil {
+				sub, readEntriesErr := readEntries(p)
+				if readEntriesErr == nil {
 					for _, k := range []string{"deleted", "schedule", "copyfrom-url", "copyfrom-rev", "url", "revision"} {
 						if sub[""][k] == "" {
 							sub[""][k] = e[k]
 						}
 					}
-					if err := u.directory(ctx, child, sub, loc); err != nil {
-						return err
+					if directoryErr := u.directory(ctx, child, sub, loc); directoryErr != nil {
+						return directoryErr
 					}
 					continue
 				}
-				if !errors.Is(err, os.ErrNotExist) {
-					return err
+				if !errors.Is(readEntriesErr, os.ErrNotExist) {
+					return readEntriesErr
 				}
 			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
@@ -362,8 +362,8 @@ func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[
 			missing = true
 			u.skipped = append(u.skipped, p)
 		}
-		if _, err := u.node(ctx, admin, child, e, loc, missing); err != nil {
-			return err
+		if _, nodeErr := u.node(ctx, admin, child, e, loc, missing); nodeErr != nil {
+			return nodeErr
 		}
 	}
 	if raw := self["tree-conflict-data"]; raw != "" {
@@ -556,9 +556,9 @@ func (u *entriesUpgrade) node(ctx context.Context, admin *os.Root, rel string, e
 		case missing:
 			state = "incomplete"
 		case revert == nil && e["copyfrom-url"] != "":
-			format, err := entriesFormat(filepath.Dir(admin.Name()))
-			if err != nil {
-				return loc, err
+			format, entriesFormatErr := entriesFormat(filepath.Dir(admin.Name()))
+			if entriesFormatErr != nil {
+				return loc, entriesFormatErr
 			}
 			if format > 4 {
 				return loc, svn.NewError(svn.ErrWCCorrupt, fmt.Sprintf("The properties of '%s' are in an indeterminate state and cannot be upgraded. See issue #2530.", filepath.Join(u.root, rel)))
@@ -569,8 +569,8 @@ func (u *entriesUpgrade) node(ctx context.Context, admin *os.Root, rel string, e
 			lower.origin = path
 			lower.revision = e["revision"]
 		}
-		if err := insert(lower, state, revert, "revert"); err != nil {
-			return loc, err
+		if insertErr := insert(lower, state, revert, "revert"); insertErr != nil {
+			return loc, insertErr
 		}
 	}
 	if loc.revision == "" {
@@ -578,12 +578,12 @@ func (u *entriesUpgrade) node(ctx context.Context, admin *os.Root, rel string, e
 		e["last-author"] = ""
 		changed = nil
 	}
-	if err := insert(loc, presence, props, "base"); err != nil {
-		return loc, err
+	if insertErr := insert(loc, presence, props, "base"); insertErr != nil {
+		return loc, insertErr
 	}
 	if loc.deleted != 0 && presence != "excluded" {
-		if err := insert(oldLocation{depth: loc.deleted}, "base-deleted", nil, ""); err != nil {
-			return loc, err
+		if insertErr := insert(oldLocation{depth: loc.deleted}, "base-deleted", nil, ""); insertErr != nil {
+			return loc, insertErr
 		}
 	}
 	var actual, conflict []byte

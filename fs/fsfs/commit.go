@@ -91,24 +91,24 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 			return err
 		}
 		if youngest != transaction.base {
-			if err := transaction.mergeYoungest(ctx, youngest); err != nil {
-				return err
+			if mergeYoungestErr := transaction.mergeYoungest(ctx, youngest); mergeYoungestErr != nil {
+				return mergeYoungestErr
 			}
 		}
 		locked := make(map[string]*svn.Lock)
 		for nodePath, change := range transaction.changes {
 			if change.Kind == fsapi.ChangeReplace || change.Kind == fsapi.ChangeDelete && change.NodeKind == svn.NodeDir {
 				// Removing a directory also touches locked descendants.
-				locks, err := transaction.filesystem.GetLocks(ctx, nodePath, svn.DepthInfinity)
-				if err != nil {
-					return err
+				locks, getLocksErr := transaction.filesystem.GetLocks(ctx, nodePath, svn.DepthInfinity)
+				if getLocksErr != nil {
+					return getLocksErr
 				}
 				maps.Copy(locked, locks)
 				continue
 			}
-			lock, err := transaction.filesystem.GetLock(ctx, nodePath)
-			if err != nil {
-				return err
+			lock, getLockErr := transaction.filesystem.GetLock(ctx, nodePath)
+			if getLockErr != nil {
+				return getLockErr
 			}
 			if lock != nil {
 				locked[nodePath] = lock
@@ -138,8 +138,8 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 		if transaction.filesystem.config.EnableRepSharing {
 			builder.props = make(map[string]repCandidate)
 		}
-		if err := builder.buildNode(ctx, transaction.root.node); err != nil {
-			return err
+		if buildNodeErr := builder.buildNode(ctx, transaction.root.node); buildNodeErr != nil {
+			return buildNodeErr
 		}
 		reps = builder.reps
 		changes, err := builder.buildChanges(ctx)
@@ -278,8 +278,8 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 	if node.kind == svn.NodeDir && node.childrenWritten {
 		for _, name := range sortedTxnChildren(node.children) {
 			if node.children[name].dirty {
-				if err := builder.buildNode(ctx, node.children[name]); err != nil {
-					return err
+				if buildNodeErr := builder.buildNode(ctx, node.children[name]); buildNodeErr != nil {
+					return buildNodeErr
 				}
 			}
 		}

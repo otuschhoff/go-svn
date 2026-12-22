@@ -105,8 +105,8 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 		return err
 	}
 	if targetRelpath != "" && !options.ShowUpdates {
-		if _, err := database.Info(ctx, filepath.Dir(filepath.Join(database.wcRoot, filepath.FromSlash(targetRelpath)))); err != nil {
-			return err
+		if _, infoErr := database.Info(ctx, filepath.Dir(filepath.Join(database.wcRoot, filepath.FromSlash(targetRelpath)))); infoErr != nil {
+			return infoErr
 		}
 	}
 	versionedInfos, err := database.readSubtreeInfos(ctx, targetRelpath, options.Depth, options.IncludeHiddenDeletes)
@@ -206,8 +206,8 @@ func (database *Database) remoteStatus(ctx context.Context, targetPath, targetRe
 	if err != nil {
 		return err
 	}
-	if err := database.Crawl(ctx, targetPath, options.Depth, reporter); err != nil {
-		return err
+	if crawlErr := database.Crawl(ctx, targetPath, options.Depth, reporter); crawlErr != nil {
+		return crawlErr
 	}
 	// A deleted file no longer has a lock URL (DAV would return 404).
 	if status := statuses[targetRelpath]; target != "" && status != nil && status.RepositoryStatus == StatusDeleted {

@@ -78,8 +78,8 @@ func (client *Client) automaticMerge(ctx context.Context, source, target string,
 		return err
 	}
 	defer db.Close()
-	if err := requireSingleRevision(ctx, db, target, svn.DepthInfinity); err != nil {
-		return err
+	if requireSingleRevisionErr := requireSingleRevision(ctx, db, target, svn.DepthInfinity); requireSingleRevisionErr != nil {
+		return requireSingleRevisionErr
 	}
 	var switched, modified bool
 	err = db.Status(ctx, target, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *wc.Status) error {
@@ -583,8 +583,8 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		if info.Kind != before.kind || info.Conflict != nil || info.Schedule == wc.ScheduleDelete {
 			return m.skip(name, 'C')
 		}
-		if _, err := m.filterIncoming(ctx, info, before.properties, after.properties); err != nil {
-			return err
+		if _, filterIncomingErr := m.filterIncoming(ctx, info, before.properties, after.properties); filterIncomingErr != nil {
+			return filterIncomingErr
 		}
 		if equalProps(before.properties, after.properties) {
 			return nil
@@ -729,8 +729,8 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 				return err
 			}
 			if !copyNode && len(after.properties) > 0 {
-				if _, err := m.applyMergedProperties(ctx, name, local, nil, after.properties); err != nil {
-					return err
+				if _, applyMergedPropertiesErr := m.applyMergedProperties(ctx, name, local, nil, after.properties); applyMergedPropertiesErr != nil {
+					return applyMergedPropertiesErr
 				}
 			}
 		}
@@ -825,16 +825,16 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			return mine, nil
 		}
 		var contracted bytes.Buffer
-		err := props.Translate(bytes.NewReader(mine), &contracted, "", props.ParseKeywords(string(spec), kw), false, true)
-		return contracted.Bytes(), err
+		translateErr := props.Translate(bytes.NewReader(mine), &contracted, "", props.ParseKeywords(string(spec), kw), false, true)
+		return contracted.Bytes(), translateErr
 	}
 	readMine := func() ([]byte, error) {
 		if contents, ok := m.dryContents[name]; ok {
 			return contents, nil
 		}
 		if special {
-			target, err := os.Readlink(local)
-			return props.EncodeSpecial(target), err
+			target, readlinkErr := os.Readlink(local)
+			return props.EncodeSpecial(target), readlinkErr
 		}
 		return os.ReadFile(local)
 	}
@@ -843,11 +843,11 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			return svn.ErrClientNotReadyToMerge
 		}
 		if !options.Force && before.kind == svn.NodeDir {
-			if err := m.checkDirDelete(ctx, name, info.Path); err != nil {
-				if errors.Is(err, svn.ErrClientModified) {
+			if checkDirDeleteErr := m.checkDirDelete(ctx, name, info.Path); checkDirDeleteErr != nil {
+				if errors.Is(checkDirDeleteErr, svn.ErrClientModified) {
 					return conflict("edited", "deleted", before.kind)
 				}
-				return err
+				return checkDirDeleteErr
 			}
 		}
 		if !options.Force && before.kind == svn.NodeFile {

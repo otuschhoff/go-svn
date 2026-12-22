@@ -68,12 +68,12 @@ func record(svnPath, svnservePath, repository, output, operation string) error {
 	)
 	server.Stdout = &serverLog
 	server.Stderr = &serverLog
-	if err := server.Start(); err != nil {
-		return fmt.Errorf("start svnserve: %w", err)
+	if startErr := server.Start(); startErr != nil {
+		return fmt.Errorf("start svnserve: %w", startErr)
 	}
 	defer stopProcess(server)
-	if err := waitForTCP(ctx, serverAddress); err != nil {
-		return fmt.Errorf("wait for svnserve: %w; output: %s", err, serverLog.String())
+	if waitForTCPErr := waitForTCP(ctx, serverAddress); waitForTCPErr != nil {
+		return fmt.Errorf("wait for svnserve: %w; output: %s", waitForTCPErr, serverLog.String())
 	}
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -103,8 +103,8 @@ func record(svnPath, svnservePath, repository, output, operation string) error {
 			return fmt.Errorf("svn info: %w: %s", clientErr, clientOutput)
 		}
 	case "read-matrix":
-		if err := runReadMatrix(ctx, repositoryURL); err != nil {
-			return err
+		if runReadMatrixErr := runReadMatrix(ctx, repositoryURL); runReadMatrixErr != nil {
+			return runReadMatrixErr
 		}
 	default:
 		return fmt.Errorf("unknown operation %q", operation)

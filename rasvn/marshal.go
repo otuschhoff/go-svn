@@ -217,8 +217,8 @@ func (decoder *Decoder) decodeList(depth int) (Item, error) {
 			return Item{}, malformedCause(err, "unterminated list")
 		}
 		if first == ')' {
-			if err := decoder.requireWhitespace(); err != nil {
-				return Item{}, err
+			if requireWhitespaceErr := decoder.requireWhitespace(); requireWhitespaceErr != nil {
+				return Item{}, requireWhitespaceErr
 			}
 			return List(values...), nil
 		}

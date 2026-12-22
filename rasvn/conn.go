@@ -113,11 +113,11 @@ func (conn *connection) handshake(ctx context.Context, rawURL string) (info *han
 		capabilities = append(capabilities, Word(capability))
 	}
 	response := List(Number(protocolVersion), List(capabilities...), String([]byte(rawURL)), String([]byte("go-svn/0")), List())
-	if err := conn.write(response); err != nil {
-		return nil, err
+	if writeErr := conn.write(response); writeErr != nil {
+		return nil, writeErr
 	}
-	if err := conn.authenticate(ctx); err != nil {
-		return nil, err
+	if authenticateErr := conn.authenticate(ctx); authenticateErr != nil {
+		return nil, authenticateErr
 	}
 	repository, err := conn.readResponse()
 	if err != nil {

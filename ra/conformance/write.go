@@ -41,8 +41,8 @@ func RunWrites(t *testing.T, fixture WriteFixture) {
 		if err := file.ChangeProp(ctx, "custom:file", []byte("set")); err != nil {
 			return err
 		}
-		if err := writeFulltext(ctx, file, nil, large); err != nil {
-			return err
+		if writeFulltextErr := writeFulltext(ctx, file, nil, large); writeFulltextErr != nil {
+			return writeFulltextErr
 		}
 		replace, err := directory.AddFile(ctx, "project/replace.txt", nil)
 		if err != nil {
@@ -91,8 +91,8 @@ func RunWrites(t *testing.T, fixture WriteFixture) {
 	}, nil)
 	assertFile(t, ctx, session, "project/moved.bin", 2, large)
 	assertFile(t, ctx, session, "project/replace.txt", 2, []byte("new"))
-	if kind, err := session.CheckPath(ctx, "project/data.bin", 2); err != nil || kind != svn.NodeNone {
-		t.Fatalf("deleted path kind=%v error=%v", kind, err)
+	if kind, checkPathErr := session.CheckPath(ctx, "project/data.bin", 2); checkPathErr != nil || kind != svn.NodeNone {
+		t.Fatalf("deleted path kind=%v error=%v", kind, checkPathErr)
 	}
 
 	editor, err := session.GetCommitEditor(ctx, svn.Props{"svn:log": []byte("abort")}, nil, false, nil)

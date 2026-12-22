@@ -69,7 +69,7 @@ func readHeader(reader io.ReaderAt, size int64, first svn.Revnum, count int64) (
 	r := bufio.NewReader(section)
 	const marker = "L2P-INDEX\n"
 	var prefix [len(marker)]byte
-	if _, err := io.ReadFull(r, prefix[:]); err != nil || string(prefix[:]) != marker {
+	if _, readFullErr := io.ReadFull(r, prefix[:]); readFullErr != nil || string(prefix[:]) != marker {
 		return nil, fmt.Errorf("%w: missing L2P index marker", svn.ErrFSCorrupt)
 	}
 	start, err := binary.ReadUvarint(r)

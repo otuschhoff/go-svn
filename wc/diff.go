@@ -44,8 +44,8 @@ func (database *Database) diff(ctx context.Context, targetPath string, depth svn
 			return err
 		}
 		if selectNode != nil {
-			if ok, err := selectNode(status, info); !ok || err != nil {
-				return err
+			if ok, selectNodeErr := selectNode(status, info); !ok || selectNodeErr != nil {
+				return selectNodeErr
 			}
 		}
 		difference := &Difference{

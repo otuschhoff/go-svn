@@ -83,9 +83,9 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 				}
 			}
 		}
-		existing, err := filesystem.GetLock(ctx, canonical)
-		if err != nil {
-			return err
+		existing, getLockErr := filesystem.GetLock(ctx, canonical)
+		if getLockErr != nil {
+			return getLockErr
 		}
 		if existing != nil && !steal {
 			return fmt.Errorf("%w: %s", svn.ErrFSPathAlreadyLocked, canonical)

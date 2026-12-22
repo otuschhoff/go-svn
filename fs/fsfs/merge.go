@@ -89,8 +89,8 @@ func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePat
 		}
 		return nil
 	}
-	if err := node.loadChildren(ctx); err != nil {
-		return err
+	if loadChildrenErr := node.loadChildren(ctx); loadChildrenErr != nil {
+		return loadChildrenErr
 	}
 	entries, err := latest.directoryEntries(ctx, latestNode)
 	if err != nil {

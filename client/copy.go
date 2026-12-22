@@ -96,9 +96,9 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 			rev = peg
 		}
 		if !remote && (rev.Kind == svn.RevisionUnspecified || rev.Kind == svn.RevisionWorking) {
-			changes, err := workingCopyActions(ctx, session, root, raw, dst)
-			if err != nil {
-				return nil, err
+			changes, workingCopyActionsErr := workingCopyActions(ctx, session, root, raw, dst)
+			if workingCopyActionsErr != nil {
+				return nil, workingCopyActionsErr
 			}
 			for _, change := range changes {
 				rel, _ := svnpath.RelpathSkipAncestor(dst, change.Path)

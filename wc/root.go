@@ -92,12 +92,12 @@ func (database *Database) loadRoot(ctx context.Context, discoveredRoot string) e
 		return err
 	}
 	var configured sql.NullString
-	if err := prepared.QueryRowContext(ctx).Scan(&database.wcID, &configured); err != nil {
-		return fmt.Errorf("%w: WCROOT: %w", svn.ErrWCCorrupt, err)
+	if scanErr := prepared.QueryRowContext(ctx).Scan(&database.wcID, &configured); scanErr != nil {
+		return fmt.Errorf("%w: WCROOT: %w", svn.ErrWCCorrupt, scanErr)
 	}
 	if database.format == MaxFormat {
-		if err := database.sql.QueryRowContext(ctx, "SELECT store_pristine=0 FROM SETTINGS WHERE wc_id=?", database.wcID).Scan(&database.optional); err != nil {
-			return fmt.Errorf("%w: settings: %w", svn.ErrWCCorrupt, err)
+		if scanErr := database.sql.QueryRowContext(ctx, "SELECT store_pristine=0 FROM SETTINGS WHERE wc_id=?", database.wcID).Scan(&database.optional); scanErr != nil {
+			return fmt.Errorf("%w: settings: %w", svn.ErrWCCorrupt, scanErr)
 		}
 	}
 	database.wcRoot = discoveredRoot

@@ -125,8 +125,8 @@ func Upgrade(ctx context.Context, target string, format int, cb *ra.Callbacks, n
 		} else if svnStatErr != nil {
 			return fmt.Errorf("stat external .svn %s: %w", dir, svnStatErr)
 		}
-		if err := Upgrade(ctx, dir, format, cb, notify); err != nil {
-			return err
+		if upgradeErr := Upgrade(ctx, dir, format, cb, notify); upgradeErr != nil {
+			return upgradeErr
 		}
 		if !errors.Is(statErr, os.ErrNotExist) || strings.Contains(ext.DefinitionReposPath, "://") {
 			continue

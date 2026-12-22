@@ -87,8 +87,8 @@ func (c *connection) cram() (user, failure string, err error) {
 	if err != nil {
 		return "", internal, nil
 	}
-	if err := c.reply("w(c)", "step", challenge); err != nil {
-		return "", "", err
+	if replyErr := c.reply("w(c)", "step", challenge); replyErr != nil {
+		return "", "", replyErr
 	}
 	item, err := c.reader.DecodeLimited(maxControlItems, maxControlBytes)
 	if err != nil || item.Kind != rasvn.StringKind {
@@ -122,8 +122,8 @@ func (c *connection) mustHaveAccess(ctx context.Context, path string, write, nee
 	if c.user != "" || c.cfg.AuthAccess < required || (c.tunnelUser == "" && c.cfg.Users == nil) {
 		return svn.ErrRANotAuthorized
 	}
-	if err := c.authRequest(required, true); err != nil {
-		return err
+	if authRequestErr := c.authRequest(required, true); authRequestErr != nil {
+		return authRequestErr
 	}
 	ok, err = c.allowed(ctx, path, write, false)
 	if err != nil {

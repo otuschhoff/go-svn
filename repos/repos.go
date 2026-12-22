@@ -181,8 +181,8 @@ func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision s
 	if access != fullAccess {
 		return svn.ErrAuthzUnreadable
 	}
-	if err := ValidateWriteProp(name, value); err != nil {
-		return err
+	if validateWritePropErr := ValidateWriteProp(name, value); validateWritePropErr != nil {
+		return validateWritePropErr
 	}
 	if dontCare {
 		properties, err := repository.fs.RevisionProps(ctx, revision)
@@ -199,8 +199,8 @@ func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision s
 	}
 	arguments := []string{repository.path, fmt.Sprint(revision), repository.Username(), name, action}
 	if !repository.skipPreRevprop {
-		if _, err := repository.RunHook(ctx, "pre-revprop-change", arguments, value); err != nil {
-			return err
+		if _, runHookErr := repository.RunHook(ctx, "pre-revprop-change", arguments, value); runHookErr != nil {
+			return runHookErr
 		}
 	}
 	if err := repository.fs.ChangeRevisionProp(ctx, revision, name, value, oldValue, false); err != nil {
@@ -592,8 +592,8 @@ func (repository *Repository) GetLocations(ctx context.Context, nodePath string,
 		return nil, err
 	}
 	name := "/" + clean(nodePath)
-	if err := repository.requireReadable(ctx, name); err != nil {
-		return nil, err
+	if requireReadableErr := repository.requireReadable(ctx, name); requireReadableErr != nil {
+		return nil, requireReadableErr
 	}
 	pending := slices.Clone(revisions)
 	slices.Sort(pending)
@@ -621,8 +621,8 @@ func (repository *Repository) GetLocations(ctx context.Context, nodePath string,
 		}
 		pending = pending[1:]
 	}
-	if err := repository.requireReadable(ctx, name); err != nil {
-		return nil, err
+	if requireReadableErr := repository.requireReadable(ctx, name); requireReadableErr != nil {
+		return nil, requireReadableErr
 	}
 	result := make(map[svn.Revnum]string)
 	for len(pending) > 0 {
@@ -723,11 +723,11 @@ func (repository *Repository) GetLocationSegments(ctx context.Context, nodePath 
 			}
 			return send(name, origin, root.Revision())
 		}
-		if err := send(name, appeared, root.Revision()); err != nil {
-			return err
+		if sendErr := send(name, appeared, root.Revision()); sendErr != nil {
+			return sendErr
 		}
-		if err := send("", prev.Revision+1, appeared-1); err != nil {
-			return err
+		if sendErr := send("", prev.Revision+1, appeared-1); sendErr != nil {
+			return sendErr
 		}
 		name = prev.Path
 		root, err = repository.fs.RevisionRoot(ctx, prev.Revision)

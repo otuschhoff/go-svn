@@ -69,9 +69,9 @@ func Create(ctx context.Context, rootPath string, options CreateOptions) (*Datab
 	if err != nil {
 		return nil, err
 	}
-	if _, err := handle.ExecContext(ctx, schema31); err != nil {
+	if _, execContextErr := handle.ExecContext(ctx, schema31); execContextErr != nil {
 		_ = handle.Close()
-		return nil, fmt.Errorf("create working copy schema: %w", err)
+		return nil, fmt.Errorf("create working copy schema: %w", execContextErr)
 	}
 	transaction, err := handle.BeginTx(ctx, nil)
 	if err != nil {

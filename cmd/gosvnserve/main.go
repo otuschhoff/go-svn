@@ -238,9 +238,9 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		}
 	}
 	open := func() (net.Listener, error) {
-		l, err := listen(ctx, *host, *port, ipv6)
-		if err != nil {
-			return nil, err
+		l, listenErr := listen(ctx, *host, *port, ipv6)
+		if listenErr != nil {
+			return nil, listenErr
 		}
 		if *pid != "" {
 			if err := writePID(*pid); err != nil {

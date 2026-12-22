@@ -55,7 +55,7 @@ func workingDiff(ctx context.Context, repo, work *resolvedTarget, display string
 	e.gitBase, _ = svnpath.URISkipAncestor(info.RepositoryRoot, anchor)
 	label := svnpath.URIJoin(anchor, e.target)
 	if !e.directory && !local {
-		if parent, err := w.db.Info(ctx, filepath.Dir(info.Path)); err == nil {
+		if parent, infoErr := w.db.Info(ctx, filepath.Dir(info.Path)); infoErr == nil {
 			label = svnpath.URIJoin(parent.URL, filepath.Base(info.Path))
 		}
 	}

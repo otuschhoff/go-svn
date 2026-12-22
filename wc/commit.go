@@ -90,9 +90,9 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 	for _, target := range targets {
 		group := primary
 		if len(targets) > 1 {
-			root, err := FindRoot(ctx, target)
-			if err != nil {
-				return nil, err
+			root, findRootErr := FindRoot(ctx, target)
+			if findRootErr != nil {
+				return nil, findRootErr
 			}
 			group = byRoot[root]
 			if group == nil {
@@ -147,17 +147,17 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 	for _, g := range groups {
 		g.nodes = make(map[string]*commitNode)
 		for _, target := range g.paths {
-			if _, err := g.db.InfoIncludingConflicts(ctx, target); errors.Is(err, svn.ErrWCPathNotFound) {
+			if _, infoIncludingConflictsErr := g.db.InfoIncludingConflicts(ctx, target); errors.Is(infoIncludingConflictsErr, svn.ErrWCPathNotFound) {
 				return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not under version control", target))
-			} else if err != nil {
-				return nil, err
+			} else if infoIncludingConflictsErr != nil {
+				return nil, infoIncludingConflictsErr
 			}
-			if err := g.db.harvestCommit(ctx, target, options, selected, g.nodes); err != nil {
-				return nil, err
+			if harvestCommitErr := g.db.harvestCommit(ctx, target, options, selected, g.nodes); harvestCommitErr != nil {
+				return nil, harvestCommitErr
 			}
 		}
-		if err := g.db.collectEdits(ctx, session, baseInfo, g.nodes, edits, directoryRevisions); err != nil {
-			return nil, err
+		if collectEditsErr := g.db.collectEdits(ctx, session, baseInfo, g.nodes, edits, directoryRevisions); collectEditsErr != nil {
+			return nil, collectEditsErr
 		}
 		g.locks, err = g.db.commitLocks(ctx, baseInfo.RepositoryPath, g.paths, g.nodes, options, selected)
 		if err != nil {
@@ -171,9 +171,9 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 		return nil, fmt.Errorf("%w: no changes to commit", svn.ErrClientNoVersionedParent)
 	}
 	if options.LogMessage != nil {
-		msg, err := options.LogMessage()
-		if err != nil {
-			return nil, err
+		msg, logMessageErr := options.LogMessage()
+		if logMessageErr != nil {
+			return nil, logMessageErr
 		}
 		options.RevisionProperties = options.RevisionProperties.Clone()
 		if options.RevisionProperties == nil {
@@ -205,8 +205,8 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 			}
 			return svn.InvalidRevnum
 		}, func(ctx context.Context, parent delta.DirEditor, name string) (delta.DirEditor, error) {
-			dir, err := database.driveCommitNode(ctx, parent, name, edits, options.Notify)
-			return dir, commitError(edits[name].info, err)
+			dir, driveCommitNodeErr := database.driveCommitNode(ctx, parent, name, edits, options.Notify)
+			return dir, commitError(edits[name].info, driveCommitNodeErr)
 		})
 	}
 	if err == nil {

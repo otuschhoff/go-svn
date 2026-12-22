@@ -480,8 +480,8 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(changes) > 0 {
-		ranges, err := parseChangeRanges(changes)
-		if err != nil {
+		ranges, parseChangeRangesErr := parseChangeRanges(changes)
+		if parseChangeRangesErr != nil {
 			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error in change argument '%s'", changes[0]))
 		}
 		if *revision != "" || len(ranges) != 1 || *old != "" {

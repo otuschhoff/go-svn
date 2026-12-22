@@ -218,9 +218,9 @@ func (c *connection) getLocationSegments(ctx context.Context, params []rasvn.Ite
 		return err
 	}
 	if !start.IsValid() || !peg.IsValid() {
-		head, err := c.session.LatestRevision(ctx)
-		if err != nil {
-			return c.done(err)
+		head, latestRevisionErr := c.session.LatestRevision(ctx)
+		if latestRevisionErr != nil {
+			return c.done(latestRevisionErr)
 		}
 		if !start.IsValid() {
 			start = head

@@ -420,11 +420,11 @@ func (r *patchRun) apply(ctx context.Context, p filePatch) error {
 		if dst == r.root {
 			return r.skip(dst, "")
 		}
-		if err := r.parents(ctx, dst); err != nil {
-			if errors.Is(err, svn.ErrWCPathNotFound) {
+		if parentsErr := r.parents(ctx, dst); parentsErr != nil {
+			if errors.Is(parentsErr, svn.ErrWCPathNotFound) {
 				return r.skip(dst, "missing")
 			}
-			return err
+			return parentsErr
 		}
 	}
 	if del {

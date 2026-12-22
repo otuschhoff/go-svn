@@ -115,8 +115,8 @@ func (database *Database) WalkInfo(ctx context.Context, target string, depth svn
 	if root.Kind == svn.NodeUnknown && root.Presence == PresenceIncomplete {
 		return svn.NewError(svn.ErrNodeUnknownKind, fmt.Sprintf("'%s' has unrecognized node kind", target))
 	}
-	if err := visit(root); err != nil {
-		return err
+	if visitErr := visit(root); visitErr != nil {
+		return visitErr
 	}
 	if root.Kind != svn.NodeDir || depth == svn.DepthEmpty {
 		return nil

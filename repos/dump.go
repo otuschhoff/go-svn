@@ -88,8 +88,8 @@ func (repository *Repository) Dump(ctx context.Context, writer io.Writer, option
 		var changes map[string]fs.PathChange
 		if revision == start && start > 0 && !options.Incremental {
 			changes = make(map[string]fs.PathChange)
-			if err := collectDumpSnapshot(ctx, rootValue, "/", changes); err != nil {
-				return err
+			if collectDumpSnapshotErr := collectDumpSnapshot(ctx, rootValue, "/", changes); collectDumpSnapshotErr != nil {
+				return collectDumpSnapshotErr
 			}
 		} else {
 			changes, err = rootValue.PathsChanged(ctx)

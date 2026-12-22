@@ -101,8 +101,8 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 			item = svn.Dirent{Kind: item.Kind, CreatedRev: svn.InvalidRevnum}
 			opDepth = relpathDepth(local)
 		}
-		if err := db.insertCopyNode(ctx, local, opDepth, reposID, reposPath, rev, item, properties, depth, checksum); err != nil {
-			return err
+		if insertCopyNodeErr := db.insertCopyNode(ctx, local, opDepth, reposID, reposPath, rev, item, properties, depth, checksum); insertCopyNodeErr != nil {
+			return insertCopyNodeErr
 		}
 		if _, err = db.Enqueue(ctx, work); err != nil {
 			return err
@@ -195,9 +195,9 @@ func (db *Database) AddMergeCopy(ctx context.Context, destination string, source
 	}
 	var checksum, depth any
 	if source.Kind == svn.NodeFile {
-		sum, err := db.installPristineBytes(ctx, contents)
-		if err != nil {
-			return err
+		sum, installPristineBytesErr := db.installPristineBytes(ctx, contents)
+		if installPristineBytesErr != nil {
+			return installPristineBytesErr
 		}
 		checksum = sum.Serialize()
 	} else {

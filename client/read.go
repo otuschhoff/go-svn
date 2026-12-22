@@ -52,8 +52,8 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 				}
 			}
 			if anchor.URL == "" && anchor.OperationDepth > 0 {
-				if _, err := workingInfo(ctx, db, anchor); err != nil {
-					return against, err
+				if _, workingInfoErr := workingInfo(ctx, db, anchor); workingInfoErr != nil {
+					return against, workingInfoErr
 				}
 			}
 			options.Session, _, err = ra.Open(ctx, anchor.URL, client.Callbacks)
@@ -100,8 +100,8 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 				if !dirs[parent] {
 					continue
 				}
-				external, err := wc.Open(ctx, filepath.Join(db.RootPath(), filepath.FromSlash(parent)), wc.Options{})
-				if err != nil {
+				external, openErr := wc.Open(ctx, filepath.Join(db.RootPath(), filepath.FromSlash(parent)), wc.Options{})
+				if openErr != nil {
 					break
 				}
 				defer external.Close()
@@ -226,12 +226,12 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 		rev = peg.Kind
 	}
 	if !svnpath.IsURL(name) && (peg.Kind == svn.RevisionUnspecified || peg.Kind == svn.RevisionBase || peg.Kind == svn.RevisionWorking) && (rev == svn.RevisionUnspecified || rev == svn.RevisionBase) {
-		err := client.catBase(ctx, name, destination, options)
-		if errors.Is(err, svn.ErrWCPathNotFound) || errors.Is(err, svn.ErrWCNotWorkingCopy) {
+		catBaseErr := client.catBase(ctx, name, destination, options)
+		if errors.Is(catBaseErr, svn.ErrWCPathNotFound) || errors.Is(catBaseErr, svn.ErrWCNotWorkingCopy) {
 			abs, _ := filepath.Abs(name)
 			return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", abs))
 		}
-		return err
+		return catBaseErr
 	}
 	target, err := client.resolveTarget(ctx, targetValue, options.InfoOptions)
 	if err != nil {
@@ -598,14 +598,14 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 			if !match {
 				return nil
 			}
-			if err := callback(entry); err != nil {
-				return err
+			if callbackErr := callback(entry); callbackErr != nil {
+				return callbackErr
 			}
 			if options.DiffOutput != nil && entry.Revision > 0 {
 				left := DiffTarget{Target: targetValue, Revision: numericRevision(entry.Revision - 1)}
 				right := DiffTarget{Target: targetValue, Revision: numericRevision(entry.Revision)}
-				if err := client.Diff(ctx, left, right, options.DiffOutput, options.DiffOptions); err != nil {
-					return err
+				if diffErr := client.Diff(ctx, left, right, options.DiffOutput, options.DiffOptions); diffErr != nil {
+					return diffErr
 				}
 			}
 			return nil
@@ -892,9 +892,9 @@ func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targe
 		start = 1
 	}
 	if !showMerged {
-		ancestor, err := youngestCommonLocation(ctx, source, target)
-		if err != nil {
-			return nil, err
+		ancestor, youngestCommonLocationErr := youngestCommonLocation(ctx, source, target)
+		if youngestCommonLocationErr != nil {
+			return nil, youngestCommonLocationErr
 		}
 		if ancestor >= start {
 			start = ancestor + 1

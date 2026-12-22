@@ -53,11 +53,11 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 			sourceView = sourceView[:window.SourceLength]
 		}
 		if window.SourceLength > 0 {
-			if _, err := source.Seek(window.SourceOffset, io.SeekStart); err != nil {
-				return svn.Checksum{}, fmt.Errorf("seek source view: %w", err)
+			if _, seekErr := source.Seek(window.SourceOffset, io.SeekStart); seekErr != nil {
+				return svn.Checksum{}, fmt.Errorf("seek source view: %w", seekErr)
 			}
-			if _, err := io.ReadFull(source, sourceView); err != nil {
-				return svn.Checksum{}, fmt.Errorf("read source view: %w", err)
+			if _, readFullErr := io.ReadFull(source, sourceView); readFullErr != nil {
+				return svn.Checksum{}, fmt.Errorf("read source view: %w", readFullErr)
 			}
 		}
 		contents, err := ApplyWindow(sourceView, *window)

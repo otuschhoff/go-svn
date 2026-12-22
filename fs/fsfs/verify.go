@@ -50,8 +50,8 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 		return err
 	}
 	f := h.footer
-	if err := checkMD5(io.NewSectionReader(reader, f.l2pOffset, f.p2lOffset-f.l2pOffset), f.l2pDigest, "L2P"); err != nil {
-		return err
+	if checkMD5Err := checkMD5(io.NewSectionReader(reader, f.l2pOffset, f.p2lOffset-f.l2pOffset), f.l2pDigest, "L2P"); checkMD5Err != nil {
+		return checkMD5Err
 	}
 	const maxVerifyP2LBytes = 256 << 20
 	p2lLen := f.endOffset - f.p2lOffset
@@ -62,8 +62,8 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 	if _, readErr := io.ReadFull(io.NewSectionReader(reader, f.p2lOffset, p2lLen), p2l); readErr != nil {
 		return fmt.Errorf("read P2L section: %w", readErr)
 	}
-	if err := checkMD5(bytes.NewReader(p2l), f.p2lDigest, "P2L"); err != nil {
-		return err
+	if checkMD5Err := checkMD5(bytes.NewReader(p2l), f.p2lDigest, "P2L"); checkMD5Err != nil {
+		return checkMD5Err
 	}
 	entries, err := parseP2L(p2l, f.l2pOffset, first)
 	if err != nil {

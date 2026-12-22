@@ -118,10 +118,10 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) (resultErr error) {
 		_ = editor.conn.closeStream()
 		return err
 	}
-	if err := editor.conn.authenticate(ctx); err != nil {
+	if authenticateErr := editor.conn.authenticate(ctx); authenticateErr != nil {
 		stop()
 		_ = editor.conn.closeStream()
-		return normalizeContextError(ctx, err)
+		return normalizeContextError(ctx, authenticateErr)
 	}
 	item, err := editor.conn.reader.Decode()
 	stop()

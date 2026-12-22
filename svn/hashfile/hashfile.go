@@ -113,8 +113,8 @@ func readRecord(reader *bufio.Reader) (byte, []byte, error) {
 		return 0, nil, malformed("invalid record length %q", lengthText)
 	}
 	payload := make([]byte, int(length))
-	if _, err := io.ReadFull(reader, payload); err != nil {
-		return 0, nil, svn.Wrap(svn.ErrIncompleteData, "hash record data is truncated", err)
+	if _, readFullErr := io.ReadFull(reader, payload); readFullErr != nil {
+		return 0, nil, svn.Wrap(svn.ErrIncompleteData, "hash record data is truncated", readFullErr)
 	}
 	terminator, err := reader.ReadByte()
 	if err != nil {

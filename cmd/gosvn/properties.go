@@ -225,8 +225,8 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		err = cmd.client.WalkTargets(ctx, target, operative, *depth, func(path string) error {
 			inheritHere := root && *inherit
 			root = false
-			if match, err := cmd.matchesChangelist(ctx, path, filters); !match {
-				return err
+			if match, matchesChangelistErr := cmd.matchesChangelist(ctx, path, filters); !match {
+				return matchesChangelistErr
 			}
 			label := path
 			if path == target {
@@ -376,7 +376,7 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 			}
 			err := cmd.client.SetProperty(ctx, p, name, value, *force)
 			if err == nil && name == props.MIMEType && props.IsBinaryMIMEType(string(value)) {
-				if stat, err := os.Lstat(p); err == nil && stat.Mode().IsRegular() {
+				if stat, lstatErr := os.Lstat(p); lstatErr == nil && stat.Mode().IsRegular() {
 					if file, err := os.Open(p); err == nil {
 						sample, err := io.ReadAll(io.LimitReader(file, 1024))
 						file.Close()

@@ -129,9 +129,9 @@ func (b *Report) updateEntry(ctx context.Context, dir delta.DirEditor, src fs.Ro
 			if token == "" {
 				return nil
 			}
-			lock, err := b.repo.GetLock(ctx, to)
-			if err != nil {
-				return err
+			lock, getLockErr := b.repo.GetLock(ctx, to)
+			if getLockErr != nil {
+				return getLockErr
 			}
 			if lock != nil && lock.Token == token {
 				return nil
@@ -152,8 +152,8 @@ func (b *Report) updateEntry(ctx context.Context, dir delta.DirEditor, src fs.Ro
 		return err
 	}
 	if !allowed {
-		if err := b.skipPathInfo(name); err != nil {
-			return err
+		if skipPathInfoErr := b.skipPathInfo(name); skipPathInfoErr != nil {
+			return skipPathInfoErr
 		}
 		if tk == svn.NodeDir {
 			return dir.AbsentDirectory(ctx, name)
@@ -250,9 +250,9 @@ func (b *Report) deltaDirs(ctx context.Context, dir delta.DirEditor, src fs.Root
 	// Consume explicit reports (and intermediate directories) before
 	// reconciling unreported children at their inherited revision.
 	for b.relevant(name) {
-		child, info, err := b.fetchPathInfo(name)
-		if err != nil {
-			return err
+		child, info, fetchPathInfoErr := b.fetchPathInfo(name)
+		if fetchPathInfoErr != nil {
+			return fetchPathInfoErr
 		}
 		if child == "" {
 			return svn.ErrReposBadRevisionReport
@@ -274,12 +274,12 @@ func (b *Report) deltaDirs(ctx context.Context, dir delta.DirEditor, src fs.Root
 			if info != nil {
 				depth = info.depth
 			}
-			if err = b.updateEntry(ctx, dir, src, source, sk, path.Join(to, child), tk, out, info, depth, below(requested)); err != nil {
-				return err
+			if fetchPathInfoErr = b.updateEntry(ctx, dir, src, source, sk, path.Join(to, child), tk, out, info, depth, below(requested)); fetchPathInfoErr != nil {
+				return fetchPathInfoErr
 			}
 		}
-		if err = b.skipPathInfo(out); err != nil {
-			return err
+		if fetchPathInfoErr = b.skipPathInfo(out); fetchPathInfoErr != nil {
+			return fetchPathInfoErr
 		}
 		delete(entries, child)
 		if !excluded || tk != svn.NodeNone {

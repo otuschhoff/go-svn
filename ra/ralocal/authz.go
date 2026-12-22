@@ -164,9 +164,9 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 	// Apache filters only requested targets, not returned sources or descendants.
 	readable := fullPaths[:0]
 	for _, target := range fullPaths {
-		allowed, err := session.canRead(ctx, "/"+target)
-		if err != nil {
-			return nil, err
+		allowed, canReadErr := session.canRead(ctx, "/"+target)
+		if canReadErr != nil {
+			return nil, canReadErr
 		}
 		if allowed {
 			readable = append(readable, target)

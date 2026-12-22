@@ -922,8 +922,8 @@ func (directory *updateDirectory) AddDirectory(ctx context.Context, name string,
 	if st, err := os.Lstat(directory.editor.localPath(name)); err == nil && !directory.editor.deleted[name] {
 		if st.IsDir() {
 			if _, err := os.Lstat(filepath.Join(directory.editor.localPath(name), ".svn", "wc.db")); err == nil {
-				if err := directory.editor.rememberSkippedAdd(ctx, name, svn.NodeDir); err != nil {
-					return nil, err
+				if rememberSkippedAddErr := directory.editor.rememberSkippedAdd(ctx, name, svn.NodeDir); rememberSkippedAddErr != nil {
+					return nil, rememberSkippedAddErr
 				}
 				if fn := directory.editor.options.Notify; fn != nil {
 					fn(notify.Notify{Action: notify.ActionSkip, ContentState: 'W', Path: directory.editor.localPath(name)})
@@ -1073,9 +1073,9 @@ func (directory *updateDirectory) AddFile(ctx context.Context, name string, sour
 		return &updateFile{editor: directory.editor, path: name, added: true, props: make(svn.Props), localModified: true, obstructed: !directory.editor.options.Force || !st.Mode().IsRegular()}, nil
 	}
 	if sourceNode, err := directory.editor.copySourceNode(ctx, source); err == nil && sourceNode != nil {
-		properties, err := parseProperties([]byte(sourceNode.properties))
-		if err != nil {
-			return nil, err
+		properties, parsePropertiesErr := parseProperties([]byte(sourceNode.properties))
+		if parsePropertiesErr != nil {
+			return nil, parsePropertiesErr
 		}
 		var checksum *svn.Checksum
 		if sourceNode.checksum != "" {
@@ -1280,12 +1280,12 @@ func (directory *updateDirectory) absentNode(ctx context.Context, name string, k
 			}
 			return nil
 		case info.Schedule == ScheduleNormal:
-			if err := directory.DeleteEntry(ctx, name, info.Revision); err != nil {
-				return err
+			if deleteEntryErr := directory.DeleteEntry(ctx, name, info.Revision); deleteEntryErr != nil {
+				return deleteEntryErr
 			}
 		case info.Schedule == ScheduleAdd && directory.deletedAncestor() == 0:
-			if err := db.recordTreeConflict(ctx, e, name, kind, "added", "added"); err != nil {
-				return err
+			if recordTreeConflictErr := db.recordTreeConflict(ctx, e, name, kind, "added", "added"); recordTreeConflictErr != nil {
+				return recordTreeConflictErr
 			}
 			e.notifyChange(name, kind, false, false, true, false, 0, 0)
 		}

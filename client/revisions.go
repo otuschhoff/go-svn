@@ -236,10 +236,10 @@ func (client *Client) resolveTarget(ctx context.Context, value string, options I
 	}
 	infoURL := info.URL
 	if infoURL == "" && info.OperationDepth > 0 {
-		working, err := workingInfo(ctx, database, info)
-		if err != nil {
+		working, workingInfoErr := workingInfo(ctx, database, info)
+		if workingInfoErr != nil {
 			_ = database.Close()
-			return nil, err
+			return nil, workingInfoErr
 		}
 		infoURL = working.URL
 	}
@@ -315,9 +315,9 @@ func (client *Client) WalkInfo(ctx context.Context, target string, revision svn.
 		}
 		defer db.Close()
 		err = db.WalkInfo(ctx, base, depth, func(w *wc.Info) error {
-			info, err := workingInfo(ctx, db, w)
-			if err != nil {
-				return err
+			info, workingInfoErr := workingInfo(ctx, db, w)
+			if workingInfoErr != nil {
+				return workingInfoErr
 			}
 			return visit(info)
 		})

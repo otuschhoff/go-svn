@@ -27,21 +27,21 @@ func (repository *Repository) Log(ctx context.Context, options ra.LogOptions, ha
 	}
 	rootLog := len(options.Paths) == 1 && clean(options.Paths[0]) == "" || len(options.Paths) == 0 && !options.IncludeMerged
 	if rootLog {
-		if err := repository.requireReadable(ctx, "/"); err != nil {
-			return err
+		if requireReadableErr := repository.requireReadable(ctx, "/"); requireReadableErr != nil {
+			return requireReadableErr
 		}
 	}
 	var natural []ra.LocationSegment
 	if options.IncludeMerged {
 		for _, name := range options.Paths {
-			err := repository.GetLocationSegments(ctx, name, high, high, low, func(segment ra.LocationSegment) error {
+			getLocationSegmentsErr := repository.GetLocationSegments(ctx, name, high, high, low, func(segment ra.LocationSegment) error {
 				if segment.Path != "" || clean(name) == "" {
 					natural = append(natural, segment)
 				}
 				return nil
 			})
-			if err != nil {
-				return err
+			if getLocationSegmentsErr != nil {
+				return getLocationSegmentsErr
 			}
 		}
 	}
@@ -61,8 +61,8 @@ func (repository *Repository) Log(ctx context.Context, options ra.LogOptions, ha
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := walk.sendLog(ctx, rev, []string{"/"}, false, false); err != nil {
-				return err
+			if sendLogErr := walk.sendLog(ctx, rev, []string{"/"}, false, false); sendLogErr != nil {
+				return sendLogErr
 			}
 			if rev == end || count == options.Limit {
 				return nil
@@ -269,9 +269,9 @@ func (walk *logWalk) sendLog(ctx context.Context, rev svn.Revnum, targets []stri
 		if nested {
 			walk.seen[rev] = true
 		}
-		props, err := walk.visibleProps(ctx, rev, access)
-		if err != nil {
-			return err
+		props, visiblePropsErr := walk.visibleProps(ctx, rev, access)
+		if visiblePropsErr != nil {
+			return visiblePropsErr
 		}
 		props = filterProps(props, options.RevProps)
 		entry := &svn.LogEntry{

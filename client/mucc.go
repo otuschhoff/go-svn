@@ -83,9 +83,9 @@ func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []
 	}
 	grouped := make(map[string]*muccNode)
 	for _, action := range actions {
-		name, err := repositoryActionPath(root, action.Path)
-		if err != nil {
-			return nil, err
+		name, repositoryActionPathErr := repositoryActionPath(root, action.Path)
+		if repositoryActionPathErr != nil {
+			return nil, repositoryActionPathErr
 		}
 		action.Path = name
 		if action.Kind == ActionCopy {
@@ -493,9 +493,9 @@ func (client *Client) pinnedExternalActions(ctx context.Context, source, destina
 		if name != "." {
 			definingURL = joinRepositoryURL(definingURL, name)
 		}
-		pinned, err := client.pinDefinitions(ctx, value, target.repositoryRoot, definingURL)
-		if err != nil || pinned == nil {
-			return err
+		pinned, pinDefinitionsErr := client.pinDefinitions(ctx, value, target.repositoryRoot, definingURL)
+		if pinDefinitionsErr != nil || pinned == nil {
+			return pinDefinitionsErr
 		}
 		propertyPath := destination
 		if name != "." {

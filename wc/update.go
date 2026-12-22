@@ -67,10 +67,10 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 		if !stat.IsDir() {
 			return nil, svn.NewError(svn.ErrWCNodeKindChange, fmt.Sprintf("'%s' already exists and is not a directory", destination))
 		}
-		db, err := Open(ctx, destination, Options{Writable: true, Callbacks: options.Callbacks})
-		if err == nil {
-			info, err := db.Info(ctx, destination)
-			if err == nil {
+		db, openErr := Open(ctx, destination, Options{Writable: true, Callbacks: options.Callbacks})
+		if openErr == nil {
+			info, infoErr := db.Info(ctx, destination)
+			if infoErr == nil {
 				if info.URL != strings.TrimSuffix(session.URL(), "/") || info.RepositoryUUID != uuid {
 					db.Close()
 					return nil, svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("'%s' is already a working copy for a different URL", destination))
@@ -82,23 +82,23 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 				if options.Depth != svn.DepthUnknown {
 					depth := options.Depth
 					options.SetDepth = &depth
-					if err := db.checkDepthPrune(ctx, info.RelativePath, depth, nil); err != nil {
+					if checkDepthPruneErr := db.checkDepthPrune(ctx, info.RelativePath, depth, nil); checkDepthPruneErr != nil {
 						db.Close()
-						return nil, err
+						return nil, checkDepthPruneErr
 					}
 				}
-				if _, err = db.Update(ctx, session, destination, revision, options); err != nil {
+				if _, infoErr = db.Update(ctx, session, destination, revision, options); infoErr != nil {
 					db.Close()
-					return nil, err
+					return nil, infoErr
 				}
 				return db, nil
 			}
 			db.Close()
-			if !errors.Is(err, svn.ErrWCPathNotFound) {
-				return nil, err
+			if !errors.Is(infoErr, svn.ErrWCPathNotFound) {
+				return nil, infoErr
 			}
-		} else if !errors.Is(err, svn.ErrWCNotWorkingCopy) {
-			return nil, err
+		} else if !errors.Is(openErr, svn.ErrWCNotWorkingCopy) {
+			return nil, openErr
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -253,8 +253,8 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	if options.SetDepth != nil {
 		options.Depth = *options.SetDepth
 		preserve = make(map[string]bool)
-		if err := database.checkDepthPrune(ctx, target, options.Depth, preserve); err != nil {
-			return svn.InvalidRevnum, err
+		if checkDepthPruneErr := database.checkDepthPrune(ctx, target, options.Depth, preserve); checkDepthPruneErr != nil {
+			return svn.InvalidRevnum, checkDepthPruneErr
 		}
 	}
 	// update_editor.c:5239. A shallow drive omits additions that a later

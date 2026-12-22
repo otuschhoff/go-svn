@@ -246,9 +246,9 @@ func (c *connection) get(ctx context.Context, params []rasvn.Item, kind svn.Node
 	}
 	if !r.rev.IsValid() || (kind == svn.NodeDir && !r.props && !r.contents && !r.iprops) {
 		// Even when no node data is requested, the revision must exist.
-		youngest, err := c.session.LatestRevision(ctx)
-		if err != nil {
-			return c.failure(err)
+		youngest, latestRevisionErr := c.session.LatestRevision(ctx)
+		if latestRevisionErr != nil {
+			return c.failure(latestRevisionErr)
 		}
 		if !r.rev.IsValid() {
 			r.rev = youngest
@@ -262,9 +262,9 @@ func (c *connection) get(ctx context.Context, params []rasvn.Item, kind svn.Node
 	var props svn.Props
 	var entries []svn.Dirent
 	if file {
-		sum, err := c.session.FileChecksum(ctx, r.name, rev, svn.ChecksumMD5)
-		if err != nil {
-			return c.readFailure(err, rev, r.full)
+		sum, fileChecksumErr := c.session.FileChecksum(ctx, r.name, rev, svn.ChecksumMD5)
+		if fileChecksumErr != nil {
+			return c.readFailure(fileChecksumErr, rev, r.full)
 		}
 		reply = append(reply, rasvn.List(str(sum.Hex())))
 	}

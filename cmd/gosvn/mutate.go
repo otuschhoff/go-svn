@@ -324,7 +324,7 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 	targets := defaultTargets(flags.Args())
 	cmd.shallowCopyDepth = depth
 	if len(targets) == 1 {
-		if cwd, err := os.Getwd(); err == nil {
+		if cwd, getwdErr := os.Getwd(); getwdErr == nil {
 			if base, err := filepath.Abs(targets[0]); err == nil {
 				if rel, err := filepath.Rel(base, cwd); err == nil && filepath.IsLocal(rel) {
 					cmd.commitBase = base

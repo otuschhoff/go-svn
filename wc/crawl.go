@@ -66,8 +66,8 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 	}
 	for index := range nodes {
 		if update != nil {
-			if err := database.restoreMissing(ctx, nodes[index].row, update); err != nil {
-				return err
+			if restoreMissingErr := database.restoreMissing(ctx, nodes[index].row, update); restoreMissingErr != nil {
+				return restoreMissingErr
 			}
 		}
 		err := database.sql.QueryRowContext(ctx, `SELECT lock_token FROM LOCK WHERE repos_id = ? AND repos_relpath = ?`, nodes[index].row.reposID, nodes[index].row.reposPath).Scan(&nodes[index].lock)
@@ -180,12 +180,12 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 		return nil
 	}
 	for p := filepath.Dir(name); p != db.wcRoot; p = filepath.Dir(p) {
-		stat, err := os.Lstat(p)
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		stat, lstatErr := os.Lstat(p)
+		if errors.Is(lstatErr, os.ErrNotExist) || errors.Is(lstatErr, syscall.ENOTDIR) {
 			return nil
 		}
-		if err != nil {
-			return fmt.Errorf("check parent before restore: %w", err)
+		if lstatErr != nil {
+			return fmt.Errorf("check parent before restore: %w", lstatErr)
 		}
 		if !stat.IsDir() {
 			return nil

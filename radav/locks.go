@@ -71,8 +71,8 @@ func (session *Session) lockPath(ctx context.Context, name string, revision svn.
 		return nil, lockStatusError(response, name)
 	}
 	var parsed lockResponse
-	if err := xml.NewDecoder(response.Body).Decode(&parsed); err != nil {
-		return nil, malformed("invalid LOCK response: %v", err)
+	if decodeErr := xml.NewDecoder(response.Body).Decode(&parsed); decodeErr != nil {
+		return nil, malformed("invalid LOCK response: %v", decodeErr)
 	}
 	if len(parsed.Discovery.Locks) != 1 || strings.TrimSpace(parsed.Discovery.Locks[0].Token) == "" {
 		return nil, malformed("LOCK response contains no lock token")

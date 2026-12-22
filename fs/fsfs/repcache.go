@@ -126,8 +126,8 @@ func (t *Transaction) cacheReps(ctx context.Context, reps []*Representation) (er
 	fs := t.filesystem
 	fs.cacheMu.Lock()
 	defer fs.cacheMu.Unlock()
-	if err := fs.openRepCache(ctx); err != nil {
-		return err
+	if openRepCacheErr := fs.openRepCache(ctx); openRepCacheErr != nil {
+		return openRepCacheErr
 	}
 	if len(reps) == 0 {
 		return nil

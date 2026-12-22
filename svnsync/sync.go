@@ -149,8 +149,8 @@ func (m Mirror) run(ctx context.Context, fn func(*operation) error) (err error) 
 		return svn.NewError(svn.ErrCLArgParsingError, "--disable-locking and --steal-lock are mutually exclusive")
 	}
 	op := &operation{Mirror: m, ctx: ctx}
-	if _, err := op.normalize([]byte{}, &op.normalizedRev); err != nil {
-		return err
+	if _, normalizeErr := op.normalize([]byte{}, &op.normalizedRev); normalizeErr != nil {
+		return normalizeErr
 	}
 	dst := m.Destination
 	root, err := dst.RepositoryRoot(ctx)
@@ -343,22 +343,22 @@ func (o *operation) sync() error {
 		return err
 	}
 	if found {
-		r, err := revision(v)
-		if err != nil {
-			return err
+		r, revisionErr := revision(v)
+		if revisionErr != nil {
+			return revisionErr
 		}
 		if r < merged || r-merged > 1 || head != merged && head != r {
 			return svn.NewError(aprEINVAL, fmt.Sprintf("Revision being currently copied (%d), last merged revision (%d), and destination HEAD (%d) are inconsistent; have you committed to the destination without using svnsync?", r, merged, head))
 		}
 		if r == head {
 			if r > merged {
-				if err = o.copyProps(r, true); err != nil {
-					return err
+				if revisionErr = o.copyProps(r, true); revisionErr != nil {
+					return revisionErr
 				}
 				merged = r
 			}
-			if err = o.complete(r); err != nil {
-				return err
+			if revisionErr = o.complete(r); revisionErr != nil {
+				return revisionErr
 			}
 		}
 	} else if head != merged {

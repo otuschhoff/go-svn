@@ -80,12 +80,12 @@ func reportCommand(command string) func(*connection, context.Context, []rasvn.It
 			return err
 		}
 		if command == "update" {
-			full, err := c.fullPath(r.target)
-			if err != nil {
-				return err
+			full, fullPathErr := c.fullPath(r.target)
+			if fullPathErr != nil {
+				return fullPathErr
 			}
-			if err = c.mustHaveAccess(ctx, full, false, false); err != nil {
-				return err
+			if fullPathErr = c.mustHaveAccess(ctx, full, false, false); fullPathErr != nil {
+				return fullPathErr
 			}
 		} else if err = c.trivialAuthRequest(); err != nil {
 			return err
@@ -143,8 +143,8 @@ func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, pee
 		default:
 			entry, err := parseReportEntry(name, params)
 			if errors.Is(err, svn.ErrRASvnUnknownCmd) {
-				if err := c.failure(svn.NewError(svn.ErrRASvnUnknownCmd, fmt.Sprintf("Unknown editor command '%s'", name))); err != nil {
-					return err
+				if failureErr := c.failure(svn.NewError(svn.ErrRASvnUnknownCmd, fmt.Sprintf("Unknown editor command '%s'", name))); failureErr != nil {
+					return failureErr
 				}
 				continue
 			}

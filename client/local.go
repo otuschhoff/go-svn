@@ -79,8 +79,8 @@ func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string,
 			if move {
 				return svn.ErrUnsupportedFeature
 			}
-			if err := client.copyURLToWC(ctx, source, destination, revision, parents, opts); err != nil {
-				return err
+			if copyURLToWCErr := client.copyURLToWC(ctx, source, destination, revision, parents, opts); copyURLToWCErr != nil {
+				return copyURLToWCErr
 			}
 			continue
 		}
@@ -113,8 +113,8 @@ func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string,
 				return nil
 			}
 			return client.withDatabase(ctx, dst, func(dest *wc.Database) error {
-				if err := applyPins(ctx, dest, dst, pins); err != nil || opts.IgnoreExternals {
-					return err
+				if applyPinsErr := applyPins(ctx, dest, dst, pins); applyPinsErr != nil || opts.IgnoreExternals {
+					return applyPinsErr
 				}
 				if err := dest.RefreshExternals(ctx, dst); err != nil {
 					return err
@@ -164,7 +164,7 @@ func (client *Client) copyURLToWC(ctx context.Context, source, destination strin
 		return err
 	}
 	defer target.close()
-	if stat, err := os.Lstat(destination); err == nil && stat.IsDir() {
+	if stat, lstatErr := os.Lstat(destination); lstatErr == nil && stat.IsDir() {
 		name := svnpath.URIBasename(raw)
 		if !filepath.IsLocal(name) || name == "." || filepath.Base(name) != name {
 			return svn.ErrBadFilename

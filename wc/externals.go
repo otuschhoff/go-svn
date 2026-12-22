@@ -32,9 +32,9 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 		if !info.FileExternal {
 			return fmt.Errorf("%w: The file external '%s' cannot overwrite a versioned node", svn.ErrWCObstructedUpdate, targetPath)
 		}
-		st, err := database.statusForInfo(ctx, info)
-		if err != nil {
-			return err
+		st, statusForInfoErr := database.statusForInfo(ctx, info)
+		if statusForInfoErr != nil {
+			return statusForInfoErr
 		}
 		if st.PropertyStatus == StatusModified || st.Conflicted {
 			return svn.ErrWCLeftLocalMod
@@ -430,12 +430,12 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 		return statErr
 	}
 	if external.Kind == svn.NodeFile {
-		info, err := database.Info(ctx, targetPath)
-		if errors.Is(err, svn.ErrWCPathNotFound) && errors.Is(statErr, os.ErrNotExist) {
+		info, infoErr := database.Info(ctx, targetPath)
+		if errors.Is(infoErr, svn.ErrWCPathNotFound) && errors.Is(statErr, os.ErrNotExist) {
 			return nil
 		}
-		if err != nil {
-			return err
+		if infoErr != nil {
+			return infoErr
 		}
 		if !info.FileExternal {
 			if info.Presence == PresenceNotPresent {
@@ -459,8 +459,8 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 			return err
 		}
 	} else if statErr == nil {
-		if err := RemoveDirectoryExternal(ctx, targetPath); err != nil {
-			return err
+		if removeDirectoryExternalErr := RemoveDirectoryExternal(ctx, targetPath); removeDirectoryExternalErr != nil {
+			return removeDirectoryExternalErr
 		}
 	}
 	_, err = database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath)

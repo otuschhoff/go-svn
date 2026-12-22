@@ -154,18 +154,18 @@ func (client *Client) Switch(ctx context.Context, targetPath, switchURL string, 
 	}
 	if !options.IgnoreAncestry || strings.Contains(switchURL, "@") || !strings.HasPrefix(switchURL, database.RepositoryRoot()+"/") {
 
-		from, err := client.resolveTarget(ctx, targetPath, InfoOptions{})
-		if err != nil {
-			return svn.InvalidRevnum, err
+		from, resolveTargetErr := client.resolveTarget(ctx, targetPath, InfoOptions{})
+		if resolveTargetErr != nil {
+			return svn.InvalidRevnum, resolveTargetErr
 		}
 		defer from.close()
 		var opts InfoOptions
 		if revision.IsValid() {
 			opts.Revision = numericRevision(revision)
 		}
-		to, err := client.resolveTarget(ctx, switchURL, opts)
-		if err != nil {
-			return svn.InvalidRevnum, err
+		to, resolveTargetErr := client.resolveTarget(ctx, switchURL, opts)
+		if resolveTargetErr != nil {
+			return svn.InvalidRevnum, resolveTargetErr
 		}
 		defer to.close()
 		if from.repositoryRoot != to.repositoryRoot {

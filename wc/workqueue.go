@@ -493,8 +493,8 @@ func (database *Database) repairTimestamps(ctx context.Context, target string) e
 		if !st.Mode().IsRegular() || st.Size() == info.TranslatedSize && st.ModTime().UnixMicro() == info.LastModified.UnixMicro() {
 			return nil
 		}
-		if _, err := database.resolveWorkPath(info.RelativePath); err != nil {
-			return err
+		if _, resolveWorkPathErr := database.resolveWorkPath(info.RelativePath); resolveWorkPathErr != nil {
+			return resolveWorkPathErr
 		}
 		clean, err := database.matchesPristine(ctx, info, false)
 		if err != nil || !clean {
@@ -556,9 +556,9 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 		return err
 	}
 	if options.RemoveUnversioned || options.RemoveIgnored {
-		lock, err := database.AcquireLock(ctx, target, -1)
-		if err != nil {
-			return err
+		lock, acquireLockErr := database.AcquireLock(ctx, target, -1)
+		if acquireLockErr != nil {
+			return acquireLockErr
 		}
 		defer func() {
 			if err := lock.Release(context.WithoutCancel(ctx)); err != nil {
@@ -569,14 +569,14 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 		if mkdirErr := os.MkdirAll(filepath.Join(database.wcRoot, ".svn", "tmp"), 0o755); mkdirErr != nil { //nolint:gosec // working-copy admin temp dir respects user umask
 			return fmt.Errorf("create admin tmp dir: %w", mkdirErr)
 		}
-		if err := database.RunWorkQueue(ctx); err != nil {
-			return err
+		if runWorkQueueErr := database.RunWorkQueue(ctx); runWorkQueueErr != nil {
+			return runWorkQueueErr
 		}
-		if err := database.repairTimestamps(ctx, target); err != nil {
-			return err
+		if repairTimestampsErr := database.repairTimestamps(ctx, target); repairTimestampsErr != nil {
+			return repairTimestampsErr
 		}
-		if _, err := database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ?`, database.wcID); err != nil {
-			return fmt.Errorf("clear working copy locks: %w", err)
+		if _, execContextErr := database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ?`, database.wcID); execContextErr != nil {
+			return fmt.Errorf("clear working copy locks: %w", execContextErr)
 		}
 	}
 	if options.RemoveUnversioned || options.RemoveIgnored || options.IncludeExternals {
@@ -586,7 +586,7 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 		if database.callbacks != nil {
 			statusOptions.Config = database.callbacks.Config
 		}
-		err := database.Status(ctx, target, statusOptions, func(status *Status) error {
+		statusErr := database.Status(ctx, target, statusOptions, func(status *Status) error {
 			switch status.NodeStatus {
 			case StatusUnversioned:
 				if options.RemoveUnversioned {
@@ -603,8 +603,8 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 			}
 			return nil
 		})
-		if err != nil {
-			return err
+		if statusErr != nil {
+			return statusErr
 		}
 		sort.Slice(removals, func(left, right int) bool { return len(removals[left]) > len(removals[right]) })
 		for _, name := range removals {

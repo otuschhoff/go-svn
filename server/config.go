@@ -225,42 +225,42 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 	c := &RepoConfig{}
 	if name, ok := doc.Lookup("general", "password-db"); ok {
 		path := configPath(base, name)
-		file, err := diskConfig(path)
-		if err == nil {
-			c.Users, err = passwords.get(file, configData{}, func() (*userdb.DB, error) { return userdb.Parse(bytes.NewReader(file.data)) })
-			file.release()
+		file, diskConfigErr := diskConfig(path)
+		if diskConfigErr == nil {
+			c.Users, diskConfigErr = passwords.get(file, configData{}, func() (*userdb.DB, error) { return userdb.Parse(bytes.NewReader(file.data)) })
 		}
+		file.release()
 		// Like load_pwdb_config, omit password authentication in these two cases.
-		if err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, svn.ErrBadFilename) {
-			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthnFailed, path, err)
+		if diskConfigErr != nil && !errors.Is(diskConfigErr, os.ErrPermission) && !errors.Is(diskConfigErr, svn.ErrBadFilename) {
+			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthnFailed, path, diskConfigErr)
 		}
 	}
 	if name, ok := doc.Lookup("general", "authz-db"); ok {
 		path := accessPath(base, name)
-		rules, err := readAccessFile(ctx, loc, path)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, err)
+		rules, readAccessFileErr := readAccessFile(ctx, loc, path)
+		if readAccessFileErr != nil {
+			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, readAccessFileErr)
 		}
 		defer rules.release()
 		var groups configData
 		if name, ok := doc.Lookup("general", "groups-db"); ok {
 			groupPath := accessPath(base, name)
-			groups, err = readAccessFile(ctx, loc, groupPath)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, groupPath, err)
+			groups, readAccessFileErr = readAccessFile(ctx, loc, groupPath)
+			if readAccessFileErr != nil {
+				return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, groupPath, readAccessFileErr)
 			}
 			defer groups.release()
 			path += " (groups: " + groupPath + ")"
 		}
-		c.Authz, err = rulesets.get(rules, groups, func() (*authz.Authz, error) {
+		c.Authz, readAccessFileErr = rulesets.get(rules, groups, func() (*authz.Authz, error) {
 			var g io.Reader
 			if groups.stamp != (configStamp{}) {
 				g = bytes.NewReader(groups.data)
 			}
 			return authz.Parse(bytes.NewReader(rules.data), g)
 		})
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, err)
+		if readAccessFileErr != nil {
+			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, readAccessFileErr)
 		}
 		force := doc.Get("general", "force-username-case", "")
 		if force == "upper" || force == "lower" {

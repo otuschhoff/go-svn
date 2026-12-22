@@ -142,8 +142,8 @@ func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
 			// close-edit. The sender still acknowledges it with abort-edit.
 			var cmd string
 			var args []rasvn.Item
-			if err := c.read("wl", &cmd, &args); err != nil {
-				return err
+			if readErr := c.read("wl", &cmd, &args); readErr != nil {
+				return readErr
 			}
 			if cmd != "abort-edit" {
 				return svn.ErrRASvnMalformedData

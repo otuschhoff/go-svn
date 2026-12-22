@@ -289,9 +289,9 @@ func (b *replay) addSubdir(ctx context.Context, parent delta.DirEditor, name str
 			continue
 		}
 		if b.authz != nil {
-			ok, err := b.authz(ctx, to)
-			if err != nil {
-				return nil, err
+			ok, authzErr := b.authz(ctx, to)
+			if authzErr != nil {
+				return nil, authzErr
 			}
 			if !ok {
 				continue

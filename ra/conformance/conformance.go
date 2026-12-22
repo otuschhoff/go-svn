@@ -302,11 +302,11 @@ func Run(t *testing.T, fixture Fixture) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := reporter.SetPath(ctx, "", 0, svn.DepthInfinity, true, ""); err != nil {
-			t.Fatal(err)
+		if setPathErr := reporter.SetPath(ctx, "", 0, svn.DepthInfinity, true, ""); setPathErr != nil {
+			t.Fatal(setPathErr)
 		}
-		if err := reporter.FinishReport(ctx); err != nil {
-			t.Fatal(err)
+		if finishReportErr := reporter.FinishReport(ctx); finishReportErr != nil {
+			t.Fatal(finishReportErr)
 		}
 		if got := treeFile(updated.Root(), fixture.FilePath); got != fixture.Content {
 			t.Fatalf("updated content=%q", got)
@@ -316,8 +316,8 @@ func Run(t *testing.T, fixture Fixture) {
 		if replayRevision > 1 {
 			replayRevision = 1
 		}
-		if err := session.Replay(ctx, replayRevision, 0, true, replayed); err != nil {
-			t.Fatal(err)
+		if replayErr := session.Replay(ctx, replayRevision, 0, true, replayed); replayErr != nil {
+			t.Fatal(replayErr)
 		}
 
 		operations := []struct {
@@ -335,9 +335,9 @@ func Run(t *testing.T, fixture Fixture) {
 			}},
 		}
 		for _, operation := range operations {
-			reporter, err := operation.start(discardEditor{})
-			if err != nil {
-				t.Fatalf("%s start: %v", operation.name, err)
+			reporter, startErr := operation.start(discardEditor{})
+			if startErr != nil {
+				t.Fatalf("%s start: %v", operation.name, startErr)
 			}
 			if err := reporter.SetPath(ctx, "", 0, svn.DepthInfinity, true, ""); err != nil {
 				t.Fatalf("%s set path: %v", operation.name, err)
@@ -347,14 +347,14 @@ func Run(t *testing.T, fixture Fixture) {
 			}
 		}
 		begun, finished := 0, 0
-		if err := session.ReplayRange(ctx, 1, fixture.Latest, 0, true, func(svn.Revnum, svn.Props) (delta.Editor, error) {
+		if replayRangeErr := session.ReplayRange(ctx, 1, fixture.Latest, 0, true, func(svn.Revnum, svn.Props) (delta.Editor, error) {
 			begun++
 			return discardEditor{}, nil
 		}, func(svn.Revnum, svn.Props, delta.Editor) error {
 			finished++
 			return nil
-		}); err != nil || begun != int(fixture.Latest) || finished != begun {
-			t.Fatalf("replay range begun=%d finished=%d error=%v", begun, finished, err)
+		}); replayRangeErr != nil || begun != int(fixture.Latest) || finished != begun {
+			t.Fatalf("replay range begun=%d finished=%d error=%v", begun, finished, replayRangeErr)
 		}
 
 		cancelled, cancel := context.WithCancel(ctx)

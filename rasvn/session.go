@@ -273,9 +273,9 @@ func (session *Session) GetDir(ctx context.Context, path string, revision svn.Re
 		if item.Kind != ListKind || len(item.List) == 0 || item.List[0].Kind != StringKind {
 			return nil, svn.InvalidRevnum, nil, malformed("invalid get-dir entry")
 		}
-		entry, err := parseDirent(item.List[1:], string(item.List[0].String))
-		if err != nil {
-			return nil, svn.InvalidRevnum, nil, err
+		entry, parseDirentErr := parseDirent(item.List[1:], string(item.List[0].String))
+		if parseDirentErr != nil {
+			return nil, svn.InvalidRevnum, nil, parseDirentErr
 		}
 		if fields&svn.DirentKind == 0 {
 			entry.Kind = svn.NodeUnknown

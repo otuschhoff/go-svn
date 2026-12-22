@@ -182,17 +182,17 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 		old, err := db.Info(ctx, local)
 		if err == nil && t != dst && old.Schedule == ScheduleDelete && old.MovedTo != "" && base.Kind == svn.NodeFile && old.Conflict == nil {
 			// Preserve the hidden copy layer beneath a second file move.
-			next, err := db.localRelpath(old.MovedTo)
-			if err != nil {
-				return err
+			next, localRelpathErr := db.localRelpath(old.MovedTo)
+			if localRelpathErr != nil {
+				return localRelpathErr
 			}
-			nextPath, err := db.resolveWorkPath(next)
-			if err != nil {
-				return err
+			nextPath, localRelpathErr := db.resolveWorkPath(next)
+			if localRelpathErr != nil {
+				return localRelpathErr
 			}
-			moved, err := db.Info(ctx, nextPath)
-			if err != nil {
-				return err
+			moved, localRelpathErr := db.Info(ctx, nextPath)
+			if localRelpathErr != nil {
+				return localRelpathErr
 			}
 			if moved.MovedFrom != local || old.OperationDepth <= depth || old.CopyFromPath != base.RepositoryPath {
 				return svn.ErrClientConflictOptionNotApplicable
@@ -208,11 +208,11 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 				return svn.ErrClientConflictOptionNotApplicable
 			}
 			if _, err := os.Lstat(local); err == nil {
-				if err := db.copyMovedBase(ctx, s, t, depth, true); err != nil {
-					return err
+				if copyMovedBaseErr := db.copyMovedBase(ctx, s, t, depth, true); copyMovedBaseErr != nil {
+					return copyMovedBaseErr
 				}
-				if err := treeConflict(t, "unversioned", "added", svn.NodeNone, base.Kind); err != nil {
-					return err
+				if treeConflictErr := treeConflict(t, "unversioned", "added", svn.NodeNone, base.Kind); treeConflictErr != nil {
+					return treeConflictErr
 				}
 				continue
 			} else if !errors.Is(err, os.ErrNotExist) {
@@ -312,8 +312,8 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 			return err
 		}
 		if old.Conflict == nil && old.Schedule == ScheduleDelete && old.MovedTo != "" {
-			if err := treeConflict(t, "moved-away", "deleted", old.Kind, svn.NodeNone); err != nil {
-				return err
+			if treeConflictErr := treeConflict(t, "moved-away", "deleted", old.Kind, svn.NodeNone); treeConflictErr != nil {
+				return treeConflictErr
 			}
 			continue
 		}

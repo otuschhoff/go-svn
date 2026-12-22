@@ -97,7 +97,7 @@ func (db *Database) optionalBase(ctx context.Context, sum svn.Checksum) (pristin
 	}
 	info, err := db.Info(ctx, local)
 	if err == nil {
-		if stat, err := os.Lstat(info.Path); err == nil && (stat.Mode().IsRegular() || stat.Mode()&os.ModeSymlink != 0 && len(info.WorkingProperties[props.Special]) != 0) {
+		if stat, lstatErr := os.Lstat(info.Path); lstatErr == nil && (stat.Mode().IsRegular() || stat.Mode()&os.ModeSymlink != 0 && len(info.WorkingProperties[props.Special]) != 0) {
 			if f, err := openWorkingContents(info); err == nil {
 				data, err := canonicalWorking(info, f)
 				f.Close()
@@ -172,17 +172,17 @@ func (db *Database) syncPristines(ctx context.Context) error {
 		}
 		keep := r.depth < r.top
 		if !keep {
-			name, err := db.resolveWorkPath(r.rel)
-			if err != nil {
-				return err
+			name, resolveWorkPathErr := db.resolveWorkPath(r.rel)
+			if resolveWorkPathErr != nil {
+				return resolveWorkPathErr
 			}
-			info, err := db.Info(ctx, name)
-			if err != nil {
-				return err
+			info, resolveWorkPathErr := db.Info(ctx, name)
+			if resolveWorkPathErr != nil {
+				return resolveWorkPathErr
 			}
-			status, err := db.filesystemStatus(ctx, info)
-			if err != nil {
-				return err
+			status, resolveWorkPathErr := db.filesystemStatus(ctx, info)
+			if resolveWorkPathErr != nil {
+				return resolveWorkPathErr
 			}
 			keep = status != StatusNormal
 		}
