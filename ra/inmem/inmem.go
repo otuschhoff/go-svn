@@ -17,6 +17,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/svnutf"
 	"github.com/otuschhoff/go-svn/mergeinfo"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -87,7 +88,7 @@ func (repository *Repository) AddRevision(revision Revision) svn.Revnum {
 func (repository *Repository) Open(rawURL string) (ra.Session, error) {
 	base, ok := relativeURL(repository.rootURL, rawURL)
 	if !ok {
-		return nil, fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
+		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
 	}
 	return &Session{repository: repository, url: strings.TrimSuffix(rawURL, "/"), base: base}, nil
 }
@@ -106,7 +107,7 @@ func (session *Session) URL() string { return session.url }
 func (session *Session) Reparent(_ context.Context, rawURL string) error {
 	base, ok := relativeURL(session.repository.rootURL, rawURL)
 	if !ok {
-		return fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
 	}
 	session.url, session.base = strings.TrimSuffix(rawURL, "/"), base
 	return nil
@@ -168,17 +169,21 @@ func (session *Session) ChangeRevProp(_ context.Context, revision svn.Revnum, na
 	session.repository.mu.Lock()
 	defer session.repository.mu.Unlock()
 	if !revision.IsValid() || int64(revision) >= int64(len(session.repository.revisions)) || name == "" {
-		return fmt.Errorf("%w: revision property", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "revision property")
 	}
-	props := session.repository.revisions[revision].Props
-	current, exists := props[name]
+	revProps := session.repository.revisions[revision].Props
+	if revProps == nil {
+		revProps = make(svn.Props)
+		session.repository.revisions[revision].Props = revProps
+	}
+	current, exists := revProps[name]
 	if !dontCare && (exists != (oldValue != nil) || !bytes.Equal(current, oldValue)) {
-		return fmt.Errorf("%w: revision property %s changed", svn.ErrFSPropBasevalueMismatch, name)
+		return svn.NewError(svn.ErrFSPropBasevalueMismatch, fmt.Sprintf("revision property %s changed", name))
 	}
 	if value == nil {
-		delete(props, name)
+		delete(revProps, name)
 	} else {
-		props[name] = append([]byte(nil), value...)
+		revProps[name] = append([]byte(nil), value...)
 	}
 	return nil
 }
@@ -201,7 +206,7 @@ func (session *Session) Stat(_ context.Context, name string, revision svn.Revnum
 	if err != nil || node == nil {
 		return nil, err
 	}
-	return (&[]svn.Dirent{nodeDirent(path.Base(name), node)}[0]), nil
+	return new(nodeDirent(path.Base(name), node)), nil
 }
 
 // GetFile writes file contents to a non-nil destination and optionally returns properties.
@@ -211,18 +216,18 @@ func (session *Session) GetFile(_ context.Context, name string, revision svn.Rev
 		return svn.InvalidRevnum, nil, err
 	}
 	if node == nil || node.Kind != svn.NodeFile {
-		return svn.InvalidRevnum, nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, name)
+		return svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFound, name)
 	}
 	if destination != nil {
 		if _, err := destination.Write(node.Content); err != nil {
 			return svn.InvalidRevnum, nil, err
 		}
 	}
-	var props svn.Props
+	var nodeProps svn.Props
 	if wantProps {
-		props = node.Props.Clone()
+		nodeProps = node.Props.Clone()
 	}
-	return resolved, props, nil
+	return resolved, nodeProps, nil
 }
 
 // GetDir returns sorted child entries with the requested fields and the directory properties.
@@ -232,7 +237,7 @@ func (session *Session) GetDir(_ context.Context, name string, revision svn.Revn
 		return nil, svn.InvalidRevnum, nil, err
 	}
 	if node == nil || node.Kind != svn.NodeDir {
-		return nil, svn.InvalidRevnum, nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, name)
+		return nil, svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFound, name)
 	}
 	names := sortedChildren(node)
 	entries := make([]svn.Dirent, 0, len(names))
@@ -244,6 +249,9 @@ func (session *Session) GetDir(_ context.Context, name string, revision svn.Revn
 
 // List visits matching descendants in depth-first order up to the requested depth.
 func (session *Session) List(ctx context.Context, name string, revision svn.Revnum, patterns []string, depth svn.Depth, fields svn.DirentFields, handler func(string, *svn.Dirent) error) error {
+	if handler == nil {
+		return svn.ErrIncorrectParams
+	}
 	node, _, err := session.node(name, revision)
 	if err != nil {
 		return err
@@ -289,6 +297,9 @@ func walkList(ctx context.Context, node *Node, relative string, depth svn.Depth,
 
 // Log visits matching revisions from Start through End in either direction.
 func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler func(*svn.LogEntry) error) error {
+	if handler == nil {
+		return svn.ErrIncorrectParams
+	}
 	latest, _ := session.LatestRevision(ctx)
 	start, end := resolveRevision(options.Start, latest), resolveRevision(options.End, latest)
 	step := svn.Revnum(1)
@@ -322,7 +333,7 @@ func (value *Revision) logEntry(revision svn.Revnum, options ra.LogOptions) *svn
 		Revision: revision,
 		RevProps: filterProps(value.Props, options.RevProps),
 		Author:   string(value.Props["svn:author"]),
-		Message:  string(value.Props["svn:log"]),
+		Message:  string(value.Props[props.Log]),
 		Date:     value.Time,
 	}
 	if options.DiscoverChangedPaths {
@@ -351,6 +362,9 @@ func (session *Session) GetLocations(ctx context.Context, name string, _ svn.Rev
 
 // GetLocationSegments reports contiguous ranges where name exists, newest first.
 func (session *Session) GetLocationSegments(ctx context.Context, name string, peg, start, end svn.Revnum, handler func(ra.LocationSegment) error) error {
+	if handler == nil {
+		return svn.ErrIncorrectParams
+	}
 	latest, _ := session.LatestRevision(ctx)
 	start = resolveRevision(start, resolveRevision(peg, latest))
 	end = resolveRevision(end, 0)
@@ -386,6 +400,9 @@ func (session *Session) GetLocationSegments(ctx context.Context, name string, pe
 
 // GetFileRevs streams full-text deltas when file contents change in the requested range.
 func (session *Session) GetFileRevs(ctx context.Context, name string, start, end svn.Revnum, _ bool, handler ra.FileRevHandler) error {
+	if handler == nil {
+		return svn.ErrIncorrectParams
+	}
 	latest, _ := session.LatestRevision(ctx)
 	start, end = resolveRevision(start, 0), resolveRevision(end, latest)
 	step := svn.Revnum(1)
@@ -440,7 +457,7 @@ func (session *Session) pathMergeinfo(name string, revision svn.Revnum, inherita
 	rootNode, _, err := session.node(name, revision)
 	node := rootNode
 	for current := clean(name); err == nil && node != nil; current = path.Dir(current) {
-		if raw, ok := node.Props["svn:mergeinfo"]; ok {
+		if raw, ok := node.Props[props.Mergeinfo]; ok {
 			parsed, parseErr := mergeinfo.Parse(string(raw))
 			return rootNode, parsed, parseErr == nil, parseErr
 		}
@@ -470,8 +487,11 @@ func (session *Session) GetInheritedProps(_ context.Context, name string, revisi
 }
 
 // GetDeletedRev finds the first revision after peg through end where name is absent.
-func (session *Session) GetDeletedRev(_ context.Context, name string, peg, end svn.Revnum) (svn.Revnum, error) {
+func (session *Session) GetDeletedRev(ctx context.Context, name string, peg, end svn.Revnum) (svn.Revnum, error) {
 	for revision := peg + 1; revision <= end; revision++ {
+		if err := ctx.Err(); err != nil {
+			return svn.InvalidRevnum, err
+		}
 		node, _, err := session.node(name, revision)
 		if err != nil {
 			return svn.InvalidRevnum, err
@@ -492,7 +512,7 @@ func (session *Session) DoUpdate(_ context.Context, revision svn.Revnum, target 
 func (session *Session) DoSwitch(_ context.Context, revision svn.Revnum, target string, depth svn.Depth, switchURL string, _ bool, _ bool, editor delta.Editor) (ra.Reporter, error) {
 	source, ok := relativeURL(session.repository.rootURL, switchURL)
 	if !ok {
-		return nil, fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, switchURL)
+		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", switchURL))
 	}
 	return session.newReporter(revision, target, source, depth, editor, true)
 }
@@ -506,7 +526,7 @@ func (session *Session) DoStatus(_ context.Context, target string, revision svn.
 func (session *Session) DoDiff(_ context.Context, revision svn.Revnum, target string, depth svn.Depth, _ bool, textDeltas bool, versusURL string, editor delta.Editor) (ra.Reporter, error) {
 	source, ok := relativeURL(session.repository.rootURL, versusURL)
 	if !ok {
-		return nil, fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, versusURL)
+		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", versusURL))
 	}
 	r, err := session.newReporter(revision, target, source, depth, editor, true)
 	if err != nil {
@@ -611,6 +631,9 @@ func (session *Session) GetLocks(_ context.Context, name string, depth svn.Depth
 
 // Replay drives editor with the changes from the preceding revision.
 func (session *Session) Replay(ctx context.Context, revision, _ svn.Revnum, _ bool, editor delta.Editor) error {
+	if editor == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "nil editor")
+	}
 	current, err := session.revision(revision)
 	if err != nil {
 		return err
@@ -627,7 +650,13 @@ func (session *Session) Replay(ctx context.Context, revision, _ svn.Revnum, _ bo
 
 // ReplayRange replays each revision from start through end with its own editor.
 func (session *Session) ReplayRange(ctx context.Context, start, end, low svn.Revnum, send bool, begin func(svn.Revnum, svn.Props) (delta.Editor, error), finish func(svn.Revnum, svn.Props, delta.Editor) error) error {
+	if begin == nil || finish == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "invalid replay range arguments")
+	}
 	for revision := start; revision <= end; revision++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		value, err := session.revision(revision)
 		if err != nil {
 			return err
@@ -636,12 +665,17 @@ func (session *Session) ReplayRange(ctx context.Context, start, end, low svn.Rev
 		if err != nil {
 			return err
 		}
-		if err := session.Replay(ctx, revision, low, send, editor); err != nil {
-			return err
+		err = session.Replay(ctx, revision, low, send, editor)
+		if err == nil {
+			err = finish(revision, value.Props.Clone(), editor)
 		}
-		if err := finish(revision, value.Props.Clone(), editor); err != nil {
-			return err
+		if err == nil {
+			continue
 		}
+		if editor != nil {
+			_ = editor.AbortEdit(context.WithoutCancel(ctx))
+		}
+		return err
 	}
 	return nil
 }
@@ -656,7 +690,7 @@ func (session *Session) revision(number svn.Revnum) (Revision, error) {
 		number = svn.Revnum(len(session.repository.revisions) - 1)
 	}
 	if number < 0 || int64(number) >= int64(len(session.repository.revisions)) {
-		return Revision{}, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, number)
+		return Revision{}, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", number))
 	}
 	return session.repository.revisions[number], nil
 }
@@ -695,7 +729,7 @@ type reportEntry struct {
 
 func (session *Session) newReporter(revision svn.Revnum, target, source string, depth svn.Depth, editor delta.Editor, explicitSource bool) (*report, error) {
 	if editor == nil {
-		return nil, fmt.Errorf("%w: nil editor", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil editor")
 	}
 	return &report{session: session, revision: revision, target: target, source: source, editor: editor, depth: depth, explicitSource: explicitSource, entries: make(map[string]reportEntry)}, nil
 }
@@ -708,7 +742,7 @@ func (report *report) SetPath(_ context.Context, name string, revision svn.Revnu
 func (report *report) LinkPath(_ context.Context, name, rawURL string, revision svn.Revnum, depth svn.Depth, startEmpty bool, _ string) error {
 	source, ok := relativeURL(report.session.repository.rootURL, rawURL)
 	if !ok {
-		return fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
 	}
 	report.entries[clean(name)] = reportEntry{revision: revision, source: source, depth: depth, empty: startEmpty}
 	return nil
@@ -721,7 +755,7 @@ func (report *report) DeletePath(_ context.Context, name string) error {
 
 func (report *report) FinishReport(ctx context.Context) error {
 	if report.done {
-		return fmt.Errorf("%w: report complete", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "report complete")
 	}
 	report.done = true
 	value, err := report.session.revision(report.revision)

@@ -135,6 +135,9 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 	}
 	result := make([]ra.InheritedProps, 0)
 	for parent := "/" + fullPath; parent != "/"; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		parent = path.Dir(parent)
 		allowed, err := session.canRead(ctx, parent)
 		if err != nil {
@@ -169,6 +172,9 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 	// Apache filters only requested targets, not returned sources or descendants.
 	readable := fullPaths[:0]
 	for _, target := range fullPaths {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		allowed, authzErr := session.canRead(ctx, "/"+target)
 		if authzErr != nil {
 			return nil, authzErr
@@ -210,6 +216,9 @@ func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Dep
 		return locks, err
 	}
 	for target := range locks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		allowed, err := session.authz(ctx, target, false, false)
 		if err != nil {
 			return nil, err

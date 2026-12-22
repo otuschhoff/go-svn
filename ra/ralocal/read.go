@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -81,7 +82,7 @@ func (session *Session) notDirectory(ctx context.Context, root fs.Root, full str
 // serve.c: get_props. Committed info belongs to the authorized node, not
 // the history-filtered revision property list.
 func (session *Session) entryProps(ctx context.Context, root fs.Root, full string) (svn.Props, error) {
-	props, err := root.NodeProps(ctx, full)
+	entryProps, err := root.NodeProps(ctx, full)
 	if err != nil {
 		return nil, err
 	}
@@ -97,13 +98,16 @@ func (session *Session) entryProps(ctx context.Context, root fs.Root, full strin
 	if err != nil {
 		return nil, err
 	}
-	props[svn.EntryUUID] = []byte(uuid)
-	props[svn.EntryCommittedRev] = []byte(strconv.FormatInt(int64(created), 10))
-	if date, ok := info["svn:date"]; ok {
-		props[svn.EntryCommittedDate] = date
+	if entryProps == nil {
+		entryProps = make(svn.Props, 4)
+	}
+	entryProps[svn.EntryUUID] = []byte(uuid)
+	entryProps[svn.EntryCommittedRev] = []byte(strconv.FormatInt(int64(created), 10))
+	if date, ok := info[props.Date]; ok {
+		entryProps[svn.EntryCommittedDate] = date
 	}
 	if author, ok := info["svn:author"]; ok {
-		props[svn.EntryLastAuthor] = author
+		entryProps[svn.EntryLastAuthor] = author
 	}
-	return props, nil
+	return entryProps, nil
 }

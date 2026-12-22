@@ -2,6 +2,7 @@ package ralocal
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,7 +14,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -61,11 +61,11 @@ func newSessionWithContext(ctx context.Context, repository *repos.Repository, ro
 
 func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Session, string, error) {
 	if parsed.Host != "" && (!strings.EqualFold(parsed.Hostname(), "localhost") || parsed.Port() != "") {
-		return nil, "", fmt.Errorf("%w: file URL host %q", svn.ErrRAIllegalURL, parsed.Host)
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("file URL host %q", parsed.Host))
 	}
 	decodedPath, err := url.PathUnescape(parsed.EscapedPath())
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: invalid escaped file URL path", svn.ErrRAIllegalURL)
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, "invalid escaped file URL path")
 	}
 	localPath := localFilePath(decodedPath, runtime.GOOS)
 	repositoryPath, base, err := findRepository(localPath)
@@ -151,7 +151,7 @@ func findRepository(start string) (string, string, error) {
 		}
 		parent := filepath.Dir(candidate)
 		if parent == candidate {
-			return "", "", fmt.Errorf("%w: %s is not inside a repository", svn.ErrRALocalReposNotFound, start)
+			return "", "", svn.NewError(svn.ErrRALocalReposNotFound, fmt.Sprintf("%s is not inside a repository", start))
 		}
 	}
 }
@@ -174,7 +174,7 @@ func (session *Session) Reparent(ctx context.Context, rawURL string) error {
 	}
 	base, ok := relativeURL(session.rootURL, rawURL)
 	if !ok {
-		return fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
 	}
 	session.url = strings.TrimSuffix(rawURL, "/")
 	session.base = base
@@ -423,6 +423,9 @@ func (w *listWalker) walk(ctx context.Context, fullPath string, kind svn.NodeKin
 
 // Ported from subversion/libsvn_repos/list.c (1.15.0): report_dirent, fill_dirent.
 func (w *listWalker) report(ctx context.Context, fullPath, name string, kind svn.NodeKind) error {
+	if w.handler == nil {
+		return nil
+	}
 	if w.fields&^svn.DirentKind == 0 {
 		return w.handler(name, &svn.Dirent{Path: name, Kind: kind})
 	}
@@ -489,7 +492,7 @@ func (session *Session) GetFileRevs(ctx context.Context, name string, start, end
 	}
 	start, end = resolve(start, latest), resolve(end, latest)
 	if includeMerged && start > end {
-		return fmt.Errorf("%w: reverse merged file revisions", svn.ErrUnsupportedFeature)
+		return svn.NewError(svn.ErrUnsupportedFeature, "reverse merged file revisions")
 	}
 	points, err := session.interestingFileRevisions(ctx, session.join(name), start, end, false)
 	if err != nil {
@@ -560,11 +563,14 @@ func (session *Session) addMergedFileRevisions(ctx context.Context, mainline []f
 	// Walk newest first: encountering a known path-revision ends that history.
 	result := mainline
 	slices.Reverse(result)
-	seen := make(map[fs.HistoryEntry]bool)
+	seen := make(map[fs.HistoryEntry]struct{}, len(result))
 	for _, point := range result {
-		seen[fs.HistoryEntry{Path: point.path, Revision: point.revision}] = true
+		seen[fs.HistoryEntry{Path: point.path, Revision: point.revision}] = struct{}{}
 	}
 	for offset := 0; offset < len(result); offset++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		point := result[offset]
 		changes, err := session.repository.MergeinfoChanges(ctx, point.revision, []string{point.path})
 		if err != nil {
@@ -577,17 +583,26 @@ func (session *Session) addMergedFileRevisions(ctx context.Context, mainline []f
 			}
 		}
 	}
-	sort.SliceStable(result, func(first, second int) bool {
-		if result[first].revision == result[second].revision {
-			return !result[first].merged && result[second].merged
+	slices.SortStableFunc(result, func(first, second fileRevisionPoint) int {
+		if c := cmp.Compare(first.revision, second.revision); c != 0 {
+			return c
 		}
-		return result[first].revision < result[second].revision
+		if first.merged == second.merged {
+			return 0
+		}
+		if !first.merged {
+			return -1
+		}
+		return 1
 	})
 	return result, nil
 }
 
-func (session *Session) appendMergedRanges(ctx context.Context, result []fileRevisionPoint, seen map[fs.HistoryEntry]bool, source string, ranges mergeinfo.Rangelist, start svn.Revnum) ([]fileRevisionPoint, error) {
+func (session *Session) appendMergedRanges(ctx context.Context, result []fileRevisionPoint, seen map[fs.HistoryEntry]struct{}, source string, ranges mergeinfo.Rangelist, start svn.Revnum) ([]fileRevisionPoint, error) {
 	for _, item := range ranges {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if item.End < start {
 			continue
 		}
@@ -597,10 +612,10 @@ func (session *Session) appendMergedRanges(ctx context.Context, result []fileRev
 		}
 		for _, candidate := range merged {
 			key := fs.HistoryEntry{Path: candidate.path, Revision: candidate.revision}
-			if seen[key] {
+			if _, ok := seen[key]; ok {
 				break
 			}
-			seen[key] = true
+			seen[key] = struct{}{}
 			result = append(result, candidate)
 		}
 	}
@@ -642,7 +657,7 @@ func (session *Session) sendFileRevision(ctx context.Context, point fileRevision
 	if err != nil {
 		return err
 	}
-	textChanged := base.checksum == nil || !base.checksum.Equal(*checksum) || includeMerged && base.path != point.path
+	textChanged := base.checksum == nil || checksum == nil || !base.checksum.Equal(*checksum) || includeMerged && base.path != point.path
 	var currentFile *os.File
 	var deltaReader delta.WindowReader
 	if textChanged {
@@ -657,17 +672,23 @@ func (session *Session) sendFileRevision(ctx context.Context, point fileRevision
 		return err
 	}
 	fileRevision := ra.FileRevision{Path: point.path, Revision: point.revision, RevProps: revprops, PropDiffs: propertyDiff(base.props, props), Merged: point.merged, Delta: deltaReader}
-	if err := handler(ctx, fileRevision); err != nil {
-		closeTemporaryFile(currentFile)
-		return err
+	if handler != nil {
+		if err := handler(ctx, fileRevision); err != nil {
+			closeTemporaryFile(currentFile)
+			return err
+		}
 	}
 	if textChanged {
 		closeTemporaryFile(base.file)
 		base.file = currentFile
-		base.checksum = new(*checksum)
+		if checksum != nil {
+			base.checksum = new(*checksum)
+		} else {
+			base.checksum = nil
+		}
 	}
 	base.path = point.path
-	base.props = props.Clone()
+	base.props = props
 	return nil
 }
 

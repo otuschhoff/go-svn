@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"path"
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -62,43 +62,44 @@ func (*commitEditor) SetTargetRevision(context.Context, svn.Revnum) error { retu
 
 func (editor *commitEditor) OpenRoot(_ context.Context, revision svn.Revnum) (delta.DirEditor, error) {
 	if editor.done || !revision.IsValid() || revision > editor.baseYoungest {
-		return nil, fmt.Errorf("%w: invalid commit root revision", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid commit root revision")
 	}
 	root := findNode(editor.root, editor.session.base)
 	if root == nil || root.Kind != svn.NodeDir {
-		return nil, fmt.Errorf("%w: session root", svn.ErrFSNotFound)
+		return nil, svn.NewError(svn.ErrFSNotFound, "session root")
 	}
 	return &commitDir{editor: editor, node: root}, nil
 }
 
 func (editor *commitEditor) CloseEdit(context.Context) error {
 	if editor.done {
-		return fmt.Errorf("%w: commit editor complete", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "commit editor complete")
 	}
 	editor.done = true
 	repository := editor.session.repository
+	changed := changedPathSet(editor.changes)
 	repository.mu.Lock()
 	if svn.Revnum(len(repository.revisions)-1) != editor.baseYoungest {
 		repository.mu.Unlock()
-		return fmt.Errorf("%w: repository changed during commit", svn.ErrFSOutOfDate)
+		return svn.NewError(svn.ErrFSOutOfDate, "repository changed during commit")
 	}
-	for changedPath := range changedPathSet(editor.changes) {
+	for changedPath := range changed {
 		if lock := repository.locks[changedPath]; lock != nil && editor.lockTokens[changedPath] != lock.Token {
 			repository.mu.Unlock()
-			return fmt.Errorf("%w: %s", svn.ErrFSBadLockToken, changedPath)
+			return svn.NewError(svn.ErrFSBadLockToken, changedPath)
 		}
 	}
 	now := time.Now().UTC()
-	props := editor.props.Clone()
-	if props == nil {
-		props = make(svn.Props)
+	revProps := editor.props.Clone()
+	if revProps == nil {
+		revProps = make(svn.Props)
 	}
-	props["svn:date"] = []byte(svn.FormatDate(now))
+	revProps[props.Date] = []byte(svn.FormatDate(now))
 	revision := svn.Revnum(len(repository.revisions))
-	stampMetadata(editor.root, revision, now, string(props["svn:author"]))
-	repository.revisions = append(repository.revisions, Revision{Root: cloneNode(editor.root), Props: props, Time: now, Changes: append([]svn.ChangedPath(nil), editor.changes...)})
+	stampMetadata(editor.root, revision, now, string(revProps["svn:author"]))
+	repository.revisions = append(repository.revisions, Revision{Root: editor.root, Props: revProps, Time: now, Changes: append([]svn.ChangedPath(nil), editor.changes...)})
 	if !editor.keepLocks {
-		for changedPath := range changedPathSet(editor.changes) {
+		for changedPath := range changed {
 			if editor.lockTokens[changedPath] != "" {
 				delete(repository.locks, changedPath)
 			}
@@ -106,7 +107,7 @@ func (editor *commitEditor) CloseEdit(context.Context) error {
 	}
 	repository.mu.Unlock()
 	if editor.callback != nil {
-		return editor.callback(&ra.CommitInfo{Revision: revision, Date: now, Author: string(props["svn:author"]), ReposRoot: repository.rootURL})
+		return editor.callback(&ra.CommitInfo{Revision: revision, Date: now, Author: string(revProps["svn:author"]), ReposRoot: repository.rootURL})
 	}
 	return nil
 }
@@ -117,10 +118,10 @@ func (directory *commitDir) DeleteEntry(_ context.Context, name string, revision
 	base := path.Base(clean(name))
 	node := directory.node.Children[base]
 	if node == nil {
-		return fmt.Errorf("%w: %s", svn.ErrFSNotFound, name)
+		return svn.NewError(svn.ErrFSNotFound, name)
 	}
 	if revision.IsValid() && node.CreatedRev > revision {
-		return fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, name)
+		return svn.NewError(svn.ErrFSOutOfDate, name)
 	}
 	delete(directory.node.Children, base)
 	directory.editor.touch(directory.node)
@@ -131,11 +132,14 @@ func (directory *commitDir) DeleteEntry(_ context.Context, name string, revision
 func (directory *commitDir) AddDirectory(_ context.Context, name string, source *delta.CopySource) (delta.DirEditor, error) {
 	base := path.Base(clean(name))
 	if directory.node.Children[base] != nil {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSAlreadyExists, name)
+		return nil, svn.NewError(svn.ErrFSAlreadyExists, name)
 	}
 	node, err := directory.editor.copyNode(source, svn.NodeDir)
 	if err != nil {
 		return nil, err
+	}
+	if directory.node.Children == nil {
+		directory.node.Children = make(map[string]*Node)
 	}
 	directory.node.Children[base] = node
 	directory.editor.touch(directory.node)
@@ -146,10 +150,10 @@ func (directory *commitDir) AddDirectory(_ context.Context, name string, source 
 func (directory *commitDir) OpenDirectory(_ context.Context, name string, revision svn.Revnum) (delta.DirEditor, error) {
 	node := directory.node.Children[path.Base(clean(name))]
 	if node == nil || node.Kind != svn.NodeDir {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, name)
+		return nil, svn.NewError(svn.ErrFSNotFound, name)
 	}
 	if revision.IsValid() && node.CreatedRev > revision {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, name)
+		return nil, svn.NewError(svn.ErrFSOutOfDate, name)
 	}
 	return &commitDir{editor: directory.editor, node: node, path: name}, nil
 }
@@ -166,11 +170,14 @@ func (*commitDir) AbsentDirectory(context.Context, string) error { return nil }
 func (directory *commitDir) AddFile(_ context.Context, name string, source *delta.CopySource) (delta.FileEditor, error) {
 	base := path.Base(clean(name))
 	if directory.node.Children[base] != nil {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSAlreadyExists, name)
+		return nil, svn.NewError(svn.ErrFSAlreadyExists, name)
 	}
 	node, err := directory.editor.copyNode(source, svn.NodeFile)
 	if err != nil {
 		return nil, err
+	}
+	if directory.node.Children == nil {
+		directory.node.Children = make(map[string]*Node)
 	}
 	directory.node.Children[base] = node
 	directory.editor.touch(directory.node)
@@ -181,10 +188,10 @@ func (directory *commitDir) AddFile(_ context.Context, name string, source *delt
 func (directory *commitDir) OpenFile(_ context.Context, name string, revision svn.Revnum) (delta.FileEditor, error) {
 	node := directory.node.Children[path.Base(clean(name))]
 	if node == nil || node.Kind != svn.NodeFile {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, name)
+		return nil, svn.NewError(svn.ErrFSNotFound, name)
 	}
 	if revision.IsValid() && node.CreatedRev > revision {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, name)
+		return nil, svn.NewError(svn.ErrFSOutOfDate, name)
 	}
 	return &commitFile{editor: directory.editor, node: node, path: name, base: append([]byte(nil), node.Content...)}, nil
 }
@@ -194,7 +201,7 @@ func (*commitDir) Close(context.Context) error              { return nil }
 
 func (file *commitFile) ApplyTextDelta(_ context.Context, checksum *svn.Checksum) (delta.WindowHandler, error) {
 	if checksum != nil && !svn.Sum(checksum.Kind, file.base).Equal(*checksum) {
-		return nil, fmt.Errorf("%w: base checksum", svn.ErrChecksumMismatch)
+		return nil, svn.NewError(svn.ErrChecksumMismatch, "base checksum")
 	}
 	file.delta = true
 	file.target.Reset()
@@ -213,7 +220,7 @@ func (file *commitFile) Close(_ context.Context, checksum *svn.Checksum) error {
 		file.node.Content = append([]byte(nil), file.target.Bytes()...)
 	}
 	if checksum != nil && !svn.Sum(checksum.Kind, file.node.Content).Equal(*checksum) {
-		return fmt.Errorf("%w: result checksum", svn.ErrChecksumMismatch)
+		return svn.NewError(svn.ErrChecksumMismatch, "result checksum")
 	}
 	if file.delta {
 		file.editor.touch(file.node)
@@ -235,7 +242,7 @@ func (windows *commitWindows) Window(window *delta.Window) error {
 		return windows.Close()
 	}
 	if window.SourceLength < 0 || window.SourceLength > len(windows.file.base) || window.SourceOffset < 0 || window.SourceOffset > int64(len(windows.file.base)-window.SourceLength) {
-		return fmt.Errorf("%w: source view", svn.ErrSvndiffInvalidOps)
+		return svn.NewError(svn.ErrSvndiffInvalidOps, "source view")
 	}
 	start := int(window.SourceOffset)
 	content, err := delta.ApplyWindow(windows.file.base[start:start+window.SourceLength], *window)
@@ -276,7 +283,7 @@ func (editor *commitEditor) copyNode(source *delta.CopySource, kind svn.NodeKind
 	}
 	node := cloneNode(findNode(revision.Root, clean(name)))
 	if node == nil || node.Kind != kind {
-		return nil, fmt.Errorf("%w: copy source %s", svn.ErrFSNotFound, source.Path)
+		return nil, svn.NewError(svn.ErrFSNotFound, "copy source "+source.Path)
 	}
 	editor.touch(node)
 	return node, nil

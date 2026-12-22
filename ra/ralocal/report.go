@@ -32,7 +32,7 @@ func (session *Session) DoUpdate(ctx context.Context, revision svn.Revnum, targe
 func (session *Session) DoSwitch(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, switchURL string, sendCopyfrom bool, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
 	source, ok := relativeURL(session.rootURL, switchURL)
 	if !ok {
-		return nil, fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, switchURL)
+		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", switchURL))
 	}
 	return session.newReporter(ctx, revision, target, "/"+source, depth, true, sendCopyfrom, ignoreAncestry, editor)
 }
@@ -46,7 +46,7 @@ func (session *Session) DoStatus(ctx context.Context, target string, revision sv
 func (session *Session) DoDiff(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, ignoreAncestry bool, textDeltas bool, versusURL string, editor delta.Editor) (ra.Reporter, error) {
 	source, ok := relativeURL(session.rootURL, versusURL)
 	if !ok {
-		return nil, fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, versusURL)
+		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", versusURL))
 	}
 	return session.newReporter(ctx, revision, target, "/"+source, depth, textDeltas, false, ignoreAncestry, editor)
 }
@@ -72,7 +72,7 @@ func (session *Session) newReporter(ctx context.Context, revision svn.Revnum, ta
 func (r *report) LinkPath(ctx context.Context, name, rawURL string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
 	source, ok := relativeURL(r.rootURL, rawURL)
 	if !ok {
-		return fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
 	}
 	return r.Report.LinkPath(ctx, name, "/"+source, revision, depth, startEmpty, lockToken)
 }
@@ -82,7 +82,7 @@ func (r *report) LinkPath(ctx context.Context, name, rawURL string, revision svn
 // Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): svn_ra_local__replay
 func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor) error {
 	if !revision.IsValid() || !lowWaterMark.IsValid() || editor == nil {
-		return fmt.Errorf("%w: invalid replay arguments", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "invalid replay arguments")
 	}
 	current, _, err := session.repository.Root(ctx, revision)
 	if err != nil {
@@ -98,7 +98,7 @@ func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.R
 // libsvn_ra_local/ra_plugin.c: svn_ra_local__replay_range selects this fallback.
 func (session *Session) ReplayRange(ctx context.Context, start, end, low svn.Revnum, send bool, begin func(svn.Revnum, svn.Props) (delta.Editor, error), finish func(svn.Revnum, svn.Props, delta.Editor) error) error {
 	if !start.IsValid() || end < start || !low.IsValid() || begin == nil || finish == nil {
-		return fmt.Errorf("%w: invalid replay range arguments", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "invalid replay range arguments")
 	}
 	history := session.history()
 	for revision := start; revision <= end; revision++ {
@@ -116,7 +116,7 @@ func (session *Session) ReplayRange(ctx context.Context, start, end, low svn.Rev
 		}
 		err = session.Replay(ctx, revision, low, send, editor)
 		if err == nil {
-			err = finish(revision, props.Clone(), editor)
+			err = finish(revision, props, editor)
 		}
 		if err == nil {
 			continue
