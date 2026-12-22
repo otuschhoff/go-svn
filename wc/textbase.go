@@ -12,6 +12,8 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// OpenTextBase opens the pristine contents of a file or symlink.
+// The caller must close the returned reader.
 func (database *Database) OpenTextBase(ctx context.Context, targetPath string) (io.ReadCloser, error) {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
@@ -30,6 +32,8 @@ func (database *Database) openTextBaseForInfo(ctx context.Context, targetPath st
 	return database.OpenPristine(ctx, *info.Checksum)
 }
 
+// OpenTranslatedTextBase applies base properties to present pristine text in working form.
+// The caller must close the returned reader.
 func (database *Database) OpenTranslatedTextBase(ctx context.Context, targetPath string) (io.ReadCloser, error) {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {

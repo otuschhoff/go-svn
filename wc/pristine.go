@@ -17,6 +17,7 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
+// PristineInfo describes a text base and whether its contents are stored locally.
 type PristineInfo struct {
 	Checksum svn.Checksum
 	MD5      svn.Checksum
@@ -25,19 +26,20 @@ type PristineInfo struct {
 	Hydrated bool
 }
 
-func (database *Database) Pristine(ctx context.Context, checksum svn.Checksum) (*PristineInfo, error) {
+// Pristine looks up the metadata for a text base by its SHA-1 checksum.
+func (db *Database) Pristine(ctx context.Context, checksum svn.Checksum) (*PristineInfo, error) {
 	var serialized, md5 string
 	info := &PristineInfo{}
 	hydrated := "1"
-	if database.format == MaxFormat {
+	if db.format == MaxFormat {
 		hydrated = "hydrated"
 	}
-	err := database.sql.QueryRowContext(ctx, "SELECT checksum,md5_checksum,size,refcount,"+hydrated+" FROM PRISTINE WHERE checksum=?", checksum.Serialize()).Scan(&serialized, &md5, &info.Size, &info.RefCount, &info.Hydrated)
+	err := db.sql.QueryRowContext(ctx, "SELECT checksum,md5_checksum,size,refcount,"+hydrated+" FROM PRISTINE WHERE checksum=?", checksum.Serialize()).Scan(&serialized, &md5, &info.Size, &info.RefCount, &info.Hydrated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, svn.NewError(svn.ErrWCPathNotFound, "pristine "+checksum.Hex())
 	}
 	if err != nil {
-		return nil, err
+		return nil, pristineSQLError("read pristine metadata", err)
 	}
 	var parseErr error
 	info.Checksum, parseErr = svn.ParseChecksum(serialized)
@@ -50,6 +52,13 @@ func (database *Database) Pristine(ctx context.Context, checksum svn.Checksum) (
 	return info, nil
 }
 
+func pristineSQLError(operation string, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return fmt.Errorf("%s: %w", operation, err)
+}
+
 type pristineReader interface {
 	io.ReadSeekCloser
 	io.ReaderAt
@@ -58,36 +67,46 @@ type memoryBase struct{ *bytes.Reader }
 
 func (memoryBase) Close() error { return nil }
 
-func (database *Database) OpenPristine(ctx context.Context, checksum svn.Checksum) (io.ReadCloser, error) {
-	return database.openPristine(ctx, checksum)
+// OpenPristine opens a text base, reconstructing an optional base if necessary.
+// The caller must close the returned reader.
+func (db *Database) OpenPristine(ctx context.Context, checksum svn.Checksum) (io.ReadCloser, error) {
+	return db.openPristine(ctx, checksum)
 }
 
-func (database *Database) openPristine(ctx context.Context, checksum svn.Checksum) (pristineReader, error) {
+func (db *Database) openPristine(ctx context.Context, checksum svn.Checksum) (pristineReader, error) { //nolint:ireturn // Delta application needs random access to both file and memory bases.
 	if checksum.Kind != svn.ChecksumSHA1 || len(checksum.Digest) != sha1.Size {
 		return nil, svn.NewError(svn.ErrBadChecksumKind, "pristine key must be SHA-1")
 	}
-	info, err := database.Pristine(ctx, checksum)
+	info, err := db.Pristine(ctx, checksum)
 	if err != nil {
 		return nil, err
 	}
-	if database.optional && !info.Hydrated {
-		return database.optionalBase(ctx, checksum)
+	if db.optional && !info.Hydrated {
+		data, baseErr := db.optionalBase(ctx, checksum)
+		if baseErr != nil {
+			return nil, baseErr
+		}
+		return memoryBase{bytes.NewReader(data)}, nil
 	}
-	hexValue := checksum.Hex()
-	file, err := os.Open(filepath.Join(database.wcRoot, ".svn", "pristine", hexValue[:2], hexValue+".svn-base"))
+	file, err := os.Open(db.pristinePath(checksum))
 	if err != nil {
-		return nil, svn.Wrap(svn.ErrWCCorruptTextBase, fmt.Sprintf("pristine %s: %v", hexValue, err), err)
+		return nil, svn.Wrap(svn.ErrWCCorruptTextBase, fmt.Sprintf("pristine %s: %v", checksum.Hex(), err), err)
 	}
 	return file, nil
 }
 
+func (db *Database) pristinePath(sum svn.Checksum) string {
+	hexValue := sum.Hex()
+	return filepath.Join(db.wcRoot, ".svn", "pristine", hexValue[:2], hexValue+".svn-base")
+}
+
 // libsvn_wc/textbase.c: an unmodified working file is itself a text base.
-func (db *Database) optionalBase(ctx context.Context, sum svn.Checksum) (pristineReader, error) {
+func (db *Database) optionalBase(ctx context.Context, sum svn.Checksum) ([]byte, error) {
 	var rel, root, uuid, name string
 	var rev svn.Revnum
 	err := db.sql.QueryRowContext(ctx, `SELECT n.local_relpath,r.root,r.uuid,n.repos_path,n.revision FROM NODES n JOIN REPOSITORY r ON r.id=n.repos_id WHERE n.wc_id=? AND n.checksum=? AND n.revision IS NOT NULL ORDER BY n.op_depth LIMIT 1`, db.wcID, sum.Serialize()).Scan(&rel, &root, &uuid, &name, &rev)
 	if err != nil {
-		return nil, err
+		return nil, pristineSQLError("locate optional text base", err)
 	}
 	if rel == "" || !svnpath.RelpathIsCanonical(rel) || !svnpath.RelpathIsCanonical(name) || !rev.IsValid() {
 		return nil, svn.ErrWCCorrupt
@@ -96,23 +115,14 @@ func (db *Database) optionalBase(ctx context.Context, sum svn.Checksum) (pristin
 	if err != nil {
 		return nil, err
 	}
-	info, err := db.Info(ctx, local)
-	if err == nil {
-		if stat, err := os.Lstat(info.Path); err == nil && (stat.Mode().IsRegular() || stat.Mode()&os.ModeSymlink != 0 && len(info.WorkingProperties[props.Special]) != 0) {
-			if f, err := openWorkingContents(info); err == nil {
-				data, err := canonicalWorking(info, f)
-				f.Close()
-				if err == nil && sum.Equal(svn.Sum(svn.ChecksumSHA1, data)) {
-					return memoryBase{bytes.NewReader(data)}, nil
-				}
-			}
-		}
+	if data, ok := db.workingBase(ctx, local, sum); ok {
+		return data, nil
 	}
 	session, _, err := ra.Open(ctx, root, db.callbacks)
 	if err != nil {
 		return nil, err
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	id, err := session.UUID(ctx)
 	if err != nil {
 		return nil, err
@@ -132,7 +142,30 @@ func (db *Database) optionalBase(ctx context.Context, sum svn.Checksum) (pristin
 			return nil, err
 		}
 	}
-	return memoryBase{bytes.NewReader(b.Bytes())}, nil
+	return b.Bytes(), nil
+}
+
+// Fall back to the repository if the working file is unreadable or modified.
+func (db *Database) workingBase(ctx context.Context, local string, sum svn.Checksum) ([]byte, bool) {
+	info, err := db.Info(ctx, local)
+	if err != nil {
+		return nil, false
+	}
+	stat, err := os.Lstat(info.Path)
+	if err != nil {
+		return nil, false
+	}
+	specialLink := stat.Mode()&os.ModeSymlink != 0 && len(info.WorkingProperties[props.Special]) != 0
+	if !stat.Mode().IsRegular() && !specialLink {
+		return nil, false
+	}
+	f, err := openWorkingContents(info)
+	if err != nil {
+		return nil, false
+	}
+	data, err := canonicalWorking(info, f)
+	_ = f.Close()
+	return data, err == nil && sum.Equal(svn.Sum(svn.ChecksumSHA1, data))
 }
 
 // Keep shadowed and modified bases pinned, including shared checksums.
@@ -141,57 +174,13 @@ func (db *Database) syncPristines(ctx context.Context) error {
 	if !db.optional {
 		return nil
 	}
-	rows, err := db.sql.QueryContext(ctx, `SELECT n.local_relpath,n.op_depth,c.op_depth FROM NODES n JOIN NODES_CURRENT c USING(wc_id,local_relpath) JOIN PRISTINE p ON p.checksum=n.checksum WHERE n.wc_id=? AND p.hydrated=1`, db.wcID)
+	refs, err := db.pristineRefs(ctx)
 	if err != nil {
 		return err
-	}
-	defer func() { _ = rows.Close() }()
-	type ref struct {
-		rel   string
-		depth int
-		top   int
-		keep  bool
-	}
-	var refs []ref
-	for rows.Next() {
-		var r ref
-		if err := rows.Scan(&r.rel, &r.depth, &r.top); err != nil {
-			rows.Close()
-			return err
-		}
-		refs = append(refs, r)
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for i, r := range refs {
-		if !svnpath.RelpathIsCanonical(r.rel) {
-			return svn.ErrWCCorrupt
-		}
-		keep := r.depth < r.top
-		if !keep {
-			name, err := db.resolveWorkPath(r.rel)
-			if err != nil {
-				return err
-			}
-			info, err := db.Info(ctx, name)
-			if err != nil {
-				return err
-			}
-			status, err := db.filesystemStatus(ctx, info)
-			if err != nil {
-				return err
-			}
-			keep = status != StatusNormal
-		}
-		refs[i].keep = keep
 	}
 	tx, err := db.sql.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return pristineSQLError("begin pristine sync", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, r := range refs {
@@ -199,40 +188,103 @@ func (db *Database) syncPristines(ctx context.Context) error {
 		if r.keep {
 			q = "INSERT OR IGNORE INTO TEXTBASE_REFS VALUES(?,?,?)"
 		}
-		if _, err := tx.ExecContext(ctx, q, db.wcID, r.rel, r.depth); err != nil {
-			return err
+		if _, err = tx.ExecContext(ctx, q, db.wcID, r.rel, r.depth); err != nil {
+			return pristineSQLError("update pristine reference", err)
 		}
 	}
+	paths, err := db.evictPristines(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return pristineSQLError("commit pristine sync", err)
+	}
+	for _, p := range paths {
+		if err = os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove evicted pristine: %w", err)
+		}
+	}
+	return nil
+}
+
+type pristineRef struct {
+	rel   string
+	depth int
+	top   int
+	keep  bool
+}
+
+func (db *Database) pristineRefs(ctx context.Context) ([]pristineRef, error) {
+	rows, err := db.sql.QueryContext(ctx, `SELECT n.local_relpath,n.op_depth,c.op_depth FROM NODES n JOIN NODES_CURRENT c USING(wc_id,local_relpath) JOIN PRISTINE p ON p.checksum=n.checksum WHERE n.wc_id=? AND p.hydrated=1`, db.wcID)
+	if err != nil {
+		return nil, pristineSQLError("list hydrated pristine references", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var refs []pristineRef
+	for rows.Next() {
+		var r pristineRef
+		if err = rows.Scan(&r.rel, &r.depth, &r.top); err != nil {
+			return nil, pristineSQLError("read pristine reference", err)
+		}
+		refs = append(refs, r)
+	}
+	if err = rows.Close(); err != nil {
+		return nil, pristineSQLError("close pristine reference query", err)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, pristineSQLError("iterate pristine references", err)
+	}
+	for i, r := range refs {
+		refs[i].keep, err = db.keepPristine(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
+}
+
+func (db *Database) keepPristine(ctx context.Context, r pristineRef) (bool, error) {
+	if !svnpath.RelpathIsCanonical(r.rel) {
+		return false, svn.ErrWCCorrupt
+	}
+	if r.depth < r.top {
+		return true, nil
+	}
+	name, err := db.resolveWorkPath(r.rel)
+	if err != nil {
+		return false, err
+	}
+	info, err := db.Info(ctx, name)
+	if err != nil {
+		return false, err
+	}
+	status, err := db.filesystemStatus(ctx, info)
+	return status != StatusNormal, err
+}
+
+func (db *Database) evictPristines(ctx context.Context, tx *sql.Tx) ([]string, error) {
 	var paths []string
 	evicted, err := tx.QueryContext(ctx, `UPDATE PRISTINE SET hydrated=0
  WHERE hydrated=1 AND NOT EXISTS(SELECT 1 FROM WORK_QUEUE)
  AND checksum NOT IN (SELECT n.checksum FROM TEXTBASE_REFS t JOIN NODES n USING(wc_id,local_relpath,op_depth) WHERE n.checksum IS NOT NULL)
  RETURNING checksum`)
 	if err != nil {
-		return err
+		return nil, pristineSQLError("evict unpinned pristines", err)
 	}
 	defer func() { _ = evicted.Close() }()
 	for evicted.Next() {
 		var key string
-		if err := evicted.Scan(&key); err != nil {
-			return err
+		if err = evicted.Scan(&key); err != nil {
+			return nil, pristineSQLError("read evicted pristine checksum", err)
 		}
-		sum, err := svn.ParseChecksum(key)
-		if err != nil || sum.Kind != svn.ChecksumSHA1 {
-			return svn.ErrWCCorrupt
+		sum, parseErr := svn.ParseChecksum(key)
+		if parseErr != nil || sum.Kind != svn.ChecksumSHA1 {
+			return nil, svn.ErrWCCorrupt
 		}
-		paths = append(paths, filepath.Join(db.wcRoot, ".svn", "pristine", sum.Hex()[:2], sum.Hex()+".svn-base"))
+		paths = append(paths, db.pristinePath(sum))
 	}
-	if err := evicted.Err(); err != nil {
-		return err
+	if err = evicted.Err(); err != nil {
+		return nil, pristineSQLError("iterate evicted pristines", err)
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	for _, p := range paths {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return nil
+	return paths, nil
 }
