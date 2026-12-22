@@ -176,6 +176,11 @@ func extractFixture(t *testing.T, number int) string {
 	}
 	defer testutil.Close(t, compressed)
 	destination := t.TempDir()
+	root, err := os.OpenRoot(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, root)
 	reader := tar.NewReader(compressed)
 	for {
 		header, err := reader.Next()
@@ -185,26 +190,27 @@ func extractFixture(t *testing.T, number int) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		path := filepath.Join(destination, filepath.FromSlash(header.Name))
+		path := filepath.FromSlash(header.Name)
 		if header.FileInfo().IsDir() {
-			if mkdirAllErr := os.MkdirAll(path, 0o755); mkdirAllErr != nil {
+			if mkdirAllErr := root.MkdirAll(path, 0o755); mkdirAllErr != nil {
 				t.Fatal(mkdirAllErr)
 			}
 			continue
 		}
-		if mkdirAllErr := os.MkdirAll(filepath.Dir(path), 0o755); mkdirAllErr != nil {
+		if mkdirAllErr := root.MkdirAll(filepath.Dir(path), 0o755); mkdirAllErr != nil {
 			t.Fatal(mkdirAllErr)
 		}
-		file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, header.FileInfo().Mode())
+		if header.Typeflag != tar.TypeReg || header.Size > 64<<20 {
+			t.Fatalf("unexpected fixture entry %q (%d bytes)", path, header.Size)
+		}
+		file, err := root.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, header.FileInfo().Mode())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := io.Copy(file, reader); err != nil {
-			file.Close()
-			t.Fatal(err)
-		}
-		if err := file.Close(); err != nil {
-			t.Fatal(err)
+		_, copyErr := io.CopyN(file, reader, header.Size)
+		testutil.Close(t, file)
+		if copyErr != nil {
+			t.Fatal(copyErr)
 		}
 	}
 	return filepath.Join(destination, "format"+strconv.Itoa(number))

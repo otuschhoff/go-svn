@@ -3,7 +3,6 @@ package wc
 import (
 	"context"
 	"errors"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -34,8 +33,6 @@ func TestCreateReferenceCompatibleWorkingCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, arguments := range [][]string{{"info", root}, {"status", root}, {"cleanup", root}} {
-		if output, err := exec.Command(svnTool, arguments...).CombinedOutput(); err != nil {
-			t.Fatalf("svn %v: %v\n%s", arguments, err, output)
-		}
+		runCommand(t, svnTool, arguments...)
 	}
 }

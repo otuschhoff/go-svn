@@ -595,7 +595,7 @@ func requireTool(t *testing.T, name string) string {
 
 func runCommand(t *testing.T, name string, arguments ...string) {
 	t.Helper()
-	if output, err := exec.Command(name, arguments...).CombinedOutput(); err != nil {
+	if output, err := testutil.SVNCommand(t.Context(), name, arguments...).CombinedOutput(); err != nil {
 		t.Fatalf("%s %v: %v\n%s", name, arguments, err, output)
 	}
 }

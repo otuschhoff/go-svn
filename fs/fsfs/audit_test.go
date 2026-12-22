@@ -13,6 +13,7 @@ import (
 	"time"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -81,10 +82,7 @@ func TestLogicalIndexCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(name)
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := testutil.ReadFile(t, name)
 	footer, err := parseLogicalFooter(data)
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +91,7 @@ func TestLogicalIndexCorruption(t *testing.T) {
 	if err := os.Chmod(name, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(name, data, 0o600); err != nil { //nolint:gosec // test corrupts temp repository file in t.TempDir()
+	if err := os.WriteFile(name, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := filesystem.Verify(t.Context(), 4, 4); !errors.Is(err, svn.ErrFSCorrupt) {
@@ -120,7 +118,7 @@ func TestLogicalIndexesForEveryFixtureRevision(t *testing.T) {
 				if err != nil {
 					t.Fatalf("r%d: %v", revision, err)
 				}
-				file.reader.Close()
+				testutil.Close(t, file.reader)
 				if len(file.index.revisions[revision-file.first]) == 0 {
 					t.Fatalf("r%d has no logical items", revision)
 				}
@@ -175,7 +173,7 @@ func TestReadLocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeTestLock(t, filesystem, svn.Lock{Path: "/trunk/README.txt", Token: "opaquelocktoken:test", Owner: "alice", Comment: "editing", IsDAVComment: true, CreationDate: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)})
+	writeTestLock(t, filesystem, svn.Lock{Path: "/trunk/README.txt", Token: "opaquelocktoken:test", Owner: "alice", Comment: "editing", IsDAVComment: true, CreationDate: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)}) //nolint:gosec // Synthetic SVN lock token in a temporary repository.
 	lock, err := filesystem.GetLock(context.Background(), "trunk/README.txt")
 	if err != nil || lock == nil || lock.Owner != "alice" || !lock.IsDAVComment {
 		t.Fatalf("lock = %+v, error = %v", lock, err)

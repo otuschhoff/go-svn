@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -134,8 +133,8 @@ func TestInMemorySparseCheckoutAndUpdate(t *testing.T) {
 	working := filepath.Join(t.TempDir(), "working")
 	database := checkoutTestWorkingCopy(ctx, t, session, working, 1, UpdateOptions{Depth: svn.DepthFiles})
 	defer testutil.Close(t, database)
-	if contents, err := os.ReadFile(filepath.Join(working, "root-file")); err != nil || string(contents) != "one\n" {
-		t.Fatalf("root file = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, filepath.Join(working, "root-file")); string(contents) != "one\n" {
+		t.Fatalf("root file = %q", contents)
 	}
 	if _, err := os.Stat(filepath.Join(working, "dir")); !os.IsNotExist(err) {
 		t.Fatalf("depth-files directory exists, error = %v", err)
@@ -159,9 +158,9 @@ func TestInMemorySparseCheckoutAndUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{"root-file": "two\n", "added": "added\n"} {
-		contents, err := os.ReadFile(filepath.Join(working, name))
-		if err != nil || string(contents) != want {
-			t.Fatalf("%s = %q, error = %v", name, contents, err)
+		contents := testutil.ReadFile(t, filepath.Join(working, name))
+		if string(contents) != want {
+			t.Fatalf("%s = %q", name, contents)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(working, "dir")); !os.IsNotExist(err) {
@@ -536,9 +535,7 @@ func TestLocalDepthMatrices(t *testing.T) {
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	seed := filepath.Join(root, "seed")
 	if err := os.MkdirAll(filepath.Join(seed, "dir"), 0o755); err != nil {
 		t.Fatal(err)
@@ -554,13 +551,9 @@ func TestLocalDepthMatrices(t *testing.T) {
 		}
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk")
 	author := filepath.Join(root, "author")
-	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/trunk", author).CombinedOutput(); err != nil {
-		t.Fatalf("svn checkout: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "checkout", "-q", repositoryURL+"/trunk", author)
 	for name, contents := range map[string]string{
 		"root-file":       "root two\n",
 		"root-added":      "add root\n",
@@ -572,15 +565,9 @@ func TestLocalDepthMatrices(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if output, err := exec.Command(svnTool, "add", "-q", filepath.Join(author, "root-added"), filepath.Join(author, "dir", "child-added")).CombinedOutput(); err != nil {
-		t.Fatalf("svn add: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svnTool, "delete", "-q", filepath.Join(author, "root-deleted"), filepath.Join(author, "dir", "child-deleted")).CombinedOutput(); err != nil {
-		t.Fatalf("svn delete: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "update", author).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "add", "-q", filepath.Join(author, "root-added"), filepath.Join(author, "dir", "child-added"))
+	runCommand(t, svnTool, "delete", "-q", filepath.Join(author, "root-deleted"), filepath.Join(author, "dir", "child-deleted"))
+	runCommand(t, svnTool, "commit", "-q", "-m", "update", author)
 	open := func(t *testing.T) ra.Session {
 		return openTestSession(context.Background(), t, repositoryURL+"/trunk")
 	}
@@ -628,7 +615,7 @@ func runUpdateDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 				if file.updated {
 					want = file.after
 				}
-				contents, err := os.ReadFile(filepath.Join(working, filepath.FromSlash(file.name)))
+				contents, err := os.ReadFile(filepath.Join(working, filepath.FromSlash(file.name))) //nolint:gosec // Test-owned paths; this check also expects missing files.
 				if want == "" {
 					if !os.IsNotExist(err) {
 						t.Fatalf("%s exists with %q, error = %v", file.name, contents, err)
@@ -668,8 +655,8 @@ func TestInMemorySwitch(t *testing.T) {
 	if _, err := database.Switch(ctx, session, target, "memory://wc-switch/branches/other", 1, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	if contents, err := os.ReadFile(filepath.Join(target, "file")); err != nil || string(contents) != "branch\n" {
-		t.Fatalf("switched content = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, filepath.Join(target, "file")); string(contents) != "branch\n" {
+		t.Fatalf("switched content = %q", contents)
 	}
 	info, err := database.Info(ctx, target)
 	if err != nil || info.RepositoryPath != "branches/other" {
@@ -679,8 +666,8 @@ func TestInMemorySwitch(t *testing.T) {
 	if _, switchErr := database.Switch(ctx, session, fileTarget, "memory://wc-switch/branches/source-file", 1, UpdateOptions{Depth: svn.DepthEmpty}); switchErr != nil {
 		t.Fatal(switchErr)
 	}
-	if contents, err := os.ReadFile(fileTarget); err != nil || string(contents) != "branch file\n" {
-		t.Fatalf("switched file content = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, fileTarget); string(contents) != "branch file\n" {
+		t.Fatalf("switched file content = %q", contents)
 	}
 	info, err = database.Info(ctx, fileTarget)
 	if err != nil || info.RepositoryPath != "branches/source-file" {
@@ -708,9 +695,9 @@ func TestInMemorySwitch(t *testing.T) {
 		"switched/file": "branch two\n",
 		"target-file":   "branch file two\n",
 	} {
-		contents, err := os.ReadFile(filepath.Join(working, filepath.FromSlash(name)))
-		if err != nil || string(contents) != want {
-			t.Fatalf("updated switched %s = %q, error = %v", name, contents, err)
+		contents := testutil.ReadFile(t, filepath.Join(working, filepath.FromSlash(name)))
+		if string(contents) != want {
+			t.Fatalf("updated switched %s = %q", name, contents)
 		}
 	}
 }
@@ -758,9 +745,7 @@ func TestLocalSwitchDepthMatrix(t *testing.T) {
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	seed := filepath.Join(root, "seed")
 	base := filepath.Join(seed, "trunk", "target")
 	if err := os.MkdirAll(filepath.Join(base, "dir"), 0o755); err != nil {
@@ -773,34 +758,24 @@ func TestLocalSwitchDepthMatrix(t *testing.T) {
 		t.Fatal(err)
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL).CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svnTool, "copy", "-q", "--parents", "-m", "branch", repositoryURL+"/trunk/target", repositoryURL+"/branches/other").CombinedOutput(); err != nil {
-		t.Fatalf("svn copy: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "seed", seed, repositoryURL)
+	runCommand(t, svnTool, "copy", "-q", "--parents", "-m", "branch", repositoryURL+"/trunk/target", repositoryURL+"/branches/other")
 	author := filepath.Join(root, "author")
-	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/branches/other", author).CombinedOutput(); err != nil {
-		t.Fatalf("svn checkout: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "checkout", "-q", repositoryURL+"/branches/other", author)
 	if err := os.WriteFile(filepath.Join(author, "root-file"), []byte("branch root\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(author, "dir", "child"), []byte("branch child\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "modify branch", author).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "commit", "-q", "-m", "modify branch", author)
 	if err := os.WriteFile(filepath.Join(author, "root-file"), []byte("branch two root\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(author, "dir", "child"), []byte("branch two child\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "modify branch again", author).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "commit", "-q", "-m", "modify branch again", author)
 	open := func(t *testing.T) ra.Session {
 		return openTestSession(context.Background(), t, repositoryURL+"/trunk")
 	}
@@ -845,9 +820,9 @@ func runSwitchDepthMatrix(t *testing.T, rootURL string, revision svn.Revnum, ope
 				"root-file": rootPrefix + " root\n",
 				"dir/child": childPrefix + " child\n",
 			} {
-				contents, err := os.ReadFile(filepath.Join(target, filepath.FromSlash(name)))
-				if err != nil || string(contents) != want {
-					t.Fatalf("%s = %q, error = %v, want %q", name, contents, err, want)
+				contents := testutil.ReadFile(t, filepath.Join(target, filepath.FromSlash(name)))
+				if string(contents) != want {
+					t.Fatalf("%s = %q, want %q", name, contents, want)
 				}
 			}
 			info, err := database.Info(ctx, target)
@@ -906,9 +881,9 @@ func runSwitchSetDepthMatrix(t *testing.T, rootURL string, revision svn.Revnum, 
 						t.Fatalf("%s missing: %v", name, err)
 					}
 					if want.text != "" {
-						contents, err := os.ReadFile(filename)
-						if err != nil || string(contents) != want.text {
-							t.Fatalf("%s = %q, error = %v, want %q", name, contents, err, want.text)
+						contents := testutil.ReadFile(t, filename)
+						if string(contents) != want.text {
+							t.Fatalf("%s = %q, want %q", name, contents, want.text)
 						}
 					}
 				}
@@ -969,9 +944,9 @@ func runSwitchedUpdateDepthMatrix(t *testing.T, rootURL string, oldRevision, new
 						t.Fatalf("%s missing: %v", name, err)
 					}
 					if want.text != "" {
-						contents, err := os.ReadFile(filename)
-						if err != nil || string(contents) != want.text {
-							t.Fatalf("%s = %q, error = %v, want %q", name, contents, err, want.text)
+						contents := testutil.ReadFile(t, filename)
+						if string(contents) != want.text {
+							t.Fatalf("%s = %q, want %q", name, contents, want.text)
 						}
 					}
 				}
@@ -990,9 +965,7 @@ func TestLargeCheckoutAndAlternatingUpdates(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	seed := filepath.Join(root, "seed")
 	if err := os.Mkdir(seed, 0o755); err != nil {
 		t.Fatal(err)
@@ -1004,9 +977,7 @@ func TestLargeCheckoutAndAlternatingUpdates(t *testing.T) {
 		}
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk")
 	session := openTestSession(ctx, t, repositoryURL+"/trunk")
 	defer testutil.Close(t, session)
 	working := filepath.Join(root, "working")
@@ -1016,34 +987,30 @@ func TestLargeCheckoutAndAlternatingUpdates(t *testing.T) {
 		t.Fatalf("checkout entries = %d, error = %v", len(entries), err)
 	}
 	author := filepath.Join(root, "author")
-	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/trunk", author).CombinedOutput(); err != nil {
-		t.Fatalf("svn checkout author: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "checkout", "-q", repositoryURL+"/trunk", author)
 	for revision := 2; revision <= 21; revision++ {
 		name := fmt.Sprintf("file-%04d", revision-2)
 		want := fmt.Sprintf("revision %d\n", revision)
 		if err := os.WriteFile(filepath.Join(author, name), []byte(want), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if output, err := exec.Command(svnTool, "commit", "-q", "-m", fmt.Sprintf("revision %d", revision), author).CombinedOutput(); err != nil {
-			t.Fatalf("svn commit r%d: %v\n%s", revision, err, output)
-		}
+		runCommand(t, svnTool, "commit", "-q", "-m", fmt.Sprintf("revision %d", revision), author)
 		if revision%2 == 0 {
 			if _, err := database.Update(ctx, session, working, svn.Revnum(revision), UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 				t.Fatalf("go-svn update r%d: %v", revision, err)
 			}
-		} else if output, err := exec.Command(svnTool, "update", "-q", "-r", fmt.Sprint(revision), working).CombinedOutput(); err != nil {
-			t.Fatalf("svn update r%d: %v\n%s", revision, err, output)
+		} else {
+			runCommand(t, svnTool, "update", "-q", "-r", fmt.Sprint(revision), working)
 		}
-		contents, err := os.ReadFile(filepath.Join(working, name))
-		if err != nil || string(contents) != want {
-			t.Fatalf("working %s at r%d = %q, error = %v", name, revision, contents, err)
+		contents := testutil.ReadFile(t, filepath.Join(working, name))
+		if string(contents) != want {
+			t.Fatalf("working %s at r%d = %q", name, revision, contents)
 		}
 		info, err := database.Info(ctx, working)
 		if err != nil || info.Revision != svn.Revnum(revision) {
 			t.Fatalf("working root at r%d = %#v, error = %v", revision, info, err)
 		}
-		if output, err := exec.Command(svnTool, "status", "-q", working).CombinedOutput(); err != nil || len(output) != 0 {
+		if output, err := testutil.SVNCommand(t.Context(), svnTool, "status", "-q", working).CombinedOutput(); err != nil || len(output) != 0 {
 			t.Fatalf("svn status at r%d: %v\n%s", revision, err, output)
 		}
 	}
@@ -1054,9 +1021,7 @@ func TestCheckoutAndUpdateReferenceCompatible(t *testing.T) {
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	importPath := filepath.Join(root, "import")
 	if err := os.MkdirAll(filepath.Join(importPath, "dir"), 0o755); err != nil {
 		t.Fatal(err)
@@ -1068,38 +1033,32 @@ func TestCheckoutAndUpdateReferenceCompatible(t *testing.T) {
 		t.Fatal(err)
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "initial", importPath, repositoryURL+"/trunk").CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "initial", importPath, repositoryURL+"/trunk")
 	session := openTestSession(context.Background(), t, repositoryURL+"/trunk")
 	defer testutil.Close(t, session)
 	working := filepath.Join(root, "working")
 	database := checkoutTestWorkingCopy(context.Background(), t, session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity})
 	defer testutil.Close(t, database)
-	if contents, err := os.ReadFile(filepath.Join(working, "README")); err != nil || string(contents) != "first\n" {
-		t.Fatalf("README = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, filepath.Join(working, "README")); string(contents) != "first\n" {
+		t.Fatalf("README = %q", contents)
 	}
-	if output, err := exec.Command(svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
+	if output, err := testutil.SVNCommand(t.Context(), svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
 		t.Fatalf("svn status: %v\n%s", err, output)
 	}
 
 	reference := filepath.Join(root, "reference")
-	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/trunk", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn checkout: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "checkout", "-q", repositoryURL+"/trunk", reference)
 	if err := os.WriteFile(filepath.Join(reference, "README"), []byte("second\ncommon\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "update", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "commit", "-q", "-m", "update", reference)
 	if _, err := database.Update(context.Background(), session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	if contents, err := os.ReadFile(filepath.Join(working, "README")); err != nil || string(contents) != "second\ncommon\n" {
-		t.Fatalf("updated README = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, filepath.Join(working, "README")); string(contents) != "second\ncommon\n" {
+		t.Fatalf("updated README = %q", contents)
 	}
-	if output, err := exec.Command(svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
+	if output, err := testutil.SVNCommand(t.Context(), svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
 		t.Fatalf("updated svn status: %v\n%s", err, output)
 	}
 
@@ -1109,32 +1068,26 @@ func TestCheckoutAndUpdateReferenceCompatible(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(reference, "README"), []byte("second\nremote\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "disjoint", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit disjoint: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "commit", "-q", "-m", "disjoint", reference)
 	if _, err := database.Update(context.Background(), session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	if contents, err := os.ReadFile(filepath.Join(working, "README")); err != nil || string(contents) != "local\nremote\n" {
-		t.Fatalf("merged README = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, filepath.Join(working, "README")); string(contents) != "local\nremote\n" {
+		t.Fatalf("merged README = %q", contents)
 	}
 
-	if output, err := exec.Command(svnTool, "update", "-q", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn update reference: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "update", "-q", reference)
 	if err := os.WriteFile(filepath.Join(working, "README"), []byte("mine\nremote\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(reference, "README"), []byte("theirs\nremote\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "conflict", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit conflict: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "commit", "-q", "-m", "conflict", reference)
 	if _, err := database.Update(context.Background(), session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	output, err := exec.Command(svnTool, "status", working).CombinedOutput()
+	output, err := testutil.SVNCommand(t.Context(), svnTool, "status", working).CombinedOutput()
 	if err != nil || len(output) == 0 || output[0] != 'C' {
 		t.Fatalf("conflicted svn status: %v\n%s", err, output)
 	}
@@ -1150,9 +1103,7 @@ func TestSwitchPersistsRepositoryPath(t *testing.T) {
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	repositoryURL := fileURL(t, repository)
 	for _, branch := range []string{"trunk", "b one"} {
 		seed := filepath.Join(root, branch)
@@ -1162,9 +1113,7 @@ func TestSwitchPersistsRepositoryPath(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(seed, "name"), []byte(branch+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if output, err := exec.Command(svnTool, "import", "-q", "-m", branch, seed, repositoryURL+"/"+branch).CombinedOutput(); err != nil {
-			t.Fatalf("svn import %s: %v\n%s", branch, err, output)
-		}
+		runCommand(t, svnTool, "import", "-q", "-m", branch, seed, repositoryURL+"/"+branch)
 	}
 	session := openTestSession(context.Background(), t, repositoryURL+"/trunk")
 	defer testutil.Close(t, session)
@@ -1174,10 +1123,10 @@ func TestSwitchPersistsRepositoryPath(t *testing.T) {
 	if _, err := database.Switch(context.Background(), session, working, repositoryURL+"/b%20one", svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	if contents, err := os.ReadFile(filepath.Join(working, "name")); err != nil || string(contents) != "b one\n" {
-		t.Fatalf("switched contents = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, filepath.Join(working, "name")); string(contents) != "b one\n" {
+		t.Fatalf("switched contents = %q", contents)
 	}
-	output, err := exec.Command(svnTool, "info", "--show-item", "url", working).CombinedOutput()
+	output, err := testutil.SVNCommand(t.Context(), svnTool, "info", "--show-item", "url", working).CombinedOutput()
 	if err != nil || string(output) != repositoryURL+"/b%20one\n" {
 		t.Fatalf("switched URL: %v\n%s", err, output)
 	}
@@ -1188,9 +1137,7 @@ func TestUpdatePropertyConflictReferenceCompatible(t *testing.T) {
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	seed := filepath.Join(root, "seed")
 	if err := os.Mkdir(seed, 0o755); err != nil {
 		t.Fatal(err)
@@ -1199,9 +1146,7 @@ func TestUpdatePropertyConflictReferenceCompatible(t *testing.T) {
 		t.Fatal(err)
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk")
 	session := openTestSession(context.Background(), t, repositoryURL+"/trunk")
 	defer testutil.Close(t, session)
 	working := filepath.Join(root, "working")
@@ -1215,19 +1160,13 @@ func TestUpdatePropertyConflictReferenceCompatible(t *testing.T) {
 		t.Fatal(err)
 	}
 	reference := filepath.Join(root, "reference")
-	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/trunk", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn checkout: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svnTool, "propset", "custom", "theirs", filepath.Join(reference, "file")).CombinedOutput(); err != nil {
-		t.Fatalf("svn propset: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "property", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "checkout", "-q", repositoryURL+"/trunk", reference)
+	runCommand(t, svnTool, "propset", "custom", "theirs", filepath.Join(reference, "file"))
+	runCommand(t, svnTool, "commit", "-q", "-m", "property", reference)
 	if _, err := database.Update(context.Background(), session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	output, err := exec.Command(svnTool, "status", target).CombinedOutput()
+	output, err := testutil.SVNCommand(t.Context(), svnTool, "status", target).CombinedOutput()
 	if err != nil || len(output) < 2 || output[1] != 'C' {
 		t.Fatalf("property conflict status: %v\n%s", err, output)
 	}
@@ -1246,16 +1185,16 @@ func TestUpdatePropertyConflictReferenceCompatible(t *testing.T) {
 	if string(info.BaseProperties["custom"]) != "theirs" || string(info.WorkingProperties["custom"]) != "mine" || info.Conflict == nil || !info.Conflict.Property {
 		t.Fatalf("property conflict info = %#v", info)
 	}
-	if b, err := os.ReadFile(target + ".prej"); err != nil || string(b) != "keep" {
+	if b := testutil.ReadFile(t, target+".prej"); string(b) != "keep" {
 		t.Fatal("overwrote unrelated marker")
 	}
-	if b, err := os.ReadFile(filepath.Join(working, "file.2.prej")); err != nil || !strings.Contains(string(b), "mine|||||||") || !strings.HasPrefix(string(b), "Trying to add new property 'custom'") {
-		t.Fatalf("property reject: %q %v", b, err)
+	if b := testutil.ReadFile(t, filepath.Join(working, "file.2.prej")); !strings.Contains(string(b), "mine|||||||") || !strings.HasPrefix(string(b), "Trying to add new property 'custom'") {
+		t.Fatalf("property reject: %q", b)
 	}
 	if err := database.Resolve(context.Background(), target); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(svnTool, "status", target).CombinedOutput(); err != nil || len(output) < 2 || output[1] != 'M' {
+	if output, err := testutil.SVNCommand(t.Context(), svnTool, "status", target).CombinedOutput(); err != nil || len(output) < 2 || output[1] != 'M' {
 		t.Fatalf("resolved property status: %v\n%s", err, output)
 	}
 }
@@ -1265,9 +1204,7 @@ func TestUpdateTreeConflictReferenceCompatible(t *testing.T) {
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	seed := filepath.Join(root, "seed")
 	if err := os.Mkdir(seed, 0o755); err != nil {
 		t.Fatal(err)
@@ -1276,9 +1213,7 @@ func TestUpdateTreeConflictReferenceCompatible(t *testing.T) {
 		t.Fatal(err)
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk")
 	session := openTestSession(context.Background(), t, repositoryURL+"/trunk")
 	defer testutil.Close(t, session)
 	working := filepath.Join(root, "working")
@@ -1289,19 +1224,15 @@ func TestUpdateTreeConflictReferenceCompatible(t *testing.T) {
 		t.Fatal(err)
 	}
 	reference := filepath.Join(root, "reference")
-	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/trunk", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn checkout: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "checkout", "-q", repositoryURL+"/trunk", reference)
 	if err := os.WriteFile(filepath.Join(reference, "file"), []byte("remote\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "remote edit", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "commit", "-q", "-m", "remote edit", reference)
 	if _, err := database.Update(context.Background(), session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	output, err := exec.Command(svnTool, "status", target).CombinedOutput()
+	output, err := testutil.SVNCommand(t.Context(), svnTool, "status", target).CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("D     C")) {
 		var conflictData []byte
 		_ = database.sql.QueryRow(`SELECT conflict_data FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath='file'`, database.wcID).Scan(&conflictData)
@@ -1321,11 +1252,11 @@ func TestUpdateTreeConflictReferenceCompatible(t *testing.T) {
 	if resolveWithChoiceErr := database.ResolveWithChoice(context.Background(), target, ConflictTheirs); resolveWithChoiceErr != nil {
 		t.Fatal(resolveWithChoiceErr)
 	}
-	contents, err := os.ReadFile(target)
-	if err != nil || string(contents) != "remote\n" {
-		t.Fatalf("resolved incoming contents = %q, error = %v", contents, err)
+	contents := testutil.ReadFile(t, target)
+	if string(contents) != "remote\n" {
+		t.Fatalf("resolved incoming contents = %q", contents)
 	}
-	if output, err := exec.Command(svnTool, "status", target).CombinedOutput(); err != nil || len(output) != 0 {
+	if output, err := testutil.SVNCommand(t.Context(), svnTool, "status", target).CombinedOutput(); err != nil || len(output) != 0 {
 		t.Fatalf("resolved tree status: %v\n%s", err, output)
 	}
 }
@@ -1335,9 +1266,7 @@ func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	seed := filepath.Join(root, "seed")
 	if err := os.Mkdir(seed, 0o755); err != nil {
 		t.Fatal(err)
@@ -1358,9 +1287,7 @@ func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk")
 	session := openTestSession(context.Background(), t, repositoryURL+"/trunk")
 	defer testutil.Close(t, session)
 	working := filepath.Join(root, "working")
@@ -1398,56 +1325,38 @@ func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	reference := filepath.Join(root, "reference")
-	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/trunk", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn checkout: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svnTool, "delete", "-q", filepath.Join(reference, "file")).CombinedOutput(); err != nil {
-		t.Fatalf("svn delete: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svnTool, "delete", "-q", filepath.Join(reference, "directory")).CombinedOutput(); err != nil {
-		t.Fatalf("svn delete directory: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svnTool, "delete", "-q", filepath.Join(reference, "clean-directory")).CombinedOutput(); err != nil {
-		t.Fatalf("svn delete clean directory: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "checkout", "-q", repositoryURL+"/trunk", reference)
+	runCommand(t, svnTool, "delete", "-q", filepath.Join(reference, "file"))
+	runCommand(t, svnTool, "delete", "-q", filepath.Join(reference, "directory"))
+	runCommand(t, svnTool, "delete", "-q", filepath.Join(reference, "clean-directory"))
 	if err := os.WriteFile(filepath.Join(reference, "collision"), []byte("remote add\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(svnTool, "add", "-q", filepath.Join(reference, "collision")).CombinedOutput(); err != nil {
-		t.Fatalf("svn add collision: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "add", "-q", filepath.Join(reference, "collision"))
 	if err := os.Mkdir(filepath.Join(reference, "directory-collision"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(svnTool, "add", "-q", filepath.Join(reference, "directory-collision")).CombinedOutput(); err != nil {
-		t.Fatalf("svn add directory collision: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "add", "-q", filepath.Join(reference, "directory-collision"))
 	if err := os.WriteFile(filepath.Join(reference, "obstruction"), []byte("remote obstruction\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(svnTool, "add", "-q", filepath.Join(reference, "obstruction")).CombinedOutput(); err != nil {
-		t.Fatalf("svn add obstruction: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "add", "-q", filepath.Join(reference, "obstruction"))
 	if err := os.Mkdir(filepath.Join(reference, "directory-obstruction"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(reference, "directory-obstruction", "remote"), []byte("remote\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(svnTool, "add", "-q", filepath.Join(reference, "directory-obstruction")).CombinedOutput(); err != nil {
-		t.Fatalf("svn add directory obstruction: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "delete", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "add", "-q", filepath.Join(reference, "directory-obstruction"))
+	runCommand(t, svnTool, "commit", "-q", "-m", "delete", reference)
 	if _, err := database.Update(context.Background(), session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	contents, err := os.ReadFile(target)
-	if err != nil || string(contents) != "local\n" {
-		t.Fatalf("preserved contents = %q, error = %v", contents, err)
+	contents := testutil.ReadFile(t, target)
+	if string(contents) != "local\n" {
+		t.Fatalf("preserved contents = %q", contents)
 	}
-	output, err := exec.Command(svnTool, "status", target).CombinedOutput()
+	output, err := testutil.SVNCommand(t.Context(), svnTool, "status", target).CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("A  +  C")) {
 		t.Fatalf("tree conflict status: %v\n%s", err, output)
 	}
@@ -1455,11 +1364,11 @@ func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
 	if err != nil || info.Conflict == nil || !info.Conflict.Tree || !info.Copied || info.Schedule != ScheduleAdd {
 		t.Fatalf("tree conflict info = %#v, error = %v", info, err)
 	}
-	contents, err = os.ReadFile(childTarget)
-	if err != nil || string(contents) != "local child\n" {
-		t.Fatalf("preserved child contents = %q, error = %v", contents, err)
+	contents = testutil.ReadFile(t, childTarget)
+	if string(contents) != "local child\n" {
+		t.Fatalf("preserved child contents = %q", contents)
 	}
-	output, err = exec.Command(svnTool, "status", directoryTarget).CombinedOutput()
+	output, err = testutil.SVNCommand(t.Context(), svnTool, "status", directoryTarget).CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("A  +  C")) || !bytes.Contains(output, []byte("M  +")) {
 		t.Fatalf("directory tree conflict status: %v\n%s", err, output)
 	}
@@ -1480,27 +1389,27 @@ func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
 	if cleanRows != 0 {
 		t.Fatalf("clean deleted directory metadata rows = %d", cleanRows)
 	}
-	contents, err = os.ReadFile(collisionTarget)
-	if err != nil || string(contents) != "local add\n" {
-		t.Fatalf("colliding add contents = %q, error = %v", contents, err)
+	contents = testutil.ReadFile(t, collisionTarget)
+	if string(contents) != "local add\n" {
+		t.Fatalf("colliding add contents = %q", contents)
 	}
-	output, err = exec.Command(svnTool, "status", collisionTarget).CombinedOutput()
+	output, err = testutil.SVNCommand(t.Context(), svnTool, "status", collisionTarget).CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("R     C")) {
 		t.Fatalf("add collision status: %v\n%s", err, output)
 	}
-	output, err = exec.Command(svnTool, "status", directoryCollisionTarget).CombinedOutput()
+	output, err = testutil.SVNCommand(t.Context(), svnTool, "status", directoryCollisionTarget).CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("R     C")) {
 		t.Fatalf("directory add collision status: %v\n%s", err, output)
 	}
-	contents, err = os.ReadFile(obstructionTarget)
-	if err != nil || string(contents) != "local obstruction\n" {
-		t.Fatalf("obstruction contents = %q, error = %v", contents, err)
+	contents = testutil.ReadFile(t, obstructionTarget)
+	if string(contents) != "local obstruction\n" {
+		t.Fatalf("obstruction contents = %q", contents)
 	}
-	output, err = exec.Command(svnTool, "status", obstructionTarget).CombinedOutput()
+	output, err = testutil.SVNCommand(t.Context(), svnTool, "status", obstructionTarget).CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("D     C")) {
 		t.Fatalf("obstruction status: %v\n%s", err, output)
 	}
-	output, err = exec.Command(svnTool, "status", directoryObstructionTarget).CombinedOutput()
+	output, err = testutil.SVNCommand(t.Context(), svnTool, "status", directoryObstructionTarget).CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("D     C")) {
 		t.Fatalf("directory obstruction status: %v\n%s", err, output)
 	}
@@ -1527,29 +1436,23 @@ func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
 	if writeFileErr := os.WriteFile(filepath.Join(reference, "forced-obstruction"), []byte("forced remote\n"), 0o644); writeFileErr != nil {
 		t.Fatal(writeFileErr)
 	}
-	if output, err := exec.Command(svnTool, "add", "-q", filepath.Join(reference, "forced-obstruction")).CombinedOutput(); err != nil {
-		t.Fatalf("svn add forced obstruction: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "add", "-q", filepath.Join(reference, "forced-obstruction"))
 	if mkdirErr := os.Mkdir(filepath.Join(reference, "forced-directory-obstruction"), 0o755); mkdirErr != nil {
 		t.Fatal(mkdirErr)
 	}
 	if writeFileErr := os.WriteFile(filepath.Join(reference, "forced-directory-obstruction", "remote"), []byte("remote\n"), 0o644); writeFileErr != nil {
 		t.Fatal(writeFileErr)
 	}
-	if output, err := exec.Command(svnTool, "add", "-q", filepath.Join(reference, "forced-directory-obstruction")).CombinedOutput(); err != nil {
-		t.Fatalf("svn add forced directory obstruction: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "forced obstruction", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit forced obstruction: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "add", "-q", filepath.Join(reference, "forced-directory-obstruction"))
+	runCommand(t, svnTool, "commit", "-q", "-m", "forced obstruction", reference)
 	if _, updateErr := forcedDatabase.Update(context.Background(), session, forcedWorking, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity, Force: true}); updateErr != nil {
 		t.Fatal(updateErr)
 	}
-	contents, err = os.ReadFile(forcedTarget)
-	if err != nil || string(contents) != "forced local\n" {
-		t.Fatalf("forced obstruction contents = %q, error = %v", contents, err)
+	contents = testutil.ReadFile(t, forcedTarget)
+	if string(contents) != "forced local\n" {
+		t.Fatalf("forced obstruction contents = %q", contents)
 	}
-	output, err = exec.Command(svnTool, "status", forcedTarget).CombinedOutput()
+	output, err = testutil.SVNCommand(t.Context(), svnTool, "status", forcedTarget).CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("M       ")) || bytes.Contains(output, []byte("C")) {
 		t.Fatalf("forced obstruction status: %v\n%s", err, output)
 	}
@@ -1561,7 +1464,7 @@ func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
 	if _, updateErr := database.Update(context.Background(), session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); updateErr != nil {
 		t.Fatalf("update with unresolved tree conflicts: %v", updateErr)
 	}
-	output, err = exec.Command(svnTool, "status", collisionTarget).CombinedOutput()
+	output, err = testutil.SVNCommand(t.Context(), svnTool, "status", collisionTarget).CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("R     C")) {
 		t.Fatalf("preserved add collision status: %v\n%s", err, output)
 	}
@@ -1581,9 +1484,7 @@ func TestUpdateEditorUsesLocalCopySource(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	seed := filepath.Join(root, "seed")
 	if err := os.Mkdir(seed, 0o755); err != nil {
 		t.Fatal(err)
@@ -1600,9 +1501,7 @@ func TestUpdateEditorUsesLocalCopySource(t *testing.T) {
 		t.Fatal(err)
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk")
 	session := openTestSession(ctx, t, repositoryURL+"/trunk")
 	defer testutil.Close(t, session)
 	working := filepath.Join(root, "working")
@@ -1652,13 +1551,13 @@ func TestUpdateEditorUsesLocalCopySource(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(working, "source-directory")); !os.IsNotExist(statErr) {
 		t.Fatalf("deleted directory copy source remains: %v", statErr)
 	}
-	actual, err := os.ReadFile(filepath.Join(working, "copy"))
-	if err != nil || !bytes.Equal(actual, contents) {
-		t.Fatalf("copied contents = %q, error = %v", actual, err)
+	actual := testutil.ReadFile(t, filepath.Join(working, "copy"))
+	if !bytes.Equal(actual, contents) {
+		t.Fatalf("copied contents = %q", actual)
 	}
-	actual, err = os.ReadFile(filepath.Join(working, "copied-directory", "child"))
-	if err != nil || !bytes.Equal(actual, childContents) {
-		t.Fatalf("copied child contents = %q, error = %v", actual, err)
+	actual = testutil.ReadFile(t, filepath.Join(working, "copied-directory", "child"))
+	if !bytes.Equal(actual, childContents) {
+		t.Fatalf("copied child contents = %q", actual)
 	}
 }
 
@@ -1668,9 +1567,7 @@ func TestCheckoutRecordsExternalDefinitions(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	seed := filepath.Join(root, "seed")
 	if err := os.MkdirAll(filepath.Join(seed, "main"), 0o755); err != nil {
 		t.Fatal(err)
@@ -1679,20 +1576,12 @@ func TestCheckoutRecordsExternalDefinitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL).CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "seed", seed, repositoryURL)
 	admin := filepath.Join(root, "admin")
-	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL, admin).CombinedOutput(); err != nil {
-		t.Fatalf("svn checkout admin: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "checkout", "-q", repositoryURL, admin)
 	definition := "-r 1 ^/lib@2 ext\n"
-	if output, err := exec.Command(svnTool, "propset", "--", "svn:externals", definition, filepath.Join(admin, "main")).CombinedOutput(); err != nil {
-		t.Fatalf("svn propset externals: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "external", admin).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit external: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "propset", "--", "svn:externals", definition, filepath.Join(admin, "main"))
+	runCommand(t, svnTool, "commit", "-q", "-m", "external", admin)
 	session := openTestSession(ctx, t, repositoryURL+"/main")
 	defer testutil.Close(t, session)
 	working := filepath.Join(root, "working")

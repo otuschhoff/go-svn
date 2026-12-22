@@ -40,7 +40,7 @@ func txnTool(t *testing.T, cmd string, args ...string) string {
 	if _, err := exec.LookPath(cmd); err != nil {
 		t.Skip(cmd + " unavailable")
 	}
-	out, err := exec.Command(cmd, args...).CombinedOutput()
+	out, err := testutil.SVNCommand(t.Context(), cmd, args...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%s %v: %v: %s", cmd, args, err, out)
 	}
@@ -165,8 +165,7 @@ func TestOpenTxnNestedCopies(t *testing.T) {
 		txnTool(t, "svnadmin", "verify", repo)
 		var result [2]revision
 		for i, rev := range []string{"3", "4"} {
-			raw, err := os.ReadFile(filepath.Join(repo, "db/revs/0", rev))
-			txnOK(t, err)
+			raw := testutil.ReadFile(t, filepath.Join(repo, "db/revs/0", rev))
 			ids := strings.Join(identity.FindAllString(string(raw), -1), "\n")
 			_, dump, found := strings.Cut(txnTool(t, "svnadmin", "dump", "-q", "--incremental", "-r", rev, repo), "Node-path:")
 			if !found || ids == "" {
@@ -211,10 +210,18 @@ func TestOpenTxnWriters(t *testing.T) {
 	txnOK(t, err)
 	rd, wr := io.Pipe()
 	done := make(chan error, 1)
-	go func() { err := r.ApplyText(ctx, "/a", rd); rd.CloseWithError(err); done <- err }()
+	go func() {
+		applyErr := r.ApplyText(ctx, "/a", rd)
+		if closeErr := rd.CloseWithError(applyErr); applyErr == nil {
+			applyErr = closeErr
+		}
+		done <- applyErr
+	}()
 	_, err = wr.Write([]byte("ok"))
 	txnOK(t, err)
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestOpenTxnWriters$")
+	executable, err := os.Executable()
+	txnOK(t, err)
+	cmd := exec.CommandContext(ctx, executable, "-test.run=^TestOpenTxnWriters$") //nolint:gosec // Relaunch only this test binary with a fixed test name.
 	cmd.Env = append(os.Environ(), "GO_SVN_TEST_BUSY_REPO="+repo, "GO_SVN_TEST_BUSY_NAME="+tx.Name())
 	out, subErr := cmd.CombinedOutput()
 	err = s.MakeDir(ctx, "/lost")
@@ -311,7 +318,7 @@ func TestOpenTxnApache(t *testing.T) {
 	// Snapshot while pre-commit still owns the transaction, before RA aborts it.
 	txnOK(t, os.WriteFile(filepath.Join(repo, "hooks", "pre-commit"), []byte("#!/bin/sh\ncp -R \"$1\" \"$1.snap\"\nexit 1\n"), 0o755))
 	txnOK(t, os.WriteFile(src, []byte("new"), 0o600))
-	if out, err := exec.Command("svnmucc", "-m", "edit", "-U", "file://"+repo, "cp", "1", "a", "c", "put", src, "c/b", "put", src, "c/new", "mkdir", "m", "propset", "x", "y", "m", "put", src, "m/g").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("E165001")) {
+	if out, err := testutil.SVNCommand(t.Context(), "svnmucc", "-m", "edit", "-U", "file://"+repo, "cp", "1", "a", "c", "put", src, "c/b", "put", src, "c/new", "mkdir", "m", "propset", "x", "y", "m", "put", src, "m/g").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("E165001")) {
 		t.Fatalf("hook: %v %s", err, out)
 	}
 	repo += ".snap"

@@ -122,8 +122,8 @@ func TestCopyFromRepository(t *testing.T) {
 		if infoErr != nil || !info.Copied || info.CopyFromPath != "src/file" || info.CopyFromRevision != 1 {
 			t.Fatalf("%s: %+v %v", name, info, infoErr)
 		}
-		if contents, err := os.ReadFile(file); err != nil || string(contents) != "original" {
-			t.Fatalf("%s: %q %v", name, contents, err)
+		if contents := testutil.ReadFile(t, file); string(contents) != "original" {
+			t.Fatalf("%s: %q", name, contents)
 		}
 	}
 	child := filepath.Join(root, "parent", "copy", "file")
@@ -206,8 +206,8 @@ func TestCommitTargets(t *testing.T) {
 			t.Errorf("%s: want r%d, got %+v, %v", name, want, info, err)
 		}
 	}
-	if contents, err := os.ReadFile(a); err != nil || string(contents) != "later" {
-		t.Fatalf("edit during commit: %q, %v", contents, err)
+	if contents := testutil.ReadFile(t, a); string(contents) != "later" {
+		t.Fatalf("edit during commit: %q", contents)
 	}
 }
 
@@ -342,8 +342,8 @@ func TestRepositoryReadAndMutationSequence(t *testing.T) {
 	if _, exportErr := instance.Export(ctx, rootURL+"/imported", exportDestination, client.ExportOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 6}}}); exportErr != nil {
 		t.Fatal(exportErr)
 	}
-	if content, err := os.ReadFile(filepath.Join(exportDestination, "nested", "script.sh")); err != nil || string(content) != "echo imported\n" {
-		t.Fatalf("exported content=%q error=%v", content, err)
+	if content := testutil.ReadFile(t, filepath.Join(exportDestination, "nested", "script.sh")); string(content) != "echo imported\n" {
+		t.Fatalf("exported content=%q", content)
 	}
 	if _, statErr := os.Stat(filepath.Join(exportDestination, "ignored.tmp")); !os.IsNotExist(statErr) {
 		t.Fatalf("ignored export stat error=%v", statErr)

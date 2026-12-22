@@ -177,12 +177,8 @@ func TestOpenReferenceWorkingCopy(t *testing.T) {
 	}
 	repositoryPath := filepath.Join(t.TempDir(), "repository")
 	workingPath := filepath.Join(t.TempDir(), "working")
-	if output, err := exec.Command(svnadmin, "create", repositoryPath).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svn, "checkout", "--quiet", fileURL(t, repositoryPath), workingPath).CombinedOutput(); err != nil {
-		t.Fatalf("svn checkout: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repositoryPath)
+	runCommand(t, svn, "checkout", "--quiet", fileURL(t, repositoryPath), workingPath)
 	database, err := OpenDatabase(context.Background(), filepath.Join(workingPath, ".svn", "wc.db"), Options{})
 	if err != nil {
 		t.Fatal(err)

@@ -37,8 +37,8 @@ func TestSpecialMerge(t *testing.T) {
 		if _, err := c.Checkout(ctx, repo.URL(), root, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 			t.Fatal(err)
 		}
-		if data, err := os.ReadFile(filepath.Join(root, "file")); err != nil || string(data) != "unknown type" {
-			t.Fatal(string(data), err)
+		if data := testutil.ReadFile(t, filepath.Join(root, "file")); string(data) != "unknown type" {
+			t.Fatal(string(data))
 		}
 	})
 	t.Run("broken-link", func(t *testing.T) {
@@ -109,9 +109,9 @@ func TestMergeRangeAppliesChangesAndRecordsMergeinfo(t *testing.T) {
 		}
 	})
 	for name, want := range map[string]string{"edited": "two\n", "added": "$Revision: 2 $\n"} {
-		contents, err := os.ReadFile(filepath.Join(working, name))
-		if err != nil || string(contents) != want {
-			t.Fatalf("%s = %q, error = %v", name, contents, err)
+		contents := testutil.ReadFile(t, filepath.Join(working, name))
+		if string(contents) != want {
+			t.Fatalf("%s = %q", name, contents)
 		}
 	}
 	if _, statErr := os.Stat(filepath.Join(working, "deleted")); !os.IsNotExist(statErr) {
@@ -191,11 +191,11 @@ func TestMergeRecordsAndResolvesTextConflict(t *testing.T) {
 		t.Fatalf("conflict = %#v, error = %v", description, err)
 	}
 	checkMergeSources(t, instance, file)
-	if got, err := os.ReadFile(file); err != nil || !strings.HasPrefix(string(got), "<<<<<<< .working\r\n") || !strings.Contains(string(got), "||||||| .merge-left.r1\r\n") {
-		t.Errorf("markers: %q %v", got, err)
+	if got := testutil.ReadFile(t, file); !strings.HasPrefix(string(got), "<<<<<<< .working\r\n") || !strings.Contains(string(got), "||||||| .merge-left.r1\r\n") {
+		t.Errorf("markers: %q", got)
 	}
 	resolved := 0
-	if err := instance.ResolveConflicts(ctx, working, svn.DepthInfinity, func(_ context.Context, conflict client.ConflictDescription) (wc.ConflictChoice, error) {
+	if err := instance.ResolveConflicts(ctx, working, svn.DepthInfinity, func(context.Context, client.ConflictDescription) (wc.ConflictChoice, error) {
 		resolved++
 		return wc.ConflictTheirsConflict, nil
 	}); err != nil {
@@ -204,9 +204,9 @@ func TestMergeRecordsAndResolvesTextConflict(t *testing.T) {
 	if resolved != 1 {
 		t.Fatalf("resolved conflicts = %d", resolved)
 	}
-	contents, err := os.ReadFile(file)
-	if err != nil || string(contents) != "theirs\r\n" {
-		t.Fatalf("resolved contents = %q, error = %v", contents, err)
+	contents := testutil.ReadFile(t, file)
+	if string(contents) != "theirs\r\n" {
+		t.Fatalf("resolved contents = %q", contents)
 	}
 }
 
@@ -252,13 +252,13 @@ func TestMergeRecordOnlyDryRunAndReverse(t *testing.T) {
 		if err := instance.Merge(ctx, rootURL+"/source", working, options); err != nil {
 			t.Fatalf("%s merge: %v", name, err)
 		}
-		contents, err := os.ReadFile(filepath.Join(working, "file"))
+		contents := testutil.ReadFile(t, filepath.Join(working, "file"))
 		want := "one\n"
 		if name == "dryReverse" {
 			want = "two\n"
 		}
-		if err != nil || string(contents) != want {
-			t.Fatalf("%s contents = %q, error = %v", name, contents, err)
+		if string(contents) != want {
+			t.Fatalf("%s contents = %q", name, contents)
 		}
 		database, err := wc.Open(ctx, working, wc.Options{})
 		if err != nil {
@@ -360,9 +360,9 @@ func TestMergeTwoSources(t *testing.T) {
 		t.Fatalf("unrelated roots must not record mergeinfo: %+v %v", info, err)
 	}
 	for name, want := range map[string]string{"file": "right\n", "added": "added\n"} {
-		contents, err := os.ReadFile(filepath.Join(working, name))
-		if err != nil || string(contents) != want {
-			t.Fatalf("%s = %q, error = %v", name, contents, err)
+		contents := testutil.ReadFile(t, filepath.Join(working, name))
+		if string(contents) != want {
+			t.Fatalf("%s = %q", name, contents)
 		}
 	}
 }
@@ -470,8 +470,8 @@ func TestUpdateConflictReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("unversioned", func(t *testing.T) {
-		if got, err := os.ReadFile(unversioned); err != nil || string(got) != "keep" {
-			t.Errorf("local: %q %v", got, err)
+		if got := testutil.ReadFile(t, unversioned); string(got) != "keep" {
+			t.Errorf("local: %q", got)
 		}
 		if _, err := os.Stat(filepath.Join(root, "gone", "versioned")); !os.IsNotExist(err) {
 			t.Fatalf("versioned: %v", err)
@@ -487,8 +487,8 @@ func TestUpdateConflictReplay(t *testing.T) {
 		if err != nil || info.Conflict == nil || info.Conflict.WorkingPath != "" {
 			t.Fatalf("binary conflict: %+v %v", info, err)
 		}
-		if got, err := os.ReadFile(bin); err != nil || string(got) != "local" {
-			t.Fatalf("binary: %q %v", got, err)
+		if got := testutil.ReadFile(t, bin); string(got) != "local" {
+			t.Fatalf("binary: %q", got)
 		}
 	})
 	t.Run("skip-conflict", func(t *testing.T) {
@@ -508,8 +508,8 @@ func TestUpdateConflictReplay(t *testing.T) {
 		if _, err := c.Update(ctx, root, 2, opts); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := os.ReadFile(bin); err != nil || string(got) != "incoming" {
-			t.Fatalf("restored: %q %v", got, err)
+		if got := testutil.ReadFile(t, bin); string(got) != "incoming" {
+			t.Fatalf("restored: %q", got)
 		}
 	})
 	t.Run("move", func(t *testing.T) {
@@ -520,12 +520,12 @@ func TestUpdateConflictReplay(t *testing.T) {
 		if err != nil || info.WorkingCopy.Conflict == nil || !info.WorkingCopy.Conflict.Tree {
 			t.Fatalf("missing tree conflict: %+v %v", info, err)
 		}
-		if got, err := os.ReadFile(nested); err != nil || string(got) != "edited" {
-			t.Fatalf("nested: %q %v", got, err)
+		if got := testutil.ReadFile(t, nested); string(got) != "edited" {
+			t.Fatalf("nested: %q", got)
 		}
 		for name, want := range map[string]string{"new": "new", "modified": "preserve"} {
-			if got, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(got) != want {
-				t.Fatalf("%s: %q %v", name, got, err)
+			if got := testutil.ReadFile(t, filepath.Join(dst, name)); string(got) != want {
+				t.Fatalf("%s: %q", name, got)
 			}
 		}
 		if _, err := os.Stat(filepath.Join(dst, "old")); !os.IsNotExist(err) {
@@ -567,8 +567,8 @@ func TestMergeEditor(t *testing.T) {
 		if err := c.Merge(ctx, url+"/src", root, opts); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := os.ReadFile(file); err != nil || string(got) != "second\r\nlocal\r\n" {
-			t.Fatalf("translated %q %v", got, err)
+		if got := testutil.ReadFile(t, file); string(got) != "second\r\nlocal\r\n" {
+			t.Fatalf("translated %q", got)
 		}
 	})
 	for _, mode := range []string{"origin", "absent-dir", "versioned", "delete-edited"} {
@@ -592,8 +592,8 @@ func TestMergeEditor(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode == "origin" {
-				if got, err := os.ReadFile(filepath.Join(root, "sub", "file")); err != nil || string(got) != "new" {
-					t.Fatalf("trim: %q %v", got, err)
+				if got := testutil.ReadFile(t, filepath.Join(root, "sub", "file")); string(got) != "new" {
+					t.Fatalf("trim: %q", got)
 				}
 				return
 			}
@@ -784,8 +784,8 @@ func TestMergeEditor(t *testing.T) {
 		if err := c.Merge(ctx, url+"/src", root, opts); err != nil {
 			t.Fatal(err)
 		}
-		if b, err := os.ReadFile(file); err != nil || string(b) != "mine" {
-			t.Fatalf("binary: %q %v", b, err)
+		if b := testutil.ReadFile(t, file); string(b) != "mine" {
+			t.Fatalf("binary: %q", b)
 		}
 		if d, err := c.DescribeConflict(ctx, file); err != nil || d == nil || !d.Text || d.MinePath != "" {
 			t.Fatalf("conflict: %+v %v", d, err)
@@ -815,8 +815,8 @@ func TestMergeEditor(t *testing.T) {
 		if !resolved {
 			t.Fatal("missing conflict and resolution notifications")
 		}
-		if data, err := os.ReadFile(file); err != nil || string(data) != "mine" {
-			t.Fatalf("unterminated conflict: %q %v", data, err)
+		if data := testutil.ReadFile(t, file); string(data) != "mine" {
+			t.Fatalf("unterminated conflict: %q", data)
 		}
 	})
 	t.Run("stop-and-resume", func(t *testing.T) {
@@ -849,15 +849,15 @@ func TestMergeEditor(t *testing.T) {
 		if mergeErr := c.Merge(ctx, url+"/src", root, opts); mergeErr != nil {
 			t.Fatal(mergeErr)
 		}
-		if data, err := os.ReadFile(file); err != nil || string(data) != "second" {
-			t.Fatalf("resume: %q %v", data, err)
+		if data := testutil.ReadFile(t, file); string(data) != "second" {
+			t.Fatalf("resume: %q", data)
 		}
 		mi, err = c.WorkingCopyMergeinfo(ctx, root, 0)
 		if err != nil || mi.Mergeinfo["/src"].String() != "4-5" {
 			t.Fatalf("resume history: %v %v", mi, err)
 		}
-		if data, err := os.ReadFile(existing); err != nil || string(data) != "unversioned" {
-			t.Fatalf("overwrote marker collision: %q %v", data, err)
+		if data := testutil.ReadFile(t, existing); string(data) != "unversioned" {
+			t.Fatalf("overwrote marker collision: %q", data)
 		}
 	})
 	t.Run("noop-subtree", func(t *testing.T) {
@@ -902,8 +902,8 @@ func TestMergeEditor(t *testing.T) {
 			t.Fatal(err)
 		}
 		merge(2, 5)
-		if got, err := os.ReadFile(file); err != nil || string(got) != "second" {
-			t.Fatalf("subtree content %q: %v", got, err)
+		if got := testutil.ReadFile(t, file); string(got) != "second" {
+			t.Fatalf("subtree content %q", got)
 		}
 		info, err := c.WorkingInfo(ctx, sub)
 		if err != nil {
@@ -951,8 +951,8 @@ func TestMergeEditor(t *testing.T) {
 				if err := c.Merge(ctx, source+"/missing", root, opts); err != nil {
 					t.Fatal(err)
 				}
-				if got, err := os.ReadFile(root); err != nil || string(got) != "old" {
-					t.Fatalf("file reverse: %q, %v", got, err)
+				if got := testutil.ReadFile(t, root); string(got) != "old" {
+					t.Fatalf("file reverse: %q", got)
 				}
 				return
 			}
@@ -973,8 +973,8 @@ func TestMergeEditor(t *testing.T) {
 				if mi.Mergeinfo["/src"].String() != "2" {
 					t.Errorf("unexpected non-inheritable range for unversioned obstruction: %v", mi)
 				}
-				if got, err := os.ReadFile(file); err != nil || string(got) != "mine" {
-					t.Fatalf("obstruction overwritten: %q, %v", got, err)
+				if got := testutil.ReadFile(t, file); string(got) != "mine" {
+					t.Fatalf("obstruction overwritten: %q", got)
 				}
 			case "dry":
 				if _, err := os.Stat(file); !os.IsNotExist(err) {
@@ -1190,9 +1190,9 @@ func TestAutomaticMergeUsesCommonHistoryAndEligibleRevisions(t *testing.T) {
 	if mergeErr := instance.Merge(ctx, rootURL+"/branch", working, client.MergeOptions{Depth: svn.DepthInfinity}); mergeErr != nil {
 		t.Fatal(mergeErr)
 	}
-	contents, err := os.ReadFile(filepath.Join(working, "file"))
-	if err != nil || string(contents) != "changed\n" {
-		t.Fatalf("automatic merge contents = %q, error = %v", contents, err)
+	contents := testutil.ReadFile(t, filepath.Join(working, "file"))
+	if string(contents) != "changed\n" {
+		t.Fatalf("automatic merge contents = %q", contents)
 	}
 }
 
@@ -1232,8 +1232,8 @@ func TestAutomaticMergeDirection(t *testing.T) {
 		t.Fatal(mergeErr)
 	}
 	for name, want := range map[string]string{"f": "later\n", "g": "branch\n"} {
-		if data, err := os.ReadFile(filepath.Join(w, name)); err != nil || string(data) != want {
-			t.Errorf("%s = %q, %v", name, data, err)
+		if data := testutil.ReadFile(t, filepath.Join(w, name)); string(data) != want {
+			t.Errorf("%s = %q", name, data)
 		}
 	}
 	info, err := c.WorkingCopyMergeinfo(ctx, w, 0)
@@ -1352,8 +1352,8 @@ func TestMergeRecordsTreeConflictForIncomingDelete(t *testing.T) {
 	}); resolveConflictsErr != nil || !resolved {
 		t.Fatalf("tree resolution: %v %v", resolved, resolveConflictsErr)
 	}
-	contents, err := os.ReadFile(file)
-	if err != nil || string(contents) != "local\n" {
-		t.Fatalf("local contents = %q, error = %v", contents, err)
+	contents := testutil.ReadFile(t, file)
+	if string(contents) != "local\n" {
+		t.Fatalf("local contents = %q", contents)
 	}
 }

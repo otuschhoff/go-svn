@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -166,7 +165,7 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 	if scanErr := database.sql.QueryRowContext(ctx, `SELECT MAX(revision) FROM NODES_BASE WHERE file_external IS NULL AND presence='normal'`).Scan(&maxRevision); scanErr != nil || maxRevision != 3 {
 		t.Errorf("svnversion max revision = %d, %v", maxRevision, scanErr)
 	}
-	assertRepositoryFile(t, ctx, session, "literal", 3, "literal\n")
+	assertRepositoryFile(ctx, t, session, "literal", 3, "literal\n")
 	if kind, checkPathErr := session.CheckPath(ctx, "directory", 3); checkPathErr != nil || kind != svn.NodeNone {
 		t.Fatalf("moved source kind = %v, error = %v", kind, checkPathErr)
 	}
@@ -237,9 +236,7 @@ func TestCommitDepthMatrixLocal(t *testing.T) {
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	seed := filepath.Join(root, "seed")
 	if err := os.MkdirAll(filepath.Join(seed, "dir"), 0o755); err != nil {
 		t.Fatal(err)
@@ -256,9 +253,7 @@ func TestCommitDepthMatrixLocal(t *testing.T) {
 		}
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk")
 	session := openTestSession(context.Background(), t, repositoryURL+"/trunk")
 	defer testutil.Close(t, session)
 	runCommitDepthMatrix(t, session, 1)
@@ -305,13 +300,13 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 		if err != nil || string(properties["matrix:root"]) != "set" {
 			t.Fatalf("root properties = %#v, error = %v", properties, err)
 		}
-		assertRepositoryFile(t, ctx, session, "root-file", revision, "root base\n")
-		assertRepositoryFile(t, ctx, session, "dir/child", revision, "child base\n")
+		assertRepositoryFile(ctx, t, session, "root-file", revision, "root base\n")
+		assertRepositoryFile(ctx, t, session, "dir/child", revision, "child base\n")
 	})
 	t.Run("files-direct-file", func(t *testing.T) {
 		commit(t, svn.DepthFiles)
-		assertRepositoryFile(t, ctx, session, "root-file", revision, "root changed\n")
-		assertRepositoryFile(t, ctx, session, "dir/child", revision, "child base\n")
+		assertRepositoryFile(ctx, t, session, "root-file", revision, "root changed\n")
+		assertRepositoryFile(ctx, t, session, "dir/child", revision, "child base\n")
 	})
 	t.Run("immediates-directory-properties", func(t *testing.T) {
 		commit(t, svn.DepthImmediates)
@@ -319,11 +314,11 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 		if err != nil || string(properties["matrix:dir"]) != "set" {
 			t.Fatalf("directory properties = %#v, error = %v", properties, err)
 		}
-		assertRepositoryFile(t, ctx, session, "dir/child", revision, "child base\n")
+		assertRepositoryFile(ctx, t, session, "dir/child", revision, "child base\n")
 	})
 	t.Run("infinity-nested-file", func(t *testing.T) {
 		commit(t, svn.DepthInfinity)
-		assertRepositoryFile(t, ctx, session, "dir/child", revision, "child changed\n")
+		assertRepositoryFile(ctx, t, session, "dir/child", revision, "child changed\n")
 		for name, want := range map[string]svn.Revnum{"": revision - 3, "root-file": revision - 2, "dir": revision - 1, "dir/child": revision} {
 			info, err := database.Info(ctx, filepath.Join(working, name))
 			if err != nil || info.Revision != want {
@@ -358,8 +353,8 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			RevisionProperties: svn.Props{"svn:log": []byte("selected changelist")}, Depth: svn.DepthInfinity,
 			Changelists: []string{"commit-now"}, KeepChangelists: true,
 		})
-		assertRepositoryFile(t, ctx, session, "selected", revision, "selected one\n")
-		assertRepositoryFile(t, ctx, session, "excluded", revision, "excluded base\n")
+		assertRepositoryFile(ctx, t, session, "selected", revision, "selected one\n")
+		assertRepositoryFile(ctx, t, session, "excluded", revision, "excluded base\n")
 		info, err := database.Info(ctx, selected)
 		if err != nil || info.Changelist != "commit-now" {
 			t.Fatalf("selected info = %#v, error = %v", info, err)
@@ -372,7 +367,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 		commitTarget(t, selected, CommitOptions{
 			RevisionProperties: svn.Props{"svn:log": []byte("single target")}, Depth: svn.DepthEmpty,
 		})
-		assertRepositoryFile(t, ctx, session, "selected", revision, "selected two\n")
+		assertRepositoryFile(ctx, t, session, "selected", revision, "selected two\n")
 		info, err := database.Info(ctx, selected)
 		if err != nil || info.Changelist != "" {
 			t.Fatalf("selected info = %#v, error = %v", info, err)
@@ -383,7 +378,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			RevisionProperties: svn.Props{"svn:log": []byte("deferred changelist")}, Depth: svn.DepthInfinity,
 			Changelists: []string{"commit-later"},
 		})
-		assertRepositoryFile(t, ctx, session, "excluded", revision, "excluded one\n")
+		assertRepositoryFile(ctx, t, session, "excluded", revision, "excluded one\n")
 		info, err := database.Info(ctx, excluded)
 		if err != nil || info.Changelist != "" {
 			t.Fatalf("excluded info = %#v, error = %v", info, err)
@@ -398,7 +393,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, added, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("add file")}, Depth: svn.DepthEmpty})
-		assertRepositoryFile(t, ctx, session, "added", revision, "added\n")
+		assertRepositoryFile(ctx, t, session, "added", revision, "added\n")
 	})
 	t.Run("add-directory", func(t *testing.T) {
 		addedDirectory := filepath.Join(working, "added-directory")
@@ -413,7 +408,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, addedDirectory, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("add directory")}, Depth: svn.DepthInfinity})
-		assertRepositoryFile(t, ctx, session, "added-directory/child", revision, "added child\n")
+		assertRepositoryFile(ctx, t, session, "added-directory/child", revision, "added child\n")
 	})
 	t.Run("delete-file", func(t *testing.T) {
 		if err := database.Delete(ctx, excluded, DeleteOptions{}); err != nil {
@@ -430,7 +425,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, copied, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("copy file")}, Depth: svn.DepthEmpty})
-		assertRepositoryFile(t, ctx, session, "copied", revision, "root changed\n")
+		assertRepositoryFile(ctx, t, session, "copied", revision, "root changed\n")
 	})
 	moved := filepath.Join(working, "moved")
 	t.Run("move-directory", func(t *testing.T) {
@@ -442,7 +437,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, working, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("move directory")}, Depth: svn.DepthInfinity})
-		assertRepositoryFile(t, ctx, session, "moved/child", revision, "child changed\n")
+		assertRepositoryFile(ctx, t, session, "moved/child", revision, "child changed\n")
 		if kind, err := session.CheckPath(ctx, "dir", revision); err != nil || kind != svn.NodeNone {
 			t.Fatalf("moved source kind = %v, error = %v", kind, err)
 		}
@@ -458,7 +453,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, copied, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("replace file")}, Depth: svn.DepthEmpty})
-		assertRepositoryFile(t, ctx, session, "copied", revision, "replacement\n")
+		assertRepositoryFile(ctx, t, session, "copied", revision, "replacement\n")
 	})
 	t.Run("set-file-property", func(t *testing.T) {
 		if err := database.SetProperty(ctx, rootFile, "matrix:file", []byte("set"), false); err != nil {
@@ -492,7 +487,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, empty, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("empty file")}, Depth: svn.DepthEmpty})
-		assertRepositoryFile(t, ctx, session, "empty", revision, "")
+		assertRepositoryFile(ctx, t, session, "empty", revision, "")
 	})
 	t.Run("add-file-with-property", func(t *testing.T) {
 		propertyFile := filepath.Join(working, "property-file")
@@ -537,7 +532,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, spaced, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("space path")}, Depth: svn.DepthEmpty})
-		assertRepositoryFile(t, ctx, session, "path with space", revision, "space\n")
+		assertRepositoryFile(ctx, t, session, "path with space", revision, "space\n")
 	})
 	t.Run("modify-multiple-files", func(t *testing.T) {
 		if err := os.WriteFile(rootFile, []byte("root multiple\n"), 0o644); err != nil {
@@ -547,8 +542,8 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, working, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("multiple files")}, Depth: svn.DepthFiles})
-		assertRepositoryFile(t, ctx, session, "root-file", revision, "root multiple\n")
-		assertRepositoryFile(t, ctx, session, "selected", revision, "selected multiple\n")
+		assertRepositoryFile(ctx, t, session, "root-file", revision, "root multiple\n")
+		assertRepositoryFile(ctx, t, session, "selected", revision, "selected multiple\n")
 	})
 	copiedDirectory := filepath.Join(working, "copied-directory")
 	t.Run("copy-directory", func(t *testing.T) {
@@ -556,7 +551,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, copiedDirectory, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("copy directory")}, Depth: svn.DepthInfinity})
-		assertRepositoryFile(t, ctx, session, "copied-directory/child", revision, "child changed\n")
+		assertRepositoryFile(ctx, t, session, "copied-directory/child", revision, "child changed\n")
 	})
 	t.Run("delete-directory", func(t *testing.T) {
 		if err := database.Delete(ctx, copiedDirectory, DeleteOptions{}); err != nil {
@@ -584,7 +579,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, working, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("move file")}, Depth: svn.DepthInfinity})
-		assertRepositoryFile(t, ctx, session, "moved-file", revision, "added\n")
+		assertRepositoryFile(ctx, t, session, "moved-file", revision, "added\n")
 		if kind, err := session.CheckPath(ctx, "added", revision); err != nil || kind != svn.NodeNone {
 			t.Fatalf("moved file source kind = %v, error = %v", kind, err)
 		}
@@ -607,7 +602,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, rootFile, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("normalize eol")}, Depth: svn.DepthEmpty})
-		assertRepositoryFile(t, ctx, session, "root-file", revision, "one\ntwo\n")
+		assertRepositoryFile(ctx, t, session, "root-file", revision, "one\ntwo\n")
 	})
 	t.Run("contract-keyword", func(t *testing.T) {
 		if err := database.SetProperty(ctx, rootFile, "svn:keywords", []byte("Rev"), false); err != nil {
@@ -617,7 +612,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, rootFile, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("contract keyword")}, Depth: svn.DepthEmpty})
-		assertRepositoryFile(t, ctx, session, "root-file", revision, "$Rev$\nkeyword\n")
+		assertRepositoryFile(ctx, t, session, "root-file", revision, "$Rev$\nkeyword\n")
 	})
 	special := filepath.Join(working, "special")
 	t.Run("modify-special-file", func(t *testing.T) {
@@ -631,7 +626,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, special, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("modify special")}, Depth: svn.DepthEmpty})
-		assertRepositoryFile(t, ctx, session, "special", revision, "link selected")
+		assertRepositoryFile(ctx, t, session, "special", revision, "link selected")
 	})
 	t.Run("replace-special-with-file", func(t *testing.T) {
 		if symlinkErr != nil {
@@ -647,7 +642,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, special, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("replace special")}, Depth: svn.DepthEmpty})
-		assertRepositoryFile(t, ctx, session, "special", revision, "regular replacement\n")
+		assertRepositoryFile(ctx, t, session, "special", revision, "regular replacement\n")
 		_, properties, err := session.GetFile(ctx, "special", revision, nil, true)
 		if err != nil {
 			t.Fatal(err)
@@ -666,7 +661,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, binary, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("binary")}, Depth: svn.DepthEmpty})
-		assertRepositoryFile(t, ctx, session, "binary", revision, contents)
+		assertRepositoryFile(ctx, t, session, "binary", revision, contents)
 	})
 	t.Run("add-large-file", func(t *testing.T) {
 		large := filepath.Join(working, "large")
@@ -678,7 +673,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatal(err)
 		}
 		commitTarget(t, large, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("large")}, Depth: svn.DepthEmpty})
-		assertRepositoryFile(t, ctx, session, "large", revision, contents)
+		assertRepositoryFile(ctx, t, session, "large", revision, contents)
 	})
 	t.Run("modify-directory-property", func(t *testing.T) {
 		if err := database.SetProperty(ctx, moved, "matrix:dir", []byte("changed"), false); err != nil {
@@ -746,7 +741,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			}
 		}
 		commitTarget(t, depthDirectory, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("add depth directory")}, Depth: svn.DepthInfinity})
-		assertRepositoryFile(t, ctx, session, "depth-directory/nested/child", revision, "nested base\n")
+		assertRepositoryFile(ctx, t, session, "depth-directory/nested/child", revision, "nested base\n")
 	})
 	if err := os.WriteFile(depthDirect, []byte("direct changed\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -756,12 +751,12 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 	}
 	t.Run("directory-files-depth", func(t *testing.T) {
 		commitTarget(t, depthDirectory, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("directory files depth")}, Depth: svn.DepthFiles})
-		assertRepositoryFile(t, ctx, session, "depth-directory/direct", revision, "direct changed\n")
-		assertRepositoryFile(t, ctx, session, "depth-directory/nested/child", revision, "nested base\n")
+		assertRepositoryFile(ctx, t, session, "depth-directory/direct", revision, "direct changed\n")
+		assertRepositoryFile(ctx, t, session, "depth-directory/nested/child", revision, "nested base\n")
 	})
 	t.Run("directory-infinity-depth", func(t *testing.T) {
 		commitTarget(t, depthDirectory, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("directory infinity depth")}, Depth: svn.DepthInfinity})
-		assertRepositoryFile(t, ctx, session, "depth-directory/nested/child", revision, "nested changed\n")
+		assertRepositoryFile(ctx, t, session, "depth-directory/nested/child", revision, "nested changed\n")
 	})
 	t.Run("reject-inconsistent-eol", func(t *testing.T) {
 		if err := database.SetProperty(ctx, selected, "svn:eol-style", []byte("LF"), false); err != nil {
@@ -825,7 +820,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 	})
 }
 
-func assertRepositoryFile(t *testing.T, ctx context.Context, session ra.Session, name string, revision svn.Revnum, want string) {
+func assertRepositoryFile(ctx context.Context, t *testing.T, session ra.Session, name string, revision svn.Revnum, want string) {
 	t.Helper()
 	var contents bytes.Buffer
 	if _, _, err := session.GetFile(ctx, name, revision, &contents, false); err != nil || contents.String() != want {
@@ -838,9 +833,7 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	seed := filepath.Join(root, "seed")
 	if err := os.Mkdir(seed, 0o755); err != nil {
 		t.Fatal(err)
@@ -857,9 +850,7 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk")
 	session := openTestSession(context.Background(), t, repositoryURL+"/trunk")
 	defer testutil.Close(t, session)
 	working := filepath.Join(root, "working")
@@ -970,19 +961,17 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 	if readErr != nil || string(pristineContents) != "$Rev$\r\nchanged\r\n" {
 		t.Fatalf("translated pristine = %q, error = %v", pristineContents, readErr)
 	}
-	if workingContents, err := os.ReadFile(translated); err != nil || string(workingContents) != "$Rev: 2 $\r\nchanged\r\n" {
-		t.Fatalf("translated working file = %q, error = %v", workingContents, err)
+	if workingContents := testutil.ReadFile(t, translated); string(workingContents) != "$Rev: 2 $\r\nchanged\r\n" {
+		t.Fatalf("translated working file = %q", workingContents)
 	}
 	if kind, checkPathErr := session.CheckPath(context.Background(), "deleted", 2); checkPathErr != nil || kind != svn.NodeNone {
 		t.Fatalf("deleted kind = %v, error = %v", kind, checkPathErr)
 	}
-	if output, err := exec.Command(svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
-		difference, _ := exec.Command(svnTool, "diff", translated).CombinedOutput()
-		t.Fatalf("svn status after commit: %v\n%s\nsvn diff:\n%s", err, output, difference)
+	if output, combinedOutputErr := testutil.SVNCommand(t.Context(), svnTool, "status", working).CombinedOutput(); combinedOutputErr != nil || len(output) != 0 {
+		difference, _ := testutil.SVNCommand(t.Context(), svnTool, "diff", translated).CombinedOutput()
+		t.Fatalf("svn status after commit: %v\n%s\nsvn diff:\n%s", combinedOutputErr, output, difference)
 	}
-	if output, err := exec.Command(svnadmin, "verify", "-q", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin verify: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "verify", "-q", repository)
 
 	if copyErr := database.Copy(context.Background(), modified, filepath.Join(working, "copied")); copyErr != nil {
 		t.Fatal(copyErr)
@@ -1008,8 +997,8 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 	if kind, checkPathErr := session.CheckPath(context.Background(), "directory", 3); checkPathErr != nil || kind != svn.NodeNone {
 		t.Fatalf("moved source kind = %v, error = %v", kind, checkPathErr)
 	}
-	if output, err := exec.Command(svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
-		t.Fatalf("svn status after copy/move commit: %v\n%s", err, output)
+	if output, combinedOutputErr := testutil.SVNCommand(t.Context(), svnTool, "status", working).CombinedOutput(); combinedOutputErr != nil || len(output) != 0 {
+		t.Fatalf("svn status after copy/move commit: %v\n%s", combinedOutputErr, output)
 	}
 	replaced := filepath.Join(working, "copied")
 	if deleteErr := database.Delete(context.Background(), replaced, DeleteOptions{}); deleteErr != nil {
@@ -1034,8 +1023,8 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 	if _, _, getFileErr := session.GetFile(context.Background(), "copied", 4, &replacement, false); getFileErr != nil || replacement.String() != "replacement\n" {
 		t.Fatalf("repository replacement = %q, error = %v", replacement.String(), getFileErr)
 	}
-	if output, err := exec.Command(svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
-		t.Fatalf("svn status after replacement commit: %v\n%s", err, output)
+	if output, combinedOutputErr := testutil.SVNCommand(t.Context(), svnTool, "status", working).CombinedOutput(); combinedOutputErr != nil || len(output) != 0 {
+		t.Fatalf("svn status after replacement commit: %v\n%s", combinedOutputErr, output)
 	}
 	if writeFileErr := os.WriteFile(eol, []byte("root depth\n"), 0o644); writeFileErr != nil {
 		t.Fatal(writeFileErr)
@@ -1059,8 +1048,8 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 			t.Fatalf("files-depth repository %s = %q, error = %v", name, contents.String(), getFileErr)
 		}
 	}
-	if output, err := exec.Command(svnTool, "status", working).CombinedOutput(); err != nil || !bytes.Contains(output, []byte("M       "+nested)) || bytes.Contains(output, []byte("M       "+eol)) {
-		t.Fatalf("files-depth status: %v\n%s", err, output)
+	if output, combinedOutputErr := testutil.SVNCommand(t.Context(), svnTool, "status", working).CombinedOutput(); combinedOutputErr != nil || !bytes.Contains(output, []byte("M       "+nested)) || bytes.Contains(output, []byte("M       "+eol)) {
+		t.Fatalf("files-depth status: %v\n%s", combinedOutputErr, output)
 	}
 	info, err = database.Commit(context.Background(), session, working, CommitOptions{
 		RevisionProperties: svn.Props{"svn:log": []byte("infinity depth")}, Depth: svn.DepthInfinity,
@@ -1071,8 +1060,8 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 	if info.Revision != 6 {
 		t.Fatalf("infinity-depth revision = %d", info.Revision)
 	}
-	if output, err := exec.Command(svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
-		t.Fatalf("svn status after depth commits: %v\n%s", err, output)
+	if output, combinedOutputErr := testutil.SVNCommand(t.Context(), svnTool, "status", working).CombinedOutput(); combinedOutputErr != nil || len(output) != 0 {
+		t.Fatalf("svn status after depth commits: %v\n%s", combinedOutputErr, output)
 	}
 	var lock *svn.Lock
 	if lockErr := session.Lock(context.Background(), map[string]svn.Revnum{"moved/child": 6}, "commit lock", false, func(_ string, value *svn.Lock, callbackErr error) error {
@@ -1135,9 +1124,7 @@ func TestCommitChangelistFiltering(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	seed := filepath.Join(root, "seed")
 	if err := os.Mkdir(seed, 0o755); err != nil {
 		t.Fatal(err)
@@ -1148,9 +1135,7 @@ func TestCommitChangelistFiltering(t *testing.T) {
 		}
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk")
 	session := openTestSession(ctx, t, repositoryURL+"/trunk")
 	defer testutil.Close(t, session)
 	working := filepath.Join(root, "working")
@@ -1212,15 +1197,11 @@ func TestCommitChangelistFiltering(t *testing.T) {
 		t.Fatalf("preserved excluded changelist = %q, error = %v", excludedInfo.Changelist, err)
 	}
 	reference := filepath.Join(root, "reference")
-	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/trunk", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn checkout reference: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "checkout", "-q", repositoryURL+"/trunk", reference)
 	if writeFileErr := os.WriteFile(filepath.Join(reference, "excluded"), []byte("repository change\n"), 0o644); writeFileErr != nil {
 		t.Fatal(writeFileErr)
 	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "concurrent", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit concurrent: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "commit", "-q", "-m", "concurrent", reference)
 	_, err = database.Commit(ctx, session, working, CommitOptions{
 		RevisionProperties: svn.Props{"svn:log": []byte("stale")}, Depth: svn.DepthInfinity,
 		Changelists: []string{"later"},
@@ -1228,9 +1209,9 @@ func TestCommitChangelistFiltering(t *testing.T) {
 	if !errors.Is(err, svn.ErrFSOutOfDate) && !errors.Is(err, svn.ErrFSTxnOutOfDate) && !errors.Is(err, svn.ErrFSConflict) {
 		t.Fatalf("out-of-date commit error = %v", err)
 	}
-	contents, readErr := os.ReadFile(excluded)
-	if readErr != nil || string(contents) != "excluded one\n" {
-		t.Fatalf("local contents after failed commit = %q, error = %v", contents, readErr)
+	contents := testutil.ReadFile(t, excluded)
+	if string(contents) != "excluded one\n" {
+		t.Fatalf("local contents after failed commit = %q", contents)
 	}
 	if writeFileErr := os.WriteFile(selected, []byte("local after delete\n"), 0o644); writeFileErr != nil {
 		t.Fatal(writeFileErr)
@@ -1238,12 +1219,8 @@ func TestCommitChangelistFiltering(t *testing.T) {
 	if setChangelistErr := database.SetChangelist(ctx, selected, "delete-case"); setChangelistErr != nil {
 		t.Fatal(setChangelistErr)
 	}
-	if output, err := exec.Command(svnTool, "delete", "-q", filepath.Join(reference, "selected")).CombinedOutput(); err != nil {
-		t.Fatalf("svn delete concurrent target: %v\n%s", err, output)
-	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "concurrent delete", reference).CombinedOutput(); err != nil {
-		t.Fatalf("svn commit concurrent delete: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "delete", "-q", filepath.Join(reference, "selected"))
+	runCommand(t, svnTool, "commit", "-q", "-m", "concurrent delete", reference)
 	_, err = database.Commit(ctx, session, working, CommitOptions{
 		RevisionProperties: svn.Props{"svn:log": []byte("stale after delete")}, Depth: svn.DepthInfinity,
 		Changelists: []string{"delete-case"},
@@ -1252,8 +1229,8 @@ func TestCommitChangelistFiltering(t *testing.T) {
 	if !errors.Is(err, svn.ErrFSNotFound) {
 		t.Fatalf("concurrently deleted commit error = %v", err)
 	}
-	contents, readErr = os.ReadFile(selected)
-	if readErr != nil || string(contents) != "local after delete\n" {
-		t.Fatalf("local deleted-target contents = %q, error = %v", contents, readErr)
+	contents = testutil.ReadFile(t, selected)
+	if string(contents) != "local after delete\n" {
+		t.Fatalf("local deleted-target contents = %q", contents)
 	}
 }

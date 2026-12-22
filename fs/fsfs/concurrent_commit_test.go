@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -81,7 +82,7 @@ func concurrentCommits(t *testing.T, separate bool) {
 		}
 	})
 	if binary, err := exec.LookPath("svnadmin"); err == nil {
-		out, err := exec.CommandContext(ctx, binary, "verify", "-q", shared.Path()).CombinedOutput()
+		out, err := testutil.SVNCommand(ctx, binary, "verify", "-q", shared.Path()).CombinedOutput()
 		if err != nil {
 			t.Errorf("svnadmin verify: %v\n%s", err, out)
 		}

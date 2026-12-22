@@ -300,7 +300,7 @@ func TestRepCacheConcurrentApache(t *testing.T) {
 		defer close(done)
 		for j := range 5 {
 			target := fmt.Sprintf("file://%s/f0-%d", f.path, j)
-			cmd := exec.CommandContext(ctx, "svnmucc", "-m", "add", "put", file, target, "propset", "unique", target, target)
+			cmd := testutil.SVNCommand(ctx, "svnmucc", "-m", "add", "put", file, target, "propset", "unique", target, target)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Errorf("%v: %s", err, out)
 				return
@@ -313,7 +313,7 @@ func TestRepCacheConcurrentApache(t *testing.T) {
 		cacheCommit(t, f, []byte(fmt.Sprint(j)), fmt.Sprintf("/unique%d", j))
 	}
 	<-done
-	if out, err := exec.CommandContext(ctx, "svnadmin", "verify", "-q", f.path).CombinedOutput(); err != nil {
+	if out, err := testutil.SVNCommand(ctx, "svnadmin", "verify", "-q", f.path).CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
 	for i := range 2 {

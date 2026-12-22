@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -63,7 +64,7 @@ func TestApachePermanentIDs(t *testing.T) {
 		if _, err := exec.LookPath("svnlook"); err != nil {
 			t.Skip("svnlook not on PATH")
 		}
-		out, err := exec.Command("svnlook", "tree", "--show-ids", "--full-paths", fs.Path()).CombinedOutput()
+		out, err := testutil.SVNCommand(t.Context(), "svnlook", "tree", "--show-ids", "--full-paths", fs.Path()).CombinedOutput()
 		if err != nil {
 			t.Fatalf("svnlook: %v\n%s", err, out)
 		}
@@ -98,7 +99,7 @@ func TestMergeApacheRevision(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			run := func(tool string, args ...string) {
 				t.Helper()
-				if out, err := exec.Command(tool, args...).CombinedOutput(); err != nil {
+				if out, err := testutil.SVNCommand(t.Context(), tool, args...).CombinedOutput(); err != nil {
 					t.Fatalf("%s %v: %v\n%s", tool, args, err, out)
 				}
 			}
@@ -116,22 +117,15 @@ func TestMergeApacheRevision(t *testing.T) {
 			if tc.name == "mixed-history" {
 				// r10 is the first revision whose base-36 and decimal spellings differ.
 				for rev := svn.Revnum(1); rev <= 10; rev++ {
-					seed, beginTxnErr := fs.BeginTxn(ctx, rev-1)
-					if beginTxnErr != nil {
-						t.Fatal(beginTxnErr)
-					}
+					seed, beginErr := fs.BeginTxn(ctx, rev-1)
+					txnOK(t, beginErr)
 					if rev == 10 {
-						r, rootErr := seed.Root(ctx)
-						if rootErr != nil {
-							t.Fatal(rootErr)
-						}
-						if mkdirErr := r.MakeDir(ctx, "/seed"); mkdirErr != nil {
-							t.Fatal(mkdirErr)
-						}
+						root, rootErr := seed.Root(ctx)
+						txnOK(t, rootErr)
+						txnOK(t, root.MakeDir(ctx, "/seed"))
 					}
-					if _, commitErr := seed.Commit(ctx, nil, false); commitErr != nil {
-						t.Fatal(commitErr)
-					}
+					_, commitErr := seed.Commit(ctx, nil, false)
+					txnOK(t, commitErr)
 				}
 			}
 			base, err := fs.YoungestRevision(ctx)

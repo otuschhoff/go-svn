@@ -13,6 +13,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -29,8 +30,8 @@ func TestTransactionLifecycleWithSVNAdmin(t *testing.T) {
 		t.Skip("svnadmin is not installed")
 	}
 	repositoryPath := filepath.Join(t.TempDir(), "repository")
-	if output, err := exec.Command(svnadmin, "create", repositoryPath).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
+	if output, combinedOutputErr := testutil.SVNCommand(t.Context(), svnadmin, "create", repositoryPath).CombinedOutput(); combinedOutputErr != nil {
+		t.Fatalf("svnadmin create: %v\n%s", combinedOutputErr, output)
 	}
 	filesystem, err := Open(context.Background(), repositoryPath)
 	if err != nil {
@@ -41,7 +42,7 @@ func TestTransactionLifecycleWithSVNAdmin(t *testing.T) {
 		t.Fatal(err)
 	}
 	transaction := transactionValue.(*Transaction)
-	output, err := exec.Command(svnadmin, "lstxns", repositoryPath).CombinedOutput()
+	output, err := testutil.SVNCommand(t.Context(), svnadmin, "lstxns", repositoryPath).CombinedOutput()
 	if err != nil || strings.TrimSpace(string(output)) != transaction.Name() {
 		t.Fatalf("svnadmin lstxns: %v, output %q", err, output)
 	}
@@ -55,7 +56,7 @@ func TestTransactionLifecycleWithSVNAdmin(t *testing.T) {
 	if abortErr := transaction.Abort(context.Background()); abortErr != nil {
 		t.Fatal(abortErr)
 	}
-	output, err = exec.Command(svnadmin, "lstxns", repositoryPath).CombinedOutput()
+	output, err = testutil.SVNCommand(t.Context(), svnadmin, "lstxns", repositoryPath).CombinedOutput()
 	if err != nil || strings.TrimSpace(string(output)) != "" {
 		t.Fatalf("svnadmin lstxns after abort: %v, output %q", err, output)
 	}
@@ -99,10 +100,10 @@ func TestLiveTransactionWithSVNLook(t *testing.T) {
 			if err := root.ApplyText(context.Background(), "/project/readme", bytes.NewReader(content)); err != nil {
 				t.Fatal(err)
 			}
-			if output, err := exec.Command(svnlook, "tree", "-t", transaction.Name(), repositoryPath).CombinedOutput(); err != nil || !strings.Contains(string(output), "readme") {
+			if output, err := testutil.SVNCommand(t.Context(), svnlook, "tree", "-t", transaction.Name(), repositoryPath).CombinedOutput(); err != nil || !strings.Contains(string(output), "readme") {
 				t.Fatalf("svnlook tree: %v\n%s", err, output)
 			}
-			if output, err := exec.Command(svnlook, "cat", "-t", transaction.Name(), repositoryPath, "project/readme").CombinedOutput(); err != nil || !bytes.Equal(output, content) {
+			if output, err := testutil.SVNCommand(t.Context(), svnlook, "cat", "-t", transaction.Name(), repositoryPath, "project/readme").CombinedOutput(); err != nil || !bytes.Equal(output, content) {
 				t.Fatalf("svnlook cat: %v, content %q", err, output)
 			}
 		})
@@ -203,8 +204,8 @@ func TestCommitLogicalRevisionWithSVNAdmin(t *testing.T) {
 		t.Skip("svnadmin is not installed")
 	}
 	repositoryPath := filepath.Join(t.TempDir(), "repository")
-	if output, err := exec.Command(svnadmin, "create", repositoryPath).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
+	if output, combinedOutputErr := testutil.SVNCommand(t.Context(), svnadmin, "create", repositoryPath).CombinedOutput(); combinedOutputErr != nil {
+		t.Fatalf("svnadmin create: %v\n%s", combinedOutputErr, output)
 	}
 	filesystem, err := Open(context.Background(), repositoryPath)
 	if err != nil {
@@ -297,9 +298,9 @@ func TestCommitLogicalRevisionWithSVNAdmin(t *testing.T) {
 	if err := secondRevisionRoot.FileContents(context.Background(), "/project/hello.txt", &actual); err != nil || !bytes.Equal(actual.Bytes(), replacement) {
 		t.Fatalf("replacement content = %q, error = %v", actual.Bytes(), err)
 	}
-	if output, err := exec.Command(svnadmin, "verify", repositoryPath).CombinedOutput(); err != nil {
-		indexOutput, _ := exec.Command("svnfsfs", "dump-index", repositoryPath, "-r", "1").CombinedOutput()
-		treeOutput, _ := exec.Command("svnlook", "tree", repositoryPath, "-r", "1").CombinedOutput()
+	if output, err := testutil.SVNCommand(t.Context(), svnadmin, "verify", repositoryPath).CombinedOutput(); err != nil {
+		indexOutput, _ := testutil.SVNCommand(t.Context(), "svnfsfs", "dump-index", repositoryPath, "-r", "1").CombinedOutput()
+		treeOutput, _ := testutil.SVNCommand(t.Context(), "svnlook", "tree", repositoryPath, "-r", "1").CombinedOutput()
 		revisionData, _ := os.ReadFile(filesystem.unpackedRevisionPath(1))
 		footer, _ := parseLogicalFooter(revisionData)
 		t.Fatalf("svnadmin verify: %v\n%s\nsvnfsfs dump-index:\n%s\nsvnlook tree:\n%s\nrevision data:\n%s\nindexes: %x", err, output, indexOutput, treeOutput, revisionData[:footer.l2pOffset], revisionData[footer.l2pOffset:])
@@ -312,8 +313,8 @@ func TestCommitPhysicalRevisionWithSVNAdmin(t *testing.T) {
 		t.Skip("svnadmin is not installed")
 	}
 	repositoryPath := filepath.Join(t.TempDir(), "repository")
-	if output, err := exec.Command(svnadmin, "create", "--compatible-version", "1.8", repositoryPath).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
+	if output, combinedOutputErr := testutil.SVNCommand(t.Context(), svnadmin, "create", "--compatible-version", "1.8", repositoryPath).CombinedOutput(); combinedOutputErr != nil {
+		t.Fatalf("svnadmin create: %v\n%s", combinedOutputErr, output)
 	}
 	filesystem, err := Open(context.Background(), repositoryPath)
 	if err != nil {
@@ -347,7 +348,7 @@ func TestCommitPhysicalRevisionWithSVNAdmin(t *testing.T) {
 	if err := revisionRoot.FileContents(context.Background(), "/physical.txt", &actual); err != nil || !bytes.Equal(actual.Bytes(), content) {
 		t.Fatalf("content = %q, error = %v", actual.Bytes(), err)
 	}
-	if output, err := exec.Command(svnadmin, "verify", repositoryPath).CombinedOutput(); err != nil {
+	if output, err := testutil.SVNCommand(t.Context(), svnadmin, "verify", repositoryPath).CombinedOutput(); err != nil {
 		revisionData, _ := os.ReadFile(filesystem.unpackedRevisionPath(1))
 		t.Fatalf("svnadmin verify: %v\n%s\nrevision data:\n%s", err, output, revisionData)
 	}

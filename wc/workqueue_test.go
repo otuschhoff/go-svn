@@ -60,8 +60,8 @@ func TestWorkQueueReplayAndIdempotence(t *testing.T) {
 	if err := database.RunWorkQueue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if contents, err := os.ReadFile(filepath.Join(root, "dir", "moved")); err != nil || string(contents) != "source" {
-		t.Fatalf("moved = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, filepath.Join(root, "dir", "moved")); string(contents) != "source" {
+		t.Fatalf("moved = %q", contents)
 	}
 	if err := database.RunWorkQueue(context.Background()); err != nil {
 		t.Fatal(err)
@@ -184,7 +184,7 @@ func TestResolveWorkPathRejectsSymlinkAncestor(t *testing.T) {
 	if err := database.RunWorkQueue(context.Background()); err == nil {
 		t.Fatal("unsafe work item succeeded")
 	}
-	if contents, err := os.ReadFile(filepath.Join(outside, "victim")); err != nil || string(contents) != "outside" {
-		t.Fatalf("outside file=%q error=%v", contents, err)
+	if contents := testutil.ReadFile(t, filepath.Join(outside, "victim")); string(contents) != "outside" {
+		t.Fatalf("outside file=%q", contents)
 	}
 }

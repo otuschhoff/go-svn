@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/svnio"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -204,14 +205,11 @@ func TestReplacedRevisionInvalidatesIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := testutil.ReadFile(t, path)
 	// Same path, size and timestamp, different file identity and broken footer.
 	data[len(data)-1] = 0
 	replacement := path + ".new"
-	if err := os.WriteFile(replacement, data, 0o600); err != nil { //nolint:gosec // test replaces temp repository file in t.TempDir()
+	if err := os.WriteFile(replacement, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
@@ -240,7 +238,7 @@ func TestVerifyItemAgainstSVNAdmin(t *testing.T) {
 		if corrupt && (!errors.Is(err, svn.ErrFSCorrupt) || !strings.Contains(err.Error(), "item checksum")) || !corrupt && err != nil {
 			t.Fatalf("corrupt=%v: Verify: %v", corrupt, err)
 		}
-		out, err := exec.Command("svnadmin", "verify", f.path).CombinedOutput()
+		out, err := testutil.SVNCommand(t.Context(), "svnadmin", "verify", f.path).CombinedOutput()
 		if (err != nil) != corrupt {
 			t.Fatalf("corrupt=%v: svnadmin verify: %v %s", corrupt, err, out)
 		}
@@ -248,15 +246,12 @@ func TestVerifyItemAgainstSVNAdmin(t *testing.T) {
 	verify(false)
 	checkoutTree(t, f)
 	name := f.unpackedRevisionPath(1)
-	data, err := os.ReadFile(name)
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := testutil.ReadFile(t, name)
 	data[100] ^= 1 // first file representation, not the root or either index
 	if err := os.Chmod(name, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if writeErr := os.WriteFile(name, data, 0o600); writeErr != nil { //nolint:gosec // test corrupts temp repository file in t.TempDir()
+	if writeErr := os.WriteFile(name, data, 0o600); writeErr != nil {
 		t.Fatal(writeErr)
 	}
 	if _, err := f.RevisionRoot(ctx, 1); err != nil {

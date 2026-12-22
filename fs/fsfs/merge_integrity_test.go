@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -67,8 +68,8 @@ func TestConcurrentDeleteReplaceCopy(t *testing.T) {
 	}
 	if _, lookPathErr := exec.LookPath("svnmucc"); lookPathErr == nil {
 		target := url.URL{Scheme: "file", Path: f.path + "/external"}
-		if out, err := exec.CommandContext(ctx, "svnmucc", "-m", "interleaved", "mkdir", target.String()).CombinedOutput(); err != nil {
-			t.Fatalf("svnmucc: %v: %s", err, out)
+		if out, combinedOutputErr := testutil.SVNCommand(ctx, "svnmucc", "-m", "interleaved", "mkdir", target.String()).CombinedOutput(); combinedOutputErr != nil {
+			t.Fatalf("svnmucc: %v: %s", combinedOutputErr, out)
 		}
 	}
 	rev, err := a.Commit(ctx, nil, false)

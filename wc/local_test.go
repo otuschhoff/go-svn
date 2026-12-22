@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -42,9 +41,7 @@ func TestLocalOperationsReferenceCompatible(t *testing.T) {
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
 	repository := filepath.Join(root, "repository")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin create: %v\n%s", err, output)
-	}
+	runCommand(t, svnadmin, "create", repository)
 	seed := filepath.Join(root, "seed")
 	if err := os.Mkdir(seed, 0o755); err != nil {
 		t.Fatal(err)
@@ -80,13 +77,9 @@ func TestLocalOperationsReferenceCompatible(t *testing.T) {
 		t.Fatal(err)
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
-		t.Fatalf("svn import: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk")
 	working := filepath.Join(root, "working")
-	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/trunk", working).CombinedOutput(); err != nil {
-		t.Fatalf("svn checkout: %v\n%s", err, output)
-	}
+	runCommand(t, svnTool, "checkout", "-q", repositoryURL+"/trunk", working)
 	database, openErr := Open(context.Background(), working, Options{Writable: true})
 	if openErr != nil {
 		t.Fatal(openErr)
@@ -100,8 +93,8 @@ func TestLocalOperationsReferenceCompatible(t *testing.T) {
 	if err := database.Delete(context.Background(), deleteTree, DeleteOptions{}); !errors.Is(err, svn.ErrClientModified) {
 		t.Fatalf("delete modified tree error = %v", err)
 	}
-	if contents, err := os.ReadFile(deleteChild); err != nil || string(contents) != "locally modified\n" {
-		t.Fatalf("modified child after rejected delete = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, deleteChild); string(contents) != "locally modified\n" {
+		t.Fatalf("modified child after rejected delete = %q", contents)
 	}
 	if err := database.Revert(context.Background(), deleteChild, RevertOptions{}); err != nil {
 		t.Fatal(err)
@@ -131,11 +124,11 @@ func TestLocalOperationsReferenceCompatible(t *testing.T) {
 	if err := database.Revert(context.Background(), deleteTree, RevertOptions{Depth: svn.DepthFiles}); err != nil {
 		t.Fatal(err)
 	}
-	if contents, err := os.ReadFile(deleteChild); err != nil || string(contents) != "delete\n" {
-		t.Fatalf("depth-files direct child = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, deleteChild); string(contents) != "delete\n" {
+		t.Fatalf("depth-files direct child = %q", contents)
 	}
-	if contents, err := os.ReadFile(nestedDeleteChild); err != nil || string(contents) != "nested edit\n" {
-		t.Fatalf("depth-files nested child = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, nestedDeleteChild); string(contents) != "nested edit\n" {
+		t.Fatalf("depth-files nested child = %q", contents)
 	}
 	if err := database.Revert(context.Background(), deleteTree, RevertOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
@@ -203,10 +196,10 @@ func TestLocalOperationsReferenceCompatible(t *testing.T) {
 	if err := database.Move(context.Background(), moveSource, moved, false); err != nil {
 		t.Fatal(err)
 	}
-	if contents, err := os.ReadFile(filepath.Join(moved, "child")); err != nil || string(contents) != "locally moved\n" {
-		t.Fatalf("moved child = %q, error = %v", contents, err)
+	if contents := testutil.ReadFile(t, filepath.Join(moved, "child")); string(contents) != "locally moved\n" {
+		t.Fatalf("moved child = %q", contents)
 	}
-	output, err := exec.Command(svnTool, "status", working).CombinedOutput()
+	output, err := testutil.SVNCommand(t.Context(), svnTool, "status", working).CombinedOutput()
 	if err != nil {
 		t.Fatalf("svn status: %v\n%s", err, output)
 	}
@@ -222,7 +215,7 @@ func TestLocalOperationsReferenceCompatible(t *testing.T) {
 	if err := database.Revert(context.Background(), working, RevertOptions{Depth: svn.DepthInfinity, RemoveAdded: true}); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
+	if output, err := testutil.SVNCommand(t.Context(), svnTool, "status", working).CombinedOutput(); err != nil || len(output) != 0 {
 		t.Fatalf("status after revert: %v\n%s", err, output)
 	}
 }

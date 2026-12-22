@@ -44,7 +44,7 @@ func ExampleClient_Checkout() {
 	if err != nil {
 		return
 	}
-	contents, err := os.ReadFile(filepath.Join(destination, "readme.txt"))
+	contents, err := os.ReadFile(filepath.Join(destination, "readme.txt")) //nolint:gosec // Fixed file in this example’s temporary checkout.
 	if err != nil {
 		return
 	}

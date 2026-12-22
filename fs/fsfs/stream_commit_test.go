@@ -37,8 +37,8 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 	txnOK(t, err)
 	// Exercise the same stream through a pack when stock tools are available.
 	if admin, lookPathErr := exec.LookPath("svnadmin"); lookPathErr == nil {
-		if out, err := exec.Command(admin, "pack", f.path).CombinedOutput(); err != nil {
-			t.Fatalf("%v: %s", err, out)
+		if out, combinedOutputErr := testutil.SVNCommand(t.Context(), admin, "pack", f.path).CombinedOutput(); combinedOutputErr != nil {
+			t.Fatalf("%v: %s", combinedOutputErr, out)
 		}
 		txnOK(t, f.Verify(ctx, 0, 2))
 	}
@@ -98,9 +98,9 @@ func TestCommitConfiguredPages(t *testing.T) {
 	txnOK(t, err)
 	defer testutil.Close(t, f)
 	data := make([]byte, 8192)
-	rng := rand.New(rand.NewPCG(1, 2))
+	rng := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // Reproducible, incompressible fixture data, not a secret.
 	for i := range data {
-		data[i] = byte(rng.Uint32())
+		data[i] = byte(rng.Uint32() & 0xff)
 	}
 	cacheCommit(t, f, data, "/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h")
 	txnOK(t, f.Verify(ctx, 0, 1))
@@ -142,7 +142,7 @@ func TestCommitConfiguredPages(t *testing.T) {
 		if _, err := exec.LookPath("svnadmin"); err != nil {
 			t.Skip(err)
 		}
-		if out, err := exec.Command("svnadmin", "verify", f.path).CombinedOutput(); err != nil {
+		if out, err := testutil.SVNCommand(t.Context(), "svnadmin", "verify", f.path).CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
 	})

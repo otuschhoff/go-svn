@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -35,8 +36,8 @@ func TestPatchWorkingCopy(t *testing.T) {
 	}
 	check := func(path, want string) {
 		t.Helper()
-		if data, err := os.ReadFile(path); err != nil || string(data) != want {
-			t.Fatalf("%s: %q, %v", path, data, err)
+		if data := testutil.ReadFile(t, path); string(data) != want {
+			t.Fatalf("%s: %q", path, data)
 		}
 	}
 	apply := func(options client.PatchOptions) {
