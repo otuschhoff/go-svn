@@ -35,7 +35,9 @@ type Catalog map[string]Mergeinfo
 
 func Parse(value string) (Mergeinfo, error) {
 	result := make(Mergeinfo)
-	for lineNumber, line := range strings.Split(strings.ReplaceAll(value, "\r\n", "\n"), "\n") {
+	lineNumber := 0
+	for line := range strings.SplitSeq(value, "\n") {
+		lineNumber++
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -49,7 +51,7 @@ func Parse(value string) (Mergeinfo, error) {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Mergeinfo for '%s' maps to an empty revision range", path))
 		}
 		if !svnpath.FspathIsCanonical(path) || hasDotSegment(path) {
-			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("invalid mergeinfo line %d", lineNumber+1))
+			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("invalid mergeinfo line %d", lineNumber))
 		}
 		parsed, err := ParseRangelist(ranges)
 		if err != nil {
@@ -64,8 +66,8 @@ func ParseRangelist(value string) (Rangelist, error) {
 	if strings.TrimSpace(value) == "" {
 		return nil, svn.NewError(svn.ErrMergeinfoParseError, "empty rangelist")
 	}
-	ranges := make(Rangelist, 0)
-	for _, field := range strings.Split(value, ",") {
+	ranges := make(Rangelist, 0, strings.Count(value, ",")+1)
+	for field := range strings.SplitSeq(value, ",") {
 		field = strings.TrimSpace(field)
 		inheritable := !strings.HasSuffix(field, "*")
 		field = strings.TrimSuffix(field, "*")
@@ -119,27 +121,37 @@ func String(info Mergeinfo) string {
 }
 
 func (ranges Rangelist) String() string {
-	parts := make([]string, 0, len(ranges))
+	if len(ranges) == 0 {
+		return ""
+	}
+	buf := make([]byte, 0, len(ranges)*8)
 	for _, item := range ranges {
-		var text string
-		switch {
-		case item.Start == item.End-1:
-			text = strconv.FormatInt(int64(item.End), 10)
-		case item.Start-1 == item.End:
-			text = "-" + strconv.FormatInt(int64(item.Start), 10)
-		case item.Start < item.End:
-			text = strconv.FormatInt(int64(item.Start+1), 10) + "-" + strconv.FormatInt(int64(item.End), 10)
-		case item.Start > item.End:
-			text = strconv.FormatInt(int64(item.Start), 10) + "-" + strconv.FormatInt(int64(item.End+1), 10)
-		default:
+		if item.Start == item.End {
 			continue
 		}
-		if !item.Inheritable {
-			text += "*"
+		if len(buf) > 0 {
+			buf = append(buf, ',')
 		}
-		parts = append(parts, text)
+		switch {
+		case item.Start == item.End-1:
+			buf = strconv.AppendInt(buf, int64(item.End), 10)
+		case item.Start-1 == item.End:
+			buf = append(buf, '-')
+			buf = strconv.AppendInt(buf, int64(item.Start), 10)
+		case item.Start < item.End:
+			buf = strconv.AppendInt(buf, int64(item.Start+1), 10)
+			buf = append(buf, '-')
+			buf = strconv.AppendInt(buf, int64(item.End), 10)
+		default:
+			buf = strconv.AppendInt(buf, int64(item.Start), 10)
+			buf = append(buf, '-')
+			buf = strconv.AppendInt(buf, int64(item.End+1), 10)
+		}
+		if !item.Inheritable {
+			buf = append(buf, '*')
+		}
 	}
-	return strings.Join(parts, ",")
+	return string(buf)
 }
 
 func Normalize(ranges Rangelist) Rangelist {

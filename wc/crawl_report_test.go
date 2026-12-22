@@ -110,7 +110,7 @@ func TestCrawlReportFailures(t *testing.T) {
 	r = &reportRecorder{}
 	err := db.Crawl(t.Context(), db.RootPath(), svn.DepthInfinity, r)
 	var sqliteErr interface{ Code() int }
-	if !errors.As(err, &sqliteErr) || !strings.HasPrefix(err.Error(), `read report lock for "": `) || !r.aborted || r.finished || len(r.calls) != 0 {
+	if !errors.As(err, &sqliteErr) || !strings.HasPrefix(err.Error(), `list cached repository locks: `) || !r.aborted || r.finished || len(r.calls) != 0 {
 		t.Fatalf("lock failure report = %+v, error = %v", r, err)
 	}
 	if db.sql.Stats().InUse != 0 {

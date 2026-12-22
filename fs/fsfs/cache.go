@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"hash/maphash"
 	"sync"
 
@@ -193,7 +192,7 @@ func (c *readCache[K, V]) getOrLoad(ctx context.Context, key K, load func(contex
 		return retryVal, retryErr
 	}
 	if err != nil {
-		return val, fmt.Errorf("fsfs cache load: %w", err)
+		return val, err
 	}
 	return val, nil
 }

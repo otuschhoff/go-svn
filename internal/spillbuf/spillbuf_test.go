@@ -85,3 +85,22 @@ func TestReadFromLimitAndWarmZeroAlloc(t *testing.T) {
 		t.Fatalf("after releaseSlice: len=%d cap=%d", len(warm), cap(warm))
 	}
 }
+
+func TestReadFromLimitAfterWrite(t *testing.T) {
+	t.Parallel()
+	var sb Buffer
+	defer func() { _ = sb.Close() }()
+
+	if _, err := sb.Write([]byte("prefix-")); err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.ReadFromLimit(strings.NewReader("body"), -1, 64); err != nil {
+		t.Fatalf("ReadFromLimit after in-memory Write failed: %v", err)
+	}
+	if sb.Spilled() || string(sb.Bytes()) != "prefix-body" {
+		t.Fatalf("got spilled=%v bytes=%q, want in-memory \"prefix-body\"", sb.Spilled(), sb.Bytes())
+	}
+	if err := sb.ReadFromLimit(strings.NewReader(strings.Repeat("x", 64)), -1, 32); !errors.Is(err, ErrMaxBytesExceeded) {
+		t.Fatalf("expected ErrMaxBytesExceeded, got %v", err)
+	}
+}

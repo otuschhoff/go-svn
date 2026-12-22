@@ -2,7 +2,6 @@ package wc
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -21,6 +20,35 @@ import (
 type reportNode struct {
 	row  *nodeRow
 	lock string
+}
+
+type lockKey struct {
+	reposID   int64
+	reposPath string
+}
+
+func (database *Database) loadCachedLockTokens(ctx context.Context) (map[lockKey]string, error) {
+	rows, err := database.sql.QueryContext(ctx, `SELECT repos_id, repos_relpath, lock_token FROM LOCK`)
+	if err != nil {
+		return nil, sqlError("list cached repository locks", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var locks map[lockKey]string
+	for rows.Next() {
+		var key lockKey
+		var token string
+		if err = rows.Scan(&key.reposID, &key.reposPath, &token); err != nil {
+			return nil, sqlError("scan cached repository lock", err)
+		}
+		if locks == nil {
+			locks = make(map[lockKey]string)
+		}
+		locks[key] = token
+	}
+	if err = rows.Err(); err != nil {
+		return nil, sqlError("iterate cached repository locks", err)
+	}
+	return locks, sqlError("close cached repository locks", rows.Close())
 }
 
 // Crawl reports BASE revisions, depths, switches and locks at and below targetPath.
@@ -89,7 +117,7 @@ func (database *Database) readReportNodes(ctx context.Context, target string, de
 		nodes = append(nodes, reportNode{row: row})
 	}
 	if err = rows.Err(); err != nil {
-		return nil, err
+		return nil, sqlTargetError("iterate BASE report for", target, err)
 	}
 	if err = rows.Close(); err != nil {
 		return nil, sqlTargetError("close BASE report for", target, err)
@@ -98,17 +126,21 @@ func (database *Database) readReportNodes(ctx context.Context, target string, de
 }
 
 func (database *Database) prepareReportNodes(ctx context.Context, nodes []reportNode, update *UpdateOptions) error {
+	locks, err := database.loadCachedLockTokens(ctx)
+	if err != nil {
+		return err
+	}
 	for index := range nodes {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		item := &nodes[index]
 		if update != nil {
-			if err := database.restoreMissing(ctx, item.row, update); err != nil {
+			if err = database.restoreMissing(ctx, item.row, update); err != nil {
 				return err
 			}
 		}
-		err := database.sql.QueryRowContext(ctx, `SELECT lock_token FROM LOCK WHERE repos_id = ? AND repos_relpath = ?`, item.row.reposID, item.row.reposPath).Scan(&item.lock)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return sqlTargetError("read report lock for", item.row.relpath, err)
-		}
+		item.lock = locks[lockKey{reposID: item.row.reposID, reposPath: item.row.reposPath}]
 	}
 	return nil
 }
@@ -123,42 +155,51 @@ func (row *nodeRow) reportDepth() (svn.Depth, error) {
 func (database *Database) reportNodes(ctx context.Context, target string, nodes []reportNode, reporter ra.Reporter, setDepth bool) error {
 	depths := make(map[string]svn.Depth, len(nodes))
 	revisions := make(map[string]svn.Revnum, len(nodes))
+	reposPaths := make(map[string]string, len(nodes))
 	for index, item := range nodes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		row := item.row
+		reposPaths[row.relpath] = row.reposPath
 		reportPath := strings.TrimPrefix(strings.TrimPrefix(row.relpath, target), "/")
 		nodeDepth, err := row.reportDepth()
 		if err != nil {
 			return err
 		}
-		switch {
-		case row.presence == string(PresenceNotPresent), row.presence == string(PresenceServerExcluded),
-			row.presence == string(PresenceExcluded) && setDepth:
-			err = reporter.DeletePath(ctx, reportPath)
-		case row.presence == string(PresenceExcluded):
-			err = reporter.SetPath(ctx, reportPath, nodes[0].row.revision, svn.DepthExclude, false, "")
-		default:
-			parent, linkURL, parentErr := database.reportParent(ctx, nodes, row)
-			if parentErr != nil {
-				return parentErr
-			}
-			parentRevision, known := revisions[parent]
-			explicit := !known || row.revision != parentRevision || item.needsReport(depths[parent], nodeDepth)
-			err = item.report(ctx, reporter, reportPath, linkURL, nodeDepth, index == 0, explicit)
-			revisions[row.relpath] = row.revision
-			depths[row.relpath] = nodeDepth
-			// A start-empty report must explicitly describe already populated children.
-			if row.presence == string(PresenceIncomplete) {
-				depths[row.relpath] = svn.DepthEmpty
-			}
-		}
-		if err != nil {
+		if err = database.reportOneNode(ctx, nodes[0].row.revision, reportPath, item, nodeDepth, index == 0, setDepth, reporter, depths, revisions, reposPaths); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (database *Database) reportParent(ctx context.Context, nodes []reportNode, row *nodeRow) (string, string, error) {
+func (database *Database) reportOneNode(ctx context.Context, rootRev svn.Revnum, reportPath string, item reportNode, nodeDepth svn.Depth, first, setDepth bool, reporter ra.Reporter, depths map[string]svn.Depth, revisions map[string]svn.Revnum, reposPaths map[string]string) error {
+	row := item.row
+	switch {
+	case row.presence == string(PresenceNotPresent), row.presence == string(PresenceServerExcluded),
+		row.presence == string(PresenceExcluded) && setDepth:
+		return reporter.DeletePath(ctx, reportPath)
+	case row.presence == string(PresenceExcluded):
+		return reporter.SetPath(ctx, reportPath, rootRev, svn.DepthExclude, false, "")
+	}
+	parent, linkURL, err := database.reportParent(ctx, reposPaths, row)
+	if err != nil {
+		return err
+	}
+	parentRevision, known := revisions[parent]
+	explicit := !known || row.revision != parentRevision || item.needsReport(depths[parent], nodeDepth)
+	err = item.report(ctx, reporter, reportPath, linkURL, nodeDepth, first, explicit)
+	revisions[row.relpath] = row.revision
+	depths[row.relpath] = nodeDepth
+	// A start-empty report must explicitly describe already populated children.
+	if row.presence == string(PresenceIncomplete) {
+		depths[row.relpath] = svn.DepthEmpty
+	}
+	return err
+}
+
+func (database *Database) reportParent(ctx context.Context, reposPaths map[string]string, row *nodeRow) (string, string, error) {
 	if row.relpath == "" {
 		return "", "", nil
 	}
@@ -166,15 +207,12 @@ func (database *Database) reportParent(ctx context.Context, nodes []reportNode, 
 	if parent == "." {
 		parent = ""
 	}
-	parentReposPath := parentRepositoryPath(nodes, parent)
-	if parentReposPath == "" {
-		err := database.sql.QueryRowContext(ctx, `SELECT repos_path FROM NODES_BASE WHERE wc_id=? AND local_relpath=?`, database.wcID, parent).Scan(&parentReposPath)
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", "", sql.ErrNoRows
-		}
-		if err != nil {
+	parentReposPath, known := reposPaths[parent]
+	if !known {
+		if err := database.sql.QueryRowContext(ctx, `SELECT repos_path FROM NODES_BASE WHERE wc_id=? AND local_relpath=?`, database.wcID, parent).Scan(&parentReposPath); err != nil {
 			return "", "", sqlTargetError("read parent repository path for", row.relpath, err)
 		}
+		reposPaths[parent] = parentReposPath
 	}
 	if path.Join(parentReposPath, path.Base(row.relpath)) == row.reposPath {
 		return parent, "", nil
@@ -301,13 +339,4 @@ func (database *Database) resolveRestoredText(ctx context.Context, relpath strin
 		return sqlTargetError("store remaining property conflict for", relpath, err)
 	}
 	return nil
-}
-
-func parentRepositoryPath(nodes []reportNode, relpath string) string {
-	for _, item := range nodes {
-		if item.row.relpath == relpath {
-			return item.row.reposPath
-		}
-	}
-	return ""
 }

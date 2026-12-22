@@ -3,11 +3,13 @@ package delta
 import (
 	"bytes"
 	"compress/zlib"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/internal/lz4"
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 const (
@@ -15,6 +17,8 @@ const (
 	maxPooledZlibBufCap = MaxWindowSize * 2
 	zlibLevelCount      = zlib.BestCompression - zlib.HuffmanOnly + 1
 )
+
+var errSvndiffEncoderClosed = errors.New("svndiff encoder is closed")
 
 //nolint:gochecknoglobals // process-wide sync.Pools for reusable zlib writers by compression level
 var zlibWriterPools [zlibLevelCount]sync.Pool
@@ -38,7 +42,7 @@ type Encoder struct {
 // the default zlib compression level for version 1.
 func NewEncoder(output io.Writer, version int) (*Encoder, error) {
 	if version < 0 || version > 2 {
-		return nil, fmt.Errorf("unsupported svndiff version %d", version)
+		return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("unsupported svndiff version %d", version))
 	}
 	if _, err := output.Write([]byte{'S', 'V', 'N', byte(version)}); err != nil {
 		return nil, fmt.Errorf("write svndiff header: %w", err)
@@ -58,7 +62,7 @@ func NewSvndiffWriter(output io.Writer, version int, compression int) WindowHand
 
 func newEncoder(output io.Writer, version, compression int) (*Encoder, error) {
 	if compression < zlib.HuffmanOnly || compression > zlib.BestCompression {
-		return nil, fmt.Errorf("invalid compression level %d", compression)
+		return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid compression level %d", compression))
 	}
 	encoder, err := NewEncoder(output, version)
 	if err != nil {
@@ -76,7 +80,7 @@ func (handler *errorWindowHandler) Close() error         { return handler.err }
 // WriteWindow validates and encodes a single window.
 func (encoder *Encoder) WriteWindow(window Window) error {
 	if encoder.closed {
-		return fmt.Errorf("svndiff encoder is closed")
+		return errSvndiffEncoderClosed
 	}
 	if err := window.Validate(); err != nil {
 		return err
@@ -126,12 +130,13 @@ func (encoder *Encoder) Window(window *Window) error {
 }
 
 func encodeLZ4Section(data []byte) []byte {
-	result := appendVarint(nil, uint64(len(data)))
 	compressed := lz4.EncodeBlock(data)
-	if len(compressed) >= len(data) {
-		return append(result, data...)
+	payload := data
+	if len(compressed) < len(data) {
+		payload = compressed
 	}
-	return append(result, compressed...)
+	result := appendVarint(make([]byte, 0, maxEncodedVarintLen+len(payload)), uint64(len(data)))
+	return append(result, payload...)
 }
 
 // Close stops further writes and flushes output if it supports Flush.

@@ -165,19 +165,16 @@ func (b *Buffer) ReadFromLimit(r io.Reader, contentLength, maxBytes int64) error
 
 func (b *Buffer) copyRemaining(r io.Reader, maxBytes int64) error {
 	if maxBytes <= 0 {
-		written, err := io.Copy(b, r)
-		if err != nil {
+		if _, err := io.Copy(b, r); err != nil {
 			return fmt.Errorf("copy spilled payload: %w", err)
 		}
-		_ = written
 		return nil
 	}
 	remaining := maxBytes - b.size
 	if remaining < 0 {
 		return fmt.Errorf("%w: %d bytes", ErrMaxBytesExceeded, maxBytes)
 	}
-	written, err := io.Copy(b.file, io.LimitReader(r, remaining+1))
-	b.size += written
+	written, err := io.Copy(b, io.LimitReader(r, remaining+1))
 	if err != nil {
 		return fmt.Errorf("copy spilled payload: %w", err)
 	}

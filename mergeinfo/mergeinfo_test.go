@@ -166,3 +166,15 @@ func FuzzParse(f *testing.F) {
 		}
 	})
 }
+
+func BenchmarkParseAndString(b *testing.B) {
+	const sample = "/branches/1.0:2-15,19,22-30*\r\n/branches/2.0:40-55,60\r\n/trunk:1-100,105-120*\r\n"
+	b.ReportAllocs()
+	for b.Loop() {
+		parsed, err := Parse(sample)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_ = String(parsed)
+	}
+}
