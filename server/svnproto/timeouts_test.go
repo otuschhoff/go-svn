@@ -43,16 +43,18 @@ func TestConnectionTimeouts(t *testing.T) {
 				s.WriteTimeout = timeout
 			}
 			client, peer := net.Pipe()
-			defer testutil.Close(t, client)
+			t.Cleanup(func() { testutil.Close(t, client) })
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			done := make(chan error, 1)
 			go func() { done <- s.ServeConn(ctx, peer, "") }()
 			if mode != "write" {
-				if mode == "idle" {
-					go io.WriteString(client, hello+"( ANONYMOUS ( ) ) ")
+				drainClient(t, client)
+			}
+			if mode == "idle" {
+				if _, err := io.WriteString(client, hello+"( ANONYMOUS ( ) ) "); err != nil {
+					t.Fatal(err)
 				}
-				io.Copy(io.Discard, client)
 			}
 			if err := <-done; !errors.Is(err, os.ErrDeadlineExceeded) {
 				t.Fatal(err)

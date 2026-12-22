@@ -2,6 +2,7 @@ package svnproto
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -44,7 +45,9 @@ func TestJoinStatus(t *testing.T) {
 			Reader:  strings.NewReader(hello + "( ANONYMOUS ( ) ) ( update ( ( ) 0: true ) ) ( set-path ( 0: 0 true ) ) ( finish-report ( ) ) "),
 			reading: make(chan struct{}), closed: make(chan struct{}), release: make(chan struct{}),
 		}
+		want := io.ErrClosedPipe
 		if cancelled {
+			want = context.Canceled
 			p.cancel = cancel
 		}
 		s := newServer(t)
@@ -64,7 +67,10 @@ func TestJoinStatus(t *testing.T) {
 		}
 		close(p.release)
 		select {
-		case <-done:
+		case err := <-done:
+			if !errors.Is(err, want) {
+				t.Errorf("ServeConn: got %v, want %v", err, want)
+			}
 		case <-time.After(time.Second):
 			t.Fatal("didn't join")
 		}

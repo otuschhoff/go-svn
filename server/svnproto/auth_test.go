@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"strings"
 	"testing"
 	"time"
@@ -27,14 +26,10 @@ const (
 func TestCRAMClient(t *testing.T) {
 	s := newServer(t)
 	configure(t, s, private, "[users]\na = b\n")
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	go s.Serve(l)
-	defer s.Shutdown(ctx)
+	url, stop := serveRepo(ctx, t, s)
+	defer stop()
 	calls := 0
 	callbacks := &ra.Callbacks{Auth: auth.Baton{Prompt: auth.Prompt{Simple: func(context.Context, string, string, bool) (*auth.Credentials, error) {
 		calls++
@@ -43,7 +38,7 @@ func TestCRAMClient(t *testing.T) {
 		}
 		return &auth.Credentials{Username: "a", Password: "b"}, nil
 	}}}}
-	session, _, err := ra.Open(ctx, "svn://"+l.Addr().String()+"/repo", callbacks)
+	session, _, err := ra.Open(ctx, url, callbacks)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
+	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server/svnproto"
 )
@@ -106,14 +108,17 @@ func TestListenOnce(t *testing.T) {
 		testutil.Close(t, conn)
 		t.Fatal(deadlineErr)
 	}
-	var buf [10]byte
-	n, err := io.ReadFull(conn, buf[:])
+	// Consume the full greeting so closing the socket sends EOF, not a reset.
+	greeting, err := rasvn.NewReader(conn).Decode()
 	testutil.Close(t, conn)
-	if err != nil || !strings.HasPrefix(string(buf[:n]), "( success ") {
-		t.Fatalf("%q: %v", buf[:n], err)
+	if err != nil || len(greeting.List) != 2 || greeting.List[0].Word != "success" {
+		t.Fatalf("%v: %v", greeting, err)
 	}
 	select {
-	case <-done:
+	case serveErr := <-done:
+		if !errors.Is(serveErr, io.EOF) {
+			t.Fatalf("serveConnections: got %v, want EOF", serveErr)
+		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}

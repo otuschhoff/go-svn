@@ -66,18 +66,31 @@ func TestLockMissingHEAD(t *testing.T) {
 	}
 }
 
-func TestClientShutdown(t *testing.T) {
-	s := newServer(t)
+func serveRepo(ctx context.Context, t *testing.T, s *Server) (string, func()) {
+	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(l) }()
-	defer s.Shutdown(ctx)
-	url := "svn://" + l.Addr().String() + "/repo"
+	return "svn://" + l.Addr().String() + "/repo", func() {
+		if shutdownErr := s.Shutdown(ctx); shutdownErr != nil {
+			t.Error(shutdownErr)
+			return
+		}
+		if serveErr := <-done; !errors.Is(serveErr, ErrServerClosed) {
+			t.Errorf("Serve: got %v, want ErrServerClosed", serveErr)
+		}
+	}
+}
+
+func TestClientShutdown(t *testing.T) {
+	s := newServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	url, stop := serveRepo(ctx, t, s)
+	defer stop()
 	session, _, err := ra.Open(ctx, url, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -90,9 +103,6 @@ func TestClientShutdown(t *testing.T) {
 		t.Fatalf("latest %d: %v", rev, err)
 	}
 	if err := s.Shutdown(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-done; !errors.Is(err, ErrServerClosed) {
 		t.Fatal(err)
 	}
 	if _, err := session.LatestRevision(ctx); err == nil {
@@ -134,7 +144,9 @@ func TestPipe(t *testing.T) {
 	s := newServer(t)
 	client, peer := net.Pipe()
 	defer testutil.Close(t, client)
-	client.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -267,13 +279,27 @@ func TestHandshakeStringLimit(t *testing.T) {
 	}
 }
 
+func drainClient(t *testing.T, client net.Conn) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, client)
+		done <- err
+	}()
+	t.Cleanup(func() {
+		if err := <-done; err != nil {
+			t.Errorf("drain client: %v", err)
+		}
+	})
+}
+
 func TestDriveIdleTimeout(t *testing.T) {
 	server, client := net.Pipe()
-	defer testutil.Close(t, client)
+	t.Cleanup(func() { testutil.Close(t, client) })
+	drainClient(t, client)
 	defer testutil.Close(t, server)
 	c := timedConn{Conn: server, idle: 200 * time.Millisecond}
 	peer := editPeer{c: &connection{reader: rasvn.NewReader(&c), writer: rasvn.NewWriter(&c)}}
-	go io.Copy(io.Discard, client)
 	block := make([]byte, 64<<10)
 	for range 16 {
 		if err := peer.pending(); err != nil {
@@ -287,7 +313,9 @@ func TestDriveIdleTimeout(t *testing.T) {
 	if err := peer.pending(); err != nil {
 		t.Fatal(err)
 	}
-	client.SetWriteDeadline(time.Now().Add(time.Second))
+	if err := client.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := io.WriteString(client, "( success ( ) ) "); err != nil {
 		t.Fatal(err)
 	}

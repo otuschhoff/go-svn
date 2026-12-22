@@ -44,8 +44,14 @@ func TestCancelUnlockSVN(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	check(t, err)
 	s := svnproto.Server{Locator: server.Locator{Root: dir}}
-	go s.Serve(l)
-	defer s.Shutdown(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(l) }()
+	defer func() {
+		check(t, s.Shutdown(t.Context()))
+		if serveErr := <-done; !errors.Is(serveErr, svnproto.ErrServerClosed) {
+			t.Errorf("Serve: got %v, want ErrServerClosed", serveErr)
+		}
+	}()
 	dst, _, err := ra.Open(t.Context(), "svn://"+l.Addr().String()+"/repo", nil)
 	check(t, err)
 	defer testutil.Close(t, dst)

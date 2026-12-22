@@ -94,7 +94,9 @@ func startUpdate(t *testing.T) (net.Conn, <-chan error, func(string), func() ras
 	s.MaxRequestSize = 4096
 	client, peer := net.Pipe()
 	t.Cleanup(func() { testutil.Close(t, client) })
-	client.SetDeadline(time.Now().Add(2 * time.Minute))
+	if err := client.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() { done <- s.ServeConn(t.Context(), peer, "") }()
 	r := rasvn.NewReader(client)
@@ -172,6 +174,7 @@ func TestLargeReport(t *testing.T) {
 			if after > before+(32<<20) {
 				t.Fatalf("heap grew from %d to %d", before, after)
 			}
+			var want error
 			switch end {
 			case "finish":
 				send("( finish-report ( ) ) ")
@@ -188,12 +191,18 @@ func TestLargeReport(t *testing.T) {
 			case "abort":
 				send("( abort-report ( ) ) ")
 				expect("success")
+			case "disconnect":
+				want = io.EOF
 			case "malformed":
+				want = svn.ErrRASvnMalformedData
 				send("( set-path ( ) ) ")
 			}
 			testutil.Close(t, client)
 			select {
-			case <-done:
+			case err := <-done:
+				if !errors.Is(err, want) {
+					t.Fatalf("ServeConn: got %v, want %v", err, want)
+				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("server blocked")
 			}
@@ -213,7 +222,10 @@ func TestReportClientAbort(t *testing.T) {
 			case "disconnect":
 				testutil.Close(t, client)
 				select {
-				case <-done:
+				case err := <-done:
+					if !errors.Is(err, io.ErrClosedPipe) {
+						t.Fatalf("ServeConn: got %v, want closed pipe", err)
+					}
 				case <-time.After(5 * time.Second):
 					t.Fatal("server blocked after disconnect")
 				}
