@@ -9,6 +9,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/fs/fsfs"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -32,42 +33,48 @@ func below(depth svn.Depth) svn.Depth {
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): update_entry (svn_fs_compare_ids and the unchanged-file fast path)
-func (b *Report) compareNodes(ctx context.Context, src fs.Root, from, to string) (related, unchanged bool, err error) {
+func (b *Report) compareNodes(ctx context.Context, src fs.Root, from, to string) (bool, bool, error) {
 	// FSFS "changed" compares representation identity, not just file bytes.
 	s, sok := src.(*fsfs.Root)
 	t, tok := b.root.(*fsfs.Root)
 	if sok && tok {
-		a, err := s.NodeRevisionAt(ctx, from)
-		if err != nil {
-			return false, false, err
-		}
-		c, err := t.NodeRevisionAt(ctx, to)
-		if err != nil {
-			return false, false, err
-		}
-		if a.ID == c.ID {
-			return true, true, nil
-		}
-		related = a.ID.Node == c.ID.Node
-		if related && !b.ignore && a.Kind == svn.NodeFile {
-			// fs_fs.c: svn_fs_fs__noderev_same_rep_key distinguishes writes sharing storage.
-			same := func(x, y *fsfs.Representation) bool {
-				return x == y || x != nil && y != nil && x.Revision == y.Revision &&
-					x.Item == y.Item && x.Uniquifier == y.Uniquifier
-			}
-			unchanged = same(a.Properties, c.Properties) && same(a.Text, c.Text)
-		}
-		return related || b.ignore, unchanged, nil
+		return b.compareFSFSNodes(ctx, s, from, t, to)
 	}
 	a, err := src.NodeID(ctx, from)
 	if err != nil {
-		return false, false, err
+		return false, false, errctx.Wrap("read report source node ID", err)
 	}
 	c, err := b.root.NodeID(ctx, to)
 	if err != nil {
-		return false, false, err
+		return false, false, errctx.Wrap("read report target node ID", err)
 	}
 	return a == c || b.ignore, src.Revision() == b.revision && from == to, nil
+}
+
+func (b *Report) compareFSFSNodes(ctx context.Context, src *fsfs.Root, from string, target *fsfs.Root, to string) (bool, bool, error) {
+	a, err := src.NodeRevisionAt(ctx, from)
+	if err != nil {
+		return false, false, errctx.Wrap("read report source node revision", err)
+	}
+	c, err := target.NodeRevisionAt(ctx, to)
+	if err != nil {
+		return false, false, errctx.Wrap("read report target node revision", err)
+	}
+	if a.ID == c.ID {
+		return true, true, nil
+	}
+	related := a.ID.Node == c.ID.Node
+	unchanged := false
+	if related && !b.ignore && a.Kind == svn.NodeFile {
+		unchanged = sameRepKey(a.Properties, c.Properties) && sameRepKey(a.Text, c.Text)
+	}
+	return related || b.ignore, unchanged, nil
+}
+
+// fs_fs.c: svn_fs_fs__noderev_same_rep_key distinguishes writes sharing storage.
+func sameRepKey(x, y *fsfs.Representation) bool {
+	return x == y || x != nil && y != nil && x.Revision == y.Revision &&
+		x.Item == y.Item && x.Uniquifier == y.Uniquifier
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): update_entry, delta_dirs (delete_entry)
@@ -79,112 +86,139 @@ func (b *Report) deleteEntry(ctx context.Context, dir delta.DirEditor, name, to 
 	if !deleted.IsValid() && replacing {
 		deleted = b.revision - 1
 	}
-	return dir.DeleteEntry(ctx, name, deleted)
+	return dir.DeleteEntry(ctx, name, deleted) //nolint:wrapcheck // A rejected deletion must propagate the editor callback error unchanged.
+}
+
+// A report entry pairs repository paths with the editor-relative name. An
+// explicit path report can override the source revision and either path.
+type reportEntry struct {
+	src                    fs.Root
+	from, to, name         string
+	sourceKind, targetKind svn.NodeKind
+	wc, requested          svn.Depth
+}
+
+func (b *Report) applyPathInfo(ctx context.Context, e *reportEntry, info *pathInfo) error {
+	e.wc = info.depth
+	var err error
+	if info.link != "" && !b.switching {
+		e.to = info.link
+		e.targetKind, err = b.root.CheckPath(ctx, e.to)
+		if err != nil {
+			return errctx.Wrap("check linked report target", err)
+		}
+	}
+	if !info.rev.IsValid() {
+		e.from, e.sourceKind = "", svn.NodeNone
+		return nil
+	}
+	if e.from == "" {
+		return nil
+	}
+	if info.link != "" {
+		e.from = info.link
+	}
+	e.src, err = b.sourceRoot(ctx, info.rev)
+	if err != nil {
+		return err
+	}
+	e.sourceKind, err = e.src.CheckPath(ctx, e.from)
+	return errctx.Wrap("check reported working-copy path", err)
+}
+
+func (b *Report) compareEntry(ctx context.Context, e *reportEntry, empty bool, token string) (bool, bool, error) {
+	if e.from != "" && e.sourceKind == svn.NodeNone {
+		return false, false, fmt.Errorf("%w: working copy path %q does not exist in repository", svn.ErrFSNotFound, e.name)
+	}
+	if e.sourceKind == svn.NodeNone || e.sourceKind != e.targetKind {
+		return false, false, nil
+	}
+	related, unchanged, err := b.compareNodes(ctx, e.src, e.from, e.to)
+	if err != nil || !unchanged || b.relevant(e.name) || (e.requested > e.wc && e.targetKind != svn.NodeFile) || empty {
+		return related, false, err
+	}
+	current, err := b.lockTokenCurrent(ctx, e.to, token)
+	return related, current, err
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): update_entry
-func (b *Report) updateEntry(ctx context.Context, dir delta.DirEditor, src fs.Root, from string, sk svn.NodeKind, to string, tk svn.NodeKind, name string, info *pathInfo, wc, requested svn.Depth) error {
+func (b *Report) updateEntry(ctx context.Context, dir delta.DirEditor, e *reportEntry, info *pathInfo) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return errctx.Wrap("update report entry", err)
 	}
-	var err error
 	var token string
 	empty := false
 	if info != nil {
 		token, empty = info.token, info.empty
-		if info.link != "" && !b.switching {
-			to = info.link
-			tk, err = b.root.CheckPath(ctx, to)
-			if err != nil {
-				return err
-			}
-		}
-		if !info.rev.IsValid() {
-			from, sk = "", svn.NodeNone
-		} else if from != "" {
-			if info.link != "" {
-				from = info.link
-			}
-			src, err = b.sourceRoot(ctx, info.rev)
-			if err != nil {
-				return err
-			}
-			sk, err = src.CheckPath(ctx, from)
-			if err != nil {
-				return err
-			}
-		}
-	}
-	if from != "" && sk == svn.NodeNone {
-		return fmt.Errorf("%w: working copy path %q does not exist in repository", svn.ErrFSNotFound, name)
-	}
-	related := false
-	if sk != svn.NodeNone && sk == tk {
-		var unchanged bool
-		related, unchanged, err = b.compareNodes(ctx, src, from, to)
-		if err != nil {
+		if err := b.applyPathInfo(ctx, e, info); err != nil {
 			return err
 		}
-		if unchanged && !b.relevant(name) && (requested <= wc || tk == svn.NodeFile) && !empty {
-			if token == "" {
-				return nil
-			}
-			lock, getLockErr := b.repo.GetLock(ctx, to)
-			if getLockErr != nil {
-				return getLockErr
-			}
-			if lock != nil && lock.Token == token {
-				return nil
-			}
-		}
 	}
-	if sk != svn.NodeNone && !related {
-		if err = b.deleteEntry(ctx, dir, name, to, src.Revision(), tk != svn.NodeNone); err != nil {
+	related, skip, err := b.compareEntry(ctx, e, empty, token)
+	if err != nil || skip {
+		return err
+	}
+	if e.sourceKind != svn.NodeNone && !related {
+		if err = b.deleteEntry(ctx, dir, e.name, e.to, e.src.Revision(), e.targetKind != svn.NodeNone); err != nil {
 			return err
 		}
-		from = ""
+		e.from = ""
 	}
-	if tk == svn.NodeNone {
-		return b.skipPathInfo(name)
+	if e.targetKind == svn.NodeNone {
+		return b.skipPathInfo(e.name)
 	}
-	allowed, err := b.checkAuth(ctx, to)
+	allowed, err := b.checkAuth(ctx, e.to)
 	if err != nil {
 		return err
 	}
 	if !allowed {
-		if skipPathInfoErr := b.skipPathInfo(name); skipPathInfoErr != nil {
-			return skipPathInfoErr
-		}
-		if tk == svn.NodeDir {
-			return dir.AbsentDirectory(ctx, name)
-		}
-		return dir.AbsentFile(ctx, name)
+		return b.absentEntry(ctx, dir, e)
 	}
-	if tk == svn.NodeDir {
-		var child delta.DirEditor
-		if related {
-			child, err = dir.OpenDirectory(ctx, name, src.Revision())
-		} else {
-			child, err = dir.AddDirectory(ctx, name, nil)
-		}
-		if err != nil {
-			return err
-		}
-		if err = b.deltaDirs(ctx, child, src, from, to, name, empty, wc, requested); err != nil {
-			return err
-		}
-		return child.Close(ctx)
+	if e.targetKind == svn.NodeDir {
+		return b.updateDirectory(ctx, dir, e, related, empty)
 	}
-	var file delta.FileEditor
+	return b.updateFile(ctx, dir, e, related, token)
+}
+
+func (b *Report) absentEntry(ctx context.Context, dir delta.DirEditor, e *reportEntry) error {
+	if err := b.skipPathInfo(e.name); err != nil {
+		return err
+	}
+	if e.targetKind == svn.NodeDir {
+		return dir.AbsentDirectory(ctx, e.name) //nolint:wrapcheck // Preserve the editor's absent-directory callback error.
+	}
+	return dir.AbsentFile(ctx, e.name) //nolint:wrapcheck // Preserve the editor's absent-file callback error.
+}
+
+func (b *Report) updateDirectory(ctx context.Context, dir delta.DirEditor, e *reportEntry, related, empty bool) error {
+	var child delta.DirEditor
+	var err error
 	if related {
-		file, err = dir.OpenFile(ctx, name, src.Revision())
+		child, err = dir.OpenDirectory(ctx, e.name, e.src.Revision())
 	} else {
-		file, src, from, err = b.addFileSmartly(ctx, dir, name, to)
+		child, err = dir.AddDirectory(ctx, e.name, nil)
+	}
+	if err != nil {
+		return err //nolint:wrapcheck // Propagate the directory open/add callback's original error.
+	}
+	if err = b.deltaDirs(ctx, child, e, empty); err != nil {
+		return err
+	}
+	return child.Close(ctx) //nolint:wrapcheck // Preserve the editor's directory-close error for the caller.
+}
+
+func (b *Report) updateFile(ctx context.Context, dir delta.DirEditor, e *reportEntry, related bool, token string) error {
+	var file delta.FileEditor
+	var err error
+	if related {
+		file, err = dir.OpenFile(ctx, e.name, e.src.Revision())
+	} else {
+		file, e.src, e.from, err = b.addFileSmartly(ctx, dir, e.name, e.to)
 	}
 	if err != nil {
 		return err
 	}
-	return b.deltaFiles(ctx, file, src, from, to, token)
+	return b.deltaFiles(ctx, file, e.src, e.from, e.to, token)
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): delta_dirs (svn_fs_dir_entries)
@@ -194,7 +228,7 @@ func reportEntries(ctx context.Context, root fs.Root, name string) (map[string]s
 	}
 	entries, err := root.DirEntries(ctx, name)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("list report directory", err)
 	}
 	result := make(map[string]svn.NodeKind, len(entries))
 	for _, e := range entries {
@@ -228,99 +262,124 @@ func (b *Report) optimalOrder(ctx context.Context, to string, entries map[string
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): delta_dirs
-func (b *Report) deltaDirs(ctx context.Context, dir delta.DirEditor, src fs.Root, from, to, name string, empty bool, wc, requested svn.Depth) error {
-	base := from
+func (b *Report) deltaDirs(ctx context.Context, dir delta.DirEditor, e *reportEntry, empty bool) error {
+	base := e.from
 	if empty {
 		base = ""
 	}
-	if err := b.deltaProps(ctx, src, base, to, "", dir.ChangeProp); err != nil {
+	if err := b.deltaProps(ctx, e.src, base, e.to, "", dir.ChangeProp); err != nil {
 		return err
 	}
-	if requested == svn.DepthEmpty {
-		return b.skipPathInfo(name)
+	if e.requested == svn.DepthEmpty {
+		return b.skipPathInfo(e.name)
 	}
-	old, err := reportEntries(ctx, src, base)
+	old, err := reportEntries(ctx, e.src, base)
 	if err != nil {
 		return err
 	}
-	entries, err := reportEntries(ctx, b.root, to)
+	entries, err := reportEntries(ctx, b.root, e.to)
 	if err != nil {
 		return err
 	}
 	// Consume explicit reports (and intermediate directories) before
 	// reconciling unreported children at their inherited revision.
-	for b.relevant(name) {
-		child, info, fetchPathInfoErr := b.fetchPathInfo(name)
-		if fetchPathInfoErr != nil {
-			return fetchPathInfoErr
-		}
-		if child == "" {
-			return svn.ErrReposBadRevisionReport
-		}
-		if info != nil && !info.rev.IsValid() && info.depth != svn.DepthExclude {
-			delete(old, child)
-			continue
-		}
-		out := path.Join(name, child)
-		sk, tk := old[child], entries[child]
-		excluded := info != nil && info.depth == svn.DepthExclude
-		skipDir := requested == svn.DepthFiles && (sk == svn.NodeDir || tk == svn.NodeDir)
-		if !excluded && !skipDir {
-			source := ""
-			if from != "" {
-				source = path.Join(from, child)
-			}
-			depth := below(wc)
-			if info != nil {
-				depth = info.depth
-			}
-			if fetchPathInfoErr = b.updateEntry(ctx, dir, src, source, sk, path.Join(to, child), tk, out, info, depth, below(requested)); fetchPathInfoErr != nil {
-				return fetchPathInfoErr
-			}
-		}
-		if fetchPathInfoErr = b.skipPathInfo(out); fetchPathInfoErr != nil {
-			return fetchPathInfoErr
-		}
-		delete(entries, child)
-		if !excluded || tk != svn.NodeNone {
-			delete(old, child)
+	for b.relevant(e.name) {
+		if err = b.reportedChild(ctx, dir, e, old, entries); err != nil {
+			return err
 		}
 	}
+	if err = b.deleteMissing(ctx, dir, e, old, entries); err != nil {
+		return err
+	}
+	return b.unreportedChildren(ctx, dir, e, old, entries)
+}
+
+func (e *reportEntry) child(name, out, base string, sk, tk svn.NodeKind) reportEntry {
+	from := ""
+	if base != "" {
+		from = path.Join(base, name)
+	}
+	return reportEntry{
+		src: e.src, from: from, to: path.Join(e.to, name), name: out,
+		sourceKind: sk, targetKind: tk, wc: below(e.wc), requested: below(e.requested),
+	}
+}
+
+func (b *Report) reportedChild(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]svn.NodeKind) error {
+	name, info, err := b.fetchPathInfo(e.name)
+	if err != nil {
+		return err
+	}
+	if name == "" {
+		return svn.ErrReposBadRevisionReport
+	}
+	excluded := info != nil && info.depth == svn.DepthExclude
+	if info != nil && !info.rev.IsValid() && !excluded {
+		delete(old, name)
+		return nil
+	}
+	sk, tk := old[name], entries[name]
+	out := path.Join(e.name, name)
+	skipDir := e.requested == svn.DepthFiles && (sk == svn.NodeDir || tk == svn.NodeDir)
+	if !excluded && !skipDir {
+		child := e.child(name, out, e.from, sk, tk)
+		if err = b.updateEntry(ctx, dir, &child, info); err != nil {
+			return err
+		}
+	}
+	if err = b.skipPathInfo(out); err != nil {
+		return err
+	}
+	delete(entries, name)
+	if !excluded || tk != svn.NodeNone {
+		delete(old, name)
+	}
+	return nil
+}
+
+func (b *Report) deleteMissing(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]svn.NodeKind) error {
 	for _, child := range reportKeys(old) {
 		if entries[child] != svn.NodeNone {
 			continue
 		}
 		kind := old[child]
-		if kind == svn.NodeFile && wc < svn.DepthFiles || kind == svn.NodeDir && (wc < svn.DepthImmediates || requested == svn.DepthFiles) {
+		if kind == svn.NodeFile && e.wc < svn.DepthFiles || kind == svn.NodeDir && (e.wc < svn.DepthImmediates || e.requested == svn.DepthFiles) {
 			continue
 		}
-		if err = b.deleteEntry(ctx, dir, path.Join(name, child), path.Join(to, child), src.Revision(), false); err != nil {
-			return err
-		}
-	}
-	ordered, err := b.optimalOrder(ctx, to, entries)
-	if err != nil {
-		return err
-	}
-	for _, child := range ordered {
-		tk := entries[child]
-		sk := svn.NodeNone
-		source := ""
-		if !depthUpgrade(wc, requested, tk) {
-			if tk == svn.NodeFile && requested == svn.DepthUnknown && wc < svn.DepthFiles {
-				continue
-			}
-			if tk == svn.NodeDir && (wc < svn.DepthImmediates || requested == svn.DepthFiles) {
-				continue
-			}
-			sk = old[child]
-			if sk != svn.NodeNone {
-				source = path.Join(from, child)
-			}
-		}
-		if err = b.updateEntry(ctx, dir, src, source, sk, path.Join(to, child), tk, path.Join(name, child), nil, below(wc), below(requested)); err != nil {
+		if err := b.deleteEntry(ctx, dir, path.Join(e.name, child), path.Join(e.to, child), e.src.Revision(), false); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (b *Report) unreportedChildren(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]svn.NodeKind) error {
+	ordered, err := b.optimalOrder(ctx, e.to, entries)
+	if err != nil {
+		return err
+	}
+	for _, name := range ordered {
+		tk := entries[name]
+		upgrade := depthUpgrade(e.wc, e.requested, tk)
+		if !upgrade && e.skipChild(tk) {
+			continue
+		}
+		base, sk := "", svn.NodeNone
+		if !upgrade {
+			sk = old[name]
+			if sk != svn.NodeNone {
+				base = e.from
+			}
+		}
+		child := e.child(name, path.Join(e.name, name), base, sk, tk)
+		if err = b.updateEntry(ctx, dir, &child, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *reportEntry) skipChild(kind svn.NodeKind) bool {
+	return kind == svn.NodeFile && e.requested == svn.DepthUnknown && e.wc < svn.DepthFiles ||
+		kind == svn.NodeDir && (e.wc < svn.DepthImmediates || e.requested == svn.DepthFiles)
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -19,22 +20,24 @@ type reportStream struct {
 	writer    *bufio.Writer
 	reader    *bufio.Reader
 	remaining int64
-	maxField  int
+	maxField  uint64
 	lookahead *pathInfo
 }
 
 func (s *reportStream) Write(p []byte) (int, error) {
 	if s.file == nil {
 		if len(p) <= 1_000_000-s.memory.Len() {
-			return s.memory.Write(p)
+			n, _ := s.memory.Write(p) // bytes.Buffer.Write always returns a nil error.
+			return n, nil
 		}
 		f, err := os.CreateTemp("", "svn-report-*")
 		if err != nil {
-			return 0, err
+			return 0, errctx.Wrap("create report spill file", err)
 		}
 		s.file = f
 	}
-	return s.file.Write(p)
+	n, err := s.file.Write(p)
+	return n, errctx.Wrap("write report spill file", err)
 }
 
 func (s *reportStream) close() error {
@@ -54,20 +57,20 @@ func (s *reportStream) append(p pathInfo) error {
 	}
 	w := s.writer
 	header := binary.AppendVarint(w.AvailableBuffer(), int64(p.rev))
-	header = append(header, byte(p.depth), 0)
+	header = append(header, byte(p.depth), 0) //nolint:gosec // G115: preserve the signed depth byte, including DepthExclude (-1).
 	if p.empty {
 		header[len(header)-1] = 1
 	}
 	if _, err := w.Write(header); err != nil {
-		return err
+		return errctx.Wrap("write report header", err)
 	}
 	for _, value := range [...]string{p.name, p.link, p.token} {
-		s.maxField = max(s.maxField, len(value))
+		s.maxField = max(s.maxField, uint64(len(value)))
 		if _, err := w.Write(binary.AppendUvarint(w.AvailableBuffer(), uint64(len(value)))); err != nil {
-			return err
+			return errctx.Wrap("write report field length", err)
 		}
 		if _, err := w.WriteString(value); err != nil {
-			return err
+			return errctx.Wrap("write report field", err)
 		}
 	}
 	s.remaining++
@@ -79,12 +82,12 @@ func (s *reportStream) rewind() error {
 		return nil
 	}
 	if err := s.writer.Flush(); err != nil {
-		return err
+		return errctx.Wrap("flush report stream", err)
 	}
 	var r io.Reader = &s.memory
 	if s.file != nil {
 		if _, err := s.file.Seek(0, io.SeekStart); err != nil {
-			return err
+			return errctx.Wrap("rewind report spill file", err)
 		}
 		r = io.MultiReader(r, s.file)
 	}
@@ -102,31 +105,31 @@ func (s *reportStream) advance() error {
 	r := s.reader
 	rev, err := binary.ReadVarint(r)
 	if err != nil {
-		return err
+		return errctx.Wrap("read report revision", err)
 	}
 	depth, err := r.ReadByte()
 	if err != nil {
-		return err
+		return errctx.Wrap("read report depth", err)
 	}
 	empty, err := r.ReadByte()
 	if err != nil {
-		return err
+		return errctx.Wrap("read report start-empty flag", err)
 	}
-	p := &pathInfo{rev: svn.Revnum(rev), depth: svn.Depth(depth), empty: empty != 0}
+	p := &pathInfo{rev: svn.Revnum(rev), depth: svn.Depth(depth), empty: empty != 0} //nolint:gosec // G115: restore the signed depth byte written by append.
 	for _, field := range [...]*string{&p.name, &p.link, &p.token} {
 		n, err := binary.ReadUvarint(r)
 		if err != nil {
-			return err
+			return errctx.Wrap("read report field length", err)
 		}
 		if n == 0 {
 			continue
 		}
-		if n > uint64(s.maxField) {
+		if n > s.maxField {
 			return svn.ErrReposBadRevisionReport
 		}
 		data := make([]byte, n)
 		if _, err := io.ReadFull(r, data); err != nil {
-			return err
+			return errctx.Wrap("read report field", err)
 		}
 		*field = string(data)
 	}
