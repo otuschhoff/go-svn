@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -23,6 +24,8 @@ type reportNode struct {
 	lock string
 }
 
+// Crawl reports the BASE revisions, depths, switches and locks below targetPath
+// and finishes the report, or aborts it on failure.
 func (database *Database) Crawl(ctx context.Context, targetPath string, depth svn.Depth, reporter ra.Reporter) error {
 	return database.crawl(ctx, targetPath, depth, reporter, nil)
 }
@@ -37,200 +40,258 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 			_ = reporter.AbortReport(ctx)
 		}
 	}()
+	nodes, err := database.readReportNodes(ctx, target, depth)
+	if err != nil {
+		return err
+	}
+	if err = database.prepareReportNodes(ctx, nodes, update); err != nil {
+		return err
+	}
+	// libsvn_wc/adm_crawler.c: even an absent target needs an initial set_path.
+	if len(nodes) == 0 || nodes[0].row.relpath != target || !nodes[0].row.presentForReport() {
+		if depth == svn.DepthUnknown {
+			depth = svn.DepthInfinity
+		}
+		if err = reporter.SetPath(ctx, "", 0, depth, false, ""); err == nil {
+			err = reporter.DeletePath(ctx, "")
+		}
+	} else {
+		err = database.reportNodes(ctx, target, nodes, reporter, update)
+	}
+	if err == nil {
+		err = reporter.FinishReport(ctx)
+	}
+	return err //nolint:wrapcheck // Crawl passes through reporter callbacks, including client.Layout visitor errors.
+}
+
+func (row *nodeRow) presentForReport() bool {
+	return row.presence == string(PresenceNormal) || row.presence == string(PresenceIncomplete)
+}
+
+func (database *Database) readReportNodes(ctx context.Context, target string, depth svn.Depth) ([]reportNode, error) {
 	// Reports are depth first: A/child must precede siblings such as A-copy.
 	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE WHERE wc_id = ? ORDER BY replace(local_relpath,'/',char(0))`, database.wcID)
 	if err != nil {
-		return err
+		return nil, errctx.Wrap("query BASE report nodes", err)
 	}
 	defer func() { _ = rows.Close() }()
 	var nodes []reportNode
 	for rows.Next() {
 		row := &nodeRow{}
-		if err := rows.Scan(&row.relpath, &row.opDepth, &row.reposID, &row.reposPath, &row.revision, &row.presence, &row.movedHere, &row.movedTo, &row.kind, &row.properties, &row.depth, &row.checksum, &row.symlinkTarget, &row.changedRevision, &row.changedDate, &row.changedAuthor, &row.translatedSize, &row.lastModified, &row.fileExternal); err != nil {
-			return err
+		if scanErr := scanNode(rows, row); scanErr != nil {
+			return nil, scanErr
 		}
 		if row.fileExternal && row.relpath != target {
 			continue
 		}
-		if !withinDepth(target, row.relpath, depth, row.kind != svn.NodeDir.String()) {
-			continue
+		if withinDepth(target, row.relpath, depth, row.kind != svn.NodeDir.String()) {
+			nodes = append(nodes, reportNode{row: row})
 		}
-		nodes = append(nodes, reportNode{row: row})
 	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
+	if err = rows.Err(); err != nil {
+		return nil, errctx.Wrap("iterate BASE report nodes", err)
 	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
+	return nodes, errctx.Wrap("close BASE report nodes", rows.Close())
+}
+
+func (database *Database) prepareReportNodes(ctx context.Context, nodes []reportNode, update *UpdateOptions) error {
 	for index := range nodes {
+		item := &nodes[index]
 		if update != nil {
-			if restoreMissingErr := database.restoreMissing(ctx, nodes[index].row, update); restoreMissingErr != nil {
-				return restoreMissingErr
+			if err := database.restoreMissing(ctx, item.row, update); err != nil {
+				return err
 			}
 		}
-		err := database.sql.QueryRowContext(ctx, `SELECT lock_token FROM LOCK WHERE repos_id = ? AND repos_relpath = ?`, nodes[index].row.reposID, nodes[index].row.reposPath).Scan(&nodes[index].lock)
+		err := database.sql.QueryRowContext(ctx, `SELECT lock_token FROM LOCK WHERE repos_id = ? AND repos_relpath = ?`, item.row.reposID, item.row.reposPath).Scan(&item.lock)
 		if err != nil && err != sql.ErrNoRows {
-			return err
+			return errctx.Wrap("read report lock token", err)
 		}
 	}
-	// Matches libsvn_wc/adm_crawler.c: svn_wc_crawl_revisions6 always starts
-	// with set_path, even when the target is absent or linked.
-	if len(nodes) == 0 || nodes[0].row.relpath != target ||
-		(nodes[0].row.presence != string(PresenceNormal) && nodes[0].row.presence != string(PresenceIncomplete)) {
-		if depth == svn.DepthUnknown {
-			depth = svn.DepthInfinity
-		}
-		if err := reporter.SetPath(ctx, "", 0, depth, false, ""); err != nil {
-			return err
-		}
-		if err := reporter.DeletePath(ctx, ""); err != nil {
-			return err
-		}
-		return reporter.FinishReport(ctx)
-	}
+	return nil
+}
+
+func (database *Database) reportNodes(ctx context.Context, target string, nodes []reportNode, reporter ra.Reporter, update *UpdateOptions) error {
 	depths := make(map[string]svn.Depth, len(nodes))
 	revisions := make(map[string]svn.Revnum, len(nodes))
 	for index, item := range nodes {
 		row := item.row
 		reportPath := strings.TrimPrefix(strings.TrimPrefix(row.relpath, target), "/")
-		nodeDepth := svn.DepthInfinity
-		if row.depth != "" {
-			nodeDepth, err = svn.ParseDepth(row.depth)
-			if err != nil {
-				return err
+		nodeDepth, err := row.reportDepth()
+		if err != nil {
+			return err
+		}
+		switch {
+		case row.presence == string(PresenceNotPresent), row.presence == string(PresenceServerExcluded),
+			row.presence == string(PresenceExcluded) && update != nil && update.SetDepth != nil:
+			err = reporter.DeletePath(ctx, reportPath)
+		case row.presence == string(PresenceExcluded):
+			err = reporter.SetPath(ctx, reportPath, nodes[0].row.revision, svn.DepthExclude, false, "")
+		default:
+			depths[row.relpath] = nodeDepth
+			// A start-empty report must explicitly describe already populated children.
+			if row.presence == string(PresenceIncomplete) {
+				depths[row.relpath] = svn.DepthEmpty
 			}
-		}
-		if row.presence == string(PresenceNotPresent) || row.presence == string(PresenceServerExcluded) || row.presence == string(PresenceExcluded) && update != nil && update.SetDepth != nil {
-			if err := reporter.DeletePath(ctx, reportPath); err != nil {
-				return err
+			parent, switched, switchErr := database.reportParent(ctx, nodes, row)
+			if switchErr != nil {
+				return switchErr
 			}
-			continue
-		}
-		if row.presence == string(PresenceExcluded) {
-			if err := reporter.SetPath(ctx, reportPath, nodes[0].row.revision, svn.DepthExclude, false, ""); err != nil {
-				return err
-			}
-			continue
-		}
-		parent := path.Dir(row.relpath)
-		if parent == "." {
-			parent = ""
-		}
-		depths[row.relpath] = nodeDepth
-		// A start-empty report must explicitly describe already populated children.
-		if row.presence == string(PresenceIncomplete) {
-			depths[row.relpath] = svn.DepthEmpty
-		}
-		parentReposPath := parentRepositoryPath(nodes, parent)
-		if row.relpath != "" && parentReposPath == "" {
-			if err := database.sql.QueryRowContext(ctx, `SELECT repos_path FROM NODES_BASE WHERE wc_id=? AND local_relpath=?`, database.wcID, parent).Scan(&parentReposPath); err != nil {
-				return err
-			}
-		}
-		expectedReposPath := path.Join(parentReposPath, path.Base(row.relpath))
-		switched := row.relpath != "" && expectedReposPath != row.reposPath
-		if index == 0 {
-			if err := reporter.SetPath(ctx, "", row.revision, nodeDepth, row.presence == string(PresenceIncomplete), ""); err != nil {
-				return err
-			}
+			revision, known := revisions[parent]
+			explicit := !known || row.revision != revision || item.needsReport(depths[parent], nodeDepth)
+			err = item.report(ctx, reporter, database.repository.Root, reportPath, nodeDepth, index == 0, switched, explicit)
 			revisions[row.relpath] = row.revision
-			if row.kind == svn.NodeDir.String() || !switched && item.lock == "" {
-				continue
-			}
 		}
-		parentRevision, parentKnown := revisions[parent]
-		// adm_crawler.c: explicitly report children beyond their parent's ambient depth.
-		sparse := depths[parent] == svn.DepthEmpty || row.kind == "dir" && (depths[parent] == svn.DepthFiles || depths[parent] == svn.DepthImmediates)
-		mustReport := index == 0 || sparse || switched || !parentKnown || row.revision != parentRevision || item.lock != "" || row.presence == string(PresenceIncomplete) || (row.kind == svn.NodeDir.String() && nodeDepth != svn.DepthInfinity)
-		if mustReport {
-			startEmpty := row.presence == string(PresenceIncomplete)
-			if switched {
-				url := strings.TrimSuffix(database.repository.Root, "/") + "/" + strings.TrimPrefix(row.reposPath, "/")
-				err = reporter.LinkPath(ctx, reportPath, url, row.revision, nodeDepth, startEmpty, item.lock)
-			} else {
-				err = reporter.SetPath(ctx, reportPath, row.revision, nodeDepth, startEmpty, item.lock)
-			}
-			if err != nil {
-				return err
-			}
+		if err != nil {
+			return err
 		}
-		revisions[row.relpath] = row.revision
 	}
-	return reporter.FinishReport(ctx)
+	return nil
+}
+
+func (row *nodeRow) reportDepth() (svn.Depth, error) {
+	if row.depth == "" {
+		return svn.DepthInfinity, nil
+	}
+	depth, err := svn.ParseDepth(row.depth)
+	return depth, errctx.Wrap("parse BASE report depth", err)
+}
+
+func (database *Database) reportParent(ctx context.Context, nodes []reportNode, row *nodeRow) (string, bool, error) {
+	if row.relpath == "" {
+		return "", false, nil
+	}
+	parent := path.Dir(row.relpath)
+	if parent == "." {
+		parent = ""
+	}
+	parentReposPath := parentRepositoryPath(nodes, parent)
+	if parentReposPath == "" {
+		if err := database.sql.QueryRowContext(ctx, `SELECT repos_path FROM NODES_BASE WHERE wc_id=? AND local_relpath=?`, database.wcID, parent).Scan(&parentReposPath); err != nil {
+			return "", false, errctx.Wrap("read parent repository path", err)
+		}
+	}
+	return parent, path.Join(parentReposPath, path.Base(row.relpath)) != row.reposPath, nil
+}
+
+func (item reportNode) needsReport(parentDepth, nodeDepth svn.Depth) bool {
+	// adm_crawler.c: explicitly report children beyond their parent's ambient depth.
+	dir := item.row.kind == svn.NodeDir.String()
+	sparse := parentDepth == svn.DepthEmpty || dir && (parentDepth == svn.DepthFiles || parentDepth == svn.DepthImmediates)
+	return sparse || item.lock != "" || item.row.presence == string(PresenceIncomplete) || dir && nodeDepth != svn.DepthInfinity
+}
+
+func (item reportNode) report(ctx context.Context, reporter ra.Reporter, root, name string, depth svn.Depth, first, switched, explicit bool) error {
+	row := item.row
+	startEmpty := row.presence == string(PresenceIncomplete)
+	// The initial set_path precedes even a linked or locked file target.
+	if first {
+		err := reporter.SetPath(ctx, "", row.revision, depth, startEmpty, "")
+		if err != nil || row.kind == svn.NodeDir.String() || !switched && item.lock == "" {
+			return err //nolint:wrapcheck // Preserve the initial SetPath callback's exact stop error.
+		}
+	}
+	var err error
+	if switched {
+		url := strings.TrimSuffix(root, "/") + "/" + strings.TrimPrefix(row.reposPath, "/")
+		err = reporter.LinkPath(ctx, name, url, row.revision, depth, startEmpty, item.lock)
+	} else if first || explicit {
+		err = reporter.SetPath(ctx, name, row.revision, depth, startEmpty, item.lock)
+	}
+	return err //nolint:wrapcheck // LinkPath and SetPath forward client.Layout visitor errors by identity.
 }
 
 // libsvn_wc/adm_crawler.c: restore missing BASE nodes before reporting them.
-func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *UpdateOptions) error {
-	if row.presence != string(PresenceNormal) && row.presence != string(PresenceIncomplete) || row.relpath == "" {
+func (database *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *UpdateOptions) error {
+	if !row.presentForReport() || row.relpath == "" {
 		return nil
 	}
-	name := filepath.Join(db.wcRoot, filepath.FromSlash(row.relpath))
+	name := filepath.Join(database.wcRoot, filepath.FromSlash(row.relpath))
 	if _, err := os.Lstat(name); err == nil || errors.Is(err, syscall.ENOTDIR) {
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("check for missing node: %w", err)
 	}
-	info, err := db.Info(ctx, name)
+	info, err := database.Info(ctx, name)
 	if err != nil {
 		return err
 	}
 	if info.OperationDepth != 0 && info.Presence != PresenceIncomplete || info.Conflict != nil && (info.Conflict.Tree || info.Kind != svn.NodeFile || !info.Conflict.Text) {
 		return nil
 	}
-	for p := filepath.Dir(name); p != db.wcRoot; p = filepath.Dir(p) {
-		stat, lstatErr := os.Lstat(p)
-		if errors.Is(lstatErr, os.ErrNotExist) || errors.Is(lstatErr, syscall.ENOTDIR) {
-			return nil
+	ready, err := database.restoreParentsPresent(name)
+	if err != nil || !ready {
+		return err
+	}
+	return database.restoreNode(ctx, row.relpath, name, info, opts)
+}
+
+func (database *Database) restoreParentsPresent(name string) (bool, error) {
+	for p := filepath.Dir(name); p != database.wcRoot; p = filepath.Dir(p) {
+		stat, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return false, nil
 		}
-		if lstatErr != nil {
-			return fmt.Errorf("check parent before restore: %w", lstatErr)
+		if err != nil {
+			return false, fmt.Errorf("check parent before restore: %w", err)
 		}
 		if !stat.IsDir() {
-			return nil
+			return false, nil
 		}
 	}
+	return true, nil
+}
+
+func (database *Database) restoreNode(ctx context.Context, relpath, name string, info *Info, opts *UpdateOptions) error {
 	switch {
 	case info.Kind == svn.NodeDir:
-		err = os.Mkdir(name, 0o755) //nolint:gosec // working-copy directory respects user umask
+		if err := os.Mkdir(name, 0o755); err != nil { //nolint:gosec // working-copy directory respects user umask
+			return errctx.Wrap("restore missing directory", err)
+		}
 	case info.Checksum != nil:
-		err = db.installFile(ctx, row.relpath, "", opts.UseCommitTimes, true)
+		if err := database.installFile(ctx, relpath, "", opts.UseCommitTimes, true); err != nil {
+			return err
+		}
 	default:
 		return nil
 	}
-	if c := info.Conflict; err == nil && c != nil {
-		if !c.Property {
-			err = db.Resolve(ctx, name)
-		} else {
-			// Removing the victim resolves text, but not a simultaneous property conflict.
-			if c.Data == nil || len(c.Data.Children) != 2 {
-				return svn.ErrWCCorrupt
-			}
-			records := c.Data.Children[1]
-			records.Children = slices.DeleteFunc(records.Children, func(n *skel.Node) bool { return len(n.Children) > 0 && string(n.Children[0].Atom) == "text" })
-			data, e := c.Data.MarshalBinary()
-			if e != nil {
-				return e
-			}
-			for _, marker := range []string{c.WorkingPath, c.OldPath, c.NewPath} {
-				if marker == "" {
-					continue
-				}
-				if filepath.Dir(marker) != filepath.Dir(name) || !strings.HasPrefix(marker, name+".") {
-					return svn.ErrWCCorrupt
-				}
-				if e := os.Remove(marker); e != nil && !errors.Is(e, os.ErrNotExist) {
-					return e
-				}
-			}
-			_, err = db.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET conflict_data=? WHERE wc_id=? AND local_relpath=?", data, db.wcID, row.relpath)
+	if info.Conflict != nil {
+		if err := database.resolveRestoredText(ctx, relpath, name, info.Conflict); err != nil {
+			return err
 		}
 	}
-	if err == nil && opts.Notify != nil {
+	if opts.Notify != nil {
 		opts.Notify(notify.Notify{Action: notify.ActionRestore, Path: name, Kind: info.Kind})
 	}
-	return err
+	return nil
+}
+
+func (database *Database) resolveRestoredText(ctx context.Context, relpath, name string, c *Conflict) error {
+	if !c.Property {
+		return database.Resolve(ctx, name)
+	}
+	// Removing the victim resolves text, but not a simultaneous property conflict.
+	if c.Data == nil || len(c.Data.Children) != 2 {
+		return svn.ErrWCCorrupt
+	}
+	records := c.Data.Children[1]
+	records.Children = slices.DeleteFunc(records.Children, func(n *skel.Node) bool { return len(n.Children) > 0 && string(n.Children[0].Atom) == "text" })
+	data, err := c.Data.MarshalBinary()
+	if err != nil {
+		return errctx.Wrap("encode remaining property conflict", err)
+	}
+	for _, marker := range []string{c.WorkingPath, c.OldPath, c.NewPath} {
+		if marker == "" {
+			continue
+		}
+		if filepath.Dir(marker) != filepath.Dir(name) || !strings.HasPrefix(marker, name+".") {
+			return svn.ErrWCCorrupt
+		}
+		if removeErr := os.Remove(marker); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return errctx.Wrap("remove restored text conflict marker", removeErr)
+		}
+	}
+	_, err = database.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET conflict_data=? WHERE wc_id=? AND local_relpath=?", data, database.wcID, relpath)
+	return errctx.Wrap("store remaining property conflict", err)
 }
 
 func parentRepositoryPath(nodes []reportNode, relpath string) string {
