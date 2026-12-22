@@ -42,10 +42,10 @@ func TestDigestIndex(t *testing.T) {
 		if _, e := exec.LookPath("svnadmin"); e != nil {
 			t.Skip(e)
 		}
-		if out, e := exec.Command("svnadmin", "lslocks", f.path).CombinedOutput(); e != nil || !strings.Contains(string(out), "/a/go") {
+		if out, e := svnCommand(t, "svnadmin", "lslocks", f.path).CombinedOutput(); e != nil || !strings.Contains(string(out), "/a/go") {
 			t.Fatalf("%v: %s", e, out)
 		}
-		if out, e := exec.Command("svnadmin", "lock", f.path, "/a/apache", "user", os.DevNull).CombinedOutput(); e != nil {
+		if out, e := svnCommand(t, "svnadmin", "lock", f.path, "/a/apache", "user", os.DevNull).CombinedOutput(); e != nil {
 			t.Fatalf("%v: %s", e, out)
 		}
 		data, e := os.ReadFile(f.lockPath(lockDigest("/")))

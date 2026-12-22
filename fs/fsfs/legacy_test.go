@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -41,8 +42,8 @@ func TestLegacyAllocation(t *testing.T) {
 		}
 	}
 	current := filepath.Join(f.path, "db", "current")
-	if got, err := os.ReadFile(current); err != nil || string(got) != "2 3 1\n" {
-		t.Fatalf("current: %q, %v", got, err)
+	if got := testutil.ReadFile(t, current); string(got) != "2 3 1\n" {
+		t.Fatalf("current: %q", got)
 	}
 	for _, name := range []string{"txn-current", "txn-current-lock", "txn-protorevs", "rep-cache.db", "min-unpacked-rev"} {
 		if _, err := os.Stat(filepath.Join(f.path, "db", name)); !os.IsNotExist(err) {
@@ -119,7 +120,7 @@ func TestLegacyWrites(t *testing.T) {
 			}
 			run := func(tool string, args ...string) string {
 				t.Helper()
-				out, err := exec.Command(tool, args...).CombinedOutput()
+				out, err := svnCommand(t, tool, args...).CombinedOutput()
 				if err != nil {
 					t.Fatalf("%s %v: %v\n%s", tool, args, err, out)
 				}
@@ -136,14 +137,16 @@ func TestLegacyWrites(t *testing.T) {
 			f, err := Open(ctx, repo)
 			check(err)
 			for base := svn.Revnum(0); base < 3; base++ {
-				txn, err := f.BeginTxn(ctx, base)
-				check(err)
+				txn, beginTxnErr := f.BeginTxn(ctx, base)
+				check(beginTxnErr)
 				if got := run("svnadmin", "lstxns", repo); got != txn.Name() {
 					t.Fatalf("lstxns: %s", got)
 				}
-				root, err := txn.Root(ctx)
-				check(err)
+				root, beginTxnErr := txn.Root(ctx)
+				check(beginTxnErr)
 				switch base {
+				case svn.InvalidRevnum:
+					t.Fatal("invalid base revision")
 				case 0:
 					check(root.MakeDir(ctx, "/A"))
 					check(root.MakeFile(ctx, "/A/f"))
@@ -158,19 +161,17 @@ func TestLegacyWrites(t *testing.T) {
 					run("svnmucc", "-m", "delete", "rm", u+"/B")
 				}
 				if base != 0 {
-					txn, err = f.OpenTxn(ctx, txn.Name())
-					check(err)
+					txn, beginTxnErr = f.OpenTxn(ctx, txn.Name())
+					check(beginTxnErr)
 				}
 				if got := run("svnlook", "cat", "-t", txn.Name(), repo, "A/f"); got != "contents" {
 					t.Fatalf("svnlook: %s", got)
 				}
-				rev, err := txn.Commit(ctx, nil, false)
-				check(err)
+				rev, beginTxnErr := txn.Commit(ctx, nil, false)
+				check(beginTxnErr)
 				for _, path := range []string{filepath.Join(repo, "db", "current"), f.unpackedRevisionPath(rev)} {
-					got, err := os.ReadFile(path)
-					check(err)
-					want, err := os.ReadFile(ref + strings.TrimPrefix(path, repo))
-					check(err)
+					got := testutil.ReadFile(t, path)
+					want := testutil.ReadFile(t, ref+strings.TrimPrefix(path, repo))
 					if string(got) != string(want) {
 						t.Errorf("%s: got %q, Apache wrote %q", path, got, want)
 					}

@@ -81,7 +81,7 @@ func concurrentCommits(t *testing.T, separate bool) {
 		}
 	})
 	if binary, err := exec.LookPath("svnadmin"); err == nil {
-		out, err := exec.CommandContext(ctx, binary, "verify", "-q", shared.Path()).CombinedOutput()
+		out, err := svnCommand(t, binary, "verify", "-q", shared.Path()).CombinedOutput()
 		if err != nil {
 			t.Errorf("svnadmin verify: %v\n%s", err, out)
 		}

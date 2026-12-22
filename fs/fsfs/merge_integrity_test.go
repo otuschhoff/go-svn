@@ -21,15 +21,15 @@ func TestConcurrentDeleteReplaceCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range []string{"/gone", "/old", "/source"} {
-		if err := r.MakeFile(ctx, p); err != nil {
-			t.Fatal(err)
+		if makeFileErr := r.MakeFile(ctx, p); makeFileErr != nil {
+			t.Fatal(makeFileErr)
 		}
-		if err := r.ApplyText(ctx, p, strings.NewReader(p)); err != nil {
-			t.Fatal(err)
+		if applyTextErr := r.ApplyText(ctx, p, strings.NewReader(p)); applyTextErr != nil {
+			t.Fatal(applyTextErr)
 		}
 	}
-	if _, err := seed.Commit(ctx, nil, false); err != nil {
-		t.Fatal(err)
+	if _, commitErr := seed.Commit(ctx, nil, false); commitErr != nil {
+		t.Fatal(commitErr)
 	}
 	a, err := f.BeginTxn(ctx, 1)
 	if err != nil {
@@ -40,19 +40,19 @@ func TestConcurrentDeleteReplaceCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range []string{"/gone", "/old"} {
-		if err := r.Delete(ctx, p); err != nil {
-			t.Fatal(err)
+		if deleteErr := r.Delete(ctx, p); deleteErr != nil {
+			t.Fatal(deleteErr)
 		}
 	}
-	if err := r.Copy(ctx, 1, "/source", "/old"); err != nil {
-		t.Fatal(err)
+	if copyErr := r.Copy(ctx, 1, "/source", "/old"); copyErr != nil {
+		t.Fatal(copyErr)
 	}
 	done := make(chan error, 1)
 	go func() {
 		b, e := f.BeginTxn(ctx, 1)
 		if e == nil {
-			br, err := b.Root(ctx)
-			e = err
+			br, rootErr := b.Root(ctx)
+			e = rootErr
 			if e == nil {
 				e = br.MakeFile(ctx, "/other")
 			}
@@ -62,13 +62,13 @@ func TestConcurrentDeleteReplaceCopy(t *testing.T) {
 		}
 		done <- e
 	}()
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	if mergeErr := <-done; mergeErr != nil {
+		t.Fatal(mergeErr)
 	}
-	if _, err := exec.LookPath("svnmucc"); err == nil {
+	if _, lookPathErr := exec.LookPath("svnmucc"); lookPathErr == nil {
 		target := url.URL{Scheme: "file", Path: f.path + "/external"}
-		if out, err := exec.CommandContext(ctx, "svnmucc", "-m", "interleaved", "mkdir", target.String()).CombinedOutput(); err != nil {
-			t.Fatalf("svnmucc: %v: %s", err, out)
+		if out, combinedOutputErr := svnCommand(t, "svnmucc", "-m", "interleaved", "mkdir", target.String()).CombinedOutput(); combinedOutputErr != nil {
+			t.Fatalf("svnmucc: %v: %s", combinedOutputErr, out)
 		}
 	}
 	rev, err := a.Commit(ctx, nil, false)

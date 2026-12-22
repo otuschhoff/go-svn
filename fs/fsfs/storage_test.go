@@ -13,6 +13,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -23,7 +24,7 @@ func TestProtoStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer txn.Abort(ctx)
+	defer abortTestTxn(t, txn)
 	r, err := txn.Root(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -36,10 +37,7 @@ func TestProtoStorage(t *testing.T) {
 	if err = r.ApplyText(ctx, "/a", bytes.NewReader(content)); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := testutil.ReadFile(t, p)
 	if !bytes.HasPrefix(data, []byte("DELTA\nSVN\x02")) || len(data) >= len(content)/2 {
 		t.Errorf("not compressed: %q, %d bytes", data[:min(10, len(data))], len(data))
 	}
@@ -64,11 +62,11 @@ func TestProtoStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	if look, err := exec.LookPath("svnlook"); err == nil {
-		out, err := exec.Command(look, "cat", "-t", txn.Name(), f.path, "b").CombinedOutput()
+		out, err := svnCommand(t, look, "cat", "-t", txn.Name(), f.path, "b").CombinedOutput()
 		if err != nil || string(out) != "second" {
 			t.Fatalf("live second rep: %v: %q", err, out)
 		}
-		out, err = exec.Command(look, "changed", "-t", txn.Name(), f.path).CombinedOutput()
+		out, err = svnCommand(t, look, "changed", "-t", txn.Name(), f.path).CombinedOutput()
 		if err != nil || !bytes.Contains(out, []byte(" b\n")) || bytes.Contains(out, []byte(" a\n")) {
 			t.Fatalf("live changes: %v: %q", err, out)
 		}
@@ -82,7 +80,7 @@ func TestInterruptedProtoWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer txn.Abort(ctx)
+	defer abortTestTxn(t, txn)
 	r, err := txn.Root(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -259,7 +257,7 @@ func TestStorageScale(t *testing.T) {
 				t.Fatal("protorev replaced rather than appended")
 			}
 			if admin, err := exec.LookPath("svnadmin"); err == nil {
-				if out, err := exec.Command(admin, "verify", "-q", f.path).CombinedOutput(); err != nil {
+				if out, err := svnCommand(t, admin, "verify", "-q", f.path).CombinedOutput(); err != nil {
 					t.Fatalf("%v: %s", err, out)
 				}
 			}

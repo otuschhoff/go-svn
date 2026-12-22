@@ -10,6 +10,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -23,14 +24,14 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 	}
 	f, err := Create(ctx, filepath.Join(b.TempDir(), "repo"), CreateOptions{})
 	check(err)
-	defer f.Close()
+	defer testutil.Close(b, f)
 	f.config.L2PPageSize = 8
 	data := bytes.Repeat([]byte("abcd"), 65536)
 	for rev := svn.Revnum(0); rev < 3; rev++ {
-		tx, err := f.BeginTxn(ctx, rev)
-		check(err)
-		root, err := tx.Root(ctx)
-		check(err)
+		tx, beginTxnErr := f.BeginTxn(ctx, rev)
+		check(beginTxnErr)
+		root, beginTxnErr := tx.Root(ctx)
+		check(beginTxnErr)
 		if rev == 0 {
 			for i := range 128 {
 				check(root.MakeFile(ctx, fmt.Sprintf("/file%d", i)))
@@ -38,8 +39,8 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 		}
 		data[0] = byte(rev)
 		check(root.ApplyText(ctx, "/file0", bytes.NewReader(data)))
-		_, err = tx.Commit(ctx, nil, false)
-		check(err)
+		_, beginTxnErr = tx.Commit(ctx, nil, false)
+		check(beginTxnErr)
 	}
 	source, err := f.RevisionRoot(ctx, 2)
 	check(err)
@@ -52,14 +53,14 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 	})
 	b.Run("Delta", func(b *testing.B) {
 		for b.Loop() {
-			stream, err := target.GetFileDelta(ctx, source, "/file0", "/file0")
-			check(err)
+			stream, getFileDeltaErr := target.GetFileDelta(ctx, source, "/file0", "/file0")
+			check(getFileDeltaErr)
 			for {
-				_, err = stream.NextWindow()
-				if errors.Is(err, io.EOF) {
+				_, getFileDeltaErr = stream.NextWindow()
+				if errors.Is(getFileDeltaErr, io.EOF) {
 					break
 				}
-				check(err)
+				check(getFileDeltaErr)
 			}
 		}
 	})
@@ -72,7 +73,7 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 	})
 	tx, err := f.BeginTxn(ctx, 3)
 	check(err)
-	defer tx.Abort(ctx)
+	defer abortTestTxn(b, tx)
 	t := tx.(*Transaction)
 	b.Run("LookupMiss", func(b *testing.B) {
 		candidate := repCandidate{rep: &Representation{SHA1: "absent"}}
@@ -98,7 +99,7 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 	b.Run("Merge", func(b *testing.B) {
 		other, err := f.BeginTxn(ctx, 0)
 		check(err)
-		defer other.Abort(ctx)
+		defer abortTestTxn(b, other)
 		local := other.(*Transaction)
 		for i := range 1024 {
 			local.changes[fmt.Sprintf("/local%d", i)] = fs.PathChange{Kind: fs.ChangeAdd}

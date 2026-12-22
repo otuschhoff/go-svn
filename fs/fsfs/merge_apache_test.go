@@ -63,7 +63,7 @@ func TestApachePermanentIDs(t *testing.T) {
 		if _, err := exec.LookPath("svnlook"); err != nil {
 			t.Skip("svnlook not on PATH")
 		}
-		out, err := exec.Command("svnlook", "tree", "--show-ids", "--full-paths", fs.Path()).CombinedOutput()
+		out, err := svnCommand(t, "svnlook", "tree", "--show-ids", "--full-paths", fs.Path()).CombinedOutput()
 		if err != nil {
 			t.Fatalf("svnlook: %v\n%s", err, out)
 		}
@@ -98,7 +98,7 @@ func TestMergeApacheRevision(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			run := func(tool string, args ...string) {
 				t.Helper()
-				if out, err := exec.Command(tool, args...).CombinedOutput(); err != nil {
+				if out, err := svnCommand(t, tool, args...).CombinedOutput(); err != nil {
 					t.Fatalf("%s %v: %v\n%s", tool, args, err, out)
 				}
 			}
@@ -116,22 +116,15 @@ func TestMergeApacheRevision(t *testing.T) {
 			if tc.name == "mixed-history" {
 				// r10 is the first revision whose base-36 and decimal spellings differ.
 				for rev := svn.Revnum(1); rev <= 10; rev++ {
-					seed, err := fs.BeginTxn(ctx, rev-1)
-					if err != nil {
-						t.Fatal(err)
-					}
+					seed, beginErr := fs.BeginTxn(ctx, rev-1)
+					txnOK(t, beginErr)
 					if rev == 10 {
-						r, err := seed.Root(ctx)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if err := r.MakeDir(ctx, "/seed"); err != nil {
-							t.Fatal(err)
-						}
+						root, rootErr := seed.Root(ctx)
+						txnOK(t, rootErr)
+						txnOK(t, root.MakeDir(ctx, "/seed"))
 					}
-					if _, err := seed.Commit(ctx, nil, false); err != nil {
-						t.Fatal(err)
-					}
+					_, commitErr := seed.Commit(ctx, nil, false)
+					txnOK(t, commitErr)
 				}
 			}
 			base, err := fs.YoungestRevision(ctx)
@@ -146,11 +139,11 @@ func TestMergeApacheRevision(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := root.MakeFile(ctx, tc.local); err != nil {
-				t.Fatal(err)
+			if makeFileErr := root.MakeFile(ctx, tc.local); makeFileErr != nil {
+				t.Fatal(makeFileErr)
 			}
-			if err := root.ApplyText(ctx, tc.local, strings.NewReader("Go")); err != nil {
-				t.Fatal(err)
+			if applyTextErr := root.ApplyText(ctx, tc.local, strings.NewReader("Go")); applyTextErr != nil {
+				t.Fatal(applyTextErr)
 			}
 			switch tc.name {
 			case "file":
@@ -167,8 +160,8 @@ func TestMergeApacheRevision(t *testing.T) {
 			default:
 				run("svn", "mkdir", "-m", "x", baseURL+tc.other)
 			}
-			if _, err := txn.Commit(ctx, nil, false); err != nil {
-				t.Fatal(err)
+			if _, commitErr := txn.Commit(ctx, nil, false); commitErr != nil {
+				t.Fatal(commitErr)
 			}
 			youngest, err := fs.YoungestRevision(ctx)
 			if err != nil || youngest != base+2 {

@@ -102,7 +102,7 @@ func TestCommitConfiguredPages(t *testing.T) {
 	txnOK(t, err)
 	defer testutil.Close(t, f)
 	data := make([]byte, 8192)
-	rng := rand.New(rand.NewPCG(1, 2))
+	rng := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // Deterministic incompressible test data, not a secret.
 	for i := range data {
 		data[i] = byte(rng.Uint32() & 0xff)
 	}

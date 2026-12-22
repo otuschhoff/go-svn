@@ -46,6 +46,8 @@ func TestClosestCopyNewChildren(t *testing.T) {
 		root, err := txn.Root(ctx)
 		check(err)
 		switch base {
+		case svn.InvalidRevnum:
+			t.Fatal("invalid base revision")
 		case 0:
 			check(root.MakeDir(ctx, "/src"))
 			check(root.MakeFile(ctx, "/src/f"))
