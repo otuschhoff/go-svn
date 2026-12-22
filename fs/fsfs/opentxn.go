@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"regexp"
@@ -38,12 +39,12 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 		return nil, svn.NewError(svn.ErrFSNoSuchTransaction, fmt.Sprintf("No such transaction '%s'", name))
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("inspect transaction directory: %w", err)
 	}
 	if f.format.Number < 3 {
 		t.legacyChanges, err = os.Stat(t.path("changes"))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("identify legacy transaction changes: %w", err)
 		}
 	}
 	err = t.withLock(ctx, func() error { return t.load(ctx) })
@@ -60,7 +61,10 @@ func (t *Transaction) statChanges() (os.FileInfo, error) {
 	if errors.Is(err, os.ErrNotExist) || err == nil && t.legacyChanges != nil && !os.SameFile(t.legacyChanges, info) {
 		return nil, svn.ErrFSNoSuchTransaction
 	}
-	return info, err
+	if err != nil {
+		return nil, fmt.Errorf("stat transaction changes: %w", err)
+	}
+	return info, nil
 }
 
 func (t *Transaction) checkFresh() error {
@@ -69,7 +73,7 @@ func (t *Transaction) checkFresh() error {
 		return err
 	}
 	if info.Size() != t.changeSize {
-		return fmt.Errorf("%w: reopen transaction %s", svn.ErrFSTxnOutOfDate, t.name)
+		return svn.NewError(svn.ErrFSTxnOutOfDate, svn.ErrFSTxnOutOfDate.DefaultMessage()+": reopen transaction "+t.name)
 	}
 	return nil
 }
@@ -90,7 +94,7 @@ func (t *Transaction) load(ctx context.Context) error {
 	// transaction.c:1354-1422 reserves node and copy IDs independently.
 	data, err := os.ReadFile(t.path("next-ids"))
 	if err != nil {
-		return err
+		return fmt.Errorf("read next transaction IDs: %w", err)
 	}
 	ids := strings.Fields(strings.TrimSuffix(string(data), "\x00"))
 	if len(ids) != 2 {
@@ -108,7 +112,7 @@ func (t *Transaction) load(ctx context.Context) error {
 	t.root = &TxnRoot{transaction: t}
 	data, err = os.ReadFile(t.path("changes"))
 	if err != nil {
-		return err
+		return fmt.Errorf("read transaction changes: %w", err)
 	}
 	t.changeSize = int64(len(data))
 	if _, err = readChanges(data, t.root); err != nil {
@@ -132,7 +136,7 @@ func parseNodeID(value, txn string) (ID, error) {
 func (t *Transaction) readMutable(id ID) (NodeRevision, error) {
 	data, err := os.ReadFile(t.path("node." + id.Node + "." + id.Copy))
 	if err != nil {
-		return NodeRevision{}, err
+		return NodeRevision{}, fmt.Errorf("read mutable node revision: %w", err)
 	}
 	n, err := readNodeRevision(data, t.name)
 	if err == nil && n.ID != id {
@@ -170,6 +174,22 @@ func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest 
 	}
 	n := newTxnNode(base, source, pred)
 	n.kind, n.createdPath, n.dirty = r.Kind, dest, true
+	if err = t.restoreNodeMetadata(n, &r); err != nil {
+		return nil, err
+	}
+	switch {
+	case n.kind == svn.NodeFile:
+		err = t.restoreFileText(n, r.Text)
+	case r.Text != nil && !r.Text.Revision.IsValid():
+		err = t.restoreChildren(ctx, n)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return n, nil
+}
+
+func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 	if r.HasMergeinfoCount {
 		n.baseNode.HasMergeinfoCount = true
 		n.baseNode.MergeinfoCount = r.MergeinfoCount
@@ -182,7 +202,7 @@ func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest 
 	if strings.HasPrefix(r.ID.Copy, "_") {
 		id, err := strconv.ParseInt(r.ID.Copy[1:], 36, 64)
 		if err != nil {
-			return nil, svn.ErrFSCorrupt
+			return svn.ErrFSCorrupt
 		}
 		// Older Go transactions shared the node and copy sequence.
 		t.nextCopy = max(t.nextCopy, id+1)
@@ -190,89 +210,98 @@ func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest 
 	if r.Predecessor == nil {
 		id, err := strconv.ParseInt(strings.TrimPrefix(r.ID.Node, "_"), 36, 64)
 		if !strings.HasPrefix(r.ID.Node, "_") || err != nil || id >= t.nextNode {
-			return nil, fmt.Errorf("%w: invalid new node ID %s", svn.ErrFSCorrupt, r.ID.Node)
+			return svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.DefaultMessage()+": invalid new node ID "+r.ID.Node)
 		}
 		n.newNode = true
 		n.temporaryID = r.ID.Node
 		n.propsReady = true
 		n.properties = make(svn.Props)
 	}
-	file := t.nodePath(n)
 	if r.Properties != nil && !r.Properties.Revision.IsValid() {
-		f, err := os.Open(file + ".props")
+		f, err := os.Open(t.nodePath(n) + ".props")
 		if err != nil {
-			return nil, err
+			return fmt.Errorf("open transaction node properties: %w", err)
 		}
 		n.properties, err = hashfile.Read(f)
-		f.Close()
+		_ = f.Close()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		n.propsReady, n.propsModified = true, true
 	}
-	if n.kind == svn.NodeFile {
-		if r.Text != nil && (pred.Text == nil || *r.Text != *pred.Text || t.changes[dest].TextModified) {
-			n.text = r.Text
-		}
-		if rep := r.Text; rep != nil && !rep.Revision.IsValid() {
-			if rep.MD5 == "" {
-				return nil, svn.ErrFSCorrupt
-			}
-			n.offset = rep.Item
-			if t.filesystem.format.Addressing == AddressingLogical {
-				if rep.Item < 3 || rep.Item-3 >= int64(len(t.entries)) {
-					return nil, svn.ErrFSCorrupt
-				}
-				n.offset = t.entries[rep.Item-3].offset
-			}
-			if n.offset >= t.protoSize || rep.Length > t.protoSize-n.offset {
-				return nil, svn.ErrFSCorrupt
-			}
-			if rep.SHA1 != "" && t.filesystem.config.EnableRepSharing {
-				if t.textReps == nil {
-					t.textReps = make(map[string]repCandidate)
-				}
-				t.textReps[rep.SHA1] = repCandidate{rep: rep, offset: n.offset, end: t.protoSize}
-			}
-		}
-	} else if r.Text != nil && !r.Text.Revision.IsValid() {
-		entries, err := t.readChildren(file + ".children")
-		if err != nil {
-			return nil, err
-		}
-		n.children = make(map[string]*txnNode, len(entries))
-		n.childrenReady, n.childrenWritten = true, true
-		for name, entry := range entries {
-			if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
-				return nil, svn.ErrFSCorrupt
-			}
-			src, dst := path.Join(source, name), path.Join(dest, name)
-			var child *txnNode
-			if entry.id.Revision.IsValid() {
-				child = n.immutableChild(name, entry)
-			} else {
-				rev, err := t.readMutable(entry.id)
-				if err != nil {
-					return nil, err
-				}
-				child, err = t.restoreNode(ctx, base, src, dst, rev)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if child.kind != entry.kind {
-				return nil, svn.ErrFSCorrupt
-			}
-			n.children[name] = child
-		}
-	}
-	return n, nil
+	return nil
 }
 
-func (t *Transaction) readChildren(name string) (map[string]directoryEntry, error) {
-	f, err := os.Open(name)
+func (t *Transaction) restoreFileText(n *txnNode, rep *Representation) error {
+	if rep == nil {
+		return nil
+	}
+	if previous := n.baseNode.Text; previous == nil || *rep != *previous || t.changes[n.createdPath].TextModified {
+		n.text = rep
+	}
+	if rep.Revision.IsValid() {
+		return nil
+	}
+	if rep.MD5 == "" {
+		return svn.ErrFSCorrupt
+	}
+	n.offset = rep.Item
+	if t.filesystem.format.Addressing == AddressingLogical {
+		if rep.Item < 3 || rep.Item-3 >= int64(len(t.entries)) {
+			return svn.ErrFSCorrupt
+		}
+		n.offset = t.entries[rep.Item-3].offset
+	}
+	if n.offset >= t.protoSize || rep.Length > t.protoSize-n.offset {
+		return svn.ErrFSCorrupt
+	}
+	if rep.SHA1 != "" && t.filesystem.config.EnableRepSharing {
+		if t.textReps == nil {
+			t.textReps = make(map[string]repCandidate)
+		}
+		t.textReps[rep.SHA1] = repCandidate{rep: rep, offset: n.offset, end: t.protoSize}
+	}
+	return nil
+}
+
+func (t *Transaction) restoreChildren(ctx context.Context, n *txnNode) error {
+	entries, err := t.readChildren(n)
+	if err != nil {
+		return err
+	}
+	n.children = make(map[string]*txnNode, len(entries))
+	n.childrenReady, n.childrenWritten = true, true
+	for name, entry := range entries {
+		if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+			return svn.ErrFSCorrupt
+		}
+		child, err := t.restoreChild(ctx, n, name, entry)
+		if err != nil {
+			return err
+		}
+		if child.kind != entry.kind {
+			return svn.ErrFSCorrupt
+		}
+		n.children[name] = child
+	}
+	return nil
+}
+
+func (t *Transaction) restoreChild(ctx context.Context, parent *txnNode, name string, entry directoryEntry) (*txnNode, error) {
+	if entry.id.Revision.IsValid() {
+		return parent.immutableChild(name, entry), nil
+	}
+	rev, err := t.readMutable(entry.id)
 	if err != nil {
 		return nil, err
+	}
+	return t.restoreNode(ctx, parent.base, path.Join(parent.basePath, name), path.Join(parent.createdPath, name), rev)
+}
+
+func (t *Transaction) readChildren(n *txnNode) (map[string]directoryEntry, error) {
+	f, err := os.Open(t.nodePath(n) + ".children")
+	if err != nil {
+		return nil, fmt.Errorf("open transaction directory entries: %w", err)
 	}
 	defer f.Close()
 	// cached_data.c:2603-2634. The initial hash ends at END; incremental K/D records end at EOF.
@@ -293,7 +322,7 @@ func (t *Transaction) readChildren(name string) (map[string]directoryEntry, erro
 func (t *Transaction) loadIndexes() error {
 	info, err := os.Stat(t.protorevPath())
 	if err != nil {
-		return err
+		return fmt.Errorf("stat transaction protorevision: %w", err)
 	}
 	t.protoSize = info.Size()
 	if t.filesystem.format.Addressing == AddressingPhysical {
@@ -301,7 +330,7 @@ func (t *Transaction) loadIndexes() error {
 	}
 	p, err := os.ReadFile(t.path("index.p2l"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return fmt.Errorf("read physical-to-logical transaction index: %w", err)
 	}
 	if len(p) == 0 {
 		t.protoSize = 0
@@ -309,7 +338,7 @@ func (t *Transaction) loadIndexes() error {
 	}
 	l, err := os.ReadFile(t.path("index.l2p"))
 	if err != nil {
-		return err
+		return fmt.Errorf("read logical-to-physical transaction index: %w", err)
 	}
 	next, err := readNumber(t.path("itemidx"))
 	if err != nil {
@@ -318,6 +347,10 @@ func (t *Transaction) loadIndexes() error {
 	if len(l)%16 != 0 || next != 3+int64(len(l)/16) {
 		return svn.ErrFSCorrupt
 	}
+	return t.decodeProtoIndexes(p, l)
+}
+
+func (t *Transaction) decodeProtoIndexes(p, l []byte) error {
 	// Earlier Go writers used a 32-bit type and checksum plus 12 padding bytes.
 	legacyBytes := len(l)/16*48 - len(p)
 	if legacyBytes < 0 || legacyBytes%4 != 0 || legacyBytes/4 > len(l)/16 {
@@ -332,12 +365,16 @@ func (t *Transaction) loadIndexes() error {
 		}
 		item := int64(len(t.entries)) + 3
 		checksum := binary.LittleEndian.Uint32(p[width-24:])
-		size := int64(u(p[8:]))
+		rawSize := u(p[8:])
+		if rawSize == 0 || rawSize > math.MaxInt64 {
+			return svn.ErrFSCorrupt
+		}
+		size := int64(rawSize)
 		if size > t.protoSize-end {
 			return svn.ErrFSIndexInconsistent
 		}
-		if int64(u(p)) != end || size <= 0 || binary.LittleEndian.Uint32(p[16:]) != p2lFileRepresentation ||
-			int64(u(p[width-8:])) != item || int64(u(l)) != end+1 || int64(u(l[8:])) != item {
+		if u(p) != uint64(end) || binary.LittleEndian.Uint32(p[16:]) != p2lFileRepresentation ||
+			u(p[width-8:]) != uint64(item) || u(l) != uint64(end+1) || u(l[8:]) != uint64(item) {
 			return svn.ErrFSCorrupt
 		}
 		t.entries = append(t.entries, p2lEntry{offset: end, size: size, kind: p2lFileRepresentation, checksum: checksum, item: item})
@@ -365,5 +402,8 @@ func (t *Transaction) prepareProto(file *os.File, actual int64) error {
 	if current.protoSize != t.protoSize {
 		return svn.ErrFSTxnOutOfDate
 	}
-	return file.Truncate(t.protoSize)
+	if err := file.Truncate(t.protoSize); err != nil {
+		return fmt.Errorf("trim interrupted protorevision append: %w", err)
+	}
+	return nil
 }
