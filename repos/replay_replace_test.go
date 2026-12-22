@@ -22,10 +22,10 @@ func TestReplayExpandedReplacements(t *testing.T) {
 	store, err := fs.Open(ctx, dir)
 	mustHistory(t, err)
 	for rev := svn.Revnum(0); rev < 2; rev++ {
-		txn, err := store.BeginTxn(ctx, rev)
-		mustHistory(t, err)
-		r, err := txn.Root(ctx)
-		mustHistory(t, err)
+		txn, txnErr := store.BeginTxn(ctx, rev)
+		mustHistory(t, txnErr)
+		r, rootErr := txn.Root(ctx)
+		mustHistory(t, rootErr)
 		if rev == 0 {
 			for _, p := range []string{"/src", "/src/plain", "/src/nested", "/src/switch", "/other"} {
 				mustHistory(t, r.MakeDir(ctx, p))
@@ -41,8 +41,8 @@ func TestReplayExpandedReplacements(t *testing.T) {
 			mustHistory(t, r.Delete(ctx, "/dst/nested"))
 			mustHistory(t, r.Copy(ctx, 1, "/other", "/dst/nested"))
 		}
-		_, err = txn.Commit(ctx, nil, false)
-		mustHistory(t, err)
+		_, txnErr = txn.Commit(ctx, nil, false)
+		mustHistory(t, txnErr)
 	}
 	root, _, err := repo.Root(ctx, 2)
 	mustHistory(t, err)

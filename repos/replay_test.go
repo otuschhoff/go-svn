@@ -33,11 +33,11 @@ func TestReplay(t *testing.T) {
 	mustHistory(t, err)
 	store, err := fs.Open(ctx, dir)
 	mustHistory(t, err)
-	for rev := svn.Revnum(1); rev <= 4; rev++ {
-		txn, err := store.BeginTxn(ctx, rev-1)
-		mustHistory(t, err)
-		root, err := txn.Root(ctx)
-		mustHistory(t, err)
+	for rev := 1; rev <= 4; rev++ {
+		txn, txnErr := store.BeginTxn(ctx, svn.Revnum(rev-1))
+		mustHistory(t, txnErr)
+		root, rootErr := txn.Root(ctx)
+		mustHistory(t, rootErr)
 		switch rev {
 		case 1:
 			mustHistory(t, root.MakeDir(ctx, "/src"))
@@ -57,15 +57,15 @@ func TestReplay(t *testing.T) {
 			mustHistory(t, root.Delete(ctx, "/dst"))
 			mustHistory(t, root.ChangeNodeProp(ctx, "/", "root", []byte("v")))
 		}
-		_, err = txn.Commit(ctx, nil, false)
-		mustHistory(t, err)
+		_, txnErr = txn.Commit(ctx, nil, false)
+		mustHistory(t, txnErr)
 	}
 	repo, err := repos.Open(ctx, dir)
 	mustHistory(t, err)
 	replay := func(t *testing.T, rev svn.Revnum, base string, low svn.Revnum, send bool, auth func(context.Context, string) (bool, error)) string {
 		t.Helper()
-		root, _, err := repo.Root(ctx, rev)
-		mustHistory(t, err)
+		root, _, rootErr := repo.Root(ctx, rev)
+		mustHistory(t, rootErr)
 		var trace strings.Builder
 		mustHistory(t, repo.Replay(ctx, root, base, low, send, delta.Trace(&trace, delta.Noop()), auth))
 		return trace.String()
@@ -154,13 +154,15 @@ close-directory
 		}
 	}
 	denied := errors.New("authz failed")
-	err = repo.Replay(ctx, root, "/", 0, true, delta.Noop(), func(_ context.Context, p string) (bool, error) {
-		if p == "/src" {
-			return false, denied
+	for _, failPath := range []string{"/src", "/src/gone"} {
+		err = repo.Replay(ctx, root, "/", 0, true, delta.Noop(), func(_ context.Context, p string) (bool, error) {
+			if p == failPath {
+				return false, denied
+			}
+			return true, nil
+		})
+		if !errors.Is(err, denied) {
+			t.Errorf("authz error at %s: %v", failPath, err)
 		}
-		return true, nil
-	})
-	if !errors.Is(err, denied) {
-		t.Errorf("authz error: %v", err)
 	}
 }
