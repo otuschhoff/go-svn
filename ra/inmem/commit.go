@@ -242,8 +242,8 @@ func (windows *commitWindows) Window(window *delta.Window) error {
 	if err != nil {
 		return err
 	}
-	_, err = windows.file.target.Write(content)
-	return err
+	windows.file.target.Write(content) // bytes.Buffer.Write always returns a nil error.
+	return nil
 }
 
 func (windows *commitWindows) Close() error {
