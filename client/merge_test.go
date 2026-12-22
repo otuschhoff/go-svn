@@ -104,8 +104,8 @@ func TestMergeRangeAppliesChangesAndRecordsMergeinfo(t *testing.T) {
 		if !errors.Is(dryRunErr, svn.ErrClientNotReadyToMerge) || !strings.Contains(dryRunErr.Error(), name) {
 			t.Errorf("missing subtree: %v", dryRunErr)
 		}
-		if err := os.WriteFile(name, []byte("two\n"), 0o644); err != nil {
-			t.Fatal(err)
+		if writeErr := os.WriteFile(name, []byte("two\n"), 0o644); writeErr != nil {
+			t.Fatal(writeErr)
 		}
 	})
 	for name, want := range map[string]string{"edited": "two\n", "added": "$Revision: 2 $\n"} {

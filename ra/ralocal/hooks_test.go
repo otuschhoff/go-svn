@@ -245,7 +245,7 @@ func TestInvalidHookToken(t *testing.T) {
 	s.SetUser("bob")
 	hookCheck(t, hookCommit(t, s, 0, nil))
 	for _, token := range []string{"wrong:token", "opaquelocktoken:é", "opaquelocktoken:x\n"} {
-		hookCheck(t, os.WriteFile(filepath.Join(s.repository.Path(), "hooks", "pre-lock"), []byte("#!/bin/sh\nprintf '"+token+"'"), 0o755)) //nolint:gosec // hook scripts must be executable
+		hookCheck(t, os.WriteFile(filepath.Join(s.repository.Path(), "hooks", "pre-lock"), []byte("#!/bin/sh\nprintf '"+token+"'"), 0o755))
 		if err := s.Lock(t.Context(), map[string]svn.Revnum{hookFile: 1}, "", false, nil); !errors.Is(err, svn.ErrFSBadLockToken) {
 			t.Fatalf("%q: %v", token, err)
 		}

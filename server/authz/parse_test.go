@@ -140,8 +140,13 @@ func FuzzParse(f *testing.F) {
 			return
 		}
 		b, err := parse()
-		if err != nil || !reflect.DeepEqual(a, b) {
+		if err != nil || a == nil || b == nil {
 			t.Fatalf("inconsistent parse: %v", err)
+		}
+		// Compare the parsed policy, not the mutable filtered-tree cache.
+		if !reflect.DeepEqual(a.acls, b.acls) || !reflect.DeepEqual(a.users, b.users) ||
+			!reflect.DeepEqual(a.anon, b.anon) || !reflect.DeepEqual(a.authn, b.authn) || !reflect.DeepEqual(a.neg, b.neg) {
+			t.Fatal("inconsistent authorization policy")
 		}
 	})
 }
