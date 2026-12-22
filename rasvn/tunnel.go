@@ -68,14 +68,14 @@ func openConfiguredTunnel(ctx context.Context, tunnelName string, parsed *url.UR
 		commandLine = strings.TrimSpace(callbacks.Config.Get("tunnels", tunnelName, ""))
 	}
 	if tunnelName == "ssh" {
-		explicitBuiltin := isBuiltinTunnelKeyword(commandLine)
-		if !explicitBuiltin {
-			if override := strings.TrimSpace(os.Getenv("SVN_SSH")); override != "" {
-				commandLine = override
-			}
+		if isBuiltinTunnelKeyword(commandLine) {
+			return openDefaultSSHTunnel(ctx, true, parsed, username, port, callbacks)
 		}
-		if commandLine == "" || explicitBuiltin {
-			return openDefaultSSHTunnel(ctx, explicitBuiltin, parsed, username, port, callbacks)
+		if override := strings.TrimSpace(os.Getenv("SVN_SSH")); override != "" {
+			commandLine = override
+		}
+		if commandLine == "" {
+			return openDefaultSSHTunnel(ctx, false, parsed, username, port, callbacks)
 		}
 	}
 	return openTunnelProcessWithCommand(ctx, tunnelName, commandLine, parsed)
@@ -226,7 +226,7 @@ func (stream *processStream) Close() error {
 			if stream.command.Process != nil {
 				_ = stream.command.Process.Kill()
 			}
-			<-done
+			<-done //nolint:errcheck // Reap the child; the forced kill is not a close failure.
 		}
 	})
 	return stream.err

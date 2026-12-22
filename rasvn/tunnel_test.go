@@ -25,7 +25,7 @@ func TestSplitTunnelCommand(t *testing.T) {
 }
 
 func TestProcessStreamCloseKillsUnresponsiveChild(t *testing.T) {
-	command := exec.Command(os.Args[0], "-test.run=TestTunnelUnresponsiveHelper")
+	command := exec.Command(os.Args[0], "-test.run=TestTunnelUnresponsiveHelper") //nolint:gosec // Re-execute this test binary with a fixed helper name.
 	command.Env = append(os.Environ(), "GOSVN_UNRESPONSIVE_TUNNEL=1")
 	stdin, err := command.StdinPipe()
 	if err != nil {
@@ -40,7 +40,9 @@ func TestProcessStreamCloseKillsUnresponsiveChild(t *testing.T) {
 	}
 	stream := &processStream{Reader: stdout, Writer: stdin, command: command}
 	started := time.Now()
-	_ = stream.Close()
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
 	elapsed := time.Since(started)
 	if elapsed < 900*time.Millisecond || elapsed > 3*time.Second {
 		t.Fatalf("close took %v", elapsed)
@@ -54,7 +56,9 @@ func TestTunnelUnresponsiveHelper(t *testing.T) {
 	if os.Getenv("GOSVN_UNRESPONSIVE_TUNNEL") == "" {
 		return
 	}
-	_, _ = io.Copy(io.Discard, blockingReader{})
+	if _, err := io.Copy(io.Discard, blockingReader{}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 type blockingReader struct{}
