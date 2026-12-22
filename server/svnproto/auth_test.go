@@ -3,6 +3,7 @@ package svnproto
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -89,7 +90,7 @@ func TestMustHaveAccess(t *testing.T) {
 	check := func(path string, write, username bool, wantErr error, wire string) {
 		t.Helper()
 		out.Reset()
-		if err := c.mustHaveAccess(ctx, path, write, username); err != wantErr || out.String() != wire {
+		if err := c.mustHaveAccess(ctx, path, write, username); !errors.Is(err, wantErr) || out.String() != wire {
 			t.Fatalf("%s: %v: %s", path, err, out.String())
 		}
 	}
@@ -118,7 +119,7 @@ func TestDemandRechecksAuthz(t *testing.T) {
 	}
 	defer c.session.Close()
 	out.Reset()
-	if err := c.mustHaveAccess(t.Context(), "/", false, false); err != svn.ErrRANotAuthorized || c.user != "alice" {
+	if err := c.mustHaveAccess(t.Context(), "/", false, false); !errors.Is(err, svn.ErrRANotAuthorized) || c.user != "alice" {
 		t.Fatalf("expected authenticated denial: %v", err)
 	}
 	if out.String() != "( success ( ( EXTERNAL ) 4:test ) ) ( success ( ) ) " {

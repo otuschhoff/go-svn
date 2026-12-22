@@ -610,7 +610,7 @@ func (db *Database) preserveBase(ctx context.Context, rel string) error {
 	if err == nil {
 		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", filepath.Join(db.wcRoot, filepath.FromSlash(hidden))))
 	}
-	if err != sql.ErrNoRows {
+	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	_, err = db.sql.ExecContext(ctx, `WITH RECURSIVE copies(rel,origin,rev,layer,level) AS (

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -120,6 +121,23 @@ func TestReadTreesInFixtureFormats(t *testing.T) {
 	}
 }
 
+func TestRevisionPropsErrorChain(t *testing.T) {
+	f := concurrentRepo(t)
+	defer func() { txnOK(t, f.Close()) }()
+	name, _, err := f.revpropPath(0)
+	txnOK(t, err)
+	txnOK(t, os.Remove(name))
+	_, err = f.RevisionProps(t.Context(), 0)
+	if !errors.Is(err, svn.ErrFSNoSuchRevision) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing revprops: %v", err)
+	}
+	txnOK(t, os.WriteFile(name, nil, 0o600))
+	_, err = f.RevisionProps(t.Context(), 0)
+	if code, _ := svn.ErrorCode(err); code != svn.ErrFSCorrupt || !errors.Is(err, svn.ErrIncompleteData) {
+		t.Fatalf("corrupt revprops: %v", err)
+	}
+}
+
 func TestRevisionPropsInFixtureFormats(t *testing.T) {
 	for _, number := range []int{1, 2, 3, 4, 6, 7, 8} {
 		t.Run(strconv.Itoa(number), func(t *testing.T) {
@@ -160,7 +178,7 @@ func extractFixture(t *testing.T, number int) string {
 	reader := tar.NewReader(compressed)
 	for {
 		header, err := reader.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {

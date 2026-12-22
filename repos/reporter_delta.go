@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -184,7 +185,7 @@ func sendTextDelta(ctx context.Context, file delta.FileEditor, base *svn.Checksu
 					return err
 				}
 				window, err := stream.NextWindow()
-				if err == io.EOF {
+				if errors.Is(err, io.EOF) && !errors.Is(err, svn.ErrFSCorrupt) {
 					break
 				}
 				if err != nil {

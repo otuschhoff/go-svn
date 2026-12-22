@@ -298,7 +298,7 @@ func (c *connection) fileRev(ctx context.Context, rev ra.FileRevision) error {
 				return err
 			}
 			window, err := rev.Delta.NextWindow()
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) && !errors.Is(err, svn.ErrFSCorrupt) {
 				break
 			}
 			if err != nil {

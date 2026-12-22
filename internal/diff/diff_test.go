@@ -2,6 +2,7 @@ package diff
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -43,7 +44,7 @@ func TestLargeDiff(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := operations(ctx, a, b, Options{}); err != context.Canceled {
+	if _, err := operations(ctx, a, b, Options{}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }

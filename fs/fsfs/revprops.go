@@ -93,7 +93,7 @@ func (filesystem *FS) revpropPath(revision svn.Revnum) (string, []string, error)
 	packDirectory := filepath.Join(base, strconv.FormatInt(shard, 10)+".pack")
 	manifest, err := os.ReadFile(filepath.Join(packDirectory, "manifest"))
 	if err != nil {
-		return "", nil, fmt.Errorf("%w: %v", svn.ErrFSCorruptRevpropManifest, err)
+		return "", nil, fmt.Errorf("%w: %w", svn.ErrFSCorruptRevpropManifest, err)
 	}
 	files := strings.Fields(string(manifest))
 	firstPacked := shard * filesystem.format.ShardSize
@@ -263,7 +263,7 @@ func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (s
 	}
 	properties, err := hashfile.Read(bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("%w: revision %d properties: %v", svn.ErrFSCorrupt, revision, err)
+		return nil, svn.Wrap(svn.ErrFSCorrupt, fmt.Sprintf("%s: revision %d properties: %s", svn.ErrFSCorrupt, revision, err), err)
 	}
 	return properties, nil
 }
@@ -281,7 +281,7 @@ func (filesystem *FS) revisionPropData(revision svn.Revnum) ([]byte, error) {
 				continue
 			}
 			if err != nil {
-				return nil, fmt.Errorf("%w: %v", svn.ErrFSNoSuchRevision, err)
+				return nil, fmt.Errorf("%w: %w", svn.ErrFSNoSuchRevision, err)
 			}
 			return data, nil
 		}
@@ -290,7 +290,7 @@ func (filesystem *FS) revisionPropData(revision svn.Revnum) ([]byte, error) {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", svn.ErrFSPackedRevpropReadFailure, err)
+			return nil, fmt.Errorf("%w: %w", svn.ErrFSPackedRevpropReadFailure, err)
 		}
 		return values[int64(revision)-start], nil
 	}

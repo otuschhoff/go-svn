@@ -313,7 +313,7 @@ func (database *Database) Externals(ctx context.Context) ([]External, error) {
 		if operative != "" {
 			external.Operative, err = svn.ParseRevision(operative)
 			if err != nil {
-				return nil, fmt.Errorf("%w: external operative revision: %v", svn.ErrWCCorrupt, err)
+				return nil, fmt.Errorf("%w: external operative revision: %w", svn.ErrWCCorrupt, err)
 			}
 			if external.Operative.Kind == svn.RevisionNumber {
 				external.OperativeRevision = external.Operative.Number
@@ -326,7 +326,7 @@ func (database *Database) Externals(ctx context.Context) ([]External, error) {
 		if peg != "" {
 			external.Peg, err = svn.ParseRevision(peg)
 			if err != nil {
-				return nil, fmt.Errorf("%w: external peg revision: %v", svn.ErrWCCorrupt, err)
+				return nil, fmt.Errorf("%w: external peg revision: %w", svn.ErrWCCorrupt, err)
 			}
 			if external.Peg.Kind == svn.RevisionNumber {
 				external.PegRevision = external.Peg.Number
@@ -338,7 +338,7 @@ func (database *Database) Externals(ctx context.Context) ([]External, error) {
 		}
 		external.Kind, err = svn.ParseNodeKind(kind)
 		if err != nil {
-			return nil, fmt.Errorf("%w: external kind: %v", svn.ErrWCCorrupt, err)
+			return nil, fmt.Errorf("%w: external kind: %w", svn.ErrWCCorrupt, err)
 		}
 		result = append(result, external)
 	}

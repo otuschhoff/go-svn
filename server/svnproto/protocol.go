@@ -327,7 +327,8 @@ func (c *connection) commands(ctx context.Context) error {
 			}
 			err = rasvn.ParseTuple(item.List, "wl", &name, &params)
 		}
-		if err == io.EOF {
+		// A truncated command wraps EOF in a malformed-data error.
+		if errors.Is(err, io.EOF) && !errors.Is(err, svn.ErrRASvnMalformedData) {
 			return nil
 		}
 		if err != nil {
@@ -340,7 +341,7 @@ func (c *connection) commands(ctx context.Context) error {
 				c.commandCode = failureCode(err)
 			}
 			c.logEvent(ctx, slog.LevelInfo, name, int(c.commandCode))
-			if err == svn.ErrRANotAuthorized {
+			if errors.Is(err, svn.ErrRANotAuthorized) {
 				err = c.failure(err)
 			}
 		} else {

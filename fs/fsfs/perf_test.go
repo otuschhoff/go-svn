@@ -2,6 +2,7 @@ package fsfs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -55,7 +56,7 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 			check(err)
 			for {
 				_, err = stream.NextWindow()
-				if err == io.EOF {
+				if errors.Is(err, io.EOF) {
 					break
 				}
 				check(err)

@@ -44,7 +44,7 @@ func (database *Database) Pristine(ctx context.Context, checksum svn.Checksum) (
 		info.MD5, parseErr = svn.ParseChecksum(md5)
 	}
 	if parseErr != nil {
-		return nil, fmt.Errorf("%w: %v", svn.ErrWCCorrupt, parseErr)
+		return nil, fmt.Errorf("%w: %w", svn.ErrWCCorrupt, parseErr)
 	}
 	return info, nil
 }
@@ -75,7 +75,7 @@ func (database *Database) openPristine(ctx context.Context, checksum svn.Checksu
 	hexValue := checksum.Hex()
 	file, err := os.Open(filepath.Join(database.wcRoot, ".svn", "pristine", hexValue[:2], hexValue+".svn-base"))
 	if err != nil {
-		return nil, fmt.Errorf("%w: pristine %s: %v", svn.ErrWCCorruptTextBase, hexValue, err)
+		return nil, fmt.Errorf("%w: pristine %s: %w", svn.ErrWCCorruptTextBase, hexValue, err)
 	}
 	return file, nil
 }

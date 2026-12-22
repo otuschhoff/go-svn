@@ -18,6 +18,14 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestNormalizeContextErrorClosed(t *testing.T) {
+	cause := &net.OpError{Op: "read", Err: net.ErrClosed}
+	err := normalizeContextError(t.Context(), cause)
+	if !errors.Is(err, svn.ErrRASvnConnectionClosed) || !errors.Is(err, cause) {
+		t.Fatalf("closed connection: %v", err)
+	}
+}
+
 func TestSVNEndpoint(t *testing.T) {
 	for _, host := range []string{"host", "host:3690", "host:03690"} {
 		u := &url.URL{Host: host, User: url.UserPassword("alice", "secret"), Path: "/repo"}

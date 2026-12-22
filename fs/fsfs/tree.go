@@ -573,7 +573,7 @@ type cleanupWindowReader struct {
 func (reader *cleanupWindowReader) NextWindow() (*delta.Window, error) {
 	window, err := reader.WindowReader.NextWindow()
 	if err != nil {
-		if err == io.EOF && reader.source != nil {
+		if errors.Is(err, io.EOF) && reader.source != nil {
 			if _, e := io.Copy(io.Discard, reader.source); e != nil {
 				err = e
 			}

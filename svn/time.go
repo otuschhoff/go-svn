@@ -38,13 +38,13 @@ func ParseDate(value string) (time.Time, error) {
 func parseLegacyDate(match []string) (time.Time, error) {
 	month, err := time.Parse("Jan", match[3])
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%w: %v", ErrBadDate, err)
+		return time.Time{}, fmt.Errorf("%w: %w", ErrBadDate, err)
 	}
 	values := make([]int, 0, 7)
 	for _, field := range []string{match[2], match[4], match[5], match[6], match[7], match[8], match[11]} {
 		value, parseErr := strconv.Atoi(field)
 		if parseErr != nil {
-			return time.Time{}, fmt.Errorf("%w: %v", ErrBadDate, parseErr)
+			return time.Time{}, fmt.Errorf("%w: %w", ErrBadDate, parseErr)
 		}
 		values = append(values, value)
 	}

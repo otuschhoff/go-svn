@@ -91,7 +91,7 @@ func TestClientShutdown(t *testing.T) {
 	if err := s.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != ErrServerClosed {
+	if err := <-done; !errors.Is(err, ErrServerClosed) {
 		t.Fatal(err)
 	}
 	if _, err := session.LatestRevision(ctx); err == nil {

@@ -100,7 +100,7 @@ func ParseChecksumHex(kind ChecksumKind, value string) (Checksum, error) {
 	}
 	digest, err := hex.DecodeString(value)
 	if err != nil {
-		return Checksum{}, fmt.Errorf("%w: %v", ErrBadChecksumParse, err)
+		return Checksum{}, fmt.Errorf("%w: %w", ErrBadChecksumParse, err)
 	}
 	return Checksum{Kind: kind, Digest: digest}, nil
 }

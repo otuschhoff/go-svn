@@ -133,7 +133,7 @@ func TestTxDeltaCompressionRatio(t *testing.T) {
 			stream := NewTxDeltaStream(bytes.NewReader(source), bytes.NewReader(target))
 			for {
 				window, streamErr := stream.NextWindow()
-				if streamErr == io.EOF {
+				if errors.Is(streamErr, io.EOF) {
 					break
 				}
 				if streamErr != nil {

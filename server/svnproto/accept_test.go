@@ -31,7 +31,7 @@ func (*retryListener) Close() error { return nil }
 func TestAcceptRetry(t *testing.T) {
 	for _, first := range []error{acceptInterrupted, acceptAborted, acceptReset} {
 		l := &retryListener{first: first}
-		if err := (&Server{MaxConnections: 1}).Serve(l); err != net.ErrClosed || l.calls != 2 {
+		if err := (&Server{MaxConnections: 1}).Serve(l); !errors.Is(err, net.ErrClosed) || l.calls != 2 {
 			t.Fatalf("%v: %d calls, %v", first, l.calls, err)
 		}
 	}
@@ -48,7 +48,7 @@ func TestAcceptResourceBackoff(t *testing.T) {
 		l := &retryListener{first: syscall.EMFILE, conn: conn}
 		start := time.Now()
 		err := (&Server{MaxConnections: 1}).Serve(l)
-		if err != net.ErrClosed || l.calls != 3 || time.Since(start) != 5*time.Millisecond {
+		if !errors.Is(err, net.ErrClosed) || l.calls != 3 || time.Since(start) != 5*time.Millisecond {
 			t.Fatalf("EMFILE: %d calls in %v, %v", l.calls, time.Since(start), err)
 		}
 	})

@@ -33,7 +33,7 @@ func Create(ctx context.Context, rootPath string, options CreateOptions) (*Datab
 		return nil, fmt.Errorf("%w: repository root, UUID, and revision are required", svn.ErrIncorrectParams)
 	}
 	if _, err := url.ParseRequestURI(options.RepositoryRoot); err != nil {
-		return nil, fmt.Errorf("%w: repository root: %v", svn.ErrRAIllegalURL, err)
+		return nil, fmt.Errorf("%w: repository root: %w", svn.ErrRAIllegalURL, err)
 	}
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity

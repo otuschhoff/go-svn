@@ -36,7 +36,7 @@ func TestWireLimit(t *testing.T) {
 		}
 	}
 	for _, input := range []string{wire, "hello ", "12 ", "   x", "2:ab "} {
-		if _, err := NewLimitedReader(strings.NewReader(input), int64(len(input)-1)).Decode(); err != svn.ErrRASvnRequestSize {
+		if _, err := NewLimitedReader(strings.NewReader(input), int64(len(input)-1)).Decode(); !errors.Is(err, svn.ErrRASvnRequestSize) {
 			t.Errorf("%q: %v", input, err)
 		}
 	}

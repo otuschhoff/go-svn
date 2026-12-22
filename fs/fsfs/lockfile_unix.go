@@ -3,6 +3,7 @@
 package fsfs
 
 import (
+	"errors"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -21,7 +22,7 @@ func tryLockFile(file *os.File) error {
 }
 
 func lockBusy(err error) bool {
-	return err == unix.EACCES || err == unix.EAGAIN || err == unix.EWOULDBLOCK
+	return errors.Is(err, unix.EACCES) || errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK)
 }
 
 func unlockFile(file *os.File) error {

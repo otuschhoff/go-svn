@@ -564,7 +564,7 @@ func fileRevisionTuples(t *testing.T, rawURL, name string) []fileRevisionTuple {
 		if revision.Delta != nil {
 			for {
 				_, err := revision.Delta.NextWindow()
-				if err == io.EOF {
+				if errors.Is(err, io.EOF) {
 					break
 				}
 				if err != nil {
@@ -630,7 +630,7 @@ func extractFixture(t *testing.T, number int) string {
 	reader := tar.NewReader(compressed)
 	for {
 		header, err := reader.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {

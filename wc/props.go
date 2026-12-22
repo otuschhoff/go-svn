@@ -107,7 +107,7 @@ func decodeInheritedProperties(data []byte) ([]InheritedProperties, error) {
 	}
 	parsed, err := skel.Parse(data)
 	if err != nil {
-		return nil, fmt.Errorf("%w: inherited properties skeleton: %v", svn.ErrWCCorrupt, err)
+		return nil, svn.Wrap(svn.ErrWCCorrupt, fmt.Sprintf("%s: inherited properties skeleton: %s", svn.ErrWCCorrupt, err), err)
 	}
 	if !parsed.IsList() {
 		return nil, fmt.Errorf("%w: inherited properties are not a list", svn.ErrWCCorrupt)
@@ -122,7 +122,7 @@ func decodeInheritedProperties(data []byte) ([]InheritedProperties, error) {
 		}
 		properties, err := skel.ProplistToProps(parsed.Children[index+1])
 		if err != nil {
-			return nil, fmt.Errorf("%w: inherited property entry: %v", svn.ErrWCCorrupt, err)
+			return nil, svn.Wrap(svn.ErrWCCorrupt, fmt.Sprintf("%s: inherited property entry: %s", svn.ErrWCCorrupt, err), err)
 		}
 		result = append(result, InheritedProperties{RepositoryPath: string(parsed.Children[index].Atom), Properties: properties})
 	}
@@ -148,7 +148,7 @@ func (database *Database) propWalk(ctx context.Context, targetPath string, depth
 	}
 	for _, name := range paths {
 		properties, err := database.PropList(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(name)), layer)
-		if err == svn.ErrUnversionedResource {
+		if errors.Is(err, svn.ErrUnversionedResource) {
 			continue
 		}
 		if err != nil {

@@ -103,11 +103,11 @@ func TestEditorCodecPendingFailure(t *testing.T) {
 	if err != nil || reply.List[0].Word != "failure" {
 		t.Fatalf("reply %v: %v", reply, err)
 	}
-	pending = decodeFailure(reply.List[1].List)
+	pending = fmt.Errorf("pending: %w", decodeFailure(reply.List[1].List))
 	if !errors.Is(pending, svn.ErrIncorrectParams) {
 		t.Fatal(pending)
 	}
-	if _, err := sender.OpenRoot(ctx, 6); err != pending {
+	if _, err := sender.OpenRoot(ctx, 6); !errors.Is(err, pending) {
 		t.Fatalf("pending error: %v", err)
 	}
 	if err := sender.AbortEdit(ctx); err != nil {

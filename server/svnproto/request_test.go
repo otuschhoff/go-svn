@@ -2,12 +2,30 @@ package svnproto
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestCommandsTruncatedInput(t *testing.T) {
+	c := connection{reader: rasvn.NewReader(strings.NewReader("( get-latest-rev ( "))}
+	if err := c.commands(t.Context()); !errors.Is(err, svn.ErrRASvnMalformedData) {
+		t.Fatalf("truncated command: %v", err)
+	}
+}
+
+func TestRequestLimitExceeded(t *testing.T) {
+	if !requestLimitExceeded(errors.Join(svn.ErrRASvnRequestSize)) {
+		t.Fatal("missed wrapped reader limit")
+	}
+	if requestLimitExceeded(svn.NewError(svn.ErrRASvnRequestSize, "peer failure")) {
+		t.Fatal("peer status treated as a local reader limit")
+	}
+}
 
 func TestRequestSizeDisconnect(t *testing.T) {
 	for _, cmd := range []string{"", "( replay ( 42 0 true ) ) ", "( update ( ( ) 0: true ) ) ( set-path ( 0: 0 true ) ) ( finish-report ( ) ) "} {
@@ -19,7 +37,7 @@ func TestRequestSizeDisconnect(t *testing.T) {
 			io.Reader
 			io.Writer
 		}{strings.NewReader(input), &out}, "")
-		if err != svn.ErrRASvnRequestSize || strings.Contains(out.String(), "failure") {
+		if !errors.Is(err, svn.ErrRASvnRequestSize) || strings.Contains(out.String(), "failure") {
 			t.Errorf("%q: %v: %s", cmd, err, &out)
 		}
 	}

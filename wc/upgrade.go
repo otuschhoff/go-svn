@@ -184,7 +184,7 @@ func upgradeRoot(ctx context.Context, target, root string, format int, notify fu
 	if old < format {
 		var pending bool
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM WORK_QUEUE)").Scan(&pending); err != nil {
-			return fmt.Errorf("%w: %v", svn.ErrWCUpgradeRequired, err)
+			return fmt.Errorf("%w: %w", svn.ErrWCUpgradeRequired, err)
 		}
 		if pending {
 			return svn.ErrWCCleanupRequired

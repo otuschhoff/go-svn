@@ -415,13 +415,13 @@ func (database *Database) resolveLowerBase(ctx context.Context, current, base *n
 func (database *Database) buildBaseNodeInfo(current, base, metadata *nodeRow, actual *actualRow) (*Info, error) {
 	kind, err := svn.ParseNodeKind(metadata.kind)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", svn.ErrWCCorrupt, err)
+		return nil, fmt.Errorf("%w: %w", svn.ErrWCCorrupt, err)
 	}
 	depth := svn.DepthInfinity
 	if metadata.depth != "" {
 		depth, err = svn.ParseDepth(metadata.depth)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", svn.ErrWCCorrupt, err)
+			return nil, fmt.Errorf("%w: %w", svn.ErrWCCorrupt, err)
 		}
 	}
 	workingProps, baseProps, copied, err := decodeLayerProperties(current, base, metadata, actual)

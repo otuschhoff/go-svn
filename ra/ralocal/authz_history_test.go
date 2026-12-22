@@ -186,7 +186,7 @@ func TestAuthzHistoryDenialsAndErrors(t *testing.T) {
 	failure := errors.New("authz lookup failed")
 	for _, tc := range []struct{ want, fileErr error }{{svn.ErrAuthzUnreadable, svn.ErrAssertionFail}, {failure, failure}} {
 		want := tc.want
-		if want == failure {
+		if errors.Is(want, failure) {
 			s.SetAuthz(func(context.Context, string, bool, bool) (bool, error) { return true, failure })
 			if _, err := s.RevProps(ctx, 2); !errors.Is(err, failure) {
 				t.Errorf("RevProps: %v", err)

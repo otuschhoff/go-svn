@@ -194,7 +194,9 @@ func lockMany(unlock bool) func(*connection, context.Context, []rasvn.Item) erro
 		for i, name := range names {
 			r, ok := results[name]
 			original := string(requests[i].List[0].String)
-			if !ok || (!unlock && r.lock == nil && r.err == nil) || r.err == svn.ErrFSLockOperationFailed {
+			// Only ralocal's missing-result sentinel lacks a diagnostic of its own.
+			code, _ := errors.AsType[svn.Code](r.err)
+			if !ok || (!unlock && r.lock == nil && r.err == nil) || code == svn.ErrFSLockOperationFailed {
 				r.err = svn.NewError(svn.ErrFSLockOperationFailed, fmt.Sprintf("No result for '%s'.", original))
 			}
 			var e error

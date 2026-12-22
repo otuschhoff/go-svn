@@ -53,7 +53,7 @@ func (database *Database) AcquireLock(ctx context.Context, targetPath string, le
 		return nil, err
 	}
 	if _, err := transaction.ExecContext(ctx, `INSERT INTO WC_LOCK (wc_id, local_dir_relpath, locked_levels) VALUES (?, ?, ?)`, database.wcID, relpath, levels); err != nil {
-		return nil, fmt.Errorf("%w: %v", svn.ErrWCLocked, err)
+		return nil, fmt.Errorf("%w: %w", svn.ErrWCLocked, err)
 	}
 	if err := transaction.Commit(); err != nil {
 		return nil, err

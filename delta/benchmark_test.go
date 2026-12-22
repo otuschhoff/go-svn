@@ -2,6 +2,7 @@ package delta
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"testing"
 )
@@ -30,7 +31,7 @@ func BenchmarkGenerateWindows(b *testing.B) {
 		stream := NewTxDeltaStream(bytes.NewReader(source), bytes.NewReader(target))
 		for {
 			_, err := stream.NextWindow()
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				break
 			}
 			if err != nil {

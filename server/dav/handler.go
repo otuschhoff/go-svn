@@ -568,7 +568,7 @@ func (q *request) decode(v any) error {
 func decodeXML(d *xml.Decoder, v any) error {
 	if e := d.Decode(v); e != nil {
 		var maxBytes *http.MaxBytesError
-		if e == io.EOF || errors.As(e, &maxBytes) {
+		if errors.Is(e, io.EOF) || errors.As(e, &maxBytes) {
 			return e
 		}
 		return svn.ErrIncorrectParams

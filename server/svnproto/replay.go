@@ -46,7 +46,7 @@ func replay(revs bool) func(*connection, context.Context, []rasvn.Item) error {
 				}
 				// serve.c:3491 clears abort_edit errors, but marshal.c:1960
 				// still terminates a connection that exceeded its I/O budget.
-				if e := (&editPeer{c: c}).readStatus(); e == svn.ErrRASvnRequestSize {
+				if e := (&editPeer{c: c}).readStatus(); requestLimitExceeded(e) {
 					return e
 				}
 				return c.readFailure(err, rev, "")

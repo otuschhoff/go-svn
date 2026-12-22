@@ -93,11 +93,11 @@ func (database *Database) loadRoot(ctx context.Context, discoveredRoot string) e
 	}
 	var configured sql.NullString
 	if err := prepared.QueryRowContext(ctx).Scan(&database.wcID, &configured); err != nil {
-		return fmt.Errorf("%w: WCROOT: %v", svn.ErrWCCorrupt, err)
+		return fmt.Errorf("%w: WCROOT: %w", svn.ErrWCCorrupt, err)
 	}
 	if database.format == MaxFormat {
 		if err := database.sql.QueryRowContext(ctx, "SELECT store_pristine=0 FROM SETTINGS WHERE wc_id=?", database.wcID).Scan(&database.optional); err != nil {
-			return fmt.Errorf("%w: settings: %v", svn.ErrWCCorrupt, err)
+			return fmt.Errorf("%w: settings: %w", svn.ErrWCCorrupt, err)
 		}
 	}
 	database.wcRoot = discoveredRoot
@@ -109,7 +109,7 @@ func (database *Database) loadRoot(ctx context.Context, discoveredRoot string) e
 		return err
 	}
 	if err := prepared.QueryRowContext(ctx, database.wcID).Scan(&database.repository.ID, &database.repository.Root, &database.repository.UUID); err != nil {
-		return fmt.Errorf("%w: repository metadata: %v", svn.ErrWCCorrupt, err)
+		return fmt.Errorf("%w: repository metadata: %w", svn.ErrWCCorrupt, err)
 	}
 	if parsedRoot, parseErr := url.Parse(database.repository.Root); parseErr == nil {
 		database.repositoryURL = parsedRoot

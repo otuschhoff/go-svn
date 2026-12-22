@@ -2,6 +2,7 @@ package fsfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -142,7 +143,7 @@ func TestWriteLockWaitHonoursContext(t *testing.T) {
 			return fmt.Errorf("waiting writer ignored deadline")
 		}
 	})
-	if err != context.DeadlineExceeded {
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiting writer returned %v, want deadline exceeded", err)
 	}
 }

@@ -2,6 +2,7 @@ package dav
 
 import (
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -84,7 +85,7 @@ func (q *request) lockRequest() error {
 		} `xml:"DAV: owner"`
 	}
 	err = q.decode(&x)
-	refresh := err == io.EOF
+	refresh := errors.Is(err, io.EOF)
 	if refresh && h.Get("If") == "" {
 		return httpError(400)
 	}

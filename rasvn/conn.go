@@ -287,7 +287,7 @@ func normalizeContextError(ctx context.Context, err error) error {
 		return context.DeadlineExceeded
 	}
 	if errors.Is(err, net.ErrClosed) {
-		return fmt.Errorf("%w: %v", svn.ErrRASvnConnectionClosed, err)
+		return fmt.Errorf("%w: %w", svn.ErrRASvnConnectionClosed, err)
 	}
 	return err
 }

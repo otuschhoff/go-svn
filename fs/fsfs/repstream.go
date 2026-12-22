@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -131,7 +132,7 @@ func (r *baseStream) NextWindow() (*delta.Window, error) {
 		return nil, err
 	}
 	w, err := r.windows.NextWindow()
-	if err == io.EOF {
+	if errors.Is(err, io.EOF) {
 		return nil, r.finish()
 	}
 	if err != nil {
@@ -154,7 +155,7 @@ func (r *baseStream) Read(p []byte) (int, error) {
 		}
 		n, err := r.header.data.Read(p)
 		r.record(p[:n])
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			if n > 0 {
 				return n, nil
 			}

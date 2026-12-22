@@ -147,7 +147,7 @@ func parseProperties(data []byte) (svn.Props, error) {
 	}
 	properties, err := skel.ProplistToProps(parsed)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", svn.ErrWCCorrupt, err)
+		return nil, svn.Wrap(svn.ErrWCCorrupt, fmt.Sprintf("%s: %s", svn.ErrWCCorrupt, err), err)
 	}
 	return properties, nil
 }

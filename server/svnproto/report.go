@@ -142,7 +142,7 @@ func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, pee
 			}
 		default:
 			entry, err := parseReportEntry(name, params)
-			if err == svn.ErrRASvnUnknownCmd {
+			if errors.Is(err, svn.ErrRASvnUnknownCmd) {
 				if err := c.failure(svn.NewError(svn.ErrRASvnUnknownCmd, fmt.Sprintf("Unknown editor command '%s'", name))); err != nil {
 					return err
 				}
@@ -273,6 +273,12 @@ func (p *editPeer) readStatus() (err error) {
 	return svn.ErrRASvnMalformedData
 }
 
+// A peer can report the same code in an *svn.Error without exhausting our reader's budget.
+func requestLimitExceeded(err error) bool {
+	code, ok := errors.AsType[svn.Code](err)
+	return ok && code == svn.ErrRASvnRequestSize
+}
+
 func (p *editPeer) finish(ctx context.Context, driveErr error) error {
 	c := p.c
 	if errors.Is(driveErr, svn.ErrRASvnRequestSize) {
@@ -286,7 +292,7 @@ func (p *editPeer) finish(ctx context.Context, driveErr error) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case err := <-p.status:
-			if err == svn.ErrRASvnRequestSize {
+			if requestLimitExceeded(err) {
 				return err
 			}
 			if err != nil && driveErr == nil {
