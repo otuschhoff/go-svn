@@ -1,5 +1,6 @@
 package config
 
+// DefaultConfig is the client template used when the config file is absent.
 const DefaultConfig = `### Subversion client configuration
 [auth]
 store-passwords = yes
@@ -16,6 +17,7 @@ interactive-conflicts = yes
 # ssh = $SVN_SSH ssh -q --
 `
 
+// DefaultServers is the server settings template used when the servers file is absent.
 const DefaultServers = `### Subversion server configuration
 [groups]
 
