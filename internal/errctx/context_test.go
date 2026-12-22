@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"testing"
+
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestWrap(t *testing.T) {
-	for _, sentinel := range []error{nil, io.EOF, context.Canceled, context.DeadlineExceeded} {
+	for _, sentinel := range []error{nil, io.EOF, context.Canceled, context.DeadlineExceeded, svn.ErrIncorrectParams, svn.NewError(svn.ErrFSNotFound, "absent")} {
 		if got := Wrap("read", sentinel); got != sentinel { //nolint:errorlint // Readers and context consumers can require the exact value.
 			t.Fatalf("changed sentinel %v", sentinel)
 		}
