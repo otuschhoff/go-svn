@@ -39,41 +39,42 @@ func (db *Database) inheritedAutoProps(ctx context.Context, rel string, dest svn
 // ApplyAutoProps applies config rules then svn:auto-props values, root first.
 func ApplyAutoProps(rel string, dest svn.Props, config map[string]string, sources [][]byte) error {
 	base := strings.ToLower(path.Base(rel))
-	apply := func(pattern, rules string) error {
-		if ok, _ := path.Match(strings.ToLower(strings.TrimSpace(pattern)), base); !ok {
-			return nil
-		}
-		for _, rule := range strings.Split(strings.ReplaceAll(rules, ";;", "\x00"), ";") {
-			name, value, _ := strings.Cut(rule, "=")
-			name = strings.TrimSpace(name)
-			if name == "" {
-				continue
-			}
-			value = strings.ReplaceAll(strings.TrimSpace(value), "\x00", ";")
-			if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
-				value = value[1 : len(value)-1]
-			}
-			canonical, err := props.Canonicalize(name, []byte(value), svn.NodeFile)
-			if err != nil {
-				return err
-			}
-			dest[name] = canonical
-		}
-		return nil
-	}
 	for pattern, rules := range config {
-		if err := apply(pattern, rules); err != nil {
+		if err := applyAutoPropRules(dest, base, pattern, rules); err != nil {
 			return err
 		}
 	}
-	for i := range sources {
-		for _, line := range strings.Split(string(sources[i]), "\n") {
+	for _, source := range sources {
+		for line := range strings.SplitSeq(string(source), "\n") {
 			if pattern, rules, ok := strings.Cut(line, "="); ok {
-				if err := apply(pattern, rules); err != nil {
+				if err := applyAutoPropRules(dest, base, pattern, rules); err != nil {
 					return err
 				}
 			}
 		}
+	}
+	return nil
+}
+
+func applyAutoPropRules(dest svn.Props, base, pattern, rules string) error {
+	if ok, _ := path.Match(strings.ToLower(strings.TrimSpace(pattern)), base); !ok {
+		return nil
+	}
+	for rule := range strings.SplitSeq(strings.ReplaceAll(rules, ";;", "\x00"), ";") {
+		name, value, _ := strings.Cut(rule, "=")
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		value = strings.ReplaceAll(strings.TrimSpace(value), "\x00", ";")
+		if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+			value = value[1 : len(value)-1]
+		}
+		canonical, err := props.Canonicalize(name, []byte(value), svn.NodeFile)
+		if err != nil {
+			return err
+		}
+		dest[name] = canonical
 	}
 	return nil
 }
