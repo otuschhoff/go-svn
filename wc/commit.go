@@ -424,27 +424,26 @@ func (node *commitNode) checkBase() error {
 
 func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirEditor, relpath string, nodes map[string]*commitNode, fn notify.Func) (delta.DirEditor, error) {
 	node := nodes[relpath]
-	switch node.status.NodeStatus {
-	case StatusAdded:
-		if node.replaceInherited {
-			node.notify(fn, notify.ActionCommitReplaced)
-		} else {
-			node.notify(fn, notify.ActionCommitAdded)
-		}
-	case StatusReplaced:
-		node.notify(fn, notify.ActionCommitReplaced)
-	case StatusDeleted:
+	status := node.status.NodeStatus
+	if status == StatusDeleted {
 		node.notify(fn, notify.ActionCommitDeleted)
 		revision := node.info.Revision
 		if node.info.Copied {
 			revision = svn.InvalidRevnum
 		}
 		return nil, parent.DeleteEntry(ctx, relpath, revision)
+	}
+	added := status == StatusAdded || status == StatusReplaced
+	replace := status == StatusReplaced || node.replaceInherited
+	switch {
+	case added && replace:
+		node.notify(fn, notify.ActionCommitReplaced)
+	case added:
+		node.notify(fn, notify.ActionCommitAdded)
 	default:
 		node.notify(fn, notify.ActionCommitModified)
 	}
-	added := node.status.NodeStatus == StatusAdded || node.status.NodeStatus == StatusReplaced
-	if node.status.NodeStatus == StatusReplaced || node.replaceInherited {
+	if replace {
 		rev := node.status.Revision
 		if node.replaceInherited {
 			rev = svn.InvalidRevnum
@@ -455,18 +454,26 @@ func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirE
 	}
 	copySource := commitCopySource(database, node.info)
 	if node.info.Kind == svn.NodeDir {
-		var directory delta.DirEditor
-		var err error
-		if added {
-			directory, err = parent.AddDirectory(ctx, relpath, copySource)
-		} else {
-			directory, err = parent.OpenDirectory(ctx, relpath, node.info.Revision)
-		}
-		if err == nil {
-			err = sendPropertyChanges(ctx, directory.ChangeProp, node.info.BaseProperties, node.properties)
-		}
+		return node.commitDirectory(ctx, parent, relpath, added, copySource)
+	}
+	return nil, node.commitFile(ctx, parent, relpath, added, copySource, fn)
+}
+
+func (node *commitNode) commitDirectory(ctx context.Context, parent delta.DirEditor, relpath string, added bool, copySource *delta.CopySource) (delta.DirEditor, error) {
+	var directory delta.DirEditor
+	var err error
+	if added {
+		directory, err = parent.AddDirectory(ctx, relpath, copySource)
+	} else {
+		directory, err = parent.OpenDirectory(ctx, relpath, node.info.Revision)
+	}
+	if err != nil {
 		return directory, err
 	}
+	return directory, sendPropertyChanges(ctx, directory.ChangeProp, node.info.BaseProperties, node.properties)
+}
+
+func (node *commitNode) commitFile(ctx context.Context, parent delta.DirEditor, relpath string, added bool, copySource *delta.CopySource, fn notify.Func) error {
 	var file delta.FileEditor
 	var err error
 	if added {
@@ -475,25 +482,22 @@ func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirE
 		file, err = parent.OpenFile(ctx, relpath, node.info.Revision)
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := sendPropertyChanges(ctx, file.ChangeProp, node.info.BaseProperties, node.properties); err != nil {
-		return nil, err
+		return err
 	}
-	if node.status.TextStatus == StatusModified || (added && copySource == nil) {
-		node.notify(fn, notify.ActionCommitPostfixTxdelta)
-		if node.status.TextStatus == StatusModified {
-			if err := node.checkBase(); err != nil {
-				return nil, err
-			}
-		}
-		if err := node.sendTextDelta(ctx, file, !added || copySource != nil); err != nil {
-			return nil, err
-		}
-	} else if err := file.Close(ctx, nil); err != nil {
-		return nil, err
+	hasBase := !added || copySource != nil
+	if node.status.TextStatus != StatusModified && hasBase {
+		return file.Close(ctx, nil)
 	}
-	return nil, nil
+	node.notify(fn, notify.ActionCommitPostfixTxdelta)
+	if node.status.TextStatus == StatusModified {
+		if err := node.checkBase(); err != nil {
+			return err
+		}
+	}
+	return node.sendTextDelta(ctx, file, hasBase)
 }
 
 func (database *Database) harvestCommit(ctx context.Context, targetPath string, options CommitOptions, selected map[string]bool, nodes map[string]*commitNode) error {
@@ -503,76 +507,87 @@ func (database *Database) harvestCommit(ctx context.Context, targetPath string, 
 	}
 	// Validate the WC state before opening any working text (commit_util.c).
 	selectNode := func(s *Status, info *Info) (bool, error) {
-		if nodes[s.RelativePath] != nil || len(selected) != 0 && !selected[s.Changelist] || s.FileExternal && s.RelativePath != target && !options.IncludeExternals {
+		if nodes[s.RelativePath] != nil || len(selected) != 0 && !selected[s.Changelist] {
 			return false, nil
 		}
-		if s.FileExternal && s.RelativePath != target {
-			var eligible bool
-			if err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM EXTERNALS WHERE wc_id=? AND local_relpath=? AND repos_id=? AND def_revision IS NULL AND def_operational_revision IS NULL)`, database.wcID, s.RelativePath, database.repository.ID).Scan(&eligible); err != nil || !eligible {
-				return false, err
-			}
-		}
-		if s.Conflicted {
-			return false, svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("Aborting commit: '%s' remains in conflict", s.Path))
-		}
-		switch s.NodeStatus {
-		case StatusIncomplete:
-			return s.PropertyStatus == StatusModified, nil
-		case StatusObstructed:
-			return false, svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("Node '%s' has unexpectedly changed kind", s.Path))
-		case StatusMissing:
-			if info.OperationDepth > 0 && info.OperationDepth == relpathDepth(s.RelativePath) {
-				return false, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' is scheduled for addition, but is missing", s.Path))
-			}
-			return false, nil
-		}
-		return true, nil
+		return database.selectCommitNode(ctx, s, info, target, options.IncludeExternals)
 	}
-	return database.diff(ctx, targetPath, options.Depth, selectNode, func(_ context.Context, difference *Difference) error {
-		relpath := difference.RelativePath
+	return database.diff(ctx, targetPath, options.Depth, selectNode, func(ctx context.Context, difference *Difference) error {
 		info, err := database.Info(ctx, difference.Path)
 		if err != nil {
 			return err
 		}
-		node := &commitNode{db: database, path: relpath, info: info, status: difference.Status, baseChecksum: difference.BaseChecksum, properties: difference.WorkingProperties.Clone()}
-		if info.Kind == svn.NodeFile && info.Schedule == ScheduleNormal && !bytes.Equal(info.BaseProperties[props.EOLStyle], node.properties[props.EOLStyle]) {
-			node.status.TextStatus = StatusModified
-		}
-		if difference.Base != nil {
-			err = node.hashBase(difference.Base)
-			if err == nil && node.status.TextStatus != StatusModified {
-				err = node.checkBase()
-			}
-		}
-		if err == nil && difference.Working != nil && info.Schedule != ScheduleDelete && (info.Kind == svn.NodeFile || info.Kind == svn.NodeSymlink) {
-			needsStage := info.Checksum == nil || node.status.TextStatus == StatusModified || node.status.NodeStatus == StatusAdded || node.status.NodeStatus == StatusReplaced
-			err = database.stageCanonicalWorking(node, difference.Working, needsStage)
-			if errors.Is(err, svn.ErrIOInconsistentEol) {
-				return fmt.Errorf("while preparing '%s' for commit: %w", info.Path, err)
-			}
-		}
-		if err != nil {
-			if node.stagedPath != "" {
-				_ = os.Remove(node.stagedPath)
-				node.stagedPath = ""
-			}
+		node := &commitNode{db: database, path: difference.RelativePath, info: info, status: difference.Status, baseChecksum: difference.BaseChecksum, properties: difference.WorkingProperties.Clone()}
+		if err := node.stageCommitText(difference); err != nil {
 			return err
 		}
-		nodes[relpath] = node
+		nodes[node.path] = node
 		return nil
 	})
 }
 
-func (node *commitNode) hashBase(source io.Reader) error {
+func (database *Database) selectCommitNode(ctx context.Context, s *Status, info *Info, target string, includeExternals bool) (bool, error) {
+	if s.FileExternal && s.RelativePath != target {
+		if !includeExternals {
+			return false, nil
+		}
+		var eligible bool
+		err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM EXTERNALS WHERE wc_id=? AND local_relpath=? AND repos_id=? AND def_revision IS NULL AND def_operational_revision IS NULL)`, database.wcID, s.RelativePath, database.repository.ID).Scan(&eligible)
+		if err != nil || !eligible {
+			return false, sqlTargetError("check commit external", s.RelativePath, err)
+		}
+	}
+	switch {
+	case s.Conflicted:
+		return false, svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("Aborting commit: '%s' remains in conflict", s.Path))
+	case s.NodeStatus == StatusIncomplete:
+		return s.PropertyStatus == StatusModified, nil
+	case s.NodeStatus == StatusObstructed:
+		return false, svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("Node '%s' has unexpectedly changed kind", s.Path))
+	case s.NodeStatus == StatusMissing:
+		if info.OperationDepth > 0 && info.OperationDepth == relpathDepth(s.RelativePath) {
+			return false, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' is scheduled for addition, but is missing", s.Path))
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+func (node *commitNode) stageCommitText(difference *Difference) error {
+	info := node.info
+	if info.Kind == svn.NodeFile && info.Schedule == ScheduleNormal && !bytes.Equal(info.BaseProperties[props.EOLStyle], node.properties[props.EOLStyle]) {
+		node.status.TextStatus = StatusModified
+	}
+	if difference.Base != nil {
+		if err := node.prepareCommitBase(difference.Base); err != nil {
+			return err
+		}
+	}
+	if difference.Working == nil || info.Schedule == ScheduleDelete || (info.Kind != svn.NodeFile && info.Kind != svn.NodeSymlink) {
+		return nil
+	}
+	needsStage := info.Checksum == nil || node.status.TextStatus == StatusModified || node.status.NodeStatus == StatusAdded || node.status.NodeStatus == StatusReplaced
+	err := node.db.stageCanonicalWorking(node, difference.Working, needsStage)
+	if errors.Is(err, svn.ErrIOInconsistentEol) {
+		return fmt.Errorf("while preparing '%s' for commit: %w", info.Path, err)
+	}
+	return err
+}
+
+func (node *commitNode) prepareCommitBase(source io.Reader) error {
 	md5Hash := md5.New()
 	sha1Hash := sha1.New()
 	written, err := io.Copy(io.MultiWriter(md5Hash, sha1Hash), source)
 	if err != nil {
-		return fmt.Errorf("hash base text: %w", err)
+		return err
 	}
 	node.baseSize = written
 	node.baseMD5 = svn.Checksum{Kind: svn.ChecksumMD5, Digest: md5Hash.Sum(nil)}
 	node.baseSHA1 = svn.Checksum{Kind: svn.ChecksumSHA1, Digest: sha1Hash.Sum(nil)}
+	// Modified files are checked just before sending their text delta.
+	if node.status.TextStatus != StatusModified {
+		return node.checkBase()
+	}
 	return nil
 }
 
@@ -598,6 +613,10 @@ func (database *Database) stageCanonicalWorking(node *commitNode, source io.Read
 		}
 	}
 	if err != nil {
+		if node.stagedPath != "" {
+			_ = os.Remove(node.stagedPath)
+			node.stagedPath = ""
+		}
 		return err
 	}
 	node.workingSize = counted.n
@@ -738,7 +757,7 @@ func (node *commitNode) sendTextDelta(ctx context.Context, file delta.FileEditor
 	if node.stagedPath != "" {
 		staged, err := os.Open(node.stagedPath)
 		if err != nil {
-			return err
+			return fmt.Errorf("open staged commit file for %q: %w", node.path, err)
 		}
 		defer func() { _ = staged.Close() }()
 		workingReader = staged
@@ -748,7 +767,7 @@ func (node *commitNode) sendTextDelta(ctx context.Context, file delta.FileEditor
 		return err
 	}
 	if _, err := delta.SendStream(baseReader, workingReader, handler); err != nil {
-		return fmt.Errorf("send commit text delta: %w", err)
+		return err
 	}
 	result := node.workingMD5
 	return file.Close(ctx, &result)
