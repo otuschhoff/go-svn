@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
@@ -27,8 +28,8 @@ func TestFindRootSearch(t *testing.T) {
 		}
 	}
 	_, err := FindRoot(t.Context(), filepath.Join(root, "invalid\x00"))
-	var pathErr *os.PathError
-	if !errors.As(err, &pathErr) || !strings.Contains(err.Error(), "working copy target") {
+	// Windows rejects NUL in filepath.Abs, before os.Stat can return a PathError.
+	if !errors.Is(err, syscall.EINVAL) || !strings.Contains(err.Error(), "working copy target") {
 		t.Fatalf("FindRoot invalid path: %v", err)
 	}
 }
