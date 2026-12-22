@@ -2,6 +2,7 @@ package inmem_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"testing"
@@ -14,6 +15,29 @@ import (
 	"github.com/otuschhoff/go-svn/ra/inmem"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestLogCancellationBetweenRevisions(t *testing.T) {
+	const root = "memory://log"
+	repo := inmem.NewRepository(root, "uuid")
+	repo.AddRevision(inmem.Revision{Root: inmem.Directory()})
+	session, err := repo.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, session)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = session.Log(ctx, ra.LogOptions{Start: 1, End: 0}, func(entry *svn.LogEntry) error {
+		if entry.Revision != 1 {
+			t.Fatalf("unexpected revision after cancellation: %d", entry.Revision)
+		}
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Log returned %v, want cancellation", err)
+	}
+}
 
 func TestConformance(t *testing.T) {
 	const rootURL = "memory://fixture"

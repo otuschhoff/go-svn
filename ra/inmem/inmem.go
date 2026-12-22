@@ -305,13 +305,7 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 			return err
 		}
 		if logMatches(value.Changes, options.Paths) {
-			entry := &svn.LogEntry{Revision: revision, RevProps: filterProps(value.Props, options.RevProps)}
-			entry.Author, entry.Message = string(value.Props["svn:author"]), string(value.Props["svn:log"])
-			entry.Date = value.Time
-			if options.DiscoverChangedPaths {
-				entry.ChangedPaths = append([]svn.ChangedPath(nil), value.Changes...)
-			}
-			if err := handler(entry); err != nil {
+			if err := handler(value.logEntry(revision, options)); err != nil {
 				return err
 			}
 			count++
@@ -321,6 +315,20 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 		}
 	}
 	return nil
+}
+
+func (value *Revision) logEntry(revision svn.Revnum, options ra.LogOptions) *svn.LogEntry {
+	entry := &svn.LogEntry{
+		Revision: revision,
+		RevProps: filterProps(value.Props, options.RevProps),
+		Author:   string(value.Props["svn:author"]),
+		Message:  string(value.Props["svn:log"]),
+		Date:     value.Time,
+	}
+	if options.DiscoverChangedPaths {
+		entry.ChangedPaths = append([]svn.ChangedPath(nil), value.Changes...)
+	}
+	return entry
 }
 
 // GetLocations returns repository paths for revisions in which name exists.
