@@ -34,11 +34,16 @@ const (
 	workRecordFileInfo = "record-fileinfo"
 	workPostUpgrade    = "postupgrade"
 
+	// Match working-copy creation modes; the user's umask applies on creation.
+	workingDirectoryMode os.FileMode = 0o755
+	workingFileMode      os.FileMode = 0o644
+
 	// maxSpecialFileBytes caps in-memory decoding of svn:special symlink payloads;
 	// larger unknown-special payloads are streamed directly to disk.
 	maxSpecialFileBytes = 64 << 10
 )
 
+// WorkItem encodes a working-copy queue operation and its arguments.
 func WorkItem(operation string, arguments ...string) *skel.Node {
 	children := make([]*skel.Node, 0, len(arguments)+1)
 	children = append(children, skel.NewString(operation))
@@ -48,6 +53,7 @@ func WorkItem(operation string, arguments ...string) *skel.Node {
 	return skel.NewList(children...)
 }
 
+// FileInstallWork builds a request to install from sourceRelpath, or the text base if the source is empty.
 func FileInstallWork(relpath string, useCommitTimes, recordFileInfo bool, sourceRelpath string) *skel.Node {
 	arguments := []string{relpath, boolString(useCommitTimes), boolString(recordFileInfo)}
 	if sourceRelpath != "" {
@@ -56,7 +62,10 @@ func FileInstallWork(relpath string, useCommitTimes, recordFileInfo bool, source
 	return WorkItem(workFileInstall, arguments...)
 }
 
+// FileRemoveWork builds a request to remove a file if present.
 func FileRemoveWork(relpath string) *skel.Node { return WorkItem(workFileRemove, relpath) }
+
+// DirectoryRemoveWork requests removal of an empty directory or, if recursive, its entire tree.
 func DirectoryRemoveWork(relpath string, recursive bool) *skel.Node {
 	if recursive {
 		return WorkItem(workDirRemove, relpath, "1")
@@ -64,17 +73,29 @@ func DirectoryRemoveWork(relpath string, recursive bool) *skel.Node {
 	return WorkItem(workDirRemove, relpath)
 }
 
+// FileMoveWork builds a request to move a working-copy path to destination.
 func FileMoveWork(source, destination string) *skel.Node {
 	return WorkItem(workFileMove, source, destination)
 }
+
+// DirectoryInstallWork builds a request to create a directory and any missing parents.
 func DirectoryInstallWork(relpath string) *skel.Node { return WorkItem(workDirInstall, relpath) }
-func SyncFileFlagsWork(relpath string) *skel.Node    { return WorkItem(workSyncFlags, relpath) }
+
+// SyncFileFlagsWork requests a permission update for a working file based on properties and lock state.
+func SyncFileFlagsWork(relpath string) *skel.Node { return WorkItem(workSyncFlags, relpath) }
+
+// PropertyRejectInstallWork builds a request to write a reject file for a property conflict.
 func PropertyRejectInstallWork(relpath string) *skel.Node {
 	return WorkItem(workPrejInstall, relpath)
 }
-func RecordFileInfoWork(relpath string) *skel.Node { return WorkItem(workRecordFileInfo, relpath) }
-func PostUpgradeWork() *skel.Node                  { return WorkItem(workPostUpgrade) }
 
+// RecordFileInfoWork builds a request to cache a working file's size and modification time.
+func RecordFileInfoWork(relpath string) *skel.Node { return WorkItem(workRecordFileInfo, relpath) }
+
+// PostUpgradeWork builds a request to write the administrative format and entries files.
+func PostUpgradeWork() *skel.Node { return WorkItem(workPostUpgrade) }
+
+// Enqueue stores a work item for replay and returns its queue ID.
 func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, error) {
 	if !database.writable {
 		return 0, svn.NewError(svn.ErrWCNotLocked, "database is read-only")
@@ -94,6 +115,7 @@ func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, 
 	return id, nil
 }
 
+// RunWorkQueue replays pending work in order and synchronizes optional pristines.
 func (database *Database) RunWorkQueue(ctx context.Context) error {
 	if err := database.runWorkQueue(ctx); err != nil {
 		return err
@@ -157,8 +179,10 @@ func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) erro
 	if !item.Children[0].IsAtom() {
 		return errInvalidWorkItemOperation
 	}
-	arguments := item.Children[1:]
-	operation := string(item.Children[0].Atom)
+	return database.runWorkOperation(ctx, string(item.Children[0].Atom), item.Children[1:])
+}
+
+func (database *Database) runWorkOperation(ctx context.Context, operation string, arguments []*skel.Node) error {
 	switch operation {
 	case workFileCommit:
 		if len(arguments) != 1 {
@@ -166,48 +190,18 @@ func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) erro
 		}
 		return database.commitFile(ctx, string(arguments[0].Atom))
 	case workFileInstall:
-		if len(arguments) < 3 || len(arguments) > 4 {
-			return errInvalidFileInstall
-		}
-		useCommitTimes, err := workBool(arguments[1])
-		if err != nil {
-			return err
-		}
-		record, err := workBool(arguments[2])
-		if err != nil {
-			return err
-		}
-		source := ""
-		if len(arguments) == 4 {
-			source = string(arguments[3].Atom)
-		}
-		return database.installFile(ctx, string(arguments[0].Atom), source, useCommitTimes, record)
+		return database.runFileInstall(ctx, arguments)
 	case workFileRemove:
 		return removeFile(database.workPath(arguments, 1, 0))
 	case workDirRemove:
-		if len(arguments) < 1 || len(arguments) > 2 {
-			return errInvalidDirRemove
-		}
-		recursive := false
-		var err error
-		if len(arguments) == 2 {
-			recursive, err = workBool(arguments[1])
-		}
-		if err != nil {
-			return err
-		}
-		name, err := database.resolveWorkPath(string(arguments[0].Atom))
-		if err != nil {
-			return err
-		}
-		return removeDirectory(name, recursive)
+		return database.runDirectoryRemove(arguments)
 	case workFileMove:
 		if len(arguments) != 2 {
 			return errInvalidFileMove
 		}
 		return movePath(database.workPath(arguments, 2, 0), database.workPath(arguments, 2, 1))
 	case workDirInstall:
-		if err := os.MkdirAll(database.workPath(arguments, 1, 0), 0o755); err != nil { //nolint:gosec // working-copy directory respects user umask
+		if err := os.MkdirAll(database.workPath(arguments, 1, 0), workingDirectoryMode); err != nil {
 			return fmt.Errorf("install working directory: %w", err)
 		}
 		return nil
@@ -216,27 +210,10 @@ func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) erro
 	case workPrejInstall:
 		return database.installPropertyReject(ctx, string(arguments[0].Atom))
 	case workRecordFileInfo:
-		if len(arguments) < 1 || len(arguments) > 2 {
-			return errInvalidRecordFileInfo
-		}
-		if len(arguments) == 2 {
-			microseconds, err := strconv.ParseInt(string(arguments[1].Atom), 10, 64)
-			if err != nil {
-				return fmt.Errorf("parse record-fileinfo timestamp: %w", err)
-			}
-			name, err := database.resolveWorkPath(string(arguments[0].Atom))
-			if err != nil {
-				return err
-			}
-			stamp := time.UnixMicro(microseconds)
-			if err := os.Chtimes(name, stamp, stamp); err != nil {
-				return fmt.Errorf("set working file timestamp: %w", err)
-			}
-		}
-		return database.recordFileInfo(ctx, string(arguments[0].Atom))
+		return database.runRecordFileInfo(ctx, arguments)
 	case workPostUpgrade:
 		for _, name := range []string{"format", "entries"} {
-			if err := os.WriteFile(filepath.Join(database.wcRoot, ".svn", name), []byte("12\n"), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(database.wcRoot, ".svn", name), []byte("12\n"), workingFileMode); err != nil {
 				return fmt.Errorf("write post-upgrade .svn/%s: %w", name, err)
 			}
 		}
@@ -244,6 +221,64 @@ func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) erro
 	default:
 		return fmt.Errorf("unrecognized operation %q", operation)
 	}
+}
+
+func (database *Database) runFileInstall(ctx context.Context, arguments []*skel.Node) error {
+	if len(arguments) < 3 || len(arguments) > 4 {
+		return errInvalidFileInstall
+	}
+	useCommitTimes, err := workBool(arguments[1])
+	if err != nil {
+		return err
+	}
+	record, err := workBool(arguments[2])
+	if err != nil {
+		return err
+	}
+	source := ""
+	if len(arguments) == 4 {
+		source = string(arguments[3].Atom)
+	}
+	return database.installFile(ctx, string(arguments[0].Atom), source, useCommitTimes, record)
+}
+
+func (database *Database) runDirectoryRemove(arguments []*skel.Node) error {
+	if len(arguments) < 1 || len(arguments) > 2 {
+		return errInvalidDirRemove
+	}
+	var recursive bool
+	if len(arguments) == 2 {
+		var err error
+		if recursive, err = workBool(arguments[1]); err != nil {
+			return err
+		}
+	}
+	name, err := database.resolveWorkPath(string(arguments[0].Atom))
+	if err != nil {
+		return err
+	}
+	return removeDirectory(name, recursive)
+}
+
+func (database *Database) runRecordFileInfo(ctx context.Context, arguments []*skel.Node) error {
+	if len(arguments) < 1 || len(arguments) > 2 {
+		return errInvalidRecordFileInfo
+	}
+	if len(arguments) == 2 {
+		microseconds, err := strconv.ParseInt(string(arguments[1].Atom), 10, 64)
+		if err != nil {
+			return fmt.Errorf("parse record-fileinfo timestamp: %w", err)
+		}
+		name, err := database.resolveWorkPath(string(arguments[0].Atom))
+		if err != nil {
+			return err
+		}
+		stamp := time.UnixMicro(microseconds)
+		if err := os.Chtimes(name, stamp, stamp); err != nil {
+			return fmt.Errorf("set working file timestamp: %w", err)
+		}
+	}
+	return database.recordFileInfo(ctx, string(arguments[0].Atom))
 }
 
 func (database *Database) workPath(arguments []*skel.Node, count, index int) string {
@@ -321,7 +356,7 @@ func movePath(source, destination string) error {
 	if _, err := os.Lstat(source); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(destination), workingDirectoryMode); err != nil {
 		return fmt.Errorf("create destination directory for %q: %w", destination, err)
 	}
 	if err := svnio.Rename(source, destination); err != nil {
@@ -350,12 +385,14 @@ func (database *Database) commitFile(ctx context.Context, relpath string) error 
 	if !stat.Mode().IsRegular() {
 		return nil
 	}
-	file, err := os.Open(name)
+	file, err := os.OpenInRoot(database.wcRoot, filepath.FromSlash(info.RelativePath))
 	if err != nil {
 		return fmt.Errorf("open working file after commit: %w", err)
 	}
 	contents, err := canonicalWorking(info, file)
-	file.Close()
+	if closeErr := file.Close(); err == nil && closeErr != nil {
+		return fmt.Errorf("close working file after commit: %w", closeErr)
+	}
 	if err != nil {
 		return err
 	}
@@ -379,55 +416,48 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 	var source io.ReadCloser
 	if sourceRelpath != "" {
 		source, err = os.Open(filepath.Join(database.wcRoot, filepath.FromSlash(sourceRelpath)))
+		if err != nil {
+			return fmt.Errorf("open installation source for %q: %w", relpath, err)
+		}
 	} else {
 		source, err = database.OpenTextBase(ctx, info.Path)
+		if err != nil {
+			return err
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("open installation source for %q: %w", relpath, err)
-	}
-	if err := os.MkdirAll(filepath.Dir(info.Path), 0o755); err != nil {
-		source.Close()
+	if err = os.MkdirAll(filepath.Dir(info.Path), workingDirectoryMode); err != nil {
+		_ = source.Close()
 		return fmt.Errorf("create parent directory for %q: %w", relpath, err)
 	}
 	temporary, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "install-")
 	if err != nil {
-		source.Close()
+		_ = source.Close()
 		return fmt.Errorf("create temporary file for %q: %w", relpath, err)
 	}
-	temporaryName := temporary.Name()
-	defer os.Remove(temporaryName)
 	special := len(info.WorkingProperties[props.Special]) != 0
-	var specialData []byte
+	if err := prepareWorkingFile(info, relpath, source, temporary, special); err != nil {
+		return err
+	}
+	if useCommitTimes && !info.ChangedDate.IsZero() && !special {
+		_ = os.Chtimes(info.Path, info.ChangedDate, info.ChangedDate)
+	}
+	if err := database.syncFileFlags(ctx, relpath); err != nil {
+		return err
+	}
+	if record {
+		return database.recordFileInfo(ctx, relpath)
+	}
+	return nil
+}
+
+func prepareWorkingFile(info *Info, relpath string, source io.ReadCloser, temporary *os.File, special bool) error {
+	temporaryName := temporary.Name()
+	defer func() { _ = os.Remove(temporaryName) }()
+	var target string
+	var symlink bool
+	var err error
 	if special {
-		specialData, err = io.ReadAll(io.LimitReader(source, maxSpecialFileBytes+1))
-		if err == nil {
-			if len(specialData) <= maxSpecialFileBytes {
-				if target, decodeErr := props.DecodeSpecial(specialData); decodeErr == nil {
-					_ = source.Close()
-					_ = temporary.Close()
-					if removeErr := os.Remove(temporaryName); removeErr != nil {
-						return fmt.Errorf("remove temporary special file: %w", removeErr)
-					}
-					if symlinkErr := os.Symlink(target, temporaryName); symlinkErr != nil {
-						return fmt.Errorf("create special symlink: %w", symlinkErr)
-					}
-					if renameErr := svnio.Rename(temporaryName, info.Path); renameErr != nil {
-						return fmt.Errorf("install special symlink: %w", renameErr)
-					}
-					if err = database.syncFileFlags(ctx, relpath); err != nil {
-						return err
-					}
-					if record {
-						return database.recordFileInfo(ctx, relpath)
-					}
-					return nil
-				}
-			}
-			// subst.c: unknown special types retain their repository bytes.
-			if _, err = temporary.Write(specialData); err == nil && len(specialData) > maxSpecialFileBytes {
-				_, err = io.Copy(temporary, source)
-			}
-		}
+		target, symlink, err = writeSpecialFile(source, temporary)
 	} else {
 		keywords := props.ParseKeywords(string(info.WorkingProperties[props.Keywords]), props.KeywordContext{
 			Author: info.ChangedAuthor, Basename: filepath.Base(info.Path), Date: info.ChangedDate,
@@ -449,19 +479,38 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 	if err != nil {
 		return fmt.Errorf("prepare working file %q: %w", relpath, err)
 	}
+	if symlink {
+		if err := os.Remove(temporaryName); err != nil {
+			return fmt.Errorf("remove temporary special file: %w", err)
+		}
+		if err := os.Symlink(target, temporaryName); err != nil {
+			return fmt.Errorf("create special symlink: %w", err)
+		}
+	}
 	if err := svnio.Rename(temporaryName, info.Path); err != nil {
+		if symlink {
+			return fmt.Errorf("install special symlink: %w", err)
+		}
 		return fmt.Errorf("install working file %q: %w", relpath, err)
 	}
-	if useCommitTimes && !info.ChangedDate.IsZero() && !special {
-		_ = os.Chtimes(info.Path, info.ChangedDate, info.ChangedDate)
-	}
-	if err := database.syncFileFlags(ctx, relpath); err != nil {
-		return err
-	}
-	if record {
-		return database.recordFileInfo(ctx, relpath)
-	}
 	return nil
+}
+
+// Unknown special types retain their repository bytes, streaming any oversized tail.
+func writeSpecialFile(source io.Reader, temporary *os.File) (string, bool, error) {
+	data, err := io.ReadAll(io.LimitReader(source, maxSpecialFileBytes+1))
+	if err != nil {
+		return "", false, err
+	}
+	if len(data) <= maxSpecialFileBytes {
+		if target, decodeErr := props.DecodeSpecial(data); decodeErr == nil {
+			return target, true, nil
+		}
+	}
+	if _, err = temporary.Write(data); err == nil && len(data) > maxSpecialFileBytes {
+		_, err = io.Copy(temporary, source)
+	}
+	return "", false, err
 }
 
 func (database *Database) syncFileFlags(ctx context.Context, relpath string) error {
@@ -479,7 +528,7 @@ func (database *Database) syncFileFlags(ctx context.Context, relpath string) err
 	if !stat.Mode().IsRegular() {
 		return svn.ErrNodeUnexpectedKind
 	}
-	mode := os.FileMode(0o644)
+	mode := workingFileMode
 	if _, ok := info.WorkingProperties[props.Executable]; ok {
 		mode = 0o755
 	}
@@ -517,15 +566,19 @@ func (database *Database) repairTimestamps(ctx context.Context, target string) e
 		if !st.Mode().IsRegular() || st.Size() == info.TranslatedSize && st.ModTime().UnixMicro() == info.LastModified.UnixMicro() {
 			return nil
 		}
-		if _, err := database.resolveWorkPath(info.RelativePath); err != nil {
-			return err
-		}
-		clean, err := database.matchesPristine(ctx, info, false)
-		if err != nil || !clean {
-			return err
-		}
-		return database.saveFileInfo(ctx, info.RelativePath, st)
+		return database.cachePristineTimestamp(ctx, info, st)
 	})
+}
+
+func (database *Database) cachePristineTimestamp(ctx context.Context, info *Info, st os.FileInfo) error {
+	if _, err := database.resolveWorkPath(info.RelativePath); err != nil {
+		return err
+	}
+	clean, err := database.matchesPristine(ctx, info, false)
+	if err != nil || !clean {
+		return err
+	}
+	return database.saveFileInfo(ctx, info.RelativePath, st)
 }
 
 func (database *Database) saveFileInfo(ctx context.Context, relpath string, stat os.FileInfo) error {
@@ -545,12 +598,13 @@ func (database *Database) installPropertyReject(ctx context.Context, relpath str
 	if !filepath.IsAbs(name) {
 		name = filepath.Join(filepath.Dir(filepath.Join(database.wcRoot, filepath.FromSlash(relpath))), name)
 	}
-	if err := os.WriteFile(name, []byte("Property conflicts remain unresolved.\n"), 0o644); err != nil { //nolint:gosec // working-copy conflict reject marker respects umask
+	if err := os.WriteFile(name, []byte("Property conflicts remain unresolved.\n"), workingFileMode); err != nil {
 		return fmt.Errorf("write property reject file for %q: %w", relpath, err)
 	}
 	return nil
 }
 
+// CleanupOptions selects the cleanup target, removal policy and notifications.
 type CleanupOptions struct {
 	RemoveUnversioned bool
 	RemoveIgnored     bool
@@ -560,26 +614,33 @@ type CleanupOptions struct {
 	Notify            func(path string, external bool)
 }
 
+// Cleanup recovers interrupted operations and removes unreferenced pristines.
 func (database *Database) Cleanup(ctx context.Context) error {
 	return database.CleanupWithOptions(ctx, CleanupOptions{VacuumPristines: true})
 }
 
-func (database *Database) CleanupWithOptions(ctx context.Context, options CleanupOptions) (result error) {
+func (database *Database) cleanupTarget(ctx context.Context, target string) (string, error) {
 	if !database.writable {
-		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
+		return "", svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
-	target := options.Target
 	if target == "" {
 		target = database.wcRoot
 	}
 	info, err := database.Info(ctx, target)
 	if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && info.Kind != svn.NodeDir {
-		return svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy directory", target))
+		return "", svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy directory", target))
 	}
+	return target, err
+}
+
+// CleanupWithOptions recovers the working copy or removes selected paths under a write lock.
+func (database *Database) CleanupWithOptions(ctx context.Context, options CleanupOptions) (result error) {
+	target, err := database.cleanupTarget(ctx, options.Target)
 	if err != nil {
 		return err
 	}
-	if options.RemoveUnversioned || options.RemoveIgnored {
+	removing := options.RemoveUnversioned || options.RemoveIgnored
+	if removing {
 		lock, err := database.AcquireLock(ctx, target, -1)
 		if err != nil {
 			return err
@@ -589,75 +650,89 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 				result = errors.Join(result, err)
 			}
 		}()
-	} else {
-		if mkdirErr := os.MkdirAll(filepath.Join(database.wcRoot, ".svn", "tmp"), 0o755); mkdirErr != nil { //nolint:gosec // working-copy admin temp dir respects user umask
-			return fmt.Errorf("create admin tmp dir: %w", mkdirErr)
-		}
-		if err := database.RunWorkQueue(ctx); err != nil {
+	} else if err := database.recoverWorkingCopy(ctx, target); err != nil {
+		return err
+	}
+	if removing || options.IncludeExternals {
+		if err := database.cleanupPaths(ctx, target, options); err != nil {
 			return err
-		}
-		if err := database.repairTimestamps(ctx, target); err != nil {
-			return err
-		}
-		if _, err := database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ?`, database.wcID); err != nil {
-			return fmt.Errorf("clear working copy locks: %w", err)
 		}
 	}
-	if options.RemoveUnversioned || options.RemoveIgnored || options.IncludeExternals {
-		var removals []string
-		var externals []string
-		statusOptions := StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}
-		if database.callbacks != nil {
-			statusOptions.Config = database.callbacks.Config
+	if options.VacuumPristines {
+		return database.vacuumPristines(ctx)
+	}
+	return nil
+}
+
+func (database *Database) recoverWorkingCopy(ctx context.Context, target string) error {
+	if err := os.MkdirAll(filepath.Join(database.wcRoot, ".svn", "tmp"), workingDirectoryMode); err != nil {
+		return fmt.Errorf("create admin tmp dir: %w", err)
+	}
+	if err := database.RunWorkQueue(ctx); err != nil {
+		return err
+	}
+	if err := database.repairTimestamps(ctx, target); err != nil {
+		return err
+	}
+	if _, err := database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ?`, database.wcID); err != nil {
+		return fmt.Errorf("clear working copy locks: %w", err)
+	}
+	return nil
+}
+
+func (database *Database) cleanupPaths(ctx context.Context, target string, options CleanupOptions) error {
+	var removals, externals []string
+	statusOptions := StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}
+	if database.callbacks != nil {
+		statusOptions.Config = database.callbacks.Config
+	}
+	err := database.Status(ctx, target, statusOptions, func(status *Status) error {
+		switch {
+		case status.NodeStatus == StatusUnversioned && options.RemoveUnversioned,
+			status.NodeStatus == StatusIgnored && options.RemoveIgnored:
+			removals = append(removals, status.Path)
+		case status.NodeStatus == StatusExternal && options.IncludeExternals:
+			externals = append(externals, status.Path)
 		}
-		err := database.Status(ctx, target, statusOptions, func(status *Status) error {
-			switch status.NodeStatus {
-			case StatusUnversioned:
-				if options.RemoveUnversioned {
-					removals = append(removals, status.Path)
-				}
-			case StatusIgnored:
-				if options.RemoveIgnored {
-					removals = append(removals, status.Path)
-				}
-			case StatusExternal:
-				if options.IncludeExternals {
-					externals = append(externals, status.Path)
-				}
-			}
-			return nil
-		})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	slices.SortFunc(removals, func(left, right string) int { return cmp.Compare(len(right), len(left)) })
+	for _, name := range removals {
+		if err := os.RemoveAll(name); err != nil {
+			return fmt.Errorf("remove unversioned or ignored path: %w", err)
+		}
+		if options.Notify != nil {
+			options.Notify(name, false)
+		}
+	}
+	return database.cleanupExternals(ctx, externals, options)
+}
+
+func (database *Database) cleanupExternals(ctx context.Context, externals []string, options CleanupOptions) error {
+	for _, name := range externals {
+		external, err := Open(ctx, name, Options{Writable: true, Callbacks: database.callbacks})
 		if err != nil {
 			return err
 		}
-		slices.SortFunc(removals, func(left, right string) int { return cmp.Compare(len(right), len(left)) })
-		for _, name := range removals {
-			if err := os.RemoveAll(name); err != nil {
-				return fmt.Errorf("remove unversioned or ignored path: %w", err)
-			}
-			if options.Notify != nil {
-				options.Notify(name, false)
-			}
+		if options.Notify != nil {
+			options.Notify(name, true)
 		}
-		for _, name := range externals {
-			external, err := Open(ctx, name, Options{Writable: true, Callbacks: database.callbacks})
-			if err != nil {
-				return err
-			}
-			if options.Notify != nil {
-				options.Notify(name, true)
-			}
-			options.Target = name
-			err = external.CleanupWithOptions(ctx, options)
-			external.Close()
-			if err != nil {
-				return err
-			}
+		options.Target = name
+		err = external.CleanupWithOptions(ctx, options)
+		if closeErr := external.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
 		}
 	}
-	if !options.VacuumPristines {
-		return nil
-	}
+	return nil
+}
+
+func (database *Database) vacuumPristines(ctx context.Context) error {
 	rows, err := database.sql.QueryContext(ctx, `SELECT checksum FROM PRISTINE WHERE refcount <= 0`)
 	if err != nil {
 		return fmt.Errorf("query unreferenced pristines: %w", err)
@@ -667,16 +742,16 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 	for rows.Next() {
 		var checksum string
 		if err := rows.Scan(&checksum); err != nil {
-			rows.Close()
 			return fmt.Errorf("scan unreferenced pristine checksum: %w", err)
 		}
 		checksums = append(checksums, checksum)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return fmt.Errorf("iterate unreferenced pristines: %w", err)
 	}
-	rows.Close()
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close unreferenced pristine rows: %w", err)
+	}
 	for _, serialized := range checksums {
 		checksum, err := svn.ParseChecksum(serialized)
 		if err == nil {
