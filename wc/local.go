@@ -264,55 +264,24 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 	if err != nil {
 		return err
 	}
-	dst := database
-	root, err := FindRoot(ctx, filepath.Dir(destinationPath))
+	dst, err := database.openCopyDestination(ctx, destinationPath)
 	if err != nil {
 		return err
 	}
-	if root != database.wcRoot {
-		dst, err = Open(ctx, filepath.Dir(destinationPath), Options{Writable: true, Callbacks: database.callbacks})
-		if err != nil {
-			return err
-		}
+	if dst != database {
 		defer func() { _ = dst.Close() }()
-		if dst.RepositoryUUID() != database.RepositoryUUID() {
-			return svn.NewError(svn.ErrWCInvalidSchedule, fmt.Sprintf("Cannot copy to '%s', as it is not from repository '%s'", destinationPath, database.RepositoryRoot()))
-		}
 	}
 	destinationRelpath, err := dst.localRelpath(destinationPath)
 	if err != nil {
 		return err
 	}
-	srcAbs := filepath.Join(database.wcRoot, filepath.FromSlash(sourceRelpath))
 	dstAbs := filepath.Join(dst.wcRoot, filepath.FromSlash(destinationRelpath))
-	rel, err := filepath.Rel(srcAbs, dstAbs)
-	if destinationRelpath == "" || err == nil && filepath.IsLocal(rel) {
-		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot copy path '%s' into its own child '%s'", sourcePath, destinationPath))
-	}
-	source, err := database.Info(ctx, sourcePath)
-	if errors.Is(err, svn.ErrWCPathNotFound) {
-		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath))
-	}
+	source, err := database.copySource(ctx, sourcePath, sourceRelpath, destinationPath, destinationRelpath, dstAbs)
 	if err != nil {
 		return err
 	}
-	if source.Schedule == ScheduleDelete {
-		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", source.Path))
-	}
-	if source.Presence == PresenceServerExcluded {
-		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", source.Path))
-	}
-	if source.Presence != PresenceNormal {
-		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot handle status of '%s'", sourcePath))
-	}
-	var events []notify.Notify
-	if err := dst.prepareCopyDestination(ctx, destinationRelpath, parents, &events); err != nil {
+	if err = dst.prepareLocalCopy(ctx, destinationRelpath, parents, fn); err != nil {
 		return err
-	}
-	if fn != nil {
-		for _, event := range events {
-			fn(event)
-		}
 	}
 	victims, err := database.conflictVictims(ctx, sourceRelpath)
 	if err != nil {
@@ -481,108 +450,209 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 	if err := copyTree(source.Path, dstAbs, markers); err != nil {
 		return err
 	}
-	transaction, err := dst.sql.BeginTx(ctx, nil)
+	op := copyMetadata{src: database, dst: dst, sourceRelpath: sourceRelpath, destinationRelpath: destinationRelpath, actual: actual, moving: moving}
+	if err := op.write(ctx, nodes); err != nil {
+		return err
+	}
+	return op.syncDestination(ctx, dstAbs, partial)
+}
+
+type copyMetadata struct {
+	src, dst                          *Database
+	sourceRelpath, destinationRelpath string
+	moving                            bool
+	actual                            map[string][]byte  // Working properties imported from a different WC.
+	origins                           map[string]nodeRow // Destination layers indexed by copied path.
+}
+
+func (op *copyMetadata) write(ctx context.Context, nodes []nodeRow) error {
+	transaction, err := op.dst.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return sqlTargetError("begin local copy to", op.destinationRelpath, err)
+	}
+	defer func() { _ = transaction.Rollback() }()
+	// Mixed revisions and switches start their own copy operations.
+	op.origins = make(map[string]nodeRow, len(nodes))
+	for _, node := range nodes {
+		if err = op.writeNode(ctx, transaction, &node); err != nil {
+			return err
+		}
+	}
+	if op.moving {
+		// A descendant may have been moved in from outside the tree.
+		if _, err := transaction.ExecContext(ctx, `UPDATE NODES SET moved_to=? || substr(moved_to,length(?)+1)
+WHERE wc_id=? AND moved_to LIKE ? ESCAPE '#' AND local_relpath NOT LIKE ? ESCAPE '#'`, op.destinationRelpath, op.sourceRelpath, op.src.wcID, descendantPattern(op.sourceRelpath), descendantPattern(op.sourceRelpath)); err != nil {
+			return sqlTargetError("redirect incoming moves to", op.destinationRelpath, err)
+		}
+	}
+	return sqlTargetError("commit local copy to", op.destinationRelpath, transaction.Commit())
+}
+
+func (op *copyMetadata) writeNode(ctx context.Context, transaction *sql.Tx, node *nodeRow) error {
+	suffix := strings.TrimPrefix(node.relpath, op.sourceRelpath)
+	relpath := path.Join(op.destinationRelpath, suffix)
+	parent := svnpath.RelpathDirname(relpath)
+	depth, err := op.prepareCopyDepth(ctx, transaction, node, relpath, parent)
 	if err != nil {
 		return err
 	}
-	defer transaction.Rollback()
-	// Mixed revisions and switches start their own copy operations.
-	origins := make(map[string]nodeRow, len(nodes))
-	for _, node := range nodes {
-		suffix := strings.TrimPrefix(node.relpath, sourceRelpath)
-		relpath := path.Join(destinationRelpath, suffix)
-		parent := svnpath.RelpathDirname(relpath)
-		depth := relpathDepth(relpath)
-		if node.presence == string(PresenceBaseDeleted) {
-			// Preserve the copied pristine under a local deletion (wc_db.c).
-			copyDepth := relpathDepth(destinationRelpath)
-			if dst == database {
-				_, err := transaction.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author)
-            SELECT wc_id,?,?,?,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author FROM NODES
-            WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1`, relpath, copyDepth, parent, database.wcID, node.relpath, node.opDepth)
-				if err != nil {
-					return err
-				}
-			}
-			depth = copyDepth + node.opDepth - relpathDepth(sourceRelpath)
-		}
-		if p, ok := origins[parent]; ok {
-			inherited := svnpath.RelpathJoin(p.reposPath, path.Base(relpath))
-			switch {
-			case node.presence == string(PresenceIncomplete) || node.presence == string(PresenceNotPresent) || node.presence == string(PresenceExcluded) || node.revision.IsValid() && node.revision == p.revision && node.reposPath == inherited && node.opDepth < relpathDepth(node.relpath):
-				depth = p.opDepth
-			case node.opDepth == 0 && p.revision.IsValid() && node.revision.IsValid():
-				// Deleting a mixed-revision child must still hide the parent's snapshot.
-				if _, err := transaction.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind)
-				VALUES(?,?,?,?,?,?,?,'not-present',?)`, dst.wcID, relpath, p.opDepth, parent, p.reposID, inherited, p.revision, node.kind); err != nil {
-					return err
-				}
-			}
-		}
-		node.opDepth = depth
-		if node.presence != string(PresenceBaseDeleted) {
-			origins[relpath] = node
-		}
-		// Keep delete markers for children present only in the old tree.
-		var movedTo sql.NullString
-		if delErr := transaction.QueryRowContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND presence='base-deleted' RETURNING moved_to`, dst.wcID, relpath, depth).Scan(&movedTo); delErr != nil && !errors.Is(delErr, sql.ErrNoRows) {
-			return fmt.Errorf("delete base-deleted node %q: %w", relpath, delErr)
-		}
-		// Move the source of nested moves too, even when the destination stays outside.
-		if moving && node.relpath != sourceRelpath && node.movedTo != "" {
-			movedTo = sql.NullString{String: node.movedTo, Valid: true}
-			if strings.HasPrefix(node.movedTo, sourceRelpath+"/") {
-				movedTo.String = destinationRelpath + strings.TrimPrefix(node.movedTo, sourceRelpath)
-			}
-			if _, err := transaction.ExecContext(ctx, "UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND local_relpath=? AND moved_to=?", database.wcID, node.relpath, node.movedTo); err != nil {
-				return err
-			}
-		}
-		_, err = transaction.ExecContext(ctx, `INSERT INTO NODES
+	node.opDepth = depth
+	if node.presence != string(PresenceBaseDeleted) {
+		op.origins[relpath] = *node
+	}
+	movedTo, err := op.copyMoveTarget(ctx, transaction, node, relpath)
+	if err != nil {
+		return err
+	}
+	_, err = transaction.ExecContext(ctx, `INSERT INTO NODES
 			(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, moved_here,moved_to,
 			kind, properties, depth, checksum, symlink_target, changed_revision, changed_date, changed_author, file_external, translated_size,last_mod_time)
 			VALUES (?, ?, ?, ?, NULLIF(?, 0), NULLIF(?, ''), NULLIF(?, -1), ?, ?, ?, ?, ?, NULLIF(?, ''),
 			NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, -1), NULLIF(?, 0), NULLIF(?, ''), ?,NULLIF(?,-1),NULLIF(?,0))`,
-			dst.wcID, relpath, depth, parent, node.reposID, node.reposPath, node.revision, node.presence, moving && node.movedHere, movedTo, node.kind,
-			[]byte(node.properties), node.depth, node.checksum, node.symlinkTarget, node.changedRevision, node.changedDate,
-			node.changedAuthor, node.fileExternal, node.translatedSize, node.lastModified)
-		if err != nil {
-			return err
-		}
-		if dst != database {
-			if data := actual[node.relpath]; data != nil && node.presence != string(PresenceBaseDeleted) {
-				if _, err := transaction.ExecContext(ctx, "INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties) VALUES(?,?,?,?) ON CONFLICT(wc_id,local_relpath) DO UPDATE SET properties=excluded.properties", dst.wcID, relpath, parent, data); err != nil {
-					return err
-				}
+		op.dst.wcID, relpath, depth, parent, node.reposID, node.reposPath, node.revision, node.presence, op.moving && node.movedHere, movedTo, node.kind,
+		[]byte(node.properties), node.depth, node.checksum, node.symlinkTarget, node.changedRevision, node.changedDate,
+		node.changedAuthor, node.fileExternal, node.translatedSize, node.lastModified)
+	if err != nil {
+		return sqlTargetError("insert copied node", relpath, err)
+	}
+	return op.copyProperties(ctx, transaction, node, relpath, parent)
+}
+
+func (op *copyMetadata) prepareCopyDepth(ctx context.Context, transaction *sql.Tx, node *nodeRow, relpath, parent string) (int, error) {
+	depth := relpathDepth(relpath)
+	if node.presence == string(PresenceBaseDeleted) {
+		// Preserve the copied pristine under a local deletion (wc_db.c).
+		copyDepth := relpathDepth(op.destinationRelpath)
+		if op.dst == op.src {
+			_, err := transaction.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author)
+            SELECT wc_id,?,?,?,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author FROM NODES
+            WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1`, relpath, copyDepth, parent, op.src.wcID, node.relpath, node.opDepth)
+			if err != nil {
+				return 0, sqlTargetError("copy layer below deletion", relpath, err)
 			}
-		} else if _, err := transaction.ExecContext(ctx, `INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties)
+		}
+		depth = copyDepth + node.opDepth - relpathDepth(op.sourceRelpath)
+	}
+	if p, ok := op.origins[parent]; ok {
+		inherited := svnpath.RelpathJoin(p.reposPath, path.Base(relpath))
+		switch {
+		case node.presence == string(PresenceIncomplete) || node.presence == string(PresenceNotPresent) || node.presence == string(PresenceExcluded) || node.revision.IsValid() && node.revision == p.revision && node.reposPath == inherited && node.opDepth < relpathDepth(node.relpath):
+			depth = p.opDepth
+		case node.opDepth == 0 && p.revision.IsValid() && node.revision.IsValid():
+			// Deleting a mixed-revision child must still hide the parent's snapshot.
+			if _, err := transaction.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind)
+				VALUES(?,?,?,?,?,?,?,'not-present',?)`, op.dst.wcID, relpath, p.opDepth, parent, p.reposID, inherited, p.revision, node.kind); err != nil {
+				return 0, sqlTargetError("record mixed-revision placeholder", relpath, err)
+			}
+		}
+	}
+	return depth, nil
+}
+
+func (op *copyMetadata) copyMoveTarget(ctx context.Context, transaction *sql.Tx, node *nodeRow, relpath string) (sql.NullString, error) {
+	// Keep delete markers for children present only in the old tree.
+	var movedTo sql.NullString
+	if delErr := transaction.QueryRowContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND presence='base-deleted' RETURNING moved_to`, op.dst.wcID, relpath, node.opDepth).Scan(&movedTo); delErr != nil && !errors.Is(delErr, sql.ErrNoRows) {
+		return movedTo, sqlTargetError("delete base-deleted node", relpath, delErr)
+	}
+	// Move the source of nested moves too, even when the destination stays outside.
+	if op.moving && node.relpath != op.sourceRelpath && node.movedTo != "" {
+		movedTo = sql.NullString{String: node.movedTo, Valid: true}
+		if strings.HasPrefix(node.movedTo, op.sourceRelpath+"/") {
+			movedTo.String = op.destinationRelpath + strings.TrimPrefix(node.movedTo, op.sourceRelpath)
+		}
+		if _, err := transaction.ExecContext(ctx, "UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND local_relpath=? AND moved_to=?", op.src.wcID, node.relpath, node.movedTo); err != nil {
+			return movedTo, sqlTargetError("clear nested move source", node.relpath, err)
+		}
+	}
+	return movedTo, nil
+}
+
+func (op *copyMetadata) copyProperties(ctx context.Context, transaction *sql.Tx, node *nodeRow, relpath, parent string) error {
+	if op.src == op.dst {
+		_, err := transaction.ExecContext(ctx, `INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties)
  SELECT wc_id,?,?,properties FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=? AND properties IS NOT NULL
- ON CONFLICT(wc_id,local_relpath) DO UPDATE SET properties=excluded.properties`, relpath, parent, database.wcID, node.relpath); err != nil {
-			return err
-		}
+ ON CONFLICT(wc_id,local_relpath) DO UPDATE SET properties=excluded.properties`, relpath, parent, op.src.wcID, node.relpath)
+		return sqlTargetError("copy working properties to", relpath, err)
 	}
-	if moving {
-		// A descendant may have been moved in from outside the tree.
-		if _, err := transaction.ExecContext(ctx, `UPDATE NODES SET moved_to=? || substr(moved_to,length(?)+1)
-WHERE wc_id=? AND moved_to LIKE ? ESCAPE '#' AND local_relpath NOT LIKE ? ESCAPE '#'`, destinationRelpath, sourceRelpath, database.wcID, descendantPattern(sourceRelpath), descendantPattern(sourceRelpath)); err != nil {
-			return err
-		}
+	if data := op.actual[node.relpath]; data != nil && node.presence != string(PresenceBaseDeleted) {
+		_, err := transaction.ExecContext(ctx, "INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties) VALUES(?,?,?,?) ON CONFLICT(wc_id,local_relpath) DO UPDATE SET properties=excluded.properties", op.dst.wcID, relpath, parent, data)
+		return sqlTargetError("import working properties to", relpath, err)
 	}
-	if err := transaction.Commit(); err != nil {
+	return nil
+}
+
+func (database *Database) copySource(ctx context.Context, sourcePath, sourceRelpath, destinationPath, destinationRelpath, dstAbs string) (*Info, error) {
+	srcAbs := filepath.Join(database.wcRoot, filepath.FromSlash(sourceRelpath))
+	rel, err := filepath.Rel(srcAbs, dstAbs)
+	if destinationRelpath == "" || err == nil && filepath.IsLocal(rel) {
+		return nil, svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot copy path '%s' into its own child '%s'", sourcePath, destinationPath))
+	}
+	source, err := database.Info(ctx, sourcePath)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if source.Schedule == ScheduleDelete {
+		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", source.Path))
+	}
+	if source.Presence == PresenceServerExcluded {
+		return nil, svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", source.Path))
+	}
+	if source.Presence != PresenceNormal {
+		return nil, svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot handle status of '%s'", sourcePath))
+	}
+	return source, nil
+}
+
+func (database *Database) prepareLocalCopy(ctx context.Context, destinationRelpath string, parents bool, fn notify.Func) error {
+	var events []notify.Notify
+	if err := database.prepareCopyDestination(ctx, destinationRelpath, parents, &events); err != nil {
 		return err
 	}
-	for rel, node := range origins {
+	if fn != nil {
+		for _, event := range events {
+			fn(event)
+		}
+	}
+	return nil
+}
+
+func (database *Database) openCopyDestination(ctx context.Context, destinationPath string) (*Database, error) {
+	parent := filepath.Dir(destinationPath)
+	root, err := FindRoot(ctx, parent)
+	if err != nil {
+		return nil, err
+	}
+	if root == database.wcRoot {
+		return database, nil
+	}
+	dst, err := Open(ctx, parent, Options{Writable: true, Callbacks: database.callbacks})
+	if err != nil {
+		return nil, err
+	}
+	if dst.RepositoryUUID() != database.RepositoryUUID() {
+		_ = dst.Close()
+		return nil, svn.NewError(svn.ErrWCInvalidSchedule, fmt.Sprintf("Cannot copy to '%s', as it is not from repository '%s'", destinationPath, database.RepositoryRoot()))
+	}
+	return dst, nil
+}
+
+func (op *copyMetadata) syncDestination(ctx context.Context, dstAbs string, partial error) error {
+	for rel, node := range op.origins {
 		if node.kind != "file" || node.presence != "normal" || !strings.Contains(node.properties, props.NeedsLock) {
 			continue
 		}
-		if err := dst.syncFileFlags(ctx, rel); err != nil {
+		if err := op.dst.syncFileFlags(ctx, rel); err != nil {
 			return err
 		}
 	}
-	if err := dst.repairTimestamps(ctx, dstAbs); err != nil {
+	if err := op.dst.repairTimestamps(ctx, dstAbs); err != nil {
 		return err
 	}
-	if err := dst.syncPristines(ctx); err != nil {
+	if err := op.dst.syncPristines(ctx); err != nil {
 		return err
 	}
 	return partial
