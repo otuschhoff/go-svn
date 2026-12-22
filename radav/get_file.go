@@ -1,17 +1,18 @@
 package radav
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// GetFile streams a file to output, optionally fetching its properties first.
 func (session *Session) GetFile(ctx context.Context, name string, revision svn.Revnum, output io.Writer, wantProps bool) (svn.Revnum, svn.Props, error) {
 	resource, resolved, err := session.revisionURL(ctx, revision, name)
 	if err != nil {
@@ -19,14 +20,7 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 	}
 	var props svn.Props
 	if wantProps {
-		responses, propErr := session.propfind(ctx, resource, "0")
-		if propErr != nil {
-			return svn.InvalidRevnum, nil, propErr
-		}
-		if len(responses) != 1 {
-			return svn.InvalidRevnum, nil, malformed("file PROPFIND returned %d responses", len(responses))
-		}
-		props, err = versionedProps(successfulProperties(responses[0]))
+		props, err = session.fileProperties(ctx, resource)
 		if err != nil {
 			return svn.InvalidRevnum, nil, err
 		}
@@ -49,14 +43,27 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 	if _, err := io.Copy(io.MultiWriter(output, digest), response.Body); err != nil {
 		return svn.InvalidRevnum, nil, err
 	}
-	if expected := response.Header.Get("Content-MD5"); expected != "" {
-		decoded, decodeErr := base64.StdEncoding.DecodeString(expected)
-		if decodeErr != nil {
-			decoded, decodeErr = hex.DecodeString(expected)
-		}
-		if decodeErr != nil || !strings.EqualFold(hex.EncodeToString(decoded), hex.EncodeToString(digest.Sum(nil))) {
-			return svn.InvalidRevnum, nil, fmt.Errorf("%w: GET %s", svn.ErrChecksumMismatch, name)
-		}
+	if expected := response.Header.Get("Content-MD5"); expected != "" && !matchesContentMD5(expected, digest.Sum(nil)) {
+		return svn.InvalidRevnum, nil, fmt.Errorf("%w: GET %s", svn.ErrChecksumMismatch, name)
 	}
 	return resolved, props, nil
+}
+
+func (session *Session) fileProperties(ctx context.Context, resource string) (svn.Props, error) {
+	responses, err := session.propfind(ctx, resource, "0")
+	if err != nil {
+		return nil, err
+	}
+	if len(responses) != 1 {
+		return nil, malformed("file PROPFIND returned %d responses", len(responses))
+	}
+	return versionedProps(successfulProperties(responses[0]))
+}
+
+func matchesContentMD5(expected string, digest []byte) bool {
+	decoded, err := base64.StdEncoding.DecodeString(expected)
+	if err != nil {
+		decoded, err = hex.DecodeString(expected)
+	}
+	return err == nil && bytes.Equal(decoded, digest)
 }
