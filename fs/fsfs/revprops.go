@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -26,51 +27,54 @@ const maxPackedRevpropBytes = 64 << 20
 //nolint:gochecknoglobals // process-wide sync.Pool reusing zlib readers for packed revprops
 var revpropZlibReaderPool = sync.Pool{}
 
+// ChangeRevisionProp sets or deletes a revision property under the write lock.
+// Unless dontCare is set, oldValue must match; nil means the property must be absent.
 func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	if name == "" {
-		return fmt.Errorf("%w: empty revision property name", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, svn.ErrIncorrectParams.Error()+": empty revision property name")
 	}
 	return filesystem.withDBLock(ctx, "write-lock", func() error {
-		youngest, err := filesystem.YoungestRevision(ctx)
-		if err != nil {
-			return err
-		}
-		if revision < 0 || revision > youngest {
-			return fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
-		}
 		properties, err := filesystem.RevisionProps(ctx, revision)
 		if err != nil {
 			return err
 		}
 		actual, found := properties[name]
 		if !dontCare && (oldValue == nil && found || oldValue != nil && (!found || !bytes.Equal(actual, oldValue))) {
-			return fmt.Errorf("%w: %s", svn.ErrFSPropBasevalueMismatch, name)
+			return svn.NewError(svn.ErrFSPropBasevalueMismatch, svn.ErrFSPropBasevalueMismatch.Error()+": "+name)
 		}
 		if value == nil {
 			delete(properties, name)
 		} else {
 			properties[name] = append([]byte(nil), value...)
 		}
-		var encoded bytes.Buffer
-		if err := hashfile.Write(&encoded, properties); err != nil {
-			return err
-		}
-		filename, manifest, err := filesystem.revpropPath(revision)
-		if err != nil {
-			return err
-		}
-		if manifest == nil {
-			return writeFileAtomic(filename, encoded.Bytes(), 0o444)
-		}
-		start, values, err := filesystem.readRevpropPack(filename, revision)
-		if err != nil {
-			return err
-		}
-		index := int(int64(revision) - start)
-		values = slices.Clone(values)
-		values[index] = encoded.Bytes()
-		return filesystem.writeRevpropPack(filename, manifest, start, values, index)
+		return filesystem.writeRevisionProps(revision, properties)
 	})
+}
+
+func (filesystem *FS) writeRevisionProps(revision svn.Revnum, properties svn.Props) error {
+	var encoded bytes.Buffer
+	if err := hashfile.Write(&encoded, properties); err != nil {
+		return err
+	}
+	filename, manifest, err := filesystem.revpropPath(revision)
+	if err != nil {
+		return err
+	}
+	if manifest == nil {
+		return writeFileAtomic(filename, encoded.Bytes(), 0o444)
+	}
+	packed, err := svnio.ReadFile(filename)
+	if err != nil {
+		return err
+	}
+	start, values, err := filesystem.decodeRevpropPack(packed, revision)
+	if err != nil {
+		return err
+	}
+	index := int(int64(revision) - start)
+	values = slices.Clone(values)
+	values[index] = encoded.Bytes()
+	return filesystem.writeRevpropPack(filename, manifest, start, values, index)
 }
 
 func (filesystem *FS) revpropPath(revision svn.Revnum) (string, []string, error) {
@@ -91,9 +95,9 @@ func (filesystem *FS) revpropPath(revision svn.Revnum) (string, []string, error)
 		return filepath.Join(base, strconv.FormatInt(shard, 10), strconv.FormatInt(int64(revision), 10)), nil, nil
 	}
 	packDirectory := filepath.Join(base, strconv.FormatInt(shard, 10)+".pack")
-	manifest, err := os.ReadFile(filepath.Join(packDirectory, "manifest"))
+	manifest, err := svnio.ReadFile(filepath.Join(packDirectory, "manifest"))
 	if err != nil {
-		return "", nil, fmt.Errorf("%w: %w", svn.ErrFSCorruptRevpropManifest, err)
+		return "", nil, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, err), err)
 	}
 	files := strings.Fields(string(manifest))
 	firstPacked := shard * filesystem.format.ShardSize
@@ -102,7 +106,7 @@ func (filesystem *FS) revpropPath(revision svn.Revnum) (string, []string, error)
 	}
 	index := int64(revision) - firstPacked
 	if index < 0 || index >= int64(len(files)) {
-		return "", nil, fmt.Errorf("%w: revision %d is missing", svn.ErrFSCorruptRevpropManifest, revision)
+		return "", nil, svn.NewError(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: revision %d is missing", svn.ErrFSCorruptRevpropManifest, revision))
 	}
 	for _, file := range files {
 		first, tag, _ := strings.Cut(file, ".")
@@ -121,11 +125,7 @@ type propPack struct {
 	values [][]byte
 }
 
-func (filesystem *FS) readRevpropPack(name string, revision svn.Revnum) (int64, [][]byte, error) {
-	packed, err := os.ReadFile(name)
-	if err != nil {
-		return 0, nil, err
-	}
+func (filesystem *FS) decodeRevpropPack(packed []byte, revision svn.Revnum) (int64, [][]byte, error) {
 	// Unlike immutable revisions these may change externally. Key by the
 	// exact on-disk content digest, not just a revision or manifest filename.
 	cache := &filesystem.revprops
@@ -185,15 +185,9 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 	if err != nil || tag == 1<<63-1 {
 		return svn.ErrFSCorruptRevpropManifest
 	}
-	shard := filesystem.format.ShardSize
-	offset := int(start - max(1, start/shard*shard))
-	if offset < 0 || offset+len(values) > len(manifest) {
-		return svn.ErrFSCorruptRevpropManifest
-	}
-	for i, file := range manifest {
-		if (file == old) != (i >= offset && i < offset+len(values)) {
-			return svn.ErrFSCorruptRevpropManifest
-		}
+	offset, err := filesystem.revpropManifestOffset(manifest, old, start, len(values))
+	if err != nil {
+		return err
 	}
 	from := 0
 	for _, end := range ends {
@@ -202,10 +196,8 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 		}
 		first := start + int64(from)
 		file := fmt.Sprintf("%d.%d", first, tag+1)
-		for _, current := range manifest {
-			if current == file {
-				return svn.ErrFSCorruptRevpropManifest
-			}
+		if slices.Contains(manifest, file) {
+			return svn.ErrFSCorruptRevpropManifest
 		}
 		if err := writeFileAtomic(filepath.Join(dir, file), encodeRevpropPack(first, values[from:end]), 0o444); err != nil {
 			return err
@@ -221,6 +213,21 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 	return removeIfExists(name)
 }
 
+// A split may replace only the contiguous run of manifest entries for the old pack.
+func (filesystem *FS) revpropManifestOffset(manifest []string, old string, start int64, count int) (int, error) {
+	shard := filesystem.format.ShardSize
+	offset := int(start - max(1, start/shard*shard))
+	if offset < 0 || offset+count > len(manifest) {
+		return 0, svn.ErrFSCorruptRevpropManifest
+	}
+	for i, file := range manifest {
+		if (file == old) != (i >= offset && i < offset+count) {
+			return 0, svn.ErrFSCorruptRevpropManifest
+		}
+	}
+	return offset, nil
+}
+
 func encodeRevpropPack(start int64, values [][]byte) []byte {
 	var result bytes.Buffer
 	fmt.Fprintf(&result, "%d\n%d\n", start, len(values))
@@ -231,7 +238,8 @@ func encodeRevpropPack(start int64, values [][]byte) []byte {
 	for _, v := range values {
 		result.Write(v)
 	}
-	return append(encodePackedUint(uint64(result.Len())), result.Bytes()...)
+	data := result.Bytes()
+	return append(encodePackedUint(uint64(len(data))), data...)
 }
 
 func encodePackedUint(value uint64) []byte {
@@ -246,6 +254,7 @@ func encodePackedUint(value uint64) []byte {
 	return encoded[index:]
 }
 
+// RevisionProps reads a revision's properties from its loose file or current pack.
 func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -255,7 +264,7 @@ func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (s
 		return nil, err
 	}
 	if revision < 0 || revision > youngest {
-		return nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
+		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("%s: revision %d", svn.ErrFSNoSuchRevision, revision))
 	}
 	data, err := filesystem.revisionPropData(revision)
 	if err != nil {
@@ -275,32 +284,37 @@ func (filesystem *FS) revisionPropData(revision svn.Revnum) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if manifest == nil {
-			data, err := os.ReadFile(name)
-			if errors.Is(err, os.ErrNotExist) && attempt == 0 {
-				continue
-			}
-			if err != nil {
-				return nil, fmt.Errorf("%w: %w", svn.ErrFSNoSuchRevision, err)
-			}
-			return data, nil
+		code, retries := svn.ErrFSNoSuchRevision, 1
+		if manifest != nil {
+			code, retries = svn.ErrFSPackedRevpropReadFailure, 9
 		}
-		start, values, err := filesystem.readRevpropPack(name, revision)
-		if errors.Is(err, os.ErrNotExist) && attempt < 9 {
+		data, err := svnio.ReadFile(name)
+		if errors.Is(err, os.ErrNotExist) && attempt < retries {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", svn.ErrFSPackedRevpropReadFailure, err)
+			return nil, svn.Wrap(code, fmt.Sprintf("%s: %s", code, err), err)
+		}
+		if manifest == nil {
+			return data, nil
+		}
+		start, values, err := filesystem.decodeRevpropPack(data, revision)
+		if err != nil {
+			return nil, err
 		}
 		return values[int64(revision)-start], nil
 	}
+}
+
+func packedRevpropError(detail string) error {
+	return svn.NewError(svn.ErrFSPackedRevpropReadFailure, svn.ErrFSPackedRevpropReadFailure.Error()+": "+detail)
 }
 
 func decodePackedString(data []byte) ([]byte, error) {
 	reader := bytes.NewReader(data)
 	length, err := readPackedUint(reader)
 	if err != nil || length > maxPackedRevpropBytes || length > uint64(len(data))*1024 {
-		return nil, fmt.Errorf("%w: invalid packed revprop length", svn.ErrFSPackedRevpropReadFailure)
+		return nil, packedRevpropError("invalid packed revprop length")
 	}
 	origLen := int(length)
 	payload := data[len(data)-reader.Len():]
@@ -325,7 +339,7 @@ func inflatePackedRevprops(payload []byte, origLen int) ([]byte, error) {
 		var err error
 		compressed, err = zlib.NewReader(payloadReader)
 		if err != nil {
-			return nil, fmt.Errorf("%w: invalid compressed packed revprops: %w", svn.ErrFSPackedRevpropReadFailure, err)
+			return nil, svn.Wrap(svn.ErrFSPackedRevpropReadFailure, fmt.Sprintf("%s: invalid compressed packed revprops: %s", svn.ErrFSPackedRevpropReadFailure, err), err)
 		}
 	}
 	result := make([]byte, origLen)
@@ -335,24 +349,29 @@ func inflatePackedRevprops(payload []byte, origLen int) ([]byte, error) {
 	closeErr := compressed.Close()
 	revpropZlibReaderPool.Put(compressed)
 	if readErr != nil || closeErr != nil || extraN > 0 || (extraErr != nil && !errors.Is(extraErr, io.EOF)) {
-		return nil, fmt.Errorf("%w: packed revprop size mismatch", svn.ErrFSPackedRevpropReadFailure)
+		return nil, packedRevpropError("packed revprop size mismatch")
 	}
 	return result, nil
 }
+
+var (
+	errInvalidPackedInteger  = errors.New("invalid packed integer")
+	errPackedIntegerOverflow = errors.New("packed integer overflow")
+)
 
 func readPackedUint(reader *bytes.Reader) (uint64, error) {
 	var value uint64
 	for count := 0; count < 10; count++ {
 		current, err := reader.ReadByte()
 		if err != nil || value > ^uint64(0)>>7 {
-			return 0, fmt.Errorf("invalid packed integer")
+			return 0, errInvalidPackedInteger
 		}
 		value = value<<7 | uint64(current&0x7f)
 		if current&0x80 == 0 {
 			return value, nil
 		}
 	}
-	return 0, fmt.Errorf("packed integer overflow")
+	return 0, errPackedIntegerOverflow
 }
 
 func parseRevpropPack(data []byte, revision svn.Revnum) (int64, [][]byte, error) {
@@ -364,28 +383,28 @@ func parseRevpropPack(data []byte, revision svn.Revnum) (int64, [][]byte, error)
 	}
 	count, err := readContainerNumber(reader)
 	if err != nil || start < 1 || count <= 0 || revision < svn.Revnum(start) || revision >= svn.Revnum(start+count) {
-		return 0, nil, fmt.Errorf("%w: invalid packed revprop revision range", svn.ErrFSPackedRevpropReadFailure)
+		return 0, nil, packedRevpropError("invalid packed revprop revision range")
 	}
 	if count > int64(len(data)) {
-		return 0, nil, fmt.Errorf("%w: invalid packed revprop count", svn.ErrFSPackedRevpropReadFailure)
+		return 0, nil, packedRevpropError("invalid packed revprop count")
 	}
 	sizes := make([]int, count)
 	var total int
 	for index := range sizes {
 		rawSize, readErr := readContainerNumber(reader)
 		if readErr != nil || rawSize < 0 || rawSize > math.MaxInt32 {
-			return 0, nil, fmt.Errorf("%w: invalid packed revprop size", svn.ErrFSPackedRevpropReadFailure)
+			return 0, nil, packedRevpropError("invalid packed revprop size")
 		}
 		n := int(rawSize)
 		if n > len(data)-total {
-			return 0, nil, fmt.Errorf("%w: invalid packed revprop size", svn.ErrFSPackedRevpropReadFailure)
+			return 0, nil, packedRevpropError("invalid packed revprop size")
 		}
 		sizes[index] = n
 		total += n
 	}
 	separator, err := reader.ReadByte()
 	if err != nil || separator != '\n' {
-		return 0, nil, fmt.Errorf("%w: missing packed revprop header separator", svn.ErrFSPackedRevpropReadFailure)
+		return 0, nil, packedRevpropError("missing packed revprop header separator")
 	}
 	offset := len(data) - raw.Len() - reader.Buffered()
 	if len(data)-offset != total {
@@ -402,11 +421,11 @@ func parseRevpropPack(data []byte, revision svn.Revnum) (int64, [][]byte, error)
 func readContainerNumber(reader *bufio.Reader) (int64, error) {
 	line, err := reader.ReadString('\n')
 	if err != nil {
-		return 0, fmt.Errorf("%w: truncated packed revprop header", svn.ErrFSPackedRevpropReadFailure)
+		return 0, packedRevpropError("truncated packed revprop header")
 	}
 	value, err := strconv.ParseInt(strings.TrimSuffix(line, "\n"), 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("%w: invalid packed revprop number", svn.ErrFSPackedRevpropReadFailure)
+		return 0, packedRevpropError("invalid packed revprop number")
 	}
 	return value, nil
 }

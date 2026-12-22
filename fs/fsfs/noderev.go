@@ -12,6 +12,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Representation describes the location, sizes and checksums of stored node data.
 type Representation struct {
 	Revision     svn.Revnum
 	Item         int64
@@ -22,6 +23,7 @@ type Representation struct {
 	Uniquifier   string
 }
 
+// NodeRevision records a file or directory version and its ancestry in FSFS.
 type NodeRevision struct {
 	ID                ID
 	Kind              svn.NodeKind
@@ -39,6 +41,10 @@ type NodeRevision struct {
 	HasMergeinfoCount bool
 }
 
+func invalidField(code svn.Code, field, value string) error {
+	return svn.NewError(code, fmt.Sprintf("%s: invalid %s %q", code, field, value))
+}
+
 func parseNodeRevision(data []byte) (NodeRevision, error) {
 	return readNodeRevision(data, "")
 }
@@ -54,43 +60,16 @@ func readNodeRevision(data []byte, txn string) (NodeRevision, error) {
 		}
 		name, value, ok := strings.Cut(line, ": ")
 		if !ok || fields[name] != "" {
-			return NodeRevision{}, fmt.Errorf("%w: invalid node-revision field %q", svn.ErrFSCorrupt, line)
+			return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "node-revision field", line)
 		}
 		fields[name] = value
 	}
 	if err := scanner.Err(); err != nil {
 		return NodeRevision{}, err
 	}
-	id, err := parseNodeID(fields["id"], txn)
+	node, err := parseNodeHeader(fields, txn)
 	if err != nil {
 		return NodeRevision{}, err
-	}
-	// Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): svn_fs_fs__read_noderev.
-	node := NodeRevision{ID: id, CreatedPath: fields["cpath"], CopyFromRev: svn.InvalidRevnum}
-	node.CopyRootRev, node.CopyRootPath = id.Revision, node.CreatedPath
-	if node.CreatedPath == "" || !canonicalAbsolutePath(node.CreatedPath) {
-		return NodeRevision{}, fmt.Errorf("%w: invalid created path %q", svn.ErrFSCorrupt, node.CreatedPath)
-	}
-	switch fields["type"] {
-	case "file":
-		node.Kind = svn.NodeFile
-	case "dir":
-		node.Kind = svn.NodeDir
-	default:
-		return NodeRevision{}, fmt.Errorf("%w: invalid node kind %q", svn.ErrFSCorrupt, fields["type"])
-	}
-	if value := fields["pred"]; value != "" {
-		predecessor, parseErr := ParseID(value)
-		if parseErr != nil {
-			return NodeRevision{}, parseErr
-		}
-		node.Predecessor = &predecessor
-	}
-	if value := fields["count"]; value != "" {
-		node.Count, err = strconv.ParseInt(value, 10, 64)
-		if err != nil || node.Count < 0 {
-			return NodeRevision{}, fmt.Errorf("%w: invalid predecessor count %q", svn.ErrFSCorrupt, value)
-		}
 	}
 	if value := fields["text"]; value != "" {
 		node.Text, err = readRepresentationField(value, txn != "")
@@ -104,27 +83,70 @@ func readNodeRevision(data []byte, txn string) (NodeRevision, error) {
 			return NodeRevision{}, err
 		}
 	}
+	if err = node.readCopyAndMergeinfo(fields, txn != ""); err != nil {
+		return NodeRevision{}, err
+	}
+	return node, nil
+}
+
+func parseNodeHeader(fields map[string]string, txn string) (NodeRevision, error) {
+	id, err := parseNodeID(fields["id"], txn)
+	if err != nil {
+		return NodeRevision{}, err
+	}
+	// Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): svn_fs_fs__read_noderev.
+	node := NodeRevision{ID: id, CreatedPath: fields["cpath"], CopyFromRev: svn.InvalidRevnum}
+	node.CopyRootRev, node.CopyRootPath = id.Revision, node.CreatedPath
+	if node.CreatedPath == "" || !canonicalAbsolutePath(node.CreatedPath) {
+		return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "created path", node.CreatedPath)
+	}
+	switch fields["type"] {
+	case "file":
+		node.Kind = svn.NodeFile
+	case "dir":
+		node.Kind = svn.NodeDir
+	default:
+		return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "node kind", fields["type"])
+	}
+	if value := fields["pred"]; value != "" {
+		predecessor, parseErr := ParseID(value)
+		if parseErr != nil {
+			return NodeRevision{}, parseErr
+		}
+		node.Predecessor = &predecessor
+	}
+	if value := fields["count"]; value != "" {
+		node.Count, err = strconv.ParseInt(value, 10, 64)
+		if err != nil || node.Count < 0 {
+			return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "predecessor count", value)
+		}
+	}
+	return node, nil
+}
+
+func (node *NodeRevision) readCopyAndMergeinfo(fields map[string]string, mutable bool) error {
+	var err error
 	if value := fields["copyroot"]; value != "" {
-		node.CopyRootRev, node.CopyRootPath, err = readRevisionPath(value, txn != "")
+		node.CopyRootRev, node.CopyRootPath, err = readRevisionPath(value, mutable)
 		if err != nil {
-			return NodeRevision{}, err
+			return err
 		}
 	}
 	if value := fields["copyfrom"]; value != "" {
 		node.CopyFromRev, node.CopyFromPath, err = parseRevisionPath(value)
 		if err != nil {
-			return NodeRevision{}, err
+			return err
 		}
 	}
 	if value := fields["minfo-cnt"]; value != "" {
 		node.HasMergeinfoCount = true
 		node.MergeinfoCount, err = strconv.ParseInt(value, 10, 64)
 		if err != nil || node.MergeinfoCount < 0 {
-			return NodeRevision{}, fmt.Errorf("%w: invalid mergeinfo count %q", svn.ErrFSCorrupt, value)
+			return invalidField(svn.ErrFSCorrupt, "mergeinfo count", value)
 		}
 	}
 	_, node.MergeinfoHere = fields["minfo-here"]
-	return node, nil
+	return nil
 }
 
 func parseRepresentation(value string) (*Representation, error) {
@@ -137,30 +159,35 @@ func readRepresentationField(value string, mutable bool) (*Representation, error
 	}
 	fields := strings.Fields(value)
 	if len(fields) < 5 || len(fields) > 7 {
-		return nil, fmt.Errorf("%w: invalid representation %q", svn.ErrFSCorrupt, value)
+		return nil, invalidField(svn.ErrFSCorrupt, "representation", value)
 	}
-	numbers := make([]int64, 4)
+	var numbers [4]int64
 	for index := range numbers {
 		parsed, err := strconv.ParseInt(fields[index], 10, 64)
-		if err != nil || parsed < 0 && (!mutable || index != 0 || parsed != -1) {
-			return nil, fmt.Errorf("%w: invalid representation %q", svn.ErrFSCorrupt, value)
+		if err != nil || !validRepNumber(parsed, index, mutable) {
+			return nil, invalidField(svn.ErrFSCorrupt, "representation", value)
 		}
 		numbers[index] = parsed
 	}
 	representation := &Representation{Revision: svn.Revnum(numbers[0]), Item: numbers[1], Length: numbers[2], ExpandedSize: numbers[3], MD5: fields[4]}
 	if !validHexDigest(representation.MD5, 16) {
-		return nil, fmt.Errorf("%w: invalid representation MD5 %q", svn.ErrFSCorrupt, representation.MD5)
+		return nil, invalidField(svn.ErrFSCorrupt, "representation MD5", representation.MD5)
 	}
 	if len(fields) > 5 && fields[5] != "-" {
 		representation.SHA1 = fields[5]
 		if !validHexDigest(representation.SHA1, 20) {
-			return nil, fmt.Errorf("%w: invalid representation SHA1 %q", svn.ErrFSCorrupt, representation.SHA1)
+			return nil, invalidField(svn.ErrFSCorrupt, "representation SHA1", representation.SHA1)
 		}
 	}
 	if len(fields) > 6 && fields[6] != "-" {
 		representation.Uniquifier = fields[6]
 	}
 	return representation, nil
+}
+
+// Only a transaction representation may use -1 in the revision slot.
+func validRepNumber(value int64, index int, mutable bool) bool {
+	return value >= 0 || (mutable && index == 0 && value == -1)
 }
 
 func parseRevisionPath(value string) (svn.Revnum, string, error) {
@@ -170,11 +197,11 @@ func parseRevisionPath(value string) (svn.Revnum, string, error) {
 func readRevisionPath(value string, mutable bool) (svn.Revnum, string, error) {
 	revisionText, path, ok := strings.Cut(value, " ")
 	if !ok {
-		return svn.InvalidRevnum, "", fmt.Errorf("%w: invalid revision path %q", svn.ErrFSCorrupt, value)
+		return svn.InvalidRevnum, "", invalidField(svn.ErrFSCorrupt, "revision path", value)
 	}
 	revision, err := strconv.ParseInt(revisionText, 10, 64)
 	if err != nil || revision < 0 && (!mutable || revision != -1) || !canonicalAbsolutePath(path) {
-		return svn.InvalidRevnum, "", fmt.Errorf("%w: invalid revision path %q", svn.ErrFSCorrupt, value)
+		return svn.InvalidRevnum, "", invalidField(svn.ErrFSCorrupt, "revision path", value)
 	}
 	return svn.Revnum(revision), path, nil
 }

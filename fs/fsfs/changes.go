@@ -61,62 +61,82 @@ func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, err
 		if line == "" {
 			continue
 		}
-		fields := strings.SplitN(line, " ", 5)
-		if len(fields) < 5 {
-			return nil, fmt.Errorf("%w: invalid changed path %q", svn.ErrFSCorrupt, line)
+		id, change, err := readChange(scanner, line)
+		if err != nil {
+			return nil, err
 		}
-		action := fields[1]
-		kind := svn.NodeUnknown
-		if base, suffix, found := strings.Cut(action, "-"); found {
-			action = base
-			switch suffix {
-			case "file":
-				kind = svn.NodeFile
-			case "dir":
-				kind = svn.NodeDir
-			default:
-				return nil, fmt.Errorf("%w: invalid changed path kind %q", svn.ErrFSCorrupt, suffix)
-			}
-		}
-		changeKind := fs.ChangeKind(action)
-		if changeKind != fs.ChangeAdd && changeKind != fs.ChangeDelete && changeKind != fs.ChangeModify && changeKind != fs.ChangeReplace && changeKind != fs.ChangeReset {
-			return nil, fmt.Errorf("%w: invalid change action %q", svn.ErrFSCorrupt, action)
-		}
-		name := fields[4]
-		if !strings.HasPrefix(name, "/") {
-			flag, rest, ok := strings.Cut(name, " ")
-			if !ok || (flag != "true" && flag != "false") {
-				return nil, fmt.Errorf("%w: invalid mergeinfo flag %q", svn.ErrFSCorrupt, line)
-			}
-			name = rest
-		}
-		if !canonicalAbsolutePath(name) || (fields[2] != "true" && fields[2] != "false") || (fields[3] != "true" && fields[3] != "false") {
-			return nil, fmt.Errorf("%w: invalid changed path flags %q", svn.ErrFSCorrupt, line)
-		}
-		change := fs.PathChange{Path: name, Kind: changeKind, NodeKind: kind, TextModified: fields[2] == "true", PropsModified: fields[3] == "true", CopyFromRev: svn.InvalidRevnum}
-		if !scanner.Scan() {
-			return nil, fmt.Errorf("%w: changed path copyfrom line is missing", svn.ErrFSCorrupt)
-		}
-		copyfrom := scanner.Text()
-		if copyfrom != "" {
-			revision, path, err := parseRevisionPath(copyfrom)
-			if err != nil {
-				return nil, err
-			}
-			change.CopyFromRev, change.CopyFromPath = revision, path
-		}
-		if root == nil {
+		switch {
+		case root == nil:
 			result[change.Path] = change
-		} else if change.Kind == fs.ChangeReset {
-			delete(root.transaction.changes, name)
-			delete(root.deletions, name)
-		} else {
-			root.transaction.rememberLegacyID(name, fields[0])
-			root.recordChange(name, change.Kind, kind, change.TextModified, change.PropsModified, change.CopyFromPath, change.CopyFromRev)
+		case change.Kind == fs.ChangeReset:
+			delete(root.transaction.changes, change.Path)
+			delete(root.deletions, change.Path)
+		default:
+			root.transaction.rememberLegacyID(change.Path, id)
+			root.recordChange(change.Path, change.Kind, change.NodeKind, change.TextModified, change.PropsModified, change.CopyFromPath, change.CopyFromRev)
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
 	return result, nil
+}
+
+// A change occupies two lines, even when the copy source is empty.
+func readChange(scanner *bufio.Scanner, line string) (string, fs.PathChange, error) {
+	fields := strings.SplitN(line, " ", 5)
+	if len(fields) < 5 {
+		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path", line)
+	}
+	action, kind, err := parseChangeAction(fields[1])
+	if err != nil {
+		return "", fs.PathChange{}, err
+	}
+	name := fields[4]
+	if !strings.HasPrefix(name, "/") {
+		flag, rest, ok := strings.Cut(name, " ")
+		if !ok || !validChangeFlag(flag) {
+			return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "mergeinfo flag", line)
+		}
+		name = rest
+	}
+	if !canonicalAbsolutePath(name) || !validChangeFlag(fields[2]) || !validChangeFlag(fields[3]) {
+		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path flags", line)
+	}
+	change := fs.PathChange{Path: name, Kind: action, NodeKind: kind, TextModified: fields[2] == "true", PropsModified: fields[3] == "true", CopyFromRev: svn.InvalidRevnum}
+	if !scanner.Scan() {
+		return "", fs.PathChange{}, svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.Error()+": changed path copyfrom line is missing")
+	}
+	if copyfrom := scanner.Text(); copyfrom != "" {
+		change.CopyFromRev, change.CopyFromPath, err = parseRevisionPath(copyfrom)
+		if err != nil {
+			return "", fs.PathChange{}, err
+		}
+	}
+	return fields[0], change, nil
+}
+
+func validChangeFlag(value string) bool {
+	return value == "true" || value == "false"
+}
+
+func parseChangeAction(value string) (fs.ChangeKind, svn.NodeKind, error) {
+	action, suffix, found := strings.Cut(value, "-")
+	kind := svn.NodeUnknown
+	if found {
+		switch suffix {
+		case "file":
+			kind = svn.NodeFile
+		case "dir":
+			kind = svn.NodeDir
+		default:
+			return "", svn.NodeUnknown, invalidField(svn.ErrFSCorrupt, "changed path kind", suffix)
+		}
+	}
+	switch change := fs.ChangeKind(action); change {
+	case fs.ChangeAdd, fs.ChangeDelete, fs.ChangeModify, fs.ChangeReplace, fs.ChangeReset:
+		return change, kind, nil
+	default:
+		return "", svn.NodeUnknown, invalidField(svn.ErrFSCorrupt, "change action", action)
+	}
 }
