@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -47,17 +48,10 @@ func Run(t *testing.T, fixture Fixture) {
 	fixture.runEditorTests(t)
 }
 
-func closeSession(t *testing.T, session ra.Session) {
-	t.Helper()
-	if err := session.Close(); err != nil {
-		t.Errorf("close session: %v", err)
-	}
-}
-
 func (fixture Fixture) runMetadataTests(t *testing.T) {
 	t.Run("Identity", func(t *testing.T) {
 		session := open(t, fixture)
-		defer closeSession(t, session)
+		defer testutil.Close(t, session)
 		ctx := t.Context()
 		if root, err := session.RepositoryRoot(ctx); err != nil || root != fixture.RootURL {
 			t.Fatalf("root=%q error=%v", root, err)
@@ -73,7 +67,7 @@ func (fixture Fixture) runMetadataTests(t *testing.T) {
 
 	t.Run("RevisionMetadata", func(t *testing.T) {
 		session := open(t, fixture)
-		defer closeSession(t, session)
+		defer testutil.Close(t, session)
 		fixture.checkRevProps(t, session)
 		if !fixture.LatestTime.IsZero() {
 			if revision, err := session.DatedRevision(t.Context(), fixture.LatestTime); err != nil || revision != fixture.Latest {
@@ -118,7 +112,7 @@ func (fixture Fixture) checkRevProps(t *testing.T, session ra.Session) {
 func (fixture Fixture) runTreeTests(t *testing.T) {
 	t.Run("HistoricalReads", func(t *testing.T) {
 		session := open(t, fixture)
-		defer closeSession(t, session)
+		defer testutil.Close(t, session)
 		ctx := t.Context()
 		var current bytes.Buffer
 		revision, props, err := session.GetFile(ctx, fixture.FilePath, fixture.Latest, &current, true)
@@ -134,7 +128,7 @@ func (fixture Fixture) runTreeTests(t *testing.T) {
 
 	t.Run("DirectoryListAndLog", func(t *testing.T) {
 		session := open(t, fixture)
-		defer closeSession(t, session)
+		defer testutil.Close(t, session)
 		fixture.checkDirectory(t, session)
 		fixture.checkList(t, session)
 		fixture.checkListDepths(t, session)
@@ -146,7 +140,7 @@ func (fixture Fixture) runTreeTests(t *testing.T) {
 			t.Skip("fixture has no mergeinfo or inherited properties")
 		}
 		session := open(t, fixture)
-		defer closeSession(t, session)
+		defer testutil.Close(t, session)
 		if fixture.MergePath != "" {
 			info, err := session.GetMergeinfo(t.Context(), []string{fixture.MergePath}, fixture.Latest, mergeinfo.InheritanceExplicit, true)
 			if err != nil || len(info) == 0 {
@@ -309,7 +303,7 @@ func (fixture Fixture) checkInheritedProps(t *testing.T, session ra.Session) {
 func (fixture Fixture) runHistoryTests(t *testing.T) {
 	t.Run("FileRevisions", func(t *testing.T) {
 		session := open(t, fixture)
-		defer closeSession(t, session)
+		defer testutil.Close(t, session)
 		var revisions []svn.Revnum
 		err := session.GetFileRevs(t.Context(), fixture.FilePath, 0, fixture.Latest, false, func(_ context.Context, revision ra.FileRevision) error {
 			revisions = append(revisions, revision.Revision)
@@ -330,7 +324,7 @@ func (fixture Fixture) runHistoryTests(t *testing.T) {
 
 	t.Run("Locations", func(t *testing.T) {
 		session := open(t, fixture)
-		defer closeSession(t, session)
+		defer testutil.Close(t, session)
 		ctx := t.Context()
 		locations, err := session.GetLocations(ctx, fixture.FilePath, fixture.Latest, []svn.Revnum{fixture.Latest - 1, fixture.Latest})
 		if err != nil || len(locations) != 2 {
@@ -349,7 +343,7 @@ func (fixture Fixture) runHistoryTests(t *testing.T) {
 func (fixture Fixture) runEditorTests(t *testing.T) {
 	t.Run("UpdateAndReplay", func(t *testing.T) {
 		session := open(t, fixture)
-		defer closeSession(t, session)
+		defer testutil.Close(t, session)
 		ctx := t.Context()
 		fixture.checkUpdateAndReplay(t, session)
 
