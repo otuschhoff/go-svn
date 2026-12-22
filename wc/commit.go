@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
+// CommitOptions controls target selection, revision properties and post-commit cleanup.
 type CommitOptions struct {
 	RevisionProperties svn.Props
 	LogMessage         func() (string, error) // Called after harvesting, only for non-empty commits.
@@ -57,13 +59,28 @@ func (node *commitNode) notify(fn notify.Func, action notify.Action) {
 
 var errCommitMissingRevInfo = errors.New("commit completed without revision information")
 
+// Commit commits changes under targetPath. The caller owns the working copy lock.
 func (database *Database) Commit(ctx context.Context, session ra.Session, targetPath string, options CommitOptions) (*ra.CommitInfo, error) {
 	return database.CommitTargets(ctx, session, []string{targetPath}, options)
 }
 
+type commitGroup struct {
+	db    *Database
+	paths []string
+	nodes map[string]*commitNode
+	locks map[string]string
+}
+
+type commitPlan struct {
+	base               *Info
+	edits              map[string]*commitNode
+	directoryRevisions map[string]svn.Revnum
+	lockTokens         map[string]string
+}
+
 // CommitTargets harvests all targets sharing a checkout URL into a single
 // editor. As with Commit, the caller owns the primary working copy lock.
-func (database *Database) CommitTargets(ctx context.Context, session ra.Session, targets []string, options CommitOptions) (_ *ra.CommitInfo, resultErr error) {
+func (database *Database) CommitTargets(ctx context.Context, session ra.Session, targets []string, options CommitOptions) (*ra.CommitInfo, error) {
 	if !database.writable {
 		return nil, svn.ErrWCNotLocked
 	}
@@ -80,161 +97,88 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 	if err != nil {
 		return nil, err
 	}
-	type selection struct {
-		db    *Database
-		paths []string
-		nodes map[string]*commitNode
-		locks map[string]string
+	if len(targets) == 1 {
+		group := &commitGroup{db: database, paths: targets}
+		return database.commitGroups(ctx, session, baseInfo, targets[0], []*commitGroup{group}, options)
 	}
-	primary := &selection{db: database}
-	groups := []*selection{primary}
-	byRoot := map[string]*selection{database.wcRoot: primary}
+	return database.commitMultiple(ctx, session, baseInfo, targets, options)
+}
+
+func (database *Database) commitMultiple(ctx context.Context, session ra.Session, base *Info, targets []string, options CommitOptions) (_ *ra.CommitInfo, resultErr error) {
+	primary := &commitGroup{db: database}
+	groups := []*commitGroup{primary}
+	byRoot := map[string]*commitGroup{database.wcRoot: primary}
 	for _, target := range targets {
-		group := primary
-		if len(targets) > 1 {
-			root, err := FindRoot(ctx, target)
-			if err != nil {
-				return nil, err
-			}
-			group = byRoot[root]
-			if group == nil {
-				db, err := Open(ctx, root, Options{Writable: true, Callbacks: database.callbacks})
-				if err != nil {
-					return nil, err
-				}
-				defer db.Close()
-				info, err := db.Info(ctx, root)
-				if err != nil {
-					return nil, err
-				}
-				if !svnpath.URIIsAncestor(baseInfo.URL, info.URL) || db.RepositoryRoot() != database.RepositoryRoot() || db.RepositoryUUID() != database.RepositoryUUID() {
-					return nil, svn.NewError(svn.ErrWCNotWorkingCopy, "Are all targets part of the same working copy?")
-				}
-				lock, err := db.AcquireLock(ctx, root, -1)
-				if err != nil {
-					return nil, err
-				}
-				defer func() {
-					if err := lock.Release(context.WithoutCancel(ctx)); resultErr == nil {
-						resultErr = err
-					}
-				}()
-				group = &selection{db: db}
-				groups = append(groups, group)
-				byRoot[root] = group
-			}
+		root, err := FindRoot(ctx, target)
+		if err != nil {
+			return nil, err
 		}
-		group.paths = append(group.paths, target)
+		if group := byRoot[root]; group != nil {
+			group.paths = append(group.paths, target)
+			continue
+		}
+		db, err := Open(ctx, root, Options{Writable: true, Callbacks: database.callbacks})
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if closeErr := db.Close(); resultErr == nil {
+				resultErr = closeErr
+			}
+		}()
+		lock, err := database.lockCommitRoot(ctx, db, root, base.URL)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if releaseErr := lock.Release(context.WithoutCancel(ctx)); resultErr == nil {
+				resultErr = releaseErr
+			}
+		}()
+		group := &commitGroup{db: db, paths: []string{target}}
+		groups = append(groups, group)
+		byRoot[root] = group
 	}
-	targetPath := targets[0]
-	if len(targets) > 1 {
-		targetPath = database.wcRoot
+	return database.commitGroups(ctx, session, base, database.wcRoot, groups, options)
+}
+
+func (database *Database) lockCommitRoot(ctx context.Context, db *Database, root, baseURL string) (*WCLock, error) {
+	info, err := db.Info(ctx, root)
+	if err != nil {
+		return nil, err
 	}
-	selected := make(map[string]bool)
+	if !svnpath.URIIsAncestor(baseURL, info.URL) || db.RepositoryRoot() != database.RepositoryRoot() || db.RepositoryUUID() != database.RepositoryUUID() {
+		return nil, svn.NewError(svn.ErrWCNotWorkingCopy, "Are all targets part of the same working copy?")
+	}
+	return db.AcquireLock(ctx, root, -1)
+}
+
+func (database *Database) commitGroups(ctx context.Context, session ra.Session, baseInfo *Info, targetPath string, groups []*commitGroup, options CommitOptions) (*ra.CommitInfo, error) {
+	selected := make(map[string]bool, len(options.Changelists))
 	for _, cl := range options.Changelists {
 		selected[cl] = true
 	}
-	edits := make(map[string]*commitNode)
-	directoryRevisions := map[string]svn.Revnum{"": baseInfo.Revision}
-	lockTokens := make(map[string]string)
-	defer func() {
-		for _, g := range groups {
-			for _, node := range g.nodes {
-				if node.stagedPath != "" {
-					_ = os.Remove(node.stagedPath)
-				}
-			}
-		}
-	}()
-	for _, g := range groups {
-		g.nodes = make(map[string]*commitNode)
-		for _, target := range g.paths {
-			if _, err := g.db.InfoIncludingConflicts(ctx, target); errors.Is(err, svn.ErrWCPathNotFound) {
-				return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not under version control", target))
-			} else if err != nil {
-				return nil, err
-			}
-			if err := g.db.harvestCommit(ctx, target, options, selected, g.nodes); err != nil {
-				return nil, err
-			}
-		}
-		if err := g.db.collectEdits(ctx, session, baseInfo, g.nodes, edits, directoryRevisions); err != nil {
+	plan := &commitPlan{
+		base:               baseInfo,
+		edits:              make(map[string]*commitNode),
+		directoryRevisions: map[string]svn.Revnum{"": baseInfo.Revision},
+		lockTokens:         make(map[string]string),
+	}
+	for _, group := range groups {
+		defer group.removeStagedFiles()
+		if err := group.harvest(ctx, session, plan, options, selected); err != nil {
 			return nil, err
-		}
-		g.locks, err = g.db.commitLocks(ctx, baseInfo.RepositoryPath, g.paths, g.nodes, options, selected)
-		if err != nil {
-			return nil, err
-		}
-		for path, token := range g.locks {
-			lockTokens[path] = token
 		}
 	}
-	if len(edits) == 0 {
+	if len(plan.edits) == 0 {
 		return nil, svn.NewError(svn.ErrClientNoVersionedParent, "no changes to commit")
 	}
-	if options.LogMessage != nil {
-		msg, err := options.LogMessage()
-		if err != nil {
-			return nil, err
-		}
-		options.RevisionProperties = options.RevisionProperties.Clone()
-		if options.RevisionProperties == nil {
-			options.RevisionProperties = make(svn.Props)
-		}
-		options.RevisionProperties[props.Log] = []byte(msg)
-	}
-	var committed *ra.CommitInfo
-	editor, err := session.GetCommitEditor(ctx, options.RevisionProperties, lockTokens, options.KeepLocks, func(info *ra.CommitInfo) error {
-		copy := *info
-		committed = &copy
-		return nil
-	})
-	if err != nil {
+	if err := options.setLogMessage(); err != nil {
 		return nil, err
 	}
-	root, err := editor.OpenRoot(ctx, baseInfo.Revision)
+	committed, err := database.sendCommit(ctx, session, plan, targetPath, options)
 	if err != nil {
 		return nil, err
-	}
-	if rootNode := edits[""]; rootNode != nil {
-		rootNode.notify(options.Notify, notify.ActionCommitModified)
-		err = sendPropertyChanges(ctx, root.ChangeProp, rootNode.info.BaseProperties, rootNode.properties)
-	}
-	if err == nil {
-		err = delta.PathDriverRevisions(ctx, root, commitPaths(edits), func(name string) svn.Revnum {
-			if rev, ok := directoryRevisions[name]; ok {
-				return rev
-			}
-			return svn.InvalidRevnum
-		}, func(ctx context.Context, parent delta.DirEditor, name string) (delta.DirEditor, error) {
-			dir, err := database.driveCommitNode(ctx, parent, name, edits, options.Notify)
-			return dir, commitError(edits[name].info, err)
-		})
-	}
-	if err == nil {
-		err = root.Close(ctx)
-	}
-	if err == nil {
-		if options.Notify != nil {
-			options.Notify(notify.Notify{Action: notify.ActionCommitFinalizing, Path: targetPath})
-		}
-		err = editor.CloseEdit(ctx)
-	} else {
-		_ = editor.AbortEdit(ctx)
-	}
-	if err != nil {
-		if len(edits) == 1 {
-			for _, n := range edits {
-				return nil, commitError(n.info, err)
-			}
-		}
-		return nil, err
-	}
-	if committed == nil {
-		return nil, errCommitMissingRevInfo
-	}
-	if options.Notify != nil {
-		options.Notify(notify.Notify{Action: notify.ActionCommitCompleted, Path: targetPath, Revision: committed.Revision})
 	}
 	for _, g := range groups {
 		if err := g.db.finalizeCommittedMetadata(ctx, g.nodes, baseInfo.RepositoryPath, g.locks, committed, options); err != nil {
@@ -245,6 +189,119 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 		}
 	}
 	return committed, nil
+}
+
+func (group *commitGroup) removeStagedFiles() {
+	for _, node := range group.nodes {
+		if node.stagedPath != "" {
+			_ = os.Remove(node.stagedPath)
+		}
+	}
+}
+
+func (group *commitGroup) harvest(ctx context.Context, session ra.Session, plan *commitPlan, options CommitOptions, selected map[string]bool) error {
+	group.nodes = make(map[string]*commitNode)
+	for _, target := range group.paths {
+		_, err := group.db.InfoIncludingConflicts(ctx, target)
+		if errors.Is(err, svn.ErrWCPathNotFound) {
+			return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not under version control", target))
+		}
+		if err != nil {
+			return err
+		}
+		if err := group.db.harvestCommit(ctx, target, options, selected, group.nodes); err != nil {
+			return err
+		}
+	}
+	if err := group.db.collectEdits(ctx, session, plan.base, group.nodes, plan.edits, plan.directoryRevisions); err != nil {
+		return err
+	}
+	locks, err := group.db.commitLocks(ctx, plan.base.RepositoryPath, group.paths, group.nodes, options, selected)
+	if err != nil {
+		return err
+	}
+	group.locks = locks
+	maps.Copy(plan.lockTokens, locks)
+	return nil
+}
+
+func (options *CommitOptions) setLogMessage() error {
+	if options.LogMessage == nil {
+		return nil
+	}
+	msg, err := options.LogMessage()
+	if err != nil {
+		return err
+	}
+	options.RevisionProperties = options.RevisionProperties.Clone()
+	if options.RevisionProperties == nil {
+		options.RevisionProperties = make(svn.Props)
+	}
+	options.RevisionProperties[props.Log] = []byte(msg)
+	return nil
+}
+
+func (database *Database) sendCommit(ctx context.Context, session ra.Session, plan *commitPlan, targetPath string, options CommitOptions) (*ra.CommitInfo, error) {
+	var committed *ra.CommitInfo
+	editor, err := session.GetCommitEditor(ctx, options.RevisionProperties, plan.lockTokens, options.KeepLocks, func(info *ra.CommitInfo) error {
+		if info == nil {
+			return errCommitMissingRevInfo
+		}
+		committed = new(*info)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	root, err := editor.OpenRoot(ctx, plan.base.Revision)
+	if err != nil {
+		return nil, err
+	}
+	if err = database.driveCommit(ctx, root, plan, options.Notify); err != nil {
+		_ = editor.AbortEdit(ctx)
+	} else {
+		if options.Notify != nil {
+			options.Notify(notify.Notify{Action: notify.ActionCommitFinalizing, Path: targetPath})
+		}
+		err = editor.CloseEdit(ctx)
+	}
+	if err != nil && len(plan.edits) == 1 {
+		for _, node := range plan.edits {
+			return nil, commitError(node.info, err)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if committed == nil {
+		return nil, errCommitMissingRevInfo
+	}
+	if options.Notify != nil {
+		options.Notify(notify.Notify{Action: notify.ActionCommitCompleted, Path: targetPath, Revision: committed.Revision})
+	}
+	return committed, nil
+}
+
+func (database *Database) driveCommit(ctx context.Context, root delta.DirEditor, plan *commitPlan, fn notify.Func) error {
+	if rootNode := plan.edits[""]; rootNode != nil {
+		rootNode.notify(fn, notify.ActionCommitModified)
+		if err := sendPropertyChanges(ctx, root.ChangeProp, rootNode.info.BaseProperties, rootNode.properties); err != nil {
+			return err
+		}
+	}
+	err := delta.PathDriverRevisions(ctx, root, commitPaths(plan.edits), func(name string) svn.Revnum {
+		if rev, ok := plan.directoryRevisions[name]; ok {
+			return rev
+		}
+		return svn.InvalidRevnum
+	}, func(ctx context.Context, parent delta.DirEditor, name string) (delta.DirEditor, error) {
+		dir, driveErr := database.driveCommitNode(ctx, parent, name, plan.edits, fn)
+		return dir, commitError(plan.edits[name].info, driveErr)
+	})
+	if err != nil {
+		return err
+	}
+	return root.Close(ctx)
 }
 
 func (database *Database) collectEdits(ctx context.Context, session ra.Session, baseInfo *Info, nodes, edits map[string]*commitNode, directoryRevisions map[string]svn.Revnum) error {
