@@ -130,7 +130,7 @@ func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.
 	if !revision.IsValid() {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid revision")
 	}
-	items, err := session.conn.command(ctx, "rev-proplist", Number(uint64(revision)))
+	items, err := session.conn.command(ctx, "rev-proplist", revisionNumber(revision))
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +145,7 @@ func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name s
 	if !revision.IsValid() {
 		return nil, false, svn.NewError(svn.ErrIncorrectParams, "invalid revision")
 	}
-	items, err := session.conn.command(ctx, "rev-prop", Number(uint64(revision)), String([]byte(name)))
+	items, err := session.conn.command(ctx, "rev-prop", revisionNumber(revision), String([]byte(name)))
 	if err != nil {
 		return nil, false, err
 	}
@@ -337,7 +337,7 @@ func (session *Session) GetLocks(ctx context.Context, path string, depth svn.Dep
 }
 
 func (session *Session) GetDeletedRev(ctx context.Context, path string, pegRevision, endRevision svn.Revnum) (svn.Revnum, error) {
-	items, err := session.conn.command(ctx, "get-deleted-rev", String([]byte(path)), Number(uint64(pegRevision)), Number(uint64(endRevision)))
+	items, err := session.conn.command(ctx, "get-deleted-rev", String([]byte(path)), revisionNumber(pegRevision), revisionNumber(endRevision))
 	if errors.Is(err, svn.ErrEntryMissingRevision) {
 		return svn.InvalidRevnum, nil
 	}
@@ -401,6 +401,26 @@ func (session *Session) GetInheritedProps(ctx context.Context, path string, revi
 	return result, nil
 }
 
+// streamItems consumes the done marker and final response after the last item.
+func (conn *connection) streamItems(ctx context.Context, name string, visit func(Item) error, parameters ...Item) error {
+	return conn.streamCommand(ctx, name, func() error {
+		for {
+			item, err := conn.reader.Decode()
+			if err != nil {
+				return err
+			}
+			if item.Kind == WordKind && item.Word == "done" {
+				_, err = conn.readResponse()
+				return err
+			}
+			if err := visit(item); err != nil {
+				return err
+			}
+		}
+	}, parameters...)
+}
+
+// List visits matching entries in server order using the negotiated list command.
 func (session *Session) List(ctx context.Context, path string, revision svn.Revnum, patterns []string, depth svn.Depth, fields svn.DirentFields, handler func(string, *svn.Dirent) error) error {
 	if !session.capabilities[string(ra.CapabilityList)] {
 		return svn.NewError(svn.ErrUnsupportedFeature, "server does not support list")
@@ -413,29 +433,19 @@ func (session *Session) List(ctx context.Context, path string, revision svn.Revn
 	if patterns != nil {
 		parameters = append(parameters, List(patternItems...))
 	}
-	return session.conn.streamCommand(ctx, "list", func() error {
-		for {
-			item, err := session.conn.reader.Decode()
-			if err != nil {
-				return err
-			}
-			if item.Kind == WordKind && item.Word == "done" {
-				_, err = session.conn.readResponse()
-				return err
-			}
-			entryPath, entry, err := parseListDirent(item, fields)
-			if err != nil {
-				return err
-			}
-			if handler != nil {
-				if err := handler(entryPath, entry); err != nil {
-					return err
-				}
-			}
+	return session.conn.streamItems(ctx, "list", func(item Item) error {
+		entryPath, entry, err := parseListDirent(item, fields)
+		if err != nil {
+			return err
 		}
+		if handler != nil {
+			return handler(entryPath, entry)
+		}
+		return nil
 	}, parameters...)
 }
 
+// Log delivers log entries with the revision properties requested by options.
 func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler func(*svn.LogEntry) error) error {
 	paths := make([]Item, 0, len(options.Paths))
 	for _, path := range options.Paths {
@@ -443,7 +453,8 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 	}
 	parameters := []Item{
 		List(paths...), optionalRevision(options.Start), optionalRevision(options.End), Word(boolWord(options.DiscoverChangedPaths)),
-		Word(boolWord(options.StrictNodeHistory)), Number(uint64(options.Limit)), Word(boolWord(options.IncludeMerged)),
+		Word(boolWord(options.StrictNodeHistory)), Number(uint64(options.Limit)), //nolint:gosec // Preserve the unsigned wire value even for negative limits.
+		Word(boolWord(options.IncludeMerged)),
 	}
 	if options.RevProps == nil {
 		parameters = append(parameters, Word("all-revprops"), List())
@@ -454,163 +465,110 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 		}
 		parameters = append(parameters, Word("revprops"), List(revprops...))
 	}
-	return session.conn.streamCommand(ctx, "log", func() error {
-		for {
-			item, err := session.conn.reader.Decode()
-			if err != nil {
-				return err
-			}
-			if item.Kind == WordKind && item.Word == "done" {
-				_, err = session.conn.readResponse()
-				return err
-			}
-			entry, err := parseLogEntry(item)
-			if err != nil {
-				return err
-			}
-			if options.RevProps == nil || containsString(options.RevProps, "svn:author") {
-				entry.RevProps["svn:author"] = []byte(entry.Author)
-			}
-			if options.RevProps == nil || containsString(options.RevProps, "svn:date") {
-				if !entry.Date.IsZero() {
-					entry.RevProps["svn:date"] = []byte(svn.FormatDate(entry.Date))
-				}
-			}
-			if options.RevProps == nil || containsString(options.RevProps, "svn:log") {
-				entry.RevProps["svn:log"] = []byte(entry.Message)
-			}
-			if handler != nil {
-				if err := handler(entry); err != nil {
-					return err
-				}
-			}
+	return session.conn.streamItems(ctx, "log", func(item Item) error {
+		entry, err := parseLogEntry(item)
+		if err != nil {
+			return err
 		}
+		populateLogRevProps(entry, options.RevProps)
+		if handler != nil {
+			return handler(entry)
+		}
+		return nil
 	}, parameters...)
 }
 
-func containsString(values []string, target string) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
+func populateLogRevProps(entry *svn.LogEntry, names []string) {
+	if names == nil || slices.Contains(names, "svn:author") {
+		entry.RevProps["svn:author"] = []byte(entry.Author)
 	}
-	return false
+	if (names == nil || slices.Contains(names, "svn:date")) && !entry.Date.IsZero() {
+		entry.RevProps["svn:date"] = []byte(svn.FormatDate(entry.Date))
+	}
+	if names == nil || slices.Contains(names, "svn:log") {
+		entry.RevProps["svn:log"] = []byte(entry.Message)
+	}
 }
 
+// GetLocations traces path at pegRevision to its locations in the requested revisions.
 func (session *Session) GetLocations(ctx context.Context, path string, pegRevision svn.Revnum, revisions []svn.Revnum) (map[svn.Revnum]string, error) {
 	revisionItems := make([]Item, 0, len(revisions))
 	for _, revision := range revisions {
-		revisionItems = append(revisionItems, Number(uint64(revision)))
+		revisionItems = append(revisionItems, revisionNumber(revision))
 	}
 	result := make(map[svn.Revnum]string)
-	err := session.conn.streamCommand(ctx, "get-locations", func() error {
-		for {
-			item, err := session.conn.reader.Decode()
-			if err != nil {
-				return err
-			}
-			if item.Kind == WordKind && item.Word == "done" {
-				_, err = session.conn.readResponse()
-				return err
-			}
-			if item.Kind != ListKind || len(item.List) != 2 || item.List[1].Kind != StringKind {
-				return malformed("invalid location entry")
-			}
-			locRev, revErr := parseItemRevnum(item.List[0])
-			if revErr != nil {
-				return revErr
-			}
-			result[locRev] = string(item.List[1].String)
+	err := session.conn.streamItems(ctx, "get-locations", func(item Item) error {
+		if item.Kind != ListKind || len(item.List) != 2 || item.List[1].Kind != StringKind {
+			return malformed("invalid location entry")
 		}
-	}, String([]byte(path)), Number(uint64(pegRevision)), List(revisionItems...))
+		locRev, revErr := parseItemRevnum(item.List[0])
+		if revErr != nil {
+			return revErr
+		}
+		result[locRev] = string(item.List[1].String)
+		return nil
+	}, String([]byte(path)), revisionNumber(pegRevision), List(revisionItems...))
 	return result, err
 }
 
+// GetLocationSegments visits revision ranges over which the location of path was unchanged.
 func (session *Session) GetLocationSegments(ctx context.Context, path string, pegRevision, startRevision, endRevision svn.Revnum, handler func(ra.LocationSegment) error) error {
-	return session.conn.streamCommand(ctx, "get-location-segments", func() error {
-		for {
-			item, err := session.conn.reader.Decode()
-			if err != nil {
-				return err
-			}
-			if item.Kind == WordKind && item.Word == "done" {
-				_, err = session.conn.readResponse()
-				return err
-			}
-			if item.Kind != ListKind || len(item.List) != 3 || item.List[2].Kind != ListKind {
-				return malformed("invalid location segment")
-			}
-			rangeStart, startErr := parseItemRevnum(item.List[0])
-			rangeEnd, endErr := parseItemRevnum(item.List[1])
-			if startErr != nil || endErr != nil {
-				return malformed("invalid location segment")
-			}
-			segment := ra.LocationSegment{RangeStart: rangeStart, RangeEnd: rangeEnd}
-			if len(item.List[2].List) == 1 && item.List[2].List[0].Kind == StringKind {
-				segment.Path = string(item.List[2].List[0].String)
-			} else if len(item.List[2].List) != 0 {
-				return malformed("invalid location segment path")
-			}
-			if handler != nil {
-				if err := handler(segment); err != nil {
-					return err
-				}
-			}
+	return session.conn.streamItems(ctx, "get-location-segments", func(item Item) error {
+		if item.Kind != ListKind || len(item.List) != 3 || item.List[2].Kind != ListKind {
+			return malformed("invalid location segment")
 		}
+		rangeStart, startErr := parseItemRevnum(item.List[0])
+		rangeEnd, endErr := parseItemRevnum(item.List[1])
+		if startErr != nil || endErr != nil {
+			return malformed("invalid location segment")
+		}
+		segmentPath, err := optionalItemString(item.List[2])
+		if err != nil {
+			return malformed("invalid location segment path")
+		}
+		segment := ra.LocationSegment{RangeStart: rangeStart, RangeEnd: rangeEnd, Path: segmentPath}
+		if handler != nil {
+			return handler(segment)
+		}
+		return nil
 	}, String([]byte(path)), optionalRevision(pegRevision), optionalRevision(startRevision), optionalRevision(endRevision))
 }
 
+// GetFileRevs streams file revisions and drains unread delta chunks between callbacks.
 func (session *Session) GetFileRevs(ctx context.Context, path string, startRevision, endRevision svn.Revnum, includeMerged bool, handler ra.FileRevHandler) error {
-	return session.conn.streamCommand(ctx, "get-file-revs", func() error {
-		for {
-			item, err := session.conn.reader.Decode()
-			if err != nil {
-				return err
-			}
-			if item.Kind == WordKind && item.Word == "done" {
-				_, err = session.conn.readResponse()
-				return err
-			}
-			revision, err := parseFileRevision(item)
-			if err != nil {
-				return err
-			}
-			firstChunk, err := session.conn.reader.Decode()
-			if err != nil {
-				return err
-			}
-			if firstChunk.Kind != StringKind {
-				return malformed("file revision delta chunk is not a string")
-			}
-			if len(firstChunk.String) == 0 {
-				if handler != nil {
-					if err := handler(ctx, revision); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-			if err := session.streamFileRevisionDelta(ctx, revision, firstChunk.String, handler); err != nil {
-				return err
-			}
+	return session.conn.streamItems(ctx, "get-file-revs", func(item Item) error {
+		revision, err := parseFileRevision(item)
+		if err != nil {
+			return err
 		}
+		firstChunk, err := session.conn.readRevisionChunk()
+		if err != nil {
+			return err
+		}
+		if len(firstChunk) != 0 {
+			return session.streamFileRevisionDelta(ctx, revision, firstChunk, handler)
+		}
+		if handler != nil {
+			return handler(ctx, revision)
+		}
+		return nil
 	}, String([]byte(path)), optionalRevision(startRevision), optionalRevision(endRevision), Word(boolWord(includeMerged)))
+}
+
+func (conn *connection) readRevisionChunk() ([]byte, error) {
+	chunk, err := conn.reader.Decode()
+	if err != nil {
+		return nil, err
+	}
+	if chunk.Kind != StringKind {
+		return nil, malformed("file revision delta chunk is not a string")
+	}
+	return chunk.String, nil
 }
 
 func (session *Session) streamFileRevisionDelta(ctx context.Context, revision ra.FileRevision, first []byte, handler ra.FileRevHandler) error {
 	if handler == nil {
-		for {
-			chunk, err := session.conn.reader.Decode()
-			if err != nil {
-				return err
-			}
-			if chunk.Kind != StringKind {
-				return malformed("file revision delta chunk is not a string")
-			}
-			if len(chunk.String) == 0 {
-				return nil
-			}
-		}
+		return session.conn.pipeRevisionChunks(nil, first)
 	}
 	pipeReader, pipeWriter := io.Pipe()
 	result := make(chan error, 1)
@@ -630,37 +588,28 @@ func (session *Session) streamFileRevisionDelta(ctx context.Context, revision ra
 			err = handler(ctx, revision)
 		}
 	}()
-	writerOpen := true
-	if _, err := pipeWriter.Write(first); err != nil {
-		writerOpen = false
-		_ = pipeWriter.Close()
+	if err := session.conn.pipeRevisionChunks(pipeWriter, first); err != nil {
+		return errors.Join(err, <-result)
 	}
+	return <-result
+}
+
+// Drain through the empty chunk even when the handler stops reading early.
+func (conn *connection) pipeRevisionChunks(writer *io.PipeWriter, chunk []byte) error {
 	for {
-		chunk, err := session.conn.reader.Decode()
-		if err != nil {
-			if writerOpen {
-				_ = pipeWriter.CloseWithError(err)
+		if writer != nil {
+			if _, err := writer.Write(chunk); err != nil {
+				_ = writer.Close()
+				writer = nil
 			}
-			return errors.Join(err, <-result)
 		}
-		if chunk.Kind != StringKind {
-			err = malformed("file revision delta chunk is not a string")
-			if writerOpen {
-				_ = pipeWriter.CloseWithError(err)
+		var err error
+		chunk, err = conn.readRevisionChunk()
+		if err != nil || len(chunk) == 0 {
+			if writer != nil {
+				_ = writer.CloseWithError(err)
 			}
-			return errors.Join(err, <-result)
-		}
-		if len(chunk.String) == 0 {
-			if writerOpen {
-				_ = pipeWriter.Close()
-			}
-			return <-result
-		}
-		if writerOpen {
-			if _, err := pipeWriter.Write(chunk.String); err != nil {
-				writerOpen = false
-				_ = pipeWriter.Close()
-			}
+			return err
 		}
 	}
 }
@@ -920,11 +869,15 @@ func parseOptional(items []Item) ([]Item, error) {
 	return items[0].List, nil
 }
 
+func revisionNumber(revision svn.Revnum) Item {
+	return Number(uint64(revision)) //nolint:gosec // Preserve the unsigned wire representation of negative revisions, including -1.
+}
+
 func optionalRevision(revision svn.Revnum) Item {
 	if revision == svn.InvalidRevnum {
 		return List()
 	}
-	return List(Number(uint64(revision)))
+	return List(revisionNumber(revision))
 }
 
 func parseProps(items []Item) (svn.Props, error) {
@@ -1003,13 +956,13 @@ func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, 
 		if !dontCare && oldValue != nil {
 			old = append(old, String(oldValue))
 		}
-		_, err := session.conn.command(ctx, "change-rev-prop2", Number(uint64(revision)), String([]byte(name)), optionalBytes(value), List(old...))
+		_, err := session.conn.command(ctx, "change-rev-prop2", revisionNumber(revision), String([]byte(name)), optionalBytes(value), List(old...))
 		return err
 	}
 	if !dontCare {
 		return svn.NewError(svn.ErrRANotImplemented, "server does not support atomic revision property changes")
 	}
-	parameters := []Item{Number(uint64(revision)), String([]byte(name))}
+	parameters := []Item{revisionNumber(revision), String([]byte(name))}
 	if value != nil {
 		parameters = append(parameters, String(value))
 	}
@@ -1104,34 +1057,17 @@ func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.R
 		}
 		_, err := session.conn.readResponse()
 		return err
-	}, Number(uint64(revision)), Number(uint64(lowWaterMark)), Word(boolWord(sendDeltas)))
+	}, revisionNumber(revision), revisionNumber(lowWaterMark), Word(boolWord(sendDeltas)))
 }
 
+// ReplayRange replays each revision from start through end with its own editor.
 func (session *Session) ReplayRange(ctx context.Context, start, end, lowWaterMark svn.Revnum, sendDeltas bool, startRevision func(svn.Revnum, svn.Props) (delta.Editor, error), finishRevision func(svn.Revnum, svn.Props, delta.Editor) error) error {
 	if !start.IsValid() || end < start || !lowWaterMark.IsValid() || startRevision == nil || finishRevision == nil {
 		return svn.NewError(svn.ErrIncorrectParams, "invalid replay range")
 	}
 	return session.conn.streamCommand(ctx, "replay-range", func() error {
 		for revision := start; ; revision++ {
-			item, err := session.conn.reader.Decode()
-			if err != nil {
-				return err
-			}
-			if item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[0].Word != "revprops" || item.List[1].Kind != ListKind {
-				return malformed("invalid replay-range revprops")
-			}
-			props, err := parseProps(item.List[1].List)
-			if err != nil {
-				return err
-			}
-			editor, err := startRevision(revision, props)
-			if err != nil {
-				return err
-			}
-			if err := session.conn.driveEditor(ctx, editor, true); err != nil {
-				return err
-			}
-			if err := finishRevision(revision, props, editor); err != nil {
+			if err := session.conn.replayRevision(ctx, revision, startRevision, finishRevision); err != nil {
 				return err
 			}
 			if revision == end {
@@ -1140,8 +1076,32 @@ func (session *Session) ReplayRange(ctx context.Context, start, end, lowWaterMar
 		}
 		_, err := session.conn.readResponse()
 		return err
-	}, Number(uint64(start)), Number(uint64(end)), Number(uint64(lowWaterMark)), Word(boolWord(sendDeltas)))
+	}, revisionNumber(start), revisionNumber(end), revisionNumber(lowWaterMark), Word(boolWord(sendDeltas)))
 }
+
+func (conn *connection) replayRevision(ctx context.Context, revision svn.Revnum, startRevision func(svn.Revnum, svn.Props) (delta.Editor, error), finishRevision func(svn.Revnum, svn.Props, delta.Editor) error) error {
+	item, err := conn.reader.Decode()
+	if err != nil {
+		return err
+	}
+	if item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[0].Word != "revprops" || item.List[1].Kind != ListKind {
+		return malformed("invalid replay-range revprops")
+	}
+	props, err := parseProps(item.List[1].List)
+	if err != nil {
+		return err
+	}
+	editor, err := startRevision(revision, props)
+	if err != nil {
+		return err
+	}
+	if err := conn.driveEditor(ctx, editor, true); err != nil {
+		return err
+	}
+	return finishRevision(revision, props, editor)
+}
+
+// Close closes the underlying socket or tunnel. Repeated calls are harmless.
 func (session *Session) Close() error { return session.conn.Close() }
 
 func reportRecurse(depth svn.Depth) bool { return depth == svn.DepthUnknown || depth > svn.DepthFiles }
