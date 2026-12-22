@@ -12,14 +12,17 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Wire limits for string bytes and nesting depth, including the outermost item.
 const (
 	MaxStringLength = 64 << 20
 	MaxNestingDepth = 64
 	maxWordLength   = 31
 )
 
+// ItemKind identifies the representation of a wire item.
 type ItemKind uint8
 
+// The ra_svn protocol distinguishes numbers, bare words, byte strings and lists.
 const (
 	NumberKind ItemKind = iota
 	WordKind
@@ -27,6 +30,7 @@ const (
 	ListKind
 )
 
+// Item holds a single wire value in the field indicated by Kind.
 type Item struct {
 	Kind   ItemKind
 	Number uint64
@@ -35,14 +39,21 @@ type Item struct {
 	List   []Item
 }
 
+// Number constructs a protocol number item.
 func Number(value uint64) Item { return Item{Kind: NumberKind, Number: value} }
-func Word(value string) Item   { return Item{Kind: WordKind, Word: value} }
+
+// Word constructs a protocol word item.
+func Word(value string) Item { return Item{Kind: WordKind, Word: value} }
+
+// String constructs a protocol string item.
 func String(value []byte) Item {
 	if value == nil {
 		value = []byte{}
 	}
 	return Item{Kind: StringKind, String: value}
 }
+
+// List constructs a protocol list item.
 func List(values ...Item) Item { return Item{Kind: ListKind, List: values} }
 
 func parseItemRevnum(item Item) (svn.Revnum, error) {
@@ -67,6 +78,7 @@ func parseItemInt64(item Item) (int64, error) {
 	return int64(num), nil
 }
 
+// Decoder reads successive items from a buffered ra_svn stream.
 type Decoder struct {
 	reader               *bufio.Reader
 	limited              *io.LimitedReader
@@ -74,10 +86,13 @@ type Decoder struct {
 	itemsLeft, bytesLeft int
 }
 
+// Reader is the protocol reader name for Decoder.
 type Reader = Decoder
 
+// NewReader creates a reader with the standard item limits.
 func NewReader(reader io.Reader) *Reader { return NewDecoder(reader) }
 
+// NewDecoder buffers reader for decoding successive items.
 func NewDecoder(reader io.Reader) *Decoder {
 	return &Decoder{reader: bufio.NewReader(reader)}
 }
@@ -91,6 +106,7 @@ func NewLimitedReader(r io.Reader, limit int64) *Reader {
 	return &Decoder{reader: bufio.NewReader(lr), limited: lr, limit: limit}
 }
 
+// Decode reads one item and returns io.EOF at a clean end of stream.
 func (decoder *Decoder) Decode() (Item, error) {
 	return decoder.DecodeLimited(-1, -1)
 }
@@ -145,11 +161,8 @@ func (decoder *Decoder) decodeNumberOrString(first byte) (Item, error) {
 			return Item{}, malformedCause(err, "unterminated number")
 		}
 		if value >= '0' && value <= '9' {
-			if digits == 20 {
-				return Item{}, malformed("number is larger than maximum")
-			}
 			digit := uint64(value - '0')
-			if number > (math.MaxUint64-digit)/10 {
+			if digits == 20 || number > (math.MaxUint64-digit)/10 {
 				return Item{}, malformed("number is larger than maximum")
 			}
 			number = number*10 + digit
@@ -157,44 +170,48 @@ func (decoder *Decoder) decodeNumberOrString(first byte) (Item, error) {
 			continue
 		}
 		if value == ':' {
-			// Guard against signed-to-unsigned wrap when Buffered() exceeds limit.
-			if decoder.limited != nil {
-				avail := decoder.limited.N + int64(decoder.reader.Buffered())
-				if avail < 0 || number > uint64(avail) {
-					return Item{}, svn.ErrRASvnRequestSize
-				}
-			}
-			if number > MaxStringLength {
-				return Item{}, malformed("string length %d exceeds limit %d", number, MaxStringLength)
-			}
-			if decoder.bytesLeft >= 0 {
-				if int(number) > decoder.bytesLeft {
-					return Item{}, malformed("string payload exceeds limit")
-				}
-				decoder.bytesLeft -= int(number)
-			}
-			// marshal.c: read_string grows only as payload arrives.
-			const chunk = 1 << 20
-			target := int(number)
-			data := make([]byte, 0, min(target, chunk))
-			for len(data) < target {
-				start := len(data)
-				step := min(target-start, chunk)
-				data = slices.Grow(data, step)[:start+step]
-				if _, err := io.ReadFull(decoder.reader, data[start:]); err != nil {
-					return Item{}, malformedCause(err, "short string")
-				}
-			}
-			if err := decoder.requireWhitespace(); err != nil {
-				return Item{}, err
-			}
-			return String(data), nil
+			return decoder.decodeString(number)
 		}
 		if !isWhitespace(value) {
 			return Item{}, malformed("number is not followed by whitespace")
 		}
 		return Number(number), nil
 	}
+}
+
+func (decoder *Decoder) decodeString(number uint64) (Item, error) {
+	// Guard against signed-to-unsigned wrap when Buffered() exceeds limit.
+	if decoder.limited != nil {
+		remaining := decoder.limited.N + int64(decoder.reader.Buffered())
+		if remaining < 0 || number > uint64(remaining) {
+			return Item{}, svn.ErrRASvnRequestSize
+		}
+	}
+	if number > MaxStringLength {
+		return Item{}, malformed("string length %d exceeds limit %d", number, MaxStringLength)
+	}
+	length := int(number)
+	if decoder.bytesLeft >= 0 {
+		if length > decoder.bytesLeft {
+			return Item{}, malformed("string payload exceeds limit")
+		}
+		decoder.bytesLeft -= length
+	}
+	// marshal.c: read_string grows only as payload arrives.
+	const chunk = 1 << 20
+	data := make([]byte, 0, min(length, chunk))
+	for len(data) < length {
+		start := len(data)
+		step := min(length-start, chunk)
+		data = slices.Grow(data, step)[:start+step]
+		if _, err := io.ReadFull(decoder.reader, data[start:]); err != nil {
+			return Item{}, malformedCause(err, "short string")
+		}
+	}
+	if err := decoder.requireWhitespace(); err != nil {
+		return Item{}, err
+	}
+	return String(data), nil
 }
 
 func (decoder *Decoder) decodeWord(first byte) (Item, error) {
@@ -229,7 +246,7 @@ func (decoder *Decoder) decodeList(depth int) (Item, error) {
 			return Item{}, malformedCause(err, "unterminated list")
 		}
 		if first == ')' {
-			if err := decoder.requireWhitespace(); err != nil {
+			if err = decoder.requireWhitespace(); err != nil {
 				return Item{}, err
 			}
 			return List(values...), nil
@@ -265,22 +282,28 @@ func (decoder *Decoder) requireWhitespace() error {
 	return nil
 }
 
+// Encoder buffers ra_svn items until Flush or the buffer fills.
 type Encoder struct {
 	writer *bufio.Writer
 }
 
+// Writer is the protocol writer name for Encoder.
 type Writer = Encoder
 
+// NewWriter creates a buffered protocol writer.
 func NewWriter(writer io.Writer) *Writer { return NewEncoder(writer) }
 
+// NewEncoder prepares writer to receive encoded items.
 func NewEncoder(writer io.Writer) *Encoder {
 	return &Encoder{writer: bufio.NewWriter(writer)}
 }
 
+// Encode writes one item with its trailing separator, without flushing.
 func (encoder *Encoder) Encode(item Item) error {
 	return encoder.encode(item, 0)
 }
 
+// Flush sends all buffered items to the underlying writer.
 func (encoder *Encoder) Flush() error { return encoder.writer.Flush() }
 
 func (encoder *Encoder) write(item Item) error {
@@ -290,6 +313,7 @@ func (encoder *Encoder) write(item Item) error {
 	return encoder.Flush()
 }
 
+// WriteTuple encodes values as a list. A leading ! suppresses the outer list.
 func (encoder *Encoder) WriteTuple(pattern string, values ...any) error {
 	items, wrapped, err := buildTuple(pattern, values)
 	if err != nil {
@@ -330,37 +354,45 @@ func (encoder *Encoder) encode(item Item, depth int) error {
 		}
 		return nil
 	case StringKind:
-		if len(item.String) > MaxStringLength {
-			return malformed("string length %d exceeds limit %d", len(item.String), MaxStringLength)
-		}
-		prefix := strconv.AppendInt(encoder.writer.AvailableBuffer(), int64(len(item.String)), 10)
-		prefix = append(prefix, ':')
-		if _, err := encoder.writer.Write(prefix); err != nil {
-			return fmt.Errorf("encode rasvn string prefix: %w", err)
-		}
-		if _, err := encoder.writer.Write(item.String); err != nil {
-			return fmt.Errorf("encode rasvn string payload: %w", err)
-		}
-		if err := encoder.writer.WriteByte(' '); err != nil {
-			return fmt.Errorf("encode rasvn string terminator: %w", err)
-		}
-		return nil
+		return encoder.encodeString(item.String)
 	case ListKind:
-		if _, err := encoder.writer.WriteString("( "); err != nil {
-			return fmt.Errorf("encode rasvn list start: %w", err)
-		}
-		for _, value := range item.List {
-			if err := encoder.encode(value, depth+1); err != nil {
-				return err
-			}
-		}
-		if _, err := encoder.writer.WriteString(") "); err != nil {
-			return fmt.Errorf("encode rasvn list end: %w", err)
-		}
-		return nil
+		return encoder.encodeList(item.List, depth)
 	default:
 		return malformed("unknown item kind %d", item.Kind)
 	}
+}
+
+func (encoder *Encoder) encodeString(data []byte) error {
+	if len(data) > MaxStringLength {
+		return malformed("string length %d exceeds limit %d", len(data), MaxStringLength)
+	}
+	prefix := strconv.AppendInt(encoder.writer.AvailableBuffer(), int64(len(data)), 10)
+	prefix = append(prefix, ':')
+	if _, err := encoder.writer.Write(prefix); err != nil {
+		return fmt.Errorf("encode rasvn string prefix: %w", err)
+	}
+	if _, err := encoder.writer.Write(data); err != nil {
+		return fmt.Errorf("encode rasvn string payload: %w", err)
+	}
+	if err := encoder.writer.WriteByte(' '); err != nil {
+		return fmt.Errorf("encode rasvn string terminator: %w", err)
+	}
+	return nil
+}
+
+func (encoder *Encoder) encodeList(items []Item, depth int) error {
+	if _, err := encoder.writer.WriteString("( "); err != nil {
+		return fmt.Errorf("encode rasvn list start: %w", err)
+	}
+	for _, value := range items {
+		if err := encoder.encode(value, depth+1); err != nil {
+			return err
+		}
+	}
+	if _, err := encoder.writer.WriteString(") "); err != nil {
+		return fmt.Errorf("encode rasvn list end: %w", err)
+	}
+	return nil
 }
 
 func validWord(word string) bool {
