@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"strconv"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -51,17 +52,17 @@ func TestSvndiffRoundTrip(t *testing.T) {
 		NewData: newData,
 	}
 	for _, version := range []int{0, 1, 2} {
-		t.Run(string(rune('0'+version)), func(t *testing.T) {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
 			var encoded bytes.Buffer
 			encoder, err := NewEncoder(&encoded, version)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := encoder.WriteWindow(window); err != nil {
-				t.Fatal(err)
+			if writeWindowErr := encoder.WriteWindow(window); writeWindowErr != nil {
+				t.Fatal(writeWindowErr)
 			}
-			if err := encoder.Close(); err != nil {
-				t.Fatal(err)
+			if closeErr := encoder.Close(); closeErr != nil {
+				t.Fatal(closeErr)
 			}
 			decoder, err := NewDecoder(bytes.NewReader(encoded.Bytes()))
 			if err != nil {
@@ -84,6 +85,9 @@ func TestSvndiffRoundTrip(t *testing.T) {
 }
 
 func storedSvndiffWindow(version byte, targetLength int, data []byte) []byte {
+	if targetLength < 0 {
+		panic("negative svndiff fixture length")
+	}
 	instructions := encodeInstructions([]Op{{Kind: OpNew, Length: targetLength}})
 	if version != 0 {
 		instructions = append(appendVarint(nil, uint64(len(instructions))), instructions...)
@@ -181,6 +185,9 @@ func TestSvndiffRejectsMalformedStreams(t *testing.T) {
 		{"truncated section", []byte("SVN\x00\x00\x00\x01\x01\x00"), svn.ErrSvndiffUnexpectedEnd},
 		{"truncated new data", []byte("SVN\x00\x00\x00\x01\x01\x01\x81"), svn.ErrSvndiffUnexpectedEnd},
 		{"invalid selector", []byte("SVN\x00\x00\x00\x01\x01\x00\xff"), svn.ErrSvndiffInvalidOps},
+		{"truncated instruction length", []byte("SVN\x00\x00\x00\x01\x01\x00\x80"), svn.ErrSvndiffInvalidOps},
+		{"zero instruction length", []byte("SVN\x00\x00\x00\x01\x02\x00\x80\x00"), svn.ErrSvndiffInvalidOps},
+		{"missing source offset", []byte("SVN\x00\x00\x01\x01\x01\x00\x01"), svn.ErrSvndiffInvalidOps},
 		{"oversized window", oversizedWindow, svn.ErrSvndiffCorruptWindow},
 	}
 	for _, test := range tests {
@@ -245,7 +252,8 @@ func TestSvndiffRejectsMalformedCompressedSections(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			data := []byte{'S', 'V', 'N', test.version, 0, 0, 1, byte(len(test.section)), 0}
+			data := appendVarint([]byte{'S', 'V', 'N', test.version, 0, 0, 1}, uint64(len(test.section)))
+			data = append(data, 0)
 			data = append(data, test.section...)
 			decoder, err := NewDecoder(bytes.NewReader(data))
 			if err == nil {

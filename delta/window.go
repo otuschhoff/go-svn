@@ -3,11 +3,14 @@ package delta
 
 import (
 	"fmt"
+
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 // OpKind identifies the source of bytes produced by an operation.
 type OpKind uint8
 
+// Operation kinds use the two-bit selectors from the svndiff wire format.
 const (
 	OpSource OpKind = iota
 	OpTarget
@@ -64,27 +67,8 @@ func (window Window) Validate() error {
 	}
 	produced := 0
 	for index, operation := range window.Ops {
-		if operation.Offset < 0 || operation.Length <= 0 {
-			return invalidOps("operation %d has invalid offset or length", index)
-		}
-		if operation.Length > window.TargetLength-produced {
-			return invalidOps("operation %d exceeds target length", index)
-		}
-		switch operation.Kind {
-		case OpSource:
-			if operation.Offset > window.SourceLength-operation.Length {
-				return invalidOps("source operation %d exceeds source view", index)
-			}
-		case OpTarget:
-			if operation.Offset >= produced {
-				return invalidOps("target operation %d starts beyond produced data", index)
-			}
-		case OpNew:
-			if operation.Offset > len(window.NewData)-operation.Length {
-				return invalidOps("new-data operation %d exceeds new data", index)
-			}
-		default:
-			return invalidOps("operation %d has unknown kind %d", index, operation.Kind)
+		if err := window.validateOp(index, operation, produced); err != nil {
+			return err
 		}
 		produced += operation.Length
 	}
@@ -94,6 +78,32 @@ func (window Window) Validate() error {
 	return nil
 }
 
+func (window *Window) validateOp(index int, operation Op, produced int) error {
+	if operation.Offset < 0 || operation.Length <= 0 {
+		return invalidOps("operation %d has invalid offset or length", index)
+	}
+	if operation.Length > window.TargetLength-produced {
+		return invalidOps("operation %d exceeds target length", index)
+	}
+	switch operation.Kind {
+	case OpSource:
+		if operation.Offset > window.SourceLength-operation.Length {
+			return invalidOps("source operation %d exceeds source view", index)
+		}
+	case OpTarget:
+		if operation.Offset >= produced {
+			return invalidOps("target operation %d starts beyond produced data", index)
+		}
+	case OpNew:
+		if operation.Offset > len(window.NewData)-operation.Length {
+			return invalidOps("new-data operation %d exceeds new data", index)
+		}
+	default:
+		return invalidOps("operation %d has unknown kind %d", index, operation.Kind)
+	}
+	return nil
+}
+
 func invalidOps(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", svnErrorInvalidOps, fmt.Sprintf(format, args...))
+	return svn.NewError(svn.ErrSvndiffInvalidOps, fmt.Sprintf(format, args...))
 }

@@ -7,6 +7,8 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Compose forwards edits to each non-nil editor in order. Opening a child stops
+// at the first failure; operations that return only an error join all failures.
 func Compose(editors ...Editor) Editor {
 	filtered := make([]Editor, 0, len(editors))
 	for _, editor := range editors {

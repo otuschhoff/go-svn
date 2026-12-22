@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	// MaxWindowSize limits each uncompressed source or target view in bytes.
 	MaxWindowSize             = 100 * 1024
 	maxInstructionSectionSize = MaxWindowSize * 21
 	// Apache svndiff.c allows SVN__MAX_ENCODED_UINT_LEN bytes for the original length.
@@ -24,6 +25,7 @@ const (
 //nolint:gochecknoglobals // process-wide sync.Pool reusing zlib decompressors across svndiff1 windows
 var zlibReaderPool = sync.Pool{}
 
+// Decoder reads and validates successive windows of an svndiff stream.
 type Decoder struct {
 	reader           *bufio.Reader
 	version          byte
@@ -38,6 +40,7 @@ func normalizeEOF(err error) error {
 	return err
 }
 
+// NewDecoder reads the stream header and accepts svndiff versions 0, 1 and 2.
 func NewDecoder(input io.Reader) (*Decoder, error) {
 	reader := bufio.NewReaderSize(input, 512)
 	header := make([]byte, 4)
@@ -50,12 +53,15 @@ func NewDecoder(input io.Reader) (*Decoder, error) {
 	return &Decoder{reader: reader, version: header[3]}, nil
 }
 
+// NewSvndiffReader opens an svndiff stream as a WindowReader.
 func NewSvndiffReader(input io.Reader) (WindowReader, error) {
 	return NewDecoder(input)
 }
 
+// Version returns the svndiff version from the stream header.
 func (decoder *Decoder) Version() int { return int(decoder.version) }
 
+// NextWindow decodes one window or returns io.EOF at a clean window boundary.
 func (decoder *Decoder) NextWindow() (*Window, error) {
 	if _, err := decoder.reader.Peek(1); errors.Is(err, io.EOF) {
 		return nil, io.EOF
@@ -186,36 +192,46 @@ func decodeInstructions(data []byte, newLength int) ([]Op, error) {
 	position := 0
 	newPosition := 0
 	for position < len(data) {
-		instruction := data[position]
-		position++
-		kind := OpKind(instruction >> 6)
-		if kind > OpNew {
-			return nil, invalidOps("invalid instruction selector")
+		op, err := decodeInstruction(data, &position, newPosition)
+		if err != nil {
+			return nil, err
 		}
-		length := uint64(instruction & 0x3f)
-		var err error
-		if length == 0 {
-			length, err = consumeVarint(data, &position)
-			if err != nil {
-				return nil, invalidOps("cannot decode instruction length")
-			}
+		if op.Kind == OpNew {
+			newPosition += op.Length
 		}
-		if length == 0 || length > math.MaxInt {
-			return nil, invalidOps("invalid instruction length")
-		}
-		offset := uint64(newPosition)
-		if kind != OpNew {
-			offset, err = consumeVarint(data, &position)
-			if err != nil || offset > math.MaxInt {
-				return nil, invalidOps("cannot decode instruction offset")
-			}
-		} else {
-			newPosition += int(length)
-		}
-		operations = append(operations, Op{Kind: kind, Offset: int(offset), Length: int(length)})
+		operations = append(operations, op)
 	}
 	if newPosition != newLength {
 		return nil, invalidOps("instructions consume %d new bytes, section contains %d", newPosition, newLength)
 	}
 	return operations, nil
+}
+
+func decodeInstruction(data []byte, position *int, newPosition int) (Op, error) {
+	instruction := data[*position]
+	*position++
+	kind := OpKind(instruction >> 6)
+	if kind > OpNew {
+		return Op{}, invalidOps("invalid instruction selector")
+	}
+	length := uint64(instruction & 0x3f)
+	if length == 0 {
+		var err error
+		length, err = consumeVarint(data, position)
+		if err != nil {
+			return Op{}, invalidOps("cannot decode instruction length")
+		}
+	}
+	if length == 0 || length > math.MaxInt {
+		return Op{}, invalidOps("invalid instruction length")
+	}
+	op := Op{Kind: kind, Offset: newPosition, Length: int(length)}
+	if kind != OpNew {
+		offset, err := consumeVarint(data, position)
+		if err != nil || offset > math.MaxInt {
+			return Op{}, invalidOps("cannot decode instruction offset")
+		}
+		op.Offset = int(offset)
+	}
+	return op, nil
 }

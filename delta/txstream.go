@@ -12,6 +12,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// TxDeltaStream generates windows that transform a source stream into a target stream.
 type TxDeltaStream struct {
 	source       io.Reader
 	target       io.Reader
@@ -21,6 +22,7 @@ type TxDeltaStream struct {
 	checksum     *svn.Checksum
 }
 
+// NewTxDeltaStream reads source and target on demand, treating nil readers as empty.
 func NewTxDeltaStream(source, target io.Reader) WindowReader {
 	return newTxDeltaStream(source, target)
 }
@@ -42,6 +44,7 @@ func acquireWindowBuffer() *[MaxWindowSize]byte {
 	return new([MaxWindowSize]byte)
 }
 
+// NextWindow returns the next delta window or io.EOF when the target is exhausted.
 func (stream *TxDeltaStream) NextWindow() (*Window, error) {
 	if stream.done {
 		return nil, io.EOF
@@ -71,15 +74,18 @@ func (stream *TxDeltaStream) NextWindow() (*Window, error) {
 	return &window, nil
 }
 
+// MD5 returns a copy of the target checksum, or nil until NextWindow returns io.EOF.
 func (stream *TxDeltaStream) MD5() *svn.Checksum {
 	if stream.checksum == nil {
 		return nil
 	}
-	copy := *stream.checksum
-	copy.Digest = append([]byte(nil), copy.Digest...)
-	return &copy
+	checksum := *stream.checksum
+	checksum.Digest = append([]byte(nil), checksum.Digest...)
+	return &checksum
 }
 
+// SendStream delivers the delta between source and target to handler.
+// It closes handler after the last window and returns the target checksum.
 func SendStream(source, target io.Reader, handler WindowHandler) (svn.Checksum, error) {
 	stream := newTxDeltaStream(source, target)
 	for {
@@ -100,14 +106,17 @@ func SendStream(source, target io.Reader, handler WindowHandler) (svn.Checksum, 
 	return *stream.MD5(), nil
 }
 
+// SendString sends the delta between two strings and returns the target checksum.
 func SendString(source, target string, handler WindowHandler) (svn.Checksum, error) {
 	return SendStream(bytes.NewBufferString(source), bytes.NewBufferString(target), handler)
 }
 
+// SendContents sends contents as a delta against an empty source.
 func SendContents(contents []byte, handler WindowHandler) (svn.Checksum, error) {
 	return SendStream(nil, bytes.NewReader(contents), handler)
 }
 
+//nolint:gochecknoglobals // share scratch buffers across streams without retaining two full windows per reader
 var windowBuffers = sync.Pool{New: func() any { return new([MaxWindowSize]byte) }}
 
 func readWindowChunk(reader io.Reader, buffer []byte) ([]byte, error) {

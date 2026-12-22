@@ -26,6 +26,7 @@ var zlibBufferPool = sync.Pool{
 	},
 }
 
+// Encoder writes delta windows to an svndiff stream.
 type Encoder struct {
 	writer      io.Writer
 	version     byte
@@ -33,6 +34,8 @@ type Encoder struct {
 	closed      bool
 }
 
+// NewEncoder writes the svndiff header for version 0, 1 or 2 and uses
+// the default zlib compression level for version 1.
 func NewEncoder(output io.Writer, version int) (*Encoder, error) {
 	if version < 0 || version > 2 {
 		return nil, fmt.Errorf("unsupported svndiff version %d", version)
@@ -43,6 +46,8 @@ func NewEncoder(output io.Writer, version int) (*Encoder, error) {
 	return &Encoder{writer: output, version: byte(version), compression: zlib.DefaultCompression}, nil
 }
 
+// NewSvndiffWriter creates a window handler with the requested compression
+// level. Initialization failures are reported by Window and Close.
 func NewSvndiffWriter(output io.Writer, version int, compression int) WindowHandler {
 	encoder, err := newEncoder(output, version, compression)
 	if err != nil {
@@ -68,6 +73,7 @@ type errorWindowHandler struct{ err error }
 func (handler *errorWindowHandler) Window(*Window) error { return handler.err }
 func (handler *errorWindowHandler) Close() error         { return handler.err }
 
+// WriteWindow validates and encodes a single window.
 func (encoder *Encoder) WriteWindow(window Window) error {
 	if encoder.closed {
 		return fmt.Errorf("svndiff encoder is closed")
@@ -111,6 +117,7 @@ func (encoder *Encoder) WriteWindow(window Window) error {
 	return nil
 }
 
+// Window writes a window or closes the encoder if window is nil.
 func (encoder *Encoder) Window(window *Window) error {
 	if window == nil {
 		return encoder.Close()
@@ -127,10 +134,14 @@ func encodeLZ4Section(data []byte) []byte {
 	return append(result, compressed...)
 }
 
+// Close stops further writes and flushes output if it supports Flush.
+// It does not close the underlying writer.
 func (encoder *Encoder) Close() error {
 	encoder.closed = true
 	if closer, ok := encoder.writer.(interface{ Flush() error }); ok {
-		return closer.Flush()
+		if err := closer.Flush(); err != nil {
+			return fmt.Errorf("flush svndiff output: %w", err)
+		}
 	}
 	return nil
 }
@@ -187,10 +198,10 @@ func encodeZlibSection(data []byte, compression int) ([]byte, error) {
 	}()
 
 	if _, err := writer.Write(data); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("compress svndiff section: %w", err)
 	}
 	if err := writer.Close(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("finish compressed svndiff section: %w", err)
 	}
 	if compressed.Len() >= len(data) {
 		return append(result, data...), nil
