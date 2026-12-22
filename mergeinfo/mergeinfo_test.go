@@ -1,6 +1,7 @@
 package mergeinfo
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
@@ -132,7 +133,7 @@ func TestMergeinfoDiagnostics(t *testing.T) {
 		"/a:":     "Mergeinfo for '/a' maps to an empty revision range",
 		"/a:3,3*": "Unable to parse overlapping revision ranges '3' and '3*' with different inheritance types",
 	} {
-		if _, err := Parse(value); err == nil || err.Error() != want {
+		if _, err := Parse(value); !errors.Is(err, svn.ErrMergeinfoParseError) || err.Error() != want {
 			t.Errorf("%q: %v", value, err)
 		}
 	}

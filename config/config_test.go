@@ -54,6 +54,21 @@ func TestParsePreservesAndExpands(t *testing.T) {
 	}
 }
 
+func TestSetReplacesLastMultilineOption(t *testing.T) {
+	document, err := Parse(strings.NewReader("[x]\na = first\n  line\nA: last\n  another\n  line\n# end\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	document.Set("X", "a", "new")
+	var output strings.Builder
+	if err := document.Write(&output); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := output.String(), "[x]\na = first\n  line\nA: new\n# end\n"; got != want {
+		t.Fatalf("Write = %q, want %q", got, want)
+	}
+}
+
 func TestParseRejectsIndentedSyntaxAndCollapsesCycles(t *testing.T) {
 	for _, input := range []string{" [section]\n", "[section]\n  orphan\n", " [# comment]\n"} {
 		if _, err := Parse(strings.NewReader(input)); err == nil {
@@ -164,11 +179,11 @@ func TestParseReferenceTemplates(t *testing.T) {
 		t.Skip("svn executable is unavailable")
 	}
 	directory := t.TempDir()
-	if output, err := exec.Command(svnPath, "--config-dir", directory, "help").CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnPath, "--config-dir", directory, "help").CombinedOutput(); err != nil { //nolint:gosec // Fixed svn command resolved by LookPath, with a test temp directory.
 		t.Fatalf("generate reference templates: %v\n%s", err, output)
 	}
 	for _, name := range []string{"config", "servers"} {
-		file, err := os.Open(filepath.Join(directory, name))
+		file, err := os.Open(filepath.Join(directory, name)) //nolint:gosec // Both reference filenames are fixed under t.TempDir().
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,5 +201,5 @@ func TestParseReferenceTemplates(t *testing.T) {
 func FuzzParse(f *testing.F) {
 	f.Add([]byte("[section]\nname = value\n"))
 	f.Add([]byte("# comment\n[one]\nx: y\\\nz\n"))
-	f.Fuzz(func(t *testing.T, data []byte) { _, _ = Parse(bytes.NewReader(data)) })
+	f.Fuzz(func(_ *testing.T, data []byte) { _, _ = Parse(bytes.NewReader(data)) })
 }

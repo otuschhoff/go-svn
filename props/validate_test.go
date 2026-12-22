@@ -27,6 +27,11 @@ func TestCanonicalize(t *testing.T) {
 		{"mime", MIMEType, "Text/Plain; charset=utf-8", svn.NodeFile, "text/plain; charset=utf-8", 0},
 		{"bad mime", MIMEType, "not a mime", svn.NodeFile, "", svn.ErrBadMimeType},
 		{"directory ignore", Ignore, "one\r\ntwo\r", svn.NodeDir, "one\ntwo\n", 0},
+		{"date", Date, "2026-01-02T03:04:05.6Z", svn.NodeNone, "2026-01-02T03:04:05.600000Z", 0},
+		{"invalid date", Date, "bad", svn.NodeNone, "", svn.ErrBadDate},
+		{"date on file", Date, "bad", svn.NodeFile, "", svn.ErrBadPropKind},
+		{"mergeinfo on file", Mergeinfo, "/path:1,2", svn.NodeFile, "/path:1-2", 0},
+		{"bad mergeinfo", Mergeinfo, "/path:2-1", svn.NodeDir, "", svn.ErrMergeinfoParseError},
 		{"log", Log, "message\r\n", svn.NodeNone, "message\n", 0},
 		{"log adds newline", Log, "message", svn.NodeNone, "message\n", 0},
 		{"file prop on dir", Executable, "*", svn.NodeDir, "", svn.ErrBadPropKind},
@@ -82,6 +87,8 @@ func TestComplexPropertyValidation(t *testing.T) {
 	valid := []struct{ name, value string }{
 		{Mergeinfo, "/trunk:1-4,7*"},
 		{Externals, "-r 12 https://example.com/repo@14 vendor/repo"},
+		{Externals, "# comment\n-r12 vendor https://example.com/repo@14"},
+		{AutoProps, "*.sh = svn:executable; ;"},
 		{AutoProps, "*.txt = svn:eol-style=native;svn:mime-type=text/plain"},
 		{Ignore, "*.o\nbuild"},
 	}
@@ -95,7 +102,11 @@ func TestComplexPropertyValidation(t *testing.T) {
 		{Mergeinfo, "/trunk:4-1"},
 		{Externals, "only-one-field"},
 		{Externals, "-r nope https://example.com/repo target"},
+		{Externals, "-r1 -r"},
+		{Externals, "vendor https://example.com/repo@bad"},
+		{Externals, "vendor https:/repo"},
 		{AutoProps, "*.txt"},
+		{AutoProps, "*.txt = ok; bad name=value"},
 		{AutoProps, "*.txt = svn:mime-type=not-a-mime"},
 	}
 	for _, test := range invalid {
