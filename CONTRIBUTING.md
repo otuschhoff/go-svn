@@ -54,6 +54,7 @@ make benchmark
 ## Pull Requests
 
 - Keep pull requests scoped to a single feature, bug fix, or refactor.
+- Keep pull-request diffs small enough to remain well below GitHub's 300-file patch limit. GitHub limits the patch API used by the configured diff-only lint and review automation, so a patch spanning more than 300 files can trigger fallback to a full-tree lint or prevent lint from comparing the PR correctly. Splitting repository-wide cleanup into focused PRs is preferred because this has historically been the least disruptive way to separate lint-only changes, behavior fixes, tests, and refactors for review.
 - Include tests that would fail without your change, and verify `make check` passes.
 - Document user-facing or embedder-facing changes in `README.md`, `docs/`, and `CHANGELOG.md`.
 
