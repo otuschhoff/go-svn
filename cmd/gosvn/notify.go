@@ -40,20 +40,25 @@ func (cmd *command) notify(event notify.Notify) {
 		}
 	}
 	event.Path = displayPath(event.Path)
-	switch event.Action {
-	case notify.ActionUpdateAdd, notify.ActionUpdateDelete, notify.ActionUpdateUpdate, notify.ActionUpdateReplace, notify.ActionUpdateShadowed:
-		cmd.updateChanged = true
-	}
 	if event.Copied && event.Kind == svn.NodeDir && (event.Action == notify.ActionCommitAdded || event.Action == notify.ActionCommitReplaced) && cmd.shallowCopyDepth >= svn.DepthEmpty && cmd.shallowCopyDepth < svn.DepthInfinity {
 		defer fmt.Fprintf(cmd.stdout, "%s: The depth of this commit is '%s', but copies are always performed recursively in the repository.\n", diagnosticName(), cmd.shallowCopyDepth)
 		cmd.shallowCopyDepth = svn.DepthInfinity
 	}
+	cmd.printNotification(event)
+}
+
+func (cmd *command) printNotification(event notify.Notify) {
 	switch event.Action {
+	case notify.ActionUpdateCompleted, notify.ActionStatusCompleted, notify.ActionBlameRevision,
+		notify.ActionFailedLock, notify.ActionFailedUnlock, notify.ActionPatchHunk, notify.ActionResolvedText:
+		// These events have no standalone line in the generic notifier.
+		return
 	case notify.ActionUpdateBrokenLock:
 		fmt.Fprintf(cmd.stdout, "B    %s\n", event.Path)
 	case notify.ActionURLRedirect:
 		fmt.Fprintf(cmd.stdout, "Redirecting to URL '%s':\n", event.Path)
 	case notify.ActionUpdateShadowed:
+		cmd.updateChanged = true
 		fmt.Fprintf(cmd.stdout, "   %c %s\n", event.ContentState, event.Path)
 	case notify.ActionMoveBroken:
 		fmt.Fprintf(cmd.stdout, "Breaking move with source path '%s'\n", event.Path)
@@ -75,15 +80,7 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionExternalBegin:
 		fmt.Fprintf(cmd.stdout, "\nFetching external item into '%s':\n", event.Path)
 	case notify.ActionExternalEnd:
-		switch {
-		case event.Copied:
-			fmt.Fprintf(cmd.stdout, "Checked out external at revision %d.\n\n", event.Revision)
-		case cmd.updateChanged:
-			fmt.Fprintf(cmd.stdout, "Updated external to revision %d.\n\n", event.Revision)
-		default:
-			fmt.Fprintf(cmd.stdout, "External at revision %d.\n\n", event.Revision)
-		}
-		cmd.updateChanged = false
+		cmd.notifyExternalEnd(event)
 	case notify.ActionExternalRemoved:
 		cmd.updateChanged = true
 		fmt.Fprintf(cmd.stdout, "Removed external '%s'\n", event.Path)
@@ -91,59 +88,25 @@ func (cmd *command) notify(event notify.Notify) {
 			fmt.Fprintf(cmd.stdout, "Left local modifications as '%s'\n", event.Path)
 		}
 	case notify.ActionUpdateAdd:
+		cmd.updateChanged = true
 		fmt.Fprintf(cmd.stdout, "A    %s\n", event.Path)
 	case notify.ActionUpdateDelete:
+		cmd.updateChanged = true
 		fmt.Fprintf(cmd.stdout, "D    %s\n", event.Path)
 	case notify.ActionUpdateUpdate:
-		text, prop := event.ContentState, event.PropertyState
-		if text == 0 && prop == 0 {
-			text = 'U'
-		}
-		if text == 0 {
-			text = ' '
-		}
-		if prop == 0 {
-			prop = ' '
-		}
-		fmt.Fprintf(cmd.stdout, "%c%c   %s\n", text, prop, event.Path)
+		cmd.updateChanged = true
+		cmd.notifyUpdate(event)
 	case notify.ActionUpdateReplace:
+		cmd.updateChanged = true
 		fmt.Fprintf(cmd.stdout, "R    %s\n", event.Path)
 	case notify.ActionCommitAdded:
-		if event.Revision == 0 {
-			if props.IsBinaryMIMEType(event.MimeType) {
-				fmt.Fprintf(cmd.stdout, "A  (bin)  %s\n", event.Path)
-			} else {
-				fmt.Fprintf(cmd.stdout, "A         %s\n", event.Path)
-			}
-		} else if !event.Revision.IsValid() {
-			if props.IsBinaryMIMEType(event.MimeType) {
-				fmt.Fprintf(cmd.stdout, "Adding  (bin)  %s\n", event.Path)
-			} else {
-				fmt.Fprintf(cmd.stdout, "Adding         %s\n", event.Path)
-			}
-		}
+		cmd.notifyCommitAdded(event)
 	case notify.ActionCommitDeleted:
-		switch {
-		case event.Copied && event.Revision > 0:
-			fmt.Fprintf(cmd.stdout, "Deleting copy of      %s\n", event.Path)
-		case event.Revision == 0:
-			fmt.Fprintf(cmd.stdout, "D         %s\n", event.Path)
-		case !event.Revision.IsValid():
-			fmt.Fprintf(cmd.stdout, "Deleting       %s\n", event.Path)
-		}
+		cmd.notifyCommitDeleted(event)
 	case notify.ActionCommitModified:
-		if event.Copied && event.Revision > 0 {
-			fmt.Fprintf(cmd.stdout, "Sending copy of       %s\n", event.Path)
-		} else {
-			fmt.Fprintf(cmd.stdout, "Sending        %s\n", event.Path)
-		}
+		cmd.notifyCommitChange(event, "Sending")
 	case notify.ActionCommitReplaced:
-		if event.Copied && event.Revision > 0 {
-			fmt.Fprintf(cmd.stdout, "Replacing copy of     %s\n", event.Path)
-		} else {
-			fmt.Fprintf(cmd.stdout, "Replacing      %s\n", event.Path)
-		}
-
+		cmd.notifyCommitChange(event, "Replacing")
 	case notify.ActionCommitPostfixTxdelta:
 		if !event.Revision.IsValid() {
 			cmd.commitDeltas++
@@ -182,50 +145,117 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionTreeConflict:
 		fmt.Fprintf(cmd.stdout, "   C %s\n", event.Path)
 	case notify.ActionSkip:
-		if event.SkipReason != "" {
-			fmt.Fprintf(cmd.stdout, "Skipped '%s' -- %s\n", event.Path, event.SkipReason)
-			break
-		}
-		switch event.ContentState {
-		case 'W':
-			fmt.Fprintf(cmd.stdout, "Skipped '%s' -- An obstructing working copy was found\n", event.Path)
-		case '!':
-			fmt.Fprintf(cmd.stdout, "Skipped missing target: '%s'\n", event.Path)
-		case '~':
-			fmt.Fprintf(cmd.stdout, "Skipped '%s' -- obstructed by unversioned node\n", event.Path)
-		case 'C':
-			fmt.Fprintf(cmd.stdout, "Skipped '%s' -- Node remains in conflict\n", event.Path)
-		default:
-			fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", event.Path)
-		}
+		cmd.notifySkip(event)
 	case notify.ActionMergeElide:
 		fmt.Fprintf(cmd.stdout, "--- Eliding mergeinfo from '%s':\n", event.Path)
 	case notify.ActionMergeBegin, notify.ActionForeignMergeBegin, notify.ActionMergeRecordBegin:
-		verb, record, span := "Merging", "merge", "differences between repository URLs"
-		if r := event.MergeRange; r != nil {
-			first, last := r.Start.Number+1, r.End.Number
-			if r.Start.Number > r.End.Number {
-				verb, record = "Reverse-merging", "reverse merge"
-				first, last = r.Start.Number, r.End.Number+1
-			}
-			span = fmt.Sprintf("r%d", first)
-			if first != last {
-				span += fmt.Sprintf(" through r%d", last)
-			}
-		}
-		if event.Action == notify.ActionForeignMergeBegin {
-			if event.MergeRange == nil {
-				span = "differences between foreign repository URLs"
-			} else {
-				verb += " (from foreign repository)"
-			}
-		}
-		if event.Action == notify.ActionMergeRecordBegin {
-			verb = "Recording mergeinfo for " + record + " of"
-			if event.MergeRange == nil {
-				verb, span = "Recording mergeinfo for merge", "between repository URLs"
-			}
-		}
-		fmt.Fprintf(cmd.stdout, "--- %s %s into '%s':\n", verb, span, event.Path)
+		cmd.notifyMergeBegin(event)
 	}
+}
+
+func (cmd *command) notifyCommitChange(event notify.Notify, action string) {
+	if event.Copied && event.Revision > 0 {
+		fmt.Fprintf(cmd.stdout, "%-22s%s\n", action+" copy of", event.Path)
+	} else {
+		fmt.Fprintf(cmd.stdout, "%-15s%s\n", action, event.Path)
+	}
+}
+
+func (cmd *command) notifyCommitAdded(event notify.Notify) {
+	action := "Adding"
+	if event.Revision == 0 {
+		action = "A"
+	} else if event.Revision.IsValid() {
+		return
+	}
+	if props.IsBinaryMIMEType(event.MimeType) {
+		fmt.Fprintf(cmd.stdout, "%s  (bin)  %s\n", action, event.Path)
+	} else {
+		fmt.Fprintf(cmd.stdout, "%s         %s\n", action, event.Path)
+	}
+}
+
+func (cmd *command) notifyExternalEnd(event notify.Notify) {
+	switch {
+	case event.Copied:
+		fmt.Fprintf(cmd.stdout, "Checked out external at revision %d.\n\n", event.Revision)
+	case cmd.updateChanged:
+		fmt.Fprintf(cmd.stdout, "Updated external to revision %d.\n\n", event.Revision)
+	default:
+		fmt.Fprintf(cmd.stdout, "External at revision %d.\n\n", event.Revision)
+	}
+	cmd.updateChanged = false
+}
+
+func (cmd *command) notifyUpdate(event notify.Notify) {
+	text, prop := event.ContentState, event.PropertyState
+	if text == 0 && prop == 0 {
+		text = 'U'
+	}
+	if text == 0 {
+		text = ' '
+	}
+	if prop == 0 {
+		prop = ' '
+	}
+	fmt.Fprintf(cmd.stdout, "%c%c   %s\n", text, prop, event.Path)
+}
+
+func (cmd *command) notifyCommitDeleted(event notify.Notify) {
+	switch {
+	case event.Copied && event.Revision > 0:
+		fmt.Fprintf(cmd.stdout, "Deleting copy of      %s\n", event.Path)
+	case event.Revision == 0:
+		fmt.Fprintf(cmd.stdout, "D         %s\n", event.Path)
+	case !event.Revision.IsValid():
+		fmt.Fprintf(cmd.stdout, "Deleting       %s\n", event.Path)
+	}
+}
+
+func (cmd *command) notifySkip(event notify.Notify) {
+	if event.SkipReason != "" {
+		fmt.Fprintf(cmd.stdout, "Skipped '%s' -- %s\n", event.Path, event.SkipReason)
+		return
+	}
+	switch event.ContentState {
+	case 'W':
+		fmt.Fprintf(cmd.stdout, "Skipped '%s' -- An obstructing working copy was found\n", event.Path)
+	case '!':
+		fmt.Fprintf(cmd.stdout, "Skipped missing target: '%s'\n", event.Path)
+	case '~':
+		fmt.Fprintf(cmd.stdout, "Skipped '%s' -- obstructed by unversioned node\n", event.Path)
+	case 'C':
+		fmt.Fprintf(cmd.stdout, "Skipped '%s' -- Node remains in conflict\n", event.Path)
+	default:
+		fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", event.Path)
+	}
+}
+
+func (cmd *command) notifyMergeBegin(event notify.Notify) {
+	verb, record, span := "Merging", "merge", "differences between repository URLs"
+	if r := event.MergeRange; r != nil {
+		first, last := r.Start.Number+1, r.End.Number
+		if r.Start.Number > r.End.Number {
+			verb, record = "Reverse-merging", "reverse merge"
+			first, last = r.Start.Number, r.End.Number+1
+		}
+		span = fmt.Sprintf("r%d", first)
+		if first != last {
+			span += fmt.Sprintf(" through r%d", last)
+		}
+	}
+	if event.Action == notify.ActionForeignMergeBegin {
+		if event.MergeRange == nil {
+			span = "differences between foreign repository URLs"
+		} else {
+			verb += " (from foreign repository)"
+		}
+	}
+	if event.Action == notify.ActionMergeRecordBegin {
+		verb = "Recording mergeinfo for " + record + " of"
+		if event.MergeRange == nil {
+			verb, span = "Recording mergeinfo for merge", "between repository URLs"
+		}
+	}
+	fmt.Fprintf(cmd.stdout, "--- %s %s into '%s':\n", verb, span, event.Path)
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -14,7 +15,7 @@ func (cmd *command) relocate(ctx context.Context, args []string) error {
 	f := newFlagSet("relocate", cmd.stderr)
 	ignore := f.Bool("ignore-externals", false, "ignore externals")
 	if err := f.Parse(args); err != nil {
-		return err
+		return errctx.Wrap("parse relocate flags", err)
 	}
 	return cmd.relocateTargets(ctx, f.Args(), *ignore)
 }
@@ -34,7 +35,7 @@ func (cmd *command) relocateTargets(ctx context.Context, args []string, ignore b
 			return svn.ErrCLArgParsingError
 		}
 		if err := cmd.client.RelocatePrefix(ctx, p, from, to, ignore); err != nil {
-			return err
+			return errctx.Wrap("relocate working copy", err)
 		}
 	}
 	return nil
@@ -50,7 +51,7 @@ func (cmd *command) mergeinfo(ctx context.Context, args []string) error {
 	incremental := f.Bool("incremental", false, "omit separator")
 	depth := depthFlag(f, svn.DepthUnknown)
 	if err := f.Parse(args); err != nil {
-		return err
+		return errctx.Wrap("parse mergeinfo flags", err)
 	}
 	if f.NArg() < 1 || f.NArg() > 2 || !*log && (*verbose || *quiet || *incremental) {
 		return svn.ErrCLArgParsingError
@@ -65,62 +66,79 @@ func (cmd *command) mergeinfo(ctx context.Context, args []string) error {
 		}
 		summary, err := cmd.client.MergeSummary(ctx, source, target)
 		if err != nil {
-			return err
+			return errctx.Wrap("read merge summary", err)
 		}
 		cmd.printSummary(summary, !isURL(target))
 		return nil
 	}
-	if *depth == svn.DepthFiles || *depth == svn.DepthImmediates {
-		return svn.ErrCLArgParsingError
+	entries, err := cmd.mergeinfoEntries(ctx, source, target, *show, *r, *depth)
+	if err != nil {
+		return err
 	}
-	if *show != "merged" && *show != "eligible" {
-		return svn.ErrCLArgParsingError
+	cmd.printMergeinfoEntries(entries, *log, *verbose, *quiet, *incremental)
+	return nil
+}
+
+func (cmd *command) printMergeinfoEntries(entries []*svn.LogEntry, log, verbose, quiet, incremental bool) {
+	for _, e := range entries {
+		if log {
+			printLog(cmd.stdout, e, verbose, quiet)
+			continue
+		}
+		suffix := ""
+		if e.NonInheritable {
+			suffix = "*"
+		}
+		fmt.Fprintf(cmd.stdout, "r%d%s\n", e.Revision, suffix)
 	}
-	start, end := svn.Revnum(1), svn.InvalidRevnum
-	if *r != "" {
-		a, b, err := parseRevisionRange(*r)
-		if err != nil {
-			return err
-		}
-		start, err = cmd.client.ResolveRevision(ctx, source, a)
-		if err != nil {
-			return err
-		}
-		end = start
-		if b.Kind != svn.RevisionUnspecified {
-			end, err = cmd.client.ResolveRevision(ctx, source, b)
-			if err != nil {
-				return err
-			}
-		}
+	if log && !incremental {
+		fmt.Fprintln(cmd.stdout, strings.Repeat("-", 72))
+	}
+}
+
+func (cmd *command) mergeinfoEntries(ctx context.Context, source, target, show, revision string, depth svn.Depth) ([]*svn.LogEntry, error) {
+	if depth == svn.DepthFiles || depth == svn.DepthImmediates {
+		return nil, svn.ErrCLArgParsingError
+	}
+	if show != "merged" && show != "eligible" {
+		return nil, svn.ErrCLArgParsingError
+	}
+	start, end, err := cmd.mergeinfoRange(ctx, source, revision)
+	if err != nil {
+		return nil, err
 	}
 	reverse := end.IsValid() && start > end
 	if reverse {
 		start, end = end, start
 	}
 	var entries []*svn.LogEntry
-	err := cmd.client.MergeinfoLogDepth(ctx, source, target, svn.Revision{}, *show == "merged", start, end, *depth, func(e *svn.LogEntry) error { entries = append(entries, e); return nil })
+	err = cmd.client.MergeinfoLogDepth(ctx, source, target, svn.Revision{}, show == "merged", start, end, depth, func(e *svn.LogEntry) error { entries = append(entries, e); return nil })
 	if err != nil {
-		return err
+		return nil, errctx.Wrap("read mergeinfo revisions", err)
 	}
 	if !reverse {
 		slices.Reverse(entries)
 	}
-	for _, e := range entries {
-		if *log {
-			printLog(cmd.stdout, e, *verbose, *quiet)
-		} else {
-			suffix := ""
-			if e.NonInheritable {
-				suffix = "*"
-			}
-			fmt.Fprintf(cmd.stdout, "r%d%s\n", e.Revision, suffix)
-		}
+	return entries, nil
+}
+
+func (cmd *command) mergeinfoRange(ctx context.Context, source, revision string) (svn.Revnum, svn.Revnum, error) {
+	if revision == "" {
+		return 1, svn.InvalidRevnum, nil
 	}
-	if *log && !*incremental {
-		fmt.Fprintln(cmd.stdout, strings.Repeat("-", 72))
+	a, b, err := parseRevisionRange(revision)
+	if err != nil {
+		return 0, 0, err
 	}
-	return nil
+	start, err := cmd.client.ResolveRevision(ctx, source, a)
+	if err != nil {
+		return 0, 0, errctx.Wrap("resolve mergeinfo start revision", err)
+	}
+	if b.Kind == svn.RevisionUnspecified {
+		return start, start, nil
+	}
+	end, err := cmd.client.ResolveRevision(ctx, source, b)
+	return start, end, errctx.Wrap("resolve mergeinfo end revision", err)
 }
 
 func (cmd *command) printSummary(s client.MergeSummary, local bool) {

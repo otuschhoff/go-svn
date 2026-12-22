@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 )
@@ -18,14 +19,14 @@ func (cmd *command) patch(ctx context.Context, args []string) error {
 	flags.BoolVar(&o.ReverseDiff, "reverse-diff", false, "apply in reverse")
 	flags.BoolVar(&o.IgnoreWhitespace, "ignore-whitespace", false, "ignore whitespace when matching")
 	if err := flags.Parse(args); err != nil {
-		return err
+		return errctx.Wrap("parse patch flags", err)
 	}
 	if flags.NArg() < 1 || flags.NArg() > 2 {
 		return fmt.Errorf("patch requires a patch file and optional working copy directory")
 	}
 	for _, arg := range flags.Args() {
 		if isURL(arg) || strings.HasPrefix(arg, "^/") {
-			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a local path", arg))
+			return &svn.Error{Code: svn.ErrCLArgParsingError, Message: fmt.Sprintf("'%s' is not a local path", arg)}
 		}
 	}
 	target := "."
@@ -38,12 +39,12 @@ func (cmd *command) patch(ctx context.Context, args []string) error {
 	if err == nil {
 		summary()
 	}
-	return err
+	return errctx.Wrap("apply patch", err)
 }
 
 func (cmd *command) patchNotify(n notify.Notify) {
 	path := displayPath(n.Path)
-	switch n.Action {
+	switch n.Action { //nolint:exhaustive // All non-skip, non-hunk notifications use the same two-column patch status.
 	case notify.ActionSkip:
 		switch n.SkipReason {
 		case "missing":

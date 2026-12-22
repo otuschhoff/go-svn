@@ -498,8 +498,8 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				}
 				runCLI(t, "diff", "-r1", w)
 				runCLI(t, "revert", file)
-				if data, err := os.ReadFile(file); err != nil || string(data) != "a\n" {
-					t.Fatalf("%q %v", data, err)
+				if data := readCLIFile(t, file); string(data) != "a\n" {
+					t.Fatalf("%q", data)
 				}
 			case "propPeg":
 				if got := runCLI(t, "pl", "-v", url+"/src@1"); strings.Contains(got, "p\n") {
@@ -542,8 +542,8 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				if got := runCLI(t, "pl", "-v", filepath.Join(headers, "a.h")); strings.Contains(got, "svn:mime-type") || !strings.Contains(got, "custom:lang") {
 					t.Fatal(got)
 				}
-				if data, err := os.ReadFile(filepath.Join(headers, "a.h")); err != nil || string(data) != "one\ntwo\n" {
-					t.Fatalf("%q %v", data, err)
+				if data := readCLIFile(t, filepath.Join(headers, "a.h")); string(data) != "one\ntwo\n" {
+					t.Fatalf("%q", data)
 				}
 				if _, err := os.Stat(filepath.Join(headers, "a.o")); !os.IsNotExist(err) {
 					t.Fatal(err)
@@ -578,7 +578,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				if _, err := client.New(nil).Checkout(ctx, url, w, 1, wc.UpdateOptions{Depth: svn.DepthEmpty}); !errors.Is(err, svn.ErrClientModified) {
 					t.Fatalf("unversioned crop: %v", err)
 				}
-				if data, _ := os.ReadFile(a + ".local"); string(data) != "unversioned" {
+				if data := readCLIFile(t, a+".local"); string(data) != "unversioned" {
 					t.Fatal("lost unversioned child")
 				}
 			case "targetDelete":
@@ -609,7 +609,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 			case "recheckout":
 				write(b, "local")
 				runCLI(t, "co", url, w)
-				if data, _ := os.ReadFile(b); string(data) != "local" {
+				if data := readCLIFile(t, b); string(data) != "local" {
 					t.Fatal(string(data))
 				}
 			case "pegCheckout":
@@ -816,8 +816,8 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				if run(ctx, []string{"--non-interactive", "up", "-r1", w}, strings.NewReader(""), &stdout, &stderr) == 0 {
 					t.Fatal("external overwrote a versioned file")
 				}
-				if data, err := os.ReadFile(a); err != nil || string(data) != "a\n" {
-					t.Fatalf("%q %v", data, err)
+				if data := readCLIFile(t, a); string(data) != "a\n" {
+					t.Fatalf("%q", data)
 				}
 			case "restore":
 				if err := os.Remove(a); err != nil {
@@ -826,8 +826,8 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				if got := runCLI(t, "up", "-r1", a); !strings.Contains(got, "Restored '"+a+"'") {
 					t.Fatal(got)
 				}
-				if data, err := os.ReadFile(a); err != nil || string(data) != "a\n" {
-					t.Fatalf("restored %q %v", data, err)
+				if data := readCLIFile(t, a); string(data) != "a\n" {
+					t.Fatalf("restored %q", data)
 				}
 			case "ignore":
 				dir := filepath.Join(w, "new")
@@ -944,6 +944,15 @@ func TestCLIURLMutationMatrix(t *testing.T) {
 	if got := runCLI(t, "delete", "-m", "delete", rootURL+"/trunk/copied"); !strings.Contains(got, "Committed revision 3.") {
 		t.Fatalf("delete=%q", got)
 	}
+}
+
+func readCLIFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path) //nolint:gosec // CLI fixtures are test-selected files in temporary working copies.
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
 
 func runCLI(t *testing.T, args ...string) string {

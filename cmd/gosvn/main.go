@@ -1,3 +1,4 @@
+// Command gosvn provides the Subversion command-line client.
 package main
 
 import (
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 	"github.com/otuschhoff/go-svn/wc"
@@ -213,11 +215,7 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 	quiet := flags.Bool("quiet", false, "show only locally modified items")
 	flags.BoolVar(quiet, "q", false, "show only locally modified items")
 	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	targets := flags.Args()
-	if len(targets) == 0 {
-		targets = []string{"."}
+		return errctx.Wrap("parse status flags", err)
 	}
 	rev, err := parseRevision(*revision)
 	if err != nil {
@@ -227,150 +225,29 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 		return errors.New("--revision (-r) option valid only with --show-updates (-u) option")
 	}
 	if *incremental && !*xmlOutput {
-		return svn.NewError(svn.ErrCLArgParsingError, "'incremental' option only valid in XML mode")
+		return &svn.Error{Code: svn.ErrCLArgParsingError, Message: "'incremental' option only valid in XML mode"}
 	}
-	groups := map[string][]*wc.Status{}
-	result := statusXML{}
 	count, summarize := cmd.conflictSummary()
-	for _, target := range targets {
-		targetAbs, err := filepath.Abs(target)
-		if err != nil {
+	report := statusReport{
+		out: cmd.stdout, quiet: *quiet, xmlOutput: *xmlOutput, count: count,
+		filters: filters, groups: map[string][]*wc.Status{},
+		options: wc.StatusOptions{Config: cmd.client.Callbacks.Config, Depth: *depth, Verbose: *verbose, ShowUpdates: *updates, NoIgnore: *noIgnore, IncludeExternals: !*ignoreExternals},
+	}
+	for _, target := range defaultTargets(flags.Args()) {
+		if err := cmd.statusTarget(ctx, target, rev, &report); err != nil {
 			return err
 		}
-		var statuses []*wc.Status
-		type externalStatus struct {
-			path    string
-			against svn.Revnum
-			entries []*wc.Status
-		}
-		var externals []externalStatus
-		against, err := cmd.client.Status(ctx, target, rev, wc.StatusOptions{Config: cmd.client.Callbacks.Config, ExternalStatus: func(p string, r svn.Revnum) {
-			if *xmlOutput {
-				return
-			}
-			group := externalStatus{path: displayPath(p), against: r}
-			for len(statuses) > 0 {
-				s := statuses[len(statuses)-1]
-				if s.NodeStatus == wc.StatusExternal || s.Path != group.path && !strings.HasPrefix(s.Path, group.path+string(filepath.Separator)) {
-					break
-				}
-				group.entries = append(group.entries, s)
-				statuses = statuses[:len(statuses)-1]
-			}
-			externals = append(externals, group)
-		}, Depth: *depth, Verbose: *verbose, ShowUpdates: *updates, NoIgnore: *noIgnore, IncludeExternals: !*ignoreExternals}, func(status *wc.Status) error {
-			if len(filters) > 0 && !slices.Contains(filters, status.Changelist) {
-				return nil
-			}
-			copy := *status
-			rel, err := filepath.Rel(targetAbs, status.Path)
-			if err != nil {
-				return err
-			}
-			copy.Path = filepath.Join(target, rel)
-			for _, partner := range []*string{&copy.MovedFrom, &copy.MovedTo} {
-				if *partner == "" {
-					continue
-				}
-				if rel, err := filepath.Rel(targetAbs, *partner); err == nil {
-					if filepath.IsLocal(rel) {
-						*partner = filepath.Join(target, rel)
-					} else {
-						*partner = rel
-					}
-				}
-			}
-			if copy.Changelist != "" {
-				groups[copy.Changelist] = append(groups[copy.Changelist], &copy)
-			} else {
-				statuses = append(statuses, &copy)
-			}
-			return nil
-		})
-		if errors.Is(err, svn.ErrWCPathNotFound) {
-			fmt.Fprintf(cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n", diagnosticName(), targetAbs)
-			continue
-		}
-		if errors.Is(err, svn.ErrWCNotWorkingCopy) {
-			fmt.Fprintf(cmd.stderr, "%s: warning: W155007: '%s' is not a working copy\n", diagnosticName(), targetAbs)
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		sort.SliceStable(statuses, func(i, j int) bool {
-			if *updates && statuses[i].Path != statuses[j].Path && (statuses[i].Path == target || statuses[j].Path == target) {
-				return statuses[j].Path == target
-			}
-			return statuses[i].Path < statuses[j].Path
-		})
-		targetXML := statusXMLTarget{Path: target}
-		printEntry := func(status *wc.Status) {
-			if *quiet && !status.Conflicted && (status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusNone || status.NodeStatus == wc.StatusExternal && !*verbose && status.RepositoryStatus == wc.StatusNone) {
-				return
-			}
-			if *xmlOutput {
-				targetXML.Entries = append(targetXML.Entries, makeStatusXMLEntry(status))
-			} else {
-				printStatus(cmd.stdout, status, *verbose, *updates)
-				if c := status.Conflict; c != nil {
-					if c.Tree {
-						count(notify.Notify{Action: notify.ActionTreeConflict})
-					}
-					n := notify.Notify{Action: notify.ActionUpdateUpdate}
-					if c.Text {
-						n.ContentState = 'C'
-					}
-					if c.Property {
-						n.PropertyState = 'C'
-					}
-					count(n)
-				}
-			}
-		}
-		for _, status := range statuses {
-			printEntry(status)
-		}
-		if *updates {
-			targetXML.Against = &commitXML{Revision: against}
-			if !*xmlOutput {
-				fmt.Fprintf(cmd.stdout, "Status against revision: %6d\n", against)
-			}
-		}
-		for _, ext := range externals {
-			fmt.Fprintf(cmd.stdout, "\nPerforming status on external item at '%s':\n", ext.path)
-			for i := len(ext.entries) - 1; i >= 0; i-- {
-				printEntry(ext.entries[i])
-			}
-			if *updates {
-				fmt.Fprintf(cmd.stdout, "Status against revision: %6d\n", ext.against)
-			}
-		}
-		result.Targets = append(result.Targets, targetXML)
 	}
-	for _, name := range slices.Sorted(maps.Keys(groups)) {
-		group := statusXMLGroup{Name: name}
-		if !*xmlOutput {
-			fmt.Fprintf(cmd.stdout, "\n--- Changelist '%s':\n", name)
-		}
-		for _, status := range groups[name] {
-			if *xmlOutput {
-				group.Entries = append(group.Entries, makeStatusXMLEntry(status))
-			} else {
-				printStatus(cmd.stdout, status, *verbose, *updates)
-			}
-		}
-		result.Groups = append(result.Groups, group)
-	}
+	report.writeGroups()
 	if *incremental {
 		encoder := xml.NewEncoder(cmd.stdout)
-		if err := encoder.Encode(result.Targets); err != nil {
-			return err
+		if err := encoder.Encode(report.result.Targets); err != nil {
+			return errctx.Wrap("encode status targets", err)
 		}
-		return encoder.Encode(result.Groups)
+		return errctx.Wrap("encode status changelists", encoder.Encode(report.result.Groups))
 	}
 	if *xmlOutput {
-		return writeXML(cmd.stdout, result)
+		return writeXML(cmd.stdout, report.result)
 	}
 	if !*quiet {
 		summarize()
@@ -378,11 +255,182 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 	return nil
 }
 
+// Changelists are shared across targets and printed after all target entries.
+type statusReport struct {
+	out              io.Writer
+	quiet, xmlOutput bool
+	count            notify.Func
+	filters          stringListFlag
+	groups           map[string][]*wc.Status
+	options          wc.StatusOptions
+	result           statusXML
+}
+
+type targetStatus struct {
+	path, absolute string
+	entries        []*wc.Status
+	externals      []externalStatus
+}
+
+type externalStatus struct {
+	path    string
+	against svn.Revnum
+	entries []*wc.Status
+}
+
+func (cmd *command) statusTarget(ctx context.Context, target string, rev svn.Revision, report *statusReport) error {
+	absolute, err := filepath.Abs(target)
+	if err != nil {
+		return errctx.Wrap("resolve status target", err)
+	}
+	t := targetStatus{path: target, absolute: absolute}
+	options := report.options
+	if !report.xmlOutput {
+		options.ExternalStatus = t.finishExternal
+	}
+	against, err := cmd.client.Status(ctx, target, rev, options, func(status *wc.Status) error {
+		return t.collect(report, status)
+	})
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		fmt.Fprintf(cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n", diagnosticName(), absolute)
+		return nil
+	}
+	if errors.Is(err, svn.ErrWCNotWorkingCopy) {
+		fmt.Fprintf(cmd.stderr, "%s: warning: W155007: '%s' is not a working copy\n", diagnosticName(), absolute)
+		return nil
+	}
+	if err != nil {
+		return errctx.Wrap("read working copy status", err)
+	}
+	report.writeTarget(&t, against)
+	return nil
+}
+
+func (t *targetStatus) collect(report *statusReport, status *wc.Status) error {
+	if len(report.filters) > 0 && !slices.Contains(report.filters, status.Changelist) {
+		return nil
+	}
+	entry := *status
+	rel, err := filepath.Rel(t.absolute, status.Path)
+	if err != nil {
+		return errctx.Wrap("relativize status path", err)
+	}
+	entry.Path = filepath.Join(t.path, rel)
+	entry.MovedFrom = t.movePath(entry.MovedFrom)
+	entry.MovedTo = t.movePath(entry.MovedTo)
+	if entry.Changelist != "" {
+		report.groups[entry.Changelist] = append(report.groups[entry.Changelist], &entry)
+	} else {
+		t.entries = append(t.entries, &entry)
+	}
+	return nil
+}
+
+func (t *targetStatus) movePath(path string) string {
+	if path == "" {
+		return ""
+	}
+	rel, err := filepath.Rel(t.absolute, path)
+	if err != nil {
+		return path
+	}
+	if filepath.IsLocal(rel) {
+		return filepath.Join(t.path, rel)
+	}
+	return rel
+}
+
+// The client signals each external after visiting its children. Peel those
+// entries off the tail, leaving the external marker on the parent target.
+func (t *targetStatus) finishExternal(path string, against svn.Revnum) {
+	group := externalStatus{path: displayPath(path), against: against}
+	for len(t.entries) > 0 {
+		s := t.entries[len(t.entries)-1]
+		if s.NodeStatus == wc.StatusExternal || s.Path != group.path && !strings.HasPrefix(s.Path, group.path+string(filepath.Separator)) {
+			break
+		}
+		group.entries = append(group.entries, s)
+		t.entries = t.entries[:len(t.entries)-1]
+	}
+	t.externals = append(t.externals, group)
+}
+
+func (r *statusReport) writeTarget(t *targetStatus, against svn.Revnum) {
+	statuses, target := t.entries, t.path
+	sort.SliceStable(statuses, func(i, j int) bool {
+		if r.options.ShowUpdates && statuses[i].Path != statuses[j].Path && (statuses[i].Path == target || statuses[j].Path == target) {
+			return statuses[j].Path == target
+		}
+		return statuses[i].Path < statuses[j].Path
+	})
+	targetXML := statusXMLTarget{Path: target}
+	for _, status := range statuses {
+		r.writeEntry(&targetXML, status)
+	}
+	if r.options.ShowUpdates {
+		targetXML.Against = &commitXML{Revision: against}
+		if !r.xmlOutput {
+			fmt.Fprintf(r.out, "Status against revision: %6d\n", against)
+		}
+	}
+	for _, ext := range t.externals {
+		fmt.Fprintf(r.out, "\nPerforming status on external item at '%s':\n", ext.path)
+		for i := len(ext.entries) - 1; i >= 0; i-- {
+			r.writeEntry(&targetXML, ext.entries[i])
+		}
+		if r.options.ShowUpdates {
+			fmt.Fprintf(r.out, "Status against revision: %6d\n", ext.against)
+		}
+	}
+	r.result.Targets = append(r.result.Targets, targetXML)
+}
+
+func (r *statusReport) writeEntry(target *statusXMLTarget, status *wc.Status) {
+	if r.quiet && !status.Conflicted && (status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusNone || status.NodeStatus == wc.StatusExternal && !r.options.Verbose && status.RepositoryStatus == wc.StatusNone) {
+		return
+	}
+	if r.xmlOutput {
+		target.Entries = append(target.Entries, makeStatusXMLEntry(status))
+		return
+	}
+	printStatus(r.out, status, r.options.Verbose, r.options.ShowUpdates)
+	if c := status.Conflict; c != nil {
+		if c.Tree {
+			r.count(notify.Notify{Action: notify.ActionTreeConflict})
+		}
+		n := notify.Notify{Action: notify.ActionUpdateUpdate}
+		if c.Text {
+			n.ContentState = 'C'
+		}
+		if c.Property {
+			n.PropertyState = 'C'
+		}
+		r.count(n)
+	}
+}
+
+func (r *statusReport) writeGroups() {
+	for _, name := range slices.Sorted(maps.Keys(r.groups)) {
+		group := statusXMLGroup{Name: name}
+		if !r.xmlOutput {
+			fmt.Fprintf(r.out, "\n--- Changelist '%s':\n", name)
+		}
+		for _, status := range r.groups[name] {
+			if r.xmlOutput {
+				group.Entries = append(group.Entries, makeStatusXMLEntry(status))
+			} else {
+				printStatus(r.out, status, r.options.Verbose, r.options.ShowUpdates)
+			}
+		}
+		r.result.Groups = append(r.result.Groups, group)
+	}
+}
+
 func depthFlag(flags *flag.FlagSet, depth svn.Depth) *svn.Depth {
 	flags.Func("depth", "operation depth", func(value string) error {
 		d, err := svn.ParseDepth(value)
 		if err != nil {
-			return err
+			return errctx.Wrap("parse depth option", err)
 		}
 		if d < svn.DepthEmpty {
 			return fmt.Errorf("invalid depth %q", value)
@@ -403,7 +451,8 @@ func parseRevision(value string) (svn.Revision, error) {
 	if value == "" {
 		return svn.Revision{}, nil
 	}
-	return svn.ParseRevision(value)
+	rev, err := svn.ParseRevision(value)
+	return rev, errctx.Wrap("parse revision option", err)
 }
 
 func errorCode(err error) int {
@@ -501,27 +550,13 @@ func statusItem(s *wc.Status) wc.StatusKind {
 	return s.NodeStatus
 }
 
-func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
+func statusLine(status *wc.Status, updates bool) []byte {
 	line := []byte("       ")
 	line[0] = statusCode(statusItem(status))
 	if status.NodeStatus != wc.StatusAdded {
 		line[1] = statusCode(status.PropertyStatus)
 	}
-	switch {
-	case updates && status.RepositoryLock != nil:
-		switch {
-		case status.Lock == nil:
-			line[5] = 'O'
-		case status.Lock.Token != status.RepositoryLock.Token:
-			line[5] = 'T'
-		default:
-			line[5] = 'K'
-		}
-	case updates && status.Lock != nil:
-		line[5] = 'B'
-	case status.Lock != nil:
-		line[5] = 'K'
-	}
+	line[5] = statusLockCode(status, updates)
 	if status.WCInfoLocked {
 		line[2] = 'L'
 	}
@@ -535,9 +570,33 @@ func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
 	}
 	if status.TreeConflicted {
 		line[6] = 'C'
-		if status.Conflict != nil {
-			defer fmt.Fprintf(output, "      >   %s\n", treeDescription(status.Conflict, victimKind(status.Conflict, status.Path, status.Kind)))
+	}
+	return line
+}
+
+func statusLockCode(status *wc.Status, updates bool) byte {
+	switch {
+	case updates && status.RepositoryLock != nil:
+		switch {
+		case status.Lock == nil:
+			return 'O'
+		case status.Lock.Token != status.RepositoryLock.Token:
+			return 'T'
+		default:
+			return 'K'
 		}
+	case updates && status.Lock != nil:
+		return 'B'
+	case status.Lock != nil:
+		return 'K'
+	}
+	return ' '
+}
+
+func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
+	line := statusLine(status, updates)
+	if status.TreeConflicted && status.Conflict != nil {
+		defer fmt.Fprintf(output, "      >   %s\n", treeDescription(status.Conflict, victimKind(status.Conflict, status.Path, status.Kind)))
 	}
 	if status.MovedTo != "" {
 		defer fmt.Fprintf(output, "        > moved to %s\n", status.MovedTo)
@@ -553,29 +612,32 @@ func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
 	if status.RepositoryStatus != wc.StatusNone {
 		star = '*'
 	}
-	var working, changed, author string
-	switch status.NodeStatus {
-	case wc.StatusUnversioned, wc.StatusNone, wc.StatusExternal, wc.StatusIgnored:
-	default:
-		working, changed, author = fmt.Sprint(status.Revision), fmt.Sprint(status.ChangedRevision), status.ChangedAuthor
-		if status.Copied || !status.Revision.IsValid() {
-			working = "-"
-		}
-		if !status.ChangedRevision.IsValid() {
-			changed = " ? "
-		}
-		if author == "" {
-			author = " ? "
-		}
-	}
-	if status.TreeConflicted && status.Kind == svn.NodeNone {
-		working, changed, author = "", "", ""
-	}
+	working, changed, author := statusRevisions(status)
 	if verbose {
 		fmt.Fprintf(output, "%s %c %8s %8s %-12s %s\n", line, star, working, changed, author, status.Path)
 	} else {
 		fmt.Fprintf(output, "%s %c %8s   %s\n", line, star, working, status.Path)
 	}
+}
+
+func statusRevisions(status *wc.Status) (string, string, string) {
+	if status.TreeConflicted && status.Kind == svn.NodeNone {
+		return "", "", ""
+	}
+	if status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusNone || status.NodeStatus == wc.StatusExternal || status.NodeStatus == wc.StatusIgnored {
+		return "", "", ""
+	}
+	working, changed, author := fmt.Sprint(status.Revision), fmt.Sprint(status.ChangedRevision), status.ChangedAuthor
+	if status.Copied || !status.Revision.IsValid() {
+		working = "-"
+	}
+	if !status.ChangedRevision.IsValid() {
+		changed = " ? "
+	}
+	if author == "" {
+		author = " ? "
+	}
+	return working, changed, author
 }
 
 func statusCode(status wc.StatusKind) byte {
@@ -600,9 +662,10 @@ func statusCode(status wc.StatusKind) byte {
 		return '?'
 	case wc.StatusExternal:
 		return 'X'
-	default:
+	case wc.StatusNone, wc.StatusNormal:
 		return ' '
 	}
+	return ' '
 }
 
 func formatXMLTime(value time.Time) string {

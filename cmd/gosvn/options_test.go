@@ -268,6 +268,23 @@ func TestWorkingCopyVersions(t *testing.T) {
 	})
 }
 
+func TestParseOptionsTargetsInput(t *testing.T) {
+	input := strings.NewReader("one@\r\ntwo words\n")
+	// A rejected combination must not consume the input intended for a password.
+	_, _, err := parseOptions([]string{"ci", "--targets=-", "--password-from-stdin"}, input)
+	if err == nil || errorCode(err) != int(svn.ErrCLArgParsingError) || err.Error() != "Cannot read both password and file or targets from stdin" {
+		t.Fatalf("stdin conflict: %v", err)
+	}
+	opts, args, err := parseOptions([]string{"ci", "first", "-qNm=edit", "--targets=-", "--", "-last@"}, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "ci|--depth=empty|--|first|-last|one|two words"
+	if !opts.quiet || opts.message != "edit" || strings.Join(args, "|") != want {
+		t.Fatalf("quiet=%v message=%q args=%q", opts.quiet, opts.message, args)
+	}
+}
+
 func TestTargetPreflight(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
@@ -314,6 +331,19 @@ func TestDisplayNotifications(t *testing.T) {
 	}
 	cmd.notify(notify.Notify{Action: notify.ActionLocked, Path: cwd, Lock: &svn.Lock{Owner: "alice"}})
 	if got, want := out.String(), "A    .\nA    a\nA    "+cwd+"-other\nA    https://host/a%20b\n'.' locked by user 'alice'.\n"; got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func TestDisplayCommitChanges(t *testing.T) {
+	var out bytes.Buffer
+	cmd := command{stdout: &out}
+	for _, action := range []notify.Action{notify.ActionCommitModified, notify.ActionCommitReplaced} {
+		cmd.notify(notify.Notify{Action: action, Path: "a", Revision: svn.InvalidRevnum})
+		cmd.notify(notify.Notify{Action: action, Path: "b", Revision: 1, Copied: true})
+	}
+	const want = "Sending        a\nSending copy of       b\nReplacing      a\nReplacing copy of     b\n"
+	if got := out.String(); got != want {
 		t.Fatalf("got %q want %q", got, want)
 	}
 }
@@ -577,8 +607,8 @@ func TestCheckoutAndDiffEdges(t *testing.T) {
 		}
 		runCLI(t, "up", "--set-depth=empty", "crop")
 		for _, p := range []string{"crop/d/f", "crop/untracked"} {
-			if b, err := os.ReadFile(p); err != nil || string(b) != "keep\n" {
-				t.Fatalf("%q: %v", b, err)
+			if b := readCLIFile(t, p); string(b) != "keep\n" {
+				t.Fatalf("%s: %q", p, b)
 			}
 		}
 	})
@@ -864,9 +894,9 @@ func TestUpdateExternalConflict(t *testing.T) {
 		if run(t.Context(), []string{"up", "--accept=" + mode, "--force-interactive", "--editor-cmd", tool, p}, nil, &out, &diag) != 0 {
 			t.Fatal(diag.String())
 		}
-		data, err := os.ReadFile(p)
-		if err != nil || !bytes.HasSuffix(data, []byte("edited\n")) || strings.Contains(out.String(), "already resolved") != (mode == "edit") {
-			t.Errorf("%s: %s / %s / %s / %v", mode, out.String(), diag.String(), data, err)
+		data := readCLIFile(t, p)
+		if !bytes.HasSuffix(data, []byte("edited\n")) || strings.Contains(out.String(), "already resolved") != (mode == "edit") {
+			t.Errorf("%s: %s / %s / %s", mode, out.String(), diag.String(), data)
 		}
 	}
 }
@@ -1240,8 +1270,8 @@ func TestKeywordExportRevert(t *testing.T) {
 		t.Error(got)
 	}
 	for p, want := range map[string]string{"local/f": "$Rev: 1M $ $P: sub/f $\nedit", "remote/f": "$Rev: 1 $ $P: sub/f $\n", "escaped": "$Rev: 1 $ $P: sub/f $\n"} {
-		if b, err := os.ReadFile(p); err != nil || string(b) != want {
-			t.Errorf("%s: %q %v", p, b, err)
+		if b := readCLIFile(t, p); string(b) != want {
+			t.Errorf("%s: %q", p, b)
 		}
 	}
 }
