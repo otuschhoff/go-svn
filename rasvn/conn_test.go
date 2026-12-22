@@ -37,6 +37,24 @@ func TestSVNEndpoint(t *testing.T) {
 	}
 }
 
+func TestListStopsOnHandlerError(t *testing.T) {
+	stream := &bufferStream{bytes.NewBufferString("( success ( ( ) 0: ) ) ( 1:a file ) done ( success ( ) ) ")}
+	session := &Session{conn: newConnection(stream, nil, "", "", false), capabilities: map[string]bool{string(ra.CapabilityList): true}}
+	stop := errors.New("stop listing")
+	err := session.List(t.Context(), "", 1, nil, svn.DepthFiles, svn.DirentKind, func(path string, entry *svn.Dirent) error {
+		if path != "a" || entry.Kind != svn.NodeFile {
+			t.Fatalf("unexpected list entry %q: %#v", path, entry)
+		}
+		return stop
+	})
+	if err != stop { //nolint:errorlint // Check callback identity, not only whether the error chain contains stop.
+		t.Fatalf("list error = %v", err)
+	}
+	if item, err := session.conn.reader.Decode(); err != nil || item.Word != "done" {
+		t.Fatalf("next item = %#v, error = %v", item, err)
+	}
+}
+
 func TestAnonymousHandshake(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
 	defer testutil.Close(t, clientStream)

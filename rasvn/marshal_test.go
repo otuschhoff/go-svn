@@ -141,6 +141,49 @@ func TestTupleOptionalAndNested(t *testing.T) {
 	}
 }
 
+func TestTupleOptionalPointersAndBooleanForms(t *testing.T) {
+	path, data, list := "path", []byte("data"), []Item{Number(3)}
+	var wire bytes.Buffer
+	writer := NewWriter(&wire)
+	if err := writer.WriteTuple("(csl)bb?csl", &path, &data, &list, true, false, (*string)(nil), (*[]byte)(nil), (*[]Item)(nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	item, err := NewReader(&wire).Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text string
+	var payload []byte
+	var children []Item
+	var number uint64
+	var state TriState
+	var revision svn.Revnum
+	var missing uint64
+	if err := ParseTuple(item.List, "(csl)B3?(r(n))", &text, &payload, &children, &number, &state, &revision, &missing); err != nil {
+		t.Fatal(err)
+	}
+	if text != path || !bytes.Equal(data, payload) || !reflect.DeepEqual(list, children) || number != 1 || state != TriStateFalse || revision != svn.InvalidRevnum || missing != UnspecifiedNumber {
+		t.Fatalf("decoded %q %q %v %d %d %d %d", text, payload, children, number, state, revision, missing)
+	}
+}
+
+func TestTupleGroupErrors(t *testing.T) {
+	for pattern, message := range map[string]string{
+		")":    "unmatched tuple close",
+		"(":    "unterminated tuple group",
+		"(!)":  "invalid ! in tuple pattern",
+		"?()n": "tuple ended before required n item",
+	} {
+		err := ParseTuple([]Item{List()}, pattern)
+		if err == nil || err.Error() != "ra_svn: "+message || !errors.Is(err, svn.ErrRASvnMalformedData) {
+			t.Errorf("ParseTuple(%q) error = %v", pattern, err)
+		}
+	}
+}
+
 func TestTupleBangSuppressesOuterList(t *testing.T) {
 	var wire bytes.Buffer
 	writer := NewWriter(&wire)

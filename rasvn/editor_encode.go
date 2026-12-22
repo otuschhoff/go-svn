@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -75,7 +76,7 @@ func (editor *wireEditor) send(ctx context.Context, command string, parameters .
 		}
 		defer stop()
 	} else if err := ctx.Err(); err != nil {
-		return err
+		return errctx.Wrap(command, err)
 	}
 	editor.done = command == "close-edit" || command == "abort-edit"
 	return normalizeContextError(ctx, editor.writeCommand(command, parameters...))
@@ -108,7 +109,7 @@ type deltaChunkWriter struct {
 }
 
 func (editor *wireEditor) SetTargetRevision(ctx context.Context, revision svn.Revnum) error {
-	return editor.send(ctx, "target-rev", Number(uint64(revision)))
+	return editor.send(ctx, "target-rev", revisionItem(revision))
 }
 
 func (editor *wireEditor) OpenRoot(ctx context.Context, revision svn.Revnum) (delta.DirEditor, error) {
@@ -233,7 +234,7 @@ func copySourceItem(source *delta.CopySource) Item {
 	if source == nil {
 		return List()
 	}
-	return List(String([]byte(source.Path)), Number(uint64(source.Rev)))
+	return List(String([]byte(source.Path)), revisionItem(source.Rev))
 }
 
 func optionalBytes(value []byte) Item {
