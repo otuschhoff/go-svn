@@ -4,15 +4,17 @@ import (
 	"errors"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestChangeRevProp2Wire(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: map[string]bool{"atomic-revprops": true}}
 	done := make(chan error, 1)
 	go func() {
@@ -43,8 +45,8 @@ func TestChangeRevProp2Wire(t *testing.T) {
 
 func TestChangeRevProp2ExpectedAbsentWire(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: map[string]bool{"atomic-revprops": true}}
 	done := make(chan error, 1)
 	go func() {
@@ -75,8 +77,8 @@ func TestChangeRevProp2ExpectedAbsentWire(t *testing.T) {
 
 func TestLockManyMixedResults(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: make(map[string]bool)}
 	done := make(chan error, 1)
 	go func() {
@@ -127,10 +129,25 @@ func TestLockManyMixedResults(t *testing.T) {
 	}
 }
 
+func TestReadLockResultsMalformed(t *testing.T) {
+	for _, tc := range []struct{ command, wire, want string }{
+		{"lock-many", "done ", "lock-many returned 0 statuses for 1 paths"},
+		{"lock-many", "( bogus ( ) ) ", `invalid lock-many status "bogus"`},
+		{"unlock-many", "( success ( 1:a ) ) ( success ( 1:b ) ) ", "invalid unlock-many response"},
+		{"unlock-many", "( success ( ) ) ", "invalid unlock-many success"},
+	} {
+		conn := &connection{reader: NewReader(strings.NewReader(tc.wire))}
+		_, err := conn.readLockResults(tc.command, []string{"a"})
+		if !errors.Is(err, svn.ErrRASvnMalformedData) || err.Error() != "ra_svn: "+tc.want {
+			t.Errorf("%s %q: got %v, want malformed data: %s", tc.command, tc.wire, err, tc.want)
+		}
+	}
+}
+
 func TestLockFallsBackToSingleCommand(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: make(map[string]bool)}
 	done := make(chan error, 1)
 	go func() {
@@ -141,7 +158,7 @@ func TestLockFallsBackToSingleCommand(t *testing.T) {
 			return
 		}
 		unknown := List(Number(uint64(svn.ErrRASvnUnknownCmd)), String([]byte("unknown")), String(nil), Number(0))
-		if err := writeTestItem(writer, List(Word("failure"), List(unknown))); err != nil {
+		if err = writeTestItem(writer, List(Word("failure"), List(unknown))); err != nil {
 			done <- err
 			return
 		}
@@ -174,22 +191,22 @@ func TestLockFallsBackToSingleCommand(t *testing.T) {
 
 func TestUnlockManyAndCallbackErrorDrain(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: make(map[string]bool)}
 	done := make(chan error, 1)
 	go func() {
 		reader, writer := NewReader(server), NewWriter(server)
-		command, err := reader.Decode()
-		if err != nil || command.List[0].Word != "unlock-many" {
-			done <- errors.Join(err, malformed("expected unlock-many"))
+		command, decodeErr := reader.Decode()
+		if decodeErr != nil || command.List[0].Word != "unlock-many" {
+			done <- errors.Join(decodeErr, malformed("expected unlock-many"))
 			return
 		}
 		if err := writeTestItem(writer, response("success", List(), String(nil))); err != nil {
 			done <- err
 			return
 		}
-		for _, name := range []string{"a", "b"} {
+		for _, name := range []string{"/a", "/b"} {
 			if err := writeTestItem(writer, List(Word("success"), List(String([]byte(name))))); err != nil {
 				done <- err
 				return
@@ -216,11 +233,14 @@ func TestUnlockManyAndCallbackErrorDrain(t *testing.T) {
 	}()
 	callbackErr := errors.New("stop callbacks")
 	calls := 0
-	err := session.Unlock(t.Context(), map[string]string{"b": "tb", "a": "ta"}, false, func(string, *svn.Lock, error) error {
+	err := session.Unlock(t.Context(), map[string]string{"b": "tb", "a": "ta"}, false, func(path string, lock *svn.Lock, err error) error {
 		calls++
+		if path != "/a" || lock != nil || err != nil {
+			t.Errorf("unlock result: path=%q lock=%v error=%v", path, lock, err)
+		}
 		return callbackErr
 	})
-	if !errors.Is(err, callbackErr) || calls != 1 {
+	if err != callbackErr || calls != 1 { //nolint:errorlint // The callback's sentinel must be returned by identity.
 		t.Fatalf("unlock error=%v calls=%d", err, calls)
 	}
 	if revision, err := session.LatestRevision(t.Context()); err != nil || revision != 9 {
