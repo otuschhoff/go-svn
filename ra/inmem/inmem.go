@@ -1016,22 +1016,24 @@ func sendTextDelta(ctx context.Context, file delta.FileEditor, before, next *Nod
 }
 
 func changeProps(ctx context.Context, change func(context.Context, string, []byte) error, old, current svn.Props) error {
-	for name, b := range current {
-		a, ok := old[name]
-		if !ok || !bytes.Equal(a, b) {
-			if b == nil {
-				b = []byte{}
-			}
-			if err := change(ctx, name, b); err != nil {
-				return err
-			}
+	for name, value := range current {
+		if previous, exists := old[name]; exists && bytes.Equal(previous, value) {
+			continue
+		}
+		// A nil callback value means deletion, not an empty property.
+		if value == nil {
+			value = []byte{}
+		}
+		if err := change(ctx, name, value); err != nil {
+			return err
 		}
 	}
 	for name := range old {
-		if _, exists := current[name]; !exists {
-			if err := change(ctx, name, nil); err != nil {
-				return err
-			}
+		if _, exists := current[name]; exists {
+			continue
+		}
+		if err := change(ctx, name, nil); err != nil {
+			return err
 		}
 	}
 	return nil
