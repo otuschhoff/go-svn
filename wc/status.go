@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -440,7 +441,7 @@ func (database *Database) addConflictVictims(ctx context.Context, target string,
 	return nil
 }
 
-func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Status, error) {
+func (database *Database) scheduledStatus(ctx context.Context, info *Info) (*Status, error) {
 	status := &Status{
 		Path: info.Path, RelativePath: info.RelativePath, Kind: info.Kind,
 		NodeStatus: StatusNormal, TextStatus: StatusNormal, PropertyStatus: StatusNormal,
@@ -450,6 +451,8 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 		Changelist: info.Changelist, Lock: info.Lock,
 	}
 	switch info.Schedule {
+	case ScheduleNormal:
+		// Keep the initial status.
 	case ScheduleAdd:
 		// libsvn_wc/status.c: only the operation root is an addition.
 		if !info.Copied || info.OperationDepth == relpathDepth(info.RelativePath) {
@@ -479,33 +482,46 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 			status.Revision = svn.InvalidRevnum
 		}
 	}
-	// Removing all marker files is also a manual resolution.
-	if c := info.Conflict; c != nil {
-		gone := func(p string) bool {
-			if p == "" {
-				return true
-			}
-			_, err := os.Lstat(p)
-			return errors.Is(err, os.ErrNotExist)
-		}
-		if c.Text && (c.OldPath != "" || c.NewPath != "" || c.WorkingPath != "") && gone(c.OldPath) && gone(c.NewPath) && gone(c.WorkingPath) {
-			c.Text = false
-		}
-		if c.Property && c.PropertyPath != "" && gone(c.PropertyPath) {
-			c.Property = false
-		}
-		if !c.Text && !c.Property && !c.Tree {
-			info.Conflict = nil
-		}
+	return status, nil
+}
+
+// Removing all marker files is also a manual resolution.
+func (status *Status) checkConflictMarkers(info *Info) {
+	c := info.Conflict
+	if c == nil {
+		return
 	}
-	if info.Conflict != nil {
-		status.Conflicted = true
-		status.TreeConflicted = info.Conflict.Tree
-		status.Conflict = info.Conflict
-		if status.NodeStatus == StatusNormal && (!info.Conflict.Tree || info.Conflict.Text || info.Conflict.Property) {
-			status.NodeStatus = StatusConflicted
+	gone := func(p string) bool {
+		if p == "" {
+			return true
 		}
+		_, err := os.Lstat(p)
+		return errors.Is(err, os.ErrNotExist)
 	}
+	if c.Text && (c.OldPath != "" || c.NewPath != "" || c.WorkingPath != "") && gone(c.OldPath) && gone(c.NewPath) && gone(c.WorkingPath) {
+		c.Text = false
+	}
+	if c.Property && c.PropertyPath != "" && gone(c.PropertyPath) {
+		c.Property = false
+	}
+	if !c.Text && !c.Property && !c.Tree {
+		info.Conflict = nil
+		return
+	}
+	status.Conflicted = true
+	status.TreeConflicted = c.Tree
+	status.Conflict = c
+	if status.NodeStatus == StatusNormal && (c.Text || c.Property) {
+		status.NodeStatus = StatusConflicted
+	}
+}
+
+func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Status, error) {
+	status, err := database.scheduledStatus(ctx, info)
+	if err != nil {
+		return nil, err
+	}
+	status.checkConflictMarkers(info)
 	status.HasProperties = len(info.WorkingProperties) != 0
 	if info.Schedule != ScheduleDelete {
 		status.PropertyStatus = propertyStatus(info.BaseProperties, info.WorkingProperties)
@@ -515,31 +531,18 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 		if err != nil {
 			return nil, err
 		}
-		if filesystemStatus != StatusNormal {
-			status.TextStatus = filesystemStatus
-			if filesystemStatus == StatusObstructed || filesystemStatus == StatusMissing {
-				if status.Copied {
-					status.Revision = svn.InvalidRevnum
-				}
-				status.Copied = false
-			}
-			if status.NodeStatus != StatusIncomplete && (status.NodeStatus == StatusNormal || filesystemStatus == StatusMissing || filesystemStatus == StatusObstructed) {
-				status.NodeStatus = filesystemStatus
-			}
+		status.applyFilesystemStatus(filesystemStatus)
+	}
+	if info.Conflict != nil && info.Conflict.Property {
+		status.PropertyStatus = StatusConflicted
+		if status.NodeStatus == StatusAdded && status.Copied {
+			status.NodeStatus = StatusConflicted
+			status.TextStatus = StatusNormal
 		}
 	}
-	if info.Conflict != nil {
-		if info.Conflict.Property {
-			status.PropertyStatus = StatusConflicted
-			if status.NodeStatus == StatusAdded && status.Copied {
-				status.NodeStatus = StatusConflicted
-				status.TextStatus = StatusNormal
-			}
-		}
-		if info.Conflict.Text {
-			status.NodeStatus = StatusConflicted
-			status.TextStatus = StatusConflicted
-		}
+	if info.Conflict != nil && info.Conflict.Text {
+		status.NodeStatus = StatusConflicted
+		status.TextStatus = StatusConflicted
 	}
 	status.Switched = database.isSwitched(ctx, info)
 	if info.Kind == svn.NodeDir {
@@ -548,22 +551,39 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 	return status, nil
 }
 
+func (status *Status) applyFilesystemStatus(item StatusKind) {
+	if item == StatusNormal {
+		return
+	}
+	status.TextStatus = item
+	unavailable := item == StatusObstructed || item == StatusMissing
+	if unavailable && status.Copied {
+		status.Revision = svn.InvalidRevnum
+		status.Copied = false
+	}
+	if status.NodeStatus != StatusIncomplete && (status.NodeStatus == StatusNormal || unavailable) {
+		status.NodeStatus = item
+	}
+}
+
 func (database *Database) filesystemStatus(ctx context.Context, info *Info) (StatusKind, error) {
 	stat, err := os.Lstat(info.Path)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return StatusMissing, nil
 	}
 	if err != nil {
-		return StatusNone, err
+		return StatusNone, fmt.Errorf("check working copy node: %w", err)
 	}
-	if info.Kind == svn.NodeDir {
-		if !stat.IsDir() {
-			return StatusObstructed, nil
-		}
+	isDir := stat.IsDir()
+	if isDir != (info.Kind == svn.NodeDir) {
+		return StatusObstructed, nil
+	}
+	if isDir {
 		return StatusNormal, nil
 	}
 	wantSymlink := len(info.WorkingProperties[props.Special]) != 0
-	if stat.IsDir() || stat.Mode()&os.ModeSymlink != 0 != wantSymlink {
+	isSymlink := stat.Mode()&os.ModeSymlink != 0
+	if isSymlink != wantSymlink {
 		return StatusObstructed, nil
 	}
 	if info.Schedule == ScheduleAdd && !info.Copied {
@@ -579,13 +599,13 @@ func (database *Database) filesystemStatus(ctx context.Context, info *Info) (Sta
 	if err != nil {
 		return StatusNone, err
 	}
-	if equal {
-		if database.writable && !wantSymlink && info.Presence == PresenceNormal && propsEqual(info.BaseProperties, info.WorkingProperties) {
-			return StatusNormal, database.saveFileInfo(ctx, info.RelativePath, stat)
-		}
-		return StatusNormal, nil
+	if !equal {
+		return StatusModified, nil
 	}
-	return StatusModified, nil
+	if database.writable && !wantSymlink && info.Presence == PresenceNormal && propsEqual(info.BaseProperties, info.WorkingProperties) {
+		return StatusNormal, database.saveFileInfo(ctx, info.RelativePath, stat)
+	}
+	return StatusNormal, nil
 }
 
 func (database *Database) matchesPristine(ctx context.Context, info *Info, special bool) (bool, error) {
@@ -602,38 +622,42 @@ func (database *Database) matchesPristine(ctx context.Context, info *Info, speci
 		}
 		expected = hash.Sum(nil)
 	}
-	actual := sha1.New()
 	if special {
 		target, err := os.Readlink(info.Path)
 		if err != nil {
+			return false, fmt.Errorf("read working copy symlink: %w", err)
+		}
+		actual := sha1.Sum(props.EncodeSpecial(target))
+		return bytes.Equal(expected, actual[:]), nil
+	}
+	return matchesWorkingFile(info, expected)
+}
+
+func matchesWorkingFile(info *Info, expected []byte) (bool, error) {
+	file, err := os.Open(info.Path)
+	if err != nil {
+		return false, fmt.Errorf("open working file: %w", err)
+	}
+	defer file.Close()
+	actual := sha1.New()
+	keywordSpec := string(info.WorkingProperties[props.Keywords])
+	eolStyle := string(info.WorkingProperties[props.EOLStyle])
+	if keywordSpec == "" && eolStyle == "" {
+		_, err = io.Copy(actual, file)
+		return err == nil && bytes.Equal(expected, actual.Sum(nil)), err
+	}
+	keywords := props.ParseKeywords(keywordSpec, props.KeywordContext{})
+	if err := props.DetranslateFile(file, actual, eolStyle, keywords, true); err != nil {
+		return false, err
+	}
+	// A fixed EOL property can be applied to an LF repository text without a delta.
+	if (eolStyle == "CRLF" || eolStyle == "CR") && !bytes.Equal(expected, actual.Sum(nil)) {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return false, fmt.Errorf("rewind working file: %w", err)
+		}
+		actual.Reset()
+		if err := props.DetranslateFile(file, actual, "LF", keywords, true); err != nil {
 			return false, err
-		}
-		_, _ = actual.Write(props.EncodeSpecial(target))
-	} else {
-		file, err := os.Open(info.Path)
-		if err != nil {
-			return false, err
-		}
-		defer file.Close()
-		keywordSpec := string(info.WorkingProperties[props.Keywords])
-		eolStyle := string(info.WorkingProperties[props.EOLStyle])
-		if keywordSpec == "" && eolStyle == "" {
-			_, err = io.Copy(actual, file)
-			return err == nil && bytes.Equal(expected, actual.Sum(nil)), err
-		}
-		keywords := props.ParseKeywords(keywordSpec, props.KeywordContext{})
-		if err := props.DetranslateFile(file, actual, eolStyle, keywords, true); err != nil {
-			return false, err
-		}
-		// A fixed EOL property can be applied to an LF repository text without a delta.
-		if (eolStyle == "CRLF" || eolStyle == "CR") && !bytes.Equal(expected, actual.Sum(nil)) {
-			if _, err := file.Seek(0, io.SeekStart); err != nil {
-				return false, err
-			}
-			actual.Reset()
-			if err := props.DetranslateFile(file, actual, "LF", keywords, true); err != nil {
-				return false, err
-			}
 		}
 	}
 	return bytes.Equal(expected, actual.Sum(nil)), nil
