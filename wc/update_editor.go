@@ -455,13 +455,13 @@ func (editor *updateEditor) rememberCopySources(ctx context.Context, relpath str
 	rows, err := editor.database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE
 		WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath DESC`, editor.database.wcID, relpath, descendantPattern(relpath))
 	if err != nil {
-		return nil, err
+		return nil, sqlTargetError("list copy sources under", relpath, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var row nodeRow
 		if err := scanNode(rows, &row); err != nil {
-			return nil, err
+			return nil, sqlTargetError("scan copy source under", relpath, err)
 		}
 		editor.copySources[copySourceKey(row.reposPath, row.revision)] = row
 		if row.presence == string(PresenceNormal) {
@@ -476,7 +476,7 @@ func (editor *updateEditor) rememberCopySources(ctx context.Context, relpath str
 			removals = append(removals, item)
 		}
 	}
-	return removals, rows.Err()
+	return removals, sqlTargetError("iterate copy sources under", relpath, rows.Err())
 }
 
 func (editor *updateEditor) copySourceNode(ctx context.Context, source *delta.CopySource) (*nodeRow, error) {
@@ -493,64 +493,50 @@ func (editor *updateEditor) copySourceNode(ctx context.Context, source *delta.Co
 	}
 	repositoryPath = strings.TrimPrefix(repositoryPath, "/")
 	if cached, ok := editor.copySources[copySourceKey(repositoryPath, source.Rev)]; ok {
-		copy := cached
-		return &copy, nil
+		return &cached, nil
 	}
 	row := &nodeRow{}
-	err := editor.database.sql.QueryRowContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE
-		WHERE wc_id=? AND repos_path=? AND revision=? LIMIT 1`, editor.database.wcID, repositoryPath, source.Rev).Scan(
-		&row.relpath, &row.opDepth, &row.reposID, &row.reposPath, &row.revision, &row.presence,
-		&row.movedHere, &row.movedTo, &row.kind, &row.properties, &row.depth, &row.checksum,
-		&row.symlinkTarget, &row.changedRevision, &row.changedDate, &row.changedAuthor,
-		&row.translatedSize, &row.lastModified, &row.fileExternal,
-	)
+	err := scanNode(editor.database.sql.QueryRowContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE
+		WHERE wc_id=? AND repos_path=? AND revision=? LIMIT 1`, editor.database.wcID, repositoryPath, source.Rev), row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, sqlTargetError("read copy source", repositoryPath, err)
 	}
 	return row, nil
 }
 
-func (editor *updateEditor) materializeCopyDirectory(ctx context.Context, editorPath string, source *delta.CopySource) (*nodeRow, error) {
-	root, err := editor.copySourceNode(ctx, source)
-	if err != nil || root == nil || root.kind != svn.NodeDir.String() || root.depth != svn.DepthInfinity.String() {
-		return nil, err
-	}
-	sourcePath := root.reposPath
+func (editor *updateEditor) directoryCopySources(ctx context.Context, sourcePath string, revision svn.Revnum) (map[string]nodeRow, error) {
 	byPath := make(map[string]nodeRow)
 	rows, err := editor.database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE
 		WHERE wc_id=? AND (repos_path=? OR repos_path LIKE ? ESCAPE '#') ORDER BY repos_path`, editor.database.wcID, sourcePath, descendantPattern(sourcePath))
 	if err != nil {
-		return nil, err
+		return nil, sqlTargetError("list directory copy sources under", sourcePath, err)
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var row nodeRow
 		if err := scanNode(rows, &row); err != nil {
-			rows.Close()
-			return nil, err
+			return nil, sqlTargetError("scan directory copy source under", sourcePath, err)
 		}
-		if row.revision != source.Rev {
-			rows.Close()
-			return nil, nil
+		if row.revision != revision {
+			return nil, sqlTargetError("close mixed-revision copy source", sourcePath, rows.Close())
 		}
 		byPath[row.reposPath] = row
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
+		return nil, sqlTargetError("iterate directory copy sources under", sourcePath, err)
 	}
-	rows.Close()
 	for _, row := range editor.copySources {
-		if row.revision == source.Rev && (row.reposPath == sourcePath || strings.HasPrefix(row.reposPath, sourcePath+"/")) {
+		if row.revision == revision && (row.reposPath == sourcePath || strings.HasPrefix(row.reposPath, sourcePath+"/")) {
 			byPath[row.reposPath] = row
 		}
 	}
-	if len(byPath) == 0 {
-		return nil, nil
-	}
+	return byPath, nil
+}
+
+func copyPathsParentFirst(byPath map[string]nodeRow) []string {
 	paths := make([]string, 0, len(byPath))
 	for repositoryPath := range byPath {
 		paths = append(paths, repositoryPath)
@@ -561,7 +547,20 @@ func (editor *updateEditor) materializeCopyDirectory(ctx context.Context, editor
 		}
 		return cmp.Compare(left, right)
 	})
-	for _, repositoryPath := range paths {
+	return paths
+}
+
+func (editor *updateEditor) materializeCopyDirectory(ctx context.Context, editorPath string, source *delta.CopySource) (*nodeRow, error) {
+	root, err := editor.copySourceNode(ctx, source)
+	if err != nil || root == nil || root.kind != svn.NodeDir.String() || root.depth != svn.DepthInfinity.String() {
+		return nil, err
+	}
+	sourcePath := root.reposPath
+	byPath, err := editor.directoryCopySources(ctx, sourcePath, source.Rev)
+	if err != nil || len(byPath) == 0 {
+		return nil, err
+	}
+	for _, repositoryPath := range copyPathsParentFirst(byPath) {
 		row := byPath[repositoryPath]
 		suffix := strings.TrimPrefix(strings.TrimPrefix(repositoryPath, sourcePath), "/")
 		relpath := editor.relpath(path.Join(editorPath, suffix))
@@ -586,7 +585,7 @@ func (editor *updateEditor) materializeCopyDirectory(ctx context.Context, editor
 			editor.repositoryPath(path.Join(editorPath, suffix)), editor.target, string(presence), row.kind, []byte(row.properties),
 			row.depth, row.checksum, row.symlinkTarget, row.changedRevision, row.changedDate, row.changedAuthor, row.fileExternal)
 		if err != nil {
-			return nil, err
+			return nil, sqlTargetError("install copied node", relpath, err)
 		}
 		op := workFileInstall
 		arguments := []string{relpath, boolString(editor.options.UseCommitTimes), "1"}
@@ -607,16 +606,16 @@ func (database *Database) repositoryPathForAnchor(ctx context.Context, anchor st
 }
 
 // Preserve mixed-revision and switched children as separate copy roots.
-func (db *Database) preserveBase(ctx context.Context, rel string) error {
+func (database *Database) preserveBase(ctx context.Context, rel string) error {
 	var hidden string
-	err := db.sql.QueryRowContext(ctx, `SELECT local_relpath FROM NODES_BASE WHERE wc_id=? AND presence='server-excluded' AND local_relpath LIKE ? ESCAPE '#' LIMIT 1`, db.wcID, descendantPattern(rel)).Scan(&hidden)
+	err := database.sql.QueryRowContext(ctx, `SELECT local_relpath FROM NODES_BASE WHERE wc_id=? AND presence='server-excluded' AND local_relpath LIKE ? ESCAPE '#' LIMIT 1`, database.wcID, descendantPattern(rel)).Scan(&hidden)
 	if err == nil {
-		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", filepath.Join(db.wcRoot, filepath.FromSlash(hidden))))
+		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", filepath.Join(database.wcRoot, filepath.FromSlash(hidden))))
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return sqlTargetError("check server exclusions under", rel, err)
 	}
-	_, err = db.sql.ExecContext(ctx, `WITH RECURSIVE copies(rel,origin,rev,layer,level) AS (
+	_, err = database.sql.ExecContext(ctx, `WITH RECURSIVE copies(rel,origin,rev,layer,level) AS (
  SELECT local_relpath,repos_path,revision,?3,?3 FROM NODES_BASE WHERE wc_id=?1 AND local_relpath=?2
  UNION ALL
  SELECT n.local_relpath,n.repos_path,n.revision,
@@ -625,8 +624,8 @@ func (db *Database) preserveBase(ctx context.Context, rel string) error {
  )
  INSERT OR IGNORE INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,symlink_target,changed_revision,changed_date,changed_author)
  SELECT wc_id,local_relpath,layer,parent_relpath,repos_id,repos_path,revision,'normal',kind,properties,depth,checksum,symlink_target,changed_revision,changed_date,changed_author
- FROM NODES_BASE JOIN copies ON local_relpath=rel WHERE wc_id=?1`, db.wcID, rel, relpathDepth(rel))
-	return err
+ FROM NODES_BASE JOIN copies ON local_relpath=rel WHERE wc_id=?1`, database.wcID, rel, relpathDepth(rel))
+	return sqlTargetError("preserve update base", rel, err)
 }
 
 func (directory *updateDirectory) DeleteEntry(ctx context.Context, name string, _ svn.Revnum) error {
@@ -637,137 +636,171 @@ func (directory *updateDirectory) DeleteEntry(ctx context.Context, name string, 
 	if directory.obstructed {
 		return nil
 	}
-	relpath := directory.editor.relpath(name)
-	directory.editor.deleted[name] = true
-	removals, err := directory.editor.rememberCopySources(ctx, relpath)
+	editor := directory.editor
+	relpath := editor.relpath(name)
+	editor.deleted[name] = true
+	removals, err := editor.rememberCopySources(ctx, relpath)
 	if err != nil {
 		return err
 	}
-	info, infoErr := directory.editor.database.Info(ctx, directory.editor.localPath(name))
-	if infoErr == nil {
-		directory.editor.rememberLink(name, info)
-		if info.Schedule == ScheduleReplace {
-			base, err := directory.editor.database.readNode(ctx, "NODES_BASE", relpath)
-			if err != nil {
-				return err
-			}
-			directory.editor.original[name] = *base
-		}
+	info, infoErr := editor.database.Info(ctx, editor.localPath(name))
+	if infoErr != nil {
+		// Without a current node, drop BASE but leave the working tree alone.
+		info, removals = nil, nil
 	}
-	locallyModified := false
-	reason := "edited"
-	if infoErr == nil && info.Lock != nil {
-		if err := directory.editor.database.RemoveLock(ctx, info.RepositoryPath); err != nil {
-			return err
-		}
-	}
-	if infoErr == nil && info.Schedule != ScheduleDelete && directory.shadowDepth != obstructedAncestor {
-		if info.Kind == svn.NodeDir {
-			if st, err := os.Lstat(directory.editor.localPath(name)); err == nil && !st.IsDir() {
-				locallyModified, reason = true, "replaced"
-			} else if err == nil {
-				err = directory.editor.database.Diff(ctx, directory.editor.localPath(name), svn.DepthInfinity, func(context.Context, *Difference) error {
-					locallyModified = true
-					return nil
-				})
-				if err != nil {
-					return err
-				}
-			}
-		} else {
-			status, err := directory.editor.database.statusForInfo(ctx, info)
-			if err != nil {
-				return err
-			}
-			locallyModified = status.TextStatus == StatusModified || status.PropertyStatus == StatusModified
-			if status.TextStatus == StatusObstructed {
-				locallyModified, reason = true, "replaced"
-			}
-		}
-	}
-	if infoErr == nil && info.Schedule == ScheduleReplace {
-		locallyModified, reason = true, "replaced"
-	}
-	if directory.editor.options.Accept == ConflictTheirs && reason != "replaced" {
-		locallyModified = false
-	}
-	if locallyModified {
-		if err := directory.editor.database.preserveBase(ctx, relpath); err != nil {
-			return err
-		}
-	}
-	if _, err := directory.editor.database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id = ? AND (local_relpath = ? OR local_relpath LIKE ? ESCAPE '#') AND op_depth = 0`, directory.editor.database.wcID, relpath, descendantPattern(relpath)); err != nil {
+	reason, err := directory.prepareDelete(ctx, name, relpath, info)
+	if err != nil {
 		return err
 	}
+	if err = editor.deleteBase(ctx, name, relpath, info); err != nil {
+		return err
+	}
+	if info != nil && directory.shadowDepth == obstructedAncestor {
+		return editor.closeShadow(ctx, name, info.Kind, 'D', obstructedAncestor)
+	}
+	if info != nil && info.Schedule == ScheduleDelete {
+		return directory.deleteLocallyDeleted(ctx, name, relpath, info)
+	}
+	if reason != "" {
+		editor.markShadowDeleted(name)
+		if err = editor.database.recordTreeConflict(ctx, editor, name, info.Kind, reason, "deleted"); err != nil {
+			return err
+		}
+		if fn := editor.options.Notify; fn != nil {
+			fn(notify.Notify{Action: notify.ActionTreeConflict, Path: editor.localPath(name), Kind: info.Kind})
+		}
+		return nil
+	}
+	return editor.queueDelete(ctx, name, removals)
+}
+
+// Only remove BASE children. Unversioned entries keep their directories alive.
+func (editor *updateEditor) queueDelete(ctx context.Context, name string, removals []*skel.Node) error {
+	if len(removals) > 0 {
+		if _, err := editor.database.Enqueue(ctx, skel.NewList(removals...)); err != nil {
+			return err
+		}
+	}
+	if fn := editor.options.Notify; fn != nil {
+		fn(notify.Notify{Action: notify.ActionUpdateDelete, Path: editor.localPath(name)})
+	}
+	return nil
+}
+
+func (directory *updateDirectory) prepareDelete(ctx context.Context, name, relpath string, info *Info) (string, error) {
+	if info == nil {
+		return "", nil
+	}
+	editor := directory.editor
+	db := editor.database
+	editor.rememberLink(name, info)
+	if info.Schedule == ScheduleReplace {
+		base, err := db.readNode(ctx, "NODES_BASE", relpath)
+		if err != nil {
+			return "", err
+		}
+		editor.original[name] = *base
+	}
+	if info.Lock != nil {
+		if err := db.RemoveLock(ctx, info.RepositoryPath); err != nil {
+			return "", err
+		}
+	}
+	var reason string
+	if info.Schedule != ScheduleDelete && directory.shadowDepth != obstructedAncestor {
+		var err error
+		reason, err = db.deleteConflictReason(ctx, info)
+		if err != nil {
+			return "", err
+		}
+	}
+	if info.Schedule == ScheduleReplace {
+		reason = "replaced"
+	}
+	if reason == "" || editor.options.Accept == ConflictTheirs && reason != "replaced" {
+		return "", nil
+	}
+	return reason, db.preserveBase(ctx, relpath)
+}
+
+func (database *Database) deleteConflictReason(ctx context.Context, info *Info) (string, error) {
+	if info.Kind != svn.NodeDir {
+		status, err := database.statusForInfo(ctx, info)
+		if err != nil {
+			return "", err
+		}
+		if status.TextStatus == StatusObstructed {
+			return "replaced", nil
+		}
+		if status.TextStatus == StatusModified || status.PropertyStatus == StatusModified {
+			return "edited", nil
+		}
+		return "", nil
+	}
+	if st, err := os.Lstat(info.Path); err == nil {
+		if !st.IsDir() {
+			return "replaced", nil
+		}
+		var reason string
+		err = database.Diff(ctx, info.Path, svn.DepthInfinity, func(context.Context, *Difference) error {
+			reason = "edited"
+			return nil
+		})
+		return reason, err
+	}
+	return "", nil
+}
+
+func (editor *updateEditor) deleteBase(ctx context.Context, name, relpath string, info *Info) error {
+	db := editor.database
+	if _, err := db.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id = ? AND (local_relpath = ? OR local_relpath LIKE ? ESCAPE '#') AND op_depth = 0`, db.wcID, relpath, descendantPattern(relpath)); err != nil {
+		return sqlTargetError("delete update base", relpath, err)
+	}
 	// A replacement's delete markers no longer hide anything once BASE is gone.
-	if infoErr == nil && info.Schedule == ScheduleReplace && info.Kind == svn.NodeDir {
-		db := directory.editor.database
+	if info != nil && info.Schedule == ScheduleReplace && info.Kind == svn.NodeDir {
 		if _, err := db.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#'
  AND op_depth=? AND presence='base-deleted' AND moved_to IS NULL`, db.wcID, descendantPattern(relpath), info.OperationDepth); err != nil {
-			return err
+			return sqlTargetError("clear replacement markers under", relpath, err)
 		}
 	}
 	// The unchanged parent must report a deleted update target on its next crawl.
-	if infoErr == nil && (name == directory.editor.repositoryTarget || directory.editor.database.isSwitched(ctx, info)) {
-		db := directory.editor.database
+	if info != nil && (name == editor.repositoryTarget || db.isSwitched(ctx, info)) {
 		if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES
 (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind)
-VALUES (?,?,0,?,?,?,?,'not-present',?)`, db.wcID, relpath, svnpath.RelpathDirname(relpath), db.repository.ID, info.RepositoryPath, directory.editor.target, info.Kind.String()); err != nil {
-			return err
+VALUES (?,?,0,?,?,?,?,'not-present',?)`, db.wcID, relpath, svnpath.RelpathDirname(relpath), db.repository.ID, info.RepositoryPath, editor.target, info.Kind.String()); err != nil {
+			return sqlTargetError("record deleted update target", relpath, err)
 		}
 	}
-	if _, err := directory.editor.database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND (def_local_relpath=? OR def_local_relpath LIKE ? ESCAPE '#')`, directory.editor.database.wcID, relpath, descendantPattern(relpath)); err != nil {
+	_, err := db.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND (def_local_relpath=? OR def_local_relpath LIKE ? ESCAPE '#')`, db.wcID, relpath, descendantPattern(relpath))
+	return sqlTargetError("delete external definitions under", relpath, err)
+}
+
+func (directory *updateDirectory) deleteLocallyDeleted(ctx context.Context, name, relpath string, info *Info) error {
+	db := directory.editor.database
+	if _, err := db.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND presence='base-deleted'`, db.wcID, relpath, descendantPattern(relpath)); err != nil {
+		return sqlTargetError("clear local delete markers under", relpath, err)
+	}
+	if depth := directory.deletedAncestor(); depth != 0 {
+		return directory.editor.closeShadow(ctx, name, info.Kind, 'D', depth)
+	}
+	reason := "deleted"
+	if info.MovedTo != "" {
+		reason = "moved-away"
+	}
+	if err := db.recordTreeConflict(ctx, directory.editor, name, info.Kind, reason, "deleted"); err != nil {
 		return err
 	}
-	if directory.shadowDepth == obstructedAncestor && infoErr == nil {
-		return directory.editor.closeShadow(ctx, name, info.Kind, 'D', obstructedAncestor)
-	}
-	if infoErr == nil && info.Schedule == ScheduleDelete {
-		db := directory.editor.database
-		if _, err := db.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND presence='base-deleted'`, db.wcID, relpath, descendantPattern(relpath)); err != nil {
-			return err
-		}
-		if directory.deletedAncestor() != 0 {
-			return directory.editor.closeShadow(ctx, name, info.Kind, 'D', directory.deletedAncestor())
-		}
-		reason = "deleted"
-		if info.MovedTo != "" {
-			reason = "moved-away"
-		}
-		if err := db.recordTreeConflict(ctx, directory.editor, name, info.Kind, reason, "deleted"); err != nil {
-			return err
-		}
-		// The add half of a replacement must remain below the local deletion.
-		if directory.editor.shadowDeleted == nil {
-			directory.editor.shadowDeleted = make(map[string]bool)
-		}
-		directory.editor.shadowDeleted[name] = true
-		directory.editor.notifyChange(name, info.Kind, false, false, true, false, 0, 0)
-		return nil
-	}
-	if locallyModified {
-		if directory.editor.shadowDeleted == nil {
-			directory.editor.shadowDeleted = make(map[string]bool)
-		}
-		directory.editor.shadowDeleted[name] = true
-		if err := directory.editor.database.recordTreeConflict(ctx, directory.editor, name, info.Kind, reason, "deleted"); err != nil {
-			return err
-		}
-		if fn := directory.editor.options.Notify; fn != nil {
-			fn(notify.Notify{Action: notify.ActionTreeConflict, Path: directory.editor.localPath(name), Kind: info.Kind})
-		}
-		return nil
-	}
-	// Only remove BASE children. Unversioned entries keep their directories alive.
-	if infoErr == nil && len(removals) > 0 {
-		if _, err := directory.editor.database.Enqueue(ctx, skel.NewList(removals...)); err != nil {
-			return err
-		}
-	}
-	if directory.editor.options.Notify != nil {
-		directory.editor.options.Notify(notify.Notify{Action: notify.ActionUpdateDelete, Path: directory.editor.localPath(name)})
-	}
+	directory.editor.markShadowDeleted(name)
+	directory.editor.notifyChange(name, info.Kind, false, false, true, false, 0, 0)
 	return nil
+}
+
+// The add half of a replacement must remain below the local deletion.
+func (editor *updateEditor) markShadowDeleted(name string) {
+	if editor.shadowDeleted == nil {
+		editor.shadowDeleted = make(map[string]bool)
+	}
+	editor.shadowDeleted[name] = true
 }
 
 func (directory *updateDirectory) addShadowDepth(name string) int {
