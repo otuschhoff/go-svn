@@ -657,6 +657,45 @@ func (session *Session) streamFileRevisionDelta(ctx context.Context, revision ra
 	}
 }
 
+func parseListField(entry *svn.Dirent, field svn.DirentFields, value Item) error {
+	switch field {
+	case svn.DirentKind, svn.DirentAll:
+		return malformed("invalid optional list field")
+	case svn.DirentSize:
+		size, sizeErr := parseDirentSize(value, entry.Kind)
+		if sizeErr != nil {
+			return malformed("invalid list entry size")
+		}
+		entry.Size = size
+	case svn.DirentHasProps:
+		if value.Kind != WordKind || (value.Word != "true" && value.Word != "false") {
+			return malformed("invalid list entry property flag")
+		}
+		entry.HasProps = value.Word == "true"
+	case svn.DirentCreatedRev:
+		createdRev, revErr := parseItemRevnum(value)
+		if revErr != nil {
+			return malformed("invalid list entry revision")
+		}
+		entry.CreatedRev = createdRev
+	case svn.DirentTime:
+		if value.Kind != StringKind {
+			return malformed("invalid list entry date")
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(value.String)))
+		if err != nil {
+			return malformedCause(err, "invalid list entry date")
+		}
+		entry.Time = parsed
+	case svn.DirentLastAuthor:
+		if value.Kind != StringKind {
+			return malformed("invalid list entry author")
+		}
+		entry.LastAuthor = string(value.String)
+	}
+	return nil
+}
+
 func parseListDirent(item Item, fields svn.DirentFields) (string, *svn.Dirent, error) {
 	if item.Kind != ListKind || len(item.List) < 2 || item.List[0].Kind != StringKind || item.List[1].Kind != WordKind {
 		return "", nil, malformed("invalid list entry")
@@ -680,37 +719,8 @@ func parseListDirent(item Item, fields svn.DirentFields) (string, *svn.Dirent, e
 		if len(optional) == 0 {
 			continue
 		}
-		switch field {
-		case svn.DirentSize:
-			size, sizeErr := parseDirentSize(optional[0], kind)
-			if sizeErr != nil {
-				return "", nil, malformed("invalid list entry size")
-			}
-			entry.Size = size
-		case svn.DirentHasProps:
-			if optional[0].Kind != WordKind || (optional[0].Word != "true" && optional[0].Word != "false") {
-				return "", nil, malformed("invalid list entry property flag")
-			}
-			entry.HasProps = optional[0].Word == "true"
-		case svn.DirentCreatedRev:
-			createdRev, revErr := parseItemRevnum(optional[0])
-			if revErr != nil {
-				return "", nil, malformed("invalid list entry revision")
-			}
-			entry.CreatedRev = createdRev
-		case svn.DirentTime:
-			if optional[0].Kind != StringKind {
-				return "", nil, malformed("invalid list entry date")
-			}
-			entry.Time, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(string(optional[0].String)))
-			if err != nil {
-				return "", nil, malformedCause(err, "invalid list entry date")
-			}
-		case svn.DirentLastAuthor:
-			if optional[0].Kind != StringKind {
-				return "", nil, malformed("invalid list entry author")
-			}
-			entry.LastAuthor = string(optional[0].String)
+		if fieldErr := parseListField(entry, field, optional[0]); fieldErr != nil {
+			return "", nil, fieldErr
 		}
 	}
 	return path, entry, nil
