@@ -7,6 +7,7 @@ import (
 	"strings"
 )
 
+// IsURL checks for a valid scheme followed by ://, not the validity of the entire URL.
 func IsURL(value string) bool {
 	separator := strings.Index(value, "://")
 	if separator <= 0 {
@@ -24,6 +25,8 @@ func IsURL(value string) bool {
 	return true
 }
 
+// URICanonicalize normalizes the scheme, authority, path and escapes of a Subversion URI.
+// It returns an empty string if no scheme precedes ://.
 func URICanonicalize(value string) string {
 	separator := strings.Index(value, "://")
 	if separator < 1 {
@@ -47,8 +50,10 @@ func URICanonicalize(value string) string {
 	return scheme + "://" + authority + canonicalPath
 }
 
+// URIIsCanonical reports whether value is a URL in canonical Subversion form.
 func URIIsCanonical(value string) bool { return IsURL(value) && value == URICanonicalize(value) }
 
+// URIIsRoot reports whether the URI has no path and, for file URLs, no host.
 func URIIsRoot(value string) bool {
 	value = URICanonicalize(value)
 	separator := strings.Index(value, "://")
@@ -58,6 +63,7 @@ func URIIsRoot(value string) bool {
 	return value[:separator] != "file" || value[separator+3:] == ""
 }
 
+// URIJoin appends unescaped path components, starting over at each complete URL.
 func URIJoin(base string, components ...string) string {
 	result := URICanonicalize(base)
 	for _, component := range components {
@@ -71,6 +77,7 @@ func URIJoin(base string, components ...string) string {
 	return URICanonicalize(result)
 }
 
+// URIDirname returns the canonical parent URI without decoding escapes.
 func URIDirname(value string) string {
 	value = URICanonicalize(value)
 	root := uriRoot(value)
@@ -78,6 +85,7 @@ func URIDirname(value string) string {
 	return directory
 }
 
+// URIBasename returns the decoded last path component, or an empty string for a root.
 func URIBasename(value string) string {
 	value = URICanonicalize(value)
 	_, basename := splitPath(value, uriRoot(value))
@@ -85,10 +93,12 @@ func URIBasename(value string) string {
 	return decoded
 }
 
+// URISplit returns the encoded parent URI and decoded final component.
 func URISplit(value string) (string, string) {
 	return URIDirname(value), URIBasename(value)
 }
 
+// URISkipAncestor returns the decoded path from parent to child if child is at or below parent.
 func URISkipAncestor(parent, child string) (string, bool) {
 	parent, child = URICanonicalize(parent), URICanonicalize(child)
 	if uriRoot(parent) != uriRoot(child) {
@@ -102,26 +112,32 @@ func URISkipAncestor(parent, child string) (string, bool) {
 	return decoded, err == nil
 }
 
+// URIIsAncestor reports whether child equals parent or lies below it.
 func URIIsAncestor(parent, child string) bool {
 	_, ok := URISkipAncestor(parent, child)
 	return ok
 }
 
+// URIIsChild returns the decoded relative path only for strict descendants, at any depth.
 func URIIsChild(parent, child string) (string, bool) {
 	remainder, ok := URISkipAncestor(parent, child)
 	return remainder, ok && remainder != ""
 }
 
+// URILongestAncestor returns the deepest shared URI or an empty string for different roots.
 func URILongestAncestor(first, second string) string {
 	first, second = URICanonicalize(first), URICanonicalize(second)
 	return longestAncestor(first, second, URIDirname, func(a, b string) bool { return uriRoot(a) == uriRoot(b) })
 }
 
+// URICondense returns the common URI and decoded relative paths when possible.
+// If removeRedundant is set, targets below another target are omitted.
 func URICondense(targets []string, removeRedundant bool) (string, []string, error) {
 	common, condensed := condense(targets, URICanonicalize, URILongestAncestor, URISkipAncestor, removeRedundant)
 	return common, condensed, nil
 }
 
+// URIEncode percent-encodes unsafe path bytes, preserving slashes.
 func URIEncode(value string) string {
 	var result strings.Builder
 	const hexadecimal = "0123456789ABCDEF"
@@ -137,6 +153,7 @@ func URIEncode(value string) string {
 	return result.String()
 }
 
+// URIDecode decodes percent escapes without interpreting plus signs as spaces.
 func URIDecode(value string) (string, error) {
 	decoded := make([]byte, 0, len(value))
 	for index := 0; index < len(value); index++ {
@@ -147,16 +164,18 @@ func URIDecode(value string) (string, error) {
 		if index+2 >= len(value) {
 			return "", fmt.Errorf("invalid URI escape at byte %d", index)
 		}
-		high, low := fromHex(value[index+1]), fromHex(value[index+2])
-		if high < 0 || low < 0 {
+		high, highOK := fromHex(value[index+1])
+		low, lowOK := fromHex(value[index+2])
+		if !highOK || !lowOK {
 			return "", fmt.Errorf("invalid URI escape at byte %d", index)
 		}
-		decoded = append(decoded, byte(high<<4|low))
+		decoded = append(decoded, high<<4|low)
 		index += 2
 	}
 	return string(decoded), nil
 }
 
+// URIToDirent converts a file URL to a local path, accepting remote hosts only on Windows.
 func URIToDirent(value string) (string, error) {
 	canonical := URICanonicalize(value)
 	if !strings.HasPrefix(canonical, "file://") {
@@ -187,6 +206,7 @@ func URIToDirent(value string) (string, error) {
 	return DirentCanonicalize(decoded), nil
 }
 
+// DirentToFileURL converts an absolute local path to a canonical file URL.
 func DirentToFileURL(value string) (string, error) {
 	value = DirentCanonicalize(value)
 	if !DirentIsAbsolute(value) {
@@ -226,20 +246,22 @@ func canonicalAuthority(scheme, authority string) string {
 	}
 	hostPort = strings.ToLower(hostPort)
 	defaults := map[string]string{"http": "80", "https": "443", "svn": "3690"}
-	if port, ok := defaults[scheme]; ok {
-		separator := -1
-		if strings.HasPrefix(hostPort, "[") {
-			if bracket := strings.IndexByte(hostPort, ']'); bracket >= 0 && bracket+1 < len(hostPort) && hostPort[bracket+1] == ':' {
-				separator = bracket + 1
-			}
-		} else if strings.Count(hostPort, ":") == 1 {
-			separator = strings.IndexByte(hostPort, ':')
+	port, ok := defaults[scheme]
+	if !ok {
+		return userInfo + hostPort
+	}
+	separator := -1
+	if strings.HasPrefix(hostPort, "[") {
+		if bracket := strings.IndexByte(hostPort, ']'); bracket >= 0 && bracket+1 < len(hostPort) && hostPort[bracket+1] == ':' {
+			separator = bracket + 1
 		}
-		if separator >= 0 {
-			candidate := hostPort[separator+1:]
-			if candidate == "" || candidate == port {
-				hostPort = hostPort[:separator]
-			}
+	} else if strings.Count(hostPort, ":") == 1 {
+		separator = strings.IndexByte(hostPort, ':')
+	}
+	if separator >= 0 {
+		candidate := hostPort[separator+1:]
+		if candidate == "" || candidate == port {
+			hostPort = hostPort[:separator]
 		}
 	}
 	return userInfo + hostPort
@@ -250,9 +272,10 @@ func normalizeURIEscapes(value string) string {
 	for index := 0; index < len(value); index++ {
 		current := value[index]
 		if current == '%' && index+2 < len(value) {
-			high, low := fromHex(value[index+1]), fromHex(value[index+2])
-			if high >= 0 && low >= 0 {
-				decoded = append(decoded, byte(high<<4|low))
+			high, highOK := fromHex(value[index+1])
+			low, lowOK := fromHex(value[index+2])
+			if highOK && lowOK {
+				decoded = append(decoded, high<<4|low)
 				index += 2
 				continue
 			}
@@ -266,15 +289,15 @@ func isURISafe(value byte) bool {
 	return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z' || value >= '0' && value <= '9' || strings.ContainsRune("-._~!$&'()*+,;=:@/", rune(value))
 }
 
-func fromHex(value byte) int {
+func fromHex(value byte) (byte, bool) {
 	switch {
 	case value >= '0' && value <= '9':
-		return int(value - '0')
+		return value - '0', true
 	case value >= 'a' && value <= 'f':
-		return int(value-'a') + 10
+		return value - 'a' + 10, true
 	case value >= 'A' && value <= 'F':
-		return int(value-'A') + 10
+		return value - 'A' + 10, true
 	default:
-		return -1
+		return 0, false
 	}
 }
