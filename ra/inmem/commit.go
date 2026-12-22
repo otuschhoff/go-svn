@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -234,10 +235,10 @@ func (windows *commitWindows) Window(window *delta.Window) error {
 	start := int(window.SourceOffset)
 	content, err := delta.ApplyWindow(windows.file.base[start:start+window.SourceLength], *window)
 	if err != nil {
-		return err
+		return errctx.Wrap("apply commit window", err)
 	}
-	_, err = windows.file.target.Write(content)
-	return err
+	windows.file.target.Write(content)
+	return nil
 }
 
 func (windows *commitWindows) Close() error {

@@ -1,7 +1,9 @@
 package ra
 
+// Capability names a repository access feature queried through Session.HasCapability.
 type Capability string
 
+// Capabilities advertised by Subversion repository access protocols.
 const (
 	CapabilityDepth             Capability = "depth"
 	CapabilityMergeinfo         Capability = "mergeinfo"

@@ -115,11 +115,11 @@ func TestWrites(t *testing.T) {
 	if closeErr := file.Close(ctx, &wantChecksum); closeErr != nil {
 		t.Fatal(closeErr)
 	}
-	copy, err := trunk.AddFile(ctx, "trunk/copy.txt", &delta.CopySource{Path: "trunk/base.txt", Rev: 1})
+	copied, err := trunk.AddFile(ctx, "trunk/copy.txt", &delta.CopySource{Path: "trunk/base.txt", Rev: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if closeErr := copy.Close(ctx, nil); closeErr != nil {
+	if closeErr := copied.Close(ctx, nil); closeErr != nil {
 		t.Fatal(closeErr)
 	}
 	if deleteEntryErr := trunk.DeleteEntry(ctx, "trunk/base.txt", 1); deleteEntryErr != nil {
@@ -224,5 +224,44 @@ func TestCommitConsumesLock(t *testing.T) {
 	locks, err := session.GetLocks(ctx, "", svn.DepthInfinity)
 	if err != nil || len(locks) != 0 {
 		t.Fatalf("locks=%v error=%v", locks, err)
+	}
+}
+
+func TestFinishReportDeletedTarget(t *testing.T) {
+	ctx := t.Context()
+	const rootURL = "memory://deleted-target"
+	repository := inmem.NewRepository(rootURL, "uuid")
+	repository.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{"old": inmem.File(nil)})})
+	repository.AddRevision(inmem.Revision{Root: inmem.Directory()})
+	session, err := repository.Open(rootURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, session)
+
+	// The first replay supplies the base file that the update must delete.
+	base := delta.NewTreeBuilder()
+	if replayErr := session.Replay(ctx, 1, 0, true, base); replayErr != nil {
+		t.Fatal(replayErr)
+	}
+	if base.Root().Children["old"] == nil {
+		t.Fatal("replay did not add the base file")
+	}
+	editor := delta.NewTreeBuilderFrom(base.Root())
+	report, err := session.DoUpdate(ctx, 2, "old", svn.DepthInfinity, true, false, editor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := report.DeletePath(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := report.FinishReport(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := editor.Root().Children["old"]; exists {
+		t.Fatal("update did not delete the target from the preceding revision")
+	}
+	if err := report.FinishReport(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("second FinishReport error = %v", err)
 	}
 }

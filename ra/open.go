@@ -7,16 +7,20 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Factory opens a session for a parsed URL and may return a corrected URL.
 type Factory func(context.Context, *url.URL, *Callbacks) (Session, string, error)
 
-var registry = struct {
+var registry = struct { //nolint:gochecknoglobals // RA drivers register schemes at init for process-wide lookup by Open.
 	sync.RWMutex
 	factories map[string]Factory
 }{factories: make(map[string]Factory)}
 
+// Register associates a URL scheme with a session factory. It panics on an
+// empty scheme, a nil factory, or a duplicate registration.
 func Register(scheme string, factory Factory) {
 	scheme = strings.ToLower(strings.TrimSpace(scheme))
 	if scheme == "" {
@@ -33,9 +37,11 @@ func Register(scheme string, factory Factory) {
 	registry.factories[scheme] = factory
 }
 
+// Open selects a registered factory for rawURL and returns its session and
+// any corrected URL. The caller must close the session when finished.
 func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, "", err
+		return nil, "", errctx.Wrap("open repository session", err)
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Scheme == "" {
@@ -60,7 +66,7 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 		}
 		local.Auth, err = local.Auth.ForSession(local.Config, parsed.Hostname())
 		if err != nil {
-			return nil, "", err
+			return nil, "", errctx.Wrap("configure session authentication", err)
 		}
 		callbacks = &local
 	}
