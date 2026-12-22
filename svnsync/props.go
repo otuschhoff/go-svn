@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -117,7 +118,7 @@ func (o *operation) writeProps(r svn.Revnum, write, source svn.Props, skip bool)
 		var err error
 		existing, err = o.Destination.RevProps(o.ctx, r)
 		if err != nil {
-			return err
+			return errctx.Wrap("read destination revision properties", err)
 		}
 	}
 	for k, v := range write {
@@ -128,15 +129,19 @@ func (o *operation) writeProps(r svn.Revnum, write, source svn.Props, skip bool)
 			continue
 		}
 		if err := o.Destination.ChangeRevProp(o.ctx, r, k, v, nil, true); err != nil {
-			return err
+			return errctx.Wrap("write destination revision property", err)
 		}
 	}
+	return o.removeMissingProps(r, existing, source)
+}
+
+func (o *operation) removeMissingProps(r svn.Revnum, existing, source svn.Props) error {
 	for k := range existing {
 		if _, ok := source[k]; ok || r == 0 && strings.HasPrefix(k, prefix) {
 			continue
 		}
 		if err := o.Destination.ChangeRevProp(o.ctx, r, k, nil, nil, true); err != nil {
-			return err
+			return errctx.Wrap("delete obsolete revision property", err)
 		}
 	}
 	return nil
@@ -145,7 +150,7 @@ func (o *operation) writeProps(r svn.Revnum, write, source svn.Props, skip bool)
 func (o *operation) copyProps(r svn.Revnum, sync bool) error {
 	props, err := o.Source.RevProps(o.ctx, r)
 	if err != nil {
-		return err
+		return errctx.Wrap("read source revision properties", err)
 	}
 	var source svn.Props
 	if sync {

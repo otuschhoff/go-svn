@@ -55,6 +55,22 @@ func TestBasic(t *testing.T) {
 	}
 }
 
+func TestLocationFlags(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "repo")
+	if _, err := repos.Create(t.Context(), root, repos.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	h := buildHandler(dav.Handler{MountPath: "/base", RootPath: root}, "", false, []string{"/all=parent:" + dir, "/direct=repo:" + root}, "")
+	for _, path := range []string{"/base/", "/all/repo/", "/direct/"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("OPTIONS", path, nil))
+		if w.Code != 200 || w.Header().Get("DAV") == "" {
+			t.Errorf("%s: status %d, headers %v", path, w.Code, w.Header())
+		}
+	}
+}
+
 func TestMaxRequestSize(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "repo")
 	if _, e := repos.Create(t.Context(), root, repos.CreateOptions{}); e != nil {

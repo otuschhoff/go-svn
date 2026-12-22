@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -38,6 +40,22 @@ func TestRevisions(t *testing.T) {
 	for _, bad := range []string{"BASE", "-1", "1:", "1:2:3"} {
 		if _, _, err := revisions(bad); err == nil {
 			t.Error(bad)
+		}
+	}
+}
+
+func TestCommandErrors(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		message string
+	}{
+		{[]string{"copy-revprops", "dst", "2", "-r1"}, "Multiple revision arguments encountered"},
+		{[]string{"sync", "dst", "-r1"}, "Subcommand 'sync' doesn't accept option '-r'"},
+		{[]string{"copy-revprops", "dst", "BASE"}, "Invalid revision range 'BASE'"},
+		{[]string{"info", "dst", "--username=u", "--sync-password="}, "Cannot mix shared and source/sync credentials"},
+	} {
+		if err := run(t.Context(), tc.args, io.Discard); !errors.Is(err, svn.ErrCLArgParsingError) || err.Error() != tc.message {
+			t.Errorf("%v: got %v, want argument error %q", tc.args, err, tc.message)
 		}
 	}
 }

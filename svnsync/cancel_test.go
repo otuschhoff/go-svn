@@ -25,7 +25,7 @@ type cancelReplay struct {
 	cancel context.CancelFunc
 }
 
-func (s cancelReplay) ReplayRange(ctx context.Context, start, end, low svn.Revnum, deltas bool, begin func(svn.Revnum, svn.Props) (delta.Editor, error), finish func(svn.Revnum, svn.Props, delta.Editor) error) error {
+func (s cancelReplay) ReplayRange(ctx context.Context, start, _, _ svn.Revnum, _ bool, begin func(svn.Revnum, svn.Props) (delta.Editor, error), _ func(svn.Revnum, svn.Props, delta.Editor) error) error {
 	ed, err := begin(start, svn.Props{"svn:log": []byte("cancel")})
 	if err != nil {
 		return err

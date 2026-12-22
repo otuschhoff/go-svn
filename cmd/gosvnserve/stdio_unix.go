@@ -20,7 +20,7 @@ func pollable(f *os.File) *os.File {
 	}
 	syscall.CloseOnExec(fd)
 	if syscall.SetNonblock(fd, true) != nil {
-		syscall.Close(fd)
+		_ = syscall.Close(fd)
 		return f
 	}
 	return os.NewFile(uintptr(fd), f.Name())

@@ -190,8 +190,12 @@ func TestRecovery(t *testing.T) {
 	m := mirror(t)
 	dst := m.Destination
 	check(t, m.Init(ctx, false))
-	check(t, m.Sync(ctx))
 	set := func(k, v string) { check(t, dst.ChangeRevProp(ctx, 0, k, []byte(v), nil, true)) }
+	set(copying, "1") // Interrupted before committing the first revision.
+	check(t, m.Sync(ctx))
+	if prop(t, dst, 1, "svn:log") != "a\nb" || prop(t, dst, 0, copying) != "<absent>" {
+		t.Fatal("pending revision not replayed")
+	}
 	set(last, "1")
 	if err := m.Sync(ctx); err == nil || !strings.Contains(err.Error(), "Destination HEAD (2)") {
 		t.Fatal(err)
@@ -314,5 +318,17 @@ func TestEditor(t *testing.T) {
 	check(t, err)
 	if string(props["svn:mergeinfo"]) != "/a:1-2" {
 		t.Fatal(props)
+	}
+}
+
+func TestReplayCommitCallbackError(t *testing.T) {
+	ctx := t.Context()
+	op := &operation{Mirror: mirror(t), ctx: ctx}
+	want := errors.New("commit callback failed")
+	ed, err := op.Destination.GetCommitEditor(ctx, nil, nil, false, func(*ra.CommitInfo) error { return want })
+	check(t, err)
+	p := replay{operation: op, next: 1, active: &editor{Editor: ed, operation: op}}
+	if got := p.finish(1, nil, p.active); got != want { //nolint:errorlint // A wrapper would break callback error identity.
+		t.Fatalf("commit callback error changed: got %T %v, want %T %v", got, got, want, want)
 	}
 }

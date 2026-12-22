@@ -68,6 +68,22 @@ func TestOptions(t *testing.T) {
 	}
 }
 
+func TestOptionDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-i", "--tunnel-user=alice"}, "gosvnserve: E205000: Option --tunnel-user is only valid in tunnel mode\n"},
+		{[]string{"-i", "--tunnel-user=alice", "-T", "--single-thread"}, "You may only specify one of -T or --single-thread\nType 'gosvnserve --help' for usage.\n"},
+		{[]string{"-i", "--listen-host="}, "gosvnserve: empty --listen-host\n"},
+	} {
+		var stderr bytes.Buffer
+		if code := run(t.Context(), tc.args, nil, io.Discard, &stderr); code != 1 || stderr.String() != tc.want {
+			t.Errorf("%v: got exit %d, %q; want exit 1, %q", tc.args, code, stderr.String(), tc.want)
+		}
+	}
+}
+
 func TestInetdReadOnly(t *testing.T) {
 	root := t.TempDir()
 	if _, err := repos.Create(t.Context(), filepath.Join(root, "repo"), repos.CreateOptions{}); err != nil {
@@ -85,7 +101,7 @@ func TestInetdReadOnly(t *testing.T) {
 	if strings.Contains(out.String(), "svndiff") || !strings.Contains(out.String(), "( success ( 0 ) ) ( failure ( ( 170001 ") {
 		t.Fatal(out.String())
 	}
-	data, err := os.ReadFile(log)
+	data, err := os.ReadFile(log) //nolint:gosec // The log path is fixed under t.TempDir().
 	if err != nil || !strings.Contains(string(data), "Z - - repo get-latest-rev\n") || !strings.Contains(string(data), "ERR - 0 170001 ") {
 		t.Fatalf("%s: %v", data, err)
 	}

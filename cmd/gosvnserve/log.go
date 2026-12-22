@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
@@ -46,5 +47,5 @@ func (h *logHandler) Handle(_ context.Context, r slog.Record) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	_, err := fmt.Fprintf(h.out, "%d %s %s %s %s %s\n", os.Getpid(), svn.FormatDate(r.Time), host, user, repo, msg)
-	return err
+	return errctx.Wrap("write svnserve log", err)
 }
