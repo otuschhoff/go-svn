@@ -65,11 +65,11 @@ func conflictPath(changes map[string]fsapi.PathChange, parents map[string]bool, 
 	}
 	for name != "/" {
 		name = path.Dir(name)
-		if local, ok := changes[name]; ok {
-			switch local.Kind {
-			case fsapi.ChangeAdd, fsapi.ChangeDelete, fsapi.ChangeReplace:
-				return name
-			}
+		switch changes[name].Kind {
+		case fsapi.ChangeAdd, fsapi.ChangeDelete, fsapi.ChangeReplace:
+			return name
+		case fsapi.ChangeModify, fsapi.ChangeReset:
+			continue
 		}
 	}
 	return ""
@@ -83,19 +83,25 @@ func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePat
 	if node.kind != latestNode.Kind {
 		return fmt.Errorf("%w: node kind changed at %s", svn.ErrFSConflict, nodePath)
 	}
-	if node.kind != svn.NodeDir {
-		if !node.newNode {
-			node.base, node.baseNode, node.basePath = latest, latestNode, nodePath
+	if node.kind == svn.NodeDir {
+		if err := node.loadChildren(ctx); err != nil {
+			return err
 		}
-		return nil
+		entries, err := latest.directoryEntries(ctx, latestNode)
+		if err != nil {
+			return err
+		}
+		if err := mergeTxnChildren(ctx, node, latest, entries, nodePath); err != nil {
+			return err
+		}
 	}
-	if err := node.loadChildren(ctx); err != nil {
-		return err
+	if !node.newNode {
+		node.base, node.baseNode, node.basePath = latest, latestNode, nodePath
 	}
-	entries, err := latest.directoryEntries(ctx, latestNode)
-	if err != nil {
-		return err
-	}
+	return nil
+}
+
+func mergeTxnChildren(ctx context.Context, node *txnNode, latest *Root, entries map[string]directoryEntry, nodePath string) error {
 	ancestor, err := node.base.directoryEntries(ctx, node.baseNode)
 	if err != nil {
 		return err
@@ -119,9 +125,6 @@ func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePat
 		}
 		node.children[name] = newTxnNode(latest, childPath, NodeRevision{ID: entry.id, Kind: entry.kind})
 		node.children[name].lazy = true
-	}
-	if !node.newNode {
-		node.base, node.baseNode, node.basePath = latest, latestNode, nodePath
 	}
 	return nil
 }
