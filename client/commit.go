@@ -63,11 +63,7 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 	if externalCommit != nil && errors.Is(err, svn.ErrClientNoVersionedParent) {
 		return externalCommit, nil
 	}
-	if err != nil {
-		// The CLI prints the working copy's diagnostic verbatim.
-		return committed, fmt.Errorf("%w", err)
-	}
-	return committed, nil
+	return committed, err
 }
 
 func commitLockAnchor(ctx context.Context, database *wc.Database, targets []string) string {
