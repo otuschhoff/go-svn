@@ -4,13 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/xml"
-	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -43,20 +42,31 @@ type logItemXML struct {
 	SubtractiveMerge *struct{}       `xml:"subtractive-merge"`
 }
 
+// Log streams revision history to handler in server order.
 func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler func(*svn.LogEntry) error) error {
 	for _, name := range options.Paths {
 		if err := validateRelpath(name); err != nil {
 			return err
 		}
 	}
-	peg := options.End
-	if options.Start > peg {
-		peg = options.Start
-	}
-	rawURL, err := session.reportURL(ctx, peg)
+	rawURL, err := session.reportURL(ctx, max(options.Start, options.End))
 	if err != nil {
 		return err
 	}
+	return session.reportElements(ctx, rawURL, logReportBody(options), "log-item", func(decoder *xml.Decoder, start xml.StartElement) error {
+		item := logItemXML{Revision: int64(svn.InvalidRevnum)}
+		if decodeErr := decoder.DecodeElement(&item, &start); decodeErr != nil {
+			return errctx.Wrap("decode log item", decodeErr)
+		}
+		entry, decodeErr := decodeLogItem(item)
+		if decodeErr != nil || handler == nil {
+			return decodeErr
+		}
+		return handler(entry)
+	})
+}
+
+func logReportBody(options ra.LogOptions) []byte {
 	var body strings.Builder
 	body.WriteString(`<S:log-report xmlns:S="svn:" xmlns:D="DAV:">`)
 	if options.Start.IsValid() {
@@ -92,35 +102,7 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 		xmlText(&body, "S:path", name)
 	}
 	body.WriteString(`</S:log-report>`)
-	return session.report(ctx, rawURL, []byte(body.String()), func(decoder *xml.Decoder) error {
-		for {
-			token, err := decoder.Token()
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			start, ok := token.(xml.StartElement)
-			if !ok || start.Name.Space != nsSVN || start.Name.Local != "log-item" {
-				continue
-			}
-			var item logItemXML
-			item.Revision = int64(svn.InvalidRevnum)
-			if err := decoder.DecodeElement(&item, &start); err != nil {
-				return err
-			}
-			entry, err := decodeLogItem(item)
-			if err != nil {
-				return err
-			}
-			if handler != nil {
-				if err := handler(entry); err != nil {
-					return err
-				}
-			}
-		}
-	})
+	return []byte(body.String())
 }
 
 func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
@@ -148,21 +130,38 @@ func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
 	if item.Comment != "" {
 		entry.RevProps["svn:log"] = []byte(item.Comment)
 	}
-	for _, value := range item.RevProps {
+	if err := decodeLogRevProps(entry.RevProps, item.RevProps); err != nil {
+		return nil, err
+	}
+	paths, err := decodeLogPaths(item.Paths)
+	if err != nil {
+		return nil, err
+	}
+	entry.ChangedPaths = paths
+	return entry, nil
+}
+
+func decodeLogRevProps(props svn.Props, values []logRevPropXML) error {
+	for _, value := range values {
 		data := []byte(value.Value)
 		if value.Encoding != "" && value.Encoding != "base64" {
-			return nil, malformed("unsupported log revision property encoding %q", value.Encoding)
+			return malformed("unsupported log revision property encoding %q", value.Encoding)
 		}
 		if value.Encoding == "base64" {
 			decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(value.Value))
 			if err != nil {
-				return nil, malformed("invalid log revision property %s", value.Name)
+				return malformed("invalid log revision property %s", value.Name)
 			}
 			data = decoded
 		}
-		entry.RevProps[value.Name] = data
+		props[value.Name] = data
 	}
-	for _, value := range item.Paths {
+	return nil
+}
+
+func decodeLogPaths(values []logPathXML) ([]svn.ChangedPath, error) {
+	var paths []svn.ChangedPath
+	for _, value := range values {
 		var action svn.LogChangeAction
 		switch value.XMLName.Local {
 		case "added-path":
@@ -192,9 +191,9 @@ func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
 			}
 			changed.CopyfromRev = svn.Revnum(revision)
 		}
-		entry.ChangedPaths = append(entry.ChangedPaths, changed)
+		paths = append(paths, changed)
 	}
-	return entry, nil
+	return paths, nil
 }
 
 func parseTristate(value string) svn.Tristate {

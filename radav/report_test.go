@@ -3,6 +3,7 @@ package radav
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -72,6 +73,14 @@ func TestReadReports(t *testing.T) {
 	err = session.GetLocationSegments(ctx, "trunk/file", 7, 7, 1, func(segment ra.LocationSegment) error { segments = append(segments, segment); return nil })
 	if err != nil || len(segments) != 2 || segments[1].Path != "" || segments[1].RangeStart != 4 {
 		t.Fatalf("segments=%v error=%v", segments, err)
+	}
+	calls := 0
+	err = session.GetLocationSegments(ctx, "trunk/file", 7, 7, 1, func(ra.LocationSegment) error {
+		calls++
+		return io.EOF
+	})
+	if calls != 1 || !errors.Is(err, io.EOF) || errors.Unwrap(err) != nil {
+		t.Fatalf("handler EOF: calls=%d error=%v", calls, err)
 	}
 	deleted, err := session.GetDeletedRev(ctx, "trunk/file", 7, 7)
 	if err != nil || deleted != 6 {

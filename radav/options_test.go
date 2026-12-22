@@ -17,6 +17,16 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestAdvertisedCapabilities(t *testing.T) {
+	got := advertisedCapabilities([]string{"depth, /unknown, /svn/replay-rev-resource", " /svn/reverse-file-revs "})
+	if len(got) != 2 || !got[ra.CapabilityFileRevsReverse] || !got["replay-rev-resource"] {
+		t.Fatalf("unexpected DAV capabilities: %v", got)
+	}
+	if advertisedCapabilities([]string{"/file-revs-reverse"})[ra.CapabilityFileRevsReverse] {
+		t.Fatal("accepted the RA capability name instead of the DAV token")
+	}
+}
+
 func TestOpenDiscoversRedirectedRepository(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path == "/repo" {

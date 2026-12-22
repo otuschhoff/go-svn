@@ -79,7 +79,7 @@ func TestReportRejectsExcessiveXMLNesting(t *testing.T) {
 func FuzzMultistatusXML(fuzzer *testing.F) {
 	fuzzer.Add([]byte(multistatusXML(propResponseXML("/repo", `<D:version-name>1</D:version-name>`))))
 	fuzzer.Add([]byte(`<D:multistatus xmlns:D="DAV:"><D:response>`))
-	fuzzer.Fuzz(func(t *testing.T, data []byte) {
+	fuzzer.Fuzz(func(_ *testing.T, data []byte) {
 		var response multistatus
 		_ = xml.Unmarshal(data, &response)
 		for _, item := range response.Responses {

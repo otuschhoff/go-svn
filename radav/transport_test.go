@@ -21,6 +21,25 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestTrustRoundTripperPreservesSchemeMismatch(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	target := mustURL(t, server.URL)
+	target.Scheme = "https"
+	client := &http.Client{Transport: &trustRoundTripper{
+		transport: &http.Transport{},
+		verifier:  &certificateVerifier{host: target.Hostname()},
+	}}
+	response, err := client.Get(target.String())
+	if err == nil {
+		_ = response.Body.Close()
+		t.Fatal("HTTPS request to plain HTTP succeeded")
+	}
+	if !errors.Is(err, http.ErrSchemeMismatch) {
+		t.Fatalf("expected net/http scheme mismatch, got %v", err)
+	}
+}
+
 func TestTrustRequiresEveryFailure(t *testing.T) {
 	server := httptest.NewTLSServer(http.NotFoundHandler())
 	defer server.Close()
