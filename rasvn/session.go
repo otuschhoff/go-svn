@@ -18,6 +18,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Session accesses a Subversion repository over one negotiated ra_svn connection.
 type Session struct {
 	conn          *connection
 	user          *url.Userinfo
@@ -66,15 +67,17 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 func (session *Session) Reopen(ctx context.Context) (ra.Session, error) {
 	parsed, err := url.Parse(session.url)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse session URL: %w", err)
 	}
 	parsed.User = session.user
 	fresh, _, err := openSession(ctx, parsed, session.conn.callbacks)
 	return fresh, err
 }
 
+// URL returns the current session anchor.
 func (session *Session) URL() string { return session.url }
 
+// Reparent moves the session anchor without opening a new connection.
 func (session *Session) Reparent(ctx context.Context, rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	current, currentErr := url.Parse(session.url)
@@ -88,12 +91,15 @@ func (session *Session) Reparent(ctx context.Context, rawURL string) error {
 	return nil
 }
 
+// RepositoryRoot returns the root URL reported by the server at handshake.
 func (session *Session) RepositoryRoot(context.Context) (string, error) {
 	return session.repositoryURL, nil
 }
 
+// UUID returns the repository identifier from the handshake.
 func (session *Session) UUID(context.Context) (string, error) { return session.uuid, nil }
 
+// HasCapability reports whether the server advertised the requested capability.
 func (session *Session) HasCapability(_ context.Context, capability ra.Capability) (bool, error) {
 	wireName := string(capability)
 	if capability == ra.CapabilitySvndiff2 {
@@ -102,6 +108,7 @@ func (session *Session) HasCapability(_ context.Context, capability ra.Capabilit
 	return session.capabilities[wireName], nil
 }
 
+// LatestRevision asks the server for the youngest repository revision.
 func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) {
 	items, err := session.conn.command(ctx, "get-latest-rev")
 	if err != nil {
@@ -113,6 +120,7 @@ func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) 
 	return parseItemRevnum(items[0])
 }
 
+// DatedRevision finds the youngest revision committed at or before date.
 func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.Revnum, error) {
 	items, err := session.conn.command(ctx, "get-dated-rev", String([]byte(svn.FormatDate(date))))
 	if err != nil {
@@ -124,6 +132,7 @@ func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.
 	return parseItemRevnum(items[0])
 }
 
+// RevProps fetches all revision properties for revision.
 func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
 	items, err := session.conn.command(ctx, "rev-proplist", Number(uint64(revision)))
 	if err != nil {
@@ -135,6 +144,7 @@ func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.
 	return parseProps(items[0].List)
 }
 
+// RevProp fetches one revision property and reports whether it exists.
 func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name string) ([]byte, bool, error) {
 	items, err := session.conn.command(ctx, "rev-prop", Number(uint64(revision)), String([]byte(name)))
 	if err != nil {
@@ -153,6 +163,7 @@ func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name s
 	return optional[0].String, true, nil
 }
 
+// CheckPath returns the node kind at path in revision.
 func (session *Session) CheckPath(ctx context.Context, path string, revision svn.Revnum) (svn.NodeKind, error) {
 	items, err := session.conn.command(ctx, "check-path", String([]byte(path)), optionalRevision(revision))
 	if err != nil {
@@ -164,6 +175,7 @@ func (session *Session) CheckPath(ctx context.Context, path string, revision svn
 	return svn.ParseNodeKind(items[0].Word)
 }
 
+// Stat fetches metadata for path, returning nil for a missing node.
 func (session *Session) Stat(ctx context.Context, path string, revision svn.Revnum) (*svn.Dirent, error) {
 	items, err := session.conn.command(ctx, "stat", String([]byte(path)), optionalRevision(revision))
 	if err != nil {
@@ -182,6 +194,7 @@ func (session *Session) Stat(ctx context.Context, path string, revision svn.Revn
 	return parseDirent(optional[0].List, "")
 }
 
+// GetLock returns the lock on path, or nil if the path is unlocked.
 func (session *Session) GetLock(ctx context.Context, path string) (*svn.Lock, error) {
 	items, err := session.conn.command(ctx, "get-lock", String([]byte(path)))
 	if err != nil {
@@ -200,13 +213,12 @@ func (session *Session) GetLock(ctx context.Context, path string) (*svn.Lock, er
 	return parseLock(optional[0].List)
 }
 
-func (session *Session) GetFile(ctx context.Context, path string, revision svn.Revnum, destination io.Writer, wantProps bool) (resultRevision svn.Revnum, resultProps svn.Props, resultErr error) {
-	resultRevision = svn.InvalidRevnum
+// GetFile writes file contents to destination and checks the server checksum
+// when supplied. A nil destination skips the contents.
+func (session *Session) GetFile(ctx context.Context, path string, revision svn.Revnum, destination io.Writer, wantProps bool) (svn.Revnum, svn.Props, error) {
+	resultRevision := svn.InvalidRevnum
+	var resultProps svn.Props
 	wantContents := destination != nil
-	checksum := md5.New()
-	if wantContents {
-		destination = io.MultiWriter(destination, checksum)
-	}
 	err := session.conn.streamCommand(ctx, "get-file", func() error {
 		items, err := session.conn.readResponse()
 		if err != nil {
@@ -215,10 +227,8 @@ func (session *Session) GetFile(ctx context.Context, path string, revision svn.R
 		if len(items) < 3 || items[0].Kind != ListKind || items[2].Kind != ListKind {
 			return malformed("invalid get-file response")
 		}
-		var expectedChecksum string
-		if len(items[0].List) == 1 && items[0].List[0].Kind == StringKind {
-			expectedChecksum = string(items[0].List[0].String)
-		} else if len(items[0].List) != 0 {
+		expectedChecksum, checksumErr := optionalItemString(items[0])
+		if checksumErr != nil {
 			return malformed("invalid file checksum")
 		}
 		resultRevision, err = parseItemRevnum(items[1])
@@ -229,32 +239,39 @@ func (session *Session) GetFile(ctx context.Context, path string, revision svn.R
 		if err != nil || !wantContents {
 			return err
 		}
-		for {
-			chunk, err := session.conn.reader.Decode()
-			if err != nil {
-				return err
-			}
-			if chunk.Kind != StringKind {
-				return malformed("file chunk is not a string")
-			}
-			if len(chunk.String) == 0 {
-				break
-			}
-			if _, err := destination.Write(chunk.String); err != nil {
-				return err
-			}
-		}
-		if _, err := session.conn.readResponse(); err != nil {
-			return err
-		}
-		if expectedChecksum != "" && !equalHex(expectedChecksum, checksum.Sum(nil)) {
-			return fmt.Errorf("%w: expected MD5 %s, got %x", svn.ErrChecksumMismatch, expectedChecksum, checksum.Sum(nil))
-		}
-		return nil
+		return session.conn.readFileContents(destination, expectedChecksum)
 	}, String([]byte(path)), optionalRevision(revision), Word(boolWord(wantProps)), Word(boolWord(wantContents)))
 	return resultRevision, resultProps, err
 }
 
+func (conn *connection) readFileContents(destination io.Writer, expectedChecksum string) error {
+	checksum := md5.New()
+	destination = io.MultiWriter(destination, checksum)
+	for {
+		chunk, err := conn.reader.Decode()
+		if err != nil {
+			return err
+		}
+		if chunk.Kind != StringKind {
+			return malformed("file chunk is not a string")
+		}
+		if len(chunk.String) == 0 {
+			break
+		}
+		if _, err := destination.Write(chunk.String); err != nil {
+			return err
+		}
+	}
+	if _, err := conn.readResponse(); err != nil {
+		return err
+	}
+	if expectedChecksum != "" && !equalHex(expectedChecksum, checksum.Sum(nil)) {
+		return fmt.Errorf("%w: expected MD5 %s, got %x", svn.ErrChecksumMismatch, expectedChecksum, checksum.Sum(nil))
+	}
+	return nil
+}
+
+// GetDir returns entries sorted by path, the resolved revision and directory properties.
 func (session *Session) GetDir(ctx context.Context, path string, revision svn.Revnum, fields svn.DirentFields) ([]svn.Dirent, svn.Revnum, svn.Props, error) {
 	fieldItems := direntFieldItems(fields)
 	items, err := session.conn.command(ctx, "get-dir", String([]byte(path)), optionalRevision(revision), Word("true"), Word("true"), List(fieldItems...))
@@ -273,28 +290,11 @@ func (session *Session) GetDir(ctx context.Context, path string, revision svn.Re
 		if item.Kind != ListKind || len(item.List) == 0 || item.List[0].Kind != StringKind {
 			return nil, svn.InvalidRevnum, nil, malformed("invalid get-dir entry")
 		}
-		entry, err := parseDirent(item.List[1:], string(item.List[0].String))
-		if err != nil {
-			return nil, svn.InvalidRevnum, nil, err
+		entry, entryErr := parseDirent(item.List[1:], string(item.List[0].String))
+		if entryErr != nil {
+			return nil, svn.InvalidRevnum, nil, entryErr
 		}
-		if fields&svn.DirentKind == 0 {
-			entry.Kind = svn.NodeUnknown
-		}
-		if fields&svn.DirentSize == 0 {
-			entry.Size = 0
-		}
-		if fields&svn.DirentHasProps == 0 {
-			entry.HasProps = false
-		}
-		if fields&svn.DirentCreatedRev == 0 {
-			entry.CreatedRev = svn.InvalidRevnum
-		}
-		if fields&svn.DirentTime == 0 {
-			entry.Time = time.Time{}
-		}
-		if fields&svn.DirentLastAuthor == 0 {
-			entry.LastAuthor = ""
-		}
+		filterDirent(entry, fields)
 		entries = append(entries, *entry)
 	}
 	dirRev, err := parseItemRevnum(items[0])
@@ -305,6 +305,28 @@ func (session *Session) GetDir(ctx context.Context, path string, revision svn.Re
 	return entries, dirRev, props, nil
 }
 
+func filterDirent(entry *svn.Dirent, fields svn.DirentFields) {
+	if fields&svn.DirentKind == 0 {
+		entry.Kind = svn.NodeUnknown
+	}
+	if fields&svn.DirentSize == 0 {
+		entry.Size = 0
+	}
+	if fields&svn.DirentHasProps == 0 {
+		entry.HasProps = false
+	}
+	if fields&svn.DirentCreatedRev == 0 {
+		entry.CreatedRev = svn.InvalidRevnum
+	}
+	if fields&svn.DirentTime == 0 {
+		entry.Time = time.Time{}
+	}
+	if fields&svn.DirentLastAuthor == 0 {
+		entry.LastAuthor = ""
+	}
+}
+
+// GetLocks fetches locks under path up to the requested depth.
 func (session *Session) GetLocks(ctx context.Context, path string, depth svn.Depth) (map[string]*svn.Lock, error) {
 	items, err := session.conn.command(ctx, "get-locks", String([]byte(path)), List(Word(depth.String())))
 	if err != nil {
@@ -327,6 +349,7 @@ func (session *Session) GetLocks(ctx context.Context, path string, depth svn.Dep
 	return locks, nil
 }
 
+// GetDeletedRev finds the deletion of path after pegRevision, or returns svn.InvalidRevnum if none was found.
 func (session *Session) GetDeletedRev(ctx context.Context, path string, pegRevision, endRevision svn.Revnum) (svn.Revnum, error) {
 	items, err := session.conn.command(ctx, "get-deleted-rev", String([]byte(path)), Number(uint64(pegRevision)), Number(uint64(endRevision)))
 	if errors.Is(err, svn.ErrEntryMissingRevision) {
@@ -344,6 +367,7 @@ func (session *Session) GetDeletedRev(ctx context.Context, path string, pegRevis
 	return parseItemRevnum(items[0])
 }
 
+// GetMergeinfo fetches merge tracking data for the requested paths and inheritance mode.
 func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revision svn.Revnum, inheritance mergeinfo.Inheritance, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
 	pathItems := make([]Item, 0, len(paths))
 	for _, path := range paths {
@@ -370,6 +394,7 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 	return result, nil
 }
 
+// GetInheritedProps returns the ancestor properties inherited by path in revision.
 func (session *Session) GetInheritedProps(ctx context.Context, path string, revision svn.Revnum) ([]ra.InheritedProps, error) {
 	items, err := session.conn.command(ctx, "get-iprops", String([]byte(path)), optionalRevision(revision))
 	if err != nil {
@@ -715,7 +740,7 @@ func parseListDirent(item Item, fields svn.DirentFields) (string, *svn.Dirent, e
 	return path, entry, nil
 }
 
-func parseLogEntry(item Item) (*svn.LogEntry, error) {
+func parseLogHeader(item Item) (*svn.LogEntry, error) {
 	if item.Kind != ListKind || len(item.List) < 5 || item.List[0].Kind != ListKind {
 		return nil, malformed("invalid log entry")
 	}
@@ -726,25 +751,29 @@ func parseLogEntry(item Item) (*svn.LogEntry, error) {
 	entry := &svn.LogEntry{Revision: logRev, RevProps: make(svn.Props)}
 	for index, target := range []*string{&entry.Author, nil, &entry.Message} {
 		optional := item.List[index+2]
-		if optional.Kind != ListKind || len(optional.List) > 1 {
+		value, err := optionalItemString(optional)
+		if err != nil {
 			return nil, malformed("invalid log revision property")
 		}
 		if len(optional.List) == 0 {
 			continue
 		}
-		if optional.List[0].Kind != StringKind {
-			return nil, malformed("invalid log revision property")
-		}
-		value := string(optional.List[0].String)
-		if index == 1 {
-			parsedDate, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value))
-			if err != nil {
-				return nil, malformedCause(err, "invalid log date")
-			}
-			entry.Date = parsedDate
-		} else {
+		if target != nil {
 			*target = value
+			continue
 		}
+		entry.Date, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(value))
+		if err != nil {
+			return nil, malformedCause(err, "invalid log date")
+		}
+	}
+	return entry, nil
+}
+
+func parseLogEntry(item Item) (*svn.LogEntry, error) {
+	entry, err := parseLogHeader(item)
+	if err != nil {
+		return nil, err
 	}
 	for _, changed := range item.List[0].List {
 		parsed, err := parseChangedPath(changed)
@@ -785,26 +814,24 @@ func parseChangedPath(item Item) (svn.ChangedPath, error) {
 		changed.CopyfromPath = string(item.List[2].List[0].String)
 		changed.CopyfromRev = copyRev
 	}
-	if len(item.List) > 3 && item.List[3].Kind == ListKind {
-		flags := item.List[3].List
-		if len(flags) > 0 {
-			var nodeKind string
-			switch flags[0].Kind {
-			case StringKind:
-				nodeKind = string(flags[0].String)
-			case WordKind:
-				nodeKind = flags[0].Word
-			default:
-				return svn.ChangedPath{}, malformed("invalid changed path node kind")
-			}
-			changed.NodeKind, _ = svn.ParseNodeKind(nodeKind)
+	if len(item.List) <= 3 || item.List[3].Kind != ListKind {
+		return changed, nil
+	}
+	flags := item.List[3].List
+	if len(flags) > 0 {
+		nodeKind := flags[0].Word
+		if flags[0].Kind == StringKind {
+			nodeKind = string(flags[0].String)
+		} else if flags[0].Kind != WordKind {
+			return svn.ChangedPath{}, malformed("invalid changed path node kind")
 		}
-		if len(flags) > 1 {
-			changed.TextModified = parseTristate(flags[1])
-		}
-		if len(flags) > 2 {
-			changed.PropsModified = parseTristate(flags[2])
-		}
+		changed.NodeKind, _ = svn.ParseNodeKind(nodeKind)
+	}
+	if len(flags) > 1 {
+		changed.TextModified = parseTristate(flags[1])
+	}
+	if len(flags) > 2 {
+		changed.PropsModified = parseTristate(flags[2])
 	}
 	return changed, nil
 }
@@ -873,6 +900,8 @@ func inheritanceWord(inheritance mergeinfo.Inheritance) string {
 		return "explicit"
 	case mergeinfo.InheritanceInherited:
 		return "inherited"
+	case mergeinfo.InheritanceNearestAncestor:
+		fallthrough
 	default:
 		return "nearest-ancestor"
 	}
@@ -946,15 +975,16 @@ func parseDirent(items []Item, path string) (*svn.Dirent, error) {
 	if items[2].Word != "true" && items[2].Word != "false" {
 		return nil, malformed("invalid directory entry property flag")
 	}
-	if len(items) > 4 {
-		if items[4].Kind != ListKind || len(items[4].List) > 1 {
-			return nil, malformed("invalid directory entry date")
-		}
-		if len(items[4].List) == 1 {
-			dirent.Time, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(string(items[4].List[0].String)))
-			if err != nil {
-				return nil, malformedCause(err, "invalid directory entry date")
-			}
+	if len(items) <= 4 {
+		return dirent, nil
+	}
+	if items[4].Kind != ListKind || len(items[4].List) > 1 {
+		return nil, malformed("invalid directory entry date")
+	}
+	if len(items[4].List) == 1 {
+		dirent.Time, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(string(items[4].List[0].String)))
+		if err != nil {
+			return nil, malformedCause(err, "invalid directory entry date")
 		}
 	}
 	if len(items) > 5 && len(items[5].List) == 1 {
@@ -985,6 +1015,7 @@ func parseLock(items []Item) (*svn.Lock, error) {
 	return lock, nil
 }
 
+// ChangeRevProp sets or deletes a revision property, checking oldValue unless dontCare is true.
 func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	if !revision.IsValid() || name == "" {
 		return fmt.Errorf("%w: invalid revision property change", svn.ErrIncorrectParams)
@@ -1008,26 +1039,32 @@ func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, 
 	return err
 }
 
+// DoUpdate starts a report of local state for an update to revision.
 func (session *Session) DoUpdate(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, sendCopyfrom, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
 	return session.startReport(ctx, "update", editor, optionalRevision(revision), String([]byte(target)), Word(boolWord(reportRecurse(depth))), Word(depth.String()), Word(boolWord(sendCopyfrom)), Word(boolWord(ignoreAncestry)))
 }
 
+// DoSwitch starts an update report that switches target to switchURL.
 func (session *Session) DoSwitch(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, switchURL string, sendCopyfrom, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
 	return session.startReport(ctx, "switch", editor, optionalRevision(revision), String([]byte(target)), Word(boolWord(reportRecurse(depth))), String([]byte(switchURL)), Word(depth.String()), Word(boolWord(sendCopyfrom)), Word(boolWord(ignoreAncestry)))
 }
 
+// DoStatus starts a report to compare local state with the repository at revision.
 func (session *Session) DoStatus(ctx context.Context, target string, revision svn.Revnum, depth svn.Depth, editor delta.Editor) (ra.Reporter, error) {
 	return session.startReport(ctx, "status", editor, String([]byte(target)), Word(boolWord(reportRecurse(depth))), optionalRevision(revision), Word(depth.String()))
 }
 
+// DoDiff starts a report of differences between target and versusURL.
 func (session *Session) DoDiff(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, ignoreAncestry, textDeltas bool, versusURL string, editor delta.Editor) (ra.Reporter, error) {
 	return session.startReport(ctx, "diff", editor, optionalRevision(revision), String([]byte(target)), Word(boolWord(reportRecurse(depth))), Word(boolWord(ignoreAncestry)), String([]byte(versusURL)), Word(boolWord(textDeltas)), Word(depth.String()))
 }
 
+// GetCommitEditor starts a commit. The editor owns the connection until the edit ends.
 func (session *Session) GetCommitEditor(ctx context.Context, revprops svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
 	return session.startCommit(ctx, revprops, lockTokens, keepLocks, callback)
 }
 
+// Lock requests locks in path order and reports each result through callback.
 func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.Revnum, comment string, steal bool, callback ra.LockCallback) error {
 	paths := sortedRevisionPaths(pathRevisions)
 	if len(paths) == 0 {
@@ -1052,16 +1089,16 @@ func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.R
 			}
 		}
 		if callback != nil {
-			if callbackErr := callback(path, lock, commandErr); callbackErr != nil {
-				return callbackErr
-			}
-		} else if commandErr != nil {
+			commandErr = callback(path, lock, commandErr)
+		}
+		if commandErr != nil {
 			return commandErr
 		}
 	}
 	return nil
 }
 
+// Unlock releases locks in path order, optionally breaking them without a matching token.
 func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string, breakLock bool, callback ra.LockCallback) error {
 	paths := sortedStringPaths(pathTokens)
 	if len(paths) == 0 {
@@ -1088,6 +1125,7 @@ func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string
 	return nil
 }
 
+// Replay drives editor with the changes made in a single revision.
 func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor) error {
 	return session.conn.streamCommand(ctx, "replay", func() error {
 		if err := session.conn.driveEditor(ctx, editor, true); err != nil {
