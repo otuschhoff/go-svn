@@ -45,6 +45,25 @@ func TestCrawlSubtreeBeforeSibling(t *testing.T) {
 	}
 }
 
+func TestUpdatePathErrors(t *testing.T) {
+	db := createTestWorkingCopy(t)
+	defer func() { _ = db.Close() }()
+	opts := UpdateOptions{AddsAsModification: true}
+	editor := updateEditor{database: db, options: opts}
+	info := &Info{Path: filepath.Join(db.RootPath(), "missing"), Kind: svn.NodeFile}
+	if adopted, err := editor.adoptAdd(t.Context(), info, info.Kind); adopted || err != nil {
+		t.Errorf("adoptAdd(missing) = %t, %v", adopted, err)
+	}
+	row := &nodeRow{relpath: "invalid\x00name", presence: string(PresenceNormal)}
+	info.Path = filepath.Join(db.RootPath(), row.relpath)
+	if adopted, err := editor.adoptAdd(t.Context(), info, info.Kind); adopted || err == nil {
+		t.Errorf("adoptAdd(invalid) = %t, %v", adopted, err)
+	}
+	if err := db.restoreMissing(t.Context(), row, &opts); err == nil {
+		t.Error("restoreMissing ignored invalid path")
+	}
+}
+
 func TestEmptyUpdateBumpsBase(t *testing.T) {
 	ctx := t.Context()
 	repo := inmem.NewRepository("memory://bump", "uuid")

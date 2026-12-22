@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -150,12 +151,12 @@ func (db *Database) collectExternals(ctx context.Context, target, base, anchor s
 }
 
 func (database *Database) recordUpdateExternals(ctx context.Context, definitionPath, definitionReposPath string, value []byte) error {
-	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND def_local_relpath=?`, database.wcID, definitionPath); err != nil {
+	definitions, err := parseExternals(string(value), filepath.Join(database.wcRoot, filepath.FromSlash(definitionPath)))
+	if err != nil {
 		return err
 	}
-	definitions, err := ParseExternals(string(value))
-	if err != nil {
-		return nil
+	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND def_local_relpath=?`, database.wcID, definitionPath); err != nil {
+		return fmt.Errorf("clear externals defined at %q: %w", definitionPath, err)
 	}
 	for _, definition := range definitions {
 		repositoryPath := externalDefinitionLocation(database.repository.Root, definitionReposPath, definition.URL)

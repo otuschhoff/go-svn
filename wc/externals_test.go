@@ -1,6 +1,7 @@
 package wc
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -53,5 +54,21 @@ func TestParseExternalsRejectsInvalidDefinitions(t *testing.T) {
 		if _, err := ParseExternals(value); err == nil {
 			t.Errorf("ParseExternals(%q) succeeded", value)
 		}
+	}
+}
+
+func TestRecordUpdateExternalsKeepsRegistrationsOnParseError(t *testing.T) {
+	db := createTestWorkingCopy(t)
+	defer func() { _ = db.Close() }()
+	ctx := t.Context()
+	if err := db.recordUpdateExternals(ctx, "", "trunk", []byte("^/lib vendor")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.recordUpdateExternals(ctx, "", "trunk", []byte("^/lib")); !errors.Is(err, svn.ErrClientInvalidExternalsDescription) {
+		t.Errorf("malformed definition: %v", err)
+	}
+	externals, err := db.Externals(ctx)
+	if err != nil || len(externals) != 1 || externals[0].LocalPath != "vendor" {
+		t.Fatalf("registrations after parse failure = %+v, error = %v", externals, err)
 	}
 }

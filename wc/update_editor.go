@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/props"
@@ -860,7 +861,13 @@ func (editor *updateEditor) adoptAdd(ctx context.Context, info *Info, kind svn.N
 		return false, nil
 	}
 	st, err := os.Lstat(info.Path)
-	if err != nil || (!st.IsDir() || kind != svn.NodeDir) && (!st.Mode().IsRegular() || kind != svn.NodeFile) {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check local add: %w", err)
+	}
+	if (!st.IsDir() || kind != svn.NodeDir) && (!st.Mode().IsRegular() || kind != svn.NodeFile) {
 		return false, nil
 	}
 	_, err = editor.database.sql.ExecContext(ctx, "DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND op_depth>0", editor.database.wcID, info.RelativePath, info.OperationDepth)

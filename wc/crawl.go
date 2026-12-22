@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -165,8 +167,10 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 		return nil
 	}
 	name := filepath.Join(db.wcRoot, filepath.FromSlash(row.relpath))
-	if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(name); err == nil || errors.Is(err, syscall.ENOTDIR) {
 		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("check for missing node: %w", err)
 	}
 	info, err := db.Info(ctx, name)
 	if err != nil {
@@ -177,7 +181,13 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 	}
 	for p := filepath.Dir(name); p != db.wcRoot; p = filepath.Dir(p) {
 		stat, err := os.Lstat(p)
-		if err != nil || !stat.IsDir() {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("check parent before restore: %w", err)
+		}
+		if !stat.IsDir() {
 			return nil
 		}
 	}
