@@ -38,14 +38,17 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 		rev = q.youngest
 	}
 	ed := &updateEditor{q: q, b: b, rev: rev, src: src, target: target, bulk: x.SendAll == "true", inline: x.SendAll == "true" || x.get("include-props") == "yes"}
-	b.WriteString(declaration + `<S:update-report xmlns:S="` + davxml.SVN + `" xmlns:D="` + davxml.DAV + `" xmlns:V="` + davxml.DAVSVN + `"`)
+	const header = declaration + `<S:update-report xmlns:S="` + davxml.SVN + `" xmlns:D="` + davxml.DAV + `" xmlns:V="` + davxml.DAVSVN + `"`
+	var attrs string
 	if ed.bulk {
-		b.WriteString(` send-all="true"`)
+		attrs += ` send-all="true"`
 	}
 	if ed.inline {
-		b.WriteString(` inline-props="true"`)
+		attrs += ` inline-props="true"`
 	}
-	b.WriteByte('>')
+	if _, err := b.WriteString(header + attrs + ">"); err != nil {
+		return fmt.Errorf("write update report header: %w", err)
+	}
 	copyfrom, ignore := x.get("send-copyfrom-args") == "yes", x.get("ignore-ancestry") == "yes"
 	var rp ra.Reporter
 	if x.has("dst-path") {
@@ -122,7 +125,9 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 	if e = rp.FinishReport(ctx); e != nil {
 		return e
 	}
-	b.WriteString("</S:update-report>\n")
+	if _, err := b.WriteString("</S:update-report>\n"); err != nil {
+		return fmt.Errorf("write update report footer: %w", err)
+	}
 	return nil
 }
 
@@ -206,7 +211,9 @@ func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopyS
 			i.sha = ` sha1-checksum="` + sum.Hex() + `"`
 		}
 		if i.added {
-			ed.b.WriteString(i.sha)
+			if _, err := ed.b.WriteString(i.sha); err != nil {
+				return nil, fmt.Errorf("write update file checksum: %w", err)
+			}
 		}
 	} else if i.added {
 		fmt.Fprintf(ed.b, ` bc-url="%s/!svn/bc/%d/%s"`, escape(q.root), created, escape(uri(full)))
@@ -269,7 +276,9 @@ func (f file) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.Windo
 	if !f.bulk {
 		return nil, nil
 	}
-	fmt.Fprintf(f.b, "<S:txdelta%s>", f.base)
+	if _, err := fmt.Fprintf(f.b, "<S:txdelta%s>", f.base); err != nil {
+		return nil, fmt.Errorf("write update txdelta: %w", err)
+	}
 	return textDelta(f.b, f.q.diffVersion(), "</S:txdelta>"), nil
 }
 
