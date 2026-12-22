@@ -6,6 +6,8 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Cancel checks ctx and each operation's context before forwarding the edit.
+// Window callbacks check ctx alone, and AbortEdit always reaches editor.
 func Cancel(ctx context.Context, editor Editor) Editor {
 	return &cancelEditor{ctx: ctx, editor: editor}
 }

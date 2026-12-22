@@ -8,6 +8,7 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
+// TreeNode holds the in-memory state of a file, directory, or absent entry.
 type TreeNode struct {
 	Kind            svn.NodeKind
 	Props           svn.Props
@@ -18,6 +19,7 @@ type TreeNode struct {
 	Children        map[string]*TreeNode
 }
 
+// TreeBuilder applies editor operations directly to an in-memory tree.
 type TreeBuilder struct {
 	root           *TreeNode
 	TargetRevision svn.Revnum
@@ -25,6 +27,7 @@ type TreeBuilder struct {
 	aborted        bool
 }
 
+// NewTreeBuilder starts an edit with an empty root directory.
 func NewTreeBuilder() *TreeBuilder {
 	return &TreeBuilder{root: newDirectoryNode()}
 }
@@ -37,13 +40,16 @@ func NewTreeBuilderFrom(root *TreeNode) *TreeBuilder {
 	return &TreeBuilder{root: root}
 }
 
+// Root returns the live tree, including changes made during an edit.
 func (builder *TreeBuilder) Root() *TreeNode { return builder.root }
 
+// SetTargetRevision records the revision the edit is building.
 func (builder *TreeBuilder) SetTargetRevision(_ context.Context, revision svn.Revnum) error {
 	builder.TargetRevision = revision
 	return nil
 }
 
+// OpenRoot opens the current tree for editing unless the edit has ended.
 func (builder *TreeBuilder) OpenRoot(context.Context, svn.Revnum) (DirEditor, error) {
 	if builder.closed || builder.aborted {
 		return nil, fmt.Errorf("tree editor is closed")
@@ -51,7 +57,10 @@ func (builder *TreeBuilder) OpenRoot(context.Context, svn.Revnum) (DirEditor, er
 	return &treeDir{node: builder.root}, nil
 }
 
+// CloseEdit marks the edit complete and prevents reopening the root.
 func (builder *TreeBuilder) CloseEdit(context.Context) error { builder.closed = true; return nil }
+
+// AbortEdit stops the edit without rolling back changes already made.
 func (builder *TreeBuilder) AbortEdit(context.Context) error { builder.aborted = true; return nil }
 
 type (
@@ -229,8 +238,7 @@ func cloneCopySource(source *CopySource) *CopySource {
 	if source == nil {
 		return nil
 	}
-	copy := *source
-	return &copy
+	return new(*source)
 }
 
 func supportedChecksumKind(kind svn.ChecksumKind) bool {

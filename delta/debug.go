@@ -9,6 +9,8 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Trace logs each operation to writer before forwarding it to editor.
+// Logging failures do not affect the edit.
 func Trace(writer io.Writer, editor Editor) Editor {
 	return &traceEditor{trace: &traceWriter{writer: writer}, editor: editor}
 }
