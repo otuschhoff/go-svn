@@ -1,9 +1,16 @@
+// Package lz4 encodes and decodes raw LZ4 blocks for svndiff2.
 package lz4
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
+)
+
+var (
+	errTruncatedMatchOffset = errors.New("truncated match offset")
+	errMatchExceedsBounds   = errors.New("match exceeds output bounds")
 )
 
 const (
@@ -11,7 +18,7 @@ const (
 	hashBits  = 16
 )
 
-var matchTables = sync.Pool{New: func() any { return new([1 << hashBits]int) }}
+var matchTables = sync.Pool{New: func() any { return new([1 << hashBits]int) }} //nolint:gochecknoglobals // reuse the large per-block hash table across concurrent encoders
 
 const (
 	lastLiterals   = 5
@@ -40,29 +47,38 @@ func DecodeBlock(source []byte, size int) ([]byte, error) {
 		if position == len(source) {
 			break
 		}
-		if position+2 > len(source) {
-			return nil, fmt.Errorf("truncated match offset")
-		}
-		offset := int(binary.LittleEndian.Uint16(source[position:]))
-		position += 2
-		if offset == 0 || offset > len(output) {
-			return nil, fmt.Errorf("invalid match offset %d", offset)
-		}
-		matchLength, err := readLength(source, &position, int(token&0x0f))
+		output, err = appendMatch(output, source, &position, token)
 		if err != nil {
 			return nil, err
-		}
-		matchLength += 4
-		if matchLength > size-len(output) {
-			return nil, fmt.Errorf("match exceeds output bounds")
-		}
-		start := len(output) - offset
-		for index := 0; index < matchLength; index++ {
-			output = append(output, output[start+index])
 		}
 	}
 	if position != len(source) || len(output) != size {
 		return nil, fmt.Errorf("decoded %d bytes, want %d", len(output), size)
+	}
+	return output, nil
+}
+
+// The capacity is the declared block size. Matches may overlap their own output.
+func appendMatch(output, source []byte, position *int, token byte) ([]byte, error) {
+	if len(source)-*position < 2 {
+		return nil, errTruncatedMatchOffset
+	}
+	offset := int(binary.LittleEndian.Uint16(source[*position:]))
+	*position += 2
+	if offset == 0 || offset > len(output) {
+		return nil, fmt.Errorf("invalid match offset %d", offset)
+	}
+	matchLength, err := readLength(source, position, int(token&0x0f))
+	if err != nil {
+		return nil, err
+	}
+	matchLength += 4
+	if matchLength > cap(output)-len(output) {
+		return nil, errMatchExceedsBounds
+	}
+	start := len(output) - offset
+	for index := 0; index < matchLength; index++ {
+		output = append(output, output[start+index])
 	}
 	return output, nil
 }
@@ -132,20 +148,12 @@ func readLength(source []byte, position *int, length int) (int, error) {
 }
 
 func appendSequence(output, literals []byte, offset, matchLength int) []byte {
-	tokenPosition := len(output)
-	output = append(output, 0)
-	literalNibble := len(literals)
-	if literalNibble > 15 {
-		literalNibble = 15
-	}
-	matchNibble := matchLength - 4
-	if matchNibble > 15 {
-		matchNibble = 15
-	}
-	output[tokenPosition] = byte(literalNibble<<4 | matchNibble)
+	literalNibble := min(len(literals), 15)
+	matchNibble := min(matchLength-4, 15)
+	output = append(output, byte(literalNibble)<<4|byte(matchNibble&0x0f))
 	output = appendExtendedLength(output, len(literals)-15)
 	output = append(output, literals...)
-	output = append(output, byte(offset), byte(offset>>8))
+	output = binary.LittleEndian.AppendUint16(output, uint16(offset&maxOffset))
 	return appendExtendedLength(output, matchLength-4-15)
 }
 
@@ -160,14 +168,13 @@ func appendLastLiterals(output, literals []byte) []byte {
 }
 
 func appendExtendedLength(output []byte, extra int) []byte {
-	if extra < 0 {
-		return output
-	}
-	for extra >= 255 {
+	for ; extra >= 0; extra -= 255 {
+		if extra < 255 {
+			return append(output, byte(extra))
+		}
 		output = append(output, 255)
-		extra -= 255
 	}
-	return append(output, byte(extra))
+	return output
 }
 
 func equal4(first, second []byte) bool {
