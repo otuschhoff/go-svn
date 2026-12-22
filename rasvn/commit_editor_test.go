@@ -9,14 +9,30 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestCommitParametersRevpropCapabilities(t *testing.T) {
+	var session Session
+	if _, err := session.commitParameters(nil, nil, false); !errors.Is(err, svn.ErrBadPropertyValue) {
+		t.Fatalf("missing legacy log: %v", err)
+	}
+	props := svn.Props{"svn:log": {}, "custom:ticket": []byte("42")}
+	if _, err := session.commitParameters(props, nil, false); !errors.Is(err, svn.ErrRANotImplemented) {
+		t.Fatalf("extra legacy revprop: %v", err)
+	}
+	session.capabilities = map[string]bool{"commit-revprops": true, "ephemeral-txnprops": true}
+	params, err := session.commitParameters(nil, nil, false)
+	if err != nil || len(params) != 4 || params[0].Kind != StringKind || len(params[0].String) != 0 || len(params[3].List) != 2 {
+		t.Fatalf("empty revprops: params=%#v err=%v", params, err)
+	}
+}
+
 func TestCommitEditorStreamsDeltaAndCommitInfo(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
-	defer clientStream.Close()
-	defer serverStream.Close()
+	defer testutil.Close(t, clientStream)
 	session := &Session{
 		conn:          newConnection(clientStream, nil, "", "", false),
 		repositoryURL: "svn://host/repo",
@@ -32,8 +48,7 @@ func TestCommitEditorStreamsDeltaAndCommitInfo(t *testing.T) {
 		content[index] = byte(index % 251)
 	}
 	go func() {
-		serverDone <- serveCommitExchange(serverStream, content)
-		_ = serverStream.Close()
+		serverDone <- errors.Join(serveCommitExchange(serverStream, content), serverStream.Close())
 	}()
 
 	var info *ra.CommitInfo
@@ -149,9 +164,9 @@ func serveCommitExchange(stream net.Conn, expected []byte) error {
 			return malformed("editor command=%#v, want %s", item, want)
 		}
 	}
-	decoder, err := delta.NewSvndiffReader(bytes.NewReader(deltaWire.Bytes()))
-	if err != nil {
-		return err
+	decoder, decoderErr := delta.NewSvndiffReader(bytes.NewReader(deltaWire.Bytes()))
+	if decoderErr != nil {
+		return decoderErr
 	}
 	var content bytes.Buffer
 	for {
@@ -194,8 +209,8 @@ func TestParseCommitInfoRejectsMalformedDate(t *testing.T) {
 
 func TestCommitEditorEarlyErrorSendsAbort(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: map[string]bool{}}
 	done := make(chan error, 1)
 	go func() {
@@ -250,8 +265,8 @@ func TestCommitEditorEarlyErrorSendsAbort(t *testing.T) {
 
 func TestCommitAbortReleasesConnection(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false), capabilities: map[string]bool{}}
 	done := make(chan error, 1)
 	go func() {
@@ -273,7 +288,7 @@ func TestCommitAbortReleasesConnection(t *testing.T) {
 			done <- errors.Join(err, malformed("expected abort-edit"))
 			return
 		}
-		if err := writeTestItem(writer, response("success")); err != nil {
+		if err = writeTestItem(writer, response("success")); err != nil {
 			done <- err
 			return
 		}
@@ -305,8 +320,8 @@ func TestCommitAbortReleasesConnection(t *testing.T) {
 
 func TestCancelledCommitAbort(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	session := &Session{conn: newConnection(client, nil, "", "", false)}
 	go func() {
 		reader, writer := NewReader(server), NewWriter(server)
