@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -37,9 +38,8 @@ func TestServiceHandler(t *testing.T) {
 			t.Fatalf("got %+v, want %v", got, want)
 		}
 	}
-	rebound, err := net.Listen("tcp4", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
+	// Another process can claim the port between shutdown and a second Listen.
+	if err := l.Close(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("listener was not closed by service shutdown: %v", err)
 	}
-	rebound.Close()
 }
