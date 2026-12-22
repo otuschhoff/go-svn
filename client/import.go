@@ -10,12 +10,14 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+// ImportOptions controls which local paths and properties are committed by Import.
 type ImportOptions struct {
 	RevisionProperties svn.Props
 	Depth              svn.Depth
@@ -28,188 +30,204 @@ type ImportOptions struct {
 	NoAutoProps        bool
 }
 
+// Import commits a local file or directory tree without creating a working copy.
 func (client *Client) Import(ctx context.Context, source, repositoryURL, destination string, options ImportOptions) (*ra.CommitInfo, error) {
 	stat, err := os.Lstat(source)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Can't stat '%s': %v", source, err))
+		return nil, &svn.Error{Code: svn.ErrIllegalTarget, Message: fmt.Sprintf("Can't stat '%s': %v", source, err)}
 	}
 	if err != nil {
+		return nil, errctx.Wrap("stat import source", err)
+	}
+	plan := importPlan{options: options, seenDirectories: make(map[string]bool)}
+	if !options.NoAutoProps || !options.NoIgnore {
+		session, _, openErr := ra.Open(ctx, repositoryURL, client.Callbacks)
+		if openErr != nil {
+			return nil, errctx.Wrap("open import repository", openErr)
+		}
+		defer func() { _ = session.Close() }()
+		if rulesErr := plan.readRules(ctx, session, destination, stat.IsDir()); rulesErr != nil {
+			return nil, rulesErr
+		}
+	}
+	plan.addParents(destination, stat.IsDir())
+	if err := plan.walk(source, destination); err != nil {
 		return nil, err
 	}
-	// import.c:966: read rules once at the nearest existing directory.
-	var sources [][]byte
-	var localIgnores []string
-	if !options.NoAutoProps || !options.NoIgnore {
-		session, _, err := ra.Open(ctx, repositoryURL, client.Callbacks)
-		if err != nil {
+	if !stat.IsDir() {
+		name := filepath.Base(source)
+		if plan.ignored(name, true) {
+			return &ra.CommitInfo{Revision: svn.InvalidRevnum}, nil
+		}
+		if err := plan.addFile(source, destination, name); err != nil {
 			return nil, err
-		}
-		defer session.Close()
-		rev, err := session.LatestRevision(ctx)
-		if err != nil {
-			return nil, err
-		}
-		dir := strings.Trim(destination, "/")
-		if !stat.IsDir() {
-			dir = path.Dir(dir)
-		}
-		if dir == "." {
-			dir = ""
-		}
-		requested := dir
-		for dir != "." && dir != "" {
-			kind, err := session.CheckPath(ctx, dir, rev)
-			if err != nil {
-				return nil, err
-			}
-			if kind == svn.NodeDir {
-				break
-			}
-			parent := path.Dir(dir)
-			if parent == dir {
-				return nil, svn.ErrRAIllegalURL
-			}
-			dir = parent
-		}
-		if dir == "." {
-			dir = ""
-		}
-		ancestors, err := session.GetInheritedProps(ctx, dir, rev)
-		if err != nil {
-			return nil, err
-		}
-		_, _, p, err := session.GetDir(ctx, dir, rev, 0)
-		if err != nil {
-			return nil, err
-		}
-		if dir == requested {
-			localIgnores = strings.Fields(string(p[props.Ignore]))
-		}
-		options.GlobalIgnores = append([]string(nil), options.GlobalIgnores...)
-		for _, item := range append(ancestors, ra.InheritedProps{Props: p}) {
-			sources = append(sources, item.Props[props.AutoProps])
-			options.GlobalIgnores = append(options.GlobalIgnores, strings.Fields(string(item.Props[props.GlobalIgnores]))...)
 		}
 	}
-	actions := make([]Action, 0)
-	seenDirectories := make(map[string]bool)
-	addDirectory := func(name string) {
-		name = strings.TrimPrefix(path.Clean("/"+name), "/")
-		if name != "" && name != "." && !seenDirectories[name] {
-			actions = append(actions, Action{Kind: ActionMkdir, Path: name, AllowExisting: true})
-			seenDirectories[name] = true
-		}
+	if len(plan.actions) == 0 {
+		return &ra.CommitInfo{Revision: svn.InvalidRevnum}, nil
 	}
-	if options.Parents {
-		parentDestination := destination
-		if !stat.IsDir() {
-			parentDestination = path.Dir(destination)
+	return client.Mucc(ctx, repositoryURL, plan.actions, MuccOptions{RevisionProperties: options.RevisionProperties, BaseRevision: svn.InvalidRevnum})
+}
+
+type importPlan struct {
+	options         ImportOptions
+	sources         [][]byte
+	localIgnores    []string
+	seenDirectories map[string]bool
+	actions         []Action
+}
+
+// import.c:966: read rules once at the nearest existing directory.
+func (plan *importPlan) readRules(ctx context.Context, session ra.Session, destination string, isDir bool) error {
+	rev, err := session.LatestRevision(ctx)
+	if err != nil {
+		return errctx.Wrap("get import rules revision", err)
+	}
+	requested := strings.Trim(destination, "/")
+	if !isDir {
+		requested = path.Dir(requested)
+	}
+	if requested == "." {
+		requested = ""
+	}
+	dir, err := existingImportDirectory(ctx, session, requested, rev)
+	if err != nil {
+		return err
+	}
+	ancestors, err := session.GetInheritedProps(ctx, dir, rev)
+	if err != nil {
+		return errctx.Wrap("get inherited import properties", err)
+	}
+	_, _, p, err := session.GetDir(ctx, dir, rev, 0)
+	if err != nil {
+		return errctx.Wrap("get import directory properties", err)
+	}
+	if dir == requested {
+		plan.localIgnores = strings.Fields(string(p[props.Ignore]))
+	}
+	ignores := append([]string(nil), plan.options.GlobalIgnores...)
+	for _, item := range append(ancestors, ra.InheritedProps{Props: p}) {
+		plan.sources = append(plan.sources, item.Props[props.AutoProps])
+		ignores = append(ignores, strings.Fields(string(item.Props[props.GlobalIgnores]))...)
+	}
+	plan.options.GlobalIgnores = ignores
+	return nil
+}
+
+func existingImportDirectory(ctx context.Context, session ra.Session, dir string, rev svn.Revnum) (string, error) {
+	for dir != "." && dir != "" {
+		kind, checkErr := session.CheckPath(ctx, dir, rev)
+		if checkErr != nil {
+			return "", errctx.Wrap("check import ancestor", checkErr)
 		}
-		parts := strings.Split(strings.Trim(parentDestination, "/"), "/")
+		if kind == svn.NodeDir {
+			return dir, nil
+		}
+		parent := path.Dir(dir)
+		if parent == dir {
+			return "", svn.ErrRAIllegalURL
+		}
+		dir = parent
+	}
+	return "", nil
+}
+
+func (plan *importPlan) addDirectory(name string) {
+	name = strings.TrimPrefix(path.Clean("/"+name), "/")
+	if name != "" && name != "." && !plan.seenDirectories[name] {
+		plan.actions = append(plan.actions, Action{Kind: ActionMkdir, Path: name, AllowExisting: true})
+		plan.seenDirectories[name] = true
+	}
+}
+
+func (plan *importPlan) addParents(destination string, isDir bool) {
+	if plan.options.Parents {
+		if !isDir {
+			destination = path.Dir(destination)
+		}
+		parts := strings.Split(strings.Trim(destination, "/"), "/")
 		for index := range parts {
-			addDirectory(strings.Join(parts[:index+1], "/"))
+			plan.addDirectory(strings.Join(parts[:index+1], "/"))
 		}
-	} else if stat.IsDir() {
-		addDirectory(destination)
+	} else if isDir {
+		plan.addDirectory(destination)
 	}
-	err = filepath.WalkDir(source, func(filename string, entry os.DirEntry, walkErr error) error {
+}
+
+func (plan *importPlan) ignored(name string, immediate bool) bool {
+	return !plan.options.NoIgnore && (importIgnored(name, plan.options.GlobalIgnores) || immediate && importIgnored(name, plan.localIgnores))
+}
+
+func (plan *importPlan) walk(source, destination string) error {
+	err := filepath.WalkDir(source, func(filename string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		relative, err := filepath.Rel(source, filename)
 		if err != nil || relative == "." {
-			return err
+			return errctx.Wrap("relativize import path", err)
 		}
-		if entry.Name() == ".svn" && entry.IsDir() {
-			return filepath.SkipDir
-		}
-		if !options.NoIgnore && (importIgnored(entry.Name(), options.GlobalIgnores) || filepath.Dir(relative) == "." && importIgnored(entry.Name(), localIgnores)) {
+		rel := filepath.ToSlash(relative)
+		if plan.skipEntry(entry, rel) {
 			if entry.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		level := strings.Count(filepath.ToSlash(relative), "/") + 1
-		if options.Depth == svn.DepthEmpty || options.Depth == svn.DepthFiles && (entry.IsDir() || level > 1) || options.Depth == svn.DepthImmediates && level > 1 {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		name := path.Join(destination, filepath.ToSlash(relative))
+		name := path.Join(destination, rel)
 		if entry.IsDir() {
-			addDirectory(name)
+			plan.addDirectory(name)
 			return nil
 		}
-		fileActions, err := importFileActions(filename, name, entry.Name(), options, sources)
-		if err != nil {
-			return err
-		}
-		actions = append(actions, fileActions...)
-		return nil
+		return plan.addFile(filename, name, entry.Name())
 	})
-	if err != nil {
-		return nil, err
-	}
-	if !stat.IsDir() {
-		name := filepath.Base(source)
-		if !options.NoIgnore && (importIgnored(name, options.GlobalIgnores) || importIgnored(name, localIgnores)) {
-			return &ra.CommitInfo{Revision: svn.InvalidRevnum}, nil
-		}
-		fileActions, err := importFileActions(source, destination, name, options, sources)
-		if err != nil {
-			return nil, err
-		}
-		actions = append(actions, fileActions...)
-	}
-	if len(actions) == 0 {
-		return &ra.CommitInfo{Revision: svn.InvalidRevnum}, nil
-	}
-	return client.Mucc(ctx, repositoryURL, actions, MuccOptions{RevisionProperties: options.RevisionProperties, BaseRevision: svn.InvalidRevnum})
+	return errctx.Wrap("walk import source", err)
 }
 
-func importFileActions(filename, destination, basename string, options ImportOptions, sources [][]byte) ([]Action, error) {
+func (plan *importPlan) skipEntry(entry os.DirEntry, relative string) bool {
+	if entry.Name() == ".svn" && entry.IsDir() {
+		return true
+	}
+	nested := strings.Contains(relative, "/")
+	if plan.ignored(entry.Name(), !nested) {
+		return true
+	}
+	depth := plan.options.Depth
+	return depth == svn.DepthEmpty || depth == svn.DepthFiles && (entry.IsDir() || nested) || depth == svn.DepthImmediates && nested
+}
+
+func (plan *importPlan) addFile(filename, destination, basename string) error {
+	actions, err := plan.importFileActions(filename, destination, basename)
+	if err != nil {
+		return err
+	}
+	plan.actions = append(plan.actions, actions...)
+	return nil
+}
+
+func (plan *importPlan) importFileActions(filename, destination, basename string) ([]Action, error) {
 	info, err := os.Lstat(filename)
 	if err != nil {
-		return nil, err
+		return nil, errctx.Wrap("stat import file", err)
 	}
 	if info.Mode()&os.ModeSymlink == 0 && !info.Mode().IsRegular() {
-		if options.Force {
+		if plan.options.Force {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("%w: unsupported filesystem node %s", svn.ErrNodeUnexpectedKind, filename)
 	}
 	properties := make(svn.Props)
 	if info.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(filename)
-		if err != nil {
-			return nil, err
+		target, linkErr := os.Readlink(filename)
+		if linkErr != nil {
+			return nil, errctx.Wrap("read import symlink", linkErr)
 		}
 		properties[props.Special] = []byte("*")
 		content := []byte("link " + target)
 		return buildImportActions(destination, properties, Action{Kind: ActionPut, Path: destination, Content: content, RequireNew: true}), nil
 	}
-	sample, err := readImportSample(filename)
-	if err != nil {
+	if err := plan.setImportProperties(filename, basename, info, properties); err != nil {
 		return nil, err
-	}
-	if info.Mode()&0o100 != 0 {
-		properties[props.Executable] = []byte{}
-	}
-	if detected := props.DetectMIMEType("", sample); props.IsBinaryMIMEType(detected) {
-		properties[props.MIMEType] = []byte(detected)
-	}
-	if !options.NoAutoProps {
-		if err := wc.ApplyAutoProps(basename, properties, options.ConfigAutoProps, sources); err != nil {
-			return nil, err
-		}
-		for pattern, values := range options.AutoProps {
-			if matched, _ := path.Match(pattern, basename); matched {
-				for propertyName, value := range values {
-					properties[propertyName] = append([]byte(nil), value...)
-				}
-			}
-		}
 	}
 	style := string(properties[props.EOLStyle])
 	if style == "native" {
@@ -226,6 +244,34 @@ func importFileActions(filename, destination, basename string, options ImportOpt
 		return openImportStream(filename, basename, style, keywordSpec)
 	}
 	return buildImportActions(destination, properties, Action{Kind: ActionPut, Path: destination, OpenContent: openFn, RequireNew: true}), nil
+}
+
+func (plan *importPlan) setImportProperties(filename, basename string, info os.FileInfo, properties svn.Props) error {
+	sample, err := readImportSample(filename)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&0o100 != 0 {
+		properties[props.Executable] = []byte{}
+	}
+	if detected := props.DetectMIMEType("", sample); props.IsBinaryMIMEType(detected) {
+		properties[props.MIMEType] = []byte(detected)
+	}
+	if plan.options.NoAutoProps {
+		return nil
+	}
+	if err := wc.ApplyAutoProps(basename, properties, plan.options.ConfigAutoProps, plan.sources); err != nil {
+		return errctx.Wrap("apply import auto-props", err)
+	}
+	for pattern, values := range plan.options.AutoProps {
+		if matched, _ := path.Match(pattern, basename); !matched {
+			continue
+		}
+		for propertyName, value := range values {
+			properties[propertyName] = append([]byte(nil), value...)
+		}
+	}
+	return nil
 }
 
 func buildImportActions(destination string, properties svn.Props, put Action) []Action {
