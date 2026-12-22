@@ -44,14 +44,14 @@ func (session *Session) startReport(ctx context.Context, command string, editor 
 }
 
 func (reporter *reporter) SetPath(ctx context.Context, path string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
-	if !revision.IsValid() {
+	if revision < 0 {
 		return svn.NewError(svn.ErrIncorrectParams, "invalid report revision")
 	}
 	return reporter.send(ctx, "set-path", String([]byte(path)), Number(uint64(revision)), Word(boolWord(startEmpty)), optionalString(lockToken), Word(depth.String()))
 }
 
 func (reporter *reporter) LinkPath(ctx context.Context, path, url string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
-	if !revision.IsValid() {
+	if revision < 0 {
 		return svn.NewError(svn.ErrIncorrectParams, "invalid report revision")
 	}
 	return reporter.send(ctx, "link-path", String([]byte(path)), String([]byte(url)), Number(uint64(revision)), Word(boolWord(startEmpty)), optionalString(lockToken), Word(depth.String()))

@@ -24,31 +24,31 @@ type commitEditor struct {
 	response      chan error
 }
 
-func (session *Session) startCommit(ctx context.Context, revprops svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (_ delta.Editor, resultErr error) {
-	if revprops == nil {
-		revprops = make(svn.Props)
-	}
+func (session *Session) commitParameters(revprops svn.Props, lockTokens map[string]string, keepLocks bool) ([]Item, error) {
 	hasCommitRevprops := session.capabilities[string(ra.CapabilityCommitRevprops)]
 	logMessage, hasLogMessage := revprops["svn:log"]
+	if !hasCommitRevprops && !hasLogMessage {
+		return nil, svn.NewError(svn.ErrBadPropertyValue, "a log message is required by this server")
+	}
+	if !hasCommitRevprops && len(revprops) > 1 {
+		return nil, svn.NewError(svn.ErrRANotImplemented, "server does not support commit revision properties")
+	}
+	parameters := []Item{String(logMessage), lockTokenItems(lockTokens), Word(boolWord(keepLocks))}
 	if !hasCommitRevprops {
-		if !hasLogMessage {
-			return nil, svn.NewError(svn.ErrBadPropertyValue, "a log message is required by this server")
-		}
-		if len(revprops) > 1 {
-			return nil, svn.NewError(svn.ErrRANotImplemented, "server does not support commit revision properties")
-		}
+		return parameters, nil
 	}
 	props := cloneProps(revprops)
-	if hasCommitRevprops && session.capabilities[string(ra.CapabilityEphemeralTxnprops)] {
+	if session.capabilities[string(ra.CapabilityEphemeralTxnprops)] {
 		props["svn:txn-client-compat-version"] = []byte(txnClientCompatVersion)
 		props["svn:txn-user-agent"] = []byte(txnUserAgent)
 	}
-	if !hasLogMessage {
-		logMessage = []byte{}
-	}
-	parameters := []Item{String(logMessage), lockTokenItems(lockTokens), Word(boolWord(keepLocks))}
-	if hasCommitRevprops {
-		parameters = append(parameters, propertyItems(props))
+	return append(parameters, propertyItems(props)), nil
+}
+
+func (session *Session) startCommit(ctx context.Context, revprops svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (_ delta.Editor, resultErr error) {
+	parameters, err := session.commitParameters(revprops, lockTokens, keepLocks)
+	if err != nil {
+		return nil, err
 	}
 	conn := session.conn
 	conn.mu.Lock()
@@ -95,7 +95,7 @@ func (session *Session) startCommit(ctx context.Context, revprops svn.Props, loc
 	return editor, nil
 }
 
-func (editor *commitEditor) CloseEdit(ctx context.Context) (resultErr error) {
+func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 	editor.mu.Lock()
 	defer editor.mu.Unlock()
 	if editor.done {
@@ -117,7 +117,7 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) (resultErr error) {
 		_ = editor.conn.closeStream()
 		return err
 	}
-	if err := editor.conn.authenticate(ctx); err != nil {
+	if err = editor.conn.authenticate(ctx); err != nil {
 		stop()
 		_ = editor.conn.closeStream()
 		return normalizeContextError(ctx, err)
@@ -140,7 +140,7 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) (resultErr error) {
 	return nil
 }
 
-func (editor *commitEditor) AbortEdit(ctx context.Context) (resultErr error) {
+func (editor *commitEditor) AbortEdit(ctx context.Context) error {
 	editor.mu.Lock()
 	defer editor.mu.Unlock()
 	if editor.done {
@@ -151,11 +151,11 @@ func (editor *commitEditor) AbortEdit(ctx context.Context) (resultErr error) {
 	return editor.finish(ctx, "abort-edit")
 }
 
-func (editor *commitEditor) finish(ctx context.Context, command string) (resultErr error) {
+func (editor *commitEditor) finish(ctx context.Context, command string) error {
 	stop, err := editor.conn.interruptOnCancel(ctx)
 	if err != nil {
 		_ = editor.conn.closeStream()
-		<-editor.response
+		<-editor.response //nolint:errcheck // Wait for the interrupted reader; keep the original error.
 		editor.response = nil
 		return err
 	}
