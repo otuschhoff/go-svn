@@ -48,11 +48,7 @@ func (session *Session) lockPath(ctx context.Context, name string, revision svn.
 	var body strings.Builder
 	body.WriteString(`<?xml version="1.0" encoding="utf-8"?><lockinfo xmlns="DAV:"><lockscope><exclusive/></lockscope><locktype><write/></locktype>`)
 	if comment != "" {
-		body.WriteString(`<owner>`)
-		if err := xml.EscapeText(&body, []byte(comment)); err != nil {
-			return nil, err
-		}
-		body.WriteString(`</owner>`)
+		xmlText(&body, "owner", comment)
 	}
 	body.WriteString(`</lockinfo>`)
 	headers := http.Header{"Content-Type": []string{contentXML}, "Timeout": []string{"Infinite"}}
@@ -70,6 +66,10 @@ func (session *Session) lockPath(ctx context.Context, name string, revision svn.
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusCreated {
 		return nil, lockStatusError(response, name)
 	}
+	return decodeLock(response, name)
+}
+
+func decodeLock(response *http.Response, name string) (*svn.Lock, error) {
 	var parsed lockResponse
 	if err := xml.NewDecoder(response.Body).Decode(&parsed); err != nil {
 		return nil, malformed("invalid LOCK response: %v", err)
@@ -80,10 +80,11 @@ func (session *Session) lockPath(ctx context.Context, name string, revision svn.
 	value := parsed.Discovery.Locks[0]
 	lock := &svn.Lock{Path: name, Token: strings.TrimSpace(value.Token), Owner: response.Header.Get(davxml.LockOwner), Comment: value.Owner}
 	if created := response.Header.Get(davxml.CreationDate); created != "" {
-		lock.CreationDate, err = time.Parse(time.RFC3339Nano, created)
+		date, err := time.Parse(time.RFC3339Nano, created)
 		if err != nil {
 			return nil, malformed("invalid lock creation date %q", created)
 		}
+		lock.CreationDate = date
 	}
 	if timeout := strings.TrimSpace(value.Timeout); timeout != "" && !strings.EqualFold(timeout, "Infinite") {
 		if !strings.HasPrefix(strings.ToLower(timeout), "second-") {
@@ -105,20 +106,7 @@ func (session *Session) unlock(ctx context.Context, pathTokens map[string]string
 		if err := validateRelpath(name); err != nil {
 			return err
 		}
-		token := pathTokens[name]
-		var err error
-		if breakLock && token == "" {
-			var lock *svn.Lock
-			lock, err = session.GetLock(ctx, name)
-			if err == nil && lock == nil {
-				err = fmt.Errorf("%w: %s", svn.ErrRANotLocked, name)
-			} else if err == nil {
-				token = lock.Token
-			}
-		}
-		if err == nil {
-			err = session.unlockPath(ctx, name, token, breakLock)
-		}
+		err := session.unlockPath(ctx, name, pathTokens[name], breakLock)
 		if callback != nil {
 			if callbackErr := callback(name, nil, err); callbackErr != nil {
 				return callbackErr
@@ -131,6 +119,16 @@ func (session *Session) unlock(ctx context.Context, pathTokens map[string]string
 }
 
 func (session *Session) unlockPath(ctx context.Context, name, token string, breakLock bool) error {
+	if breakLock && token == "" {
+		lock, err := session.GetLock(ctx, name)
+		if err != nil {
+			return err
+		}
+		if lock == nil {
+			return fmt.Errorf("%w: %s", svn.ErrRANotLocked, name)
+		}
+		token = lock.Token
+	}
 	if token == "" {
 		return fmt.Errorf("%w: empty lock token for %s", svn.ErrRANotLocked, name)
 	}
@@ -188,21 +186,7 @@ func (session *Session) changeRevProp(ctx context.Context, revision svn.Revnum, 
 		}
 		oldValue, dontCare = current, false
 	}
-	properties := svn.Props{name: append([]byte(nil), value...)}
-	if value == nil {
-		properties[name] = nil
-	}
-	var oldValues map[string]*[]byte
-	if !dontCare {
-		oldValues = make(map[string]*[]byte)
-		if oldValue == nil {
-			oldValues[name] = nil
-		} else {
-			copy := append([]byte(nil), oldValue...)
-			oldValues[name] = &copy
-		}
-	}
-	body, err := propertyUpdateXML(properties, oldValues)
+	body, err := revisionPropertyUpdateXML(name, value, oldValue, dontCare)
 	if err != nil {
 		return err
 	}
@@ -220,4 +204,17 @@ func (session *Session) changeRevProp(ctx context.Context, revision svn.Revnum, 
 		return fmt.Errorf("%w: revision property %s", svn.ErrFSPropBasevalueMismatch, name)
 	}
 	return checkProppatchResponse(response)
+}
+
+func revisionPropertyUpdateXML(name string, value, oldValue []byte, dontCare bool) ([]byte, error) {
+	properties := svn.Props{name: append([]byte(nil), value...)}
+	var oldValues map[string]*[]byte
+	if !dontCare {
+		oldValues = map[string]*[]byte{name: nil}
+		if oldValue != nil {
+			previous := append([]byte(nil), oldValue...)
+			oldValues[name] = &previous
+		}
+	}
+	return propertyUpdateXML(properties, oldValues)
 }

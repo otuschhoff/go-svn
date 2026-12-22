@@ -101,6 +101,31 @@ func TestLockCallbacksContinueAfterPathFailure(t *testing.T) {
 	}
 }
 
+func TestUnlockBreakMissingLockCallsBackWithoutUnlock(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodOptions:
+			setHTTPv2Headers(w.Header(), true)
+		case "REPORT":
+			_, _ = io.WriteString(w, `<S:get-locks-report xmlns:S="svn:"/>`)
+		default:
+			t.Errorf("unexpected request: %s", r.Method)
+		}
+	}))
+	defer server.Close()
+	session := openTestSession(t, server.URL+"/repo")
+	stop := errors.New("stop unlocking")
+	err := session.Unlock(t.Context(), map[string]string{"file": ""}, true, func(path string, lock *svn.Lock, pathErr error) error {
+		if path != "file" || lock != nil || !errors.Is(pathErr, svn.ErrRANotLocked) || pathErr.Error() != svn.ErrRANotLocked.Error()+": file" {
+			t.Fatalf("unlock callback: path=%q lock=%v error=%v", path, lock, pathErr)
+		}
+		return stop
+	})
+	if err != stop { //nolint:errorlint // The callback's sentinel must be returned by identity.
+		t.Fatalf("Unlock returned %v, want unwrapped callback error", err)
+	}
+}
+
 func TestLockStatusErrors(t *testing.T) {
 	tests := map[int]svn.Code{
 		http.StatusBadRequest:       svn.ErrFSNoSuchLock,

@@ -82,7 +82,7 @@ func TestHTTPv2CommitEditorRequestSequence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := directory.ChangeProp(context.Background(), "custom:directory", []byte("set")); err != nil {
+	if err = directory.ChangeProp(context.Background(), "custom:directory", []byte("set")); err != nil {
 		t.Fatal(err)
 	}
 	file, err := directory.AddFile(context.Background(), "project/data.txt", nil)
@@ -285,9 +285,12 @@ func TestCommitRejectsAddOfExistingFile(t *testing.T) {
 }
 
 func TestProppatchMultiStatusFailure(t *testing.T) {
-	body := `<D:multistatus xmlns:D="DAV:"><D:response><D:href>/repo/file</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 409 Conflict</D:status></D:propstat></D:response></D:multistatus>`
+	body := `<D:multistatus xmlns:D="DAV:"><D:response><D:href>/repo/file</D:href>
+		<D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+		<D:propstat><D:prop/><D:status> HTTP/1.1 409 Conflict </D:status></D:propstat>
+		</D:response></D:multistatus>`
 	response := &http.Response{StatusCode: http.StatusMultiStatus, Body: io.NopCloser(strings.NewReader(body))}
-	if err := checkProppatchResponse(response); !errors.Is(err, svn.ErrRADAVProppatchFailed) {
+	if err := checkProppatchResponse(response); !errors.Is(err, svn.ErrRADAVProppatchFailed) || err.Error() != "PROPPATCH failed: HTTP/1.1 409 Conflict" {
 		t.Fatalf("error=%v", err)
 	}
 }

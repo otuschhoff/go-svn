@@ -67,16 +67,18 @@ type commitDelta struct {
 	closed  bool
 }
 
+type mergeProperties struct {
+	Version string `xml:"version-name"`
+	Date    string `xml:"creationdate"`
+	Author  string `xml:"creator-displayname"`
+	Error   string `xml:"post-commit-err"`
+}
+
 type mergeResponse struct {
 	Responses []struct {
 		Propstats []struct {
-			Status string `xml:"status"`
-			Props  struct {
-				Version string `xml:"version-name"`
-				Date    string `xml:"creationdate"`
-				Author  string `xml:"creator-displayname"`
-				Error   string `xml:"post-commit-err"`
-			} `xml:"prop"`
+			Status string          `xml:"status"`
+			Props  mergeProperties `xml:"prop"`
 		} `xml:"propstat"`
 	} `xml:"updated-set>response"`
 }
@@ -318,12 +320,13 @@ func (directory *commitDir) AddFile(ctx context.Context, name string, source *de
 		return nil, err
 	}
 	file := &commitFile{editor: directory.editor, name: name, baseRevision: svn.InvalidRevnum, added: true, properties: make(svn.Props)}
-	if source != nil {
+	switch {
+	case source != nil:
 		if err := directory.editor.copy(ctx, name, source, false); err != nil {
 			return nil, err
 		}
 		file.copied = true
-	} else if !directory.added && !directory.editor.wasDeleted(name) {
+	case !directory.added && !directory.editor.wasDeleted(name):
 		response, err := directory.editor.session.transport.request(ctx, http.MethodHead, appendURLPath(directory.editor.session.url, name), nil, nil)
 		if err != nil {
 			return nil, err
@@ -532,11 +535,11 @@ func (editor *commitEditor) copySourceURL(ctx context.Context, source *delta.Cop
 	}
 	root, err := url.Parse(editor.session.info.RepositoryRoot)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("parse copy source repository root: %w", err)
 	}
 	candidate, err := url.Parse(source.Path)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("parse copy source URL: %w", err)
 	}
 	if canonicalOrigin(candidate) == "" || canonicalOrigin(candidate) != canonicalOrigin(root) {
 		return "", fmt.Errorf("%w: copy source is outside repository", svn.ErrRAIllegalURL)
@@ -639,14 +642,17 @@ func checkProppatchResponse(response *http.Response) error {
 		}
 		return malformed("invalid PROPPATCH response: %v: %s", err, body)
 	}
+	return multistatus.checkStatuses()
+}
+
+func (multistatus proppatchMultiStatus) checkStatuses() error {
 	for _, item := range multistatus.Responses {
-		statuses := []string{item.Status}
-		for _, propstat := range item.Propstats {
-			statuses = append(statuses, propstat.Status)
+		if err := checkProppatchStatus(item.Status); err != nil {
+			return err
 		}
-		for _, status := range statuses {
-			if status != "" && !davStatusSuccessful(status) {
-				return &svn.Error{Code: svn.ErrRADAVProppatchFailed, Message: "PROPPATCH failed: " + strings.TrimSpace(status)}
+		for _, propstat := range item.Propstats {
+			if err := checkProppatchStatus(propstat.Status); err != nil {
+				return err
 			}
 		}
 	}
@@ -668,21 +674,25 @@ func malformedProppatchStatuses(body []byte) (bool, error) {
 		}
 		status := strings.TrimSpace(remaining[:end])
 		found = true
-		if !davStatusSuccessful(status) {
-			return true, &svn.Error{Code: svn.ErrRADAVProppatchFailed, Message: "PROPPATCH failed: " + status}
+		if err := checkProppatchStatus(status); err != nil {
+			return true, err
 		}
 		remaining = remaining[end+1:]
 	}
 	return found, nil
 }
 
-func davStatusSuccessful(status string) bool {
-	fields := strings.Fields(status)
-	if len(fields) < 2 {
-		return false
+func checkProppatchStatus(status string) error {
+	if status == "" {
+		return nil
 	}
-	code, err := strconv.Atoi(fields[1])
-	return err == nil && code >= 200 && code < 300
+	if fields := strings.Fields(status); len(fields) >= 2 {
+		code, err := strconv.Atoi(fields[1])
+		if err == nil && code >= 200 && code < 300 {
+			return nil
+		}
+	}
+	return svn.NewError(svn.ErrRADAVProppatchFailed, "PROPPATCH failed: "+strings.TrimSpace(status))
 }
 
 func (editor *commitEditor) mergeBody() []byte {
@@ -716,21 +726,25 @@ func parseMergeResponse(response *http.Response, repositoryRoot string) (*ra.Com
 			if !strings.Contains(stat.Status, " 200 ") || strings.TrimSpace(stat.Props.Version) == "" {
 				continue
 			}
-			revision, err := strconv.ParseInt(strings.TrimSpace(stat.Props.Version), 10, 64)
-			if err != nil {
-				return nil, malformed("invalid committed revision %q", stat.Props.Version)
-			}
-			info := &ra.CommitInfo{Revision: svn.Revnum(revision), Author: stat.Props.Author, PostCommitError: stat.Props.Error, ReposRoot: repositoryRoot}
-			if value := strings.TrimSpace(stat.Props.Date); value != "" {
-				info.Date, err = time.Parse(time.RFC3339Nano, value)
-				if err != nil {
-					return nil, malformed("invalid commit date %q", value)
-				}
-			}
-			return info, nil
+			return stat.Props.commitInfo(repositoryRoot)
 		}
 	}
 	return nil, malformed("MERGE response contains no committed revision")
+}
+
+func (props mergeProperties) commitInfo(repositoryRoot string) (*ra.CommitInfo, error) {
+	revision, err := strconv.ParseInt(strings.TrimSpace(props.Version), 10, 64)
+	if err != nil {
+		return nil, malformed("invalid committed revision %q", props.Version)
+	}
+	info := &ra.CommitInfo{Revision: svn.Revnum(revision), Author: props.Author, PostCommitError: props.Error, ReposRoot: repositoryRoot}
+	if value := strings.TrimSpace(props.Date); value != "" {
+		info.Date, err = time.Parse(time.RFC3339Nano, value)
+		if err != nil {
+			return nil, malformed("invalid commit date %q", value)
+		}
+	}
+	return info, nil
 }
 
 func propertyUpdateXML(properties svn.Props, oldValues map[string]*[]byte) ([]byte, error) {
@@ -826,18 +840,18 @@ func cloneDAVProps(properties svn.Props) svn.Props {
 	if properties == nil {
 		return nil
 	}
-	copy := make(svn.Props, len(properties))
+	cloned := make(svn.Props, len(properties))
 	for name, value := range properties {
 		// A new transaction sets every supplied revprop; nil means remove in PROPPATCH.
-		copy[name] = append([]byte{}, value...)
+		cloned[name] = append([]byte{}, value...)
 	}
-	return copy
+	return cloned
 }
 
 func cloneStrings(values map[string]string) map[string]string {
-	copy := make(map[string]string, len(values))
+	cloned := make(map[string]string, len(values))
 	for name, value := range values {
-		copy[name] = value
+		cloned[name] = value
 	}
-	return copy
+	return cloned
 }
