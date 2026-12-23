@@ -27,20 +27,9 @@ func (q *request) put(p string, kind svn.NodeKind) error {
 	if diff || base != "" {
 		sourceBuf := spillbuf.Buffer{Pattern: "dav-source-*"}
 		defer func() { _ = sourceBuf.Close() }()
-		h := md5.New()
-		if kind == svn.NodeFile {
-			if e := q.tree.FileContents(q.ctx, p, io.MultiWriter(&sourceBuf, h)); e != nil {
-				return fmt.Errorf("read base file %s: %w", p, e)
-			}
-		}
-		var mdSum [md5.Size]byte
-		if e := checkMD5(p, "Base checksum mismatch on", base, hex.EncodeToString(h.Sum(mdSum[:0]))); e != nil {
-			return e
-		}
 		var e error
-		source, e = sourceBuf.Reader()
-		if e != nil {
-			return fmt.Errorf("open base buffer: %w", e)
+		if source, e = q.readBase(&sourceBuf, p, kind, base); e != nil {
+			return e
 		}
 	}
 	out := spillbuf.Buffer{Pattern: "dav-put-*"}
@@ -72,6 +61,25 @@ func (q *request) put(p string, kind svn.NodeKind) error {
 		q.w.WriteHeader(http.StatusNoContent)
 	}
 	return nil
+}
+
+// readBase stages the current text of p and checks it against the client's base checksum.
+func (q *request) readBase(buf *spillbuf.Buffer, p string, kind svn.NodeKind, checksum string) (io.ReadSeeker, error) {
+	h := md5.New()
+	if kind == svn.NodeFile {
+		if e := q.tree.FileContents(q.ctx, p, io.MultiWriter(buf, h)); e != nil {
+			return nil, fmt.Errorf("read base file %s: %w", p, e)
+		}
+	}
+	var mdSum [md5.Size]byte
+	if e := checkMD5(p, "Base checksum mismatch on", checksum, hex.EncodeToString(h.Sum(mdSum[:0]))); e != nil {
+		return nil, e
+	}
+	source, e := buf.Reader()
+	if e != nil {
+		return nil, fmt.Errorf("open base buffer: %w", e)
+	}
+	return source, nil
 }
 
 func stagePutPayload(body io.Reader, diff bool, source io.ReadSeeker, out io.Writer) (string, error) {
