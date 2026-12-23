@@ -49,206 +49,295 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 	return parseOptions(args, os.Stdin)
 }
 
+// optionParser separates the global options, command flags and operands of a command line.
+type optionParser struct {
+	options         globalOptions
+	flags, operands []string
+	terminated      bool // by "--"
+	version         bool
+}
+
 func parseOptions(args []string, stdin io.Reader) (globalOptions, []string, error) {
-	var options globalOptions
-	var flags, operands []string
-	var terminated, versionRequested bool
+	p := &optionParser{}
+	if err := p.scan(args); err != nil {
+		return p.options, nil, err
+	}
+	p.options.verbose = slices.Contains(p.flags, "--verbose")
+	if p.version && (len(p.operands) == 0 || len(p.operands) == 1 && canonicalCommand(p.operands[0]) == "help") {
+		p.options.quiet = slices.Contains(p.flags, "--quiet")
+		return p.options, []string{"version"}, nil
+	}
+	if len(p.operands) == 0 {
+		return p.options, p.flags, nil
+	}
+	command := canonicalCommand(p.operands[0])
+	if p.version && command != "help" {
+		return p.options, nil, &optionError{command, "version"}
+	}
+	if err := checkAcceptedOptions(command, p.flags); err != nil {
+		return p.options, nil, err
+	}
+	if command == "help" {
+		p.operands[0] = "help"
+		return p.options, p.operands, nil
+	}
+	if err := p.finish(command, stdin); err != nil {
+		return p.options, nil, err
+	}
+	return p.options, append(append([]string{p.operands[0]}, p.flags...), p.operands[1:]...), nil
+}
+
+func (p *optionParser) scan(args []string) error {
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
-		if arg == "--" {
-			terminated = true
-			operands = append(operands, args...)
-			break
-		}
-		if arg == "-" || !strings.HasPrefix(arg, "-") {
-			operands = append(operands, arg)
+		switch {
+		case arg == "--":
+			p.terminated = true
+			p.operands = append(p.operands, args...)
+			return nil
+		case arg == "-" || !strings.HasPrefix(arg, "-"):
+			p.operands = append(p.operands, arg)
 			continue
 		}
-		name, value, inline := strings.Cut(strings.TrimPrefix(arg, "-"), "=")
-		if strings.HasPrefix(name, "-") {
-			name = name[1:]
-			if len(name) == 1 && shortOptions[name[0]] != "" {
-				name = shortOptions[name[0]]
-			}
-		} else if !knownOption(name) {
-			// A short option taking a value consumes the rest of the cluster.
-			cluster := arg[1:]
-			for len(cluster) > 0 {
-				name = shortOptions[cluster[0]]
-				if name == "" {
-					return options, nil, fmt.Errorf("invalid option: -%c", cluster[0])
-				}
-				cluster = cluster[1:]
-				if takesValue(name) {
-					value, inline = strings.TrimPrefix(cluster, "="), cluster != ""
-					break
-				}
-				if cluster == "" {
-					break
-				}
-				flags = append(flags, "--"+name)
-			}
-		}
-		if name == "summarise" {
-			name = "summarize"
-		}
-		if name == "cl" {
-			name = "changelist"
+		name, value, inline, err := p.split(arg)
+		if err != nil {
+			return err
 		}
 		if takesValue(name) && !inline {
 			if len(args) == 0 {
-				return options, nil, fmt.Errorf("--%s requires a value", name)
+				return fmt.Errorf("--%s requires a value", name)
 			}
 			value, args = args[0], args[1:]
 		}
-		switch name {
-		case "compatible-version":
-			if _, err := client.New(nil).WorkingCopyFormat(value); err != nil {
-				return options, nil, err
-			}
-			flags = append(flags, "--compatible-version="+value)
-		case "config-dir":
-			options.configDir = value
-		case "config-option":
-			options.configOptions = append(options.configOptions, value)
-		case "username":
-			options.username = value
-		case "password-from-stdin":
-			options.passwordStdin = true
-		case "trust-server-cert":
-			options.trustFailures = strings.TrimPrefix(options.trustFailures+",unknown-ca", ",")
-		case "password":
-			options.password = value
-			options.passwordSet = true
-		case "force-interactive":
-			options.forceInteractive = true
-		case "non-interactive":
-			options.nonInteractive = true
-		case "no-auth-cache":
-			options.noAuthCache = true
-		case "trust-server-cert-failures":
-			options.trustFailures = strings.TrimPrefix(options.trustFailures+","+value, ",")
-		case "help":
-			operands = append([]string{"help"}, operands...)
-		case "version":
-			versionRequested = true
-		default:
-			flag := "--" + name
-			if takesValue(name) || inline {
-				flag += "=" + value
-			}
-			flags = append(flags, flag)
+		if err = p.set(name, value, inline); err != nil {
+			return err
 		}
 	}
-	options.verbose = slices.Contains(flags, "--verbose")
-	if versionRequested && (len(operands) == 0 || len(operands) == 1 && canonicalCommand(operands[0]) == "help") {
-		options.quiet = slices.Contains(flags, "--quiet")
-		return options, []string{"version"}, nil
-	}
-	if len(operands) == 0 {
-		return options, flags, nil
-	}
-	command := canonicalCommand(operands[0])
-	if versionRequested && command != "help" {
-		return options, nil, &optionError{command, "version"}
-	}
-	if allowed, ok := acceptedOptions[command]; ok {
-		for _, flag := range flags {
-			name, _, _ := strings.Cut(flag[2:], "=")
-			if knownOption(name) && !containsOption(allowed, name) && (command != "import" || name != "parents") {
-				return options, nil, &optionError{command, name}
-			}
+	return nil
+}
+
+// split returns the long name of an option, and its value if the argument contains one.
+func (p *optionParser) split(arg string) (string, string, bool, error) {
+	name, value, inline := strings.Cut(strings.TrimPrefix(arg, "-"), "=")
+	if long, ok := strings.CutPrefix(name, "-"); ok {
+		name = long
+		if len(name) == 1 && shortOptions[name[0]] != "" {
+			name = shortOptions[name[0]]
+		}
+	} else if !knownOption(name) {
+		var err error
+		name, value, inline, err = p.splitCluster(arg[1:])
+		if err != nil {
+			return "", "", false, err
 		}
 	}
-	if command == "help" {
-		operands[0] = "help"
-		return options, operands, nil
+	switch name {
+	case "summarise":
+		name = "summarize"
+	case "cl":
+		name = "changelist"
 	}
-	if options.passwordStdin && (slices.Contains(flags, "--file=-") || slices.Contains(flags, "--targets=-")) {
-		return options, nil, svn.NewError(svn.ErrCLArgParsingError, "Cannot read both password and file or targets from stdin")
+	return name, value, inline, nil
+}
+
+// splitCluster handles all but the last option of a nonempty cluster of short options.
+func (p *optionParser) splitCluster(cluster string) (string, string, bool, error) {
+	for {
+		name := shortOptions[cluster[0]]
+		if name == "" {
+			return "", "", false, fmt.Errorf("invalid option: -%c", cluster[0])
+		}
+		cluster = cluster[1:]
+		if takesValue(name) {
+			// A short option taking a value consumes the rest of the cluster.
+			return name, strings.TrimPrefix(cluster, "="), cluster != "", nil
+		}
+		if cluster == "" {
+			return name, "", false, nil
+		}
+		p.flags = append(p.flags, "--"+name)
 	}
-	for _, f := range flags {
-		name, value, _ := strings.Cut(f, "=")
-		switch name {
-		case "--x-viewspec":
-			if value != "classic" && value != "svn11" {
-				return options, nil, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid --x-viewspec value", value))
-			}
-		case "--editor-cmd":
-			options.editor = value
-		case "--encoding":
-			options.encoding = value
-		case "--force-log":
-			options.forceLog = true
-		case "--message":
-			options.messageSet = true
-			options.message = value
-		case "--file":
-			options.messageFile = value
-		case "--targets":
-			data, err := readInput(stdin, value)
-			if err != nil {
-				return options, nil, err
-			}
-			paths := strings.FieldsFunc(string(data), func(r rune) bool { return r == '\r' || r == '\n' })
-			if len(paths) == 0 && len(operands) == 1 {
-				return options, nil, svn.ErrCLInsufficientArgs
-			}
-			operands = append(operands, paths...)
-		case "--with-revprop":
-			if command != "log" {
-				prop, _, _ := strings.Cut(value, "=")
-				if value == "" {
-					return options, nil, svn.NewError(svn.ErrCLArgParsingError, "Revision property pair is empty")
-				}
-				if strings.HasPrefix(prop, "svn:") {
-					return options, nil, svn.NewError(svn.ErrClientPropertyName, "Standard properties can't be set explicitly as revision properties")
-				}
-			}
+}
+
+func (p *optionParser) set(name, value string, inline bool) error {
+	options := &p.options
+	switch name {
+	case "compatible-version":
+		if _, err := client.New(nil).WorkingCopyFormat(value); err != nil {
+			return err
+		}
+		p.flags = append(p.flags, "--compatible-version="+value)
+	case "config-dir":
+		options.configDir = value
+	case "config-option":
+		options.configOptions = append(options.configOptions, value)
+	case "username":
+		options.username = value
+	case "password-from-stdin":
+		options.passwordStdin = true
+	case "trust-server-cert":
+		options.trustFailures = strings.TrimPrefix(options.trustFailures+",unknown-ca", ",")
+	case "password":
+		options.password = value
+		options.passwordSet = true
+	case "force-interactive":
+		options.forceInteractive = true
+	case "non-interactive":
+		options.nonInteractive = true
+	case "no-auth-cache":
+		options.noAuthCache = true
+	case "trust-server-cert-failures":
+		options.trustFailures = strings.TrimPrefix(options.trustFailures+","+value, ",")
+	case "help":
+		p.operands = append([]string{"help"}, p.operands...)
+	case "version":
+		p.version = true
+	default:
+		flag := "--" + name
+		if takesValue(name) || inline {
+			flag += "=" + value
+		}
+		p.flags = append(p.flags, flag)
+	}
+	return nil
+}
+
+func checkAcceptedOptions(command string, flags []string) error {
+	allowed, ok := acceptedOptions[command]
+	if !ok {
+		return nil
+	}
+	for _, flag := range flags {
+		name, _, _ := strings.Cut(flag[2:], "=")
+		if knownOption(name) && !containsOption(allowed, name) && (command != "import" || name != "parents") {
+			return &optionError{command, name}
 		}
 	}
-	flags = slices.DeleteFunc(flags, func(f string) bool { return strings.HasPrefix(f, "--targets=") })
-	if err := validateTargets(command, operands[1:], flags); err != nil {
-		return options, nil, err
+	return nil
+}
+
+// finish moves the options that every command shares out of the flags and checks the operands.
+func (p *optionParser) finish(command string, stdin io.Reader) error {
+	if p.options.passwordStdin && (slices.Contains(p.flags, "--file=-") || slices.Contains(p.flags, "--targets=-")) {
+		return svn.NewError(svn.ErrCLArgParsingError, "Cannot read both password and file or targets from stdin")
 	}
-	if options.messageSet && options.messageFile != "" {
-		return options, nil, svn.NewError(svn.ErrCLArgParsingError, "--message (-m) and --file (-F) are mutually exclusive")
+	if err := p.applyFlags(command, stdin); err != nil {
+		return err
 	}
-	flags = slices.DeleteFunc(flags, func(f string) bool {
+	p.flags = slices.DeleteFunc(p.flags, func(f string) bool { return strings.HasPrefix(f, "--targets=") })
+	if err := validateTargets(command, p.operands[1:], p.flags); err != nil {
+		return err
+	}
+	if p.options.messageSet && p.options.messageFile != "" {
+		return svn.NewError(svn.ErrCLArgParsingError, "--message (-m) and --file (-F) are mutually exclusive")
+	}
+	p.flags = slices.DeleteFunc(p.flags, func(f string) bool {
 		name, _, _ := strings.Cut(f, "=")
 		return name == "--encoding" || name == "--editor-cmd" || name == "--force-log" || name == "--message" || name == "--file" && command != "propset"
 	})
+	if err := normalizeDepth(command, p.flags); err != nil {
+		return err
+	}
+	if command != "log" && command != "mergeinfo" && command != "status" && command != "proplist" && slices.Contains(p.flags, "--quiet") {
+		p.options.quiet = true
+		p.flags = slices.DeleteFunc(p.flags, func(f string) bool { return f == "--quiet" })
+	}
+	if len(p.flags) > 0 || p.terminated {
+		p.flags = append(p.flags, "--")
+	}
+	return nil
+}
+
+func (p *optionParser) applyFlags(command string, stdin io.Reader) error {
+	for _, f := range p.flags {
+		if err := p.apply(command, f, stdin); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *optionParser) apply(command, flag string, stdin io.Reader) error {
+	name, value, _ := strings.Cut(flag, "=")
+	switch name {
+	case "--x-viewspec":
+		if value != "classic" && value != "svn11" {
+			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid --x-viewspec value", value))
+		}
+	case "--editor-cmd":
+		p.options.editor = value
+	case "--encoding":
+		p.options.encoding = value
+	case "--force-log":
+		p.options.forceLog = true
+	case "--message":
+		p.options.messageSet = true
+		p.options.message = value
+	case "--file":
+		p.options.messageFile = value
+	case "--targets":
+		return p.readTargets(stdin, value)
+	case "--with-revprop":
+		if command != "log" {
+			return checkNewRevprop(value)
+		}
+	}
+	return nil
+}
+
+func (p *optionParser) readTargets(stdin io.Reader, name string) error {
+	data, err := readInput(stdin, name)
+	if err != nil {
+		return err
+	}
+	paths := strings.FieldsFunc(string(data), func(r rune) bool { return r == '\r' || r == '\n' })
+	if len(paths) == 0 && len(p.operands) == 1 {
+		return svn.ErrCLInsufficientArgs
+	}
+	p.operands = append(p.operands, paths...)
+	return nil
+}
+
+func checkNewRevprop(value string) error {
+	if value == "" {
+		return svn.NewError(svn.ErrCLArgParsingError, "Revision property pair is empty")
+	}
+	if name, _, _ := strings.Cut(value, "="); strings.HasPrefix(name, "svn:") {
+		return svn.NewError(svn.ErrClientPropertyName, "Standard properties can't be set explicitly as revision properties")
+	}
+	return nil
+}
+
+// normalizeDepth replaces the older recursion flags by --depth.
+func normalizeDepth(command string, flags []string) error {
 	depthSet := false
 	for i, f := range flags {
 		switch f {
 		case "--recursive":
 			flags[i] = "--depth=infinity"
 		case "--non-recursive":
-			depth := "files"
-			switch command {
-			case "status":
-				depth = "immediates"
-			case "add", "commit", "revert":
-				depth = "empty"
-			}
-			flags[i] = "--depth=" + depth
+			flags[i] = "--depth=" + nonRecursiveDepth(command)
 		}
 		if strings.HasPrefix(flags[i], "--depth=") {
 			if depthSet {
-				return options, nil, svn.NewError(svn.ErrCLArgParsingError, "Multiple depth options not allowed")
+				return svn.NewError(svn.ErrCLArgParsingError, "Multiple depth options not allowed")
 			}
 			depthSet = true
 		}
 	}
-	if command != "log" && command != "mergeinfo" && command != "status" && command != "proplist" && slices.Contains(flags, "--quiet") {
-		options.quiet = true
-		flags = slices.DeleteFunc(flags, func(f string) bool { return f == "--quiet" })
+	return nil
+}
+
+func nonRecursiveDepth(command string) string {
+	switch command {
+	case "status":
+		return "immediates"
+	case "add", "commit", "revert":
+		return "empty"
+	default:
+		return "files"
 	}
-	if len(flags) > 0 || terminated {
-		flags = append(flags, "--")
-	}
-	return options, append(append([]string{operands[0]}, flags...), operands[1:]...), nil
 }
 
 // cmdline.c canonicalizes the path before reattaching its peg.
@@ -263,108 +352,149 @@ func canonicalPegTarget(t string, at int) string {
 	return p + t[at:]
 }
 
+// targetRules says what a command accepts as targets.
+type targetRules struct {
+	local       bool // no URLs
+	homogeneous bool // all URLs or all paths
+	noPeg       bool // no peg revisions
+	parsePeg    bool // a peg revision must be valid
+}
+
 // Normalize all operands before acting on the first one (svn/util.c).
 func validateTargets(command string, targets, flags []string) error {
-	local, homogeneous, noPeg, parsePeg := false, false, false, false
+	rules, targets, err := commandTargets(command, targets, flags)
+	if err != nil {
+		return err
+	}
+	if rules.homogeneous && !sameKind(targets) {
+		return svn.NewError(svn.ErrIllegalTarget, "Cannot mix repository and working copy targets")
+	}
+	if err = checkLocalMessage(command, targets, flags); err != nil {
+		return err
+	}
+	for i, t := range targets {
+		if rules.local && isURL(t) {
+			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a local path", t))
+		}
+		if err = checkControlCharacters(command, t); err != nil {
+			return err
+		}
+		if targets[i], err = rules.trimPeg(t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// commandTargets returns the operands to check, none if the command checks its own.
+func commandTargets(command string, targets, flags []string) (targetRules, []string, error) {
 	switch command {
 	case "changelist":
 		if !slices.Contains(flags, "--remove") && len(targets) > 0 {
 			targets = targets[1:]
 		}
-		fallthrough
+		return targetRules{local: true, noPeg: true}, targets, nil
 	case "add", "commit", "cleanup", "resolve", "resolved", "revert", "status", "update", "upgrade":
-		local, noPeg = true, true
+		return targetRules{local: true, noPeg: true}, targets, nil
 	case "delete", "mkdir", "lock", "unlock":
-		homogeneous, noPeg = true, true
+		return targetRules{homogeneous: true, noPeg: true}, targets, nil
 	case "cat", "blame", "list", "info", "log":
-		parsePeg = true
+		return targetRules{parsePeg: true}, targets, nil
 	case "diff":
-		homogeneous = len(targets) > 2
+		return targetRules{homogeneous: len(targets) > 2}, targets, nil
 	case "copy", "move":
 		if len(targets) < 2 {
-			return nil
+			return targetRules{}, nil, nil
 		}
-		for _, src := range targets[:len(targets)-1] {
-			if isURL(src) != isURL(targets[0]) {
-				return svn.NewError(svn.ErrUnsupportedFeature, "Cannot mix repository and working copy sources")
-			}
+		if !sameKind(targets[:len(targets)-1]) {
+			return targetRules{}, nil, svn.NewError(svn.ErrUnsupportedFeature, "Cannot mix repository and working copy sources")
 		}
+		return targetRules{}, targets, nil
 	case "relocate", "switch", "export":
 		start := 1
 		if command == "relocate" || slices.Contains(flags, "--relocate") {
 			start = 2
 		}
-		targets = targets[min(start, len(targets)):]
-		noPeg = command == "export"
-		local = true
+		return targetRules{local: true, noPeg: command == "export"}, targets[min(start, len(targets)):], nil
 	case "import":
 		if len(targets) != 2 {
-			return nil
+			return targetRules{}, nil, nil
 		}
-		if !isURL(targets[0]) && !isURL(targets[1]) {
-			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Invalid URL '%s'", targets[1]))
+		if allLocal(targets) {
+			return targetRules{}, nil, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Invalid URL '%s'", targets[1]))
 		}
-		local = true
-		targets = targets[:1]
+		return targetRules{local: true}, targets[:1], nil
 	default:
+		return targetRules{}, nil, nil
+	}
+}
+
+func sameKind(targets []string) bool {
+	return allURLs(targets) || allLocal(targets)
+}
+
+func allLocal(targets []string) bool {
+	return !slices.ContainsFunc(targets, isURL)
+}
+
+func checkLocalMessage(command string, targets, flags []string) error {
+	if command != "delete" && command != "mkdir" && command != "move" && command != "copy" {
 		return nil
 	}
-	if homogeneous && len(targets) > 0 {
-		for _, t := range targets[1:] {
-			if isURL(t) != isURL(targets[0]) {
-				return svn.NewError(svn.ErrIllegalTarget, "Cannot mix repository and working copy targets")
-			}
-		}
+	if len(targets) == 0 || isURL(targets[len(targets)-1]) {
+		return nil
 	}
-	if len(targets) > 0 && (command == "delete" || command == "mkdir" || command == "move" || command == "copy") && !isURL(targets[len(targets)-1]) {
-		for _, f := range flags {
-			if strings.HasPrefix(f, "--message=") || strings.HasPrefix(f, "--with-revprop=") || strings.HasPrefix(f, "--file=") {
-				return svn.NewError(svn.ErrCLUnnecessaryLogMessage, "Local, non-commit operations do not take a log message or revision properties")
-			}
+	for _, f := range flags {
+		if strings.HasPrefix(f, "--message=") || strings.HasPrefix(f, "--with-revprop=") || strings.HasPrefix(f, "--file=") {
+			return svn.NewError(svn.ErrCLUnnecessaryLogMessage, "Local, non-commit operations do not take a log message or revision properties")
 		}
-	}
-	for i, t := range targets {
-		if local && isURL(t) {
-			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a local path", t))
-		}
-
-		if command == "add" || command == "mkdir" || command == "copy" || command == "move" {
-			path := t
-			if isURL(t) {
-				if decoded, err := url.PathUnescape(t); err == nil {
-					path = decoded
-				}
-			}
-			for _, c := range path {
-				if c < 32 || c == 127 {
-					return svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("Invalid control character '0x%02x' in path '%s'", c, strings.ReplaceAll(path, string(c), fmt.Sprintf("\\%03o", c))))
-				}
-			}
-		}
-		at := strings.LastIndexByte(t, '@')
-		if at < 0 || at < strings.LastIndexByte(filepath.ToSlash(t), '/') {
-			continue
-		}
-		if at == 0 {
-			return svn.NewError(svn.ErrBadFilename, fmt.Sprintf("'%s' is just a peg revision. Maybe try '%s@' instead?", t, t))
-		}
-		if !noPeg {
-			if parsePeg && at != len(t)-1 {
-				if _, err := svn.ParseRevision(t[at+1:]); err != nil {
-					return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error parsing peg revision '%s'", t[at+1:]))
-				}
-			}
-			continue
-		}
-		if at != len(t)-1 {
-			return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s': a peg revision is not allowed here", canonicalPegTarget(t, at)))
-		}
-		targets[i] = t[:at]
 	}
 	return nil
 }
 
-func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Writer) (*ra.Callbacks, error) {
+func checkControlCharacters(command, target string) error {
+	if command != "add" && command != "mkdir" && command != "copy" && command != "move" {
+		return nil
+	}
+	path := target
+	if isURL(target) {
+		if decoded, err := url.PathUnescape(target); err == nil {
+			path = decoded
+		}
+	}
+	for _, c := range path {
+		if c < 32 || c == 127 {
+			return svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("Invalid control character '0x%02x' in path '%s'", c, strings.ReplaceAll(path, string(c), fmt.Sprintf("\\%03o", c))))
+		}
+	}
+	return nil
+}
+
+// trimPeg checks the peg revision. It removes an empty one if the command takes none.
+func (r targetRules) trimPeg(t string) (string, error) {
+	at := strings.LastIndexByte(t, '@')
+	if at < 0 || at < strings.LastIndexByte(filepath.ToSlash(t), '/') {
+		return t, nil
+	}
+	if at == 0 {
+		return t, svn.NewError(svn.ErrBadFilename, fmt.Sprintf("'%s' is just a peg revision. Maybe try '%s@' instead?", t, t))
+	}
+	empty := at == len(t)-1
+	if r.noPeg {
+		if !empty {
+			return t, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s': a peg revision is not allowed here", canonicalPegTarget(t, at)))
+		}
+		return t[:at], nil
+	}
+	if r.parsePeg && !empty {
+		if _, err := svn.ParseRevision(t[at+1:]); err != nil {
+			return t, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error parsing peg revision '%s'", t[at+1:]))
+		}
+	}
+	return t, nil
+}
+
+func makeCallbacks(options globalOptions, stdin io.Reader, _, stderr io.Writer) (*ra.Callbacks, error) {
 	if options.forceInteractive && options.nonInteractive {
 		return nil, svn.NewError(svn.ErrCLArgParsingError, "--non-interactive and --force-interactive are mutually exclusive")
 	}
@@ -373,16 +503,58 @@ func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Wri
 	if interactive && options.trustFailures != "" {
 		return nil, svn.NewError(svn.ErrCLArgParsingError, "--trust-server-cert-failures requires --non-interactive")
 	}
-	if options.passwordStdin {
-		if interactive {
-			return nil, svn.NewError(svn.ErrCLArgParsingError, "--password-from-stdin requires --non-interactive")
-		}
-		password, err := readLine(stdin)
-		if err != nil && !errors.Is(err, io.EOF) {
+	if err := options.readPassword(stdin, interactive); err != nil {
+		return nil, err
+	}
+	configuration, err := loadConfig(options, stderr)
+	if err != nil {
+		return nil, err
+	}
+	baton := auth.NewCommandLineBaton(configuration, options.noAuthCache)
+	baton.ScopedPrompts = true
+	baton.DefaultUsername = options.username
+	if options.passwordSet || options.password != "" {
+		baton.DefaultPassword = &options.password
+	}
+	if interactive {
+		setPrompts(&baton.Prompt, stdin, stderr)
+	}
+	if options.trustFailures != "" {
+		acceptedFailures, err := parseTrustFailures(options.trustFailures)
+		if err != nil {
 			return nil, err
 		}
-		options.password, options.passwordSet = password, true
+		baton.Prompt.SSLServerTrust = acceptFailures(acceptedFailures)
 	}
+	return &ra.Callbacks{Auth: baton, Config: configuration}, nil
+}
+
+func setPrompts(prompt *auth.Prompt, stdin io.Reader, stderr io.Writer) {
+	if input, ok := stdin.(*os.File); !ok || input == nil || !term.IsTerminal(int(input.Fd())) {
+		stdin = bufio.NewReader(stdin)
+	}
+	prompt.Simple = simplePrompt(stdin, stderr)
+	prompt.SSHServerTrust = sshServerTrustPrompt(stdin, stderr)
+	prompt.SSLServerTrust = sslServerTrustPrompt(stdin, stderr)
+	prompt.AllowPlaintext = plaintextPrompt(stdin, stderr)
+}
+
+func (options *globalOptions) readPassword(stdin io.Reader, interactive bool) error {
+	if !options.passwordStdin {
+		return nil
+	}
+	if interactive {
+		return svn.NewError(svn.ErrCLArgParsingError, "--password-from-stdin requires --non-interactive")
+	}
+	password, err := readLine(stdin)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	options.password, options.passwordSet = password, true
+	return nil
+}
+
+func loadConfig(options globalOptions, stderr io.Writer) (*config.Config, error) {
 	configuration, err := config.Load(options.configDir)
 	if err != nil {
 		return nil, err
@@ -396,80 +568,21 @@ func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Wri
 			fmt.Fprintf(stderr, "%s: warning: W205000: Unrecognized file in argument of --config-option\n", diagnosticName())
 			continue
 		}
-		if err := configuration.ApplyOverride(override); err != nil {
+		if err = configuration.ApplyOverride(override); err != nil {
 			return nil, err
 		}
 	}
-	baton := auth.NewCommandLineBaton(configuration, options.noAuthCache)
-	baton.ScopedPrompts = true
-	baton.DefaultUsername = options.username
-	if options.passwordSet || options.password != "" {
-		baton.DefaultPassword = &options.password
+	return configuration, nil
+}
+
+// acceptFailures trusts a certificate that has no other failures than the accepted ones.
+func acceptFailures(accepted uint32) func(context.Context, string, uint32, string, bool) (*auth.Credentials, error) {
+	return func(_ context.Context, _ string, failures uint32, _ string, _ bool) (*auth.Credentials, error) {
+		if failures&^accepted != 0 {
+			return nil, svn.NewError(svn.ErrAuthnCredsUnavailable, "server certificate has unaccepted failures")
+		}
+		return &auth.Credentials{Failures: failures}, nil
 	}
-	if interactive {
-		if input == nil || !term.IsTerminal(int(input.Fd())) {
-			stdin = bufio.NewReader(stdin)
-		}
-		baton.Prompt.Simple = simplePrompt(stdin, stderr)
-		baton.Prompt.SSHServerTrust = sshServerTrustPrompt(stdin, stderr)
-		baton.Prompt.SSLServerTrust = func(_ context.Context, realm string, failures uint32, certificate string, maySave bool) (*auth.Credentials, error) {
-			der, err := base64.StdEncoding.DecodeString(certificate)
-			if err != nil {
-				return nil, err
-			}
-			fmt.Fprintf(stderr, "Error validating server certificate for '%s' (failures: %#x).\nSHA-256: %X\n", realm, failures, sha256.Sum256(der))
-			prompt := "(R)eject or accept (t)emporarily? "
-			if maySave {
-				prompt = "(R)eject, accept (t)emporarily or accept (p)ermanently? "
-			}
-			answer, err := readPromptLine(stdin, stderr, prompt)
-			if err != nil {
-				return nil, err
-			}
-			permanent := maySave && strings.EqualFold(answer, "p")
-			if !permanent && !strings.EqualFold(answer, "t") {
-				return nil, svn.ErrAuthnCredsUnavailable
-			}
-			return &auth.Credentials{Failures: failures, MaySave: permanent}, nil
-		}
-		answers := map[string]bool{}
-		var mu sync.Mutex
-		baton.Prompt.AllowPlaintext = func(_ context.Context, realm string) (bool, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if answer, ok := answers[realm]; ok {
-				return answer, nil
-			}
-			fmt.Fprintf(stderr, "Authentication realm: %s\n", realm)
-			for {
-				value, err := readPromptLine(stdin, stderr, "Store password unencrypted (yes/no)? ")
-				if err != nil {
-					return false, err
-				}
-				switch strings.ToLower(value) {
-				case "yes", "y":
-					answers[realm] = true
-					return true, nil
-				case "no", "n":
-					answers[realm] = false
-					return false, nil
-				}
-			}
-		}
-	}
-	if options.trustFailures != "" {
-		acceptedFailures, err := parseTrustFailures(options.trustFailures)
-		if err != nil {
-			return nil, err
-		}
-		baton.Prompt.SSLServerTrust = func(_ context.Context, _ string, failures uint32, _ string, _ bool) (*auth.Credentials, error) {
-			if failures&^acceptedFailures != 0 {
-				return nil, svn.NewError(svn.ErrAuthnCredsUnavailable, "server certificate has unaccepted failures")
-			}
-			return &auth.Credentials{Failures: failures}, nil
-		}
-	}
-	return &ra.Callbacks{Auth: baton, Config: configuration}, nil
 }
 
 func parseTrustFailures(value string) (uint32, error) {
@@ -490,6 +603,57 @@ func parseTrustFailures(value string) (uint32, error) {
 		failures |= failure
 	}
 	return failures, nil
+}
+
+func sslServerTrustPrompt(stdin io.Reader, stderr io.Writer) func(context.Context, string, uint32, string, bool) (*auth.Credentials, error) {
+	return func(_ context.Context, realm string, failures uint32, certificate string, maySave bool) (*auth.Credentials, error) {
+		der, err := base64.StdEncoding.DecodeString(certificate)
+		if err != nil {
+			return nil, fmt.Errorf("decode server certificate: %w", err)
+		}
+		fmt.Fprintf(stderr, "Error validating server certificate for '%s' (failures: %#x).\nSHA-256: %X\n", realm, failures, sha256.Sum256(der))
+		prompt := "(R)eject or accept (t)emporarily? "
+		if maySave {
+			prompt = "(R)eject, accept (t)emporarily or accept (p)ermanently? "
+		}
+		answer, err := readPromptLine(stdin, stderr, prompt)
+		if err != nil {
+			return nil, err
+		}
+		permanent := maySave && strings.EqualFold(answer, "p")
+		if !permanent && !strings.EqualFold(answer, "t") {
+			return nil, svn.ErrAuthnCredsUnavailable
+		}
+		return &auth.Credentials{Failures: failures, MaySave: permanent}, nil
+	}
+}
+
+// plaintextPrompt asks once for each realm.
+func plaintextPrompt(stdin io.Reader, stderr io.Writer) func(context.Context, string) (bool, error) {
+	answers := map[string]bool{}
+	var mu sync.Mutex
+	return func(_ context.Context, realm string) (bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if answer, ok := answers[realm]; ok {
+			return answer, nil
+		}
+		fmt.Fprintf(stderr, "Authentication realm: %s\n", realm)
+		for {
+			value, err := readPromptLine(stdin, stderr, "Store password unencrypted (yes/no)? ")
+			if err != nil {
+				return false, err
+			}
+			switch strings.ToLower(value) {
+			case "yes", "y":
+				answers[realm] = true
+				return true, nil
+			case "no", "n":
+				answers[realm] = false
+				return false, nil
+			}
+		}
+	}
 }
 
 func sshServerTrustPrompt(stdin io.Reader, stderr io.Writer) func(context.Context, string, string, string, string, bool) (*auth.Credentials, error) {
