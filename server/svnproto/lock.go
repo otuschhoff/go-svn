@@ -85,7 +85,7 @@ func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum,
 		return err
 	}
 	var msg string
-	switch code {
+	switch code { //nolint:exhaustive // Other errors already have the right text.
 	case svn.ErrFSNoUser:
 		msg = fmt.Sprintf("No username is currently associated with filesystem '%s'", uuid)
 	case svn.ErrFSOutOfDate:
@@ -95,19 +95,7 @@ func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum,
 		}
 		msg = fmt.Sprintf("Lock failed: newer version of '%s' exists", full)
 	case svn.ErrFSNotFile:
-		kind, e := c.session.CheckPath(ctx, name, svn.InvalidRevnum)
-		if e != nil {
-			return err
-		}
-		if kind == svn.NodeNone {
-			code = svn.ErrFSNotFound
-			if rev.IsValid() {
-				code = svn.ErrFSOutOfDate
-			}
-			msg = fmt.Sprintf("Path '%s' doesn't exist in HEAD revision", full)
-		} else {
-			msg = fmt.Sprintf("'%s' is not a file in filesystem '%s'", full, uuid)
-		}
+		return c.notFileError(ctx, name, full, uuid, rev, err)
 	case svn.ErrFSBadLockToken:
 		var svnErr *svn.Error
 		if errors.As(err, &svnErr) {
@@ -118,100 +106,144 @@ func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum,
 		code = svn.ErrFSNoSuchLock
 		msg = fmt.Sprintf("No lock on path '%s' in filesystem '%s'", full, uuid)
 	case svn.ErrFSPathAlreadyLocked, svn.ErrFSLockOwnerMismatch:
-		l, e := c.session.GetLock(ctx, name)
-		if e != nil || l == nil {
-			return err
-		}
-		if code == svn.ErrFSPathAlreadyLocked {
-			msg = fmt.Sprintf("Path '%s' is already locked by user '%s' in filesystem '%s'", full, l.Owner, uuid)
-		} else {
-			msg = fmt.Sprintf("User '%s' is trying to use a lock owned by '%s' in filesystem '%s'", c.user, l.Owner, uuid)
-		}
+		return c.lockedError(ctx, name, full, uuid, err)
 	default:
 		return err
 	}
 	return svn.NewError(code, msg)
 }
 
-// svnserve/serve.c: lock_many, unlock_many. Apply canonical targets once,
-// then reply in request order, echoing the original spelling for unlock.
-func lockMany(unlock bool) func(*connection, context.Context, []rasvn.Item) error {
-	return func(c *connection, ctx context.Context, params []rasvn.Item) error {
-		var comment string
-		var force bool
-		var requests []rasvn.Item
+func (c *connection) notFileError(ctx context.Context, name, full, uuid string, rev svn.Revnum, err error) error {
+	kind, e := c.session.CheckPath(ctx, name, svn.InvalidRevnum)
+	if e != nil {
+		return err
+	}
+	if kind != svn.NodeNone {
+		return svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'%s' is not a file in filesystem '%s'", full, uuid))
+	}
+	code := svn.ErrFSNotFound
+	if rev.IsValid() {
+		code = svn.ErrFSOutOfDate
+	}
+	return svn.NewError(code, fmt.Sprintf("Path '%s' doesn't exist in HEAD revision", full))
+}
+
+func (c *connection) lockedError(ctx context.Context, name, full, uuid string, err error) error {
+	l, e := c.session.GetLock(ctx, name)
+	if e != nil || l == nil {
+		return err
+	}
+	if code, _ := svn.ErrorCode(err); code == svn.ErrFSPathAlreadyLocked {
+		return svn.NewError(code, fmt.Sprintf("Path '%s' is already locked by user '%s' in filesystem '%s'", full, l.Owner, uuid))
+	}
+	return svn.NewError(svn.ErrFSLockOwnerMismatch, fmt.Sprintf("User '%s' is trying to use a lock owned by '%s' in filesystem '%s'", c.user, l.Owner, uuid))
+}
+
+// lockTargets holds the canonical targets of a lock-many or unlock-many command.
+type lockTargets struct {
+	names     []string // In request order.
+	revisions map[string]svn.Revnum
+	tokens    map[string]string
+}
+
+func parseLockTargets(requests []rasvn.Item, unlock bool) (lockTargets, error) {
+	targets := lockTargets{names: make([]string, len(requests)), revisions: map[string]svn.Revnum{}, tokens: map[string]string{}}
+	for i, item := range requests {
+		if item.Kind != rasvn.ListKind {
+			return lockTargets{}, svn.ErrRASvnMalformedData
+		}
+		var name, token string
+		var rev svn.Revnum
 		var err error
 		if unlock {
-			err = rasvn.ParseTuple(params, "bl", &force, &requests)
+			err = rasvn.ParseTuple(item.List, "c(?c)", &name, &token)
 		} else {
-			err = rasvn.ParseTuple(params, "(?c)bl", &comment, &force, &requests)
+			err = rasvn.ParseTuple(item.List, "c(?r)", &name, &rev)
 		}
 		if err != nil {
-			return err
+			return lockTargets{}, err
 		}
-		if err = c.mustHaveAccess(ctx, "", true, !unlock || !force); err != nil {
-			return err
+		name, err = readName(name)
+		if err != nil {
+			return lockTargets{}, err
 		}
-		names := make([]string, len(requests))
-		revisions := map[string]svn.Revnum{}
-		tokens := map[string]string{}
-		for i, item := range requests {
-			if item.Kind != rasvn.ListKind {
-				return svn.ErrRASvnMalformedData
-			}
-			var name, token string
-			var rev svn.Revnum
-			if unlock {
-				err = rasvn.ParseTuple(item.List, "c(?c)", &name, &token)
-			} else {
-				err = rasvn.ParseTuple(item.List, "c(?r)", &name, &rev)
-			}
-			if err != nil {
-				return err
-			}
-			name, err = readName(name)
-			if err != nil {
-				return err
-			}
-			names[i] = name
-			if unlock {
-				tokens[name] = token
-			} else {
-				revisions[name] = rev
-			}
-		}
-		type result struct {
-			lock *svn.Lock
-			err  error
-		}
-		results := make(map[string]result, len(names))
-		record := func(name string, lock *svn.Lock, err error) error { results[name] = result{lock, err}; return nil }
+		targets.names[i] = name
 		if unlock {
-			err = c.session.Unlock(ctx, tokens, force, record)
+			targets.tokens[name] = token
 		} else {
-			err = c.session.Lock(ctx, revisions, comment, force, record)
+			targets.revisions[name] = rev
 		}
-		for i, name := range names {
-			r, ok := results[name]
-			original := string(requests[i].List[0].String)
-			// Only ralocal's missing-result sentinel lacks a diagnostic of its own.
-			code, _ := errors.AsType[svn.Code](r.err)
-			if !ok || (!unlock && r.lock == nil && r.err == nil) || code == svn.ErrFSLockOperationFailed {
-				r.err = svn.NewError(svn.ErrFSLockOperationFailed, fmt.Sprintf("No result for '%s'.", original))
-			}
-			var e error
-			switch {
-			case r.err != nil:
-				e = c.failure(c.lockError(ctx, name, revisions[name], r.err))
-			case unlock:
-				e = c.reply("w(c)", "success", original)
-			default:
-				e = c.reply("wl", "success", lockItem(r.lock).List)
-			}
-			if e != nil {
-				return e
-			}
+	}
+	return targets, nil
+}
+
+type lockResult struct {
+	lock *svn.Lock
+	err  error
+}
+
+func (r lockResult) missing(unlock bool) bool {
+	// Only ralocal's missing-result sentinel lacks a diagnostic of its own.
+	code, _ := errors.AsType[svn.Code](r.err)
+	return !unlock && r.lock == nil && r.err == nil || code == svn.ErrFSLockOperationFailed
+}
+
+func lockMany(unlock bool) func(*connection, context.Context, []rasvn.Item) error {
+	return func(c *connection, ctx context.Context, params []rasvn.Item) error {
+		return c.lockMany(ctx, params, unlock)
+	}
+}
+
+// svnserve/serve.c: lock_many, unlock_many. Apply canonical targets once,
+// then reply in request order, echoing the original spelling for unlock.
+func (c *connection) lockMany(ctx context.Context, params []rasvn.Item, unlock bool) error {
+	var comment string
+	var force bool
+	var requests []rasvn.Item
+	var err error
+	if unlock {
+		err = rasvn.ParseTuple(params, "bl", &force, &requests)
+	} else {
+		err = rasvn.ParseTuple(params, "(?c)bl", &comment, &force, &requests)
+	}
+	if err != nil {
+		return err
+	}
+	if err = c.mustHaveAccess(ctx, "", true, !unlock || !force); err != nil {
+		return err
+	}
+	targets, err := parseLockTargets(requests, unlock)
+	if err != nil {
+		return err
+	}
+	results := make(map[string]lockResult, len(targets.names))
+	record := func(name string, lock *svn.Lock, err error) error { results[name] = lockResult{lock, err}; return nil }
+	if unlock {
+		err = c.session.Unlock(ctx, targets.tokens, force, record)
+	} else {
+		err = c.session.Lock(ctx, targets.revisions, comment, force, record)
+	}
+	for i, name := range targets.names {
+		r, ok := results[name]
+		original := string(requests[i].List[0].String)
+		if !ok || r.missing(unlock) {
+			r.err = svn.NewError(svn.ErrFSLockOperationFailed, fmt.Sprintf("No result for '%s'.", original))
 		}
-		return c.done(c.lockError(ctx, "", svn.InvalidRevnum, err))
+		r.err = c.lockError(ctx, name, targets.revisions[name], r.err)
+		if e := c.replyLock(original, r, unlock); e != nil {
+			return e
+		}
+	}
+	return c.done(c.lockError(ctx, "", svn.InvalidRevnum, err))
+}
+
+func (c *connection) replyLock(name string, r lockResult, unlock bool) error {
+	switch {
+	case r.err != nil:
+		return c.failure(r.err)
+	case unlock:
+		return c.reply("w(c)", "success", name)
+	default:
+		return c.reply("wl", "success", lockItem(r.lock).List)
 	}
 }

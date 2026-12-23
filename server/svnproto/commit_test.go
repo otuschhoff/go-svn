@@ -53,7 +53,7 @@ func TestCommitWire(t *testing.T) {
 	if err := c.handshake(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	defer c.session.Close()
+	defer testutil.Close(t, c.session)
 	out.Reset()
 	if err := c.commands(ctx); err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func TestStaleDeleteWire(t *testing.T) {
 	if err := c.handshake(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	defer c.session.Close()
+	defer testutil.Close(t, c.session)
 	if err := c.commands(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestChangeRevPropWire(t *testing.T) {
 	if err := c.handshake(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	defer c.session.Close()
+	defer testutil.Close(t, c.session)
 	out.Reset()
 	c.reader = rasvn.NewReader(strings.NewReader("( change-rev-prop2 ( 0 1:p ( 0: ) ( true ) ) ) "))
 	if err := c.commands(ctx); err != nil || !strings.Contains(out.String(), "165006") {

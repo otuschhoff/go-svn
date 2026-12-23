@@ -17,35 +17,39 @@ import (
 // svnserve/serve.c (1.15.0): change_rev_prop, change_rev_prop2, do_change_rev_prop.
 func changeRevProp(atomic bool) func(*connection, context.Context, []rasvn.Item) error {
 	return func(c *connection, ctx context.Context, params []rasvn.Item) error {
-		var rev svn.Revnum
-		var name string
-		// ParseTuple resets missing strings to nil. Preserve present empty values.
-		value, previous := []byte{}, []byte{}
-		dontCare := true
-		if atomic {
-			if err := rasvn.ParseTuple(params, "rc(?s)(b?s)", &rev, &name, &value, &dontCare, &previous); err != nil {
-				return err
-			}
-			if dontCare && previous != nil {
-				return c.failure(svn.NewError(svn.ErrIncorrectParams, "'previous-value' and 'dont-care' cannot both be set in 'change-rev-prop2' request"))
-			}
-		} else if err := rasvn.ParseTuple(params, "rc?s", &rev, &name, &value); err != nil {
-			return err
-		}
-		if err := c.mustHaveAccess(ctx, "", true, false); err != nil {
-			return err
-		}
-		if err := repos.ValidateWriteProp(name, value); err != nil {
-			return c.failure(err)
-		}
-		if err := c.session.ChangeRevProp(ctx, rev, name, value, previous, dontCare); err != nil {
-			if errors.Is(err, svn.ErrFSPropBasevalueMismatch) {
-				err = svn.NewError(svn.ErrFSPropBasevalueMismatch, fmt.Sprintf("revprop '%s' has unexpected value in filesystem", name))
-			}
-			return c.failure(readError(err, rev, ""))
-		}
-		return c.reply("w()", "success")
+		return c.changeRevProp(ctx, params, atomic)
 	}
+}
+
+func (c *connection) changeRevProp(ctx context.Context, params []rasvn.Item, atomic bool) error {
+	var rev svn.Revnum
+	var name string
+	// ParseTuple resets missing strings to nil. Preserve present empty values.
+	value, previous := []byte{}, []byte{}
+	dontCare := true
+	if atomic {
+		if err := rasvn.ParseTuple(params, "rc(?s)(b?s)", &rev, &name, &value, &dontCare, &previous); err != nil {
+			return err
+		}
+		if dontCare && previous != nil {
+			return c.failure(svn.NewError(svn.ErrIncorrectParams, "'previous-value' and 'dont-care' cannot both be set in 'change-rev-prop2' request"))
+		}
+	} else if err := rasvn.ParseTuple(params, "rc?s", &rev, &name, &value); err != nil {
+		return err
+	}
+	if err := c.mustHaveAccess(ctx, "", true, false); err != nil {
+		return err
+	}
+	if err := repos.ValidateWriteProp(name, value); err != nil {
+		return c.failure(err)
+	}
+	if err := c.session.ChangeRevProp(ctx, rev, name, value, previous, dontCare); err != nil {
+		if errors.Is(err, svn.ErrFSPropBasevalueMismatch) {
+			err = svn.NewError(svn.ErrFSPropBasevalueMismatch, fmt.Sprintf("revprop '%s' has unexpected value in filesystem", name))
+		}
+		return c.failure(readError(err, rev, ""))
+	}
+	return c.reply("w()", "success")
 }
 
 // serve.c: add_lock_tokens. ralocal checks write access on each full path.
@@ -96,28 +100,38 @@ func commitProps(log string, items []rasvn.Item) (svn.Props, error) {
 	return revProps, nil
 }
 
-func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
-	var log string
-	var locks, table []rasvn.Item
-	keep := true
+type commitRequest struct {
+	log       string
+	locks     []rasvn.Item
+	keepLocks bool
+	revProps  []rasvn.Item // nil when a legacy client sent only a log message.
+}
+
+func parseCommit(params []rasvn.Item) (commitRequest, error) {
+	req := commitRequest{keepLocks: true}
 	if len(params) == 1 {
-		if err := rasvn.ParseTuple(params, "c", &log); err != nil {
-			return err
-		}
-	} else if err := rasvn.ParseTuple(params, "clb?l", &log, &locks, &keep, &table); err != nil {
+		return req, rasvn.ParseTuple(params, "c", &req.log)
+	}
+	err := rasvn.ParseTuple(params, "clb?l", &req.log, &req.locks, &req.keepLocks, &req.revProps)
+	if len(params) >= 4 && req.revProps == nil {
+		req.revProps = []rasvn.Item{}
+	}
+	return req, err
+}
+
+func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
+	req, err := parseCommit(params)
+	if err != nil {
 		return err
 	}
-	if err := c.mustHaveAccess(ctx, "", true, len(locks) != 0); err != nil {
+	if err = c.mustHaveAccess(ctx, "", true, len(req.locks) != 0); err != nil {
 		return err
 	}
-	tokens, err := commitTokens(locks)
+	tokens, err := commitTokens(req.locks)
 	if err != nil {
 		return c.failure(err)
 	}
-	if len(params) >= 4 && table == nil {
-		table = []rasvn.Item{}
-	}
-	props, err := commitProps(log, table)
+	props, err := commitProps(req.log, req.revProps)
 	if err != nil {
 		return c.failure(err)
 	}
@@ -130,48 +144,60 @@ func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
 	if err != nil {
 		return c.failure(err)
 	}
-	if err := c.reply("w()", "success"); err != nil {
+	if err = c.reply("w()", "success"); err != nil {
 		_ = editor.AbortEdit(context.WithoutCancel(ctx))
 		return err
 	}
 	// DriveEditor writes the close/abort status or the editor failure itself.
 	drive := &commitEditor{Editor: editor}
-	if err := rasvn.DriveEditor(ctx, c.reader, c.writer, drive, false); err != nil {
+	if err = rasvn.DriveEditor(ctx, c.reader, c.writer, drive, false); err != nil {
 		c.commandCode = failureCode(err)
 		if drive.closeFailed {
-			// DriveEditor drains errors during the edit, but not a rejected
-			// close-edit. The sender still acknowledges it with abort-edit.
-			var cmd string
-			var args []rasvn.Item
-			if err := c.read("wl", &cmd, &args); err != nil {
-				return err
-			}
-			if cmd != "abort-edit" {
-				return svn.ErrRASvnMalformedData
-			}
-			return nil
+			return c.readAbort()
 		}
-		// Editor errors are already sent and drained. Transport or framing
-		// errors instead terminate the connection.
-		code, ok := svn.ErrorCode(err)
-		if !ok {
-			return err
-		}
-		switch code {
-		case svn.ErrRASvnMalformedData, svn.ErrRASvnConnectionClosed, svn.ErrRASvnRequestSize, svn.ErrRASvnResponseSize:
-			return err
-		}
-		return nil
+		return transportError(err)
 	}
 	if info == nil {
 		return nil
 	}
-	if err := c.trivialAuthRequest(); err != nil {
+	if err = c.trivialAuthRequest(); err != nil {
 		return err
 	}
-	if !keep && len(tokens) != 0 {
+	if !req.keepLocks && len(tokens) != 0 {
 		_ = c.session.Unlock(context.WithoutCancel(ctx), tokens, false, func(string, *svn.Lock, error) error { return nil })
 	}
+	return c.replyCommit(info)
+}
+
+// readAbort reads the abort-edit that acknowledges a rejected close-edit. DriveEditor drains
+// only errors during the edit.
+func (c *connection) readAbort() error {
+	var cmd string
+	var args []rasvn.Item
+	if err := c.read("wl", &cmd, &args); err != nil {
+		return err
+	}
+	if cmd != "abort-edit" {
+		return svn.ErrRASvnMalformedData
+	}
+	return nil
+}
+
+// transportError drops editor errors, which are already sent and drained. Transport or framing
+// errors instead terminate the connection.
+func transportError(err error) error {
+	code, ok := svn.ErrorCode(err)
+	if !ok {
+		return err
+	}
+	switch code { //nolint:exhaustive // All other codes come from the editor.
+	case svn.ErrRASvnMalformedData, svn.ErrRASvnConnectionClosed, svn.ErrRASvnRequestSize, svn.ErrRASvnResponseSize:
+		return err
+	}
+	return nil
+}
+
+func (c *connection) replyCommit(info *ra.CommitInfo) error {
 	var date, author, post *string
 	if !info.Date.IsZero() {
 		s := svn.FormatDate(info.Date)
@@ -213,19 +239,7 @@ func editError(err error, kind string) error {
 		return nil
 	}
 	if errors.Is(err, svn.ErrFSOutOfDate) {
-		var path string
-		if stale, ok := errors.AsType[*repos.StaleNodeError](err); ok {
-			path = stale.Path
-			switch stale.Kind {
-			case svn.NodeDir:
-				kind = "Directory "
-			case svn.NodeFile:
-				kind = "File "
-			}
-		} else {
-			path = strings.TrimPrefix(err.Error(), svn.ErrFSOutOfDate.Error()+": ")
-		}
-		return svn.NewError(svn.ErrFSTxnOutOfDate, fmt.Sprintf("%s'%s' is out of date", kind, path))
+		return staleError(err, kind)
 	}
 	if errors.Is(err, svn.ErrAuthzUnwritable) {
 		return svn.NewError(svn.ErrAuthzUnwritable, "Access denied")
@@ -234,6 +248,20 @@ func editError(err error, kind string) error {
 		return svn.NewError(svn.ErrAuthzUnreadable, "Access denied")
 	}
 	return err
+}
+
+func staleError(err error, kind string) error {
+	path := strings.TrimPrefix(err.Error(), svn.ErrFSOutOfDate.Error()+": ")
+	if stale, ok := errors.AsType[*repos.StaleNodeError](err); ok {
+		path = stale.Path
+		switch stale.Kind { //nolint:exhaustive // Other kinds keep the label of the edited node.
+		case svn.NodeDir:
+			kind = "Directory "
+		case svn.NodeFile:
+			kind = "File "
+		}
+	}
+	return svn.NewError(svn.ErrFSTxnOutOfDate, fmt.Sprintf("%s'%s' is out of date", kind, path))
 }
 
 type (
