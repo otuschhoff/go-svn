@@ -135,19 +135,8 @@ func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
 	if item.Comment != "" {
 		entry.RevProps[props.Log] = []byte(item.Comment)
 	}
-	for _, value := range item.RevProps {
-		switch value.Encoding {
-		case "":
-			entry.RevProps[value.Name] = []byte(value.Value)
-		case "base64":
-			decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(value.Value))
-			if err != nil {
-				return nil, malformed("invalid log revision property %s", value.Name)
-			}
-			entry.RevProps[value.Name] = decoded
-		default:
-			return nil, malformed("unsupported log revision property encoding %q", value.Encoding)
-		}
+	if err := decodeLogRevProps(entry.RevProps, item.RevProps); err != nil {
+		return nil, err
 	}
 	paths, err := decodeLogPaths(item.Paths)
 	if err != nil {
@@ -155,6 +144,24 @@ func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
 	}
 	entry.ChangedPaths = paths
 	return entry, nil
+}
+
+func decodeLogRevProps(revprops svn.Props, values []logRevPropXML) error {
+	for _, value := range values {
+		switch value.Encoding {
+		case "":
+			revprops[value.Name] = []byte(value.Value)
+		case "base64":
+			decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(value.Value))
+			if err != nil {
+				return malformed("invalid log revision property %s", value.Name)
+			}
+			revprops[value.Name] = decoded
+		default:
+			return malformed("unsupported log revision property encoding %q", value.Encoding)
+		}
+	}
+	return nil
 }
 
 func decodeLogPaths(values []logPathXML) ([]svn.ChangedPath, error) {

@@ -29,23 +29,29 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		file, _, err := filesystem.openRevisionData(ctx, rev)
+		first, count, err := filesystem.verifyPack(ctx, rev)
 		if err != nil {
 			return err
 		}
-		err = verifyIndexes(ctx, file.reader, file.size, file.first, file.count)
-		_ = file.reader.Close()
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return err
-			}
-			return fmt.Errorf("r%d: %w", rev, err)
-		}
-		if end-file.first < svn.Revnum(file.count) {
+		if end-first < count {
 			return nil
 		}
-		rev = file.first + svn.Revnum(file.count)
+		rev = first + count
 	}
+}
+
+// verifyPack checks the file that contains rev. It returns the file's first revision and their number.
+func (filesystem *FS) verifyPack(ctx context.Context, rev svn.Revnum) (svn.Revnum, svn.Revnum, error) {
+	file, _, err := filesystem.openRevisionData(ctx, rev)
+	if err != nil {
+		return 0, 0, err
+	}
+	err = verifyIndexes(ctx, file.reader, file.size, file.first, file.count)
+	_ = file.reader.Close()
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("r%d: %w", rev, err)
+	}
+	return file.first, svn.Revnum(file.count), err
 }
 
 func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first svn.Revnum, count int64) error {

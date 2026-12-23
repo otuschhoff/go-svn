@@ -65,9 +65,6 @@ func (database *Database) selectRevertTargets(ctx context.Context, relpath strin
 	var changed, conflicts, obstructions []string
 	selected := paths[:0]
 	for _, current := range paths {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, nil, err
-		}
 		if hasPrefixDir(obstructions, current) {
 			continue
 		}
@@ -95,6 +92,9 @@ func (database *Database) selectRevertTargets(ctx context.Context, relpath strin
 }
 
 func (database *Database) evaluateRevertPath(ctx context.Context, relpath, current string, options RevertOptions) (bool, bool, bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, false, false, false, err
+	}
 	p := filepath.Join(database.wcRoot, filepath.FromSlash(current))
 	info, err := database.InfoIncludingConflicts(ctx, p)
 	if err != nil {

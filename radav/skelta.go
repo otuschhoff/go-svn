@@ -181,25 +181,29 @@ func (session *Session) flushBatchConcurrently(ctx context.Context, batch []edit
 		if slots[i].err != nil {
 			return slots[i].err
 		}
-		reader, err := slots[i].buf.Reader()
-		if err != nil {
-			slots[i].close()
-			return fmt.Errorf("open prefetched skelta: %w", err)
-		}
-		var src io.Reader = reader
-		if slots[i].buf.Spilled() {
-			src = bufio.NewReader(reader)
-		}
-		err = applyDeltaBody(ctx, node.file, node.baseChecksum, slots[i].contentType, src)
-		slots[i].close()
-		if err != nil {
+		if err := slots[i].apply(ctx, node); err != nil {
 			return err
-		}
-		if closeErr := node.file.Close(ctx, nil); closeErr != nil {
-			return closeErr
 		}
 	}
 	return nil
+}
+
+func (p *prefetchedSkelta) apply(ctx context.Context, node editorNode) error {
+	reader, err := p.buf.Reader()
+	if err != nil {
+		p.close()
+		return fmt.Errorf("open prefetched skelta: %w", err)
+	}
+	var src io.Reader = reader
+	if p.buf.Spilled() {
+		src = bufio.NewReader(reader)
+	}
+	err = applyDeltaBody(ctx, node.file, node.baseChecksum, p.contentType, src)
+	p.close()
+	if err != nil {
+		return err
+	}
+	return node.file.Close(ctx, nil)
 }
 
 func (p *prefetchedSkelta) prefetch(ctx context.Context, session *Session, href, deltaBase string) {

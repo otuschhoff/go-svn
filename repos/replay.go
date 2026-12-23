@@ -105,14 +105,12 @@ func (b *replay) relevantChanges(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 		name = strings.TrimPrefix(name, "/")
-		if b.authz != nil {
-			ok, err := b.readable(ctx, "/"+name)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
-			}
+		ok, err := b.readable(ctx, "/"+name)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
 		}
 		// Include changes to ancestors as well as descendants of the session path.
 		if !svnpath.RelpathIsAncestor(b.base, name) && !svnpath.RelpathIsAncestor(name, b.base) {

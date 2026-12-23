@@ -178,20 +178,27 @@ func (m *matcher) emitMatch(b *block, i, n, d int) {
 	}
 }
 
-// Compress uses deflate_slow's one-byte lookahead and memLevel 8 block size.
-func Compress(ctx context.Context, data []byte) ([]byte, error) {
-	s := stream{data: []byte{0x78, 0x9c}}
+func newMatcher(data []byte) *matcher {
 	m, ok := matcherPool.Get().(*matcher)
 	if !ok || m == nil {
 		m = new(matcher)
 	}
 	m.data = data
-	defer func() {
-		clear(m.head[:])
-		clear(m.prev[:])
-		m.data = nil
-		matcherPool.Put(m)
-	}()
+	return m
+}
+
+func (m *matcher) release() {
+	clear(m.head[:])
+	clear(m.prev[:])
+	m.data = nil
+	matcherPool.Put(m)
+}
+
+// Compress uses deflate_slow's one-byte lookahead and memLevel 8 block size.
+func Compress(ctx context.Context, data []byte) ([]byte, error) {
+	s := stream{data: []byte{0x78, 0x9c}}
+	m := newMatcher(data)
+	defer m.release()
 	var b block
 	start, n, d, count := 0, 0, 0, 0
 	for i := 0; i < len(data); {
