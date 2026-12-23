@@ -38,12 +38,13 @@ func (client *Client) CheckoutAt(ctx context.Context, source, destination string
 	return client.checkout(ctx, target.session, destination, target.revision, options)
 }
 
+// Checkout creates a working copy of repositoryURL at destination.
 func (client *Client) Checkout(ctx context.Context, repositoryURL, destination string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
 	session, _, err := ra.Open(ctx, repositoryURL, client.Callbacks)
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	return client.checkout(ctx, session, destination, revision, options)
 }
 
@@ -64,7 +65,7 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 	info, err := database.Info(ctx, destination)
 	if err != nil {
 		return svn.InvalidRevnum, err
@@ -77,14 +78,15 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 	return info.Revision, nil
 }
 
+// Update brings a working copy path to revision and updates its externals.
 func (client *Client) Update(ctx context.Context, targetPath string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
 	options.Notify = client.combineNotify(options.Notify)
 	database, session, err := client.openWorkingCopy(ctx, targetPath)
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
-	defer database.Close()
-	defer session.Close()
+	defer func() { _ = database.Close() }()
+	defer func() { _ = session.Close() }()
 	previous, err := database.Externals(ctx)
 	if err != nil {
 		return svn.InvalidRevnum, err
@@ -97,26 +99,8 @@ func (client *Client) Update(ctx context.Context, targetPath string, revision sv
 		return svn.InvalidRevnum, svn.ErrRAUUIDMismatch
 	}
 	if u := redirectedURL(session); u != "" {
-		root, err := session.RepositoryRoot(ctx)
-		if err != nil {
+		if err = client.followRedirect(ctx, database, session, u, options); err != nil {
 			return svn.InvalidRevnum, err
-		}
-		info, err := database.Info(ctx, database.RootPath())
-		if err != nil {
-			return svn.InvalidRevnum, err
-		}
-		rel, ok := svnpath.URISkipAncestor(root, u)
-		if !ok || rel != strings.TrimPrefix(info.RepositoryPath, "/") {
-			return svn.InvalidRevnum, svn.ErrClientInvalidRelocation
-		}
-		options.Notify(notify.Notify{Action: notify.ActionURLRedirect, Path: u})
-		if err := database.Relocate(ctx, root); err != nil {
-			return svn.InvalidRevnum, err
-		}
-		if !options.IgnoreExternals {
-			if err := client.relocateExternals(ctx, database, info.RepositoryRoot, root); err != nil {
-				return svn.InvalidRevnum, err
-			}
 		}
 	}
 	updated, err := database.Update(ctx, session, targetPath, revision, options)
@@ -126,14 +110,36 @@ func (client *Client) Update(ctx context.Context, targetPath string, revision sv
 	return updated, err
 }
 
+// followRedirect relocates the working copy to the repository that now serves it.
+func (client *Client) followRedirect(ctx context.Context, database *wc.Database, session ra.Session, u string, options wc.UpdateOptions) error {
+	root, err := session.RepositoryRoot(ctx)
+	if err != nil {
+		return err
+	}
+	info, err := database.Info(ctx, database.RootPath())
+	if err != nil {
+		return err
+	}
+	rel, ok := svnpath.URISkipAncestor(root, u)
+	if !ok || rel != strings.TrimPrefix(info.RepositoryPath, "/") {
+		return svn.ErrClientInvalidRelocation
+	}
+	options.Notify(notify.Notify{Action: notify.ActionURLRedirect, Path: u})
+	if err = database.Relocate(ctx, root); err != nil || options.IgnoreExternals {
+		return err
+	}
+	return client.relocateExternals(ctx, database, info.RepositoryRoot, root)
+}
+
+// Switch updates a working copy path to a different URL in the same repository.
 func (client *Client) Switch(ctx context.Context, targetPath, switchURL string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
 	options.Notify = client.combineNotify(options.Notify)
 	database, session, err := client.openWorkingCopy(ctx, targetPath)
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
-	defer database.Close()
-	defer session.Close()
+	defer func() { _ = database.Close() }()
+	defer func() { _ = session.Close() }()
 	previous, err := database.Externals(ctx)
 	if err != nil {
 		return svn.InvalidRevnum, err
@@ -153,47 +159,59 @@ func (client *Client) Switch(ctx context.Context, targetPath, switchURL string, 
 		switchURL = database.RepositoryRoot() + switchURL[1:]
 	}
 	if !options.IgnoreAncestry || strings.Contains(switchURL, "@") || !strings.HasPrefix(switchURL, database.RepositoryRoot()+"/") {
-
-		from, err := client.resolveTarget(ctx, targetPath, InfoOptions{})
+		switchURL, revision, err = client.switchSource(ctx, database, targetPath, switchURL, revision, options.IgnoreAncestry)
 		if err != nil {
 			return svn.InvalidRevnum, err
 		}
-		defer from.close()
-		var opts InfoOptions
-		if revision.IsValid() {
-			opts.Revision = numericRevision(revision)
-		}
-		to, err := client.resolveTarget(ctx, switchURL, opts)
-		if err != nil {
-			return svn.InvalidRevnum, err
-		}
-		defer to.close()
-		if from.repositoryRoot != to.repositoryRoot {
-			uuid, err := to.session.UUID(ctx)
-			if err != nil {
-				return svn.InvalidRevnum, err
-			}
-			if uuid == database.RepositoryUUID() {
-				return svn.InvalidRevnum, svn.ErrRAReposRootURLMismatch
-			}
-			return svn.InvalidRevnum, svn.NewError(svn.ErrRAUUIDMismatch, fmt.Sprintf("'svn switch' does not support switching a working copy to a different repository: Repository UUID '%s' doesn't match expected UUID '%s'", uuid, database.RepositoryUUID()))
-		}
-		if !options.IgnoreAncestry {
-			common, err := youngestCommonLocation(ctx, from, to)
-			if err != nil {
-				return svn.InvalidRevnum, err
-			}
-			if !common.IsValid() {
-				return svn.InvalidRevnum, svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("'%s' shares no common ancestry with '%s'", switchURL, targetPath))
-			}
-		}
-		revision, switchURL = to.revision, to.url
 	}
 	updated, err := database.Switch(ctx, session, targetPath, switchURL, revision, options)
 	if err == nil && !options.IgnoreExternals {
 		err = client.reconcileExternals(ctx, database, targetPath, previous, options)
 	}
 	return updated, err
+}
+
+// switchSource checks that switchURL is related to the target. It returns the URL and revision to use.
+func (client *Client) switchSource(ctx context.Context, database *wc.Database, targetPath, switchURL string, revision svn.Revnum, ignoreAncestry bool) (string, svn.Revnum, error) {
+	from, err := client.resolveTarget(ctx, targetPath, InfoOptions{})
+	if err != nil {
+		return "", svn.InvalidRevnum, err
+	}
+	defer from.close()
+	var opts InfoOptions
+	if revision.IsValid() {
+		opts.Revision = numericRevision(revision)
+	}
+	to, err := client.resolveTarget(ctx, switchURL, opts)
+	if err != nil {
+		return "", svn.InvalidRevnum, err
+	}
+	defer to.close()
+	if from.repositoryRoot != to.repositoryRoot {
+		return "", svn.InvalidRevnum, repositoryMismatch(ctx, to, database)
+	}
+	if ignoreAncestry {
+		return to.url, to.revision, nil
+	}
+	common, err := youngestCommonLocation(ctx, from, to)
+	if err != nil {
+		return "", svn.InvalidRevnum, err
+	}
+	if !common.IsValid() {
+		return "", svn.InvalidRevnum, svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("'%s' shares no common ancestry with '%s'", switchURL, targetPath))
+	}
+	return to.url, to.revision, nil
+}
+
+func repositoryMismatch(ctx context.Context, to *resolvedTarget, database *wc.Database) error {
+	uuid, err := to.session.UUID(ctx)
+	if err != nil {
+		return err
+	}
+	if uuid == database.RepositoryUUID() {
+		return svn.ErrRAReposRootURLMismatch
+	}
+	return svn.NewError(svn.ErrRAUUIDMismatch, fmt.Sprintf("'svn switch' does not support switching a working copy to a different repository: Repository UUID '%s' doesn't match expected UUID '%s'", uuid, database.RepositoryUUID()))
 }
 
 func (client *Client) combineNotify(existing notify.Func) notify.Func {

@@ -14,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+// LockOptions controls Client.Lock.
 type LockOptions struct {
 	Comment string
 	Force   bool
@@ -21,6 +22,7 @@ type LockOptions struct {
 
 var errLockReturnedNone = errors.New("lock operation returned no lock")
 
+// Lock locks a file in the repository and records the lock in the working copy, if any.
 func (client *Client) Lock(ctx context.Context, targetValue string, options LockOptions) (*svn.Lock, error) {
 	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{})
 	if err != nil {
@@ -30,12 +32,8 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 	if target.workingInfo != nil && target.workingInfo.Kind != svn.NodeFile {
 		return nil, svn.NewError(svn.ErrWCNotFile, fmt.Sprintf("The node '%s' is not a file", target.workingInfo.Path))
 	}
-	if target.workingCopy != nil {
-		_ = target.workingCopy.Close()
-		target.workingCopy, err = wc.Open(ctx, target.workingInfo.Path, wc.Options{Writable: true})
-		if err != nil {
-			return nil, err
-		}
+	if err = target.reopenWritable(ctx); err != nil {
+		return nil, err
 	}
 	var result *svn.Lock
 	err = target.session.Lock(ctx, map[string]svn.Revnum{target.path: target.revision}, options.Comment, options.Force, func(_ string, lock *svn.Lock, lockErr error) error {
@@ -49,8 +47,8 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 		return nil, errLockReturnedNone
 	}
 	if target.workingCopy != nil {
-		if err := target.workingCopy.RecordLock(ctx, target.workingInfo.RepositoryPath, result); err != nil {
-			return nil, err
+		if recordErr := target.workingCopy.RecordLock(ctx, target.workingInfo.RepositoryPath, result); recordErr != nil {
+			return nil, recordErr
 		}
 		if permErr := setNeedsLockWritable(target.workingInfo, true); permErr != nil && !errors.Is(permErr, os.ErrNotExist) {
 			return result, permErr
@@ -60,43 +58,37 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 	return result, err
 }
 
+func (target *resolvedTarget) reopenWritable(ctx context.Context) error {
+	if target.workingCopy == nil {
+		return nil
+	}
+	_ = target.workingCopy.Close()
+	var err error
+	target.workingCopy, err = wc.Open(ctx, target.workingInfo.Path, wc.Options{Writable: true})
+	return err
+}
+
+// Unlock releases the lock of a file. With force it also breaks the lock of another user.
 func (client *Client) Unlock(ctx context.Context, targetValue string, force bool) error {
 	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{})
 	if err != nil {
 		return err
 	}
 	defer target.close()
-	if target.workingCopy != nil {
-		_ = target.workingCopy.Close()
-		target.workingCopy, err = wc.Open(ctx, target.workingInfo.Path, wc.Options{Writable: true})
-		if err != nil {
-			return err
-		}
+	if err = target.reopenWritable(ctx); err != nil {
+		return err
 	}
-	token := ""
-	if target.workingInfo != nil && target.workingInfo.Lock != nil {
-		token = target.workingInfo.Lock.Token
-	}
-	if token == "" && !force {
-		if target.workingInfo != nil {
-			return svn.NewError(svn.ErrClientMissingLockToken, fmt.Sprintf("'%s' is not locked in this working copy", targetValue))
-		}
-		lock, err := target.session.GetLock(ctx, target.path)
-		if err != nil {
-			return err
-		}
-		if lock == nil {
-			return svn.NewError(svn.ErrRANotLocked, targetValue)
-		}
-		token = lock.Token
+	token, err := unlockToken(ctx, target, targetValue, force)
+	if err != nil {
+		return err
 	}
 	err = target.session.Unlock(ctx, map[string]string{target.path: token}, force, func(_ string, _ *svn.Lock, unlockErr error) error { return unlockErr })
 	if err != nil && !errors.Is(err, svn.ErrReposPostUnlockHookFailed) {
 		return err
 	}
 	if target.workingCopy != nil {
-		if err := target.workingCopy.RemoveLock(ctx, target.workingInfo.RepositoryPath); err != nil {
-			return err
+		if removeErr := target.workingCopy.RemoveLock(ctx, target.workingInfo.RepositoryPath); removeErr != nil {
+			return removeErr
 		}
 		if permErr := setNeedsLockWritable(target.workingInfo, false); permErr != nil && !errors.Is(permErr, os.ErrNotExist) {
 			return permErr
@@ -106,13 +98,35 @@ func (client *Client) Unlock(ctx context.Context, targetValue string, force bool
 	return err
 }
 
+// unlockToken returns the token recorded in the working copy or, for a URL, in the repository.
+func unlockToken(ctx context.Context, target *resolvedTarget, targetValue string, force bool) (string, error) {
+	token := ""
+	if target.workingInfo != nil && target.workingInfo.Lock != nil {
+		token = target.workingInfo.Lock.Token
+	}
+	if token != "" || force {
+		return token, nil
+	}
+	if target.workingInfo != nil {
+		return "", svn.NewError(svn.ErrClientMissingLockToken, fmt.Sprintf("'%s' is not locked in this working copy", targetValue))
+	}
+	lock, err := target.session.GetLock(ctx, target.path)
+	if err != nil {
+		return "", err
+	}
+	if lock == nil {
+		return "", svn.NewError(svn.ErrRANotLocked, targetValue)
+	}
+	return lock.Token, nil
+}
+
 func setNeedsLockWritable(info *wc.Info, writable bool) error {
 	if info == nil || info.Kind != svn.NodeFile || len(info.WorkingProperties["svn:needs-lock"]) == 0 {
 		return nil
 	}
 	stat, err := os.Lstat(info.Path)
 	if err != nil {
-		return err
+		return fmt.Errorf("inspect locked file: %w", err)
 	}
 	if !stat.Mode().IsRegular() {
 		return svn.ErrNodeUnexpectedKind
@@ -123,7 +137,10 @@ func setNeedsLockWritable(info *wc.Info, writable bool) error {
 	} else {
 		mode &^= 0o222
 	}
-	return os.Chmod(info.Path, mode)
+	if err = os.Chmod(info.Path, mode); err != nil {
+		return fmt.Errorf("set locked file mode: %w", err)
+	}
+	return nil
 }
 
 // RelocatePrefix rewrites repository URLs, never the path within a repository.
@@ -132,7 +149,7 @@ func (client *Client) RelocatePrefix(ctx context.Context, target, from, to strin
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	info, err := db.Info(ctx, target)
 	if err != nil {
 		return err
@@ -180,7 +197,7 @@ func (client *Client) relocateExternals(ctx context.Context, db *wc.Database, ol
 		}
 		childRoot := child.RepositoryRoot()
 		match := p != db.RootPath() && child.RootPath() == p && child.RepositoryUUID() == db.RepositoryUUID() && childRoot == oldRoot
-		child.Close()
+		_ = child.Close()
 		if match {
 			if err := client.RelocatePrefix(ctx, p, childRoot, root, false); err != nil {
 				return err
@@ -190,17 +207,18 @@ func (client *Client) relocateExternals(ctx context.Context, db *wc.Database, ol
 	return nil
 }
 
+// Relocate changes the repository root URL that the working copy records.
 func (client *Client) Relocate(ctx context.Context, targetPath, repositoryRoot string) error {
 	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true})
 	if err != nil {
 		return err
 	}
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 	session, _, err := ra.Open(ctx, repositoryRoot, client.Callbacks)
 	if err != nil {
 		return err
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	uuid, err := session.UUID(ctx)
 	if err != nil {
 		return err
