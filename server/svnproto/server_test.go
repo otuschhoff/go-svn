@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/rasvn"
@@ -75,13 +76,17 @@ func TestClientShutdown(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(l) }()
-	defer s.Shutdown(ctx)
+	defer func() {
+		if stopErr := s.Shutdown(ctx); stopErr != nil {
+			t.Errorf("shutdown: %v", stopErr)
+		}
+	}()
 	url := "svn://" + l.Addr().String() + "/repo"
 	session, _, err := ra.Open(ctx, url, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer testutil.Close(t, session)
 	if err = session.Reparent(ctx, url+"/trunk"); err != nil {
 		t.Fatal(err)
 	}
@@ -132,8 +137,10 @@ func TestCommandLogCode(t *testing.T) {
 func TestPipe(t *testing.T) {
 	s := newServer(t)
 	client, peer := net.Pipe()
-	defer client.Close()
-	client.SetDeadline(time.Now().Add(5 * time.Second))
+	defer testutil.Close(t, client)
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -253,7 +260,7 @@ func TestLargeLockMany(t *testing.T) {
 	if err := c.handshake(t.Context(), newServer(t)); err != nil {
 		t.Fatal(err)
 	}
-	defer c.session.Close()
+	defer testutil.Close(t, c.session)
 	if err := c.commands(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -268,11 +275,11 @@ func TestHandshakeStringLimit(t *testing.T) {
 
 func TestDriveIdleTimeout(t *testing.T) {
 	server, client := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer testutil.Close(t, client)
+	defer testutil.Close(t, server)
 	c := timedConn{Conn: server, idle: 200 * time.Millisecond}
 	peer := editPeer{c: &connection{reader: rasvn.NewReader(&c), writer: rasvn.NewWriter(&c)}}
-	go io.Copy(io.Discard, client)
+	go func() { _, _ = io.Copy(io.Discard, client) }() // Ends when the pipe closes.
 	block := make([]byte, 64<<10)
 	for range 16 {
 		if err := peer.pending(); err != nil {
@@ -286,7 +293,9 @@ func TestDriveIdleTimeout(t *testing.T) {
 	if err := peer.pending(); err != nil {
 		t.Fatal(err)
 	}
-	client.SetWriteDeadline(time.Now().Add(time.Second))
+	if err := client.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := io.WriteString(client, "( success ( ) ) "); err != nil {
 		t.Fatal(err)
 	}

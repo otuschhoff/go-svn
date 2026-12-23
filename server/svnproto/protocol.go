@@ -111,7 +111,10 @@ func (c *connection) failure(err error) error {
 		} else {
 			err = nil
 		}
-		chain = append(chain, rasvn.List(rasvn.Number(uint64(code)), rasvn.String([]byte(msg)), rasvn.String(nil), rasvn.Number(0)))
+		chain = append(chain, rasvn.List(
+			rasvn.Number(uint64(code)), //nolint:gosec // Error codes are positive.
+			rasvn.String([]byte(msg)), rasvn.String(nil), rasvn.Number(0),
+		))
 	}
 	return c.reply("wl", "failure", chain)
 }
@@ -124,6 +127,8 @@ func (c *connection) reject(err error) error {
 }
 
 // serve.c (1.15.0): construct_server_baton, default compression enabled.
+//
+//nolint:gochecknoglobals // Read-only table.
 var capabilities = []rasvn.Item{
 	rasvn.Word("edit-pipeline"), rasvn.Word("svndiff1"), rasvn.Word("accepts-svndiff2"),
 	rasvn.Word("absent-entries"), rasvn.Word("commit-revprops"), rasvn.Word("depth"),
@@ -152,13 +157,41 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 	if !svnpath.URIIsCanonical(url) {
 		return svn.ErrBadURL
 	}
+	hooks, err := c.negotiate(caps)
+	if err != nil {
+		return err
+	}
+	if err = c.open(ctx, s, url, hooks); err != nil {
+		return err
+	}
+	if err = c.authRequest(server.ReadAccess, false); err != nil {
+		return err
+	}
+	uuid, err := c.session.UUID(ctx)
+	if err != nil {
+		return err
+	}
+	mergeinfo, err := c.session.HasCapability(ctx, ra.CapabilityMergeinfo)
+	if err != nil {
+		return err
+	}
+	var repoCaps []rasvn.Item
+	if mergeinfo {
+		repoCaps = append(repoCaps, rasvn.Word("mergeinfo"))
+	}
+	c.logEvent(ctx, slog.LevelInfo, "open", 0)
+	return c.reply("w(ccl)", "success", uuid, c.root, repoCaps)
+}
+
+// negotiate selects the svndiff version and returns the client capabilities passed to hooks.
+func (c *connection) negotiate(caps []rasvn.Item) ([]string, error) {
 	var pipeline bool
 	var hooks []string
-	for _, cap := range caps {
-		if cap.Kind != rasvn.WordKind {
-			return svn.ErrRASvnMalformedData
+	for _, item := range caps {
+		if item.Kind != rasvn.WordKind {
+			return nil, svn.ErrRASvnMalformedData
 		}
-		switch cap.Word {
+		switch item.Word {
 		case "edit-pipeline":
 			pipeline = true
 		case "svndiff1":
@@ -166,7 +199,7 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 		case "accepts-svndiff2":
 			c.svndiff = 2
 		case "mergeinfo":
-			hooks = append(hooks, cap.Word)
+			hooks = append(hooks, item.Word)
 		}
 	}
 	if c.compression == 0 {
@@ -174,8 +207,14 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 	}
 	// svndiff1 is negotiated, not required.
 	if !pipeline {
-		return svn.NewError(svn.ErrRASvnBadVersion, "Missing edit-pipeline capability")
+		return nil, svn.NewError(svn.ErrRASvnBadVersion, "Missing edit-pipeline capability")
 	}
+	return hooks, nil
+}
+
+// open starts a session on the repository containing url. It has reported any error it returns
+// to the client.
+func (c *connection) open(ctx context.Context, s *Server, url string, hooks []string) error {
 	loc, err := s.Locator.Locate(ctx, url)
 	if err != nil {
 		if errors.Is(err, svn.ErrRASvnReposNotFound) {
@@ -190,16 +229,7 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 	}()
 	cfg, err := server.LoadRepoConfig(ctx, loc, s.ConfigFile)
 	if err != nil {
-		// handle_config_error: never expose operator diagnostics or passwords.
-		code, ok := svn.ErrorCode(err)
-		// find_repos' non-SASL build error is a public, fixed diagnostic.
-		if code == svn.ErrBadConfigValue {
-			return c.reject(err)
-		}
-		if !ok {
-			code = svn.ErrBadConfigValue
-		}
-		return c.reject(code)
+		return c.reject(configFailure(err))
 	}
 	// serve.c: get_access/set_access downgrade write before advertising mechanisms.
 	if s.ReadOnly {
@@ -217,42 +247,42 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 		return c.reject(err)
 	}
 	c.session = session
-	if err = c.authRequest(server.ReadAccess, false); err != nil {
+	return nil
+}
+
+// handle_config_error: never expose operator diagnostics or passwords.
+func configFailure(err error) error {
+	code, ok := svn.ErrorCode(err)
+	// find_repos' non-SASL build error is a public, fixed diagnostic.
+	if code == svn.ErrBadConfigValue {
 		return err
 	}
-	uuid, err := session.UUID(ctx)
-	if err != nil {
-		return err
+	if !ok {
+		return svn.ErrBadConfigValue
 	}
-	mergeinfo, err := session.HasCapability(ctx, ra.CapabilityMergeinfo)
-	if err != nil {
-		return err
+	return code
+}
+
+// convert_case uses byte-wise APR functions.
+func foldUsername(user, mode string) string {
+	folded := []byte(user)
+	for i, ch := range folded {
+		if mode == "upper" && 'a' <= ch && ch <= 'z' {
+			folded[i] -= 'a' - 'A'
+		} else if mode == "lower" && 'A' <= ch && ch <= 'Z' {
+			folded[i] += 'a' - 'A'
+		}
 	}
-	var repoCaps []rasvn.Item
-	if mergeinfo {
-		repoCaps = append(repoCaps, rasvn.Word("mergeinfo"))
-	}
-	c.logEvent(ctx, slog.LevelInfo, "open", 0)
-	return c.reply("w(ccl)", "success", uuid, c.root, repoCaps)
+	return string(folded)
 }
 
 // serve.c: current_access, lookup_access and authz_check_access. Only the
-// authz identity is case-folded (convert_case uses byte-wise APR functions).
+// authz identity is case-folded.
 func permissions(cfg *server.RepoConfig, repo, user string) ralocal.AuthzFunc {
 	access := cfg.AnonAccess
 	if user != "" {
 		access = cfg.AuthAccess
-		if cfg.ForceUsernameCase != "" {
-			b := []byte(user)
-			for i, ch := range b {
-				if cfg.ForceUsernameCase == "upper" && 'a' <= ch && ch <= 'z' {
-					b[i] -= 'a' - 'A'
-				} else if cfg.ForceUsernameCase == "lower" && 'A' <= ch && ch <= 'Z' {
-					b[i] += 'a' - 'A'
-				}
-			}
-			user = string(b)
-		}
+		user = foldUsername(user, cfg.ForceUsernameCase)
 	}
 	return func(ctx context.Context, path string, write, recursive bool) (bool, error) {
 		if err := ctx.Err(); err != nil {
@@ -275,6 +305,8 @@ func permissions(cfg *server.RepoConfig, repo, user string) ralocal.AuthzFunc {
 }
 
 // serve.c: main_commands; libsvn_ra_svn/marshal.c: handle_command.
+//
+//nolint:gochecknoglobals // Read-only dispatch table.
 var commands = map[string]func(*connection, context.Context, []rasvn.Item) error{
 	"commit":           (*connection).commit,
 	"change-rev-prop":  changeRevProp(false),
@@ -317,16 +349,7 @@ var commands = map[string]func(*connection, context.Context, []rasvn.Item) error
 func (c *connection) commands(ctx context.Context) error {
 	for ctx.Err() == nil {
 		c.sent = 0
-		var name string
-		var params []rasvn.Item
-		// NewLimitedReader enforces MaxRequestSize per command.
-		item, err := c.reader.Decode()
-		if err == nil {
-			if item.Kind != rasvn.ListKind {
-				return svn.ErrRASvnMalformedData
-			}
-			err = rasvn.ParseTuple(item.List, "wl", &name, &params)
-		}
+		name, params, err := c.readCommand()
 		// A truncated command wraps EOF in a malformed-data error.
 		if errors.Is(err, io.EOF) && !errors.Is(err, svn.ErrRASvnMalformedData) {
 			return nil
@@ -334,24 +357,43 @@ func (c *connection) commands(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if handle := commands[name]; handle != nil {
-			c.commandCode = 0
-			err = handle(c, ctx, params)
-			if err != nil && c.commandCode == 0 {
-				c.commandCode = failureCode(err)
-			}
-			c.logEvent(ctx, slog.LevelInfo, name, int(c.commandCode))
-			if errors.Is(err, svn.ErrRANotAuthorized) {
-				err = c.failure(err)
-			}
-		} else {
-			err = c.failure(svn.NewError(svn.ErrRASvnUnknownCmd, fmt.Sprintf("Unknown editor command '%s'", name)))
-		}
-		if err != nil {
+		if err = c.execute(ctx, name, params); err != nil {
 			return err
 		}
 	}
 	return ctx.Err()
+}
+
+func (c *connection) readCommand() (string, []rasvn.Item, error) {
+	// NewLimitedReader enforces MaxRequestSize per command.
+	item, err := c.reader.Decode()
+	if err != nil {
+		return "", nil, err
+	}
+	if item.Kind != rasvn.ListKind {
+		return "", nil, svn.ErrRASvnMalformedData
+	}
+	var name string
+	var params []rasvn.Item
+	err = rasvn.ParseTuple(item.List, "wl", &name, &params)
+	return name, params, err
+}
+
+func (c *connection) execute(ctx context.Context, name string, params []rasvn.Item) error {
+	handle := commands[name]
+	if handle == nil {
+		return c.failure(svn.NewError(svn.ErrRASvnUnknownCmd, fmt.Sprintf("Unknown editor command '%s'", name)))
+	}
+	c.commandCode = 0
+	err := handle(c, ctx, params)
+	if err != nil && c.commandCode == 0 {
+		c.commandCode = failureCode(err)
+	}
+	c.logEvent(ctx, slog.LevelInfo, name, int(c.commandCode))
+	if errors.Is(err, svn.ErrRANotAuthorized) {
+		return c.failure(err)
+	}
+	return err
 }
 
 // serve.c: get_latest_rev.

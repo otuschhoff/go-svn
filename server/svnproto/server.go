@@ -23,6 +23,7 @@ const (
 	maxAcceptBackoff = time.Second
 )
 
+// ErrServerClosed is returned by Serve and ServeConn after Shutdown.
 var ErrServerClosed = errors.New("svnproto: server closed")
 
 // Server must not be copied or reconfigured after first use.
@@ -51,7 +52,7 @@ type Server struct {
 
 // Serve owns l and runs svnserve.c's serve_interruptable loop per connection.
 func (s *Server) Serve(l net.Listener) error {
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 	baseCtx := context.Background()
 	if s.BaseContext != nil {
 		baseCtx = s.BaseContext(l)
@@ -61,89 +62,115 @@ func (s *Server) Serve(l net.Listener) error {
 	}
 	serveCtx, cancelServe := context.WithCancel(baseCtx)
 	defer cancelServe()
-	s.mu.Lock()
-	if s.done != nil {
-		s.mu.Unlock()
+	if !s.addListener(l, cancelServe) {
 		return ErrServerClosed
 	}
-	if s.listeners == nil {
-		s.listeners = make(map[net.Listener]context.CancelFunc)
-	}
-	s.listeners[l] = cancelServe
-	s.wg.Add(1)
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.listeners, l)
-		s.mu.Unlock()
-		s.wg.Done()
-	}()
-	var slots chan struct{}
+	defer s.removeListener(l)
+	var slots connectionSlots
 	if s.MaxConnections > 0 {
-		slots = make(chan struct{}, s.MaxConnections)
+		slots = make(connectionSlots, s.MaxConnections)
 	}
 	var delay time.Duration
 	for {
-		if slots != nil {
-			// Unblock promptly on Shutdown or BaseContext cancellation even when
-			// MaxConnections is saturated.
-			select {
-			case slots <- struct{}{}:
-			case <-serveCtx.Done():
-				s.mu.Lock()
-				closed := s.done != nil
-				s.mu.Unlock()
-				if closed {
-					return ErrServerClosed
-				}
-				return serveCtx.Err()
-			}
+		if err := slots.acquire(serveCtx); err != nil {
+			return s.serveError(err)
 		}
 		rw, err := l.Accept()
 		if err != nil {
-			if slots != nil {
-				<-slots
+			slots.release()
+			delay, err = s.retryAccept(serveCtx, delay, err)
+			if err != nil {
+				return err
 			}
-			s.mu.Lock()
-			closed := s.done != nil
-			s.mu.Unlock()
-			if closed {
-				return ErrServerClosed
-			}
-			// svnserve.c:575-577 retries only interrupted or dropped connections.
-			if errors.Is(err, acceptInterrupted) || errors.Is(err, acceptAborted) || errors.Is(err, acceptReset) {
-				continue
-			}
-			// Category (c) hardening beyond svnserve: survive resource exhaustion
-			// without spinning until descriptors or memory become available.
-			if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
-				errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ENOMEM) || winsockExhausted(err) {
-				delay = min(max(minAcceptBackoff, 2*delay), maxAcceptBackoff)
-				timer := time.NewTimer(delay)
-				select {
-				case <-timer.C:
-				case <-serveCtx.Done():
-					timer.Stop()
-					s.mu.Lock()
-					closed := s.done != nil
-					s.mu.Unlock()
-					if closed {
-						return ErrServerClosed
-					}
-					return serveCtx.Err()
-				}
-				continue
-			}
-			return err
+			continue
 		}
 		delay = 0
 		// Account for accepted sockets even before ServeConn registers them.
 		s.wg.Go(func() {
-			if slots != nil {
-				defer func() { <-slots }()
-			}
+			defer slots.release()
 			_ = s.ServeConn(serveCtx, rw, "")
 		})
+	}
+}
+
+// connectionSlots bounds concurrent connections. A nil value imposes no limit.
+type connectionSlots chan struct{}
+
+// acquire unblocks promptly on Shutdown or BaseContext cancellation even when all slots are taken.
+func (slots connectionSlots) acquire(ctx context.Context) error {
+	if slots == nil {
+		return nil
+	}
+	select {
+	case slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (slots connectionSlots) release() {
+	if slots != nil {
+		<-slots
+	}
+}
+
+// addListener reports whether the server still accepts listeners.
+func (s *Server) addListener(l net.Listener, cancel context.CancelFunc) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done != nil {
+		return false
+	}
+	if s.listeners == nil {
+		s.listeners = make(map[net.Listener]context.CancelFunc)
+	}
+	s.listeners[l] = cancel
+	s.wg.Add(1)
+	return true
+}
+
+func (s *Server) removeListener(l net.Listener) {
+	s.mu.Lock()
+	delete(s.listeners, l)
+	s.mu.Unlock()
+	s.wg.Done()
+}
+
+// serveError replaces err with ErrServerClosed once Shutdown has started.
+func (s *Server) serveError(err error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done != nil {
+		return ErrServerClosed
+	}
+	return err
+}
+
+// retryAccept returns the delay after a temporary accept error, having waited for it, or the
+// error that ends Serve.
+func (s *Server) retryAccept(ctx context.Context, delay time.Duration, err error) (time.Duration, error) {
+	if err = s.serveError(err); errors.Is(err, ErrServerClosed) {
+		return 0, err
+	}
+	// svnserve.c:575-577 retries only interrupted or dropped connections.
+	if errors.Is(err, acceptInterrupted) || errors.Is(err, acceptAborted) || errors.Is(err, acceptReset) {
+		return delay, nil
+	}
+	// Category (c) hardening beyond svnserve: survive resource exhaustion
+	// without spinning until descriptors or memory become available.
+	if !errors.Is(err, syscall.EMFILE) && !errors.Is(err, syscall.ENFILE) &&
+		!errors.Is(err, syscall.ENOBUFS) && !errors.Is(err, syscall.ENOMEM) && !winsockExhausted(err) {
+		return 0, err
+	}
+	delay = min(max(minAcceptBackoff, 2*delay), maxAcceptBackoff)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return delay, nil
+	case <-ctx.Done():
+		return 0, s.serveError(ctx.Err())
 	}
 }
 
@@ -185,22 +212,31 @@ func (c *timedConn) Read(b []byte) (int, error) {
 	return c.Conn.Read(b) //nolint:wrapcheck // net.Conn.Read errors (io.EOF, os.ErrDeadlineExceeded) are part of the io.Reader contract
 }
 
+func (c *timedConn) extendWriteDeadline() error {
+	if c.write <= 0 {
+		return nil
+	}
+	deadline := time.Now().Add(c.write)
+	hsNs := c.handshakeNs.Load()
+	if hsNs != 0 {
+		if hs := time.Unix(0, hsNs); hs.Before(deadline) {
+			deadline = hs
+		}
+	}
+	targetNs := deadline.UnixNano()
+	if hsNs == 0 && !shouldRefreshDeadline(c.writeDeadlineNs.Load(), targetNs, c.write) {
+		return nil
+	}
+	if err := c.SetWriteDeadline(deadline); err != nil {
+		return fmt.Errorf("set write deadline: %w", err)
+	}
+	c.writeDeadlineNs.Store(targetNs)
+	return nil
+}
+
 func (c *timedConn) Write(b []byte) (int, error) {
-	if c.write > 0 {
-		deadline := time.Now().Add(c.write)
-		hsNs := c.handshakeNs.Load()
-		if hsNs != 0 {
-			if hs := time.Unix(0, hsNs); hs.Before(deadline) {
-				deadline = hs
-			}
-		}
-		targetNs := deadline.UnixNano()
-		if hsNs != 0 || shouldRefreshDeadline(c.writeDeadlineNs.Load(), targetNs, c.write) {
-			if err := c.SetWriteDeadline(deadline); err != nil {
-				return 0, fmt.Errorf("set write deadline: %w", err)
-			}
-			c.writeDeadlineNs.Store(targetNs)
-		}
+	if err := c.extendWriteDeadline(); err != nil {
+		return 0, err
 	}
 	n, err := c.Conn.Write(b)
 	// During an editor drive the peer's final status read runs concurrently.
@@ -221,49 +257,15 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser str
 		timed = &timedConn{Conn: conn, idle: s.IdleTimeout, write: s.WriteTimeout}
 		rw = timed
 	}
-	c := &connection{
-		reader: rasvn.NewLimitedReader(rw, s.MaxRequestSize), tunnelUser: tunnelUser, maxAuthAttempts: s.MaxAuthAttempts,
-		logger: s.Logger, compression: 5, output: rw, maxResponse: s.MaxResponseSize, ctx: ctx,
-	}
-	if s.Compression != nil {
-		c.compression = *s.Compression
-	}
-	c.writer = rasvn.NewWriter(c)
-	if conn, ok := rw.(net.Conn); ok && c.logger != nil && conn.RemoteAddr() != nil {
-		c.host, _, _ = net.SplitHostPort(conn.RemoteAddr().String())
-	}
-	s.mu.Lock()
-	if s.done != nil {
-		s.mu.Unlock()
+	c := s.newConnection(ctx, rw, tunnelUser)
+	if !s.addConnection(c, cancel) {
 		if cl, ok := rw.(io.Closer); ok {
 			s.closeStream(cl)
 		}
 		return ErrServerClosed
 	}
-	if s.active == nil {
-		s.active = make(map[*connection]context.CancelFunc)
-	}
-	s.active[c] = cancel
-	s.wg.Add(1)
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.active, c)
-		s.mu.Unlock()
-		s.wg.Done()
-	}()
-	defer func() {
-		if recover() != nil {
-			err = errors.New("svnproto: connection panic")
-			if s.Logger != nil {
-				s.Logger.Error("svnproto: connection panic")
-			}
-		} else if err != nil && s.Logger != nil {
-			// Neither error text nor panic values are safe to log during authentication.
-			code, _ := svn.ErrorCode(err)
-			c.logEvent(ctx, slog.LevelDebug, "svnproto: connection failed", int(code))
-		}
-	}()
+	defer s.removeConnection(c)
+	defer func() { err = s.connectionResult(ctx, c, recover(), err) }()
 	// Close the transport before joining a pending editor status read.
 	defer c.readers.Wait()
 	if cl, ok := rw.(io.Closer); ok {
@@ -276,29 +278,90 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser str
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if timed != nil && s.HandshakeTimeout > 0 {
-		hs := time.Now().Add(s.HandshakeTimeout)
-		timed.handshakeNs.Store(hs.UnixNano())
-		if err = timed.SetDeadline(hs); err != nil {
-			return err
-		}
-	}
-	err = c.handshake(ctx, s)
-	if c.session != nil {
-		defer c.session.Close()
-	}
-	if err == nil && timed != nil && timed.handshakeNs.Swap(0) != 0 {
-		timed.readDeadlineNs.Store(0)
-		timed.writeDeadlineNs.Store(0)
-		err = timed.SetDeadline(time.Time{})
-	}
-	if err == nil {
-		err = c.commands(ctx)
-	}
+	err = s.runSession(ctx, c, timed)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	return err
+}
+
+func (s *Server) newConnection(ctx context.Context, rw io.ReadWriter, tunnelUser string) *connection {
+	c := &connection{
+		reader: rasvn.NewLimitedReader(rw, s.MaxRequestSize), tunnelUser: tunnelUser, maxAuthAttempts: s.MaxAuthAttempts,
+		logger: s.Logger, compression: 5, output: rw, maxResponse: s.MaxResponseSize, ctx: ctx,
+	}
+	if s.Compression != nil {
+		c.compression = *s.Compression
+	}
+	c.writer = rasvn.NewWriter(c)
+	if conn, ok := rw.(net.Conn); ok && c.logger != nil && conn.RemoteAddr() != nil {
+		c.host, _, _ = net.SplitHostPort(conn.RemoteAddr().String())
+	}
+	return c
+}
+
+// addConnection reports whether the server still accepts connections.
+func (s *Server) addConnection(c *connection, cancel context.CancelFunc) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done != nil {
+		return false
+	}
+	if s.active == nil {
+		s.active = make(map[*connection]context.CancelFunc)
+	}
+	s.active[c] = cancel
+	s.wg.Add(1)
+	return true
+}
+
+func (s *Server) removeConnection(c *connection) {
+	s.mu.Lock()
+	delete(s.active, c)
+	s.mu.Unlock()
+	s.wg.Done()
+}
+
+// connectionResult logs why a connection ended and turns a panic into an error.
+func (s *Server) connectionResult(ctx context.Context, c *connection, panicked any, err error) error {
+	if panicked != nil {
+		if s.Logger != nil {
+			s.Logger.Error("svnproto: connection panic")
+		}
+		return errors.New("svnproto: connection panic")
+	}
+	if err != nil && s.Logger != nil {
+		// Neither error text nor panic values are safe to log during authentication.
+		code, _ := svn.ErrorCode(err)
+		c.logEvent(ctx, slog.LevelDebug, "svnproto: connection failed", int(code))
+	}
+	return err
+}
+
+// runSession performs the handshake and serves commands. The handshake timeout covers only the former.
+func (s *Server) runSession(ctx context.Context, c *connection, timed *timedConn) error {
+	if timed != nil && s.HandshakeTimeout > 0 {
+		hs := time.Now().Add(s.HandshakeTimeout)
+		timed.handshakeNs.Store(hs.UnixNano())
+		if err := timed.SetDeadline(hs); err != nil {
+			return fmt.Errorf("set handshake deadline: %w", err)
+		}
+	}
+	err := c.handshake(ctx, s)
+	if c.session != nil {
+		defer func() { _ = c.session.Close() }()
+	}
+	if err != nil {
+		return err
+	}
+	if timed != nil && timed.handshakeNs.Swap(0) != 0 {
+		timed.readDeadlineNs.Store(0)
+		timed.writeDeadlineNs.Store(0)
+		if err = timed.SetDeadline(time.Time{}); err != nil {
+			return fmt.Errorf("clear handshake deadline: %w", err)
+		}
+	}
+	return c.commands(ctx)
 }
 
 // Cancellation can call Close outside ServeConn's recovery frame.
@@ -318,7 +381,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.done = make(chan struct{})
 		for l, cancel := range s.listeners {
 			cancel()
-			l.Close()
+			_ = l.Close()
 		}
 		for _, cancel := range s.active {
 			cancel()

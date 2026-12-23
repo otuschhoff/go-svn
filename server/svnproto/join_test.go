@@ -64,7 +64,10 @@ func TestJoinStatus(t *testing.T) {
 		}
 		close(p.release)
 		select {
-		case <-done:
+		case err := <-done:
+			if err == nil {
+				t.Error("interrupted drive succeeded")
+			}
 		case <-time.After(time.Second):
 			t.Fatal("didn't join")
 		}

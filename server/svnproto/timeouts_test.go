@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -42,16 +43,16 @@ func TestConnectionTimeouts(t *testing.T) {
 				s.WriteTimeout = timeout
 			}
 			client, peer := net.Pipe()
-			defer client.Close()
+			defer testutil.Close(t, client)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			done := make(chan error, 1)
 			go func() { done <- s.ServeConn(ctx, peer, "") }()
 			if mode != "write" {
 				if mode == "idle" {
-					go io.WriteString(client, hello+"( ANONYMOUS ( ) ) ")
+					go func() { _, _ = io.WriteString(client, hello+"( ANONYMOUS ( ) ) ") }()
 				}
-				io.Copy(io.Discard, client)
+				_, _ = io.Copy(io.Discard, client) // The server closes the pipe on timeout.
 			}
 			if err := <-done; !errors.Is(err, os.ErrDeadlineExceeded) {
 				t.Fatal(err)
