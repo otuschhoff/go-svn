@@ -35,9 +35,9 @@ func Parse(r io.Reader) (*DB, error) {
 
 // Load reads a password database from path.
 func Load(path string) (*DB, error) {
-	file, err := os.Open(path)
+	file, err := os.Open(path) //nolint:gosec // The administrator configures the database path.
 	if err != nil {
-		return nil, err
+		return nil, err //nolint:wrapcheck // Callers may test the *os.PathError, which already names the path.
 	}
 	defer file.Close()
 	return Parse(file)
@@ -49,7 +49,7 @@ func Load(path string) (*DB, error) {
 func Challenge(hostname string) (string, error) {
 	var nonce [8]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
-		return "", err
+		return "", fmt.Errorf("generate challenge: %w", err)
 	}
 	return fmt.Sprintf("<%d.%d@%s>", binary.BigEndian.Uint64(nonce[:]), time.Now().UnixMicro(), hostname), nil
 }
@@ -57,14 +57,14 @@ func Challenge(hostname string) (string, error) {
 // VerifyCRAM checks a "user hexdigest" response and returns the authenticated user.
 //
 // Ported from subversion/libsvn_ra_svn/cram.c (1.15.0): svn_ra_svn_cram_server, compute_digest
-func (db *DB) VerifyCRAM(challenge, response string) (user string, ok bool) {
+func (db *DB) VerifyCRAM(challenge, response string) (string, bool) {
 	user, failure := db.VerifyCRAMResponse(challenge, response)
 	return user, failure == ""
 }
 
 // VerifyCRAMResponse returns the authenticated user or svnserve's wire failure
 // message. Unlike VerifyCRAM this distinguishes unknown users from bad passwords.
-func (db *DB) VerifyCRAMResponse(challenge, response string) (user, failure string) {
+func (db *DB) VerifyCRAMResponse(challenge, response string) (string, string) {
 	const malformed = "Malformed client response in authentication"
 	sep := strings.LastIndexByte(response, ' ')
 	if sep < 0 || len(response)-sep-1 != 2*md5.Size || strings.IndexByte(response, 0) >= 0 {
@@ -77,7 +77,7 @@ func (db *DB) VerifyCRAMResponse(challenge, response string) (user, failure stri
 		}
 		return "", malformed
 	}
-	user = response[:sep]
+	user := response[:sep]
 	// Lookup trims option names, but whitespace in the response is significant.
 	if user == "" || strings.TrimSpace(user) != user {
 		return "", "Username not found"

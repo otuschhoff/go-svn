@@ -38,24 +38,9 @@ type Location struct {
 // Locate opens the nearest repository enclosing the requested svn:// path.
 func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 	url := svnpath.URICanonicalize(rawURL)
-	scheme, path, _ := strings.Cut(url, "://")
-	if !svnpath.IsURL(url) || (scheme != "svn" && !strings.HasPrefix(scheme, "svn+")) {
-		return nil, svn.NewError(svn.ErrBadURL, fmt.Sprintf("Non-svn URL passed to svn server: '%s'", url))
-	}
-	host, rest, _ := strings.Cut(path, "/")
-	if !l.VirtualHost {
-		path = rest
-	}
-	path, err := svnpath.URIDecode(svnpath.RelpathCanonicalize(path))
-	// A vhost authority with a port cannot name a Windows directory.
-	// Never pass e.g. "a:1234" to DirentJoin as a drive-relative path.
-	unmappableHost := os.PathSeparator == '\\' && l.VirtualHost && strings.Contains(host, ":")
-	if unmappableHost {
-		// Validate the entire decoded path without interpreting the host as a volume.
-		path = "vhost/" + path
-	}
-	if err != nil || !validPath(path) {
-		return nil, svn.NewError(svn.ErrBadFilename, fmt.Sprintf("Couldn't determine repository path for '%s'", url))
+	path, mappable, err := l.requestPath(url)
+	if err != nil {
+		return nil, err
 	}
 	if l.Root == "" {
 		return nil, svn.NewError(svn.ErrBadFilename, fmt.Sprintf("server root is required for '%s'", url))
@@ -66,7 +51,7 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 	}
 	// Like svnserve, follow symlinks placed under Root by the administrator.
 	var full, candidate, suffix string
-	if !unmappableHost {
+	if mappable {
 		// serve.c:3924-3949 splits on '/' only. A literal backslash belongs
 		// to the FS suffix, not to a Windows directory separator.
 		if i := strings.IndexByte(path, '\\'); os.PathSeparator == '\\' && i >= 0 {
@@ -100,6 +85,31 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 		}
 	}
 	return &Location{Repository: repo, ReposRoot: local, FSPath: fsPath, ReposURL: reposURL, AuthzReposName: name}, nil
+}
+
+// requestPath decodes the path that url names below Root. The result is not mappable to a local
+// directory when it starts with a virtual host that Windows would read as a volume.
+func (l Locator) requestPath(url string) (string, bool, error) {
+	scheme, path, _ := strings.Cut(url, "://")
+	if !svnpath.IsURL(url) || (scheme != "svn" && !strings.HasPrefix(scheme, "svn+")) {
+		return "", false, svn.NewError(svn.ErrBadURL, fmt.Sprintf("Non-svn URL passed to svn server: '%s'", url))
+	}
+	host, rest, _ := strings.Cut(path, "/")
+	if !l.VirtualHost {
+		path = rest
+	}
+	path, err := svnpath.URIDecode(svnpath.RelpathCanonicalize(path))
+	// A vhost authority with a port cannot name a Windows directory.
+	// Never pass e.g. "a:1234" to DirentJoin as a drive-relative path.
+	mappable := os.PathSeparator != '\\' || !l.VirtualHost || !strings.Contains(host, ":")
+	if !mappable {
+		// Validate the entire decoded path without interpreting the host as a volume.
+		path = "vhost/" + path
+	}
+	if err != nil || !validPath(path) {
+		return "", false, svn.NewError(svn.ErrBadFilename, fmt.Sprintf("Couldn't determine repository path for '%s'", url))
+	}
+	return path, mappable, nil
 }
 
 func validPath(path string) bool {

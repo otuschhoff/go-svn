@@ -24,6 +24,7 @@ import (
 // Access is the repository-wide access level before path authorization.
 type Access uint8
 
+// Access levels in increasing order. The zero value denies access.
 const (
 	NoAccess Access = iota
 	ReadAccess
@@ -223,56 +224,14 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 	}
 	base := filepath.Dir(configFile)
 	c := &RepoConfig{}
-	if name, ok := doc.Lookup("general", "password-db"); ok {
-		path := configPath(base, name)
-		file, err := diskConfig(path)
-		if err == nil {
-			c.Users, err = passwords.get(file, configData{}, func() (*userdb.DB, error) { return userdb.Parse(bytes.NewReader(file.data)) })
-			file.release()
-		}
-		// Like load_pwdb_config, omit password authentication in these two cases.
-		if err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, svn.ErrBadFilename) {
-			return nil, svn.Wrap(svn.ErrAuthnFailed, path+": "+err.Error(), err)
-		}
+	if err = c.loadUsers(doc, base); err != nil {
+		return nil, err
 	}
-	if name, ok := doc.Lookup("general", "authz-db"); ok {
-		path := accessPath(base, name)
-		rules, err := readAccessFile(ctx, loc, path)
-		if err != nil {
-			return nil, svn.Wrap(svn.ErrAuthzInvalidConfig, path+": "+err.Error(), err)
-		}
-		defer rules.release()
-		var groups configData
-		if name, ok := doc.Lookup("general", "groups-db"); ok {
-			groupPath := accessPath(base, name)
-			groups, err = readAccessFile(ctx, loc, groupPath)
-			if err != nil {
-				return nil, svn.Wrap(svn.ErrAuthzInvalidConfig, groupPath+": "+err.Error(), err)
-			}
-			defer groups.release()
-			path += " (groups: " + groupPath + ")"
-		}
-		c.Authz, err = rulesets.get(rules, groups, func() (*authz.Authz, error) {
-			var g io.Reader
-			if groups.stamp != (configStamp{}) {
-				g = bytes.NewReader(groups.data)
-			}
-			return authz.Parse(bytes.NewReader(rules.data), g)
-		})
-		if err != nil {
-			return nil, svn.Wrap(svn.ErrAuthzInvalidConfig, path+": "+err.Error(), err)
-		}
-		force := doc.Get("general", "force-username-case", "")
-		if force == "upper" || force == "lower" {
-			c.ForceUsernameCase = force
-		}
+	if err = c.loadAuthz(ctx, loc, doc, base); err != nil {
+		return nil, err
 	}
-	switch strings.ToLower(doc.Get("sasl", "use-sasl", "false")) {
-	case "true", "yes", "on", "1":
-		return nil, svn.NewError(svn.ErrBadConfigValue, "SASL requested but not compiled in; set 'use-sasl' to 'false' or recompile svnserve with SASL support")
-	case "false", "no", "off", "0":
-	default:
-		return nil, svn.ErrBadConfigValue
+	if err = checkSASL(doc); err != nil {
+		return nil, err
 	}
 	uuid, err := loc.Repository.UUID(ctx)
 	if err != nil {
@@ -286,6 +245,73 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 		c.HooksEnv = configPath(conf, name)
 	}
 	return c, nil
+}
+
+func (c *RepoConfig) loadUsers(doc *config.Document, base string) error {
+	name, ok := doc.Lookup("general", "password-db")
+	if !ok {
+		return nil
+	}
+	path := configPath(base, name)
+	file, err := diskConfig(path)
+	if err == nil {
+		c.Users, err = passwords.get(file, configData{}, func() (*userdb.DB, error) { return userdb.Parse(bytes.NewReader(file.data)) })
+		file.release()
+	}
+	// Like load_pwdb_config, omit password authentication in these two cases.
+	if err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, svn.ErrBadFilename) {
+		return svn.Wrap(svn.ErrAuthnFailed, path+": "+err.Error(), err)
+	}
+	return nil
+}
+
+func (c *RepoConfig) loadAuthz(ctx context.Context, loc *Location, doc *config.Document, base string) error {
+	name, ok := doc.Lookup("general", "authz-db")
+	if !ok {
+		return nil
+	}
+	path := accessPath(base, name)
+	rules, err := readAccessFile(ctx, loc, path)
+	if err != nil {
+		return svn.Wrap(svn.ErrAuthzInvalidConfig, path+": "+err.Error(), err)
+	}
+	defer rules.release()
+	var groups configData
+	if groupsName, found := doc.Lookup("general", "groups-db"); found {
+		groupPath := accessPath(base, groupsName)
+		groups, err = readAccessFile(ctx, loc, groupPath)
+		if err != nil {
+			return svn.Wrap(svn.ErrAuthzInvalidConfig, groupPath+": "+err.Error(), err)
+		}
+		defer groups.release()
+		path += " (groups: " + groupPath + ")"
+	}
+	c.Authz, err = rulesets.get(rules, groups, func() (*authz.Authz, error) {
+		var g io.Reader
+		if groups.stamp != (configStamp{}) {
+			g = bytes.NewReader(groups.data)
+		}
+		return authz.Parse(bytes.NewReader(rules.data), g)
+	})
+	if err != nil {
+		return svn.Wrap(svn.ErrAuthzInvalidConfig, path+": "+err.Error(), err)
+	}
+	force := doc.Get("general", "force-username-case", "")
+	if force == "upper" || force == "lower" {
+		c.ForceUsernameCase = force
+	}
+	return nil
+}
+
+func checkSASL(doc *config.Document) error {
+	switch strings.ToLower(doc.Get("sasl", "use-sasl", "false")) {
+	case "true", "yes", "on", "1":
+		return svn.NewError(svn.ErrBadConfigValue, "SASL requested but not compiled in; set 'use-sasl' to 'false' or recompile svnserve with SASL support")
+	case "false", "no", "off", "0":
+		return nil
+	default:
+		return svn.ErrBadConfigValue
+	}
 }
 
 func accessPath(base, name string) string {

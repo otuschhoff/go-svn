@@ -110,7 +110,7 @@ func TestLocateOracle(t *testing.T) {
 	root := repositories(t)
 	run := func(t *testing.T, args ...string) string {
 		t.Helper()
-		cmd := exec.CommandContext(t.Context(), cli, args...)
+		cmd := exec.CommandContext(t.Context(), cli, args...) //nolint:gosec // Reference svn selected for the tests.
 		cmd.Env = append(os.Environ(), "LC_ALL=C")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
