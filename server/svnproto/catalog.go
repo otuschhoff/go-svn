@@ -77,76 +77,94 @@ func pathNotFound(full string) error {
 	return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("'%s' path not found", full))
 }
 
-// serve.c: list, list_receiver. Unlike get-dir, list masks each field separately.
-func (c *connection) list(ctx context.Context, params []rasvn.Item) error {
-	var name, word string
-	var rev svn.Revnum
+type listRequest struct {
+	name   string
+	rev    svn.Revnum
+	depth  svn.Depth
+	fields svn.DirentFields
+	globs  []string
+}
+
+func parseList(params []rasvn.Item) (listRequest, error) {
+	var r listRequest
+	var word string
 	var requested, patterns []rasvn.Item
-	if err := rasvn.ParseTuple(params, "c(?r)w?ll", &name, &rev, &word, &requested, &patterns); err != nil {
-		return err
-	}
-	name, err := readName(name)
+	err := rasvn.ParseTuple(params, "c(?r)w?ll", &r.name, &r.rev, &word, &requested, &patterns)
 	if err != nil {
-		return err
+		return r, err
 	}
-	fields, err := parseFields(requested)
+	r.name, err = readName(r.name)
 	if err != nil {
-		return err
+		return r, err
+	}
+	r.fields, err = parseFields(requested)
+	if err != nil {
+		return r, err
 	}
 	if len(params) < 4 {
-		fields = svn.DirentAll
+		r.fields = svn.DirentAll
 	}
-	var globs []string
 	if len(params) >= 5 {
-		globs, err = stringsFrom(patterns, false)
-		if err != nil {
-			return err
-		}
+		r.globs, err = stringsFrom(patterns, false)
 	}
-	depth, _ := svn.ParseDepth(word)
-	full, err := c.fullPath(name)
+	r.depth, _ = svn.ParseDepth(word)
+	return r, err
+}
+
+// serve.c: list, list_receiver.
+func (c *connection) list(ctx context.Context, params []rasvn.Item) error {
+	r, err := parseList(params)
+	if err != nil {
+		return err
+	}
+	full, err := c.fullPath(r.name)
 	if err != nil {
 		return err
 	}
 	if err = c.mustHaveAccess(ctx, full, false, false); err != nil {
 		return err
 	}
-	err = c.session.List(ctx, name, rev, globs, depth, fields, func(path string, entry *svn.Dirent) error {
-		kind := svn.NodeUnknown
-		if fields&svn.DirentKind != 0 {
-			kind = entry.Kind
-		}
-		if fields&^svn.DirentKind == 0 {
-			return c.writer.WriteTuple("cw", path, kind.String())
-		}
-		var size, props, created, date, author []rasvn.Item
-		if fields&svn.DirentSize != 0 {
-			size = []rasvn.Item{rasvn.Number(uint64(entry.Size))}
-		}
-		if fields&svn.DirentHasProps != 0 {
-			props = []rasvn.Item{boolean(entry.HasProps)}
-		}
-		if fields&svn.DirentCreatedRev != 0 {
-			created = []rasvn.Item{rasvn.Number(uint64(entry.CreatedRev))}
-		}
-		if fields&svn.DirentTime != 0 {
-			date = []rasvn.Item{str(svn.FormatDate(entry.Time))}
-		}
-		if fields&svn.DirentLastAuthor != 0 && entry.LastAuthor != "" {
-			author = []rasvn.Item{str(entry.LastAuthor)}
-		}
-		return c.writer.WriteTuple("cwlllll", path, kind.String(), size, props, created, date, author)
+	err = c.session.List(ctx, r.name, r.rev, r.globs, r.depth, r.fields, func(path string, entry *svn.Dirent) error {
+		return c.sendListEntry(path, entry, r.fields)
 	})
 	if errors.Is(err, svn.ErrFSNoSuchRevision) {
-		return c.readFailure(err, rev, full)
+		return c.readFailure(err, r.rev, full)
 	}
 	if errors.Is(err, svn.ErrReposBadArgs) {
-		err = svn.NewError(svn.ErrReposBadArgs, fmt.Sprintf("Invalid depth '%d' in svn_repos_list", depth))
+		err = svn.NewError(svn.ErrReposBadArgs, fmt.Sprintf("Invalid depth '%d' in svn_repos_list", r.depth))
 	}
 	if errors.Is(err, svn.ErrFSNotFound) {
 		err = svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("Path '%s' not found", full))
 	}
 	return c.done(err)
+}
+
+// sendListEntry masks each field separately, unlike get-dir.
+func (c *connection) sendListEntry(path string, entry *svn.Dirent, fields svn.DirentFields) error {
+	kind := svn.NodeUnknown
+	if fields&svn.DirentKind != 0 {
+		kind = entry.Kind
+	}
+	if fields&^svn.DirentKind == 0 {
+		return c.writer.WriteTuple("cw", path, kind.String())
+	}
+	var size, props, created, date, author []rasvn.Item
+	if fields&svn.DirentSize != 0 {
+		size = []rasvn.Item{rasvn.Number(uint64(entry.Size))} //nolint:gosec // serve.c uses the same cast.
+	}
+	if fields&svn.DirentHasProps != 0 {
+		props = []rasvn.Item{boolean(entry.HasProps)}
+	}
+	if fields&svn.DirentCreatedRev != 0 {
+		created = []rasvn.Item{rasvn.Number(uint64(entry.CreatedRev))} //nolint:gosec // serve.c uses the same cast.
+	}
+	if fields&svn.DirentTime != 0 {
+		date = []rasvn.Item{str(svn.FormatDate(entry.Time))}
+	}
+	if fields&svn.DirentLastAuthor != 0 && entry.LastAuthor != "" {
+		author = []rasvn.Item{str(entry.LastAuthor)}
+	}
+	return c.writer.WriteTuple("cwlllll", path, kind.String(), size, props, created, date, author)
 }
 
 // serve.c: write_lock, get_lock, get_locks.

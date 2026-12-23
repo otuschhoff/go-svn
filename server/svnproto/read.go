@@ -104,6 +104,8 @@ type readRequest struct {
 
 // serve.c: parse_dirent_fields. An omitted list requests all fields, an
 // empty list none. Committed revision/date/author are fetched as a group.
+//
+//nolint:gochecknoglobals // Read-only table.
 var direntFields = map[string]svn.DirentFields{
 	"kind": svn.DirentKind, "size": svn.DirentSize, "has-props": svn.DirentHasProps,
 	"created-rev": svn.DirentCreatedRev, "time": svn.DirentTime, "last-author": svn.DirentLastAuthor,
@@ -113,7 +115,7 @@ func parseRead(params []rasvn.Item, kind svn.NodeKind) (readRequest, error) {
 	var r readRequest
 	var fields []rasvn.Item
 	var err error
-	switch kind {
+	switch kind { //nolint:exhaustive // NodeNone selects a request for either kind.
 	case svn.NodeFile:
 		err = rasvn.ParseTuple(params, "c(?r)bb?b", &r.name, &r.rev, &r.props, &r.contents, &r.iprops)
 	case svn.NodeDir:
@@ -239,8 +241,11 @@ func direntItems(entry svn.Dirent, named bool) []rasvn.Item {
 	if entry.LastAuthor != "" {
 		author = []rasvn.Item{str(entry.LastAuthor)}
 	}
-	return append(items, rasvn.Word(entry.Kind.String()), rasvn.Number(uint64(entry.Size)),
-		rasvn.Word(strconv.FormatBool(entry.HasProps)), rasvn.Number(uint64(entry.CreatedRev)), rasvn.List(date...), rasvn.List(author...))
+	return append(items, rasvn.Word(entry.Kind.String()),
+		rasvn.Number(uint64(entry.Size)), //nolint:gosec // serve.c uses the same cast.
+		rasvn.Word(strconv.FormatBool(entry.HasProps)),
+		rasvn.Number(uint64(entry.CreatedRev)), //nolint:gosec // serve.c uses the same cast.
+		rasvn.List(date...), rasvn.List(author...))
 }
 
 // serve.c: get_file, get_dir.
@@ -249,61 +254,68 @@ func (c *connection) get(ctx context.Context, params []rasvn.Item, kind svn.Node
 	if err != nil {
 		return err
 	}
-	if !r.rev.IsValid() || (kind == svn.NodeDir && !r.props && !r.contents && !r.iprops) {
-		// Even when no node data is requested, the revision must exist.
-		youngest, err := c.session.LatestRevision(ctx)
-		if err != nil {
-			return c.failure(err)
-		}
-		if !r.rev.IsValid() {
-			r.rev = youngest
-		} else if r.rev > youngest {
-			return c.readFailure(svn.ErrFSNoSuchRevision, r.rev, r.full)
-		}
-	}
-	rev := r.rev
 	file := kind == svn.NodeFile
+	r.rev, err = c.readRevision(ctx, r, file)
+	if err != nil {
+		return c.failure(err)
+	}
+	reply, err := c.readNode(ctx, r, file)
+	if err != nil {
+		return c.failure(err)
+	}
+	if err = c.reply("wl", "success", reply); err != nil || !file || !r.contents {
+		return err
+	}
+	return c.sendContents(ctx, r)
+}
+
+// readRevision resolves an omitted revision. Even when no node data is requested, the revision
+// must exist.
+func (c *connection) readRevision(ctx context.Context, r readRequest, file bool) (svn.Revnum, error) {
+	if r.rev.IsValid() && (file || r.props || r.contents || r.iprops) {
+		return r.rev, nil
+	}
+	youngest, err := c.session.LatestRevision(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !r.rev.IsValid() {
+		return youngest, nil
+	}
+	if r.rev > youngest {
+		return 0, readError(svn.ErrFSNoSuchRevision, r.rev, r.full)
+	}
+	return r.rev, nil
+}
+
+// readNode returns the items of a get-file or get-dir reply.
+func (c *connection) readNode(ctx context.Context, r readRequest, file bool) ([]rasvn.Item, error) {
 	var reply []rasvn.Item
-	var props svn.Props
-	var entries []svn.Dirent
 	if file {
-		sum, err := c.session.FileChecksum(ctx, r.name, rev, svn.ChecksumMD5)
+		sum, err := c.session.FileChecksum(ctx, r.name, r.rev, svn.ChecksumMD5)
 		if err != nil {
-			return c.readFailure(err, rev, r.full)
+			return nil, readError(err, r.rev, r.full)
 		}
 		reply = append(reply, rasvn.List(str(sum.Hex())))
 	}
-	if r.props {
-		switch {
-		case file:
-			_, props, err = c.session.GetFile(ctx, r.name, rev, nil, true)
-		case r.contents:
-			entries, _, props, err = c.session.GetDir(ctx, r.name, rev, r.fields)
-		default:
-			props, err = nodeProps(ctx, c.session, r.name, rev)
-		}
-		if err != nil {
-			return c.readFailure(err, rev, r.full)
-		}
+	props, entries, err := c.readProps(ctx, r, file)
+	if err != nil {
+		return nil, readError(err, r.rev, r.full)
 	}
 	var parents []ra.InheritedProps
 	if r.iprops {
-		failedPath := r.full
-		parents, err = c.session.GetInheritedProps(ctx, r.name, rev)
-		if !file && !r.props && (errors.Is(err, svn.ErrFSNotFound) || errors.Is(err, svn.ErrFSNotDirectory)) {
-			parents, failedPath, err = c.missingInherited(ctx, r.full, rev)
-		}
+		parents, err = c.readInherited(ctx, r, file)
 		if err != nil {
-			return c.readFailure(err, rev, failedPath)
+			return nil, err
 		}
 	}
 	if !file && r.contents && !r.props {
-		entries, _, _, err = c.session.GetDir(ctx, r.name, rev, r.fields)
+		entries, _, _, err = c.session.GetDir(ctx, r.name, r.rev, r.fields)
 		if err != nil {
-			return c.readFailure(err, rev, r.full)
+			return nil, readError(err, r.rev, r.full)
 		}
 	}
-	reply = append(reply, rasvn.Number(uint64(rev)), rasvn.List(propItems(props)...))
+	reply = append(reply, rasvn.Number(uint64(r.rev)), rasvn.List(propItems(props)...)) //nolint:gosec // readRevision returns a valid revision.
 	if !file {
 		children := make([]rasvn.Item, 0, len(entries))
 		for _, entry := range entries {
@@ -314,10 +326,36 @@ func (c *connection) get(ctx context.Context, params []rasvn.Item, kind svn.Node
 	if r.iprops {
 		reply = append(reply, rasvn.List(inheritedItems(parents)...))
 	}
-	if err := c.reply("wl", "success", reply); err != nil || !file || !r.contents {
-		return err
+	return reply, nil
+}
+
+// readProps returns the requested properties, and the entries when both come from one read.
+func (c *connection) readProps(ctx context.Context, r readRequest, file bool) (svn.Props, []svn.Dirent, error) {
+	switch {
+	case !r.props:
+		return nil, nil, nil
+	case file:
+		_, props, err := c.session.GetFile(ctx, r.name, r.rev, nil, true)
+		return props, nil, err
+	case r.contents:
+		entries, _, props, err := c.session.GetDir(ctx, r.name, r.rev, r.fields)
+		return props, entries, err
+	default:
+		props, err := nodeProps(ctx, c.session, r.name, r.rev)
+		return props, nil, err
 	}
-	return c.sendContents(ctx, r)
+}
+
+func (c *connection) readInherited(ctx context.Context, r readRequest, file bool) ([]ra.InheritedProps, error) {
+	failedPath := r.full
+	parents, err := c.session.GetInheritedProps(ctx, r.name, r.rev)
+	if !file && !r.props && (errors.Is(err, svn.ErrFSNotFound) || errors.Is(err, svn.ErrFSNotDirectory)) {
+		parents, failedPath, err = c.missingInherited(ctx, r.full, r.rev)
+	}
+	if err != nil {
+		return nil, readError(err, r.rev, failedPath)
+	}
+	return parents, nil
 }
 
 func (c *connection) sendContents(ctx context.Context, r readRequest) error {
@@ -344,8 +382,8 @@ func (c *connection) sendContents(ctx context.Context, r readRequest) error {
 func nodeProps(ctx context.Context, session ra.Session, name string, rev svn.Revnum) (svn.Props, error) {
 	kind, err := session.CheckPath(ctx, name, rev)
 	if err == nil && kind == svn.NodeFile {
-		_, props, err := session.GetFile(ctx, name, rev, nil, true)
-		return props, err
+		_, props, fileErr := session.GetFile(ctx, name, rev, nil, true)
+		return props, fileErr
 	}
 	if err != nil && !errors.Is(err, svn.ErrFSNotDirectory) {
 		return nil, err

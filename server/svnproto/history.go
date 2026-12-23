@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/props"
@@ -33,25 +34,14 @@ func (c *connection) historyError(ctx context.Context, err error, start, end svn
 	if err == nil {
 		return nil
 	}
-	rev := max(start, end)
 	if errors.Is(err, svn.ErrFSNoSuchRevision) {
-		// log.c checks start before end; rev_hunt.c checks the older revision
-		// first for deleted-rev, but the youngest first for file-revs.
-		if start.IsValid() && start < end {
-			head, e := c.session.LatestRevision(ctx)
-			if e != nil {
-				return e
-			}
-			if start > head {
-				rev = start
-			}
-		}
-		return readError(err, rev, "")
+		return c.missingRevision(ctx, err, start, end)
 	}
 	// FSFS nodeAt already formats the failing path and revision.
 	if !errors.Is(err, svn.ErrFSNotFile) {
 		return err
 	}
+	rev := max(start, end)
 	if !start.IsValid() || !end.IsValid() {
 		head, e := c.session.LatestRevision(ctx)
 		if e != nil {
@@ -64,6 +54,23 @@ func (c *connection) historyError(ctx context.Context, err error, start, end svn
 		return e
 	}
 	return svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'%s' is not a file in revision %d", full, rev))
+}
+
+// missingRevision names the endpoint that Subversion checks first: log.c checks start before
+// end; rev_hunt.c checks the older revision first for deleted-rev, but the youngest first for
+// file-revs.
+func (c *connection) missingRevision(ctx context.Context, err error, start, end svn.Revnum) error {
+	rev := max(start, end)
+	if start.IsValid() && start < end {
+		head, e := c.session.LatestRevision(ctx)
+		if e != nil {
+			return e
+		}
+		if start > head {
+			rev = start
+		}
+	}
+	return readError(err, rev, "")
 }
 
 func stringsFrom(items []rasvn.Item, paths bool) ([]string, error) {
@@ -160,7 +167,7 @@ func (c *connection) log(ctx context.Context, params []rasvn.Item) error {
 		for _, ch := range entry.ChangedPaths {
 			from := rasvn.List()
 			if ch.CopyfromPath != "" {
-				from = rasvn.List(str(ch.CopyfromPath), rasvn.Number(uint64(ch.CopyfromRev)))
+				from = rasvn.List(str(ch.CopyfromPath), rasvn.Number(uint64(ch.CopyfromRev))) //nolint:gosec // A copy source has a valid revision.
 			}
 			flags := rasvn.List(str(ch.NodeKind.String()), boolean(ch.TextModified == svn.TristateTrue), boolean(ch.PropsModified == svn.TristateTrue))
 			changes = append(changes, rasvn.List(str(ch.Path), rasvn.Word(string(ch.Action)), from, flags))
@@ -183,6 +190,17 @@ func (c *connection) locationDone(ctx context.Context, err error, rev svn.Revnum
 	return c.done(c.historyError(ctx, err, rev, rev, ""))
 }
 
+func parseRevisions(items []rasvn.Item) ([]svn.Revnum, error) {
+	revs := make([]svn.Revnum, len(items))
+	for i, item := range items {
+		if item.Kind != rasvn.NumberKind || item.Number > math.MaxInt64 {
+			return nil, svn.ErrRASvnMalformedData
+		}
+		revs[i] = svn.Revnum(item.Number)
+	}
+	return revs, nil
+}
+
 // serve.c: get_locations.
 func (c *connection) getLocations(ctx context.Context, params []rasvn.Item) error {
 	var name string
@@ -195,12 +213,9 @@ func (c *connection) getLocations(ctx context.Context, params []rasvn.Item) erro
 	if err != nil {
 		return err
 	}
-	revs := make([]svn.Revnum, len(items))
-	for i, item := range items {
-		if item.Kind != rasvn.NumberKind || item.Number > math.MaxInt64 {
-			return svn.ErrRASvnMalformedData
-		}
-		revs[i] = svn.Revnum(item.Number)
+	revs, err := parseRevisions(items)
+	if err != nil {
+		return err
 	}
 	if err = c.trivialAuthRequest(); err != nil {
 		return err
@@ -219,11 +234,16 @@ func (c *connection) getLocations(ctx context.Context, params []rasvn.Item) erro
 	}
 	// svn_repos_trace_node_locations checks younger revisions in descending order.
 	if err != nil {
-		for _, rev := range revs {
-			peg = max(peg, rev)
-		}
+		peg = slices.Max(append(revs, peg))
 	}
 	return c.locationDone(ctx, err, peg)
+}
+
+func revisionOr(rev, fallback svn.Revnum) svn.Revnum {
+	if rev.IsValid() {
+		return rev
+	}
+	return fallback
 }
 
 // serve.c: get_location_segments, gls_receiver.
@@ -241,16 +261,11 @@ func (c *connection) getLocationSegments(ctx context.Context, params []rasvn.Ite
 		return err
 	}
 	if !start.IsValid() || !peg.IsValid() {
-		head, err := c.session.LatestRevision(ctx)
-		if err != nil {
-			return c.done(err)
+		head, headErr := c.session.LatestRevision(ctx)
+		if headErr != nil {
+			return c.done(headErr)
 		}
-		if !start.IsValid() {
-			start = head
-		}
-		if !peg.IsValid() {
-			peg = head
-		}
+		start, peg = revisionOr(start, head), revisionOr(peg, head)
 	}
 	if end > start {
 		return c.done(svn.NewError(svn.ErrFSNoSuchRevision, "Get-location-segments end revision must not be younger than start revision"))
@@ -315,27 +330,30 @@ func (c *connection) fileRev(ctx context.Context, rev ra.FileRevision) error {
 		return err
 	}
 	if rev.Delta != nil {
-		encoder := delta.NewSvndiffWriter(deltaChunks{c.writer}, c.svndiff, c.compression)
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			window, err := rev.Delta.NextWindow()
-			if errors.Is(err, io.EOF) && !errors.Is(err, svn.ErrFSCorrupt) {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if err = encoder.Window(window); err != nil {
-				return err
-			}
-		}
-		if err := encoder.Close(); err != nil {
+		if err := c.sendDelta(ctx, rev.Delta); err != nil {
 			return err
 		}
 	}
 	return c.writer.Encode(rasvn.String(nil))
+}
+
+func (c *connection) sendDelta(ctx context.Context, windows delta.WindowReader) error {
+	encoder := delta.NewSvndiffWriter(deltaChunks{c.writer}, c.svndiff, c.compression)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		window, err := windows.NextWindow()
+		if errors.Is(err, io.EOF) && !errors.Is(err, svn.ErrFSCorrupt) {
+			return encoder.Close()
+		}
+		if err != nil {
+			return err
+		}
+		if err = encoder.Window(window); err != nil {
+			return err
+		}
+	}
 }
 
 // serve.c: get_deleted_rev.

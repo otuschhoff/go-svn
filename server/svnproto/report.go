@@ -79,105 +79,117 @@ func (c *connection) illegalURL(url string) error {
 
 func reportCommand(command string) func(*connection, context.Context, []rasvn.Item) error {
 	return func(c *connection, ctx context.Context, params []rasvn.Item) error {
-		r, err := parseReport(command, params)
-		if err != nil {
-			return err
-		}
-		if command == "update" {
-			full, err := c.fullPath(r.target)
-			if err != nil {
-				return err
-			}
-			if err = c.mustHaveAccess(ctx, full, false, false); err != nil {
-				return err
-			}
-		} else if err = c.trivialAuthRequest(); err != nil {
-			return err
-		}
-
-		peer := &editPeer{c: c}
-		editor := rasvn.NewCompressedEditor(c.writer, c.svndiff, c.compression, peer.pending)
-		var reporter ra.Reporter
-		switch command {
-		case "update":
-			reporter, err = c.session.DoUpdate(ctx, r.rev, r.target, r.depth, r.copyfrom, r.ignore, editor)
-		case "switch":
-			reporter, err = c.session.DoSwitch(ctx, r.rev, r.target, r.depth, r.url, r.copyfrom, r.ignore, editor)
-		case "status":
-			reporter, err = c.session.DoStatus(ctx, r.target, r.rev, r.depth, editor)
-		case "diff":
-			reporter, err = c.session.DoDiff(ctx, r.rev, r.target, r.depth, r.ignore, r.text, r.url, editor)
-		}
-		if errors.Is(err, svn.ErrRAIllegalURL) {
-			err = c.illegalURL(r.url)
-		}
-		if err != nil {
-			return c.failure(err)
-		}
-		return c.acceptReport(ctx, reporter, peer)
+		return c.report(ctx, command, params)
 	}
 }
 
-// serve.c: accept_report, report_commands. Parse the entire pipeline even
-// after a reporter failure, but never apply another entry after that failure.
+func (c *connection) report(ctx context.Context, command string, params []rasvn.Item) error {
+	r, err := parseReport(command, params)
+	if err != nil {
+		return err
+	}
+	if command == "update" {
+		full, pathErr := c.fullPath(r.target)
+		if pathErr != nil {
+			return pathErr
+		}
+		if err = c.mustHaveAccess(ctx, full, false, false); err != nil {
+			return err
+		}
+	} else if err = c.trivialAuthRequest(); err != nil {
+		return err
+	}
+
+	peer := &editPeer{c: c}
+	editor := rasvn.NewCompressedEditor(c.writer, c.svndiff, c.compression, peer.pending)
+	var reporter ra.Reporter
+	switch command {
+	case "update":
+		reporter, err = c.session.DoUpdate(ctx, r.rev, r.target, r.depth, r.copyfrom, r.ignore, editor)
+	case "switch":
+		reporter, err = c.session.DoSwitch(ctx, r.rev, r.target, r.depth, r.url, r.copyfrom, r.ignore, editor)
+	case "status":
+		reporter, err = c.session.DoStatus(ctx, r.target, r.rev, r.depth, editor)
+	case "diff":
+		reporter, err = c.session.DoDiff(ctx, r.rev, r.target, r.depth, r.ignore, r.text, r.url, editor)
+	}
+	if errors.Is(err, svn.ErrRAIllegalURL) {
+		err = c.illegalURL(r.url)
+	}
+	if err != nil {
+		return c.failure(err)
+	}
+	return c.acceptReport(ctx, reporter, peer)
+}
+
+// serve.c: accept_report.
 func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, peer *editPeer) error {
+	open := true
 	defer func() {
-		if reporter != nil {
+		if open {
 			_ = reporter.AbortReport(context.WithoutCancel(ctx))
 		}
 	}()
-	var first error
+	finish, reportErr, err := c.readReport(ctx, reporter)
+	if err != nil {
+		return err
+	}
+	if finish && reportErr == nil {
+		err = reporter.FinishReport(ctx)
+		open = false
+		return peer.finish(ctx, err)
+	}
+	if err = reporter.AbortReport(context.WithoutCancel(ctx)); reportErr == nil {
+		reportErr = err
+	}
+	open = false
+	if reportErr != nil {
+		return c.failure(reportErr)
+	}
+	return c.reply("w()", "success")
+}
+
+// serve.c: report_commands. Parse the entire pipeline even after a reporter failure, but never
+// apply another entry after that failure. The result tells whether the client finished rather
+// than aborted the report, the reporter failure, and an error that ends the connection.
+func (c *connection) readReport(ctx context.Context, reporter ra.Reporter) (bool, error, error) {
+	var reportErr error
 	for {
 		var name string
 		var params []rasvn.Item
 		if err := c.read("wl", &name, &params); err != nil {
-			return err
+			return false, nil, err
 		}
 		switch name {
 		case "abort-report":
+			return false, reportErr, nil
 		case "finish-report":
-			if err := c.trivialAuthRequest(); err != nil {
-				return err
-			}
-			if first == nil {
-				first = reporter.FinishReport(ctx)
-				reporter = nil
-				return peer.finish(ctx, first)
-			}
-		default:
-			entry, err := parseReportEntry(name, params)
-			if errors.Is(err, svn.ErrRASvnUnknownCmd) {
-				if err := c.failure(svn.NewError(svn.ErrRASvnUnknownCmd, fmt.Sprintf("Unknown editor command '%s'", name))); err != nil {
-					return err
-				}
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if first == nil {
-				switch name {
-				case "set-path":
-					first = reporter.SetPath(ctx, entry.path, entry.rev, entry.depth, entry.empty, entry.token)
-				case "delete-path":
-					first = reporter.DeletePath(ctx, entry.path)
-				case "link-path":
-					first = reporter.LinkPath(ctx, entry.path, entry.url, entry.rev, entry.depth, entry.empty, entry.token)
-					if errors.Is(first, svn.ErrRAIllegalURL) {
-						first = c.illegalURL(entry.url)
-					}
-				}
-			}
-			continue
+			return true, reportErr, c.trivialAuthRequest()
 		}
-		if err := reporter.AbortReport(context.WithoutCancel(ctx)); first == nil {
-			first = err
+		entry, err := parseReportEntry(name, params)
+		if errors.Is(err, svn.ErrRASvnUnknownCmd) {
+			err = c.failure(svn.NewError(svn.ErrRASvnUnknownCmd, fmt.Sprintf("Unknown editor command '%s'", name)))
+		} else if err == nil && reportErr == nil {
+			reportErr = c.applyReportEntry(ctx, reporter, name, entry)
 		}
-		reporter = nil
-		if first != nil {
-			return c.failure(first)
+		if err != nil {
+			return false, nil, err
 		}
-		return c.reply("w()", "success")
+	}
+}
+
+func (c *connection) applyReportEntry(ctx context.Context, reporter ra.Reporter, name string, entry reportEntry) error {
+	switch name {
+	case "set-path":
+		return reporter.SetPath(ctx, entry.path, entry.rev, entry.depth, entry.empty, entry.token)
+	case "delete-path":
+		return reporter.DeletePath(ctx, entry.path)
+	default: // link-path; parseReportEntry rejects other names.
+		err := reporter.LinkPath(ctx, entry.path, entry.url, entry.rev, entry.depth, entry.empty, entry.token)
+		if errors.Is(err, svn.ErrRAIllegalURL) {
+			return c.illegalURL(entry.url)
+		}
+		return err
 	}
 }
 
@@ -294,25 +306,36 @@ func (p *editPeer) finish(ctx context.Context, driveErr error) error {
 	if err := c.writer.Flush(); err != nil {
 		return err
 	}
-	if !p.early && p.status != nil {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case err := <-p.status:
-			if requestLimitExceeded(err) {
-				return err
-			}
-			if err != nil && driveErr == nil {
-				// The failure raced close-edit. The peer may still be draining.
-				if writeErr := c.reply("w()", "abort-edit"); writeErr != nil {
-					return writeErr
-				}
-				driveErr = err
-			}
+	status, err := p.wait(ctx)
+	if err != nil {
+		return err
+	}
+	if status != nil && driveErr == nil {
+		// The failure raced close-edit. The peer may still be draining.
+		if err = c.reply("w()", "abort-edit"); err != nil {
+			return err
 		}
+		driveErr = status
 	}
 	if driveErr != nil {
 		return c.failure(driveErr)
 	}
 	return c.reply("w()", "success")
+}
+
+// wait returns the peer's status unless pending has already reported it, or an error that ends
+// the connection.
+func (p *editPeer) wait(ctx context.Context) (error, error) {
+	if p.early || p.status == nil {
+		return nil, nil
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case status := <-p.status:
+		if requestLimitExceeded(status) {
+			return nil, status
+		}
+		return status, nil
+	}
 }
