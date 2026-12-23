@@ -22,157 +22,234 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+type statusRun struct {
+	client   *Client
+	db       *wc.Database
+	target   string
+	revision svn.Revision
+	options  wc.StatusOptions
+	receive  func(*wc.Status) error
+	against  svn.Revnum
+}
+
 // Status returns the revision compared against, or InvalidRevnum for local status.
-func (client *Client) Status(ctx context.Context, target string, revision svn.Revision, options wc.StatusOptions, receive func(*wc.Status) error) (against svn.Revnum, err error) {
-	against = svn.InvalidRevnum
+func (client *Client) Status(ctx context.Context, target string, revision svn.Revision, options wc.StatusOptions, receive func(*wc.Status) error) (svn.Revnum, error) {
 	db, err := wc.Open(ctx, target, wc.Options{})
 	if err != nil {
-		return against, err
+		return svn.InvalidRevnum, err
 	}
-	defer func() {
-		if closeErr := db.Close(); err == nil {
-			err = closeErr
-		}
-	}()
-	if options.ShowUpdates {
-		info, err := db.Info(ctx, target)
-		// A repository-only status target has no WC row. Anchor at its parent.
-		if errors.Is(err, svn.ErrWCPathNotFound) {
-			info, err = db.Info(ctx, filepath.Dir(target))
-		}
-		if err != nil {
-			return against, err
-		}
-		if options.Session == nil {
-			anchor := info
-			if info.Kind != svn.NodeDir {
-				anchor, err = db.Info(ctx, filepath.Dir(info.Path))
-				if err != nil {
-					return against, err
-				}
-			}
-			if anchor.URL == "" && anchor.OperationDepth > 0 {
-				if _, err := workingInfo(ctx, db, anchor); err != nil {
-					return against, err
-				}
-			}
-			options.Session, _, err = ra.Open(ctx, anchor.URL, client.Callbacks)
-			if err != nil {
-				return against, err
-			}
-			defer func() { _ = options.Session.Close() }()
-		}
-		if revision.Kind == svn.RevisionUnspecified {
-			revision.Kind = svn.RevisionHead
-		}
-		if options.Revision != nil {
-			against = *options.Revision
-		} else {
-			against, err = resolveWCRevision(ctx, options.Session, info, revision)
-			if err != nil {
-				return against, err
-			}
-			options.Revision = &against
+	run := &statusRun{client: client, db: db, target: target, revision: revision, options: options, receive: receive, against: svn.InvalidRevnum}
+	err = run.status(ctx)
+	if options.Session == nil && run.options.Session != nil {
+		_ = run.options.Session.Close()
+	}
+	if closeErr := db.Close(); err == nil {
+		err = closeErr
+	}
+	return run.against, err
+}
+
+func (run *statusRun) status(ctx context.Context) error {
+	if run.options.ShowUpdates {
+		if err := run.prepareUpdates(ctx); err != nil {
+			return err
 		}
 	}
-	if !options.IncludeExternals || options.Depth != svn.DepthInfinity && options.Depth != svn.DepthUnknown {
-		return against, db.Status(ctx, target, options, receive)
+	if !run.options.IncludeExternals || run.options.Depth != svn.DepthInfinity && run.options.Depth != svn.DepthUnknown {
+		return run.db.Status(ctx, run.target, run.options, run.receive)
 	}
-	// Only follow registered directory externals, not arbitrary nested WCs.
-	externals, err := db.Externals(ctx)
+	return run.withExternals(ctx)
+}
+
+// prepareUpdates opens a session if needed and resolves the revision to compare against.
+func (run *statusRun) prepareUpdates(ctx context.Context) error {
+	info, err := run.db.Info(ctx, run.target)
+	// A repository-only status target has no WC row. Anchor at its parent.
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		info, err = run.db.Info(ctx, filepath.Dir(run.target))
+	}
 	if err != nil {
-		return against, err
+		return err
 	}
-	dirs := map[string]bool{}
-	parents := map[string]bool{}
-	for _, ext := range externals {
-		if ext.Kind == svn.NodeDir || ext.Kind == svn.NodeUnknown {
-			dirs[ext.LocalPath] = true
-			for p := path.Dir(ext.LocalPath); p != "." && p != "/" && p != ext.DefinitionPath; p = path.Dir(p) {
-				parents[p] = true
-			}
+	if run.options.Session == nil {
+		if sessionErr := run.openSession(ctx, info); sessionErr != nil {
+			return sessionErr
 		}
 	}
-	err = db.Status(ctx, target, options, func(s *wc.Status) error {
-		// A repository addition can overlap a versioned node in an external.
-		if s.NodeStatus == wc.StatusNone && s.RepositoryStatus == wc.StatusAdded {
-			for parent := path.Dir(s.RelativePath); parent != "."; parent = path.Dir(parent) {
-				if !dirs[parent] {
-					continue
-				}
-				external, err := wc.Open(ctx, filepath.Join(db.RootPath(), filepath.FromSlash(parent)), wc.Options{})
-				if err != nil {
-					break
-				}
-				defer func() { _ = external.Close() }()
-				if external.RootPath() == db.RootPath() {
-					break
-				}
-				return external.Status(ctx, s.Path, wc.StatusOptions{Depth: svn.DepthEmpty, Verbose: true}, func(local *wc.Status) error {
-					local.RepositoryStatus = s.RepositoryStatus
-					local.RelativePath = s.RelativePath
-					return receive(local)
-				})
-			}
+	if run.revision.Kind == svn.RevisionUnspecified {
+		run.revision.Kind = svn.RevisionHead
+	}
+	if run.options.Revision != nil {
+		run.against = *run.options.Revision
+		return nil
+	}
+	run.against, err = resolveWCRevision(ctx, run.options.Session, info, run.revision)
+	if err != nil {
+		return err
+	}
+	run.options.Revision = &run.against
+	return nil
+}
+
+func (run *statusRun) openSession(ctx context.Context, anchor *wc.Info) error {
+	var err error
+	if anchor.Kind != svn.NodeDir {
+		anchor, err = run.db.Info(ctx, filepath.Dir(anchor.Path))
+		if err != nil {
+			return err
 		}
-		if s.Kind == svn.NodeDir && parents[s.RelativePath] && (s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored) {
-			s.NodeStatus, s.TextStatus = wc.StatusExternal, wc.StatusExternal
-		} else if s.NodeStatus == wc.StatusExternal && !dirs[s.RelativePath] {
-			s.NodeStatus, s.TextStatus = wc.StatusUnversioned, wc.StatusUnversioned
+	}
+	if anchor.URL == "" && anchor.OperationDepth > 0 {
+		if _, err = workingInfo(ctx, run.db, anchor); err != nil {
+			return err
 		}
-		return receive(s)
+	}
+	session, _, err := ra.Open(ctx, anchor.URL, run.client.Callbacks)
+	if err != nil {
+		return err
+	}
+	run.options.Session = session
+	return nil
+}
+
+// withExternals only follows registered directory externals, not arbitrary nested WCs.
+func (run *statusRun) withExternals(ctx context.Context) error {
+	externals, err := run.db.Externals(ctx)
+	if err != nil {
+		return err
+	}
+	dirs, parents := externalDirectories(externals)
+	err = run.db.Status(ctx, run.target, run.options, func(s *wc.Status) error {
+		if handled, addErr := run.additionInExternal(ctx, s, dirs); handled {
+			return addErr
+		}
+		markExternal(s, dirs, parents)
+		return run.receive(s)
 	})
 	if err != nil {
-		return against, err
+		return err
 	}
 	// Nested definitions can belong to an outer WC, not to the parent external.
-	abs, err := filepath.Abs(target)
+	abs, err := filepath.Abs(run.target)
 	if err != nil {
-		return against, err
+		return fmt.Errorf("resolve status target: %w", err)
 	}
-	child := options
-	child.Session = nil
-	child.Revision = nil
 	for _, ext := range externals {
 		if ext.Kind != svn.NodeDir {
 			continue
 		}
-		rel, err := filepath.Rel(abs, filepath.Join(db.RootPath(), filepath.FromSlash(ext.LocalPath)))
-		if err != nil {
-			return against, err
-		}
-		if !filepath.IsLocal(rel) || rel == "." {
-			continue
-		}
-		p, err := db.ExternalPath(ext.LocalPath)
-		if err != nil {
-			return against, err
-		}
-		if stat, statErr := os.Lstat(p); errors.Is(statErr, os.ErrNotExist) || statErr == nil && !stat.IsDir() {
-			continue
-		} else if statErr != nil {
-			return against, fmt.Errorf("stat external %s: %w", p, statErr)
-		}
-		if _, statErr := os.Stat(filepath.Join(p, ".svn", "wc.db")); errors.Is(statErr, os.ErrNotExist) {
-			continue
-		} else if statErr != nil {
-			return against, fmt.Errorf("stat external wc.db %s: %w", p, statErr)
-		}
-		externalRev := revision
-		if ext.Operative.Kind != svn.RevisionUnspecified {
-			externalRev = ext.Operative
-		} else if ext.Peg.Kind != svn.RevisionUnspecified {
-			externalRev = ext.Peg
-		}
-		rev, err := client.Status(ctx, p, externalRev, child, receive)
-		if err != nil {
-			return against, err
-		}
-		if options.ExternalStatus != nil {
-			options.ExternalStatus(p, rev)
+		if err := run.external(ctx, abs, ext); err != nil {
+			return err
 		}
 	}
-	return against, nil
+	return nil
+}
+
+// externalDirectories returns the directory externals and the unversioned
+// directories between them and their definitions.
+func externalDirectories(externals []wc.External) (map[string]bool, map[string]bool) {
+	dirs := map[string]bool{}
+	parents := map[string]bool{}
+	for _, ext := range externals {
+		if ext.Kind != svn.NodeDir && ext.Kind != svn.NodeUnknown {
+			continue
+		}
+		dirs[ext.LocalPath] = true
+		for p := path.Dir(ext.LocalPath); p != "." && p != "/" && p != ext.DefinitionPath; p = path.Dir(p) {
+			parents[p] = true
+		}
+	}
+	return dirs, parents
+}
+
+func markExternal(s *wc.Status, dirs, parents map[string]bool) {
+	if s.Kind == svn.NodeDir && parents[s.RelativePath] && (s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored) {
+		s.NodeStatus, s.TextStatus = wc.StatusExternal, wc.StatusExternal
+	} else if s.NodeStatus == wc.StatusExternal && !dirs[s.RelativePath] {
+		s.NodeStatus, s.TextStatus = wc.StatusUnversioned, wc.StatusUnversioned
+	}
+}
+
+// additionInExternal reports a repository addition that overlaps a versioned
+// node in an external. It returns false if s is no such addition.
+func (run *statusRun) additionInExternal(ctx context.Context, s *wc.Status, dirs map[string]bool) (bool, error) {
+	if s.NodeStatus != wc.StatusNone || s.RepositoryStatus != wc.StatusAdded {
+		return false, nil
+	}
+	parent := path.Dir(s.RelativePath)
+	for parent != "." && !dirs[parent] {
+		parent = path.Dir(parent)
+	}
+	if parent == "." {
+		return false, nil
+	}
+	external, err := wc.Open(ctx, filepath.Join(run.db.RootPath(), filepath.FromSlash(parent)), wc.Options{})
+	if err != nil { // Not checked out, so no node can overlap.
+		return false, nil
+	}
+	defer func() { _ = external.Close() }()
+	if external.RootPath() == run.db.RootPath() {
+		return false, nil
+	}
+	return true, external.Status(ctx, s.Path, wc.StatusOptions{Depth: svn.DepthEmpty, Verbose: true}, func(local *wc.Status) error {
+		local.RepositoryStatus = s.RepositoryStatus
+		local.RelativePath = s.RelativePath
+		return run.receive(local)
+	})
+}
+
+// external reports the status of an external below base that is checked out.
+func (run *statusRun) external(ctx context.Context, base string, ext wc.External) error {
+	rel, err := filepath.Rel(base, filepath.Join(run.db.RootPath(), filepath.FromSlash(ext.LocalPath)))
+	if err != nil {
+		return fmt.Errorf("external path: %w", err)
+	}
+	if !filepath.IsLocal(rel) || rel == "." {
+		return nil
+	}
+	p, err := run.db.ExternalPath(ext.LocalPath)
+	if err != nil {
+		return err
+	}
+	exists, err := isWorkingCopyRoot(p)
+	if err != nil || !exists {
+		return err
+	}
+	revision := run.revision
+	if ext.Operative.Kind != svn.RevisionUnspecified {
+		revision = ext.Operative
+	} else if ext.Peg.Kind != svn.RevisionUnspecified {
+		revision = ext.Peg
+	}
+	child := run.options
+	child.Session = nil
+	child.Revision = nil
+	against, err := run.client.Status(ctx, p, revision, child, run.receive)
+	if err != nil {
+		return err
+	}
+	if run.options.ExternalStatus != nil {
+		run.options.ExternalStatus(p, against)
+	}
+	return nil
+}
+
+func isWorkingCopyRoot(name string) (bool, error) {
+	stat, err := os.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) || err == nil && !stat.IsDir() {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat external %s: %w", name, err)
+	}
+	_, err = os.Stat(filepath.Join(name, ".svn", "wc.db"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat external wc.db %s: %w", name, err)
+	}
+	return true, nil
 }
 
 func (client *Client) catBase(ctx context.Context, name string, destination io.Writer, options CatOptions) error {
