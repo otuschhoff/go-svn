@@ -270,6 +270,9 @@ func (db *Database) recordMergeCopy(ctx context.Context, destination, local stri
 		return sqlTargetError("release merge copy savepoint for", local, err)
 	}
 	released = true
+	if _, ok := properties[props.Executable]; ok && source.Kind == svn.NodeFile {
+		return db.syncFileFlags(ctx, local)
+	}
 	return nil
 }
 
