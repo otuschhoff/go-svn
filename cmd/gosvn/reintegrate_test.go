@@ -48,7 +48,7 @@ func TestReintegrateUnmergedRevision(t *testing.T) {
 		t.Errorf("code=%d stdout=%q stderr=%q, want %q", code, stdout.String(), stderr.String(), want)
 	}
 	// Without the option svn does not reintegrate here: no change of trunk was merged to the branch.
-	if got := runCLI(t, "merge", "--dry-run", u+"/branch", "wc/trunk"); got != "--- Merging r3 through r6 into 'wc/trunk':\nU    wc/trunk/b\n" {
+	if got := filepath.ToSlash(runCLI(t, "merge", "--dry-run", u+"/branch", "wc/trunk")); got != "--- Merging r3 through r6 into 'wc/trunk':\nU    wc/trunk/b\n" {
 		t.Errorf("automatic merge: %q", got)
 	}
 }
