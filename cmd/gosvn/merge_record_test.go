@@ -44,7 +44,7 @@ func TestMergeConflictsAndRecording(t *testing.T) {
 	runCLI(t, "up", "wc")
 	check := func(want string, args ...string) {
 		t.Helper()
-		if got := runCLI(t, args...); got != want {
+		if got := filepath.ToSlash(runCLI(t, args...)); got != want {
 			t.Errorf("%q: got\n%swant\n%s", args, got, want)
 		}
 	}
