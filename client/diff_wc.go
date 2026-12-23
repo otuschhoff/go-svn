@@ -29,6 +29,7 @@ type wcDiff struct {
 	deleted   map[string]bool
 	additions []string
 	local     bool
+	copied    bool // the target itself is a copy
 }
 
 func workingDiff(ctx context.Context, repo, work *resolvedTarget, display string, reverse, local bool, out io.Writer, o DiffOptions, summary func(DiffSummary) error) error {
@@ -40,7 +41,7 @@ func workingDiff(ctx context.Context, repo, work *resolvedTarget, display string
 	if id != info.RepositoryUUID || !svnpath.URIIsAncestor(info.RepositoryRoot, repo.url) {
 		return svn.ErrRAIllegalURL
 	}
-	w := &wcDiff{db: work.workingCopy, pending: make(map[string]*wc.Status), children: make(map[string][]string), deleted: make(map[string]bool), local: local}
+	w := &wcDiff{db: work.workingCopy, pending: make(map[string]*wc.Status), children: make(map[string][]string), deleted: make(map[string]bool), local: local, copied: info.Copied}
 	o.workingCopy = true
 	o.tempDir = filepath.Join(w.db.RootPath(), ".svn", "tmp")
 	e := &diffEditor{wc: w, reverse: reverse, directory: info.Kind == svn.NodeDir, display: filepath.Clean(strings.TrimSuffix(display, "@")), r1: repo.revision, r2: svn.InvalidRevnum, options: o, text: !o.PropertiesOnly || summary != nil, summary: summary, out: diffWriter{ctx, out}, files: make(map[*os.File]bool)}
@@ -157,7 +158,21 @@ func (w *wcDiff) base(ctx context.Context, name string, dst io.Writer) (svn.Prop
 	if !status.Copied && (status.NodeStatus == wc.StatusReplaced || !w.local) {
 		read = w.db.BaseInfo
 	}
-	info, err := read(ctx, status.Path)
+	return w.readBase(ctx, status.Path, read, dst)
+}
+
+// reported reads the node that the server's delta is based on: BASE, even if a
+// copy replaces it, or the copy source if the target itself is a copy.
+func (w *wcDiff) reported(ctx context.Context, name string, dst io.Writer) (svn.Props, error) {
+	status := w.pending[name]
+	if status == nil || w.local || w.copied {
+		return w.base(ctx, name, dst)
+	}
+	return w.readBase(ctx, status.Path, w.db.BaseInfo, dst)
+}
+
+func (w *wcDiff) readBase(ctx context.Context, local string, read func(context.Context, string) (*wc.Info, error), dst io.Writer) (svn.Props, error) {
+	info, err := read(ctx, local)
 	if err != nil {
 		return nil, err
 	}

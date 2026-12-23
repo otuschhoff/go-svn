@@ -402,7 +402,7 @@ func (d *diffDir) baseProps(ctx context.Context) (svn.Props, error) {
 		if d.added {
 			return nil, nil
 		}
-		return d.e.wc.base(ctx, d.name, nil)
+		return d.e.wc.reported(ctx, d.name, nil)
 	}
 	if d.copyFrom == nil && (d.added || len(d.changes) == 0) {
 		return nil, nil
@@ -418,7 +418,7 @@ func (f *diffFile) load(ctx context.Context, w io.Writer) error {
 	}
 	if f.e.wc != nil {
 		var err error
-		f.props, err = f.e.wc.base(ctx, f.name, w)
+		f.props, err = f.e.wc.reported(ctx, f.name, w)
 		return err
 	}
 	name, r := f.basePath()
