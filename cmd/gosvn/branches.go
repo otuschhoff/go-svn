@@ -150,6 +150,12 @@ func (cmd *command) printMergeSummary(ctx context.Context, source, target string
 func (cmd *command) printSummary(s client.MergeSummary, local bool) {
 	fmt.Fprint(cmd.stdout, "    youngest common ancestor\n    |         last full merge\n    |         |        tip of branch\n    |         |        |         repository path\n\n")
 	left := []string{fmt.Sprintf("  %-8d", s.Ancestor), "  |", "     --| |--", "... /", "    \\", "     --| |--", "", ""}
+	switch s.AncestorPath {
+	case s.SourcePath:
+		left[2], left[3], left[4] = "-------| |--", "   \\", "    \\"
+	case s.TargetPath:
+		left[3], left[4], left[5] = "    /", "   /", "-------| |--"
+	}
 	center := []string{"", "", "---------", "", "", "---------", "", ""}
 	if s.Base > s.Ancestor {
 		if s.Reintegrate {

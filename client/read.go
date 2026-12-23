@@ -966,6 +966,9 @@ func (client *Client) PropGet(ctx context.Context, targetValue, name string, opt
 
 // ResolveRevision resolves a repository revision without tracing node history.
 func (client *Client) ResolveRevision(ctx context.Context, value string, rev svn.Revision) (svn.Revnum, error) {
+	if rev.Kind == svn.RevisionNumber {
+		return rev.Number, nil // the target need not exist at HEAD
+	}
 	target, err := client.resolveTarget(ctx, value, InfoOptions{})
 	if err != nil {
 		return svn.InvalidRevnum, err
@@ -1163,7 +1166,7 @@ func (c *mergeinfoCoverage) walk(ctx context.Context, source *resolvedTarget, st
 	if err != nil {
 		return err
 	}
-	return source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: source.revision, End: start, DiscoverChangedPaths: c.recursive}, func(entry *svn.LogEntry) error {
+	return source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: source.revision, End: start, DiscoverChangedPaths: true}, func(entry *svn.LogEntry) error {
 		merged, eligible := c.entry(entry)
 		visit(entry.Revision, merged, eligible)
 		return nil
@@ -1180,24 +1183,44 @@ func (c *mergeinfoCoverage) entry(entry *svn.LogEntry) (bool, bool) {
 		return false, false
 	}
 	sourcePath := "/" + strings.Trim(c.history[0].Path, "/")
-	if !c.recursive || len(entry.ChangedPaths) == 0 {
-		return c.path(sourcePath, ".", entry.Revision)
+	merged, eligible := c.path(sourcePath, ".", entry.Revision)
+	if len(entry.ChangedPaths) == 0 {
+		return merged, eligible
 	}
-	anyMerged, anyEligible := false, false
+	return merged || c.recursive && c.recorded(sourcePath, entry.Revision), c.anyEligible(sourcePath, entry)
+}
+
+// anyEligible reports whether a changed path of the source is eligible.
+func (c *mergeinfoCoverage) anyEligible(sourcePath string, entry *svn.LogEntry) bool {
 	for _, change := range entry.ChangedPaths {
 		rel, ok := svnpath.FspathSkipAncestor(sourcePath, change.Path)
 		// mergeinfo.c:1360: a source cannot merge its own creation or deletion.
 		if !ok || rel == "" && change.Action != svn.LogModified {
 			continue
 		}
-		merged, eligible := c.path(sourcePath, path.Clean(rel), entry.Revision)
-		anyMerged = anyMerged || merged
-		anyEligible = anyEligible || eligible
+		name := "."
+		if c.recursive {
+			name = path.Clean(rel)
+		}
+		if _, eligible := c.path(sourcePath, name, entry.Revision); eligible {
+			return true
+		}
 	}
-	return anyMerged, anyEligible
+	return false
 }
 
-// path reports the same for one path of the source, using the nearest mergeinfo.
+// recorded reports whether the mergeinfo of any subtree contains a revision,
+// even if the revision does not change that subtree.
+func (c *mergeinfoCoverage) recorded(sourcePath string, revision svn.Revnum) bool {
+	for name, info := range c.catalog {
+		if slices.ContainsFunc(info[path.Join(sourcePath, name)], func(r mergeinfo.Range) bool { return rangeContains(r, revision) }) {
+			return true
+		}
+	}
+	return false
+}
+
+// path reports whether a revision is merged and eligible for one path of the source, using the nearest mergeinfo.
 func (c *mergeinfoCoverage) path(sourcePath, name string, revision svn.Revnum) (bool, bool) {
 	parent := name
 	for parent != "." {

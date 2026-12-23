@@ -18,7 +18,7 @@ import (
 
 // MergeSummary describes the revisions that an automatic merge would use.
 type MergeSummary struct {
-	SourcePath, TargetPath                         string
+	SourcePath, TargetPath, AncestorPath           string
 	SourceRevision, TargetRevision, Ancestor, Base svn.Revnum
 	Reintegrate                                    bool
 }
@@ -79,6 +79,11 @@ func (client *Client) findAutomaticMerge(ctx context.Context, source, target str
 		return s, svn.ErrClientUnrelatedResources
 	}
 	s.sourceURL, s.targetURL = a.url, b.url
+	for name, ranges := range sourceHistory {
+		if rangesCover(ranges, s.Ancestor, true) {
+			s.AncestorPath = strings.TrimPrefix(name, "/")
+		}
+	}
 	s.SourcePath, _ = svnpath.URISkipAncestor(a.repositoryRoot, a.url)
 	s.TargetPath, _ = svnpath.URISkipAncestor(b.repositoryRoot, b.url)
 	s.SourceRevision, s.TargetRevision = a.revision, b.revision
