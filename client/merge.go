@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -128,11 +129,29 @@ func checkReintegrateTarget(ctx context.Context, db *wc.Database, target string,
 		return svn.NewError(svn.ErrClientNotReadyToMerge, "Cannot merge into a working copy that has local modifications")
 	case options.RecordOnly || options.Force || options.IgnoreAncestry || options.Depth > svn.DepthUnknown && options.Depth != svn.DepthInfinity:
 		return svn.ErrIncorrectParams
-	case plan.targetGap:
-		return svn.NewError(svn.ErrClientNotReadyToMerge, fmt.Sprintf("Reintegrate can only be used if revisions %d through %d were previously merged from %s to the reintegrate source, but this is not the case:\n  %s\n    Missing ranges: /%s:%d\n", plan.Ancestor+1, max(plan.TargetRevision, plan.SourceRevision), plan.targetURL, path.Join(plan.SourcePath, plan.missingPath), path.Join(plan.TargetPath, plan.missingPath), plan.missing))
+	case len(plan.missing) > 0:
+		return plan.notReady()
 	default:
 		return nil
 	}
+}
+
+// notReady reports the target revisions that were not merged to the source.
+func (plan *automaticMerge) notReady() error {
+	var missing strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(plan.missing)) {
+		var ranges mergeinfo.Rangelist
+		for _, rev := range slices.Backward(plan.missing[name]) {
+			if last := len(ranges) - 1; last >= 0 && ranges[last].End == rev-1 {
+				ranges[last].End = rev
+			} else {
+				ranges = append(ranges, mergeinfo.Range{Start: rev - 1, End: rev, Inheritable: true})
+			}
+		}
+		info := mergeinfo.String(mergeinfo.Mergeinfo{"/" + path.Join(plan.TargetPath, name): ranges})
+		fmt.Fprintf(&missing, "  %s\n    Missing ranges: %s\n", path.Join(plan.SourcePath, name), info)
+	}
+	return svn.NewError(svn.ErrClientNotReadyToMerge, fmt.Sprintf("Reintegrate can only be used if revisions %d through %d were previously merged from %s to the reintegrate source, but this is not the case:\n%s", plan.Ancestor+1, max(plan.TargetRevision, plan.SourceRevision), plan.targetURL, missing.String()))
 }
 
 // MergeTwoSources applies the differences between left and right to targetPath.

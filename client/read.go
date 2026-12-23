@@ -1137,7 +1137,8 @@ func catalogRevisions(ctx context.Context, source *resolvedTarget, catalog merge
 	}
 	coverage := &mergeinfoCoverage{catalog: catalog, sourceIsRoot: sourcePath == "", recursive: recursive}
 	result := make([]svn.Revnum, 0)
-	err := coverage.walk(ctx, source, start, func(revision svn.Revnum, merged, eligible bool) {
+	err := coverage.walk(ctx, source, start, func(entry *svn.LogEntry, merged, eligible bool) {
+		revision := entry.Revision
 		selected := showMerged && merged || !showMerged && eligible
 		if selected && revision <= end {
 			result = append(result, revision)
@@ -1161,7 +1162,7 @@ type mergeinfoCoverage struct {
 }
 
 // walk visits the revisions of the source from its own down to start.
-func (c *mergeinfoCoverage) walk(ctx context.Context, source *resolvedTarget, start svn.Revnum, visit func(revision svn.Revnum, merged, eligible bool)) error {
+func (c *mergeinfoCoverage) walk(ctx context.Context, source *resolvedTarget, start svn.Revnum, visit func(entry *svn.LogEntry, merged, eligible bool)) error {
 	err := source.session.GetLocationSegments(ctx, source.path, source.revision, source.revision, start, func(s ra.LocationSegment) error {
 		c.history = append(c.history, s)
 		return nil
@@ -1171,7 +1172,7 @@ func (c *mergeinfoCoverage) walk(ctx context.Context, source *resolvedTarget, st
 	}
 	return source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: source.revision, End: start, DiscoverChangedPaths: true}, func(entry *svn.LogEntry) error {
 		merged, eligible := c.entry(entry)
-		visit(entry.Revision, merged, eligible)
+		visit(entry, merged, eligible)
 		return nil
 	})
 }
