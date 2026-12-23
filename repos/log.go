@@ -107,15 +107,10 @@ func (walk *logWalk) logAscending(ctx context.Context, low, high svn.Revnum) err
 	if limit > 0 {
 		pending = make([]result, 0, limit)
 	}
-	next, full := 0, false
+	next := 0 // the oldest entry of a full ring
 	err := walk.logHistory(ctx, walk.options.Paths, low, high, 0, false, func(rev svn.Revnum, paths []string) error {
-		if limit > 0 {
-			if len(pending) < limit {
-				pending = append(pending, result{rev, paths})
-			} else {
-				pending[next] = result{rev, paths}
-				full = true
-			}
+		if limit > 0 && len(pending) == limit {
+			pending[next] = result{rev, paths}
 			next = (next + 1) % limit
 			return nil
 		}
@@ -125,23 +120,12 @@ func (walk *logWalk) logAscending(ctx context.Context, low, high svn.Revnum) err
 	if err != nil {
 		return err
 	}
-	if !full {
-		for i := len(pending) - 1; i >= 0; i-- {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := walk.sendLog(ctx, pending[i].rev, pending[i].paths, false, false); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for step := range limit {
+	for step := range pending {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		idx := (next - 1 - step + limit) % limit
-		if err := walk.sendLog(ctx, pending[idx].rev, pending[idx].paths, false, false); err != nil {
+		item := pending[(next-1-step+len(pending))%len(pending)]
+		if err := walk.sendLog(ctx, item.rev, item.paths, false, false); err != nil {
 			return err
 		}
 	}
@@ -270,47 +254,36 @@ func interestingMerge(rev svn.Revnum, changes map[string]fs.PathChange, natural 
 	if len(changes) == 0 {
 		return false
 	}
-	// Pre-filter natural-history segments covering rev once so the common
-	// single-segment case checks each changed path in O(1) without scanning all segments.
-	var first string
-	var active []string
-	found := false
-	for _, seg := range natural {
-		if seg.RangeStart > rev || rev > seg.RangeEnd {
-			continue
-		}
-		if !found {
-			first = seg.Path
-			found = true
-			continue
-		}
-		if active == nil {
-			active = []string{first, seg.Path}
-		} else {
-			active = append(active, seg.Path)
-		}
-	}
+	first, others, found := coveringPaths(rev, natural)
 	if !found {
 		return true
 	}
-	if active == nil {
-		for name := range changes {
-			if !svnpath.FspathIsAncestor(first, name) {
-				return true
-			}
-		}
-		return false
-	}
-outer:
 	for name := range changes {
-		for _, base := range active {
-			if svnpath.FspathIsAncestor(base, name) {
-				continue outer
-			}
+		if !svnpath.FspathIsAncestor(first, name) && !slices.ContainsFunc(others, func(base string) bool {
+			return svnpath.FspathIsAncestor(base, name)
+		}) {
+			return true
 		}
-		return true
 	}
 	return false
+}
+
+// coveringPaths returns the paths of the natural-history segments that cover rev. The first one
+// is separate, so that the common single-segment case needs no slice.
+func coveringPaths(rev svn.Revnum, natural []ra.LocationSegment) (string, []string, bool) {
+	var first string
+	var others []string
+	found := false
+	for _, seg := range natural {
+		switch {
+		case seg.RangeStart > rev || rev > seg.RangeEnd:
+		case !found:
+			first, found = seg.Path, true
+		default:
+			others = append(others, seg.Path)
+		}
+	}
+	return first, others, found
 }
 
 type logWalk struct {

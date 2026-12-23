@@ -20,6 +20,10 @@ func TestLogLimitHistory(t *testing.T) {
 		{6, 0, 1, false, []svn.Revnum{4}},
 		{6, 3, 0, false, []svn.Revnum{4, 3}},
 		{0, 6, 1, false, []svn.Revnum{2}},
+		{0, 6, 2, false, []svn.Revnum{2, 3}},
+		{0, 6, 3, false, []svn.Revnum{2, 3, 4}},
+		{0, 6, 9, false, []svn.Revnum{2, 3, 4}},
+		{0, 6, 0, false, []svn.Revnum{2, 3, 4}},
 		{6, 0, 0, true, []svn.Revnum{4}},
 	} {
 		var got []svn.Revnum
