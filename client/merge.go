@@ -108,7 +108,7 @@ func (client *Client) reintegrateMerge(ctx context.Context, target, right string
 }
 
 func checkReintegrateTarget(ctx context.Context, db *wc.Database, target string, plan automaticMerge, options MergeOptions) error {
-	if err := requireSingleRevision(ctx, db, target, svn.DepthInfinity); err != nil {
+	if err := requireSingleRevision(ctx, db, target); err != nil {
 		return err
 	}
 	var switched, modified bool
@@ -171,7 +171,7 @@ func (client *Client) MergeTwoSources(ctx context.Context, left, right DiffTarge
 	}
 	defer func() { _ = database.Close() }()
 	if !options.AllowMixedRevisions {
-		if err := requireSingleRevision(ctx, database, targetPath, options.Depth); err != nil {
+		if err := requireSingleRevision(ctx, database, targetPath); err != nil {
 			return err
 		}
 	}
@@ -259,6 +259,10 @@ func (m *mergeDriver) checkMergeAncestry(ctx context.Context, a, b *resolvedTarg
 	single := common.IsValid() && (common == a.revision || common == b.revision)
 	if common.IsValid() && !single {
 		m.cousin = &automaticMerge{MergeSummary: MergeSummary{Ancestor: common}, sourceHistory: source, targetHistory: target}
+		if rel, ok := svnpath.URISkipAncestor(a.repositoryRoot, a.url); ok {
+			m.cousin.removedPath = "/" + rel
+			m.cousin.removed = mergeinfo.IntersectRangelists(target["/"+rel], mergeinfo.Rangelist{{Start: common, End: a.revision, Inheritable: true}}, false)
+		}
 	}
 	return single, nil
 }
@@ -277,6 +281,9 @@ func (client *Client) mergeSource(ctx context.Context, source, target string) (s
 // Merge applies changes of source to targetPath: the given ranges, or all that are missing.
 func (client *Client) Merge(ctx context.Context, source, targetPath string, options MergeOptions) error {
 	options.Notify = client.combineNotify(options.Notify)
+	if len(options.Ranges) == 0 && options.IgnoreAncestry {
+		return svn.NewError(svn.ErrIncorrectParams, "Cannot merge automatically while ignoring mergeinfo")
+	}
 	source, err := client.mergeSource(ctx, source, targetPath)
 	if err != nil {
 		return err
@@ -294,7 +301,7 @@ func (client *Client) mergeRanges(ctx context.Context, source, targetPath string
 	}
 	defer func() { _ = database.Close() }()
 	if !options.AllowMixedRevisions {
-		if err := requireSingleRevision(ctx, database, targetPath, options.Depth); err != nil {
+		if err := requireSingleRevision(ctx, database, targetPath); err != nil {
 			return err
 		}
 	}
@@ -434,9 +441,9 @@ func commonRevision(a, b mergeinfo.Mergeinfo) svn.Revnum {
 	return common
 }
 
-func requireSingleRevision(ctx context.Context, database *wc.Database, targetPath string, depth svn.Depth) error {
+func requireSingleRevision(ctx context.Context, database *wc.Database, targetPath string) error {
 	revision := svn.InvalidRevnum
-	return database.Status(ctx, targetPath, wc.StatusOptions{Depth: depth, Verbose: true}, func(status *wc.Status) error {
+	return database.Status(ctx, targetPath, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *wc.Status) error {
 		if status.FileExternal || status.NodeStatus == wc.StatusExternal || status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusIgnored || status.NodeStatus == wc.StatusAdded || status.Copied || !status.Revision.IsValid() {
 			return nil
 		}
@@ -465,7 +472,7 @@ func (m *mergeDriver) filterIncoming(ctx context.Context, info *wc.Info, before,
 	if err != nil {
 		return false, err
 	}
-	filtered := mergeinfo.Remove(implicit, incoming, false)
+	filtered := mergeinfo.Remove(implicit, incoming, true)
 	if len(filtered) > 0 {
 		after[props.Mergeinfo] = []byte(mergeinfo.String(filtered))
 		return true, nil
@@ -641,11 +648,13 @@ func validMergeNodePath(name string) bool {
 }
 
 func (m *mergeDriver) notifyShadowed(name string, before, after diffNode) {
-	if !m.shadowed(name) {
+	if m.options.RecordOnly || !m.shadowed(name) {
 		return
 	}
 	state := byte('U')
 	switch {
+	case before.kind == svn.NodeNone && after.kind == svn.NodeDir:
+		return // reported by closeShadowed, after its children
 	case before.kind == svn.NodeNone:
 		state = 'A'
 	case after.kind == svn.NodeNone:
@@ -654,6 +663,17 @@ func (m *mergeDriver) notifyShadowed(name string, before, after diffNode) {
 		return
 	}
 	m.notify(notify.Notify{Path: mergeLocalPath(m.root, name), Action: notify.ActionUpdateShadowed, ContentState: state})
+}
+
+// closeShadowed reports a directory added below a skipped one. It returns false for other directories.
+func (m *mergeDriver) closeShadowed(name string) bool {
+	if !m.shadowed(name) {
+		return false
+	}
+	if !m.options.RecordOnly {
+		m.notify(notify.Notify{Path: mergeLocalPath(m.root, name), Action: notify.ActionUpdateShadowed, ContentState: 'A'})
+	}
+	return true
 }
 
 // A shallow range covers the directory's own properties, not its children.
@@ -700,15 +720,13 @@ func (m *mergeDriver) markExcludedParentNonInheritable(ctx context.Context, name
 }
 
 func (m *mergeDriver) recordOnlyNode(ctx context.Context, name string, before, after diffNode) error {
-	if before.kind == svn.NodeNone || after.kind == svn.NodeNone {
-		return nil
-	}
-	old, was := before.properties[props.Mergeinfo]
-	next, now := after.properties[props.Mergeinfo]
-	if was == now && bytes.Equal(old, next) {
-		return nil
-	}
 	local := mergeLocalPath(m.root, name)
+	if missing, err := m.missingNode(ctx, name, local); err != nil || missing != "" {
+		return m.skipMissing(missing, err)
+	}
+	if before.kind == svn.NodeNone || after.kind == svn.NodeNone || sameMergeinfo(before, after) {
+		return nil
+	}
 	info, err := m.db.Info(ctx, local)
 	if errors.Is(err, svn.ErrWCPathNotFound) {
 		return nil
@@ -722,7 +740,7 @@ func (m *mergeDriver) recordOnlyNode(ctx context.Context, name string, before, a
 	if _, filterErr := m.filterIncoming(ctx, info, before.properties, after.properties); filterErr != nil {
 		return filterErr
 	}
-	if equalProps(before.properties, after.properties) {
+	if sameMergeinfo(before, after) {
 		return nil
 	}
 	state, err := m.applyMergedProperties(ctx, name, local, before.properties, after.properties)
@@ -732,6 +750,51 @@ func (m *mergeDriver) recordOnlyNode(ctx context.Context, name string, before, a
 	m.trackMergeinfo(name, before.properties, after.properties, state)
 	m.notify(notify.Notify{Action: notify.ActionUpdateUpdate, Path: local, PropertyState: state})
 	return nil
+}
+
+func sameMergeinfo(a, b diffNode) bool {
+	old, was := a.properties[props.Mergeinfo]
+	next, now := b.properties[props.Mergeinfo]
+	return was == now && bytes.Equal(old, next)
+}
+
+func (m *mergeDriver) skipMissing(name string, err error) error {
+	if err != nil {
+		return err
+	}
+	return m.skip(name, '!')
+}
+
+// missingNode returns the topmost path at or above name that is versioned but not on disk.
+func (m *mergeDriver) missingNode(ctx context.Context, name, local string) (string, error) {
+	missing, err := m.checkMergeParents(name, local)
+	if err != nil {
+		return "", err
+	}
+	if missing == "" {
+		if _, err = os.Lstat(local); !errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		missing = name
+	}
+	info, err := m.db.Info(ctx, mergeLocalPath(m.root, missing))
+	switch {
+	case errors.Is(err, svn.ErrWCPathNotFound):
+		parent, parentErr := m.db.Info(ctx, filepath.Dir(mergeLocalPath(m.root, missing)))
+		if parentErr != nil && !errors.Is(parentErr, svn.ErrWCPathNotFound) {
+			return "", parentErr
+		}
+		if parent != nil && parent.Depth == svn.DepthEmpty {
+			return missing, nil
+		}
+		return "", nil
+	case err != nil:
+		return "", err
+	case info.Schedule == wc.ScheduleDelete || info.Presence == wc.PresenceNotPresent:
+		return "", nil
+	default:
+		return missing, nil
+	}
 }
 
 func (m *mergeDriver) applyNode(ctx context.Context, name string, before, after diffNode, replaceDeleted, replacing bool) error {
@@ -818,10 +881,20 @@ func (m *mergeDriver) recordTreeConflict(ctx context.Context, name, local, reaso
 }
 
 func (m *mergeDriver) persistTreeConflict(ctx context.Context, name, local, reason, action string, before, after diffNode) error {
-	right := m.right.child(name, after.kind)
+	reason, err := m.movedReason(ctx, local, reason)
+	if err != nil {
+		return err
+	}
+	left, right := m.left.child(name, before.kind), m.right.child(name, after.kind)
+	// merge.c:record_tree_conflict names the range merged to this path, not that of the drive.
+	if m.single && m.paths != nil {
+		if _, start, end := m.mergedRange(name, action != "deleted"); start.IsValid() {
+			left.Revision, right.Revision = start, end
+		}
+	}
 	// A blocked delete hides the following add of a replacement.
 	if action == "deleted" {
-		incoming, err := m.base.CheckPath(ctx, right.Path, right.Revision)
+		incoming, err := m.base.CheckPath(ctx, right.Path, m.right.Revision)
 		if err != nil {
 			return err
 		}
@@ -829,7 +902,29 @@ func (m *mergeDriver) persistTreeConflict(ctx context.Context, name, local, reas
 			action, right.Kind = "replaced", incoming
 		}
 	}
-	return m.db.RecordMergeTreeConflict(ctx, local, reason, action, m.left.child(name, before.kind), right)
+	return m.db.RecordMergeTreeConflict(ctx, local, reason, action, left, right)
+}
+
+// movedReason tells moves from plain local deletions and additions.
+func (m *mergeDriver) movedReason(ctx context.Context, local, reason string) (string, error) {
+	if reason != "deleted" && reason != "added" {
+		return reason, nil
+	}
+	for ; ; local = filepath.Dir(local) {
+		info, err := m.db.InfoIncludingConflicts(ctx, local)
+		switch {
+		case errors.Is(err, svn.ErrWCPathNotFound):
+			return reason, nil
+		case err != nil:
+			return "", err
+		case reason == "deleted" && info.MovedTo != "":
+			return conflictLocalMovedAway, nil
+		case reason == "added" && info.MovedFrom != "":
+			return "moved-here", nil
+		case info.Schedule == wc.ScheduleNormal && !info.Copied || info.Path == m.db.RootPath():
+			return reason, nil
+		}
+	}
 }
 
 func (m *mergeDriver) mergeAddNode(ctx context.Context, name, local string, info *wc.Info, stat os.FileInfo, before, after diffNode, replacing bool) error {
@@ -970,7 +1065,7 @@ func (m *mergeDriver) recordAddedSubtreeHistory(ctx context.Context, name string
 	if m.cousin != nil {
 		historyStart = m.cousin.Ancestor
 	}
-	history, err := m.nameHistory(ctx, m.right.child(name, after.kind).Path, historyStart)
+	history, err := nameHistory(ctx, m.base, m.right.child(name, after.kind).Path, historyStart, m.end)
 	if err != nil {
 		return err
 	}
@@ -1038,9 +1133,6 @@ func (m *mergeDriver) handleMissingOrDeletedNode(ctx context.Context, name, loca
 	switch {
 	case info != nil && info.Schedule == wc.ScheduleDelete:
 		reason = "deleted"
-		if info.MovedTo != "" && info.OperationDepth > 1 && info.CopyFromPath != "" {
-			reason = "moved-away"
-		}
 	case stat != nil:
 		return m.skip(name, '~')
 	case name != ".":
@@ -1152,10 +1244,6 @@ func (m *mergeDriver) mergeUpdateNode(ctx context.Context, name, local string, i
 		return err
 	}
 	m.trackMergeinfo(name, before.properties, after.properties, event.PropertyState)
-	// One rollback drive reports a deletion, not intermediate pristine edits.
-	if p := m.paths[name]; p != nil && p.created > m.driveEnd && m.start > m.end && event.ContentState == 'U' && event.PropertyState == 0 && m.end >= p.created {
-		return nil
-	}
 	if event.ContentState != 0 || event.PropertyState != 0 {
 		m.notify(event)
 	}

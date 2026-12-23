@@ -108,9 +108,15 @@ func (e *diffEditor) report(ctx context.Context, a, b *resolvedTarget, exists bo
 	if err != nil {
 		return err
 	}
-	if err := report.SetPath(ctx, "", a.revision, svn.DepthInfinity, false, ""); err != nil {
-		_ = editcleanup.AbortReport(ctx, report)
-		return err
+	paths := []reportedPath{{"", a.revision}}
+	if e.merge != nil {
+		paths = e.merge.reportedPaths(a.revision, b.revision)
+	}
+	for _, p := range paths {
+		if err := report.SetPath(ctx, p.name, p.start, svn.DepthInfinity, false, ""); err != nil {
+			_ = editcleanup.AbortReport(ctx, report)
+			return err
+		}
 	}
 	if err := report.FinishReport(ctx); err != nil {
 		return err
@@ -145,6 +151,12 @@ func diffKinds(ctx context.Context, a, b *resolvedTarget, merging bool) (svn.Nod
 		return svn.NodeNone, svn.NodeNone, err
 	}
 	switch {
+	case merging && left == svn.NodeNone:
+		rel, _ := svnpath.URISkipAncestor(a.repositoryRoot, a.url)
+		err = svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("'/%s' path not found", rel))
+	case merging && right == svn.NodeNone:
+		rel, _ := svnpath.URISkipAncestor(b.repositoryRoot, b.url)
+		err = svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("Target path '/%s' does not exist", rel))
 	case merging && left != right:
 		err = svn.ErrClientUnrelatedResources
 	case !merging && a.url != b.url && a.revision == b.revision && (left == svn.NodeNone || right == svn.NodeNone):
@@ -272,8 +284,8 @@ func (e *diffEditor) CloseEdit(ctx context.Context) error {
 	return ctx.Err()
 }
 func (e *diffEditor) AbortEdit(context.Context) error { e.cleanup(); return nil }
-func (e *diffEditor) OpenRoot(context.Context, svn.Revnum) (delta.DirEditor, error) {
-	return &diffDir{diffItem: diffItem{e: e}}, nil
+func (e *diffEditor) OpenRoot(_ context.Context, base svn.Revnum) (delta.DirEditor, error) {
+	return &diffDir{diffItem: diffItem{e: e, base: base}}, nil
 }
 
 // libsvn_client/repos_diff.c:319,509,620,879-1063. A file open alone does
@@ -281,6 +293,7 @@ func (e *diffEditor) OpenRoot(context.Context, svn.Revnum) (delta.DirEditor, err
 type diffItem struct {
 	e        *diffEditor
 	name     string
+	base     svn.Revnum
 	added    bool
 	changes  svn.Props
 	copyFrom *delta.CopySource
@@ -295,14 +308,14 @@ type (
 	}
 )
 
-func (d *diffDir) OpenDirectory(ctx context.Context, name string, _ svn.Revnum) (delta.DirEditor, error) {
+func (d *diffDir) OpenDirectory(ctx context.Context, name string, base svn.Revnum) (delta.DirEditor, error) {
 	if d.e.merge != nil && d.e.directory {
 		dir := diffNode{kind: svn.NodeDir}
 		if err := d.e.merge.node(ctx, name, dir, dir); err != nil {
 			return nil, err
 		}
 	}
-	return &diffDir{diffItem{e: d.e, name: name}}, nil
+	return &diffDir{diffItem{e: d.e, name: name, base: base}}, nil
 }
 
 func (d *diffDir) AddDirectory(ctx context.Context, name string, c *delta.CopySource) (delta.DirEditor, error) {
@@ -315,8 +328,8 @@ func (d *diffDir) AddDirectory(ctx context.Context, name string, c *delta.CopySo
 	return &diffDir{diffItem{e: d.e, name: name, added: true, copyFrom: c}}, nil
 }
 
-func (d *diffDir) OpenFile(_ context.Context, name string, _ svn.Revnum) (delta.FileEditor, error) {
-	return &diffFile{diffItem: diffItem{e: d.e, name: name}}, nil
+func (d *diffDir) OpenFile(_ context.Context, name string, base svn.Revnum) (delta.FileEditor, error) {
+	return &diffFile{diffItem: diffItem{e: d.e, name: name, base: base}}, nil
 }
 
 func (d *diffDir) AddFile(_ context.Context, name string, c *delta.CopySource) (delta.FileEditor, error) {
@@ -347,6 +360,10 @@ func (n *diffItem) ChangeProp(_ context.Context, key string, v []byte) error {
 func (n *diffItem) basePath() (string, svn.Revnum) {
 	if n.copyFrom != nil {
 		return strings.TrimPrefix(n.copyFrom.Path, "/"), n.copyFrom.Rev
+	}
+	// The subtrees of a merge target can start at other revisions.
+	if n.e.merge != nil && n.base.IsValid() {
+		return path.Join(n.e.anchor, n.name), n.base
 	}
 	return path.Join(n.e.anchor, n.name), n.e.r1
 }
@@ -381,12 +398,15 @@ func (n *diffItem) finish(ctx context.Context, kind svn.NodeKind, p svn.Props, o
 }
 
 func (d *diffDir) Close(ctx context.Context) error {
+	if d.e.merge != nil {
+		d.e.merge.flushDeletes(cmp.Or(d.name, "."))
+	}
 	if d.e.wc != nil {
 		if err := d.e.localChildren(ctx, d.name); err != nil {
 			return err
 		}
 	}
-	if d.name == "" && d.e.target != "" {
+	if d.name == "" && d.e.target != "" || d.added && d.e.merge != nil && d.e.merge.closeShadowed(d.name) {
 		return nil
 	}
 	p, err := d.baseProps(ctx)

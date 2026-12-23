@@ -67,6 +67,9 @@ set of remaining CLI edge cases:
 
 - **`diff`:** A small subset of complex local kind-change copy/replacement + property/ancestry flag combinations can differ from `svn 1.15.0` header formatting (note that on a file replaced by a copied directory, `gosvn` succeeds where Apache `svn 1.15.0` errors with `E145001`).
 - **`merge`:** When a subtree already has a revision that the merge root lacks, `svn 1.15.0` can apply that revision to the subtree again and report a conflict; `gosvn` skips it.
+- **`merge --depth`:** `svn 1.15.0` can record a shallow merge as complete although it left out deeper changes, so that later merges skip them; `gosvn` records non-inheritable mergeinfo on the immediate directory. Directories added by a shallow merge are plain additions, not copies, because a copy would commit children that the working copy does not have.
+- **`merge` output:** The summary counts a tree conflict that `--accept` could not resolve as remaining (`svn`: already resolved). A dry run over several ranges takes the earlier ranges into account. An automatic merge accepts an explicit `--depth=infinity`, which is the default.
+- **`merge` of properties:** A merged `svn:executable` change sets the executable bit at once, also without a text change.
 - **`mergeinfo`:** Mergeinfo on subtrees of a renamed target can differ by one revision in rare multi-rename histories.
 - **Interactive conflict resolution:** `gosvn resolve` supports line-oriented
   interactive menus (`p`, `df`, `e`, `m`, `r`, `mc`, `tc`, `mf`, `tf`, `base`,

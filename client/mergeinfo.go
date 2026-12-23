@@ -34,6 +34,8 @@ type automaticMerge struct {
 	sourceHistory, targetHistory mergeinfo.Mergeinfo
 	sourceURL, targetURL         string
 	targetBase                   svn.Revnum
+	removedPath                  string // left source of two URLs, and its ranges since the common ancestor
+	removed                      mergeinfo.Rangelist
 	localAdd                     bool
 	missing                      map[string][]svn.Revnum // target revisions that the source lacks, by subtree, youngest first
 }
