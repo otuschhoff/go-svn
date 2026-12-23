@@ -67,93 +67,122 @@ func noEOL(s string) string { return strings.TrimRight(s, "\r\n") }
 
 var patchHeader = regexp.MustCompile(`^(@@|##) -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? (@@|##)`)
 
-func readPatchHunk(lines []string, m []string, o PatchOptions) (patchHunk, int) {
-	var h patchHunk
+// hunkRanges parses start and length of both sides from a hunk header.
+func hunkRanges(m []string) ([4]int, bool) {
 	nums := [4]int{0, 1, 0, 1}
 	for i, s := range m[2:6] {
-		if s != "" {
-			n, err := strconv.ParseUint(s, 10, 31)
-			if err != nil {
-				return h, 0
-			}
-			nums[i] = int(n)
-		}
-	}
-	h.start, h.next = nums[0], nums[2]
-	var raw strings.Builder
-	var last byte
-	changed := false
-	i := 0
-	for ; i < len(lines); i++ {
-		line := lines[i]
-		if len(line) == 0 {
-			break
-		}
-		c := line[0]
-		body := line[1:]
-		if noEOL(line) == line {
-			body += "\n"
-		}
-		if c == '\\' && last != 0 {
-			if last != '+' && len(h.old) > 0 {
-				j := len(h.old) - 1
-				h.old[j] = noEOL(h.old[j])
-			}
-			if last != '-' && len(h.new) > 0 {
-				j := len(h.new) - 1
-				h.new[j] = noEOL(h.new[j])
-			}
-			raw.WriteString(line)
+		if s == "" {
 			continue
 		}
-		oldCount, newCount := len(h.old), len(h.new)
-		if o.ReverseDiff {
-			oldCount, newCount = newCount, oldCount
+		n, err := strconv.ParseUint(s, 10, 31)
+		if err != nil {
+			return nums, false
 		}
-		if c != ' ' && c != '-' && c != '+' {
-			if oldCount >= nums[1] || newCount >= nums[3] || (!o.IgnoreWhitespace && noEOL(line) != "") || strings.HasPrefix(line, "@@") || strings.HasPrefix(line, "##") {
-				break
-			}
-			c = ' '
-			body = line
-		}
-		if (oldCount >= nums[1] && strings.HasPrefix(line, "--")) || (newCount >= nums[3] && strings.HasPrefix(line, "++")) {
-			break
-		}
-		if o.ReverseDiff && c != ' ' {
-			if c == '-' {
-				c = '+'
-			} else {
-				c = '-'
-			}
-			line = string(c) + body
-		}
-		raw.WriteString(line)
-		last = c
-		if c == ' ' {
-			if changed {
-				h.trailing++
-			} else {
-				h.leading++
-			}
-		} else {
-			changed = true
-			h.trailing = 0
-		}
-		if c != '+' {
-			h.old = append(h.old, body)
-		}
-		if c != '-' {
-			h.new = append(h.new, body)
-		}
+		nums[i] = int(n)
 	}
+	return nums, true
+}
+
+// hunkReader collects the lines of one hunk.
+type hunkReader struct {
+	patchHunk
+	opts    PatchOptions
+	nums    [4]int
+	text    strings.Builder
+	last    byte
+	changed bool
+}
+
+func readPatchHunk(lines []string, m []string, o PatchOptions) (patchHunk, int) {
+	nums, ok := hunkRanges(m)
+	if !ok {
+		return patchHunk{}, 0
+	}
+	h := &hunkReader{opts: o, nums: nums}
+	i := 0
+	for i < len(lines) && h.add(lines[i]) {
+		i++
+	}
+	h.start, h.next = nums[0], nums[2]
 	if o.ReverseDiff {
 		h.start, h.next = h.next, h.start
 		nums[1], nums[3] = nums[3], nums[1]
 	}
 	h.penalty = max(nums[1]-len(h.old), len(h.old)-nums[1], nums[3]-len(h.new), len(h.new)-nums[3])
-	h.raw = raw.String()
-	return h, i
+	h.raw = h.text.String()
+	return h.patchHunk, i
+}
+
+// add returns false if the line is not part of the hunk.
+func (h *hunkReader) add(line string) bool {
+	if line == "" {
+		return false
+	}
+	if line[0] == '\\' && h.last != 0 {
+		h.trimNewline()
+		h.text.WriteString(line)
+		return true
+	}
+	op, body, ok := h.split(line)
+	if !ok {
+		return false
+	}
+	if h.opts.ReverseDiff && op != ' ' {
+		op = '+' + '-' - op
+		line = string(op) + body
+	}
+	h.text.WriteString(line)
+	h.last = op
+	switch {
+	case op != ' ':
+		h.changed = true
+		h.trailing = 0
+	case h.changed:
+		h.trailing++
+	default:
+		h.leading++
+	}
+	if op != '+' {
+		h.old = append(h.old, body)
+	}
+	if op != '-' {
+		h.new = append(h.new, body)
+	}
+	return true
+}
+
+// trimNewline handles "\ No newline at end of file" for the previous line.
+func (h *hunkReader) trimNewline() {
+	if j := len(h.old) - 1; h.last != '+' && j >= 0 {
+		h.old[j] = noEOL(h.old[j])
+	}
+	if j := len(h.new) - 1; h.last != '-' && j >= 0 {
+		h.new[j] = noEOL(h.new[j])
+	}
+}
+
+// split returns the operation and text of a line, or false after the hunk.
+func (h *hunkReader) split(line string) (byte, string, bool) {
+	oldCount, newCount := len(h.old), len(h.new)
+	if h.opts.ReverseDiff {
+		oldCount, newCount = newCount, oldCount
+	}
+	oldDone, newDone := oldCount >= h.nums[1], newCount >= h.nums[3]
+	op := line[0]
+	if op != ' ' && op != '-' && op != '+' {
+		if oldDone || newDone || (!h.opts.IgnoreWhitespace && noEOL(line) != "") || strings.HasPrefix(line, "@@") || strings.HasPrefix(line, "##") {
+			return 0, "", false
+		}
+		return ' ', line, true
+	}
+	if (oldDone && strings.HasPrefix(line, "--")) || (newDone && strings.HasPrefix(line, "++")) {
+		return 0, "", false
+	}
+	body := line[1:]
+	if noEOL(line) == line {
+		body += "\n"
+	}
+	return op, body, true
 }
 
 // parse_pretty_mergeinfo_line: the localized verb is not part of the
