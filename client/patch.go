@@ -712,6 +712,15 @@ func (r *patchRun) writeTargetReject(t *patchTarget) error {
 	if t.path == r.root {
 		file = filepath.Join(t.path, "dir_conflicts.svnpatch.rej")
 	}
+	// As in libsvn_client/patch.c, use the closest parent that is still on disk.
+	dir := filepath.Dir(file)
+	for dir != r.root {
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		dir = filepath.Dir(dir)
+	}
+	file = filepath.Join(dir, filepath.Base(file))
 	left, right := t.name, t.name
 	hunks := t.patch.hunks[""]
 	if t.patch.del || len(hunks) == 1 && hunks[0].next == 0 {

@@ -120,3 +120,39 @@ func TestPatchBinaryTwice(t *testing.T) {
 		t.Fatalf("states %q", states)
 	}
 }
+
+// Rejects for a file in a deleted directory go to the closest parent on disk.
+func TestPatchRejectMissingDirectory(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d := t.TempDir()
+	repo, err := repos.Create(ctx, filepath.Join(d, "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(nil)
+	root := filepath.Join(d, "wc")
+	if _, err = c.Checkout(ctx, repo.URL(), root, svn.InvalidRevnum, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	dir, patch := filepath.Join(root, "a", "b"), filepath.Join(d, "x.patch")
+	const diff = "--- a/b/f\n+++ a/b/f\n@@ -1 +1 @@\n-old\n+new\n"
+	if err = errors.Join(os.MkdirAll(dir, 0o700), os.WriteFile(filepath.Join(dir, "f"), []byte("text\n"), 0o600), os.WriteFile(patch, []byte(diff), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Add(ctx, filepath.Join(root, "a"), wc.AddOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Commit(ctx, root, wc.CommitOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Delete(ctx, dir, wc.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Patch(ctx, patch, root, client.PatchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if data, readErr := os.ReadFile(filepath.Join(root, "a", "f.svnpatch.rej")); readErr != nil || len(data) == 0 { //nolint:gosec // the test names the file
+		t.Fatalf("reject: %q, %v", data, readErr)
+	}
+}
