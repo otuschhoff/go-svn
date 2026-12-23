@@ -88,40 +88,12 @@ func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []
 			return nil, err
 		}
 	}
-	grouped := make(map[string]*muccNode, len(actions))
-	for _, action := range actions {
-		name, err := repositoryActionPath(root, action.Path)
-		if err != nil {
-			return nil, err
-		}
-		action.Path = name
-		if action.Kind == ActionCopy {
-			if action.Source == "" || !action.Revision.IsValid() {
-				return nil, svn.NewError(svn.ErrIncorrectParams, "copy requires source and revision")
-			}
-		}
-		if grouped[name] == nil {
-			grouped[name] = &muccNode{}
-		}
-		grouped[name].actions = append(grouped[name].actions, action)
+	grouped, err := groupMuccActions(root, actions)
+	if err != nil {
+		return nil, err
 	}
-	for name, node := range grouped {
-		if name == "" {
-			continue
-		}
-		node.kind, err = session.CheckPath(ctx, name, base)
-		if err != nil {
-			return nil, err
-		}
-		// A child of a copied directory may exist only in the editor's transaction.
-		if node.kind == svn.NodeNone && node.actions[0].Kind != ActionMkdir && !node.actions[0].RequireNew {
-			for _, action := range node.actions {
-				if (action.Kind == ActionSetProperty || action.Kind == ActionPut) && action.NodeKind != svn.NodeNone {
-					node.kind = action.NodeKind
-					break
-				}
-			}
-		}
+	if kindErr := findMuccKinds(ctx, session, base, grouped); kindErr != nil {
+		return nil, kindErr
 	}
 	var committed *ra.CommitInfo
 	editor, err := session.GetCommitEditor(ctx, options.RevisionProperties, options.LockTokens, options.KeepLocks, func(info *ra.CommitInfo) error {
@@ -135,20 +107,69 @@ func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []
 	if err != nil {
 		return nil, err
 	}
-	directory, err := editor.OpenRoot(ctx, base)
-	if err == nil {
-		if rootNode := grouped[""]; rootNode != nil {
-			for _, action := range rootNode.actions {
-				if action.Kind != ActionSetProperty {
-					err = svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("unsupported repository-root action %d", action.Kind))
-					break
-				}
-				if err = directory.ChangeProp(ctx, action.PropertyName, action.PropertyValue); err != nil {
-					break
-				}
-			}
-			delete(grouped, "")
+	if err := driveMucc(ctx, editor, base, grouped); err != nil {
+		return nil, err
+	}
+	if committed == nil {
+		return nil, errCommitMissingRevInfo
+	}
+	client.notifyMucc(actions, localPaths, committed.Revision)
+	return committed, nil
+}
+
+func groupMuccActions(root string, actions []Action) (map[string]*muccNode, error) {
+	grouped := make(map[string]*muccNode, len(actions))
+	for _, action := range actions {
+		name, err := repositoryActionPath(root, action.Path)
+		if err != nil {
+			return nil, err
 		}
+		action.Path = name
+		if action.Kind == ActionCopy && (action.Source == "" || !action.Revision.IsValid()) {
+			return nil, svn.NewError(svn.ErrIncorrectParams, "copy requires source and revision")
+		}
+		if grouped[name] == nil {
+			grouped[name] = &muccNode{}
+		}
+		grouped[name].actions = append(grouped[name].actions, action)
+	}
+	return grouped, nil
+}
+
+func findMuccKinds(ctx context.Context, session ra.Session, base svn.Revnum, grouped map[string]*muccNode) error {
+	for name, node := range grouped {
+		if name == "" {
+			continue
+		}
+		kind, err := session.CheckPath(ctx, name, base)
+		if err != nil {
+			return err
+		}
+		node.kind = kind
+		node.assumeKind()
+	}
+	return nil
+}
+
+// assumeKind takes the kind of a missing node from its actions. A child of a
+// copied directory may exist only in the editor's transaction.
+func (node *muccNode) assumeKind() {
+	if node.kind != svn.NodeNone || node.actions[0].Kind == ActionMkdir || node.actions[0].RequireNew {
+		return
+	}
+	for _, action := range node.actions {
+		if (action.Kind == ActionSetProperty || action.Kind == ActionPut) && action.NodeKind != svn.NodeNone {
+			node.kind = action.NodeKind
+			return
+		}
+	}
+}
+
+func driveMucc(ctx context.Context, editor delta.Editor, base svn.Revnum, grouped map[string]*muccNode) error {
+	directory, err := editor.OpenRoot(ctx, base)
+	if err == nil && grouped[""] != nil {
+		err = changeMuccRoot(ctx, directory, grouped[""].actions)
+		delete(grouped, "")
 	}
 	if err == nil {
 		err = delta.PathDriver(ctx, directory, sortedMuccPaths(grouped), base, func(ctx context.Context, parent delta.DirEditor, name string) (delta.DirEditor, error) {
@@ -158,53 +179,70 @@ func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []
 	if err == nil {
 		err = directory.Close(ctx)
 	}
-	if err == nil {
-		err = editor.CloseEdit(ctx)
-	} else {
-		_ = editor.AbortEdit(context.WithoutCancel(ctx))
-	}
 	if err != nil {
-		return nil, err
+		_ = editor.AbortEdit(context.WithoutCancel(ctx))
+		return err
 	}
-	if committed == nil {
-		return nil, errCommitMissingRevInfo
+	return editor.CloseEdit(ctx)
+}
+
+func changeMuccRoot(ctx context.Context, directory delta.DirEditor, actions []Action) error {
+	for _, action := range actions {
+		if action.Kind != ActionSetProperty {
+			return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("unsupported repository-root action %d", action.Kind))
+		}
+		if err := directory.ChangeProp(ctx, action.PropertyName, action.PropertyValue); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func (client *Client) notifyMucc(actions []Action, localPaths map[string]string, revision svn.Revnum) {
 	for i, action := range actions {
+		repeated := i > 0 && actions[i-1].Path == action.Path
 		if local, ok := localPaths[action.Path]; ok {
 			// A WC copy reports one source path even for delete/add replacements.
 			if action.Kind == ActionPut {
 				client.notify(notify.Notify{Action: notify.ActionCommitPostfixTxdelta, Path: local, Revision: svn.InvalidRevnum})
 			}
-			if i > 0 && actions[i-1].Path == action.Path {
-				continue
+			if !repeated {
+				replaced := i+1 < len(actions) && actions[i+1].Path == action.Path
+				client.notify(notify.Notify{Action: copiedNotifyAction(action, replaced), Path: local, Copied: true, Revision: revision})
 			}
-			kind := notify.ActionCommitCopied
-			if action.Kind == ActionDelete {
-				kind = notify.ActionCommitDeleted
-				if i+1 < len(actions) && actions[i+1].Path == action.Path {
-					kind = notify.ActionCommitReplaced
-				}
-			} else if action.Kind == ActionSetProperty || action.Kind == ActionPut && !action.RequireNew {
-				kind = notify.ActionCommitModified
-			}
-			client.notify(notify.Notify{Action: kind, Path: local, Copied: true, Revision: committed.Revision})
 			continue
 		}
 		// A copied node's inherited mergeinfo is part of the add.
-		if i > 0 && action.Kind == ActionSetProperty && action.PropertyName == props.Mergeinfo && actions[i-1].Kind == ActionCopy && actions[i-1].Path == action.Path {
+		if repeated && action.Kind == ActionSetProperty && action.PropertyName == props.Mergeinfo && actions[i-1].Kind == ActionCopy {
 			continue
 		}
-		notifyAction := notify.ActionCommitModified
-		switch action.Kind {
-		case ActionMkdir, ActionCopy:
-			notifyAction = notify.ActionCommitAdded
-		case ActionDelete:
-			notifyAction = notify.ActionCommitDeleted
-		}
-		client.notify(notify.Notify{Action: notifyAction, Path: action.Path, Kind: action.NodeKind, Revision: committed.Revision})
+		client.notify(notify.Notify{Action: muccNotifyAction(action.Kind), Path: action.Path, Kind: action.NodeKind, Revision: revision})
 	}
-	client.notify(notify.Notify{Action: notify.ActionCommitPostfixTxdelta, Revision: committed.Revision})
-	return committed, nil
+	client.notify(notify.Notify{Action: notify.ActionCommitPostfixTxdelta, Revision: revision})
+}
+
+func muccNotifyAction(kind ActionKind) notify.Action {
+	switch kind {
+	case ActionMkdir, ActionCopy:
+		return notify.ActionCommitAdded
+	case ActionDelete:
+		return notify.ActionCommitDeleted
+	case ActionPut, ActionSetProperty:
+	}
+	return notify.ActionCommitModified
+}
+
+func copiedNotifyAction(action Action, replaced bool) notify.Action {
+	switch {
+	case action.Kind == ActionDelete && replaced:
+		return notify.ActionCommitReplaced
+	case action.Kind == ActionDelete:
+		return notify.ActionCommitDeleted
+	case action.Kind == ActionSetProperty || action.Kind == ActionPut && !action.RequireNew:
+		return notify.ActionCommitModified
+	default:
+		return notify.ActionCommitCopied
+	}
 }
 
 func repositoryActionPath(root, value string) (string, error) {
@@ -217,7 +255,7 @@ func repositoryActionPath(root, value string) (string, error) {
 	}
 	parsed, err := url.Parse(value)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("parse action URL: %w", err)
 	}
 	repository, err := url.Parse(root)
 	if err != nil || parsed.Scheme != repository.Scheme || parsed.Host != repository.Host {
@@ -239,104 +277,113 @@ func sortedMuccPaths(nodes map[string]*muccNode) []string {
 	return paths
 }
 
+type muccNodeDriver struct {
+	parent    delta.DirEditor
+	name      string
+	base      svn.Revnum
+	kind      svn.NodeKind
+	directory delta.DirEditor
+	file      delta.FileEditor
+}
+
 func driveMuccNode(ctx context.Context, parent delta.DirEditor, name string, base svn.Revnum, node *muccNode) (delta.DirEditor, error) {
 	if node == nil {
 		return parent.OpenDirectory(ctx, name, base)
 	}
-	var directory delta.DirEditor
-	var file delta.FileEditor
+	driver := &muccNodeDriver{parent: parent, name: name, base: base, kind: node.kind}
 	for _, action := range node.actions {
-		switch action.Kind {
-		case ActionMkdir:
-			if directory != nil || file != nil {
-				return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("duplicate add for %s", name))
-			}
-			var err error
-			switch {
-			case node.kind == svn.NodeDir && action.AllowExisting:
-				directory, err = parent.OpenDirectory(ctx, name, base)
-			case node.kind != svn.NodeNone:
-				return nil, svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("File already exists: path '/%s'", name))
-			default:
-				directory, err = parent.AddDirectory(ctx, name, nil)
-			}
-			if err != nil {
-				return nil, err
-			}
-		case ActionPut:
-			if file == nil {
-				var err error
-				if action.RequireNew && node.kind != svn.NodeNone {
-					return nil, svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("%s already exists", name))
-				}
-				if node.kind == svn.NodeFile {
-					file, err = parent.OpenFile(ctx, name, base)
-				} else {
-					file, err = parent.AddFile(ctx, name, nil)
-				}
-				if err != nil {
-					return nil, err
-				}
-			}
-			if err := sendMuccActionContent(ctx, file, action); err != nil {
-				return nil, err
-			}
-		case ActionDelete:
-			if directory != nil || file != nil {
-				return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("delete must precede other actions for %s", name))
-			}
-			if err := parent.DeleteEntry(ctx, name, action.Revision); err != nil {
-				return nil, err
-			}
-			node.kind = svn.NodeNone
-		case ActionCopy:
-			source := &delta.CopySource{Path: action.Source, Rev: action.Revision}
-			if action.NodeKind == svn.NodeDir {
-				var err error
-				directory, err = parent.AddDirectory(ctx, name, source)
-				if err != nil {
-					return nil, err
-				}
-			} else {
-				var err error
-				file, err = parent.AddFile(ctx, name, source)
-				if err != nil {
-					return nil, err
-				}
-			}
-		case ActionSetProperty:
-			if directory == nil && file == nil {
-				var err error
-				switch node.kind {
-				case svn.NodeDir:
-					directory, err = parent.OpenDirectory(ctx, name, base)
-				case svn.NodeFile:
-					file, err = parent.OpenFile(ctx, name, base)
-				case svn.NodeNone, svn.NodeUnknown, svn.NodeSymlink:
-					return nil, svn.NewError(svn.ErrFSNotFound, name)
-				}
-				if err != nil {
-					return nil, err
-				}
-			}
-			if directory != nil {
-				if err := directory.ChangeProp(ctx, action.PropertyName, action.PropertyValue); err != nil {
-					return nil, err
-				}
-			} else if err := file.ChangeProp(ctx, action.PropertyName, action.PropertyValue); err != nil {
-				return nil, err
-			}
-		default:
-			return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("unknown repository action %d", action.Kind))
-		}
-	}
-	if file != nil {
-		if err := file.Close(ctx, nil); err != nil {
+		if err := driver.apply(ctx, action); err != nil {
 			return nil, err
 		}
-		return nil, nil
 	}
-	return directory, nil
+	if driver.file != nil {
+		return nil, driver.file.Close(ctx, nil)
+	}
+	return driver.directory, nil
+}
+
+func (d *muccNodeDriver) apply(ctx context.Context, action Action) error {
+	switch action.Kind {
+	case ActionMkdir:
+		return d.mkdir(ctx, action)
+	case ActionPut:
+		return d.put(ctx, action)
+	case ActionDelete:
+		if d.directory != nil || d.file != nil {
+			return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("delete must precede other actions for %s", d.name))
+		}
+		d.kind = svn.NodeNone
+		return d.parent.DeleteEntry(ctx, d.name, action.Revision)
+	case ActionCopy:
+		var err error
+		source := &delta.CopySource{Path: action.Source, Rev: action.Revision}
+		if action.NodeKind == svn.NodeDir {
+			d.directory, err = d.parent.AddDirectory(ctx, d.name, source)
+		} else {
+			d.file, err = d.parent.AddFile(ctx, d.name, source)
+		}
+		return err
+	case ActionSetProperty:
+		return d.setProperty(ctx, action)
+	default:
+		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("unknown repository action %d", action.Kind))
+	}
+}
+
+func (d *muccNodeDriver) mkdir(ctx context.Context, action Action) error {
+	if d.directory != nil || d.file != nil {
+		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("duplicate add for %s", d.name))
+	}
+	var err error
+	switch {
+	case d.kind == svn.NodeDir && action.AllowExisting:
+		d.directory, err = d.parent.OpenDirectory(ctx, d.name, d.base)
+	case d.kind != svn.NodeNone:
+		err = svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("File already exists: path '/%s'", d.name))
+	default:
+		d.directory, err = d.parent.AddDirectory(ctx, d.name, nil)
+	}
+	return err
+}
+
+func (d *muccNodeDriver) put(ctx context.Context, action Action) error {
+	if d.file != nil {
+		return sendMuccActionContent(ctx, d.file, action)
+	}
+	if action.RequireNew && d.kind != svn.NodeNone {
+		return svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("%s already exists", d.name))
+	}
+	var err error
+	if d.kind == svn.NodeFile {
+		d.file, err = d.parent.OpenFile(ctx, d.name, d.base)
+	} else {
+		d.file, err = d.parent.AddFile(ctx, d.name, nil)
+	}
+	if err != nil {
+		return err
+	}
+	return sendMuccActionContent(ctx, d.file, action)
+}
+
+func (d *muccNodeDriver) setProperty(ctx context.Context, action Action) error {
+	if d.directory == nil && d.file == nil {
+		var err error
+		switch d.kind {
+		case svn.NodeDir:
+			d.directory, err = d.parent.OpenDirectory(ctx, d.name, d.base)
+		case svn.NodeFile:
+			d.file, err = d.parent.OpenFile(ctx, d.name, d.base)
+		case svn.NodeNone, svn.NodeUnknown, svn.NodeSymlink:
+			err = svn.NewError(svn.ErrFSNotFound, d.name)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if d.directory != nil {
+		return d.directory.ChangeProp(ctx, action.PropertyName, action.PropertyValue)
+	}
+	return d.file.ChangeProp(ctx, action.PropertyName, action.PropertyValue)
 }
 
 func sendMuccActionContent(ctx context.Context, file delta.FileEditor, action Action) error {
@@ -508,9 +555,9 @@ func (client *Client) pinnedExternalActions(ctx context.Context, source, destina
 		if name != "." {
 			definingURL = joinRepositoryURL(definingURL, name)
 		}
-		pinned, err := client.pinDefinitions(ctx, value, target.repositoryRoot, definingURL)
-		if err != nil || pinned == nil {
-			return err
+		pinned, pinErr := client.pinDefinitions(ctx, value, target.repositoryRoot, definingURL)
+		if pinErr != nil || pinned == nil {
+			return pinErr
 		}
 		propertyPath := destination
 		if name != "." {
@@ -537,47 +584,49 @@ func (client *Client) pinDefinitions(ctx context.Context, value []byte, root, de
 		d := defs[0]
 		if d.PegRevision.Kind != svn.RevisionUnspecified && d.PegRevision.Kind != svn.RevisionHead {
 			if d.Legacy && d.OperativeRevision.Kind == svn.RevisionNumber {
-				fmt.Fprintf(&out, "%s -r%d %s\n", quoteExternalField(d.LocalPath), d.OperativeRevision.Number, quoteExternalField(d.URL))
-			} else {
-				out.WriteString(strings.TrimSpace(line) + "\n")
+				line = pinnedDefinition(d, d.OperativeRevision.Number)
 			}
+			out.WriteString(strings.TrimSpace(line) + "\n")
 			continue
 		}
-		var rev svn.Revnum
-		if root != "" {
-			u, err := resolveExportExternalURL(root, defining, d.URL)
-			if err != nil {
-				return nil, err
-			}
-			session, _, err := ra.Open(ctx, u, client.Callbacks)
-			if err != nil {
-				return nil, err
-			}
-			rev, err = session.LatestRevision(ctx)
-			_ = session.Close()
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			rev, err = checkedOutExternal(ctx, filepath.Join(defining, filepath.FromSlash(d.LocalPath)))
-			if err != nil {
-				return nil, err
-			}
+		rev, err := client.pinnedRevision(ctx, d, root, defining)
+		if err != nil {
+			return nil, err
 		}
 		changed = true
-		if d.Legacy {
-			fmt.Fprintf(&out, "%s -r%d %s\n", quoteExternalField(d.LocalPath), rev, quoteExternalField(d.URL))
-			continue
-		}
-		if d.OperativeRevision.Kind != svn.RevisionUnspecified && d.OperativeRevision.Kind != svn.RevisionHead {
-			fmt.Fprintf(&out, "-r%s ", d.OperativeRevision.String())
-		}
-		fmt.Fprintf(&out, "%s %s\n", quoteExternalField(fmt.Sprintf("%s@%d", d.URL, rev)), quoteExternalField(d.LocalPath))
+		out.WriteString(pinnedDefinition(d, rev))
 	}
 	if !changed {
 		return nil, nil
 	}
 	return []byte(out.String()), nil
+}
+
+func (client *Client) pinnedRevision(ctx context.Context, d wc.ExternalDefinition, root, defining string) (svn.Revnum, error) {
+	if root == "" {
+		return checkedOutExternal(ctx, filepath.Join(defining, filepath.FromSlash(d.LocalPath)))
+	}
+	u, err := resolveExportExternalURL(root, defining, d.URL)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	session, _, err := ra.Open(ctx, u, client.Callbacks)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	defer func() { _ = session.Close() }()
+	return session.LatestRevision(ctx)
+}
+
+func pinnedDefinition(d wc.ExternalDefinition, rev svn.Revnum) string {
+	if d.Legacy {
+		return fmt.Sprintf("%s -r%d %s\n", quoteExternalField(d.LocalPath), rev, quoteExternalField(d.URL))
+	}
+	operative := ""
+	if d.OperativeRevision.Kind != svn.RevisionUnspecified && d.OperativeRevision.Kind != svn.RevisionHead {
+		operative = fmt.Sprintf("-r%s ", d.OperativeRevision.String())
+	}
+	return fmt.Sprintf("%s%s %s\n", operative, quoteExternalField(fmt.Sprintf("%s@%d", d.URL, rev)), quoteExternalField(d.LocalPath))
 }
 
 func checkedOutExternal(ctx context.Context, p string) (svn.Revnum, error) {
@@ -622,7 +671,7 @@ func (client *Client) workingPins(ctx context.Context, src, dst string) ([]Actio
 	defer func() { _ = db.Close() }()
 	base, err := filepath.Abs(src)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("resolve copy source: %w", err)
 	}
 	var actions []Action
 	err = db.WalkInfo(ctx, src, svn.DepthInfinity, func(info *wc.Info) error {
@@ -630,13 +679,13 @@ func (client *Client) workingPins(ctx context.Context, src, dst string) ([]Actio
 		if info.Kind != svn.NodeDir || info.Schedule == wc.ScheduleDelete || len(value) == 0 {
 			return nil
 		}
-		pinned, err := client.pinDefinitions(ctx, value, "", info.Path)
-		if err != nil || pinned == nil {
-			return err
+		pinned, pinErr := client.pinDefinitions(ctx, value, "", info.Path)
+		if pinErr != nil || pinned == nil {
+			return pinErr
 		}
-		rel, err := filepath.Rel(base, info.Path)
-		if err != nil {
-			return err
+		rel, relErr := filepath.Rel(base, info.Path)
+		if relErr != nil {
+			return fmt.Errorf("pinned external path: %w", relErr)
 		}
 		actions = append(actions, Action{Kind: ActionSetProperty, Path: path.Join(dst, filepath.ToSlash(rel)), PropertyName: props.Externals, PropertyValue: pinned, NodeKind: svn.NodeDir})
 		return nil
