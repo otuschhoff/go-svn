@@ -38,44 +38,20 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 	if options.Strip < 0 {
 		return svn.NewError(svn.ErrIncorrectParams, "strip count must be positive")
 	}
-	patchFile, err := filepath.Abs(patchFile)
+	file, err := openPatch(patchFile)
 	if err != nil {
 		return err
 	}
-	patchHandle, err := os.Open(patchFile) //nolint:gosec // user-requested patch input path
-	if errors.Is(err, os.ErrNotExist) {
-		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' does not exist", patchFile))
-	}
+	defer file.Close()
+	root, err := patchRoot(wcPath)
 	if err != nil {
 		return err
 	}
-	defer patchHandle.Close()
-	file, err := patchHandle.Stat()
-	if err != nil {
-		return fmt.Errorf("stat patch %s: %w", patchFile, err)
-	}
-	if !file.Mode().IsRegular() {
-		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not a file", patchFile))
-	}
-	root, err := filepath.Abs(wcPath)
+	patches, err := parsePatchReader(file, options)
 	if err != nil {
 		return err
 	}
-	st, err := os.Lstat(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' does not exist", root))
-	}
-	if err != nil {
-		return err
-	}
-	if !st.IsDir() {
-		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not a directory", root))
-	}
-	patches, err := parsePatchReader(patchHandle, options)
-	if err != nil {
-		return err
-	}
-	_ = patchHandle.Close()
+	_ = file.Close()
 	db, err := wc.Open(ctx, root, wc.Options{Callbacks: client.Callbacks, Writable: !options.DryRun})
 	if err != nil {
 		return err
@@ -91,6 +67,48 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 		}
 	}
 	return nil
+}
+
+func openPatch(name string) (*os.File, error) {
+	name, err := filepath.Abs(name)
+	if err != nil {
+		return nil, fmt.Errorf("resolve patch file: %w", err)
+	}
+	f, err := os.Open(name) //nolint:gosec // user-requested patch input path
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' does not exist", name))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open patch: %w", err)
+	}
+	stat, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat patch %s: %w", name, err)
+	}
+	if !stat.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not a file", name))
+	}
+	return f, nil
+}
+
+func patchRoot(wcPath string) (string, error) {
+	root, err := filepath.Abs(wcPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve patch target: %w", err)
+	}
+	stat, err := lstatIfExists(root)
+	if err != nil {
+		return "", err
+	}
+	if stat == nil {
+		return "", svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' does not exist", root))
+	}
+	if !stat.IsDir() {
+		return "", svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not a directory", root))
+	}
+	return root, nil
 }
 
 func (r *patchRun) send(n notify.Notify) {
@@ -127,9 +145,9 @@ func (p filePatch) target() string {
 	return b
 }
 
-// Never traverse a symlink or enter WC administration data. The leaf may
-// itself be a versioned symlink; it is read with Readlink and replaced.
-func (r *patchRun) resolve(name string, strip int) (string, bool) {
+// relativeName strips leading components from a patch path and makes it
+// relative to the root. It returns false for a path that is not below the root.
+func (r *patchRun) relativeName(name string, strip int) (string, bool) {
 	name = filepath.Clean(filepath.FromSlash(name))
 	for range strip {
 		if name == "" {
@@ -147,28 +165,42 @@ func (r *patchRun) resolve(name string, strip int) (string, bool) {
 		}
 		name = rel
 	}
-	if !filepath.IsLocal(name) || strings.ContainsRune(name, 0) {
+	return name, filepath.IsLocal(name) && !strings.ContainsRune(name, 0)
+}
+
+// Never traverse a symlink or enter WC administration data. The leaf may
+// itself be a versioned symlink; it is read with Readlink and replaced.
+func (r *patchRun) resolve(name string, strip int) (string, bool) {
+	name, ok := r.relativeName(name, strip)
+	if !ok {
 		return name, false
 	}
 	path := r.root
 	for _, part := range strings.Split(name, string(filepath.Separator)) {
-		if strings.EqualFold(strings.TrimRight(part, " ."), ".svn") || strings.EqualFold(part, "_svn") {
+		if isAdminName(part) {
 			return name, false
 		}
 		if path != r.root {
-			st, err := os.Lstat(path)
-			if err == nil && st.IsDir() {
-				if _, e := os.Lstat(filepath.Join(path, ".svn")); !errors.Is(e, os.ErrNotExist) { //nolint:gosec // path is validated within working copy
-					return name, false
-				}
-			}
-			if err == nil && !st.IsDir() || err != nil && !errors.Is(err, os.ErrNotExist) {
+			st, err := lstatIfExists(path)
+			if err != nil || st != nil && !st.IsDir() {
 				return filepath.Join(r.root, name), false
+			}
+			if st != nil && nestedWorkingCopy(path) {
+				return name, false
 			}
 		}
 		path = filepath.Join(path, part)
 	}
 	return path, true
+}
+
+func isAdminName(name string) bool {
+	return strings.EqualFold(strings.TrimRight(name, " ."), ".svn") || strings.EqualFold(name, "_svn")
+}
+
+func nestedWorkingCopy(dir string) bool {
+	_, err := os.Lstat(filepath.Join(dir, ".svn"))
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 // If a versioned directory is obstructed by an internal symlink, allow
@@ -202,14 +234,34 @@ func (r *patchRun) obstructed(ctx context.Context, path string, p filePatch) err
 	return child.apply(ctx, p)
 }
 
+// patchTarget is one file or directory of a patch and its place in the
+// working copy.
+type patchTarget struct {
+	*patchRun
+	p               filePatch
+	hunks           []patchHunk // text hunks
+	name, path, dst string      // dst differs from path for a move or copy
+	info            *wc.Info
+	stat            os.FileInfo // nil if missing on disk
+	adding          bool        // the patch can create the file
+	link, gitLink   bool        // the working node or the patch is a symlink
+	mode            os.FileMode
+	working         svn.Props
+	keywords        props.KeywordValues
+	source, result  string
+	text, property  byte // notification states
+	events          []notify.Notify
+	reject          strings.Builder
+}
+
 func (r *patchRun) apply(ctx context.Context, p filePatch) error {
 	if len(p.hunks) == 0 && len(p.binary) == 0 && !p.add && !p.del && !p.move && !p.copy {
 		return nil
 	}
-	name := p.target()
-	path, ok := r.resolve(name, r.Strip)
+	t := &patchTarget{patchRun: r, p: p, hunks: p.hunks[""], name: p.target(), mode: 0o644, text: ' ', property: ' '}
+	path, ok := r.resolve(t.name, r.Strip)
 	if !ok && path == "" {
-		return svn.NewError(svn.ErrClientPatchBadStripCount, fmt.Sprintf("Cannot strip %d components from '%s'", r.Strip, name))
+		return svn.NewError(svn.ErrClientPatchBadStripCount, fmt.Sprintf("Cannot strip %d components from '%s'", r.Strip, t.name))
 	}
 	if !ok {
 		if filepath.IsAbs(path) && strings.HasPrefix(path, r.root+string(filepath.Separator)) {
@@ -217,308 +269,451 @@ func (r *patchRun) apply(ctx context.Context, p filePatch) error {
 		}
 		return r.skip(path, "missing")
 	}
-	info, err := r.db.Info(ctx, path)
+	t.path = path
+	for _, step := range []func(context.Context) (bool, error){t.locate, t.check, t.findDestination, t.read, t.patchBinary} {
+		if proceed, err := step(ctx); err != nil || !proceed {
+			return err
+		}
+	}
+	t.patchHunks()
+	return t.finish(ctx)
+}
+
+// The steps below return false if they have already reported the outcome.
+
+// locate reads the metadata and follows a local move.
+func (t *patchTarget) locate(ctx context.Context) (bool, error) {
+	info, err := t.db.Info(ctx, t.path)
 	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
-		return err
+		return false, err
 	}
-	hunks := p.hunks[""]
-	adding := p.add || len(hunks) > 0 && hunks[0].start == 0
-	if !p.git && len(hunks) == 0 && len(p.binary) == 0 && !p.del && !p.move && !p.copy && len(p.hunks) > 0 {
-		adding = true
-		for _, hs := range p.hunks {
-			if hs[0].start != 0 {
-				adding = false
+	t.adding = t.p.creates()
+	if info != nil && info.MovedTo != "" {
+		var proceed bool
+		info, proceed, err = t.followLocalMove(ctx, info)
+		if err != nil || !proceed {
+			return false, err
+		}
+	}
+	t.info = info
+	stat, err := lstatIfExists(t.path)
+	if err != nil {
+		return false, err
+	}
+	if !t.DryRun || !t.deleted[t.path] {
+		t.stat = stat
+	}
+	return true, nil
+}
+
+// followLocalMove changes the target to where the node has been moved. It
+// returns the metadata there.
+func (t *patchTarget) followLocalMove(ctx context.Context, info *wc.Info) (*wc.Info, bool, error) {
+	if t.p.move {
+		if dest, ok := t.resolve(t.p.new, t.Strip); ok && dest == info.MovedTo {
+			if len(t.p.hunks) == 0 {
+				t.status(dest, 'G', ' ')
+				return nil, false, nil
+			}
+			t.p.move = false
+		}
+	}
+	if t.adding || t.p.move {
+		return info, true, nil
+	}
+	path, ok := t.resolve(info.MovedTo, 0)
+	if !ok {
+		return nil, false, t.skip(path, "missing")
+	}
+	t.path = path
+	info, err := t.db.Info(ctx, path)
+	return info, err == nil, err
+}
+
+// creates reports whether the patch starts from an empty or missing file.
+func (p filePatch) creates() bool {
+	if hunks := p.hunks[""]; len(hunks) > 0 {
+		return p.add || hunks[0].start == 0
+	}
+	if p.git || len(p.binary) > 0 || p.del || p.move || p.copy || len(p.hunks) == 0 {
+		return p.add
+	}
+	for _, hunks := range p.hunks {
+		if hunks[0].start != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// check skips targets that the patch cannot change.
+func (t *patchTarget) check(context.Context) (bool, error) {
+	t.link = t.stat != nil && t.stat.Mode()&os.ModeSymlink != 0
+	reason, skipped := "", false
+	if t.stat != nil {
+		reason, skipped = t.checkExisting()
+	} else {
+		reason, skipped = t.checkMissing()
+	}
+	if skipped {
+		return false, t.skip(t.path, reason)
+	}
+	if t.info == nil {
+		t.info = &wc.Info{Kind: svn.NodeFile, Path: t.path}
+	}
+	return true, nil
+}
+
+// checkExisting returns why a node on disk is skipped, if it is.
+func (t *patchTarget) checkExisting() (string, bool) {
+	info, dir := t.info, t.stat.IsDir()
+	if info != nil && info.Schedule == wc.ScheduleDelete {
+		return "", true
+	}
+	if info == nil || dir != (info.Kind == svn.NodeDir) || t.link != (len(info.WorkingProperties[props.Special]) != 0) || !dir && !t.link && !t.stat.Mode().IsRegular() {
+		return "obstructed", true
+	}
+	return "", info.Conflict != nil || dir && (len(t.hunks) > 0 || t.p.del || t.p.move || t.p.copy || len(t.p.binary) > 0)
+}
+
+// checkMissing returns why a node missing on disk is skipped, if it is.
+func (t *patchTarget) checkMissing() (string, bool) {
+	if t.info != nil && t.info.Conflict != nil {
+		return "", true
+	}
+	if t.info != nil && t.info.Schedule == wc.ScheduleDelete {
+		unchanged := !t.adding && len(t.hunks) == 0 && len(t.p.binary) == 0
+		return "", !t.p.del && (unchanged || t.adding && t.p.git && !t.p.add)
+	}
+	return "missing", !t.adding && (len(t.hunks) == 0 || t.hunks[0].next != 0)
+}
+
+// findDestination resolves the target of a move or copy.
+func (t *patchTarget) findDestination(context.Context) (bool, error) {
+	t.dst = t.path
+	if !t.p.move && !t.p.copy {
+		return true, nil
+	}
+	dst, ok := t.resolve(t.p.new, t.Strip)
+	if !ok && dst == "" {
+		return false, svn.ErrClientPatchBadStripCount
+	}
+	if !ok || t.stat == nil || dst == t.root {
+		return false, t.skip(dst, "missing")
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) || t.added[dst] {
+		if t.p.move {
+			return false, t.skip(t.path, "")
+		}
+		return false, t.skip(dst, "obstructed")
+	}
+	t.dst = dst
+	return true, nil
+}
+
+// read loads the working text and properties, without expanded keywords.
+func (t *patchTarget) read(context.Context) (bool, error) {
+	t.gitLink = symlinkMode(t.p.oldMode) || symlinkMode(t.p.newMode)
+	if err := t.readSource(); err != nil {
+		return false, fmt.Errorf("read patch target: %w", err)
+	}
+	info := t.info
+	t.working = info.WorkingProperties.Clone()
+	if t.working == nil || t.stat == nil {
+		t.working = svn.Props{}
+	}
+	t.keywords = props.ParseKeywords(string(t.working[props.Keywords]), props.KeywordContext{Author: info.ChangedAuthor, Basename: filepath.Base(t.path), Date: info.ChangedDate, Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL})
+	if len(t.keywords) > 0 && len(t.hunks) > 0 {
+		t.contractKeywords()
+	}
+	t.result = t.source
+	return true, nil
+}
+
+func (t *patchTarget) readSource() error {
+	if t.link {
+		target, err := os.Readlink(t.path)
+		if !t.gitLink {
+			target = "link " + target
+		}
+		t.source = target
+		return err //nolint:wrapcheck // the caller adds context
+	}
+	if t.stat == nil || t.stat.IsDir() {
+		return nil
+	}
+	data, err := os.ReadFile(t.path)
+	t.source = string(data)
+	t.mode = t.stat.Mode().Perm()
+	return err //nolint:wrapcheck // the caller adds context
+}
+
+func (t *patchTarget) contractKeywords() {
+	contract := func(s string) string {
+		var b strings.Builder
+		_ = props.Translate(strings.NewReader(s), &b, "", t.keywords, false, true)
+		return b.String()
+	}
+	t.source = contract(t.source)
+	for _, h := range t.hunks {
+		for _, view := range [][]string{h.old, h.new} {
+			for i, s := range view {
+				view[i] = contract(s)
 			}
 		}
 	}
-	if info != nil && info.MovedTo != "" && p.move {
-		if dest, ok := r.resolve(p.new, r.Strip); ok && dest == info.MovedTo {
-			if len(p.hunks) == 0 {
-				r.status(dest, 'G', ' ')
-				return nil
-			}
-			p.move = false
+}
+
+// patchBinary applies a binary patch, or finds that it is already applied.
+func (t *patchTarget) patchBinary(context.Context) (bool, error) {
+	if len(t.p.binary) == 0 {
+		return true, nil
+	}
+	forward, reverse := t.p.binary[0], t.p.binary[1]
+	if result, err := forward.apply(t.source); err == nil {
+		if old, err := reverse.apply(result); err == nil && old == t.source {
+			t.result, t.text = result, 'U'
+			return true, nil
 		}
 	}
-	if info != nil && info.MovedTo != "" && !adding && !p.move {
-		path, ok = r.resolve(info.MovedTo, 0)
-		if !ok {
-			return r.skip(path, "missing")
+	if base, err := reverse.apply(t.source); err == nil {
+		if next, err := forward.apply(base); err == nil && next == t.source {
+			t.text = 'G'
+			return true, nil
 		}
-		info, err = r.db.Info(ctx, path)
+	}
+	return false, t.skip(t.path, "")
+}
+
+func (t *patchTarget) patchHunks() {
+	for _, prop := range slices.Sorted(maps.Keys(t.p.hunks)) {
+		hunks := t.p.hunks[prop]
+		if prop == "" {
+			next, matches := applyHunks(t.source, t.stat != nil, hunks, t.IgnoreWhitespace)
+			if t.stat != nil && t.source == "" && hunks[0].next == 0 && !t.p.del {
+				matches[0].state = 'G'
+			}
+			t.result = next
+			t.report(prop, matches, &t.text)
+			continue
+		}
+		if hunks[0].raw == "" && t.p.del && t.text == 'C' {
+			continue
+		}
+		value, present := t.working[prop]
+		next, matches := applyHunks(string(value), present, hunks, t.IgnoreWhitespace)
+		t.setProperty(prop, next, hunks[0].next == 0, matches)
+		t.report(prop, matches, &t.property)
+	}
+}
+
+// setProperty stores a patched value. An invalid value rejects all hunks.
+func (t *patchTarget) setProperty(prop, value string, deletes bool, matches []patchMatch) {
+	if !slices.ContainsFunc(matches, func(m patchMatch) bool { return m.state == 'U' }) {
+		return
+	}
+	if deletes && value == "" {
+		delete(t.working, prop)
+		return
+	}
+	canonical, err := props.Canonicalize(prop, []byte(value), t.info.Kind)
+	if err != nil {
+		for i := range matches {
+			matches[i].state = 'C'
+		}
+		return
+	}
+	t.working[prop] = canonical
+}
+
+// report updates state and collects the rejected hunks and notifications.
+func (t *patchTarget) report(prop string, matches []patchMatch, state *byte) {
+	for _, m := range matches {
+		if m.state == 'C' {
+			t.rejectHunk(prop, m)
+		}
+		if *state == ' ' || m.state == 'C' || m.state == 'U' && *state != 'C' {
+			*state = m.state
+		}
+		offset := m.line - m.start
+		if m.state == 'U' && (offset == 0 && m.fuzz == 0 || prop != "" && m.start == 0) {
+			continue
+		}
+		if m.start == 0 {
+			offset = 0
+		}
+		t.events = append(t.events, notify.Notify{Action: notify.ActionPatchHunk, Path: t.path, PropertyName: prop, HunkHeader: m.header(prop), ContentState: m.state, HunkOffset: offset, HunkFuzz: m.fuzz})
+	}
+}
+
+func (t *patchTarget) rejectHunk(prop string, m patchMatch) {
+	if prop != "" {
+		fmt.Fprintf(&t.reject, "Property: %s\n", prop)
+	}
+	fmt.Fprintln(&t.reject, m.header(prop))
+	t.reject.WriteString(m.raw)
+}
+
+// deletes reports whether the patched node goes away.
+func (t *patchTarget) deletes() bool {
+	if t.stat == nil || t.stat.IsDir() || t.reject.Len() > 0 {
+		return false
+	}
+	if t.result != "" && !t.p.undoCopy && len(t.hunks) > 0 {
+		return false
+	}
+	return t.p.del || !t.p.git && t.text == 'U' && t.result == "" && t.source != ""
+}
+
+// finish installs the result and reports it.
+func (t *patchTarget) finish(ctx context.Context) error {
+	if t.p.undoCopy && t.stat != nil && !t.info.Copied {
+		return t.skip(t.path, "")
+	}
+	add := t.stat == nil && t.adding && t.text != 'C'
+	created := add || t.dst != t.path
+	if created && t.dst == t.root {
+		return t.skip(t.dst, "")
+	}
+	if created {
+		err := t.parents(ctx, t.dst)
+		if errors.Is(err, svn.ErrWCPathNotFound) {
+			return t.skip(t.dst, "missing")
+		}
 		if err != nil {
 			return err
 		}
 	}
-	st, err := os.Lstat(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	if t.deletes() {
+		return t.remove(ctx)
 	}
-	err = nil
-	if r.DryRun && r.deleted[path] {
-		st = nil
-	}
-	exists := st != nil
-	if exists && info != nil && info.Schedule == wc.ScheduleDelete {
-		return r.skip(path, "")
-	}
-	dir := exists && st.IsDir()
-	link := exists && st.Mode()&os.ModeSymlink != 0
-	if exists && (info == nil || dir != (info.Kind == svn.NodeDir) || link != (len(info.WorkingProperties[props.Special]) != 0) || !dir && !link && !st.Mode().IsRegular()) {
-		return r.skip(path, "obstructed")
-	}
-	if info != nil && info.Conflict != nil {
-		return r.skip(path, "")
-	}
-	if dir && (len(hunks) > 0 || p.del || p.move || p.copy || len(p.binary) > 0) {
-		return r.skip(path, "")
-	}
-	if !exists && info != nil && info.Schedule == wc.ScheduleDelete && !p.del && (!adding && len(hunks) == 0 && len(p.binary) == 0 || adding && p.git && !p.add) {
-		return r.skip(path, "")
-	}
-	if !exists && !adding && (info == nil || info.Schedule != wc.ScheduleDelete) && (len(hunks) == 0 || hunks[0].next != 0) {
-		return r.skip(path, "missing")
-	}
-	if info == nil {
-		info = &wc.Info{Kind: svn.NodeFile, Path: path}
-	}
-	dst := path
-	if p.move || p.copy {
-		dst, ok = r.resolve(p.new, r.Strip)
-		if !ok && dst == "" {
-			return svn.ErrClientPatchBadStripCount
-		}
-		if !ok || !exists || dst == r.root {
-			return r.skip(dst, "missing")
-		}
-		if _, e := os.Lstat(dst); !errors.Is(e, os.ErrNotExist) || r.added[dst] {
-			if p.move {
-				return r.skip(path, "")
-			}
-			return r.skip(dst, "obstructed")
+	if !t.DryRun {
+		if err := t.write(ctx, add); err != nil {
+			return err
 		}
 	}
-	gitLink := symlinkMode(p.oldMode) || symlinkMode(p.newMode)
-	var source string
-	mode := os.FileMode(0o644)
-	if link {
-		source, err = os.Readlink(path)
-		if !gitLink {
-			source = "link " + source
+	t.notifyResult(created)
+	return nil
+}
+
+func (t *patchTarget) notifyResult(created bool) {
+	if created {
+		t.added[t.dst] = true
+		t.status(t.dst, 'A', ' ')
+		if t.p.move {
+			t.status(t.path, 'D', ' ')
 		}
-	} else if exists && !dir {
-		var data []byte
-		data, err = os.ReadFile(path)
-		source = string(data)
-		mode = st.Mode().Perm()
+		return
+	}
+	t.status(t.path, t.text, t.property)
+	for _, event := range t.events {
+		t.send(event)
+	}
+}
+
+func (t *patchTarget) remove(ctx context.Context) error {
+	if !t.DryRun {
+		if err := t.db.Delete(ctx, t.path, wc.DeleteOptions{Force: len(t.hunks) > 0 || len(t.p.binary) > 0 || t.p.undoCopy}); err != nil {
+			return err
+		}
+	}
+	t.status(t.path, 'D', ' ')
+	return t.prune(ctx, t.path)
+}
+
+func (t *patchTarget) write(ctx context.Context, add bool) error {
+	var err error
+	if t.p.move {
+		err = t.db.Move(ctx, t.path, t.dst, false)
+	} else if t.p.copy {
+		err = t.db.Copy(ctx, t.path, t.dst)
 	}
 	if err != nil {
 		return err
 	}
-	working := info.WorkingProperties.Clone()
-	if working == nil || !exists {
-		working = svn.Props{}
-	}
-	keywords := props.ParseKeywords(string(working[props.Keywords]), props.KeywordContext{Author: info.ChangedAuthor, Basename: filepath.Base(path), Date: info.ChangedDate, Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL})
-	if len(keywords) > 0 && len(hunks) > 0 {
-		contract := func(s string) string {
-			var b strings.Builder
-			_ = props.Translate(strings.NewReader(s), &b, "", keywords, false, true)
-			return b.String()
-		}
-		source = contract(source)
-		for _, h := range hunks {
-			for _, view := range [][]string{h.old, h.new} {
-				for i, s := range view {
-					view[i] = contract(s)
-				}
-			}
+	if add || t.changed() {
+		if err := t.install(); err != nil {
+			return err
 		}
 	}
-	result := source
-	text, property := byte(' '), byte(' ')
-	var events []notify.Notify
-	var reject strings.Builder
-	if len(p.binary) > 0 {
-		result, err = p.binary[0].apply(source)
-		old, e := p.binary[1].apply(result)
-		if err == nil && e == nil && old == source {
-			text = 'U'
-		} else if base, e := p.binary[1].apply(source); e == nil {
-			next, e := p.binary[0].apply(base)
-			if e != nil || next != source {
-				return r.skip(path, "")
-			}
-			result = source
-			text = 'G'
-		} else {
-			return r.skip(path, "")
+	if add {
+		if err := t.db.Add(ctx, t.dst, wc.AddOptions{Depth: svn.DepthEmpty, NoAutoProps: true, DetectMIMEType: true}); err != nil {
+			return err
 		}
 	}
-	for _, prop := range slices.Sorted(maps.Keys(p.hunks)) {
-		hs := p.hunks[prop]
-		src, present := source, exists
-		state := &text
-		if prop != "" {
-			if hs[0].raw == "" && p.del && text == 'C' {
-				continue
-			}
-			v, ok := working[prop]
-			src, present = string(v), ok
-			state = &property
+	if add || t.stat != nil {
+		if err := t.writeProperties(ctx, add); err != nil {
+			return err
 		}
-		next, matches := applyHunks(src, present, hs, r.IgnoreWhitespace)
-		if prop == "" && exists && src == "" && hs[0].next == 0 && !p.del {
-			matches[0].state = 'G'
+	}
+	return t.writeRejects()
+}
+
+// changed reports whether an existing file needs to be written.
+func (t *patchTarget) changed() bool {
+	if t.stat == nil || t.stat.IsDir() {
+		return false
+	}
+	special := len(t.working[props.Special]) > 0
+	return t.text == 'U' || t.result != t.source || special != t.link || string(t.working[props.Executable]) != string(t.info.WorkingProperties[props.Executable])
+}
+
+func (t *patchTarget) install() error {
+	special := len(t.working[props.Special]) > 0
+	if special && !t.gitLink {
+		t.result = strings.TrimPrefix(t.result, "link ")
+	}
+	if !special && len(t.p.binary) == 0 {
+		var b strings.Builder
+		if err := props.Translate(strings.NewReader(t.result), &b, string(t.working[props.EOLStyle]), t.keywords, true, true); err != nil {
+			return err
 		}
+		t.result = b.String()
+	}
+	if len(t.working[props.Executable]) > 0 {
+		t.mode |= 0o111
+	} else if len(t.info.WorkingProperties[props.Executable]) > 0 {
+		t.mode &^= 0o111
+	}
+	return installPatched(t.dst, t.result, t.mode, special)
+}
+
+func (t *patchTarget) writeProperties(ctx context.Context, add bool) error {
+	// A fixed order: a binary svn:mime-type set first rejects svn:eol-style.
+	for _, prop := range slices.Sorted(maps.Keys(t.p.hunks)) {
 		if prop == "" {
-			result = next
-		} else if slices.ContainsFunc(matches, func(m patchMatch) bool { return m.state == 'U' }) {
-			if hs[0].next == 0 && next == "" {
-				delete(working, prop)
-			} else {
-				v, e := props.Canonicalize(prop, []byte(next), info.Kind)
-				if e != nil {
-					for i := range matches {
-						matches[i].state = 'C'
-					}
-				} else {
-					working[prop] = v
-				}
-			}
+			continue
 		}
-		for _, m := range matches {
-			if m.state == 'C' {
-				if prop != "" {
-					fmt.Fprintf(&reject, "Property: %s\n", prop)
-				}
-				fmt.Fprintln(&reject, m.header(prop))
-				reject.WriteString(m.raw)
-			}
-			if *state == ' ' || m.state == 'C' || m.state == 'U' && *state != 'C' {
-				*state = m.state
-			}
-			offset := m.line - m.start
-			if m.state == 'U' && (offset == 0 && m.fuzz == 0 || prop != "" && m.start == 0) {
-				continue
-			}
-			if m.start == 0 {
-				offset = 0
-			}
-			events = append(events, notify.Notify{Action: notify.ActionPatchHunk, Path: path, PropertyName: prop, HunkHeader: m.header(prop), ContentState: m.state, HunkOffset: offset, HunkFuzz: m.fuzz})
+		old, was := t.info.WorkingProperties[prop]
+		value, now := t.working[prop]
+		if !add && was == now && string(value) == string(old) {
+			continue
 		}
-	}
-	add := !exists && adding && text != 'C'
-	del := exists && !dir && reject.Len() == 0 && (p.del || !p.git && text == 'U' && result == "" && source != "")
-	if p.undoCopy && exists && !info.Copied {
-		return r.skip(path, "")
-	}
-	if del && !p.undoCopy && result != "" && len(hunks) > 0 {
-		del = false
-	}
-	if add || dst != path {
-		if dst == r.root {
-			return r.skip(dst, "")
+		if now && value == nil {
+			value = []byte{}
 		}
-		if err := r.parents(ctx, dst); err != nil {
-			if errors.Is(err, svn.ErrWCPathNotFound) {
-				return r.skip(dst, "missing")
-			}
+		if err := t.db.SetProperty(ctx, t.dst, prop, value, false); err != nil {
 			return err
-		}
-	}
-	if del {
-		if !r.DryRun {
-			if err := r.db.Delete(ctx, path, wc.DeleteOptions{Force: len(hunks) > 0 || len(p.binary) > 0 || p.undoCopy}); err != nil {
-				return err
-			}
-		}
-		r.status(path, 'D', ' ')
-		return r.prune(ctx, path)
-	}
-	if !r.DryRun {
-		if p.move {
-			err = r.db.Move(ctx, path, dst, false)
-		} else if p.copy {
-			err = r.db.Copy(ctx, path, dst)
-		}
-		if err != nil {
-			return err
-		}
-		special := len(working[props.Special]) > 0
-		if !dir && (exists || add) && (add || text == 'U' || result != source || special != link || string(working[props.Executable]) != string(info.WorkingProperties[props.Executable])) {
-			if special && !gitLink {
-				result = strings.TrimPrefix(result, "link ")
-			}
-			if !special && len(p.binary) == 0 {
-				var b strings.Builder
-				if err := props.Translate(strings.NewReader(result), &b, string(working[props.EOLStyle]), keywords, true, true); err != nil {
-					return err
-				}
-				result = b.String()
-			}
-			if len(working[props.Executable]) > 0 {
-				mode |= 0o111
-			} else if len(info.WorkingProperties[props.Executable]) > 0 {
-				mode &^= 0o111
-			}
-			if err := installPatched(dst, result, mode, special); err != nil {
-				return err
-			}
-		}
-		if add {
-			if err := r.db.Add(ctx, dst, wc.AddOptions{Depth: svn.DepthEmpty, NoAutoProps: true, DetectMIMEType: true}); err != nil {
-				return err
-			}
-		}
-		if exists || add {
-			for prop := range p.hunks {
-				if prop == "" {
-					continue
-				}
-				old, was := info.WorkingProperties[prop]
-				v, now := working[prop]
-				if !add && was == now && string(v) == string(old) {
-					continue
-				}
-				if now && v == nil {
-					v = []byte{}
-				}
-				if err := r.db.SetProperty(ctx, dst, prop, v, false); err != nil {
-					return err
-				}
-			}
-		}
-		if reject.Len() > 0 {
-			file := path + ".svnpatch.rej"
-			if path == r.root {
-				file = filepath.Join(path, "dir_conflicts.svnpatch.rej")
-			}
-			left, right := name, name
-			if p.del || len(hunks) == 1 && hunks[0].next == 0 {
-				right = "/dev/null"
-			} else if p.add {
-				left = "/dev/null"
-			}
-			body := fmt.Sprintf("--- %s\n+++ %s\n%s", left, right, reject.String())
-			if err := writePatchReject(file, body); err != nil {
-				return err
-			}
-		}
-	}
-	if add || dst != path {
-		r.added[dst] = true
-		r.status(dst, 'A', ' ')
-		if p.move {
-			r.status(path, 'D', ' ')
-		}
-	} else {
-		r.status(path, text, property)
-		for _, event := range events {
-			r.send(event)
 		}
 	}
 	return nil
+}
+
+func (t *patchTarget) writeRejects() error {
+	if t.reject.Len() == 0 {
+		return nil
+	}
+	file := t.path + ".svnpatch.rej"
+	if t.path == t.root {
+		file = filepath.Join(t.path, "dir_conflicts.svnpatch.rej")
+	}
+	left, right := t.name, t.name
+	if t.p.del || len(t.hunks) == 1 && t.hunks[0].next == 0 {
+		right = "/dev/null"
+	} else if t.p.add {
+		left = "/dev/null"
+	}
+	return writePatchReject(file, fmt.Sprintf("--- %s\n+++ %s\n%s", left, right, t.reject.String()))
 }
 
 // Never overwrite a versioned file, a symlink or an earlier reject.
@@ -528,59 +723,66 @@ func writePatchReject(path, body string) error {
 		f, err = os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("create reject file: %w", err)
 	}
 	_, err = f.WriteString(body)
-	if e := f.Close(); err == nil {
-		err = e
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("write reject file: %w", err)
+	}
+	return nil
 }
 
 func installPatched(path, data string, mode os.FileMode, link bool) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".svnpatch-*")
 	if err != nil {
-		return err
+		return fmt.Errorf("create patched file: %w", err)
 	}
 	tmp := f.Name()
 	defer func() { _ = os.Remove(tmp) }()
 	if link {
-		if err = f.Close(); err == nil {
-			err = os.Remove(tmp)
-		}
-		if err == nil {
-			err = os.Symlink(data, tmp)
-		}
+		err = replaceWithLink(f, data)
 	} else {
 		_, err = f.WriteString(data)
 		if err == nil {
 			err = f.Chmod(mode)
 		}
-		if e := f.Close(); err == nil {
-			err = e
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
 		}
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("write patched file: %w", err)
 	}
 	return svnio.Rename(tmp, path)
 }
 
+// replaceWithLink replaces an open temporary file by a symlink.
+func replaceWithLink(f *os.File, target string) error {
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close: %w", err)
+	}
+	if err := os.Remove(f.Name()); err != nil {
+		return fmt.Errorf("remove: %w", err)
+	}
+	if err := os.Symlink(target, f.Name()); err != nil {
+		return fmt.Errorf("link: %w", err)
+	}
+	return nil
+}
+
+// parents schedules the missing parents of path for addition.
 func (r *patchRun) parents(ctx context.Context, path string) error {
 	var dirs []string
 	for d := filepath.Dir(path); d != r.root && !r.added[d]; d = filepath.Dir(d) {
-		if _, err := os.Lstat(d); err == nil {
-			if _, err := r.db.Info(ctx, d); err != nil {
-				return err
-			}
-			break
-		} else if !errors.Is(err, os.ErrNotExist) {
+		exists, err := r.parentExists(ctx, d)
+		if err != nil {
 			return err
 		}
-		if i, e := r.db.Info(ctx, d); e == nil && i.Schedule != wc.ScheduleDelete {
-			return svn.ErrWCPathNotFound
-		} else if e != nil && !errors.Is(e, svn.ErrWCPathNotFound) {
-			return e
+		if exists {
+			break
 		}
 		dirs = append(dirs, d)
 	}
@@ -597,25 +799,36 @@ func (r *patchRun) parents(ctx context.Context, path string) error {
 	return nil
 }
 
+// parentExists returns ErrWCPathNotFound for a directory that is unversioned
+// or missing on disk.
+func (r *patchRun) parentExists(ctx context.Context, dir string) (bool, error) {
+	stat, err := lstatIfExists(dir)
+	if err != nil {
+		return false, err
+	}
+	info, err := r.db.Info(ctx, dir)
+	if stat != nil {
+		return err == nil, err
+	}
+	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
+		return false, err
+	}
+	if err == nil && info.Schedule != wc.ScheduleDelete {
+		return false, svn.ErrWCPathNotFound
+	}
+	return false, nil
+}
+
+// prune deletes the parents that a deletion has left empty.
 func (r *patchRun) prune(ctx context.Context, path string) error {
 	r.deleted[path] = true
 	for d := filepath.Dir(path); d != r.root; d = filepath.Dir(d) {
-		empty := true
-		err := r.db.Status(ctx, d, wc.StatusOptions{Depth: svn.DepthImmediates, NoIgnore: true, Verbose: true}, func(s *wc.Status) error {
-			if s.Path != d && !r.deleted[s.Path] && s.NodeStatus != wc.StatusDeleted {
-				empty = false
-			}
-			return nil
-		})
+		empty, err := r.isEmpty(ctx, d)
 		if err != nil || !empty {
 			return err
 		}
 		if !r.DryRun {
-			entries, err := os.ReadDir(d)
-			if err != nil || len(entries) > 0 {
-				return err
-			}
-			if err = r.db.Delete(ctx, d, wc.DeleteOptions{Force: true}); err != nil {
+			if err := r.db.Delete(ctx, d, wc.DeleteOptions{Force: true}); err != nil {
 				return err
 			}
 		}
@@ -623,4 +836,22 @@ func (r *patchRun) prune(ctx context.Context, path string) error {
 		r.status(d, 'D', ' ')
 	}
 	return nil
+}
+
+func (r *patchRun) isEmpty(ctx context.Context, dir string) (bool, error) {
+	empty := true
+	err := r.db.Status(ctx, dir, wc.StatusOptions{Depth: svn.DepthImmediates, NoIgnore: true, Verbose: true}, func(s *wc.Status) error {
+		if s.Path != dir && !r.deleted[s.Path] && s.NodeStatus != wc.StatusDeleted {
+			empty = false
+		}
+		return nil
+	})
+	if err != nil || !empty || r.DryRun {
+		return empty, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, fmt.Errorf("read patched directory: %w", err)
+	}
+	return len(entries) == 0, nil
 }

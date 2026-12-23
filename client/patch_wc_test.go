@@ -83,3 +83,40 @@ func TestPatchWorkingCopy(t *testing.T) {
 		}
 	}
 }
+
+// Applying a binary delta twice reports the second time as already applied.
+func TestPatchBinaryTwice(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d := t.TempDir()
+	repo, err := repos.Create(ctx, filepath.Join(d, "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(nil)
+	root := filepath.Join(d, "wc")
+	if _, err = c.Checkout(ctx, repo.URL(), root, svn.InvalidRevnum, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, 1024)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	file, patch := filepath.Join(root, "x"), filepath.Join(d, "x.patch")
+	const diff = "diff --git a/x b/x\nGIT binary patch\ndelta 17\nYcmZqRXye!*#>|$PSDac@GEwXm052y73;+NC\n\ndelta 10\nRcmZqUXyDi&#ynB%6#x+_191QV\n"
+	if err = errors.Join(os.WriteFile(file, data, 0o600), os.WriteFile(patch, []byte(diff), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Add(ctx, file, wc.AddOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var states []byte
+	for range 2 {
+		if err = c.Patch(ctx, patch, root, client.PatchOptions{Notify: func(n notify.Notify) { states = append(states, n.ContentState) }}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if string(states) != "UG" {
+		t.Fatalf("states %q", states)
+	}
+}
