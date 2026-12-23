@@ -319,9 +319,6 @@ func (cmd *command) blame(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err = cmd.client.ResolveRelativeTargets(ctx, flags.Args()); err != nil {
-		return err
-	}
 	x, err := diffExtensions(*extensions)
 	if err != nil {
 		return err
@@ -555,9 +552,11 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 		return err
 	}
 	targets := defaultTargets(flags.Args())
-	if err := cmd.client.ResolveRelativeTargets(ctx, targets); err != nil {
+	pair := []string{d.old, d.newer}
+	if err := cmd.client.ResolveRelativeTargets(ctx, pair); err != nil {
 		return err
 	}
+	d.old, d.newer = pair[0], pair[1]
 	if len(targets) == 2 && d.old == "" && d.newer == "" && *revision == "" && len(changes) == 0 && (isURL(targets[0]) || isURL(targets[1])) {
 		d.old, d.newer = targets[0], targets[1]
 		targets = []string{"."}

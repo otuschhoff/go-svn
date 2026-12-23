@@ -40,9 +40,6 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err = cmd.client.ResolveRelativeTargets(ctx, opts.targets); err != nil {
-		return fmt.Errorf("resolve targets: %w", err)
-	}
 	if opts.viewspec != "" {
 		return cmd.viewspec(ctx, opts.targets, opts.viewspec)
 	}
@@ -347,9 +344,6 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 	parsedRevision, err := parseRevision(opts.revision)
 	if err != nil {
 		return err
-	}
-	if err = cmd.client.ResolveRelativeTargets(ctx, opts.targets); err != nil {
-		return fmt.Errorf("resolve targets: %w", err)
 	}
 	if err = validateListFlags(opts); err != nil {
 		return err

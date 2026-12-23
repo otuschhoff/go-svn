@@ -510,11 +510,6 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 	if flags.NArg() < 2 {
 		return fmt.Errorf("%s requires source and destination", name)
 	}
-	if strings.HasPrefix(flags.Arg(flags.NArg()-1), "^/") {
-		if err := cmd.client.ResolveRelativeTargets(ctx, flags.Args()); err != nil {
-			return err
-		}
-	}
 	sources := flags.Args()[:flags.NArg()-1]
 	dst := strings.TrimSuffix(flags.Arg(flags.NArg()-1), "@")
 	rev, err := parseRevision(*revisionValue)

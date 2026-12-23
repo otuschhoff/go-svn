@@ -101,6 +101,9 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 			return err
 		}
 	}
+	if err := cmd.client.ResolveRelativeTargets(ctx, targetOperands(args)); err != nil {
+		return err
+	}
 	switch args[0] {
 	case "help":
 		cmd.help(args[1:])

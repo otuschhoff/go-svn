@@ -386,6 +386,26 @@ func validateTargets(command string, targets, flags []string) error {
 	return nil
 }
 
+// targetOperands returns the part of a parsed command line that names targets.
+func targetOperands(args []string) []string {
+	command, operands := canonicalCommand(args[0]), args[1:]
+	fromFile := false
+	if i := slices.Index(operands, "--"); i >= 0 { // parseOptions ends the flags, if any, with it
+		fromFile = slices.ContainsFunc(operands[:i], func(f string) bool { return strings.HasPrefix(f, "--file=") })
+		operands = operands[i+1:]
+	}
+	skip := 0
+	switch {
+	case command == "help":
+		return nil
+	case command == "propset" && !fromFile:
+		skip = 2
+	case strings.HasPrefix(command, "prop") && command != "proplist", command == "changelist", command == "patch":
+		skip = 1
+	}
+	return operands[min(skip, len(operands)):]
+}
+
 // commandTargets returns the operands to check, none if the command checks its own.
 func commandTargets(command string, targets, flags []string) (targetRules, []string, error) {
 	switch command {
