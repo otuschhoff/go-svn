@@ -1104,6 +1104,10 @@ func changeProps(ctx context.Context, change func(context.Context, string, []byt
 			return err
 		}
 	}
+	return deleteMissingProps(ctx, change, old, current)
+}
+
+func deleteMissingProps(ctx context.Context, change func(context.Context, string, []byte) error, old, current svn.Props) error {
 	for name := range old {
 		if err := ctx.Err(); err != nil {
 			return err
