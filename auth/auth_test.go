@@ -130,7 +130,7 @@ func TestWalkCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := filepath.Join(provider.Directory, string(Simple), CacheKey("one"))
-	data, err := os.ReadFile(name)
+	data, err := os.ReadFile(name) //nolint:gosec // Test cache directory under t.TempDir().
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,10 +185,10 @@ func TestDiskProviderReadsSVN114KeychainFixture(t *testing.T) {
 	realm := string(properties["svn:realmstring"])
 	directory := t.TempDir()
 	path := filepath.Join(directory, string(Simple), CacheKey(realm))
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil { //nolint:gosec // Test cache directory under t.TempDir().
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err = os.WriteFile(path, data, 0o600); err != nil { //nolint:gosec // Test cache directory under t.TempDir().
 		t.Fatal(err)
 	}
 	_, err = NewDiskProvider(directory).Get(context.Background(), Simple, realm, "alice")
@@ -210,7 +210,7 @@ func TestSVNClientReadsDiskProviderCache(t *testing.T) {
 	if saveErr := provider.Save(context.Background(), &Credentials{Kind: Simple, Realm: realm, Username: "alice", Password: "test-password"}); saveErr != nil {
 		t.Fatal(saveErr)
 	}
-	output, err := exec.Command(svnPath, "auth", "--show-passwords", "--config-dir", configDir).CombinedOutput()
+	output, err := exec.Command(svnPath, "auth", "--show-passwords", "--config-dir", configDir).CombinedOutput() //nolint:gosec // Reference svn found on PATH.
 	if err != nil {
 		t.Fatalf("svn auth: %v\n%s", err, output)
 	}
@@ -229,7 +229,7 @@ func TestDiskProviderRejectsNonSimplePassType(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.Create(path)
+	file, err := os.Create(path) //nolint:gosec // Test cache directory under t.TempDir().
 	if err != nil {
 		t.Fatal(err)
 	}

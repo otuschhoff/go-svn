@@ -24,7 +24,7 @@ const (
 	SSLServerTrust        Kind = "svn.ssl.server"
 	SSHServerTrust        Kind = "svn.ssh.server"
 	SSLClientCert         Kind = "svn.ssl.client-cert"
-	SSLClientCertPassword Kind = "svn.ssl.client-passphrase"
+	SSLClientCertPassword Kind = "svn.ssl.client-passphrase" //nolint:gosec // Credential kind names, not secrets.
 )
 
 func (kind Kind) usesUsername() bool { return kind == Simple || kind == Username }

@@ -190,7 +190,7 @@ func (d *DiskProvider) walkKind(ctx context.Context, kind Kind, visit func(Kind,
 }
 
 func readAuthFile(path string) (svn.Props, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // The path is below the configured auth cache directory.
 	if err != nil {
 		return nil, fmt.Errorf("open auth cache file: %w", err)
 	}
