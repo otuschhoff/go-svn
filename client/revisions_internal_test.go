@@ -2,6 +2,7 @@ package client
 
 import (
 	"errors"
+	"runtime"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -28,13 +29,16 @@ func TestExternalSiblingRepository(t *testing.T) {
 
 func TestTargetIsURLRejectsWindowsDrivePaths(t *testing.T) {
 	for _, value := range []string{`C:\working\file`, "C:/working/file", `c:working\file`} {
-		if targetIsURL(value, "windows") {
-			t.Errorf("targetIsURL(%q, windows) = true", value)
+		if !hasDriveLetter(value) {
+			t.Errorf("hasDriveLetter(%q) = false", value)
+		}
+		if runtime.GOOS == "windows" && targetIsURL(value) {
+			t.Errorf("targetIsURL(%q) = true", value)
 		}
 	}
 	for _, value := range []string{"file:///C:/working/file", "https://example.test/repository"} {
-		if !targetIsURL(value, "windows") {
-			t.Errorf("targetIsURL(%q, windows) = false", value)
+		if hasDriveLetter(value) || !targetIsURL(value) {
+			t.Errorf("%q is not recognized as a URL", value)
 		}
 	}
 }
