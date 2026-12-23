@@ -410,79 +410,120 @@ func (tool diffTool) options(cmd *command) (client.DiffOptions, error) {
 	return diffExtensions(tool.extensions)
 }
 
+// diffRun holds the diff options that apply to every target.
+type diffRun struct {
+	cmd            *command
+	options        client.DiffOptions
+	old, newer     string
+	explicitNew    bool
+	left, right    svn.Revision
+	summarize, xml bool
+	result         diffSummaryXML
+}
+
 func (cmd *command) diff(ctx context.Context, args []string) error {
+	d := &diffRun{cmd: cmd}
 	flags := newFlagSet("diff", cmd.stderr)
 	depth := depthFlag(flags, svn.DepthInfinity)
-	old := flags.String("old", "", "old source")
-	newer := flags.String("new", "", "new source")
-	var changes stringListFlag
+	flags.StringVar(&d.old, "old", "", "old source")
+	flags.StringVar(&d.newer, "new", "", "new source")
+	var changes, changelists stringListFlag
 	flags.Var(&changes, "change", "change number")
-	xmlOutput := flags.Bool("xml", false, "output summary in XML")
-	summarize := flags.Bool("summarize", false, "show only changed paths")
+	flags.BoolVar(&d.xml, "xml", false, "output summary in XML")
+	flags.BoolVar(&d.summarize, "summarize", false, "show only changed paths")
 	revision := flags.String("revision", "", "revision range")
 	flags.StringVar(revision, "r", "", "revision range")
-	git := flags.Bool("git", false, "use git diff format")
+	flags.BoolVar(&d.options.Git, "git", false, "use git diff format")
 	tool := diffToolFlags(flags)
-	var opts client.DiffOptions
-	var changelists stringListFlag
 	flags.Var(&changelists, "changelist", "restrict to changelist")
-	flags.BoolVar(&opts.Force, "force", false, "compare binary files as text")
-	flags.BoolVar(&opts.NoticeAncestry, "notice-ancestry", false, "respect ancestry")
-	flags.BoolVar(&opts.IgnoreProperties, "ignore-properties", false, "skip property differences")
-	flags.BoolVar(&opts.PropertiesOnly, "properties-only", false, "only compare properties")
-	flags.BoolVar(&opts.NoDiffAdded, "no-diff-added", false, "omit added text")
-	flags.BoolVar(&opts.NoDiffDeleted, "no-diff-deleted", false, "omit deleted text")
-	flags.BoolVar(&opts.PatchCompatible, "patch-compatible", false, "patch compatible")
-	flags.BoolVar(&opts.ShowCopiesAsAdds, "show-copies-as-adds", false, "show copies as additions")
+	flags.BoolVar(&d.options.Force, "force", false, "compare binary files as text")
+	flags.BoolVar(&d.options.NoticeAncestry, "notice-ancestry", false, "respect ancestry")
+	flags.BoolVar(&d.options.IgnoreProperties, "ignore-properties", false, "skip property differences")
+	flags.BoolVar(&d.options.PropertiesOnly, "properties-only", false, "only compare properties")
+	flags.BoolVar(&d.options.NoDiffAdded, "no-diff-added", false, "omit added text")
+	flags.BoolVar(&d.options.NoDiffDeleted, "no-diff-deleted", false, "omit deleted text")
+	flags.BoolVar(&d.options.PatchCompatible, "patch-compatible", false, "patch compatible")
+	flags.BoolVar(&d.options.ShowCopiesAsAdds, "show-copies-as-adds", false, "show copies as additions")
 	if err := flags.Parse(args); err != nil {
+		return fmt.Errorf("parse diff flags: %w", err)
+	}
+	d.options.Depth, d.options.Changelists = *depth, changelists
+	if err := d.checkSummarize(args); err != nil {
 		return err
 	}
-	targets := flags.Args()
-	if len(targets) == 0 {
+	if err := d.setTool(tool); err != nil {
+		return err
+	}
+	targets := defaultTargets(flags.Args())
+	if err := cmd.client.ResolveRelativeTargets(ctx, targets); err != nil {
+		return err
+	}
+	if len(targets) == 2 && d.old == "" && d.newer == "" && *revision == "" && len(changes) == 0 && (isURL(targets[0]) || isURL(targets[1])) {
+		d.old, d.newer = targets[0], targets[1]
 		targets = []string{"."}
 	}
-	if *xmlOutput && !*summarize {
-		return svn.NewError(svn.ErrCLArgParsingError, "'--xml' option only valid with '--summarize' option")
+	if len(targets) == 2 && isURL(targets[0]) != isURL(targets[1]) {
+		return svn.NewError(svn.ErrIllegalTarget, "Cannot mix repository and working copy targets")
 	}
-	if *summarize {
-		for _, arg := range args {
-			switch arg {
-			case "--git", "--patch-compatible", "--show-copies-as-adds", "--internal-diff", "--no-diff-added", "--no-diff-deleted", "--force":
-				return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' not valid with '--summarize' option", arg))
-			}
+	if err := d.setRevisions(*revision, changes); err != nil {
+		return err
+	}
+	for _, target := range targets {
+		if err := d.target(ctx, target); err != nil {
+			return err
 		}
 	}
-	x, err := tool.options(cmd)
+	if d.xml {
+		return writeXML(cmd.stdout, d.result)
+	}
+	return nil
+}
+
+func (d *diffRun) checkSummarize(args []string) error {
+	if d.xml && !d.summarize {
+		return svn.NewError(svn.ErrCLArgParsingError, "'--xml' option only valid with '--summarize' option")
+	}
+	if !d.summarize {
+		return nil
+	}
+	for _, arg := range args {
+		switch arg {
+		case "--git", "--patch-compatible", "--show-copies-as-adds", "--internal-diff", "--no-diff-added", "--no-diff-deleted", "--force":
+			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' not valid with '--summarize' option", arg))
+		}
+	}
+	return nil
+}
+
+func (d *diffRun) setTool(tool *diffTool) error {
+	x, err := tool.options(d.cmd)
 	if err != nil {
 		return err
 	}
-	if *summarize && len(x.ExternalDiff) > 0 {
+	if d.summarize && len(x.ExternalDiff) > 0 {
 		return svn.ErrCLArgParsingError
 	}
+	opts := &d.options
 	opts.ExternalDiff, opts.ExternalStderr = x.ExternalDiff, x.ExternalStderr
 	if !opts.Force {
-		opts.Force, err = cmd.client.Callbacks.Config.GetBool("miscellany", "diff-ignore-content-type", false)
+		opts.Force, err = d.cmd.client.Callbacks.Config.GetBool("miscellany", "diff-ignore-content-type", false)
 		if err != nil {
 			return err
 		}
 	}
 	opts.IgnoreEOL, opts.IgnoreSpaceChange, opts.IgnoreAllSpace = x.IgnoreEOL, x.IgnoreSpaceChange, x.IgnoreAllSpace
 	opts.ContextLines, opts.ContextSet = x.ContextLines, x.ContextSet
-	if err := cmd.client.ResolveRelativeTargets(ctx, targets); err != nil {
-		return err
+	return nil
+}
+
+// setRevisions also completes the sources, which decide how a revision range is read.
+func (d *diffRun) setRevisions(revision string, changes stringListFlag) error {
+	parse := parseDiffRevisions
+	if d.old != "" {
+		parse = parseRevisionRange
 	}
-	if len(targets) == 2 && *old == "" && *newer == "" && *revision == "" && len(changes) == 0 && (isURL(targets[0]) || isURL(targets[1])) {
-		*old, *newer = targets[0], targets[1]
-		targets = []string{"."}
-	}
-	if len(targets) == 2 && isURL(targets[0]) != isURL(targets[1]) {
-		return svn.NewError(svn.ErrIllegalTarget, "Cannot mix repository and working copy targets")
-	}
-	leftRevision, rightRevision, err := parseDiffRevisions(*revision)
-	if *old != "" {
-		leftRevision, rightRevision, err = parseRevisionRange(*revision)
-	}
-	if err != nil {
+	var err error
+	if d.left, d.right, err = parse(revision); err != nil {
 		return err
 	}
 	if len(changes) > 0 {
@@ -490,76 +531,80 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 		if err != nil {
 			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error in change argument '%s'", changes[0]))
 		}
-		if *revision != "" || len(ranges) != 1 || *old != "" {
+		if revision != "" || len(ranges) != 1 || d.old != "" {
 			return svn.ErrCLArgParsingError
 		}
-		leftRevision, rightRevision = ranges[0].Start, ranges[0].End
+		d.left, d.right = ranges[0].Start, ranges[0].End
 	}
-	if *newer != "" && *old == "" {
+	if d.newer != "" && d.old == "" {
 		return svn.ErrCLArgParsingError
 	}
-	explicitNew := *newer != ""
-	if *old != "" && *newer == "" {
-		*newer = *old
+	d.explicitNew = d.newer != ""
+	if !d.explicitNew {
+		d.newer = d.old
 	}
-	result := diffSummaryXML{}
-	for _, target := range targets {
-		left := client.DiffTarget{Target: target, Revision: leftRevision}
-		right := client.DiffTarget{Target: target, Revision: rightRevision}
-		if isURL(target) && right.Revision.Kind == svn.RevisionWorking {
-			right.Revision.Kind = svn.RevisionHead
-		}
-		if *old != "" {
-			if isURL(target) || filepath.IsAbs(target) {
-				return svn.ErrCLArgParsingError
-			}
-			left, err = client.DiffSource(*old, target, left.Revision, explicitNew)
-			if err != nil {
-				return err
-			}
-			right, err = client.DiffSource(*newer, target, right.Revision, true)
-			if err != nil {
-				return err
-			}
-		}
-		options := opts
-		options.Depth, options.Git, options.Changelists = *depth, *git, changelists
-		if *summarize || *xmlOutput {
-			err := cmd.client.DiffSummarize(ctx, left, right, options, func(summary client.DiffSummary) error {
-				name := summary.Path
-				if isURL(left.Target) && isURL(right.Target) {
-					root, _, err := client.SplitPegTarget(left.Target)
-					if err != nil {
-						return err
-					}
-					name = svnpath.URIJoin(root, summary.Path)
-				}
-				if *xmlOutput {
-					result.Paths = append(result.Paths, diffSummaryXMLPath{Kind: summary.Kind.String(), Item: diffItem(summary.NodeStatus, summary.TextModified), Props: propsItem(summary.PropertiesChanged), Path: name})
-				} else {
-					prop := ' '
-					if summary.PropertiesChanged {
-						prop = 'M'
-					}
-					item := summary.NodeStatus
-					if item == 'M' && !summary.TextModified {
-						item = ' '
-					}
-					fmt.Fprintf(cmd.stdout, "%c%c      %s\n", item, prop, name)
-				}
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-		} else if err := cmd.client.Diff(ctx, left, right, cmd.stdout, options); err != nil {
+	return nil
+}
+
+func (d *diffRun) target(ctx context.Context, target string) error {
+	left, right, err := d.sources(target)
+	if err != nil {
+		return err
+	}
+	if !d.summarize {
+		return d.cmd.client.Diff(ctx, left, right, d.cmd.stdout, d.options)
+	}
+	root := ""
+	if isURL(left.Target) && isURL(right.Target) {
+		root, _, err = client.SplitPegTarget(left.Target)
+		if err != nil {
 			return err
 		}
 	}
-	if *xmlOutput {
-		return writeXML(cmd.stdout, result)
+	return d.cmd.client.DiffSummarize(ctx, left, right, d.options, func(summary client.DiffSummary) error {
+		name := summary.Path
+		if root != "" {
+			name = svnpath.URIJoin(root, name)
+		}
+		d.printSummary(name, summary)
+		return nil
+	})
+}
+
+func (d *diffRun) sources(target string) (client.DiffTarget, client.DiffTarget, error) {
+	left := client.DiffTarget{Target: target, Revision: d.left}
+	right := client.DiffTarget{Target: target, Revision: d.right}
+	if isURL(target) && right.Revision.Kind == svn.RevisionWorking {
+		right.Revision.Kind = svn.RevisionHead
 	}
-	return nil
+	if d.old == "" {
+		return left, right, nil
+	}
+	if isURL(target) || filepath.IsAbs(target) {
+		return left, right, svn.ErrCLArgParsingError
+	}
+	left, err := client.DiffSource(d.old, target, left.Revision, d.explicitNew)
+	if err != nil {
+		return left, right, err
+	}
+	right, err = client.DiffSource(d.newer, target, right.Revision, true)
+	return left, right, err
+}
+
+func (d *diffRun) printSummary(name string, summary client.DiffSummary) {
+	if d.xml {
+		d.result.Paths = append(d.result.Paths, diffSummaryXMLPath{Kind: summary.Kind.String(), Item: diffItem(summary.NodeStatus, summary.TextModified), Props: propsItem(summary.PropertiesChanged), Path: name})
+		return
+	}
+	prop := ' '
+	if summary.PropertiesChanged {
+		prop = 'M'
+	}
+	item := summary.NodeStatus
+	if item == 'M' && !summary.TextModified {
+		item = ' '
+	}
+	fmt.Fprintf(d.cmd.stdout, "%c%c      %s\n", item, prop, name)
 }
 
 func parseRevisionRanges(value string) ([]svn.RevisionRange, error) {
