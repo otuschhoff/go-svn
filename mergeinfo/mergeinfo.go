@@ -10,14 +10,19 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
+// Inheritance selects where a mergeinfo lookup may take its value from.
 type Inheritance uint8
 
+// InheritanceExplicit considers only the path itself, InheritanceInherited falls back to the
+// nearest ancestor, and InheritanceNearestAncestor considers ancestors only.
 const (
 	InheritanceExplicit Inheritance = iota
 	InheritanceInherited
 	InheritanceNearestAncestor
 )
 
+// Range covers the revisions after Start up to and including End. Start is greater than End
+// in a reversed range.
 type Range struct {
 	Start       svn.Revnum
 	End         svn.Revnum
@@ -33,6 +38,7 @@ type Mergeinfo map[string]Rangelist
 // Catalog maps repository subpaths to their Mergeinfo properties.
 type Catalog map[string]Mergeinfo
 
+// Parse decodes an svn:mergeinfo property value and merges repeated paths.
 func Parse(value string) (Mergeinfo, error) {
 	result := make(Mergeinfo)
 	lineNumber := 0
@@ -62,31 +68,19 @@ func Parse(value string) (Mergeinfo, error) {
 	return result, nil
 }
 
+// ParseRangelist decodes a comma-separated list such as "3,5-8*". A trailing "*" marks a
+// non-inheritable range.
 func ParseRangelist(value string) (Rangelist, error) {
 	if strings.TrimSpace(value) == "" {
 		return nil, svn.NewError(svn.ErrMergeinfoParseError, "empty rangelist")
 	}
 	ranges := make(Rangelist, 0, strings.Count(value, ",")+1)
 	for field := range strings.SplitSeq(value, ",") {
-		field = strings.TrimSpace(field)
-		inheritable := !strings.HasSuffix(field, "*")
-		field = strings.TrimSuffix(field, "*")
-		first, last, paired := strings.Cut(field, "-")
-		start, err := parseRevision(first)
+		item, err := parseRange(strings.TrimSpace(field))
 		if err != nil {
 			return nil, err
 		}
-		end := start
-		if paired {
-			end, err = parseRevision(last)
-			if err != nil {
-				return nil, err
-			}
-			if end <= start {
-				return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Unable to parse reversed revision range '%s'", field))
-			}
-		}
-		ranges = append(ranges, Range{Start: start - 1, End: end, Inheritable: inheritable})
+		ranges = append(ranges, item)
 	}
 	for index, first := range ranges {
 		for _, second := range ranges[index+1:] {
@@ -98,6 +92,29 @@ func ParseRangelist(value string) (Rangelist, error) {
 	return Normalize(ranges), nil
 }
 
+func parseRange(field string) (Range, error) {
+	inheritable := !strings.HasSuffix(field, "*")
+	field = strings.TrimSuffix(field, "*")
+	first, last, paired := strings.Cut(field, "-")
+	start, err := parseRevision(first)
+	if err != nil {
+		return Range{}, err
+	}
+	end := start
+	if paired {
+		end, err = parseRevision(last)
+		if err != nil {
+			return Range{}, err
+		}
+		if end <= start {
+			return Range{}, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Unable to parse reversed revision range '%s'", field))
+		}
+	}
+	return Range{Start: start - 1, End: end, Inheritable: inheritable}, nil
+}
+
+// String encodes info as an svn:mergeinfo property value, sorted by path. Paths without
+// ranges are omitted.
 func String(info Mergeinfo) string {
 	paths := make([]string, 0, len(info))
 	for path := range info {
@@ -154,6 +171,7 @@ func (ranges Rangelist) String() string {
 	return string(buf)
 }
 
+// Normalize returns ranges sorted and coalesced, dropping empty, reversed and invalid ones.
 func Normalize(ranges Rangelist) Rangelist {
 	boundaries := make([]svn.Revnum, 0, len(ranges)*2)
 	for _, item := range ranges {
@@ -174,6 +192,7 @@ func Normalize(ranges Rangelist) Rangelist {
 	})
 }
 
+// MergeRangelists returns the union. A range is inheritable if either input says so.
 func MergeRangelists(first, second Rangelist) Rangelist {
 	boundaries := collectBoundaries(first, second)
 	return combine(boundaries, func(start, end svn.Revnum) (bool, bool) {
@@ -183,6 +202,8 @@ func MergeRangelists(first, second Rangelist) Rangelist {
 	})
 }
 
+// IntersectRangelists returns the revisions in both lists. With considerInheritance, only
+// those with equal inheritability.
 func IntersectRangelists(first, second Rangelist, considerInheritance bool) Rangelist {
 	boundaries := collectBoundaries(first, second)
 	return combine(boundaries, func(start, end svn.Revnum) (bool, bool) {
@@ -195,10 +216,13 @@ func IntersectRangelists(first, second Rangelist, considerInheritance bool) Rang
 	})
 }
 
-func DiffRangelists(from, to Rangelist, considerInheritance bool) (deleted, added Rangelist) {
+// DiffRangelists returns the ranges that to deletes from from, followed by those it adds.
+func DiffRangelists(from, to Rangelist, considerInheritance bool) (Rangelist, Rangelist) {
 	return RemoveRangelist(to, from, considerInheritance), RemoveRangelist(from, to, considerInheritance)
 }
 
+// RemoveRangelist returns whiteboard without the revisions in eraser. With
+// considerInheritance, ranges of different inheritability do not erase each other.
 func RemoveRangelist(eraser, whiteboard Rangelist, considerInheritance bool) Rangelist {
 	boundaries := collectBoundaries(eraser, whiteboard)
 	return combine(boundaries, func(start, end svn.Revnum) (bool, bool) {
@@ -211,6 +235,8 @@ func RemoveRangelist(eraser, whiteboard Rangelist, considerInheritance bool) Ran
 	})
 }
 
+// Reverse returns the ranges in reverse order with their endpoints swapped, as needed to
+// undo them.
 func Reverse(ranges Rangelist) Rangelist {
 	result := make(Rangelist, len(ranges))
 	for index := range ranges {
@@ -220,6 +246,7 @@ func Reverse(ranges Rangelist) Rangelist {
 	return result
 }
 
+// Inheritable returns the normalized ranges that apply to child paths.
 func Inheritable(ranges Rangelist) Rangelist {
 	result := make(Rangelist, 0, len(ranges))
 	for _, item := range Normalize(ranges) {
@@ -230,6 +257,7 @@ func Inheritable(ranges Rangelist) Rangelist {
 	return result
 }
 
+// ToRevs lists every revision covered by ranges in ascending order.
 func ToRevs(ranges Rangelist) []svn.Revnum {
 	var revisions []svn.Revnum
 	for _, item := range Normalize(ranges) {
@@ -240,14 +268,17 @@ func ToRevs(ranges Rangelist) []svn.Revnum {
 	return revisions
 }
 
+// Merge returns the union of first and second for every path.
 func Merge(first, second Mergeinfo) Mergeinfo {
 	return combineMergeinfo(first, second, MergeRangelists)
 }
 
+// Intersect applies IntersectRangelists to every path and drops empty results.
 func Intersect(first, second Mergeinfo, considerInheritance bool) Mergeinfo {
 	return combineMergeinfo(first, second, func(a, b Rangelist) Rangelist { return IntersectRangelists(a, b, considerInheritance) })
 }
 
+// Remove applies RemoveRangelist to every path and drops empty results.
 func Remove(eraser, whiteboard Mergeinfo, considerInheritance bool) Mergeinfo {
 	return combineMergeinfo(whiteboard, eraser, func(a, b Rangelist) Rangelist { return RemoveRangelist(b, a, considerInheritance) })
 }
@@ -274,10 +305,12 @@ func CombineForked(base, mine, theirs []byte) ([]byte, bool) {
 	return []byte(String(Remove(Merge(ld, rd), combined, true))), true
 }
 
-func Diff(from, to Mergeinfo, considerInheritance bool) (deleted, added Mergeinfo) {
+// Diff applies DiffRangelists to every path and drops empty results.
+func Diff(from, to Mergeinfo, considerInheritance bool) (Mergeinfo, Mergeinfo) {
 	return Remove(to, from, considerInheritance), Remove(from, to, considerInheritance)
 }
 
+// ReverseMergeinfo applies Reverse to every path.
 func ReverseMergeinfo(info Mergeinfo) Mergeinfo {
 	result := make(Mergeinfo, len(info))
 	for path, ranges := range info {
@@ -286,6 +319,7 @@ func ReverseMergeinfo(info Mergeinfo) Mergeinfo {
 	return result
 }
 
+// InheritableMergeinfo applies Inheritable to every path and drops empty results.
 func InheritableMergeinfo(info Mergeinfo) Mergeinfo {
 	result := make(Mergeinfo)
 	for path, ranges := range info {
@@ -296,6 +330,7 @@ func InheritableMergeinfo(info Mergeinfo) Mergeinfo {
 	return result
 }
 
+// MergeCatalogs returns the union of both catalogs without modifying either.
 func MergeCatalogs(first, second Catalog) Catalog {
 	result := cloneCatalog(first)
 	for path, info := range second {
