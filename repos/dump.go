@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -95,12 +96,7 @@ func (repository *Repository) dumpRevision(ctx context.Context, writer io.Writer
 			return err
 		}
 	}
-	paths := make([]string, 0, len(changes))
-	for nodePath := range changes {
-		paths = append(paths, nodePath)
-	}
-	slices.Sort(paths)
-	for _, nodePath := range paths {
+	for _, nodePath := range slices.Sorted(maps.Keys(changes)) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

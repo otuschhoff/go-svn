@@ -86,6 +86,13 @@ func (b *replay) driveRoot(ctx context.Context, editor delta.Editor, paths []str
 	return dir.Close(ctx)
 }
 
+func (b *replay) readable(ctx context.Context, name string) (bool, error) {
+	if b.authz == nil {
+		return true, nil
+	}
+	return b.authz(ctx, name)
+}
+
 // Ported from subversion/libsvn_repos/replay.c (1.15.0): get_relevant_changes.
 func (b *replay) relevantChanges(ctx context.Context) ([]string, error) {
 	changes, err := b.root.PathsChanged(ctx)
@@ -98,14 +105,12 @@ func (b *replay) relevantChanges(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 		name = strings.TrimPrefix(name, "/")
-		if b.authz != nil {
-			ok, err := b.authz(ctx, "/"+name)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
-			}
+		ok, err := b.readable(ctx, "/"+name)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
 		}
 		// Include changes to ancestors as well as descendants of the session path.
 		if !svnpath.RelpathIsAncestor(b.base, name) && !svnpath.RelpathIsAncestor(name, b.base) {
@@ -131,11 +136,8 @@ func (b *replay) copyFrom(ctx context.Context, c fs.PathChange) (replaySource, *
 		return replaySource{}, nil, err
 	}
 	src := replaySource{root, c.CopyFromPath}
-	if b.authz != nil {
-		ok, err := b.authz(ctx, src.name)
-		if err != nil || !ok {
-			return src, nil, err
-		}
+	if ok, err := b.readable(ctx, src.name); err != nil || !ok {
+		return src, nil, err
 	}
 	if c.CopyFromRev < b.low || !svnpath.RelpathIsAncestor(b.base, strings.TrimPrefix(src.name, "/")) {
 		return src, nil, nil
@@ -188,11 +190,8 @@ func (b *replay) sourceFor(name, to string) replaySource {
 
 // A deletion under a copy must have been readable at the source (#4121).
 func (b *replay) deleteEntry(ctx context.Context, parent delta.DirEditor, name string, src replaySource) error {
-	if b.authz != nil {
-		readable, err := b.authz(ctx, src.name)
-		if err != nil || !readable {
-			return err
-		}
+	if ok, err := b.readable(ctx, src.name); err != nil || !ok {
+		return err
 	}
 	return parent.DeleteEntry(ctx, name, svn.InvalidRevnum)
 }
@@ -315,11 +314,8 @@ func (b *replay) addChild(ctx context.Context, dir delta.DirEditor, child string
 		return nil
 	}
 	to := "/" + child
-	if b.authz != nil {
-		ok, err := b.authz(ctx, to)
-		if err != nil || !ok {
-			return err
-		}
+	if ok, err := b.readable(ctx, to); err != nil || !ok {
+		return err
 	}
 	if kind == svn.NodeFile {
 		file, err := dir.AddFile(ctx, child, nil)

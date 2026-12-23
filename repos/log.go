@@ -373,24 +373,37 @@ func (walk *logWalk) reduceSearch(source string, span mergeinfo.Range) (svn.Revn
 	return low, high
 }
 
+type mergeEvent struct {
+	source             string
+	subtractive, enter bool
+}
+
+func (e mergeEvent) apply(active map[string]struct{}) {
+	if e.enter {
+		active[e.source] = struct{}{}
+	} else {
+		delete(active, e.source)
+	}
+}
+
+// mergeEvents lists, per range boundary, the sources whose merged range starts or ends there.
+type mergeEvents map[svn.Revnum][]mergeEvent
+
+func (events mergeEvents) add(source string, ranges mergeinfo.Rangelist, subtractive bool) {
+	for _, span := range ranges {
+		events[span.End] = append(events[span.End], mergeEvent{source, subtractive, true})
+		events[span.Start] = append(events[span.Start], mergeEvent{source, subtractive, false})
+	}
+}
+
 // libsvn_repos/log.c: combine_mergeinfo_path_lists, handle_merged_revisions.
 // Search one band at a time: a newer revision may recursively merge a
 // lower band before we reach it. Do not mark that band processed yet.
 func (walk *logWalk) sendChildren(ctx context.Context, merged map[string]mergeinfoChange) error {
-	type event struct {
-		source             string
-		subtractive, enter bool
-	}
-	events := make(map[svn.Revnum][]event)
-	addEvents := func(source string, ranges mergeinfo.Rangelist, subtractive bool) {
-		for _, span := range ranges {
-			events[span.End] = append(events[span.End], event{source, subtractive, true})
-			events[span.Start] = append(events[span.Start], event{source, subtractive, false})
-		}
-	}
+	events := make(mergeEvents)
 	for source, delta := range merged {
-		addEvents(source, delta.added, false)
-		addEvents(source, delta.deleted, true)
+		events.add(source, delta.added, false)
+		events.add(source, delta.deleted, true)
 	}
 	bounds := slices.Sorted(maps.Keys(events))
 	addedActive := make(map[string]struct{})
@@ -405,11 +418,7 @@ func (walk *logWalk) sendChildren(ctx context.Context, merged map[string]mergein
 			if e.subtractive {
 				active = deletedActive
 			}
-			if e.enter {
-				active[e.source] = struct{}{}
-			} else {
-				delete(active, e.source)
-			}
+			e.apply(active)
 		}
 		if err := walk.sendBand(ctx, span, addedActive, false); err != nil {
 			return err
