@@ -98,7 +98,7 @@ func (b binaryBlock) apply(src string) (string, error) {
 			}
 			i := len(b.data) - r.Len()
 			out.Write(b.data[i : i+int(op)])
-			r.Seek(int64(op), io.SeekCurrent)
+			_, _ = r.Seek(int64(op), io.SeekCurrent)
 		} else {
 			// Copy has four optional offset bytes followed by three optional length bytes.
 			var args [8]byte

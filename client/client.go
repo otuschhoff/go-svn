@@ -5,19 +5,21 @@ import (
 	"errors"
 
 	"github.com/otuschhoff/go-svn/ra"
-	_ "github.com/otuschhoff/go-svn/ra/ralocal"
+	_ "github.com/otuschhoff/go-svn/ra/ralocal" // registers its URL schemes
 	"github.com/otuschhoff/go-svn/radav"
-	_ "github.com/otuschhoff/go-svn/rasvn"
+	_ "github.com/otuschhoff/go-svn/rasvn" // registers its URL schemes
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+// Client runs Subversion operations on working copies and repositories.
 type Client struct {
 	Callbacks *ra.Callbacks
 }
 
+// New returns a client that uses callbacks, which may be nil.
 func New(callbacks *ra.Callbacks) *Client { return &Client{Callbacks: callbacks} }
 
 func (client *Client) notify(event notify.Notify) {
@@ -43,7 +45,7 @@ func (client *Client) openBelow(ctx context.Context, anchor, child string) (ra.S
 		return nil, err
 	}
 	if err := session.Reparent(ctx, anchor); err != nil {
-		session.Close()
+		_ = session.Close()
 		return nil, err
 	}
 	return session, nil
@@ -56,7 +58,7 @@ func (client *Client) openWorkingCopy(ctx context.Context, targetPath string) (*
 	}
 	info, err := database.Info(ctx, database.RootPath())
 	if err != nil {
-		database.Close()
+		_ = database.Close()
 		return nil, nil, err
 	}
 	session, _, err := ra.Open(ctx, info.URL, client.Callbacks)
@@ -66,7 +68,7 @@ func (client *Client) openWorkingCopy(ctx context.Context, targetPath string) (*
 		}
 	}
 	if err != nil {
-		database.Close()
+		_ = database.Close()
 		return nil, nil, err
 	}
 	return database, session, nil

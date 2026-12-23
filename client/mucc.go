@@ -21,8 +21,10 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+// ActionKind is the type of an Action.
 type ActionKind uint8
 
+// The kinds of Action that Client.Mucc accepts.
 const (
 	ActionMkdir ActionKind = iota + 1
 	ActionPut
@@ -31,6 +33,7 @@ const (
 	ActionSetProperty
 )
 
+// Action is one repository change of Client.Mucc.
 type Action struct {
 	Kind          ActionKind
 	Path          string
@@ -45,6 +48,7 @@ type Action struct {
 	RequireNew    bool
 }
 
+// MuccOptions controls Client.Mucc.
 type MuccOptions struct {
 	RevisionProperties svn.Props
 	BaseRevision       svn.Revnum
@@ -59,6 +63,7 @@ type muccNode struct {
 
 var errCommitMissingRevInfo = errors.New("commit completed without revision information")
 
+// Mucc applies several repository changes in one commit.
 func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []Action, options MuccOptions) (*ra.CommitInfo, error) {
 	return client.mucc(ctx, repositoryURL, actions, options, nil)
 }
@@ -71,7 +76,7 @@ func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []
 	if err != nil {
 		return nil, err
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	root, err := session.RepositoryRoot(ctx)
 	if err != nil {
 		return nil, err
@@ -354,6 +359,7 @@ func sendMuccActionContent(ctx context.Context, file delta.FileEditor, action Ac
 	return nil
 }
 
+// MkdirURL creates repository directories in one commit.
 func (client *Client) MkdirURL(ctx context.Context, repositoryURL string, paths []string, parents bool, revprops svn.Props) (*ra.CommitInfo, error) {
 	actions := make([]Action, 0, len(paths))
 	seen := make(map[string]bool)
@@ -384,7 +390,7 @@ func (client *Client) ResolveCommitURL(ctx context.Context, value string) (strin
 	if err != nil {
 		return "", "", svn.InvalidRevnum, err
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	root, err := session.RepositoryRoot(ctx)
 	if err != nil {
 		return "", "", svn.InvalidRevnum, err
@@ -409,7 +415,7 @@ func (client *Client) openEditorSession(ctx context.Context, anchor, change stri
 		return nil, err
 	}
 	if u := redirectedURL(session); u != "" {
-		session.Close()
+		_ = session.Close()
 		return nil, svn.NewError(svn.ErrRASessionURLMismatch, fmt.Sprintf("Repository moved permanently to '%s'", u))
 	}
 	return session, nil
@@ -451,6 +457,7 @@ func (client *Client) DeleteURLs(ctx context.Context, targets []string, revprops
 	return nil
 }
 
+// DeleteURL deletes repository paths in one commit.
 func (client *Client) DeleteURL(ctx context.Context, repositoryURL string, paths []string, revision svn.Revnum, revprops svn.Props) (*ra.CommitInfo, error) {
 	actions := make([]Action, len(paths))
 	for index, name := range paths {
@@ -459,10 +466,12 @@ func (client *Client) DeleteURL(ctx context.Context, repositoryURL string, paths
 	return client.Mucc(ctx, repositoryURL, actions, MuccOptions{RevisionProperties: revprops, BaseRevision: revision})
 }
 
+// CopyURL copies a path within the repository in one commit.
 func (client *Client) CopyURL(ctx context.Context, repositoryURL, source, destination string, revision svn.Revnum, kind svn.NodeKind, revprops svn.Props) (*ra.CommitInfo, error) {
 	return client.CopyURLWithOptions(ctx, repositoryURL, source, destination, revision, kind, CopyURLOptions{RevisionProperties: revprops})
 }
 
+// CopyURLOptions controls copies in the repository.
 type CopyURLOptions struct {
 	AllowMixedRevisions bool // Local moves only; mixed trees become copy plus delete.
 	RevisionProperties  svn.Props
@@ -470,6 +479,7 @@ type CopyURLOptions struct {
 	IgnoreExternals     bool
 }
 
+// CopyURLWithOptions is CopyURL with options.
 func (client *Client) CopyURLWithOptions(ctx context.Context, repositoryURL, source, destination string, revision svn.Revnum, kind svn.NodeKind, options CopyURLOptions) (*ra.CommitInfo, error) {
 	actions := []Action{{Kind: ActionCopy, Path: destination, Source: source, Revision: revision, NodeKind: kind}}
 	if options.PinExternals && kind == svn.NodeDir {
@@ -544,7 +554,7 @@ func (client *Client) pinDefinitions(ctx context.Context, value []byte, root, de
 				return nil, err
 			}
 			rev, err = session.LatestRevision(ctx)
-			session.Close()
+			_ = session.Close()
 			if err != nil {
 				return nil, err
 			}
@@ -578,7 +588,7 @@ func checkedOutExternal(ctx context.Context, p string) (svn.Revnum, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	info, err := db.Info(ctx, p)
 	if err != nil || !info.FileExternal && info.Path != db.RootPath() {
 		return 0, fail("not checked out")
@@ -609,7 +619,7 @@ func (client *Client) workingPins(ctx context.Context, src, dst string) ([]Actio
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base, err := filepath.Abs(src)
 	if err != nil {
 		return nil, err
@@ -641,6 +651,7 @@ func quoteExternalField(value string) string {
 	return `"` + strings.ReplaceAll(value, `"`, `\"`) + `"`
 }
 
+// MoveURL moves a path within the repository in one commit.
 func (client *Client) MoveURL(ctx context.Context, repositoryURL, source, destination string, revision svn.Revnum, kind svn.NodeKind, revprops svn.Props) (*ra.CommitInfo, error) {
 	actions := []Action{{Kind: ActionDelete, Path: source, Revision: revision}, {Kind: ActionCopy, Path: destination, Source: source, Revision: revision, NodeKind: kind}}
 	return client.Mucc(ctx, repositoryURL, actions, MuccOptions{RevisionProperties: revprops, BaseRevision: revision})

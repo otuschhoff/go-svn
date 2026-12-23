@@ -18,11 +18,13 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+// InfoOptions selects the peg and operative revisions of a target.
 type InfoOptions struct {
 	PegRevision svn.Revision
 	Revision    svn.Revision
 }
 
+// Info describes a node in a repository or working copy.
 type Info struct {
 	Path              string
 	URL               string
@@ -294,7 +296,7 @@ func (client *Client) WorkingInfo(ctx context.Context, target string) (*Info, er
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	w, err := db.InfoIncludingConflicts(ctx, target)
 	if err != nil {
 		return nil, err
@@ -316,7 +318,7 @@ func (client *Client) WalkInfo(ctx context.Context, target string, revision svn.
 		if err != nil {
 			return err
 		}
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		err = db.WalkInfo(ctx, base, depth, func(w *wc.Info) error {
 			info, err := workingInfo(ctx, db, w)
 			if err != nil {

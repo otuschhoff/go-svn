@@ -667,7 +667,7 @@ func (database *Database) installPristine(ctx context.Context, source string, sh
 		return fmt.Errorf("create pristine dir: %w", err)
 	}
 	destination := filepath.Join(directory, hexValue+".svn-base")
-	if _, err := os.Stat(destination); errors.Is(err, os.ErrNotExist) { //nolint:gosec // hexValue is a validated SHA-1 hex digest
+	if _, err := os.Stat(destination); errors.Is(err, os.ErrNotExist) {
 		if err = copyFile(source, destination, 0o444); err != nil {
 			return err
 		}

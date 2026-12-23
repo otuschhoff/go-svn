@@ -22,7 +22,7 @@ func (c *Client) Layout(ctx context.Context, target string, visit func(LayoutIte
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	root, err := db.BaseInfo(ctx, target)
 	if err != nil {
 		return err

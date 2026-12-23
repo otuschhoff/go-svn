@@ -80,7 +80,7 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	r := patchRun{options, db, root, map[string]bool{}, map[string]bool{}}
 	for _, p := range patches {
 		if err := ctx.Err(); err != nil {
@@ -182,20 +182,20 @@ func (r *patchRun) obstructed(ctx context.Context, path string, p filePatch) err
 	if err != nil {
 		return r.skip(path, "obstructed")
 	}
-	real, ok := r.resolve(filepath.Join(parent, filepath.Base(path)), 0)
-	if !ok || real == path {
+	actual, ok := r.resolve(filepath.Join(parent, filepath.Base(path)), 0)
+	if !ok || actual == path {
 		return r.skip(path, "obstructed")
 	}
-	for _, f := range []string{path, real} {
+	for _, f := range []string{path, actual} {
 		info, err := r.db.Info(ctx, f)
 		if err != nil || info.Kind != svn.NodeFile || info.Schedule != wc.ScheduleNormal || info.Conflict != nil {
 			return r.skip(path, "obstructed")
 		}
 	}
-	if st, e := os.Lstat(real); e != nil || !st.Mode().IsRegular() {
+	if st, e := os.Lstat(actual); e != nil || !st.Mode().IsRegular() {
 		return r.skip(path, "obstructed")
 	}
-	p.old, p.new = real, real
+	p.old, p.new = actual, actual
 	child := *r
 	child.Strip = 0
 	child.Notify = func(n notify.Notify) { n.Path = path; r.send(n) }
@@ -543,7 +543,7 @@ func installPatched(path, data string, mode os.FileMode, link bool) error {
 		return err
 	}
 	tmp := f.Name()
-	defer os.Remove(tmp)
+	defer func() { _ = os.Remove(tmp) }()
 	if link {
 		if err = f.Close(); err == nil {
 			err = os.Remove(tmp)

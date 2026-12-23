@@ -20,6 +20,7 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+// ExportOptions controls Client.Export.
 type ExportOptions struct {
 	Depth *svn.Depth // nil exports the full tree.
 	InfoOptions
@@ -456,14 +457,14 @@ func (client *Client) exportWorkingTree(ctx context.Context, db *wc.Database, ro
 			return err
 		}
 		if nested.RootPath() != src {
-			nested.Close()
+			_ = nested.Close()
 			continue
 		}
 		info, err := nested.Info(ctx, src)
 		if err == nil {
 			err = client.exportWorkingTree(ctx, nested, info, filepath.Join(destination, rel), options)
 		}
-		nested.Close()
+		_ = nested.Close()
 		if err != nil {
 			return err
 		}

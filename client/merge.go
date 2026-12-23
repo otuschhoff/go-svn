@@ -23,6 +23,7 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+// MergeOptions controls the merge operations.
 type MergeOptions struct {
 	ExternalDiff3       string // Explicitly trusted executable, run without a shell.
 	Ranges              []svn.RevisionRange
@@ -77,7 +78,7 @@ func (client *Client) automaticMerge(ctx context.Context, source, target string,
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if err := requireSingleRevision(ctx, db, target, svn.DepthInfinity); err != nil {
 		return err
 	}
@@ -124,13 +125,14 @@ func (client *Client) automaticMerge(ctx context.Context, source, target string,
 	return m.drive(ctx, client, a, b, false)
 }
 
+// MergeTwoSources applies the differences between left and right to targetPath.
 func (client *Client) MergeTwoSources(ctx context.Context, left, right DiffTarget, targetPath string, options MergeOptions) error {
 	options.Notify = client.combineNotify(options.Notify)
 	database, err := wc.Open(ctx, targetPath, wc.Options{Callbacks: client.Callbacks, Writable: true})
 	if err != nil {
 		return err
 	}
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 	if !options.AllowMixedRevisions {
 		if err := requireSingleRevision(ctx, database, targetPath, options.Depth); err != nil {
 			return err
@@ -218,6 +220,7 @@ func (client *Client) mergeSource(ctx context.Context, source, target string) (s
 	return strings.TrimSuffix(info.RepositoryRoot, "/") + source[1:], nil
 }
 
+// Merge applies changes of source to targetPath: the given ranges, or all that are missing.
 func (client *Client) Merge(ctx context.Context, source, targetPath string, options MergeOptions) error {
 	options.Notify = client.combineNotify(options.Notify)
 	source, err := client.mergeSource(ctx, source, targetPath)
@@ -235,7 +238,7 @@ func (client *Client) mergeRanges(ctx context.Context, source, targetPath string
 	if err != nil {
 		return err
 	}
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 	if !options.AllowMixedRevisions {
 		if err := requireSingleRevision(ctx, database, targetPath, options.Depth); err != nil {
 			return err
@@ -989,7 +992,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 					if err != nil {
 						return err
 					}
-					defer os.RemoveAll(dir)
+					defer func() { _ = os.RemoveAll(dir) }()
 					link := filepath.Join(dir, "link")
 					if err := os.Symlink(target, link); err != nil {
 						return err

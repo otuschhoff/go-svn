@@ -60,7 +60,7 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 			if err != nil {
 				return against, err
 			}
-			defer options.Session.Close()
+			defer func() { _ = options.Session.Close() }()
 		}
 		if revision.Kind == svn.RevisionUnspecified {
 			revision.Kind = svn.RevisionHead
@@ -104,7 +104,7 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 				if err != nil {
 					break
 				}
-				defer external.Close()
+				defer func() { _ = external.Close() }()
 				if external.RootPath() == db.RootPath() {
 					break
 				}
@@ -180,7 +180,7 @@ func (client *Client) catBase(ctx context.Context, name string, destination io.W
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	info, err := db.Info(ctx, name)
 	if err != nil {
 		return err
@@ -207,6 +207,7 @@ func (client *Client) catBase(ctx context.Context, name string, destination io.W
 	return props.Translate(base, destination, eol, keywords, true, true)
 }
 
+// CatOptions controls Client.Cat.
 type CatOptions struct {
 	InfoOptions
 	IgnoreKeywords bool
@@ -292,6 +293,7 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 	return props.Translate(&contents, destination, eol, keywords, true, true)
 }
 
+// ListOptions controls Client.List.
 type ListOptions struct {
 	InfoOptions
 	Depth            svn.Depth
@@ -301,6 +303,7 @@ type ListOptions struct {
 	IncludeExternals bool
 }
 
+// ListEntry is one node that Client.List reports.
 type ListEntry struct {
 	Path                              string
 	URL                               string
@@ -309,6 +312,7 @@ type ListEntry struct {
 	ExternalParentURL, ExternalTarget string
 }
 
+// List reports the directory entries of a target.
 func (client *Client) List(ctx context.Context, targetValue string, options ListOptions, callback func(ListEntry) error) error {
 	return client.list(ctx, targetValue, options, callback, make(map[string]bool))
 }
@@ -405,10 +409,10 @@ func (client *Client) list(ctx context.Context, targetValue string, options List
 		if !svnutf.Matches(patterns, name) {
 			return nil
 		}
-		copy := *entry
-		copy.Path = name
+		item := *entry
+		item.Path = name
 		rel, _ := svnpath.URISkipAncestor(target.repositoryRoot, url)
-		return callback(ListEntry{Path: name, URL: url, Entry: copy, Lock: locks[rel]})
+		return callback(ListEntry{Path: name, URL: url, Entry: item, Lock: locks[rel]})
 	})
 	if err != nil {
 		return err
@@ -470,6 +474,7 @@ func (target *resolvedTarget) listChildren(ctx context.Context, patterns []strin
 	})
 }
 
+// LogOptions controls Client.Log.
 type LogOptions struct {
 	InfoOptions
 	Ranges               []svn.RevisionRange
@@ -620,6 +625,7 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 	return nil
 }
 
+// PropertyOptions controls Client.PropList and Client.PropGet.
 type PropertyOptions struct {
 	InfoOptions
 	Depth svn.Depth
@@ -645,7 +651,7 @@ func (client *Client) WalkTargets(ctx context.Context, value string, revision sv
 		if err != nil {
 			return err
 		}
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		if _, err = db.Info(ctx, value); err != nil {
 			return err
 		}
@@ -685,7 +691,7 @@ func (client *Client) InheritedProperties(ctx context.Context, value string, rev
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	info, err := db.Info(ctx, value)
 	if err != nil {
 		return nil, err
@@ -719,6 +725,7 @@ func (client *Client) InheritedProperties(ctx context.Context, value string, rev
 	return items, nil
 }
 
+// PropList returns the properties of a target.
 func (client *Client) PropList(ctx context.Context, targetValue string, options PropertyOptions) (svn.Props, error) {
 	return client.readProperties(ctx, targetValue, options, false)
 }
@@ -729,7 +736,7 @@ func (client *Client) readProperties(ctx context.Context, targetValue string, op
 		if err != nil {
 			return nil, err
 		}
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		layer := wc.PropertiesWorking
 		if options.Base || options.Revision.Kind == svn.RevisionBase {
 			layer = wc.PropertiesBase
@@ -762,6 +769,7 @@ func (client *Client) readProperties(ctx context.Context, targetValue string, op
 	return nil, svn.NewError(svn.ErrNodeUnknownKind, fmt.Sprintf("Unknown node kind for '%s'", target.url))
 }
 
+// PropGet returns one property of a target and reports whether it is set.
 func (client *Client) PropGet(ctx context.Context, targetValue, name string, options PropertyOptions) ([]byte, bool, error) {
 	properties, err := client.readProperties(ctx, targetValue, options, true)
 	if err != nil {
@@ -781,6 +789,7 @@ func (client *Client) ResolveRevision(ctx context.Context, value string, rev svn
 	return resolveRARevision(ctx, target.session, rev)
 }
 
+// RevisionProperties returns the properties of a revision.
 func (client *Client) RevisionProperties(ctx context.Context, targetValue string, revision svn.Revision) (svn.Props, error) {
 	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{})
 	if err != nil {
@@ -794,6 +803,7 @@ func (client *Client) RevisionProperties(ctx context.Context, targetValue string
 	return target.session.RevProps(ctx, n)
 }
 
+// SetRevisionProperty sets a revision property. Without force it checks oldValue first.
 func (client *Client) SetRevisionProperty(ctx context.Context, targetValue string, revision svn.Revision, name string, value, oldValue []byte, force bool) error {
 	if force {
 		return client.ChangeRevisionProperty(ctx, targetValue, revision, name, value, nil, true)
@@ -834,6 +844,7 @@ func (client *Client) ChangeRevisionProperty(ctx context.Context, targetValue st
 	return nil
 }
 
+// Mergeinfo returns the mergeinfo of a target by repository path.
 func (client *Client) Mergeinfo(ctx context.Context, targetValue string, revision svn.Revision, inheritance mergeinfo.Inheritance, includeDescendants bool) (map[string]mergeinfo.Mergeinfo, error) {
 	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{Revision: revision})
 	if err != nil {
@@ -843,6 +854,7 @@ func (client *Client) Mergeinfo(ctx context.Context, targetValue string, revisio
 	return target.session.GetMergeinfo(ctx, []string{target.path}, target.revision, inheritance, includeDescendants)
 }
 
+// MergeinfoRevisions returns the revisions of source that are merged into target, or eligible for it.
 func (client *Client) MergeinfoRevisions(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum) ([]svn.Revnum, error) {
 	return client.mergeinfoRevisions(ctx, sourceValue, targetValue, revision, showMerged, start, end, false, nil)
 }
@@ -1043,6 +1055,7 @@ func (client *Client) mergeinfoCatalog(ctx context.Context, target *resolvedTarg
 	return catalog, err
 }
 
+// MergeinfoLog reports the log entries of the merged or eligible revisions from source to target.
 func (client *Client) MergeinfoLog(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum, callback func(*svn.LogEntry) error) error {
 	return client.MergeinfoLogDepth(ctx, sourceValue, targetValue, revision, showMerged, start, end, svn.DepthEmpty, callback)
 }

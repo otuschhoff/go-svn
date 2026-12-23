@@ -268,7 +268,7 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 	if err != nil {
 		return err
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	externalOptions := options
 	externalOptions.SetDepth = nil
 	externalOptions.Depth = svn.DepthInfinity
@@ -279,7 +279,7 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 		if err != nil {
 			return err
 		}
-		defer database.Close()
+		defer func() { _ = database.Close() }()
 		info, err := database.Info(ctx, destination)
 		if err != nil {
 			return err
@@ -325,6 +325,6 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 	if err != nil {
 		return err
 	}
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 	return client.processExternals(ctx, database, destination, externalOptions, visited, false)
 }

@@ -45,10 +45,12 @@ func (client *Client) WorkingCopyFormat(version string) (int, error) {
 	return wc.CurrentFormat, nil
 }
 
+// Upgrade converts a working copy to the current format.
 func (client *Client) Upgrade(ctx context.Context, targetPath string) error {
 	return client.UpgradeTo(ctx, targetPath, "", nil)
 }
 
+// UpgradeTo converts a working copy to the format of a Subversion version and reports each path.
 func (client *Client) UpgradeTo(ctx context.Context, targetPath, version string, notify func(string, bool)) error {
 	format, err := client.WorkingCopyFormat(version)
 	if err != nil {
