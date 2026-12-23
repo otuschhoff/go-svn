@@ -1,6 +1,7 @@
 package dav
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -97,9 +98,9 @@ func (q *request) sendDelta(base resource, w delta.WindowHandler) error {
 		return svn.ErrFSNotFound
 	}
 	src := q.fulltext(base)
-	defer src.Close()
+	defer func() { _ = src.Close() }()
 	dst := q.fulltext(q.resource)
-	defer dst.Close()
+	defer func() { _ = dst.Close() }()
 	_, e = delta.SendStream(src, dst, w)
 	return e
 }
@@ -169,10 +170,7 @@ func (h *Handler) parentIndex(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		dir := filepath.Join(h.ParentPath, d.Name())
-		if info, e := os.Stat(dir); e != nil || !info.IsDir() {
-			continue
-		}
-		if !h.parentEntryAllowed(ctx, dir, d.Name(), user) {
+		if info, e := os.Stat(dir); e != nil || !info.IsDir() || !h.parentEntryAllowed(ctx, dir, d.Name(), user) {
 			continue
 		}
 		fmt.Fprintf(w, "  <li><a href=\"%s/\">%s/</a></li>\n", escape(uri(d.Name())), escape(d.Name()))
@@ -239,53 +237,45 @@ func (q *request) get() error {
 		q.w.WriteHeader(http.StatusConflict)
 		return nil
 	}
-	h := q.w.Header()
 	query := q.r.URL.Query()
-	n := query.Get("p")
-	if n != "" {
-		peg, e := revision(n)
+	peg := query.Get("p")
+	if peg != "" {
+		rev, e := revision(peg)
 		if e != nil {
 			return e
 		}
-		q.rev = peg
+		q.rev = rev
 	}
 	if query.Has("r") {
-		work, e := revision(query.Get("r"))
-		if e != nil || work > q.rev {
-			return svn.ErrIncorrectParams
-		}
-		if work < q.rev {
-			locations, e := q.GetLocations(q.ctx, q.name, q.rev, []svn.Revnum{work})
-			if e != nil {
-				return e
-			}
-			loc, ok := locations[work]
-			if !ok {
-				return svn.ErrFSNotFound
-			}
-			status := http.StatusFound
-			if n != "" {
-				status = http.StatusMovedPermanently
-			}
-			encodedLoc := path.Clean("/" + q.root + "/" + uri(strings.TrimPrefix(loc, "/")))
-			to := fmt.Sprintf("%s?p=%d", encodedLoc, work)
-			if query.Get("kw") == "1" {
-				to += "&kw=1"
-			}
-			if !isValidRedirect(to, "") {
-				return svn.ErrIncorrectParams
-			}
-			http.Redirect(q.w, q.r, to, status)
-			return nil
+		if redirected, e := q.redirectRevision(query); e != nil || redirected {
+			return e
 		}
 	}
 	d, props, _, e := q.node(q.name)
 	if e != nil {
 		return e
 	}
+	q.setNodeHeaders(d, peg != "")
+	if q.r.Header.Get("If-None-Match") == q.w.Header().Get("ETag") {
+		q.w.WriteHeader(http.StatusNotModified)
+		return nil
+	}
+	if d.Kind == svn.NodeDir {
+		return q.getDir(peg)
+	}
+	if base := q.r.Header.Get(davxml.DeltaBase); base != "" {
+		if sent, deltaErr := q.getDelta(base); deltaErr != nil || sent {
+			return deltaErr
+		}
+	}
+	return q.getFile(d, props, query.Get("kw") == "1")
+}
+
+func (q *request) setNodeHeaders(d *svn.Dirent, pegged bool) {
+	h := q.w.Header()
 	h.Set("Cache-Control", "max-age=0")
 	// mod_dav_svn/repos.c:3199-3217: listings include dynamic, authz-filtered data.
-	if d.Kind == svn.NodeFile && (q.kind != "" || n != "") {
+	if d.Kind == svn.NodeFile && (q.kind != "" || pegged) {
 		h.Set("Cache-Control", "max-age=604800")
 	}
 	if q.kind == "" && !d.Time.IsZero() {
@@ -293,129 +283,183 @@ func (q *request) get() error {
 	}
 	h.Set("ETag", etag(d, q.name))
 	h.Set("Accept-Ranges", "bytes")
-	if q.r.Header.Get("If-None-Match") == h.Get("ETag") {
-		q.w.WriteHeader(http.StatusNotModified)
+}
+
+// redirectRevision sends the client to the path the node had in the older revision r.
+// It reports false when r is the peg revision, so there is nothing to redirect.
+func (q *request) redirectRevision(query url.Values) (bool, error) {
+	work, e := revision(query.Get("r"))
+	if e != nil || work > q.rev {
+		return false, svn.ErrIncorrectParams
+	}
+	if work == q.rev {
+		return false, nil
+	}
+	locations, e := q.GetLocations(q.ctx, q.name, q.rev, []svn.Revnum{work})
+	if e != nil {
+		return false, e
+	}
+	loc, ok := locations[work]
+	if !ok {
+		return false, svn.ErrFSNotFound
+	}
+	status := http.StatusFound
+	if query.Get("p") != "" {
+		status = http.StatusMovedPermanently
+	}
+	encodedLoc := path.Clean("/" + q.root + "/" + uri(strings.TrimPrefix(loc, "/")))
+	to := fmt.Sprintf("%s?p=%d", encodedLoc, work)
+	if query.Get("kw") == "1" {
+		to += "&kw=1"
+	}
+	if !isValidRedirect(to, "") {
+		return false, svn.ErrIncorrectParams
+	}
+	http.Redirect(q.w, q.r, to, status)
+	return true, nil
+}
+
+// getDir lists a directory. Links keep the peg revision of the request.
+func (q *request) getDir(peg string) error {
+	if !strings.HasSuffix(q.r.URL.Path, "/") {
+		redirectDir(q.w, q.r)
 		return nil
 	}
-	if d.Kind == svn.NodeDir {
-		if !strings.HasSuffix(q.r.URL.Path, "/") {
-			redirectDir(q.w, q.r)
-			return nil
-		}
-		b := acquireBuffer()
-		defer releaseBuffer(b)
-		title := fmt.Sprintf("%s - Revision %d: /%s", escape(q.repo), q.rev, escape(q.name))
-		children, _, _, e := q.GetDir(q.ctx, q.name, q.rev, svn.DirentKind)
-		if e != nil {
-			return e
-		}
-		typ := q.indexType()
-		xmlListing := q.indexXSLT != ""
-		if xmlListing {
-			fmt.Fprintf(b, `<?xml version="1.0"?>
+	children, _, _, e := q.GetDir(q.ctx, q.name, q.rev, svn.DirentKind)
+	if e != nil {
+		return e
+	}
+	query := ""
+	if peg != "" {
+		query = "?p=" + peg
+	}
+	b := acquireBuffer()
+	defer releaseBuffer(b)
+	if q.indexXSLT != "" {
+		q.writeXMLIndex(b, children, query)
+	} else {
+		q.writeHTMLIndex(b, children, query)
+	}
+	q.w.Header().Set("Vary", "Accept-Encoding")
+	q.send(http.StatusOK, q.indexType(), b)
+	return nil
+}
+
+func (q *request) writeXMLIndex(b *bytes.Buffer, children []svn.Dirent, query string) {
+	fmt.Fprintf(b, `<?xml version="1.0"?>
 <?xml-stylesheet type="text/xsl" href="%s"?>
 %s<svn version="1.15.0 (r1937767)"
      href="https://subversion.apache.org/">
   <index rev="%d" path="/%s" base="%s">
 `, escape(q.indexXSLT), indexDTD, q.rev, escape(q.name), escape(q.repo))
-		} else {
-			fmt.Fprintf(b, "<html><head><title>%s</title></head>\n<body>\n <h2>%s</h2>\n <ul>\n", title, title)
-		}
-		if q.name != "" || q.root != "" {
-			up := "../"
-			if n != "" {
-				up += "?p=" + n
-			}
-			if xmlListing {
-				fmt.Fprintf(b, "    <updir href=\"%s\"/>\n", up)
-			} else {
-				fmt.Fprintf(b, "  <li><a href=\"%s\">..</a></li>\n", up)
-			}
-		}
-		for _, c := range children {
-			label := c.Path
-			if c.Kind == svn.NodeDir {
-				label += "/"
-			}
-			link := uri(label)
-			if n != "" {
-				link += "?p=" + n
-			}
-			if xmlListing {
-				fmt.Fprintf(b, "    <%s name=\"%s\" href=\"%s\" />\n", c.Kind, escape(c.Path), escape(link))
-			} else {
-				fmt.Fprintf(b, "  <li><a href=\"%s\">%s</a></li>\n", escape(link), escape(label))
-			}
-		}
-		if xmlListing {
-			b.WriteString("  </index>\n</svn>\n")
-		} else if q.hideSignature {
-			b.WriteString(" </ul>\n</body></html>")
-		} else {
-			b.WriteString(" </ul>\n <hr noshade><em>Powered by <a href=\"https://subversion.apache.org/\">Apache Subversion</a> version 1.15.0 (r1937767).</em>\n</body></html>")
-		}
-		h.Set("Vary", "Accept-Encoding")
-		q.send(http.StatusOK, typ, b)
-		return nil
+	if q.name != "" || q.root != "" {
+		fmt.Fprintf(b, "    <updir href=\"../%s\"/>\n", query)
 	}
-	if base := q.r.Header.Get(davxml.DeltaBase); base != "" {
-		p, err := q.relative(base)
-		if err != nil {
-			return err
-		}
-		a, err := parseResource(p, "", q.youngest)
-		if err != nil {
-			return err
-		}
-		if a.kind == "ver" || a.kind == "rvr" || a.kind == "bc" {
-			var out io.Writer = q
-			if q.r.Method == "HEAD" {
-				out = io.Discard
-			}
-			buf := acquireReportWriter(out)
-			defer releaseReportWriter(buf)
-			h.Set("Content-Type", davxml.Svndiff)
-			h.Set("Vary", davxml.DeltaBase)
-			h.Set(davxml.DeltaBase, base)
-			if err = q.sendDelta(a, delta.NewSvndiffWriter(buf, q.diffVersion(), -1)); err != nil {
-				return err
-			}
-			return buf.Flush()
-		}
+	for _, c := range children {
+		fmt.Fprintf(b, "    <%s name=\"%s\" href=\"%s\" />\n", c.Kind, escape(c.Path), escape(uri(indexLabel(c))+query))
 	}
+	b.WriteString("  </index>\n</svn>\n")
+}
+
+func (q *request) writeHTMLIndex(b *bytes.Buffer, children []svn.Dirent, query string) {
+	title := fmt.Sprintf("%s - Revision %d: /%s", escape(q.repo), q.rev, escape(q.name))
+	fmt.Fprintf(b, "<html><head><title>%s</title></head>\n<body>\n <h2>%s</h2>\n <ul>\n", title, title)
+	if q.name != "" || q.root != "" {
+		fmt.Fprintf(b, "  <li><a href=\"../%s\">..</a></li>\n", query)
+	}
+	for _, c := range children {
+		label := indexLabel(c)
+		fmt.Fprintf(b, "  <li><a href=\"%s\">%s</a></li>\n", escape(uri(label)+query), escape(label))
+	}
+	if q.hideSignature {
+		b.WriteString(" </ul>\n</body></html>")
+	} else {
+		b.WriteString(" </ul>\n <hr noshade><em>Powered by <a href=\"https://subversion.apache.org/\">Apache Subversion</a> version 1.15.0 (r1937767).</em>\n</body></html>")
+	}
+}
+
+func indexLabel(c svn.Dirent) string {
+	if c.Kind == svn.NodeDir {
+		return c.Path + "/"
+	}
+	return c.Path
+}
+
+// getDelta sends the file as svndiff against base. It reports false when base is not a
+// revision resource and the client must get the full text.
+func (q *request) getDelta(base string) (bool, error) {
+	p, err := q.relative(base)
+	if err != nil {
+		return false, err
+	}
+	a, err := parseResource(p, "", q.youngest)
+	if err != nil {
+		return false, err
+	}
+	if a.kind != "ver" && a.kind != "rvr" && a.kind != "bc" {
+		return false, nil
+	}
+	var out io.Writer = q
+	if q.r.Method == "HEAD" {
+		out = io.Discard
+	}
+	buf := acquireReportWriter(out)
+	defer releaseReportWriter(buf)
+	h := q.w.Header()
+	h.Set("Content-Type", davxml.Svndiff)
+	h.Set("Vary", davxml.DeltaBase)
+	h.Set(davxml.DeltaBase, base)
+	if err = q.sendDelta(a, delta.NewSvndiffWriter(buf, q.diffVersion(), -1)); err != nil {
+		return false, err
+	}
+	return true, buf.Flush()
+}
+
+func (q *request) contentType(props svn.Props, svnClient bool) string {
 	typ := string(props["svn:mime-type"])
-	isSVNClient := strings.HasPrefix(q.r.UserAgent(), "SVN/")
-	if typ == "" && !isSVNClient {
+	if typ == "" && !svnClient {
 		typ = mappedType(q.name)
 	}
 	if typ == "" || strings.ContainsAny(typ, "\x00\r\n") {
 		typ = "text/plain"
 	}
+	return typ
+}
+
+func (q *request) getFile(d *svn.Dirent, props svn.Props, expand bool) error {
+	h := q.w.Header()
+	isSVNClient := strings.HasPrefix(q.r.UserAgent(), "SVN/")
+	typ := q.contentType(props, isSVNClient)
 	h.Set("Content-Type", typ)
 	if !isSVNClient {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Content-Security-Policy", "sandbox")
 	}
-	if spec := string(props["svn:keywords"]); spec != "" && query.Get("kw") == "1" {
-		if q.r.Method == "HEAD" {
-			return nil
-		}
-		scheme := "http"
-		if q.r.TLS != nil {
-			scheme = "https"
-		}
-		root := scheme + "://" + q.r.Host + q.root
-		values := subst.ParseKeywords(spec, subst.KeywordContext{Author: d.LastAuthor, Basename: path.Base(q.name), Date: d.Time, Path: q.name, Revision: d.CreatedRev, RootURL: root, URL: root + "/" + uri(q.name)})
-		src := q.fulltext(q.resource)
-		defer src.Close()
-		return subst.Translate(src, q, "", values, true, false)
+	if spec := string(props["svn:keywords"]); spec != "" && expand {
+		return q.getExpanded(d, spec)
 	}
 	h.Set("Content-Length", fmt.Sprint(d.Size))
-	if q.r.Method != "HEAD" {
-		if strings.HasPrefix(typ, "text/") {
-			h.Set("Vary", "Accept-Encoding")
-		}
-		_, _, e = q.GetFile(q.ctx, q.name, q.rev, q, false)
+	if q.r.Method == "HEAD" {
+		return nil
 	}
+	if strings.HasPrefix(typ, "text/") {
+		h.Set("Vary", "Accept-Encoding")
+	}
+	_, _, e := q.GetFile(q.ctx, q.name, q.rev, q, false)
 	return e
+}
+
+func (q *request) getExpanded(d *svn.Dirent, spec string) error {
+	if q.r.Method == "HEAD" {
+		return nil
+	}
+	scheme := "http"
+	if q.r.TLS != nil {
+		scheme = "https"
+	}
+	root := scheme + "://" + q.r.Host + q.root
+	values := subst.ParseKeywords(spec, subst.KeywordContext{Author: d.LastAuthor, Basename: path.Base(q.name), Date: d.Time, Path: q.name, Revision: d.CreatedRev, RootURL: root, URL: root + "/" + uri(q.name)})
+	src := q.fulltext(q.resource)
+	defer func() { _ = src.Close() }()
+	return subst.Translate(src, q, "", values, true, false)
 }

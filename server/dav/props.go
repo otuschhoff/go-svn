@@ -65,20 +65,8 @@ func (q *request) decodeProperties(v any) error {
 
 func (q *request) propfind() error {
 	depth := q.r.Header.Get(davxml.Depth)
-	switch depth {
-	case "0", "1":
-	case "", "infinity":
-		// DAVDepthInfinity restricts recursive collection walks, not single files.
-		kind, err := q.resourceKind()
-		if err != nil {
-			return err
-		}
-		if kind != svn.NodeFile {
-			q.w.WriteHeader(http.StatusForbidden)
-			return nil
-		}
-	default:
-		return svn.ErrIncorrectParams
+	if allowed, e := q.checkDepth(depth); e != nil || !allowed {
+		return e
 	}
 	var f find
 	if e := q.decodeProperties(&f); e != nil && !errors.Is(e, io.EOF) {
@@ -100,27 +88,55 @@ func (q *request) propfind() error {
 	}
 	b := acquireBuffer()
 	defer releaseBuffer(b)
+	if e := q.writeMultistatus(b, &f, depth == "1"); e != nil {
+		return e
+	}
+	q.send(http.StatusMultiStatus, xmlType, b)
+	return nil
+}
+
+// checkDepth reports false after refusing a recursive walk.
+func (q *request) checkDepth(depth string) (bool, error) {
+	switch depth {
+	case "0", "1":
+		return true, nil
+	case "", "infinity":
+	default:
+		return false, svn.ErrIncorrectParams
+	}
+	// DAVDepthInfinity restricts recursive collection walks, not single files.
+	kind, err := q.resourceKind()
+	if err != nil {
+		return false, err
+	}
+	if kind != svn.NodeFile {
+		q.w.WriteHeader(http.StatusForbidden)
+		return false, nil
+	}
+	return true, nil
+}
+
+func (q *request) writeMultistatus(b *bytes.Buffer, f *find, withChildren bool) error {
 	b.WriteString(declaration + `<D:multistatus xmlns:D="DAV:"`)
 	if f.Prop != nil && slices.ContainsFunc(f.Prop.Items, func(i element) bool { return i.XMLName.Space == davxml.DAVSVN }) {
 		b.WriteString(` xmlns:ns1="` + davxml.DAVSVN + `"`)
 	}
 	b.WriteString(` xmlns:ns0="DAV:">` + "\n")
-	children, e := q.response(b, &f, q.name)
+	children, e := q.response(b, f, q.name)
 	if e != nil {
 		return e
 	}
-	if depth == "1" {
+	if withChildren {
 		for _, child := range children {
 			if ctxErr := q.ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			if _, e = q.response(b, &f, path.Join(q.name, child.Path)); e != nil {
+			if _, e = q.response(b, f, path.Join(q.name, child.Path)); e != nil {
 				return e
 			}
 		}
 	}
 	b.WriteString("</D:multistatus>\n")
-	q.send(http.StatusMultiStatus, xmlType, b)
 	return nil
 }
 
@@ -199,11 +215,7 @@ func safePropTag(local string) bool {
 			hasNonASCII = true
 			break
 		}
-		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':'
-		if i == 0 && !isAlpha {
-			return false
-		}
-		if !isAlpha && (c < '0' || c > '9') && c != '.' && c != '-' {
+		if !isPropTagByte(c, i == 0) {
 			return false
 		}
 	}
@@ -214,6 +226,17 @@ func safePropTag(local string) bool {
 	token, err := xml.NewDecoder(strings.NewReader("<" + name + "/>")).RawToken()
 	start, ok := token.(xml.StartElement)
 	return err == nil && ok && start.Name.Local == name
+}
+
+func isPropTagByte(c byte, first bool) bool {
+	switch {
+	case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c == '_', c == ':':
+		return true
+	case c >= '0' && c <= '9', c == '.', c == '-':
+		return !first
+	default:
+		return false
+	}
 }
 
 // mod_dav_svn/liveprops.c:87-115, between mod_dav's resource type and lock properties.
