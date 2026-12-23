@@ -1,3 +1,4 @@
+// Command rasvn-record records the ra_svn exchange between a client and svnserve.
 package main
 
 import (
@@ -49,7 +50,7 @@ func main() {
 func record(svnPath, svnservePath, repository, output, operation string) error {
 	repository, err := filepath.Abs(repository)
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve repository: %w", err)
 	}
 
 	serverAddress, err := unusedAddress()
@@ -60,7 +61,7 @@ func record(svnPath, svnservePath, repository, output, operation string) error {
 	defer cancel()
 
 	var serverLog bytes.Buffer
-	server := exec.CommandContext(ctx, svnservePath,
+	server := exec.CommandContext(ctx, svnservePath, //nolint:gosec // Runs the svnserve named on the command line.
 		"--foreground", "-d",
 		"--listen-host", "127.0.0.1",
 		"--listen-port", portOf(serverAddress),
@@ -68,46 +69,34 @@ func record(svnPath, svnservePath, repository, output, operation string) error {
 	)
 	server.Stdout = &serverLog
 	server.Stderr = &serverLog
-	if err := server.Start(); err != nil {
+	if err = server.Start(); err != nil {
 		return fmt.Errorf("start svnserve: %w", err)
 	}
 	defer stopProcess(server)
-	if err := waitForTCP(ctx, serverAddress); err != nil {
+	if err = waitForTCP(ctx, serverAddress); err != nil {
 		return fmt.Errorf("wait for svnserve: %w; output: %s", err, serverLog.String())
 	}
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return err
+		return fmt.Errorf("listen for the client: %w", err)
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 
 	capture := make(chan capturedStreams, 1)
 	go proxyOne(listener, serverAddress, capture)
 
 	repositoryURL := fmt.Sprintf("svn://%s/%s", listener.Addr().String(), filepath.Base(repository))
-	configDir, err := os.MkdirTemp("", "go-svn-transcript-config-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(configDir)
-
 	switch operation {
 	case "info":
-		client := exec.CommandContext(ctx, svnPath,
-			"--non-interactive", "--no-auth-cache", "--config-dir", configDir,
-			"info", repositoryURL,
-		)
-		clientOutput, clientErr := client.CombinedOutput()
-		if clientErr != nil {
-			return fmt.Errorf("svn info: %w: %s", clientErr, clientOutput)
-		}
+		err = runInfo(ctx, svnPath, repositoryURL)
 	case "read-matrix":
-		if err := runReadMatrix(ctx, repositoryURL); err != nil {
-			return err
-		}
+		err = runReadMatrix(ctx, repositoryURL)
 	default:
-		return fmt.Errorf("unknown operation %q", operation)
+		err = fmt.Errorf("unknown operation %q", operation)
+	}
+	if err != nil {
+		return err
 	}
 
 	var streams capturedStreams
@@ -125,21 +114,14 @@ func record(svnPath, svnservePath, repository, output, operation string) error {
 	portMarker := strings.Repeat("0", len(proxyPort))
 	streams.client = bytes.ReplaceAll(streams.client, []byte(":"+proxyPort), []byte(":"+portMarker))
 	streams.server = bytes.ReplaceAll(streams.server, []byte(":"+proxyPort), []byte(":"+portMarker))
+	generator := "reference svn"
+	clientIdentity := "normalized to SVN/fixture (go-svn)"
 	if operation == "read-matrix" {
-		streams.client, err = canonicalizeWire(streams.client)
-		if err != nil {
-			return fmt.Errorf("canonicalize client transcript: %w", err)
+		generator = "svnserve"
+		clientIdentity = "normalized when present"
+		if err = streams.canonicalize(); err != nil {
+			return err
 		}
-		streams.server, err = canonicalizeWire(streams.server)
-		if err != nil {
-			return fmt.Errorf("canonicalize server transcript: %w", err)
-		}
-	}
-	generator := "svnserve"
-	clientIdentity := "normalized when present"
-	if operation == "info" {
-		generator = "reference svn"
-		clientIdentity = "normalized to SVN/fixture (go-svn)"
 	}
 	transcript := fmt.Sprintf(
 		"# go-svn ra_svn transcript v1\n# generator: %s\n# operation: %s /%s\n# endpoint port normalized to %s\n# client identity %s\nclient-base64: %s\nserver-base64: %s\n",
@@ -151,10 +133,30 @@ func record(svnPath, svnservePath, repository, output, operation string) error {
 		base64.StdEncoding.EncodeToString(streams.client),
 		base64.StdEncoding.EncodeToString(streams.server),
 	)
-	if err := os.MkdirAll(filepath.Dir(output), 0o755); err != nil {
-		return err
+	if err = os.MkdirAll(filepath.Dir(output), 0o755); err != nil { //nolint:gosec // Fixtures are ordinary source files.
+		return fmt.Errorf("create output directory: %w", err)
 	}
-	return os.WriteFile(output, []byte(transcript), 0o644)
+	if err = os.WriteFile(output, []byte(transcript), 0o644); err != nil { //nolint:gosec // Fixtures are ordinary source files.
+		return fmt.Errorf("write transcript: %w", err)
+	}
+	return nil
+}
+
+func runInfo(ctx context.Context, svnPath, repositoryURL string) error {
+	configDir, err := os.MkdirTemp("", "go-svn-transcript-config-")
+	if err != nil {
+		return fmt.Errorf("create client configuration directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(configDir) }()
+	client := exec.CommandContext(ctx, svnPath, //nolint:gosec // Runs the svn client named on the command line.
+		"--non-interactive", "--no-auth-cache", "--config-dir", configDir,
+		"info", repositoryURL,
+	)
+	output, err := client.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("svn info: %w: %s", err, output)
+	}
+	return nil
 }
 
 func canonicalizeWire(wire []byte) ([]byte, error) {
@@ -171,6 +173,23 @@ func canonicalizeWire(wire []byte) ([]byte, error) {
 		canonicalizeItem(&item)
 		items = append(items, item)
 	}
+	sortPropertyCommands(items)
+	var canonical bytes.Buffer
+	writer := rasvn.NewWriter(&canonical)
+	for _, item := range items {
+		if err := writer.Encode(item); err != nil {
+			return nil, err
+		}
+	}
+	if err := writer.Flush(); err != nil {
+		return nil, err
+	}
+	return canonical.Bytes(), nil
+}
+
+// sortPropertyCommands orders each run of consecutive property changes, which servers send in
+// hash order.
+func sortPropertyCommands(items []rasvn.Item) {
 	for start := 0; start < len(items); {
 		if _, ok := propertyCommandKey(items[start]); !ok {
 			start++
@@ -190,17 +209,6 @@ func canonicalizeWire(wire []byte) ([]byte, error) {
 		})
 		start = end
 	}
-	var canonical bytes.Buffer
-	writer := rasvn.NewWriter(&canonical)
-	for _, item := range items {
-		if err := writer.Encode(item); err != nil {
-			return nil, err
-		}
-	}
-	if err := writer.Flush(); err != nil {
-		return nil, err
-	}
-	return canonical.Bytes(), nil
 }
 
 func canonicalizeItem(item *rasvn.Item) {
@@ -240,11 +248,32 @@ func runReadMatrix(ctx context.Context, repositoryURL string) error {
 	if err != nil {
 		return err
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	latest, err := session.LatestRevision(ctx)
 	if err != nil {
 		return err
 	}
+	if err := readNodes(ctx, session, latest); err != nil {
+		return err
+	}
+	if err := readHistory(ctx, session, latest); err != nil {
+		return err
+	}
+	if err := runReports(ctx, session, repositoryURL, latest); err != nil {
+		return err
+	}
+	if err := session.Replay(ctx, 1, 0, true, discardEditor{}); err != nil {
+		return err
+	}
+	if err := session.ReplayRange(ctx, 1, latest, 0, true,
+		func(svn.Revnum, svn.Props) (delta.Editor, error) { return discardEditor{}, nil },
+		func(svn.Revnum, svn.Props, delta.Editor) error { return nil }); err != nil {
+		return err
+	}
+	return session.Reparent(ctx, repositoryURL+"/trunk")
+}
+
+func readNodes(ctx context.Context, session ra.Session, latest svn.Revnum) error {
 	if _, err := session.DatedRevision(ctx, time.Date(2020, 1, 5, 0, 0, 0, 0, time.UTC)); err != nil {
 		return err
 	}
@@ -266,9 +295,10 @@ func runReadMatrix(ctx context.Context, repositoryURL string) error {
 	if _, _, _, err := session.GetDir(ctx, "trunk", latest, svn.DirentAll); err != nil {
 		return err
 	}
-	if err := session.List(ctx, "trunk", latest, []string{"*"}, svn.DepthInfinity, svn.DirentAll, nil); err != nil {
-		return err
-	}
+	return session.List(ctx, "trunk", latest, []string{"*"}, svn.DepthInfinity, svn.DirentAll, nil)
+}
+
+func readHistory(ctx context.Context, session ra.Session, latest svn.Revnum) error {
 	if err := session.Log(ctx, ra.LogOptions{Paths: []string{"trunk"}, Start: latest, End: 0, DiscoverChangedPaths: true}, nil); err != nil {
 		return err
 	}
@@ -293,9 +323,11 @@ func runReadMatrix(ctx context.Context, repositoryURL string) error {
 	if _, err := session.GetLock(ctx, "trunk/README.txt"); err != nil {
 		return err
 	}
-	if _, err := session.GetLocks(ctx, "", svn.DepthInfinity); err != nil {
-		return err
-	}
+	_, err := session.GetLocks(ctx, "", svn.DepthInfinity)
+	return err
+}
+
+func runReports(ctx context.Context, session ra.Session, repositoryURL string, latest svn.Revnum) error {
 	operations := []func(delta.Editor) (ra.Reporter, error){
 		func(editor delta.Editor) (ra.Reporter, error) {
 			return session.DoUpdate(ctx, latest, "", svn.DepthInfinity, true, false, editor)
@@ -322,15 +354,7 @@ func runReadMatrix(ctx context.Context, repositoryURL string) error {
 			return err
 		}
 	}
-	if err := session.Replay(ctx, 1, 0, true, discardEditor{}); err != nil {
-		return err
-	}
-	if err := session.ReplayRange(ctx, 1, latest, 0, true,
-		func(svn.Revnum, svn.Props) (delta.Editor, error) { return discardEditor{}, nil },
-		func(svn.Revnum, svn.Props, delta.Editor) error { return nil }); err != nil {
-		return err
-	}
-	return session.Reparent(ctx, repositoryURL+"/trunk")
+	return nil
 }
 
 type discardEditor struct{}
@@ -403,19 +427,30 @@ type capturedStreams struct {
 	err    error
 }
 
+func (s *capturedStreams) canonicalize() error {
+	var err error
+	if s.client, err = canonicalizeWire(s.client); err != nil {
+		return fmt.Errorf("canonicalize client transcript: %w", err)
+	}
+	if s.server, err = canonicalizeWire(s.server); err != nil {
+		return fmt.Errorf("canonicalize server transcript: %w", err)
+	}
+	return nil
+}
+
 func proxyOne(listener net.Listener, target string, result chan<- capturedStreams) {
 	client, err := listener.Accept()
 	if err != nil {
 		result <- capturedStreams{err: err}
 		return
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 	server, err := net.Dial("tcp", target)
 	if err != nil {
 		result <- capturedStreams{err: err}
 		return
 	}
-	defer server.Close()
+	defer func() { _ = server.Close() }()
 
 	var clientBytes bytes.Buffer
 	var serverBytes bytes.Buffer
@@ -438,11 +473,11 @@ func copyStream(wait *sync.WaitGroup, destination net.Conn, source io.Reader) {
 func unusedAddress() (string, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("reserve address: %w", err)
 	}
 	address := listener.Addr().String()
 	if err := listener.Close(); err != nil {
-		return "", err
+		return "", fmt.Errorf("release address: %w", err)
 	}
 	return address, nil
 }

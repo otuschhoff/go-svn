@@ -1,8 +1,10 @@
+// Command tar-repo archives a repository directory with fixed owners and timestamps.
 package main
 
 import (
 	"archive/tar"
 	"compress/gzip"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,7 +15,7 @@ import (
 	"time"
 )
 
-var normalizedTime = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+const normalizedTime = 1577836800 // 2020-01-01T00:00:00Z
 
 func main() {
 	var source string
@@ -32,96 +34,95 @@ func main() {
 func writeArchive(source, output string) error {
 	source, err := filepath.Abs(source)
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve source: %w", err)
 	}
 	temporary, err := os.CreateTemp(filepath.Dir(output), ".archive-*.tmp")
 	if err != nil {
+		return fmt.Errorf("create temporary archive: %w", err)
+	}
+	defer func() { _ = os.Remove(temporary.Name()) }()
+	if err = errors.Join(compressTree(temporary, source), temporary.Close()); err != nil {
 		return err
 	}
-	temporaryPath := temporary.Name()
-	defer os.Remove(temporaryPath)
+	if err = os.Rename(temporary.Name(), output); err != nil {
+		return fmt.Errorf("install archive: %w", err)
+	}
+	return nil
+}
 
-	gzipWriter, err := gzip.NewWriterLevel(temporary, gzip.BestCompression)
+func compressTree(output io.Writer, source string) error {
+	gzipWriter, err := gzip.NewWriterLevel(output, gzip.BestCompression)
 	if err != nil {
-		_ = temporary.Close()
-		return err
+		return fmt.Errorf("create gzip writer: %w", err)
 	}
 	gzipWriter.ModTime = time.Unix(0, 0)
 	gzipWriter.OS = 255
 	tarWriter := tar.NewWriter(gzipWriter)
 
-	walkErr := filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		link := ""
-		if info.Mode()&os.ModeSymlink != 0 {
-			link, err = os.Readlink(path)
-			if err != nil {
-				return err
-			}
-		}
-		header, err := tar.FileInfoHeader(info, link)
-		if err != nil {
-			return err
-		}
-		relative, err := filepath.Rel(filepath.Dir(source), path)
-		if err != nil {
-			return err
-		}
-		header.Name = filepath.ToSlash(relative)
-		if entry.IsDir() && !strings.HasSuffix(header.Name, "/") {
-			header.Name += "/"
-		}
-		header.Uid = 0
-		header.Gid = 0
-		header.Uname = ""
-		header.Gname = ""
-		header.ModTime = normalizedTime
-		header.AccessTime = time.Time{}
-		header.ChangeTime = time.Time{}
-		header.PAXRecords = nil
-		header.Format = tar.FormatPAX
-		if err := tarWriter.WriteHeader(header); err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		file, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(tarWriter, file)
-		closeErr := file.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		return closeErr
+		return archiveEntry(tarWriter, source, path, entry)
 	})
-	if walkErr != nil {
-		_ = tarWriter.Close()
-		_ = gzipWriter.Close()
-		_ = temporary.Close()
-		return walkErr
+	if err != nil {
+		return fmt.Errorf("archive %s: %w", source, err)
 	}
-	if err := tarWriter.Close(); err != nil {
-		_ = gzipWriter.Close()
-		_ = temporary.Close()
-		return err
+	if err = tarWriter.Close(); err != nil {
+		return fmt.Errorf("finish tar stream: %w", err)
 	}
-	if err := gzipWriter.Close(); err != nil {
-		_ = temporary.Close()
-		return err
+	if err = gzipWriter.Close(); err != nil {
+		return fmt.Errorf("finish gzip stream: %w", err)
 	}
-	if err := temporary.Close(); err != nil {
-		return err
+	return nil
+}
+
+func archiveEntry(tarWriter *tar.Writer, source, path string, entry fs.DirEntry) error {
+	info, err := entry.Info()
+	if err != nil {
+		return fmt.Errorf("inspect entry: %w", err)
 	}
-	return os.Rename(temporaryPath, output)
+	link := ""
+	if info.Mode()&os.ModeSymlink != 0 {
+		link, err = os.Readlink(path)
+		if err != nil {
+			return fmt.Errorf("read link: %w", err)
+		}
+	}
+	header, err := tar.FileInfoHeader(info, link)
+	if err != nil {
+		return fmt.Errorf("describe %s: %w", path, err)
+	}
+	relative, err := filepath.Rel(filepath.Dir(source), path)
+	if err != nil {
+		return fmt.Errorf("name entry: %w", err)
+	}
+	header.Name = filepath.ToSlash(relative)
+	if entry.IsDir() && !strings.HasSuffix(header.Name, "/") {
+		header.Name += "/"
+	}
+	header.Uid = 0
+	header.Gid = 0
+	header.Uname = ""
+	header.Gname = ""
+	header.ModTime = time.Unix(normalizedTime, 0)
+	header.AccessTime = time.Time{}
+	header.ChangeTime = time.Time{}
+	header.PAXRecords = nil
+	header.Format = tar.FormatPAX
+	if err = tarWriter.WriteHeader(header); err != nil {
+		return fmt.Errorf("write header of %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	file, err := os.Open(path) //nolint:gosec // Archives the tree named on the command line.
+	if err != nil {
+		return fmt.Errorf("open entry: %w", err)
+	}
+	defer file.Close()
+	_, err = io.Copy(tarWriter, file)
+	return err
 }
 
 func fatalf(format string, values ...any) {

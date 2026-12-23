@@ -22,17 +22,18 @@ func TestWriteArchiveIsDeterministic(t *testing.T) {
 	if err := writeArchive(source, first); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(file, normalizedTime.Add(time.Hour), normalizedTime.Add(time.Hour)); err != nil {
+	changed := time.Unix(normalizedTime, 0).Add(time.Hour)
+	if err := os.Chtimes(file, changed, changed); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeArchive(source, second); err != nil {
 		t.Fatal(err)
 	}
-	firstBytes, err := os.ReadFile(first)
+	firstBytes, err := os.ReadFile(first) //nolint:gosec // Archive below t.TempDir().
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondBytes, err := os.ReadFile(second)
+	secondBytes, err := os.ReadFile(second) //nolint:gosec // Archive below t.TempDir().
 	if err != nil {
 		t.Fatal(err)
 	}
