@@ -79,11 +79,35 @@ func (client *Client) automaticMerge(ctx context.Context, source, target string,
 		return err
 	}
 	defer func() { _ = db.Close() }()
+	if err = checkReintegrate(ctx, db, target, &plan, options); err != nil {
+		return err
+	}
+	if plan.SourceRevision == plan.Ancestor {
+		return nil
+	}
+	options.Depth = svn.DepthInfinity
+	left := plan.targetURL + "@" + revisionString(plan.TargetRevision)
+	a, err := client.resolveTarget(ctx, left, InfoOptions{Revision: numericRevision(plan.targetBase)})
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	b, err := client.resolveTarget(ctx, right, InfoOptions{Revision: numericRevision(plan.SourceRevision)})
+	if err != nil {
+		return err
+	}
+	defer b.close()
+	m := mergeDriver{db: db, root: target, options: options, start: a.revision, end: b.revision, blocked: map[string]string{}, cousin: &plan}
+	return m.drive(ctx, client, a, b, false)
+}
+
+// checkReintegrate reports why a reintegrate merge into target is not possible.
+func checkReintegrate(ctx context.Context, db *wc.Database, target string, plan *automaticMerge, options MergeOptions) error {
 	if err := requireSingleRevision(ctx, db, target, svn.DepthInfinity); err != nil {
 		return err
 	}
 	var switched, modified bool
-	err = db.Status(ctx, target, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *wc.Status) error {
+	err := db.Status(ctx, target, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *wc.Status) error {
 		if s.FileExternal || s.NodeStatus == wc.StatusExternal || s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored {
 			return nil
 		}
@@ -106,23 +130,7 @@ func (client *Client) automaticMerge(ctx context.Context, source, target string,
 	if plan.targetGap {
 		return svn.NewError(svn.ErrClientNotReadyToMerge, fmt.Sprintf("Reintegrate can only be used if revisions %d through %d were previously merged from %s to the reintegrate source, but this is not the case:\n  %s\n    Missing ranges: /%s:%d\n", plan.Ancestor+1, max(plan.TargetRevision, plan.SourceRevision), plan.targetURL, path.Join(plan.SourcePath, plan.missingPath), path.Join(plan.TargetPath, plan.missingPath), plan.missing))
 	}
-	if plan.SourceRevision == plan.Ancestor {
-		return nil
-	}
-	options.Depth = svn.DepthInfinity
-	left := plan.targetURL + "@" + revisionString(plan.TargetRevision)
-	a, err := client.resolveTarget(ctx, left, InfoOptions{Revision: numericRevision(plan.targetBase)})
-	if err != nil {
-		return err
-	}
-	defer a.close()
-	b, err := client.resolveTarget(ctx, right, InfoOptions{Revision: numericRevision(plan.SourceRevision)})
-	if err != nil {
-		return err
-	}
-	defer b.close()
-	m := mergeDriver{db: db, root: target, options: options, start: a.revision, end: b.revision, blocked: map[string]string{}, cousin: &plan}
-	return m.drive(ctx, client, a, b, false)
+	return nil
 }
 
 // MergeTwoSources applies the differences between left and right to targetPath.
@@ -142,45 +150,21 @@ func (client *Client) MergeTwoSources(ctx context.Context, left, right DiffTarge
 }
 
 func (client *Client) mergeRange(ctx context.Context, database *wc.Database, left, right DiffTarget, targetPath string, options MergeOptions, checkAncestry, moreRanges bool, gapEnd svn.Revnum, touched map[string]bool) error {
-	resolve := func(t DiffTarget) (*resolvedTarget, error) {
-		value, err := client.mergeSource(ctx, t.Target, targetPath)
-		if err != nil {
-			return nil, err
-		}
-		if t.Revision.Kind == svn.RevisionUnspecified {
-			_, t.Revision, err = SplitPegTarget(value)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return client.resolveTarget(ctx, value, InfoOptions{Revision: t.Revision})
-	}
 	// merge.c:normalize_merge_sources_internal trims ranges older than
 	// the source's first location. Don't bridge gaps between copies.
 	if !checkAncestry && left.Target == right.Target && left.Revision.Kind == svn.RevisionNumber && left.Revision.Number == 0 {
-		tip, err := resolve(right)
-		if err != nil {
-			return err
-		}
-		origin := tip.revision
-		err = tip.session.GetLocationSegments(ctx, tip.path, tip.revision, tip.revision, 0, func(s ra.LocationSegment) error {
-			if s.Path != "" || tip.url == tip.repositoryRoot {
-				origin = min(origin, s.RangeStart)
-			}
-			return nil
-		})
-		tip.close()
-		if err != nil || origin == tip.revision {
+		origin, err := client.mergeOrigin(ctx, right, targetPath)
+		if err != nil || !origin.IsValid() {
 			return err
 		}
 		left.Revision = numericRevision(origin)
 	}
-	a, err := resolve(left)
+	a, err := client.resolveMergeSource(ctx, left, targetPath)
 	if err != nil {
 		return err
 	}
 	defer a.close()
-	b, err := resolve(right)
+	b, err := client.resolveMergeSource(ctx, right, targetPath)
 	if err != nil {
 		return err
 	}
@@ -191,22 +175,69 @@ func (client *Client) mergeRange(ctx context.Context, database *wc.Database, lef
 	m := mergeDriver{db: database, root: targetPath, options: options, start: a.revision, end: b.revision, blocked: map[string]string{}, moreRanges: moreRanges, gapEnd: gapEnd, touched: touched}
 	single := left.Target == right.Target
 	if checkAncestry {
-		// merge.c:merge_locked2 compares unrelated sources without tracking.
-		source, err := branchHistory(ctx, b, 0)
+		single, err = m.compareAncestry(ctx, a, b)
 		if err != nil {
 			return err
-		}
-		target, err := branchHistory(ctx, a, 0)
-		if err != nil {
-			return err
-		}
-		common := commonRevision(source, target)
-		single = common.IsValid() && (common == a.revision || common == b.revision)
-		if common.IsValid() && !single {
-			m.cousin = &automaticMerge{MergeSummary: MergeSummary{Ancestor: common}, sourceHistory: source, targetHistory: target}
 		}
 	}
 	return m.drive(ctx, client, a, b, single)
+}
+
+func (client *Client) resolveMergeSource(ctx context.Context, t DiffTarget, targetPath string) (*resolvedTarget, error) {
+	value, err := client.mergeSource(ctx, t.Target, targetPath)
+	if err != nil {
+		return nil, err
+	}
+	if t.Revision.Kind == svn.RevisionUnspecified {
+		_, t.Revision, err = SplitPegTarget(value)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return client.resolveTarget(ctx, value, InfoOptions{Revision: t.Revision})
+}
+
+// mergeOrigin returns the first revision of the source, or InvalidRevnum if
+// that is its tip and there is nothing to merge.
+func (client *Client) mergeOrigin(ctx context.Context, source DiffTarget, targetPath string) (svn.Revnum, error) {
+	tip, err := client.resolveMergeSource(ctx, source, targetPath)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	defer tip.close()
+	origin := tip.revision
+	err = tip.session.GetLocationSegments(ctx, tip.path, tip.revision, tip.revision, 0, func(s ra.LocationSegment) error {
+		if s.Path != "" || tip.url == tip.repositoryRoot {
+			origin = min(origin, s.RangeStart)
+		}
+		return nil
+	})
+	if err != nil || origin == tip.revision {
+		return svn.InvalidRevnum, err
+	}
+	return origin, nil
+}
+
+// compareAncestry reports whether one source is an ancestor of the other.
+// merge.c:merge_locked2 compares unrelated sources without tracking.
+func (m *mergeDriver) compareAncestry(ctx context.Context, a, b *resolvedTarget) (bool, error) {
+	source, err := branchHistory(ctx, b, 0)
+	if err != nil {
+		return false, err
+	}
+	target, err := branchHistory(ctx, a, 0)
+	if err != nil {
+		return false, err
+	}
+	common := commonRevision(source, target)
+	if !common.IsValid() {
+		return false, nil
+	}
+	if common == a.revision || common == b.revision {
+		return true, nil
+	}
+	m.cousin = &automaticMerge{MergeSummary: MergeSummary{Ancestor: common}, sourceHistory: source, targetHistory: target}
+	return false, nil
 }
 
 func (client *Client) mergeSource(ctx context.Context, source, target string) (string, error) {
@@ -278,32 +309,9 @@ func (client *Client) splitMergeRange(ctx context.Context, source string, r svn.
 		return nil, err
 	}
 	defer tip.close()
-	var segments []ra.LocationSegment
-	err = tip.session.GetLocationSegments(ctx, tip.path, hi, hi, lo, func(s ra.LocationSegment) error {
-		if s.Path != "" || tip.url == tip.repositoryRoot {
-			segments = append(segments, s)
-		}
-		return nil
-	})
+	segments, err := mergeSourceSegments(ctx, tip, lo, hi)
 	if err != nil {
 		return nil, err
-	}
-	// If the older endpoint falls in a copy gap, obtain the last live
-	// source, not an unrelated node at the requested revision.
-	if len(segments) > 0 && segments[len(segments)-1].RangeStart > lo && lo > 0 {
-		var previous *ra.LocationSegment
-		err = tip.session.GetLocationSegments(ctx, tip.path, hi, lo, 0, func(s ra.LocationSegment) error {
-			if previous == nil && s.Path != "" {
-				previous = &s
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-		if previous != nil {
-			segments = append(segments, *previous)
-		}
 	}
 	var ranges []mergeSegment
 	for i, s := range segments {
@@ -327,6 +335,34 @@ func (client *Client) splitMergeRange(ctx context.Context, source string, r svn.
 		slices.Reverse(ranges)
 	}
 	return ranges, nil
+}
+
+// mergeSourceSegments returns the locations of tip from hi down to lo.
+func mergeSourceSegments(ctx context.Context, tip *resolvedTarget, lo, hi svn.Revnum) ([]ra.LocationSegment, error) {
+	var segments []ra.LocationSegment
+	err := tip.session.GetLocationSegments(ctx, tip.path, hi, hi, lo, func(s ra.LocationSegment) error {
+		if s.Path != "" || tip.url == tip.repositoryRoot {
+			segments = append(segments, s)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	// If the older endpoint falls in a copy gap, obtain the last live
+	// source, not an unrelated node at the requested revision.
+	if len(segments) == 0 || segments[len(segments)-1].RangeStart <= lo || lo <= 0 {
+		return segments, nil
+	}
+	found := false
+	err = tip.session.GetLocationSegments(ctx, tip.path, hi, lo, 0, func(s ra.LocationSegment) error {
+		if !found && s.Path != "" {
+			found = true
+			segments = append(segments, s)
+		}
+		return nil
+	})
+	return segments, err
 }
 
 func branchHistory(ctx context.Context, value *resolvedTarget, start svn.Revnum) (mergeinfo.Mergeinfo, error) {
@@ -383,6 +419,31 @@ func requireSingleRevision(ctx context.Context, database *wc.Database, targetPat
 	})
 }
 
+// survivingRanges returns the ranges younger than the target's base in which
+// the target still exists. It checks the first revision of each range rather
+// than assuming that the path survived a replacement.
+func (m *mergeDriver) survivingRanges(ctx context.Context, target *resolvedTarget, incoming mergeinfo.Rangelist) (mergeinfo.Rangelist, error) {
+	var ranges mergeinfo.Rangelist
+	for _, r := range incoming {
+		if r.End <= target.revision {
+			continue
+		}
+		r.Start = max(r.Start, target.revision)
+		rev := r.Start + 1
+		locations, err := m.base.GetLocations(ctx, target.path, target.revision, []svn.Revnum{rev})
+		if errors.Is(err, svn.ErrFSNotFound) || errors.Is(err, svn.ErrFSNoSuchRevision) || errors.Is(err, svn.ErrClientUnrelatedResources) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if loc, ok := locations[rev]; ok && strings.TrimPrefix(loc, "/") == target.path {
+			ranges = append(ranges, r)
+		}
+	}
+	return ranges, nil
+}
+
 // merge.c:filter_self_referential_mergeinfo. Do not import a target's
 // own natural history back into it through a forward merge.
 func (m *mergeDriver) filterIncoming(ctx context.Context, info *wc.Info, before, after svn.Props) (bool, error) {
@@ -399,31 +460,20 @@ func (m *mergeDriver) filterIncoming(ctx context.Context, info *wc.Info, before,
 	if err != nil {
 		return false, err
 	}
-	// For revisions younger than BASE, check the first revision of each
-	// range rather than assuming that the path survived a replacement.
 	key := "/" + target.path
-	for _, r := range incoming[key] {
-		if r.End <= target.revision {
-			continue
-		}
-		r.Start = max(r.Start, target.revision)
-		rev := r.Start + 1
-		locations, err := m.base.GetLocations(ctx, target.path, target.revision, []svn.Revnum{rev})
-		if errors.Is(err, svn.ErrFSNotFound) || errors.Is(err, svn.ErrFSNoSuchRevision) || errors.Is(err, svn.ErrClientUnrelatedResources) {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		if loc, ok := locations[rev]; ok && strings.TrimPrefix(loc, "/") == target.path {
-			implicit[key] = append(implicit[key], r)
-		}
+	younger, err := m.survivingRanges(ctx, &target, incoming[key])
+	if err != nil {
+		return false, err
+	}
+	if len(younger) > 0 {
+		implicit[key] = append(implicit[key], younger...)
 	}
 	filtered := mergeinfo.Remove(implicit, incoming, false)
 	if len(filtered) > 0 {
 		after[props.Mergeinfo] = []byte(mergeinfo.String(filtered))
 		return true, nil
-	} else if old, ok := before[props.Mergeinfo]; ok {
+	}
+	if old, ok := before[props.Mergeinfo]; ok {
 		after[props.Mergeinfo] = old
 	} else {
 		delete(after, props.Mergeinfo)
