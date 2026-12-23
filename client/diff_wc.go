@@ -28,6 +28,7 @@ type wcDiff struct {
 	children  map[string][]string
 	deleted   map[string]bool
 	additions []string
+	replaced  map[string]*wc.Info // BASE of the nodes that a copy replaces
 	local     bool
 	copied    bool // the target itself is a copy
 }
@@ -41,7 +42,7 @@ func workingDiff(ctx context.Context, repo, work *resolvedTarget, display string
 	if id != info.RepositoryUUID || !svnpath.URIIsAncestor(info.RepositoryRoot, repo.url) {
 		return svn.ErrRAIllegalURL
 	}
-	w := &wcDiff{db: work.workingCopy, pending: make(map[string]*wc.Status), children: make(map[string][]string), deleted: make(map[string]bool), local: local, copied: info.Copied}
+	w := &wcDiff{db: work.workingCopy, pending: make(map[string]*wc.Status), children: make(map[string][]string), deleted: make(map[string]bool), replaced: make(map[string]*wc.Info), local: local, copied: info.Copied}
 	o.workingCopy = true
 	o.tempDir = filepath.Join(w.db.RootPath(), ".svn", "tmp")
 	e := &diffEditor{wc: w, reverse: reverse, directory: info.Kind == svn.NodeDir, display: filepath.Clean(strings.TrimSuffix(display, "@")), r1: repo.revision, r2: svn.InvalidRevnum, options: o, text: !o.PropertiesOnly || summary != nil, summary: summary, out: diffWriter{ctx, out}, files: make(map[*os.File]bool)}
@@ -57,11 +58,13 @@ func workingDiff(ctx context.Context, repo, work *resolvedTarget, display string
 		}
 	}
 	e.gitBase, _ = svnpath.URISkipAncestor(info.RepositoryRoot, anchor)
+	label := svnpath.URIJoin(anchor, e.target)
+	if e.directory {
+		e.gitBase = path.Join(e.gitBase, e.target)
+	} else {
+		label = w.fileLabel(ctx, info, label)
+	}
 	if !local {
-		label := svnpath.URIJoin(anchor, e.target)
-		if !e.directory {
-			label = w.fileLabel(ctx, info, label)
-		}
 		e.labels(repo.url, label)
 	}
 	err = w.db.Status(ctx, info.Path, wc.StatusOptions{Depth: o.Depth, Verbose: true, IncludeHiddenDeletes: true}, func(s *wc.Status) error {
@@ -101,14 +104,9 @@ func (w *wcDiff) add(ctx context.Context, root, target string, s *wc.Status) err
 	if rel != "." {
 		name = path.Join(name, filepath.ToSlash(rel))
 	}
-	// A local add can cover a delete inside a replaced directory.
-	if s.NodeStatus == wc.StatusAdded && !s.Copied {
-		base, err := w.db.BaseInfo(ctx, s.Path)
-		if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
+	if s.NodeStatus == wc.StatusAdded || s.Copied {
+		if err := w.findReplaced(ctx, name, s); err != nil {
 			return err
-		}
-		if err == nil && base.Presence == wc.PresenceNormal {
-			s.NodeStatus, s.Revision = wc.StatusReplaced, base.Revision
 		}
 	}
 	w.pending[name] = s
@@ -116,6 +114,35 @@ func (w *wcDiff) add(ctx context.Context, root, target string, s *wc.Status) err
 		parent := svnpath.RelpathDirname(name)
 		w.children[parent] = append(w.children[parent], name)
 	}
+	return nil
+}
+
+// findReplaced looks for a BASE node that a local add or copy covers inside a
+// replaced directory, or that a copy replaces.
+func (w *wcDiff) findReplaced(ctx context.Context, name string, s *wc.Status) error {
+	base, err := w.db.BaseInfo(ctx, s.Path)
+	if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && base.Presence != wc.PresenceNormal {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !s.Copied {
+		s.NodeStatus, s.Revision = wc.StatusReplaced, base.Revision
+		return nil
+	}
+	if w.copied && !w.local {
+		return nil // the server compares with the copy source
+	}
+	w.replaced[name] = base
+	if s.NodeStatus == wc.StatusDeleted {
+		return nil
+	}
+	info, err := w.db.Info(ctx, s.Path)
+	if err != nil {
+		return err
+	}
+	s.NodeStatus, s.Revision = wc.StatusReplaced, info.CopyFromRevision
 	return nil
 }
 
@@ -127,7 +154,7 @@ func (e *diffEditor) reportWorking(ctx context.Context, repo, work *resolvedTarg
 	if depth == svn.DepthInfinity {
 		depth = svn.DepthUnknown
 	}
-	ignore := !o.Git && !o.ShowCopiesAsAdds && !o.NoticeAncestry
+	ignore := !o.ancestry()
 	report, err := work.session.DoDiff(ctx, repo.revision, e.target, depth, ignore, e.text, repo.url, delta.Cancel(ctx, e))
 	if err != nil {
 		return err
@@ -208,6 +235,11 @@ func (e *diffEditor) localChildren(ctx context.Context, parent string) error {
 		if w.deleted[parent] {
 			w.deleted[name] = true
 		}
+		if e.replacesTree(name) {
+			if err := e.deleteReplaced(ctx, name); err != nil {
+				return err
+			}
+		}
 		if err := e.localChildren(ctx, name); err != nil {
 			return err
 		}
@@ -225,15 +257,14 @@ func (e *diffEditor) localNode(ctx context.Context, name string) error {
 	if s == nil {
 		return nil
 	}
-	if e.options.baseOnly && !w.deleted[name] || s.TreeConflicted && s.NodeStatus == wc.StatusMissing {
+	if e.unreported(name, s) {
 		delete(w.pending, name)
 		return nil
 	}
-	missing := w.deleted[name] || s.NodeStatus == wc.StatusAdded || s.Copied && s.NodeStatus != wc.StatusDeleted
-	if !missing && s.NodeStatus == wc.StatusNormal && s.PropertyStatus == wc.StatusNormal {
-		delete(w.pending, name)
-		return nil
+	if w.replaced[name] != nil && !w.deleted[name] {
+		return e.replacedNode(ctx, name)
 	}
+	missing := w.missing(name, s)
 	copyBase := missing && s.Copied && !e.reverse && e.summary == nil && !e.options.ShowCopiesAsAdds
 	if missing && !copyBase {
 		return e.compareWorking(ctx, name, diffNode{}, false)
@@ -247,6 +278,71 @@ func (e *diffEditor) localNode(ctx context.Context, name string) error {
 		return err
 	}
 	return e.compareWorking(ctx, name, remote, copyBase)
+}
+
+// missing reports whether BASE or the reported tree lacks the node.
+func (w *wcDiff) missing(name string, s *wc.Status) bool {
+	return w.deleted[name] || s.NodeStatus == wc.StatusAdded || s.Copied && s.NodeStatus != wc.StatusDeleted
+}
+
+// unreported reports whether a node that the server did not mention has no difference.
+func (e *diffEditor) unreported(name string, s *wc.Status) bool {
+	return e.options.baseOnly && !e.wc.deleted[name] || s.TreeConflicted && s.NodeStatus == wc.StatusMissing ||
+		!e.wc.missing(name, s) && s.NodeStatus == wc.StatusNormal && s.PropertyStatus == wc.StatusNormal
+}
+
+// replacedNode compares a copy with the BASE node that it replaces.
+func (e *diffEditor) replacedNode(ctx context.Context, name string) error {
+	w := e.wc
+	s, base := w.pending[name], w.replaced[name]
+	if s.Kind == svn.NodeDir && s.NodeStatus != wc.StatusDeleted && s.PropertyStatus == wc.StatusNormal && !e.replacesTree(name) {
+		delete(w.pending, name) // svn ignores the properties of the copy source
+		return nil
+	}
+	remote := diffNode{kind: base.Kind}
+	var content bytes.Buffer
+	var dst io.Writer
+	if remote.kind == svn.NodeFile && e.text {
+		dst = &content
+	}
+	var err error
+	if remote.properties, err = w.readBase(ctx, s.Path, w.db.BaseInfo, dst); err != nil {
+		return err
+	}
+	remote.content = content.Bytes()
+	node := *e
+	if w.local {
+		node.setOldRevision(base.Revision)
+	}
+	if s.NodeStatus == wc.StatusDeleted {
+		delete(w.pending, name)
+		if e.options.excludes(s) {
+			return nil
+		}
+		return node.emit(ctx, name, remote, diffNode{}, true)
+	}
+	return node.compareWorking(ctx, name, remote, false)
+}
+
+// replacesTree reports whether name is deleted and added instead of modified.
+func (e *diffEditor) replacesTree(name string) bool {
+	base := e.wc.replaced[name]
+	return base != nil && !e.options.baseOnly && (e.options.ancestry() || base.Kind != e.wc.pending[name].Kind)
+}
+
+// deleteReplaced reports the deletion of a replaced tree before its addition.
+func (e *diffEditor) deleteReplaced(ctx context.Context, name string) error {
+	w := e.wc
+	for _, child := range w.children[name] {
+		if err := e.deleteReplaced(ctx, child); err != nil {
+			return err
+		}
+	}
+	s := w.pending[name]
+	if s == nil || w.deleted[name] || w.replaced[name] == nil && s.NodeStatus != wc.StatusDeleted {
+		return nil
+	}
+	return e.localNode(ctx, name)
 }
 
 // unchangedNode returns the base of a node that the server did not mention, or
@@ -278,6 +374,11 @@ func (e *diffEditor) readBase(ctx context.Context, name string, kind svn.NodeKin
 	return p, buf.Bytes(), err
 }
 
+// ancestry reports whether a replacement is a deletion and an addition.
+func (o DiffOptions) ancestry() bool {
+	return o.Git || o.ShowCopiesAsAdds || o.NoticeAncestry
+}
+
 // excludes reports whether a changelist filter rejects the node.
 func (o DiffOptions) excludes(s *wc.Status) bool {
 	return len(o.Changelists) > 0 && (s == nil || !slices.Contains(o.Changelists, s.Changelist))
@@ -295,7 +396,7 @@ func (e *diffEditor) compareWorking(ctx context.Context, name string, remote dif
 		w.deleted[name] = true
 	}
 	// With ancestry enabled a replacement is two independent changes.
-	ancestry := e.options.Git || e.options.ShowCopiesAsAdds || e.options.NoticeAncestry
+	ancestry := e.options.ancestry()
 	if !copyBase && w.isReplacement(s, name, remote, ancestry) {
 		if err := e.emit(ctx, name, remote, diffNode{}, true); err != nil {
 			return err
@@ -396,15 +497,23 @@ func (e *diffEditor) useRevision(name string, s *wc.Status, copyBase bool) {
 	if s == nil {
 		return
 	}
-	old, next := &e.r1, &e.r2
+	next := &e.r2
 	if e.reverse {
-		old, next = next, old
+		next = &e.r1
 	}
 	unmodified := s.NodeStatus == wc.StatusNormal || e.options.baseOnly && s.NodeStatus == wc.StatusModified
 	if e.wc.deleted[name] && !s.Copied && unmodified && s.Kind == svn.NodeFile {
 		*next = s.Revision
 	}
-	if e.wc.local || copyBase {
-		*old = s.Revision
+	if copyBase || e.wc.local && e.wc.replaced[name] == nil {
+		e.setOldRevision(s.Revision)
+	}
+}
+
+func (e *diffEditor) setOldRevision(revision svn.Revnum) {
+	if e.reverse {
+		e.r2 = revision
+	} else {
+		e.r1 = revision
 	}
 }

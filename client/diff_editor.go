@@ -635,6 +635,8 @@ func (e *diffEditor) emit(ctx context.Context, name string, a, b diffNode, chang
 		display = e.display
 		if e.directory {
 			display = filepath.Join(display, filepath.FromSlash(name))
+		} else if child, ok := strings.CutPrefix(name, e.target+"/"); ok {
+			display = filepath.Join(display, filepath.FromSlash(child)) // below a directory that the target replaces
 		}
 	}
 	if e.summary != nil {
