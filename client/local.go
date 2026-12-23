@@ -14,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+// Add schedules an unversioned path for addition.
 func (client *Client) Add(ctx context.Context, targetPath string, options wc.AddOptions) error {
 	options.Notify = client.combineNotify(options.Notify)
 	anchor := targetPath
@@ -23,18 +24,21 @@ func (client *Client) Add(ctx context.Context, targetPath string, options wc.Add
 	return client.withDatabase(ctx, anchor, func(database *wc.Database) error { return database.Add(ctx, targetPath, options) })
 }
 
+// Mkdir creates a directory and schedules it for addition.
 func (client *Client) Mkdir(ctx context.Context, targetPath string, parents bool) error {
 	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error {
 		return database.MkdirWithNotify(ctx, targetPath, parents, client.notify)
 	})
 }
 
+// Delete schedules a working copy path for deletion.
 func (client *Client) Delete(ctx context.Context, targetPath string, options wc.DeleteOptions) error {
 	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error {
 		return database.DeleteWithNotify(ctx, targetPath, options, client.notify)
 	})
 }
 
+// Copy copies a working copy path and schedules the copy for addition.
 func (client *Client) Copy(ctx context.Context, sourcePath, destinationPath string) error {
 	return client.CopyToWC(ctx, []string{sourcePath}, destinationPath, svn.Revision{}, false, false)
 }
@@ -44,10 +48,11 @@ func (client *Client) CopyToWC(ctx context.Context, sources []string, destinatio
 	return client.CopyToWCWithOptions(ctx, sources, destination, revision, parents, move, CopyURLOptions{})
 }
 
+// CopyToWCWithOptions is CopyToWC with options.
 func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string, destination string, revision svn.Revision, parents, move bool, opts CopyURLOptions) error {
 	stat, err := os.Lstat(destination)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return fmt.Errorf("inspect copy destination: %w", err)
 	}
 	dir := stat != nil && stat.IsDir()
 	if len(sources) == 0 {
@@ -57,81 +62,113 @@ func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string,
 		if !parents || stat != nil {
 			return svn.NewError(svn.ErrWCNotDirectory, fmt.Sprintf("Path '%s' is not a directory", destination))
 		}
-		if err := client.Mkdir(ctx, destination, true); err != nil {
+		if err = client.Mkdir(ctx, destination, true); err != nil {
 			return err
 		}
 		dir = true
 	}
+	c := &workingCopier{client: client, destination: destination, revision: revision, dir: dir, parents: parents, move: move, options: opts}
 	for _, source := range sources {
-		if strings.HasPrefix(source, "^/") {
-			db, err := wc.Open(ctx, destination, wc.Options{})
-			if err != nil {
-				return err
-			}
-			source = strings.TrimSuffix(db.RepositoryRoot(), "/") + source[1:]
-			_ = db.Close()
-		}
-		raw, peg, err := SplitPegTarget(source)
-		if err != nil {
+		if err = c.add(ctx, source); err != nil {
 			return err
-		}
-		if svnpath.IsURL(raw) || revision.Kind != svn.RevisionUnspecified || peg.Kind != svn.RevisionUnspecified {
-			if move {
-				return svn.ErrUnsupportedFeature
-			}
-			if err := client.copyURLToWC(ctx, source, destination, revision, parents, opts); err != nil {
-				return err
-			}
-			continue
-		}
-		dst := destination
-		if move && filepath.Clean(raw) == filepath.Clean(destination) {
-			return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move path '%s' into itself", raw))
-		}
-		if dir {
-			abs, err := filepath.Abs(raw)
-			if err != nil {
-				return err
-			}
-			dst = filepath.Join(destination, filepath.Base(abs))
-		}
-		var pins []Action
-		if opts.PinExternals {
-			pins, err = client.workingPins(ctx, raw, "")
-			if err != nil {
-				return err
-			}
-		}
-		err = client.withDatabase(ctx, raw, func(db *wc.Database) error {
-			if move {
-				return db.MoveWithRevisions(ctx, raw, dst, parents, opts.AllowMixedRevisions, client.notify)
-			}
-			if err := db.CopyWithParents(ctx, raw, dst, parents, client.notify); err != nil {
-				return err
-			}
-			if len(pins) == 0 {
-				return nil
-			}
-			return client.withDatabase(ctx, dst, func(dest *wc.Database) error {
-				if err := applyPins(ctx, dest, dst, pins); err != nil || opts.IgnoreExternals {
-					return err
-				}
-				if err := dest.RefreshExternals(ctx, dst); err != nil {
-					return err
-				}
-				// A WC copy carries directory externals, not file externals.
-				return client.processExternals(ctx, dest, dst, wc.UpdateOptions{Depth: svn.DepthInfinity}, make(map[string]bool), true)
-			})
-		})
-		if err != nil {
-			return err
-		}
-		client.notify(notify.Notify{Action: notify.ActionCommitAdded, Path: dst})
-		if move {
-			client.notify(notify.Notify{Action: notify.ActionCommitDeleted, Path: raw})
 		}
 	}
 	return nil
+}
+
+// workingCopier copies or moves sources to a working copy destination.
+type workingCopier struct {
+	client             *Client
+	destination        string
+	revision           svn.Revision
+	dir, parents, move bool // dir: sources go below the destination
+	options            CopyURLOptions
+}
+
+func (c *workingCopier) add(ctx context.Context, source string) error {
+	source, err := expandRepositoryRoot(ctx, source, c.destination)
+	if err != nil {
+		return err
+	}
+	raw, peg, err := SplitPegTarget(source)
+	if err != nil {
+		return err
+	}
+	if svnpath.IsURL(raw) || c.revision.Kind != svn.RevisionUnspecified || peg.Kind != svn.RevisionUnspecified {
+		if c.move {
+			return svn.ErrUnsupportedFeature
+		}
+		return c.client.copyURLToWC(ctx, source, c.destination, c.revision, c.parents, c.options)
+	}
+	if c.move && filepath.Clean(raw) == filepath.Clean(c.destination) {
+		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move path '%s' into itself", raw))
+	}
+	dst, err := c.path(raw)
+	if err != nil {
+		return err
+	}
+	var pins []Action
+	if c.options.PinExternals {
+		pins, err = c.client.workingPins(ctx, raw, "")
+		if err != nil {
+			return err
+		}
+	}
+	err = c.client.withDatabase(ctx, raw, func(db *wc.Database) error { return c.copy(ctx, db, raw, dst, pins) })
+	if err != nil {
+		return err
+	}
+	c.client.notify(notify.Notify{Action: notify.ActionCommitAdded, Path: dst})
+	if c.move {
+		c.client.notify(notify.Notify{Action: notify.ActionCommitDeleted, Path: raw})
+	}
+	return nil
+}
+
+// expandRepositoryRoot replaces the ^ of a source by the repository root of the destination.
+func expandRepositoryRoot(ctx context.Context, source, destination string) (string, error) {
+	if !strings.HasPrefix(source, "^/") {
+		return source, nil
+	}
+	db, err := wc.Open(ctx, destination, wc.Options{})
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = db.Close() }()
+	return strings.TrimSuffix(db.RepositoryRoot(), "/") + source[1:], nil
+}
+
+func (c *workingCopier) path(raw string) (string, error) {
+	if !c.dir {
+		return c.destination, nil
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", fmt.Errorf("resolve copy source: %w", err)
+	}
+	return filepath.Join(c.destination, filepath.Base(abs)), nil
+}
+
+func (c *workingCopier) copy(ctx context.Context, db *wc.Database, raw, dst string, pins []Action) error {
+	if c.move {
+		return db.MoveWithRevisions(ctx, raw, dst, c.parents, c.options.AllowMixedRevisions, c.client.notify)
+	}
+	if err := db.CopyWithParents(ctx, raw, dst, c.parents, c.client.notify); err != nil {
+		return err
+	}
+	if len(pins) == 0 {
+		return nil
+	}
+	return c.client.withDatabase(ctx, dst, func(dest *wc.Database) error {
+		if err := applyPins(ctx, dest, dst, pins); err != nil || c.options.IgnoreExternals {
+			return err
+		}
+		if err := dest.RefreshExternals(ctx, dst); err != nil {
+			return err
+		}
+		// A WC copy carries directory externals, not file externals.
+		return c.client.processExternals(ctx, dest, dst, wc.UpdateOptions{Depth: svn.DepthInfinity}, make(map[string]bool), true)
+	})
 }
 
 func applyPins(ctx context.Context, db *wc.Database, dst string, pins []Action) error {
@@ -164,7 +201,7 @@ func (client *Client) copyURLToWC(ctx context.Context, source, destination strin
 		return err
 	}
 	defer target.close()
-	if stat, err := os.Lstat(destination); err == nil && stat.IsDir() {
+	if stat, statErr := os.Lstat(destination); statErr == nil && stat.IsDir() {
 		name := svnpath.URIBasename(raw)
 		if !filepath.IsLocal(name) || name == "." || filepath.Base(name) != name {
 			return svn.ErrBadFilename
@@ -172,35 +209,42 @@ func (client *Client) copyURLToWC(ctx context.Context, source, destination strin
 		destination = filepath.Join(destination, name)
 	}
 	return client.withDatabase(ctx, filepath.Dir(destination), func(db *wc.Database) error {
-		var pins []Action
-		if opts.PinExternals {
-			pins, err = client.pinnedExternalActions(ctx, target.url, ".", target.revision)
-			if err != nil {
-				return err
-			}
-		}
-		if err := db.CopyFromRepository(ctx, target.session, destination, target.revision, parents, client.notify); err != nil {
-			return err
-		}
-		if err := applyPins(ctx, db, destination, pins); err != nil || opts.IgnoreExternals {
-			return err
-		}
-		if err := db.RefreshExternals(ctx, destination); err != nil {
-			return err
-		}
-		return client.processExternals(ctx, db, destination, wc.UpdateOptions{Depth: svn.DepthInfinity, Notify: func(n notify.Notify) {
-			if n.Action == notify.ActionExternalEnd {
-				n.Copied = true
-			}
-			client.notify(n)
-		}}, make(map[string]bool), false)
+		return client.copySnapshot(ctx, db, target, destination, parents, opts)
 	})
 }
 
-func (client *Client) Move(ctx context.Context, sourcePath, destinationPath string, force bool) error {
+func (client *Client) copySnapshot(ctx context.Context, db *wc.Database, target *resolvedTarget, destination string, parents bool, opts CopyURLOptions) error {
+	var pins []Action
+	if opts.PinExternals {
+		var err error
+		pins, err = client.pinnedExternalActions(ctx, target.url, ".", target.revision)
+		if err != nil {
+			return err
+		}
+	}
+	if err := db.CopyFromRepository(ctx, target.session, destination, target.revision, parents, client.notify); err != nil {
+		return err
+	}
+	if err := applyPins(ctx, db, destination, pins); err != nil || opts.IgnoreExternals {
+		return err
+	}
+	if err := db.RefreshExternals(ctx, destination); err != nil {
+		return err
+	}
+	return client.processExternals(ctx, db, destination, wc.UpdateOptions{Depth: svn.DepthInfinity, Notify: func(n notify.Notify) {
+		if n.Action == notify.ActionExternalEnd {
+			n.Copied = true
+		}
+		client.notify(n)
+	}}, make(map[string]bool), false)
+}
+
+// Move moves a working copy path and schedules the change. The force argument has no effect.
+func (client *Client) Move(ctx context.Context, sourcePath, destinationPath string, _ bool) error {
 	return client.CopyToWC(ctx, []string{sourcePath}, destinationPath, svn.Revision{}, false, true)
 }
 
+// SetProperty sets a property of a working copy path. A nil value deletes it.
 func (client *Client) SetProperty(ctx context.Context, targetPath, name string, value []byte, force bool) error {
 	action := notify.ActionPropertyModified
 	err := client.withDatabase(ctx, targetPath, func(db *wc.Database) error {
@@ -223,6 +267,7 @@ func (client *Client) SetProperty(ctx context.Context, targetPath, name string, 
 	return err
 }
 
+// SetChangelist assigns a file to a changelist. An empty name removes it from its changelist.
 func (client *Client) SetChangelist(ctx context.Context, targetPath, changelist string) error {
 	return client.withDatabase(ctx, targetPath, func(db *wc.Database) error {
 		info, err := db.Info(ctx, targetPath)
@@ -249,24 +294,29 @@ func (client *Client) SetChangelist(ctx context.Context, targetPath, changelist 
 	})
 }
 
+// Revert undoes local changes.
 func (client *Client) Revert(ctx context.Context, targetPath string, options wc.RevertOptions) error {
 	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Revert(ctx, targetPath, options) })
 }
 
+// Resolve marks the conflicts of targetPath as resolved.
 func (client *Client) Resolve(ctx context.Context, targetPath string) error {
 	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Resolve(ctx, targetPath) })
 }
 
+// ResolveWithChoice resolves the conflicts of targetPath with choice.
 func (client *Client) ResolveWithChoice(ctx context.Context, targetPath string, choice wc.ConflictChoice) error {
 	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error {
 		return database.ResolveWithChoice(ctx, targetPath, choice)
 	})
 }
 
+// Cleanup finishes interrupted work, releases stale locks and removes unused pristine texts.
 func (client *Client) Cleanup(ctx context.Context, targetPath string) error {
 	return client.CleanupWithOptions(ctx, targetPath, wc.CleanupOptions{VacuumPristines: true})
 }
 
+// CleanupWithOptions cleans up the working copy of targetPath as options select.
 func (client *Client) CleanupWithOptions(ctx context.Context, targetPath string, options wc.CleanupOptions) error {
 	options.Target = targetPath
 	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.CleanupWithOptions(ctx, options) })
@@ -277,6 +327,6 @@ func (client *Client) withDatabase(ctx context.Context, targetPath string, opera
 	if err != nil {
 		return err
 	}
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 	return operation(database)
 }
