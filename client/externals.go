@@ -29,7 +29,7 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 	if err != nil {
 		return fmt.Errorf("resolve externals target: %w", err)
 	}
-	externals, err := database.Externals(ctx)
+	externals, err := externalsBelow(ctx, database, target)
 	if err != nil {
 		return err
 	}
@@ -37,13 +37,6 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 	for _, external := range externals {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		below, belowErr := externalDefinedBelow(database, target, external)
-		if belowErr != nil {
-			return belowErr
-		}
-		if !below || external.DefinitionReposPath == "" {
-			continue
 		}
 		failure, processErr := client.processExternal(ctx, database, external, options, visited, dirsOnly)
 		if processErr != nil {
@@ -54,6 +47,24 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 		}
 	}
 	return failed
+}
+
+func externalsBelow(ctx context.Context, database *wc.Database, target string) ([]wc.External, error) {
+	externals, err := database.Externals(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var result []wc.External
+	for _, external := range externals {
+		below, err := externalDefinedBelow(database, target, external)
+		if err != nil {
+			return nil, err
+		}
+		if below && external.DefinitionReposPath != "" {
+			result = append(result, external)
+		}
+	}
+	return result, nil
 }
 
 func externalDefinedBelow(database *wc.Database, target string, external wc.External) (bool, error) {

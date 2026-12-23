@@ -138,29 +138,48 @@ func read(reader io.Reader, base svn.Props, incremental bool) (svn.Props, error)
 		if records > maxHashRecords || totalBytes > maxHashBytes {
 			return nil, malformed("hashfile exceeds maximum size")
 		}
-		switch kind {
-		case 'D':
-			if !incremental {
-				return nil, malformed("delete record in non-incremental hash")
-			}
-			delete(properties, string(payload))
-		case 'K':
-			valueKind, value, err := readRecord(buffered)
-			if err != nil {
-				return nil, err
-			}
-			if valueKind != 'V' {
-				return nil, malformed("key record is not followed by a value record")
-			}
-			totalBytes += int64(len(value))
-			if totalBytes > maxHashBytes {
-				return nil, malformed("hashfile exceeds maximum size")
-			}
-			properties[string(payload)] = value
-		default:
-			return nil, malformed("unexpected record type %q", kind)
+		size, err := applyRecord(buffered, properties, kind, payload, incremental)
+		if err != nil {
+			return nil, err
+		}
+		totalBytes += int64(size)
+		if totalBytes > maxHashBytes {
+			return nil, malformed("hashfile exceeds maximum size")
 		}
 	}
+}
+
+// applyRecord stores or deletes one property and returns the size of its value.
+func applyRecord(reader *bufio.Reader, properties svn.Props, kind byte, name []byte, incremental bool) (int, error) {
+	switch kind {
+	case 'D':
+		if !incremental {
+			return 0, malformed("delete record in non-incremental hash")
+		}
+		delete(properties, string(name))
+		return 0, nil
+	case 'K':
+		value, err := readValue(reader)
+		if err != nil {
+			return 0, err
+		}
+		properties[string(name)] = value
+		return len(value), nil
+	default:
+		return 0, malformed("unexpected record type %q", kind)
+	}
+}
+
+// readValue reads the value record that must follow a key record.
+func readValue(reader *bufio.Reader) ([]byte, error) {
+	kind, value, err := readRecord(reader)
+	if err != nil {
+		return nil, err
+	}
+	if kind != 'V' {
+		return nil, malformed("key record is not followed by a value record")
+	}
+	return value, nil
 }
 
 func readRecord(reader *bufio.Reader) (byte, []byte, error) {

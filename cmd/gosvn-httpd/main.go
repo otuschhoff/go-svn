@@ -131,24 +131,32 @@ func (o *options) handler() (http.Handler, error) {
 	}
 	mux := http.NewServeMux()
 	mount := func(prefix string, next http.Handler) error { return mountPrefix(mux, prefix, next) }
-	if o.base.RootPath != "" || o.base.ParentPath != "" {
-		if err := mount(o.base.MountPath, wrap(o.base)); err != nil {
-			return nil, err
-		}
-	}
-	for _, spec := range o.locations {
-		loc, err := parseLocation(o.base, spec)
-		if err != nil {
-			return nil, err
-		}
-		if err := mount(loc.MountPath, wrap(loc)); err != nil {
-			return nil, err
-		}
+	if err := o.mountLocations(mount, wrap); err != nil {
+		return nil, err
 	}
 	if o.config == "" {
 		return mux, nil
 	}
 	return configure(o.config, o.base, passwords, mount, mux)
+}
+
+// mountLocations mounts the repositories given on the command line.
+func (o *options) mountLocations(mount func(string, http.Handler) error, wrap func(dav.Handler) http.Handler) error {
+	if o.base.RootPath != "" || o.base.ParentPath != "" {
+		if err := mount(o.base.MountPath, wrap(o.base)); err != nil {
+			return err
+		}
+	}
+	for _, spec := range o.locations {
+		loc, err := parseLocation(o.base, spec)
+		if err != nil {
+			return err
+		}
+		if err := mount(loc.MountPath, wrap(loc)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func mountPrefix(mux *http.ServeMux, prefix string, next http.Handler) error {
