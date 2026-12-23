@@ -120,27 +120,34 @@ func (q *request) authorize(h *Handler) bool {
 		return true
 	}
 	if !allowed(a.username(user)) {
-		status := http.StatusForbidden
-		if a != nil && user != "" {
-			q.w.Header().Set("WWW-Authenticate", basicRealm)
-			if a.GroupFallback != nil {
-				status = http.StatusUnauthorized
-			}
-		}
-		h.sendHTML(q.w, q.r, status, "")
+		h.denyUser(q, user)
 		return false
 	}
 	if q.rules != nil {
-		q.SetAuthz(func(_ context.Context, p string, write, recursive bool) (bool, error) {
-			need := authz.Read
-			if recursive {
-				need |= authz.Recursive
-			}
-			if write {
-				need |= authz.Write
-			}
-			return q.allowed(p, need), nil
-		})
+		q.SetAuthz(q.checkAccess)
 	}
 	return true
+}
+
+// checkAccess adapts the authz rules to the session callback.
+func (q *request) checkAccess(_ context.Context, p string, write, recursive bool) (bool, error) {
+	need := authz.Read
+	if recursive {
+		need |= authz.Recursive
+	}
+	if write {
+		need |= authz.Write
+	}
+	return q.allowed(p, need), nil
+}
+
+func (h *Handler) denyUser(q *request, user string) {
+	status := http.StatusForbidden
+	if h.Access != nil && user != "" {
+		q.w.Header().Set("WWW-Authenticate", basicRealm)
+		if h.Access.GroupFallback != nil {
+			status = http.StatusUnauthorized
+		}
+	}
+	h.sendHTML(q.w, q.r, status, "")
 }
