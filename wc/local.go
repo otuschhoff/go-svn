@@ -1260,9 +1260,13 @@ func (database *Database) SetProperty(ctx context.Context, targetPath, name stri
 	if info.OperationDepth > 0 && info.Schedule == ScheduleAdd && !info.Copied {
 		_, err = database.sql.ExecContext(ctx, `UPDATE NODES SET properties=? WHERE wc_id=? AND local_relpath=? AND op_depth=?`, propertyBytes(properties), database.wcID, info.RelativePath, info.OperationDepth)
 	} else {
+		var stored any // NULL: as in svn, restoring the base properties is not a modification
+		if !propsEqual(properties, info.BaseProperties) {
+			stored = propertyBytes(properties)
+		}
 		parent := svnpath.RelpathDirname(info.RelativePath)
 		_, err = database.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE (wc_id, local_relpath, parent_relpath, properties)
-		VALUES (?, ?, ?, ?) ON CONFLICT(wc_id, local_relpath) DO UPDATE SET properties=excluded.properties`, database.wcID, info.RelativePath, nullableParent(info.RelativePath, parent), propertyBytes(properties))
+		VALUES (?, ?, ?, ?) ON CONFLICT(wc_id, local_relpath) DO UPDATE SET properties=excluded.properties`, database.wcID, info.RelativePath, nullableParent(info.RelativePath, parent), stored)
 	}
 	if err == nil && info.Kind == svn.NodeFile && (name == props.Executable || name == props.NeedsLock && value == nil) {
 		return database.syncFileFlags(ctx, info.RelativePath)
