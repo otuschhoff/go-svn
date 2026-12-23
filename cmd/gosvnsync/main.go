@@ -45,11 +45,9 @@ func revisions(value string) (svn.Revnum, svn.Revnum, error) {
 		return 0, 0, err
 	}
 	for _, r := range []*svn.Revision{&rr.Start, &rr.End} {
-		switch r.Kind {
-		case svn.RevisionHead:
+		if r.Kind == svn.RevisionHead {
 			r.Number = svn.InvalidRevnum
-		case svn.RevisionNumber:
-		default:
+		} else if r.Kind != svn.RevisionNumber {
 			return 0, 0, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Invalid revision range '%s'", value))
 		}
 	}
@@ -80,37 +78,45 @@ const usage = `usage: svnsync SUBCOMMAND [ARGS & OPTIONS ...]
   info DEST_URL
   help [SUBCOMMAND]`
 
-func run(ctx context.Context, args []string, out io.Writer) error {
-	var m svnsync.Mirror
-	var quiet, allow, help, showVersion, noCache bool
-	var dir, rev string
-	var source, dest, both credentials
+type options struct {
+	mirror                                       svnsync.Mirror
+	quiet, allowNonEmpty, help, version, noCache bool
+	configDir, revision                          string
+	source, dest, both                           credentials
+}
+
+func (o *options) flags() *flag.FlagSet {
 	f := flag.NewFlagSet("svnsync", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
-	for prefix, c := range map[string]*credentials{"source-": &source, "sync-": &dest, "": &both} {
+	for prefix, c := range map[string]*credentials{"source-": &o.source, "sync-": &o.dest, "": &o.both} {
 		f.StringVar(&c.user, prefix+"username", "", "authentication username")
 		f.Func(prefix+"password", "authentication password", func(value string) error {
 			c.pass = &value
 			return nil
 		})
 	}
-	f.StringVar(&dir, "config-dir", "", "configuration directory")
-	f.BoolVar(&noCache, "no-auth-cache", false, "do not save credentials")
+	f.StringVar(&o.configDir, "config-dir", "", "configuration directory")
+	f.BoolVar(&o.noCache, "no-auth-cache", false, "do not save credentials")
 	f.Bool("non-interactive", false, "never prompt (default)")
-	f.BoolVar(&allow, "allow-non-empty", false, "accept existing matching history")
-	f.BoolVar(&m.DisableLocking, "disable-locking", false, "use external locking")
-	f.BoolVar(&m.StealLock, "steal-lock", false, "steal a stale lock")
-	f.BoolVar(&m.SkipUnchanged, "skip-unchanged", false, "skip identical revprops")
-	f.StringVar(&m.SourcePropEncoding, "source-prop-encoding", "", "source svn:* property encoding")
+	f.BoolVar(&o.allowNonEmpty, "allow-non-empty", false, "accept existing matching history")
+	f.BoolVar(&o.mirror.DisableLocking, "disable-locking", false, "use external locking")
+	f.BoolVar(&o.mirror.StealLock, "steal-lock", false, "steal a stale lock")
+	f.BoolVar(&o.mirror.SkipUnchanged, "skip-unchanged", false, "skip identical revprops")
+	f.StringVar(&o.mirror.SourcePropEncoding, "source-prop-encoding", "", "source svn:* property encoding")
 	for _, k := range []string{"q", "quiet"} {
-		f.BoolVar(&quiet, k, false, "suppress progress")
+		f.BoolVar(&o.quiet, k, false, "suppress progress")
 	}
 	for _, k := range []string{"r", "revision"} {
-		f.StringVar(&rev, k, "", "revision or range")
+		f.StringVar(&o.revision, k, "", "revision or range")
 	}
-	f.BoolVar(&help, "help", false, "show help")
-	f.BoolVar(&help, "h", false, "show help")
-	f.BoolVar(&showVersion, "version", false, "show program version")
+	f.BoolVar(&o.help, "help", false, "show help")
+	f.BoolVar(&o.help, "h", false, "show help")
+	f.BoolVar(&o.version, "version", false, "show program version")
+	return f
+}
+
+// parseArgs returns the positional arguments, between which options may appear.
+func parseArgs(f *flag.FlagSet, args []string) ([]string, error) {
 	args = slices.Clone(args)
 	var positional []string
 	for len(args) > 0 {
@@ -118,7 +124,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			args[0] = "-r=" + args[0][2:]
 		}
 		if err := f.Parse(args); err != nil {
-			return err
+			return nil, err //nolint:wrapcheck // Printed to the user, who needs no further context.
 		}
 		args = f.Args()
 		if len(args) > 0 {
@@ -126,95 +132,117 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			args = args[1:]
 		}
 	}
-	if showVersion {
-		if quiet {
-			fmt.Fprintln(out, buildinfo.String())
-			return nil
+	return positional, nil
+}
+
+func run(ctx context.Context, args []string, out io.Writer) error {
+	var o options
+	f := o.flags()
+	positional, err := parseArgs(f, args)
+	if err != nil {
+		return err
+	}
+	if o.version {
+		if !o.quiet {
+			fmt.Fprint(out, "gosvnsync, version ")
 		}
-		fmt.Fprintf(out, "gosvnsync, version %s\n", buildinfo.String())
+		fmt.Fprintln(out, buildinfo.String())
 		return nil
 	}
-	if help || len(positional) > 0 && positional[0] == "help" {
+	if o.help || len(positional) > 0 && positional[0] == "help" {
 		fmt.Fprintln(out, usage)
 		f.SetOutput(out)
 		f.PrintDefaults()
 		return nil
 	}
+	cmd, err := o.command(positional)
+	if err != nil {
+		return err
+	}
+	if o.both != (credentials{}) {
+		if o.source != (credentials{}) || o.dest != (credentials{}) {
+			return svn.NewError(svn.ErrCLArgParsingError, "Cannot mix shared and source/sync credentials")
+		}
+		o.source, o.dest = o.both, o.both
+	}
+	if !o.quiet {
+		o.mirror.Notify = func(s string) { fmt.Fprint(out, s) }
+	}
+	return o.execute(ctx, cmd, out)
+}
+
+type command struct {
+	name, dest, source string
+	start, end         svn.Revnum
+}
+
+func (o *options) command(positional []string) (command, error) {
 	if len(positional) < 2 || len(positional) > 3 {
-		return errors.New(usage)
+		return command{}, errors.New(usage)
 	}
-	cmd, url := positional[0], positional[1]
-	var src string
-	if len(positional) == 3 {
-		src = positional[2]
-	}
-	switch cmd {
+	positional = append(positional, "") // An omitted source is empty.
+	cmd := command{name: positional[0], dest: positional[1], source: positional[2]}
+	switch cmd.name {
 	case "init", "initialize":
-		if src == "" {
-			return errors.New(usage)
+		if cmd.source == "" {
+			return command{}, errors.New(usage)
 		}
 	case "sync", "synchronize":
 	case "copy-revprops":
-		if src != "" && !svnpath.IsURL(src) {
-			if rev != "" {
-				return svn.NewError(svn.ErrCLArgParsingError, "Multiple revision arguments encountered")
+		if cmd.source != "" && !svnpath.IsURL(cmd.source) {
+			if o.revision != "" {
+				return command{}, svn.NewError(svn.ErrCLArgParsingError, "Multiple revision arguments encountered")
 			}
-			rev, src = src, ""
+			o.revision, cmd.source = cmd.source, ""
 		}
 	case "info":
-		if src != "" {
-			return errors.New(usage)
+		if cmd.source != "" {
+			return command{}, errors.New(usage)
 		}
 	default:
 		// Preserve CLI text; svnsync.c:2301-2306 exits without an SVN error.
-		return cliError("Unknown command: '" + cmd + "'")
+		return command{}, cliError("Unknown command: '" + cmd.name + "'")
 	}
-	if rev != "" && cmd != "copy-revprops" {
-		return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Subcommand '%s' doesn't accept option '-r'", cmd))
+	if o.revision != "" && cmd.name != "copy-revprops" {
+		return command{}, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Subcommand '%s' doesn't accept option '-r'", cmd.name))
 	}
-	start, end, err := revisions(rev)
+	var err error
+	cmd.start, cmd.end, err = revisions(o.revision)
+	return cmd, err
+}
+
+func (o *options) execute(ctx context.Context, cmd command, out io.Writer) error {
+	cfg, err := config.Load(o.configDir)
 	if err != nil {
 		return err
 	}
-	if both != (credentials{}) {
-		if source != (credentials{}) || dest != (credentials{}) {
-			return svn.NewError(svn.ErrCLArgParsingError, "Cannot mix shared and source/sync credentials")
-		}
-		source, dest = both, both
-	}
-	if !quiet {
-		m.Notify = func(s string) { fmt.Fprint(out, s) }
-	}
-	cfg, err := config.Load(dir)
-	if err != nil {
-		return err
-	}
-	m.Destination, err = dest.open(ctx, url, cfg, noCache)
+	m := &o.mirror
+	m.Destination, err = o.dest.open(ctx, cmd.dest, cfg, o.noCache)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = m.Destination.Close() }()
-	if src == "" {
-		info, err := svnsync.Info(ctx, m.Destination)
-		if err != nil {
-			return err
+	if cmd.source == "" {
+		info, infoErr := svnsync.Info(ctx, m.Destination)
+		if infoErr != nil {
+			return infoErr
 		}
-		if cmd == "info" {
+		if cmd.name == "info" {
 			_, err = fmt.Fprintf(out, "Source URL: %s\nSource Repository UUID: %s\nLast Merged Revision: %d\n", info.URL, info.UUID, info.LastMerged)
 			return err
 		}
-		src = info.URL
+		cmd.source = info.URL
 	}
-	m.Source, err = source.open(ctx, src, cfg, noCache)
+	m.Source, err = o.source.open(ctx, cmd.source, cfg, o.noCache)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = m.Source.Close() }()
-	switch cmd {
+	switch cmd.name {
 	case "init", "initialize":
-		return m.Init(ctx, allow)
+		return m.Init(ctx, o.allowNonEmpty)
 	case "copy-revprops":
-		return m.CopyRevProps(ctx, start, end)
+		return m.CopyRevProps(ctx, cmd.start, cmd.end)
 	default:
 		return m.Sync(ctx)
 	}
