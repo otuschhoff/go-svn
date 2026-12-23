@@ -29,7 +29,7 @@ func (cmd *command) revpropRevision(ctx context.Context, targets []string, r svn
 	if len(targets) != 1 {
 		return r, svn.NewError(svn.ErrCLArgParsingError, "Wrong number of targets specified")
 	}
-	switch r.Kind {
+	switch r.Kind { //nolint:exhaustive // the other kinds need a working copy
 	case svn.RevisionNumber:
 		return r, nil
 	case svn.RevisionHead, svn.RevisionDate:
@@ -65,225 +65,290 @@ func (cmd *command) matchesChangelist(ctx context.Context, p string, filters []s
 	return info.WorkingCopy != nil && slices.Contains(filters, info.WorkingCopy.Changelist), nil
 }
 
-func (cmd *command) readProps(ctx context.Context, args []string, get bool) error {
+// propReader implements proplist and, when get is set, propget.
+type propReader struct {
+	cmd *command
+
+	get, revprop, xml, quiet, inherit, verbose, raw bool
+	multi                                           bool // name the target of each value
+	name, revision                                  string
+	rev                                             svn.Revision
+	depth                                           svn.Depth
+	filters                                         stringListFlag
+	result                                          propertiesXML
+}
+
+func (cmd *command) parseReadProps(args []string, get bool) (*propReader, []string, error) {
 	command := "proplist"
 	if get {
 		command = "propget"
 	}
+	o := &propReader{cmd: cmd, get: get}
 	f := newFlagSet(command, cmd.stderr)
-	var filters stringListFlag
-	f.Var(&filters, "changelist", "restrict to changelist")
-	revprop := f.Bool("revprop", false, "revision property")
-	r := f.String("revision", "", "revision")
+	f.Var(&o.filters, "changelist", "restrict to changelist")
+	f.BoolVar(&o.revprop, "revprop", false, "revision property")
+	f.StringVar(&o.revision, "revision", "", "revision")
 	depth := depthFlag(f, svn.DepthEmpty)
-	xmlOut := f.Bool("xml", false, "XML output")
-	quiet := f.Bool("quiet", false, "omit headings")
-	inherit := f.Bool("show-inherited-props", false, "show ancestor properties")
-	verbose := f.Bool("verbose", false, "show values")
-	raw := f.Bool("no-newline", false, "omit newline")
-	f.BoolVar(raw, "strict", false, "omit newline")
+	f.BoolVar(&o.xml, "xml", false, "XML output")
+	f.BoolVar(&o.quiet, "quiet", false, "omit headings")
+	f.BoolVar(&o.inherit, "show-inherited-props", false, "show ancestor properties")
+	f.BoolVar(&o.verbose, "verbose", false, "show values")
+	f.BoolVar(&o.raw, "no-newline", false, "omit newline")
+	f.BoolVar(&o.raw, "strict", false, "omit newline")
 	if err := f.Parse(args); err != nil {
-		return err
+		return nil, nil, fmt.Errorf("parse %s flags: %w", command, err)
 	}
+	o.depth = *depth
 	targets := f.Args()
-	name := ""
 	if get {
 		if len(targets) == 0 {
-			return svn.ErrCLArgParsingError
+			return nil, nil, svn.ErrCLArgParsingError
 		}
 		if !props.ValidPropertyName(targets[0]) {
-			return invalidPropertyName(targets[0])
+			return nil, nil, invalidPropertyName(targets[0])
 		}
-		name, targets = targets[0], targets[1:]
+		o.name, targets = targets[0], targets[1:]
 	}
 	targets = defaultTargets(targets)
-	if *inherit && *revprop {
-		return svn.ErrCLMutuallyExclusiveArgs
+	if o.inherit && o.revprop {
+		return nil, nil, svn.ErrCLMutuallyExclusiveArgs
 	}
-	multi := len(targets) > 1 || *depth > svn.DepthEmpty || *inherit
-	if *raw && (multi || *xmlOut) || get && *verbose && (*raw || *revprop || *xmlOut) {
-		return svn.ErrCLArgParsingError
+	o.multi = len(targets) > 1 || o.depth > svn.DepthEmpty || o.inherit
+	if o.raw && (o.multi || o.xml) || get && o.verbose && (o.raw || o.revprop || o.xml) {
+		return nil, nil, svn.ErrCLArgParsingError
 	}
-	rev, err := parseRevision(*r)
+	var err error
+	o.rev, err = parseRevision(o.revision)
+	return o, targets, err
+}
+
+func (cmd *command) readProps(ctx context.Context, args []string, get bool) error {
+	o, targets, err := cmd.parseReadProps(args, get)
 	if err != nil {
 		return err
 	}
-	if *revprop {
-		rev, err = cmd.revpropRevision(ctx, targets, rev)
+	read := o.readTarget
+	if o.revprop {
+		o.rev, err = cmd.revpropRevision(ctx, targets, o.rev)
 		if err != nil {
 			return err
 		}
-	}
-	result := propertiesXML{}
-	printProps := func(target string, p svn.Props, inheritedBy string) error {
-		if get {
-			v, ok := p[name]
-			if !ok {
-				if *revprop {
-					return svn.NewError(svn.ErrPropertyNotFound, fmt.Sprintf("Property '%s' not found on revision %s", name, *r))
-				}
-				if *depth > svn.DepthEmpty || *inherit {
-					return nil
-				}
-				fmt.Fprintf(cmd.stderr, "%s: warning: W200017: Property '%s' not found on '%s'\n", diagnosticName(), name, target)
-				return svn.ErrBase
-			}
-			p = svn.Props{name: v}
-		}
-		if len(p) == 0 && !*revprop {
-			return nil
-		}
-		if !*xmlOut && !*quiet && (!get || *verbose) {
-			if *revprop {
-				fmt.Fprintf(cmd.stdout, "Unversioned properties on revision %d:\n", rev.Number)
-			} else if inheritedBy != "" {
-				fmt.Fprintf(cmd.stdout, "Inherited properties on '%s',\nfrom '%s':\n", inheritedBy, target)
-			} else {
-				fmt.Fprintf(cmd.stdout, "Properties on '%s':\n", target)
-			}
-		}
-		var entries []propertyXML
-		for _, key := range sortedPropertyNames(p) {
-			v := p[key]
-			if *xmlOut {
-				item := propertyXML{Name: key}
-				if get || *verbose {
-					item = xmlProperty(key, v)
-				}
-				entries = append(entries, item)
-				continue
-			}
-			if get && !*verbose {
-				if multi && !*revprop {
-					fmt.Fprintf(cmd.stdout, "%s - ", target)
-				}
-				if strings.HasPrefix(key, "svn:") && bytes.ContainsRune(v, '\r') {
-					if err := props.Translate(bytes.NewReader(v), cmd.stdout, "native", nil, false, false); err != nil {
-						return err
-					}
-				} else if _, err := cmd.stdout.Write(v); err != nil {
-					return err
-				}
-				if !*raw {
-					fmt.Fprintln(cmd.stdout)
-				}
-			} else {
-				fmt.Fprintf(cmd.stdout, "  %s\n", key)
-				if *verbose {
-					fmt.Fprintf(cmd.stdout, "    %s\n", strings.ReplaceAll(string(v), "\n", "\n    "))
-				}
-			}
-		}
-		if *xmlOut {
-			if *revprop {
-				result.Revision = &revisionXML{rev.Number, entries}
-			} else {
-				item := propertiesXMLTarget{Path: target, Properties: entries}
-				if inheritedBy != "" {
-					item.Inherited, item.Properties = entries, nil
-				}
-				result.Targets = append(result.Targets, item)
-			}
-		}
-		return nil
+		read = o.readRevision
 	}
 	for _, target := range targets {
-		if *revprop {
-			p, err := cmd.client.RevisionProperties(ctx, target, rev)
-			if err != nil {
-				return err
-			}
-			if err = printProps(target, p, ""); err != nil {
-				return err
-			}
-			continue
-		}
-		plain, peg, err := client.SplitPegTarget(target)
-		if err != nil {
-			return err
-		}
-		operative := rev
-		if operative.Kind == svn.RevisionUnspecified {
-			operative = peg
-		}
-		if (operative.Kind == svn.RevisionBase || operative.Kind == svn.RevisionCommitted) && *inherit && !isURL(plain) {
-			info, err := cmd.client.WorkingInfo(ctx, plain)
-			if err != nil {
-				return err
-			}
-			if !info.Revision.IsValid() && !info.ChangedRevision.IsValid() {
-				continue
-			}
-			if operative.Kind == svn.RevisionBase {
-				operative = svn.Revision{Kind: svn.RevisionNumber, Number: info.Revision}
-			}
-		}
-		if operative.Kind == svn.RevisionUnspecified || operative.Kind == svn.RevisionWorking || operative.Kind == svn.RevisionBase {
-			target = plain
-		}
-		root := true
-		err = cmd.client.WalkTargets(ctx, target, operative, *depth, func(path string) error {
-			inheritHere := root && *inherit
-			root = false
-			if match, err := cmd.matchesChangelist(ctx, path, filters); !match {
-				return err
-			}
-			label := path
-			if path == target {
-				label = plain
-			}
-			opts := client.PropertyOptions{InfoOptions: client.InfoOptions{Revision: operative}}
-			var p svn.Props
-			var err error
-			if get {
-				var v []byte
-				var ok bool
-				v, ok, err = cmd.client.PropGet(ctx, path, name, opts)
-				if ok {
-					p = svn.Props{name: v}
-				}
-			} else {
-				p, err = cmd.client.PropList(ctx, path, opts)
-			}
-			if err != nil {
-				return err
-			}
-			if !filepath.IsAbs(plain) {
-				label = displayPath(label)
-			}
-			if inheritHere {
-				items, err := cmd.client.InheritedProperties(ctx, path, operative)
-				if err != nil {
-					return err
-				}
-				for _, item := range items {
-					if err := printProps(item.Path, item.Props, label); err != nil {
-						return err
-					}
-				}
-			}
-			return printProps(label, p, "")
-		})
-		if !get && errors.Is(err, svn.ErrUnversionedResource) {
-			if multi {
-				continue
-			}
-			return svn.NewError(svn.ErrIllegalTarget, "Could not display properties of all targets because some targets are not versioned")
-		}
-		if errors.Is(err, svn.ErrWCPathNotFound) {
-			if !get && multi {
-				continue
-			}
-			if !isURL(plain) && operative.Kind == svn.RevisionUnspecified {
-				return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", plain))
-			}
-		}
-		if err != nil {
+		if err = read(ctx, target); err != nil {
 			return err
 		}
 	}
-	if *xmlOut {
-		return writeXML(cmd.stdout, result)
+	if o.xml {
+		return writeXML(cmd.stdout, o.result)
+	}
+	return nil
+}
+
+func (o *propReader) readRevision(ctx context.Context, target string) error {
+	p, err := o.cmd.client.RevisionProperties(ctx, target, o.rev)
+	if err != nil {
+		return err
+	}
+	return o.print(target, p, "")
+}
+
+func (o *propReader) readTarget(ctx context.Context, target string) error {
+	plain, peg, err := client.SplitPegTarget(target)
+	if err != nil {
+		return err
+	}
+	operative := o.rev
+	if operative.Kind == svn.RevisionUnspecified {
+		operative = peg
+	}
+	if o.inherit && !isURL(plain) {
+		var committed bool
+		operative, committed, err = o.workingRevision(ctx, plain, operative)
+		if err != nil || !committed {
+			return err
+		}
+	}
+	if operative.Kind == svn.RevisionUnspecified || operative.Kind == svn.RevisionWorking || operative.Kind == svn.RevisionBase {
+		target = plain
+	}
+	inherit := o.inherit
+	err = o.cmd.client.WalkTargets(ctx, target, operative, o.depth, func(path string) error {
+		inheritHere := inherit
+		inherit = false // only for the root
+		label := path
+		if path == target {
+			label = plain
+		}
+		if !filepath.IsAbs(plain) {
+			label = displayPath(label)
+		}
+		return o.readPath(ctx, path, label, operative, inheritHere)
+	})
+	return o.targetError(plain, operative, err)
+}
+
+// workingRevision replaces BASE by its number. It reports false for a node without a revision.
+func (o *propReader) workingRevision(ctx context.Context, path string, operative svn.Revision) (svn.Revision, bool, error) {
+	if operative.Kind != svn.RevisionBase && operative.Kind != svn.RevisionCommitted {
+		return operative, true, nil
+	}
+	info, err := o.cmd.client.WorkingInfo(ctx, path)
+	if err != nil {
+		return operative, false, err
+	}
+	if !info.Revision.IsValid() && !info.ChangedRevision.IsValid() {
+		return operative, false, nil
+	}
+	if operative.Kind == svn.RevisionBase {
+		operative = svn.Revision{Kind: svn.RevisionNumber, Number: info.Revision}
+	}
+	return operative, true, nil
+}
+
+func (o *propReader) readPath(ctx context.Context, path, label string, operative svn.Revision, inherit bool) error {
+	if match, err := o.cmd.matchesChangelist(ctx, path, o.filters); !match {
+		return err
+	}
+	p, err := o.properties(ctx, path, operative)
+	if err != nil {
+		return err
+	}
+	if inherit {
+		items, err := o.cmd.client.InheritedProperties(ctx, path, operative)
+		if err != nil {
+			return err
+		}
+		for _, item := range items {
+			if err = o.print(item.Path, item.Props, label); err != nil {
+				return err
+			}
+		}
+	}
+	return o.print(label, p, "")
+}
+
+func (o *propReader) properties(ctx context.Context, path string, operative svn.Revision) (svn.Props, error) {
+	opts := client.PropertyOptions{InfoOptions: client.InfoOptions{Revision: operative}}
+	if !o.get {
+		return o.cmd.client.PropList(ctx, path, opts)
+	}
+	v, ok, err := o.cmd.client.PropGet(ctx, path, o.name, opts)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return svn.Props{o.name: v}, nil
+}
+
+// targetError decides whether a failed target stops the command, and with which message.
+func (o *propReader) targetError(plain string, operative svn.Revision, err error) error {
+	unversioned := !o.get && errors.Is(err, svn.ErrUnversionedResource)
+	missing := errors.Is(err, svn.ErrWCPathNotFound)
+	switch {
+	case !o.get && o.multi && (unversioned || missing):
+		return nil
+	case unversioned:
+		return svn.NewError(svn.ErrIllegalTarget, "Could not display properties of all targets because some targets are not versioned")
+	case missing && !isURL(plain) && operative.Kind == svn.RevisionUnspecified:
+		return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", plain))
+	default:
+		return err
+	}
+}
+
+func (o *propReader) print(target string, p svn.Props, inheritedBy string) error {
+	if o.get {
+		v, ok := p[o.name]
+		if !ok {
+			return o.notFound(target)
+		}
+		p = svn.Props{o.name: v}
+	}
+	if len(p) == 0 && !o.revprop {
+		return nil
+	}
+	if o.xml {
+		o.collect(target, p, inheritedBy)
+		return nil
+	}
+	o.printHeading(target, inheritedBy)
+	for _, key := range sortedPropertyNames(p) {
+		if !o.get || o.verbose {
+			o.printProperty(key, p[key])
+		} else if err := o.printValue(target, key, p[key]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (o *propReader) notFound(target string) error {
+	if o.revprop {
+		return svn.NewError(svn.ErrPropertyNotFound, fmt.Sprintf("Property '%s' not found on revision %s", o.name, o.revision))
+	}
+	if o.depth > svn.DepthEmpty || o.inherit {
+		return nil
+	}
+	fmt.Fprintf(o.cmd.stderr, "%s: warning: W200017: Property '%s' not found on '%s'\n", diagnosticName(), o.name, target)
+	return svn.ErrBase
+}
+
+func (o *propReader) collect(target string, p svn.Props, inheritedBy string) {
+	var entries []propertyXML
+	for _, key := range sortedPropertyNames(p) {
+		item := propertyXML{Name: key}
+		if o.get || o.verbose {
+			item = xmlProperty(key, p[key])
+		}
+		entries = append(entries, item)
+	}
+	if o.revprop {
+		o.result.Revision = &revisionXML{o.rev.Number, entries}
+		return
+	}
+	item := propertiesXMLTarget{Path: target, Properties: entries}
+	if inheritedBy != "" {
+		item.Inherited, item.Properties = entries, nil
+	}
+	o.result.Targets = append(o.result.Targets, item)
+}
+
+func (o *propReader) printHeading(target, inheritedBy string) {
+	if o.quiet || o.get && !o.verbose {
+		return
+	}
+	switch {
+	case o.revprop:
+		fmt.Fprintf(o.cmd.stdout, "Unversioned properties on revision %d:\n", o.rev.Number)
+	case inheritedBy != "":
+		fmt.Fprintf(o.cmd.stdout, "Inherited properties on '%s',\nfrom '%s':\n", inheritedBy, target)
+	default:
+		fmt.Fprintf(o.cmd.stdout, "Properties on '%s':\n", target)
+	}
+}
+
+func (o *propReader) printProperty(key string, value []byte) {
+	fmt.Fprintf(o.cmd.stdout, "  %s\n", key)
+	if o.verbose {
+		fmt.Fprintf(o.cmd.stdout, "    %s\n", strings.ReplaceAll(string(value), "\n", "\n    "))
+	}
+}
+
+func (o *propReader) printValue(target, key string, value []byte) error {
+	out := o.cmd.stdout
+	if o.multi && !o.revprop {
+		fmt.Fprintf(out, "%s - ", target)
+	}
+	if strings.HasPrefix(key, "svn:") && bytes.ContainsRune(value, '\r') {
+		if err := props.Translate(bytes.NewReader(value), out, "native", nil, false, false); err != nil {
+			return err
+		}
+	} else if _, err := out.Write(value); err != nil {
+		return err
+	}
+	if !o.raw {
+		fmt.Fprintln(out)
 	}
 	return nil
 }
@@ -298,130 +363,179 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 	r := f.String("revision", "", "revision")
 	depth := depthFlag(f, svn.DepthEmpty)
 	if err := f.Parse(args); err != nil {
-		return err
+		return fmt.Errorf("parse propset flags: %w", err)
 	}
 	name := f.Arg(0)
 	if f.NArg() == 0 {
 		return svn.ErrCLArgParsingError
 	}
-	if !remove && !props.ValidPropertyName(name) {
-		return invalidPropertyName(name)
-	}
 	targets := f.Args()[1:]
 	var value []byte
 	if !remove {
-		if *file != "" {
-			data, err := readInput(cmd.stdin, *file)
-			if err != nil {
-				return err
-			}
-			value = data
-		} else {
-			if len(targets) == 0 {
-				return svn.ErrCLArgParsingError
-			}
-			value, targets = []byte(targets[0]), targets[1:]
-		}
-		if err := cmd.checkPropertyEncoding(name); err != nil {
+		var err error
+		value, targets, err = cmd.propsetValue(name, *file, targets)
+		if err != nil {
 			return err
-		}
-		if strings.HasPrefix(name, "svn:") {
-			text, err := cmd.normalizedText(string(value), "property value")
-			if err != nil {
-				return err
-			}
-			value = []byte(text)
 		}
 	}
 	if *revprop {
-		targets = defaultTargets(targets)
-		rev, err := parseRevision(*r)
-		if err != nil {
-			return err
-		}
-		rev, err = cmd.revpropRevision(ctx, targets, rev)
-		if err != nil {
-			return err
-		}
-		return cmd.client.ChangeRevisionProperty(ctx, targets[0], rev, name, value, nil, *force)
+		return cmd.changeRevprop(ctx, defaultTargets(targets), *r, name, value, *force)
 	}
-	if !remove && (name == props.NeedsLock || name == props.Executable || name == props.Special) {
-		switch strings.ToLower(strings.TrimSpace(string(value))) {
-		case "", "no", "off", "false", "0":
-			fmt.Fprintf(cmd.stderr, "%s: warning: W125005: To turn off the %s property, use 'svn propdel';\nsetting the property to '%s' will not turn it off.\n", diagnosticName(), name, value)
-		}
-	}
-	// svn/props.c: a near-miss prefix only matters for a known suffix.
-	if !remove && !*force && len(name) > 4 && name[3] == ':' && !svn.IsSVNProp(name) {
-		suggestion := "svn:" + name[4:]
-		prefix := name[:3]
-		if props.KnownNodeProperty(suggestion) {
-			for _, pair := range []string{prefix[:2], prefix[1:], prefix[:1] + prefix[2:]} {
-				if pair == "sv" || pair == "sn" || pair == "vn" {
-					return svn.NewError(svn.ErrClientPropertyName, fmt.Sprintf("'%s' is not a valid svn: property name; did you mean '%s'?", name, suggestion))
-				}
-			}
+	if !remove {
+		if err := cmd.checkPropset(name, value, *force); err != nil {
+			return err
 		}
 	}
 	if *r != "" || len(targets) == 0 && !remove {
 		return svn.ErrCLArgParsingError
 	}
 	for _, target := range defaultTargets(targets) {
-		if isURL(target) {
-			return svn.ErrCLArgParsingError
-		}
-		err := cmd.client.WalkTargets(ctx, target, svn.Revision{}, *depth, func(p string) error {
-			if match, err := cmd.matchesChangelist(ctx, p, filters); !match {
-				return err
-			}
-			err := cmd.client.SetProperty(ctx, p, name, value, *force)
-			if err == nil && name == props.MIMEType && props.IsBinaryMIMEType(string(value)) {
-				if stat, err := os.Lstat(p); err == nil && stat.Mode().IsRegular() {
-					if file, err := os.Open(p); err == nil {
-						const mimeSampleBytes = 1024
-						sample, err := io.ReadAll(io.LimitReader(file, mimeSampleBytes))
-						file.Close()
-						if err == nil && len(sample) > 0 && !props.IsBinaryMIMEType(props.DetectMIMEType("", sample)) {
-							fmt.Fprintf(cmd.stderr, "%s: warning: '%s' is a binary mime-type but file '%s' looks like text; diff, merge, blame, and other operations will stop working on this file\n", diagnosticName(), value, p)
-						}
-					}
-				}
-			}
-			if *depth > svn.DepthEmpty && errors.Is(err, svn.ErrBadPropKind) {
-				return nil
-			}
-			return err
-		})
-		if err != nil {
+		if err := cmd.setProperties(ctx, target, *depth, filters, name, value, *force); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (cmd *command) propedit(ctx context.Context, args []string) error {
-	f := newFlagSet("propedit", cmd.stderr)
-	revprops := commitProperties(f)
-	revprop := f.Bool("revprop", false, "revision property")
-	r := f.String("revision", "", "revision")
-	force := f.Bool("force", false, "force")
-	if err := f.Parse(args); err != nil {
-		return err
+func (cmd *command) setProperties(ctx context.Context, target string, depth svn.Depth, filters stringListFlag, name string, value []byte, force bool) error {
+	if isURL(target) {
+		return svn.ErrCLArgParsingError
 	}
-	name := f.Arg(0)
+	return cmd.client.WalkTargets(ctx, target, svn.Revision{}, depth, func(p string) error {
+		if match, err := cmd.matchesChangelist(ctx, p, filters); !match {
+			return err
+		}
+		err := cmd.setProperty(ctx, p, name, value, force)
+		if depth > svn.DepthEmpty && errors.Is(err, svn.ErrBadPropKind) {
+			return nil
+		}
+		return err
+	})
+}
+
+// propsetValue reads the value from file or, without one, from the first target. It returns the
+// remaining targets.
+func (cmd *command) propsetValue(name, file string, targets []string) ([]byte, []string, error) {
 	if !props.ValidPropertyName(name) {
-		return invalidPropertyName(name)
+		return nil, nil, invalidPropertyName(name)
+	}
+	var value []byte
+	if file != "" {
+		var err error
+		if value, err = readInput(cmd.stdin, file); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if len(targets) == 0 {
+			return nil, nil, svn.ErrCLArgParsingError
+		}
+		value, targets = []byte(targets[0]), targets[1:]
 	}
 	if err := cmd.checkPropertyEncoding(name); err != nil {
-		return err
+		return nil, nil, err
 	}
-	targets := defaultTargets(f.Args()[1:])
-	rev, err := parseRevision(*r)
+	if strings.HasPrefix(name, "svn:") {
+		text, err := cmd.normalizedText(string(value), "property value")
+		if err != nil {
+			return nil, nil, err
+		}
+		value = []byte(text)
+	}
+	return value, targets, nil
+}
+
+func (cmd *command) changeRevprop(ctx context.Context, targets []string, r, name string, value []byte, force bool) error {
+	rev, err := parseRevision(r)
 	if err != nil {
 		return err
 	}
-	if *revprop {
-		rev, err = cmd.revpropRevision(ctx, targets, rev)
+	rev, err = cmd.revpropRevision(ctx, targets, rev)
+	if err != nil {
+		return err
+	}
+	return cmd.client.ChangeRevisionProperty(ctx, targets[0], rev, name, value, nil, force)
+}
+
+// checkPropset warns about values that look like "off" and rejects misspelled svn: names.
+func (cmd *command) checkPropset(name string, value []byte, force bool) error {
+	if name == props.NeedsLock || name == props.Executable || name == props.Special {
+		switch strings.ToLower(strings.TrimSpace(string(value))) {
+		case "", "no", "off", "false", "0":
+			fmt.Fprintf(cmd.stderr, "%s: warning: W125005: To turn off the %s property, use 'svn propdel';\nsetting the property to '%s' will not turn it off.\n", diagnosticName(), name, value)
+		}
+	}
+	// svn/props.c: a near-miss prefix only matters for a known suffix.
+	if force || len(name) <= 4 || name[3] != ':' || svn.IsSVNProp(name) {
+		return nil
+	}
+	suggestion := "svn:" + name[4:]
+	if !props.KnownNodeProperty(suggestion) {
+		return nil
+	}
+	prefix := name[:3]
+	for _, pair := range []string{prefix[:2], prefix[1:], prefix[:1] + prefix[2:]} {
+		if pair == "sv" || pair == "sn" || pair == "vn" {
+			return svn.NewError(svn.ErrClientPropertyName, fmt.Sprintf("'%s' is not a valid svn: property name; did you mean '%s'?", name, suggestion))
+		}
+	}
+	return nil
+}
+
+func (cmd *command) setProperty(ctx context.Context, path, name string, value []byte, force bool) error {
+	if err := cmd.client.SetProperty(ctx, path, name, value, force); err != nil {
+		return err
+	}
+	if name == props.MIMEType && props.IsBinaryMIMEType(string(value)) && looksLikeText(path) {
+		fmt.Fprintf(cmd.stderr, "%s: warning: '%s' is a binary mime-type but file '%s' looks like text; diff, merge, blame, and other operations will stop working on this file\n", diagnosticName(), value, path)
+	}
+	return nil
+}
+
+func looksLikeText(path string) bool {
+	if stat, err := os.Lstat(path); err != nil || !stat.Mode().IsRegular() {
+		return false
+	}
+	file, err := os.Open(path) //nolint:gosec // the user names the working copy file
+	if err != nil {
+		return false
+	}
+	defer func() { _ = file.Close() }()
+	const mimeSampleBytes = 1024
+	sample, err := io.ReadAll(io.LimitReader(file, mimeSampleBytes))
+	return err == nil && len(sample) > 0 && !props.IsBinaryMIMEType(props.DetectMIMEType("", sample))
+}
+
+// propertyEdit holds the propedit options that apply to every target.
+type propertyEdit struct {
+	name           string
+	rev            svn.Revision
+	revprop, force bool
+	revprops       func(string) svn.Props
+}
+
+func (cmd *command) propedit(ctx context.Context, args []string) error {
+	f := newFlagSet("propedit", cmd.stderr)
+	e := propertyEdit{revprops: commitProperties(f)}
+	f.BoolVar(&e.revprop, "revprop", false, "revision property")
+	r := f.String("revision", "", "revision")
+	f.BoolVar(&e.force, "force", false, "force")
+	if err := f.Parse(args); err != nil {
+		return fmt.Errorf("parse propedit flags: %w", err)
+	}
+	e.name = f.Arg(0)
+	if !props.ValidPropertyName(e.name) {
+		return invalidPropertyName(e.name)
+	}
+	if err := cmd.checkPropertyEncoding(e.name); err != nil {
+		return err
+	}
+	targets := defaultTargets(f.Args()[1:])
+	var err error
+	if e.rev, err = parseRevision(*r); err != nil {
+		return err
+	}
+	if e.revprop {
+		e.rev, err = cmd.revpropRevision(ctx, targets, e.rev)
 		if err != nil {
 			return err
 		}
@@ -429,80 +543,98 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 		return svn.ErrCLArgParsingError
 	}
 	for _, target := range targets {
-		var p svn.Props
-		var info *client.Info
-		where := fmt.Sprintf("'%s'", target)
-		if *revprop {
-			p, err = cmd.client.RevisionProperties(ctx, target, rev)
-			where = fmt.Sprintf("revision %d", rev.Number)
-		} else {
-			opts := client.PropertyOptions{}
-			if isURL(target) {
-				info, err = cmd.client.Info(ctx, target, client.InfoOptions{})
-				if err != nil {
-					return err
-				}
-				opts.Revision = svn.Revision{Kind: svn.RevisionNumber, Number: info.Revision}
-			}
-			p, err = cmd.client.PropList(ctx, target, opts)
-		}
-		if err != nil {
+		if err = cmd.editProperty(ctx, target, e); err != nil {
 			return err
 		}
-		old := p[name]
-		filename := "svn-prop.tmp"
-		if *revprop {
-			filename = fmt.Sprintf("svn-revprop-r%d.tmp", rev.Number)
-		}
-		input := old
-		if cmd.global.encoding != "" {
-			encoded, err := cmd.convertText(string(old), true)
-			if err != nil {
-				return err
-			}
-			input = []byte(encoded)
-		}
-		value, err := cmd.editValue(ctx, cmd.global.editor, filename, input)
-		if err == nil && strings.HasPrefix(name, "svn:") {
-			var text string
-			text, err = cmd.normalizedText(string(value), "property value")
-			value = []byte(text)
-		}
-		if err != nil {
+	}
+	return nil
+}
+
+func (cmd *command) editProperty(ctx context.Context, target string, e propertyEdit) error {
+	p, info, err := cmd.editedProperties(ctx, target, e)
+	if err != nil {
+		return err
+	}
+	where, filename := fmt.Sprintf("'%s'", target), "svn-prop.tmp"
+	if e.revprop {
+		where, filename = fmt.Sprintf("revision %d", e.rev.Number), fmt.Sprintf("svn-revprop-r%d.tmp", e.rev.Number)
+	}
+	old := p[e.name]
+	value, err := cmd.editPropertyValue(ctx, filename, e.name, old)
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(value, old) {
+		fmt.Fprintf(cmd.stdout, "No changes to property '%s' on %s\n", e.name, where)
+		return nil
+	}
+	switch {
+	case e.revprop:
+		if err = cmd.client.ChangeRevisionProperty(ctx, target, e.rev, e.name, value, &old, e.force); err != nil {
 			return err
 		}
-		if bytes.Equal(value, old) {
-			fmt.Fprintf(cmd.stdout, "No changes to property '%s' on %s\n", name, where)
-			continue
+		fmt.Fprintf(cmd.stdout, "Set new value for property '%s' on %s\n", e.name, where)
+		return nil
+	case info != nil:
+		return cmd.commitProperty(ctx, info, e, value)
+	default:
+		return cmd.client.SetProperty(ctx, target, e.name, value, e.force)
+	}
+}
+
+// editedProperties also returns the node information of a URL target.
+func (cmd *command) editedProperties(ctx context.Context, target string, e propertyEdit) (svn.Props, *client.Info, error) {
+	if e.revprop {
+		p, err := cmd.client.RevisionProperties(ctx, target, e.rev)
+		return p, nil, err
+	}
+	opts := client.PropertyOptions{}
+	var info *client.Info
+	if isURL(target) {
+		var err error
+		info, err = cmd.client.Info(ctx, target, client.InfoOptions{})
+		if err != nil {
+			return nil, nil, err
 		}
-		if *revprop {
-			err = cmd.client.ChangeRevisionProperty(ctx, target, rev, name, value, &old, *force)
-			if err == nil {
-				fmt.Fprintf(cmd.stdout, "Set new value for property '%s' on %s\n", name, where)
-			}
-		} else if info != nil {
-			if !*force {
-				value, err = props.Canonicalize(name, value, info.Kind)
-				if err != nil {
-					return err
-				}
-			}
-			logText, logErr := cmd.logMessage(ctx)
-			if logErr != nil {
-				return logErr
-			}
-			commit, commitErr := cmd.client.Mucc(ctx, info.RepositoryRoot, []client.Action{{Kind: client.ActionSetProperty, Path: info.URL, PropertyName: name, PropertyValue: value, NodeKind: info.Kind}}, client.MuccOptions{BaseRevision: info.Revision, RevisionProperties: revprops(logText)})
-			if commitErr != nil {
-				return fmt.Errorf("commit property: %w", commitErr)
-			}
-			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", commit.Revision)
-		} else {
-			err = cmd.client.SetProperty(ctx, target, name, value, *force)
+		opts.Revision = svn.Revision{Kind: svn.RevisionNumber, Number: info.Revision}
+	}
+	p, err := cmd.client.PropList(ctx, target, opts)
+	return p, info, err
+}
+
+func (cmd *command) editPropertyValue(ctx context.Context, filename, name string, value []byte) ([]byte, error) {
+	if cmd.global.encoding != "" {
+		encoded, err := cmd.convertText(string(value), true)
+		if err != nil {
+			return nil, err
 		}
+		value = []byte(encoded)
+	}
+	value, err := cmd.editValue(ctx, cmd.global.editor, filename, value)
+	if err != nil || !strings.HasPrefix(name, "svn:") {
+		return value, err
+	}
+	text, err := cmd.normalizedText(string(value), "property value")
+	return []byte(text), err
+}
+
+func (cmd *command) commitProperty(ctx context.Context, info *client.Info, e propertyEdit, value []byte) error {
+	if !e.force {
+		var err error
+		value, err = props.Canonicalize(e.name, value, info.Kind)
 		if err != nil {
 			return err
 		}
 	}
+	logText, err := cmd.logMessage(ctx)
+	if err != nil {
+		return err
+	}
+	commit, err := cmd.client.Mucc(ctx, info.RepositoryRoot, []client.Action{{Kind: client.ActionSetProperty, Path: info.URL, PropertyName: e.name, PropertyValue: value, NodeKind: info.Kind}}, client.MuccOptions{BaseRevision: info.Revision, RevisionProperties: e.revprops(logText)})
+	if err != nil {
+		return fmt.Errorf("commit property: %w", err)
+	}
+	fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", commit.Revision)
 	return nil
 }
 
