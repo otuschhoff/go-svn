@@ -14,7 +14,7 @@ import (
 	"testing"
 )
 
-var updateGoldens = flag.Bool("update", false, "update golden test files")
+var updateGoldens = flag.Bool("update", false, "update golden test files") //nolint:gochecknoglobals // Test flags must be registered before flag.Parse runs.
 
 // InstallAcceptingHook installs a repository hook that always succeeds.
 func InstallAcceptingHook(t testing.TB, repoPath, name string) {
@@ -24,7 +24,7 @@ func InstallAcceptingHook(t testing.TB, repoPath, name string) {
 		name += ".bat"
 		script = "@exit 0\r\n"
 	}
-	if err := os.WriteFile(filepath.Join(repoPath, "hooks", name), []byte(script), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(repoPath, "hooks", name), []byte(script), 0o755); err != nil { //nolint:gosec // Hooks must be executable.
 		t.Fatal(err)
 	}
 }
@@ -57,16 +57,16 @@ func Golden(t testing.TB, name string, got []byte) {
 	t.Helper()
 
 	if *updateGoldens {
-		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil { //nolint:gosec // Goldens are ordinary source files.
 			t.Fatalf("create golden directory: %v", err)
 		}
-		if err := os.WriteFile(name, got, 0o644); err != nil {
+		if err := os.WriteFile(name, got, 0o644); err != nil { //nolint:gosec // Goldens are ordinary source files.
 			t.Fatalf("update golden %q: %v", name, err)
 		}
 		return
 	}
 
-	want, err := os.ReadFile(name)
+	want, err := os.ReadFile(name) //nolint:gosec // Tests choose their own golden files.
 	if err != nil {
 		t.Fatalf("read golden %q: %v (run tests with -update to create it)", name, err)
 	}

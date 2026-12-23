@@ -1,3 +1,4 @@
+// Package servers starts reference Subversion servers for integration tests.
 package servers
 
 import (
@@ -17,6 +18,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/testutil"
 )
 
+// DockerOptions configures the containers. Empty credentials and a zero timeout select defaults.
 type DockerOptions struct {
 	TLS            bool
 	DisableV2      bool
@@ -26,6 +28,19 @@ type DockerOptions struct {
 	StartupTimeout time.Duration
 }
 
+func (options *DockerOptions) applyDefaults() {
+	if options.Username == "" {
+		options.Username = "fixture"
+	}
+	if options.Password == "" {
+		options.Password = "fixture"
+	}
+	if options.StartupTimeout <= 0 {
+		options.StartupTimeout = 2 * time.Minute
+	}
+}
+
+// DockerServers is a running pair of svnserve and httpd containers serving the same repositories.
 type DockerServers struct {
 	SvnURL   string
 	HTTPURL  string
@@ -36,22 +51,16 @@ type DockerServers struct {
 	once     sync.Once
 }
 
+// StartDockerServers serves the repositories below repositoriesRoot until the test ends. It skips
+// the test when Docker is unavailable.
 func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOptions) *DockerServers {
 	t.Helper()
 	docker := testutil.RequireTool(t, "docker", "GOSVN_DOCKER_BIN")
-	if options.Username == "" {
-		options.Username = "fixture"
-	}
-	if options.Password == "" {
-		options.Password = "fixture"
-	}
-	if options.StartupTimeout <= 0 {
-		options.StartupTimeout = 2 * time.Minute
-	}
+	options.applyDefaults()
 	repositoriesRoot = absoluteDirectory(t, repositoriesRoot)
 	composePath := dockerComposePath(t)
 
-	if output, err := exec.Command(docker, "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil {
+	if output, err := exec.Command(docker, "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil { //nolint:gosec // Runs the docker client selected for the tests.
 		t.Skipf("Docker daemon is unavailable: %v: %s", err, output)
 	}
 	_, svnPort, err := reserveAddress("127.0.0.1")
@@ -97,22 +106,22 @@ func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 		"GOSVN_PASSWORD="+options.Password,
 	)
 	composeArgs := []string{"compose", "-f", composePath, "-p", project}
-	up := exec.Command(docker, append(composeArgs, "up", "-d", "--build")...)
+	up := exec.Command(docker, append(composeArgs, "up", "-d", "--build")...) //nolint:gosec // Runs the docker client selected for the tests.
 	up.Env = environment
 	if output, err := up.CombinedOutput(); err != nil {
 		t.Fatalf("start Docker integration servers: %v:\n%s", err, output)
 	}
 
 	closeServers := func() {
-		down := exec.Command(docker, append(composeArgs, "down", "--volumes", "--remove-orphans")...)
+		down := exec.Command(docker, append(composeArgs, "down", "--volumes", "--remove-orphans")...) //nolint:gosec // Runs the docker client selected for the tests.
 		down.Env = environment
 		_, _ = down.CombinedOutput()
 	}
 	serverOutput := func() string {
-		logs := exec.Command(docker, append(composeArgs, "logs", "--no-color")...)
+		logs := exec.Command(docker, append(composeArgs, "logs", "--no-color")...) //nolint:gosec // Runs the docker client selected for the tests.
 		logs.Env = environment
 		composeOutput, _ := logs.CombinedOutput()
-		errorLog := exec.Command(docker, append(composeArgs, "exec", "-T", "httpd", "cat", "/var/log/apache2/error.log")...)
+		errorLog := exec.Command(docker, append(composeArgs, "exec", "-T", "httpd", "cat", "/var/log/apache2/error.log")...) //nolint:gosec // Runs the docker client selected for the tests.
 		errorLog.Env = environment
 		apacheOutput, _ := errorLog.CombinedOutput()
 		return string(composeOutput) + string(apacheOutput)
@@ -141,6 +150,7 @@ func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 	return servers
 }
 
+// Output returns the container logs collected so far.
 func (s *DockerServers) Output() string {
 	if s == nil || s.output == nil {
 		return ""
@@ -148,6 +158,7 @@ func (s *DockerServers) Output() string {
 	return s.output()
 }
 
+// Close removes the containers. Only the first call has an effect.
 func (s *DockerServers) Close() {
 	if s != nil && s.close != nil {
 		s.once.Do(s.close)

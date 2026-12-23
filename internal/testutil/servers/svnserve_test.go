@@ -25,7 +25,7 @@ func TestProcessEarlyExitCanBeStopped(t *testing.T) {
 	serverProcess.stop()
 }
 
-func TestProcessHelperExit(t *testing.T) {}
+func TestProcessHelperExit(*testing.T) {}
 
 func TestProcessStopDoesNotWaitForInheritedPipes(t *testing.T) {
 	executable, err := os.Executable()
@@ -60,7 +60,7 @@ func TestProcessHelperWithDescendant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command(executable, "-test.run=^TestProcessHelperWithDescendant$")
+	command := exec.Command(executable, "-test.run=^TestProcessHelperWithDescendant$") //nolint:gosec // Reruns this test binary.
 	command.Env = append(os.Environ(), "GO_SVN_PROCESS_DESCENDANT=1")
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
@@ -123,7 +123,7 @@ func TestShellQuote(t *testing.T) {
 
 func readTestFile(t *testing.T, path string) string {
 	t.Helper()
-	content, err := os.ReadFile(path)
+	content, err := os.ReadFile(path) //nolint:gosec // Files written below a test directory.
 	if err != nil {
 		t.Fatal(err)
 	}

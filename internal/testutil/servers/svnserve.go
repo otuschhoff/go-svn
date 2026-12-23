@@ -126,7 +126,7 @@ func writeSvnserveConfig(t testing.TB, repositoryRoot string, options SvnserveOp
 		t.Fatal("svnserve credentials and realm must not contain newlines")
 	}
 	confDir := filepath.Join(repositoryRoot, "conf")
-	if err := os.MkdirAll(confDir, 0o755); err != nil {
+	if err := os.MkdirAll(confDir, 0o755); err != nil { //nolint:gosec // Same mode as a directory created by svnadmin.
 		t.Fatalf("create svnserve config directory: %v", err)
 	}
 	config := fmt.Sprintf("[general]\nanon-access = %s\nauth-access = %s\npassword-db = passwd\nrealm = %s\n", options.AnonymousAccess, options.AuthenticatedAccess, options.Realm)

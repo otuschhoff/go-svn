@@ -85,7 +85,7 @@ func StartHTTPD(t testing.TB, repositoriesRoot string, options HTTPDOptions) *HT
 		t.Fatalf("reserve httpd address: %v", err)
 	}
 	serverRoot := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(serverRoot, "logs"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(serverRoot, "logs"), 0o755); err != nil { //nolint:gosec // httpd workers may run as another user.
 		t.Fatalf("create httpd log directory: %v", err)
 	}
 	passwordPath := filepath.Join(serverRoot, "passwd")
@@ -232,7 +232,7 @@ func discoverHTTPDModules(options HTTPDOptions) ([]string, string) {
 }
 
 func inspectHTTPD(httpdPath, argument string) ([]byte, error) {
-	command := exec.Command(httpdPath, argument)
+	command := exec.Command(httpdPath, argument) //nolint:gosec // Runs the httpd selected for the tests.
 	command.Env = append(os.Environ(),
 		"APACHE_RUN_DIR="+os.TempDir(),
 		"APACHE_LOCK_DIR="+os.TempDir(),
@@ -241,7 +241,11 @@ func inspectHTTPD(httpdPath, argument string) ([]byte, error) {
 		"APACHE_RUN_USER=www-data",
 		"APACHE_RUN_GROUP=www-data",
 	)
-	return command.CombinedOutput()
+	output, err := command.CombinedOutput()
+	if err != nil {
+		return output, fmt.Errorf("run %s %s: %w", httpdPath, argument, err)
+	}
+	return output, nil
 }
 
 func apacheModuleDirectories(httpdPath, overrideDir, versionOutput string) []string {
@@ -411,7 +415,7 @@ func writeTestCertificate(t testing.TB, directory, host string) (string, string)
 
 func writePEM(t testing.TB, path, blockType string, data []byte, mode os.FileMode) {
 	t.Helper()
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode) //nolint:gosec // Certificate files below a test directory.
 	if err != nil {
 		t.Fatalf("create %s: %v", path, err)
 	}
