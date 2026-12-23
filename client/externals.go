@@ -27,7 +27,7 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 	}
 	target, err := filepath.Abs(targetPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve externals target: %w", err)
 	}
 	externals, err := database.Externals(ctx)
 	if err != nil {
@@ -35,79 +35,119 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 	}
 	var failed error
 	for _, external := range externals {
-		definition := filepath.Join(database.RootPath(), filepath.FromSlash(external.DefinitionPath))
-		rel, err := filepath.Rel(target, definition)
-		if err != nil {
-			return err
+		below, belowErr := externalDefinedBelow(database, target, external)
+		if belowErr != nil {
+			return belowErr
 		}
-		if !filepath.IsLocal(rel) || external.DefinitionReposPath == "" {
+		if !below || external.DefinitionReposPath == "" {
 			continue
 		}
-		destination, err := database.ExternalPath(external.LocalPath)
-		if err != nil {
-			return err
+		failure, processErr := client.processExternal(ctx, database, external, options, visited, dirsOnly)
+		if processErr != nil {
+			return processErr
 		}
-		repositoryURL, err := resolveExternalURL(database.RepositoryRoot(), external.DefinitionReposPath)
-		if err != nil {
-			return err
+		if failure != nil {
+			failed = &svn.Error{Code: svn.ErrCLErrorProcessingExternals, Message: "Failure occurred processing one or more externals definitions", Child: failure}
 		}
-		key := repositoryURL
-		if visited[key] {
-			return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("recursive external %s", destination))
-		}
-		visited[key] = true
-		if err := client.updateExternal(ctx, database, external, repositoryURL, destination, options, visited, dirsOnly); err != nil {
-			if !errors.Is(err, svn.ErrRAIllegalURL) && !errors.Is(err, svn.ErrWCBadPath) && !errors.Is(err, svn.ErrWCPathFound) && !errors.Is(err, svn.ErrWCPathUnexpectedStatus) && !errors.Is(err, svn.ErrWCNotWorkingCopy) {
-				return err
-			}
-			if options.Notify != nil {
-				options.Notify(notify.Notify{Action: notify.ActionFailedExternal, Path: destination, Error: err})
-			}
-			failed = &svn.Error{Code: svn.ErrCLErrorProcessingExternals, Message: "Failure occurred processing one or more externals definitions", Child: err}
-		}
-		delete(visited, key)
 	}
 	return failed
+}
+
+func externalDefinedBelow(database *wc.Database, target string, external wc.External) (bool, error) {
+	rel, err := filepath.Rel(target, filepath.Join(database.RootPath(), filepath.FromSlash(external.DefinitionPath)))
+	if err != nil {
+		return false, fmt.Errorf("external definition path: %w", err)
+	}
+	return filepath.IsLocal(rel), nil
+}
+
+// processExternal reports problems of one external as failure, so that the
+// others are still processed, and returns err for problems that stop the run.
+func (client *Client) processExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions, visited map[string]bool, dirsOnly bool) (failure error, err error) { //nolint:nonamedreturns // tells the two errors apart
+	destination, err := database.ExternalPath(external.LocalPath)
+	if err != nil {
+		return nil, err
+	}
+	repositoryURL, err := resolveExternalURL(database.RepositoryRoot(), external.DefinitionReposPath)
+	if err != nil {
+		return nil, err
+	}
+	if visited[repositoryURL] {
+		return nil, svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("recursive external %s", destination))
+	}
+	visited[repositoryURL] = true
+	failure = client.updateExternal(ctx, database, external, repositoryURL, destination, options, visited, dirsOnly)
+	if failure != nil {
+		if !isExternalFailure(failure) {
+			return nil, failure
+		}
+		if options.Notify != nil {
+			options.Notify(notify.Notify{Action: notify.ActionFailedExternal, Path: destination, Error: failure})
+		}
+	}
+	delete(visited, repositoryURL)
+	return failure, nil
+}
+
+func isExternalFailure(err error) bool {
+	return errors.Is(err, svn.ErrRAIllegalURL) || errors.Is(err, svn.ErrWCBadPath) || errors.Is(err, svn.ErrWCPathFound) || errors.Is(err, svn.ErrWCPathUnexpectedStatus) || errors.Is(err, svn.ErrWCNotWorkingCopy)
 }
 
 func (client *Client) reconcileExternals(ctx context.Context, database *wc.Database, targetPath string, previous []wc.External, options wc.UpdateOptions) error {
 	if options.SetDepth != nil {
 		options.Depth = *options.SetDepth
 	}
-	target, err := filepath.Abs(targetPath)
+	present, err := remainingExternals(ctx, database, targetPath, options)
 	if err != nil {
 		return err
-	}
-	current, err := database.Externals(ctx)
-	if err != nil {
-		return err
-	}
-	present := make(map[string]bool, len(current))
-	for _, external := range current {
-		if options.SetDepth != nil && options.Depth < svn.DepthInfinity {
-			definition := filepath.Join(database.RootPath(), filepath.FromSlash(external.DefinitionPath))
-			rel, err := filepath.Rel(target, definition)
-			if err != nil {
-				return err
-			}
-			if filepath.IsLocal(rel) {
-				continue
-			}
-		}
-		present[external.LocalPath] = true
 	}
 	for _, external := range previous {
-		if !present[external.LocalPath] {
-			err := database.RemoveExternal(ctx, external, options.Force)
-			if err != nil && !errors.Is(err, svn.ErrClientModified) && !errors.Is(err, svn.ErrWCObstructedUpdate) {
-				return err
-			}
-			if options.Notify != nil {
-				options.Notify(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
-			}
+		if present[external.LocalPath] {
+			continue
+		}
+		if err := removeExternal(ctx, database, external, options); err != nil {
+			return err
 		}
 	}
 	return client.processExternals(ctx, database, targetPath, options, make(map[string]bool), false)
+}
+
+// remainingExternals returns the paths of the defined externals that the update keeps.
+func remainingExternals(ctx context.Context, database *wc.Database, targetPath string, options wc.UpdateOptions) (map[string]bool, error) {
+	target, err := filepath.Abs(targetPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve externals target: %w", err)
+	}
+	current, err := database.Externals(ctx)
+	if err != nil {
+		return nil, err
+	}
+	shallow := options.SetDepth != nil && options.Depth < svn.DepthInfinity
+	present := make(map[string]bool, len(current))
+	for _, external := range current {
+		below := false
+		if shallow {
+			below, err = externalDefinedBelow(database, target, external)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !below {
+			present[external.LocalPath] = true
+		}
+	}
+	return present, nil
+}
+
+func removeExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions) error {
+	err := database.RemoveExternal(ctx, external, options.Force)
+	if err != nil && !errors.Is(err, svn.ErrClientModified) && !errors.Is(err, svn.ErrWCObstructedUpdate) {
+		return err
+	}
+	if options.Notify != nil {
+		options.Notify(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
+	}
+	return nil
 }
 
 func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, external wc.External, repositoryURL, destination string, options wc.UpdateOptions, visited map[string]bool, dirsOnly bool) error {
@@ -124,131 +164,170 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 		return err
 	}
 	defer target.close()
-	revision := target.revision
-	kind, err := target.session.CheckPath(ctx, target.path, revision)
+	kind, err := target.session.CheckPath(ctx, target.path, target.revision)
 	if err != nil {
 		return err
 	}
 	if kind == svn.NodeNone {
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' at revision %d doesn't exist", repositoryURL, revision))
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' at revision %d doesn't exist", repositoryURL, target.revision))
 	}
 	if kind == svn.NodeFile {
 		if dirsOnly {
 			return nil
 		}
-		root, err := wc.FindRoot(ctx, filepath.Dir(destination))
-		if err != nil {
-			return err
-		}
-		if root != parent.RootPath() {
-			return svn.NewError(svn.ErrWCBadPath, fmt.Sprintf("Cannot insert a file external defined on '%s' into the working copy '%s'.", filepath.Join(parent.RootPath(), external.DefinitionPath), root))
+		if parentErr := checkFileExternalParent(ctx, parent, external, destination); parentErr != nil {
+			return parentErr
 		}
 	}
-	if options.Notify != nil {
-		options.Notify(notify.Notify{Action: notify.ActionExternalBegin, Path: destination})
+	receive := options.Notify
+	if receive == nil {
+		receive = func(notify.Notify) {}
 	}
-	if kind == svn.NodeFile {
-		old, _ := parent.Info(ctx, destination)
-		// Stream file external contents through a temp file so large externals do not buffer fully in memory.
-		tmp, tmpErr := os.CreateTemp("", "gosvn-external-*")
-		if tmpErr != nil {
-			return fmt.Errorf("create file external temp file: %w", tmpErr)
+	receive(notify.Notify{Action: notify.ActionExternalBegin, Path: destination})
+	switch kind { //nolint:exhaustive // other kinds cannot be externals
+	case svn.NodeFile:
+		err = updateFileExternal(ctx, parent, target, repositoryURL, destination, options)
+	case svn.NodeDir:
+		err = checkDirectoryExternalPath(ctx, parent, destination)
+		if err == nil {
+			err = client.updateDirectoryExternal(ctx, target.url, destination, target.revision, options, visited)
 		}
-		defer func() {
-			_ = tmp.Close()
-			_ = os.Remove(tmp.Name())
-		}()
-		var dst io.Writer = tmp
-		var sumHash hash.Hash
-		if old != nil && old.Checksum != nil {
-			switch old.Checksum.Kind {
-			case svn.ChecksumSHA1:
-				sumHash = sha1.New()
-			case svn.ChecksumMD5:
-				sumHash = md5.New()
-			case svn.ChecksumFNV1a32:
-			}
-			if sumHash != nil {
-				dst = io.MultiWriter(tmp, sumHash)
-			}
-		}
-		_, properties, getErr := target.session.GetFile(ctx, target.path, revision, dst, true)
-		if getErr != nil {
-			return getErr
-		}
-		if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
-			return fmt.Errorf("rewind file external temp file: %w", seekErr)
-		}
-		entry, err := target.session.Stat(ctx, target.path, revision)
-		if err != nil {
-			return err
-		}
-		if entry == nil {
-			return svn.NewError(svn.ErrFSNotFound, repositoryURL)
-		}
-		uuid, err := target.session.UUID(ctx)
-		if err != nil {
-			return err
-		}
-		repositoryPath := strings.TrimPrefix(strings.TrimSuffix(target.url, "/"), strings.TrimSuffix(target.repositoryRoot, "/"))
-		items, err := target.session.GetInheritedProps(ctx, target.path, revision)
-		if err != nil {
-			return err
-		}
-		if err := parent.InstallFileExternalReader(ctx, destination, target.repositoryRoot, uuid, repositoryPath, revision, regularProps(properties), tmp, entry.CreatedRev, entry.Time, entry.LastAuthor, options.Force); err != nil {
-			return err
-		}
-		if err := parent.CacheInheritedProps(ctx, destination, items); err != nil {
-			return err
-		}
-		if options.Notify != nil {
-			if old == nil {
-				options.Notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: destination, Kind: kind})
-			} else {
-				event := notify.Notify{Action: notify.ActionUpdateUpdate, Path: destination, Kind: kind}
-				unchanged := sumHash != nil && old.Checksum.Equal(svn.Checksum{Kind: old.Checksum.Kind, Digest: sumHash.Sum(nil)})
-				if old.Checksum == nil || !unchanged {
-					event.ContentState = 'U'
-					updated, err := parent.Info(ctx, destination)
-					if err != nil {
-						return err
-					}
-					if updated.Conflict != nil {
-						event.ContentState = 'C'
-					}
-				}
-				if !equalProps(old.BaseProperties, regularProps(properties)) {
-					event.PropertyState = 'U'
-				}
-				if event.ContentState != 0 || event.PropertyState != 0 {
-					options.Notify(event)
-				}
-			}
-			options.Notify(notify.Notify{Action: notify.ActionExternalEnd, Path: destination, Revision: revision})
-		}
-		return nil
+	default:
+		err = svn.NewError(svn.ErrFSNotFound, repositoryURL)
 	}
-	if kind != svn.NodeDir {
-		return svn.NewError(svn.ErrFSNotFound, repositoryURL)
-	}
-	if info, err := parent.Info(ctx, destination); err == nil {
-		if info.Presence == wc.PresenceNormal && info.Schedule != wc.ScheduleDelete {
-			return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("The external '%s' is already a versioned path", destination))
-		}
-	} else if !errors.Is(err, svn.ErrWCPathNotFound) {
+	if err != nil {
 		return err
 	}
-	err = client.updateDirectoryExternal(ctx, target.url, destination, revision, options, visited)
-	if err == nil && options.Notify != nil {
-		options.Notify(notify.Notify{Action: notify.ActionExternalEnd, Path: destination, Revision: revision})
+	receive(notify.Notify{Action: notify.ActionExternalEnd, Path: destination, Revision: target.revision})
+	return nil
+}
+
+func checkFileExternalParent(ctx context.Context, parent *wc.Database, external wc.External, destination string) error {
+	root, err := wc.FindRoot(ctx, filepath.Dir(destination))
+	if err != nil {
+		return err
 	}
-	return err
+	if root != parent.RootPath() {
+		return svn.NewError(svn.ErrWCBadPath, fmt.Sprintf("Cannot insert a file external defined on '%s' into the working copy '%s'.", filepath.Join(parent.RootPath(), external.DefinitionPath), root))
+	}
+	return nil
+}
+
+func checkDirectoryExternalPath(ctx context.Context, parent *wc.Database, destination string) error {
+	info, err := parent.Info(ctx, destination)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Presence == wc.PresenceNormal && info.Schedule != wc.ScheduleDelete {
+		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("The external '%s' is already a versioned path", destination))
+	}
+	return nil
+}
+
+func updateFileExternal(ctx context.Context, parent *wc.Database, target *resolvedTarget, repositoryURL, destination string, options wc.UpdateOptions) error {
+	old, _ := parent.Info(ctx, destination)
+	// Stream file external contents through a temp file so large externals do not buffer fully in memory.
+	tmp, err := os.CreateTemp("", "gosvn-external-*")
+	if err != nil {
+		return fmt.Errorf("create file external temp file: %w", err)
+	}
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+	}()
+	var dst io.Writer = tmp
+	sumHash := baseHash(old)
+	if sumHash != nil {
+		dst = io.MultiWriter(tmp, sumHash)
+	}
+	_, properties, err := target.session.GetFile(ctx, target.path, target.revision, dst, true)
+	if err != nil {
+		return err
+	}
+	properties = regularProps(properties)
+	if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
+		return fmt.Errorf("rewind file external temp file: %w", seekErr)
+	}
+	if err := installFileExternal(ctx, parent, target, repositoryURL, destination, properties, tmp, options.Force); err != nil {
+		return err
+	}
+	if options.Notify == nil {
+		return nil
+	}
+	if old == nil {
+		options.Notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: destination, Kind: svn.NodeFile})
+		return nil
+	}
+	unchanged := sumHash != nil && old.Checksum.Equal(svn.Checksum{Kind: old.Checksum.Kind, Digest: sumHash.Sum(nil)})
+	return notifyFileExternal(ctx, parent, old, properties, unchanged, destination, options.Notify)
+}
+
+func notifyFileExternal(ctx context.Context, parent *wc.Database, old *wc.Info, properties svn.Props, unchanged bool, destination string, receive notify.Func) error {
+	event := notify.Notify{Action: notify.ActionUpdateUpdate, Path: destination, Kind: svn.NodeFile}
+	if !unchanged {
+		event.ContentState = 'U'
+		updated, err := parent.Info(ctx, destination)
+		if err != nil {
+			return err
+		}
+		if updated.Conflict != nil {
+			event.ContentState = 'C'
+		}
+	}
+	if !equalProps(old.BaseProperties, properties) {
+		event.PropertyState = 'U'
+	}
+	if event.ContentState != 0 || event.PropertyState != 0 {
+		receive(event)
+	}
+	return nil
+}
+
+// baseHash returns a hash of the kind recorded for info, or nil without one.
+func baseHash(info *wc.Info) hash.Hash {
+	if info == nil || info.Checksum == nil {
+		return nil
+	}
+	switch info.Checksum.Kind {
+	case svn.ChecksumSHA1:
+		return sha1.New()
+	case svn.ChecksumMD5:
+		return md5.New()
+	case svn.ChecksumFNV1a32:
+	}
+	return nil
+}
+
+func installFileExternal(ctx context.Context, parent *wc.Database, target *resolvedTarget, repositoryURL, destination string, properties svn.Props, contents io.Reader, force bool) error {
+	entry, err := target.session.Stat(ctx, target.path, target.revision)
+	if err != nil {
+		return err
+	}
+	if entry == nil {
+		return svn.NewError(svn.ErrFSNotFound, repositoryURL)
+	}
+	uuid, err := target.session.UUID(ctx)
+	if err != nil {
+		return err
+	}
+	repositoryPath := strings.TrimPrefix(strings.TrimSuffix(target.url, "/"), strings.TrimSuffix(target.repositoryRoot, "/"))
+	items, err := target.session.GetInheritedProps(ctx, target.path, target.revision)
+	if err != nil {
+		return err
+	}
+	if err := parent.InstallFileExternalReader(ctx, destination, target.repositoryRoot, uuid, repositoryPath, target.revision, properties, contents, entry.CreatedRev, entry.Time, entry.LastAuthor, force); err != nil {
+		return err
+	}
+	return parent.CacheInheritedProps(ctx, destination, items)
 }
 
 func resolveExternalURL(repositoryRoot, location string) (string, error) {
 	root, err := url.Parse(repositoryRoot)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("parse repository root URL: %w", err)
 	}
 	switch {
 	case strings.Contains(location, "://"):
@@ -259,7 +338,11 @@ func resolveExternalURL(repositoryRoot, location string) (string, error) {
 		return root.Scheme + "://" + root.Host + path.Clean(location), nil
 	default:
 		// Escape literal delimiters before resolving backpaths such as ^/../other.
-		return url.JoinPath(svnpath.URICanonicalize(strings.TrimSuffix(repositoryRoot, "/") + "/" + location))
+		joined, joinErr := url.JoinPath(svnpath.URICanonicalize(strings.TrimSuffix(repositoryRoot, "/") + "/" + location))
+		if joinErr != nil {
+			return "", fmt.Errorf("join external URL: %w", joinErr)
+		}
+		return joined, nil
 	}
 }
 
@@ -269,62 +352,71 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 		return err
 	}
 	defer func() { _ = session.Close() }()
-	externalOptions := options
-	externalOptions.SetDepth = nil
-	externalOptions.Depth = svn.DepthInfinity
+	options.SetDepth = nil
+	options.Depth = svn.DepthInfinity
 
-	databasePath := filepath.Join(destination, ".svn", "wc.db")
-	if _, err := os.Stat(databasePath); err == nil {
-		database, err := wc.Open(ctx, destination, wc.Options{Callbacks: client.Callbacks, Writable: true})
-		if err != nil {
-			return err
-		}
-		defer func() { _ = database.Close() }()
-		info, err := database.Info(ctx, destination)
-		if err != nil {
-			return err
-		}
-		if info.URL != repositoryURL {
-			// The switch reporter describes the old URL, not the destination.
-			uuid, err := session.UUID(ctx)
-			if err != nil {
-				return err
-			}
-			root, err := session.RepositoryRoot(ctx)
-			if err != nil {
-				return err
-			}
-			if uuid != info.RepositoryUUID || root != info.RepositoryRoot {
-				if err := database.Close(); err != nil {
-					return err
-				}
-				if err := wc.RemoveDirectoryExternal(ctx, destination); err != nil {
-					return err
-				}
-				return client.updateDirectoryExternal(ctx, repositoryURL, destination, revision, options, visited)
-			}
-			if err := session.Reparent(ctx, info.URL); err != nil {
-				return err
-			}
-			if _, err := database.Switch(ctx, session, destination, repositoryURL, revision, externalOptions); err != nil {
-				return err
-			}
-		} else if _, err := database.Update(ctx, session, destination, revision, externalOptions); err != nil {
-			return err
-		}
-		return client.processExternals(ctx, database, destination, externalOptions, visited, false)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+	_, statErr := os.Stat(filepath.Join(destination, ".svn", "wc.db"))
+	if statErr == nil {
+		return client.updateExternalWC(ctx, session, repositoryURL, destination, revision, options, visited)
 	}
-	if _, err := os.Lstat(destination); err == nil {
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat external working copy: %w", statErr)
+	}
+	_, statErr = os.Lstat(destination)
+	if statErr == nil {
 		return svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy", destination))
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
-	database, err := wc.Checkout(ctx, session, destination, revision, externalOptions)
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat external: %w", statErr)
+	}
+	database, err := wc.Checkout(ctx, session, destination, revision, options)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = database.Close() }()
-	return client.processExternals(ctx, database, destination, externalOptions, visited, false)
+	return client.processExternals(ctx, database, destination, options, visited, false)
+}
+
+// updateExternalWC updates or switches an external that is checked out already.
+func (client *Client) updateExternalWC(ctx context.Context, session ra.Session, repositoryURL, destination string, revision svn.Revnum, options wc.UpdateOptions, visited map[string]bool) error {
+	database, err := wc.Open(ctx, destination, wc.Options{Callbacks: client.Callbacks, Writable: true})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = database.Close() }()
+	info, err := database.Info(ctx, destination)
+	if err != nil {
+		return err
+	}
+	if info.URL == repositoryURL {
+		if _, updateErr := database.Update(ctx, session, destination, revision, options); updateErr != nil {
+			return updateErr
+		}
+		return client.processExternals(ctx, database, destination, options, visited, false)
+	}
+	uuid, err := session.UUID(ctx)
+	if err != nil {
+		return err
+	}
+	root, err := session.RepositoryRoot(ctx)
+	if err != nil {
+		return err
+	}
+	if uuid != info.RepositoryUUID || root != info.RepositoryRoot {
+		if err := database.Close(); err != nil {
+			return err
+		}
+		if err := wc.RemoveDirectoryExternal(ctx, destination); err != nil {
+			return err
+		}
+		return client.updateDirectoryExternal(ctx, repositoryURL, destination, revision, options, visited)
+	}
+	// The switch reporter describes the old URL, not the destination.
+	if err := session.Reparent(ctx, info.URL); err != nil {
+		return err
+	}
+	if _, err := database.Switch(ctx, session, destination, repositoryURL, revision, options); err != nil {
+		return err
+	}
+	return client.processExternals(ctx, database, destination, options, visited, false)
 }
