@@ -450,20 +450,20 @@ func commitError(info *Info, err error) error {
 		return nil
 	}
 	code, _ := svn.ErrorCode(err)
-	switch {
-	case code == svn.ErrFSNoLockToken:
+	switch code { //nolint:exhaustive // Only lock and out-of-date errors are reworded.
+	case svn.ErrFSNoLockToken:
 		if info.Lock == nil && info.Kind == svn.NodeFile {
 			return svn.Wrap(svn.ErrClientNoLockToken, fmt.Sprintf("File '%s' is locked in another working copy", info.Path), err)
 		}
 		fallthrough
-	case code == svn.ErrFSBadLockToken || code == svn.ErrFSLockOwnerMismatch || code == svn.ErrRANotLocked:
+	case svn.ErrFSBadLockToken, svn.ErrFSLockOwnerMismatch, svn.ErrRANotLocked:
 		var cause *svn.Error
 		if errors.As(err, &cause) {
 			return cause
 		}
-	case code == svn.ErrFSNotDirectory || code == svn.ErrFSNotFound || code == svn.ErrFSConflict || code == svn.ErrFSAlreadyExists ||
-		code == svn.ErrFSTxnOutOfDate || code == svn.ErrFSOutOfDate || code == svn.ErrRADAVPathNotFound || code == svn.ErrRADAVAlreadyExists ||
-		code == svn.ErrRADAVPreconditionFailed || code == svn.ErrRAOutOfDate:
+	case svn.ErrFSNotDirectory, svn.ErrFSNotFound, svn.ErrFSConflict, svn.ErrFSAlreadyExists,
+		svn.ErrFSTxnOutOfDate, svn.ErrFSOutOfDate, svn.ErrRADAVPathNotFound, svn.ErrRADAVAlreadyExists,
+		svn.ErrRADAVPreconditionFailed, svn.ErrRAOutOfDate:
 		kind := "File"
 		if info.Kind == svn.NodeDir {
 			kind = "Directory"

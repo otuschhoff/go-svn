@@ -87,7 +87,7 @@ func (database *Database) selectRevertTargets(ctx context.Context, relpath strin
 		if conflicted {
 			conflicts = append(conflicts, p)
 		}
-		if modified && options.Notify != nil {
+		if modified {
 			changed = append(changed, p)
 		}
 	}
@@ -357,8 +357,10 @@ func (database *Database) restoreRevertedNodes(ctx context.Context, paths []stri
 }
 
 func (database *Database) emitRevertNotifications(changed []string, raised []notify.Notify, options RevertOptions) {
-	for _, p := range changed {
-		options.Notify(p)
+	if options.Notify != nil {
+		for _, p := range changed {
+			options.Notify(p)
+		}
 	}
 	if database.callbacks != nil && database.callbacks.Notify != nil {
 		for _, n := range raised {
