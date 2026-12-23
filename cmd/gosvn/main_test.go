@@ -233,7 +233,7 @@ func TestCredentialDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.GetCredentials(t.Context(), auth.SSLServerTrust, "realm", ""); !errors.Is(err, svn.ErrAuthnNoProvider) {
+	if _, err = b.GetCredentials(t.Context(), auth.SSLServerTrust, "realm", ""); !errors.Is(err, svn.ErrAuthnNoProvider) {
 		t.Fatal(err)
 	}
 	c, err := b.GetCredentials(t.Context(), auth.Simple, "realm", "")
@@ -516,12 +516,12 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer db.Close()
+				defer func() { _ = db.Close() }()
 				lock, err := db.AcquireLock(ctx, src, -1)
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer lock.Release(ctx)
+				defer func() { _ = lock.Release(ctx) }()
 				if _, err := client.New(nil).Commit(ctx, w, wc.CommitOptions{Depth: svn.DepthInfinity}); !errors.Is(err, svn.ErrWCLocked) {
 					t.Fatalf("locked commit: %v", err)
 				}
@@ -535,7 +535,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				}
 				runCLI(t, "diff", "-r1", w)
 				runCLI(t, "revert", file)
-				if data, err := os.ReadFile(file); err != nil || string(data) != "a\n" {
+				if data, err := os.ReadFile(file); err != nil || string(data) != "a\n" { //nolint:gosec // the test names the file
 					t.Fatalf("%q %v", data, err)
 				}
 			case "propPeg":
@@ -579,7 +579,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				if got := runCLI(t, "pl", "-v", filepath.Join(headers, "a.h")); strings.Contains(got, "svn:mime-type") || !strings.Contains(got, "custom:lang") {
 					t.Fatal(got)
 				}
-				if data, err := os.ReadFile(filepath.Join(headers, "a.h")); err != nil || string(data) != "one\ntwo\n" {
+				if data, err := os.ReadFile(filepath.Join(headers, "a.h")); err != nil || string(data) != "one\ntwo\n" { //nolint:gosec // the test names the file
 					t.Fatalf("%q %v", data, err)
 				}
 				if _, err := os.Stat(filepath.Join(headers, "a.o")); !os.IsNotExist(err) {
@@ -615,7 +615,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				if _, err := client.New(nil).Checkout(ctx, url, w, 1, wc.UpdateOptions{Depth: svn.DepthEmpty}); !errors.Is(err, svn.ErrClientModified) {
 					t.Fatalf("unversioned crop: %v", err)
 				}
-				if data, _ := os.ReadFile(a + ".local"); string(data) != "unversioned" {
+				if data, _ := os.ReadFile(a + ".local"); string(data) != "unversioned" { //nolint:gosec // the test names the file
 					t.Fatal("lost unversioned child")
 				}
 			case "targetDelete":
@@ -646,7 +646,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 			case "recheckout":
 				write(b, "local")
 				runCLI(t, "co", url, w)
-				if data, _ := os.ReadFile(b); string(data) != "local" {
+				if data, _ := os.ReadFile(b); string(data) != "local" { //nolint:gosec // the test names the file
 					t.Fatal(string(data))
 				}
 			case "pegCheckout":
@@ -853,7 +853,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				if run(ctx, []string{"--non-interactive", "up", "-r1", w}, strings.NewReader(""), &stdout, &stderr) == 0 {
 					t.Fatal("external overwrote a versioned file")
 				}
-				if data, err := os.ReadFile(a); err != nil || string(data) != "a\n" {
+				if data, err := os.ReadFile(a); err != nil || string(data) != "a\n" { //nolint:gosec // the test names the file
 					t.Fatalf("%q %v", data, err)
 				}
 			case "restore":
@@ -863,7 +863,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				if got := runCLI(t, "up", "-r1", a); !strings.Contains(got, "Restored '"+a+"'") {
 					t.Fatal(got)
 				}
-				if data, err := os.ReadFile(a); err != nil || string(data) != "a\n" {
+				if data, err := os.ReadFile(a); err != nil || string(data) != "a\n" { //nolint:gosec // the test names the file
 					t.Fatalf("restored %q %v", data, err)
 				}
 			case "ignore":

@@ -36,7 +36,9 @@ func TestPartialWCCopy(t *testing.T) {
 	if _, err = db.Exec("UPDATE nodes SET presence='incomplete' WHERE local_relpath IN ('d/e','d/f')"); err != nil {
 		t.Fatal(err)
 	}
-	db.Close()
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if got := filepath.ToSlash(runCLI(t, "ci", "-mprop", "wc")); !strings.Contains(got, "wc/d/e") || strings.Contains(got, "wc/d/f") {
 		t.Fatal(got)
 	}
@@ -594,7 +596,7 @@ func TestCheckoutAndDiffEdges(t *testing.T) {
 		}
 		runCLI(t, "up", "--set-depth=empty", "crop")
 		for _, p := range []string{"crop/d/f", "crop/untracked"} {
-			if b, err := os.ReadFile(p); err != nil || string(b) != "keep\n" {
+			if b, err := os.ReadFile(p); err != nil || string(b) != "keep\n" { //nolint:gosec // the test names the file
 				t.Fatalf("%q: %v", b, err)
 			}
 		}
@@ -686,7 +688,7 @@ func TestInterruptedUpdateAndAncestry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	files, err := filepath.Glob("other/.svn/pristine/*/*.svn-base")
 	if err != nil || len(files) != 1 {
 		t.Fatalf("%v %v", files, err)
@@ -882,7 +884,7 @@ func TestUpdateExternalConflict(t *testing.T) {
 		if run(t.Context(), []string{"up", "--accept=" + mode, "--force-interactive", "--editor-cmd", tool, p}, nil, &out, &diag) != 0 {
 			t.Fatal(diag.String())
 		}
-		data, err := os.ReadFile(p)
+		data, err := os.ReadFile(p) //nolint:gosec // the test names the file
 		if err != nil || !bytes.HasSuffix(data, []byte("edited\n")) || strings.Contains(out.String(), "already resolved") != (mode == "edit") {
 			t.Errorf("%s: %s / %s / %s / %v", mode, out.String(), diag.String(), data, err)
 		}
@@ -1268,7 +1270,7 @@ func TestKeywordExportRevert(t *testing.T) {
 		t.Error(got)
 	}
 	for p, want := range map[string]string{"local/f": "$Rev: 1M $ $P: sub/f $\nedit", "remote/f": "$Rev: 1 $ $P: sub/f $\n", "escaped": "$Rev: 1 $ $P: sub/f $\n"} {
-		if b, err := os.ReadFile(p); err != nil || string(b) != want {
+		if b, err := os.ReadFile(p); err != nil || string(b) != want { //nolint:gosec // the test names the file
 			t.Errorf("%s: %q %v", p, b, err)
 		}
 	}
@@ -1310,14 +1312,14 @@ func TestClientParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		url := repo.URL()
-		runCLI(t, "mkdir", url+"/dir", "-mseed")
-		runCLI(t, "co", url, p("primary"))
-		runCLI(t, "co", url+"/dir", p("nested"))
+		nestedURL := repo.URL()
+		runCLI(t, "mkdir", nestedURL+"/dir", "-mseed")
+		runCLI(t, "co", nestedURL, p("primary"))
+		runCLI(t, "co", nestedURL+"/dir", p("nested"))
 		write(p("nested/new"), "content")
 		runCLI(t, "add", p("nested/new"))
 		runCLI(t, "ci", "-mchild", p("primary"), p("nested"))
-		if got := runCLI(t, "cat", url+"/dir/new"); got != "content" {
+		if got := runCLI(t, "cat", nestedURL+"/dir/new"); got != "content" {
 			t.Error(got)
 		}
 	})
@@ -1789,7 +1791,7 @@ func TestParityEdges(t *testing.T) {
 		if err := os.Rename(name, name+".offline"); err != nil {
 			t.Fatal(err)
 		}
-		defer os.Rename(name+".offline", name)
+		defer func() { _ = os.Rename(name+".offline", name) }()
 		if got := runCLI(t, "cat", "wc/dir/file@BASE"); got != "wc\n" {
 			t.Fatal(got)
 		}
@@ -1811,11 +1813,11 @@ func TestParityEdges(t *testing.T) {
 		if err := os.Rename("wc/dir", "saved"); err != nil {
 			t.Fatal(err)
 		}
-		defer os.Rename("saved", "wc/dir")
+		defer func() { _ = os.Rename("saved", "wc/dir") }()
 		if err := os.WriteFile("wc/dir", nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		defer os.Remove("wc/dir")
+		defer func() { _ = os.Remove("wc/dir") }()
 		if got := runCLI(t, "st", "wc"); !strings.Contains(got, "~") {
 			t.Fatal(got)
 		}
