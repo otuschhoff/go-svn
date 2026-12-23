@@ -31,135 +31,181 @@ const (
 	passwordReloadInterval = 2 * time.Second
 )
 
+type options struct {
+	base                         dav.Handler
+	version, requireUser         bool
+	listen, passwordFile, config string
+	tlsCert, tlsKey              string
+	maxRequestMiB                uint64
+	maxConcurrentRequests        int
+	readTimeout, writeTimeout    time.Duration
+	locations                    []string
+}
+
+func (o *options) register(f *flag.FlagSet) {
+	h := &o.base
+	f.BoolVar(&o.version, "version", false, "print program version and exit")
+	f.StringVar(&o.listen, "listen", "127.0.0.1:8080", "HTTP listen address")
+	f.StringVar(&h.ParentPath, "parent-path", "", "directory of repositories")
+	f.StringVar(&h.MountPath, "mount-path", "", "decoded URL prefix, e.g. /svn")
+	f.StringVar(&h.RootPath, "root-path", "", "single repository")
+	f.StringVar(&h.AuthzFile, "authz-file", "", "Subversion access rules")
+	f.BoolVar(&h.DisableV2, "disable-v2", false, "advertise HTTPv1 only")
+	f.StringVar(&o.passwordFile, "password-file", "", "htpasswd file (bcrypt or {SHA}) for Basic authentication")
+	f.BoolVar(&o.requireUser, "require-user", false, "require Basic authentication for reads as well as writes")
+	f.StringVar(&o.config, "locations", "", "JSON location and redirect configuration (see cmd/gosvn-httpd/README.md)")
+	f.Uint64Var(&o.maxRequestMiB, "max-request-size", 0, "maximum HTTP request body in MiB (0 disables)")
+	f.IntVar(&o.maxConcurrentRequests, "max-concurrent-requests", 0, "maximum concurrent HTTP requests (0 unlimited)")
+	f.StringVar(&o.tlsCert, "tls-cert", "", "TLS certificate file (PEM)")
+	f.StringVar(&o.tlsKey, "tls-key", "", "TLS private key file (PEM)")
+	f.DurationVar(&o.readTimeout, "read-timeout", 0, "HTTP read timeout (0 unlimited)")
+	f.DurationVar(&o.writeTimeout, "write-timeout", 0, "HTTP write timeout (0 unlimited)")
+	f.Func("location", "repeatable /mount=parent:DIR or /mount=repo:DIR", func(s string) error {
+		o.locations = append(o.locations, s)
+		return nil
+	})
+}
+
 func main() {
-	var h dav.Handler
-	showVersion := flag.Bool("version", false, "print program version and exit")
-	addr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
-	flag.StringVar(&h.ParentPath, "parent-path", "", "directory of repositories")
-	flag.StringVar(&h.MountPath, "mount-path", "", "decoded URL prefix, e.g. /svn")
-	flag.StringVar(&h.RootPath, "root-path", "", "single repository")
-	flag.StringVar(&h.AuthzFile, "authz-file", "", "Subversion access rules")
-	flag.BoolVar(&h.DisableV2, "disable-v2", false, "advertise HTTPv1 only")
-	file := flag.String("password-file", "", "htpasswd file (bcrypt or {SHA}) for Basic authentication")
-	require := flag.Bool("require-user", false, "require Basic authentication for reads as well as writes")
-	config := flag.String("locations", "", "JSON location and redirect configuration (see cmd/gosvn-httpd/README.md)")
-	maxReq := flag.Uint64("max-request-size", 0, "maximum HTTP request body in MiB (0 disables)")
-	maxConcurrentRequests := flag.Int("max-concurrent-requests", 0, "maximum concurrent HTTP requests (0 unlimited)")
-	tlsCert := flag.String("tls-cert", "", "TLS certificate file (PEM)")
-	tlsKey := flag.String("tls-key", "", "TLS private key file (PEM)")
-	readTimeout := flag.Duration("read-timeout", 0, "HTTP read timeout (0 unlimited)")
-	writeTimeout := flag.Duration("write-timeout", 0, "HTTP write timeout (0 unlimited)")
-	var locations []string
-	flag.Func("location", "repeatable /mount=parent:DIR or /mount=repo:DIR", func(s string) error { locations = append(locations, s); return nil })
+	var o options
+	o.register(flag.CommandLine)
 	buildCache := cacheflags.Register(flag.CommandLine)
 	flag.Parse()
-	if *showVersion {
+	if o.version {
 		_, _ = fmt.Fprintf(os.Stdout, "gosvn-httpd, version %s\n", buildinfo.String())
 		return
 	}
-	h.Cache = buildCache()
-	if *maxReq >= maxRequestMiB {
-		log.Fatal("--max-request-size out of range")
+	o.base.Cache = buildCache()
+	handler, err := o.handler()
+	if err != nil {
+		log.Fatal(err)
 	}
-	h.MaxRequestSize = int64(*maxReq << 20)
-	if *require && *file == "" {
-		log.Fatal("--require-user needs --password-file")
+	if err = o.checkServer(); err != nil {
+		log.Fatal(err)
 	}
-	if h.ParentPath != "" && h.RootPath != "" || *config == "" && len(locations) == 0 && h.ParentPath == "" && h.RootPath == "" {
-		log.Fatal("specify exactly one of --parent-path and --root-path")
+	if o.maxConcurrentRequests > 0 {
+		handler = limitConcurrency(o.maxConcurrentRequests, handler)
 	}
+	if err = o.serve(handler); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}
+
+func (o *options) checkRepositories() error {
+	if o.maxRequestMiB >= maxRequestMiB {
+		return errors.New("--max-request-size out of range")
+	}
+	if o.requireUser && o.passwordFile == "" {
+		return errors.New("--require-user needs --password-file")
+	}
+	h := &o.base
+	configured := o.config != "" || len(o.locations) != 0 || h.ParentPath != "" || h.RootPath != ""
+	if h.ParentPath != "" && h.RootPath != "" || !configured {
+		return errors.New("specify exactly one of --parent-path and --root-path")
+	}
+	return nil
+}
+
+func (o *options) handler() (http.Handler, error) {
+	if err := o.checkRepositories(); err != nil {
+		return nil, err
+	}
+	o.base.MaxRequestSize = int64(o.maxRequestMiB << 20) //nolint:gosec // checkRepositories limits the value.
 	var passwords string
 	var verify func(string, string) bool
-	if *file != "" {
-		var e error
-		passwords, verify, e = reloadingVerifier(*file)
-		if e != nil {
-			log.Fatal(e)
+	if o.passwordFile != "" {
+		var err error
+		passwords, verify, err = reloadingVerifier(o.passwordFile)
+		if err != nil {
+			return nil, err
 		}
 	}
 	wrap := func(loc dav.Handler) http.Handler {
 		if verify != nil {
-			return basicWithVerifier(loc, verify, *require)
+			return basicWithVerifier(loc, verify, o.requireUser)
 		}
 		return &loc
 	}
-	var handler http.Handler
-	if len(locations) == 0 && *config == "" {
-		handler = wrap(h)
+	if len(o.locations) == 0 && o.config == "" {
+		return wrap(o.base), nil
+	}
+	mux := http.NewServeMux()
+	mount := func(prefix string, next http.Handler) { mountPrefix(mux, prefix, next) }
+	if o.base.RootPath != "" || o.base.ParentPath != "" {
+		mount(o.base.MountPath, wrap(o.base))
+	}
+	for _, spec := range o.locations {
+		loc, err := parseLocation(o.base, spec)
+		if err != nil {
+			return nil, err
+		}
+		mount(loc.MountPath, wrap(loc))
+	}
+	if o.config == "" {
+		return mux, nil
+	}
+	return configure(o.config, o.base, passwords, mount, mux)
+}
+
+func mountPrefix(mux *http.ServeMux, prefix string, next http.Handler) {
+	prefix = strings.TrimSuffix(prefix, "/")
+	if prefix != "" && (!strings.HasPrefix(prefix, "/") || path.Clean(prefix) != prefix) {
+		log.Fatalf("invalid mount %q", prefix)
+	}
+	pattern := (&url.URL{Path: prefix}).EscapedPath()
+	if pattern != "" {
+		mux.Handle(pattern, next)
+	}
+	mux.Handle(pattern+"/", next)
+}
+
+// parseLocation applies a --location value to a copy of base.
+func parseLocation(base dav.Handler, spec string) (dav.Handler, error) {
+	prefix, target, _ := strings.Cut(spec, "=")
+	kind, dir, _ := strings.Cut(target, ":")
+	if prefix == "" || dir == "" || (kind != "repo" && kind != "parent") {
+		return dav.Handler{}, fmt.Errorf("invalid location %q", spec)
+	}
+	base.MountPath, base.RootPath, base.ParentPath = prefix, "", ""
+	if kind == "repo" {
+		base.RootPath = dir
 	} else {
-		mux := http.NewServeMux()
-		mount := func(prefix string, next http.Handler) {
-			prefix = strings.TrimSuffix(prefix, "/")
-			if prefix != "" && (!strings.HasPrefix(prefix, "/") || path.Clean(prefix) != prefix) {
-				log.Fatalf("invalid mount %q", prefix)
-			}
-			pattern := (&url.URL{Path: prefix}).EscapedPath()
-			if pattern != "" {
-				mux.Handle(pattern, next)
-			}
-			mux.Handle(pattern+"/", next)
-		}
-		if h.RootPath != "" || h.ParentPath != "" {
-			mount(h.MountPath, wrap(h))
-		}
-		for _, spec := range locations {
-			loc := h
-			prefix, target, _ := strings.Cut(spec, "=")
-			kind, dir, _ := strings.Cut(target, ":")
-			if prefix == "" || dir == "" || (kind != "repo" && kind != "parent") {
-				log.Fatalf("invalid location %q", spec)
-			}
-			loc.MountPath, loc.RootPath, loc.ParentPath = prefix, "", ""
-			if kind == "repo" {
-				loc.RootPath = dir
-			} else {
-				loc.ParentPath = dir
-			}
-			mount(prefix, wrap(loc))
-		}
-		handler = mux
-		if *config != "" {
-			var cfgErr error
-			handler, cfgErr = configure(*config, h, passwords, mount, mux)
-			if cfgErr != nil {
-				log.Fatal(cfgErr)
-			}
-		}
+		base.ParentPath = dir
 	}
-	if (*tlsCert == "") != (*tlsKey == "") {
-		log.Fatal("specify both --tls-cert and --tls-key")
+	return base, nil
+}
+
+func (o *options) checkServer() error {
+	if (o.tlsCert == "") != (o.tlsKey == "") {
+		return errors.New("specify both --tls-cert and --tls-key")
 	}
-	if *maxConcurrentRequests < 0 || *readTimeout < 0 || *writeTimeout < 0 {
-		log.Fatal("concurrency limit and timeouts must not be negative")
+	if o.maxConcurrentRequests < 0 || o.readTimeout < 0 || o.writeTimeout < 0 {
+		return errors.New("concurrency limit and timeouts must not be negative")
 	}
-	if *maxConcurrentRequests > 0 {
-		handler = limitConcurrency(*maxConcurrentRequests, handler)
-	}
+	return nil
+}
+
+func (o *options) serve(handler http.Handler) error {
 	s := &http.Server{
-		Addr:              *addr,
+		Addr:              o.listen,
 		Handler:           handler,
 		ReadHeaderTimeout: readHeaderTimeout,
-		ReadTimeout:       *readTimeout,
-		WriteTimeout:      *writeTimeout,
+		ReadTimeout:       o.readTimeout,
+		WriteTimeout:      o.writeTimeout,
 		IdleTimeout:       idleTimeout,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		_ = s.Shutdown(shutdownCtx)
 	}()
-	var err error
-	if *tlsCert != "" {
-		err = s.ListenAndServeTLS(*tlsCert, *tlsKey)
-	} else {
-		err = s.ListenAndServe()
+	if o.tlsCert != "" {
+		return s.ListenAndServeTLS(o.tlsCert, o.tlsKey) //nolint:wrapcheck // Logged as is before exiting.
 	}
-	stop()
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
-	}
+	return s.ListenAndServe() //nolint:wrapcheck // Logged as is before exiting.
 }
 
 func limitConcurrency(limit int, next http.Handler) http.Handler {
