@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"path/filepath"
 	"slices"
@@ -15,12 +16,14 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+// MergeSummary describes the revisions that an automatic merge would use.
 type MergeSummary struct {
 	SourcePath, TargetPath                         string
 	SourceRevision, TargetRevision, Ancestor, Base svn.Revnum
 	Reintegrate                                    bool
 }
 
+// MergeSummary returns the revisions that an automatic merge of source into target would use.
 func (client *Client) MergeSummary(ctx context.Context, source, target string) (MergeSummary, error) {
 	plan, err := client.findAutomaticMerge(ctx, source, target)
 	return plan.MergeSummary, err
@@ -101,92 +104,126 @@ func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, his
 	if err != nil {
 		return 0, false, err
 	}
-	var merged mergeinfo.Rangelist
-	for name, info := range catalog {
-		if strings.Trim(name, "/") != "" {
-			continue
-		}
-		for key, ranges := range history {
-			merged = append(merged, mergeinfo.IntersectRangelists(mergeinfo.Inheritable(info[key]), ranges, false)...)
-		}
-	}
 	current, ok := svnpath.URISkipAncestor(source.repositoryRoot, source.url)
 	if !ok {
 		return 0, false, svn.ErrRAIllegalURL
 	}
-	subtrees := false
-	for name, info := range catalog {
-		if name != "" && len(info[path.Join("/", current, name)]) > 0 {
-			subtrees = true
-			break
-		}
-	}
-	if len(merged) == 0 && !subtrees {
+	s := &mergeScan{catalog: catalog, history: history, current: current, plan: plan, youngest: yca, oldest: svn.InvalidRevnum, unsynced: svn.InvalidRevnum}
+	s.findMerged()
+	if len(s.merged) == 0 && !s.subtrees {
 		return yca, false, nil
 	}
-	youngest, oldest, unsynced := yca, svn.InvalidRevnum, svn.InvalidRevnum
-	err = source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: source.revision, End: yca + 1, DiscoverChangedPaths: subtrees}, func(entry *svn.LogEntry) error {
-		rev := entry.Revision
-		for _, span := range merged {
-			if span.Start < rev && rev <= span.End {
-				youngest = max(youngest, rev)
-				if plan != nil && subtrees {
-					// Explicit subtree mergeinfo overrides coverage inherited from the root.
-					for _, change := range entry.ChangedPaths {
-						rel, ok := svnpath.FspathSkipAncestor("/"+current, change.Path)
-						if !ok {
-							continue
-						}
-						for p := path.Clean(rel); p != "."; p = path.Dir(p) {
-							mi, ok := catalog[p]
-							if !ok {
-								continue
-							}
-							ranges := mi[path.Join("/", current, p)]
-							if len(ranges) > 0 && !slices.ContainsFunc(ranges, func(r mergeinfo.Range) bool { return r.Start < rev && rev <= r.End && (p == rel || r.Inheritable) }) {
-								plan.missing, plan.missingPath = rev, p
-							}
-							break
-						}
-					}
-				}
-				return nil
-			}
-		}
-		// A gap at the root may have been synchronized by subtree merges.
-		if subtrees && subtreeRevisionMerged(catalog, "/"+current, entry) {
-			youngest = max(youngest, rev)
-			return nil
-		}
-		// The readiness check concerns missing changes on the current target path.
-		for _, span := range history["/"+current] {
-			if span.Start < rev && rev <= span.End && (!unsynced.IsValid() || unsynced > rev) {
-				unsynced = rev
-			}
-		}
-		if !oldest.IsValid() || oldest > rev {
-			oldest = rev
-		}
+	err = source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: source.revision, End: yca + 1, DiscoverChangedPaths: s.subtrees}, func(entry *svn.LogEntry) error {
+		s.add(entry)
 		return nil
 	})
 	if err != nil {
 		return 0, false, err
 	}
-	if oldest.IsValid() && oldest < youngest {
-		base := yca
-		for _, ranges := range history {
-			for _, span := range ranges {
-				if span.Start < oldest-1 {
-					base = max(base, min(oldest-1, span.End))
-				}
+	if !s.oldest.IsValid() || s.oldest >= s.youngest {
+		return s.youngest, plan != nil && plan.missing > 0, nil
+	}
+	gap := s.unsynced.IsValid() && s.unsynced < s.youngest
+	if plan != nil && gap {
+		plan.missing, plan.missingPath = s.unsynced, ""
+	}
+	return s.baseBeforeGap(yca), gap, nil
+}
+
+// mergeScan classifies the operative source revisions as merged or not.
+type mergeScan struct {
+	catalog  mergeinfo.Catalog   // of the target
+	history  mergeinfo.Mergeinfo // of the source
+	current  string              // the repository path of the source
+	merged   mergeinfo.Rangelist // source history that the target root contains
+	subtrees bool                // the target has subtree mergeinfo for the source
+	plan     *automaticMerge     // receives the missing revision, if set
+
+	youngest, oldest, unsynced svn.Revnum // youngest merged, oldest unmerged, oldest unmerged on the current path
+}
+
+func (s *mergeScan) findMerged() {
+	for name, info := range s.catalog {
+		if name != "" && len(info[path.Join("/", s.current, name)]) > 0 {
+			s.subtrees = true
+		}
+		if strings.Trim(name, "/") != "" {
+			continue
+		}
+		for key, ranges := range s.history {
+			s.merged = append(s.merged, mergeinfo.IntersectRangelists(mergeinfo.Inheritable(info[key]), ranges, false)...)
+		}
+	}
+}
+
+func rangeContains(r mergeinfo.Range, rev svn.Revnum) bool { return r.Start < rev && rev <= r.End }
+
+func (s *mergeScan) add(entry *svn.LogEntry) {
+	rev := entry.Revision
+	if slices.ContainsFunc(s.merged, func(r mergeinfo.Range) bool { return rangeContains(r, rev) }) {
+		s.youngest = max(s.youngest, rev)
+		if s.plan != nil && s.subtrees {
+			s.findMissing(entry)
+		}
+		return
+	}
+	// A gap at the root may have been synchronized by subtree merges.
+	if s.subtrees && subtreeRevisionMerged(s.catalog, "/"+s.current, entry) {
+		s.youngest = max(s.youngest, rev)
+		return
+	}
+	// The readiness check concerns missing changes on the current target path.
+	for _, span := range s.history["/"+s.current] {
+		if rangeContains(span, rev) && (!s.unsynced.IsValid() || s.unsynced > rev) {
+			s.unsynced = rev
+		}
+	}
+	if !s.oldest.IsValid() || s.oldest > rev {
+		s.oldest = rev
+	}
+}
+
+// findMissing applies explicit subtree mergeinfo, which overrides coverage inherited from the root.
+func (s *mergeScan) findMissing(entry *svn.LogEntry) {
+	for _, change := range entry.ChangedPaths {
+		rel, ok := svnpath.FspathSkipAncestor("/"+s.current, change.Path)
+		if !ok {
+			continue
+		}
+		p, info := nearestMergeinfo(s.catalog, rel)
+		ranges := info[path.Join("/", s.current, p)]
+		if len(ranges) > 0 && !rangesCover(ranges, entry.Revision, p == rel) {
+			s.plan.missing, s.plan.missingPath = entry.Revision, p
+		}
+	}
+}
+
+// baseBeforeGap returns the last source revision before the oldest unmerged one.
+func (s *mergeScan) baseBeforeGap(yca svn.Revnum) svn.Revnum {
+	base := yca
+	for _, ranges := range s.history {
+		for _, span := range ranges {
+			if span.Start < s.oldest-1 {
+				base = max(base, min(s.oldest-1, span.End))
 			}
 		}
-		if plan != nil && unsynced.IsValid() && unsynced < youngest {
-			plan.missing, plan.missingPath = unsynced, ""
-		}
-		return base, unsynced.IsValid() && unsynced < youngest, nil
 	}
-	return youngest, plan != nil && plan.missing > 0, nil
+	return base
+}
+
+// nearestMergeinfo returns the mergeinfo of rel or its nearest ancestor below the root, if any.
+func nearestMergeinfo(catalog mergeinfo.Catalog, rel string) (string, mergeinfo.Mergeinfo) {
+	for p := path.Clean(rel); p != "."; p = path.Dir(p) {
+		if info, ok := catalog[p]; ok {
+			return p, info
+		}
+	}
+	return "", nil
+}
+
+// rangesCover reports whether ranges contain rev. Only inheritable ranges count for a descendant.
+func rangesCover(ranges mergeinfo.Rangelist, rev svn.Revnum, own bool) bool {
+	return slices.ContainsFunc(ranges, func(r mergeinfo.Range) bool { return (own || r.Inheritable) && rangeContains(r, rev) })
 }
 
 func subtreeRevisionMerged(catalog mergeinfo.Catalog, source string, entry *svn.LogEntry) bool {
@@ -196,21 +233,8 @@ func subtreeRevisionMerged(catalog mergeinfo.Catalog, source string, entry *svn.
 		if !ok {
 			continue
 		}
-		covered := false
-		for p := path.Clean(rel); p != "."; p = path.Dir(p) {
-			info, ok := catalog[p]
-			if !ok {
-				continue
-			}
-			for _, r := range info[path.Join(source, p)] {
-				if (r.Inheritable || p == rel) && r.Start < entry.Revision && entry.Revision <= r.End {
-					covered = true
-					break
-				}
-			}
-			break
-		}
-		if !covered {
+		p, info := nearestMergeinfo(catalog, rel)
+		if !rangesCover(info[path.Join(source, p)], entry.Revision, p == rel) {
 			return false
 		}
 		found = true
@@ -218,61 +242,99 @@ func subtreeRevisionMerged(catalog mergeinfo.Catalog, source string, entry *svn.
 	return found
 }
 
+// WCMergeinfo is the mergeinfo of a working copy path and the path that supplies it.
 type WCMergeinfo struct {
 	Mergeinfo mergeinfo.Mergeinfo
 	Path      string
 	Inherited bool
 }
 
+// WorkingCopyMergeinfo returns the explicit or inherited mergeinfo of a working copy path.
 func (client *Client) WorkingCopyMergeinfo(ctx context.Context, targetPath string, inheritance mergeinfo.Inheritance) (*WCMergeinfo, error) {
 	database, err := wc.Open(ctx, targetPath, wc.Options{})
 	if err != nil {
 		return nil, err
 	}
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 	root := database.RootPath()
 	target, err := filepath.Abs(targetPath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("resolve mergeinfo target: %w", err)
 	}
-	base := svn.InvalidRevnum
-	var child *wc.Info
+	none := &WCMergeinfo{Mergeinfo: make(mergeinfo.Mergeinfo), Path: target}
+	search := mergeinfoSearch{target: target, inheritance: inheritance, base: svn.InvalidRevnum}
 	for current := target; ; current = filepath.Dir(current) {
 		info, infoErr := database.Info(ctx, current)
 		if infoErr == nil {
-			// mergeinfo.c:get_wc_mergeinfo: don't inherit across a revision gap.
-			if current == target {
-				if info.OperationDepth == 0 {
-					base = info.Revision
-				}
-			} else if base.IsValid() && (base < info.ChangedRevision || base > info.Revision) {
-				break
+			found, done, err := search.visit(info, current)
+			if found != nil || err != nil {
+				return found, err
 			}
-			if child != nil && child.OperationDepth == 0 && child.RepositoryPath != path.Join(info.RepositoryPath, filepath.Base(child.Path)) {
-				break // A switched subtree has a different repository parent.
-			}
-			child = info
-			if value, ok := info.WorkingProperties[props.Mergeinfo]; ok && (current != target || inheritance != mergeinfo.InheritanceNearestAncestor) {
-				parsed, err := mergeinfo.Parse(string(value))
-				if err != nil {
-					return nil, err
-				}
-				inherited := current != target
-				if inherited {
-					relative, err := filepath.Rel(current, target)
-					if err != nil {
-						return nil, err
-					}
-					parsed = adjustInheritedMergeinfo(parsed, filepath.ToSlash(relative), inheritance == mergeinfo.InheritanceInherited)
-				}
-				return &WCMergeinfo{Mergeinfo: parsed, Path: current, Inherited: inherited}, nil
+			if done {
+				return none, nil
 			}
 		}
 		if inheritance == mergeinfo.InheritanceExplicit || current == root {
-			break
+			return none, nil
 		}
 	}
-	return &WCMergeinfo{Mergeinfo: make(mergeinfo.Mergeinfo), Path: target}, nil
+}
+
+// mergeinfoSearch looks for mergeinfo from a target up to the working copy root.
+type mergeinfoSearch struct {
+	target      string
+	inheritance mergeinfo.Inheritance
+	base        svn.Revnum // of the target
+	child       *wc.Info   // the node visited before
+}
+
+// visit returns the mergeinfo that the node supplies, if any. It reports true if the search must stop.
+func (s *mergeinfoSearch) visit(info *wc.Info, current string) (*WCMergeinfo, bool, error) {
+	if current == s.target {
+		s.base = baseRevision(info)
+	} else if s.child != nil && inheritanceEnds(info, s.child, s.base) {
+		return nil, true, nil
+	}
+	s.child = info
+	value, ok := info.WorkingProperties[props.Mergeinfo]
+	if !ok || current == s.target && s.inheritance == mergeinfo.InheritanceNearestAncestor {
+		return nil, false, nil
+	}
+	found, err := parseWorkingMergeinfo(value, current, s.target, s.inheritance)
+	return found, false, err
+}
+
+func baseRevision(info *wc.Info) svn.Revnum {
+	if info.OperationDepth == 0 {
+		return info.Revision
+	}
+	return svn.InvalidRevnum
+}
+
+// inheritanceEnds reports whether child cannot inherit mergeinfo from its parent info.
+func inheritanceEnds(info, child *wc.Info, base svn.Revnum) bool {
+	// mergeinfo.c:get_wc_mergeinfo: don't inherit across a revision gap.
+	if base.IsValid() && (base < info.ChangedRevision || base > info.Revision) {
+		return true
+	}
+	// A switched subtree has a different repository parent.
+	return child.OperationDepth == 0 && child.RepositoryPath != path.Join(info.RepositoryPath, filepath.Base(child.Path))
+}
+
+func parseWorkingMergeinfo(value []byte, current, target string, inheritance mergeinfo.Inheritance) (*WCMergeinfo, error) {
+	parsed, err := mergeinfo.Parse(string(value))
+	if err != nil {
+		return nil, err
+	}
+	if current == target {
+		return &WCMergeinfo{Mergeinfo: parsed, Path: current}, nil
+	}
+	relative, err := filepath.Rel(current, target)
+	if err != nil {
+		return nil, fmt.Errorf("make mergeinfo path relative: %w", err)
+	}
+	parsed = adjustInheritedMergeinfo(parsed, filepath.ToSlash(relative), inheritance == mergeinfo.InheritanceInherited)
+	return &WCMergeinfo{Mergeinfo: parsed, Path: current, Inherited: true}, nil
 }
 
 func adjustInheritedMergeinfo(info mergeinfo.Mergeinfo, suffix string, inheritableOnly bool) mergeinfo.Mergeinfo {
@@ -288,12 +350,13 @@ func adjustInheritedMergeinfo(info mergeinfo.Mergeinfo, suffix string, inheritab
 	return result
 }
 
+// SetWorkingCopyMergeinfo sets the mergeinfo of targetPath. With elide it drops redundant values.
 func (client *Client) SetWorkingCopyMergeinfo(ctx context.Context, targetPath string, value mergeinfo.Mergeinfo, elide bool) error {
 	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true})
 	if err != nil {
 		return err
 	}
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 	if elide {
 		ancestor, err := client.WorkingCopyMergeinfo(ctx, targetPath, mergeinfo.InheritanceNearestAncestor)
 		if err != nil {
