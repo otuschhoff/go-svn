@@ -308,8 +308,8 @@ func (cmd *command) buildMergeOptions(mf mergeFlags, rawArgs []string) (client.M
 	if err != nil {
 		return client.MergeOptions{}, err
 	}
-	if mf.reintegrate && hasReintegrateConflict(mf) {
-		return client.MergeOptions{}, svn.NewError(svn.ErrCLArgParsingError, "--reintegrate requires a single source without ranges or conflicting options")
+	if err = checkReintegrateOptions(mf); err != nil {
+		return client.MergeOptions{}, err
 	}
 	depth := mf.depth
 	if depth == svn.DepthUnknown {
@@ -335,8 +335,29 @@ func (cmd *command) buildMergeOptions(mf mergeFlags, rawArgs []string) (client.M
 	return options, nil
 }
 
-func hasReintegrateConflict(mf mergeFlags) bool {
-	return len(mf.ranges) > 0 || mf.ignoreAncestry || mf.recordOnly || mf.depth != svn.DepthUnknown || mf.force || len(mf.args) == 3 || mf.mixed
+// checkReintegrateOptions reports the first option that --reintegrate excludes, in the order of svn.
+func checkReintegrateOptions(mf mergeFlags) error {
+	if !mf.reintegrate {
+		return nil
+	}
+	exclusive := func(message string) error { return svn.NewError(svn.ErrCLMutuallyExclusiveArgs, message) }
+	switch {
+	case len(mf.ranges) > 0:
+		return svn.NewError(svn.ErrCLArgParsingError, "-r and -c can't be used with --reintegrate")
+	case mf.ignoreAncestry:
+		return exclusive("--reintegrate cannot be used with --ignore-ancestry")
+	case mf.recordOnly:
+		return exclusive("--reintegrate cannot be used with --record-only")
+	case mf.depth != svn.DepthUnknown:
+		return exclusive("--depth cannot be used with --reintegrate")
+	case mf.force:
+		return exclusive("--force cannot be used with --reintegrate")
+	case len(mf.args) == 3:
+		return svn.NewError(svn.ErrCLArgParsingError, "--reintegrate can only be used with a single merge source")
+	case mf.mixed:
+		return exclusive("--allow-mixed-revisions cannot be used with --reintegrate")
+	}
+	return nil
 }
 
 func (cmd *command) configureInteractiveMerge(options *client.MergeOptions, rawArgs []string) error {

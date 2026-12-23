@@ -84,6 +84,7 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 type conflictCounts struct {
 	texts, properties, trees, skipped int
 	acceptedTexts, acceptedProps      int
+	acceptedTrees                     int
 	resolved, resolvedTrees           []string
 }
 
@@ -100,6 +101,9 @@ func (c *conflictCounts) add(n notify.Notify) {
 		}
 		if n.PropertyState == 'C' {
 			c.acceptedProps++
+		}
+		if n.ContentState != 'C' && n.PropertyState != 'C' {
+			c.acceptedTrees++
 		}
 	case notify.ActionResolvedTree:
 		c.resolvedTrees = append(c.resolvedTrees, displayPath(n.Path))
@@ -132,7 +136,7 @@ func (cmd *command) printConflicts(c *conflictCounts) {
 	fmt.Fprintln(cmd.stdout, "Summary of conflicts:")
 	cmd.printConflictCount("Text", c.texts, len(c.resolved)+c.acceptedTexts)
 	cmd.printConflictCount("Property", c.properties, c.acceptedProps)
-	cmd.printConflictCount("Tree", c.trees, len(c.resolvedTrees))
+	cmd.printConflictCount("Tree", c.trees, len(c.resolvedTrees)+c.acceptedTrees)
 	if c.skipped != 0 {
 		fmt.Fprintf(cmd.stdout, "  Skipped paths: %d\n", c.skipped)
 	}

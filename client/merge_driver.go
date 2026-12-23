@@ -96,7 +96,11 @@ func (m *mergeDriver) notify(n notify.Notify) {
 
 func (m *mergeDriver) trackConflictNotification(n notify.Notify) {
 	if n.Action == notify.ActionTreeConflict {
-		m.conflicted = true
+		if m.options.Accept == wc.ConflictPostpone || m.options.DryRun {
+			m.conflicted = true
+		} else {
+			m.resolved = append(m.resolved, notify.Notify{Action: notify.ActionResolved, Path: n.Path, Kind: n.Kind})
+		}
 		return
 	}
 	if n.Action != notify.ActionUpdateUpdate || (n.ContentState != 'C' && n.PropertyState != 'C') {
@@ -706,29 +710,32 @@ func (m *mergeDriver) runDrivePlan(ctx context.Context, c *Client, a, b *resolve
 	m.added = map[string]bool{}
 	m.deleted = map[string]bool{}
 	rangeStart := svn.InvalidRevnum
-	attempted := false
 	for i := 1; i < len(plan.bounds); i++ {
-		if err := m.runDriveStep(ctx, c, a, b, plan, i, &rangeStart, &attempted); err != nil {
+		if err := m.runDriveStep(ctx, c, a, b, plan, i, &rangeStart); err != nil {
 			return err
 		}
 	}
-	if !plan.sourceStart.IsValid() || !attempted && plan.sourceStart > m.end {
+	if !plan.sourceStart.IsValid() {
 		return nil
 	}
 	m.end = plan.bounds[len(plan.bounds)-1]
+	if m.cousin != nil {
+		// merge.c:merge_cousins_and_supplement_mergeinfo records after the merge itself.
+		if err := m.resolveConflicts(ctx); err != nil {
+			return err
+		}
+	}
 	if err := m.recordRange(ctx, c, plan.names, plan.sourceStart); err != nil {
 		return err
 	}
-	m.flushResolved()
-	return nil
+	return m.resolveConflicts(ctx)
 }
 
-func (m *mergeDriver) runDriveStep(ctx context.Context, c *Client, a, b *resolvedTarget, plan *mergeDrivePlan, i int, rangeStart *svn.Revnum, attempted *bool) error {
+func (m *mergeDriver) runDriveStep(ctx context.Context, c *Client, a, b *resolvedTarget, plan *mergeDrivePlan, i int, rangeStart *svn.Revnum) error {
 	m.start, m.end = plan.bounds[i-1], plan.bounds[i]
 	if plan.track && !slices.ContainsFunc(plan.names, m.eligible) {
 		return nil
 	}
-	*attempted = true
 	if !plan.sourceStart.IsValid() {
 		plan.sourceStart = m.start
 	}
@@ -779,11 +786,40 @@ func (m *mergeDriver) flushPendingDeletes() {
 	clear(m.pendingDeleteIdx)
 }
 
-func (m *mergeDriver) flushResolved() {
+// resolveConflicts applies the accept option to the tree conflicts of the last range and
+// reports them with the text and property conflicts, which are resolved already.
+func (m *mergeDriver) resolveConflicts(ctx context.Context) error {
+	slices.SortStableFunc(m.resolved, func(a, b notify.Notify) int {
+		return slices.Compare(strings.Split(filepath.ToSlash(a.Path), "/"), strings.Split(filepath.ToSlash(b.Path), "/"))
+	})
+	var failed error
 	for _, n := range m.resolved {
+		if n.ContentState != 'C' && n.PropertyState != 'C' {
+			if err := m.resolveTreeConflict(ctx, n.Path); err != nil {
+				if failed == nil {
+					failed = err
+				}
+				continue
+			}
+		}
 		m.options.Notify(n)
 	}
 	m.resolved = nil
+	return failed
+}
+
+// conflicts.c:resolve_tree_conflict_on_node: only the working state can resolve one of a merge.
+func (m *mergeDriver) resolveTreeConflict(ctx context.Context, local string) error {
+	if m.options.Accept != wc.ConflictWorking {
+		return svn.NewError(svn.ErrWCConflictResolverFailure, fmt.Sprintf("Tree conflict can only be resolved to 'working' state; '%s' not resolved", local))
+	}
+	if err := m.db.Resolve(ctx, local); err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(m.root, local); err == nil {
+		delete(m.blocked, filepath.ToSlash(rel))
+	}
+	return nil
 }
 
 func (m *mergeDriver) handleRangeEnd(ctx context.Context, c *Client, plan *mergeDrivePlan, rangeStart *svn.Revnum, more bool) error {
@@ -795,7 +831,9 @@ func (m *mergeDriver) handleRangeEnd(ctx context.Context, c *Client, plan *merge
 		return err
 	}
 	if !m.conflicted {
-		m.flushResolved()
+		if err := m.resolveConflicts(ctx); err != nil {
+			return err
+		}
 		plan.sourceStart, *rangeStart = svn.InvalidRevnum, svn.InvalidRevnum
 		return nil
 	}
@@ -921,7 +959,8 @@ func (m *mergeDriver) markSwitchedParents(names []string) {
 
 func (m *mergeDriver) recordOrElidePath(ctx context.Context, c *Client, name string) error {
 	p := m.paths[name]
-	if m.deleted[name] || m.blocked[name] != "" && (name != "." || m.blocked[name] != "obstructed") || p.removed {
+	// merge.c:flag_subtrees_needing_mergeinfo leaves out skipped paths, but not tree conflicts.
+	if m.deleted[name] || m.blocked[name] == "skip" || m.blocked[name] == "absent" || p.removed {
 		return nil
 	}
 	if name == "." || m.options.RecordOnly || p.touched || p.operative {

@@ -154,9 +154,16 @@ func (plan *automaticMerge) notReady() error {
 	return svn.NewError(svn.ErrClientNotReadyToMerge, fmt.Sprintf("Reintegrate can only be used if revisions %d through %d were previously merged from %s to the reintegrate source, but this is not the case:\n%s", plan.Ancestor+1, max(plan.TargetRevision, plan.SourceRevision), plan.targetURL, missing.String()))
 }
 
+func errRecordTwoSources() error {
+	return svn.NewError(svn.ErrIncorrectParams, "Use of two URLs is not compatible with mergeinfo modification")
+}
+
 // MergeTwoSources applies the differences between left and right to targetPath.
 func (client *Client) MergeTwoSources(ctx context.Context, left, right DiffTarget, targetPath string, options MergeOptions) error {
 	options.Notify = client.combineNotify(options.Notify)
+	if options.RecordOnly && options.IgnoreAncestry {
+		return errRecordTwoSources()
+	}
 	database, err := wc.Open(ctx, targetPath, wc.Options{Callbacks: client.Callbacks, Writable: true})
 	if err != nil {
 		return err
@@ -199,6 +206,9 @@ func (client *Client) mergeRange(ctx context.Context, database *wc.Database, lef
 		single, err = m.checkMergeAncestry(ctx, a, b)
 		if err != nil {
 			return err
+		}
+		if options.RecordOnly && !single && m.cousin == nil {
+			return errRecordTwoSources()
 		}
 	}
 	return m.drive(ctx, client, a, b, single)
@@ -1285,7 +1295,9 @@ func (m *mergeDriver) resolveFileConflict(ctx context.Context, name, local strin
 		return state, nil
 	}
 	switch m.options.Accept { //nolint:exhaustive // hunk-level favor choices are handled in runThreeWayMerge
-	case wc.ConflictWorking, wc.ConflictMine:
+	case wc.ConflictWorking:
+		// Like svn, keep the merged file with its conflict markers.
+	case wc.ConflictMine:
 		merged.Contents = mine
 	case wc.ConflictBase:
 		merged.Contents = before.content
