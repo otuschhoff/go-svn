@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/inmem"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
@@ -87,7 +88,7 @@ func privateDestination(t *testing.T, repo *repos.Repository) ra.Session {
 	t.Helper()
 	s, err := ralocal.NewSession(repo.WithRevpropHooks(false, false), repo.URL(), repo.URL())
 	check(t, err)
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { testutil.Close(t, s) })
 	s.SetUser("mirror")
 	return s
 }
@@ -107,7 +108,7 @@ func TestHooklessMirror(t *testing.T) {
 			cancel()
 		}
 	}
-	if err := m.Sync(interrupted); !errors.Is(err, context.Canceled) || prop(t, m.Destination, 0, copying) != "1" || prop(t, m.Destination, 0, lock) != "<absent>" {
+	if err = m.Sync(interrupted); !errors.Is(err, context.Canceled) || prop(t, m.Destination, 0, copying) != "1" || prop(t, m.Destination, 0, lock) != "<absent>" {
 		t.Fatal("interruption or lock cleanup failed", err)
 	}
 	m = Mirror{Source: m.Source, Destination: privateDestination(t, repo)}
@@ -122,8 +123,8 @@ func TestHooklessMirror(t *testing.T) {
 	}
 	ordinary, _, err := ra.Open(ctx, repo.URL(), nil)
 	check(t, err)
-	defer ordinary.Close()
-	if err := ordinary.ChangeRevProp(ctx, 0, lock, []byte("other"), nil, false); !errors.Is(err, svn.ErrReposDisabledFeature) {
+	defer testutil.Close(t, ordinary)
+	if err = ordinary.ChangeRevProp(ctx, 0, lock, []byte("other"), nil, false); !errors.Is(err, svn.ErrReposDisabledFeature) {
 		t.Fatalf("file URL inherited hook settings: %v", err)
 	}
 }

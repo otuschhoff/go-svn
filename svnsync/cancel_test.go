@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	_ "github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/repos"
@@ -24,7 +25,7 @@ type cancelReplay struct {
 	cancel context.CancelFunc
 }
 
-func (s cancelReplay) ReplayRange(ctx context.Context, start, end, low svn.Revnum, deltas bool, begin func(svn.Revnum, svn.Props) (delta.Editor, error), finish func(svn.Revnum, svn.Props, delta.Editor) error) error {
+func (s cancelReplay) ReplayRange(ctx context.Context, start, _, _ svn.Revnum, _ bool, begin func(svn.Revnum, svn.Props) (delta.Editor, error), _ func(svn.Revnum, svn.Props, delta.Editor) error) error {
 	ed, err := begin(start, svn.Props{"svn:log": []byte("cancel")})
 	if err != nil {
 		return err
@@ -43,11 +44,17 @@ func TestCancelUnlockSVN(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	check(t, err)
 	s := svnproto.Server{Locator: server.Locator{Root: dir}}
-	go s.Serve(l)
-	defer s.Shutdown(t.Context())
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(l) }()
+	t.Cleanup(func() {
+		check(t, s.Shutdown(context.WithoutCancel(t.Context())))
+		if serveErr := <-served; serveErr != nil && !errors.Is(serveErr, svnproto.ErrServerClosed) {
+			t.Errorf("serve: %v", serveErr)
+		}
+	})
 	dst, _, err := ra.Open(t.Context(), "svn://"+l.Addr().String()+"/repo", nil)
 	check(t, err)
-	defer dst.Close()
+	defer testutil.Close(t, dst)
 	m := mirror(t)
 	m.Destination = dst
 	ctx, cancel := context.WithCancel(t.Context())

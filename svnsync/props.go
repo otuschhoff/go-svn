@@ -131,6 +131,10 @@ func (o *operation) writeProps(r svn.Revnum, write, source svn.Props, skip bool)
 			return err
 		}
 	}
+	return o.deleteExtraProps(r, existing, source)
+}
+
+func (o *operation) deleteExtraProps(r svn.Revnum, existing, source svn.Props) error {
 	for k := range existing {
 		if _, ok := source[k]; ok || r == 0 && strings.HasPrefix(k, prefix) {
 			continue

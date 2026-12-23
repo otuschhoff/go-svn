@@ -27,6 +27,7 @@ const (
 	lock                            = prefix + "lock"
 	maxLockAcquireAttempts          = 10
 	lockReleaseTimeout              = 30 * time.Second
+	lockRetryDelay                  = time.Second
 )
 
 // Mirror binds two distinct sessions. Only svnsync should write to Destination,
@@ -79,61 +80,115 @@ func (m Mirror) notify(format string, args ...any) {
 	}
 }
 
-// get_lock and libsvn_ra/util.c: svn_ra__get_operational_lock.
-func (m Mirror) acquire(ctx context.Context) ([]byte, error) {
+func newLockToken() ([]byte, error) {
 	host, err := os.Hostname()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("determine lock owner: %w", err)
 	}
 	var id [16]byte
 	rand.Read(id[:])
 	id[6] = id[6]&15 | 64
 	id[8] = id[8]&63 | 128
-	token := fmt.Appendf(nil, "%s:%x-%x-%x-%x-%x", host, id[:4], id[4:6], id[6:8], id[8:10], id[10:])
-	var timer *time.Timer
-	defer func() {
-		if timer != nil {
-			timer.Stop()
-		}
-	}()
-	for range maxLockAcquireAttempts {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		old, found, err := m.Destination.RevProp(ctx, 0, lock)
-		if err != nil {
-			return nil, err
-		}
-		if found && !m.StealLock {
-			m.notify("Failed to get lock on destination repos, currently held by '%s'\n", old)
-			if timer == nil {
-				timer = time.NewTimer(time.Second)
-			} else {
-				timer.Reset(time.Second)
-			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-timer.C:
-				continue
-			}
-		}
-		if found && old == nil {
-			old = []byte{}
-		}
-		err = m.Destination.ChangeRevProp(ctx, 0, lock, token, old, false)
-		if errors.Is(err, svn.ErrFSPropBasevalueMismatch) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			m.notify("Stole lock previously held by '%s'\n", old)
-		}
-		return token, nil
+	return fmt.Appendf(nil, "%s:%x-%x-%x-%x-%x", host, id[:4], id[4:6], id[6:8], id[8:10], id[10:]), nil
+}
+
+func waitLockRetry(ctx context.Context) error {
+	timer := time.NewTimer(lockRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
-	return nil, svn.NewError(aprEINVAL, "Couldn't get lock on destination repos after 10 attempts")
+}
+
+// get_lock and libsvn_ra/util.c: svn_ra__get_operational_lock.
+func (m Mirror) acquire(ctx context.Context) ([]byte, error) {
+	token, err := newLockToken()
+	if err != nil {
+		return nil, err
+	}
+	for range maxLockAcquireAttempts {
+		locked, err := m.tryLock(ctx, token)
+		if err != nil {
+			return nil, err
+		}
+		if locked {
+			return token, nil
+		}
+	}
+	return nil, svn.NewError(aprEINVAL, fmt.Sprintf("Couldn't get lock on destination repos after %d attempts", maxLockAcquireAttempts))
+}
+
+// tryLock makes one attempt, waiting before it reports that another process holds the lock.
+func (m Mirror) tryLock(ctx context.Context, token []byte) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	old, found, err := m.Destination.RevProp(ctx, 0, lock)
+	if err != nil {
+		return false, err
+	}
+	if found && !m.StealLock {
+		m.notify("Failed to get lock on destination repos, currently held by '%s'\n", old)
+		return false, waitLockRetry(ctx)
+	}
+	if found && old == nil {
+		old = []byte{}
+	}
+	err = m.Destination.ChangeRevProp(ctx, 0, lock, token, old, false)
+	if errors.Is(err, svn.ErrFSPropBasevalueMismatch) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if found {
+		m.notify("Stole lock previously held by '%s'\n", old)
+	}
+	return true, nil
+}
+
+// release retries on a fresh connection when cancellation has interrupted an svn:// stream.
+// Only the token-guarded deletion is retried.
+func (m Mirror) release(ctx context.Context, token []byte) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockReleaseTimeout)
+	defer cancel()
+	err := m.Destination.ChangeRevProp(cleanup, 0, lock, nil, token, false)
+	if err == nil || ctx.Err() == nil {
+		return err
+	}
+	reopen, ok := m.Destination.(interface {
+		Reopen(context.Context) (ra.Session, error)
+	})
+	if !ok {
+		return err
+	}
+	fresh, reopenErr := reopen.Reopen(cleanup)
+	if reopenErr != nil {
+		return errors.Join(err, reopenErr)
+	}
+	defer func() { _ = fresh.Close() }()
+	return fresh.ChangeRevProp(cleanup, 0, lock, nil, token, false)
+}
+
+// with_locked. Never release another process's lock.
+func (m Mirror) withLock(ctx context.Context, fn func() error) (err error) {
+	token, err := m.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, m.release(ctx, token)) }()
+	// Check the write as well as the CAS for older, non-atomic lock users.
+	current, _, err := m.Destination.RevProp(ctx, 0, lock)
+	if err != nil {
+		return err
+	}
+	if string(current) != string(token) {
+		return svn.NewError(svn.ErrFSPropBasevalueMismatch, fmt.Sprintf("Lock was stolen by '%s'", current))
+	}
+	return fn()
 }
 
 type operation struct {
@@ -142,9 +197,8 @@ type operation struct {
 	normalizedRev, normalizedNode int
 }
 
-// open_target_session, with_locked. Never release another process's lock.
-func (m Mirror) run(ctx context.Context, fn func(*operation) error) (err error) {
-	if err = ctx.Err(); err != nil {
+func (m Mirror) run(ctx context.Context, fn func(*operation) error) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if m.Source == nil || m.Destination == nil {
@@ -157,7 +211,17 @@ func (m Mirror) run(ctx context.Context, fn func(*operation) error) (err error) 
 	if _, err := op.normalize([]byte{}, &op.normalizedRev); err != nil {
 		return err
 	}
-	dst := m.Destination
+	if err := checkTarget(ctx, m.Destination); err != nil {
+		return err
+	}
+	if m.DisableLocking {
+		return op.perform(fn)
+	}
+	return m.withLock(ctx, func() error { return op.perform(fn) })
+}
+
+// open_target_session.
+func checkTarget(ctx context.Context, dst ra.Session) error {
 	root, err := dst.RepositoryRoot(ctx)
 	if err != nil {
 		return err
@@ -172,42 +236,17 @@ func (m Mirror) run(ctx context.Context, fn func(*operation) error) (err error) 
 	if !atomic {
 		return svn.NewError(svn.ErrUnsupportedFeature, "Target server does not support atomic revision property edits")
 	}
-	if !m.DisableLocking {
-		token, e := m.acquire(ctx)
-		if e != nil {
-			return e
-		}
-		defer func() {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockReleaseTimeout)
-			defer cancel()
-			releaseErr := dst.ChangeRevProp(cleanup, 0, lock, nil, token, false)
-			// svn:// cancellation interrupts the stream. Retry only the token-guarded deletion.
-			if reopen, ok := dst.(interface {
-				Reopen(context.Context) (ra.Session, error)
-			}); ok && ctx.Err() != nil && releaseErr != nil {
-				fresh, e := reopen.Reopen(cleanup)
-				if e == nil {
-					defer func() { _ = fresh.Close() }()
-					releaseErr = fresh.ChangeRevProp(cleanup, 0, lock, nil, token, false)
-				} else {
-					releaseErr = errors.Join(releaseErr, e)
-				}
-			}
-			err = errors.Join(err, releaseErr)
-		}()
-		// Check the write as well as the CAS for older, non-atomic lock users.
-		current, _, e := dst.RevProp(ctx, 0, lock)
-		if e != nil {
-			return e
-		}
-		if string(current) != string(token) {
-			return svn.NewError(svn.ErrFSPropBasevalueMismatch, fmt.Sprintf("Lock was stolen by '%s'", current))
-		}
+	return nil
+}
+
+func (o *operation) perform(fn func(*operation) error) error {
+	if err := fn(o); err != nil {
+		return err
 	}
-	if err = fn(op); err == nil && (op.normalizedRev+op.normalizedNode) > 0 {
-		m.notify("NOTE: Normalized svn:* properties to LF line endings (%d rev-props, %d node-props).\n", op.normalizedRev, op.normalizedNode)
+	if o.normalizedRev+o.normalizedNode > 0 {
+		o.notify("NOTE: Normalized svn:* properties to LF line endings (%d rev-props, %d node-props).\n", o.normalizedRev, o.normalizedNode)
 	}
-	return err
+	return nil
 }
 
 func (o *operation) set(name string, v any) error {
@@ -218,41 +257,12 @@ func (o *operation) set(name string, v any) error {
 // matching prefix of the source history; existing revisions aren't compared.
 func (m Mirror) Init(ctx context.Context, allowNonEmpty bool) error {
 	return m.run(ctx, func(o *operation) error {
-		head, err := m.Destination.LatestRevision(ctx)
+		head, err := o.uninitializedHead(allowNonEmpty)
 		if err != nil {
 			return err
 		}
-		if head != 0 && !allowNonEmpty {
-			return svn.NewError(aprEINVAL, "Destination repository already contains revision history; consider using --allow-non-empty if the repository's revisions are known to mirror their respective revisions in the source repository")
-		}
-		old, found, err := m.Destination.RevProp(ctx, 0, fromURL)
-		if err != nil {
+		if err = o.checkSource(head); err != nil {
 			return err
-		}
-		if found && !allowNonEmpty {
-			return svn.NewError(aprEINVAL, fmt.Sprintf("Destination repository is already synchronizing from '%s'", old))
-		}
-		root, err := m.Source.RepositoryRoot(ctx)
-		if err != nil {
-			return err
-		}
-		if root != m.Source.URL() {
-			ok, err := m.Source.HasCapability(ctx, ra.CapabilityPartialReplay)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return svn.ErrRAPartialReplayNotSupported
-			}
-		}
-		if head != 0 {
-			latest, err := m.Source.LatestRevision(ctx)
-			if err != nil {
-				return err
-			}
-			if latest < head {
-				return svn.NewError(aprEINVAL, "Destination repository has more revisions than source repository")
-			}
 		}
 		uuid, err := m.Source.UUID(ctx)
 		if err != nil {
@@ -269,6 +279,53 @@ func (m Mirror) Init(ctx context.Context, allowNonEmpty bool) error {
 		}
 		return o.copyProps(head, false)
 	})
+}
+
+// uninitializedHead returns the destination HEAD unless existing history or metadata forbids
+// initializing it.
+func (o *operation) uninitializedHead(allowNonEmpty bool) (svn.Revnum, error) {
+	head, err := o.Destination.LatestRevision(o.ctx)
+	if err != nil {
+		return 0, err
+	}
+	if head != 0 && !allowNonEmpty {
+		return 0, svn.NewError(aprEINVAL, "Destination repository already contains revision history; consider using --allow-non-empty if the repository's revisions are known to mirror their respective revisions in the source repository")
+	}
+	old, found, err := o.Destination.RevProp(o.ctx, 0, fromURL)
+	if err != nil {
+		return 0, err
+	}
+	if found && !allowNonEmpty {
+		return 0, svn.NewError(aprEINVAL, fmt.Sprintf("Destination repository is already synchronizing from '%s'", old))
+	}
+	return head, nil
+}
+
+func (o *operation) checkSource(head svn.Revnum) error {
+	root, err := o.Source.RepositoryRoot(o.ctx)
+	if err != nil {
+		return err
+	}
+	if root != o.Source.URL() {
+		partial, capErr := o.Source.HasCapability(o.ctx, ra.CapabilityPartialReplay)
+		if capErr != nil {
+			return capErr
+		}
+		if !partial {
+			return svn.ErrRAPartialReplayNotSupported
+		}
+	}
+	if head == 0 {
+		return nil
+	}
+	latest, err := o.Source.LatestRevision(o.ctx)
+	if err != nil {
+		return err
+	}
+	if latest < head {
+		return svn.NewError(aprEINVAL, "Destination repository has more revisions than source repository")
+	}
+	return nil
 }
 
 // open_source_session: an explicit alternate source URL must have the recorded UUID.
@@ -295,33 +352,47 @@ func (m Mirror) CopyRevProps(ctx context.Context, start, end svn.Revnum) error {
 		if err != nil {
 			return err
 		}
-		for _, r := range []*svn.Revnum{&start, &end} {
-			if *r == svn.InvalidRevnum {
-				*r = merged
-			}
-			if !r.IsValid() {
-				return svn.ErrIncorrectParams
-			}
-			if *r > merged {
-				return svn.NewError(aprEINVAL, fmt.Sprintf("Cannot copy revprops for a revision (%d) that has not been synchronized yet", *r))
-			}
+		first, err := syncedRevision(start, merged)
+		if err != nil {
+			return err
 		}
-		step := svn.Revnum(1)
-		if start > end {
-			step = -1
+		final, err := syncedRevision(end, merged)
+		if err != nil {
+			return err
 		}
-		for i := start; ; i += step {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := o.copyProps(i, true); err != nil {
-				return err
-			}
-			if i == end {
-				return nil
-			}
-		}
+		return o.copyRange(first, final)
 	})
+}
+
+func syncedRevision(r, merged svn.Revnum) (svn.Revnum, error) {
+	if r == svn.InvalidRevnum {
+		r = merged
+	}
+	if !r.IsValid() {
+		return 0, svn.ErrIncorrectParams
+	}
+	if r > merged {
+		return 0, svn.NewError(aprEINVAL, fmt.Sprintf("Cannot copy revprops for a revision (%d) that has not been synchronized yet", r))
+	}
+	return r, nil
+}
+
+func (o *operation) copyRange(start, end svn.Revnum) error {
+	step := svn.Revnum(1)
+	if start > end {
+		step = -1
+	}
+	for r := start; ; r += step {
+		if err := o.ctx.Err(); err != nil {
+			return err
+		}
+		if err := o.copyProps(r, true); err != nil {
+			return err
+		}
+		if r == end {
+			return nil
+		}
+	}
 }
 
 func (o *operation) complete(r svn.Revnum) error {
@@ -339,35 +410,9 @@ func (o *operation) sync() error {
 	if err != nil {
 		return err
 	}
-	v, found, err := o.Destination.RevProp(o.ctx, 0, copying)
+	merged, err = o.resume(merged)
 	if err != nil {
 		return err
-	}
-	head, err := o.Destination.LatestRevision(o.ctx)
-	if err != nil {
-		return err
-	}
-	if found {
-		r, err := revision(v)
-		if err != nil {
-			return err
-		}
-		if r < merged || r-merged > 1 || head != merged && head != r {
-			return svn.NewError(aprEINVAL, fmt.Sprintf("Revision being currently copied (%d), last merged revision (%d), and destination HEAD (%d) are inconsistent; have you committed to the destination without using svnsync?", r, merged, head))
-		}
-		if r == head {
-			if r > merged {
-				if err = o.copyProps(r, true); err != nil {
-					return err
-				}
-				merged = r
-			}
-			if err = o.complete(r); err != nil {
-				return err
-			}
-		}
-	} else if head != merged {
-		return svn.NewError(aprEINVAL, fmt.Sprintf("Destination HEAD (%d) is not the last merged revision (%d); have you committed to the destination without using svnsync?", head, merged))
 	}
 	latest, err := o.Source.LatestRevision(o.ctx)
 	if err != nil || latest <= merged {
@@ -386,6 +431,41 @@ func (o *operation) sync() error {
 		return fmt.Errorf("incomplete replay at r%d", p.next)
 	}
 	return err
+}
+
+// resume finishes a revision whose commit succeeded before an interruption and returns the
+// resulting last merged revision.
+func (o *operation) resume(merged svn.Revnum) (svn.Revnum, error) {
+	v, found, err := o.Destination.RevProp(o.ctx, 0, copying)
+	if err != nil {
+		return 0, err
+	}
+	head, err := o.Destination.LatestRevision(o.ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		if head != merged {
+			return 0, svn.NewError(aprEINVAL, fmt.Sprintf("Destination HEAD (%d) is not the last merged revision (%d); have you committed to the destination without using svnsync?", head, merged))
+		}
+		return merged, nil
+	}
+	r, err := revision(v)
+	if err != nil {
+		return 0, err
+	}
+	if r < merged || r-merged > 1 || head != merged && head != r {
+		return 0, svn.NewError(aprEINVAL, fmt.Sprintf("Revision being currently copied (%d), last merged revision (%d), and destination HEAD (%d) are inconsistent; have you committed to the destination without using svnsync?", r, merged, head))
+	}
+	if r != head {
+		return merged, nil
+	}
+	if r > merged {
+		if err = o.copyProps(r, true); err != nil {
+			return 0, err
+		}
+	}
+	return r, o.complete(r)
 }
 
 type replay struct {

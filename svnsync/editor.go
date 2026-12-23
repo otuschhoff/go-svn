@@ -99,22 +99,22 @@ func (e *editor) change(ctx context.Context, k string, v []byte, send func(conte
 	if !svn.IsRegularProp(k) {
 		return nil
 	}
-	if svn.IsSVNProp(k) && v != nil {
-		var err error
-		v, err = e.normalize(v, &e.normalizedNode)
-		if err != nil {
-			return err
-		}
-		if k == props.Mergeinfo {
-			old := v
-			v, err = removeR0(v)
-			if err != nil {
-				return err
-			}
-			e.adjusted = e.adjusted || !bytes.Equal(v, old)
-		}
+	if !svn.IsSVNProp(k) || v == nil {
+		return send(ctx, k, v)
 	}
-	return send(ctx, k, v)
+	normalized, err := e.normalize(v, &e.normalizedNode)
+	if err != nil {
+		return err
+	}
+	if k != props.Mergeinfo {
+		return send(ctx, k, normalized)
+	}
+	adjusted, err := removeR0(normalized)
+	if err != nil {
+		return err
+	}
+	e.adjusted = e.adjusted || !bytes.Equal(adjusted, normalized)
+	return send(ctx, k, adjusted)
 }
 
 func (e *editor) CloseEdit(ctx context.Context) error {
