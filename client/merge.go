@@ -1124,76 +1124,95 @@ func (m *mergeDriver) applyMergedProperties(ctx context.Context, rel, targetPath
 	if err != nil {
 		return 0, err
 	}
-	names := make(map[string]bool)
-	for name := range before {
-		names[name] = true
-	}
-	for name := range after {
-		names[name] = true
-	}
 	var conflicted []string
 	state := byte('U')
-	for name := range names {
-		if options.RecordOnly && name != props.Mergeinfo {
+	for _, name := range changedProperties(before, after, options.RecordOnly) {
+		value, change := mergeProperty(info, name, before, after, options)
+		if change == 'C' || state == 'U' {
+			state = change
+		}
+		if change == 'C' && options.Accept == wc.ConflictPostpone {
+			conflicted = append(conflicted, name)
 			continue
-		}
-		_, was := before[name]
-		value, now := after[name]
-		if was == now && bytes.Equal(before[name], value) {
-			continue
-		}
-		mine, present := info.WorkingProperties[name]
-		modified := was != present || !bytes.Equal(mine, before[name])
-		_, base := info.BaseProperties[name]
-		// libsvn_wc/props.c:1060: without a local property, take only additions.
-		if name == props.Mergeinfo && was && now && !base && !present {
-			if added, ok := mergeinfo.CombineForked(before[name], nil, value); ok {
-				value, modified = added, false
-			}
-		}
-		if state != 'C' && (modified || !now && !base) {
-			state = 'G'
-		}
-		conflict := modified && (now != present || !bytes.Equal(mine, value))
-		if was && !now && base && !present && !bytes.Equal(before[name], info.BaseProperties[name]) {
-			conflict = true
-		}
-		if base && !present && !was && now && name != props.Mergeinfo {
-			conflict = true
-		}
-		if conflict && name == props.Mergeinfo && present && (now || options.RecordOnly) {
-			if combined, ok := mergeinfo.CombineForked(before[name], mine, value); ok {
-				value = combined
-				conflict = false
-			}
-		}
-		if conflict {
-			state = 'C'
-			switch options.Accept {
-			case wc.ConflictBase:
-				value = before[name]
-			case wc.ConflictMine, wc.ConflictMineConflict, wc.ConflictWorking:
-				value = mine
-			case wc.ConflictTheirs, wc.ConflictTheirsConflict:
-				value = after[name]
-			default:
-				conflicted = append(conflicted, name)
-				continue
-			}
 		}
 		if !options.DryRun {
-			if err := database.SetProperty(ctx, targetPath, name, value, options.Force); err != nil {
-				return 0, err
-			}
+			err = database.SetProperty(ctx, targetPath, name, value, options.Force)
+		}
+		if err != nil {
+			return 0, err
 		}
 	}
-	if len(conflicted) != 0 {
-		if options.DryRun {
-			return 'C', nil
-		}
-		return 'C', database.RecordPropertyConflictWithSources(ctx, targetPath, conflicted, before, info.WorkingProperties, after, m.left.child(rel, info.Kind), m.right.child(rel, info.Kind))
+	if len(conflicted) == 0 || options.DryRun {
+		return state, nil
 	}
-	return state, nil
+	return state, database.RecordPropertyConflictWithSources(ctx, targetPath, conflicted, before, info.WorkingProperties, after, m.left.child(rel, info.Kind), m.right.child(rel, info.Kind))
+}
+
+func changedProperties(before, after svn.Props, mergeinfoOnly bool) []string {
+	return slices.DeleteFunc(propertyNames(before, after), func(name string) bool {
+		if mergeinfoOnly && name != props.Mergeinfo {
+			return true
+		}
+		old, was := before[name]
+		value, now := after[name]
+		return was == now && bytes.Equal(old, value)
+	})
+}
+
+// mergeProperty merges one changed property. It returns the new value and
+// 'C' for a conflict, 'G' if there is a local change, or 'U'.
+func mergeProperty(info *wc.Info, name string, before, after svn.Props, options MergeOptions) ([]byte, byte) {
+	_, was := before[name]
+	value, now := after[name]
+	mine, present := info.WorkingProperties[name]
+	_, base := info.BaseProperties[name]
+	modified := was != present || !bytes.Equal(mine, before[name])
+	// libsvn_wc/props.c:1060: without a local property, take only additions.
+	if name == props.Mergeinfo && was && now && !base && !present {
+		if added, ok := mergeinfo.CombineForked(before[name], nil, value); ok {
+			value, modified = added, false
+		}
+	}
+	if conflictingProperty(info, name, before, after, modified, value) {
+		combined, ok := []byte(nil), false
+		if name == props.Mergeinfo && present && (now || options.RecordOnly) {
+			combined, ok = mergeinfo.CombineForked(before[name], mine, value)
+		}
+		if !ok {
+			return chooseProperty(options.Accept, before[name], mine, value), 'C'
+		}
+		value = combined
+	}
+	if modified || !now && !base {
+		return value, 'G'
+	}
+	return value, 'U'
+}
+
+func conflictingProperty(info *wc.Info, name string, before, after svn.Props, modified bool, value []byte) bool {
+	_, was := before[name]
+	_, now := after[name]
+	mine, present := info.WorkingProperties[name]
+	pristine, base := info.BaseProperties[name]
+	if modified && (now != present || !bytes.Equal(mine, value)) {
+		return true
+	}
+	if !base || present {
+		return false
+	}
+	// Deleted locally: deleting another value or adding it again conflicts.
+	return was && !now && !bytes.Equal(before[name], pristine) || !was && now && name != props.Mergeinfo
+}
+
+func chooseProperty(accept wc.ConflictChoice, base, mine, theirs []byte) []byte {
+	switch accept {
+	case wc.ConflictBase:
+		return base
+	case wc.ConflictMine, wc.ConflictMineConflict, wc.ConflictWorking:
+		return mine
+	case wc.ConflictTheirs, wc.ConflictTheirsConflict, wc.ConflictPostpone:
+	}
+	return theirs
 }
 
 func mergeLocalPath(root, name string) string {
