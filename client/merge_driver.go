@@ -372,6 +372,9 @@ func (m *mergeDriver) loadImplicitHistory(ctx context.Context, c *Client, localP
 			return nil, catErr
 		}
 		p.current = catalog["."]
+		if p.current == nil {
+			p.current = make(mergeinfo.Mergeinfo)
+		}
 	}
 	if info.Revision <= lo {
 		return nil, nil

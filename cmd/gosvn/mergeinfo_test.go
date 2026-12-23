@@ -51,6 +51,14 @@ func TestMergeinfoBranchCreation(t *testing.T) {
 	check("r3\nr4*\nr5\n", "-R", "--show-revs=merged", u+"/branch", "wc/trunk")
 	check("r4*\n", "-R", "--show-revs=eligible", u+"/branch", "wc/trunk")
 
+	// r4 changes only branch/a, but all mergeinfo of the target has it.
+	runCLI(t, "pd", "svn:mergeinfo", "wc/trunk")
+	check("r3\nr4\nr5\n", "-R", "--show-revs=merged", u+"/branch", "wc/trunk")
+	if got := runCLI(t, "mergeinfo", "-R", "--show-revs=eligible", u+"/branch", "wc/trunk"); got != "" {
+		t.Errorf("eligible with mergeinfo only on a subtree: %q", got)
+	}
+	runCLI(t, "ps", "svn:mergeinfo", "/branch:3", "wc/trunk")
+
 	runCLI(t, "rm", u+"/branch", "-m6")
 	check("r5\n", "--show-revs=merged", "-r5:5", u+"/branch/d@5", "wc/trunk/d")
 

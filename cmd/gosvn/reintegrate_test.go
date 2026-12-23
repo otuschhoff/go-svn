@@ -42,14 +42,13 @@ func TestReintegrateUnmergedRevision(t *testing.T) {
 	runCLI(t, "up", "wc")
 
 	want := "revisions 3 through 6 were previously merged from " + u + "/trunk to the reintegrate source, but this is not the case:\n  branch\n    Missing ranges: /trunk:4\n"
-	for _, args := range [][]string{
-		{"merge", "--reintegrate", u + "/branch", "wc/trunk"},
-		{"merge", "--dry-run", u + "/branch", "wc/trunk"},
-	} {
-		var stdout, stderr bytes.Buffer
-		code := run(t.Context(), args, strings.NewReader(""), &stdout, &stderr)
-		if code == 0 || !strings.Contains(stderr.String(), "E195016") || !strings.Contains(stderr.String(), want) {
-			t.Errorf("%v: code=%d stdout=%q stderr=%q, want %q", args, code, stdout.String(), stderr.String(), want)
-		}
+	var stdout, stderr bytes.Buffer
+	code := run(t.Context(), []string{"merge", "--reintegrate", u + "/branch", "wc/trunk"}, strings.NewReader(""), &stdout, &stderr)
+	if code == 0 || !strings.Contains(stderr.String(), "E195016") || !strings.Contains(stderr.String(), want) {
+		t.Errorf("code=%d stdout=%q stderr=%q, want %q", code, stdout.String(), stderr.String(), want)
+	}
+	// Without the option svn does not reintegrate here: no change of trunk was merged to the branch.
+	if got := runCLI(t, "merge", "--dry-run", u+"/branch", "wc/trunk"); got != "--- Merging r3 through r6 into 'wc/trunk':\nU    wc/trunk/b\n" {
+		t.Errorf("automatic merge: %q", got)
 	}
 }

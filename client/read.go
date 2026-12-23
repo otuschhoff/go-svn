@@ -1290,6 +1290,9 @@ func (c *mergeinfoCoverage) entry(entry *svn.LogEntry) (bool, bool) {
 		return false, false
 	}
 	sourcePath := "/" + strings.Trim(c.history[0].Path, "/")
+	if c.inEveryEntry(sourcePath, entry.Revision) {
+		return true, false
+	}
 	merged, eligible := c.path(sourcePath, ".", entry.Revision)
 	if len(entry.ChangedPaths) == 0 {
 		return merged, eligible
@@ -1309,11 +1312,26 @@ func (c *mergeinfoCoverage) anyEligible(sourcePath string, entry *svn.LogEntry) 
 		if c.recursive {
 			name = path.Clean(rel)
 		}
+		// mergeinfo.c:1391 (issue 3791): mergeinfo never describes the addition of its own path.
+		if own := c.catalog[path.Clean(rel)][change.Path]; change.Action != svn.LogModified && len(own) > 0 && own[len(own)-1].End > entry.Revision {
+			continue
+		}
 		if _, eligible := c.path(sourcePath, name, entry.Revision); eligible {
 			return true
 		}
 	}
 	return false
+}
+
+// inEveryEntry reports whether all mergeinfo of the target contains a revision as inheritable.
+// Like svn (mergeinfo.c:2049), it then counts as merged even if it changes a path without mergeinfo.
+func (c *mergeinfoCoverage) inEveryEntry(sourcePath string, revision svn.Revnum) bool {
+	for name, info := range c.catalog {
+		if !rangesCover(info[path.Join(sourcePath, name)], revision, false) {
+			return false
+		}
+	}
+	return len(c.catalog) > 0
 }
 
 // recorded reports whether the mergeinfo of any subtree contains a revision,
@@ -1362,9 +1380,11 @@ func (client *Client) mergeinfoCatalog(ctx context.Context, target *resolvedTarg
 	if err != nil {
 		return nil, err
 	}
-	catalog := mergeinfo.Catalog{".": working.Mergeinfo}
+	catalog := make(mergeinfo.Catalog)
 	_, explicit := target.workingInfo.WorkingProperties[props.Mergeinfo]
-	if !explicit && !working.Inherited {
+	if explicit || working.Inherited {
+		catalog["."] = working.Mergeinfo
+	} else {
 		entries, entriesErr := target.session.GetMergeinfo(ctx, []string{target.path}, target.revision, mergeinfo.InheritanceNearestAncestor, false)
 		if entriesErr != nil {
 			return nil, entriesErr

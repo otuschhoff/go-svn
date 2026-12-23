@@ -33,7 +33,7 @@ type automaticMerge struct {
 	MergeSummary
 	sourceHistory, targetHistory mergeinfo.Mergeinfo
 	sourceURL, targetURL         string
-	targetBase, targetRecorded   svn.Revnum
+	targetBase                   svn.Revnum
 	localAdd                     bool
 	missing                      map[string][]svn.Revnum // target revisions that the source lacks, by subtree, youngest first
 }
@@ -93,8 +93,8 @@ func (client *Client) findAutomaticMerge(ctx context.Context, source, target str
 	}
 	s.missing = make(map[string][]svn.Revnum)
 	s.targetBase, err = lastMergedLocation(ctx, b, a, s.targetHistory, s.Ancestor, &s)
-	if s.targetBase > s.Base || len(s.missing) > 0 && s.targetRecorded > s.Base {
-		s.Base = max(s.Base, s.targetBase)
+	if s.targetBase > s.Base {
+		s.Base = s.targetBase
 		s.Reintegrate = true
 	}
 	return s, err
@@ -117,7 +117,6 @@ func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, his
 	s := &mergeScan{catalog: catalog, history: history, plan: plan}
 	if plan != nil {
 		s.recorded = s.youngestRecorded()
-		plan.targetRecorded = s.recorded
 	}
 	coverage := &mergeinfoCoverage{catalog: make(mergeinfo.Catalog, len(catalog)), sourceIsRoot: current == "", recursive: true}
 	for name, info := range catalog {

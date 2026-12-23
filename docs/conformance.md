@@ -66,6 +66,7 @@ Differential testing against Apache Subversion `1.15.0` has identified a small
 set of remaining CLI edge cases:
 
 - **`diff`:** A small subset of complex local kind-change copy/replacement + property/ancestry flag combinations can differ from `svn 1.15.0` header formatting (note that on a file replaced by a copied directory, `gosvn` succeeds where Apache `svn 1.15.0` errors with `E145001`).
+- **`merge`:** When a subtree already has a revision that the merge root lacks, `svn 1.15.0` can apply that revision to the subtree again and report a conflict; `gosvn` skips it.
 - **`mergeinfo`:** Mergeinfo on subtrees of a renamed target can differ by one revision in rare multi-rename histories.
 - **Interactive conflict resolution:** `gosvn resolve` supports line-oriented
   interactive menus (`p`, `df`, `e`, `m`, `r`, `mc`, `tc`, `mf`, `tf`, `base`,
