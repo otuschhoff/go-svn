@@ -117,7 +117,7 @@ func TestOptionBehaviour(t *testing.T) {
 	if got := runCLI(t, "st", "--cl", "one", "wc"); !strings.Contains(got, "--- Changelist 'one':") || strings.Contains(got, " M ") {
 		t.Error(got)
 	}
-	if got := runCLI(t, "st", "--xml", "--incremental", "--changelist", "one", "wc"); !strings.Contains(got, `<changelist name="one">`) || strings.Contains(got, "<status>") {
+	if got := runCLI(t, "st", "--xml", "--incremental", "--changelist", "one", "wc"); !strings.Contains(got, "<changelist\n   name=\"one\">") || strings.Contains(got, "<status>") {
 		t.Error(got)
 	}
 	if got := runCLI(t, "ls", "-vH", url+"/dir"); !strings.Contains(got, "1.0K") {

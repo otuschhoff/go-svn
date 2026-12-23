@@ -168,13 +168,7 @@ func (cmd *command) printInfoItem(info *client.Info, opts infoFlags, multiple bo
 
 func (cmd *command) flushInfoXML(opts infoFlags, entries []infoXMLEntry) error {
 	if opts.incremental {
-		enc := xml.NewEncoder(cmd.stdout)
-		for _, entry := range entries {
-			if err := enc.EncodeElement(entry, xml.StartElement{Name: xml.Name{Local: "entry"}}); err != nil {
-				return fmt.Errorf("encode info entry: %w", err)
-			}
-		}
-		return nil
+		return writeXMLElements(cmd.stdout, entries)
 	}
 	if opts.xmlOutput {
 		return writeXML(cmd.stdout, infoXML{Entries: entries})
@@ -367,10 +361,14 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 		}
 		result.Lists = append(result.Lists, list)
 	}
-	if opts.xmlOutput {
-		if err = writeListXML(cmd.stdout, result, opts.incremental); err != nil {
-			return err
-		}
+	switch {
+	case opts.incremental:
+		err = writeXMLElements(cmd.stdout, result.Lists)
+	case opts.xmlOutput:
+		err = writeXML(cmd.stdout, result)
+	}
+	if err != nil {
+		return err
 	}
 	if missing {
 		return svn.NewError(svn.ErrIllegalTarget, "Could not list all targets because some targets don't exist")
@@ -430,7 +428,7 @@ func (cmd *command) runListTarget(ctx context.Context, target string, rev svn.Re
 	var parent, external string
 	listOpts := client.ListOptions{
 		IncludeExternals: opts.include,
-		FetchLocks:       opts.verbose,
+		FetchLocks:       opts.verbose || opts.xmlOutput,
 		Patterns:         opts.patterns,
 		InfoOptions:      client.InfoOptions{Revision: rev},
 		Depth:            opts.depth,
@@ -464,6 +462,7 @@ func (cmd *command) handleListExternalHeader(entry client.ListEntry, xmlOutput b
 
 func (cmd *command) emitListEntry(entry client.ListEntry, opts listFlags, list *listXMLList, authorWidth *int, maxAuthorWidth, sizeWidth int) {
 	switch {
+	case opts.xmlOutput && entry.Path == ".": // svn lists the directory itself only with --verbose
 	case opts.xmlOutput && entry.ExternalTarget != "":
 		group := &list.Externals[len(list.Externals)-1]
 		group.Entries = append(group.Entries, makeListXMLEntry(entry))
@@ -493,27 +492,13 @@ func (cmd *command) printVerboseListEntry(entry client.ListEntry, human bool, au
 	fmt.Fprintf(cmd.stdout, "%7d %-*.*s %s %*s %12s %s\n", entry.Entry.CreatedRev, *authorWidth, *authorWidth, author, lock, sizeWidth, size, formatHumanTime(entry.Entry.Time), displayListPath(entry))
 }
 
-func writeXML(output io.Writer, value any) error {
-	if _, err := io.WriteString(output, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"); err != nil {
-		return fmt.Errorf("write xml header: %w", err)
-	}
-	encoder := xml.NewEncoder(output)
-	encoder.Indent("", "  ")
-	if err := encoder.Encode(value); err != nil {
-		return fmt.Errorf("encode xml: %w", err)
-	}
-	if err := encoder.Flush(); err != nil {
-		return fmt.Errorf("flush xml: %w", err)
-	}
-	return nil
-}
-
 type infoXML struct {
 	XMLName xml.Name       `xml:"info"`
 	Entries []infoXMLEntry `xml:"entry"`
 }
 
 type infoXMLEntry struct {
+	XMLName    xml.Name          `xml:"entry"`
 	Path       string            `xml:"path,attr"`
 	Kind       string            `xml:"kind,attr"`
 	Revision   string            `xml:"revision,attr"`
@@ -861,29 +846,6 @@ func printInfoLock(output io.Writer, l *svn.Lock) {
 	fmt.Fprintf(output, "Lock Comment (%d %s):\n%s\n", lines, unit, l.Comment)
 }
 
-func writeListXML(output io.Writer, result listXML, incremental bool) error {
-	var value any = result
-	if incremental {
-		value = result.Lists
-	} else if _, err := io.WriteString(output, xml.Header); err != nil {
-		return fmt.Errorf("write list xml header: %w", err)
-	}
-	data, err := xml.Marshal(value)
-	if err != nil {
-		return fmt.Errorf("marshal list xml: %w", err)
-	}
-	if len(data) == 0 {
-		return nil
-	}
-	lines := strings.ReplaceAll(string(data), "><", ">\n<")
-	tags := strings.NewReplacer("<list path=", "<list\n   path=", "<entry kind=", "<entry\n   kind=", "<commit revision=", "<commit\n   revision=", "<external parent_url=", "<external\n   parent_url=", `" target="`, "\"\n   target=\"")
-	_, err = fmt.Fprintln(output, tags.Replace(lines))
-	if err != nil {
-		return fmt.Errorf("write list xml: %w", err)
-	}
-	return nil
-}
-
 type listXML struct {
 	XMLName xml.Name      `xml:"lists"`
 	Lists   []listXMLList `xml:"list"`
@@ -903,18 +865,24 @@ type listXMLList struct {
 }
 
 type listXMLEntry struct {
-	Kind   string    `xml:"kind,attr"`
-	Name   string    `xml:"name"`
-	Size   int64     `xml:"size,omitempty"`
-	Commit commitXML `xml:"commit"`
+	Kind   string         `xml:"kind,attr"`
+	Name   string         `xml:"name"`
+	Size   *int64         `xml:"size,omitempty"`
+	Commit commitXML      `xml:"commit"`
+	Lock   *statusLockXML `xml:"lock,omitempty"`
 }
 
 func makeListXMLEntry(entry client.ListEntry) listXMLEntry {
+	var size *int64
+	if entry.Entry.Kind == svn.NodeFile {
+		size = &entry.Entry.Size
+	}
 	return listXMLEntry{
 		Kind:   entry.Entry.Kind.String(),
 		Name:   entry.Path,
-		Size:   entry.Entry.Size,
+		Size:   size,
 		Commit: commitXML{Revision: entry.Entry.CreatedRev, Author: entry.Entry.LastAuthor, Date: formatXMLTime(entry.Entry.Time)},
+		Lock:   statusLock(entry.Lock),
 	}
 }
 

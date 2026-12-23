@@ -261,7 +261,10 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 	s.printGroups()
 	switch {
 	case *incremental:
-		return s.writeIncremental()
+		if err = writeXMLElements(cmd.stdout, s.result.Targets); err != nil {
+			return err
+		}
+		return writeXMLElements(cmd.stdout, s.result.Groups)
 	case s.xml:
 		return writeXML(cmd.stdout, s.result)
 	case !s.quiet:
@@ -429,17 +432,6 @@ func (s *statusRun) printGroups() {
 		}
 		s.result.Groups = append(s.result.Groups, group)
 	}
-}
-
-func (s *statusRun) writeIncremental() error {
-	encoder := xml.NewEncoder(s.cmd.stdout)
-	if err := encoder.Encode(s.result.Targets); err != nil {
-		return fmt.Errorf("encode status targets: %w", err)
-	}
-	if err := encoder.Encode(s.result.Groups); err != nil {
-		return fmt.Errorf("encode status changelists: %w", err)
-	}
-	return nil
 }
 
 func depthFlag(flags *flag.FlagSet, depth svn.Depth) *svn.Depth {

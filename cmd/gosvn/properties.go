@@ -141,9 +141,22 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		}
 	}
 	if o.xml {
-		return writeXML(cmd.stdout, o.result)
+		return o.writeXML()
 	}
 	return nil
+}
+
+func (o *propReader) writeXML() error {
+	var output bytes.Buffer
+	if err := writeXML(&output, o.result); err != nil {
+		return err
+	}
+	text := output.String()
+	if !o.get && !o.verbose { // names only
+		text = strings.NewReplacer("></property>", "/>", "></inherited_property>", "/>").Replace(text)
+	}
+	_, err := io.WriteString(o.cmd.stdout, text)
+	return err
 }
 
 func (o *propReader) readRevision(ctx context.Context, target string) error {
@@ -295,6 +308,10 @@ func (o *propReader) notFound(target string) error {
 }
 
 func (o *propReader) collect(target string, p svn.Props, inheritedBy string) {
+	// svn propget shows absolute paths here, unlike proplist.
+	if abs, err := filepath.Abs(target); err == nil && o.get && !isURL(target) {
+		target = abs
+	}
 	var entries []propertyXML
 	for _, key := range sortedPropertyNames(p) {
 		item := propertyXML{Name: key}

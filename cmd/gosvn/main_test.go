@@ -152,11 +152,33 @@ func TestListXMLLayout(t *testing.T) {
 	t.Parallel()
 	var out bytes.Buffer
 	list := listXMLList{Path: "a&b", Entries: []listXMLEntry{{Kind: "file", Name: "a><b"}}}
-	if err := writeListXML(&out, listXML{Lists: []listXMLList{list}}, false); err != nil {
+	if err := writeXML(&out, listXML{Lists: []listXMLList{list}}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "<list\n   path=\"a&amp;b\">\n<entry\n   kind=\"file\">\n<name>a&gt;&lt;b</name>\n<commit\n") {
 		t.Error(out.String())
+	}
+}
+
+// The expected text is the output of svn 1.15.0.
+func TestXMLLayout(t *testing.T) {
+	t.Parallel()
+	value, empty := "l1\n<l2>&\"\r", ""
+	for _, tc := range []struct {
+		value any
+		want  string
+	}{
+		{propertiesXML{}, "<properties>\n</properties>\n"},
+		{propertiesXML{Targets: []propertiesXMLTarget{{Path: "a\"&'b", Properties: []propertyXML{{Name: "p", Value: &value}, {Name: "q", Value: &empty}}}}}, "<properties>\n<target\n   path=\"a&quot;&amp;&apos;b\">\n<property\n   name=\"p\">l1\n&lt;l2&gt;&amp;\"&#13;</property>\n<property\n   name=\"q\"></property>\n</target>\n</properties>\n"},
+		{[]logXMLEntry{{Revision: 1, Message: &empty}, {Revision: 2}}, "<logentry\n   revision=\"1\">\n<msg></msg>\n</logentry>\n<logentry\n   revision=\"2\">\n</logentry>\n"},
+	} {
+		var out bytes.Buffer
+		if err := writeXMLElements(&out, tc.value); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != tc.want {
+			t.Errorf("got %q\nwant %q", out.String(), tc.want)
+		}
 	}
 }
 
@@ -360,7 +382,7 @@ func TestCLIReadAndWorkingCopyMatrix(t *testing.T) {
 		t.Fatalf("log search=%q", got)
 	}
 	var history logXML
-	if output := runCLI(t, "log", "--xml", "-v", rootURL+"/trunk/readme.txt"); xml.Unmarshal([]byte(output), &history) != nil || len(history.Entries) != 1 || len(history.Entries[0].Paths) == 0 || history.Entries[0].Paths[0].CopyfromRev != nil {
+	if output := runCLI(t, "log", "--xml", "-v", rootURL+"/trunk/readme.txt"); xml.Unmarshal([]byte(output), &history) != nil || len(history.Entries) != 1 || history.Entries[0].Paths == nil || history.Entries[0].Paths.Paths[0].CopyfromRev != nil {
 		t.Fatalf("log XML=%q parsed=%#v", output, history)
 	}
 	if got := runCLI(t, "blame", rootURL+"/trunk/readme.txt"); !strings.Contains(got, "     1") || !strings.Contains(got, "hello") {
@@ -387,7 +409,7 @@ func TestCLIReadAndWorkingCopyMatrix(t *testing.T) {
 	if !strings.Contains(commitOutput, "Committed revision 2.") {
 		t.Fatalf("commit=%q", commitOutput)
 	}
-	if got := runCLI(t, "status", "--xml", working); !strings.Contains(got, `<status>`) || !strings.Contains(got, `<target path="`+working+`">`) {
+	if got := runCLI(t, "status", "--xml", working); !strings.Contains(got, `<status>`) || !strings.Contains(got, "<target\n   path=\""+working+`">`) {
 		t.Fatalf("status XML=%q", got)
 	}
 	if got := runCLI(t, "diff", "--summarize", "-r", "1:2", rootURL+"/trunk"); !strings.Contains(got, "A       ") || !strings.Contains(got, "new.txt") {

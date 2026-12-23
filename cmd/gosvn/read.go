@@ -52,7 +52,10 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 		}
 	}
 	if l.xml {
-		return l.writeXML()
+		if l.incremental {
+			return writeXMLElements(l.cmd.stdout, l.result.Entries)
+		}
+		return writeXML(l.cmd.stdout, l.result)
 	}
 	if (l.printed || len(l.search) == 0) && !l.incremental {
 		fmt.Fprintln(cmd.stdout, separatorLine)
@@ -268,27 +271,6 @@ func (l *logRun) selectRevprops(item *logXMLEntry, entry *svn.LogEntry) {
 	if len(properties) > 0 {
 		item.Revprops = &logProperties{properties}
 	}
-}
-
-func (l *logRun) writeXML() error {
-	if l.incremental {
-		encoder := xml.NewEncoder(l.cmd.stdout)
-		for _, entry := range l.result.Entries {
-			if err := encoder.Encode(entry); err != nil {
-				return fmt.Errorf("encode log entry: %w", err)
-			}
-		}
-		if err := encoder.Flush(); err != nil {
-			return fmt.Errorf("flush log entries: %w", err)
-		}
-		return nil
-	}
-	data, err := xml.MarshalIndent(l.result, "", "\t")
-	if err != nil {
-		return fmt.Errorf("encode log: %w", err)
-	}
-	_, err = fmt.Fprintln(l.cmd.stdout, xml.Header+strings.ReplaceAll(string(data), "\t", ""))
-	return err
 }
 
 // blameOutput formats the lines of blame.
@@ -771,9 +753,13 @@ type logXMLEntry struct {
 	Revision     svn.Revnum     `xml:"revision,attr"`
 	Author       string         `xml:"author,omitempty"`
 	Date         string         `xml:"date,omitempty"`
-	Paths        []logXMLPath   `xml:"paths>path,omitempty"`
+	Paths        *logXMLPaths   `xml:"paths,omitempty"`
 	Message      *string        `xml:"msg,omitempty"`
 	Revprops     *logProperties `xml:"revprops,omitempty"`
+}
+
+type logXMLPaths struct {
+	Paths []logXMLPath `xml:"path"`
 }
 
 type logXMLPath struct {
@@ -792,14 +778,15 @@ func makeLogXMLEntry(entry *svn.LogEntry, changedPaths, quiet bool) logXMLEntry 
 		message := escapeLogMessage(entry.Message)
 		result.Message = &message
 	}
-	if changedPaths {
+	if changedPaths && len(entry.ChangedPaths) > 0 {
+		result.Paths = new(logXMLPaths)
 		for _, change := range entry.ChangedPaths {
 			path := logXMLPath{Action: string(change.Action), Kind: change.NodeKind.String(), TextMods: tristateXML(change.TextModified), PropMods: tristateXML(change.PropsModified), CopyfromPath: change.CopyfromPath, Path: change.Path}
 			if change.CopyfromPath != "" && change.CopyfromRev.IsValid() {
 				revision := change.CopyfromRev
 				path.CopyfromRev = &revision
 			}
-			result.Paths = append(result.Paths, path)
+			result.Paths.Paths = append(result.Paths.Paths, path)
 		}
 	}
 	return result

@@ -346,7 +346,7 @@ func TestDisplayWCPaths(t *testing.T) {
 	if got := runCLI(t, "st"); !strings.Contains(got, "A       -new\n") {
 		t.Fatal(got)
 	}
-	if got := runCLI(t, "st", ".", "--xml"); !strings.Contains(got, `<entry path="-new">`) {
+	if got := runCLI(t, "st", ".", "--xml"); !strings.Contains(got, "<entry\n   path=\"-new\">") {
 		t.Fatal(got)
 	}
 }
@@ -1621,10 +1621,10 @@ func TestCommitNotifications(t *testing.T) {
 	if got := runCLI(t, "st", "-u", file); got != "        *        1   "+file+"\nStatus against revision:      2\n" {
 		t.Fatal(got)
 	}
-	if got := runCLI(t, "st", "-u", "--xml", "../stale"); !strings.Contains(got, `<repos-status item="deleted" props="none">`) || !strings.Contains(got, `<repos-status item="modified" props="none">`) {
+	if got := runCLI(t, "st", "-u", "--xml", "../stale"); !strings.Contains(got, "<repos-status\n   item=\"deleted\"\n   props=\"none\">") || !strings.Contains(got, "<repos-status\n   item=\"modified\"\n   props=\"none\">") {
 		t.Fatal(got)
 	}
-	if got := runCLI(t, "st", "-u", "--xml", filepath.Join("..", "stale", "b")); !strings.Contains(got, `<repos-status item="deleted" props="none">`) {
+	if got := runCLI(t, "st", "-u", "--xml", filepath.Join("..", "stale", "b")); !strings.Contains(got, "<repos-status\n   item=\"deleted\"\n   props=\"none\">") {
 		t.Fatal(got)
 	}
 	runCLI(t, "up", "../stale")
@@ -1632,7 +1632,7 @@ func TestCommitNotifications(t *testing.T) {
 	if got := runCLI(t, "ci", "-mprops"); got != "Sending        a\nCommitting transaction...\nCommitted revision 3.\n" {
 		t.Fatal(got)
 	}
-	if got := runCLI(t, "st", "-uv", "--xml", file); !strings.Contains(got, `<repos-status item="none" props="modified">`) {
+	if got := runCLI(t, "st", "-uv", "--xml", file); !strings.Contains(got, "<repos-status\n   item=\"none\"\n   props=\"modified\">") {
 		t.Fatal(got)
 	}
 }
@@ -1876,10 +1876,10 @@ func TestRemoteStatus(t *testing.T) {
 	if got := runCLI(t, "st", "-uvq", "-r1"); strings.Contains(got, "*") || !strings.Contains(got, "Status against revision:      1") {
 		t.Fatal(got)
 	}
-	if got := runCLI(t, "st", "-u", "--xml", filepath.Join("dir", "sub")); !strings.Contains(got, `<wc-status item="none" props="none"`) || !strings.Contains(got, `<repos-status item="added" props="none">`) {
+	if got := runCLI(t, "st", "-u", "--xml", filepath.Join("dir", "sub")); !strings.Contains(got, "<wc-status\n   item=\"none\"\n   props=\"none\"") || !strings.Contains(got, "<repos-status\n   item=\"added\"\n   props=\"none\">") {
 		t.Fatal(got)
 	}
-	if got := runCLI(t, "st", "--show-updates", "--xml", "dir"); !strings.Contains(got, `<repos-status item="added" props="none">`) || !strings.Contains(got, `<against revision="2">`) {
+	if got := runCLI(t, "st", "--show-updates", "--xml", "dir"); !strings.Contains(got, "<repos-status\n   item=\"added\"\n   props=\"none\">") || !strings.Contains(got, "<against\n   revision=\"2\"/>") {
 		t.Fatal(got)
 	}
 }
