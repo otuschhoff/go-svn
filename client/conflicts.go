@@ -8,6 +8,7 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+// ConflictDescription describes the conflicts recorded for one path.
 type ConflictDescription struct {
 	Path               string
 	Kind               svn.NodeKind
@@ -22,14 +23,16 @@ type ConflictDescription struct {
 	IncomingChange     string
 }
 
+// ConflictResolver chooses how to resolve a conflict.
 type ConflictResolver func(context.Context, ConflictDescription) (wc.ConflictChoice, error)
 
+// DescribeConflict returns the conflict of targetPath, or nil if there is none.
 func (client *Client) DescribeConflict(ctx context.Context, targetPath string) (*ConflictDescription, error) {
 	database, err := wc.Open(ctx, targetPath, wc.Options{})
 	if err != nil {
 		return nil, err
 	}
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 	info, err := database.InfoIncludingConflicts(ctx, targetPath)
 	if err != nil {
 		return nil, err
@@ -41,20 +44,21 @@ func (client *Client) DescribeConflict(ctx context.Context, targetPath string) (
 	return &description, nil
 }
 
+// DescribeConflicts returns the conflicts at targetPath and below it to depth.
 func (client *Client) DescribeConflicts(ctx context.Context, targetPath string, depth svn.Depth) ([]ConflictDescription, error) {
 	database, err := wc.Open(ctx, targetPath, wc.Options{})
 	if err != nil {
 		return nil, err
 	}
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 	var result []ConflictDescription
 	err = database.Status(ctx, targetPath, wc.StatusOptions{Depth: depth}, func(status *wc.Status) error {
 		if !status.Conflicted && !status.TreeConflicted {
 			return nil
 		}
-		info, err := database.InfoIncludingConflicts(ctx, status.Path)
-		if err != nil {
-			return err
+		info, infoErr := database.InfoIncludingConflicts(ctx, status.Path)
+		if infoErr != nil {
+			return infoErr
 		}
 		if info.Conflict != nil {
 			result = append(result, conflictDescription(info))
@@ -64,6 +68,7 @@ func (client *Client) DescribeConflicts(ctx context.Context, targetPath string, 
 	return result, err
 }
 
+// ResolveConflict resolves the conflict of targetPath, if any, with the choice of resolver.
 func (client *Client) ResolveConflict(ctx context.Context, targetPath string, resolver ConflictResolver) error {
 	if resolver == nil {
 		return svn.NewError(svn.ErrIncorrectParams, "nil conflict resolver")
@@ -82,6 +87,7 @@ func (client *Client) ResolveConflict(ctx context.Context, targetPath string, re
 	return client.ResolveWithChoice(ctx, targetPath, choice)
 }
 
+// ResolveConflicts resolves the conflicts at targetPath and below it to depth with the choices of resolver.
 func (client *Client) ResolveConflicts(ctx context.Context, targetPath string, depth svn.Depth, resolver ConflictResolver) error {
 	if resolver == nil {
 		return svn.NewError(svn.ErrIncorrectParams, "nil conflict resolver")
@@ -91,25 +97,29 @@ func (client *Client) ResolveConflicts(ctx context.Context, targetPath string, d
 		return err
 	}
 	for _, description := range descriptions {
-		choice, err := resolver(ctx, description)
-		if err != nil {
+		if err = client.resolveDescription(ctx, description, resolver); err != nil {
 			return err
 		}
-		if choice == wc.ConflictPostpone {
-			continue
-		}
-		if err := client.ResolveWithChoice(ctx, description.Path, choice); err != nil {
-			return err
-		}
-		action := notify.ActionResolved
-		if description.Tree && (choice == wc.ConflictMineConflict || choice == wc.ConflictWorking) {
-			if description.LocalChange == "moved-away" && choice == wc.ConflictWorking {
-				client.notify(notify.Notify{Action: notify.ActionMoveBroken, Path: description.Path, Kind: description.Kind})
-			}
-			action = notify.ActionResolvedTree
-		}
-		client.notify(notify.Notify{Action: action, Path: description.Path, Kind: description.Kind})
 	}
+	return nil
+}
+
+func (client *Client) resolveDescription(ctx context.Context, description ConflictDescription, resolver ConflictResolver) error {
+	choice, err := resolver(ctx, description)
+	if err != nil || choice == wc.ConflictPostpone {
+		return err
+	}
+	if err = client.ResolveWithChoice(ctx, description.Path, choice); err != nil {
+		return err
+	}
+	action := notify.ActionResolved
+	if description.Tree && (choice == wc.ConflictMineConflict || choice == wc.ConflictWorking) {
+		if description.LocalChange == "moved-away" && choice == wc.ConflictWorking {
+			client.notify(notify.Notify{Action: notify.ActionMoveBroken, Path: description.Path, Kind: description.Kind})
+		}
+		action = notify.ActionResolvedTree
+	}
+	client.notify(notify.Notify{Action: action, Path: description.Path, Kind: description.Kind})
 	return nil
 }
 

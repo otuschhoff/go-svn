@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -13,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+// Commit commits the local changes at targetPath.
 func (client *Client) Commit(ctx context.Context, targetPath string, options wc.CommitOptions) (*ra.CommitInfo, error) {
 	return client.CommitTargets(ctx, []string{targetPath}, options)
 }
@@ -26,19 +28,10 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 	if err != nil {
 		return nil, err
 	}
-	defer database.Close()
-	defer session.Close()
+	defer func() { _ = database.Close() }()
+	defer func() { _ = session.Close() }()
 	// commit.c: acquire the WC write lock before harvesting any changes.
-	anchor := database.RootPath()
-	if len(targets) == 1 {
-		info, err := database.InfoIncludingConflicts(ctx, targets[0])
-		if err == nil {
-			anchor = info.Path
-			if info.Kind != svn.NodeDir || info.Schedule != wc.ScheduleNormal {
-				anchor = filepath.Dir(anchor)
-			}
-		}
-	}
+	anchor := commitAnchor(ctx, database, targets)
 	lock, err := database.AcquireLock(ctx, anchor, -1)
 	if errors.Is(err, svn.ErrWCLocked) {
 		return nil, svn.Wrap(svn.ErrWCLocked, fmt.Sprintf("Working copy '%s' locked", anchor), err)
@@ -47,98 +40,18 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 		return nil, err
 	}
 	defer func() {
-		if err := lock.Release(context.WithoutCancel(ctx)); err != nil && resultErr == nil {
-			resultErr = err
+		if releaseErr := lock.Release(context.WithoutCancel(ctx)); releaseErr != nil && resultErr == nil {
+			resultErr = releaseErr
 		}
 	}()
 	var externalCommit *ra.CommitInfo
 	if options.IncludeExternals && options.Depth != svn.DepthEmpty && options.Depth != svn.DepthFiles {
-		absTargets := make([]string, len(targets))
-		for i, target := range targets {
-			absolute, absErr := filepath.Abs(target)
-			if absErr != nil {
-				return nil, fmt.Errorf("resolve commit target %q: %w", target, absErr)
-			}
-			absTargets[i] = absolute
+		externals, collectErr := client.commitExternals(ctx, database, session, targets, options)
+		if collectErr != nil {
+			return nil, collectErr
 		}
-		var nested []string
-		var collect func(*wc.Database) error
-		collect = func(db *wc.Database) error {
-			externals, err := db.Externals(ctx)
-			if err != nil {
-				return err
-			}
-			for _, external := range externals {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if external.Kind != svn.NodeDir || external.Peg.Kind != svn.RevisionUnspecified || external.Operative.Kind != svn.RevisionUnspecified {
-					continue
-				}
-				externalPath, err := db.ExternalPath(external.LocalPath)
-				if err != nil {
-					return err
-				}
-				selected := false
-				for _, absolute := range absTargets {
-					rel, err := filepath.Rel(absolute, externalPath)
-					if err == nil && filepath.IsLocal(rel) && rel != "." && (options.Depth != svn.DepthImmediates || filepath.Dir(rel) == ".") {
-						selected = true
-						break
-					}
-				}
-				if !selected {
-					continue
-				}
-				if _, statErr := os.Stat(filepath.Join(externalPath, ".svn", "wc.db")); errors.Is(statErr, os.ErrNotExist) {
-					continue
-				} else if statErr != nil {
-					return fmt.Errorf("check external working copy: %w", statErr)
-				}
-				info, err := client.WorkingInfo(ctx, externalPath)
-				if err != nil {
-					return err
-				}
-				if info.RepositoryUUID != database.RepositoryUUID() || info.WorkingCopyRoot != externalPath {
-					continue
-				}
-
-				// Commit unpinned descendants under the same editor anchor in one revision.
-				if options.Depth != svn.DepthImmediates && svnpath.URIIsAncestor(session.URL(), info.URL) {
-					nested = append(nested, externalPath)
-					child, err := wc.Open(ctx, externalPath, wc.Options{})
-					if err != nil {
-						return err
-					}
-					err = collect(child)
-					child.Close()
-					if err != nil {
-						return err
-					}
-					continue
-				}
-				externalOptions := options
-				externalOptions.IncludeExternals = false
-				if options.Depth == svn.DepthImmediates {
-					externalOptions.Depth = svn.DepthEmpty
-				}
-				committed, err := client.Commit(ctx, externalPath, externalOptions)
-				if errors.Is(err, svn.ErrClientNoVersionedParent) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				if committed != nil {
-					externalCommit = committed
-				}
-			}
-			return nil
-		}
-		if err := collect(database); err != nil {
-			return nil, err
-		}
-		targets = append(targets[:len(targets):len(targets)], nested...)
+		externalCommit = externals.last
+		targets = append(targets[:len(targets):len(targets)], externals.nested...)
 	}
 	options.Notify = client.combineNotify(options.Notify)
 	committed, err := database.CommitTargets(ctx, session, targets, options)
@@ -146,4 +59,122 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 		return externalCommit, nil
 	}
 	return committed, err
+}
+
+// commitAnchor returns the directory to lock for a commit of targets.
+func commitAnchor(ctx context.Context, database *wc.Database, targets []string) string {
+	if len(targets) != 1 {
+		return database.RootPath()
+	}
+	info, err := database.InfoIncludingConflicts(ctx, targets[0])
+	if err != nil {
+		return database.RootPath()
+	}
+	if info.Kind != svn.NodeDir || info.Schedule != wc.ScheduleNormal {
+		return filepath.Dir(info.Path)
+	}
+	return info.Path
+}
+
+// externalCommits finds the external working copies below the targets of a commit.
+type externalCommits struct {
+	client  *Client
+	root    *wc.Database
+	session ra.Session
+	targets []string // absolute
+	options wc.CommitOptions
+	nested  []string       // externals to commit together with the targets
+	last    *ra.CommitInfo // of the externals that needed their own commit
+}
+
+func (client *Client) commitExternals(ctx context.Context, database *wc.Database, session ra.Session, targets []string, options wc.CommitOptions) (*externalCommits, error) {
+	e := &externalCommits{client: client, root: database, session: session, targets: make([]string, len(targets)), options: options}
+	for i, target := range targets {
+		absolute, err := filepath.Abs(target)
+		if err != nil {
+			return nil, fmt.Errorf("resolve commit target %q: %w", target, err)
+		}
+		e.targets[i] = absolute
+	}
+	return e, e.collect(ctx, database)
+}
+
+func (e *externalCommits) collect(ctx context.Context, db *wc.Database) error {
+	externals, err := db.Externals(ctx)
+	if err != nil {
+		return err
+	}
+	for _, external := range externals {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if external.Kind != svn.NodeDir || external.Peg.Kind != svn.RevisionUnspecified || external.Operative.Kind != svn.RevisionUnspecified {
+			continue
+		}
+		externalPath, err := db.ExternalPath(external.LocalPath)
+		if err != nil {
+			return err
+		}
+		if !e.selected(externalPath) {
+			continue
+		}
+		if err = e.commit(ctx, externalPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// selected reports whether path is below a target, within the commit depth.
+func (e *externalCommits) selected(path string) bool {
+	return slices.ContainsFunc(e.targets, func(target string) bool {
+		rel, err := filepath.Rel(target, path)
+		return err == nil && filepath.IsLocal(rel) && rel != "." && (e.options.Depth != svn.DepthImmediates || filepath.Dir(rel) == ".")
+	})
+}
+
+func (e *externalCommits) commit(ctx context.Context, path string) error {
+	if _, err := os.Stat(filepath.Join(path, ".svn", "wc.db")); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("check external working copy: %w", err)
+	}
+	info, err := e.client.WorkingInfo(ctx, path)
+	if err != nil {
+		return err
+	}
+	if info.RepositoryUUID != e.root.RepositoryUUID() || info.WorkingCopyRoot != path {
+		return nil
+	}
+	options := e.options
+	if options.Depth != svn.DepthImmediates && svnpath.URIIsAncestor(e.session.URL(), info.URL) {
+		return e.nest(ctx, path)
+	}
+	options.IncludeExternals = false
+	if options.Depth == svn.DepthImmediates {
+		options.Depth = svn.DepthEmpty
+	}
+	committed, err := e.client.Commit(ctx, path, options)
+	if errors.Is(err, svn.ErrClientNoVersionedParent) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if committed != nil {
+		e.last = committed
+	}
+	return nil
+}
+
+// nest commits unpinned descendants under the same editor anchor in one revision.
+func (e *externalCommits) nest(ctx context.Context, path string) error {
+	e.nested = append(e.nested, path)
+	child, err := wc.Open(ctx, path, wc.Options{})
+	if err != nil {
+		return err
+	}
+	err = e.collect(ctx, child)
+	_ = child.Close()
+	return err
 }
