@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -14,28 +15,17 @@ import (
 
 // mod_dav_svn/reports/replay.c:435-555. ReplayRange sends one REPORT per revision.
 func (q *request) replay(b *bufio.Writer, x *report) error {
-	malformed := func(k string) error {
-		return davError{400, "The request's '" + k + "' element is malformed; there is a problem with the client."}
-	}
-	rev := x.rev("revision")
-	if q.kind == "rev" || q.kind == "bln" {
-		if x.has("revision") {
-			return malformed("revision")
-		}
-		rev = q.rev
-	} else if len(x.values["revision"]) > 1 {
-		return malformed("revision")
-	}
-	if !rev.IsValid() {
-		return davError{400, "Request was missing the revision argument"}
+	rev, e := q.replayRevision(x)
+	if e != nil {
+		return e
 	}
 	low := x.rev("low-water-mark")
 	if !low.IsValid() {
-		return davError{400, "Request was missing the low-water-mark argument"}
+		return davError{http.StatusBadRequest, "Request was missing the low-water-mark argument"}
 	}
 	send := strings.TrimSpace(x.get("send-deltas"))
 	if x.has("send-deltas") && send != "0" && send != "1" {
-		return malformed("send-deltas")
+		return malformedElement("send-deltas")
 	}
 	base := q.name
 	if x.has("include-path") {
@@ -58,6 +48,26 @@ func (q *request) replay(b *bufio.Writer, x *report) error {
 	}
 	_, err := b.WriteString("</S:editor-report>")
 	return err
+}
+
+func (q *request) replayRevision(x *report) (svn.Revnum, error) {
+	rev := x.rev("revision")
+	if q.kind == "rev" || q.kind == "bln" {
+		if x.has("revision") {
+			return rev, malformedElement("revision")
+		}
+		rev = q.rev
+	} else if len(x.values["revision"]) > 1 {
+		return rev, malformedElement("revision")
+	}
+	if !rev.IsValid() {
+		return rev, davError{http.StatusBadRequest, "Request was missing the revision argument"}
+	}
+	return rev, nil
+}
+
+func malformedElement(k string) error {
+	return davError{http.StatusBadRequest, "The request's '" + k + "' element is malformed; there is a problem with the client."}
 }
 
 // replay.c:97-364 emits a flat command stream with repository-relative paths.

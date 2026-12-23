@@ -297,7 +297,7 @@ func (q *request) locationsReport(b *bufio.Writer, x *report) error {
 	m, err := q.GetLocations(q.ctx, p, peg, revs)
 	if err != nil {
 		if code, _ := svn.ErrorCode(err); code == svn.ErrFSNotFound && len(revs) > 0 {
-			return svn.NewError(code, fmt.Sprintf("File not found: revision %d, path '%s'", max(peg, slices.Max(revs)), path.Join("/", q.name, p))) //nolint:wrapcheck // public *svn.Error message inspected by refineDAVErrorMessage
+			return svn.NewError(code, fmt.Sprintf("File not found: revision %d, path '%s'", max(peg, slices.Max(revs)), path.Join("/", q.name, p)))
 		}
 		return fmt.Errorf("get locations: %w", err)
 	}
@@ -444,7 +444,7 @@ func (q *request) fileRevsReport(b *bufio.Writer, x *report) error {
 		if !end.IsValid() {
 			end = q.youngest
 		}
-		return svn.NewError(code, fmt.Sprintf("'%s' is not a file in revision %d", path.Join("/", q.name, p), max(start, end))) //nolint:wrapcheck // public *svn.Error message inspected by refineDAVErrorMessage
+		return svn.NewError(code, fmt.Sprintf("'%s' is not a file in revision %d", path.Join("/", q.name, p), max(start, end)))
 	}
 	if err != nil {
 		return fmt.Errorf("get file revs: %w", err)
