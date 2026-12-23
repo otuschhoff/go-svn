@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 
 	"golang.org/x/sys/windows"
@@ -24,7 +25,7 @@ func runService(ctx context.Context, server *svnproto.Server, open func() (net.L
 		if errors.Is(err, windows.ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) {
 			return diagnostic("gosvnserve: The --service flag is only valid if the process is started by the Service Control Manager.")
 		}
-		return err
+		return fmt.Errorf("run service: %w", err)
 	}
 	return h.err
 }
@@ -37,7 +38,7 @@ func (h *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, 
 		h.err = err
 		return true, 1
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
 	done := make(chan error, 1)
@@ -47,7 +48,7 @@ func (h *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, 
 	for {
 		select {
 		case req := <-requests:
-			switch req.Cmd {
+			switch req.Cmd { //nolint:exhaustive // The other controls are not in Accepts.
 			case svc.Interrogate:
 				status <- current
 			case svc.Stop:

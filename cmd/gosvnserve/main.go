@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/fs/fsfs"
 	"github.com/otuschhoff/go-svn/internal/buildinfo"
 	"github.com/otuschhoff/go-svn/internal/cacheflags"
 	"github.com/otuschhoff/go-svn/server/svnproto"
@@ -49,117 +50,148 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	return 0
 }
 
-// Subversion 1.15.0 svnserve.c: svnserve__options and sub_main.
-func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	var s svnproto.Server
+const usage = "Type 'gosvnserve --help' for usage."
+
+type options struct {
+	server                                      svnproto.Server
+	daemon, inetd, tunnel, once, service        bool
+	quiet, help, version, ipv6, threads, single bool
+	root, host, identity, pidFile, logFile      string
+	port, compression                           int
+	maxRequestMiB, maxResponseMiB               uint64
+	buildCache                                  func() *fsfs.Cache
+}
+
+// Subversion 1.15.0 svnserve.c: svnserve__options.
+func (o *options) flags(args []string) *flag.FlagSet {
+	s := &o.server
 	f := flag.NewFlagSet("gosvnserve", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
-	var daemon, inetd, tunnel, once, quiet, help, ipv6, threads bool
 	for _, opt := range []struct {
 		v                 *bool
 		short, long, desc string
 	}{
-		{&daemon, "d", "daemon", "serve TCP in the foreground"},
-		{&inetd, "i", "inetd", "serve one connection on stdin/stdout"},
-		{&tunnel, "t", "tunnel", "serve an authenticated tunnel on stdin/stdout"},
-		{&once, "X", "listen-once", "accept one TCP connection"},
+		{&o.daemon, "d", "daemon", "serve TCP in the foreground"},
+		{&o.inetd, "i", "inetd", "serve one connection on stdin/stdout"},
+		{&o.tunnel, "t", "tunnel", "serve an authenticated tunnel on stdin/stdout"},
+		{&o.once, "X", "listen-once", "accept one TCP connection"},
 		{&s.ReadOnly, "R", "read-only", "deny writes"},
-		{&ipv6, "6", "prefer-ipv6", "prefer IPv6 addresses"},
-		{&threads, "T", "threads", "serve connections concurrently (default)"},
-		{&quiet, "q", "quiet", "suppress progress"},
-		{&help, "h", "help", "show usage"},
+		{&o.ipv6, "6", "prefer-ipv6", "prefer IPv6 addresses"},
+		{&o.threads, "T", "threads", "serve connections concurrently (default)"},
+		{&o.quiet, "q", "quiet", "suppress progress"},
+		{&o.help, "h", "help", "show usage"},
 	} {
 		f.BoolVar(opt.v, opt.short, false, opt.desc)
 		f.BoolVar(opt.v, opt.long, false, opt.desc)
 	}
-	var service bool
-	serviceMode := ""
 	if runtime.GOOS == "windows" {
 		f.BoolFunc("service", "Windows service mode (Service Control Manager)", func(string) error {
 			// APR rejects even --service=true for a no-argument option.
 			if i := len(args) - f.NArg() - 1; i >= 0 && i < len(args) && strings.Contains(args[i], "=") {
 				return flag.ErrHelp
 			}
-			service = true
+			o.service = true
 			return nil
 		})
-		serviceMode = " | --service"
 	}
-	root := f.String("root", "/", "repository root")
-	f.StringVar(root, "r", "/", "repository root")
+	f.StringVar(&o.root, "root", "/", "repository root")
+	f.StringVar(&o.root, "r", "/", "repository root")
 	f.BoolVar(&s.Locator.VirtualHost, "virtual-host", false, "include URL authority under root")
 	f.StringVar(&s.ConfigFile, "config-file", "", "override svnserve.conf")
-	host := f.String("listen-host", "", "listen hostname or IP")
-	port := f.Int("listen-port", 3690, "TCP port")
-	identity := f.String("tunnel-user", "", "tunnel identity (default OS user)")
-	pid := f.String("pid-file", "", "write process ID after listening")
-	logFile := f.String("log-file", "", "append command and error log")
-	version := f.Bool("version", false, "print version")
-	single := f.Bool("single-thread", false, "serve one connection at a time")
+	f.StringVar(&o.host, "listen-host", "", "listen hostname or IP")
+	f.IntVar(&o.port, "listen-port", 3690, "TCP port")
+	f.StringVar(&o.identity, "tunnel-user", "", "tunnel identity (default OS user)")
+	f.StringVar(&o.pidFile, "pid-file", "", "write process ID after listening")
+	f.StringVar(&o.logFile, "log-file", "", "append command and error log")
+	f.BoolVar(&o.version, "version", false, "print version")
+	f.BoolVar(&o.single, "single-thread", false, "serve one connection at a time")
 	f.DurationVar(&s.HandshakeTimeout, "handshake-timeout", 0, "TCP handshake and initial authentication timeout")
 	f.DurationVar(&s.IdleTimeout, "idle-timeout", 0, "TCP read timeout after handshake")
 	f.DurationVar(&s.WriteTimeout, "write-timeout", 0, "TCP write timeout")
 	f.IntVar(&s.MaxAuthAttempts, "max-auth-attempts", 0, "attempts per authentication exchange (0 unlimited)")
 	f.IntVar(&s.MaxConnections, "max-threads", 256, "maximum concurrent clients")
 	f.Bool("foreground", true, "stay in foreground (always)")
-	compression := f.Int("compression", 5, "compression level (0-9)")
-	f.IntVar(compression, "c", 5, "compression level (0-9)")
-	req := f.Uint64("max-request-size", 16, "request limit in MiB (0 disables)")
-	resp := f.Uint64("max-response-size", 0, "response limit in MiB (0 disables)")
-	buildCache := cacheflags.Register(f)
+	f.IntVar(&o.compression, "compression", 5, "compression level (0-9)")
+	f.IntVar(&o.compression, "c", 5, "compression level (0-9)")
+	f.Uint64Var(&o.maxRequestMiB, "max-request-size", 16, "request limit in MiB (0 disables)")
+	f.Uint64Var(&o.maxResponseMiB, "max-response-size", 0, "response limit in MiB (0 disables)")
+	o.buildCache = cacheflags.Register(f)
 	for _, name := range []string{"client-speed", "min-threads"} {
 		f.String(name, "", "accepted for compatibility; ignored")
 	}
-	const usage = "Type 'gosvnserve --help' for usage."
-	if err := f.Parse(args); err != nil {
-		if i := len(args) - f.NArg() - 1; i >= 0 {
-			arg := args[i]
-			if arg == "--service" || strings.HasPrefix(arg, "--service=") {
-				reason := "invalid option"
-				if runtime.GOOS == "windows" {
-					reason = "erroneous argument"
-				}
-				return diagnostic("gosvnserve: " + reason + ": " + arg + "\n" + usage)
-			}
+	return f
+}
+
+func parseArgs(f *flag.FlagSet, args []string) error {
+	err := f.Parse(args)
+	if err == nil {
+		return nil
+	}
+	if i := len(args) - f.NArg() - 1; i >= 0 && (args[i] == "--service" || strings.HasPrefix(args[i], "--service=")) {
+		reason := "invalid option"
+		if runtime.GOOS == "windows" {
+			reason = "erroneous argument"
 		}
+		return diagnostic("gosvnserve: " + reason + ": " + args[i] + "\n" + usage)
+	}
+	return err //nolint:wrapcheck // Printed to the user, who needs no further context.
+}
+
+// svnserve.c: sub_main.
+func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	var o options
+	f := o.flags(args)
+	if err := parseArgs(f, args); err != nil {
 		return err
 	}
-	if help {
+	if o.help {
+		serviceMode := ""
+		if runtime.GOOS == "windows" {
+			serviceMode = " | --service"
+		}
 		fmt.Fprintf(stdout, "usage: gosvnserve [-d | -i | -t | -X%s] [options]\n", serviceMode)
 		f.SetOutput(stdout)
 		f.PrintDefaults()
 		return nil
 	}
-	if *version {
-		if !quiet {
+	if o.version {
+		if !o.quiet {
 			fmt.Fprint(stdout, "gosvnserve, version ")
 		}
 		fmt.Fprintln(stdout, buildinfo.String())
 		return nil
 	}
-	var optionErr error
-	f.Visit(func(fl *flag.Flag) {
-		switch fl.Name {
-		case "tunnel-user":
-			if !tunnel {
-				optionErr = diagnostic("gosvnserve: E205000: Option --tunnel-user is only valid in tunnel mode")
-			} else if *identity == "" {
-				optionErr = errors.New("--tunnel-user requires -t and a nonempty username")
-			}
-		case "config-file", "pid-file", "log-file", "listen-host":
-			if fl.Value.String() == "" {
-				optionErr = fmt.Errorf("empty --%s", fl.Name)
-			}
+	if err := o.checkUsage(f); err != nil {
+		return err
+	}
+	if err := o.applyLimits(); err != nil {
+		return err
+	}
+	if err := o.resolvePaths(); err != nil {
+		return err
+	}
+	if o.logFile != "" {
+		logHandle, err := os.OpenFile(o.logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return fmt.Errorf("open log file: %w", err)
 		}
-	})
+		defer logHandle.Close()
+		o.server.Logger = slog.New(&logHandler{out: logHandle})
+	} else if o.once && !o.quiet {
+		o.server.Logger = slog.New(&logHandler{out: stderr})
+	}
+	return o.start(ctx, stdin, stdout)
+}
+
+func (o *options) checkUsage(f *flag.FlagSet) error {
+	if f.NArg() != 0 {
+		return diagnostic(usage)
+	}
 	modes := 0
-	for _, mode := range []bool{daemon, inetd, tunnel, once, service} {
+	for _, mode := range []bool{o.daemon, o.inetd, o.tunnel, o.once, o.service} {
 		if mode {
 			modes++
 		}
-	}
-	if f.NArg() != 0 {
-		return diagnostic(usage)
 	}
 	if modes != 1 {
 		if runtime.GOOS == "windows" {
@@ -167,120 +199,147 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		}
 		return diagnostic("You must specify exactly one of -d, -i, -t or -X.\n" + usage)
 	}
-	if threads && *single {
+	if o.threads && o.single {
 		return diagnostic("You may only specify one of -T or --single-thread\n" + usage)
 	}
-	if optionErr != nil {
-		return optionErr
+	var err error
+	f.Visit(func(fl *flag.Flag) {
+		if flagErr := o.checkFlag(fl); flagErr != nil {
+			err = flagErr
+		}
+	})
+	return err
+}
+
+func (o *options) checkFlag(fl *flag.Flag) error {
+	switch fl.Name {
+	case "tunnel-user":
+		if !o.tunnel {
+			return diagnostic("gosvnserve: E205000: Option --tunnel-user is only valid in tunnel mode")
+		}
+		if o.identity == "" {
+			return errors.New("--tunnel-user requires -t and a nonempty username")
+		}
+	case "config-file", "pid-file", "log-file", "listen-host":
+		if fl.Value.String() == "" {
+			return fmt.Errorf("empty --%s", fl.Name)
+		}
 	}
+	return nil
+}
+
+func (o *options) applyLimits() error {
+	s := &o.server
 	if s.HandshakeTimeout < 0 || s.IdleTimeout < 0 || s.WriteTimeout < 0 || s.MaxAuthAttempts < 0 {
 		return errors.New("timeouts and authentication attempt limit must not be negative")
 	}
-	s.Locator.Cache = buildCache()
+	s.Locator.Cache = o.buildCache()
 	s.MaxConnections = max(1, s.MaxConnections)
-	if *single {
+	if o.single {
 		s.MaxConnections = 1
 	}
-	if *req >= 1<<43 || *resp >= 1<<43 {
+	if o.maxRequestMiB >= 1<<43 || o.maxResponseMiB >= 1<<43 {
 		return errors.New("size limit out of range")
 	}
-	s.MaxRequestSize, s.MaxResponseSize = int64(*req<<20), int64(*resp<<20)
-	*compression = max(0, min(9, *compression))
-	s.Compression = compression
-	if *root == "" {
+	s.MaxRequestSize, s.MaxResponseSize = int64(o.maxRequestMiB<<20), int64(o.maxResponseMiB<<20)
+	o.compression = max(0, min(9, o.compression))
+	s.Compression = &o.compression
+	return nil
+}
+
+func (o *options) resolvePaths() error {
+	if o.root == "" {
 		return errors.New("empty root")
 	}
-	var err error
-	s.Locator.Root, err = filepath.Abs(*root)
+	root, err := filepath.Abs(o.root)
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve root: %w", err)
 	}
-	info, err := os.Stat(s.Locator.Root)
+	info, err := os.Stat(root)
 	if err != nil {
-		return err
+		return fmt.Errorf("inspect root: %w", err)
 	}
 	if !info.IsDir() {
 		return errors.New("root is not a directory")
 	}
-	if s.ConfigFile != "" {
-		s.ConfigFile, err = filepath.Abs(s.ConfigFile)
-		if err != nil {
-			return err
-		}
-		file, err := os.Open(s.ConfigFile)
-		if err != nil {
-			return err
-		}
-		_, err = config.Parse(file)
-		file.Close()
-		if err != nil {
-			return errors.New("invalid config file")
-		}
+	o.server.Locator.Root = root
+	if o.server.ConfigFile == "" {
+		return nil
 	}
-	if *logFile != "" {
-		logHandle, openErr := os.OpenFile(*logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if openErr != nil {
-			return fmt.Errorf("open log file: %w", openErr)
-		}
-		defer logHandle.Close()
-		s.Logger = slog.New(&logHandler{out: logHandle})
-	} else if once && !quiet {
-		s.Logger = slog.New(&logHandler{out: stderr})
+	o.server.ConfigFile, err = filepath.Abs(o.server.ConfigFile)
+	if err != nil {
+		return fmt.Errorf("resolve config file: %w", err)
 	}
-	if tunnel && *identity == "" {
+	file, err := os.Open(o.server.ConfigFile)
+	if err != nil {
+		return fmt.Errorf("open config file: %w", err)
+	}
+	defer file.Close()
+	if _, err = config.Parse(file); err != nil {
+		return errors.New("invalid config file")
+	}
+	return nil
+}
+
+func (o *options) start(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
+	if o.tunnel && o.identity == "" {
 		u, err := user.Current()
 		if err != nil {
-			return err
+			return fmt.Errorf("determine tunnel user: %w", err)
 		}
-		*identity = u.Username
-		if *identity == "" {
+		o.identity = u.Username
+		if o.identity == "" {
 			return errors.New("unknown tunnel user")
 		}
 	}
-	open := func() (net.Listener, error) {
-		l, err := listen(ctx, *host, *port, ipv6)
-		if err != nil {
-			return nil, err
-		}
-		if *pid != "" {
-			if err := writePID(*pid); err != nil {
-				l.Close()
-				return nil, err
-			}
-		}
-		return l, nil
-	}
-	if service {
-		return runService(ctx, &s, open)
+	open := func() (net.Listener, error) { return o.listen(ctx) }
+	if o.service {
+		return runService(ctx, &o.server, open)
 	}
 	var l net.Listener
-	if daemon || once {
+	if o.daemon || o.once {
+		var err error
 		l, err = open()
 		if err != nil {
 			return err
 		}
-		defer l.Close()
+		defer func() { _ = l.Close() }()
 	} else if stdin == os.Stdin && stdout == os.Stdout {
 		in, out := pollable(os.Stdin), pollable(os.Stdout)
 		defer in.Close()
 		defer out.Close()
 		stdin, stdout = in, out
 	}
-	return serveConnections(ctx, &s, l, once, *identity, stdin, stdout)
+	return serveConnections(ctx, &o.server, l, o.once, o.identity, stdin, stdout)
+}
+
+func (o *options) listen(ctx context.Context) (net.Listener, error) {
+	l, err := listen(ctx, o.host, o.port, o.ipv6)
+	if err != nil || o.pidFile == "" {
+		return l, err
+	}
+	if err = writePID(o.pidFile); err != nil {
+		_ = l.Close()
+		return nil, err
+	}
+	return l, nil
 }
 
 // Like svnserve.c:write_pid_file, replace rather than follow an old symlink.
 func writePID(path string) error {
 	file, err := os.CreateTemp(filepath.Dir(path), ".gosvnserve-pid-*")
 	if err != nil {
-		return err
+		return fmt.Errorf("create PID file: %w", err)
 	}
-	defer os.Remove(file.Name())
+	defer func() { _ = os.Remove(file.Name()) }()
 	_, err = fmt.Fprintln(file, os.Getpid())
 	if err = errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), path)
+	if err = os.Rename(file.Name(), path); err != nil {
+		return fmt.Errorf("install PID file: %w", err)
+	}
+	return nil
 }
 
 func serveConnections(ctx context.Context, s *svnproto.Server, l net.Listener, once bool, identity string, stdin io.Reader, stdout io.Writer) error {
@@ -291,24 +350,7 @@ func serveConnections(ctx context.Context, s *svnproto.Server, l net.Listener, o
 				done <- errors.New("gosvnserve: serve panic")
 			}
 		}()
-		if l != nil && !once {
-			done <- s.Serve(l)
-			return
-		}
-		var rw io.ReadWriter = struct {
-			io.Reader
-			io.Writer
-		}{stdin, stdout}
-		if once {
-			conn, err := l.Accept()
-			if err != nil {
-				done <- err
-				return
-			}
-			_ = l.Close()
-			rw = conn
-		}
-		done <- s.ServeConn(ctx, rw, identity)
+		done <- serveTransport(ctx, s, l, once, identity, stdin, stdout)
 	}()
 	select {
 	case err := <-done:
@@ -318,17 +360,40 @@ func serveConnections(ctx context.Context, s *svnproto.Server, l net.Listener, o
 	case <-ctx.Done():
 	}
 	if once {
-		l.Close()
+		_ = l.Close()
 	} else if l == nil {
-		for _, stream := range []any{stdin, stdout} {
-			if closer, ok := stream.(io.Closer); ok {
-				closer.Close()
-			}
-		}
+		closeStreams(stdin, stdout)
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return s.Shutdown(shutdown)
+}
+
+func serveTransport(ctx context.Context, s *svnproto.Server, l net.Listener, once bool, identity string, stdin io.Reader, stdout io.Writer) error {
+	if once {
+		conn, err := l.Accept()
+		if err != nil {
+			return fmt.Errorf("accept connection: %w", err)
+		}
+		_ = l.Close()
+		return s.ServeConn(ctx, conn, identity)
+	}
+	if l != nil {
+		return s.Serve(l)
+	}
+	return s.ServeConn(ctx, struct {
+		io.Reader
+		io.Writer
+	}{stdin, stdout}, identity)
+}
+
+// closeStreams interrupts a stalled read or write of a stdio session.
+func closeStreams(streams ...any) {
+	for _, stream := range streams {
+		if closer, ok := stream.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
 }
 
 func listen(ctx context.Context, host string, port int, ipv6 bool) (net.Listener, error) {
@@ -342,7 +407,7 @@ func listen(ctx context.Context, host string, port int, ipv6 bool) (net.Listener
 	if host != "" {
 		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("resolve listen host: %w", err)
 		}
 		if len(ips) == 0 {
 			return nil, errors.New("no listen address")
@@ -357,5 +422,9 @@ func listen(ctx context.Context, host string, port int, ipv6 bool) (net.Listener
 		host = ip.String()
 		network = "tcp"
 	}
-	return net.Listen(network, net.JoinHostPort(host, strconv.Itoa(port)))
+	l, err := net.Listen(network, net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return nil, fmt.Errorf("open listener: %w", err)
+	}
+	return l, nil
 }
