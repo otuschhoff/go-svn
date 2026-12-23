@@ -472,172 +472,239 @@ func (m *mergeDriver) fixDeletedSubtreeRanges(ctx context.Context, source *resol
 	return nil
 }
 
+// mergeDrive is one merge of a source, split into editor drives.
+type mergeDrive struct {
+	*mergeDriver
+	client        *Client
+	a, b, younger *resolvedTarget
+	track         bool
+	names         []string
+	bounds        []svn.Revnum
+	ends          map[svn.Revnum]bool // Bounds that end a range which is reported.
+	sourceStart   svn.Revnum
+	rangeStart    svn.Revnum
+	attempted     bool
+}
+
 // Split the report only where a subtree's eligibility changes. Each delta
 // must be based on the left endpoint of its own outstanding interval.
 func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget, single bool) error {
 	m.single = single
-	target, err := m.db.Info(ctx, m.root)
+	target, err := m.checkRoot(ctx)
 	if err != nil {
 		return err
-	}
-	stat, err := os.Lstat(m.root)
-	if err != nil {
-		return err
-	}
-	if stat.IsDir() != (target.Kind == svn.NodeDir) || !stat.IsDir() && !stat.Mode().IsRegular() {
-		return svn.ErrClientNotReadyToMerge
 	}
 	m.sameRepository = target.RepositoryRoot == b.repositoryRoot
-	if !m.sameRepository && m.options.Warn != nil {
-		id, err := b.session.UUID(ctx)
-		if err != nil {
-			return err
-		}
-		if id == target.RepositoryUUID {
-			m.options.Warn(svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("The locations '%s' and '%s' point to repositories with the same repository UUID using different repository root URLs ('%s' and '%s')", b.url, target.Path, b.repositoryRoot, target.RepositoryRoot)))
-		}
+	if err := m.warnForeign(ctx, b, target); err != nil {
+		return err
 	}
-	track := !m.options.IgnoreAncestry && m.sameRepository && (single || m.cousin != nil)
-	var names []string
-	bounds := []svn.Revnum{m.start, m.end}
-	ends := map[svn.Revnum]bool{m.end: true}
-	sourceStart := m.start
-	younger := b
-	if track {
-		if m.cousin == nil && m.start > m.end {
-			younger = a
-		}
-		rel, ok := svnpath.URISkipAncestor(younger.repositoryRoot, younger.url)
-		if !ok {
-			return svn.ErrRAIllegalURL
-		}
-		m.source = "/" + rel
-		names, err = m.collect(ctx, c, target)
-		if err != nil {
+	d := &mergeDrive{
+		mergeDriver: m, client: c, a: a, b: b, younger: b,
+		track:  !m.options.IgnoreAncestry && m.sameRepository && (single || m.cousin != nil),
+		bounds: []svn.Revnum{m.start, m.end}, ends: map[svn.Revnum]bool{m.end: true},
+		sourceStart: m.start, rangeStart: svn.InvalidRevnum,
+	}
+	if d.track {
+		if err := d.plan(ctx, target); err != nil {
 			return err
-		}
-		if single && target.Kind == svn.NodeDir {
-			if err := m.shallowRanges(ctx, younger); err != nil {
-				return err
-			}
-		}
-		if single {
-			first := svn.InvalidRevnum
-			for _, p := range m.paths {
-				for _, r := range p.remaining {
-					if m.start < m.end {
-						if !first.IsValid() || r.Start < first {
-							first = r.Start
-						}
-					} else {
-						first = max(first, r.End)
-					}
-				}
-			}
-			if first.IsValid() {
-				sourceStart = first
-			}
-			if m.start < m.end {
-				if err := m.removeNoopSubtreeRanges(ctx, younger); err != nil {
-					return err
-				}
-			}
-			if err := m.fixDeletedSubtreeRanges(ctx, younger, names); err != nil {
-				return err
-			}
-			for _, p := range m.paths {
-				for _, r := range p.remaining {
-					bounds = append(bounds, r.Start, r.End)
-					if m.start > m.end {
-						if p == m.paths["."] {
-							ends[r.End] = true
-						}
-						ends[r.Start] = true
-					} else {
-						if p == m.paths["."] {
-							ends[r.Start] = true
-						}
-						ends[r.End] = true
-					}
-				}
-			}
-			slices.Sort(bounds)
-			bounds = slices.Compact(bounds)
-			if m.start > m.end {
-				slices.Reverse(bounds)
-			}
 		}
 	}
 	m.added = map[string]bool{}
 	m.deleted = map[string]bool{}
-	rangeStart := svn.InvalidRevnum
-	attempted := false
-	for i := 1; i < len(bounds); i++ {
-		m.start, m.end = bounds[i-1], bounds[i]
-		if track && !slices.ContainsFunc(names, m.eligible) {
-			continue
+	for i := 1; i < len(d.bounds); i++ {
+		if err := d.step(ctx, i); err != nil {
+			return err
 		}
-		attempted = true
-		if !sourceStart.IsValid() {
-			sourceStart = m.start
-		}
-		if !rangeStart.IsValid() {
-			rangeStart = m.start
-			m.began = false
-			m.driveStart = m.start
-			for _, end := range bounds[i:] {
-				if ends[end] {
-					m.driveEnd = end
-					break
-				}
-			}
-		}
-		if !m.options.RecordOnly || track {
-			if len(bounds) > 2 {
-				if err := m.interval(ctx, c, younger, min(a.revision, b.revision)); err != nil {
-					return err
-				}
-			} else if err := driveRepositoryDiff(ctx, a, b, nil, DiffOptions{Depth: m.options.Depth}, nil, m); err != nil {
-				return err
-			}
-		}
-		for _, d := range m.pendingDeletes {
-			if d.Action != 0 {
-				m.emit(d)
-			}
-		}
-		m.pendingDeletes = nil
-		clear(m.pendingDeleteIdx)
-		// merge.c:6006,9630. A subtree start splits our reports, not Apache's range.
-		if !ends[m.end] {
-			continue
-		}
-		if (m.conflicted || len(m.resolved) > 0) && (m.moreRanges || i+1 < len(bounds)) {
-			if err := m.recordRange(ctx, c, names, sourceStart); err != nil {
-				return err
-			}
-			if !m.conflicted {
-				for _, n := range m.resolved {
-					m.options.Notify(n)
-				}
-				m.resolved = nil
-				sourceStart, rangeStart = svn.InvalidRevnum, svn.InvalidRevnum
-				continue
-			}
-			return svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("One or more conflicts were produced while merging r%d:%d into\n'%s' --\nresolve all conflicts and rerun the merge to apply the remaining\nunmerged revisions", rangeStart, m.end, m.root))
-		}
-		rangeStart = svn.InvalidRevnum
 	}
-	if !sourceStart.IsValid() || !attempted && sourceStart > m.end {
+	if !d.sourceStart.IsValid() || !d.attempted && d.sourceStart > m.end {
 		return nil
 	}
-	m.end = bounds[len(bounds)-1]
-	if err := m.recordRange(ctx, c, names, sourceStart); err != nil {
+	m.end = d.bounds[len(d.bounds)-1]
+	if err := m.recordRange(ctx, c, d.names, d.sourceStart); err != nil {
 		return err
 	}
+	m.notifyResolved()
+	return nil
+}
+
+func (m *mergeDriver) checkRoot(ctx context.Context) (*wc.Info, error) {
+	target, err := m.db.Info(ctx, m.root)
+	if err != nil {
+		return nil, err
+	}
+	stat, err := os.Lstat(m.root)
+	if err != nil {
+		return nil, fmt.Errorf("stat merge target: %w", err)
+	}
+	if stat.IsDir() != (target.Kind == svn.NodeDir) || !stat.IsDir() && !stat.Mode().IsRegular() {
+		return nil, svn.ErrClientNotReadyToMerge
+	}
+	return target, nil
+}
+
+// warnForeign warns if the source has another root URL but the same repository UUID.
+func (m *mergeDriver) warnForeign(ctx context.Context, source *resolvedTarget, target *wc.Info) error {
+	if m.sameRepository || m.options.Warn == nil {
+		return nil
+	}
+	id, err := source.session.UUID(ctx)
+	if err != nil {
+		return err
+	}
+	if id == target.RepositoryUUID {
+		m.options.Warn(svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("The locations '%s' and '%s' point to repositories with the same repository UUID using different repository root URLs ('%s' and '%s')", source.url, target.Path, source.repositoryRoot, target.RepositoryRoot)))
+	}
+	return nil
+}
+
+func (m *mergeDriver) notifyResolved() {
 	for _, n := range m.resolved {
 		m.options.Notify(n)
 	}
+	m.resolved = nil
+}
+
+// emitDeletes reports the deletions that no addition has turned into a replacement.
+func (m *mergeDriver) emitDeletes() {
+	for _, d := range m.pendingDeletes {
+		if d.Action != 0 {
+			m.emit(d)
+		}
+	}
+	m.pendingDeletes = nil
+	clear(m.pendingDeleteIdx)
+}
+
+// plan finds the ranges that the target and its subtrees need, and where to
+// split the merge.
+func (d *mergeDrive) plan(ctx context.Context, target *wc.Info) error {
+	if d.cousin == nil && d.start > d.end {
+		d.younger = d.a
+	}
+	rel, ok := svnpath.URISkipAncestor(d.younger.repositoryRoot, d.younger.url)
+	if !ok {
+		return svn.ErrRAIllegalURL
+	}
+	d.source = "/" + rel
+	var err error
+	d.names, err = d.collect(ctx, d.client, target)
+	if err != nil || !d.single {
+		return err
+	}
+	if target.Kind == svn.NodeDir {
+		if err := d.shallowRanges(ctx, d.younger); err != nil {
+			return err
+		}
+	}
+	if first := d.firstRemaining(); first.IsValid() {
+		d.sourceStart = first
+	}
+	if d.start < d.end {
+		if err := d.removeNoopSubtreeRanges(ctx, d.younger); err != nil {
+			return err
+		}
+	}
+	if err := d.fixDeletedSubtreeRanges(ctx, d.younger, d.names); err != nil {
+		return err
+	}
+	d.split()
+	return nil
+}
+
+// firstRemaining returns where the first remaining range starts, in merge direction.
+func (m *mergeDriver) firstRemaining() svn.Revnum {
+	first := svn.InvalidRevnum
+	for _, p := range m.paths {
+		for _, r := range p.remaining {
+			switch {
+			case m.start >= m.end:
+				first = max(first, r.End)
+			case !first.IsValid() || r.Start < first:
+				first = r.Start
+			}
+		}
+	}
+	return first
+}
+
+func (d *mergeDrive) split() {
+	reverse := d.start > d.end
+	for _, p := range d.paths {
+		for _, r := range p.remaining {
+			d.bounds = append(d.bounds, r.Start, r.End)
+			from, to := r.Start, r.End
+			if reverse {
+				from, to = to, from
+			}
+			d.ends[to] = true
+			if p == d.paths["."] {
+				d.ends[from] = true
+			}
+		}
+	}
+	slices.Sort(d.bounds)
+	d.bounds = slices.Compact(d.bounds)
+	if reverse {
+		slices.Reverse(d.bounds)
+	}
+}
+
+// step merges the interval that ends at bound i.
+func (d *mergeDrive) step(ctx context.Context, i int) error {
+	d.start, d.end = d.bounds[i-1], d.bounds[i]
+	if d.track && !slices.ContainsFunc(d.names, d.eligible) {
+		return nil
+	}
+	d.attempted = true
+	if !d.sourceStart.IsValid() {
+		d.sourceStart = d.start
+	}
+	if !d.rangeStart.IsValid() {
+		d.rangeStart = d.start
+		d.began = false
+		d.driveStart = d.start
+		if end := slices.IndexFunc(d.bounds[i:], func(r svn.Revnum) bool { return d.ends[r] }); end >= 0 {
+			d.driveEnd = d.bounds[i+end]
+		}
+	}
+	if err := d.merge(ctx); err != nil {
+		return err
+	}
+	d.emitDeletes()
+	// merge.c:6006,9630. A subtree start splits our reports, not Apache's range.
+	if !d.ends[d.end] {
+		return nil
+	}
+	if (d.conflicted || len(d.resolved) > 0) && (d.moreRanges || i+1 < len(d.bounds)) {
+		if err := d.finishConflicts(ctx); err != nil {
+			return err
+		}
+	}
+	d.rangeStart = svn.InvalidRevnum
+	return nil
+}
+
+func (d *mergeDrive) merge(ctx context.Context) error {
+	if d.options.RecordOnly && !d.track {
+		return nil
+	}
+	if len(d.bounds) > 2 {
+		return d.interval(ctx, d.client, d.younger, min(d.a.revision, d.b.revision))
+	}
+	return driveRepositoryDiff(ctx, d.a, d.b, nil, DiffOptions{Depth: d.options.Depth}, nil, d.mergeDriver)
+}
+
+// finishConflicts records what has been merged before later ranges, which need
+// all conflicts resolved.
+func (d *mergeDrive) finishConflicts(ctx context.Context) error {
+	if err := d.recordRange(ctx, d.client, d.names, d.sourceStart); err != nil {
+		return err
+	}
+	if d.conflicted {
+		return svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("One or more conflicts were produced while merging r%d:%d into\n'%s' --\nresolve all conflicts and rerun the merge to apply the remaining\nunmerged revisions", d.rangeStart, d.end, d.root))
+	}
+	d.notifyResolved()
+	d.sourceStart = svn.InvalidRevnum
 	return nil
 }
 
