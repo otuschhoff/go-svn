@@ -434,48 +434,14 @@ func (m *mergeDriver) filterIncoming(ctx context.Context, info *wc.Info, before,
 // conflicts.c: recommend the old sibling only if the source moved (not
 // copied) and the WC candidate shares its pre-move history.
 func (m *mergeDriver) followMove(ctx context.Context, name, missing string) error {
-	key := path.Join(m.left.Path, name)
-	var previous string
-	var moved svn.Revnum
-	err := m.base.GetLocationSegments(ctx, key, m.start, m.start, 0, func(s ra.LocationSegment) error {
-		switch s.RangeEnd { //nolint:exhaustive // compares against dynamic revision bounds
-		case m.start:
-			moved = s.RangeStart
-		case moved - 1:
-			previous = strings.TrimPrefix(s.Path, "/")
-		}
-		return nil
-	})
-	if err != nil {
+	previous, moved, err := m.previousSibling(ctx, path.Join(m.left.Path, name))
+	if err != nil || previous == "" {
 		return err
 	}
-	if previous == "" || previous == key || path.Dir(previous) != path.Dir(key) || !svnpath.RelpathIsCanonical(previous) {
-		return nil
-	}
-	sibling := path.Base(previous)
-	if !filepath.IsLocal(sibling) || filepath.Base(sibling) != sibling || strings.EqualFold(sibling, ".svn") {
-		return nil
-	}
-	candidate := filepath.Join(filepath.Dir(missing), sibling)
-	stat, err := os.Lstat(candidate)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	candidate := filepath.Join(filepath.Dir(missing), path.Base(previous))
+	info, err := m.unchangedDirectory(ctx, candidate)
+	if err != nil || info == nil {
 		return err
-	}
-	if !stat.IsDir() {
-		return nil
-	}
-	info, err := m.db.Info(ctx, candidate)
-	if errors.Is(err, svn.ErrWCPathNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if info.Kind != svn.NodeDir || info.Schedule != wc.ScheduleNormal || info.Conflict != nil || info.Presence != wc.PresenceNormal {
-		return nil
 	}
 	kind, err := m.base.CheckPath(ctx, previous, moved)
 	if err != nil || kind != svn.NodeNone {
@@ -500,556 +466,860 @@ func (m *mergeDriver) followMove(ctx context.Context, name, missing string) erro
 	return nil
 }
 
-func (m *mergeDriver) node(ctx context.Context, name string, before, after diffNode) error {
-	if !fs.ValidPath(name) || !filepath.IsLocal(filepath.FromSlash(name)) || strings.Contains(name, "\\") {
-		return svn.ErrRAIllegalURL
-	}
-	for _, part := range strings.Split(name, "/") {
-		if strings.EqualFold(part, ".svn") {
-			return svn.ErrRAIllegalURL
-		}
-	}
-	// A local delete conflicts with the delete half of a replacement;
-	// the incoming add can still be installed over that deletion.
-	replaceDeleted := before.kind == svn.NodeNone && m.blocked[name] == "deleted" && m.cousin != nil
-	if replaceDeleted {
-		delete(m.blocked, name)
-	}
-	replacing := before.kind == svn.NodeNone && m.deleted[name]
-	if replacing {
-		delete(m.deleted, name)
-	}
-	if !m.eligible(name) {
-		if m.shadowed(name) {
-			state := byte('U')
-			switch {
-			case before.kind == svn.NodeNone:
-				state = 'A'
-			case after.kind == svn.NodeNone:
-				state = 'D'
-			case after.kind == svn.NodeDir && equalProps(before.properties, after.properties):
-				return nil
-			}
-			m.notify(notify.Notify{Path: mergeLocalPath(m.root, name), Action: notify.ActionUpdateShadowed, ContentState: state})
+// previousSibling returns the name that key had in the same directory before
+// its latest copy or move, or an empty string, and the revision of that change.
+func (m *mergeDriver) previousSibling(ctx context.Context, key string) (string, svn.Revnum, error) {
+	var previous string
+	var moved svn.Revnum
+	err := m.base.GetLocationSegments(ctx, key, m.start, m.start, 0, func(s ra.LocationSegment) error {
+		switch s.RangeEnd { //nolint:exhaustive // compares against dynamic revision bounds
+		case m.start:
+			moved = s.RangeStart
+		case moved - 1:
+			previous = strings.TrimPrefix(s.Path, "/")
 		}
 		return nil
+	})
+	if err != nil {
+		return "", svn.InvalidRevnum, err
 	}
-	database, options := m.db, m.options
+	if previous == "" || previous == key || path.Dir(previous) != path.Dir(key) || !svnpath.RelpathIsCanonical(previous) {
+		return "", svn.InvalidRevnum, nil
+	}
+	sibling := path.Base(previous)
+	if !filepath.IsLocal(sibling) || filepath.Base(sibling) != sibling || strings.EqualFold(sibling, ".svn") {
+		return "", svn.InvalidRevnum, nil
+	}
+	return previous, moved, nil
+}
+
+// unchangedDirectory returns the metadata of a normal versioned directory, or
+// nil if local is anything else.
+func (m *mergeDriver) unchangedDirectory(ctx context.Context, local string) (*wc.Info, error) {
+	stat, err := lstatIfExists(local)
+	if err != nil || stat == nil || !stat.IsDir() {
+		return nil, err
+	}
+	info, err := m.db.Info(ctx, local)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if info.Kind != svn.NodeDir || info.Schedule != wc.ScheduleNormal || info.Conflict != nil || info.Presence != wc.PresenceNormal {
+		return nil, nil
+	}
+	return info, nil
+}
+
+func validMergeName(name string) bool {
+	if !fs.ValidPath(name) || !filepath.IsLocal(filepath.FromSlash(name)) || strings.Contains(name, "\\") {
+		return false
+	}
+	return !slices.ContainsFunc(strings.Split(name, "/"), func(part string) bool { return strings.EqualFold(part, ".svn") })
+}
+
+// mergeNode is one change of the source and its place in the working copy.
+type mergeNode struct {
+	*mergeDriver
+	name, local   string
+	before, after diffNode
+	info          *wc.Info    // nil without metadata
+	stat          os.FileInfo // nil if missing on disk
+	special       bool        // versioned symlink
+	replacing     bool        // second half of a replacement
+	reviving      bool        // incoming add over a local delete
+}
+
+func (m *mergeDriver) node(ctx context.Context, name string, before, after diffNode) error {
+	if !validMergeName(name) {
+		return svn.ErrRAIllegalURL
+	}
+	n := &mergeNode{mergeDriver: m, name: name, local: mergeLocalPath(m.root, name), before: before, after: after}
+	n.startReplacement()
+	if !m.eligible(name) {
+		n.notifyShadowed()
+		return nil
+	}
 	if !m.sameRepository {
 		delete(before.properties, props.Mergeinfo)
 		delete(after.properties, props.Mergeinfo)
 	}
-	// A shallow range covers the directory's own properties, not its children.
-	if p := m.paths[name]; p != nil && p.nonInheritable && m.start < m.end && before.kind == svn.NodeDir && after.kind == svn.NodeDir && !options.RecordOnly {
-		for _, r := range p.current[path.Join(m.source, name)] {
-			if !r.Inheritable && r.Start <= m.start && r.End >= m.end {
-				return nil
-			}
-		}
+	if n.alreadyMerged() {
+		return nil
 	}
 	if before.kind == svn.NodeNone && after.kind == svn.NodeNone {
-		// An absent editor entry is unreadable, not a deletion.
-		// When both sides are inaccessible we cannot install an override on the child.
-		if parent := m.paths[path.Dir(name)]; parent != nil && parent.excludedChild {
-			info, err := database.Info(ctx, mergeLocalPath(m.root, name))
-			if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
-				return err
-			}
-			if info != nil && (info.Presence == wc.PresenceServerExcluded || info.Presence == wc.PresenceExcluded) {
-				parent.inheritable = false
-				if m.touched != nil {
-					m.touched["/"+path.Dir(name)] = true
-				}
-			}
-		}
-		m.blocked[name] = "absent"
-		m.notify(notify.Notify{Action: notify.ActionSkip, Path: mergeLocalPath(m.root, name), ContentState: '!'})
-		return nil
+		return n.absent(ctx)
 	}
-	if options.RecordOnly {
-		if before.kind == svn.NodeNone || after.kind == svn.NodeNone {
-			return nil
-		}
-		old, was := before.properties[props.Mergeinfo]
-		next, now := after.properties[props.Mergeinfo]
-		if was == now && bytes.Equal(old, next) {
-			return nil
-		}
-		local := mergeLocalPath(m.root, name)
-		info, err := database.Info(ctx, local)
-		if errors.Is(err, svn.ErrWCPathNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if info.Kind != before.kind || info.Conflict != nil || info.Schedule == wc.ScheduleDelete {
-			return m.skip(name, 'C')
-		}
-		if _, err := m.filterIncoming(ctx, info, before.properties, after.properties); err != nil {
-			return err
-		}
-		if equalProps(before.properties, after.properties) {
-			return nil
-		}
-		state, err := m.applyMergedProperties(ctx, name, local, before.properties, after.properties)
-		if err != nil {
-			return err
-		}
-		m.trackMergeinfo(name, before.properties, after.properties, state)
-		m.notify(notify.Notify{Action: notify.ActionUpdateUpdate, Path: local, PropertyState: state})
-		return nil
+	if m.options.RecordOnly {
+		return n.recordOnly(ctx)
 	}
-	leftRevision, rightRevision := m.start, m.end
-	local := mergeLocalPath(m.root, name)
-	if options.FollowMove != nil && m.single && m.sameRepository && m.start < m.end && before.kind == svn.NodeDir && after.kind == svn.NodeDir && name != "." {
-		if _, err := os.Lstat(local); errors.Is(err, os.ErrNotExist) {
-			if _, err := database.InfoIncludingConflicts(ctx, local); errors.Is(err, svn.ErrWCPathNotFound) {
-				if err := m.followMove(ctx, name, local); err != nil {
-					return err
-				}
-			}
-		}
+	return n.apply(ctx)
+}
+
+// startReplacement forgets the first half of a replacement before its second half.
+func (n *mergeNode) startReplacement() {
+	if n.before.kind != svn.NodeNone {
+		return
 	}
-	for parent := name; parent != "."; parent = path.Dir(parent) {
-		if to := m.redirects[parent]; to != "" {
-			local = filepath.Join(to, filepath.FromSlash(strings.TrimPrefix(name, parent)))
-			break
-		}
+	// A local delete conflicts with the delete half of a replacement;
+	// the incoming add can still be installed over that deletion.
+	if n.blocked[n.name] == "deleted" && n.cousin != nil {
+		n.reviving = true
+		delete(n.blocked, n.name)
 	}
-	for parent, dir := path.Dir(name), filepath.Dir(local); parent != "."; parent, dir = path.Dir(parent), filepath.Dir(dir) {
-		if options.DryRun && m.added[parent] {
-			continue
-		}
-		stat, err := os.Lstat(dir)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if err != nil || !stat.IsDir() {
-			return m.skip(parent, '!')
-		}
-	}
-	info, err := database.InfoIncludingConflicts(ctx, local)
-	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
+	n.replacing = n.deleted[n.name]
+	delete(n.deleted, n.name)
+}
+
+func (n *mergeNode) apply(ctx context.Context) error {
+	if proceed, err := n.locate(ctx); err != nil || !proceed {
 		return err
 	}
-	if info != nil && info.Conflict != nil && !replaceDeleted && !m.added[name] {
-		return m.skip(name, 'C')
+	if n.before.kind == svn.NodeNone {
+		return n.add(ctx)
 	}
-	stat, err := os.Lstat(local)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if proceed, err := n.checkTarget(ctx); err != nil || !proceed {
 		return err
 	}
-	conflict := func(reason, action string, kind svn.NodeKind) error {
-		m.blocked[name] = reason
-		if !options.DryRun {
-			right := m.right.child(name, after.kind)
-			// A blocked delete hides the following add of a replacement.
-			if action == "deleted" {
-				incoming, err := m.base.CheckPath(ctx, right.Path, right.Revision)
-				if err != nil {
-					return err
-				}
-				if incoming == svn.NodeFile || incoming == svn.NodeDir {
-					action, right.Kind = "replaced", incoming
-				}
-			}
-			if err := database.RecordMergeTreeConflict(ctx, local, reason, action, m.left.child(name, before.kind), right); err != nil {
-				return err
-			}
-		}
-		m.notify(notify.Notify{Action: notify.ActionTreeConflict, Path: local, Kind: kind})
-		return nil
+	if n.after.kind == svn.NodeNone {
+		return n.delete(ctx)
 	}
-	if before.kind == svn.NodeNone {
-		if options.DryRun && (replacing || m.added[path.Dir(name)]) {
-			info, stat = nil, nil
-		}
-		existingDir := stat != nil && stat.IsDir() && after.kind == svn.NodeDir
-		if info != nil && info.Schedule != wc.ScheduleDelete && info.Presence != wc.PresenceNotPresent {
-			if stat == nil {
-				return m.skip(name, '!')
-			}
-			reason := "obstructed"
-			if info.Schedule == wc.ScheduleAdd || info.Schedule == wc.ScheduleReplace {
-				reason = "added"
-			}
-			return conflict(reason, "added", info.Kind)
-		}
-		if stat != nil && !existingDir {
-			return m.skip(name, '~')
-		}
-		if !options.DryRun {
-			source := m.right.child(name, after.kind)
-			var entry *svn.Dirent
-			// Never commit unseen children by copying a shallow or obstructed tree.
-			copyNode := m.sameRepository && (after.kind == svn.NodeFile || options.Depth == svn.DepthInfinity || options.Depth == svn.DepthUnknown)
-			if copyNode && existingDir {
-				children, err := os.ReadDir(local)
-				if err != nil {
-					return err
-				}
-				copyNode = len(children) == 0
-			}
-			if copyNode {
-				entry, err = m.base.Stat(ctx, source.Path, source.Revision)
-				if err != nil {
-					return err
-				}
-				if entry == nil || entry.Kind != source.Kind {
-					return svn.ErrFSNotFound
-				}
-				if source.Kind == svn.NodeDir {
-					_, _, p, err := m.base.GetDir(ctx, source.Path, source.Revision, 0)
-					if err != nil {
-						return err
-					}
-					after.properties = regularProps(p)
-				}
-			}
-			if after.kind == svn.NodeDir {
-				if !existingDir {
-					err = os.Mkdir(local, 0o755) //nolint:gosec // working-copy directory respects user umask
-				}
-			} else {
-				var f *os.File
-				f, err = os.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644) //nolint:gosec // working-copy merged file respects umask
-				if err == nil {
-					_, err = f.Write(after.content)
-					if closeErr := f.Close(); err == nil {
-						err = closeErr
-					}
-				}
-			}
-			if err != nil {
-				return err
-			}
-			if copyNode {
-				if err := database.AddMergeCopy(ctx, local, source, *entry, after.properties, after.content); err != nil {
-					return err
-				}
-			} else if err := database.Add(ctx, local, wc.AddOptions{Depth: svn.DepthEmpty, NoIgnore: true, Force: info != nil && info.Schedule == wc.ScheduleDelete}); err != nil {
-				return err
-			}
-			if !copyNode && len(after.properties) > 0 {
-				if _, err := m.applyMergedProperties(ctx, name, local, nil, after.properties); err != nil {
-					return err
-				}
-			}
-		}
-		parent := m.paths[path.Dir(name)]
-		_, explicit := after.properties[props.Mergeinfo]
-		recordAdded := explicit || parent != nil && (parent.nonInheritable || m.cousin != nil && options.Depth == svn.DepthFiles)
-		if (recordAdded || parent != nil && parent.excludedChild) && m.paths != nil && (m.start < m.end || m.cousin != nil) && !options.DryRun {
-			// Added subtrees can only record revisions in which that path existed.
-			key := m.right.child(name, after.kind).Path
-			var history mergeinfo.Rangelist
-			historyStart := m.start
-			if m.cousin != nil {
-				historyStart = m.cousin.Ancestor
-			}
-			err := m.base.GetLocationSegments(ctx, key, m.end, m.end, historyStart, func(s ra.LocationSegment) error {
-				if strings.TrimPrefix(s.Path, "/") == key {
-					history = append(history, mergeinfo.Range{Start: s.RangeStart - 1, End: s.RangeEnd, Inheritable: true})
-				}
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-			if m.addedHistory == nil {
-				m.addedHistory = make(map[string]mergeinfo.Rangelist)
-			}
-			m.addedHistory[name] = history
-			if recordAdded {
-				m.newMergeinfo = append(m.newMergeinfo, name)
-			}
-		}
-		m.added[name] = true
-		m.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: local, Kind: after.kind})
-		return nil
+	return n.edit(ctx)
+}
+
+func (n *mergeNode) notifyShadowed() {
+	if !n.shadowed(n.name) {
+		return
 	}
-	action := "edited"
-	if after.kind == svn.NodeNone {
-		action = "deleted"
+	state := byte('U')
+	switch {
+	case n.before.kind == svn.NodeNone:
+		state = 'A'
+	case n.after.kind == svn.NodeNone:
+		state = 'D'
+	case n.after.kind == svn.NodeDir && equalProps(n.before.properties, n.after.properties):
+		return
 	}
-	if m.added[name] && before.kind == svn.NodeDir && after.kind == svn.NodeDir {
-		if options.DryRun || info != nil && info.Copied && equalProps(info.WorkingProperties, after.properties) {
-			return nil
-		}
-		_, err := m.applyMergedProperties(ctx, name, local, before.properties, after.properties)
-		return err
+	n.notify(notify.Notify{Path: n.local, Action: notify.ActionUpdateShadowed, ContentState: state})
+}
+
+// alreadyMerged reports whether a shallow range covers the change. Such a
+// range covers the directory's own properties, not its children.
+func (n *mergeNode) alreadyMerged() bool {
+	p := n.paths[n.name]
+	if p == nil || !p.nonInheritable || n.start >= n.end || n.before.kind != svn.NodeDir || n.after.kind != svn.NodeDir || n.options.RecordOnly {
+		return false
 	}
-	if options.DryRun && m.added[name] {
-		return nil
-	}
-	if info != nil && (info.Presence == wc.PresenceExcluded || info.Presence == wc.PresenceServerExcluded) {
-		return m.skip(name, '!')
-	}
-	if info == nil || info.Schedule == wc.ScheduleDelete || info.Presence == wc.PresenceNotPresent {
-		reason := "missing"
-		switch {
-		case info != nil && info.Schedule == wc.ScheduleDelete:
-			reason = "deleted"
-			if info.MovedTo != "" && info.OperationDepth > 1 && info.CopyFromPath != "" {
-				reason = "moved-away"
-			}
-		case stat != nil:
-			return m.skip(name, '~')
-		case name != ".":
-			parent, err := database.Info(ctx, filepath.Dir(local))
-			if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
-				return err
-			}
-			if parent != nil && (parent.Depth == svn.DepthEmpty || parent.Depth == svn.DepthFiles && before.kind == svn.NodeDir) {
-				return m.skip(name, '!')
-			}
-		}
-		return conflict(reason, action, before.kind)
-	}
-	if stat == nil {
-		return m.skip(name, '!')
-	}
-	special := stat.Mode()&os.ModeSymlink != 0 && len(info.WorkingProperties[props.Special]) != 0
-	if stat.IsDir() != (info.Kind == svn.NodeDir) || !stat.IsDir() && !stat.Mode().IsRegular() && !special {
-		return m.skip(name, '~')
-	}
-	if info.Kind != before.kind {
-		reason := "obstructed"
-		if info.Schedule == wc.ScheduleAdd || info.Schedule == wc.ScheduleReplace {
-			reason = "added"
-		}
-		return conflict(reason, action, info.Kind)
-	}
-	kw := props.KeywordContext{Author: info.ChangedAuthor, Basename: filepath.Base(local), Date: info.ChangedDate, Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL}
-	contract := func(mine []byte) ([]byte, error) {
-		spec := info.WorkingProperties[props.Keywords]
-		if len(spec) == 0 || special {
-			return mine, nil
-		}
-		var contracted bytes.Buffer
-		err := props.Translate(bytes.NewReader(mine), &contracted, "", props.ParseKeywords(string(spec), kw), false, true)
-		return contracted.Bytes(), err
-	}
-	readMine := func() ([]byte, error) {
-		if contents, ok := m.dryContents[name]; ok {
-			return contents, nil
-		}
-		if special {
-			target, err := os.Readlink(local)
-			return props.EncodeSpecial(target), err
-		}
-		return os.ReadFile(local)
-	}
-	if after.kind == svn.NodeNone {
-		if name == "." && before.kind != svn.NodeFile {
-			return svn.ErrClientNotReadyToMerge
-		}
-		if !options.Force && before.kind == svn.NodeDir {
-			if err := m.checkDirDelete(ctx, name, info.Path); err != nil {
-				if errors.Is(err, svn.ErrClientModified) {
-					return conflict("edited", "deleted", before.kind)
-				}
-				return err
-			}
-		}
-		if !options.Force && before.kind == svn.NodeFile {
-			mine, err := readMine()
-			if err != nil {
-				return err
-			}
-			mine, err = contract(mine)
-			if err != nil {
-				return err
-			}
-			if !bytes.Equal(mine, before.content) || !sameDeleteProps(info.WorkingProperties, before.properties) {
-				return conflict("edited", "deleted", before.kind)
-			}
-		}
-		if !options.DryRun {
-			// merge.c:merge_file_deleted compares with the left source, not BASE.
-			// A matching file may be a local add from an earlier merge range.
-			if err := database.Delete(ctx, local, wc.DeleteOptions{Force: options.Force || before.kind == svn.NodeFile}); err != nil {
-				if errors.Is(err, svn.ErrClientModified) {
-					return conflict("edited", "deleted", before.kind)
-				}
-				return err
-			}
-		}
-		m.deleted[name] = true
-		m.notify(notify.Notify{Action: notify.ActionUpdateDelete, Path: local, Kind: before.kind})
-		return nil
-	}
-	event := notify.Notify{Action: notify.ActionUpdateUpdate, Path: local, Kind: before.kind}
-	if before.kind == svn.NodeFile && !bytes.Equal(before.content, after.content) {
-		mine, err := readMine()
-		if err != nil {
+	return slices.ContainsFunc(p.current[path.Join(n.source, n.name)], func(r mergeinfo.Range) bool {
+		return !r.Inheritable && r.Start <= n.start && r.End >= n.end
+	})
+}
+
+// absent handles a node that neither side may read. An absent editor entry is
+// unreadable, not a deletion.
+func (n *mergeNode) absent(ctx context.Context) error {
+	// When both sides are inaccessible we cannot install an override on the child.
+	parent := n.paths[path.Dir(n.name)]
+	if parent != nil && parent.excludedChild {
+		info, err := n.db.Info(ctx, n.local)
+		if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
 			return err
 		}
-		eol := string(info.WorkingProperties[props.EOLStyle])
-		binary := props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType]))
-		if binary {
-			eol = ""
-		}
-		working := mine
-		mine, err = contract(mine)
-		if err != nil {
-			return err
-		}
-		if style := string(after.properties[props.EOLStyle]); !binary && style != "" && eol != style && eol == string(before.properties[props.EOLStyle]) {
-			eol = style
-			if err := internaldiff3.TranslateEOL(eol, &mine); err != nil {
-				return err
-			}
-		}
-		if err := internaldiff3.TranslateEOL(eol, &before.content, &after.content); err != nil {
-			return err
-		}
-		var merged internaldiff3.Result
-		if binary && !bytes.Equal(mine, before.content) {
-			merged = internaldiff3.Result{Contents: mine, Conflicted: !bytes.Equal(mine, after.content)}
-		} else {
-			ext := database.ConflictExtension(local)
-			favor := internaldiff3.Markers
-			switch options.Accept {
-			case wc.ConflictMineConflict:
-				favor = internaldiff3.Mine
-			case wc.ConflictTheirsConflict:
-				favor = internaldiff3.Theirs
-			}
-			mineLabel, leftLabel, rightLabel := ".working"+ext, ".merge-left.r"+revisionString(leftRevision)+ext, ".merge-right.r"+revisionString(rightRevision)+ext
-			external := options.ExternalDiff3 != "" && !binary && !bytes.Equal(mine, before.content)
-			if external {
-				merged, err = internaldiff3.External(ctx, options.ExternalDiff3, mine, before.content, after.content, mineLabel, leftLabel, rightLabel)
-				if err != nil {
-					return err
-				}
-			}
-			if !external || merged.Conflicted && favor != internaldiff3.Markers {
-				var mergeErr error
-				merged, mergeErr = internaldiff3.MergeWithFavorContext(ctx, before.content, mine, after.content, mineLabel, leftLabel, rightLabel, diff.Options{IgnoreAllSpace: options.IgnoreAllSpace, IgnoreEOL: options.IgnoreEOL, IgnoreSpaceChange: options.IgnoreSpaceChange}, favor)
-				if mergeErr != nil {
-					return fmt.Errorf("merge file contents: %w", mergeErr)
-				}
-			}
-		}
-		if merged.Conflicted {
-			if err := internaldiff3.TranslateEOL(eol, &merged.Contents); err != nil {
-				return err
-			}
-		}
-		event.ContentState = 'U'
-		// merge.c:2205-2233 checks WC modifications, not just the left source.
-		if bytes.Equal(mine, merged.Contents) && !merged.Conflicted {
-			event.ContentState = 0
-		} else if info.Schedule == wc.ScheduleAdd && !info.Copied || info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)) {
-			event.ContentState = 'G'
-		}
-		if merged.Conflicted {
-			event.ContentState = 'C'
-			switch options.Accept {
-			case wc.ConflictWorking:
-				merged.Contents = mine
-			case wc.ConflictBase:
-				merged.Contents = before.content
-			case wc.ConflictMine:
-				merged.Contents = mine
-			case wc.ConflictTheirs:
-				merged.Contents = after.content
-			case wc.ConflictPostpone:
-				if options.DryRun {
-					break
-				}
-				if err := database.RecordTextConflictWithSources(ctx, local, before.content, mine, after.content, m.left.child(name, before.kind), m.right.child(name, after.kind)); err != nil {
-					return err
-				}
-			}
-		}
-		spec := info.WorkingProperties[props.Keywords]
-		if bytes.Equal(spec, before.properties[props.Keywords]) {
-			spec = after.properties[props.Keywords]
-		}
-		if len(spec) > 0 && !special {
-			var expanded bytes.Buffer
-			if err := props.Translate(bytes.NewReader(merged.Contents), &expanded, "", props.ParseKeywords(string(spec), kw), true, true); err != nil {
-				return err
-			}
-			merged.Contents = expanded.Bytes()
-		}
-		if options.DryRun {
-			if m.dryContents == nil {
-				m.dryContents = make(map[string][]byte)
-			}
-			m.dryContents[name] = merged.Contents
-		} else if !bytes.Equal(working, merged.Contents) {
-			if special {
-				if !merged.Conflicted || options.Accept == wc.ConflictTheirs || options.Accept == wc.ConflictBase {
-					target, err := props.DecodeSpecial(merged.Contents)
-					if err != nil {
-						return err
-					}
-					dir, err := os.MkdirTemp(filepath.Join(database.RootPath(), ".svn", "tmp"), "link-")
-					if err != nil {
-						return err
-					}
-					defer func() { _ = os.RemoveAll(dir) }()
-					link := filepath.Join(dir, "link")
-					if err := os.Symlink(target, link); err != nil {
-						return err
-					}
-					if err := os.Rename(link, local); err != nil {
-						return err
-					}
-				}
-			} else if err := os.WriteFile(local, merged.Contents, 0o644); err != nil { //nolint:gosec // working-copy merged file respects user umask
-				return err
-			}
+		excluded := info != nil && (info.Presence == wc.PresenceServerExcluded || info.Presence == wc.PresenceExcluded)
+		parent.inheritable = parent.inheritable && !excluded
+		if excluded && n.touched != nil {
+			n.touched["/"+path.Dir(n.name)] = true
 		}
 	}
-	kept, err := m.filterIncoming(ctx, info, before.properties, after.properties)
+	n.blocked[n.name] = "absent"
+	n.notify(notify.Notify{Action: notify.ActionSkip, Path: n.local, ContentState: '!'})
+	return nil
+}
+
+func (n *mergeNode) mergeinfoChanged() bool {
+	old, was := n.before.properties[props.Mergeinfo]
+	next, now := n.after.properties[props.Mergeinfo]
+	return was != now || !bytes.Equal(old, next)
+}
+
+func (n *mergeNode) recordOnly(ctx context.Context) error {
+	if n.before.kind == svn.NodeNone || n.after.kind == svn.NodeNone || !n.mergeinfoChanged() {
+		return nil
+	}
+	info, err := n.db.Info(ctx, n.local)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	// A filtered property update is still operative when the result matches BASE.
-	if kept && m.cousin != nil {
-		event.PropertyState = 'U'
+	if info.Kind != n.before.kind || info.Conflict != nil || info.Schedule == wc.ScheduleDelete {
+		return n.skip(n.name, 'C')
 	}
-	if !equalProps(before.properties, after.properties) {
-		event.PropertyState, err = m.applyMergedProperties(ctx, name, local, before.properties, after.properties)
-		if err != nil {
-			return err
-		}
+	if _, err = n.filterIncoming(ctx, info, n.before.properties, n.after.properties); err != nil {
+		return err
 	}
-	if !special && before.kind == svn.NodeFile && event.PropertyState == 'U' && event.ContentState == 0 && !bytes.Equal(before.properties[props.EOLStyle], after.properties[props.EOLStyle]) {
-		mine, err := os.ReadFile(local)
-		if err != nil {
-			return err
-		}
-		if info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)) {
-			event.ContentState = 'G'
-		}
-		if eol := string(after.properties[props.EOLStyle]); eol != "" && !options.DryRun {
-			translated := mine
-			if err := internaldiff3.TranslateEOL(eol, &translated); err != nil {
-				return err
-			}
-			if !bytes.Equal(mine, translated) {
-				if err := os.WriteFile(local, translated, 0o644); err != nil { //nolint:gosec // working-copy merged file respects user umask
-					return err
-				}
-			}
-		}
-	}
-	if parent := m.paths[path.Dir(name)]; options.Depth != svn.DepthFiles && name != "." && parent != nil && parent.nonInheritable && event.PropertyState == 'U' && !bytes.Equal(before.properties[props.Mergeinfo], after.properties[props.Mergeinfo]) {
-		event.PropertyState = 'G'
-	}
-	m.trackMergeinfo(name, before.properties, after.properties, event.PropertyState)
-	// One rollback drive reports a deletion, not intermediate pristine edits.
-	if p := m.paths[name]; p != nil && p.created > m.driveEnd && m.start > m.end && event.ContentState == 'U' && event.PropertyState == 0 && m.end >= p.created {
+	if equalProps(n.before.properties, n.after.properties) {
 		return nil
 	}
-	if event.ContentState != 0 || event.PropertyState != 0 {
-		m.notify(event)
+	state, err := n.applyMergedProperties(ctx, n.name, n.local, n.before.properties, n.after.properties)
+	if err != nil {
+		return err
+	}
+	n.trackMergeinfo(n.name, n.before.properties, n.after.properties, state)
+	n.notify(notify.Notify{Action: notify.ActionUpdateUpdate, Path: n.local, PropertyState: state})
+	return nil
+}
+
+// locate finds the working node. It returns false if the change was skipped.
+func (n *mergeNode) locate(ctx context.Context) (bool, error) {
+	if err := n.followMissing(ctx); err != nil {
+		return false, err
+	}
+	for parent := n.name; parent != "."; parent = path.Dir(parent) {
+		if to := n.redirects[parent]; to != "" {
+			n.local = filepath.Join(to, filepath.FromSlash(strings.TrimPrefix(n.name, parent)))
+			break
+		}
+	}
+	missing, err := n.missingParent()
+	if err != nil {
+		return false, err
+	}
+	if missing != "" {
+		return false, n.skip(missing, '!')
+	}
+	info, err := n.db.InfoIncludingConflicts(ctx, n.local)
+	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
+		return false, err
+	}
+	n.info = info
+	if info != nil && info.Conflict != nil && !n.reviving && !n.added[n.name] {
+		return false, n.skip(n.name, 'C')
+	}
+	n.stat, err = lstatIfExists(n.local)
+	return err == nil, err
+}
+
+// missingParent returns the nearest parent that is not a directory on disk, or
+// an empty string.
+func (n *mergeNode) missingParent() (string, error) {
+	for parent, dir := path.Dir(n.name), filepath.Dir(n.local); parent != "."; parent, dir = path.Dir(parent), filepath.Dir(dir) {
+		if n.options.DryRun && n.added[parent] {
+			continue
+		}
+		stat, err := lstatIfExists(dir)
+		if err != nil {
+			return "", err
+		}
+		if stat == nil || !stat.IsDir() {
+			return parent, nil
+		}
+	}
+	return "", nil
+}
+
+// followMissing offers the former location of a missing directory.
+func (n *mergeNode) followMissing(ctx context.Context) error {
+	if n.options.FollowMove == nil || !n.single || !n.sameRepository || n.start >= n.end || n.before.kind != svn.NodeDir || n.after.kind != svn.NodeDir || n.name == "." {
+		return nil
+	}
+	if _, err := os.Lstat(n.local); !errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if _, err := n.db.InfoIncludingConflicts(ctx, n.local); !errors.Is(err, svn.ErrWCPathNotFound) {
+		return nil
+	}
+	return n.followMove(ctx, n.name, n.local)
+}
+
+func (n *mergeNode) conflict(ctx context.Context, reason, action string, kind svn.NodeKind) error {
+	n.blocked[n.name] = reason
+	if !n.options.DryRun {
+		if err := n.recordConflict(ctx, reason, action); err != nil {
+			return err
+		}
+	}
+	n.notify(notify.Notify{Action: notify.ActionTreeConflict, Path: n.local, Kind: kind})
+	return nil
+}
+
+func (n *mergeNode) recordConflict(ctx context.Context, reason, action string) error {
+	right := n.right.child(n.name, n.after.kind)
+	// A blocked delete hides the following add of a replacement.
+	if action == "deleted" {
+		incoming, err := n.base.CheckPath(ctx, right.Path, right.Revision)
+		if err != nil {
+			return err
+		}
+		if incoming == svn.NodeFile || incoming == svn.NodeDir {
+			action, right.Kind = "replaced", incoming
+		}
+	}
+	return n.db.RecordMergeTreeConflict(ctx, n.local, reason, action, n.left.child(n.name, n.before.kind), right)
+}
+
+// obstruction returns the tree conflict reason for a versioned node in the way.
+func (n *mergeNode) obstruction() string {
+	if n.info.Schedule == wc.ScheduleAdd || n.info.Schedule == wc.ScheduleReplace {
+		return "added"
+	}
+	return "obstructed"
+}
+
+func (n *mergeNode) add(ctx context.Context) error {
+	if n.options.DryRun && (n.replacing || n.added[path.Dir(n.name)]) {
+		n.info, n.stat = nil, nil
+	}
+	existingDir := n.stat != nil && n.stat.IsDir() && n.after.kind == svn.NodeDir
+	if n.info != nil && n.info.Schedule != wc.ScheduleDelete && n.info.Presence != wc.PresenceNotPresent {
+		if n.stat == nil {
+			return n.skip(n.name, '!')
+		}
+		return n.conflict(ctx, n.obstruction(), "added", n.info.Kind)
+	}
+	if n.stat != nil && !existingDir {
+		return n.skip(n.name, '~')
+	}
+	if !n.options.DryRun {
+		if err := n.install(ctx, existingDir); err != nil {
+			return err
+		}
+		if err := n.recordAdded(ctx); err != nil {
+			return err
+		}
+	}
+	n.added[n.name] = true
+	n.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: n.local, Kind: n.after.kind})
+	return nil
+}
+
+// install creates the added node on disk and schedules it as a copy of the
+// source or, if that is not possible, as a plain addition.
+func (n *mergeNode) install(ctx context.Context, existingDir bool) error {
+	source := n.right.child(n.name, n.after.kind)
+	copyNode, err := n.canCopy(existingDir)
+	if err != nil {
+		return err
+	}
+	var entry *svn.Dirent
+	if copyNode {
+		entry, err = n.readCopySource(ctx, source)
+		if err != nil {
+			return err
+		}
+	}
+	if err = n.create(existingDir); err != nil {
+		return err
+	}
+	if copyNode {
+		return n.db.AddMergeCopy(ctx, n.local, source, *entry, n.after.properties, n.after.content)
+	}
+	if err = n.db.Add(ctx, n.local, wc.AddOptions{Depth: svn.DepthEmpty, NoIgnore: true, Force: n.info != nil && n.info.Schedule == wc.ScheduleDelete}); err != nil {
+		return err
+	}
+	if len(n.after.properties) == 0 {
+		return nil
+	}
+	_, err = n.applyMergedProperties(ctx, n.name, n.local, nil, n.after.properties)
+	return err
+}
+
+// canCopy reports whether the addition can record its source. Never commit
+// unseen children by copying a shallow or obstructed tree.
+func (n *mergeNode) canCopy(existingDir bool) (bool, error) {
+	if !n.sameRepository || n.after.kind != svn.NodeFile && n.options.Depth != svn.DepthInfinity && n.options.Depth != svn.DepthUnknown {
+		return false, nil
+	}
+	if !existingDir {
+		return true, nil
+	}
+	children, err := os.ReadDir(n.local)
+	if err != nil {
+		return false, fmt.Errorf("read merge target: %w", err)
+	}
+	return len(children) == 0, nil
+}
+
+func (n *mergeNode) readCopySource(ctx context.Context, source wc.ConflictVersion) (*svn.Dirent, error) {
+	entry, err := n.base.Stat(ctx, source.Path, source.Revision)
+	if err != nil {
+		return nil, err
+	}
+	if entry == nil || entry.Kind != source.Kind {
+		return nil, svn.ErrFSNotFound
+	}
+	if source.Kind == svn.NodeDir {
+		_, _, p, err := n.base.GetDir(ctx, source.Path, source.Revision, 0)
+		if err != nil {
+			return nil, err
+		}
+		n.after.properties = regularProps(p)
+	}
+	return entry, nil
+}
+
+func (n *mergeNode) create(existingDir bool) error {
+	if n.after.kind == svn.NodeDir {
+		if existingDir {
+			return nil
+		}
+		if err := os.Mkdir(n.local, 0o755); err != nil { //nolint:gosec // working-copy directory respects user umask
+			return fmt.Errorf("create merged directory: %w", err)
+		}
+		return nil
+	}
+	f, err := os.OpenFile(n.local, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644) //nolint:gosec // working-copy merged file respects umask
+	if err != nil {
+		return fmt.Errorf("create merged file: %w", err)
+	}
+	_, err = f.Write(n.after.content)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("write merged file: %w", err)
+	}
+	return nil
+}
+
+// recordAdded remembers in which revisions an added subtree existed, if it
+// needs mergeinfo of its own.
+func (n *mergeNode) recordAdded(ctx context.Context) error {
+	if n.paths == nil || n.start >= n.end && n.cousin == nil {
+		return nil
+	}
+	parent := n.paths[path.Dir(n.name)]
+	_, explicit := n.after.properties[props.Mergeinfo]
+	record := explicit || parent != nil && (parent.nonInheritable || n.cousin != nil && n.options.Depth == svn.DepthFiles)
+	if !record && (parent == nil || !parent.excludedChild) {
+		return nil
+	}
+	start := n.start
+	if n.cousin != nil {
+		start = n.cousin.Ancestor
+	}
+	history, err := n.nameHistory(ctx, n.right.child(n.name, n.after.kind).Path, start)
+	if err != nil {
+		return err
+	}
+	if n.addedHistory == nil {
+		n.addedHistory = make(map[string]mergeinfo.Rangelist)
+	}
+	n.addedHistory[n.name] = history
+	if record {
+		n.newMergeinfo = append(n.newMergeinfo, n.name)
+	}
+	return nil
+}
+
+func (n *mergeNode) action() string {
+	if n.after.kind == svn.NodeNone {
+		return "deleted"
+	}
+	return "edited"
+}
+
+// checkTarget reports whether an edit or deletion can go ahead. Otherwise it
+// has handled the change.
+func (n *mergeNode) checkTarget(ctx context.Context) (bool, error) {
+	info, stat := n.info, n.stat
+	if n.added[n.name] && n.before.kind == svn.NodeDir && n.after.kind == svn.NodeDir {
+		return false, n.editAddedDir(ctx)
+	}
+	if n.options.DryRun && n.added[n.name] {
+		return false, nil
+	}
+	if info != nil && (info.Presence == wc.PresenceExcluded || info.Presence == wc.PresenceServerExcluded) {
+		return false, n.skip(n.name, '!')
+	}
+	if info == nil || info.Schedule == wc.ScheduleDelete || info.Presence == wc.PresenceNotPresent {
+		return false, n.missing(ctx)
+	}
+	if stat == nil {
+		return false, n.skip(n.name, '!')
+	}
+	n.special = stat.Mode()&os.ModeSymlink != 0 && len(info.WorkingProperties[props.Special]) != 0
+	if stat.IsDir() != (info.Kind == svn.NodeDir) || !stat.IsDir() && !stat.Mode().IsRegular() && !n.special {
+		return false, n.skip(n.name, '~')
+	}
+	if info.Kind != n.before.kind {
+		return false, n.conflict(ctx, n.obstruction(), n.action(), info.Kind)
+	}
+	return true, nil
+}
+
+func (n *mergeNode) editAddedDir(ctx context.Context) error {
+	if n.options.DryRun || n.info != nil && n.info.Copied && equalProps(n.info.WorkingProperties, n.after.properties) {
+		return nil
+	}
+	_, err := n.applyMergedProperties(ctx, n.name, n.local, n.before.properties, n.after.properties)
+	return err
+}
+
+func (n *mergeNode) missing(ctx context.Context) error {
+	reason := "missing"
+	switch {
+	case n.info != nil && n.info.Schedule == wc.ScheduleDelete:
+		reason = "deleted"
+		if n.info.MovedTo != "" && n.info.OperationDepth > 1 && n.info.CopyFromPath != "" {
+			reason = "moved-away"
+		}
+	case n.stat != nil:
+		return n.skip(n.name, '~')
+	case n.name != ".":
+		parent, err := n.db.Info(ctx, filepath.Dir(n.local))
+		if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
+			return err
+		}
+		if parent != nil && (parent.Depth == svn.DepthEmpty || parent.Depth == svn.DepthFiles && n.before.kind == svn.NodeDir) {
+			return n.skip(n.name, '!')
+		}
+	}
+	return n.conflict(ctx, reason, n.action(), n.before.kind)
+}
+
+func (n *mergeNode) keywords(spec []byte) props.KeywordValues {
+	info := n.info
+	return props.ParseKeywords(string(spec), props.KeywordContext{Author: info.ChangedAuthor, Basename: filepath.Base(n.local), Date: info.ChangedDate, Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL})
+}
+
+// contract returns the working text with unexpanded keywords.
+func (n *mergeNode) contract(mine []byte) ([]byte, error) {
+	spec := n.info.WorkingProperties[props.Keywords]
+	if len(spec) == 0 || n.special {
+		return mine, nil
+	}
+	var contracted bytes.Buffer
+	err := props.Translate(bytes.NewReader(mine), &contracted, "", n.keywords(spec), false, true)
+	return contracted.Bytes(), err
+}
+
+func (n *mergeNode) readMine() ([]byte, error) {
+	if contents, ok := n.dryContents[n.name]; ok {
+		return contents, nil
+	}
+	if n.special {
+		target, err := os.Readlink(n.local)
+		if err != nil {
+			return nil, fmt.Errorf("read merge target: %w", err)
+		}
+		return props.EncodeSpecial(target), nil
+	}
+	return readMergeTarget(n.local)
+}
+
+func readMergeTarget(local string) ([]byte, error) {
+	contents, err := os.ReadFile(local) //nolint:gosec // versioned path inside the working copy
+	if err != nil {
+		return nil, fmt.Errorf("read merge target: %w", err)
+	}
+	return contents, nil
+}
+
+func (n *mergeNode) delete(ctx context.Context) error {
+	if n.name == "." && n.before.kind != svn.NodeFile {
+		return svn.ErrClientNotReadyToMerge
+	}
+	err := n.checkDelete(ctx)
+	if err == nil && !n.options.DryRun {
+		// merge.c:merge_file_deleted compares with the left source, not BASE.
+		// A matching file may be a local add from an earlier merge range.
+		err = n.db.Delete(ctx, n.local, wc.DeleteOptions{Force: n.options.Force || n.before.kind == svn.NodeFile})
+	}
+	if errors.Is(err, svn.ErrClientModified) {
+		return n.conflict(ctx, "edited", "deleted", n.before.kind)
+	}
+	if err != nil {
+		return err
+	}
+	n.deleted[n.name] = true
+	n.notify(notify.Notify{Action: notify.ActionUpdateDelete, Path: n.local, Kind: n.before.kind})
+	return nil
+}
+
+// checkDelete returns ErrClientModified if the target differs from the left source.
+func (n *mergeNode) checkDelete(ctx context.Context) error {
+	if n.options.Force {
+		return nil
+	}
+	if n.before.kind == svn.NodeDir {
+		return n.checkDirDelete(ctx, n.name, n.info.Path)
+	}
+	if n.before.kind != svn.NodeFile {
+		return nil
+	}
+	mine, err := n.readMine()
+	if err != nil {
+		return err
+	}
+	mine, err = n.contract(mine)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(mine, n.before.content) || !sameDeleteProps(n.info.WorkingProperties, n.before.properties) {
+		return svn.ErrClientModified
+	}
+	return nil
+}
+
+func (n *mergeNode) edit(ctx context.Context) error {
+	event := notify.Notify{Action: notify.ActionUpdateUpdate, Path: n.local, Kind: n.before.kind}
+	var err error
+	if n.before.kind == svn.NodeFile && !bytes.Equal(n.before.content, n.after.content) {
+		event.ContentState, err = n.mergeText(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	event.PropertyState, err = n.mergeProperties(ctx)
+	if err != nil {
+		return err
+	}
+	if n.before.kind == svn.NodeFile && event.PropertyState == 'U' && event.ContentState == 0 {
+		event.ContentState, err = n.changeEOL()
+		if err != nil {
+			return err
+		}
+	}
+	parent := n.paths[path.Dir(n.name)]
+	if parent != nil && parent.nonInheritable && n.options.Depth != svn.DepthFiles && n.name != "." && event.PropertyState == 'U' && !bytes.Equal(n.before.properties[props.Mergeinfo], n.after.properties[props.Mergeinfo]) {
+		event.PropertyState = 'G'
+	}
+	n.trackMergeinfo(n.name, n.before.properties, n.after.properties, event.PropertyState)
+	if event.ContentState == 0 && event.PropertyState == 0 || n.rolledBack(event) {
+		return nil
+	}
+	n.notify(event)
+	return nil
+}
+
+// rolledBack reports whether the edit precedes a deletion. One rollback drive
+// reports a deletion, not intermediate pristine edits.
+func (n *mergeNode) rolledBack(event notify.Notify) bool {
+	p := n.paths[n.name]
+	return p != nil && p.created > n.driveEnd && n.start > n.end && event.ContentState == 'U' && event.PropertyState == 0 && n.end >= p.created
+}
+
+func (n *mergeNode) mergeProperties(ctx context.Context) (byte, error) {
+	kept, err := n.filterIncoming(ctx, n.info, n.before.properties, n.after.properties)
+	if err != nil {
+		return 0, err
+	}
+	if !equalProps(n.before.properties, n.after.properties) {
+		return n.applyMergedProperties(ctx, n.name, n.local, n.before.properties, n.after.properties)
+	}
+	// A filtered property update is still operative when the result matches BASE.
+	if kept && n.cousin != nil {
+		return 'U', nil
+	}
+	return 0, nil
+}
+
+// changeEOL rewrites an otherwise unchanged text for a new svn:eol-style and
+// returns its state.
+func (n *mergeNode) changeEOL() (byte, error) {
+	if n.special || bytes.Equal(n.before.properties[props.EOLStyle], n.after.properties[props.EOLStyle]) {
+		return 0, nil
+	}
+	mine, err := readMergeTarget(n.local)
+	if err != nil {
+		return 0, err
+	}
+	state := byte(0)
+	if n.info.Checksum != nil && !n.info.Checksum.Equal(svn.Sum(n.info.Checksum.Kind, mine)) {
+		state = 'G'
+	}
+	eol := string(n.after.properties[props.EOLStyle])
+	if eol == "" || n.options.DryRun {
+		return state, nil
+	}
+	translated := mine
+	if err := internaldiff3.TranslateEOL(eol, &translated); err != nil {
+		return 0, err
+	}
+	if bytes.Equal(mine, translated) {
+		return state, nil
+	}
+	return state, writeMergeTarget(n.local, translated)
+}
+
+func writeMergeTarget(local string, contents []byte) error {
+	if err := os.WriteFile(local, contents, 0o644); err != nil { //nolint:gosec // working-copy merged file respects user umask
+		return fmt.Errorf("write merge target: %w", err)
+	}
+	return nil
+}
+
+// mergeText merges the text change into the working file and returns its state.
+func (n *mergeNode) mergeText(ctx context.Context) (byte, error) {
+	working, err := n.readMine()
+	if err != nil {
+		return 0, err
+	}
+	mine, err := n.contract(working)
+	if err != nil {
+		return 0, err
+	}
+	binary := props.IsBinaryMIMEType(string(n.info.WorkingProperties[props.MIMEType]))
+	eol, err := n.normalizeEOL(&mine, binary)
+	if err != nil {
+		return 0, err
+	}
+	merged, err := n.mergeContents(ctx, mine, binary)
+	if err != nil {
+		return 0, err
+	}
+	if merged.Conflicted {
+		if err := internaldiff3.TranslateEOL(eol, &merged.Contents); err != nil {
+			return 0, err
+		}
+	}
+	state := n.textState(mine, merged)
+	if merged.Conflicted {
+		if err := n.resolveText(ctx, mine, &merged); err != nil {
+			return 0, err
+		}
+	}
+	if err := n.expand(&merged); err != nil {
+		return 0, err
+	}
+	return state, n.store(working, merged)
+}
+
+// normalizeEOL gives all three texts the line endings of the working file, or
+// those of an incoming svn:eol-style change, and returns that style.
+func (n *mergeNode) normalizeEOL(mine *[]byte, binary bool) (string, error) {
+	eol := string(n.info.WorkingProperties[props.EOLStyle])
+	if binary {
+		eol = ""
+	}
+	if style := string(n.after.properties[props.EOLStyle]); !binary && style != "" && eol != style && eol == string(n.before.properties[props.EOLStyle]) {
+		eol = style
+		if err := internaldiff3.TranslateEOL(eol, mine); err != nil {
+			return "", err
+		}
+	}
+	return eol, internaldiff3.TranslateEOL(eol, &n.before.content, &n.after.content)
+}
+
+func (n *mergeNode) mergeContents(ctx context.Context, mine []byte, binary bool) (internaldiff3.Result, error) {
+	before, after, options := n.before.content, n.after.content, n.options
+	modified := !bytes.Equal(mine, before)
+	if binary && modified {
+		return internaldiff3.Result{Contents: mine, Conflicted: !bytes.Equal(mine, after)}, nil
+	}
+	ext := n.db.ConflictExtension(n.local)
+	favor := internaldiff3.Markers
+	switch options.Accept { //nolint:exhaustive // only these choices apply to single hunks
+	case wc.ConflictMineConflict:
+		favor = internaldiff3.Mine
+	case wc.ConflictTheirsConflict:
+		favor = internaldiff3.Theirs
+	}
+	mineLabel, leftLabel, rightLabel := ".working"+ext, ".merge-left.r"+revisionString(n.start)+ext, ".merge-right.r"+revisionString(n.end)+ext
+	if options.ExternalDiff3 != "" && !binary && modified {
+		merged, err := internaldiff3.External(ctx, options.ExternalDiff3, mine, before, after, mineLabel, leftLabel, rightLabel)
+		if err != nil || !merged.Conflicted || favor == internaldiff3.Markers {
+			return merged, err
+		}
+	}
+	merged, err := internaldiff3.MergeWithFavorContext(ctx, before, mine, after, mineLabel, leftLabel, rightLabel, diff.Options{IgnoreAllSpace: options.IgnoreAllSpace, IgnoreEOL: options.IgnoreEOL, IgnoreSpaceChange: options.IgnoreSpaceChange}, favor)
+	if err != nil {
+		return merged, fmt.Errorf("merge file contents: %w", err)
+	}
+	return merged, nil
+}
+
+func (n *mergeNode) textState(mine []byte, merged internaldiff3.Result) byte {
+	if merged.Conflicted {
+		return 'C'
+	}
+	if bytes.Equal(mine, merged.Contents) {
+		return 0
+	}
+	// merge.c:2205-2233 checks WC modifications, not just the left source.
+	info := n.info
+	if info.Schedule == wc.ScheduleAdd && !info.Copied || info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)) {
+		return 'G'
+	}
+	return 'U'
+}
+
+// resolveText applies the chosen resolution to a text conflict or records it.
+func (n *mergeNode) resolveText(ctx context.Context, mine []byte, merged *internaldiff3.Result) error {
+	switch n.options.Accept {
+	case wc.ConflictWorking, wc.ConflictMine:
+		merged.Contents = mine
+	case wc.ConflictBase:
+		merged.Contents = n.before.content
+	case wc.ConflictTheirs:
+		merged.Contents = n.after.content
+	case wc.ConflictPostpone:
+		if !n.options.DryRun {
+			return n.db.RecordTextConflictWithSources(ctx, n.local, n.before.content, mine, n.after.content, n.left.child(n.name, n.before.kind), n.right.child(n.name, n.after.kind))
+		}
+	case wc.ConflictMineConflict, wc.ConflictTheirsConflict:
+	}
+	return nil
+}
+
+// expand inserts keyword values, using an incoming svn:keywords unless it was
+// changed locally.
+func (n *mergeNode) expand(merged *internaldiff3.Result) error {
+	spec := n.info.WorkingProperties[props.Keywords]
+	if bytes.Equal(spec, n.before.properties[props.Keywords]) {
+		spec = n.after.properties[props.Keywords]
+	}
+	if len(spec) == 0 || n.special {
+		return nil
+	}
+	var expanded bytes.Buffer
+	if err := props.Translate(bytes.NewReader(merged.Contents), &expanded, "", n.keywords(spec), true, true); err != nil {
+		return err
+	}
+	merged.Contents = expanded.Bytes()
+	return nil
+}
+
+func (n *mergeNode) store(working []byte, merged internaldiff3.Result) error {
+	if n.options.DryRun {
+		if n.dryContents == nil {
+			n.dryContents = make(map[string][]byte)
+		}
+		n.dryContents[n.name] = merged.Contents
+		return nil
+	}
+	if bytes.Equal(working, merged.Contents) {
+		return nil
+	}
+	if !n.special {
+		return writeMergeTarget(n.local, merged.Contents)
+	}
+	if merged.Conflicted && n.options.Accept != wc.ConflictTheirs && n.options.Accept != wc.ConflictBase {
+		return nil
+	}
+	return replaceSymlink(filepath.Join(n.db.RootPath(), ".svn", "tmp"), n.local, merged.Contents)
+}
+
+func replaceSymlink(tempDir, local string, contents []byte) error {
+	target, err := props.DecodeSpecial(contents)
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(tempDir, "link-")
+	if err != nil {
+		return fmt.Errorf("create symlink directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		return fmt.Errorf("create merged symlink: %w", err)
+	}
+	if err := os.Rename(link, local); err != nil {
+		return fmt.Errorf("install merged symlink: %w", err)
 	}
 	return nil
 }
@@ -1067,7 +1337,7 @@ func (m *mergeDriver) checkDirDelete(ctx context.Context, name, local string) er
 	err := m.db.Status(ctx, local, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true, NoIgnore: true}, func(s *wc.Status) error {
 		rel, err := filepath.Rel(local, s.Path)
 		if err != nil {
-			return err
+			return fmt.Errorf("deleted path: %w", err)
 		}
 		rel = filepath.ToSlash(rel)
 		if s.NodeStatus != wc.StatusNormal || s.Conflicted || s.Switched || expected[rel] != s.Kind {
@@ -1078,34 +1348,9 @@ func (m *mergeDriver) checkDirDelete(ctx context.Context, name, local string) er
 		if err != nil {
 			return err
 		}
-		src := path.Join(m.left.Path, name, rel)
-		var left svn.Props
-		switch s.Kind {
-		case svn.NodeDir:
-			entries, _, p, err := m.base.GetDir(ctx, src, m.start, svn.DirentKind)
-			if err != nil {
-				return err
-			}
-			left = p
-			for _, entry := range entries {
-				expected[path.Join(rel, entry.Path)] = entry.Kind
-			}
-		case svn.NodeFile:
-			var buf bytes.Buffer
-			_, p, err := m.base.GetFile(ctx, src, m.start, &buf, true)
-			if err != nil {
-				return err
-			}
-			left = p
-			mine, err := os.ReadFile(s.Path)
-			if err != nil {
-				return err
-			}
-			if !bytes.Equal(mine, buf.Bytes()) {
-				return svn.ErrClientModified
-			}
-		default:
-			return svn.ErrClientModified
+		left, err := m.compareLeft(ctx, path.Join(m.left.Path, name, rel), rel, s, expected)
+		if err != nil {
+			return err
 		}
 		if !sameDeleteProps(info.WorkingProperties, regularProps(left)) {
 			return svn.ErrClientModified
@@ -1116,6 +1361,34 @@ func (m *mergeDriver) checkDirDelete(ctx context.Context, name, local string) er
 		return svn.ErrClientModified
 	}
 	return err
+}
+
+// compareLeft returns the properties of src in the left source. It adds the
+// children of a directory to expected and compares the text of a file.
+func (m *mergeDriver) compareLeft(ctx context.Context, src, rel string, s *wc.Status, expected map[string]svn.NodeKind) (svn.Props, error) {
+	if s.Kind == svn.NodeDir {
+		entries, _, p, err := m.base.GetDir(ctx, src, m.start, svn.DirentKind)
+		for _, entry := range entries {
+			expected[path.Join(rel, entry.Path)] = entry.Kind
+		}
+		return p, err
+	}
+	if s.Kind != svn.NodeFile {
+		return nil, svn.ErrClientModified
+	}
+	var buf bytes.Buffer
+	_, p, err := m.base.GetFile(ctx, src, m.start, &buf, true)
+	if err != nil {
+		return nil, err
+	}
+	mine, err := readMergeTarget(s.Path)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(mine, buf.Bytes()) {
+		return nil, svn.ErrClientModified
+	}
+	return p, nil
 }
 
 func (m *mergeDriver) applyMergedProperties(ctx context.Context, rel, targetPath string, before, after svn.Props) (byte, error) {
