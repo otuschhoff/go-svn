@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1137,7 +1138,7 @@ func (m *mergeDriver) mergeUpdateNode(ctx context.Context, name, local string, i
 		}
 		event.ContentState = state
 	}
-	if err := m.mergeUpdateProperties(ctx, name, local, info, special, before, after, &event); err != nil {
+	if err := m.mergeUpdateProperties(ctx, name, local, info, before, after, &event); err != nil {
 		return err
 	}
 	m.trackMergeinfo(name, before.properties, after.properties, event.PropertyState)
@@ -1151,7 +1152,7 @@ func (m *mergeDriver) mergeUpdateNode(ctx context.Context, name, local string, i
 	return nil
 }
 
-func (m *mergeDriver) mergeUpdateProperties(ctx context.Context, name, local string, info *wc.Info, special bool, before, after diffNode, event *notify.Notify) error {
+func (m *mergeDriver) mergeUpdateProperties(ctx context.Context, name, local string, info *wc.Info, before, after diffNode, event *notify.Notify) error {
 	kept, err := m.filterIncoming(ctx, info, before.properties, after.properties)
 	if err != nil {
 		return err
@@ -1165,13 +1166,6 @@ func (m *mergeDriver) mergeUpdateProperties(ctx context.Context, name, local str
 		if err != nil {
 			return err
 		}
-	}
-	if !special && before.kind == svn.NodeFile && event.PropertyState == 'U' && event.ContentState == 0 && !bytes.Equal(before.properties[props.EOLStyle], after.properties[props.EOLStyle]) {
-		state, eolErr := m.retranslateEOLOnly(local, info, after.properties)
-		if eolErr != nil {
-			return eolErr
-		}
-		event.ContentState = state
 	}
 	if parent := m.paths[path.Dir(name)]; m.options.Depth != svn.DepthFiles && name != "." && parent != nil && parent.nonInheritable && event.PropertyState == 'U' && !bytes.Equal(before.properties[props.Mergeinfo], after.properties[props.Mergeinfo]) {
 		event.PropertyState = 'G'
@@ -1189,26 +1183,44 @@ func (m *mergeDriver) mergeFileContents(ctx context.Context, name, local string,
 	if err != nil {
 		return 0, err
 	}
-	eol, binary := resolveMergeEOL(info, before, after)
-	if !binary && eol != string(info.WorkingProperties[props.EOLStyle]) {
-		if err = internaldiff3.TranslateEOL(eol, &mine); err != nil {
-			return 0, err
-		}
-	}
-	if err = internaldiff3.TranslateEOL(eol, &before.content, &after.content); err != nil {
-		return 0, err
-	}
-	merged, err := m.runThreeWayMerge(ctx, local, binary, mine, before.content, after.content)
+	style, changed, binary := mergeEOLStyle(info, before, after)
+	modified, err := textModified(info, mine)
 	if err != nil {
 		return 0, err
 	}
-	if merged.Conflicted {
-		if err = internaldiff3.TranslateEOL(eol, &merged.Contents); err != nil {
+	mineStyle, leftStyle := "", ""
+	if !special && !binary {
+		mineStyle = style
+	}
+	// libsvn_wc/merge.c:maybe_update_target_eols. The left text has the old line ends.
+	if changed {
+		leftStyle = style
+	}
+	if err = errors.Join(internaldiff3.TranslateEOL(mineStyle, &mine), internaldiff3.TranslateEOL(leftStyle, &before.content)); err != nil {
+		return 0, err
+	}
+	// libsvn_wc/merge.c:merge_file_trivial.
+	if bytes.Equal(mine, after.content) || bytes.Equal(before.content, after.content) && bytes.Equal(mine, before.content) {
+		return 0, nil
+	}
+	merged := internaldiff3.Result{Contents: after.content}
+	if !bytes.Equal(mine, before.content) {
+		if merged, err = m.runThreeWayMerge(ctx, local, binary, mine, before.content, after.content); err != nil {
 			return 0, err
 		}
 	}
-	state, err := m.resolveFileConflict(ctx, name, local, info, mine, before, after, &merged)
+	// Like svn, compare with the working file, in which the keywords are expanded.
+	if !merged.Conflicted && bytes.Equal(merged.Contents, working) {
+		return 0, nil
+	}
+	state, err := m.resolveFileConflict(ctx, name, local, modified, mine, before, after, &merged)
 	if err != nil {
+		return 0, err
+	}
+	if special {
+		style = ""
+	}
+	if err = internaldiff3.TranslateEOL(style, &merged.Contents); err != nil {
 		return 0, err
 	}
 	merged.Contents, err = expandMergedKeywords(merged.Contents, info, before, after, kw, special)
@@ -1221,16 +1233,36 @@ func (m *mergeDriver) mergeFileContents(ctx context.Context, name, local string,
 	return state, nil
 }
 
-func resolveMergeEOL(info *wc.Info, before, after diffNode) (string, bool) {
-	eol := string(info.WorkingProperties[props.EOLStyle])
-	binary := props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType]))
-	if binary {
-		return "", true
+// textModified compares the text without expanded keywords, in the line ends of the
+// working properties, with the pristine text.
+func textModified(info *wc.Info, mine []byte) (bool, error) {
+	if info.Schedule == wc.ScheduleAdd && !info.Copied {
+		return true, nil
 	}
-	if style := string(after.properties[props.EOLStyle]); style != "" && eol != style && eol == string(before.properties[props.EOLStyle]) {
-		return style, false
+	if info.Checksum == nil {
+		return false, nil
 	}
-	return eol, false
+	mine = bytes.Clone(mine)
+	if err := internaldiff3.TranslateEOL(string(info.WorkingProperties[props.EOLStyle]), &mine); err != nil {
+		return false, err
+	}
+	return !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)), nil
+}
+
+// libsvn_wc/merge.c:detranslate_wc_file. A style set by the merge replaces that of the file.
+func mergeEOLStyle(info *wc.Info, before, after diffNode) (string, bool, bool) {
+	incoming := func(name string) string {
+		if value := after.properties[name]; !bytes.Equal(value, before.properties[name]) {
+			return string(value)
+		}
+		return ""
+	}
+	mime := cmp.Or(incoming(props.MIMEType), string(info.WorkingProperties[props.MIMEType]))
+	binary := props.IsBinaryMIMEType(mime)
+	if style := incoming(props.EOLStyle); style != "" {
+		return style, true, binary
+	}
+	return string(info.WorkingProperties[props.EOLStyle]), false, binary
 }
 
 func (m *mergeDriver) runThreeWayMerge(ctx context.Context, local string, binary bool, mine, left, right []byte) (internaldiff3.Result, error) {
@@ -1273,12 +1305,9 @@ func mergeFavor(accept wc.ConflictChoice) internaldiff3.Favor {
 	}
 }
 
-func (m *mergeDriver) resolveFileConflict(ctx context.Context, name, local string, info *wc.Info, mine []byte, before, after diffNode, merged *internaldiff3.Result) (byte, error) {
+func (m *mergeDriver) resolveFileConflict(ctx context.Context, name, local string, modified bool, mine []byte, before, after diffNode, merged *internaldiff3.Result) (byte, error) {
 	state := byte('U')
-	// merge.c:2205-2233 checks WC modifications, not just the left source.
-	if bytes.Equal(mine, merged.Contents) && !merged.Conflicted {
-		state = 0
-	} else if info.Schedule == wc.ScheduleAdd && !info.Copied || info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)) {
+	if modified {
 		state = 'G'
 	}
 	if !merged.Conflicted {
@@ -1357,31 +1386,6 @@ func (m *mergeDriver) replaceMergedSymlink(local string, merged internaldiff3.Re
 		return fmt.Errorf("replace merge symlink %s: %w", local, err)
 	}
 	return nil
-}
-
-func (m *mergeDriver) retranslateEOLOnly(local string, info *wc.Info, afterProps svn.Props) (byte, error) {
-	mine, err := os.ReadFile(local) //nolint:gosec // local is a validated working-copy path
-	if err != nil {
-		return 0, fmt.Errorf("read merge file for EOL translation %s: %w", local, err)
-	}
-	state := byte(0)
-	if info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)) {
-		state = 'G'
-	}
-	eol := string(afterProps[props.EOLStyle])
-	if eol == "" || m.options.DryRun {
-		return state, nil
-	}
-	translated := mine
-	if err := internaldiff3.TranslateEOL(eol, &translated); err != nil {
-		return 0, err
-	}
-	if !bytes.Equal(mine, translated) {
-		if err := os.WriteFile(local, translated, mergeFileMode); err != nil { //nolint:gosec // local is a validated working-copy path
-			return 0, fmt.Errorf("write EOL-translated file %s: %w", local, err)
-		}
-	}
-	return state, nil
 }
 
 func sameDeleteProps(working, left svn.Props) bool {
@@ -1471,7 +1475,7 @@ func (m *mergeDriver) applyMergedProperties(ctx context.Context, rel, targetPath
 	}
 	var conflicted []string
 	state := byte('U')
-	for name := range names {
+	for _, name := range slices.Sorted(maps.Keys(names)) {
 		if m.options.RecordOnly && name != props.Mergeinfo {
 			continue
 		}
@@ -1505,7 +1509,8 @@ func (m *mergeDriver) applyOneMergedProperty(ctx context.Context, targetPath, na
 	if m.options.DryRun {
 		return nil
 	}
-	return m.db.SetProperty(ctx, targetPath, name, value, m.options.Force)
+	// The combination was valid in the source; svn does not check it either.
+	return m.db.SetProperty(ctx, targetPath, name, value, true)
 }
 
 func resolveMergedPropertyValue(name string, info *wc.Info, before, after svn.Props, options MergeOptions) ([]byte, byte, bool) {

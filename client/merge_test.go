@@ -577,8 +577,8 @@ func TestMergeEditor(t *testing.T) {
 		if err := c.Merge(ctx, url+"/src", root, opts); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := os.ReadFile(file); err != nil || string(got) != "second\r\nlocal\r\n" { //nolint:gosec // the test names the file
-			t.Fatalf("translated %q %v", got, err)
+		if got, err := os.ReadFile(file); err != nil || string(got) != "second\nlocal\n" { //nolint:gosec // the test names the file
+			t.Fatalf("a property change rewrote the text: %q %v", got, err)
 		}
 	})
 	for _, mode := range []string{"origin", "absent-dir", "versioned", "delete-edited"} {
