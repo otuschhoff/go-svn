@@ -68,7 +68,7 @@ func TestUpgradeEntries(t *testing.T) {
 			if err := c.Upgrade(ctx, root); !errors.Is(err, svn.ErrWCUnsupportedFormat) {
 				t.Fatalf("pending log: %v", err)
 			}
-			if data, _ := os.ReadFile(filepath.Join(admin, "entries")); string(data) != entries {
+			if data, _ := os.ReadFile(filepath.Join(admin, "entries")); string(data) != entries { //nolint:gosec // the test names the file
 				t.Fatal("failed conversion changed entries")
 			}
 			if err := os.Remove(filepath.Join(admin, "log")); err != nil {
@@ -80,13 +80,13 @@ func TestUpgradeEntries(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(admin, "legacy")); !os.IsNotExist(err) {
 				t.Fatalf("obsolete admin backup: %v", err)
 			}
-			if data, _ := os.ReadFile(filepath.Join(root, "f")); string(data) != "edited" {
+			if data, _ := os.ReadFile(filepath.Join(root, "f")); string(data) != "edited" { //nolint:gosec // the test names the file
 				t.Fatal("local edit lost")
 			}
 			if err := c.Revert(ctx, filepath.Join(root, "f"), wc.RevertOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			if data, _ := os.ReadFile(filepath.Join(root, "f")); string(data) != "base" {
+			if data, _ := os.ReadFile(filepath.Join(root, "f")); string(data) != "base" { //nolint:gosec // the test names the file
 				t.Fatal("wrong migrated pristine")
 			}
 		})
@@ -102,19 +102,21 @@ func TestUpgradeSQLite(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := db.DatabasePath()
-	db.Close()
+	if closeErr := db.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
 	sqlDB, err := sql.Open("sqlite", name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sqlDB.Close()
+	defer func() { _ = sqlDB.Close() }()
 	if _, err = sqlDB.Exec(`ALTER TABLE NODES DROP COLUMN inherited_props; PRAGMA user_version=29;
  INSERT INTO actual_node(wc_id,local_relpath,parent_relpath,conflict_old,conflict_working,conflict_new) VALUES(1,'f','','f.r1','f.mine','f.r2');
  INSERT INTO work_queue(work) VALUES(X'2829')`); err != nil {
 		t.Fatal(err)
 	}
 	c := client.New(nil)
-	if err := c.Upgrade(ctx, root); !errors.Is(err, svn.ErrWCCleanupRequired) {
+	if err = c.Upgrade(ctx, root); !errors.Is(err, svn.ErrWCCleanupRequired) {
 		t.Fatalf("pending work: %v", err)
 	}
 	if _, err = sqlDB.Exec("DELETE FROM work_queue"); err != nil {

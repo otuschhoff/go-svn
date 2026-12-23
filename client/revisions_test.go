@@ -32,13 +32,13 @@ func TestInfoResolvesURLAndWorkingCopyRevisions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := root.ChangeProp(ctx, "custom:root", []byte("value")); err != nil {
+	if err = root.ChangeProp(ctx, "custom:root", []byte("value")); err != nil {
 		t.Fatal(err)
 	}
-	if err := root.Close(ctx); err != nil {
+	if err = root.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := editor.CloseEdit(ctx); err != nil {
+	if err = editor.CloseEdit(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -52,11 +52,11 @@ func TestInfoResolvesURLAndWorkingCopyRevisions(t *testing.T) {
 	}
 
 	working := filepath.Join(t.TempDir(), "working")
-	if _, err := instance.Checkout(ctx, rootURL, working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+	if _, err = instance.Checkout(ctx, rootURL, working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
 	var layout []client.LayoutItem
-	if err := instance.Layout(ctx, working, func(i client.LayoutItem) error { layout = append(layout, i); return nil }); err != nil || len(layout) != 1 || layout[0].URL != rootURL || layout[0].Revision != 1 || layout[0].Depth != svn.DepthInfinity {
+	if err = instance.Layout(ctx, working, func(i client.LayoutItem) error { layout = append(layout, i); return nil }); err != nil || len(layout) != 1 || layout[0].URL != rootURL || layout[0].Revision != 1 || layout[0].Depth != svn.DepthInfinity {
 		t.Fatal(layout, err)
 	}
 	wcInfo, err := instance.Info(ctx, working, client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionBase}})
@@ -90,13 +90,13 @@ func TestInfoTracesImplicitPegAcrossMove(t *testing.T) {
 	rootURL := repository.URL()
 	instance := client.New(nil)
 	revprops := func(message string) svn.Props { return svn.Props{"svn:log": []byte(message)} }
-	if _, err := instance.Mucc(ctx, rootURL, []client.Action{
+	if _, err = instance.Mucc(ctx, rootURL, []client.Action{
 		{Kind: client.ActionMkdir, Path: "trunk"},
 		{Kind: client.ActionPut, Path: "trunk/old", Content: []byte("content\n")},
 	}, client.MuccOptions{RevisionProperties: revprops("seed")}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := instance.MoveURL(ctx, rootURL, rootURL+"/trunk/old", "trunk/new", 1, svn.NodeFile, revprops("move")); err != nil {
+	if _, err = instance.MoveURL(ctx, rootURL, rootURL+"/trunk/old", "trunk/new", 1, svn.NodeFile, revprops("move")); err != nil {
 		t.Fatal(err)
 	}
 	oldURL := rootURL + "/trunk/old"
@@ -105,7 +105,7 @@ func TestInfoTracesImplicitPegAcrossMove(t *testing.T) {
 		t.Fatalf("historical URL info=%#v error=%v", urlInfo, err)
 	}
 	working := filepath.Join(t.TempDir(), "working")
-	if _, err := instance.Checkout(ctx, rootURL+"/trunk", working, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
 	wcInfo, err := instance.Info(ctx, filepath.Join(working, "new"), client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionPrevious}})

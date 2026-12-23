@@ -19,7 +19,7 @@ func ExampleClient_Checkout() {
 	if err != nil {
 		return
 	}
-	defer os.RemoveAll(directory)
+	defer func() { _ = os.RemoveAll(directory) }()
 	repository, err := repos.Create(ctx, filepath.Join(directory, "repository"), repos.CreateOptions{})
 	if err != nil {
 		return
@@ -40,7 +40,7 @@ func ExampleClient_Checkout() {
 	if err != nil {
 		return
 	}
-	contents, err := os.ReadFile(filepath.Join(destination, "readme.txt"))
+	contents, err := os.ReadFile(filepath.Join(destination, "readme.txt")) //nolint:gosec // the test names the file
 	if err != nil {
 		return
 	}

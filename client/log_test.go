@@ -22,7 +22,7 @@ func TestMergedLogMarkers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dump.Close()
-	if err := repo.Load(ctx, dump, repos.LoadOptions{}); err != nil {
+	if err = repo.Load(ctx, dump, repos.LoadOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	c := client.New(nil)

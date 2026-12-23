@@ -99,7 +99,7 @@ func TestPatchMalformedHeader(t *testing.T) {
 func FuzzPatch(f *testing.F) {
 	f.Add("--- x\n+++ x\n@@ -1 +1 @@\n-x\n+y\n")
 	f.Add("diff --git a/a b/a\nGIT binary patch\nliteral 1\nA!!!!!\n")
-	f.Fuzz(func(t *testing.T, s string) {
+	f.Fuzz(func(_ *testing.T, s string) {
 		for _, reverse := range []bool{false, true} {
 			patches, _ := parsePatch(s, PatchOptions{ReverseDiff: reverse, IgnoreWhitespace: true})
 			for _, p := range patches {

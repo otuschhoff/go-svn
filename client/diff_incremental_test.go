@@ -31,7 +31,7 @@ func TestWorkingPairPatchLimit(t *testing.T) {
 	}
 	checkout := func() client.DiffTarget {
 		dir := filepath.Join(t.TempDir(), "wc")
-		if _, err := c.Checkout(ctx, repo.URL(), dir, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		if _, err = c.Checkout(ctx, repo.URL(), dir, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 			t.Fatal(err)
 		}
 		return client.DiffTarget{Target: dir, Revision: svn.Revision{Kind: svn.RevisionWorking}}
@@ -45,7 +45,7 @@ func TestWorkingPairPatchLimit(t *testing.T) {
 			t.Fatal(writeErr)
 		}
 		var stage bytes.Buffer
-		err := c.Diff(ctx, left, right, diffSink(func(p []byte) (int, error) {
+		err = c.Diff(ctx, left, right, diffSink(func(p []byte) (int, error) {
 			if len(p) > limit-stage.Len() {
 				return 0, tooLarge
 			}

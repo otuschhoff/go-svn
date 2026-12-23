@@ -36,21 +36,21 @@ func TestCheckoutProcessesDirectoryExternals(t *testing.T) {
 	}
 
 	working := filepath.Join(t.TempDir(), "working")
-	if _, err := instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	contents, err := os.ReadFile(filepath.Join(working, "vendor", "library", "file"))
+	contents, err := os.ReadFile(filepath.Join(working, "vendor", "library", "file")) //nolint:gosec // the test names the file
 	if err != nil || string(contents) != "external\n" {
 		t.Fatalf("external contents = %q, error = %v", contents, err)
 	}
-	if _, err := os.Stat(filepath.Join(working, "vendor", "library", ".svn", "wc.db")); err != nil {
+	if _, err = os.Stat(filepath.Join(working, "vendor", "library", ".svn", "wc.db")); err != nil {
 		t.Fatalf("external is not a nested working copy: %v", err)
 	}
 	fileInfo, err := instance.Info(ctx, filepath.Join(working, "external-file"), client.InfoOptions{})
 	if err != nil || fileInfo.WorkingCopy == nil || !fileInfo.WorkingCopy.FileExternal {
 		t.Fatalf("file external info = %#v, error = %v", fileInfo, err)
 	}
-	contents, err = os.ReadFile(filepath.Join(working, "external-file"))
+	contents, err = os.ReadFile(filepath.Join(working, "external-file")) //nolint:gosec // the test names the file
 	if err != nil || string(contents) != "external\n" {
 		t.Fatalf("file external contents = %q, error = %v", contents, err)
 	}
@@ -60,7 +60,7 @@ func TestCheckoutProcessesDirectoryExternals(t *testing.T) {
 		if err := instance.CopyURLToWC(ctx, rootURL+"/trunk", dst, svn.Revision{}, false); err != nil {
 			t.Fatal(err)
 		}
-		if data, err := os.ReadFile(filepath.Join(dst, "vendor", "library", "file")); err != nil || string(data) != "external\n" {
+		if data, err := os.ReadFile(filepath.Join(dst, "vendor", "library", "file")); err != nil || string(data) != "external\n" { //nolint:gosec // the test names the file
 			t.Fatalf("copied external %q: %v", data, err)
 		}
 	})
@@ -82,7 +82,7 @@ func TestCheckoutProcessesDirectoryExternals(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(lib, "file")); !os.IsNotExist(err) {
 			t.Fatalf("external still present: %v", err)
 		}
-		if data, err := os.ReadFile(filepath.Join(lib, "private")); err != nil || string(data) != "keep" {
+		if data, err := os.ReadFile(filepath.Join(lib, "private")); err != nil || string(data) != "keep" { //nolint:gosec // the test names the file
 			t.Fatalf("lost private file: %v", err)
 		}
 	})
@@ -137,7 +137,7 @@ func TestCheckoutProcessesDirectoryExternals(t *testing.T) {
 		if _, err := instance.Update(ctx, w, 3, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 			t.Fatal(err)
 		}
-		if data, err := os.ReadFile(file); err != nil || string(data) != "normal" {
+		if data, err := os.ReadFile(file); err != nil || string(data) != "normal" { //nolint:gosec // the test names the file
 			t.Fatalf("ordinary file %q: %v", data, err)
 		}
 	})
@@ -197,7 +197,7 @@ func TestExportProcessesAndIgnoresExternals(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{filepath.Join("vendor", "file"), "file-external"} {
-		contents, err := os.ReadFile(filepath.Join(destination, name))
+		contents, err := os.ReadFile(filepath.Join(destination, name)) //nolint:gosec // the test names the file
 		if err != nil || string(contents) != "external\n" {
 			t.Fatalf("exported external %s = %q, error = %v", name, contents, err)
 		}

@@ -36,22 +36,22 @@ func TestPatchWorkingCopy(t *testing.T) {
 	}
 	check := func(path, want string) {
 		t.Helper()
-		if data, err := os.ReadFile(path); err != nil || string(data) != want {
-			t.Fatalf("%s: %q, %v", path, data, err)
+		if data, readErr := os.ReadFile(path); readErr != nil || string(data) != want { //nolint:gosec // the test names the file
+			t.Fatalf("%s: %q, %v", path, data, readErr)
 		}
 	}
 	apply := func(options client.PatchOptions) {
 		t.Helper()
-		if err := c.Patch(ctx, patch, root, options); err != nil {
+		if err = c.Patch(ctx, patch, root, options); err != nil {
 			t.Fatal(err)
 		}
 	}
 	write("--- /dev/null\n+++ file\n@@ -0,0 +1 @@\n+before\n")
-	if err := c.Patch(ctx, patch, root, client.PatchOptions{Strip: 2}); !errors.Is(err, svn.ErrClientPatchBadStripCount) {
+	if err = c.Patch(ctx, patch, root, client.PatchOptions{Strip: 2}); !errors.Is(err, svn.ErrClientPatchBadStripCount) {
 		t.Fatalf("strip: %v", err)
 	}
 	apply(client.PatchOptions{DryRun: true})
-	if _, err := os.Lstat(file); !os.IsNotExist(err) {
+	if _, err = os.Lstat(file); !os.IsNotExist(err) {
 		t.Fatalf("dry run created file: %v", err)
 	}
 	apply(client.PatchOptions{})
