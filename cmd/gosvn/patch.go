@@ -18,7 +18,7 @@ func (cmd *command) patch(ctx context.Context, args []string) error {
 	flags.BoolVar(&o.ReverseDiff, "reverse-diff", false, "apply in reverse")
 	flags.BoolVar(&o.IgnoreWhitespace, "ignore-whitespace", false, "ignore whitespace when matching")
 	if err := flags.Parse(args); err != nil {
-		return err
+		return fmt.Errorf("parse patch flags: %w", err)
 	}
 	if flags.NArg() < 1 || flags.NArg() > 2 {
 		return fmt.Errorf("patch requires a patch file and optional working copy directory")
@@ -43,7 +43,7 @@ func (cmd *command) patch(ctx context.Context, args []string) error {
 
 func (cmd *command) patchNotify(n notify.Notify) {
 	path := displayPath(n.Path)
-	switch n.Action {
+	switch n.Action { //nolint:exhaustive // other actions report a node state
 	case notify.ActionSkip:
 		switch n.SkipReason {
 		case "missing":

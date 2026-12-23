@@ -1,3 +1,4 @@
+// Command gosvn is a Subversion command-line client.
 package main
 
 import (

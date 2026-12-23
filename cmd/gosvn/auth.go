@@ -27,20 +27,8 @@ func matchesCredential(kind auth.Kind, realm string, p svn.Props, cert *x509.Cer
 		case "password", "passphrase":
 			continue
 		case "ascii_cert":
-			if cert == nil {
-				continue
-			}
-			if apr.Match(pattern, cert.Subject.String()) || apr.Match(pattern, cert.Issuer.String()) {
+			if cert != nil && matchesCertificate(cert, pattern) {
 				return true
-			}
-			folded := strings.ToLower(pattern)
-			if apr.Match(folded, fmt.Sprintf("%x", sha1.Sum(cert.Raw))) {
-				return true
-			}
-			for _, host := range cert.DNSNames {
-				if apr.Match(folded, strings.ToLower(host)) {
-					return true
-				}
 			}
 		default:
 			if apr.Match(pattern, string(value)) {
@@ -51,12 +39,25 @@ func matchesCredential(kind auth.Kind, realm string, p svn.Props, cert *x509.Cer
 	return false
 }
 
+func matchesCertificate(cert *x509.Certificate, pattern string) bool {
+	if apr.Match(pattern, cert.Subject.String()) || apr.Match(pattern, cert.Issuer.String()) {
+		return true
+	}
+	folded := strings.ToLower(pattern)
+	if apr.Match(folded, fmt.Sprintf("%x", sha1.Sum(cert.Raw))) {
+		return true
+	}
+	return slices.ContainsFunc(cert.DNSNames, func(host string) bool {
+		return apr.Match(folded, strings.ToLower(host))
+	})
+}
+
 func (cmd *command) listAuth(ctx context.Context, args []string) error {
 	flags := newFlagSet("auth", cmd.stderr)
 	remove := flags.Bool("remove", false, "delete matches")
 	show := flags.Bool("show-passwords", false, "display secrets")
 	if err := flags.Parse(args); err != nil {
-		return err
+		return fmt.Errorf("parse auth flags: %w", err)
 	}
 	patterns := flags.Args()
 	if *remove && len(patterns) == 0 {
@@ -80,67 +81,89 @@ func (cmd *command) listAuth(ctx context.Context, args []string) error {
 		if *remove {
 			return disk.Clear(kind, realm)
 		}
-		fmt.Fprintln(cmd.stdout, strings.Repeat("-", 72))
-		fmt.Fprintf(cmd.stdout, "Credential kind: %s\nAuthentication realm: %s\n", kind, realm)
-		for _, key := range slices.Sorted(maps.Keys(p)) {
-			value := string(p[key])
-			label := key
-			switch key {
-			case "svn:realmstring":
-				continue
-			case "password", "passphrase":
-				label = strings.ToUpper(key[:1]) + key[1:]
-				if !*show {
-					value = "[not shown]"
-				}
-			case "passtype":
-				label = "Password cache"
-			case "username":
-				label = "Username"
-			case "public_key":
-				label = "Public key"
-			case "failures":
-				bits, err := strconv.ParseUint(value, 10, 32)
-				if err != nil {
-					return err
-				}
-				if bits&uint64(auth.SSLTrustNotYetValid|auth.SSLTrustExpired|auth.SSLTrustCNMismatch|auth.SSLTrustUnknownCA|auth.SSLTrustOther) != 0 {
-					fmt.Fprintln(cmd.stdout, "Automatic certificate validity check failed because:")
-					for _, failure := range []struct {
-						bit     uint64
-						message string
-					}{
-						{uint64(auth.SSLTrustNotYetValid), "The certificate is not yet valid."},
-						{uint64(auth.SSLTrustExpired), "The certificate has expired."},
-						{uint64(auth.SSLTrustCNMismatch), "The certificate's Common Name (hostname) does not match the remote hostname."},
-						{uint64(auth.SSLTrustUnknownCA), "The certificate issuer is unknown."},
-						{uint64(auth.SSLTrustOther), "Unknown verification failure."},
-					} {
-						if bits&failure.bit != 0 {
-							fmt.Fprintln(cmd.stdout, "  "+failure.message)
-						}
-					}
-				}
-				continue
-			case "ascii_cert":
-				if cert != nil {
-					fmt.Fprintf(cmd.stdout, "Subject: %s\nValid from: %s\nValid until: %s\nIssuer: %s\nFingerprint: %x\n", cert.Subject, cert.NotBefore.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"), cert.NotAfter.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"), cert.Issuer, sha1.Sum(cert.Raw))
-					if len(cert.DNSNames) > 0 {
-						fmt.Fprintln(cmd.stdout, "Hostnames:", strings.Join(cert.DNSNames, ", "))
-					}
-				}
-				continue
-			}
-			fmt.Fprintf(cmd.stdout, "%s: %s\n", label, value)
-		}
-		fmt.Fprintln(cmd.stdout)
-		return nil
+		return cmd.printCredential(kind, realm, p, cert, *show)
 	})
 	if err != nil {
 		return err
 	}
+	return cmd.printAuthSummary(dir, count, len(patterns) > 0, *remove)
+}
+
+func (cmd *command) printCredential(kind auth.Kind, realm string, p svn.Props, cert *x509.Certificate, show bool) error {
+	fmt.Fprintln(cmd.stdout, strings.Repeat("-", 72))
+	fmt.Fprintf(cmd.stdout, "Credential kind: %s\nAuthentication realm: %s\n", kind, realm)
+	for _, key := range slices.Sorted(maps.Keys(p)) {
+		value := string(p[key])
+		label := key
+		switch key {
+		case "svn:realmstring":
+			continue
+		case "password", "passphrase":
+			label = strings.ToUpper(key[:1]) + key[1:]
+			if !show {
+				value = "[not shown]"
+			}
+		case "passtype":
+			label = "Password cache"
+		case "username":
+			label = "Username"
+		case "public_key":
+			label = "Public key"
+		case "failures":
+			if err := cmd.printTrustFailures(value); err != nil {
+				return err
+			}
+			continue
+		case "ascii_cert":
+			cmd.printCertificate(cert)
+			continue
+		}
+		fmt.Fprintf(cmd.stdout, "%s: %s\n", label, value)
+	}
+	fmt.Fprintln(cmd.stdout)
+	return nil
+}
+
+func (cmd *command) printTrustFailures(value string) error {
+	bits, err := strconv.ParseUint(value, 10, 32)
+	if err != nil {
+		return fmt.Errorf("parse certificate failures: %w", err)
+	}
+	if bits&uint64(auth.SSLTrustNotYetValid|auth.SSLTrustExpired|auth.SSLTrustCNMismatch|auth.SSLTrustUnknownCA|auth.SSLTrustOther) == 0 {
+		return nil
+	}
+	fmt.Fprintln(cmd.stdout, "Automatic certificate validity check failed because:")
+	for _, failure := range []struct {
+		bit     uint64
+		message string
+	}{
+		{uint64(auth.SSLTrustNotYetValid), "The certificate is not yet valid."},
+		{uint64(auth.SSLTrustExpired), "The certificate has expired."},
+		{uint64(auth.SSLTrustCNMismatch), "The certificate's Common Name (hostname) does not match the remote hostname."},
+		{uint64(auth.SSLTrustUnknownCA), "The certificate issuer is unknown."},
+		{uint64(auth.SSLTrustOther), "Unknown verification failure."},
+	} {
+		if bits&failure.bit != 0 {
+			fmt.Fprintln(cmd.stdout, "  "+failure.message)
+		}
+	}
+	return nil
+}
+
+func (cmd *command) printCertificate(cert *x509.Certificate) {
+	if cert == nil {
+		return
+	}
+	const layout = "2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"
+	fmt.Fprintf(cmd.stdout, "Subject: %s\nValid from: %s\nValid until: %s\nIssuer: %s\nFingerprint: %x\n", cert.Subject, cert.NotBefore.Local().Format(layout), cert.NotAfter.Local().Format(layout), cert.Issuer, sha1.Sum(cert.Raw))
+	if len(cert.DNSNames) > 0 {
+		fmt.Fprintln(cmd.stdout, "Hostnames:", strings.Join(cert.DNSNames, ", "))
+	}
+}
+
+func (cmd *command) printAuthSummary(dir string, count int, filtered, removed bool) error {
 	matching, plural := "", "s"
-	if len(patterns) > 0 {
+	if filtered {
 		if count == 0 {
 			return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Credentials cache in '%s' contains no matching credentials", dir))
 		}
@@ -153,7 +176,7 @@ func (cmd *command) listAuth(ctx context.Context, args []string) error {
 	if count == 1 {
 		plural = ""
 	}
-	if *remove {
+	if removed {
 		fmt.Fprintf(cmd.stdout, "Deleted %d matching credential%s from '%s'\n", count, plural, dir)
 		return nil
 	}

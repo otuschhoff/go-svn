@@ -6,7 +6,7 @@ import (
 )
 
 // svn/svn.c: supported options in help order, after alias expansion.
-var acceptedOptions = map[string]string{
+var acceptedOptions = map[string]string{ //nolint:gochecknoglobals // immutable option table
 	"add":        "targets non-recursive depth quiet force no-ignore auto-props no-auto-props parents",
 	"auth":       "remove show-passwords",
 	"blame":      "revision verbose use-merge-history incremental xml extensions force",
@@ -47,7 +47,7 @@ var acceptedOptions = map[string]string{
 	"version":    "quiet verbose",
 }
 
-var shortOptions = map[byte]string{
+var shortOptions = map[byte]string{ //nolint:gochecknoglobals // immutable option table
 	'h': "help",
 	'm': "message",
 	'q': "quiet",

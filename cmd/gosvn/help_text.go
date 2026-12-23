@@ -83,7 +83,7 @@ const globalHelp = `Global options:
 
 `
 
-var commandHelp = map[string]string{
+var commandHelp = map[string]string{ //nolint:gochecknoglobals // immutable help text
 	"version": `version: Show the program version and available modules.
 usage: svn --version [--quiet | --verbose]`,
 
@@ -1398,7 +1398,7 @@ usage: upgrade [WCPATH[@]...]
 }
 
 // A command-specific description overrides the default for that option.
-var optionHelp = map[string]string{
+var optionHelp = map[string]string{ //nolint:gochecknoglobals,gosec // immutable option descriptions, not credentials
 	"auth remove":       `  --remove                 : remove matching authentication credentials`,
 	"show-passwords":    `  --show-passwords         : show cached passwords`,
 	"cleanup diff3-cmd": `  --diff3-cmd ARG          : deprecated and ignored`,

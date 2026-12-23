@@ -10,7 +10,7 @@ import (
 )
 
 // libsvn_subr/config_keys.inc, in declaration order for tied scores.
-var configKeys = []string{
+var configKeys = []string{ //nolint:gochecknoglobals // immutable list of known option names
 	"http-proxy-host", "http-proxy-port", "http-proxy-username", "http-proxy-password",
 	"http-proxy-exceptions", "http-timeout", "http-compression", "neon-debug-mask",
 	"http-auth-types", "ssl-authority-files", "ssl-trust-default-ca", "ssl-client-cert-file",
@@ -66,24 +66,29 @@ func mostSimilar(value string, choices []string) string {
 		if len(value) > 2*len(choice) {
 			continue
 		}
-		row := make([]int, len(choice)+1)
-		for i := 0; i < len(value); i++ {
-			prev := 0
-			for j := 0; j < len(choice); j++ {
-				above := row[j+1]
-				if value[i] == choice[j] {
-					row[j+1] = prev + 1
-				} else {
-					row[j+1] = max(above, row[j])
-				}
-				prev = above
-			}
-		}
 		total := len(value) + len(choice)
-		s := (2_000_000*row[len(choice)] + total/2) / total
+		s := (2_000_000*commonBytes(value, choice) + total/2) / total
 		if s >= 666667 && s > score {
 			best, score = choice, s
 		}
 	}
 	return best
+}
+
+// commonBytes returns the length of the longest common subsequence.
+func commonBytes(value, choice string) int {
+	row := make([]int, len(choice)+1)
+	for i := 0; i < len(value); i++ {
+		prev := 0
+		for j := 0; j < len(choice); j++ {
+			above := row[j+1]
+			if value[i] == choice[j] {
+				row[j+1] = prev + 1
+			} else {
+				row[j+1] = max(above, row[j])
+			}
+			prev = above
+		}
+	}
+	return row[len(choice)]
 }

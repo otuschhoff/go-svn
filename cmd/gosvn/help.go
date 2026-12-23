@@ -26,27 +26,33 @@ func (cmd *command) help(targets []string) {
 			continue
 		}
 		fmt.Fprintln(cmd.stdout, brand.Replace(body))
-		if options := acceptedOptions[command]; options != "" {
-			fmt.Fprintln(cmd.stdout, "\nValid options:")
-			for option := range strings.FieldsSeq(options) {
-				if option == "x-viewspec" {
-					if !cmd.global.verbose {
-						continue
-					}
-					fmt.Fprintln(cmd.stdout, "\nExperimental options:")
-				}
-				line := optionHelp[command+" "+option]
-				if line == "" {
-					line = optionHelp[option]
-				}
-				fmt.Fprintln(cmd.stdout, brand.Replace(line))
-			}
-		}
+		cmd.printOptions(command, brand)
 		if cmd.global.verbose {
 			fmt.Fprint(cmd.stdout, "\n", globalHelp)
 		} else {
 			fmt.Fprint(cmd.stdout, "\n(Use '-v' to show global and experimental options.)\n\n")
 		}
+	}
+}
+
+func (cmd *command) printOptions(command string, brand *strings.Replacer) {
+	options := acceptedOptions[command]
+	if options == "" {
+		return
+	}
+	fmt.Fprintln(cmd.stdout, "\nValid options:")
+	for option := range strings.FieldsSeq(options) {
+		if option == "x-viewspec" {
+			if !cmd.global.verbose {
+				continue
+			}
+			fmt.Fprintln(cmd.stdout, "\nExperimental options:")
+		}
+		line := optionHelp[command+" "+option]
+		if line == "" {
+			line = optionHelp[option]
+		}
+		fmt.Fprintln(cmd.stdout, brand.Replace(line))
 	}
 }
 

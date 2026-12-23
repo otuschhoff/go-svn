@@ -17,7 +17,7 @@ func readInput(stdin io.Reader, name string) ([]byte, error) {
 	if name == "-" {
 		return io.ReadAll(stdin)
 	}
-	return os.ReadFile(name)
+	return os.ReadFile(name) //nolint:gosec,wrapcheck // the user names the file, and the error repeats its name
 }
 
 func (cmd *command) checkLogSource(ctx context.Context, lock bool) error {
@@ -68,7 +68,7 @@ func (cmd *command) convertText(value string, toEditor bool) (string, error) {
 		if r > limit {
 			return "", svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("Can't convert string using '%s'", encoding))
 		}
-		b.WriteByte(byte(r))
+		b.WriteByte(byte(r)) //nolint:gosec // r is at most limit, which fits a byte
 	}
 	return b.String(), nil
 }
