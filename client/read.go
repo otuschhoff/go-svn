@@ -303,10 +303,10 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 	if err != nil {
 		return err
 	}
-	rev := options.Revision.Kind
-	if rev == svn.RevisionUnspecified {
-		rev = peg.Kind
+	if options.Revision.Kind == svn.RevisionUnspecified {
+		options.Revision = peg
 	}
+	rev := options.Revision.Kind
 	localPeg := !svnpath.IsURL(name) && isWorkingRevision(peg.Kind)
 	if localPeg && (rev == svn.RevisionUnspecified || rev == svn.RevisionBase) {
 		baseErr := client.catBase(ctx, name, destination, options)
