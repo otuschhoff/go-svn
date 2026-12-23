@@ -11,23 +11,27 @@ import (
 	"strings"
 )
 
+// ChecksumKind identifies a digest algorithm used by Subversion.
 type ChecksumKind uint8
 
+// Checksum algorithms, numbered as in svn_checksum_kind_t.
 const (
 	ChecksumMD5 ChecksumKind = iota
 	ChecksumSHA1
 	ChecksumFNV1a32
 )
 
+// Checksum is a digest together with the algorithm that produced it.
 type Checksum struct {
 	Kind   ChecksumKind
 	Digest []byte
 }
 
+// Digests of empty content, one per supported algorithm. Treat them as read-only.
 var (
-	EmptyMD5     = Sum(ChecksumMD5, nil)
-	EmptySHA1    = Sum(ChecksumSHA1, nil)
-	EmptyFNV1a32 = Sum(ChecksumFNV1a32, nil)
+	EmptyMD5     = Sum(ChecksumMD5, nil)     //nolint:gochecknoglobals // Exported API; a digest slice cannot be a constant.
+	EmptySHA1    = Sum(ChecksumSHA1, nil)    //nolint:gochecknoglobals // Exported API; a digest slice cannot be a constant.
+	EmptyFNV1a32 = Sum(ChecksumFNV1a32, nil) //nolint:gochecknoglobals // Exported API; a digest slice cannot be a constant.
 )
 
 func (kind ChecksumKind) String() string {
@@ -43,6 +47,7 @@ func (kind ChecksumKind) String() string {
 	}
 }
 
+// Sum returns the checksum of data. An unknown kind yields a Checksum without a digest.
 func Sum(kind ChecksumKind, data []byte) Checksum {
 	var digest []byte
 	switch kind {
@@ -116,10 +121,12 @@ func checksumSize(kind ChecksumKind) int {
 	}
 }
 
+// Hex returns the digest as lowercase hexadecimal, without a kind prefix.
 func (checksum Checksum) Hex() string { return hex.EncodeToString(checksum.Digest) }
 
 func (checksum Checksum) String() string { return checksum.Hex() }
 
+// Serialize returns the kind-prefixed form that ParseChecksum accepts, such as "$sha1$...".
 func (checksum Checksum) Serialize() string {
 	prefix := "$" + checksum.Kind.String() + "$"
 	if checksum.Kind == ChecksumMD5 {
@@ -128,6 +135,7 @@ func (checksum Checksum) Serialize() string {
 	return prefix + checksum.Hex()
 }
 
+// Equal reports whether both the kinds and the digests match.
 func (checksum Checksum) Equal(other Checksum) bool {
 	return checksum.Kind == other.Kind && bytes.Equal(checksum.Digest, other.Digest)
 }

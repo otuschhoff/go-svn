@@ -1,3 +1,4 @@
+// Command generrors generates the Subversion error code table from svn_error_codes.h.
 package main
 
 import (
@@ -12,8 +13,6 @@ import (
 )
 
 var (
-	headerPath        = flag.String("header", "", "path to svn_error_codes.h")
-	outputPath        = flag.String("output", "", "path to generated Go file")
 	definitionPattern = regexp.MustCompile(`(?s)SVN_ERRDEF\s*\(\s*(SVN_ERR_[A-Z0-9_]+)\s*,\s*([^,]+?)\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+)\)`)
 	stringPattern     = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
 )
@@ -26,6 +25,8 @@ type definition struct {
 }
 
 func main() {
+	headerPath := flag.String("header", "", "path to svn_error_codes.h")
+	outputPath := flag.String("output", "", "path to generated Go file")
 	flag.Parse()
 	if *headerPath == "" || *outputPath == "" {
 		fatalf("both -header and -output are required")
@@ -42,6 +43,7 @@ func main() {
 	if err != nil {
 		fatalf("render: %v", err)
 	}
+	//nolint:gosec // Generated source is world-readable like the rest of the tree.
 	if err := os.WriteFile(*outputPath, generated, 0o644); err != nil {
 		fatalf("write output: %v", err)
 	}
@@ -96,7 +98,7 @@ func parseMessage(value []byte) (string, error) {
 	for _, match := range stringPattern.FindAllSubmatch(value, -1) {
 		part, err := strconv.Unquote(`"` + string(match[1]) + `"`)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("unquote message: %w", err)
 		}
 		message.WriteString(part)
 	}
@@ -119,7 +121,11 @@ func render(definitions []definition) ([]byte, error) {
 		fmt.Fprintf(&output, "\t%s: {%q, %q},\n", definition.goName, definition.cName, definition.message)
 	}
 	output.WriteString("}\n")
-	return format.Source(output.Bytes())
+	source, err := format.Source(output.Bytes())
+	if err != nil {
+		return nil, fmt.Errorf("format generated source: %w", err)
+	}
+	return source, nil
 }
 
 func goName(name string) string {

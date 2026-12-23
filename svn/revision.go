@@ -10,14 +10,20 @@ import (
 
 var errUnsupportedDateFormat = errors.New("unsupported date format")
 
+// Revnum is a repository revision number.
 type Revnum int64
 
+// InvalidRevnum stands for an absent or unspecified revision number.
 const InvalidRevnum Revnum = -1
 
+// IsValid reports whether r can name a revision.
 func (r Revnum) IsValid() bool { return r >= 0 }
 
+// RevisionKind tells how a Revision is specified.
 type RevisionKind uint8
 
+// Revision kinds. RevisionNumber and RevisionDate use the matching Revision field; the others
+// are keywords resolved against a repository or working copy.
 const (
 	RevisionUnspecified RevisionKind = iota
 	RevisionNumber
@@ -29,17 +35,21 @@ const (
 	RevisionHead
 )
 
+// Revision is a revision as given by a user: a number, a date or a keyword.
 type Revision struct {
 	Kind   RevisionKind
 	Number Revnum
 	Date   time.Time
 }
 
+// RevisionRange is a pair of revisions. Start may be younger than End.
 type RevisionRange struct {
 	Start Revision
 	End   Revision
 }
 
+// ParseRevision parses a number with an optional "r" prefix, a "{date}" or a keyword such as
+// HEAD. Keywords are case-insensitive.
 func ParseRevision(value string) (Revision, error) {
 	value = strings.TrimSpace(value)
 	switch strings.ToUpper(value) {
@@ -72,6 +82,7 @@ func ParseRevision(value string) (Revision, error) {
 	return Revision{Kind: RevisionNumber, Number: Revnum(parsed)}, nil
 }
 
+// ParseRevisionRange parses "REV" or "REV:REV". A single revision becomes both ends.
 func ParseRevisionRange(value string) (RevisionRange, error) {
 	separator := revisionRangeSeparator(value)
 	if separator < 0 {

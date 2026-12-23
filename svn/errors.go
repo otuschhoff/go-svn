@@ -7,6 +7,8 @@ import (
 
 //go:generate go run ./internal/generrors -header ../testdata/svn_error_codes.h -output errors_codes.go
 
+// Code is an Apache Subversion or APR error number. It is itself an error, so a bare
+// Code can be returned and matched with errors.Is.
 type Code int32
 
 // Well-known APR/Subversion error codes not present in the generated table.
@@ -30,18 +32,23 @@ func (code Code) Error() string {
 	return code.String()
 }
 
+// DefaultMessage returns the message Subversion associates with code.
 func (code Code) DefaultMessage() string { return code.Error() }
 
+// Error is a Subversion error: a code, an optional message replacing the default one,
+// and an optional cause.
 type Error struct {
 	Code    Code
 	Message string
 	Child   error
 }
 
+// NewError returns an Error without a cause. An empty message selects the default for code.
 func NewError(code Code, message string) *Error {
 	return &Error{Code: code, Message: message}
 }
 
+// Wrap returns an Error caused by child, or nil when child is nil.
 func Wrap(code Code, message string, child error) error {
 	if child == nil {
 		return nil
@@ -49,6 +56,8 @@ func Wrap(code Code, message string, child error) error {
 	return &Error{Code: code, Message: message, Child: child}
 }
 
+// Trace adds an Error with the code of the first *Error in the chain of err and its default
+// message. Errors without one are returned unchanged.
 func Trace(err error) error {
 	if err == nil {
 		return nil
@@ -81,6 +90,7 @@ func (err *Error) Unwrap() error {
 	return err.Child
 }
 
+// Is matches a Code or an *Error with the same code, regardless of message and cause.
 func (err *Error) Is(target error) bool {
 	if err == nil || target == nil {
 		return false
@@ -100,6 +110,8 @@ type errorDefinition struct {
 	message string
 }
 
+// ErrorCode returns the code of the first *Error in the chain of err, or else of the first
+// bare Code. The result is false when there is neither.
 func ErrorCode(err error) (Code, bool) {
 	var svnError *Error
 	if errors.As(err, &svnError) {

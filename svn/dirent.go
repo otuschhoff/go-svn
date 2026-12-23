@@ -2,6 +2,7 @@ package svn
 
 import "time"
 
+// Dirent describes one directory entry. Only the requested DirentFields are meaningful.
 type Dirent struct {
 	Path       string
 	Kind       NodeKind
@@ -12,8 +13,10 @@ type Dirent struct {
 	LastAuthor string
 }
 
+// DirentFields is a bit set selecting the Dirent fields a listing must fill in.
 type DirentFields uint32
 
+// Individual Dirent fields, and DirentAll for every one of them.
 const (
 	DirentKind DirentFields = 1 << iota
 	DirentSize
