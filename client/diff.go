@@ -564,6 +564,22 @@ func safeExternalDiffPath(p string) string {
 	return p
 }
 
+func writeDiffTemp(dir string, content []byte) (string, error) {
+	f, err := os.CreateTemp(dir, "svn-diff-*")
+	if err != nil {
+		return "", fmt.Errorf("create diff temp file: %w", err)
+	}
+	_, err = f.Write(content)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return "", fmt.Errorf("write diff temp file: %w", err)
+	}
+	return f.Name(), nil
+}
+
 // libsvn_subr/io.c: svn_io_run_diff2. Status 1 means differences.
 func (o DiffOptions) externalDiff(ctx context.Context, out io.Writer, left, right string, a, b diffNode) error {
 	if len(o.ExternalDiff) == 0 || o.ExternalDiff[0] == "" {
@@ -579,19 +595,12 @@ func (o DiffOptions) externalDiff(ctx context.Context, out io.Writer, left, righ
 			args = append(args, safeExternalDiffPath(node.workingPath))
 			continue
 		}
-		f, err := os.CreateTemp(o.tempDir, "svn-diff-*")
+		name, err := writeDiffTemp(o.tempDir, node.content)
 		if err != nil {
-			return fmt.Errorf("create diff temp file: %w", err)
+			return err
 		}
-		defer func() { _ = os.Remove(f.Name()) }()
-		_, err = f.Write(node.content)
-		if closeErr := f.Close(); err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			return fmt.Errorf("write diff temp file: %w", err)
-		}
-		args = append(args, safeExternalDiffPath(f.Name()))
+		defer func() { _ = os.Remove(name) }()
+		args = append(args, safeExternalDiffPath(name))
 	}
 	cmd := exec.CommandContext(ctx, o.ExternalDiff[0], args...) //nolint:gosec // ExternalDiff is explicitly caller-trusted
 	cmd.Stdout, cmd.Stderr = out, o.ExternalStderr
@@ -624,15 +633,8 @@ func equalProps(left, right svn.Props) bool {
 }
 
 func emitPropertyDiff(ctx context.Context, output io.Writer, name string, oldProperties, newProperties svn.Props) error {
-	propertyNames := make(map[string]struct{}, len(oldProperties)+len(newProperties))
-	for propertyName := range oldProperties {
-		propertyNames[propertyName] = struct{}{}
-	}
-	for propertyName := range newProperties {
-		propertyNames[propertyName] = struct{}{}
-	}
 	wroteHeader := false
-	for _, propertyName := range slices.Sorted(maps.Keys(propertyNames)) {
+	for _, propertyName := range propertyNames(oldProperties, newProperties) {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("property diff canceled: %w", err)
 		}
@@ -647,22 +649,30 @@ func emitPropertyDiff(ctx context.Context, output io.Writer, name string, oldPro
 			}
 			wroteHeader = true
 		}
-		action := propertyDiffAction(oldExists, newExists)
-		if _, err := fmt.Fprintf(output, "%s: %s\n", action, propertyName); err != nil {
+		if _, err := fmt.Fprintf(output, "%s: %s\n", propertyDiffAction(oldExists, newExists), propertyName); err != nil {
 			return fmt.Errorf("write property diff action: %w", err)
 		}
-		if propertyName == props.Mergeinfo {
-			wrote, err := writeMergeinfoDiff(output, oldValue, newValue)
-			if err != nil {
-				return err
-			}
-			if wrote {
-				continue
-			}
+		if err := emitPropertyValues(ctx, output, propertyName, oldValue, newValue); err != nil {
+			return err
 		}
-		if err := internaldiff.WriteProperty(ctx, output, oldValue, newValue); err != nil {
-			return fmt.Errorf("write property diff: %w", err)
+	}
+	return nil
+}
+
+func propertyNames(left, right svn.Props) []string {
+	names := slices.AppendSeq(slices.Collect(maps.Keys(left)), maps.Keys(right))
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+func emitPropertyValues(ctx context.Context, output io.Writer, name string, oldValue, newValue []byte) error {
+	if name == props.Mergeinfo {
+		if wrote, err := writeMergeinfoDiff(output, oldValue, newValue); err != nil || wrote {
+			return err
 		}
+	}
+	if err := internaldiff.WriteProperty(ctx, output, oldValue, newValue); err != nil {
+		return fmt.Errorf("write property diff: %w", err)
 	}
 	return nil
 }
