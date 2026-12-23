@@ -35,105 +35,45 @@ func (x element) value() ([]byte, error) {
 	return []byte(x.Text), nil
 }
 
+type propertyUpdate struct {
+	XMLName xml.Name `xml:"DAV: propertyupdate"`
+	Ops     []struct {
+		XMLName xml.Name
+		Prop    struct {
+			Items []element `xml:",any"`
+		} `xml:"DAV: prop"`
+	} `xml:",any"`
+}
+
+// propChange sets or, with a nil value, removes a property. cas makes it conditional on old.
+type propChange struct {
+	name       string
+	value, old []byte
+	cas        bool
+}
+
 func (q *request) patch() error {
-	var update struct {
-		XMLName xml.Name `xml:"DAV: propertyupdate"`
-		Ops     []struct {
-			XMLName xml.Name
-			Prop    struct {
-				Items []element `xml:",any"`
-			} `xml:"DAV: prop"`
-		} `xml:",any"`
-	}
+	var update propertyUpdate
 	e := q.decodeProperties(&update)
 	if e != nil || q.started {
 		return e
 	}
-	type change struct {
-		name       string
-		value, old []byte
-		cas        bool
+	changes, e := update.changes()
+	if e != nil {
+		return e
 	}
-	var changes []change
 	var tags strings.Builder
 	status, description := "200 OK", ""
-	for _, op := range update.Ops {
-		if op.XMLName.Space != davxml.DAV || op.XMLName.Local != "set" && op.XMLName.Local != "remove" {
-			return svn.ErrIncorrectParams
-		}
-		for _, x := range op.Prop.Items {
-			c := change{name: davxml.PropertyName(x.XMLName), cas: x.Old != nil}
-			if c.name == "" {
-				return svn.ErrIncorrectParams
-			}
-			if op.XMLName.Local == "set" {
-				c.value, e = x.value()
-				if e != nil {
-					return e
-				}
-				if c.value == nil && !c.cas {
-					return svn.ErrIncorrectParams
-				}
-			}
-			if c.cas {
-				c.old, e = x.Old.value()
-				if e != nil {
-					return e
-				}
-			}
-			// deadprops.c:172-182; libsvn_repos/fs-wrap.c:294-339.
-			if e = repos.ValidateWriteProp(c.name, c.value); e == nil && q.tree != nil && c.name == props.Mergeinfo && c.value != nil {
-				_, e = mergeinfo.Parse(string(c.value))
-				if bytes.IndexByte(c.value, 0) >= 0 {
-					e = svn.ErrMergeinfoParseError
-				}
-			}
-			if e != nil || q.stub() && c.name == "svn:author" {
-				status, description = "500 (status)", "Could not execute PROPPATCH."
-				if code, _ := svn.ErrorCode(e); q.kind == "rev" && code == svn.ErrBadPropertyValue && c.name == props.Date {
-					description = code.Error()
-				}
-			}
-			changes = append(changes, c)
-			wire := davxml.WireName(c.name)
-			prefix := byte('C')
-			if wire.Space == davxml.SVNProp {
-				prefix = 'S'
-			}
-			tags.WriteByte('<')
-			tags.WriteByte(prefix)
-			tags.WriteByte(':')
-			tags.WriteString(wire.Local)
-			tags.WriteString("/>")
-		}
-	}
-	if len(changes) == 0 {
-		return svn.ErrIncorrectParams
-	}
-	// deadprops.c:234-288: only revision properties use the old-value CAS.
 	for _, c := range changes {
-		if description != "" {
-			break
+		if rejection := q.rejectChange(c); rejection != "" {
+			status, description = "500 (status)", rejection
 		}
-		switch {
-		case q.kind == "rev":
-			e = q.ChangeRevProp(q.ctx, q.rev, c.name, c.value, c.old, !c.cas)
-		case q.stub():
-			e = q.txn.ChangeProperty(q.ctx, c.name, c.value)
-		default:
-			e = q.tree.ChangeNodeProp(q.ctx, "/"+q.name, c.name, c.value)
-		}
+		writePropTag(&tags, c.name)
+	}
+	if description == "" {
+		status, description, e = q.applyChanges(changes)
 		if e != nil {
-			// deadprops.c:770-797 returns the detailed revprop error during rollback.
-			code, _ := svn.ErrorCode(e)
-			switch code {
-			case svn.ErrFSPropBasevalueMismatch:
-				status, description = "412 (status)", fmt.Sprintf("revprop '%s' has unexpected value in filesystem", c.name)
-			case svn.ErrReposHookFailure, svn.ErrReposDisabledFeature:
-				status, description = "500 (status)", e.Error()
-			default:
-				return e
-			}
+			return e
 		}
 	}
 	u := publicURI(q.r.URL.Path)
@@ -149,4 +89,111 @@ func (q *request) patch() error {
 	b.WriteString("</D:propstat></D:response></D:multistatus>")
 	q.send(http.StatusMultiStatus, xmlType, b)
 	return nil
+}
+
+func (u *propertyUpdate) changes() ([]propChange, error) {
+	var changes []propChange
+	for _, op := range u.Ops {
+		if op.XMLName.Space != davxml.DAV || op.XMLName.Local != "set" && op.XMLName.Local != "remove" {
+			return nil, svn.ErrIncorrectParams
+		}
+		for _, x := range op.Prop.Items {
+			c, e := x.change(op.XMLName.Local == "set")
+			if e != nil {
+				return nil, e
+			}
+			changes = append(changes, c)
+		}
+	}
+	if len(changes) == 0 {
+		return nil, svn.ErrIncorrectParams
+	}
+	return changes, nil
+}
+
+func (x element) change(set bool) (propChange, error) {
+	c := propChange{name: davxml.PropertyName(x.XMLName), cas: x.Old != nil}
+	if c.name == "" {
+		return c, svn.ErrIncorrectParams
+	}
+	var e error
+	if set {
+		c.value, e = x.value()
+		if e != nil {
+			return c, e
+		}
+		if c.value == nil && !c.cas {
+			return c, svn.ErrIncorrectParams
+		}
+	}
+	if c.cas {
+		c.old, e = x.Old.value()
+	}
+	return c, e
+}
+
+// rejectChange returns the response description for an invalid change, or an empty string.
+func (q *request) rejectChange(c propChange) string {
+	// deadprops.c:172-182; libsvn_repos/fs-wrap.c:294-339.
+	e := repos.ValidateWriteProp(c.name, c.value)
+	if e == nil && q.tree != nil && c.name == props.Mergeinfo && c.value != nil {
+		_, e = mergeinfo.Parse(string(c.value))
+		if bytes.IndexByte(c.value, 0) >= 0 {
+			e = svn.ErrMergeinfoParseError
+		}
+	}
+	if e == nil && (!q.stub() || c.name != "svn:author") {
+		return ""
+	}
+	if code, _ := svn.ErrorCode(e); q.kind == "rev" && code == svn.ErrBadPropertyValue && c.name == props.Date {
+		return code.Error()
+	}
+	return "Could not execute PROPPATCH."
+}
+
+func writePropTag(tags *strings.Builder, name string) {
+	wire := davxml.WireName(name)
+	prefix := byte('C')
+	if wire.Space == davxml.SVNProp {
+		prefix = 'S'
+	}
+	tags.WriteByte('<')
+	tags.WriteByte(prefix)
+	tags.WriteByte(':')
+	tags.WriteString(wire.Local)
+	tags.WriteString("/>")
+}
+
+// applyChanges stops at the first failure. Failures the client can act on become the
+// returned status and description.
+func (q *request) applyChanges(changes []propChange) (string, string, error) {
+	for _, c := range changes {
+		e := q.applyChange(c)
+		if e == nil {
+			continue
+		}
+		// deadprops.c:770-797 returns the detailed revprop error during rollback.
+		code, _ := svn.ErrorCode(e)
+		switch code { //nolint:exhaustive // other errors fail the whole request
+		case svn.ErrFSPropBasevalueMismatch:
+			return "412 (status)", fmt.Sprintf("revprop '%s' has unexpected value in filesystem", c.name), nil
+		case svn.ErrReposHookFailure, svn.ErrReposDisabledFeature:
+			return "500 (status)", e.Error(), nil
+		default:
+			return "", "", e
+		}
+	}
+	return "200 OK", "", nil
+}
+
+func (q *request) applyChange(c propChange) error {
+	switch {
+	case q.kind == "rev":
+		// deadprops.c:234-288: only revision properties use the old-value CAS.
+		return q.ChangeRevProp(q.ctx, q.rev, c.name, c.value, c.old, !c.cas)
+	case q.stub():
+		return q.txn.ChangeProperty(q.ctx, c.name, c.value)
+	default:
+		return q.tree.ChangeNodeProp(q.ctx, "/"+q.name, c.name, c.value)
+	}
 }
