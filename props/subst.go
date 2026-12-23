@@ -68,33 +68,33 @@ func ParseModifiedKeywords(spec string, context KeywordContext) KeywordValues {
 
 func parseKeywords(spec string, context KeywordContext, revision string) KeywordValues {
 	values := make(KeywordValues)
-	dateText := formatKeywordDate(context.Date)
 	for field := range strings.FieldsSeq(spec) {
 		name, format, custom := strings.Cut(field, "=")
 		if custom {
-			values[name] = expandKeywordFormat(format, context, revision, dateText)
+			values[name] = expandKeywordFormat(format, context, revision)
 			continue
 		}
-		addStandardKeywords(values, name, revision, dateText, context)
+		addStandardKeywords(values, name, revision, context)
 	}
 	return values
 }
 
 // libsvn_subr/subst.c enables every spelling in a standard keyword family.
-func addStandardKeywords(values KeywordValues, name, revision, dateText string, context KeywordContext) {
+func addStandardKeywords(values KeywordValues, name, revision string, context KeywordContext) {
 	switch {
 	case strings.EqualFold(name, "Rev") || name == "Revision" || name == "LastChangedRevision":
 		values["Rev"], values["Revision"], values["LastChangedRevision"] = revision, revision, revision
 	case strings.EqualFold(name, "Date") || name == "LastChangedDate":
-		values["Date"], values["LastChangedDate"] = dateText, dateText
+		date := expandKeywordFormat("%D", context, revision)
+		values["Date"], values["LastChangedDate"] = date, date
 	case strings.EqualFold(name, "Author") || name == "LastChangedBy":
 		values["Author"], values["LastChangedBy"] = context.Author, context.Author
 	case strings.EqualFold(name, "URL") || name == "HeadURL":
 		values["URL"], values["HeadURL"] = context.URL, context.URL
 	case strings.EqualFold(name, "Id"):
-		values["Id"] = strings.TrimSpace(context.Basename + " " + revision + " " + dateText + " " + context.Author)
+		values["Id"] = expandKeywordFormat("%b %r %d %a", context, revision)
 	case strings.EqualFold(name, "Header"):
-		values["Header"] = strings.TrimSpace(context.URL + " " + revision + " " + dateText + " " + context.Author)
+		values["Header"] = expandKeywordFormat("%u %r %d %a", context, revision)
 	}
 }
 
@@ -379,11 +379,11 @@ func canonicalEOL(style string) ([]byte, error) {
 	}
 }
 
-func expandKeywordFormat(format string, context KeywordContext, revision, dateText string) string {
+func expandKeywordFormat(format string, context KeywordContext, revision string) string {
 	var result strings.Builder
 	for index := 0; index < len(format); index++ {
 		if format[index] == '%' && index+1 < len(format) {
-			if replacement, ok := keywordFormatSpecifier(format[index+1], context, revision, dateText); ok {
+			if replacement, ok := keywordFormatSpecifier(format[index+1], context, revision); ok {
 				result.WriteString(replacement)
 				index++
 				continue
@@ -394,16 +394,20 @@ func expandKeywordFormat(format string, context KeywordContext, revision, dateTe
 	return result.String()
 }
 
-func keywordFormatSpecifier(code byte, context KeywordContext, revision, dateText string) (string, bool) {
+func keywordFormatSpecifier(code byte, context KeywordContext, revision string) (string, bool) {
 	switch code {
 	case 'a':
 		return context.Author, true
 	case 'b':
 		return context.Basename, true
 	case 'd':
-		return dateText, true
+		return formatKeywordDate(context.Date.UTC(), "2006-01-02 15:04:05Z"), true
 	case 'D':
-		return context.Date.UTC().Format(time.RFC3339), true
+		return formatKeywordDate(context.Date.Local(), "2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"), true
+	case 'H':
+		return expandKeywordFormat("%P %r %d %a", context, revision), true
+	case 'I':
+		return expandKeywordFormat("%b %r %d %a", context, revision), true
 	case 'P':
 		return context.Path, true
 	case 'r':
@@ -421,11 +425,11 @@ func keywordFormatSpecifier(code byte, context KeywordContext, revision, dateTex
 	}
 }
 
-func formatKeywordDate(value time.Time) string {
+func formatKeywordDate(value time.Time, layout string) string {
 	if value.IsZero() {
 		return ""
 	}
-	return value.UTC().Format("2006-01-02 15:04:05 +0000 (Mon, 02 Jan 2006)")
+	return value.Format(layout)
 }
 
 // KeywordNames returns the enabled keyword spellings in sorted order.

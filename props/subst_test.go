@@ -89,6 +89,24 @@ func TestParseKeywordsCustomFormats(t *testing.T) {
 	}
 }
 
+// The expected forms are those of svn 1.15.0: %d is short UTC, %D is long local time.
+func TestParseKeywordsDates(t *testing.T) {
+	t.Parallel()
+	date := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	context := KeywordContext{Basename: "f", Date: date, Path: "trunk/f", Revision: 7, URL: "file:///r/trunk/f"}
+	values := ParseKeywords("Id Header Date Short=%d Long=%D H=%H I=%I", context)
+	const short = "2020-01-02 03:04:05Z"
+	long := date.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)")
+	for name, want := range map[string]string{
+		"Id": "f 7 " + short + " ", "Header": "file:///r/trunk/f 7 " + short + " ", "Date": long, "LastChangedDate": long,
+		"Short": short, "Long": long, "H": "trunk/f 7 " + short + " ", "I": "f 7 " + short + " ",
+	} {
+		if values[name] != want {
+			t.Errorf("%s = %q, want %q", name, values[name], want)
+		}
+	}
+}
+
 func BenchmarkParseKeywordsAndTranslate(b *testing.B) {
 	ctx := KeywordContext{Author: "alice", Basename: "file.go", Date: time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC), Revision: 42}
 	b.Run("ParseEmpty", func(b *testing.B) {
