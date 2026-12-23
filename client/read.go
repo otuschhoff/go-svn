@@ -195,7 +195,7 @@ func (client *Client) catBase(ctx context.Context, name string, destination io.W
 	if err != nil {
 		return err
 	}
-	defer base.Close()
+	defer func() { _ = base.Close() }()
 	eol := options.EOL
 	if eol == "" {
 		eol = string(info.BaseProperties[props.EOLStyle])
@@ -214,6 +214,7 @@ type CatOptions struct {
 	EOL            string
 }
 
+// Cat writes the contents of a file target to destination.
 func (client *Client) Cat(ctx context.Context, targetValue string, destination io.Writer, options CatOptions) error {
 	if destination == nil {
 		return svn.NewError(svn.ErrIncorrectParams, "nil cat destination")
@@ -226,13 +227,14 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 	if rev == svn.RevisionUnspecified {
 		rev = peg.Kind
 	}
-	if !svnpath.IsURL(name) && (peg.Kind == svn.RevisionUnspecified || peg.Kind == svn.RevisionBase || peg.Kind == svn.RevisionWorking) && (rev == svn.RevisionUnspecified || rev == svn.RevisionBase) {
-		err := client.catBase(ctx, name, destination, options)
-		if errors.Is(err, svn.ErrWCPathNotFound) || errors.Is(err, svn.ErrWCNotWorkingCopy) {
+	localPeg := !svnpath.IsURL(name) && isWorkingRevision(peg.Kind)
+	if localPeg && (rev == svn.RevisionUnspecified || rev == svn.RevisionBase) {
+		baseErr := client.catBase(ctx, name, destination, options)
+		if errors.Is(baseErr, svn.ErrWCPathNotFound) || errors.Is(baseErr, svn.ErrWCNotWorkingCopy) {
 			abs, _ := filepath.Abs(name)
 			return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", abs))
 		}
-		return err
+		return baseErr
 	}
 	target, err := client.resolveTarget(ctx, targetValue, options.InfoOptions)
 	if err != nil {
@@ -243,22 +245,35 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 		return svn.NewError(svn.ErrClientIsDirectory, fmt.Sprintf("'%s' refers to a directory", target.workingInfo.Path))
 	}
 	if target.workingInfo != nil && rev == svn.RevisionWorking {
-		if len(target.workingInfo.WorkingProperties[props.Special]) != 0 {
-			link, err := os.Readlink(target.workingInfo.Path)
-			if err != nil {
-				return err
-			}
-			_, err = destination.Write(props.EncodeSpecial(link))
-			return err
-		}
-		input, err := os.Open(target.workingInfo.Path)
+		return catWorking(target.workingInfo, destination)
+	}
+	return target.cat(ctx, targetValue, destination, options)
+}
+
+// isWorkingRevision reports whether kind can be read from a working copy alone.
+func isWorkingRevision(kind svn.RevisionKind) bool {
+	return kind == svn.RevisionUnspecified || kind == svn.RevisionWorking || kind == svn.RevisionBase
+}
+
+func catWorking(info *wc.Info, destination io.Writer) error {
+	if len(info.WorkingProperties[props.Special]) != 0 {
+		link, err := os.Readlink(info.Path)
 		if err != nil {
-			return err
+			return fmt.Errorf("read working symlink: %w", err)
 		}
-		defer input.Close()
-		_, err = io.Copy(destination, input)
+		_, err = destination.Write(props.EncodeSpecial(link))
 		return err
 	}
+	input, err := os.Open(info.Path)
+	if err != nil {
+		return fmt.Errorf("open working file: %w", err)
+	}
+	defer func() { _ = input.Close() }()
+	_, err = io.Copy(destination, input)
+	return err
+}
+
+func (target *resolvedTarget) cat(ctx context.Context, name string, destination io.Writer, options CatOptions) error {
 	var contents bytes.Buffer
 	_, properties, err := target.session.GetFile(ctx, target.path, target.revision, &contents, true)
 	if errors.Is(err, svn.ErrFSNotFile) {
@@ -273,12 +288,12 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 	}
 	keywords := props.KeywordValues(nil)
 	if !options.IgnoreKeywords {
-		entry, err := target.session.Stat(ctx, target.path, target.revision)
-		if err != nil {
-			return err
+		entry, statErr := target.session.Stat(ctx, target.path, target.revision)
+		if statErr != nil {
+			return statErr
 		}
 		if entry == nil {
-			return svn.NewError(svn.ErrFSNotFound, targetValue)
+			return svn.NewError(svn.ErrFSNotFound, name)
 		}
 		keywords = props.ParseKeywords(string(properties[props.Keywords]), props.KeywordContext{
 			Author: entry.LastAuthor, Basename: path.Base(target.url), Date: entry.Time, Revision: entry.CreatedRev,
@@ -333,124 +348,164 @@ func (client *Client) list(ctx context.Context, targetValue string, options List
 		return err
 	}
 	defer target.close()
-	depth := options.Depth
-	if depth == svn.DepthUnknown {
-		depth = svn.DepthImmediates
-	}
-	fields := options.Fields
-	if fields == 0 {
-		fields = svn.DirentAll
-	}
-	// svn/svn.c:2713-2725 prepares patterns before sending them to RA.
-	var patterns []string
-	if options.Patterns != nil {
-		patterns = make([]string, len(options.Patterns))
-		for i, pattern := range options.Patterns {
-			key, ok := svnutf.SearchKey(pattern)
-			if !ok {
-				return svn.NewError(svn.ErrUtf8procError, "invalid UTF-8 in search pattern")
-			}
-			patterns[i] = key
-		}
-	}
-	locks := map[string]*svn.Lock{}
-	if options.FetchLocks {
-		all, err := target.session.GetLocks(ctx, target.path, depth)
-		if err != nil {
-			return err
-		}
-		for _, lock := range all {
-			if lock != nil {
-				locks[strings.TrimPrefix(lock.Path, "/")] = lock
-			}
-		}
-		if svnutf.Matches(patterns, svnpath.URIBasename(target.url)) {
-			item, err := target.session.Stat(ctx, target.path, target.revision)
-			if err != nil {
-				return err
-			}
-			if item != nil && item.Kind == svn.NodeDir {
-				if err := callback(ListEntry{Path: ".", URL: target.url, Entry: *item}); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	var dirs []string
-	filter := patterns
-	if options.IncludeExternals {
-		if visiting[target.url] {
-			return svn.ErrClientCycleDetected
-		}
-		visiting[target.url] = true
-		defer delete(visiting, target.url)
-		kind, err := target.session.CheckPath(ctx, target.path, target.revision)
-		if err != nil {
-			return err
-		}
-		if kind == svn.NodeDir {
-			dirs = append(dirs, "")
-		}
-		if depth == svn.DepthInfinity {
-			// A non-matching directory may still define matching externals.
-			filter = nil
-		}
-	}
-	err = target.listChildren(ctx, filter, depth, fields, func(name string, entry *svn.Dirent) error {
-		url := target.url
-		if name == "" {
-			name = svnpath.URIBasename(target.url)
-		} else {
-			url = joinRepositoryURL(target.url, name)
-		}
-		if options.IncludeExternals && depth == svn.DepthInfinity && entry.Kind == svn.NodeDir {
-			dirs = append(dirs, name)
-		}
-		if !svnutf.Matches(patterns, name) {
-			return nil
-		}
-		item := *entry
-		item.Path = name
-		rel, _ := svnpath.URISkipAncestor(target.repositoryRoot, url)
-		return callback(ListEntry{Path: name, URL: url, Entry: item, Lock: locks[rel]})
-	})
+	patterns, err := searchKeys(options.Patterns)
 	if err != nil {
 		return err
 	}
-	for _, dir := range dirs {
-		parent := target.url
-		p := target.path
-		if dir != "" {
-			parent = joinRepositoryURL(parent, dir)
-			p = path.Join(p, dir)
+	l := &lister{client: client, target: target, options: options, depth: options.Depth, patterns: patterns, locks: map[string]*svn.Lock{}, callback: callback, visiting: visiting}
+	if l.depth == svn.DepthUnknown {
+		l.depth = svn.DepthImmediates
+	}
+	return l.run(ctx)
+}
+
+func (l *lister) run(ctx context.Context) error {
+	if l.options.FetchLocks {
+		if err := l.fetchLocks(ctx); err != nil {
+			return err
 		}
-		_, _, properties, err := target.session.GetDir(ctx, p, target.revision, 0)
+	}
+	filter := l.patterns
+	if l.options.IncludeExternals {
+		if l.visiting[l.target.url] {
+			return svn.ErrClientCycleDetected
+		}
+		l.visiting[l.target.url] = true
+		defer delete(l.visiting, l.target.url)
+		if l.depth == svn.DepthInfinity {
+			// A non-matching directory may still define matching externals.
+			filter = nil
+		}
+		if err := l.addRoot(ctx); err != nil {
+			return err
+		}
+	}
+	fields := l.options.Fields
+	if fields == 0 {
+		fields = svn.DirentAll
+	}
+	if err := l.target.listChildren(ctx, filter, l.depth, fields, l.entry); err != nil {
+		return err
+	}
+	for _, dir := range l.dirs {
+		if err := l.externals(ctx, dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addRoot records the target as a possible source of externals if it is a directory.
+func (l *lister) addRoot(ctx context.Context) error {
+	kind, err := l.target.session.CheckPath(ctx, l.target.path, l.target.revision)
+	if err == nil && kind == svn.NodeDir {
+		l.dirs = append(l.dirs, "")
+	}
+	return err
+}
+
+// searchKeys prepares patterns before sending them to RA (svn/svn.c:2713-2725).
+func searchKeys(patterns []string) ([]string, error) {
+	if patterns == nil {
+		return nil, nil
+	}
+	keys := make([]string, len(patterns))
+	for i, pattern := range patterns {
+		key, ok := svnutf.SearchKey(pattern)
+		if !ok {
+			return nil, svn.NewError(svn.ErrUtf8procError, "invalid UTF-8 in search pattern")
+		}
+		keys[i] = key
+	}
+	return keys, nil
+}
+
+type lister struct {
+	client   *Client
+	target   *resolvedTarget
+	options  ListOptions
+	depth    svn.Depth
+	patterns []string
+	locks    map[string]*svn.Lock
+	dirs     []string // Directories that can define externals.
+	callback func(ListEntry) error
+	visiting map[string]bool
+}
+
+// fetchLocks also reports the target itself if it is a directory.
+func (l *lister) fetchLocks(ctx context.Context) error {
+	target := l.target
+	all, err := target.session.GetLocks(ctx, target.path, l.depth)
+	if err != nil {
+		return err
+	}
+	for _, lock := range all {
+		if lock != nil {
+			l.locks[strings.TrimPrefix(lock.Path, "/")] = lock
+		}
+	}
+	if !svnutf.Matches(l.patterns, svnpath.URIBasename(target.url)) {
+		return nil
+	}
+	item, err := target.session.Stat(ctx, target.path, target.revision)
+	if err != nil || item == nil || item.Kind != svn.NodeDir {
+		return err
+	}
+	return l.callback(ListEntry{Path: ".", URL: target.url, Entry: *item})
+}
+
+func (l *lister) entry(name string, entry *svn.Dirent) error {
+	url := l.target.url
+	if name == "" {
+		name = svnpath.URIBasename(url)
+	} else {
+		url = joinRepositoryURL(url, name)
+	}
+	if l.options.IncludeExternals && l.depth == svn.DepthInfinity && entry.Kind == svn.NodeDir {
+		l.dirs = append(l.dirs, name)
+	}
+	if !svnutf.Matches(l.patterns, name) {
+		return nil
+	}
+	item := *entry
+	item.Path = name
+	rel, _ := svnpath.URISkipAncestor(l.target.repositoryRoot, url)
+	return l.callback(ListEntry{Path: name, URL: url, Entry: item, Lock: l.locks[rel]})
+}
+
+func (l *lister) externals(ctx context.Context, dir string) error {
+	parent := l.target.url
+	p := l.target.path
+	if dir != "" {
+		parent = joinRepositoryURL(parent, dir)
+		p = path.Join(p, dir)
+	}
+	_, _, properties, err := l.target.session.GetDir(ctx, p, l.target.revision, 0)
+	if err != nil {
+		return err
+	}
+	defs, err := wc.ParseExternals(string(properties[props.Externals]))
+	if err != nil {
+		return err
+	}
+	for _, def := range defs {
+		url, err := resolveExportExternalURL(l.target.repositoryRoot, parent, def.URL)
 		if err != nil {
 			return err
 		}
-		defs, err := wc.ParseExternals(string(properties[props.Externals]))
+		child := l.options
+		child.InfoOptions = InfoOptions{Revision: def.OperativeRevision, PegRevision: def.PegRevision}
+		if child.Revision.Kind == svn.RevisionUnspecified {
+			child.Revision = def.PegRevision
+		}
+		err = l.client.list(ctx, url+"@", child, func(entry ListEntry) error {
+			if entry.ExternalTarget == "" {
+				entry.ExternalParentURL, entry.ExternalTarget = parent, def.LocalPath
+			}
+			return l.callback(entry)
+		}, l.visiting)
 		if err != nil {
 			return err
-		}
-		for _, def := range defs {
-			url, err := resolveExportExternalURL(target.repositoryRoot, parent, def.URL)
-			if err != nil {
-				return err
-			}
-			child := options
-			child.InfoOptions = InfoOptions{Revision: def.OperativeRevision, PegRevision: def.PegRevision}
-			if child.Revision.Kind == svn.RevisionUnspecified {
-				child.Revision = def.PegRevision
-			}
-			err = client.list(ctx, url+"@", child, func(entry ListEntry) error {
-				if entry.ExternalTarget == "" {
-					entry.ExternalParentURL, entry.ExternalTarget = parent, def.LocalPath
-				}
-				return callback(entry)
-			}, visiting)
-			if err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -490,19 +545,39 @@ type LogOptions struct {
 	DiffOptions        DiffOptions
 }
 
+// operativeRevision defaults to the peg revision, given as an option or in value.
+func operativeRevision(value string, options InfoOptions) (svn.Revision, error) {
+	if options.Revision.Kind != svn.RevisionUnspecified {
+		return options.Revision, nil
+	}
+	if options.PegRevision.Kind != svn.RevisionUnspecified {
+		return options.PegRevision, nil
+	}
+	_, peg, err := SplitPegTarget(value)
+	return peg, err
+}
+
+type logRun struct {
+	client   *Client
+	target   *resolvedTarget
+	name     string
+	paths    []string
+	options  LogOptions
+	callback func(*svn.LogEntry) error
+	search   svnutf.LogSearch
+	searched int
+	parents  []bool // Whether each open merge was delivered after search filtering.
+}
+
+// Log reports the history of a target.
 func (client *Client) Log(ctx context.Context, targetValue string, options LogOptions, callback func(*svn.LogEntry) error) error {
 	if callback == nil {
 		return svn.NewError(svn.ErrIncorrectParams, "nil log callback")
 	}
-	if options.Revision.Kind == svn.RevisionUnspecified {
-		_, peg, err := SplitPegTarget(targetValue)
-		if err != nil {
-			return err
-		}
-		if options.PegRevision.Kind != svn.RevisionUnspecified {
-			peg = options.PegRevision
-		}
-		options.Revision = peg
+	var err error
+	options.Revision, err = operativeRevision(targetValue, options.InfoOptions)
+	if err != nil {
+		return err
 	}
 	target, err := client.resolveTarget(ctx, targetValue, options.InfoOptions)
 	if err != nil {
@@ -513,116 +588,135 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 	if len(paths) == 0 {
 		paths = []string{target.path}
 	}
-	for _, p := range paths {
-		if !svnpath.RelpathIsCanonical(p) || p == ".." || strings.HasPrefix(p, "../") {
-			return svn.ErrBadFilename
-		}
+	if slices.ContainsFunc(paths, func(p string) bool {
+		return !svnpath.RelpathIsCanonical(p) || p == ".." || strings.HasPrefix(p, "../")
+	}) {
+		return svn.ErrBadFilename
 	}
-	resolve := func(rev svn.Revision) (svn.Revnum, error) {
-		if target.workingInfo != nil {
-			return resolveWCRevision(ctx, target.session, target.workingInfo, rev)
-		}
-		return resolveRARevision(ctx, target.session, rev)
-	}
-	ranges := options.Ranges
-	if len(ranges) == 0 {
-		start := numericRevision(target.revision)
-		if _, peg, _ := SplitPegTarget(targetValue); peg.Kind != svn.RevisionUnspecified {
-			start = peg
-		}
-		if options.PegRevision.Kind != svn.RevisionUnspecified {
-			start = options.PegRevision
-		}
-		ranges = []svn.RevisionRange{{Start: start, End: numericRevision(0)}}
-	}
-	var search svnutf.LogSearch
+	run := &logRun{client: client, target: target, name: targetValue, paths: paths, options: options, callback: callback}
 	for _, pattern := range options.Search {
-		if err := search.Add(pattern, false); err != nil {
+		if err := run.search.Add(pattern, false); err != nil {
 			return err
 		}
 	}
-	searched := 0
-	for _, revisionRange := range ranges {
-		start, err := resolve(revisionRange.Start)
-		if err != nil {
+	if len(options.Ranges) == 0 {
+		return run.logRange(ctx, run.defaultRange())
+	}
+	for _, revisionRange := range options.Ranges {
+		if err := run.logRange(ctx, revisionRange); err != nil || run.limitReached() {
 			return err
-		}
-		end, err := resolve(revisionRange.End)
-		if err != nil {
-			return err
-		}
-		// Log paths are interpreted at the younger endpoint of each range.
-		anchor := target.url
-		if younger := max(start, end); younger != target.revision && target.revision.IsValid() {
-			if err := target.session.Reparent(ctx, target.url); err != nil {
-				return err
-			}
-			locations, err := target.session.GetLocations(ctx, "", target.revision, []svn.Revnum{younger})
-			if err != nil {
-				return err
-			}
-			if loc, ok := locations[younger]; ok {
-				anchor = svnpath.URIJoin(target.repositoryRoot, strings.TrimPrefix(loc, "/"))
-			} else {
-				return svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("Unable to find repository location for '%s' in revision %d", target.url, younger))
-			}
-		}
-		if target.session.URL() != anchor {
-			if err := target.session.Reparent(ctx, anchor); err != nil {
-				return err
-			}
-		}
-		var parents []bool // Whether each open merge was delivered after search filtering.
-		err = target.session.Log(ctx, ra.LogOptions{
-			Paths: paths, Start: start, End: end, DiscoverChangedPaths: options.DiscoverChangedPaths,
-			StrictNodeHistory: options.StopOnCopy, IncludeMerged: options.IncludeMerged, RevProps: options.RevisionProperties,
-		}, func(entry *svn.LogEntry) error {
-			depth := len(parents)
-			if depth == 0 && options.Limit > 0 && searched >= options.Limit {
-				return nil
-			}
-			if !entry.Revision.IsValid() {
-				if depth == 0 {
-					return nil
-				}
-				sent := parents[depth-1]
-				parents = parents[:depth-1]
-				if sent {
-					return callback(entry)
-				}
-				return nil
-			}
-			// svn/svn.c:955-956 limits entries searched, not matches.
-			if depth == 0 {
-				searched++
-			}
-			match := search.Match(entry, false, false)
-			if entry.HasChildren {
-				parents = append(parents, match)
-			}
-			if !match {
-				return nil
-			}
-			if err := callback(entry); err != nil {
-				return err
-			}
-			if options.DiffOutput != nil && entry.Revision > 0 {
-				left := DiffTarget{Target: targetValue, Revision: numericRevision(entry.Revision - 1)}
-				right := DiffTarget{Target: targetValue, Revision: numericRevision(entry.Revision)}
-				if err := client.Diff(ctx, left, right, options.DiffOutput, options.DiffOptions); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if options.Limit > 0 && searched >= options.Limit {
-			break
 		}
 	}
 	return nil
+}
+
+func (run *logRun) defaultRange() svn.RevisionRange {
+	start := numericRevision(run.target.revision)
+	if _, peg, _ := SplitPegTarget(run.name); peg.Kind != svn.RevisionUnspecified {
+		start = peg
+	}
+	if run.options.PegRevision.Kind != svn.RevisionUnspecified {
+		start = run.options.PegRevision
+	}
+	return svn.RevisionRange{Start: start, End: numericRevision(0)}
+}
+
+func (run *logRun) limitReached() bool {
+	return run.options.Limit > 0 && run.searched >= run.options.Limit
+}
+
+func (run *logRun) resolve(ctx context.Context, rev svn.Revision) (svn.Revnum, error) {
+	if run.target.workingInfo != nil {
+		return resolveWCRevision(ctx, run.target.session, run.target.workingInfo, rev)
+	}
+	return resolveRARevision(ctx, run.target.session, rev)
+}
+
+func (run *logRun) logRange(ctx context.Context, revisionRange svn.RevisionRange) error {
+	start, err := run.resolve(ctx, revisionRange.Start)
+	if err != nil {
+		return err
+	}
+	end, err := run.resolve(ctx, revisionRange.End)
+	if err != nil {
+		return err
+	}
+	if err := run.reparent(ctx, max(start, end)); err != nil {
+		return err
+	}
+	run.parents = nil
+	return run.target.session.Log(ctx, ra.LogOptions{
+		Paths: run.paths, Start: start, End: end, DiscoverChangedPaths: run.options.DiscoverChangedPaths,
+		StrictNodeHistory: run.options.StopOnCopy, IncludeMerged: run.options.IncludeMerged, RevProps: run.options.RevisionProperties,
+	}, func(entry *svn.LogEntry) error { return run.entry(ctx, entry) })
+}
+
+// reparent moves the session to the target's location at the younger endpoint
+// of a range, where log paths are interpreted.
+func (run *logRun) reparent(ctx context.Context, younger svn.Revnum) error {
+	target := run.target
+	anchor := target.url
+	if younger != target.revision && target.revision.IsValid() {
+		if err := target.session.Reparent(ctx, target.url); err != nil {
+			return err
+		}
+		locations, err := target.session.GetLocations(ctx, "", target.revision, []svn.Revnum{younger})
+		if err != nil {
+			return err
+		}
+		loc, ok := locations[younger]
+		if !ok {
+			return svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("Unable to find repository location for '%s' in revision %d", target.url, younger))
+		}
+		anchor = svnpath.URIJoin(target.repositoryRoot, strings.TrimPrefix(loc, "/"))
+	}
+	if target.session.URL() == anchor {
+		return nil
+	}
+	return target.session.Reparent(ctx, anchor)
+}
+
+func (run *logRun) entry(ctx context.Context, entry *svn.LogEntry) error {
+	depth := len(run.parents)
+	if depth == 0 && run.limitReached() {
+		return nil
+	}
+	if !entry.Revision.IsValid() {
+		return run.endMerge(entry)
+	}
+	// svn/svn.c:955-956 limits entries searched, not matches.
+	if depth == 0 {
+		run.searched++
+	}
+	match := run.search.Match(entry, false, false)
+	if entry.HasChildren {
+		run.parents = append(run.parents, match)
+	}
+	if !match {
+		return nil
+	}
+	if err := run.callback(entry); err != nil {
+		return err
+	}
+	if run.options.DiffOutput == nil || entry.Revision <= 0 {
+		return nil
+	}
+	left := DiffTarget{Target: run.name, Revision: numericRevision(entry.Revision - 1)}
+	right := DiffTarget{Target: run.name, Revision: numericRevision(entry.Revision)}
+	return run.client.Diff(ctx, left, right, run.options.DiffOutput, run.options.DiffOptions)
+}
+
+func (run *logRun) endMerge(entry *svn.LogEntry) error {
+	last := len(run.parents) - 1
+	if last < 0 {
+		return nil
+	}
+	sent := run.parents[last]
+	run.parents = run.parents[:last]
+	if !sent {
+		return nil
+	}
+	return run.callback(entry)
 }
 
 // PropertyOptions controls Client.PropList and Client.PropGet.
@@ -672,7 +766,7 @@ func (client *Client) WalkTargets(ctx context.Context, value string, revision sv
 // InheritedProperties returns ancestor properties from the root down, with
 // local source paths inside the WC and URLs for repository sources.
 func (client *Client) InheritedProperties(ctx context.Context, value string, revision svn.Revision) ([]ra.InheritedProps, error) {
-	if svnpath.IsURL(value) || (revision.Kind != svn.RevisionUnspecified && revision.Kind != svn.RevisionWorking && revision.Kind != svn.RevisionBase) {
+	if svnpath.IsURL(value) || !isWorkingRevision(revision.Kind) {
 		t, err := client.resolveTarget(ctx, value, InfoOptions{Revision: revision})
 		if err != nil {
 			return nil, err
@@ -696,25 +790,11 @@ func (client *Client) InheritedProperties(ctx context.Context, value string, rev
 	if err != nil {
 		return nil, err
 	}
-	var items []ra.InheritedProps
-	for info.Path != db.RootPath() {
-		parent, err := db.Info(ctx, filepath.Dir(info.Path))
-		if err != nil {
-			return nil, err
-		}
-		if info.OperationDepth == 0 && parent.URL != "" && svnpath.URIDirname(info.URL) != parent.URL {
-			break
-		}
-		p := parent.WorkingProperties
-		if revision.Kind == svn.RevisionBase {
-			p = parent.BaseProperties
-		}
-		if len(p) > 0 {
-			items = append(items, ra.InheritedProps{Path: parent.Path, Props: p})
-		}
-		info = parent
+	items, top, err := ancestorProperties(ctx, db, info, revision.Kind == svn.RevisionBase)
+	if err != nil {
+		return nil, err
 	}
-	cached, err := db.InheritedPropList(ctx, info.Path)
+	cached, err := db.InheritedPropList(ctx, top)
 	if err != nil {
 		return nil, err
 	}
@@ -725,13 +805,38 @@ func (client *Client) InheritedProperties(ctx context.Context, value string, rev
 	return items, nil
 }
 
+// ancestorProperties returns the properties of the parents of info in its
+// working copy, nearest first, and the topmost path that was reached. It stops
+// at a switched node.
+func ancestorProperties(ctx context.Context, db *wc.Database, info *wc.Info, base bool) ([]ra.InheritedProps, string, error) {
+	var items []ra.InheritedProps
+	for info.Path != db.RootPath() {
+		parent, err := db.Info(ctx, filepath.Dir(info.Path))
+		if err != nil {
+			return nil, "", err
+		}
+		if info.OperationDepth == 0 && parent.URL != "" && svnpath.URIDirname(info.URL) != parent.URL {
+			break
+		}
+		p := parent.WorkingProperties
+		if base {
+			p = parent.BaseProperties
+		}
+		if len(p) > 0 {
+			items = append(items, ra.InheritedProps{Path: parent.Path, Props: p})
+		}
+		info = parent
+	}
+	return items, info.Path, nil
+}
+
 // PropList returns the properties of a target.
 func (client *Client) PropList(ctx context.Context, targetValue string, options PropertyOptions) (svn.Props, error) {
 	return client.readProperties(ctx, targetValue, options, false)
 }
 
 func (client *Client) readProperties(ctx context.Context, targetValue string, options PropertyOptions, get bool) (svn.Props, error) {
-	if !svnpath.IsURL(targetValue) && (options.Revision.Kind == svn.RevisionUnspecified || options.Revision.Kind == svn.RevisionWorking || options.Revision.Kind == svn.RevisionBase) {
+	if !svnpath.IsURL(targetValue) && isWorkingRevision(options.Revision.Kind) {
 		db, err := wc.Open(ctx, targetValue, wc.Options{})
 		if err != nil {
 			return nil, err
