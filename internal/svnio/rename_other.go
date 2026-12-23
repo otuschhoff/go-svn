@@ -8,7 +8,9 @@ import (
 )
 
 // Rename atomically replaces to with from.
-func Rename(from, to string) error { return os.Rename(from, to) }
+func Rename(from, to string) error {
+	return os.Rename(from, to) //nolint:wrapcheck // *os.LinkError already names the operation and both paths.
+}
 
 // ReadFile reads path, retrying transient sharing errors on Windows.
 func ReadFile(path string) ([]byte, error) {

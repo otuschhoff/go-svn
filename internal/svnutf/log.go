@@ -11,6 +11,7 @@ import (
 // svn/svn.c:2051-2087,2713-2725; svn/log-cmd.c:135-225.
 type LogSearch [][]string
 
+// Add starts a new group with pattern, or extends the last group when and is set.
 func (s *LogSearch) Add(pattern string, and bool) error {
 	key, ok := SearchKey(pattern)
 	if !ok {
@@ -24,11 +25,31 @@ func (s *LogSearch) Add(pattern string, and bool) error {
 	return nil
 }
 
+// Match reports whether any group matches entry.
 // Match fields separately, before XML escaping (svn/log-cmd.c:325-354,540-558).
 func (s LogSearch) Match(entry *svn.LogEntry, human, quiet bool) bool {
 	if len(s) == 0 {
 		return true
 	}
+	fields := searchFields(entry, human, quiet)
+	for _, group := range s {
+		if matchesAll(group, fields) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAll(group, fields []string) bool {
+	for _, pattern := range group {
+		if !slices.ContainsFunc(fields, func(field string) bool { return apr.Match(pattern, field) }) {
+			return false
+		}
+	}
+	return true
+}
+
+func searchFields(entry *svn.LogEntry, human, quiet bool) []string {
 	var fields []string
 	add := func(value string) {
 		if key, ok := SearchKey(value); ok {
@@ -58,17 +79,5 @@ func (s LogSearch) Match(entry *svn.LogEntry, human, quiet bool) bool {
 			add(change.CopyfromPath)
 		}
 	}
-	for _, group := range s {
-		matched := true
-		for _, pattern := range group {
-			if !slices.ContainsFunc(fields, func(field string) bool { return apr.Match(pattern, field) }) {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return true
-		}
-	}
-	return false
+	return fields
 }

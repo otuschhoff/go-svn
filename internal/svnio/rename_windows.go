@@ -2,6 +2,7 @@ package svnio
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"time"
 
@@ -13,14 +14,13 @@ const (
 	maxWin32RetryDelay = 128 * time.Millisecond
 )
 
+// Rename atomically replaces to with from, retrying transient sharing errors.
 // libsvn_subr/io.c:92-138,4533-4614. Never unlink the destination first.
 func Rename(from, to string) error {
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
 		err := renameOnce(from, to)
-		if retries == maxWin32Retries || !(errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
-			errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
-			errors.Is(err, windows.ERROR_DIR_NOT_EMPTY)) {
+		if retries == maxWin32Retries || !isTransient(err) && !errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) {
 			return err
 		}
 		time.Sleep(delay)
@@ -34,29 +34,35 @@ func ReadFile(path string) ([]byte, error) {
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
 		data, err := os.ReadFile(path) //nolint:gosec // callers pass validated repository paths
-		if retries == maxWin32Retries || !(errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
-			errors.Is(err, windows.ERROR_SHARING_VIOLATION)) {
-			return data, err
+		if err == nil {
+			return data, nil
+		}
+		if retries == maxWin32Retries || !isTransient(err) {
+			return nil, fmt.Errorf("read %s: %w", path, err)
 		}
 		time.Sleep(delay)
 		delay = min(2*delay, maxWin32RetryDelay)
 	}
 }
 
+func isTransient(err error) bool {
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
+}
+
 func renameOnce(from, to string) error {
 	err := os.Rename(from, to)
 	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) &&
 		!errors.Is(err, windows.ERROR_ALREADY_EXISTS) && !errors.Is(err, windows.ERROR_FILE_EXISTS) {
-		return err
+		return err //nolint:wrapcheck // *os.LinkError already names the operation and both paths.
 	}
 	info, statErr := os.Lstat(to)
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return err
+		return err //nolint:wrapcheck // *os.LinkError already names the operation and both paths.
 	}
 	if info != nil && info.Mode().IsRegular() && info.Mode().Perm()&0o200 == 0 {
-		if err := os.Chmod(to, 0o666); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+		if err := os.Chmod(to, 0o666); err != nil && !errors.Is(err, os.ErrNotExist) { //nolint:gosec // Clears the read-only attribute so that the file can be replaced.
+			return fmt.Errorf("make %s writable: %w", to, err)
 		}
 	}
-	return os.Rename(from, to)
+	return os.Rename(from, to) //nolint:wrapcheck // *os.LinkError already names the operation and both paths.
 }
