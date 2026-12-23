@@ -41,10 +41,10 @@ func (cmd *command) isInteractive() (bool, error) {
 }
 
 func (cmd *command) resolveInteractive(ctx context.Context, targets []string, depth svn.Depth) error {
-	resolver := &interactiveResolver{
-		cmd:    cmd,
-		reader: bufio.NewReader(cmd.stdin),
+	if cmd.answers == nil {
+		cmd.answers = bufio.NewReader(cmd.stdin)
 	}
+	resolver := &interactiveResolver{cmd: cmd, reader: cmd.answers}
 	for _, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return err

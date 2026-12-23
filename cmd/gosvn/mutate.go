@@ -86,6 +86,7 @@ type conflictCounts struct {
 	acceptedTexts, acceptedProps      int
 	acceptedTrees                     int
 	resolved, resolvedTrees           []string
+	open                              []notify.Notify // conflicts raised and not yet resolved by the user
 }
 
 func (cmd *command) conflictSummary() (notify.Func, func()) {
@@ -93,7 +94,29 @@ func (cmd *command) conflictSummary() (notify.Func, func()) {
 	return c.add, func() { cmd.printConflicts(c) }
 }
 
+// close counts the open conflicts that are resolved by now.
+func (c *conflictCounts) close(resolved func(string) (bool, error)) error {
+	var open []notify.Notify
+	for _, n := range c.open {
+		ok, err := resolved(n.Path)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			open = append(open, n)
+			continue
+		}
+		n.Action = notify.ActionResolved
+		c.add(n)
+	}
+	c.open = open
+	return nil
+}
+
 func (c *conflictCounts) add(n notify.Notify) {
+	if n.Action == notify.ActionTreeConflict || n.Action == notify.ActionUpdateUpdate && (n.ContentState == 'C' || n.PropertyState == 'C') {
+		c.open = append(c.open, n)
+	}
 	switch n.Action { //nolint:exhaustive // the other actions do not affect the summary
 	case notify.ActionResolved:
 		if n.ContentState == 'C' {
@@ -127,18 +150,22 @@ func (cmd *command) printConflicts(c *conflictCounts) {
 	if c.texts+c.properties+c.trees+c.skipped == 0 {
 		return
 	}
-	for _, p := range c.resolved {
-		fmt.Fprintf(cmd.stdout, "Merge conflicts in '%s' marked as resolved.\n", p)
-	}
-	for _, p := range c.resolvedTrees {
-		fmt.Fprintf(cmd.stdout, "Tree conflict at '%s' marked as resolved.\n", p)
-	}
+	cmd.printResolved(c)
 	fmt.Fprintln(cmd.stdout, "Summary of conflicts:")
 	cmd.printConflictCount("Text", c.texts, len(c.resolved)+c.acceptedTexts)
 	cmd.printConflictCount("Property", c.properties, c.acceptedProps)
 	cmd.printConflictCount("Tree", c.trees, len(c.resolvedTrees)+c.acceptedTrees)
 	if c.skipped != 0 {
 		fmt.Fprintf(cmd.stdout, "  Skipped paths: %d\n", c.skipped)
+	}
+}
+
+func (cmd *command) printResolved(c *conflictCounts) {
+	for _, p := range c.resolved {
+		fmt.Fprintf(cmd.stdout, "Merge conflicts in '%s' marked as resolved.\n", p)
+	}
+	for _, p := range c.resolvedTrees {
+		fmt.Fprintf(cmd.stdout, "Tree conflict at '%s' marked as resolved.\n", p)
 	}
 }
 

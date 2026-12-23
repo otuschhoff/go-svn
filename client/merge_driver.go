@@ -40,6 +40,7 @@ type mergeDriver struct {
 	dryContents                   map[string][]byte
 	redirects                     map[string]string
 	touched                       map[string]bool
+	wholeFile                     map[string]bool // binary conflicts that the accept option cannot resolve by hunks
 	began, single, sameRepository bool
 }
 
@@ -795,24 +796,50 @@ func (m *mergeDriver) resolveConflicts(ctx context.Context) error {
 	slices.SortStableFunc(m.resolved, func(a, b notify.Notify) int {
 		return compareSlashPath(filepath.ToSlash(a.Path), filepath.ToSlash(b.Path))
 	})
-	var failed error
-	for _, n := range m.resolved {
+	resolved := m.resolved
+	m.resolved = nil
+	for i, n := range resolved {
 		if err := ctx.Err(); err != nil {
-			m.resolved = nil
 			return err
 		}
-		if n.ContentState != 'C' && n.PropertyState != 'C' {
-			if err := m.resolveTreeConflict(ctx, n.Path); err != nil {
-				if failed == nil {
-					failed = err
-				}
-				continue
-			}
+		var err error
+		switch {
+		case isTreeConflict(n):
+			err = m.resolveTreeConflict(ctx, n.Path)
+		case m.wholeFile[n.Path]:
+			err = svn.NewError(svn.ErrWCConflictResolverFailure, fmt.Sprintf("Conflict on '%s' cannot be resolved to 'theirs-conflict' or 'mine-conflict' because a merged version of the file cannot be created.", n.Path))
+		}
+		if err != nil {
+			return m.reportUnresolved(resolved[i+1:], err)
 		}
 		m.options.Notify(n)
 	}
-	m.resolved = nil
-	return failed
+	return nil
+}
+
+func isTreeConflict(n notify.Notify) bool { return n.ContentState != 'C' && n.PropertyState != 'C' }
+
+// ErrConflictsUnresolved tells that the accept option cannot resolve several of the conflicts.
+// The Warn function of the options got one warning for each.
+var ErrConflictsUnresolved = svn.NewError(svn.ErrWCConflictResolverFailure, "Failure occurred resolving one or more conflicts")
+
+// reportUnresolved goes on after the first tree conflict that the accept option cannot resolve.
+// svn stops there, too, and leaves the other conflicts to the resolver of the command.
+func (m *mergeDriver) reportUnresolved(rest []notify.Notify, err error) error {
+	for _, n := range rest {
+		if isTreeConflict(n) || m.wholeFile[n.Path] {
+			err = ErrConflictsUnresolved
+			if m.options.Warn != nil {
+				m.options.Warn(svn.NewError(svn.ErrClientConflictOptionNotApplicable, fmt.Sprintf("Inapplicable conflict resolution option given for conflicted path '%s'", n.Path)))
+			}
+			continue
+		}
+		if n.ContentState == 'C' && n.PropertyState != 'C' {
+			n.Action = notify.ActionResolvedText
+		}
+		m.options.Notify(n)
+	}
+	return err
 }
 
 // compareSlashPath compares slash-separated paths segment by segment without

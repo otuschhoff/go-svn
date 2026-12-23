@@ -1279,6 +1279,12 @@ func mergeEOLStyle(info *wc.Info, before, after diffNode) (string, bool, bool) {
 
 func (m *mergeDriver) runThreeWayMerge(ctx context.Context, local string, binary bool, mine, left, right []byte) (internaldiff3.Result, error) {
 	if binary && !bytes.Equal(mine, left) {
+		if mergeFavor(m.options.Accept) != internaldiff3.Markers && !bytes.Equal(mine, right) {
+			if m.wholeFile == nil {
+				m.wholeFile = map[string]bool{}
+			}
+			m.wholeFile[local] = true
+		}
 		return internaldiff3.Result{Contents: mine, Conflicted: !bytes.Equal(mine, right)}, nil
 	}
 	ext := m.db.ConflictExtension(local)
@@ -1325,7 +1331,11 @@ func (m *mergeDriver) resolveFileConflict(ctx context.Context, name, local strin
 	if !merged.Conflicted {
 		return state, nil
 	}
-	switch m.options.Accept { //nolint:exhaustive // hunk-level favor choices are handled in runThreeWayMerge
+	accept := m.options.Accept
+	if m.wholeFile[local] {
+		accept = wc.ConflictPostpone
+	}
+	switch accept { //nolint:exhaustive // hunk-level favor choices are handled in runThreeWayMerge
 	case wc.ConflictWorking:
 		// Like svn, keep the merged file with its conflict markers.
 	case wc.ConflictMine:

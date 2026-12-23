@@ -35,6 +35,7 @@ type command struct {
 	commitBase       string
 	updateChanged    bool
 	shallowCopyDepth svn.Depth
+	answers          *bufio.Reader // stdin of the conflict resolver, which can run again after a merge
 }
 
 func programName() string {

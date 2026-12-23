@@ -238,12 +238,15 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	var summarize func()
-	options.Notify, summarize = cmd.conflictSummary()
+	conflicts := &conflictCounts{}
+	options.Notify = conflicts.add
 	options.Warn = func(warnErr error) {
-		fmt.Fprintf(cmd.stderr, "%s: warning: E%06d: %s\n", diagnosticName(), errorCode(warnErr), warnErr)
+		letter := 'E'
+		if errors.Is(warnErr, svn.ErrClientConflictOptionNotApplicable) {
+			letter = 'W'
+		}
+		fmt.Fprintf(cmd.stderr, "%s: warning: %c%06d: %s\n", diagnosticName(), letter, errorCode(warnErr), warnErr)
 	}
-	defer summarize()
 
 	two, err := classifyMergeSources(mf.args, mf.ranges)
 	if err != nil {
@@ -256,7 +259,56 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	if mf.verbose && !mf.reintegrate {
 		fmt.Fprintln(cmd.stdout, "--- Merging")
 	}
-	return cmd.dispatchMerge(ctx, mf, two, target, options)
+	for retry := true; retry; {
+		err = cmd.dispatchMerge(ctx, mf, two, target, options)
+		var resolveErr error
+		if retry, resolveErr = cmd.resolveMergeConflicts(ctx, conflicts, options, args, err); resolveErr != nil {
+			return resolveErr
+		}
+	}
+	// svn prints no summary after this error.
+	// errors.Is would match every error with this code.
+	if failure, ok := errors.AsType[*svn.Error](err); ok && failure == client.ErrConflictsUnresolved {
+		cmd.printResolved(conflicts)
+	} else {
+		cmd.printConflicts(conflicts)
+	}
+	return err
+}
+
+// resolveMergeConflicts asks for the conflicts of a merge. It returns true if that resolved
+// all conflicts that stopped the merge before its last range.
+func (cmd *command) resolveMergeConflicts(ctx context.Context, conflicts *conflictCounts, options client.MergeOptions, args []string, mergeErr error) (bool, error) {
+	stopped := errors.Is(mergeErr, svn.ErrWCFoundConflict)
+	if len(conflicts.open) == 0 || options.DryRun || mergeErr != nil && !stopped || hasAcceptOption(args) {
+		return false, nil
+	}
+	interactive, err := cmd.isInteractive()
+	if err != nil || !interactive {
+		return false, err
+	}
+	paths := make([]string, len(conflicts.open))
+	for i, n := range conflicts.open {
+		paths[i] = n.Path
+	}
+	slices.Sort(paths)
+	if err = cmd.resolveInteractive(ctx, slices.Compact(paths), svn.DepthEmpty); err != nil {
+		return false, err
+	}
+	if err = conflicts.close(func(p string) (bool, error) {
+		c, describeErr := cmd.client.DescribeConflict(ctx, p)
+		if errors.Is(describeErr, svn.ErrWCPathNotFound) {
+			return true, nil
+		}
+		return c == nil, describeErr
+	}); err != nil {
+		return false, err
+	}
+	return stopped && len(conflicts.open) == 0, nil
+}
+
+func hasAcceptOption(args []string) bool {
+	return slices.ContainsFunc(args, func(arg string) bool { return arg == "--accept" || strings.HasPrefix(arg, "--accept=") })
 }
 
 func (cmd *command) parseMergeFlags(args []string) (mergeFlags, error) {
@@ -366,7 +418,7 @@ func (cmd *command) configureInteractiveMerge(options *client.MergeOptions, rawA
 	if (!cmd.global.forceInteractive && !isTTY) || cmd.global.nonInteractive || options.DryRun {
 		return nil
 	}
-	if slices.ContainsFunc(rawArgs, func(arg string) bool { return arg == "--accept" || strings.HasPrefix(arg, "--accept=") }) {
+	if hasAcceptOption(rawArgs) {
 		return nil
 	}
 	interactive, err := cmd.client.Callbacks.Config.GetBool("miscellany", "interactive-conflicts", true)
