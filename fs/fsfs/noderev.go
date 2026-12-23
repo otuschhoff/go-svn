@@ -107,26 +107,33 @@ func (f *nodeRevFields) set(name, value string) bool {
 	return true
 }
 
-func parseNodeRevision(data []byte) (NodeRevision, error) {
-	return readNodeRevision(data, "")
-}
-
-func readNodeRevision(data []byte, txn string) (NodeRevision, error) {
-	var fields nodeRevFields
+func (f *nodeRevFields) parse(data []byte) error {
 	for rest := data; len(rest) > 0; {
 		rawLine, after, _ := bytes.Cut(rest, []byte{'\n'})
 		rest = after
 		if len(rawLine) >= maxNodeRevisionLineBytes {
-			return NodeRevision{}, bufio.ErrTooLong
+			return bufio.ErrTooLong
 		}
 		rawLine = bytes.TrimSuffix(rawLine, []byte{'\r'})
 		if len(rawLine) == 0 {
 			break
 		}
 		nameBytes, valBytes, ok := bytes.Cut(rawLine, []byte(": "))
-		if !ok || !fields.set(string(nameBytes), string(valBytes)) {
-			return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "node-revision field", string(rawLine))
+		if !ok || !f.set(string(nameBytes), string(valBytes)) {
+			return invalidField(svn.ErrFSCorrupt, "node-revision field", string(rawLine))
 		}
+	}
+	return nil
+}
+
+func parseNodeRevision(data []byte) (NodeRevision, error) {
+	return readNodeRevision(data, "")
+}
+
+func readNodeRevision(data []byte, txn string) (NodeRevision, error) {
+	var fields nodeRevFields
+	if err := fields.parse(data); err != nil {
+		return NodeRevision{}, err
 	}
 	node, err := parseNodeHeader(&fields, txn)
 	if err != nil {
@@ -218,15 +225,7 @@ func readRepresentationField(value string, mutable bool) (*Representation, error
 	if mutable && value == "-1" {
 		return &Representation{Revision: svn.InvalidRevnum}, nil
 	}
-	var fields [8]string
-	fieldCount := 0
-	for field := range strings.FieldsSeq(value) {
-		if fieldCount >= len(fields) {
-			return nil, invalidField(svn.ErrFSCorrupt, "representation", value)
-		}
-		fields[fieldCount] = field
-		fieldCount++
-	}
+	fields, fieldCount := splitRepresentation(value)
 	if fieldCount < 5 || fieldCount > 7 {
 		return nil, invalidField(svn.ErrFSCorrupt, "representation", value)
 	}
@@ -252,6 +251,20 @@ func readRepresentationField(value string, mutable bool) (*Representation, error
 		representation.Uniquifier = fields[6]
 	}
 	return representation, nil
+}
+
+// splitRepresentation avoids allocating a slice and stops at one field more than is valid.
+func splitRepresentation(value string) ([8]string, int) {
+	var fields [8]string
+	count := 0
+	for field := range strings.FieldsSeq(value) {
+		fields[count] = field
+		count++
+		if count == len(fields) {
+			break
+		}
+	}
+	return fields, count
 }
 
 // Only a transaction representation may use -1 in the revision slot.

@@ -55,11 +55,7 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 		if err != nil {
 			return svn.Checksum{}, err
 		}
-		sourceView, err := readSourceView(source, sourceBuf[:], window)
-		if err != nil {
-			return svn.Checksum{}, err
-		}
-		targetView, err := applyWindowInto(targetBuf[:0], sourceView, *window)
+		targetView, err := reconstructWindow(source, sourceBuf[:], targetBuf[:0], window)
 		if err != nil {
 			return svn.Checksum{}, err
 		}
@@ -74,6 +70,14 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 		return actual, svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("expected %s, got %s", expectedMD5.Hex(), actual.Hex()))
 	}
 	return actual, nil
+}
+
+func reconstructWindow(source io.ReadSeeker, sourceBuf, target []byte, window *Window) ([]byte, error) {
+	sourceView, err := readSourceView(source, sourceBuf, window)
+	if err != nil {
+		return nil, err
+	}
+	return applyWindowInto(target, sourceView, *window)
 }
 
 func readSourceView(source io.ReadSeeker, buffer []byte, window *Window) ([]byte, error) {

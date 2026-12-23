@@ -110,28 +110,37 @@ func (r *baseStream) finish() error {
 			return err
 		}
 	}
-	if rep := r.rep; rep != nil {
-		if rep.ExpandedSize >= 0 && r.count != rep.ExpandedSize {
-			return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded to %d bytes, want %d", r.count, rep.ExpandedSize))
-		}
-		if rep.MD5 != "" {
-			var mdSum [md5.Size]byte
-			var mdHex [md5.Size * 2]byte
-			hex.Encode(mdHex[:], r.md.Sum(mdSum[:0]))
-			if !strings.EqualFold(string(mdHex[:]), rep.MD5) {
-				return svn.NewError(svn.ErrChecksumMismatch, "representation MD5 mismatch")
-			}
-		}
-		if rep.SHA1 != "" {
-			var shaSum [sha1.Size]byte
-			var shaHex [sha1.Size * 2]byte
-			hex.Encode(shaHex[:], r.sha.Sum(shaSum[:0]))
-			if !strings.EqualFold(string(shaHex[:]), rep.SHA1) {
-				return svn.NewError(svn.ErrChecksumMismatch, "representation SHA1 mismatch")
-			}
-		}
+	if err := r.checkContent(); err != nil {
+		return err
 	}
 	return io.EOF
+}
+
+func (r *baseStream) checkContent() error {
+	rep := r.rep
+	if rep == nil {
+		return nil
+	}
+	if rep.ExpandedSize >= 0 && r.count != rep.ExpandedSize {
+		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded to %d bytes, want %d", r.count, rep.ExpandedSize))
+	}
+	if rep.MD5 != "" {
+		var mdSum [md5.Size]byte
+		var mdHex [md5.Size * 2]byte
+		hex.Encode(mdHex[:], r.md.Sum(mdSum[:0]))
+		if !strings.EqualFold(string(mdHex[:]), rep.MD5) {
+			return svn.NewError(svn.ErrChecksumMismatch, "representation MD5 mismatch")
+		}
+	}
+	if rep.SHA1 != "" {
+		var shaSum [sha1.Size]byte
+		var shaHex [sha1.Size * 2]byte
+		hex.Encode(shaHex[:], r.sha.Sum(shaSum[:0]))
+		if !strings.EqualFold(string(shaHex[:]), rep.SHA1) {
+			return svn.NewError(svn.ErrChecksumMismatch, "representation SHA1 mismatch")
+		}
+	}
+	return nil
 }
 
 // NextWindow passes stored instructions through while checking their fulltext.
