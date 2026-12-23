@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -18,342 +19,437 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
+// logRun holds the log options and the output state that entries share.
+type logRun struct {
+	cmd     *command
+	options client.LogOptions
+	search  svnutf.LogSearch
+	diff    client.DiffOptions
+
+	xml, incremental, quiet, showDiff, allProps, noProps bool
+
+	printed bool
+	parents []svn.Revnum     // the merges that contain the next entry
+	groups  []*[]logXMLEntry // the entry lists of the parents, after the top one
+	result  logXML
+}
+
 func (cmd *command) log(ctx context.Context, args []string) error {
-	flags := newFlagSet("log", cmd.stderr)
-	depth := depthFlag(flags, svn.DepthUnknown)
-	showDiff := flags.Bool("diff", false, "include differences")
-	tool := diffToolFlags(flags)
-	merged := flags.Bool("use-merge-history", false, "include merged revisions")
-	incremental := flags.Bool("incremental", false, "omit framing")
-	allProps := flags.Bool("with-all-revprops", false, "include all revision properties")
-	noProps := flags.Bool("with-no-revprops", false, "omit revision properties")
-	var changes, revprops stringListFlag
-	flags.Var(&changes, "change", "changes")
-	flags.Var(&revprops, "with-revprop", "revision property")
-	var search svnutf.LogSearch
-	flags.Func("search", "match log fields against a glob", func(s string) error { return search.Add(s, false) })
-	flags.Func("search-and", "combine with the previous search pattern", func(s string) error { return search.Add(s, true) })
-	xmlOutput := flags.Bool("xml", false, "output in XML")
-	verbose := flags.Bool("verbose", false, "show changed paths")
-	flags.BoolVar(verbose, "v", false, "show changed paths")
-	quiet := flags.Bool("quiet", false, "omit log messages")
-	flags.BoolVar(quiet, "q", false, "omit log messages")
-	stopOnCopy := flags.Bool("stop-on-copy", false, "stop on copy")
-	limit := flags.Int("limit", 0, "maximum entries")
-	flags.IntVar(limit, "l", 0, "maximum entries")
-	var revisions stringListFlag
-	flags.Var(&revisions, "revision", "revision ranges")
-	flags.Var(&revisions, "r", "revision ranges")
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	targets := flags.Args()
-	if len(targets) == 0 {
-		targets = []string{"."}
-	}
-	limitSet := false
-	flags.Visit(func(fl *flag.Flag) {
-		if fl.Name == "limit" || fl.Name == "l" {
-			limitSet = true
-		}
-	})
-	if limitSet && *limit <= 0 {
-		return svn.NewError(svn.ErrIncorrectParams, "Argument to --limit must be positive")
-	}
-	ranges, err := parseRevisionRanges(strings.Join(revisions, ","))
+	l, targets, err := cmd.parseLog(args)
 	if err != nil {
 		return err
 	}
-	if len(changes) > 0 {
-		if len(revisions) > 0 {
-			return svn.ErrCLArgParsingError
-		}
-		ranges, err = parseChangeRanges(changes)
-		if err != nil {
-			return err
-		}
-		for i, r := range ranges {
-			if r.Start.Number < r.End.Number {
-				ranges[i].Start.Number++
-			} else {
-				ranges[i].End.Number++
-			}
-		}
-	}
-	for _, name := range revprops {
-		if strings.Contains(name, "=") {
-			return svn.NewError(svn.ErrCLArgParsingError, "cannot assign with 'with-revprop' option (drop the '=')")
-		}
-		if !*xmlOutput {
-			return svn.ErrCLArgParsingError
-		}
-	}
-	if !*showDiff && *depth != svn.DepthUnknown {
-		return svn.NewError(svn.ErrCLArgParsingError, "'depth' option requires 'diff' option")
-	}
-	if !*showDiff && (tool.external != "" || tool.internal || tool.extensions != "") {
-		return svn.ErrCLArgParsingError
-	}
-	logDiff, err := tool.options(cmd)
-	if err != nil {
-		return err
-	}
-	logDiff.Depth, logDiff.NoDiffDeleted = *depth, true
-	if *showDiff && *xmlOutput {
-		return svn.ErrCLMutuallyExclusiveArgs
-	}
-	if (*allProps || *noProps) && (!*xmlOutput || len(revprops) > 0 || *allProps && *noProps) {
-		return svn.ErrCLArgParsingError
-	}
-	if *noProps {
-		revprops = stringListFlag{}
-	}
-	var paths []string
-	if len(targets) > 1 {
-		if !isURL(targets[0]) {
-			return svn.NewError(svn.ErrCLArgParsingError, "When specifying working copy paths, only one target may be given")
-		}
-		paths = targets[1:]
-		for _, p := range paths {
-			if filepath.IsAbs(p) || isURL(p) {
-				return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Only relative paths can be specified after a URL for 'svn log', but '%s' is not a relative path", p))
-			}
-		}
-		targets = targets[:1]
-	}
-	result := logXML{}
-	printed := false
-	var parents []svn.Revnum
-	groups := []*[]logXMLEntry{&result.Entries}
 	for _, target := range targets {
-		err := cmd.client.Log(ctx, target, client.LogOptions{Paths: paths, IncludeMerged: *merged, Ranges: ranges, RevisionProperties: revprops, Limit: *limit, DiscoverChangedPaths: *verbose, StopOnCopy: *stopOnCopy}, func(entry *svn.LogEntry) error {
-			if !entry.Revision.IsValid() {
-				if len(parents) > 0 {
-					parents = parents[:len(parents)-1]
-					groups = groups[:len(groups)-1]
-				}
-				return nil
-			}
-			if entry.Revision == 0 && entry.Message == "" {
-				return nil
-			}
-			slices.SortFunc(entry.ChangedPaths, func(i, j svn.ChangedPath) int { return cmp.Compare(i.Path, j.Path) })
-			group := groups[len(groups)-1]
-			if entry.HasChildren {
-				defer func() { parents = append(parents, entry.Revision); groups = append(groups, group) }()
-			}
-			if !search.Match(entry, !*xmlOutput, *quiet) {
-				return nil
-			}
-			if *xmlOutput {
-				item := makeLogXMLEntry(entry, *verbose, *quiet)
-				names := []string(revprops)
-				if *allProps {
-					names = sortedPropertyNames(entry.RevProps)
-				}
-				if len(names) > 0 || *noProps {
-					if !*allProps && !slices.Contains(names, "svn:author") {
-						item.Author = ""
-					}
-					if !*allProps && !slices.Contains(names, "svn:date") {
-						item.Date = ""
-					}
-					if !*allProps && !slices.Contains(names, "svn:log") {
-						item.Message = nil
-					}
-					for _, name := range names {
-						switch name {
-						case "svn:author", "svn:date", "svn:log":
-							continue
-						}
-						if v, ok := entry.RevProps[name]; ok {
-							if item.Revprops == nil {
-								item.Revprops = &logProperties{}
-							}
-							item.Revprops.Properties = append(item.Revprops.Properties, xmlProperty(name, v))
-						}
-					}
-				}
-				if len(parents) > 0 {
-					item.ReverseMerge = &entry.SubtractiveMerge
-				}
-				*group = append(*group, item)
-				group = &(*group)[len(*group)-1].Children
-			} else {
-				printed = true
-				printLog(cmd.stdout, entry, *verbose, *quiet, parents...)
-				if *showDiff && entry.Revision > 0 {
-					left := client.DiffTarget{Target: target, Revision: svn.Revision{Kind: svn.RevisionNumber, Number: entry.Revision - 1}}
-					right := left
-					right.Revision.Number++
-					fmt.Fprintln(cmd.stdout)
-					if err := cmd.client.Diff(ctx, left, right, cmd.stdout, logDiff); err != nil {
-						return err
-					}
-					fmt.Fprintln(cmd.stdout)
-				}
-			}
-			return nil
+		err = cmd.client.Log(ctx, target, l.options, func(entry *svn.LogEntry) error {
+			return l.entry(ctx, target, entry)
 		})
 		if err != nil {
 			return err
 		}
 	}
-	if *xmlOutput {
-		if *incremental {
-			encoder := xml.NewEncoder(cmd.stdout)
-			for _, entry := range result.Entries {
-				if err := encoder.Encode(entry); err != nil {
-					return err
-				}
-			}
-			return encoder.Flush()
-		}
-		data, err := xml.MarshalIndent(result, "", "\t")
-		if err != nil {
-			return err
-		}
-		_, err = fmt.Fprintln(cmd.stdout, xml.Header+strings.ReplaceAll(string(data), "\t", ""))
-		return err
+	if l.xml {
+		return l.writeXML()
 	}
-	if (printed || len(search) == 0) && !*incremental {
+	if (l.printed || len(l.search) == 0) && !l.incremental {
 		fmt.Fprintln(cmd.stdout, strings.Repeat("-", 72))
 	}
 	return nil
 }
 
+func (cmd *command) parseLog(args []string) (*logRun, []string, error) {
+	l := &logRun{cmd: cmd}
+	l.groups = []*[]logXMLEntry{&l.result.Entries}
+	flags := newFlagSet("log", cmd.stderr)
+	depth := depthFlag(flags, svn.DepthUnknown)
+	flags.BoolVar(&l.showDiff, "diff", false, "include differences")
+	tool := diffToolFlags(flags)
+	flags.BoolVar(&l.options.IncludeMerged, "use-merge-history", false, "include merged revisions")
+	flags.BoolVar(&l.incremental, "incremental", false, "omit framing")
+	flags.BoolVar(&l.allProps, "with-all-revprops", false, "include all revision properties")
+	flags.BoolVar(&l.noProps, "with-no-revprops", false, "omit revision properties")
+	var changes, revprops, revisions stringListFlag
+	flags.Var(&changes, "change", "changes")
+	flags.Var(&revprops, "with-revprop", "revision property")
+	flags.Func("search", "match log fields against a glob", func(s string) error { return l.search.Add(s, false) })
+	flags.Func("search-and", "combine with the previous search pattern", func(s string) error { return l.search.Add(s, true) })
+	flags.BoolVar(&l.xml, "xml", false, "output in XML")
+	flags.BoolVar(&l.options.DiscoverChangedPaths, "verbose", false, "show changed paths")
+	flags.BoolVar(&l.options.DiscoverChangedPaths, "v", false, "show changed paths")
+	flags.BoolVar(&l.quiet, "quiet", false, "omit log messages")
+	flags.BoolVar(&l.quiet, "q", false, "omit log messages")
+	flags.BoolVar(&l.options.StopOnCopy, "stop-on-copy", false, "stop on copy")
+	flags.IntVar(&l.options.Limit, "limit", 0, "maximum entries")
+	flags.IntVar(&l.options.Limit, "l", 0, "maximum entries")
+	flags.Var(&revisions, "revision", "revision ranges")
+	flags.Var(&revisions, "r", "revision ranges")
+	if err := flags.Parse(args); err != nil {
+		return nil, nil, fmt.Errorf("parse log flags: %w", err)
+	}
+	limitSet := false
+	flags.Visit(func(fl *flag.Flag) {
+		limitSet = limitSet || fl.Name == "limit" || fl.Name == "l"
+	})
+	if limitSet && l.options.Limit <= 0 {
+		return nil, nil, svn.NewError(svn.ErrIncorrectParams, "Argument to --limit must be positive")
+	}
+	var err error
+	if l.options.Ranges, err = logRanges(revisions, changes); err != nil {
+		return nil, nil, err
+	}
+	if err = l.setRevprops(revprops); err != nil {
+		return nil, nil, err
+	}
+	if err = l.setDiff(*depth, tool); err != nil {
+		return nil, nil, err
+	}
+	if (l.allProps || l.noProps) && (!l.xml || len(revprops) > 0 || l.allProps && l.noProps) {
+		return nil, nil, svn.ErrCLArgParsingError
+	}
+	targets, err := l.setPaths(defaultTargets(flags.Args()))
+	return l, targets, err
+}
+
+func logRanges(revisions, changes stringListFlag) ([]svn.RevisionRange, error) {
+	ranges, err := parseRevisionRanges(strings.Join(revisions, ","))
+	if err != nil || len(changes) == 0 {
+		return ranges, err
+	}
+	if len(revisions) > 0 {
+		return nil, svn.ErrCLArgParsingError
+	}
+	ranges, err = parseChangeRanges(changes)
+	if err != nil {
+		return nil, err
+	}
+	for i, r := range ranges {
+		if r.Start.Number < r.End.Number {
+			ranges[i].Start.Number++
+		} else {
+			ranges[i].End.Number++
+		}
+	}
+	return ranges, nil
+}
+
+func (l *logRun) setRevprops(names stringListFlag) error {
+	for _, name := range names {
+		if strings.Contains(name, "=") {
+			return svn.NewError(svn.ErrCLArgParsingError, "cannot assign with 'with-revprop' option (drop the '=')")
+		}
+		if !l.xml {
+			return svn.ErrCLArgParsingError
+		}
+	}
+	l.options.RevisionProperties = names
+	if l.noProps {
+		l.options.RevisionProperties = []string{}
+	}
+	return nil
+}
+
+func (l *logRun) setDiff(depth svn.Depth, tool *diffTool) error {
+	if !l.showDiff && depth != svn.DepthUnknown {
+		return svn.NewError(svn.ErrCLArgParsingError, "'depth' option requires 'diff' option")
+	}
+	if !l.showDiff && (tool.external != "" || tool.internal || tool.extensions != "") {
+		return svn.ErrCLArgParsingError
+	}
+	var err error
+	if l.diff, err = tool.options(l.cmd); err != nil {
+		return err
+	}
+	l.diff.Depth, l.diff.NoDiffDeleted = depth, true
+	if l.showDiff && l.xml {
+		return svn.ErrCLMutuallyExclusiveArgs
+	}
+	return nil
+}
+
+// setPaths takes the relative paths that follow a URL and returns the remaining targets.
+func (l *logRun) setPaths(targets []string) ([]string, error) {
+	if len(targets) == 1 {
+		return targets, nil
+	}
+	if !isURL(targets[0]) {
+		return nil, svn.NewError(svn.ErrCLArgParsingError, "When specifying working copy paths, only one target may be given")
+	}
+	l.options.Paths = targets[1:]
+	for _, p := range l.options.Paths {
+		if filepath.IsAbs(p) || isURL(p) {
+			return nil, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Only relative paths can be specified after a URL for 'svn log', but '%s' is not a relative path", p))
+		}
+	}
+	return targets[:1], nil
+}
+
+func (l *logRun) entry(ctx context.Context, target string, entry *svn.LogEntry) error {
+	if !entry.Revision.IsValid() {
+		if len(l.parents) > 0 {
+			l.parents = l.parents[:len(l.parents)-1]
+			l.groups = l.groups[:len(l.groups)-1]
+		}
+		return nil
+	}
+	if entry.Revision == 0 && entry.Message == "" {
+		return nil
+	}
+	slices.SortFunc(entry.ChangedPaths, func(i, j svn.ChangedPath) int { return cmp.Compare(i.Path, j.Path) })
+	group := l.groups[len(l.groups)-1]
+	if l.search.Match(entry, !l.xml, l.quiet) {
+		if l.xml {
+			group = l.appendXML(group, entry)
+		} else if err := l.print(ctx, target, entry); err != nil {
+			return err
+		}
+	}
+	if entry.HasChildren {
+		l.parents = append(l.parents, entry.Revision)
+		l.groups = append(l.groups, group)
+	}
+	return nil
+}
+
+func (l *logRun) print(ctx context.Context, target string, entry *svn.LogEntry) error {
+	out := l.cmd.stdout
+	l.printed = true
+	printLog(out, entry, l.options.DiscoverChangedPaths, l.quiet, l.parents...)
+	if !l.showDiff || entry.Revision <= 0 {
+		return nil
+	}
+	left := client.DiffTarget{Target: target, Revision: svn.Revision{Kind: svn.RevisionNumber, Number: entry.Revision - 1}}
+	right := left
+	right.Revision.Number++
+	fmt.Fprintln(out)
+	if err := l.cmd.client.Diff(ctx, left, right, out, l.diff); err != nil {
+		return err
+	}
+	fmt.Fprintln(out)
+	return nil
+}
+
+// appendXML adds the entry to group and returns the list for its children.
+func (l *logRun) appendXML(group *[]logXMLEntry, entry *svn.LogEntry) *[]logXMLEntry {
+	item := makeLogXMLEntry(entry, l.options.DiscoverChangedPaths, l.quiet)
+	l.selectRevprops(&item, entry)
+	if len(l.parents) > 0 {
+		item.ReverseMerge = &entry.SubtractiveMerge
+	}
+	*group = append(*group, item)
+	return &(*group)[len(*group)-1].Children
+}
+
+func (l *logRun) selectRevprops(item *logXMLEntry, entry *svn.LogEntry) {
+	names := l.options.RevisionProperties
+	if l.allProps {
+		names = sortedPropertyNames(entry.RevProps)
+	}
+	if len(names) == 0 && !l.noProps {
+		return
+	}
+	if !l.allProps && !slices.Contains(names, "svn:author") {
+		item.Author = ""
+	}
+	if !l.allProps && !slices.Contains(names, "svn:date") {
+		item.Date = ""
+	}
+	if !l.allProps && !slices.Contains(names, "svn:log") {
+		item.Message = nil
+	}
+	var properties []propertyXML
+	for _, name := range names {
+		if v, ok := entry.RevProps[name]; ok && name != "svn:author" && name != "svn:date" && name != "svn:log" {
+			properties = append(properties, xmlProperty(name, v))
+		}
+	}
+	if len(properties) > 0 {
+		item.Revprops = &logProperties{properties}
+	}
+}
+
+func (l *logRun) writeXML() error {
+	if l.incremental {
+		encoder := xml.NewEncoder(l.cmd.stdout)
+		for _, entry := range l.result.Entries {
+			if err := encoder.Encode(entry); err != nil {
+				return fmt.Errorf("encode log entry: %w", err)
+			}
+		}
+		if err := encoder.Flush(); err != nil {
+			return fmt.Errorf("flush log entries: %w", err)
+		}
+		return nil
+	}
+	data, err := xml.MarshalIndent(l.result, "", "\t")
+	if err != nil {
+		return fmt.Errorf("encode log: %w", err)
+	}
+	_, err = fmt.Fprintln(l.cmd.stdout, xml.Header+strings.ReplaceAll(string(data), "\t", ""))
+	return err
+}
+
+// blameOutput formats the lines of blame.
+type blameOutput struct {
+	cmd                  *command
+	xml, merged, verbose bool
+}
+
 func (cmd *command) blame(ctx context.Context, args []string) error {
+	b := blameOutput{cmd: cmd}
 	flags := newFlagSet("blame", cmd.stderr)
 	force := flags.Bool("force", false, "include binary files")
-	merged := flags.Bool("use-merge-history", false, "include merged changes")
+	flags.BoolVar(&b.merged, "use-merge-history", false, "include merged changes")
 	incremental := flags.Bool("incremental", false, "omit XML wrapper")
 	extensions := flags.String("extensions", "", "diff options")
-	xmlOutput := flags.Bool("xml", false, "output in XML")
-	verbose := flags.Bool("verbose", false, "show dates")
-	flags.BoolVar(verbose, "v", false, "show dates")
+	flags.BoolVar(&b.xml, "xml", false, "output in XML")
+	flags.BoolVar(&b.verbose, "verbose", false, "show dates")
+	flags.BoolVar(&b.verbose, "v", false, "show dates")
 	revision := flags.String("revision", "", "revision range")
 	flags.StringVar(revision, "r", "", "revision range")
 	if err := flags.Parse(args); err != nil {
-		return err
+		return fmt.Errorf("parse blame flags: %w", err)
 	}
 	if flags.NArg() == 0 {
 		return errors.New("blame requires at least one target")
 	}
-	start, end, err := parseRevisionRange(*revision)
+	start, end, err := blameRange(*revision)
 	if err != nil {
 		return err
 	}
-	if err := cmd.client.ResolveRelativeTargets(ctx, flags.Args()); err != nil {
+	if err = cmd.client.ResolveRelativeTargets(ctx, flags.Args()); err != nil {
 		return err
-	}
-	if *revision != "" && end.Kind == svn.RevisionUnspecified {
-		end, start = start, svn.Revision{}
 	}
 	x, err := diffExtensions(*extensions)
 	if err != nil {
 		return err
 	}
-	opts := client.BlameOptions{Start: start, End: end, Force: *force, IncludeMerged: *merged}
+	opts := client.BlameOptions{Start: start, End: end, Force: *force, IncludeMerged: b.merged}
 	opts.DiffOptions.IgnoreAllSpace, opts.DiffOptions.IgnoreEOL, opts.DiffOptions.IgnoreSpaceChange = x.IgnoreAllSpace, x.IgnoreEOL, x.IgnoreSpaceChange
-	if *xmlOutput && !*incremental {
+	if b.xml && !*incremental {
 		fmt.Fprint(cmd.stdout, xml.Header, "<blame>\n")
 	}
-	var missing bool
+	missing := false
 	for _, target := range flags.Args() {
-		var result strings.Builder
-		escape := func(s string) { _ = xml.EscapeText(&result, []byte(s)) }
-		if *xmlOutput {
-			raw, _, err := client.SplitPegTarget(target)
-			if err != nil {
-				return err
-			}
-			result.WriteString("<target\n   path=\"")
-			escape(raw)
-			result.WriteString("\">\n")
-		}
-		err := cmd.client.Blame(ctx, target, opts, func(line client.BlameLine) error {
-			if *xmlOutput {
-				fmt.Fprintf(&result, "<entry\n   line-number=\"%d\">\n", line.LineNumber)
-				commit := func(r svn.Revnum, author, date string) {
-					if !r.IsValid() {
-						return
-					}
-					fmt.Fprintf(&result, "<commit\n   revision=\"%d\">\n", r)
-					if author != "" {
-						result.WriteString("<author>")
-						escape(author)
-						result.WriteString("</author>\n")
-					}
-					if date != "" {
-						fmt.Fprintf(&result, "<date>%s</date>\n", date)
-					}
-					result.WriteString("</commit>\n")
-				}
-				commit(line.Revision, line.Author, formatXMLTime(line.Date))
-				if *merged && line.MergedRevision.IsValid() {
-					result.WriteString("<merged\n   path=\"")
-					escape(line.MergedPath)
-					result.WriteString("\">\n")
-					commit(line.MergedRevision, line.MergedAuthor, formatXMLTime(line.MergedDate))
-					result.WriteString("</merged>\n")
-				}
-				result.WriteString("</entry>\n")
-				return nil
-			}
-			if *merged {
-				if line.Merged {
-					fmt.Fprint(cmd.stdout, "G ")
-					line.Revision, line.Author, line.Date = line.MergedRevision, line.MergedAuthor, line.MergedDate
-				} else {
-					fmt.Fprint(cmd.stdout, "  ")
-				}
-			}
-			rev := "-"
-			if line.Revision.IsValid() {
-				rev = fmt.Sprint(line.Revision)
-			}
-			if line.Author == "" {
-				line.Author = "-"
-			}
-			fmt.Fprintf(cmd.stdout, "%6s %10.10s ", rev, line.Author)
-			if *verbose {
-				date := "-"
-				if !line.Date.IsZero() {
-					date = line.Date.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)")
-				}
-				fmt.Fprint(cmd.stdout, date, " ")
-				if *merged {
-					fmt.Fprintf(cmd.stdout, "%-14s ", line.MergedPath)
-				}
-			}
-			_, err := fmt.Fprintln(cmd.stdout, strings.TrimRight(line.Line, "\r\n"))
+		found, err := b.target(ctx, target, opts)
+		if err != nil {
 			return err
-		})
-		switch {
-		case errors.Is(err, svn.ErrClientIsBinaryFile):
-			fmt.Fprintf(cmd.stderr, "Skipping binary file (use --force to treat as text): '%s'\n", target)
-		case errors.Is(err, svn.ErrWCPathNotFound), errors.Is(err, svn.ErrFSNotFile), errors.Is(err, svn.ErrFSNotFound):
-			missing = true
-			if errors.Is(err, svn.ErrWCPathNotFound) {
-				fmt.Fprintf(cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n", diagnosticName(), target)
-			} else {
-				fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), errorCode(err), err)
-			}
-		case err != nil:
-			return err
-		case *xmlOutput:
-			if _, err := fmt.Fprint(cmd.stdout, result.String(), "</target>\n"); err != nil {
-				return err
-			}
 		}
+		missing = missing || !found
 	}
-	if *xmlOutput && !*incremental {
+	if b.xml && !*incremental {
 		fmt.Fprintln(cmd.stdout, "</blame>")
 	}
 	if missing {
 		return svn.NewError(svn.ErrIllegalTarget, "Could not perform blame on all targets because some targets don't exist")
 	}
 	return nil
+}
+
+// blameRange reads a single revision as the end of the range.
+func blameRange(value string) (svn.Revision, svn.Revision, error) {
+	start, end, err := parseRevisionRange(value)
+	if end.Kind == svn.RevisionUnspecified {
+		start, end = end, start
+	}
+	return start, end, err
+}
+
+// target reports false, after a warning, for a target that does not exist.
+func (b blameOutput) target(ctx context.Context, target string, opts client.BlameOptions) (bool, error) {
+	var result strings.Builder
+	receive := b.print
+	if b.xml {
+		raw, _, err := client.SplitPegTarget(target)
+		if err != nil {
+			return false, err
+		}
+		result.WriteString("<target\n   path=\"")
+		escapeXML(&result, raw)
+		result.WriteString("\">\n")
+		receive = func(line client.BlameLine) error {
+			b.writeXML(&result, line)
+			return nil
+		}
+	}
+	err := b.cmd.client.Blame(ctx, target, opts, receive)
+	switch {
+	case errors.Is(err, svn.ErrClientIsBinaryFile):
+		fmt.Fprintf(b.cmd.stderr, "Skipping binary file (use --force to treat as text): '%s'\n", target)
+		return true, nil
+	case errors.Is(err, svn.ErrWCPathNotFound):
+		fmt.Fprintf(b.cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n", diagnosticName(), target)
+		return false, nil
+	case errors.Is(err, svn.ErrFSNotFile), errors.Is(err, svn.ErrFSNotFound):
+		fmt.Fprintf(b.cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), errorCode(err), err)
+		return false, nil
+	case err == nil && b.xml:
+		_, err = fmt.Fprint(b.cmd.stdout, result.String(), "</target>\n")
+	}
+	return true, err
+}
+
+func escapeXML(result *strings.Builder, s string) {
+	_ = xml.EscapeText(result, []byte(s)) // a strings.Builder does not fail
+}
+
+func (b blameOutput) writeXML(result *strings.Builder, line client.BlameLine) {
+	fmt.Fprintf(result, "<entry\n   line-number=\"%d\">\n", line.LineNumber)
+	writeBlameCommit(result, line.Revision, line.Author, formatXMLTime(line.Date))
+	if b.merged && line.MergedRevision.IsValid() {
+		result.WriteString("<merged\n   path=\"")
+		escapeXML(result, line.MergedPath)
+		result.WriteString("\">\n")
+		writeBlameCommit(result, line.MergedRevision, line.MergedAuthor, formatXMLTime(line.MergedDate))
+		result.WriteString("</merged>\n")
+	}
+	result.WriteString("</entry>\n")
+}
+
+func writeBlameCommit(result *strings.Builder, r svn.Revnum, author, date string) {
+	if !r.IsValid() {
+		return
+	}
+	fmt.Fprintf(result, "<commit\n   revision=\"%d\">\n", r)
+	if author != "" {
+		result.WriteString("<author>")
+		escapeXML(result, author)
+		result.WriteString("</author>\n")
+	}
+	if date != "" {
+		fmt.Fprintf(result, "<date>%s</date>\n", date)
+	}
+	result.WriteString("</commit>\n")
+}
+
+func (b blameOutput) print(line client.BlameLine) error {
+	out := b.cmd.stdout
+	if b.merged {
+		mark := "  "
+		if line.Merged {
+			mark = "G "
+			line.Revision, line.Author, line.Date = line.MergedRevision, line.MergedAuthor, line.MergedDate
+		}
+		fmt.Fprint(out, mark)
+	}
+	rev := "-"
+	if line.Revision.IsValid() {
+		rev = fmt.Sprint(line.Revision)
+	}
+	if line.Author == "" {
+		line.Author = "-"
+	}
+	fmt.Fprintf(out, "%6s %10.10s ", rev, line.Author)
+	if b.verbose {
+		date := "-"
+		if !line.Date.IsZero() {
+			date = line.Date.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)")
+		}
+		fmt.Fprint(out, date, " ")
+		if b.merged {
+			fmt.Fprintf(out, "%-14s ", line.MergedPath)
+		}
+	}
+	_, err := fmt.Fprintln(out, strings.TrimRight(line.Line, "\r\n"))
+	return err
 }
 
 func diffExtensions(value string) (client.DiffOptions, error) {
@@ -644,21 +740,7 @@ type logXMLPath struct {
 func makeLogXMLEntry(entry *svn.LogEntry, changedPaths, quiet bool) logXMLEntry {
 	result := logXMLEntry{Revision: entry.Revision, Author: entry.Author, Date: formatXMLTime(entry.Date)}
 	if _, present := entry.RevProps["svn:log"]; !quiet && (present || entry.Message != "") {
-		// libsvn_subr/xml_escape.c: preserve control bytes as decimal escapes.
-		message := entry.Message
-		var escaped strings.Builder
-		start := 0
-		for i, c := range message {
-			if (c < 32 || c == 127) && c != '\n' && c != '\r' && c != '\t' {
-				escaped.WriteString(message[start:i])
-				fmt.Fprintf(&escaped, "?\\%03d", c)
-				start = i + 1
-			}
-		}
-		if start > 0 {
-			escaped.WriteString(message[start:])
-			message = escaped.String()
-		}
+		message := escapeLogMessage(entry.Message)
 		result.Message = &message
 	}
 	if changedPaths {
@@ -672,6 +754,21 @@ func makeLogXMLEntry(entry *svn.LogEntry, changedPaths, quiet bool) logXMLEntry 
 		}
 	}
 	return result
+}
+
+// Ported from libsvn_subr/xml_escape.c: preserve control bytes as decimal escapes.
+func escapeLogMessage(message string) string {
+	var escaped strings.Builder
+	start := 0
+	for i, c := range message {
+		if (c < 32 || c == 127) && c != '\n' && c != '\r' && c != '\t' {
+			escaped.WriteString(message[start:i])
+			fmt.Fprintf(&escaped, "?\\%03d", c)
+			start = i + 1
+		}
+	}
+	escaped.WriteString(message[start:])
+	return escaped.String()
 }
 
 func printLog(output interface{ Write([]byte) (int, error) }, entry *svn.LogEntry, verbose, quiet bool, parents ...svn.Revnum) {
@@ -693,32 +790,40 @@ func printLog(output interface{ Write([]byte) (int, error) }, entry *svn.LogEntr
 	}
 	fmt.Fprintln(output)
 	if verbose && len(entry.ChangedPaths) != 0 {
-		fmt.Fprintln(output, "Changed paths:")
-		for _, change := range entry.ChangedPaths {
-			fmt.Fprintf(output, "   %c %s", change.Action, change.Path)
-			if change.CopyfromPath != "" && change.CopyfromRev.IsValid() {
-				fmt.Fprintf(output, " (from %s:%d)", change.CopyfromPath, change.CopyfromRev)
-			}
-			fmt.Fprintln(output)
-		}
+		printChangedPaths(output, entry.ChangedPaths)
 	}
 	if len(parents) > 0 {
-		if entry.SubtractiveMerge {
-			fmt.Fprint(output, "Reverse merged via:")
-		} else {
-			fmt.Fprint(output, "Merged via:")
-		}
-		for i, r := range parents {
-			if i != 0 {
-				fmt.Fprint(output, ",")
-			}
-			fmt.Fprintf(output, " r%d", r)
-		}
-		fmt.Fprintln(output)
+		printMergeParents(output, entry.SubtractiveMerge, parents)
 	}
 	if !quiet {
 		fmt.Fprintf(output, "\n%s\n", entry.Message)
 	}
+}
+
+func printChangedPaths(output io.Writer, changes []svn.ChangedPath) {
+	fmt.Fprintln(output, "Changed paths:")
+	for _, change := range changes {
+		fmt.Fprintf(output, "   %c %s", change.Action, change.Path)
+		if change.CopyfromPath != "" && change.CopyfromRev.IsValid() {
+			fmt.Fprintf(output, " (from %s:%d)", change.CopyfromPath, change.CopyfromRev)
+		}
+		fmt.Fprintln(output)
+	}
+}
+
+func printMergeParents(output io.Writer, reverse bool, parents []svn.Revnum) {
+	if reverse {
+		fmt.Fprint(output, "Reverse merged via:")
+	} else {
+		fmt.Fprint(output, "Merged via:")
+	}
+	for i, r := range parents {
+		if i != 0 {
+			fmt.Fprint(output, ",")
+		}
+		fmt.Fprintf(output, " r%d", r)
+	}
+	fmt.Fprintln(output)
 }
 
 type blameXML struct {
