@@ -1,9 +1,14 @@
 package servers
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestDockerComposePath(t *testing.T) {
@@ -27,5 +32,20 @@ func TestDockerRequested(t *testing.T) {
 	t.Setenv("GOSVN_DOCKER", "0")
 	if dockerRequested() {
 		t.Fatal("dockerRequested() is true for 0")
+	}
+}
+
+func TestWaitForHTTPRetriesClosedConnections(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		if attempts.Add(1) == 1 {
+			panic(http.ErrAbortHandler)
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := waitForHTTP(ctx, server.URL); err != nil || attempts.Load() < 2 {
+		t.Fatalf("ready after %d attempts: %v", attempts.Load(), err)
 	}
 }

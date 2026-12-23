@@ -3,8 +3,10 @@ package servers
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -55,6 +57,18 @@ type DockerServers struct {
 // the test when Docker is unavailable.
 func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOptions) *DockerServers {
 	t.Helper()
+	return startDockerServers(t, repositoriesRoot, options, "")
+}
+
+// StartAnonymousDockerServers is StartDockerServers with "Satisfy Any", so that mod_authz_svn can
+// allow requests without credentials.
+func StartAnonymousDockerServers(t testing.TB, repositoriesRoot string, options DockerOptions) *DockerServers {
+	t.Helper()
+	return startDockerServers(t, repositoriesRoot, options, "  Satisfy Any\n")
+}
+
+func startDockerServers(t testing.TB, repositoriesRoot string, options DockerOptions, access string) *DockerServers {
+	t.Helper()
 	docker := testutil.RequireTool(t, "docker", "GOSVN_DOCKER_BIN")
 	options.applyDefaults()
 	repositoriesRoot = absoluteDirectory(t, repositoriesRoot)
@@ -95,7 +109,7 @@ func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 		write("authz", data)
 		authzFile = "/run/go-svn/options/authz"
 	}
-	write("dav.conf", []byte(davDirectives(options.DisableV2, authzFile)))
+	write("dav.conf", []byte(davDirectives(options.DisableV2, authzFile)+access))
 	project := "gosvn-" + strconv.Itoa(os.Getpid()) + "-" + svnPort
 	environment := append(os.Environ(),
 		"GOSVN_REPOS_ROOT="+repositoriesRoot,
@@ -138,14 +152,13 @@ func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 
 	ctx, cancel := context.WithTimeout(context.Background(), options.StartupTimeout)
 	defer cancel()
-	for name, address := range map[string]string{
-		"svnserve": net.JoinHostPort("127.0.0.1", svnPort),
-		"httpd":    net.JoinHostPort("127.0.0.1", httpPort),
-	} {
-		if err := waitForAddress(ctx, address); err != nil {
-			servers.Close()
-			t.Fatalf("wait for Docker %s: %v", name, err)
-		}
+	if err := waitForAddress(ctx, net.JoinHostPort("127.0.0.1", svnPort)); err != nil {
+		servers.Close()
+		t.Fatalf("wait for Docker svnserve: %v", err)
+	}
+	if err := waitForHTTP(ctx, servers.HTTPURL); err != nil {
+		servers.Close()
+		t.Fatalf("wait for Docker httpd: %v", err)
 	}
 	return servers
 }
@@ -185,6 +198,33 @@ func waitForAddress(ctx context.Context, address string) error {
 		connection, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
 		if err == nil {
 			_ = connection.Close()
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s: %w", address, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+// waitForHTTP waits for any response. Docker accepts connections to a published port before httpd
+// listens, and then closes them.
+func waitForHTTP(ctx context.Context, address string) error {
+	client := &http.Client{Transport: &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // The fixture certificate is self-signed.
+	}}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+		if err != nil {
+			return fmt.Errorf("create readiness request: %w", err)
+		}
+		response, err := client.Do(request)
+		if err == nil {
+			_ = response.Body.Close()
 			return nil
 		}
 		select {
