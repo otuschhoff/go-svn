@@ -114,14 +114,22 @@ func (client *Client) resolveDescription(ctx context.Context, description Confli
 	if err = client.ResolveWithChoice(ctx, description.Path, choice); err != nil {
 		return err
 	}
-	action := notify.ActionResolved
-	if description.Tree && (choice == wc.ConflictMineConflict || choice == wc.ConflictWorking) {
-		if description.LocalChange == conflictLocalMovedAway && choice == wc.ConflictWorking {
-			client.notify(notify.Notify{Action: notify.ActionMoveBroken, Path: description.Path, Kind: description.Kind})
-		}
-		action = notify.ActionResolvedTree
+	report := func(action notify.Action) {
+		client.notify(notify.Notify{Action: action, Path: description.Path, Kind: description.Kind})
 	}
-	client.notify(notify.Notify{Action: action, Path: description.Path, Kind: description.Kind})
+	if description.Tree {
+		if description.LocalChange == conflictLocalMovedAway && choice == wc.ConflictWorking {
+			report(notify.ActionMoveBroken)
+		}
+		report(notify.ActionResolvedTree)
+		return nil
+	}
+	if description.Text {
+		report(notify.ActionResolvedText)
+	}
+	if description.Property {
+		report(notify.ActionResolved)
+	}
 	return nil
 }
 

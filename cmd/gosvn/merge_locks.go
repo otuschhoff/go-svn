@@ -294,10 +294,9 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	// svn prints no summary after this error.
 	// errors.Is would match every error with this code.
 	if failure, ok := errors.AsType[*svn.Error](err); ok && failure == client.ErrConflictsUnresolved {
-		cmd.printResolved(conflicts)
-	} else {
-		cmd.printConflicts(conflicts)
+		return err
 	}
+	cmd.printConflicts(conflicts)
 	return err
 }
 
@@ -737,7 +736,9 @@ func (cmd *command) externalConflict(ctx context.Context, p, mode string, count 
 	if err = cmd.client.Resolve(ctx, p); err != nil {
 		return fmt.Errorf("resolve %s: %w", p, err)
 	}
-	count(notify.Notify{Action: notify.ActionResolvedText, Path: p})
+	resolved := notify.Notify{Action: notify.ActionResolvedText, Path: p}
+	cmd.notify(resolved)
+	count(resolved)
 	return nil
 }
 

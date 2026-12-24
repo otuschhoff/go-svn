@@ -117,7 +117,6 @@ type conflictCounts struct {
 	texts, properties, trees, skipped int
 	acceptedTexts, acceptedProps      int
 	acceptedTrees                     int
-	resolved, resolvedTrees           []string
 	open                              []notify.Notify // conflicts raised and not yet resolved by the user
 }
 
@@ -161,9 +160,9 @@ func (c *conflictCounts) add(n notify.Notify) {
 			c.acceptedTrees++
 		}
 	case notify.ActionResolvedTree:
-		c.resolvedTrees = append(c.resolvedTrees, displayPath(n.Path))
+		c.acceptedTrees++
 	case notify.ActionResolvedText:
-		c.resolved = append(c.resolved, displayPath(n.Path))
+		c.acceptedTexts++
 	case notify.ActionUpdateUpdate:
 		if n.ContentState == 'C' {
 			c.texts++
@@ -182,22 +181,12 @@ func (cmd *command) printConflicts(c *conflictCounts) {
 	if c.texts+c.properties+c.trees+c.skipped == 0 {
 		return
 	}
-	cmd.printResolved(c)
 	fmt.Fprintln(cmd.stdout, "Summary of conflicts:")
-	cmd.printConflictCount("Text", c.texts, len(c.resolved)+c.acceptedTexts)
+	cmd.printConflictCount("Text", c.texts, c.acceptedTexts)
 	cmd.printConflictCount("Property", c.properties, c.acceptedProps)
-	cmd.printConflictCount("Tree", c.trees, len(c.resolvedTrees)+c.acceptedTrees)
+	cmd.printConflictCount("Tree", c.trees, c.acceptedTrees)
 	if c.skipped != 0 {
 		fmt.Fprintf(cmd.stdout, "  Skipped paths: %d\n", c.skipped)
-	}
-}
-
-func (cmd *command) printResolved(c *conflictCounts) {
-	for _, p := range c.resolved {
-		fmt.Fprintf(cmd.stdout, "Merge conflicts in '%s' marked as resolved.\n", p)
-	}
-	for _, p := range c.resolvedTrees {
-		fmt.Fprintf(cmd.stdout, "Tree conflict at '%s' marked as resolved.\n", p)
 	}
 }
 
@@ -272,13 +261,15 @@ func (cmd *command) changelistMembers(ctx context.Context, targets, changelists 
 
 // updateTargets updates each target. A nonempty tool, "edit" or "launch", handles text conflicts.
 func (cmd *command) updateTargets(ctx context.Context, targets []string, rev svn.Revnum, options wc.UpdateOptions, tool string) error {
-	count, summarize := cmd.conflictSummary()
-	defer summarize()
+	accept := options.Accept
+	options.Accept = wc.ConflictPostpone
+	conflicts := &conflictCounts{}
 	var summary strings.Builder
 	missing := 0
 	for _, target := range targets {
-		updated, found, err := cmd.updateTarget(ctx, target, rev, options, tool, count)
+		updated, found, err := cmd.updateTarget(ctx, target, rev, options, tool, conflicts.add)
 		if err != nil {
+			cmd.printConflicts(conflicts)
 			return err
 		}
 		if !found {
@@ -288,11 +279,15 @@ func (cmd *command) updateTargets(ctx context.Context, targets []string, rev svn
 			continue
 		}
 		if !found {
-			count(notify.Notify{Action: notify.ActionSkip})
+			conflicts.add(notify.Notify{Action: notify.ActionSkip})
 		} else if updated.IsValid() {
 			fmt.Fprintf(&summary, "  Updated '%s' to r%d.\n", displayPath(target), updated)
 		}
 	}
+	if err := cmd.acceptConflicts(ctx, conflicts, accept); err != nil {
+		return err
+	}
+	defer cmd.printConflicts(conflicts)
 	if missing == len(targets) {
 		return svn.NewError(svn.ErrWCNotWorkingCopy, "None of the targets are working copies")
 	}
@@ -300,6 +295,22 @@ func (cmd *command) updateTargets(ctx context.Context, targets []string, rev svn
 		fmt.Fprintf(cmd.stdout, "Summary of updates:\n%s", summary.String())
 	}
 	return nil
+}
+
+// acceptConflicts resolves the conflicts that an update left.
+func (cmd *command) acceptConflicts(ctx context.Context, conflicts *conflictCounts, accept wc.ConflictChoice) error {
+	if accept == wc.ConflictPostpone || len(conflicts.open) == 0 {
+		return nil
+	}
+	paths := make([]string, len(conflicts.open))
+	for i, n := range conflicts.open {
+		paths[i] = n.Path
+	}
+	slices.Sort(paths)
+	if err := cmd.resolveAll(ctx, slices.Compact(paths), accept, svn.DepthEmpty, false); err != nil {
+		return err
+	}
+	return conflicts.close(func(string) (bool, error) { return true, nil })
 }
 
 // updateTarget reports false for a target that is not a working copy.
@@ -384,11 +395,20 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 	}
 	options.ExternalDiff3 = *diff3
 	options.IgnoreAncestry, options.IgnoreExternals, options.Force = *ignore, *ignoreExternals, *force
+	choice := options.Accept
+	options.Accept = wc.ConflictPostpone
+	conflicts := &conflictCounts{}
+	options.Notify = conflicts.add
 	updated, err := cmd.client.Switch(ctx, target, flags.Arg(0), rev, options)
-	if err == nil {
-		fmt.Fprintf(cmd.stdout, "Updated to revision %d.\n", updated)
+	if err != nil {
+		return err
 	}
-	return err
+	fmt.Fprintf(cmd.stdout, "Updated to revision %d.\n", updated)
+	if err = cmd.acceptConflicts(ctx, conflicts, choice); err != nil {
+		return err
+	}
+	cmd.printConflicts(conflicts)
+	return nil
 }
 
 func (cmd *command) commit(ctx context.Context, args []string) error {
@@ -716,10 +736,10 @@ func (cmd *command) resolve(ctx context.Context, args []string, deprecated bool)
 		}
 		*acceptValue = "working"
 	}
-	return cmd.resolveAutomatic(ctx, targets, *acceptValue, depth)
+	return cmd.resolveAutomatic(ctx, targets, *acceptValue, depth, !deprecated && depth == svn.DepthEmpty)
 }
 
-func (cmd *command) resolveAutomatic(ctx context.Context, targets []string, acceptValue string, depth svn.Depth) error {
+func (cmd *command) resolveAutomatic(ctx context.Context, targets []string, acceptValue string, depth svn.Depth, mustExist bool) error {
 	switch acceptValue {
 	case "postpone", "edit", "launch":
 		return svn.NewError(svn.ErrCLArgParsingError, "invalid 'accept' ARG")
@@ -728,6 +748,10 @@ func (cmd *command) resolveAutomatic(ctx context.Context, targets []string, acce
 	if err != nil {
 		return err
 	}
+	return cmd.resolveAll(ctx, targets, choice, depth, mustExist)
+}
+
+func (cmd *command) resolveAll(ctx context.Context, targets []string, choice wc.ConflictChoice, depth svn.Depth, mustExist bool) error {
 	if choice == wc.ConflictMineConflict && cmd.client.Callbacks.Notify != nil {
 		fn := cmd.client.Callbacks.Notify
 		defer func() { cmd.client.Callbacks.Notify = fn }()
@@ -739,21 +763,46 @@ func (cmd *command) resolveAutomatic(ctx context.Context, targets []string, acce
 			fn(n)
 		}
 	}
+	failed := false
 	for _, target := range targets {
-		var victim string
-		err := cmd.client.ResolveConflicts(ctx, target, depth, func(_ context.Context, d client.ConflictDescription) (wc.ConflictChoice, error) {
-			victim = d.Path
-			return choice, nil
-		})
-		if errors.Is(err, svn.ErrClientConflictOptionNotApplicable) {
-			fmt.Fprintf(cmd.stderr, "%s: warning: W195024: Inapplicable conflict resolution option given for conflicted path '%s'\n", diagnosticName(), victim)
-			return svn.NewError(svn.ErrWCConflictResolverFailure, "Failure occurred resolving one or more conflicts")
+		if mustExist {
+			if _, err := cmd.client.DescribeConflict(ctx, target); err != nil {
+				return err
+			}
 		}
+		descriptions, err := cmd.client.DescribeConflicts(ctx, target, depth)
 		if err != nil {
 			return err
 		}
+		for _, d := range descriptions {
+			ok, err := cmd.resolveOne(ctx, d.Path, choice)
+			if err != nil {
+				return err
+			}
+			failed = failed || !ok
+		}
+	}
+	if failed {
+		return svn.NewError(svn.ErrWCConflictResolverFailure, "Failure occurred resolving one or more conflicts")
 	}
 	return nil
+}
+
+// resolveOne reports false, after a warning, if the choice does not apply to the conflict.
+func (cmd *command) resolveOne(ctx context.Context, path string, choice wc.ConflictChoice) (bool, error) {
+	err := cmd.client.ResolveConflicts(ctx, path, svn.DepthEmpty, func(_ context.Context, d client.ConflictDescription) (wc.ConflictChoice, error) {
+		// Only the library can take a whole side of a tree conflict; that discards local changes.
+		if d.Tree && (choice == wc.ConflictMine || choice == wc.ConflictTheirs) {
+			return choice, svn.ErrClientConflictOptionNotApplicable
+		}
+		return choice, nil
+	})
+	if errors.Is(err, svn.ErrClientConflictOptionNotApplicable) {
+		cmd.flushStdout()
+		fmt.Fprintf(cmd.stderr, "%s: warning: W195024: Inapplicable conflict resolution option given for conflicted path '%s'\n", diagnosticName(), path)
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (cmd *command) cleanup(ctx context.Context, args []string) error {

@@ -125,3 +125,52 @@ func TestResolveInteractivePostponeAllAndEOF(t *testing.T) {
 		t.Fatalf("resolve EOF failed: code=%d stderr=%q", code, stderr.String())
 	}
 }
+
+// Like svn 1.15.0, no option takes a whole side of a tree conflict: local changes stay.
+func TestAcceptOnTreeConflict(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	u := repo.URL()
+	runCLI(t, "co", u, "seed")
+	write := func(p, text string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("seed/f", "base\n")
+	write("seed/g", "base\n")
+	runCLI(t, "add", "seed/f", "seed/g")
+	runCLI(t, "ci", "-m1", "seed")
+	write("seed/f", "theirs\n")
+	runCLI(t, "rm", "seed/g")
+	runCLI(t, "ci", "-m2", "seed")
+	check := func(wantCode int, want string, args ...string) {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		if code := run(t.Context(), args, nil, &out, &stderr); code != wantCode || !strings.Contains(out.String()+stderr.String(), want) {
+			t.Errorf("%q = %d, want %q:\n%s%s", args, code, want, out.String(), stderr.String())
+		}
+	}
+	const inapplicable = "warning: W195024: Inapplicable conflict resolution option given for conflicted path '"
+	for _, accept := range []string{"mine-full", "theirs-full", "working"} {
+		dir := "wc-" + accept
+		runCLI(t, "co", "-r1", u, dir)
+		write(filepath.Join(dir, "f"), "mine\n")
+		write(filepath.Join(dir, "g"), "mine\n")
+		if accept == "working" {
+			check(0, "Tree conflicts: 0 remaining (and 1 already resolved)", "up", "--accept", accept, dir)
+		} else {
+			check(1, inapplicable, "up", "--accept", accept, dir)
+			check(1, inapplicable, "resolve", "--accept", accept, filepath.Join(dir, "g"))
+			check(0, "Tree conflict at '"+filepath.Join(dir, "g")+"' marked as resolved.", "resolve", "--accept", "working", filepath.Join(dir, "g"))
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "g")); err != nil || string(got) != "mine\n" { //nolint:gosec // the test names the file
+			t.Errorf("%s: the local edit is lost: %q %v", accept, got, err)
+		}
+	}
+	check(1, "E155010", "resolve", "--accept", "working", "seed/none")
+}

@@ -54,6 +54,8 @@ func (cmd *command) notify(event notify.Notify) {
 		fmt.Fprintf(cmd.stdout, "Breaking move with source path '%s'\n", event.Path)
 	case notify.ActionResolvedTree:
 		fmt.Fprintf(cmd.stdout, "Tree conflict at '%s' marked as resolved.\n", event.Path)
+	case notify.ActionResolvedText:
+		fmt.Fprintf(cmd.stdout, "Merge conflicts in '%s' marked as resolved.\n", event.Path)
 	case notify.ActionResolved:
 		fmt.Fprintf(cmd.stdout, "Resolved conflicted state of '%s'\n", event.Path)
 	case notify.ActionForeignCopyBegin:

@@ -75,9 +75,7 @@ func (r *interactiveResolver) resolve(ctx context.Context, d client.ConflictDesc
 			return wc.ConflictPostpone, err
 		}
 		r.printPrompt(d)
-		if flusher, ok := r.cmd.stdout.(interface{ Flush() error }); ok {
-			_ = flusher.Flush()
-		}
+		r.cmd.flushStdout()
 		line, err := r.reader.ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
 			return wc.ConflictPostpone, fmt.Errorf("read conflict choice: %w", err)
@@ -290,4 +288,11 @@ func readBoundedConflictFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("file %s exceeds %d byte interactive diff limit", path, maxInteractiveDiffBytes)
 	}
 	return data, nil
+}
+
+// flushStdout keeps the order of the output when a prompt or a warning follows.
+func (cmd *command) flushStdout() {
+	if flusher, ok := cmd.stdout.(interface{ Flush() error }); ok {
+		_ = flusher.Flush()
+	}
 }
