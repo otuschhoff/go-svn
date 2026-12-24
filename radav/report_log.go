@@ -31,7 +31,7 @@ type logRevPropXML struct {
 }
 
 type logItemXML struct {
-	Revision         int64           `xml:"version-name"`
+	Revision         *svn.Revnum     `xml:"version-name"`
 	Author           string          `xml:"creator-displayname"`
 	Date             string          `xml:"date"`
 	CreationDate     string          `xml:"creationdate"`
@@ -54,7 +54,7 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 		return err
 	}
 	return session.reportElements(ctx, rawURL, logReportBody(options), "log-item", func(decoder *xml.Decoder, start xml.StartElement) error {
-		item := logItemXML{Revision: int64(svn.InvalidRevnum)}
+		var item logItemXML
 		if decodeErr := decoder.DecodeElement(&item, &start); decodeErr != nil {
 			return fmt.Errorf("decode log item: %w", decodeErr)
 		}
@@ -106,10 +106,11 @@ func logReportBody(options ra.LogOptions) []byte {
 }
 
 func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
-	if !svn.Revnum(item.Revision).IsValid() {
+	// svn.InvalidRevnum closes the children of a merged revision.
+	if item.Revision == nil || !item.Revision.IsValid() && *item.Revision != svn.InvalidRevnum {
 		return nil, malformed("log item omitted a valid revision")
 	}
-	entry := &svn.LogEntry{Revision: svn.Revnum(item.Revision), Author: item.Author, Message: item.Comment, RevProps: make(svn.Props), HasChildren: item.HasChildren != nil, SubtractiveMerge: item.SubtractiveMerge != nil}
+	entry := &svn.LogEntry{Revision: *item.Revision, Author: item.Author, Message: item.Comment, RevProps: make(svn.Props), HasChildren: item.HasChildren != nil, SubtractiveMerge: item.SubtractiveMerge != nil}
 	date := item.Date
 	if date == "" {
 		date = item.CreationDate

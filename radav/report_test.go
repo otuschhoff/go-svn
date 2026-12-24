@@ -54,7 +54,7 @@ func TestReadReports(t *testing.T) {
 			}
 			_, _ = io.WriteString(writer, `<S:get-locks-report xmlns:S="svn:"><S:lock><S:path>/trunk/file</S:path><S:token>token</S:token><S:owner>alice</S:owner><S:comment>note</S:comment><S:creationdate>2020-01-01T00:00:00Z</S:creationdate></S:lock></S:get-locks-report>`)
 		case strings.Contains(string(body), "<S:log-report"):
-			_, _ = io.WriteString(writer, `<S:log-report xmlns:S="svn:" xmlns:D="DAV:"><S:log-item><D:version-name>7</D:version-name><D:creator-displayname>alice</D:creator-displayname><S:date>2020-01-01T00:00:00Z</S:date><D:comment>message</D:comment><S:added-path node-kind="file" text-mods="true" prop-mods="false" copyfrom-path="/old" copyfrom-rev="6">/trunk/file</S:added-path><S:has-children/></S:log-item></S:log-report>`)
+			_, _ = io.WriteString(writer, `<S:log-report xmlns:S="svn:" xmlns:D="DAV:"><S:log-item><D:version-name>7</D:version-name><D:creator-displayname>alice</D:creator-displayname><S:date>2020-01-01T00:00:00Z</S:date><D:comment>message</D:comment><S:added-path node-kind="file" text-mods="true" prop-mods="false" copyfrom-path="/old" copyfrom-rev="6">/trunk/file</S:added-path><S:has-children/></S:log-item><S:log-item><D:version-name>-1</D:version-name></S:log-item></S:log-report>`)
 		case strings.Contains(string(body), "<S:file-revs-report"):
 			_, _ = io.WriteString(writer, `<S:file-revs-report xmlns:S="svn:"><S:file-rev path="/trunk/file" rev="7"><S:rev-prop name="svn:author">alice</S:rev-prop><S:set-prop name="custom">value</S:set-prop><S:remove-prop name="gone"/><S:merged-revision/></S:file-rev></S:file-revs-report>`)
 		default:
@@ -114,7 +114,7 @@ func TestReadReports(t *testing.T) {
 	}
 	var logs []*svn.LogEntry
 	err = session.Log(ctx, ra.LogOptions{Paths: []string{"trunk"}, Start: 7, End: 7, DiscoverChangedPaths: true}, func(entry *svn.LogEntry) error { logs = append(logs, entry); return nil })
-	if err != nil || len(logs) != 1 || !logs[0].HasChildren || len(logs[0].ChangedPaths) != 1 || logs[0].ChangedPaths[0].CopyfromRev != 6 {
+	if err != nil || len(logs) != 2 || logs[1].Revision != svn.InvalidRevnum || !logs[0].HasChildren || len(logs[0].ChangedPaths) != 1 || logs[0].ChangedPaths[0].CopyfromRev != 6 {
 		t.Fatalf("logs=%#v error=%v", logs, err)
 	}
 	var fileRevision ra.FileRevision
