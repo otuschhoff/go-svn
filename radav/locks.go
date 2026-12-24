@@ -224,7 +224,7 @@ func (session *Session) changeRevProp(ctx context.Context, revision svn.Revnum, 
 }
 
 func revisionPropertyUpdateXML(name string, value, oldValue []byte, dontCare bool) ([]byte, error) {
-	properties := svn.Props{name: append([]byte(nil), value...)}
+	properties := svn.Props{name: bytes.Clone(value)}
 	var oldValues map[string]*[]byte
 	if !dontCare {
 		oldValues = map[string]*[]byte{name: nil}

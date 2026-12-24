@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -287,7 +288,7 @@ func importProperties(filename, basename string, mode os.FileMode, options Impor
 	for pattern, values := range options.AutoProps {
 		if matched, _ := path.Match(pattern, basename); matched {
 			for name, value := range values {
-				properties[name] = append([]byte(nil), value...)
+				properties[name] = bytes.Clone(value)
 			}
 		}
 	}

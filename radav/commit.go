@@ -345,7 +345,7 @@ func (directory *commitDir) ChangeProp(_ context.Context, name string, value []b
 	if directory.closed {
 		return svn.NewError(svn.ErrIncorrectParams, "directory is closed")
 	}
-	directory.properties[name] = append([]byte(nil), value...)
+	directory.properties[name] = bytes.Clone(value) // nil deletes, empty does not
 	return nil
 }
 
@@ -456,7 +456,7 @@ func (file *commitFile) ChangeProp(_ context.Context, name string, value []byte)
 	if file.closed {
 		return svn.NewError(svn.ErrIncorrectParams, "file is closed")
 	}
-	file.properties[name] = append([]byte(nil), value...)
+	file.properties[name] = bytes.Clone(value)
 	return nil
 }
 

@@ -46,6 +46,15 @@ func RunWrites(t *testing.T, fixture WriteFixture) {
 	if err != nil || string(directoryProps["custom:directory"]) != "set" {
 		t.Fatalf("directory props=%v error=%v", directoryProps, err)
 	}
+	_, fileProps, err := session.GetFile(ctx, "project/data.bin", 1, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, properties := range map[string]svn.Props{"directory": directoryProps, "file": fileProps} {
+		if value, ok := properties["custom:empty"]; !ok || len(value) != 0 {
+			t.Fatalf("empty %s property=%q present=%v", name, value, ok)
+		}
+	}
 
 	commit(ctx, t, session, 1, svn.Props{"svn:log": []byte("write conformance changes")}, nil, false, func(root delta.DirEditor) error {
 		return fixture.changeProject(ctx, root)
@@ -69,11 +78,17 @@ func addProject(ctx context.Context, root delta.DirEditor, large []byte) error {
 	if propErr := directory.ChangeProp(ctx, "custom:directory", []byte("set")); propErr != nil {
 		return propErr
 	}
+	if propErr := directory.ChangeProp(ctx, "custom:empty", []byte{}); propErr != nil {
+		return propErr
+	}
 	file, err := directory.AddFile(ctx, "project/data.bin", nil)
 	if err != nil {
 		return err
 	}
 	if propErr := file.ChangeProp(ctx, "custom:file", []byte("set")); propErr != nil {
+		return propErr
+	}
+	if propErr := file.ChangeProp(ctx, "custom:empty", []byte{}); propErr != nil {
 		return propErr
 	}
 	if writeErr := writeFulltext(ctx, file, nil, large); writeErr != nil {
@@ -148,6 +163,12 @@ func checkRevProps(ctx context.Context, t *testing.T, session ra.Session) {
 	}
 	if err := session.ChangeRevProp(ctx, 2, "custom:cas", nil, []byte("one"), false); err != nil {
 		t.Fatal(err)
+	}
+	if err := session.ChangeRevProp(ctx, 2, "custom:empty", []byte{}, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if value, ok, err := session.RevProp(ctx, 2, "custom:empty"); err != nil || !ok || len(value) != 0 {
+		t.Fatalf("empty revision property=%q present=%v error=%v", value, ok, err)
 	}
 }
 
