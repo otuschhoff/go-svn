@@ -275,40 +275,56 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 	return entries, resolved, props, nil
 }
 
-// List visits matching paths relative to name, respecting the requested depth.
+// List reports name and its descendants by absolute repository path, respecting the requested depth.
 func (session *Session) List(ctx context.Context, name string, revision svn.Revnum, patterns []string, depth svn.Depth, fields svn.DirentFields, handler func(string, *svn.Dirent) error) error {
-	if depth == svn.DepthEmpty {
-		return nil
-	}
-	recurse := depth == svn.DepthInfinity || depth == svn.DepthUnknown
-	visit := func(current string, entry svn.Dirent) error {
-		relative := strings.TrimPrefix(path.Join(strings.TrimPrefix(current, name), entry.Path), "/")
-		if handler == nil || !svnutf.Matches(patterns, relative) {
-			return nil
-		}
-		masked := maskDirent(entry, fields)
-		masked.Path = relative
-		return handler(relative, &masked)
-	}
-	return session.walkDir(ctx, name, revision, recurse, visit)
-}
-
-func (session *Session) walkDir(ctx context.Context, current string, revision svn.Revnum, recurse bool, visit func(string, svn.Dirent) error) error {
-	entries, _, _, err := session.GetDir(ctx, current, revision, svn.DirentAll)
+	start, err := session.Stat(ctx, name, revision)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
+	if start == nil {
+		return svn.NewError(svn.ErrFSNotFound, name)
+	}
+	walker := listWalker{session: session, revision: revision, patterns: patterns, fields: fields, handler: handler}
+	return walker.walk(ctx, name, *start, depth)
+}
+
+type listWalker struct {
+	session  *Session
+	revision svn.Revnum
+	patterns []string
+	fields   svn.DirentFields
+	handler  func(string, *svn.Dirent) error
+}
+
+func (w *listWalker) walk(ctx context.Context, name string, entry svn.Dirent, depth svn.Depth) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	full := "/" + path.Join(w.session.sessionAnchor(), name)
+	if w.handler != nil && svnutf.Matches(w.patterns, full) {
+		masked := maskDirent(entry, w.fields)
+		masked.Path = full
+		if err := w.handler(full, &masked); err != nil {
 			return err
 		}
-		if err := visit(current, entry); err != nil {
-			return err
+	}
+	if entry.Kind != svn.NodeDir || depth == svn.DepthEmpty {
+		return nil
+	}
+	children, _, _, err := w.session.GetDir(ctx, name, w.revision, svn.DirentAll)
+	if err != nil {
+		return err
+	}
+	childDepth := svn.DepthEmpty
+	if depth == svn.DepthInfinity || depth == svn.DepthUnknown {
+		childDepth = svn.DepthInfinity
+	}
+	for _, child := range children {
+		if depth == svn.DepthFiles && child.Kind == svn.NodeDir {
+			continue
 		}
-		if recurse && entry.Kind == svn.NodeDir {
-			if err := session.walkDir(ctx, path.Join(current, entry.Path), revision, recurse, visit); err != nil {
-				return err
-			}
+		if err := w.walk(ctx, path.Join(name, child.Path), child, childDepth); err != nil {
+			return err
 		}
 	}
 	return nil

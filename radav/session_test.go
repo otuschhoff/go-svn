@@ -39,7 +39,7 @@ func TestListCancellationInsideFilteredDirectory(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	err := session.List(ctx, "trunk", 3, []string{"*.txt"}, svn.DepthInfinity, svn.DirentKind, func(name string, entry *svn.Dirent) error {
-		if name != "sub/a.txt" || entry.Path != name || entry.Kind != svn.NodeFile || entry.Size != 0 {
+		if name != "/trunk/sub/a.txt" || entry.Path != name || entry.Kind != svn.NodeFile || entry.Size != 0 {
 			t.Fatalf("unexpected entry %q: %+v", name, entry)
 		}
 		cancel()

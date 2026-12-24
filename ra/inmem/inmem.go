@@ -265,7 +265,7 @@ func (session *Session) GetDir(_ context.Context, name string, revision svn.Revn
 	return entries, resolved, node.Props.Clone(), nil
 }
 
-// List visits matching descendants in depth-first order up to the requested depth.
+// List reports a node and its descendants by absolute repository path, up to the requested depth.
 func (session *Session) List(ctx context.Context, name string, revision svn.Revnum, patterns []string, depth svn.Depth, fields svn.DirentFields, handler func(string, *svn.Dirent) error) error {
 	if handler == nil {
 		return svn.ErrIncorrectParams
@@ -277,12 +277,12 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 	if node == nil {
 		return svn.NewError(svn.ErrFSNotFound, name)
 	}
-	return walkList(ctx, node, "", depth, func(relative string, current *Node) error {
-		if relative == "" || !svnutf.Matches(patterns, relative) {
+	return walkList(ctx, node, "/"+join(session.basePath(), name), depth, func(full string, current *Node) error {
+		if !svnutf.Matches(patterns, full) {
 			return nil
 		}
-		dirent := maskDirent(nodeDirent(relative, current), fields)
-		return handler(relative, &dirent)
+		dirent := maskDirent(nodeDirent(full, current), fields)
+		return handler(full, &dirent)
 	})
 }
 
@@ -305,7 +305,7 @@ func walkList(ctx context.Context, node *Node, relative string, depth svn.Depth,
 		if depth == svn.DepthFiles && child.Kind == svn.NodeDir {
 			continue
 		}
-		childPath := strings.TrimPrefix(path.Join(relative, name), "./")
+		childPath := path.Join(relative, name)
 		if err := walkList(ctx, child, childPath, childDepth, visit); err != nil {
 			return err
 		}

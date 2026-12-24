@@ -238,19 +238,29 @@ func (fixture Fixture) checkList(t *testing.T, session ra.Session) {
 	}); err != nil || matched != 1 {
 		t.Fatalf("pattern matches=%d error=%v", matched, err)
 	}
+	full := "/" + fixture.FilePath
+	for _, name := range []string{fixture.FilePath, path.Dir(fixture.FilePath)} {
+		var names []string
+		if err := session.List(ctx, name, fixture.Latest, nil, svn.DepthInfinity, svn.DirentKind, func(name string, _ *svn.Dirent) error {
+			names = append(names, name)
+			return nil
+		}); err != nil || !slices.Contains(names, full) || names[0] != path.Join("/", name) {
+			t.Fatalf("list %q=%q, want absolute paths, error=%v", name, names, err)
+		}
+	}
 }
 
 func (fixture Fixture) checkListDepths(t *testing.T, session ra.Session) {
 	t.Helper()
 	ctx := t.Context()
 	for _, depth := range []svn.Depth{svn.DepthEmpty, svn.DepthFiles, svn.DepthImmediates, svn.DepthInfinity} {
-		if err := session.List(ctx, "", fixture.Latest, nil, depth, svn.DirentKind, func(name string, _ *svn.Dirent) error {
+		if err := session.List(ctx, "", fixture.Latest, nil, depth, svn.DirentKind, func(name string, entry *svn.Dirent) error {
 			relative := strings.Trim(strings.TrimPrefix(name, "/"), "/")
 			components := 0
 			if relative != "" {
 				components = strings.Count(relative, "/") + 1
 			}
-			if depth == svn.DepthEmpty && components > 0 || depth == svn.DepthFiles && components > 1 || depth == svn.DepthImmediates && components > 1 {
+			if depth == svn.DepthEmpty && components > 0 || depth == svn.DepthFiles && (components > 1 || components == 1 && entry.Kind == svn.NodeDir) || depth == svn.DepthImmediates && components > 1 {
 				t.Fatalf("depth=%s returned %q", depth, name)
 			}
 			return nil
