@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"golang.org/x/term"
 
@@ -30,7 +31,7 @@ func (cmd *command) lock(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse lock flags: %w", err)
 	}
 	if flags.NArg() == 0 {
-		return errors.New("lock requires a target")
+		return svn.ErrCLInsufficientArgs
 	}
 	message, err := cmd.messageText("Lock comment")
 	if err != nil {
@@ -119,7 +120,7 @@ func (cmd *command) unlock(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse unlock flags: %w", err)
 	}
 	if flags.NArg() == 0 {
-		return errors.New("unlock requires a target")
+		return svn.ErrCLInsufficientArgs
 	}
 	return cmd.lockTargets(ctx, flags.Args(), "released", func(target string) error {
 		return cmd.client.Unlock(ctx, target, *force)
@@ -138,14 +139,25 @@ func (cmd *command) export(ctx context.Context, args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("parse export flags: %w", err)
 	}
-	if flags.NArg() != 2 {
-		return errors.New("export requires source and destination")
+	if flags.NArg() == 0 {
+		return svn.ErrCLInsufficientArgs
+	}
+	if flags.NArg() > 2 {
+		return svn.ErrCLArgParsingError
+	}
+	source, _, err := client.SplitPegTarget(flags.Arg(0))
+	if err != nil {
+		return err
+	}
+	destination := filepath.Base(strings.TrimSuffix(source, "/"))
+	if flags.NArg() == 2 {
+		destination = flags.Arg(1)
 	}
 	parsed, err := parseRevision(*revision)
 	if err != nil {
 		return err
 	}
-	rev, err := cmd.client.Export(ctx, flags.Arg(0), flags.Arg(1), client.ExportOptions{
+	rev, err := cmd.client.Export(ctx, flags.Arg(0), destination, client.ExportOptions{
 		Depth:           depth,
 		InfoOptions:     client.InfoOptions{Revision: parsed},
 		Force:           *force,
@@ -154,7 +166,7 @@ func (cmd *command) export(ctx context.Context, args []string) error {
 		IgnoreKeywords:  *ignoreKeywords,
 	})
 	if errors.Is(err, os.ErrExist) {
-		return svn.NewError(svn.ErrAPRExist, fmt.Sprintf("Can't create directory '%s': File exists", flags.Arg(1)))
+		return svn.NewError(svn.ErrAPRExist, fmt.Sprintf("Can't create directory '%s': File exists", destination))
 	}
 	if err != nil {
 		return fmt.Errorf("export: %w", err)
@@ -179,14 +191,24 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("parse import flags: %w", err)
 	}
-	if flags.NArg() != 2 {
-		return errors.New("import requires local source and repository URL")
+	source, target := ".", flags.Arg(0)
+	switch flags.NArg() {
+	case 0:
+		return svn.NewError(svn.ErrCLInsufficientArgs, "Repository URL required when importing")
+	case 1:
+	case 2: //nolint:mnd // path and URL
+		source, target = flags.Arg(0), flags.Arg(1)
+	default:
+		return svn.NewError(svn.ErrCLArgParsingError, "Too many arguments to import command")
+	}
+	if !isURL(target) {
+		return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Invalid URL '%s'", target))
 	}
 	logMessage, err := cmd.logMessage(ctx)
 	if err != nil {
 		return err
 	}
-	root, destination, _, err := cmd.client.ResolveCommitURL(ctx, flags.Arg(1))
+	root, destination, _, err := cmd.client.ResolveCommitURL(ctx, target)
 	if err != nil {
 		return fmt.Errorf("resolve import URL: %w", err)
 	}
@@ -194,7 +216,7 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	info, err := cmd.client.Import(ctx, flags.Arg(0), root, destination, client.ImportOptions{
+	info, err := cmd.client.Import(ctx, source, root, destination, client.ImportOptions{
 		RevisionProperties: revprops(logMessage),
 		Depth:              *depth,
 		Parents:            *parents,
@@ -346,8 +368,11 @@ func (cmd *command) parseMergeFlags(args []string) (mergeFlags, error) {
 	if err := flags.Parse(args); err != nil {
 		return mf, fmt.Errorf("parse merge flags: %w", err)
 	}
-	if flags.NArg() < 1 || flags.NArg() > 3 {
-		return mf, errors.New("merge requires source and optional target")
+	if flags.NArg() == 0 {
+		return mf, svn.NewError(svn.ErrCLInsufficientArgs, "Merge source required")
+	}
+	if flags.NArg() > 3 {
+		return mf, svn.NewError(svn.ErrCLArgParsingError, "Too many arguments given")
 	}
 	mf.depth = *depth
 	mf.args = flags.Args()
@@ -597,7 +622,7 @@ func (cmd *command) changelist(ctx context.Context, args []string) error {
 		minimum = 1
 	}
 	if flags.NArg() < minimum {
-		return errors.New("changelist requires a target")
+		return svn.ErrCLInsufficientArgs
 	}
 	name, targets := "", flags.Args()
 	if !*remove {
@@ -638,9 +663,9 @@ func (cmd *command) applyChangelistTarget(ctx context.Context, target, name stri
 func parseChangeRanges(values []string) ([]svn.RevisionRange, error) {
 	var ranges []svn.RevisionRange
 	for _, value := range values {
-		items := strings.Fields(strings.ReplaceAll(value, ",", " "))
+		items := strings.FieldsFunc(value, isChangeSeparator)
 		if len(items) == 0 {
-			return nil, svn.ErrCLArgParsingError
+			return nil, changeSyntaxError(value)
 		}
 		for _, item := range items {
 			r, err := parseChangeItem(item)
@@ -653,19 +678,25 @@ func parseChangeRanges(values []string) ([]svn.RevisionRange, error) {
 	return ranges, nil
 }
 
-func parseChangeItem(item string) (svn.RevisionRange, error) {
-	item = strings.TrimLeft(item, "r")
+func isChangeSeparator(r rune) bool { return r == ',' || unicode.IsSpace(r) }
+
+func changeSyntaxError(argument string) error {
+	return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error in change argument '%s'", argument))
+}
+
+func parseChangeItem(argument string) (svn.RevisionRange, error) {
+	item := strings.TrimLeft(argument, "r")
 	reverse := strings.HasPrefix(item, "-")
 	first, last, span := strings.Cut(strings.TrimPrefix(item, "-"), "-")
 	a, err := strconv.ParseInt(strings.TrimLeft(first, "r"), 10, 64)
 	if err != nil || a <= 0 || reverse && span {
-		return svn.RevisionRange{}, svn.ErrCLArgParsingError
+		return svn.RevisionRange{}, changeSyntaxError(argument)
 	}
 	b := a
 	if span {
 		b, err = strconv.ParseInt(strings.TrimLeft(last, "r"), 10, 64)
 		if err != nil || b <= 0 {
-			return svn.RevisionRange{}, svn.ErrCLArgParsingError
+			return svn.RevisionRange{}, changeSyntaxError(argument)
 		}
 	}
 	if reverse || a > b {

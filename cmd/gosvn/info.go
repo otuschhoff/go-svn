@@ -101,7 +101,10 @@ func validateInfoFlags(opts infoFlags, multiple bool) error {
 	if opts.incremental && !opts.xmlOutput {
 		return svn.NewError(svn.ErrCLArgParsingError, "--incremental is only valid in --xml mode")
 	}
-	if opts.raw && (opts.item == "" || multiple) {
+	if opts.raw && opts.item == "" {
+		return svn.NewError(svn.ErrCLArgParsingError, "--no-newline' is only valid with --show-item")
+	}
+	if opts.raw && multiple {
 		return svn.NewError(svn.ErrCLArgParsingError, "--no-newline is only available for single-target, non-recursive info operations")
 	}
 	return nil
@@ -279,7 +282,7 @@ func (cmd *command) cat(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse cat flags: %w", err)
 	}
 	if flags.NArg() == 0 {
-		return errors.New("cat requires at least one target")
+		return svn.ErrCLInsufficientArgs
 	}
 	parsedRevision, err := parseRevision(*revision)
 	if err != nil {

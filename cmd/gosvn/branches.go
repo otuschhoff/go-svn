@@ -20,7 +20,7 @@ func (cmd *command) relocate(ctx context.Context, args []string) error {
 
 func (cmd *command) relocateTargets(ctx context.Context, args []string, ignore bool) error {
 	if len(args) == 0 {
-		return svn.ErrCLArgParsingError
+		return svn.ErrCLInsufficientArgs
 	}
 	from, to, targets := "", args[0], args[1:]
 	if len(args) > 1 && isURL(args[1]) {
@@ -51,7 +51,13 @@ func (cmd *command) mergeinfo(ctx context.Context, args []string) error {
 	if err := f.Parse(args); err != nil {
 		return fmt.Errorf("parse mergeinfo flags: %w", err)
 	}
-	if f.NArg() < 1 || f.NArg() > 2 || !*log && (*verbose || *quiet || *incremental) {
+	if f.NArg() == 0 {
+		return svn.NewError(svn.ErrCLArgParsingError, "Not enough arguments given")
+	}
+	if f.NArg() > 2 {
+		return svn.NewError(svn.ErrCLArgParsingError, "Too many arguments given")
+	}
+	if !*log && (*verbose || *quiet || *incremental) {
 		return svn.ErrCLArgParsingError
 	}
 	source, target := f.Arg(0), "."
@@ -59,7 +65,10 @@ func (cmd *command) mergeinfo(ctx context.Context, args []string) error {
 		target = f.Arg(1)
 	}
 	if *show == "" {
-		if *log || *r != "" || *depth != svn.DepthUnknown {
+		if *log {
+			return svn.NewError(svn.ErrCLArgParsingError, "--log option valid only with --show-revs option")
+		}
+		if *r != "" || *depth != svn.DepthUnknown {
 			return svn.ErrCLArgParsingError
 		}
 		return cmd.printMergeSummary(ctx, source, target)

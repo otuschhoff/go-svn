@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -106,7 +107,10 @@ func (p *optionParser) scan(args []string) error {
 		}
 		if takesValue(name) && !inline {
 			if len(args) == 0 {
-				return fmt.Errorf("--%s requires a value", name)
+				if !strings.HasPrefix(arg, "--") {
+					arg = arg[len(arg)-1:]
+				}
+				return syntaxError(diagnosticName() + ": missing argument: " + arg)
 			}
 			value, args = args[0], args[1:]
 		}
@@ -146,7 +150,7 @@ func (p *optionParser) splitCluster(cluster string) (string, string, bool, error
 	for {
 		name := shortOptions[cluster[0]]
 		if name == "" {
-			return "", "", false, fmt.Errorf("invalid option: -%c", cluster[0])
+			return "", "", false, syntaxError(diagnosticName() + ": invalid option character: " + cluster[:1])
 		}
 		cluster = cluster[1:]
 		if takesValue(name) {
@@ -194,8 +198,14 @@ func (p *optionParser) set(name, value string, inline bool) error {
 	case "version":
 		p.version = true
 	default:
+		if !knownOption(name) {
+			return syntaxError(diagnosticName() + ": invalid option: --" + name)
+		}
+		if inline && !takesValue(name) {
+			return syntaxError(diagnosticName() + ": erroneous argument: --" + name + "=" + value)
+		}
 		flag := "--" + name
-		if takesValue(name) || inline {
+		if takesValue(name) {
 			flag += "=" + value
 		}
 		p.flags = append(p.flags, flag)
@@ -225,9 +235,12 @@ func (p *optionParser) finish(command string, stdin io.Reader) error {
 	if err := p.applyFlags(command, stdin); err != nil {
 		return err
 	}
+	if err := checkExclusive(command, p.flags); err != nil {
+		return err
+	}
 	p.flags = slices.DeleteFunc(p.flags, func(f string) bool { return strings.HasPrefix(f, "--targets=") })
 	if err := validateTargets(command, p.operands[1:], p.flags); err != nil {
-		return err
+		return helpHint(command, err)
 	}
 	if p.options.messageSet && p.options.messageFile != "" {
 		return svn.NewError(svn.ErrCLArgParsingError, "--message (-m) and --file (-F) are mutually exclusive")
@@ -236,9 +249,7 @@ func (p *optionParser) finish(command string, stdin io.Reader) error {
 		name, _, _ := strings.Cut(f, "=")
 		return name == "--encoding" || name == "--editor-cmd" || name == "--force-log" || name == "--message" || name == "--file" && command != "propset"
 	})
-	if err := normalizeDepth(command, p.flags); err != nil {
-		return err
-	}
+	p.flags = normalizeDepth(command, p.flags)
 	if command != "log" && command != "mergeinfo" && command != "status" && command != "proplist" && slices.Contains(p.flags, "--quiet") {
 		p.options.quiet = true
 		p.flags = slices.DeleteFunc(p.flags, func(f string) bool { return f == "--quiet" })
@@ -265,6 +276,30 @@ func (p *optionParser) apply(command, flag string, stdin io.Reader) error {
 		if value != "classic" && value != "svn11" {
 			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid --x-viewspec value", value))
 		}
+	case "--revision":
+		if _, err := svn.ParseRevisionRange(value); err != nil {
+			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error in revision argument '%s'", value))
+		}
+	case "--change":
+		_, err := parseChangeRanges([]string{value})
+		return err
+	case "--depth", "--set-depth":
+		return checkDepth(value, name == "--set-depth")
+	case "--accept":
+		if _, err := parseAccept(value); err != nil && !slices.Contains([]string{"edit", "e", "launch", "l", "recommended", "r"}, value) {
+			return err
+		}
+	case "--show-revs":
+		if value != "merged" && value != "eligible" {
+			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid --show-revs value", value))
+		}
+	case "--store-pristine":
+		_, err := parseStorePristine(value)
+		return err
+	case "--limit":
+		return checkNumber(value, "Non-numeric limit argument given")
+	case "--strip":
+		return checkNumber(value, fmt.Sprintf("Invalid strip count '%s'", value))
 	case "--editor-cmd":
 		p.options.editor = value
 	case "--encoding":
@@ -282,6 +317,25 @@ func (p *optionParser) apply(command, flag string, stdin io.Reader) error {
 		if command != "log" {
 			return checkNewRevprop(value)
 		}
+	}
+	return nil
+}
+
+func checkDepth(value string, exclude bool) error {
+	depth, err := svn.ParseDepth(value)
+	if err == nil && depth != svn.DepthUnknown && (exclude || depth != svn.DepthExclude) {
+		return nil
+	}
+	first := ""
+	if exclude {
+		first = "'exclude', "
+	}
+	return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid depth; try %s'empty', 'files', 'immediates', or 'infinity'", value, first))
+}
+
+func checkNumber(value, message string) error {
+	if _, err := strconv.Atoi(value); err != nil {
+		return svn.Wrap(svn.ErrCLArgParsingError, message, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("Could not convert '%s' into a number", value)))
 	}
 	return nil
 }
@@ -309,22 +363,53 @@ func checkNewRevprop(value string) error {
 	return nil
 }
 
-// normalizeDepth replaces the older recursion flags by --depth.
-func normalizeDepth(command string, flags []string) error {
-	depthSet := false
-	for i, f := range flags {
-		switch f {
-		case "--recursive":
-			flags[i] = "--depth=infinity"
-		case "--non-recursive":
-			flags[i] = "--depth=" + nonRecursiveDepth(command)
+// normalizeDepth replaces all depth options by the one that counts: the last one, but
+// --non-recursive goes before all others.
+func normalizeDepth(command string, flags []string) []string {
+	depth, nonRecursive := "", false
+	rest := slices.DeleteFunc(flags, func(f string) bool {
+		switch {
+		case f == "--recursive":
+			depth = "--depth=infinity"
+		case f == "--non-recursive":
+			nonRecursive = true
+		case strings.HasPrefix(f, "--depth="):
+			depth = f
+		default:
+			return false
 		}
-		if strings.HasPrefix(flags[i], "--depth=") {
-			if depthSet {
-				return svn.NewError(svn.ErrCLArgParsingError, "Multiple depth options not allowed")
-			}
-			depthSet = true
+		return true
+	})
+	if nonRecursive {
+		depth = "--depth=" + nonRecursiveDepth(command)
+	}
+	if depth != "" {
+		rest = append(rest, depth)
+	}
+	return rest
+}
+
+// checkExclusive rejects options that would silently replace each other.
+func checkExclusive(command string, flags []string) error {
+	revisions, depth, setDepth := 0, false, false
+	for _, f := range flags {
+		name, value, _ := strings.Cut(f, "=")
+		switch name {
+		case "--revision":
+			revisions++
+		case "--change":
+			revisions += len(strings.FieldsFunc(value, isChangeSeparator))
+		case "--depth", "--recursive", "--non-recursive":
+			depth = true
+		case "--set-depth":
+			setDepth = true
 		}
+	}
+	if revisions > 1 && command != "log" && command != "merge" {
+		return svn.NewError(svn.ErrCLArgParsingError, "Multiple revision arguments encountered; can't specify -c twice, or both -c and -r")
+	}
+	if depth && setDepth {
+		return svn.NewError(svn.ErrCLArgParsingError, "--depth and --set-depth are mutually exclusive")
 	}
 	return nil
 }
@@ -374,7 +459,11 @@ func validateTargets(command string, targets, flags []string) error {
 	}
 	for i, t := range targets {
 		if rules.local && isURL(t) {
-			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a local path", t))
+			err := svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a local path", strings.TrimSuffix(t, "/")))
+			if command == "commit" {
+				return svn.Wrap(err.Code, "Commit targets must be local paths", err)
+			}
+			return err
 		}
 		if err = checkControlCharacters(command, t); err != nil {
 			return err

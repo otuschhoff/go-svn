@@ -34,8 +34,11 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("parse checkout flags: %w", err)
 	}
-	if flags.NArg() < 1 || flags.NArg() > 2 {
-		return errors.New("checkout requires a URL and optional destination")
+	if flags.NArg() == 0 {
+		return svn.ErrCLInsufficientArgs
+	}
+	if flags.NArg() > 2 {
+		return svn.ErrCLArgParsingError
 	}
 	source, peg, err := client.SplitPegTarget(flags.Arg(0))
 	if err != nil {
@@ -63,21 +66,29 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	var setting *bool
-	switch strings.ToLower(*store) {
-	case "":
-	case "yes", "true", "on", "1":
-		setting = new(true)
-	case "no", "false", "off", "0":
-		setting = new(false)
-	default:
-		return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Unknown value '%s' for --store-pristine.\nSupported values: yes, no", *store))
+	setting, err := parseStorePristine(*store)
+	if err != nil {
+		return err
 	}
 	rev, err := cmd.client.CheckoutAt(ctx, flags.Arg(0), destination, operative, wc.UpdateOptions{Depth: depth, IgnoreExternals: *ignoreExternals, Force: *force, Format: format, StorePristine: setting})
 	if err == nil {
 		fmt.Fprintf(cmd.stdout, "Checked out revision %d.\n", rev)
 	}
 	return err
+}
+
+// parseStorePristine returns nil if the default of the repository or client applies.
+func parseStorePristine(value string) (*bool, error) {
+	switch strings.ToLower(value) {
+	case "":
+		return nil, nil
+	case "yes", "true", "on", "1":
+		return new(true), nil
+	case "no", "false", "off", "0":
+		return new(false), nil
+	default:
+		return nil, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Unknown value '%s' for --store-pristine.\nSupported values: yes, no", value))
+	}
 }
 
 // conflictCounts collects the notifications that the conflict summary reports.
@@ -332,8 +343,11 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 		}
 		return cmd.relocateTargets(ctx, flags.Args(), *ignoreExternals)
 	}
-	if flags.NArg() < 1 || flags.NArg() > 2 {
-		return errors.New("switch requires a URL and optional working-copy path")
+	if flags.NArg() == 0 {
+		return svn.ErrCLInsufficientArgs
+	}
+	if flags.NArg() > 2 {
+		return svn.ErrCLArgParsingError
 	}
 	target := "."
 	if flags.NArg() == 2 {
@@ -452,7 +466,7 @@ func (cmd *command) add(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse add flags: %w", err)
 	}
 	if flags.NArg() == 0 {
-		return errors.New("add requires a target")
+		return svn.ErrCLInsufficientArgs
 	}
 	depth, err := svn.ParseDepth(*depthValue)
 	if err != nil {
@@ -492,7 +506,7 @@ func (cmd *command) delete(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse delete flags: %w", err)
 	}
 	if flags.NArg() == 0 {
-		return errors.New("delete requires a target")
+		return svn.ErrCLInsufficientArgs
 	}
 	if allURLs(flags.Args()) {
 		logMessage, err := cmd.logMessage(ctx)
@@ -539,7 +553,7 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 		return fmt.Errorf("parse %s flags: %w", name, err)
 	}
 	if flags.NArg() < 2 {
-		return fmt.Errorf("%s requires source and destination", name)
+		return svn.ErrCLInsufficientArgs
 	}
 	sources := flags.Args()[:flags.NArg()-1]
 	dst := strings.TrimSuffix(flags.Arg(flags.NArg()-1), "@")
@@ -589,7 +603,7 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse mkdir flags: %w", err)
 	}
 	if flags.NArg() == 0 {
-		return errors.New("mkdir requires a target")
+		return svn.ErrCLInsufficientArgs
 	}
 	if allURLs(flags.Args()) {
 		return cmd.mkdirURLs(ctx, flags.Args(), *parents, revprops)
@@ -634,7 +648,7 @@ func (cmd *command) revert(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse revert flags: %w", err)
 	}
 	if flags.NArg() == 0 {
-		return errors.New("revert requires a target")
+		return svn.ErrCLInsufficientArgs
 	}
 	depth, err := svn.ParseDepth(*depthValue)
 	if err != nil {
@@ -660,9 +674,10 @@ func (cmd *command) resolve(ctx context.Context, args []string, deprecated bool)
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("parse resolve flags: %w", err)
 	}
-	if flags.NArg() == 0 {
-		return errors.New("resolve requires a target")
+	if flags.NArg() == 0 && deprecated {
+		return svn.ErrCLInsufficientArgs
 	}
+	targets := defaultTargets(flags.Args())
 	depth, err := svn.ParseDepth(*depthValue)
 	if err != nil {
 		return err
@@ -676,11 +691,11 @@ func (cmd *command) resolve(ctx context.Context, args []string, deprecated bool)
 			return intErr
 		}
 		if interactive {
-			return cmd.resolveInteractive(ctx, flags.Args(), depth)
+			return cmd.resolveInteractive(ctx, targets, depth)
 		}
 		*acceptValue = "working"
 	}
-	return cmd.resolveAutomatic(ctx, flags.Args(), *acceptValue, depth)
+	return cmd.resolveAutomatic(ctx, targets, *acceptValue, depth)
 }
 
 func (cmd *command) resolveAutomatic(ctx context.Context, targets []string, acceptValue string, depth svn.Depth) error {
@@ -820,7 +835,7 @@ func parseRevnum(value string) (svn.Revnum, error) {
 	if value == "" || strings.EqualFold(value, "HEAD") {
 		return svn.InvalidRevnum, nil
 	}
-	revision, err := svn.ParseRevision(value)
+	revision, err := parseRevision(value)
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}

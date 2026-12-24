@@ -290,8 +290,12 @@ func TestTargetPreflight(t *testing.T) {
 		{[]string{"add", "a\tb"}, "Invalid control"},
 		{[]string{"mkdir", "--with-revprop", "svn:author=x", "a"}, "Standard properties"},
 	} {
-		if _, _, err := parseGlobalOptions(tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%q: %v", tc.args, err)
+		var stderr bytes.Buffer
+		if _, _, err := parseGlobalOptions(tc.args); err != nil {
+			reportRunError(&stderr, err)
+		}
+		if !strings.Contains(stderr.String(), tc.want) {
+			t.Errorf("%q: %q", tc.args, &stderr)
 		}
 	}
 	_, args, err := parseGlobalOptions([]string{"remove", "@/@@", "f@"})
@@ -1955,5 +1959,51 @@ func TestOptionBoundaries(t *testing.T) {
 	code := run(context.Background(), []string{"st", ".", "-mmsg"}, nil, &out, &stderr)
 	if code != 1 || stderr.String() != "Subcommand 'status' doesn't accept option '-m [--message] ARG'\nType '"+programName()+" help status' for usage.\n" {
 		t.Errorf("%d %q", code, stderr.String())
+	}
+}
+
+// The expected output is that of svn 1.15.0.
+func TestUsageErrors(t *testing.T) {
+	t.Parallel()
+	hint := func(code, command, message string) string {
+		return "gosvn: " + code + ": Try '" + programName() + " help " + command + "' for more information\ngosvn: " + code + ": " + message + "\n"
+	}
+	syntax := "\nType '" + programName() + " help' for usage.\n"
+	multiple := "gosvn: E205000: Multiple revision arguments encountered; can't specify -c twice, or both -c and -r\n"
+	for _, tc := range []struct{ args, want string }{
+		{"co", hint("E205001", "checkout", "Not enough arguments provided")},
+		{"mv a", hint("E205001", "move", "Not enough arguments provided")},
+		{"merge", hint("E205001", "merge", "Merge source required")},
+		{"merge a b c d", hint("E205000", "merge", "Too many arguments given")},
+		{"import a", hint("E205000", "import", "Invalid URL 'a'")},
+		{"ps p v", hint("E205001", "propset", "Explicit target required ('v' interpreted as prop value)")},
+		{"foo", "Unknown subcommand: 'foo'" + syntax},
+		{"ci -Z", "gosvn: invalid option character: Z" + syntax},
+		{"log --bogus", "gosvn: invalid option: --bogus" + syntax},
+		{"up --quiet=1", "gosvn: erroneous argument: --quiet=1" + syntax},
+		{"log -r", "gosvn: missing argument: r" + syntax},
+		{"log --revision", "gosvn: missing argument: --revision" + syntax},
+		{"log -r x:y:z", "gosvn: E205000: Syntax error in revision argument 'x:y:z'\n"},
+		{"log -c 3,x", "gosvn: E205000: Syntax error in change argument 'x'\n"},
+		{"log -l x", "gosvn: E205000: Non-numeric limit argument given\ngosvn: E200004: Could not convert 'x' into a number\n"},
+		{"up --depth exclude", "gosvn: E205000: 'exclude' is not a valid depth; try 'empty', 'files', 'immediates', or 'infinity'\n"},
+		{"up --depth empty --set-depth empty", "gosvn: E205000: --depth and --set-depth are mutually exclusive\n"},
+		{"up -r1 -r0", multiple},
+		{"diff -c1,2", multiple},
+		{"cat -r1:2 a", "gosvn: E195008: Revision range is not allowed\n"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(t.Context(), strings.Fields(tc.args), strings.NewReader(""), &stdout, &stderr); code != 1 || stderr.String() != tc.want {
+			t.Errorf("%s: code=%d\ngot\n%swant\n%s", tc.args, code, &stderr, tc.want)
+		}
+	}
+	for args, want := range map[string]string{
+		"list --recursive --depth files":   "list --depth=files -- ",
+		"up --non-recursive --depth empty": "up --depth=files -- ",
+		"st --non-recursive":               "st --depth=immediates -- ",
+	} {
+		if _, got, err := parseGlobalOptions(strings.Fields(args)); err != nil || strings.Join(got, " ") != strings.TrimSpace(want) {
+			t.Errorf("%s: %q, %v", args, got, err)
+		}
 	}
 }

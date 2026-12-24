@@ -102,7 +102,7 @@ func (cmd *command) parseReadProps(args []string, get bool) (*propReader, []stri
 	targets := f.Args()
 	if get {
 		if len(targets) == 0 {
-			return nil, nil, svn.ErrCLArgParsingError
+			return nil, nil, svn.ErrCLInsufficientArgs
 		}
 		if !props.ValidPropertyName(targets[0]) {
 			return nil, nil, invalidPropertyName(targets[0])
@@ -114,7 +114,10 @@ func (cmd *command) parseReadProps(args []string, get bool) (*propReader, []stri
 		return nil, nil, svn.ErrCLMutuallyExclusiveArgs
 	}
 	o.multi = len(targets) > 1 || o.depth > svn.DepthEmpty || o.inherit
-	if o.raw && (o.multi || o.xml) || get && o.verbose && (o.raw || o.revprop || o.xml) {
+	if get && o.verbose && (o.raw || o.revprop || o.xml) {
+		return nil, nil, svn.NewError(svn.ErrCLMutuallyExclusiveArgs, "--verbose cannot be used with --revprop or --no-newline or --xml")
+	}
+	if o.raw && o.multi {
 		return nil, nil, svn.ErrCLArgParsingError
 	}
 	var err error
@@ -385,7 +388,7 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 	}
 	name := f.Arg(0)
 	if f.NArg() == 0 {
-		return svn.ErrCLArgParsingError
+		return svn.ErrCLInsufficientArgs
 	}
 	targets := f.Args()[1:]
 	var value []byte
@@ -404,8 +407,11 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 			return err
 		}
 	}
-	if *r != "" || len(targets) == 0 && !remove {
+	if *r != "" {
 		return svn.ErrCLArgParsingError
+	}
+	if len(targets) == 0 && !remove {
+		return svn.NewError(svn.ErrCLInsufficientArgs, fmt.Sprintf("Explicit target required ('%s' interpreted as prop value)", value))
 	}
 	for _, target := range defaultTargets(targets) {
 		if err := cmd.setProperties(ctx, target, *depth, filters, name, value, *force); err != nil {
@@ -445,7 +451,7 @@ func (cmd *command) propsetValue(name, file string, targets []string) ([]byte, [
 		}
 	} else {
 		if len(targets) == 0 {
-			return nil, nil, svn.ErrCLArgParsingError
+			return nil, nil, svn.ErrCLInsufficientArgs
 		}
 		value, targets = []byte(targets[0]), targets[1:]
 	}
@@ -539,6 +545,9 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 	f.BoolVar(&e.force, "force", false, "force")
 	if err := f.Parse(args); err != nil {
 		return fmt.Errorf("parse propedit flags: %w", err)
+	}
+	if f.NArg() == 0 {
+		return svn.ErrCLInsufficientArgs
 	}
 	e.name = f.Arg(0)
 	if !props.ValidPropertyName(e.name) {

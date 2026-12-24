@@ -109,6 +109,9 @@ func (cmd *command) parseLog(args []string) (*logRun, []string, error) {
 	if err = l.setDiff(*depth, tool); err != nil {
 		return nil, nil, err
 	}
+	if l.allProps && !l.xml {
+		return nil, nil, svn.NewError(svn.ErrCLArgParsingError, "'with-all-revprops' option only valid in XML mode")
+	}
 	if (l.allProps || l.noProps) && (!l.xml || len(revprops) > 0 || l.allProps && l.noProps) {
 		return nil, nil, svn.ErrCLArgParsingError
 	}
@@ -122,7 +125,7 @@ func logRanges(revisions, changes stringListFlag) ([]svn.RevisionRange, error) {
 		return ranges, err
 	}
 	if len(revisions) > 0 {
-		return nil, svn.ErrCLArgParsingError
+		return nil, svn.NewError(svn.ErrClientBadRevision, "-c and -r are mutually exclusive")
 	}
 	ranges, err = parseChangeRanges(changes)
 	if err != nil {
@@ -158,7 +161,10 @@ func (l *logRun) setDiff(depth svn.Depth, tool *diffTool) error {
 	if !l.showDiff && depth != svn.DepthUnknown {
 		return svn.NewError(svn.ErrCLArgParsingError, "'depth' option requires 'diff' option")
 	}
-	if !l.showDiff && (tool.external != "" || tool.internal || tool.extensions != "") {
+	if !l.showDiff && tool.external != "" {
+		return svn.NewError(svn.ErrCLArgParsingError, "'diff-cmd' option requires 'diff' option")
+	}
+	if !l.showDiff && (tool.internal || tool.extensions != "") {
 		return svn.ErrCLArgParsingError
 	}
 	var err error
@@ -167,7 +173,7 @@ func (l *logRun) setDiff(depth svn.Depth, tool *diffTool) error {
 	}
 	l.diff.Depth, l.diff.NoDiffDeleted = depth, true
 	if l.showDiff && l.xml {
-		return svn.ErrCLMutuallyExclusiveArgs
+		return svn.NewError(svn.ErrCLArgParsingError, "'diff' option is not supported in XML mode")
 	}
 	return nil
 }
@@ -295,7 +301,7 @@ func (cmd *command) blame(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse blame flags: %w", err)
 	}
 	if flags.NArg() == 0 {
-		return errors.New("blame requires at least one target")
+		return svn.ErrCLInsufficientArgs
 	}
 	start, end, err := blameRange(*revision)
 	if err != nil {

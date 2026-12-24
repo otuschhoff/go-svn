@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -21,8 +20,11 @@ func (cmd *command) patch(ctx context.Context, args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("parse patch flags: %w", err)
 	}
-	if flags.NArg() < 1 || flags.NArg() > 2 {
-		return errors.New("patch requires a patch file and optional working copy directory")
+	if flags.NArg() == 0 {
+		return svn.ErrCLInsufficientArgs
+	}
+	if flags.NArg() > 2 {
+		return svn.ErrCLArgParsingError
 	}
 	for _, arg := range flags.Args() {
 		if isURL(arg) || strings.HasPrefix(arg, "^/") {

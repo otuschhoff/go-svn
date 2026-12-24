@@ -120,7 +120,7 @@ func TestUnknownSubcommand(t *testing.T) {
 	if code := run(context.Background(), []string{"unknown"}, strings.NewReader(""), &stdout, &stderr); code != 1 {
 		t.Fatalf("code=%d", code)
 	}
-	if got := stderr.String(); !strings.Contains(got, "unknown subcommand") || !strings.HasPrefix(got, "gosvn: E") {
+	if got := stderr.String(); !strings.HasPrefix(got, "Unknown subcommand: 'unknown'\nType '") {
 		t.Fatalf("stderr=%q", got)
 	}
 }

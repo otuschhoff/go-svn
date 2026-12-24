@@ -93,6 +93,13 @@ func knownOption(name string) bool {
 	return false
 }
 
+// syntaxError is a command line that cannot be split into options and operands.
+type syntaxError string
+
+func (e syntaxError) Error() string {
+	return fmt.Sprintf("%s\nType '%s help' for usage.", string(e), programName())
+}
+
 type optionError struct{ command, name string }
 
 func (e *optionError) Error() string {

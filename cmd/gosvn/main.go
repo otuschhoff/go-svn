@@ -58,12 +58,8 @@ func main() {
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	options, remaining, err := parseOptions(args, stdin)
-	if _, ok := errors.AsType[*optionError](err); ok {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
 	if err != nil {
-		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
+		reportRunError(stderr, err)
 		return 1
 	}
 	if len(remaining) == 0 {
@@ -96,21 +92,46 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		}
 	}
 	if execErr != nil {
-		reportRunError(stderr, execErr)
+		reportRunError(stderr, helpHint(canonicalCommand(remaining[0]), execErr))
 		return 1
 	}
 	return 0
 }
 
 func reportRunError(stderr io.Writer, err error) {
+	_, option := errors.AsType[*optionError](err)
+	_, syntax := errors.AsType[syntaxError](err)
+	if option || syntax {
+		fmt.Fprintln(stderr, err)
+		return
+	}
 	if errors.Is(err, svn.ErrWCUpgradeRequired) {
 		fmt.Fprintf(stderr, "%s: E155036: Please see the 'svn upgrade' command\n", diagnosticName())
 	}
-	fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
-	var e *svn.Error
-	if errors.As(err, &e) && (e.Code == svn.ErrRACannotCreateSession || e.Code == svn.ErrMergeinfoParseError || e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase || e.Code == svn.ErrReposPostLockHookFailed || e.Code == svn.ErrReposPostUnlockHookFailed) && e.Child != nil {
-		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(e.Child), e.Child)
+	for err != nil {
+		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
+		e, ok := errors.AsType[*svn.Error](err)
+		if !ok || !printsCause(e.Code) {
+			return
+		}
+		err = e.Child
 	}
+}
+
+// printsCause tells whether the cause of an error adds something to its message.
+func printsCause(code svn.Code) bool {
+	return slices.Contains([]svn.Code{
+		svn.ErrRACannotCreateSession, svn.ErrMergeinfoParseError, svn.ErrWCNotUpToDate, svn.ErrWCCorruptTextBase,
+		svn.ErrReposPostLockHookFailed, svn.ErrReposPostUnlockHookFailed, svn.ErrCLArgParsingError, svn.ErrCLInsufficientArgs,
+	}, code)
+}
+
+// helpHint adds the line that svn prints before the wrong arguments of a command.
+func helpHint(command string, err error) error {
+	if code, _ := svn.ErrorCode(err); code == svn.ErrCLArgParsingError || code == svn.ErrCLInsufficientArgs {
+		return svn.Wrap(code, fmt.Sprintf("Try '%s help %s' for more information", programName(), command), err)
+	}
+	return err
 }
 
 func (cmd *command) execute(ctx context.Context, args []string) error {
@@ -201,7 +222,7 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 	case "changelist", "cl":
 		return cmd.changelist(ctx, args[1:])
 	default:
-		return fmt.Errorf("unknown subcommand %q", args[0])
+		return syntaxError(fmt.Sprintf("Unknown subcommand: '%s'", args[0]))
 	}
 }
 
@@ -482,7 +503,11 @@ func parseRevision(value string) (svn.Revision, error) {
 	if value == "" {
 		return svn.Revision{}, nil
 	}
-	return svn.ParseRevision(value)
+	revision, err := svn.ParseRevision(value)
+	if _, rangeErr := svn.ParseRevisionRange(value); err != nil && rangeErr == nil {
+		return revision, svn.ErrClientRevisionRange
+	}
+	return revision, err
 }
 
 func errorCode(err error) int {
