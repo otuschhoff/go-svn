@@ -80,6 +80,18 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 
 // Update brings a working copy path to revision and updates its externals.
 func (client *Client) Update(ctx context.Context, targetPath string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
+	return client.UpdateAt(ctx, targetPath, revisionOrHead(revision), options)
+}
+
+func revisionOrHead(revision svn.Revnum) svn.Revision {
+	if revision.IsValid() {
+		return numericRevision(revision)
+	}
+	return svn.Revision{Kind: svn.RevisionHead}
+}
+
+// UpdateAt is Update to any kind of revision. BASE, COMMITTED and PREV are those of targetPath.
+func (client *Client) UpdateAt(ctx context.Context, targetPath string, operative svn.Revision, options wc.UpdateOptions) (svn.Revnum, error) {
 	options.Notify = client.combineNotify(options.Notify)
 	database, session, err := client.openWorkingCopy(ctx, targetPath)
 	if err != nil {
@@ -103,11 +115,30 @@ func (client *Client) Update(ctx context.Context, targetPath string, revision sv
 			return svn.InvalidRevnum, err
 		}
 	}
+	revision, err := updateRevision(ctx, database, session, targetPath, operative)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
 	updated, err := database.Update(ctx, session, targetPath, revision, options)
 	if err == nil && updated.IsValid() && !options.IgnoreExternals {
 		err = client.reconcileExternals(ctx, database, targetPath, previous, options)
 	}
 	return updated, err
+}
+
+func updateRevision(ctx context.Context, database *wc.Database, session ra.Session, targetPath string, revision svn.Revision) (svn.Revnum, error) {
+	switch revision.Kind {
+	case svn.RevisionBase, svn.RevisionWorking, svn.RevisionCommitted, svn.RevisionPrevious:
+		info, err := database.Info(ctx, targetPath)
+		if err != nil {
+			return svn.InvalidRevnum, err
+		}
+		return resolveWCRevision(ctx, session, info, revision)
+	case svn.RevisionUnspecified, svn.RevisionHead, svn.RevisionNumber, svn.RevisionDate:
+		fallthrough
+	default:
+		return resolveRARevision(ctx, session, revision)
+	}
 }
 
 // followRedirect relocates the working copy to the repository that now serves it.
@@ -132,7 +163,17 @@ func (client *Client) followRedirect(ctx context.Context, database *wc.Database,
 }
 
 // Switch updates a working copy path to a different URL in the same repository.
+// Without a valid revision it uses the peg revision of switchURL, or HEAD.
 func (client *Client) Switch(ctx context.Context, targetPath, switchURL string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
+	var operative svn.Revision
+	if revision.IsValid() {
+		operative = numericRevision(revision)
+	}
+	return client.SwitchAt(ctx, targetPath, switchURL, operative, options)
+}
+
+// SwitchAt is Switch to any kind of revision that needs no working copy.
+func (client *Client) SwitchAt(ctx context.Context, targetPath, switchURL string, operative svn.Revision, options wc.UpdateOptions) (svn.Revnum, error) {
 	options.Notify = client.combineNotify(options.Notify)
 	database, session, err := client.openWorkingCopy(ctx, targetPath)
 	if err != nil {
@@ -158,11 +199,9 @@ func (client *Client) Switch(ctx context.Context, targetPath, switchURL string, 
 	if strings.HasPrefix(switchURL, "^/") {
 		switchURL = database.RepositoryRoot() + switchURL[1:]
 	}
-	if !options.IgnoreAncestry || strings.Contains(switchURL, "@") || !strings.HasPrefix(switchURL, database.RepositoryRoot()+"/") {
-		switchURL, revision, err = client.switchSource(ctx, database, targetPath, switchURL, revision, options.IgnoreAncestry)
-		if err != nil {
-			return svn.InvalidRevnum, err
-		}
+	switchURL, revision, err := client.switchSource(ctx, database, targetPath, switchURL, operative, options.IgnoreAncestry)
+	if err != nil {
+		return svn.InvalidRevnum, err
 	}
 	updated, err := database.Switch(ctx, session, targetPath, switchURL, revision, options)
 	if err == nil && !options.IgnoreExternals {
@@ -172,17 +211,18 @@ func (client *Client) Switch(ctx context.Context, targetPath, switchURL string, 
 }
 
 // switchSource checks that switchURL is related to the target. It returns the URL and revision to use.
-func (client *Client) switchSource(ctx context.Context, database *wc.Database, targetPath, switchURL string, revision svn.Revnum, ignoreAncestry bool) (string, svn.Revnum, error) {
+func (client *Client) switchSource(ctx context.Context, database *wc.Database, targetPath, switchURL string, revision svn.Revision, ignoreAncestry bool) (string, svn.Revnum, error) {
 	from, err := client.resolveTarget(ctx, targetPath, InfoOptions{})
 	if err != nil {
 		return "", svn.InvalidRevnum, err
 	}
 	defer from.close()
-	var opts InfoOptions
-	if revision.IsValid() {
-		opts.Revision = numericRevision(revision)
+	if revision.Kind == svn.RevisionUnspecified {
+		if _, revision, err = SplitPegTarget(switchURL); err != nil {
+			return "", svn.InvalidRevnum, err
+		}
 	}
-	to, err := client.resolveTarget(ctx, switchURL, opts)
+	to, err := client.resolveTarget(ctx, switchURL, InfoOptions{Revision: revision})
 	if err != nil {
 		return "", svn.InvalidRevnum, err
 	}

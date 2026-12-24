@@ -283,16 +283,10 @@ func TestParseTrustFailures(t *testing.T) {
 	}
 }
 
-func TestParseAcceptAndRevnum(t *testing.T) {
+func TestParseAccept(t *testing.T) {
 	t.Parallel()
 	if choice, err := parseAccept("theirs-conflict"); err != nil || choice != 6 {
 		t.Fatalf("choice=%v error=%v", choice, err)
-	}
-	if revision, err := parseRevnum("42"); err != nil || revision != 42 {
-		t.Fatalf("revision=%v error=%v", revision, err)
-	}
-	if _, err := parseRevnum("BASE"); err == nil {
-		t.Fatal("expected BASE to be rejected")
 	}
 }
 

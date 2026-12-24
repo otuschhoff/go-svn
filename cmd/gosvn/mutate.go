@@ -219,7 +219,7 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse update flags: %w", err)
 	}
 	targets := defaultTargets(flags.Args())
-	rev, err := parseRevnum(*revision)
+	rev, err := parseRevision(*revision)
 	if err != nil {
 		return err
 	}
@@ -263,7 +263,7 @@ func (cmd *command) changelistMembers(ctx context.Context, targets, changelists 
 }
 
 // updateTargets updates each target. A nonempty tool, "edit" or "launch", handles text conflicts.
-func (cmd *command) updateTargets(ctx context.Context, targets []string, rev svn.Revnum, options wc.UpdateOptions, tool string) error {
+func (cmd *command) updateTargets(ctx context.Context, targets []string, rev svn.Revision, options wc.UpdateOptions, tool string) error {
 	accept := options.Accept
 	options.Accept = wc.ConflictPostpone
 	conflicts := &conflictCounts{}
@@ -320,7 +320,7 @@ func (cmd *command) acceptConflicts(ctx context.Context, conflicts *conflictCoun
 }
 
 // updateTarget reports false for a target that is not a working copy.
-func (cmd *command) updateTarget(ctx context.Context, target string, rev svn.Revnum, options wc.UpdateOptions, tool string, count notify.Func) (svn.Revnum, bool, error) {
+func (cmd *command) updateTarget(ctx context.Context, target string, rev svn.Revision, options wc.UpdateOptions, tool string, count notify.Func) (svn.Revnum, bool, error) {
 	started := options.SetDepth != nil && *options.SetDepth == svn.DepthExclude
 	excluded := started
 	cmd.updateChanged = false
@@ -335,7 +335,7 @@ func (cmd *command) updateTarget(ctx context.Context, target string, rev svn.Rev
 		}
 		count(n)
 	}
-	updated, err := cmd.client.Update(ctx, target, rev, options)
+	updated, err := cmd.client.UpdateAt(ctx, target, rev, options)
 	if errors.Is(err, svn.ErrWCNotWorkingCopy) && (excluded || !started) {
 		fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", displayPath(target))
 		return svn.InvalidRevnum, false, nil
@@ -391,7 +391,7 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 	if flags.NArg() == 2 {
 		target = flags.Arg(1)
 	}
-	rev, err := parseRevnum(*revision)
+	rev, err := parseRevision(*revision)
 	if err != nil {
 		return err
 	}
@@ -405,7 +405,7 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 	options.Accept = wc.ConflictPostpone
 	conflicts := &conflictCounts{}
 	options.Notify = conflicts.add
-	updated, err := cmd.client.Switch(ctx, target, flags.Arg(0), rev, options)
+	updated, err := cmd.client.SwitchAt(ctx, target, flags.Arg(0), rev, options)
 	if err != nil {
 		return err
 	}
@@ -921,20 +921,6 @@ func parseAccept(value string) (wc.ConflictChoice, error) {
 	default:
 		return wc.ConflictPostpone, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid --accept value", value))
 	}
-}
-
-func parseRevnum(value string) (svn.Revnum, error) {
-	if value == "" || strings.EqualFold(value, "HEAD") {
-		return svn.InvalidRevnum, nil
-	}
-	revision, err := parseRevision(value)
-	if err != nil {
-		return svn.InvalidRevnum, err
-	}
-	if revision.Kind != svn.RevisionNumber {
-		return svn.InvalidRevnum, errors.New("revision must be numeric or HEAD")
-	}
-	return revision.Number, nil
 }
 
 func defaultTargets(values []string) []string {

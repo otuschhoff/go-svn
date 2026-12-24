@@ -277,7 +277,7 @@ func (p *optionParser) apply(command, flag string, stdin io.Reader) error {
 			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid --x-viewspec value", value))
 		}
 	case "--revision":
-		if _, err := svn.ParseRevisionRange(value); err != nil {
+		if r, err := svn.ParseRevisionRange(value); err != nil || r.Start.Kind == svn.RevisionWorking || r.End.Kind == svn.RevisionWorking {
 			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error in revision argument '%s'", value))
 		}
 	case "--change":
