@@ -255,7 +255,7 @@ func (repository *Repository) ResolveRevision(ctx context.Context, revision svn.
 			return svn.InvalidRevnum, err
 		}
 		if revision > youngest {
-			return svn.InvalidRevnum, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", revision))
+			return svn.InvalidRevnum, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 		}
 		return revision, nil
 	}

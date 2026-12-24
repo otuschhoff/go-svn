@@ -29,7 +29,7 @@ func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*R
 		return nil, err
 	}
 	if revision < 0 || revision > youngest {
-		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", revision))
+		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
 	file, err := filesystem.openRevision(ctx, revision)
 	if err != nil {

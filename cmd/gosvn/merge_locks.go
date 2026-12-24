@@ -63,7 +63,7 @@ func (cmd *command) lockTargets(ctx context.Context, targets []string, verb stri
 			if !isLockWarningCode(code) {
 				return err
 			}
-			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), code, err)
+			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), code, errorText(err))
 			failed = true
 		}
 	}
@@ -267,7 +267,7 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 		if errors.Is(warnErr, svn.ErrClientConflictOptionNotApplicable) {
 			letter = 'W'
 		}
-		fmt.Fprintf(cmd.stderr, "%s: warning: %c%06d: %s\n", diagnosticName(), letter, errorCode(warnErr), warnErr)
+		fmt.Fprintf(cmd.stderr, "%s: warning: %c%06d: %s\n", diagnosticName(), letter, errorCode(warnErr), errorText(warnErr))
 	}
 
 	two, err := classifyMergeSources(mf.args, mf.ranges)
@@ -637,7 +637,7 @@ func (cmd *command) changelist(ctx context.Context, args []string) error {
 		missing = missing || notFound
 	}
 	if missing {
-		return svn.NewError(svn.ErrIllegalTarget, "Could not set changelists on all targets because some targets don't exist")
+		return svn.Wrap(svn.ErrIllegalTarget, "Could not set changelists on all targets because some targets don't exist", svn.ErrIllegalTarget)
 	}
 	return nil
 }

@@ -68,7 +68,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	callbacks, err := makeCallbacks(options, stdin, stdout, stderr)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
+		fmt.Fprintf(stderr, "%s: E%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
 		return 1
 	}
 	const stdoutBufBytes = 32 << 10
@@ -109,13 +109,21 @@ func reportRunError(stderr io.Writer, err error) {
 		fmt.Fprintf(stderr, "%s: E155036: Please see the 'svn upgrade' command\n", diagnosticName())
 	}
 	for err != nil {
-		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
+		fmt.Fprintf(stderr, "%s: E%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
 		e, ok := errors.AsType[*svn.Error](err)
-		if !ok || !printsCause(e.Code) {
+		if !ok || !printsCause(e.Code) && e.Child != svn.ErrIllegalTarget { //nolint:errorlint // only the bare code, not a cause with a message
 			return
 		}
 		err = e.Child
 	}
+}
+
+// errorText returns the message without the context that Go code adds before it.
+func errorText(err error) string {
+	if e, ok := errors.AsType[*svn.Error](err); ok && e.Message != "" {
+		return e.Message
+	}
+	return err.Error()
 }
 
 // printsCause tells whether the cause of an error adds something to its message.

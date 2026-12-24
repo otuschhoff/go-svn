@@ -2034,3 +2034,34 @@ func TestUsageErrors(t *testing.T) {
 		}
 	}
 }
+
+// The expected output is that of svn 1.15.0.
+func TestErrorText(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := repo.URL()
+	runCLI(t, "co", u, "wc")
+	none := filepath.Join(dir, "wc", "none")
+	for _, tc := range []struct {
+		want string
+		args []string
+	}{
+		{"gosvn: E155007: '" + dir + "' is not a working copy\n", []string{"ls"}},
+		{"gosvn: E160006: No such revision 9\n", []string{"log", "-r9", u}},
+		{"gosvn: E160013: File not found: revision 0, path '/none'\n", []string{"log", u + "/none"}},
+		{"gosvn: warning: W155010: '" + none + "' not found\n" +
+			"gosvn: E200009: Could not add all targets because some targets don't exist\ngosvn: E200009: Illegal target for the requested operation\n", []string{"add", "wc/none"}},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(t.Context(), tc.args, strings.NewReader(""), &stdout, &stderr); code != 1 || stderr.String() != tc.want {
+			t.Errorf("%q: code=%d\ngot\n%swant\n%s", tc.args, code, &stderr, tc.want)
+		}
+	}
+}

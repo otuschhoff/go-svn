@@ -38,6 +38,14 @@ func Open(ctx context.Context, targetPath string, options Options) (*Database, e
 	return database, nil
 }
 
+// absolutePath returns the form that svn uses for paths in errors.
+func absolutePath(name string) string {
+	if absolute, err := filepath.Abs(name); err == nil {
+		return absolute
+	}
+	return name
+}
+
 // FindRoot searches targetPath and its ancestors for a working copy database.
 func FindRoot(ctx context.Context, targetPath string) (string, error) {
 	if err := ctx.Err(); err != nil {
@@ -59,7 +67,7 @@ func FindRoot(ctx context.Context, targetPath string) (string, error) {
 		}
 		parent := filepath.Dir(current)
 		if parent == current {
-			return "", svn.NewError(svn.ErrWCNotWorkingCopy, targetPath)
+			return "", svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy", absolutePath(targetPath)))
 		}
 		current = parent
 	}

@@ -61,11 +61,11 @@ func (database *Database) Add(ctx context.Context, targetPath string, options Ad
 		}
 	}
 	if info, infoErr := database.InfoIncludingConflicts(ctx, targetPath); infoErr == nil && info.Conflict != nil && info.Conflict.Tree {
-		return svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("'%s' is an existing item in conflict; please mark the conflict as resolved before adding a new item here", targetPath))
+		return svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("'%s' is an existing item in conflict; please mark the conflict as resolved before adding a new item here", absolutePath(targetPath)))
 	}
 	stat, err := os.Lstat(targetPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' not found", targetPath))
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' not found", absolutePath(targetPath)))
 	}
 	if err != nil {
 		return fmt.Errorf("stat add target %q: %w", targetPath, err)
@@ -700,7 +700,7 @@ func (database *Database) copySource(ctx context.Context, sourcePath, sourceRelp
 	}
 	source, err := database.Info(ctx, sourcePath)
 	if errors.Is(err, svn.ErrWCPathNotFound) {
-		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath))
+		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", absolutePath(sourcePath)))
 	}
 	if err != nil {
 		return nil, err
@@ -826,9 +826,9 @@ func (database *Database) moveSource(ctx context.Context, sourcePath, destinatio
 	sourceInfo, err := database.Info(ctx, sourcePath)
 	if errors.Is(err, svn.ErrWCPathNotFound) {
 		if _, statErr := os.Lstat(sourcePath); errors.Is(statErr, os.ErrNotExist) {
-			return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath))
+			return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", absolutePath(sourcePath)))
 		}
-		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' is not under version control", sourcePath))
+		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' is not under version control", absolutePath(sourcePath)))
 	}
 	if err != nil {
 		return nil, err

@@ -400,7 +400,7 @@ func (database *Database) Info(ctx context.Context, targetPath string) (*Info, e
 	}
 	current, err := database.readNode(ctx, "NODES_CURRENT", relpath)
 	if errors.Is(err, svn.ErrWCPathNotFound) {
-		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", filepath.Join(database.wcRoot, relpath)))
+		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", absolutePath(filepath.Join(database.wcRoot, relpath))))
 	}
 	if err != nil {
 		return nil, err

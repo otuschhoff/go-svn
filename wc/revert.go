@@ -43,7 +43,7 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 		return err
 	}
 	if len(paths) == 0 {
-		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", targetPath))
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", absolutePath(targetPath)))
 	}
 	selected, changed, conflicts, err := database.selectRevertTargets(ctx, relpath, paths, options)
 	if err != nil {

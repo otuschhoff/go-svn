@@ -27,7 +27,7 @@ func (repository *Repository) Log(ctx context.Context, options ra.LogOptions, ha
 	start, end := resolve(options.Start, head), resolve(options.End, head)
 	high, low := max(start, end), min(start, end)
 	if high > head {
-		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", high))
+		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", high))
 	}
 	rootLog := len(options.Paths) == 1 && clean(options.Paths[0]) == "" || len(options.Paths) == 0 && !options.IncludeMerged
 	if rootLog {

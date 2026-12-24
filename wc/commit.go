@@ -214,7 +214,7 @@ func (group *commitGroup) harvest(ctx context.Context, session ra.Session, plan 
 	for _, target := range group.paths {
 		_, err := group.db.InfoIncludingConflicts(ctx, target)
 		if errors.Is(err, svn.ErrWCPathNotFound) {
-			return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not under version control", target))
+			return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not under version control", absolutePath(target)))
 		}
 		if err != nil {
 			return err

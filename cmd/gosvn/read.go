@@ -368,7 +368,7 @@ func (b blameOutput) target(ctx context.Context, target string, opts client.Blam
 		fmt.Fprintf(b.cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n", diagnosticName(), target)
 		return false, nil
 	case errors.Is(err, svn.ErrFSNotFile), errors.Is(err, svn.ErrFSNotFound):
-		fmt.Fprintf(b.cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), errorCode(err), err)
+		fmt.Fprintf(b.cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
 		return false, nil
 	case err == nil && b.xml:
 		_, err = fmt.Fprint(b.cmd.stdout, result.String(), "</target>\n")

@@ -483,14 +483,14 @@ func (cmd *command) add(ctx context.Context, args []string) error {
 			code, _ := svn.ErrorCode(err)
 			switch code { //nolint:exhaustive // other errors stop the command
 			case svn.ErrEntryExists:
-				failure = svn.NewError(svn.ErrIllegalTarget, "Could not add all targets because some targets are already versioned")
+				failure = svn.Wrap(svn.ErrIllegalTarget, "Could not add all targets because some targets are already versioned", svn.ErrIllegalTarget)
 			case svn.ErrWCPathNotFound:
-				failure = svn.NewError(svn.ErrIllegalTarget, "Could not add all targets because some targets don't exist")
+				failure = svn.Wrap(svn.ErrIllegalTarget, "Could not add all targets because some targets don't exist", svn.ErrIllegalTarget)
 			default:
 				return err
 			}
 			if !cmd.global.quiet {
-				fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), int(code), err)
+				fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), int(code), errorText(err))
 			}
 		}
 	}

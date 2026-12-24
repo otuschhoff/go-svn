@@ -74,7 +74,7 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 		return nil, err
 	}
 	if base < 0 || base > youngest {
-		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", base))
+		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", base))
 	}
 	if filesystem.format.Number < legacyTxnFormatCutoff {
 		t := &Transaction{filesystem: filesystem, base: base}

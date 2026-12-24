@@ -302,9 +302,9 @@ func (cmd *command) cat(ctx context.Context, args []string) error {
 			return fmt.Errorf("cat %s: %w", target, catErr)
 		}
 		if !cmd.global.quiet {
-			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), errorCode(catErr), catErr)
+			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(catErr), errorText(catErr))
 		}
-		failure = svn.NewError(svn.ErrIllegalTarget, "Could not cat all targets because some targets "+reason)
+		failure = svn.Wrap(svn.ErrIllegalTarget, "Could not cat all targets because some targets "+reason, svn.ErrIllegalTarget)
 	}
 	return failure
 }
@@ -437,7 +437,7 @@ func (cmd *command) runListTarget(ctx context.Context, target string, rev svn.Re
 		return nil
 	})
 	if errors.Is(err, svn.ErrWCPathNotFound) || errors.Is(err, svn.ErrFSNotFound) {
-		fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), errorCode(err), err)
+		fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
 		return list, true, nil
 	}
 	if err != nil {

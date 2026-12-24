@@ -297,7 +297,7 @@ func (filesystem *FS) attachBlockCache(file *revisionFile) {
 
 func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*revisionFile, error) {
 	if revision < 0 {
-		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", revision))
+		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
 	// Windows forbids unlinking files with open handles, which breaks temp-dir
 	// cleanup and external packing when callers omit FS.Close(). Keep revfile
@@ -348,7 +348,7 @@ func (filesystem *FS) openRevisionUncached(ctx context.Context, revision svn.Rev
 
 func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum) (*revisionFile, os.FileInfo, error) {
 	if revision < 0 {
-		return nil, nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", revision))
+		return nil, nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
 	for attempt := range 2 {
 		minimum := filesystem.MinUnpackedRevision()
@@ -380,7 +380,7 @@ func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum)
 		}
 		return file, info, nil
 	}
-	return nil, nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", revision))
+	return nil, nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 }
 
 func (filesystem *FS) shouldRetryPackedOpen(revision, minimum svn.Revnum, attempt int, openErr error) (bool, error) {
@@ -397,7 +397,7 @@ func (filesystem *FS) shouldRetryPackedOpen(revision, minimum svn.Revnum, attemp
 			return true, nil
 		}
 	}
-	return false, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", revision))
+	return false, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 }
 
 func (filesystem *FS) advanceMinUnpackedRev(next int64) {

@@ -656,7 +656,7 @@ func (root *Root) nodeAt(ctx context.Context, nodePath string) (NodeRevision, er
 		return NodeRevision{}, err
 	}
 	if !found {
-		return NodeRevision{}, svn.NewError(svn.ErrFSNotFound, nodePath)
+		return NodeRevision{}, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("File not found: revision %d, path '/%s'", root.revision, strings.Trim(nodePath, "/")))
 	}
 	return node, nil
 }

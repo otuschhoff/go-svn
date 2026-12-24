@@ -145,7 +145,7 @@ func (cmd *command) warnExternal(event notify.Notify) {
 	if code != int(svn.ErrWCBadPath) && code != int(svn.ErrWCPathFound) {
 		fmt.Fprintf(cmd.stderr, "%s: warning: W205011: Error handling externals definition for '%s':\n", diagnosticName(), event.Path)
 	}
-	fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), code, event.Error)
+	fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), code, errorText(event.Error))
 }
 
 func (cmd *command) printExternalEnd(event notify.Notify) {
