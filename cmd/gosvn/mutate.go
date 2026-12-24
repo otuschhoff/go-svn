@@ -34,26 +34,13 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("parse checkout flags: %w", err)
 	}
-	if flags.NArg() == 0 {
-		return svn.ErrCLInsufficientArgs
-	}
-	if flags.NArg() > 2 {
-		return svn.ErrCLArgParsingError
-	}
-	source, peg, err := client.SplitPegTarget(flags.Arg(0))
+	targets, destinations, err := checkoutTargets(flags.Args())
 	if err != nil {
 		return err
-	}
-	destination := filepath.Base(strings.TrimSuffix(source, "/"))
-	if flags.NArg() == 2 {
-		destination = flags.Arg(1)
 	}
 	operative, err := parseRevision(*revision)
 	if err != nil {
 		return err
-	}
-	if operative.Kind == svn.RevisionUnspecified {
-		operative = peg
 	}
 	depth := svn.DepthUnknown
 	if *depthValue != "unknown" {
@@ -70,11 +57,45 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	rev, err := cmd.client.CheckoutAt(ctx, flags.Arg(0), destination, operative, wc.UpdateOptions{Depth: depth, IgnoreExternals: *ignoreExternals, Force: *force, Format: format, StorePristine: setting})
-	if err == nil {
+	options := wc.UpdateOptions{Depth: depth, IgnoreExternals: *ignoreExternals, Force: *force, Format: format, StorePristine: setting}
+	for i, target := range targets {
+		if !isURL(target) {
+			return svn.NewError(svn.ErrBadURL, fmt.Sprintf("'%s' does not appear to be a URL", target))
+		}
+		rev, err := cmd.client.CheckoutAt(ctx, target, destinations[i], operative, options)
+		if err != nil {
+			return err
+		}
 		fmt.Fprintf(cmd.stdout, "Checked out revision %d.\n", rev)
 	}
-	return err
+	return nil
+}
+
+// checkoutTargets finds the directory for each URL. A last argument that is not a URL names
+// the directory of a single URL, or the parent directory of several.
+func checkoutTargets(args []string) ([]string, []string, error) {
+	if len(args) == 0 {
+		return nil, nil, svn.ErrCLInsufficientArgs
+	}
+	parent := ""
+	if last := len(args) - 1; !isURL(args[last]) {
+		if last == 0 {
+			return nil, nil, svn.ErrCLArgParsingError
+		}
+		if last == 1 {
+			return args[:1], args[1:], nil
+		}
+		args, parent = args[:last], args[last]
+	}
+	destinations := make([]string, len(args))
+	for i, target := range args {
+		source, _, err := client.SplitPegTarget(target)
+		if err != nil {
+			return nil, nil, err
+		}
+		destinations[i] = filepath.Join(parent, svnpath.URIBasename(source))
+	}
+	return args, destinations, nil
 }
 
 // parseStorePristine returns nil if the default of the repository or client applies.

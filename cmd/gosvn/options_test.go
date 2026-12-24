@@ -1972,6 +1972,39 @@ func TestQuiet(t *testing.T) {
 	}
 }
 
+func TestCheckoutSeveralURLs(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	u := repo.URL()
+	runCLI(t, "mkdir", "--parents", "-m1", u+"/a/one", u+"/b%20c/two")
+	for args, want := range map[string][]string{
+		u + "/a " + u + "/b%20c":        {"a/one", "b c/two"},
+		u + "/a@1 " + u + "/b%20c/ d/e": {"d/e/a/one", "d/e/b c/two"},
+		u + "/b%20c":                    {"b c/two"},
+		u + "/a single":                 {"single/one"},
+	} {
+		t.Run(args, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			got := runCLI(t, append([]string{"co"}, strings.Fields(args)...)...)
+			if strings.Count(got, "Checked out revision 1.") != len(want) {
+				t.Errorf("got %q", got)
+			}
+			for _, dir := range want {
+				if _, err := os.Stat(filepath.FromSlash(dir)); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	var out, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"co", u + "/a", "none", "d"}, nil, &out, &stderr); code != 1 || !strings.Contains(stderr.String(), "E125002: 'none' does not appear to be a URL") {
+		t.Errorf("code %d: %s", code, stderr.String())
+	}
+}
+
 func TestOptionBoundaries(t *testing.T) {
 	t.Parallel()
 	options, args, err := parseGlobalOptions([]string{"add", "--", "--username", "-rPREV"})
