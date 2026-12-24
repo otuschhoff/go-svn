@@ -90,6 +90,7 @@ type entryMetadata struct {
 }
 
 type updateDirectory struct {
+	parent       *updateDirectory
 	childEdited  bool
 	entry        entryMetadata
 	editor       *updateEditor
@@ -700,8 +701,10 @@ func (database *Database) preserveBase(ctx context.Context, rel string) error {
 }
 
 func (directory *updateDirectory) DeleteEntry(ctx context.Context, name string, _ svn.Revnum) error {
-	directory.childEdited = true
 	if err := validateEditorPath(name); err != nil {
+		return err
+	}
+	if err := directory.markEdited(ctx); err != nil {
 		return err
 	}
 	if directory.obstructed {
@@ -1003,8 +1006,10 @@ func (directory *updateDirectory) AddDirectory(ctx context.Context, name string,
 	}
 	depth := directory.addDirectoryDepth(name)
 	if d := directory.addShadowDepth(name); d != 0 {
-		directory.childEdited = true
-		return &updateDirectory{editor: directory.editor, path: name, added: true, props: make(svn.Props), depth: depth, shadowDepth: d}, nil
+		if err := directory.markEdited(ctx); err != nil {
+			return nil, err
+		}
+		return &updateDirectory{editor: directory.editor, parent: directory, path: name, added: true, props: make(svn.Props), depth: depth, shadowDepth: d}, nil
 	}
 	if directory.obstructed {
 		child := &updateDirectory{editor: directory.editor, path: name, added: true, props: make(svn.Props), depth: depth, obstructed: true, shadowed: true}
@@ -1107,7 +1112,6 @@ func (editor *updateEditor) skipUnresolved(info *Info) bool {
 }
 
 func (directory *updateDirectory) OpenDirectory(ctx context.Context, name string, _ svn.Revnum) (delta.DirEditor, error) {
-	directory.childEdited = true
 	if err := validateEditorPath(name); err != nil {
 		return nil, err
 	}
@@ -1151,29 +1155,26 @@ func (directory *updateDirectory) openVersionedDirectory(ctx context.Context, na
 		}
 		return &updateDirectory{editor: editor, path: name, added: true, localAdded: true, conflicted: true, props: baseProps.Clone(), baseProps: baseProps, workingProps: info.WorkingProperties.Clone(), depth: info.Depth}, nil
 	}
-	shadow, err := directory.openDirectoryShadow(ctx, name, info)
-	if err != nil {
-		return nil, err
-	}
-	return &updateDirectory{editor: editor, path: name, props: initialDirectoryProps(info), baseProps: info.BaseProperties.Clone(), workingProps: info.WorkingProperties.Clone(), depth: editor.directoryDepth(name, info.Depth), localDeleted: info.Schedule == ScheduleDelete || info.Schedule == ScheduleReplace, shadowDepth: shadow, conflicted: shadow == obstructedAncestor && directory.shadowDepth != obstructedAncestor}, nil
+	shadow := directory.openDirectoryShadow(info)
+	return &updateDirectory{editor: editor, parent: directory, path: name, props: initialDirectoryProps(info), baseProps: info.BaseProperties.Clone(), workingProps: info.WorkingProperties.Clone(), depth: editor.directoryDepth(name, info.Depth), localDeleted: info.Schedule == ScheduleDelete || info.Schedule == ScheduleReplace, shadowDepth: shadow, conflicted: shadow == obstructedAncestor && directory.shadowDepth != obstructedAncestor}, nil
 }
 
-func (directory *updateDirectory) openDirectoryShadow(ctx context.Context, name string, info *Info) (int, error) {
+func (directory *updateDirectory) openDirectoryShadow(info *Info) int {
 	if shadow := directory.deletedAncestor(); shadow != 0 || info.Schedule != ScheduleNormal {
-		return shadow, nil
+		return shadow
 	}
 	if st, err := os.Lstat(info.Path); err == nil && !st.IsDir() {
-		editor := directory.editor
-		if err := editor.database.recordTreeConflict(ctx, editor, name, svn.NodeDir, "obstructed", "edited"); err != nil {
-			return 0, err
-		}
-		editor.notifyChange(name, svn.NodeDir, false, false, true, false, 0, 0)
-		return obstructedAncestor, nil
+		return obstructedAncestor
 	}
-	return 0, nil
+	return 0
 }
 
-func (directory *updateDirectory) ChangeProp(_ context.Context, name string, value []byte) error {
+func (directory *updateDirectory) ChangeProp(ctx context.Context, name string, value []byte) error {
+	if svn.IsRegularProp(name) {
+		if err := directory.markEdited(ctx); err != nil {
+			return err
+		}
+	}
 	return directory.entry.changeProperty(directory.props, name, value)
 }
 
@@ -1191,7 +1192,9 @@ func (directory *updateDirectory) AddFile(ctx context.Context, name string, sour
 		return noopUpdateFile(ctx)
 	}
 	if d := directory.addShadowDepth(name); d != 0 {
-		directory.childEdited = true
+		if err := directory.markEdited(ctx); err != nil {
+			return nil, err
+		}
 		return &updateFile{editor: directory.editor, path: name, added: true, props: make(svn.Props), shadowDepth: d}, nil
 	}
 	if directory.obstructed {
@@ -1270,7 +1273,7 @@ func (directory *updateDirectory) OpenFile(ctx context.Context, name string, _ s
 	}
 	directory.editor.rememberLink(name, info)
 	if directory.shadowDepth == obstructedAncestor {
-		return &updateFile{editor: directory.editor, path: name, props: info.BaseProperties.Clone(), baseProps: info.BaseProperties, baseChecksum: info.Checksum, baseRevision: info.Revision, shadowDepth: obstructedAncestor}, nil
+		return &updateFile{editor: directory.editor, path: name, props: info.BaseProperties.Clone(), baseProps: info.BaseProperties, baseChecksum: info.Checksum, baseRevision: info.Revision, parent: directory, shadowDepth: obstructedAncestor}, nil
 	}
 	status, err := directory.editor.database.statusForInfo(ctx, info)
 	if err != nil {
@@ -1359,6 +1362,29 @@ func (directory *updateDirectory) Close(ctx context.Context) error {
 	return nil
 }
 
+// markEdited records a real incoming change for the directory and its parents,
+// and only then the conflict of a directory obstructed by a file.
+//
+// Ported from subversion/libsvn_wc/update_editor.c (1.15.0): mark_directory_edited.
+func (directory *updateDirectory) markEdited(ctx context.Context) error {
+	if directory == nil || directory.childEdited {
+		return nil
+	}
+	if err := directory.parent.markEdited(ctx); err != nil {
+		return err
+	}
+	directory.childEdited = true
+	if directory.shadowDepth != obstructedAncestor || !directory.conflicted {
+		return nil
+	}
+	editor := directory.editor
+	if err := editor.database.recordTreeConflict(ctx, editor, directory.path, svn.NodeDir, "obstructed", "edited"); err != nil {
+		return err
+	}
+	editor.notifyChange(directory.path, svn.NodeDir, false, false, true, false, 0, 0)
+	return nil
+}
+
 func (directory *updateDirectory) closeShadow(ctx context.Context) error {
 	if directory.conflicted {
 		return nil
@@ -1369,6 +1395,9 @@ func (directory *updateDirectory) closeShadow(ctx context.Context) error {
 		action = 'U'
 		if !propsEqual(directory.props, directory.baseProps) {
 			editor.shadowChanges = append(editor.shadowChanges, notify.Notify{Path: editor.relpath(directory.path)})
+		}
+		if !directory.childEdited {
+			return nil
 		}
 	}
 	return editor.closeShadow(ctx, directory.path, svn.NodeDir, action, directory.shadowDepth)

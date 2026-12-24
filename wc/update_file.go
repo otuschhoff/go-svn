@@ -259,13 +259,19 @@ func (file *updateFile) Close(ctx context.Context, expected *svn.Checksum) error
 	if file.isOnlyBrokenLock() {
 		return file.finishBrokenLock(ctx)
 	}
-	if file.parent != nil {
-		file.parent.childEdited = true
+	edited := file.added || file.hasTextDelta() || !propsEqual(file.props, file.baseProps)
+	if file.parent != nil && edited {
+		if err = file.parent.markEdited(ctx); err != nil {
+			return err
+		}
 	}
 	if specialChange {
 		return file.finishSpecialChange(ctx)
 	}
 	if file.shadowDepth != 0 {
+		if !edited {
+			return nil
+		}
 		return file.finishShadowed(ctx)
 	}
 	return file.finishLiveClose(ctx, installSource)

@@ -33,7 +33,7 @@ func TestUpdateEditorShadowReplacement(t *testing.T) {
 	if err := db.appendConflictRecord(ctx, editor, "victim", svn.NodeFile, text); err != nil {
 		t.Fatal(err)
 	}
-	dir := &updateDirectory{editor: editor, path: "victim", added: true, depth: svn.DepthInfinity, shadowDepth: 1}
+	dir := &updateDirectory{editor: editor, path: "victim", added: true, props: make(svn.Props), depth: svn.DepthInfinity, shadowDepth: 1}
 	if err := dir.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,9 @@ func TestUpdateEditorShadowReplacement(t *testing.T) {
 
 	// A subsequent property edit on the shadowed directory must be replayable.
 	dir.added = false
-	dir.props = svn.Props{"p": []byte("changed")}
+	if err = dir.ChangeProp(ctx, "p", []byte("changed")); err != nil {
+		t.Fatal(err)
+	}
 	if err = dir.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
