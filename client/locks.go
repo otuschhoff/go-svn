@@ -100,15 +100,15 @@ func (client *Client) Unlock(ctx context.Context, targetValue string, force bool
 }
 
 // unlockToken returns the token recorded in the working copy or, for a URL, in the repository.
+// Breaking a lock takes no token: the recorded one may be stale.
 func unlockToken(ctx context.Context, target *resolvedTarget, targetValue string, force bool) (string, error) {
-	token := ""
-	if target.workingInfo != nil && target.workingInfo.Lock != nil {
-		token = target.workingInfo.Lock.Token
-	}
-	if token != "" || force {
-		return token, nil
+	if force {
+		return "", nil
 	}
 	if target.workingInfo != nil {
+		if lock := target.workingInfo.Lock; lock != nil && lock.Token != "" {
+			return lock.Token, nil
+		}
 		return "", svn.NewError(svn.ErrClientMissingLockToken, fmt.Sprintf("'%s' is not locked in this working copy", targetValue))
 	}
 	lock, err := target.session.GetLock(ctx, target.path)
