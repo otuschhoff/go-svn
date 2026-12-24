@@ -855,7 +855,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				write(a, "replacement\n")
 				runCLI(t, "add", src)
 				got := runCLI(t, "st", src)
-				if !strings.Contains(got, "A       "+a) || !strings.Contains(got, "D       "+b) {
+				if !strings.Contains(got, "A       "+a) || strings.Contains(got, b) {
 					t.Fatal(got)
 				}
 				runCLI(t, "ci", "-m", "replace tree", src)

@@ -84,7 +84,7 @@ func TestStatusWalkErrors(t *testing.T) {
 	_, lockErr := db.readWCLocks(ctx, "")
 	victimsErr := db.addConflictVictims(ctx, "", svn.DepthInfinity, statuses)
 	walkErr := db.addUnversioned(ctx, "", StatusOptions{}, statuses)
-	reportErr := reportStatuses(ctx, map[string]*Status{"": {RelativePath: "", NodeStatus: StatusModified}}, "", false, &StatusOptions{}, func(*Status) error { return nil })
+	reportErr := reportStatuses(ctx, map[string]*Status{"": {RelativePath: "", NodeStatus: StatusModified}}, "", &StatusOptions{}, func(*Status) error { return nil })
 	for _, err := range []error{pathsErr, lockErr, victimsErr, walkErr, reportErr} {
 		if !errors.Is(err, context.Canceled) || errors.Unwrap(err) != nil {
 			t.Fatalf("expected unwrapped cancellation, got %v", err)

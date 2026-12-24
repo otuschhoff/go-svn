@@ -515,7 +515,7 @@ func (database *Database) checkDepthPrune(ctx context.Context, target string, de
 	for _, relpath := range candidates {
 		removed[relpath] = true
 	}
-	return database.Status(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(target)), StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}, func(status *Status) error {
+	return database.Status(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(target)), StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true, Verbose: true}, func(status *Status) error {
 		if depth != svn.DepthExclude && !removed[status.RelativePath] && !removed[svnpath.RelpathDirname(status.RelativePath)] {
 			return nil
 		}

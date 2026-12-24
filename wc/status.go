@@ -86,7 +86,7 @@ type StatusOptions struct {
 	ShowUpdates          bool
 	Revision             *svn.Revnum
 	Session              ra.Session
-	skipUnversioned      bool // Internal: diff/commit ignore unversioned files, avoiding ReadDir walks.
+	skipUnversioned      bool // Internal: diff/commit ignore unversioned files, avoiding ReadDir walks, and need all deletions.
 	keepCopiedClean      bool // Internal: diff needs copied nodes even when NodeStatus == StatusNormal.
 }
 
@@ -119,6 +119,7 @@ type Status struct {
 	RepositoryTextStatus     StatusKind
 	RepositoryPropertyStatus StatusKind
 	RepositoryLock           *svn.Lock
+	belowDelete              bool // a parent was deleted with it
 }
 
 var errShowUpdatesRequiresSession = errors.New("show updates requires an RA session")
@@ -139,7 +140,7 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	if handled, fastErr := database.tryPureBaseStatus(ctx, targetRelpath, &options, callback); handled || fastErr != nil {
 		return fastErr
 	}
-	statuses, cache, targetBelowDelete, err := database.versionedStatus(ctx, targetRelpath, &options)
+	statuses, cache, err := database.versionedStatus(ctx, targetRelpath, &options)
 	if err != nil {
 		return err
 	}
@@ -160,7 +161,7 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 			return err
 		}
 	}
-	return reportStatuses(ctx, statuses, targetRelpath, targetBelowDelete, &options, callback)
+	return reportStatuses(ctx, statuses, targetRelpath, &options, callback)
 }
 
 func defaultStatusIgnores(cfg *config.Config) []string {
@@ -248,7 +249,7 @@ func (database *Database) tryPureBaseStatus(ctx context.Context, targetRelpath s
 			return true, err
 		}
 	}
-	return true, reportStatuses(ctx, statuses, targetRelpath, false, options, callback)
+	return true, reportStatuses(ctx, statuses, targetRelpath, options, callback)
 }
 
 func (database *Database) isPureBaseStatusEligible(ctx context.Context, targetRelpath string, ignoreWCLocks bool) (bool, error) {
@@ -500,10 +501,10 @@ func (database *Database) prepareStatusWalk(ctx context.Context, targetRelpath s
 	return versionedInfos, cache, nil
 }
 
-func (database *Database) versionedStatus(ctx context.Context, targetRelpath string, options *StatusOptions) (map[string]*Status, *statusWalkCache, bool, error) {
+func (database *Database) versionedStatus(ctx context.Context, targetRelpath string, options *StatusOptions) (map[string]*Status, *statusWalkCache, error) {
 	versionedInfos, cache, err := database.prepareStatusWalk(ctx, targetRelpath, options)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
 	if len(versionedInfos) >= statusParallelThreshold {
 		cache.precomputedFS = database.precomputeFilesystemStatus(ctx, versionedInfos)
@@ -514,10 +515,9 @@ func (database *Database) versionedStatus(ctx context.Context, targetRelpath str
 		initialCap = len(versionedInfos)
 	}
 	statuses := make(map[string]*Status, initialCap)
-	targetBelowDelete := false
 	for _, info := range versionedInfos {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, false, err
+			return nil, nil, err
 		}
 		relpath := info.RelativePath
 		if options.handleAbsent(info, statuses) {
@@ -525,19 +525,16 @@ func (database *Database) versionedStatus(ctx context.Context, targetRelpath str
 		}
 		status, statusErr := database.statusForInfoCached(ctx, info, cache)
 		if statusErr != nil {
-			return nil, nil, false, statusErr
-		}
-		if relpath == targetRelpath && info.Schedule == ScheduleDelete {
-			targetBelowDelete = info.OperationDepth < relpathDepth(relpath)
+			return nil, nil, statusErr
 		}
 		if keepAll || relpath == targetRelpath || !isCleanStatusForFilter(status, options) {
 			statuses[relpath] = status
 		}
 	}
 	if err := database.flushStatusFileInfo(ctx, cache.pendingFileInfo); err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
-	return statuses, cache, targetBelowDelete, nil
+	return statuses, cache, nil
 }
 
 // precomputeFilesystemStatus runs read-only os.Lstat and direct SHA-1 working
@@ -631,16 +628,15 @@ func (options *StatusOptions) handleAbsent(info *Info, statuses map[string]*Stat
 	return true
 }
 
-func reportStatuses(ctx context.Context, statuses map[string]*Status, targetRelpath string, targetBelowDelete bool, options *StatusOptions, callback func(*Status) error) error {
+func reportStatuses(ctx context.Context, statuses map[string]*Status, targetRelpath string, options *StatusOptions, callback func(*Status) error) error {
 	paths := make([]string, 0, len(statuses))
 	for relpath := range statuses {
 		paths = append(paths, relpath)
 	}
 	slices.Sort(paths)
-	target := statuses[targetRelpath]
 	for _, relpath := range paths {
 		status := statuses[relpath]
-		if skipReportedStatus(status, target, targetRelpath, targetBelowDelete, options) {
+		if skipReportedStatus(status, targetRelpath, options) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -663,10 +659,15 @@ func isCleanStatusForFilter(status *Status, options *StatusOptions) bool {
 		status.RepositoryStatus == StatusNone && status.RepositoryLock == nil
 }
 
-func skipReportedStatus(status, target *Status, targetRelpath string, targetBelowDelete bool, options *StatusOptions) bool {
+// isPlainDelete tells whether a deletion has nothing to report besides itself.
+func isPlainDelete(status *Status) bool {
+	return status.MovedTo == "" && status.Changelist == "" && status.Lock == nil && !status.Conflicted &&
+		status.RepositoryStatus == StatusNone && status.RepositoryLock == nil
+}
+
+func skipReportedStatus(status *Status, targetRelpath string, options *StatusOptions) bool {
 	relpath := status.RelativePath
-	if !options.Verbose && options.ShowUpdates && target != nil && target.NodeStatus == StatusDeleted &&
-		(relpath != targetRelpath || targetBelowDelete) && status.NodeStatus == StatusDeleted && !status.Conflicted && status.RepositoryStatus == StatusNone {
+	if status.belowDelete && !options.Verbose && !options.skipUnversioned && isPlainDelete(status) {
 		return true
 	}
 	if status.NodeStatus == StatusIgnored && !options.NoIgnore && relpath != targetRelpath && status.RepositoryStatus == StatusNone {
@@ -1026,6 +1027,7 @@ func (database *Database) scheduledStatus(ctx context.Context, info *Info) (*Sta
 			status.Revision, status.ChangedRevision, status.ChangedAuthor = svn.InvalidRevnum, svn.InvalidRevnum, ""
 		}
 		status.NodeStatus, status.TextStatus = StatusDeleted, StatusDeleted
+		status.belowDelete = info.OperationDepth < relpathDepth(info.RelativePath)
 	case ScheduleReplace:
 		status.NodeStatus, status.TextStatus = StatusReplaced, StatusReplaced
 		base, err := database.readNode(ctx, nodesBaseView, info.RelativePath)

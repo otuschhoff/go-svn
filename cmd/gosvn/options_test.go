@@ -1195,6 +1195,33 @@ func TestLocalParity(t *testing.T) {
 	}
 }
 
+// Like svn 1.15.0, status shows the root of a deletion and only what differs below it.
+func TestStatusBelowDelete(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	u := repo.URL()
+	runCLI(t, "mkdir", "--parents", "-m1", u+"/d/e", u+"/d/f/g")
+	runCLI(t, "co", u, "wc")
+	runCLI(t, "mv", "wc/d/e", "wc/e")
+	runCLI(t, "rm", "wc/d")
+	status := func(want string, args ...string) {
+		t.Helper()
+		if got := filepath.ToSlash(runCLI(t, append([]string{"st"}, args...)...)); got != want {
+			t.Errorf("%q: got\n%swant\n%s", args, got, want)
+		}
+	}
+	moved := "        > moved to wc/e\n"
+	status("D       wc/d\nD       wc/d/e\n"+moved+"A  +    wc/e\n        > moved from wc/d/e\n", "wc")
+	status("", "wc/d/f")
+	runCLI(t, "ci", "-m2", "wc")
+	if got := runCLI(t, "ls", "-R", u); got != "e/\n" {
+		t.Errorf("after the commit: %q", got)
+	}
+}
+
 func TestMixedCopyDelete(t *testing.T) {
 	t.Parallel()
 	w := filepath.Join(t.TempDir(), "wc")
@@ -1213,7 +1240,7 @@ func TestMixedCopyDelete(t *testing.T) {
 	runCLI(t, "up", "--set-depth=exclude", p("d/c"))
 	runCLI(t, "cp", p("d"), p("copy"))
 	runCLI(t, "rm", "--force", p("copy/a"), p("copy/b"))
-	if got := runCLI(t, "st", p("copy")); strings.Count(got, "D ") != 2 {
+	if got := runCLI(t, "st", "-v", p("copy")); strings.Count(got, "D ") != 2 {
 		t.Error(got)
 	}
 	runCLI(t, "ci", "-mcopy", p("copy"))
