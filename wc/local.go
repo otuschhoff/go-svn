@@ -927,20 +927,28 @@ func (database *Database) recordMove(ctx context.Context, sourceRelpath, destina
 }
 
 func (database *Database) conflictVictims(ctx context.Context, rel string) ([]string, error) {
-	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath FROM ACTUAL_NODE WHERE wc_id=? AND conflict_data IS NOT NULL AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`, database.wcID, rel, descendantPattern(rel))
+	return database.pathsUnder(ctx, rel, `SELECT local_relpath FROM ACTUAL_NODE WHERE wc_id=? AND conflict_data IS NOT NULL AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`)
+}
+
+func (database *Database) presentPaths(ctx context.Context, rel string) ([]string, error) {
+	return database.pathsUnder(ctx, rel, `SELECT local_relpath FROM NODES_CURRENT WHERE wc_id=? AND presence IN ('normal','incomplete') AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`)
+}
+
+func (database *Database) pathsUnder(ctx context.Context, rel, query string) ([]string, error) {
+	rows, err := database.sql.QueryContext(ctx, query, database.wcID, rel, descendantPattern(rel))
 	if err != nil {
-		return nil, sqlTargetError("query conflict victims under", rel, err)
+		return nil, sqlTargetError("query paths under", rel, err)
 	}
 	defer func() { _ = rows.Close() }()
 	var paths []string
 	for rows.Next() {
 		var p string
 		if err := rows.Scan(&p); err != nil {
-			return nil, sqlTargetError("scan conflict victim under", rel, err)
+			return nil, sqlTargetError("scan path under", rel, err)
 		}
 		paths = append(paths, filepath.Join(database.wcRoot, filepath.FromSlash(p)))
 	}
-	return paths, sqlTargetError("iterate conflict victims under", rel, rows.Err())
+	return paths, sqlTargetError("iterate paths under", rel, rows.Err())
 }
 
 // Delete schedules a path for deletion and optionally keeps its local contents.
@@ -967,12 +975,15 @@ func (database *Database) DeleteWithNotify(ctx context.Context, targetPath strin
 	if err = database.checkDeleteTarget(ctx, info, relpath, targetPath); err != nil {
 		return err
 	}
-	if options.Force || options.KeepLocal {
-		err = database.resolveDeleteConflicts(ctx, relpath)
-	} else {
-		err = database.checkDeleteSafe(ctx, targetPath)
+	if !options.Force && !options.KeepLocal {
+		if err = database.checkDeleteSafe(ctx, targetPath); err != nil {
+			return err
+		}
 	}
-	if err != nil {
+	if info.Schedule == ScheduleDelete {
+		return removeWorkingPath(targetPath, options.KeepLocal)
+	}
+	if err = database.resolveDeleteConflicts(ctx, relpath); err != nil {
 		return err
 	}
 	return database.deleteVersioned(ctx, targetPath, relpath, info.Kind, options.KeepLocal, fn)
@@ -1049,7 +1060,7 @@ func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpa
 	var err error
 	var deleted []string
 	if fn != nil && kind == svn.NodeDir {
-		deleted, err = database.versionedPaths(ctx, relpath, svn.DepthInfinity)
+		deleted, err = database.presentPaths(ctx, relpath)
 		if err != nil {
 			return err
 		}
@@ -1062,28 +1073,36 @@ func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpa
 			return sqlTargetError("clear working properties of", relpath, err)
 		}
 	}
-	if !keepLocal {
-		if err := os.RemoveAll(targetPath); err != nil {
-			return fmt.Errorf("remove working path %q: %w", targetPath, err)
-		}
+	if err := removeWorkingPath(targetPath, keepLocal); err != nil {
+		return err
 	}
 	if fn == nil {
 		return nil
 	}
 	fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: targetPath})
 	for _, p := range deleted {
-		if p != relpath {
-			fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: filepath.Join(database.wcRoot, filepath.FromSlash(p))})
+		if p != filepath.Join(database.wcRoot, filepath.FromSlash(relpath)) {
+			fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: p})
 		}
+	}
+	return nil
+}
+
+func removeWorkingPath(name string, keepLocal bool) error {
+	if keepLocal {
+		return nil
+	}
+	if err := os.RemoveAll(name); err != nil {
+		return fmt.Errorf("remove working path %q: %w", name, err)
 	}
 	return nil
 }
 
 func (database *Database) checkDeleteSafe(ctx context.Context, targetPath string) error {
 	return database.Status(ctx, targetPath, StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}, func(status *Status) error {
-		// delete.c: a deleted node can still carry a tree conflict.
-		deletedTree := status.NodeStatus == StatusDeleted && status.TreeConflicted && !status.Conflict.Text && !status.Conflict.Property
-		unsafe := status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted && !deletedTree ||
+		// delete.c: a tree conflict alone is no local modification.
+		onlyTree := status.TreeConflicted && !status.Conflict.Text && !status.Conflict.Property
+		unsafe := status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted && !onlyTree ||
 			(status.NodeStatus == StatusAdded || status.NodeStatus == StatusReplaced) && !status.Copied && status.Kind != svn.NodeDir ||
 			status.NodeStatus == StatusObstructed || status.NodeStatus == StatusUnversioned || status.NodeStatus == StatusExternal || status.NodeStatus == StatusIgnored
 		if unsafe {
