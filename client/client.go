@@ -56,10 +56,19 @@ func (client *Client) openWorkingCopy(ctx context.Context, targetPath string) (*
 	if err != nil {
 		return nil, nil, err
 	}
-	info, err := database.Info(ctx, database.RootPath())
+	session, err := client.openRootSession(ctx, database, targetPath)
 	if err != nil {
 		_ = database.Close()
 		return nil, nil, err
+	}
+	return database, session, nil
+}
+
+// openRootSession opens a session for the root of a working copy, or for the parent of targetPath if the root is forbidden.
+func (client *Client) openRootSession(ctx context.Context, database *wc.Database, targetPath string) (ra.Session, error) {
+	info, err := database.Info(ctx, database.RootPath())
+	if err != nil {
+		return nil, err
 	}
 	session, _, err := ra.Open(ctx, info.URL, client.Callbacks)
 	if errors.Is(err, svn.ErrRADAVForbidden) {
@@ -67,9 +76,5 @@ func (client *Client) openWorkingCopy(ctx context.Context, targetPath string) (*
 			session, err = client.openBelow(ctx, info.URL, svnpath.URIDirname(target.URL))
 		}
 	}
-	if err != nil {
-		_ = database.Close()
-		return nil, nil, err
-	}
-	return database, session, nil
+	return session, err
 }

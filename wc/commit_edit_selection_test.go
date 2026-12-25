@@ -25,6 +25,7 @@ func TestCollectEditsPromotesOnlyEligibleMoveSources(t *testing.T) {
 	t.Parallel()
 	db := &Database{wcRoot: t.TempDir()}
 	session := &commitMoveSession{}
+	connect := func(context.Context) (ra.Session, error) { return session, nil }
 	nodes := map[string]*commitNode{}
 	for name, kind := range map[string]svn.NodeKind{"file": svn.NodeFile, "dir": svn.NodeDir} {
 		dest := name + "-new"
@@ -39,14 +40,14 @@ func TestCollectEditsPromotesOnlyEligibleMoveSources(t *testing.T) {
 	}
 	base := &Info{Revision: 3}
 	edits := map[string]*commitNode{}
-	if err := db.collectEdits(t.Context(), session, base, nodes, edits, nil); err != nil {
+	if err := db.collectEdits(t.Context(), connect, base, nodes, edits, nil); err != nil {
 		t.Fatal(err)
 	}
 	if session.calls != 1 || len(edits) != len(nodes) || nodes["dir-new"].info.CopyFromRevision != 2 || nodes["file-new"].info.CopyFromRevision != 7 {
 		t.Fatalf("latest calls = %d, directory = %d, file = %d", session.calls, nodes["dir-new"].info.CopyFromRevision, nodes["file-new"].info.CopyFromRevision)
 	}
 	delete(nodes, "dir-new")
-	if err := db.collectEdits(t.Context(), session, base, nodes, map[string]*commitNode{}, nil); !errors.Is(err, svn.ErrIllegalTarget) {
+	if err := db.collectEdits(t.Context(), connect, base, nodes, map[string]*commitNode{}, nil); !errors.Is(err, svn.ErrIllegalTarget) {
 		t.Fatalf("missing move destination: %v", err)
 	}
 }

@@ -92,14 +92,21 @@ type commitPlan struct {
 // CommitTargets harvests all targets sharing a checkout URL into a single
 // editor. As with Commit, the caller owns the primary working copy lock.
 func (database *Database) CommitTargets(ctx context.Context, session ra.Session, targets []string, options CommitOptions) (*ra.CommitInfo, error) {
+	if session == nil {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil RA session")
+	}
+	return database.CommitTargetsWith(ctx, func(context.Context) (ra.Session, error) { return session, nil }, targets, options)
+}
+
+// CommitTargetsWith is CommitTargets that calls connect only when there is something to commit, and, unless a copy or
+// move has to look at the repository, its log message is known. It may call connect more than once, for the same
+// session, and does not close it.
+func (database *Database) CommitTargetsWith(ctx context.Context, connect func(context.Context) (ra.Session, error), targets []string, options CommitOptions) (*ra.CommitInfo, error) {
 	if !database.writable {
 		return nil, svn.ErrWCNotLocked
 	}
 	if len(targets) == 0 {
 		return nil, svn.ErrIncorrectParams
-	}
-	if session == nil {
-		return nil, svn.NewError(svn.ErrIncorrectParams, "nil RA session")
 	}
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity
@@ -110,12 +117,12 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 	}
 	if len(targets) == 1 {
 		group := &commitGroup{db: database, paths: targets}
-		return database.commitGroups(ctx, session, baseInfo, targets[0], []*commitGroup{group}, options)
+		return database.commitGroups(ctx, connect, baseInfo, targets[0], []*commitGroup{group}, options)
 	}
-	return database.commitMultiple(ctx, session, baseInfo, targets, options)
+	return database.commitMultiple(ctx, connect, baseInfo, targets, options)
 }
 
-func (database *Database) commitMultiple(ctx context.Context, session ra.Session, base *Info, targets []string, options CommitOptions) (_ *ra.CommitInfo, resultErr error) {
+func (database *Database) commitMultiple(ctx context.Context, connect func(context.Context) (ra.Session, error), base *Info, targets []string, options CommitOptions) (_ *ra.CommitInfo, resultErr error) {
 	primary := &commitGroup{db: database}
 	groups := []*commitGroup{primary}
 	byRoot := map[string]*commitGroup{database.wcRoot: primary}
@@ -150,7 +157,7 @@ func (database *Database) commitMultiple(ctx context.Context, session ra.Session
 		groups = append(groups, group)
 		byRoot[root] = group
 	}
-	return database.commitGroups(ctx, session, base, database.wcRoot, groups, options)
+	return database.commitGroups(ctx, connect, base, database.wcRoot, groups, options)
 }
 
 func (database *Database) lockCommitRoot(ctx context.Context, db *Database, root, baseURL string) (*WCLock, error) {
@@ -164,7 +171,7 @@ func (database *Database) lockCommitRoot(ctx context.Context, db *Database, root
 	return db.AcquireLock(ctx, root, -1)
 }
 
-func (database *Database) commitGroups(ctx context.Context, session ra.Session, baseInfo *Info, targetPath string, groups []*commitGroup, options CommitOptions) (*ra.CommitInfo, error) {
+func (database *Database) commitGroups(ctx context.Context, connect func(context.Context) (ra.Session, error), baseInfo *Info, targetPath string, groups []*commitGroup, options CommitOptions) (*ra.CommitInfo, error) {
 	selected := make(map[string]bool, len(options.Changelists))
 	for _, cl := range options.Changelists {
 		selected[cl] = true
@@ -177,7 +184,7 @@ func (database *Database) commitGroups(ctx context.Context, session ra.Session, 
 	}
 	for _, group := range groups {
 		defer group.removeStagedFiles()
-		if err := group.harvest(ctx, session, plan, options, selected); err != nil {
+		if err := group.harvest(ctx, connect, plan, options, selected); err != nil {
 			return nil, err
 		}
 	}
@@ -185,6 +192,10 @@ func (database *Database) commitGroups(ctx context.Context, session ra.Session, 
 		return nil, svn.NewError(svn.ErrClientNoVersionedParent, "no changes to commit")
 	}
 	if err := options.setLogMessage(); err != nil {
+		return nil, err
+	}
+	session, err := connect(ctx)
+	if err != nil {
 		return nil, err
 	}
 	committed, err := database.sendCommit(ctx, session, plan, targetPath, options)
@@ -210,7 +221,7 @@ func (group *commitGroup) removeStagedFiles() {
 	}
 }
 
-func (group *commitGroup) harvest(ctx context.Context, session ra.Session, plan *commitPlan, options CommitOptions, selected map[string]bool) error {
+func (group *commitGroup) harvest(ctx context.Context, connect func(context.Context) (ra.Session, error), plan *commitPlan, options CommitOptions, selected map[string]bool) error {
 	group.nodes = make(map[string]*commitNode)
 	for _, target := range group.paths {
 		_, err := group.db.InfoIncludingConflicts(ctx, target)
@@ -224,7 +235,7 @@ func (group *commitGroup) harvest(ctx context.Context, session ra.Session, plan 
 			return err
 		}
 	}
-	if err := group.db.collectEdits(ctx, session, plan.base, group.nodes, plan.edits, plan.directoryRevisions); err != nil {
+	if err := group.db.collectEdits(ctx, connect, plan.base, group.nodes, plan.edits, plan.directoryRevisions); err != nil {
 		return err
 	}
 	locks, err := group.db.commitLocks(ctx, plan.base.RepositoryPath, group.paths, group.nodes, options, selected)
@@ -318,7 +329,7 @@ func (database *Database) driveCommit(ctx context.Context, root delta.DirEditor,
 	return root.Close(ctx)
 }
 
-func (database *Database) collectEdits(ctx context.Context, session ra.Session, baseInfo *Info, nodes, edits map[string]*commitNode, directoryRevisions map[string]svn.Revnum) error {
+func (database *Database) collectEdits(ctx context.Context, connect func(context.Context) (ra.Session, error), baseInfo *Info, nodes, edits map[string]*commitNode, directoryRevisions map[string]svn.Revnum) error {
 	youngest := svn.InvalidRevnum
 	locals := make([]string, 0, len(nodes))
 	for local := range nodes {
@@ -330,10 +341,10 @@ func (database *Database) collectEdits(ctx context.Context, session ra.Session, 
 			return err
 		}
 		node := nodes[local]
-		if err := database.checkCommitMoves(ctx, session, node.info, nodes, baseInfo.Revision, &youngest); err != nil {
+		if err := database.checkCommitMoves(ctx, connect, node.info, nodes, baseInfo.Revision, &youngest); err != nil {
 			return err
 		}
-		skip, err := node.checkInheritedChild(ctx, session, nodes[svnpath.RelpathDirname(local)], baseInfo.RepositoryPath)
+		skip, err := node.checkInheritedChild(ctx, connect, nodes[svnpath.RelpathDirname(local)], baseInfo.RepositoryPath)
 		if err != nil {
 			return err
 		}
@@ -350,7 +361,7 @@ func (database *Database) collectEdits(ctx context.Context, session ra.Session, 
 	return nil
 }
 
-func (database *Database) checkCommitMoves(ctx context.Context, session ra.Session, info *Info, nodes map[string]*commitNode, anchor svn.Revnum, youngest *svn.Revnum) error {
+func (database *Database) checkCommitMoves(ctx context.Context, connect func(context.Context) (ra.Session, error), info *Info, nodes map[string]*commitNode, anchor svn.Revnum, youngest *svn.Revnum) error {
 	for _, move := range []struct{ direction, partner string }{{"from", info.MovedFrom}, {"to", info.MovedTo}} {
 		if move.partner == "" {
 			continue
@@ -363,7 +374,7 @@ func (database *Database) checkCommitMoves(ctx context.Context, session ra.Sessi
 			return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Cannot commit '%s' because it was moved %s '%s' which is not part of the commit; both sides of the move must be committed together", info.Path, move.direction, move.partner))
 		}
 		if move.direction == "from" {
-			if err := nodes[other].promoteMoveSource(ctx, session, info, anchor, youngest); err != nil {
+			if err := nodes[other].promoteMoveSource(ctx, connect, info, anchor, youngest); err != nil {
 				return err
 			}
 		}
@@ -372,12 +383,16 @@ func (database *Database) checkCommitMoves(ctx context.Context, session ra.Sessi
 }
 
 // commit.c:951. The matching delete checks the original revision for us.
-func (node *commitNode) promoteMoveSource(ctx context.Context, session ra.Session, destination *Info, anchor svn.Revnum, youngest *svn.Revnum) error {
+func (node *commitNode) promoteMoveSource(ctx context.Context, connect func(context.Context) (ra.Session, error), destination *Info, anchor svn.Revnum, youngest *svn.Revnum) error {
 	info := node.info
 	if info.Schedule != ScheduleDelete || info.OperationDepth != relpathDepth(node.path) || info.RepositoryPath != destination.CopyFromPath || info.Revision != destination.CopyFromRevision || info.Copied {
 		return nil
 	}
 	if !youngest.IsValid() {
+		session, err := connect(ctx)
+		if err != nil {
+			return err
+		}
 		revision, err := session.LatestRevision(ctx)
 		if err != nil {
 			return err
@@ -392,7 +407,7 @@ func (node *commitNode) promoteMoveSource(ctx context.Context, session ra.Sessio
 }
 
 // A separate operation under a copied parent may replace an inherited child.
-func (node *commitNode) checkInheritedChild(ctx context.Context, session ra.Session, parent *commitNode, base string) (bool, error) {
+func (node *commitNode) checkInheritedChild(ctx context.Context, connect func(context.Context) (ra.Session, error), parent *commitNode, base string) (bool, error) {
 	if parent == nil || !parent.info.Copied || (node.status.NodeStatus != StatusAdded && node.info.Presence != PresenceNotPresent) {
 		return false, nil
 	}
@@ -400,6 +415,10 @@ func (node *commitNode) checkInheritedChild(ctx context.Context, session ra.Sess
 	rel, ok := svnpath.RelpathSkipAncestor(base, original)
 	if !ok {
 		return false, nil
+	}
+	session, err := connect(ctx)
+	if err != nil {
+		return false, err
 	}
 	kind, err := session.CheckPath(ctx, rel, parent.info.CopyFromRevision)
 	if err != nil {
