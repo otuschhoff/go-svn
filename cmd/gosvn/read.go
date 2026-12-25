@@ -225,7 +225,10 @@ func (l *logRun) entry(ctx context.Context, target string, entry *svn.LogEntry) 
 	if entry.Revision == 0 && entry.Message == "" {
 		return nil
 	}
-	slices.SortFunc(entry.ChangedPaths, func(i, j svn.ChangedPath) int { return cmp.Compare(i.Path, j.Path) })
+	// A server also sends the paths of merged revisions that it leaves out. Like svn, keep the last change of a path.
+	slices.Reverse(entry.ChangedPaths)
+	slices.SortStableFunc(entry.ChangedPaths, func(i, j svn.ChangedPath) int { return cmp.Compare(i.Path, j.Path) })
+	entry.ChangedPaths = slices.CompactFunc(entry.ChangedPaths, func(i, j svn.ChangedPath) bool { return i.Path == j.Path })
 	matched := l.search.Match(entry, !l.xml, l.quiet)
 	if matched && !l.xml {
 		if err := l.print(ctx, target, entry); err != nil {
@@ -799,13 +802,13 @@ type logProperties struct {
 type logXMLEntry struct {
 	XMLName      xml.Name       `xml:"logentry"`
 	ReverseMerge *bool          `xml:"reverse-merge,attr,omitempty"`
-	Children     []logXMLEntry  `xml:"logentry"`
 	Revision     svn.Revnum     `xml:"revision,attr"`
 	Author       string         `xml:"author,omitempty"`
 	Date         string         `xml:"date,omitempty"`
 	Paths        *logXMLPaths   `xml:"paths,omitempty"`
 	Message      *string        `xml:"msg,omitempty"`
 	Revprops     *logProperties `xml:"revprops,omitempty"`
+	Children     []logXMLEntry  `xml:"logentry"`
 }
 
 type logXMLPaths struct {
