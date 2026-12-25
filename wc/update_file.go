@@ -459,7 +459,7 @@ func (file *updateFile) finishLiveClose(ctx context.Context, installSource strin
 	if file.hasTextDelta() && file.textState == 0 {
 		file.textState = 'U'
 	}
-	treeConflict := file.localDeleted && (file.hasTextDelta() || prop != 0) || file.localAdded || file.obstructed
+	treeConflict := file.editedBelowDelete(prop) || file.localAdded && !file.localReplaced || file.obstructed
 	file.editor.notifyChange(file.path, svn.NodeFile, file.added, file.localModified, treeConflict, file.shadowed || file.conflicted, file.textState, prop)
 	return nil
 }
@@ -499,13 +499,21 @@ func (file *updateFile) enqueueInstall(ctx context.Context, installSource string
 	return nil
 }
 
+// editedBelowDelete tells whether the update changes a file that is locally deleted or replaced.
+func (file *updateFile) editedBelowDelete(prop byte) bool {
+	if file.localReplaced {
+		return file.hasTextDelta() || !propsEqual(file.props, file.baseProps)
+	}
+	return file.localDeleted && (file.hasTextDelta() || prop != 0)
+}
+
 func (file *updateFile) recordCloseConflicts(ctx context.Context, prop byte) error {
-	if file.localDeleted && (file.hasTextDelta() || prop != 0) {
+	if file.editedBelowDelete(prop) && (file.localDeleted || !file.conflicted) {
 		if err := file.editor.database.recordTreeConflict(ctx, file.editor, file.path, svn.NodeFile, "deleted", "edited"); err != nil {
 			return err
 		}
 	}
-	if file.localAdded && !file.conflicted {
+	if file.localAdded && !file.localReplaced && !file.conflicted {
 		if err := file.editor.database.recordTreeConflict(ctx, file.editor, file.path, svn.NodeFile, "added", "added"); err != nil {
 			return err
 		}

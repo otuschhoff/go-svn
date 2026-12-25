@@ -687,7 +687,7 @@ func conflictWord(s string) string {
 }
 
 func victimKind(c *wc.Conflict, name string, kind svn.NodeKind) svn.NodeKind {
-	if c.TreeReason == "unversioned" {
+	if c.TreeReason == "unversioned" || c.TreeReason == "obstructed" {
 		if st, err := os.Lstat(name); err == nil {
 			if st.IsDir() {
 				return svn.NodeDir

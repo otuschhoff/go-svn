@@ -132,6 +132,7 @@ type updateFile struct {
 	textState     byte
 	localModified bool
 	localDeleted  bool
+	localReplaced bool
 	localAdded    bool
 	adopted       bool
 	obstructed    bool
@@ -780,6 +781,9 @@ func (directory *updateDirectory) prepareDelete(ctx context.Context, name, relpa
 			return "", err
 		}
 	}
+	if info.Schedule == ScheduleReplace {
+		return "replaced", nil // The replacement stays without a copy of BASE.
+	}
 	var reason string
 	if info.Schedule != ScheduleDelete && directory.shadowDepth != obstructedAncestor {
 		var err error
@@ -788,11 +792,11 @@ func (directory *updateDirectory) prepareDelete(ctx context.Context, name, relpa
 			return "", err
 		}
 	}
-	if info.Schedule == ScheduleReplace {
-		reason = "replaced"
-	}
-	if reason == "" || editor.options.Accept == ConflictTheirs && reason != "replaced" {
+	if reason == "" || editor.options.Accept == ConflictTheirs && reason == "edited" {
 		return "", nil
+	}
+	if reason == "obstructed" { // svn calls this an edit, but its own node must stay on disk.
+		reason = "edited"
 	}
 	return reason, db.preserveBase(ctx, relpath)
 }
@@ -804,7 +808,7 @@ func (database *Database) deleteConflictReason(ctx context.Context, info *Info) 
 			return "", err
 		}
 		if status.TextStatus == StatusObstructed {
-			return "replaced", nil
+			return "obstructed", nil
 		}
 		if status.TextStatus == StatusModified || status.PropertyStatus == StatusModified {
 			return "edited", nil
@@ -813,7 +817,7 @@ func (database *Database) deleteConflictReason(ctx context.Context, info *Info) 
 	}
 	if st, err := os.Lstat(info.Path); err == nil {
 		if !st.IsDir() {
-			return "replaced", nil
+			return "obstructed", nil
 		}
 		var reason string
 		err = database.Diff(ctx, info.Path, svn.DepthInfinity, func(context.Context, *Difference) error {
@@ -1309,7 +1313,7 @@ func (editor *updateEditor) openReplacedFile(ctx context.Context, name string, i
 	if err != nil {
 		return nil, err
 	}
-	return &updateFile{editor: editor, path: name, added: true, props: baseProps.Clone(), baseProps: baseProps, workingProps: info.WorkingProperties.Clone(), baseChecksum: checksum, baseRevision: base.revision, localAdded: true, conflicted: info.Conflict != nil && info.Conflict.Tree}, nil
+	return &updateFile{editor: editor, path: name, added: true, props: baseProps.Clone(), baseProps: baseProps, workingProps: info.WorkingProperties.Clone(), baseChecksum: checksum, baseRevision: base.revision, localAdded: true, localReplaced: true, conflicted: info.Conflict != nil && info.Conflict.Tree}, nil
 }
 
 func validateEditorPath(name string) error {

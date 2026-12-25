@@ -303,6 +303,8 @@ func (database *Database) recordTreeConflict(ctx context.Context, editor *update
 		}
 		if info.MovedTo != "" {
 			reason = "moved-away"
+		} else if info.Schedule == ScheduleReplace {
+			reason = "replaced"
 		}
 	}
 	record := skel.NewList(skel.NewString("tree"), skel.NewList(), skel.NewString(reason), skel.NewString(action))

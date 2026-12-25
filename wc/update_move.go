@@ -48,6 +48,11 @@ func (db *Database) movedChildPaths(ctx context.Context, root string) ([]string,
 	return children, sqlTargetError("read moved children under", root, rows.Err())
 }
 
+// hidesMoves tells whether moves out of the victim may be left below its local delete.
+func (conflict *Conflict) hidesMoves() bool {
+	return conflict.TreeReason == "deleted" || conflict.TreeReason == "replaced"
+}
+
 // wc_db_update_move.c: raise conflicts on moves hidden by an enclosing delete.
 func (db *Database) movedChildren(ctx context.Context, root string, revision svn.Revnum, fn notify.Func) (bool, error) {
 	children, err := db.movedChildPaths(ctx, root)
@@ -82,12 +87,12 @@ func (db *Database) resolveMovedUpdate(ctx context.Context, victim *Info, breakM
 	if conflict == nil || conflict.Operation != "update" || conflict.Property || conflict.Text {
 		return svn.ErrClientConflictOptionNotApplicable
 	}
-	if !breakMove && victim.Kind == svn.NodeDir && conflict.TreeReason == "deleted" && conflict.TreeAction == "edited" {
+	if !breakMove && victim.Kind == svn.NodeDir && conflict.hidesMoves() && conflict.TreeAction == "edited" {
 		found, err := db.movedChildren(ctx, victim.RelativePath, victim.Revision, nil)
 		if err != nil {
 			return err
 		}
-		if !found {
+		if !found && conflict.TreeReason == "deleted" {
 			return svn.ErrClientConflictOptionNotApplicable
 		}
 		return db.clearConflict(ctx, victim.RelativePath)

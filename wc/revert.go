@@ -251,7 +251,7 @@ func (database *Database) collectMovedChildrenOnRevert(ctx context.Context, p st
 	if err != nil {
 		return err
 	}
-	if info.Kind != svn.NodeDir || info.Conflict == nil || info.Conflict.TreeReason != "deleted" || info.Conflict.Operation != "update" {
+	if info.Kind != svn.NodeDir || info.Conflict == nil || !info.Conflict.hidesMoves() || info.Conflict.Operation != "update" {
 		return nil
 	}
 	_, err = database.movedChildren(ctx, info.RelativePath, info.Revision, func(n notify.Notify) {
