@@ -275,7 +275,6 @@ func (cmd *command) updateTargets(ctx context.Context, targets []string, rev svn
 		}
 		updated, found, err := cmd.updateTarget(ctx, target, rev, options, tool, conflicts.add)
 		if err != nil {
-			cmd.printConflicts(conflicts)
 			return err
 		}
 		if !found {
@@ -325,13 +324,18 @@ func (cmd *command) updateTarget(ctx context.Context, target string, rev svn.Rev
 	excluded := started
 	cmd.updateChanged = false
 	var conflicts []string
+	options.Started = func() {
+		if !started {
+			fmt.Fprintf(cmd.stdout, "Updating '%s':\n", cmd.displayPath(target))
+			started = true
+		}
+	}
 	options.Notify = func(n notify.Notify) {
 		if tool != "" && n.Action == notify.ActionUpdateUpdate && n.ContentState == 'C' {
 			conflicts = append(conflicts, n.Path)
 		}
-		if !started && n.Action != notify.ActionSkip {
-			fmt.Fprintf(cmd.stdout, "Updating '%s':\n", cmd.displayPath(target))
-			started = true
+		if n.Action != notify.ActionSkip {
+			options.Started()
 		}
 		count(n)
 	}

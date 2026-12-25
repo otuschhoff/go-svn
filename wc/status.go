@@ -1050,12 +1050,8 @@ func (database *Database) scheduledStatus(ctx context.Context, info *Info) (*Sta
 	return status, nil
 }
 
-// Removing all marker files is also a manual resolution.
-func (status *Status) checkConflictMarkers(info *Info) {
-	c := info.Conflict
-	if c == nil {
-		return
-	}
+// dropResolved clears the text and property conflicts whose marker files are all removed, a manual resolution.
+func (c *Conflict) dropResolved() {
 	gone := func(p string) bool {
 		if p == "" {
 			return true
@@ -1069,6 +1065,14 @@ func (status *Status) checkConflictMarkers(info *Info) {
 	if c.Property && c.PropertyPath != "" && gone(c.PropertyPath) {
 		c.Property = false
 	}
+}
+
+func (status *Status) checkConflictMarkers(info *Info) {
+	c := info.Conflict
+	if c == nil {
+		return
+	}
+	c.dropResolved()
 	if !c.Text && !c.Property && !c.Tree {
 		info.Conflict = nil
 		return

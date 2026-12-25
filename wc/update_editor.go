@@ -47,6 +47,7 @@ type UpdateOptions struct {
 	dirents            []svn.Dirent
 	UseCommitTimes     bool
 	Notify             notify.Func
+	Started            func() // Called before the client connects, unless the target is skipped.
 }
 
 // ConflictChoice selects how to resolve incoming conflicts.

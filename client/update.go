@@ -90,11 +90,21 @@ func (client *Client) Update(ctx context.Context, targetPath string, revision sv
 // UpdateAt is Update to any kind of revision. BASE, COMMITTED and PREV are those of targetPath.
 func (client *Client) UpdateAt(ctx context.Context, targetPath string, operative svn.Revision, options wc.UpdateOptions) (svn.Revnum, error) {
 	options.Notify = client.combineNotify(options.Notify)
-	database, session, err := client.openWorkingCopy(ctx, targetPath)
+	database, err := wc.Open(ctx, targetPath, wc.Options{Callbacks: client.Callbacks, Writable: true})
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
 	defer func() { _ = database.Close() }()
+	if skipped, skipErr := database.SkipsUpdate(ctx, targetPath, options); skipped || skipErr != nil {
+		return svn.InvalidRevnum, skipErr
+	}
+	if options.Started != nil {
+		options.Started()
+	}
+	session, err := client.openRootSession(ctx, database, targetPath)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
 	defer func() { _ = session.Close() }()
 	previous, err := database.Externals(ctx)
 	if err != nil {

@@ -193,6 +193,53 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	return revision, nil
 }
 
+// SkipsUpdate reports whether an update leaves targetPath alone, and tells options.Notify why. It needs no server.
+// Ported from libsvn_client/update.c: update_internal. The update editor handles tree conflicts.
+func (database *Database) SkipsUpdate(ctx context.Context, targetPath string, options UpdateOptions) (bool, error) {
+	target, err := database.localRelpath(targetPath)
+	if err != nil {
+		return false, err
+	}
+	op := updateDrive{options: options, target: target, targetPath: filepath.Join(database.wcRoot, filepath.FromSlash(target))}
+	if target != "" && !options.Parents {
+		if skip, parentErr := op.skipsOrphan(ctx, database, filepath.Dir(op.targetPath)); skip || parentErr != nil {
+			return skip, parentErr
+		}
+	}
+	info, err := database.Info(ctx, op.targetPath)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return false, nil
+	}
+	if err != nil || info.Conflict == nil {
+		return false, err
+	}
+	if info.Conflict.dropResolved(); !info.Conflict.Text && !info.Conflict.Property {
+		return false, nil
+	}
+	op.notifySkip("", 'C')
+	return true, nil
+}
+
+// skipsOrphan skips a target whose parent is not in the repository.
+func (op *updateDrive) skipsOrphan(ctx context.Context, db *Database, parent string) (bool, error) {
+	base, err := db.BaseInfo(ctx, parent)
+	if err == nil && base.Presence != PresenceNotPresent && base.Presence != PresenceExcluded {
+		return false, nil
+	}
+	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
+		return false, err
+	}
+	info, err := db.Info(ctx, parent)
+	if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && info.Presence != PresenceNormal {
+		return false, svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy", parent))
+	}
+	if err != nil {
+		return false, err
+	}
+	op.notifySkip("Has no versioned parent", 0)
+	return true, nil
+}
+
 func (database *Database) excludeTarget(ctx context.Context, target, targetPath string, options *UpdateOptions) error {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
