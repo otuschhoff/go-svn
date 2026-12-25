@@ -44,9 +44,14 @@ func TestCommitErrorChain(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	lock := svn.NewError(svn.ErrFSBadLockToken, "Cannot verify lock")
-	if err := commitError(item, fmt.Errorf("write svndiff window: %w", lock)); err.Error() != lock.Error() || !errors.Is(err, lock) {
-		t.Fatal(err)
+	for code, want := range map[svn.Code]svn.Code{
+		svn.ErrFSNoLockToken: svn.ErrClientNoLockToken, svn.ErrFSBadLockToken: svn.ErrClientNoLockToken,
+		svn.ErrRADAVForbidden: svn.ErrClientForbiddenByServer, svn.ErrAuthzUnwritable: svn.ErrClientForbiddenByServer,
+	} {
+		err := commitError(item, fmt.Errorf("write svndiff window: %w", svn.NewError(code, "server error")))
+		if got, _ := svn.ErrorCode(err); got != want || !errors.Is(err, code) {
+			t.Fatalf("code %d: %v", code, err)
+		}
 	}
 }
 

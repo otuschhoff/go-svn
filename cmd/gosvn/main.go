@@ -138,7 +138,7 @@ func sameCode(e *svn.Error) bool {
 // printsCause tells whether the cause of an error adds something to its message.
 func printsCause(code svn.Code) bool {
 	switch code { //nolint:exhaustive // only codes whose wrapped child adds distinct diagnostic detail
-	case svn.ErrRACannotCreateSession, svn.ErrMergeinfoParseError, svn.ErrWCNotUpToDate, svn.ErrWCCorruptTextBase,
+	case svn.ErrRACannotCreateSession, svn.ErrMergeinfoParseError, svn.ErrWCNotUpToDate, svn.ErrClientNoLockToken, svn.ErrClientForbiddenByServer, svn.ErrWCCorruptTextBase,
 		svn.ErrReposPostLockHookFailed, svn.ErrReposPostUnlockHookFailed, svn.ErrCLArgParsingError, svn.ErrCLInsufficientArgs:
 		return true
 	default:

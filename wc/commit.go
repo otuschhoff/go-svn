@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
@@ -277,7 +278,10 @@ func (database *Database) sendCommit(ctx context.Context, session ra.Session, pl
 	}
 	if err != nil && len(plan.edits) == 1 {
 		for _, node := range plan.edits {
-			return nil, commitError(node.info, err)
+			// svn names the file for a lock error only while it sends that file. Over file:// that check comes with the commit here.
+			if located := commitError(node.info, err); errors.Is(located, svn.ErrWCNotUpToDate) || strings.HasPrefix(session.URL(), "file:") {
+				return nil, located
+			}
 		}
 	}
 	if err != nil {
@@ -458,24 +462,19 @@ func commitError(info *Info, err error) error {
 	if err == nil {
 		return nil
 	}
+	kind := "File"
+	if info.Kind == svn.NodeDir {
+		kind = "Directory"
+	}
 	code, _ := svn.ErrorCode(err)
-	switch code { //nolint:exhaustive // Only lock and out-of-date errors are reworded.
-	case svn.ErrFSNoLockToken:
-		if info.Lock == nil && info.Kind == svn.NodeFile {
-			return svn.Wrap(svn.ErrClientNoLockToken, fmt.Sprintf("File '%s' is locked in another working copy", info.Path), err)
-		}
-		fallthrough
-	case svn.ErrFSBadLockToken, svn.ErrFSLockOwnerMismatch, svn.ErrRANotLocked:
-		if cause, ok := errors.AsType[*svn.Error](err); ok {
-			return cause
-		}
+	switch code { //nolint:exhaustive // The other errors are not reworded.
+	case svn.ErrFSNoLockToken, svn.ErrFSBadLockToken, svn.ErrFSLockOwnerMismatch, svn.ErrRANotLocked:
+		return svn.Wrap(svn.ErrClientNoLockToken, fmt.Sprintf("%s '%s' is locked in another working copy", kind, info.Path), err)
+	case svn.ErrRADAVForbidden, svn.ErrAuthzUnwritable:
+		return svn.Wrap(svn.ErrClientForbiddenByServer, fmt.Sprintf("Changing %s '%s' is forbidden by the server", strings.ToLower(kind), info.Path), err)
 	case svn.ErrFSNotDirectory, svn.ErrFSNotFound, svn.ErrFSConflict, svn.ErrFSAlreadyExists,
 		svn.ErrFSTxnOutOfDate, svn.ErrFSOutOfDate, svn.ErrRADAVPathNotFound, svn.ErrRADAVAlreadyExists,
 		svn.ErrRADAVPreconditionFailed, svn.ErrRAOutOfDate:
-		kind := "File"
-		if info.Kind == svn.NodeDir {
-			kind = "Directory"
-		}
 		return svn.Wrap(svn.ErrWCNotUpToDate, fmt.Sprintf("%s '%s' is out of date", kind, info.Path), err)
 	}
 	return err
@@ -612,7 +611,7 @@ func (node *commitNode) commitFile(ctx context.Context, parent delta.DirEditor, 
 	if err != nil {
 		return err
 	}
-	if err := sendPropertyChanges(ctx, file.ChangeProp, node.info.BaseProperties, node.properties); err != nil {
+	if err = sendPropertyChanges(ctx, file.ChangeProp, node.info.BaseProperties, node.properties); err != nil {
 		return err
 	}
 	hasBase := !added || copySource != nil
@@ -621,11 +620,15 @@ func (node *commitNode) commitFile(ctx context.Context, parent delta.DirEditor, 
 	}
 	node.notify(fn, notify.ActionCommitPostfixTxdelta)
 	if node.status.TextStatus == StatusModified {
-		if err := node.checkBase(); err != nil {
+		if err = node.checkBase(); err != nil {
 			return err
 		}
 	}
-	return node.sendTextDelta(ctx, file, hasBase)
+	err = node.sendTextDelta(ctx, file, hasBase)
+	if cause, ok := errors.AsType[*svn.Error](err); ok {
+		return svn.Wrap(cause.Code, fmt.Sprintf("While preparing '%s' for commit", node.info.Path), cause)
+	}
+	return err
 }
 
 func (database *Database) harvestCommit(ctx context.Context, targetPath string, options CommitOptions, selected map[string]bool, nodes map[string]*commitNode) error {

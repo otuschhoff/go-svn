@@ -162,7 +162,7 @@ func validateCommitLocks(ctx context.Context, locked map[string]*svn.Lock, lockT
 			return err
 		}
 		if lockTokens[nodePath] != lock.Token {
-			return svn.NewError(svn.ErrFSBadLockToken, svn.ErrFSBadLockToken.Error()+": "+nodePath)
+			return svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("Cannot verify lock on path '%s'; no matching lock-token available", nodePath))
 		}
 	}
 	return nil
