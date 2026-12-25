@@ -138,18 +138,29 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		}
 		read = o.readRevision
 	}
+	var failure error
 	for _, target := range targets {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		if err = read(ctx, target); err != nil {
+		err = read(ctx, target)
+		if err != nil && (get || !errors.Is(err, svn.ErrUnversionedResource)) {
+			return err
+		}
+		if err == nil {
+			continue
+		}
+		if !cmd.global.quiet && !o.quiet {
+			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
+		}
+		failure = svn.Wrap(svn.ErrIllegalTarget, "Could not display properties of all targets because some targets are not versioned", svn.ErrIllegalTarget)
+	}
+	if o.xml {
+		if err = o.writeXML(); err != nil {
 			return err
 		}
 	}
-	if o.xml {
-		return o.writeXML()
-	}
-	return nil
+	return failure
 }
 
 func (o *propReader) writeXML() error {
@@ -206,7 +217,7 @@ func (o *propReader) readTarget(ctx context.Context, target string) error {
 		}
 		return o.readPath(ctx, path, label, operative, inheritHere)
 	})
-	return o.targetError(plain, operative, err)
+	return targetError(plain, operative, err)
 }
 
 // workingRevision replaces BASE by its number. It reports false for a node without a revision.
@@ -261,23 +272,15 @@ func (o *propReader) properties(ctx context.Context, path string, operative svn.
 	return svn.Props{o.name: v}, nil
 }
 
-// targetError decides whether a failed target stops the command, and with which message.
-func (o *propReader) targetError(plain string, operative svn.Revision, err error) error {
-	unversioned := !o.get && errors.Is(err, svn.ErrUnversionedResource)
-	missing := errors.Is(err, svn.ErrWCPathNotFound)
-	switch {
-	case !o.get && o.multi && (unversioned || missing):
-		return nil
-	case unversioned:
-		return svn.Wrap(svn.ErrIllegalTarget, "Could not display properties of all targets because some targets are not versioned", svn.ErrIllegalTarget)
-	case missing && !isURL(plain) && operative.Kind == svn.RevisionUnspecified:
-		if abs, absErr := filepath.Abs(plain); absErr == nil {
-			plain = abs
-		}
-		return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", plain))
-	default:
+// targetError names a working copy path without a node as unversioned.
+func targetError(plain string, operative svn.Revision, err error) error {
+	if !errors.Is(err, svn.ErrWCPathNotFound) || isURL(plain) || operative.Kind != svn.RevisionUnspecified {
 		return err
 	}
+	if abs, absErr := filepath.Abs(plain); absErr == nil {
+		plain = abs
+	}
+	return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", plain))
 }
 
 func (o *propReader) print(target string, p svn.Props, inheritedBy string) error {
@@ -419,7 +422,11 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 	if len(targets) == 0 && !remove {
 		return svn.NewError(svn.ErrCLInsufficientArgs, fmt.Sprintf("Explicit target required ('%s' interpreted as prop value)", value))
 	}
-	for _, target := range defaultTargets(targets) {
+	targets = defaultTargets(targets)
+	if err := checkLocalTargets(targets); err != nil {
+		return err
+	}
+	for _, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -430,11 +437,20 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 	return nil
 }
 
-func (cmd *command) setProperties(ctx context.Context, target string, depth svn.Depth, filters stringListFlag, name string, value []byte, force bool) error {
-	if isURL(target) {
-		return svn.ErrCLArgParsingError
+func checkLocalTargets(targets []string) error {
+	for _, target := range targets {
+		if isURL(target) != isURL(targets[0]) {
+			return svn.NewError(svn.ErrIllegalTarget, "Cannot mix repository and working copy targets")
+		}
 	}
-	return cmd.client.WalkTargets(ctx, target, svn.Revision{}, depth, func(p string) error {
+	if isURL(targets[0]) {
+		return svn.NewError(svn.ErrIllegalTarget, "Targets must be working copy paths")
+	}
+	return nil
+}
+
+func (cmd *command) setProperties(ctx context.Context, target string, depth svn.Depth, filters stringListFlag, name string, value []byte, force bool) error {
+	err := cmd.client.WalkTargets(ctx, target, svn.Revision{}, depth, func(p string) error {
 		if match, err := cmd.matchesChangelist(ctx, p, filters); !match {
 			return err
 		}
@@ -444,6 +460,10 @@ func (cmd *command) setProperties(ctx context.Context, target string, depth svn.
 		}
 		return err
 	})
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		fmt.Fprintf(cmd.stdout, "'%s' is not under version control\n", cmd.displayPath(target))
+	}
+	return err
 }
 
 // propsetValue reads the value from file or, without one, from the first target. It returns the
@@ -635,7 +655,7 @@ func (cmd *command) editedProperties(ctx context.Context, target string, e prope
 		opts.Revision = svn.Revision{Kind: svn.RevisionNumber, Number: info.Revision}
 	}
 	p, err := cmd.client.PropList(ctx, target, opts)
-	return p, info, err
+	return p, info, targetError(target, opts.Revision, err)
 }
 
 func (cmd *command) editPropertyValue(ctx context.Context, filename, name string, value []byte) ([]byte, error) {
