@@ -16,6 +16,7 @@ import (
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -32,12 +33,20 @@ type ImportOptions struct {
 	NoAutoProps        bool
 }
 
+func absolutePath(name string) string {
+	if abs, err := filepath.Abs(name); err == nil {
+		return abs
+	}
+	return name
+}
+
 // importer collects the actions that import a local tree.
 type importer struct {
 	client              *Client
 	source, destination string
 	options             ImportOptions
 	dir                 bool     // the source is a directory
+	existing            string   // the destination or its nearest ancestor that exists
 	autoProps           [][]byte // svn:auto-props values, outermost first
 	localIgnores        []string // svn:ignore of the destination
 	actions             []Action
@@ -48,21 +57,27 @@ type importer struct {
 func (client *Client) Import(ctx context.Context, source, repositoryURL, destination string, options ImportOptions) (*ra.CommitInfo, error) {
 	stat, err := os.Lstat(source)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Can't stat '%s': %v", source, err))
+		return nil, svn.Wrap(svn.ErrAPRNoEnt, fmt.Sprintf("Can't stat '%s': No such file or directory", absolutePath(source)), err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("inspect import source: %w", err)
 	}
+	destination = strings.TrimPrefix(path.Clean("/"+destination), "/")
 	i := &importer{client: client, source: source, destination: destination, options: options, dir: stat.IsDir(), seen: map[string]bool{}}
-	var session ra.Session
+	session, _, err := ra.Open(ctx, repositoryURL, client.Callbacks)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = session.Close() }()
+	rev, err := session.LatestRevision(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err = i.checkDestination(ctx, session, rev); err != nil {
+		return nil, err
+	}
 	if !options.NoAutoProps || !options.NoIgnore {
-		var openErr error
-		session, _, openErr = ra.Open(ctx, repositoryURL, client.Callbacks)
-		if openErr != nil {
-			return nil, openErr
-		}
-		defer func() { _ = session.Close() }()
-		if err = i.readRules(ctx, session); err != nil {
+		if err = i.readRules(ctx, session, rev); err != nil {
 			return nil, err
 		}
 	}
@@ -84,32 +99,45 @@ func (client *Client) Import(ctx context.Context, source, repositoryURL, destina
 	return client.muccWithSession(ctx, session, repositoryURL, i.actions, MuccOptions{RevisionProperties: options.RevisionProperties, BaseRevision: svn.InvalidRevnum}, nil)
 }
 
+// checkDestination finds the part of the destination that exists. svn_client_import5: a tree may
+// go into an existing directory, a file needs a new name.
+func (i *importer) checkDestination(ctx context.Context, session ra.Session, rev svn.Revnum) error {
+	i.existing = i.destination
+	for {
+		kind, err := session.CheckPath(ctx, i.existing, rev)
+		switch {
+		case err != nil:
+			return err
+		case kind == svn.NodeFile && i.existing == i.destination:
+			return svn.NewError(svn.ErrEntryExists, fmt.Sprintf("Path '%s' already exists", svnpath.URIJoin(session.URL(), i.destination)))
+		case kind == svn.NodeFile:
+			return svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("'/%s' is not a directory", i.existing))
+		case kind == svn.NodeNone && i.existing != "":
+			i.existing = svnpath.RelpathDirname(i.existing)
+			continue
+		}
+		break
+	}
+	switch {
+	case i.existing == i.destination && !i.dir:
+		return svn.NewError(svn.ErrNodeUnknownKind, "New entry name required when importing a file")
+	case i.existing != i.destination && path.Base(i.destination) == ".svn":
+		return svn.NewError(svn.ErrCLAdmDirReserved, "'.svn' is a reserved name and cannot be imported")
+	}
+	return nil
+}
+
 // import.c:966: read rules once at the nearest existing directory.
-func (i *importer) readRules(ctx context.Context, session ra.Session) error {
-	rev, err := session.LatestRevision(ctx)
+func (i *importer) readRules(ctx context.Context, session ra.Session, rev svn.Revnum) error {
+	ancestors, err := session.GetInheritedProps(ctx, i.existing, rev)
 	if err != nil {
 		return err
 	}
-	requested := strings.Trim(i.destination, "/")
-	if !i.dir {
-		requested = path.Dir(requested)
-	}
-	if requested == "." {
-		requested = ""
-	}
-	dir, err := existingDirectory(ctx, session, requested, rev)
+	_, _, p, err := session.GetDir(ctx, i.existing, rev, 0)
 	if err != nil {
 		return err
 	}
-	ancestors, err := session.GetInheritedProps(ctx, dir, rev)
-	if err != nil {
-		return err
-	}
-	_, _, p, err := session.GetDir(ctx, dir, rev, 0)
-	if err != nil {
-		return err
-	}
-	if dir == requested {
+	if !i.dir || i.existing == i.destination {
 		i.localIgnores = strings.Fields(string(p[props.Ignore]))
 	}
 	i.options.GlobalIgnores = append([]string(nil), i.options.GlobalIgnores...)
@@ -120,47 +148,29 @@ func (i *importer) readRules(ctx context.Context, session ra.Session) error {
 	return nil
 }
 
-// existingDirectory returns dir or its nearest ancestor that is a directory.
-func existingDirectory(ctx context.Context, session ra.Session, dir string, rev svn.Revnum) (string, error) {
-	for dir != "." && dir != "" {
-		kind, err := session.CheckPath(ctx, dir, rev)
-		if err != nil {
-			return "", err
-		}
-		if kind == svn.NodeDir {
-			return dir, nil
-		}
-		parent := path.Dir(dir)
-		if parent == dir {
-			return "", svn.ErrRAIllegalURL
-		}
-		dir = parent
-	}
-	return "", nil
-}
-
 func (i *importer) addDirectory(name string) {
 	name = strings.TrimPrefix(path.Clean("/"+name), "/")
 	if name != "" && name != "." && !i.seen[name] {
-		i.actions = append(i.actions, Action{Kind: ActionMkdir, Path: name, AllowExisting: true})
+		i.actions = append(i.actions, Action{Kind: ActionMkdir, Path: name})
 		i.seen[name] = true
 	}
 }
 
+// addDestination creates the directories above the imported nodes that do not exist yet.
 func (i *importer) addDestination() {
-	if !i.options.Parents {
-		if i.dir {
-			i.addDirectory(i.destination)
-		}
-		return
-	}
+	var missing []string
 	parent := i.destination
 	if !i.dir {
-		parent = path.Dir(parent)
+		parent = svnpath.RelpathDirname(parent)
 	}
-	parts := strings.Split(strings.Trim(parent, "/"), "/")
-	for index := range parts {
-		i.addDirectory(strings.Join(parts[:index+1], "/"))
+	for ; len(parent) > len(i.existing); parent = svnpath.RelpathDirname(parent) {
+		missing = append(missing, parent)
+		if !i.options.Parents {
+			break
+		}
+	}
+	for _, name := range slices.Backward(missing) {
+		i.addDirectory(name)
 	}
 }
 
@@ -237,7 +247,7 @@ func importFileActions(filename, destination, basename string, options ImportOpt
 		if options.Force {
 			return nil, nil
 		}
-		return nil, svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("unsupported filesystem node %s", filename))
+		return nil, svn.NewError(svn.ErrNodeUnknownKind, fmt.Sprintf("Unknown or unversionable type for '%s'", absolutePath(filename)))
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		target, linkErr := os.Readlink(filename)
