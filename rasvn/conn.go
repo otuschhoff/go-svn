@@ -59,8 +59,15 @@ func svnEndpoint(parsed *url.URL) (string, string) {
 
 func dialConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (*connection, error) {
 	host, prefix := svnEndpoint(parsed)
+	unknownHost := fmt.Sprintf("Unknown hostname '%s'", parsed.Hostname())
+	if parsed.Hostname() == "" {
+		return nil, ra.DialError(&net.DNSError{Err: "no such host", IsNotFound: true}, "", unknownHost)
+	}
 	stream, err := (&net.Dialer{}).DialContext(ctx, "tcp", host)
 	if err != nil {
+		if dialErr := ra.DialError(err, fmt.Sprintf("Can't connect to host '%s'", parsed.Hostname()), unknownHost); dialErr != nil {
+			return nil, dialErr
+		}
 		return nil, fmt.Errorf("dial svn server %s: %w", host, err)
 	}
 	username, password := "", ""

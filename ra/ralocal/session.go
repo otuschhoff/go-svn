@@ -70,7 +70,7 @@ func newSessionWithContext(ctx context.Context, repository *repos.Repository, ro
 
 func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Session, string, error) {
 	if parsed.Host != "" && (!strings.EqualFold(parsed.Hostname(), "localhost") || parsed.Port() != "") {
-		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("file URL host %q", parsed.Host))
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Local URL '%s' contains unsupported hostname", parsed))
 	}
 	decodedPath, err := url.PathUnescape(parsed.EscapedPath())
 	if err != nil {
@@ -78,6 +78,9 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 	}
 	localPath := localFilePath(decodedPath, runtime.GOOS)
 	repositoryPath, base, err := findRepository(localPath)
+	if errors.Is(err, svn.ErrRALocalReposNotFound) {
+		return nil, "", svn.NewError(svn.ErrRALocalReposOpenFailed, fmt.Sprintf("Unable to open repository '%s'", parsed))
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -90,7 +93,7 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 		Cache: fsfs.NewCache(cacheCfg),
 	})
 	if err != nil {
-		return nil, "", err
+		return nil, "", svn.Wrap(svn.ErrRALocalReposOpenFailed, fmt.Sprintf("Unable to open repository '%s'", parsed), err)
 	}
 	// libsvn_ra_local/split_url.c asserts mergeinfo for file:// clients.
 	repository = repository.WithClientCapabilities([]string{string(ra.CapabilityMergeinfo)})

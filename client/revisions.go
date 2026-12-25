@@ -71,6 +71,11 @@ func (client *Client) ResolveRelativeTargets(ctx context.Context, targets []stri
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	for _, t := range targets {
+		if target, _, err := SplitPegTarget(t); err == nil && targetIsURL(target) && slices.Contains(strings.Split(target, "/"), "..") {
+			return svn.NewError(svn.ErrBadURL, fmt.Sprintf("URL '%s' contains a '..' element", target))
+		}
+	}
 	isRelative := func(target string) bool { return strings.HasPrefix(target, "^/") }
 	firstIdx := slices.IndexFunc(targets, isRelative)
 	if firstIdx < 0 {
@@ -210,9 +215,6 @@ func (client *Client) resolveURL(ctx context.Context, result *resolvedTarget, va
 		value = svnpath.URICanonicalize(value)
 	}
 	session, corrected, err := ra.Open(ctx, value, client.Callbacks)
-	if errors.Is(err, svn.ErrRALocalReposNotFound) {
-		return svn.Wrap(svn.ErrRACannotCreateSession, fmt.Sprintf("Unable to connect to a repository at URL '%s'", value), svn.NewError(svn.ErrRALocalReposOpenFailed, fmt.Sprintf("Unable to open repository '%s'", value)))
-	}
 	if err != nil {
 		return err
 	}

@@ -44,7 +44,7 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Scheme == "" {
-		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", rawURL))
 	}
 	parsed.Scheme = strings.ToLower(parsed.Scheme)
 	registry.RLock()
@@ -54,7 +54,7 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	}
 	registry.RUnlock()
 	if factory == nil {
-		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("unsupported repository access scheme %q", parsed.Scheme))
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Unrecognized URL scheme for '%s'", rawURL))
 	}
 	// A bare file session is also used for replay: no authentication baton
 	// means the caller supplies svn:author, not the local account or cache.
@@ -71,7 +71,7 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	}
 	session, corrected, err := factory(ctx, parsed, callbacks)
 	if err != nil {
-		return nil, corrected, err
+		return nil, corrected, svn.Wrap(svn.ErrRACannotCreateSession, fmt.Sprintf("Unable to connect to a repository at URL '%s'", rawURL), err)
 	}
 	if session == nil {
 		return nil, corrected, svn.NewError(svn.ErrRACannotCreateSession, fmt.Sprintf("%s factory returned a nil session", parsed.Scheme))

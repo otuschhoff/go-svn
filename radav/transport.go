@@ -498,6 +498,9 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 		if redirect, ok := errors.AsType[*svn.Error](err); ok {
 			return nil, redirect
 		}
+		if dialErr := ra.DialError(err, "Error running context", "nodename nor servname provided, or not known"); dialErr != nil {
+			return nil, dialErr
+		}
 		return nil, svn.Wrap(svn.ErrRADAVRequestFailed, "", err)
 	}
 	return response, nil

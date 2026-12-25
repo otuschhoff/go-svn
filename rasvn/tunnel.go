@@ -99,7 +99,7 @@ func openTunnelProcessWithCommand(ctx context.Context, tunnelName, commandLine s
 		return nil, svn.Wrap(svn.ErrRACannotCreateTunnel, "", err)
 	}
 	if commandLine == "" {
-		return nil, svn.NewError(svn.ErrRACannotCreateTunnel, fmt.Sprintf("undefined tunnel scheme %q", tunnelName))
+		return nil, svn.NewError(svn.ErrBadURL, fmt.Sprintf("Undefined tunnel scheme '%s'", tunnelName))
 	}
 	arguments, err := cmdsplit.Split(commandLine)
 	if err != nil {
