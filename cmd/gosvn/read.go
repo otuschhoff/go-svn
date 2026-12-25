@@ -410,7 +410,7 @@ func (b blameOutput) target(ctx context.Context, target string, opts client.Blam
 		fmt.Fprintf(b.cmd.stderr, "Skipping binary file (use --force to treat as text): '%s'\n", target)
 		return true, nil
 	case errors.Is(err, svn.ErrWCPathNotFound):
-		fmt.Fprintf(b.cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n", diagnosticName(), target)
+		fmt.Fprintf(b.cmd.stderr, "%s: warning: W155010: %s\n", diagnosticName(), errorText(err))
 		return false, nil
 	case errors.Is(err, svn.ErrFSNotFile), errors.Is(err, svn.ErrFSNotFound):
 		fmt.Fprintf(b.cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))

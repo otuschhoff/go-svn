@@ -42,7 +42,7 @@ func (database *Database) cleanupTarget(ctx context.Context, target string) (str
 	}
 	info, err := database.Info(ctx, target)
 	if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && info.Kind != svn.NodeDir {
-		return "", svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy directory", target))
+		return "", svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy directory", absolutePath(target)))
 	}
 	return target, err
 }

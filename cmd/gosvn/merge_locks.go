@@ -535,7 +535,8 @@ func checkExplicitMergeTarget(args []string) error {
 	}
 	p := args[last]
 	if _, err := os.Lstat(p); errors.Is(err, os.ErrNotExist) {
-		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", p))
+		abs, _ := filepath.Abs(p)
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", abs))
 	}
 	return nil
 }

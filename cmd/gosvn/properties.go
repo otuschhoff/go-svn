@@ -271,7 +271,8 @@ func (o *propReader) targetError(plain string, operative svn.Revision, err error
 	case unversioned:
 		return svn.Wrap(svn.ErrIllegalTarget, "Could not display properties of all targets because some targets are not versioned", svn.ErrIllegalTarget)
 	case missing && !isURL(plain) && operative.Kind == svn.RevisionUnspecified:
-		return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", plain))
+		abs, _ := filepath.Abs(plain)
+		return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", abs))
 	default:
 		return err
 	}

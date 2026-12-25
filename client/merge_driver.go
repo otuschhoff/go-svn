@@ -1086,7 +1086,8 @@ func compareSlashPath(a, b string) int {
 // conflicts.c:resolve_tree_conflict_on_node: only the working state can resolve one of a merge.
 func (m *mergeDriver) resolveTreeConflict(ctx context.Context, local string) error {
 	if m.options.Accept != wc.ConflictWorking {
-		return svn.NewError(svn.ErrWCConflictResolverFailure, fmt.Sprintf("Tree conflict can only be resolved to 'working' state; '%s' not resolved", local))
+		abs, _ := filepath.Abs(local)
+		return svn.NewError(svn.ErrWCConflictResolverFailure, fmt.Sprintf("Tree conflict can only be resolved to 'working' state; '%s' not resolved", abs))
 	}
 	if err := m.db.Resolve(ctx, local); err != nil {
 		return err
@@ -1112,7 +1113,8 @@ func (m *mergeDriver) handleRangeEnd(ctx context.Context, c *Client, plan *merge
 	if err := m.elideTarget(ctx, c, plan); err != nil {
 		return err
 	}
-	return svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("One or more conflicts were produced while merging r%d:%d into\n'%s' --\nresolve all conflicts and rerun the merge to apply the remaining\nunmerged revisions", begin, m.end, m.root))
+	abs, _ := filepath.Abs(m.root)
+	return svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("One or more conflicts were produced while merging r%d:%d into\n'%s' --\nresolve all conflicts and rerun the merge to apply the remaining\nunmerged revisions", begin, m.end, abs))
 }
 
 func (m *mergeDriver) trackMergeinfo(name string, before, after svn.Props, state byte) {
