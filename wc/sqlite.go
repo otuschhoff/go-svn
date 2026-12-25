@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -152,6 +153,7 @@ type Database struct {
 	mu              sync.Mutex
 	hydrateMu       sync.Mutex
 	hydrateSessions map[string][]ra.Session
+	newestFile      time.Time // The latest modification time that saveFileInfo recorded.
 }
 
 // OpenDatabase opens an existing WC-NG database file, read-only unless Writable is set.
@@ -295,8 +297,22 @@ func (database *Database) prepare(ctx context.Context, query statement) (*sql.St
 	return prepared, nil
 }
 
+// timestampWait is svn_io_sleep_for_timestamps: status takes a file with the recorded size and time as unchanged,
+// so an edit must not get the time of the newest recorded file again.
+func timestampWait(newest, now time.Time) time.Duration {
+	tick := 20 * time.Millisecond // File times follow the timer of the system, up to 15.6 ms on Windows.
+	if newest.Nanosecond() == 0 { // The filesystem may store only seconds.
+		tick = time.Second
+	}
+	if newest.After(now) {
+		return 0
+	}
+	return newest.Add(tick).Sub(now)
+}
+
 // Close releases cached statements and closes the database.
 // Callers must ensure no operations on database are still running concurrently.
+// It may wait a moment, so that a later edit gives a file another timestamp.
 func (database *Database) Close() error {
 	database.hydrateMu.Lock()
 	var hydrateErr error
@@ -310,6 +326,7 @@ func (database *Database) Close() error {
 
 	database.mu.Lock()
 	defer database.mu.Unlock()
+	time.Sleep(timestampWait(database.newestFile, time.Now()))
 	var result error
 	for query, prepared := range database.statements {
 		result = errors.Join(result, prepared.Close())

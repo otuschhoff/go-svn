@@ -1262,6 +1262,11 @@ func (database *Database) saveFileInfo(ctx context.Context, relpath string, stat
 	if err != nil {
 		return fmt.Errorf("save file info for %q: %w", relpath, err)
 	}
+	database.mu.Lock()
+	defer database.mu.Unlock()
+	if stat.ModTime().After(database.newestFile) {
+		database.newestFile = stat.ModTime()
+	}
 	return nil
 }
 
