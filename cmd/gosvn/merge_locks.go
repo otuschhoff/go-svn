@@ -474,6 +474,8 @@ func (cmd *command) configureInteractiveMerge(options *client.MergeOptions, rawA
 	return nil
 }
 
+// classifyMergeSources reports whether the first two arguments are both sources. Only a range, or
+// a URL followed by a working copy path, makes the second one the target.
 func classifyMergeSources(args []string, ranges []svn.RevisionRange) (bool, error) {
 	if len(args) == 3 && len(ranges) > 0 {
 		return false, svn.NewError(svn.ErrCLArgParsingError, "Too many arguments given")
@@ -481,36 +483,23 @@ func classifyMergeSources(args []string, ranges []svn.RevisionRange) (bool, erro
 	if len(args) < 2 {
 		return false, nil
 	}
-	_, peg, err := client.SplitPegTarget(args[1])
-	if err != nil {
-		return false, fmt.Errorf("parse merge source %s: %w", args[1], err)
-	}
-	two := len(args) == 3 || isURL(args[1]) || peg.Kind != svn.RevisionUnspecified
-	if err = validateTwoSourceMerge(args, ranges, two); err != nil {
-		return false, err
+	two := len(ranges) == 0 && (len(args) == 3 || !isURL(args[0]) || isURL(args[1]))
+	if two {
+		if err := validateLocalMergeSources(args[:2]); err != nil {
+			return false, err
+		}
+		if isURL(args[0]) != isURL(args[1]) {
+			return false, svn.NewError(svn.ErrCLArgParsingError, "Merge sources must both be either paths or URLs")
+		}
+	} else if isURL(args[1]) {
+		return false, svn.NewError(svn.ErrCLArgParsingError, "Cannot specify a revision range with two URLs")
 	}
 	if !two || len(args) == 3 {
-		if err = checkExplicitMergeTarget(args); err != nil {
+		if err := checkExplicitMergeTarget(args); err != nil {
 			return false, err
 		}
 	}
 	return two, nil
-}
-
-func validateTwoSourceMerge(args []string, ranges []svn.RevisionRange, two bool) error {
-	if !two {
-		return nil
-	}
-	if isURL(args[0]) != isURL(args[1]) {
-		return svn.NewError(svn.ErrCLArgParsingError, "Merge sources must both be either paths or URLs")
-	}
-	if len(ranges) > 0 {
-		return svn.NewError(svn.ErrCLArgParsingError, "Cannot specify a revision range with two URLs")
-	}
-	if isURL(args[0]) {
-		return nil
-	}
-	return validateLocalMergeSources(args[:2])
 }
 
 func validateLocalMergeSources(sources []string) error {
@@ -518,6 +507,9 @@ func validateLocalMergeSources(sources []string) error {
 		src, r, err := client.SplitPegTarget(arg)
 		if err != nil {
 			return fmt.Errorf("parse merge source %s: %w", arg, err)
+		}
+		if isURL(src) {
+			continue
 		}
 		switch r.Kind {
 		case svn.RevisionHead, svn.RevisionNumber, svn.RevisionDate:
