@@ -160,7 +160,7 @@ func unified(ctx context.Context, output io.Writer, a, b []byte, options Options
 		last := changes[0]
 		start := max(0, last-contextLines)
 		changes = changes[1:]
-		for len(changes) > 0 && changes[0]-last <= 2*contextLines+1 {
+		for len(changes) > 0 && changes[0]-last <= max(1, 2*contextLines) {
 			last = changes[0]
 			changes = changes[1:]
 		}

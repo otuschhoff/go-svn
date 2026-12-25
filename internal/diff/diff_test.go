@@ -17,6 +17,17 @@ func TestUnifiedContextAndRanges(t *testing.T) {
 	}
 }
 
+func TestUnifiedSeparatesHunksWithoutSharedContext(t *testing.T) {
+	const lines = "a\n1\n2\n3\n4\nb\n"
+	changed := strings.NewReplacer("a", "A", "b", "B").Replace(lines)
+	for contextLines, want := range []int{2, 2, 2, 1} {
+		got := string(Unified([]byte(lines), []byte(changed), "old", "new", Options{ContextSet: true, ContextLines: contextLines}))
+		if strings.Count(got, "@@ -") != want {
+			t.Errorf("%d lines of context, want %d hunks:\n%s", contextLines, want, got)
+		}
+	}
+}
+
 func TestOperationsHonorWhitespaceAndEOL(t *testing.T) {
 	if got := Unified([]byte("a  b\r\n"), []byte("a b\n"), "old", "new", Options{}); len(got) == 0 {
 		t.Fatal("exact diff ignored whitespace and EOL changes")
