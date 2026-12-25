@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1430,6 +1431,14 @@ func TestClientParity(t *testing.T) {
 			t.Fatal(got)
 		}
 		if got := runCLI(t, "blame", p("wc/a")+"@1"); strings.Contains(got, "next") {
+			t.Fatal(got)
+		}
+	})
+	t.Run("blame-merged", func(t *testing.T) {
+		if got := runCLI(t, "blame", "-gv", "-r2:2", p("wc/a")); !strings.HasPrefix(got, "  "+fmt.Sprintf("%6s %10s %44s one\n", "-", "-", "-")) || strings.Contains(got, "/a") {
+			t.Fatal(got)
+		}
+		if got := runCLI(t, "blame", "-g", "--xml", "-r2:2", p("wc/a")); strings.Count(got, "<merged") != 1 {
 			t.Fatal(got)
 		}
 	})

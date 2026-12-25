@@ -469,12 +469,12 @@ func (b blameOutput) print(line client.BlameLine) error {
 	}
 	fmt.Fprintf(out, "%6s %10.10s ", rev, line.Author)
 	if b.verbose {
-		date := "-"
+		date := fmt.Sprintf("%44s", "-")
 		if !line.Date.IsZero() {
 			date = line.Date.Local().Format(cliLongDateLayout)
 		}
 		fmt.Fprint(out, date, " ")
-		if b.merged {
+		if line.Merged {
 			fmt.Fprintf(out, "%-14s ", line.MergedPath)
 		}
 	}

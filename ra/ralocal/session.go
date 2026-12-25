@@ -519,7 +519,7 @@ func (session *Session) GetFileRevs(ctx context.Context, name string, start, end
 	}
 	start, end = resolve(start, latest), resolve(end, latest)
 	if includeMerged && start > end {
-		return svn.NewError(svn.ErrUnsupportedFeature, "reverse merged file revisions")
+		return svn.ErrUnsupportedFeature
 	}
 	points, err := session.interestingFileRevisions(ctx, session.join(name), start, end, false)
 	if err != nil {

@@ -167,7 +167,7 @@ func (b *blameRun) addRevision(ctx context.Context, revision ra.FileRevision) er
 	b.metadata = append(b.metadata, entry)
 	if b.backward {
 		origin, b.previous = b.previous, origin
-	} else if revision.Revision < b.start && !b.options.IncludeMerged {
+	} else if revision.Revision < b.start && !revision.Merged {
 		origin = 0
 	}
 	b.origins, err = internaldiff.CarryOriginsContext(ctx, b.current, next, b.origins, origin, b.options.DiffOptions)
@@ -175,7 +175,7 @@ func (b *blameRun) addRevision(ctx context.Context, revision ra.FileRevision) er
 		return err
 	}
 	if b.options.IncludeMerged && !revision.Merged {
-		if err = b.addMainline(ctx, revision, next, origin); err != nil {
+		if err = b.addMainline(ctx, next, origin); err != nil {
 			return err
 		}
 		b.mainBuf = nextBuf
@@ -202,10 +202,7 @@ func (b *blameRun) applyDelta(revision ra.FileRevision) ([]byte, int, error) {
 	return buffer.Bytes(), free, nil
 }
 
-func (b *blameRun) addMainline(ctx context.Context, revision ra.FileRevision, next []byte, origin int) error {
-	if revision.Revision < b.start && !b.backward {
-		origin = 0
-	}
+func (b *blameRun) addMainline(ctx context.Context, next []byte, origin int) error {
 	var err error
 	b.mainOrigins, err = internaldiff.CarryOriginsContext(ctx, b.mainText, next, b.mainOrigins, origin, b.options.DiffOptions)
 	b.mainText = next
