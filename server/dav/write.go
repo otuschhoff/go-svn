@@ -316,8 +316,9 @@ func (q *request) claimTxn() error {
 }
 
 func (q *request) target(raw string) (resource, error) {
+	// Like mod_dav_svn, ignore the host: behind a reverse proxy it is not the one of this request.
 	u, e := url.Parse(raw)
-	if e != nil || u.Host != "" && !strings.EqualFold(u.Host, q.r.Host) || strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") {
+	if e != nil || strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") {
 		return resource{}, svn.ErrIncorrectParams
 	}
 	// mod_dav_svn/repos.c:4215 validates the COPY destination, not the source.

@@ -70,3 +70,21 @@ func TestDAVWrites(t *testing.T) {
 		return remote
 	}})
 }
+
+func TestCopyBehindProxy(t *testing.T) {
+	h := Handler{ParentPath: fixture(t)}
+	post := httptest.NewRequest("POST", "/basic/!svn/me", strings.NewReader("( create-txn )"))
+	post.Header.Set("Content-Type", "application/vnd.svn-skel")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, post)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("POST: %d %s", w.Code, w.Body)
+	}
+	r := httptest.NewRequest("COPY", "http://backend:8080/basic/!svn/rvr/4/trunk", nil)
+	r.Header.Set("Destination", "https://svn.example.com/basic/!svn/txr/"+w.Header().Get("SVN-Txn-Name")+"/copy")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusCreated {
+		t.Errorf("COPY: %d %s", w.Code, w.Body)
+	}
+}
