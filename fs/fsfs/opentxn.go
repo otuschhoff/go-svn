@@ -222,11 +222,6 @@ func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest 
 }
 
 func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
-	if r.HasMergeinfoCount {
-		n.baseNode.HasMergeinfoCount = true
-		n.baseNode.MergeinfoCount = r.MergeinfoCount
-		n.baseNode.MergeinfoHere = r.MergeinfoHere
-	}
 	// tree.c:1208-1255: the clone may have its own copy ID even without copyfrom.
 	n.mutableCopy = r.ID.Copy
 	n.baseNode.CopyRootRev, n.baseNode.CopyRootPath = r.CopyRootRev, r.CopyRootPath

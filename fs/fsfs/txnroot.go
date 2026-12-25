@@ -200,7 +200,7 @@ func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.Nod
 			child.children = make(map[string]*txnNode)
 		}
 		parent.children[name] = child
-		return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeAdd, kind == svn.NodeFile || root.transaction.filesystem.format.Number >= 4, false)
+		return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeAdd, kind == svn.NodeFile || root.transaction.filesystem.format.Number >= 4, "")
 	})
 }
 
@@ -226,7 +226,7 @@ func (root *TxnRoot) Delete(ctx context.Context, nodePath string) error {
 			return svn.NewError(svn.ErrFSNotFound, cleaned)
 		}
 		delete(parent.children, name)
-		return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeDelete, false, false)
+		return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeDelete, false, "")
 	})
 }
 
@@ -258,7 +258,7 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 		copyNode.copyFromRev = sourceRevision
 		copyNode.baseNode.CopyRootRev, copyNode.baseNode.CopyRootPath = svn.InvalidRevnum, cleaned
 		parent.children[name] = copyNode
-		return root.persist(ctx, append(ancestors, parent), copyNode, fsapi.ChangeAdd, false, false)
+		return root.persist(ctx, append(ancestors, parent), copyNode, fsapi.ChangeAdd, false, "")
 	})
 }
 
@@ -281,7 +281,7 @@ func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, 
 			node.properties[name] = bytes.Clone(value)
 		}
 		node.propsModified = true
-		return root.persist(ctx, ancestors, node, fsapi.ChangeModify, false, true)
+		return root.persist(ctx, ancestors, node, fsapi.ChangeModify, false, name)
 	})
 }
 
@@ -302,7 +302,7 @@ func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.R
 		if err = t.appendText(ctx, node, reader); err != nil {
 			return err
 		}
-		return root.persist(ctx, ancestors, node, fsapi.ChangeModify, true, false)
+		return root.persist(ctx, ancestors, node, fsapi.ChangeModify, true, "")
 	})
 }
 
@@ -635,16 +635,17 @@ func (node *txnNode) loadProperties(ctx context.Context) error {
 	return nil
 }
 
-func (root *TxnRoot) recordChange(nodePath string, kind fsapi.ChangeKind, nodeKind svn.NodeKind, text, properties bool, copyPath string, copyRevision svn.Revnum) {
-	change := fsapi.PathChange{Path: nodePath, Kind: kind, NodeKind: nodeKind, TextModified: text, PropsModified: properties, CopyFromPath: copyPath, CopyFromRev: copyRevision}
+func (root *TxnRoot) recordChange(change fsapi.PathChange) {
+	nodePath := change.Path
 	changes := root.transaction.changes
 	root.pruneDeletedDescendants(change)
 	if previous, found := changes[nodePath]; found {
-		switch kind {
+		switch change.Kind {
 		case fsapi.ChangeModify:
+			previous.TextModified = previous.TextModified || change.TextModified
+			previous.PropsModified = previous.PropsModified || change.PropsModified
+			previous.MergeinfoModified = previous.MergeinfoModified || change.MergeinfoModified
 			change = previous
-			change.TextModified = previous.TextModified || text
-			change.PropsModified = previous.PropsModified || properties
 		case fsapi.ChangeDelete:
 			if previous.Kind == fsapi.ChangeAdd {
 				delete(changes, nodePath)

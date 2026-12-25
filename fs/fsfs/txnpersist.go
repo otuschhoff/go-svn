@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -28,15 +29,14 @@ const (
 
 // transaction.c: svn_fs_fs__put_node_revision, set_entry and write_change_entry.
 // Only the first mutation of a child changes its ID in the parent.
-func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *txnNode, kind fsapi.ChangeKind, text, props bool) error {
+func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *txnNode, kind fsapi.ChangeKind, text bool, propName string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	t := root.transaction
-	name := node.createdPath
-	copyPath, rev := "", svn.InvalidRevnum
+	change := fsapi.PathChange{Path: node.createdPath, Kind: kind, NodeKind: node.kind, TextModified: text, PropsModified: propName != "", MergeinfoModified: propName == svnprops.Mergeinfo, CopyFromRev: svn.InvalidRevnum}
 	if kind == fsapi.ChangeAdd {
-		copyPath, rev = node.copyFromPath, node.copyFromRev
+		change.CopyFromPath, change.CopyFromRev = node.copyFromPath, node.copyFromRev
 	}
 	nodes := ancestors
 	if kind != fsapi.ChangeDelete {
@@ -45,11 +45,11 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 	if err := t.assignCopyIDs(ctx, nodes); err != nil {
 		return err
 	}
-	root.recordChange(name, kind, node.kind, text, props, copyPath, rev)
+	root.recordChange(change)
 	update := !node.dirty || kind != fsapi.ChangeModify
 	if kind != fsapi.ChangeDelete {
 		node.dirty = true
-		if err := t.putNode(node, props); err != nil {
+		if err := t.putNode(node, change.PropsModified); err != nil {
 			return err
 		}
 	}
@@ -65,7 +65,7 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 		t.persistedNextNode = t.nextNode
 		t.persistedNextCopy = t.nextCopy
 	}
-	return t.appendChange(node, fsapi.PathChange{Path: name, Kind: kind, NodeKind: node.kind, TextModified: text, PropsModified: props, CopyFromPath: copyPath, CopyFromRev: rev})
+	return t.appendChange(node, change)
 }
 
 func (t *Transaction) appendChange(node *txnNode, change fsapi.PathChange) error {
@@ -195,20 +195,18 @@ func (t *Transaction) nodeRecord(node *txnNode, text, properties *Representation
 	}
 	fmt.Fprintf(&record, "cpath: %s\n", node.createdPath)
 	node.writeCopyHeaders(&record, svn.InvalidRevnum)
-	node.writeMergeinfoHeaders(&record)
+	writeMergeinfoHeaders(&record, node.baseNode.MergeinfoCount, node.baseNode.MergeinfoHere)
 	fmt.Fprintln(&record)
 	return record.Bytes()
 }
 
-func (node *txnNode) writeMergeinfoHeaders(record *bytes.Buffer) {
-	if node.base == nil || node.base.filesystem.format.Number < 3 {
-		return
+// Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): svn_fs_fs__write_noderev.
+func writeMergeinfoHeaders(record *bytes.Buffer, count int64, here bool) {
+	if count > 0 {
+		fmt.Fprintf(record, "minfo-cnt: %d\n", count)
 	}
-	if node.baseNode.HasMergeinfoCount {
-		fmt.Fprintf(record, "minfo-cnt: %d\n", node.baseNode.MergeinfoCount)
-	}
-	if node.baseNode.MergeinfoHere {
-		fmt.Fprintln(record, "minfo-here: true")
+	if here {
+		fmt.Fprintln(record, "minfo-here: y")
 	}
 }
 

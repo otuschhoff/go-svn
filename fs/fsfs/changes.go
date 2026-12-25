@@ -21,7 +21,7 @@ func (t *Transaction) writeChange(data *bytes.Buffer, id string, change fs.PathC
 	}
 	fmt.Fprintf(data, " %t %t", change.TextModified, change.PropsModified)
 	if format >= 7 {
-		data.WriteString(" false")
+		fmt.Fprintf(data, " %t", change.MergeinfoModified)
 	}
 	fmt.Fprintf(data, " %s\n", change.Path)
 	if change.CopyFromRev.IsValid() && change.CopyFromPath != "" {
@@ -73,7 +73,7 @@ func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, err
 			delete(root.deletions, change.Path)
 		default:
 			root.transaction.rememberLegacyID(change.Path, id)
-			root.recordChange(change.Path, change.Kind, change.NodeKind, change.TextModified, change.PropsModified, change.CopyFromPath, change.CopyFromRev)
+			root.recordChange(change)
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -95,17 +95,18 @@ func readChange(scanner *bufio.Scanner, line string) (string, fs.PathChange, err
 	if err != nil {
 		return "", fs.PathChange{}, err
 	}
+	mergeinfoField := "false"
 	if !strings.HasPrefix(name, "/") {
 		flag, remainder, ok := strings.Cut(name, " ")
 		if !ok || !validChangeFlag(flag) {
 			return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "mergeinfo flag", line)
 		}
-		name = remainder
+		mergeinfoField, name = flag, remainder
 	}
 	if !canonicalAbsolutePath(name) || !validChangeFlag(textField) || !validChangeFlag(propField) {
 		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path flags", line)
 	}
-	change := fs.PathChange{Path: name, Kind: action, NodeKind: kind, TextModified: textField == "true", PropsModified: propField == "true", CopyFromRev: svn.InvalidRevnum}
+	change := fs.PathChange{Path: name, Kind: action, NodeKind: kind, TextModified: textField == "true", PropsModified: propField == "true", MergeinfoModified: mergeinfoField == "true", CopyFromRev: svn.InvalidRevnum}
 	if !scanner.Scan() {
 		return "", fs.PathChange{}, svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.Error()+": changed path copyfrom line is missing")
 	}

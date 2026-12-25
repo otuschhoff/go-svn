@@ -32,6 +32,7 @@ const (
 	p2lChanges            = 6
 	revShardDirPerm       = 0o755
 	revpropShardDirPerm   = 0o750
+	minMergeinfoFormat    = 3
 )
 
 type revisionItem struct {
@@ -44,6 +45,9 @@ type commitNode struct {
 	id         ID
 	text       *Representation
 	properties *Representation
+	// Nodes with svn:mergeinfo in this subtree, and whether this node is one of them.
+	mergeinfoCount int64
+	mergeinfoHere  bool
 }
 
 type commitBuilder struct {
@@ -348,8 +352,77 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 			return err
 		}
 	}
+	if builder.transaction.filesystem.format.Number >= minMergeinfoFormat {
+		if err = builder.countMergeinfo(ctx, node, info); err != nil {
+			return err
+		}
+	}
 	builder.addNode(node, info)
 	return nil
+}
+
+// countMergeinfo applies the changes of node and its children to the count of the predecessor.
+func (builder *commitBuilder) countMergeinfo(ctx context.Context, node *txnNode, info *commitNode) error {
+	count := node.baseNode.MergeinfoCount
+	info.mergeinfoHere = node.baseNode.MergeinfoHere
+	if info.mergeinfoHere {
+		count--
+	}
+	if node.propsModified {
+		_, info.mergeinfoHere = node.properties[svnprops.Mergeinfo]
+	}
+	if node.kind == svn.NodeDir && node.childrenWritten {
+		change, err := builder.childMergeinfoChange(ctx, node)
+		if err != nil {
+			return err
+		}
+		count += change
+	}
+	// Earlier Go versions did not maintain the counts, so a change may exceed the old value.
+	info.mergeinfoCount = max(count, 0)
+	if info.mergeinfoHere {
+		info.mergeinfoCount++
+	}
+	return nil
+}
+
+func (builder *commitBuilder) childMergeinfoChange(ctx context.Context, node *txnNode) (int64, error) {
+	var previous map[string]directoryEntry
+	if !node.newNode {
+		var err error
+		if previous, err = node.base.directoryEntries(ctx, node.baseNode); err != nil {
+			return 0, err
+		}
+	}
+	change := int64(0)
+	for name, child := range node.children {
+		if old, found := previous[name]; found && !child.dirty && child.baseNode.ID == old.id {
+			continue
+		}
+		if info := builder.nodes[child]; info != nil {
+			change += info.mergeinfoCount
+			continue
+		}
+		if err := child.loadBaseNode(ctx); err != nil {
+			return 0, err
+		}
+		change += child.baseNode.MergeinfoCount
+	}
+	for name, old := range previous {
+		child := node.children[name]
+		if child != nil && child.baseNode.ID == old.id {
+			if child.dirty {
+				change -= child.baseNode.MergeinfoCount
+			}
+			continue
+		}
+		replaced, err := node.base.filesystem.readNode(ctx, old.id)
+		if err != nil {
+			return 0, err
+		}
+		change -= replaced.MergeinfoCount
+	}
+	return change, nil
 }
 
 func (builder *commitBuilder) addNode(node *txnNode, info *commitNode) {
@@ -439,7 +512,7 @@ func (builder *commitBuilder) nodeRecord(node *txnNode, info *commitNode) []byte
 	}
 	fmt.Fprintf(&record, "cpath: %s\n", node.createdPath)
 	node.writeCopyHeaders(&record, info.id.Revision)
-	node.writeMergeinfoHeaders(&record)
+	writeMergeinfoHeaders(&record, info.mergeinfoCount, info.mergeinfoHere)
 	fmt.Fprintln(&record)
 	return record.Bytes()
 }

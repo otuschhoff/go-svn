@@ -69,8 +69,10 @@ type PathChange struct {
 	NodeKind      svn.NodeKind
 	TextModified  bool
 	PropsModified bool
-	CopyFromPath  string
-	CopyFromRev   svn.Revnum
+	// MergeinfoModified reports a change of svn:mergeinfo. Repositories before format 7 do not record it.
+	MergeinfoModified bool
+	CopyFromPath      string
+	CopyFromRev       svn.Revnum
 }
 
 // DirEntry identifies a directory child by its name, node kind, and optional
