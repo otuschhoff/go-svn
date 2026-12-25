@@ -2,6 +2,7 @@ package radav
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -125,17 +126,78 @@ func TestUnlockBreakMissingLockCallsBackWithoutUnlock(t *testing.T) {
 	}
 }
 
-func TestLockStatusErrors(t *testing.T) {
-	tests := map[int]svn.Code{
-		http.StatusBadRequest:       svn.ErrFSNoSuchLock,
-		http.StatusForbidden:        svn.ErrFSLockOwnerMismatch,
-		http.StatusMethodNotAllowed: svn.ErrFSOutOfDate,
-		http.StatusLocked:           svn.ErrFSPathAlreadyLocked,
+func testResponse(method string, status int, body string) http.Response {
+	return http.Response{
+		StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), Header: http.Header{"Location": {"/new"}},
+		Body: io.NopCloser(strings.NewReader(body)), Request: httptest.NewRequest(method, "/repo/a%20b", nil),
 	}
-	for status, want := range tests {
-		response := &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(strings.NewReader(""))}
-		if err := lockStatusError(response, "file"); !errors.Is(err, want) {
-			t.Errorf("status %d: error=%v, want %v", status, err, want)
+}
+
+func davError(code svn.Code) string {
+	return fmt.Sprintf(`<D:error xmlns:D="DAV:" xmlns:m="http://apache.org/dav/xmlns"><m:human-readable errcode="%d">
+from the server
+</m:human-readable></D:error>`, code)
+}
+
+func TestLockStatusErrors(t *testing.T) {
+	const html = "<html><body><h1>Error</h1></body></html>"
+	for _, test := range []struct {
+		status        int
+		body, message string
+		codes         []svn.Code
+	}{
+		{400, html, "No lock on path 'file' (400 Bad Request)", []svn.Code{svn.ErrFSNoSuchLock}},
+		{403, html, "Not authorized to perform lock operation on 'file'", []svn.Code{svn.ErrFSLockOwnerMismatch}},
+		{403, davError(svn.ErrReposHookFailure), "Not authorized to perform lock operation on 'file'", []svn.Code{svn.ErrFSLockOwnerMismatch, svn.ErrReposHookFailure}},
+		{405, html, "Path 'file' doesn't exist in HEAD revision (405 Method Not Allowed)", []svn.Code{svn.ErrFSOutOfDate}},
+		{423, html, "Path 'file' already locked (423 Locked)", []svn.Code{svn.ErrFSPathAlreadyLocked}},
+		{423, davError(svn.ErrFSPathAlreadyLocked), "from the server", []svn.Code{svn.ErrFSPathAlreadyLocked}},
+		{500, davError(svn.ErrReposHookFailure), "from the server", []svn.Code{svn.ErrReposHookFailure}},
+		{404, html, "'/repo/a%20b' path not found", []svn.Code{svn.ErrFSNotFound}},
+	} {
+		response := testResponse("LOCK", test.status, test.body)
+		err := lockStatusError(&response, "file")
+		if top, _ := errors.AsType[*svn.Error](err); top.Message != test.message {
+			t.Errorf("status %d: %q, want %q", test.status, top.Message, test.message)
+		}
+		for _, code := range test.codes {
+			if !errors.Is(err, code) {
+				t.Errorf("status %d: %v is not %v", test.status, err, code)
+			}
+		}
+	}
+	response := testResponse("LOCK", http.StatusBadRequest, "")
+	if err := lockStatusError(&response, ""); !strings.Contains(err.Error(), "'a b'") {
+		t.Errorf("locked file of the session: %v", err)
+	}
+}
+
+func TestResponseErrorStatus(t *testing.T) {
+	const html = "<!DOCTYPE HTML><html><body><p>no</p></body></html>"
+	for _, test := range []struct {
+		status  int
+		body    string
+		code    svn.Code
+		message string
+	}{
+		{204, "", svn.ErrFSAlreadyExists, "Path '/repo/a%20b' already exists"},
+		{301, html, svn.ErrRADAVRelocated, "Repository moved permanently to '/new'"},
+		{302, html, svn.ErrRADAVRelocated, "Repository moved temporarily to '/new'"},
+		{403, html, svn.ErrRADAVForbidden, "Access to '/repo/a%20b' forbidden"},
+		{404, html, svn.ErrFSNotFound, "'/repo/a%20b' path not found"},
+		{404, davError(svn.ErrFSNoSuchRevision), svn.ErrFSNoSuchRevision, "from the server"},
+		{405, html, svn.ErrRADAVMethodNotAllowed, "The HTTP method 'PUT' is not allowed on '/repo/a%20b'"},
+		{409, html, svn.ErrFSConflict, "'/repo/a%20b' conflicts"},
+		{412, html, svn.ErrRADAVPreconditionFailed, "Precondition on '/repo/a%20b' failed"},
+		{423, html, svn.ErrFSNoLockToken, "'/repo/a%20b': no lock token available"},
+		{500, html, svn.ErrRADAVRequestFailed, "Unexpected server error 500 'Internal Server Error' on '/repo/a%20b'"},
+		{501, html, svn.ErrUnsupportedFeature, "The requested feature is not supported by '/repo/a%20b'"},
+		{503, html, svn.ErrRADAVRequestFailed, "Unexpected HTTP status 503 'Service Unavailable' on '/repo/a%20b'"},
+	} {
+		response := testResponse("PUT", test.status, test.body)
+		err := responseError(&response)
+		if code, _ := svn.ErrorCode(err); code != test.code || err.Error() != test.message {
+			t.Errorf("status %d: E%06d %q, want E%06d %q", test.status, code, err, test.code, test.message)
 		}
 	}
 }

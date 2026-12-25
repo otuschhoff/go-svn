@@ -295,6 +295,23 @@ func TestProppatchMultiStatusFailure(t *testing.T) {
 	}
 }
 
+func TestProppatchHookMessage(t *testing.T) {
+	body := `<D:multistatus xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:response><D:href>/repo/!svn/bln/2</D:href>
+		<D:propstat><D:prop><C:other/></D:prop><D:status>HTTP/1.1 424 Failed Dependency</D:status></D:propstat>
+		<D:propstat><D:prop><C:deny/></D:prop><D:status>HTTP/1.1 500 (status)</D:status><D:responsedescription>
+blocked by hook
+</D:responsedescription></D:propstat></D:response></D:multistatus>`
+	err := checkProppatchResponse(&http.Response{StatusCode: http.StatusMultiStatus, Body: io.NopCloser(strings.NewReader(body))})
+	top, ok := errors.AsType[*svn.Error](err)
+	if !ok || top.Code != svn.ErrRADAVProppatchFailed || top.Message != "While handling the 'deny' property on '/repo/!svn/bln/2':" || top.Child == nil || top.Child.Error() != "blocked by hook" {
+		t.Fatalf("error=%#v", err)
+	}
+	body = strings.Replace(body, "500 (status)", "200 OK", 1)
+	if err := checkProppatchResponse(&http.Response{StatusCode: http.StatusMultiStatus, Body: io.NopCloser(strings.NewReader(body))}); !errors.Is(err, svn.ErrRADAVProppatchFailed) {
+		t.Fatalf("a failed dependency alone was accepted: %v", err)
+	}
+}
+
 func TestProppatchMalformedPropertyNameWithSuccessfulStatus(t *testing.T) {
 	body := `<D:multistatus xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:response><D:propstat><D:prop><C:matrix:root/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`
 	response := &http.Response{StatusCode: http.StatusMultiStatus, Body: io.NopCloser(strings.NewReader(body))}
@@ -347,11 +364,11 @@ func TestCommitLockTokenHeaders(t *testing.T) {
 
 func TestCommitConflictReturnsAcceptedDAVError(t *testing.T) {
 	response := &http.Response{
-		StatusCode: http.StatusConflict, Status: "409 Conflict",
+		StatusCode: http.StatusConflict, Status: "409 Conflict", Request: httptest.NewRequest("MERGE", "/repo", nil),
 		Body: io.NopCloser(strings.NewReader(`<D:error xmlns:D="DAV:" xmlns:S="svn:"><S:human-readable>out of date: file</S:human-readable></D:error>`)),
 	}
 	err := responseError(response)
-	if !errors.Is(err, svn.ErrRADAVRequestFailed) || !strings.Contains(err.Error(), "out of date: file") {
+	if !errors.Is(err, svn.ErrFSConflict) || err.Error() != "out of date: file" {
 		t.Fatalf("error=%v", err)
 	}
 }

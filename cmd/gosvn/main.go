@@ -109,10 +109,12 @@ func reportRunError(stderr io.Writer, err error) {
 		fmt.Fprintf(stderr, "%s: E155036: Please see the 'svn upgrade' command\n", diagnosticName())
 	}
 	const maxErrorChainDepth = 16
+	chain := false
 	for depth := 0; err != nil && depth < maxErrorChainDepth; depth++ {
 		fmt.Fprintf(stderr, "%s: E%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
 		e, ok := errors.AsType[*svn.Error](err)
-		if !ok || !printsCause(e.Code) && e.Child != svn.ErrIllegalTarget { //nolint:errorlint // only the bare code, not a cause with a message
+		chain = chain || ok && (printsCause(e.Code) || sameCode(e) || e.Child == svn.ErrIllegalTarget) //nolint:errorlint // only the bare code, not a cause with a message
+		if !chain || !ok {
 			return
 		}
 		err = e.Child
@@ -125,6 +127,12 @@ func errorText(err error) string {
 		return e.Message
 	}
 	return err.Error()
+}
+
+// sameCode tells whether an error only adds a line to its cause.
+func sameCode(e *svn.Error) bool {
+	child, ok := errors.AsType[*svn.Error](e.Child)
+	return ok && child.Code == e.Code
 }
 
 // printsCause tells whether the cause of an error adds something to its message.

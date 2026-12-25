@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -164,25 +165,40 @@ func (session *Session) unlockPath(ctx context.Context, name, token string, brea
 	return nil
 }
 
+// lockStatusError follows run_locks in libsvn_ra_serf/lock.c.
 func lockStatusError(response *http.Response, name string) error {
-	err := responseError(response)
-	if !errors.Is(err, svn.ErrRADAVRequestFailed) && !errors.Is(err, svn.ErrRANotAuthorized) && !errors.Is(err, svn.ErrRADAVMethodNotAllowed) {
-		return err
+	server := serverError(response)
+	if name == "" { // The session is at the locked file itself.
+		name = path.Base(response.Request.URL.Path)
 	}
-	var code svn.Code
+	status := fmt.Sprintf("(%d %s)", response.StatusCode, statusReason(response))
+	var err *svn.Error
 	switch response.StatusCode {
 	case http.StatusBadRequest:
-		code = svn.ErrFSNoSuchLock
+		err = &svn.Error{Code: svn.ErrFSNoSuchLock, Message: fmt.Sprintf("No lock on path '%s' %s", name, status)}
 	case http.StatusForbidden:
-		code = svn.ErrFSLockOwnerMismatch
+		err = &svn.Error{Code: svn.ErrFSLockOwnerMismatch, Message: fmt.Sprintf("Not authorized to perform lock operation on '%s'", name)}
 	case http.StatusMethodNotAllowed:
-		code = svn.ErrFSOutOfDate
+		err = &svn.Error{Code: svn.ErrFSOutOfDate, Message: fmt.Sprintf("Path '%s' doesn't exist in HEAD revision %s", name, status)}
 	case http.StatusLocked:
-		code = svn.ErrFSPathAlreadyLocked
+		if server != nil && server.Code/1000 == svn.ErrFSGeneral/1000 {
+			return server
+		}
+		err = &svn.Error{Code: svn.ErrFSPathAlreadyLocked, Message: fmt.Sprintf("Path '%s' already locked %s", name, status)}
 	default:
+		if server != nil {
+			return server
+		}
+		return statusError(response)
+	}
+	if server == nil {
 		return err
 	}
-	return &svn.Error{Code: code, Message: fmt.Sprintf("lock operation failed for %s: %s", name, response.Status)}
+	if server.Code == err.Code {
+		return server
+	}
+	err.Child = server
+	return err
 }
 
 func (session *Session) changeRevProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {

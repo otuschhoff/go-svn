@@ -646,9 +646,14 @@ func (editor *commitEditor) proppatch(ctx context.Context, resource string, revi
 
 type proppatchMultiStatus struct {
 	Responses []struct {
+		Href      string `xml:"href"`
 		Status    string `xml:"status"`
 		Propstats []struct {
-			Status string `xml:"status"`
+			Status      string `xml:"status"`
+			Description string `xml:"responsedescription"`
+			Prop        struct {
+				Names []struct{ XMLName xml.Name } `xml:",any"`
+			} `xml:"prop"`
 		} `xml:"propstat"`
 	} `xml:"response"`
 }
@@ -678,17 +683,28 @@ func checkProppatchResponse(response *http.Response) error {
 }
 
 func (multistatus proppatchMultiStatus) checkStatuses() error {
+	var dependency error
 	for _, item := range multistatus.Responses {
 		if err := checkProppatchStatus(item.Status); err != nil {
 			return err
 		}
 		for _, propstat := range item.Propstats {
-			if err := checkProppatchStatus(propstat.Status); err != nil {
+			err := checkProppatchStatus(propstat.Status)
+			if err == nil {
+				continue
+			}
+			if strings.Contains(propstat.Status, " 424 ") { // Failed because another property failed.
+				dependency = err
+				continue
+			}
+			description := strings.TrimSpace(propstat.Description)
+			if description == "" || len(propstat.Prop.Names) == 0 {
 				return err
 			}
+			return svn.Wrap(svn.ErrRADAVProppatchFailed, fmt.Sprintf("While handling the '%s' property on '%s':", davxml.PropertyName(propstat.Prop.Names[0].XMLName), item.Href), svn.NewError(svn.ErrRADAVProppatchFailed, description))
 		}
 	}
-	return nil
+	return dependency
 }
 
 func malformedProppatchStatuses(body []byte) (bool, error) {

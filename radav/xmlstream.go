@@ -10,46 +10,76 @@ import (
 
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 const maxErrorResponseBytes = 1 << 20
 
 func responseError(response *http.Response) error {
-	data, _ := io.ReadAll(io.LimitReader(response.Body, maxErrorResponseBytes))
-	code := statusCode(response.StatusCode)
-	message := strings.TrimSpace(string(data))
-	var parsed davxml.Error
-	if xml.Unmarshal(data, &parsed) == nil && strings.TrimSpace(parsed.Human.Text) != "" {
-		message = strings.TrimSpace(parsed.Human.Text)
-		if parsed.Human.Code != "" {
-			if number, err := strconv.ParseUint(parsed.Human.Code, 10, 31); err == nil {
-				code = svn.Code(number)
-			}
-		}
+	if err := serverError(response); err != nil {
+		return err
 	}
-	if message == "" {
-		message = response.Status
+	return statusError(response)
+}
+
+// serverError returns the error in a DAV error body, or nil. Other bodies, such as HTML pages, are ignored like in ra_serf.
+func serverError(response *http.Response) *svn.Error {
+	data, _ := io.ReadAll(io.LimitReader(response.Body, maxErrorResponseBytes))
+	var parsed davxml.Error
+	valid := xml.Unmarshal(data, &parsed) == nil
+	message := strings.TrimSpace(parsed.Human.Text)
+	if !valid || message == "" {
+		return nil
+	}
+	code := statusError(response).Code
+	if number, err := strconv.ParseUint(parsed.Human.Code, 10, 31); err == nil {
+		code = svn.Code(number)
 	}
 	return &svn.Error{Code: code, Message: message}
 }
 
-func statusCode(status int) svn.Code {
-	switch status {
-	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
-		// libsvn_ra_serf/util.c:795 (svn_ra_serf__error_on_status).
-		return svn.ErrRADAVRelocated
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return svn.ErrRANotAuthorized
+// statusError follows svn_ra_serf__unexpected_status in libsvn_ra_serf/util.c.
+func statusError(response *http.Response) *svn.Error {
+	method, target := response.Request.Method, svnpath.URIEncode(response.Request.URL.Path)
+	reason := statusReason(response)
+	code, message := svn.ErrRADAVRequestFailed, ""
+	switch response.StatusCode {
+	case http.StatusMovedPermanently:
+		code, message = svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved permanently to '%s'", response.Header.Get("Location"))
+	case http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		code, message = svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved temporarily to '%s'", response.Header.Get("Location"))
+	case http.StatusCreated:
+		message = fmt.Sprintf("Path '%s' unexpectedly created", target)
+	case http.StatusNoContent:
+		code, message = svn.ErrFSAlreadyExists, fmt.Sprintf("Path '%s' already exists", target)
+	case http.StatusUnauthorized:
+		code, message = svn.ErrRANotAuthorized, fmt.Sprintf("Unexpected HTTP status %d '%s' on '%s'", response.StatusCode, reason, target)
+	case http.StatusForbidden:
+		code, message = svn.ErrRADAVForbidden, fmt.Sprintf("Access to '%s' forbidden", target)
 	case http.StatusNotFound:
-		// libsvn_ra_serf/util.c:1868; a DAV errcode still takes precedence.
-		return svn.ErrFSNotFound
-	case http.StatusPreconditionFailed:
-		return svn.ErrRADAVPreconditionFailed
+		code, message = svn.ErrFSNotFound, fmt.Sprintf("'%s' path not found", target)
 	case http.StatusMethodNotAllowed:
-		return svn.ErrRADAVMethodNotAllowed
+		code, message = svn.ErrRADAVMethodNotAllowed, fmt.Sprintf("The HTTP method '%s' is not allowed on '%s'", method, target)
+	case http.StatusConflict:
+		code, message = svn.ErrFSConflict, fmt.Sprintf("'%s' conflicts", target)
+	case http.StatusLengthRequired:
+		message = "DAV request failed: 411 Content length required. The server or an intermediate proxy does not accept chunked encoding."
+	case http.StatusPreconditionFailed:
+		code, message = svn.ErrRADAVPreconditionFailed, fmt.Sprintf("Precondition on '%s' failed", target)
+	case http.StatusLocked:
+		code, message = svn.ErrFSNoLockToken, fmt.Sprintf("'%s': no lock token available", target)
+	case http.StatusInternalServerError:
+		message = fmt.Sprintf("Unexpected server error %d '%s' on '%s'", response.StatusCode, reason, target)
+	case http.StatusNotImplemented:
+		code, message = svn.ErrUnsupportedFeature, fmt.Sprintf("The requested feature is not supported by '%s'", target)
 	default:
-		return svn.ErrRADAVRequestFailed
+		message = fmt.Sprintf("Unexpected HTTP status %d '%s' on '%s'", response.StatusCode, reason, target)
 	}
+	return &svn.Error{Code: code, Message: message}
+}
+
+func statusReason(response *http.Response) string {
+	return strings.TrimSpace(strings.TrimPrefix(response.Status, strconv.Itoa(response.StatusCode)))
 }
 
 func malformed(format string, args ...any) error {
