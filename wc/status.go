@@ -729,11 +729,23 @@ func (editor *statusEditor) addRepositoryLocks(ctx context.Context, session ra.S
 		}
 	}
 	for _, status := range editor.statuses {
-		if lock, ok := locksByPath[status.RepositoryPath]; ok {
-			status.RepositoryLock = lock
-		}
+		status.RepositoryLock = locksByPath[editor.committedPath(status)]
 	}
 	return nil
+}
+
+// committedPath returns the repository path that a commit gives the node. A copy records its source.
+func (editor *statusEditor) committedPath(status *Status) string {
+	switch {
+	case status == nil:
+		return ""
+	case status.Lock != nil:
+		return strings.TrimPrefix(status.Lock.Path, "/")
+	case status.RelativePath != "" && (status.Copied || status.NodeStatus == StatusAdded || status.NodeStatus == StatusReplaced):
+		return svnpath.RelpathJoin(editor.committedPath(editor.statuses[svnpath.RelpathDirname(status.RelativePath)]), svnpath.RelpathBasename(status.RelativePath))
+	default:
+		return status.RepositoryPath
+	}
 }
 
 type statusEditor struct {

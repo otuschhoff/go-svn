@@ -778,7 +778,7 @@ func (directory *updateDirectory) prepareDelete(ctx context.Context, name, relpa
 		editor.original[name] = *base
 	}
 	if info.Lock != nil {
-		if err := db.RemoveLock(ctx, info.RepositoryPath); err != nil {
+		if err := db.RemoveLock(ctx, strings.TrimPrefix(info.Lock.Path, "/")); err != nil {
 			return "", err
 		}
 	}

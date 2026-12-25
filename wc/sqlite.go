@@ -130,8 +130,7 @@ const (
 		FROM NODES_CURRENT c
 		LEFT JOIN NODES_BASE b ON b.wc_id = c.wc_id AND b.local_relpath = c.local_relpath
 		LEFT JOIN ACTUAL_NODE a ON a.wc_id = c.wc_id AND a.local_relpath = c.local_relpath
-		LEFT JOIN LOCK l ON l.repos_id = CASE WHEN c.presence = 'base-deleted' AND b.local_relpath IS NOT NULL THEN COALESCE(b.repos_id, 0) ELSE COALESCE(c.repos_id, 0) END
-		                AND l.repos_relpath = CASE WHEN c.presence = 'base-deleted' AND b.local_relpath IS NOT NULL THEN COALESCE(b.repos_path, '') ELSE COALESCE(c.repos_path, '') END
+		LEFT JOIN LOCK l ON l.repos_id = b.repos_id AND l.repos_relpath = b.repos_path
 		WHERE c.wc_id = ?
 		ORDER BY c.local_relpath`
 )

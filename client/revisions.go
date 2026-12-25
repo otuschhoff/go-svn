@@ -412,7 +412,11 @@ func workingInfo(ctx context.Context, db *wc.Database, w *wc.Info) (*Info, error
 	if err != nil {
 		return nil, err
 	}
-	return &Info{WorkingCopyRoot: db.RootPath(), WorkingCopyFormat: db.Format(), OptionalPristines: !db.StorePristine(), CopyFromURL: copyURL, Path: w.Path, URL: w.URL, RepositoryRoot: w.RepositoryRoot, RepositoryUUID: w.RepositoryUUID, Kind: w.Kind, Revision: w.Revision, Size: -1, ChangedRevision: w.ChangedRevision, ChangedDate: w.ChangedDate, ChangedAuthor: w.ChangedAuthor, Lock: w.Lock, WorkingCopy: w}, nil
+	lock := w.Lock
+	if w.OperationDepth > 0 {
+		lock = nil // svn_wc__db_read_info: the lock of a changed node is not part of its information
+	}
+	return &Info{WorkingCopyRoot: db.RootPath(), WorkingCopyFormat: db.Format(), OptionalPristines: !db.StorePristine(), CopyFromURL: copyURL, Path: w.Path, URL: w.URL, RepositoryRoot: w.RepositoryRoot, RepositoryUUID: w.RepositoryUUID, Kind: w.Kind, Revision: w.Revision, Size: -1, ChangedRevision: w.ChangedRevision, ChangedDate: w.ChangedDate, ChangedAuthor: w.ChangedAuthor, Lock: lock, WorkingCopy: w}, nil
 }
 
 // locateAddition fills in the location of an added node and returns the URL
@@ -433,7 +437,6 @@ func locateAddition(ctx context.Context, db *wc.Database, w *wc.Info) (string, e
 	suffix := strings.TrimPrefix(strings.TrimPrefix(w.RelativePath, parent.RelativePath), "/")
 	w.URL = strings.TrimSuffix(parent.URL, "/") + "/" + svnpath.URIEncode(suffix)
 	w.RepositoryPath = svnpath.RelpathJoin(parent.RepositoryPath, suffix)
-	w.Lock = nil
 	if !w.Copied {
 		return "", nil
 	}

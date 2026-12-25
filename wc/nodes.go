@@ -313,11 +313,7 @@ func (database *Database) infoFromJoinedRow(ctx context.Context, r *joinedSubtre
 	}
 	var preloadedLock *svn.Lock
 	if r.hasLock {
-		reposPath := r.current.reposPath
-		if r.current.presence == string(PresenceBaseDeleted) && basePtr != nil {
-			reposPath = basePtr.reposPath
-		}
-		preloadedLock = buildLock(reposPath, r.lockToken, r.lockOwner, r.lockComment, r.lockDate)
+		preloadedLock = buildLock(r.base.reposPath, r.lockToken, r.lockOwner, r.lockComment, r.lockDate)
 	}
 	return database.infoFromRowsWithLock(ctx, &r.current, basePtr, actualPtr, true, preloadedLock)
 }
@@ -450,12 +446,11 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 }
 
 func (database *Database) infoFromRowsWithLock(ctx context.Context, current, base *nodeRow, actual *actualRow, haveLock bool, preloadedLock *svn.Lock) (*Info, error) {
-	resolvedBase, resolvedHaveLock, err := database.resolveLowerBase(ctx, current, base, haveLock)
+	bottom := base
+	base, err := database.resolveLowerBase(ctx, current, base)
 	if err != nil {
 		return nil, err
 	}
-	base = resolvedBase
-	haveLock = resolvedHaveLock
 
 	metadata := current
 	if current.presence == string(PresenceBaseDeleted) && base != nil {
@@ -476,32 +471,35 @@ func (database *Database) infoFromRowsWithLock(ctx context.Context, current, bas
 		info.Lock = preloadedLock
 		return info, nil
 	}
-	info.Lock, err = database.readLock(ctx, metadata.reposID, metadata.reposPath)
+	// A lock belongs to the BASE node, not to a copy of it.
+	if bottom != nil {
+		info.Lock, err = database.readLock(ctx, bottom.reposID, bottom.reposPath)
+	}
 	return info, err
 }
 
-func (database *Database) resolveLowerBase(ctx context.Context, current, base *nodeRow, haveLock bool) (*nodeRow, bool, error) {
+func (database *Database) resolveLowerBase(ctx context.Context, current, base *nodeRow) (*nodeRow, error) {
 	// A delete or replacement inside a copy covers the next lower layer,
 	// not necessarily BASE (libsvn_wc/wc_db.c: read_info).
 	if current.opDepth <= 1 || (current.presence != string(PresenceBaseDeleted) && current.opDepth != relpathDepth(current.relpath)) {
-		return base, haveLock, nil
+		return base, nil
 	}
 	lowerStmt, prepErr := database.prepare(ctx, stmtNodeLower) //nolint:sqlclosecheck // statement cached in Database.statements
 	if prepErr != nil {
-		return nil, false, prepErr
+		return nil, prepErr
 	}
 	var lower nodeRow
 	err := scanNode(lowerStmt.QueryRowContext(ctx, database.wcID, current.relpath, current.opDepth), &lower)
 	if err == nil {
 		if lower.presence != string(PresenceNormal) {
-			return nil, false, nil
+			return nil, nil
 		}
-		return &lower, false, nil
+		return &lower, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, false, err
+		return nil, err
 	}
-	return base, false, nil
+	return base, nil
 }
 
 func (database *Database) buildBaseNodeInfo(current, base, metadata *nodeRow, actual *actualRow) (*Info, error) {
