@@ -66,7 +66,7 @@ func TestDeleteUnversionedGuards(t *testing.T) {
 	if err := db.Delete(ctx, filepath.Join(db.RootPath(), ".svn", "wc.db"), opts); !errors.Is(err, svn.ErrReservedFilenameSpecified) {
 		t.Fatalf("administrative path: %v", err)
 	}
-	if err := db.Delete(ctx, filepath.Join(db.RootPath(), "missing"), opts); !errors.Is(err, os.ErrNotExist) || !strings.HasPrefix(err.Error(), "stat unversioned path ") {
+	if err := db.Delete(ctx, filepath.Join(db.RootPath(), "missing"), opts); !errors.Is(err, svn.ErrBadFilename) {
 		t.Fatalf("missing target: %v", err)
 	}
 	outside := t.TempDir()

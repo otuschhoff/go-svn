@@ -1202,7 +1202,7 @@ func (m *mergeDriver) mergeDeleteNode(ctx context.Context, name, local string, i
 		// merge.c:merge_file_deleted compares with the left source, not BASE.
 		// A matching file may be a local add from an earlier merge range.
 		if err := m.db.Delete(ctx, local, wc.DeleteOptions{Force: m.options.Force || before.kind == svn.NodeFile}); err != nil {
-			if errors.Is(err, svn.ErrClientModified) {
+			if errors.Is(err, svn.ErrClientModified) || errors.Is(err, svn.ErrUnversionedResource) || errors.Is(err, svn.ErrNodeUnexpectedKind) {
 				return m.recordTreeConflict(ctx, name, local, "edited", "deleted", before.kind, before, after)
 			}
 			return err

@@ -39,6 +39,7 @@ type AddOptions struct {
 type DeleteOptions struct {
 	KeepLocal bool
 	Force     bool
+	DryRun    bool // Only check that the path can be deleted.
 }
 
 // RevertOptions selects which local changes to undo and how to report them.
@@ -980,6 +981,9 @@ func (database *Database) DeleteWithNotify(ctx context.Context, targetPath strin
 			return err
 		}
 	}
+	if options.DryRun {
+		return nil
+	}
 	if info.Schedule == ScheduleDelete {
 		return removeWorkingPath(targetPath, options.KeepLocal)
 	}
@@ -1003,13 +1007,20 @@ func (database *Database) deleteUnversioned(ctx context.Context, relpath string,
 		if strings.EqualFold(path.Base(current), ".svn") {
 			return svn.ErrReservedFilenameSpecified
 		}
-		st, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(current)))
+		name := filepath.Join(database.wcRoot, filepath.FromSlash(current))
+		st, err := os.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return svn.NewError(svn.ErrBadFilename, fmt.Sprintf("'%s' does not exist", name))
+		}
 		if err != nil {
 			return fmt.Errorf("stat unversioned path %q: %w", current, err)
 		}
 		if current != relpath && !st.IsDir() {
 			return svn.ErrWCObstructedUpdate
 		}
+	}
+	if options.DryRun {
+		return nil
 	}
 	if err := os.Remove(filepath.Join(database.wcRoot, filepath.FromSlash(relpath))); err != nil {
 		return fmt.Errorf("remove unversioned path %q: %w", relpath, err)
@@ -1106,10 +1117,16 @@ func (database *Database) checkDeleteSafe(ctx context.Context, targetPath string
 		unsafe := status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted && !onlyTree ||
 			(status.NodeStatus == StatusAdded || status.NodeStatus == StatusReplaced) && !status.Copied && status.Kind != svn.NodeDir ||
 			status.NodeStatus == StatusObstructed || status.NodeStatus == StatusUnversioned || status.NodeStatus == StatusExternal || status.NodeStatus == StatusIgnored
-		if unsafe {
-			return svn.NewError(svn.ErrClientModified, fmt.Sprintf("%s has local modifications", status.Path))
+		switch {
+		case !unsafe:
+			return nil
+		case status.NodeStatus == StatusObstructed:
+			return svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("'%s' is in the way of the resource actually under version control", status.Path))
+		case status.NodeStatus == StatusUnversioned || status.NodeStatus == StatusExternal || status.NodeStatus == StatusIgnored:
+			return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", status.Path))
+		default:
+			return svn.NewError(svn.ErrClientModified, fmt.Sprintf("'%s' has local modifications -- commit or revert them first", status.Path))
 		}
-		return nil
 	})
 }
 

@@ -564,9 +564,18 @@ func (cmd *command) delete(ctx context.Context, args []string) error {
 			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
 		})
 	}
-	for _, target := range flags.Args() {
-		if err := cmd.client.Delete(ctx, target, wc.DeleteOptions{KeepLocal: *keepLocal, Force: *force}); err != nil {
-			return err
+	// One target that cannot be deleted leaves all the others alone.
+	for _, dryRun := range []bool{true, false} {
+		for _, target := range flags.Args() {
+			err := cmd.client.Delete(ctx, target, wc.DeleteOptions{KeepLocal: *keepLocal, Force: *force, DryRun: dryRun})
+			for _, code := range []svn.Code{svn.ErrUnversionedResource, svn.ErrClientModified} {
+				if errors.Is(err, code) {
+					return svn.Wrap(code, "Use --force to override this restriction (local modifications may be lost)", err)
+				}
+			}
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return nil
