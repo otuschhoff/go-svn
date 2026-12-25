@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 )
@@ -191,9 +192,21 @@ func (cmd *command) printUpdated(event notify.Notify) {
 	fmt.Fprintf(cmd.stdout, "%c%c   %s\n", text, prop, event.Path)
 }
 
+// printCommitted reports a commit of URLs. Its other lines come from notify.
+func (cmd *command) printCommitted(info *ra.CommitInfo) {
+	fmt.Fprintf(cmd.stdout, "Committed revision %d.\n", info.Revision)
+	cmd.warnPostCommit(info)
+}
+
+func (cmd *command) warnPostCommit(info *ra.CommitInfo) {
+	if info != nil && info.PostCommitError != "" {
+		fmt.Fprintf(cmd.stdout, "\nWarning: %s\n", info.PostCommitError)
+	}
+}
+
 // printCommitNode reports a committed node. Revision 0 marks a node scheduled by a local command.
 func (cmd *command) printCommitNode(event notify.Notify) {
-	copied := event.Copied && event.Revision > 0
+	copied := event.Copied && cmd.copyToURL
 	switch event.Action { //nolint:exhaustive // notify passes only these actions
 	case notify.ActionCommitAdded:
 		cmd.printAdded(event)
@@ -207,9 +220,10 @@ func (cmd *command) printCommitNode(event notify.Notify) {
 			fmt.Fprintf(cmd.stdout, "Deleting       %s\n", event.Path)
 		}
 	case notify.ActionCommitModified:
-		if copied {
+		switch {
+		case copied:
 			fmt.Fprintf(cmd.stdout, "Sending copy of       %s\n", event.Path)
-		} else {
+		case !event.Revision.IsValid():
 			fmt.Fprintf(cmd.stdout, "Sending        %s\n", event.Path)
 		}
 	case notify.ActionCommitReplaced:

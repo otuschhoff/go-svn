@@ -242,7 +242,7 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 		return fmt.Errorf("import: %w", err)
 	}
 	if info.Revision.IsValid() {
-		fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
+		cmd.printCommitted(info)
 	}
 	return nil
 }

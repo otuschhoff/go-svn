@@ -187,6 +187,7 @@ func (i *importer) visit(ctx context.Context, filename string, entry os.DirEntry
 	name := path.Join(i.destination, filepath.ToSlash(relative))
 	if entry.IsDir() {
 		i.addDirectory(name)
+		i.actions[len(i.actions)-1].report = i.client.reportAdded(filename, svn.NodeDir, "")
 		return nil
 	}
 	return i.addFile(filename, name, entry.Name())
@@ -214,8 +215,18 @@ func (i *importer) skipped(entry os.DirEntry, relative string) bool {
 
 func (i *importer) addFile(filename, destination, basename string) error {
 	actions, err := importFileActions(filename, destination, basename, i.options, i.autoProps)
+	if err != nil || len(actions) == 0 {
+		return err
+	}
+	mimeType := ""
+	for _, action := range actions {
+		if action.PropertyName == props.MIMEType {
+			mimeType = string(action.PropertyValue)
+		}
+	}
+	actions[0].report = i.client.reportAdded(filename, svn.NodeFile, mimeType)
 	i.actions = append(i.actions, actions...)
-	return err
+	return nil
 }
 
 // addSourceFile adds a source that is a file. An ignored source leaves nothing to import.

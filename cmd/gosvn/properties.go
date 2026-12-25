@@ -17,6 +17,7 @@ import (
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/internal/cmdsplit"
 	"github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -607,6 +608,10 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 	} else if *r != "" {
 		return svn.ErrCLArgParsingError
 	}
+	// svn's propedit has no notifications, only the lines printed here.
+	notifier := cmd.client.Callbacks.Notify
+	cmd.client.Callbacks.Notify = nil
+	defer func() { cmd.client.Callbacks.Notify = notifier }()
 	for _, target := range targets {
 		if err = cmd.editProperty(ctx, target, e); err != nil {
 			return err
@@ -635,16 +640,19 @@ func (cmd *command) editProperty(ctx context.Context, target string, e propertyE
 	}
 	switch {
 	case e.revprop:
-		if err = cmd.client.ChangeRevisionProperty(ctx, target, e.rev, e.name, value, &old, e.force); err != nil {
-			return err
-		}
-		fmt.Fprintf(cmd.stdout, "Set new value for property '%s' on %s\n", e.name, where)
-		return nil
+		err = cmd.client.ChangeRevisionProperty(ctx, target, e.rev, e.name, value, &old, e.force)
 	case info != nil:
-		return cmd.commitProperty(ctx, info, e, value)
+		var commit *ra.CommitInfo
+		if commit, err = cmd.commitProperty(ctx, info, e, value); err == nil {
+			defer cmd.printCommitted(commit)
+		}
 	default:
-		return cmd.client.SetProperty(ctx, target, e.name, value, e.force)
+		err = cmd.client.SetProperty(ctx, target, e.name, value, e.force)
 	}
+	if err == nil {
+		fmt.Fprintf(cmd.stdout, "Set new value for property '%s' on %s\n", e.name, where)
+	}
+	return err
 }
 
 // editedProperties also returns the node information of a URL target.
@@ -683,24 +691,23 @@ func (cmd *command) editPropertyValue(ctx context.Context, filename, name string
 	return []byte(text), err
 }
 
-func (cmd *command) commitProperty(ctx context.Context, info *client.Info, e propertyEdit, value []byte) error {
+func (cmd *command) commitProperty(ctx context.Context, info *client.Info, e propertyEdit, value []byte) (*ra.CommitInfo, error) {
 	if !e.force {
 		var err error
 		value, err = props.Canonicalize(e.name, value, info.Kind)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	logText, err := cmd.logMessage(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	commit, err := cmd.client.Mucc(ctx, info.RepositoryRoot, []client.Action{{Kind: client.ActionSetProperty, Path: info.URL, PropertyName: e.name, PropertyValue: value, NodeKind: info.Kind}}, client.MuccOptions{BaseRevision: info.Revision, RevisionProperties: e.revprops(logText)})
 	if err != nil {
-		return fmt.Errorf("commit property: %w", err)
+		return nil, fmt.Errorf("commit property: %w", err)
 	}
-	fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", commit.Revision)
-	return nil
+	return commit, nil
 }
 
 func (cmd *command) editValue(ctx context.Context, editor, filename string, old []byte) ([]byte, error) {

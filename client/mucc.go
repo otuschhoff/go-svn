@@ -47,6 +47,7 @@ type Action struct {
 	NodeKind      svn.NodeKind
 	AllowExisting bool
 	RequireNew    bool
+	report        func() // runs when the editor has added the node
 }
 
 // MuccOptions controls Client.Mucc.
@@ -117,7 +118,7 @@ func (client *Client) muccWithSession(ctx context.Context, session ra.Session, r
 	if err != nil {
 		return nil, err
 	}
-	if err := driveMucc(ctx, editor, base, grouped); err != nil {
+	if err := driveMucc(ctx, editor, base, grouped, func() { client.notifyCopied(actions, localPaths) }); err != nil {
 		return nil, err
 	}
 	if committed == nil {
@@ -179,7 +180,7 @@ func (node *muccNode) assumeKind() {
 	}
 }
 
-func driveMucc(ctx context.Context, editor delta.Editor, base svn.Revnum, grouped map[string]*muccNode) error {
+func driveMucc(ctx context.Context, editor delta.Editor, base svn.Revnum, grouped map[string]*muccNode, finalizing func()) error {
 	directory, err := editor.OpenRoot(ctx, base)
 	if err == nil && grouped[""] != nil {
 		err = changeMuccRoot(ctx, directory, grouped[""].actions)
@@ -197,6 +198,7 @@ func driveMucc(ctx context.Context, editor delta.Editor, base svn.Revnum, groupe
 		_ = editcleanup.Abort(ctx, editor)
 		return err
 	}
+	finalizing()
 	return editor.CloseEdit(ctx)
 }
 
@@ -212,20 +214,42 @@ func changeMuccRoot(ctx context.Context, directory delta.DirEditor, actions []Ac
 	return nil
 }
 
-func (client *Client) notifyMucc(actions []Action, localPaths map[string]string, revision svn.Revnum) {
+// notifyCopied reports the nodes copied from a working copy and that the transaction is about to be committed.
+func (client *Client) notifyCopied(actions []Action, localPaths map[string]string) {
 	for i, action := range actions {
-		repeated := i > 0 && actions[i-1].Path == action.Path
-		if local, ok := localPaths[action.Path]; ok {
-			// A WC copy reports one source path even for delete/add replacements.
-			if action.Kind == ActionPut {
-				client.notify(notify.Notify{Action: notify.ActionCommitPostfixTxdelta, Path: local, Revision: svn.InvalidRevnum})
-			}
-			if !repeated {
-				replaced := i+1 < len(actions) && actions[i+1].Path == action.Path
-				client.notify(notify.Notify{Action: copiedNotifyAction(action, replaced), Path: local, Copied: true, Revision: revision})
-			}
+		local, ok := localPaths[action.Path]
+		if !ok {
 			continue
 		}
+		// A WC copy reports one source path even for delete/add replacements.
+		if action.Kind == ActionPut {
+			client.notify(notify.Notify{Action: notify.ActionCommitPostfixTxdelta, Path: local, Revision: svn.InvalidRevnum})
+		}
+		if i == 0 || actions[i-1].Path != action.Path {
+			replaced := i+1 < len(actions) && actions[i+1].Path == action.Path
+			client.notify(notify.Notify{Action: copiedNotifyAction(action, replaced), Path: local, Copied: true, Revision: svn.InvalidRevnum})
+		}
+	}
+	client.notify(notify.Notify{Action: notify.ActionCommitFinalizing})
+}
+
+// reportAdded returns a function that announces a local node when the editor has added it.
+func (client *Client) reportAdded(filename string, kind svn.NodeKind, mimeType string) func() {
+	return func() {
+		if local, err := filepath.Abs(filename); err == nil {
+			filename = local
+		}
+		client.notify(notify.Notify{Action: notify.ActionCommitAdded, Path: filename, Kind: kind, Revision: svn.InvalidRevnum, MimeType: mimeType})
+	}
+}
+
+// notifyMucc reports the committed nodes that notifyCopied did not.
+func (client *Client) notifyMucc(actions []Action, localPaths map[string]string, revision svn.Revnum) {
+	for i, action := range actions {
+		if _, ok := localPaths[action.Path]; ok || action.report != nil {
+			continue
+		}
+		repeated := i > 0 && actions[i-1].Path == action.Path
 		// A copied node's inherited mergeinfo is part of the add.
 		if repeated && action.Kind == ActionSetProperty && action.PropertyName == props.Mergeinfo && actions[i-1].Kind == ActionCopy {
 			continue
@@ -357,6 +381,9 @@ func (d *muccNodeDriver) mkdir(ctx context.Context, action Action) error {
 	default:
 		d.directory, err = d.parent.AddDirectory(ctx, d.name, nil)
 	}
+	if err == nil && action.report != nil {
+		action.report()
+	}
 	return err
 }
 
@@ -375,6 +402,9 @@ func (d *muccNodeDriver) put(ctx context.Context, action Action) error {
 	}
 	if err != nil {
 		return err
+	}
+	if action.report != nil {
+		action.report()
 	}
 	return sendMuccActionContent(ctx, d.file, action)
 }

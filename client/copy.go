@@ -67,7 +67,11 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 			return nil, err
 		}
 	}
-	return client.muccWithSession(ctx, session, root, c.actions, MuccOptions{RevisionProperties: opts.RevisionProperties, BaseRevision: head}, c.localPaths)
+	info, err := client.muccWithSession(ctx, session, root, c.actions, MuccOptions{RevisionProperties: opts.RevisionProperties, BaseRevision: head}, c.localPaths)
+	if code, ok := svn.ErrorCode(err); ok && len(c.localPaths) > 0 {
+		return nil, svn.Wrap(code, "Commit failed (details follow):", err)
+	}
+	return info, err
 }
 
 func (c *urlCopy) addParents() {

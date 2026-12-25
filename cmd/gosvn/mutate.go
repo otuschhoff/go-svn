@@ -15,7 +15,6 @@ import (
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/props"
-	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -461,9 +460,7 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 		}
 		fmt.Fprintf(cmd.stderr, "%s: E%06d: Commit failed (details follow):\n", diagnosticName(), errorCode(err))
 	}
-	if info != nil && info.PostCommitError != "" {
-		fmt.Fprintf(cmd.stdout, "\nWarning: %s\n", info.PostCommitError)
-	}
+	cmd.warnPostCommit(info)
 	return err
 }
 
@@ -564,9 +561,7 @@ func (cmd *command) delete(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		return cmd.client.DeleteURLs(ctx, flags.Args(), revprops(logMessage), func(info *ra.CommitInfo) {
-			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
-		})
+		return cmd.client.DeleteURLs(ctx, flags.Args(), revprops(logMessage), cmd.printCommitted)
 	}
 	// One target that cannot be deleted leaves all the others alone.
 	for _, dryRun := range [...]bool{true, false} {
@@ -639,10 +634,10 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 	if err != nil {
 		return err
 	}
+	cmd.copyToURL = !isURL(sources[0])
 	commit, err := cmd.client.CopyToURL(ctx, root, sources, dest, rev, *parents, move, client.CopyURLOptions{RevisionProperties: revprops(msg), PinExternals: *pin})
 	if err == nil {
-		cmd.notify(notify.Notify{Action: notify.ActionCommitFinalizing})
-		cmd.notify(notify.Notify{Action: notify.ActionCommitCompleted, Revision: commit.Revision})
+		cmd.printCommitted(commit)
 	}
 	return err
 }
@@ -697,7 +692,7 @@ func (cmd *command) mkdirURLs(ctx context.Context, targets []string, parents boo
 		return svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("Try 'svn mkdir --parents' instead? %v", err))
 	}
 	if err == nil {
-		fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
+		cmd.printCommitted(info)
 	}
 	return err
 }

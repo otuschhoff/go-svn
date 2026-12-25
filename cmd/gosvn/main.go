@@ -35,6 +35,7 @@ type command struct {
 	global           globalOptions
 	cwd              string
 	commitDeltas     int
+	copyToURL        bool // the commit copies working copy nodes
 	commitBase       string
 	updateChanged    bool
 	shallowCopyDepth svn.Depth
