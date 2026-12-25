@@ -655,7 +655,7 @@ func isCleanStatusForFilter(status *Status, options *StatusOptions) bool {
 	}
 	return status.Changelist == "" && !status.Conflicted &&
 		status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal &&
-		!status.WCInfoLocked && !status.Switched && status.Lock == nil &&
+		!status.WCInfoLocked && !status.Switched && !status.FileExternal && status.Lock == nil &&
 		status.RepositoryStatus == StatusNone && status.RepositoryLock == nil
 }
 

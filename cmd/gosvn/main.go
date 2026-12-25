@@ -441,7 +441,7 @@ func (t *statusTarget) sort(updates bool) {
 }
 
 func (s *statusRun) printTarget(t *statusTarget, against svn.Revnum) {
-	updates := s.options.ShowUpdates
+	updates, silent := s.options.ShowUpdates, s.quiet && !s.options.Verbose
 	t.sort(updates)
 	result := statusXMLTarget{Path: t.path}
 	for _, status := range t.statuses {
@@ -449,24 +449,35 @@ func (s *statusRun) printTarget(t *statusTarget, against svn.Revnum) {
 	}
 	if updates {
 		result.Against = &commitXML{Revision: against}
-		if !s.xml {
+		if !s.xml && !silent {
 			fmt.Fprintf(s.cmd.stdout, "Status against revision: %6d\n", against)
 		}
 	}
 	for _, ext := range t.externals {
-		fmt.Fprintf(s.cmd.stdout, "\nPerforming status on external item at '%s':\n", ext.path)
+		if !silent {
+			fmt.Fprintf(s.cmd.stdout, "\nPerforming status on external item at '%s':\n", ext.path)
+		}
 		for _, status := range slices.Backward(ext.entries) {
 			s.print(&result, status)
 		}
-		if updates {
+		if updates && !silent {
 			fmt.Fprintf(s.cmd.stdout, "Status against revision: %6d\n", ext.against)
 		}
 	}
 	s.result.Targets = append(s.result.Targets, result)
 }
 
+// unchangedFileExternal tells whether only the "X" of a file external is there to show (svn_cl__print_status).
+func unchangedFileExternal(status *wc.Status) bool {
+	return status.FileExternal && status.RepositoryStatus == wc.StatusNone && status.NodeStatus == wc.StatusNormal &&
+		status.PropertyStatus == wc.StatusNormal && status.Changelist == "" && status.Lock == nil && !status.WCInfoLocked && !status.Conflicted
+}
+
 func (s *statusRun) print(result *statusXMLTarget, status *wc.Status) {
 	if s.quiet && !status.Conflicted && (status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusNone || status.NodeStatus == wc.StatusExternal && !s.options.Verbose && status.RepositoryStatus == wc.StatusNone) {
+		return
+	}
+	if s.quiet && !s.options.Verbose && unchangedFileExternal(status) {
 		return
 	}
 	if s.xml {
@@ -594,19 +605,21 @@ type wcStatusXML struct {
 	Revision  *svn.Revnum    `xml:"revision,attr,omitempty"`
 	Copied    bool           `xml:"copied,attr,omitempty"`
 	Switched  bool           `xml:"switched,attr,omitempty"`
+	External  bool           `xml:"file-external,attr,omitempty"`
 	Tree      bool           `xml:"tree-conflicted,attr,omitempty"`
 	Commit    *commitXML     `xml:"commit,omitempty"`
 	Lock      *statusLockXML `xml:"lock,omitempty"`
 }
 
 func makeStatusXMLEntry(status *wc.Status) statusXMLEntry {
-	entry := statusXMLEntry{Path: status.Path, WCStatus: wcStatusXML{Item: string(statusItem(status)), Props: string(status.PropertyStatus), Copied: status.Copied, Switched: status.Switched, Tree: status.TreeConflicted}}
+	entry := statusXMLEntry{Path: status.Path, WCStatus: wcStatusXML{Item: string(statusItem(status)), Props: string(status.PropertyStatus), Copied: status.Copied, Switched: status.Switched, External: status.FileExternal, Tree: status.TreeConflicted}}
 	entry.WCStatus.MovedFrom, entry.WCStatus.MovedTo = status.MovedFrom, status.MovedTo
 	entry.WCStatus.Lock = statusLock(status.Lock)
 	if status.NodeStatus == wc.StatusDeleted || status.PropertyStatus == wc.StatusNormal && !status.HasProperties {
 		entry.WCStatus.Props = "none"
 	}
-	if status.NodeStatus != wc.StatusNone && status.NodeStatus != wc.StatusUnversioned && !status.Copied {
+	versioned := status.NodeStatus != wc.StatusUnversioned && status.NodeStatus != wc.StatusExternal
+	if versioned && status.NodeStatus != wc.StatusNone && !status.Copied {
 		entry.WCStatus.Revision = &status.Revision
 	}
 	if status.RepositoryStatus != wc.StatusNone || status.RepositoryLock != nil {
@@ -622,7 +635,7 @@ func makeStatusXMLEntry(status *wc.Status) statusXMLEntry {
 		}
 		entry.ReposStatus = &wcStatusXML{Item: string(item), Props: string(props), Lock: statusLock(status.RepositoryLock)}
 	}
-	if status.ChangedRevision.IsValid() && status.NodeStatus != wc.StatusUnversioned {
+	if versioned && status.ChangedRevision.IsValid() {
 		entry.WCStatus.Commit = &commitXML{Revision: status.ChangedRevision, Author: status.ChangedAuthor, Date: formatXMLTime(status.ChangedDate)}
 	}
 	return entry
