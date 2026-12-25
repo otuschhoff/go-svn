@@ -21,7 +21,7 @@ import (
 
 const (
 	maxInteractiveDiffBytes = 16 << 20
-	conflictLocalMovedAway  = "local-moved-away"
+	conflictLocalMovedAway  = "moved-away"
 )
 
 func (cmd *command) isInteractive() (bool, error) {

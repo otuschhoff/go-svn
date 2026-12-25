@@ -174,3 +174,20 @@ func TestAcceptOnTreeConflict(t *testing.T) {
 	}
 	check(1, "E155010", "resolve", "--accept", "working", "seed/none")
 }
+
+func TestResolveInteractiveMovedAway(t *testing.T) {
+	f := newMergeFixture(t, map[string]string{"f": "1\n"})
+	runCLI(t, "co", f.u, "other")
+	runCLI(t, "mv", "wc/trunk/f", "wc/trunk/g")
+	f.write("other/trunk/f", "1\n2\n")
+	runCLI(t, "ci", "-mx", "other")
+	runCLI(t, "up", "--accept=postpone", "wc")
+	var stdout, stderr strings.Builder
+	if code := run(t.Context(), []string{"resolve", "--force-interactive", "wc/trunk/f"}, strings.NewReader("mc\n"), &stdout, &stderr); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "(mc) update move destination") {
+		t.Error(stdout.String())
+	}
+	f.text("wc/trunk/g", "1\n2\n")
+}
