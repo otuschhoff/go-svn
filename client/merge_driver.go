@@ -1407,7 +1407,7 @@ func (m *mergeDriver) recordRanges(ctx context.Context, c *Client, name, local s
 
 func (m *mergeDriver) writeRecordedMergeinfo(ctx context.Context, c *Client, info *wc.Info, name, local, old, value string, p *mergePath) error {
 	state := m.mergeinfoNotifyState(info, name, old, p)
-	if !m.added[name] && (name == "." || m.cousin == nil) {
+	if name == "." || m.cousin == nil {
 		m.header(notify.ActionMergeRecordBegin, local, m.start, m.end)
 	}
 	if name == "." {
