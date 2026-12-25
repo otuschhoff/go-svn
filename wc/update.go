@@ -1,14 +1,11 @@
 package wc
 
 import (
-	"cmp"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -122,7 +119,7 @@ func resumeCheckout(ctx context.Context, session ra.Session, destination, uuid s
 		return nil, database.Close()
 	}
 	if err == nil {
-		err = database.checkCheckoutResume(ctx, info, destination, session.URL(), uuid, options)
+		err = database.checkCheckoutResume(info, destination, session.URL(), uuid, options)
 	}
 	if err != nil {
 		_ = database.Close()
@@ -131,7 +128,7 @@ func resumeCheckout(ctx context.Context, session ra.Session, destination, uuid s
 	return database, nil
 }
 
-func (database *Database) checkCheckoutResume(ctx context.Context, info *Info, destination, url, uuid string, options *UpdateOptions) error {
+func (database *Database) checkCheckoutResume(info *Info, destination, url, uuid string, options *UpdateOptions) error {
 	if info.URL != strings.TrimSuffix(url, "/") || info.RepositoryUUID != uuid {
 		return svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("'%s' is already a working copy for a different URL", destination))
 	}
@@ -143,7 +140,7 @@ func (database *Database) checkCheckoutResume(ctx context.Context, info *Info, d
 	}
 	depth := options.Depth
 	options.SetDepth = &depth
-	return database.checkDepthPrune(ctx, info.RelativePath, depth, nil)
+	return nil
 }
 
 // Update brings targetPath to revision, respecting the working copy's ambient depth.
@@ -263,10 +260,7 @@ func (database *Database) excludeTarget(ctx context.Context, target, targetPath 
 			return err
 		}
 	}
-	if err = database.checkDepthPrune(ctx, target, svn.DepthExclude, nil); err != nil {
-		return err
-	}
-	return database.pruneDepth(ctx, target, svn.DepthExclude, nil, options.Notify)
+	return database.CropDepth(ctx, targetPath, svn.DepthExclude, options.Notify)
 }
 
 func (database *Database) removeExcludedExternals(ctx context.Context, target string, fn notify.Func) error {
@@ -387,37 +381,27 @@ func (op *updateDrive) run(ctx context.Context, db *Database, anchor, restoreURL
 			}
 		}()
 	}
-	preserve, err := op.prepareDepth(ctx, db)
-	if err != nil {
-		return err
-	}
 	options := &op.options
-	if err = op.report(ctx, db, anchor); err != nil {
+	if options.SetDepth != nil {
+		options.Depth = *options.SetDepth
+		if err := db.CropDepth(ctx, op.targetPath, options.Depth, options.Notify); err != nil {
+			return err
+		}
+	} else if options.Depth == svn.DepthEmpty || options.Depth == svn.DepthFiles {
+		if err := op.shallowDirents(ctx, db); err != nil {
+			return err
+		}
+	}
+	if err := op.report(ctx, db, anchor); err != nil {
 		return err
 	}
 	if options.SetDepth != nil {
-		if _, err = db.sql.ExecContext(ctx, `UPDATE NODES SET depth=? WHERE wc_id=? AND local_relpath=? AND op_depth=0 AND kind='dir'`, options.Depth.String(), db.wcID, op.target); err != nil {
+		if _, err := db.sql.ExecContext(ctx, `UPDATE NODES SET depth=? WHERE wc_id=? AND local_relpath=? AND op_depth=0 AND kind='dir'`, options.Depth.String(), db.wcID, op.target); err != nil {
 			return sqlTargetError("set working copy depth for", op.target, err)
-		}
-		if err = db.pruneDepth(ctx, op.target, options.Depth, preserve, options.Notify); err != nil {
-			return err
 		}
 	}
 	// libsvn_client/iprops.c: WC roots and switches cannot inherit locally.
 	return db.refreshInherited(ctx, op.session, op.target, op.revision, options.Depth)
-}
-
-func (op *updateDrive) prepareDepth(ctx context.Context, db *Database) (map[string]bool, error) {
-	options := &op.options
-	if options.SetDepth != nil {
-		options.Depth = *options.SetDepth
-		preserve := make(map[string]bool)
-		return preserve, db.checkDepthPrune(ctx, op.target, options.Depth, preserve)
-	}
-	if options.Depth == svn.DepthEmpty || options.Depth == svn.DepthFiles {
-		return nil, op.shallowDirents(ctx, db)
-	}
-	return nil, nil
 }
 
 // update_editor.c:5239. A shallow drive omits additions that a later
@@ -537,143 +521,4 @@ func (database *Database) refreshInheritedPath(ctx context.Context, session ra.S
 		return err
 	}
 	return database.CacheInheritedProps(ctx, local, items)
-}
-
-func (database *Database) depthPruneCandidates(ctx context.Context, target string, depth svn.Depth) ([]string, error) {
-	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath, kind FROM NODES_CURRENT WHERE wc_id=? ORDER BY local_relpath`, database.wcID)
-	if err != nil {
-		return nil, sqlTargetError("query depth pruning candidates under", target, err)
-	}
-	defer func() { _ = rows.Close() }()
-	var result []string
-	for rows.Next() {
-		var relpath, kind string
-		if err = rows.Scan(&relpath, &kind); err != nil {
-			return nil, sqlTargetError("scan depth pruning candidate under", target, err)
-		}
-		if target != "" && relpath != target && !strings.HasPrefix(relpath, target+"/") {
-			continue
-		}
-		if depth == svn.DepthExclude || relpath != target && !withinDepth(target, relpath, depth, kind != svn.NodeDir.String()) {
-			result = append(result, relpath)
-		}
-	}
-	return result, sqlTargetError("iterate depth pruning candidates under", target, rows.Err())
-}
-
-// Update crops around edits; exclusion and resumed checkout require a clean subtree.
-func (database *Database) checkDepthPrune(ctx context.Context, target string, depth svn.Depth, preserve map[string]bool) error {
-	candidates, err := database.depthPruneCandidates(ctx, target, depth)
-	if err != nil || len(candidates) == 0 {
-		return err
-	}
-	removed := make(map[string]bool, len(candidates))
-	for _, relpath := range candidates {
-		removed[relpath] = true
-	}
-	return database.Status(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(target)), StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true, Verbose: true}, func(status *Status) error {
-		if depth != svn.DepthExclude && !removed[status.RelativePath] && !removed[svnpath.RelpathDirname(status.RelativePath)] {
-			return nil
-		}
-		if !status.FileExternal && status.NodeStatus == StatusNormal && status.TextStatus != StatusModified && status.PropertyStatus != StatusModified && !status.Conflicted {
-			return nil
-		}
-		if preserve == nil || status.FileExternal || status.Conflicted || status.NodeStatus == StatusObstructed || status.NodeStatus == StatusExternal {
-			return svn.NewError(svn.ErrClientModified, fmt.Sprintf("%s has local modifications", status.Path))
-		}
-		for name := status.RelativePath; name != "" && name != target; name = svnpath.RelpathDirname(name) {
-			preserve[name] = true
-		}
-		return nil
-	})
-}
-
-func (database *Database) pruneDepth(ctx context.Context, target string, depth svn.Depth, preserve map[string]bool, fn notify.Func) error {
-	candidates, err := database.depthPruneCandidates(ctx, target, depth)
-	candidates = slices.DeleteFunc(candidates, func(name string) bool { return preserve[name] })
-	if err != nil || len(candidates) == 0 && depth != svn.DepthImmediates {
-		return err
-	}
-	transaction, err := database.sql.BeginTx(ctx, nil)
-	if err != nil {
-		return sqlTargetError("begin depth pruning under", target, err)
-	}
-	defer func() { _ = transaction.Rollback() }()
-	if err = database.pruneDepthRows(ctx, transaction, target, depth, candidates); err != nil {
-		return err
-	}
-	if len(candidates) > 0 {
-		if err = database.removePrunedPaths(ctx, candidates); err != nil {
-			return err
-		}
-	}
-	if err = transaction.Commit(); err != nil {
-		return sqlTargetError("commit depth pruning under", target, err)
-	}
-	if fn != nil {
-		database.notifyPrunedPaths(candidates, fn)
-	}
-	return nil
-}
-
-func (database *Database) pruneDepthRows(ctx context.Context, transaction *sql.Tx, target string, depth svn.Depth, candidates []string) error {
-	for _, relpath := range candidates {
-		if _, err := transaction.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath); err != nil {
-			return sqlTargetError("delete pruned actual node", relpath, err)
-		}
-		if relpath == target && depth == svn.DepthExclude {
-			if _, err := transaction.ExecContext(ctx, `UPDATE NODES SET presence='excluded',depth=NULL,checksum=NULL,properties=NULL,translated_size=NULL,last_mod_time=NULL,changed_revision=NULL,changed_date=NULL,changed_author=NULL WHERE wc_id=? AND local_relpath=? AND op_depth=0`, database.wcID, target); err != nil {
-				return sqlTargetError("exclude working copy node", target, err)
-			}
-			continue
-		}
-		if _, err := transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath); err != nil {
-			return sqlTargetError("delete pruned working copy node", relpath, err)
-		}
-	}
-	if depth == svn.DepthImmediates {
-		if _, err := transaction.ExecContext(ctx, `UPDATE NODES SET depth='empty' WHERE wc_id=? AND op_depth=0 AND kind='dir' AND parent_relpath=?`, database.wcID, target); err != nil {
-			return sqlTargetError("reduce child directory depths under", target, err)
-		}
-	}
-	return nil
-}
-
-// Remove only versioned paths, children first. Never recurse into unknown content.
-func (database *Database) removePrunedPaths(ctx context.Context, candidates []string) error {
-	root, err := os.OpenRoot(database.wcRoot)
-	if err != nil {
-		return fmt.Errorf("open working copy %q for depth pruning: %w", database.wcRoot, err)
-	}
-	defer root.Close()
-	for _, relpath := range slices.Backward(candidates) {
-		if err = ctx.Err(); err != nil {
-			return err
-		}
-		if err = root.Remove(filepath.FromSlash(relpath)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove pruned working copy path %q: %w", relpath, err)
-		}
-	}
-	return nil
-}
-
-func (database *Database) notifyPrunedPaths(candidates []string, fn notify.Func) {
-	slices.SortFunc(candidates, func(left, right string) int { return cmp.Compare(len(left), len(right)) })
-	removed := candidates[:0]
-	for _, relpath := range candidates {
-		nested := false
-		for _, parent := range removed {
-			if len(relpath) > len(parent) && relpath[len(parent)] == '/' && strings.HasPrefix(relpath, parent) {
-				nested = true
-				break
-			}
-		}
-		if !nested {
-			removed = append(removed, relpath)
-		}
-	}
-	for _, relpath := range removed {
-		name := filepath.Join(database.wcRoot, filepath.FromSlash(relpath))
-		fn(notify.Notify{Action: notify.ActionUpdateDelete, Path: name})
-	}
 }

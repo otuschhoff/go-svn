@@ -98,6 +98,11 @@ func (client *Client) UpdateAt(ctx context.Context, targetPath string, operative
 	if skipped, skipErr := database.SkipsUpdate(ctx, targetPath, options); skipped || skipErr != nil {
 		return svn.InvalidRevnum, skipErr
 	}
+	if options.SetDepth != nil && *options.SetDepth != svn.DepthExclude {
+		if err = database.CropDepth(ctx, targetPath, *options.SetDepth, options.Notify); err != nil {
+			return svn.InvalidRevnum, err
+		}
+	}
 	if options.Started != nil {
 		options.Started()
 	}

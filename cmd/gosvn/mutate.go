@@ -334,7 +334,11 @@ func (cmd *command) updateTarget(ctx context.Context, target string, rev svn.Rev
 		if tool != "" && n.Action == notify.ActionUpdateUpdate && n.ContentState == 'C' {
 			conflicts = append(conflicts, n.Path)
 		}
-		if n.Action != notify.ActionSkip {
+		switch n.Action { //nolint:exhaustive // the other actions are part of the update
+		case notify.ActionSkip:
+		case notify.ActionCommitDeleted: // cropped before the update
+			cmd.updateChanged = true
+		default:
 			options.Started()
 		}
 		count(n)

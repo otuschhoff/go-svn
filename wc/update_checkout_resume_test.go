@@ -42,7 +42,6 @@ func TestCheckoutResumeDepthAndSettings(t *testing.T) {
 		want    svn.Code
 	}{
 		{UpdateOptions{StorePristine: &store}, svn.ErrWCDifferentStorePristine},
-		{UpdateOptions{Depth: svn.DepthEmpty}, svn.ErrClientModified},
 	} {
 		resumed, resumeErr := Checkout(ctx, session, root, 1, test.options)
 		if resumed != nil {
@@ -53,7 +52,7 @@ func TestCheckoutResumeDepthAndSettings(t *testing.T) {
 			t.Fatalf("resume error = %v, want %v", resumeErr, test.want)
 		}
 	}
-	db, err = Checkout(ctx, session, root, 1, UpdateOptions{Depth: svn.DepthUnknown})
+	db, err = Checkout(ctx, session, root, 1, UpdateOptions{Depth: svn.DepthEmpty}) // the edited file stays
 	if err != nil {
 		t.Fatal(err)
 	}

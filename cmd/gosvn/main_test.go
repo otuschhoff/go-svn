@@ -623,12 +623,16 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				}
 			case "safeCrop":
 				write(a, "edit")
-				if _, err := client.New(nil).Checkout(ctx, url, w, 1, wc.UpdateOptions{Depth: svn.DepthEmpty, Force: true}); !errors.Is(err, svn.ErrClientModified) {
+				if _, err := client.New(nil).Checkout(ctx, url, w, 1, wc.UpdateOptions{Depth: svn.DepthEmpty, Force: true}); err != nil {
 					t.Fatalf("forced crop: %v", err)
 				}
+				if data, _ := os.ReadFile(a); string(data) != "edit" { //nolint:gosec // the test names the file
+					t.Fatal("lost an edited file")
+				}
+				runCLI(t, "up", "--set-depth", "infinity", w)
 				write(a, "a\n")
 				write(a+".local", "unversioned")
-				if _, err := client.New(nil).Checkout(ctx, url, w, 1, wc.UpdateOptions{Depth: svn.DepthEmpty}); !errors.Is(err, svn.ErrClientModified) {
+				if _, err := client.New(nil).Checkout(ctx, url, w, 1, wc.UpdateOptions{Depth: svn.DepthEmpty}); err != nil {
 					t.Fatalf("unversioned crop: %v", err)
 				}
 				if data, _ := os.ReadFile(a + ".local"); string(data) != "unversioned" { //nolint:gosec // the test names the file
