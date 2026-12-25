@@ -1049,7 +1049,7 @@ func (database *Database) resolveDeleteConflicts(ctx context.Context, relpath st
 		return err
 	}
 	for _, p := range paths {
-		if err = database.ResolveWithChoice(ctx, p, ConflictWorking); err != nil {
+		if err = database.resolveWithChoice(ctx, p, ConflictWorking); err != nil {
 			return err
 		}
 	}

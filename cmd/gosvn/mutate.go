@@ -795,26 +795,37 @@ func (cmd *command) resolveTarget(ctx context.Context, target string, choice wc.
 			return false, err
 		}
 	}
-	descriptions, err := cmd.client.DescribeConflicts(ctx, target, depth)
-	if err != nil {
-		return false, err
-	}
 	failed := false
-	for _, d := range descriptions {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		ok, err := cmd.resolveOne(ctx, d.Path, choice)
+	seen := map[string]bool{}
+	for {
+		descriptions, err := cmd.client.DescribeConflicts(ctx, target, depth)
 		if err != nil {
 			return false, err
 		}
-		failed = failed || !ok
+		found := false
+		for _, d := range descriptions {
+			if seen[d.Path] {
+				continue
+			}
+			seen[d.Path], found = true, true
+			ok, err := cmd.resolveOne(ctx, d.Path, choice)
+			if err != nil {
+				return false, err
+			}
+			failed = failed || !ok
+		}
+		// Only mine-conflict raises new conflicts, on children moved out of the directory.
+		if !found || choice != wc.ConflictMineConflict {
+			return failed, nil
+		}
 	}
-	return failed, nil
 }
 
 // resolveOne reports false, after a warning, if the choice does not apply to the conflict.
 func (cmd *command) resolveOne(ctx context.Context, path string, choice wc.ConflictChoice) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	err := cmd.client.ResolveConflicts(ctx, path, svn.DepthEmpty, func(_ context.Context, d client.ConflictDescription) (wc.ConflictChoice, error) {
 		// Only the library can take a whole side of a tree conflict; that discards local changes.
 		if d.Tree && (choice == wc.ConflictMine || choice == wc.ConflictTheirs) {

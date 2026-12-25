@@ -239,7 +239,7 @@ func (database *Database) resolveRevertConflicts(ctx context.Context, conflicts 
 				return nil, err
 			}
 		}
-		if err := database.ResolveWithChoice(ctx, p, ConflictWorking); err != nil {
+		if err := database.resolveWithChoice(ctx, p, ConflictWorking); err != nil {
 			return nil, err
 		}
 	}
@@ -454,6 +454,15 @@ func (database *Database) Resolve(ctx context.Context, targetPath string) error 
 // ResolveWithChoice resolves text, property, and tree conflicts at targetPath
 // according to choice.
 func (database *Database) ResolveWithChoice(ctx context.Context, targetPath string, choice ConflictChoice) error {
+	if choice == ConflictWorking {
+		if err := database.breakHiddenMoves(ctx, targetPath); err != nil {
+			return err
+		}
+	}
+	return database.resolveWithChoice(ctx, targetPath, choice)
+}
+
+func (database *Database) resolveWithChoice(ctx context.Context, targetPath string, choice ConflictChoice) error {
 	info, err := database.InfoIncludingConflicts(ctx, targetPath)
 	if err != nil {
 		return err

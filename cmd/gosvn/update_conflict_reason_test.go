@@ -89,3 +89,34 @@ func TestResolveReplacedDirectoryFollowsMove(t *testing.T) {
 	runCLI(t, "resolve", "-R", "--accept=mine-conflict", "wc")
 	f.text("wc/trunk/e", "1\n2\n")
 }
+
+func TestResolveDeletedDirectoryWithMove(t *testing.T) {
+	setup := func(t *testing.T) mergeFixture {
+		f := newMergeFixture(t, map[string]string{"d/f": "1\n"})
+		runCLI(t, "co", f.u, "other")
+		runCLI(t, "mv", "wc/trunk/d/f", "wc/trunk/e")
+		runCLI(t, "rm", "wc/trunk/d")
+		f.write("other/trunk/d/f", "1\n2\n")
+		runCLI(t, "ci", "-mx", "other")
+		runCLI(t, "up", "--accept=postpone", "wc")
+		return f
+	}
+	t.Run("working breaks the move", func(t *testing.T) {
+		f := setup(t)
+		if got := runCLI(t, "resolve", "--accept=working", "wc/trunk/d"); !strings.Contains(got, "Breaking move with source path") {
+			t.Error(got)
+		}
+		if got := runCLI(t, "st", "wc"); strings.Contains(got, "moved") {
+			t.Error(got)
+		}
+		f.text("wc/trunk/e", "1\n")
+	})
+	t.Run("recursive mine-conflict updates the move", func(t *testing.T) {
+		f := setup(t)
+		runCLI(t, "resolve", "-R", "--accept=mine-conflict", "wc")
+		if got := runCLI(t, "st", "wc"); !strings.Contains(got, "moved to") || strings.Contains(got, "conflict") {
+			t.Error(got)
+		}
+		f.text("wc/trunk/e", "1\n2\n")
+	})
+}

@@ -53,6 +53,40 @@ func (conflict *Conflict) hidesMoves() bool {
 	return conflict.TreeReason == "deleted" || conflict.TreeReason == "replaced"
 }
 
+// breakHiddenMoves is svn_wc__conflict_tree_update_break_moved_away for a deleted or replaced directory: keeping the
+// working state leaves the update out of the moved children, so they cannot stay moves.
+func (db *Database) breakHiddenMoves(ctx context.Context, targetPath string) error {
+	info, err := db.InfoIncludingConflicts(ctx, targetPath)
+	if err != nil {
+		return err
+	}
+	conflict := info.Conflict
+	if info.Kind != svn.NodeDir || conflict == nil || !conflict.Tree || !conflict.hidesMoves() || conflict.TreeAction != "edited" || conflict.Operation == "merge" {
+		return nil
+	}
+	children, err := db.movedChildPaths(ctx, info.RelativePath)
+	if err != nil {
+		return err
+	}
+	for _, name := range children {
+		child, err := db.Info(ctx, filepath.Join(db.wcRoot, filepath.FromSlash(name)))
+		if err != nil {
+			return err
+		}
+		dst, err := db.localRelpath(child.MovedTo)
+		if err != nil {
+			return err
+		}
+		if err := db.breakUpdateMove(ctx, name, dst); err != nil {
+			return err
+		}
+		if db.callbacks != nil && db.callbacks.Notify != nil {
+			db.callbacks.Notify(notify.Notify{Action: notify.ActionMoveBroken, Path: child.Path, Kind: child.Kind})
+		}
+	}
+	return nil
+}
+
 // wc_db_update_move.c: raise conflicts on moves hidden by an enclosing delete.
 func (db *Database) movedChildren(ctx context.Context, root string, revision svn.Revnum, fn notify.Func) (bool, error) {
 	children, err := db.movedChildPaths(ctx, root)
@@ -88,7 +122,11 @@ func (db *Database) resolveMovedUpdate(ctx context.Context, victim *Info, breakM
 		return svn.ErrClientConflictOptionNotApplicable
 	}
 	if !breakMove && victim.Kind == svn.NodeDir && conflict.hidesMoves() && conflict.TreeAction == "edited" {
-		found, err := db.movedChildren(ctx, victim.RelativePath, victim.Revision, nil)
+		var fn notify.Func
+		if db.callbacks != nil {
+			fn = db.callbacks.Notify
+		}
+		found, err := db.movedChildren(ctx, victim.RelativePath, victim.Revision, fn)
 		if err != nil {
 			return err
 		}
@@ -156,13 +194,14 @@ func (db *Database) applyMovedUpdate(ctx context.Context, victim *Info, breakMov
 	return events, nil
 }
 
+// breakUpdateMove clears the source last, so that an interrupted resolution finds the move again.
 func (db *Database) breakUpdateMove(ctx context.Context, src, dst string) error {
-	_, err := db.sql.ExecContext(ctx, "UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND local_relpath=? AND moved_to=?", db.wcID, src, dst)
+	_, err := db.sql.ExecContext(ctx, "UPDATE NODES SET moved_here=NULL WHERE wc_id=? AND op_depth=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')", db.wcID, relpathDepth(dst), dst, descendantPattern(dst))
 	if err != nil {
-		return sqlTargetError("clear move source", src, err)
+		return sqlTargetError("clear move destination", dst, err)
 	}
-	_, err = db.sql.ExecContext(ctx, "UPDATE NODES SET moved_here=NULL WHERE wc_id=? AND op_depth=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')", db.wcID, relpathDepth(dst), dst, descendantPattern(dst))
-	return sqlTargetError("clear move destination", dst, err)
+	_, err = db.sql.ExecContext(ctx, "UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND local_relpath=? AND moved_to=?", db.wcID, src, dst)
+	return sqlTargetError("clear move source", src, err)
 }
 
 func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst string, emit notify.Func) error {
