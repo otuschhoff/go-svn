@@ -29,8 +29,13 @@ func TestMatchAtExactMaxDist(t *testing.T) {
 		t.Fatalf("match at exact maxDist = (%d, %d), want (>= %d, %d)", gotLen, gotDist, len(pattern), maxDist)
 	}
 
-	// Distance maxDist+1 must be rejected.
-	if rejLen, rejDist := m.match(2+maxDist, 1, 0); rejLen != 0 || rejDist != 0 {
+	// Distance maxDist+1 must be rejected even when the bytes at 2+maxDist
+	// match offset 1 identically.
+	farData := bytes.Clone(data)
+	copy(farData[2+maxDist:], pattern)
+	farMatcher := newMatcher(farData)
+	defer farMatcher.release()
+	if rejLen, rejDist := farMatcher.match(2+maxDist, 1, 0); rejLen != 0 || rejDist != 0 {
 		t.Fatalf("match at maxDist+1 = (%d, %d), want (0, 0)", rejLen, rejDist)
 	}
 
