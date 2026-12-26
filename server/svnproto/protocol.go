@@ -107,29 +107,38 @@ func failureCode(err error) svn.Code {
 	return code
 }
 
-// boundedSVNError walks up to limit unwrap hops looking for an *svn.Error or
-// bare svn.Code without risking an infinite loop on cyclic non-SVN wrappers.
+// boundedSVNError walks up to limit unwrap hops in left-first depth-first order
+// (matching errors.As), preferring *svn.Error over a bare svn.Code without
+// risking an infinite loop on cyclic non-SVN wrappers.
 func boundedSVNError(err error, limit int) (svn.Code, *svn.Error) {
-	queue := []error{err}
-	for steps := 0; len(queue) > 0 && steps < limit; steps++ {
-		cur := queue[0]
-		queue = queue[1:]
+	stack := []error{err}
+	var firstCode svn.Code
+	hasCode := false
+	for steps := 0; len(stack) > 0 && steps < limit; steps++ {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
 		if cur == nil {
 			continue
 		}
 		if e, ok := cur.(*svn.Error); ok { //nolint:errorlint // intentionally bounded non-recursive unwrap to guard against cyclic error chains
 			return e.Code, e
 		}
-		if code, ok := cur.(svn.Code); ok { //nolint:errorlint // intentionally bounded non-recursive unwrap to guard against cyclic error chains
-			return code, nil
+		if code, ok := cur.(svn.Code); ok && !hasCode { //nolint:errorlint // intentionally bounded non-recursive unwrap to guard against cyclic error chains
+			firstCode, hasCode = code, true
 		}
 		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
-			queue = append(queue, multi.Unwrap()...)
+			children := multi.Unwrap()
+			for i := len(children) - 1; i >= 0; i-- {
+				stack = append(stack, children[i])
+			}
 			continue
 		}
 		if next := errors.Unwrap(cur); next != nil {
-			queue = append(queue, next)
+			stack = append(stack, next)
 		}
+	}
+	if hasCode {
+		return firstCode, nil
 	}
 	return svn.ErrFSGeneral, nil
 }

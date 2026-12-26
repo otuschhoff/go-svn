@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"strings"
@@ -178,6 +179,35 @@ func TestFailureChainDepthLimitAndCodeSanitization(t *testing.T) {
 	}
 	if entries[1].List[0].Number != uint64(svn.ErrFSNotFound) || string(entries[1].List[1].String) != "child detail" {
 		t.Fatalf("entry[1] = (%d, %q), want (%d, %q)", entries[1].List[0].Number, entries[1].List[1].String, svn.ErrFSNotFound, "child detail")
+	}
+
+	// Joined errors must preserve left-first DFS precedence (wrapped primary
+	// beats later cleanup) and prefer *svn.Error over bare svn.Code.
+	primary := &svn.Error{Code: svn.ErrFSConflict, Message: "primary failure"}
+	cleanup := &svn.Error{Code: svn.ErrFSGeneral, Message: "cleanup failure"}
+	out.Reset()
+	if err = c.failure(errors.Join(fmt.Errorf("operation: %w", primary), cleanup)); err != nil {
+		t.Fatalf("failure(joined primary+cleanup): %v", err)
+	}
+	decoded, err = rasvn.NewReader(&out).Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decoded.List[1].List[0]; got.List[0].Number != uint64(svn.ErrFSConflict) || string(got.List[1].String) != "primary failure" {
+		t.Fatalf("joined primary = (%d, %q), want (%d, %q)", got.List[0].Number, got.List[1].String, svn.ErrFSConflict, "primary failure")
+	}
+
+	out.Reset()
+	explicit := &svn.Error{Code: svn.ErrFSConflict, Message: "explicit svn error"}
+	if err = c.failure(errors.Join(svn.ErrFSNotFound, explicit)); err != nil {
+		t.Fatalf("failure(joined bare code + *svn.Error): %v", err)
+	}
+	decoded, err = rasvn.NewReader(&out).Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decoded.List[1].List[0]; got.List[0].Number != uint64(svn.ErrFSConflict) || string(got.List[1].String) != "explicit svn error" {
+		t.Fatalf("joined *svn.Error preference = (%d, %q), want (%d, %q)", got.List[0].Number, got.List[1].String, svn.ErrFSConflict, "explicit svn error")
 	}
 }
 
