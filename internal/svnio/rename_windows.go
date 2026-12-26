@@ -18,7 +18,7 @@ const (
 // Rename atomically replaces to with from, retrying transient sharing errors.
 // libsvn_subr/io.c:92-138,4533-4614. Never unlink the destination first.
 func Rename(from, to string) error {
-	return RenameContext(context.Background(), from, to)
+	return renameWithDone(nil, nil, func() error { return renameOnce(from, to) })
 }
 
 // RenameContext atomically replaces to with from, retrying transient sharing
@@ -28,14 +28,17 @@ func RenameContext(ctx context.Context, from, to string) error {
 }
 
 func renameContext(ctx context.Context, attempt func() error) error {
-	var done <-chan struct{}
-	if ctx != nil {
-		done = ctx.Done()
+	if ctx == nil {
+		return renameWithDone(nil, nil, attempt)
 	}
+	return renameWithDone(ctx.Done(), ctx.Err, attempt)
+}
+
+func renameWithDone(done <-chan struct{}, ctxErr func() error, attempt func() error) error {
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
+		if ctxErr != nil {
+			if err := ctxErr(); err != nil {
 				return err
 			}
 		}
@@ -47,7 +50,7 @@ func renameContext(ctx context.Context, attempt func() error) error {
 		select {
 		case <-done:
 			timer.Stop()
-			return ctx.Err()
+			return ctxErr()
 		case <-timer.C:
 		}
 		delay = min(2*delay, maxWin32RetryDelay)
