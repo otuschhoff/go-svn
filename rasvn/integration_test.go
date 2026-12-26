@@ -33,20 +33,20 @@ func TestReadSessionAgainstSvnserve(t *testing.T) {
 	testutil.SkipUnlessIntegration(t)
 	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 	repository := filepath.Join(t.TempDir(), "repo")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svnadmin create: %v:\n%s", err, output)
 	}
 	dump, err := os.Open("../testdata/repos/basic.dump")
 	if err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command(svnadmin, "load", "--quiet", repository)
+	command := exec.Command(svnadmin, "load", "--quiet", repository) //nolint:gosec // integration test invokes local svn
 	command.Stdin = dump
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin load: %v:\n%s", err, output)
+	if output, loadErr := command.CombinedOutput(); loadErr != nil {
+		t.Fatalf("svnadmin load: %v:\n%s", loadErr, output)
 	}
-	if err := dump.Close(); err != nil {
-		t.Fatal(err)
+	if closeErr := dump.Close(); closeErr != nil {
+		t.Fatal(closeErr)
 	}
 	server := servers.StartSvnserve(t, repository, servers.SvnserveOptions{})
 	defer server.Close()
@@ -57,7 +57,7 @@ func TestReadSessionAgainstSvnserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	if corrected != server.URL {
 		t.Fatalf("corrected URL = %q, want %q", corrected, server.URL)
 	}
@@ -94,8 +94,8 @@ func TestReadSessionAgainstSvnserve(t *testing.T) {
 		t.Fatalf("root lock = %#v", lock)
 	}
 	var contents bytes.Buffer
-	if rev, _, err := session.GetFile(ctx, "trunk/README.txt", svn.InvalidRevnum, nil, true); err != nil || rev != revision {
-		t.Fatalf("props only: r%d: %v", rev, err)
+	if rev, _, fileErr := session.GetFile(ctx, "trunk/README.txt", svn.InvalidRevnum, nil, true); fileErr != nil || rev != revision {
+		t.Fatalf("props only: r%d: %v", rev, fileErr)
 	}
 	fileRevision, props, err := session.GetFile(ctx, "trunk/README.txt", svn.InvalidRevnum, &contents, true)
 	if err != nil {
@@ -131,21 +131,21 @@ func TestReadSessionAgainstSvnserve(t *testing.T) {
 		t.Fatalf("locks=%v error=%v", locks, err)
 	}
 	var listed []string
-	if err := session.List(ctx, "trunk", svn.InvalidRevnum, nil, svn.DepthInfinity, svn.DirentAll, func(path string, _ *svn.Dirent) error {
+	if listErr := session.List(ctx, "trunk", svn.InvalidRevnum, nil, svn.DepthInfinity, svn.DirentAll, func(path string, _ *svn.Dirent) error {
 		listed = append(listed, path)
 		return nil
-	}); err != nil {
-		t.Fatal(err)
+	}); listErr != nil {
+		t.Fatal(listErr)
 	}
 	if len(listed) != 2 {
 		t.Fatalf("listed paths = %v", listed)
 	}
 	var logs []*svn.LogEntry
-	if err := session.Log(ctx, ra.LogOptions{Paths: []string{"trunk"}, Start: 4, End: 1, DiscoverChangedPaths: true}, func(entry *svn.LogEntry) error {
+	if logErr := session.Log(ctx, ra.LogOptions{Paths: []string{"trunk"}, Start: 4, End: 1, DiscoverChangedPaths: true}, func(entry *svn.LogEntry) error {
 		logs = append(logs, entry)
 		return nil
-	}); err != nil {
-		t.Fatalf("log: %v\nsvnserve:\n%s", err, server.Output())
+	}); logErr != nil {
+		t.Fatalf("log: %v\nsvnserve:\n%s", logErr, server.Output())
 	}
 	if len(logs) != 4 || logs[0].Revision != 4 || len(logs[0].ChangedPaths) != 1 {
 		t.Fatalf("log entries = %#v", logs)
@@ -158,30 +158,30 @@ func TestReadSessionAgainstSvnserve(t *testing.T) {
 		t.Fatalf("locations = %v", locations)
 	}
 	var segments []ra.LocationSegment
-	if err := session.GetLocationSegments(ctx, "trunk/README.txt", 4, 4, 0, func(segment ra.LocationSegment) error {
+	if segErr := session.GetLocationSegments(ctx, "trunk/README.txt", 4, 4, 0, func(segment ra.LocationSegment) error {
 		segments = append(segments, segment)
 		return nil
-	}); err != nil {
-		t.Fatal(err)
+	}); segErr != nil {
+		t.Fatal(segErr)
 	}
 	if len(segments) == 0 || segments[0].Path != "trunk/README.txt" {
 		t.Fatalf("segments = %#v", segments)
 	}
 	var fileRevisions []svn.Revnum
-	if err := session.GetFileRevs(ctx, "trunk/README.txt", 1, 4, false, func(_ context.Context, revision ra.FileRevision) error {
+	if revsErr := session.GetFileRevs(ctx, "trunk/README.txt", 1, 4, false, func(_ context.Context, revision ra.FileRevision) error {
 		fileRevisions = append(fileRevisions, revision.Revision)
 		if revision.Delta != nil {
 			for {
-				if _, err := revision.Delta.NextWindow(); err == io.EOF {
+				if _, winErr := revision.Delta.NextWindow(); errors.Is(winErr, io.EOF) {
 					break
-				} else if err != nil {
-					return err
+				} else if winErr != nil {
+					return winErr
 				}
 			}
 		}
 		return nil
-	}); err != nil {
-		t.Fatal(err)
+	}); revsErr != nil {
+		t.Fatal(revsErr)
 	}
 	if len(fileRevisions) != 2 || fileRevisions[0] != 2 || fileRevisions[1] != 3 {
 		t.Fatalf("file revisions = %v", fileRevisions)
@@ -238,20 +238,20 @@ func TestMergeinfoAndInheritedPropsAgainstSvnserve(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			repository := filepath.Join(t.TempDir(), "repo")
-			if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
+			if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 				t.Fatalf("svnadmin create: %v:\n%s", err, output)
 			}
 			dump, err := os.Open(filepath.Join("../testdata/repos", test.dump))
 			if err != nil {
 				t.Fatal(err)
 			}
-			command := exec.Command(svnadmin, "load", "--quiet", repository)
+			command := exec.Command(svnadmin, "load", "--quiet", repository) //nolint:gosec // integration test invokes local svn
 			command.Stdin = dump
-			if output, err := command.CombinedOutput(); err != nil {
-				t.Fatalf("svnadmin load: %v:\n%s", err, output)
+			if output, loadErr := command.CombinedOutput(); loadErr != nil {
+				t.Fatalf("svnadmin load: %v:\n%s", loadErr, output)
 			}
-			if err := dump.Close(); err != nil {
-				t.Fatal(err)
+			if closeErr := dump.Close(); closeErr != nil {
+				t.Fatal(closeErr)
 			}
 			server := servers.StartSvnserve(t, repository, servers.SvnserveOptions{})
 			defer server.Close()
@@ -261,15 +261,15 @@ func TestMergeinfoAndInheritedPropsAgainstSvnserve(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer session.Close()
+			defer func() { _ = session.Close() }()
 			latest, err := session.LatestRevision(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if test.mergeinfo {
-				catalog, err := session.GetMergeinfo(ctx, []string{test.path}, latest, mergeinfo.InheritanceExplicit, true)
-				if err != nil || len(catalog) == 0 {
-					t.Fatalf("mergeinfo=%v error=%v", catalog, err)
+				catalog, mergeErr := session.GetMergeinfo(ctx, []string{test.path}, latest, mergeinfo.InheritanceExplicit, true)
+				if mergeErr != nil || len(catalog) == 0 {
+					t.Fatalf("mergeinfo=%v error=%v", catalog, mergeErr)
 				}
 				return
 			}
@@ -291,7 +291,7 @@ func TestReadSessionThroughTunnel(t *testing.T) {
 	testutil.SkipUnlessIntegration(t)
 	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 	repository := filepath.Join(t.TempDir(), "repo")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svnadmin create: %v:\n%s", err, output)
 	}
 	tunnel := servers.TunnelScript(t, repository)
@@ -302,7 +302,7 @@ func TestReadSessionThroughTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	if revision, err := session.LatestRevision(ctx); err != nil || revision != 0 {
 		t.Fatalf("latest revision=%d error=%v", revision, err)
 	}
@@ -315,7 +315,7 @@ func TestAuthenticatedReadSession(t *testing.T) {
 	testutil.SkipUnlessIntegration(t)
 	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 	repository := filepath.Join(t.TempDir(), "repo")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svnadmin create: %v:\n%s", err, output)
 	}
 	server := servers.StartSvnserve(t, repository, servers.SvnserveOptions{
@@ -333,7 +333,7 @@ func TestAuthenticatedReadSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	if revision, err := session.LatestRevision(ctx); err != nil || revision != 0 {
 		t.Fatalf("latest revision=%d error=%v", revision, err)
 	}
@@ -344,7 +344,7 @@ func TestWriteSessionAgainstSvnserve(t *testing.T) {
 	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 	svnClient := testutil.RequireTool(t, "svn", "GOSVN_SVN")
 	repository := filepath.Join(t.TempDir(), "repo")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svnadmin create: %v:\n%s", err, output)
 	}
 	if err := os.WriteFile(filepath.Join(repository, "hooks", "pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
@@ -363,93 +363,93 @@ func TestWriteSessionAgainstSvnserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	commitFile := func(message, content string, base svn.Revnum, lockTokens map[string]string) error {
-		editor, err := session.GetCommitEditor(ctx, svn.Props{"svn:log": []byte(message), "custom:commit": []byte("yes")}, lockTokens, false, nil)
-		if err != nil {
-			return err
+		editor, commitErr := session.GetCommitEditor(ctx, svn.Props{"svn:log": []byte(message), "custom:commit": []byte("yes")}, lockTokens, false, nil)
+		if commitErr != nil {
+			return commitErr
 		}
-		root, err := editor.OpenRoot(ctx, base)
-		if err != nil {
-			return err
+		root, commitErr := editor.OpenRoot(ctx, base)
+		if commitErr != nil {
+			return commitErr
 		}
 		var file delta.FileEditor
 		if base == 0 {
-			file, err = root.AddFile(ctx, "written.txt", nil)
+			file, commitErr = root.AddFile(ctx, "written.txt", nil)
 		} else {
-			file, err = root.OpenFile(ctx, "written.txt", base)
+			file, commitErr = root.OpenFile(ctx, "written.txt", base)
 		}
-		if err != nil {
-			return err
+		if commitErr != nil {
+			return commitErr
 		}
-		windows, err := file.ApplyTextDelta(ctx, nil)
-		if err != nil {
-			return err
+		windows, commitErr := file.ApplyTextDelta(ctx, nil)
+		if commitErr != nil {
+			return commitErr
 		}
-		if err := windows.Window(&delta.Window{TargetLength: len(content), Ops: []delta.Op{{Kind: delta.OpNew, Length: len(content)}}, NewData: []byte(content)}); err != nil {
-			return err
+		if commitErr = windows.Window(&delta.Window{TargetLength: len(content), Ops: []delta.Op{{Kind: delta.OpNew, Length: len(content)}}, NewData: []byte(content)}); commitErr != nil {
+			return commitErr
 		}
-		if err := windows.Close(); err != nil {
-			return err
+		if commitErr = windows.Close(); commitErr != nil {
+			return commitErr
 		}
 		checksum := svn.Sum(svn.ChecksumMD5, []byte(content))
-		if err := file.Close(ctx, &checksum); err != nil {
-			return err
+		if commitErr = file.Close(ctx, &checksum); commitErr != nil {
+			return commitErr
 		}
-		if err := root.Close(ctx); err != nil {
-			return err
+		if commitErr = root.Close(ctx); commitErr != nil {
+			return commitErr
 		}
 		return editor.CloseEdit(ctx)
 	}
 
-	if err := commitFile("created by go-svn", "first\n", 0, nil); err != nil {
-		t.Fatalf("initial commit: %v\nsvnserve:\n%s", err, server.Output())
+	if commitErr := commitFile("created by go-svn", "first\n", 0, nil); commitErr != nil {
+		t.Fatalf("initial commit: %v\nsvnserve:\n%s", commitErr, server.Output())
 	}
-	logOutput, err := exec.Command(svnClient, "log", "-v", "--xml", server.URL).CombinedOutput()
+	logOutput, err := exec.Command(svnClient, "log", "-v", "--xml", server.URL).CombinedOutput() //nolint:gosec // integration test invokes local svn
 	if err != nil || !bytes.Contains(logOutput, []byte("created by go-svn")) || !bytes.Contains(logOutput, []byte("/written.txt")) {
 		t.Fatalf("svn log -v --xml: %v:\n%s", err, logOutput)
 	}
-	if output, err := exec.Command(svnadmin, "verify", repository).CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin verify: %v:\n%s", err, output)
+	if output, verifyErr := exec.Command(svnadmin, "verify", repository).CombinedOutput(); verifyErr != nil { //nolint:gosec // integration test invokes local svn
+		t.Fatalf("svnadmin verify: %v:\n%s", verifyErr, output)
 	}
-	if err := session.ChangeRevProp(ctx, 1, "custom:reviewed", []byte("true"), nil, false); err != nil {
-		t.Fatal(err)
+	if propErr := session.ChangeRevProp(ctx, 1, "custom:reviewed", []byte("true"), nil, false); propErr != nil {
+		t.Fatal(propErr)
 	}
 	value, found, err := session.RevProp(ctx, 1, "custom:reviewed")
 	if err != nil || !found || string(value) != "true" {
 		t.Fatalf("changed revprop=%q found=%v error=%v", value, found, err)
 	}
 	var lock *svn.Lock
-	if err := session.Lock(ctx, map[string]svn.Revnum{"written.txt": 1}, "write test", false, func(_ string, value *svn.Lock, callbackErr error) error {
+	if lockErr := session.Lock(ctx, map[string]svn.Revnum{"written.txt": 1}, "write test", false, func(_ string, value *svn.Lock, callbackErr error) error {
 		lock = value
 		return callbackErr
-	}); err != nil || lock == nil {
-		t.Fatalf("lock=%#v error=%v", lock, err)
+	}); lockErr != nil || lock == nil {
+		t.Fatalf("lock=%#v error=%v", lock, lockErr)
 	}
-	if err := commitFile("locked update", "second\n", 1, map[string]string{"written.txt": lock.Token}); err != nil {
-		t.Fatalf("locked commit: %v", err)
+	if commitErr := commitFile("locked update", "second\n", 1, map[string]string{"written.txt": lock.Token}); commitErr != nil {
+		t.Fatalf("locked commit: %v", commitErr)
 	}
-	if got, err := session.GetLock(ctx, "written.txt"); err != nil || got != nil {
-		t.Fatalf("lock after commit=%#v error=%v", got, err)
+	if got, lockErr := session.GetLock(ctx, "written.txt"); lockErr != nil || got != nil {
+		t.Fatalf("lock after commit=%#v error=%v", got, lockErr)
 	}
 	lock = nil
-	if err := session.Lock(ctx, map[string]svn.Revnum{"written.txt": 2}, "unlock test", false, func(_ string, value *svn.Lock, callbackErr error) error {
+	if lockErr := session.Lock(ctx, map[string]svn.Revnum{"written.txt": 2}, "unlock test", false, func(_ string, value *svn.Lock, callbackErr error) error {
 		lock = value
 		return callbackErr
-	}); err != nil || lock == nil {
-		t.Fatalf("second lock=%#v error=%v", lock, err)
+	}); lockErr != nil || lock == nil {
+		t.Fatalf("second lock=%#v error=%v", lock, lockErr)
 	}
-	if err := session.Unlock(ctx, map[string]string{"written.txt": lock.Token}, false, nil); err != nil {
-		t.Fatal(err)
+	if unlockErr := session.Unlock(ctx, map[string]string{"written.txt": lock.Token}, false, nil); unlockErr != nil {
+		t.Fatal(unlockErr)
 	}
-	if got, err := session.GetLock(ctx, "written.txt"); err != nil || got != nil {
-		t.Fatalf("lock after unlock=%#v error=%v", got, err)
+	if got, lockErr := session.GetLock(ctx, "written.txt"); lockErr != nil || got != nil {
+		t.Fatalf("lock after unlock=%#v error=%v", got, lockErr)
 	}
 
 	hook := "#!/bin/sh\necho 'blocked by integration hook' >&2\nexit 1\n"
-	if err := os.WriteFile(filepath.Join(repository, "hooks", "pre-commit"), []byte(hook), 0o755); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(filepath.Join(repository, "hooks", "pre-commit"), []byte(hook), 0o755); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	err = commitFile("must fail", "third\n", 2, nil)
 	if !errors.Is(err, svn.ErrReposHookFailure) || !strings.Contains(err.Error(), "blocked by integration hook") {
@@ -464,7 +464,7 @@ func TestWriteConformanceAgainstSvnserve(t *testing.T) {
 	testutil.SkipUnlessIntegration(t)
 	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 	repository := filepath.Join(t.TempDir(), "repo")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svnadmin create: %v:\n%s", err, output)
 	}
 	if err := os.WriteFile(filepath.Join(repository, "hooks", "pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
@@ -487,7 +487,7 @@ func TestWriteConformanceAgainstSvnserve(t *testing.T) {
 		},
 		RootURL: strings.TrimSuffix(server.URL, "/"),
 	})
-	if output, err := exec.Command(svnadmin, "verify", repository).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnadmin, "verify", repository).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svnadmin verify: %v:\n%s", err, output)
 	}
 }
@@ -496,17 +496,17 @@ func TestUpdateAndReplayAgainstSvnserve(t *testing.T) {
 	testutil.SkipUnlessIntegration(t)
 	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 	repository := filepath.Join(t.TempDir(), "repo")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svnadmin create: %v:\n%s", err, output)
 	}
 	dump, err := os.Open("../testdata/repos/basic.dump")
 	if err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command(svnadmin, "load", "--quiet", repository)
+	command := exec.Command(svnadmin, "load", "--quiet", repository) //nolint:gosec // integration test invokes local svn
 	command.Stdin = dump
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("svnadmin load: %v:\n%s", err, output)
+	if output, loadErr := command.CombinedOutput(); loadErr != nil {
+		t.Fatalf("svnadmin load: %v:\n%s", loadErr, output)
 	}
 	_ = dump.Close()
 	server := servers.StartSvnserve(t, repository, servers.SvnserveOptions{})
@@ -518,18 +518,18 @@ func TestUpdateAndReplayAgainstSvnserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	checkout := delta.NewTreeBuilder()
 	reporter, err := session.DoUpdate(ctx, 2, "", svn.DepthInfinity, true, false, checkout)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reporter.SetPath(ctx, "", 0, svn.DepthInfinity, true, ""); err != nil {
-		t.Fatal(err)
+	if setErr := reporter.SetPath(ctx, "", 0, svn.DepthInfinity, true, ""); setErr != nil {
+		t.Fatal(setErr)
 	}
-	if err := reporter.FinishReport(ctx); err != nil {
-		t.Fatalf("finish checkout: %v\nsvnserve:\n%s", err, server.Output())
+	if finishErr := reporter.FinishReport(ctx); finishErr != nil {
+		t.Fatalf("finish checkout: %v\nsvnserve:\n%s", finishErr, server.Output())
 	}
 	trunk := checkout.Root().Children["trunk"]
 	if trunk == nil || string(trunk.Children["README.txt"].Content) != "go-svn fixture\n" || trunk.Children["run.sh"] == nil {
@@ -575,10 +575,10 @@ func TestUpdateAndReplayAgainstSvnserve(t *testing.T) {
 	}
 	for _, sendDeltas := range []bool{true, false} {
 		t.Run(fmt.Sprintf("reconstruct-replay-send-deltas-%v", sendDeltas), func(t *testing.T) {
-			assertReplayTrees(t, ctx, session, 4, sendDeltas)
+			assertReplayTrees(ctx, t, session, 4, sendDeltas)
 		})
 		t.Run(fmt.Sprintf("reconstruct-replay-range-send-deltas-%v", sendDeltas), func(t *testing.T) {
-			assertReplayRangeTrees(t, ctx, session, 4, sendDeltas)
+			assertReplayRangeTrees(ctx, t, session, 4, sendDeltas)
 		})
 	}
 
@@ -613,7 +613,7 @@ func TestUpdateAndReplayAgainstSvnserve(t *testing.T) {
 	}
 }
 
-func assertReplayRangeTrees(t *testing.T, ctx context.Context, session ra.Session, latest svn.Revnum, sendDeltas bool) {
+func assertReplayRangeTrees(ctx context.Context, t *testing.T, session ra.Session, latest svn.Revnum, sendDeltas bool) {
 	t.Helper()
 	expected := make(map[svn.Revnum]*delta.TreeNode, latest)
 	for revision := svn.Revnum(1); revision <= latest; revision++ {
@@ -654,7 +654,7 @@ func assertReplayRangeTrees(t *testing.T, ctx context.Context, session ra.Sessio
 			t.Fatalf("replay range omitted r%d", revision)
 		}
 		if !sendDeltas {
-			hydrateReplayTree(t, ctx, session, actualRoot, "", revision)
+			hydrateReplayTree(ctx, t, session, actualRoot, "", revision)
 		}
 		stripEntryProps(actualRoot)
 		if !reflect.DeepEqual(actualRoot, expected[revision]) {
@@ -678,7 +678,7 @@ func cloneReplayTree(t *testing.T, root *delta.TreeNode) *delta.TreeNode {
 	return &clone
 }
 
-func assertReplayTrees(t *testing.T, ctx context.Context, session ra.Session, latest svn.Revnum, sendDeltas bool) {
+func assertReplayTrees(ctx context.Context, t *testing.T, session ra.Session, latest svn.Revnum, sendDeltas bool) {
 	t.Helper()
 	actual := delta.NewTreeBuilder()
 	for revision := svn.Revnum(1); revision <= latest; revision++ {
@@ -691,7 +691,7 @@ func assertReplayTrees(t *testing.T, ctx context.Context, session ra.Session, la
 			t.Fatalf("replay r%d: %v", revision, err)
 		}
 		if !sendDeltas {
-			hydrateReplayTree(t, ctx, session, actual.Root(), "", revision)
+			hydrateReplayTree(ctx, t, session, actual.Root(), "", revision)
 		}
 		expected := delta.NewTreeBuilder()
 		reporter, err := session.DoUpdate(ctx, revision, "", svn.DepthInfinity, true, false, expected)
@@ -760,12 +760,12 @@ func stripEntryProps(node *delta.TreeNode) {
 	}
 }
 
-func hydrateReplayTree(t *testing.T, ctx context.Context, session ra.Session, node *delta.TreeNode, nodePath string, revision svn.Revnum) {
+func hydrateReplayTree(ctx context.Context, t *testing.T, session ra.Session, node *delta.TreeNode, nodePath string, revision svn.Revnum) {
 	t.Helper()
 	for name, child := range node.Children {
 		childPath := path.Join(nodePath, name)
 		if child.Kind == svn.NodeDir {
-			hydrateReplayTree(t, ctx, session, child, childPath, revision)
+			hydrateReplayTree(ctx, t, session, child, childPath, revision)
 			continue
 		}
 		var content bytes.Buffer

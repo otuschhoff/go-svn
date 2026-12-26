@@ -33,28 +33,28 @@ func TestSessionAgainstHTTPD(t *testing.T) {
 					svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 					root := t.TempDir()
 					readRepository := filepath.Join(root, "read")
-					if output, err := exec.Command(svnadmin, "create", readRepository).CombinedOutput(); err != nil {
+					if output, err := exec.Command(svnadmin, "create", readRepository).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 						t.Fatalf("svnadmin create: %v:\n%s", err, output)
 					}
 					dump, err := os.Open("../testdata/repos/basic.dump")
 					if err != nil {
 						t.Fatal(err)
 					}
-					command := exec.Command(svnadmin, "load", "--quiet", readRepository)
+					command := exec.Command(svnadmin, "load", "--quiet", readRepository) //nolint:gosec // integration test invokes local svn
 					command.Stdin = dump
-					if output, err := command.CombinedOutput(); err != nil {
-						t.Fatalf("svnadmin load: %v:\n%s", err, output)
+					if output, loadErr := command.CombinedOutput(); loadErr != nil {
+						t.Fatalf("svnadmin load: %v:\n%s", loadErr, output)
 					}
-					if err := dump.Close(); err != nil {
-						t.Fatal(err)
+					if closeErr := dump.Close(); closeErr != nil {
+						t.Fatal(closeErr)
 					}
 					writeRepository := filepath.Join(root, "write")
-					if output, err := exec.Command(svnadmin, "create", writeRepository).CombinedOutput(); err != nil {
-						t.Fatalf("svnadmin create: %v:\n%s", err, output)
+					if output, createErr := exec.Command(svnadmin, "create", writeRepository).CombinedOutput(); createErr != nil { //nolint:gosec // integration test invokes local svn
+						t.Fatalf("svnadmin create: %v:\n%s", createErr, output)
 					}
 					hook := filepath.Join(writeRepository, "hooks", "pre-revprop-change")
-					if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-						t.Fatal(err)
+					if writeErr := os.WriteFile(hook, []byte("#!/bin/sh\nexit 0\n"), 0o755); writeErr != nil {
+						t.Fatal(writeErr)
 					}
 					server := servers.StartHTTPD(t, root, servers.HTTPDOptions{Auth: authentication, TLS: tlsEnabled, BulkUpdates: bulk})
 					defer server.Close()
@@ -67,9 +67,9 @@ func TestSessionAgainstHTTPD(t *testing.T) {
 					}
 					open := func(rawURL string) func(*testing.T) ra.Session {
 						return func(t *testing.T) ra.Session {
-							session, _, err := ra.Open(t.Context(), rawURL, callbacks)
-							if err != nil {
-								t.Fatal(err)
+							session, _, openErr := ra.Open(t.Context(), rawURL, callbacks)
+							if openErr != nil {
+								t.Fatal(openErr)
 							}
 							return session
 						}
@@ -89,8 +89,8 @@ func TestSessionAgainstHTTPD(t *testing.T) {
 					})
 					writeURL := strings.TrimSuffix(server.URL, "/") + "/write"
 					conformance.RunWrites(t, conformance.WriteFixture{Open: open(writeURL), RootURL: writeURL})
-					if output, err := exec.Command(svnadmin, "verify", "--quiet", writeRepository).CombinedOutput(); err != nil {
-						t.Fatalf("svnadmin verify: %v:\n%s", err, output)
+					if output, verifyErr := exec.Command(svnadmin, "verify", "--quiet", writeRepository).CombinedOutput(); verifyErr != nil { //nolint:gosec // integration test invokes local svn
+						t.Fatalf("svnadmin verify: %v:\n%s", verifyErr, output)
 					}
 				})
 			}

@@ -5,6 +5,7 @@ package svnproto
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -37,7 +38,7 @@ func readFixture(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), "svnmucc", "-U", u, "--username", "alice", "-m", "seed",
+	cmd := exec.CommandContext(t.Context(), "svnmucc", "-U", u, "--username", "alice", "-m", "seed", //nolint:gosec // integration test invokes local svnmucc
 		"mkdir", "d", "propset", "inherited", "parent", "d", "mkdir", "d/sub", "propset", "private", "value", "d/sub",
 		"put", "small", "d/f", "propset", "p", "value", "d/f", "put", "large", "big")
 	cmd.Dir = root
@@ -57,7 +58,7 @@ func TestApacheReads(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer session.Close()
+			defer func() { _ = session.Close() }()
 			var result []any
 			record := func(values ...any) {
 				if err := values[len(values)-1]; err != nil {
@@ -104,8 +105,8 @@ func readServers(t *testing.T, s *Server) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go s.Serve(l)
-	t.Cleanup(func() { s.Shutdown(context.Background()) })
+	go func() { _ = s.Serve(l) }()
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 	return apache.URL + "repo", "svn://" + l.Addr().String() + "/repo"
 }
 
@@ -115,7 +116,7 @@ func compareCLI(t *testing.T, a, b, command string) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		args := append(strings.Fields(strings.ReplaceAll(command, "ROOT", root)), "--non-interactive", "--config-dir", t.TempDir())
-		cmd := exec.CommandContext(ctx, "svn", args...)
+		cmd := exec.CommandContext(ctx, "svn", args...) //nolint:gosec // integration test invokes local svn
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		out, err := cmd.Output()
@@ -219,7 +220,7 @@ func compareReadWire(t *testing.T, s *Server, command, user string) {
 		args, auth = []string{"-t", "--tunnel-user=" + user}, "( EXTERNAL ( 0: ) ) "
 	}
 	input := hello + auth + "( " + command + " ) ( get-latest-rev ( ) ) "
-	cmd := exec.CommandContext(t.Context(), "svnserve", append(args, "-r", s.Locator.Root)...)
+	cmd := exec.CommandContext(t.Context(), "svnserve", append(args, "-r", s.Locator.Root)...) //nolint:gosec // integration test invokes local svnserve
 	cmd.Stdin = strings.NewReader(input)
 	want, err := cmd.Output()
 	if err != nil {
@@ -236,7 +237,7 @@ func compareReadWire(t *testing.T, s *Server, command, user string) {
 	for i := 0; ; i++ {
 		x, ex := a.Decode()
 		y, ey := b.Decode()
-		if ex == io.EOF && ey == io.EOF && i >= 7 {
+		if errors.Is(ex, io.EOF) && errors.Is(ey, io.EOF) && i >= 7 {
 			break
 		}
 		if i == 5 && x.Kind == rasvn.ListKind && y.Kind == rasvn.ListKind {
@@ -252,8 +253,8 @@ func compareReadWire(t *testing.T, s *Server, command, user string) {
 func wireItem(item rasvn.Item) string {
 	var b bytes.Buffer
 	w := rasvn.NewWriter(&b)
-	w.Encode(item)
-	w.Flush()
+	_ = w.Encode(item)
+	_ = w.Flush()
 	return b.String()
 }
 

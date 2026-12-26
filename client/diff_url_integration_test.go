@@ -31,12 +31,13 @@ func diffServer(t *testing.T, repo *repos.Repository, transport, authz string) (
 	}
 	root := repo.URL()
 	instance := client.New(nil)
-	if strings.HasPrefix(transport, "dav") && os.Getenv("GOSVN_DOCKER") == "1" {
+	switch {
+	case strings.HasPrefix(transport, "dav") && os.Getenv("GOSVN_DOCKER") == "1":
 		server := servers.StartDockerServers(t, filepath.Dir(repo.Path()), servers.DockerOptions{AuthzFile: authz, DisableV2: transport == "dav"})
 		t.Cleanup(server.Close)
 		root = strings.TrimSuffix(server.HTTPURL, "/") + "/" + filepath.Base(repo.Path())
 		instance = login(server.Username, server.Password)
-	} else if strings.HasPrefix(transport, "dav") {
+	case strings.HasPrefix(transport, "dav"):
 		bulk := servers.BulkUpdatesOff
 		if transport == "dav-bulk" {
 			bulk = servers.BulkUpdatesOn
@@ -45,7 +46,7 @@ func diffServer(t *testing.T, repo *repos.Repository, transport, authz string) (
 		t.Cleanup(server.Close)
 		root = strings.TrimSuffix(server.URL, "/") + "/" + filepath.Base(repo.Path())
 		instance = login(server.Username, server.Password)
-	} else if transport != "file" {
+	case transport != "file":
 		access := servers.AccessRead
 		if transport == "authenticated" {
 			access = servers.AccessNone
@@ -55,11 +56,11 @@ func diffServer(t *testing.T, repo *repos.Repository, transport, authz string) (
 		root = strings.TrimSuffix(server.URL, "/")
 		if authz != "" {
 			conf := filepath.Join(repo.Path(), "conf", "svnserve.conf")
-			data, err := os.ReadFile(conf)
+			data, err := os.ReadFile(conf) //nolint:gosec // test repository path under t.TempDir()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = os.WriteFile(conf, append(data, []byte("authz-db = "+authz+"\n")...), 0o600); err != nil {
+			if err = os.WriteFile(conf, append(data, []byte("authz-db = "+authz+"\n")...), 0o600); err != nil { //nolint:gosec // test repository path under t.TempDir()
 				t.Fatal(err)
 			}
 		}
@@ -120,7 +121,7 @@ func TestURLDiff(t *testing.T) {
 						t.Fatal(err)
 					}
 					old, newURL := pair[0].Target[len(root):], pair[1].Target[len(root):]
-					cmd := exec.Command(tool, "diff", "--old", repo.URL()+old, "--new", repo.URL()+newURL)
+					cmd := exec.Command(tool, "diff", "--old", repo.URL()+old, "--new", repo.URL()+newURL) //nolint:gosec // integration test invokes local svn
 					cmd.Env = append(cmd.Environ(), "LC_ALL=en_US.UTF-8")
 					want, err := cmd.CombinedOutput()
 					if err != nil || !bytes.Equal(got.Bytes(), want) {
@@ -156,7 +157,7 @@ func TestURLDiff(t *testing.T) {
 					if tc.git {
 						args = append(args, "--git")
 					}
-					cmd := exec.Command(tool, args...)
+					cmd := exec.Command(tool, args...) //nolint:gosec // integration test invokes local svn
 					cmd.Env = append(cmd.Environ(), "LC_ALL=en_US.UTF-8")
 					want, err := cmd.CombinedOutput()
 					if err != nil || !bytes.Equal(got.Bytes(), want) {

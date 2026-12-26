@@ -159,7 +159,7 @@ func authzCommit(ctx context.Context, s ra.Session, url string, rev svn.Revnum, 
 	if err != nil {
 		return err
 	}
-	defer ed.AbortEdit(ctx)
+	defer func() { _ = ed.AbortEdit(ctx) }()
 	root, err := ed.OpenRoot(ctx, rev)
 	if err != nil {
 		return err

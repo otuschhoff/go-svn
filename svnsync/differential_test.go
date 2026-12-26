@@ -27,7 +27,7 @@ import (
 
 func command(t *testing.T, input []byte, tool string, args ...string) []byte {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), tool, args...)
+	cmd := exec.CommandContext(t.Context(), tool, args...) //nolint:gosec // integration test invokes local tool
 	cmd.Stdin = bytes.NewReader(input)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -53,7 +53,7 @@ func session(t *testing.T, url string, cb *ra.Callbacks) ra.Session {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
 
@@ -115,7 +115,7 @@ func TestDifferential(t *testing.T) {
 			for _, dump := range dumps {
 				name := filepath.Base(dump)
 				t.Run(name, func(t *testing.T) {
-					data, err := os.ReadFile(dump)
+					data, err := os.ReadFile(dump) //nolint:gosec // test fixture dump path
 					if err != nil {
 						t.Fatal(err)
 					}

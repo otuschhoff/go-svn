@@ -32,7 +32,7 @@ func TestCopyRootOracle(t *testing.T) {
 		}
 		run := func(tool string, args ...string) string {
 			t.Helper()
-			cmd := exec.Command(tool, args...)
+			cmd := exec.Command(tool, args...) //nolint:gosec // integration test invokes local svn tool
 			cmd.Stdin = strings.NewReader("modified")
 			out, err := cmd.CombinedOutput()
 			if err != nil {
@@ -74,12 +74,14 @@ func TestCopyRootOracle(t *testing.T) {
 				case 2:
 					check(root.ApplyText(ctx, "/branch/f", strings.NewReader("modified")))
 					check(root.MakeDir(ctx, "/other"))
+				case svn.InvalidRevnum:
+					t.Fatalf("unexpected invalid revnum")
 				}
 				_, err = txn.Commit(ctx, nil, false)
 				check(err)
 			}
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, "db/revs/0/3"))
+		raw, err := os.ReadFile(filepath.Join(dir, "db/revs/0/3")) //nolint:gosec // test repository path under t.TempDir()
 		check(err)
 		header := func(path string) string {
 			_, tail, ok := strings.Cut(string(raw), "cpath: "+path+"\n")
@@ -87,7 +89,7 @@ func TestCopyRootOracle(t *testing.T) {
 				t.Fatalf("missing %s node", path)
 			}
 			fields, _, _ := strings.Cut(tail, "\n\n")
-			for _, line := range strings.Split(fields, "\n") {
+			for line := range strings.SplitSeq(fields, "\n") {
 				if line == "" {
 					break
 				}

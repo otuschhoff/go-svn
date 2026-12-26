@@ -31,7 +31,7 @@ func TestTunnelScript(t *testing.T) {
 	svn := testutil.RequireTool(t, "svn", "GOSVN_SVN")
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, svn,
+	command := exec.CommandContext(ctx, svn, //nolint:gosec // integration test invokes local svn
 		"--non-interactive", "--no-auth-cache", "--config-dir", t.TempDir(),
 		"info", "svn+ssh://example.invalid/",
 	)
@@ -80,7 +80,7 @@ func createRepository(t testing.TB, parent, name string) string {
 	t.Helper()
 	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 	repository := filepath.Join(parent, name)
-	command := exec.Command(svnadmin, "create", "--fs-type", "fsfs", repository)
+	command := exec.Command(svnadmin, "create", "--fs-type", "fsfs", repository) //nolint:gosec // integration test invokes local svnadmin
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("svnadmin create: %v:\n%s", err, output)
 	}
@@ -100,7 +100,7 @@ func runSVNInfo(t testing.TB, repositoryURL, username, password string, trustCer
 	arguments = append(arguments, "info", repositoryURL)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, svn, arguments...)
+	command := exec.CommandContext(ctx, svn, arguments...) //nolint:gosec // integration test invokes local svn
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("svn info %s: %v:\n%s", repositoryURL, err, output)
