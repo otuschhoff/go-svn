@@ -21,7 +21,10 @@ import (
 	"github.com/otuschhoff/go-svn/internal/testutil/servers"
 )
 
-var reSVNErrorCode = regexp.MustCompile(`svn: E(\d{6}):`)
+var (
+	reSVNErrorCode = regexp.MustCompile(`svn: E(\d{6}):`)
+	reRFC3339Date  = regexp.MustCompile(`20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z`)
+)
 
 func (d *dualDAV) runSVN(t *testing.T, workDir, baseURL string, extraAuth []string, args ...string) (int, string, string) {
 	t.Helper()
@@ -404,7 +407,8 @@ func TestOraclePairwiseConfigMatrix(t *testing.T) {
 					t.Fatalf("canonicalize status (%s): %v", stErr, err)
 				}
 				_, logOut, _ := d.runSVN(t, "", baseURL, nil, "log", "-v", "--xml", "<URL>")
-				return stNorm, canonicalXML(t, []byte(logOut))
+				logNorm := reRFC3339Date.ReplaceAllString(canonicalXML(t, []byte(logOut)), "<TIMESTAMP>")
+				return stNorm, logNorm
 			}
 			apStatus, apLog := runMatrix(d.apacheURL)
 			goStatus, goLog := runMatrix(d.goURL)
