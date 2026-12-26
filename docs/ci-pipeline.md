@@ -10,26 +10,31 @@ findings.
 ## Triggers
 
 - **PR-only `main` (enforced via `Protect main` ruleset):** Direct pushes to `main` are blocked for everyone, including repository owners/admins (no bypass actors). Every change — including maintainer edits and post-merge cleanups — must merge through a pull request with all required status checks green and all review threads resolved, ensuring consistency and preventing other contributors from encountering a broken or unexpected `main` state.
-- Pull requests and pushes to `main` run the normal build and test jobs.
-- Pushes to `main` run the full scheduled-style static analysis set.
-- Scheduled runs execute the 14 configured fuzz targets.
+- Pull requests and pushes to `main` run the full Pure Go OS matrix, Go 1.27 forward-compatibility leg, race detector, full-tree static analysis, vulnerability scan, cross-compile, and integration harness.
+- Scheduled runs execute the 21 configured fuzz targets (kept in lockstep with [`scripts/fuzz-targets.txt`](../scripts/fuzz-targets.txt)), daily Apache SVN 1.15.0 conformance (`conformance.yml`), daily high-seed DAV oracle stress + weekly Apache official `cmdline` test suites (`apache-cmdline.yml`), and weekly OpenSSF Scorecard (`scorecard.yml`).
 - CodeQL runs via GitHub's managed Default setup (configured in repository Code
-  Security settings, without a custom workflow file) for pushes, pull requests,
-  and scheduled scans.
+  Security settings, without a custom workflow file) for Go, GitHub Actions, and
+  Python on pushes, pull requests, and scheduled scans.
 
 ## Test Jobs
 
 | Job | Purpose |
 | --- | --- |
-| Pure Go | Build and test on Linux, macOS, and Windows with `CGO_ENABLED=0` (with a Linux coverage total written to `$GITHUB_STEP_SUMMARY`); also verify selected compile/tag combinations. |
-| Race detector | Run the full unit suite with the race detector on Linux and cgo enabled. |
-| Static analysis | Check formatting (`gofmt`, `gofumpt`, `gci`), `go.mod`/`go.sum` integrity, GoReleaser configuration, GitHub Actions workflows (`actionlint`), `go vet`, `staticcheck`, and diff-based `golangci-lint`. |
-| Vulnerability scan | Run `govulncheck` across the module. |
-| Cross-compile | Build on Linux for `windows/arm64`. |
-| Integration | Install Apache Subversion and `mod_dav_svn`, then run the server integration harness. |
-| Fuzz | Run 14 scheduled fuzz targets for 10 minutes per target and upload `**/testdata/fuzz/**` crashers on failure. |
-| CodeQL | Analyze Go code for supported security and data-flow findings. |
-| OpenSSF Scorecard | Weekly supply-chain posture scan uploaded to GitHub Code Scanning. |
+| Pure Go (`pure-go`) | Build and test with `-shuffle=on` on Linux, macOS, and Windows with `CGO_ENABLED=0` (with a Linux coverage total written to `$GITHUB_STEP_SUMMARY`); also verify `gosvn_no_modernc` and `gosvn_no_ssh` build tags. |
+| Pure Go forward-compat (`go-next`) | Run `go test -shuffle=on` on Linux with the latest stable Go minor (`1.27.x`) to catch forward-compatibility regressions early while `1.26.x` remains the certified floor. |
+| Race detector (`race`) | Run the full unit suite with `-race -shuffle=on -count=1` on Linux with `CGO_ENABLED=1`. |
+| Static analysis (`lint`) | Check `go.mod`/`go.sum` integrity (`go mod verify`, `go mod tidy -diff`), GoReleaser configuration (`goreleaser check`), GitHub Actions workflows (`actionlint`), reachability (`deadcode -test -tags=integration`), formatting (`golangci-lint fmt --diff`), full-tree `golangci-lint` across Linux/macOS/Windows, and PR-diff integration test linting. Compiled tool binaries in `~/go/bin` are cached by OS, arch, Go minor, and pinned tool versions. |
+| Vulnerability scan (`vulnerability-scan`) | Run cached `govulncheck ./...` on the latest stable Go minor (`1.27.x`). |
+| Cross-compile (`cross-compile`) | Build on Linux for `windows/arm64` (`./...`) and `js/wasm` (`-tags gosvn_no_modernc ./fs/fsfs`). |
+| Integration (`integration`) | Install Apache Subversion and `mod_dav_svn`, then run the server integration harness and DAV oracle tests with `-count=1` (PR/push) or the full integration suite (scheduled/manual). |
+| Fuzz (`fuzz`) | Run all 21 scheduled fuzz targets from [`scripts/fuzz-targets.txt`](../scripts/fuzz-targets.txt) for 10 minutes per target and upload `**/testdata/fuzz/**` crashers on failure. |
+| Conformance (`conformance.yml`) | Daily/manual build of Apache Subversion (`1.15.0` default, cached by version) from official SHA-512-verified tarball + full differential parity and integration suite with `-count=1`. |
+| Apache cmdline (`apache-cmdline.yml`) | Weekly parity run of Apache Subversion's official Python `cmdline` test suite against `gosvn-httpd` (HTTPv2 and HTTPv1) and `gosvnserve`, plus daily high-seed DAV oracle stress (`GOSVN_ORACLE_SEEDS=25`). Uses the local composite action [`.github/actions/build-svn-cmdline-helpers`](../.github/actions/build-svn-cmdline-helpers/action.yml) to cache the sparse checkout and compiled C helpers. |
+| Release (`release.yml`) | Tag-triggered (`v*`) pure-Go cross-compiled release via GoReleaser v2 (`-trimpath` + `mod_timestamp` for reproducible archives), Syft SBOMs, SHA-256 checksums, and GitHub SLSA build provenance (`actions/attest-build-provenance`). |
+| CodeQL | Analyze Go, GitHub Actions, and Python code for security and data-flow findings. |
+| OpenSSF Scorecard (`scorecard.yml`) | Weekly supply-chain posture scan uploaded to GitHub Code Scanning. |
+| PR Guardrails (`pr-check.yml`) | Non-blocking PR check verifying a filled-in `## Objective`, preferred `< 100` touched files, and flagging recently hardened/optimized files for extra review care. |
+| Copilot Auto-Review (`copilot-auto-review.yml`) | Requests Copilot code review for allowlisted external contributor PRs via `pull_request_target` without checking out untrusted PR code (`permissions: {}`). |
 
 ## Build Tags and SQLite Backends
 
@@ -40,7 +45,7 @@ SQLite coverage in CI has three relevant configurations:
 | Configuration | CI coverage | Effect |
 | --- | --- | --- |
 | Default `modernc.org/sqlite` | Linux, macOS, and Windows Pure Go jobs | Registers the pure-Go SQLite driver for WC-NG and rep-cache databases. |
-| `gosvn_no_modernc` | Every Pure Go OS job: build all packages; targeted RA rep-cache tests | Excludes the default SQLite implementation and verifies that no implicit `sqlite` driver is registered. |
+| `gosvn_no_modernc` | Every Pure Go OS job + `js/wasm` cross-compile | Excludes the default SQLite implementation and verifies that no implicit `sqlite` driver is registered. |
 | Custom `database/sql` SQLite driver | Unit tests | Tests custom rep-cache and working-copy driver selection through the repository API; the custom driver is a test adapter, not a separate production dependency. |
 
 The registry distinguishes tags that are implemented in source from proposed
@@ -50,38 +55,47 @@ feature tags that appear in design documents.
 
 The Static analysis job runs these checks:
 
-1. `gofmt` formatting verification.
-2. `go mod verify` and `go mod tidy -diff`.
-3. GoReleaser configuration validation.
-4. `go vet ./...`.
-5. `staticcheck ./...` at the repository-pinned version.
-6. `golangci-lint`:
-   - Pull requests and pushes run diff-only lint with `only-new-issues: true`.
-   - Scheduled and manual runs compare against the previous commit (`HEAD~1`).
-7. `golangci-lint fmt --diff` (`gofumpt` + `gci` import grouping).
+1. `go mod verify` and `go mod tidy -diff`.
+2. GoReleaser configuration validation (`goreleaser check`).
+3. GitHub Actions workflow validation (`actionlint`).
+4. Whole-program dead-code check (`deadcode -test -tags=integration ./...`).
+5. `golangci-lint fmt --diff` (`gofumpt` + `gci` import grouping).
+6. Full-tree `golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...` across `GOOS=linux`, `GOOS=darwin`, and `GOOS=windows` (including `govet`, `staticcheck`, `gosec`, `depguard`, `prealloc`, `perfsprint`, `contextcheck`, and all allowlisted linters in [`.golangci.yml`](../.golangci.yml)).
+7. Pull-request diff lint with `--build-tags=integration --new-from-rev="origin/$BASE_REF"` (scheduled to promote to full-tree once integration-test lint cleanup lands).
 
 A separate offline configuration ([`.golangci-report.yml`](../.golangci-report.yml),
 run via `make lint-report`) is maintained for periodic heavyweight audits
 (including custom `nilaway` nil-flow analysis) and is not part of PR CI.
 
-A lightweight non-blocking workflow ([`.github/workflows/pr-check.yml`](../.github/workflows/pr-check.yml))
-also checks pull requests for a filled-in `## Objective` section and warns when
-touched files exceed the preferred `< 100` limit.
+## CI Policy Conformity Tests & Special Cases
 
-Diff-only lint depends on GitHub providing the pull-request patch. GitHub limits
-the patch API to about 300 changed files. When a patch exceeds that limit,
-patch retrieval can fail and tooling can fall back to full-tree lint, so focused
-pull requests are required for reliable PR lint. Keep pull requests preferably
-below 100 touched files.
+Automated conformity tests in [`internal/cipolicy/policy_test.go`](../internal/cipolicy/policy_test.go)
+run as part of `make check` (`go test ./...`) and fail CI if any of these
+invariants regress:
+
+- **SHA-pinned Actions:** Every external `uses:` reference in `.github/workflows/*.yml`, `.github/actions/*/action.yml`, and `.github/copilot-setup-steps.yml` must be pinned to a full 40-hex-character commit SHA with a `# v...` comment.
+- **Least-privilege permissions & checkout hygiene:** Every workflow declares top-level `permissions:` and every `actions/checkout` step sets `persist-credentials: false` so `GITHUB_TOKEN` is never left in `.git/config`.
+- **Explicit job timeouts:** Every job in every workflow declares `timeout-minutes` to prevent hung runs from consuming the 6-hour default runner limit.
+- **Tool version lockstep:** `GOLANGCI_LINT_VERSION`, `GOVULNCHECK_VERSION`, `ACTIONLINT_VERSION`, and `DEADCODE_VERSION` in [`Makefile`](../Makefile) must match both the `go install` commands and cache keys in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+- **Fuzz matrix lockstep:** [`scripts/fuzz-targets.txt`](../scripts/fuzz-targets.txt) and `.github/workflows/ci.yml`'s `fuzz` matrix must contain the exact same set of `Fuzz*` targets, and every target must exist in its package's `*_test.go` files.
+- **GoReleaser completeness & reproducibility:** Every `cmd/<name>` binary must be built by [`.goreleaser.yml`](../.goreleaser.yml) with `CGO_ENABLED=0`, `-trimpath`, `mod_timestamp`, SHA-256 `checksum`, and Syft `sboms`.
+- **Toolchain patch freshness:** Workflows must use explicit minor wildcards (`1.26.x` / `1.27.x` with `check-latest: true`) rather than `go-version-file: go.mod` (which would install unpatched `1.26.0`).
+
+Notable special cases documented inline in workflows:
+
+- **`svn_private_config.h` shim in `.github/actions/build-svn-cmdline-helpers`:** Apache Subversion's standalone C test helpers (`entries-dump`, `atomic-ra-revprop-change`, `wc-lock-tester`) include `svn_private_config.h`. Writing a minimal 4-macro shim avoids running Subversion's full autoconf `./configure` just to compile three helpers against Ubuntu's `libsvn-dev` headers.
+- **`go-next` vs. certified `1.26.x`:** Compatibility jobs certify one minor below latest stable (`1.26.x`), while `go-next`, `vulnerability-scan`, and `fuzz` run on the latest stable minor (`1.27.x`).
+- **Windows Defender exclusion & `RUNNER_TEMP` SSD redirection:** The Windows `pure-go` leg excludes runner/temp directories from Defender and redirects `TEMP`/`TMP` to `RUNNER_TEMP` to avoid slow network-attached `C:\` temp I/O.
 
 ## Go Toolchain Policy
 
 CI uses the newest patch release of one minor Go release below the latest stable
-release for normal build and test work. Tooling jobs may use a latest stable
-toolchain when they are not used to certify compatibility.
+release (`1.26.x`) for compatibility build, test, and release jobs, while
+`go-next`, `vulnerability-scan`, and `fuzz` run on the latest stable minor
+(`1.27.x`).
 
 When Go releases a newer stable minor, update:
 
 - `go.mod` if the project minimum or language/toolchain floor changes.
-- Setup-Go versions in CI and release workflows.
+- Setup-Go versions and tool cache keys in CI and release workflows.
 - This document and the release/development prerequisites.
