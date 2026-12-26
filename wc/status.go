@@ -244,12 +244,15 @@ func (database *Database) tryPureBaseStatus(ctx context.Context, targetRelpath s
 		return false, err
 	}
 	if !options.skipUnversioned {
-		relpaths := make([]string, len(rows))
-		for i := range rows {
-			relpaths[i] = rows[i].relpath
-		}
-		if len(database.missingByCase(ctx, relpaths)) != 0 {
-			return false, nil
+		missing, caseErr := database.missingByCase(ctx, func(yield func(string) bool) {
+			for i := range rows {
+				if !yield(rows[i].relpath) {
+					return
+				}
+			}
+		})
+		if caseErr != nil || len(missing) != 0 {
+			return false, caseErr
 		}
 	}
 	dirty, versionedSet, dirs := database.probeLeanStatusRows(ctx, rows, rootReposPath, targetRelpath, options)
@@ -519,13 +522,15 @@ func (database *Database) prepareStatusWalk(ctx context.Context, targetRelpath s
 	if parentInfo != nil {
 		cache.infos[parentInfo.RelativePath] = parentInfo
 	}
-	relpaths := make([]string, len(versionedInfos))
-	for i, info := range versionedInfos {
+	for _, info := range versionedInfos {
 		cache.infos[info.RelativePath] = info
-		relpaths[i] = info.RelativePath
 	}
 	if !options.skipUnversioned {
-		cache.missingByCase = database.missingByCase(ctx, relpaths)
+		var caseErr error
+		cache.missingByCase, caseErr = database.missingByCase(ctx, maps.Keys(cache.infos))
+		if caseErr != nil {
+			return nil, nil, caseErr
+		}
 	}
 	return versionedInfos, cache, nil
 }

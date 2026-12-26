@@ -152,6 +152,8 @@ type Database struct {
 	mu              sync.Mutex
 	hydrateMu       sync.Mutex
 	hydrateSessions map[string][]ra.Session
+	caseOnce        sync.Once
+	ignoresCase     bool      // The file system does; read it with ignoresFileCase.
 	newestFile      time.Time // The latest modification time that saveFileInfo recorded.
 }
 

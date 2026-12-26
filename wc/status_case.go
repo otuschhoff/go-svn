@@ -2,6 +2,7 @@ package wc
 
 import (
 	"context"
+	"iter"
 	"maps"
 	"os"
 	"path/filepath"
@@ -12,20 +13,27 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
-// missingByCase returns the relpaths that are missing on disk although Lstat finds a file:
-// a case-insensitive file system returns "readme" for "README". Like libsvn_wc/status.c, which
-// compares the names of directory entries. On other file systems it costs one Lstat.
-func (database *Database) missingByCase(ctx context.Context, relpaths []string) map[string]bool {
-	admin, err := os.Lstat(filepath.Join(database.wcRoot, adminDirName))
-	if err != nil {
-		return nil
-	}
-	upper, err := os.Lstat(filepath.Join(database.wcRoot, strings.ToUpper(adminDirName)))
-	if err != nil || !os.SameFile(admin, upper) {
-		return nil
+// ignoresFileCase reports whether the file system of the working copy finds "readme" for "README".
+func (database *Database) ignoresFileCase() bool {
+	database.caseOnce.Do(func() {
+		upper, err := os.Lstat(filepath.Join(database.wcRoot, strings.ToUpper(adminDirName)))
+		if err != nil {
+			return
+		}
+		admin, err := os.Lstat(filepath.Join(database.wcRoot, adminDirName))
+		database.ignoresCase = err == nil && os.SameFile(admin, upper)
+	})
+	return database.ignoresCase
+}
+
+// missingByCase returns the relpaths that are missing on disk although Lstat finds a file with a
+// name in other case. Like libsvn_wc/status.c, which compares the names of directory entries.
+func (database *Database) missingByCase(ctx context.Context, relpaths iter.Seq[string]) (map[string]bool, error) {
+	if !database.ignoresFileCase() {
+		return nil, nil
 	}
 	children := make(map[string][]string)
-	for _, relpath := range relpaths {
+	for relpath := range relpaths {
 		if relpath != "" {
 			parent := svnpath.RelpathDirname(relpath)
 			children[parent] = append(children[parent], relpath)
@@ -36,11 +44,14 @@ func (database *Database) missingByCase(ctx context.Context, relpaths []string) 
 	runParallel(ctx, len(parents), func(i int) {
 		found[i] = otherCaseOnly(filepath.Join(database.wcRoot, filepath.FromSlash(parents[i])), children[parents[i]])
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	missing := make(map[string]bool)
 	for _, relpath := range slices.Concat(found...) {
 		missing[relpath] = true
 	}
-	return missing
+	return missing, nil
 }
 
 // otherCaseOnly returns the relpaths whose name in dir is only spelled in another case.
