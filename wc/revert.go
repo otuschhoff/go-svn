@@ -125,7 +125,7 @@ func (database *Database) evaluateRevertPath(ctx context.Context, relpath, curre
 		}
 		return false, false, false, true, nil
 	}
-	if info.Schedule == ScheduleDelete && info.Conflict == nil && info.OperationDepth < relpathDepth(relpath) {
+	if info.Schedule == ScheduleDelete && info.Conflict == nil && info.OperationDepth < revertDepth(relpath, current, options) {
 		// Deleted with a directory above the target: only property edits, which older versions kept, can be reverted.
 		var edited bool
 		err = database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=? AND properties IS NOT NULL)`, database.wcID, current).Scan(&edited)
@@ -157,6 +157,15 @@ func (database *Database) checkRevertParent(ctx context.Context, targetPath, rel
 		return svn.NewError(svn.ErrWCInvalidOperationDepth, fmt.Sprintf("Can't revert '%s' without reverting parent", info.Path))
 	}
 	return nil
+}
+
+// revertDepth is the lowest operation depth that the revert of current removes.
+// A changelist filter reverts each node on its own, not as a part of the target.
+func revertDepth(relpath, current string, options RevertOptions) int {
+	if len(options.Changelists) != 0 {
+		relpath = current
+	}
+	return max(1, relpathDepth(relpath))
 }
 
 func hasPrefixDir(roots []string, current string) bool {
@@ -203,7 +212,7 @@ func (database *Database) classifyRevertTarget(ctx context.Context, relpath, p s
 	if err != nil {
 		return false, false, err
 	}
-	modified := st.NodeStatus != StatusNormal || st.PropertyStatus != StatusNormal || st.Conflicted || info.Copied && info.OperationDepth >= max(1, relpathDepth(relpath))
+	modified := st.NodeStatus != StatusNormal || st.PropertyStatus != StatusNormal || st.Conflicted || info.Copied && info.OperationDepth >= revertDepth(relpath, info.RelativePath, options)
 	if !modified && info.Kind == svn.NodeFile {
 		skip, modeChanged := checkRevertFileMode(p, info)
 		if skip {
@@ -310,11 +319,11 @@ func (database *Database) clearRevertedNodes(ctx context.Context, relpath string
 	}()
 	var addedPaths []string
 	copiedDirs := map[string]bool{}
-	minDepth := max(1, relpathDepth(relpath))
 	for _, current := range paths {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
+		minDepth := revertDepth(relpath, current, options)
 		kind, added, err := database.queryRevertAddedKind(ctx, current, minDepth, options.RemoveAdded)
 		if err != nil {
 			return nil, nil, err
