@@ -568,12 +568,18 @@ func shouldSendHTMLStatus(method string, status int, code svn.Code, copyTargetMi
 	return code == svn.ErrFSNotFound && method != "REPORT" && !copyTargetMissing
 }
 
+const noSuchRevision = "No such revision "
+
 func refineDAVErrorMessage(method string, q *request, e error, status int, code svn.Code, message string) (int, string) {
 	switch {
 	case code == svn.ErrUnsupportedFeature:
 		return status, "The requested report is unknown"
 	case code == svn.ErrFSNoSuchRevision:
-		return status, fmt.Sprintf("No such revision %d", q.rev)
+		// A report names a revision of its own, not that of the URL.
+		if e, ok := errors.AsType[*svn.Error](e); ok && strings.HasPrefix(e.Message, noSuchRevision) {
+			return status, e.Message
+		}
+		return status, fmt.Sprintf(noSuchRevision+"%d", q.rev)
 	case method == "COPY" && code == svn.ErrFSPathSyntax:
 		return http.StatusBadRequest, "Request specifies an invalid path."
 	case method == "REPORT":

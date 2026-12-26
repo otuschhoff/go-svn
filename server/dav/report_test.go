@@ -145,6 +145,21 @@ func TestReportEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("a missing revision is named in the error", func(t *testing.T) {
+		h := Handler{ParentPath: fixture(t)}
+		for _, tt := range [][3]string{
+			{"REPORT", "/basic/!svn/me", `<S:update-report xmlns:S="svn:"><S:src-path>/basic/trunk</S:src-path><S:target-revision>99</S:target-revision><S:entry rev="1"/></S:update-report>`},
+			{"REPORT", "/basic/!svn/me", `<S:log-report xmlns:S="svn:"><S:start-revision>99</S:start-revision><S:end-revision>99</S:end-revision><S:path></S:path></S:log-report>`},
+			{"GET", "/basic/!svn/rvr/99/trunk", ""},
+		} {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(tt[0], tt[1], strings.NewReader(tt[2])))
+			if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "\nNo such revision 99\n") {
+				t.Errorf("%s %s %s: %d %s", tt[0], tt[1], tt[2], w.Code, w.Body)
+			}
+		}
+	})
+
 	t.Run("list-report with creator-displayname caches authors and emits valid XML", func(t *testing.T) {
 		h := Handler{ParentPath: fixture(t)}
 		body := `<S:list-report xmlns:S="svn:" xmlns:D="DAV:">` +
