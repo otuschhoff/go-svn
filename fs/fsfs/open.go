@@ -116,36 +116,40 @@ type cachedRepoMeta struct {
 	cachePrefix string
 }
 
-func statFileStamp(filePath string) (fileStamp, error) {
-	info, err := os.Stat(filePath) //nolint:gosec // repository-internal metadata path
+func statFileStamp(root *os.Root, rel string) (fileStamp, error) {
+	info, err := root.Stat(rel)
 	if errors.Is(err, os.ErrNotExist) {
 		return fileStamp{}, nil
 	}
 	if err != nil {
-		return fileStamp{}, fmt.Errorf("stat %s: %w", filePath, err)
+		return fileStamp{}, fmt.Errorf("stat %s: %w", rel, err)
 	}
 	if !info.Mode().IsRegular() {
-		return fileStamp{}, fmt.Errorf("stat %s: not a regular file", filePath)
+		return fileStamp{}, fmt.Errorf("stat %s: not a regular file", rel)
 	}
 	return fileStamp{exists: true, modTime: info.ModTime().UnixNano(), size: info.Size()}, nil
 }
 
 func readRepoMetaStamps(absolute string) (repoMetaStamps, bool) {
+	root, err := os.OpenRoot(absolute)
+	if err != nil {
+		return repoMetaStamps{}, false
+	}
+	defer func() { _ = root.Close() }()
 	var s repoMetaStamps
-	var err error
-	if s.repoFormat, err = statFileStamp(filepath.Join(absolute, "format")); err != nil || !s.repoFormat.exists {
+	if s.repoFormat, err = statFileStamp(root, "format"); err != nil || !s.repoFormat.exists {
 		return repoMetaStamps{}, false
 	}
-	if s.fsType, err = statFileStamp(filepath.Join(absolute, "db", "fs-type")); err != nil || !s.fsType.exists {
+	if s.fsType, err = statFileStamp(root, "db/fs-type"); err != nil || !s.fsType.exists {
 		return repoMetaStamps{}, false
 	}
-	if s.dbFormat, err = statFileStamp(filepath.Join(absolute, "db", "format")); err != nil {
+	if s.dbFormat, err = statFileStamp(root, "db/format"); err != nil {
 		return repoMetaStamps{}, false
 	}
-	if s.fsfsConf, err = statFileStamp(filepath.Join(absolute, "db", "fsfs.conf")); err != nil {
+	if s.fsfsConf, err = statFileStamp(root, "db/fsfs.conf"); err != nil {
 		return repoMetaStamps{}, false
 	}
-	if s.uuid, err = statFileStamp(filepath.Join(absolute, "db", "uuid")); err != nil || !s.uuid.exists {
+	if s.uuid, err = statFileStamp(root, "db/uuid"); err != nil || !s.uuid.exists {
 		return repoMetaStamps{}, false
 	}
 	return s, true

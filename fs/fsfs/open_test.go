@@ -425,7 +425,12 @@ func TestOpenGoNilGuardsZeroAllocNumberAndRegularStamp(t *testing.T) {
 	}
 
 	// statFileStamp rejects non-regular paths (directories).
-	if _, stampErr := statFileStamp(t.TempDir()); stampErr == nil {
+	tmpRoot, rootErr := os.OpenRoot(t.TempDir())
+	if rootErr != nil {
+		t.Fatal(rootErr)
+	}
+	defer func() { _ = tmpRoot.Close() }()
+	if _, stampErr := statFileStamp(tmpRoot, "."); stampErr == nil {
 		t.Fatal("statFileStamp accepted a directory")
 	}
 
