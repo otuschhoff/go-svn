@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -52,7 +53,12 @@ func TestCancelUnlockSVN(t *testing.T) {
 			t.Errorf("serve: %v", serveErr)
 		}
 	})
-	dst, _, err := ra.Open(t.Context(), "svn://"+l.Addr().String()+"/repo", nil)
+	// Only the injected function can reach mirror.invalid.
+	var dials atomic.Int32
+	dst, _, err := ra.Open(t.Context(), "svn://mirror.invalid/repo", &ra.Callbacks{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		dials.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, network, l.Addr().String())
+	}})
 	check(t, err)
 	defer testutil.Close(t, dst)
 	m := mirror(t)
@@ -69,5 +75,8 @@ func TestCancelUnlockSVN(t *testing.T) {
 	check(t, readErr)
 	if _, ok := props[lock]; ok {
 		t.Fatalf("sync lock left after cancellation: %v", err)
+	}
+	if n := dials.Load(); n != 2 {
+		t.Fatalf("%d connections, want the session and the one that releases the lock", n)
 	}
 }

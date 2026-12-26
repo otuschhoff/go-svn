@@ -3,15 +3,19 @@ package rasvn
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 var errPolicy = errors.New("blocked by policy")
@@ -187,5 +191,76 @@ func TestDialContextIgnoredByTunnels(t *testing.T) {
 	})
 	if err != nil || tunnels != 1 {
 		t.Errorf("tunnel: %d calls, %v", tunnels, err)
+	}
+}
+
+func TestDialContextConcurrentSessions(t *testing.T) {
+	t.Parallel()
+	address, _ := listenGreeting(t)
+	var group sync.WaitGroup
+	for i := range 20 {
+		group.Go(func() {
+			host := fmt.Sprintf("host%d.invalid", i)
+			callbacks := &ra.Callbacks{DialContext: func(ctx context.Context, network, target string) (net.Conn, error) {
+				if target != host+":3690" {
+					t.Errorf("the dialer of %s got %s", host, target)
+				}
+				if i%2 == 1 {
+					return nil, errPolicy
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, address)
+			}}
+			session, _, err := ra.Open(t.Context(), "svn://"+host+"/repo", callbacks)
+			if refused := i%2 == 1; refused != errors.Is(err, errPolicy) || !refused && err != nil {
+				t.Errorf("%s: %v", host, err)
+			}
+			if err == nil {
+				_ = session.Close()
+			}
+		})
+	}
+	group.Wait()
+}
+
+type closeCounter struct {
+	net.Conn
+	closed *atomic.Int32
+}
+
+func (c closeCounter) Close() error {
+	c.closed.Add(1)
+	return c.Conn.Close()
+}
+
+func TestDialContextClosesConnection(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		greeting    string
+		cancelEarly bool // before the function returns its connection
+		want        error
+	}{
+		"canceled while dialing":    {"", true, context.Canceled},
+		"canceled while greeting":   {"", false, context.Canceled},
+		"malformed server greeting": {"( success ( 9 9 ( ) ( ) ) ) ", false, svn.ErrRASvnMalformedData},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		var closed atomic.Int32
+		_, _, err := ra.Open(ctx, "svn://name.invalid/repo", &ra.Callbacks{DialContext: func(context.Context, string, string) (net.Conn, error) {
+			local, remote := net.Pipe()
+			t.Cleanup(func() { _ = remote.Close() })
+			switch {
+			case tt.cancelEarly:
+				cancel()
+			case tt.greeting == "":
+				time.AfterFunc(10*time.Millisecond, cancel)
+			default:
+				go func() { _, _ = io.WriteString(remote, tt.greeting) }()
+			}
+			return closeCounter{local, &closed}, nil
+		}})
+		cancel()
+		if !errors.Is(err, tt.want) || closed.Load() != 1 {
+			t.Errorf("%s: %v, connection closed %d times", name, err, closed.Load())
+		}
 	}
 }
