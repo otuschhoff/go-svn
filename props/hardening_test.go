@@ -26,11 +26,15 @@ func TestExternalsRejectsEmptyQuotedFieldsAndNUL(t *testing.T) {
 		`^/repo "" local`,
 		`"" local`,
 		`^/repo ''`,
+		`^/repo ""''`,
 		"^/repo bad\x00target",
 	} {
 		if _, err := Canonicalize(Externals, []byte(bad), svn.NodeDir); err == nil {
 			t.Errorf("Canonicalize(svn:externals, %q) succeeded, want error", bad)
 		}
+	}
+	if _, err := Canonicalize(Externals, []byte(`^/repo ""'vendor dir'`), svn.NodeDir); err != nil {
+		t.Fatalf("Canonicalize adjacent quoted external target failed: %v", err)
 	}
 	if err := validateExternalLocalPath("dir\x00sub"); err == nil {
 		t.Fatal("validateExternalLocalPath accepted NUL byte")

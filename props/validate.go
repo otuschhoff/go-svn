@@ -406,7 +406,7 @@ func splitPropExternalFields(line string) ([]string, error) {
 			quote = 0
 		case quote != 0:
 			field.WriteRune(ch)
-		case !inField && (ch == '\'' || ch == '"'):
+		case field.Len() == 0 && (ch == '\'' || ch == '"'):
 			quote = ch
 			inField = true
 		case unicode.IsSpace(ch):

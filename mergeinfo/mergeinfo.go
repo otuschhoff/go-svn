@@ -523,7 +523,7 @@ func combineNormalized(first, second Rangelist, predicate func(bool, bool, bool,
 	}
 	slices.Sort(boundaries)
 	unique := slices.Compact(boundaries)
-	result := make(Rangelist, 0, max(len(first), len(second)))
+	var result Rangelist
 	idxA, idxB := 0, 0
 	for index := 0; index+1 < len(unique); index++ {
 		start, end := unique[index], unique[index+1]

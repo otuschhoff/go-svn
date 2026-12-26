@@ -24,15 +24,20 @@ func TestParseRejectsNULAndInvalidUTF8Paths(t *testing.T) {
 func TestAppendRangelistExtremeBoundariesNoOverflow(t *testing.T) {
 	t.Parallel()
 	// Ensure math.MinInt64 / math.MaxInt64 endpoints do not wrap signed subtraction.
-	cases := []Rangelist{
-		{{Start: math.MinInt64, End: math.MinInt64 + 1, Inheritable: true}},
-		{{Start: math.MinInt64 + 1, End: math.MinInt64, Inheritable: true}},
-		{{Start: math.MaxInt64 - 1, End: math.MaxInt64, Inheritable: true}},
-		{{Start: math.MaxInt64, End: math.MaxInt64 - 1, Inheritable: false}},
+	cases := []struct {
+		rl   Rangelist
+		want string
+	}{
+		{Rangelist{{Start: math.MinInt64, End: math.MinInt64 + 1, Inheritable: true}}, "-9223372036854775807"},
+		{Rangelist{{Start: math.MinInt64 + 1, End: math.MinInt64, Inheritable: true}}, "--9223372036854775807"},
+		{Rangelist{{Start: math.MaxInt64 - 1, End: math.MaxInt64, Inheritable: true}}, "9223372036854775807"},
+		{Rangelist{{Start: math.MaxInt64, End: math.MaxInt64 - 1, Inheritable: false}}, "-9223372036854775807*"},
+		{Rangelist{{Start: math.MaxInt64, End: math.MinInt64, Inheritable: true}}, "9223372036854775807--9223372036854775807"},
+		{Rangelist{{Start: math.MinInt64, End: math.MaxInt64, Inheritable: true}}, "-9223372036854775807-9223372036854775807"},
 	}
-	for _, rl := range cases {
-		if got := rl.String(); got == "" {
-			t.Errorf("Rangelist(%+v).String() returned empty string", rl)
+	for _, tc := range cases {
+		if got := tc.rl.String(); got != tc.want {
+			t.Errorf("Rangelist(%+v).String() = %q, want %q", tc.rl, got, tc.want)
 		}
 	}
 }
