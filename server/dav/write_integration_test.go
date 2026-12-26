@@ -304,3 +304,56 @@ func TestApacheCommit(t *testing.T) {
 		}
 	}
 }
+
+// TestHTTPv1ImportAndSpecialPathsCLI verifies two Apache cmdline basic_tests.py
+// scenarios directly against gosvn-httpd with the native svn CLI:
+//  1. `svn import` into an empty r0 repository over HTTPv1 (DisableV2: true),
+//     which sends `CHECKOUT /!svn/vcc/default` with `<D:apply-to-version/>`.
+//  2. `svn mkdir` of special folder names containing colons and backslashes
+//     (`c:hi`, `c:\hi` as in Apache basic_tests.py 38).
+func TestHTTPv1ImportAndSpecialPathsCLI(t *testing.T) {
+	svnBin, err := exec.LookPath("svn")
+	if err != nil {
+		t.Skip("svn not installed")
+	}
+	svnadminBin, err := exec.LookPath("svnadmin")
+	if err != nil {
+		t.Skip("svnadmin not installed")
+	}
+	root := t.TempDir()
+	repo := filepath.Join(root, "r")
+	if out, createErr := exec.CommandContext(t.Context(), svnadminBin, "create", repo).CombinedOutput(); createErr != nil { //nolint:gosec // integration test invokes local svnadmin
+		t.Fatalf("svnadmin create: %v\n%s", createErr, out)
+	}
+	srv := httptest.NewServer(&Handler{ParentPath: root, DisableV2: true})
+	t.Cleanup(srv.Close)
+
+	importDir := filepath.Join(t.TempDir(), "tree")
+	if err := os.MkdirAll(filepath.Join(importDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(importDir, "sub", "file.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runSVN := func(args ...string) string {
+		t.Helper()
+		full := append([]string{"--non-interactive", "--no-auth-cache"}, args...)
+		out, runErr := exec.CommandContext(t.Context(), svnBin, full...).CombinedOutput() //nolint:gosec // integration test invokes local svn
+		if runErr != nil {
+			t.Fatalf("svn %v: %v\n%s", full, runErr, out)
+		}
+		return string(out)
+	}
+
+	baseURL := srv.URL + "/r"
+	runSVN("import", "-m", "initial import over HTTPv1", importDir, baseURL)
+	runSVN("mkdir", "-m", "colon folder", baseURL+"/c:hi")
+	runSVN("mkdir", "-m", "backslash folder", baseURL+"/c:%5Chi")
+	listing := runSVN("ls", baseURL)
+	for _, want := range []string{"sub/", "c:hi/", `c:\hi/`} {
+		if !strings.Contains(listing, want) {
+			t.Errorf("svn ls missing %q:\n%s", want, listing)
+		}
+	}
+}

@@ -46,4 +46,31 @@ func TestSVNKitDAV(t *testing.T) {
 	if got := do("GET", "/trunk/new", "", 200).Body.String(); got != "test" {
 		t.Fatal(got)
 	}
+
+	// HTTPv1 CHECKOUT on /!svn/vcc/default with <D:apply-to-version/> checks out
+	// the youngest baseline (used by ra_serf during `svn import` over HTTPv1).
+	const actVCC = "/!svn/act/vcc-test"
+	const checkoutNoApply = `<checkout xmlns="DAV:"><activity-set><href>/basic` + actVCC + `</href></activity-set></checkout>`
+	const checkoutApply = `<checkout xmlns="DAV:"><activity-set><href>/basic` + actVCC + `</href></activity-set><apply-to-version/></checkout>`
+	do("MKACTIVITY", actVCC, "", 201)
+	do("CHECKOUT", "/!svn/vcc/default", checkoutNoApply, 405)
+	w = do("CHECKOUT", "/!svn/vcc/default", checkoutApply, 201)
+	if got := w.Header().Get("Location"); got != "http://example.com/basic/!svn/wbl/vcc-test/5" {
+		t.Fatalf("CHECKOUT vcc Location = %q, want .../!svn/wbl/vcc-test/5", got)
+	}
+	do("DELETE", actVCC, "", 204)
+
+	// Special path names with colons and backslashes (Apache basic_tests.py 38).
+	h.DisableV2 = false
+	postReq := httptest.NewRequest("POST", "/basic/!svn/me", strings.NewReader("( create-txn )"))
+	postReq.Header.Set("Content-Type", "application/vnd.svn-skel")
+	pw := httptest.NewRecorder()
+	h.ServeHTTP(pw, postReq)
+	if pw.Code != 201 {
+		t.Fatalf("POST /!svn/me: got %d, want 201: %s", pw.Code, pw.Body)
+	}
+	txn := pw.Header().Get("SVN-Txn-Name")
+	do("MKCOL", "/!svn/txr/"+txn+"/c:hi", "", 201)
+	do("MKCOL", "/!svn/txr/"+txn+"/c%3A%5Chi", "", 201)
+	do("DELETE", "/!svn/txn/"+txn, "", 204)
 }

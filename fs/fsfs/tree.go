@@ -805,8 +805,13 @@ func cloneNode(n NodeRevision) NodeRevision {
 	return n
 }
 
+// cleanPath normalizes an FSFS repository path. Like Apache's
+// libsvn_fs/fs-loader.c:path_valid, repository paths are POSIX-style UTF-8
+// paths separated only by '/'; backslashes are valid literal filename
+// characters (e.g. Apache basic_tests.py 38: "c:\hi"), while NUL bytes and
+// ".." root escapes are rejected.
 func cleanPath(value string) (string, error) {
-	if strings.ContainsRune(value, '\x00') || strings.Contains(value, "\\") {
+	if strings.ContainsRune(value, '\x00') {
 		return "", svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("invalid filesystem path %q", value))
 	}
 	cleaned := path.Clean("/" + strings.TrimPrefix(value, "/"))

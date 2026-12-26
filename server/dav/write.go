@@ -344,12 +344,13 @@ func (q *request) created() {
 // mod_dav_svn/version.c:596-794. CHECKOUT selects a working URL; the
 // transaction belongs to the activity, not to the HTTP connection.
 func (q *request) checkout() error {
-	if q.kind != "ver" && q.kind != "bln" {
+	if q.kind != "ver" && q.kind != "bln" && q.kind != "vcc" {
 		return httpError(http.StatusMethodNotAllowed)
 	}
 	var body struct {
-		XMLName xml.Name `xml:"DAV: checkout"`
-		Href    []string `xml:"DAV: activity-set>href"`
+		XMLName        xml.Name  `xml:"DAV: checkout"`
+		Href           []string  `xml:"DAV: activity-set>href"`
+		ApplyToVersion *struct{} `xml:"DAV: apply-to-version"`
 	}
 	if decodeErr := q.decode(&body); decodeErr != nil || len(body.Href) != 1 {
 		if _, ok := errors.AsType[*http.MaxBytesError](decodeErr); ok {
@@ -357,14 +358,21 @@ func (q *request) checkout() error {
 		}
 		return svn.ErrIncorrectParams
 	}
+	// mod_dav_svn/version.c:663-678: CHECKOUT on the VCC (/!svn/vcc/default)
+	// requires <D:apply-to-version/> and checks out the youngest baseline.
+	if q.kind == "vcc" && body.ApplyToVersion == nil {
+		return httpError(http.StatusMethodNotAllowed)
+	}
 	a, err := q.target(strings.TrimSpace(body.Href[0]))
 	if err != nil || a.kind != "act" {
 		return svn.ErrIncorrectParams
 	}
 	v := q.rev
 	q.id = a.id
-	if q.kind == "bln" {
-		if v != q.youngest {
+	if q.kind == "bln" || q.kind == "vcc" {
+		if q.kind == "vcc" {
+			v = q.youngest
+		} else if v != q.youngest {
 			sendError(q.w, http.StatusConflict, svn.ErrApmodBadBaseline, "The specified baseline is not the latest baseline, so it may not be checked out")
 			return nil
 		}

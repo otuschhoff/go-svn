@@ -50,8 +50,9 @@ jobs:
         run: |
           git clone --depth 1 --branch "$SVN_TAG" --filter=blob:none --sparse \
             https://github.com/apache/subversion.git "$RUNNER_TEMP/subversion"
-          git -C "$RUNNER_TEMP/subversion" sparse-checkout set subversion/tests/cmdline subversion/include subversion/libsvn_wc
+          git -C "$RUNNER_TEMP/subversion" sparse-checkout set subversion/tests/cmdline subversion/tests/libsvn_wc subversion/include subversion/libsvn_wc
           CMDLINE_DIR="$RUNNER_TEMP/subversion/subversion/tests/cmdline"
+          WCTEST_DIR="$RUNNER_TEMP/subversion/subversion/tests/libsvn_wc"
           cat > "$RUNNER_TEMP/subversion/subversion/svn_private_config.h" <<'EOF'
           #ifndef SVN_PRIVATE_CONFIG_H
           #define SVN_PRIVATE_CONFIG_H
@@ -68,6 +69,10 @@ jobs:
             -I"$RUNNER_TEMP/subversion/subversion" -I"$RUNNER_TEMP/subversion/subversion/include" \
             "$CMDLINE_DIR/atomic-ra-revprop-change.c" -o "$CMDLINE_DIR/atomic-ra-revprop-change" \
             -lsvn_ra-1 -lsvn_subr-1 -lapr-1
+          gcc -O2 -I/usr/include/subversion-1 -I/usr/include/apr-1.0 \
+            -I"$RUNNER_TEMP/subversion/subversion" -I"$RUNNER_TEMP/subversion/subversion/include" \
+            "$WCTEST_DIR/wc-lock-tester.c" -o "$WCTEST_DIR/wc-lock-tester" \
+            -lsvn_wc-1 -lsvn_subr-1 -lapr-1
 
       - name: Run Apache cmdline tests against gosvn-httpd
         env:
