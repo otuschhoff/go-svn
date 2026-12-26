@@ -405,7 +405,7 @@ func TestNilReceiversNilContextsAndNilCredentials(t *testing.T) {
 	_ = editor.AbortEdit(ctx)
 }
 
-func TestReplayRangeMaxInt64DoesNotWrapAround(t *testing.T) {
+func TestReplayRangeMaxInt64ReturnsNoSuchRevision(t *testing.T) {
 	ctx := t.Context()
 	repo, err := repos.Open(ctx, extractFixture(t, 8))
 	if err != nil {
