@@ -160,42 +160,71 @@ func hasJobTimeout(jobLines []string) bool {
 }
 
 // parseStepWith parses the `with:` mapping belonging exclusively to the step
-// whose `uses:` appears at lines[usesIdx].
+// containing `uses:` at lines[usesIdx], regardless of whether `with:` appears
+// before or after `uses:`.
 func parseStepWith(lines []string, usesIdx int) map[string]string {
-	usesLine := lines[usesIdx]
-	trimmedUses := strings.TrimLeft(usesLine, " ")
-	stepIndent := lineIndent(usesLine)
-	if strings.HasPrefix(trimmedUses, "- ") {
-		stepIndent += 2
-	}
+	stepStart, itemIndent, stepIndent := findStepStart(lines, usesIdx)
 	result := make(map[string]string)
 	inWith := false
 	withIndent := -1
-	for j := usesIdx + 1; j < len(lines); j++ {
+	for j := stepStart; j < len(lines); j++ {
 		line := lines[j]
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 		indent := lineIndent(line)
-		if indent < stepIndent || (indent == stepIndent && strings.HasPrefix(trimmed, "- ")) {
+		if j > stepStart && (indent < stepIndent || (indent == itemIndent && strings.HasPrefix(trimmed, "- "))) {
 			break
 		}
+		effective := trimmed
+		effectiveIndent := indent
+		if j == stepStart && strings.HasPrefix(trimmed, "- ") {
+			effective = strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+			effectiveIndent = stepIndent
+		}
 		if !inWith {
-			if indent == stepIndent && trimmed == "with:" {
+			if effectiveIndent == stepIndent && effective == "with:" {
 				inWith = true
-				withIndent = indent
+				withIndent = effectiveIndent
 			}
 			continue
 		}
-		if indent <= withIndent {
-			break
+		if effectiveIndent <= withIndent {
+			inWith = false
+			continue
 		}
-		if k, v, ok := strings.Cut(trimmed, ":"); ok {
+		if k, v, ok := strings.Cut(effective, ":"); ok {
 			result[strings.TrimSpace(k)] = unquoteYAMLValue(v)
 		}
 	}
 	return result
+}
+
+func findStepStart(lines []string, usesIdx int) (int, int, int) {
+	usesLine := lines[usesIdx]
+	indent := lineIndent(usesLine)
+	if strings.HasPrefix(strings.TrimLeft(usesLine, " "), "- ") {
+		return usesIdx, indent, indent + 2
+	}
+	stepIndent := indent
+	itemIndent := max(0, stepIndent-2)
+	stepStart := usesIdx
+	for k := usesIdx - 1; k >= 0; k-- {
+		trimmed := strings.TrimSpace(lines[k])
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		curIndent := lineIndent(lines[k])
+		if curIndent == itemIndent && strings.HasPrefix(trimmed, "- ") {
+			return k, itemIndent, stepIndent
+		}
+		if curIndent < stepIndent {
+			return stepStart, itemIndent, stepIndent
+		}
+		stepStart = k
+	}
+	return stepStart, itemIndent, stepIndent
 }
 
 func splitLinesCRLF(content string) []string {
@@ -431,13 +460,16 @@ func TestFuzzTargetsInLockstep(t *testing.T) {
 }
 
 type goReleaserBuild struct {
-	id           string
-	main         string
-	anchor       string
-	mergeAnchor  string
-	env          []string
-	flags        []string
-	modTimestamp string
+	id              string
+	main            string
+	anchor          string
+	mergeAnchor     string
+	env             []string
+	hasEnv          bool
+	flags           []string
+	hasFlags        bool
+	modTimestamp    string
+	hasModTimestamp bool
 }
 
 type parsedGoReleaser struct {
@@ -515,8 +547,17 @@ func parseGoReleaserBuildLine(parsed *parsedGoReleaser, cur *goReleaserBuild, su
 			cur.main = val
 		case "mod_timestamp":
 			cur.modTimestamp = val
-		case "env", "flags":
-			subList = key
+			cur.hasModTimestamp = true
+		case "env":
+			cur.hasEnv = true
+			if val != "[]" {
+				subList = key
+			}
+		case "flags":
+			cur.hasFlags = true
+			if val != "[]" {
+				subList = key
+			}
 		}
 		return cur, subList
 	}
@@ -544,13 +585,13 @@ func resolveGoReleaserAnchors(builds []goReleaserBuild) {
 		if !ok {
 			continue
 		}
-		if len(builds[i].env) == 0 {
+		if !builds[i].hasEnv {
 			builds[i].env = base.env
 		}
-		if len(builds[i].flags) == 0 {
+		if !builds[i].hasFlags {
 			builds[i].flags = base.flags
 		}
-		if builds[i].modTimestamp == "" {
+		if !builds[i].hasModTimestamp {
 			builds[i].modTimestamp = base.modTimestamp
 		}
 	}
@@ -662,19 +703,22 @@ func TestPolicyParsersUnit(t *testing.T) {
 		}
 	})
 
-	t.Run("checkout persist-credentials spacing and with-block scope", func(t *testing.T) {
+	t.Run("checkout persist-credentials spacing, with-before-uses, and with-block scope", func(t *testing.T) {
 		t.Parallel()
 		sample := strings.Join([]string{
 			"      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
 			"        with:",
 			"          persist-credentials: false",
+			"      - with:",
+			"          persist-credentials: false",
+			"        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
 			"      - uses:  actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
 			"    env:",
 			"      NOTE: |",
 			"        persist-credentials: false",
 		}, "\n")
 		got := checkCheckoutPersistCredentials(sample)
-		want := []int{4}
+		want := []int{7}
 		if !slices.Equal(got, want) {
 			t.Fatalf("checkCheckoutPersistCredentials = %v, want %v", got, want)
 		}
@@ -731,6 +775,31 @@ func TestPolicyParsersUnit(t *testing.T) {
 		errs := validateGoReleaserHardening(bad)
 		if len(errs) != 6 {
 			t.Fatalf("validateGoReleaserHardening(bad) = %v (len %d), want 6 errors", errs, len(errs))
+		}
+
+		emptyOverride := strings.Join([]string{
+			"builds:",
+			"  - &build_defaults",
+			"    id: a",
+			"    main: ./cmd/a",
+			"    env:",
+			"      - CGO_ENABLED=0",
+			"    flags:",
+			"      - -trimpath",
+			"    mod_timestamp: \"{{ .CommitTimestamp }}\"",
+			"  - <<: *build_defaults",
+			"    id: b",
+			"    main: ./cmd/b",
+			"    env: []",
+			"    flags: []",
+			"    mod_timestamp: \"\"",
+			"checksum:",
+			"  algorithm: sha256",
+			"sboms:",
+			"  - artifacts: archive",
+		}, "\n")
+		if got := validateGoReleaserHardening(emptyOverride); len(got) != 3 {
+			t.Fatalf("validateGoReleaserHardening(emptyOverride) = %v (len %d), want 3 errors", got, len(got))
 		}
 	})
 }
