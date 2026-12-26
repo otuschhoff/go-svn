@@ -525,9 +525,10 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	}
 	if errors.Is(left, svn.ErrWCLocked) {
 		// The update that dropped the definition dropped the registration too.
-		// If the defining directory was also deleted, collectExternals clears
-		// this row on the next update before remainingExternals is computed.
-		if err = database.registerExternal(ctx, external); err != nil {
+		// If the defining directory was deleted, excluded, or replaced by a
+		// file, collectExternals clears this row on the next update before
+		// remainingExternals is computed.
+		if err = database.RegisterExternal(ctx, external); err != nil {
 			return err
 		}
 	}
@@ -544,7 +545,10 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	return database.removeEmptyParents(ctx, external)
 }
 
-func (database *Database) registerExternal(ctx context.Context, external External) error {
+// RegisterExternal inserts external into EXTERNALS if it is not already
+// present, preserving pending removal tracking across locked or interrupted
+// updates.
+func (database *Database) RegisterExternal(ctx context.Context, external External) error {
 	_, err := database.sql.ExecContext(ctx, `INSERT OR IGNORE INTO EXTERNALS
  (wc_id,local_relpath,parent_relpath,repos_id,presence,kind,def_local_relpath,def_repos_relpath,def_operational_revision,def_revision)
  VALUES (?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''))`, database.wcID, external.LocalPath, external.ParentPath, external.RepositoryID,
@@ -597,22 +601,40 @@ func (database *Database) removeEmptyParents(ctx context.Context, external Exter
 		break
 	}
 	for dir := parent; dir != ""; dir = svnpath.RelpathDirname(dir) {
-		name := database.absolutePath(dir)
-		relpath, err := owner.localRelpath(name)
-		if err != nil {
+		stop, err := removeEmptyParentDir(ctx, owner, database.absolutePath(dir))
+		if stop || err != nil || dir == top {
 			return err
-		}
-		if _, err = owner.readNode(ctx, "NODES_CURRENT", relpath); !errors.Is(err, svn.ErrWCPathNotFound) {
-			return err
-		}
-		if err = os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil // Not empty: the directory stays.
-		}
-		if dir == top { // Unversioned too if the update removed it.
-			return nil
 		}
 	}
 	return nil
+}
+
+func removeEmptyParentDir(ctx context.Context, owner *Database, name string) (bool, error) {
+	relpath, err := owner.localRelpath(name)
+	if err != nil {
+		return true, err
+	}
+	node, err := owner.readNode(ctx, "NODES_CURRENT", relpath)
+	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
+		return true, err
+	}
+	if err == nil && node.kind == svn.NodeDir.String() && (node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) {
+		return true, nil
+	}
+	stat, statErr := os.Lstat(name)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return false, nil
+	}
+	if statErr != nil {
+		return true, fmt.Errorf("inspect parent directory before removal: %w", statErr)
+	}
+	if !stat.IsDir() {
+		return true, nil
+	}
+	if err = os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true, nil // Not empty: the directory stays.
+	}
+	return false, nil
 }
 
 func (database *Database) canRemoveFileExternal(ctx context.Context, targetPath string, missing, force bool) (bool, error) {

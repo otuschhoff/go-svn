@@ -260,39 +260,56 @@ func (database *Database) excludeTarget(ctx context.Context, target, targetPath 
 		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot exclude '%s': it is a %s", info.Path, reason))
 	}
 	var left []string
+	var extErr error
 	if !options.IgnoreExternals {
-		if left, err = database.removeExcludedExternals(ctx, target, options.Notify); err != nil {
+		if left, extErr, err = database.removeExcludedExternals(ctx, target, options.Notify); err != nil {
 			return err
 		}
 	}
-	return database.cropDepth(ctx, targetPath, svn.DepthExclude, options.Notify, left)
+	if err = database.cropDepth(ctx, targetPath, svn.DepthExclude, options.Notify, left); err != nil {
+		return err
+	}
+	return extErr
 }
 
-// removeExcludedExternals returns the paths of the externals that left local files behind.
-func (database *Database) removeExcludedExternals(ctx context.Context, target string, fn notify.Func) ([]string, error) {
+// removeExcludedExternals removes externals under target, returning paths that
+// left modified files behind and a non-fatal externals error if any were locked.
+func (database *Database) removeExcludedExternals(ctx context.Context, target string, fn notify.Func) ([]string, error, error) {
 	externals, err := database.Externals(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var left []string
+	var extErr error
 	for _, ext := range externals {
 		if err = ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !svnpath.RelpathIsAncestor(target, ext.DefinitionPath) || !svnpath.RelpathIsAncestor(ext.DefinitionPath, ext.LocalPath) {
 			continue
 		}
-		err = database.RemoveExternal(ctx, ext, false)
-		if errors.Is(err, svn.ErrWCLeftLocalMod) {
+		removeErr := database.RemoveExternal(ctx, ext, false)
+		extPath := filepath.Join(database.wcRoot, filepath.FromSlash(ext.LocalPath))
+		switch {
+		case errors.Is(removeErr, svn.ErrWCLeftLocalMod):
 			left = append(left, ext.LocalPath)
-		} else if err != nil {
-			return nil, err
+		case errors.Is(removeErr, svn.ErrWCLocked):
+			if fn != nil {
+				fn(notify.Notify{Action: notify.ActionExternalRemoved, Path: extPath, Error: removeErr})
+				fn(notify.Notify{Action: notify.ActionFailedExternal, Path: extPath, Error: removeErr})
+			}
+			if extErr == nil {
+				extErr = svn.Wrap(svn.ErrCLErrorProcessingExternals, "Failure occurred processing one or more externals definitions", removeErr)
+			}
+			continue
+		case removeErr != nil:
+			return nil, nil, removeErr
 		}
 		if fn != nil {
-			fn(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.wcRoot, filepath.FromSlash(ext.LocalPath)), Error: err})
+			fn(notify.Notify{Action: notify.ActionExternalRemoved, Path: extPath, Error: removeErr})
 		}
 	}
-	return left, nil
+	return left, extErr, nil
 }
 
 type updateDrive struct {

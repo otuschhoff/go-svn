@@ -46,7 +46,7 @@ func TestDroppedExternals(t *testing.T) {
 	check("?       outer/new/ext\n", "st", "outer/new")
 
 	runCLI(t, "mkdir", "outer/gone")
-	if err := os.RemoveAll(filepath.Join("outer", "gone")); err != nil {
+	if err = os.RemoveAll(filepath.Join("outer", "gone")); err != nil {
 		t.Fatal(err)
 	}
 	check("Checked out revision 2.\n", "co", url+"/a", "outer/gone")
@@ -55,13 +55,13 @@ func TestDroppedExternals(t *testing.T) {
 	lock := func(rel ...string) {
 		t.Helper()
 		parts := append(append([]string(nil), rel...), ".svn", "wc.db")
-		db, err := sql.Open("sqlite", filepath.Join(parts...))
-		if err != nil {
-			t.Fatal(err)
+		db, openErr := sql.Open("sqlite", filepath.Join(parts...))
+		if openErr != nil {
+			t.Fatal(openErr)
 		}
-		_, err = db.ExecContext(t.Context(), "INSERT INTO WC_LOCK VALUES(1,'',-1)")
-		if closeErr := db.Close(); err != nil || closeErr != nil {
-			t.Fatal(err, closeErr)
+		_, openErr = db.ExecContext(t.Context(), "INSERT INTO WC_LOCK VALUES(1,'',-1)")
+		if closeErr := db.Close(); openErr != nil || closeErr != nil {
+			t.Fatal(openErr, closeErr)
 		}
 	}
 	lock("w", "l", "ext")
@@ -128,4 +128,27 @@ func TestDroppedExternals(t *testing.T) {
 	runCLI(t, "cleanup", "c/ext/d/in")
 	check("Updating 'c':\n\nFetching external item into 'c/ext':\nRemoved external 'c/ext/d/in'\nUpdated external to revision 9.\n\nAt revision 9.\n", "up", "c")
 	check("", "st", "c/ext")
+
+	// Excluding a defining directory while its external is locked keeps the
+	// registration until cleanup, then the next update removes both the
+	// external and the now-empty excluded directory (matching svn 1.15.0).
+	runCLI(t, "mkdir", "-mx", url+"/e")
+	runCLI(t, "up", "w")
+	runCLI(t, "ps", "svn:externals", "^/a ext", "w/e")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "w")
+	lock("w", "e", "ext")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"--non-interactive", "up", "--set-depth", "exclude", "w/e"}, strings.NewReader(""), &stdout, &stderr); code != 1 ||
+		!strings.Contains(stderr.String(), "warning: W205011: Error handling externals definition for '"+filepath.FromSlash("w/e/ext")+"':\n") ||
+		!strings.Contains(stderr.String(), "warning: W155004:") {
+		t.Errorf("exclude w/e: %d\n%s\n%s", code, stdout.String(), stderr.String())
+	}
+	runCLI(t, "cleanup", "w/e/ext")
+	check("Updating 'w':\nRemoved external 'w/e/ext'\nUpdated to revision 11.\n", "up", "w")
+	check("", "st", "w")
+	if _, statErr := os.Lstat(filepath.Join("w", "e")); !os.IsNotExist(statErr) {
+		t.Errorf("excluded parent dir w/e still exists: %v", statErr)
+	}
 }

@@ -144,3 +144,50 @@ func TestHoldsOnlyCancellation(t *testing.T) {
 		t.Fatalf("got %v, want the bare context error", err)
 	}
 }
+
+func TestCollectExternalsClearsNonNormalOrReplacedDefiningNodes(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	// Seed four defining nodes: normal dir (kept), excluded dir (cleared),
+	// dir replaced by a file (cleared), and locally deleted dir (cleared).
+	for _, stmt := range []string{
+		`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties) VALUES (1,'keep',0,'',1,'keep',1,'normal','dir','(svn:externals 8 ^/a ext )')`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'excl',0,'',1,'excl',1,'excluded','dir')`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'file',0,'',1,'file',1,'normal','file')`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'del',0,'',1,'del',1,'normal','dir')`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,presence,kind) VALUES (1,'del',1,'','base-deleted','dir')`,
+	} {
+		if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	for _, def := range []string{"keep", "excl", "file", "del", "gone"} {
+		ext := External{
+			LocalPath:           def + "/ext",
+			ParentPath:          def,
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      def,
+			DefinitionReposPath: "a",
+		}
+		if err := db.RegisterExternal(ctx, ext); err != nil {
+			t.Fatalf("RegisterExternal(%s): %v", def, err)
+		}
+	}
+
+	if err := db.RefreshExternals(ctx, db.RootPath()); err != nil {
+		t.Fatalf("RefreshExternals: %v", err)
+	}
+	got, err := db.Externals(ctx)
+	if err != nil {
+		t.Fatalf("Externals: %v", err)
+	}
+	if len(got) != 1 || got[0].LocalPath != "keep/ext" {
+		t.Fatalf("remaining externals = %+v, want only keep/ext", got)
+	}
+}

@@ -120,9 +120,10 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 	}
 	failed := client.processExternals(ctx, database, targetPath, options, visited, false)
 	if failed != nil && !errors.Is(failed, svn.ErrCLErrorProcessingExternals) {
+		restorePendingExternalRemovals(ctx, database, previous, present)
 		return failed
 	}
-	for _, external := range previous {
+	for i, external := range previous {
 		if present[external.LocalPath] {
 			continue
 		}
@@ -135,10 +136,24 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 			continue
 		}
 		if err != nil {
+			restorePendingExternalRemovals(ctx, database, previous[i:], present)
 			return err
 		}
 	}
 	return failed
+}
+
+// restorePendingExternalRemovals re-registers dropped externals that were not
+// yet removed when reconciliation aborted early (e.g. context cancellation), so
+// a subsequent update can still remove them instead of leaving untracked dirs.
+func restorePendingExternalRemovals(ctx context.Context, database *wc.Database, pending []wc.External, present map[string]bool) {
+	restoreCtx := context.WithoutCancel(ctx)
+	for _, external := range pending {
+		if present[external.LocalPath] {
+			continue
+		}
+		_ = database.RegisterExternal(restoreCtx, external)
+	}
 }
 
 // remainingExternals returns the paths of the defined externals that the update keeps.
