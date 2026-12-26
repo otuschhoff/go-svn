@@ -15,7 +15,7 @@ import (
 
 // TestPasswordReloaderDetectsSameSizeSameMtimeRotation verifies that rotating
 // a bcrypt password hash in-place with identical file size and preserved mtime
-// is still detected via SHA-256 content digest after passwordReloadInterval.
+// is still detected via content comparison after passwordReloadInterval.
 func TestPasswordReloaderDetectsSameSizeSameMtimeRotation(t *testing.T) {
 	t.Parallel()
 	pwFile := filepath.Join(t.TempDir(), "htpasswd")

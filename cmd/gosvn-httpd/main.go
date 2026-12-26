@@ -2,8 +2,8 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -264,7 +264,7 @@ func (w challenge) WriteHeader(n int) {
 type passwordReloader struct {
 	filePath    string
 	mu          sync.RWMutex
-	digest      [sha256.Size]byte
+	content     []byte
 	lastChecked time.Time
 	verify      func(string, string) bool
 }
@@ -319,9 +319,8 @@ func readBoundedConfigFile(path, label string) ([]byte, error) {
 }
 
 // refresh re-reads the htpasswd file at most once per passwordReloadInterval
-// and compares its SHA-256 digest (matching server/config.go) so same-size,
-// same-mtime bcrypt password rotations are detected while unchanged files
-// preserve their positive authCache.
+// and compares its raw contents so same-size, same-mtime bcrypt password
+// rotations are detected while unchanged files preserve their positive authCache.
 func (r *passwordReloader) refresh(now time.Time) func(string, string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -334,11 +333,10 @@ func (r *passwordReloader) refresh(now time.Time) func(string, string) bool {
 		log.Printf("password file not reloaded, the previous passwords stay valid: %v", err)
 		return r.verify
 	}
-	sum := sha256.Sum256(raw)
-	if sum == r.digest && r.verify != nil {
+	if bytes.Equal(raw, r.content) && r.verify != nil {
 		return r.verify
 	}
-	r.digest = sum
+	r.content = raw
 	r.verify = userdb.HTPasswdFile(string(raw))
 	return r.verify
 }
@@ -354,7 +352,7 @@ func reloadingVerifier(filePath string) (string, func(string, string) bool, erro
 	initial := string(data)
 	reloader := &passwordReloader{
 		filePath:    filePath,
-		digest:      sha256.Sum256(data),
+		content:     data,
 		lastChecked: time.Now(),
 		verify:      userdb.HTPasswdFile(initial),
 	}
