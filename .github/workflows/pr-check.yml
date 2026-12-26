@@ -53,11 +53,12 @@ jobs:
             // Flag PR files recently touched by perf/hardening/polish commits on baseRef
             // so reviewers verify recent optimizations/guards are not accidentally undone.
             let churnRows = [];
+            let churnFailed = false;
             try {
               execFileSync("git", ["fetch", "--no-tags", "origin", baseRef], { stdio: "ignore" });
               const diffFiles = execFileSync(
                 "git",
-                ["diff", "--name-only", `origin/${baseRef}...HEAD`],
+                ["diff", "--no-renames", "--name-only", `origin/${baseRef}...HEAD`],
                 { encoding: "utf8" }
               ).trim().split("\n").filter(Boolean);
               for (const file of diffFiles) {
@@ -79,7 +80,8 @@ jobs:
                 }
               }
             } catch (err) {
-              core.info(`Recent-churn check skipped: ${err.message}`);
+              churnFailed = true;
+              core.warning(`Recent-churn check incomplete: ${err.message}`);
             }
 
             const summary = core.summary
@@ -102,8 +104,8 @@ jobs:
                 ],
                 [
                   "Recently optimized files touched",
-                  String(churnRows.length),
-                  churnRows.length > 0 ? "Review carefully" : "OK",
+                  churnFailed ? "Incomplete" : String(churnRows.length),
+                  churnFailed ? "Warning" : (churnRows.length > 0 ? "Review carefully" : "OK"),
                 ],
               ]);
 
