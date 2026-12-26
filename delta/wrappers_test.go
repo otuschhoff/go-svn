@@ -153,6 +153,74 @@ func TestEditorWrappersNilHandlerAndPartialOpenCleanup(t *testing.T) {
 	}
 }
 
+type nilChildDir struct {
+	noopDir
+	err error
+}
+
+func (d nilChildDir) AddDirectory(context.Context, string, *CopySource) (DirEditor, error) {
+	return nil, d.err
+}
+
+func (d nilChildDir) OpenDirectory(context.Context, string, svn.Revnum) (DirEditor, error) {
+	return nil, d.err
+}
+
+type nilChildEditor struct {
+	noopEditor
+	dir nilChildDir
+}
+
+func (e nilChildEditor) OpenRoot(context.Context, svn.Revnum) (DirEditor, error) {
+	return e.dir, nil
+}
+
+func TestDepthFilterNilChildFallbackAndErrorPropagation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Underlying AddDirectory/OpenDirectory returning (nil, nil) at an allowed
+	// depth must yield a non-nil, usable DirEditor instead of nil.
+	ed := DepthFilter(nilChildEditor{}, svn.DepthInfinity, "")
+	root, err := ed.OpenRoot(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	added, err := root.AddDirectory(ctx, "a", nil)
+	if err != nil || added == nil {
+		t.Fatalf("AddDirectory = (%#v, %v), want non-nil DirEditor and nil error", added, err)
+	}
+	if err = added.ChangeProp(ctx, "k", []byte("v")); err != nil {
+		t.Fatalf("added.ChangeProp: %v", err)
+	}
+	if err = added.Close(ctx); err != nil {
+		t.Fatalf("added.Close: %v", err)
+	}
+	opened, err := root.OpenDirectory(ctx, "b", 1)
+	if err != nil || opened == nil {
+		t.Fatalf("OpenDirectory = (%#v, %v), want non-nil DirEditor and nil error", opened, err)
+	}
+	if err = opened.Close(ctx); err != nil {
+		t.Fatalf("opened.Close: %v", err)
+	}
+	if err = root.Close(ctx); err != nil {
+		t.Fatalf("root.Close: %v", err)
+	}
+
+	// Underlying errors must still propagate unchanged.
+	failing := DepthFilter(nilChildEditor{dir: nilChildDir{err: svn.ErrFSNotFound}}, svn.DepthInfinity, "")
+	failRoot, err := failing.OpenRoot(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = failRoot.AddDirectory(ctx, "a", nil); !errors.Is(err, svn.ErrFSNotFound) {
+		t.Fatalf("AddDirectory error = %v, want ErrFSNotFound", err)
+	}
+	if _, err = failRoot.OpenDirectory(ctx, "b", 1); !errors.Is(err, svn.ErrFSNotFound) {
+		t.Fatalf("OpenDirectory error = %v, want ErrFSNotFound", err)
+	}
+}
+
 func TestNilCodecStreamGuardsAndComposeFastPaths(t *testing.T) {
 	t.Parallel()
 
