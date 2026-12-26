@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/spillbuf"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
@@ -164,6 +164,10 @@ func (editor *commitEditor) OpenRoot(ctx context.Context, revision svn.Revnum) (
 }
 
 func (editor *commitEditor) createTransaction(ctx context.Context) error {
+	anchor, err := editor.session.sessionAnchor()
+	if err != nil {
+		return err
+	}
 	withProperties := editor.session.info.SupportedPosts["create-txn-with-props"]
 	command := "create-txn"
 	request := skel.NewList(skel.NewString(command))
@@ -204,7 +208,7 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	editor.txnRootURL = appendURLPath(txnRoot, transactionName, editor.session.sessionAnchor())
+	editor.txnRootURL = appendURLPath(txnRoot, transactionName, anchor)
 	editor.txnURL = appendURLPath(txn, transactionName)
 	editor.transaction = true
 	if !withProperties && len(editor.revprops) > 0 {
@@ -219,13 +223,8 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	return nil
 }
 
-func (session *Session) sessionAnchor() string {
-	repository, repositoryErr := url.Parse(session.info.RepositoryRoot)
-	current, currentErr := url.Parse(session.url)
-	if repositoryErr != nil || currentErr != nil || canonicalOrigin(repository) == "" || canonicalOrigin(repository) != canonicalOrigin(current) {
-		return ""
-	}
-	return strings.TrimPrefix(strings.TrimPrefix(current.Path, strings.TrimSuffix(repository.Path, "/")), "/")
+func (session *Session) sessionAnchor() (string, error) {
+	return session.repositoryRelpath(session.url)
 }
 
 func (editor *commitEditor) CloseEdit(ctx context.Context) error {
@@ -264,7 +263,7 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 }
 
 func (editor *commitEditor) AbortEdit(ctx context.Context) error {
-	if editor.done {
+	if editor == nil || editor.done {
 		return nil
 	}
 	for file := range editor.temporaries {
@@ -299,6 +298,9 @@ func (editor *commitEditor) deleteTransaction(ctx context.Context) error {
 }
 
 func (editor *commitEditor) ensureActive() error {
+	if editor == nil {
+		return svn.ErrIncorrectParams
+	}
 	if editor.done {
 		return svn.NewError(svn.ErrIncorrectParams, "commit editor is already complete")
 	}
@@ -341,9 +343,23 @@ func (directory *commitDir) OpenDirectory(_ context.Context, name string, revisi
 	return &commitDir{editor: directory.editor, name: name, baseRevision: revision, properties: make(svn.Props)}, nil
 }
 
+func validDAVPropertyName(name string) error {
+	if !props.ValidPropertyName(name) {
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid property name %q", name))
+	}
+	wire := davxml.WireName(name)
+	if wire.Local == "" || wire.Local[0] == ':' || !props.ValidPropertyName(wire.Local) {
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid property name %q", name))
+	}
+	return nil
+}
+
 func (directory *commitDir) ChangeProp(_ context.Context, name string, value []byte) error {
-	if directory.closed {
+	if directory == nil || directory.closed {
 		return svn.NewError(svn.ErrIncorrectParams, "directory is closed")
+	}
+	if err := validDAVPropertyName(name); err != nil {
+		return err
 	}
 	directory.properties[name] = bytes.Clone(value) // nil deletes, empty does not
 	return nil
@@ -390,7 +406,7 @@ func (directory *commitDir) OpenFile(_ context.Context, name string, revision sv
 func (*commitDir) AbsentFile(context.Context, string) error { return nil }
 
 func (directory *commitDir) Close(ctx context.Context) error {
-	if directory.closed {
+	if directory == nil || directory.closed {
 		return svn.NewError(svn.ErrIncorrectParams, "directory is already closed")
 	}
 	directory.closed = true
@@ -404,7 +420,7 @@ func (directory *commitDir) Close(ctx context.Context) error {
 }
 
 func (directory *commitDir) validateChild(name string) error {
-	if directory.closed {
+	if directory == nil || directory.closed {
 		return svn.NewError(svn.ErrIncorrectParams, "directory is closed")
 	}
 	if err := validateRelpath(name); err != nil {
@@ -417,7 +433,7 @@ func (directory *commitDir) validateChild(name string) error {
 }
 
 func (file *commitFile) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
-	if file.closed || file.deltaBuf != nil {
+	if file == nil || file.closed || file.deltaBuf != nil {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid text delta state")
 	}
 	buf := spillbuf.New("go-svn-radav-delta-*")
@@ -434,14 +450,14 @@ var (
 )
 
 func (stream *commitDelta) Window(window *delta.Window) error {
-	if stream.closed {
+	if stream == nil || stream.closed {
 		return errTextDeltaClosed
 	}
 	return stream.handler.Window(window)
 }
 
 func (stream *commitDelta) Close() error {
-	if stream.closed {
+	if stream == nil || stream.closed {
 		return errTextDeltaAlreadyClosed
 	}
 	stream.closed = true
@@ -453,15 +469,18 @@ func (stream *commitDelta) Close() error {
 }
 
 func (file *commitFile) ChangeProp(_ context.Context, name string, value []byte) error {
-	if file.closed {
+	if file == nil || file.closed {
 		return svn.NewError(svn.ErrIncorrectParams, "file is closed")
+	}
+	if err := validDAVPropertyName(name); err != nil {
+		return err
 	}
 	file.properties[name] = bytes.Clone(value)
 	return nil
 }
 
 func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error {
-	if file.closed {
+	if file == nil || file.closed {
 		return svn.NewError(svn.ErrIncorrectParams, "file is already closed")
 	}
 	file.closed = true
@@ -566,22 +585,10 @@ func (editor *commitEditor) copySourceURL(ctx context.Context, source *delta.Cop
 	if source == nil || !source.Rev.IsValid() {
 		return "", svn.NewError(svn.ErrIncorrectParams, "invalid copy source")
 	}
-	root, err := url.Parse(editor.session.info.RepositoryRoot)
+	name, err := editor.session.repositoryRelpath(source.Path)
 	if err != nil {
-		return "", fmt.Errorf("parse copy source repository root: %w", err)
+		return "", err
 	}
-	candidate, err := url.Parse(source.Path)
-	if err != nil {
-		return "", fmt.Errorf("parse copy source URL: %w", err)
-	}
-	if canonicalOrigin(candidate) == "" || canonicalOrigin(candidate) != canonicalOrigin(root) {
-		return "", svn.NewError(svn.ErrRAIllegalURL, "copy source is outside repository")
-	}
-	rootPath := strings.TrimSuffix(root.Path, "/")
-	if candidate.Path != rootPath && !strings.HasPrefix(candidate.Path, rootPath+"/") {
-		return "", svn.NewError(svn.ErrRAIllegalURL, "copy source is outside repository")
-	}
-	name := strings.TrimPrefix(strings.TrimPrefix(candidate.Path, rootPath), "/")
 	resource, _, err := editor.session.repositoryRevisionURL(ctx, source.Rev, name)
 	return resource, err
 }
@@ -794,7 +801,7 @@ func isHTTPStatusCode(status string, want int) bool {
 
 func (props mergeProperties) commitInfo(repositoryRoot string) (*ra.CommitInfo, error) {
 	revision, err := strconv.ParseInt(strings.TrimSpace(props.Version), 10, 64)
-	if err != nil {
+	if err != nil || revision < 0 {
 		return nil, malformed("invalid committed revision %q", props.Version)
 	}
 	info := &ra.CommitInfo{Revision: svn.Revnum(revision), Author: props.Author, PostCommitError: props.Error, ReposRoot: repositoryRoot}
@@ -837,13 +844,13 @@ func propertyUpdateXML(properties svn.Props, oldValues map[string]*[]byte) ([]by
 }
 
 func writePropertyElement(output *strings.Builder, name string, value []byte, old *[]byte, hasOld bool) error {
+	if err := validDAVPropertyName(name); err != nil {
+		return err
+	}
 	wire := davxml.WireName(name)
 	prefix, local := "C", wire.Local
 	if wire.Space == davxml.SVNProp {
 		prefix = "S"
-	}
-	if local == "" || strings.ContainsAny(local, "<>\"' \t\r\n") {
-		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid property name %q", name))
 	}
 	output.WriteByte('<')
 	output.WriteString(prefix)

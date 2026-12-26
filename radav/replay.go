@@ -17,7 +17,12 @@ import (
 // Replay drives editor with the changes made in one revision.
 // Ported from Apache Subversion 1.15.0 subversion/libsvn_ra_serf/replay.c: svn_ra_serf__replay.
 func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor) error {
-	if session == nil || session.transport == nil || !revision.IsValid() || !lowWaterMark.IsValid() || editor == nil {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return err
+	}
+	if !revision.IsValid() || !lowWaterMark.IsValid() || editor == nil {
 		return svn.NewError(svn.ErrIncorrectParams, "invalid replay arguments")
 	}
 	return session.replay(ctx, revision, lowWaterMark, sendDeltas, editor, nil)
@@ -27,7 +32,12 @@ func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.R
 // svn_ra_serf__replay_range: keep PROPFIND/REPORT pairs sequential rather
 // than pipelined. Begin only once the server opens a valid editor report.
 func (session *Session) ReplayRange(ctx context.Context, start, end, lowWaterMark svn.Revnum, sendDeltas bool, startRevision func(svn.Revnum, svn.Props) (delta.Editor, error), finishRevision func(svn.Revnum, svn.Props, delta.Editor) error) error {
-	if session == nil || session.transport == nil || !start.IsValid() || end < start || !lowWaterMark.IsValid() || startRevision == nil || finishRevision == nil {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return err
+	}
+	if !start.IsValid() || end < start || !lowWaterMark.IsValid() || startRevision == nil || finishRevision == nil {
 		return svn.NewError(svn.ErrIncorrectParams, "invalid replay range")
 	}
 	for revision := start; ; revision++ {
@@ -61,12 +71,16 @@ func (session *Session) replayRequest(ctx context.Context, revision, lowWaterMar
 	var body strings.Builder
 	body.WriteString(`<S:replay-report xmlns:S="svn:">`)
 	if ranged && session.info.Capabilities["replay-rev-resource"] && session.info.RevStub != "" {
+		anchor, anchorErr := session.sessionAnchor()
+		if anchorErr != nil {
+			return "", nil, anchorErr
+		}
 		var err error
 		target, err = session.revisionPropURL(ctx, revision)
 		if err != nil {
 			return "", nil, err
 		}
-		xmlText(&body, "S:include-path", session.sessionAnchor())
+		xmlText(&body, "S:include-path", anchor)
 	} else {
 		xmlText(&body, "S:revision", strconv.FormatInt(int64(revision), 10))
 	}

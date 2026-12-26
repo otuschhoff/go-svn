@@ -1,0 +1,706 @@
+package radav
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
+	"github.com/otuschhoff/go-svn/mergeinfo"
+	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+type nilDeltaEditor struct{}
+
+func (nilDeltaEditor) SetTargetRevision(context.Context, svn.Revnum) error { return nil }
+func (nilDeltaEditor) OpenRoot(context.Context, svn.Revnum) (delta.DirEditor, error) {
+	return nilDeltaDir{}, nil
+}
+func (nilDeltaEditor) CloseEdit(context.Context) error { return nil }
+func (nilDeltaEditor) AbortEdit(context.Context) error { return nil }
+
+type nilDeltaDir struct{}
+
+func (nilDeltaDir) DeleteEntry(context.Context, string, svn.Revnum) error { return nil }
+func (nilDeltaDir) AddDirectory(context.Context, string, *delta.CopySource) (delta.DirEditor, error) {
+	return nilDeltaDir{}, nil
+}
+
+func (nilDeltaDir) OpenDirectory(context.Context, string, svn.Revnum) (delta.DirEditor, error) {
+	return nilDeltaDir{}, nil
+}
+func (nilDeltaDir) ChangeProp(context.Context, string, []byte) error { return nil }
+func (nilDeltaDir) AbsentDirectory(context.Context, string) error    { return nil }
+func (nilDeltaDir) AbsentFile(context.Context, string) error         { return nil }
+func (nilDeltaDir) Close(context.Context) error                      { return nil }
+func (nilDeltaDir) AddFile(context.Context, string, *delta.CopySource) (delta.FileEditor, error) {
+	return nilDeltaFile{}, nil
+}
+
+func (nilDeltaDir) OpenFile(context.Context, string, svn.Revnum) (delta.FileEditor, error) {
+	return nilDeltaFile{}, nil
+}
+
+type nilDeltaFile struct{}
+
+func (nilDeltaFile) ApplyTextDelta(context.Context, *svn.Checksum) (delta.WindowHandler, error) {
+	return nil, nil //nolint:nilnil // exercises finishFile nil WindowHandler contract
+}
+func (nilDeltaFile) ChangeProp(context.Context, string, []byte) error { return nil }
+func (nilDeltaFile) Close(context.Context, *svn.Checksum) error       { return nil }
+
+func newMockDAVSession(t *testing.T, handler http.HandlerFunc) (*Session, *httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			w.Header().Set("SVN-Repository-Root", "/repo")
+			w.Header().Set("SVN-Repository-UUID", "00000000-0000-0000-0000-000000000001")
+			w.Header().Set("SVN-Youngest-Rev", "4")
+			w.Header().Set("SVN-Rev-Root-Stub", "/repo/!svn/rvr")
+			w.Header().Set("SVN-Rev-Stub", "/repo/!svn/rev")
+			w.Header().Set("SVN-Me-Resource", "/repo/!svn/me")
+			w.Header().Set("SVN-Txn-Root-Stub", "/repo/!svn/txr")
+			w.Header().Set("SVN-Txn-Stub", "/repo/!svn/txn")
+			w.Header().Set("DAV", "1, 2, http://subversion.tigris.org/xmlns/dav/svn/depth, http://subversion.tigris.org/xmlns/dav/svn/mergeinfo, http://subversion.tigris.org/xmlns/dav/svn/atomic-revprops")
+			return
+		}
+		hits.Add(1)
+		if handler != nil {
+			handler(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	sess := openTestSession(t, srv.URL+"/repo/trunk")
+	t.Cleanup(func() { testutil.Close(t, sess) })
+	return sess, srv, &hits
+}
+
+func TestSessionPathConfinementRejectsDotDotAndNUL(t *testing.T) {
+	ctx := t.Context()
+	session, srv, hits := newMockDAVSession(t, nil)
+
+	malicious := []string{
+		"..",
+		"../secret",
+		"sub/../../secret",
+		"a/../b",
+		".",
+		"/README.txt",
+		"README.txt/",
+		"a//b",
+		"README.txt\x00extra",
+	}
+
+	for _, bad := range malicious {
+		checkBad := func(op string, err error) {
+			t.Helper()
+			if !errors.Is(err, svn.ErrBadFilename) {
+				t.Errorf("%s(%q) = %v, want ErrBadFilename", op, bad, err)
+			}
+		}
+		_, err := session.CheckPath(ctx, bad, 4)
+		checkBad("CheckPath", err)
+		_, err = session.Stat(ctx, bad, 4)
+		checkBad("Stat", err)
+		_, _, err = session.GetFile(ctx, bad, 4, &bytes.Buffer{}, true)
+		checkBad("GetFile", err)
+		_, _, _, err = session.GetDir(ctx, bad, 4, svn.DirentAll)
+		checkBad("GetDir", err)
+		checkBad("List", session.List(ctx, bad, 4, nil, svn.DepthInfinity, svn.DirentKind, nil))
+		checkBad("Log", session.Log(ctx, ra.LogOptions{Paths: []string{bad}, Start: 1, End: 4}, nil))
+		_, err = session.GetLocations(ctx, bad, 4, []svn.Revnum{1})
+		checkBad("GetLocations", err)
+		checkBad("GetLocationSegments", session.GetLocationSegments(ctx, bad, 4, 4, 1, nil))
+		checkBad("GetFileRevs", session.GetFileRevs(ctx, bad, 1, 4, false, nil))
+		_, err = session.GetDeletedRev(ctx, bad, 1, 4)
+		checkBad("GetDeletedRev", err)
+		_, err = session.GetMergeinfo(ctx, []string{bad}, 4, mergeinfo.InheritanceExplicit, false)
+		checkBad("GetMergeinfo", err)
+		_, err = session.GetInheritedProps(ctx, bad, 4)
+		checkBad("GetInheritedProps", err)
+		_, err = session.GetLock(ctx, bad)
+		checkBad("GetLock", err)
+		_, err = session.GetLocks(ctx, bad, svn.DepthInfinity)
+		checkBad("GetLocks", err)
+		checkBad("Lock", session.Lock(ctx, map[string]svn.Revnum{bad: 4}, "", false, nil))
+		checkBad("Unlock", session.Unlock(ctx, map[string]string{bad: "opaquelocktoken:1"}, false, nil))
+		_, err = session.DoUpdate(ctx, 4, bad, svn.DepthInfinity, false, false, delta.NewTreeBuilder())
+		checkBad("DoUpdate", err)
+		_, err = session.DoSwitch(ctx, 4, bad, svn.DepthInfinity, srv.URL+"/repo/branches", false, false, delta.NewTreeBuilder())
+		checkBad("DoSwitch", err)
+		_, err = session.DoStatus(ctx, bad, 4, svn.DepthInfinity, delta.NewTreeBuilder())
+		checkBad("DoStatus", err)
+		_, err = session.DoDiff(ctx, 4, bad, svn.DepthInfinity, false, false, srv.URL+"/repo/branches", delta.NewTreeBuilder())
+		checkBad("DoDiff", err)
+		_, err = session.GetCommitEditor(ctx, nil, map[string]string{bad: "opaquelocktoken:1"}, false, nil)
+		checkBad("GetCommitEditor", err)
+
+		rep, repErr := session.DoUpdate(ctx, 4, "", svn.DepthEmpty, false, false, delta.NewTreeBuilder())
+		if repErr != nil {
+			t.Fatal(repErr)
+		}
+		checkBad("Reporter.SetPath", rep.SetPath(ctx, bad, 4, svn.DepthEmpty, false, ""))
+		checkBad("Reporter.LinkPath", rep.LinkPath(ctx, bad, srv.URL+"/repo/trunk", 4, svn.DepthEmpty, false, ""))
+		checkBad("Reporter.DeletePath", rep.DeletePath(ctx, bad))
+		_ = rep.AbortReport(ctx)
+	}
+
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("invalid paths triggered %d non-OPTIONS HTTP requests, want 0", got)
+	}
+}
+
+func TestRepositoryRelpathAndCredentialRedaction(t *testing.T) {
+	ctx := t.Context()
+	session, srv, hits := newMockDAVSession(t, nil)
+
+	const secret = "s3cr3t-radav"
+	badURLs := []string{
+		"http://alice:" + secret + "@evil.invalid/repo/trunk?x=y@z",
+		"http://alice:" + secret + "@example.test/%zz",
+		strings.Replace(srv.URL, "http://", "http://alice:"+secret+"@", 1) + "/repo/trunk",
+		strings.Replace(srv.URL, "http://", "http://alice:"+secret+"@", 1) + "/repo/%zz",
+		srv.URL + "/repo/%2E%2E/outside",
+		srv.URL + "/repo/a/../b",
+		srv.URL + "/repo/trunk%00bad",
+		srv.URL + "/repo//trunk",
+		srv.URL + "/repo/trunk//",
+		srv.URL + "/repo/trunk?x=1",
+		srv.URL + "/repo/trunk?",
+		srv.URL + "/repo/trunk#frag",
+		srv.URL + "/repo/trunk#",
+		srv.URL + "/repo#",
+		srv.URL + "/repo?",
+		srv.URL + "/repoX/trunk",
+	}
+
+	for _, bad := range badURLs {
+		for name, err := range map[string]error{
+			"Reparent": session.Reparent(ctx, bad),
+			"DoSwitch": func() error {
+				_, e := session.DoSwitch(ctx, 4, "", svn.DepthEmpty, bad, false, false, delta.NewTreeBuilder())
+				return e
+			}(),
+			"DoDiff": func() error {
+				_, e := session.DoDiff(ctx, 4, "", svn.DepthEmpty, false, false, bad, delta.NewTreeBuilder())
+				return e
+			}(),
+			"LinkPath": func() error {
+				rep, e := session.DoUpdate(ctx, 4, "", svn.DepthEmpty, false, false, delta.NewTreeBuilder())
+				if e != nil {
+					return e
+				}
+				defer func() { _ = rep.AbortReport(ctx) }()
+				return rep.LinkPath(ctx, "file.txt", bad, 4, svn.DepthEmpty, false, "")
+			}(),
+			"copySourceURL": func() error {
+				ed := &commitEditor{session: session}
+				_, e := ed.copySourceURL(ctx, &delta.CopySource{Path: bad, Rev: 2})
+				return e
+			}(),
+		} {
+			if !errors.Is(err, svn.ErrRAIllegalURL) {
+				t.Errorf("%s(%q) = %v, want ErrRAIllegalURL", name, bad, err)
+			}
+			if err != nil && strings.Contains(err.Error(), secret) {
+				t.Errorf("%s(%q) leaked secret in error: %v", name, bad, err)
+			}
+		}
+	}
+
+	// Malformed *url.Error inputs (e.g. invalid %zz escape) and cross-origin URLs
+	// must redact credentials in pinOrigin, resolveURL (base + reference), and
+	// legacyAncestor without wrapping raw *url.Error.URL.
+	var tr transport
+	if err := tr.pinOrigin("http://alice:" + secret + "@evil.invalid/%zz"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("pinOrigin malformed URL leaked secret or wrong code: %v", err)
+	}
+	if _, err := resolveURL("http://alice:"+secret+"@evil.invalid/%zz", "/svn"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("resolveURL malformed base leaked secret or wrong code: %v", err)
+	}
+	if _, err := resolveURL(srv.URL+"/repo", "http://alice:"+secret+"@evil.invalid/%zz"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("resolveURL malformed ref leaked secret or wrong code: %v", err)
+	}
+	if _, err := resolveURL(srv.URL+"/repo", "/repo/!svn/rvr#"); !errors.Is(err, svn.ErrRAIllegalURL) {
+		t.Fatalf("resolveURL trailing '#' = %v, want ErrRAIllegalURL", err)
+	}
+	if _, err := resolveURL(srv.URL+"/repo", "http://alice:"+secret+"@evil.invalid/svn"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("resolveURL leaked secret or wrong code: %v", err)
+	}
+	badLegacy := &Session{url: "http://alice:" + secret + "@evil.invalid/%zz"}
+	if _, _, err := badLegacy.legacyAncestor(ctx); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("legacyAncestor malformed URL leaked secret or wrong code: %v", err)
+	}
+	crossResp, crossErr := session.transport.request(ctx, http.MethodGet, "http://alice:"+secret+"@evil.invalid/svn", nil, nil)
+	drainAndClose(crossResp)
+	if !errors.Is(crossErr, svn.ErrRAIllegalURL) || strings.Contains(crossErr.Error(), secret) {
+		t.Fatalf("pinned transport request leaked secret or wrong code: %v", crossErr)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("rejected URLs triggered %d non-OPTIONS HTTP requests, want 0", got)
+	}
+}
+
+func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. openSession rejects query, fragment, '..', and mismatched SVN-Repository-Root.
+	var rootHeader atomic.Value
+	rootHeader.Store("/repo")
+	var redirectTarget atomic.Value
+	redirectTarget.Store("")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if target := redirectTarget.Load().(string); target != "" && r.URL.Path == "/redirect-me" {
+			w.Header().Set("Location", target)
+			w.WriteHeader(http.StatusMovedPermanently)
+			return
+		}
+		if r.Method == http.MethodOptions {
+			w.Header().Set("SVN-Repository-Root", rootHeader.Load().(string))
+			w.Header().Set("SVN-Repository-UUID", "00000000-0000-0000-0000-000000000001")
+			w.Header().Set("SVN-Youngest-Rev", "2")
+			// Relative DAV stubs (no leading '/') exercise RFC 3986 resolution against session.url!
+			w.Header().Set("SVN-Rev-Root-Stub", "!svn/rvr")
+			w.Header().Set("SVN-Rev-Stub", "!svn/rev")
+			w.Header().Set("SVN-Me-Resource", "!svn/me")
+			w.Header().Set("SVN-Txn-Root-Stub", "!svn/txr")
+			w.Header().Set("SVN-Txn-Stub", "!svn/txn")
+			w.Header().Set("DAV", "1, 2, http://subversion.tigris.org/xmlns/dav/svn/replay-rev-resource")
+			return
+		}
+		switch {
+		case r.Method == "PROPFIND" && r.URL.Path == "/repo/!svn/rvr/2/readme.txt":
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/repo/!svn/rvr/2/readme.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>5</D:getcontentlength><D:version-name>2</D:version-name></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`)
+		case r.Method == http.MethodPost && r.URL.Path == "/repo/!svn/me":
+			w.Header().Set("SVN-Txn-Name", "2-1")
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == "PROPPATCH" && r.URL.Path == "/repo/!svn/txn/2-1":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodDelete && r.URL.Path == "/repo/!svn/txn/2-1":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected HTTP request %s %s (resolved against wrong stub base!)", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	for _, badOpen := range []string{
+		srv.URL + "/repo/trunk?x=1",
+		srv.URL + "/repo/trunk?",
+		srv.URL + "/repo/trunk#frag",
+		srv.URL + "/repo/%2E%2E/outside",
+	} {
+		parsed := mustURL(t, badOpen)
+		if _, _, err := openSession(ctx, parsed, &ra.Callbacks{}); !errors.Is(err, svn.ErrRAIllegalURL) {
+			t.Errorf("openSession(%q) = %v, want ErrRAIllegalURL", badOpen, err)
+		}
+	}
+	if _, _, err := ra.Open(ctx, srv.URL+"/repo/trunk#", nil); !errors.Is(err, svn.ErrRAIllegalURL) {
+		t.Errorf("ra.Open(trailing '#') = %v, want ErrRAIllegalURL", err)
+	}
+
+	// Mismatched SVN-Repository-Root (/other vs /repo/trunk) must fail at open time.
+	rootHeader.Store("/other")
+	if _, _, misErr := openSession(ctx, mustURL(t, srv.URL+"/repo/trunk"), &ra.Callbacks{}); !errors.Is(misErr, svn.ErrRAIllegalURL) {
+		t.Fatalf("mismatched SVN-Repository-Root openSession = %v, want ErrRAIllegalURL", misErr)
+	}
+	// When OPTIONS omits SVN-Repository-Root (empty header, HTTPv1 fallback to session.url),
+	// parent '..', '.', '//' or NUL segments in the URL must still be rejected.
+	rootHeader.Store("")
+	for _, badOmittedRoot := range []string{
+		srv.URL + "/repo/%2E%2E/outside",
+		srv.URL + "/repo/%2E/sub",
+		srv.URL + "/repo%00bad",
+		srv.URL + "/repo//sub",
+	} {
+		if _, _, omitErr := openSession(ctx, mustURL(t, badOmittedRoot), &ra.Callbacks{}); !errors.Is(omitErr, svn.ErrRAIllegalURL) {
+			t.Errorf("omitted SVN-Repository-Root openSession(%q) = %v, want ErrRAIllegalURL", badOmittedRoot, omitErr)
+		}
+	}
+	// A server advertising '..' or NUL inside SVN-Repository-Root itself must also fail closed.
+	rootHeader.Store("/repo/%2E%2E/outside")
+	if _, _, badRootErr := openSession(ctx, mustURL(t, srv.URL+"/outside/trunk"), &ra.Callbacks{}); !errors.Is(badRootErr, svn.ErrRAIllegalURL) {
+		t.Fatalf("dotdot SVN-Repository-Root openSession = %v, want ErrRAIllegalURL", badRootErr)
+	}
+	rootHeader.Store("/repo")
+
+	// 301 discovery redirect to a URL with '?' or '#' must not be followed into a session.
+	redirectTarget.Store(srv.URL + "/repo/trunk?x=1")
+	if _, _, err := openSession(ctx, mustURL(t, srv.URL+"/redirect-me"), &ra.Callbacks{}); !errors.Is(err, svn.ErrRADAVRelocated) {
+		t.Fatalf("redirect to query URL = %v, want ErrRADAVRelocated", err)
+	}
+	redirectTarget.Store("")
+
+	// 2. Reparent to "/repo/" MUST preserve the trailing slash so relative stubs
+	// ("!svn/rvr", "!svn/me", "!svn/txr", "!svn/txn") resolve under "/repo/"
+	// rather than "/!svn/...".
+	rawSess, _, err := openSession(ctx, mustURL(t, srv.URL+"/repo/"), &ra.Callbacks{})
+	if err != nil {
+		t.Fatalf("openSession(/repo/): %v", err)
+	}
+	defer testutil.Close(t, rawSess)
+	sess := rawSess.(*Session)
+
+	if err = sess.Reparent(ctx, srv.URL+"/repo/"); err != nil {
+		t.Fatalf("Reparent(/repo/): %v", err)
+	}
+	if sess.URL() != srv.URL+"/repo/" {
+		t.Fatalf("URL after Reparent(/repo/) = %q, want trailing slash preserved", sess.URL())
+	}
+	entry, err := sess.Stat(ctx, "readme.txt", 2)
+	if err != nil || entry == nil || entry.Kind != svn.NodeFile {
+		t.Fatalf("Stat with relative !svn/rvr stub after Reparent(/repo/) = (%+v, %v)", entry, err)
+	}
+	commitEd, err := sess.GetCommitEditor(ctx, svn.Props{"svn:log": []byte("msg")}, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootEd, err := commitEd.OpenRoot(ctx, 2)
+	if err != nil {
+		t.Fatalf("OpenRoot with relative !svn/me stub after Reparent(/repo/): %v", err)
+	}
+	_ = rootEd.Close(ctx)
+	if err = commitEd.AbortEdit(ctx); err != nil {
+		t.Fatalf("AbortEdit with relative !svn/txn stub: %v", err)
+	}
+
+	// 3. Propagate invalid sessionAnchor errors instead of falling back to root "".
+	sess.url = srv.URL + "/outside"
+	if _, statErr := sess.Stat(ctx, "readme.txt", 2); !errors.Is(statErr, svn.ErrRAIllegalURL) {
+		t.Errorf("Stat with corrupted session.url = %v, want ErrRAIllegalURL", statErr)
+	}
+	if _, lockErr := sess.GetLocks(ctx, "", svn.DepthEmpty); !errors.Is(lockErr, svn.ErrRAIllegalURL) {
+		t.Errorf("GetLocks with corrupted session.url = %v, want ErrRAIllegalURL", lockErr)
+	}
+	if _, _, repErr := sess.replayRequest(ctx, 2, 0, true, true); !errors.Is(repErr, svn.ErrRAIllegalURL) {
+		t.Errorf("replayRequest with corrupted session.url = %v, want ErrRAIllegalURL", repErr)
+	}
+	badCommit, err := sess.GetCommitEditor(ctx, nil, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, openErr := badCommit.OpenRoot(ctx, 2); !errors.Is(openErr, svn.ErrRAIllegalURL) {
+		t.Errorf("OpenRoot with corrupted session.url = %v, want ErrRAIllegalURL", openErr)
+	}
+}
+
+func TestHostileServerReportAndNopEditorStatusSafety(t *testing.T) {
+	ctx := t.Context()
+	var reportXML atomic.Value
+	session, srv, _ := newMockDAVSession(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "REPORT" {
+			w.Header().Set("Content-Type", contentXML)
+			_, _ = io.WriteString(w, reportXML.Load().(string))
+			return
+		}
+		if r.Method == "MERGE" {
+			w.Header().Set("Content-Type", contentXML)
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><D:merge-response xmlns:D="DAV:"><D:updated-set><D:response><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><D:version-name>-1</D:version-name></D:prop></D:propstat></D:response></D:updated-set></D:merge-response>`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	for _, payload := range []string{
+		`<S:update-report xmlns:S="svn:"><S:open-directory rev="1"><S:add-file name=".."/></S:open-directory></S:update-report>`,
+		`<S:update-report xmlns:S="svn:"><S:open-directory rev="1"><S:add-file name="ok" copyfrom-path="/../etc/passwd" copyfrom-rev="1"/></S:open-directory></S:update-report>`,
+		`<S:update-report xmlns:S="svn:"><S:open-directory rev="1"><S:add-directory name="ok" copyfrom-path="/trunk/a/../b" copyfrom-rev="1"/></S:open-directory></S:update-report>`,
+	} {
+		reportXML.Store(payload)
+		rep, err := session.DoUpdate(ctx, 4, "", svn.DepthInfinity, true, false, delta.NewTreeBuilder())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rep.SetPath(ctx, "", 1, svn.DepthInfinity, false, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := rep.FinishReport(ctx); !errors.Is(err, svn.ErrRADAVMalformedData) {
+			t.Fatalf("FinishReport(%s) = %v, want ErrRADAVMalformedData", payload, err)
+		}
+	}
+
+	// Skelta DoStatus / DoDiff(textDeltas=false) with an editor returning (nil, nil)
+	// from ApplyTextDelta must not panic in finishFile.
+	reportXML.Store(`<S:update-report xmlns:S="svn:" xmlns:D="DAV:"><S:open-directory rev="1"><S:add-file name="added.txt"><D:checked-in><D:href>/repo/!svn/rvr/4/trunk/added.txt</D:href></D:checked-in></S:add-file></S:open-directory></S:update-report>`)
+	statusRep, err := session.DoStatus(ctx, "", 4, svn.DepthInfinity, nilDeltaEditor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if setErr := statusRep.SetPath(ctx, "", 1, svn.DepthInfinity, false, ""); setErr != nil {
+		t.Fatal(setErr)
+	}
+	if finErr := statusRep.FinishReport(ctx); finErr != nil {
+		t.Fatalf("DoStatus with nilDeltaEditor failed: %v", finErr)
+	}
+
+	diffRep, err := session.DoDiff(ctx, 4, "", svn.DepthInfinity, false, false, srv.URL+"/repo/trunk", nilDeltaEditor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if setErr := diffRep.SetPath(ctx, "", 1, svn.DepthInfinity, false, ""); setErr != nil {
+		t.Fatal(setErr)
+	}
+	if finErr := diffRep.FinishReport(ctx); finErr != nil {
+		t.Fatalf("DoDiff(textDeltas=false) with nilDeltaEditor failed: %v", finErr)
+	}
+
+	// Negative version-name in MERGE response must fail with ErrRADAVMalformedData.
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(`<?xml version="1.0"?><D:merge-response xmlns:D="DAV:"><D:updated-set><D:response><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><D:version-name>-5</D:version-name></D:prop></D:propstat></D:response></D:updated-set></D:merge-response>`)),
+	}
+	if _, err := parseMergeResponse(resp, srv.URL+"/repo"); !errors.Is(err, svn.ErrRADAVMalformedData) {
+		t.Fatalf("negative MERGE version-name = %v, want ErrRADAVMalformedData", err)
+	}
+}
+
+func TestGetDirBoundedInitialCapacityAndLargeDirectory(t *testing.T) {
+	ctx := t.Context()
+	var mode atomic.Int32
+	session, _, _ := newMockDAVSession(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PROPFIND" {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusMultiStatus)
+		if mode.Load() == 0 {
+			// 2,000 empty <D:response/> elements (> maxInitialGetDirCap) must fail
+			// cleanly on the first child without huge upfront slice allocation.
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">`+strings.Repeat(`<D:response/>`, 2000)+`</D:multistatus>`)
+			return
+		}
+		var b strings.Builder
+		b.WriteString(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">`)
+		b.WriteString(propResponseXML(r.URL.Path, `<D:resourcetype><D:collection/></D:resourcetype>`))
+		for i := range maxInitialGetDirCap + 44 {
+			childHref := r.URL.Path + "/item-" + strconv.Itoa(i)
+			b.WriteString(propResponseXML(childHref, `<D:resourcetype/><D:getcontentlength>3</D:getcontentlength><D:version-name>4</D:version-name>`))
+		}
+		b.WriteString(`</D:multistatus>`)
+		_, _ = io.WriteString(w, b.String())
+	})
+
+	if _, _, _, err := session.GetDir(ctx, "", 4, svn.DirentAll); !errors.Is(err, svn.ErrRADAVMalformedData) {
+		t.Fatalf("GetDir empty <D:response/> flood = %v, want ErrRADAVMalformedData", err)
+	}
+
+	mode.Store(1)
+	entries, rev, _, err := session.GetDir(ctx, "", 4, svn.DirentAll)
+	if err != nil || rev != 4 || len(entries) != maxInitialGetDirCap+44 {
+		t.Fatalf("GetDir > maxInitialGetDirCap = (len=%d, rev=%d, err=%v), want len=%d", len(entries), rev, err, maxInitialGetDirCap+44)
+	}
+}
+
+func TestPropertyNameBoundsAndInvalidInheritance(t *testing.T) {
+	ctx := t.Context()
+	session, _, hits := newMockDAVSession(t, nil)
+
+	if _, err := session.GetMergeinfo(ctx, []string{"README.txt"}, 4, mergeinfo.Inheritance(99), false); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("out-of-range mergeinfo.Inheritance = %v, want ErrIncorrectParams", err)
+	}
+	if err := session.List(ctx, "", 4, nil, svn.DepthExclude, svn.DirentKind, nil); !errors.Is(err, svn.ErrReposBadArgs) {
+		t.Fatalf("List(DepthExclude) = %v, want ErrReposBadArgs", err)
+	}
+
+	for _, badProp := range []string{"", "foo/bar", "svn::bad", ":bad", "1start", "a<b>", "a\x00b"} {
+		if _, err := propertyUpdateXML(svn.Props{badProp: []byte("v")}, nil); !errors.Is(err, svn.ErrBadPropertyValue) {
+			t.Errorf("propertyUpdateXML(%q) = %v, want ErrBadPropertyValue", badProp, err)
+		}
+		if err := session.ChangeRevProp(ctx, 4, badProp, []byte("v"), nil, true); badProp != "" && !errors.Is(err, svn.ErrBadPropertyValue) {
+			t.Errorf("ChangeRevProp(%q) = %v, want ErrBadPropertyValue", badProp, err)
+		}
+		dir := &commitDir{properties: make(svn.Props)}
+		if err := dir.ChangeProp(ctx, badProp, []byte("v")); !errors.Is(err, svn.ErrBadPropertyValue) {
+			t.Errorf("commitDir.ChangeProp(%q) = %v, want ErrBadPropertyValue", badProp, err)
+		}
+		file := &commitFile{properties: make(svn.Props)}
+		if err := file.ChangeProp(ctx, badProp, []byte("v")); !errors.Is(err, svn.ErrBadPropertyValue) {
+			t.Errorf("commitFile.ChangeProp(%q) = %v, want ErrBadPropertyValue", badProp, err)
+		}
+	}
+
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("validation failures triggered %d HTTP requests, want 0", got)
+	}
+}
+
+func TestNilReceiversAndContextsPanicSafety(t *testing.T) {
+	ctx := t.Context()
+	var nilSession *Session
+	emptySession := &Session{}
+
+	if nilSession.URL() != "" || nilSession.RedirectedURL() != "" {
+		t.Fatal("nil session accessors returned non-empty string")
+	}
+	if err := nilSession.Close(); err != nil {
+		t.Fatalf("nil Close = %v", err)
+	}
+	if err := emptySession.Close(); err != nil {
+		t.Fatalf("empty Close = %v", err)
+	}
+
+	if err := nilSession.Reparent(ctx, "http://example.test/repo"); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil Reparent = %v", err)
+	}
+	if _, err := nilSession.RepositoryRoot(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil RepositoryRoot = %v", err)
+	}
+	if _, err := nilSession.UUID(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil UUID = %v", err)
+	}
+	if _, err := nilSession.HasCapability(ctx, ra.CapabilityDepth); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil HasCapability = %v", err)
+	}
+
+	for _, s := range []*Session{nilSession, emptySession} {
+		if _, err := s.LatestRevision(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("LatestRevision = %v", err)
+		}
+		if _, err := s.DatedRevision(ctx, time.Now()); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("DatedRevision = %v", err)
+		}
+		if _, err := s.RevProps(ctx, 1); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("RevProps = %v", err)
+		}
+		if err := s.ChangeRevProp(ctx, 1, "svn:log", []byte("x"), nil, true); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("ChangeRevProp = %v", err)
+		}
+		if _, err := s.CheckPath(ctx, "", 1); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("CheckPath = %v", err)
+		}
+		if _, err := s.Stat(ctx, "", 1); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("Stat = %v", err)
+		}
+		if _, _, err := s.GetFile(ctx, "", 1, nil, false); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("GetFile = %v", err)
+		}
+		if _, _, _, err := s.GetDir(ctx, "", 1, 0); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("GetDir = %v", err)
+		}
+		if err := s.List(ctx, "", 1, nil, svn.DepthEmpty, 0, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("List = %v", err)
+		}
+		if err := s.Log(ctx, ra.LogOptions{}, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("Log = %v", err)
+		}
+		if _, err := s.GetLocations(ctx, "", 1, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("GetLocations = %v", err)
+		}
+		if err := s.GetLocationSegments(ctx, "", 1, 1, 1, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("GetLocationSegments = %v", err)
+		}
+		if err := s.GetFileRevs(ctx, "", 1, 1, false, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("GetFileRevs = %v", err)
+		}
+		if _, err := s.GetDeletedRev(ctx, "", 1, 1); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("GetDeletedRev = %v", err)
+		}
+		if _, err := s.GetMergeinfo(ctx, nil, 1, mergeinfo.InheritanceExplicit, false); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("GetMergeinfo = %v", err)
+		}
+		if _, err := s.GetInheritedProps(ctx, "", 1); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("GetInheritedProps = %v", err)
+		}
+		if _, err := s.GetLocks(ctx, "", svn.DepthEmpty); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("GetLocks = %v", err)
+		}
+		if err := s.Lock(ctx, nil, "", false, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("Lock = %v", err)
+		}
+		if err := s.Unlock(ctx, nil, false, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("Unlock = %v", err)
+		}
+		if err := s.Replay(ctx, 1, 0, false, nilDeltaEditor{}); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("Replay = %v", err)
+		}
+		if err := s.ReplayRange(ctx, 1, 1, 0, false,
+			func(svn.Revnum, svn.Props) (delta.Editor, error) { return nilDeltaEditor{}, nil },
+			func(svn.Revnum, svn.Props, delta.Editor) error { return nil },
+		); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("ReplayRange = %v", err)
+		}
+	}
+	if _, err := nilSession.DoUpdate(ctx, 1, "", svn.DepthEmpty, false, false, nilDeltaEditor{}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil DoUpdate = %v", err)
+	}
+	if _, err := nilSession.GetCommitEditor(ctx, nil, nil, false, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil GetCommitEditor = %v", err)
+	}
+	if emptyRep, err := emptySession.DoUpdate(ctx, 1, "", svn.DepthEmpty, false, false, nilDeltaEditor{}); err != nil {
+		t.Errorf("empty DoUpdate = %v", err)
+	} else if finishErr := emptyRep.FinishReport(ctx); !errors.Is(finishErr, svn.ErrIncorrectParams) {
+		t.Errorf("empty FinishReport = %v, want ErrIncorrectParams", finishErr)
+	}
+	if _, err := emptySession.GetCommitEditor(ctx, nil, nil, false, nil); !errors.Is(err, svn.ErrUnsupportedFeature) {
+		t.Errorf("empty GetCommitEditor = %v, want ErrUnsupportedFeature", err)
+	}
+
+	var nilRep *updateReporter
+	if err := nilRep.SetPath(ctx, "", 1, svn.DepthEmpty, false, ""); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil SetPath = %v", err)
+	}
+	if err := nilRep.LinkPath(ctx, "a", "http://example.test/repo/a", 1, svn.DepthEmpty, false, ""); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil LinkPath = %v", err)
+	}
+	if err := nilRep.DeletePath(ctx, "a"); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil DeletePath = %v", err)
+	}
+	if err := nilRep.AbortReport(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil AbortReport = %v", err)
+	}
+	if err := nilRep.FinishReport(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil FinishReport = %v", err)
+	}
+
+	var nilEditor *commitEditor
+	if err := nilEditor.AbortEdit(ctx); err != nil {
+		t.Errorf("nil AbortEdit = %v", err)
+	}
+	if err := nilEditor.CloseEdit(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil CloseEdit = %v", err)
+	}
+	var nilDir *commitDir
+	if err := nilDir.Close(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil commitDir.Close = %v", err)
+	}
+	var nilFile *commitFile
+	if err := nilFile.Close(ctx, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("nil commitFile.Close = %v", err)
+	}
+	var nilDelta *commitDelta
+	if err := nilDelta.Window(nil); err == nil {
+		t.Error("nil commitDelta.Window succeeded")
+	}
+	if err := nilDelta.Close(); err == nil {
+		t.Error("nil commitDelta.Close succeeded")
+	}
+
+	live, _, _ := newMockDAVSession(t, nil)
+	if rev, ctxErr := live.LatestRevision(nil); ctxErr != nil || rev != 4 { //nolint:staticcheck // intentionally testing graceful nil context normalization
+		t.Fatalf("LatestRevision(nil) = (%d, %v), want (4, nil)", rev, ctxErr)
+	}
+	rep, err := live.DoUpdate(nil, 4, "", svn.DepthEmpty, false, false, nilDeltaEditor{}) //nolint:staticcheck // intentionally testing graceful nil context normalization
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctxErr := rep.SetPath(nil, "", 1, svn.DepthEmpty, false, ""); ctxErr != nil { //nolint:staticcheck // intentionally testing graceful nil context normalization
+		t.Fatalf("SetPath(nil) = %v, want nil", ctxErr)
+	}
+	_ = rep.AbortReport(nil) //nolint:staticcheck // intentionally testing graceful nil context normalization
+}

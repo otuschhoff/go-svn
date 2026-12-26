@@ -13,6 +13,11 @@ import (
 
 // GetFile streams a file to output, optionally fetching its properties first.
 func (session *Session) GetFile(ctx context.Context, name string, revision svn.Revnum, output io.Writer, wantProps bool) (svn.Revnum, svn.Props, error) {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return svn.InvalidRevnum, nil, err
+	}
 	resource, resolved, err := session.revisionURL(ctx, revision, name)
 	if err != nil {
 		return svn.InvalidRevnum, nil, err

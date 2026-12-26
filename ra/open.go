@@ -15,6 +15,8 @@ const (
 	svnTunnelSchemePrefix   = "svn+"
 	svnTunnelWildcardScheme = "svn+*"
 	fileScheme              = "file"
+	httpScheme              = "http"
+	httpsScheme             = "https"
 	urlSchemeSep            = "://"
 	urlAuthorityPrefix      = "//"
 	urlAuthorityDelims      = "/?#"
@@ -240,8 +242,8 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	}
 	parsed.Scheme = strings.ToLower(parsed.Scheme)
 	// url.Parse drops an empty trailing '#' (unlike '?' which sets ForceQuery),
-	// so reject raw '?'/'#' delimiters on file:// URLs before dispatching.
-	if parsed.Scheme == fileScheme && strings.ContainsAny(rawURL, urlQueryFragmentDelims) {
+	// so reject raw '?'/'#' delimiters on file/http/https repository URLs before dispatching.
+	if (parsed.Scheme == fileScheme || parsed.Scheme == httpScheme || parsed.Scheme == httpsScheme) && strings.ContainsAny(rawURL, urlQueryFragmentDelims) {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", displayURL))
 	}
 	registry.RLock()
