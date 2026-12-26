@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -174,17 +173,12 @@ func (batch *lockBatch) prepare(ctx context.Context, targets []lockTarget, flag 
 
 func (batch *lockBatch) apply(ctx context.Context, ready []lockTarget, expiration time.Time, force, checkRevision bool) string {
 	var paths strings.Builder
-	var headRoot fs.Root
-	var headErr error
-	if !batch.unlock && checkRevision && len(ready) > 0 {
-		headRoot, _, headErr = batch.repo.Root(ctx, svn.InvalidRevnum)
-	}
 	for _, target := range ready {
 		if err := ctx.Err(); err != nil {
 			batch.report(target.name, nil, err)
 			continue
 		}
-		lock, err := batch.applyTarget(ctx, headRoot, headErr, target, expiration, force, checkRevision)
+		lock, err := batch.applyTarget(ctx, target, expiration, force, checkRevision)
 		if err == nil {
 			paths.WriteString(target.path)
 			paths.WriteByte('\n')
@@ -194,17 +188,12 @@ func (batch *lockBatch) apply(ctx context.Context, ready []lockTarget, expiratio
 	return paths.String()
 }
 
-func (batch *lockBatch) applyTarget(ctx context.Context, headRoot fs.Root, headErr error, target lockTarget, expiration time.Time, force, checkRevision bool) (*svn.Lock, error) {
+func (batch *lockBatch) applyTarget(ctx context.Context, target lockTarget, expiration time.Time, force, checkRevision bool) (*svn.Lock, error) {
 	if batch.unlock {
 		return nil, batch.repo.fs.Unlock(ctx, target.path, target.token, force)
 	}
 	if checkRevision {
-		if headErr != nil {
-			return nil, headErr
-		}
-		if err := checkLockTarget(ctx, headRoot, target); err != nil {
-			return nil, err
-		}
+		ctx = fsaccess.WithLockTarget(ctx, fsaccess.LockTarget{Revision: target.revision})
 	}
 	return batch.repo.fs.Lock(ctx, target.path, target.token, batch.user, batch.comment, expiration, force)
 }
@@ -225,24 +214,4 @@ func (batch *lockBatch) postHook(ctx context.Context, paths string) error {
 		return errors.Join(err, batch.callbackErr)
 	}
 	return err
-}
-
-func checkLockTarget(ctx context.Context, root fs.Root, target lockTarget) error {
-	kind, err := root.CheckPath(ctx, target.path)
-	if err != nil {
-		return err
-	}
-	if kind != svn.NodeFile {
-		return svn.NewError(svn.ErrFSNotFile, target.name)
-	}
-	if target.revision.IsValid() {
-		created, err := root.NodeCreatedRevision(ctx, target.path)
-		if err != nil {
-			return err
-		}
-		if created > target.revision {
-			return svn.NewError(svn.ErrFSOutOfDate, target.name)
-		}
-	}
-	return nil
 }

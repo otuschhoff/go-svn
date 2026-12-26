@@ -12,6 +12,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -25,19 +26,20 @@ var errLockReturnedNone = errors.New("lock operation returned no lock")
 
 // Lock locks a file in the repository and records the lock in the working copy, if any.
 func (client *Client) Lock(ctx context.Context, targetValue string, options LockOptions) (*svn.Lock, error) {
-	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{})
+	target, err := client.resolveLockTarget(ctx, targetValue)
 	if err != nil {
 		return nil, err
 	}
 	defer target.close()
-	if target.workingInfo != nil && target.workingInfo.Kind != svn.NodeFile {
-		return nil, svn.NewError(svn.ErrWCNotFile, fmt.Sprintf("The node '%s' is not a file", target.workingInfo.Path))
-	}
 	if err = target.reopenWritable(ctx, client.Callbacks); err != nil {
 		return nil, err
 	}
+	revision := svn.InvalidRevnum // A URL is never out of date.
+	if target.workingInfo != nil {
+		revision = target.revision
+	}
 	var result *svn.Lock
-	err = target.session.Lock(ctx, map[string]svn.Revnum{target.path: target.revision}, options.Comment, options.Force, func(_ string, lock *svn.Lock, lockErr error) error {
+	err = target.session.Lock(ctx, map[string]svn.Revnum{target.path: revision}, options.Comment, options.Force, func(_ string, lock *svn.Lock, lockErr error) error {
 		result = lock
 		return lockErr
 	})
@@ -59,6 +61,38 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 	return result, err
 }
 
+// resolveLockTarget resolves a working copy path to its BASE node: the lock of
+// a copy is not that of its source.
+func (client *Client) resolveLockTarget(ctx context.Context, targetValue string) (*resolvedTarget, error) {
+	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{})
+	if err != nil || target.workingInfo == nil {
+		return target, err
+	}
+	if err = target.useBase(ctx); err != nil {
+		target.close()
+		return nil, err
+	}
+	return target, nil
+}
+
+func (target *resolvedTarget) useBase(ctx context.Context) error {
+	info := *target.workingInfo
+	base, err := target.workingCopy.BaseInfo(ctx, info.Path)
+	if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && base.Presence != wc.PresenceNormal {
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", info.Path))
+	}
+	if err != nil {
+		return err
+	}
+	if base.Kind != svn.NodeFile {
+		return svn.NewError(svn.ErrWCNotFile, fmt.Sprintf("The node '%s' is not a file", info.Path))
+	}
+	info.RepositoryPath, info.Lock = base.RepositoryPath, base.Lock
+	target.workingInfo, target.revision = &info, base.Revision
+	target.url = joinRepositoryURL(base.RepositoryRoot, base.RepositoryPath)
+	return target.session.Reparent(ctx, target.url)
+}
+
 func (target *resolvedTarget) reopenWritable(ctx context.Context, callbacks *ra.Callbacks) error {
 	if target.workingCopy == nil {
 		return nil
@@ -71,7 +105,7 @@ func (target *resolvedTarget) reopenWritable(ctx context.Context, callbacks *ra.
 
 // Unlock releases the lock of a file. With force it also breaks the lock of another user.
 func (client *Client) Unlock(ctx context.Context, targetValue string, force bool) error {
-	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{})
+	target, err := client.resolveLockTarget(ctx, targetValue)
 	if err != nil {
 		return err
 	}
@@ -112,11 +146,11 @@ func unlockToken(ctx context.Context, target *resolvedTarget, targetValue string
 		return "", svn.NewError(svn.ErrClientMissingLockToken, fmt.Sprintf("'%s' is not locked in this working copy", targetValue))
 	}
 	lock, err := target.session.GetLock(ctx, target.path)
-	if err != nil {
+	if err != nil && !errors.Is(err, svn.ErrFSNotFound) { // Apache reports a missing path, the other servers no lock.
 		return "", err
 	}
 	if lock == nil {
-		return "", svn.NewError(svn.ErrRANotLocked, targetValue)
+		return "", svn.NewError(svn.ErrClientMissingLockToken, fmt.Sprintf("'%s' is not locked", svnpath.URIBasename(target.url)))
 	}
 	return lock.Token, nil
 }

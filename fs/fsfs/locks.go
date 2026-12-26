@@ -67,7 +67,7 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 			return getLockErr
 		}
 		if existing != nil && !steal {
-			return lockError(svn.ErrFSPathAlreadyLocked, canonical)
+			return svn.NewError(svn.ErrFSPathAlreadyLocked, fmt.Sprintf("Path '%s' is already locked by user '%s' in filesystem '%s'", canonical, existing.Owner, filesystem.currentUUID()))
 		}
 		result = &svn.Lock{Path: canonical, Token: token, Owner: owner, Comment: comment, IsDAVComment: target.DAVComment, CreationDate: time.Now().UTC(), ExpirationDate: expiration}
 		return filesystem.writeLock(result)
@@ -75,7 +75,9 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 	return result, err
 }
 
-// Check HEAD under the same write lock as publication (libsvn_fs_fs/lock.c:715-814).
+// Check HEAD under the same write lock as publication.
+//
+// Ported from subversion/libsvn_fs_fs/lock.c (1.15.0): check_lock.
 func (filesystem *FS) checkLockTarget(ctx context.Context, canonical string, revision svn.Revnum) error {
 	head, err := filesystem.YoungestRevision(ctx)
 	if err != nil {
@@ -89,11 +91,18 @@ func (filesystem *FS) checkLockTarget(ctx context.Context, canonical string, rev
 	if err != nil {
 		return err
 	}
+	if kind == svn.NodeNone {
+		code := svn.ErrFSNotFound
+		if revision.IsValid() {
+			code = svn.ErrFSOutOfDate
+		}
+		return svn.NewError(code, fmt.Sprintf("Path '%s' doesn't exist in HEAD revision", canonical))
+	}
 	if kind != svn.NodeFile {
-		return svn.ErrFSNotFile
+		return svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'%s' is not a file in filesystem '%s'", canonical, filesystem.currentUUID()))
 	}
 	if revision > head {
-		return svn.ErrFSNoSuchRevision
+		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
 	if !revision.IsValid() {
 		return nil
@@ -103,7 +112,7 @@ func (filesystem *FS) checkLockTarget(ctx context.Context, canonical string, rev
 		return err
 	}
 	if created > revision {
-		return svn.ErrFSOutOfDate
+		return svn.NewError(svn.ErrFSOutOfDate, fmt.Sprintf("Lock failed: newer version of '%s' exists", canonical))
 	}
 	return nil
 }
@@ -141,14 +150,11 @@ func (filesystem *FS) Unlock(ctx context.Context, nodePath, token string, breakL
 		if err != nil {
 			return err
 		}
-		if lock == nil {
-			return lockError(svn.ErrFSNoSuchLock, canonical)
+		if lock == nil || !breakLock && token != lock.Token {
+			return svn.NewError(svn.ErrFSNoSuchLock, fmt.Sprintf("No lock on path '%s' in filesystem '%s'", canonical, filesystem.currentUUID()))
 		}
 		if !breakLock {
-			if token != lock.Token {
-				return lockError(svn.ErrFSBadLockToken, canonical)
-			}
-			if err := fsaccess.CheckOwner(ctx, lock); err != nil {
+			if err := fsaccess.CheckUnlockOwner(ctx, lock, filesystem.currentUUID()); err != nil {
 				return err
 			}
 		}
