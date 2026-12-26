@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -121,17 +122,21 @@ func TestGroupLocationsShareSingleReloaderPerFile(t *testing.T) {
 	}
 	// Directory-suffixed or differently spelled paths must not share the valid file's reloader and must fail closed.
 	sep := string(filepath.Separator)
-	for _, distinct := range []string{
-		groupFile + sep,
-		groupFile + sep + ".",
-		dir + sep + "link" + sep + ".." + sep + "groups",
+	for _, tc := range []struct {
+		path      string
+		failClose bool
+	}{
+		{groupFile + sep, true},
+		// Windows strips a trailing "\." during CreateFile, so only Unix rejects groups/. with ENOTDIR.
+		{groupFile + sep + ".", runtime.GOOS != "windows"},
+		{dir + sep + "link" + sep + ".." + sep + "groups", true},
 	} {
-		pBad, badErr := buildLocationPolicy(location{Mode: "group", Group: "devs", GroupFile: distinct}, nil, loaders)
+		pBad, badErr := buildLocationPolicy(location{Mode: "group", Group: "devs", GroupFile: tc.path}, nil, loaders)
 		if badErr != nil {
 			t.Fatal(badErr)
 		}
-		if pBad.GroupFallback("alice") {
-			t.Fatalf("invalid group path %q unexpectedly inherited membership", distinct)
+		if tc.failClose && pBad.GroupFallback("alice") {
+			t.Fatalf("invalid group path %q unexpectedly inherited membership", tc.path)
 		}
 	}
 	if len(loaders) != 4 {
