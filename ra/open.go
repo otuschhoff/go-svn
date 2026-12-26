@@ -44,14 +44,24 @@ func Register(scheme string, factory Factory) {
 	registry.factories[scheme] = factory
 }
 
-// redactRawURL masks any ":password@" userinfo in a raw URL string so
-// credentials are never leaked in diagnostics even when url.Parse fails.
-func redactRawURL(raw string) string {
+// RedactURL masks any ":password@" userinfo in a raw URL string so credentials
+// are never leaked in diagnostics even when url.Parse fails or rejects the URL.
+//
+// Per RFC 3986 Section 3.2, the authority component ends at the first "/", "?",
+// or "#" delimiter after "://", so query or fragment parameters containing ":"
+// and "@" (such as "http://example.com?x=a:b@c") are preserved unmodified with
+// zero heap allocations when no password is present in authority.
+func RedactURL(raw string) string {
 	scheme, rest, hasScheme := strings.Cut(raw, urlSchemeSep)
 	if !hasScheme {
 		return raw
 	}
-	authority, tail, hasSlash := strings.Cut(rest, "/")
+	authority := rest
+	tail := ""
+	if delim := strings.IndexAny(rest, "/?#"); delim >= 0 {
+		authority = rest[:delim]
+		tail = rest[delim:]
+	}
 	at := strings.LastIndexByte(authority, '@')
 	if at < 0 {
 		return raw
@@ -61,11 +71,7 @@ func redactRawURL(raw string) string {
 	if !hasPass {
 		return raw
 	}
-	redacted := scheme + urlSchemeSep + user + redactedPasswordMask + host
-	if hasSlash {
-		redacted += "/" + tail
-	}
-	return redacted
+	return scheme + urlSchemeSep + user + redactedPasswordMask + host + tail
 }
 
 // Open selects a registered factory for rawURL and returns its session and
@@ -77,13 +83,10 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
+	displayURL := RedactURL(rawURL)
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Scheme == "" {
-		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", redactRawURL(rawURL)))
-	}
-	displayURL := rawURL
-	if parsed.User != nil {
-		displayURL = parsed.Redacted()
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", displayURL))
 	}
 	parsed.Scheme = strings.ToLower(parsed.Scheme)
 	registry.RLock()

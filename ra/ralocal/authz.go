@@ -49,6 +49,9 @@ func (session *Session) canRead(ctx context.Context, absolute string) (bool, err
 // Ported from subversion/svnserve/serve.c (1.15.0): lookup_access, must_have_access.
 // Unlike libsvn_repos callbacks, command-level lookup errors count as denials.
 func (session *Session) lookupRead(ctx context.Context, fullPath string) bool {
+	if session.authz == nil {
+		return true
+	}
 	ok, err := session.canRead(ctx, "/"+fullPath)
 	return err == nil && ok
 }
@@ -71,39 +74,59 @@ func (session *Session) requireWrite(ctx context.Context, needsUsername bool) er
 	return nil
 }
 
+type lockAuthzResult struct {
+	lock *svn.Lock
+	err  error
+}
+
+func (session *Session) partitionLockTargets(ctx context.Context, names []string) (map[string]struct{}, map[string]lockAuthzResult, error) {
+	results := make(map[string]lockAuthzResult, len(names))
+	allowed := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		joined, err := session.joinPath(name)
+		if err != nil {
+			return nil, nil, err
+		}
+		if session.lookupWrite(ctx, "/"+joined) {
+			allowed[name] = struct{}{}
+		} else {
+			results[name] = lockAuthzResult{err: svn.ErrRANotAuthorized}
+		}
+	}
+	return allowed, results, nil
+}
+
 // Ported from svnserve/serve.c: lock_many, unlock_many. Even single-target
 // RA calls use the batch protocol. Only authorized paths reach hooks and FS.
 func changeLocks[T any](ctx context.Context, session *Session, targets map[string]T, needsUsername bool, callback ra.LockCallback, apply func(map[string]T, ra.LockCallback) error) error {
+	if err := session.validSession(ctx); err != nil {
+		return err
+	}
 	if err := session.requireWrite(ctx, needsUsername); err != nil {
 		return err
 	}
 	if session.authz == nil {
 		return apply(targets, callback)
 	}
-	type result struct {
-		lock *svn.Lock
-		err  error
+	sortedNames := slices.Sorted(maps.Keys(targets))
+	allowedSet, results, err := session.partitionLockTargets(ctx, sortedNames)
+	if err != nil {
+		return err
 	}
-	results := make(map[string]result, len(targets))
-	allowed := make(map[string]T, len(targets))
-	for name, value := range targets {
-		if err := ctx.Err(); err != nil {
-			return err
+	if len(allowedSet) > 0 {
+		allowed := make(map[string]T, len(allowedSet))
+		for name := range allowedSet {
+			allowed[name] = targets[name]
 		}
-		if session.lookupWrite(ctx, "/"+session.join(name)) {
-			allowed[name] = value
-		} else {
-			results[name] = result{err: svn.ErrRANotAuthorized}
-		}
-	}
-	var err error
-	if len(allowed) > 0 {
 		err = apply(allowed, func(name string, lock *svn.Lock, cbErr error) error {
-			results[name] = result{lock, cbErr}
+			results[name] = lockAuthzResult{lock, cbErr}
 			return nil
 		})
 	}
-	for _, name := range slices.Sorted(maps.Keys(targets)) {
+	for _, name := range sortedNames {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -135,7 +158,13 @@ func (session *Session) readRoot(ctx context.Context, fullPath string, revision 
 // Ported from subversion/svnserve/serve.c (1.15.0): get_inherited_props.
 // Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_get_inherited_props.
 func (session *Session) GetInheritedProps(ctx context.Context, name string, revision svn.Revnum) ([]ra.InheritedProps, error) {
-	fullPath := session.join(name)
+	if err := session.validSession(ctx); err != nil {
+		return nil, err
+	}
+	fullPath, err := session.joinPath(name)
+	if err != nil {
+		return nil, err
+	}
 	root, _, err := session.readRoot(ctx, fullPath, revision)
 	if err != nil {
 		return nil, err
@@ -178,7 +207,13 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 // Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_get_mergeinfo2.
 // Ported from subversion/svnserve/serve.c (1.15.0): get_mergeinfo, mergeinfo_receiver.
 func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revision svn.Revnum, inheritance mergeinfo.Inheritance, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
-	fullPaths := session.paths(paths)
+	if err := session.validSession(ctx); err != nil {
+		return nil, err
+	}
+	fullPaths, err := session.joinPaths(paths)
+	if err != nil {
+		return nil, err
+	}
 	resolved, err := session.repository.ResolveRevision(ctx, revision)
 	if err != nil {
 		return nil, err
@@ -214,7 +249,13 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 //
 // Ported from subversion/svnserve/serve.c (1.15.0): get_lock.
 func (session *Session) GetLock(ctx context.Context, name string) (*svn.Lock, error) {
-	fullPath := session.join(name)
+	if err := session.validSession(ctx); err != nil {
+		return nil, err
+	}
+	fullPath, err := session.joinPath(name)
+	if err != nil {
+		return nil, err
+	}
 	if !session.lookupRead(ctx, fullPath) {
 		return nil, svn.ErrRANotAuthorized
 	}
@@ -225,7 +266,14 @@ func (session *Session) GetLock(ctx context.Context, name string) (*svn.Lock, er
 //
 // Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_get_locks2, get_locks_callback.
 func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Depth) (map[string]*svn.Lock, error) {
-	locks, err := session.repository.GetLocks(ctx, session.join(name), depth)
+	if err := session.validSession(ctx); err != nil {
+		return nil, err
+	}
+	fullPath, err := session.joinPath(name)
+	if err != nil {
+		return nil, err
+	}
+	locks, err := session.repository.GetLocks(ctx, fullPath, depth)
 	if err != nil || session.authz == nil {
 		return locks, err
 	}

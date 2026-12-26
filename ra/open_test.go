@@ -117,3 +117,103 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 		t.Fatalf("malformed URL leaked password or unexpected error: %v", err)
 	}
 }
+
+//nolint:gosec // G101: synthetic URL fixtures testing RedactURL password masking
+func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
+	pw := "s3cr3t"
+	complexPW := "p@ss:w0rd"
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "no_scheme",
+			raw:  "alice:" + pw + "@example.com/repo",
+			want: "alice:" + pw + "@example.com/repo",
+		},
+		{
+			name: "username_only",
+			raw:  "https://alice@example.com/repo",
+			want: "https://alice@example.com/repo",
+		},
+		{
+			name: "password_with_path",
+			raw:  "https://alice:" + pw + "@example.com/svn/repo",
+			want: "https://alice:xxxxx@example.com/svn/repo",
+		},
+		{
+			name: "password_containing_at_and_colon",
+			raw:  "svn://alice:" + complexPW + "@example.com:3690/repo",
+			want: "svn://alice:xxxxx@example.com:3690/repo",
+		},
+		{
+			name: "password_with_pathless_query_containing_at",
+			raw:  "http://alice:" + pw + "@example.com?x=y@z",
+			want: "http://alice:xxxxx@example.com?x=y@z",
+		},
+		{
+			name: "password_with_pathless_fragment_containing_at",
+			raw:  "http://alice:" + pw + "@example.com#frag:a@b",
+			want: "http://alice:xxxxx@example.com#frag:a@b",
+		},
+		{
+			name: "no_userinfo_pathless_query_with_colon_and_at_unchanged",
+			raw:  "http://example.com?x=a:b@c",
+			want: "http://example.com?x=a:b@c",
+		},
+		{
+			name: "no_userinfo_pathless_fragment_with_colon_and_at_unchanged",
+			raw:  "http://example.com#x=a:b@c",
+			want: "http://example.com#x=a:b@c",
+		},
+		{
+			name: "username_only_with_query_colon_and_at_unchanged",
+			raw:  "http://alice@example.com?x=a:b@c",
+			want: "http://alice@example.com?x=a:b@c",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RedactURL(tc.raw); got != tc.want {
+				t.Fatalf("RedactURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRegisterPanicsAndNilFactorySession(t *testing.T) {
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s did not panic", name)
+			}
+		}()
+		fn()
+	}
+	assertPanics("empty scheme", func() {
+		Register("   ", func(context.Context, *url.URL, *Callbacks) (Session, string, error) { return nil, "", nil })
+	})
+	assertPanics("nil factory", func() {
+		Register("ra-nil-factory", nil)
+	})
+	Register("ra-nil-session", func(context.Context, *url.URL, *Callbacks) (Session, string, error) {
+		return nil, "", nil //nolint:nilnil // intentionally returning (nil, "", nil) to test Open's guard
+	})
+	assertPanics("duplicate scheme", func() {
+		Register("RA-NIL-SESSION", func(context.Context, *url.URL, *Callbacks) (Session, string, error) { return nil, "", nil })
+	})
+	if _, _, err := Open(t.Context(), "ra-nil-session://example.com/repo", nil); !errors.Is(err, svn.ErrRACannotCreateSession) {
+		t.Fatalf("nil session factory error = %v, want ErrRACannotCreateSession", err)
+	}
+
+	const secret = "top-s3cr3t"
+	Register("ra-fail-secret", func(context.Context, *url.URL, *Callbacks) (Session, string, error) {
+		return nil, "", errors.New("boom")
+	})
+	_, _, err := Open(t.Context(), "ra-fail-secret://alice:"+secret+"@example.com?x=y@z", nil)
+	if !errors.Is(err, svn.ErrRACannotCreateSession) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("factory failure leaked password or wrong code: %v", err)
+	}
+}

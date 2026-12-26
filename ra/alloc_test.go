@@ -1,0 +1,24 @@
+//go:build !race
+
+package ra
+
+import "testing"
+
+func TestRedactURLZeroAllocsWithoutPassword(t *testing.T) {
+	inputs := []string{
+		"https://example.com/svn/repo/trunk",
+		"http://example.com?x=a:b@c",
+		"http://alice@example.com/svn/repo?x=a:b@c",
+		"file:///var/svn/repos/project",
+	}
+	for _, raw := range inputs {
+		allocs := testing.AllocsPerRun(100, func() {
+			if got := RedactURL(raw); got != raw {
+				t.Fatalf("RedactURL(%q) = %q", raw, got)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("RedactURL(%q) allocated %.1f objects, want 0", raw, allocs)
+		}
+	}
+}
