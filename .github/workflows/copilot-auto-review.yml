@@ -13,13 +13,12 @@ concurrency:
 jobs:
   request-copilot-review:
     name: Request Copilot code review
-    # Owner PRs are covered by the repository Copilot review ruleset; request
-    # Copilot on behalf of the owner for external human contributors (e.g. Clickin).
-    if: >-
-      github.event.pull_request.user.login != 'otuschhoff' &&
-      github.event.pull_request.user.type == 'User'
+    # Owner PRs are covered by the repository Copilot review ruleset. Limit
+    # automated PAT-backed review requests to an explicit trusted contributor
+    # allowlist (Clickin) to protect the owner's Copilot review allowance.
+    if: github.event.pull_request.user.login == 'Clickin'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
       - name: Check secret configuration
         id: check
@@ -39,19 +38,71 @@ jobs:
         with:
           github-token: ${{ secrets.COPILOT_REVIEW_PAT }}
           script: |
-            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+            const pullNumber = context.payload.pull_request.number;
             const copilotBot = "copilot-pull-request-reviewer[bot]";
-            const alreadyRequested = (pr.requested_reviewers ?? []).some(
-              (r) => r.login === copilotBot
-            );
-            if (alreadyRequested) {
-              core.info(`Copilot review is already requested on PR #${pr.number}.`);
+            // GitHub REST API may return "Copilot" for pending Copilot review requests.
+            const copilotLogins = new Set([copilotBot, "Copilot"]);
+            const isCopilotPending = (pr) =>
+              (pr.requested_reviewers ?? []).some((r) => copilotLogins.has(r.login));
+
+            const fetchPR = async () => {
+              const { data } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: pullNumber,
+              });
+              return data;
+            };
+
+            const hasReviewedHead = async (headSha) => {
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                owner,
+                repo,
+                pull_number: pullNumber,
+                per_page: 100,
+              });
+              return reviews.some(
+                (r) => r.user && copilotLogins.has(r.user.login) && r.commit_id === headSha
+              );
+            };
+
+            let pr = await fetchPR();
+            if (isCopilotPending(pr)) {
+              if (context.payload.action !== "synchronize") {
+                core.info(`Copilot review is already pending on PR #${pullNumber}.`);
+                return;
+              }
+              // On synchronize, wait for the in-flight review to complete so the
+              // new head commit is not skipped if Copilot reviewed an older SHA.
+              const maxAttempts = 12;
+              const pollMs = 20_000;
+              for (let attempt = 1; attempt <= maxAttempts && isCopilotPending(pr); attempt++) {
+                core.info(
+                  `Waiting for pending Copilot review on PR #${pullNumber} (${attempt}/${maxAttempts})...`
+                );
+                await new Promise((resolve) => setTimeout(resolve, pollMs));
+                pr = await fetchPR();
+              }
+              if (isCopilotPending(pr)) {
+                core.notice(
+                  `Copilot review is still pending on PR #${pullNumber} after waiting; skipping follow-up request.`
+                );
+                return;
+              }
+            }
+
+            if (await hasReviewedHead(pr.head.sha)) {
+              core.info(
+                `Copilot has already reviewed commit ${pr.head.sha} on PR #${pullNumber}.`
+              );
               return;
             }
+
             await github.rest.pulls.requestReviewers({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: pr.number,
+              owner,
+              repo,
+              pull_number: pullNumber,
               reviewers: [copilotBot],
             });
-            core.info(`Requested Copilot code review on PR #${pr.number}.`);
+            core.info(`Requested Copilot code review on PR #${pullNumber} (${pr.head.sha}).`);
