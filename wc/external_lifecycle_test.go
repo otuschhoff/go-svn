@@ -75,6 +75,25 @@ func TestFileExternalLocalEdits(t *testing.T) {
 	if got := string(testutil.ReadFile(t, target)); got != "mine\ntwo\ntheirs\n" {
 		t.Fatalf("merged external = %q", got)
 	}
+	if _, err = db.Info(ctx, target); !errors.Is(err, svn.ErrWCPathNotFound) {
+		t.Fatalf("the edited file is still an external: %v", err)
+	}
+	if entries, err = db.Externals(ctx); err != nil || len(entries) != 0 {
+		t.Fatalf("registrations after removal = %+v, %v", entries, err)
+	}
+	if err = os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.recordUpdateExternals(ctx, "", "trunk", []byte(`-r2 ^/file@HEAD vendor/file`)); err != nil {
+		t.Fatal(err)
+	}
+	install(1, base)
+	if err = os.WriteFile(target, []byte("mine\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err = db.Externals(ctx); err != nil || len(entries) != 1 {
+		t.Fatalf("registration = %+v, %v", entries, err)
+	}
 	if err = db.RemoveExternal(ctx, entries[0], true); err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +102,9 @@ func TestFileExternalLocalEdits(t *testing.T) {
 	}
 	if _, err = os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("file after forced removal: %v", err)
+	}
+	if _, err = os.Lstat(filepath.Dir(target)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty parent directory after removal: %v", err)
 	}
 }
 
@@ -102,7 +124,7 @@ func TestRemoveDirectoryExternalPreservesUnversionedFiles(t *testing.T) {
 	if err = os.WriteFile(local, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err = RemoveDirectoryExternal(ctx, root); err != nil {
+	if err = RemoveDirectoryExternal(ctx, root); !errors.Is(err, svn.ErrWCLeftLocalMod) {
 		t.Fatal(err)
 	}
 	if _, err = os.Stat(filepath.Join(root, ".svn")); !errors.Is(err, os.ErrNotExist) {

@@ -165,7 +165,7 @@ func removeExternal(ctx context.Context, database *wc.Database, external wc.Exte
 	if options.Notify != nil {
 		options.Notify(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
 	}
-	if errors.Is(err, svn.ErrClientModified) || errors.Is(err, svn.ErrWCObstructedUpdate) {
+	if errors.Is(err, svn.ErrClientModified) || errors.Is(err, svn.ErrWCLeftLocalMod) || errors.Is(err, svn.ErrWCObstructedUpdate) {
 		return nil
 	}
 	return err
@@ -455,7 +455,7 @@ func inRepository(ctx context.Context, session ra.Session, repositoryURL string,
 }
 
 func (client *Client) replaceExternal(ctx context.Context, repositoryURL, destination string, revision svn.Revnum, options wc.UpdateOptions, visited map[string]bool) error {
-	if err := wc.RemoveDirectoryExternal(ctx, destination); err != nil {
+	if err := wc.RemoveDirectoryExternal(ctx, destination); err != nil && !errors.Is(err, svn.ErrWCLeftLocalMod) {
 		return err
 	}
 	return client.updateDirectoryExternal(ctx, repositoryURL, destination, revision, options, visited)

@@ -464,7 +464,8 @@ func (database *Database) removeUnmodified(ctx context.Context) error {
 }
 
 // RemoveDirectoryExternal detaches a clean nested WC, leaving unversioned
-// files and independently registered child externals in place.
+// files and independently registered child externals in place. It returns
+// svn.ErrWCLeftLocalMod if the directory stays because of them.
 func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
 	nested, err := openDirectoryExternal(ctx, targetPath)
 	if err != nil {
@@ -487,10 +488,17 @@ func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
 	if err = os.RemoveAll(filepath.Join(targetPath, ".svn")); err != nil {
 		return fmt.Errorf("remove external administrative directory: %w", err)
 	}
-	return removeDirectory(targetPath, false)
+	if err = removeDirectory(targetPath, false); err != nil {
+		return err
+	}
+	if _, err = os.Lstat(targetPath); err == nil {
+		return svn.NewError(svn.ErrWCLeftLocalMod, fmt.Sprintf("'%s' still has unversioned files", targetPath))
+	}
+	return nil
 }
 
-// RemoveExternal removes a registered external, protecting local file edits unless forced.
+// RemoveExternal removes a registered external and the directories above it that it leaves empty.
+// Unless forced it keeps an edited file as an unversioned one and returns svn.ErrWCLeftLocalMod.
 func (database *Database) RemoveExternal(ctx context.Context, external External, force bool) error {
 	targetPath, err := database.ExternalPath(external.LocalPath)
 	if err != nil {
@@ -500,26 +508,54 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("inspect external before removal: %w", statErr)
 	}
+	var left error
 	switch {
 	case external.Kind == svn.NodeFile:
 		remove, checkErr := database.canRemoveFileExternal(ctx, targetPath, errors.Is(statErr, os.ErrNotExist), force)
-		if checkErr != nil || !remove {
+		if errors.Is(checkErr, svn.ErrWCLeftLocalMod) {
+			left = checkErr
+		} else if checkErr != nil || !remove {
 			return checkErr
 		}
 		if _, err = database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND file_external=1`, database.wcID, external.LocalPath); err != nil {
 			return sqlTargetError("delete file external node", external.LocalPath, err)
 		}
+		if _, err = database.sql.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath); err != nil {
+			return sqlTargetError("delete changes of file external", external.LocalPath, err)
+		}
+		if left != nil {
+			break
+		}
 		if err = removeFile(targetPath); err != nil {
 			return err
 		}
 	case statErr == nil:
-		if err = RemoveDirectoryExternal(ctx, targetPath); err != nil {
+		if err = RemoveDirectoryExternal(ctx, targetPath); errors.Is(err, svn.ErrWCLeftLocalMod) {
+			left = err
+		} else if err != nil {
 			return err
 		}
 	}
 	_, err = database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath)
 	if err != nil {
 		return sqlTargetError("delete external registration", external.LocalPath, err)
+	}
+	if left != nil {
+		return left
+	}
+	return database.removeEmptyParents(ctx, external)
+}
+
+// removeEmptyParents removes the unversioned directories between an external and its definition, if they are empty.
+// They would obstruct a new external in their place. Like libsvn_client/externals.c: handle_external_item_removal.
+func (database *Database) removeEmptyParents(ctx context.Context, external External) error {
+	for dir := svnpath.RelpathDirname(external.LocalPath); dir != "" && dir != external.DefinitionPath; dir = svnpath.RelpathDirname(dir) {
+		if _, err := database.readNode(ctx, "NODES_CURRENT", dir); !errors.Is(err, svn.ErrWCPathNotFound) {
+			return err
+		}
+		if os.Remove(filepath.Join(database.wcRoot, filepath.FromSlash(dir))) != nil {
+			return nil // Not empty.
+		}
 	}
 	return nil
 }
