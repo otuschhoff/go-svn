@@ -116,12 +116,11 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 	}
 	present, err := remainingExternals(ctx, database, targetPath, options)
 	if err != nil {
-		return err
+		return joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
 	}
 	failed := client.processExternals(ctx, database, targetPath, options, visited, false)
 	if failed != nil && !errors.Is(failed, svn.ErrCLErrorProcessingExternals) {
-		restorePendingExternalRemovals(ctx, database, previous, present)
-		return failed
+		return joinRestoreError(failed, restorePendingExternalRemovals(ctx, database, previous, present))
 	}
 	for i, external := range previous {
 		if present[external.LocalPath] {
@@ -136,24 +135,39 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 			continue
 		}
 		if err != nil {
-			restorePendingExternalRemovals(ctx, database, previous[i:], present)
-			return err
+			return joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous[i:], present))
 		}
 	}
 	return failed
 }
 
 // restorePendingExternalRemovals re-registers dropped externals that were not
-// yet removed when reconciliation aborted early (e.g. context cancellation), so
-// a subsequent update can still remove them instead of leaving untracked dirs.
-func restorePendingExternalRemovals(ctx context.Context, database *wc.Database, pending []wc.External, present map[string]bool) {
+// yet removed when an update or reconciliation aborted early (e.g. context
+// cancellation), so a subsequent update can still remove them instead of
+// leaving untracked directories. It attempts every entry and joins any errors.
+func restorePendingExternalRemovals(ctx context.Context, database *wc.Database, pending []wc.External, present map[string]bool) error {
+	if len(pending) == 0 {
+		return nil
+	}
 	restoreCtx := context.WithoutCancel(ctx)
+	var restoreErr error
 	for _, external := range pending {
 		if present[external.LocalPath] {
 			continue
 		}
-		_ = database.RegisterExternal(restoreCtx, external)
+		if err := database.RegisterExternal(restoreCtx, external); err != nil {
+			restoreErr = errors.Join(restoreErr, err)
+		}
 	}
+	return restoreErr
+}
+
+// joinRestoreError keeps origErr unchanged when restoreErr is nil.
+func joinRestoreError(origErr, restoreErr error) error {
+	if restoreErr == nil {
+		return origErr
+	}
+	return errors.Join(origErr, restoreErr)
 }
 
 // remainingExternals returns the paths of the defined externals that the update keeps.
@@ -461,7 +475,7 @@ func (client *Client) updateExternalWC(ctx context.Context, session ra.Session, 
 			_, err = database.Switch(ctx, session, destination, repositoryURL, revision, options)
 		}
 		if err != nil {
-			return err
+			return joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
 		}
 		return client.reconcileExternals(ctx, database, destination, previous, options, visited)
 	})
