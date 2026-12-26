@@ -124,6 +124,20 @@ linters:
     nestif:
       min-complexity: 4  # Encourages early-return guard clauses
 
+    mnd:
+      ignored-numbers:
+        - "0"
+        - "1"
+        - "2"
+        - "10"
+        - "16"
+        - "32"
+        - "64"
+        - "100"
+
+    dupl:
+      threshold: 150
+
     interfacebloat:
       max: 5 # Enforces small, focused interfaces
 
@@ -327,6 +341,7 @@ linters:
           - exhaustruct_v5
           - forbidigo
           - forcetypeassert
+          - mnd
           - unparam
       - path: _test\.go
         linters:
