@@ -3,6 +3,7 @@ package ra
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -15,6 +16,12 @@ const (
 	svnTunnelWildcardScheme = "svn+*"
 	fileScheme              = "file"
 	urlSchemeSep            = "://"
+	urlAuthorityPrefix      = "//"
+	urlAuthorityDelims      = "/?#"
+	urlSchemeForbidden      = "/?#:"
+	urlQueryFragmentDelims  = "?#"
+	urlInvalidAuthorityByte = "\"<>[]\\^`{|}"
+	asciiDEL                = 0x7f
 	redactedPasswordMask    = ":xxxxx@"
 )
 
@@ -44,28 +51,177 @@ func Register(scheme string, factory Factory) {
 	registry.factories[scheme] = factory
 }
 
-// redactRawURL masks any ":password@" userinfo in a raw URL string so
-// credentials are never leaked in diagnostics even when url.Parse fails.
-func redactRawURL(raw string) string {
-	scheme, rest, hasScheme := strings.Cut(raw, urlSchemeSep)
-	if !hasScheme {
+// isSimpleASCIIAuthority reports whether s contains only unescaped printable
+// ASCII bytes that net/url always accepts in a host or userinfo token, with
+// zero allocations. Anything else (percent-escapes, non-ASCII UTF-8 hostnames,
+// whitespace, or control bytes) defers to url.Parse as the source of truth.
+func isSimpleASCIIAuthority(s string) bool {
+	for i := range len(s) {
+		b := s[i]
+		if b <= ' ' || b >= asciiDEL || b == '%' || strings.IndexByte(urlInvalidAuthorityByte, b) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isOptionalDecimalPort(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSimpleASCIIHostPort(hostPort string) bool {
+	if strings.HasPrefix(hostPort, "[") {
+		closeIdx := strings.IndexByte(hostPort, ']')
+		if closeIdx <= 1 {
+			return false
+		}
+		literal := hostPort[1:closeIdx]
+		if strings.IndexByte(literal, '%') >= 0 {
+			return false
+		}
+		addr, err := netip.ParseAddr(literal)
+		if err != nil || !addr.Is6() {
+			return false
+		}
+		portPart := hostPort[closeIdx+1:]
+		return portPart == "" || (portPart[0] == ':' && isOptionalDecimalPort(portPart[1:]))
+	}
+	host, port, hasColon := strings.Cut(hostPort, ":")
+	if !hasColon {
+		return isSimpleASCIIAuthority(host)
+	}
+	return isSimpleASCIIAuthority(host) && isOptionalDecimalPort(port)
+}
+
+func isValidSimpleScheme(scheme string) bool {
+	if scheme == "" {
+		return false
+	}
+	for i := range len(scheme) {
+		b := scheme[i]
+		isLetter := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+			continue
+		}
+		if !isLetter && (b < '0' || b > '9') && b != '+' && b != '-' && b != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidSimplePrefix(prefix string) bool {
+	if prefix == urlAuthorityPrefix {
+		return true
+	}
+	scheme, ok := strings.CutSuffix(prefix, urlSchemeSep)
+	return ok && isValidSimpleScheme(scheme)
+}
+
+func isValidOpaqueURL(raw string, sep int) bool {
+	if scheme, _, hasColon := strings.Cut(raw[:sep], ":"); hasColon && isValidSimpleScheme(scheme) && isSimpleTail(raw[len(scheme)+1:]) {
+		return true
+	}
+	parsed, err := url.Parse(raw)
+	return err == nil && parsed.Scheme != ""
+}
+
+func isSimpleTail(tail string) bool {
+	for i := range len(tail) {
+		b := tail[i]
+		if b < ' ' || b == asciiDEL || b == '%' {
+			return false
+		}
+	}
+	return true
+}
+
+func splitURLPrefix(raw string) (string, string, bool, bool) {
+	if strings.HasPrefix(raw, urlAuthorityPrefix) {
+		return raw[:len(urlAuthorityPrefix)], raw[len(urlAuthorityPrefix):], true, false
+	}
+	sep := strings.Index(raw, urlSchemeSep)
+	if sep < 0 {
+		return "", "", false, false
+	}
+	end := sep + len(urlSchemeSep)
+	prefix, rest := raw[:end], raw[end:]
+	if !strings.ContainsAny(raw[:sep], urlSchemeForbidden) {
+		return prefix, rest, true, false
+	}
+	if isValidOpaqueURL(raw, sep) {
+		return "", "", false, false
+	}
+	return prefix, rest, false, true
+}
+
+// RedactURL masks any ":password@" userinfo in a raw URL string so credentials
+// are never leaked in diagnostics even when url.Parse fails or rejects the URL.
+//
+// Per RFC 3986 Section 3.2, the authority component after "://" (or leading
+// "//" for scheme-relative URLs) ends at the first "/", "?", or "#" delimiter,
+// so query or fragment parameters containing ":" and "@" (such as
+// "http://example.com?x=a:b@c" or "http://[::1]?x=a:b@c") are preserved
+// unmodified with zero heap allocations when no password is present in
+// authority. Malformed URLs rejected by url.Parse (for example unencoded "/",
+// "?", "#", or whitespace inside userinfo before "@") conservatively mask from
+// the first ":" through the last "@".
+func RedactURL(raw string) string {
+	prefix, rest, hasAuthority, malformedScheme := splitURLPrefix(raw)
+	if malformedScheme {
+		return redactMalformedRest(prefix, rest, raw)
+	}
+	if !hasAuthority {
 		return raw
 	}
-	authority, tail, hasSlash := strings.Cut(rest, "/")
+	authority := rest
+	tail := ""
+	if delim := strings.IndexAny(rest, urlAuthorityDelims); delim >= 0 {
+		authority = rest[:delim]
+		tail = rest[delim:]
+	}
 	at := strings.LastIndexByte(authority, '@')
-	if at < 0 {
-		return raw
+	var user string
+	hasPass := false
+	if at >= 0 {
+		user, _, hasPass = strings.Cut(authority[:at], ":")
 	}
-	userinfo, host := authority[:at], authority[at+1:]
-	user, _, hasPass := strings.Cut(userinfo, ":")
+	// Fast path: provably valid password-free URL (0 heap allocations).
+	if !hasPass && isValidSimplePrefix(prefix) && isSimpleTail(tail) {
+		if at < 0 && isSimpleASCIIHostPort(authority) {
+			return raw
+		}
+		if at >= 0 && isSimpleASCIIAuthority(authority[:at]) && isSimpleASCIIHostPort(authority[at+1:]) {
+			return raw
+		}
+	}
+	if _, err := url.Parse(raw); err != nil {
+		return redactMalformedRest(prefix, rest, raw)
+	}
 	if !hasPass {
 		return raw
 	}
-	redacted := scheme + urlSchemeSep + user + redactedPasswordMask + host
-	if hasSlash {
-		redacted += "/" + tail
+	return prefix + user + redactedPasswordMask + authority[at+1:] + tail
+}
+
+func redactMalformedRest(prefix, rest, raw string) string {
+	at := strings.LastIndexByte(rest, '@')
+	if at < 0 {
+		return raw
 	}
-	return redacted
+	user, _, hasPass := strings.Cut(rest[:at], ":")
+	if !hasPass {
+		return raw
+	}
+	return prefix + user + redactedPasswordMask + rest[at+1:]
 }
 
 // Open selects a registered factory for rawURL and returns its session and
@@ -77,15 +233,17 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
+	displayURL := RedactURL(rawURL)
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Scheme == "" {
-		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", redactRawURL(rawURL)))
-	}
-	displayURL := rawURL
-	if parsed.User != nil {
-		displayURL = parsed.Redacted()
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", displayURL))
 	}
 	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	// url.Parse drops an empty trailing '#' (unlike '?' which sets ForceQuery),
+	// so reject raw '?'/'#' delimiters on file:// URLs before dispatching.
+	if parsed.Scheme == fileScheme && strings.ContainsAny(rawURL, urlQueryFragmentDelims) {
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", displayURL))
+	}
 	registry.RLock()
 	factory := registry.factories[parsed.Scheme]
 	if factory == nil && strings.HasPrefix(parsed.Scheme, svnTunnelSchemePrefix) {

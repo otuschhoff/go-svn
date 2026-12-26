@@ -117,3 +117,269 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 		t.Fatalf("malformed URL leaked password or unexpected error: %v", err)
 	}
 }
+
+//nolint:gosec // G101: synthetic URL fixtures testing RedactURL password masking
+func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
+	pw := "s3cr3t"
+	complexPW := "p@ss:w0rd"
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "no_scheme",
+			raw:  "alice:" + pw + "@example.com/repo",
+			want: "alice:" + pw + "@example.com/repo",
+		},
+		{
+			name: "username_only",
+			raw:  "https://alice@example.com/repo",
+			want: "https://alice@example.com/repo",
+		},
+		{
+			name: "password_with_path",
+			raw:  "https://alice:" + pw + "@example.com/svn/repo",
+			want: "https://alice:xxxxx@example.com/svn/repo",
+		},
+		{
+			name: "password_containing_at_and_colon",
+			raw:  "svn://alice:" + complexPW + "@example.com:3690/repo",
+			want: "svn://alice:xxxxx@example.com:3690/repo",
+		},
+		{
+			name: "password_with_pathless_query_containing_at",
+			raw:  "http://alice:" + pw + "@example.com?x=y@z",
+			want: "http://alice:xxxxx@example.com?x=y@z",
+		},
+		{
+			name: "password_with_pathless_fragment_containing_at",
+			raw:  "http://alice:" + pw + "@example.com#frag:a@b",
+			want: "http://alice:xxxxx@example.com#frag:a@b",
+		},
+		{
+			name: "no_userinfo_pathless_query_with_colon_and_at_unchanged",
+			raw:  "http://example.com?x=a:b@c",
+			want: "http://example.com?x=a:b@c",
+		},
+		{
+			name: "no_userinfo_pathless_fragment_with_colon_and_at_unchanged",
+			raw:  "http://example.com#x=a:b@c",
+			want: "http://example.com#x=a:b@c",
+		},
+		{
+			name: "username_only_with_query_colon_and_at_unchanged",
+			raw:  "http://alice@example.com?x=a:b@c",
+			want: "http://alice@example.com?x=a:b@c",
+		},
+		{
+			name: "host_port_with_query_at_unchanged",
+			raw:  "http://example.com:8080?x=a@b",
+			want: "http://example.com:8080?x=a@b",
+		},
+		{
+			name: "host_empty_port_with_query_at_unchanged",
+			raw:  "http://example.com:?x=a@b",
+			want: "http://example.com:?x=a@b",
+		},
+		{
+			name: "svn_host_port_with_query_at_unchanged",
+			raw:  "svn://example.com:3690?x=a@b",
+			want: "svn://example.com:3690?x=a@b",
+		},
+		{
+			name: "svn_password_with_pathless_query_containing_at",
+			raw:  "svn://alice:" + pw + "@example.com?x=y@z",
+			want: "svn://alice:xxxxx@example.com?x=y@z",
+		},
+		{
+			name: "ipv6_host_with_query_colon_and_at_unchanged",
+			raw:  "http://[::1]?x=a:b@c",
+			want: "http://[::1]?x=a:b@c",
+		},
+		{
+			name: "ipv6_host_empty_port_with_query_colon_and_at_unchanged",
+			raw:  "http://[::1]:?x=a:b@c",
+			want: "http://[::1]:?x=a:b@c",
+		},
+		{
+			name: "ipv6_host_port_with_query_colon_and_at_unchanged",
+			raw:  "http://[::1]:8080?x=a:b@c",
+			want: "http://[::1]:8080?x=a:b@c",
+		},
+		{
+			name: "ipv6_host_with_password",
+			raw:  "http://alice:" + pw + "@[::1]:8080?x=a:b@c",
+			want: "http://alice:xxxxx@[::1]:8080?x=a:b@c",
+		},
+		{
+			name: "ipv6_host_with_escaped_zone_unchanged",
+			raw:  "http://[fe80::1%25eth0]?x=a:b@c",
+			want: "http://[fe80::1%25eth0]?x=a:b@c",
+		},
+		{
+			name: "malformed_ipv6_unescaped_zone_with_question_mark",
+			raw:  "https://[fe80::1%eth0]?part:" + pw + "@host/repo",
+			want: "https://[fe80:xxxxx@host/repo",
+		},
+		{
+			name: "opaque_url_containing_scheme_sep_unchanged",
+			raw:  "urn:foo://a:b@c",
+			want: "urn:foo://a:b@c",
+		},
+		{
+			name: "malformed_scheme_with_question_mark_before_scheme_sep",
+			raw:  "http?://alice:" + pw + "@host/repo",
+			want: "http?://alice:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_scheme_with_slash_before_scheme_sep",
+			raw:  "http/bad://alice:" + pw + "@host/repo",
+			want: "http/bad://alice:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_scheme_with_hash_before_scheme_sep",
+			raw:  "http#bad://alice:" + pw + "@host/repo",
+			want: "http#bad://alice:xxxxx@host/repo",
+		},
+		{
+			name: "unicode_host_with_query_colon_and_at_unchanged",
+			raw:  "http://münich.example?x=a:b@c",
+			want: "http://münich.example?x=a:b@c",
+		},
+		{
+			name: "unicode_host_port_with_query_colon_and_at_unchanged",
+			raw:  "http://münich.example:8080?x=a:b@c",
+			want: "http://münich.example:8080?x=a:b@c",
+		},
+		{
+			name: "malformed_username_with_percent20_and_question_mark",
+			raw:  "https://user%20name?part:" + pw + "@host/repo",
+			want: "https://user%20name?part:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_username_with_space_and_question_mark_before_colon",
+			raw:  "https://user name?part:" + pw + "@host/repo",
+			want: "https://user name?part:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_username_with_space_port_and_question_mark",
+			raw:  "https://user name:8080?part:" + pw + "@host/repo",
+			want: "https://user name:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_invalid_bracketed_host_with_question_mark",
+			raw:  "https://[a:b]?part:" + pw + "@host/repo",
+			want: "https://[a:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_password_with_at_hash_and_bad_escape_in_fragment",
+			raw:  "https://alice:p@ss#" + pw + "%zz@other.invalid/repo",
+			want: "https://alice:xxxxx@other.invalid/repo",
+		},
+		{
+			name: "malformed_simple_host_with_bad_escape_in_fragment",
+			raw:  "https://alice#part:" + pw + "%zz@host/repo",
+			want: "https://alice#part:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_username_only_with_bad_escape_in_fragment",
+			raw:  "https://alice@host#part:" + pw + "%zz@other.invalid/repo",
+			want: "https://alice@host#part:xxxxx@other.invalid/repo",
+		},
+		{
+			name: "valid_simple_host_with_valid_escape_in_fragment_unchanged",
+			raw:  "https://example.com#x=a:b%20c@d",
+			want: "https://example.com#x=a:b%20c@d",
+		},
+		{
+			name: "scheme_relative_authority_password",
+			raw:  "//alice:" + pw + "@host/repo",
+			want: "//alice:xxxxx@host/repo",
+		},
+		{
+			name: "scheme_relative_authority_password_with_nested_scheme_in_query",
+			raw:  "//alice:" + pw + "@host/repo?next=https://example.com",
+			want: "//alice:xxxxx@host/repo?next=https://example.com",
+		},
+		{
+			name: "scheme_relative_authority_without_password",
+			raw:  "//host/repo",
+			want: "//host/repo",
+		},
+		{
+			name: "malformed_password_with_question_mark",
+			raw:  "https://alice:pa?ss@example.com/repo",
+			want: "https://alice:xxxxx@example.com/repo",
+		},
+		{
+			name: "malformed_password_with_hash",
+			raw:  "https://alice:pa#ss@example.com/repo",
+			want: "https://alice:xxxxx@example.com/repo",
+		},
+		{
+			name: "malformed_password_with_at_space_and_question_mark",
+			raw:  "https://alice:p@ss word?s3cr3t@example.com/repo",
+			want: "https://alice:xxxxx@example.com/repo",
+		},
+		{
+			name: "malformed_password_with_slash",
+			raw:  "https://alice:" + pw + "/part@host/repo",
+			want: "https://alice:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_password_with_multiple_slashes",
+			raw:  "https://alice:" + pw + "/a/b@host/repo",
+			want: "https://alice:xxxxx@host/repo",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RedactURL(tc.raw); got != tc.want {
+				t.Fatalf("RedactURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRegisterPanicsAndNilFactorySession(t *testing.T) {
+	t.Cleanup(func() {
+		registry.Lock()
+		delete(registry.factories, "ra-nil-session")
+		delete(registry.factories, "ra-fail-secret")
+		registry.Unlock()
+	})
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s did not panic", name)
+			}
+		}()
+		fn()
+	}
+	assertPanics("empty scheme", func() {
+		Register("   ", func(context.Context, *url.URL, *Callbacks) (Session, string, error) { return nil, "", nil })
+	})
+	assertPanics("nil factory", func() {
+		Register("ra-nil-factory", nil)
+	})
+	Register("ra-nil-session", func(context.Context, *url.URL, *Callbacks) (Session, string, error) {
+		return nil, "", nil //nolint:nilnil // intentionally returning (nil, "", nil) to test Open's guard
+	})
+	assertPanics("duplicate scheme", func() {
+		Register("RA-NIL-SESSION", func(context.Context, *url.URL, *Callbacks) (Session, string, error) { return nil, "", nil })
+	})
+	if _, _, err := Open(t.Context(), "ra-nil-session://example.com/repo", nil); !errors.Is(err, svn.ErrRACannotCreateSession) {
+		t.Fatalf("nil session factory error = %v, want ErrRACannotCreateSession", err)
+	}
+
+	const secret = "top-s3cr3t"
+	Register("ra-fail-secret", func(context.Context, *url.URL, *Callbacks) (Session, string, error) {
+		return nil, "", errors.New("boom")
+	})
+	_, _, err := Open(t.Context(), "ra-fail-secret://alice:"+secret+"@example.com?x=y@z", nil)
+	if !errors.Is(err, svn.ErrRACannotCreateSession) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("factory failure leaked password or wrong code: %v", err)
+	}
+}
