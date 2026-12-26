@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -117,6 +115,9 @@ func validateInfoFlags(opts infoFlags, multiple bool) error {
 
 func (cmd *command) runInfoTarget(ctx context.Context, target string, rev svn.Revision, opts infoFlags, multiple bool, entries *[]infoXMLEntry) (bool, error) {
 	err := cmd.client.WalkInfo(ctx, target, rev, opts.depth, opts.includeExternals, func(info *client.Info) error {
+		if opts.item != "" && isURL(target) {
+			info.Path = info.URL
+		}
 		return cmd.emitInfoEntry(info, opts, multiple, entries)
 	})
 	if errors.Is(err, svn.ErrWCPathNotFound) {
@@ -161,7 +162,11 @@ func (cmd *command) printInfoItem(info *client.Info, opts infoFlags, multiple bo
 		return err
 	}
 	if multiple {
-		fmt.Fprintf(cmd.stdout, "%-10s %s\n", value, cmd.displayPath(info.Path))
+		name := info.Path
+		if !isURL(name) {
+			name = cmd.displayPath(name)
+		}
+		fmt.Fprintf(cmd.stdout, "%-10s %s\n", value, name)
 		return nil
 	}
 	fmt.Fprint(cmd.stdout, value)
@@ -576,14 +581,8 @@ type commitXML struct {
 }
 
 func makeInfoXMLEntry(cwd string, info *client.Info) infoXMLEntry {
-	entryPath := displayPathFrom(cwd, info.Path)
-	if isURL(info.Path) {
-		if u, err := url.Parse(info.URL); err == nil {
-			entryPath = path.Base(path.Clean(u.Path))
-		}
-	}
 	entry := infoXMLEntry{
-		Path:       entryPath,
+		Path:       displayPathFrom(cwd, info.Path),
 		Kind:       info.Kind.String(),
 		Revision:   fmt.Sprint(info.Revision),
 		URL:        info.URL,
@@ -600,7 +599,7 @@ func makeInfoXMLEntry(cwd string, info *client.Info) infoXMLEntry {
 		entry.Commit = &commitXML{Revision: info.ChangedRevision, Author: info.ChangedAuthor, Date: formatXMLTime(info.ChangedDate)}
 	}
 	if info.WorkingCopy != nil {
-		entry.WC = makeInfoWCXML(cwd, info)
+		entry.WC = makeInfoWCXML(info)
 		populateInfoConflicts(&entry, info)
 	}
 	if info.Kind == svn.NodeFile && info.Size >= 0 {
@@ -609,7 +608,7 @@ func makeInfoXMLEntry(cwd string, info *client.Info) infoXMLEntry {
 	return entry
 }
 
-func makeInfoWCXML(cwd string, info *client.Info) *infoWCXML {
+func makeInfoWCXML(info *client.Info) *infoWCXML {
 	w := info.WorkingCopy
 	x := &infoWCXML{
 		Root:       info.WorkingCopyRoot,
@@ -634,11 +633,11 @@ func makeInfoWCXML(cwd string, info *client.Info) *infoWCXML {
 	if w.Checksum != nil {
 		x.Checksum = w.Checksum.Hex()
 	}
-	if w.MovedFrom != "" {
-		x.MovedFrom = displayPathFrom(cwd, w.MovedFrom)
+	if w.MovedFrom != "" { // relative to the root of the working copy, unlike the text output
+		x.MovedFrom = displayPathFrom(info.WorkingCopyRoot, w.MovedFrom)
 	}
 	if w.MovedTo != "" {
-		x.MovedTo = displayPathFrom(cwd, w.MovedTo)
+		x.MovedTo = displayPathFrom(info.WorkingCopyRoot, w.MovedTo)
 	}
 	return x
 }
@@ -701,13 +700,18 @@ func conflictWord(s string) string {
 }
 
 func victimKind(c *wc.Conflict, name string, kind svn.NodeKind) svn.NodeKind {
-	if c.TreeReason == "unversioned" || c.TreeReason == "obstructed" {
-		if st, err := os.Lstat(name); err == nil {
-			if st.IsDir() {
-				return svn.NodeDir
-			}
-			return svn.NodeFile
+	switch c.TreeReason {
+	case "missing":
+		return svn.NodeNone
+	case "unversioned", "obstructed":
+		st, err := os.Lstat(name)
+		switch {
+		case err != nil:
+			return svn.NodeNone
+		case st.IsDir():
+			return svn.NodeDir
 		}
+		return svn.NodeFile
 	}
 	if kind == svn.NodeNone {
 		return c.Left.Kind
@@ -716,14 +720,12 @@ func victimKind(c *wc.Conflict, name string, kind svn.NodeKind) svn.NodeKind {
 }
 
 func treeDescription(c *wc.Conflict, kind svn.NodeKind) string {
-	local := kind.String() + " " + strings.ReplaceAll(conflictWord(c.TreeReason), "-", " ")
-	switch c.TreeReason {
-	case "missing":
+	local := strings.ReplaceAll(conflictWord(c.TreeReason), "-", " ")
+	if c.TreeReason == "missing" && c.Operation == "merge" {
 		local = "missing or deleted or moved away"
-	case "unversioned":
-		if kind == svn.NodeNone || kind == svn.NodeUnknown {
-			local = "unversioned"
-		}
+	}
+	if kind != svn.NodeNone && kind != svn.NodeUnknown {
+		local = kind.String() + " " + local
 	}
 	incoming := c.Right.Kind.String() + " edit"
 	switch c.TreeAction {
@@ -794,8 +796,12 @@ func printInfoWorkingCopy(output io.Writer, cwd string, info *client.Info, w *in
 		}
 		printInfoField(output, "Copied From URL", w.CopyURL)
 		printInfoField(output, "Copied From Rev", w.CopyRev)
-		printInfoField(output, "Moved From", w.MovedFrom)
-		printInfoField(output, "Moved To", w.MovedTo)
+		if from := info.WorkingCopy.MovedFrom; from != "" {
+			printInfoField(output, "Moved From", displayPathFrom(cwd, from))
+		}
+		if to := info.WorkingCopy.MovedTo; to != "" {
+			printInfoField(output, "Moved To", displayPathFrom(cwd, to))
+		}
 	}
 	printInfoField(output, "Last Changed Author", info.ChangedAuthor)
 	if info.ChangedRevision.IsValid() {

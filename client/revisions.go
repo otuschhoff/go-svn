@@ -329,12 +329,20 @@ func (client *Client) WalkInfo(ctx context.Context, target string, revision svn.
 	if !targetIsURL(base) && revision.Kind == svn.RevisionUnspecified {
 		return client.walkWorkingInfo(ctx, base, depth, includeExternals, visit)
 	}
+	root := ""
 	return client.WalkTargets(ctx, target, revision, depth, func(name string) error {
 		info, err := client.Info(ctx, name, InfoOptions{Revision: revision})
 		if err != nil {
 			return err
 		}
 		info.WorkingCopy = nil
+		// Like svn_client_info4: the name of the target, and the paths below it.
+		if root == "" {
+			root = info.URL
+			info.Path = svnpath.URIBasename(root)
+		} else if info.Path, err = svnpath.URIDecode(strings.TrimPrefix(strings.TrimPrefix(info.URL, root), "/")); err != nil {
+			return err
+		}
 		return visit(info)
 	})
 }
@@ -412,11 +420,34 @@ func workingInfo(ctx context.Context, db *wc.Database, w *wc.Info) (*Info, error
 	if err != nil {
 		return nil, err
 	}
+	if err = locateDeletion(ctx, db, w); err != nil {
+		return nil, err
+	}
 	lock := w.Lock
 	if w.OperationDepth > 0 {
 		lock = nil // svn_wc__db_read_info: the lock of a changed node is not part of its information
 	}
 	return &Info{WorkingCopyRoot: db.RootPath(), WorkingCopyFormat: db.Format(), OptionalPristines: !db.StorePristine(), CopyFromURL: copyURL, Path: w.Path, URL: w.URL, RepositoryRoot: w.RepositoryRoot, RepositoryUUID: w.RepositoryUUID, Kind: w.Kind, Revision: w.Revision, Size: -1, ChangedRevision: w.ChangedRevision, ChangedDate: w.ChangedDate, ChangedAuthor: w.ChangedAuthor, Lock: lock, WorkingCopy: w}, nil
+}
+
+// locateDeletion fills in where a node below a moved directory went.
+func locateDeletion(ctx context.Context, db *wc.Database, w *wc.Info) error {
+	if w.Schedule != wc.ScheduleDelete {
+		return nil
+	}
+	w.LastModified = time.Time{} // it belongs to the deleted BASE file
+	parts := strings.Split(w.RelativePath, "/")
+	if w.MovedTo != "" || w.OperationDepth <= 0 || w.OperationDepth >= len(parts) {
+		return nil
+	}
+	root, err := db.Info(ctx, filepath.Join(db.RootPath(), filepath.Join(parts[:w.OperationDepth]...)))
+	if err != nil {
+		return err
+	}
+	if root.MovedTo != "" && root.OperationDepth == w.OperationDepth {
+		w.MovedTo = filepath.Join(append([]string{root.MovedTo}, parts[w.OperationDepth:]...)...)
+	}
+	return nil
 }
 
 // locateAddition fills in the location of an added node and returns the URL
