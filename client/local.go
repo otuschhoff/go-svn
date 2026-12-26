@@ -124,9 +124,8 @@ func (c *workingCopier) add(ctx context.Context, source string) error {
 	if err != nil {
 		return c.destinationError(err)
 	}
-	c.client.notify(notify.Notify{Action: notify.ActionCommitAdded, Path: dst})
-	if c.move {
-		c.client.notify(notify.Notify{Action: notify.ActionCommitDeleted, Path: raw})
+	if !c.move { // A move reports its own steps.
+		c.client.notify(notify.Notify{Action: notify.ActionCommitAdded, Path: dst})
 	}
 	return nil
 }

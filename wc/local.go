@@ -822,7 +822,10 @@ func (database *Database) MoveWithRevisions(ctx context.Context, sourcePath, des
 	if err = database.copyWithParents(ctx, sourcePath, destinationPath, parents, recordMove, fn); err != nil {
 		return err
 	}
-	if err = database.Delete(ctx, sourcePath, DeleteOptions{Force: true}); err != nil {
+	if fn != nil {
+		fn(notify.Notify{Action: notify.ActionCommitAdded, Path: destinationPath})
+	}
+	if err = database.DeleteWithNotify(ctx, sourcePath, DeleteOptions{Force: true}, fn); err != nil {
 		return err
 	}
 	if !recordMove {
