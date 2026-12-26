@@ -30,9 +30,12 @@ const (
 	// maxFailureChainDepth bounds linked *svn.Error chains constructed from
 	// untrusted server failure responses.
 	maxFailureChainDepth = 64
-	// maxFailureResponseItems bounds total wire items decoded for a failure
-	// response (outer list + 5 items per error tuple), stopping floods during decode.
-	maxFailureResponseItems = 1 + maxFailureChainDepth*16
+	// failureItemsPerChainEntry budgets wire items per retained chain entry,
+	// leaving headroom for command-error wrappers and truncated entries.
+	failureItemsPerChainEntry = 16
+	// maxFailureResponseItems includes the payload list and all decoded
+	// failure items; a standard error tuple consumes five items.
+	maxFailureResponseItems = 1 + maxFailureChainDepth*failureItemsPerChainEntry
 	// maxFailureResponseBytes accommodates up to 16 MiB hook stderr diagnostics
 	// (matching repos.maxHookOutputBytes) plus wrapper/source strings while
 	// keeping failure payloads well below maxClientResponseBytes.
