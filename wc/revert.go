@@ -50,7 +50,7 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	if len(paths) == 0 {
 		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", absolutePath(targetPath)))
 	}
-	if options.Depth == svn.DepthInfinity {
+	if options.Depth == svn.DepthInfinity && len(options.Changelists) == 0 {
 		if err = database.checkRevertParent(ctx, targetPath, relpath); err != nil {
 			return err
 		}
@@ -126,7 +126,15 @@ func (database *Database) evaluateRevertPath(ctx context.Context, relpath, curre
 		return false, false, false, true, nil
 	}
 	if info.Schedule == ScheduleDelete && info.Conflict == nil && info.OperationDepth < relpathDepth(relpath) {
-		return false, false, false, false, nil // Deleted with a directory above the target.
+		// Deleted with a directory above the target: only property edits, which older versions kept, can be reverted.
+		var edited bool
+		err = database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=? AND properties IS NOT NULL)`, database.wcID, current).Scan(&edited)
+		if err != nil {
+			return false, false, false, false, sqlTargetError("check property edits of", current, err)
+		}
+		if !edited {
+			return false, false, false, false, nil
+		}
 	}
 	if !matchesRevertFilter(current, relpath, info, options) {
 		return false, false, false, false, nil

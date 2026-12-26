@@ -911,12 +911,15 @@ func (client *Client) WalkTargets(ctx context.Context, value string, revision sv
 			return err
 		}
 		defer func() { _ = db.Close() }()
-		if _, err = db.Info(ctx, value); err != nil {
-			return err
-		}
 		layer := wc.PropertiesWorking
 		if revision.Kind == svn.RevisionBase {
 			layer = wc.PropertiesBase
+		}
+		if _, err = db.PropList(ctx, value, layer); errors.Is(err, svn.ErrUnversionedResource) {
+			return visit(value) // The walk skips absent nodes, but the caller named this one.
+		}
+		if err != nil {
+			return err
 		}
 		return db.WalkProperties(ctx, value, depth, layer, func(name string, _ svn.Props) error {
 			return visit(filepath.Join(db.RootPath(), filepath.FromSlash(name)))

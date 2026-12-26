@@ -1089,10 +1089,8 @@ func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpa
 	if err := database.insertDeleteLayer(ctx, relpath); err != nil {
 		return err
 	}
-	if kind == svn.NodeFile {
-		if _, err := database.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET properties=NULL WHERE wc_id=? AND local_relpath=?", database.wcID, relpath); err != nil {
-			return sqlTargetError("clear working properties of", relpath, err)
-		}
+	if _, err := database.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET properties=NULL WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')", database.wcID, relpath, descendantPattern(relpath)); err != nil {
+		return sqlTargetError("clear working properties of", relpath, err)
 	}
 	if err := removeWorkingPath(targetPath, keepLocal); err != nil {
 		return err
@@ -1307,11 +1305,7 @@ func (database *Database) SetProperty(ctx context.Context, targetPath, name stri
 		return err
 	}
 	if info.Schedule == ScheduleDelete || info.absent() {
-		message := fmt.Sprintf("Can't set properties on '%s': invalid status for updating properties.", info.Path)
-		if info.absent() {
-			return svn.Wrap(svn.ErrWCInvalidSchedule, message, svn.ErrWCPathNotFound)
-		}
-		return svn.NewError(svn.ErrWCInvalidSchedule, message)
+		return svn.Wrap(svn.ErrWCInvalidSchedule, fmt.Sprintf("Can't set properties on '%s': invalid status for updating properties.", info.Path), svn.ErrWCPathNotFound)
 	}
 	if value != nil {
 		value, err = canonicalWCProperty(info, name, value, force)

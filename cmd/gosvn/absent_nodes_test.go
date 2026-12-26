@@ -37,11 +37,17 @@ func TestAbsentAndDependentNodes(t *testing.T) {
 	for _, tt := range []struct{ args, stdout, stderr string }{
 		{"ps p v w/x", unversioned, invalid},
 		{"pd p w/x", unversioned, invalid},
+		{"ps -R p v w/x", unversioned, invalid},
+		{"pd -R p w/x", unversioned, invalid},
+		{"pg -R p w/x", "", "gosvn: E200005: " + abs("x") + " is not under version control\n"},
+		{"pg -R p w/d", "", "gosvn: E200005: " + abs("d") + " is not under version control\n"},
 		{"pg p w/x", "", "gosvn: E200005: " + abs("x") + " is not under version control\n"},
 		{"ps -R p v w/e", "property 'p' set on '" + filepath.FromSlash("w/e") + "'\n", ""},
 		{"revert w/d/s", "", ""},
 		{"revert -R w/d/s", "", "gosvn: E155038: Can't revert " + abs("d/s") + " without reverting parent\n"},
 		{"revert w/c/s", "", ""},
+		{"revert -R --changelist none w/c/s", "", ""},
+		{"ps q v w/c/s", "property 'q' set on '" + filepath.FromSlash("w/c/s") + "'\n", ""},
 		{"revert -R w/c/s", "", "gosvn: E155038: Can't revert " + abs("c/s") + " without reverting parent\n"},
 	} {
 		var stdout, stderr bytes.Buffer
@@ -52,5 +58,16 @@ func TestAbsentAndDependentNodes(t *testing.T) {
 	}
 	if out := runCLI(t, "ps", "-R", "q", "v", "w"); strings.Contains(out, filepath.FromSlash("w/x")) {
 		t.Errorf("property set on an excluded node:\n%s", out)
+	}
+	// Property edits below a deleted directory are gone for good.
+	runCLI(t, "revert", "-R", "w/d")
+	runCLI(t, "ps", "p", "v", "w/d/s")
+	runCLI(t, "rm", "--force", "w/d")
+	if out := runCLI(t, "revert", "w/d/s"); out != "" {
+		t.Errorf("revert below a deleted directory: %s", out)
+	}
+	runCLI(t, "revert", "-R", "w/d")
+	if out := runCLI(t, "pl", "-R", "w/d"); out != "" {
+		t.Errorf("properties after the revert: %s", out)
 	}
 }
