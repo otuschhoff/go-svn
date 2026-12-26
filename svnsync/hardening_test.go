@@ -3,6 +3,10 @@ package svnsync
 import (
 	"context"
 	"errors"
+	"maps"
+	"math"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -31,22 +35,218 @@ func TestNilContextAndNilSessionGuards(t *testing.T) {
 type stubSameURLSession struct{ ra.Session }
 
 func (stubSameURLSession) URL() string { return "file:///same/repo" }
-func (stubSameURLSession) RepositoryRoot(context.Context) (string, error) {
-	return "file:///same/repo", nil
-}
-
-func (stubSameURLSession) HasCapability(context.Context, ra.Capability) (bool, error) {
-	return true, nil
-}
 
 func TestInitRejectsSelfSync(t *testing.T) {
 	t.Parallel()
-	s := stubSameURLSession{}
-	m := Mirror{Source: s, Destination: s, DisableLocking: true}
-	err := m.Init(t.Context(), false)
-	if !errors.Is(err, aprEINVAL) {
-		t.Fatalf("self-sync Init = %v, want APR_EINVAL (%d)", err, aprEINVAL)
+	const existingLock = "other-host:existing-token"
+	cases := []struct {
+		name           string
+		disableLocking bool
+		stealLock      bool
+	}{
+		{"disable_locking", true, false},
+		{"default_locking", false, false},
+		{"steal_lock", false, true},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// Stub with only URL() implemented ensures no target check or lock RPC runs.
+			stub := stubSameURLSession{}
+			mStub := Mirror{
+				Source:         stub,
+				Destination:    stub,
+				DisableLocking: tc.disableLocking,
+				StealLock:      tc.stealLock,
+			}
+			if err := mStub.Init(t.Context(), false); !errors.Is(err, aprEINVAL) {
+				t.Fatalf("stub self-sync Init = %v, want APR_EINVAL (%d)", err, aprEINVAL)
+			}
+
+			// Real in-memory repo with an active lock verifies the lock is neither waited on nor stolen/deleted.
+			s := memory(t, "self-sync-"+tc.name)
+			check(t, s.ChangeRevProp(t.Context(), 0, lock, []byte(existingLock), nil, true))
+			m := Mirror{
+				Source:         s,
+				Destination:    s,
+				DisableLocking: tc.disableLocking,
+				StealLock:      tc.stealLock,
+			}
+			err := m.Init(t.Context(), false)
+			if !errors.Is(err, aprEINVAL) || !strings.Contains(err.Error(), "Cannot initialize a repository with itself") {
+				t.Fatalf("self-sync Init = %v, want self-sync APR_EINVAL", err)
+			}
+			if got := prop(t, s, 0, lock); got != existingLock {
+				t.Fatalf("existing lock = %q, want %q untouched", got, existingLock)
+			}
+		})
+	}
+}
+
+type maxInt64CommitEditor struct {
+	delta.Editor
+	rev      svn.Revnum
+	callback func(*ra.CommitInfo) error
+}
+
+func (e *maxInt64CommitEditor) CloseEdit(context.Context) error {
+	if e.callback != nil {
+		return e.callback(&ra.CommitInfo{Revision: e.rev})
+	}
+	return nil
+}
+
+type maxInt64Session struct {
+	ra.Session
+	url        string
+	uuid       string
+	latest     svn.Revnum
+	rev0Props  svn.Props
+	replayFunc func(
+		ctx context.Context,
+		start, end svn.Revnum,
+		begin func(svn.Revnum, svn.Props) (delta.Editor, error),
+		finish func(svn.Revnum, svn.Props, delta.Editor) error,
+	) error
+}
+
+func (s *maxInt64Session) URL() string                                        { return s.url }
+func (s *maxInt64Session) RepositoryRoot(context.Context) (string, error)     { return s.url, nil }
+func (s *maxInt64Session) UUID(context.Context) (string, error)               { return s.uuid, nil }
+func (s *maxInt64Session) LatestRevision(context.Context) (svn.Revnum, error) { return s.latest, nil }
+
+func (s *maxInt64Session) HasCapability(context.Context, ra.Capability) (bool, error) {
+	return true, nil
+}
+
+func (s *maxInt64Session) RevProps(_ context.Context, r svn.Revnum) (svn.Props, error) {
+	if r == 0 {
+		return maps.Clone(s.rev0Props), nil
+	}
+	return svn.Props{}, nil
+}
+
+func (s *maxInt64Session) RevProp(_ context.Context, r svn.Revnum, name string) ([]byte, bool, error) {
+	if r != 0 {
+		return nil, false, nil
+	}
+	v, ok := s.rev0Props[name]
+	return v, ok, nil
+}
+
+func (s *maxInt64Session) ChangeRevProp(_ context.Context, r svn.Revnum, name string, value, _ []byte, _ bool) error {
+	if r != 0 {
+		return nil
+	}
+	if value == nil {
+		delete(s.rev0Props, name)
+	} else {
+		s.rev0Props[name] = append([]byte(nil), value...)
+	}
+	return nil
+}
+
+func (s *maxInt64Session) GetCommitEditor(_ context.Context, _ svn.Props, _ map[string]string, _ bool, cb func(*ra.CommitInfo) error) (delta.Editor, error) {
+	return &maxInt64CommitEditor{Editor: delta.Noop(), rev: s.latest + 1, callback: cb}, nil
+}
+
+func (s *maxInt64Session) ReplayRange(
+	ctx context.Context,
+	start, end, _ svn.Revnum,
+	_ bool,
+	begin func(svn.Revnum, svn.Props) (delta.Editor, error),
+	finish func(svn.Revnum, svn.Props, delta.Editor) error,
+) error {
+	return s.replayFunc(ctx, start, end, begin, finish)
+}
+
+func TestSyncMaxInt64Boundary(t *testing.T) {
+	t.Parallel()
+	const (
+		prevRev = svn.Revnum(math.MaxInt64 - 1)
+		maxRev  = svn.Revnum(math.MaxInt64)
+	)
+	newSessions := func(replayFn func(
+		ctx context.Context,
+		start, end svn.Revnum,
+		begin func(svn.Revnum, svn.Props) (delta.Editor, error),
+		finish func(svn.Revnum, svn.Props, delta.Editor) error,
+	) error,
+	) (*maxInt64Session, *maxInt64Session) {
+		src := &maxInt64Session{
+			url:        "mem://src",
+			uuid:       "src-uuid",
+			latest:     maxRev,
+			replayFunc: replayFn,
+		}
+		dst := &maxInt64Session{
+			url:    "mem://dst",
+			uuid:   "dst-uuid",
+			latest: prevRev,
+			rev0Props: svn.Props{
+				fromURL:  []byte(src.url),
+				fromUUID: []byte(src.uuid),
+				last:     []byte(strconv.FormatInt(int64(prevRev), revParseBase)),
+			},
+		}
+		return src, dst
+	}
+
+	t.Run("complete_at_max_int64", func(t *testing.T) {
+		t.Parallel()
+		src, dst := newSessions(func(_ context.Context, start, end svn.Revnum, begin func(svn.Revnum, svn.Props) (delta.Editor, error), finish func(svn.Revnum, svn.Props, delta.Editor) error) error {
+			if start != maxRev || end != maxRev {
+				t.Fatalf("ReplayRange(%d, %d), want (%d, %d)", start, end, maxRev, maxRev)
+			}
+			props := svn.Props{"svn:log": []byte("max rev")}
+			ed, err := begin(maxRev, props)
+			if err != nil {
+				return err
+			}
+			return finish(maxRev, props, ed)
+		})
+		m := Mirror{Source: src, Destination: dst, DisableLocking: true}
+		if err := m.Sync(t.Context()); err != nil {
+			t.Fatalf("Sync at MaxInt64 = %v, want nil", err)
+		}
+		if got := string(dst.rev0Props[last]); got != strconv.FormatInt(math.MaxInt64, revParseBase) {
+			t.Fatalf("last merged rev = %q, want %d", got, int64(maxRev))
+		}
+		if _, ok := dst.rev0Props[copying]; ok {
+			t.Fatalf("currently-copying not cleared: %q", dst.rev0Props[copying])
+		}
+	})
+
+	t.Run("incomplete_at_max_int64", func(t *testing.T) {
+		t.Parallel()
+		src, dst := newSessions(func(_ context.Context, _, _ svn.Revnum, _ func(svn.Revnum, svn.Props) (delta.Editor, error), _ func(svn.Revnum, svn.Props, delta.Editor) error) error {
+			return nil
+		})
+		m := Mirror{Source: src, Destination: dst, DisableLocking: true}
+		if err := m.Sync(t.Context()); !errors.Is(err, svn.ErrIncompleteData) {
+			t.Fatalf("incomplete Sync at MaxInt64 = %v, want ErrIncompleteData", err)
+		}
+	})
+
+	t.Run("extra_revision_after_max_int64", func(t *testing.T) {
+		t.Parallel()
+		src, dst := newSessions(func(_ context.Context, _, _ svn.Revnum, begin func(svn.Revnum, svn.Props) (delta.Editor, error), finish func(svn.Revnum, svn.Props, delta.Editor) error) error {
+			props := svn.Props{"svn:log": []byte("max rev")}
+			ed, err := begin(maxRev, props)
+			if err != nil {
+				return err
+			}
+			if err = finish(maxRev, props, ed); err != nil {
+				return err
+			}
+			_, err = begin(maxRev, props)
+			return err
+		})
+		m := Mirror{Source: src, Destination: dst, DisableLocking: true}
+		if err := m.Sync(t.Context()); !errors.Is(err, svn.ErrIncompleteData) {
+			t.Fatalf("extra revision after MaxInt64 = %v, want ErrIncompleteData", err)
+		}
+	})
 }
 
 type nilRootEditor struct {
