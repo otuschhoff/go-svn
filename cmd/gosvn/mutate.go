@@ -634,12 +634,21 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 		return svn.ErrCLInsufficientArgs
 	}
 	sources := flags.Args()[:flags.NArg()-1]
-	dst := strings.TrimSuffix(flags.Arg(flags.NArg()-1), "@")
+	dst := flags.Arg(flags.NArg() - 1)
+	if !move { // svn takes the destination of a move literally.
+		dst = strings.TrimSuffix(dst, "@")
+	}
 	rev, err := parseRevision(*revisionValue)
 	if err != nil {
 		return err
 	}
-	if err = checkCopySources(sources, dst, move); err != nil {
+	if move {
+		sources, err = moveSources(sources, dst, rev)
+		rev = svn.Revision{} // A move is always from HEAD or the working copy.
+	} else {
+		err = checkCopySources(sources, dst, false)
+	}
+	if err != nil {
 		return err
 	}
 	if !isURL(dst) {
@@ -660,6 +669,28 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 		cmd.printCommitted(commit)
 	}
 	return err
+}
+
+// moveSources checks the arguments of a move and returns its sources in the form that the client expects.
+func moveSources(sources []string, dst string, rev svn.Revision) ([]string, error) {
+	if rev.Kind != svn.RevisionUnspecified && rev.Kind != svn.RevisionHead {
+		return nil, svn.NewError(svn.ErrUnsupportedFeature, "Cannot specify revisions (except HEAD) with move operations")
+	}
+	names := make([]string, len(sources))
+	for i, source := range sources {
+		name, err := (targetRules{noPeg: true}).trimPeg(source)
+		if err != nil {
+			return nil, err
+		}
+		names[i] = name
+	}
+	if err := checkCopySources(names, dst, true); err != nil {
+		return nil, err
+	}
+	for i := range names {
+		names[i] += "@" // Any other @ belongs to the name.
+	}
+	return names, nil
 }
 
 func checkCopySources(sources []string, dst string, move bool) error {
