@@ -41,6 +41,7 @@ func init() {
 }
 
 func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Session, string, error) {
+	ctx = nonNilContext(ctx)
 	var conn *connection
 	var err error
 	if parsed.Scheme == "svn" {

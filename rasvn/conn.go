@@ -36,7 +36,7 @@ const (
 )
 
 func nonNilContext(ctx context.Context) context.Context {
-	if ctx == nil {
+	if isNilInterface(ctx) {
 		return context.Background()
 	}
 	return ctx
@@ -83,6 +83,7 @@ func svnEndpoint(parsed *url.URL) (string, string) {
 }
 
 func dialConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (*connection, error) {
+	ctx = nonNilContext(ctx)
 	host, prefix := svnEndpoint(parsed)
 	unknownHost := fmt.Sprintf("Unknown hostname '%s'", parsed.Hostname())
 	if parsed.Hostname() == "" {
@@ -250,44 +251,54 @@ func (conn *connection) readResponse() ([]Item, error) {
 }
 
 func decodeFailure(items []Item) error {
-	total := len(items)
-	truncated := total > maxFailureChainDepth
-	if truncated {
-		// Preserve the innermost entries (root cause) and reserve one slot
-		// for the truncation wrapper so total chain depth stays bounded.
-		items = items[total-(maxFailureChainDepth-1):]
-	}
 	var child error
-	var commandErr error
+	var tail, root, commandErr *svn.Error
+	nonCmdCount := 0
 	for _, fields := range slices.Backward(items) {
 		if fields.Kind != ListKind || len(fields.List) < 4 || fields.List[0].Kind != NumberKind || fields.List[1].Kind != StringKind || fields.List[0].Number > math.MaxInt32 {
 			return malformed("invalid error response")
 		}
 		code := svn.Code(fields.List[0].Number) //nolint:gosec // bounded by math.MaxInt32 above
+		message := string(fields.List[1].String)
 		if code == svn.ErrRASvnCmdErr {
-			commandErr = &svn.Error{Code: code, Message: string(fields.List[1].String)}
+			commandErr = &svn.Error{Code: code, Message: message}
 			continue
 		}
-		message := string(fields.List[1].String)
-		child = &svn.Error{Code: code, Message: message, Child: child}
+		nonCmdCount++
+		if nonCmdCount > maxFailureChainDepth {
+			continue
+		}
+		node := &svn.Error{Code: code, Message: message, Child: child}
+		child = node
+		if nonCmdCount == 1 {
+			root = node
+		}
+		if nonCmdCount == maxFailureChainDepth-1 {
+			tail = node
+		}
 	}
 	if child == nil {
 		if commandErr == nil {
 			return malformed("empty error response")
 		}
-		child = commandErr
+		return commandErr
 	}
-	if truncated {
+	if nonCmdCount > maxFailureChainDepth {
+		detail := tail.Error()
+		if rootMsg := root.Error(); rootMsg != detail {
+			detail += ": " + rootMsg
+		}
 		return &svn.Error{
 			Code:    svn.ErrRASvnMalformedData,
-			Message: fmt.Sprintf("error response chain truncated (%d entries, limit %d)", total, maxFailureChainDepth),
-			Child:   child,
+			Message: fmt.Sprintf("error response chain truncated (%d entries, limit %d): %s", nonCmdCount, maxFailureChainDepth, detail),
+			Child:   tail,
 		}
 	}
 	return child
 }
 
 func (conn *connection) interruptOnCancel(ctx context.Context) (func(), error) {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -324,6 +335,7 @@ func normalizeContextError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
+	ctx = nonNilContext(ctx)
 	if contextErr := ctx.Err(); contextErr != nil {
 		return contextErr
 	}

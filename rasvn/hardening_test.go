@@ -55,7 +55,7 @@ func TestDecodeFailureCapsChainDepth(t *testing.T) {
 		t.Parallel()
 		items := make([]Item, maxFailureChainDepth+25)
 		for i := range items {
-			items[i] = List(Number(uint64(svn.ErrFSGeneral)), String([]byte("e")), String(nil), Number(0))
+			items[i] = List(Number(uint64(svn.ErrFSGeneral)), String([]byte("outer")), String(nil), Number(0))
 		}
 		items[len(items)-1] = List(Number(uint64(svn.ErrFSNotFound)), String([]byte("missing")), String(nil), Number(0))
 
@@ -68,6 +68,9 @@ func TestDecodeFailureCapsChainDepth(t *testing.T) {
 		}
 		if !errors.Is(err, svn.ErrRASvnMalformedData) {
 			t.Fatalf("errors.Is(err, ErrRASvnMalformedData) = false, err = %v", err)
+		}
+		if !strings.Contains(err.Error(), "missing") {
+			t.Fatalf("truncated error message %q omits retained root cause", err.Error())
 		}
 		depth := 0
 		for cur := err; cur != nil; {
@@ -83,7 +86,7 @@ func TestDecodeFailureCapsChainDepth(t *testing.T) {
 		}
 	})
 
-	t.Run("cmd_err_wrappers_preserve_root_cause", func(t *testing.T) {
+	t.Run("cmd_err_wrappers_before_root_cause", func(t *testing.T) {
 		t.Parallel()
 		items := make([]Item, maxFailureChainDepth+1)
 		for i := range maxFailureChainDepth {
@@ -95,8 +98,25 @@ func TestDecodeFailureCapsChainDepth(t *testing.T) {
 		if !errors.Is(err, svn.ErrFSNotFound) {
 			t.Fatalf("errors.Is(err, ErrFSNotFound) = false, err = %v", err)
 		}
-		if !errors.Is(err, svn.ErrRASvnMalformedData) {
-			t.Fatalf("errors.Is(err, ErrRASvnMalformedData) = false, err = %v", err)
+		if errors.Is(err, svn.ErrRASvnMalformedData) {
+			t.Fatalf("unexpected truncation for single non-command error: %v", err)
+		}
+	})
+
+	t.Run("cmd_err_wrappers_after_root_cause", func(t *testing.T) {
+		t.Parallel()
+		items := make([]Item, maxFailureChainDepth+1)
+		items[0] = List(Number(uint64(svn.ErrFSNotFound)), String([]byte("missing")), String(nil), Number(0))
+		for i := 1; i <= maxFailureChainDepth; i++ {
+			items[i] = List(Number(uint64(svn.ErrRASvnCmdErr)), String([]byte("cmd")), String(nil), Number(0))
+		}
+
+		err := decodeFailure(items)
+		if !errors.Is(err, svn.ErrFSNotFound) {
+			t.Fatalf("errors.Is(err, ErrFSNotFound) = false, err = %v", err)
+		}
+		if errors.Is(err, svn.ErrRASvnMalformedData) {
+			t.Fatalf("unexpected truncation for single non-command error: %v", err)
 		}
 	})
 }
@@ -178,33 +198,47 @@ func TestConnectionCloseNilStreamAndEmptyListDecode(t *testing.T) {
 	}
 }
 
+type typedNilContext struct{ context.Context }
+
 func TestStreamCommandNilContext(t *testing.T) {
 	t.Parallel()
 	var nilCtx context.Context
+	var typedNilCtx context.Context = (*typedNilContext)(nil)
 
 	t.Run("log", func(t *testing.T) {
 		t.Parallel()
-		client, server := net.Pipe()
-		defer func() { _ = client.Close() }()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			defer func() { _ = server.Close() }()
-			dec := NewDecoder(server)
-			enc := NewEncoder(server)
-			if _, err := dec.Decode(); err != nil {
-				return
-			}
-			_ = enc.write(List(Word("success"), List(List(), String([]byte("realm")))))
-			_ = enc.write(Word("done"))
-			_ = enc.write(List(Word("success"), List()))
-		}()
+		for _, tc := range []struct {
+			name string
+			ctx  context.Context
+		}{
+			{"untyped_nil", nilCtx},
+			{"typed_nil", typedNilCtx},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				client, server := net.Pipe()
+				defer func() { _ = client.Close() }()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					defer func() { _ = server.Close() }()
+					dec := NewDecoder(server)
+					enc := NewEncoder(server)
+					if _, err := dec.Decode(); err != nil {
+						return
+					}
+					_ = enc.write(List(Word("success"), List(List(), String([]byte("realm")))))
+					_ = enc.write(Word("done"))
+					_ = enc.write(List(Word("success"), List()))
+				}()
 
-		session := &Session{conn: newConnection(client, nil, "", "", false)}
-		if err := session.Log(nilCtx, ra.LogOptions{}, nil); err != nil {
-			t.Fatalf("Log(nil, ...) = %v, want nil", err)
+				session := &Session{conn: newConnection(client, nil, "", "", false)}
+				if err := session.Log(tc.ctx, ra.LogOptions{}, nil); err != nil {
+					t.Fatalf("Log(%s, ...) = %v, want nil", tc.name, err)
+				}
+				<-done
+			})
 		}
-		<-done
 	})
 
 	t.Run("get_file", func(t *testing.T) {
@@ -238,4 +272,52 @@ func TestStreamCommandNilContext(t *testing.T) {
 		}
 		<-done
 	})
+}
+
+func TestReopenPlainSVNNilContext(t *testing.T) {
+	t.Parallel()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	repoURL := "svn://" + ln.Addr().String() + "/repo"
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 2 {
+			srv, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			enc := NewEncoder(srv)
+			dec := NewDecoder(srv)
+			_ = enc.write(List(Word("success"), List(Number(2), Number(2), List(), List(Word("edit-pipeline")))))
+			if _, decErr := dec.Decode(); decErr == nil {
+				_ = enc.write(List(Word("success"), List(List(), String([]byte("realm")))))
+				_ = enc.write(List(Word("success"), List(String([]byte("uuid-1")), String([]byte(repoURL)), List())))
+			}
+			_ = srv.Close()
+		}
+	}()
+
+	var nilCtx context.Context
+	var typedNilCtx context.Context = (*typedNilContext)(nil)
+	session := &Session{url: repoURL, conn: &connection{callbacks: &ra.Callbacks{}}}
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"untyped_nil", nilCtx},
+		{"typed_nil", typedNilCtx},
+	} {
+		reopened, reopenErr := session.Reopen(tc.ctx)
+		if reopenErr != nil {
+			t.Fatalf("Reopen(%s) = %v, want nil", tc.name, reopenErr)
+		}
+		_ = reopened.Close()
+	}
+	<-done
 }
