@@ -1006,7 +1006,7 @@ func (m *mergeDriver) installAddedNode(ctx context.Context, name, local string, 
 	if err = writeAddedNodeOnDisk(local, after, existingDir); err != nil {
 		return after, err
 	}
-	if copyNode {
+	if copyNode && entry != nil {
 		return after, m.db.AddMergeCopy(ctx, local, source, *entry, after.properties, after.content)
 	}
 	if err = m.db.Add(ctx, local, wc.AddOptions{Depth: svn.DepthEmpty, NoIgnore: true, Force: info != nil && info.Schedule == wc.ScheduleDelete}); err != nil {

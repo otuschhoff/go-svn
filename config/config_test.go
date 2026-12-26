@@ -10,6 +10,18 @@ import (
 	"testing"
 )
 
+func TestDocumentCloneNilSafe(t *testing.T) {
+	t.Parallel()
+	var doc *Document
+	cloned := doc.clone()
+	if cloned == nil {
+		t.Fatal("nil Document.clone() returned nil")
+	}
+	if _, ok := cloned.Lookup("section", "key"); ok {
+		t.Fatal("expected empty lookup on cloned nil Document")
+	}
+}
+
 func TestLookup(t *testing.T) {
 	document, err := Parse(strings.NewReader("[DEFAULT]\nkey = inherited\n[section]\nempty =\n"))
 	if err != nil {

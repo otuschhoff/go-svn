@@ -362,9 +362,9 @@ func (r *patchRun) inspectTargetDisk(t *patchTarget) (bool, error) {
 		st = nil
 	}
 	t.exists = st != nil
-	t.dir = t.exists && st.IsDir()
-	t.link = t.exists && st.Mode()&os.ModeSymlink != 0
-	if t.exists && !t.dir && !t.link {
+	t.dir = st != nil && st.IsDir()
+	t.link = st != nil && st.Mode()&os.ModeSymlink != 0
+	if st != nil && !t.dir && !t.link {
 		t.mode = st.Mode().Perm()
 	}
 	if reason, skip := skipReasonForDisk(t, st); skip {
@@ -380,7 +380,7 @@ func skipReasonForDisk(t *patchTarget, st os.FileInfo) (string, bool) {
 	if t.exists && t.info != nil && t.info.Schedule == wc.ScheduleDelete {
 		return "", true
 	}
-	if t.exists && (t.info == nil || t.dir != (t.info.Kind == svn.NodeDir) || t.link != (len(t.info.WorkingProperties[props.Special]) != 0) || !t.dir && !t.link && !st.Mode().IsRegular()) {
+	if st != nil && (t.info == nil || t.dir != (t.info.Kind == svn.NodeDir) || t.link != (len(t.info.WorkingProperties[props.Special]) != 0) || !t.dir && !t.link && !st.Mode().IsRegular()) {
 		return "obstructed", true
 	}
 	return skipReasonForTarget(t)

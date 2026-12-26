@@ -56,8 +56,11 @@ func (wrapper *depthDir) directory(_ context.Context, path string, open func() (
 		return noopDir{}, nil
 	}
 	child, err := open()
-	if err != nil || child == nil {
+	if err != nil {
 		return nil, err
+	}
+	if child == nil {
+		return noopDir{}, nil
 	}
 	return &depthDir{DirEditor: child, depth: wrapper.depth, target: wrapper.target}, nil
 }

@@ -145,7 +145,7 @@ func (b *Report) checkLockToken(ctx context.Context, to, token string, change fu
 func sendPropDiffs(ctx context.Context, src fs.Root, from string, root fs.Root, to string, change func(context.Context, string, []byte) error) error {
 	var err error
 	var old svn.Props
-	if from != "" {
+	if from != "" && src != nil {
 		old, err = src.NodeProps(ctx, from)
 		if err != nil {
 			return err

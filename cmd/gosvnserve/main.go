@@ -394,7 +394,7 @@ func serveConnections(ctx context.Context, s *svnproto.Server, l net.Listener, o
 		return s.Shutdown(shutdown)
 	case <-ctx.Done():
 	}
-	if once {
+	if once && l != nil {
 		_ = l.Close()
 	} else if l == nil {
 		closeStreams(stdin, stdout)

@@ -740,12 +740,16 @@ func (directory *updateDirectory) DeleteEntry(ctx context.Context, name string, 
 		return directory.deleteLocallyDeleted(ctx, name, relpath, info)
 	}
 	if reason != "" {
+		kind := svn.NodeUnknown
+		if info != nil {
+			kind = info.Kind
+		}
 		editor.markShadowDeleted(name)
-		if err = editor.database.recordTreeConflict(ctx, editor, name, info.Kind, reason, "deleted"); err != nil {
+		if err = editor.database.recordTreeConflict(ctx, editor, name, kind, reason, "deleted"); err != nil {
 			return err
 		}
 		if fn := editor.options.Notify; fn != nil {
-			fn(notify.Notify{Action: notify.ActionTreeConflict, Path: editor.localPath(name), Kind: info.Kind})
+			fn(notify.Notify{Action: notify.ActionTreeConflict, Path: editor.localPath(name), Kind: kind})
 		}
 		return nil
 	}
@@ -1178,6 +1182,9 @@ func (directory *updateDirectory) openVersionedDirectory(ctx context.Context, na
 		}
 	}
 	if treeConflict {
+		if base == nil {
+			return nil, svn.ErrWCPathNotFound
+		}
 		baseProps, err := parseProperties([]byte(base.properties))
 		if err != nil {
 			return nil, err

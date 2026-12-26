@@ -152,6 +152,9 @@ var parsedDefaultTemplates = sync.OnceValues(func() (*Document, *Document) {
 })
 
 func (document *Document) clone() *Document {
+	if document == nil {
+		return &Document{values: make(map[string]map[string]string)}
+	}
 	copied := &Document{
 		lines:  slices.Clone(document.lines),
 		values: make(map[string]map[string]string, len(document.values)),

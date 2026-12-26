@@ -161,10 +161,16 @@ func SplitPegTarget(value string) (string, svn.Revision, error) {
 func resolveRARevision(ctx context.Context, session ra.Session, revision svn.Revision) (svn.Revnum, error) {
 	switch revision.Kind {
 	case svn.RevisionUnspecified, svn.RevisionHead:
+		if session == nil {
+			return svn.InvalidRevnum, svn.ErrIncorrectParams
+		}
 		return session.LatestRevision(ctx)
 	case svn.RevisionNumber:
 		return revision.Number, nil
 	case svn.RevisionDate:
+		if session == nil {
+			return svn.InvalidRevnum, svn.ErrIncorrectParams
+		}
 		return session.DatedRevision(ctx, revision.Date)
 	case svn.RevisionCommitted, svn.RevisionPrevious, svn.RevisionBase, svn.RevisionWorking:
 		fallthrough
@@ -176,8 +182,14 @@ func resolveRARevision(ctx context.Context, session ra.Session, revision svn.Rev
 func resolveWCRevision(ctx context.Context, session ra.Session, info *wc.Info, revision svn.Revision) (svn.Revnum, error) {
 	switch revision.Kind {
 	case svn.RevisionUnspecified, svn.RevisionWorking, svn.RevisionBase:
+		if info == nil {
+			return svn.InvalidRevnum, svn.ErrIncorrectParams
+		}
 		return info.Revision, nil
 	case svn.RevisionCommitted, svn.RevisionPrevious:
+		if info == nil {
+			return svn.InvalidRevnum, svn.ErrIncorrectParams
+		}
 		if !info.ChangedRevision.IsValid() {
 			return svn.InvalidRevnum, svn.NewError(svn.ErrClientBadRevision, fmt.Sprintf("Path '%s' has no committed revision", info.Path))
 		}

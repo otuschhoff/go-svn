@@ -723,7 +723,7 @@ func (cmd *command) externalConflict(ctx context.Context, p, mode string, count 
 		return nil
 	}
 	parts, args, skip, err := cmd.externalConflictTool(c, mode)
-	if err != nil || skip {
+	if err != nil || skip || len(parts) == 0 {
 		return err
 	}
 	process := exec.CommandContext(ctx, parts[0], append(parts[1:], args...)...) //nolint:gosec // user-configured SVN_EDITOR / SVN_MERGE

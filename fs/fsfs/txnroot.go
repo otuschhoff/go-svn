@@ -419,7 +419,7 @@ func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksu
 		out = io.MultiWriter(base, digest)
 	}
 	counted := &countingWriter{writer: out}
-	if err = t.fileContents(ctx, node, counted); err == nil && checksum != nil && !bytes.Equal(digest.Sum(nil), checksum.Digest) {
+	if err = t.fileContents(ctx, node, counted); err == nil && digest != nil && checksum != nil && !bytes.Equal(digest.Sum(nil), checksum.Digest) {
 		err = svn.NewError(svn.ErrChecksumMismatch, "base checksum")
 	}
 	if err != nil {

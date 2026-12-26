@@ -1167,7 +1167,7 @@ func (database *Database) filesystemStatusCached(ctx context.Context, info *Info
 		if pre.err != nil {
 			return StatusNone, pre.err
 		}
-		if pre.pending != nil {
+		if pre.pending != nil && cache != nil {
 			cache.pendingFileInfo = append(cache.pendingFileInfo, *pre.pending)
 		}
 		return pre.kind, nil
