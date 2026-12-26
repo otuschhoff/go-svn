@@ -274,11 +274,12 @@ func (config *Config) GetFile(file, section, option, fallback string) string {
 
 // Section returns a snapshot of the expanded option values.
 func (document *Document) Section(section string) map[string]string {
-	values := make(map[string]string)
 	if document == nil {
-		return values
+		return make(map[string]string)
 	}
-	for key := range document.values[normalize(section)] {
+	entries := document.values[normalize(section)]
+	values := make(map[string]string, len(entries))
+	for key := range entries {
 		values[key] = document.Get(section, key, "")
 	}
 	return values
@@ -367,12 +368,19 @@ func (document *Document) storeValue(section, option, value string) {
 }
 
 // Set updates the last definition of an option or appends a new definition.
+// Invalid section or option names (containing INI delimiters or line breaks)
+// are ignored so Write cannot emit corrupt or injected INI syntax.
 func (document *Document) Set(section, option, value string) {
 	if document == nil {
 		return
 	}
 	section, option = normalize(section), normalize(option)
-	document.storeValue(section, option, value)
+	if !validSectionName(section) || !validOptionName(option) {
+		return
+	}
+	// Normalize multi-line values to INI continuation lines so Write -> Parse round-trips safely.
+	stored, formatted := normalizeOptionValue(value)
+	document.storeValue(section, option, stored)
 	sectionFound := false
 	for index := len(document.lines) - 1; index >= 0; index-- {
 		item := &document.lines[index]
@@ -383,7 +391,7 @@ func (document *Document) Set(section, option, value string) {
 		if item.option != option || item.continuation {
 			continue
 		}
-		item.raw = replaceOptionValue(item.raw, value)
+		item.raw = replaceOptionValue(item.raw, formatted)
 		for next := index + 1; next < len(document.lines) && document.lines[next].continuation && document.lines[next].section == section && document.lines[next].option == option; next++ {
 			document.lines[next].removed = true
 		}
@@ -394,7 +402,41 @@ func (document *Document) Set(section, option, value string) {
 		document.lines = append(document.lines, line{raw: "[" + section + "]", ending: "\n", section: section})
 	}
 	document.ensureTrailingNewline()
-	document.lines = append(document.lines, line{raw: option + " = " + value, ending: "\n", section: section, option: option})
+	document.lines = append(document.lines, line{raw: option + " = " + formatted, ending: "\n", section: section, option: option})
+}
+
+func validSectionName(section string) bool {
+	return section != "" && !strings.ContainsAny(section, "]\r\n\x00")
+}
+
+func validOptionName(option string) bool {
+	return option != "" && !strings.ContainsAny(option, " \t\r\n=:\x00")
+}
+
+func normalizeOptionValue(value string) (string, string) {
+	if !strings.ContainsAny(value, "\r\n") {
+		return value, value
+	}
+	value = strings.ReplaceAll(value, "\r\n", "\n")
+	value = strings.ReplaceAll(value, "\r", "\n")
+	var stored, formatted strings.Builder
+	stored.Grow(len(value))
+	formatted.Grow(len(value) + 8)
+	first := true
+	for part := range strings.SplitSeq(value, "\n") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		if !first {
+			stored.WriteByte(' ')
+			formatted.WriteString("\n  ")
+		}
+		first = false
+		stored.WriteString(trimmed)
+		formatted.WriteString(trimmed)
+	}
+	return stored.String(), formatted.String()
 }
 
 // ApplyOverride applies a file:section:option=value assignment in memory.
@@ -414,7 +456,7 @@ func (config *Config) ApplyOverride(value string) error {
 	file = normalize(file)
 	section = normalize(section)
 	option = normalize(option)
-	if !ok || (file != fileConfig && file != fileServers) || section == "" || option == "" || strings.ContainsAny(option, " \t\r\n") {
+	if !ok || (file != fileConfig && file != fileServers) || !validSectionName(section) || !validOptionName(option) {
 		return fmt.Errorf("invalid config override %q", value)
 	}
 	document := config.files[file]
@@ -636,11 +678,10 @@ func hostMatch(pattern, host string) bool {
 }
 
 func replaceOptionValue(raw, value string) string {
-	name, _, ok := cutOption(raw)
-	if !ok {
-		return normalize(name) + " = " + value
-	}
 	separator := strings.IndexAny(raw, "=:")
+	if separator < 0 {
+		return normalize(raw) + " = " + value
+	}
 	prefix := raw[:separator+1]
 	spaces := raw[separator+1:]
 	spaces = spaces[:len(spaces)-len(strings.TrimLeft(spaces, " \t"))]

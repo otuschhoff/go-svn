@@ -11,9 +11,17 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
+
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
 
 // Kind identifies a Subversion credential type and its cache subdirectory.
 type Kind string
@@ -108,6 +116,7 @@ func (baton *Baton) GetCredentials(ctx context.Context, kind Kind, realm, userna
 // GetCredentialsAfter returns the next credential after rejected, skipping
 // providers that return the same username and secret.
 func (baton *Baton) GetCredentialsAfter(ctx context.Context, kind Kind, realm, username string, rejected ...*Credentials) (*Credentials, error) {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -143,6 +152,9 @@ func (baton *Baton) GetCredentialsAfter(ctx context.Context, kind Kind, realm, u
 // A disk record without a usable secret can still supply a username for the next provider or prompt.
 func (baton *Baton) providerCredentials(ctx context.Context, kind Kind, realm, username string, rejected []*Credentials) (*Credentials, string, error) {
 	for _, provider := range baton.Providers {
+		if err := ctx.Err(); err != nil {
+			return nil, username, err
+		}
 		if provider == nil {
 			continue
 		}
@@ -177,6 +189,7 @@ func containsCredentials(credentials []*Credentials, candidate *Credentials) boo
 
 // SaveCredentials tries providers in order, subject to the baton's storage policy.
 func (baton *Baton) SaveCredentials(ctx context.Context, credentials *Credentials) error {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -297,6 +310,7 @@ func NewDiskProvider(directory string) *DiskProvider { return &DiskProvider{Dire
 
 // Get reads a matching credential, rejecting unsupported password stores.
 func (provider *DiskProvider) Get(ctx context.Context, kind Kind, realm, preferredUsername string) (*Credentials, error) {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -353,6 +367,7 @@ func (provider *DiskProvider) Save(ctx context.Context, credentials *Credentials
 }
 
 func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials, password bool) error {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -409,7 +424,7 @@ func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials
 	if err != nil {
 		return fmt.Errorf("write temporary auth file: %w", err)
 	}
-	if err = os.Rename(temporaryName, path); err != nil {
+	if err = svnio.Rename(temporaryName, path); err != nil {
 		return fmt.Errorf("replace auth cache file: %w", err)
 	}
 	return nil

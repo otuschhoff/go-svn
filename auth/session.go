@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/svn"
@@ -32,6 +33,9 @@ const (
 var (
 	errAuthFileNotRegular = errors.New("auth cache entry is not a regular file")
 	errAuthFileTooLarge   = errors.New("auth cache file exceeds size limit")
+
+	//nolint:gochecknoglobals // cached OS user lookup for fallback SVN username
+	cachedCurrentUser = sync.OnceValues(user.Current)
 )
 
 // NewCommandLineBaton opts into the auth cache of a config.Load directory.
@@ -117,7 +121,7 @@ func (b *Baton) defaults(d *DiskProvider, kind Kind, realm, name string) (*Crede
 	useCurrent := kind == Username && b.Prompt.Username == nil ||
 		kind == Simple && b.DefaultPassword != nil
 	if name == "" && useCurrent {
-		if current, err := user.Current(); err == nil {
+		if current, err := cachedCurrentUser(); err == nil && current != nil {
 			name = current.Username
 		}
 	}
@@ -169,6 +173,7 @@ func (d *DiskProvider) List(ctx context.Context) ([]CacheEntry, error) {
 
 // Walk visits validated disk records. Values may include plaintext secrets.
 func (d *DiskProvider) Walk(ctx context.Context, visit func(Kind, string, svn.Props) error) error {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
