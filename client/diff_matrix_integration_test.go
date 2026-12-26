@@ -32,7 +32,7 @@ func orderedAttrs(data []byte) []byte {
 func diffMatrix(t *testing.T, c *client.Client, tool string, auth []string, a, b client.DiffTarget, work string) {
 	oracle := func(t *testing.T, flags ...string) []byte {
 		args := []string{"diff", "--old", a.Target, "--new", b.Target}
-		cmd := exec.CommandContext(t.Context(), tool, append(append(args, flags...), auth...)...)
+		cmd := exec.CommandContext(t.Context(), tool, append(append(args, flags...), auth...)...) //nolint:gosec // integration test invokes local svn
 		cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 		want, err := cmd.CombinedOutput()
 		if err != nil {
@@ -61,17 +61,13 @@ func diffMatrix(t *testing.T, c *client.Client, tool string, auth []string, a, b
 			if a.Target != work {
 				base, _, _ := strings.Cut(a.Target, "@")
 				if work != "" {
-					rel, err := filepath.Rel(work, name)
-					if err != nil {
-						return err
+					rel, relErr := filepath.Rel(work, name)
+					if relErr != nil {
+						return relErr
 					}
 					name = filepath.ToSlash(rel)
 				}
-				if name == "." {
-					name = base
-				} else {
-					name = base + "/" + name
-				}
+				name = strings.TrimSuffix(base+"/"+name, "/.")
 			}
 			col, prop := s.NodeStatus, byte(' ')
 			if col == 'M' && !s.TextModified {

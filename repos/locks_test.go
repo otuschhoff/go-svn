@@ -15,7 +15,7 @@ func TestLockManyCallbackError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = commitHookFile(repo, nil); err != nil {
+	if err = commitHookFile(ctx, repo, nil); err != nil {
 		t.Fatal(err)
 	}
 	repo = repo.WithHookRunner(func(_ context.Context, name string, args []string, stdin []byte) (string, error) {

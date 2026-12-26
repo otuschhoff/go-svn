@@ -5,9 +5,9 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -104,7 +104,7 @@ func TestLogicalIndexCorruption(t *testing.T) {
 func TestLogicalIndexesForEveryFixtureRevision(t *testing.T) {
 	t.Parallel()
 	for _, format := range []int{7, 8} {
-		t.Run(fmt.Sprint(format), func(t *testing.T) {
+		t.Run(strconv.Itoa(format), func(t *testing.T) {
 			filesystem, err := Open(t.Context(), extractFixture(t, format))
 			if err != nil {
 				t.Fatal(err)

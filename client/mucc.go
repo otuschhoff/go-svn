@@ -350,7 +350,7 @@ func (d *muccNodeDriver) apply(ctx context.Context, action Action) error {
 		return d.put(ctx, action)
 	case ActionDelete:
 		if d.directory != nil || d.file != nil {
-			return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("delete must precede other actions for %s", d.name))
+			return svn.NewError(svn.ErrIncorrectParams, "delete must precede other actions for "+d.name)
 		}
 		d.kind = svn.NodeNone
 		return d.parent.DeleteEntry(ctx, d.name, action.Revision)
@@ -372,7 +372,7 @@ func (d *muccNodeDriver) apply(ctx context.Context, action Action) error {
 
 func (d *muccNodeDriver) mkdir(ctx context.Context, action Action) error {
 	if d.directory != nil || d.file != nil {
-		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("duplicate add for %s", d.name))
+		return svn.NewError(svn.ErrIncorrectParams, "duplicate add for "+d.name)
 	}
 	var err error
 	switch {
@@ -394,7 +394,7 @@ func (d *muccNodeDriver) put(ctx context.Context, action Action) error {
 		return sendMuccActionContent(ctx, d.file, action)
 	}
 	if action.RequireNew && d.kind != svn.NodeNone {
-		return svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("%s already exists", d.name))
+		return svn.NewError(svn.ErrFSAlreadyExists, d.name+" already exists")
 	}
 	var err error
 	if d.kind == svn.NodeFile {

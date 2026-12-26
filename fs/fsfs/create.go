@@ -52,9 +52,7 @@ func validateCreateCompression(format int, compression Compression) error {
 
 // Create initializes a new repository directory with an empty revision zero.
 func Create(ctx context.Context, repositoryPath string, options CreateOptions) (*FS, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

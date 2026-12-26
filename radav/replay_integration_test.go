@@ -51,7 +51,7 @@ func compareReplayDump(t *testing.T, root string, server *servers.HTTPD, rules s
 	}
 	run := func(input []byte, tool string, args ...string) []byte {
 		t.Helper()
-		cmd := exec.Command(tool, args...)
+		cmd := exec.Command(tool, args...) //nolint:gosec // integration test invokes local svn
 		cmd.Stdin = bytes.NewReader(input)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
@@ -85,7 +85,7 @@ func compareReplayDump(t *testing.T, root string, server *servers.HTTPD, rules s
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer remote.Close()
+	defer func() { _ = remote.Close() }()
 	args := []string{"--non-interactive", "--no-auth-cache", "--config-dir", t.TempDir(), "--trust-server-cert-failures=unknown-ca,cn-mismatch", "--username", user, "--password", password, remote.URL()}
 	dump := run(nil, rdump, append([]string{"dump", "-q", "--incremental", "-r1:HEAD"}, args...)...)
 	if bytes.Contains(dump, []byte("Node-path: tags\n")) != (rules == "") {
@@ -102,16 +102,16 @@ func compareReplayDump(t *testing.T, root string, server *servers.HTTPD, rules s
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer local.Close()
+	defer func() { _ = local.Close() }()
 	err = remote.ReplayRange(ctx, 1, 4, 0, true, func(r svn.Revnum, p svn.Props) (delta.Editor, error) {
-		e, err := local.GetCommitEditor(ctx, p, nil, false, nil)
-		if err != nil {
-			return nil, err
+		e, commitErr := local.GetCommitEditor(ctx, p, nil, false, nil)
+		if commitErr != nil {
+			return nil, commitErr
 		}
 		return mirrorEditor{e, r - 1}, nil
 	}, func(r svn.Revnum, p svn.Props, e delta.Editor) error {
-		if err := e.CloseEdit(ctx); err != nil {
-			return err
+		if closeErr := e.CloseEdit(ctx); closeErr != nil {
+			return closeErr
 		}
 		return local.ChangeRevProp(ctx, r, "svn:date", p["svn:date"], nil, true)
 	})

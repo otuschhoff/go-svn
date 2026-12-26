@@ -48,7 +48,7 @@ func TestReportsSvnserve(t *testing.T) {
 			case "tree":
 				buildReportTree(t, base, dir)
 			default:
-				data, err := os.ReadFile(fixture)
+				data, err := os.ReadFile(fixture) //nolint:gosec // integration test fixture dump path
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -64,9 +64,9 @@ func TestReportsSvnserve(t *testing.T) {
 				return s
 			}
 			apache := open(server.URL + "repo")
-			defer apache.Close()
+			defer func() { _ = apache.Close() }()
 			local := open(fileURL(dir))
-			defer local.Close()
+			defer func() { _ = local.Close() }()
 			bases := compareReports(t, apache, local, fixture, nil)
 			t.Run("authz", func(t *testing.T) {
 				const rules = `[repo:/]

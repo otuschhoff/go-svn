@@ -212,9 +212,7 @@ const maxSmallMetadataBytes int64 = 64 << 10
 // OpenWithOptions opens an FSFS repository with explicit cache and rep-cache
 // driver settings.
 func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -368,9 +366,7 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

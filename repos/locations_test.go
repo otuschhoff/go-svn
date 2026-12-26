@@ -1,10 +1,10 @@
 package repos_test
 
 import (
-	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -43,7 +43,7 @@ func historyWithCopy(t *testing.T, source svn.Revnum) *repos.Repository {
 		case 2, 6:
 			mustHistory(t, root.MakeDir(ctx, "/old"))
 			mustHistory(t, root.MakeFile(ctx, "/old/f"))
-			mustHistory(t, root.ApplyText(ctx, "/old/f", strings.NewReader(fmt.Sprint(rev))))
+			mustHistory(t, root.ApplyText(ctx, "/old/f", strings.NewReader(strconv.Itoa(rev))))
 		case 3:
 			mustHistory(t, root.ApplyText(ctx, "/old/f", strings.NewReader("3")))
 		case 4:

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/md5"
 	"crypto/sha1"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/props"
@@ -450,8 +452,8 @@ func (q *request) loadTxnPropNode(pc *propCollector, name string) error {
 			return fmt.Errorf("read txn file %s: %w", p, err)
 		}
 		pc.d.Size = int64(n)
-		pc.vendor("md5-checksum", fmt.Sprintf("%x", md.Sum(nil)))
-		pc.vendor("sha1-checksum", fmt.Sprintf("%x", sha.Sum(nil)))
+		pc.vendor("md5-checksum", hex.EncodeToString(md.Sum(nil)))
+		pc.vendor("sha1-checksum", hex.EncodeToString(sha.Sum(nil)))
 	}
 	pc.props, err = q.tree.NodeProps(q.ctx, p)
 	if err != nil {
@@ -507,7 +509,7 @@ func (q *request) loadCollectionChildren(pc *propCollector, name string) error {
 
 func (q *request) addNonCollectionTypeAndSize(pc *propCollector) {
 	pc.live("resourcetype", "")
-	length := fmt.Sprint(pc.d.Size)
+	length := strconv.FormatInt(pc.d.Size, 10)
 	if pc.d.Kind == svn.NodeDir {
 		length = "###error###"
 		pc.children = nil

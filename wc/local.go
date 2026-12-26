@@ -270,7 +270,7 @@ func (database *Database) addParents(ctx context.Context, parentRelpath string, 
 	for _, m := range slices.Backward(missing) {
 		stat, err := os.Stat(filepath.Join(database.wcRoot, filepath.FromSlash(m)))
 		if err != nil || !stat.IsDir() {
-			return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("missing parent %s", m))
+			return svn.NewError(svn.ErrWCPathNotFound, "missing parent "+m)
 		}
 		if err := database.addPath(ctx, m, stat, AddOptions{Depth: svn.DepthEmpty, Notify: fn}); err != nil {
 			return err

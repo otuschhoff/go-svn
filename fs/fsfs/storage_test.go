@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -111,40 +112,39 @@ func TestInterruptedProtoWrite(t *testing.T) {
 
 func TestStorageConfig(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 	for _, linear := range []int{1, 3, 16} {
-		t.Run(fmt.Sprint(linear), func(t *testing.T) {
+		t.Run(strconv.Itoa(linear), func(t *testing.T) {
 			f := concurrentRepo(t)
 			conf := fmt.Sprintf("[deltification]\ncompression-level = 0\nmax-deltification-walk = 2\nmax-linear-deltification = %d\nenable-dir-deltification = no\nenable-props-deltification = no\n", linear)
 			if err := os.WriteFile(filepath.Join(f.path, "db", "fsfs.conf"), []byte(conf), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			f, err := Open(ctx, f.path)
+			f, err := Open(t.Context(), f.path)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for rev := svn.Revnum(1); rev <= 5; rev++ {
-				tx, err := f.BeginTxn(ctx, rev-1)
+				tx, err := f.BeginTxn(t.Context(), rev-1)
 				if err != nil {
 					t.Fatal(err)
 				}
-				root, err := tx.Root(ctx)
+				root, err := tx.Root(t.Context())
 				if err != nil {
 					t.Fatal(err)
 				}
 				if rev == 1 {
-					if err = root.MakeFile(ctx, "/f"); err != nil {
+					if err = root.MakeFile(t.Context(), "/f"); err != nil {
 						t.Fatal(err)
 					}
 				}
 				data := bytes.Repeat([]byte{byte(rev)}, 1024)
-				if err = root.ApplyText(ctx, "/f", bytes.NewReader(data)); err != nil {
+				if err = root.ApplyText(t.Context(), "/f", bytes.NewReader(data)); err != nil {
 					t.Fatal(err)
 				}
-				if err = root.ChangeNodeProp(ctx, "/f", "prop", data); err != nil {
+				if err = root.ChangeNodeProp(t.Context(), "/f", "prop", data); err != nil {
 					t.Fatal(err)
 				}
-				if _, err = tx.Commit(ctx, nil, false); err != nil {
+				if _, err = tx.Commit(t.Context(), nil, false); err != nil {
 					t.Fatal(err)
 				}
 				raw, err := os.ReadFile(f.unpackedRevisionPath(rev))

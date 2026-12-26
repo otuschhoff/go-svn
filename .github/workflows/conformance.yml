@@ -21,12 +21,15 @@ concurrency:
 jobs:
   conformance:
     name: Apache SVN ${{ inputs.svn_version || '1.15.0' }} conformance
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "0"
       SVN_VERSION: ${{ inputs.svn_version || '1.15.0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
@@ -96,7 +99,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run CLI differential parity test (gosvn vs svn)
-        run: go test -tags integration -v -run '^TestCLIParityWithSVN$' ./cmd/gosvn
+        run: go test -tags integration -count=1 -v -run '^TestCLIParityWithSVN$' ./cmd/gosvn
 
       - name: Run full integration & oracle suite against Apache SVN ${{ env.SVN_VERSION }}
-        run: go test -tags integration -timeout 20m ./...
+        run: go test -tags integration -count=1 -timeout 20m ./...

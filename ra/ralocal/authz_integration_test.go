@@ -117,8 +117,8 @@ func authzOracleAccess(t *testing.T, base, localDir, suffix, rules, anonAccess s
 		t.Fatal(err)
 	}
 	write := func(name, value string) {
-		if err := os.WriteFile(name, []byte(value), 0o600); err != nil {
-			t.Fatal(err)
+		if writeErr := os.WriteFile(name, []byte(value), 0o600); writeErr != nil {
+			t.Fatal(writeErr)
 		}
 	}
 	acl, err := authz.Parse(strings.NewReader(rules), nil)
@@ -166,7 +166,7 @@ func authzOracleAccess(t *testing.T, base, localDir, suffix, rules, anonAccess s
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer remote.Close()
+			defer func() { _ = remote.Close() }()
 			compare(t, local, remote)
 		})
 	}

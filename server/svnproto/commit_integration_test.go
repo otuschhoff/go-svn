@@ -28,7 +28,7 @@ func commitRun(t *testing.T, dir, stdin, tool string, args ...string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, tool, args...)
+	cmd := exec.CommandContext(ctx, tool, args...) //nolint:gosec // integration test invokes local svn tool
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(stdin)
 	var stderr bytes.Buffer
@@ -80,8 +80,8 @@ func compareCommits(t *testing.T, dump string, run func(root, dir string) string
 			if err != nil {
 				t.Fatal(err)
 			}
-			go s.Serve(l)
-			t.Cleanup(func() { s.Shutdown(context.Background()) })
+			go func() { _ = s.Serve(l) }()
+			t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 			root = "svn://" + l.Addr().String() + "/repo"
 		}
 		got := run(root, dir)
@@ -105,7 +105,7 @@ func commitSession(t *testing.T, root string) ra.Session {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
 
@@ -138,8 +138,7 @@ func commitResult(err error) string {
 		return "ok"
 	}
 	// A pipelined failure may arrive during any client-side delta write.
-	var remote *svn.Error
-	if errors.As(err, &remote) {
+	if remote, ok := errors.AsType[*svn.Error](err); ok {
 		err = remote
 	}
 	code, _ := svn.ErrorCode(err)
@@ -181,7 +180,7 @@ func TestApacheCommit(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					defer ed.AbortEdit(ctx)
+					defer func() { _ = ed.AbortEdit(ctx) }()
 					d, err := ed.OpenRoot(ctx, 1)
 					if err != nil {
 						return err
@@ -190,22 +189,7 @@ func TestApacheCommit(t *testing.T) {
 						return err
 					}
 					if op == "tree" || op == "denied" {
-						if err = commitFile(ctx, d, "new", -1, "added"); err != nil {
-							return err
-						}
-						if op == "denied" {
-							if err = commitFile(ctx, d, "denied", -1, "private"); err != nil {
-								return err
-							}
-						}
-						cp, err := d.AddFile(ctx, "copy", &delta.CopySource{Path: root + "/f", Rev: 1})
-						if err != nil {
-							return err
-						}
-						if err = cp.Close(ctx, nil); err != nil {
-							return err
-						}
-						if err = d.DeleteEntry(ctx, "d", 1); err != nil {
+						if err = commitTreeChanges(ctx, d, root, op == "denied"); err != nil {
 							return err
 						}
 					}
@@ -283,13 +267,32 @@ func TestApacheCommitCLI(t *testing.T) {
 	})
 }
 
+func commitTreeChanges(ctx context.Context, d delta.DirEditor, root string, includeDenied bool) error {
+	if err := commitFile(ctx, d, "new", -1, "added"); err != nil {
+		return err
+	}
+	if includeDenied {
+		if err := commitFile(ctx, d, "denied", -1, "private"); err != nil {
+			return err
+		}
+	}
+	cp, err := d.AddFile(ctx, "copy", &delta.CopySource{Path: root + "/f", Rev: 1})
+	if err != nil {
+		return err
+	}
+	if err = cp.Close(ctx, nil); err != nil {
+		return err
+	}
+	return d.DeleteEntry(ctx, "d", 1)
+}
+
 func TestApacheRevpropWrites(t *testing.T) {
 	compareCommits(t, commitDump(t), func(root, dir string) string {
 		s := commitSession(t, root)
 		ctx := t.Context()
 		var result []string
-		change := func(value, old []byte, any bool) {
-			result = append(result, commitResult(s.ChangeRevProp(ctx, 1, "test:p", value, old, any)))
+		change := func(value, old []byte, ignoreOld bool) {
+			result = append(result, commitResult(s.ChangeRevProp(ctx, 1, "test:p", value, old, ignoreOld)))
 		}
 		change([]byte("disabled"), nil, true)
 		commitWrite(t, filepath.Join(dir, "repo/hooks/pre-revprop-change"), "#!/bin/sh\nexit 0\n")

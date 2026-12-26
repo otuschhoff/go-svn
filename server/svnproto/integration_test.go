@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -59,7 +60,7 @@ func TestApacheWire(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newServer(t)
-			passwd := "[users]\na = b\n"
+			passwd := "[users]\na = b\n" //nolint:gosec // integration test fixture credentials
 			if tc.name == "empty-passwd" {
 				passwd = ""
 			}
@@ -68,7 +69,7 @@ func TestApacheWire(t *testing.T) {
 			if tc.tunnel != "" {
 				args = []string{"-t", "--tunnel-user=" + tc.tunnel}
 			}
-			cmd := exec.CommandContext(t.Context(), exe, append(args, "-r", s.Locator.Root)...)
+			cmd := exec.CommandContext(t.Context(), exe, append(args, "-r", s.Locator.Root)...) //nolint:gosec // integration test invokes local svnserve
 			cmd.Stdin = strings.NewReader(tc.input)
 			want, apacheErr := cmd.Output()
 			var got bytes.Buffer
@@ -80,7 +81,7 @@ func TestApacheWire(t *testing.T) {
 			for i := 0; ; i++ {
 				x, ex := a.Decode()
 				y, ey := b.Decode()
-				if ex == io.EOF && ey == io.EOF && i == tc.count {
+				if errors.Is(ex, io.EOF) && errors.Is(ey, io.EOF) && i == tc.count {
 					break
 				}
 				if len(x.List) == 2 && x.List[0].Word == "step" {
@@ -117,7 +118,7 @@ func TestApacheCRAM(t *testing.T) {
 			configure(t, s, config, "[users]\na = b\n")
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, exe, "-i", "-r", s.Locator.Root)
+			cmd := exec.CommandContext(ctx, exe, "-i", "-r", s.Locator.Root) //nolint:gosec // integration test invokes local svnserve
 			in, err := cmd.StdinPipe()
 			if err != nil {
 				t.Fatal(err)
@@ -129,11 +130,11 @@ func TestApacheCRAM(t *testing.T) {
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
-			defer cmd.Wait()
-			defer in.Close()
+			defer func() { _ = cmd.Wait() }()
+			defer func() { _ = in.Close() }()
 			client, peer := net.Pipe()
-			defer client.Close()
-			go s.ServeConn(ctx, peer, "")
+			defer func() { _ = client.Close() }()
+			go func() { _ = s.ServeConn(ctx, peer, "") }()
 
 			run := func(r io.Reader, w io.Writer) []rasvn.Item {
 				reader := rasvn.NewReader(r)

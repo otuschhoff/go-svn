@@ -27,7 +27,7 @@ func historyFixture(t *testing.T) *Server {
 		t.Fatal(err)
 	}
 	run := func(cmd string, args ...string) {
-		c := exec.CommandContext(t.Context(), cmd, args...)
+		c := exec.CommandContext(t.Context(), cmd, args...) //nolint:gosec // integration test invokes local svn tool
 		c.Dir = root
 		if out, err := c.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %v: %s", args, err, out)
@@ -72,7 +72,7 @@ func TestApacheHistory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer session.Close()
+			defer func() { _ = session.Close() }()
 			results := map[string]any{}
 			check := func(err error) {
 				t.Helper()
@@ -241,7 +241,7 @@ func TestApacheHistoryWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	err = session.GetFileRevs(ctx, "branch/new", 0, 6, false, nil)
 	if !errors.Is(err, svn.ErrAuthzUnreadable) {
 		t.Fatalf("D14: %v", err)

@@ -18,9 +18,7 @@ func runParallel(ctx context.Context, n int, fn func(i int)) {
 	if n <= 0 || fn == nil {
 		return
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	workers := min(runtime.GOMAXPROCS(0), maxWCWorkers, n)
 	if workers <= 1 {
 		for i := range n {

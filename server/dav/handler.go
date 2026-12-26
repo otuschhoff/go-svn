@@ -312,7 +312,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !q.authorize(h) {
 			return
 		}
-		e = q.serve(h.DisableV2)
+		e = q.serve(h.DisableV2) //nolint:contextcheck // request carries r.Context() in q.ctx
 	}
 	if e != nil {
 		h.writeError(w, r, q, e)

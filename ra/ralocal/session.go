@@ -64,18 +64,21 @@ func init() { ra.Register("file", open) }
 // repository root and sessionURL must equal rootURL or be below it. The session does not take ownership of
 // repository; Close does not close it.
 func NewSession(repository *repos.Repository, rootURL, sessionURL string) (*Session, error) {
-	return newSessionWithContext(context.Background(), repository, rootURL, sessionURL)
-}
-
-func newSessionWithContext(ctx context.Context, repository *repos.Repository, rootURL, sessionURL string) (*Session, error) {
 	if repository == nil {
 		return nil, svn.ErrIncorrectParams
 	}
 	session := &Session{repository: repository, rootURL: strings.TrimSuffix(rootURL, "/")}
-	if err := session.Reparent(ctx, sessionURL); err != nil {
+	if err := session.reparent(sessionURL); err != nil {
 		return nil, err
 	}
 	return session, nil
+}
+
+func newSessionWithContext(ctx context.Context, repository *repos.Repository, rootURL, sessionURL string) (*Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return NewSession(repository, rootURL, sessionURL)
 }
 
 func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Session, string, error) {
@@ -181,7 +184,7 @@ func findRepository(start string) (string, string, error) {
 		}
 		parent := filepath.Dir(candidate)
 		if parent == candidate {
-			return "", "", svn.NewError(svn.ErrRALocalReposNotFound, fmt.Sprintf("%s is not inside a repository", start))
+			return "", "", svn.NewError(svn.ErrRALocalReposNotFound, start+" is not inside a repository")
 		}
 	}
 }
@@ -198,10 +201,7 @@ func fileURL(localPath string) string {
 func (session *Session) URL() string { return session.url }
 
 // Reparent moves the session to another URL in the same repository.
-func (session *Session) Reparent(ctx context.Context, rawURL string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func (session *Session) reparent(rawURL string) error {
 	base, ok := relativeURL(session.rootURL, rawURL)
 	if !ok {
 		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
@@ -209,6 +209,14 @@ func (session *Session) Reparent(ctx context.Context, rawURL string) error {
 	session.url = strings.TrimSuffix(rawURL, "/")
 	session.base = base
 	return nil
+}
+
+// Reparent updates the session URL to another path within the same repository.
+func (session *Session) Reparent(ctx context.Context, rawURL string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return session.reparent(rawURL)
 }
 
 // RepositoryRoot returns the client-facing URL of the repository root.

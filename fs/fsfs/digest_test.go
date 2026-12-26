@@ -90,7 +90,7 @@ func TestDigestIndex(t *testing.T) {
 		if e != nil || !strings.Contains(string(data), lockDigest("/a/apache")) {
 			t.Fatalf("root digest: %s %v", data, e)
 		}
-		got, e := f.GetLocks(ctx, "/", svn.DepthInfinity)
+		got, e := f.GetLocks(t.Context(), "/", svn.DepthInfinity)
 		if e != nil || got["/a/apache"] == nil {
 			t.Fatalf("%v %v", got, e)
 		}

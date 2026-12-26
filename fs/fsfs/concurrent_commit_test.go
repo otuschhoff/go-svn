@@ -143,7 +143,7 @@ func TestWriteLockWaitHonoursContext(t *testing.T) {
 		case err := <-done:
 			return err
 		case <-time.After(time.Second):
-			return fmt.Errorf("waiting writer ignored deadline")
+			return errors.New("waiting writer ignored deadline")
 		}
 	})
 	if !errors.Is(err, context.DeadlineExceeded) {

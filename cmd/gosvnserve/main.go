@@ -416,7 +416,7 @@ func serveTransport(ctx context.Context, s *svnproto.Server, l net.Listener, onc
 		return s.ServeConn(ctx, conn, identity)
 	}
 	if l != nil {
-		return s.Serve(l)
+		return s.Serve(l) //nolint:contextcheck // s.Serve inherits ctx via s.BaseContext and s.Shutdown
 	}
 	return s.ServeConn(ctx, struct {
 		io.Reader

@@ -291,7 +291,7 @@ func dumpFileMetadata(ctx context.Context, root fs.Root, nodePath string) (*svn.
 		return nil, nil, 0, err
 	}
 	if node.Kind != svn.NodeFile {
-		return nil, nil, 0, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("%s is not a file", nodePath))
+		return nil, nil, 0, svn.NewError(svn.ErrFSNotFile, nodePath+" is not a file")
 	}
 	if node.Text == nil {
 		md5Empty, sha1Empty := svn.EmptyMD5, svn.EmptySHA1
@@ -322,7 +322,7 @@ func fileChecksums(ctx context.Context, root fs.Root, nodePath string) (*svn.Che
 		return nil, nil, fmt.Errorf("sha1 checksum %s: %w", nodePath, err)
 	}
 	if md5Sum == nil || sha1Sum == nil {
-		return nil, nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("missing file checksum for %s", nodePath))
+		return nil, nil, svn.NewError(svn.ErrFSCorrupt, "missing file checksum for "+nodePath)
 	}
 	return md5Sum, sha1Sum, nil
 }
@@ -375,7 +375,7 @@ func (repository *Repository) encodeDumpDelta(ctx context.Context, writer io.Wri
 			return fmt.Errorf("read delta window %s: %w", nodePath, winErr)
 		}
 		if window == nil {
-			return svn.NewError(svn.ErrSvndiffCorruptWindow, fmt.Sprintf("nil delta window for %s", nodePath))
+			return svn.NewError(svn.ErrSvndiffCorruptWindow, "nil delta window for "+nodePath)
 		}
 		if err := encoder.WriteWindow(*window); err != nil {
 			return fmt.Errorf("encode delta window %s: %w", nodePath, err)

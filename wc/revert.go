@@ -32,9 +32,7 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	if database == nil || database.sql == nil {
 		return svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if !database.writable {
 		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}

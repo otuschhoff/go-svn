@@ -133,9 +133,7 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	if database == nil || database.sql == nil {
 		return svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	reportDepth := options.Depth
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity
