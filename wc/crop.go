@@ -37,6 +37,11 @@ type cropper struct {
 // CropDepth removes the nodes below targetPath that a sticky depth leaves out. It needs no server. Local
 // modifications stay, together with the directories above them.
 func (database *Database) CropDepth(ctx context.Context, targetPath string, depth svn.Depth, receive notify.Func) error {
+	return database.cropDepth(ctx, targetPath, depth, receive, nil)
+}
+
+// cropDepth does not count the files that removed externals left behind as modifications.
+func (database *Database) cropDepth(ctx context.Context, targetPath string, depth svn.Depth, receive notify.Func, left []string) error {
 	if database == nil {
 		return svn.ErrIncorrectParams
 	}
@@ -64,7 +69,7 @@ func (database *Database) CropDepth(ctx context.Context, targetPath string, dept
 	if top.kind != svn.NodeDir.String() && depth != svn.DepthExclude || top.presence != string(PresenceNormal) && top.presence != string(PresenceIncomplete) {
 		return nil
 	}
-	if err = c.findModifications(ctx, target); err != nil {
+	if err = c.findModifications(ctx, target, left); err != nil {
 		return err
 	}
 	switch {
@@ -158,9 +163,12 @@ func (c *cropper) load(ctx context.Context, target string) error {
 }
 
 // findModifications fills kept. As in svn_wc__node_has_local_mods, a deletion alone keeps nothing.
-func (c *cropper) findModifications(ctx context.Context, target string) error {
+func (c *cropper) findModifications(ctx context.Context, target string, left []string) error {
 	return c.database.Status(ctx, c.database.absolutePath(target), StatusOptions{Depth: svn.DepthInfinity}, func(status *Status) error {
 		if !cropKeeps(status) {
+			return nil
+		}
+		if status.NodeStatus == StatusUnversioned && slices.ContainsFunc(left, func(name string) bool { return svnpath.RelpathIsAncestor(status.RelativePath, name) }) {
 			return nil
 		}
 		for name := status.RelativePath; !c.kept[name]; name = svnpath.RelpathDirname(name) {

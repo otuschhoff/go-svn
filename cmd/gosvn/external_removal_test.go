@@ -51,4 +51,38 @@ func TestRemovedExternals(t *testing.T) {
 	if _, err = os.Stat("w/p/k"); err != nil {
 		t.Error(err)
 	}
+	// An external that is gone in part still makes room.
+	define("^/x r/s/a")
+	if err = os.RemoveAll(filepath.FromSlash("w/r/s")); err != nil {
+		t.Fatal(err)
+	}
+	define("^/x other")
+	if _, err = os.Lstat("w/r"); !os.IsNotExist(err) {
+		t.Errorf("empty parent directory above a missing one: %v", err)
+	}
+	// Directories that another external versions stay.
+	runCLI(t, "mkdir", "--parents", "-mx", url+"/o/q")
+	define("^/o v\n^/x v/q/a")
+	define("^/o v")
+	if _, err = os.Stat(filepath.FromSlash("w/v/q")); err != nil {
+		t.Errorf("directory of the outer external: %v", err)
+	}
+	// Files left in an external do not keep the directory above it from exclusion.
+	runCLI(t, "mkdir", "w/d")
+	runCLI(t, "ps", "svn:externals", "^/x e", "w/d")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "w")
+	unversioned := filepath.FromSlash("w/d/e/u")
+	if err = os.WriteFile(unversioned, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := runCLI(t, "up", "--set-depth", "exclude", "w/d"); !strings.Contains(out, "Left local modifications as '"+filepath.FromSlash("w/d/e")+"'\n") || !strings.Contains(out, "D    "+filepath.FromSlash("w/d")+"\n") {
+		t.Errorf("exclusion:\n%s", out)
+	}
+	if _, err = os.Stat(unversioned); err != nil {
+		t.Error(err)
+	}
+	if out := runCLI(t, "up", "w"); strings.Contains(out, filepath.FromSlash("w/d")) {
+		t.Errorf("update after the exclusion:\n%s", out)
+	}
 }

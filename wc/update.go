@@ -259,34 +259,40 @@ func (database *Database) excludeTarget(ctx context.Context, target, targetPath 
 		}
 		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot exclude '%s': it is a %s", info.Path, reason))
 	}
+	var left []string
 	if !options.IgnoreExternals {
-		if err = database.removeExcludedExternals(ctx, target, options.Notify); err != nil {
+		if left, err = database.removeExcludedExternals(ctx, target, options.Notify); err != nil {
 			return err
 		}
 	}
-	return database.CropDepth(ctx, targetPath, svn.DepthExclude, options.Notify)
+	return database.cropDepth(ctx, targetPath, svn.DepthExclude, options.Notify, left)
 }
 
-func (database *Database) removeExcludedExternals(ctx context.Context, target string, fn notify.Func) error {
+// removeExcludedExternals returns the paths of the externals that left local files behind.
+func (database *Database) removeExcludedExternals(ctx context.Context, target string, fn notify.Func) ([]string, error) {
 	externals, err := database.Externals(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var left []string
 	for _, ext := range externals {
 		if err = ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		if !svnpath.RelpathIsAncestor(target, ext.DefinitionPath) || !svnpath.RelpathIsAncestor(ext.DefinitionPath, ext.LocalPath) {
 			continue
 		}
-		if err = database.RemoveExternal(ctx, ext, false); err != nil {
-			return err
+		err = database.RemoveExternal(ctx, ext, false)
+		if errors.Is(err, svn.ErrWCLeftLocalMod) {
+			left = append(left, ext.LocalPath)
+		} else if err != nil {
+			return nil, err
 		}
 		if fn != nil {
-			fn(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.wcRoot, filepath.FromSlash(ext.LocalPath))})
+			fn(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.wcRoot, filepath.FromSlash(ext.LocalPath)), Error: err})
 		}
 	}
-	return nil
+	return left, nil
 }
 
 type updateDrive struct {

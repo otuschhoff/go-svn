@@ -550,11 +550,17 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 // removeEmptyParents removes the unversioned directories between an external and its definition, if they are empty.
 // They would obstruct a new external in their place. Like libsvn_client/externals.c: handle_external_item_removal.
 func (database *Database) removeEmptyParents(ctx context.Context, external External) error {
-	for dir := svnpath.RelpathDirname(external.LocalPath); dir != "" && dir != external.DefinitionPath; dir = svnpath.RelpathDirname(dir) {
+	parent := svnpath.RelpathDirname(external.LocalPath)
+	for dir := parent; dir != "" && dir != external.DefinitionPath; dir = svnpath.RelpathDirname(dir) {
+		if _, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(dir), adminDirName)); !errors.Is(err, os.ErrNotExist) {
+			return err // Inside another external, which may version these directories.
+		}
+	}
+	for dir := parent; dir != "" && dir != external.DefinitionPath; dir = svnpath.RelpathDirname(dir) {
 		if _, err := database.readNode(ctx, "NODES_CURRENT", dir); !errors.Is(err, svn.ErrWCPathNotFound) {
 			return err
 		}
-		if err := os.Remove(filepath.Join(database.wcRoot, filepath.FromSlash(dir))); err != nil {
+		if err := os.Remove(filepath.Join(database.wcRoot, filepath.FromSlash(dir))); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil //nolint:nilerr // Not empty: the directory stays.
 		}
 	}
