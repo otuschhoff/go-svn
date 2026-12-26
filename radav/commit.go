@@ -517,7 +517,7 @@ func (file *commitFile) put(ctx context.Context, checksum *svn.Checksum) error {
 		return responseError(response)
 	}
 	if remote := response.Header.Get(headerSVNResultMD5); remote != "" && checksum != nil && !strings.EqualFold(remote, checksum.Hex()) {
-		return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("result checksum mismatch for %s", file.name))
+		return svn.NewError(svn.ErrChecksumMismatch, "result checksum mismatch for "+file.name)
 	}
 	return nil
 }

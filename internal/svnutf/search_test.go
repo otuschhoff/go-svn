@@ -2,8 +2,8 @@ package svnutf
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"testing"
 	"unicode/utf8"
 
@@ -26,7 +26,7 @@ func TestSearchKeyScalars(t *testing.T) {
 		h.Write([]byte{byte(len(key))}) //nolint:gosec // The key of a single rune is a few bytes long.
 		h.Write([]byte(key))
 	}
-	if got := fmt.Sprintf("%x", h.Sum(nil)); got != "8e29d4a0d6f1cec242efaf1afd14fbbbcfd2e6cfda64b2ca2062545e92b0df66" {
+	if got := hex.EncodeToString(h.Sum(nil)); got != "8e29d4a0d6f1cec242efaf1afd14fbbbcfd2e6cfda64b2ca2062545e92b0df66" {
 		t.Fatalf("scalar digest %s", got)
 	}
 }

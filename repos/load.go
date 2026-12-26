@@ -97,7 +97,7 @@ func (repository *Repository) validateLoadOptions(ctx context.Context, options *
 		return "", svn.InvalidRevnum, fmt.Errorf("check load parent %s: %w", parentDir, err)
 	}
 	if kind != svn.NodeDir {
-		return "", svn.InvalidRevnum, svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("load parent %s", parentDir))
+		return "", svn.InvalidRevnum, svn.NewError(svn.ErrFSNotDirectory, "load parent "+parentDir)
 	}
 	return parentDir, youngest, nil
 }
@@ -476,14 +476,14 @@ func verifyLoadChecksums(ctx context.Context, root fs.TxnRoot, nodePath string, 
 	if wantMD5 != "" {
 		parsed, err := svn.ParseChecksumHex(svn.ChecksumMD5, wantMD5)
 		if err != nil {
-			return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("invalid MD5 for %s", nodePath))
+			return svn.NewError(svn.ErrChecksumMismatch, "invalid MD5 for "+nodePath)
 		}
 		expectedMD5 = &parsed
 	}
 	if wantSHA1 != "" {
 		parsed, err := svn.ParseChecksumHex(svn.ChecksumSHA1, wantSHA1)
 		if err != nil {
-			return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("invalid SHA-1 for %s", nodePath))
+			return svn.NewError(svn.ErrChecksumMismatch, "invalid SHA-1 for "+nodePath)
 		}
 		expectedSHA1 = &parsed
 	}
@@ -508,10 +508,10 @@ func verifyLoadChecksums(ctx context.Context, root fs.TxnRoot, nodePath string, 
 		return fmt.Errorf("read loaded file %s: %w", nodePath, err)
 	}
 	if md5Hash != nil && !bytes.Equal(md5Hash.Sum(nil), expectedMD5.Digest) {
-		return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("text content for %s", nodePath))
+		return svn.NewError(svn.ErrChecksumMismatch, "text content for "+nodePath)
 	}
 	if sha1Hash != nil && !bytes.Equal(sha1Hash.Sum(nil), expectedSHA1.Digest) {
-		return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("text content for %s", nodePath))
+		return svn.NewError(svn.ErrChecksumMismatch, "text content for "+nodePath)
 	}
 	return nil
 }
@@ -533,7 +533,7 @@ func verifyStoredLoadChecksums(
 			return err
 		}
 		if actual == nil || !actual.Equal(*want) {
-			return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("text content for %s", nodePath))
+			return svn.NewError(svn.ErrChecksumMismatch, "text content for "+nodePath)
 		}
 	}
 	return nil

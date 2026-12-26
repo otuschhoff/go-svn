@@ -10,6 +10,7 @@ permissions: {}
 jobs:
   scorecard:
     name: Scorecard supply-chain analysis
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     permissions:
       security-events: write

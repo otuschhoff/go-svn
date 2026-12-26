@@ -33,7 +33,7 @@ func TestCLICommit(t *testing.T) {
 	}
 	for _, args := range []string{"svn mkdir @/new -m mkdir", "svn import f @/new/f -m import", "svn cp @/new @/copy -m copy", "svn mv @/copy/f @/copy/g -m move", "svn rm @/copy -m delete", "svn checkout @/new wc", "svn propset custom:key val wc/f", "svn commit wc -m props", "svnmucc -m batch mkdir @/batch put f @/batch/f propset custom:p val @/batch/f"} {
 		a := strings.Fields(strings.ReplaceAll(args, "@", u))
-		c := exec.Command(a[0], append([]string{"--non-interactive", "--username", "fixture", "--password", "fixture", "--config-dir", "cfg"}, a[1:]...)...)
+		c := exec.Command(a[0], append([]string{"--non-interactive", "--username", "fixture", "--password", "fixture", "--config-dir", "cfg"}, a[1:]...)...) //nolint:gosec // integration test invokes local svn/svnmucc
 		c.Dir = dir
 		if out, e := c.CombinedOutput(); e != nil {
 			t.Fatalf("%s: %v: %s", args, e, out)
@@ -42,7 +42,7 @@ func TestCLICommit(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "basic/hooks/pre-commit"), []byte("#!/bin/sh\necho 'blocked <message> &' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	c := exec.Command("svn", "mkdir", u+"/blocked", "-m", "blocked", "--non-interactive", "--username", "fixture", "--password", "fixture", "--config-dir", "cfg")
+	c := exec.Command("svn", "mkdir", u+"/blocked", "-m", "blocked", "--non-interactive", "--username", "fixture", "--password", "fixture", "--config-dir", "cfg") //nolint:gosec // integration test invokes local svn
 	c.Dir = dir
 	if out, e := c.CombinedOutput(); e == nil || !bytes.Contains(out, []byte("blocked <message> &")) {
 		t.Fatalf("pre-commit: %v: %s", e, out)
@@ -58,7 +58,7 @@ func TestApacheCommit(t *testing.T) {
 		if e != nil {
 			return e
 		}
-		return os.Chmod(p, i.Mode()|0o666)
+		return os.Chmod(p, i.Mode()|0o666) //nolint:gosec // test repository under t.TempDir()
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -78,19 +78,20 @@ func TestApacheCommit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, e := exec.Command("svn", "info", "--xml", readmeURL).Output()
+		out, e := exec.CommandContext(t.Context(), "svn", "info", "--xml", readmeURL).Output() //nolint:gosec // integration test invokes local svn
 		if e != nil {
 			t.Fatal(e)
 		}
-		token := strings.Split(strings.Split(string(out), "<token>")[1], "</token>")[0]
+		_, afterToken, _ := strings.Cut(string(out), "<token>")
+		token, _, _ := strings.Cut(afterToken, "</token>")
 		txn := ""
 		index := 0
 		do := func(method, p, body string, h ...string) {
 			t.Helper()
 			expand := func(s string) string { return strings.NewReplacer("@", base, "$", txn, "#", token).Replace(s) }
-			r, e := http.NewRequest(method, expand("@"+p), strings.NewReader(expand(body)))
-			if e != nil {
-				t.Fatal(e)
+			r, reqErr := http.NewRequest(method, expand("@"+p), strings.NewReader(expand(body)))
+			if reqErr != nil {
+				t.Fatal(reqErr)
 			}
 			r.SetBasicAuth("fixture", "fixture")
 			r.Header.Set("User-Agent", "SVN/1.15.0")
@@ -101,14 +102,14 @@ func TestApacheCommit(t *testing.T) {
 			for j := 0; j < len(h); j += 2 {
 				r.Header.Set(h[j], expand(h[j+1]))
 			}
-			resp, e := http.DefaultClient.Do(r)
-			if e != nil {
-				t.Fatal(e)
+			resp, reqErr := http.DefaultClient.Do(r)
+			if reqErr != nil {
+				t.Fatal(reqErr)
 			}
 			defer resp.Body.Close()
-			data, e := io.ReadAll(resp.Body)
-			if e != nil {
-				t.Fatal(e)
+			data, reqErr := io.ReadAll(resp.Body)
+			if reqErr != nil {
+				t.Fatal(reqErr)
 			}
 			hdr := http.Header{}
 			if v := resp.Header.Get("Lock-Token"); v != "" {
@@ -140,8 +141,8 @@ func TestApacheCommit(t *testing.T) {
 			}
 			if strings.Contains(resp.Header.Get("Content-Type"), "xml") && len(data) > 0 {
 				var doc tree
-				if e = davxml.PropertyDecoder(data).Decode(&doc); e != nil {
-					t.Fatal(e, string(data))
+				if reqErr = davxml.PropertyDecoder(data).Decode(&doc); reqErr != nil {
+					t.Fatal(reqErr, string(data))
 				}
 				x.body = strings.ReplaceAll(date.ReplaceAllString(doc.canonical(), "DATE"), token, "TOKEN")
 				// The one-hour timeout is reported in whole seconds remaining after the hook.
@@ -208,7 +209,7 @@ func TestApacheCommit(t *testing.T) {
 		do("PUT", tx+"/trunk/README.txt", "bad")
 		do("PUT", tx+"/trunk/README.txt", "SVN\x00\x00\x00\x03\x01\x03\x83abc", "Content-Type", davxml.Svndiff, "If", "<@/trunk/README.txt> (<#>)", "X-SVN-Result-Fulltext-MD5", "900150983cd24fb0d6963f7d28e17f72")
 		do("MERGE", "", merge+`<S:lock-token-list><S:lock><S:lock-path>trunk/README.txt</S:lock-path><S:lock-token>#</S:lock-token></S:lock></S:lock-token-list></D:merge>`, "X-SVN-Options", "release-locks no-merge-response")
-		out, e = exec.Command("svn", "info", "--xml", readmeURL).Output()
+		out, e = exec.Command("svn", "info", "--xml", readmeURL).Output() //nolint:gosec // integration test invokes local svn
 		if e != nil || bytes.Contains(out, []byte("<lock>")) {
 			t.Fatalf("release-locks: %v %s", e, out)
 		}
@@ -292,7 +293,7 @@ func TestApacheCommit(t *testing.T) {
 		do("POST", "/!svn/me", "(create-txn)", "Content-Type", post)
 		do("MKCOL", tx+"/reject", "")
 		do("MERGE", "", merge+"</D:merge>")
-		data, e := exec.Command("svnadmin", "dump", "-q", "-r5:HEAD", "--incremental", repo).Output()
+		data, e := exec.Command("svnadmin", "dump", "-q", "-r5:HEAD", "--incremental", repo).Output() //nolint:gosec // integration test invokes local svnadmin
 		if e != nil {
 			t.Fatal(e)
 		}

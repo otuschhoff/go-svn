@@ -273,7 +273,7 @@ func infoWCItem(i *client.Info, item string) string {
 		}
 		return "1.8"
 	default:
-		return fmt.Sprint(i.WorkingCopyFormat)
+		return strconv.Itoa(i.WorkingCopyFormat)
 	}
 }
 
@@ -775,7 +775,7 @@ func printInfoHeader(output io.Writer, info *client.Info, e *infoXMLEntry, human
 	if w := e.WC; w != nil {
 		printInfoField(output, "Working Copy Root Path", w.Root)
 		printInfoField(output, "Working Copy Compatible With Version", w.Compatible)
-		printInfoField(output, "Working Copy Format", fmt.Sprint(w.Format))
+		printInfoField(output, "Working Copy Format", strconv.Itoa(w.Format))
 		printInfoField(output, "Working Copy Store Pristine", w.Store)
 	}
 	printInfoField(output, "URL", e.URL)

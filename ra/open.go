@@ -113,7 +113,7 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 		return nil, corrected, svn.Wrap(svn.ErrRACannotCreateSession, fmt.Sprintf("Unable to connect to a repository at URL '%s'", displayURL), err)
 	}
 	if session == nil {
-		return nil, corrected, svn.NewError(svn.ErrRACannotCreateSession, fmt.Sprintf("%s factory returned a nil session", parsed.Scheme))
+		return nil, corrected, svn.NewError(svn.ErrRACannotCreateSession, parsed.Scheme+" factory returned a nil session")
 	}
 	return session, corrected, nil
 }

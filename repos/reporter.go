@@ -56,6 +56,13 @@ type Report struct {
 	infos                             map[svn.Revnum]reportRevInfo
 }
 
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // BeginReport expects a single-component (or empty) target and repository paths, not URLs.
 // An empty switchPath means update; "/" switches to the repository root.
 //
@@ -64,9 +71,7 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 	editor delta.Editor, textDeltas bool, depth svn.Depth, ignoreAncestry, sendCopyfrom bool,
 	authzRead func(ctx context.Context, path string) (bool, error),
 ) (*Report, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if r == nil || r.fs == nil || editor == nil {
 		return nil, svn.ErrIncorrectParams
 	}
@@ -249,9 +254,7 @@ func (b *Report) FinishReport(ctx context.Context) (err error) {
 	if b == nil || b.done {
 		return svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	b.done = true
 	defer func() {
 		if closeErr := b.paths.close(); closeErr != nil {

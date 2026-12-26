@@ -24,7 +24,7 @@ func TestAnonymousCommitOmitsAuthor(t *testing.T) {
 		t.Fatal(err)
 	}
 	// commitHookFile supplies an author that the anonymous view must remove.
-	if err = commitHookFile(repository.WithUser(""), nil); err != nil {
+	if err = commitHookFile(t.Context(), repository.WithUser(""), nil); err != nil {
 		t.Fatal(err)
 	}
 	props, err := repository.RevisionProps(t.Context(), 1)
@@ -50,7 +50,7 @@ func TestCommitHooks(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeHook(t, repositoryPath, "pre-commit", "#!/bin/sh\necho rejected >&2\nexit 1\n")
-		err = commitHookFile(repository, nil)
+		err = commitHookFile(t.Context(), repository, nil)
 		if err == nil || !strings.Contains(err.Error(), "rejected") {
 			t.Fatalf("commit error = %v", err)
 		}
@@ -74,7 +74,7 @@ func TestCommitHooks(t *testing.T) {
 		writeHook(t, repositoryPath, "start-commit", "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s' \"$#\" \"$1\" \"$2\" \"$4\" \"$HOOK_DEFAULT\" \"$HOOK_OVERRIDE\" > \"$1/start-hook-output\"\n")
 		writeHook(t, repositoryPath, "post-commit", "#!/bin/sh\necho post-warning >&2\nexit 1\n")
 		var info *ra.CommitInfo
-		if err := commitHookFile(repository, func(value *ra.CommitInfo) error { info = value; return nil }); err != nil {
+		if err := commitHookFile(t.Context(), repository, func(value *ra.CommitInfo) error { info = value; return nil }); err != nil {
 			t.Fatal(err)
 		}
 		output := testutil.ReadFile(t, startOutput)
@@ -137,8 +137,7 @@ func TestHookEnvironmentScanError(t *testing.T) {
 	}
 }
 
-func commitHookFile(repository *Repository, callback func(*ra.CommitInfo) error) error {
-	ctx := context.Background()
+func commitHookFile(ctx context.Context, repository *Repository, callback func(*ra.CommitInfo) error) error {
 	editor, err := repository.GetCommitEditor(ctx, CommitOptions{RepositoryURL: repository.URL(), Properties: svn.Props{"svn:author": []byte("author"), "svn:log": []byte("hook test")}, Callback: callback})
 	if err != nil {
 		return err
@@ -188,7 +187,7 @@ func TestWithHookRunnerInProcess(t *testing.T) {
 		invoked = append(invoked, name)
 		return "", nil
 	})
-	if err := commitHookFile(view, nil); err != nil {
+	if err := commitHookFile(t.Context(), view, nil); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"start-commit", "pre-commit", "post-commit"}

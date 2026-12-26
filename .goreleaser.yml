@@ -6,8 +6,11 @@ before:
   hooks:
     - go mod verify
 
+# Shared build defaults keep all four binaries pure-Go, stripped, and
+# bit-for-bit reproducible (mod_timestamp + -trimpath).
 builds:
-  - id: gosvn
+  - &build_defaults
+    id: gosvn
     main: ./cmd/gosvn
     binary: gosvn
     env:
@@ -23,57 +26,22 @@ builds:
       - -trimpath
     ldflags:
       - -s -w -X github.com/otuschhoff/go-svn/internal/buildinfo.Version={{.Version}}
+    mod_timestamp: "{{ .CommitTimestamp }}"
 
-  - id: gosvnsync
+  - <<: *build_defaults
+    id: gosvnsync
     main: ./cmd/gosvnsync
     binary: gosvnsync
-    env:
-      - CGO_ENABLED=0
-    goos:
-      - linux
-      - darwin
-      - windows
-    goarch:
-      - amd64
-      - arm64
-    flags:
-      - -trimpath
-    ldflags:
-      - -s -w -X github.com/otuschhoff/go-svn/internal/buildinfo.Version={{.Version}}
 
-  - id: gosvnserve
+  - <<: *build_defaults
+    id: gosvnserve
     main: ./cmd/gosvnserve
     binary: gosvnserve
-    env:
-      - CGO_ENABLED=0
-    goos:
-      - linux
-      - darwin
-      - windows
-    goarch:
-      - amd64
-      - arm64
-    flags:
-      - -trimpath
-    ldflags:
-      - -s -w -X github.com/otuschhoff/go-svn/internal/buildinfo.Version={{.Version}}
 
-  - id: gosvn-httpd
+  - <<: *build_defaults
+    id: gosvn-httpd
     main: ./cmd/gosvn-httpd
     binary: gosvn-httpd
-    env:
-      - CGO_ENABLED=0
-    goos:
-      - linux
-      - darwin
-      - windows
-    goarch:
-      - amd64
-      - arm64
-    flags:
-      - -trimpath
-    ldflags:
-      - -s -w -X github.com/otuschhoff/go-svn/internal/buildinfo.Version={{.Version}}
 
 archives:
   - id: default

@@ -40,7 +40,8 @@ func (session *Session) commitParameters(revprops svn.Props, lockTokens map[stri
 	if !hasCommitRevprops && len(revprops) > 1 {
 		return nil, svn.NewError(svn.ErrRANotImplemented, "server does not support commit revision properties")
 	}
-	parameters := []Item{String(logMessage), lockTokenItems(lockTokens), Word(boolWord(keepLocks))}
+	parameters := make([]Item, 0, 4)
+	parameters = append(parameters, String(logMessage), lockTokenItems(lockTokens), Word(boolWord(keepLocks)))
 	if !hasCommitRevprops {
 		return parameters, nil
 	}

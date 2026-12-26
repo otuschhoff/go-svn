@@ -22,7 +22,7 @@ import (
 )
 
 func command(ctx context.Context, dir, tool string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, tool, args...)
+	cmd := exec.CommandContext(ctx, tool, args...) //nolint:gosec // integration test invokes local svn/go binary
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -63,12 +63,12 @@ func TestTunnel(t *testing.T) {
 	t.Run("idle shutdown", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, dir+"/gosvnserve", "-t", "--tunnel-user", "alice")
+		cmd := exec.CommandContext(ctx, dir+"/gosvnserve", "-t", "--tunnel-user", "alice") //nolint:gosec // integration test invokes test-built gosvnserve binary
 		in, err := cmd.StdinPipe()
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer in.Close()
+		defer func() { _ = in.Close() }()
 		out, err := cmd.StdoutPipe()
 		if err != nil {
 			t.Fatal(err)
@@ -137,7 +137,9 @@ func TestSoak(t *testing.T) {
 	}
 	addr := l.Addr().String()
 	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	pid := filepath.Join(dir, "pid")

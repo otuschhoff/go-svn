@@ -32,10 +32,13 @@ jobs:
         disable_v2: [false, true]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: go.mod
+          go-version: "1.26.x"
+          check-latest: true
           cache: true
 
       - name: Install Subversion CLI, Python, and C dev headers
@@ -48,34 +51,10 @@ jobs:
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/gosvn-httpd" ./cmd/gosvn-httpd
 
       - name: Fetch Apache Subversion cmdline tests and build test helpers
-        env:
-          SVN_TAG: ${{ inputs.svn_tag || '1.14.5' }}
-        run: |
-          git clone --depth 1 --branch "$SVN_TAG" --filter=blob:none --sparse \
-            https://github.com/apache/subversion.git "$RUNNER_TEMP/subversion"
-          git -C "$RUNNER_TEMP/subversion" sparse-checkout set subversion/tests/cmdline subversion/tests/libsvn_wc subversion/include subversion/libsvn_wc
-          CMDLINE_DIR="$RUNNER_TEMP/subversion/subversion/tests/cmdline"
-          WCTEST_DIR="$RUNNER_TEMP/subversion/subversion/tests/libsvn_wc"
-          cat > "$RUNNER_TEMP/subversion/subversion/svn_private_config.h" <<'EOF'
-          #ifndef SVN_PRIVATE_CONFIG_H
-          #define SVN_PRIVATE_CONFIG_H
-          #define _(x) (x)
-          #define N_(x) (x)
-          #define SVN_NULL_DEVICE_NAME "/dev/null"
-          #endif
-          EOF
-          gcc -O2 -I/usr/include/subversion-1 -I/usr/include/apr-1.0 \
-            -I"$RUNNER_TEMP/subversion/subversion" -I"$RUNNER_TEMP/subversion/subversion/include" \
-            "$CMDLINE_DIR/entries-dump.c" -o "$CMDLINE_DIR/entries-dump" \
-            -lsvn_wc-1 -lsvn_subr-1 -lapr-1
-          gcc -O2 -I/usr/include/subversion-1 -I/usr/include/apr-1.0 \
-            -I"$RUNNER_TEMP/subversion/subversion" -I"$RUNNER_TEMP/subversion/subversion/include" \
-            "$CMDLINE_DIR/atomic-ra-revprop-change.c" -o "$CMDLINE_DIR/atomic-ra-revprop-change" \
-            -lsvn_ra-1 -lsvn_subr-1 -lapr-1
-          gcc -O2 -I/usr/include/subversion-1 -I/usr/include/apr-1.0 \
-            -I"$RUNNER_TEMP/subversion/subversion" -I"$RUNNER_TEMP/subversion/subversion/include" \
-            "$WCTEST_DIR/wc-lock-tester.c" -o "$WCTEST_DIR/wc-lock-tester" \
-            -lsvn_wc-1 -lsvn_subr-1 -lapr-1
+        uses: ./.github/actions/build-svn-cmdline-helpers
+        with:
+          svn-tag: ${{ inputs.svn_tag || '1.14.5' }}
+          dest-dir: ${{ runner.temp }}/subversion
 
       - name: Run Apache cmdline tests against gosvn-httpd
         env:
@@ -115,7 +94,8 @@ jobs:
           done
 
           cd "$CMDLINE_DIR"
-          for suite in $SUITES; do
+          read -ra suites <<< "$SUITES"
+          for suite in "${suites[@]}"; do
             echo "=== Running $suite against gosvn-httpd (disable-v2=$DISABLE_V2) ==="
             python3 "./$suite" \
               --url=http://127.0.0.1:18080 \
@@ -131,10 +111,13 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: go.mod
+          go-version: "1.26.x"
+          check-latest: true
           cache: true
 
       - name: Install Subversion CLI, Python, and C dev headers
@@ -147,34 +130,10 @@ jobs:
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/gosvnserve" ./cmd/gosvnserve
 
       - name: Fetch Apache Subversion cmdline tests and build test helpers
-        env:
-          SVN_TAG: ${{ inputs.svn_tag || '1.14.5' }}
-        run: |
-          git clone --depth 1 --branch "$SVN_TAG" --filter=blob:none --sparse \
-            https://github.com/apache/subversion.git "$RUNNER_TEMP/subversion"
-          git -C "$RUNNER_TEMP/subversion" sparse-checkout set subversion/tests/cmdline subversion/tests/libsvn_wc subversion/include subversion/libsvn_wc
-          CMDLINE_DIR="$RUNNER_TEMP/subversion/subversion/tests/cmdline"
-          WCTEST_DIR="$RUNNER_TEMP/subversion/subversion/tests/libsvn_wc"
-          cat > "$RUNNER_TEMP/subversion/subversion/svn_private_config.h" <<'EOF'
-          #ifndef SVN_PRIVATE_CONFIG_H
-          #define SVN_PRIVATE_CONFIG_H
-          #define _(x) (x)
-          #define N_(x) (x)
-          #define SVN_NULL_DEVICE_NAME "/dev/null"
-          #endif
-          EOF
-          gcc -O2 -I/usr/include/subversion-1 -I/usr/include/apr-1.0 \
-            -I"$RUNNER_TEMP/subversion/subversion" -I"$RUNNER_TEMP/subversion/subversion/include" \
-            "$CMDLINE_DIR/entries-dump.c" -o "$CMDLINE_DIR/entries-dump" \
-            -lsvn_wc-1 -lsvn_subr-1 -lapr-1
-          gcc -O2 -I/usr/include/subversion-1 -I/usr/include/apr-1.0 \
-            -I"$RUNNER_TEMP/subversion/subversion" -I"$RUNNER_TEMP/subversion/subversion/include" \
-            "$CMDLINE_DIR/atomic-ra-revprop-change.c" -o "$CMDLINE_DIR/atomic-ra-revprop-change" \
-            -lsvn_ra-1 -lsvn_subr-1 -lapr-1
-          gcc -O2 -I/usr/include/subversion-1 -I/usr/include/apr-1.0 \
-            -I"$RUNNER_TEMP/subversion/subversion" -I"$RUNNER_TEMP/subversion/subversion/include" \
-            "$WCTEST_DIR/wc-lock-tester.c" -o "$WCTEST_DIR/wc-lock-tester" \
-            -lsvn_wc-1 -lsvn_subr-1 -lapr-1
+        uses: ./.github/actions/build-svn-cmdline-helpers
+        with:
+          svn-tag: ${{ inputs.svn_tag || '1.14.5' }}
+          dest-dir: ${{ runner.temp }}/subversion
 
       - name: Run Apache cmdline tests against gosvnserve
         env:
@@ -191,9 +150,24 @@ jobs:
             > "$RUNNER_TEMP/gosvnserve.log" 2>&1 &
           SERVER_PID=$!
           trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
-          sleep 0.5
+
+          # Wait for TCP readiness instead of a fixed sleep to avoid startup flakes.
+          ready=false
+          for _ in $(seq 1 30); do
+            if python3 -c 'import socket; s = socket.create_connection(("127.0.0.1", 13690), 0.2); s.close()' 2>/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 0.2
+          done
+          if [ "$ready" != "true" ]; then
+            cat "$RUNNER_TEMP/gosvnserve.log"
+            exit 1
+          fi
+
           cd "$CMDLINE_DIR"
-          for suite in $SUITES; do
+          read -ra suites <<< "$SUITES"
+          for suite in "${suites[@]}"; do
             echo "=== Running $suite against gosvnserve ==="
             python3 "./$suite" \
               --url=svn://127.0.0.1:13690 \
@@ -209,10 +183,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: go.mod
+          go-version: "1.26.x"
+          check-latest: true
           cache: true
 
       - name: Install Subversion and Apache mod_dav_svn
@@ -224,6 +201,6 @@ jobs:
         env:
           GOSVN_ORACLE_SEEDS: "25"
         run: |
-          CGO_ENABLED=0 go test -tags integration -v -timeout 20m -run '^(TestOracle|TestFSFSApacheVerifyAndPackInterop)' ./server/dav ./server/svnproto ./svnsync ./fs/fsfs
+          CGO_ENABLED=0 go test -tags integration -count=1 -v -timeout 20m -run '^(TestOracle|TestFSFSApacheVerifyAndPackInterop)' ./server/dav ./server/svnproto ./svnsync ./fs/fsfs
           CGO_ENABLED=0 go test -run '^$' -fuzz='^FuzzDAVHandler$' -fuzztime=20s ./server/dav
           CGO_ENABLED=0 go test -run '^$' -fuzz='^FuzzDAVControlXML$' -fuzztime=20s ./server/dav

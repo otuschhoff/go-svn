@@ -53,9 +53,7 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 	if database == nil || database.sql == nil {
 		return svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	target, err := database.cleanupTarget(ctx, options.Target)
 	if err != nil {
 		return err

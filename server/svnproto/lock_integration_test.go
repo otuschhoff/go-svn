@@ -51,20 +51,22 @@ func compareLocks(t *testing.T, anon bool, run func(root, dir string) string) {
 
 func TestApacheLockWire(t *testing.T) {
 	for _, anon := range []bool{false, true} {
-		compareLocks(t, anon, func(root, dir string) string {
+		compareLocks(t, anon, func(root, _ string) string {
 			var log strings.Builder
 			connect := func(user string) func(string, int) rasvn.Item {
 				conn, err := net.DialTimeout("tcp", strings.TrimSuffix(strings.TrimPrefix(root, "svn://"), "/repo"), 5*time.Second)
 				if err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { conn.Close() })
-				conn.SetDeadline(time.Now().Add(10 * time.Second))
+				t.Cleanup(func() { _ = conn.Close() })
+				if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
 				r := rasvn.NewReader(conn)
 				read := func() rasvn.Item {
-					item, err := r.Decode()
-					if err != nil {
-						t.Fatalf("%v after %s", err, log.String())
+					item, readErr := r.Decode()
+					if readErr != nil {
+						t.Fatalf("%v after %s", readErr, log.String())
 					}
 					return item
 				}

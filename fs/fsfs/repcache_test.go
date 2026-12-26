@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -100,10 +101,9 @@ func TestRepSharing(t *testing.T) {
 
 func TestRepCacheRows(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 	for _, format := range []int{6, 7, 8} {
-		t.Run(fmt.Sprint(format), func(t *testing.T) {
-			f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{Format: format})
+		t.Run(strconv.Itoa(format), func(t *testing.T) {
+			f, err := Create(t.Context(), filepath.Join(t.TempDir(), "repo"), CreateOptions{Format: format})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -127,31 +127,31 @@ func TestRepCacheRows(t *testing.T) {
 			cacheCommit(t, f, []byte("other"), "/b")
 			a := cacheNode(t, f, 1, "/a").Text
 			b := cacheNode(t, f, 2, "/b").Text
-			tx, err := f.BeginTxn(ctx, 2)
+			tx, err := f.BeginTxn(t.Context(), 2)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { txnOK(t, tx.Abort(ctx)) }()
-			root, err := tx.Root(ctx)
+			defer func() { txnOK(t, tx.Abort(t.Context())) }()
+			root, err := tx.Root(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
 			if _, err = db.Exec("UPDATE rep_cache SET revision=3 WHERE hash=?", a.SHA1); err != nil {
 				t.Fatal(err)
 			}
-			if err = root.ApplyText(ctx, "/a", bytes.NewReader(data)); !errors.Is(err, svn.ErrFSCorrupt) {
+			if err = root.ApplyText(t.Context(), "/a", bytes.NewReader(data)); !errors.Is(err, svn.ErrFSCorrupt) {
 				t.Fatalf("future rep: %v", err)
 			}
 			if _, err = db.Exec("UPDATE rep_cache SET revision=?, offset=?, size=? WHERE hash=?", b.Revision, b.Item, b.Length, a.SHA1); err != nil {
 				t.Fatal(err)
 			}
-			if err = root.ApplyText(ctx, "/a", bytes.NewReader(data)); !errors.Is(err, svn.ErrFSAmbiguousChecksumRep) {
+			if err = root.ApplyText(t.Context(), "/a", bytes.NewReader(data)); !errors.Is(err, svn.ErrFSAmbiguousChecksumRep) {
 				t.Fatalf("false hit: %v", err)
 			}
 			if _, err = db.Exec("UPDATE rep_cache SET expanded_size=22 WHERE hash=?", a.SHA1); err != nil {
 				t.Fatal(err)
 			}
-			if err = root.ApplyText(ctx, "/a", bytes.NewReader(data)); err != nil || tx.(*Transaction).protoSize == 0 {
+			if err = root.ApplyText(t.Context(), "/a", bytes.NewReader(data)); err != nil || tx.(*Transaction).protoSize == 0 {
 				t.Fatalf("size mismatch should be a miss: %v", err)
 			}
 		})
@@ -320,7 +320,7 @@ func TestRepCacheConcurrentApache(t *testing.T) {
 	defer func() { <-done }()
 	for j := range 5 {
 		cacheCommit(t, f, []byte("common"), fmt.Sprintf("/f1-%d", j))
-		cacheCommit(t, f, []byte(fmt.Sprint(j)), fmt.Sprintf("/unique%d", j))
+		cacheCommit(t, f, []byte(strconv.Itoa(j)), fmt.Sprintf("/unique%d", j))
 	}
 	<-done
 	verify, commandErr := testutil.SVNCommand(ctx, "svnadmin", "verify", "-q", f.path)

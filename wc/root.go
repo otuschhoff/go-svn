@@ -23,9 +23,7 @@ type Repository struct {
 
 // Open finds the working copy containing targetPath and loads its root metadata.
 func Open(ctx context.Context, targetPath string, options Options) (*Database, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	root, err := FindRoot(ctx, targetPath)
 	if err != nil {
 		return nil, err
@@ -51,9 +49,7 @@ func absolutePath(name string) string {
 
 // FindRoot searches targetPath and its ancestors for a working copy database.
 func FindRoot(ctx context.Context, targetPath string) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -187,9 +183,7 @@ func (database *Database) Relocate(ctx context.Context, repositoryRoot string) e
 	if !database.writable {
 		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

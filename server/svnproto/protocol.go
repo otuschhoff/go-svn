@@ -48,16 +48,18 @@ func (c *connection) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 func (c *connection) logEvent(ctx context.Context, level slog.Level, message string, code int) {
 	if c.logger == nil {
 		return
 	}
-	if ctx == nil {
-		ctx = c.ctx
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	c.logger.Log(ctx, level, message, "host", c.host, "user", c.user, "repo", c.logRepo, "apr_err", code)
 }
 
