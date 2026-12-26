@@ -531,9 +531,12 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	if !removed || left != nil && !errors.Is(left, svn.ErrWCLeftLocalMod) {
 		return left
 	}
-	_, err = database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath)
-	if err != nil {
-		return sqlTargetError("delete external registration", external.LocalPath, err)
+	// File externals already detached EXTERNALS atomically inside removeFileExternal.
+	if external.Kind != svn.NodeFile {
+		_, err = database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath)
+		if err != nil {
+			return sqlTargetError("delete external registration", external.LocalPath, err)
+		}
 	}
 	if left != nil {
 		return left
@@ -541,20 +544,25 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	return database.removeEmptyParents(ctx, external)
 }
 
-// externalRemovalPath validates local like ExternalPath but treats a missing
-// component or a regular-file ancestor (e.g. a defining directory replaced by
-// a file) as an already-absent external instead of failing with ENOTDIR.
+// externalRemovalPath validates every path component of local before touching
+// the filesystem, then walks from wcRoot like ExternalPath while treating a
+// missing component or a regular-file ancestor (e.g. a defining directory
+// replaced by a file) as an already-absent external instead of failing with
+// ENOTDIR.
 func (database *Database) externalRemovalPath(local string) (string, bool, error) {
-	name := database.wcRoot
 	parts := strings.Split(local, "/")
-	for i, part := range parts {
+	for _, part := range parts {
 		if !validCopyName(part) {
 			return "", false, svn.ErrBadFilename
 		}
+	}
+	fullPath := filepath.Join(database.wcRoot, filepath.FromSlash(local))
+	name := database.wcRoot
+	for i, part := range parts {
 		name = filepath.Join(name, part)
 		stat, err := os.Lstat(name)
 		if errors.Is(err, os.ErrNotExist) {
-			return filepath.Join(database.wcRoot, filepath.FromSlash(local)), true, nil
+			return fullPath, true, nil
 		}
 		if err != nil {
 			return "", false, fmt.Errorf("inspect external path component: %w", err)
@@ -563,7 +571,7 @@ func (database *Database) externalRemovalPath(local string) (string, bool, error
 			return "", false, svn.ErrWCObstructedUpdate
 		}
 		if i < len(parts)-1 && !stat.IsDir() {
-			return filepath.Join(database.wcRoot, filepath.FromSlash(local)), true, nil
+			return fullPath, true, nil
 		}
 	}
 	return name, false, nil
@@ -581,7 +589,9 @@ func (database *Database) RegisterExternal(ctx context.Context, external Externa
 	return sqlTargetError("register external", external.LocalPath, err)
 }
 
-// removeFileExternal reports whether targetPath is no longer an external. It keeps the file if it returns svn.ErrWCLeftLocalMod.
+// removeFileExternal atomically detaches a file external's NODES, ACTUAL_NODE,
+// and EXTERNALS metadata in a single transaction, unlinking the working file
+// before commit unless local modifications keep it (returning ErrWCLeftLocalMod).
 func (database *Database) removeFileExternal(ctx context.Context, external External, targetPath string, missing, force bool) (bool, error) {
 	remove, left := database.canRemoveFileExternal(ctx, targetPath, missing, force)
 	if !remove && !errors.Is(left, svn.ErrWCLeftLocalMod) {
@@ -597,6 +607,9 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath); err != nil {
 		return false, sqlTargetError("delete changes of file external", external.LocalPath, err)
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath); err != nil {
+		return false, sqlTargetError("delete external registration", external.LocalPath, err)
 	}
 	if left == nil && !missing {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -615,7 +628,10 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 // removeEmptyParents removes the unversioned directories between an external and its definition, if they are empty.
 // They would obstruct a new external in their place. Like libsvn_client/externals.c: handle_external_item_removal.
 func (database *Database) removeEmptyParents(ctx context.Context, external External) error {
-	parent := svnpath.RelpathDirname(external.LocalPath)
+	parent, err := database.deepestExistingParentDir(svnpath.RelpathDirname(external.LocalPath))
+	if err != nil || parent == "" {
+		return err
+	}
 	owner, top := database, external.DefinitionPath
 	for dir := parent; dir != "" && dir != external.DefinitionPath; dir = svnpath.RelpathDirname(dir) {
 		root := database.absolutePath(dir)
@@ -641,6 +657,37 @@ func (database *Database) removeEmptyParents(ctx context.Context, external Exter
 		}
 	}
 	return nil
+}
+
+// deepestExistingParentDir walks parent from wcRoot downward and returns the
+// deepest existing non-symlink directory prefix. Missing suffixes and prefixes
+// blocked by a regular file (e.g. a defining directory replaced by a file) are
+// skipped so parent cleanup never fails with ENOTDIR or deletes a file.
+func (database *Database) deepestExistingParentDir(parent string) (string, error) {
+	if parent == "" {
+		return "", nil
+	}
+	deepest := ""
+	name := database.wcRoot
+	for part := range strings.SplitSeq(parent, "/") {
+		name = filepath.Join(name, part)
+		stat, err := os.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return deepest, nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("inspect directory above external: %w", err)
+		}
+		if stat.Mode()&os.ModeSymlink != 0 || !stat.IsDir() {
+			return deepest, nil
+		}
+		if deepest == "" {
+			deepest = part
+		} else {
+			deepest += "/" + part
+		}
+	}
+	return deepest, nil
 }
 
 func removeEmptyParentDir(ctx context.Context, owner *Database, name string) (bool, error) {
@@ -680,7 +727,7 @@ func (database *Database) canRemoveFileExternal(ctx context.Context, targetPath 
 		return false, err
 	}
 	if !info.FileExternal {
-		if info.Presence == PresenceNotPresent {
+		if info.Presence == PresenceNotPresent && missing {
 			return true, nil
 		}
 		return false, svn.ErrWCObstructedUpdate
