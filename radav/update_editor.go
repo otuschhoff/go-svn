@@ -116,10 +116,15 @@ func withoutCancel(ctx context.Context) context.Context {
 	return context.WithoutCancel(ctx)
 }
 
-func (session *Session) startReport(ctx context.Context, r *updateReporter) (ra.Reporter, error) {
+func nonNilContext(ctx context.Context) context.Context {
 	if ctx == nil {
-		ctx = context.Background()
+		return context.Background()
 	}
+	return ctx
+}
+
+func (session *Session) startReport(ctx context.Context, r *updateReporter) (ra.Reporter, error) {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -211,9 +216,7 @@ func (reporter *updateReporter) AbortReport(ctx context.Context) error {
 }
 
 func (reporter *updateReporter) FinishReport(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	reporter.mu.Lock()
 	if err := reporter.checkActive(ctx); err != nil {
 		reporter.mu.Unlock()

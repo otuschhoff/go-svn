@@ -5,9 +5,8 @@ package zlibcompat
 import (
 	"bytes"
 	"compress/zlib"
-	"context"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"os/exec"
 	"testing"
 )
@@ -17,23 +16,23 @@ func TestPython(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	r := rand.New(rand.NewSource(29))
+	r := rand.NewChaCha8([32]byte{29})
 	for _, n := range []int{0, 1, 2, 3, 17, 257, 1024, 16383, 32768, 65536, 100001, 1 << 20} {
 		data := make([]byte, n)
-		r.Read(data)
+		_, _ = r.Read(data)
 		for _, mask := range []byte{255, 31, 3, 0} {
 			for i := range data {
 				data[i] &= mask
 			}
-			cmd := exec.Command(python, "-c", "import sys,zlib;sys.stdout.buffer.write(zlib.compress(sys.stdin.buffer.read()))")
+			cmd := exec.CommandContext(t.Context(), python, "-c", "import sys,zlib;sys.stdout.buffer.write(zlib.compress(sys.stdin.buffer.read()))") //nolint:gosec // integration test invokes local python3
 			cmd.Stdin = bytes.NewReader(data)
-			want, err := cmd.Output()
-			if err != nil {
-				t.Fatal(err)
+			want, cmdErr := cmd.Output()
+			if cmdErr != nil {
+				t.Fatal(cmdErr)
 			}
-			got, err := Compress(context.Background(), data)
-			if err != nil {
-				t.Fatal(err)
+			got, compErr := Compress(t.Context(), data)
+			if compErr != nil {
+				t.Fatal(compErr)
 			}
 			if !bytes.Equal(got, want) {
 				i := 0
@@ -42,14 +41,16 @@ func TestPython(t *testing.T) {
 				}
 				t.Errorf("size %d mask %d mismatch at %d lengths %d/%d", n, mask, i, len(got), len(want))
 			}
-			z, err := zlib.NewReader(bytes.NewReader(got))
-			if err != nil {
-				t.Fatal(err)
+			z, zErr := zlib.NewReader(bytes.NewReader(got))
+			if zErr != nil {
+				t.Fatal(zErr)
 			}
-			decoded, err := io.ReadAll(z)
-			z.Close()
-			if err != nil || !bytes.Equal(data, decoded) {
-				t.Fatal(n, mask, err)
+			decoded, readErr := io.ReadAll(z)
+			if closeErr := z.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if readErr != nil || !bytes.Equal(data, decoded) {
+				t.Fatal(n, mask, readErr)
 			}
 		}
 	}

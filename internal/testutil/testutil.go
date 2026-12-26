@@ -111,7 +111,7 @@ func FindTool(name, envVar string) (string, string) {
 	}
 
 	if envVar == "" {
-		return "", fmt.Sprintf("%s was not found in PATH", name)
+		return "", name + " was not found in PATH"
 	}
 	return "", fmt.Sprintf("%s was not found in PATH; set %s to its executable", name, envVar)
 }

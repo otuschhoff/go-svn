@@ -40,7 +40,7 @@ func TestProtocolWorkingCopyMatrices(t *testing.T) {
 			server := servers.StartSvnserve(t, repository, servers.SvnserveOptions{AnonymousAccess: servers.AccessWrite})
 			defer server.Close()
 			session := openProtocolSession(t, server.URL+"trunk/", protocolCallbacks(server.Username, server.Password))
-			defer session.Close()
+			defer func() { _ = session.Close() }()
 			runCommitDepthMatrix(t, session, 1)
 		})
 		t.Run("switch", func(t *testing.T) {
@@ -74,7 +74,7 @@ func TestProtocolWorkingCopyMatrices(t *testing.T) {
 		})
 		t.Run("commit", func(t *testing.T) {
 			session := openProtocolSession(t, serverURL+"commit/trunk", callbacks)
-			defer session.Close()
+			defer func() { _ = session.Close() }()
 			runCommitDepthMatrix(t, session, 1)
 		})
 		t.Run("switch", func(t *testing.T) {
@@ -109,7 +109,7 @@ func seedProtocolDepthRepositoryAt(t *testing.T, repository string) {
 	t.Helper()
 	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 	svnTool := testutil.RequireTool(t, "svn", "GOSVN_SVN")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svnadmin
 		t.Fatalf("svnadmin create: %v\n%s", err, output)
 	}
 	seed := filepath.Join(t.TempDir(), "seed")
@@ -125,11 +125,11 @@ func seedProtocolDepthRepositoryAt(t *testing.T, repository string) {
 		}
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svn import: %v\n%s", err, output)
 	}
 	author := filepath.Join(t.TempDir(), "author")
-	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/trunk", author).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/trunk", author).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svn checkout: %v\n%s", err, output)
 	}
 	for name, contents := range map[string]string{
@@ -140,13 +140,13 @@ func seedProtocolDepthRepositoryAt(t *testing.T, repository string) {
 			t.Fatal(err)
 		}
 	}
-	if output, err := exec.Command(svnTool, "add", "-q", filepath.Join(author, "root-added"), filepath.Join(author, "dir", "child-added")).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnTool, "add", "-q", filepath.Join(author, "root-added"), filepath.Join(author, "dir", "child-added")).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svn add: %v\n%s", err, output)
 	}
-	if output, err := exec.Command(svnTool, "delete", "-q", filepath.Join(author, "root-deleted"), filepath.Join(author, "dir", "child-deleted")).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnTool, "delete", "-q", filepath.Join(author, "root-deleted"), filepath.Join(author, "dir", "child-deleted")).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svn delete: %v\n%s", err, output)
 	}
-	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "update", author).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnTool, "commit", "-q", "-m", "update", author).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svn commit: %v\n%s", err, output)
 	}
 }
@@ -162,7 +162,7 @@ func seedProtocolCommitRepositoryAt(t *testing.T, repository string) {
 	t.Helper()
 	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 	svnTool := testutil.RequireTool(t, "svn", "GOSVN_SVN")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svnadmin
 		t.Fatalf("svnadmin create: %v\n%s", err, output)
 	}
 	seed := filepath.Join(t.TempDir(), "seed")
@@ -177,7 +177,7 @@ func seedProtocolCommitRepositoryAt(t *testing.T, repository string) {
 		}
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL+"/trunk").CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svn import: %v\n%s", err, output)
 	}
 }
@@ -193,7 +193,7 @@ func seedProtocolSwitchRepositoryAt(t *testing.T, repository string) {
 	t.Helper()
 	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 	svnTool := testutil.RequireTool(t, "svn", "GOSVN_SVN")
-	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnadmin, "create", repository).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svnadmin
 		t.Fatalf("svnadmin create: %v\n%s", err, output)
 	}
 	seed := filepath.Join(t.TempDir(), "seed")
@@ -208,14 +208,14 @@ func seedProtocolSwitchRepositoryAt(t *testing.T, repository string) {
 		t.Fatal(err)
 	}
 	repositoryURL := fileURL(t, repository)
-	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnTool, "import", "-q", "-m", "seed", seed, repositoryURL).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svn import: %v\n%s", err, output)
 	}
-	if output, err := exec.Command(svnTool, "copy", "-q", "--parents", "-m", "branch", repositoryURL+"/trunk/target", repositoryURL+"/branches/other").CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnTool, "copy", "-q", "--parents", "-m", "branch", repositoryURL+"/trunk/target", repositoryURL+"/branches/other").CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svn copy: %v\n%s", err, output)
 	}
 	author := filepath.Join(t.TempDir(), "author")
-	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/branches/other", author).CombinedOutput(); err != nil {
+	if output, err := exec.Command(svnTool, "checkout", "-q", repositoryURL+"/branches/other", author).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("svn checkout: %v\n%s", err, output)
 	}
 	for index, prefix := range []string{"branch", "branch two"} {
@@ -225,7 +225,7 @@ func seedProtocolSwitchRepositoryAt(t *testing.T, repository string) {
 		if err := os.WriteFile(filepath.Join(author, "dir", "child"), []byte(prefix+" child\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if output, err := exec.Command(svnTool, "commit", "-q", "-m", "revision", author).CombinedOutput(); err != nil {
+		if output, err := exec.Command(svnTool, "commit", "-q", "-m", "revision", author).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 			t.Fatalf("svn commit r%d: %v\n%s", index+3, err, output)
 		}
 	}

@@ -25,9 +25,7 @@ func (database *Database) AcquireLock(ctx context.Context, targetPath string, le
 	if database == nil || database.sql == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if !database.writable {
 		return nil, svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
@@ -124,9 +122,7 @@ func (lock *WCLock) Release(ctx context.Context) error {
 	if lock.database == nil || lock.database.sql == nil {
 		return svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	result, err := lock.database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ? AND local_dir_relpath = ?`, lock.database.wcID, lock.relpath)
 	if err != nil {
 		return sqlTargetError("release working-copy lock for", lock.relpath, err)

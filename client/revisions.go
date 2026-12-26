@@ -185,7 +185,7 @@ func resolveWCRevision(ctx context.Context, session ra.Session, info *wc.Info, r
 			return info.ChangedRevision, nil
 		}
 		if info.ChangedRevision <= 0 {
-			return svn.InvalidRevnum, svn.NewError(svn.ErrClientBadRevision, fmt.Sprintf("no previous revision for %s", info.Path))
+			return svn.InvalidRevnum, svn.NewError(svn.ErrClientBadRevision, "no previous revision for "+info.Path)
 		}
 		return info.ChangedRevision - 1, nil
 	case svn.RevisionNumber, svn.RevisionDate, svn.RevisionHead:

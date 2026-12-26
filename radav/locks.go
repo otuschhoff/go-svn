@@ -238,7 +238,7 @@ func (session *Session) changeRevProp(ctx context.Context, revision svn.Revnum, 
 	if response.StatusCode == http.StatusPreconditionFailed {
 		defer drainAndClose(response)
 		_ = responseError(response)
-		return svn.NewError(svn.ErrFSPropBasevalueMismatch, fmt.Sprintf("revision property %s", name))
+		return svn.NewError(svn.ErrFSPropBasevalueMismatch, "revision property "+name)
 	}
 	return checkProppatchResponse(response)
 }

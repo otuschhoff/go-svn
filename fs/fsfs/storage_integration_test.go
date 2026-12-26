@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +23,7 @@ func dumpHistory(t *testing.T, data []byte, edits int) *os.File {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { f.Close() })
+	t.Cleanup(func() { _ = f.Close() })
 	fmt.Fprint(f, "SVN-fs-dump-format-version: 2\n\n")
 	for i := 0; i <= edits; i++ {
 		fmt.Fprintf(f, "Revision-number: %d\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n", i+1)
@@ -43,7 +43,7 @@ func dumpHistory(t *testing.T, data []byte, edits int) *os.File {
 
 func admin(t *testing.T, input io.Reader, args ...string) []byte {
 	t.Helper()
-	cmd := exec.Command("svnadmin", args...)
+	cmd := exec.Command("svnadmin", args...) //nolint:gosec // integration test invokes local svnadmin
 	cmd.Stdin = input
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -130,7 +130,7 @@ func TestStorageSize(t *testing.T) {
 			edits := 50
 			if fixture == "binary" {
 				data = make([]byte, 2<<20)
-				rand.New(rand.NewSource(1)).Read(data)
+				_, _ = rand.NewChaCha8([32]byte{1}).Read(data)
 				edits = 5
 			}
 			dump := dumpHistory(t, data, edits)

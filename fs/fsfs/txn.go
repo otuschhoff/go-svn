@@ -66,11 +66,15 @@ type commitIO interface {
 	Rename(oldpath, newpath string) error
 }
 
-func withoutCancel(ctx context.Context) context.Context {
+func nonNilContext(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()
 	}
-	return context.WithoutCancel(ctx)
+	return ctx
+}
+
+func withoutCancel(ctx context.Context) context.Context {
+	return context.WithoutCancel(nonNilContext(ctx))
 }
 
 // BeginTxn creates a new FSFS transaction rooted at base revision.
@@ -78,9 +82,7 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 	if filesystem == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("begin txn: %w", err)
 	}
@@ -196,9 +198,7 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 	if transaction == nil {
 		return svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	// libsvn_fs/fs-loader.c:941-946,976-1001. Only FS flags may preserve a client date.
 	switch name {
 	case "svn:check-ood", "svn:check-locks", "svn:client-date":

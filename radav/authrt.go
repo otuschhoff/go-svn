@@ -240,7 +240,7 @@ func (roundTripper *authRoundTripper) resolveChallengeState(
 	credentials, err := roundTripper.credentials(request.Context(), request, challenge, proxy, rejected[proxy])
 	if err != nil {
 		if errors.Is(err, svn.ErrAuthnProvidersExhausted) || errors.Is(err, svn.ErrAuthnNoProvider) || errors.Is(err, svn.ErrAuthnCredsUnavailable) {
-			return nil, svn.NewError(svn.ErrRANotAuthorized, fmt.Sprintf("HTTP credentials exhausted for %s", request.URL.Host))
+			return nil, svn.NewError(svn.ErrRANotAuthorized, "HTTP credentials exhausted for "+request.URL.Host)
 		}
 		return nil, err
 	}

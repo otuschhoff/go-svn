@@ -18,9 +18,7 @@ func (database *Database) RecordLock(ctx context.Context, repositoryPath string,
 	if !database.writable {
 		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if lock == nil || lock.Token == "" {
 		return svn.NewError(svn.ErrIncorrectParams, "lock token is required")
 	}
@@ -43,9 +41,7 @@ func (database *Database) RemoveLock(ctx context.Context, repositoryPath string)
 	if !database.writable {
 		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	_, err := database.sql.ExecContext(ctx, `DELETE FROM LOCK WHERE repos_id=? AND repos_relpath=?`, database.repository.ID, strings.TrimPrefix(repositoryPath, "/"))
 	return sqlTargetError("remove cached repository lock for", repositoryPath, err)
 }

@@ -6,12 +6,17 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // Cancel checks ctx and each operation's context before forwarding the edit.
 // Window callbacks check ctx alone, and AbortEdit always reaches editor.
 func Cancel(ctx context.Context, editor Editor) Editor {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if editor == nil {
 		editor = Noop()
 	}

@@ -40,9 +40,7 @@ func (db *Database) Pristine(ctx context.Context, checksum svn.Checksum) (*Prist
 	if db == nil || db.sql == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	var serialized, md5 string
 	info := &PristineInfo{}
 	hydrated := "1"
@@ -102,9 +100,7 @@ func (db *Database) openPristine(ctx context.Context, checksum svn.Checksum) (pr
 	if db == nil || db.sql == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if checksum.Kind != svn.ChecksumSHA1 || len(checksum.Digest) != sha1.Size {
 		return nil, svn.NewError(svn.ErrBadChecksumKind, "pristine key must be SHA-1")
 	}

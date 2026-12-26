@@ -106,7 +106,7 @@ func runProtocolClientOperations(t *testing.T, rootURL string, callbacks *ra.Cal
 	if _, err := instance.Export(ctx, rootURL+"/trunk", destination, client.ExportOptions{InfoOptions: client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionNumber, Number: 5}}}); err != nil {
 		t.Fatal(err)
 	}
-	if content, err := os.ReadFile(filepath.Join(destination, "file")); err != nil || string(content) != "one\nchanged\n" {
+	if content, err := os.ReadFile(filepath.Join(destination, "file")); err != nil || string(content) != "one\nchanged\n" { //nolint:gosec // the test names the file
 		t.Fatalf("export=%q error=%v", content, err)
 	}
 	commitRepositoryRoot(t, instance, rootURL)

@@ -21,7 +21,7 @@ func TestCommitAuthz(t *testing.T) {
 	}
 	repo, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{Format: 8})
 	check(err)
-	check(commitHookFile(repo, nil))
+	check(commitHookFile(ctx, repo, nil))
 	type request struct {
 		path             string
 		write, recursive bool

@@ -41,7 +41,7 @@ func TestHistorySvnserve(t *testing.T) {
 			if dump == "history" {
 				buildHistory(t, base, dir, load)
 			} else {
-				data, err := os.ReadFile(dump)
+				data, err := os.ReadFile(dump) //nolint:gosec // integration test fixture dump path
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -57,9 +57,9 @@ func TestHistorySvnserve(t *testing.T) {
 				return s
 			}
 			apache := open(server.URL + "repo")
-			defer apache.Close()
+			defer func() { _ = apache.Close() }()
 			local := open(fileURL(dir))
-			defer local.Close()
+			defer func() { _ = local.Close() }()
 			compareHistory(t, apache, local, dump == "history")
 		})
 	}
@@ -67,7 +67,7 @@ func TestHistorySvnserve(t *testing.T) {
 
 func historyLoader(t *testing.T, admin, dir string) func([]byte) {
 	return func(data []byte) {
-		cmd := exec.Command(admin, "load", "--quiet", dir)
+		cmd := exec.Command(admin, "load", "--quiet", dir) //nolint:gosec // integration test invokes local svnadmin
 		cmd.Stdin = bytes.NewReader(data)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("load: %v: %s", err, out)
@@ -108,21 +108,21 @@ func compareHistory(t *testing.T, a, b ra.Session, extra bool, denied ...string)
 	check := func(args string, call func(ra.Session) (any, error)) {
 		t.Helper()
 		run := func(s ra.Session) any {
-			v, err := call(s)
-			if err != nil {
-				if c, ok := svn.ErrorCode(err); ok {
+			v, callErr := call(s)
+			if callErr != nil {
+				if c, ok := svn.ErrorCode(callErr); ok {
 					return fmt.Sprintf("error %d", c)
 				}
-				t.Fatalf("%s: %v", args, err)
+				t.Fatalf("%s: %v", args, callErr)
 			}
 			return v
 		}
 		want, got := run(a), run(b)
 		if !reflect.DeepEqual(want, got) {
 			format := func(v any) string {
-				data, err := json.Marshal(v)
-				if err != nil {
-					t.Fatal(err)
+				data, marshalErr := json.Marshal(v)
+				if marshalErr != nil {
+					t.Fatal(marshalErr)
 				}
 				return string(data)
 			}

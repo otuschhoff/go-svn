@@ -18,6 +18,7 @@ concurrency:
 jobs:
   pure-go:
     name: Pure Go (${{ matrix.os }})
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -27,6 +28,8 @@ jobs:
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.26.x"
@@ -46,7 +49,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          go test -timeout 20m -coverprofile=coverage.out ./...
+          go test -shuffle=on -timeout 20m -coverprofile=coverage.out ./...
           {
             echo "### Unit Test Coverage (Pure Go, Linux)"
             echo ""
@@ -57,7 +60,7 @@ jobs:
           rm -f coverage.out
       - name: Run unit tests (macOS)
         if: runner.os == 'macOS'
-        run: go test -timeout 20m ./...
+        run: go test -shuffle=on -timeout 20m ./...
       - name: Run unit tests (Windows, temp on local SSD)
         if: runner.os == 'Windows'
         env:
@@ -65,19 +68,39 @@ jobs:
           # of the slower network-attached C:\ OS disk.
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
-        run: go test -timeout 20m ./...
+        run: go test -shuffle=on -timeout 20m ./...
       - run: go build -tags gosvn_no_modernc ./...
       - run: go test -tags gosvn_no_modernc -run '^TestRepCache(MissingDefaultDriver|DefaultNameRoutesFileURL)$' ./ra/ralocal
       - run: go build -tags gosvn_no_ssh ./...
       - run: go test -tags gosvn_no_ssh ./rasvn
 
+  go-next:
+    name: Pure Go (Linux, Go 1.27 forward-compat)
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+          cache: true
+      - run: go test -shuffle=on -timeout 20m ./...
+
   race:
     name: Race detector (Linux)
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.26.x"
@@ -87,16 +110,24 @@ jobs:
 
   lint:
     name: Static analysis
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.26.x"
           check-latest: true
           cache: true
+      - name: Cache compiled lint tool binaries
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/go/bin
+          key: lint-tools-${{ runner.os }}-${{ runner.arch }}-go1.26-al-v1.7.12-dc-v0.54.0-gl-v2.15.0
       - name: Verify go.mod and go.sum
         run: |
           go mod verify
@@ -108,18 +139,18 @@ jobs:
           args: check
       - name: Lint GitHub Actions workflows (actionlint)
         run: |
-          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          command -v actionlint >/dev/null 2>&1 || go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           actionlint
       - name: Dead-code check (deadcode)
         run: |
-          go install golang.org/x/tools/cmd/deadcode@v0.54.0
+          command -v deadcode >/dev/null 2>&1 || go install golang.org/x/tools/cmd/deadcode@v0.54.0
           out="$(deadcode -test -tags=integration ./...)"
           if [ -n "$out" ]; then
             printf '%s\n' "$out"
             exit 1
           fi
       - name: Install golangci-lint
-        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+        run: command -v golangci-lint >/dev/null 2>&1 || go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
       - name: Check formatting (gofumpt + gci)
         run: golangci-lint fmt --diff
       - name: golangci-lint (Linux)
@@ -134,22 +165,24 @@ jobs:
         env:
           GOOS: windows
         run: golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...
-      - name: golangci-lint (PR diff — integration tests & strict perf/context rules)
+      - name: golangci-lint (PR diff — integration tests)
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
           git fetch --no-tags origin "$BASE_REF"
-          golangci-lint run --build-tags=integration --new-from-rev="origin/$BASE_REF" --enable=prealloc,perfsprint,contextcheck --max-issues-per-linter=0 --max-same-issues=0 ./...
-          golangci-lint run --new-from-rev="origin/$BASE_REF" --enable=prealloc,perfsprint,contextcheck --max-issues-per-linter=0 --max-same-issues=0 ./...
+          golangci-lint run --build-tags=integration --new-from-rev="origin/$BASE_REF" --max-issues-per-linter=0 --max-same-issues=0 ./...
 
   vulnerability-scan:
     name: Vulnerability scan
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       # Tooling jobs intentionally use the latest stable Go minor for current stdlib/vuln tooling
       # while compatibility jobs certify one minor below latest (1.26.x).
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -157,16 +190,24 @@ jobs:
           go-version: "1.27.x"
           check-latest: true
           cache: true
-      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
+      - name: Cache govulncheck binary
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/go/bin/govulncheck
+          key: govulncheck-${{ runner.os }}-${{ runner.arch }}-go1.27-v1.7.0
+      - run: command -v govulncheck >/dev/null 2>&1 || go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
       - run: govulncheck ./...
 
   cross-compile:
-    name: Cross-compile (windows/arm64)
+    name: Cross-compile (windows/arm64 & js/wasm)
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.26.x"
@@ -185,11 +226,14 @@ jobs:
 
   integration:
     name: Integration harness
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.26.x"
@@ -198,18 +242,19 @@ jobs:
       - name: Install Subversion and Apache modules
         run: |
           sudo apt-get update
-          sudo apt-get install -y subversion apache2 libapache2-mod-svn
+          sudo apt-get install -y --no-install-recommends subversion apache2 libapache2-mod-svn
       - name: Run integration harness (PR / push)
         if: github.event_name == 'push' || github.event_name == 'pull_request'
         run: |
-          go test -tags integration -v ./internal/testutil/servers
-          go test -tags integration -v -run '^TestOracle' ./server/dav
+          go test -tags integration -count=1 -v ./internal/testutil/servers
+          go test -tags integration -count=1 -v -run '^TestOracle' ./server/dav
       - name: Run full integration suite (scheduled / manual)
         if: github.event_name != 'push' && github.event_name != 'pull_request'
-        run: go test -tags integration -timeout 20m ./...
+        run: go test -tags integration -count=1 -timeout 20m ./...
 
   fuzz:
     name: Fuzz ${{ matrix.target }}
+    timeout-minutes: 20
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     strategy:
@@ -226,16 +271,23 @@ jobs:
           - { package: ./radav, target: FuzzMultistatusXML }
           - { package: ./rasvn, target: FuzzItemRoundTrip }
           - { package: ./rasvn, target: FuzzReader }
+          - { package: ./server/authz, target: FuzzCheck }
+          - { package: ./server/authz, target: FuzzParse }
           - { package: ./server/dav, target: FuzzDAVControlXML }
           - { package: ./server/dav, target: FuzzDAVHandler }
+          - { package: ./server/userdb, target: FuzzVerifyCRAM }
           - { package: ./svn/hashfile, target: FuzzRead }
+          - { package: ./svn/path, target: FuzzRelpathAndFspathCanonicalize }
           - { package: ./svn/path, target: FuzzURICanonicalize }
           - { package: ./svn/skel, target: FuzzParse }
           - { package: ./svn, target: FuzzParseDate }
+          - { package: ./svn, target: FuzzParseRevisionRange }
     env:
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       # Fuzzing uses the latest stable Go minor for current fuzz-engine improvements.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:

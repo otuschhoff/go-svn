@@ -290,8 +290,8 @@ func TestReadAndExportMatchReference(t *testing.T) {
 		}
 		runSVN(t, svnTool, "export", "-q", "-r", "2", rootURL+"/trunk", expected)
 		for _, name := range []string{"readme", "sub/keyword"} {
-			actualBytes, actualErr := os.ReadFile(filepath.Join(actual, filepath.FromSlash(name)))
-			expectedBytes, expectedErr := os.ReadFile(filepath.Join(expected, filepath.FromSlash(name)))
+			actualBytes, actualErr := os.ReadFile(filepath.Join(actual, filepath.FromSlash(name)))       //nolint:gosec // the test names the file
+			expectedBytes, expectedErr := os.ReadFile(filepath.Join(expected, filepath.FromSlash(name))) //nolint:gosec // the test names the file
 			if actualErr != nil || expectedErr != nil || !bytes.Equal(actualBytes, expectedBytes) {
 				t.Fatalf("export %s: actual=%q (%v), reference=%q (%v)", name, actualBytes, actualErr, expectedBytes, expectedErr)
 			}
@@ -318,7 +318,7 @@ func decodeSVNXML(t *testing.T, svnTool string, arguments []string, destination 
 
 func runSVN(t *testing.T, svnTool string, arguments ...string) []byte {
 	t.Helper()
-	output, err := exec.Command(svnTool, arguments...).CombinedOutput()
+	output, err := exec.Command(svnTool, arguments...).CombinedOutput() //nolint:gosec // integration test invokes local svn
 	if err != nil {
 		t.Fatalf("svn %v: %v\n%s", arguments, err, output)
 	}

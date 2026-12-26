@@ -97,7 +97,7 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 		check(h.Close())
 	})
 	b.Run("Merge", func(b *testing.B) {
-		other, err := f.BeginTxn(ctx, 0)
+		other, err := f.BeginTxn(b.Context(), 0)
 		check(err)
 		defer abortTestTxn(b, other)
 		local := other.(*Transaction)
@@ -107,7 +107,7 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 		original := local.root.node
 		for b.Loop() {
 			local.base, local.root.node = 0, original
-			check(local.mergeYoungest(ctx, 1))
+			check(local.mergeYoungest(b.Context(), 1))
 		}
 	})
 }

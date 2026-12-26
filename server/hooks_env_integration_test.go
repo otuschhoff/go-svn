@@ -25,9 +25,9 @@ func TestConfiguredHooksEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &svnproto.Server{Locator: server.Locator{Root: dir}}
-	go s.Serve(l)
-	defer s.Shutdown(t.Context())
-	if out, err := exec.CommandContext(t.Context(), "svn", "mkdir", "--non-interactive", "--config-dir", t.TempDir(), "-m", "test", "svn://"+l.Addr().String()+"/new").CombinedOutput(); err != nil {
+	go func() { _ = s.Serve(l) }()
+	defer func() { _ = s.Shutdown(t.Context()) }()
+	if out, err := exec.CommandContext(t.Context(), "svn", "mkdir", "--non-interactive", "--config-dir", t.TempDir(), "-m", "test", "svn://"+l.Addr().String()+"/new").CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatalf("%v: %s", err, out)
 	}
 }

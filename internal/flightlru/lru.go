@@ -102,11 +102,16 @@ func (s *Shard[K, V]) Do(key K, budget int, load func() (V, int, error)) (V, err
 	return s.DoContext(context.Background(), key, budget, load)
 }
 
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // DoContext returns a cached value or coalesces concurrent misses while allowing waiters to respect ctx cancellation.
 func (s *Shard[K, V]) DoContext(ctx context.Context, key K, budget int, load func() (V, int, error)) (V, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		var zero V
 		return zero, err

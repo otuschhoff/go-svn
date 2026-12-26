@@ -4,7 +4,7 @@ package diff
 
 import (
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +18,7 @@ import (
 func TestApacheBatch(t *testing.T) {
 	root := t.TempDir()
 	run := func(name string, args ...string) string {
-		cmd := exec.Command(testutil.RequireTool(t, name, "GOSVN_"+strings.ToUpper(name)), args...)
+		cmd := exec.Command(testutil.RequireTool(t, name, "GOSVN_"+strings.ToUpper(name)), args...) //nolint:gosec // integration test invokes local svn tool
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(), "LC_ALL=C")
 		out, err := cmd.CombinedOutput()
@@ -33,11 +33,11 @@ func TestApacheBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	run("svn", "co", u, "wc")
-	rng := rand.New(rand.NewSource(29))
+	rng := rand.New(rand.NewPCG(29, 0)) //nolint:gosec // G404: deterministic PRNG for reproducible diff oracle corpus
 	sample := func() string {
 		var b strings.Builder
-		for n := rng.Intn(15); n > 0; n-- {
-			b.WriteString([]string{"a\n", "b\n", "c\n", "a \n", "a\r\n", "\tb\n", "\n"}[rng.Intn(7)])
+		for n := rng.IntN(15); n > 0; n-- {
+			b.WriteString([]string{"a\n", "b\n", "c\n", "a \n", "a\r\n", "\tb\n", "\n"}[rng.IntN(7)])
 		}
 		return b.String()
 	}

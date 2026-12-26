@@ -111,11 +111,15 @@ func RecordFileInfoWork(relpath string) *skel.Node { return WorkItem(workRecordF
 // PostUpgradeWork builds a request to write the administrative format and entries files.
 func PostUpgradeWork() *skel.Node { return WorkItem(workPostUpgrade) }
 
-func withoutCancel(ctx context.Context) context.Context {
+func nonNilContext(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()
 	}
-	return context.WithoutCancel(ctx)
+	return ctx
+}
+
+func withoutCancel(ctx context.Context) context.Context {
+	return context.WithoutCancel(nonNilContext(ctx))
 }
 
 // Enqueue stores a work item for replay and returns its queue ID.
@@ -123,9 +127,7 @@ func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, 
 	if database == nil || database.sql == nil {
 		return 0, svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if !database.writable {
 		return 0, svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
@@ -199,9 +201,7 @@ func (database *Database) runWorkQueue(ctx context.Context) error {
 	if database == nil || database.sql == nil {
 		return svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if !database.writable {
 		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}

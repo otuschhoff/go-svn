@@ -160,7 +160,7 @@ func TestURLWorkingDiff(t *testing.T) {
 			}
 			run := func(args ...string) {
 				t.Helper()
-				if data, err := exec.Command(tool, append(args, auth...)...).CombinedOutput(); err != nil {
+				if data, err := exec.Command(tool, append(args, auth...)...).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 					t.Fatalf("%v %v %s", args, err, data)
 				}
 			}
@@ -206,30 +206,30 @@ func TestWorkingCopyDiffMatchesReference(t *testing.T) {
 		t.Fatal(err)
 	}
 	working := filepath.Join(t.TempDir(), "working")
-	if _, err := instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	if err := instance.Copy(ctx, filepath.Join(working, "copied-source"), filepath.Join(working, "copied")); err != nil {
+	if err = instance.Copy(ctx, filepath.Join(working, "copied-source"), filepath.Join(working, "copied")); err != nil {
 		t.Fatal(err)
 	}
-	if err := instance.Delete(ctx, filepath.Join(working, "deleted"), wc.DeleteOptions{}); err != nil {
+	if err = instance.Delete(ctx, filepath.Join(working, "deleted"), wc.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(working, "modified"), []byte("after\n"), 0o644); err != nil {
+	if err = os.WriteFile(filepath.Join(working, "modified"), []byte("after\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := instance.SetProperty(ctx, filepath.Join(working, "modified"), "custom:p", []byte("value"), false); err != nil {
+	if err = instance.SetProperty(ctx, filepath.Join(working, "modified"), "custom:p", []byte("value"), false); err != nil {
 		t.Fatal(err)
 	}
 	var actual bytes.Buffer
-	if err := instance.Diff(ctx,
+	if err = instance.Diff(ctx,
 		client.DiffTarget{Target: working, Revision: svn.Revision{Kind: svn.RevisionBase}},
 		client.DiffTarget{Target: working, Revision: svn.Revision{Kind: svn.RevisionWorking}},
 		&actual, client.DiffOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
 	svnTool := testutil.RequireTool(t, "svn", "GOSVN_SVN")
-	expected, err := exec.Command(svnTool, "diff", working).CombinedOutput()
+	expected, err := exec.Command(svnTool, "diff", working).CombinedOutput() //nolint:gosec // integration test invokes local svn
 	if err != nil {
 		t.Fatalf("reference svn diff: %v\n%s", err, expected)
 	}

@@ -3,7 +3,6 @@ package wc
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
@@ -29,7 +28,7 @@ func (database *Database) openTextBaseForInfo(ctx context.Context, targetPath st
 		return nil, svn.NewError(svn.ErrWCNotFile, targetPath)
 	}
 	if info.Checksum == nil {
-		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("%s has no pristine text", targetPath))
+		return nil, svn.NewError(svn.ErrWCPathNotFound, targetPath+" has no pristine text")
 	}
 	return database.OpenPristine(ctx, *info.Checksum)
 }

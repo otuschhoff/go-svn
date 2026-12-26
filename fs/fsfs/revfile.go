@@ -804,7 +804,7 @@ func checkMD5(reader io.Reader, want, name string) error {
 	var got [md5.Size * 2]byte
 	hex.Encode(got[:], digest.Sum(sum[:0]))
 	if !strings.EqualFold(string(got[:]), want) {
-		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("%s checksum mismatch", name))
+		return svn.NewError(svn.ErrFSCorrupt, name+" checksum mismatch")
 	}
 	return nil
 }

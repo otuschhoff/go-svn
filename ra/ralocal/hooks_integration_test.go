@@ -22,7 +22,7 @@ func TestLocalHookOracle(t *testing.T) {
 	dir, wc := filepath.Join(tmp, "apache"), filepath.Join(tmp, "wc")
 	run := func(tool string, args ...string) {
 		t.Helper()
-		if out, err := exec.CommandContext(t.Context(), tool, args...).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), tool, args...).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn tool
 			t.Fatalf("%s %v: %v: %s", tool, args, err, out)
 		}
 	}

@@ -120,7 +120,6 @@ func TestOpenTxn(t *testing.T) {
 
 func TestOpenTxnNestedCopies(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 	type revision struct {
 		ids, dump string
 		raw       []byte
@@ -141,29 +140,29 @@ func TestOpenTxnNestedCopies(t *testing.T) {
 			commit("cp 2 a x cp 2 a x/y propset k w x/y/b/d propset k v x/b/d")
 			commit("propset k w x/y/b propset k v x/b")
 		} else {
-			f, err := Open(ctx, repo)
+			f, err := Open(t.Context(), repo)
 			txnOK(t, err)
 			for i, suffix := range []string{"/d", ""} {
-				tx, err := f.BeginTxn(ctx, svn.Revnum(2+i))
+				tx, err := f.BeginTxn(t.Context(), svn.Revnum(2+i))
 				txnOK(t, err)
-				r, err := tx.Root(ctx)
+				r, err := tx.Root(t.Context())
 				txnOK(t, err)
 				step := func(err error) {
 					t.Helper()
 					txnOK(t, err)
 					if mode == "reopen" {
 						tx = reopen(t, repo, tx.Name())
-						r, err = tx.Root(ctx)
+						r, err = tx.Root(t.Context())
 						txnOK(t, err)
 					}
 				}
 				if i == 0 {
-					step(r.Copy(ctx, 2, "/a", "/x"))
-					step(r.Copy(ctx, 2, "/a", "/x/y"))
+					step(r.Copy(t.Context(), 2, "/a", "/x"))
+					step(r.Copy(t.Context(), 2, "/a", "/x/y"))
 				}
-				step(r.ChangeNodeProp(ctx, "/x/y/b"+suffix, "k", []byte("w")))
-				step(r.ChangeNodeProp(ctx, "/x/b"+suffix, "k", []byte("v")))
-				_, err = tx.Commit(ctx, nil, false)
+				step(r.ChangeNodeProp(t.Context(), "/x/y/b"+suffix, "k", []byte("w")))
+				step(r.ChangeNodeProp(t.Context(), "/x/b"+suffix, "k", []byte("v")))
+				_, err = tx.Commit(t.Context(), nil, false)
 				txnOK(t, err)
 			}
 		}
@@ -356,16 +355,16 @@ func TestOpenTxnCorruptBoundsAndCycle(t *testing.T) {
 	t.Run("cyclic mutable directory children", func(t *testing.T) {
 		t.Parallel()
 		f := concurrentRepo(t)
-		tx, err := f.BeginTxn(ctx, 0)
+		tx, err := f.BeginTxn(t.Context(), 0)
 		txnOK(t, err)
-		r, err := tx.Root(ctx)
+		r, err := tx.Root(t.Context())
 		txnOK(t, err)
-		txnOK(t, r.MakeDir(ctx, "/sub"))
+		txnOK(t, r.MakeDir(t.Context(), "/sub"))
 		raw := tx.(*Transaction)
 		// Point /sub's children hash back at the mutable root node ID 0.0.t<txn>.
 		cycleChildren := "K 4\nloop\nV " + strconv.Itoa(len("dir 0.0.t"+tx.Name())) + "\ndir 0.0.t" + tx.Name() + "\nEND\n"
 		txnOK(t, os.WriteFile(raw.path("node._0.0.children"), []byte(cycleChildren), 0o600))
-		if _, err = f.OpenTxn(ctx, tx.Name()); !errors.Is(err, svn.ErrFSCorrupt) {
+		if _, err = f.OpenTxn(t.Context(), tx.Name()); !errors.Is(err, svn.ErrFSCorrupt) {
 			t.Fatalf("cyclic children OpenTxn = %v, want ErrFSCorrupt", err)
 		}
 	})

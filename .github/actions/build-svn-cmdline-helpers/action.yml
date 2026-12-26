@@ -1,0 +1,75 @@
+name: Build Apache Subversion cmdline test helpers
+description: Sparse-clones Apache Subversion's official cmdline test suite and compiles the C test helpers (cached by tag, OS, arch, and libsvn-dev version).
+
+inputs:
+  svn-tag:
+    description: Apache Subversion Git tag to pull cmdline tests from
+    required: true
+  dest-dir:
+    description: Destination directory for the sparse checkout and compiled helpers
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Detect libsvn-dev package version for cache key
+      id: libsvn
+      shell: bash
+      run: |
+        ver="$(dpkg-query -W -f='${Version}' libsvn-dev 2>/dev/null || echo unknown)"
+        echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore Apache Subversion cmdline suite and compiled C helpers
+      id: cache
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ inputs.dest-dir }}
+        key: svn-cmdline-${{ runner.os }}-${{ runner.arch }}-${{ inputs.svn-tag }}-${{ steps.libsvn.outputs.version }}-v2
+
+    - name: Fetch Apache Subversion cmdline tests and build test helpers
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        SVN_TAG: ${{ inputs.svn-tag }}
+        DEST_DIR: ${{ inputs.dest-dir }}
+      run: |
+        set -euo pipefail
+        git clone --depth 1 --branch "$SVN_TAG" --filter=blob:none --sparse \
+          https://github.com/apache/subversion.git "$DEST_DIR"
+        git -C "$DEST_DIR" sparse-checkout set \
+          subversion/tests/cmdline \
+          subversion/tests/libsvn_wc \
+          subversion/include \
+          subversion/libsvn_wc
+        CMDLINE_DIR="$DEST_DIR/subversion/tests/cmdline"
+        WCTEST_DIR="$DEST_DIR/subversion/tests/libsvn_wc"
+        # Minimal svn_private_config.h shim avoids running Subversion's full
+        # autoconf configure step just to compile the three standalone C helpers
+        # against the distro's libsvn-dev headers.
+        cat > "$DEST_DIR/subversion/svn_private_config.h" <<'EOF'
+        #ifndef SVN_PRIVATE_CONFIG_H
+        #define SVN_PRIVATE_CONFIG_H
+        #define _(x) (x)
+        #define N_(x) (x)
+        #define SVN_NULL_DEVICE_NAME "/dev/null"
+        #endif
+        EOF
+        gcc -O2 -I/usr/include/subversion-1 -I/usr/include/apr-1.0 \
+          -I"$DEST_DIR/subversion" -I"$DEST_DIR/subversion/include" \
+          "$CMDLINE_DIR/entries-dump.c" -o "$CMDLINE_DIR/entries-dump" \
+          -lsvn_wc-1 -lsvn_subr-1 -lapr-1
+        gcc -O2 -I/usr/include/subversion-1 -I/usr/include/apr-1.0 \
+          -I"$DEST_DIR/subversion" -I"$DEST_DIR/subversion/include" \
+          "$CMDLINE_DIR/atomic-ra-revprop-change.c" -o "$CMDLINE_DIR/atomic-ra-revprop-change" \
+          -lsvn_ra-1 -lsvn_subr-1 -lapr-1
+        gcc -O2 -I/usr/include/subversion-1 -I/usr/include/apr-1.0 \
+          -I"$DEST_DIR/subversion" -I"$DEST_DIR/subversion/include" \
+          "$WCTEST_DIR/wc-lock-tester.c" -o "$WCTEST_DIR/wc-lock-tester" \
+          -lsvn_wc-1 -lsvn_subr-1 -lapr-1
+
+    - name: Save compiled Apache Subversion cmdline helpers before tests run
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ inputs.dest-dir }}
+        key: svn-cmdline-${{ runner.os }}-${{ runner.arch }}-${{ inputs.svn-tag }}-${{ steps.libsvn.outputs.version }}-v2
