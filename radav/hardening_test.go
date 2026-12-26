@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -316,8 +317,26 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 
 	// Mismatched SVN-Repository-Root (/other vs /repo/trunk) must fail at open time.
 	rootHeader.Store("/other")
-	if _, _, err := openSession(ctx, mustURL(t, srv.URL+"/repo/trunk"), &ra.Callbacks{}); !errors.Is(err, svn.ErrRAIllegalURL) {
-		t.Fatalf("mismatched SVN-Repository-Root openSession = %v, want ErrRAIllegalURL", err)
+	if _, _, misErr := openSession(ctx, mustURL(t, srv.URL+"/repo/trunk"), &ra.Callbacks{}); !errors.Is(misErr, svn.ErrRAIllegalURL) {
+		t.Fatalf("mismatched SVN-Repository-Root openSession = %v, want ErrRAIllegalURL", misErr)
+	}
+	// When OPTIONS omits SVN-Repository-Root (empty header, HTTPv1 fallback to session.url),
+	// parent '..', '.', '//' or NUL segments in the URL must still be rejected.
+	rootHeader.Store("")
+	for _, badOmittedRoot := range []string{
+		srv.URL + "/repo/%2E%2E/outside",
+		srv.URL + "/repo/%2E/sub",
+		srv.URL + "/repo%00bad",
+		srv.URL + "/repo//sub",
+	} {
+		if _, _, omitErr := openSession(ctx, mustURL(t, badOmittedRoot), &ra.Callbacks{}); !errors.Is(omitErr, svn.ErrRAIllegalURL) {
+			t.Errorf("omitted SVN-Repository-Root openSession(%q) = %v, want ErrRAIllegalURL", badOmittedRoot, omitErr)
+		}
+	}
+	// A server advertising '..' or NUL inside SVN-Repository-Root itself must also fail closed.
+	rootHeader.Store("/repo/%2E%2E/outside")
+	if _, _, badRootErr := openSession(ctx, mustURL(t, srv.URL+"/outside/trunk"), &ra.Callbacks{}); !errors.Is(badRootErr, svn.ErrRAIllegalURL) {
+		t.Fatalf("dotdot SVN-Repository-Root openSession = %v, want ErrRAIllegalURL", badRootErr)
 	}
 	rootHeader.Store("/repo")
 
@@ -448,6 +467,43 @@ func TestHostileServerReportAndNopEditorStatusSafety(t *testing.T) {
 	}
 	if _, err := parseMergeResponse(resp, srv.URL+"/repo"); !errors.Is(err, svn.ErrRADAVMalformedData) {
 		t.Fatalf("negative MERGE version-name = %v, want ErrRADAVMalformedData", err)
+	}
+}
+
+func TestGetDirBoundedInitialCapacityAndLargeDirectory(t *testing.T) {
+	ctx := t.Context()
+	var mode atomic.Int32
+	session, _, _ := newMockDAVSession(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PROPFIND" {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusMultiStatus)
+		if mode.Load() == 0 {
+			// 2,000 empty <D:response/> elements (> maxInitialGetDirCap) must fail
+			// cleanly on the first child without huge upfront slice allocation.
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">`+strings.Repeat(`<D:response/>`, 2000)+`</D:multistatus>`)
+			return
+		}
+		var b strings.Builder
+		b.WriteString(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">`)
+		b.WriteString(propResponseXML(r.URL.Path, `<D:resourcetype><D:collection/></D:resourcetype>`))
+		for i := range maxInitialGetDirCap + 44 {
+			childHref := r.URL.Path + "/item-" + strconv.Itoa(i)
+			b.WriteString(propResponseXML(childHref, `<D:resourcetype/><D:getcontentlength>3</D:getcontentlength><D:version-name>4</D:version-name>`))
+		}
+		b.WriteString(`</D:multistatus>`)
+		_, _ = io.WriteString(w, b.String())
+	})
+
+	if _, _, _, err := session.GetDir(ctx, "", 4, svn.DirentAll); !errors.Is(err, svn.ErrRADAVMalformedData) {
+		t.Fatalf("GetDir empty <D:response/> flood = %v, want ErrRADAVMalformedData", err)
+	}
+
+	mode.Store(1)
+	entries, rev, _, err := session.GetDir(ctx, "", 4, svn.DirentAll)
+	if err != nil || rev != 4 || len(entries) != maxInitialGetDirCap+44 {
+		t.Fatalf("GetDir > maxInitialGetDirCap = (len=%d, rev=%d, err=%v), want len=%d", len(entries), rev, err, maxInitialGetDirCap+44)
 	}
 }
 
