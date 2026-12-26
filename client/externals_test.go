@@ -339,52 +339,166 @@ func TestUpdateCancelPreservesDroppedExternalRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	working := filepath.Join(t.TempDir(), "working")
-	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Drop ^/drop in r2 while keeping ^/keep1 and ^/keep2.
+	// Drop ^/drop in r2 while keeping ^/keep1 and ^/keep2, and copy trunk to
+	// branch without ^/drop for the Switch cancellation regression.
 	_, err = instance.Mucc(ctx, rootURL, []client.Action{
 		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/keep1 kept1\n^/keep2 kept2\n")},
+		{Kind: client.ActionCopy, Path: "branch", Source: rootURL + "/trunk", Revision: 1},
+		{Kind: client.ActionSetProperty, Path: "branch", PropertyName: "svn:externals", PropertyValue: []byte("^/keep1 kept1\n^/keep2 kept2\n")},
 	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r2")}, BaseRevision: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Cancel during processExternals on the remaining external so reconciliation
-	// aborts before reaching the removal loop for "dropped".
-	cancelCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	_, err = instance.Update(cancelCtx, working, 2, wc.UpdateOptions{
-		Depth: svn.DepthUnknown,
-		Notify: func(event notify.Notify) {
-			if event.Action == notify.ActionExternalBegin {
-				cancel()
-			}
+	// Cancel during processExternals or immediately at ActionUpdateCompleted
+	// (before refreshInherited) across Update, Switch, and resumed Checkout so
+	// reconciliation does not reach the removal loop for "dropped".
+	for _, tc := range []struct {
+		name     string
+		cancelOn notify.Action
+		op       func(context.Context, string, wc.UpdateOptions) error
+	}{
+		{
+			name:     "update_external_begin",
+			cancelOn: notify.ActionExternalBegin,
+			op: func(c context.Context, w string, opts wc.UpdateOptions) error {
+				_, opErr := instance.Update(c, w, 2, opts)
+				return opErr
+			},
 		},
-	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled Update = %v, want context.Canceled", err)
+		{
+			name:     "update_completed",
+			cancelOn: notify.ActionUpdateCompleted,
+			op: func(c context.Context, w string, opts wc.UpdateOptions) error {
+				_, opErr := instance.Update(c, w, 2, opts)
+				return opErr
+			},
+		},
+		{
+			name:     "switch_completed",
+			cancelOn: notify.ActionUpdateCompleted,
+			op: func(c context.Context, w string, opts wc.UpdateOptions) error {
+				_, opErr := instance.Switch(c, w, rootURL+"/branch", 2, opts)
+				return opErr
+			},
+		},
+		{
+			name:     "resumed_checkout_completed",
+			cancelOn: notify.ActionUpdateCompleted,
+			op: func(c context.Context, w string, opts wc.UpdateOptions) error {
+				_, opErr := instance.Checkout(c, rootURL+"/trunk", w, 2, opts)
+				return opErr
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			subCtx := t.Context()
+			working := filepath.Join(t.TempDir(), "working")
+			if _, coErr := instance.Checkout(subCtx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); coErr != nil {
+				t.Fatal(coErr)
+			}
+
+			cancelCtx, cancel := context.WithCancel(subCtx)
+			defer cancel()
+			upErr := tc.op(cancelCtx, working, wc.UpdateOptions{
+				Depth: svn.DepthUnknown,
+				Notify: func(event notify.Notify) {
+					if event.Action == tc.cancelOn {
+						cancel()
+					}
+				},
+			})
+			if !errors.Is(upErr, context.Canceled) {
+				t.Fatalf("cancelled %s = %v, want context.Canceled", tc.name, upErr)
+			}
+			// The dropped external must still exist on disk and remain registered so
+			// a subsequent update removes it instead of leaving an untracked directory.
+			if _, statErr := os.Stat(filepath.Join(working, "dropped")); statErr != nil {
+				t.Fatalf("dropped external unexpectedly missing after cancelled %s: %v", tc.name, statErr)
+			}
+
+			if _, retryErr := instance.Update(subCtx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown}); retryErr != nil {
+				t.Fatalf("retry Update = %v, want nil", retryErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(working, "dropped")); !os.IsNotExist(statErr) {
+				t.Fatalf("dropped external was not removed on retry update: %v", statErr)
+			}
+			if _, stErr := instance.Status(subCtx, working, svn.Revision{}, wc.StatusOptions{}, func(st *wc.Status) error {
+				if st.Path == filepath.Join(working, "dropped") {
+					t.Fatalf("unexpected leftover status for dropped external: %+v", st)
+				}
+				return nil
+			}); stErr != nil {
+				t.Fatal(stErr)
+			}
+		})
 	}
-	// The dropped external must still exist on disk and remain registered so
-	// a subsequent update removes it instead of leaving an untracked directory.
-	if _, statErr := os.Stat(filepath.Join(working, "dropped")); statErr != nil {
-		t.Fatalf("dropped external unexpectedly missing after cancelled update: %v", statErr)
+}
+
+func TestUpdateClearsStaleExternalUnderReplacementFile(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionPut, Path: "trunk/r", Content: []byte("replacement file\n")},
+		{Kind: client.ActionMkdir, Path: "lib"},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
-		t.Fatalf("retry Update = %v, want nil", err)
-	}
-	if _, statErr := os.Stat(filepath.Join(working, "dropped")); !os.IsNotExist(statErr) {
-		t.Fatalf("dropped external was not removed on retry update: %v", statErr)
-	}
-	if _, err = instance.Status(ctx, working, svn.Revision{}, wc.StatusOptions{}, func(st *wc.Status) error {
-		if st.Path == filepath.Join(working, "dropped") {
-			t.Fatalf("unexpected leftover status for dropped external: %+v", st)
-		}
-		return nil
-	}); err != nil {
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
+	}
+
+	// Seed a stale EXTERNALS row beneath the regular file "r".
+	db, err := wc.Open(ctx, working, wc.Options{Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RegisterExternal(ctx, wc.External{
+		LocalPath:           "r/ext",
+		ParentPath:          "r",
+		RepositoryID:        1,
+		Presence:            wc.PresenceNormal,
+		Kind:                svn.NodeDir,
+		DefinitionPath:      "r",
+		DefinitionReposPath: "lib",
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update must clear the stale registration without ENOTDIR and keep file "r".
+	if _, err = instance.Update(ctx, working, 1, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
+		t.Fatalf("Update with stale external under file = %v, want nil", err)
+	}
+	content, err := os.ReadFile(filepath.Join(working, "r")) //nolint:gosec // test temp directory path
+	if err != nil || string(content) != "replacement file\n" {
+		t.Fatalf("replacement file r = (%q, %v), want preserved", content, err)
+	}
+	db, err = wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	externals, err := db.Externals(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(externals) != 0 {
+		t.Fatalf("stale externals still registered: %+v", externals)
 	}
 }

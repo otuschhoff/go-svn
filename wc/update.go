@@ -294,6 +294,10 @@ func (database *Database) removeExcludedExternals(ctx context.Context, target st
 		case errors.Is(removeErr, svn.ErrWCLeftLocalMod):
 			left = append(left, ext.LocalPath)
 		case errors.Is(removeErr, svn.ErrWCLocked):
+			// Include the locked path in left so holdsOnly ignores any
+			// unversioned intermediate directories (e.g. e/vendor for
+			// e/vendor/ext) and cropDepth still marks target excluded.
+			left = append(left, ext.LocalPath)
 			if fn != nil {
 				fn(notify.Notify{Action: notify.ActionExternalRemoved, Path: extPath, Error: removeErr})
 				fn(notify.Notify{Action: notify.ActionFailedExternal, Path: extPath, Error: removeErr})
