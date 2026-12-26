@@ -237,6 +237,7 @@ func (conn *connection) authenticate(ctx context.Context) error {
 		return err
 	}
 	if len(request) < 2 || request[0].Kind != ListKind || request[1].Kind != StringKind {
+		_ = conn.closeStream()
 		return malformed("invalid authentication request")
 	}
 	if len(request[0].List) == 0 {
@@ -245,6 +246,7 @@ func (conn *connection) authenticate(ctx context.Context) error {
 	mechanisms := make([]string, 0, len(request[0].List))
 	for _, item := range request[0].List {
 		if item.Kind != WordKind {
+			_ = conn.closeStream()
 			return malformed("authentication mechanism is not a word")
 		}
 		mechanisms = append(mechanisms, item.Word)

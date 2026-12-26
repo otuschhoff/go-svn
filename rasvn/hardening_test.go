@@ -680,3 +680,45 @@ func TestReadLockResultsBudgetsAndCloseOnError(t *testing.T) {
 		}
 	})
 }
+
+func TestSASLErrorPathsCloseStream(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		reply string
+		want  svn.Code
+	}{
+		{
+			name:  "no_supported_mechanism",
+			reply: "( success ( ( DIGEST-MD5 ) 5:realm ) ) ",
+			want:  svn.ErrRASvnNoMechanisms,
+		},
+		{
+			name:  "anonymous_rejected",
+			reply: "( success ( ( ANONYMOUS ) 5:realm ) ) ( failure ( 6:denied ) ) ",
+			want:  svn.ErrRANotAuthorized,
+		},
+		{
+			name:  "credentials_exhausted",
+			reply: "( success ( ( CRAM-MD5 ) 5:realm ) ) ",
+			want:  svn.ErrRANotAuthorized,
+		},
+		{
+			name:  "malformed_auth_request",
+			reply: "( success ( 1 ) ) ",
+			want:  svn.ErrRASvnMalformedData,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wire := bytes.NewBufferString(tc.reply)
+			conn := newConnection(&bufferStream{wire}, nil, "", "", false)
+			if err := conn.authenticate(t.Context()); !errors.Is(err, tc.want) {
+				t.Fatalf("authenticate(%s) = %v, want %v", tc.name, err, tc.want)
+			}
+			if _, cmdErr := conn.command(t.Context(), "get-latest-rev"); !errors.Is(cmdErr, svn.ErrRASvnConnectionClosed) {
+				t.Fatalf("subsequent command after %s = %v, want ErrRASvnConnectionClosed", tc.name, cmdErr)
+			}
+		})
+	}
+}

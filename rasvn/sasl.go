@@ -27,7 +27,15 @@ const (
 	saslMechPlain     = "PLAIN"
 )
 
-func (conn *connection) runSASL(ctx context.Context, mechanisms []string, serverRealm string) error {
+func (conn *connection) runSASL(ctx context.Context, mechanisms []string, serverRealm string) (resultErr error) {
+	defer func() {
+		if resultErr != nil {
+			// Once the server advertises non-empty SASL mechanisms, it remains in
+			// its auth loop until auth succeeds; close the stream on any failure so
+			// later commands cannot be written into a desynchronized auth state.
+			_ = conn.closeStream()
+		}
+	}()
 	if conn.tunneled && slices.Contains(mechanisms, saslMechExternal) {
 		_, err := conn.exchangeSASL(saslMechExternal, []byte{}, nil)
 		return err
