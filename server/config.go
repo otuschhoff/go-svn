@@ -84,6 +84,7 @@ const (
 	maxConfigPoolEntries = 64
 	minPooledConfigBytes = 8 << 10
 	maxPooledConfigBytes = 256 << 10
+	maxEmptyConfigReads  = 100
 )
 
 //nolint:gochecknoglobals // process-wide sync.Pool for reading server config/authz files without heap churn
@@ -120,6 +121,7 @@ func readIntoPooledBuf(r io.Reader, sizeHint int64, maxBytes int) (*[]byte, erro
 		}
 	}
 	limit := maxBytes + 1
+	emptyReads := 0
 	for len(b) < limit {
 		if len(b) == cap(b) {
 			nextCap := min(max(2*cap(b), minPooledConfigBytes), limit)
@@ -137,6 +139,16 @@ func readIntoPooledBuf(r io.Reader, sizeHint int64, maxBytes int) (*[]byte, erro
 			releaseConfigBuf(bufPtr)
 			return nil, fmt.Errorf("read config stream: %w", err)
 		}
+		if n == 0 {
+			emptyReads++
+			if emptyReads >= maxEmptyConfigReads {
+				*bufPtr = b
+				releaseConfigBuf(bufPtr)
+				return nil, io.ErrNoProgress
+			}
+			continue
+		}
+		emptyReads = 0
 	}
 	*bufPtr = b
 	return bufPtr, nil
@@ -195,8 +207,8 @@ func repoConfigData(ctx context.Context, root fs.Root, fsPath string) (configDat
 	if err != nil {
 		return configData{}, fmt.Errorf("stat repository config %s: %w", fsPath, err)
 	}
-	if size > maxConfigFileBytes {
-		return configData{}, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("config file exceeds %d bytes", maxConfigFileBytes))
+	if size < 0 || size > maxConfigFileBytes {
+		return configData{}, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("config file size %d out of range", size))
 	}
 	bufPtr := acquireConfigBuf()
 	if size > 0 && int(size) > cap(*bufPtr) {
@@ -252,6 +264,7 @@ var (
 // Ported from subversion/svnserve/serve.c (1.15.0): find_repos, load_pwdb_config,
 // load_authz_config, handle_config_error, set_access.
 func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*RepoConfig, error) {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -420,6 +433,7 @@ func readAccessFile(ctx context.Context, loc *Location, name string) (configData
 // LoadAuthzFile loads and parses an authz file from disk or a repository-relative
 // "^/" path at revision, reusing the shared SHA-256-keyed parse cache.
 func LoadAuthzFile(ctx context.Context, repo *repos.Repository, revision svn.Revnum, file string) (*authz.Authz, error) {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -440,6 +454,9 @@ func readAuthzSource(ctx context.Context, repo *repos.Repository, revision svn.R
 	}
 	if repo == nil {
 		return configData{}, svn.ErrIncorrectParams
+	}
+	if name == "" || !validPath(name) {
+		return configData{}, svn.ErrBadFilename
 	}
 	root, _, err := repo.Root(ctx, revision)
 	if err != nil {

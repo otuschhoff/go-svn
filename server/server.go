@@ -39,18 +39,31 @@ const (
 	urlSchemeSep        = "://"
 	redactedPassMask    = ":xxxxx@"
 	urlAuthorityUserSep = '@'
+	urlAuthorityEnd     = "/?#"
 )
+
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
 
 // RedactURLPassword masks any ":password@" userinfo component in raw so
 // credentials are never echoed in server diagnostics, logs, or ReposURL,
-// while preserving passwordless "svn+ssh://user@host" authorities.
+// while preserving passwordless "svn+ssh://user@host" authorities and RFC 3986
+// query/fragment suffixes without a path slash.
 func RedactURLPassword(raw string) string {
 	scheme, rest, hasScheme := strings.Cut(raw, urlSchemeSep)
 	if !hasScheme {
 		return raw
 	}
-	authority, tail, hasSlash := strings.Cut(rest, "/")
-	// Split on the LAST '@' (RFC 3986) so passwords containing '@' are fully masked.
+	authority := rest
+	tail := ""
+	if sep := strings.IndexAny(rest, urlAuthorityEnd); sep >= 0 {
+		authority, tail = rest[:sep], rest[sep:]
+	}
+	// Split on the LAST '@' (RFC 3986 §3.2) so passwords containing '@' are fully masked.
 	at := strings.LastIndexByte(authority, urlAuthorityUserSep)
 	if at < 0 {
 		return raw
@@ -60,15 +73,12 @@ func RedactURLPassword(raw string) string {
 	if !hasPass {
 		return raw
 	}
-	redacted := scheme + urlSchemeSep + user + redactedPassMask + host
-	if hasSlash {
-		redacted += "/" + tail
-	}
-	return redacted
+	return scheme + urlSchemeSep + user + redactedPassMask + host + tail
 }
 
 // Locate opens the nearest repository enclosing the requested svn:// path.
 func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

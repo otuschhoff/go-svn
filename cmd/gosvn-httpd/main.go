@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -263,8 +264,7 @@ func (w challenge) WriteHeader(n int) {
 type passwordReloader struct {
 	filePath    string
 	mu          sync.RWMutex
-	modTime     time.Time
-	size        int64
+	digest      [sha256.Size]byte
 	lastChecked time.Time
 	verify      func(string, string) bool
 }
@@ -277,6 +277,9 @@ func (r *passwordReloader) check(name, password string) bool {
 	r.mu.RUnlock()
 	if stale {
 		fn = r.refresh(now)
+	}
+	if fn == nil {
+		return false
 	}
 	return fn(name, password)
 }
@@ -315,6 +318,10 @@ func readBoundedConfigFile(path, label string) ([]byte, error) {
 	return data, nil
 }
 
+// refresh re-reads the htpasswd file at most once per passwordReloadInterval
+// and compares its SHA-256 digest (matching server/config.go) so same-size,
+// same-mtime bcrypt password rotations are detected while unchanged files
+// preserve their positive authCache.
 func (r *passwordReloader) refresh(now time.Time) func(string, string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -322,31 +329,24 @@ func (r *passwordReloader) refresh(now time.Time) func(string, string) bool {
 		return r.verify
 	}
 	r.lastChecked = now
-	st, err := os.Stat(r.filePath)
-	if err == nil && st.ModTime().Equal(r.modTime) && st.Size() == r.size {
-		return r.verify
-	}
-	var raw []byte
-	if err == nil {
-		raw, err = readBoundedConfigFile(r.filePath, "password file")
-	}
+	raw, err := readBoundedConfigFile(r.filePath, "password file")
 	if err != nil {
 		log.Printf("password file not reloaded, the previous passwords stay valid: %v", err)
 		return r.verify
 	}
+	sum := sha256.Sum256(raw)
+	if sum == r.digest && r.verify != nil {
+		return r.verify
+	}
+	r.digest = sum
 	r.verify = userdb.HTPasswdFile(string(raw))
-	r.modTime, r.size = st.ModTime(), st.Size()
 	return r.verify
 }
 
 // reloadingVerifier loads filePath once and hot-reloads it at most once per
 // passwordReloadInterval using a RWMutex fast path so concurrent requests do
-// not serialize on os.Stat.
+// not serialize on file I/O.
 func reloadingVerifier(filePath string) (string, func(string, string) bool, error) {
-	info, err := os.Stat(filePath)
-	if err != nil {
-		return "", nil, fmt.Errorf("stat password file: %w", err)
-	}
 	data, err := readBoundedConfigFile(filePath, "password file")
 	if err != nil {
 		return "", nil, err
@@ -354,8 +354,7 @@ func reloadingVerifier(filePath string) (string, func(string, string) bool, erro
 	initial := string(data)
 	reloader := &passwordReloader{
 		filePath:    filePath,
-		modTime:     info.ModTime(),
-		size:        info.Size(),
+		digest:      sha256.Sum256(data),
 		lastChecked: time.Now(),
 		verify:      userdb.HTPasswdFile(initial),
 	}
