@@ -7,8 +7,8 @@ import (
 	"testing"
 )
 
-// TestRasvnZeroAllocs guards zero-allocation encoding for numbers/words and
-// decoding of empty lists / numbers.
+// TestRasvnZeroAllocs guards zero-allocation encoding of numbers and words
+// and word validation.
 func TestRasvnZeroAllocs(t *testing.T) {
 	var out bytes.Buffer
 	enc := NewEncoder(&out)
