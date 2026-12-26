@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
@@ -39,6 +40,24 @@ type cyclicNonSVNError struct {
 
 func (*cyclicNonSVNError) Error() string   { return "cyclic wrapper" }
 func (e *cyclicNonSVNError) Unwrap() error { return e.next }
+
+type wideMultiError struct {
+	children []error
+}
+
+func (*wideMultiError) Error() string     { return "wide multi error" }
+func (e *wideMultiError) Unwrap() []error { return e.children }
+
+// panicOnNilContext implements context.Context and dereferences its receiver so
+// any call on a typed-nil *panicOnNilContext panics immediately.
+type panicOnNilContext struct {
+	parent context.Context //nolint:containedctx // test stub verifying typed-nil context rejection
+}
+
+func (c *panicOnNilContext) Deadline() (time.Time, bool) { return c.parent.Deadline() }
+func (c *panicOnNilContext) Done() <-chan struct{}       { return c.parent.Done() }
+func (c *panicOnNilContext) Err() error                  { return c.parent.Err() }
+func (c *panicOnNilContext) Value(key any) any           { return c.parent.Value(key) }
 
 func TestServerNilGuards(t *testing.T) {
 	t.Parallel()
@@ -82,6 +101,19 @@ func TestServerNilGuards(t *testing.T) {
 	}
 	// ServeConn with nil ctx must not panic (EOF ends handshake cleanly).
 	_ = (&Server{}).ServeConn(nilCtx, &bytes.Buffer{}, "")
+
+	// Typed-nil contexts must also be caught before reaching context.WithCancel or ctx.Done().
+	var typedNilCtx *panicOnNilContext
+	baseLn := &closeTrackingListener{}
+	baseSrv := &Server{BaseContext: func(net.Listener) context.Context { return typedNilCtx }}
+	if err := baseSrv.Serve(baseLn); !errors.Is(err, errNilBaseContext) || !baseLn.closed {
+		t.Fatalf("Serve(typedNil BaseContext) = %v (closed=%v), want errNilBaseContext and closed=true", err, baseLn.closed)
+	}
+	if err := (&Server{}).Shutdown(typedNilCtx); err != nil {
+		t.Fatalf("Shutdown(typedNilCtx) = %v, want nil", err)
+	}
+	_ = (&Server{}).ServeConn(typedNilCtx, &bytes.Buffer{}, "")
+	(&connection{logger: slog.New(slog.DiscardHandler)}).logEvent(typedNilCtx, slog.LevelError, "msg", 1)
 }
 
 func TestServerCompressionClamping(t *testing.T) {
@@ -208,6 +240,22 @@ func TestFailureChainDepthLimitAndCodeSanitization(t *testing.T) {
 	}
 	if got := decoded.List[1].List[0]; got.List[0].Number != uint64(svn.ErrFSConflict) || string(got.List[1].String) != "explicit svn error" {
 		t.Fatalf("joined *svn.Error preference = (%d, %q), want (%d, %q)", got.List[0].Number, got.List[1].String, svn.ErrFSConflict, "explicit svn error")
+	}
+
+	// Wide multi-errors must cap pushed children to the remaining visit budget.
+	const wideCount = 100000
+	wideChildren := make([]error, wideCount)
+	dummy := errors.New("dummy")
+	for i := range wideChildren {
+		wideChildren[i] = dummy
+	}
+	wideChildren[maxErrorChainDepth+5] = &svn.Error{Code: svn.ErrFSConflict, Message: "beyond budget"}
+	if code, e := boundedSVNError(&wideMultiError{children: wideChildren}); code != svn.ErrFSGeneral || e != nil {
+		t.Fatalf("boundedSVNError(wide beyond budget) = (%v, %v), want (ErrFSGeneral, nil)", code, e)
+	}
+	wideChildren[1] = &svn.Error{Code: svn.ErrFSNotFound, Message: "within budget"}
+	if code, e := boundedSVNError(&wideMultiError{children: wideChildren}); code != svn.ErrFSNotFound || e == nil || e.Message != "within budget" {
+		t.Fatalf("boundedSVNError(wide within budget) = (%v, %v), want (ErrFSNotFound, \"within budget\")", code, e)
 	}
 }
 

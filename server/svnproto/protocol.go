@@ -52,7 +52,7 @@ func (c *connection) Write(p []byte) (int, error) {
 }
 
 func nonNilContext(ctx context.Context) context.Context {
-	if ctx == nil {
+	if isNilInterface(ctx) {
 		return context.Background()
 	}
 	return ctx
@@ -104,18 +104,23 @@ func (c *connection) reply(pattern string, values ...any) error {
 }
 
 func failureCode(err error) svn.Code {
-	code, _ := boundedSVNError(err, maxErrorChainDepth)
+	code, _ := boundedSVNError(err)
 	return code
 }
 
-// boundedSVNError walks up to limit unwrap hops in left-first depth-first order
-// (matching errors.As), preferring *svn.Error over a bare svn.Code without
-// risking an infinite loop on cyclic non-SVN wrappers.
-func boundedSVNError(err error, limit int) (svn.Code, *svn.Error) {
-	stack := []error{err}
+// boundedSVNError walks up to maxErrorChainDepth unwrap hops in left-first
+// depth-first order (matching errors.As), preferring *svn.Error over a bare
+// svn.Code without risking an infinite loop on cyclic non-SVN wrappers or
+// unbounded stack growth on wide multi-errors.
+func boundedSVNError(err error) (svn.Code, *svn.Error) {
+	if err == nil {
+		return svn.ErrFSGeneral, nil
+	}
+	var stackBuf [maxErrorChainDepth]error
+	stack := append(stackBuf[:0], err)
 	var firstCode svn.Code
 	hasCode := false
-	for steps := 0; len(stack) > 0 && steps < limit; steps++ {
+	for steps := 0; len(stack) > 0 && steps < maxErrorChainDepth; steps++ {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		if cur == nil {
@@ -127,15 +132,11 @@ func boundedSVNError(err error, limit int) (svn.Code, *svn.Error) {
 		if code, ok := cur.(svn.Code); ok && !hasCode { //nolint:errorlint // intentionally bounded non-recursive unwrap to guard against cyclic error chains
 			firstCode, hasCode = code, true
 		}
-		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
-			for _, child := range slices.Backward(multi.Unwrap()) {
-				stack = append(stack, child)
-			}
-			continue
+		remaining := maxErrorChainDepth - steps - 1
+		if remaining <= 0 {
+			break
 		}
-		if next := errors.Unwrap(cur); next != nil {
-			stack = append(stack, next)
-		}
+		stack = pushBoundedUnwrap(stack, cur, remaining)
 	}
 	if hasCode {
 		return firstCode, nil
@@ -143,12 +144,42 @@ func boundedSVNError(err error, limit int) (svn.Code, *svn.Error) {
 	return svn.ErrFSGeneral, nil
 }
 
+// pushBoundedUnwrap pushes err's unwrapped child(ren) in left-first DFS order,
+// capping both inspected children and total pending stack depth to remaining.
+func pushBoundedUnwrap(stack []error, err error, remaining int) []error {
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		children := multi.Unwrap()
+		if len(children) > remaining {
+			children = children[:remaining]
+		}
+		if keep := remaining - len(children); len(stack) > keep {
+			copy(stack, stack[len(stack)-keep:])
+			stack = stack[:keep]
+		}
+		for _, child := range slices.Backward(children) {
+			if child != nil {
+				stack = append(stack, child)
+			}
+		}
+		return stack
+	}
+	next := errors.Unwrap(err)
+	if next == nil {
+		return stack
+	}
+	if keep := remaining - 1; len(stack) > keep {
+		copy(stack, stack[len(stack)-keep:])
+		stack = stack[:keep]
+	}
+	return append(stack, next)
+}
+
 // libsvn_ra_svn/marshal.c: svn_ra_svn__write_cmd_failure. Release builds
 // send an empty source file and line zero. Only explicit SVN errors carry text.
 func (c *connection) failure(err error) error {
 	var chain []rasvn.Item
 	for depth := 0; err != nil && depth < maxErrorChainDepth; depth++ {
-		rawCode, e := boundedSVNError(err, maxErrorChainDepth)
+		rawCode, e := boundedSVNError(err)
 		emitCode := rawCode
 		if emitCode <= 0 {
 			emitCode = svn.ErrFSGeneral

@@ -58,10 +58,11 @@ func clampCompressionLevel(level int) int {
 
 // ErrServerClosed is returned by Serve and ServeConn after Shutdown.
 var (
-	ErrServerClosed = errors.New("svnproto: server closed")
-	errNilServer    = errors.New("svnproto: nil server")
-	errNilListener  = errors.New("svnproto: nil listener")
-	errNilStream    = errors.New("svnproto: nil stream")
+	ErrServerClosed   = errors.New("svnproto: server closed")
+	errNilServer      = errors.New("svnproto: nil server")
+	errNilListener    = errors.New("svnproto: nil listener")
+	errNilStream      = errors.New("svnproto: nil stream")
+	errNilBaseContext = errors.New("svnproto: BaseContext returned nil")
 )
 
 // Server must not be copied or reconfigured after first use.
@@ -103,8 +104,8 @@ func (s *Server) Serve(l net.Listener) error {
 	baseCtx := context.Background()
 	if s.BaseContext != nil {
 		baseCtx = s.BaseContext(l)
-		if baseCtx == nil {
-			return errors.New("svnproto: BaseContext returned nil")
+		if isNilInterface(baseCtx) {
+			return errNilBaseContext
 		}
 	}
 	serveCtx, cancelServe := context.WithCancel(baseCtx)
