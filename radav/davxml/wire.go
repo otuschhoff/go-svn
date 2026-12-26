@@ -317,10 +317,12 @@ func WireName(name string) xml.Name {
 }
 
 // PropertyName reverses WireName after PropertyDecoder, ignoring live properties.
+// Both custom ("C:") and Subversion ("S:") namespaces restore any escaped
+// colons so multiply-qualified names such as "svn:a:b:c" round-trip losslessly.
 func PropertyName(name xml.Name) string {
 	switch name.Space {
 	case SVNProp:
-		return SVN + name.Local
+		return SVN + strings.ReplaceAll(name.Local, propertyColonEscape, ":")
 	case Custom:
 		return strings.ReplaceAll(name.Local, propertyColonEscape, ":")
 	}

@@ -415,11 +415,31 @@ func proxyExcluded(host, patterns string) bool {
 	return false
 }
 
+func hasSafeDiscoveryRedirectTarget(rawLocation string, resolved *url.URL) bool {
+	if rawLocation == "" || strings.ContainsAny(rawLocation, "?#") || resolved.ForceQuery || resolved.RawQuery != "" || resolved.Fragment != "" {
+		return false
+	}
+	if _, ok := normalizeURLPath(resolved.EscapedPath()); !ok {
+		return false
+	}
+	// Inspect the raw Location header too because net/http's ResolveReference
+	// collapses unescaped '..' segments before invoking CheckRedirect.
+	locURL, err := url.Parse(rawLocation)
+	if err != nil {
+		return false
+	}
+	decodedLoc, err := url.PathUnescape(locURL.EscapedPath())
+	if err != nil || strings.Contains(decodedLoc, "//") {
+		return false
+	}
+	return isSafeCanonicalRelpath(strings.Trim(decodedLoc, "/"))
+}
+
 func canFollowDiscoveryRedirect(request, previous *http.Request, viaCount int) bool {
 	if previous.Method != http.MethodOptions || request.Response.StatusCode != http.StatusMovedPermanently || viaCount >= maxDiscoveryRedirects || request.URL.User != nil {
 		return false
 	}
-	if strings.ContainsAny(request.Response.Header.Get("Location"), "?#") || request.URL.ForceQuery || request.URL.RawQuery != "" || request.URL.Fragment != "" {
+	if !hasSafeDiscoveryRedirectTarget(request.Response.Header.Get("Location"), request.URL) {
 		return false
 	}
 	return !strings.EqualFold(previous.URL.Scheme, "https") || strings.EqualFold(request.URL.Scheme, "https")

@@ -51,12 +51,16 @@ func TestPropertyDecoderAndEncodeValue(t *testing.T) {
 
 func TestPropertyDecoderDeepColonsAndCDATACommentPreservation(t *testing.T) {
 	t.Parallel()
-	// 22 colons in custom property name (exceeds legacy 16-pass regexp limit),
-	// plus CDATA and XML comments containing literal multiply-qualified tags.
+	// 22 colons in both custom ("C:") and Subversion ("S:") property names
+	// (exceeds legacy 16-pass regexp limit), plus CDATA and XML comments
+	// containing literal multiply-qualified tags.
 	deepName := "a:b:c:d:e:f:g:h:i:j:k:l:m:n:o:p:q:r:s:t:u:v:w"
+	deepSVNWire := WireName("svn:" + deepName)
 	payload := `<?xml version="1.0"?><!-- <C:x:y:z>comment</C:x:y:z> -->` +
-		`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/">` +
+		`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/" xmlns:S="http://subversion.tigris.org/xmlns/svn/">` +
 		`<C:` + deepName + `><![CDATA[<C:raw:tag:here>keep</C:raw:tag:here>]]></C:` + deepName + `>` +
+		`<S:` + deepSVNWire.Local + `>svn-multi-colon</S:` + deepSVNWire.Local + `>` +
+		`<S:config:global-ignores>*.o</S:config:global-ignores>` +
 		`</D:prop>`
 
 	var doc struct {
@@ -66,16 +70,22 @@ func TestPropertyDecoderDeepColonsAndCDATACommentPreservation(t *testing.T) {
 		} `xml:",any"`
 	}
 	if err := PropertyDecoder([]byte(payload)).Decode(&doc); err != nil {
-		t.Fatalf("Decode deep custom property: %v", err)
+		t.Fatalf("Decode deep custom/svn properties: %v", err)
 	}
-	if len(doc.Items) != 1 {
-		t.Fatalf("got %d items, want 1", len(doc.Items))
+	if len(doc.Items) != 3 {
+		t.Fatalf("got %d items, want 3", len(doc.Items))
 	}
 	if got := PropertyName(doc.Items[0].XMLName); got != deepName {
-		t.Fatalf("PropertyName = %q, want %q", got, deepName)
+		t.Fatalf("Custom PropertyName = %q, want %q", got, deepName)
 	}
 	if want := "<C:raw:tag:here>keep</C:raw:tag:here>"; doc.Items[0].Text != want {
 		t.Fatalf("CDATA text = %q, want %q", doc.Items[0].Text, want)
+	}
+	if got, want := PropertyName(doc.Items[1].XMLName), "svn:"+deepName; got != want || doc.Items[1].Text != "svn-multi-colon" {
+		t.Fatalf("SVN deep PropertyName = (%q, %q), want (%q, \"svn-multi-colon\")", got, doc.Items[1].Text, want)
+	}
+	if got, want := PropertyName(doc.Items[2].XMLName), "svn:config:global-ignores"; got != want {
+		t.Fatalf("SVN 2-colon PropertyName = %q, want %q", got, want)
 	}
 
 	// Truncated / malformed XML fragments must never panic in PropertyDecoder.

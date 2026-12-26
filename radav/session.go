@@ -57,6 +57,11 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 	if parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", redactedInitial))
 	}
+	// Validate the initial path before OPTIONS discovery so a server 301 from
+	// e.g. "/repo/%2e%2e/outside" -> "/repo/" cannot launder an invalid URL.
+	if _, ok := normalizeURLPath(parsed.EscapedPath()); !ok {
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", redactedInitial))
+	}
 	parsed.User = nil
 	transport, err := newTransport(callbacks, parsed.Hostname())
 	if err != nil {

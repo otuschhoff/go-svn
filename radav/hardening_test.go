@@ -263,8 +263,12 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 	var redirectTarget atomic.Value
 	redirectTarget.Store("")
 
+	var optionsHits atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if target := redirectTarget.Load().(string); target != "" && r.URL.Path == "/redirect-me" {
+		if r.Method == http.MethodOptions {
+			optionsHits.Add(1)
+		}
+		if target := redirectTarget.Load().(string); target != "" && (r.URL.Path == "/redirect-me" || strings.Contains(r.URL.RawPath, "%2E%2E") || strings.Contains(r.URL.Path, "outside")) {
 			w.Header().Set("Location", target)
 			w.WriteHeader(http.StatusMovedPermanently)
 			return
@@ -300,17 +304,29 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	// Even if the server would 301-redirect invalid paths to a clean "/repo/" URL,
+	// openSession must reject invalid initial paths BEFORE sending OPTIONS.
+	redirectTarget.Store(srv.URL + "/repo/")
+	optionsHits.Store(0)
 	for _, badOpen := range []string{
 		srv.URL + "/repo/trunk?x=1",
 		srv.URL + "/repo/trunk?",
 		srv.URL + "/repo/trunk#frag",
 		srv.URL + "/repo/%2E%2E/outside",
+		srv.URL + "/repo/%2e%2e/outside",
+		srv.URL + "/repo/%2E/sub",
+		srv.URL + "/repo%00bad",
+		srv.URL + "/repo//sub",
 	} {
 		parsed := mustURL(t, badOpen)
 		if _, _, err := openSession(ctx, parsed, &ra.Callbacks{}); !errors.Is(err, svn.ErrRAIllegalURL) {
 			t.Errorf("openSession(%q) = %v, want ErrRAIllegalURL", badOpen, err)
 		}
 	}
+	if got := optionsHits.Load(); got != 0 {
+		t.Fatalf("invalid initial URLs sent %d OPTIONS requests, want 0", got)
+	}
+	redirectTarget.Store("")
 	if _, _, err := ra.Open(ctx, srv.URL+"/repo/trunk#", nil); !errors.Is(err, svn.ErrRAIllegalURL) {
 		t.Errorf("ra.Open(trailing '#') = %v, want ErrRAIllegalURL", err)
 	}
@@ -340,11 +356,30 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 	}
 	rootHeader.Store("/repo")
 
-	// 301 discovery redirect to a URL with '?' or '#' must not be followed into a session.
-	redirectTarget.Store(srv.URL + "/repo/trunk?x=1")
-	if _, _, err := openSession(ctx, mustURL(t, srv.URL+"/redirect-me"), &ra.Callbacks{}); !errors.Is(err, svn.ErrRADAVRelocated) {
-		t.Fatalf("redirect to query URL = %v, want ErrRADAVRelocated", err)
+	// 301 discovery redirects to URLs with '?', '#', '..', '.', '//', or NUL
+	// (escaped or unescaped) must not be followed into a session.
+	for _, badRedirect := range []string{
+		srv.URL + "/repo/trunk?x=1",
+		srv.URL + "/repo/trunk?",
+		srv.URL + "/repo/trunk#",
+		srv.URL + "/repo/%2E%2E/outside",
+		"/repo/../outside",
+		"../repo",
+		"/repo//trunk",
+		"/repo%00bad",
+	} {
+		redirectTarget.Store(badRedirect)
+		if _, _, redirErr := openSession(ctx, mustURL(t, srv.URL+"/redirect-me"), &ra.Callbacks{}); !errors.Is(redirErr, svn.ErrRADAVRelocated) {
+			t.Errorf("redirect to %q = %v, want ErrRADAVRelocated", badRedirect, redirErr)
+		}
 	}
+	// Whereas a clean 301 discovery redirect ("/redirect-me" -> "/repo/") still succeeds!
+	redirectTarget.Store("/repo/")
+	cleanRedirSess, correctedURL, redirOK := openSession(ctx, mustURL(t, srv.URL+"/redirect-me"), &ra.Callbacks{})
+	if redirOK != nil || correctedURL != srv.URL+"/repo/" {
+		t.Fatalf("clean 301 redirect = (%q, %v), want (%q, nil)", correctedURL, redirOK, srv.URL+"/repo/")
+	}
+	testutil.Close(t, cleanRedirSess)
 	redirectTarget.Store("")
 
 	// 2. Reparent to "/repo/" MUST preserve the trailing slash so relative stubs
