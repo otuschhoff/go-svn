@@ -40,6 +40,11 @@ func TestRedactURLPasswordRFC3986Conformity(t *testing.T) {
 		{"svn_ipv6_user_only_query_with_at_unchanged", "svn://alice@[::1]?x=a@b", "svn://alice@[::1]?x=a@b"},
 		{"ipv6_with_password_and_query", "http://alice:s3cr3t@[::1]:8080?x=y@z", "http://alice:xxxxx@[::1]:8080?x=y@z"},
 		{"svn_ipv6_with_ambiguous_password", "svn://alice:p@ss?word@[::1]:3690/repo", "svn://alice:xxxxx@[::1]:3690/repo"},
+		{"svn_bracket_prefixed_username", "svn://[alice]:s3cr3t@host/missing", "svn://[alice]:xxxxx@host/missing"},
+		{"http_bracket_prefixed_username", "http://[alice]:s3cr3t@host/missing", "http://[alice]:xxxxx@host/missing"},
+		{"svn_username_with_question_mark", "svn://al?ice:s3cr3t@host/missing", "svn://al?ice:xxxxx@host/missing"},
+		{"svn_username_with_hash", "svn://al#ice:s3cr3t@host/missing", "svn://al#ice:xxxxx@host/missing"},
+		{"svn_bracket_and_question_username", "svn://[al?ice]:s3cr3t@host/missing", "svn://[al?ice]:xxxxx@host/missing"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -50,13 +55,16 @@ func TestRedactURLPasswordRFC3986Conformity(t *testing.T) {
 		})
 	}
 
-	// Diagnostics from Locate must never leak passwords containing '@', '?', or '#'.
+	// Diagnostics from Locate must never leak passwords containing '@', '?', '#', or bracket-prefixed usernames.
 	rootDir := t.TempDir()
 	for _, bad := range []string{
 		"svn://alice:s3cr?et@host/missing",
 		"svn://alice:s3cr#et@host/missing",
 		"svn://alice:p@ss?word@host/missing",
 		"svn://alice:p@ss#word@host/missing",
+		"svn://[alice]:s3cr3t@host/missing",
+		"svn://al?ice:s3cr3t@host/missing",
+		"svn://al#ice:s3cr3t@host/missing",
 	} {
 		_, err := (Locator{Root: rootDir}).Locate(t.Context(), bad)
 		if err == nil || strings.Contains(err.Error(), "s3cr") || strings.Contains(err.Error(), "word") {

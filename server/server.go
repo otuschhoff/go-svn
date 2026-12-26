@@ -61,10 +61,21 @@ func isDecimalPort(s string) bool {
 	return true
 }
 
+func isBracketedIPv6Host(authority string) bool {
+	if !strings.HasPrefix(authority, "[") {
+		return false
+	}
+	_, rest, ok := strings.Cut(authority, "]")
+	if !ok {
+		return false
+	}
+	return rest == "" || (strings.HasPrefix(rest, ":") && isDecimalPort(rest[1:]))
+}
+
 // RedactURLPassword masks any ":password@" userinfo component in raw so
 // credentials are never echoed in server diagnostics, logs, or ReposURL,
-// while preserving passwordless "svn+ssh://user@host" authorities and RFC 3986
-// query/fragment suffixes without a path slash.
+// while preserving passwordless "svn+ssh://user@host" authorities, bracketed
+// IPv6 hosts, and RFC 3986 query/fragment suffixes without a path slash.
 func RedactURLPassword(raw string) string {
 	scheme, rest, hasScheme := strings.Cut(raw, urlSchemeSep)
 	if !hasScheme {
@@ -75,43 +86,51 @@ func RedactURLPassword(raw string) string {
 	if sep := strings.IndexAny(rest, urlAuthorityEnd); sep >= 0 {
 		authority, tail = rest[:sep], rest[sep:]
 	}
-	if strings.HasPrefix(authority, "[") {
+	if isBracketedIPv6Host(authority) {
 		return raw
 	}
 	isSVNScheme := scheme == "svn" || strings.HasPrefix(scheme, "svn+")
-	// Split on the LAST '@' (RFC 3986 §3.2) so passwords containing '@' are fully masked.
+	if isSVNScheme {
+		// Preserve passwordless user@[ipv6] authorities with trailing ?/#.
+		if at := strings.LastIndexByte(authority, urlAuthorityUserSep); at >= 0 &&
+			strings.IndexByte(authority[:at], ':') < 0 &&
+			isBracketedIPv6Host(authority[at+1:]) {
+			return raw
+		}
+		// Locator.requestPath delimits svn:// and svn+*:// authorities by '/'
+		// only, so inspect the complete slash-delimited authority for credentials.
+		return redactSlashAuthority(scheme, rest, raw)
+	}
+	// RFC 3986 §3.2 authority for non-svn schemes (http://, https://, etc.).
 	if at := strings.LastIndexByte(authority, urlAuthorityUserSep); at >= 0 {
 		user, _, hasPass := strings.Cut(authority[:at], ":")
 		if !hasPass {
 			return raw
 		}
-		// In svn:// and svn+*:// URLs, Locator.requestPath delimits authority by '/'
-		// only, so a password combining '@' with '?' or '#' must be masked through
-		// the last '@' before '/'.
-		if isSVNScheme && tail != "" && tail[0] != '/' {
-			return redactBeforeSlash(scheme, rest, user, raw)
-		}
 		return scheme + urlSchemeSep + user + redactedPassMask + authority[at+1:] + tail
 	}
-	// No '@' before '/', '?', or '#': conservatively mask ambiguous credentials
-	// containing unencoded '?' or '#' before '@' (excluding host:port on non-svn).
+	// Conservatively mask non-svn URLs with unencoded '?' or '#' inside a
+	// password before '@', while preserving valid host:port?q=a@b URLs.
 	if tail == "" || tail[0] == '/' {
 		return raw
 	}
-	user, afterColon, hasColon := strings.Cut(authority, ":")
-	if !hasColon || (!isSVNScheme && isDecimalPort(afterColon)) {
+	if _, afterColon, hasColon := strings.Cut(authority, ":"); !hasColon || isDecimalPort(afterColon) {
 		return raw
 	}
-	return redactBeforeSlash(scheme, rest, user, raw)
+	return redactSlashAuthority(scheme, rest, raw)
 }
 
-func redactBeforeSlash(scheme, rest, user, raw string) string {
+func redactSlashAuthority(scheme, rest, raw string) string {
 	beforeSlash, slashTail := rest, ""
 	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
 		beforeSlash, slashTail = rest[:slash], rest[slash:]
 	}
 	at := strings.LastIndexByte(beforeSlash, urlAuthorityUserSep)
 	if at < 0 {
+		return raw
+	}
+	user, _, hasPass := strings.Cut(beforeSlash[:at], ":")
+	if !hasPass {
 		return raw
 	}
 	return scheme + urlSchemeSep + user + redactedPassMask + beforeSlash[at+1:] + slashTail
