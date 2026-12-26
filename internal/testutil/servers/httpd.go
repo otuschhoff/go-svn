@@ -30,6 +30,7 @@ import (
 type HTTPAuth string
 
 const (
+	HTTPAuthNone   HTTPAuth = "None"
 	HTTPAuthBasic  HTTPAuth = "Basic"
 	HTTPAuthDigest HTTPAuth = "Digest"
 )
@@ -92,8 +93,11 @@ func StartHTTPD(t testing.TB, repositoriesRoot string, options HTTPDOptions) *HT
 	if err := os.MkdirAll(filepath.Join(serverRoot, "logs"), 0o755); err != nil { //nolint:gosec // httpd workers may run as another user.
 		t.Fatalf("create httpd log directory: %v", err)
 	}
-	passwordPath := filepath.Join(serverRoot, "passwd")
-	writeHTTPPasswordFile(t, passwordPath, options)
+	passwordPath := ""
+	if options.Auth != HTTPAuthNone {
+		passwordPath = filepath.Join(serverRoot, "passwd")
+		writeHTTPPasswordFile(t, passwordPath, options)
+	}
 
 	certificatePath := ""
 	keyPath := ""
@@ -166,7 +170,7 @@ func (options HTTPDOptions) validate() error {
 	if strings.ContainsAny(options.Username+options.Password+options.Realm, "\r\n") {
 		return errors.New("HTTP credentials and realm must not contain newlines")
 	}
-	if options.Auth != HTTPAuthBasic && options.Auth != HTTPAuthDigest {
+	if options.Auth != HTTPAuthNone && options.Auth != HTTPAuthBasic && options.Auth != HTTPAuthDigest {
 		return fmt.Errorf("unsupported HTTP auth type %q", options.Auth)
 	}
 	switch options.BulkUpdates {
@@ -193,17 +197,21 @@ func discoverHTTPDModules(options HTTPDOptions) ([]string, string) {
 	directories := apacheModuleDirectories(httpdPath, options.ModuleDir, string(versionOutput))
 
 	required := []apacheModule{
-		{identifier: "authn_core_module", filenames: []string{"mod_authn_core.so"}},
 		{identifier: "authz_core_module", filenames: []string{"mod_authz_core.so"}},
-		{identifier: "authn_file_module", filenames: []string{"mod_authn_file.so"}},
-		{identifier: "authz_user_module", filenames: []string{"mod_authz_user.so"}},
 		{identifier: "dav_module", filenames: []string{"mod_dav.so"}},
 		{identifier: "dav_svn_module", filenames: []string{"mod_dav_svn.so"}},
 	}
-	if options.Auth == HTTPAuthDigest {
-		required = append(required, apacheModule{identifier: "auth_digest_module", filenames: []string{"mod_auth_digest.so"}})
-	} else {
-		required = append(required, apacheModule{identifier: "auth_basic_module", filenames: []string{"mod_auth_basic.so"}})
+	if options.Auth != HTTPAuthNone {
+		required = append(required,
+			apacheModule{identifier: "authn_core_module", filenames: []string{"mod_authn_core.so"}},
+			apacheModule{identifier: "authn_file_module", filenames: []string{"mod_authn_file.so"}},
+			apacheModule{identifier: "authz_user_module", filenames: []string{"mod_authz_user.so"}},
+		)
+		if options.Auth == HTTPAuthDigest {
+			required = append(required, apacheModule{identifier: "auth_digest_module", filenames: []string{"mod_auth_digest.so"}})
+		} else {
+			required = append(required, apacheModule{identifier: "auth_basic_module", filenames: []string{"mod_auth_basic.so"}})
+		}
 	}
 	if options.AuthzFile != "" {
 		required = append(required, apacheModule{identifier: "authz_svn_module", filenames: []string{"mod_authz_svn.so"}})
@@ -352,10 +360,14 @@ func renderHTTPDConfig(serverRoot, repositoriesRoot, address, passwordPath, cert
 	fmt.Fprintf(&config, "  SVNParentPath %s\n", directiveQuote(repositoriesRoot))
 	config.WriteString("  SVNListParentPath On\n")
 	fmt.Fprintf(&config, "  SVNAllowBulkUpdates %s\n", options.BulkUpdates)
-	fmt.Fprintf(&config, "  AuthType %s\n", options.Auth)
-	fmt.Fprintf(&config, "  AuthName %s\n", directiveQuote(options.Realm))
-	fmt.Fprintf(&config, "  AuthUserFile %s\n", directiveQuote(passwordPath))
-	config.WriteString("  Require valid-user\n")
+	if options.Auth == HTTPAuthNone {
+		config.WriteString("  Require all granted\n")
+	} else {
+		fmt.Fprintf(&config, "  AuthType %s\n", options.Auth)
+		fmt.Fprintf(&config, "  AuthName %s\n", directiveQuote(options.Realm))
+		fmt.Fprintf(&config, "  AuthUserFile %s\n", directiveQuote(passwordPath))
+		config.WriteString("  Require valid-user\n")
+	}
 	config.WriteString("</Location>\n")
 	return config.String()
 }

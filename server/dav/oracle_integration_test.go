@@ -104,8 +104,11 @@ func startDualDAV(t testing.TB, opts dualDAVOptions) *dualDAV {
 	}
 	if opts.username != "" {
 		httpdOpts.Auth = servers.HTTPAuthBasic
+	} else {
+		httpdOpts.Auth = servers.HTTPAuthNone
 	}
 	apache := servers.StartHTTPD(t, apacheRoot, httpdOpts)
+	t.Cleanup(apache.Close)
 
 	h := &Handler{
 		ParentPath: goRoot,

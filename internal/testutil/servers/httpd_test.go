@@ -107,6 +107,22 @@ func TestRenderHTTPDConfig(t *testing.T) {
 	}
 }
 
+func TestRenderHTTPDConfigAnonymous(t *testing.T) {
+	options := HTTPDOptions{Host: "127.0.0.1", Auth: HTTPAuthNone, BulkUpdates: BulkUpdatesOn}
+	if err := options.validate(); err != nil {
+		t.Fatalf("validate HTTPAuthNone: %v", err)
+	}
+	config := renderHTTPDConfig("/tmp/root", "/tmp/repos", "127.0.0.1:1234", "", "", "", nil, options)
+	if !strings.Contains(config, "Require all granted") {
+		t.Fatalf("anonymous config missing Require all granted:\n%s", config)
+	}
+	for _, forbidden := range []string{"Require valid-user", "AuthType", "AuthUserFile"} {
+		if strings.Contains(config, forbidden) {
+			t.Fatalf("anonymous config unexpectedly contains %q:\n%s", forbidden, config)
+		}
+	}
+}
+
 func TestWriteTestCertificate(t *testing.T) {
 	certificate, key := writeTestCertificate(t, t.TempDir(), "127.0.0.1")
 	for _, path := range []string{certificate, key} {
