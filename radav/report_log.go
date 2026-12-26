@@ -44,8 +44,13 @@ type logItemXML struct {
 
 // Log streams revision history to handler in server order.
 func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler func(*svn.LogEntry) error) error {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return err
+	}
 	for _, name := range options.Paths {
-		if err := validateRelpath(name); err != nil {
+		if err = validateRelpath(name); err != nil {
 			return err
 		}
 	}

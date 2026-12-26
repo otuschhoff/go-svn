@@ -33,7 +33,26 @@ func init() {
 	ra.Register("https", openSession)
 }
 
+func (session *Session) prepareState(ctx context.Context) (context.Context, error) {
+	if session == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	return ctx, ctx.Err()
+}
+
+func (session *Session) prepareNetwork(ctx context.Context) (context.Context, error) {
+	if session == nil || session.transport == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	return ctx, ctx.Err()
+}
+
 func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Session, string, error) {
+	if ctx == nil || parsed == nil {
+		return nil, "", svn.ErrIncorrectParams
+	}
 	parsed.User = nil
 	transport, err := newTransport(callbacks, parsed.Hostname())
 	if err != nil {
@@ -119,43 +138,94 @@ func (session *Session) completeLegacyIdentity(ctx context.Context) error {
 }
 
 // RedirectedURL is the final OPTIONS redirect destination, or empty if not redirected.
-func (session *Session) RedirectedURL() string { return session.redirect }
+func (session *Session) RedirectedURL() string {
+	if session == nil {
+		return ""
+	}
+	return session.redirect
+}
 
 // URL returns the current session anchor.
-func (session *Session) URL() string { return session.url }
+func (session *Session) URL() string {
+	if session == nil {
+		return ""
+	}
+	return session.url
+}
 
-// Reparent moves the session anchor within the same repository.
-func (session *Session) Reparent(_ context.Context, rawURL string) error {
+func (session *Session) repositoryRelpath(rawURL string) (string, error) {
+	redacted := ra.RedactURL(rawURL)
 	parsed, err := url.Parse(rawURL)
 	root, rootErr := url.Parse(session.info.RepositoryRoot)
 	if err != nil || rootErr != nil || canonicalOrigin(parsed) == "" || canonicalOrigin(parsed) != canonicalOrigin(root) || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
 	}
-	rootPath := strings.TrimSuffix(path.Clean(root.Path), "/")
-	parsedPath := path.Clean(parsed.Path)
-	if parsedPath != rootPath && !strings.HasPrefix(parsedPath, rootPath+"/") {
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
+	decodedRoot, rootEscErr := url.PathUnescape(root.EscapedPath())
+	decodedPath, pathEscErr := url.PathUnescape(parsed.EscapedPath())
+	if rootEscErr != nil || pathEscErr != nil {
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
 	}
-	session.url = rawURL
+	trimmedRoot := strings.TrimSuffix(decodedRoot, "/")
+	trimmedPath := strings.TrimSuffix(decodedPath, "/")
+	var rel string
+	switch {
+	case trimmedPath == trimmedRoot:
+		rel = ""
+	case strings.HasPrefix(trimmedPath, trimmedRoot+"/"):
+		rel = trimmedPath[len(trimmedRoot)+1:]
+	default:
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
+	}
+	if !isSafeCanonicalRelpath(rel) {
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
+	}
+	return rel, nil
+}
+
+// Reparent moves the session anchor within the same repository.
+func (session *Session) Reparent(ctx context.Context, rawURL string) error {
+	if _, err := session.prepareState(ctx); err != nil {
+		return err
+	}
+	if _, err := session.repositoryRelpath(rawURL); err != nil {
+		return err
+	}
+	session.url = strings.TrimSuffix(rawURL, "/")
 	return nil
 }
 
 // RepositoryRoot returns the repository root URL discovered at open time.
-func (session *Session) RepositoryRoot(context.Context) (string, error) {
+func (session *Session) RepositoryRoot(ctx context.Context) (string, error) {
+	if _, err := session.prepareState(ctx); err != nil {
+		return "", err
+	}
 	return session.info.RepositoryRoot, nil
 }
 
 // UUID returns the repository identifier advertised by the server.
-func (session *Session) UUID(context.Context) (string, error) { return session.info.UUID, nil }
+func (session *Session) UUID(ctx context.Context) (string, error) {
+	if _, err := session.prepareState(ctx); err != nil {
+		return "", err
+	}
+	return session.info.UUID, nil
+}
 
 // HasCapability reports whether the server supports the requested operation.
-func (session *Session) HasCapability(_ context.Context, capability ra.Capability) (bool, error) {
+func (session *Session) HasCapability(ctx context.Context, capability ra.Capability) (bool, error) {
+	if _, err := session.prepareState(ctx); err != nil {
+		return false, err
+	}
 	// libsvn_ra_serf/options.c:701: both commit protocols accept revprops.
 	return capability == ra.CapabilityCommitRevprops || session.info.Capabilities[capability], nil
 }
 
 // LatestRevision queries the server for the youngest repository revision.
 func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
 	if !session.info.Youngest.IsValid() {
 		return session.legacyLatestRevision(ctx)
 	}
@@ -171,11 +241,15 @@ func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) 
 
 // RevProps returns revision properties without DAV metadata.
 func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return nil, err
+	}
 	// libsvn_ra_serf/serf.c: serf__rev_proplist. A labelled VCC
 	// PROPFIND returns the baseline's properties, not a checked-in href.
 	var resource string
 	var headers http.Header
-	var err error
 	if session.info.RevStub == "" && !revision.IsValid() {
 		revision, err = session.LatestRevision(ctx)
 		if err != nil {
@@ -215,6 +289,11 @@ func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name s
 
 // ChangeRevProp sets or removes a revision property, checking oldValue unless dontCare is true.
 func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return err
+	}
 	return session.changeRevProp(ctx, revision, name, value, oldValue, dontCare)
 }
 
@@ -232,6 +311,11 @@ func (session *Session) CheckPath(ctx context.Context, name string, revision svn
 
 // Stat returns a directory entry, or nil for a missing path.
 func (session *Session) Stat(ctx context.Context, name string, revision svn.Revnum) (*svn.Dirent, error) {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return nil, err
+	}
 	resource, _, err := session.revisionURL(ctx, revision, name)
 	if err != nil {
 		return nil, err
@@ -252,6 +336,11 @@ func (session *Session) Stat(ctx context.Context, name string, revision svn.Revn
 
 // GetDir returns sorted children, the resolved revision and the directory properties.
 func (session *Session) GetDir(ctx context.Context, name string, revision svn.Revnum, fields svn.DirentFields) ([]svn.Dirent, svn.Revnum, svn.Props, error) {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return nil, svn.InvalidRevnum, nil, err
+	}
 	resource, resolved, err := session.revisionURL(ctx, revision, name)
 	if err != nil {
 		return nil, svn.InvalidRevnum, nil, err
@@ -264,7 +353,7 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 		return nil, svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFound, name)
 	}
 	resourcePath := responsePath(resource)
-	var entries []svn.Dirent
+	entries := make([]svn.Dirent, 0, max(0, len(responses)-1))
 	var props svn.Props
 	for _, response := range responses {
 		properties := successfulProperties(response)
@@ -287,6 +376,14 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 
 // List reports name and its descendants by absolute repository path, respecting the requested depth.
 func (session *Session) List(ctx context.Context, name string, revision svn.Revnum, patterns []string, depth svn.Depth, fields svn.DirentFields, handler func(string, *svn.Dirent) error) error {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return err
+	}
+	if depth < svn.DepthEmpty && depth != svn.DepthUnknown {
+		return svn.ErrReposBadArgs
+	}
 	start, err := session.Stat(ctx, name, revision)
 	if err != nil {
 		return err
@@ -297,6 +394,9 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 			return urlErr
 		}
 		return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("'%s' path not found", svnpath.URIEncode(responsePath(resource))))
+	}
+	if patterns != nil && len(patterns) == 0 {
+		return nil
 	}
 	walker := listWalker{session: session, revision: revision, patterns: patterns, fields: fields, handler: handler}
 	return walker.walk(ctx, name, *start, depth)
@@ -345,23 +445,36 @@ func (w *listWalker) walk(ctx context.Context, name string, entry svn.Dirent, de
 }
 
 // GetCommitEditor creates an editor that starts a DAV transaction on OpenRoot.
-func (session *Session) GetCommitEditor(_ context.Context, revprops svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
+func (session *Session) GetCommitEditor(ctx context.Context, revprops svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
+	if _, err := session.prepareState(ctx); err != nil {
+		return nil, err
+	}
 	return session.startCommit(revprops, lockTokens, keepLocks, callback)
 }
 
 // Lock locks paths in sorted order and reports each result to callback if provided.
 func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.Revnum, comment string, steal bool, callback ra.LockCallback) error {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return err
+	}
 	return session.lock(ctx, pathRevisions, comment, steal, callback)
 }
 
 // Unlock releases locks, looking up missing tokens when breaking locks.
 func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string, breakLock bool, callback ra.LockCallback) error {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return err
+	}
 	return session.unlock(ctx, pathTokens, breakLock, callback)
 }
 
 // Close releases idle HTTP connections on a transport owned by this session.
 func (session *Session) Close() error {
-	if session.transport != nil && session.transport.owned != nil {
+	if session != nil && session.transport != nil && session.transport.owned != nil {
 		session.transport.owned.CloseIdleConnections()
 	}
 	return nil

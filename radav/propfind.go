@@ -17,7 +17,6 @@ import (
 
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
-	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 type property struct {
@@ -63,13 +62,15 @@ func readDAVMetadataBody(body io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+//nolint:gochecknoglobals // immutable PROPFIND allprop XML payload reused across metadata calls
+var propfindAllpropBody = []byte(`<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`)
+
 func (session *Session) propfindHeaders(ctx context.Context, rawURL, depth string, extra http.Header) ([]propResponse, error) {
-	body := []byte(`<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`)
 	headers := http.Header{"Content-Type": []string{contentXML}, davxml.Depth: []string{depth}}
 	for name, values := range extra {
 		headers[name] = append([]string(nil), values...)
 	}
-	response, err := session.transport.request(ctx, "PROPFIND", rawURL, body, headers)
+	response, err := session.transport.request(ctx, "PROPFIND", rawURL, propfindAllpropBody, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -121,8 +122,31 @@ func (session *Session) repositoryRevisionURL(ctx context.Context, revision svn.
 	return appendURLPath(stub, strconv.FormatInt(int64(revision), 10), name), revision, nil
 }
 
+// isSafeCanonicalRelpath reports whether value is a canonical Subversion
+// relative path free of NUL bytes, empty "//" or leading/trailing "/" segments,
+// "." segments, and ".." parent-traversal segments.
+func isSafeCanonicalRelpath(value string) bool {
+	if value == "" {
+		return true
+	}
+	segStart := 0
+	for i := 0; i <= len(value); i++ {
+		if i < len(value) && value[i] == 0 {
+			return false
+		}
+		if i == len(value) || value[i] == '/' {
+			seg := value[segStart:i]
+			if seg == "" || seg == "." || seg == ".." {
+				return false
+			}
+			segStart = i + 1
+		}
+	}
+	return true
+}
+
 func validateRelpath(name string) error {
-	if !svnpath.RelpathIsCanonical(name) {
+	if !isSafeCanonicalRelpath(name) {
 		return svn.NewError(svn.ErrBadFilename, fmt.Sprintf("repository-relative path %q", name))
 	}
 	return nil

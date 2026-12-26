@@ -38,13 +38,14 @@ type transport struct {
 }
 
 func (transport *transport) pinOrigin(rawURL string) error {
+	redacted := ra.RedactURL(rawURL)
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return fmt.Errorf("parse session origin %q: %w", rawURL, err)
+		return fmt.Errorf("parse session origin %q: %w", redacted, err)
 	}
 	origin := canonicalOrigin(parsed)
 	if origin == "" {
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", rawURL))
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", redacted))
 	}
 	transport.pinnedOrigin.Store(&origin)
 	return nil
@@ -477,7 +478,14 @@ func splitAuthorityFilesForOS(value, goos string) []string {
 	})
 }
 
+const davClientCapabilitiesHeader = davxml.DAVSVN + "svn/depth, " + davxml.DAVSVN + "svn/mergeinfo"
+
+func noBodyGetter() (io.ReadCloser, error) { return http.NoBody, nil }
+
 func (transport *transport) request(ctx context.Context, method, rawURL string, body []byte, headers http.Header) (*http.Response, error) {
+	if len(body) == 0 {
+		return transport.requestBody(ctx, method, rawURL, noBodyGetter, 0, headers)
+	}
 	getBody := func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	return transport.requestBody(ctx, method, rawURL, getBody, int64(len(body)), headers)
 }
@@ -487,6 +495,10 @@ func (transport *transport) requestSpill(ctx context.Context, method, rawURL str
 }
 
 func (transport *transport) requestBody(ctx context.Context, method, rawURL string, getBody func() (io.ReadCloser, error), length int64, headers http.Header) (*http.Response, error) {
+	if transport == nil || transport.client == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	body := io.ReadCloser(http.NoBody)
 	var err error
 	if length != 0 {
@@ -495,7 +507,7 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 			return nil, err
 		}
 	} else {
-		getBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		getBody = noBodyGetter
 	}
 	request, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
@@ -504,12 +516,12 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	}
 	if pinned := transport.origin(); pinned != "" && canonicalOrigin(request.URL) != pinned {
 		_ = body.Close()
-		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV request %q (session pinned to %s)", rawURL, pinned))
+		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV request %q (session pinned to %s)", ra.RedactURL(rawURL), pinned))
 	}
 	request.ContentLength = length
 	request.GetBody = getBody
 	request.Header.Set("User-Agent", userAgent)
-	request.Header.Set(davxml.DAVHeader, davxml.DAVSVN+"svn/depth, "+davxml.DAVSVN+"svn/mergeinfo")
+	request.Header.Set(davxml.DAVHeader, davClientCapabilitiesHeader)
 	for name, values := range headers {
 		for _, value := range values {
 			request.Header.Add(name, value)

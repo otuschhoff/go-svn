@@ -85,7 +85,7 @@ func (roundTripper *authRoundTripper) RoundTrip(original *http.Request) (*http.R
 		}
 		response, rtErr := roundTripper.transport.RoundTrip(request)
 		if rtErr != nil {
-			return nil, fmt.Errorf("http round trip: %w", rtErr)
+			return nil, rtErr //nolint:wrapcheck // preserve tls.RecordHeaderError and *svn.Error for transport.requestBody
 		}
 		proxy := response.StatusCode == http.StatusProxyAuthRequired
 		if response.StatusCode != http.StatusUnauthorized && !proxy {
@@ -294,8 +294,12 @@ func (roundTripper *authRoundTripper) authorize(request *http.Request, state *au
 	case "digest":
 		state.nonceCount++
 		cnonceBytes := make([]byte, digestCNonceBytes)
-		if _, err := io.ReadFull(roundTripper.random, cnonceBytes); err != nil {
-			return err
+		rng := roundTripper.random
+		if rng == nil {
+			rng = rand.Reader
+		}
+		if _, err := io.ReadFull(rng, cnonceBytes); err != nil {
+			return fmt.Errorf("read digest cnonce: %w", err)
 		}
 		cnonce := base64.RawStdEncoding.EncodeToString(cnonceBytes)
 		value, err := digestAuthorization(state.challenge, state.credentials, request.Method, request.URL.RequestURI(), cnonce, state.nonceCount)
