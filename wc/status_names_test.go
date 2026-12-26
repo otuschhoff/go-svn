@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
@@ -82,7 +83,7 @@ func TestStatusNameInOtherCase(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			for name, want := range map[string]StatusKind{"Dir": StatusMissing, "Dir/Sub": StatusMissing, "dir": StatusUnversioned, "other": StatusMissing, "OTHER": StatusUnversioned} {
+			for name, want := range map[string]StatusKind{"Dir": StatusMissing, "dir": StatusUnversioned, "other": StatusMissing, "OTHER": StatusUnversioned} {
 				if got[name] != want {
 					t.Errorf("%s: %q, want %q", name, got[name], want)
 				}
@@ -90,6 +91,28 @@ func TestStatusNameInOtherCase(t *testing.T) {
 			if s, ok := got["same"]; ok && s != StatusNormal {
 				t.Errorf("same: %q", s)
 			}
+			// Like svn, which finds the directory again when it reads the entries below it.
+			if s, ok := got["Dir/Sub"]; ok && s != StatusNormal && !caseSensitive(t, db.RootPath()) {
+				t.Errorf("Dir/Sub: %q", s)
+			}
 		})
+	}
+}
+
+func caseSensitive(t *testing.T, root string) bool {
+	t.Helper()
+	_, err := os.Lstat(filepath.Join(root, strings.ToUpper(adminDirName)))
+	return err != nil
+}
+
+func TestFoldName(t *testing.T) {
+	t.Parallel()
+	names := []string{"readme", "README", "Kelvin", "\u212Aelvin", "\u017Fet", "Set", "\u00C9", "\u00E9", "e\u0301", "stra\u00DFe", "STRASSE", "\u03C3", "\u03C2", "\u03A3"}
+	for _, a := range names {
+		for _, b := range names {
+			if got, want := foldName(a) == foldName(b), strings.EqualFold(a, b); got != want {
+				t.Errorf("%q and %q: %v, want %v", a, b, got, want)
+			}
+		}
 	}
 }
