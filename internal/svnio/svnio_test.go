@@ -2,6 +2,7 @@ package svnio
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"math"
 	"os"
@@ -44,6 +45,35 @@ func TestReadFileAndRename(t *testing.T) {
 	got, err = ReadFile(dst)
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("ReadFile(dst) = (%q, %v)", got, err)
+	}
+}
+
+func TestRenameContext(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	dst := filepath.Join(dir, "dst")
+	if err := os.WriteFile(src, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := RenameContext(canceled, src, dst); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RenameContext(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("src missing after canceled RenameContext: %v", err)
+	}
+	if err := RenameContext(t.Context(), src, dst); err != nil {
+		t.Fatalf("RenameContext(valid) = %v", err)
+	}
+	var nilCtx context.Context
+	src2 := filepath.Join(dir, "src2")
+	if err := os.WriteFile(src2, []byte("data2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameContext(nilCtx, src2, dst); err != nil {
+		t.Fatalf("RenameContext(nil) = %v", err)
 	}
 }
 
