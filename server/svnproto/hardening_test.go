@@ -2,14 +2,42 @@ package svnproto
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"errors"
+	"log/slog"
+	"net"
 	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+type closeTrackingStream struct {
+	bytes.Buffer
+	closed bool
+}
+
+func (s *closeTrackingStream) Close() error {
+	s.closed = true
+	return nil
+}
+
+type closeTrackingListener struct {
+	closed bool
+}
+
+func (*closeTrackingListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
+func (l *closeTrackingListener) Close() error            { l.closed = true; return nil }
+func (*closeTrackingListener) Addr() net.Addr            { return &net.TCPAddr{} }
+
+type cyclicNonSVNError struct {
+	next error
+}
+
+func (*cyclicNonSVNError) Error() string   { return "cyclic wrapper" }
+func (e *cyclicNonSVNError) Unwrap() error { return e.next }
 
 func TestServerNilGuards(t *testing.T) {
 	t.Parallel()
@@ -19,14 +47,31 @@ func TestServerNilGuards(t *testing.T) {
 	if err := nilSrv.Serve(nil); !errors.Is(err, errNilServer) {
 		t.Fatalf("nil.Serve(nil) = %v, want errNilServer", err)
 	}
+	// nil.Serve must still close a supplied listener before returning errNilServer.
+	ln := &closeTrackingListener{}
+	if err := nilSrv.Serve(ln); !errors.Is(err, errNilServer) || !ln.closed {
+		t.Fatalf("nil.Serve(ln) = %v (closed=%v), want errNilServer and closed=true", err, ln.closed)
+	}
 	if err := (&Server{}).Serve(nil); !errors.Is(err, errNilListener) {
 		t.Fatalf("Serve(nil) = %v, want errNilListener", err)
 	}
-	if err := nilSrv.ServeConn(t.Context(), &bytes.Buffer{}, ""); !errors.Is(err, errNilServer) {
-		t.Fatalf("nil.ServeConn = %v, want errNilServer", err)
+	var typedNilListener *net.TCPListener
+	if err := (&Server{}).Serve(typedNilListener); !errors.Is(err, errNilListener) {
+		t.Fatalf("Serve(typedNilListener) = %v, want errNilListener", err)
+	}
+	// nil.ServeConn must close a supplied io.Closer stream before returning errNilServer.
+	stream := &closeTrackingStream{}
+	if err := nilSrv.ServeConn(t.Context(), stream, ""); !errors.Is(err, errNilServer) || !stream.closed {
+		t.Fatalf("nil.ServeConn(stream) = %v (closed=%v), want errNilServer and closed=true", err, stream.closed)
 	}
 	if err := (&Server{}).ServeConn(t.Context(), nil, ""); !errors.Is(err, errNilStream) {
 		t.Fatalf("ServeConn(nil rw) = %v, want errNilStream", err)
+	}
+	// Typed-nil net.Conn with Logger configured must be rejected without panicking in RemoteAddr.
+	var typedNilConn *net.TCPConn
+	loggedSrv := &Server{Logger: slog.New(slog.DiscardHandler)}
+	if err := loggedSrv.ServeConn(t.Context(), typedNilConn, ""); !errors.Is(err, errNilStream) {
+		t.Fatalf("ServeConn(typedNilConn) = %v, want errNilStream", err)
 	}
 	if err := nilSrv.Shutdown(t.Context()); !errors.Is(err, errNilServer) {
 		t.Fatalf("nil.Shutdown = %v, want errNilServer", err)
@@ -46,7 +91,9 @@ func TestServerCompressionClamping(t *testing.T) {
 		want int
 	}{
 		{"nil_defaults_to_5", nil, defaultCompressionLevel},
-		{"negative_clamps_to_0", new(-3), minCompressionLevel},
+		{"unsupported_negative_clamps_to_0", new(-3), minCompressionLevel},
+		{"huffman_only_preserved", new(zlib.HuffmanOnly), zlib.HuffmanOnly},
+		{"default_compression_preserved", new(zlib.DefaultCompression), zlib.DefaultCompression},
 		{"zero_preserved", new(0), 0},
 		{"valid_mid", new(6), 6},
 		{"oversized_clamps_to_9", new(42), maxCompressionLevel},
@@ -92,24 +139,52 @@ func TestFailureChainDepthLimitAndCodeSanitization(t *testing.T) {
 		t.Fatalf("failure chain length = %d, want %d", got, maxErrorChainDepth)
 	}
 
-	// Non-positive SVN error code must normalize to ErrFSGeneral (positive).
+	// Self-unwrapping non-SVN wrapper tail must terminate cleanly without spinning.
 	out.Reset()
-	if err = c.failure(&svn.Error{Code: -7, Message: "bad"}); err != nil {
-		t.Fatalf("failure(negative code): %v", err)
+	cyc := &cyclicNonSVNError{}
+	cyc.next = cyc
+	if err = c.failure(&svn.Error{Code: svn.ErrFSNotFound, Message: "outer", Child: cyc}); err != nil {
+		t.Fatalf("failure(cyclic non-SVN child): %v", err)
 	}
 	decoded, err = rasvn.NewReader(&out).Decode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := decoded.List[1].List[0].List[0].Number; got != uint64(svn.ErrFSGeneral) {
-		t.Fatalf("normalized code = %d, want %d", got, svn.ErrFSGeneral)
+	if got := len(decoded.List[1].List); got != 2 {
+		t.Fatalf("cyclic non-SVN chain length = %d, want 2", got)
+	}
+
+	// Code-0 peer failure with a positive-code child must normalize the emitted
+	// code to ErrFSGeneral while preserving both its message and child chain.
+	out.Reset()
+	codeZero := &svn.Error{
+		Code:    0,
+		Message: "peer failure",
+		Child:   &svn.Error{Code: svn.ErrFSNotFound, Message: "child detail"},
+	}
+	if err = c.failure(codeZero); err != nil {
+		t.Fatalf("failure(code-0 with child): %v", err)
+	}
+	decoded, err = rasvn.NewReader(&out).Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := decoded.List[1].List
+	if len(entries) != 2 {
+		t.Fatalf("code-0 chain length = %d, want 2", len(entries))
+	}
+	if entries[0].List[0].Number != uint64(svn.ErrFSGeneral) || string(entries[0].List[1].String) != "peer failure" {
+		t.Fatalf("entry[0] = (%d, %q), want (%d, %q)", entries[0].List[0].Number, entries[0].List[1].String, svn.ErrFSGeneral, "peer failure")
+	}
+	if entries[1].List[0].Number != uint64(svn.ErrFSNotFound) || string(entries[1].List[1].String) != "child detail" {
+		t.Fatalf("entry[1] = (%d, %q), want (%d, %q)", entries[1].List[0].Number, entries[1].List[1].String, svn.ErrFSNotFound, "child detail")
 	}
 }
 
 func TestReadCommandItemLimit(t *testing.T) {
 	t.Parallel()
 	// Craft a command tuple with > maxCommandItems tiny empty lists to ensure
-	// DecodeLimited rejects item-count DoS even when MaxRequestSize == 0.
+	// DecodeLimited rejects item-count DoS when MaxRequestSize == 0.
 	var payload strings.Builder
 	payload.WriteString("( log ( ")
 	for range maxCommandItems + 2 {
@@ -120,6 +195,17 @@ func TestReadCommandItemLimit(t *testing.T) {
 	c := &connection{reader: rasvn.NewLimitedReader(strings.NewReader(payload.String()), 0)}
 	if _, _, err := c.readCommand(); err == nil {
 		t.Fatal("readCommand accepted tuple exceeding maxCommandItems")
+	}
+
+	// Explicitly configured larger MaxRequestSize scales the item budget so
+	// large valid requests fitting within MaxRequestSize are accepted.
+	scaledLimit := int64(len(payload.String())) + 1024
+	cScaled := &connection{
+		reader:     rasvn.NewLimitedReader(strings.NewReader(payload.String()), scaledLimit),
+		maxRequest: scaledLimit,
+	}
+	if name, _, err := cScaled.readCommand(); err != nil || name != "log" {
+		t.Fatalf("readCommand with scaled MaxRequestSize = (%q, %v), want (\"log\", nil)", name, err)
 	}
 }
 

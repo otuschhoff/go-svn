@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"path/filepath"
 	"sync"
 
@@ -29,6 +30,7 @@ type connection struct {
 	logger               *slog.Logger
 	host, logRepo        string
 	output               io.Writer
+	maxRequest           int64
 	maxResponse, sent    int64
 	session              *ralocal.Session
 	repository           io.Closer
@@ -67,7 +69,7 @@ const (
 	protocolVersion    = 2
 	maxControlItems    = 4096
 	maxControlBytes    = 64 << 10
-	maxCommandItems    = 65536
+	maxCommandItems    = 256 << 10
 	maxCommandBytes    = 64 << 20
 	maxErrorChainDepth = 64
 
@@ -101,10 +103,35 @@ func (c *connection) reply(pattern string, values ...any) error {
 }
 
 func failureCode(err error) svn.Code {
-	if code, ok := svn.ErrorCode(err); ok {
-		return code
+	code, _ := boundedSVNError(err, maxErrorChainDepth)
+	return code
+}
+
+// boundedSVNError walks up to limit unwrap hops looking for an *svn.Error or
+// bare svn.Code without risking an infinite loop on cyclic non-SVN wrappers.
+func boundedSVNError(err error, limit int) (svn.Code, *svn.Error) {
+	queue := []error{err}
+	for steps := 0; len(queue) > 0 && steps < limit; steps++ {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == nil {
+			continue
+		}
+		if e, ok := cur.(*svn.Error); ok { //nolint:errorlint // intentionally bounded non-recursive unwrap to guard against cyclic error chains
+			return e.Code, e
+		}
+		if code, ok := cur.(svn.Code); ok { //nolint:errorlint // intentionally bounded non-recursive unwrap to guard against cyclic error chains
+			return code, nil
+		}
+		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
+			queue = append(queue, multi.Unwrap()...)
+			continue
+		}
+		if next := errors.Unwrap(cur); next != nil {
+			queue = append(queue, next)
+		}
 	}
-	return svn.ErrFSGeneral
+	return svn.ErrFSGeneral, nil
 }
 
 // libsvn_ra_svn/marshal.c: svn_ra_svn__write_cmd_failure. Release builds
@@ -112,25 +139,27 @@ func failureCode(err error) svn.Code {
 func (c *connection) failure(err error) error {
 	var chain []rasvn.Item
 	for depth := 0; err != nil && depth < maxErrorChainDepth; depth++ {
-		code := failureCode(err)
-		if code <= 0 {
-			code = svn.ErrFSGeneral
+		rawCode, e := boundedSVNError(err, maxErrorChainDepth)
+		emitCode := rawCode
+		if emitCode <= 0 {
+			emitCode = svn.ErrFSGeneral
 		}
 		if c.commandCode == 0 {
-			c.commandCode = code
+			c.commandCode = emitCode
 		}
-		msg := code.DefaultMessage()
-		c.logEvent(c.ctx, slog.LevelError, msg, int(code))
+		msg := emitCode.DefaultMessage()
+		c.logEvent(c.ctx, slog.LevelError, msg, int(emitCode))
 		// Svndiff writers may wrap a peer's failure with local I/O context.
-		var e *svn.Error
-		if errors.As(err, &e) && e.Code == code {
+		// Match against the unnormalized code so code-0 peer errors keep their
+		// message and child chain.
+		if e != nil && e.Code == rawCode {
 			msg = e.Error()
 			err = e.Child
 		} else {
 			err = nil
 		}
 		chain = append(chain, rasvn.List(
-			rasvn.Number(uint64(code)),
+			rasvn.Number(uint64(emitCode)),
 			rasvn.String([]byte(msg)), rasvn.String(nil), rasvn.Number(0),
 		))
 	}
@@ -428,9 +457,22 @@ func (c *connection) commands(ctx context.Context) error {
 }
 
 func (c *connection) readCommand() (string, []rasvn.Item, error) {
-	// Cap command-header item count and aggregate bytes even when
-	// Server.MaxRequestSize is zero (unlimited) to prevent item-count DoS.
-	item, err := c.reader.DecodeLimited(maxCommandItems, maxCommandBytes)
+	// Cap command-header item count and aggregate string bytes even when
+	// Server.MaxRequestSize is zero (unlimited), while scaling the budgets
+	// when a larger MaxRequestSize is explicitly configured so valid large
+	// commands (e.g. 20k revision-bearing lock targets) are never rejected.
+	itemLimit := maxCommandItems
+	byteLimit := maxCommandBytes
+	if c.maxRequest > 0 {
+		// Every ra_svn wire item requires at least 2 bytes (token + separator).
+		if derived := c.maxRequest / 2; derived > int64(itemLimit) {
+			itemLimit = int(min(derived, math.MaxInt))
+		}
+		if c.maxRequest > int64(byteLimit) {
+			byteLimit = int(min(c.maxRequest, math.MaxInt))
+		}
+	}
+	item, err := c.reader.DecodeLimited(itemLimit, byteLimit)
 	if err != nil {
 		return "", nil, err
 	}

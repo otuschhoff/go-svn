@@ -2,12 +2,14 @@
 package svnproto
 
 import (
+	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -24,9 +26,35 @@ const (
 	minCoalescedDeadlineWindow = 4 * time.Millisecond
 	deadlineRefreshDivisor     = 4
 	defaultCompressionLevel    = 5
-	minCompressionLevel        = 0
-	maxCompressionLevel        = 9
+	minCompressionLevel        = zlib.NoCompression
+	maxCompressionLevel        = zlib.BestCompression
 )
+
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() { //nolint:exhaustive // only nillable reflect.Kind values can hold a typed nil
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func clampCompressionLevel(level int) int {
+	switch {
+	case level == zlib.DefaultCompression || level == zlib.HuffmanOnly:
+		return level
+	case level < minCompressionLevel:
+		return minCompressionLevel
+	case level > maxCompressionLevel:
+		return maxCompressionLevel
+	default:
+		return level
+	}
+}
 
 // ErrServerClosed is returned by Serve and ServeConn after Shutdown.
 var (
@@ -63,9 +91,12 @@ type Server struct {
 // Serve owns l and runs svnserve.c's serve_interruptable loop per connection.
 func (s *Server) Serve(l net.Listener) error {
 	if s == nil {
+		if !isNilInterface(l) {
+			_ = l.Close()
+		}
 		return errNilServer
 	}
-	if l == nil {
+	if isNilInterface(l) {
 		return errNilListener
 	}
 	defer func() { _ = l.Close() }()
@@ -267,9 +298,14 @@ func (c *timedConn) Write(b []byte) (int, error) {
 // tunnelUser is the transport identity (svnserve -t), not an authenticated user.
 func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser string) (err error) {
 	if s == nil {
+		if !isNilInterface(rw) {
+			if cl, ok := rw.(io.Closer); ok {
+				_ = cl.Close()
+			}
+		}
 		return errNilServer
 	}
-	if rw == nil {
+	if isNilInterface(rw) {
 		return errNilStream
 	}
 	ctx, cancel := context.WithCancel(nonNilContext(ctx))
@@ -310,12 +346,11 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser str
 func (s *Server) newConnection(ctx context.Context, rw io.ReadWriter, tunnelUser string) *connection {
 	compression := defaultCompressionLevel
 	if s.Compression != nil {
-		// Clamp out-of-range caller values (negative disables compression, >9 caps at zlib max).
-		compression = min(max(*s.Compression, minCompressionLevel), maxCompressionLevel)
+		compression = clampCompressionLevel(*s.Compression)
 	}
 	c := &connection{
 		reader: rasvn.NewLimitedReader(rw, s.MaxRequestSize), tunnelUser: tunnelUser, maxAuthAttempts: s.MaxAuthAttempts,
-		logger: s.Logger, compression: compression, output: rw, maxResponse: s.MaxResponseSize, ctx: ctx,
+		logger: s.Logger, compression: compression, output: rw, maxRequest: s.MaxRequestSize, maxResponse: s.MaxResponseSize, ctx: ctx,
 	}
 	c.writer = rasvn.NewWriter(c)
 	if conn, ok := rw.(net.Conn); ok && c.logger != nil && conn.RemoteAddr() != nil {
