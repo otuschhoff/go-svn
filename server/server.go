@@ -75,28 +75,34 @@ func RedactURLPassword(raw string) string {
 	if sep := strings.IndexAny(rest, urlAuthorityEnd); sep >= 0 {
 		authority, tail = rest[:sep], rest[sep:]
 	}
-	// Split on the LAST '@' (RFC 3986 §3.2) so passwords containing '@' are fully masked.
-	if at := strings.LastIndexByte(authority, urlAuthorityUserSep); at >= 0 {
-		user, _, hasPass := strings.Cut(authority[:at], ":")
-		if !hasPass {
-			return raw
-		}
-		return scheme + urlSchemeSep + user + redactedPassMask + authority[at+1:] + tail
-	}
-	// Conservatively mask ambiguous user:pass@ credentials containing unencoded
-	// '?' or '#' before the first '/' (accepted by Locator.requestPath), while
-	// preserving valid host?q=a:b@c and http://host:8080?q=a@b URLs.
-	if tail == "" || tail[0] == '/' {
-		return raw
-	}
 	user, afterColon, hasColon := strings.Cut(authority, ":")
 	if !hasColon {
 		return raw
 	}
 	isSVNScheme := scheme == "svn" || strings.HasPrefix(scheme, "svn+")
-	if !isSVNScheme && isDecimalPort(afterColon) {
+	// In svn:// and svn+*:// URLs, Locator.requestPath delimits authority by '/'
+	// only. When ':' precedes '?' or '#', mask through the last '@' before '/'
+	// so passwords combining '@', '?', and '#' are never partially leaked.
+	if isSVNScheme && tail != "" && tail[0] != '/' {
+		return redactBeforeSlash(scheme, rest, user, raw)
+	}
+	// Split on the LAST '@' (RFC 3986 §3.2) so passwords containing '@' are fully masked.
+	if at := strings.LastIndexByte(authority, urlAuthorityUserSep); at >= 0 {
+		u, _, hasPass := strings.Cut(authority[:at], ":")
+		if !hasPass {
+			return raw
+		}
+		return scheme + urlSchemeSep + u + redactedPassMask + authority[at+1:] + tail
+	}
+	// For non-svn schemes with unencoded '?' or '#' before '/' (excluding host:port),
+	// conservatively mask through the last '@' before '/'.
+	if tail == "" || tail[0] == '/' || isDecimalPort(afterColon) {
 		return raw
 	}
+	return redactBeforeSlash(scheme, rest, user, raw)
+}
+
+func redactBeforeSlash(scheme, rest, user, raw string) string {
 	beforeSlash, slashTail := rest, ""
 	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
 		beforeSlash, slashTail = rest[:slash], rest[slash:]

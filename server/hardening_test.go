@@ -29,6 +29,8 @@ func TestRedactURLPasswordRFC3986Conformity(t *testing.T) {
 		{"empty_password", "svn://alice:@example.com/repo", "svn://alice:xxxxx@example.com/repo"},
 		{"svn_password_with_question_mark", "svn://alice:s3cr?et@host/missing", "svn://alice:xxxxx@host/missing"},
 		{"svn_password_with_hash", "svn://alice:s3cr#et@host/missing", "svn://alice:xxxxx@host/missing"},
+		{"svn_password_with_at_and_question_mark", "svn://alice:p@ss?word@host/missing", "svn://alice:xxxxx@host/missing"},
+		{"svn_password_with_at_and_hash", "svn://alice:p@ss#word@host/missing", "svn://alice:xxxxx@host/missing"},
 		{"svn_numeric_password_with_question_mark", "svn://alice:1234?56@host/missing", "svn://alice:xxxxx@host/missing"},
 		{"svn_password_with_question_mark_no_path", "svn://alice:s3cr?et@host", "svn://alice:xxxxx@host"},
 		{"http_password_with_question_mark", "http://alice:s3cr?et@host/repo", "http://alice:xxxxx@host/repo"},
@@ -42,11 +44,16 @@ func TestRedactURLPasswordRFC3986Conformity(t *testing.T) {
 		})
 	}
 
-	// Diagnostics from Locate must never leak passwords containing '?' or '#'.
+	// Diagnostics from Locate must never leak passwords containing '@', '?', or '#'.
 	rootDir := t.TempDir()
-	for _, bad := range []string{"svn://alice:s3cr?et@host/missing", "svn://alice:s3cr#et@host/missing"} {
+	for _, bad := range []string{
+		"svn://alice:s3cr?et@host/missing",
+		"svn://alice:s3cr#et@host/missing",
+		"svn://alice:p@ss?word@host/missing",
+		"svn://alice:p@ss#word@host/missing",
+	} {
 		_, err := (Locator{Root: rootDir}).Locate(t.Context(), bad)
-		if err == nil || strings.Contains(err.Error(), "s3cr") {
+		if err == nil || strings.Contains(err.Error(), "s3cr") || strings.Contains(err.Error(), "word") {
 			t.Fatalf("Locate(%q) error leaked password: %v", bad, err)
 		}
 	}

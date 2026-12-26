@@ -106,12 +106,20 @@ func TestGroupLocationsShareSingleReloaderPerFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p2, err := buildLocationPolicy(location{Mode: "group", Group: "ops", GroupFile: filepath.Join(dir, ".", "groups")}, nil, loaders)
+	p2, err := buildLocationPolicy(location{Mode: "group", Group: "ops", GroupFile: dir + string(filepath.Separator) + "." + string(filepath.Separator) + "groups"}, nil, loaders)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(loaders) != 1 {
 		t.Fatalf("group loader count = %d, want 1 shared reloader", len(loaders))
+	}
+	// Paths with ".." must not collapse onto the direct path because a symlinked parent may resolve elsewhere.
+	dotDotPath := dir + string(filepath.Separator) + "link" + string(filepath.Separator) + ".." + string(filepath.Separator) + "groups"
+	if _, err = buildLocationPolicy(location{Mode: "group", Group: "devs", GroupFile: dotDotPath}, nil, loaders); err != nil {
+		t.Fatal(err)
+	}
+	if len(loaders) != 2 {
+		t.Fatalf("group loader count with '..' = %d, want 2 separate reloaders", len(loaders))
 	}
 	if !p1.GroupFallback("alice") || p1.GroupFallback("bob") {
 		t.Fatal("unexpected devs membership")

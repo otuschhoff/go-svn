@@ -124,7 +124,7 @@ func buildLocationPolicy(loc location, verify func(string, string) bool, groupLo
 		if loc.Group == "" || loc.GroupFile == "" {
 			return dav.AccessPolicy{}, errors.New("missing group or group file")
 		}
-		key := filepath.Clean(loc.GroupFile)
+		key := groupLoaderKey(loc.GroupFile)
 		loader := groupLoaders[key]
 		if loader == nil {
 			loader = &groupReloader{filePath: loc.GroupFile}
@@ -142,6 +142,26 @@ func buildLocationPolicy(loc location, verify func(string, string) bool, groupLo
 		return dav.AccessPolicy{}, fmt.Errorf("invalid location mode %q", loc.Mode)
 	}
 	return a, nil
+}
+
+// groupLoaderKey normalizes path separators and redundant "." segments without
+// collapsing ".." so symlinked parent paths (e.g. /cfg/link/../groups vs
+// /cfg/groups) do not collide on the same reloader.
+func groupLoaderKey(filePath string) string {
+	slash := filepath.ToSlash(filePath)
+	leadingSlash := strings.HasPrefix(slash, "/")
+	var parts []string
+	for part := range strings.SplitSeq(slash, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		parts = append(parts, part)
+	}
+	joined := strings.Join(parts, "/")
+	if leadingSlash {
+		return "/" + joined
+	}
+	return joined
 }
 
 const (
