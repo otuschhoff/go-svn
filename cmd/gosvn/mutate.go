@@ -776,7 +776,7 @@ func (cmd *command) resolve(ctx context.Context, args []string, deprecated bool)
 		return err
 	}
 	if deprecated {
-		*acceptValue = "working"
+		return cmd.resolved(ctx, targets, depth)
 	}
 	if *acceptValue == "" {
 		interactive, intErr := cmd.isInteractive()
@@ -788,7 +788,38 @@ func (cmd *command) resolve(ctx context.Context, args []string, deprecated bool)
 		}
 		*acceptValue = "working"
 	}
-	return cmd.resolveAutomatic(ctx, targets, *acceptValue, depth, !deprecated && depth == svn.DepthEmpty)
+	return cmd.resolveAutomatic(ctx, targets, *acceptValue, depth, depth == svn.DepthEmpty)
+}
+
+// resolved marks conflicts as resolved. Unlike resolve, it only warns about targets that fail, like resolved-cmd.c.
+func (cmd *command) resolved(ctx context.Context, targets []string, depth svn.Depth) error {
+	if fn := cmd.client.Callbacks.Notify; fn != nil {
+		defer func() { cmd.client.Callbacks.Notify = fn }()
+		last := ""
+		cmd.client.Callbacks.Notify = func(n notify.Notify) {
+			switch n.Action { //nolint:exhaustive // the other actions are unchanged
+			case notify.ActionResolved, notify.ActionResolvedText, notify.ActionResolvedTree:
+				if n.Path == last {
+					return // One line for a file with text and property conflicts.
+				}
+				n.Action, last = notify.ActionResolved, n.Path
+			}
+			fn(n)
+		}
+	}
+	for _, target := range targets {
+		err := cmd.client.ResolveConflicts(ctx, target, depth, func(context.Context, client.ConflictDescription) (wc.ConflictChoice, error) {
+			return wc.ConflictWorking, nil
+		})
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil {
+			cmd.flushStdout()
+			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
+		}
+	}
+	return nil
 }
 
 func (cmd *command) resolveAutomatic(ctx context.Context, targets []string, acceptValue string, depth svn.Depth, mustExist bool) error {
