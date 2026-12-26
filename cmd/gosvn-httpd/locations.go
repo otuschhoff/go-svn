@@ -145,11 +145,20 @@ func buildLocationPolicy(loc location, verify func(string, string) bool, groupLo
 }
 
 // groupLoaderKey normalizes path separators and redundant "." segments without
-// collapsing ".." so symlinked parent paths (e.g. /cfg/link/../groups vs
-// /cfg/groups) do not collide on the same reloader.
+// collapsing ".." (which may traverse symlinks) or flattening a leading
+// volume / UNC prefix (e.g. //server/share/groups vs /server/share/groups).
 func groupLoaderKey(filePath string) string {
-	slash := filepath.ToSlash(filePath)
-	leadingSlash := strings.HasPrefix(slash, "/")
+	vol := filepath.VolumeName(filePath)
+	prefix := filepath.ToSlash(vol)
+	slash := filepath.ToSlash(filePath[len(vol):])
+	switch {
+	case prefix == "" && strings.HasPrefix(slash, "//"):
+		prefix = "//"
+		slash = strings.TrimLeft(slash, "/")
+	case strings.HasPrefix(slash, "/"):
+		prefix += "/"
+		slash = strings.TrimLeft(slash, "/")
+	}
 	var parts []string
 	for part := range strings.SplitSeq(slash, "/") {
 		if part == "" || part == "." {
@@ -157,11 +166,7 @@ func groupLoaderKey(filePath string) string {
 		}
 		parts = append(parts, part)
 	}
-	joined := strings.Join(parts, "/")
-	if leadingSlash {
-		return "/" + joined
-	}
-	return joined
+	return prefix + strings.Join(parts, "/")
 }
 
 const (

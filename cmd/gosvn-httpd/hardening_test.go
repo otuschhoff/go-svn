@@ -127,4 +127,11 @@ func TestGroupLocationsShareSingleReloaderPerFile(t *testing.T) {
 	if !p2.GroupFallback("bob") || p2.GroupFallback("alice") {
 		t.Fatal("unexpected ops membership")
 	}
+	// UNC-style //server/share/groups must remain distinct from rooted /server/share/groups.
+	if unc, rooted := groupLoaderKey("//server/share/groups"), groupLoaderKey("/server/share/groups"); unc == rooted {
+		t.Fatalf("UNC key %q collided with rooted key %q", unc, rooted)
+	}
+	if a, b := groupLoaderKey("//server/share/./groups"), groupLoaderKey("//server/share//groups"); a != b {
+		t.Fatalf("equivalent UNC keys differed: %q vs %q", a, b)
+	}
 }
