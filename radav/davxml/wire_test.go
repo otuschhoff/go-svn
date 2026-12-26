@@ -123,7 +123,7 @@ func TestColonEscapeReaderChunkSizesAndOutputCap(t *testing.T) {
 			Text    string `xml:",chardata"`
 		} `xml:",any"`
 	}
-	if err := oneByteDec.Decode(&parsed); err != nil {
+	if err = oneByteDec.Decode(&parsed); err != nil {
 		t.Fatalf("OneByteReader XML decode: %v", err)
 	}
 	if len(parsed.Items) != 3 ||
@@ -135,14 +135,14 @@ func TestColonEscapeReaderChunkSizesAndOutputCap(t *testing.T) {
 	}
 
 	// Zero-length Read must be a safe no-op.
-	if n, err := (&colonEscapeReader{src: payload, maxOut: 64}).Read(nil); n != 0 || err != nil {
-		t.Fatalf("Read(nil) = (%d, %v), want (0, nil)", n, err)
+	if n, nilErr := (&colonEscapeReader{src: payload, maxOut: 64}).Read(nil); n != 0 || nilErr != nil {
+		t.Fatalf("Read(nil) = (%d, %v), want (0, nil)", n, nilErr)
 	}
 
 	// Tight maxOut cap rejects expansion immediately.
 	capped := &colonEscapeReader{src: []byte(`<C:a:b:c:d:e:f>x</C:a:b:c:d:e:f>`), maxOut: 24}
-	if _, err := io.ReadAll(capped); !errors.Is(err, ErrPropertyXMLTooLarge) {
-		t.Fatalf("small maxOut error = %v, want ErrPropertyXMLTooLarge", err)
+	if _, capErr := io.ReadAll(capped); !errors.Is(capErr, ErrPropertyXMLTooLarge) {
+		t.Fatalf("small maxOut error = %v, want ErrPropertyXMLTooLarge", capErr)
 	}
 
 	// End-to-end PropertyDecoder cap: ~10.5 MiB input of ":a" segments would
@@ -160,8 +160,27 @@ func TestColonEscapeReaderChunkSizesAndOutputCap(t *testing.T) {
 	}
 	hostile.WriteString(`/></D:prop>`)
 	var sink struct{}
-	if err := PropertyDecoder(hostile.Bytes()).Decode(&sink); !errors.Is(err, ErrPropertyXMLTooLarge) {
+	if err = PropertyDecoder(hostile.Bytes()).Decode(&sink); !errors.Is(err, ErrPropertyXMLTooLarge) {
 		t.Fatalf("PropertyDecoder hostile expansion = %v, want ErrPropertyXMLTooLarge", err)
+	}
+
+	// Regression guard against O(N^2) rescanning on small Read buffers:
+	// a 128 KiB colon-free local segment inside a multiply-qualified tag read
+	// 1 byte at a time must complete in linear time and match full-buffer output.
+	longSeg := strings.Repeat("x", 128<<10)
+	longTagXML := []byte(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:first:` + longSeg + `:last>ok</C:first:` + longSeg + `:last></D:prop>`)
+	oneByteAll, err := io.ReadAll(iotest.OneByteReader(&colonEscapeReader{src: longTagXML, maxOut: MaxPropertyDecoderOutputBytes}))
+	if err != nil {
+		t.Fatalf("OneByteReader long local segment: %v", err)
+	}
+	var longDoc struct {
+		Items []struct {
+			XMLName xml.Name
+			Text    string `xml:",chardata"`
+		} `xml:",any"`
+	}
+	if unmarshalErr := xml.Unmarshal(oneByteAll, &longDoc); unmarshalErr != nil || len(longDoc.Items) != 1 || PropertyName(longDoc.Items[0].XMLName) != "first:"+longSeg+":last" || longDoc.Items[0].Text != "ok" {
+		t.Fatalf("long local segment decode err=%v items=%d", unmarshalErr, len(longDoc.Items))
 	}
 }
 

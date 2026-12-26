@@ -162,6 +162,29 @@ func (session *Session) URL() string {
 	return session.url
 }
 
+// normalizeURLPath unescapes an HTTP URL path and verifies that the full path
+// (including any repository root prefix) contains no NUL bytes, "." or ".."
+// segments, or empty "//" segments, returning the slash-trimmed "/seg1/seg2"
+// form (or "" for "/" or "").
+//
+// Validating both full paths prevents parent/NUL segments from bypassing
+// confinement when an HTTPv1 server omits SVN-Repository-Root on OPTIONS and
+// discovery defaults RepositoryRoot to the session URL itself.
+func normalizeURLPath(escapedPath string) (string, bool) {
+	decoded, err := url.PathUnescape(escapedPath)
+	if err != nil || strings.Contains(decoded, "//") {
+		return "", false
+	}
+	if decoded != "" && decoded[0] != '/' {
+		return "", false
+	}
+	trimmed := strings.TrimSuffix(decoded, "/")
+	if !isSafeCanonicalRelpath(strings.TrimPrefix(trimmed, "/")) {
+		return "", false
+	}
+	return trimmed, true
+}
+
 func (session *Session) repositoryRelpath(rawURL string) (string, error) {
 	redacted := ra.RedactURL(rawURL)
 	// Reject raw '?' or '#' on the unparsed URL too because url.Parse drops a
@@ -174,26 +197,19 @@ func (session *Session) repositoryRelpath(rawURL string) (string, error) {
 	if err != nil || rootErr != nil || canonicalOrigin(parsed) == "" || canonicalOrigin(parsed) != canonicalOrigin(root) || parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
 	}
-	decodedRoot, rootEscErr := url.PathUnescape(root.EscapedPath())
-	decodedPath, pathEscErr := url.PathUnescape(parsed.EscapedPath())
-	if rootEscErr != nil || pathEscErr != nil || strings.Contains(decodedPath, "//") {
+	trimmedRoot, rootOK := normalizeURLPath(root.EscapedPath())
+	trimmedPath, pathOK := normalizeURLPath(parsed.EscapedPath())
+	if !rootOK || !pathOK {
 		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
 	}
-	trimmedRoot := strings.TrimSuffix(decodedRoot, "/")
-	trimmedPath := strings.TrimSuffix(decodedPath, "/")
-	var rel string
 	switch {
 	case trimmedPath == trimmedRoot:
-		rel = ""
+		return "", nil
 	case strings.HasPrefix(trimmedPath, trimmedRoot+"/"):
-		rel = trimmedPath[len(trimmedRoot)+1:]
+		return trimmedPath[len(trimmedRoot)+1:], nil
 	default:
 		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
 	}
-	if !isSafeCanonicalRelpath(rel) {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
-	}
-	return rel, nil
 }
 
 // Reparent moves the session anchor within the same repository.
@@ -353,6 +369,12 @@ func (session *Session) Stat(ctx context.Context, name string, revision svn.Revn
 	return direntFromProperties(path.Base(strings.TrimSuffix(name, "/")), successfulProperties(responses[0]))
 }
 
+// maxInitialGetDirCap bounds upfront Dirent slice capacity derived from an
+// untrusted PROPFIND multistatus response count so millions of empty
+// <D:response/> elements cannot trigger a multi-hundred-MiB allocation before
+// the first child entry is validated.
+const maxInitialGetDirCap = 256
+
 // GetDir returns sorted children, the resolved revision and the directory properties.
 func (session *Session) GetDir(ctx context.Context, name string, revision svn.Revnum, fields svn.DirentFields) ([]svn.Dirent, svn.Revnum, svn.Props, error) {
 	var err error
@@ -372,7 +394,7 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 		return nil, svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFound, name)
 	}
 	resourcePath := responsePath(resource)
-	entries := make([]svn.Dirent, 0, max(0, len(responses)-1))
+	entries := make([]svn.Dirent, 0, min(max(0, len(responses)-1), maxInitialGetDirCap))
 	var props svn.Props
 	for _, response := range responses {
 		properties := successfulProperties(response)

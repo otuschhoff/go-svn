@@ -208,17 +208,19 @@ func (r *colonEscapeReader) emitBytes(dst, chunk []byte) (int, error) {
 }
 
 func (r *colonEscapeReader) stepTagLocal(dst []byte) (int, error) {
-	tagRem := r.src[:r.inTagRest]
-	colon := bytes.IndexByte(tagRem, ':')
+	// Bound the search slice to len(dst) so small Read buffers never rescan a
+	// long colon-free local segment quadratically across calls.
+	window := r.src[:min(r.inTagRest, len(dst))]
+	colon := bytes.IndexByte(window, ':')
 	if colon == 0 {
 		r.src = r.src[1:]
 		r.inTagRest--
 		r.pending = propertyColonEscape
 		return 0, nil
 	}
-	span := tagRem
+	span := window
 	if colon > 0 {
-		span = tagRem[:colon]
+		span = window[:colon]
 	}
 	copied, err := r.emitBytes(dst, span)
 	r.src = r.src[copied:]
