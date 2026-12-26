@@ -75,28 +75,31 @@ func RedactURLPassword(raw string) string {
 	if sep := strings.IndexAny(rest, urlAuthorityEnd); sep >= 0 {
 		authority, tail = rest[:sep], rest[sep:]
 	}
-	user, afterColon, hasColon := strings.Cut(authority, ":")
-	if !hasColon {
+	if strings.HasPrefix(authority, "[") {
 		return raw
 	}
 	isSVNScheme := scheme == "svn" || strings.HasPrefix(scheme, "svn+")
-	// In svn:// and svn+*:// URLs, Locator.requestPath delimits authority by '/'
-	// only. When ':' precedes '?' or '#', mask through the last '@' before '/'
-	// so passwords combining '@', '?', and '#' are never partially leaked.
-	if isSVNScheme && tail != "" && tail[0] != '/' {
-		return redactBeforeSlash(scheme, rest, user, raw)
-	}
 	// Split on the LAST '@' (RFC 3986 §3.2) so passwords containing '@' are fully masked.
 	if at := strings.LastIndexByte(authority, urlAuthorityUserSep); at >= 0 {
-		u, _, hasPass := strings.Cut(authority[:at], ":")
+		user, _, hasPass := strings.Cut(authority[:at], ":")
 		if !hasPass {
 			return raw
 		}
-		return scheme + urlSchemeSep + u + redactedPassMask + authority[at+1:] + tail
+		// In svn:// and svn+*:// URLs, Locator.requestPath delimits authority by '/'
+		// only, so a password combining '@' with '?' or '#' must be masked through
+		// the last '@' before '/'.
+		if isSVNScheme && tail != "" && tail[0] != '/' {
+			return redactBeforeSlash(scheme, rest, user, raw)
+		}
+		return scheme + urlSchemeSep + user + redactedPassMask + authority[at+1:] + tail
 	}
-	// For non-svn schemes with unencoded '?' or '#' before '/' (excluding host:port),
-	// conservatively mask through the last '@' before '/'.
-	if tail == "" || tail[0] == '/' || isDecimalPort(afterColon) {
+	// No '@' before '/', '?', or '#': conservatively mask ambiguous credentials
+	// containing unencoded '?' or '#' before '@' (excluding host:port on non-svn).
+	if tail == "" || tail[0] == '/' {
+		return raw
+	}
+	user, afterColon, hasColon := strings.Cut(authority, ":")
+	if !hasColon || (!isSVNScheme && isDecimalPort(afterColon)) {
 		return raw
 	}
 	return redactBeforeSlash(scheme, rest, user, raw)

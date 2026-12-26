@@ -34,6 +34,12 @@ func TestRedactURLPasswordRFC3986Conformity(t *testing.T) {
 		{"svn_numeric_password_with_question_mark", "svn://alice:1234?56@host/missing", "svn://alice:xxxxx@host/missing"},
 		{"svn_password_with_question_mark_no_path", "svn://alice:s3cr?et@host", "svn://alice:xxxxx@host"},
 		{"http_password_with_question_mark", "http://alice:s3cr?et@host/repo", "http://alice:xxxxx@host/repo"},
+		{"ipv6_query_with_at_unchanged", "http://[::1]?x=a@b", "http://[::1]?x=a@b"},
+		{"ipv6_port_query_with_at_unchanged", "http://[2001:db8::1]:8080?x=a@b", "http://[2001:db8::1]:8080?x=a@b"},
+		{"svn_ipv6_query_with_at_unchanged", "svn://[::1]?x=a@b", "svn://[::1]?x=a@b"},
+		{"svn_ipv6_user_only_query_with_at_unchanged", "svn://alice@[::1]?x=a@b", "svn://alice@[::1]?x=a@b"},
+		{"ipv6_with_password_and_query", "http://alice:s3cr3t@[::1]:8080?x=y@z", "http://alice:xxxxx@[::1]:8080?x=y@z"},
+		{"svn_ipv6_with_ambiguous_password", "svn://alice:p@ss?word@[::1]:3690/repo", "svn://alice:xxxxx@[::1]:3690/repo"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
