@@ -10,9 +10,6 @@ func RelpathIsCanonical(value string) bool {
 	return isCanonicalComponents(value, false)
 }
 
-// RelpathIsRoot reports whether value is the empty relative path.
-func RelpathIsRoot(value string) bool { return value == "" }
-
 // RelpathJoin appends components as relative paths even if they start with a slash.
 func RelpathJoin(base string, components ...string) string {
 	result := RelpathCanonicalize(base)
@@ -54,16 +51,4 @@ func RelpathIsAncestor(parent, child string) bool {
 func RelpathIsChild(parent, child string) (string, bool) {
 	remainder, ok := RelpathSkipAncestor(parent, child)
 	return remainder, ok && remainder != ""
-}
-
-// RelpathLongestAncestor returns the longest common sequence of initial path components.
-func RelpathLongestAncestor(first, second string) string {
-	return longestAncestor(RelpathCanonicalize(first), RelpathCanonicalize(second), RelpathDirname, func(string, string) bool { return true })
-}
-
-// RelpathCondense returns the shared relative path and the remaining suffixes.
-// If removeRedundant is set, targets below another target are omitted.
-func RelpathCondense(targets []string, removeRedundant bool) (string, []string, error) {
-	common, condensed := condense(targets, RelpathCanonicalize, RelpathLongestAncestor, RelpathSkipAncestor, removeRedundant)
-	return common, condensed, nil
 }

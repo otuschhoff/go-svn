@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -494,9 +492,4 @@ func formatKeywordDate(value time.Time, layout string) string {
 		return ""
 	}
 	return value.Format(layout)
-}
-
-// KeywordNames returns the enabled keyword spellings in sorted order.
-func KeywordNames(values KeywordValues) []string {
-	return slices.Sorted(maps.Keys(values))
 }

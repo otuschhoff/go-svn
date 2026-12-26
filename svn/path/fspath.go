@@ -10,9 +10,6 @@ func FspathIsCanonical(value string) bool {
 	return isCanonicalComponents(value, true)
 }
 
-// FspathIsRoot reports whether value is the repository root "/".
-func FspathIsRoot(value string) bool { return value == "/" }
-
 // FspathJoin appends components to a repository path, ignoring leading slashes on components.
 func FspathJoin(base string, components ...string) string {
 	result := FspathCanonicalize(base)
@@ -20,23 +17,6 @@ func FspathJoin(base string, components ...string) string {
 		result = joinCanonical(result, RelpathCanonicalize(component))
 	}
 	return FspathCanonicalize(result)
-}
-
-// FspathDirname returns the canonical parent repository path, or "/" for the root.
-func FspathDirname(value string) string {
-	directory, _ := splitPath(FspathCanonicalize(value), "/")
-	return directory
-}
-
-// FspathBasename returns the last repository path component, or an empty string for the root.
-func FspathBasename(value string) string {
-	_, basename := splitPath(FspathCanonicalize(value), "/")
-	return basename
-}
-
-// FspathSplit returns the canonical parent repository path and final component.
-func FspathSplit(value string) (string, string) {
-	return splitPath(FspathCanonicalize(value), "/")
 }
 
 // FspathSkipAncestor returns the path from parent to child if child is at or below parent.
@@ -54,16 +34,4 @@ func FspathIsAncestor(parent, child string) bool {
 func FspathIsChild(parent, child string) (string, bool) {
 	remainder, ok := FspathSkipAncestor(parent, child)
 	return remainder, ok && remainder != ""
-}
-
-// FspathLongestAncestor returns the deepest repository path shared by both paths.
-func FspathLongestAncestor(first, second string) string {
-	return longestAncestor(FspathCanonicalize(first), FspathCanonicalize(second), FspathDirname, func(string, string) bool { return true })
-}
-
-// FspathCondense returns the common repository path and targets relative to it.
-// If removeRedundant is set, targets below another target are omitted.
-func FspathCondense(targets []string, removeRedundant bool) (string, []string, error) {
-	common, condensed := condense(targets, FspathCanonicalize, FspathLongestAncestor, FspathSkipAncestor, removeRedundant)
-	return common, condensed, nil
 }

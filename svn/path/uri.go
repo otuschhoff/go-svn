@@ -148,13 +148,6 @@ func URILongestAncestor(first, second string) string {
 	return longestAncestor(first, second, URIDirname, func(a, b string) bool { return uriRoot(a) == uriRoot(b) })
 }
 
-// URICondense returns the common URI and decoded relative paths when possible.
-// If removeRedundant is set, targets below another target are omitted.
-func URICondense(targets []string, removeRedundant bool) (string, []string, error) {
-	common, condensed := condense(targets, URICanonicalize, URILongestAncestor, URISkipAncestor, removeRedundant)
-	return common, condensed, nil
-}
-
 //nolint:gochecknoglobals // immutable RFC 3986 Subversion URI safe-byte lookup table
 var uriSafeTable = buildURISafeTable()
 

@@ -112,12 +112,6 @@ type OpenOptions struct {
 	RepCacheDriver string
 }
 
-// OpenWithCache opens an FSFS repository sharing cache across handles.
-// If cache is nil, OpenWithCache behaves like Open.
-func OpenWithCache(ctx context.Context, repositoryPath string, cache *fsfs.Cache) (*Repository, error) {
-	return OpenWithOptions(ctx, repositoryPath, OpenOptions{Cache: cache})
-}
-
 // OpenWithOptions opens a repository with explicit FSFS cache and rep-cache
 // SQLite driver settings. When opts is zero, OpenWithOptions behaves like Open.
 func OpenWithOptions(ctx context.Context, repositoryPath string, opts OpenOptions) (*Repository, error) {
@@ -1127,12 +1121,4 @@ func ReadFile(ctx context.Context, root fs.Root, nodePath string) ([]byte, error
 		return nil, err
 	}
 	return dst.buf.Bytes(), nil
-}
-
-// CopyFile streams the contents of a file in root to writer.
-func CopyFile(ctx context.Context, root fs.Root, nodePath string, writer io.Writer) error {
-	if root == nil || writer == nil {
-		return svn.ErrIncorrectParams
-	}
-	return root.FileContents(ctx, nodePath, writer)
 }

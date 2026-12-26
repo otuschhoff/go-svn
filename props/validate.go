@@ -174,12 +174,6 @@ func isNameStart(value byte) bool {
 	return value >= 'A' && value <= 'Z' || value >= 'a' && value <= 'z' || value == ':' || value == '_'
 }
 
-// Validate checks a property name, node kind and value without retaining the canonical value.
-func Validate(name string, value []byte, kind svn.NodeKind) error {
-	_, err := Canonicalize(name, value, kind)
-	return err
-}
-
 // IsBinaryMIMEType reports whether Subversion treats a valid MIME type as binary.
 func IsBinaryMIMEType(value string) bool {
 	value = strings.TrimSpace(value)

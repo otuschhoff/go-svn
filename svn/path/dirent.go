@@ -108,13 +108,6 @@ func DirentDirname(value string) string {
 	return directory
 }
 
-// DirentBasename returns the last local path component, or an empty string for a root.
-func DirentBasename(value string) string {
-	value = DirentCanonicalize(value)
-	_, basename := splitPath(value, direntRoot(value))
-	return basename
-}
-
 // DirentSplit returns the canonical local directory and final component.
 func DirentSplit(value string) (string, string) {
 	value = DirentCanonicalize(value)

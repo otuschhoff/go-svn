@@ -469,15 +469,6 @@ func Diff(from, to Mergeinfo, considerInheritance bool) (Mergeinfo, Mergeinfo) {
 	return Remove(to, from, considerInheritance), Remove(from, to, considerInheritance)
 }
 
-// ReverseMergeinfo applies Reverse to every path.
-func ReverseMergeinfo(info Mergeinfo) Mergeinfo {
-	result := make(Mergeinfo, len(info))
-	for path, ranges := range info {
-		result[path] = Reverse(ranges)
-	}
-	return result
-}
-
 // InheritableMergeinfo applies Inheritable to every path and drops empty results.
 func InheritableMergeinfo(info Mergeinfo) Mergeinfo {
 	result := make(Mergeinfo)
