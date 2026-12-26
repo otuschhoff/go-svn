@@ -33,9 +33,10 @@ const (
 	// maxFailureResponseItems bounds total wire items decoded for a failure
 	// response (outer list + 5 items per error tuple), stopping floods during decode.
 	maxFailureResponseItems = 1 + maxFailureChainDepth*16
-	// maxFailureResponseBytes bounds aggregate string payload bytes decoded
-	// for a single failure response.
-	maxFailureResponseBytes = 1 << 20
+	// maxFailureResponseBytes accommodates up to 16 MiB hook stderr diagnostics
+	// (matching repos.maxHookOutputBytes) plus wrapper/source strings while
+	// keeping failure payloads well below maxClientResponseBytes.
+	maxFailureResponseBytes = 18 << 20
 	// maxFailureExcerptBytes bounds each server error excerpt copied into a
 	// truncation diagnostic so huge wire messages cannot amplify memory use.
 	maxFailureExcerptBytes = 256
@@ -255,6 +256,7 @@ func (conn *connection) write(item Item) error {
 func (conn *connection) readResponse() ([]Item, error) {
 	status, payload, err := conn.reader.decodeResponse(maxFailureResponseItems, maxFailureResponseBytes)
 	if err != nil {
+		_ = conn.closeStream()
 		return nil, err
 	}
 	switch status {

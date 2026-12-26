@@ -169,6 +169,45 @@ func (decoder *Decoder) decodeResponse(failureItems, failureBytes int) (_ string
 	if first != '(' {
 		return "", nil, malformed("invalid command response")
 	}
+	return decoder.decodeResponseBody(failureItems, failureBytes)
+}
+
+// decodeResponseOrDone reads either the bare word "done" or a
+// ( status ( payload... ) ) response tuple, applying failureItems/failureBytes
+// only to non-success payloads so large success replies keep the wire limit.
+func (decoder *Decoder) decodeResponseOrDone(failureItems, failureBytes int) (_ string, _ []Item, _ bool, resultErr error) {
+	if decoder == nil || decoder.reader == nil {
+		return "", nil, false, svn.ErrIncorrectParams
+	}
+	decoder.resetLimit()
+	defer func() {
+		decoder.itemsLeft, decoder.bytesLeft = -1, -1
+		resultErr = decoder.mapLimitEOF(resultErr)
+	}()
+	decoder.itemsLeft, decoder.bytesLeft = -1, -1
+
+	first, err := decoder.readNonWhitespace()
+	if err != nil {
+		return "", nil, false, err
+	}
+	if isAlpha(first) {
+		word, wordErr := decoder.decodeWord(first)
+		if wordErr != nil {
+			return "", nil, false, wordErr
+		}
+		if word.Word != "done" {
+			return "", nil, false, malformed("invalid command response")
+		}
+		return "", nil, true, nil
+	}
+	if first != '(' {
+		return "", nil, false, malformed("invalid command response")
+	}
+	status, payload, err := decoder.decodeResponseBody(failureItems, failureBytes)
+	return status, payload, false, err
+}
+
+func (decoder *Decoder) decodeResponseBody(failureItems, failureBytes int) (string, []Item, error) {
 	statusFirst, err := decoder.readNonWhitespace()
 	if err != nil {
 		return "", nil, malformedCause(err, "unterminated list")

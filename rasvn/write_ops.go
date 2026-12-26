@@ -68,22 +68,22 @@ func (conn *connection) lockBatch(ctx context.Context, command string, paths []s
 func (conn *connection) readLockResults(command string, paths []string) ([]lockResult, error) {
 	results := make([]lockResult, 0, len(paths))
 	for {
-		item, err := conn.reader.DecodeLimited(maxFailureResponseItems, maxFailureResponseBytes)
+		status, args, done, err := conn.reader.decodeResponseOrDone(maxFailureResponseItems, maxFailureResponseBytes)
 		if err != nil {
+			_ = conn.closeStream()
 			return nil, err
 		}
-		if item.Kind == WordKind && item.Word == "done" {
+		if done {
 			break
 		}
-		if len(results) >= len(paths) || item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[1].Kind != ListKind {
+		if len(results) >= len(paths) {
 			return nil, malformed("invalid %s response", command)
 		}
 		result := lockResult{path: paths[len(results)]}
-		status, args := item.List[0].Word, item.List[1].List
 		switch {
-		case status == "failure":
+		case status == wireStatusFailure:
 			result.err = decodeFailure(args)
-		case status != "success":
+		case status != wireStatusSuccess:
 			return nil, malformed("invalid %s status %q", command, status)
 		case command == "lock-many":
 			result.lock, result.err = parseLock(args)

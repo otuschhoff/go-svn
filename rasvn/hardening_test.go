@@ -548,6 +548,7 @@ type repeatingFailureReader struct {
 	entry   []byte
 	pos     int
 	written int64
+	closed  bool
 }
 
 func (r *repeatingFailureReader) Read(p []byte) (int, error) {
@@ -567,21 +568,102 @@ func (r *repeatingFailureReader) Read(p []byte) (int, error) {
 }
 
 func (r *repeatingFailureReader) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
-func (r *repeatingFailureReader) Close() error              { return nil }
+func (r *repeatingFailureReader) Close() error {
+	r.closed = true
+	return nil
+}
 
 func TestReadResponseBoundsFailureDecode(t *testing.T) {
 	t.Parallel()
-	stream := &repeatingFailureReader{
-		prefix: []byte("( failure ( "),
-		entry:  []byte("( 160013 1:e 0: 0 ) "),
-	}
-	conn := newConnection(stream, nil, "", "", false)
-	_, err := conn.readResponse()
-	if !errors.Is(err, svn.ErrRASvnMalformedData) {
-		t.Fatalf("readResponse(flooded failure) = %v, want ErrRASvnMalformedData", err)
-	}
-	// Decoder must abort well before reading anywhere near maxClientResponseBytes.
-	if stream.written > 64<<10 {
-		t.Fatalf("readResponse read %d bytes from flooded failure stream, want <= 64 KiB", stream.written)
-	}
+	t.Run("aborts_flood_and_closes_stream", func(t *testing.T) {
+		t.Parallel()
+		stream := &repeatingFailureReader{
+			prefix: []byte("( failure ( "),
+			entry:  []byte("( 160013 1:e 0: 0 ) "),
+		}
+		conn := newConnection(stream, nil, "", "", false)
+		_, err := conn.readResponse()
+		if !errors.Is(err, svn.ErrRASvnMalformedData) {
+			t.Fatalf("readResponse(flooded failure) = %v, want ErrRASvnMalformedData", err)
+		}
+		// Decoder must abort well before reading anywhere near maxClientResponseBytes.
+		if stream.written > 64<<10 {
+			t.Fatalf("readResponse read %d bytes from flooded failure stream, want <= 64 KiB", stream.written)
+		}
+		if !stream.closed {
+			t.Fatal("stream was not closed after failure-budget decode abort")
+		}
+		if _, cmdErr := conn.command(t.Context(), "get-latest-rev"); !errors.Is(cmdErr, svn.ErrRASvnConnectionClosed) {
+			t.Fatalf("subsequent command after decode abort = %v, want ErrRASvnConnectionClosed", cmdErr)
+		}
+	})
+
+	t.Run("allows_large_hook_diagnostic", func(t *testing.T) {
+		t.Parallel()
+		hookMsg := bytes.Repeat([]byte("h"), 2<<20)
+		var wire bytes.Buffer
+		enc := NewEncoder(&wire)
+		if err := enc.write(List(
+			Word(wireStatusFailure),
+			List(List(Number(uint64(svn.ErrReposHookFailure)), String(hookMsg), String(nil), Number(0))),
+		)); err != nil {
+			t.Fatal(err)
+		}
+		conn := newConnection(&bufferStream{&wire}, nil, "", "", false)
+		_, err := conn.readResponse()
+		if !errors.Is(err, svn.ErrReposHookFailure) {
+			t.Fatalf("readResponse(2 MiB hook failure) = %v, want ErrReposHookFailure", err)
+		}
+	})
+}
+
+func TestReadLockResultsBudgetsAndCloseOnError(t *testing.T) {
+	t.Parallel()
+	t.Run("large_success_comment_passes", func(t *testing.T) {
+		t.Parallel()
+		comment := bytes.Repeat([]byte("c"), 2<<20)
+		var wire bytes.Buffer
+		enc := NewEncoder(&wire)
+		lockTuple := List(
+			String([]byte("file.txt")),
+			String([]byte("opaquelocktoken:1")),
+			String([]byte("alice")),
+			List(String(comment)),
+			String([]byte("2026-01-01T00:00:00.000000Z")),
+			List(),
+		)
+		if err := enc.write(List(Word(wireStatusSuccess), lockTuple)); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.write(Word("done")); err != nil {
+			t.Fatal(err)
+		}
+		conn := newConnection(&bufferStream{&wire}, nil, "", "", false)
+		results, err := conn.readLockResults("lock-many", []string{"file.txt"})
+		if err != nil {
+			t.Fatalf("readLockResults(2 MiB comment) = %v, want nil", err)
+		}
+		if len(results) != 1 || results[0].err != nil || results[0].lock == nil || len(results[0].lock.Comment) != len(comment) {
+			t.Fatalf("unexpected lock result: %+v", results)
+		}
+	})
+
+	t.Run("flooded_failure_aborts_and_closes_stream", func(t *testing.T) {
+		t.Parallel()
+		stream := &repeatingFailureReader{
+			prefix: []byte("( failure ( "),
+			entry:  []byte("( 160013 1:e 0: 0 ) "),
+		}
+		conn := newConnection(stream, nil, "", "", false)
+		_, err := conn.readLockResults("lock-many", []string{"file.txt"})
+		if !errors.Is(err, svn.ErrRASvnMalformedData) {
+			t.Fatalf("readLockResults(flooded failure) = %v, want ErrRASvnMalformedData", err)
+		}
+		if !stream.closed {
+			t.Fatal("stream was not closed after lock failure-budget decode abort")
+		}
+		if _, cmdErr := conn.command(t.Context(), "get-latest-rev"); !errors.Is(cmdErr, svn.ErrRASvnConnectionClosed) {
+			t.Fatalf("subsequent command after lock decode abort = %v, want ErrRASvnConnectionClosed", cmdErr)
+		}
+	})
 }
