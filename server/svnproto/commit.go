@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
@@ -236,14 +235,11 @@ func (e *commitEditor) CloseEdit(ctx context.Context) error {
 	return err
 }
 
-// libsvn_repos/commit.c: out_of_date, check_authz. Translate before
+// libsvn_repos/commit.c: check_authz. Translate before
 // DriveEditor writes the failure, including errors on nested batons.
-func editError(err error, kind string) error {
+func editError(err error) error {
 	if err == nil {
 		return nil
-	}
-	if errors.Is(err, svn.ErrFSOutOfDate) {
-		return staleError(err, kind)
 	}
 	if errors.Is(err, svn.ErrAuthzUnwritable) {
 		return svn.NewError(svn.ErrAuthzUnwritable, "Access denied")
@@ -252,20 +248,6 @@ func editError(err error, kind string) error {
 		return svn.NewError(svn.ErrAuthzUnreadable, "Access denied")
 	}
 	return err
-}
-
-func staleError(err error, kind string) error {
-	path := strings.TrimPrefix(err.Error(), svn.ErrFSOutOfDate.Error()+": ")
-	if stale, ok := errors.AsType[*repos.StaleNodeError](err); ok {
-		path = stale.Path
-		switch stale.Kind { //nolint:exhaustive // Other kinds keep the label of the edited node.
-		case svn.NodeDir:
-			kind = "Directory "
-		case svn.NodeFile:
-			kind = "File "
-		}
-	}
-	return svn.NewError(svn.ErrFSTxnOutOfDate, fmt.Sprintf("%s'%s' is out of date", kind, path))
 }
 
 type (
@@ -280,7 +262,7 @@ func (d commitDir) AddDirectory(ctx context.Context, name string, src *delta.Cop
 	}
 	child, err := d.DirEditor.AddDirectory(ctx, name, src)
 	if err != nil || child == nil {
-		return nil, editError(err, "Directory ")
+		return nil, editError(err)
 	}
 	return commitDir{child}, nil
 }
@@ -292,7 +274,7 @@ func (d commitDir) OpenDirectory(ctx context.Context, name string, rev svn.Revnu
 	}
 	child, err := d.DirEditor.OpenDirectory(ctx, name, rev)
 	if err != nil || child == nil {
-		return nil, editError(err, "Directory ")
+		return nil, editError(err)
 	}
 	return commitDir{child}, nil
 }
@@ -304,7 +286,7 @@ func (d commitDir) AddFile(ctx context.Context, name string, src *delta.CopySour
 	}
 	file, err := d.DirEditor.AddFile(ctx, name, src)
 	if err != nil || file == nil {
-		return nil, editError(err, "File ")
+		return nil, editError(err)
 	}
 	return commitFileEditor{file}, nil
 }
@@ -316,7 +298,7 @@ func (d commitDir) OpenFile(ctx context.Context, name string, rev svn.Revnum) (d
 	}
 	file, err := d.DirEditor.OpenFile(ctx, name, rev)
 	if err != nil || file == nil {
-		return nil, editError(err, "File ")
+		return nil, editError(err)
 	}
 	return commitFileEditor{file}, nil
 }
@@ -326,24 +308,24 @@ func (d commitDir) DeleteEntry(ctx context.Context, name string, rev svn.Revnum)
 	if err != nil {
 		return err
 	}
-	return editError(d.DirEditor.DeleteEntry(ctx, name, rev), "")
+	return editError(d.DirEditor.DeleteEntry(ctx, name, rev))
 }
 
 func (d commitDir) ChangeProp(ctx context.Context, name string, value []byte) error {
 	if err := repos.ValidateWriteProp(name, value); err != nil {
 		return err
 	}
-	return editError(d.DirEditor.ChangeProp(ctx, name, value), "Directory ")
+	return editError(d.DirEditor.ChangeProp(ctx, name, value))
 }
 
 func (f commitFileEditor) ChangeProp(ctx context.Context, name string, value []byte) error {
 	if err := repos.ValidateWriteProp(name, value); err != nil {
 		return err
 	}
-	return editError(f.FileEditor.ChangeProp(ctx, name, value), "File ")
+	return editError(f.FileEditor.ChangeProp(ctx, name, value))
 }
 
 func (f commitFileEditor) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
 	h, err := f.FileEditor.ApplyTextDelta(ctx, base)
-	return h, editError(err, "File ")
+	return h, editError(err)
 }

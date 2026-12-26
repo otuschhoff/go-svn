@@ -55,6 +55,7 @@ type commitDir struct {
 	nodePath     string
 	base         svn.Revnum
 	checkedWrite bool
+	copied       bool // or below a copied directory
 }
 
 type commitFile struct {
@@ -363,7 +364,7 @@ func (directory *commitDir) DeleteEntry(ctx context.Context, name string, revisi
 		return err
 	}
 	if kind == svn.NodeNone {
-		return svn.NewError(svn.ErrFSOutOfDate, nodePath)
+		return outOfDate(nodePath, kind)
 	}
 	if err := directory.editor.checkOutOfDate(ctx, nodePath, revision); err != nil {
 		return err
@@ -390,6 +391,13 @@ func (directory *commitDir) add(ctx context.Context, nodePath string, source *de
 			return editor.root.MakeDir(ctx, nodePath)
 		}
 		return editor.root.MakeFile(ctx, nodePath)
+	}
+	kind, err := editor.root.CheckPath(ctx, nodePath)
+	if err != nil {
+		return err
+	}
+	if kind != svn.NodeNone && !directory.copied {
+		return outOfDate(nodePath, kind)
 	}
 	sourcePath, err := editor.copySourcePath(source.Path)
 	if err != nil {
@@ -449,7 +457,7 @@ func (directory *commitDir) AddDirectory(ctx context.Context, name string, sourc
 		return nil, err
 	}
 	directory.editor.added[nodePath] = true
-	return &commitDir{editor: directory.editor, nodePath: nodePath, base: svn.InvalidRevnum, checkedWrite: true}, nil
+	return &commitDir{editor: directory.editor, nodePath: nodePath, base: svn.InvalidRevnum, checkedWrite: true, copied: source != nil}, nil
 }
 
 func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revision svn.Revnum) (delta.DirEditor, error) {
@@ -467,7 +475,7 @@ func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revi
 	if kind != svn.NodeDir {
 		return nil, svn.NewError(svn.ErrFSNotDirectory, nodePath)
 	}
-	return &commitDir{editor: directory.editor, nodePath: nodePath, base: revision}, nil
+	return &commitDir{editor: directory.editor, nodePath: nodePath, base: revision, copied: directory.copied}, nil
 }
 
 func (directory *commitDir) ChangeProp(ctx context.Context, name string, value []byte) error {
@@ -597,14 +605,17 @@ func (editor *commitEditor) fullPath(name string) (string, error) {
 	return cleanCommitPath(path.Join(editor.options.BasePath, name)), nil
 }
 
-// StaleNodeError identifies the node that changed since the editor's base revision.
-type StaleNodeError struct {
-	Path string
-	Kind svn.NodeKind
+// outOfDate reports a node that changed since the editor's base revision (libsvn_repos/commit.c: out_of_date).
+func outOfDate(nodePath string, kind svn.NodeKind) error {
+	label := ""
+	switch kind { //nolint:exhaustive // other kinds have no label
+	case svn.NodeDir:
+		label = "Directory "
+	case svn.NodeFile:
+		label = "File "
+	}
+	return svn.NewError(svn.ErrFSTxnOutOfDate, fmt.Sprintf("%s'%s' is out of date", label, nodePath))
 }
-
-func (e *StaleNodeError) Error() string { return svn.ErrFSOutOfDate.Error() + ": " + e.Path }
-func (e *StaleNodeError) Unwrap() error { return svn.ErrFSOutOfDate }
 
 func (editor *commitEditor) checkOutOfDate(ctx context.Context, nodePath string, revision svn.Revnum) error {
 	if !revision.IsValid() {
@@ -630,7 +641,7 @@ func (editor *commitEditor) checkOutOfDate(ctx context.Context, nodePath string,
 		return err
 	}
 	if createdRevision > revision {
-		return &StaleNodeError{Path: nodePath, Kind: kind}
+		return outOfDate(nodePath, kind)
 	}
 	return nil
 }

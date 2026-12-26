@@ -138,25 +138,25 @@ func TestChangeRevPropWire(t *testing.T) {
 type errOpenCommitEditor struct{ delta.Editor }
 
 func (errOpenCommitEditor) OpenRoot(context.Context, svn.Revnum) (delta.DirEditor, error) {
-	return nil, svn.ErrFSOutOfDate
+	return nil, svn.ErrFSTxnOutOfDate
 }
 
 type errChildCommitDir struct{ delta.DirEditor }
 
 func (errChildCommitDir) AddDirectory(context.Context, string, *delta.CopySource) (delta.DirEditor, error) {
-	return nil, svn.ErrFSOutOfDate
+	return nil, svn.ErrFSTxnOutOfDate
 }
 
 func (errChildCommitDir) AddFile(context.Context, string, *delta.CopySource) (delta.FileEditor, error) {
-	return nil, svn.ErrFSOutOfDate
+	return nil, svn.ErrFSTxnOutOfDate
 }
 
 func TestCommitEditorUntypedNilAndSortedPropItems(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	ce := &commitEditor{Editor: errOpenCommitEditor{}}
-	if root, err := ce.OpenRoot(ctx, 0); !errors.Is(err, svn.ErrFSOutOfDate) || root != nil {
-		t.Fatalf("OpenRoot = (%#v, %v), want (nil, ErrFSOutOfDate)", root, err)
+	if root, err := ce.OpenRoot(ctx, 0); !errors.Is(err, svn.ErrFSTxnOutOfDate) || root != nil {
+		t.Fatalf("OpenRoot = (%#v, %v), want (nil, ErrFSTxnOutOfDate)", root, err)
 	}
 	dir := commitDir{DirEditor: errChildCommitDir{}}
 	if sub, err := dir.AddDirectory(ctx, "d", nil); !errors.Is(err, svn.ErrFSTxnOutOfDate) || sub != nil {
