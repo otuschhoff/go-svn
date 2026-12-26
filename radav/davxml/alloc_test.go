@@ -10,11 +10,11 @@ import (
 func TestWireZeroAllocs(t *testing.T) {
 	standardBody := []byte(`<?xml version="1.0"?><D:prop xmlns:D="DAV:" xmlns:S="http://subversion.tigris.org/xmlns/svn/"><!-- <C:a:b:c/> --><S:log><![CDATA[<C:a:b:c>literal</C:a:b:c>]]></S:log></D:prop>`)
 	if allocs := testing.AllocsPerRun(100, func() {
-		if hasMultiplyQualifiedTag(standardBody) {
-			t.Fatal("unexpected multiply-qualified tag match")
+		if hasTagNeedingEscape(standardBody) {
+			t.Fatal("unexpected tag escape match")
 		}
 	}); allocs != 0 {
-		t.Fatalf("hasMultiplyQualifiedTag allocated %.1f objects, want 0", allocs)
+		t.Fatalf("hasTagNeedingEscape allocated %.1f objects, want 0", allocs)
 	}
 
 	customSingleColon := xml.Name{Space: Custom, Local: "org:owner"}

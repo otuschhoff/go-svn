@@ -65,7 +65,19 @@ type Error struct {
 }
 
 const (
-	propertyColonEscape        = "__svn_colon__"
+	// Reversible ASCII escape tokens for XML local tag names after the first
+	// namespace colon:
+	//   ":"           -> "__svn_esc_c__"
+	//   "__svn_esc_"  -> "__svn_esc_e_"
+	// Because any literal occurrence of propertyEscapePrefix in an element's
+	// local name is itself escaped to propertyPrefixReplacement, distinct
+	// property names such as "svn:foo:bar", "svn:foo__svn_colon__bar", and
+	// "svn:foo__svn_esc_c__bar" never collide on decode.
+	propertyEscapePrefix       = "__svn_esc_"
+	propertyColonSuffix        = "c__"
+	propertyLiteralEscSuffix   = "e_"
+	propertyColonReplacement   = propertyEscapePrefix + propertyColonSuffix
+	propertyPrefixReplacement  = propertyEscapePrefix + propertyLiteralEscSuffix
 	minMultiplyQualifiedColons = 2
 	xmlPISuffix                = "?>"
 	xmlCommentPrefix           = "!--"
@@ -152,10 +164,22 @@ func scanTagColons(afterLT []byte) (int, int) {
 	return colons, pos
 }
 
-// hasMultiplyQualifiedTag reports whether body contains an XML element tag
-// name with two or more colons (e.g. <C:matrix:root>), skipping comments and
-// CDATA sections and avoiding allocations on standard DAV XML payloads.
-func hasMultiplyQualifiedTag(body []byte) bool {
+func tagNeedsLocalEscape(tag []byte, colons int) bool {
+	if colons >= minMultiplyQualifiedColons {
+		return true
+	}
+	if colons == 0 {
+		return false
+	}
+	firstColon := bytes.IndexByte(tag, ':')
+	return firstColon >= 0 && bytes.Contains(tag[firstColon+1:], []byte(propertyEscapePrefix))
+}
+
+// hasTagNeedingEscape reports whether body contains an XML element tag whose
+// local part has extra colons (e.g. <C:matrix:root>) or a literal
+// propertyEscapePrefix marker, skipping comments and CDATA sections and
+// avoiding allocations on standard DAV XML payloads.
+func hasTagNeedingEscape(body []byte) bool {
 	for len(body) > 0 {
 		lt := bytes.IndexByte(body, '<')
 		if lt < 0 {
@@ -167,7 +191,7 @@ func hasMultiplyQualifiedTag(body []byte) bool {
 			continue
 		}
 		colons, n := scanTagColons(body)
-		if colons >= minMultiplyQualifiedColons {
+		if tagNeedsLocalEscape(body[:n], colons) {
 			return true
 		}
 		body = body[n:]
@@ -175,10 +199,10 @@ func hasMultiplyQualifiedTag(body []byte) bool {
 	return false
 }
 
-// colonEscapeReader streams XML while rewriting extra colons after the
-// namespace prefix in multiply-qualified element tag names (e.g. <C:a:b:c> ->
-// <C:a__svn_colon__b__svn_colon__c>) with O(1) memory and a hard output byte
-// ceiling (maxOut), leaving comments, CDATA, PIs, and element text intact.
+// colonEscapeReader streams XML while reversibly rewriting extra colons (":" ->
+// "__svn_esc_c__") and literal escape prefixes ("__svn_esc_" -> "__svn_esc_e_")
+// in element local names after the namespace prefix with O(1) memory and a hard
+// output byte ceiling (maxOut), leaving comments, CDATA, PIs, and text intact.
 type colonEscapeReader struct {
 	src         []byte
 	passthrough int
@@ -208,19 +232,25 @@ func (r *colonEscapeReader) emitBytes(dst, chunk []byte) (int, error) {
 }
 
 func (r *colonEscapeReader) stepTagLocal(dst []byte) (int, error) {
-	// Bound the search slice to len(dst) so small Read buffers never rescan a
-	// long colon-free local segment quadratically across calls.
-	window := r.src[:min(r.inTagRest, len(dst))]
-	colon := bytes.IndexByte(window, ':')
-	if colon == 0 {
+	if r.src[0] == ':' {
 		r.src = r.src[1:]
 		r.inTagRest--
-		r.pending = propertyColonEscape
+		r.pending = propertyColonReplacement
 		return 0, nil
 	}
+	if r.inTagRest >= len(propertyEscapePrefix) && bytes.HasPrefix(r.src[:r.inTagRest], []byte(propertyEscapePrefix)) {
+		r.src = r.src[len(propertyEscapePrefix):]
+		r.inTagRest -= len(propertyEscapePrefix)
+		r.pending = propertyPrefixReplacement
+		return 0, nil
+	}
+	// r.src[0] is guaranteed to be a literal byte; bound the lookahead to
+	// len(dst) and stop before the next ':' or '_' so small Read buffers stay O(N)
+	// and never split a potential "__svn_esc_" prefix prematurely.
+	window := r.src[:min(r.inTagRest, len(dst))]
 	span := window
-	if colon > 0 {
-		span = window[:colon]
+	if stop := bytes.IndexAny(window[1:], ":_"); stop >= 0 {
+		span = window[:1+stop]
 	}
 	copied, err := r.emitBytes(dst, span)
 	r.src = r.src[copied:]
@@ -244,11 +274,12 @@ func (r *colonEscapeReader) advanceState() {
 		return
 	}
 	colons, n := scanTagColons(afterLT)
-	if colons < minMultiplyQualifiedColons {
+	tag := afterLT[:n]
+	if !tagNeedsLocalEscape(tag, colons) {
 		r.passthrough = 1 + n
 		return
 	}
-	firstColon := bytes.IndexByte(afterLT[:n], ':')
+	firstColon := bytes.IndexByte(tag, ':')
 	r.passthrough = 1 + firstColon + 1
 	r.inTagRest = n - (firstColon + 1)
 }
@@ -296,10 +327,10 @@ func (r *colonEscapeReader) Read(p []byte) (int, error) {
 // PropertyDecoder accepts Apache custom tags like <C:matrix:root> or
 // <C:a:b:c>, which encoding/xml otherwise rejects as multiply qualified.
 // Standard DAV XML payloads decode directly from body with zero extra
-// allocations; multiply-qualified payloads stream through a bounded O(1)
-// reader capped at MaxPropertyDecoderOutputBytes.
+// allocations; payloads needing local-name escaping stream through a bounded
+// O(1) reader capped at MaxPropertyDecoderOutputBytes.
 func PropertyDecoder(body []byte) *xml.Decoder {
-	if !hasMultiplyQualifiedTag(body) {
+	if !hasTagNeedingEscape(body) {
 		return xml.NewDecoder(bytes.NewReader(body))
 	}
 	return xml.NewDecoder(&colonEscapeReader{
@@ -316,15 +347,45 @@ func WireName(name string) xml.Name {
 	return xml.Name{Space: Custom, Local: name}
 }
 
+func unescapePropertyLocal(local string) string {
+	idx := strings.Index(local, propertyEscapePrefix)
+	if idx < 0 {
+		return local
+	}
+	var out strings.Builder
+	out.Grow(len(local))
+	for {
+		out.WriteString(local[:idx])
+		rest := local[idx+len(propertyEscapePrefix):]
+		switch {
+		case strings.HasPrefix(rest, propertyColonSuffix):
+			out.WriteByte(':')
+			local = rest[len(propertyColonSuffix):]
+		case strings.HasPrefix(rest, propertyLiteralEscSuffix):
+			out.WriteString(propertyEscapePrefix)
+			local = rest[len(propertyLiteralEscSuffix):]
+		default:
+			out.WriteString(propertyEscapePrefix)
+			local = rest
+		}
+		idx = strings.Index(local, propertyEscapePrefix)
+		if idx < 0 {
+			out.WriteString(local)
+			return out.String()
+		}
+	}
+}
+
 // PropertyName reverses WireName after PropertyDecoder, ignoring live properties.
-// Both custom ("C:") and Subversion ("S:") namespaces restore any escaped
-// colons so multiply-qualified names such as "svn:a:b:c" round-trip losslessly.
+// Both custom ("C:") and Subversion ("S:") namespaces decode reversible escape
+// markers in a single left-to-right pass so names containing colons and names
+// containing literal marker text never collide.
 func PropertyName(name xml.Name) string {
 	switch name.Space {
 	case SVNProp:
-		return SVN + strings.ReplaceAll(name.Local, propertyColonEscape, ":")
+		return SVN + unescapePropertyLocal(name.Local)
 	case Custom:
-		return strings.ReplaceAll(name.Local, propertyColonEscape, ":")
+		return unescapePropertyLocal(name.Local)
 	}
 	return ""
 }

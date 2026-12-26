@@ -542,6 +542,54 @@ func TestGetDirBoundedInitialCapacityAndLargeDirectory(t *testing.T) {
 	}
 }
 
+func TestGetDirAndListRejectUnsafePropfindChildHrefs(t *testing.T) {
+	ctx := t.Context()
+	var childHref atomic.Value
+	session, _, _ := newMockDAVSession(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PROPFIND" {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusMultiStatus)
+		selfXML := propResponseXML(r.URL.Path, `<D:resourcetype><D:collection/></D:resourcetype><D:version-name>4</D:version-name>`)
+		if r.Header.Get("Depth") == "0" {
+			_, _ = io.WriteString(w, multistatusXML(selfXML))
+			return
+		}
+		childXML := propResponseXML(childHref.Load().(string), `<D:resourcetype><D:collection/></D:resourcetype><D:version-name>4</D:version-name>`)
+		_, _ = io.WriteString(w, multistatusXML(selfXML+childXML))
+	})
+
+	for _, unsafeHref := range []string{
+		"",
+		"/",
+		"/repo/!svn/rvr/4/trunk/.",
+		"/repo/!svn/rvr/4/trunk/%2e",
+		"/repo/!svn/rvr/4/trunk/..",
+		"/repo/!svn/rvr/4/trunk/%2e%2e",
+		"/repo/!svn/rvr/4/trunk/bad%00name",
+		"/repo/!svn/rvr/4/trunk/sub%2fname",
+		"/repo/!svn/rvr/4/trunk/a/b",
+		"/repo/!svn/rvr/4/other/sibling",
+		"http://evil.invalid/%zz",
+	} {
+		childHref.Store(unsafeHref)
+		if _, _, _, err := session.GetDir(ctx, "", 4, svn.DirentAll); !errors.Is(err, svn.ErrRADAVMalformedData) {
+			t.Errorf("GetDir(href=%q) = %v, want ErrRADAVMalformedData", unsafeHref, err)
+		}
+		if err := session.List(ctx, "", 4, nil, svn.DepthInfinity, svn.DirentKind, nil); !errors.Is(err, svn.ErrRADAVMalformedData) {
+			t.Errorf("List(href=%q) = %v, want ErrRADAVMalformedData (no recursion loop)", unsafeHref, err)
+		}
+	}
+
+	// Valid percent-encoded child href with spaces and trailing collection slash succeeds.
+	childHref.Store("/repo/!svn/rvr/4/trunk/my%20dir/")
+	entries, _, _, err := session.GetDir(ctx, "", 4, svn.DirentAll)
+	if err != nil || len(entries) != 1 || entries[0].Path != "my dir" || entries[0].Kind != svn.NodeDir {
+		t.Fatalf("GetDir valid escaped child = (%+v, %v), want [\"my dir\" dir]", entries, err)
+	}
+}
+
 func TestPropertyNameBoundsAndInvalidInheritance(t *testing.T) {
 	ctx := t.Context()
 	session, _, hits := newMockDAVSession(t, nil)

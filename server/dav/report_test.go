@@ -81,9 +81,11 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 		t.Fatalf("unknown oversized REPORT status = %d, want 501", repResp.Code)
 	}
 
-	// Create a v2 transaction and verify PROPPATCH rejects smuggled __svn_colon__
-	// tags (<C:svn__svn_colon__1bad> -> "svn:1bad") with 400 instead of emitting
-	// malformed <S:1bad/> XML in a 207 Multi-Status response.
+	// Create a v2 transaction and verify:
+	// 1) Invalid multiply-qualified <C:svn:1bad> is rejected with 400 and valid XML.
+	// 2) Literal marker names (<C:svn__svn_colon__1bad>, <C:svn__svn_esc_c__1bad>)
+	//    are preserved as literal custom properties (never smuggled into <S:1bad/>)
+	//    and produce valid 207 Multi-Status XML.
 	postReq := httptest.NewRequest("POST", "/basic/!svn/me", strings.NewReader("( create-txn )"))
 	postReq.Header.Set("Content-Type", "application/vnd.svn-skel")
 	postResp := httptest.NewRecorder()
@@ -93,22 +95,39 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 		t.Fatalf("POST !svn/me status = %d, txn = %q", postResp.Code, txnName)
 	}
 
-	patchBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:set><D:prop><C:svn__svn_colon__1bad>v</C:svn__svn_colon__1bad></D:prop></D:set></D:propertyupdate>`
-	patchReq := httptest.NewRequest("PROPPATCH", "/basic/!svn/txn/"+txnName, strings.NewReader(patchBody))
-	patchResp := httptest.NewRecorder()
-	h.ServeHTTP(patchResp, patchReq)
-	if patchResp.Code != http.StatusBadRequest {
-		t.Fatalf("PROPPATCH smuggled invalid tag status = %d, want 400", patchResp.Code)
-	}
-	dec := xml.NewDecoder(strings.NewReader(patchResp.Body.String()))
-	for {
-		if _, err := dec.Token(); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
+	assertValidXML := func(label, body string) {
+		t.Helper()
+		dec := xml.NewDecoder(strings.NewReader(body))
+		for {
+			if _, err := dec.Token(); err != nil {
+				if errors.Is(err, io.EOF) {
+					return
+				}
+				t.Fatalf("%s response is invalid XML: %v\nbody: %s", label, err, body)
 			}
-			t.Fatalf("PROPPATCH error response is invalid XML: %v\nbody: %s", err, patchResp.Body.String())
 		}
 	}
+
+	badPatchBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:set><D:prop><C:svn:1bad>v</C:svn:1bad></D:prop></D:set></D:propertyupdate>`
+	badPatchReq := httptest.NewRequest("PROPPATCH", "/basic/!svn/txn/"+txnName, strings.NewReader(badPatchBody))
+	badPatchResp := httptest.NewRecorder()
+	h.ServeHTTP(badPatchResp, badPatchReq)
+	if badPatchResp.Code != http.StatusBadRequest {
+		t.Fatalf("PROPPATCH invalid <C:svn:1bad> status = %d, want 400", badPatchResp.Code)
+	}
+	assertValidXML("PROPPATCH 400", badPatchResp.Body.String())
+
+	literalMarkerBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:set><D:prop><C:svn__svn_colon__1bad>v</C:svn__svn_colon__1bad><C:svn__svn_esc_c__1bad>v2</C:svn__svn_esc_c__1bad></D:prop></D:set></D:propertyupdate>`
+	patchReq := httptest.NewRequest("PROPPATCH", "/basic/!svn/txn/"+txnName, strings.NewReader(literalMarkerBody))
+	patchResp := httptest.NewRecorder()
+	h.ServeHTTP(patchResp, patchReq)
+	if patchResp.Code != http.StatusMultiStatus {
+		t.Fatalf("PROPPATCH literal marker status = %d, want 207", patchResp.Code)
+	}
+	if strings.Contains(patchResp.Body.String(), "1bad/>") && strings.Contains(patchResp.Body.String(), "<S:1bad") {
+		t.Fatalf("literal marker smuggled into S: namespace: %s", patchResp.Body.String())
+	}
+	assertValidXML("PROPPATCH 207", patchResp.Body.String())
 }
 
 func TestActivitySweepGateCoalescesConcurrentCallers(t *testing.T) {

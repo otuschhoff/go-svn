@@ -94,6 +94,71 @@ func TestPropertyDecoderDeepColonsAndCDATACommentPreservation(t *testing.T) {
 	}
 }
 
+func TestPropertyDecoderReversibleLiteralMarkerNonCollision(t *testing.T) {
+	t.Parallel()
+	// Verify that property names containing literal marker substrings never
+	// collide with colon-containing property names across both S: and C:
+	// namespaces, including single-byte streaming reads.
+	namesAndValues := [][2]string{
+		{"svn:foo:bar", "v1"},
+		{"svn:foo__svn_colon__bar", "v2"},
+		{"svn:foo__svn_esc_c__bar", "v3"},
+		{"svn:foo__svn_esc_e_c__bar", "v4"},
+		{"svn:foo__svn_esc_bar:baz", "v5"},
+		{"foo:bar", "v6"},
+		{"foo__svn_colon__bar", "v7"},
+		{"foo__svn_esc_c__bar", "v8"},
+		{"foo__svn_esc_e_c__bar", "v9"},
+		{"foo__svn_esc_bar:baz", "v10"},
+	}
+
+	var xmlBuf strings.Builder
+	xmlBuf.WriteString(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/" xmlns:S="http://subversion.tigris.org/xmlns/svn/">`)
+	for _, pair := range namesAndValues {
+		wire := WireName(pair[0])
+		prefix := "C"
+		if wire.Space == SVNProp {
+			prefix = "S"
+		}
+		xmlBuf.WriteString("<" + prefix + ":" + wire.Local + ">" + pair[1] + "</" + prefix + ":" + wire.Local + ">")
+	}
+	xmlBuf.WriteString(`</D:prop>`)
+	rawXML := []byte(xmlBuf.String())
+
+	for _, mode := range []string{"direct", "one-byte"} {
+		var dec *xml.Decoder
+		if mode == "direct" {
+			dec = PropertyDecoder(rawXML)
+		} else {
+			dec = xml.NewDecoder(iotest.OneByteReader(&colonEscapeReader{src: rawXML, maxOut: MaxPropertyDecoderOutputBytes}))
+		}
+		var parsed struct {
+			Items []struct {
+				XMLName xml.Name
+				Text    string `xml:",chardata"`
+			} `xml:",any"`
+		}
+		if err := dec.Decode(&parsed); err != nil {
+			t.Fatalf("%s Decode failed: %v", mode, err)
+		}
+		if len(parsed.Items) != len(namesAndValues) {
+			t.Fatalf("%s decoded %d items, want %d", mode, len(parsed.Items), len(namesAndValues))
+		}
+		seen := make(map[string]string, len(namesAndValues))
+		for i, item := range parsed.Items {
+			gotName := PropertyName(item.XMLName)
+			wantName, wantVal := namesAndValues[i][0], namesAndValues[i][1]
+			if gotName != wantName || item.Text != wantVal {
+				t.Fatalf("%s item[%d] = (%q, %q), want (%q, %q)", mode, i, gotName, item.Text, wantName, wantVal)
+			}
+			if prev, dup := seen[gotName]; dup {
+				t.Fatalf("%s property name collision on %q (prev=%q, cur=%q)", mode, gotName, prev, item.Text)
+			}
+			seen[gotName] = item.Text
+		}
+	}
+}
+
 func TestColonEscapeReaderChunkSizesAndOutputCap(t *testing.T) {
 	t.Parallel()
 	payload := []byte(`<?xml version="1.0"?><!-- <C:c1:c2:c3>ignored</C:c1:c2:c3> -->` +

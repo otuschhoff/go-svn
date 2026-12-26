@@ -380,6 +380,42 @@ func (session *Session) Stat(ctx context.Context, name string, revision svn.Revn
 // the first child entry is validated.
 const maxInitialGetDirCap = 256
 
+// extractDirChildName resolves a PROPFIND Depth:1 <D:href> against parentPath,
+// returning isSelf=true for the queried collection itself, or a validated
+// single-segment child basename free of ".", "..", "/", and NUL bytes.
+func extractDirChildName(href, parentPath string) (string, bool, error) {
+	trimmedHref := strings.TrimSpace(href)
+	if trimmedHref == "" {
+		return "", false, malformed("PROPFIND response has empty href")
+	}
+	parsed, err := url.Parse(trimmedHref)
+	if err != nil {
+		return "", false, malformed("invalid PROPFIND href %q", ra.RedactURL(trimmedHref))
+	}
+	escaped := parsed.EscapedPath()
+	// Reject percent-encoded slashes ("%2f" / "%2F") so a single path segment
+	// cannot decode into a multi-segment path.
+	if strings.Contains(strings.ToLower(escaped), "%2f") {
+		return "", false, malformed("PROPFIND href contains encoded slash")
+	}
+	hrefPath, ok := normalizeURLPath(escaped)
+	if !ok {
+		return "", false, malformed("invalid PROPFIND href path %q", ra.RedactURL(trimmedHref))
+	}
+	if hrefPath == parentPath {
+		return "", true, nil
+	}
+	prefix := parentPath + "/"
+	if !strings.HasPrefix(hrefPath, prefix) {
+		return "", false, malformed("PROPFIND child href %q is outside %q", ra.RedactURL(trimmedHref), parentPath)
+	}
+	childName := hrefPath[len(prefix):]
+	if childName == "" || strings.Contains(childName, "/") || !isSafeCanonicalRelpath(childName) {
+		return "", false, malformed("invalid PROPFIND child name %q", childName)
+	}
+	return childName, false, nil
+}
+
 // GetDir returns sorted children, the resolved revision and the directory properties.
 func (session *Session) GetDir(ctx context.Context, name string, revision svn.Revnum, fields svn.DirentFields) ([]svn.Dirent, svn.Revnum, svn.Props, error) {
 	var err error
@@ -402,15 +438,19 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 	entries := make([]svn.Dirent, 0, min(max(0, len(responses)-1), maxInitialGetDirCap))
 	var props svn.Props
 	for _, response := range responses {
+		childName, isSelf, hrefErr := extractDirChildName(response.Href, resourcePath)
+		if hrefErr != nil {
+			return nil, svn.InvalidRevnum, nil, hrefErr
+		}
 		properties := successfulProperties(response)
-		if responsePath(response.Href) == resourcePath {
+		if isSelf {
 			props, err = versionedProps(properties)
 			if err != nil {
 				return nil, svn.InvalidRevnum, nil, err
 			}
 			continue
 		}
-		entry, parseErr := direntFromProperties(path.Base(responsePath(response.Href)), properties)
+		entry, parseErr := direntFromProperties(childName, properties)
 		if parseErr != nil {
 			return nil, svn.InvalidRevnum, nil, parseErr
 		}
