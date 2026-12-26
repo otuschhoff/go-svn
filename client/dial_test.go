@@ -187,3 +187,42 @@ func testDialContext(t *testing.T, storePristine bool) {
 		}
 	}
 }
+
+func TestDialContextRefusedExternals(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	repo, err := repos.Create(ctx, filepath.Join(dir, "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := repo.URL()
+	if err = repo.Close(); err != nil {
+		t.Fatal(err)
+	}
+	refused := map[string]error{"a.invalid:3690": errors.New("a refused"), "b.invalid:3690": errors.New("b refused"), "c.invalid:3690": errors.New("c refused")}
+	c := New(&ra.Callbacks{DialContext: func(_ context.Context, _, address string) (net.Conn, error) { return nil, refused[address] }})
+	working := filepath.Join(dir, "wc")
+	if _, err = c.Checkout(ctx, root, working, svn.InvalidRevnum, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(working, "sub")
+	if err = c.Mkdir(ctx, sub, false); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{working: "svn://a.invalid/r a\nsvn://b.invalid/r b\n", sub: "svn://c.invalid/r c\n"} {
+		if err = c.SetProperty(ctx, name, "svn:externals", []byte(value), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = c.Commit(ctx, working, wc.CommitOptions{Depth: svn.DepthInfinity, RevisionProperties: svn.Props{"svn:log": []byte("m")}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Export(ctx, root, filepath.Join(dir, "export"), ExportOptions{})
+	if !errors.Is(err, svn.ErrCLErrorProcessingExternals) {
+		t.Errorf("export: %v", err)
+	}
+	for address, cause := range refused {
+		if !errors.Is(err, cause) {
+			t.Errorf("export does not report the refusal of %s", address)
+		}
+	}
+}

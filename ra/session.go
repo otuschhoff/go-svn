@@ -119,7 +119,7 @@ type Callbacks struct {
 	HTTP     *http.Client
 	Logger   *slog.Logger
 	// DialContext opens the TCP connections of svn:// sessions; nil uses net.Dialer. The address is the host and port
-	// of the URL, before any name lookup. An error fails the operation, and errors.Is finds it.
+	// of the URL, before any name lookup. An error fails the connection, and errors.Is finds it.
 	// Other schemes do not use DialContext. An application that relies on it as a network policy must also
 	// restrict them, for example the URLs of externals.
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
