@@ -194,11 +194,13 @@ func TestCRAMInvalidHostnameFallback(t *testing.T) {
 				cfg:    &server.RepoConfig{Users: users},
 			}
 			user, failure, err := c.cram()
-			if cErr := <-clientErr; cErr != nil {
-				t.Fatalf("client side failed: %v", cErr)
-			}
+			testutil.Close(t, serverConn)
+			cErr := <-clientErr
 			if err != nil || failure != "" || user != "alice" {
-				t.Fatalf("cram() = (%q, %q, %v), want (\"alice\", \"\", nil)", user, failure, err)
+				t.Fatalf("cram() = (%q, %q, %v) (client: %v), want (\"alice\", \"\", nil)", user, failure, err, cErr)
+			}
+			if cErr != nil {
+				t.Fatalf("client side failed: %v", cErr)
 			}
 		})
 	}
