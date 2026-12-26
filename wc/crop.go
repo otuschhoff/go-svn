@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -168,8 +169,10 @@ func (c *cropper) findModifications(ctx context.Context, target string, left []s
 		if !cropKeeps(status) {
 			return nil
 		}
-		if status.NodeStatus == StatusUnversioned && slices.ContainsFunc(left, func(name string) bool { return svnpath.RelpathIsAncestor(status.RelativePath, name) }) {
-			return nil
+		if status.NodeStatus == StatusUnversioned && len(left) != 0 {
+			if only, err := c.database.holdsOnly(ctx, status.RelativePath, left); only || err != nil {
+				return err
+			}
 		}
 		for name := status.RelativePath; !c.kept[name]; name = svnpath.RelpathDirname(name) {
 			c.kept[name] = true
@@ -179,6 +182,37 @@ func (c *cropper) findModifications(ctx context.Context, target string, left []s
 		}
 		return nil
 	})
+}
+
+// holdsOnly reports whether everything at relpath belongs to one of the given paths.
+func (database *Database) holdsOnly(ctx context.Context, relpath string, paths []string) (bool, error) {
+	only := true
+	err := filepath.WalkDir(database.absolutePath(relpath), func(name string, entry fs.DirEntry, err error) error {
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
+		current, err := database.localRelpath(name)
+		if err != nil {
+			return err
+		}
+		switch {
+		case slices.ContainsFunc(paths, func(p string) bool { return svnpath.RelpathIsAncestor(p, current) }):
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+		case !slices.ContainsFunc(paths, func(p string) bool { return svnpath.RelpathIsAncestor(current, p) }):
+			only = false
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("inspect files left by externals in %q: %w", relpath, err)
+	}
+	return only, nil
 }
 
 func cropKeeps(status *Status) bool {

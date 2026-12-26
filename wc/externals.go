@@ -551,18 +551,34 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 // They would obstruct a new external in their place. Like libsvn_client/externals.c: handle_external_item_removal.
 func (database *Database) removeEmptyParents(ctx context.Context, external External) error {
 	parent := svnpath.RelpathDirname(external.LocalPath)
+	owner, top := database, external.DefinitionPath
 	for dir := parent; dir != "" && dir != external.DefinitionPath; dir = svnpath.RelpathDirname(dir) {
-		if _, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(dir), adminDirName)); err == nil {
-			return nil // Inside another external, which may version these directories.
-		} else if !errors.Is(err, os.ErrNotExist) {
+		root := database.absolutePath(dir)
+		_, err := os.Lstat(filepath.Join(root, adminDirName))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
 			return fmt.Errorf("inspect directory above external: %w", err)
 		}
-	}
-	for dir := parent; dir != "" && dir != external.DefinitionPath; dir = svnpath.RelpathDirname(dir) {
-		if _, err := database.readNode(ctx, "NODES_CURRENT", dir); !errors.Is(err, svn.ErrWCPathNotFound) {
+		// Inside another external, which may version these directories.
+		if owner, err = Open(ctx, root, Options{}); err != nil {
 			return err
 		}
-		if err := os.Remove(filepath.Join(database.wcRoot, filepath.FromSlash(dir))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		defer func() { _ = owner.Close() }()
+		top = dir
+		break
+	}
+	for dir := parent; dir != "" && dir != top; dir = svnpath.RelpathDirname(dir) {
+		name := database.absolutePath(dir)
+		relpath, err := owner.localRelpath(name)
+		if err != nil {
+			return err
+		}
+		if _, err = owner.readNode(ctx, "NODES_CURRENT", relpath); !errors.Is(err, svn.ErrWCPathNotFound) {
+			return err
+		}
+		if err = os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil // Not empty: the directory stays.
 		}
 	}

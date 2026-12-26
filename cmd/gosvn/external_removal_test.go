@@ -85,4 +85,28 @@ func TestRemovedExternals(t *testing.T) {
 	if out := runCLI(t, "up", "w"); strings.Contains(out, filepath.FromSlash("w/d")) {
 		t.Errorf("update after the exclusion:\n%s", out)
 	}
+	// Unversioned directories inside another external make room too.
+	define("^/o v\n^/x v/n/m/a")
+	define("^/o v")
+	if _, err = os.Lstat(filepath.FromSlash("w/v/n")); !os.IsNotExist(err) {
+		t.Errorf("empty directory in the outer external: %v", err)
+	}
+	define("^/o v\n^/x v/n")
+	if _, err = os.Stat(filepath.FromSlash("w/v/n/k")); err != nil {
+		t.Error(err)
+	}
+	// Other local files beside the leftovers keep the directory.
+	runCLI(t, "mkdir", "w/g")
+	runCLI(t, "ps", "svn:externals", "^/x p/e", "w/g")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "w")
+	for _, name := range []string{"w/g/p/e/u", "w/g/p/mine"} {
+		if err = os.WriteFile(filepath.FromSlash(name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runCLI(t, "up", "--set-depth", "exclude", "w/g")
+	if out := runCLI(t, "info", "w/g"); !strings.Contains(out, "Depth: empty\n") {
+		t.Errorf("directory with other local files:\n%s", out)
+	}
 }
