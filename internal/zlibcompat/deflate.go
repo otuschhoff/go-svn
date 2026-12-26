@@ -144,6 +144,12 @@ func (m *matcher) match(i, j, previous int) (int, int) {
 	if previous >= 16 || j == 0 || i-j > maxDist {
 		return 0, 0
 	}
+	// When remaining lookahead drops below MIN_LOOKAHEAD (window-maxDist),
+	// zlib's fill_window slides by window and zeroes any head at a window
+	// multiple into its NIL (0) sentinel.
+	if i-j == maxDist && j%window == 0 && len(m.data)-i < window-maxDist {
+		return 0, 0
+	}
 	limit := max(0, i-maxDist)
 	chain := 128
 	if previous >= 8 {

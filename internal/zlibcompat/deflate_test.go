@@ -56,3 +56,33 @@ func TestMatchAtExactMaxDist(t *testing.T) {
 		t.Fatalf("round-trip mismatch: err=%v len=%d/%d", err, len(decoded), len(data))
 	}
 }
+
+func TestMatchWindowSlideSentinelAtExactMaxDist(t *testing.T) {
+	t.Parallel()
+	pattern := []byte("0123456789abcdef")
+	build := func(tail int) []byte {
+		buf := make([]byte, window+maxDist+tail)
+		for i := range buf {
+			buf[i] = byte((i*37 + 11) & 0xff)
+		}
+		copy(buf[window:], pattern)
+		copy(buf[window+maxDist:], pattern)
+		return buf
+	}
+
+	// Below MIN_LOOKAHEAD (100 < 262): zlib slides and zeroes j=window to NIL.
+	shortBuf := build(100)
+	sm := newMatcher(shortBuf)
+	defer sm.release()
+	if gotLen, gotDist := sm.match(window+maxDist, window, 0); gotLen != 0 || gotDist != 0 {
+		t.Fatalf("short-lookahead match at j=window = (%d, %d), want (0, 0)", gotLen, gotDist)
+	}
+
+	// At/above MIN_LOOKAHEAD (300 >= 262): no slide yet, j=window remains valid.
+	longBuf := build(300)
+	lm := newMatcher(longBuf)
+	defer lm.release()
+	if gotLen, gotDist := lm.match(window+maxDist, window, 0); gotLen < len(pattern) || gotDist != maxDist {
+		t.Fatalf("full-lookahead match at j=window = (%d, %d), want (>= %d, %d)", gotLen, gotDist, len(pattern), maxDist)
+	}
+}
