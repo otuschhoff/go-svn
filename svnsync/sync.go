@@ -7,8 +7,10 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -32,6 +34,7 @@ const (
 
 	revParseBase       = 10
 	revParseBitSize    = 63
+	revBufSize         = 24
 	uuidByteLen        = 16
 	uuidVersionByte    = 6
 	uuidVariantByte    = 8
@@ -40,6 +43,16 @@ const (
 	uuidVariantMask    = 0x3f
 	uuidVariantRFC4122 = 0x80
 )
+
+//nolint:gochecknoglobals // cached process hostname for svnsync operational lock tokens
+var cachedLockHostname = sync.OnceValues(os.Hostname)
+
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
 
 // Mirror binds two distinct sessions. Only svnsync should write to Destination,
 // which must be rooted at the repository root and permit revprop changes.
@@ -74,6 +87,7 @@ func Info(ctx context.Context, dst ra.Session) (Metadata, error) {
 	if dst == nil {
 		return Metadata{}, svn.ErrIncorrectParams
 	}
+	ctx = nonNilContext(ctx)
 	p, err := dst.RevProps(ctx, 0)
 	if err != nil {
 		return Metadata{}, err
@@ -92,7 +106,7 @@ func (m Mirror) notify(format string, args ...any) {
 }
 
 func newLockToken() ([]byte, error) {
-	host, err := os.Hostname()
+	host, err := cachedLockHostname()
 	if err != nil {
 		return nil, fmt.Errorf("determine lock owner: %w", err)
 	}
@@ -223,6 +237,7 @@ type operation struct {
 }
 
 func (m Mirror) run(ctx context.Context, fn func(context.Context, *operation) error) error {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -279,7 +294,7 @@ func (o *operation) setString(ctx context.Context, name, v string) error {
 }
 
 func (o *operation) setRev(ctx context.Context, name string, r svn.Revnum) error {
-	var buf [24]byte
+	var buf [revBufSize]byte
 	return o.Destination.ChangeRevProp(ctx, 0, name, strconv.AppendInt(buf[:0], int64(r), revParseBase), nil, true)
 }
 
@@ -287,6 +302,9 @@ func (o *operation) setRev(ctx context.Context, name string, r svn.Revnum) error
 // matching prefix of the source history; existing revisions aren't compared.
 func (m Mirror) Init(ctx context.Context, allowNonEmpty bool) error {
 	return m.run(ctx, func(ctx context.Context, o *operation) error {
+		if m.Source.URL() != "" && m.Source.URL() == m.Destination.URL() {
+			return svn.NewError(aprEINVAL, "Cannot initialize a repository with itself")
+		}
 		head, err := o.uninitializedHead(ctx, allowNonEmpty)
 		if err != nil {
 			return err
@@ -429,7 +447,7 @@ func (o *operation) complete(ctx context.Context, r svn.Revnum) error {
 	if err := o.setRev(ctx, last, r); err != nil {
 		return err
 	}
-	var buf [24]byte
+	var buf [revBufSize]byte
 	return o.Destination.ChangeRevProp(ctx, 0, copying, nil, strconv.AppendInt(buf[:0], int64(r), revParseBase), false)
 }
 
@@ -465,7 +483,7 @@ func (o *operation) sync(ctx context.Context) error {
 		err = errors.Join(err, editcleanup.Abort(abortCtx, p.active))
 		cancel()
 	}
-	if err == nil && p.next != latest+1 {
+	if err == nil && (p.next <= latest || (latest < math.MaxInt64 && p.next != latest+1)) {
 		return svn.NewError(svn.ErrIncompleteData, fmt.Sprintf("incomplete replay at r%d", p.next))
 	}
 	return err

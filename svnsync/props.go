@@ -49,19 +49,11 @@ func (o *operation) normalize(v []byte, count *int) ([]byte, error) {
 			return nil, errInvalidUTF8PropValue
 		}
 	case encodingISO8859_1, encodingISO8859_3:
-		latin3 := strings.HasSuffix(o.SourcePropEncoding, "3")
-		out := make([]byte, 0, len(v))
-		for _, b := range v {
-			r := rune(b)
-			if latin3 && b >= iso8859HighStart {
-				r = iso8859_3Table[b-iso8859HighStart]
-				if r == utf8.RuneError {
-					return nil, fmt.Errorf("undefined ISO-8859-3 byte %#x", b)
-				}
-			}
-			out = utf8.AppendRune(out, r)
+		decoded, err := decodeISO8859(v, strings.HasSuffix(o.SourcePropEncoding, "3"))
+		if err != nil {
+			return nil, err
 		}
-		v = out
+		v = decoded
 	default:
 		return nil, fmt.Errorf("unsupported source property encoding %q", o.SourcePropEncoding)
 	}
@@ -72,6 +64,33 @@ func (o *operation) normalize(v []byte, count *int) ([]byte, error) {
 		v = normalizeLineEndings(v)
 	}
 	return v, nil
+}
+
+func decodeISO8859(v []byte, latin3 bool) ([]byte, error) {
+	if !hasHighByte(v) {
+		return v, nil
+	}
+	out := make([]byte, 0, len(v))
+	for _, b := range v {
+		r := rune(b)
+		if latin3 && b >= iso8859HighStart {
+			r = iso8859_3Table[b-iso8859HighStart]
+			if r == utf8.RuneError {
+				return nil, fmt.Errorf("undefined ISO-8859-3 byte %#x", b)
+			}
+		}
+		out = utf8.AppendRune(out, r)
+	}
+	return out, nil
+}
+
+func hasHighByte(v []byte) bool {
+	for _, b := range v {
+		if b >= utf8.RuneSelf {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeLineEndings(v []byte) []byte {
@@ -89,37 +108,58 @@ func normalizeLineEndings(v []byte) []byte {
 	return out
 }
 
-// trimR0Range removes or adjusts a leading revision 0 range from a mergeinfo
-// rangelist, reporting whether the rangelist was modified.
-func trimR0Range(r string) (string, bool) {
-	switch r {
+// adjustR0Token removes or adjusts a single revision-0 token inside a
+// comma-separated svn:mergeinfo rangelist.
+func adjustR0Token(tok string) (string, bool) {
+	switch tok {
 	case "0", "0*", "0-0", "0-0*":
 		return "", true
 	case "0-1":
 		return "1", true
+	case "0-1*":
+		return "1*", true
 	}
-	for _, drop := range [...]string{"0-0*,", "0-0,", "0*,", "0,"} {
-		if rest, ok := strings.CutPrefix(r, drop); ok {
-			return rest, true
-		}
-	}
-	if rest, ok := strings.CutPrefix(r, "0-1*"); ok {
-		return "1*" + rest, true
-	}
-	if rest, ok := strings.CutPrefix(r, "0-1,"); ok {
-		return "1," + rest, true
-	}
-	if rest, ok := strings.CutPrefix(r, "0-"); ok {
+	if rest, ok := strings.CutPrefix(tok, "0-"); ok {
 		return "1-" + rest, true
 	}
-	return r, false
+	return tok, false
+}
+
+// trimR0Range removes or adjusts any revision 0 range (leading or non-leading
+// in legacy unsorted mergeinfo) from a comma-separated rangelist, returning
+// (r, false) without allocating when no r0 token is present.
+func trimR0Range(r string) (string, bool) {
+	hasR0 := false
+	for tok := range strings.SplitSeq(r, ",") {
+		if _, changed := adjustR0Token(tok); changed {
+			hasR0 = true
+			break
+		}
+	}
+	if !hasR0 {
+		return r, false
+	}
+	var out strings.Builder
+	out.Grow(len(r))
+	for tok := range strings.SplitSeq(r, ",") {
+		adj, _ := adjustR0Token(tok)
+		if adj == "" {
+			continue
+		}
+		if out.Len() > 0 {
+			out.WriteByte(',')
+		}
+		out.WriteString(adj)
+	}
+	return out.String(), true
 }
 
 // sync.c: remove_r0_mergeinfo. Preserve the spelling of all other ranges and
 // return v untouched when no r0 range is present.
 func removeR0(v []byte) ([]byte, error) {
+	text := string(v)
 	hasR0 := false
-	for line := range strings.SplitSeq(string(v), "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		if line == "" {
 			continue
 		}
@@ -134,18 +174,24 @@ func removeR0(v []byte) ([]byte, error) {
 	if !hasR0 {
 		return v, nil
 	}
-	var lines []string
-	for line := range strings.SplitSeq(string(v), "\n") {
+	var out strings.Builder
+	out.Grow(len(text))
+	for line := range strings.SplitSeq(text, "\n") {
 		if line == "" {
 			continue
 		}
 		i := strings.LastIndexByte(line, ':')
 		r, _ := trimR0Range(line[i+1:])
-		if r != "" {
-			lines = append(lines, line[:i+1]+r)
+		if r == "" {
+			continue
 		}
+		if out.Len() > 0 {
+			out.WriteByte('\n')
+		}
+		out.WriteString(line[:i+1])
+		out.WriteString(r)
 	}
-	return []byte(strings.Join(lines, "\n")), nil
+	return []byte(out.String()), nil
 }
 
 // svnsync.c: filter_props and the complementary commit/post-commit filters.

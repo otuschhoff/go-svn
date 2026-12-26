@@ -124,10 +124,10 @@ func (e *editor) change(ctx context.Context, k string, v []byte, send func(conte
 func (e *editor) CloseEdit(ctx context.Context) error {
 	if !e.opened {
 		d, err := e.Editor.OpenRoot(ctx, e.base)
-		if err != nil {
-			return err
+		if err == nil && d != nil {
+			err = d.Close(ctx)
 		}
-		if err = d.Close(ctx); err != nil {
+		if err != nil {
 			return err
 		}
 	}
