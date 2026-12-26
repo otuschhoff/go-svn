@@ -177,11 +177,17 @@ type pendingExportExternal struct {
 }
 
 type exportWriteJob struct {
-	relDest     string
-	displayDest string
-	contents    spillbuf.Buffer
-	properties  svn.Props
-	keywords    props.KeywordValues
+	relDest    string
+	event      *exportEvent
+	contents   spillbuf.Buffer
+	properties svn.Props
+	keywords   props.KeywordValues
+}
+
+// exportEvent is a notification in the order of the edit. A file is ready once it is written.
+type exportEvent struct {
+	notify.Notify
+	ready bool
 }
 
 type exportEditor struct {
@@ -199,6 +205,7 @@ type exportEditor struct {
 	wg        sync.WaitGroup
 	closeOnce sync.Once
 	notifyMu  sync.Mutex
+	events    []*exportEvent
 	errOnce   sync.Once
 	failed    atomic.Bool
 	writeErr  error
@@ -232,7 +239,7 @@ func (e *exportEditor) runWriter() {
 			continue
 		}
 		if written {
-			e.notifyLocked(notify.Notify{Action: notify.ActionUpdateAdd, Path: job.displayDest, Kind: svn.NodeFile})
+			e.finishEvent(job.event)
 		}
 	}
 }
@@ -274,10 +281,24 @@ func (e *exportEditor) recordWriteErr(err error) {
 	e.errOnce.Do(func() { e.writeErr = err })
 }
 
-func (e *exportEditor) notifyLocked(event notify.Notify) {
+// queueEvent keeps the place of an added node among the notifications.
+func (e *exportEditor) queueEvent(displayDest string, kind svn.NodeKind) *exportEvent {
+	event := &exportEvent{Notify: notify.Notify{Action: notify.ActionUpdateAdd, Path: displayDest, Kind: kind}}
 	e.notifyMu.Lock()
-	e.client.notify(event)
-	e.notifyMu.Unlock()
+	defer e.notifyMu.Unlock()
+	e.events = append(e.events, event)
+	return event
+}
+
+// finishEvent sends the notifications that no longer wait for an earlier file.
+func (e *exportEditor) finishEvent(event *exportEvent) {
+	e.notifyMu.Lock()
+	defer e.notifyMu.Unlock()
+	event.ready = true
+	for len(e.events) > 0 && e.events[0].ready {
+		e.client.notify(e.events[0].Notify)
+		e.events = e.events[1:]
+	}
 }
 
 func (e *exportEditor) waitWriters() error {
@@ -299,7 +320,7 @@ func (e *exportEditor) OpenRoot(_ context.Context, _ svn.Revnum) (delta.DirEdito
 	if err := makeExportDirInRoot(e.exportRoot, e.baseRelDest, e.options.Force); err != nil {
 		return nil, err
 	}
-	e.notifyLocked(notify.Notify{Action: notify.ActionUpdateAdd, Path: e.baseDisplayDest, Kind: svn.NodeDir})
+	e.finishEvent(e.queueEvent(e.baseDisplayDest, svn.NodeDir))
 	return &exportDirEditor{editor: e, relPath: "", relDest: e.baseRelDest, displayDest: e.baseDisplayDest}, nil
 }
 
@@ -336,7 +357,7 @@ func (d *exportDirEditor) AddDirectory(_ context.Context, name string, _ *delta.
 	if err := makeExportDirInRoot(d.editor.exportRoot, relDest, d.editor.options.Force); err != nil {
 		return nil, err
 	}
-	d.editor.notifyLocked(notify.Notify{Action: notify.ActionUpdateAdd, Path: displayDest, Kind: svn.NodeDir})
+	d.editor.finishEvent(d.editor.queueEvent(displayDest, svn.NodeDir))
 	return &exportDirEditor{editor: d.editor, relPath: name, relDest: relDest, displayDest: displayDest}, nil
 }
 
@@ -431,7 +452,7 @@ func (f *exportFileEditor) Close(ctx context.Context, expected *svn.Checksum) er
 		return symErr
 	} else if exported {
 		_ = f.contents.Close()
-		f.editor.notifyLocked(notify.Notify{Action: notify.ActionUpdateAdd, Path: f.displayDest, Kind: svn.NodeFile})
+		f.editor.finishEvent(f.editor.queueEvent(f.displayDest, svn.NodeFile))
 		return nil
 	}
 	repoPath := path.Join(f.editor.baseRepoPath, f.relPath)
@@ -444,11 +465,11 @@ func (f *exportFileEditor) Close(ctx context.Context, expected *svn.Checksum) er
 	// Hand off ownership of f.contents to the bounded writer pool so network/XML
 	// decoding overlaps with disk writes.
 	job := exportWriteJob{
-		relDest:     f.relDest,
-		displayDest: f.displayDest,
-		contents:    f.contents,
-		properties:  f.properties,
-		keywords:    keywords,
+		relDest:    f.relDest,
+		event:      f.editor.queueEvent(f.displayDest, svn.NodeFile),
+		contents:   f.contents,
+		properties: f.properties,
+		keywords:   keywords,
 	}
 	select {
 	case f.editor.jobs <- job:
