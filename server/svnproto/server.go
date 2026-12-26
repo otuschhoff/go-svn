@@ -19,12 +19,22 @@ import (
 )
 
 const (
-	minAcceptBackoff = 5 * time.Millisecond
-	maxAcceptBackoff = time.Second
+	minAcceptBackoff           = 5 * time.Millisecond
+	maxAcceptBackoff           = time.Second
+	minCoalescedDeadlineWindow = 4 * time.Millisecond
+	deadlineRefreshDivisor     = 4
+	defaultCompressionLevel    = 5
+	minCompressionLevel        = 0
+	maxCompressionLevel        = 9
 )
 
 // ErrServerClosed is returned by Serve and ServeConn after Shutdown.
-var ErrServerClosed = errors.New("svnproto: server closed")
+var (
+	ErrServerClosed = errors.New("svnproto: server closed")
+	errNilServer    = errors.New("svnproto: nil server")
+	errNilListener  = errors.New("svnproto: nil listener")
+	errNilStream    = errors.New("svnproto: nil stream")
+)
 
 // Server must not be copied or reconfigured after first use.
 type Server struct {
@@ -52,6 +62,12 @@ type Server struct {
 
 // Serve owns l and runs svnserve.c's serve_interruptable loop per connection.
 func (s *Server) Serve(l net.Listener) error {
+	if s == nil {
+		return errNilServer
+	}
+	if l == nil {
+		return errNilListener
+	}
 	defer func() { _ = l.Close() }()
 	baseCtx := context.Background()
 	if s.BaseContext != nil {
@@ -183,10 +199,10 @@ type timedConn struct {
 }
 
 func shouldRefreshDeadline(prevNs, targetNs int64, window time.Duration) bool {
-	if prevNs <= 0 || window < 4*time.Millisecond {
+	if prevNs <= 0 || window < minCoalescedDeadlineWindow {
 		return true
 	}
-	return targetNs-prevNs >= int64(window/4)
+	return targetNs-prevNs >= int64(window/deadlineRefreshDivisor)
 }
 
 func (c *timedConn) extendReadDeadline() error {
@@ -250,7 +266,13 @@ func (c *timedConn) Write(b []byte) (int, error) {
 // it implements io.Closer. Other streams must arrange to unblock I/O themselves.
 // tunnelUser is the transport identity (svnserve -t), not an authenticated user.
 func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser string) (err error) {
-	ctx, cancel := context.WithCancel(ctx)
+	if s == nil {
+		return errNilServer
+	}
+	if rw == nil {
+		return errNilStream
+	}
+	ctx, cancel := context.WithCancel(nonNilContext(ctx))
 	defer cancel()
 	var timed *timedConn
 	if conn, ok := rw.(net.Conn); ok && (s.HandshakeTimeout > 0 || s.IdleTimeout > 0 || s.WriteTimeout > 0) {
@@ -286,12 +308,14 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser str
 }
 
 func (s *Server) newConnection(ctx context.Context, rw io.ReadWriter, tunnelUser string) *connection {
+	compression := defaultCompressionLevel
+	if s.Compression != nil {
+		// Clamp out-of-range caller values (negative disables compression, >9 caps at zlib max).
+		compression = min(max(*s.Compression, minCompressionLevel), maxCompressionLevel)
+	}
 	c := &connection{
 		reader: rasvn.NewLimitedReader(rw, s.MaxRequestSize), tunnelUser: tunnelUser, maxAuthAttempts: s.MaxAuthAttempts,
-		logger: s.Logger, compression: 5, output: rw, maxResponse: s.MaxResponseSize, ctx: ctx,
-	}
-	if s.Compression != nil {
-		c.compression = *s.Compression
+		logger: s.Logger, compression: compression, output: rw, maxResponse: s.MaxResponseSize, ctx: ctx,
 	}
 	c.writer = rasvn.NewWriter(c)
 	if conn, ok := rw.(net.Conn); ok && c.logger != nil && conn.RemoteAddr() != nil {
@@ -379,6 +403,10 @@ func (s *Server) closeStream(cl io.Closer) {
 
 // Shutdown stops accepting, cancels active connections and waits for them.
 func (s *Server) Shutdown(ctx context.Context) error {
+	if s == nil {
+		return errNilServer
+	}
+	ctx = nonNilContext(ctx)
 	s.mu.Lock()
 	if s.done == nil {
 		s.done = make(chan struct{})

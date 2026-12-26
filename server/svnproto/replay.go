@@ -9,12 +9,6 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-func replay(revs bool) func(*connection, context.Context, []rasvn.Item) error {
-	return func(c *connection, ctx context.Context, params []rasvn.Item) error {
-		return c.replay(ctx, params, revs)
-	}
-}
-
 // svnserve/serve.c: replay, replay_range.
 func (c *connection) replay(ctx context.Context, params []rasvn.Item, revs bool) error {
 	var start, end, low svn.Revnum
@@ -57,7 +51,7 @@ func (c *connection) replayRevision(ctx context.Context, rev, low svn.Revnum, se
 		if err != nil {
 			return false, c.readFailure(err, rev, "")
 		}
-		if err = c.writer.WriteTuple("wl", "revprops", propItems(props)); err != nil {
+		if err = c.writer.WriteTuple("wl", wireRevProps, propItems(props)); err != nil {
 			return false, err
 		}
 	}
@@ -66,7 +60,7 @@ func (c *connection) replayRevision(ctx context.Context, rev, low svn.Revnum, se
 	if err := c.session.Replay(ctx, rev, low, send, editor); err != nil {
 		return false, c.abortReplay(ctx, editor, rev, err)
 	}
-	return true, c.writer.WriteTuple("w()", "finish-replay")
+	return true, c.writer.WriteTuple("w()", wireFinishReplay)
 }
 
 func (c *connection) abortReplay(ctx context.Context, editor delta.Editor, rev svn.Revnum, err error) error {
