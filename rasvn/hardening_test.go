@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -117,6 +118,45 @@ func TestDecodeFailureCapsChainDepth(t *testing.T) {
 		}
 		if errors.Is(err, svn.ErrRASvnMalformedData) {
 			t.Fatalf("unexpected truncation for single non-command error: %v", err)
+		}
+	})
+
+	t.Run("bounds_truncation_excerpts_and_preserves_full_child_messages", func(t *testing.T) {
+		t.Parallel()
+		largeOuter := strings.Repeat("é", maxFailureExcerptBytes*4)
+		largeRoot := strings.Repeat("ö", maxFailureExcerptBytes*4)
+		items := make([]Item, maxFailureChainDepth+10)
+		for i := range items {
+			items[i] = List(Number(uint64(svn.ErrFSGeneral)), String([]byte(largeOuter)), String(nil), Number(0))
+		}
+		items[len(items)-1] = List(Number(uint64(svn.ErrFSNotFound)), String([]byte(largeRoot)), String(nil), Number(0))
+
+		err := decodeFailure(items)
+		if !errors.Is(err, svn.ErrRASvnMalformedData) || !errors.Is(err, svn.ErrFSNotFound) {
+			t.Fatalf("unexpected error flags: %v", err)
+		}
+		msg := err.Error()
+		if !utf8.ValidString(msg) {
+			t.Fatalf("truncated diagnostic is not valid UTF-8: %q", msg)
+		}
+		if maxAllowed := 2*maxFailureExcerptBytes + 128; len(msg) > maxAllowed {
+			t.Fatalf("truncated diagnostic length = %d, want <= %d", len(msg), maxAllowed)
+		}
+		// Walk to the innermost retained error and confirm its full original message is intact.
+		var leaf *svn.Error
+		for cur := err; cur != nil; {
+			var se *svn.Error
+			if !errors.As(cur, &se) {
+				break
+			}
+			leaf = se
+			cur = se.Child
+		}
+		if leaf == nil {
+			t.Fatal("missing leaf *svn.Error")
+		}
+		if leaf.Message != largeRoot {
+			t.Fatalf("leaf root message length = %d, want %d", len(leaf.Message), len(largeRoot))
 		}
 	})
 }

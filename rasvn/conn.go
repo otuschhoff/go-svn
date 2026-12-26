@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -29,6 +30,9 @@ const (
 	// maxFailureChainDepth bounds linked *svn.Error chains constructed from
 	// untrusted server failure responses.
 	maxFailureChainDepth = 64
+	// maxFailureExcerptBytes bounds each server error excerpt copied into a
+	// truncation diagnostic so huge wire messages cannot amplify memory use.
+	maxFailureExcerptBytes = 256
 
 	wireStatusSuccess = "success"
 	wireStatusFailure = "failure"
@@ -259,25 +263,38 @@ func (conn *connection) readResponse() ([]Item, error) {
 	}
 }
 
+func failureExcerpt(s string) string {
+	if len(s) <= maxFailureExcerptBytes {
+		return s
+	}
+	n := maxFailureExcerptBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
+}
+
 func decodeFailure(items []Item) error {
 	var child error
-	var tail, root, commandErr *svn.Error
+	var tail, root *svn.Error
+	var commandErrMsg []byte
+	hasCommandErr := false
 	nonCmdCount := 0
 	for _, fields := range slices.Backward(items) {
 		if fields.Kind != ListKind || len(fields.List) < 4 || fields.List[0].Kind != NumberKind || fields.List[1].Kind != StringKind || fields.List[0].Number > math.MaxInt32 {
 			return malformed("invalid error response")
 		}
 		code := svn.Code(fields.List[0].Number) //nolint:gosec // bounded by math.MaxInt32 above
-		message := string(fields.List[1].String)
 		if code == svn.ErrRASvnCmdErr {
-			commandErr = &svn.Error{Code: code, Message: message}
+			commandErrMsg = fields.List[1].String
+			hasCommandErr = true
 			continue
 		}
 		nonCmdCount++
 		if nonCmdCount > maxFailureChainDepth {
 			continue
 		}
-		node := &svn.Error{Code: code, Message: message, Child: child}
+		node := &svn.Error{Code: code, Message: string(fields.List[1].String), Child: child}
 		child = node
 		if nonCmdCount == 1 {
 			root = node
@@ -287,15 +304,15 @@ func decodeFailure(items []Item) error {
 		}
 	}
 	if child == nil {
-		if commandErr == nil {
+		if !hasCommandErr {
 			return malformed("empty error response")
 		}
-		return commandErr
+		return &svn.Error{Code: svn.ErrRASvnCmdErr, Message: string(commandErrMsg)}
 	}
 	if nonCmdCount > maxFailureChainDepth {
-		detail := tail.Error()
-		if rootMsg := root.Error(); rootMsg != detail {
-			detail += ": " + rootMsg
+		detail := failureExcerpt(tail.Error())
+		if rootExcerpt := failureExcerpt(root.Error()); rootExcerpt != detail {
+			detail += ": " + rootExcerpt
 		}
 		return &svn.Error{
 			Code:    svn.ErrRASvnMalformedData,
