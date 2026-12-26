@@ -311,3 +311,26 @@ func TestDAVSecurityEscapingAndHeaders(t *testing.T) {
 		t.Fatalf("MERGE malformed lock token status = %d, want 400", mergeResp.Code)
 	}
 }
+
+func TestWriteErrorLogsTypedIntegerAttributesOnly(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	h := &Handler{
+		Logger: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	}
+	r := httptest.NewRequest(http.MethodGet, "/basic/missing", nil)
+	w := httptest.NewRecorder()
+	q := &request{ctx: t.Context(), r: r, w: w}
+	h.writeError(w, r, q, davError{status: http.StatusBadRequest, message: "forged\nlevel=ERROR msg=injected"})
+
+	got := buf.String()
+	if !strings.Contains(got, "status=400") || !strings.Contains(got, "code=") {
+		t.Fatalf("expected integer status/code attributes in log, got %q", got)
+	}
+	if strings.Contains(got, "forged") || strings.Contains(got, "injected") {
+		t.Fatalf("user-controlled error message leaked into log: %q", got)
+	}
+	if lines := strings.Split(strings.TrimSpace(got), "\n"); len(lines) != 1 {
+		t.Fatalf("expected single log line, got %d: %q", len(lines), got)
+	}
+}

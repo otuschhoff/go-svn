@@ -535,7 +535,12 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, q *request,
 		status, message, code = de.status, de.message, svn.ErrRADAVRequestFailed
 	}
 	if h.Logger != nil {
-		h.Logger.DebugContext(q.ctx, "DAV request failed", "status", status, "code", int(code))
+		// Use typed integer slog attributes so request-derived errors can never
+		// inject control characters or newlines into structured logs.
+		h.Logger.LogAttrs(q.ctx, slog.LevelDebug, "DAV request failed",
+			slog.Int("status", status),
+			slog.Int("code", int(code)),
+		)
 	}
 	// repos.c:4243-4250: COPY errors identify the missing destination, not the source URI.
 	copyTargetMissing := code == svn.ErrFSNotFound && r.Method == "COPY" && q.tree != nil
