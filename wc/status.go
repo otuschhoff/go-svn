@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"maps"
 	"os"
 	"path"
@@ -227,6 +228,16 @@ type leanStatusRow struct {
 	fileExternal   bool
 }
 
+func leanRelpaths(rows []leanStatusRow) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for i := range rows {
+			if !yield(rows[i].relpath) {
+				return
+			}
+		}
+	}
+}
+
 // tryPureBaseStatus handles non-verbose Status/diff/commit on pure-BASE working
 // copies (no working layers, ACTUAL_NODE, LOCK, or WC_LOCK rows) by scanning
 // only 8 columns and parallel-probing os.Lstat, constructing full Info/Status
@@ -244,13 +255,7 @@ func (database *Database) tryPureBaseStatus(ctx context.Context, targetRelpath s
 		return false, err
 	}
 	if !options.skipUnversioned {
-		missing, caseErr := database.missingByCase(ctx, func(yield func(string) bool) {
-			for i := range rows {
-				if !yield(rows[i].relpath) {
-					return
-				}
-			}
-		})
+		missing, caseErr := database.missingByCase(ctx, leanRelpaths(rows))
 		if caseErr != nil || len(missing) != 0 {
 			return false, caseErr
 		}

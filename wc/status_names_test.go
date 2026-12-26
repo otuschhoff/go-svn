@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -55,7 +56,7 @@ func addBaseDirectory(t *testing.T, db *Database, name string) {
 func TestStatusNameInOtherCase(t *testing.T) {
 	t.Parallel()
 	for _, extra := range []int{0, statusParallelThreshold} {
-		t.Run(fmt.Sprint(extra), func(t *testing.T) {
+		t.Run(strconv.Itoa(extra), func(t *testing.T) {
 			t.Parallel()
 			db := createTestWorkingCopy(t)
 			defer testutil.Close(t, db)
