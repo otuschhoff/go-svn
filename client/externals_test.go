@@ -2,6 +2,7 @@ package client_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/notify"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -310,5 +312,79 @@ func TestExportBlocksSymlinkEscapeAndSpillsLargeKeywordFile(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(outsideDir, "pwn.txt")); !os.IsNotExist(statErr) {
 		t.Fatalf("symlink escape wrote outside export root: %v", statErr)
+	}
+}
+
+func TestUpdateCancelPreservesDroppedExternalRegistration(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "keep1"},
+		{Kind: client.ActionPut, Path: "keep1/file", Content: []byte("keep1\n")},
+		{Kind: client.ActionMkdir, Path: "keep2"},
+		{Kind: client.ActionPut, Path: "keep2/file", Content: []byte("keep2\n")},
+		{Kind: client.ActionMkdir, Path: "drop"},
+		{Kind: client.ActionPut, Path: "drop/file", Content: []byte("drop\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/keep1 kept1\n^/keep2 kept2\n^/drop dropped\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drop ^/drop in r2 while keeping ^/keep1 and ^/keep2.
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/keep1 kept1\n^/keep2 kept2\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r2")}, BaseRevision: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancel during processExternals on the remaining external so reconciliation
+	// aborts before reaching the removal loop for "dropped".
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_, err = instance.Update(cancelCtx, working, 2, wc.UpdateOptions{
+		Depth: svn.DepthUnknown,
+		Notify: func(event notify.Notify) {
+			if event.Action == notify.ActionExternalBegin {
+				cancel()
+			}
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Update = %v, want context.Canceled", err)
+	}
+	// The dropped external must still exist on disk and remain registered so
+	// a subsequent update removes it instead of leaving an untracked directory.
+	if _, statErr := os.Stat(filepath.Join(working, "dropped")); statErr != nil {
+		t.Fatalf("dropped external unexpectedly missing after cancelled update: %v", statErr)
+	}
+
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
+		t.Fatalf("retry Update = %v, want nil", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(working, "dropped")); !os.IsNotExist(statErr) {
+		t.Fatalf("dropped external was not removed on retry update: %v", statErr)
+	}
+	if _, err = instance.Status(ctx, working, svn.Revision{}, wc.StatusOptions{}, func(st *wc.Status) error {
+		if st.Path == filepath.Join(working, "dropped") {
+			t.Fatalf("unexpected leftover status for dropped external: %+v", st)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
