@@ -57,6 +57,7 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 		return err
 	}
 	options := wc.UpdateOptions{Depth: depth, IgnoreExternals: *ignoreExternals, Force: *force, Format: format, StorePristine: setting}
+	cmd.checkingOut = true
 	for i, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -65,10 +66,12 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 			return svn.NewError(svn.ErrBadURL, fmt.Sprintf("'%s' does not appear to be a URL", target))
 		}
 		rev, err := cmd.client.CheckoutAt(ctx, target, destinations[i], operative, options)
+		if rev.IsValid() {
+			fmt.Fprintf(cmd.stdout, "Checked out revision %d.\n", rev)
+		}
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.stdout, "Checked out revision %d.\n", rev)
 	}
 	return nil
 }
@@ -347,15 +350,21 @@ func (cmd *command) updateTarget(ctx context.Context, target string, rev svn.Rev
 		fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", cmd.displayPath(target))
 		return svn.InvalidRevnum, false, nil
 	}
+	if updated.IsValid() && (err == nil || errors.Is(err, svn.ErrCLErrorProcessingExternals)) {
+		cmd.printUpdatedRevision(updated)
+	}
 	if err != nil || !updated.IsValid() {
 		return updated, true, err
 	}
-	if cmd.updateChanged {
-		fmt.Fprintf(cmd.stdout, "Updated to revision %d.\n", updated)
-	} else {
-		fmt.Fprintf(cmd.stdout, "At revision %d.\n", updated)
-	}
 	return updated, true, cmd.externalConflicts(ctx, conflicts, tool, count)
+}
+
+func (cmd *command) printUpdatedRevision(revision svn.Revnum) {
+	if cmd.updateChanged {
+		fmt.Fprintf(cmd.stdout, "Updated to revision %d.\n", revision)
+	} else {
+		fmt.Fprintf(cmd.stdout, "At revision %d.\n", revision)
+	}
 }
 
 func (cmd *command) externalConflicts(ctx context.Context, paths []string, tool string, count notify.Func) error {
@@ -413,10 +422,12 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 	conflicts := &conflictCounts{}
 	options.Notify = conflicts.add
 	updated, err := cmd.client.SwitchAt(ctx, target, flags.Arg(0), rev, options)
+	if err == nil || errors.Is(err, svn.ErrCLErrorProcessingExternals) {
+		cmd.printUpdatedRevision(updated)
+	}
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(cmd.stdout, "Updated to revision %d.\n", updated)
 	if err = cmd.acceptConflicts(ctx, conflicts, choice); err != nil {
 		return err
 	}

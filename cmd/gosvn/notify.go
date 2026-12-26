@@ -187,7 +187,7 @@ func (cmd *command) printExternalEnd(event notify.Notify) {
 		fmt.Fprintf(cmd.stdout, "Exported external at revision %d.\n\n", event.Revision)
 	case cmd.exporting:
 		fmt.Fprint(cmd.stdout, "External export complete.\n\n")
-	case event.Copied:
+	case event.Copied || cmd.checkingOut:
 		fmt.Fprintf(cmd.stdout, "Checked out external at revision %d.\n\n", event.Revision)
 	case cmd.updateChanged:
 		fmt.Fprintf(cmd.stdout, "Updated external to revision %d.\n\n", event.Revision)

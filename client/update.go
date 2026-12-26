@@ -71,11 +71,12 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 		return svn.InvalidRevnum, err
 	}
 	if !options.IgnoreExternals {
-		if err := client.processExternals(ctx, database, destination, options, make(map[string]bool), false); err != nil {
+		err = client.processExternals(ctx, database, destination, options, make(map[string]bool), false)
+		if err != nil && !errors.Is(err, svn.ErrCLErrorProcessingExternals) {
 			return svn.InvalidRevnum, err
 		}
 	}
-	return info.Revision, nil
+	return info.Revision, err // the checkout is complete without the failed externals
 }
 
 // Update brings a working copy path to revision and updates its externals.

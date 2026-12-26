@@ -106,6 +106,10 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 	if err != nil {
 		return err
 	}
+	failed := client.processExternals(ctx, database, targetPath, options, make(map[string]bool), false)
+	if failed != nil && !errors.Is(failed, svn.ErrCLErrorProcessingExternals) {
+		return failed
+	}
 	for _, external := range previous {
 		if present[external.LocalPath] {
 			continue
@@ -114,7 +118,7 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 			return err
 		}
 	}
-	return client.processExternals(ctx, database, targetPath, options, make(map[string]bool), false)
+	return failed
 }
 
 // remainingExternals returns the paths of the defined externals that the update keeps.

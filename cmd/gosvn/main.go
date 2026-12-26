@@ -39,6 +39,7 @@ type command struct {
 	commitBase       string
 	updateChanged    bool
 	exporting        bool
+	checkingOut      bool
 	shallowCopyDepth svn.Depth
 	answers          *bufio.Reader // stdin of the conflict resolver, which can run again after a merge
 }
