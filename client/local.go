@@ -336,7 +336,27 @@ func (client *Client) Cleanup(ctx context.Context, targetPath string) error {
 // CleanupWithOptions cleans up the working copy of targetPath as options select.
 func (client *Client) CleanupWithOptions(ctx context.Context, targetPath string, options wc.CleanupOptions) error {
 	options.Target = targetPath
-	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.CleanupWithOptions(ctx, options) })
+	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true, Callbacks: client.Callbacks})
+	if errors.Is(err, svn.ErrWCNotWorkingCopy) {
+		return notWorkingCopyDirectory(targetPath)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = database.Close() }()
+	return database.CleanupWithOptions(ctx, options)
+}
+
+// notWorkingCopyDirectory is the error of libsvn_wc/cleanup.c: can_be_cleaned.
+func notWorkingCopyDirectory(targetPath string) error {
+	absolute, err := filepath.Abs(targetPath)
+	if err != nil {
+		return fmt.Errorf("resolve working copy path: %w", err)
+	}
+	if _, err = os.Lstat(absolute); errors.Is(err, os.ErrNotExist) {
+		return svn.NewError(svn.ErrAPRNoEnt, fmt.Sprintf("'%s' does not exist", absolute))
+	}
+	return svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy directory", absolute))
 }
 
 func (client *Client) withDatabase(ctx context.Context, targetPath string, operation func(*wc.Database) error) error {

@@ -24,6 +24,7 @@ type CleanupOptions struct {
 	RemoveIgnored     bool
 	VacuumPristines   bool
 	IncludeExternals  bool
+	KeepLocks         bool // fail when another client has locked the target; implied by the removals
 	Target            string
 	Notify            func(path string, external bool)
 }
@@ -60,17 +61,20 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 		return err
 	}
 	removing := options.RemoveUnversioned || options.RemoveIgnored
-	if removing {
-		lock, err := database.AcquireLock(ctx, target, -1)
-		if err != nil {
-			return err
+	root, err := database.cleanupRoot(ctx, target, !removing && !options.KeepLocks)
+	if err != nil {
+		return err
+	}
+	lock, err := database.AcquireLock(ctx, root, -1)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := lock.Release(withoutCancel(ctx)); err != nil {
+			result = errors.Join(result, err)
 		}
-		defer func() {
-			if err := lock.Release(withoutCancel(ctx)); err != nil {
-				result = errors.Join(result, err)
-			}
-		}()
-	} else if err := database.recoverWorkingCopy(ctx, target); err != nil {
+	}()
+	if err := database.recoverWorkingCopy(ctx, root); err != nil {
 		return err
 	}
 	if removing || options.IncludeExternals {
@@ -78,10 +82,49 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 			return err
 		}
 	}
-	if options.VacuumPristines {
+	// Another client can add texts while it holds the lock of another directory.
+	if options.VacuumPristines && lock.relpath == "" {
 		return database.vacuumPristines(ctx)
 	}
 	return nil
+}
+
+// cleanupRoot returns the directory to lock for a cleanup of target: the parent whose
+// lock covers target, or target. It can break the locks there and below
+// (libsvn_wc/cleanup.c: cleanup_internal).
+func (database *Database) cleanupRoot(ctx context.Context, target string, breakLocks bool) (string, error) {
+	relpath, err := database.localRelpath(target)
+	if err != nil {
+		return "", err
+	}
+	root := relpath
+	rows, err := database.sql.QueryContext(ctx, `SELECT local_dir_relpath, locked_levels FROM WC_LOCK WHERE wc_id = ?`, database.wcID)
+	if err != nil {
+		return "", sqlTargetError("list working-copy locks for", target, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var name string
+		var levels int
+		if err := rows.Scan(&name, &levels); err != nil {
+			return "", sqlTargetError("scan working-copy lock for", target, err)
+		}
+		if len(name) < len(root) && lockCovers(name, levels, relpath) {
+			root = name
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", sqlTargetError("iterate working-copy locks for", target, err)
+	}
+	if err := rows.Close(); err != nil {
+		return "", sqlTargetError("close working-copy lock query for", target, err)
+	}
+	if breakLocks {
+		if _, err := database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ?1 AND (?2 = '' OR local_dir_relpath = ?2 OR substr(local_dir_relpath, 1, length(?2) + 1) = ?2 || '/')`, database.wcID, root); err != nil {
+			return "", fmt.Errorf("clear working copy locks: %w", err)
+		}
+	}
+	return filepath.Join(database.wcRoot, filepath.FromSlash(root)), nil
 }
 
 func (database *Database) recoverWorkingCopy(ctx context.Context, target string) error {
@@ -91,13 +134,7 @@ func (database *Database) recoverWorkingCopy(ctx context.Context, target string)
 	if err := database.RunWorkQueue(ctx); err != nil {
 		return err
 	}
-	if err := database.repairTimestamps(ctx, target); err != nil {
-		return err
-	}
-	if _, err := database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ?`, database.wcID); err != nil {
-		return fmt.Errorf("clear working copy locks: %w", err)
-	}
-	return nil
+	return database.repairTimestamps(ctx, target)
 }
 
 func (database *Database) cleanupPaths(ctx context.Context, target string, options CleanupOptions) error {

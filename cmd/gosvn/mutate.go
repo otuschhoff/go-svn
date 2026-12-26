@@ -895,13 +895,18 @@ func (cmd *command) cleanup(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse cleanup flags: %w", err)
 	}
 	for _, target := range defaultTargets(flags.Args()) {
-		opts := wc.CleanupOptions{RemoveUnversioned: *removeUnversioned, RemoveIgnored: *removeIgnored, VacuumPristines: *vacuum || !*removeUnversioned && !*removeIgnored, IncludeExternals: *includeExternals}
+		// Without these options cleanup recovers the working copy and breaks its locks.
+		tidy := *removeUnversioned || *removeIgnored || *vacuum
+		opts := wc.CleanupOptions{RemoveUnversioned: *removeUnversioned, RemoveIgnored: *removeIgnored, VacuumPristines: *vacuum || !tidy, IncludeExternals: *includeExternals, KeepLocks: tidy}
 		if !cmd.global.quiet {
 			opts.Notify = cmd.notifyCleanup
 		}
 		if err := cmd.client.CleanupWithOptions(ctx, target, opts); err != nil {
-			if errors.Is(err, svn.ErrWCLocked) {
-				return svn.NewError(svn.ErrWCLocked, "Working copy locked; run 'svn cleanup' without removal options first")
+			switch {
+			case tidy && errors.Is(err, svn.ErrWCLocked):
+				return svn.Wrap(svn.ErrWCLocked, fmt.Sprintf("Working copy locked; if no other Subversion client is currently using the working copy, try running '%s cleanup' without the --remove-unversioned and --remove-ignored options first.", programName()), err)
+			case tidy && errors.Is(err, svn.ErrWCNotWorkingCopy):
+				return svn.Wrap(svn.ErrCLArgParsingError, "Cannot remove unversioned or ignored items from something that is not a working copy", err)
 			}
 			return err
 		}

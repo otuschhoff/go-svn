@@ -49,9 +49,6 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 	// commit.c: acquire the WC write lock before harvesting any changes.
 	anchor := commitAnchor(ctx, database, targets)
 	lock, err := database.AcquireLock(ctx, anchor, -1)
-	if errors.Is(err, svn.ErrWCLocked) {
-		return nil, svn.Wrap(svn.ErrWCLocked, fmt.Sprintf("Working copy '%s' locked", anchor), err)
-	}
 	if err != nil {
 		return nil, err
 	}

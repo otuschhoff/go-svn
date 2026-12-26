@@ -134,6 +134,9 @@ func reportRunError(stderr io.Writer, err error) {
 	if errors.Is(err, svn.ErrWCUpgradeRequired) {
 		fmt.Fprintf(stderr, "%s: E155036: Please see the 'svn upgrade' command\n", diagnosticName())
 	}
+	if code, _ := svn.ErrorCode(err); code == svn.ErrWCLocked {
+		fmt.Fprintf(stderr, "%s: E155004: Run '%s cleanup' to remove locks (type '%[2]s help cleanup' for details)\n", diagnosticName(), programName())
+	}
 	const maxErrorChainDepth = 16
 	chain := false
 	for depth := 0; err != nil && depth < maxErrorChainDepth; depth++ {

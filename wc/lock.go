@@ -2,7 +2,9 @@ package wc
 
 import (
 	"context"
+	"fmt"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -48,7 +50,8 @@ func (database *Database) AcquireLock(ctx context.Context, targetPath string, le
 			return nil, sqlTargetError("scan working-copy lock for", targetPath, err)
 		}
 		if lockCovers(existing, existingLevels, relpath) || lockCovers(relpath, levels, existing) {
-			return nil, svn.NewError(svn.ErrWCLocked, targetPath)
+			owner := svn.NewError(svn.ErrWCLocked, fmt.Sprintf("'%s' is already locked.", filepath.Join(database.wcRoot, filepath.FromSlash(existing))))
+			return nil, svn.Wrap(svn.ErrWCLocked, fmt.Sprintf("Working copy '%s' locked.", absolutePath(targetPath)), owner)
 		}
 	}
 	if err := rows.Err(); err != nil {
