@@ -228,6 +228,21 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			want: "urn:foo://a:b@c",
 		},
 		{
+			name: "malformed_scheme_with_question_mark_before_scheme_sep",
+			raw:  "http?://alice:" + pw + "@host/repo",
+			want: "http?://alice:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_scheme_with_slash_before_scheme_sep",
+			raw:  "http/bad://alice:" + pw + "@host/repo",
+			want: "http/bad://alice:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_scheme_with_hash_before_scheme_sep",
+			raw:  "http#bad://alice:" + pw + "@host/repo",
+			want: "http#bad://alice:xxxxx@host/repo",
+		},
+		{
 			name: "unicode_host_with_query_colon_and_at_unchanged",
 			raw:  "http://münich.example?x=a:b@c",
 			want: "http://münich.example?x=a:b@c",

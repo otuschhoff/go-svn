@@ -98,12 +98,8 @@ func isSimpleASCIIHostPort(hostPort string) bool {
 	return isSimpleASCIIAuthority(host) && isOptionalDecimalPort(port)
 }
 
-func isValidSimplePrefix(prefix string) bool {
-	if prefix == urlAuthorityPrefix {
-		return true
-	}
-	scheme, ok := strings.CutSuffix(prefix, urlSchemeSep)
-	if !ok || scheme == "" {
+func isValidSimpleScheme(scheme string) bool {
+	if scheme == "" {
 		return false
 	}
 	for i := range len(scheme) {
@@ -122,6 +118,22 @@ func isValidSimplePrefix(prefix string) bool {
 	return true
 }
 
+func isValidSimplePrefix(prefix string) bool {
+	if prefix == urlAuthorityPrefix {
+		return true
+	}
+	scheme, ok := strings.CutSuffix(prefix, urlSchemeSep)
+	return ok && isValidSimpleScheme(scheme)
+}
+
+func isValidOpaqueURL(raw string, sep int) bool {
+	if scheme, _, hasColon := strings.Cut(raw[:sep], ":"); hasColon && isValidSimpleScheme(scheme) && isSimpleTail(raw[len(scheme)+1:]) {
+		return true
+	}
+	parsed, err := url.Parse(raw)
+	return err == nil && parsed.Scheme != ""
+}
+
 func isSimpleTail(tail string) bool {
 	for i := range len(tail) {
 		b := tail[i]
@@ -130,6 +142,25 @@ func isSimpleTail(tail string) bool {
 		}
 	}
 	return true
+}
+
+func splitURLPrefix(raw string) (string, string, bool, bool) {
+	if strings.HasPrefix(raw, urlAuthorityPrefix) {
+		return raw[:len(urlAuthorityPrefix)], raw[len(urlAuthorityPrefix):], true, false
+	}
+	sep := strings.Index(raw, urlSchemeSep)
+	if sep < 0 {
+		return "", "", false, false
+	}
+	end := sep + len(urlSchemeSep)
+	prefix, rest := raw[:end], raw[end:]
+	if !strings.ContainsAny(raw[:sep], urlSchemeForbidden) {
+		return prefix, rest, true, false
+	}
+	if isValidOpaqueURL(raw, sep) {
+		return "", "", false, false
+	}
+	return prefix, rest, false, true
 }
 
 // RedactURL masks any ":password@" userinfo in a raw URL string so credentials
@@ -144,13 +175,11 @@ func isSimpleTail(tail string) bool {
 // "?", "#", or whitespace inside userinfo before "@") conservatively mask from
 // the first ":" through the last "@".
 func RedactURL(raw string) string {
-	var prefix, rest string
-	if strings.HasPrefix(raw, urlAuthorityPrefix) {
-		prefix, rest = raw[:len(urlAuthorityPrefix)], raw[len(urlAuthorityPrefix):]
-	} else if sep := strings.Index(raw, urlSchemeSep); sep >= 0 && !strings.ContainsAny(raw[:sep], urlSchemeForbidden) {
-		end := sep + len(urlSchemeSep)
-		prefix, rest = raw[:end], raw[end:]
-	} else {
+	prefix, rest, hasAuthority, malformedScheme := splitURLPrefix(raw)
+	if malformedScheme {
+		return redactMalformedRest(prefix, rest, raw)
+	}
+	if !hasAuthority {
 		return raw
 	}
 	authority := rest
