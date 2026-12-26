@@ -652,3 +652,74 @@ func TestExcludeEditedFileExternalAndLockedDirExternalDoesNotCorruptRetry(t *tes
 		t.Fatalf("e/edited.txt = (%q, %v), want preserved local edit", got, err)
 	}
 }
+
+func TestSubtreeUpdateCancelDoesNotRestoreSiblingExternals(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/sub1"},
+		{Kind: client.ActionMkdir, Path: "trunk/sub2"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionPut, Path: "lib/file", Content: []byte("lib\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/sub1", PropertyName: "svn:externals", PropertyValue: []byte("^/lib drop1\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/sub2", PropertyName: "svn:externals", PropertyValue: []byte("^/lib/file sib.txt\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	// Drop sub1/drop1 in r2.
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk/sub1", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r2")}, BaseRevision: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a sibling operation detaching sub2/sib.txt while sub1's Update
+	// is cancelled at ActionUpdateCompleted: recovery must restore sub1/drop1
+	// without re-inserting sibling sub2/sib.txt outside sub1's locked scope.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_, err = instance.Update(cancelCtx, filepath.Join(working, "sub1"), 2, wc.UpdateOptions{
+		Depth: svn.DepthUnknown,
+		Notify: func(event notify.Notify) {
+			if event.Action == notify.ActionUpdateCompleted {
+				sqlDB, openErr := sql.Open("sqlite", filepath.Join(working, ".svn", "wc.db"))
+				if openErr == nil {
+					_, _ = sqlDB.ExecContext(ctx, "DELETE FROM EXTERNALS WHERE local_relpath='sub2/sib.txt'")
+					_ = sqlDB.Close()
+				}
+				cancel()
+			}
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled subtree Update = %v, want context.Canceled", err)
+	}
+
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	externals, err := db.Externals(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(externals) != 1 || externals[0].LocalPath != "sub1/drop1" {
+		t.Fatalf("externals after subtree cancel = %+v, want only sub1/drop1", externals)
+	}
+}

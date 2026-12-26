@@ -151,7 +151,7 @@ func checkedOutExternals(ctx context.Context, destination string) ([]wc.External
 	if err != nil {
 		return nil, err
 	}
-	return database.Externals(ctx)
+	return externalsUnderTarget(ctx, database, destination)
 }
 
 // Update brings a working copy path to revision and updates its externals.
@@ -197,7 +197,7 @@ func (client *Client) updateLocked(ctx context.Context, database *wc.Database, t
 		return svn.InvalidRevnum, err
 	}
 	defer func() { _ = session.Close() }()
-	previous, err := database.Externals(ctx)
+	previous, err := externalsUnderTarget(ctx, database, targetPath)
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
@@ -295,7 +295,7 @@ func (client *Client) SwitchAt(ctx context.Context, targetPath, switchURL string
 }
 
 func (client *Client) switchLocked(ctx context.Context, database *wc.Database, session ra.Session, targetPath, switchURL string, operative svn.Revision, options wc.UpdateOptions) (svn.Revnum, error) {
-	previous, err := database.Externals(ctx)
+	previous, err := externalsUnderTarget(ctx, database, targetPath)
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}

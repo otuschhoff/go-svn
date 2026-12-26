@@ -396,8 +396,13 @@ func TestRemoveFileExternalNotPresentPreservesUnversionedReplacement(t *testing.
 		t.Fatalf("unversioned replacement file = %q, want preserved", got)
 	}
 
-	// Missing on disk with a not-present non-external node: safe to clear stale EXTERNALS row.
+	// Missing on disk with a not-present non-external node AND an unrelated
+	// ACTUAL_NODE row (e.g. a tree conflict): clear the stale EXTERNALS row
+	// while preserving ACTUAL_NODE intact.
 	if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'absent.txt',0,'',1,'absent.txt',1,'not-present','file')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE (wc_id,local_relpath,parent_relpath,changelist) VALUES (1,'absent.txt','','keep-conflict')`); err != nil {
 		t.Fatal(err)
 	}
 	absentExt := External{LocalPath: "absent.txt", ParentPath: "", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeFile, DefinitionPath: "", DefinitionReposPath: "a/absent.txt"}
@@ -415,6 +420,44 @@ func TestRemoveFileExternalNotPresentPreservesUnversionedReplacement(t *testing.
 		if ext.LocalPath == "absent.txt" {
 			t.Fatalf("stale absent.txt registration was not cleared: %+v", externals)
 		}
+	}
+	var actualCount int
+	if err = db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM ACTUAL_NODE WHERE wc_id=1 AND local_relpath='absent.txt'`).Scan(&actualCount); err != nil || actualCount != 1 {
+		t.Fatalf("ACTUAL_NODE count for non-external absent.txt = (%d, %v), want (1, nil)", actualCount, err)
+	}
+}
+
+func TestRemoveExternalDoesNotPruneAboveDefiningDir(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	if _, err := db.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+		t.Fatal(err)
+	}
+	// Create empty unversioned parent "a", while defining dir "a/b" is missing.
+	aboveDir := filepath.Join(db.RootPath(), "a")
+	if err := os.MkdirAll(aboveDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ext := External{
+		LocalPath:           "a/b/ext",
+		ParentPath:          "a/b",
+		RepositoryID:        1,
+		Presence:            PresenceNormal,
+		Kind:                svn.NodeDir,
+		DefinitionPath:      "a/b",
+		DefinitionReposPath: "lib",
+	}
+	if err := db.RegisterExternal(ctx, ext); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RemoveExternal(ctx, ext, false); err != nil {
+		t.Fatalf("RemoveExternal(a/b/ext) = %v, want nil", err)
+	}
+	if _, err := os.Stat(aboveDir); err != nil {
+		t.Fatalf("ancestor directory above defining dir was pruned: %v", err)
 	}
 }
 

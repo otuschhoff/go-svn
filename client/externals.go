@@ -162,6 +162,31 @@ func restorePendingExternalRemovals(ctx context.Context, database *wc.Database, 
 	return restoreErr
 }
 
+// externalsUnderTarget returns only the registered externals defined at or
+// below targetPath so snapshots and abort-recovery writes stay strictly within
+// the operation's locked subtree and never touch sibling working-copy scopes.
+func externalsUnderTarget(ctx context.Context, database *wc.Database, targetPath string) ([]wc.External, error) {
+	target, err := filepath.Abs(targetPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve externals target: %w", err)
+	}
+	all, err := database.Externals(ctx)
+	if err != nil {
+		return nil, err
+	}
+	scoped := make([]wc.External, 0, len(all))
+	for _, external := range all {
+		below, belowErr := externalDefinedBelow(database, target, external)
+		if belowErr != nil {
+			return nil, belowErr
+		}
+		if below {
+			scoped = append(scoped, external)
+		}
+	}
+	return scoped, nil
+}
+
 // shouldRestoreExternals reports whether an aborted update/switch/checkout
 // should restore its pre-operation EXTERNALS snapshot. Exclusions manage their
 // own registrations (detaching edited file externals while retaining locked
@@ -479,7 +504,7 @@ func (client *Client) updateExternalWC(ctx context.Context, session ra.Session, 
 		}
 	}
 	return database.WithLock(ctx, destination, false, func() error {
-		previous, err := database.Externals(ctx)
+		previous, err := externalsUnderTarget(ctx, database, destination)
 		if err != nil {
 			return err
 		}

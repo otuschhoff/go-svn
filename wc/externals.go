@@ -592,6 +592,9 @@ func (database *Database) RegisterExternal(ctx context.Context, external Externa
 // removeFileExternal atomically detaches a file external's NODES, ACTUAL_NODE,
 // and EXTERNALS metadata in a single transaction, unlinking the working file
 // before commit unless local modifications keep it (returning ErrWCLeftLocalMod).
+// ACTUAL_NODE and NODES rows are only deleted when a tracked file_external=1
+// node exists, so clearing a stale EXTERNALS row never erases unrelated tree
+// conflicts.
 func (database *Database) removeFileExternal(ctx context.Context, external External, targetPath string, missing, force bool) (bool, error) {
 	remove, left := database.canRemoveFileExternal(ctx, targetPath, missing, force)
 	if !remove && !errors.Is(left, svn.ErrWCLeftLocalMod) {
@@ -602,11 +605,17 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 		return false, sqlTargetError("begin file external removal", external.LocalPath, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err = tx.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND file_external=1`, database.wcID, external.LocalPath); err != nil {
-		return false, sqlTargetError("delete file external node", external.LocalPath, err)
+	var hasFileExternal bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES WHERE wc_id=? AND local_relpath=? AND file_external=1)`, database.wcID, external.LocalPath).Scan(&hasFileExternal); err != nil {
+		return false, sqlTargetError("check file external node", external.LocalPath, err)
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath); err != nil {
-		return false, sqlTargetError("delete changes of file external", external.LocalPath, err)
+	if hasFileExternal {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath); err != nil {
+			return false, sqlTargetError("delete changes of file external", external.LocalPath, err)
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND (file_external=1 OR (op_depth>0 AND presence='base-deleted'))`, database.wcID, external.LocalPath); err != nil {
+			return false, sqlTargetError("delete file external node", external.LocalPath, err)
+		}
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath); err != nil {
 		return false, sqlTargetError("delete external registration", external.LocalPath, err)
@@ -629,7 +638,9 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 // They would obstruct a new external in their place. Like libsvn_client/externals.c: handle_external_item_removal.
 func (database *Database) removeEmptyParents(ctx context.Context, external External) error {
 	parent, err := database.deepestExistingParentDir(svnpath.RelpathDirname(external.LocalPath))
-	if err != nil || parent == "" {
+	// Never prune ancestors above external.DefinitionPath (e.g. when the
+	// defining directory itself is already absent on disk).
+	if err != nil || parent == "" || !svnpath.RelpathIsAncestor(external.DefinitionPath, parent) {
 		return err
 	}
 	owner, top := database, external.DefinitionPath
@@ -734,6 +745,15 @@ func (database *Database) canRemoveFileExternal(ctx context.Context, targetPath 
 	}
 	if force || missing {
 		return true, nil
+	}
+	if info.Schedule == ScheduleDelete {
+		// Under `svn delete --keep-local`, statusForInfo skips property and
+		// filesystem comparison; probe against base pristine content anyway so
+		// locally edited file externals are preserved (matching svn 1.15.0).
+		probe := *info
+		probe.Schedule = ScheduleNormal
+		probe.Presence = PresenceNormal
+		info = &probe
 	}
 	status, err := database.statusForInfo(ctx, info)
 	if err != nil {
