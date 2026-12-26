@@ -69,9 +69,10 @@ func TestWithLockInvalidArguments(t *testing.T) {
 	if err := db.WithLock(t.Context(), db.RootPath(), false, nil); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Errorf("WithLock without an operation: %v", err)
 	}
-	for range 2 { // The first call leaves no lock behind.
-		if err := db.WithLock(nil, db.RootPath(), false, func() error { return nil }); err != nil { //nolint:staticcheck // A nil context is the case under test.
-			t.Errorf("WithLock without a context: %v", err)
-		}
+	if err := db.WithLock(nil, db.RootPath(), false, func() error { return nil }); !errors.Is(err, svn.ErrIncorrectParams) { //nolint:staticcheck // A nil context is the case under test.
+		t.Errorf("WithLock without a context: %v", err)
+	}
+	if err := db.WithLock(t.Context(), db.RootPath(), false, func() error { return nil }); err != nil {
+		t.Errorf("a call above left a lock behind: %v", err)
 	}
 }

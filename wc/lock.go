@@ -75,11 +75,8 @@ func (database *Database) AcquireLock(ctx context.Context, targetPath string, le
 // With anchor that of a directory is its parent, unless it is switched or the root of the working copy.
 // Ported from libsvn_wc/lock.c: svn_wc__acquire_write_lock.
 func (database *Database) LockDirectory(ctx context.Context, targetPath string, anchor bool) (string, error) {
-	if database == nil || database.sql == nil {
+	if ctx == nil || database == nil || database.sql == nil {
 		return "", svn.ErrIncorrectParams
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
@@ -102,9 +99,6 @@ func (database *Database) LockDirectory(ctx context.Context, targetPath string, 
 func (database *Database) WithLock(ctx context.Context, targetPath string, anchor bool, operation func() error) (resultErr error) {
 	if operation == nil {
 		return svn.ErrIncorrectParams
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	directory, err := database.LockDirectory(ctx, targetPath, anchor)
 	if err != nil {
