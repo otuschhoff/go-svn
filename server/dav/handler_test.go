@@ -2,6 +2,7 @@ package dav
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra/conformance"
 	_ "github.com/otuschhoff/go-svn/radav"
 	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 func fixture(t testing.TB) string {
@@ -312,25 +314,48 @@ func TestDAVSecurityEscapingAndHeaders(t *testing.T) {
 	}
 }
 
+type recordCaptureHandler struct {
+	records []slog.Record
+}
+
+func (*recordCaptureHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *recordCaptureHandler) Handle(_ context.Context, r slog.Record) error {
+	h.records = append(h.records, r.Clone())
+	return nil
+}
+
+func (h *recordCaptureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *recordCaptureHandler) WithGroup(string) slog.Handler      { return h }
+
 func TestWriteErrorLogsTypedIntegerAttributesOnly(t *testing.T) {
 	t.Parallel()
-	var buf bytes.Buffer
-	h := &Handler{
-		Logger: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})),
-	}
+	capture := &recordCaptureHandler{}
+	h := &Handler{Logger: slog.New(capture)}
 	r := httptest.NewRequest(http.MethodGet, "/basic/missing", nil)
 	w := httptest.NewRecorder()
 	q := &request{ctx: t.Context(), r: r, w: w}
 	h.writeError(w, r, q, davError{status: http.StatusBadRequest, message: "forged\nlevel=ERROR msg=injected"})
 
-	got := buf.String()
-	if !strings.Contains(got, "status=400") || !strings.Contains(got, "code=") {
-		t.Fatalf("expected integer status/code attributes in log, got %q", got)
+	if len(capture.records) != 1 {
+		t.Fatalf("captured %d records, want 1", len(capture.records))
 	}
-	if strings.Contains(got, "forged") || strings.Contains(got, "injected") {
-		t.Fatalf("user-controlled error message leaked into log: %q", got)
+	rec := capture.records[0]
+	if rec.Level != slog.LevelDebug || rec.Message != "DAV request failed" {
+		t.Fatalf("record = (%v, %q), want (DEBUG, %q)", rec.Level, rec.Message, "DAV request failed")
 	}
-	if lines := strings.Split(strings.TrimSpace(got), "\n"); len(lines) != 1 {
-		t.Fatalf("expected single log line, got %d: %q", len(lines), got)
+	attrs := make([]slog.Attr, 0, rec.NumAttrs())
+	rec.Attrs(func(a slog.Attr) bool {
+		attrs = append(attrs, a)
+		return true
+	})
+	if len(attrs) != 2 {
+		t.Fatalf("got %d attrs (%v), want exactly 2 (status, code)", len(attrs), attrs)
+	}
+	if attrs[0].Key != "status" || attrs[0].Value.Kind() != slog.KindInt64 || attrs[0].Value.Int64() != http.StatusBadRequest {
+		t.Fatalf("attr[0] = (%q, %v, %v), want (\"status\", Int64, %d)", attrs[0].Key, attrs[0].Value.Kind(), attrs[0].Value, http.StatusBadRequest)
+	}
+	if attrs[1].Key != "code" || attrs[1].Value.Kind() != slog.KindInt64 || attrs[1].Value.Int64() != int64(svn.ErrRADAVRequestFailed) {
+		t.Fatalf("attr[1] = (%q, %v, %v), want (\"code\", Int64, %d)", attrs[1].Key, attrs[1].Value.Kind(), attrs[1].Value, int64(svn.ErrRADAVRequestFailed))
 	}
 }
