@@ -29,7 +29,11 @@ func TestOracleWCNGInteropHandOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = repo.Close() })
+	t.Cleanup(func() {
+		if closeErr := repo.Close(); closeErr != nil {
+			t.Errorf("close repo: %v", closeErr)
+		}
+	})
 	repoURL := repo.URL()
 
 	runApache := func(args ...string) string {

@@ -77,7 +77,11 @@ func TestDAVMidStreamTruncationAndCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = repo.Close() })
+	t.Cleanup(func() {
+		if closeErr := repo.Close(); closeErr != nil {
+			t.Errorf("close repo: %v", closeErr)
+		}
+	})
 
 	var logBuf syncBuffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
@@ -90,7 +94,7 @@ func TestDAVMidStreamTruncationAndCancellation(t *testing.T) {
 
 	createTxn := func(t *testing.T) string {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/nested/a/b/svn/!svn/me", strings.NewReader("( create-txn )"))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/nested/a/b/svn/!svn/me", strings.NewReader("( create-txn )"))
 		req.Header.Set("Content-Type", "application/vnd.svn-skel")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
@@ -100,16 +104,8 @@ func TestDAVMidStreamTruncationAndCancellation(t *testing.T) {
 		return w.Header().Get("SVN-Txn-Name")
 	}
 
-	t.Run("truncated_fulltext_PUT_does_not_create_file", func(t *testing.T) {
-		txn := createTxn(t)
-		req := httptest.NewRequest(http.MethodPut, "/nested/a/b/svn/!svn/txr/"+txn+"/partial.txt",
-			&errAfterReader{data: []byte("partial"), err: io.ErrUnexpectedEOF})
-		req.ContentLength = -1 // simulate chunked transfer aborted mid-body
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, req)
-		if w.Code < 400 {
-			t.Fatalf("expected error on truncated PUT, got %d", w.Code)
-		}
+	assertTxnPathAbsent := func(t *testing.T, txn, path, label string) {
+		t.Helper()
 		opened, openErr := repo.OpenTxn(t.Context(), txn)
 		if openErr != nil {
 			t.Fatal(openErr)
@@ -118,15 +114,28 @@ func TestDAVMidStreamTruncationAndCancellation(t *testing.T) {
 		if rootErr != nil {
 			t.Fatal(rootErr)
 		}
-		if kind, ckErr := root.CheckPath(t.Context(), "/partial.txt"); ckErr != nil || kind != svn.NodeNone {
-			t.Fatalf("truncated PUT mutated txn: kind=%v err=%v", kind, ckErr)
+		if kind, ckErr := root.CheckPath(t.Context(), path); ckErr != nil || kind != svn.NodeNone {
+			t.Fatalf("%s mutated txn: path=%s kind=%v err=%v", label, path, kind, ckErr)
 		}
+	}
+
+	t.Run("truncated_fulltext_PUT_does_not_create_file", func(t *testing.T) {
+		txn := createTxn(t)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/nested/a/b/svn/!svn/txr/"+txn+"/partial.txt",
+			&errAfterReader{data: []byte("partial"), err: io.ErrUnexpectedEOF})
+		req.ContentLength = -1 // simulate chunked transfer aborted mid-body
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code < 400 {
+			t.Fatalf("expected error on truncated PUT, got %d", w.Code)
+		}
+		assertTxnPathAbsent(t, txn, "/partial.txt", "truncated PUT")
 	})
 
 	t.Run("truncated_svndiff_PUT_does_not_create_file", func(t *testing.T) {
 		txn := createTxn(t)
 		// Valid svndiff0 magic followed by abrupt EOF mid-window.
-		req := httptest.NewRequest(http.MethodPut, "/nested/a/b/svn/!svn/txr/"+txn+"/delta.bin",
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/nested/a/b/svn/!svn/txr/"+txn+"/delta.bin",
 			&errAfterReader{data: []byte("SVN\x00\x00\x00\x10"), err: errors.New("connection reset")})
 		req.Header.Set("Content-Type", davxml.Svndiff)
 		req.ContentLength = -1
@@ -135,17 +144,7 @@ func TestDAVMidStreamTruncationAndCancellation(t *testing.T) {
 		if w.Code < 400 {
 			t.Fatalf("expected error on truncated svndiff PUT, got %d", w.Code)
 		}
-		opened, openErr := repo.OpenTxn(t.Context(), txn)
-		if openErr != nil {
-			t.Fatal(openErr)
-		}
-		root, rootErr := opened.Root(t.Context())
-		if rootErr != nil {
-			t.Fatal(rootErr)
-		}
-		if kind, ckErr := root.CheckPath(t.Context(), "/delta.bin"); ckErr != nil || kind != svn.NodeNone {
-			t.Fatalf("truncated svndiff PUT mutated txn: kind=%v err=%v", kind, ckErr)
-		}
+		assertTxnPathAbsent(t, txn, "/delta.bin", "truncated svndiff PUT")
 	})
 
 	t.Run("canceled_ctx_on_PUT_REPORT_MERGE", func(t *testing.T) {
@@ -161,17 +160,7 @@ func TestDAVMidStreamTruncationAndCancellation(t *testing.T) {
 		if pw.Code < 400 {
 			t.Fatalf("canceled PUT unexpectedly succeeded: status=%d", pw.Code)
 		}
-		opened, openErr := repo.OpenTxn(t.Context(), txn)
-		if openErr != nil {
-			t.Fatal(openErr)
-		}
-		root, rootErr := opened.Root(t.Context())
-		if rootErr != nil {
-			t.Fatal(rootErr)
-		}
-		if kind, ckErr := root.CheckPath(t.Context(), "/canceled.txt"); ckErr != nil || kind != svn.NodeNone {
-			t.Fatalf("canceled PUT mutated txn: kind=%v err=%v", kind, ckErr)
-		}
+		assertTxnPathAbsent(t, txn, "/canceled.txt", "canceled PUT")
 
 		repCtx, repCancel := context.WithCancel(t.Context())
 		defer repCancel()
@@ -199,7 +188,7 @@ func TestDAVMidStreamTruncationAndCancellation(t *testing.T) {
 		if head, headErr := repo.Youngest(t.Context()); headErr != nil || head != 0 {
 			t.Fatalf("canceled MERGE advanced HEAD: head=%d err=%v", head, headErr)
 		}
-		if _, openErr = repo.OpenTxn(t.Context(), txn); openErr != nil {
+		if _, openErr := repo.OpenTxn(t.Context(), txn); openErr != nil {
 			t.Fatalf("canceled MERGE removed pending txn %s: %v", txn, openErr)
 		}
 	})
@@ -207,7 +196,7 @@ func TestDAVMidStreamTruncationAndCancellation(t *testing.T) {
 	t.Run("nested_mount_and_DenyRecursiveRoot_mod_dontdothat", func(t *testing.T) {
 		guarded := &Handler{RootPath: dir, MountPath: "/nested/a/b/svn", DenyRecursiveRoot: true, Logger: logger}
 		updateBody := `<S:update-report xmlns:S="svn:"><S:src-path>/nested/a/b/svn</S:src-path><S:entry rev="0" start-empty="true"></S:entry></S:update-report>`
-		req := httptest.NewRequest("REPORT", "/nested/a/b/svn/!svn/me", strings.NewReader(updateBody))
+		req := httptest.NewRequestWithContext(t.Context(), "REPORT", "/nested/a/b/svn/!svn/me", strings.NewReader(updateBody))
 		req.Header.Set("Content-Type", xmlType)
 		w := httptest.NewRecorder()
 		guarded.ServeHTTP(w, req)

@@ -4,6 +4,7 @@ package svnproto
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -16,6 +17,33 @@ import (
 	"github.com/otuschhoff/go-svn/server"
 )
 
+func loadBasicSvnserveRepo(t *testing.T, svnadmin, svnserveConf string, extraConf map[string]string) (string, string) {
+	t.Helper()
+	root := t.TempDir()
+	repo := filepath.Join(root, "basic")
+	if out, err := exec.CommandContext(t.Context(), svnadmin, "create", repo).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svnadmin
+		t.Fatalf("svnadmin create: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile("../../testdata/repos/basic.dump")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), svnadmin, "load", "-q", repo) //nolint:gosec // integration test invokes local svnadmin
+	cmd.Stdin = bytes.NewReader(data)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("svnadmin load: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "conf", "svnserve.conf"), []byte(svnserveConf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range extraConf {
+		if err := os.WriteFile(filepath.Join(repo, "conf", name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root, repo
+}
+
 // TestOracleSvnserveParity runs identical SVN write/lock/status/log workflows
 // against Apache svnserve and gosvnserve (server/svnproto), asserting
 // canonicalized svn status -u --xml and canonicalized svnadmin dump parity.
@@ -23,30 +51,9 @@ func TestOracleSvnserveParity(t *testing.T) {
 	svnExe := testutil.RequireTool(t, "svn", "GOSVN_SVN")
 	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 
-	loadRepo := func() (string, string) {
-		root := t.TempDir()
-		repo := filepath.Join(root, "basic")
-		if out, err := exec.CommandContext(t.Context(), svnadmin, "create", repo).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svnadmin
-			t.Fatalf("svnadmin create: %v\n%s", err, out)
-		}
-		data, err := os.ReadFile("../../testdata/repos/basic.dump")
-		if err != nil {
-			t.Fatal(err)
-		}
-		cmd := exec.CommandContext(t.Context(), svnadmin, "load", "-q", repo) //nolint:gosec // integration test invokes local svnadmin
-		cmd.Stdin = bytes.NewReader(data)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("svnadmin load: %v\n%s", err, out)
-		}
-		conf := "[general]\nanon-access = write\n"
-		if err := os.WriteFile(filepath.Join(repo, "conf", "svnserve.conf"), []byte(conf), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return root, repo
-	}
-
-	apRoot, apRepo := loadRepo()
-	goRoot, goRepo := loadRepo()
+	const conf = "[general]\nanon-access = write\n"
+	apRoot, apRepo := loadBasicSvnserveRepo(t, svnadmin, conf, nil)
+	goRoot, goRepo := loadBasicSvnserveRepo(t, svnadmin, conf, nil)
 
 	apSrv := servers.StartSvnserve(t, apRoot, servers.SvnserveOptions{AnonymousAccess: servers.AccessWrite})
 
@@ -101,36 +108,13 @@ func TestOracleSvnserveLockAndAuthzParity(t *testing.T) {
 	svnExe := testutil.RequireTool(t, "svn", "GOSVN_SVN")
 	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 
-	setupRepo := func() (string, string) {
-		root := t.TempDir()
-		repo := filepath.Join(root, "basic")
-		if out, err := exec.CommandContext(t.Context(), svnadmin, "create", repo).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svnadmin
-			t.Fatalf("svnadmin create: %v\n%s", err, out)
-		}
-		data, err := os.ReadFile("../../testdata/repos/basic.dump")
-		if err != nil {
-			t.Fatal(err)
-		}
-		cmd := exec.CommandContext(t.Context(), svnadmin, "load", "-q", repo) //nolint:gosec // integration test invokes local svnadmin
-		cmd.Stdin = bytes.NewReader(data)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("svnadmin load: %v\n%s", err, out)
-		}
-		conf := "[general]\nanon-access = none\nauth-access = write\npassword-db = passwd\nauthz-db = authz\n"
-		if err := os.WriteFile(filepath.Join(repo, "conf", "svnserve.conf"), []byte(conf), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(repo, "conf", "passwd"), []byte("[users]\nalice = secret\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(repo, "conf", "authz"), []byte("[/]\nalice = rw\n[/trunk/run.sh]\nalice =\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return root, repo
+	const conf = "[general]\nanon-access = none\nauth-access = write\npassword-db = passwd\nauthz-db = authz\n"
+	extraConf := map[string]string{ //nolint:gosec // integration test fixture credentials
+		"passwd": "[users]\nalice = secret\n",
+		"authz":  "[/]\nalice = rw\n[/trunk/run.sh]\nalice =\n",
 	}
-
-	apRoot, apRepo := setupRepo()
-	goRoot, goRepo := setupRepo()
+	apRoot, apRepo := loadBasicSvnserveRepo(t, svnadmin, conf, extraConf)
+	goRoot, goRepo := loadBasicSvnserveRepo(t, svnadmin, conf, extraConf)
 
 	apSrv := servers.StartSvnserve(t, apRoot, servers.SvnserveOptions{
 		Username:            "alice",
@@ -160,8 +144,8 @@ func TestOracleSvnserveLockAndAuthzParity(t *testing.T) {
 			return string(out)
 		}
 		run("co", url, wcDir)
-		if _, statErr := os.Stat(filepath.Join(wcDir, "trunk", "run.sh")); statErr == nil {
-			t.Fatalf("restricted /trunk/run.sh was checked out")
+		if _, statErr := os.Stat(filepath.Join(wcDir, "trunk", "run.sh")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected restricted /trunk/run.sh to be absent, got err=%v", statErr)
 		}
 		readme := filepath.Join(wcDir, "trunk", "README.txt")
 		run("lock", "-m", "svnserve lock", readme)

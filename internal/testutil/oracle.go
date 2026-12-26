@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -63,11 +64,9 @@ type CommandTranscript struct {
 
 // Record appends one executed command step to the transcript.
 func (tr *CommandTranscript) Record(user string, args []string, exitCode int, stderr string) {
-	copied := make([]string, len(args))
-	copy(copied, args)
 	tr.Steps = append(tr.Steps, CommandStep{
 		User:     user,
-		Args:     copied,
+		Args:     slices.Clone(args),
 		ExitCode: exitCode,
 		ErrCode:  ExtractSVNErrorCode(stderr),
 	})
