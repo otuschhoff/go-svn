@@ -60,6 +60,17 @@ func main() {
 	os.Exit(code)
 }
 
+// flushingWriter keeps the order of stdout and stderr when both go to the same place.
+type flushingWriter struct {
+	io.Writer
+	before *bufio.Writer
+}
+
+func (w flushingWriter) Write(data []byte) (int, error) {
+	_ = w.before.Flush() // run reports the error
+	return w.Writer.Write(data)
+}
+
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	options, remaining, err := parseOptions(args, stdin)
 	if err != nil {
@@ -83,6 +94,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	} else if stdout != nil {
 		bufferedStdout = bufio.NewWriterSize(stdout, stdoutBufBytes)
 		cmdStdout = bufferedStdout
+		stderr = flushingWriter{Writer: stderr, before: bufferedStdout}
 	}
 	cwd, _ := os.Getwd()
 	cmd := &command{stdin: stdin, stdout: cmdStdout, stderr: stderr, global: options, cwd: cwd}
