@@ -31,6 +31,8 @@ const (
 	cachedSliceEntryOverhead = 192
 	manifestBaseCost         = 128
 	manifestOffsetCost       = 8
+	dirEntryCost             = 160
+	maxLargeDirEntries       = 2
 )
 
 // Cache is a bounded, concurrency-safe set of FSFS read caches that may be
@@ -42,6 +44,7 @@ type Cache struct {
 	headers     readCache[string, *l2pHeader]
 	pages       readCache[pageKey, []int64]
 	directories readCache[repKey, map[string]directoryEntry]
+	largeDirs   flightlru.Shard[repKey, map[string]directoryEntry]
 	nodes       readCache[pageKey, NodeRevision]
 	deltas      readCache[pageKey, []byte]
 	texts       readCache[repKey, []byte]

@@ -710,6 +710,11 @@ func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[
 	// libsvn_fs_fs/cached_data.c:2829-2833: immutable directory representation.
 	key := repKey{root.filesystem.cachePrefix, *node.Text}
 	cache := &root.filesystem.directories
+	if cache.budget > 0 {
+		if entries, ok := root.filesystem.largeDirs.Get(key); ok {
+			return entries, nil
+		}
+	}
 	return cache.getOrLoad(ctx, key, func(loadCtx context.Context) (map[string]directoryEntry, int, error) {
 		var data bytes.Buffer
 		if err := root.filesystem.writeRepresentation(loadCtx, node.Text, &data); err != nil {
@@ -719,10 +724,15 @@ func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[
 		if err != nil {
 			return nil, 0, err
 		}
-		// Without the cap a directory above the shard budget is never cached, and
-		// each lookup in it parses the whole listing again.
-		_, budget := cache.shardSpec()
-		return entries, min(key.cost()+data.Len()+160*len(entries), budget), nil
+		cost := key.cost() + data.Len() + dirEntryCost*len(entries)
+		// Oversized listings exceed a single shard budget. Store them in the
+		// dedicated bounded largeDirs slot so they coexist with ancestor
+		// listings in directories without thrashing the shard.
+		if _, budget := cache.shardSpec(); budget > 0 && cost > budget {
+			root.filesystem.largeDirs.Put(key, entries, 1, maxLargeDirEntries)
+			return entries, 0, nil
+		}
+		return entries, cost, nil
 	})
 }
 
