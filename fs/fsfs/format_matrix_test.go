@@ -104,6 +104,11 @@ func TestFSFSFormatAndCompressionMatrix(t *testing.T) {
 					t.Fatalf("%s props = %v, %v", p, props, propErr)
 				}
 			}
+			a := cacheNode(t, reopened, head, "/f0.bin").Text
+			b := cacheNode(t, reopened, head, "/f1.bin").Text
+			if a == nil || b == nil || a.Revision != b.Revision || a.Item != b.Item {
+				t.Fatalf("identical payloads did not share a text representation: %#v vs %#v", a, b)
+			}
 			revProps, err := reopened.RevisionProps(ctx, 2)
 			if err != nil || strings.TrimSpace(string(revProps["svn:log"])) != "rev 2" {
 				t.Fatalf("r2 svn:log = %q, %v", revProps["svn:log"], err)
