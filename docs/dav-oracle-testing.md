@@ -59,8 +59,20 @@ line-diff diagnostics in `internal/testutil/equiv.go`:
 - **`testutil.CanonicalizeStatusXML`**: strips volatile lock tokens/dates and
   sorts `<entry>` nodes by path.
 - **`testutil.DiffLines`**: emits a capped line-by-line diff on divergence.
+- **`internal/testutil/oracle.go`**: shared `ExtractSVNErrorCode`,
+  `DumpRepoCanonical`, `AssertEquivalentRepoDumps`, and `CommandTranscript`
+  helpers reused across DAV, `svnserve`, and WC-NG interop tests.
 - **`davCoverageRecorder`**: records `(method, status)` hits in `startDualDAV`
   and logs endpoint coverage when running with `-v`.
+- **`server/dav/stream_fault_test.go`**: verifies truncated fulltext/`svndiff`
+  `PUT`s, canceled contexts across `PUT`/`REPORT`/`MERGE`, nested mount
+  prefixes (`/nested/a/b/svn`), and `DenyRecursiveRoot` (`mod_dontdothat`).
+- **`fs/fsfs/format_matrix_test.go`**: verifies commits, rep-sharing, node/rev
+  properties, and reopen persistence across FSFS formats `4`/`6`/`7`/`8` and
+  `none`/`zlib`/`lz4` compression.
+- **`cmd/gosvn/oracle_wc_interop_integration_test.go`**: bidirectional WC-NG
+  (`wc.db`) hand-off tests between `gosvn` and Apache `svn` plus
+  `svnadmin verify`.
 
 Tests using these comparators:
 
