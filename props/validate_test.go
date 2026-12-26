@@ -158,3 +158,16 @@ func TestCanonicalizeAuthorAndNormalizeText(t *testing.T) {
 		t.Fatalf("Canonicalize(Log mixed CR/CRLF) = (%q, %v)", mixed, err)
 	}
 }
+
+func TestValidate(t *testing.T) {
+	t.Parallel()
+	if err := Validate(MIMEType, []byte("text/plain"), svn.NodeFile); err != nil {
+		t.Fatalf("Validate valid mime-type: %v", err)
+	}
+	if err := Validate("invalid name!", []byte("v"), svn.NodeFile); err == nil {
+		t.Fatal("Validate accepted invalid property name")
+	}
+	if err := Validate(Executable, []byte("*"), svn.NodeDir); err == nil {
+		t.Fatal("Validate accepted svn:executable on directory")
+	}
+}

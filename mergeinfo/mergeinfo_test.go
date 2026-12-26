@@ -261,6 +261,24 @@ func TestEmptySideFastPathsAndIsolation(t *testing.T) {
 	}
 }
 
+func TestReverseMergeinfo(t *testing.T) {
+	t.Parallel()
+	info := Mergeinfo{
+		"/trunk":    {{Start: 1, End: 3, Inheritable: true}, {Start: 5, End: 8, Inheritable: false}},
+		"/branches": {{Start: 0, End: 2, Inheritable: true}},
+	}
+	rev := ReverseMergeinfo(info)
+	if len(rev["/trunk"]) != 2 || rev["/trunk"][0] != (Range{Start: 8, End: 5, Inheritable: false}) || rev["/trunk"][1] != (Range{Start: 3, End: 1, Inheritable: true}) {
+		t.Fatalf("ReverseMergeinfo(/trunk) = %#v", rev["/trunk"])
+	}
+	if len(rev["/branches"]) != 1 || rev["/branches"][0] != (Range{Start: 2, End: 0, Inheritable: true}) {
+		t.Fatalf("ReverseMergeinfo(/branches) = %#v", rev["/branches"])
+	}
+	if info["/trunk"][0].Start != 1 {
+		t.Fatal("ReverseMergeinfo mutated input")
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add("/trunk:1-3,5*\n/branch:7")
 	f.Add("invalid")

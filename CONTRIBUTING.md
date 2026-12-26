@@ -41,6 +41,8 @@ CGO_ENABLED=0 go build -tags gosvn_no_ssh ./...
 
 For periodic deep offline audits (including custom `nilaway` nil-flow analysis), run `make lint-report`, which uses [`.golangci-report.yml`](.golangci-report.yml).
 
+For dead-code audits, CI runs `deadcode -test -tags=integration ./...`. Because `go-svn` provides embeddable public Go libraries as well as standalone binaries, treat exported functions in public packages flagged by `deadcode -test` as test-coverage gaps rather than candidates for breaking removal.
+
 ### Integration Tests & Fuzzing
 
 If you modify wire protocols, FSFS storage, working-copy behavior, or servers, run the relevant extended suites:

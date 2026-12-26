@@ -24,6 +24,9 @@ func TestHTTPDOptions(t *testing.T) {
 	if err := options.validate(); err == nil {
 		t.Fatal("invalid auth type was accepted")
 	}
+	if got := (*HTTPD)(nil).Output(); got != "" {
+		t.Fatalf("nil HTTPD.Output() = %q, want empty", got)
+	}
 }
 
 func TestWriteHTTPPasswordFileBasic(t *testing.T) {

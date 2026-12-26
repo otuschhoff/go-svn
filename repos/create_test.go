@@ -1,12 +1,16 @@
 package repos
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/fs/fsfs"
 	"github.com/otuschhoff/go-svn/internal/testutil"
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestCreateReferenceCompatibility(t *testing.T) {
@@ -41,5 +45,67 @@ func TestCreateReferenceCompatibility(t *testing.T) {
 				t.Fatalf("svn checkout: %v\n%s", err, output)
 			}
 		})
+	}
+}
+
+func TestOpenWithCacheAndCopyFile(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	created, err := Create(ctx, repoDir, CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if closeErr := created.Close(); closeErr != nil {
+			t.Errorf("close created repo: %v", closeErr)
+		}
+	})
+
+	txn, err := created.fs.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txnRoot, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = txnRoot.MakeFile(ctx, "/hello.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = txnRoot.ApplyText(ctx, "/hello.txt", bytes.NewReader([]byte("hello repos\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if rev, commitErr := txn.Commit(ctx, nil, false); commitErr != nil || rev != 1 {
+		t.Fatalf("Commit = (%d, %v), want (1, nil)", rev, commitErr)
+	}
+
+	cache := fsfs.NewCache(fsfs.CacheConfig{Size: 1})
+	opened, err := OpenWithCache(ctx, repoDir, cache)
+	if err != nil {
+		t.Fatalf("OpenWithCache: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := opened.Close(); closeErr != nil {
+			t.Errorf("close cached repo: %v", closeErr)
+		}
+	})
+
+	revRoot, err := opened.fs.RevisionRoot(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err = CopyFile(ctx, revRoot, "/hello.txt", &out); err != nil {
+		t.Fatalf("CopyFile: %v", err)
+	}
+	if out.String() != "hello repos\n" {
+		t.Fatalf("CopyFile wrote %q, want %q", out.String(), "hello repos\n")
+	}
+	if err = CopyFile(ctx, nil, "/hello.txt", &out); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("CopyFile(nil root) = %v, want ErrIncorrectParams", err)
+	}
+	if err = CopyFile(ctx, revRoot, "/hello.txt", nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("CopyFile(nil writer) = %v, want ErrIncorrectParams", err)
 	}
 }

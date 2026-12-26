@@ -561,6 +561,46 @@ func TestWindowsPathTraversalAndHardening(t *testing.T) {
 	}
 }
 
+func TestPublicPathHelpers(t *testing.T) {
+	t.Parallel()
+	if got := DirentBasename("/a/b/file.go"); got != "file.go" {
+		t.Fatalf("DirentBasename = %q, want file.go", got)
+	}
+	if got := DirentBasename("/"); got != "" {
+		t.Fatalf("DirentBasename(/) = %q, want empty", got)
+	}
+	if !FspathIsRoot("/") || FspathIsRoot("/a") {
+		t.Fatal("FspathIsRoot failed")
+	}
+	if got := FspathDirname("/a/b"); got != "/a" {
+		t.Fatalf("FspathDirname = %q, want /a", got)
+	}
+	if got := FspathBasename("/a/b"); got != "b" {
+		t.Fatalf("FspathBasename = %q, want b", got)
+	}
+	if dir, base := FspathSplit("/a/b"); dir != "/a" || base != "b" {
+		t.Fatalf("FspathSplit = (%q, %q), want (/a, b)", dir, base)
+	}
+	if got := FspathLongestAncestor("/a/b/c", "/a/b/d"); got != "/a/b" {
+		t.Fatalf("FspathLongestAncestor = %q, want /a/b", got)
+	}
+	if common, rels, err := FspathCondense([]string{"/a/b", "/a/b/c", "/a/d"}, true); err != nil || common != "/a" || len(rels) != 2 || rels[0] != "b" || rels[1] != "d" {
+		t.Fatalf("FspathCondense = (%q, %v, %v)", common, rels, err)
+	}
+	if !RelpathIsRoot("") || RelpathIsRoot("a") {
+		t.Fatal("RelpathIsRoot failed")
+	}
+	if got := RelpathLongestAncestor("a/b/c", "a/b/d"); got != "a/b" {
+		t.Fatalf("RelpathLongestAncestor = %q, want a/b", got)
+	}
+	if common, rels, err := RelpathCondense([]string{"a/b", "a/b/c", "a/d"}, true); err != nil || common != "a" || len(rels) != 2 || rels[0] != "b" || rels[1] != "d" {
+		t.Fatalf("RelpathCondense = (%q, %v, %v)", common, rels, err)
+	}
+	if common, rels, err := URICondense([]string{"https://example.com/svn/a", "https://example.com/svn/a/b", "https://example.com/svn/c"}, true); err != nil || common != "https://example.com/svn" || len(rels) != 2 || rels[0] != "a" || rels[1] != "c" {
+		t.Fatalf("URICondense = (%q, %v, %v)", common, rels, err)
+	}
+}
+
 func BenchmarkPathHotPaths(b *testing.B) {
 	b.Run("FspathCanonicalize_Canonical", func(b *testing.B) {
 		b.ReportAllocs()

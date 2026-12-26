@@ -206,6 +206,18 @@ func TestSpecialConversion(t *testing.T) {
 	}
 }
 
+func TestKeywordNames(t *testing.T) {
+	t.Parallel()
+	got := KeywordNames(KeywordValues{"Rev": "12", "Author": "alice", "Date": "2026-01-01"})
+	want := []string{"Author", "Date", "Rev"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("KeywordNames = %v, want %v", got, want)
+	}
+	if len(KeywordNames(nil)) != 0 {
+		t.Fatal("KeywordNames(nil) should be empty")
+	}
+}
+
 func FuzzTranslateRoundTrip(f *testing.F) {
 	f.Add("line\n$Rev$\n")
 	f.Add("mixed\r\n$Author: old $\r")
