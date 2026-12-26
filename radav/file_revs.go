@@ -19,7 +19,12 @@ import (
 
 // GetFileRevs streams file history. A delta is valid only during its handler call.
 func (session *Session) GetFileRevs(ctx context.Context, name string, startRevision, endRevision svn.Revnum, includeMerged bool, handler ra.FileRevHandler) error {
-	if err := validateRelpath(name); err != nil {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return err
+	}
+	if err = validateRelpath(name); err != nil {
 		return err
 	}
 	rawURL, err := session.reportURL(ctx, max(startRevision, endRevision))

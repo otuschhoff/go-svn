@@ -30,9 +30,11 @@ type ServerInfo struct {
 	Capabilities   map[ra.Capability]bool
 }
 
+//nolint:gochecknoglobals // immutable OPTIONS XML request payload reused across discovery and LatestRevision calls
+var optionsRequestBody = []byte(`<D:options xmlns:D="DAV:"><D:activity-collection-set/></D:options>`)
+
 func discover(ctx context.Context, transport *transport, rawURL string) (ServerInfo, string, error) {
-	body := []byte(`<D:options xmlns:D="DAV:"><D:activity-collection-set/></D:options>`)
-	response, err := transport.request(ctx, "OPTIONS", rawURL, body, http.Header{"Content-Type": []string{contentXML}})
+	response, err := transport.request(ctx, "OPTIONS", rawURL, optionsRequestBody, http.Header{"Content-Type": []string{contentXML}})
 	if err != nil {
 		return ServerInfo{}, rawURL, err
 	}
@@ -123,18 +125,19 @@ func resolveURL(base, reference string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("parse base url: %w", err)
 	}
+	redactedRef := ra.RedactURL(reference)
 	referenceURL, err := url.Parse(reference)
 	if err != nil {
-		return "", fmt.Errorf("parse reference url: %w", err)
+		return "", fmt.Errorf("parse reference url %q: %w", redactedRef, err)
 	}
 	if referenceURL.Opaque != "" || referenceURL.Fragment != "" {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", reference))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", redactedRef))
 	}
 	referenceURL.User = nil
 	resolved := baseURL.ResolveReference(referenceURL)
 	baseOrigin := canonicalOrigin(baseURL)
 	if baseOrigin == "" || canonicalOrigin(resolved) != baseOrigin {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV reference %q", reference))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV reference %q", redactedRef))
 	}
 	return resolved.String(), nil
 }

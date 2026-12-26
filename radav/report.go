@@ -75,6 +75,11 @@ func (session *Session) reportURL(ctx context.Context, revision svn.Revnum) (str
 
 // DatedRevision finds the youngest revision committed at or before date.
 func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.Revnum, error) {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
 	rawURL, err := session.reportResource(ctx)
 	if err != nil {
 		return svn.InvalidRevnum, err
@@ -93,7 +98,12 @@ func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.
 
 // GetLocations maps requested revisions to the historical paths of name at peg.
 func (session *Session) GetLocations(ctx context.Context, name string, peg svn.Revnum, revisions []svn.Revnum) (map[svn.Revnum]string, error) {
-	if err := validateRelpath(name); err != nil {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err = validateRelpath(name); err != nil {
 		return nil, err
 	}
 	rawURL, err := session.reportURL(ctx, peg)
@@ -135,7 +145,12 @@ func (session *Session) GetLocations(ctx context.Context, name string, peg svn.R
 
 // GetLocationSegments reports consecutive ranges of revisions sharing the same path.
 func (session *Session) GetLocationSegments(ctx context.Context, name string, peg, start, end svn.Revnum, handler func(ra.LocationSegment) error) error {
-	if err := validateRelpath(name); err != nil {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return err
+	}
+	if err = validateRelpath(name); err != nil {
 		return err
 	}
 	rawURL, err := session.reportURL(ctx, peg)
@@ -184,7 +199,12 @@ func decodeLocationSegment(startElement xml.StartElement) (ra.LocationSegment, e
 
 // GetDeletedRev finds the revision that deleted name between peg and end.
 func (session *Session) GetDeletedRev(ctx context.Context, name string, peg, end svn.Revnum) (svn.Revnum, error) {
-	if err := validateRelpath(name); err != nil {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	if err = validateRelpath(name); err != nil {
 		return svn.InvalidRevnum, err
 	}
 	rawURL, err := session.reportURL(ctx, peg)
@@ -210,18 +230,23 @@ func (session *Session) GetDeletedRev(ctx context.Context, name string, peg, end
 
 // GetMergeinfo fetches merge tracking data using the requested inheritance mode.
 func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revision svn.Revnum, inheritance mergeinfo.Inheritance, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
+	inheritanceName := [...]string{"explicit", "inherited", "nearest-ancestor"}
+	if int(inheritance) >= len(inheritanceName) {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid mergeinfo inheritance")
+	}
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for _, name := range paths {
-		if err := validateRelpath(name); err != nil {
+		if err = validateRelpath(name); err != nil {
 			return nil, err
 		}
 	}
 	rawURL, err := session.reportURL(ctx, revision)
 	if err != nil {
 		return nil, err
-	}
-	inheritanceName := [...]string{"explicit", "inherited", "nearest-ancestor"}
-	if int(inheritance) >= len(inheritanceName) {
-		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid mergeinfo inheritance")
 	}
 	var body strings.Builder
 	body.WriteString(`<S:mergeinfo-report xmlns:S="svn:">`)
@@ -261,7 +286,12 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 
 // GetInheritedProps returns ancestor properties grouped by path in report order.
 func (session *Session) GetInheritedProps(ctx context.Context, name string, revision svn.Revnum) ([]ra.InheritedProps, error) {
-	if err := validateRelpath(name); err != nil {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err = validateRelpath(name); err != nil {
 		return nil, err
 	}
 	rawURL, err := session.reportURL(ctx, revision)
@@ -342,7 +372,12 @@ func decodeInheritedPropValue(encoding, text string) ([]byte, error) {
 
 // GetLocks returns locks under name within the requested depth.
 func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Depth) (map[string]*svn.Lock, error) {
-	if err := validateRelpath(name); err != nil {
+	var err error
+	ctx, err = session.prepareNetwork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err = validateRelpath(name); err != nil {
 		return nil, err
 	}
 	var body strings.Builder
@@ -354,7 +389,7 @@ func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Dep
 	requestedPath := "/" + strings.Trim(path.Join(session.sessionAnchor(), name), "/")
 	// Stream <S:lock> elements so large lock reports honor ctx cancellation
 	// and avoid buffering both XML structs and the resulting lock map.
-	err := session.reportElements(ctx, rawURL, []byte(body.String()), "lock", func(decoder *xml.Decoder, start xml.StartElement) error {
+	err = session.reportElements(ctx, rawURL, []byte(body.String()), "lock", func(decoder *xml.Decoder, start xml.StartElement) error {
 		var value struct {
 			Path    string `xml:"path"`
 			Token   string `xml:"token"`

@@ -18,7 +18,6 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
-	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 const (
@@ -124,15 +123,21 @@ func nonNilContext(ctx context.Context) context.Context {
 }
 
 func (session *Session) startReport(ctx context.Context, r *updateReporter) (ra.Reporter, error) {
-	ctx = nonNilContext(ctx)
-	if err := ctx.Err(); err != nil {
+	var err error
+	ctx, err = session.prepareState(ctx)
+	if err != nil {
 		return nil, err
 	}
-	if r.editor == nil {
+	if r == nil || r.editor == nil {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "nil editor")
 	}
 	if err := validateRelpath(r.target); err != nil {
 		return nil, err
+	}
+	if r.operation == opSwitch || r.operation == opDiff {
+		if _, err := session.repositoryRelpath(r.switchURL); err != nil {
+			return nil, err
+		}
 	}
 	reportCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
@@ -142,11 +147,14 @@ func (session *Session) startReport(ctx context.Context, r *updateReporter) (ra.
 }
 
 func (reporter *updateReporter) checkActive(ctx context.Context) error {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := reporter.abortErr(); err != nil {
-		return err
+	if reporter.abortErr != nil {
+		if err := reporter.abortErr(); err != nil {
+			return err
+		}
 	}
 	if reporter.done {
 		return svn.NewError(svn.ErrIncorrectParams, "report complete")
@@ -155,6 +163,9 @@ func (reporter *updateReporter) checkActive(ctx context.Context) error {
 }
 
 func (reporter *updateReporter) SetPath(ctx context.Context, name string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
+	if reporter == nil {
+		return svn.ErrIncorrectParams
+	}
 	reporter.mu.Lock()
 	defer reporter.mu.Unlock()
 	if err := reporter.checkActive(ctx); err != nil {
@@ -168,6 +179,9 @@ func (reporter *updateReporter) SetPath(ctx context.Context, name string, revisi
 }
 
 func (reporter *updateReporter) LinkPath(ctx context.Context, name, rawURL string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
+	if reporter == nil || reporter.session == nil {
+		return svn.ErrIncorrectParams
+	}
 	reporter.mu.Lock()
 	defer reporter.mu.Unlock()
 	if err := reporter.checkActive(ctx); err != nil {
@@ -177,11 +191,8 @@ func (reporter *updateReporter) LinkPath(ctx context.Context, name, rawURL strin
 		return err
 	}
 	// libsvn_ra_serf/update.c:2118-2138 sends a decoded repository fspath.
-	rel, ok := svnpath.URISkipAncestor(reporter.session.info.RepositoryRoot, rawURL)
-	if !ok {
-		return svn.ErrRAIllegalURL
-	}
-	if err := validateRelpath(rel); err != nil {
+	rel, err := reporter.session.repositoryRelpath(rawURL)
+	if err != nil {
 		return err
 	}
 	reporter.entries = append(reporter.entries, reportEntry{path: name, url: "/" + rel, revision: revision, depth: depth, startEmpty: startEmpty, lockToken: lockToken})
@@ -189,6 +200,9 @@ func (reporter *updateReporter) LinkPath(ctx context.Context, name, rawURL strin
 }
 
 func (reporter *updateReporter) DeletePath(ctx context.Context, name string) error {
+	if reporter == nil {
+		return svn.ErrIncorrectParams
+	}
 	reporter.mu.Lock()
 	defer reporter.mu.Unlock()
 	if err := reporter.checkActive(ctx); err != nil {
@@ -202,6 +216,9 @@ func (reporter *updateReporter) DeletePath(ctx context.Context, name string) err
 }
 
 func (reporter *updateReporter) AbortReport(ctx context.Context) error {
+	if reporter == nil {
+		return svn.ErrIncorrectParams
+	}
 	reporter.mu.Lock()
 	reporter.done = true
 	cancel := reporter.cancel
@@ -216,6 +233,9 @@ func (reporter *updateReporter) AbortReport(ctx context.Context) error {
 }
 
 func (reporter *updateReporter) FinishReport(ctx context.Context) error {
+	if reporter == nil || reporter.session == nil {
+		return svn.ErrIncorrectParams
+	}
 	ctx = nonNilContext(ctx)
 	reporter.mu.Lock()
 	if err := reporter.checkActive(ctx); err != nil {
@@ -398,7 +418,7 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("editor drive canceled: %w", err)
+			return err
 		}
 		token, err := d.decoder.Token()
 		if errors.Is(err, io.EOF) {
@@ -417,10 +437,7 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 	if d.explicitClose {
 		return nil
 	}
-	if err := d.editor.CloseEdit(ctx); err != nil {
-		return fmt.Errorf("close edit: %w", err)
-	}
-	return nil
+	return d.editor.CloseEdit(ctx)
 }
 
 func (d *editorDriver) pushNode(node editorNode) error {
@@ -444,10 +461,7 @@ func (d *editorDriver) flush(ctx context.Context) error {
 		if err := d.session.fetchDelta(ctx, node.file, node.checkedIn, node.deltaBase, node.baseChecksum); err != nil {
 			return err
 		}
-		if err := node.file.Close(ctx, nil); err != nil {
-			return fmt.Errorf("close fetched file: %w", err)
-		}
-		return nil
+		return node.file.Close(ctx, nil)
 	}
 	batch := d.pending
 	d.pending = nil
@@ -543,7 +557,7 @@ func (d *editorDriver) resolveCallbackName(local, name string) (string, error) {
 	}
 	switch local {
 	case "open-directory", "add-directory", "open-file", "add-file", "delete-entry", "absent-directory", "absent-file":
-		if name == "" || strings.Contains(name, "/") || !svnpath.RelpathIsCanonical(name) {
+		if name == "" || strings.Contains(name, "/") || !isSafeCanonicalRelpath(name) {
 			return "", malformed("%s has invalid entry name %q", local, name)
 		}
 	}
@@ -565,10 +579,7 @@ func (d *editorDriver) handleSVNStart(ctx context.Context, value xml.StartElemen
 		d.skelta = attribute(value, "send-all") != "true"
 		return nil
 	case "target-revision":
-		if err := d.editor.SetTargetRevision(ctx, revision); err != nil {
-			return fmt.Errorf("set target revision: %w", err)
-		}
-		return nil
+		return d.editor.SetTargetRevision(ctx, revision)
 	case "open-root", "open-directory", "add-directory":
 		return d.handleDirStart(ctx, value, callbackName, revision)
 	case "open-file", "add-file":
@@ -611,7 +622,7 @@ func (d *editorDriver) handleDirStart(ctx context.Context, value xml.StartElemen
 		}
 		directory, err := parent.AddDirectory(ctx, callbackName, copyFrom)
 		if err != nil {
-			return fmt.Errorf("add directory %s: %w", callbackName, err)
+			return err
 		}
 		return d.pushNode(editorNode{name: callbackName, dir: directory})
 	}
@@ -625,7 +636,7 @@ func (d *editorDriver) openRootDir(ctx context.Context, revision svn.Revnum) err
 	d.rootOpened = true
 	directory, err := d.editor.OpenRoot(ctx, revision)
 	if err != nil {
-		return fmt.Errorf("open root: %w", err)
+		return err
 	}
 	return d.pushNode(editorNode{dir: directory})
 }
@@ -640,7 +651,7 @@ func (d *editorDriver) openSubDir(ctx context.Context, callbackName string, revi
 	}
 	directory, err := parent.OpenDirectory(ctx, callbackName, revision)
 	if err != nil {
-		return fmt.Errorf("open directory %s: %w", callbackName, err)
+		return err
 	}
 	return d.pushNode(editorNode{name: callbackName, dir: directory})
 }
@@ -660,7 +671,7 @@ func (d *editorDriver) handleFileStart(ctx context.Context, value xml.StartEleme
 	if value.Name.Local == "open-file" {
 		file, openErr := parent.OpenFile(ctx, callbackName, revision)
 		if openErr != nil {
-			return fmt.Errorf("open file %s: %w", callbackName, openErr)
+			return openErr
 		}
 		return d.pushNode(editorNode{name: callbackName, file: file, deltaBase: d.revisionURL(revision, callbackName)})
 	}
@@ -670,7 +681,7 @@ func (d *editorDriver) handleFileStart(ctx context.Context, value xml.StartEleme
 	}
 	file, addErr := parent.AddFile(ctx, callbackName, copyFrom)
 	if addErr != nil {
-		return fmt.Errorf("add file %s: %w", callbackName, addErr)
+		return addErr
 	}
 	deltaBase := ""
 	if copyFrom != nil {
@@ -687,17 +698,11 @@ func (d *editorDriver) handleDirEntryStart(ctx context.Context, local, callbackN
 	}
 	switch local {
 	case "delete-entry":
-		if err := parent.DeleteEntry(ctx, callbackName, revision); err != nil {
-			return fmt.Errorf("delete entry %s: %w", callbackName, err)
-		}
+		return parent.DeleteEntry(ctx, callbackName, revision)
 	case "absent-directory":
-		if err := parent.AbsentDirectory(ctx, callbackName); err != nil {
-			return fmt.Errorf("absent directory %s: %w", callbackName, err)
-		}
+		return parent.AbsentDirectory(ctx, callbackName)
 	case "absent-file":
-		if err := parent.AbsentFile(ctx, callbackName); err != nil {
-			return fmt.Errorf("absent file %s: %w", callbackName, err)
-		}
+		return parent.AbsentFile(ctx, callbackName)
 	}
 	return nil
 }
@@ -734,18 +739,12 @@ func (d *editorDriver) handlePropStart(ctx context.Context, value xml.StartEleme
 		if local == "change-dir-prop" {
 			return malformed("change-dir-prop on file node")
 		}
-		if err := top.file.ChangeProp(ctx, name, data); err != nil {
-			return fmt.Errorf("change file prop %s: %w", name, err)
-		}
-		return nil
+		return top.file.ChangeProp(ctx, name, data)
 	}
 	if top.dir == nil || local == "change-file-prop" {
 		return malformed("invalid %s without directory node", local)
 	}
-	if err := top.dir.ChangeProp(ctx, name, data); err != nil {
-		return fmt.Errorf("change dir prop %s: %w", name, err)
-	}
-	return nil
+	return top.dir.ChangeProp(ctx, name, data)
 }
 
 const (
@@ -765,7 +764,7 @@ func (d *editorDriver) handleDeltaStart(ctx context.Context, value xml.StartElem
 	// reflection and string allocation from xml.Decoder.DecodeElement.
 	d.deltaBuf.Reset()
 	if err := readElementText(d.decoder, &d.deltaBuf, maxBulkTxdeltaBytes); err != nil {
-		return fmt.Errorf("decode txdelta: %w", err)
+		return err
 	}
 	checksum := attribute(value, "base-checksum")
 	if checksum == "" {
@@ -789,7 +788,7 @@ func readElementText(decoder *xml.Decoder, dst *bytes.Buffer, maxBytes int) erro
 		switch value := token.(type) {
 		case xml.CharData:
 			if depth == 1 {
-				if dst.Len()+len(value) > maxBytes {
+				if len(value) > maxBytes-dst.Len() {
 					return svn.NewError(svn.ErrRADAVMalformedData, fmt.Sprintf("inline txdelta exceeds %d bytes", maxBytes))
 				}
 				dst.Write(value)
@@ -817,20 +816,14 @@ func (d *editorDriver) handleExplicitClose(ctx context.Context, value xml.StartE
 		if err != nil {
 			return err
 		}
-		if closeErr := node.file.Close(ctx, checksum); closeErr != nil {
-			return fmt.Errorf("close file: %w", closeErr)
-		}
-		return nil
+		return node.file.Close(ctx, checksum)
 	}
 	if _, err := d.parentDir("close-directory"); err != nil {
 		return err
 	}
 	node := d.stack[len(d.stack)-1]
 	d.stack = d.stack[:len(d.stack)-1]
-	if err := node.dir.Close(ctx); err != nil {
-		return fmt.Errorf("close directory: %w", err)
-	}
-	return nil
+	return node.dir.Close(ctx)
 }
 
 func (d *editorDriver) handleEndElement(ctx context.Context, value xml.EndElement) error {
@@ -864,38 +857,29 @@ func (d *editorDriver) handleEndElement(ctx context.Context, value xml.EndElemen
 		}
 		node := d.stack[len(d.stack)-1]
 		d.stack = d.stack[:len(d.stack)-1]
-		if err := node.dir.Close(ctx); err != nil {
-			return fmt.Errorf("close directory: %w", err)
-		}
-		return nil
+		return node.dir.Close(ctx)
 	default:
 		return nil
 	}
 }
 
 func (d *editorDriver) finishFile(ctx context.Context, node editorNode) error {
-	if node.fetchFile && !d.textDeltas {
+	if !node.fetchFile {
+		return node.file.Close(ctx, nil)
+	}
+	if !d.textDeltas {
 		h, err := node.file.ApplyTextDelta(ctx, nil)
+		if err == nil && h != nil {
+			err = h.Close()
+		}
 		if err != nil {
-			return fmt.Errorf("apply empty text delta: %w", err)
+			return err
 		}
-		if err := h.Close(); err != nil {
-			return fmt.Errorf("close empty text delta: %w", err)
-		}
-		if err := node.file.Close(ctx, nil); err != nil {
-			return fmt.Errorf("close file: %w", err)
-		}
-		return nil
+		return node.file.Close(ctx, nil)
 	}
-	if node.fetchFile {
-		d.pending = append(d.pending, node)
-		if d.operation != opDiff || len(d.pending) == diffSkeltaFlushBatch {
-			return d.flush(ctx)
-		}
-		return nil
-	}
-	if err := node.file.Close(ctx, nil); err != nil {
-		return fmt.Errorf("close file: %w", err)
+	d.pending = append(d.pending, node)
+	if d.operation != opDiff || len(d.pending) == diffSkeltaFlushBatch {
+		return d.flush(ctx)
 	}
 	return nil
 }
@@ -925,7 +909,7 @@ func parseCopySource(element xml.StartElement) (*delta.CopySource, error) {
 	}
 	rev := revisionAttribute(element, "copyfrom-rev")
 	rel := strings.TrimPrefix(name, "/")
-	if name == "" || !rev.IsValid() || !svnpath.RelpathIsCanonical(rel) {
+	if name == "" || !rev.IsValid() || !isSafeCanonicalRelpath(rel) {
 		return nil, malformed("invalid copy source %q@%s", name, rawRev)
 	}
 	return &delta.CopySource{Path: name, Rev: rev}, nil
