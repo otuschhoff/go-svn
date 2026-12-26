@@ -8,6 +8,10 @@ func TestRedactURLZeroAllocsWithoutPassword(t *testing.T) {
 	inputs := []string{
 		"https://example.com/svn/repo/trunk",
 		"http://example.com?x=a:b@c",
+		"http://example.com:8080?x=a@b",
+		"svn://example.com:3690?x=a@b",
+		"http://[::1]?x=a:b@c",
+		"http://[::1]:8080?x=a:b@c",
 		"http://alice@example.com/svn/repo?x=a:b@c",
 		"file:///var/svn/repos/project",
 	}

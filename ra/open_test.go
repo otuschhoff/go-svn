@@ -178,9 +178,39 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			want: "http://example.com:8080?x=a@b",
 		},
 		{
+			name: "svn_host_port_with_query_at_unchanged",
+			raw:  "svn://example.com:3690?x=a@b",
+			want: "svn://example.com:3690?x=a@b",
+		},
+		{
+			name: "svn_password_with_pathless_query_containing_at",
+			raw:  "svn://alice:" + pw + "@example.com?x=y@z",
+			want: "svn://alice:xxxxx@example.com?x=y@z",
+		},
+		{
+			name: "ipv6_host_with_query_colon_and_at_unchanged",
+			raw:  "http://[::1]?x=a:b@c",
+			want: "http://[::1]?x=a:b@c",
+		},
+		{
+			name: "ipv6_host_port_with_query_colon_and_at_unchanged",
+			raw:  "http://[::1]:8080?x=a:b@c",
+			want: "http://[::1]:8080?x=a:b@c",
+		},
+		{
+			name: "ipv6_host_with_password",
+			raw:  "http://alice:" + pw + "@[::1]:8080?x=a:b@c",
+			want: "http://alice:xxxxx@[::1]:8080?x=a:b@c",
+		},
+		{
 			name: "scheme_relative_authority_password",
 			raw:  "//alice:" + pw + "@host/repo",
 			want: "//alice:xxxxx@host/repo",
+		},
+		{
+			name: "scheme_relative_authority_password_with_nested_scheme_in_query",
+			raw:  "//alice:" + pw + "@host/repo?next=https://example.com",
+			want: "//alice:xxxxx@host/repo?next=https://example.com",
 		},
 		{
 			name: "scheme_relative_authority_without_password",
@@ -198,9 +228,9 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			want: "https://alice:xxxxx@example.com/repo",
 		},
 		{
-			name: "svn_password_with_at_and_question_mark",
-			raw:  "svn://alice:p@ss?word@example.com/repo",
-			want: "svn://alice:xxxxx@example.com/repo",
+			name: "malformed_password_with_at_space_and_question_mark",
+			raw:  "https://alice:p@ss word?s3cr3t@example.com/repo",
+			want: "https://alice:xxxxx@example.com/repo",
 		},
 	}
 	for _, tc := range cases {

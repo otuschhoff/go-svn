@@ -58,22 +58,35 @@ func isDecimalPort(s string) bool {
 	return true
 }
 
+func isHostWithOptionalPort(authority, afterColon string) bool {
+	if strings.HasPrefix(authority, "[") {
+		closeIdx := strings.IndexByte(authority, ']')
+		if closeIdx <= 1 || strings.IndexByte(authority[1:closeIdx], ':') < 0 {
+			return false
+		}
+		portPart := authority[closeIdx+1:]
+		return portPart == "" || (portPart[0] == ':' && isDecimalPort(portPart[1:]))
+	}
+	return isDecimalPort(afterColon)
+}
+
 // RedactURL masks any ":password@" userinfo in a raw URL string so credentials
 // are never leaked in diagnostics even when url.Parse fails or rejects the URL.
 //
 // Per RFC 3986 Section 3.2, the authority component after "://" (or leading
 // "//" for scheme-relative URLs) ends at the first "/", "?", or "#" delimiter,
 // so query or fragment parameters containing ":" and "@" (such as
-// "http://example.com?x=a:b@c") are preserved unmodified with zero heap
-// allocations when no password is present in authority. Malformed URLs with
-// unencoded "?" or "#" inside a password before "@" are conservatively masked.
+// "http://example.com?x=a:b@c" or "http://[::1]?x=a:b@c") are preserved
+// unmodified with zero heap allocations when no password is present in
+// authority. Malformed URLs with unencoded "?", "#", or whitespace inside a
+// password before "@" are conservatively masked through the last "@" before "/".
 func RedactURL(raw string) string {
 	var prefix, rest string
-	if sep := strings.Index(raw, urlSchemeSep); sep >= 0 {
+	if strings.HasPrefix(raw, urlAuthorityPrefix) {
+		prefix, rest = raw[:len(urlAuthorityPrefix)], raw[len(urlAuthorityPrefix):]
+	} else if sep := strings.Index(raw, urlSchemeSep); sep >= 0 && !strings.ContainsAny(raw[:sep], urlAuthorityDelims) {
 		end := sep + len(urlSchemeSep)
 		prefix, rest = raw[:end], raw[end:]
-	} else if strings.HasPrefix(raw, urlAuthorityPrefix) {
-		prefix, rest = raw[:len(urlAuthorityPrefix)], raw[len(urlAuthorityPrefix):]
 	} else {
 		return raw
 	}
@@ -87,21 +100,23 @@ func RedactURL(raw string) string {
 	if !hasColon {
 		return raw
 	}
-	isSVNScheme := prefix == "svn://" || strings.HasPrefix(prefix, svnTunnelSchemePrefix)
-	if isSVNScheme && tail != "" && tail[0] != '/' {
-		return redactAuthorityBeforeSlash(prefix, rest, user, raw)
-	}
-	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
-		u, _, hasPass := strings.Cut(authority[:at], ":")
-		if !hasPass {
+	at := strings.LastIndexByte(authority, '@')
+	if at < 0 {
+		if tail == "" || tail[0] == '/' || isHostWithOptionalPort(authority, afterColon) {
 			return raw
 		}
-		return prefix + u + redactedPasswordMask + authority[at+1:] + tail
+		return redactAuthorityBeforeSlash(prefix, rest, user, raw)
 	}
-	if tail == "" || tail[0] == '/' || isDecimalPort(afterColon) {
+	u, _, hasPass := strings.Cut(authority[:at], ":")
+	if !hasPass {
 		return raw
 	}
-	return redactAuthorityBeforeSlash(prefix, rest, user, raw)
+	if tail != "" && tail[0] != '/' {
+		if _, err := url.Parse(raw); err != nil {
+			return redactAuthorityBeforeSlash(prefix, rest, u, raw)
+		}
+	}
+	return prefix + u + redactedPasswordMask + authority[at+1:] + tail
 }
 
 func redactAuthorityBeforeSlash(prefix, rest, user, raw string) string {
