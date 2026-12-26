@@ -32,6 +32,7 @@ var (
 )
 
 func tunnelConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (*connection, error) {
+	ctx = nonNilContext(ctx)
 	tunnelName := strings.TrimPrefix(parsed.Scheme, "svn+")
 	username := ""
 	if parsed.User != nil {
@@ -52,6 +53,9 @@ func tunnelConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callba
 		if err != nil {
 			return nil, err
 		}
+	}
+	if stream == nil {
+		return nil, svn.NewError(svn.ErrRACannotCreateTunnel, "tunnel returned nil stream")
 	}
 	return newConnection(stream, callbacks, username, "", true), nil
 }
@@ -159,7 +163,7 @@ func resolveTunnelCommand(commandLine string) (string, error) {
 	if !strings.HasPrefix(commandLine, "$") {
 		return commandLine, nil
 	}
-	separator := strings.IndexAny(commandLine, " \t\n")
+	separator := strings.IndexAny(commandLine, " \t\r\n")
 	variable, fallback := commandLine[1:], ""
 	if separator >= 0 {
 		variable = commandLine[1:separator]

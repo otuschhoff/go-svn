@@ -17,6 +17,7 @@ const (
 	// maxSASLAttempts bounds credential retries so a misbehaving server paired with
 	// a non-exhausting provider cannot spin indefinitely.
 	maxSASLAttempts       = 8
+	maxSASLSteps          = 2
 	maxSASLChallengeItems = 16
 	maxSASLChallengeBytes = 64 << 10
 
@@ -24,10 +25,6 @@ const (
 	saslMechAnonymous = "ANONYMOUS"
 	saslMechCRAMMD5   = "CRAM-MD5"
 	saslMechPlain     = "PLAIN"
-
-	saslStatusFailure = "failure"
-	saslStatusStep    = "step"
-	saslStatusSuccess = "success"
 )
 
 func (conn *connection) runSASL(ctx context.Context, mechanisms []string, serverRealm string) error {
@@ -57,6 +54,9 @@ func (conn *connection) authenticateWithPassword(ctx context.Context, serverReal
 	if err != nil {
 		return err
 	}
+	if credentials == nil {
+		return svn.NewError(svn.ErrRANotAuthorized, "Can't get password")
+	}
 	var rejected []*auth.Credentials
 	for range maxSASLAttempts {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -77,6 +77,9 @@ func (conn *connection) authenticateWithPassword(ctx context.Context, serverReal
 		}
 		if nextErr != nil {
 			return nextErr
+		}
+		if next == nil {
+			return err
 		}
 		credentials = next
 		conn.username, conn.password = credentials.Username, credentials.Password
@@ -108,6 +111,7 @@ func (conn *connection) exchangeCredentials(cram bool, credentials *auth.Credent
 		raw = append(raw, 0)
 		raw = append(raw, credentials.Password...)
 		encoded := base64.StdEncoding.AppendEncode(nil, raw)
+		clear(raw)
 		return conn.exchangeSASL(saslMechPlain, encoded, nil)
 	}
 	return conn.exchangeSASL(saslMechCRAMMD5, nil, func(token []byte) string {
@@ -116,7 +120,10 @@ func (conn *connection) exchangeCredentials(cram bool, credentials *auth.Credent
 		var sumBuf [md5.Size]byte
 		var hexBuf [2 * md5.Size]byte
 		hex.Encode(hexBuf[:], mac.Sum(sumBuf[:0]))
-		return credentials.Username + " " + string(hexBuf[:])
+		reply := credentials.Username + " " + string(hexBuf[:])
+		clear(sumBuf[:])
+		clear(hexBuf[:])
+		return reply
 	})
 }
 
@@ -127,6 +134,9 @@ func (conn *connection) credentials(ctx context.Context, baton *auth.Baton, real
 	credentials, err := baton.GetCredentials(ctx, auth.Simple, realm, conn.username)
 	if err != nil {
 		return nil, err
+	}
+	if credentials == nil {
+		return nil, svn.ErrAuthnCredsUnavailable
 	}
 	conn.username, conn.password = credentials.Username, credentials.Password
 	return credentials, nil
@@ -145,26 +155,27 @@ func (conn *connection) exchangeSASL(mechanism string, initial []byte, challenge
 	if err := conn.write(List(Word(mechanism), List(initialItems...))); err != nil {
 		return false, err
 	}
-	for {
+	for range maxSASLSteps {
 		status, args, err := conn.readSASLChallenge()
 		if err != nil {
 			return false, err
 		}
 		switch {
-		case status == saslStatusFailure && len(args) == 1:
+		case status == wireStatusFailure && len(args) == 1:
 			return true, svn.NewError(svn.ErrRANotAuthorized, "Authentication error from server: "+string(args[0].String))
-		case status == saslStatusStep && challenge != nil && len(args) == 1:
+		case status == wireStatusStep && challenge != nil && len(args) == 1:
 			response := challenge(args[0].String)
 			challenge = nil
 			if err := conn.write(String([]byte(response))); err != nil {
 				return false, err
 			}
-		case status == saslStatusSuccess && challenge == nil && len(args) == 0:
+		case status == wireStatusSuccess && challenge == nil && len(args) == 0:
 			return false, nil
 		default:
 			return false, svn.NewError(svn.ErrRANotAuthorized, "Unexpected server response to authentication")
 		}
 	}
+	return false, svn.NewError(svn.ErrRANotAuthorized, "Unexpected server response to authentication")
 }
 
 func (conn *connection) readSASLChallenge() (string, []Item, error) {

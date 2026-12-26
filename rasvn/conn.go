@@ -25,7 +25,21 @@ const (
 	// It accommodates MaxStringLength (64 MiB) plus list/property framing while
 	// preventing an unbounded peer reply from exhausting client memory.
 	maxClientResponseBytes = 128 << 20
+	// maxFailureChainDepth bounds linked *svn.Error chains constructed from
+	// untrusted server failure responses.
+	maxFailureChainDepth = 64
+
+	wireStatusSuccess = "success"
+	wireStatusFailure = "failure"
+	wireStatusStep    = "step"
 )
+
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
 
 type connection struct {
 	stream             io.ReadWriteCloser
@@ -91,6 +105,7 @@ func newConnection(stream io.ReadWriteCloser, callbacks *ra.Callbacks, username,
 }
 
 func (conn *connection) handshake(ctx context.Context, rawURL string) (_ *handshakeInfo, resultErr error) {
+	ctx = nonNilContext(ctx)
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	defer func() { resultErr = normalizeContextError(ctx, resultErr) }()
@@ -162,6 +177,7 @@ func (conn *connection) command(ctx context.Context, name string, parameters ...
 }
 
 func (conn *connection) streamCommand(ctx context.Context, name string, body func() error, parameters ...Item) (resultErr error) {
+	ctx = nonNilContext(ctx)
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	defer func() { resultErr = normalizeContextError(ctx, resultErr) }()
@@ -213,9 +229,9 @@ func (conn *connection) readResponse() ([]Item, error) {
 		return nil, malformed("invalid command response")
 	}
 	switch item.List[0].Word {
-	case "success":
+	case wireStatusSuccess:
 		return item.List[1].List, nil
-	case "failure":
+	case wireStatusFailure:
 		return nil, decodeFailure(item.List[1].List)
 	default:
 		return nil, malformed("unknown response status %q", item.List[0].Word)
@@ -223,10 +239,12 @@ func (conn *connection) readResponse() ([]Item, error) {
 }
 
 func decodeFailure(items []Item) error {
+	if len(items) > maxFailureChainDepth {
+		items = items[:maxFailureChainDepth]
+	}
 	var child error
 	var commandErr error
 	for _, fields := range slices.Backward(items) {
-
 		if fields.Kind != ListKind || len(fields.List) < 4 || fields.List[0].Kind != NumberKind || fields.List[1].Kind != StringKind || fields.List[0].Number > math.MaxInt32 {
 			return malformed("invalid error response")
 		}
@@ -274,7 +292,7 @@ func (conn *connection) Close() error {
 }
 
 func (conn *connection) closeStream() error {
-	if conn.closed.Swap(true) {
+	if conn.closed.Swap(true) || conn.stream == nil {
 		return nil
 	}
 	return conn.stream.Close()

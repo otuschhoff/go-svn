@@ -15,10 +15,12 @@ import (
 
 // Wire limits for string bytes and nesting depth, including the outermost item.
 const (
-	MaxStringLength = 64 << 20
-	MaxNestingDepth = 64
-	maxWordLength   = 31
-	maxUint64Digits = 20
+	MaxStringLength      = 64 << 20
+	MaxNestingDepth      = 64
+	maxWordLength        = 31
+	maxUint64Digits      = 20
+	decimalBase          = 10
+	stringReadChunkBytes = 1 << 20
 )
 
 // ItemKind identifies the representation of a wire item.
@@ -203,11 +205,10 @@ func (decoder *Decoder) decodeString(number uint64) (Item, error) {
 		decoder.bytesLeft -= length
 	}
 	// marshal.c: read_string grows only as payload arrives.
-	const chunk = 1 << 20
-	data := make([]byte, 0, min(length, chunk))
+	data := make([]byte, 0, min(length, stringReadChunkBytes))
 	for len(data) < length {
 		start := len(data)
-		step := min(length-start, chunk)
+		step := min(length-start, stringReadChunkBytes)
 		data = slices.Grow(data, step)[:start+step]
 		if _, err := io.ReadFull(decoder.reader, data[start:]); err != nil {
 			return Item{}, malformedCause(err, "short string")
@@ -244,7 +245,7 @@ func (decoder *Decoder) decodeWord(first byte) (Item, error) {
 }
 
 func (decoder *Decoder) decodeList(depth int) (Item, error) {
-	values := make([]Item, 0)
+	var values []Item
 	for {
 		first, err := decoder.readNonWhitespace()
 		if err != nil {
@@ -305,11 +306,19 @@ func NewEncoder(writer io.Writer) *Encoder {
 
 // Encode writes one item with its trailing separator, without flushing.
 func (encoder *Encoder) Encode(item Item) error {
+	if encoder == nil || encoder.writer == nil {
+		return svn.ErrIncorrectParams
+	}
 	return encoder.encode(item, 0)
 }
 
 // Flush sends all buffered items to the underlying writer.
-func (encoder *Encoder) Flush() error { return encoder.writer.Flush() }
+func (encoder *Encoder) Flush() error {
+	if encoder == nil || encoder.writer == nil {
+		return svn.ErrIncorrectParams
+	}
+	return encoder.writer.Flush()
+}
 
 func (encoder *Encoder) write(item Item) error {
 	if err := encoder.Encode(item); err != nil {
@@ -320,6 +329,9 @@ func (encoder *Encoder) write(item Item) error {
 
 // WriteTuple encodes values as a list. A leading ! suppresses the outer list.
 func (encoder *Encoder) WriteTuple(pattern string, values ...any) error {
+	if encoder == nil || encoder.writer == nil {
+		return svn.ErrIncorrectParams
+	}
 	items, wrapped, err := buildTuple(pattern, values)
 	if err != nil {
 		return err
@@ -341,7 +353,7 @@ func (encoder *Encoder) encode(item Item, depth int) error {
 	}
 	switch item.Kind {
 	case NumberKind:
-		buf := strconv.AppendUint(encoder.writer.AvailableBuffer(), item.Number, 10)
+		buf := strconv.AppendUint(encoder.writer.AvailableBuffer(), item.Number, decimalBase)
 		buf = append(buf, ' ')
 		if _, err := encoder.writer.Write(buf); err != nil {
 			return fmt.Errorf("encode rasvn number: %w", err)
@@ -371,7 +383,7 @@ func (encoder *Encoder) encodeString(data []byte) error {
 	if len(data) > MaxStringLength {
 		return malformed("string length %d exceeds limit %d", len(data), MaxStringLength)
 	}
-	prefix := strconv.AppendInt(encoder.writer.AvailableBuffer(), int64(len(data)), 10)
+	prefix := strconv.AppendInt(encoder.writer.AvailableBuffer(), int64(len(data)), decimalBase)
 	prefix = append(prefix, ':')
 	if _, err := encoder.writer.Write(prefix); err != nil {
 		return fmt.Errorf("encode rasvn string prefix: %w", err)
@@ -715,7 +727,7 @@ func buildTuple(pattern string, values []any) ([]Item, bool, error) {
 }
 
 func (cursor *tupleCursor) build(nested bool) ([]Item, bool, error) {
-	items := make([]Item, 0)
+	var items []Item
 	optional := false
 	for {
 		code, done, err := cursor.next(nested)
@@ -809,6 +821,9 @@ type ProtocolError struct {
 }
 
 func (err *ProtocolError) Error() string {
+	if err == nil {
+		return "ra_svn: malformed data"
+	}
 	if err.Cause == nil {
 		return "ra_svn: " + err.Message
 	}
@@ -816,6 +831,9 @@ func (err *ProtocolError) Error() string {
 }
 
 func (err *ProtocolError) Unwrap() error {
+	if err == nil {
+		return errCodeMalformed
+	}
 	if err.Cause != nil {
 		return errors.Join(err.Cause, errCodeMalformed)
 	}
