@@ -498,3 +498,65 @@ func TestRemoveEditedFileExternalDetachesAtomically(t *testing.T) {
 		t.Fatalf("Externals() after edited file detach = (%+v, %v), want empty", externals, err)
 	}
 }
+
+func TestRemoveFileExternalRejectsObstructingEmptyDir(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		scheduleDelete bool
+	}{
+		{"normal_file_external", false},
+		{"scheduled_deleted_keep_local", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := createTestWorkingCopy(t)
+			defer testutil.Close(t, db)
+			ctx := t.Context()
+
+			// Replace the tracked file external on disk with an empty directory.
+			dirPath := filepath.Join(db.RootPath(), "obstruct.txt")
+			if err := os.Mkdir(dirPath, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			stmts := []string{
+				`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+				`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'obstruct.txt',0,'',1,'a/obstruct.txt',1,'normal','file',1,5)`,
+			}
+			if tc.scheduleDelete {
+				stmts = append(stmts, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,presence,kind) VALUES (1,'obstruct.txt',1,'','base-deleted','file')`)
+			}
+			for _, stmt := range stmts {
+				if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+					t.Fatalf("%s: %v", stmt, err)
+				}
+			}
+			ext := External{
+				LocalPath:           "obstruct.txt",
+				ParentPath:          "",
+				RepositoryID:        1,
+				Presence:            PresenceNormal,
+				Kind:                svn.NodeFile,
+				DefinitionPath:      "",
+				DefinitionReposPath: "a/obstruct.txt",
+			}
+			if err := db.RegisterExternal(ctx, ext); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := db.RemoveExternal(ctx, ext, false); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+				t.Fatalf("RemoveExternal(obstructing empty dir) = %v, want ErrWCObstructedUpdate", err)
+			}
+			stat, err := os.Lstat(dirPath)
+			if err != nil || !stat.IsDir() {
+				t.Fatalf("obstructing empty dir = (%v, %v), want preserved directory", stat, err)
+			}
+			if _, err = db.Info(ctx, dirPath); err != nil {
+				t.Fatalf("Info(obstruct.txt) = %v, want NODES metadata preserved", err)
+			}
+			if externals, extErr := db.Externals(ctx); extErr != nil || len(externals) != 1 {
+				t.Fatalf("Externals() = (%+v, %v), want registration preserved", externals, extErr)
+			}
+		})
+	}
+}

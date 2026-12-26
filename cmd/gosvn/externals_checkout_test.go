@@ -159,8 +159,10 @@ func TestDroppedExternals(t *testing.T) {
 	// `svn up` reconciles EXTERNALS against active normal directories, so:
 	// - clean dir/file externals are removed and empty deleted parents pruned;
 	// - locally modified dir/file externals are preserved as unversioned
-	//   ("Left local modifications") and their non-empty parents stay on disk.
-	runCLI(t, "mkdir", "-mx", url+"/k", url+"/km", url+"/kf", url+"/kfm")
+	//   ("Left local modifications") and their non-empty parents stay on disk;
+	// - an empty directory obstructing a file external is preserved without
+	//   unlinking it.
+	runCLI(t, "mkdir", "-mx", url+"/k", url+"/km", url+"/kf", url+"/kfm", url+"/kfo")
 	runCLI(t, "up", "w")
 	if err = os.WriteFile(filepath.Join("w", "a", "base.txt"), []byte("orig\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -170,6 +172,7 @@ func TestDroppedExternals(t *testing.T) {
 	runCLI(t, "ps", "svn:externals", "^/a ext", "w/km")
 	runCLI(t, "ps", "svn:externals", "^/a/base.txt fext.txt", "w/kf")
 	runCLI(t, "ps", "svn:externals", "^/a/base.txt fext.txt", "w/kfm")
+	runCLI(t, "ps", "svn:externals", "^/a/base.txt fext.txt", "w/kfo")
 	runCLI(t, "ci", "-mx", "w")
 	runCLI(t, "up", "w")
 	if err = os.WriteFile(filepath.Join("w", "km", "ext", "dirty.txt"), []byte("keep\n"), 0o600); err != nil {
@@ -178,7 +181,13 @@ func TestDroppedExternals(t *testing.T) {
 	if err = os.WriteFile(filepath.Join("w", "kfm", "fext.txt"), []byte("orig\nedited\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, "rm", "--keep-local", "w/k", "w/km", "w/kf", "w/kfm")
+	if err = os.Remove(filepath.Join("w", "kfo", "fext.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(filepath.Join("w", "kfo", "fext.txt"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "rm", "--keep-local", "w/k", "w/km", "w/kf", "w/kfm", "w/kfo")
 	stdout.Reset()
 	stderr.Reset()
 	if code := run(t.Context(), []string{"--non-interactive", "up", "w"}, strings.NewReader(""), &stdout, &stderr); code != 0 ||
@@ -188,7 +197,7 @@ func TestDroppedExternals(t *testing.T) {
 		!strings.Contains(filepath.ToSlash(stdout.String()), "Left local modifications as 'w/kfm/fext.txt'\n") {
 		t.Errorf("up after delete --keep-local: %d\n%s\n%s", code, stdout.String(), stderr.String())
 	}
-	check("D       w/k\nD       w/kf\nD       w/kfm\n?       w/kfm/fext.txt\nD       w/km\n?       w/km/ext\n", "st", "w")
+	check("D       w/k\nD       w/kf\nD       w/kfm\n?       w/kfm/fext.txt\nD       w/kfo\nD       w/km\n?       w/km/ext\n", "st", "w")
 	for _, pruned := range []string{"k", "kf"} {
 		if _, statErr := os.Lstat(filepath.Join("w", pruned)); !os.IsNotExist(statErr) {
 			t.Errorf("deleted parent dir w/%s still exists after clean external removal: %v", pruned, statErr)
@@ -199,5 +208,8 @@ func TestDroppedExternals(t *testing.T) {
 	}
 	if got, readErr := os.ReadFile(filepath.Join("w", "kfm", "fext.txt")); readErr != nil || string(got) != "orig\nedited\n" {
 		t.Errorf("modified file external w/kfm/fext.txt = (%q, %v), want preserved", got, readErr)
+	}
+	if stat, statErr := os.Lstat(filepath.Join("w", "kfo", "fext.txt")); statErr != nil || !stat.IsDir() {
+		t.Errorf("obstructing empty dir w/kfo/fext.txt = (%v, %v), want preserved directory", stat, statErr)
 	}
 }

@@ -759,6 +759,11 @@ func (database *Database) canRemoveFileExternal(ctx context.Context, targetPath 
 	if err != nil {
 		return false, err
 	}
+	if status.NodeStatus == StatusObstructed || status.TextStatus == StatusObstructed {
+		// An empty directory (or other kind mismatch) replacing a file external
+		// must not be unlinked or silently detached when force is false.
+		return false, svn.ErrWCObstructedUpdate
+	}
 	if status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted {
 		return false, svn.NewError(svn.ErrWCLeftLocalMod, "modified file external "+targetPath)
 	}
