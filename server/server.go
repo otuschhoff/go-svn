@@ -39,40 +39,68 @@ const (
 	urlSchemeSep        = "://"
 	redactedPassMask    = ":xxxxx@"
 	urlAuthorityUserSep = '@'
+	urlAuthorityEnd     = "/?#"
 )
 
-// RedactURLPassword masks any ":password@" userinfo component in raw so
-// credentials are never echoed in server diagnostics, logs, or ReposURL,
-// while preserving passwordless "svn+ssh://user@host" authorities.
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// RedactURLPassword masks any ":password@" userinfo component in raw per
+// RFC 3986 §3.2 (authority delimited by "/", "?", or "#") so credentials are
+// never echoed in server diagnostics, logs, or ReposURL, while preserving
+// passwordless "svn+ssh://user@host" authorities, bracketed IPv6 hosts, and
+// query/fragment suffixes with zero heap allocations when no password is present.
 func RedactURLPassword(raw string) string {
 	scheme, rest, hasScheme := strings.Cut(raw, urlSchemeSep)
 	if !hasScheme {
 		return raw
 	}
-	authority, tail, hasSlash := strings.Cut(rest, "/")
-	// Split on the LAST '@' (RFC 3986) so passwords containing '@' are fully masked.
+	authority := rest
+	tail := ""
+	if sep := strings.IndexAny(rest, urlAuthorityEnd); sep >= 0 {
+		authority, tail = rest[:sep], rest[sep:]
+	}
+	// Split on the LAST '@' (RFC 3986 §3.2) so passwords containing '@' are fully masked.
 	at := strings.LastIndexByte(authority, urlAuthorityUserSep)
 	if at < 0 {
 		return raw
 	}
-	userinfo, host := authority[:at], authority[at+1:]
-	user, _, hasPass := strings.Cut(userinfo, ":")
+	user, _, hasPass := strings.Cut(authority[:at], ":")
 	if !hasPass {
 		return raw
 	}
-	redacted := scheme + urlSchemeSep + user + redactedPassMask + host
-	if hasSlash {
-		redacted += "/" + tail
+	return scheme + urlSchemeSep + user + redactedPassMask + authority[at+1:] + tail
+}
+
+// HasAmbiguousUserinfo reports whether raw has both '@' and '?'/'#' before the
+// first '/' after "://". Subversion's canonicalizer and Locator.requestPath
+// delimit authority by '/' only, whereas RFC 3986 stops at '?'/'#'; rejecting
+// or omitting such inputs from diagnostics prevents unencoded credential
+// delimiters from leaking.
+func HasAmbiguousUserinfo(raw string) bool {
+	_, rest, ok := strings.Cut(raw, urlSchemeSep)
+	if !ok {
+		return false
 	}
-	return redacted
+	beforeSlash, _, _ := strings.Cut(rest, "/")
+	return strings.IndexByte(beforeSlash, urlAuthorityUserSep) >= 0 && strings.ContainsAny(beforeSlash, "?#")
 }
 
 // Locate opens the nearest repository enclosing the requested svn:// path.
 func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	url := RedactURLPassword(svnpath.URICanonicalize(rawURL))
+	canonical := svnpath.URICanonicalize(rawURL)
+	if HasAmbiguousUserinfo(rawURL) || HasAmbiguousUserinfo(canonical) {
+		return nil, svn.NewError(svn.ErrBadURL, "Illegal repository URL")
+	}
+	url := RedactURLPassword(canonical)
 	path, mappable, err := l.requestPath(url)
 	if err != nil {
 		return nil, err

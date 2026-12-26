@@ -77,6 +77,9 @@ func parseReport(command string, params []rasvn.Item) (reportRequest, error) {
 
 // get_fs_path: ralocal validates the decoded repository-relative path.
 func (c *connection) illegalURL(url string) error {
+	if server.HasAmbiguousUserinfo(url) || server.HasAmbiguousUserinfo(c.root) {
+		return svn.NewError(svn.ErrRAIllegalURL, "Illegal repository URL")
+	}
 	target, _ := svnpath.URIDecode(server.RedactURLPassword(url))
 	root, _ := svnpath.URIDecode(server.RedactURLPassword(c.root))
 	return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("'%s' is not the same repository as '%s'", target, root))

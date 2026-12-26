@@ -134,6 +134,35 @@ func TestCommandLogCode(t *testing.T) {
 	}
 }
 
+func TestIllegalURLOmitsAmbiguousCredentials(t *testing.T) {
+	c := &connection{root: "svn://h/repo"}
+	for _, bad := range []string{
+		"svn://alice:s3cr?et@other/repo",
+		"svn://alice:s3cr#et@other/repo",
+		"http://al?ice:s3cr3t@other/repo",
+	} {
+		err := c.illegalURL(bad)
+		if !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), "s3cr") {
+			t.Fatalf("illegalURL(%q) = %v, want ErrRAIllegalURL without password", bad, err)
+		}
+	}
+
+	// End-to-end reparent failure on the wire must not echo ambiguous passwords.
+	s := newServer(t)
+	badURL := "svn://alice:s3cr?et@other/repo"
+	var out bytes.Buffer
+	input := fmt.Sprintf("%s( ANONYMOUS ( ) ) ( reparent ( %d:%s ) ) ", hello, len(badURL), badURL)
+	if err := s.ServeConn(t.Context(), struct {
+		io.Reader
+		io.Writer
+	}{strings.NewReader(input), &out}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "s3cr") {
+		t.Fatalf("reparent wire response leaked password: %q", out.String())
+	}
+}
+
 func TestPipe(t *testing.T) {
 	s := newServer(t)
 	client, peer := net.Pipe()

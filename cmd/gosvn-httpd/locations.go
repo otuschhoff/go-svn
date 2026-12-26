@@ -10,7 +10,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"os"
 	"path"
 	"strings"
 	"sync"
@@ -54,11 +53,13 @@ func configureWithVerifier(file string, base dav.Handler, passwords string, veri
 	if !errors.Is(dec.Decode(new(any)), io.EOF) {
 		return nil, errors.New("trailing location configuration")
 	}
+	hasAuth := verify != nil || passwords != ""
 	if verify == nil {
 		verify = userdb.HTPasswdFile(passwords)
 	}
+	groupLoaders := make(map[string]*groupReloader)
 	for _, loc := range cfg.Locations {
-		if err := mountLocation(loc, base, passwords, verify, mount); err != nil {
+		if err := mountLocation(loc, base, hasAuth, verify, groupLoaders, mount); err != nil {
 			return nil, err
 		}
 	}
@@ -71,14 +72,14 @@ func configureWithVerifier(file string, base dav.Handler, passwords string, veri
 	return redirects(cfg.Redirects, next), nil
 }
 
-func mountLocation(loc location, base dav.Handler, passwords string, verify func(string, string) bool, mount func(string, http.Handler) error) error {
+func mountLocation(loc location, base dav.Handler, hasAuth bool, verify func(string, string) bool, groupLoaders map[string]*groupReloader, mount func(string, http.Handler) error) error {
 	if loc.Prefix == "" {
 		return errors.New("missing location prefix")
 	}
 	if loc.Mode == "plain" {
 		return mount(loc.Prefix, http.HandlerFunc(plain))
 	}
-	if loc.Parent == "" || loc.Mode != "anonymous" && passwords == "" {
+	if loc.Parent == "" || loc.Mode != "anonymous" && !hasAuth {
 		return fmt.Errorf("missing parent or password file for %s", loc.Prefix)
 	}
 	// Inherit base operational settings (Cache, RepCacheDriver, MaxRequestSize,
@@ -100,7 +101,7 @@ func mountLocation(loc location, base dav.Handler, passwords string, verify func
 	if h.AuthzFile == "" {
 		return errors.New("DAV locations require authz rules")
 	}
-	policy, err := buildLocationPolicy(loc, verify)
+	policy, err := buildLocationPolicy(loc, verify, groupLoaders)
 	if err != nil {
 		return err
 	}
@@ -108,7 +109,7 @@ func mountLocation(loc location, base dav.Handler, passwords string, verify func
 	return mount(loc.Prefix, &h)
 }
 
-func buildLocationPolicy(loc location, verify func(string, string) bool) (dav.AccessPolicy, error) {
+func buildLocationPolicy(loc location, verify func(string, string) bool, groupLoaders map[string]*groupReloader) (dav.AccessPolicy, error) {
 	a := dav.AccessPolicy{Verify: verify, Lowercase: loc.Lowercase}
 	switch loc.Mode {
 	case "anonymous":
@@ -122,7 +123,16 @@ func buildLocationPolicy(loc location, verify func(string, string) bool) (dav.Ac
 		if loc.Group == "" || loc.GroupFile == "" {
 			return dav.AccessPolicy{}, errors.New("missing group or group file")
 		}
-		loader := &groupReloader{filePath: loc.GroupFile}
+		// Key shared reloaders by exact GroupFile string so differing paths
+		// (symlinked "..", UNC vs rooted, or invalid trailing "/" / "/.") never
+		// collide or inherit memberships from another path.
+		loader := groupLoaders[loc.GroupFile]
+		if loader == nil {
+			loader = &groupReloader{filePath: loc.GroupFile}
+			if groupLoaders != nil {
+				groupLoaders[loc.GroupFile] = loader
+			}
+		}
 		a.GroupFallback = func(user string) bool { return loader.member(loc.Group, user) }
 	case "any", "all":
 		a.Header, a.Value, a.RequireAll = loc.Header, loc.Value, loc.Mode == "all"
@@ -136,20 +146,18 @@ func buildLocationPolicy(loc location, verify func(string, string) bool) (dav.Ac
 }
 
 const (
-	minGroupReadCap      = 8 << 10
-	maxPooledGroupBufCap = 256 << 10
-	maxGroupFileBytes    = 16 << 20
-	maxGroupCacheBudget  = 8 << 20
-	groupEntryBaseCost   = 256
-	groupMapEntryCost    = 64
-	groupMemberCost      = 16
+	maxGroupCacheBudget = 8 << 20
+	groupEntryBaseCost  = 256
+	groupMapEntryCost   = 64
+	groupMemberCost     = 16
 )
 
 type groupReloader struct {
 	filePath    string
+	refreshMu   sync.Mutex
 	mu          sync.RWMutex
-	modTime     time.Time
-	size        int64
+	digest      [sha256.Size]byte
+	hasDigest   bool
 	lastChecked time.Time
 	groups      map[string]map[string]struct{}
 }
@@ -168,103 +176,63 @@ func (g *groupReloader) member(group, user string) bool {
 }
 
 func (g *groupReloader) refresh(now time.Time) map[string]map[string]struct{} {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if now.Sub(g.lastChecked) < passwordReloadInterval {
-		return g.groups
+	g.refreshMu.Lock()
+	defer g.refreshMu.Unlock()
+
+	g.mu.RLock()
+	curGroups, curDigest, hasDigest := g.groups, g.digest, g.hasDigest
+	fresh := now.Sub(g.lastChecked) < passwordReloadInterval
+	g.mu.RUnlock()
+	if fresh {
+		return curGroups
 	}
-	g.lastChecked = now
-	st, err := os.Stat(g.filePath)
-	if err == nil && g.groups != nil && st.ModTime().Equal(g.modTime) && st.Size() == g.size {
-		return g.groups
-	}
-	var loaded map[string]map[string]struct{}
-	if err == nil {
-		loaded, err = loadParsedGroupFile(g.filePath)
-	}
+
+	bufPtr, sum, err := readBoundedFileDigest(g.filePath)
 	if err != nil {
 		log.Printf("group file not reloaded, the previous groups stay valid: %v", err)
-		return g.groups
+		g.mu.Lock()
+		g.lastChecked = now
+		g.mu.Unlock()
+		return curGroups
 	}
+	defer releaseHTTPDBuf(bufPtr)
+
+	if hasDigest && sum == curDigest {
+		g.mu.Lock()
+		g.lastChecked = now
+		g.mu.Unlock()
+		return curGroups
+	}
+	loaded, err := parseCachedGroupFile(*bufPtr, sum)
+	if err != nil {
+		log.Printf("group file not reloaded, the previous groups stay valid: %v", err)
+		g.mu.Lock()
+		g.lastChecked = now
+		g.mu.Unlock()
+		return curGroups
+	}
+	g.mu.Lock()
+	g.digest = sum
+	g.hasDigest = true
 	g.groups = loaded
-	g.modTime, g.size = st.ModTime(), st.Size()
-	return g.groups
+	g.lastChecked = now
+	g.mu.Unlock()
+	return loaded
 }
 
-//nolint:gochecknoglobals // process-wide bounded LRU cache and read buffers for Apache group files
-var (
-	parsedGroupFiles flightlru.Shard[[sha256.Size]byte, map[string]map[string]struct{}]
-	groupReadBuffers = sync.Pool{
-		New: func() any {
-			buf := make([]byte, 0, minGroupReadCap)
-			return &buf
-		},
-	}
-)
-
-func readGroupBytes(f *os.File, maxBytes int) (*[]byte, error) {
-	bufPtr, ok := groupReadBuffers.Get().(*[]byte)
-	if !ok || bufPtr == nil {
-		buf := make([]byte, 0, minGroupReadCap)
-		bufPtr = &buf
-	}
-	b := (*bufPtr)[:0]
-	limit := maxBytes + 1
-	for len(b) < limit {
-		if len(b) == cap(b) {
-			nextCap := min(max(2*cap(b), minGroupReadCap), limit)
-			grown := make([]byte, len(b), nextCap)
-			copy(grown, b)
-			b = grown
-		}
-		n, err := f.Read(b[len(b):min(cap(b), limit)])
-		b = b[:len(b)+n]
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			*bufPtr = b
-			releaseGroupBytes(bufPtr)
-			return nil, fmt.Errorf("read group file: %w", err)
-		}
-	}
-	*bufPtr = b
-	return bufPtr, nil
-}
-
-func releaseGroupBytes(bufPtr *[]byte) {
-	if bufPtr == nil || cap(*bufPtr) == 0 || cap(*bufPtr) > maxPooledGroupBufCap {
-		return
-	}
-	*bufPtr = (*bufPtr)[:0]
-	groupReadBuffers.Put(bufPtr)
-}
+//nolint:gochecknoglobals // process-wide bounded SHA-256-keyed LRU cache for Apache group files
+var parsedGroupFiles flightlru.Shard[[sha256.Size]byte, map[string]map[string]struct{}]
 
 func loadParsedGroupFile(file string) (map[string]map[string]struct{}, error) {
-	f, err := os.Open(file) //nolint:gosec // operator-configured locations.json group file
+	bufPtr, digest, err := readBoundedFileDigest(file)
 	if err != nil {
-		return nil, fmt.Errorf("open group file: %w", err)
+		return nil, fmt.Errorf("group file: %w", err)
 	}
-	info, statErr := f.Stat()
-	if statErr != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("stat group file: %w", statErr)
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, errors.New("group file is not a regular file")
-	}
-	bufPtr, readErr := readGroupBytes(f, maxGroupFileBytes)
-	_ = f.Close()
-	if readErr != nil {
-		return nil, readErr
-	}
-	defer releaseGroupBytes(bufPtr)
-	data := *bufPtr
-	if len(data) > maxGroupFileBytes {
-		return nil, fmt.Errorf("group file exceeds %d bytes", maxGroupFileBytes)
-	}
-	digest := sha256.Sum256(data)
+	defer releaseHTTPDBuf(bufPtr)
+	return parseCachedGroupFile(*bufPtr, digest)
+}
+
+func parseCachedGroupFile(data []byte, digest [sha256.Size]byte) (map[string]map[string]struct{}, error) {
 	return parsedGroupFiles.Do(digest, maxGroupCacheBudget, func() (map[string]map[string]struct{}, int, error) {
 		parsed := make(map[string]map[string]struct{})
 		cost := groupEntryBaseCost + len(data)
