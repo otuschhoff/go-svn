@@ -22,6 +22,7 @@ const (
 	challengeNonceBytes  = 8
 	cramDigestHexLen     = 2 * md5.Size
 	maxPasswordDBBytes   = 16 << 20
+	asciiDEL             = 0x7f
 	defaultChallengeHost = "localhost"
 	cramUsersSection     = "users"
 	cramErrMalformed     = "Malformed client response in authentication"
@@ -48,6 +49,9 @@ func Parse(r io.Reader) (*DB, error) {
 	}
 	doc, err := config.Parse(r)
 	if err != nil {
+		if errors.Is(err, config.ErrConfigTooLarge) {
+			return nil, errPasswordTooLarge
+		}
 		// Config syntax errors can quote the entire password line.
 		return nil, errInvalidPasswordDB
 	}
@@ -71,12 +75,12 @@ func Load(path string) (*DB, error) {
 	if info.Size() > maxPasswordDBBytes {
 		return nil, errPasswordTooLarge
 	}
-	return Parse(io.LimitReader(file, maxPasswordDBBytes))
+	return Parse(file)
 }
 
 // Challenge returns a fresh CRAM-MD5 challenge for hostname. An empty hostname
-// defaults to "localhost"; control characters, whitespace, and angle brackets
-// are rejected to prevent malformed RFC 2195 challenge headers.
+// defaults to "localhost"; non-ASCII bytes, control characters, whitespace, and
+// angle brackets are rejected to prevent malformed RFC 2195 challenge headers.
 //
 // Ported from subversion/libsvn_ra_svn/cram.c (1.15.0): make_nonce, svn_ra_svn_cram_server
 func Challenge(hostname string) (string, error) {
@@ -85,7 +89,7 @@ func Challenge(hostname string) (string, error) {
 	}
 	for i := range len(hostname) {
 		ch := hostname[i]
-		if ch <= ' ' || ch == 0x7f || ch == '<' || ch == '>' {
+		if ch <= ' ' || ch >= asciiDEL || ch == '<' || ch == '>' {
 			return "", errInvalidChallengeHost
 		}
 	}

@@ -36,6 +36,14 @@ func TestParseAndLoadHardening(t *testing.T) {
 	if _, err = Load(big); !errors.Is(err, errPasswordTooLarge) {
 		t.Fatalf("Load(oversized) = %v, want errPasswordTooLarge", err)
 	}
+	// Parse rejects oversized streams instead of truncating a line straddling maxPasswordDBBytes.
+	header := "[users]\n# "
+	entry := "\nalice = secret\n"
+	padLen := maxPasswordDBBytes - len(header) - len("\nalice =")
+	oversized := header + strings.Repeat("x", padLen) + entry
+	if _, err = Parse(strings.NewReader(oversized)); !errors.Is(err, errPasswordTooLarge) {
+		t.Fatalf("Parse(oversized) = %v, want errPasswordTooLarge", err)
+	}
 }
 
 func TestChallengeHostnameValidation(t *testing.T) {
@@ -45,7 +53,17 @@ func TestChallengeHostnameValidation(t *testing.T) {
 	if err != nil || !strings.HasSuffix(ch, "@localhost>") {
 		t.Fatalf("Challenge(\"\") = (%q, %v), want @localhost>", ch, err)
 	}
-	for _, bad := range []string{"bad\r\nhost", "bad>host", "bad<host", "bad host", "bad\x00host"} {
+	for _, bad := range []string{
+		"bad\r\nhost",
+		"bad>host",
+		"bad<host",
+		"bad host",
+		"bad\x00host",
+		"bad\x7fhost",
+		"host\u00a0name",
+		"host\u0085name",
+		"höst.example",
+	} {
 		if _, err := Challenge(bad); !errors.Is(err, errInvalidChallengeHost) {
 			t.Errorf("Challenge(%q) = %v, want errInvalidChallengeHost", bad, err)
 		}

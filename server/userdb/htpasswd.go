@@ -179,8 +179,7 @@ func encodeAPR1MD5(password, salt string) [apr1HashLen]byte {
 		}
 	}
 	var finalBuf [md5.Size]byte
-	// Reuse alt's MD5 state for the 1000-round stretch to avoid a third allocation.
-	final := apr1Stretch(alt, ctx.Sum(finalBuf[:0]), pwBytes, saltBytes)
+	final := apr1Stretch(ctx.Sum(finalBuf[:0]), pwBytes, saltBytes)
 
 	var out [apr1HashLen]byte
 	writeAPR1Group(out[0:4], uint32(final[0])<<16|uint32(final[6])<<8|uint32(final[12]))
@@ -192,12 +191,9 @@ func encodeAPR1MD5(password, salt string) [apr1HashLen]byte {
 	return out
 }
 
-func apr1Stretch(round interface {
-	Reset()
-	Write([]byte) (int, error)
-	Sum([]byte) []byte
-}, final, pwBytes, saltBytes []byte,
-) []byte {
+func apr1Stretch(final, pwBytes, saltBytes []byte) []byte {
+	// Keep md5.New() local so the compiler devirtualizes and stack-allocates the digest.
+	round := md5.New()
 	for i := range apr1Rounds {
 		round.Reset()
 		if i&1 != 0 {

@@ -8,8 +8,8 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// TestUserdbZeroAllocs guards zero-allocation hot paths in bcryptCacheKey and
-// cached HTTP Basic Auth verifications.
+// TestUserdbZeroAllocs guards zero-allocation hot paths in bcryptCacheKey,
+// encodeAPR1MD5, and cached HTTP Basic Auth verifications.
 func TestUserdbZeroAllocs(t *testing.T) {
 	hash, err := bcrypt.GenerateFromPassword([]byte("s3cr3t"), bcrypt.MinCost)
 	if err != nil {
@@ -26,6 +26,7 @@ func TestUserdbZeroAllocs(t *testing.T) {
 	}{
 		{"bcryptCacheKey_stack", func() { _ = bcryptCacheKey("alice", "s3cr3t") }},
 		{"htpasswd_cache_hit", func() { _ = verify("alice", "s3cr3t") }},
+		{"encodeAPR1MD5", func() { _ = encodeAPR1MD5("apr-pass", "AbCdEf12") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if allocs := testing.AllocsPerRun(100, tc.fn); allocs != 0 {
