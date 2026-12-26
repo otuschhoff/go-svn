@@ -165,7 +165,7 @@ func loadCertRoots(parsed parsedTransportConfig) (*x509.CertPool, error) {
 			return nil, err
 		}
 		if !roots.AppendCertsFromPEM(data) {
-			return nil, svn.NewError(svn.ErrRADAVInvalidConfigValue, fmt.Sprintf("no certificates in %s", filename))
+			return nil, svn.NewError(svn.ErrRADAVInvalidConfigValue, "no certificates in "+filename)
 		}
 	}
 	return roots, nil

@@ -338,8 +338,9 @@ func (o *propReader) collect(target string, p svn.Props, inheritedBy string) {
 	if abs, err := filepath.Abs(target); err == nil && o.get && !isURL(target) {
 		target = abs
 	}
-	var entries []propertyXML
-	for _, key := range sortedPropertyNames(p) {
+	names := sortedPropertyNames(p)
+	entries := make([]propertyXML, 0, len(names))
+	for _, key := range names {
 		item := propertyXML{Name: key}
 		if o.get || o.verbose {
 			item = xmlProperty(key, p[key])

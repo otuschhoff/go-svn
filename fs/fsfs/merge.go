@@ -90,7 +90,7 @@ func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePat
 		return err
 	}
 	if node.kind != latestNode.Kind {
-		return svn.NewError(svn.ErrFSConflict, fmt.Sprintf("node kind changed at %s", nodePath))
+		return svn.NewError(svn.ErrFSConflict, "node kind changed at "+nodePath)
 	}
 	if node.kind == svn.NodeDir {
 		if err := node.loadChildren(ctx); err != nil {

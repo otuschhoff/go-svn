@@ -67,7 +67,7 @@ func buildReportTree(t *testing.T, base, dir string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.CommandContext(t.Context(), "svnmucc", append([]string{"-U", u, "-m", args[0]}, args...)...)
+		cmd := exec.CommandContext(t.Context(), "svnmucc", append([]string{"-U", u, "-m", args[0]}, args...)...) //nolint:gosec // integration test invokes local svnmucc
 		cmd.Dir = base
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
@@ -95,7 +95,7 @@ func TestApacheReports(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { s.Close() })
+				t.Cleanup(func() { _ = s.Close() })
 				return s
 			}
 			apache, local := open(a), open(b)
@@ -141,21 +141,7 @@ func TestApacheReports(t *testing.T) {
 								p, err = s.DoDiff(ctx, 3, "", depth, ignore, option, dest, e)
 							}
 							if err == nil {
-								if err = p.SetPath(ctx, "", 1, svn.DepthInfinity, mode == "empty", ""); err != nil {
-									t.Fatal(err)
-								}
-								if mode == "mixed" {
-									if err = p.LinkPath(ctx, "branch", root+"/trunk", 1, svn.DepthInfinity, false, ""); err != nil {
-										t.Fatal(err)
-									}
-									if err = p.SetPath(ctx, "trunk/f", 1, svn.DepthInfinity, false, "opaquelocktoken:stale"); err != nil {
-										t.Fatal(err)
-									}
-									if err = p.DeletePath(ctx, "trunk/link"); err != nil {
-										t.Fatal(err)
-									}
-								}
-								err = p.FinishReport(ctx)
+								err = driveReport(ctx, t, p, root, mode)
 							}
 							var want error
 							if mode == "denied" || mode == "anchor" {
@@ -211,7 +197,7 @@ func TestApacheReportCLI(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 					defer cancel()
 					args := strings.Fields(strings.ReplaceAll(command, "ROOT", root))
-					cmd := exec.CommandContext(ctx, "svn", append(args, "--non-interactive", "--config-dir", filepath.Join(dir, "cfg"))...)
+					cmd := exec.CommandContext(ctx, "svn", append(args, "--non-interactive", "--config-dir", filepath.Join(dir, "cfg"))...) //nolint:gosec // integration test invokes local svn
 					cmd.Dir = dir
 					out, err := cmd.CombinedOutput()
 					if err != nil {
@@ -250,7 +236,7 @@ func TestApacheReportCLI(t *testing.T) {
 							data, err = os.Readlink(p)
 						} else if !d.IsDir() {
 							var content []byte
-							content, err = os.ReadFile(p)
+							content, err = os.ReadFile(p) //nolint:gosec // test working copy under t.TempDir()
 							data = string(content)
 						}
 						tree[strings.TrimPrefix(p, dir)] = d.Type().String() + data
@@ -300,6 +286,25 @@ func TestApacheReportCLI(t *testing.T) {
 	}
 }
 
+func driveReport(ctx context.Context, t *testing.T, p ra.Reporter, root, mode string) error {
+	t.Helper()
+	if err := p.SetPath(ctx, "", 1, svn.DepthInfinity, mode == "empty", ""); err != nil {
+		t.Fatal(err)
+	}
+	if mode == "mixed" {
+		if err := p.LinkPath(ctx, "branch", root+"/trunk", 1, svn.DepthInfinity, false, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.SetPath(ctx, "trunk/f", 1, svn.DepthInfinity, false, "opaquelocktoken:stale"); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.DeletePath(ctx, "trunk/link"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return p.FinishReport(ctx)
+}
+
 type rejectingEditor struct{ reportTrace }
 
 func (*rejectingEditor) SetTargetRevision(context.Context, svn.Revnum) error {
@@ -314,7 +319,7 @@ func TestGoReportClientAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	p, err := s.DoUpdate(ctx, 3, "", svn.DepthInfinity, false, false, &rejectingEditor{})
 	if err != nil {
 		t.Fatal(err)
@@ -343,7 +348,7 @@ func TestGoReportClient(t *testing.T) {
 	if rev, err := c.Update(ctx, dest, 2, opts); err != nil || rev != 2 {
 		t.Fatalf("update %d: %v", rev, err)
 	}
-	if v, err := os.ReadFile(filepath.Join(dest, "f")); err != nil || string(v) != "second\n" {
+	if v, err := os.ReadFile(filepath.Join(dest, "f")); err != nil || string(v) != "second\n" { //nolint:gosec // test working copy under t.TempDir()
 		t.Fatalf("updated %q: %v", v, err)
 	}
 }

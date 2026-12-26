@@ -5,7 +5,7 @@ package fsfs_test
 import (
 	"bytes"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,13 +35,13 @@ func TestRepCacheInterop(t *testing.T) {
 	}
 	mucc := func(args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "svnmucc", append([]string{"-m", "add", "-U", "file://" + path}, args...)...)
+		cmd := exec.CommandContext(ctx, "svnmucc", append([]string{"-m", "add", "-U", "file://" + path}, args...)...) //nolint:gosec // integration test invokes local svnmucc
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
 	}
 	original := make([]byte, 256<<10)
-	rand.New(rand.NewSource(1)).Read(original)
+	_, _ = rand.NewChaCha8([32]byte{1}).Read(original)
 	file := put("original", original)
 	mucc("put", file, "a")
 	f, err := fsfs.Open(ctx, path)
@@ -77,9 +77,9 @@ func TestRepCacheInterop(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := func(p string) *fsfs.Representation {
-		n, err := head.(*fsfs.Root).NodeRevisionAt(ctx, p)
-		if err != nil {
-			t.Fatal(err)
+		n, nodeErr := head.(*fsfs.Root).NodeRevisionAt(ctx, p)
+		if nodeErr != nil {
+			t.Fatal(nodeErr)
 		}
 		return n.Text
 	}

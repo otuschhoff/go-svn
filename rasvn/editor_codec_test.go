@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -55,7 +56,7 @@ func TestEditorCodecRoundTrip(t *testing.T) {
 	want := delta.NewTreeBuilder()
 	sendTree(t, want)
 	for version := 0; version <= 2; version++ {
-		t.Run(fmt.Sprint(version), func(t *testing.T) {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
 			r, w := io.Pipe()
 			defer testutil.Close(t, w)
 			got := delta.NewTreeBuilder()

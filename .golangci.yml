@@ -39,6 +39,11 @@ linters:
     - copyloopvar
     - durationcheck
     - fatcontext
+    - contextcheck # Enforce context propagation and prevent accidental non-inherited context.Background()
+
+    # Performance & Allocations
+    - prealloc     # Preallocate slices with known capacity in hot paths
+    - perfsprint   # Prefer strconv/hex/string concat over fmt.Sprint* in simple cases
 
     # Readability, Simplicity & Local Reasoning
     - gocognit

@@ -40,9 +40,7 @@ func (database *Database) Diff(ctx context.Context, targetPath string, depth svn
 	if database == nil || database.sql == nil || callback == nil {
 		return svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	return database.diff(ctx, targetPath, depth, nil, callback)
 }
 

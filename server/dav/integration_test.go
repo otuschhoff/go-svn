@@ -71,14 +71,14 @@ func loadDumps(t *testing.T) string {
 	}
 	for _, name := range []string{"basic", "mergeinfo", "unicode", "props", "binary"} {
 		repo := filepath.Join(root, name)
-		if out, e := exec.Command("svnadmin", "create", repo).CombinedOutput(); e != nil {
+		if out, e := exec.Command("svnadmin", "create", repo).CombinedOutput(); e != nil { //nolint:gosec // integration test invokes local svnadmin
 			t.Fatal(e, string(out))
 		}
-		data, e := os.ReadFile("../../testdata/repos/" + name + ".dump")
+		data, e := os.ReadFile("../../testdata/repos/" + name + ".dump") //nolint:gosec // fixture name from fixed test list
 		if e != nil {
 			t.Fatal(e)
 		}
-		c := exec.Command("svnadmin", "load", "-q", repo)
+		c := exec.Command("svnadmin", "load", "-q", repo) //nolint:gosec // integration test invokes local svnadmin
 		c.Stdin = bytes.NewReader(data)
 		if out, e := c.CombinedOutput(); e != nil {
 			t.Fatal(e, string(out))
@@ -88,7 +88,7 @@ func loadDumps(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command("svn", "lock", "--username", "fixture", "-m", "read fixture", readmeURL).CombinedOutput(); err != nil {
+	if out, err := exec.Command("svn", "lock", "--username", "fixture", "-m", "read fixture", readmeURL).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svn
 		t.Fatal(err, string(out))
 	}
 	return root
@@ -280,7 +280,7 @@ func TestApacheDAV(t *testing.T) {
 func startCLI(t *testing.T, root string, v1 bool) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "gosvn-httpd")
-	if out, e := exec.Command("go", "build", "-o", bin, "../../cmd/gosvn-httpd").CombinedOutput(); e != nil {
+	if out, e := exec.Command("go", "build", "-o", bin, "../../cmd/gosvn-httpd").CombinedOutput(); e != nil { //nolint:gosec // integration test builds local gosvn-httpd binary
 		t.Fatal(e, string(out))
 	}
 	l, e := net.Listen("tcp", "127.0.0.1:0")
@@ -288,7 +288,9 @@ func startCLI(t *testing.T, root string, v1 bool) string {
 		t.Fatal(e)
 	}
 	addr := l.Addr().String()
-	l.Close()
+	if e = l.Close(); e != nil {
+		t.Fatal(e)
+	}
 	users, rules := bin+".users", bin+".authz"
 	if e = os.WriteFile(users, []byte("fixture:{SHA}Uc/zwfC8WfYYfnBAzBKk6bHsp6o=\n"), 0o600); e != nil {
 		t.Fatal(e)
@@ -296,15 +298,15 @@ func startCLI(t *testing.T, root string, v1 bool) string {
 	if e = os.WriteFile(rules, []byte("[/]\nfixture = rw\n"), 0o600); e != nil {
 		t.Fatal(e)
 	}
-	cmd := exec.Command(bin, "--listen", addr, "--parent-path", root, "--authz-file", rules, "--password-file", users, fmt.Sprintf("--disable-v2=%t", v1))
+	cmd := exec.Command(bin, "--listen", addr, "--parent-path", root, "--authz-file", rules, "--password-file", users, fmt.Sprintf("--disable-v2=%t", v1)) //nolint:gosec // integration test invokes test-built gosvn-httpd binary
 	if e = cmd.Start(); e != nil {
 		t.Fatal(e)
 	}
-	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	for range 100 {
 		c, e := net.DialTimeout("tcp", addr, time.Second)
 		if e == nil {
-			c.Close()
+			_ = c.Close()
 			break
 		}
 		time.Sleep(40 * time.Millisecond)
@@ -336,7 +338,7 @@ func cli(t *testing.T, root, oracle string, v1 bool) {
 			"mergeinfo @mergeinfo/trunk @mergeinfo/branches/feature",
 		} {
 			argv := append([]string{"--non-interactive", "--no-auth-cache", "--username", "fixture", "--password", "fixture", "--config-dir", "cfg"}, strings.Fields(strings.ReplaceAll(args, "@", base))...)
-			c := exec.Command("svn", argv...)
+			c := exec.Command("svn", argv...) //nolint:gosec // integration test invokes local svn
 			c.Dir = dir
 			c.Env = append(os.Environ(), "LC_ALL=C")
 			out, e := c.CombinedOutput()

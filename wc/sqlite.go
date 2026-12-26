@@ -159,9 +159,7 @@ type Database struct {
 
 // OpenDatabase opens an existing WC-NG database file, read-only unless Writable is set.
 func OpenDatabase(ctx context.Context, databasePath string, options Options) (*Database, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

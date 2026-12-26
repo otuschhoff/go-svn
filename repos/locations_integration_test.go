@@ -21,13 +21,13 @@ func apacheHistoryRepo(t *testing.T) *repos.Repository {
 	admin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 	mucc := testutil.RequireTool(t, "svnmucc", "GOSVN_SVNMUCC")
 	dir := filepath.Join(t.TempDir(), "repo")
-	if out, err := exec.Command(admin, "create", dir).CombinedOutput(); err != nil {
+	if out, err := exec.Command(admin, "create", dir).CombinedOutput(); err != nil { //nolint:gosec // integration test invokes local svnadmin
 		t.Fatalf("svnadmin create: %v: %s", err, out)
 	}
 	repo, err := repos.Open(t.Context(), dir)
 	mustHistory(t, err)
 	for i, action := range []string{"mkdir other", "mkdir old put - old/f", "put - old/f", "cp 3 old copy", "rm old", "mkdir old put - old/f"} {
-		cmd := exec.Command(mucc, append([]string{"-U", repo.URL(), "-m", "history", "--"}, strings.Fields(action)...)...)
+		cmd := exec.Command(mucc, append([]string{"-U", repo.URL(), "-m", "history", "--"}, strings.Fields(action)...)...) //nolint:gosec // integration test invokes local svnmucc
 		cmd.Stdin = strings.NewReader(fmt.Sprint(i + 1))
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("svnmucc %s: %v: %s", action, err, out)
@@ -51,7 +51,7 @@ func TestLocationHistoryOracle(t *testing.T) {
 				// A missing location must be absent from both maps, not an empty path.
 				want := map[svn.Revnum]string{}
 				for _, rev := range historyRevs {
-					out, err := exec.Command(tool, "info", "--show-item", "relative-url", repo.URL()+"/"+name+"@6", "-r", fmt.Sprint(rev)).CombinedOutput()
+					out, err := exec.Command(tool, "info", "--show-item", "relative-url", repo.URL()+"/"+name+"@6", "-r", fmt.Sprint(rev)).CombinedOutput() //nolint:gosec // integration test invokes local svn
 					if err != nil {
 						if !strings.Contains(string(out), "E195012") {
 							t.Fatalf("svn info %s@6 -r %d: %v: %s", name, rev, err, out)
