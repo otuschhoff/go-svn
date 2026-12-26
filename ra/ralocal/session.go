@@ -108,7 +108,7 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 	if parsed.Host != "" && (!strings.EqualFold(parsed.Hostname(), localhostHost) || parsed.Port() != "") {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Local URL '%s' contains unsupported hostname", redacted))
 	}
-	if parsed.RawQuery != "" || parsed.Fragment != "" {
+	if parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", redacted))
 	}
 	decodedPath, err := url.PathUnescape(parsed.EscapedPath())
@@ -935,14 +935,7 @@ const (
 	defaultTxnPropCount        = 2
 )
 
-// GetCommitEditor starts a commit rooted at the session URL.
-func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
-	if err := session.validSession(ctx); err != nil {
-		return nil, err
-	}
-	if err := session.requireWrite(ctx, len(lockTokens) > 0); err != nil {
-		return nil, err
-	}
+func (session *Session) prepareCommitLockTokens(ctx context.Context, lockTokens map[string]string) (map[string]string, error) {
 	tokens := make(map[string]string, len(lockTokens))
 	for name, token := range lockTokens {
 		if err := ctx.Err(); err != nil {
@@ -952,11 +945,30 @@ func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Prop
 		if err != nil {
 			return nil, err
 		}
-		target := "/" + joined
+		tokens["/"+joined] = token
+	}
+	if err := session.requireWrite(ctx, len(lockTokens) > 0); err != nil {
+		return nil, err
+	}
+	for target := range tokens {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !session.lookupWrite(ctx, target) {
 			return nil, svn.ErrRANotAuthorized
 		}
-		tokens[target] = token
+	}
+	return tokens, nil
+}
+
+// GetCommitEditor starts a commit rooted at the session URL.
+func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
+	if err := session.validSession(ctx); err != nil {
+		return nil, err
+	}
+	tokens, err := session.prepareCommitLockTokens(ctx, lockTokens)
+	if err != nil {
+		return nil, err
 	}
 	props := make(svn.Props, len(properties)+defaultTxnPropCount)
 	maps.Copy(props, properties)
@@ -1082,6 +1094,9 @@ func resolve(value, fallback svn.Revnum) svn.Revnum {
 }
 
 func relativeURL(root, raw string) (string, bool) {
+	if strings.ContainsAny(raw, "?#") {
+		return "", false
+	}
 	rel, ok := svnpath.URISkipAncestor(root, raw)
 	if !ok {
 		return "", false

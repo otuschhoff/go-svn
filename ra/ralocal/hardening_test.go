@@ -139,6 +139,7 @@ func TestOpenFileURLValidationAndRedaction(t *testing.T) {
 
 	for _, badURL := range []string{
 		baseURL + "%00/trunk",
+		baseURL + "?",
 		baseURL + "?x=1",
 		baseURL + "#frag",
 		"file://localhost:8080" + filepath.ToSlash(repoDir),
@@ -168,37 +169,73 @@ func TestOpenFileURLValidationAndRedaction(t *testing.T) {
 	}
 
 	const secret = "s3cr3t- local"
-	foreignURL := "http://alice:" + secret + "@other.invalid/repo?x=y@z"
+	foreignURLs := []string{
+		"http://alice:" + secret + "@other.invalid/repo?x=y@z",
+		"//alice:" + secret + "@other.invalid/repo",
+		"https://alice:pa?ss" + secret + "@other.invalid/repo",
+	}
 
-	for name, opErr := range map[string]error{
-		"NewSession": func() error {
-			_, e := NewSession(repo, clientRoot, foreignURL)
-			return e
-		}(),
-		"Reparent": session.Reparent(ctx, foreignURL),
-		"DoSwitch": func() error {
-			_, e := session.DoSwitch(ctx, 4, "", svn.DepthEmpty, foreignURL, false, false, delta.NewTreeBuilder())
-			return e
-		}(),
-		"DoDiff": func() error {
-			_, e := session.DoDiff(ctx, 4, "", svn.DepthEmpty, false, false, foreignURL, delta.NewTreeBuilder())
-			return e
-		}(),
-		"LinkPath": func() error {
-			rep, e := session.DoUpdate(ctx, 4, "", svn.DepthEmpty, false, false, delta.NewTreeBuilder())
-			if e != nil {
+	for _, queryURL := range []string{clientRoot + "/trunk?x=1", clientRoot + "/trunk?", clientRoot + "/trunk#frag"} {
+		if err = session.Reparent(ctx, queryURL); !errors.Is(err, svn.ErrRAIllegalURL) {
+			t.Errorf("Reparent(%q) = %v, want ErrRAIllegalURL", queryURL, err)
+		}
+	}
+
+	for _, foreignURL := range foreignURLs {
+		for name, opErr := range map[string]error{
+			"NewSession": func() error {
+				_, e := NewSession(repo, clientRoot, foreignURL)
 				return e
+			}(),
+			"Reparent": session.Reparent(ctx, foreignURL),
+			"DoSwitch": func() error {
+				_, e := session.DoSwitch(ctx, 4, "", svn.DepthEmpty, foreignURL, false, false, delta.NewTreeBuilder())
+				return e
+			}(),
+			"DoDiff": func() error {
+				_, e := session.DoDiff(ctx, 4, "", svn.DepthEmpty, false, false, foreignURL, delta.NewTreeBuilder())
+				return e
+			}(),
+			"LinkPath": func() error {
+				rep, e := session.DoUpdate(ctx, 4, "", svn.DepthEmpty, false, false, delta.NewTreeBuilder())
+				if e != nil {
+					return e
+				}
+				defer func() { _ = rep.AbortReport(ctx) }()
+				return rep.LinkPath(ctx, "README.txt", foreignURL, 4, svn.DepthEmpty, false, "")
+			}(),
+		} {
+			if !errors.Is(opErr, svn.ErrRAIllegalURL) {
+				t.Errorf("%s(%q) error = %v, want ErrRAIllegalURL", name, foreignURL, opErr)
 			}
-			defer func() { _ = rep.AbortReport(ctx) }()
-			return rep.LinkPath(ctx, "README.txt", foreignURL, 4, svn.DepthEmpty, false, "")
-		}(),
-	} {
-		if !errors.Is(opErr, svn.ErrRAIllegalURL) {
-			t.Errorf("%s error = %v, want ErrRAIllegalURL", name, opErr)
+			if opErr != nil && strings.Contains(opErr.Error(), secret) {
+				t.Errorf("%s(%q) error leaked secret: %v", name, foreignURL, opErr)
+			}
 		}
-		if opErr != nil && strings.Contains(opErr.Error(), secret) {
-			t.Errorf("%s error leaked secret: %v", name, opErr)
-		}
+	}
+}
+
+func TestLockAndCommitValidatePathsBeforeAuthz(t *testing.T) {
+	ctx := t.Context()
+	s := readFixture(t)
+	s.SetUser("")
+	authzCalls := 0
+	s.SetAuthz(func(context.Context, string, bool, bool) (bool, error) {
+		authzCalls++
+		return false, nil
+	})
+
+	if err := s.Lock(ctx, map[string]svn.Revnum{"a": 2, "../outside": 2}, "", true, nil); !errors.Is(err, svn.ErrFSPathSyntax) {
+		t.Fatalf("Lock with ../outside under denying authz = %v, want ErrFSPathSyntax", err)
+	}
+	if err := s.Unlock(ctx, map[string]string{"a": "tok", "../outside": "tok"}, false, nil); !errors.Is(err, svn.ErrFSPathSyntax) {
+		t.Fatalf("Unlock with ../outside under denying authz = %v, want ErrFSPathSyntax", err)
+	}
+	if _, err := s.GetCommitEditor(ctx, nil, map[string]string{"a": "tok", "../outside": "tok"}, false, nil); !errors.Is(err, svn.ErrFSPathSyntax) {
+		t.Fatalf("GetCommitEditor with ../outside under denying authz = %v, want ErrFSPathSyntax", err)
+	}
+	if authzCalls != 0 {
+		t.Fatalf("authz called %d times before path validation rejected invalid targets", authzCalls)
 	}
 }
 

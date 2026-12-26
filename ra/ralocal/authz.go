@@ -79,18 +79,29 @@ type lockAuthzResult struct {
 	err  error
 }
 
-func (session *Session) partitionLockTargets(ctx context.Context, names []string) (map[string]struct{}, map[string]lockAuthzResult, error) {
+func (session *Session) validateLockTargets(ctx context.Context, names []string) ([]string, error) {
+	joined := make([]string, len(names))
+	for i, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		full, err := session.joinPath(name)
+		if err != nil {
+			return nil, err
+		}
+		joined[i] = full
+	}
+	return joined, nil
+}
+
+func (session *Session) partitionLockTargets(ctx context.Context, names, joined []string) (map[string]struct{}, map[string]lockAuthzResult, error) {
 	results := make(map[string]lockAuthzResult, len(names))
 	allowed := make(map[string]struct{}, len(names))
-	for _, name := range names {
+	for i, name := range names {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		joined, err := session.joinPath(name)
-		if err != nil {
-			return nil, nil, err
-		}
-		if session.lookupWrite(ctx, "/"+joined) {
+		if session.lookupWrite(ctx, "/"+joined[i]) {
 			allowed[name] = struct{}{}
 		} else {
 			results[name] = lockAuthzResult{err: svn.ErrRANotAuthorized}
@@ -105,14 +116,18 @@ func changeLocks[T any](ctx context.Context, session *Session, targets map[strin
 	if err := session.validSession(ctx); err != nil {
 		return err
 	}
-	if err := session.requireWrite(ctx, needsUsername); err != nil {
+	sortedNames := slices.Sorted(maps.Keys(targets))
+	joinedNames, err := session.validateLockTargets(ctx, sortedNames)
+	if err != nil {
+		return err
+	}
+	if err = session.requireWrite(ctx, needsUsername); err != nil {
 		return err
 	}
 	if session.authz == nil {
 		return apply(targets, callback)
 	}
-	sortedNames := slices.Sorted(maps.Keys(targets))
-	allowedSet, results, err := session.partitionLockTargets(ctx, sortedNames)
+	allowedSet, results, err := session.partitionLockTargets(ctx, sortedNames, joinedNames)
 	if err != nil {
 		return err
 	}

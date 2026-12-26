@@ -15,6 +15,8 @@ const (
 	svnTunnelWildcardScheme = "svn+*"
 	fileScheme              = "file"
 	urlSchemeSep            = "://"
+	urlAuthorityPrefix      = "//"
+	urlAuthorityDelims      = "/?#"
 	redactedPasswordMask    = ":xxxxx@"
 )
 
@@ -44,34 +46,74 @@ func Register(scheme string, factory Factory) {
 	registry.factories[scheme] = factory
 }
 
+func isDecimalPort(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // RedactURL masks any ":password@" userinfo in a raw URL string so credentials
 // are never leaked in diagnostics even when url.Parse fails or rejects the URL.
 //
-// Per RFC 3986 Section 3.2, the authority component ends at the first "/", "?",
-// or "#" delimiter after "://", so query or fragment parameters containing ":"
-// and "@" (such as "http://example.com?x=a:b@c") are preserved unmodified with
-// zero heap allocations when no password is present in authority.
+// Per RFC 3986 Section 3.2, the authority component after "://" (or leading
+// "//" for scheme-relative URLs) ends at the first "/", "?", or "#" delimiter,
+// so query or fragment parameters containing ":" and "@" (such as
+// "http://example.com?x=a:b@c") are preserved unmodified with zero heap
+// allocations when no password is present in authority. Malformed URLs with
+// unencoded "?" or "#" inside a password before "@" are conservatively masked.
 func RedactURL(raw string) string {
-	scheme, rest, hasScheme := strings.Cut(raw, urlSchemeSep)
-	if !hasScheme {
+	var prefix, rest string
+	if sep := strings.Index(raw, urlSchemeSep); sep >= 0 {
+		end := sep + len(urlSchemeSep)
+		prefix, rest = raw[:end], raw[end:]
+	} else if strings.HasPrefix(raw, urlAuthorityPrefix) {
+		prefix, rest = raw[:len(urlAuthorityPrefix)], raw[len(urlAuthorityPrefix):]
+	} else {
 		return raw
 	}
 	authority := rest
 	tail := ""
-	if delim := strings.IndexAny(rest, "/?#"); delim >= 0 {
+	if delim := strings.IndexAny(rest, urlAuthorityDelims); delim >= 0 {
 		authority = rest[:delim]
 		tail = rest[delim:]
 	}
-	at := strings.LastIndexByte(authority, '@')
+	user, afterColon, hasColon := strings.Cut(authority, ":")
+	if !hasColon {
+		return raw
+	}
+	isSVNScheme := prefix == "svn://" || strings.HasPrefix(prefix, svnTunnelSchemePrefix)
+	if isSVNScheme && tail != "" && tail[0] != '/' {
+		return redactAuthorityBeforeSlash(prefix, rest, user, raw)
+	}
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		u, _, hasPass := strings.Cut(authority[:at], ":")
+		if !hasPass {
+			return raw
+		}
+		return prefix + u + redactedPasswordMask + authority[at+1:] + tail
+	}
+	if tail == "" || tail[0] == '/' || isDecimalPort(afterColon) {
+		return raw
+	}
+	return redactAuthorityBeforeSlash(prefix, rest, user, raw)
+}
+
+func redactAuthorityBeforeSlash(prefix, rest, user, raw string) string {
+	beforeSlash, slashTail := rest, ""
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		beforeSlash, slashTail = rest[:slash], rest[slash:]
+	}
+	at := strings.LastIndexByte(beforeSlash, '@')
 	if at < 0 {
 		return raw
 	}
-	userinfo, host := authority[:at], authority[at+1:]
-	user, _, hasPass := strings.Cut(userinfo, ":")
-	if !hasPass {
-		return raw
-	}
-	return scheme + urlSchemeSep + user + redactedPasswordMask + host + tail
+	return prefix + user + redactedPasswordMask + beforeSlash[at+1:] + slashTail
 }
 
 // Open selects a registered factory for rawURL and returns its session and

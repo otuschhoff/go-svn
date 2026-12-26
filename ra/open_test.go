@@ -172,6 +172,36 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			raw:  "http://alice@example.com?x=a:b@c",
 			want: "http://alice@example.com?x=a:b@c",
 		},
+		{
+			name: "host_port_with_query_at_unchanged",
+			raw:  "http://example.com:8080?x=a@b",
+			want: "http://example.com:8080?x=a@b",
+		},
+		{
+			name: "scheme_relative_authority_password",
+			raw:  "//alice:" + pw + "@host/repo",
+			want: "//alice:xxxxx@host/repo",
+		},
+		{
+			name: "scheme_relative_authority_without_password",
+			raw:  "//host/repo",
+			want: "//host/repo",
+		},
+		{
+			name: "malformed_password_with_question_mark",
+			raw:  "https://alice:pa?ss@example.com/repo",
+			want: "https://alice:xxxxx@example.com/repo",
+		},
+		{
+			name: "malformed_password_with_hash",
+			raw:  "https://alice:pa#ss@example.com/repo",
+			want: "https://alice:xxxxx@example.com/repo",
+		},
+		{
+			name: "svn_password_with_at_and_question_mark",
+			raw:  "svn://alice:p@ss?word@example.com/repo",
+			want: "svn://alice:xxxxx@example.com/repo",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -183,6 +213,12 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 }
 
 func TestRegisterPanicsAndNilFactorySession(t *testing.T) {
+	t.Cleanup(func() {
+		registry.Lock()
+		delete(registry.factories, "ra-nil-session")
+		delete(registry.factories, "ra-fail-secret")
+		registry.Unlock()
+	})
 	assertPanics := func(name string, fn func()) {
 		t.Helper()
 		defer func() {

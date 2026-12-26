@@ -92,6 +92,9 @@ func TestRelativeURL(t *testing.T) {
 		{root + "/%2E%2E/outside", "", false},
 		{root + "/a/../b", "", false},
 		{root + "/a%00b", "", false},
+		{root + "/trunk?x=1", "", false},
+		{root + "/trunk?", "", false},
+		{root + "/trunk#frag", "", false},
 		{"svn:///repo/trunk", "", false},
 		{"file://other/repo/trunk", "", false},
 	} {
