@@ -81,7 +81,7 @@ func (root *Root) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirE
 		return nil, err
 	}
 	if node.Kind != svn.NodeDir {
-		return nil, svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("%s is not a directory", nodePath))
+		return nil, svn.NewError(svn.ErrFSNotDirectory, nodePath+" is not a directory")
 	}
 	entries, err := root.directoryEntries(ctx, node)
 	if err != nil {
@@ -167,7 +167,7 @@ func (root *Root) fileRep(ctx context.Context, nodePath string) (*Representation
 		return nil, err
 	}
 	if node.Kind != svn.NodeFile {
-		return nil, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("%s is not a file", nodePath))
+		return nil, svn.NewError(svn.ErrFSNotFile, nodePath+" is not a file")
 	}
 	return node.Text, nil
 }
@@ -179,7 +179,7 @@ func (root *Root) FileLength(ctx context.Context, nodePath string) (int64, error
 		return 0, err
 	}
 	if node.Kind != svn.NodeFile {
-		return 0, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("%s is not a file", nodePath))
+		return 0, svn.NewError(svn.ErrFSNotFile, nodePath+" is not a file")
 	}
 	if node.Text == nil {
 		return 0, nil
@@ -194,7 +194,7 @@ func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.Ch
 		return nil, err
 	}
 	if node.Kind != svn.NodeFile {
-		return nil, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("%s is not a file", nodePath))
+		return nil, svn.NewError(svn.ErrFSNotFile, nodePath+" is not a file")
 	}
 	if node.Text == nil {
 		checksum := svn.Sum(kind, nil)

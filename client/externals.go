@@ -82,7 +82,7 @@ func (client *Client) processExternal(ctx context.Context, database *wc.Database
 		return nil, err
 	}
 	if visited[repositoryURL] || len(visited) >= maxExternalsDepth {
-		return nil, svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("recursive external %s", destination))
+		return nil, svn.NewError(svn.ErrClientCycleDetected, "recursive external "+destination)
 	}
 	visited[repositoryURL] = true
 	failure = client.updateExternal(ctx, database, external, repositoryURL, destination, options, visited, dirsOnly)

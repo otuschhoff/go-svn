@@ -61,9 +61,7 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 	if f == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

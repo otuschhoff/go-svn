@@ -43,9 +43,7 @@ func PathDriver(ctx context.Context, root DirEditor, paths []string, baseRevisio
 // PathDriverRevisions is like PathDriver but looks up the base revision
 // for each intermediate directory as it opens it.
 func PathDriverRevisions(ctx context.Context, root DirEditor, paths []string, revision func(string) svn.Revnum, callback PathDriverFunc) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

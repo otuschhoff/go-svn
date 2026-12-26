@@ -118,7 +118,7 @@ func TestHTTPv2CommitEditorRequestSequence(t *testing.T) {
 
 	mutex.Lock()
 	defer mutex.Unlock()
-	var sequence []string
+	sequence := make([]string, 0, len(requests)-1)
 	for _, request := range requests[1:] {
 		sequence = append(sequence, request.method+" "+request.path)
 	}

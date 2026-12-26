@@ -255,7 +255,8 @@ func appendURLPath(rawURL string, elements ...string) string {
 	if err != nil {
 		return rawURL
 	}
-	parts := []string{parsed.Path}
+	parts := make([]string, 0, 1+len(elements))
+	parts = append(parts, parsed.Path)
 	parts = append(parts, elements...)
 	parsed.Path = path.Join(parts...)
 	return parsed.String()

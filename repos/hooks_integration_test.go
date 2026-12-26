@@ -79,6 +79,6 @@ func TestHookOracle(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(path, "hooks", "pre-commit"), []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		compare(commitHookFile(repo, nil), "commit", "-m", "hook test", wc)
+		compare(commitHookFile(t.Context(), repo, nil), "commit", "-m", "hook test", wc)
 	}
 }

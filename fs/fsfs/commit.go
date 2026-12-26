@@ -70,9 +70,7 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 	if transaction == nil || transaction.filesystem == nil {
 		return svn.InvalidRevnum, svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	defer func() {
 		if closeErr := transaction.filesystem.Close(); resultErr == nil {
 			resultErr = closeErr

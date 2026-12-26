@@ -10,15 +10,19 @@ import (
 
 const abortTimeout = 5 * time.Second
 
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // Abort invokes editor.AbortEdit under a bounded, non-canceled context.
 func Abort(ctx context.Context, editor delta.Editor) error {
 	if editor == nil {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(nonNilContext(ctx)), abortTimeout)
 	defer cancel()
 	return editor.AbortEdit(cleanup)
 }
@@ -33,10 +37,7 @@ func AbortReport(ctx context.Context, reporter ReportAborter) error {
 	if reporter == nil {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(nonNilContext(ctx)), abortTimeout)
 	defer cancel()
 	return reporter.AbortReport(cleanup)
 }

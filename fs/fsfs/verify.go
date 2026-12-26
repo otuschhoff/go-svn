@@ -17,9 +17,7 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	youngest, err := filesystem.YoungestRevision(ctx)
 	if err != nil {
 		return err

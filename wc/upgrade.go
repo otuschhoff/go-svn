@@ -95,7 +95,7 @@ func upgradeWithVisited(ctx context.Context, target string, format int, cb *ra.C
 		return svn.ErrWCUnsupportedFormat
 	}
 	if visited[root] || len(visited) >= maxUpgradeExternalDepth {
-		return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("recursive external upgrade %s", root))
+		return svn.NewError(svn.ErrClientCycleDetected, "recursive external upgrade "+root)
 	}
 	visited[root] = true
 	defer delete(visited, root)

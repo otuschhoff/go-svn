@@ -43,9 +43,7 @@ func (database *Database) InstallFileExternalReader(ctx context.Context, targetP
 	if !database.writable {
 		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if contents == nil {
 		contents = bytes.NewReader(nil)
 	}
@@ -446,7 +444,7 @@ func (database *Database) removeUnmodified(ctx context.Context) error {
 			}
 		case StatusNone, StatusModified, StatusAdded, StatusDeleted, StatusReplaced, StatusObstructed, StatusConflicted, StatusIncomplete:
 		}
-		return svn.NewError(svn.ErrClientModified, fmt.Sprintf("%s has local modifications", s.Path))
+		return svn.NewError(svn.ErrClientModified, s.Path+" has local modifications")
 	})
 	if err != nil {
 		return err
@@ -546,7 +544,7 @@ func (database *Database) canRemoveFileExternal(ctx context.Context, targetPath 
 		return false, err
 	}
 	if status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted {
-		return false, svn.NewError(svn.ErrWCLeftLocalMod, fmt.Sprintf("modified file external %s", targetPath))
+		return false, svn.NewError(svn.ErrWCLeftLocalMod, "modified file external "+targetPath)
 	}
 	return true, nil
 }

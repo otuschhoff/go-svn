@@ -53,9 +53,7 @@ func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnu
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if name == "" {
 		return svn.NewError(svn.ErrIncorrectParams, svn.ErrIncorrectParams.Error()+": empty revision property name")
 	}
@@ -291,9 +289,7 @@ func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (s
 	if filesystem == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

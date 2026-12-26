@@ -29,8 +29,9 @@ func TestLocations(t *testing.T) {
 	}
 	groups := write("groups", "other: alice\nreaders: alice2 BOB\n")
 	rules := write("authz", "[/]\n$anonymous = r\nalice = rw\n[/private]\n* =\nalice = r\n")
-	var locations []location
-	for _, mode := range []string{"anonymous", "mixed", "no-auth-when-anonymous", "user", "anonymous-off", "group", "any", "all", "plain"} {
+	modes := []string{"anonymous", "mixed", "no-auth-when-anonymous", "user", "anonymous-off", "group", "any", "all", "plain"}
+	locations := make([]location, 0, len(modes)+2)
+	for _, mode := range modes {
 		locations = append(locations, location{Prefix: "/" + mode, Mode: mode, Parent: dir, ListParentPath: true, Group: "readers", GroupFile: groups, Header: "Allow", Value: "1"})
 	}
 	locations = append(locations, location{Prefix: "/lower", Mode: "user", Parent: dir, Lowercase: true},

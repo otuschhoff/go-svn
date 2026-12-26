@@ -333,7 +333,8 @@ func (editor *updateEditor) bumpRevisions(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("encode skipped update paths: %w", err)
 	}
-	args := []any{db.wcID, target, depth.String(), editor.target, string(skipped)}
+	args := make([]any, 0, 6)
+	args = append(args, db.wcID, target, depth.String(), editor.target, string(skipped))
 	if _, err = db.sql.ExecContext(ctx, updateTree+`DELETE FROM NODES WHERE wc_id=?1 AND op_depth=0
  AND (presence='server-excluded' AND revision IS NOT ?4 OR presence='not-present' AND
  (revision IS NOT ?4 OR EXISTS (SELECT 1 FROM NODES_BASE p WHERE p.wc_id=?1 AND p.local_relpath=NODES.parent_relpath

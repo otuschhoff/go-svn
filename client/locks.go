@@ -221,7 +221,7 @@ func (client *Client) relocatePrefixWithVisited(ctx context.Context, target, fro
 		return fmt.Errorf("resolve relocate target %q: %w", target, err)
 	}
 	if visited[absTarget] || len(visited) >= maxRelocateExternalDepth {
-		return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("recursive external relocation %s", absTarget))
+		return svn.NewError(svn.ErrClientCycleDetected, "recursive external relocation "+absTarget)
 	}
 	visited[absTarget] = true
 	defer delete(visited, absTarget)

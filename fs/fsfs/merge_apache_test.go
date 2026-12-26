@@ -1,7 +1,6 @@
 package fsfs
 
 import (
-	"context"
 	"fmt"
 	"net/url"
 	"os"
@@ -89,7 +88,6 @@ func TestMergeApacheRevision(t *testing.T) {
 			t.Skip(tool + " not on PATH")
 		}
 	}
-	ctx := context.Background()
 	for _, tc := range []struct{ name, local, other string }{
 		{"directory", "/go", "/other"},
 		{"mixed-history", "/go", "/other"},
@@ -111,6 +109,7 @@ func TestMergeApacheRevision(t *testing.T) {
 			if tc.name == "sibling" {
 				run("svn", "mkdir", "-m", "seed", baseURL+"/left", baseURL+"/right")
 			}
+			ctx := t.Context()
 			fs, err := Open(ctx, repo)
 			if err != nil {
 				t.Fatal(err)

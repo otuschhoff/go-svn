@@ -130,14 +130,14 @@ func TestHookLookup(t *testing.T) {
 				t.Fatal(err)
 			}
 			if name == "pre-lock" {
-				if err := commitHookFile(repo, nil); err != nil {
+				if err := commitHookFile(ctx, repo, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
 			run := func() error {
 				switch name {
 				case "pre-commit":
-					return commitHookFile(repo, nil)
+					return commitHookFile(ctx, repo, nil)
 				case "pre-lock":
 					_, err := repo.Lock(ctx, "file", "token", "owner", "", time.Time{}, false)
 					return err

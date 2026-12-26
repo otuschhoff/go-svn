@@ -552,7 +552,7 @@ func (client *Client) exportSingleExternal(ctx context.Context, repositoryRoot, 
 		externalURL += "@" + peg.String()
 	}
 	if visited[externalURL] {
-		return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("recursive external %s", externalURL))
+		return svn.NewError(svn.ErrClientCycleDetected, "recursive external "+externalURL)
 	}
 	visited[externalURL] = true
 	defer delete(visited, externalURL)

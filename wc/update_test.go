@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1095,7 +1096,7 @@ func TestLargeCheckoutAndAlternatingUpdates(t *testing.T) {
 				t.Fatalf("go-svn update r%d: %v", revision, err)
 			}
 		} else {
-			runCommand(t, svnTool, "update", "-q", "-r", fmt.Sprint(revision), working)
+			runCommand(t, svnTool, "update", "-q", "-r", strconv.Itoa(revision), working)
 		}
 		contents := testutil.ReadFile(t, filepath.Join(working, name))
 		if string(contents) != want {

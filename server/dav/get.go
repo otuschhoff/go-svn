@@ -466,7 +466,7 @@ func (q *request) getFile(d *svn.Dirent, props svn.Props, expand bool) error {
 	if spec := string(props[subst.Keywords]); spec != "" && expand {
 		return q.getExpanded(d, spec)
 	}
-	h.Set("Content-Length", fmt.Sprint(d.Size))
+	h.Set("Content-Length", strconv.FormatInt(d.Size, 10))
 	if q.r.Method == "HEAD" {
 		return nil
 	}
