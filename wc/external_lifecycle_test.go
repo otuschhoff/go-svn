@@ -134,3 +134,13 @@ func TestRemoveDirectoryExternalPreservesUnversionedFiles(t *testing.T) {
 		t.Fatalf("unversioned file = %q", got)
 	}
 }
+
+func TestHoldsOnlyCancellation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	database := &Database{wcRoot: t.TempDir()}
+	if _, err := database.holdsOnly(ctx, "", []string{"a"}); err != context.Canceled { //nolint:errorlint // must not be wrapped
+		t.Fatalf("got %v, want the bare context error", err)
+	}
+}

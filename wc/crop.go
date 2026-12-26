@@ -209,10 +209,7 @@ func (database *Database) holdsOnly(ctx context.Context, relpath string, paths [
 		}
 		return nil
 	})
-	if err != nil {
-		return false, fmt.Errorf("inspect files left by externals in %q: %w", relpath, err)
-	}
-	return only, nil
+	return only, sqlTargetError("inspect files left by externals in", relpath, err)
 }
 
 func cropKeeps(status *Status) bool {
