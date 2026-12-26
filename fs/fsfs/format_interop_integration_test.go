@@ -87,10 +87,10 @@ func TestFSFSApacheVerifyAndPackInterop(t *testing.T) {
 
 			// Close before invoking svnadmin pack so cached loose-revision file
 			// handles are released deterministically (required on Windows).
-			fsClosed = true
 			if err = filesystem.Close(); err != nil {
 				t.Fatalf("close filesystem before pack: %v", err)
 			}
+			fsClosed = true
 
 			// 2. Apache svnadmin pack.
 			if out, pErr := exec.CommandContext(ctx, svnadmin, "pack", dir).CombinedOutput(); pErr != nil { //nolint:gosec // integration test invokes local svnadmin
