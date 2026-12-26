@@ -169,12 +169,20 @@ func TestRepositoryRelpathAndCredentialRedaction(t *testing.T) {
 	const secret = "s3cr3t-radav"
 	badURLs := []string{
 		"http://alice:" + secret + "@evil.invalid/repo/trunk?x=y@z",
+		"http://alice:" + secret + "@example.test/%zz",
 		strings.Replace(srv.URL, "http://", "http://alice:"+secret+"@", 1) + "/repo/trunk",
+		strings.Replace(srv.URL, "http://", "http://alice:"+secret+"@", 1) + "/repo/%zz",
 		srv.URL + "/repo/%2E%2E/outside",
 		srv.URL + "/repo/a/../b",
 		srv.URL + "/repo/trunk%00bad",
+		srv.URL + "/repo//trunk",
+		srv.URL + "/repo/trunk//",
 		srv.URL + "/repo/trunk?x=1",
+		srv.URL + "/repo/trunk?",
 		srv.URL + "/repo/trunk#frag",
+		srv.URL + "/repo/trunk#",
+		srv.URL + "/repo#",
+		srv.URL + "/repo?",
 		srv.URL + "/repoX/trunk",
 	}
 
@@ -212,9 +220,28 @@ func TestRepositoryRelpathAndCredentialRedaction(t *testing.T) {
 		}
 	}
 
-	// Cross-origin resolveURL and pinned transport errors must also redact credentials.
+	// Malformed *url.Error inputs (e.g. invalid %zz escape) and cross-origin URLs
+	// must redact credentials in pinOrigin, resolveURL (base + reference), and
+	// legacyAncestor without wrapping raw *url.Error.URL.
+	var tr transport
+	if err := tr.pinOrigin("http://alice:" + secret + "@evil.invalid/%zz"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("pinOrigin malformed URL leaked secret or wrong code: %v", err)
+	}
+	if _, err := resolveURL("http://alice:"+secret+"@evil.invalid/%zz", "/svn"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("resolveURL malformed base leaked secret or wrong code: %v", err)
+	}
+	if _, err := resolveURL(srv.URL+"/repo", "http://alice:"+secret+"@evil.invalid/%zz"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("resolveURL malformed ref leaked secret or wrong code: %v", err)
+	}
+	if _, err := resolveURL(srv.URL+"/repo", "/repo/!svn/rvr#"); !errors.Is(err, svn.ErrRAIllegalURL) {
+		t.Fatalf("resolveURL trailing '#' = %v, want ErrRAIllegalURL", err)
+	}
 	if _, err := resolveURL(srv.URL+"/repo", "http://alice:"+secret+"@evil.invalid/svn"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
 		t.Fatalf("resolveURL leaked secret or wrong code: %v", err)
+	}
+	badLegacy := &Session{url: "http://alice:" + secret + "@evil.invalid/%zz"}
+	if _, _, err := badLegacy.legacyAncestor(ctx); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("legacyAncestor malformed URL leaked secret or wrong code: %v", err)
 	}
 	crossResp, crossErr := session.transport.request(ctx, http.MethodGet, "http://alice:"+secret+"@evil.invalid/svn", nil, nil)
 	drainAndClose(crossResp)
@@ -223,6 +250,134 @@ func TestRepositoryRelpathAndCredentialRedaction(t *testing.T) {
 	}
 	if got := hits.Load(); got != 0 {
 		t.Fatalf("rejected URLs triggered %d non-OPTIONS HTTP requests, want 0", got)
+	}
+}
+
+func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. openSession rejects query, fragment, '..', and mismatched SVN-Repository-Root.
+	var rootHeader atomic.Value
+	rootHeader.Store("/repo")
+	var redirectTarget atomic.Value
+	redirectTarget.Store("")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if target := redirectTarget.Load().(string); target != "" && r.URL.Path == "/redirect-me" {
+			w.Header().Set("Location", target)
+			w.WriteHeader(http.StatusMovedPermanently)
+			return
+		}
+		if r.Method == http.MethodOptions {
+			w.Header().Set("SVN-Repository-Root", rootHeader.Load().(string))
+			w.Header().Set("SVN-Repository-UUID", "00000000-0000-0000-0000-000000000001")
+			w.Header().Set("SVN-Youngest-Rev", "2")
+			// Relative DAV stubs (no leading '/') exercise RFC 3986 resolution against session.url!
+			w.Header().Set("SVN-Rev-Root-Stub", "!svn/rvr")
+			w.Header().Set("SVN-Rev-Stub", "!svn/rev")
+			w.Header().Set("SVN-Me-Resource", "!svn/me")
+			w.Header().Set("SVN-Txn-Root-Stub", "!svn/txr")
+			w.Header().Set("SVN-Txn-Stub", "!svn/txn")
+			w.Header().Set("DAV", "1, 2, http://subversion.tigris.org/xmlns/dav/svn/replay-rev-resource")
+			return
+		}
+		switch {
+		case r.Method == "PROPFIND" && r.URL.Path == "/repo/!svn/rvr/2/readme.txt":
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/repo/!svn/rvr/2/readme.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>5</D:getcontentlength><D:version-name>2</D:version-name></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`)
+		case r.Method == http.MethodPost && r.URL.Path == "/repo/!svn/me":
+			w.Header().Set("SVN-Txn-Name", "2-1")
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == "PROPPATCH" && r.URL.Path == "/repo/!svn/txn/2-1":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodDelete && r.URL.Path == "/repo/!svn/txn/2-1":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected HTTP request %s %s (resolved against wrong stub base!)", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	for _, badOpen := range []string{
+		srv.URL + "/repo/trunk?x=1",
+		srv.URL + "/repo/trunk?",
+		srv.URL + "/repo/trunk#frag",
+		srv.URL + "/repo/%2E%2E/outside",
+	} {
+		parsed := mustURL(t, badOpen)
+		if _, _, err := openSession(ctx, parsed, &ra.Callbacks{}); !errors.Is(err, svn.ErrRAIllegalURL) {
+			t.Errorf("openSession(%q) = %v, want ErrRAIllegalURL", badOpen, err)
+		}
+	}
+	if _, _, err := ra.Open(ctx, srv.URL+"/repo/trunk#", nil); !errors.Is(err, svn.ErrRAIllegalURL) {
+		t.Errorf("ra.Open(trailing '#') = %v, want ErrRAIllegalURL", err)
+	}
+
+	// Mismatched SVN-Repository-Root (/other vs /repo/trunk) must fail at open time.
+	rootHeader.Store("/other")
+	if _, _, err := openSession(ctx, mustURL(t, srv.URL+"/repo/trunk"), &ra.Callbacks{}); !errors.Is(err, svn.ErrRAIllegalURL) {
+		t.Fatalf("mismatched SVN-Repository-Root openSession = %v, want ErrRAIllegalURL", err)
+	}
+	rootHeader.Store("/repo")
+
+	// 301 discovery redirect to a URL with '?' or '#' must not be followed into a session.
+	redirectTarget.Store(srv.URL + "/repo/trunk?x=1")
+	if _, _, err := openSession(ctx, mustURL(t, srv.URL+"/redirect-me"), &ra.Callbacks{}); !errors.Is(err, svn.ErrRADAVRelocated) {
+		t.Fatalf("redirect to query URL = %v, want ErrRADAVRelocated", err)
+	}
+	redirectTarget.Store("")
+
+	// 2. Reparent to "/repo/" MUST preserve the trailing slash so relative stubs
+	// ("!svn/rvr", "!svn/me", "!svn/txr", "!svn/txn") resolve under "/repo/"
+	// rather than "/!svn/...".
+	rawSess, _, err := openSession(ctx, mustURL(t, srv.URL+"/repo/"), &ra.Callbacks{})
+	if err != nil {
+		t.Fatalf("openSession(/repo/): %v", err)
+	}
+	defer testutil.Close(t, rawSess)
+	sess := rawSess.(*Session)
+
+	if err = sess.Reparent(ctx, srv.URL+"/repo/"); err != nil {
+		t.Fatalf("Reparent(/repo/): %v", err)
+	}
+	if sess.URL() != srv.URL+"/repo/" {
+		t.Fatalf("URL after Reparent(/repo/) = %q, want trailing slash preserved", sess.URL())
+	}
+	entry, err := sess.Stat(ctx, "readme.txt", 2)
+	if err != nil || entry == nil || entry.Kind != svn.NodeFile {
+		t.Fatalf("Stat with relative !svn/rvr stub after Reparent(/repo/) = (%+v, %v)", entry, err)
+	}
+	commitEd, err := sess.GetCommitEditor(ctx, svn.Props{"svn:log": []byte("msg")}, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootEd, err := commitEd.OpenRoot(ctx, 2)
+	if err != nil {
+		t.Fatalf("OpenRoot with relative !svn/me stub after Reparent(/repo/): %v", err)
+	}
+	_ = rootEd.Close(ctx)
+	if err = commitEd.AbortEdit(ctx); err != nil {
+		t.Fatalf("AbortEdit with relative !svn/txn stub: %v", err)
+	}
+
+	// 3. Propagate invalid sessionAnchor errors instead of falling back to root "".
+	sess.url = srv.URL + "/outside"
+	if _, statErr := sess.Stat(ctx, "readme.txt", 2); !errors.Is(statErr, svn.ErrRAIllegalURL) {
+		t.Errorf("Stat with corrupted session.url = %v, want ErrRAIllegalURL", statErr)
+	}
+	if _, lockErr := sess.GetLocks(ctx, "", svn.DepthEmpty); !errors.Is(lockErr, svn.ErrRAIllegalURL) {
+		t.Errorf("GetLocks with corrupted session.url = %v, want ErrRAIllegalURL", lockErr)
+	}
+	if _, _, repErr := sess.replayRequest(ctx, 2, 0, true, true); !errors.Is(repErr, svn.ErrRAIllegalURL) {
+		t.Errorf("replayRequest with corrupted session.url = %v, want ErrRAIllegalURL", repErr)
+	}
+	badCommit, err := sess.GetCommitEditor(ctx, nil, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, openErr := badCommit.OpenRoot(ctx, 2); !errors.Is(openErr, svn.ErrRAIllegalURL) {
+		t.Errorf("OpenRoot with corrupted session.url = %v, want ErrRAIllegalURL", openErr)
 	}
 }
 

@@ -71,12 +71,16 @@ func (session *Session) replayRequest(ctx context.Context, revision, lowWaterMar
 	var body strings.Builder
 	body.WriteString(`<S:replay-report xmlns:S="svn:">`)
 	if ranged && session.info.Capabilities["replay-rev-resource"] && session.info.RevStub != "" {
+		anchor, anchorErr := session.sessionAnchor()
+		if anchorErr != nil {
+			return "", nil, anchorErr
+		}
 		var err error
 		target, err = session.revisionPropURL(ctx, revision)
 		if err != nil {
 			return "", nil, err
 		}
-		xmlText(&body, "S:include-path", session.sessionAnchor())
+		xmlText(&body, "S:include-path", anchor)
 	} else {
 		xmlText(&body, "S:revision", strconv.FormatInt(int64(revision), 10))
 	}

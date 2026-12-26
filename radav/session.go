@@ -53,6 +53,10 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 	if ctx == nil || parsed == nil {
 		return nil, "", svn.ErrIncorrectParams
 	}
+	redactedInitial := ra.RedactURL(parsed.String())
+	if parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", redactedInitial))
+	}
 	parsed.User = nil
 	transport, err := newTransport(callbacks, parsed.Hostname())
 	if err != nil {
@@ -71,8 +75,13 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 	}
 	if info.RevRootStub == "" {
 		if err := session.completeLegacyIdentity(ctx); err != nil {
+			_ = session.Close()
 			return nil, corrected, err
 		}
+	}
+	if _, err := session.repositoryRelpath(session.url); err != nil {
+		_ = session.Close()
+		return nil, corrected, err
 	}
 	return session, corrected, nil
 }
@@ -81,7 +90,7 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 func (session *Session) legacyAncestor(ctx context.Context) (string, []propResponse, error) {
 	u, err := url.Parse(session.url)
 	if err != nil {
-		return "", nil, fmt.Errorf("parse legacy session URL: %w", err)
+		return "", nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid legacy session URL %q", ra.RedactURL(session.url)))
 	}
 	for {
 		responses, err := session.propfind(ctx, u.String(), "0")
@@ -120,7 +129,7 @@ func (session *Session) completeLegacyIdentity(ctx context.Context) error {
 	}
 	parsed, parseErr := url.Parse(ancestor)
 	if parseErr != nil {
-		return fmt.Errorf("parse legacy repository ancestor: %w", parseErr)
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid legacy repository ancestor %q", ra.RedactURL(ancestor)))
 	}
 	relative := strings.Trim(strings.TrimSpace(value.Text), "/")
 	rootPath := strings.TrimSuffix(path.Clean(parsed.Path), "/")
@@ -155,14 +164,19 @@ func (session *Session) URL() string {
 
 func (session *Session) repositoryRelpath(rawURL string) (string, error) {
 	redacted := ra.RedactURL(rawURL)
+	// Reject raw '?' or '#' on the unparsed URL too because url.Parse drops a
+	// trailing empty '#' and leaves RawQuery empty on a trailing bare '?'.
+	if strings.ContainsAny(rawURL, "?#") {
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
+	}
 	parsed, err := url.Parse(rawURL)
 	root, rootErr := url.Parse(session.info.RepositoryRoot)
-	if err != nil || rootErr != nil || canonicalOrigin(parsed) == "" || canonicalOrigin(parsed) != canonicalOrigin(root) || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if err != nil || rootErr != nil || canonicalOrigin(parsed) == "" || canonicalOrigin(parsed) != canonicalOrigin(root) || parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
 	}
 	decodedRoot, rootEscErr := url.PathUnescape(root.EscapedPath())
 	decodedPath, pathEscErr := url.PathUnescape(parsed.EscapedPath())
-	if rootEscErr != nil || pathEscErr != nil {
+	if rootEscErr != nil || pathEscErr != nil || strings.Contains(decodedPath, "//") {
 		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
 	}
 	trimmedRoot := strings.TrimSuffix(decodedRoot, "/")
@@ -183,6 +197,11 @@ func (session *Session) repositoryRelpath(rawURL string) (string, error) {
 }
 
 // Reparent moves the session anchor within the same repository.
+//
+// Any single trailing slash on rawURL is preserved verbatim because relative
+// DAV stubs (such as "!svn/rvr") are resolved against session.url via RFC 3986
+// reference resolution, where "/repo/" + "!svn/rvr" resolves to "/repo/!svn/rvr"
+// whereas stripping the trailing slash would resolve to "/!svn/rvr".
 func (session *Session) Reparent(ctx context.Context, rawURL string) error {
 	if _, err := session.prepareState(ctx); err != nil {
 		return err
@@ -190,7 +209,7 @@ func (session *Session) Reparent(ctx context.Context, rawURL string) error {
 	if _, err := session.repositoryRelpath(rawURL); err != nil {
 		return err
 	}
-	session.url = strings.TrimSuffix(rawURL, "/")
+	session.url = rawURL
 	return nil
 }
 
@@ -398,12 +417,17 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 	if patterns != nil && len(patterns) == 0 {
 		return nil
 	}
-	walker := listWalker{session: session, revision: revision, patterns: patterns, fields: fields, handler: handler}
+	anchor, err := session.sessionAnchor()
+	if err != nil {
+		return err
+	}
+	walker := listWalker{session: session, anchor: anchor, revision: revision, patterns: patterns, fields: fields, handler: handler}
 	return walker.walk(ctx, name, *start, depth)
 }
 
 type listWalker struct {
 	session  *Session
+	anchor   string
 	revision svn.Revnum
 	patterns []string
 	fields   svn.DirentFields
@@ -414,7 +438,7 @@ func (w *listWalker) walk(ctx context.Context, name string, entry svn.Dirent, de
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	full := "/" + path.Join(w.session.sessionAnchor(), name)
+	full := "/" + path.Join(w.anchor, name)
 	if w.handler != nil && svnutf.Matches(w.patterns, full) {
 		masked := maskDirent(entry, w.fields)
 		masked.Path = full

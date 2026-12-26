@@ -1,9 +1,13 @@
 package davxml
 
 import (
+	"bytes"
 	"encoding/xml"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func TestPropertyDecoderAndEncodeValue(t *testing.T) {
@@ -77,6 +81,87 @@ func TestPropertyDecoderDeepColonsAndCDATACommentPreservation(t *testing.T) {
 	// Truncated / malformed XML fragments must never panic in PropertyDecoder.
 	for _, frag := range []string{"", "<", "</", "<!", "<!--", "<![CDATA[", "<?", "<1:2:3>", "<<C:a:b:c>"} {
 		_ = PropertyDecoder([]byte(frag))
+	}
+}
+
+func TestColonEscapeReaderChunkSizesAndOutputCap(t *testing.T) {
+	t.Parallel()
+	payload := []byte(`<?xml version="1.0"?><!-- <C:c1:c2:c3>ignored</C:c1:c2:c3> -->` +
+		`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/" xmlns:V="http://subversion.tigris.org/xmlns/dav/">` +
+		`<C:org:team:owner V:encoding="base64">YWxpY2U=</C:org:team:owner>` +
+		`<C:empty:multi:tag/>` +
+		`<C:cdata:raw:test><![CDATA[<C:inside:cdata:tag>literal</C:inside:cdata:tag>]]></C:cdata:raw:test>` +
+		`</D:prop>`)
+
+	full, err := io.ReadAll(&colonEscapeReader{src: payload, maxOut: MaxPropertyDecoderOutputBytes})
+	if err != nil {
+		t.Fatalf("full ReadAll: %v", err)
+	}
+	for _, chunkSize := range []int{1, 2, 3, 5, 13, 14, 29} {
+		var out bytes.Buffer
+		r := &colonEscapeReader{src: payload, maxOut: MaxPropertyDecoderOutputBytes}
+		buf := make([]byte, chunkSize)
+		for {
+			n, readErr := r.Read(buf)
+			out.Write(buf[:n])
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if readErr != nil {
+				t.Fatalf("chunkSize=%d Read error: %v", chunkSize, readErr)
+			}
+		}
+		if !bytes.Equal(out.Bytes(), full) {
+			t.Fatalf("chunkSize=%d output mismatch:\ngot:  %s\nwant: %s", chunkSize, out.Bytes(), full)
+		}
+	}
+	// Verify iotest.OneByteReader through xml.Decoder as well.
+	oneByteDec := xml.NewDecoder(iotest.OneByteReader(&colonEscapeReader{src: payload, maxOut: MaxPropertyDecoderOutputBytes}))
+	var parsed struct {
+		Items []struct {
+			XMLName xml.Name
+			Text    string `xml:",chardata"`
+		} `xml:",any"`
+	}
+	if err := oneByteDec.Decode(&parsed); err != nil {
+		t.Fatalf("OneByteReader XML decode: %v", err)
+	}
+	if len(parsed.Items) != 3 ||
+		PropertyName(parsed.Items[0].XMLName) != "org:team:owner" ||
+		PropertyName(parsed.Items[1].XMLName) != "empty:multi:tag" ||
+		PropertyName(parsed.Items[2].XMLName) != "cdata:raw:test" ||
+		parsed.Items[2].Text != "<C:inside:cdata:tag>literal</C:inside:cdata:tag>" {
+		t.Fatalf("unexpected decoded items: %+v", parsed.Items)
+	}
+
+	// Zero-length Read must be a safe no-op.
+	if n, err := (&colonEscapeReader{src: payload, maxOut: 64}).Read(nil); n != 0 || err != nil {
+		t.Fatalf("Read(nil) = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Tight maxOut cap rejects expansion immediately.
+	capped := &colonEscapeReader{src: []byte(`<C:a:b:c:d:e:f>x</C:a:b:c:d:e:f>`), maxOut: 24}
+	if _, err := io.ReadAll(capped); !errors.Is(err, ErrPropertyXMLTooLarge) {
+		t.Fatalf("small maxOut error = %v, want ErrPropertyXMLTooLarge", err)
+	}
+
+	// End-to-end PropertyDecoder cap: ~10.5 MiB input of ":a" segments would
+	// expand past MaxPropertyDecoderOutputBytes (64 MiB) by 7x; PropertyDecoder
+	// must abort with ErrPropertyXMLTooLarge without allocating an 80 MiB buffer.
+	var hostile bytes.Buffer
+	hostile.Grow((11 << 20) + 64)
+	hostile.WriteString(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:a`)
+	const repeats = 5_200_000 // 5.2M * 14 bytes ("__svn_colon__a") > 64 MiB
+	chunk := bytes.Repeat([]byte(":a"), 4096)
+	for rem := repeats; rem > 0; {
+		step := min(rem, 4096)
+		hostile.Write(chunk[:step*2])
+		rem -= step
+	}
+	hostile.WriteString(`/></D:prop>`)
+	var sink struct{}
+	if err := PropertyDecoder(hostile.Bytes()).Decode(&sink); !errors.Is(err, ErrPropertyXMLTooLarge) {
+		t.Fatalf("PropertyDecoder hostile expansion = %v, want ErrPropertyXMLTooLarge", err)
 	}
 }
 
