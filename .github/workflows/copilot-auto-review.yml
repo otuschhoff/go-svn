@@ -1,0 +1,57 @@
+name: Auto-request Copilot Review
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  request-copilot-review:
+    name: Request Copilot code review
+    # Owner PRs are covered by the repository Copilot review ruleset; request
+    # Copilot on behalf of the owner for external human contributors (e.g. Clickin).
+    if: >-
+      github.event.pull_request.user.login != 'otuschhoff' &&
+      github.event.pull_request.user.type == 'User'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check secret configuration
+        id: check
+        env:
+          COPILOT_REVIEW_PAT: ${{ secrets.COPILOT_REVIEW_PAT }}
+        run: |
+          if [ -n "$COPILOT_REVIEW_PAT" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::COPILOT_REVIEW_PAT secret is not configured; skipping automatic Copilot review request."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Request Copilot code review
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          github-token: ${{ secrets.COPILOT_REVIEW_PAT }}
+          script: |
+            const pr = context.payload.pull_request;
+            const copilotBot = "copilot-pull-request-reviewer[bot]";
+            const alreadyRequested = (pr.requested_reviewers ?? []).some(
+              (r) => r.login === copilotBot
+            );
+            if (alreadyRequested) {
+              core.info(`Copilot review is already requested on PR #${pr.number}.`);
+              return;
+            }
+            await github.rest.pulls.requestReviewers({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              reviewers: [copilotBot],
+            });
+            core.info(`Requested Copilot code review on PR #${pr.number}.`);
