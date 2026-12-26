@@ -307,6 +307,16 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			raw:  "https://alice:p@ss word?s3cr3t@example.com/repo",
 			want: "https://alice:xxxxx@example.com/repo",
 		},
+		{
+			name: "malformed_password_with_slash",
+			raw:  "https://alice:" + pw + "/part@host/repo",
+			want: "https://alice:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_password_with_multiple_slashes",
+			raw:  "https://alice:" + pw + "/a/b@host/repo",
+			want: "https://alice:xxxxx@host/repo",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

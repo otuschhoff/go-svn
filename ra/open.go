@@ -140,8 +140,9 @@ func isSimpleTail(tail string) bool {
 // so query or fragment parameters containing ":" and "@" (such as
 // "http://example.com?x=a:b@c" or "http://[::1]?x=a:b@c") are preserved
 // unmodified with zero heap allocations when no password is present in
-// authority. Malformed URLs with unencoded "?", "#", or whitespace inside
-// userinfo before "@" are conservatively masked through the last "@" before "/".
+// authority. Malformed URLs rejected by url.Parse (for example unencoded "/",
+// "?", "#", or whitespace inside userinfo before "@") conservatively mask from
+// the first ":" through the last "@".
 func RedactURL(raw string) string {
 	var prefix, rest string
 	if strings.HasPrefix(raw, urlAuthorityPrefix) {
@@ -158,51 +159,40 @@ func RedactURL(raw string) string {
 		authority = rest[:delim]
 		tail = rest[delim:]
 	}
-	hasQueryOrFrag := tail != "" && tail[0] != '/'
-	simpleQueryOrFrag := hasQueryOrFrag && isValidSimplePrefix(prefix) && isSimpleTail(tail)
 	at := strings.LastIndexByte(authority, '@')
-	if at < 0 {
-		if !hasQueryOrFrag || (simpleQueryOrFrag && isSimpleASCIIHostPort(authority)) {
+	var user string
+	hasPass := false
+	if at >= 0 {
+		user, _, hasPass = strings.Cut(authority[:at], ":")
+	}
+	// Fast path: provably valid password-free URL (0 heap allocations).
+	if !hasPass && isValidSimplePrefix(prefix) && isSimpleTail(tail) {
+		if at < 0 && isSimpleASCIIHostPort(authority) {
 			return raw
 		}
-		return redactIfInvalidURL(prefix, rest, raw)
+		if at >= 0 && isSimpleASCIIAuthority(authority[:at]) && isSimpleASCIIHostPort(authority[at+1:]) {
+			return raw
+		}
 	}
-	user, _, hasPass := strings.Cut(authority[:at], ":")
+	if _, err := url.Parse(raw); err != nil {
+		return redactMalformedRest(prefix, rest, raw)
+	}
 	if !hasPass {
-		if !hasQueryOrFrag || (simpleQueryOrFrag && isSimpleASCIIAuthority(authority[:at]) && isSimpleASCIIHostPort(authority[at+1:])) {
-			return raw
-		}
-		return redactIfInvalidURL(prefix, rest, raw)
-	}
-	if hasQueryOrFrag {
-		if _, err := url.Parse(raw); err != nil {
-			return redactAuthorityBeforeSlash(prefix, rest, raw)
-		}
+		return raw
 	}
 	return prefix + user + redactedPasswordMask + authority[at+1:] + tail
 }
 
-func redactIfInvalidURL(prefix, rest, raw string) string {
-	if _, err := url.Parse(raw); err == nil {
-		return raw
-	}
-	return redactAuthorityBeforeSlash(prefix, rest, raw)
-}
-
-func redactAuthorityBeforeSlash(prefix, rest, raw string) string {
-	beforeSlash, slashTail := rest, ""
-	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
-		beforeSlash, slashTail = rest[:slash], rest[slash:]
-	}
-	at := strings.LastIndexByte(beforeSlash, '@')
+func redactMalformedRest(prefix, rest, raw string) string {
+	at := strings.LastIndexByte(rest, '@')
 	if at < 0 {
 		return raw
 	}
-	user, _, hasPass := strings.Cut(beforeSlash[:at], ":")
+	user, _, hasPass := strings.Cut(rest[:at], ":")
 	if !hasPass {
 		return raw
 	}
-	return prefix + user + redactedPasswordMask + beforeSlash[at+1:] + slashTail
+	return prefix + user + redactedPasswordMask + rest[at+1:]
 }
 
 // Open selects a registered factory for rawURL and returns its session and
