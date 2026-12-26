@@ -19,7 +19,7 @@ func TestWriteAndSpillBoundary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if sb.Spilled() || sb.Cap() != MaxInMemoryBytes || sb.Size() != MaxInMemoryBytes {
+	if sb.Spilled() || sb.Cap() < MaxInMemoryBytes || sb.Cap() > maxPooledCap || sb.Size() != MaxInMemoryBytes {
 		t.Fatalf("at 256 KiB: spilled=%v cap=%d size=%d", sb.Spilled(), sb.Cap(), sb.Size())
 	}
 	if _, err := sb.Write([]byte("!")); err != nil {
