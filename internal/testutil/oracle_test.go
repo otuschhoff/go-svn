@@ -33,12 +33,18 @@ func TestCommandTranscriptFormatting(t *testing.T) {
 	tr.Record("alice", []string{"co", "<URL>", "wc"}, 0, "")
 	tr.Record("bob", []string{"lock", "wc/a"}, 1, "svn: E160035: Path '/a' is already locked\n")
 	tr.Record("", []string{"status", "-u"}, 0, "")
+	tr.Record("", []string{"ci", "-m", "commit apache wc with gosvn", "wc/my file.txt"}, 0, "")
+	tr.Record("", []string{"propset", "svn:ignore", "", "wc"}, 0, "")
+	tr.Record("", []string{"ci", "-m", "it's a test"}, 0, "")
 
 	got := tr.String()
 	for _, want := range []string{
-		"01 [alice] svn co <URL> wc -> exit=0\n",
+		"01 [alice] svn co '<URL>' wc -> exit=0\n",
 		"02 [bob] svn lock wc/a -> exit=1 (E160035)\n",
 		"03 svn status -u -> exit=0\n",
+		"04 svn ci -m 'commit apache wc with gosvn' 'wc/my file.txt' -> exit=0\n",
+		"05 svn propset svn:ignore '' wc -> exit=0\n",
+		"06 svn ci -m 'it'\\''s a test' -> exit=0\n",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("transcript missing %q:\n%s", want, got)

@@ -46,6 +46,11 @@ func TestFSFSFormatAndCompressionMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Create(%s): %v", tc.name, err)
 			}
+			t.Cleanup(func() {
+				if closeErr := filesystem.Close(); closeErr != nil {
+					t.Errorf("close created filesystem(%s): %v", tc.name, closeErr)
+				}
+			})
 
 			// Commit two files with identical payload (exercises rep-sharing)
 			// plus node properties across two revisions.
@@ -82,6 +87,11 @@ func TestFSFSFormatAndCompressionMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reopen(%s): %v", tc.name, err)
 			}
+			t.Cleanup(func() {
+				if closeErr := reopened.Close(); closeErr != nil {
+					t.Errorf("close reopened filesystem(%s): %v", tc.name, closeErr)
+				}
+			})
 			head, err := reopened.YoungestRevision(ctx)
 			if err != nil || head != 2 {
 				t.Fatalf("YoungestRevision = (%d, %v), want 2", head, err)

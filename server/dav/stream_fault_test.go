@@ -1,13 +1,16 @@
 package dav
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/radav/davxml"
@@ -30,9 +33,43 @@ func (r *errAfterReader) Read(p []byte) (int, error) {
 	return 0, r.err
 }
 
+type cancelAfterReader struct {
+	data   []byte
+	cancel context.CancelFunc
+	read   bool
+}
+
+func (r *cancelAfterReader) Read(p []byte) (int, error) {
+	if !r.read {
+		r.read = true
+		n := copy(p, r.data)
+		return n, nil
+	}
+	r.cancel()
+	return 0, context.Canceled
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // TestDAVMidStreamTruncationAndCancellation verifies that truncated PUT bodies
-// (plain fulltext and svndiff) and canceled contexts during PUT/REPORT/MERGE
-// never panic and never install partial data into the FSFS transaction.
+// (plain fulltext and svndiff) and mid-request canceled contexts during
+// PUT/REPORT/MERGE never panic and never install partial data into the FSFS
+// transaction or advance HEAD.
 func TestDAVMidStreamTruncationAndCancellation(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "repo")
@@ -41,7 +78,15 @@ func TestDAVMidStreamTruncationAndCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = repo.Close() })
-	h := &Handler{RootPath: dir, MountPath: "/nested/a/b/svn"}
+
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	t.Cleanup(func() {
+		if strings.Contains(logBuf.String(), "dav: request panic") {
+			t.Errorf("handler recovered a panic during fault test:\n%s", logBuf.String())
+		}
+	})
+	h := &Handler{RootPath: dir, MountPath: "/nested/a/b/svn", Logger: logger}
 
 	createTxn := func(t *testing.T) string {
 		t.Helper()
@@ -105,34 +150,62 @@ func TestDAVMidStreamTruncationAndCancellation(t *testing.T) {
 
 	t.Run("canceled_ctx_on_PUT_REPORT_MERGE", func(t *testing.T) {
 		txn := createTxn(t)
-		canceled, cancel := context.WithCancel(t.Context())
-		cancel()
 
-		putReq := httptest.NewRequestWithContext(canceled, http.MethodPut, "/nested/a/b/svn/!svn/txr/"+txn+"/canceled.txt", strings.NewReader("data"))
+		putCtx, putCancel := context.WithCancel(t.Context())
+		defer putCancel()
+		putReq := httptest.NewRequestWithContext(putCtx, http.MethodPut, "/nested/a/b/svn/!svn/txr/"+txn+"/canceled.txt",
+			&cancelAfterReader{data: []byte("partial"), cancel: putCancel})
+		putReq.ContentLength = -1
 		pw := httptest.NewRecorder()
 		h.ServeHTTP(pw, putReq)
-		if pw.Code == http.StatusCreated {
-			t.Fatalf("canceled PUT unexpectedly succeeded")
+		if pw.Code < 400 {
+			t.Fatalf("canceled PUT unexpectedly succeeded: status=%d", pw.Code)
+		}
+		opened, openErr := repo.OpenTxn(t.Context(), txn)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		root, rootErr := opened.Root(t.Context())
+		if rootErr != nil {
+			t.Fatal(rootErr)
+		}
+		if kind, ckErr := root.CheckPath(t.Context(), "/canceled.txt"); ckErr != nil || kind != svn.NodeNone {
+			t.Fatalf("canceled PUT mutated txn: kind=%v err=%v", kind, ckErr)
 		}
 
-		repReq := httptest.NewRequestWithContext(canceled, "REPORT", "/nested/a/b/svn/!svn/me",
-			strings.NewReader(`<S:log-report xmlns:S="svn:"><S:start-revision>0</S:start-revision><S:end-revision>0</S:end-revision></S:log-report>`))
+		repCtx, repCancel := context.WithCancel(t.Context())
+		defer repCancel()
+		repReq := httptest.NewRequestWithContext(repCtx, "REPORT", "/nested/a/b/svn/!svn/me",
+			&cancelAfterReader{data: []byte(`<S:log-report xmlns:S="svn:"><S:start-revision>0`), cancel: repCancel})
 		repReq.Header.Set("Content-Type", xmlType)
+		repReq.ContentLength = -1
 		rw := httptest.NewRecorder()
 		h.ServeHTTP(rw, repReq)
+		if rw.Code < 400 {
+			t.Fatalf("canceled REPORT unexpectedly succeeded: status=%d", rw.Code)
+		}
 
-		mergeReq := httptest.NewRequestWithContext(canceled, "MERGE", "/nested/a/b/svn",
-			strings.NewReader(`<D:merge xmlns:D="DAV:"><D:source><D:href>/nested/a/b/svn/!svn/txn/`+txn+`</D:href></D:source></D:merge>`))
+		mergeCtx, mergeCancel := context.WithCancel(t.Context())
+		defer mergeCancel()
+		mergeReq := httptest.NewRequestWithContext(mergeCtx, "MERGE", "/nested/a/b/svn",
+			&cancelAfterReader{data: []byte(`<D:merge xmlns:D="DAV:"><D:source><D:href>/nested/a/b/svn/!svn/txn/` + txn), cancel: mergeCancel})
 		mergeReq.Header.Set("Content-Type", xmlType)
+		mergeReq.ContentLength = -1
 		mw := httptest.NewRecorder()
 		h.ServeHTTP(mw, mergeReq)
-		if mw.Code == http.StatusOK {
-			t.Fatalf("canceled MERGE unexpectedly succeeded")
+		if mw.Code < 400 {
+			t.Fatalf("canceled MERGE unexpectedly succeeded: status=%d", mw.Code)
+		}
+		if head, headErr := repo.Youngest(t.Context()); headErr != nil || head != 0 {
+			t.Fatalf("canceled MERGE advanced HEAD: head=%d err=%v", head, headErr)
+		}
+		if _, openErr = repo.OpenTxn(t.Context(), txn); openErr != nil {
+			t.Fatalf("canceled MERGE removed pending txn %s: %v", txn, openErr)
 		}
 	})
 
 	t.Run("nested_mount_and_DenyRecursiveRoot_mod_dontdothat", func(t *testing.T) {
-		guarded := &Handler{RootPath: dir, MountPath: "/nested/a/b/svn", DenyRecursiveRoot: true}
+		guarded := &Handler{RootPath: dir, MountPath: "/nested/a/b/svn", DenyRecursiveRoot: true, Logger: logger}
 		updateBody := `<S:update-report xmlns:S="svn:"><S:src-path>/nested/a/b/svn</S:src-path><S:entry rev="0" start-empty="true"></S:entry></S:update-report>`
 		req := httptest.NewRequest("REPORT", "/nested/a/b/svn/!svn/me", strings.NewReader(updateBody))
 		req.Header.Set("Content-Type", xmlType)
