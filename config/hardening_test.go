@@ -104,22 +104,28 @@ func TestDocumentSetInsertsIntoExistingNonFinalSection(t *testing.T) {
 func TestApplyOverridePreservesAutoPropsGlobKeysInMemoryOnly(t *testing.T) {
 	t.Parallel()
 	cfg := New()
-	const pattern = "[ab]*.txt"
 	const rule = "svn:eol-style=native"
-	if err := cfg.ApplyOverride("config:auto-props:" + pattern + "=" + rule); err != nil {
-		t.Fatalf("ApplyOverride(auto-props glob) = %v, want nil", err)
+	patterns := []string{"[ab]*.txt", "file:*.txt"}
+	for _, pattern := range patterns {
+		if err := cfg.ApplyOverride("config:auto-props:" + pattern + "=" + rule); err != nil {
+			t.Fatalf("ApplyOverride(auto-props %q) = %v, want nil", pattern, err)
+		}
 	}
 	autoProps := cfg.File("config").Section("auto-props")
-	if got := autoProps[pattern]; got != rule {
-		t.Fatalf("auto-props[%q] = %q, want %q", pattern, got, rule)
+	for _, pattern := range patterns {
+		if got := autoProps[pattern]; got != rule {
+			t.Fatalf("auto-props[%q] = %q, want %q", pattern, got, rule)
+		}
 	}
-	// Serializing the document must not emit [ab]*.txt as an INI section header.
+	// Serializing the document must not emit non-INI auto-props globs into INI lines.
 	var buf bytes.Buffer
 	if err := cfg.Save(&buf); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(buf.String(), "[ab]*.txt") {
-		t.Fatalf("in-memory auto-props glob leaked into serialized INI:\n%s", buf.String())
+	for _, pattern := range patterns {
+		if strings.Contains(buf.String(), pattern) {
+			t.Fatalf("in-memory auto-props glob %q leaked into serialized INI:\n%s", pattern, buf.String())
+		}
 	}
 	if _, err := Parse(&buf); err != nil {
 		t.Fatalf("reparse serialized config failed: %v\n%s", err, buf.String())

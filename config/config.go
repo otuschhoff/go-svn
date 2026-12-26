@@ -434,7 +434,7 @@ func validOptionName(option string) bool {
 }
 
 func validAutoPropsOverrideKey(option string) bool {
-	return option != "" && !strings.ContainsAny(option, " \t\r\n=:\x00")
+	return option != "" && !strings.ContainsAny(option, " \t\r\n=\x00")
 }
 
 func normalizeOptionValue(value string) (string, string) {
