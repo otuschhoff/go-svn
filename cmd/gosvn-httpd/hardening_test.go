@@ -120,16 +120,17 @@ func TestGroupLocationsShareSingleReloaderPerFile(t *testing.T) {
 	if !p2.GroupFallback("bob") || p2.GroupFallback("alice") {
 		t.Fatal("unexpected ops membership")
 	}
-	// Directory-suffixed or differently spelled paths must not share the valid file's reloader and must fail closed.
+	// Directory-suffixed or differently spelled paths must not share the valid file's reloader.
 	sep := string(filepath.Separator)
 	for _, tc := range []struct {
 		path      string
 		failClose bool
 	}{
 		{groupFile + sep, true},
-		// Windows strips a trailing "\." during CreateFile, so only Unix rejects groups/. with ENOTDIR.
+		// Windows Win32 normalizes trailing "\." and lexical "nonexistent\.." before opening,
+		// so only Unix fails closed on those two forms; all platforms still keep distinct reloaders.
 		{groupFile + sep + ".", runtime.GOOS != "windows"},
-		{dir + sep + "link" + sep + ".." + sep + "groups", true},
+		{dir + sep + "link" + sep + ".." + sep + "groups", runtime.GOOS != "windows"},
 	} {
 		pBad, badErr := buildLocationPolicy(location{Mode: "group", Group: "devs", GroupFile: tc.path}, nil, loaders)
 		if badErr != nil {

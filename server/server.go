@@ -76,12 +76,12 @@ func RedactURLPassword(raw string) string {
 	return scheme + urlSchemeSep + user + redactedPassMask + authority[at+1:] + tail
 }
 
-// hasAmbiguousUserinfo reports whether raw has both '@' and '?'/'#' before the
+// HasAmbiguousUserinfo reports whether raw has both '@' and '?'/'#' before the
 // first '/' after "://". Subversion's canonicalizer and Locator.requestPath
 // delimit authority by '/' only, whereas RFC 3986 stops at '?'/'#'; rejecting
-// such inputs without echoing prevents unencoded credential delimiters from
-// leaking into diagnostics.
-func hasAmbiguousUserinfo(raw string) bool {
+// or omitting such inputs from diagnostics prevents unencoded credential
+// delimiters from leaking.
+func HasAmbiguousUserinfo(raw string) bool {
 	_, rest, ok := strings.Cut(raw, urlSchemeSep)
 	if !ok {
 		return false
@@ -97,7 +97,7 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 		return nil, err
 	}
 	canonical := svnpath.URICanonicalize(rawURL)
-	if hasAmbiguousUserinfo(rawURL) || hasAmbiguousUserinfo(canonical) {
+	if HasAmbiguousUserinfo(rawURL) || HasAmbiguousUserinfo(canonical) {
 		return nil, svn.NewError(svn.ErrBadURL, "Illegal repository URL")
 	}
 	url := RedactURLPassword(canonical)
