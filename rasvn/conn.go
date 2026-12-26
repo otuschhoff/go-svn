@@ -8,11 +8,13 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -25,9 +27,46 @@ const (
 	// It accommodates MaxStringLength (64 MiB) plus list/property framing while
 	// preventing an unbounded peer reply from exhausting client memory.
 	maxClientResponseBytes = 128 << 20
+	// maxFailureChainDepth bounds linked *svn.Error chains constructed from
+	// untrusted server failure responses.
+	maxFailureChainDepth = 64
+	// failureItemsPerChainEntry budgets wire items per retained chain entry,
+	// leaving headroom for command-error wrappers and truncated entries.
+	failureItemsPerChainEntry = 16
+	// maxFailureResponseItems includes the payload list and all decoded
+	// failure items; a standard error tuple consumes five items.
+	maxFailureResponseItems = 1 + maxFailureChainDepth*failureItemsPerChainEntry
+	// maxFailureResponseBytes accommodates up to 16 MiB hook stderr diagnostics
+	// (matching repos.maxHookOutputBytes) plus wrapper/source strings while
+	// keeping failure payloads well below maxClientResponseBytes.
+	maxFailureResponseBytes = 18 << 20
+	// maxFailureExcerptBytes bounds each server error excerpt copied into a
+	// truncation diagnostic so huge wire messages cannot amplify memory use.
+	maxFailureExcerptBytes = 256
+
+	wireStatusSuccess = "success"
+	wireStatusFailure = "failure"
+	wireStatusStep    = "step"
 )
 
 var errNilConnection = errors.New("DialContext returned neither a connection nor an error")
+
+func nonNilContext(ctx context.Context) context.Context {
+	if isNilInterface(ctx) {
+		return context.Background()
+	}
+	return ctx
+}
+
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	k := rv.Kind()
+	return (k == reflect.Pointer || k == reflect.Interface || k == reflect.Slice ||
+		k == reflect.Map || k == reflect.Func || k == reflect.Chan) && rv.IsNil()
+}
 
 type connection struct {
 	stream             io.ReadWriteCloser
@@ -60,6 +99,7 @@ func svnEndpoint(parsed *url.URL) (string, string) {
 }
 
 func dialConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (*connection, error) {
+	ctx = nonNilContext(ctx)
 	host, prefix := svnEndpoint(parsed)
 	unknownHost := fmt.Sprintf("Unknown hostname '%s'", parsed.Hostname())
 	if parsed.Hostname() == "" {
@@ -70,7 +110,7 @@ func dialConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callback
 		dial = callbacks.DialContext
 	}
 	stream, err := dial(ctx, "tcp", host)
-	if err == nil && stream == nil {
+	if err == nil && isNilInterface(stream) {
 		err = errNilConnection
 	}
 	if err != nil {
@@ -100,6 +140,7 @@ func newConnection(stream io.ReadWriteCloser, callbacks *ra.Callbacks, username,
 }
 
 func (conn *connection) handshake(ctx context.Context, rawURL string) (_ *handshakeInfo, resultErr error) {
+	ctx = nonNilContext(ctx)
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	defer func() { resultErr = normalizeContextError(ctx, resultErr) }()
@@ -162,7 +203,7 @@ func addCapabilities(negotiated map[string]bool, items []Item, source string) er
 
 func (conn *connection) command(ctx context.Context, name string, parameters ...Item) ([]Item, error) {
 	var result []Item
-	err := conn.streamCommand(ctx, name, func() error {
+	err := conn.streamCommand(ctx, name, func(context.Context) error {
 		var err error
 		result, err = conn.readResponse()
 		return err
@@ -170,7 +211,8 @@ func (conn *connection) command(ctx context.Context, name string, parameters ...
 	return result, err
 }
 
-func (conn *connection) streamCommand(ctx context.Context, name string, body func() error, parameters ...Item) (resultErr error) {
+func (conn *connection) streamCommand(ctx context.Context, name string, body func(context.Context) error, parameters ...Item) (resultErr error) {
+	ctx = nonNilContext(ctx)
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	defer func() { resultErr = normalizeContextError(ctx, resultErr) }()
@@ -185,15 +227,17 @@ func (conn *connection) streamCommand(ctx context.Context, name string, body fun
 	if err := conn.authenticate(ctx); err != nil {
 		return err
 	}
-	return body()
+	return body(ctx)
 }
 
 func (conn *connection) authenticate(ctx context.Context) error {
+	ctx = nonNilContext(ctx)
 	request, err := conn.readResponse()
 	if err != nil {
 		return err
 	}
 	if len(request) < 2 || request[0].Kind != ListKind || request[1].Kind != StringKind {
+		_ = conn.closeStream()
 		return malformed("invalid authentication request")
 	}
 	if len(request[0].List) == 0 {
@@ -202,6 +246,7 @@ func (conn *connection) authenticate(ctx context.Context) error {
 	mechanisms := make([]string, 0, len(request[0].List))
 	for _, item := range request[0].List {
 		if item.Kind != WordKind {
+			_ = conn.closeStream()
 			return malformed("authentication mechanism is not a word")
 		}
 		mechanisms = append(mechanisms, item.Word)
@@ -214,49 +259,83 @@ func (conn *connection) write(item Item) error {
 }
 
 func (conn *connection) readResponse() ([]Item, error) {
-	item, err := conn.reader.Decode()
+	status, payload, err := conn.reader.decodeResponse(maxFailureResponseItems, maxFailureResponseBytes)
 	if err != nil {
+		_ = conn.closeStream()
 		return nil, err
 	}
-	if item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[1].Kind != ListKind {
-		return nil, malformed("invalid command response")
-	}
-	switch item.List[0].Word {
-	case "success":
-		return item.List[1].List, nil
-	case "failure":
-		return nil, decodeFailure(item.List[1].List)
+	switch status {
+	case wireStatusSuccess:
+		return payload, nil
+	case wireStatusFailure:
+		return nil, decodeFailure(payload)
 	default:
-		return nil, malformed("unknown response status %q", item.List[0].Word)
+		return nil, malformed("unknown response status %q", status)
 	}
+}
+
+func failureExcerpt(s string) string {
+	if len(s) <= maxFailureExcerptBytes {
+		return s
+	}
+	n := maxFailureExcerptBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
 }
 
 func decodeFailure(items []Item) error {
 	var child error
-	var commandErr error
+	var tail, root *svn.Error
+	var commandErrMsg []byte
+	hasCommandErr := false
+	nonCmdCount := 0
 	for _, fields := range slices.Backward(items) {
-
 		if fields.Kind != ListKind || len(fields.List) < 4 || fields.List[0].Kind != NumberKind || fields.List[1].Kind != StringKind || fields.List[0].Number > math.MaxInt32 {
 			return malformed("invalid error response")
 		}
 		code := svn.Code(fields.List[0].Number) //nolint:gosec // bounded by math.MaxInt32 above
 		if code == svn.ErrRASvnCmdErr {
-			commandErr = &svn.Error{Code: code, Message: string(fields.List[1].String)}
+			commandErrMsg = fields.List[1].String
+			hasCommandErr = true
 			continue
 		}
-		message := string(fields.List[1].String)
-		child = &svn.Error{Code: code, Message: message, Child: child}
+		nonCmdCount++
+		if nonCmdCount > maxFailureChainDepth {
+			continue
+		}
+		node := &svn.Error{Code: code, Message: string(fields.List[1].String), Child: child}
+		child = node
+		if nonCmdCount == 1 {
+			root = node
+		}
+		if nonCmdCount == maxFailureChainDepth-1 {
+			tail = node
+		}
 	}
 	if child == nil {
-		if commandErr != nil {
-			return commandErr
+		if !hasCommandErr {
+			return malformed("empty error response")
 		}
-		return malformed("empty error response")
+		return &svn.Error{Code: svn.ErrRASvnCmdErr, Message: string(commandErrMsg)}
+	}
+	if nonCmdCount > maxFailureChainDepth {
+		detail := failureExcerpt(tail.Error())
+		if rootExcerpt := failureExcerpt(root.Error()); rootExcerpt != detail {
+			detail += ": " + rootExcerpt
+		}
+		return &svn.Error{
+			Code:    svn.ErrRASvnMalformedData,
+			Message: fmt.Sprintf("error response chain truncated (%d entries, limit %d): %s", nonCmdCount, maxFailureChainDepth, detail),
+			Child:   tail,
+		}
 	}
 	return child
 }
 
 func (conn *connection) interruptOnCancel(ctx context.Context) (func(), error) {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -283,7 +362,7 @@ func (conn *connection) Close() error {
 }
 
 func (conn *connection) closeStream() error {
-	if conn.closed.Swap(true) {
+	if conn.closed.Swap(true) || conn.stream == nil {
 		return nil
 	}
 	return conn.stream.Close()
@@ -293,6 +372,7 @@ func normalizeContextError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
+	ctx = nonNilContext(ctx)
 	if contextErr := ctx.Err(); contextErr != nil {
 		return contextErr
 	}

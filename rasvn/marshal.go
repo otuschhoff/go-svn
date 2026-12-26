@@ -15,10 +15,12 @@ import (
 
 // Wire limits for string bytes and nesting depth, including the outermost item.
 const (
-	MaxStringLength = 64 << 20
-	MaxNestingDepth = 64
-	maxWordLength   = 31
-	maxUint64Digits = 20
+	MaxStringLength      = 64 << 20
+	MaxNestingDepth      = 64
+	maxWordLength        = 31
+	maxUint64Digits      = 20
+	decimalBase          = 10
+	stringReadChunkBytes = 1 << 20
 )
 
 // ItemKind identifies the representation of a wire item.
@@ -113,15 +115,26 @@ func (decoder *Decoder) Decode() (Item, error) {
 	return decoder.DecodeLimited(-1, -1)
 }
 
+func (decoder *Decoder) resetLimit() {
+	if decoder.limited != nil {
+		decoder.limited.N = decoder.limit - int64(decoder.reader.Buffered())
+	}
+}
+
+func (decoder *Decoder) mapLimitEOF(err error) error {
+	if decoder.limited != nil && decoder.limited.N == 0 && errors.Is(err, io.EOF) {
+		return svn.ErrRASvnRequestSize
+	}
+	return err
+}
+
 // DecodeLimited bounds the total item count (including lists) and aggregate
 // string payload of one Decode. Negative limits disable the respective budget.
 func (decoder *Decoder) DecodeLimited(items, stringBytes int) (Item, error) {
 	if decoder == nil || decoder.reader == nil {
 		return Item{}, svn.ErrIncorrectParams
 	}
-	if decoder.limited != nil {
-		decoder.limited.N = decoder.limit - int64(decoder.reader.Buffered())
-	}
+	decoder.resetLimit()
 	decoder.itemsLeft, decoder.bytesLeft = items, stringBytes
 	first, err := decoder.readNonWhitespace()
 	var item Item
@@ -129,10 +142,108 @@ func (decoder *Decoder) DecodeLimited(items, stringBytes int) (Item, error) {
 		item, err = decoder.decode(first, 0)
 	}
 	// A LimitedReader synthesizes EOF at its boundary, even mid-token.
-	if decoder.limited != nil && decoder.limited.N == 0 && errors.Is(err, io.EOF) {
-		return Item{}, svn.ErrRASvnRequestSize
+	if err = decoder.mapLimitEOF(err); err != nil {
+		return Item{}, err
 	}
-	return item, err
+	return item, nil
+}
+
+// decodeResponse reads a ( status ( payload... ) ) command response, arming
+// failureItems/failureBytes limits as soon as a non-success status is seen so
+// a peer cannot pack millions of tiny failure tuples into the byte budget.
+func (decoder *Decoder) decodeResponse(failureItems, failureBytes int) (_ string, _ []Item, resultErr error) {
+	if decoder == nil || decoder.reader == nil {
+		return "", nil, svn.ErrIncorrectParams
+	}
+	decoder.resetLimit()
+	defer func() {
+		decoder.itemsLeft, decoder.bytesLeft = -1, -1
+		resultErr = decoder.mapLimitEOF(resultErr)
+	}()
+	decoder.itemsLeft, decoder.bytesLeft = -1, -1
+
+	first, err := decoder.readNonWhitespace()
+	if err != nil {
+		return "", nil, err
+	}
+	if first != '(' {
+		return "", nil, malformed("invalid command response")
+	}
+	return decoder.decodeResponseBody(failureItems, failureBytes)
+}
+
+// decodeResponseOrDone reads either the bare word "done" or a
+// ( status ( payload... ) ) response tuple, applying failureItems/failureBytes
+// only to non-success payloads so large success replies keep the wire limit.
+func (decoder *Decoder) decodeResponseOrDone(failureItems, failureBytes int) (_ string, _ []Item, _ bool, resultErr error) {
+	if decoder == nil || decoder.reader == nil {
+		return "", nil, false, svn.ErrIncorrectParams
+	}
+	decoder.resetLimit()
+	defer func() {
+		decoder.itemsLeft, decoder.bytesLeft = -1, -1
+		resultErr = decoder.mapLimitEOF(resultErr)
+	}()
+	decoder.itemsLeft, decoder.bytesLeft = -1, -1
+
+	first, err := decoder.readNonWhitespace()
+	if err != nil {
+		return "", nil, false, err
+	}
+	if isAlpha(first) {
+		word, wordErr := decoder.decodeWord(first)
+		if wordErr != nil {
+			return "", nil, false, wordErr
+		}
+		if word.Word != "done" {
+			return "", nil, false, malformed("invalid command response")
+		}
+		return "", nil, true, nil
+	}
+	if first != '(' {
+		return "", nil, false, malformed("invalid command response")
+	}
+	status, payload, err := decoder.decodeResponseBody(failureItems, failureBytes)
+	return status, payload, false, err
+}
+
+func (decoder *Decoder) decodeResponseBody(failureItems, failureBytes int) (string, []Item, error) {
+	statusFirst, err := decoder.readNonWhitespace()
+	if err != nil {
+		return "", nil, malformedCause(err, "unterminated list")
+	}
+	if !isAlpha(statusFirst) {
+		return "", nil, malformed("invalid command response")
+	}
+	statusItem, err := decoder.decodeWord(statusFirst)
+	if err != nil {
+		return "", nil, err
+	}
+	if statusItem.Word != wireStatusSuccess {
+		decoder.itemsLeft, decoder.bytesLeft = failureItems, failureBytes
+	}
+	payloadFirst, err := decoder.readNonWhitespace()
+	if err != nil {
+		return "", nil, malformedCause(err, "unterminated list")
+	}
+	if payloadFirst != '(' {
+		return "", nil, malformed("invalid command response")
+	}
+	payloadItem, err := decoder.decode(payloadFirst, 1)
+	if err != nil {
+		return "", nil, err
+	}
+	end, err := decoder.readNonWhitespace()
+	if err != nil {
+		return "", nil, malformedCause(err, "unterminated list")
+	}
+	if end != ')' {
+		return "", nil, malformed("invalid command response")
+	}
+	if err = decoder.requireWhitespace(); err != nil {
+		return "", nil, err
+	}
+	return statusItem.Word, payloadItem.List, nil
 }
 
 func (decoder *Decoder) decode(first byte, depth int) (Item, error) {
@@ -203,11 +314,10 @@ func (decoder *Decoder) decodeString(number uint64) (Item, error) {
 		decoder.bytesLeft -= length
 	}
 	// marshal.c: read_string grows only as payload arrives.
-	const chunk = 1 << 20
-	data := make([]byte, 0, min(length, chunk))
+	data := make([]byte, 0, min(length, stringReadChunkBytes))
 	for len(data) < length {
 		start := len(data)
-		step := min(length-start, chunk)
+		step := min(length-start, stringReadChunkBytes)
 		data = slices.Grow(data, step)[:start+step]
 		if _, err := io.ReadFull(decoder.reader, data[start:]); err != nil {
 			return Item{}, malformedCause(err, "short string")
@@ -289,6 +399,7 @@ func (decoder *Decoder) requireWhitespace() error {
 
 // Encoder buffers ra_svn items until Flush or the buffer fills.
 type Encoder struct {
+	dst    io.Writer
 	writer *bufio.Writer
 }
 
@@ -300,16 +411,44 @@ func NewWriter(writer io.Writer) *Writer { return NewEncoder(writer) }
 
 // NewEncoder prepares writer to receive encoded items.
 func NewEncoder(writer io.Writer) *Encoder {
-	return &Encoder{writer: bufio.NewWriter(writer)}
+	if isNilInterface(writer) {
+		return &Encoder{}
+	}
+	return &Encoder{dst: writer, writer: bufio.NewWriter(writer)}
+}
+
+// scrubBuffer zeroes the entire buffered staging area, including any unflushed
+// bytes left behind by a failed write or Flush.
+func (encoder *Encoder) scrubBuffer() {
+	if encoder == nil || encoder.writer == nil {
+		return
+	}
+	if encoder.writer.Buffered() > 0 {
+		dst := encoder.dst
+		if dst == nil {
+			dst = io.Discard
+		}
+		encoder.writer.Reset(dst)
+	}
+	buf := encoder.writer.AvailableBuffer()
+	clear(buf[:cap(buf)])
 }
 
 // Encode writes one item with its trailing separator, without flushing.
 func (encoder *Encoder) Encode(item Item) error {
+	if encoder == nil || encoder.writer == nil {
+		return svn.ErrIncorrectParams
+	}
 	return encoder.encode(item, 0)
 }
 
 // Flush sends all buffered items to the underlying writer.
-func (encoder *Encoder) Flush() error { return encoder.writer.Flush() }
+func (encoder *Encoder) Flush() error {
+	if encoder == nil || encoder.writer == nil {
+		return svn.ErrIncorrectParams
+	}
+	return encoder.writer.Flush()
+}
 
 func (encoder *Encoder) write(item Item) error {
 	if err := encoder.Encode(item); err != nil {
@@ -320,6 +459,9 @@ func (encoder *Encoder) write(item Item) error {
 
 // WriteTuple encodes values as a list. A leading ! suppresses the outer list.
 func (encoder *Encoder) WriteTuple(pattern string, values ...any) error {
+	if encoder == nil || encoder.writer == nil {
+		return svn.ErrIncorrectParams
+	}
 	items, wrapped, err := buildTuple(pattern, values)
 	if err != nil {
 		return err
@@ -341,7 +483,7 @@ func (encoder *Encoder) encode(item Item, depth int) error {
 	}
 	switch item.Kind {
 	case NumberKind:
-		buf := strconv.AppendUint(encoder.writer.AvailableBuffer(), item.Number, 10)
+		buf := strconv.AppendUint(encoder.writer.AvailableBuffer(), item.Number, decimalBase)
 		buf = append(buf, ' ')
 		if _, err := encoder.writer.Write(buf); err != nil {
 			return fmt.Errorf("encode rasvn number: %w", err)
@@ -371,7 +513,7 @@ func (encoder *Encoder) encodeString(data []byte) error {
 	if len(data) > MaxStringLength {
 		return malformed("string length %d exceeds limit %d", len(data), MaxStringLength)
 	}
-	prefix := strconv.AppendInt(encoder.writer.AvailableBuffer(), int64(len(data)), 10)
+	prefix := strconv.AppendInt(encoder.writer.AvailableBuffer(), int64(len(data)), decimalBase)
 	prefix = append(prefix, ':')
 	if _, err := encoder.writer.Write(prefix); err != nil {
 		return fmt.Errorf("encode rasvn string prefix: %w", err)
@@ -715,7 +857,7 @@ func buildTuple(pattern string, values []any) ([]Item, bool, error) {
 }
 
 func (cursor *tupleCursor) build(nested bool) ([]Item, bool, error) {
-	items := make([]Item, 0)
+	var items []Item
 	optional := false
 	for {
 		code, done, err := cursor.next(nested)
@@ -809,6 +951,9 @@ type ProtocolError struct {
 }
 
 func (err *ProtocolError) Error() string {
+	if err == nil {
+		return "ra_svn: malformed data"
+	}
 	if err.Cause == nil {
 		return "ra_svn: " + err.Message
 	}
@@ -816,6 +961,9 @@ func (err *ProtocolError) Error() string {
 }
 
 func (err *ProtocolError) Unwrap() error {
+	if err == nil {
+		return errCodeMalformed
+	}
 	if err.Cause != nil {
 		return errors.Join(err.Cause, errCodeMalformed)
 	}
