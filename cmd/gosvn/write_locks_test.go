@@ -102,3 +102,43 @@ func TestWriteCommandsRespectLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLockedExternals(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	url := repo.URL()
+	runCLI(t, "mkdir", "--parents", "-mx", url+"/t", url+"/x")
+	runCLI(t, "co", url+"/t", "w")
+	runCLI(t, "ps", "svn:externals", "^/x a\n^/x b", "w")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "w")
+	runCLI(t, "pd", "svn:externals", "w")
+	external, err := wc.Open(t.Context(), "w/a", wc.Options{Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = external.Close() })
+	if _, err = external.AcquireLock(t.Context(), "w/a", -1); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"up", "w"}, strings.NewReader(""), &stdout, &stderr); code != 1 {
+		t.Errorf("exit code %d", code)
+	}
+	if !strings.Contains(stdout.String(), "Updated to revision") && !strings.Contains(stdout.String(), "At revision") {
+		t.Errorf("the update did not finish:\n%s", &stdout)
+	}
+	if got := stderr.String(); !strings.Contains(got, "warning: W155004: ") || !strings.HasSuffix(got, "E205011: Failure occurred processing one or more externals definitions\n") {
+		t.Errorf("stderr:\n%s", got)
+	}
+	if _, err = os.Stat("w/a/.svn"); err != nil {
+		t.Errorf("locked external: %v", err)
+	}
+	if _, err = os.Stat("w/b"); !os.IsNotExist(err) {
+		t.Errorf("the external after the locked one is still there: %v", err)
+	}
+}

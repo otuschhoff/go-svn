@@ -328,6 +328,9 @@ type SetPropertyFunc func(name string, value []byte, force bool) error
 
 // EditProperties visits targetPath and its descendants within depth while it holds the write lock of targetPath.
 func (client *Client) EditProperties(ctx context.Context, targetPath string, depth svn.Depth, visit func(path string, set SetPropertyFunc) error) error {
+	if visit == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "nil target callback")
+	}
 	return client.withLock(ctx, targetPath, false, func(db *wc.Database) error {
 		return client.WalkTargets(ctx, targetPath, svn.Revision{}, depth, func(path string) error {
 			return visit(path, func(name string, value []byte, force bool) error {
@@ -413,7 +416,7 @@ func withResolveLock(ctx context.Context, database *wc.Database, targetPath stri
 	}
 	switch {
 	case info.Conflict == nil:
-		return operation()
+		return nil // Not operation: another client may record a conflict now, and nothing is locked.
 	case conflictDescription(info).Tree:
 		targetPath = database.RootPath()
 	}

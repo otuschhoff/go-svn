@@ -71,7 +71,9 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 		return svn.InvalidRevnum, err
 	}
 	if !options.IgnoreExternals {
-		err = client.processExternals(ctx, database, destination, options, make(map[string]bool), false)
+		err = database.WithLock(ctx, destination, false, func() error {
+			return client.processExternals(ctx, database, destination, options, make(map[string]bool), false)
+		})
 		if err != nil && !errors.Is(err, svn.ErrCLErrorProcessingExternals) {
 			return svn.InvalidRevnum, err
 		}

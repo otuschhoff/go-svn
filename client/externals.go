@@ -47,10 +47,14 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 			return processErr
 		}
 		if failure != nil {
-			failed = &svn.Error{Code: svn.ErrCLErrorProcessingExternals, Message: "Failure occurred processing one or more externals definitions", Child: failure}
+			failed = externalsFailure(failure)
 		}
 	}
 	return failed
+}
+
+func externalsFailure(err error) error {
+	return &svn.Error{Code: svn.ErrCLErrorProcessingExternals, Message: "Failure occurred processing one or more externals definitions", Child: err}
 }
 
 func externalDefinedBelow(database *wc.Database, target string, external wc.External) (bool, error) {
@@ -114,7 +118,15 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 		if present[external.LocalPath] {
 			continue
 		}
-		if err := removeExternal(ctx, database, external, options); err != nil {
+		err := removeExternal(ctx, database, external, options)
+		if errors.Is(err, svn.ErrWCLocked) {
+			if options.Notify != nil {
+				options.Notify(notify.Notify{Action: notify.ActionFailedExternal, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
+			}
+			failed = externalsFailure(err)
+			continue
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -383,7 +395,9 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 		return err
 	}
 	defer func() { _ = database.Close() }()
-	return client.processExternals(ctx, database, destination, options, visited, false)
+	return database.WithLock(ctx, destination, false, func() error {
+		return client.processExternals(ctx, database, destination, options, visited, false)
+	})
 }
 
 // updateExternalWC updates or switches an external that is checked out already.

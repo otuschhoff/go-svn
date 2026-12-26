@@ -411,8 +411,7 @@ func (database *Database) ExternalPath(local string) (string, error) {
 	return name, nil
 }
 
-// Close the nested working copy before removing any of its files.
-func directoryExternalPaths(ctx context.Context, targetPath string) ([]*Status, error) {
+func openDirectoryExternal(ctx context.Context, targetPath string) (*Database, error) {
 	for _, dir := range []string{targetPath, filepath.Join(targetPath, ".svn")} {
 		st, err := os.Lstat(dir)
 		switch {
@@ -430,44 +429,60 @@ func directoryExternalPaths(ctx context.Context, targetPath string) ([]*Status, 
 		_ = nested.Close()
 		return nil, svn.ErrWCObstructedUpdate
 	}
-	var paths []*Status
-	err = nested.WithLock(ctx, targetPath, false, func() error {
-		return nested.Status(ctx, targetPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *Status) error {
-			switch s.NodeStatus {
-			case StatusUnversioned, StatusIgnored, StatusExternal:
-				return nil
-			case StatusNormal, StatusMissing:
-				if !s.Conflicted && !s.Switched && s.TextStatus != StatusModified && s.PropertyStatus != StatusModified {
-					paths = append(paths, s)
-					return nil
-				}
-			case StatusNone, StatusModified, StatusAdded, StatusDeleted, StatusReplaced, StatusObstructed, StatusConflicted, StatusIncomplete:
-			}
-			return svn.NewError(svn.ErrClientModified, fmt.Sprintf("%s has local modifications", s.Path))
-		})
-	})
-	closeErr := nested.Close()
-	if err != nil {
-		return nil, err
-	}
-	return paths, closeErr
+	return nested, nil
 }
 
-// RemoveDirectoryExternal detaches a clean nested WC, leaving unversioned
-// files and independently registered child externals in place.
-func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
-	paths, err := directoryExternalPaths(ctx, targetPath)
+// removeUnmodified removes the versioned files of the working copy, or nothing if one has local modifications.
+func (database *Database) removeUnmodified(ctx context.Context) error {
+	var paths []*Status
+	err := database.Status(ctx, database.wcRoot, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *Status) error {
+		switch s.NodeStatus {
+		case StatusUnversioned, StatusIgnored, StatusExternal:
+			return nil
+		case StatusNormal, StatusMissing:
+			if !s.Conflicted && !s.Switched && s.TextStatus != StatusModified && s.PropertyStatus != StatusModified {
+				paths = append(paths, s)
+				return nil
+			}
+		case StatusNone, StatusModified, StatusAdded, StatusDeleted, StatusReplaced, StatusObstructed, StatusConflicted, StatusIncomplete:
+		}
+		return svn.NewError(svn.ErrClientModified, fmt.Sprintf("%s has local modifications", s.Path))
+	})
 	if err != nil {
 		return err
 	}
 	for _, s := range slices.Backward(paths) {
 		if s.Kind == svn.NodeDir {
-			if s.Path != targetPath {
+			if s.Path != database.wcRoot {
 				_ = removeDirectory(s.Path, false)
 			}
 		} else if err = removeFile(s.Path); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// RemoveDirectoryExternal detaches a clean nested WC, leaving unversioned
+// files and independently registered child externals in place.
+func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
+	nested, err := openDirectoryExternal(ctx, targetPath)
+	if err != nil {
+		return err
+	}
+	lock, err := nested.AcquireLock(ctx, targetPath, -1)
+	if err != nil {
+		_ = nested.Close()
+		return err
+	}
+	if err = nested.removeUnmodified(ctx); err != nil {
+		_ = lock.Release(context.WithoutCancel(ctx))
+		_ = nested.Close()
+		return err
+	}
+	// Windows cannot remove an open database. The lock is not released: it goes with the database.
+	if err = nested.Close(); err != nil {
+		return err
 	}
 	if err = os.RemoveAll(filepath.Join(targetPath, ".svn")); err != nil {
 		return fmt.Errorf("remove external administrative directory: %w", err)
