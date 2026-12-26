@@ -94,3 +94,58 @@ func TestNilContextSafetyAndProviderCancellation(t *testing.T) {
 		t.Fatalf("prompt called %d times after final provider canceled context", promptCalls)
 	}
 }
+
+type saveErrProvider struct {
+	err    error
+	cancel func()
+}
+
+func (p *saveErrProvider) Get(context.Context, Kind, string, string) (*Credentials, error) {
+	return nil, svn.ErrAuthnCredsUnavailable
+}
+
+func (p *saveErrProvider) Save(context.Context, *Credentials) error {
+	if p.cancel != nil {
+		p.cancel()
+	}
+	return p.err
+}
+
+func TestSaveCredentialsPassesThroughContextErrors(t *testing.T) {
+	t.Parallel()
+	creds := &Credentials{Kind: Simple, Realm: "r", Username: "alice", Password: "secret"}
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"canceled", context.Canceled},
+		{"deadline_exceeded", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			b := &Baton{
+				Providers:      []Provider{&saveErrProvider{err: tc.err}},
+				StorePasswords: true,
+				StorePlaintext: PlaintextAlways,
+			}
+			got := b.SaveCredentials(t.Context(), creds)
+			if !errors.Is(got, tc.err) || errors.Unwrap(got) != nil {
+				t.Fatalf("SaveCredentials = %v, want unwrapped %v", got, tc.err)
+			}
+		})
+	}
+
+	t.Run("final_provider_cancels_context", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		b := &Baton{
+			Providers:      []Provider{&saveErrProvider{err: svn.ErrAuthnCredsNotSaved, cancel: cancel}},
+			StorePasswords: true,
+			StorePlaintext: PlaintextAlways,
+		}
+		got := b.SaveCredentials(ctx, creds)
+		if !errors.Is(got, context.Canceled) || errors.Unwrap(got) != nil {
+			t.Fatalf("SaveCredentials = %v, want unwrapped context.Canceled", got)
+		}
+	})
+}

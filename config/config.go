@@ -42,14 +42,15 @@ const (
 	decimalBase      = 10
 	int64BitSize     = 64
 
-	fileConfig     = "config"
-	fileServers    = "servers"
-	sectionGroups  = "groups"
-	sectionGlobal  = "global"
-	sectionDefault = "default"
-	utf8BOM        = "\ufeff"
-	interpPrefix   = "%("
-	interpSuffix   = ")s"
+	fileConfig       = "config"
+	fileServers      = "servers"
+	sectionGroups    = "groups"
+	sectionGlobal    = "global"
+	sectionDefault   = "default"
+	sectionAutoProps = "auto-props"
+	utf8BOM          = "\ufeff"
+	interpPrefix     = "%("
+	interpSuffix     = ")s"
 )
 
 // ErrConfigTooLarge is returned when a configuration file exceeds maxConfigBytes.
@@ -385,12 +386,16 @@ func (document *Document) Set(section, option, value string) {
 	stored, formatted := normalizeOptionValue(value)
 	document.storeValue(section, option, stored)
 	sectionFound := false
+	insertAt := len(document.lines)
 	for index := len(document.lines) - 1; index >= 0; index-- {
 		item := &document.lines[index]
 		if item.section != section {
 			continue
 		}
-		sectionFound = true
+		if !sectionFound {
+			sectionFound = true
+			insertAt = index + 1
+		}
 		if item.option != option || item.continuation {
 			continue
 		}
@@ -400,12 +405,17 @@ func (document *Document) Set(section, option, value string) {
 		}
 		return
 	}
+	newLine := line{raw: option + " = " + formatted, ending: "\n", section: section, option: option}
 	if !sectionFound {
-		document.ensureTrailingNewline()
-		document.lines = append(document.lines, line{raw: "[" + section + "]", ending: "\n", section: section})
+		document.ensureNewlineBefore(len(document.lines))
+		document.lines = append(document.lines,
+			line{raw: "[" + section + "]", ending: "\n", section: section},
+			newLine,
+		)
+		return
 	}
-	document.ensureTrailingNewline()
-	document.lines = append(document.lines, line{raw: option + " = " + formatted, ending: "\n", section: section, option: option})
+	document.ensureNewlineBefore(insertAt)
+	document.lines = slices.Insert(document.lines, insertAt, newLine)
 }
 
 func validSectionName(section string) bool {
@@ -421,6 +431,10 @@ func validOptionName(option string) bool {
 		return false
 	}
 	return true
+}
+
+func validAutoPropsOverrideKey(option string) bool {
+	return option != "" && !strings.ContainsAny(option, " \t\r\n=:\x00")
 }
 
 func normalizeOptionValue(value string) (string, string) {
@@ -469,15 +483,24 @@ func (config *Config) ApplyOverride(value string) error {
 	file = normalize(file)
 	section = normalize(section)
 	option = normalize(option)
-	if (file != fileConfig && file != fileServers) || !validSectionName(section) || !validOptionName(option) {
+	if (file != fileConfig && file != fileServers) || !validSectionName(section) {
 		return fmt.Errorf("invalid config override %q", value)
 	}
 	document := config.files[file]
 	if document == nil {
 		return fmt.Errorf("config file %q is unavailable", file)
 	}
-	document.Set(section, option, optionValue)
-	return nil
+	if validOptionName(option) {
+		document.Set(section, option, optionValue)
+		return nil
+	}
+	if file == fileConfig && section == sectionAutoProps && validAutoPropsOverrideKey(option) {
+		// Keep glob keys like [ab]*.txt in memory only so Document.Write never emits an INI section header.
+		stored, _ := normalizeOptionValue(optionValue)
+		document.storeValue(section, option, stored)
+		return nil
+	}
+	return fmt.Errorf("invalid config override %q", value)
 }
 
 // Write emits the document with edits, preserving untouched lines and their endings.
@@ -504,9 +527,15 @@ func (document *Document) Write(writer io.Writer) error {
 	return nil
 }
 
-func (document *Document) ensureTrailingNewline() {
-	if len(document.lines) > 0 && document.lines[len(document.lines)-1].ending == "" {
-		document.lines[len(document.lines)-1].ending = "\n"
+func (document *Document) ensureNewlineBefore(limit int) {
+	for index := limit - 1; index >= 0; index-- {
+		if document.lines[index].removed {
+			continue
+		}
+		if document.lines[index].ending == "" {
+			document.lines[index].ending = "\n"
+		}
+		return
 	}
 }
 

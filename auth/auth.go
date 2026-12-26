@@ -227,33 +227,49 @@ func (baton *Baton) save(ctx context.Context, credentials *Credentials, password
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if provider == nil {
-			continue
-		}
-		disk, isDisk := provider.(*DiskProvider)
-		if isDisk && disk == nil {
-			continue
-		}
-		var err error
-		switch {
-		case isDisk:
-			err = disk.save(ctx, credentials, password)
-			if err == nil && !password {
-				return svn.ErrAuthnCredsNotSaved
-			}
-		case password:
-			err = provider.Save(ctx, credentials)
-		default:
-			continue
+		stop, err := saveWithProvider(ctx, provider, credentials, password)
+		if stop {
+			return err
 		}
 		if err == nil {
-			return nil
+			continue
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
 		}
 		if !errors.Is(err, svn.ErrAuthnCredsNotSaved) && !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
 			return fmt.Errorf("save %s credentials: %w", credentials.Kind, err)
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 	}
 	return svn.ErrAuthnCredsNotSaved
+}
+
+// saveWithProvider invokes one provider; stop is true when Baton.save should return err immediately.
+func saveWithProvider(ctx context.Context, provider Provider, credentials *Credentials, password bool) (bool, error) {
+	if provider == nil {
+		return false, nil
+	}
+	if disk, isDisk := provider.(*DiskProvider); isDisk {
+		if disk == nil {
+			return false, nil
+		}
+		err := disk.save(ctx, credentials, password)
+		if err != nil {
+			return false, err
+		}
+		if !password {
+			return true, svn.ErrAuthnCredsNotSaved
+		}
+		return true, nil
+	}
+	if !password {
+		return false, nil
+	}
+	err := provider.Save(ctx, credentials)
+	return err == nil, err
 }
 
 func (baton *Baton) prompt(ctx context.Context, kind Kind, realm, username string) (*Credentials, error) {

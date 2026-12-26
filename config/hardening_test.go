@@ -72,3 +72,56 @@ func TestApplyOverrideRejectsINIDelimiters(t *testing.T) {
 		}
 	}
 }
+
+func TestDocumentSetInsertsIntoExistingNonFinalSection(t *testing.T) {
+	t.Parallel()
+	doc, err := Parse(strings.NewReader("[auth]\na = 1\n[helpers]\nh = 2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc.Set("auth", "b", "2")
+	doc.Set("helpers", "i", "3")
+
+	var buf bytes.Buffer
+	if err = doc.Write(&buf); err != nil {
+		t.Fatal(err)
+	}
+	reparsed, err := Parse(&buf)
+	if err != nil {
+		t.Fatalf("reparse written config failed: %v\n%s", err, buf.String())
+	}
+	if got := reparsed.Get("auth", "b", ""); got != "2" {
+		t.Fatalf("auth/b = %q, want %q\n%s", got, "2", buf.String())
+	}
+	if _, ok := reparsed.Lookup("helpers", "b"); ok {
+		t.Fatalf("auth/b leaked into helpers section:\n%s", buf.String())
+	}
+	if got := reparsed.Get("helpers", "i", ""); got != "3" {
+		t.Fatalf("helpers/i = %q, want %q\n%s", got, "3", buf.String())
+	}
+}
+
+func TestApplyOverridePreservesAutoPropsGlobKeysInMemoryOnly(t *testing.T) {
+	t.Parallel()
+	cfg := New()
+	const pattern = "[ab]*.txt"
+	const rule = "svn:eol-style=native"
+	if err := cfg.ApplyOverride("config:auto-props:" + pattern + "=" + rule); err != nil {
+		t.Fatalf("ApplyOverride(auto-props glob) = %v, want nil", err)
+	}
+	autoProps := cfg.File("config").Section("auto-props")
+	if got := autoProps[pattern]; got != rule {
+		t.Fatalf("auto-props[%q] = %q, want %q", pattern, got, rule)
+	}
+	// Serializing the document must not emit [ab]*.txt as an INI section header.
+	var buf bytes.Buffer
+	if err := cfg.Save(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "[ab]*.txt") {
+		t.Fatalf("in-memory auto-props glob leaked into serialized INI:\n%s", buf.String())
+	}
+	if _, err := Parse(&buf); err != nil {
+		t.Fatalf("reparse serialized config failed: %v\n%s", err, buf.String())
+	}
+}
