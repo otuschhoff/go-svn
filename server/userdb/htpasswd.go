@@ -2,10 +2,8 @@ package userdb
 
 import (
 	"crypto/md5"
-	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/binary"
 	"strings"
 
@@ -18,7 +16,6 @@ const (
 	bcryptPrefix2a           = "$2a$"
 	bcryptPrefix2b           = "$2b$"
 	bcryptPrefix2y           = "$2y$"
-	shaPrefix                = "{SHA}"
 	apr1Prefix               = "$apr1$"
 	apr1Rounds               = 1000
 	apr1HashLen              = 22
@@ -103,8 +100,7 @@ func HTPasswdFile(data string) func(string, string) bool {
 			})
 			return valid
 		default:
-			sum := sha1.Sum([]byte(password))
-			return subtle.ConstantTimeCompare(sum[:], entry.sha1Sum) == 1
+			return verifyLegacySHA1(password, entry.sha1Sum)
 		}
 	}
 }
@@ -221,39 +217,5 @@ func writeAPR1Group(dst []byte, v uint32) {
 	for i := range dst {
 		dst[i] = apr1Alphabet[v&apr1Mask6Bit]
 		v >>= apr1Shift6Bit
-	}
-}
-
-func parseSHAHash(value string) ([]byte, bool) {
-	encoded, ok := strings.CutPrefix(value, shaPrefix)
-	if !ok {
-		return nil, false
-	}
-	sum, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(sum) != sha1.Size {
-		return nil, false
-	}
-	return sum, true
-}
-
-// SHAFile parses htpasswd {SHA} entries and returns a Basic password verifier.
-// These unsalted hashes are intended only for compatibility with test fixtures.
-func SHAFile(data string) func(string, string) bool {
-	users := map[string][]byte{}
-	forEachHTPasswdLine(data, func(name, value string) {
-		if sum, valid := parseSHAHash(value); valid {
-			users[name] = sum
-		}
-	})
-	return func(name, password string) bool {
-		if len(password) > maxHTPasswdPasswordBytes {
-			return false
-		}
-		want, ok := users[name]
-		if !ok {
-			return false
-		}
-		sum := sha1.Sum([]byte(password))
-		return subtle.ConstantTimeCompare(sum[:], want) == 1
 	}
 }
