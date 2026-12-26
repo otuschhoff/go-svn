@@ -213,6 +213,16 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			want: "http://alice:xxxxx@[::1]:8080?x=a:b@c",
 		},
 		{
+			name: "ipv6_host_with_escaped_zone_unchanged",
+			raw:  "http://[fe80::1%25eth0]?x=a:b@c",
+			want: "http://[fe80::1%25eth0]?x=a:b@c",
+		},
+		{
+			name: "malformed_ipv6_unescaped_zone_with_question_mark",
+			raw:  "https://[fe80::1%eth0]?part:" + pw + "@host/repo",
+			want: "https://[fe80:xxxxx@host/repo",
+		},
+		{
 			name: "opaque_url_containing_scheme_sep_unchanged",
 			raw:  "urn:foo://a:b@c",
 			want: "urn:foo://a:b@c",

@@ -80,7 +80,11 @@ func isSimpleASCIIHostPort(hostPort string) bool {
 		if closeIdx <= 1 {
 			return false
 		}
-		addr, err := netip.ParseAddr(hostPort[1:closeIdx])
+		literal := hostPort[1:closeIdx]
+		if strings.IndexByte(literal, '%') >= 0 {
+			return false
+		}
+		addr, err := netip.ParseAddr(literal)
 		if err != nil || !addr.Is6() {
 			return false
 		}
