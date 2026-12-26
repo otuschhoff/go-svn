@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -309,7 +310,6 @@ func (op *updateDrive) anchor(ctx context.Context, db *Database) (string, string
 	if op.target == "" {
 		return op.targetPath, "", nil
 	}
-	info, infoErr := db.Info(ctx, op.targetPath)
 	if op.switchURL == "" {
 		skip, err := op.checkAncestors(ctx, db)
 		if err != nil || skip {
@@ -317,7 +317,7 @@ func (op *updateDrive) anchor(ctx context.Context, db *Database) (string, string
 		}
 	}
 	editorAnchor := op.targetPath
-	if infoErr != nil || info.Kind != svn.NodeDir || !db.isSwitched(ctx, info) {
+	if !db.isSwitchedBaseDirectory(ctx, op.target) {
 		editorAnchor = filepath.Dir(op.targetPath)
 		op.options.switchTarget = filepath.Base(op.targetPath)
 	}
@@ -333,6 +333,17 @@ func (op *updateDrive) anchor(ctx context.Context, db *Database) (string, string
 		return "", "", err
 	}
 	return editorAnchor, originalURL, nil
+}
+
+// isSwitchedBaseDirectory looks below local deletions and replacements.
+func (database *Database) isSwitchedBaseDirectory(ctx context.Context, relpath string) bool {
+	node, err := database.readNode(ctx, "NODES_BASE", relpath)
+	return err == nil && node.kind == svn.NodeDir.String() && database.isSwitchedBase(ctx, relpath, node.reposPath)
+}
+
+func (database *Database) isSwitchedBase(ctx context.Context, relpath, reposPath string) bool {
+	parent, err := database.readNode(ctx, "NODES_BASE", svnpath.RelpathDirname(relpath))
+	return err == nil && reposPath != path.Join(parent.reposPath, path.Base(relpath))
 }
 
 func (op *updateDrive) checkAncestors(ctx context.Context, db *Database) (bool, error) {
@@ -367,14 +378,18 @@ func (op *updateDrive) anchorInfo(ctx context.Context, db *Database, editorAncho
 			anchor, err = db.Info(ctx, editorAnchor)
 		}
 	}
-	if err == nil && anchor.Schedule == ScheduleAdd {
+	base, baseErr := db.BaseInfo(ctx, editorAnchor) // Below a local addition there can still be a versioned parent.
+	if err == nil && anchor.Schedule == ScheduleAdd && (errors.Is(baseErr, svn.ErrWCPathNotFound) || baseErr == nil && base.Presence != PresenceNormal && base.Presence != PresenceIncomplete) {
 		op.notifySkip("Has no versioned parent", 0)
 		return nil, nil
 	}
 	if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && (anchor.Presence == PresenceNotPresent || anchor.Presence == PresenceExcluded) {
 		return nil, svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy", editorAnchor))
 	}
-	return anchor, err
+	if err != nil {
+		return nil, err
+	}
+	return base, baseErr
 }
 
 func (op *updateDrive) notifySkip(reason string, state byte) {

@@ -271,12 +271,22 @@ func (cmd *command) updateTargets(ctx context.Context, targets []string, rev svn
 	options.Accept = wc.ConflictPostpone
 	conflicts := &conflictCounts{}
 	var summary strings.Builder
+	trees := make(map[string]bool)
+	count := func(n notify.Notify) {
+		if n.Action == notify.ActionTreeConflict {
+			if trees[n.Path] {
+				return // An update can report the conflict of a moved directory twice.
+			}
+			trees[n.Path] = true
+		}
+		conflicts.add(n)
+	}
 	missing := 0
 	for _, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		updated, found, err := cmd.updateTarget(ctx, target, rev, options, tool, conflicts.add)
+		updated, found, err := cmd.updateTarget(ctx, target, rev, options, tool, count)
 		if err != nil {
 			return err
 		}
