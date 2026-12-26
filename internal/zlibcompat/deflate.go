@@ -151,26 +151,19 @@ func (m *matcher) match(i, j, previous int) (int, int) {
 	}
 	end := min(maxMatchLen, len(m.data)-i)
 	length := max(previous, 2)
-	if length >= end {
-		return 0, 0
-	}
 	distance := 0
 	// Match zlib's do { ... } while ((j = prev[j & wmask]) > limit) loop so
 	// an initial candidate at exact distance maxDist (j == limit) is evaluated.
-	for {
+	for ok := length < end; ok; ok = chain > 0 && length < end && j > limit {
 		if m.data[j+length] == m.data[i+length] {
 			if n := m.matchLen(i, j, end); n > length {
 				length, distance = n, i-j
-				if n >= niceMatchLen || length >= end {
+				if n >= niceMatchLen {
 					break
 				}
 			}
 		}
-		chain--
-		j = m.prev[j%window]
-		if chain == 0 || j <= limit {
-			break
-		}
+		chain, j = chain-1, m.prev[j%window]
 	}
 	if distance == 0 || length == 3 && distance > maxMinMatchDist {
 		return 0, 0
