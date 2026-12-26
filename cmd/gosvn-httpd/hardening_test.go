@@ -106,20 +106,12 @@ func TestGroupLocationsShareSingleReloaderPerFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p2, err := buildLocationPolicy(location{Mode: "group", Group: "ops", GroupFile: dir + string(filepath.Separator) + "." + string(filepath.Separator) + "groups"}, nil, loaders)
+	p2, err := buildLocationPolicy(location{Mode: "group", Group: "ops", GroupFile: groupFile}, nil, loaders)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(loaders) != 1 {
 		t.Fatalf("group loader count = %d, want 1 shared reloader", len(loaders))
-	}
-	// Paths with ".." must not collapse onto the direct path because a symlinked parent may resolve elsewhere.
-	dotDotPath := dir + string(filepath.Separator) + "link" + string(filepath.Separator) + ".." + string(filepath.Separator) + "groups"
-	if _, err = buildLocationPolicy(location{Mode: "group", Group: "devs", GroupFile: dotDotPath}, nil, loaders); err != nil {
-		t.Fatal(err)
-	}
-	if len(loaders) != 2 {
-		t.Fatalf("group loader count with '..' = %d, want 2 separate reloaders", len(loaders))
 	}
 	if !p1.GroupFallback("alice") || p1.GroupFallback("bob") {
 		t.Fatal("unexpected devs membership")
@@ -127,11 +119,22 @@ func TestGroupLocationsShareSingleReloaderPerFile(t *testing.T) {
 	if !p2.GroupFallback("bob") || p2.GroupFallback("alice") {
 		t.Fatal("unexpected ops membership")
 	}
-	// UNC-style //server/share/groups must remain distinct from rooted /server/share/groups.
-	if unc, rooted := groupLoaderKey("//server/share/groups"), groupLoaderKey("/server/share/groups"); unc == rooted {
-		t.Fatalf("UNC key %q collided with rooted key %q", unc, rooted)
+	// Directory-suffixed or differently spelled paths must not share the valid file's reloader and must fail closed.
+	sep := string(filepath.Separator)
+	for _, distinct := range []string{
+		groupFile + sep,
+		groupFile + sep + ".",
+		dir + sep + "link" + sep + ".." + sep + "groups",
+	} {
+		pBad, badErr := buildLocationPolicy(location{Mode: "group", Group: "devs", GroupFile: distinct}, nil, loaders)
+		if badErr != nil {
+			t.Fatal(badErr)
+		}
+		if pBad.GroupFallback("alice") {
+			t.Fatalf("invalid group path %q unexpectedly inherited membership", distinct)
+		}
 	}
-	if a, b := groupLoaderKey("//server/share/./groups"), groupLoaderKey("//server/share//groups"); a != b {
-		t.Fatalf("equivalent UNC keys differed: %q vs %q", a, b)
+	if len(loaders) != 4 {
+		t.Fatalf("group loader count = %d, want 4 distinct reloaders", len(loaders))
 	}
 }

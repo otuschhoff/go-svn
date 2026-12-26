@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -124,12 +123,14 @@ func buildLocationPolicy(loc location, verify func(string, string) bool, groupLo
 		if loc.Group == "" || loc.GroupFile == "" {
 			return dav.AccessPolicy{}, errors.New("missing group or group file")
 		}
-		key := groupLoaderKey(loc.GroupFile)
-		loader := groupLoaders[key]
+		// Key shared reloaders by exact GroupFile string so differing paths
+		// (symlinked "..", UNC vs rooted, or invalid trailing "/" / "/.") never
+		// collide or inherit memberships from another path.
+		loader := groupLoaders[loc.GroupFile]
 		if loader == nil {
 			loader = &groupReloader{filePath: loc.GroupFile}
 			if groupLoaders != nil {
-				groupLoaders[key] = loader
+				groupLoaders[loc.GroupFile] = loader
 			}
 		}
 		a.GroupFallback = func(user string) bool { return loader.member(loc.Group, user) }
@@ -142,31 +143,6 @@ func buildLocationPolicy(loc location, verify func(string, string) bool, groupLo
 		return dav.AccessPolicy{}, fmt.Errorf("invalid location mode %q", loc.Mode)
 	}
 	return a, nil
-}
-
-// groupLoaderKey normalizes path separators and redundant "." segments without
-// collapsing ".." (which may traverse symlinks) or flattening a leading
-// volume / UNC prefix (e.g. //server/share/groups vs /server/share/groups).
-func groupLoaderKey(filePath string) string {
-	vol := filepath.VolumeName(filePath)
-	prefix := filepath.ToSlash(vol)
-	slash := filepath.ToSlash(filePath[len(vol):])
-	switch {
-	case prefix == "" && strings.HasPrefix(slash, "//"):
-		prefix = "//"
-		slash = strings.TrimLeft(slash, "/")
-	case strings.HasPrefix(slash, "/"):
-		prefix += "/"
-		slash = strings.TrimLeft(slash, "/")
-	}
-	var parts []string
-	for part := range strings.SplitSeq(slash, "/") {
-		if part == "" || part == "." {
-			continue
-		}
-		parts = append(parts, part)
-	}
-	return prefix + strings.Join(parts, "/")
 }
 
 const (

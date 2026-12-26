@@ -45,6 +45,14 @@ func TestRedactURLPasswordRFC3986Conformity(t *testing.T) {
 		{"svn_username_with_question_mark", "svn://al?ice:s3cr3t@host/missing", "svn://al?ice:xxxxx@host/missing"},
 		{"svn_username_with_hash", "svn://al#ice:s3cr3t@host/missing", "svn://al#ice:xxxxx@host/missing"},
 		{"svn_bracket_and_question_username", "svn://[al?ice]:s3cr3t@host/missing", "svn://[al?ice]:xxxxx@host/missing"},
+		{"svn_bracket_port_question_password", "svn://[alice]:123?s3cr3t@host/missing", "svn://[alice]:xxxxx@host/missing"},
+		{"svn_bracket_port_hash_password", "svn://[alice]:123#s3cr3t@host/missing", "svn://[alice]:xxxxx@host/missing"},
+		{"svn_bracket_wrapped_credentials", "svn://[alice:s3cr3t@host]/missing", "svn://[alice:xxxxx@host]/missing"},
+		{"svn_ipv6_port_question_password", "svn://[::1]:123?s3cr3t@host/missing", "svn://[:xxxxx@host/missing"},
+		{"uppercase_svn_username_question", "SVN://al?ice:s3cr3t@host/missing", "SVN://al?ice:xxxxx@host/missing"},
+		{"uppercase_svn_tunnel_username_hash", "SVN+SSH://al#ice:s3cr3t@host/missing", "SVN+SSH://al#ice:xxxxx@host/missing"},
+		{"http_combined_at_and_question_password", "http://alice:p@ss?word@host/repo", "http://alice:xxxxx@host/repo"},
+		{"http_combined_at_and_hash_password", "http://alice:p@ss#word@host/repo", "http://alice:xxxxx@host/repo"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -63,8 +71,14 @@ func TestRedactURLPasswordRFC3986Conformity(t *testing.T) {
 		"svn://alice:p@ss?word@host/missing",
 		"svn://alice:p@ss#word@host/missing",
 		"svn://[alice]:s3cr3t@host/missing",
+		"svn://[alice]:123?s3cr3t@host/missing",
+		"svn://[alice]:123#s3cr3t@host/missing",
+		"svn://[alice:s3cr3t@host]/missing",
 		"svn://al?ice:s3cr3t@host/missing",
 		"svn://al#ice:s3cr3t@host/missing",
+		"SVN://al?ice:s3cr3t@host/missing",
+		"http://alice:p@ss?word@host/repo",
+		"http://alice:p@ss#word@host/repo",
 	} {
 		_, err := (Locator{Root: rootDir}).Locate(t.Context(), bad)
 		if err == nil || strings.Contains(err.Error(), "s3cr") || strings.Contains(err.Error(), "word") {

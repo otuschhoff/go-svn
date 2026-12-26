@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,15 +62,23 @@ func isDecimalPort(s string) bool {
 	return true
 }
 
+func isSVNScheme(scheme string) bool {
+	return strings.EqualFold(scheme, "svn") || (len(scheme) > 4 && strings.EqualFold(scheme[:4], "svn+"))
+}
+
 func isBracketedIPv6Host(authority string) bool {
 	if !strings.HasPrefix(authority, "[") {
 		return false
 	}
-	_, rest, ok := strings.Cut(authority, "]")
-	if !ok {
+	inner, rest, ok := strings.Cut(authority[1:], "]")
+	if !ok || inner == "" {
 		return false
 	}
-	return rest == "" || (strings.HasPrefix(rest, ":") && isDecimalPort(rest[1:]))
+	if rest != "" && (!strings.HasPrefix(rest, ":") || !isDecimalPort(rest[1:])) {
+		return false
+	}
+	addr, err := netip.ParseAddr(inner)
+	return err == nil && addr.Is6()
 }
 
 // RedactURLPassword masks any ":password@" userinfo component in raw so
@@ -81,36 +90,50 @@ func RedactURLPassword(raw string) string {
 	if !hasScheme {
 		return raw
 	}
-	authority := rest
-	tail := ""
+	authority, tail := splitAuthority(rest)
+	if isSVNScheme(scheme) {
+		return redactSVNURL(scheme, rest, authority, tail, raw)
+	}
+	return redactGenericURL(scheme, rest, authority, tail, raw)
+}
+
+func splitAuthority(rest string) (string, string) {
 	if sep := strings.IndexAny(rest, urlAuthorityEnd); sep >= 0 {
-		authority, tail = rest[:sep], rest[sep:]
+		return rest[:sep], rest[sep:]
 	}
-	if isBracketedIPv6Host(authority) {
-		return raw
-	}
-	isSVNScheme := scheme == "svn" || strings.HasPrefix(scheme, "svn+")
-	if isSVNScheme {
-		// Preserve passwordless user@[ipv6] authorities with trailing ?/#.
+	return rest, ""
+}
+
+func redactSVNURL(scheme, rest, authority, tail, raw string) string {
+	pathlessOrSlashed := strings.IndexByte(rest, '/') < 0 || (tail != "" && tail[0] == '/')
+	if pathlessOrSlashed {
+		if isBracketedIPv6Host(authority) {
+			return raw
+		}
 		if at := strings.LastIndexByte(authority, urlAuthorityUserSep); at >= 0 &&
 			strings.IndexByte(authority[:at], ':') < 0 &&
 			isBracketedIPv6Host(authority[at+1:]) {
 			return raw
 		}
-		// Locator.requestPath delimits svn:// and svn+*:// authorities by '/'
-		// only, so inspect the complete slash-delimited authority for credentials.
-		return redactSlashAuthority(scheme, rest, raw)
 	}
-	// RFC 3986 §3.2 authority for non-svn schemes (http://, https://, etc.).
+	// Locator.requestPath delimits svn:// and svn+*:// authorities by '/' only.
+	return redactSlashAuthority(scheme, rest, raw)
+}
+
+func redactGenericURL(scheme, rest, authority, tail, raw string) string {
+	if isBracketedIPv6Host(authority) {
+		return raw
+	}
 	if at := strings.LastIndexByte(authority, urlAuthorityUserSep); at >= 0 {
 		user, _, hasPass := strings.Cut(authority[:at], ":")
 		if !hasPass {
 			return raw
 		}
+		if hasAtBeforeSlash(tail) {
+			return redactSlashAuthority(scheme, rest, raw)
+		}
 		return scheme + urlSchemeSep + user + redactedPassMask + authority[at+1:] + tail
 	}
-	// Conservatively mask non-svn URLs with unencoded '?' or '#' inside a
-	// password before '@', while preserving valid host:port?q=a@b URLs.
 	if tail == "" || tail[0] == '/' {
 		return raw
 	}
@@ -118,6 +141,14 @@ func RedactURLPassword(raw string) string {
 		return raw
 	}
 	return redactSlashAuthority(scheme, rest, raw)
+}
+
+func hasAtBeforeSlash(tail string) bool {
+	if tail == "" || tail[0] == '/' {
+		return false
+	}
+	slash := strings.IndexByte(tail, '/')
+	return slash >= 0 && strings.IndexByte(tail[:slash], urlAuthorityUserSep) >= 0
 }
 
 func redactSlashAuthority(scheme, rest, raw string) string {
