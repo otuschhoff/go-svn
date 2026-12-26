@@ -156,12 +156,12 @@ func TestCRAMInvalidHostnameFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cachedHostname = func() (string, error) { return tc.host, nil }
 			serverConn, clientConn := net.Pipe()
-			defer serverConn.Close()
-			defer clientConn.Close()
+			defer testutil.Close(t, serverConn)
+			defer testutil.Close(t, clientConn)
 
 			clientErr := make(chan error, 1)
 			go func() {
-				defer clientConn.Close()
+				defer func() { _ = clientConn.Close() }()
 				reader := rasvn.NewReader(clientConn)
 				writer := rasvn.NewWriter(clientConn)
 				item, err := reader.DecodeLimited(maxControlItems, maxControlBytes)
