@@ -63,6 +63,39 @@ keys unless `Prompt.SSHServerTrust` accepts, and always failing closed on key
 mismatches)—unless `$SVN_SSH`, `[tunnels] ssh` (other than `builtin`), or
 `Callbacks.Tunnel` (such as `rasvn.NewSSHTunnel(...)`) overrides it.
 
+## Network policy for svn://
+
+`Callbacks.DialContext` opens every TCP connection of `svn://` sessions,
+including those that the high-level client opens later. To check the address
+that is really used, after the name lookup, set `Control` of a `net.Dialer`:
+
+```go
+dialer := &net.Dialer{
+    Timeout: 10 * time.Second,
+    Control: func(network, address string, _ syscall.RawConn) error {
+        target, err := netip.ParseAddrPort(address) // an IP address, never a name
+        if err != nil {
+            return err
+        }
+        if !allowed(target.Addr().Unmap()) {
+            return errBlocked
+        }
+        return nil
+    },
+}
+svnClient := client.New(&ra.Callbacks{DialContext: dialer.DialContext})
+```
+
+`Control` runs for each address that the dialer tries. If all are refused, the
+operation fails and `errors.Is(err, errBlocked)` is true. There is no second
+attempt without the policy.
+
+`DialContext` covers `svn://` only. `http://` and `https://` use
+`Callbacks.HTTP`, `svn+ssh://` and other tunnels use `Callbacks.Tunnel`, and
+`file://` reads local repositories. Externals can name any of these schemes, so
+a service that accepts untrusted repositories must restrict them too, or set
+`IgnoreExternals`.
+
 ## Concurrency and cancellation
 
 Treat a repository session and writable working-copy database as operation

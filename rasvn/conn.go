@@ -27,6 +27,8 @@ const (
 	maxClientResponseBytes = 128 << 20
 )
 
+var errNilConnection = errors.New("DialContext returned neither a connection nor an error")
+
 type connection struct {
 	stream             io.ReadWriteCloser
 	reader             *Reader
@@ -63,7 +65,14 @@ func dialConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callback
 	if parsed.Hostname() == "" {
 		return nil, ra.DialError(&net.DNSError{Err: "no such host", IsNotFound: true}, "", unknownHost)
 	}
-	stream, err := (&net.Dialer{}).DialContext(ctx, "tcp", host)
+	dial := (&net.Dialer{}).DialContext
+	if callbacks != nil && callbacks.DialContext != nil {
+		dial = callbacks.DialContext
+	}
+	stream, err := dial(ctx, "tcp", host)
+	if err == nil && stream == nil {
+		err = errNilConnection
+	}
 	if err != nil {
 		if dialErr := ra.DialError(err, fmt.Sprintf("Can't connect to host '%s'", parsed.Hostname()), unknownHost); dialErr != nil {
 			return nil, dialErr
