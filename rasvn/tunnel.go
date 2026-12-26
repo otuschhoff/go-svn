@@ -54,7 +54,7 @@ func tunnelConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callba
 			return nil, err
 		}
 	}
-	if stream == nil {
+	if isNilInterface(stream) {
 		return nil, svn.NewError(svn.ErrRACannotCreateTunnel, "tunnel returned nil stream")
 	}
 	return newConnection(stream, callbacks, username, "", true), nil

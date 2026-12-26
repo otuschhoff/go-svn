@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/url"
 	"strings"
 	"testing"
@@ -16,17 +17,28 @@ import (
 func TestEncoderAndProtocolErrorNilGuards(t *testing.T) {
 	t.Parallel()
 	var nilEnc *Encoder
-	if err := nilEnc.Encode(Number(1)); !errors.Is(err, svn.ErrIncorrectParams) {
-		t.Fatalf("nil.Encode = %v, want ErrIncorrectParams", err)
-	}
-	if err := nilEnc.Flush(); !errors.Is(err, svn.ErrIncorrectParams) {
-		t.Fatalf("nil.Flush = %v, want ErrIncorrectParams", err)
-	}
-	if err := nilEnc.WriteTuple("n", uint64(1)); !errors.Is(err, svn.ErrIncorrectParams) {
-		t.Fatalf("nil.WriteTuple = %v, want ErrIncorrectParams", err)
-	}
-	if err := (&Encoder{}).Encode(Number(1)); !errors.Is(err, svn.ErrIncorrectParams) {
-		t.Fatalf("zero.Encode = %v, want ErrIncorrectParams", err)
+	var nilBuf *bytes.Buffer
+	for _, tc := range []struct {
+		name string
+		enc  *Encoder
+	}{
+		{"nil_encoder", nilEnc},
+		{"zero_encoder", &Encoder{}},
+		{"nil_writer", NewEncoder(nil)},
+		{"typed_nil_writer", NewEncoder(nilBuf)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := tc.enc.Encode(Number(1)); !errors.Is(err, svn.ErrIncorrectParams) {
+				t.Fatalf("Encode = %v, want ErrIncorrectParams", err)
+			}
+			if err := tc.enc.Flush(); !errors.Is(err, svn.ErrIncorrectParams) {
+				t.Fatalf("Flush = %v, want ErrIncorrectParams", err)
+			}
+			if err := tc.enc.WriteTuple("n", uint64(1)); !errors.Is(err, svn.ErrIncorrectParams) {
+				t.Fatalf("WriteTuple = %v, want ErrIncorrectParams", err)
+			}
+		})
 	}
 	var nilProtoErr *ProtocolError
 	if msg := nilProtoErr.Error(); msg == "" {
@@ -39,26 +51,54 @@ func TestEncoderAndProtocolErrorNilGuards(t *testing.T) {
 
 func TestDecodeFailureCapsChainDepth(t *testing.T) {
 	t.Parallel()
-	items := make([]Item, maxFailureChainDepth+25)
-	for i := range items {
-		items[i] = List(Number(uint64(svn.ErrFSGeneral)), String([]byte("e")), String(nil), Number(0))
-	}
-	err := decodeFailure(items)
-	if err == nil {
-		t.Fatal("decodeFailure returned nil")
-	}
-	depth := 0
-	for cur := err; cur != nil; {
-		depth++
-		var se *svn.Error
-		if !errors.As(cur, &se) {
-			break
+	t.Run("preserves_root_cause_and_signals_truncation", func(t *testing.T) {
+		t.Parallel()
+		items := make([]Item, maxFailureChainDepth+25)
+		for i := range items {
+			items[i] = List(Number(uint64(svn.ErrFSGeneral)), String([]byte("e")), String(nil), Number(0))
 		}
-		cur = se.Child
-	}
-	if depth != maxFailureChainDepth {
-		t.Fatalf("failure chain depth = %d, want %d", depth, maxFailureChainDepth)
-	}
+		items[len(items)-1] = List(Number(uint64(svn.ErrFSNotFound)), String([]byte("missing")), String(nil), Number(0))
+
+		err := decodeFailure(items)
+		if err == nil {
+			t.Fatal("decodeFailure returned nil")
+		}
+		if !errors.Is(err, svn.ErrFSNotFound) {
+			t.Fatalf("errors.Is(err, ErrFSNotFound) = false, err = %v", err)
+		}
+		if !errors.Is(err, svn.ErrRASvnMalformedData) {
+			t.Fatalf("errors.Is(err, ErrRASvnMalformedData) = false, err = %v", err)
+		}
+		depth := 0
+		for cur := err; cur != nil; {
+			depth++
+			var se *svn.Error
+			if !errors.As(cur, &se) {
+				break
+			}
+			cur = se.Child
+		}
+		if depth != maxFailureChainDepth {
+			t.Fatalf("failure chain depth = %d, want %d", depth, maxFailureChainDepth)
+		}
+	})
+
+	t.Run("cmd_err_wrappers_preserve_root_cause", func(t *testing.T) {
+		t.Parallel()
+		items := make([]Item, maxFailureChainDepth+1)
+		for i := range maxFailureChainDepth {
+			items[i] = List(Number(uint64(svn.ErrRASvnCmdErr)), String([]byte("cmd")), String(nil), Number(0))
+		}
+		items[maxFailureChainDepth] = List(Number(uint64(svn.ErrFSNotFound)), String([]byte("missing")), String(nil), Number(0))
+
+		err := decodeFailure(items)
+		if !errors.Is(err, svn.ErrFSNotFound) {
+			t.Fatalf("errors.Is(err, ErrFSNotFound) = false, err = %v", err)
+		}
+		if !errors.Is(err, svn.ErrRASvnMalformedData) {
+			t.Fatalf("errors.Is(err, ErrRASvnMalformedData) = false, err = %v", err)
+		}
+	})
 }
 
 func TestTunnelNilCallbackStreamAndCRLFEnvResolution(t *testing.T) {
@@ -68,18 +108,37 @@ func TestTunnelNilCallbackStreamAndCRLFEnvResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 	var nilCtx context.Context
-	cb := &ra.Callbacks{
-		Tunnel: func(context.Context, string, string, int, string) (io.ReadWriteCloser, error) {
-			return nil, nil //nolint:nilnil // tests defensive guard against nil stream from custom callback
-		},
-	}
-	if _, err = tunnelConnection(nilCtx, u, cb); !errors.Is(err, svn.ErrRACannotCreateTunnel) {
-		t.Fatalf("nil tunnel stream = %v, want ErrRACannotCreateTunnel", err)
+	for _, tc := range []struct {
+		name   string
+		stream io.ReadWriteCloser
+	}{
+		{"untyped_nil", nil},
+		{"typed_nil", (*bufferStream)(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cb := &ra.Callbacks{
+				Tunnel: func(context.Context, string, string, int, string) (io.ReadWriteCloser, error) {
+					return tc.stream, nil
+				},
+			}
+			if _, tunnelErr := tunnelConnection(nilCtx, u, cb); !errors.Is(tunnelErr, svn.ErrRACannotCreateTunnel) {
+				t.Fatalf("tunnel stream (%s) = %v, want ErrRACannotCreateTunnel", tc.name, tunnelErr)
+			}
+		})
 	}
 
 	got, err := resolveTunnelCommand("$GOSVN_UNSET_TUNNEL_VAR_XYZ\r\n  ssh -q  ")
 	if err != nil || got != "ssh -q" {
-		t.Fatalf("resolveTunnelCommand(CRLF) = (%q, %v), want (\"ssh -q\", nil)", got, err)
+		t.Fatalf("resolveTunnelCommand(CRLF unset) = (%q, %v), want (\"ssh -q\", nil)", got, err)
+	}
+}
+
+func TestResolveTunnelCommandCRLFEnvOverride(t *testing.T) {
+	t.Setenv("GOSVN_CRLF_TUNNEL_VAR", "custom-ssh -i key")
+	got, err := resolveTunnelCommand("$GOSVN_CRLF_TUNNEL_VAR\r\n  ssh -q  ")
+	if err != nil || got != "custom-ssh -i key" {
+		t.Fatalf("resolveTunnelCommand(CRLF set) = (%q, %v), want (\"custom-ssh -i key\", nil)", got, err)
 	}
 }
 
@@ -90,15 +149,93 @@ func TestConnectionCloseNilStreamAndEmptyListDecode(t *testing.T) {
 		t.Fatalf("Close(nil stream) = %v, want nil", err)
 	}
 	item, err := NewDecoder(strings.NewReader("( ) ")).Decode()
-	if err != nil || item.Kind != ListKind || len(item.List) != 0 {
-		t.Fatalf("Decode empty list = (%+v, %v)", item, err)
+	if err != nil || item.Kind != ListKind || item.List == nil || len(item.List) != 0 {
+		t.Fatalf("Decode empty list = (%+v, %v), want non-nil empty List", item, err)
 	}
+
+	// Present empty list vs omitted optional list must remain distinguishable in ParseTuple.
+	var present, omitted []Item
+	if err = ParseTuple([]Item{item}, "l?l", &present, &omitted); err != nil {
+		t.Fatalf("ParseTuple(l?l): %v", err)
+	}
+	if present == nil || len(present) != 0 {
+		t.Fatalf("present list = %#v, want non-nil empty slice", present)
+	}
+	if omitted != nil {
+		t.Fatalf("omitted list = %#v, want nil", omitted)
+	}
+
 	var buf bytes.Buffer
-	if err = NewEncoder(&buf).WriteTuple("()"); err != nil {
+	enc := NewEncoder(&buf)
+	if err = enc.WriteTuple("()"); err != nil {
 		t.Fatalf("WriteTuple empty: %v", err)
 	}
-	if buf.String() != "" && buf.String() != "( ( ) ) " {
-		// Flush and verify exact framing.
-		t.Fatalf("unexpected un-flushed buffer %q", buf.String())
+	if err = enc.Flush(); err != nil {
+		t.Fatalf("Flush empty: %v", err)
 	}
+	if got := buf.String(); got != "( ( ) ) " {
+		t.Fatalf("WriteTuple(\"()\") = %q, want %q", got, "( ( ) ) ")
+	}
+}
+
+func TestStreamCommandNilContext(t *testing.T) {
+	t.Parallel()
+	var nilCtx context.Context
+
+	t.Run("log", func(t *testing.T) {
+		t.Parallel()
+		client, server := net.Pipe()
+		defer func() { _ = client.Close() }()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer func() { _ = server.Close() }()
+			dec := NewDecoder(server)
+			enc := NewEncoder(server)
+			if _, err := dec.Decode(); err != nil {
+				return
+			}
+			_ = enc.write(List(Word("success"), List(List(), String([]byte("realm")))))
+			_ = enc.write(Word("done"))
+			_ = enc.write(List(Word("success"), List()))
+		}()
+
+		session := &Session{conn: newConnection(client, nil, "", "", false)}
+		if err := session.Log(nilCtx, ra.LogOptions{}, nil); err != nil {
+			t.Fatalf("Log(nil, ...) = %v, want nil", err)
+		}
+		<-done
+	})
+
+	t.Run("get_file", func(t *testing.T) {
+		t.Parallel()
+		client, server := net.Pipe()
+		defer func() { _ = client.Close() }()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer func() { _ = server.Close() }()
+			dec := NewDecoder(server)
+			enc := NewEncoder(server)
+			if _, err := dec.Decode(); err != nil {
+				return
+			}
+			_ = enc.write(List(Word("success"), List(List(), String([]byte("realm")))))
+			_ = enc.write(List(Word("success"), List(List(), Number(1), List())))
+			_ = enc.write(String([]byte("hello")))
+			_ = enc.write(String([]byte{}))
+			_ = enc.write(List(Word("success"), List()))
+		}()
+
+		session := &Session{conn: newConnection(client, nil, "", "", false)}
+		var dst bytes.Buffer
+		rev, _, err := session.GetFile(nilCtx, "file.txt", 1, &dst, false)
+		if err != nil {
+			t.Fatalf("GetFile(nil, ...) = %v, want nil", err)
+		}
+		if rev != 1 || dst.String() != "hello" {
+			t.Fatalf("GetFile(nil, ...) = (rev=%d, body=%q), want (1, \"hello\")", rev, dst.String())
+		}
+		<-done
+	})
 }

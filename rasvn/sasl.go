@@ -112,10 +112,13 @@ func (conn *connection) exchangeCredentials(cram bool, credentials *auth.Credent
 		raw = append(raw, credentials.Password...)
 		encoded := base64.StdEncoding.AppendEncode(nil, raw)
 		clear(raw)
+		defer clear(encoded)
 		return conn.exchangeSASL(saslMechPlain, encoded, nil)
 	}
 	return conn.exchangeSASL(saslMechCRAMMD5, nil, func(token []byte) string {
-		mac := hmac.New(md5.New, []byte(credentials.Password))
+		key := []byte(credentials.Password)
+		mac := hmac.New(md5.New, key)
+		clear(key)
 		_, _ = mac.Write(token)
 		var sumBuf [md5.Size]byte
 		var hexBuf [2 * md5.Size]byte

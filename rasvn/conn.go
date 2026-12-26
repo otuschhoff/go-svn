@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -39,6 +40,16 @@ func nonNilContext(ctx context.Context) context.Context {
 		return context.Background()
 	}
 	return ctx
+}
+
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	k := rv.Kind()
+	return (k == reflect.Pointer || k == reflect.Interface || k == reflect.Slice ||
+		k == reflect.Map || k == reflect.Func || k == reflect.Chan) && rv.IsNil()
 }
 
 type connection struct {
@@ -168,7 +179,7 @@ func addCapabilities(negotiated map[string]bool, items []Item, source string) er
 
 func (conn *connection) command(ctx context.Context, name string, parameters ...Item) ([]Item, error) {
 	var result []Item
-	err := conn.streamCommand(ctx, name, func() error {
+	err := conn.streamCommand(ctx, name, func(context.Context) error {
 		var err error
 		result, err = conn.readResponse()
 		return err
@@ -176,7 +187,7 @@ func (conn *connection) command(ctx context.Context, name string, parameters ...
 	return result, err
 }
 
-func (conn *connection) streamCommand(ctx context.Context, name string, body func() error, parameters ...Item) (resultErr error) {
+func (conn *connection) streamCommand(ctx context.Context, name string, body func(context.Context) error, parameters ...Item) (resultErr error) {
 	ctx = nonNilContext(ctx)
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
@@ -192,7 +203,7 @@ func (conn *connection) streamCommand(ctx context.Context, name string, body fun
 	if err := conn.authenticate(ctx); err != nil {
 		return err
 	}
-	return body()
+	return body(ctx)
 }
 
 func (conn *connection) authenticate(ctx context.Context) error {
@@ -239,8 +250,12 @@ func (conn *connection) readResponse() ([]Item, error) {
 }
 
 func decodeFailure(items []Item) error {
-	if len(items) > maxFailureChainDepth {
-		items = items[:maxFailureChainDepth]
+	total := len(items)
+	truncated := total > maxFailureChainDepth
+	if truncated {
+		// Preserve the innermost entries (root cause) and reserve one slot
+		// for the truncation wrapper so total chain depth stays bounded.
+		items = items[total-(maxFailureChainDepth-1):]
 	}
 	var child error
 	var commandErr error
@@ -257,10 +272,17 @@ func decodeFailure(items []Item) error {
 		child = &svn.Error{Code: code, Message: message, Child: child}
 	}
 	if child == nil {
-		if commandErr != nil {
-			return commandErr
+		if commandErr == nil {
+			return malformed("empty error response")
 		}
-		return malformed("empty error response")
+		child = commandErr
+	}
+	if truncated {
+		return &svn.Error{
+			Code:    svn.ErrRASvnMalformedData,
+			Message: fmt.Sprintf("error response chain truncated (%d entries, limit %d)", total, maxFailureChainDepth),
+			Child:   child,
+		}
 	}
 	return child
 }

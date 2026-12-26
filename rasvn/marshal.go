@@ -245,7 +245,7 @@ func (decoder *Decoder) decodeWord(first byte) (Item, error) {
 }
 
 func (decoder *Decoder) decodeList(depth int) (Item, error) {
-	var values []Item
+	values := make([]Item, 0)
 	for {
 		first, err := decoder.readNonWhitespace()
 		if err != nil {
@@ -301,6 +301,9 @@ func NewWriter(writer io.Writer) *Writer { return NewEncoder(writer) }
 
 // NewEncoder prepares writer to receive encoded items.
 func NewEncoder(writer io.Writer) *Encoder {
+	if isNilInterface(writer) {
+		return &Encoder{}
+	}
 	return &Encoder{writer: bufio.NewWriter(writer)}
 }
 
