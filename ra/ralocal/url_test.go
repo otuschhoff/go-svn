@@ -134,7 +134,7 @@ func TestEscapedURLReparentAndSwitch(t *testing.T) {
 	child, actual, err := ra.Open(ctx, repo.URL()+"/%2520", nil)
 	check(err)
 	defer testutil.Close(t, child)
-	if actual != repo.URL()+"/%20" || child.URL() != actual || child.(*Session).base != "%20" {
+	if actual != repo.URL()+"/%2520" || child.URL() != actual || child.(*Session).base != "%20" {
 		t.Fatalf("file URL decoded twice: %q, %+v", actual, child)
 	}
 	branch := repo.URL() + "/b%20one"

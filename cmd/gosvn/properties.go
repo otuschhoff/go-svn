@@ -222,6 +222,8 @@ func (o *propReader) readTarget(ctx context.Context, target string) error {
 		label := path
 		if path == target {
 			label = plain
+		} else if isURL(path) {
+			label = strings.TrimSuffix(path, "@")
 		}
 		if !filepath.IsAbs(plain) {
 			label = o.cmd.displayPath(label)

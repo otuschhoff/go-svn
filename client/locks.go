@@ -64,7 +64,7 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 // resolveLockTarget resolves a working copy path to its BASE node: the lock of
 // a copy is not that of its source.
 func (client *Client) resolveLockTarget(ctx context.Context, targetValue string) (*resolvedTarget, error) {
-	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{})
+	target, err := client.resolveTarget(ctx, targetValue+"@", InfoOptions{}) // like svn_client_lock, no peg revision
 	if err != nil || target.workingInfo == nil {
 		return target, err
 	}

@@ -24,6 +24,7 @@ import (
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -660,12 +661,12 @@ func exportKeywordValues(ctx context.Context, target *resolvedTarget, repository
 	if ignoreKeywords || spec == "" {
 		return nil, nil
 	}
-	relPath := strings.TrimPrefix(nodeURL, target.repositoryRoot+"/")
+	relPath, _ := svnpath.URISkipAncestor(target.repositoryRoot, nodeURL)
 	if revRaw := properties[svn.EntryCommittedRev]; len(revRaw) != 0 {
 		if parsedRev, err := strconv.ParseInt(string(revRaw), 10, 64); err == nil && svn.Revnum(parsedRev).IsValid() {
 			committedDate, _ := svn.ParseDate(string(properties[svn.EntryCommittedDate]))
 			return props.ParseKeywords(spec, props.KeywordContext{
-				Author: string(properties[svn.EntryLastAuthor]), Basename: path.Base(nodeURL),
+				Author: string(properties[svn.EntryLastAuthor]), Basename: path.Base(relPath),
 				Date: committedDate, Revision: svn.Revnum(parsedRev), Path: relPath,
 				RootURL: target.repositoryRoot, URL: nodeURL,
 			}), nil
@@ -679,7 +680,7 @@ func exportKeywordValues(ctx context.Context, target *resolvedTarget, repository
 		return nil, svn.NewError(svn.ErrFSNotFound, repositoryPath)
 	}
 	return props.ParseKeywords(spec, props.KeywordContext{
-		Author: entry.LastAuthor, Basename: path.Base(nodeURL), Date: entry.Time, Revision: entry.CreatedRev,
+		Author: entry.LastAuthor, Basename: path.Base(relPath), Date: entry.Time, Revision: entry.CreatedRev,
 		Path: relPath, RootURL: target.repositoryRoot, URL: nodeURL,
 	}), nil
 }

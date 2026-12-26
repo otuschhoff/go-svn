@@ -441,7 +441,7 @@ func locateAddition(ctx context.Context, db *wc.Database, w *wc.Info) (string, e
 		return "", nil
 	}
 	if w.OperationDepth == strings.Count(w.RelativePath, "/")+1 {
-		return joinRepositoryURL(w.RepositoryRoot, svnpath.URIEncode(w.CopyFromPath)), nil
+		return joinRepositoryURL(w.RepositoryRoot, w.CopyFromPath), nil
 	}
 	w.Schedule = wc.ScheduleNormal
 	return "", nil
@@ -500,7 +500,7 @@ func (target *resolvedTarget) lock(ctx context.Context) (*svn.Lock, error) {
 	if err != nil && !errors.Is(err, svn.ErrFSNotFound) && !errors.Is(err, svn.ErrFSNotDirectory) {
 		return nil, err
 	}
-	if loc, ok := locations[target.revision]; !ok || joinRepositoryURL(target.repositoryRoot, svnpath.URIEncode(loc)) != target.url {
+	if loc, ok := locations[target.revision]; !ok || joinRepositoryURL(target.repositoryRoot, loc) != target.url {
 		return nil, nil
 	}
 	return lock, nil
@@ -521,12 +521,13 @@ func hasDriveLetter(value string) bool {
 	return len(value) >= 2 && value[1] == ':' && (value[0] >= 'A' && value[0] <= 'Z' || value[0] >= 'a' && value[0] <= 'z')
 }
 
+// joinRepositoryURL adds a path, which is not quoted, to a URL.
 func joinRepositoryURL(root, repositoryPath string) string {
 	name := strings.TrimPrefix(path.Clean("/"+repositoryPath), "/")
 	if name == "" || name == "." {
 		return strings.TrimSuffix(root, "/")
 	}
-	return strings.TrimSuffix(root, "/") + "/" + name
+	return strings.TrimSuffix(root, "/") + "/" + svnpath.URIEncode(name)
 }
 
 // DiffSource resolves an explicit old/new source and optional relative child.

@@ -120,10 +120,6 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 	}
 	session.ownsRepository = true
 	session.entryRevProps = &flightlru.Shard[svn.Revnum, svn.Props]{}
-	// Historically file sessions expose the decoded child path in their URL.
-	if base != "" && !strings.ContainsAny(base, "#?") {
-		session.url = rootURL + "/" + base
-	}
 	return session, session.URL(), nil
 }
 

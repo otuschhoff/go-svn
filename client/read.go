@@ -444,10 +444,10 @@ func (target *resolvedTarget) catKeywords(ctx context.Context, name string, prop
 	if entry == nil {
 		return nil, svn.NewError(svn.ErrFSNotFound, name)
 	}
+	repositoryPath, _ := svnpath.URISkipAncestor(target.repositoryRoot, target.url)
 	return props.ParseKeywords(spec, props.KeywordContext{
-		Author: entry.LastAuthor, Basename: path.Base(target.url), Date: entry.Time, Revision: entry.CreatedRev,
-		Path:    strings.TrimPrefix(strings.TrimPrefix(target.url, target.repositoryRoot), "/"),
-		RootURL: target.repositoryRoot, URL: target.url,
+		Author: entry.LastAuthor, Basename: path.Base(repositoryPath), Date: entry.Time, Revision: entry.CreatedRev,
+		Path: repositoryPath, RootURL: target.repositoryRoot, URL: target.url,
 	}), nil
 }
 
@@ -897,6 +897,7 @@ func regularProps(properties svn.Props) svn.Props {
 }
 
 // WalkTargets visits a versioned target and its descendants within depth.
+// The URL of a descendant with an '@' ends with an empty peg revision.
 func (client *Client) WalkTargets(ctx context.Context, value string, revision svn.Revision, depth svn.Depth, visit func(string) error) error {
 	if visit == nil {
 		return svn.NewError(svn.ErrIncorrectParams, "nil target callback")
@@ -924,7 +925,12 @@ func (client *Client) WalkTargets(ctx context.Context, value string, revision sv
 	if err := visit(value); err != nil {
 		return err
 	}
-	return client.List(ctx, value, ListOptions{InfoOptions: InfoOptions{Revision: revision}, Depth: depth}, func(entry ListEntry) error { return visit(entry.URL) })
+	return client.List(ctx, value, ListOptions{InfoOptions: InfoOptions{Revision: revision}, Depth: depth}, func(entry ListEntry) error {
+		if strings.Contains(entry.URL, "@") {
+			return visit(entry.URL + "@") // no peg revision
+		}
+		return visit(entry.URL)
+	})
 }
 
 // InheritedProperties returns ancestor properties from the root down, with
