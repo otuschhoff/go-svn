@@ -86,6 +86,8 @@ func (cmd *command) notify(event notify.Notify) {
 		fmt.Fprintf(cmd.stdout, "\nFetching external item into '%s':\n", event.Path)
 	case notify.ActionExternalEnd:
 		cmd.printExternalEnd(event)
+	case notify.ActionUpdateCompleted:
+		cmd.printExported(event.Revision)
 	case notify.ActionExternalRemoved:
 		cmd.updateChanged = true
 		fmt.Fprintf(cmd.stdout, "Removed external '%s'\n", event.Path)
@@ -160,14 +162,31 @@ func (cmd *command) notifyPath(path string) string {
 
 func (cmd *command) warnExternal(event notify.Notify) {
 	code := errorCode(event.Error)
-	if code != int(svn.ErrWCBadPath) && code != int(svn.ErrWCPathFound) {
+	if cmd.exporting {
+		defer fmt.Fprintln(cmd.stdout)
+	} else if code != int(svn.ErrWCBadPath) && code != int(svn.ErrWCPathFound) {
 		fmt.Fprintf(cmd.stderr, "%s: warning: W205011: Error handling externals definition for '%s':\n", diagnosticName(), event.Path)
 	}
 	fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), code, errorText(event.Error))
 }
 
+// printExported reports the end of an export. The other commands print their own line.
+func (cmd *command) printExported(revision svn.Revnum) {
+	switch {
+	case !cmd.exporting:
+	case revision.IsValid():
+		fmt.Fprintf(cmd.stdout, "Exported revision %d.\n", revision)
+	default:
+		fmt.Fprintln(cmd.stdout, "Export complete.")
+	}
+}
+
 func (cmd *command) printExternalEnd(event notify.Notify) {
 	switch {
+	case cmd.exporting && event.Revision.IsValid():
+		fmt.Fprintf(cmd.stdout, "Exported external at revision %d.\n\n", event.Revision)
+	case cmd.exporting:
+		fmt.Fprint(cmd.stdout, "External export complete.\n\n")
 	case event.Copied:
 		fmt.Fprintf(cmd.stdout, "Checked out external at revision %d.\n\n", event.Revision)
 	case cmd.updateChanged:

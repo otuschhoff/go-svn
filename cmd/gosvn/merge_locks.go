@@ -169,7 +169,8 @@ func (cmd *command) export(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	rev, err := cmd.client.Export(ctx, flags.Arg(0), destination, client.ExportOptions{
+	cmd.exporting = true
+	_, err = cmd.client.Export(ctx, flags.Arg(0), destination, client.ExportOptions{
 		Depth:           depth,
 		InfoOptions:     client.InfoOptions{Revision: parsed},
 		Force:           *force,
@@ -177,18 +178,10 @@ func (cmd *command) export(ctx context.Context, args []string) error {
 		NativeEOL:       *native,
 		IgnoreKeywords:  *ignoreKeywords,
 	})
-	if errors.Is(err, os.ErrExist) {
-		return svn.NewError(svn.ErrAPRExist, fmt.Sprintf("Can't create directory '%s': File exists", destination))
+	if errors.Is(err, svn.ErrWCObstructedUpdate) && !*force {
+		return svn.Wrap(svn.ErrWCObstructedUpdate, "Destination directory exists; please remove the directory or use --force to overwrite", err)
 	}
-	if err != nil {
-		return fmt.Errorf("export: %w", err)
-	}
-	if rev.IsValid() && isURL(flags.Arg(0)) {
-		fmt.Fprintf(cmd.stdout, "Exported revision %d.\n", rev)
-	} else {
-		fmt.Fprintln(cmd.stdout, "Export complete.")
-	}
-	return nil
+	return err
 }
 
 func (cmd *command) importPath(ctx context.Context, args []string) error {

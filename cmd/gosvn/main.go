@@ -38,6 +38,7 @@ type command struct {
 	copyToURL        bool // the commit copies working copy nodes
 	commitBase       string
 	updateChanged    bool
+	exporting        bool
 	shallowCopyDepth svn.Depth
 	answers          *bufio.Reader // stdin of the conflict resolver, which can run again after a merge
 }

@@ -62,13 +62,16 @@ func (client *Client) Export(ctx context.Context, source, destination string, op
 		return svn.InvalidRevnum, err
 	}
 	if kind == svn.NodeNone {
-		return svn.InvalidRevnum, svn.NewError(svn.ErrFSNotFound, source)
+		return svn.InvalidRevnum, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' doesn't exist", source))
 	}
 	if kind == svn.NodeFile {
+		if err = client.exportTargetFile(ctx, target, destination, options); err == nil {
+			client.notifyExported(destination, svn.InvalidRevnum)
+		}
 		// File exports have no update editor to supply a completion revision.
-		return svn.InvalidRevnum, client.exportTargetFile(ctx, target, destination, options)
+		return svn.InvalidRevnum, err
 	}
-	if mkdirErr := makeExportDirectory(destination, options.Force); mkdirErr != nil {
+	if mkdirErr := makeExportRoot(destination, options.Force); mkdirErr != nil {
 		return svn.InvalidRevnum, mkdirErr
 	}
 	exportRoot, err := os.OpenRoot(destination)
@@ -76,10 +79,17 @@ func (client *Client) Export(ctx context.Context, source, destination string, op
 		return svn.InvalidRevnum, fmt.Errorf("open export root: %w", err)
 	}
 	defer func() { _ = exportRoot.Close() }()
-	if expErr := client.exportRepositoryNode(ctx, target, "", exportRoot, ".", destination, kind, options, make(map[string]bool)); expErr != nil {
+	expErr := client.exportRepositoryNode(ctx, target, "", exportRoot, ".", destination, kind, options, make(map[string]bool))
+	if expErr != nil && !errors.Is(expErr, svn.ErrCLErrorProcessingExternals) {
 		return svn.InvalidRevnum, expErr
 	}
-	return target.revision, nil
+	client.notifyExported(destination, target.revision)
+	return target.revision, expErr
+}
+
+// notifyExported reports the end of an export. A file or working copy has no revision.
+func (client *Client) notifyExported(destination string, revision svn.Revnum) {
+	client.notify(notify.Notify{Action: notify.ActionUpdateCompleted, Path: destination, Revision: revision})
 }
 
 const exportDirMode os.FileMode = 0o755
@@ -90,6 +100,9 @@ func (client *Client) exportTargetFile(ctx context.Context, target *resolvedTarg
 		return fmt.Errorf("parse export target URL: %w", err)
 	}
 	destination = exportFileDestination(destination, path.Base(u.Path))
+	if err = checkExportFile(destination, options.Force); err != nil {
+		return err
+	}
 	parentDir := filepath.Dir(destination)
 	if mkdirErr := os.MkdirAll(parentDir, exportDirMode); mkdirErr != nil {
 		return fmt.Errorf("create export parent directory: %w", mkdirErr)
@@ -158,15 +171,20 @@ func (client *Client) exportRepositoryDir(ctx context.Context, target *resolvedT
 	if limited || options.IgnoreExternals {
 		return nil
 	}
+	options.Force = true // like svn_client__export_externals
+	var failed error
 	for _, ext := range editor.externals {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := client.exportRepositoryExternals(ctx, target, ext.nodeURL, ext.raw, exportRoot, ext.relDest, ext.displayDest, options, visited); err != nil {
+		err := client.exportRepositoryExternals(ctx, target, ext.nodeURL, ext.raw, exportRoot, ext.relDest, ext.displayDest, options, visited)
+		if errors.Is(err, svn.ErrCLErrorProcessingExternals) {
+			failed = err
+		} else if err != nil {
 			return err
 		}
 	}
-	return nil
+	return failed
 }
 
 type pendingExportExternal struct {
@@ -498,18 +516,32 @@ func (client *Client) exportRepositoryExternals(ctx context.Context, target *res
 	if err != nil {
 		return err
 	}
+	var failed error
 	for _, definition := range definitions {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := client.exportSingleExternal(ctx, target.repositoryRoot, definingURL, definition, exportRoot, relDest, displayDest, options, visited); err != nil {
+		localDisplay := filepath.Join(displayDest, filepath.FromSlash(definition.LocalPath))
+		if !filepath.IsLocal(filepath.FromSlash(definition.LocalPath)) {
+			return svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("Path '%s' is not in the working copy", localDisplay))
+		}
+		client.notify(notify.Notify{Action: notify.ActionExternalBegin, Path: localDisplay})
+		err := client.exportSingleExternal(ctx, target.repositoryRoot, definingURL, definition, exportRoot, relDest, localDisplay, options, visited)
+		switch {
+		case err == nil:
+		case errors.Is(err, svn.ErrCLErrorProcessingExternals): // reported below
+			failed = err
+		case ctx.Err() != nil || errors.Is(err, svn.ErrClientCycleDetected):
 			return err
+		default:
+			client.notify(notify.Notify{Action: notify.ActionFailedExternal, Path: localDisplay, Error: err})
+			failed = svn.NewError(svn.ErrCLErrorProcessingExternals, "Failure occurred processing one or more externals definitions")
 		}
 	}
-	return nil
+	return failed
 }
 
-func (client *Client) exportSingleExternal(ctx context.Context, repositoryRoot, definingURL string, definition wc.ExternalDefinition, exportRoot *os.Root, relDest, displayDest string, options ExportOptions, visited map[string]bool) error {
+func (client *Client) exportSingleExternal(ctx context.Context, repositoryRoot, definingURL string, definition wc.ExternalDefinition, exportRoot *os.Root, relDest, localDisplay string, options ExportOptions, visited map[string]bool) error {
 	externalURL, err := resolveExportExternalURL(repositoryRoot, definingURL, definition.URL)
 	if err != nil {
 		return err
@@ -538,9 +570,20 @@ func (client *Client) exportSingleExternal(ctx context.Context, repositoryRoot, 
 	if err != nil {
 		return err
 	}
+	if kind == svn.NodeNone {
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' doesn't exist", resolved.url))
+	}
 	localRel := filepath.Join(relDest, filepath.FromSlash(definition.LocalPath))
-	localDisplay := filepath.Join(displayDest, filepath.FromSlash(definition.LocalPath))
-	return client.exportRepositoryNode(ctx, resolved, "", exportRoot, localRel, localDisplay, kind, options, visited)
+	err = client.exportRepositoryNode(ctx, resolved, "", exportRoot, localRel, localDisplay, kind, options, visited)
+	if err != nil && !errors.Is(err, svn.ErrCLErrorProcessingExternals) {
+		return err
+	}
+	event := notify.Notify{Action: notify.ActionExternalEnd, Path: localDisplay, Revision: resolved.revision}
+	if kind == svn.NodeFile {
+		event.Revision = svn.InvalidRevnum
+	}
+	client.notify(event)
+	return err
 }
 
 func (client *Client) exportRepositoryFile(ctx context.Context, target *resolvedTarget, repositoryPath, nodeURL string, exportRoot *os.Root, relDest, displayDest string, kind svn.NodeKind, parentCreated bool, options ExportOptions) error {
@@ -708,6 +751,34 @@ func makeExportDirInRoot(exportRoot *os.Root, relDest string, force bool) error 
 	return nil
 }
 
+// makeExportRoot creates the directory for an export of a URL (export.c: open_root_internal).
+func makeExportRoot(destination string, force bool) error {
+	st, err := os.Lstat(destination)
+	switch {
+	case err != nil:
+		return makeExportDirectory(destination, force)
+	case !st.IsDir():
+		return svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' exists and is not a directory", destination))
+	case !force:
+		return svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("'%s' already exists", destination))
+	}
+	return nil
+}
+
+// checkExportFile refuses to replace a directory, and without force anything else.
+func checkExportFile(destination string, force bool) error {
+	st, err := os.Lstat(destination)
+	switch {
+	case err != nil:
+		return nil //nolint:nilerr // creating the file reports other problems
+	case st.IsDir():
+		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Destination '%s' exists. Cannot overwrite directory with non-directory", destination))
+	case !force:
+		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Destination file '%s' exists, and will not be overwritten unless forced", destination))
+	}
+	return nil
+}
+
 func makeExportDirectory(destination string, force bool) error {
 	if force {
 		if st, err := os.Lstat(destination); err == nil && !st.IsDir() {
@@ -721,7 +792,11 @@ func makeExportDirectory(destination string, force bool) error {
 	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil { //nolint:gosec // exported directory respects user umask
 		return fmt.Errorf("create export parent directory: %w", err)
 	}
-	if err := os.Mkdir(destination, 0o755); err != nil { //nolint:gosec // exported directory respects user umask
+	err := os.Mkdir(destination, 0o755) //nolint:gosec // exported directory respects user umask
+	if errors.Is(err, os.ErrExist) {
+		return svn.Wrap(svn.ErrAPRExist, "Destination directory exists, and will not be overwritten unless forced", svn.NewError(svn.ErrAPRExist, fmt.Sprintf("Can't create directory '%s': File exists", destination)))
+	}
+	if err != nil {
 		return fmt.Errorf("create export directory: %w", err)
 	}
 	return nil
@@ -745,26 +820,41 @@ type workingExporter struct {
 
 // export.c:export_node. Never export unversioned files from disk.
 func (client *Client) exportWorkingTree(ctx context.Context, db *wc.Database, root *wc.Info, destination string, options ExportOptions) error {
+	name := destination
+	destination, err := filepath.Abs(destination)
+	if err != nil {
+		return fmt.Errorf("export destination: %w", err)
+	}
 	depth := svn.DepthInfinity
 	if options.Depth != nil && *options.Depth != svn.DepthUnknown {
 		depth = *options.Depth
 	}
 	if root.Kind == svn.NodeFile {
 		destination = exportFileDestination(destination, filepath.Base(root.Path))
+		if err = checkExportFile(destination, options.Force); err != nil {
+			return err
+		}
 	}
 	e := &workingExporter{client: client, db: db, root: root.Path, destination: destination, options: options}
-	err := db.WalkInfo(ctx, root.Path, depth, func(node *wc.Info) error { return e.node(ctx, node) })
-	if err != nil || options.IgnoreExternals || depth != svn.DepthInfinity || root.Kind != svn.NodeDir {
+	if err = db.WalkInfo(ctx, root.Path, depth, func(node *wc.Info) error { return e.node(ctx, node) }); err != nil {
 		return err
 	}
-	externals, err := db.Externals(ctx)
+	if !options.IgnoreExternals && root.Kind == svn.NodeDir {
+		e.options.Force = true // like svn_client_export5
+		if err = e.externals(ctx); err != nil {
+			return err
+		}
+	}
+	client.notifyExported(name, svn.InvalidRevnum)
+	return nil
+}
+
+func (e *workingExporter) externals(ctx context.Context) error {
+	externals, err := e.db.Externals(ctx)
 	if err != nil {
 		return err
 	}
 	for _, ext := range externals {
-		if ext.Kind != svn.NodeDir {
-			continue
-		}
 		if err := e.external(ctx, ext); err != nil {
 			return err
 		}
@@ -773,12 +863,15 @@ func (client *Client) exportWorkingTree(ctx context.Context, db *wc.Database, ro
 }
 
 func (e *workingExporter) node(ctx context.Context, node *wc.Info) error {
-	if node.Schedule == wc.ScheduleDelete || node.Presence != wc.PresenceNormal || e.options.IgnoreExternals && node.FileExternal {
+	if node.Schedule == wc.ScheduleDelete || node.Presence != wc.PresenceNormal {
 		return nil
 	}
 	rel, err := filepath.Rel(e.root, node.Path)
 	if err != nil {
 		return fmt.Errorf("export path: %w", err)
+	}
+	if node.FileExternal && rel != "." { // exported with the other externals
+		return nil
 	}
 	out := filepath.Join(e.destination, rel)
 	stat, err := os.Lstat(node.Path)
@@ -843,6 +936,16 @@ func (e *workingExporter) external(ctx context.Context, ext wc.External) error {
 	if !filepath.IsLocal(rel) || rel == "." {
 		return nil
 	}
+	if ext.Kind == svn.NodeFile {
+		info, infoErr := e.db.Info(ctx, src)
+		if errors.Is(infoErr, svn.ErrWCPathNotFound) {
+			return nil
+		}
+		if infoErr != nil {
+			return infoErr
+		}
+		return e.exportExternal(ctx, e.db, info, rel)
+	}
 	nested, err := wc.Open(ctx, src, wc.Options{Callbacks: e.client.Callbacks})
 	if errors.Is(err, svn.ErrWCNotWorkingCopy) {
 		return nil
@@ -858,7 +961,16 @@ func (e *workingExporter) external(ctx context.Context, ext wc.External) error {
 	if err != nil {
 		return err
 	}
-	return e.client.exportWorkingTree(ctx, nested, info, filepath.Join(e.destination, rel), e.options)
+	return e.exportExternal(ctx, nested, info, rel)
+}
+
+func (e *workingExporter) exportExternal(ctx context.Context, db *wc.Database, info *wc.Info, rel string) error {
+	destination := filepath.Join(e.destination, rel)
+	// The depth of the export can leave out the parent.
+	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil { //nolint:gosec // exported directory respects user umask
+		return fmt.Errorf("create export directory: %w", err)
+	}
+	return e.client.exportWorkingTree(ctx, db, info, destination, e.options)
 }
 
 func resolveExportExternalURL(repositoryRoot, definingURL, value string) (string, error) {
