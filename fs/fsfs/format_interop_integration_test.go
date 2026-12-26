@@ -77,6 +77,12 @@ func TestFSFSApacheVerifyAndPackInterop(t *testing.T) {
 				t.Fatalf("svnadmin verify (pre-pack) failed: %v\n%s", vErr, out)
 			}
 
+			// Close before invoking svnadmin pack so cached loose-revision file
+			// handles are released deterministically (required on Windows).
+			if err = filesystem.Close(); err != nil {
+				t.Fatalf("close filesystem before pack: %v", err)
+			}
+
 			// 2. Apache svnadmin pack.
 			if out, pErr := exec.CommandContext(ctx, svnadmin, "pack", dir).CombinedOutput(); pErr != nil { //nolint:gosec // integration test invokes local svnadmin
 				t.Fatalf("svnadmin pack failed: %v\n%s", pErr, out)
@@ -87,6 +93,11 @@ func TestFSFSApacheVerifyAndPackInterop(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open packed repo: %v", err)
 			}
+			t.Cleanup(func() {
+				if closeErr := reopened.Close(); closeErr != nil {
+					t.Errorf("close reopened FSFS: %v", closeErr)
+				}
+			})
 			headRoot, err := reopened.RevisionRoot(ctx, 5)
 			if err != nil {
 				t.Fatal(err)

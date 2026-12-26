@@ -12,6 +12,8 @@ on:
         default: basic_tests.py commit_tests.py update_tests.py lock_tests.py prop_tests.py log_tests.py copy_tests.py stat_tests.py diff_tests.py switch_tests.py authz_tests.py
         required: true
   schedule:
+    # Daily 02:00 UTC high-seed oracle stress & fuzz smoke.
+    - cron: '0 2 * * *'
     # Weekly Sunday 03:00 UTC parity check against Apache's official cmdline suite.
     - cron: '0 3 * * 0'
 
@@ -21,6 +23,7 @@ permissions:
 jobs:
   apache-cmdline:
     name: Apache cmdline vs gosvn-httpd (disable-v2=${{ matrix.disable_v2 }})
+    if: github.event_name != 'schedule' || github.event.schedule == '0 3 * * 0'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -123,6 +126,7 @@ jobs:
 
   apache-cmdline-svnserve:
     name: Apache cmdline vs gosvnserve (svn://)
+    if: github.event_name != 'schedule' || github.event.schedule == '0 3 * * 0'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -180,6 +184,7 @@ jobs:
           CMDLINE_DIR="$RUNNER_TEMP/subversion/subversion/tests/cmdline"
           mkdir -p "$CMDLINE_DIR/svn-test-work/repositories" "$CMDLINE_DIR/svn-test-work/local_tmp"
           "$RUNNER_TEMP/gosvnserve" \
+            -d \
             --listen-host 127.0.0.1 \
             --listen-port 13690 \
             -r "$CMDLINE_DIR" \
@@ -218,6 +223,6 @@ jobs:
         env:
           GOSVN_ORACLE_SEEDS: "25"
         run: |
-          CGO_ENABLED=0 go test -tags integration -v -timeout 20m -run '^TestOracle' ./server/dav ./server/svnproto ./svnsync ./fs/fsfs
+          CGO_ENABLED=0 go test -tags integration -v -timeout 20m -run '^(TestOracle|TestFSFSApacheVerifyAndPackInterop)' ./server/dav ./server/svnproto ./svnsync ./fs/fsfs
           CGO_ENABLED=0 go test -run '^$' -fuzz='^FuzzDAVHandler$' -fuzztime=20s ./server/dav
           CGO_ENABLED=0 go test -run '^$' -fuzz='^FuzzDAVControlXML$' -fuzztime=20s ./server/dav
