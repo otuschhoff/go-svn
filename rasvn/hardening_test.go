@@ -432,6 +432,30 @@ func assertEncoderBufferZeroed(t *testing.T, enc *Encoder) {
 	}
 }
 
+type partialThenRecoveringStream struct {
+	written    bytes.Buffer
+	writeCalls int
+	closed     bool
+}
+
+func (*partialThenRecoveringStream) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (s *partialThenRecoveringStream) Write(p []byte) (int, error) {
+	s.writeCalls++
+	if s.writeCalls == 1 {
+		n := min(len(p), 3)
+		_, _ = s.written.Write(p[:n])
+		return n, io.ErrShortWrite
+	}
+	_, _ = s.written.Write(p)
+	return len(p), nil
+}
+
+func (s *partialThenRecoveringStream) Close() error {
+	s.closed = true
+	return nil
+}
+
 func TestSASLExchangeScrubsEncoderBuffer(t *testing.T) {
 	t.Parallel()
 	creds := &auth.Credentials{Kind: auth.Simple, Username: "alice", Password: "super-secret-password"}
@@ -493,6 +517,29 @@ func TestSASLExchangeScrubsEncoderBuffer(t *testing.T) {
 			t.Fatal("exchangeCredentials(PLAIN, failing writer) = nil, want error")
 		}
 		assertEncoderBufferZeroed(t, conn.writer)
+	})
+
+	t.Run("partial_write_closes_stream_before_reuse", func(t *testing.T) {
+		t.Parallel()
+		stream := &partialThenRecoveringStream{}
+		conn := newConnection(stream, nil, creds.Username, creds.Password, false)
+		retry, err := conn.exchangeCredentials(false, creds)
+		if retry || !errors.Is(err, io.ErrShortWrite) {
+			t.Fatalf("exchangeCredentials(partial write) = (retry=%t, err=%v), want (false, ErrShortWrite)", retry, err)
+		}
+		assertEncoderBufferZeroed(t, conn.writer)
+		if !stream.closed {
+			t.Fatal("stream was not closed after partial SASL write failure")
+		}
+		// Even though the underlying writer would succeed on a second Write,
+		// subsequent commands must fail with ErrRASvnConnectionClosed instead
+		// of appending to the incomplete authentication frame.
+		if _, cmdErr := conn.command(t.Context(), "get-latest-rev"); !errors.Is(cmdErr, svn.ErrRASvnConnectionClosed) {
+			t.Fatalf("subsequent command after partial SASL write = %v, want ErrRASvnConnectionClosed", cmdErr)
+		}
+		if stream.writeCalls != 1 {
+			t.Fatalf("stream.writeCalls = %d, want 1 (no bytes appended after partial write)", stream.writeCalls)
+		}
 	})
 }
 

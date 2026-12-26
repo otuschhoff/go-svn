@@ -104,7 +104,17 @@ func (conn *connection) authBaton(serverRealm string) auth.Baton {
 }
 
 func (conn *connection) exchangeCredentials(cram bool, credentials *auth.Credentials) (bool, error) {
-	defer conn.writer.scrubBuffer()
+	var retry bool
+	var err error
+	defer func() {
+		if (err != nil && !retry) || (conn.writer != nil && conn.writer.writer != nil && conn.writer.writer.Buffered() > 0) {
+			// A failed SASL write/read can leave an incomplete frame on the
+			// wire; close the stream before scrubbing pending bytes so a later
+			// command cannot append to a desynchronized connection.
+			_ = conn.closeStream()
+		}
+		conn.writer.scrubBuffer()
+	}()
 	if !cram {
 		raw := make([]byte, 0, len(credentials.Username)+len(credentials.Password)+2)
 		raw = append(raw, 0)
@@ -114,9 +124,10 @@ func (conn *connection) exchangeCredentials(cram bool, credentials *auth.Credent
 		encoded := base64.StdEncoding.AppendEncode(nil, raw)
 		clear(raw)
 		defer clear(encoded)
-		return conn.exchangeSASL(saslMechPlain, encoded, nil)
+		retry, err = conn.exchangeSASL(saslMechPlain, encoded, nil)
+		return retry, err
 	}
-	return conn.exchangeSASL(saslMechCRAMMD5, nil, func(token []byte) []byte {
+	retry, err = conn.exchangeSASL(saslMechCRAMMD5, nil, func(token []byte) []byte {
 		key := []byte(credentials.Password)
 		mac := hmac.New(md5.New, key)
 		clear(key)
@@ -132,6 +143,7 @@ func (conn *connection) exchangeCredentials(cram bool, credentials *auth.Credent
 		clear(hexBuf[:])
 		return reply
 	})
+	return retry, err
 }
 
 func (conn *connection) credentials(ctx context.Context, baton *auth.Baton, realm string) (*auth.Credentials, error) {
