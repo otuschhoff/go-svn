@@ -50,7 +50,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           go test -shuffle=on -timeout 20m -coverprofile=coverage.out ./...
           {
@@ -60,9 +60,9 @@ jobs:
             go tool cover -func=coverage.out | tail -n 1
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
-            git fetch --no-tags --depth=1 origin "$BASE_REF" || true
-            changed="$(git diff --name-only "origin/$BASE_REF" HEAD -- '*.go' ':!*_test.go' 2>/dev/null || true)"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA" || true
+            changed="$(git diff --name-only "$BASE_SHA" HEAD -- '*.go' ':!*_test.go' 2>/dev/null || true)"
             if [ -n "$changed" ]; then
               module="$(go list -m)"
               diff_cov="$(go tool cover -func=coverage.out | awk -v mod="$module/" -v files="$changed" '
