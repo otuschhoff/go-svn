@@ -83,17 +83,32 @@ Tests using these comparators:
 - **`server/svnproto/oracle_integration_test.go` (`TestOracleSvnserveParity`)**:
   reuses the same canonical equivalence engine to compare `gosvnserve` (`svn://`)
   against Apache `svnserve`.
+- **`server/dav/oracle_tls_integration_test.go` (`TestOracleTLSParity`)**:
+  verifies HTTPS (TLS) checkout, commit, status, and canonical dump parity
+  against Apache `httpd` + `mod_dav_svn`.
+- **`svnsync/oracle_integration_test.go` (`TestOracleSvnsyncParity`)**:
+  mirrors `basic.dump` and `mergeinfo.dump` via both `svnsync.Mirror` and
+  Apache's `svnsync` CLI, asserting canonical dump equality and `svnadmin verify`.
+- **`fs/fsfs/format_interop_integration_test.go` (`TestFSFSApacheVerifyAndPackInterop`)**:
+  verifies Apache `svnadmin verify` and `svnadmin pack` interop across FSFS
+  formats `4`/`6`/`7`/`8` and `none`/`zlib`/`lz4` compression.
+- **Zero-allocation regression guards** (`delta/alloc_test.go`, `svn/path/alloc_test.go`):
+  `testing.AllocsPerRun` budgets (`//go:build !race`) enforcing 0 allocs/op on
+  hot helpers.
 
 ```sh
 # Run all differential oracle tests (requires httpd + mod_dav_svn.so or GOSVN_DOCKER=1)
-GOSVN_ORACLE_SEEDS=10 go test -tags integration -v -run 'TestOracle' ./server/dav ./server/svnproto
+GOSVN_ORACLE_SEEDS=10 go test -tags integration -v -run 'TestOracle|TestFSFSApacheVerifyAndPackInterop' ./server/dav ./server/svnproto ./svnsync ./fs/fsfs
 ```
 
-## 5. Apache Subversion's Official `cmdline` Suite (`.github/workflows/apache-cmdline.yml`)
+## 5. Apache Subversion's Official `cmdline` Suite & Nightly Stress (`.github/workflows/apache-cmdline.yml`)
 
-Manual (`workflow_dispatch`) and weekly scheduled GitHub Actions workflow that
-compiles Apache's `entries-dump` and `atomic-ra-revprop-change` test helpers
-and runs `subversion/tests/cmdline/*_tests.py` across a `disable-v2: [false, true]`
-(`HTTPv2` + `HTTPv1`) matrix against a live `gosvn-httpd` instance mounted at
-`/svn-test-work/repositories`, `/svn-test-work/local_tmp/repos`, and
-`/svn-test-work/local_tmp/trojan`.
+Manual (`workflow_dispatch`) and weekly scheduled GitHub Actions workflow with
+three jobs:
+1. `apache-cmdline`: compiles `entries-dump`, `atomic-ra-revprop-change`, and
+   `wc-lock-tester`, and runs `subversion/tests/cmdline/*_tests.py` across a
+   `disable-v2: [false, true]` (`HTTPv2` + `HTTPv1`) matrix against `gosvn-httpd`.
+2. `apache-cmdline-svnserve`: runs the same Apache `cmdline` suites against
+   `gosvnserve` (`svn://`).
+3. `nightly-oracle-stress`: runs `GOSVN_ORACLE_SEEDS=25` across all differential
+   oracle packages plus 20s `FuzzDAVHandler` / `FuzzDAVControlXML` smoke runs.
