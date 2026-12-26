@@ -144,3 +144,314 @@ func TestHoldsOnlyCancellation(t *testing.T) {
 		t.Fatalf("got %v, want the bare context error", err)
 	}
 }
+
+func TestCollectExternalsClearsNonNormalOrReplacedDefiningNodes(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	// Seed four defining nodes: normal dir (kept), excluded dir (cleared),
+	// dir replaced by a file (cleared), and locally deleted dir (cleared).
+	for _, stmt := range []string{
+		`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties) VALUES (1,'keep',0,'',1,'keep',1,'normal','dir','(svn:externals 8 ^/a ext )')`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'excl',0,'',1,'excl',1,'excluded','dir')`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'file',0,'',1,'file',1,'normal','file')`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'del',0,'',1,'del',1,'normal','dir')`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,presence,kind) VALUES (1,'del',1,'','base-deleted','dir')`,
+	} {
+		if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	for _, def := range []string{"keep", "excl", "file", "del", "gone"} {
+		ext := External{
+			LocalPath:           def + "/ext",
+			ParentPath:          def,
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      def,
+			DefinitionReposPath: "a",
+		}
+		if err := db.RegisterExternal(ctx, ext); err != nil {
+			t.Fatalf("RegisterExternal(%s): %v", def, err)
+		}
+	}
+
+	if err := db.RefreshExternals(ctx, db.RootPath()); err != nil {
+		t.Fatalf("RefreshExternals: %v", err)
+	}
+	got, err := db.Externals(ctx)
+	if err != nil {
+		t.Fatalf("Externals: %v", err)
+	}
+	if len(got) != 1 || got[0].LocalPath != "keep/ext" {
+		t.Fatalf("remaining externals = %+v, want only keep/ext", got)
+	}
+}
+
+func TestRemoveFileExternalPreservesNodeOnFailure(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	filePath := filepath.Join(db.RootPath(), "ext.txt")
+	if err := os.WriteFile(filePath, []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'ext.txt',0,'',1,'a/ext.txt',1,'normal','file',1,6)`,
+	} {
+		if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	ext := External{
+		LocalPath:           "ext.txt",
+		ParentPath:          "",
+		RepositoryID:        1,
+		Presence:            PresenceNormal,
+		Kind:                svn.NodeFile,
+		DefinitionPath:      "",
+		DefinitionReposPath: "a/ext.txt",
+	}
+	if err := db.RegisterExternal(ctx, ext); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancel before removal: transaction must roll back so NODES still tracks
+	// ext.txt and the file stays on disk for a clean retry.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := db.RemoveExternal(cancelCtx, ext, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RemoveExternal(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := db.Info(ctx, filePath); err != nil {
+		t.Fatalf("Info(ext.txt) after canceled removal = %v, want node preserved", err)
+	}
+	if _, err := os.Stat(filePath); err != nil {
+		t.Fatalf("ext.txt unexpectedly deleted on canceled removal: %v", err)
+	}
+
+	// Retry with a live context must now complete cleanly.
+	if err := db.RemoveExternal(ctx, ext, true); err != nil {
+		t.Fatalf("retry RemoveExternal = %v, want nil", err)
+	}
+	if _, err := os.Stat(filePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ext.txt still exists after retry removal: %v", err)
+	}
+	if _, err := db.Info(ctx, filePath); !errors.Is(err, svn.ErrWCPathNotFound) {
+		t.Fatalf("Info(ext.txt) after retry removal = %v, want ErrWCPathNotFound", err)
+	}
+}
+
+func TestRemoveFileExternalRollsBackOnUnlinkFailure(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	// Place a non-empty directory at the file-external path so os.Remove fails
+	// after the transactional DELETE statements have executed.
+	targetPath := filepath.Join(db.RootPath(), "obstructed.txt")
+	if err := os.MkdirAll(filepath.Join(targetPath, "child"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'obstructed.txt',0,'',1,'a/obstructed.txt',1,'normal','file',1,5)`,
+	} {
+		if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	ext := External{
+		LocalPath:           "obstructed.txt",
+		ParentPath:          "",
+		RepositoryID:        1,
+		Presence:            PresenceNormal,
+		Kind:                svn.NodeFile,
+		DefinitionPath:      "",
+		DefinitionReposPath: "a/obstructed.txt",
+	}
+	if err := db.RegisterExternal(ctx, ext); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.RemoveExternal(ctx, ext, true); err == nil {
+		t.Fatal("RemoveExternal(obstructed by non-empty dir) = nil, want error")
+	}
+	if _, err := db.Info(ctx, targetPath); err != nil {
+		t.Fatalf("Info(obstructed.txt) after failed unlink = %v, want NODES row preserved", err)
+	}
+
+	// Clear the obstruction and confirm retry completes cleanly.
+	if err := os.RemoveAll(targetPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RemoveExternal(ctx, ext, true); err != nil {
+		t.Fatalf("retry RemoveExternal = %v, want nil", err)
+	}
+	if _, err := db.Info(ctx, targetPath); !errors.Is(err, svn.ErrWCPathNotFound) {
+		t.Fatalf("Info(obstructed.txt) after retry = %v, want ErrWCPathNotFound", err)
+	}
+}
+
+func TestRemoveExternalUnderFileAncestorAndSymlinkGuard(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	replacement := filepath.Join(db.RootPath(), "replaced")
+	if err := os.WriteFile(replacement, []byte("keep me\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'replaced',0,'',1,'replaced',1,'normal','file')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'replaced/fext',0,'replaced',1,'a/fext',1,'normal','file',1,3)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'replaced/vendor/fext',0,'replaced/vendor',1,'a/fext',1,'normal','file',1,3)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []External{
+		{LocalPath: "replaced/dext", ParentPath: "replaced", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeDir, DefinitionPath: "replaced", DefinitionReposPath: "a"},
+		{LocalPath: "replaced/fext", ParentPath: "replaced", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeFile, DefinitionPath: "replaced", DefinitionReposPath: "a/fext"},
+		{LocalPath: "replaced/vendor/ext", ParentPath: "replaced/vendor", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeDir, DefinitionPath: "replaced", DefinitionReposPath: "a"},
+		{LocalPath: "replaced/vendor/fext", ParentPath: "replaced/vendor", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeFile, DefinitionPath: "replaced", DefinitionReposPath: "a/fext"},
+	} {
+		if err := db.RegisterExternal(ctx, ext); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.RemoveExternal(ctx, ext, false); err != nil {
+			t.Fatalf("RemoveExternal(%s) under file ancestor = %v, want nil", ext.LocalPath, err)
+		}
+	}
+	if got := string(testutil.ReadFile(t, replacement)); got != "keep me\n" {
+		t.Fatalf("replacement file contents = %q, want preserved", got)
+	}
+	if externals, err := db.Externals(ctx); err != nil || len(externals) != 0 {
+		t.Fatalf("Externals() = (%+v, %v), want empty", externals, err)
+	}
+
+	// Path-traversal and .svn components must be rejected even when an earlier
+	// prefix is missing or a regular file, so .svn/tmp cannot be touched.
+	svnTmp := filepath.Join(db.RootPath(), ".svn", "tmp")
+	if err := os.MkdirAll(svnTmp, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"missing/../.svn/tmp/item", "replaced/../.svn/tmp/item", "missing/.svn/item"} {
+		badExt := External{LocalPath: bad, ParentPath: "missing", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeDir, DefinitionPath: "", DefinitionReposPath: "a"}
+		if err := db.RemoveExternal(ctx, badExt, false); !errors.Is(err, svn.ErrBadFilename) {
+			t.Fatalf("RemoveExternal(%q) = %v, want ErrBadFilename", bad, err)
+		}
+	}
+	if _, err := os.Stat(svnTmp); err != nil {
+		t.Fatalf(".svn/tmp was unexpectedly affected: %v", err)
+	}
+
+	// Symlink ancestors must still be rejected with ErrWCObstructedUpdate.
+	if err := os.Symlink(t.TempDir(), filepath.Join(db.RootPath(), "link")); err == nil {
+		symExt := External{LocalPath: "link/ext", ParentPath: "link", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeDir, DefinitionPath: "link", DefinitionReposPath: "a"}
+		if err = db.RemoveExternal(ctx, symExt, false); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+			t.Fatalf("RemoveExternal(symlink ancestor) = %v, want ErrWCObstructedUpdate", err)
+		}
+	}
+}
+
+func TestRemoveFileExternalNotPresentPreservesUnversionedReplacement(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	if _, err := db.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+		t.Fatal(err)
+	}
+	// Present unversioned file with a not-present non-external node: must NOT unlink it.
+	unversioned := filepath.Join(db.RootPath(), "kept.txt")
+	if err := os.WriteFile(unversioned, []byte("user replacement\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'kept.txt',0,'',1,'kept.txt',1,'not-present','file')`); err != nil {
+		t.Fatal(err)
+	}
+	keptExt := External{LocalPath: "kept.txt", ParentPath: "", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeFile, DefinitionPath: "", DefinitionReposPath: "a/kept.txt"}
+	if err := db.RegisterExternal(ctx, keptExt); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RemoveExternal(ctx, keptExt, false); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+		t.Fatalf("RemoveExternal(not-present + unversioned file) = %v, want ErrWCObstructedUpdate", err)
+	}
+	if got := string(testutil.ReadFile(t, unversioned)); got != "user replacement\n" {
+		t.Fatalf("unversioned replacement file = %q, want preserved", got)
+	}
+
+	// Missing on disk with a not-present non-external node: safe to clear stale EXTERNALS row.
+	if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'absent.txt',0,'',1,'absent.txt',1,'not-present','file')`); err != nil {
+		t.Fatal(err)
+	}
+	absentExt := External{LocalPath: "absent.txt", ParentPath: "", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeFile, DefinitionPath: "", DefinitionReposPath: "a/absent.txt"}
+	if err := db.RegisterExternal(ctx, absentExt); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RemoveExternal(ctx, absentExt, false); err != nil {
+		t.Fatalf("RemoveExternal(not-present + missing) = %v, want nil", err)
+	}
+	externals, err := db.Externals(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range externals {
+		if ext.LocalPath == "absent.txt" {
+			t.Fatalf("stale absent.txt registration was not cleared: %+v", externals)
+		}
+	}
+}
+
+func TestRemoveEditedFileExternalDetachesAtomically(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	filePath := filepath.Join(db.RootPath(), "edited.txt")
+	if err := os.WriteFile(filePath, []byte("locally edited\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'edited.txt',0,'',1,'a/edited.txt',1,'normal','file',1,5)`,
+		`INSERT INTO ACTUAL_NODE (wc_id,local_relpath,parent_relpath,properties) VALUES (1,'edited.txt','','(k 1 v )')`,
+	} {
+		if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	ext := External{LocalPath: "edited.txt", ParentPath: "", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeFile, DefinitionPath: "", DefinitionReposPath: "a/edited.txt"}
+	if err := db.RegisterExternal(ctx, ext); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.RemoveExternal(ctx, ext, false); !errors.Is(err, svn.ErrWCLeftLocalMod) {
+		t.Fatalf("RemoveExternal(edited file) = %v, want ErrWCLeftLocalMod", err)
+	}
+	if got := string(testutil.ReadFile(t, filePath)); got != "locally edited\n" {
+		t.Fatalf("edited file contents = %q, want preserved", got)
+	}
+	if _, err := db.Info(ctx, filePath); !errors.Is(err, svn.ErrWCPathNotFound) {
+		t.Fatalf("Info(edited.txt) = %v, want ErrWCPathNotFound", err)
+	}
+	if externals, err := db.Externals(ctx); err != nil || len(externals) != 0 {
+		t.Fatalf("Externals() after edited file detach = (%+v, %v), want empty", externals, err)
+	}
+}

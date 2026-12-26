@@ -46,7 +46,7 @@ func TestDroppedExternals(t *testing.T) {
 	check("?       outer/new/ext\n", "st", "outer/new")
 
 	runCLI(t, "mkdir", "outer/gone")
-	if err := os.RemoveAll(filepath.Join("outer", "gone")); err != nil {
+	if err = os.RemoveAll(filepath.Join("outer", "gone")); err != nil {
 		t.Fatal(err)
 	}
 	check("Checked out revision 2.\n", "co", url+"/a", "outer/gone")
@@ -55,13 +55,13 @@ func TestDroppedExternals(t *testing.T) {
 	lock := func(rel ...string) {
 		t.Helper()
 		parts := append(append([]string(nil), rel...), ".svn", "wc.db")
-		db, err := sql.Open("sqlite", filepath.Join(parts...))
-		if err != nil {
-			t.Fatal(err)
+		db, openErr := sql.Open("sqlite", filepath.Join(parts...))
+		if openErr != nil {
+			t.Fatal(openErr)
 		}
-		_, err = db.ExecContext(t.Context(), "INSERT INTO WC_LOCK VALUES(1,'',-1)")
-		if closeErr := db.Close(); err != nil || closeErr != nil {
-			t.Fatal(err, closeErr)
+		_, openErr = db.ExecContext(t.Context(), "INSERT INTO WC_LOCK VALUES(1,'',-1)")
+		if closeErr := db.Close(); openErr != nil || closeErr != nil {
+			t.Fatal(openErr, closeErr)
 		}
 	}
 	lock("w", "l", "ext")
@@ -128,4 +128,60 @@ func TestDroppedExternals(t *testing.T) {
 	runCLI(t, "cleanup", "c/ext/d/in")
 	check("Updating 'c':\n\nFetching external item into 'c/ext':\nRemoved external 'c/ext/d/in'\nUpdated external to revision 9.\n\nAt revision 9.\n", "up", "c")
 	check("", "st", "c/ext")
+
+	// Excluding a defining directory while a multi-component external
+	// (vendor/ext) is locked still excludes w/e, keeps the registration until
+	// cleanup, and removes the external plus empty intermediate/excluded
+	// directories on the next update (matching svn 1.15.0).
+	runCLI(t, "mkdir", "-mx", url+"/e")
+	runCLI(t, "up", "w")
+	runCLI(t, "ps", "svn:externals", "^/a vendor/ext", "w/e")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "w")
+	lock("w", "e", "vendor", "ext")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"--non-interactive", "up", "--set-depth", "exclude", "w/e"}, strings.NewReader(""), &stdout, &stderr); code != 1 ||
+		!strings.Contains(filepath.ToSlash(stdout.String()), "D    w/e\n") ||
+		!strings.Contains(stderr.String(), "warning: W205011: Error handling externals definition for '"+filepath.FromSlash("w/e/vendor/ext")+"':\n") ||
+		!strings.Contains(stderr.String(), "warning: W155004:") {
+		t.Errorf("exclude w/e: %d\n%s\n%s", code, stdout.String(), stderr.String())
+	}
+	runCLI(t, "cleanup", "w/e/vendor/ext")
+	check("Updating 'w':\nRemoved external 'w/e/vendor/ext'\nUpdated to revision 11.\n", "up", "w")
+	check("", "st", "w")
+	if _, statErr := os.Lstat(filepath.Join("w", "e")); !os.IsNotExist(statErr) {
+		t.Errorf("excluded parent dir w/e still exists: %v", statErr)
+	}
+
+	// Matching Apache svn 1.15.0 (libsvn_client/externals.c): `--keep-local`
+	// only prevents `svn delete` itself from removing the tree; a subsequent
+	// `svn up` reconciles EXTERNALS against active normal directories, so:
+	// - a clean external is removed and its now-empty deleted parent pruned;
+	// - a locally modified external is preserved as unversioned ("Left local
+	//   modifications") and its non-empty deleted parent stays on disk.
+	runCLI(t, "mkdir", "-mx", url+"/k", url+"/km")
+	runCLI(t, "up", "w")
+	runCLI(t, "ps", "svn:externals", "^/a ext", "w/k")
+	runCLI(t, "ps", "svn:externals", "^/a ext", "w/km")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "w")
+	if err = os.WriteFile(filepath.Join("w", "km", "ext", "dirty.txt"), []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "rm", "--keep-local", "w/k", "w/km")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"--non-interactive", "up", "w"}, strings.NewReader(""), &stdout, &stderr); code != 0 ||
+		!strings.Contains(filepath.ToSlash(stdout.String()), "Removed external 'w/k/ext'\n") ||
+		!strings.Contains(filepath.ToSlash(stdout.String()), "Left local modifications as 'w/km/ext'\n") {
+		t.Errorf("up after delete --keep-local: %d\n%s\n%s", code, stdout.String(), stderr.String())
+	}
+	check("D       w/k\nD       w/km\n?       w/km/ext\n", "st", "w")
+	if _, statErr := os.Lstat(filepath.Join("w", "k")); !os.IsNotExist(statErr) {
+		t.Errorf("deleted parent dir w/k still exists after clean external removal: %v", statErr)
+	}
+	if got, readErr := os.ReadFile(filepath.Join("w", "km", "ext", "dirty.txt")); readErr != nil || string(got) != "keep\n" {
+		t.Errorf("modified external file under w/km/ext = (%q, %v), want preserved", got, readErr)
+	}
 }

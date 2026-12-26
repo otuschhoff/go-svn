@@ -134,9 +134,19 @@ func (database *Database) collectExternals(ctx context.Context, target, base, an
 	if !hasExternals {
 		return nil
 	}
-	// A locked external can outlive the directory that defined it.
+	// A locked or interrupted external can outlive a defining directory that was
+	// deleted, excluded, or replaced by a file; keep this predicate symmetric
+	// with the NODES_CURRENT dir/normal query below.
+	//
+	// Apache svn 1.15.0 parity note (libsvn_client/externals.c): this also
+	// clears registrations for locally scheduled deletions (`svn delete
+	// --keep-local`, where NODES_CURRENT has presence='base-deleted'). Because
+	// `--keep-local` only governs `svn delete` itself, a subsequent `svn up`
+	// reconciles EXTERNALS solely against active normal directories — removing
+	// a clean external (and pruning the now-empty parent dir) while preserving
+	// a locally modified external as unversioned ("Left local modifications").
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND (def_local_relpath=? OR def_local_relpath LIKE ? ESCAPE '#')
- AND NOT EXISTS (SELECT 1 FROM NODES n WHERE n.wc_id=EXTERNALS.wc_id AND n.local_relpath=EXTERNALS.def_local_relpath AND n.presence!='not-present')`,
+ AND NOT EXISTS (SELECT 1 FROM NODES_CURRENT n WHERE n.wc_id=EXTERNALS.wc_id AND n.local_relpath=EXTERNALS.def_local_relpath AND n.kind='dir' AND n.presence='normal')`,
 		database.wcID, target, descendantPattern(target)); err != nil {
 		return sqlTargetError("clear externals of missing directories under", target, err)
 	}
