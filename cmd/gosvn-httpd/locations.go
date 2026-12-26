@@ -181,18 +181,18 @@ func (g *groupReloader) refresh(now time.Time) map[string]map[string]struct{} {
 
 func parseGroups(data []byte) map[string]map[string]struct{} {
 	groups := make(map[string]map[string]struct{})
-	for line := range strings.Lines(string(data)) {
-		line = strings.TrimSpace(line)
-		name, users, ok := strings.Cut(line, ":")
+	for line := range bytes.Lines(data) { // Only the names are copied, so the file is not kept in memory.
+		line = bytes.TrimSpace(line)
+		group, users, ok := bytes.Cut(line, []byte(":"))
 		if !ok || line[0] == '#' {
 			continue
 		}
-		name = strings.TrimSpace(name)
+		name := string(bytes.TrimSpace(group))
 		if groups[name] == nil {
 			groups[name] = make(map[string]struct{})
 		}
-		for user := range strings.FieldsSeq(users) {
-			groups[name][user] = struct{}{}
+		for user := range bytes.FieldsSeq(users) {
+			groups[name][string(user)] = struct{}{}
 		}
 	}
 	return groups

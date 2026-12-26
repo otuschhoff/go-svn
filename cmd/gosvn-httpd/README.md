@@ -35,7 +35,7 @@ Each DAV location needs a decoded URL `Prefix`, a repository `Parent` directory,
 | any, all | Require valid-user OR/AND an exact `Header` = `Value` match, subject to SVN rules. |
 | plain | Non-DAV OPTIONS and otherwise 404. Only needs a prefix. |
 
-Except for anonymous and plain, modes require `--password-file`, an htpasswd file with bcrypt, `$apr1$` or `{SHA}` entries. The server notices a changed password or group file within two seconds. If it cannot read the new file, it logs the error and keeps the previous entries, so check the log after removing a user. The unsalted `{SHA}` hashes and plain HTTP are for isolated tests, not deployment.
+Except for anonymous and plain, modes require `--password-file`, an htpasswd file with bcrypt, `$apr1$` or `{SHA}` entries. The server looks for a changed password file when a user logs in, and for a changed group file when it needs the group, at most every two seconds. If it cannot read the new file, it logs the error and keeps the previous entries. After removing a user, make a request with that name: it must fail with 401. The unsalted `{SHA}` hashes and plain HTTP are for isolated tests, not deployment.
 
 Optional booleans: `Lowercase` folds ASCII for SVN rules only, `ListParentPath` enables a filtered parent index, and `DenyRecursiveRoot` implements mod_dontdothat's `[recursive-actions] / = deny` for update and replay REPORTs.
 
