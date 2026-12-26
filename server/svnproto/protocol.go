@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/ra"
@@ -29,6 +31,7 @@ type connection struct {
 	logger               *slog.Logger
 	host, logRepo        string
 	output               io.Writer
+	maxRequest           int64
 	maxResponse, sent    int64
 	session              *ralocal.Session
 	repository           io.Closer
@@ -49,7 +52,7 @@ func (c *connection) Write(p []byte) (int, error) {
 }
 
 func nonNilContext(ctx context.Context) context.Context {
-	if ctx == nil {
+	if isNilInterface(ctx) {
 		return context.Background()
 	}
 	return ctx
@@ -64,8 +67,20 @@ func (c *connection) logEvent(ctx context.Context, level slog.Level, message str
 }
 
 const (
-	maxControlItems = 4096
-	maxControlBytes = 64 << 10
+	protocolVersion    = 2
+	maxControlItems    = 4096
+	maxControlBytes    = 64 << 10
+	maxCommandItems    = 256 << 10
+	maxCommandBytes    = 64 << 20
+	maxErrorChainDepth = 64
+
+	wireSuccess      = "success"
+	wireFailure      = "failure"
+	wireStep         = "step"
+	wireDone         = "done"
+	wireAbortEdit    = "abort-edit"
+	wireFinishReplay = "finish-replay"
+	wireRevProps     = "revprops"
 )
 
 func (c *connection) read(pattern string, values ...any) error {
@@ -89,37 +104,106 @@ func (c *connection) reply(pattern string, values ...any) error {
 }
 
 func failureCode(err error) svn.Code {
-	if code, ok := svn.ErrorCode(err); ok {
-		return code
+	code, _ := boundedSVNError(err)
+	return code
+}
+
+// boundedSVNError walks up to maxErrorChainDepth unwrap hops in left-first
+// depth-first order (matching errors.As), preferring *svn.Error over a bare
+// svn.Code without risking an infinite loop on cyclic non-SVN wrappers or
+// unbounded stack growth on wide multi-errors.
+func boundedSVNError(err error) (svn.Code, *svn.Error) {
+	if err == nil {
+		return svn.ErrFSGeneral, nil
 	}
-	return svn.ErrFSGeneral
+	var stackBuf [maxErrorChainDepth]error
+	stack := append(stackBuf[:0], err)
+	var firstCode svn.Code
+	hasCode := false
+	for steps := 0; len(stack) > 0 && steps < maxErrorChainDepth; steps++ {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur == nil {
+			continue
+		}
+		if e, ok := cur.(*svn.Error); ok { //nolint:errorlint // intentionally bounded non-recursive unwrap to guard against cyclic error chains
+			return e.Code, e
+		}
+		if code, ok := cur.(svn.Code); ok && !hasCode { //nolint:errorlint // intentionally bounded non-recursive unwrap to guard against cyclic error chains
+			firstCode, hasCode = code, true
+		}
+		remaining := maxErrorChainDepth - steps - 1
+		if remaining <= 0 {
+			break
+		}
+		stack = pushBoundedUnwrap(stack, cur, remaining)
+	}
+	if hasCode {
+		return firstCode, nil
+	}
+	return svn.ErrFSGeneral, nil
+}
+
+// pushBoundedUnwrap pushes err's unwrapped child(ren) in left-first DFS order,
+// capping both inspected children and total pending stack depth to remaining.
+func pushBoundedUnwrap(stack []error, err error, remaining int) []error {
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		children := multi.Unwrap()
+		if len(children) > remaining {
+			children = children[:remaining]
+		}
+		if keep := remaining - len(children); len(stack) > keep {
+			copy(stack, stack[len(stack)-keep:])
+			stack = stack[:keep]
+		}
+		for _, child := range slices.Backward(children) {
+			if child != nil {
+				stack = append(stack, child)
+			}
+		}
+		return stack
+	}
+	next := errors.Unwrap(err)
+	if next == nil {
+		return stack
+	}
+	if keep := remaining - 1; len(stack) > keep {
+		copy(stack, stack[len(stack)-keep:])
+		stack = stack[:keep]
+	}
+	return append(stack, next)
 }
 
 // libsvn_ra_svn/marshal.c: svn_ra_svn__write_cmd_failure. Release builds
 // send an empty source file and line zero. Only explicit SVN errors carry text.
 func (c *connection) failure(err error) error {
 	var chain []rasvn.Item
-	for err != nil {
-		code := failureCode(err)
-		if c.commandCode == 0 {
-			c.commandCode = code
+	for depth := 0; err != nil && depth < maxErrorChainDepth; depth++ {
+		rawCode, e := boundedSVNError(err)
+		emitCode := rawCode
+		if emitCode <= 0 {
+			emitCode = svn.ErrFSGeneral
 		}
-		msg := code.DefaultMessage()
-		c.logEvent(c.ctx, slog.LevelError, msg, int(code))
+		if c.commandCode == 0 {
+			c.commandCode = emitCode
+		}
+		msg := emitCode.DefaultMessage()
+		c.logEvent(c.ctx, slog.LevelError, msg, int(emitCode))
 		// Svndiff writers may wrap a peer's failure with local I/O context.
-		var e *svn.Error
-		if errors.As(err, &e) && e.Code == code {
+		// Match against the unnormalized code so code-0 peer errors keep their
+		// message and child chain.
+		if e != nil && e.Code == rawCode {
 			msg = e.Error()
 			err = e.Child
 		} else {
 			err = nil
 		}
 		chain = append(chain, rasvn.List(
-			rasvn.Number(uint64(code)), //nolint:gosec // Error codes are positive.
+			rasvn.Number(uint64(emitCode)),
 			rasvn.String([]byte(msg)), rasvn.String(nil), rasvn.Number(0),
 		))
 	}
-	return c.reply("wl", "failure", chain)
+	return c.reply("wl", wireFailure, chain)
 }
 
 func (c *connection) reject(err error) error {
@@ -131,20 +215,28 @@ func (c *connection) reject(err error) error {
 
 // serve.c (1.15.0): construct_server_baton, default compression enabled.
 //
-//nolint:gochecknoglobals // Read-only table.
-var capabilities = []rasvn.Item{
-	rasvn.Word("edit-pipeline"), rasvn.Word("svndiff1"), rasvn.Word("accepts-svndiff2"),
-	rasvn.Word("absent-entries"), rasvn.Word("commit-revprops"), rasvn.Word("depth"),
-	rasvn.Word("log-revprops"), rasvn.Word("atomic-revprops"), rasvn.Word("partial-replay"),
-	rasvn.Word("inherited-props"), rasvn.Word("ephemeral-txnprops"), rasvn.Word("file-revs-reverse"), rasvn.Word("list"),
-}
+//nolint:gochecknoglobals // Read-only tables.
+var (
+	capabilities = []rasvn.Item{
+		rasvn.Word("edit-pipeline"), rasvn.Word("svndiff1"), rasvn.Word("accepts-svndiff2"),
+		rasvn.Word("absent-entries"), rasvn.Word("commit-revprops"), rasvn.Word("depth"),
+		rasvn.Word("log-revprops"), rasvn.Word("atomic-revprops"), rasvn.Word("partial-replay"),
+		rasvn.Word("inherited-props"), rasvn.Word("ephemeral-txnprops"), rasvn.Word("file-revs-reverse"), rasvn.Word("list"),
+	}
+	uncompressedCapabilities = []rasvn.Item{
+		rasvn.Word("edit-pipeline"),
+		rasvn.Word("absent-entries"), rasvn.Word("commit-revprops"), rasvn.Word("depth"),
+		rasvn.Word("log-revprops"), rasvn.Word("atomic-revprops"), rasvn.Word("partial-replay"),
+		rasvn.Word("inherited-props"), rasvn.Word("ephemeral-txnprops"), rasvn.Word("file-revs-reverse"), rasvn.Word("list"),
+	}
+)
 
 func (c *connection) handshake(ctx context.Context, s *Server) error {
 	greeting := capabilities
 	if c.compression == 0 {
-		greeting = append([]rasvn.Item{capabilities[0]}, capabilities[3:]...)
+		greeting = uncompressedCapabilities
 	}
-	if err := c.reply("w(nn()l)", "success", uint64(2), uint64(2), greeting); err != nil {
+	if err := c.reply("w(nn()l)", wireSuccess, uint64(protocolVersion), uint64(protocolVersion), greeting); err != nil {
 		return err
 	}
 	var version uint64
@@ -153,8 +245,8 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 	if err := c.read("nlc?c(?c)", &version, &caps, &url, &raClient, &client); err != nil {
 		return err
 	}
-	if version != 2 {
-		return svn.NewError(svn.ErrRASvnBadVersion, fmt.Sprintf("Unsupported ra_svn protocol version %d (supported versions: [2])", version))
+	if version != protocolVersion {
+		return svn.NewError(svn.ErrRASvnBadVersion, fmt.Sprintf("Unsupported ra_svn protocol version %d (supported versions: [%d])", version, protocolVersion))
 	}
 	url = svnpath.URICanonicalize(url)
 	if !svnpath.URIIsCanonical(url) {
@@ -183,7 +275,7 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 		repoCaps = append(repoCaps, rasvn.Word("mergeinfo"))
 	}
 	c.logEvent(ctx, slog.LevelInfo, "open", 0)
-	return c.reply("w(ccl)", "success", uuid, c.root, repoCaps)
+	return c.reply("w(ccl)", wireSuccess, uuid, c.root, repoCaps)
 }
 
 // negotiate selects the svndiff version and returns the client capabilities passed to hooks.
@@ -268,20 +360,32 @@ func configFailure(err error) error {
 	return code
 }
 
-// convert_case uses byte-wise APR functions.
+// convert_case uses byte-wise APR ASCII case folding. Returns user unchanged
+// without allocating when no byte requires conversion.
 func foldUsername(user, mode string) string {
-	if mode == "" {
+	const asciiCaseBit = 'a' - 'A'
+	var lo, hi byte
+	switch mode {
+	case "upper":
+		lo, hi = 'a', 'z'
+	case "lower":
+		lo, hi = 'A', 'Z'
+	default:
 		return user
 	}
-	folded := []byte(user)
-	for i, ch := range folded {
-		if mode == "upper" && 'a' <= ch && ch <= 'z' {
-			folded[i] -= 'a' - 'A'
-		} else if mode == "lower" && 'A' <= ch && ch <= 'Z' {
-			folded[i] += 'a' - 'A'
+	for i := range len(user) {
+		if user[i] < lo || user[i] > hi {
+			continue
 		}
+		folded := []byte(user)
+		for j := i; j < len(folded); j++ {
+			if folded[j] >= lo && folded[j] <= hi {
+				folded[j] ^= asciiCaseBit
+			}
+		}
+		return string(folded)
 	}
-	return string(folded)
+	return user
 }
 
 // serve.c: current_access, lookup_access and authz_check_access. Only the
@@ -316,20 +420,32 @@ func permissions(cfg *server.RepoConfig, repo, user string) ralocal.AuthzFunc {
 //
 //nolint:gochecknoglobals // Read-only dispatch table.
 var commands = map[string]func(*connection, context.Context, []rasvn.Item) error{
-	"commit":           (*connection).commit,
-	"change-rev-prop":  changeRevProp(false),
-	"change-rev-prop2": changeRevProp(true),
-	"update":           reportCommand("update"),
-	"switch":           reportCommand("switch"),
-	"status":           reportCommand("status"),
-	"diff":             reportCommand("diff"),
-	"reparent":         (*connection).reparent,
-	"get-latest-rev":   (*connection).latest,
-	"get-dated-rev":    (*connection).dated,
-	"rev-proplist":     (*connection).revProplist,
-	"rev-prop":         (*connection).revProp,
-	"check-path":       (*connection).checkPath,
-	"stat":             (*connection).stat,
+	"commit": (*connection).commit,
+	"change-rev-prop": func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.changeRevProp(ctx, p, false)
+	},
+	"change-rev-prop2": func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.changeRevProp(ctx, p, true)
+	},
+	"update": func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.report(ctx, "update", p)
+	},
+	"switch": func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.report(ctx, "switch", p)
+	},
+	"status": func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.report(ctx, "status", p)
+	},
+	"diff": func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.report(ctx, "diff", p)
+	},
+	"reparent":       (*connection).reparent,
+	"get-latest-rev": (*connection).latest,
+	"get-dated-rev":  (*connection).dated,
+	"rev-proplist":   (*connection).revProplist,
+	"rev-prop":       (*connection).revProp,
+	"check-path":     (*connection).checkPath,
+	"stat":           (*connection).stat,
 	"get-file": func(c *connection, ctx context.Context, p []rasvn.Item) error {
 		return c.get(ctx, p, svn.NodeFile)
 	},
@@ -345,13 +461,21 @@ var commands = map[string]func(*connection, context.Context, []rasvn.Item) error
 	"list":                  (*connection).list,
 	"get-deleted-rev":       (*connection).getDeletedRev,
 	"lock":                  (*connection).lock,
-	"lock-many":             lockMany(false),
-	"unlock":                (*connection).unlock,
-	"unlock-many":           lockMany(true),
-	"replay":                replay(false),
-	"replay-range":          replay(true),
-	"get-lock":              (*connection).getLock,
-	"get-locks":             (*connection).getLocks,
+	"lock-many": func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.lockMany(ctx, p, false)
+	},
+	"unlock": (*connection).unlock,
+	"unlock-many": func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.lockMany(ctx, p, true)
+	},
+	"replay": func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.replay(ctx, p, false)
+	},
+	"replay-range": func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.replay(ctx, p, true)
+	},
+	"get-lock":  (*connection).getLock,
+	"get-locks": (*connection).getLocks,
 }
 
 func (c *connection) commands(ctx context.Context) error {
@@ -373,8 +497,22 @@ func (c *connection) commands(ctx context.Context) error {
 }
 
 func (c *connection) readCommand() (string, []rasvn.Item, error) {
-	// NewLimitedReader enforces MaxRequestSize per command.
-	item, err := c.reader.Decode()
+	// Cap command-header item count and aggregate string bytes even when
+	// Server.MaxRequestSize is zero (unlimited), while scaling the budgets
+	// when a larger MaxRequestSize is explicitly configured so valid large
+	// commands (e.g. 20k revision-bearing lock targets) are never rejected.
+	itemLimit := maxCommandItems
+	byteLimit := maxCommandBytes
+	if c.maxRequest > 0 {
+		// Every ra_svn wire item requires at least 2 bytes (token + separator).
+		if derived := c.maxRequest / 2; derived > int64(itemLimit) {
+			itemLimit = int(min(derived, math.MaxInt))
+		}
+		if c.maxRequest > int64(byteLimit) {
+			byteLimit = int(min(c.maxRequest, math.MaxInt))
+		}
+	}
+	item, err := c.reader.DecodeLimited(itemLimit, byteLimit)
 	if err != nil {
 		return "", nil, err
 	}
@@ -413,7 +551,7 @@ func (c *connection) latest(ctx context.Context, _ []rasvn.Item) error {
 	if err != nil {
 		return c.failure(err)
 	}
-	return c.reply("w(r)", "success", rev)
+	return c.reply("w(r)", wireSuccess, rev)
 }
 
 // serve.c: reparent, get_fs_path. Keep ralocal's component boundary and
@@ -436,5 +574,5 @@ func (c *connection) reparent(ctx context.Context, params []rasvn.Item) error {
 		}
 		return c.failure(c.illegalURL(url))
 	}
-	return c.reply("w()", "success")
+	return c.reply("w()", wireSuccess)
 }

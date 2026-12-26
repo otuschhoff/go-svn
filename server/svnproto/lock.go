@@ -42,7 +42,7 @@ func (c *connection) lock(ctx context.Context, params []rasvn.Item) error {
 	if result == nil {
 		return c.failure(svn.ErrFSLockOperationFailed)
 	}
-	return c.reply("w(l)", "success", lockItem(result).List)
+	return c.reply("w(l)", wireSuccess, lockItem(result).List)
 }
 
 // svnserve/serve.c: unlock.
@@ -64,7 +64,7 @@ func (c *connection) unlock(ctx context.Context, params []rasvn.Item) error {
 	if err != nil {
 		return c.failure(c.lockError(ctx, name, svn.InvalidRevnum, err))
 	}
-	return c.reply("w()", "success")
+	return c.reply("w()", wireSuccess)
 }
 
 // libsvn_fs_fs/lock.c and libsvn_fs_util: recover FSFS diagnostics from
@@ -188,12 +188,6 @@ func (r lockResult) missing(unlock bool) bool {
 	return !unlock && r.lock == nil && r.err == nil || code == svn.ErrFSLockOperationFailed
 }
 
-func lockMany(unlock bool) func(*connection, context.Context, []rasvn.Item) error {
-	return func(c *connection, ctx context.Context, params []rasvn.Item) error {
-		return c.lockMany(ctx, params, unlock)
-	}
-}
-
 // svnserve/serve.c: lock_many, unlock_many. Apply canonical targets once,
 // then reply in request order, echoing the original spelling for unlock.
 func (c *connection) lockMany(ctx context.Context, params []rasvn.Item, unlock bool) error {
@@ -245,8 +239,8 @@ func (c *connection) replyLock(name string, r lockResult, unlock bool) error {
 	case r.err != nil:
 		return c.failure(r.err)
 	case unlock:
-		return c.reply("w(c)", "success", name)
+		return c.reply("w(c)", wireSuccess, name)
 	default:
-		return c.reply("wl", "success", lockItem(r.lock).List)
+		return c.reply("wl", wireSuccess, lockItem(r.lock).List)
 	}
 }
