@@ -76,7 +76,7 @@ func globSegment(s string) segment {
 		b := []byte(unescape(s[1:]))
 		slices.Reverse(b)
 		return segment{suffix, string(b)}
-	case strings.HasSuffix(s, "*") && s[len(s)-2] != '\\' && !hasGlob(s[:len(s)-1]):
+	case len(s) >= 2 && strings.HasSuffix(s, "*") && s[len(s)-2] != '\\' && !hasGlob(s[:len(s)-1]):
 		return segment{prefix, unescape(s[:len(s)-1])}
 	default:
 		return segment{fnmatch, s}
@@ -85,6 +85,9 @@ func globSegment(s string) segment {
 
 // Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): parse_rule_path
 func (c *acl) parsePath(path, section string, glob bool) error {
+	if len(path) == 0 || path[0] != '/' {
+		return invalid("Section is not valid in the authz file: [%s]", section)
+	}
 	for part := range strings.SplitSeq(path[1:], "/") {
 		if part == "" && len(c.path) == 0 {
 			return nil

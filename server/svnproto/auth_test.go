@@ -3,6 +3,9 @@ package svnproto
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -16,6 +19,7 @@ import (
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/server"
 	"github.com/otuschhoff/go-svn/server/authz"
+	"github.com/otuschhoff/go-svn/server/userdb"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -130,5 +134,74 @@ func TestDemandRechecksAuthz(t *testing.T) {
 	}
 	if out.String() != "( success ( ( EXTERNAL ) 4:test ) ) ( success ( ) ) " {
 		t.Fatal(out.String())
+	}
+}
+
+func TestCRAMInvalidHostnameFallback(t *testing.T) {
+	users, err := userdb.Parse(strings.NewReader("[users]\nalice = s3cr3t\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origHostname := cachedHostname
+	t.Cleanup(func() { cachedHostname = origHostname })
+
+	for _, tc := range []struct {
+		name string
+		host string
+	}{
+		{name: "non-ASCII", host: "höst.example"},
+		{name: "unicode-whitespace", host: "host\u00a0name"},
+		{name: "ascii-space-and-brackets", host: "bad <host>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cachedHostname = func() (string, error) { return tc.host, nil }
+			serverConn, clientConn := net.Pipe()
+			defer testutil.Close(t, serverConn)
+			defer testutil.Close(t, clientConn)
+
+			clientErr := make(chan error, 1)
+			go func() {
+				defer func() { _ = clientConn.Close() }()
+				reader := rasvn.NewReader(clientConn)
+				writer := rasvn.NewWriter(clientConn)
+				item, err := reader.DecodeLimited(maxControlItems, maxControlBytes)
+				if err != nil {
+					clientErr <- err
+					return
+				}
+				var status, challenge string
+				if err = rasvn.ParseTuple(item.List, "w(c)", &status, &challenge); err != nil {
+					clientErr <- err
+					return
+				}
+				if status != wireStep || !strings.HasSuffix(challenge, "@localhost>") {
+					clientErr <- errors.New("unexpected challenge: " + status + " " + challenge)
+					return
+				}
+				mac := hmac.New(md5.New, []byte("s3cr3t"))
+				mac.Write([]byte(challenge))
+				resp := "alice " + hex.EncodeToString(mac.Sum(nil))
+				if err = writer.Encode(rasvn.String([]byte(resp))); err != nil {
+					clientErr <- err
+					return
+				}
+				clientErr <- writer.Flush()
+			}()
+
+			c := connection{
+				reader: rasvn.NewReader(serverConn),
+				writer: rasvn.NewWriter(serverConn),
+				cfg:    &server.RepoConfig{Users: users},
+			}
+			user, failure, err := c.cram()
+			testutil.Close(t, serverConn)
+			cErr := <-clientErr
+			if err != nil || failure != "" || user != "alice" {
+				t.Fatalf("cram() = (%q, %q, %v) (client: %v), want (\"alice\", \"\", nil)", user, failure, err, cErr)
+			}
+			if cErr != nil {
+				t.Fatalf("client side failed: %v", cErr)
+			}
+		})
 	}
 }

@@ -121,6 +121,11 @@ func (c *connection) cram() (string, string, error) {
 		return "", internal, nil //nolint:nilerr // The client sees only the fixed failure text.
 	}
 	challenge, err := userdb.Challenge(host)
+	if err != nil && host != "" {
+		// Fall back to the default ASCII hostname if the OS hostname contains
+		// non-ASCII bytes, whitespace, or characters invalid in RFC 2195 headers.
+		challenge, err = userdb.Challenge("")
+	}
 	if err != nil {
 		return "", internal, nil //nolint:nilerr // The client sees only the fixed failure text.
 	}

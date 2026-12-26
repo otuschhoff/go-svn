@@ -26,6 +26,10 @@ func TestCanonicalWCPropertyRules(t *testing.T) {
 	}{
 		{dir, props.Externals, "^/one lib\r\n^/two lib", true, "", svn.ErrWCDuplicateExternalsTarget},
 		{dir, props.Externals, "^/one lib\r\n^/two other", false, "^/one lib\n^/two other\n", nil},
+		{dir, props.Externals, `^/repo "" local`, false, "", svn.ErrClientInvalidExternalsDescription},
+		{dir, props.Externals, `"" local`, false, "", svn.ErrClientInvalidExternalsDescription},
+		{dir, props.Externals, `^/repo ""''`, false, "", svn.ErrClientInvalidExternalsDescription},
+		{dir, props.Externals, `^/repo ""'vendor dir'`, false, "^/repo \"\"'vendor dir'\n", nil},
 		{dir, props.Ignore, "tmp\r\ncache", false, "tmp\ncache\n", nil},
 		{dir, props.EOLStyle, "LF", true, "", svn.ErrIllegalTarget},
 		{file, props.MIMEType, "Not a MIME type", true, "Not a MIME type", nil},
@@ -96,5 +100,26 @@ func TestSetPropertyAndChangelistErrors(t *testing.T) {
 	cancel()
 	if err := db.SetChangelist(canceled, name, ""); !errors.Is(err, context.Canceled) || errors.Unwrap(err) != nil {
 		t.Fatalf("canceled changelist: %v", err)
+	}
+}
+
+func TestSetPropertyExternalsEmptyQuotedFields(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	for _, bad := range []string{
+		`^/repo "" local`,
+		`"" local`,
+		`^/repo ''`,
+		`^/repo ""''`,
+	} {
+		if err := db.SetProperty(ctx, db.RootPath(), props.Externals, []byte(bad), false); !errors.Is(err, svn.ErrClientInvalidExternalsDescription) {
+			t.Errorf("SetProperty(svn:externals, %q) = %v, want ErrClientInvalidExternalsDescription", bad, err)
+		}
+	}
+	if err := db.SetProperty(ctx, db.RootPath(), props.Externals, []byte(`^/repo ""'vendor dir'`), false); err != nil {
+		t.Fatalf("SetProperty(svn:externals, adjacent quoted target) = %v, want nil", err)
 	}
 }

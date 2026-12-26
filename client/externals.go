@@ -47,14 +47,22 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 			return processErr
 		}
 		if failure != nil {
-			failed = externalsFailure(failure)
+			failed = externalsFailure(failed, failure)
 		}
 	}
 	return failed
 }
 
-func externalsFailure(err error) error {
-	return &svn.Error{Code: svn.ErrCLErrorProcessingExternals, Message: "Failure occurred processing one or more externals definitions", Child: err}
+// externalsFailure adds err to failed, the result of the externals before it, and keeps every cause.
+func externalsFailure(failed, err error) error {
+	return &svn.Error{Code: svn.ErrCLErrorProcessingExternals, Message: "Failure occurred processing one or more externals definitions", Child: errors.Join(externalsCause(failed), externalsCause(err))}
+}
+
+func externalsCause(err error) error {
+	if e, ok := errors.AsType[*svn.Error](err); ok && e.Code == svn.ErrCLErrorProcessingExternals {
+		return e.Child
+	}
+	return err
 }
 
 func externalDefinedBelow(database *wc.Database, target string, external wc.External) (bool, error) {
@@ -123,7 +131,7 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 			if options.Notify != nil {
 				options.Notify(notify.Notify{Action: notify.ActionFailedExternal, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
 			}
-			failed = externalsFailure(err)
+			failed = externalsFailure(failed, err)
 			continue
 		}
 		if err != nil {

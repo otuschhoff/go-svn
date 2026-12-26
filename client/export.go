@@ -180,7 +180,7 @@ func (client *Client) exportRepositoryDir(ctx context.Context, target *resolvedT
 		}
 		err := client.exportRepositoryExternals(ctx, target, ext.nodeURL, ext.raw, exportRoot, ext.relDest, ext.displayDest, options, visited)
 		if errors.Is(err, svn.ErrCLErrorProcessingExternals) {
-			failed = err
+			failed = externalsFailure(failed, err)
 		} else if err != nil {
 			return err
 		}
@@ -531,12 +531,12 @@ func (client *Client) exportRepositoryExternals(ctx context.Context, target *res
 		switch {
 		case err == nil:
 		case errors.Is(err, svn.ErrCLErrorProcessingExternals): // reported below
-			failed = err
+			failed = externalsFailure(failed, err)
 		case ctx.Err() != nil || errors.Is(err, svn.ErrClientCycleDetected):
 			return err
 		default:
 			client.notify(notify.Notify{Action: notify.ActionFailedExternal, Path: localDisplay, Error: err})
-			failed = svn.NewError(svn.ErrCLErrorProcessingExternals, "Failure occurred processing one or more externals definitions")
+			failed = externalsFailure(failed, err)
 		}
 	}
 	return failed

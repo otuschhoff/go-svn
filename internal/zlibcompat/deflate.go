@@ -144,6 +144,12 @@ func (m *matcher) match(i, j, previous int) (int, int) {
 	if previous >= 16 || j == 0 || i-j > maxDist {
 		return 0, 0
 	}
+	// When remaining lookahead drops below MIN_LOOKAHEAD (window-maxDist),
+	// zlib's fill_window slides by window and zeroes any head at a window
+	// multiple into its NIL (0) sentinel.
+	if i-j == maxDist && j%window == 0 && len(m.data)-i < window-maxDist {
+		return 0, 0
+	}
 	limit := max(0, i-maxDist)
 	chain := 128
 	if previous >= 8 {
@@ -152,16 +158,18 @@ func (m *matcher) match(i, j, previous int) (int, int) {
 	end := min(maxMatchLen, len(m.data)-i)
 	length := max(previous, 2)
 	distance := 0
-	for ; chain > 0 && length < end && j > limit; chain, j = chain-1, m.prev[j%window] {
-		if m.data[j+length] != m.data[i+length] {
-			continue
-		}
-		if n := m.matchLen(i, j, end); n > length {
-			length, distance = n, i-j
-			if n >= niceMatchLen {
-				break
+	// Match zlib's do { ... } while ((j = prev[j & wmask]) > limit) loop so
+	// an initial candidate at exact distance maxDist (j == limit) is evaluated.
+	for ok := length < end; ok; ok = chain > 0 && length < end && j > limit {
+		if m.data[j+length] == m.data[i+length] {
+			if n := m.matchLen(i, j, end); n > length {
+				length, distance = n, i-j
+				if n >= niceMatchLen {
+					break
+				}
 			}
 		}
+		chain, j = chain-1, m.prev[j%window]
 	}
 	if distance == 0 || length == 3 && distance > maxMinMatchDist {
 		return 0, 0

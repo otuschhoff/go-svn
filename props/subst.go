@@ -262,16 +262,17 @@ const (
 )
 
 type translationState struct {
-	writer     *bufio.Writer
-	eol        []byte
-	keywords   KeywordValues
-	expand     bool
-	repair     bool
-	keyword    []byte
-	keywordBuf [maxKeywordBytes + 2]byte
-	inKeyword  bool
-	pendingCR  bool
-	seenEOL    eolKind
+	writer        *bufio.Writer
+	eol           []byte
+	keywords      KeywordValues
+	expand        bool
+	repair        bool
+	keyword       []byte
+	keywordBuf    [maxKeywordBytes + 2]byte
+	keywordOutBuf [maxKeywordBytes + 2]byte
+	inKeyword     bool
+	pendingCR     bool
+	seenEOL       eolKind
 }
 
 func (state *translationState) consume(value byte) error {
@@ -351,7 +352,7 @@ func (state *translationState) emitTextByte(value byte) error {
 }
 
 func (state *translationState) finishKeyword() error {
-	result, matched := translateKeyword(state.keyword, state.keywords, state.expand)
+	result, matched := translateKeywordInto(state.keywordOutBuf[:0], state.keyword, state.keywords, state.expand)
 	if !matched {
 		// Emit everything before the closing '$' and retain it as the start of
 		// a potential next keyword (libsvn_subr/subst.c:translate_chunk), so
@@ -384,7 +385,11 @@ func (state *translationState) close() error {
 	return nil
 }
 
-func translateKeyword(candidate []byte, values KeywordValues, expand bool) ([]byte, bool) {
+// translateKeywordInto formats an expanded or contracted Subversion keyword
+// directly into dst (zero heap allocations when cap(dst) >= maxKeywordBytes),
+// implementing libsvn_subr/subst.c:keyword_printf for standard and fixed-width
+// ("$Name:: ... $") fields.
+func translateKeywordInto(dst, candidate []byte, values KeywordValues, expand bool) ([]byte, bool) {
 	if len(candidate) < 2 || len(candidate) > maxKeywordBytes {
 		return candidate, false
 	}
@@ -394,28 +399,41 @@ func translateKeyword(candidate []byte, values KeywordValues, expand bool) ([]by
 	if !enabled || len(nameBytes) > maxKeywordNameBytes {
 		return candidate, false
 	}
-	name := string(nameBytes)
-	field := string(fieldBytes)
-	if strings.HasPrefix(field, ": ") && len(field) >= fixedWidthMinFieldLen && (strings.HasSuffix(field, " ") || strings.HasSuffix(field, "#")) {
-		width := len(field) - fixedWidthOverhead
+	if len(fieldBytes) >= fixedWidthMinFieldLen && fieldBytes[0] == ':' && fieldBytes[1] == ' ' &&
+		(fieldBytes[len(fieldBytes)-1] == ' ' || fieldBytes[len(fieldBytes)-1] == '#') {
+		width := len(fieldBytes) - fixedWidthOverhead
 		if !expand {
 			value = ""
 		}
+		dst = append(dst, '$')
+		dst = append(dst, nameBytes...)
+		dst = append(dst, ':', ':', ' ')
 		if len(value) > width {
-			return []byte("$" + name + ":: " + value[:width] + "#$"), true
+			dst = append(dst, value[:width]...)
+			dst = append(dst, '#', '$')
+			return dst, true
 		}
-		return []byte("$" + name + ":: " + value + strings.Repeat(" ", width-len(value)+1) + "$"), true
+		dst = append(dst, value...)
+		for range width - len(value) + 1 {
+			dst = append(dst, ' ')
+		}
+		dst = append(dst, '$')
+		return dst, true
 	}
-	if colon && field != "" && (!strings.HasPrefix(field, " ") || !strings.HasSuffix(field, " ")) {
+	if colon && len(fieldBytes) > 0 && (fieldBytes[0] != ' ' || fieldBytes[len(fieldBytes)-1] != ' ') {
 		return candidate, false
 	}
+	dst = append(dst, '$')
+	dst = append(dst, nameBytes...)
 	if !expand {
-		return []byte("$" + name + "$"), true
+		return append(dst, '$'), true
 	}
-	if value == "" {
-		return []byte("$" + name + ": $"), true
+	dst = append(dst, ':', ' ')
+	if value != "" {
+		dst = append(dst, value[:min(len(value), maxKeywordNameBytes-len(nameBytes))]...)
+		dst = append(dst, ' ')
 	}
-	return []byte("$" + name + ": " + value[:min(len(value), maxKeywordNameBytes-len(name))] + " $"), true
+	return append(dst, '$'), true
 }
 
 func canonicalEOL(style string) ([]byte, error) {

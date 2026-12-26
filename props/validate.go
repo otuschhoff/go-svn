@@ -43,6 +43,8 @@ const (
 	mimeOctetStream  = "application/octet-stream"
 	mimeImageXBitmap = "image/x-xbitmap"
 	mimeImageXPixmap = "image/x-xpixmap"
+	// mimeSniffBytes matches Apache libsvn_subr/io.c:svn_io_detect_mimetype2.
+	mimeSniffBytes = 1024
 )
 
 func fileProperty(name string) bool {
@@ -108,6 +110,9 @@ func Canonicalize(name string, value []byte, kind svn.NodeKind) ([]byte, error) 
 	case EOLStyle:
 		return canonicalEOLStyle(value)
 	case Keywords:
+		if !utf8.Valid(value) || bytes.IndexByte(value, 0) >= 0 {
+			return nil, svn.NewError(svn.ErrBadPropertyValue, "property value is not valid UTF-8 text")
+		}
 		fields := strings.Fields(string(value))
 		return []byte(strings.Join(fields, " ")), nil
 	default:
@@ -223,7 +228,8 @@ func isBinaryMediaTypeASCII(mediaType string) bool {
 	return !strings.EqualFold(mediaType, mimeImageXBitmap) && !strings.EqualFold(mediaType, mimeImageXPixmap)
 }
 
-// DetectMIMEType uses the filename extension, falling back to a check for binary control bytes.
+// DetectMIMEType uses the filename extension, falling back to sniffing the
+// first 1024 bytes for binary control bytes (libsvn_subr/io.c:svn_io_detect_mimetype2).
 func DetectMIMEType(name string, data []byte) string {
 	if extension := filepath.Ext(name); extension != "" {
 		if detected := mime.TypeByExtension(extension); detected != "" {
@@ -231,7 +237,8 @@ func DetectMIMEType(name string, data []byte) string {
 			return strings.TrimSpace(mediaType)
 		}
 	}
-	if bytes.IndexByte(data, 0) >= 0 || hasBinaryControls(data) {
+	sample := data[:min(len(data), mimeSniffBytes)]
+	if bytes.IndexByte(sample, 0) >= 0 || hasBinaryControls(sample) {
 		return mimeOctetStream
 	}
 	return mimeTextPlain
@@ -358,7 +365,7 @@ func isExternalRemoteField(field string) bool {
 }
 
 func validateExternalLocalPath(local string) error {
-	if local == "" || strings.Contains(local, "://") || strings.HasPrefix(local, "/") || strings.HasPrefix(local, `\`) || strings.ContainsRune(local, '\\') {
+	if local == "" || strings.IndexByte(local, 0) >= 0 || strings.Contains(local, "://") || strings.HasPrefix(local, "/") || strings.HasPrefix(local, `\`) || strings.ContainsRune(local, '\\') {
 		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external target %q", local))
 	}
 	cleaned := path.Clean(local)
@@ -378,18 +385,22 @@ func splitPropExternalFields(line string) ([]string, error) {
 	var field strings.Builder
 	var quote rune
 	escaped := false
+	inField := false
 	flush := func() {
-		if field.Len() != 0 {
+		if inField {
 			fields = append(fields, field.String())
 			field.Reset()
+			inField = false
 		}
 	}
 	for _, ch := range line {
 		switch {
 		case escaped:
 			field.WriteRune(ch)
+			inField = true
 			escaped = false
 		case ch == '\\':
+			inField = true
 			escaped = true
 		case quote != 0 && ch == quote:
 			quote = 0
@@ -397,10 +408,12 @@ func splitPropExternalFields(line string) ([]string, error) {
 			field.WriteRune(ch)
 		case field.Len() == 0 && (ch == '\'' || ch == '"'):
 			quote = ch
+			inField = true
 		case unicode.IsSpace(ch):
 			flush()
 		default:
 			field.WriteRune(ch)
+			inField = true
 		}
 	}
 	if escaped || quote != 0 {

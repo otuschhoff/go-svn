@@ -461,6 +461,7 @@ type Callbacks struct {
     Tunnel   rasvn.TunnelFunc      // optional override for svn+ssh
     HTTP     *http.Client          // optional override (tests)
     Logger   *slog.Logger
+    DialContext func(ctx context.Context, network, address string) (net.Conn, error) // optional override for svn://
 }
 func Open(ctx context.Context, url string, cb *Callbacks) (Session, string /*corrected URL*/, error)
 ```

@@ -274,6 +274,9 @@ func buildExternalDefinition(remote, local string, operative svn.Revision, legac
 	if err != nil {
 		return ExternalDefinition{}, err
 	}
+	if remote == "" {
+		return ExternalDefinition{}, errExternalExpectedURLLocal
+	}
 	return ExternalDefinition{LocalPath: local, URL: remote, OperativeRevision: operative, PegRevision: peg}, nil
 }
 
@@ -282,18 +285,22 @@ func splitExternalFields(line string) ([]string, error) {
 	var field strings.Builder
 	var quote rune
 	escaped := false
+	inField := false
 	flush := func() {
-		if field.Len() != 0 {
+		if inField {
 			fields = append(fields, field.String())
 			field.Reset()
+			inField = false
 		}
 	}
 	for _, character := range line {
 		switch {
 		case escaped:
 			field.WriteRune(character)
+			inField = true
 			escaped = false
 		case character == '\\':
+			inField = true
 			escaped = true
 		case quote != 0 && character == quote:
 			quote = 0
@@ -301,10 +308,12 @@ func splitExternalFields(line string) ([]string, error) {
 			field.WriteRune(character)
 		case field.Len() == 0 && (character == '\'' || character == '"'):
 			quote = character
+			inField = true
 		case unicode.IsSpace(character):
 			flush()
 		default:
 			field.WriteRune(character)
+			inField = true
 		}
 	}
 	if escaped || quote != 0 {

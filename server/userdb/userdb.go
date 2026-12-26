@@ -19,16 +19,22 @@ import (
 )
 
 const (
-	challengeNonceBytes = 8
-	cramUsersSection    = "users"
-	cramErrMalformed    = "Malformed client response in authentication"
-	cramErrUserNotFound = "Username not found"
-	cramErrBadPassword  = "Password incorrect"
+	challengeNonceBytes  = 8
+	cramDigestHexLen     = 2 * md5.Size
+	maxPasswordDBBytes   = 16 << 20
+	asciiDEL             = 0x7f
+	defaultChallengeHost = "localhost"
+	cramUsersSection     = "users"
+	cramErrMalformed     = "Malformed client response in authentication"
+	cramErrUserNotFound  = "Username not found"
+	cramErrBadPassword   = "Password incorrect"
 )
 
 var (
-	errInvalidPasswordDB  = errors.New("cannot read svnserve password database")
-	errPasswordNotRegular = errors.New("svnserve password database is not a regular file")
+	errInvalidPasswordDB    = errors.New("cannot read svnserve password database")
+	errPasswordNotRegular   = errors.New("svnserve password database is not a regular file")
+	errPasswordTooLarge     = errors.New("svnserve password database exceeds maximum size")
+	errInvalidChallengeHost = errors.New("invalid CRAM-MD5 challenge hostname")
 )
 
 // DB is an immutable svnserve password database.
@@ -38,15 +44,21 @@ type DB struct {
 
 // Parse reads an svnserve password database.
 func Parse(r io.Reader) (*DB, error) {
+	if r == nil {
+		return nil, errInvalidPasswordDB
+	}
 	doc, err := config.Parse(r)
 	if err != nil {
+		if errors.Is(err, config.ErrConfigTooLarge) {
+			return nil, errPasswordTooLarge
+		}
 		// Config syntax errors can quote the entire password line.
 		return nil, errInvalidPasswordDB
 	}
 	return &DB{doc: doc}, nil
 }
 
-// Load reads a password database from path.
+// Load reads a password database from path, enforcing regular-file and size limits.
 func Load(path string) (*DB, error) {
 	file, err := os.Open(path) //nolint:gosec // The administrator configures the database path.
 	if err != nil {
@@ -60,13 +72,27 @@ func Load(path string) (*DB, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errPasswordNotRegular
 	}
+	if info.Size() > maxPasswordDBBytes {
+		return nil, errPasswordTooLarge
+	}
 	return Parse(file)
 }
 
-// Challenge returns a fresh CRAM-MD5 challenge for hostname.
+// Challenge returns a fresh CRAM-MD5 challenge for hostname. An empty hostname
+// defaults to "localhost"; non-ASCII bytes, control characters, whitespace, and
+// angle brackets are rejected to prevent malformed RFC 2195 challenge headers.
 //
 // Ported from subversion/libsvn_ra_svn/cram.c (1.15.0): make_nonce, svn_ra_svn_cram_server
 func Challenge(hostname string) (string, error) {
+	if hostname == "" {
+		hostname = defaultChallengeHost
+	}
+	for i := range len(hostname) {
+		ch := hostname[i]
+		if ch <= ' ' || ch >= asciiDEL || ch == '<' || ch == '>' {
+			return "", errInvalidChallengeHost
+		}
+	}
 	var nonce [challengeNonceBytes]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return "", fmt.Errorf("generate challenge: %w", err)
@@ -86,7 +112,7 @@ func (db *DB) VerifyCRAM(challenge, response string) (string, bool) {
 // message. Unlike VerifyCRAM this distinguishes unknown users from bad passwords.
 func (db *DB) VerifyCRAMResponse(challenge, response string) (string, string) {
 	sep := strings.LastIndexByte(response, ' ')
-	if sep < 0 || len(response)-sep-1 != 2*md5.Size || strings.IndexByte(response, 0) >= 0 {
+	if sep < 0 || len(response)-sep-1 != cramDigestHexLen || strings.IndexByte(response, 0) >= 0 {
 		return "", cramErrMalformed
 	}
 	digest := response[sep+1:]
@@ -109,9 +135,10 @@ func (db *DB) VerifyCRAMResponse(challenge, response string) (string, string) {
 	mac := hmac.New(md5.New, []byte(password))
 	mac.Write([]byte(challenge))
 	var sumBuf [md5.Size]byte
-	var expected [2 * md5.Size]byte
+	var expected, got [cramDigestHexLen]byte
 	hex.Encode(expected[:], mac.Sum(sumBuf[:0]))
-	if subtle.ConstantTimeCompare(expected[:], []byte(digest)) != 1 {
+	copy(got[:], digest)
+	if subtle.ConstantTimeCompare(expected[:], got[:]) != 1 {
 		return "", cramErrBadPassword
 	}
 	return user, ""

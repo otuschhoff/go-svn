@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -32,6 +33,7 @@ const (
 
 	revParseBase       = 10
 	revParseBitSize    = 63
+	revBufSize         = 24
 	uuidByteLen        = 16
 	uuidVersionByte    = 6
 	uuidVariantByte    = 8
@@ -40,6 +42,16 @@ const (
 	uuidVariantMask    = 0x3f
 	uuidVariantRFC4122 = 0x80
 )
+
+//nolint:gochecknoglobals // cached process hostname for svnsync operational lock tokens
+var cachedLockHostname = sync.OnceValues(os.Hostname)
+
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
 
 // Mirror binds two distinct sessions. Only svnsync should write to Destination,
 // which must be rooted at the repository root and permit revprop changes.
@@ -74,6 +86,7 @@ func Info(ctx context.Context, dst ra.Session) (Metadata, error) {
 	if dst == nil {
 		return Metadata{}, svn.ErrIncorrectParams
 	}
+	ctx = nonNilContext(ctx)
 	p, err := dst.RevProps(ctx, 0)
 	if err != nil {
 		return Metadata{}, err
@@ -92,7 +105,7 @@ func (m Mirror) notify(format string, args ...any) {
 }
 
 func newLockToken() ([]byte, error) {
-	host, err := os.Hostname()
+	host, err := cachedLockHostname()
 	if err != nil {
 		return nil, fmt.Errorf("determine lock owner: %w", err)
 	}
@@ -223,6 +236,7 @@ type operation struct {
 }
 
 func (m Mirror) run(ctx context.Context, fn func(context.Context, *operation) error) error {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -279,13 +293,16 @@ func (o *operation) setString(ctx context.Context, name, v string) error {
 }
 
 func (o *operation) setRev(ctx context.Context, name string, r svn.Revnum) error {
-	var buf [24]byte
+	var buf [revBufSize]byte
 	return o.Destination.ChangeRevProp(ctx, 0, name, strconv.AppendInt(buf[:0], int64(r), revParseBase), nil, true)
 }
 
 // Init records the source (do_initialize). Set allowNonEmpty only for a known
 // matching prefix of the source history; existing revisions aren't compared.
 func (m Mirror) Init(ctx context.Context, allowNonEmpty bool) error {
+	if m.Source != nil && m.Destination != nil && m.Source.URL() != "" && m.Source.URL() == m.Destination.URL() {
+		return svn.NewError(aprEINVAL, "Cannot initialize a repository with itself")
+	}
 	return m.run(ctx, func(ctx context.Context, o *operation) error {
 		head, err := o.uninitializedHead(ctx, allowNonEmpty)
 		if err != nil {
@@ -429,7 +446,7 @@ func (o *operation) complete(ctx context.Context, r svn.Revnum) error {
 	if err := o.setRev(ctx, last, r); err != nil {
 		return err
 	}
-	var buf [24]byte
+	var buf [revBufSize]byte
 	return o.Destination.ChangeRevProp(ctx, 0, copying, nil, strconv.AppendInt(buf[:0], int64(r), revParseBase), false)
 }
 
@@ -455,7 +472,7 @@ func (o *operation) sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	p := replay{operation: o, next: merged + 1, commitProps: commitProps}
+	p := replay{operation: o, next: merged + 1, latest: latest, commitProps: commitProps}
 	err = o.Source.ReplayRange(ctx, p.next, latest, 0, true,
 		func(r svn.Revnum, props svn.Props) (delta.Editor, error) { return p.begin(ctx, r, props) },
 		func(r svn.Revnum, props svn.Props, ed delta.Editor) error { return p.finish(ctx, r, props, ed) },
@@ -465,7 +482,7 @@ func (o *operation) sync(ctx context.Context) error {
 		err = errors.Join(err, editcleanup.Abort(abortCtx, p.active))
 		cancel()
 	}
-	if err == nil && p.next != latest+1 {
+	if err == nil && !p.done {
 		return svn.NewError(svn.ErrIncompleteData, fmt.Sprintf("incomplete replay at r%d", p.next))
 	}
 	return err
@@ -508,15 +525,18 @@ func (o *operation) resume(ctx context.Context, merged svn.Revnum) (svn.Revnum, 
 
 type replay struct {
 	*operation
-	next, committed svn.Revnum
-	commitProps     bool
-	active          delta.Editor
+	next, latest, committed svn.Revnum
+	commitProps, done       bool
+	active                  delta.Editor
 }
 
 // replay_rev_started and commit_callback.
 func (p *replay) begin(ctx context.Context, r svn.Revnum, props svn.Props) (delta.Editor, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if p.done {
+		return nil, svn.NewError(svn.ErrIncompleteData, fmt.Sprintf("unexpected replay revision %d after r%d", r, p.latest))
 	}
 	if p.active != nil || r != p.next {
 		return nil, svn.NewError(svn.ErrIncompleteData, fmt.Sprintf("unexpected replay revision %d, expected %d", r, p.next))
@@ -548,7 +568,7 @@ func (p *replay) begin(ctx context.Context, r svn.Revnum, props svn.Props) (delt
 
 // replay_rev_finished. Never advance the checkpoint before revprops are durable.
 func (p *replay) finish(ctx context.Context, r svn.Revnum, props svn.Props, ed delta.Editor) error {
-	if r != p.next || p.active == nil || ed == nil {
+	if p.done || r != p.next || p.active == nil || ed == nil {
 		return svn.NewError(svn.ErrIncompleteData, fmt.Sprintf("unexpected end of replay revision %d", r))
 	}
 	if err := ed.CloseEdit(ctx); err != nil {
@@ -570,7 +590,11 @@ func (p *replay) finish(ctx context.Context, r svn.Revnum, props svn.Props, ed d
 	if err := p.complete(ctx, r); err != nil {
 		return err
 	}
-	p.next++
+	if r == p.latest {
+		p.done = true
+	} else {
+		p.next++
+	}
 	p.copied(r, props)
 	return nil
 }

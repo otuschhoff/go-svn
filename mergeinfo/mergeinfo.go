@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -16,6 +18,7 @@ const (
 	decimalBase            = 10
 	revnumBitSize          = 64
 	estimatedBytesPerRange = 8
+	estimatedBytesPerLine  = 32
 	nonInheritableSlot     = 0
 	inheritableSlot        = 1
 	maxPreallocRevs        = 1 << 20
@@ -67,7 +70,7 @@ func Parse(value string) (Mergeinfo, error) {
 		if strings.TrimSpace(ranges) == "" {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Mergeinfo for '%s' maps to an empty revision range", path))
 		}
-		if !svnpath.FspathIsCanonical(path) || hasDotSegment(path) {
+		if !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 || !svnpath.FspathIsCanonical(path) || hasDotSegment(path) {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("invalid mergeinfo line %d", lineNumber))
 		}
 		parsed, err := ParseRangelist(ranges)
@@ -156,7 +159,7 @@ func String(info Mergeinfo) string {
 	if len(info) == 0 {
 		return ""
 	}
-	var buf []byte
+	buf := make([]byte, 0, len(info)*estimatedBytesPerLine)
 	for _, path := range slices.Sorted(maps.Keys(info)) {
 		ranges := normalizedView(info[path])
 		if len(ranges) == 0 {
@@ -191,9 +194,9 @@ func appendRangelist(buf []byte, ranges Rangelist) []byte {
 		}
 		first = false
 		switch {
-		case item.Start == item.End-1:
+		case item.End > math.MinInt64 && item.Start == item.End-1:
 			buf = strconv.AppendInt(buf, int64(item.End), decimalBase)
-		case item.Start-1 == item.End:
+		case item.Start > math.MinInt64 && item.Start-1 == item.End:
 			buf = append(buf, '-')
 			buf = strconv.AppendInt(buf, int64(item.Start), decimalBase)
 		case item.Start < item.End:
@@ -338,6 +341,9 @@ func RemoveRangelist(eraser, whiteboard Rangelist, considerInheritance bool) Ran
 // Reverse returns the ranges in reverse order with their endpoints swapped, as needed to
 // undo them.
 func Reverse(ranges Rangelist) Rangelist {
+	if len(ranges) == 0 {
+		return nil
+	}
 	result := make(Rangelist, len(ranges))
 	for index := range ranges {
 		item := ranges[len(ranges)-1-index]
@@ -348,6 +354,9 @@ func Reverse(ranges Rangelist) Rangelist {
 
 // Inheritable returns the normalized ranges that apply to child paths.
 func Inheritable(ranges Rangelist) Rangelist {
+	if len(ranges) == 0 {
+		return nil
+	}
 	norm := normalizedView(ranges)
 	result := make(Rangelist, 0, len(norm))
 	for _, item := range norm {

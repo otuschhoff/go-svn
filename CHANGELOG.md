@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ra.Callbacks.DialContext` opens the TCP connections of `svn://` sessions, so that an application can apply its own network policy to the address it connects to. Nil keeps `net.Dialer`.
+
 ## [0.2.4] - 2026-12-25
 
 ### Added

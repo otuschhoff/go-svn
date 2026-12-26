@@ -63,6 +63,49 @@ keys unless `Prompt.SSHServerTrust` accepts, and always failing closed on key
 mismatches)—unless `$SVN_SSH`, `[tunnels] ssh` (other than `builtin`), or
 `Callbacks.Tunnel` (such as `rasvn.NewSSHTunnel(...)`) overrides it.
 
+## Network policy for svn://
+
+`Callbacks.DialContext` opens every TCP connection of `svn://` sessions,
+including those that the high-level client opens later. To check the address
+that is really used, after the name lookup, set `Control` of a `net.Dialer`:
+
+```go
+dialer := &net.Dialer{
+    Timeout: 10 * time.Second,
+    Control: func(network, address string, _ syscall.RawConn) error {
+        target, err := netip.ParseAddrPort(address) // an IP address, never a name
+        if err != nil {
+            return err
+        }
+        if !allowed(target.Addr().Unmap()) {
+            return errBlocked
+        }
+        return nil
+    },
+}
+svnClient := client.New(&ra.Callbacks{DialContext: dialer.DialContext})
+```
+
+`Control` runs for each address that the dialer tries. If all are refused, the
+operation fails and `errors.Is(err, errBlocked)` is true. There is no second
+attempt without the policy.
+
+`DialContext` covers `svn://` only. A service that accepts untrusted URLs or
+repositories must control every other scheme as well:
+
+- `http://` and `https://`: set `Callbacks.HTTP` to a client whose transport
+  uses the same dialer.
+- `svn+ssh://` and other tunnels: set `Callbacks.Tunnel`, for example to
+  `rasvn.NewSSHTunnel` with `SSHTunnelOptions.DialContext`, or to a function
+  that returns an error. If it is nil, the built-in SSH client dials on its own,
+  and a configured tunnel starts a program.
+- `file://` opens local repositories without a callback. Reject it before the
+  call.
+
+Checking the scheme of the first URL is not enough. Externals can name any
+scheme; `IgnoreExternals` turns off externals only. The repository root comes
+from the server, and `^/` targets and later requests use it.
+
 ## Concurrency and cancellation
 
 Treat a repository session and writable working-copy database as operation
