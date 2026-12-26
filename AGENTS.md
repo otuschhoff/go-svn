@@ -89,6 +89,7 @@ For targeted iteration, run `CGO_ENABLED=1 go test -race ./<pkg>` and
 
 ## Pull Request Rules
 
+- **PR-only `main` (including maintainers/owner):** All changes to `main` — including maintainer changes and post-merge follow-up cleanups — must go through a pull request from a topic branch with green required CI checks and resolved review threads. Never push commits directly to `main`, in the interest of consistency, full CI/review visibility, and avoiding leaving other contributors with a broken or unexpected `main` state.
 - Follow [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) and open with a concrete `## Objective`.
 - Keep PRs scoped to a single objective and preferably **under 100 touched files** (GitHub's patch API caps diffs at ~300 files, breaking diff-only lint).
 - Use Conventional Commits with package scopes (e.g. `fix(fsfs): ...`, `perf(repos): ...`).

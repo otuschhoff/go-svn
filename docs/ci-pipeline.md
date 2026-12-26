@@ -9,6 +9,7 @@ findings.
 
 ## Triggers
 
+- **PR-only `main` (enforced via `Protect main` ruleset):** Direct pushes to `main` are blocked for everyone, including repository owners/admins (no bypass actors). Every change — including maintainer edits and post-merge cleanups — must merge through a pull request with all required status checks green and all review threads resolved, ensuring consistency and preventing other contributors from encountering a broken or unexpected `main` state.
 - Pull requests and pushes to `main` run the normal build and test jobs.
 - Pushes to `main` run the full scheduled-style static analysis set.
 - Scheduled runs execute the 14 configured fuzz targets.

@@ -86,6 +86,7 @@ Additional rules:
 
 ## Pull Requests
 
+- **PR-only `main` (including maintainers/owner):** All changes to `main` — including maintainer changes and post-merge follow-up cleanups — must go through a pull request from a topic branch with green required CI checks and resolved review threads. Direct pushes to `main` are disabled by repository ruleset in the interest of consistency, full CI/review visibility, and avoiding leaving other contributors with a broken or unexpected `main` state.
 - **Start with the objective:** Every pull request must open with a clear statement of the objective it is trying to achieve. It can be as short or as detailed as appropriate, as long as reviewers can verify the code changes against that stated objective. Examples include:
   - **Bug fix / Correctness:** resolving defects, edge cases, race conditions, or data-integrity issues.
   - **Feature:** adding new Subversion commands, protocol capabilities, or library APIs.

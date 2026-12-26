@@ -12,4 +12,4 @@ code generation, refactoring, and code review in this repository.
 - **Performance, concurrency & context:** Minimize heap allocations in hot paths (`strings.Cut`/`SplitSeq`, scratch reuse, `sync.Pool` with full-cap `clear`), coalesce/cache/bound concurrent work where appropriate, and propagate/check `context.Context` across I/O, loops, and cache loads.
 - **Security:** Bound all allocations derived from wire/on-disk input, validate paths, and never leak credentials.
 - **Formatting & verification:** Run `make fmt`, `make check`, `make race` (or targeted `CGO_ENABLED=1 go test -race ./<pkg>`), and `make lint-pr` before finishing.
-- **PRs:** Use [PULL_REQUEST_TEMPLATE.md](PULL_REQUEST_TEMPLATE.md) with a clear `## Objective`, and stay under 100 touched files.
+- **PRs:** All changes to `main` — including maintainer/owner changes and post-merge cleanups — must go through a pull request (never push directly to `main`); use [PULL_REQUEST_TEMPLATE.md](PULL_REQUEST_TEMPLATE.md) with a clear `## Objective`, resolve review threads, and stay under 100 touched files.
