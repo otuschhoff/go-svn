@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -19,6 +20,21 @@ import (
 func TestTimeoutFlags(t *testing.T) {
 	if run(t.Context(), []string{"--handshake-timeout=1s", "--idle-timeout=1m", "--write-timeout=5s", "--max-auth-attempts=3", "-h"}, nil, io.Discard, io.Discard) != 0 {
 		t.Fatal("limits rejected")
+	}
+}
+
+func TestClientLimit(t *testing.T) {
+	for args, want := range map[string]int{
+		"-d": 0, "-d -T": 256, "-d --single-thread": 1, "-d --max-threads=5": 5, "-d --max-threads=0": 1, "-d -T --max-threads=5": 5,
+	} {
+		var o options
+		f := o.flags(strings.Fields(args))
+		if err := errors.Join(f.Parse(strings.Fields(args)), o.checkUsage(f), o.applyLimits()); err != nil {
+			t.Fatal(err)
+		}
+		if got := o.server.MaxConnections; got != want {
+			t.Errorf("%s: limit %d, want %d", args, got, want)
+		}
 	}
 }
 

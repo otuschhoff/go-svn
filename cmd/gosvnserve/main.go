@@ -124,7 +124,7 @@ func (o *options) flags(args []string) *flag.FlagSet {
 	f.DurationVar(&s.IdleTimeout, "idle-timeout", 0, "TCP read timeout after handshake")
 	f.DurationVar(&s.WriteTimeout, "write-timeout", 0, "TCP write timeout")
 	f.IntVar(&s.MaxAuthAttempts, "max-auth-attempts", 0, "attempts per authentication exchange (0 unlimited)")
-	f.IntVar(&s.MaxConnections, "max-threads", defaultMaxThreads, "maximum concurrent clients")
+	f.IntVar(&s.MaxConnections, "max-threads", 0, "maximum concurrent clients (default 256 with -T, otherwise unlimited)")
 	f.Bool("foreground", true, "stay in foreground (always)")
 	f.IntVar(&o.compression, "compression", defaultCompressionLevel, "compression level (0-9)")
 	f.IntVar(&o.compression, "c", defaultCompressionLevel, "compression level (0-9)")
@@ -235,6 +235,8 @@ func (o *options) checkFlag(fl *flag.Flag) error {
 		if o.identity == "" {
 			return errors.New("--tunnel-user requires -t and a nonempty username")
 		}
+	case "max-threads":
+		o.server.MaxConnections = max(1, o.server.MaxConnections)
 	case "config-file", "pid-file", "log-file", "listen-host":
 		if fl.Value.String() == "" {
 			return fmt.Errorf("empty --%s", fl.Name)
@@ -252,9 +254,12 @@ func (o *options) applyLimits() error {
 		return errors.New("timeouts and authentication attempt limit must not be negative")
 	}
 	s.Locator.Cache = o.buildCache()
-	s.MaxConnections = max(1, s.MaxConnections)
-	if o.single {
+	// svnserve.c limits clients only with -T; its default mode forks for each one.
+	switch {
+	case o.single:
 		s.MaxConnections = 1
+	case o.threads && s.MaxConnections == 0:
+		s.MaxConnections = defaultMaxThreads
 	}
 	if o.maxRequestMiB >= maxSizeLimitMiB || o.maxResponseMiB >= maxSizeLimitMiB {
 		return errors.New("size limit out of range")
