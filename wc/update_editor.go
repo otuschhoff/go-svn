@@ -108,6 +108,7 @@ type updateDirectory struct {
 	obstructed   bool
 	existed      bool
 	shadowed     bool
+	notified     bool
 	shadowDepth  int
 }
 
@@ -919,10 +920,17 @@ func (editor *updateEditor) closeShadow(ctx context.Context, name string, kind s
 			return sqlTargetError("insert shadow delete layer for", rel, err)
 		}
 	}
+	// An added directory was reported before its children.
+	if kind != svn.NodeDir || action != 'A' {
+		editor.notifyShadow(name, kind, action)
+	}
+	return nil
+}
+
+func (editor *updateEditor) notifyShadow(name string, kind svn.NodeKind, action byte) {
 	if fn := editor.options.Notify; fn != nil {
 		fn(notify.Notify{Action: notify.ActionUpdateShadowed, ContentState: action, Path: editor.localPath(name), Kind: kind})
 	}
-	return nil
 }
 
 // The editor sends a replacement as delete followed by add. Keep non-tree conflicts.
@@ -1014,7 +1022,8 @@ func (directory *updateDirectory) AddDirectory(ctx context.Context, name string,
 		if err := directory.markEdited(ctx); err != nil {
 			return nil, err
 		}
-		return &updateDirectory{editor: directory.editor, parent: directory, path: name, added: true, props: make(svn.Props), depth: depth, shadowDepth: d}, nil
+		directory.editor.notifyShadow(name, svn.NodeDir, 'A')
+		return &updateDirectory{editor: directory.editor, parent: directory, path: name, added: true, props: make(svn.Props), depth: depth, shadowDepth: d, notified: true}, nil
 	}
 	if directory.obstructed {
 		child := &updateDirectory{editor: directory.editor, path: name, added: true, props: make(svn.Props), depth: depth, obstructed: true, shadowed: true}
@@ -1053,7 +1062,18 @@ func (directory *updateDirectory) startAddition(ctx context.Context) (delta.DirE
 	if err := directory.writeNode(ctx, PresenceIncomplete); err != nil {
 		return nil, err
 	}
+	// A local add taken over by the update is reported on close, with its property state.
+	if !directory.adopted {
+		directory.notifyAdded()
+	}
 	return directory, nil
+}
+
+// notifyAdded reports an added directory before its children, like add_directory
+// in subversion/libsvn_wc/update_editor.c (1.15.0).
+func (directory *updateDirectory) notifyAdded() {
+	directory.notified = true
+	directory.editor.notifyChange(directory.path, svn.NodeDir, true, directory.existed, directory.localAdded || directory.obstructed, directory.shadowed, 0, 0)
 }
 
 func (editor *updateEditor) addDirectoryOnDisk(ctx context.Context, name, local string, depth svn.Depth, source *delta.CopySource) (delta.DirEditor, error) {
@@ -1075,7 +1095,9 @@ func (editor *updateEditor) addDirectoryOnDisk(ctx context.Context, name, local 
 		if err != nil {
 			return nil, err
 		}
-		return &updateDirectory{editor: editor, path: name, added: true, props: properties.Clone(), baseProps: properties, workingProps: properties.Clone(), depth: depth}, nil
+		child := &updateDirectory{editor: editor, path: name, added: true, props: properties.Clone(), baseProps: properties, workingProps: properties.Clone(), depth: depth}
+		child.notifyAdded()
+		return child, nil
 	}
 	child := &updateDirectory{editor: editor, path: name, added: true, props: make(svn.Props), depth: depth}
 	if err := child.writeNode(ctx, PresenceIncomplete); err != nil {
@@ -1084,6 +1106,7 @@ func (editor *updateEditor) addDirectoryOnDisk(ctx context.Context, name, local 
 	if _, err := editor.database.Enqueue(ctx, WorkItem(workDirInstall, editor.relpath(name))); err != nil {
 		return nil, err
 	}
+	child.notifyAdded()
 	return child, nil
 }
 
@@ -1360,7 +1383,9 @@ func (directory *updateDirectory) Close(ctx context.Context) error {
 	if err := directory.recordDirectoryConflicts(ctx); err != nil {
 		return err
 	}
-	directory.editor.notifyChange(directory.path, svn.NodeDir, directory.added, directory.existed, directory.localDeleted || directory.localAdded || directory.obstructed, directory.shadowed || directory.conflicted, 0, prop)
+	if !directory.notified {
+		directory.editor.notifyChange(directory.path, svn.NodeDir, directory.added, directory.existed, directory.localDeleted || directory.localAdded || directory.obstructed, directory.shadowed || directory.conflicted, 0, prop)
+	}
 	if directory.localDeleted {
 		return directory.updateMovedChildren(ctx, prop)
 	}
@@ -1368,7 +1393,7 @@ func (directory *updateDirectory) Close(ctx context.Context) error {
 }
 
 // markEdited records a real incoming change for the directory and its parents,
-// and only then the conflict of a directory obstructed by a file.
+// and only then the conflict of a directory deleted locally or obstructed by a file.
 //
 // Ported from subversion/libsvn_wc/update_editor.c (1.15.0): mark_directory_edited.
 func (directory *updateDirectory) markEdited(ctx context.Context) error {
@@ -1379,6 +1404,14 @@ func (directory *updateDirectory) markEdited(ctx context.Context) error {
 		return err
 	}
 	directory.childEdited = true
+	if directory.localDeleted && directory.shadowDepth == 0 {
+		directory.notified = true
+		if err := directory.editor.database.recordTreeConflict(ctx, directory.editor, directory.path, svn.NodeDir, "deleted", "edited"); err != nil {
+			return err
+		}
+		directory.editor.notifyChange(directory.path, svn.NodeDir, directory.added, directory.existed, true, false, 0, 0)
+		return nil
+	}
 	if directory.shadowDepth != obstructedAncestor || !directory.conflicted {
 		return nil
 	}
@@ -1411,7 +1444,7 @@ func (directory *updateDirectory) closeShadow(ctx context.Context) error {
 func (directory *updateDirectory) recordDirectoryConflicts(ctx context.Context) error {
 	editor := directory.editor
 	db := editor.database
-	if directory.localDeleted {
+	if directory.localDeleted && !directory.notified {
 		if err := db.recordTreeConflict(ctx, editor, directory.path, svn.NodeDir, "deleted", "edited"); err != nil {
 			return err
 		}

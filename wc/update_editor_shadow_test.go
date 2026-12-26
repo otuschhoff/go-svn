@@ -45,8 +45,8 @@ func TestUpdateEditorShadowReplacement(t *testing.T) {
 	if !c.Tree || c.TreeAction != "replaced" || c.TreeReason != "edited" || c.Left.Kind != svn.NodeFile || c.Right.Kind != svn.NodeDir || !c.Text || c.WorkingPath != "mine" {
 		t.Fatalf("replacement conflict = %+v", c)
 	}
-	if len(events) != 1 || events[0].Action != notify.ActionUpdateShadowed || events[0].ContentState != 'A' || events[0].Path != editor.localPath("victim") {
-		t.Fatalf("replacement events = %+v", events)
+	if len(events) != 0 {
+		t.Fatalf("events of an added directory on close = %+v", events)
 	}
 
 	// A subsequent property edit on the shadowed directory must be replayable.
@@ -57,7 +57,7 @@ func TestUpdateEditorShadowReplacement(t *testing.T) {
 	if err = dir.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(editor.shadowChanges) != 1 || editor.shadowChanges[0].Path != "victim" || len(events) != 2 || events[1].ContentState != 'U' {
+	if len(editor.shadowChanges) != 1 || editor.shadowChanges[0].Path != "victim" || len(events) != 1 || events[0].Action != notify.ActionUpdateShadowed || events[0].ContentState != 'U' || events[0].Path != editor.localPath("victim") {
 		t.Fatalf("shadowed property edit = %+v, events = %+v", editor.shadowChanges, events)
 	}
 }
