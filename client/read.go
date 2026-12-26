@@ -906,24 +906,7 @@ func (client *Client) WalkTargets(ctx context.Context, value string, revision sv
 		return visit(value)
 	}
 	if !svnpath.IsURL(value) && (revision.Kind == svn.RevisionUnspecified || revision.Kind == svn.RevisionWorking || revision.Kind == svn.RevisionBase) {
-		db, err := wc.Open(ctx, value, wc.Options{})
-		if err != nil {
-			return err
-		}
-		defer func() { _ = db.Close() }()
-		layer := wc.PropertiesWorking
-		if revision.Kind == svn.RevisionBase {
-			layer = wc.PropertiesBase
-		}
-		if _, err = db.PropList(ctx, value, layer); errors.Is(err, svn.ErrUnversionedResource) {
-			return visit(value) // The walk skips absent nodes, but the caller named this one.
-		}
-		if err != nil {
-			return err
-		}
-		return db.WalkProperties(ctx, value, depth, layer, func(name string, _ svn.Props) error {
-			return visit(filepath.Join(db.RootPath(), filepath.FromSlash(name)))
-		})
+		return walkWorkingTargets(ctx, value, revision, depth, visit)
 	}
 	if err := visit(value); err != nil {
 		return err
@@ -933,6 +916,27 @@ func (client *Client) WalkTargets(ctx context.Context, value string, revision sv
 			return visit(entry.URL + "@") // no peg revision
 		}
 		return visit(entry.URL)
+	})
+}
+
+func walkWorkingTargets(ctx context.Context, value string, revision svn.Revision, depth svn.Depth, visit func(string) error) error {
+	db, err := wc.Open(ctx, value, wc.Options{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	layer := wc.PropertiesWorking
+	if revision.Kind == svn.RevisionBase {
+		layer = wc.PropertiesBase
+	}
+	if _, err = db.PropList(ctx, value, layer); errors.Is(err, svn.ErrUnversionedResource) {
+		return visit(value) // The walk skips absent nodes, but the caller named this one.
+	}
+	if err != nil {
+		return err
+	}
+	return db.WalkProperties(ctx, value, depth, layer, func(name string, _ svn.Props) error {
+		return visit(filepath.Join(db.RootPath(), filepath.FromSlash(name)))
 	})
 }
 
