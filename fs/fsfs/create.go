@@ -37,7 +37,8 @@ type CreateOptions struct {
 
 func validateCreateCompression(format int, compression Compression) error {
 	switch compression {
-	case "", CompressionNone, CompressionZlib:
+	case "", CompressionNone, CompressionZlib,
+		"zlib-1", "zlib-2", "zlib-3", "zlib-4", "zlib-5", "zlib-6", "zlib-7", "zlib-8", "zlib-9":
 		return nil
 	case CompressionLZ4:
 		if format < defaultFSFSFormat {
