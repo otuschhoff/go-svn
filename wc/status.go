@@ -213,6 +213,7 @@ type statusWalkCache struct {
 	locks           []wcLockRow
 	pendingFileInfo []pendingFileInfoUpdate
 	precomputedFS   map[string]precomputedFSStatus
+	missingByCase   map[string]bool // relpaths that only a name in other case makes accessible
 }
 
 type leanStatusRow struct {
@@ -241,6 +242,15 @@ func (database *Database) tryPureBaseStatus(ctx context.Context, targetRelpath s
 	rows, rootReposPath, ok, err := database.scanLeanStatusRows(ctx, targetRelpath, options.Depth)
 	if err != nil || !ok {
 		return false, err
+	}
+	if !options.skipUnversioned {
+		relpaths := make([]string, len(rows))
+		for i := range rows {
+			relpaths[i] = rows[i].relpath
+		}
+		if len(database.missingByCase(ctx, relpaths)) != 0 {
+			return false, nil
+		}
 	}
 	dirty, versionedSet, dirs := database.probeLeanStatusRows(ctx, rows, rootReposPath, targetRelpath, options)
 	// If many rows have stale/mismatched mtimes (e.g. after touch or an Apache
@@ -474,7 +484,8 @@ func (database *Database) recordLeanUnversionedEntries(ctx context.Context, targ
 			continue
 		}
 		localPath := filepath.Join(dir.Path, entry.Name())
-		if err := database.visitStatusPath(ctx, target, localPath, entry, options, statuses, cache); err != nil {
+		// SkipDir only tells a directory walk not to descend.
+		if err := database.visitStatusPath(ctx, target, localPath, entry, options, statuses, cache); err != nil && !errors.Is(err, filepath.SkipDir) {
 			return err
 		}
 	}
@@ -508,8 +519,13 @@ func (database *Database) prepareStatusWalk(ctx context.Context, targetRelpath s
 	if parentInfo != nil {
 		cache.infos[parentInfo.RelativePath] = parentInfo
 	}
-	for _, info := range versionedInfos {
+	relpaths := make([]string, len(versionedInfos))
+	for i, info := range versionedInfos {
 		cache.infos[info.RelativePath] = info
+		relpaths[i] = info.RelativePath
+	}
+	if !options.skipUnversioned {
+		cache.missingByCase = database.missingByCase(ctx, relpaths)
 	}
 	return versionedInfos, cache, nil
 }
@@ -1136,6 +1152,9 @@ func (database *Database) filesystemStatus(ctx context.Context, info *Info) (Sta
 }
 
 func (database *Database) filesystemStatusCached(ctx context.Context, info *Info, cache *statusWalkCache) (StatusKind, error) {
+	if cache != nil && cache.missingByCase[info.RelativePath] {
+		return StatusMissing, nil
+	}
 	if pre, ok := lookupPrecomputedFS(cache, info.RelativePath); ok {
 		if pre.err != nil {
 			return StatusNone, pre.err
