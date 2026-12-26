@@ -72,6 +72,11 @@ type Info struct {
 	Lock              *svn.Lock
 }
 
+// absent reports whether the row only records that the working copy lacks the node.
+func (info *Info) absent() bool {
+	return info.Presence == PresenceNotPresent || info.Presence == PresenceExcluded || info.Presence == PresenceServerExcluded
+}
+
 type nodeRow struct {
 	relpath, reposPath, presence, kind, properties, depth, checksum string
 	opDepth                                                         int

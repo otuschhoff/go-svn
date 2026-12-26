@@ -52,6 +52,11 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	if len(paths) == 0 {
 		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", absolutePath(targetPath)))
 	}
+	if options.Depth == svn.DepthInfinity {
+		if err = database.checkRevertParent(ctx, targetPath, relpath); err != nil {
+			return err
+		}
+	}
 	selected, changed, conflicts, err := database.selectRevertTargets(ctx, relpath, paths, options)
 	if err != nil {
 		return err
@@ -122,6 +127,9 @@ func (database *Database) evaluateRevertPath(ctx context.Context, relpath, curre
 		}
 		return false, false, false, true, nil
 	}
+	if info.Schedule == ScheduleDelete && info.Conflict == nil && info.OperationDepth < relpathDepth(relpath) {
+		return false, false, false, false, nil // Deleted with a directory above the target.
+	}
 	if !matchesRevertFilter(current, relpath, info, options) {
 		return false, false, false, false, nil
 	}
@@ -130,6 +138,19 @@ func (database *Database) evaluateRevertPath(ctx context.Context, relpath, curre
 	}
 	keep, modified, err := database.classifyRevertTarget(ctx, relpath, p, info, options)
 	return keep, info.Conflict != nil, modified, false, err
+}
+
+// checkRevertParent rejects a target that a directory above it added, copied or deleted.
+// Ported from libsvn_wc/wc_db.c: op_revert_recursive_txn.
+func (database *Database) checkRevertParent(ctx context.Context, targetPath, relpath string) error {
+	info, err := database.InfoIncludingConflicts(ctx, targetPath)
+	if err != nil {
+		return err
+	}
+	if info.OperationDepth > 0 && info.OperationDepth != relpathDepth(relpath) {
+		return svn.NewError(svn.ErrWCInvalidOperationDepth, fmt.Sprintf("Can't revert '%s' without reverting parent", info.Path))
+	}
+	return nil
 }
 
 func hasPrefixDir(roots []string, current string) bool {

@@ -344,6 +344,9 @@ func (client *Client) setProperty(ctx context.Context, db *wc.Database, targetPa
 	action := notify.ActionPropertyModified
 	if value == nil {
 		_, found, err := db.PropGet(ctx, targetPath, name, wc.PropertiesWorking)
+		if errors.Is(err, svn.ErrUnversionedResource) {
+			err = db.SetProperty(ctx, targetPath, name, nil, force) // Its error names the reason.
+		}
 		if err != nil {
 			return err
 		}

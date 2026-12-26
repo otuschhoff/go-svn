@@ -1306,8 +1306,12 @@ func (database *Database) SetProperty(ctx context.Context, targetPath, name stri
 	if err != nil {
 		return err
 	}
-	if info.Schedule == ScheduleDelete {
-		return svn.NewError(svn.ErrWCInvalidSchedule, fmt.Sprintf("Can't set properties on '%s': invalid status for updating properties.", info.Path))
+	if info.Schedule == ScheduleDelete || info.absent() {
+		message := fmt.Sprintf("Can't set properties on '%s': invalid status for updating properties.", info.Path)
+		if info.absent() {
+			return svn.Wrap(svn.ErrWCInvalidSchedule, message, svn.ErrWCPathNotFound)
+		}
+		return svn.NewError(svn.ErrWCInvalidSchedule, message)
 	}
 	if value != nil {
 		value, err = canonicalWCProperty(info, name, value, force)
