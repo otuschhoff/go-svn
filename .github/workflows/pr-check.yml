@@ -16,12 +16,17 @@ jobs:
     name: PR size & objective check
     runs-on: ubuntu-latest
     steps:
-      - name: Check PR objective and file count
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Check PR objective, file count, and recent optimization churn
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
+            const { execFileSync } = require("child_process");
             const pr = context.payload.pull_request;
             const changedFiles = pr.changed_files ?? 0;
+            const baseRef = pr.base.ref;
             const body = (pr.body ?? "").replace(/<!--[\s\S]*?-->/g, "").trim();
             const warnings = [];
 
@@ -45,7 +50,39 @@ jobs:
               warnings.push(msg);
             }
 
-            await core.summary
+            // Flag PR files recently touched by perf/hardening/polish commits on baseRef
+            // so reviewers verify recent optimizations/guards are not accidentally undone.
+            let churnRows = [];
+            try {
+              execFileSync("git", ["fetch", "--no-tags", "origin", baseRef], { stdio: "ignore" });
+              const diffFiles = execFileSync(
+                "git",
+                ["diff", "--name-only", `origin/${baseRef}...HEAD`],
+                { encoding: "utf8" }
+              ).trim().split("\n").filter(Boolean);
+              for (const file of diffFiles) {
+                if (!file.endsWith(".go") || file.endsWith("_test.go")) continue;
+                const hits = execFileSync(
+                  "git",
+                  [
+                    "log", "--since=21 days ago", "--no-merges",
+                    "--extended-regexp", "--regexp-ignore-case",
+                    "--grep=perf|hardening|polish|zero-alloc|optimize|harden",
+                    "--format=%h %s", `origin/${baseRef}`, "--", file
+                  ],
+                  { encoding: "utf8" }
+                ).trim();
+                if (hits) {
+                  const recent = hits.split("\n").slice(0, 3).join("; ");
+                  churnRows.push([file, recent]);
+                  core.warning(`Recently hardened/optimized file modified: ${file} (${recent})`);
+                }
+              }
+            } catch (err) {
+              core.info(`Recent-churn check skipped: ${err.message}`);
+            }
+
+            const summary = core.summary
               .addHeading("PR Guardrails", 3)
               .addTable([
                 [
@@ -63,5 +100,22 @@ jobs:
                   String(changedFiles),
                   changedFiles > preferredMaxFiles ? "Warning" : "OK",
                 ],
-              ])
-              .write();
+                [
+                  "Recently optimized files touched",
+                  String(churnRows.length),
+                  churnRows.length > 0 ? "Review carefully" : "OK",
+                ],
+              ]);
+
+            if (churnRows.length > 0) {
+              summary
+                .addHeading("Recently Hardened / Optimized Files Modified", 4)
+                .addTable([
+                  [
+                    { data: "File", header: true },
+                    { data: "Recent commits on " + baseRef, header: true },
+                  ],
+                  ...churnRows,
+                ]);
+            }
+            await summary.write();

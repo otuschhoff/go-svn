@@ -170,7 +170,8 @@ func (q *request) lock(old *svn.Lock) error {
 		return err
 	}
 	target := fsaccess.LockTarget{Revision: svn.InvalidRevnum}
-	token, comment, steal := fsaccess.NewLockToken(), "", strings.Contains(h.Get(davxml.Options), davOptionLockSteal)
+	token, steal := fsaccess.NewLockToken(), strings.Contains(h.Get(davxml.Options), davOptionLockSteal)
+	var comment string
 	if refresh {
 		if old == nil {
 			return httpError(http.StatusPreconditionFailed)

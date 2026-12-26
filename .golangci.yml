@@ -67,6 +67,9 @@ linters:
     - sloglint
     - unused
     - ineffassign
+    - wastedassign
+    - makezero
+    - usetesting
     - unparam
     - unconvert
     - nolintlint

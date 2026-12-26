@@ -54,7 +54,8 @@ func statusError(response *http.Response) *svn.Error {
 		}
 	}
 	reason := statusReason(response)
-	code, message := svn.ErrRADAVRequestFailed, ""
+	code := svn.ErrRADAVRequestFailed
+	var message string
 	switch response.StatusCode {
 	case http.StatusMovedPermanently:
 		code, message = svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved permanently to '%s'", response.Header.Get("Location"))

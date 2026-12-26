@@ -83,7 +83,7 @@ jobs:
           go-version: "1.26.x"
           check-latest: true
           cache: true
-      - run: go test -race -timeout 20m ./...
+      - run: go test -race -shuffle=on -count=1 -timeout 20m ./...
 
   lint:
     name: Static analysis
@@ -126,6 +126,14 @@ jobs:
         env:
           GOOS: windows
         run: golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...
+      - name: golangci-lint (PR diff — integration tests & strict perf/context rules)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          golangci-lint run --build-tags=integration --new-from-rev="origin/$BASE_REF" --max-issues-per-linter=0 --max-same-issues=0 ./...
+          golangci-lint run --new-from-rev="origin/$BASE_REF" --enable=prealloc,perfsprint,contextcheck --max-issues-per-linter=0 --max-same-issues=0 ./...
 
   vulnerability-scan:
     name: Vulnerability scan
