@@ -165,7 +165,7 @@ func TestReadAndExportMatchReference(t *testing.T) {
 			} {
 				target := root + suffix
 				var got []string
-				err := instance.List(ctx, target, client.ListOptions{Depth: svn.DepthInfinity}, func(entry client.ListEntry) error {
+				err := instance.List(t.Context(), target, client.ListOptions{Depth: svn.DepthInfinity}, func(entry client.ListEntry) error {
 					if entry.Entry.Path != entry.Path || entry.URL != target+"/"+entry.Path {
 						t.Errorf("%s: inconsistent entry %+v", target, entry)
 					}
@@ -199,7 +199,7 @@ func TestReadAndExportMatchReference(t *testing.T) {
 			} `xml:"logentry"`
 		}
 		decodeSVNXML(t, svnTool, []string{"log", "--xml", "-r", "2:1", rootURL + "/trunk/readme@2"}, &reference)
-		var expected []string
+		expected := make([]string, 0, len(reference.Entries))
 		for _, entry := range reference.Entries {
 			expected = append(expected, entry.Revision+":"+entry.Author+":"+entry.Message)
 		}

@@ -115,7 +115,7 @@ func TestDiffMatchesReference(t *testing.T) {
 			t.Run("replace", func(t *testing.T) { diffMatrix(t, c, svnTool, auth, target(2), target(3), "") })
 			if transport != "file" {
 				var out bytes.Buffer
-				if err := c.Diff(ctx, target(1), target(2), &out, client.DiffOptions{Depth: svn.DepthInfinity}); err != nil || bytes.Contains(out.Bytes(), []byte("secret")) || !bytes.Contains(out.Bytes(), []byte("modified")) {
+				if err := c.Diff(t.Context(), target(1), target(2), &out, client.DiffOptions{Depth: svn.DepthInfinity}); err != nil || bytes.Contains(out.Bytes(), []byte("secret")) || !bytes.Contains(out.Bytes(), []byte("modified")) {
 					t.Fatalf("denied subtree: %v %s", err, out.Bytes())
 				}
 			}
@@ -144,7 +144,7 @@ func TestURLWorkingDiff(t *testing.T) {
 			base, c, auth := diffServer(t, repo, transport, "")
 			root := base + "/trunk"
 			work := filepath.Join(t.TempDir(), "wc")
-			if _, err := c.Checkout(ctx, root, work, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			if _, err := c.Checkout(t.Context(), root, work, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 				t.Fatal(err)
 			}
 			for _, n := range []string{"local", "same", "both"} {
@@ -152,10 +152,10 @@ func TestURLWorkingDiff(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := c.Delete(ctx, filepath.Join(work, "delete"), wc.DeleteOptions{}); err != nil {
+			if err := c.Delete(t.Context(), filepath.Join(work, "delete"), wc.DeleteOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.Copy(ctx, filepath.Join(work, "local"), filepath.Join(work, "copy")); err != nil {
+			if err := c.Copy(t.Context(), filepath.Join(work, "local"), filepath.Join(work, "copy")); err != nil {
 				t.Fatal(err)
 			}
 			run := func(args ...string) {

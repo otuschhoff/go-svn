@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -28,7 +29,7 @@ func apacheHistoryRepo(t *testing.T) *repos.Repository {
 	mustHistory(t, err)
 	for i, action := range []string{"mkdir other", "mkdir old put - old/f", "put - old/f", "cp 3 old copy", "rm old", "mkdir old put - old/f"} {
 		cmd := exec.Command(mucc, append([]string{"-U", repo.URL(), "-m", "history", "--"}, strings.Fields(action)...)...) //nolint:gosec // integration test invokes local svnmucc
-		cmd.Stdin = strings.NewReader(fmt.Sprint(i + 1))
+		cmd.Stdin = strings.NewReader(strconv.Itoa(i + 1))
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("svnmucc %s: %v: %s", action, err, out)
 		}

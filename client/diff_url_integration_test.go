@@ -109,7 +109,7 @@ func TestURLDiff(t *testing.T) {
 			left, right := target("", 0), target("", 1)
 			t.Run("summary", func(t *testing.T) {
 				var paths []string
-				err := instance.DiffSummarize(ctx, left, right, opts, func(s client.DiffSummary) error { paths = append(paths, s.Path); return nil })
+				err := instance.DiffSummarize(t.Context(), left, right, opts, func(s client.DiffSummary) error { paths = append(paths, s.Path); return nil })
 				if err != nil || !equalStrings(paths, []string{"binary", "dir/é@#%", "dir", "empty"}) {
 					t.Fatalf("paths=%q err=%v", paths, err)
 				}
@@ -117,7 +117,7 @@ func TestURLDiff(t *testing.T) {
 			t.Run("patch", func(t *testing.T) {
 				for _, pair := range [][2]client.DiffTarget{{left, right}, {right, left}, {target("/dir", 1), target("/dir", 2)}} {
 					var got bytes.Buffer
-					if err := instance.Diff(ctx, pair[0], pair[1], &got, opts); err != nil {
+					if err := instance.Diff(t.Context(), pair[0], pair[1], &got, opts); err != nil {
 						t.Fatal(err)
 					}
 					old, newURL := pair[0].Target[len(root):], pair[1].Target[len(root):]
@@ -150,7 +150,7 @@ func TestURLDiff(t *testing.T) {
 						b = target("/dir/é@%23%25", 2)
 					}
 					var got bytes.Buffer
-					if err := instance.Diff(ctx, a, b, &got, client.DiffOptions{Depth: tc.depth, Git: tc.git}); err != nil {
+					if err := instance.Diff(t.Context(), a, b, &got, client.DiffOptions{Depth: tc.depth, Git: tc.git}); err != nil {
 						t.Fatal(err)
 					}
 					args := []string{"diff", "--depth", tc.depth.String(), "--old", repo.URL() + a.Target[len(root):], "--new", repo.URL() + b.Target[len(root):]}
@@ -166,7 +166,7 @@ func TestURLDiff(t *testing.T) {
 				})
 			}
 			t.Run("mid-report", func(t *testing.T) {
-				mid, stop := context.WithCancel(ctx)
+				mid, stop := context.WithCancel(t.Context())
 				defer stop()
 				count := 0
 				err := instance.DiffSummarize(mid, left, right, opts, func(client.DiffSummary) error { count++; stop(); return nil })
@@ -174,7 +174,7 @@ func TestURLDiff(t *testing.T) {
 					t.Fatalf("%d callbacks, err=%v", count, err)
 				}
 			})
-			canceled, cancel := context.WithCancel(ctx)
+			canceled, cancel := context.WithCancel(t.Context())
 			cancel()
 			var out bytes.Buffer
 			if err := instance.Diff(canceled, left, right, &out, opts); !errors.Is(err, context.Canceled) {
@@ -185,10 +185,10 @@ func TestURLDiff(t *testing.T) {
 				t.Errorf("summary cancel: %v", err)
 			}
 			if transport == "authenticated" {
-				if err := c.DiffSummarize(ctx, left, right, opts, unexpected); !errors.Is(err, svn.ErrAuthnNoProvider) {
+				if err := c.DiffSummarize(t.Context(), left, right, opts, unexpected); !errors.Is(err, svn.ErrAuthnNoProvider) {
 					t.Errorf("anonymous summary: %v", err)
 				}
-				if err := c.Diff(ctx, left, right, &out, opts); !errors.Is(err, svn.ErrAuthnNoProvider) || out.Len() != 0 {
+				if err := c.Diff(t.Context(), left, right, &out, opts); !errors.Is(err, svn.ErrAuthnNoProvider) || out.Len() != 0 {
 					t.Errorf("anonymous diff: %v, %d bytes", err, out.Len())
 				}
 			}

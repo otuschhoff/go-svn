@@ -215,12 +215,17 @@ func TestApacheReadWire(t *testing.T) {
 
 func compareReadWire(t *testing.T, s *Server, command, user string) {
 	t.Helper()
-	args, auth := []string{"-i"}, "( ANONYMOUS ( 0: ) ) "
+	args := make([]string, 0, 4)
+	auth := "( ANONYMOUS ( 0: ) ) "
 	if user != "" {
-		args, auth = []string{"-t", "--tunnel-user=" + user}, "( EXTERNAL ( 0: ) ) "
+		args = append(args, "-t", "--tunnel-user="+user)
+		auth = "( EXTERNAL ( 0: ) ) "
+	} else {
+		args = append(args, "-i")
 	}
+	args = append(args, "-r", s.Locator.Root)
 	input := hello + auth + "( " + command + " ) ( get-latest-rev ( ) ) "
-	cmd := exec.CommandContext(t.Context(), "svnserve", append(args, "-r", s.Locator.Root)...) //nolint:gosec // integration test invokes local svnserve
+	cmd := exec.CommandContext(t.Context(), "svnserve", args...) //nolint:gosec // integration test invokes local svnserve
 	cmd.Stdin = strings.NewReader(input)
 	want, err := cmd.Output()
 	if err != nil {

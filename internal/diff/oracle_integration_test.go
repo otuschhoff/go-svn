@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -90,7 +91,7 @@ func TestApacheBatch(t *testing.T) {
 		t.Fatal(blame, origins)
 	}
 	for i, origin := range origins {
-		if strings.Fields(blame[i])[0] != fmt.Sprint(origin) {
+		if strings.Fields(blame[i])[0] != strconv.Itoa(origin) {
 			t.Fatalf("svn blame %q vs %v", blame, origins)
 		}
 	}

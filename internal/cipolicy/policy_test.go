@@ -361,6 +361,8 @@ func TestToolVersionsInLockstep(t *testing.T) {
 	t.Parallel()
 	makefile := readRepoFile(t, "Makefile")
 	ciYML := readRepoFile(t, ".github/workflows/ci.yml")
+	benchYML := readRepoFile(t, ".github/workflows/benchmark.yml")
+	releaseYML := readRepoFile(t, ".github/workflows/release.yml")
 
 	makeVars := make(map[string]string)
 	for raw := range strings.SplitSeq(makefile, "\n") {
@@ -374,11 +376,14 @@ func TestToolVersionsInLockstep(t *testing.T) {
 		makeVar     string
 		pkg         string
 		cachePrefix string
+		workflow    string
+		content     string
 	}{
-		{"GOLANGCI_LINT_VERSION", "github.com/golangci/golangci-lint/v2/cmd/golangci-lint", "gl-"},
-		{"GOVULNCHECK_VERSION", "golang.org/x/vuln/cmd/govulncheck", "-go1.27-"},
-		{"ACTIONLINT_VERSION", "github.com/rhysd/actionlint/cmd/actionlint", "al-"},
-		{"DEADCODE_VERSION", "golang.org/x/tools/cmd/deadcode", "dc-"},
+		{"GOLANGCI_LINT_VERSION", "github.com/golangci/golangci-lint/v2/cmd/golangci-lint", "gl-", ".github/workflows/ci.yml", ciYML},
+		{"GOVULNCHECK_VERSION", "golang.org/x/vuln/cmd/govulncheck", "-go1.27-", ".github/workflows/ci.yml", ciYML},
+		{"ACTIONLINT_VERSION", "github.com/rhysd/actionlint/cmd/actionlint", "al-", ".github/workflows/ci.yml", ciYML},
+		{"DEADCODE_VERSION", "golang.org/x/tools/cmd/deadcode", "dc-", ".github/workflows/ci.yml", ciYML},
+		{"BENCHSTAT_VERSION", "golang.org/x/perf/cmd/benchstat", "-go1.26-", ".github/workflows/benchmark.yml", benchYML},
 	}
 
 	for _, tc := range checks {
@@ -387,13 +392,76 @@ func TestToolVersionsInLockstep(t *testing.T) {
 			t.Errorf("Makefile is missing %s", tc.makeVar)
 			continue
 		}
-		hasInstall, hasCache := checkToolVersionLockstep(ciYML, tc.pkg, tc.cachePrefix, ver)
+		hasInstall, hasCache := checkToolVersionLockstep(tc.content, tc.pkg, tc.cachePrefix, ver)
 		if !hasInstall {
-			t.Errorf(".github/workflows/ci.yml does not install exact %s@%s (out of sync with Makefile %s)", tc.pkg, ver, tc.makeVar)
+			t.Errorf("%s does not install exact %s@%s (out of sync with Makefile %s)", tc.workflow, tc.pkg, ver, tc.makeVar)
 		}
 		if !hasCache {
-			t.Errorf(".github/workflows/ci.yml cache key does not contain exact %s%s for %s", tc.cachePrefix, ver, tc.makeVar)
+			t.Errorf("%s cache key does not contain exact %s%s for %s", tc.workflow, tc.cachePrefix, ver, tc.makeVar)
 		}
+	}
+
+	// GoReleaser must use an exact pinned version (no floating "~> v2" range)
+	// matching Makefile GORELEASER_VERSION in both ci.yml and release.yml.
+	grVer, ok := makeVars["GORELEASER_VERSION"]
+	if !ok {
+		t.Error("Makefile is missing GORELEASER_VERSION")
+	} else {
+		wantGR := "version: " + grVer
+		for name, content := range map[string]string{
+			".github/workflows/ci.yml":      ciYML,
+			".github/workflows/release.yml": releaseYML,
+		} {
+			if strings.Contains(content, `"~> v2"`) {
+				t.Errorf("%s uses floating GoReleaser range \"~> v2\"; pin exact %s", name, grVer)
+			}
+			if !strings.Contains(content, wantGR) {
+				t.Errorf("%s does not contain %q (out of sync with Makefile GORELEASER_VERSION)", name, wantGR)
+			}
+		}
+	}
+}
+
+func TestCosignReleaseSigning(t *testing.T) {
+	t.Parallel()
+	cfg := readRepoFile(t, ".goreleaser.yml")
+	for _, required := range []string{"signs:", "cmd: cosign", "artifacts: checksum"} {
+		if !strings.Contains(cfg, required) {
+			t.Errorf(".goreleaser.yml is missing Cosign release signing setting %q", required)
+		}
+	}
+	releaseYML := readRepoFile(t, ".github/workflows/release.yml")
+	if !strings.Contains(releaseYML, "sigstore/cosign-installer@") {
+		t.Error(".github/workflows/release.yml must install cosign via sigstore/cosign-installer")
+	}
+	if !strings.Contains(releaseYML, "--skip=sign") {
+		t.Error(".github/workflows/release.yml snapshot dry-run must explicitly pass --skip=sign")
+	}
+}
+
+func TestFullTreeIntegrationLintAndDependabotGuard(t *testing.T) {
+	t.Parallel()
+	ciYML := readRepoFile(t, ".github/workflows/ci.yml")
+	if strings.Contains(ciYML, "--new-from-rev") {
+		t.Error(".github/workflows/ci.yml should run full-tree --build-tags=integration lint without --new-from-rev")
+	}
+	if strings.Count(ciYML, "golangci-lint run --build-tags=integration") < 3 {
+		t.Error(".github/workflows/ci.yml must run full-tree --build-tags=integration across Linux, macOS, and Windows")
+	}
+
+	autoMerge := readRepoFile(t, ".github/workflows/dependabot-auto-merge.yml")
+	for _, required := range []string{
+		"permissions: {}",
+		"if: github.actor == 'dependabot[bot]'",
+		"version-update:semver-major",
+		"dependabot/fetch-metadata@",
+	} {
+		if !strings.Contains(autoMerge, required) {
+			t.Errorf(".github/workflows/dependabot-auto-merge.yml is missing required security guard %q", required)
+		}
+	}
+	if strings.Contains(autoMerge, "actions/checkout") {
+		t.Error(".github/workflows/dependabot-auto-merge.yml must not check out untrusted PR code")
 	}
 }
 

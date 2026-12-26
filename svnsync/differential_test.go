@@ -6,10 +6,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -205,7 +205,7 @@ func compareParsed(t *testing.T, cmdline string, want, got []byte) {
 	t.Helper()
 	dir := t.TempDir()
 	for i, v := range [][]byte{want, got} {
-		if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), v, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i)), v, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

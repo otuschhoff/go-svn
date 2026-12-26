@@ -162,7 +162,7 @@ func authzOracleAccess(t *testing.T, base, localDir, suffix, rules, anonAccess s
 			if user.name != "" {
 				u.User = url.UserPassword(user.name, "password")
 			}
-			remote, _, err := ra.Open(ctx, u.String(), nil)
+			remote, _, err := ra.Open(t.Context(), u.String(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

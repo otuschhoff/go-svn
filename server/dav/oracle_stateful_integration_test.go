@@ -547,7 +547,8 @@ func TestOracleLargePayloadAndSpecialPathsParity(t *testing.T) {
 		if err := os.WriteFile(largePath, large, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		toAdd := []string{largePath}
+		toAdd := make([]string, 0, 1+len(specialNames))
+		toAdd = append(toAdd, largePath)
 		for _, name := range specialNames {
 			p := filepath.Join(wcDir, "trunk", name)
 			if err := os.WriteFile(p, []byte("content of "+name+"\n"), 0o600); err != nil {
@@ -581,7 +582,7 @@ func TestOracleMultiUserAndMergeinfoParity(t *testing.T) {
 	})
 
 	runWorkflow := func(baseURL string) []string {
-		var codes []string
+		codes := make([]string, 0, 2)
 		root := t.TempDir()
 		wcAlice := filepath.Join(root, "alice")
 		wcBob := filepath.Join(root, "bob")

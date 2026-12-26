@@ -35,7 +35,8 @@ type tree struct {
 }
 
 func (x tree) canonical() string {
-	var attrs, children []string
+	var attrs []string
+	children := make([]string, 0, len(x.Children))
 	for _, a := range x.Attrs {
 		if a.Name.Space != "xmlns" && a.Name.Local != "xmlns" {
 			attrs = append(attrs, fmt.Sprintf("%v=%q", a.Name, a.Value))
@@ -184,7 +185,8 @@ func TestApacheDAV(t *testing.T) {
 					a := start(t, root, servers.DockerOptions{DisableV2: v1, AuthzFile: rules})
 					g := httptest.NewServer(&Handler{ParentPath: root, MountPath: "/svn", DisableV2: v1, AuthzFile: rules, User: func(r *http.Request) string { user, _, _ := r.BasicAuth(); return user }})
 					defer g.Close()
-					probes := []probe{
+					probes := make([]probe, 0, 41)
+					probes = append(probes, []probe{
 						{"PROPFIND", "basic/!svn/rvr/4/missing", "", "0"},
 						{"PROPFIND", "basic/!svn/vcc/default", `<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`, "0"},
 						{"GET", "basic/missing", "", ""},
@@ -210,7 +212,7 @@ func TestApacheDAV(t *testing.T) {
 						{"REPORT", "basic/!svn/bc/3", `<S:get-deleted-rev-report xmlns:S="svn:"><S:path>trunk/run.sh</S:path><S:peg-revision>3</S:peg-revision><S:end-revision>4</S:end-revision></S:get-deleted-rev-report>`, ""},
 						{"REPORT", "basic", `<S:get-locks-report xmlns:S="svn:" depth="infinity"/>`, ""},
 						{"REPORT", "props/!svn/bc/3", `<S:inherited-props-report xmlns:S="svn:"><S:revision>3</S:revision><S:path>trunk/props.txt</S:path></S:inherited-props-report>`, ""},
-					}
+					}...)
 					endpoint := "basic/!svn/me"
 					if v1 {
 						endpoint = "basic/!svn/vcc/default"
@@ -319,8 +321,7 @@ func cli(t *testing.T, root, oracle string, v1 bool) {
 	baseURL := startCLI(t, root, v1)
 	run := func(base string) []string {
 		dir := t.TempDir()
-		var outputs []string
-		for _, args := range []string{
+		commands := []string{
 			"checkout @basic wc",
 			"update -r 2 wc",
 			"status -u wc",
@@ -336,7 +337,9 @@ func cli(t *testing.T, root, oracle string, v1 bool) {
 			"propget svn:eol-style @basic/trunk/README.txt",
 			"proplist -v @basic/trunk/README.txt",
 			"mergeinfo @mergeinfo/trunk @mergeinfo/branches/feature",
-		} {
+		}
+		outputs := make([]string, 0, len(commands))
+		for _, args := range commands {
 			argv := append([]string{"--non-interactive", "--no-auth-cache", "--username", "fixture", "--password", "fixture", "--config-dir", "cfg"}, strings.Fields(strings.ReplaceAll(args, "@", base))...)
 			c := exec.Command("svn", argv...) //nolint:gosec // integration test invokes local svn
 			c.Dir = dir

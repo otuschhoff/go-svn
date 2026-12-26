@@ -65,11 +65,14 @@ func TestApacheWire(t *testing.T) {
 				passwd = ""
 			}
 			configure(t, s, tc.config, passwd)
-			args := []string{"-i"}
+			args := make([]string, 0, 4)
 			if tc.tunnel != "" {
-				args = []string{"-t", "--tunnel-user=" + tc.tunnel}
+				args = append(args, "-t", "--tunnel-user="+tc.tunnel)
+			} else {
+				args = append(args, "-i")
 			}
-			cmd := exec.CommandContext(t.Context(), exe, append(args, "-r", s.Locator.Root)...) //nolint:gosec // integration test invokes local svnserve
+			args = append(args, "-r", s.Locator.Root)
+			cmd := exec.CommandContext(t.Context(), exe, args...) //nolint:gosec // integration test invokes local svnserve
 			cmd.Stdin = strings.NewReader(tc.input)
 			want, apacheErr := cmd.Output()
 			var got bytes.Buffer

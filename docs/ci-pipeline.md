@@ -13,27 +13,30 @@ findings.
 - Pull requests and pushes to `main` run the full Pure Go OS matrix, Go 1.27 forward-compatibility leg, race detector, full-tree static analysis, vulnerability scan, cross-compile, and integration harness.
 - Scheduled runs execute the 21 configured fuzz targets (kept in lockstep with [`scripts/fuzz-targets.txt`](../scripts/fuzz-targets.txt)), daily Apache SVN 1.15.0 conformance (`conformance.yml`), daily high-seed DAV oracle stress + weekly Apache official `cmdline` test suites (`apache-cmdline.yml`), and weekly OpenSSF Scorecard (`scorecard.yml`).
 - CodeQL runs via GitHub's managed Default setup (configured in repository Code
-  Security settings, without a custom workflow file) for Go, GitHub Actions, and
-  Python on pushes, pull requests, and scheduled scans.
+  Security settings with the `extended` / `security-extended` query suite, without
+  a custom workflow file) for Go, GitHub Actions, and Python on pushes, pull
+  requests, and scheduled scans.
 
 ## Test Jobs
 
 | Job | Purpose |
 | --- | --- |
-| Pure Go (`pure-go`) | Build and test with `-shuffle=on` on Linux, macOS, and Windows with `CGO_ENABLED=0` (with a Linux coverage total written to `$GITHUB_STEP_SUMMARY`); also verify `gosvn_no_modernc` and `gosvn_no_ssh` build tags. |
+| Pure Go (`pure-go`) | Build and test with `-shuffle=on` on Linux, macOS, and Windows with `CGO_ENABLED=0` (with Linux total coverage and PR changed-file function coverage written to `$GITHUB_STEP_SUMMARY`); also verify `gosvn_no_modernc` and `gosvn_no_ssh` build tags. |
 | Pure Go forward-compat (`go-next`) | Run `go test -shuffle=on` on Linux with the latest stable Go minor (`1.27.x`) to catch forward-compatibility regressions early while `1.26.x` remains the certified floor. |
 | Race detector (`race`) | Run the full unit suite with `-race -shuffle=on -count=1` on Linux with `CGO_ENABLED=1`. |
-| Static analysis (`lint`) | Check `go.mod`/`go.sum` integrity (`go mod verify`, `go mod tidy -diff`), GoReleaser configuration (`goreleaser check`), GitHub Actions workflows (`actionlint`), reachability (`deadcode -test -tags=integration`), formatting (`golangci-lint fmt --diff`), full-tree `golangci-lint` across Linux/macOS/Windows, and PR-diff integration test linting. Compiled tool binaries in `~/go/bin` are cached by OS, arch, Go minor, and pinned tool versions. |
+| Static analysis (`lint`) | Check `go.mod`/`go.sum` integrity (`go mod verify`, `go mod tidy -diff`), GoReleaser configuration (exact pinned version), GitHub Actions workflows (`actionlint`), reachability (`deadcode -test -tags=integration`), formatting (`golangci-lint fmt --diff`), and full-tree `golangci-lint --build-tags=integration` across Linux/macOS/Windows. Compiled tool binaries in `~/go/bin` are cached by OS, arch, Go minor, and pinned tool versions. |
 | Vulnerability scan (`vulnerability-scan`) | Run cached `govulncheck ./...` on the latest stable Go minor (`1.27.x`). |
 | Cross-compile (`cross-compile`) | Build on Linux for `windows/arm64` (`./...`) and `js/wasm` (`-tags gosvn_no_modernc ./fs/fsfs`). |
 | Integration (`integration`) | Install Apache Subversion and `mod_dav_svn`, then run the server integration harness and DAV oracle tests with `-count=1` (PR/push) or the full integration suite (scheduled/manual). |
 | Fuzz (`fuzz`) | Run all 21 scheduled fuzz targets from [`scripts/fuzz-targets.txt`](../scripts/fuzz-targets.txt) for 10 minutes per target and upload `**/testdata/fuzz/**` crashers on failure. |
+| Benchmarks (`benchmark.yml`) | Weekly baseline and PR-label (`benchmark`) hot-path benchmark runs (`./delta ./fs/fsfs ./rasvn ./wc`) summarized with cached `benchstat` (comparing PR `HEAD` against `origin/$BASE_REF`). |
 | Conformance (`conformance.yml`) | Daily/manual build of Apache Subversion (`1.15.0` default, cached by version) from official SHA-512-verified tarball + full differential parity and integration suite with `-count=1`. |
 | Apache cmdline (`apache-cmdline.yml`) | Weekly parity run of Apache Subversion's official Python `cmdline` test suite against `gosvn-httpd` (HTTPv2 and HTTPv1) and `gosvnserve`, plus daily high-seed DAV oracle stress (`GOSVN_ORACLE_SEEDS=25`). Uses the local composite action [`.github/actions/build-svn-cmdline-helpers`](../.github/actions/build-svn-cmdline-helpers/action.yml) to cache the sparse checkout and compiled C helpers. |
-| Release (`release.yml`) | Tag-triggered (`v*`) pure-Go cross-compiled release via GoReleaser v2 (`-trimpath` + `mod_timestamp` for reproducible archives), Syft SBOMs, SHA-256 checksums, and GitHub SLSA build provenance (`actions/attest-build-provenance`). |
-| CodeQL | Analyze Go, GitHub Actions, and Python code for security and data-flow findings. |
+| Release (`release.yml`) | Tag-triggered (`v*`) pure-Go cross-compiled release via exact-pinned GoReleaser v2 (`-trimpath` + `mod_timestamp` for reproducible archives), Syft SBOMs, SHA-256 checksums signed via keyless Sigstore Cosign (`checksums.txt.sigstore.json`), and GitHub SLSA build provenance (`actions/attest-build-provenance`). |
+| CodeQL | Analyze Go, GitHub Actions, and Python code with the `extended` (`security-extended`) query suite. |
 | OpenSSF Scorecard (`scorecard.yml`) | Weekly supply-chain posture scan uploaded to GitHub Code Scanning. |
 | PR Guardrails (`pr-check.yml`) | Non-blocking PR check verifying a filled-in `## Objective`, preferred `< 100` touched files, and flagging recently hardened/optimized files for extra review care. |
+| Dependabot Auto-Merge (`dependabot-auto-merge.yml`) | Enables GitHub auto-merge (`--auto --squash`) for `dependabot[bot]` minor/patch PRs (never semver-major), without checking out PR code; `Protect main` branch protection enforces that all required CI checks pass before merging. |
 | Copilot Auto-Review (`copilot-auto-review.yml`) | Requests Copilot code review for allowlisted external contributor PRs via `pull_request_target` without checking out untrusted PR code (`permissions: {}`). |
 
 ## Build Tags and SQLite Backends
@@ -60,8 +63,7 @@ The Static analysis job runs these checks:
 3. GitHub Actions workflow validation (`actionlint`).
 4. Whole-program dead-code check (`deadcode -test -tags=integration ./...`).
 5. `golangci-lint fmt --diff` (`gofumpt` + `gci` import grouping).
-6. Full-tree `golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...` across `GOOS=linux`, `GOOS=darwin`, and `GOOS=windows` (including `govet`, `staticcheck`, `gosec`, `depguard`, `prealloc`, `perfsprint`, `contextcheck`, and all allowlisted linters in [`.golangci.yml`](../.golangci.yml)).
-7. Pull-request diff lint with `--build-tags=integration --new-from-rev="origin/$BASE_REF"` (scheduled to promote to full-tree once integration-test lint cleanup lands).
+6. Full-tree `golangci-lint run --build-tags=integration --max-issues-per-linter=0 --max-same-issues=0 ./...` across `GOOS=linux`, `GOOS=darwin`, and `GOOS=windows` (including `govet`, `staticcheck`, `gosec`, `depguard`, `prealloc`, `perfsprint`, `contextcheck`, and all allowlisted linters in [`.golangci.yml`](../.golangci.yml)).
 
 A separate offline configuration ([`.golangci-report.yml`](../.golangci-report.yml),
 run via `make lint-report`) is maintained for periodic heavyweight audits
@@ -76,9 +78,10 @@ invariants regress:
 - **SHA-pinned Actions:** Every external `uses:` reference in `.github/workflows/*.yml`, `.github/actions/*/action.yml`, and `.github/copilot-setup-steps.yml` must be pinned to a full 40-hex-character commit SHA with a `# v...` comment.
 - **Least-privilege permissions & checkout hygiene:** Every workflow declares top-level `permissions:` and every `actions/checkout` step sets `persist-credentials: false` so `GITHUB_TOKEN` is never left in `.git/config`.
 - **Explicit job timeouts:** Every job in every workflow declares `timeout-minutes` to prevent hung runs from consuming the 6-hour default runner limit.
-- **Tool version lockstep:** `GOLANGCI_LINT_VERSION`, `GOVULNCHECK_VERSION`, `ACTIONLINT_VERSION`, and `DEADCODE_VERSION` in [`Makefile`](../Makefile) must match both the `go install` commands and cache keys in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+- **Tool version lockstep:** `GOLANGCI_LINT_VERSION`, `GOVULNCHECK_VERSION`, `ACTIONLINT_VERSION`, `DEADCODE_VERSION`, `BENCHSTAT_VERSION`, and exact-pinned `GORELEASER_VERSION` in [`Makefile`](../Makefile) must match the install commands, action versions, and cache keys in `ci.yml`, `benchmark.yml`, and `release.yml`.
+- **Full-tree integration lint & Dependabot guard:** `ci.yml` must run full-tree `--build-tags=integration` across all 3 OSes (no `--new-from-rev`), and `dependabot-auto-merge.yml` must enforce `permissions: {}`, `github.actor == 'dependabot[bot]'`, semver-major exclusion, and zero code checkouts.
 - **Fuzz matrix lockstep:** [`scripts/fuzz-targets.txt`](../scripts/fuzz-targets.txt) and `.github/workflows/ci.yml`'s `fuzz` matrix must contain the exact same set of `Fuzz*` targets, and every target must exist in its package's `*_test.go` files.
-- **GoReleaser completeness & reproducibility:** Every `cmd/<name>` binary must be built by [`.goreleaser.yml`](../.goreleaser.yml) with `CGO_ENABLED=0`, `-trimpath`, `mod_timestamp`, SHA-256 `checksum`, and Syft `sboms`.
+- **GoReleaser completeness, signing & reproducibility:** Every `cmd/<name>` binary must be built by [`.goreleaser.yml`](../.goreleaser.yml) with `CGO_ENABLED=0`, `-trimpath`, `mod_timestamp`, SHA-256 `checksum`, keyless Cosign `signs`, and Syft `sboms`.
 - **Toolchain patch freshness:** Workflows must use explicit minor wildcards (`1.26.x` / `1.27.x` with `check-latest: true`) rather than `go-version-file: go.mod` (which would install unpatched `1.26.0`).
 
 Notable special cases documented inline in workflows:

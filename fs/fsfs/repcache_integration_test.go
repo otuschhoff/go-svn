@@ -106,7 +106,8 @@ func TestRepCacheInterop(t *testing.T) {
 	changed := bytes.Clone(original)
 	changed[123]++
 	mucc("cp", "1", "a", "copy", "put", put("changed", changed), "copy")
-	args := []string{"put", file, "copy"}
+	args := make([]string, 0, 3+24*5)
+	args = append(args, "put", file, "copy")
 	for i := range 24 {
 		p := fmt.Sprintf("dir%d", i)
 		args = append(args, "mkdir", p, "put", file, p+"/file")

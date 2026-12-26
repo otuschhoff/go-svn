@@ -45,9 +45,12 @@ jobs:
             }
           }
       - run: go build ./...
-      - name: Run unit tests (Linux with coverage summary)
+      - name: Run unit tests (Linux with coverage & PR diff-coverage summary)
         if: runner.os == 'Linux'
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           go test -shuffle=on -timeout 20m -coverprofile=coverage.out ./...
           {
@@ -57,6 +60,27 @@ jobs:
             go tool cover -func=coverage.out | tail -n 1
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF" || true
+            changed="$(git diff --name-only "origin/$BASE_REF...HEAD" -- '*.go' ':!*_test.go' 2>/dev/null || true)"
+            if [ -n "$changed" ]; then
+              module="$(go list -m)"
+              diff_cov="$(go tool cover -func=coverage.out | awk -v mod="$module/" -v files="$changed" '
+                BEGIN { split(files, a, "\n"); for (i in a) if (a[i] != "") want[mod a[i]] = 1 }
+                { split($1, p, ":"); if (p[1] in want) print }
+              ')"
+              if [ -n "$diff_cov" ]; then
+                {
+                  echo ""
+                  echo "#### Changed-File Function Coverage"
+                  echo ""
+                  echo '```text'
+                  printf '%s\n' "$diff_cov"
+                  echo '```'
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          fi
           rm -f coverage.out
       - name: Run unit tests (macOS)
         if: runner.os == 'macOS'
@@ -135,7 +159,7 @@ jobs:
       - name: Check GoReleaser configuration
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
-          version: "~> v2"
+          version: v2.20.7
           args: check
       - name: Lint GitHub Actions workflows (actionlint)
         run: |
@@ -153,25 +177,18 @@ jobs:
         run: command -v golangci-lint >/dev/null 2>&1 || go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
       - name: Check formatting (gofumpt + gci)
         run: golangci-lint fmt --diff
-      - name: golangci-lint (Linux)
+      - name: golangci-lint (Linux, incl. integration tests)
         env:
           GOOS: linux
-        run: golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...
-      - name: golangci-lint (macOS)
+        run: golangci-lint run --build-tags=integration --max-issues-per-linter=0 --max-same-issues=0 ./...
+      - name: golangci-lint (macOS, incl. integration tests)
         env:
           GOOS: darwin
-        run: golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...
-      - name: golangci-lint (Windows)
+        run: golangci-lint run --build-tags=integration --max-issues-per-linter=0 --max-same-issues=0 ./...
+      - name: golangci-lint (Windows, incl. integration tests)
         env:
           GOOS: windows
-        run: golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...
-      - name: golangci-lint (PR diff — integration tests)
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          git fetch --no-tags origin "$BASE_REF"
-          golangci-lint run --build-tags=integration --new-from-rev="origin/$BASE_REF" --max-issues-per-linter=0 --max-same-issues=0 ./...
+        run: golangci-lint run --build-tags=integration --max-issues-per-linter=0 --max-same-issues=0 ./...
 
   vulnerability-scan:
     name: Vulnerability scan

@@ -62,6 +62,19 @@ checksum:
   name_template: checksums.txt
   algorithm: sha256
 
+# Keyless Sigstore Cosign signing of checksums.txt using GitHub Actions OIDC
+# (id-token: write in release.yml). Skipped on --snapshot dry-runs.
+signs:
+  - cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args:
+      - sign-blob
+      - "--bundle=${signature}"
+      - "${artifact}"
+      - "--yes"
+    artifacts: checksum
+    output: true
+
 sboms:
   - artifacts: archive
 

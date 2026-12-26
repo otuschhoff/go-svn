@@ -31,8 +31,11 @@ func orderedAttrs(data []byte) []byte {
 
 func diffMatrix(t *testing.T, c *client.Client, tool string, auth []string, a, b client.DiffTarget, work string) {
 	oracle := func(t *testing.T, flags ...string) []byte {
-		args := []string{"diff", "--old", a.Target, "--new", b.Target}
-		cmd := exec.CommandContext(t.Context(), tool, append(append(args, flags...), auth...)...) //nolint:gosec // integration test invokes local svn
+		args := make([]string, 0, 5+len(flags)+len(auth))
+		args = append(args, "diff", "--old", a.Target, "--new", b.Target)
+		args = append(args, flags...)
+		args = append(args, auth...)
+		cmd := exec.CommandContext(t.Context(), tool, args...) //nolint:gosec // integration test invokes local svn
 		cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 		want, err := cmd.CombinedOutput()
 		if err != nil {
