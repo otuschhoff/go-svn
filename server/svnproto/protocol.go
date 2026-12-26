@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/ra"
@@ -127,9 +128,8 @@ func boundedSVNError(err error, limit int) (svn.Code, *svn.Error) {
 			firstCode, hasCode = code, true
 		}
 		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
-			children := multi.Unwrap()
-			for i := len(children) - 1; i >= 0; i-- {
-				stack = append(stack, children[i])
+			for _, child := range slices.Backward(multi.Unwrap()) {
+				stack = append(stack, child)
 			}
 			continue
 		}
