@@ -263,6 +263,21 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			want: "https://alice:xxxxx@other.invalid/repo",
 		},
 		{
+			name: "malformed_simple_host_with_bad_escape_in_fragment",
+			raw:  "https://alice#part:" + pw + "%zz@host/repo",
+			want: "https://alice#part:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_username_only_with_bad_escape_in_fragment",
+			raw:  "https://alice@host#part:" + pw + "%zz@other.invalid/repo",
+			want: "https://alice@host#part:xxxxx@other.invalid/repo",
+		},
+		{
+			name: "valid_simple_host_with_valid_escape_in_fragment_unchanged",
+			raw:  "https://example.com#x=a:b%20c@d",
+			want: "https://example.com#x=a:b%20c@d",
+		},
+		{
 			name: "scheme_relative_authority_password",
 			raw:  "//alice:" + pw + "@host/repo",
 			want: "//alice:xxxxx@host/repo",

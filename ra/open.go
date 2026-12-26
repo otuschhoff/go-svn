@@ -98,6 +98,40 @@ func isSimpleASCIIHostPort(hostPort string) bool {
 	return isSimpleASCIIAuthority(host) && isOptionalDecimalPort(port)
 }
 
+func isValidSimplePrefix(prefix string) bool {
+	if prefix == urlAuthorityPrefix {
+		return true
+	}
+	scheme, ok := strings.CutSuffix(prefix, urlSchemeSep)
+	if !ok || scheme == "" {
+		return false
+	}
+	for i := range len(scheme) {
+		b := scheme[i]
+		isLetter := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+			continue
+		}
+		if !isLetter && (b < '0' || b > '9') && b != '+' && b != '-' && b != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSimpleTail(tail string) bool {
+	for i := range len(tail) {
+		b := tail[i]
+		if b < ' ' || b == asciiDEL || b == '%' {
+			return false
+		}
+	}
+	return true
+}
+
 // RedactURL masks any ":password@" userinfo in a raw URL string so credentials
 // are never leaked in diagnostics even when url.Parse fails or rejects the URL.
 //
@@ -125,16 +159,17 @@ func RedactURL(raw string) string {
 		tail = rest[delim:]
 	}
 	hasQueryOrFrag := tail != "" && tail[0] != '/'
+	simpleQueryOrFrag := hasQueryOrFrag && isValidSimplePrefix(prefix) && isSimpleTail(tail)
 	at := strings.LastIndexByte(authority, '@')
 	if at < 0 {
-		if !hasQueryOrFrag || isSimpleASCIIHostPort(authority) {
+		if !hasQueryOrFrag || (simpleQueryOrFrag && isSimpleASCIIHostPort(authority)) {
 			return raw
 		}
 		return redactIfInvalidURL(prefix, rest, raw)
 	}
 	user, _, hasPass := strings.Cut(authority[:at], ":")
 	if !hasPass {
-		if !hasQueryOrFrag || (isSimpleASCIIAuthority(authority[:at]) && isSimpleASCIIHostPort(authority[at+1:])) {
+		if !hasQueryOrFrag || (simpleQueryOrFrag && isSimpleASCIIAuthority(authority[:at]) && isSimpleASCIIHostPort(authority[at+1:])) {
 			return raw
 		}
 		return redactIfInvalidURL(prefix, rest, raw)
