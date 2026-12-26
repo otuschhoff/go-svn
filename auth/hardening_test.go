@@ -74,4 +74,23 @@ func TestNilContextSafetyAndProviderCancellation(t *testing.T) {
 	if p2.calls != 0 {
 		t.Fatalf("second provider called %d times after context cancellation", p2.calls)
 	}
+
+	// Cancellation triggered by the sole/final provider must propagate without calling Prompt.
+	singleCtx, singleCancel := context.WithCancel(t.Context())
+	promptCalls := 0
+	singleBaton := &Baton{
+		Providers: []Provider{&cancelFirstProvider{cancel: singleCancel}},
+		Prompt: Prompt{
+			Simple: func(context.Context, string, string, bool) (*Credentials, error) {
+				promptCalls++
+				return &Credentials{Kind: Simple, Username: "u", Password: "p"}, nil
+			},
+		},
+	}
+	if _, err = singleBaton.GetCredentials(singleCtx, Simple, "r", ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("single canceled provider = %v, want context.Canceled", err)
+	}
+	if promptCalls != 0 {
+		t.Fatalf("prompt called %d times after final provider canceled context", promptCalls)
+	}
 }

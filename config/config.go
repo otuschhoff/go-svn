@@ -374,6 +374,9 @@ func (document *Document) Set(section, option, value string) {
 	if document == nil {
 		return
 	}
+	if strings.ContainsAny(section, "\r\n") || strings.ContainsAny(option, "\r\n") {
+		return
+	}
 	section, option = normalize(section), normalize(option)
 	if !validSectionName(section) || !validOptionName(option) {
 		return
@@ -410,7 +413,14 @@ func validSectionName(section string) bool {
 }
 
 func validOptionName(option string) bool {
-	return option != "" && !strings.ContainsAny(option, " \t\r\n=:\x00")
+	if option == "" || strings.ContainsAny(option, " \t\r\n=:\x00") {
+		return false
+	}
+	switch option[0] {
+	case '[', '#', ';':
+		return false
+	}
+	return true
 }
 
 func normalizeOptionValue(value string) (string, string) {
@@ -453,10 +463,13 @@ func (config *Config) ApplyOverride(value string) error {
 		return fmt.Errorf("invalid config override %q", value)
 	}
 	option, optionValue, ok := strings.Cut(assignment, "=")
+	if !ok || strings.ContainsAny(file, "\r\n") || strings.ContainsAny(section, "\r\n") || strings.ContainsAny(option, "\r\n") {
+		return fmt.Errorf("invalid config override %q", value)
+	}
 	file = normalize(file)
 	section = normalize(section)
 	option = normalize(option)
-	if !ok || (file != fileConfig && file != fileServers) || !validSectionName(section) || !validOptionName(option) {
+	if (file != fileConfig && file != fileServers) || !validSectionName(section) || !validOptionName(option) {
 		return fmt.Errorf("invalid config override %q", value)
 	}
 	document := config.files[file]

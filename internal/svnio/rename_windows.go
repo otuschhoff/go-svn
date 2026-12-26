@@ -1,6 +1,7 @@
 package svnio
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -17,13 +18,38 @@ const (
 // Rename atomically replaces to with from, retrying transient sharing errors.
 // libsvn_subr/io.c:92-138,4533-4614. Never unlink the destination first.
 func Rename(from, to string) error {
+	return RenameContext(context.Background(), from, to)
+}
+
+// RenameContext atomically replaces to with from, retrying transient sharing
+// errors until ctx is canceled or the retry budget is exhausted.
+func RenameContext(ctx context.Context, from, to string) error {
+	return renameContext(ctx, func() error { return renameOnce(from, to) })
+}
+
+func renameContext(ctx context.Context, attempt func() error) error {
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
-		err := renameOnce(from, to)
-		if retries == maxWin32Retries || !isTransient(err) && !errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		err := attempt()
+		if err == nil || retries == maxWin32Retries || !isTransient(err) && !errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) {
 			return err
 		}
-		time.Sleep(delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-done:
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 		delay = min(2*delay, maxWin32RetryDelay)
 	}
 }

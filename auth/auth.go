@@ -169,6 +169,9 @@ func (baton *Baton) providerCredentials(ctx context.Context, kind Kind, realm, u
 		} else {
 			credentials, err = provider.Get(ctx, kind, realm, username)
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, username, ctxErr
+		}
 		if err == nil && credentials != nil && !containsCredentials(rejected, credentials) {
 			return credentials, username, nil
 		}
@@ -424,7 +427,10 @@ func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials
 	if err != nil {
 		return fmt.Errorf("write temporary auth file: %w", err)
 	}
-	if err = svnio.Rename(temporaryName, path); err != nil {
+	if err = svnio.RenameContext(ctx, temporaryName, path); err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return err
+		}
 		return fmt.Errorf("replace auth cache file: %w", err)
 	}
 	return nil
