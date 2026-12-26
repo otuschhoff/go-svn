@@ -79,6 +79,12 @@ func TestOracleWCNGInteropHandOff(t *testing.T) {
 		t.Fatalf("gosvn status after apache add: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 	runCLI(t, "ci", "-m", "commit apache wc with gosvn", wcDir)
+	if got := runApache("cat", repoURL+"/from-apache.txt"); got != "created by apache svn\n" {
+		t.Fatalf("committed from-apache.txt contents = %q", got)
+	}
+	if got := strings.TrimSpace(runApache("propget", "svn:mime-type", repoURL+"/from-apache.txt")); got != "text/plain" {
+		t.Fatalf("committed svn:mime-type = %q, want text/plain", got)
+	}
 
 	// Phase 3: Apache svnadmin verify must accept the resulting FSFS repository.
 	if out, verifyErr := exec.CommandContext(t.Context(), svnadminBin, "verify", "-q", repoDir).CombinedOutput(); verifyErr != nil { //nolint:gosec // integration test invokes local svnadmin
