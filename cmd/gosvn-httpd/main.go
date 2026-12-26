@@ -207,16 +207,30 @@ func (o *options) serve(handler http.Handler) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	context.AfterFunc(ctx, stop) // A second signal ends the process at once.
+	if o.tlsCert != "" {
+		return runServer(ctx, s, func() error { return s.ListenAndServeTLS(o.tlsCert, o.tlsKey) })
+	}
+	return runServer(ctx, s, s.ListenAndServe)
+}
+
+// runServer runs listen until ctx ends and then waits for the requests in progress.
+// Listen returns as soon as Shutdown starts, not when it has finished.
+func runServer(ctx context.Context, s *http.Server, listen func() error) error {
+	done := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 		defer cancel()
-		_ = s.Shutdown(shutdownCtx)
+		done <- s.Shutdown(shutdownCtx)
 	}()
-	if o.tlsCert != "" {
-		return s.ListenAndServeTLS(o.tlsCert, o.tlsKey) //nolint:wrapcheck // Logged as is before exiting.
+	if err := listen(); !errors.Is(err, http.ErrServerClosed) {
+		return err
 	}
-	return s.ListenAndServe() //nolint:wrapcheck // Logged as is before exiting.
+	if err := <-done; err != nil {
+		return fmt.Errorf("shut down with requests in progress: %w", err)
+	}
+	return nil
 }
 
 func limitConcurrency(limit int, next http.Handler) http.Handler {
@@ -308,14 +322,20 @@ func (r *passwordReloader) refresh(now time.Time) func(string, string) bool {
 		return r.verify
 	}
 	r.lastChecked = now
-	st, statErr := os.Stat(r.filePath)
-	if statErr != nil || (st.ModTime().Equal(r.modTime) && st.Size() == r.size) {
+	st, err := os.Stat(r.filePath)
+	if err == nil && st.ModTime().Equal(r.modTime) && st.Size() == r.size {
 		return r.verify
 	}
-	if raw, readErr := readBoundedConfigFile(r.filePath, "password file"); readErr == nil {
-		r.verify = userdb.HTPasswdFile(string(raw))
-		r.modTime, r.size = st.ModTime(), st.Size()
+	var raw []byte
+	if err == nil {
+		raw, err = readBoundedConfigFile(r.filePath, "password file")
 	}
+	if err != nil {
+		log.Printf("password file not reloaded, the previous passwords stay valid: %v", err)
+		return r.verify
+	}
+	r.verify = userdb.HTPasswdFile(string(raw))
+	r.modTime, r.size = st.ModTime(), st.Size()
 	return r.verify
 }
 

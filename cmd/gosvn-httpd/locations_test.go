@@ -169,18 +169,15 @@ func TestGroupFileCommentsAndNonRegularRejection(t *testing.T) {
 	if err := os.WriteFile(groupFile, []byte("# admins: mallory\n  # ops: eve\ndevs: alice bob\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	groups, ok := loadParsedGroupFile(groupFile)
-	if !ok {
-		t.Fatal("loadParsedGroupFile failed")
-	}
-	if _, commented := groups["# admins"]; commented {
+	groups := &groupReloader{filePath: groupFile}
+	if groups.member("# admins", "mallory") || groups.member("# ops", "eve") {
 		t.Fatal("comment line parsed as group")
 	}
-	if _, ok := groups["devs"]["alice"]; !ok {
+	if !groups.member("devs", "alice") {
 		t.Fatal("expected alice in devs group")
 	}
-	if _, ok := loadParsedGroupFile(dir); ok {
-		t.Fatal("expected directory to be rejected by loadParsedGroupFile")
+	if (&groupReloader{filePath: dir}).member("devs", "alice") {
+		t.Fatal("expected directory to be rejected as a group file")
 	}
 	if _, err := readBoundedConfigFile(dir, "locations config"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("readBoundedConfigFile(dir) = %v, want non-regular file error", err)

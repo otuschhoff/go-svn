@@ -2,11 +2,11 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/server/dav"
 	"github.com/otuschhoff/go-svn/server/userdb"
 )
@@ -134,16 +133,6 @@ func buildLocationPolicy(loc location, verify func(string, string) bool) (dav.Ac
 	return a, nil
 }
 
-const (
-	minGroupReadCap      = 8 << 10
-	maxPooledGroupBufCap = 256 << 10
-	maxGroupFileBytes    = 16 << 20
-	maxGroupCacheBudget  = 8 << 20
-	groupEntryBaseCost   = 256
-	groupMapEntryCost    = 64
-	groupMemberCost      = 16
-)
-
 type groupReloader struct {
 	filePath    string
 	mu          sync.RWMutex
@@ -157,7 +146,7 @@ func (g *groupReloader) member(group, user string) bool {
 	now := time.Now()
 	g.mu.RLock()
 	current := g.groups
-	stale := current == nil || now.Sub(g.lastChecked) >= passwordReloadInterval
+	stale := now.Sub(g.lastChecked) >= passwordReloadInterval
 	g.mu.RUnlock()
 	if stale {
 		current = g.refresh(now)
@@ -169,121 +158,44 @@ func (g *groupReloader) member(group, user string) bool {
 func (g *groupReloader) refresh(now time.Time) map[string]map[string]struct{} {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.groups != nil && now.Sub(g.lastChecked) < passwordReloadInterval {
+	if now.Sub(g.lastChecked) < passwordReloadInterval {
 		return g.groups
 	}
 	g.lastChecked = now
 	st, err := os.Stat(g.filePath)
+	if err == nil && g.groups != nil && st.ModTime().Equal(g.modTime) && st.Size() == g.size {
+		return g.groups
+	}
+	var data []byte
+	if err == nil {
+		data, err = readBoundedConfigFile(g.filePath, "group file")
+	}
 	if err != nil {
+		log.Printf("group file not reloaded, the previous groups stay valid: %v", err)
 		return g.groups
 	}
-	if g.groups != nil && st.ModTime().Equal(g.modTime) && st.Size() == g.size {
-		return g.groups
-	}
-	if loaded, ok := loadParsedGroupFile(g.filePath); ok {
-		g.groups = loaded
-		g.modTime, g.size = st.ModTime(), st.Size()
-	}
+	g.groups = parseGroups(data)
+	g.modTime, g.size = st.ModTime(), st.Size()
 	return g.groups
 }
 
-//nolint:gochecknoglobals // process-wide bounded LRU cache and read buffers for Apache group files
-var (
-	parsedGroupFiles flightlru.Shard[[sha256.Size]byte, map[string]map[string]struct{}]
-	groupReadBuffers = sync.Pool{
-		New: func() any {
-			buf := make([]byte, 0, minGroupReadCap)
-			return &buf
-		},
-	}
-)
-
-func readGroupBytes(f *os.File, maxBytes int) (*[]byte, error) {
-	bufPtr, ok := groupReadBuffers.Get().(*[]byte)
-	if !ok || bufPtr == nil {
-		buf := make([]byte, 0, minGroupReadCap)
-		bufPtr = &buf
-	}
-	b := (*bufPtr)[:0]
-	limit := maxBytes + 1
-	for len(b) < limit {
-		if len(b) == cap(b) {
-			nextCap := min(max(2*cap(b), minGroupReadCap), limit)
-			grown := make([]byte, len(b), nextCap)
-			copy(grown, b)
-			b = grown
+func parseGroups(data []byte) map[string]map[string]struct{} {
+	groups := make(map[string]map[string]struct{})
+	for line := range strings.Lines(string(data)) {
+		line = strings.TrimSpace(line)
+		name, users, ok := strings.Cut(line, ":")
+		if !ok || line[0] == '#' {
+			continue
 		}
-		n, err := f.Read(b[len(b):min(cap(b), limit)])
-		b = b[:len(b)+n]
-		if errors.Is(err, io.EOF) {
-			break
+		name = strings.TrimSpace(name)
+		if groups[name] == nil {
+			groups[name] = make(map[string]struct{})
 		}
-		if err != nil {
-			*bufPtr = b
-			releaseGroupBytes(bufPtr)
-			return nil, fmt.Errorf("read group file: %w", err)
+		for user := range strings.FieldsSeq(users) {
+			groups[name][user] = struct{}{}
 		}
 	}
-	*bufPtr = b
-	return bufPtr, nil
-}
-
-func releaseGroupBytes(bufPtr *[]byte) {
-	if bufPtr == nil || cap(*bufPtr) == 0 || cap(*bufPtr) > maxPooledGroupBufCap {
-		return
-	}
-	*bufPtr = (*bufPtr)[:0]
-	groupReadBuffers.Put(bufPtr)
-}
-
-func loadParsedGroupFile(file string) (map[string]map[string]struct{}, bool) {
-	f, err := os.Open(file) //nolint:gosec // operator-configured locations.json group file
-	if err != nil {
-		return nil, false
-	}
-	info, statErr := f.Stat()
-	if statErr != nil || !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, false
-	}
-	bufPtr, readErr := readGroupBytes(f, maxGroupFileBytes)
-	_ = f.Close()
-	if readErr != nil {
-		return nil, false
-	}
-	defer releaseGroupBytes(bufPtr)
-	data := *bufPtr
-	if len(data) > maxGroupFileBytes {
-		return nil, false
-	}
-	digest := sha256.Sum256(data)
-	groups, err := parsedGroupFiles.Do(digest, maxGroupCacheBudget, func() (map[string]map[string]struct{}, int, error) {
-		parsed := make(map[string]map[string]struct{})
-		cost := groupEntryBaseCost + len(data)
-		for line := range bytes.Lines(data) {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) == 0 || trimmed[0] == '#' {
-				continue
-			}
-			name, users, ok := bytes.Cut(trimmed, []byte(":"))
-			if !ok {
-				continue
-			}
-			key := string(bytes.TrimSpace(name))
-			set := parsed[key]
-			if set == nil {
-				set = make(map[string]struct{})
-				parsed[key] = set
-				cost += groupMapEntryCost + len(key)
-			}
-			for u := range bytes.FieldsSeq(users) {
-				set[string(u)] = struct{}{}
-				cost += groupMemberCost
-			}
-		}
-		return parsed, min(cost, maxGroupCacheBudget), nil
-	})
-	return groups, err == nil
+	return groups
 }
 
 func plain(w http.ResponseWriter, r *http.Request) {
