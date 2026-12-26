@@ -115,8 +115,8 @@ GOSVN_ORACLE_SEEDS=10 go test -tags integration -v -run 'TestOracle|TestFSFSApac
 
 ## 5. Apache Subversion's Official `cmdline` Suite & Nightly Stress (`.github/workflows/apache-cmdline.yml`)
 
-Manual (`workflow_dispatch`) and weekly scheduled GitHub Actions workflow with
-three jobs:
+Manual (`workflow_dispatch`) and daily/weekly scheduled GitHub Actions workflow
+with three jobs:
 1. `apache-cmdline`: compiles `entries-dump`, `atomic-ra-revprop-change`, and
    `wc-lock-tester`, and runs `subversion/tests/cmdline/*_tests.py` across a
    `disable-v2: [false, true]` (`HTTPv2` + `HTTPv1`) matrix against `gosvn-httpd`.

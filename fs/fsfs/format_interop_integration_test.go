@@ -49,6 +49,14 @@ func TestFSFSApacheVerifyAndPackInterop(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Create(%s): %v", tc.name, err)
 			}
+			fsClosed := false
+			t.Cleanup(func() {
+				if !fsClosed {
+					if closeErr := filesystem.Close(); closeErr != nil {
+						t.Errorf("close created FSFS: %v", closeErr)
+					}
+				}
+			})
 
 			// Commit 5 revisions across 2+ shards so `svnadmin pack` actually packs shards.
 			for r := range 5 {
@@ -79,6 +87,7 @@ func TestFSFSApacheVerifyAndPackInterop(t *testing.T) {
 
 			// Close before invoking svnadmin pack so cached loose-revision file
 			// handles are released deterministically (required on Windows).
+			fsClosed = true
 			if err = filesystem.Close(); err != nil {
 				t.Fatalf("close filesystem before pack: %v", err)
 			}

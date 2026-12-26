@@ -92,12 +92,20 @@ func TestOracleSvnsyncParity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = srcSess.Close() }()
+			t.Cleanup(func() {
+				if closeErr := srcSess.Close(); closeErr != nil {
+					t.Errorf("close source RA session: %v", closeErr)
+				}
+			})
 			dstSess, _, err := ra.Open(ctx, goURL, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = dstSess.Close() }()
+			t.Cleanup(func() {
+				if closeErr := dstSess.Close(); closeErr != nil {
+					t.Errorf("close destination RA session: %v", closeErr)
+				}
+			})
 
 			m := Mirror{Source: srcSess, Destination: dstSess}
 			if err = m.Init(ctx, false); err != nil {
