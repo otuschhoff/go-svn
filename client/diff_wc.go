@@ -264,6 +264,10 @@ func (e *diffEditor) localNode(ctx context.Context, name string) error {
 	if w.replaced[name] != nil && !w.deleted[name] {
 		return e.replacedNode(ctx, name)
 	}
+	if s.NodeStatus == wc.StatusDeleted && s.Copied && (w.local || !w.copied) {
+		delete(w.pending, name) // Deleted from a copy: neither BASE nor the working copy has it.
+		return nil
+	}
 	missing := w.missing(name, s)
 	copyBase := missing && s.Copied && !e.reverse && e.summary == nil && !e.options.ShowCopiesAsAdds
 	if missing && !copyBase {
