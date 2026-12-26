@@ -290,6 +290,7 @@ func (decoder *Decoder) requireWhitespace() error {
 
 // Encoder buffers ra_svn items until Flush or the buffer fills.
 type Encoder struct {
+	dst    io.Writer
 	writer *bufio.Writer
 }
 
@@ -304,7 +305,24 @@ func NewEncoder(writer io.Writer) *Encoder {
 	if isNilInterface(writer) {
 		return &Encoder{}
 	}
-	return &Encoder{writer: bufio.NewWriter(writer)}
+	return &Encoder{dst: writer, writer: bufio.NewWriter(writer)}
+}
+
+// scrubBuffer zeroes the entire buffered staging area, including any unflushed
+// bytes left behind by a failed write or Flush.
+func (encoder *Encoder) scrubBuffer() {
+	if encoder == nil || encoder.writer == nil {
+		return
+	}
+	if encoder.writer.Buffered() > 0 {
+		dst := encoder.dst
+		if dst == nil {
+			dst = io.Discard
+		}
+		encoder.writer.Reset(dst)
+	}
+	buf := encoder.writer.AvailableBuffer()
+	clear(buf[:cap(buf)])
 }
 
 // Encode writes one item with its trailing separator, without flushing.

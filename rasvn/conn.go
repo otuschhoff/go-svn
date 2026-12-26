@@ -221,6 +221,7 @@ func (conn *connection) streamCommand(ctx context.Context, name string, body fun
 }
 
 func (conn *connection) authenticate(ctx context.Context) error {
+	ctx = nonNilContext(ctx)
 	request, err := conn.readResponse()
 	if err != nil {
 		return err

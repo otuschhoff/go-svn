@@ -104,6 +104,7 @@ func (conn *connection) authBaton(serverRealm string) auth.Baton {
 }
 
 func (conn *connection) exchangeCredentials(cram bool, credentials *auth.Credentials) (bool, error) {
+	defer conn.writer.scrubBuffer()
 	if !cram {
 		raw := make([]byte, 0, len(credentials.Username)+len(credentials.Password)+2)
 		raw = append(raw, 0)
@@ -115,7 +116,7 @@ func (conn *connection) exchangeCredentials(cram bool, credentials *auth.Credent
 		defer clear(encoded)
 		return conn.exchangeSASL(saslMechPlain, encoded, nil)
 	}
-	return conn.exchangeSASL(saslMechCRAMMD5, nil, func(token []byte) string {
+	return conn.exchangeSASL(saslMechCRAMMD5, nil, func(token []byte) []byte {
 		key := []byte(credentials.Password)
 		mac := hmac.New(md5.New, key)
 		clear(key)
@@ -123,7 +124,10 @@ func (conn *connection) exchangeCredentials(cram bool, credentials *auth.Credent
 		var sumBuf [md5.Size]byte
 		var hexBuf [2 * md5.Size]byte
 		hex.Encode(hexBuf[:], mac.Sum(sumBuf[:0]))
-		reply := credentials.Username + " " + string(hexBuf[:])
+		reply := make([]byte, 0, len(credentials.Username)+1+len(hexBuf))
+		reply = append(reply, credentials.Username...)
+		reply = append(reply, ' ')
+		reply = append(reply, hexBuf[:]...)
 		clear(sumBuf[:])
 		clear(hexBuf[:])
 		return reply
@@ -150,7 +154,7 @@ func credentialsExhausted(err error) bool {
 }
 
 // Only an explicit server rejection permits a retry with new credentials.
-func (conn *connection) exchangeSASL(mechanism string, initial []byte, challenge func([]byte) string) (bool, error) {
+func (conn *connection) exchangeSASL(mechanism string, initial []byte, challenge func([]byte) []byte) (bool, error) {
 	var initialItems []Item
 	if initial != nil {
 		initialItems = append(initialItems, String(initial))
@@ -169,8 +173,10 @@ func (conn *connection) exchangeSASL(mechanism string, initial []byte, challenge
 		case status == wireStatusStep && challenge != nil && len(args) == 1:
 			response := challenge(args[0].String)
 			challenge = nil
-			if err := conn.write(String([]byte(response))); err != nil {
-				return false, err
+			writeErr := conn.write(String(response))
+			clear(response)
+			if writeErr != nil {
+				return false, writeErr
 			}
 		case status == wireStatusSuccess && challenge == nil && len(args) == 0:
 			return false, nil

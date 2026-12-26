@@ -11,6 +11,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/otuschhoff/go-svn/auth"
+	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -360,4 +362,136 @@ func TestReopenPlainSVNNilContext(t *testing.T) {
 		_ = reopened.Close()
 	}
 	<-done
+}
+
+func TestReportFinishAndAuthNilContext(t *testing.T) {
+	t.Parallel()
+	var nilCtx context.Context
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = server.Close() }()
+		dec := NewDecoder(server)
+		enc := NewEncoder(server)
+		// update command -> request CRAM-MD5 password auth to exercise authenticate(nil).
+		if _, err := dec.Decode(); err != nil {
+			return
+		}
+		_ = enc.write(List(Word("success"), List(List(Word(saslMechCRAMMD5)), String([]byte("realm")))))
+		if _, err := dec.Decode(); err != nil {
+			return
+		}
+		_ = enc.write(List(Word("step"), List(String([]byte("<1.2@example.com>")))))
+		if _, err := dec.Decode(); err != nil {
+			return
+		}
+		_ = enc.write(List(Word("success"), List()))
+		// finish-report -> empty auth -> close-edit -> final success.
+		if _, err := dec.Decode(); err != nil {
+			return
+		}
+		_ = enc.write(List(Word("success"), List(List(), String([]byte("realm")))))
+		_ = enc.write(List(Word("close-edit"), List()))
+		if _, err := dec.Decode(); err != nil {
+			return
+		}
+		_ = enc.write(List(Word("success"), List()))
+	}()
+
+	session := &Session{conn: newConnection(client, nil, "alice", "secret", false)}
+	rep, err := session.DoUpdate(nilCtx, 1, "", svn.DepthInfinity, false, false, delta.Noop())
+	if err != nil {
+		t.Fatalf("DoUpdate(nil, ...) = %v, want nil", err)
+	}
+	if err = rep.FinishReport(nilCtx); err != nil {
+		t.Fatalf("FinishReport(nil) = %v, want nil", err)
+	}
+	<-done
+}
+
+type failingWriteStream struct {
+	io.Reader
+}
+
+func (failingWriteStream) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+func (failingWriteStream) Close() error              { return nil }
+
+func assertEncoderBufferZeroed(t *testing.T, enc *Encoder) {
+	t.Helper()
+	if n := enc.writer.Buffered(); n != 0 {
+		t.Fatalf("encoder still has %d buffered bytes after scrub", n)
+	}
+	buf := enc.writer.AvailableBuffer()
+	for i, b := range buf[:cap(buf)] {
+		if b != 0 {
+			t.Fatalf("encoder staging buffer retains non-zero byte 0x%02x at offset %d", b, i)
+		}
+	}
+}
+
+func TestSASLExchangeScrubsEncoderBuffer(t *testing.T) {
+	t.Parallel()
+	creds := &auth.Credentials{Kind: auth.Simple, Username: "alice", Password: "super-secret-password"}
+
+	t.Run("plain_success", func(t *testing.T) {
+		t.Parallel()
+		client, server := net.Pipe()
+		defer func() { _ = client.Close() }()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer func() { _ = server.Close() }()
+			dec := NewDecoder(server)
+			enc := NewEncoder(server)
+			if _, err := dec.Decode(); err != nil {
+				return
+			}
+			_ = enc.write(List(Word("success"), List()))
+		}()
+		conn := newConnection(client, nil, creds.Username, creds.Password, false)
+		if _, err := conn.exchangeCredentials(false, creds); err != nil {
+			t.Fatalf("exchangeCredentials(PLAIN) = %v, want nil", err)
+		}
+		assertEncoderBufferZeroed(t, conn.writer)
+		<-done
+	})
+
+	t.Run("cram_md5_success", func(t *testing.T) {
+		t.Parallel()
+		client, server := net.Pipe()
+		defer func() { _ = client.Close() }()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer func() { _ = server.Close() }()
+			dec := NewDecoder(server)
+			enc := NewEncoder(server)
+			if _, err := dec.Decode(); err != nil {
+				return
+			}
+			_ = enc.write(List(Word("step"), List(String([]byte("<challenge@example.com>")))))
+			if _, err := dec.Decode(); err != nil {
+				return
+			}
+			_ = enc.write(List(Word("success"), List()))
+		}()
+		conn := newConnection(client, nil, creds.Username, creds.Password, false)
+		if _, err := conn.exchangeCredentials(true, creds); err != nil {
+			t.Fatalf("exchangeCredentials(CRAM-MD5) = %v, want nil", err)
+		}
+		assertEncoderBufferZeroed(t, conn.writer)
+		<-done
+	})
+
+	t.Run("plain_failed_write", func(t *testing.T) {
+		t.Parallel()
+		conn := newConnection(failingWriteStream{Reader: strings.NewReader("")}, nil, creds.Username, creds.Password, false)
+		if _, err := conn.exchangeCredentials(false, creds); err == nil {
+			t.Fatal("exchangeCredentials(PLAIN, failing writer) = nil, want error")
+		}
+		assertEncoderBufferZeroed(t, conn.writer)
+	})
 }
