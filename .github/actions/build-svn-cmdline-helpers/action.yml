@@ -19,12 +19,12 @@ runs:
         ver="$(dpkg-query -W -f='${Version}' libsvn-dev 2>/dev/null || echo unknown)"
         echo "version=${ver}" >> "$GITHUB_OUTPUT"
 
-    - name: Cache Apache Subversion cmdline suite and compiled C helpers
+    - name: Restore Apache Subversion cmdline suite and compiled C helpers
       id: cache
-      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: ${{ inputs.dest-dir }}
-        key: svn-cmdline-${{ runner.os }}-${{ runner.arch }}-${{ inputs.svn-tag }}-${{ steps.libsvn.outputs.version }}-v1
+        key: svn-cmdline-${{ runner.os }}-${{ runner.arch }}-${{ inputs.svn-tag }}-${{ steps.libsvn.outputs.version }}-v2
 
     - name: Fetch Apache Subversion cmdline tests and build test helpers
       if: steps.cache.outputs.cache-hit != 'true'
@@ -66,3 +66,10 @@ runs:
           -I"$DEST_DIR/subversion" -I"$DEST_DIR/subversion/include" \
           "$WCTEST_DIR/wc-lock-tester.c" -o "$WCTEST_DIR/wc-lock-tester" \
           -lsvn_wc-1 -lsvn_subr-1 -lapr-1
+
+    - name: Save compiled Apache Subversion cmdline helpers before tests run
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ inputs.dest-dir }}
+        key: svn-cmdline-${{ runner.os }}-${{ runner.arch }}-${{ inputs.svn-tag }}-${{ steps.libsvn.outputs.version }}-v2

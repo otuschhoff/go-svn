@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -43,13 +44,19 @@ func readRepoFile(t *testing.T, rel string) string {
 func workflowFiles(t *testing.T) []string {
 	t.Helper()
 	root := repoRoot(t)
-	matches, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.yml"))
-	if err != nil {
-		t.Fatal(err)
+	var matches []string
+	for _, pat := range []string{"*.yml", "*.yaml"} {
+		found, err := filepath.Glob(filepath.Join(root, ".github", "workflows", pat))
+		if err != nil {
+			t.Fatal(err)
+		}
+		matches = append(matches, found...)
 	}
-	setup := filepath.Join(root, ".github", "copilot-setup-steps.yml")
-	if _, statErr := os.Stat(setup); statErr == nil {
-		matches = append(matches, setup)
+	for _, name := range []string{"copilot-setup-steps.yml", "copilot-setup-steps.yaml"} {
+		setup := filepath.Join(root, ".github", name)
+		if _, statErr := os.Stat(setup); statErr == nil {
+			matches = append(matches, setup)
+		}
 	}
 	slices.Sort(matches)
 	return matches
@@ -58,11 +65,13 @@ func workflowFiles(t *testing.T) []string {
 func actionFiles(t *testing.T) []string {
 	t.Helper()
 	files := workflowFiles(t)
-	matches, err := filepath.Glob(filepath.Join(repoRoot(t), ".github", "actions", "*", "action.yml"))
-	if err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"action.yml", "action.yaml"} {
+		matches, err := filepath.Glob(filepath.Join(repoRoot(t), ".github", "actions", "*", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, matches...)
 	}
-	files = append(files, matches...)
 	slices.Sort(files)
 	return files
 }
@@ -74,14 +83,27 @@ var (
 	makeVarRE     = regexp.MustCompile(`^([A-Z0-9_]+)\s*\?=\s*(\S+)`)
 	fuzzMatrixRE  = regexp.MustCompile(`\{\s*package:\s*(\S+),\s*target:\s*(\S+)\s*\}`)
 	fuzzFuncRE    = regexp.MustCompile(`^func\s+(Fuzz[A-Za-z0-9_]+)\(`)
-	goReleaserCmd = regexp.MustCompile(`^\s*main:\s*\./cmd/([a-zA-Z0-9_-]+)\s*$`)
+	goMinorWildRE = regexp.MustCompile(`^1\.\d+\.x$`)
 )
+
+func lineIndent(line string) int {
+	return len(line) - len(strings.TrimLeft(line, " "))
+}
+
+func unquoteYAMLValue(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		return v[1 : len(v)-1]
+	}
+	return v
+}
 
 // checkUsesPinning returns an error description for every non-local `uses:` line
 // that is not pinned to a full 40-hex-character commit SHA with a `# v...` comment.
 func checkUsesPinning(content string) []string {
 	var violations []string
-	for line := range strings.SplitSeq(content, "\n") {
+	for raw := range strings.SplitSeq(content, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
 		m := usesLineRE.FindStringSubmatch(line)
 		if m == nil {
 			continue
@@ -98,19 +120,19 @@ func checkUsesPinning(content string) []string {
 }
 
 // parseJobBlocks splits a GitHub Actions workflow's `jobs:` section into a map
-// of jobID -> body lines.
+// of jobID -> body lines (stripping trailing CR for CRLF compatibility).
 func parseJobBlocks(content string) map[string][]string {
 	jobs := make(map[string][]string)
 	inJobs := false
 	currentJob := ""
-	for line := range strings.SplitSeq(content, "\n") {
+	for raw := range strings.SplitSeq(content, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
 		if !inJobs {
 			if strings.TrimSpace(line) == "jobs:" && !strings.HasPrefix(line, " ") {
 				inJobs = true
 			}
 			continue
 		}
-		// A non-indented non-empty, non-comment line ends `jobs:`.
 		if line != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "#") {
 			break
 		}
@@ -126,32 +148,106 @@ func parseJobBlocks(content string) map[string][]string {
 	return jobs
 }
 
-// checkCheckoutPersistCredentials verifies that every `actions/checkout` step
-// explicitly sets `persist-credentials: false` so GITHUB_TOKEN is not left in
-// `.git/config` during test execution.
-func checkCheckoutPersistCredentials(content string) []int {
-	lines := strings.Split(content, "\n")
-	var missingLines []int
-	for i, line := range lines {
-		if !strings.Contains(line, "uses: actions/checkout@") {
+// hasJobTimeout reports whether a job block declares a job-level timeout-minutes
+// key (at exact 4-space indentation, ignoring step-level timeouts).
+func hasJobTimeout(jobLines []string) bool {
+	for _, line := range jobLines {
+		if strings.HasPrefix(line, "    timeout-minutes:") {
+			return true
+		}
+	}
+	return false
+}
+
+// parseStepWith parses the `with:` mapping belonging exclusively to the step
+// whose `uses:` appears at lines[usesIdx].
+func parseStepWith(lines []string, usesIdx int) map[string]string {
+	usesLine := lines[usesIdx]
+	trimmedUses := strings.TrimLeft(usesLine, " ")
+	stepIndent := lineIndent(usesLine)
+	if strings.HasPrefix(trimmedUses, "- ") {
+		stepIndent += 2
+	}
+	result := make(map[string]string)
+	inWith := false
+	withIndent := -1
+	for j := usesIdx + 1; j < len(lines); j++ {
+		line := lines[j]
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		found := false
-		for j := i + 1; j < len(lines); j++ {
-			trimmed := strings.TrimSpace(lines[j])
-			if strings.HasPrefix(trimmed, "- ") {
-				break
-			}
-			if trimmed == "persist-credentials: false" {
-				found = true
-				break
-			}
+		indent := lineIndent(line)
+		if indent < stepIndent || (indent == stepIndent && strings.HasPrefix(trimmed, "- ")) {
+			break
 		}
-		if !found {
+		if !inWith {
+			if indent == stepIndent && trimmed == "with:" {
+				inWith = true
+				withIndent = indent
+			}
+			continue
+		}
+		if indent <= withIndent {
+			break
+		}
+		if k, v, ok := strings.Cut(trimmed, ":"); ok {
+			result[strings.TrimSpace(k)] = unquoteYAMLValue(v)
+		}
+	}
+	return result
+}
+
+func splitLinesCRLF(content string) []string {
+	raw := strings.Split(content, "\n")
+	lines := make([]string, len(raw))
+	for i, line := range raw {
+		lines[i] = strings.TrimSuffix(line, "\r")
+	}
+	return lines
+}
+
+// checkCheckoutPersistCredentials verifies that every `actions/checkout` step
+// explicitly sets `persist-credentials: false` inside its own `with:` block.
+func checkCheckoutPersistCredentials(content string) []int {
+	lines := splitLinesCRLF(content)
+	var missingLines []int
+	for i, line := range lines {
+		m := usesLineRE.FindStringSubmatch(line)
+		if m == nil || !strings.HasPrefix(strings.TrimSpace(m[1]), "actions/checkout@") {
+			continue
+		}
+		withMap := parseStepWith(lines, i)
+		if withMap["persist-credentials"] != "false" {
 			missingLines = append(missingLines, i+1)
 		}
 	}
 	return missingLines
+}
+
+// checkSetupGoVersionPolicy verifies that every `actions/setup-go` step uses an
+// explicit minor wildcard (`1.N.x`) with `check-latest: true` and does not use
+// `go-version-file`.
+func checkSetupGoVersionPolicy(content string) []string {
+	lines := splitLinesCRLF(content)
+	var violations []string
+	for i, line := range lines {
+		m := usesLineRE.FindStringSubmatch(line)
+		if m == nil || !strings.HasPrefix(strings.TrimSpace(m[1]), "actions/setup-go@") {
+			continue
+		}
+		withMap := parseStepWith(lines, i)
+		if vf, ok := withMap["go-version-file"]; ok {
+			violations = append(violations, "line "+strconv.Itoa(i+1)+": uses go-version-file="+vf)
+		}
+		if ver := withMap["go-version"]; !goMinorWildRE.MatchString(ver) {
+			violations = append(violations, "line "+strconv.Itoa(i+1)+": go-version="+ver+" must match 1.N.x")
+		}
+		if withMap["check-latest"] != "true" {
+			violations = append(violations, "line "+strconv.Itoa(i+1)+": missing check-latest: true")
+		}
+	}
+	return violations
 }
 
 func TestWorkflowActionsPinnedToCommitSHA(t *testing.T) {
@@ -195,35 +291,41 @@ func TestWorkflowSecurityAndTimeoutPolicy(t *testing.T) {
 			t.Errorf("%s: missing top-level permissions declaration", rel)
 		}
 
-		// Every job must declare an explicit timeout-minutes to avoid 6h hangs.
+		// Every job must declare an explicit job-level timeout-minutes to avoid 6h hangs.
 		jobs := parseJobBlocks(content)
 		if len(jobs) == 0 {
 			t.Errorf("%s: no jobs parsed under jobs:", rel)
 		}
 		for _, jobID := range slices.Sorted(maps.Keys(jobs)) {
-			hasTimeout := false
-			for _, line := range jobs[jobID] {
-				if strings.HasPrefix(strings.TrimSpace(line), "timeout-minutes:") {
-					hasTimeout = true
-					break
-				}
-			}
-			if !hasTimeout {
-				t.Errorf("%s: job %q is missing timeout-minutes", rel, jobID)
+			if !hasJobTimeout(jobs[jobID]) {
+				t.Errorf("%s: job %q is missing job-level timeout-minutes", rel, jobID)
 			}
 		}
 
-		// Every actions/checkout step must set persist-credentials: false.
+		// Workflows must use explicit minor wildcards (1.N.x) + check-latest: true.
+		for _, v := range checkSetupGoVersionPolicy(content) {
+			t.Errorf("%s: %s", rel, v)
+		}
+	}
+
+	// Every actions/checkout step across workflows AND composite actions must
+	// set persist-credentials: false.
+	for _, file := range actionFiles(t) {
+		rel, err := filepath.Rel(root, file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content := readRepoFile(t, rel)
 		for _, ln := range checkCheckoutPersistCredentials(content) {
 			t.Errorf("%s:%d: actions/checkout must set persist-credentials: false", rel, ln)
 		}
-
-		// Workflows must use 1.26.x / 1.27.x + check-latest rather than
-		// go-version-file: go.mod (which installs unpatched 1.26.0).
-		if strings.Contains(content, "go-version-file: go.mod") {
-			t.Errorf("%s: use explicit minor wildcard (e.g. 1.26.x + check-latest: true) instead of go-version-file: go.mod", rel)
-		}
 	}
+}
+
+func checkToolVersionLockstep(ciYML, pkg, cachePrefix, ver string) (bool, bool) {
+	installRE := regexp.MustCompile(`(?m)` + regexp.QuoteMeta(pkg+"@"+ver) + `(?:\s|$)`)
+	cacheRE := regexp.MustCompile(`(?m)` + regexp.QuoteMeta(cachePrefix+ver) + `(?:[-]|$|\s)`)
+	return installRE.MatchString(ciYML), cacheRE.MatchString(ciYML)
 }
 
 func TestToolVersionsInLockstep(t *testing.T) {
@@ -232,20 +334,22 @@ func TestToolVersionsInLockstep(t *testing.T) {
 	ciYML := readRepoFile(t, ".github/workflows/ci.yml")
 
 	makeVars := make(map[string]string)
-	for line := range strings.SplitSeq(makefile, "\n") {
+	for raw := range strings.SplitSeq(makefile, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
 		if m := makeVarRE.FindStringSubmatch(line); m != nil {
 			makeVars[m[1]] = m[2]
 		}
 	}
 
 	checks := []struct {
-		makeVar string
-		pkg     string
+		makeVar     string
+		pkg         string
+		cachePrefix string
 	}{
-		{"GOLANGCI_LINT_VERSION", "github.com/golangci/golangci-lint/v2/cmd/golangci-lint"},
-		{"GOVULNCHECK_VERSION", "golang.org/x/vuln/cmd/govulncheck"},
-		{"ACTIONLINT_VERSION", "github.com/rhysd/actionlint/cmd/actionlint"},
-		{"DEADCODE_VERSION", "golang.org/x/tools/cmd/deadcode"},
+		{"GOLANGCI_LINT_VERSION", "github.com/golangci/golangci-lint/v2/cmd/golangci-lint", "gl-"},
+		{"GOVULNCHECK_VERSION", "golang.org/x/vuln/cmd/govulncheck", "-go1.27-"},
+		{"ACTIONLINT_VERSION", "github.com/rhysd/actionlint/cmd/actionlint", "al-"},
+		{"DEADCODE_VERSION", "golang.org/x/tools/cmd/deadcode", "dc-"},
 	}
 
 	for _, tc := range checks {
@@ -254,12 +358,12 @@ func TestToolVersionsInLockstep(t *testing.T) {
 			t.Errorf("Makefile is missing %s", tc.makeVar)
 			continue
 		}
-		wantInstall := tc.pkg + "@" + ver
-		if !strings.Contains(ciYML, wantInstall) {
-			t.Errorf(".github/workflows/ci.yml does not contain %q (out of sync with Makefile %s=%s)", wantInstall, tc.makeVar, ver)
+		hasInstall, hasCache := checkToolVersionLockstep(ciYML, tc.pkg, tc.cachePrefix, ver)
+		if !hasInstall {
+			t.Errorf(".github/workflows/ci.yml does not install exact %s@%s (out of sync with Makefile %s)", tc.pkg, ver, tc.makeVar)
 		}
-		if !strings.Contains(ciYML, "-"+ver) {
-			t.Errorf(".github/workflows/ci.yml cache key does not include version %s for %s", ver, tc.makeVar)
+		if !hasCache {
+			t.Errorf(".github/workflows/ci.yml cache key does not contain exact %s%s for %s", tc.cachePrefix, ver, tc.makeVar)
 		}
 	}
 }
@@ -326,10 +430,167 @@ func TestFuzzTargetsInLockstep(t *testing.T) {
 	}
 }
 
+type goReleaserBuild struct {
+	id           string
+	main         string
+	anchor       string
+	mergeAnchor  string
+	env          []string
+	flags        []string
+	modTimestamp string
+}
+
+type parsedGoReleaser struct {
+	builds            []goReleaserBuild
+	checksumAlgorithm string
+	sbomEntries       int
+}
+
+func parseGoReleaserConfig(cfg string) parsedGoReleaser {
+	var parsed parsedGoReleaser
+	section := ""
+	subList := ""
+	var cur *goReleaserBuild
+
+	for _, line := range splitLinesCRLF(cfg) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := lineIndent(line)
+		if indent == 0 {
+			section = strings.TrimSuffix(trimmed, ":")
+			subList = ""
+			cur = nil
+			if strings.HasPrefix(trimmed, "sboms:") && strings.Contains(trimmed, "[]") {
+				parsed.sbomEntries = 0
+				section = ""
+			}
+			continue
+		}
+		switch section {
+		case "builds":
+			cur, subList = parseGoReleaserBuildLine(&parsed, cur, subList, indent, trimmed)
+		case "checksum":
+			if k, v, ok := strings.Cut(trimmed, ":"); ok && strings.TrimSpace(k) == "algorithm" {
+				parsed.checksumAlgorithm = unquoteYAMLValue(v)
+			}
+		case "sboms":
+			if indent == 2 && strings.HasPrefix(trimmed, "- ") {
+				parsed.sbomEntries++
+			}
+		}
+	}
+	resolveGoReleaserAnchors(parsed.builds)
+	return parsed
+}
+
+func parseGoReleaserBuildLine(parsed *parsedGoReleaser, cur *goReleaserBuild, subList string, indent int, trimmed string) (*goReleaserBuild, string) {
+	if indent == 2 && strings.HasPrefix(trimmed, "-") {
+		parsed.builds = append(parsed.builds, goReleaserBuild{})
+		cur = &parsed.builds[len(parsed.builds)-1]
+		subList = ""
+		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
+		if anchor, ok := strings.CutPrefix(rest, "&"); ok {
+			cur.anchor = anchor
+		} else if k, v, ok := strings.Cut(rest, ":"); ok && strings.TrimSpace(k) == "<<" {
+			cur.mergeAnchor = strings.TrimPrefix(strings.TrimSpace(v), "*")
+		}
+		return cur, subList
+	}
+	if cur == nil {
+		return nil, ""
+	}
+	if indent == 4 {
+		subList = ""
+		k, v, ok := strings.Cut(trimmed, ":")
+		if !ok {
+			return cur, subList
+		}
+		key, val := strings.TrimSpace(k), unquoteYAMLValue(v)
+		switch key {
+		case "id":
+			cur.id = val
+		case "main":
+			cur.main = val
+		case "mod_timestamp":
+			cur.modTimestamp = val
+		case "env", "flags":
+			subList = key
+		}
+		return cur, subList
+	}
+	if indent >= 6 && strings.HasPrefix(trimmed, "- ") {
+		item := unquoteYAMLValue(strings.TrimPrefix(trimmed, "- "))
+		switch subList {
+		case "env":
+			cur.env = append(cur.env, item)
+		case "flags":
+			cur.flags = append(cur.flags, item)
+		}
+	}
+	return cur, subList
+}
+
+func resolveGoReleaserAnchors(builds []goReleaserBuild) {
+	anchors := make(map[string]goReleaserBuild)
+	for _, b := range builds {
+		if b.anchor != "" {
+			anchors[b.anchor] = b
+		}
+	}
+	for i := range builds {
+		base, ok := anchors[builds[i].mergeAnchor]
+		if !ok {
+			continue
+		}
+		if len(builds[i].env) == 0 {
+			builds[i].env = base.env
+		}
+		if len(builds[i].flags) == 0 {
+			builds[i].flags = base.flags
+		}
+		if builds[i].modTimestamp == "" {
+			builds[i].modTimestamp = base.modTimestamp
+		}
+	}
+}
+
+func validateGoReleaserHardening(cfg string) []string {
+	parsed := parseGoReleaserConfig(cfg)
+	var errs []string
+	if len(parsed.builds) == 0 {
+		errs = append(errs, "no builds defined")
+	}
+	for _, b := range parsed.builds {
+		name := b.id
+		if name == "" {
+			name = b.main
+		}
+		if !slices.Contains(b.env, "CGO_ENABLED=0") {
+			errs = append(errs, "build "+name+" missing CGO_ENABLED=0")
+		}
+		if !slices.Contains(b.flags, "-trimpath") {
+			errs = append(errs, "build "+name+" missing -trimpath")
+		}
+		if b.modTimestamp == "" {
+			errs = append(errs, "build "+name+" missing mod_timestamp")
+		}
+	}
+	if parsed.checksumAlgorithm != "sha256" {
+		errs = append(errs, "checksum.algorithm="+parsed.checksumAlgorithm+" (want sha256)")
+	}
+	if parsed.sbomEntries == 0 {
+		errs = append(errs, "sboms has no entries")
+	}
+	return errs
+}
+
 func TestGoReleaserCoversAllCommandsAndReproducibility(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
 	cfg := readRepoFile(t, ".goreleaser.yml")
+	parsed := parseGoReleaserConfig(cfg)
 
 	entries, err := os.ReadDir(filepath.Join(root, "cmd"))
 	if err != nil {
@@ -343,9 +604,9 @@ func TestGoReleaserCoversAllCommandsAndReproducibility(t *testing.T) {
 	}
 
 	cmdsInConfig := make(map[string]bool)
-	for line := range strings.SplitSeq(cfg, "\n") {
-		if m := goReleaserCmd.FindStringSubmatch(line); m != nil {
-			cmdsInConfig[m[1]] = true
+	for _, b := range parsed.builds {
+		if name, ok := strings.CutPrefix(b.main, "./cmd/"); ok {
+			cmdsInConfig[name] = true
 		}
 	}
 
@@ -360,10 +621,8 @@ func TestGoReleaserCoversAllCommandsAndReproducibility(t *testing.T) {
 		}
 	}
 
-	for _, required := range []string{"CGO_ENABLED=0", "-trimpath", "mod_timestamp:", "checksum:", "sboms:"} {
-		if !strings.Contains(cfg, required) {
-			t.Errorf(".goreleaser.yml is missing required hardening setting %q", required)
-		}
+	for _, problem := range validateGoReleaserHardening(cfg) {
+		t.Errorf(".goreleaser.yml: %s", problem)
 	}
 }
 
@@ -388,34 +647,90 @@ func TestPolicyParsersUnit(t *testing.T) {
 		}
 	})
 
-	t.Run("job block parsing", func(t *testing.T) {
+	t.Run("job block parsing and job-level timeout including CRLF", func(t *testing.T) {
 		t.Parallel()
-		sample := "name: Demo\njobs:\n  build:\n    timeout-minutes: 10\n    runs-on: ubuntu-latest\n  test:\n    runs-on: ubuntu-latest\n"
+		sample := "name: Demo\r\njobs:\r\n  build:\r\n    timeout-minutes: 10\r\n    runs-on: ubuntu-latest\r\n\r\n  step_only_timeout:\r\n    runs-on: ubuntu-latest\r\n    steps:\r\n      - run: echo hi\r\n        timeout-minutes: 5\r\n"
 		jobs := parseJobBlocks(sample)
 		if len(jobs) != 2 {
 			t.Fatalf("parsed %d jobs, want 2: %v", len(jobs), jobs)
 		}
-		if !strings.Contains(strings.Join(jobs["build"], "\n"), "timeout-minutes: 10") {
-			t.Fatalf("build job missing timeout-minutes: %v", jobs["build"])
+		if !hasJobTimeout(jobs["build"]) {
+			t.Fatal("build job should satisfy job-level timeout")
 		}
-		if strings.Contains(strings.Join(jobs["test"], "\n"), "timeout-minutes:") {
-			t.Fatalf("test job unexpectedly had timeout-minutes: %v", jobs["test"])
+		if hasJobTimeout(jobs["step_only_timeout"]) {
+			t.Fatal("step-level timeout-minutes must not satisfy job-level timeout policy")
 		}
 	})
 
-	t.Run("checkout persist-credentials", func(t *testing.T) {
+	t.Run("checkout persist-credentials spacing and with-block scope", func(t *testing.T) {
 		t.Parallel()
 		sample := strings.Join([]string{
 			"      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
 			"        with:",
 			"          persist-credentials: false",
-			"      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
-			"      - run: go test ./...",
+			"      - uses:  actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
+			"    env:",
+			"      NOTE: |",
+			"        persist-credentials: false",
 		}, "\n")
 		got := checkCheckoutPersistCredentials(sample)
 		want := []int{4}
 		if !slices.Equal(got, want) {
 			t.Fatalf("checkCheckoutPersistCredentials = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("setup-go version policy", func(t *testing.T) {
+		t.Parallel()
+		sample := strings.Join([]string{
+			"      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7",
+			"        with:",
+			"          go-version: \"1.26.x\"",
+			"          check-latest: true",
+			"      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7",
+			"        with:",
+			"          go-version-file: \"go.mod\"",
+			"      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7",
+			"        with:",
+			"          go-version: \"1.26.0\"",
+		}, "\n")
+		got := checkSetupGoVersionPolicy(sample)
+		if len(got) != 5 {
+			t.Fatalf("checkSetupGoVersionPolicy = %v (len %d), want 5 violations", got, len(got))
+		}
+	})
+
+	t.Run("tool version lockstep rejects prefix substrings", func(t *testing.T) {
+		t.Parallel()
+		ciSample := "key: lint-tools-Linux-X64-go1.26-al-v1.7.12-dc-v0.54.0-gl-v2.15.0\ngo install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12\n"
+		if okInstall, okCache := checkToolVersionLockstep(ciSample, "github.com/rhysd/actionlint/cmd/actionlint", "al-", "v1.7.1"); okInstall || okCache {
+			t.Fatalf("prefix version v1.7.1 should not match v1.7.12: install=%v cache=%v", okInstall, okCache)
+		}
+		if okInstall, okCache := checkToolVersionLockstep(ciSample, "github.com/rhysd/actionlint/cmd/actionlint", "al-", "v1.7.12"); !okInstall || !okCache {
+			t.Fatalf("exact version v1.7.12 should match: install=%v cache=%v", okInstall, okCache)
+		}
+	})
+
+	t.Run("goreleaser effective settings ignore comments and catch missing defaults", func(t *testing.T) {
+		t.Parallel()
+		bad := strings.Join([]string{
+			"# -trimpath CGO_ENABLED=0 mod_timestamp: checksum: sboms:",
+			"builds:",
+			"  - &build_defaults",
+			"    id: a",
+			"    main: ./cmd/a",
+			"    env:",
+			"      - CGO_ENABLED=0",
+			"    mod_timestamp: \"{{ .CommitTimestamp }}\"",
+			"  - id: b",
+			"    main: ./cmd/b",
+			"checksum:",
+			"  algorithm: sha1",
+			"sboms: []",
+		}, "\n")
+		errs := validateGoReleaserHardening(bad)
+		if len(errs) != 6 {
+			t.Fatalf("validateGoReleaserHardening(bad) = %v (len %d), want 6 errors", errs, len(errs))
 		}
 	})
 }
