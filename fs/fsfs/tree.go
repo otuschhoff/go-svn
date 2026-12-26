@@ -719,7 +719,10 @@ func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[
 		if err != nil {
 			return nil, 0, err
 		}
-		return entries, key.cost() + data.Len() + 160*len(entries), nil
+		// Without the cap a directory above the shard budget is never cached, and
+		// each lookup in it parses the whole listing again.
+		_, budget := cache.shardSpec()
+		return entries, min(key.cost()+data.Len()+160*len(entries), budget), nil
 	})
 }
 
