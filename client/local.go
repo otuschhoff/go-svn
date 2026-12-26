@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -51,7 +52,7 @@ func (client *Client) CopyToWC(ctx context.Context, sources []string, destinatio
 // CopyToWCWithOptions is CopyToWC with options.
 func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string, destination string, revision svn.Revision, parents, move bool, opts CopyURLOptions) error {
 	stat, err := os.Lstat(destination)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return fmt.Errorf("inspect copy destination: %w", err)
 	}
 	dir := stat != nil && stat.IsDir()
@@ -60,7 +61,7 @@ func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string,
 	}
 	if len(sources) > 1 && !dir {
 		if !parents || stat != nil {
-			return svn.NewError(svn.ErrWCNotDirectory, fmt.Sprintf("Path '%s' is not a directory", destination))
+			return notDirectory(destination)
 		}
 		if err = client.Mkdir(ctx, destination, true); err != nil {
 			return err
@@ -98,7 +99,7 @@ func (c *workingCopier) add(ctx context.Context, source string) error {
 		if c.move {
 			return svn.ErrUnsupportedFeature
 		}
-		return c.client.copyURLToWC(ctx, source, c.destination, c.revision, c.parents, c.options)
+		return c.destinationError(c.client.copyURLToWC(ctx, source, c.destination, c.revision, c.parents, c.options))
 	}
 	if c.move && filepath.Clean(raw) == filepath.Clean(c.destination) {
 		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move path '%s' into itself", raw))
@@ -116,13 +117,29 @@ func (c *workingCopier) add(ctx context.Context, source string) error {
 	}
 	err = c.client.withDatabase(ctx, raw, func(db *wc.Database) error { return c.copy(ctx, db, raw, dst, pins) })
 	if err != nil {
-		return err
+		return c.destinationError(err)
 	}
 	c.client.notify(notify.Notify{Action: notify.ActionCommitAdded, Path: dst})
 	if c.move {
 		c.client.notify(notify.Notify{Action: notify.ActionCommitDeleted, Path: raw})
 	}
 	return nil
+}
+
+// destinationError names an existing destination that cannot hold the source.
+// svn tries again below a destination that exists, and fails there.
+func (c *workingCopier) destinationError(err error) error {
+	if c.dir || !errors.Is(err, svn.ErrEntryExists) {
+		return err
+	}
+	return notDirectory(c.destination)
+}
+
+func notDirectory(name string) error {
+	if abs, err := filepath.Abs(name); err == nil {
+		name = abs
+	}
+	return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' is not a directory", name))
 }
 
 // expandRepositoryRoot replaces the ^ of a source by the repository root of the destination.

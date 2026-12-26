@@ -125,7 +125,7 @@ func TestCheckCopyDestinationDiagnostics(t *testing.T) {
 		t.Errorf("excluded destination: %v", err)
 	}
 	info.Presence = PresenceNormal
-	if err := checkCopyDestination("dst", nil, info); !errors.Is(err, svn.ErrWCNotDirectory) || err.Error() != "Path 'dst' is not a directory" {
+	if err := checkCopyDestination("dst", nil, info); !errors.Is(err, svn.ErrWCMissing) || err.Error() != "Path 'dst' is not a directory" {
 		t.Errorf("missing directory: %v", err)
 	}
 }

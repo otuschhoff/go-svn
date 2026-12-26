@@ -315,23 +315,33 @@ func checkCopyDestination(file string, stat os.FileInfo, info *Info) error {
 		return svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("Path '%s' exists, but is excluded", file))
 	}
 	if stat == nil && isNormalVersionedDir(info) {
-		return svn.NewError(svn.ErrWCNotDirectory, fmt.Sprintf("Path '%s' is not a directory", file))
+		return svn.NewError(svn.ErrWCMissing, fmt.Sprintf("Path '%s' is not a directory", file))
 	}
-	if stat != nil || info != nil && info.Presence != PresenceNotPresent && info.Schedule != ScheduleDelete {
-		return svn.NewError(svn.ErrEntryExists, file)
+	if info != nil && info.Presence != PresenceNotPresent && info.Schedule != ScheduleDelete {
+		return svn.NewError(svn.ErrEntryExists, fmt.Sprintf("Path '%s' already exists", file))
+	}
+	if stat != nil {
+		return svn.NewError(svn.ErrEntryExists, fmt.Sprintf("Path '%s' already exists as unversioned node", file))
 	}
 	return nil
 }
 
 func (db *Database) prepareCopyParent(ctx context.Context, file string, stat os.FileInfo, info *Info, parents bool, events *[]notify.Notify) error {
 	if stat != nil && !stat.IsDir() {
-		return svn.NewError(svn.ErrWCNotDirectory, file)
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' is not a directory", file))
 	}
 	if stat != nil && isNormalVersionedDir(info) {
 		return nil
 	}
+	if isNormalVersionedDir(info) {
+		return svn.NewError(svn.ErrWCMissing, fmt.Sprintf("Path '%s' is not a directory", file))
+	}
 	if !parents || info != nil {
-		return svn.NewError(svn.ErrWCPathNotFound, file)
+		format := "Path '%s' is not a directory"
+		if stat != nil {
+			format = "Directory '%s' is not under version control"
+		}
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf(format, file))
 	}
 	if stat == nil {
 		if err := os.Mkdir(file, workingDirectoryMode); err != nil {
