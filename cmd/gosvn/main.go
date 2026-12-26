@@ -168,7 +168,7 @@ func sameCode(e *svn.Error) bool {
 func printsCause(code svn.Code) bool {
 	switch code { //nolint:exhaustive // only codes whose wrapped child adds distinct diagnostic detail
 	case svn.ErrRACannotCreateSession, svn.ErrMergeinfoParseError, svn.ErrWCNotUpToDate, svn.ErrClientNoLockToken, svn.ErrClientForbiddenByServer, svn.ErrWCCorruptTextBase,
-		svn.ErrReposPostLockHookFailed, svn.ErrReposPostUnlockHookFailed, svn.ErrCLArgParsingError, svn.ErrCLInsufficientArgs:
+		svn.ErrReposPostLockHookFailed, svn.ErrReposPostUnlockHookFailed, svn.ErrCLArgParsingError, svn.ErrCLInsufficientArgs, svn.ErrWCInvalidOpOnCwd:
 		return true
 	default:
 		return false

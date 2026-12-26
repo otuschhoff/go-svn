@@ -938,8 +938,25 @@ func (cmd *command) upgrade(ctx context.Context, args []string) error {
 		}); err != nil {
 			return err
 		}
+		if *version == "" {
+			if err := cmd.suggestUpgrade(ctx, target); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+// suggestUpgrade tells that upgrade without a version did not choose the newest format.
+func (cmd *command) suggestUpgrade(ctx context.Context, target string) error {
+	db, err := wc.Open(ctx, target, wc.Options{})
+	if err != nil {
+		return err
+	}
+	if db.Format() < wc.MaxFormat {
+		fmt.Fprintf(cmd.stdout, "svn: The target working copy '%s' is at version 1.8; the highest version supported by this client can be specified with '--compatible-version=1.15'.\n", filepath.Clean(target))
+	}
+	return db.Close()
 }
 
 func updateOptions(depthValue, setDepthValue, acceptValue string) (wc.UpdateOptions, error) {
