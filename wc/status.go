@@ -672,7 +672,7 @@ func isCleanStatusForFilter(status *Status, options *StatusOptions) bool {
 	if options.keepCopiedClean && status.Copied {
 		return false
 	}
-	return status.Changelist == "" && !status.Conflicted &&
+	return status.Changelist == "" && status.MovedTo == "" && !status.Conflicted &&
 		status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal &&
 		!status.WCInfoLocked && !status.Switched && !status.FileExternal && status.Lock == nil &&
 		status.RepositoryStatus == StatusNone && status.RepositoryLock == nil

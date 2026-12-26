@@ -45,5 +45,5 @@ func TestRevertChangelistInChangedTree(t *testing.T) {
 	}
 	runCLI(t, "changelist", "copy", "w/c/s/f")
 	check("Reverted 'w/c/s/f'\n", "revert", "-R", "--changelist", "copy", "w")
-	check("A  +    w/c\n\n--- Changelist 'cl':\n        w/d/g\n\n--- Changelist 'copy':\n   +    w/c/s/f\n", "st", "w")
+	check("A  +    w/c\n\n--- Changelist 'cl':\n   +    w/c/g\n        w/d/g\n\n--- Changelist 'copy':\n   +    w/c/s/f\n", "st", "w")
 }
