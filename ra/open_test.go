@@ -218,6 +218,21 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			want: "urn:foo://a:b@c",
 		},
 		{
+			name: "unicode_host_with_query_colon_and_at_unchanged",
+			raw:  "http://münich.example?x=a:b@c",
+			want: "http://münich.example?x=a:b@c",
+		},
+		{
+			name: "unicode_host_port_with_query_colon_and_at_unchanged",
+			raw:  "http://münich.example:8080?x=a:b@c",
+			want: "http://münich.example:8080?x=a:b@c",
+		},
+		{
+			name: "malformed_username_with_percent20_and_question_mark",
+			raw:  "https://user%20name?part:" + pw + "@host/repo",
+			want: "https://user%20name?part:xxxxx@host/repo",
+		},
+		{
 			name: "malformed_username_with_space_and_question_mark_before_colon",
 			raw:  "https://user name?part:" + pw + "@host/repo",
 			want: "https://user name?part:xxxxx@host/repo",
@@ -226,6 +241,11 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			name: "malformed_username_with_space_port_and_question_mark",
 			raw:  "https://user name:8080?part:" + pw + "@host/repo",
 			want: "https://user name:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_invalid_bracketed_host_with_question_mark",
+			raw:  "https://[a:b]?part:" + pw + "@host/repo",
+			want: "https://[a:xxxxx@host/repo",
 		},
 		{
 			name: "malformed_password_with_at_hash_and_bad_escape_in_fragment",

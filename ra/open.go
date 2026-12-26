@@ -3,6 +3,7 @@ package ra
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -20,7 +21,6 @@ const (
 	urlSchemeForbidden      = "/?#:"
 	urlQueryFragmentDelims  = "?#"
 	urlInvalidAuthorityByte = "\"<>[]\\^`{|}"
-	urlPercentHexLen        = 2
 	asciiDEL                = 0x7f
 	redactedPasswordMask    = ":xxxxx@"
 )
@@ -51,23 +51,14 @@ func Register(scheme string, factory Factory) {
 	registry.factories[scheme] = factory
 }
 
-func isHexDigit(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-}
-
-// isValidPlainAuthority reports whether s contains only characters valid in an
-// RFC 3986 authority without ':' (host or user@host), with zero allocations.
-func isValidPlainAuthority(s string) bool {
-	for i := 0; i < len(s); i++ {
+// isSimpleASCIIAuthority reports whether s contains only unescaped printable
+// ASCII bytes that net/url always accepts in a host or userinfo token, with
+// zero allocations. Anything else (percent-escapes, non-ASCII UTF-8 hostnames,
+// whitespace, or control bytes) defers to url.Parse as the source of truth.
+func isSimpleASCIIAuthority(s string) bool {
+	for i := range len(s) {
 		b := s[i]
-		if b == '%' {
-			if i+urlPercentHexLen >= len(s) || !isHexDigit(s[i+1]) || !isHexDigit(s[i+2]) {
-				return false
-			}
-			i += urlPercentHexLen
-			continue
-		}
-		if b <= ' ' || b >= asciiDEL || strings.IndexByte(urlInvalidAuthorityByte, b) >= 0 {
+		if b <= ' ' || b >= asciiDEL || b == '%' || strings.IndexByte(urlInvalidAuthorityByte, b) >= 0 {
 			return false
 		}
 	}
@@ -83,16 +74,24 @@ func isOptionalDecimalPort(s string) bool {
 	return true
 }
 
-func isHostWithOptionalPort(authority, user, afterColon string) bool {
-	if strings.HasPrefix(authority, "[") {
-		closeIdx := strings.IndexByte(authority, ']')
-		if closeIdx <= 1 || strings.IndexByte(authority[1:closeIdx], ':') < 0 {
+func isSimpleASCIIHostPort(hostPort string) bool {
+	if strings.HasPrefix(hostPort, "[") {
+		closeIdx := strings.IndexByte(hostPort, ']')
+		if closeIdx <= 1 {
 			return false
 		}
-		portPart := authority[closeIdx+1:]
+		addr, err := netip.ParseAddr(hostPort[1:closeIdx])
+		if err != nil || !addr.Is6() {
+			return false
+		}
+		portPart := hostPort[closeIdx+1:]
 		return portPart == "" || (portPart[0] == ':' && isOptionalDecimalPort(portPart[1:]))
 	}
-	return isValidPlainAuthority(user) && isOptionalDecimalPort(afterColon)
+	host, port, hasColon := strings.Cut(hostPort, ":")
+	if !hasColon {
+		return isSimpleASCIIAuthority(host)
+	}
+	return isSimpleASCIIAuthority(host) && isOptionalDecimalPort(port)
 }
 
 // RedactURL masks any ":password@" userinfo in a raw URL string so credentials
@@ -121,30 +120,34 @@ func RedactURL(raw string) string {
 		authority = rest[:delim]
 		tail = rest[delim:]
 	}
-	user, afterColon, hasColon := strings.Cut(authority, ":")
-	if !hasColon {
-		if tail != "" && tail[0] != '/' && !isValidPlainAuthority(authority) {
-			return redactAuthorityBeforeSlash(prefix, rest, raw)
-		}
-		return raw
-	}
+	hasQueryOrFrag := tail != "" && tail[0] != '/'
 	at := strings.LastIndexByte(authority, '@')
 	if at < 0 {
-		if tail == "" || tail[0] == '/' || isHostWithOptionalPort(authority, user, afterColon) {
+		if !hasQueryOrFrag || isSimpleASCIIHostPort(authority) {
 			return raw
 		}
-		return redactAuthorityBeforeSlash(prefix, rest, raw)
+		return redactIfInvalidURL(prefix, rest, raw)
 	}
-	u, _, hasPass := strings.Cut(authority[:at], ":")
+	user, _, hasPass := strings.Cut(authority[:at], ":")
 	if !hasPass {
-		return raw
+		if !hasQueryOrFrag || (isSimpleASCIIAuthority(authority[:at]) && isSimpleASCIIHostPort(authority[at+1:])) {
+			return raw
+		}
+		return redactIfInvalidURL(prefix, rest, raw)
 	}
-	if tail != "" && tail[0] != '/' {
+	if hasQueryOrFrag {
 		if _, err := url.Parse(raw); err != nil {
 			return redactAuthorityBeforeSlash(prefix, rest, raw)
 		}
 	}
-	return prefix + u + redactedPasswordMask + authority[at+1:] + tail
+	return prefix + user + redactedPasswordMask + authority[at+1:] + tail
+}
+
+func redactIfInvalidURL(prefix, rest, raw string) string {
+	if _, err := url.Parse(raw); err == nil {
+		return raw
+	}
+	return redactAuthorityBeforeSlash(prefix, rest, raw)
 }
 
 func redactAuthorityBeforeSlash(prefix, rest, raw string) string {
