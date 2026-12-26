@@ -296,7 +296,7 @@ func (state *translationState) consume(value byte) error {
 
 func (state *translationState) emitEOL(style eolKind) error {
 	if state.eol != nil && state.seenEOL != eolNone && state.seenEOL != style && !state.repair {
-		return svn.NewError(svn.ErrIOInconsistentEol, "mixed line endings")
+		return svn.NewError(svn.ErrIOInconsistentEol, "Inconsistent line ending style")
 	}
 	state.seenEOL = style
 	eol := state.eol

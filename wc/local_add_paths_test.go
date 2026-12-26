@@ -72,7 +72,7 @@ func TestAddParentCancellationAndMkdirError(t *testing.T) {
 	if err := db.Add(ctx, name, AddOptions{}); !errors.Is(err, context.Canceled) || errors.Unwrap(err) != nil {
 		t.Fatalf("canceled add: %v", err)
 	}
-	if err := db.Mkdir(t.Context(), name, false); !errors.Is(err, os.ErrExist) || !strings.HasPrefix(err.Error(), "create working directory ") {
+	if err := db.Mkdir(t.Context(), name, false); !errors.Is(err, os.ErrExist) || !strings.HasPrefix(err.Error(), "Can't create directory '"+name+"': ") {
 		t.Fatalf("existing directory: %v", err)
 	}
 }

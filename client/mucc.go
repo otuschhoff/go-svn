@@ -478,6 +478,10 @@ func (client *Client) MkdirURL(ctx context.Context, repositoryURL string, paths 
 // ResolveCommitURL returns an editor root, repository-relative path and HEAD.
 // Unlike read operations, mutations must not silently follow a moved repository.
 func (client *Client) ResolveCommitURL(ctx context.Context, value string) (string, string, svn.Revnum, error) {
+	return client.resolveCommitURL(ctx, value, false)
+}
+
+func (client *Client) resolveCommitURL(ctx context.Context, value string, mustExist bool) (string, string, svn.Revnum, error) {
 	value = svnpath.URICanonicalize(value)
 	session, err := client.openEditorSession(ctx, value, "")
 	if err != nil {
@@ -493,6 +497,13 @@ func (client *Client) ResolveCommitURL(ctx context.Context, value string) (strin
 		return "", "", svn.InvalidRevnum, err
 	}
 	rev, err := session.LatestRevision(ctx)
+	if err != nil || !mustExist {
+		return root, rel, rev, err
+	}
+	kind, err := session.CheckPath(ctx, "", rev)
+	if err == nil && kind == svn.NodeNone {
+		err = svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("URL '%s' does not exist", value))
+	}
 	return root, rel, rev, err
 }
 
@@ -524,7 +535,7 @@ func (client *Client) DeleteURLs(ctx context.Context, targets []string, revprops
 	groups := map[string]*group{}
 	var roots []string
 	for _, target := range targets {
-		root, name, rev, err := client.ResolveCommitURL(ctx, target)
+		root, name, rev, err := client.resolveCommitURL(ctx, target, true)
 		if err != nil {
 			return err
 		}

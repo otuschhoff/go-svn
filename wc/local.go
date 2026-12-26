@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -289,12 +290,21 @@ func (database *Database) MkdirWithNotify(ctx context.Context, targetPath string
 		return database.Add(ctx, targetPath, AddOptions{})
 	}
 	var err error
+	message := "Can't create directory '%s'"
 	if parents {
+		message = "Can't make directory '%s'"
 		err = os.MkdirAll(targetPath, workingDirectoryMode)
 	} else {
 		err = os.Mkdir(targetPath, workingDirectoryMode)
 	}
 	if err != nil {
+		absolute, absErr := filepath.Abs(targetPath)
+		if absErr != nil {
+			absolute = targetPath
+		}
+		if systemErr := svnio.WrapErrno(err, fmt.Sprintf(message, absolute)); systemErr != nil {
+			return systemErr
+		}
 		return fmt.Errorf("create working directory %q: %w", targetPath, err)
 	}
 	return database.Add(ctx, targetPath, AddOptions{Depth: svn.DepthEmpty, Parents: parents, Notify: fn})

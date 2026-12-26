@@ -4,9 +4,8 @@ import (
 	"errors"
 	"net"
 	"runtime"
-	"strings"
-	"syscall"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -32,17 +31,5 @@ func DialError(err error, message, unknownHost string) error {
 		}
 		return svn.Wrap(svn.Code(code), unknownHost, err)
 	}
-	errno, ok := errors.AsType[syscall.Errno](err)
-	if !ok || errno == 0 {
-		return nil
-	}
-	code, text := int(errno), errno.Error()
-	if runtime.GOOS == "windows" {
-		code += aprOSStartSysErr
-	}
-	if text != "" {
-		text = strings.ToUpper(text[:1]) + text[1:]
-		message = message + ": " + text
-	}
-	return svn.Wrap(svn.Code(code), message, err) //nolint:gosec // system error numbers are small
+	return svnio.WrapErrno(err, message)
 }

@@ -674,10 +674,7 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 	}
 	for _, target := range flags.Args() {
 		if err := cmd.client.Mkdir(ctx, target, *parents); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Try 'svn mkdir --parents' instead: %v", err))
-			}
-			return err
+			return mkdirHint(err, *parents)
 		}
 	}
 	return nil
@@ -693,13 +690,24 @@ func (cmd *command) mkdirURLs(ctx context.Context, targets []string, parents boo
 		return err
 	}
 	info, err := cmd.client.MkdirURL(ctx, root, paths, parents, revprops(logMessage))
-	if (errors.Is(err, svn.ErrFSNotDirectory) || errors.Is(err, svn.ErrFSNotFound)) && !parents {
-		return svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("Try 'svn mkdir --parents' instead? %v", err))
+	if err != nil {
+		return mkdirHint(err, parents)
 	}
-	if err == nil {
-		cmd.printCommitted(info)
+	cmd.printCommitted(info)
+	return nil
+}
+
+// mkdirHint adds the advice of svn/mkdir-cmd.c to an error.
+func mkdirHint(err error, parents bool) error {
+	code, _ := svn.ErrorCode(err)
+	switch {
+	case errors.Is(err, os.ErrExist):
+		return svn.Wrap(code, "Try 'svn add' or 'svn add --non-recursive' instead?", err)
+	case !parents && (errors.Is(err, os.ErrNotExist) || errors.Is(err, svn.ErrFSNotDirectory) || errors.Is(err, svn.ErrFSNotFound)):
+		return svn.Wrap(code, "Try 'svn mkdir --parents' instead?", err)
+	default:
+		return err
 	}
-	return err
 }
 
 func (cmd *command) revert(ctx context.Context, args []string) error {

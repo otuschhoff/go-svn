@@ -38,6 +38,13 @@ func readInput(stdin io.Reader, name string) ([]byte, error) {
 	if errors.Is(err, svnio.ErrFileTooLarge) {
 		return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("input file '%s' exceeds %d bytes", name, maxCLIInputBytes))
 	}
+	verb := "open"
+	if pathErr, ok := errors.AsType[*os.PathError](err); ok && pathErr.Op == "read" { // a directory
+		verb = pathErr.Op
+	}
+	if systemErr := svnio.WrapErrno(err, fmt.Sprintf("Can't %s file '%s'", verb, name)); systemErr != nil {
+		return nil, systemErr
+	}
 	return data, err
 }
 
