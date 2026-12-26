@@ -723,3 +723,102 @@ func TestSubtreeUpdateCancelDoesNotRestoreSiblingExternals(t *testing.T) {
 		t.Fatalf("externals after subtree cancel = %+v, want only sub1/drop1", externals)
 	}
 }
+
+func TestDroppedObstructedFileExternalRetriesWhileModifiedDirExternalStaysDetached(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/d"},
+		{Kind: client.ActionMkdir, Path: "trunk/f"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionPut, Path: "lib/file.txt", Content: []byte("orig\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/d", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/f", PropertyName: "svn:externals", PropertyValue: []byte("^/lib/file.txt fext.txt\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drop both externals in r2.
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk/d", PropertyName: "svn:externals", PropertyValue: nil},
+		{Kind: client.ActionSetProperty, Path: "trunk/f", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r2")}, BaseRevision: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Modify versioned file in directory external (ErrClientModified) and
+	// replace file external with an empty directory (ErrWCObstructedUpdate).
+	dirExtFile := filepath.Join(working, "d", "ext", "file.txt")
+	if err = os.WriteFile(dirExtFile, []byte("orig\ndirty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fileExtPath := filepath.Join(working, "f", "fext.txt")
+	if err = os.Remove(fileExtPath); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(fileExtPath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
+		t.Fatalf("Update(r2) = %v, want nil", err)
+	}
+
+	// Obstructed file external stays registered for retry; modified directory
+	// external is detached from EXTERNALS (matching Apache svn 1.15.0).
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	externals, err := db.Externals(ctx)
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(externals) != 1 || externals[0].LocalPath != "f/fext.txt" {
+		t.Fatalf("externals after r2 = %+v, want only f/fext.txt", externals)
+	}
+
+	// Remove the obstructing empty directory and revert the modified directory
+	// external; a subsequent Update must clean up f/fext.txt metadata while
+	// leaving d/ext untouched on disk (Apache svn 1.15.0 parity).
+	if err = os.Remove(fileExtPath); err != nil {
+		t.Fatal(err)
+	}
+	if err = instance.Revert(ctx, filepath.Join(working, "d", "ext"), wc.RevertOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
+		t.Fatalf("retry Update(r2) = %v, want nil", err)
+	}
+
+	db, err = wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if externals, err = db.Externals(ctx); err != nil || len(externals) != 0 {
+		t.Fatalf("externals after retry = (%+v, %v), want empty", externals, err)
+	}
+	if _, infoErr := db.Info(ctx, fileExtPath); !errors.Is(infoErr, svn.ErrWCPathNotFound) {
+		t.Fatalf("Info(f/fext.txt) after retry = %v, want ErrWCPathNotFound", infoErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(working, "d", "ext")); statErr != nil {
+		t.Fatalf("detached directory external d/ext was unexpectedly removed: %v", statErr)
+	}
+}

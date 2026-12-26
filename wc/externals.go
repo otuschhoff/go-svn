@@ -519,11 +519,19 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	case !missing:
 		left = RemoveDirectoryExternal(ctx, targetPath)
 	}
-	if errors.Is(left, svn.ErrWCLocked) {
+	if errors.Is(left, svn.ErrWCLocked) || errors.Is(left, svn.ErrWCObstructedUpdate) {
 		// The update that dropped the definition dropped the registration too.
-		// If the defining directory was deleted, excluded, or replaced by a
-		// file, collectExternals clears this row on the next update before
-		// remainingExternals is computed.
+		// Re-register locked or obstructed externals whose metadata was not
+		// detached so a later update can retry once unlocked/unobstructed (if
+		// the defining directory was deleted, excluded, or replaced by a file,
+		// collectExternals clears this row on the next update before
+		// remainingExternals is computed).
+		//
+		// Apache svn 1.15.0 parity note: ErrClientModified (a dropped directory
+		// external with local edits) is intentionally NOT re-registered —
+		// Apache svn detaches it from EXTERNALS (status '?') so subsequent
+		// updates leave the user's edited nested working copy untouched even
+		// if those edits are later reverted.
 		if err = database.RegisterExternal(ctx, external); err != nil {
 			return err
 		}
@@ -710,7 +718,10 @@ func removeEmptyParentDir(ctx context.Context, owner *Database, name string) (bo
 	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
 		return true, err
 	}
-	if err == nil && node.kind == svn.NodeDir.String() && (node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) {
+	// Protect any normal/incomplete versioned node regardless of kind so
+	// stale external cleanup never removes an empty directory obstructing
+	// a normal versioned file (turning an obstruction into a missing file).
+	if err == nil && (node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) {
 		return true, nil
 	}
 	stat, statErr := os.Lstat(name)

@@ -461,6 +461,52 @@ func TestRemoveExternalDoesNotPruneAboveDefiningDir(t *testing.T) {
 	}
 }
 
+func TestRemoveExternalPreservesObstructedNormalVersionedFile(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	// Seed a normal versioned file "r" that is obstructed on disk by an empty
+	// directory, plus a stale external registration "r/ext".
+	obstructDir := filepath.Join(db.RootPath(), "r")
+	if err := os.Mkdir(obstructDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'r',0,'',1,'r',1,'normal','file')`,
+	} {
+		if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	ext := External{
+		LocalPath:           "r/ext",
+		ParentPath:          "r",
+		RepositoryID:        1,
+		Presence:            PresenceNormal,
+		Kind:                svn.NodeDir,
+		DefinitionPath:      "r",
+		DefinitionReposPath: "lib",
+	}
+	if err := db.RegisterExternal(ctx, ext); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RemoveExternal(ctx, ext, false); err != nil {
+		t.Fatalf("RemoveExternal(stale r/ext under obstructed normal file) = %v, want nil", err)
+	}
+	// The stale registration must be cleared while the obstructing directory
+	// at normal versioned file "r" stays untouched (not turned into missing).
+	if externals, err := db.Externals(ctx); err != nil || len(externals) != 0 {
+		t.Fatalf("Externals() = (%+v, %v), want empty", externals, err)
+	}
+	stat, err := os.Lstat(obstructDir)
+	if err != nil || !stat.IsDir() {
+		t.Fatalf("obstructing dir at normal file r = (%v, %v), want preserved directory", stat, err)
+	}
+}
+
 func TestRemoveEditedFileExternalDetachesAtomically(t *testing.T) {
 	t.Parallel()
 	db := createTestWorkingCopy(t)
