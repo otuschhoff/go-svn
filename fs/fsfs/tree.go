@@ -32,6 +32,9 @@ const (
 // CheckPath returns the node kind, or svn.NodeNone if the path is absent.
 func (root *Root) CheckPath(ctx context.Context, nodePath string) (svn.NodeKind, error) {
 	node, found, err := root.findNode(ctx, nodePath)
+	if errors.Is(err, svn.ErrFSNotDirectory) { // libsvn_fs_fs/tree.c: svn_fs_fs__check_path.
+		return svn.NodeNone, nil
+	}
 	if err != nil {
 		return svn.NodeUnknown, err
 	}

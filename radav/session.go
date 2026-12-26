@@ -15,6 +15,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 // Session accesses a Subversion repository over HTTP or HTTPS.
@@ -291,7 +292,11 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 		return err
 	}
 	if start == nil {
-		return svn.NewError(svn.ErrFSNotFound, name)
+		resource, _, urlErr := session.revisionURL(ctx, revision, name)
+		if urlErr != nil {
+			return urlErr
+		}
+		return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("'%s' path not found", svnpath.URIEncode(responsePath(resource))))
 	}
 	walker := listWalker{session: session, revision: revision, patterns: patterns, fields: fields, handler: handler}
 	return walker.walk(ctx, name, *start, depth)

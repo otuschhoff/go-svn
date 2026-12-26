@@ -579,7 +579,7 @@ type lister struct {
 func (l *lister) fetchLocks(ctx context.Context) error {
 	target := l.target
 	all, err := target.session.GetLocks(ctx, target.path, l.depth)
-	if err != nil {
+	if err != nil && !errors.Is(err, svn.ErrFSNotFound) { // The listing reports a missing target.
 		return err
 	}
 	for _, lock := range all {

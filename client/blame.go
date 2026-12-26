@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -110,6 +111,12 @@ func (client *Client) Blame(ctx context.Context, targetValue string, options Bla
 	err = target.session.GetFileRevs(ctx, target.path, first, end, options.IncludeMerged, func(_ context.Context, revision ra.FileRevision) error {
 		return b.addRevision(ctx, revision)
 	})
+	if errors.Is(err, svn.ErrFSNotFile) && target.workingInfo == nil && !options.Force && start < end {
+		// svn reads the properties of a URL first if start < end, which tells a missing path from a directory.
+		if _, _, fileErr := target.session.GetFile(ctx, target.path, end, nil, true); fileErr != nil {
+			err = fileErr
+		}
+	}
 	if err != nil {
 		return err
 	}

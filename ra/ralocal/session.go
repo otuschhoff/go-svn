@@ -342,7 +342,7 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 		return svn.InvalidRevnum, nil, err
 	}
 	if kind == svn.NodeNone {
-		return svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("File not found: revision %d, path '/%s'", resolved, fullPath))
+		return svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("'/%s' path not found", fullPath))
 	}
 	if kind != svn.NodeFile {
 		return svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'%s' is not a file", "/"+fullPath))
@@ -415,7 +415,7 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 		return err
 	}
 	if kind == svn.NodeNone {
-		return svn.NewError(svn.ErrFSNotFound, name)
+		return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("Path '/%s' not found", start))
 	}
 	if patterns != nil && len(patterns) == 0 {
 		return nil
@@ -570,7 +570,7 @@ func (session *Session) interestingFileRevisions(ctx context.Context, nodePath s
 		if merged {
 			return nil, nil
 		}
-		return nil, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'/%s' is not a file", nodePath))
+		return nil, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'/%s' is not a file in revision %d", nodePath, high))
 	}
 	history, err := root.NodeHistory(ctx, nodePath, true)
 	if err != nil {

@@ -167,8 +167,10 @@ func diffKinds(ctx context.Context, a, b *resolvedTarget, merging bool) (svn.Nod
 			missing = b
 		}
 		err = svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("'%s' was not found in the repository at revision %d", missing.url, missing.revision))
+	case left == svn.NodeNone && right == svn.NodeNone && a.url == b.url:
+		err = svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("Diff target '%s' was not found in the repository at revisions '%d' and '%d'", a.url, a.revision, b.revision))
 	case left == svn.NodeNone && right == svn.NodeNone:
-		err = svn.ErrFSNotFound
+		err = svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("Diff targets '%s' and '%s' were not found in the repository at revisions '%d' and '%d'", a.url, b.url, a.revision, b.revision))
 	}
 	return left, right, err
 }

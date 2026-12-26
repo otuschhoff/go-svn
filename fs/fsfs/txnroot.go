@@ -57,6 +57,9 @@ func (root *TxnRoot) CheckPath(ctx context.Context, nodePath string) (svn.NodeKi
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
 	node, _, err := root.lookup(ctx, nodePath)
+	if errors.Is(err, svn.ErrFSNotDirectory) {
+		return svn.NodeNone, nil
+	}
 	if err != nil {
 		return svn.NodeUnknown, err
 	}
