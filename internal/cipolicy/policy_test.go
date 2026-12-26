@@ -434,8 +434,61 @@ func TestCosignReleaseSigning(t *testing.T) {
 	if !strings.Contains(releaseYML, "sigstore/cosign-installer@") {
 		t.Error(".github/workflows/release.yml must install cosign via sigstore/cosign-installer")
 	}
+	if !strings.Contains(releaseYML, "actions/attest-sbom@") {
+		t.Error(".github/workflows/release.yml must attest SBOMs via actions/attest-sbom")
+	}
 	if !strings.Contains(releaseYML, "--skip=sign") {
 		t.Error(".github/workflows/release.yml snapshot dry-run must explicitly pass --skip=sign")
+	}
+
+	// Enforce strict privilege separation between read-only PR dry-run and
+	// tag-only publishing in release.yml.
+	jobs := parseJobBlocks(releaseYML)
+	dryRun := strings.Join(jobs["release-dry-run"], "\n")
+	if dryRun == "" {
+		t.Error(".github/workflows/release.yml is missing release-dry-run job")
+	} else {
+		if strings.Contains(dryRun, ": write") {
+			t.Error(".github/workflows/release.yml release-dry-run job must not request any write permissions")
+		}
+		if !strings.Contains(dryRun, "contents: read") {
+			t.Error(".github/workflows/release.yml release-dry-run job must declare contents: read")
+		}
+	}
+	pub := strings.Join(jobs["release"], "\n")
+	if !strings.Contains(pub, "if: startsWith(github.ref, 'refs/tags/v')") {
+		t.Error(".github/workflows/release.yml release job must be gated by if: startsWith(github.ref, 'refs/tags/v')")
+	}
+}
+
+func TestCustomGCLAndNilAwayAuditLockstep(t *testing.T) {
+	t.Parallel()
+	makefile := readRepoFile(t, "Makefile")
+	customGCL := readRepoFile(t, ".custom-gcl.yml")
+	auditYML := readRepoFile(t, ".github/workflows/nilaway-audit.yml")
+
+	var glVer string
+	for raw := range strings.SplitSeq(makefile, "\n") {
+		if m := makeVarRE.FindStringSubmatch(strings.TrimSuffix(raw, "\r")); m != nil && m[1] == "GOLANGCI_LINT_VERSION" {
+			glVer = m[2]
+			break
+		}
+	}
+	if glVer == "" {
+		t.Fatal("Makefile is missing GOLANGCI_LINT_VERSION")
+	}
+	if !strings.Contains(customGCL, "version: "+glVer) {
+		t.Errorf(".custom-gcl.yml version does not match Makefile GOLANGCI_LINT_VERSION (%s)", glVer)
+	}
+	hasInstall, hasCache := checkToolVersionLockstep(auditYML, "github.com/golangci/golangci-lint/v2/cmd/golangci-lint", "gl-", glVer)
+	if !hasInstall {
+		t.Errorf(".github/workflows/nilaway-audit.yml does not install exact golangci-lint@%s", glVer)
+	}
+	if !hasCache {
+		t.Errorf(".github/workflows/nilaway-audit.yml cache key does not contain exact gl-%s", glVer)
+	}
+	if !strings.Contains(auditYML, "hashFiles('.custom-gcl.yml')") {
+		t.Error(".github/workflows/nilaway-audit.yml cache key must include hashFiles('.custom-gcl.yml')")
 	}
 }
 
