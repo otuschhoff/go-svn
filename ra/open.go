@@ -19,6 +19,9 @@ const (
 	urlAuthorityDelims      = "/?#"
 	urlSchemeForbidden      = "/?#:"
 	urlQueryFragmentDelims  = "?#"
+	urlInvalidAuthorityByte = "\"<>[]\\^`{|}"
+	urlPercentHexLen        = 2
+	asciiDEL                = 0x7f
 	redactedPasswordMask    = ":xxxxx@"
 )
 
@@ -48,6 +51,29 @@ func Register(scheme string, factory Factory) {
 	registry.factories[scheme] = factory
 }
 
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// isValidPlainAuthority reports whether s contains only characters valid in an
+// RFC 3986 authority without ':' (host or user@host), with zero allocations.
+func isValidPlainAuthority(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == '%' {
+			if i+urlPercentHexLen >= len(s) || !isHexDigit(s[i+1]) || !isHexDigit(s[i+2]) {
+				return false
+			}
+			i += urlPercentHexLen
+			continue
+		}
+		if b <= ' ' || b >= asciiDEL || strings.IndexByte(urlInvalidAuthorityByte, b) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func isOptionalDecimalPort(s string) bool {
 	for i := range len(s) {
 		if s[i] < '0' || s[i] > '9' {
@@ -57,7 +83,7 @@ func isOptionalDecimalPort(s string) bool {
 	return true
 }
 
-func isHostWithOptionalPort(authority, afterColon string) bool {
+func isHostWithOptionalPort(authority, user, afterColon string) bool {
 	if strings.HasPrefix(authority, "[") {
 		closeIdx := strings.IndexByte(authority, ']')
 		if closeIdx <= 1 || strings.IndexByte(authority[1:closeIdx], ':') < 0 {
@@ -66,7 +92,7 @@ func isHostWithOptionalPort(authority, afterColon string) bool {
 		portPart := authority[closeIdx+1:]
 		return portPart == "" || (portPart[0] == ':' && isOptionalDecimalPort(portPart[1:]))
 	}
-	return isOptionalDecimalPort(afterColon)
+	return isValidPlainAuthority(user) && isOptionalDecimalPort(afterColon)
 }
 
 // RedactURL masks any ":password@" userinfo in a raw URL string so credentials
@@ -77,8 +103,8 @@ func isHostWithOptionalPort(authority, afterColon string) bool {
 // so query or fragment parameters containing ":" and "@" (such as
 // "http://example.com?x=a:b@c" or "http://[::1]?x=a:b@c") are preserved
 // unmodified with zero heap allocations when no password is present in
-// authority. Malformed URLs with unencoded "?", "#", or whitespace inside a
-// password before "@" are conservatively masked through the last "@" before "/".
+// authority. Malformed URLs with unencoded "?", "#", or whitespace inside
+// userinfo before "@" are conservatively masked through the last "@" before "/".
 func RedactURL(raw string) string {
 	var prefix, rest string
 	if strings.HasPrefix(raw, urlAuthorityPrefix) {
@@ -97,34 +123,41 @@ func RedactURL(raw string) string {
 	}
 	user, afterColon, hasColon := strings.Cut(authority, ":")
 	if !hasColon {
+		if tail != "" && tail[0] != '/' && !isValidPlainAuthority(authority) {
+			return redactAuthorityBeforeSlash(prefix, rest, raw)
+		}
 		return raw
 	}
 	at := strings.LastIndexByte(authority, '@')
 	if at < 0 {
-		if tail == "" || tail[0] == '/' || isHostWithOptionalPort(authority, afterColon) {
+		if tail == "" || tail[0] == '/' || isHostWithOptionalPort(authority, user, afterColon) {
 			return raw
 		}
-		return redactAuthorityBeforeSlash(prefix, rest, user, raw)
+		return redactAuthorityBeforeSlash(prefix, rest, raw)
 	}
 	u, _, hasPass := strings.Cut(authority[:at], ":")
 	if !hasPass {
 		return raw
 	}
 	if tail != "" && tail[0] != '/' {
-		if _, err := url.Parse(raw[:len(prefix)+len(authority)]); err != nil {
-			return redactAuthorityBeforeSlash(prefix, rest, u, raw)
+		if _, err := url.Parse(raw); err != nil {
+			return redactAuthorityBeforeSlash(prefix, rest, raw)
 		}
 	}
 	return prefix + u + redactedPasswordMask + authority[at+1:] + tail
 }
 
-func redactAuthorityBeforeSlash(prefix, rest, user, raw string) string {
+func redactAuthorityBeforeSlash(prefix, rest, raw string) string {
 	beforeSlash, slashTail := rest, ""
 	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
 		beforeSlash, slashTail = rest[:slash], rest[slash:]
 	}
 	at := strings.LastIndexByte(beforeSlash, '@')
 	if at < 0 {
+		return raw
+	}
+	user, _, hasPass := strings.Cut(beforeSlash[:at], ":")
+	if !hasPass {
 		return raw
 	}
 	return prefix + user + redactedPasswordMask + beforeSlash[at+1:] + slashTail

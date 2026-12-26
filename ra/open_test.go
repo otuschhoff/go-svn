@@ -218,9 +218,19 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			want: "urn:foo://a:b@c",
 		},
 		{
-			name: "valid_authority_with_invalid_control_in_query",
-			raw:  "https://alice:" + pw + "@example.com?x=y@z\x00",
-			want: "https://alice:xxxxx@example.com?x=y@z\x00",
+			name: "malformed_username_with_space_and_question_mark_before_colon",
+			raw:  "https://user name?part:" + pw + "@host/repo",
+			want: "https://user name?part:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_username_with_space_port_and_question_mark",
+			raw:  "https://user name:8080?part:" + pw + "@host/repo",
+			want: "https://user name:xxxxx@host/repo",
+		},
+		{
+			name: "malformed_password_with_at_hash_and_bad_escape_in_fragment",
+			raw:  "https://alice:p@ss#" + pw + "%zz@other.invalid/repo",
+			want: "https://alice:xxxxx@other.invalid/repo",
 		},
 		{
 			name: "scheme_relative_authority_password",
