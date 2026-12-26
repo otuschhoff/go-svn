@@ -68,7 +68,7 @@ func (conn *connection) lockBatch(ctx context.Context, command string, paths []s
 func (conn *connection) readLockResults(command string, paths []string) ([]lockResult, error) {
 	results := make([]lockResult, 0, len(paths))
 	for {
-		item, err := conn.reader.Decode()
+		item, err := conn.reader.DecodeLimited(maxFailureResponseItems, maxFailureResponseBytes)
 		if err != nil {
 			return nil, err
 		}

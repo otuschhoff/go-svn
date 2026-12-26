@@ -30,6 +30,12 @@ const (
 	// maxFailureChainDepth bounds linked *svn.Error chains constructed from
 	// untrusted server failure responses.
 	maxFailureChainDepth = 64
+	// maxFailureResponseItems bounds total wire items decoded for a failure
+	// response (outer list + 5 items per error tuple), stopping floods during decode.
+	maxFailureResponseItems = 1 + maxFailureChainDepth*16
+	// maxFailureResponseBytes bounds aggregate string payload bytes decoded
+	// for a single failure response.
+	maxFailureResponseBytes = 1 << 20
 	// maxFailureExcerptBytes bounds each server error excerpt copied into a
 	// truncation diagnostic so huge wire messages cannot amplify memory use.
 	maxFailureExcerptBytes = 256
@@ -247,20 +253,17 @@ func (conn *connection) write(item Item) error {
 }
 
 func (conn *connection) readResponse() ([]Item, error) {
-	item, err := conn.reader.Decode()
+	status, payload, err := conn.reader.decodeResponse(maxFailureResponseItems, maxFailureResponseBytes)
 	if err != nil {
 		return nil, err
 	}
-	if item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[1].Kind != ListKind {
-		return nil, malformed("invalid command response")
-	}
-	switch item.List[0].Word {
+	switch status {
 	case wireStatusSuccess:
-		return item.List[1].List, nil
+		return payload, nil
 	case wireStatusFailure:
-		return nil, decodeFailure(item.List[1].List)
+		return nil, decodeFailure(payload)
 	default:
-		return nil, malformed("unknown response status %q", item.List[0].Word)
+		return nil, malformed("unknown response status %q", status)
 	}
 }
 

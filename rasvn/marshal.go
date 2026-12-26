@@ -115,15 +115,26 @@ func (decoder *Decoder) Decode() (Item, error) {
 	return decoder.DecodeLimited(-1, -1)
 }
 
+func (decoder *Decoder) resetLimit() {
+	if decoder.limited != nil {
+		decoder.limited.N = decoder.limit - int64(decoder.reader.Buffered())
+	}
+}
+
+func (decoder *Decoder) mapLimitEOF(err error) error {
+	if decoder.limited != nil && decoder.limited.N == 0 && errors.Is(err, io.EOF) {
+		return svn.ErrRASvnRequestSize
+	}
+	return err
+}
+
 // DecodeLimited bounds the total item count (including lists) and aggregate
 // string payload of one Decode. Negative limits disable the respective budget.
 func (decoder *Decoder) DecodeLimited(items, stringBytes int) (Item, error) {
 	if decoder == nil || decoder.reader == nil {
 		return Item{}, svn.ErrIncorrectParams
 	}
-	if decoder.limited != nil {
-		decoder.limited.N = decoder.limit - int64(decoder.reader.Buffered())
-	}
+	decoder.resetLimit()
 	decoder.itemsLeft, decoder.bytesLeft = items, stringBytes
 	first, err := decoder.readNonWhitespace()
 	var item Item
@@ -131,10 +142,69 @@ func (decoder *Decoder) DecodeLimited(items, stringBytes int) (Item, error) {
 		item, err = decoder.decode(first, 0)
 	}
 	// A LimitedReader synthesizes EOF at its boundary, even mid-token.
-	if decoder.limited != nil && decoder.limited.N == 0 && errors.Is(err, io.EOF) {
-		return Item{}, svn.ErrRASvnRequestSize
+	if err = decoder.mapLimitEOF(err); err != nil {
+		return Item{}, err
 	}
-	return item, err
+	return item, nil
+}
+
+// decodeResponse reads a ( status ( payload... ) ) command response, arming
+// failureItems/failureBytes limits as soon as a non-success status is seen so
+// a peer cannot pack millions of tiny failure tuples into the byte budget.
+func (decoder *Decoder) decodeResponse(failureItems, failureBytes int) (_ string, _ []Item, resultErr error) {
+	if decoder == nil || decoder.reader == nil {
+		return "", nil, svn.ErrIncorrectParams
+	}
+	decoder.resetLimit()
+	defer func() {
+		decoder.itemsLeft, decoder.bytesLeft = -1, -1
+		resultErr = decoder.mapLimitEOF(resultErr)
+	}()
+	decoder.itemsLeft, decoder.bytesLeft = -1, -1
+
+	first, err := decoder.readNonWhitespace()
+	if err != nil {
+		return "", nil, err
+	}
+	if first != '(' {
+		return "", nil, malformed("invalid command response")
+	}
+	statusFirst, err := decoder.readNonWhitespace()
+	if err != nil {
+		return "", nil, malformedCause(err, "unterminated list")
+	}
+	if !isAlpha(statusFirst) {
+		return "", nil, malformed("invalid command response")
+	}
+	statusItem, err := decoder.decodeWord(statusFirst)
+	if err != nil {
+		return "", nil, err
+	}
+	if statusItem.Word != wireStatusSuccess {
+		decoder.itemsLeft, decoder.bytesLeft = failureItems, failureBytes
+	}
+	payloadFirst, err := decoder.readNonWhitespace()
+	if err != nil {
+		return "", nil, malformedCause(err, "unterminated list")
+	}
+	if payloadFirst != '(' {
+		return "", nil, malformed("invalid command response")
+	}
+	payloadItem, err := decoder.decode(payloadFirst, 1)
+	if err != nil {
+		return "", nil, err
+	}
+	end, err := decoder.readNonWhitespace()
+	if err != nil {
+		return "", nil, malformedCause(err, "unterminated list")
+	}
+	if end != ')' {
+		return "", nil, malformed("invalid command response")
+	}
+	if err = decoder.requireWhitespace(); err != nil {
+		return "", nil, err
+	}
+	return statusItem.Word, payloadItem.List, nil
 }
 
 func (decoder *Decoder) decode(first byte, depth int) (Item, error) {

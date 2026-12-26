@@ -495,3 +495,46 @@ func TestSASLExchangeScrubsEncoderBuffer(t *testing.T) {
 		assertEncoderBufferZeroed(t, conn.writer)
 	})
 }
+
+type repeatingFailureReader struct {
+	prefix  []byte
+	entry   []byte
+	pos     int
+	written int64
+}
+
+func (r *repeatingFailureReader) Read(p []byte) (int, error) {
+	n := 0
+	if len(r.prefix) > 0 {
+		copied := copy(p, r.prefix)
+		r.prefix = r.prefix[copied:]
+		n += copied
+	}
+	for n < len(p) {
+		copied := copy(p[n:], r.entry[r.pos:])
+		r.pos = (r.pos + copied) % len(r.entry)
+		n += copied
+	}
+	r.written += int64(n)
+	return n, nil
+}
+
+func (r *repeatingFailureReader) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+func (r *repeatingFailureReader) Close() error              { return nil }
+
+func TestReadResponseBoundsFailureDecode(t *testing.T) {
+	t.Parallel()
+	stream := &repeatingFailureReader{
+		prefix: []byte("( failure ( "),
+		entry:  []byte("( 160013 1:e 0: 0 ) "),
+	}
+	conn := newConnection(stream, nil, "", "", false)
+	_, err := conn.readResponse()
+	if !errors.Is(err, svn.ErrRASvnMalformedData) {
+		t.Fatalf("readResponse(flooded failure) = %v, want ErrRASvnMalformedData", err)
+	}
+	// Decoder must abort well before reading anywhere near maxClientResponseBytes.
+	if stream.written > 64<<10 {
+		t.Fatalf("readResponse read %d bytes from flooded failure stream, want <= 64 KiB", stream.written)
+	}
+}
