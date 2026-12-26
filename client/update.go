@@ -71,15 +71,12 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 	}
 	database, err := wc.Checkout(ctx, session, destination, revision, options)
 	if err != nil {
-		if len(previous) > 0 {
-			err = joinRestoreError(err, restoreCheckedOutExternals(ctx, destination, previous))
-		}
-		return svn.InvalidRevnum, err
+		return svn.InvalidRevnum, joinRestoreError(err, restoreCheckedOutExternals(ctx, destination, previous, options, err))
 	}
 	defer func() { _ = database.Close() }()
 	info, err := database.Info(ctx, destination)
 	if err != nil {
-		return svn.InvalidRevnum, joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
+		return svn.InvalidRevnum, joinRestoreError(err, restorePendingExternalRemovalsLocked(ctx, database, destination, previous, options, err))
 	}
 	if !options.IgnoreExternals {
 		if options.Depth != svn.DepthUnknown {
@@ -100,21 +97,38 @@ func (client *Client) reconcileCheckoutLocked(ctx context.Context, database *wc.
 		return client.reconcileExternals(ctx, database, destination, previous, options, make(map[string]bool))
 	})
 	if err != nil && !reconciled {
-		return joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
+		return joinRestoreError(err, restorePendingExternalRemovalsLocked(ctx, database, destination, previous, options, err))
 	}
 	return err
 }
 
-// restoreCheckedOutExternals restores previous registrations when a resumed
-// wc.Checkout commits its update and then fails before returning a database.
-func restoreCheckedOutExternals(ctx context.Context, destination string, previous []wc.External) error {
+// restorePendingExternalRemovalsLocked reacquires the working copy lock before
+// restoring previous registrations, preventing unlocked writes when another
+// process holds the lock.
+func restorePendingExternalRemovalsLocked(ctx context.Context, database *wc.Database, targetPath string, previous []wc.External, options wc.UpdateOptions, origErr error) error {
+	if len(previous) == 0 || !shouldRestoreExternals(options, origErr) {
+		return nil
+	}
+	restoreCtx := context.WithoutCancel(ctx)
+	return database.WithLock(restoreCtx, targetPath, false, func() error {
+		return restorePendingExternalRemovals(restoreCtx, database, previous, nil)
+	})
+}
+
+// restoreCheckedOutExternals restores previous registrations under the working
+// copy lock when a resumed wc.Checkout commits its update and then fails before
+// returning a database.
+func restoreCheckedOutExternals(ctx context.Context, destination string, previous []wc.External, options wc.UpdateOptions, origErr error) error {
+	if len(previous) == 0 || !shouldRestoreExternals(options, origErr) {
+		return nil
+	}
 	restoreCtx := context.WithoutCancel(ctx)
 	database, err := wc.Open(restoreCtx, destination, wc.Options{Writable: true})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = database.Close() }()
-	return restorePendingExternalRemovals(restoreCtx, database, previous, nil)
+	return restorePendingExternalRemovalsLocked(restoreCtx, database, destination, previous, options, origErr)
 }
 
 // checkedOutExternals returns the externals of the working copy that a checkout to destination resumes, if any.
@@ -205,7 +219,7 @@ func (client *Client) updateLocked(ctx context.Context, database *wc.Database, t
 	}
 	updated, err := database.Update(ctx, session, targetPath, revision, options)
 	if err != nil {
-		if !options.IgnoreExternals {
+		if shouldRestoreExternals(options, err) {
 			err = joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
 		}
 		return updated, err
@@ -305,7 +319,7 @@ func (client *Client) switchLocked(ctx context.Context, database *wc.Database, s
 	}
 	updated, err := database.Switch(ctx, session, targetPath, switchURL, revision, options)
 	if err != nil {
-		if !options.IgnoreExternals {
+		if shouldRestoreExternals(options, err) {
 			err = joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
 		}
 		return updated, err

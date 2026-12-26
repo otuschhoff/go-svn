@@ -51,4 +51,22 @@ func TestRestorePendingExternalRemovalsJoinsErrors(t *testing.T) {
 	if joined, ok := restoreErr.(interface{ Unwrap() []error }); !ok || len(joined.Unwrap()) != 2 {
 		t.Fatalf("restoreErr = %v, want 2 joined restoration errors", restoreErr)
 	}
+
+	exclude := svn.DepthExclude
+	for _, tc := range []struct {
+		name string
+		opts wc.UpdateOptions
+		err  error
+		want bool
+	}{
+		{"nil_err", wc.UpdateOptions{}, nil, false},
+		{"ignore_externals", wc.UpdateOptions{IgnoreExternals: true}, context.Canceled, false},
+		{"depth_exclude", wc.UpdateOptions{SetDepth: &exclude}, svn.ErrCLErrorProcessingExternals, false},
+		{"wc_locked", wc.UpdateOptions{}, svn.ErrWCLocked, false},
+		{"canceled_update", wc.UpdateOptions{}, context.Canceled, true},
+	} {
+		if got := shouldRestoreExternals(tc.opts, tc.err); got != tc.want {
+			t.Errorf("shouldRestoreExternals(%s) = %t, want %t", tc.name, got, tc.want)
+		}
+	}
 }

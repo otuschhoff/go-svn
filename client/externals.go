@@ -162,6 +162,20 @@ func restorePendingExternalRemovals(ctx context.Context, database *wc.Database, 
 	return restoreErr
 }
 
+// shouldRestoreExternals reports whether an aborted update/switch/checkout
+// should restore its pre-operation EXTERNALS snapshot. Exclusions manage their
+// own registrations (detaching edited file externals while retaining locked
+// ones), and ErrWCLocked means another holder owns the working copy lock.
+func shouldRestoreExternals(options wc.UpdateOptions, err error) bool {
+	if options.IgnoreExternals || err == nil {
+		return false
+	}
+	if options.SetDepth != nil && *options.SetDepth == svn.DepthExclude {
+		return false
+	}
+	return !errors.Is(err, svn.ErrWCLocked)
+}
+
 // joinRestoreError keeps origErr unchanged when restoreErr is nil.
 func joinRestoreError(origErr, restoreErr error) error {
 	if restoreErr == nil {
@@ -475,7 +489,10 @@ func (client *Client) updateExternalWC(ctx context.Context, session ra.Session, 
 			_, err = database.Switch(ctx, session, destination, repositoryURL, revision, options)
 		}
 		if err != nil {
-			return joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
+			if shouldRestoreExternals(options, err) {
+				err = joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
+			}
+			return err
 		}
 		return client.reconcileExternals(ctx, database, destination, previous, options, visited)
 	})
