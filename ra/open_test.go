@@ -116,6 +116,19 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 	if !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "t-pass") {
 		t.Fatalf("malformed URL leaked password or unexpected error: %v", err)
 	}
+	// Empty trailing '?' and '#' delimiters on http/https/file repository URLs must be rejected.
+	for _, bad := range []string{
+		"http://example.com/repo?",
+		"http://example.com/repo#",
+		"https://example.com/repo/trunk?",
+		"https://example.com/repo/trunk#",
+		"file:///tmp/repo?",
+		"file:///tmp/repo#",
+	} {
+		if _, _, badErr := Open(t.Context(), bad, nil); !errors.Is(badErr, svn.ErrRAIllegalURL) {
+			t.Errorf("Open(%q) = %v, want ErrRAIllegalURL", bad, badErr)
+		}
+	}
 }
 
 //nolint:gosec // G101: synthetic URL fixtures testing RedactURL password masking

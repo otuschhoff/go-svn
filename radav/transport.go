@@ -41,7 +41,8 @@ func (transport *transport) pinOrigin(rawURL string) error {
 	redacted := ra.RedactURL(rawURL)
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return fmt.Errorf("parse session origin %q: %w", redacted, err)
+		// Never wrap *url.Error with %w: url.Error.URL holds the unredacted rawURL.
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", redacted))
 	}
 	origin := canonicalOrigin(parsed)
 	if origin == "" {
@@ -416,6 +417,9 @@ func proxyExcluded(host, patterns string) bool {
 
 func canFollowDiscoveryRedirect(request, previous *http.Request, viaCount int) bool {
 	if previous.Method != http.MethodOptions || request.Response.StatusCode != http.StatusMovedPermanently || viaCount >= maxDiscoveryRedirects || request.URL.User != nil {
+		return false
+	}
+	if strings.ContainsAny(request.Response.Header.Get("Location"), "?#") || request.URL.ForceQuery || request.URL.RawQuery != "" || request.URL.Fragment != "" {
 		return false
 	}
 	return !strings.EqualFold(previous.URL.Scheme, "https") || strings.EqualFold(request.URL.Scheme, "https")

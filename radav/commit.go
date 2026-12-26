@@ -164,6 +164,10 @@ func (editor *commitEditor) OpenRoot(ctx context.Context, revision svn.Revnum) (
 }
 
 func (editor *commitEditor) createTransaction(ctx context.Context) error {
+	anchor, err := editor.session.sessionAnchor()
+	if err != nil {
+		return err
+	}
 	withProperties := editor.session.info.SupportedPosts["create-txn-with-props"]
 	command := "create-txn"
 	request := skel.NewList(skel.NewString(command))
@@ -204,7 +208,7 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	editor.txnRootURL = appendURLPath(txnRoot, transactionName, editor.session.sessionAnchor())
+	editor.txnRootURL = appendURLPath(txnRoot, transactionName, anchor)
 	editor.txnURL = appendURLPath(txn, transactionName)
 	editor.transaction = true
 	if !withProperties && len(editor.revprops) > 0 {
@@ -219,12 +223,8 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	return nil
 }
 
-func (session *Session) sessionAnchor() string {
-	rel, err := session.repositoryRelpath(session.url)
-	if err != nil {
-		return ""
-	}
-	return rel
+func (session *Session) sessionAnchor() (string, error) {
+	return session.repositoryRelpath(session.url)
 }
 
 func (editor *commitEditor) CloseEdit(ctx context.Context) error {

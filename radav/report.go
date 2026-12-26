@@ -380,13 +380,17 @@ func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Dep
 	if err = validateRelpath(name); err != nil {
 		return nil, err
 	}
+	anchor, err := session.sessionAnchor()
+	if err != nil {
+		return nil, err
+	}
 	var body strings.Builder
 	body.WriteString(`<S:get-locks-report xmlns:S="svn:" depth="`)
 	body.WriteString(depth.String())
 	body.WriteString(`"></S:get-locks-report>`)
 	rawURL := appendURLPath(session.url, name)
 	result := make(map[string]*svn.Lock)
-	requestedPath := "/" + strings.Trim(path.Join(session.sessionAnchor(), name), "/")
+	requestedPath := "/" + strings.Trim(path.Join(anchor, name), "/")
 	// Stream <S:lock> elements so large lock reports honor ctx cancellation
 	// and avoid buffering both XML structs and the resulting lock map.
 	err = session.reportElements(ctx, rawURL, []byte(body.String()), "lock", func(decoder *xml.Decoder, start xml.StartElement) error {

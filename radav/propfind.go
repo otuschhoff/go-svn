@@ -94,7 +94,11 @@ func (session *Session) revisionURL(ctx context.Context, revision svn.Revnum, na
 	if err := validateRelpath(name); err != nil {
 		return "", svn.InvalidRevnum, err
 	}
-	return session.repositoryRevisionURL(ctx, revision, path.Join(session.sessionAnchor(), name))
+	anchor, err := session.sessionAnchor()
+	if err != nil {
+		return "", svn.InvalidRevnum, err
+	}
+	return session.repositoryRevisionURL(ctx, revision, path.Join(anchor, name))
 }
 
 func (session *Session) repositoryRevisionURL(ctx context.Context, revision svn.Revnum, name string) (string, svn.Revnum, error) {

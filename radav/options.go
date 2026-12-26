@@ -123,14 +123,12 @@ func advertisedCapabilities(headers []string) map[ra.Capability]bool {
 func resolveURL(base, reference string) (string, error) {
 	baseURL, err := url.Parse(base)
 	if err != nil {
-		return "", fmt.Errorf("parse base url: %w", err)
+		// Never wrap *url.Error with %w: url.Error.URL holds the unredacted input.
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV base URL %q", ra.RedactURL(base)))
 	}
 	redactedRef := ra.RedactURL(reference)
 	referenceURL, err := url.Parse(reference)
-	if err != nil {
-		return "", fmt.Errorf("parse reference url %q: %w", redactedRef, err)
-	}
-	if referenceURL.Opaque != "" || referenceURL.Fragment != "" {
+	if err != nil || referenceURL.Opaque != "" || referenceURL.Fragment != "" || strings.Contains(reference, "#") {
 		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", redactedRef))
 	}
 	referenceURL.User = nil

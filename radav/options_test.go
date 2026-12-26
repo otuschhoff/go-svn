@@ -241,8 +241,8 @@ func TestReparentSessionAnchorDefaultPortAndHostCase(t *testing.T) {
 		if err := s.Reparent(t.Context(), tc.reparent); err != nil {
 			t.Fatalf("Reparent(%q -> %q): %v", tc.root, tc.reparent, err)
 		}
-		if got := s.sessionAnchor(); got != tc.wantAnchor {
-			t.Fatalf("sessionAnchor(%q -> %q) = %q, want %q", tc.root, tc.reparent, got, tc.wantAnchor)
+		if got, anchorErr := s.sessionAnchor(); anchorErr != nil || got != tc.wantAnchor {
+			t.Fatalf("sessionAnchor(%q -> %q) = (%q, %v), want (%q, nil)", tc.root, tc.reparent, got, anchorErr, tc.wantAnchor)
 		}
 		ed := &commitEditor{session: s}
 		copyURL, err := ed.copySourceURL(t.Context(), &delta.CopySource{Path: tc.reparent + "/file.txt", Rev: 3})

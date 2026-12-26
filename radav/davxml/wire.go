@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
+	"io"
 	"strings"
 	"unicode/utf8"
 )
@@ -65,13 +67,22 @@ type Error struct {
 const (
 	propertyColonEscape        = "__svn_colon__"
 	minMultiplyQualifiedColons = 2
-	colonEscapeGrowSlack       = 64
 	xmlPISuffix                = "?>"
 	xmlCommentPrefix           = "!--"
 	xmlCommentSuffix           = "-->"
 	xmlCDATAPrefix             = "![CDATA["
 	xmlCDATASuffix             = "]]>"
+
+	// MaxPropertyDecoderOutputBytes bounds the total expanded XML stream emitted
+	// by PropertyDecoder when rewriting multiply-qualified custom property tags
+	// (each extra ':' expands to 13 bytes), preventing memory or CPU amplification
+	// from hostile ":a:a:..." metadata payloads while matching radav's 64 MiB cap.
+	MaxPropertyDecoderOutputBytes = 64 << 20
 )
+
+// ErrPropertyXMLTooLarge reports that rewriting multiply-qualified XML property
+// tags exceeded MaxPropertyDecoderOutputBytes.
+var ErrPropertyXMLTooLarge = errors.New("davxml: escaped property XML exceeds maximum size")
 
 func isXMLNameStartChar(b byte) bool {
 	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_'
@@ -164,57 +175,135 @@ func hasMultiplyQualifiedTag(body []byte) bool {
 	return false
 }
 
-// escapeMultiplyQualifiedTags rewrites extra colons after the namespace prefix
-// in XML element tag names (e.g. <C:a:b:c> -> <C:a__svn_colon__b__svn_colon__c>)
-// in a single linear pass while leaving comments, CDATA, and element text intact.
-func escapeMultiplyQualifiedTags(body []byte) []byte {
-	var out bytes.Buffer
-	out.Grow(len(body) + colonEscapeGrowSlack)
-	for len(body) > 0 {
-		lt := bytes.IndexByte(body, '<')
-		if lt < 0 {
-			out.Write(body)
-			break
-		}
-		out.Write(body[:lt+1])
-		body = body[lt+1:]
-		if skip := skipSpecialMarkup(body); skip > 0 {
-			out.Write(body[:skip])
-			body = body[skip:]
-			continue
-		}
-		colons, n := scanTagColons(body)
-		if colons < minMultiplyQualifiedColons {
-			out.Write(body[:n])
-			body = body[n:]
-			continue
-		}
-		tag := body[:n]
-		firstColon := bytes.IndexByte(tag, ':')
-		out.Write(tag[:firstColon+1])
-		rest := tag[firstColon+1:]
-		for {
-			nextColon := bytes.IndexByte(rest, ':')
-			if nextColon < 0 {
-				out.Write(rest)
-				break
-			}
-			out.Write(rest[:nextColon])
-			out.WriteString(propertyColonEscape)
-			rest = rest[nextColon+1:]
-		}
-		body = body[n:]
+// colonEscapeReader streams XML while rewriting extra colons after the
+// namespace prefix in multiply-qualified element tag names (e.g. <C:a:b:c> ->
+// <C:a__svn_colon__b__svn_colon__c>) with O(1) memory and a hard output byte
+// ceiling (maxOut), leaving comments, CDATA, PIs, and element text intact.
+type colonEscapeReader struct {
+	src         []byte
+	passthrough int
+	inTagRest   int
+	pending     string
+	emitted     int64
+	maxOut      int64
+}
+
+func (r *colonEscapeReader) emitBytes(dst, chunk []byte) (int, error) {
+	if len(chunk) == 0 {
+		return 0, nil
 	}
-	return out.Bytes()
+	n := min(len(dst), len(chunk))
+	remaining := r.maxOut - r.emitted
+	if int64(n) > remaining {
+		if remaining > 0 {
+			copied := copy(dst, chunk[:remaining])
+			r.emitted += int64(copied)
+			return copied, ErrPropertyXMLTooLarge
+		}
+		return 0, ErrPropertyXMLTooLarge
+	}
+	copied := copy(dst, chunk[:n])
+	r.emitted += int64(copied)
+	return copied, nil
+}
+
+func (r *colonEscapeReader) stepTagLocal(dst []byte) (int, error) {
+	tagRem := r.src[:r.inTagRest]
+	colon := bytes.IndexByte(tagRem, ':')
+	if colon == 0 {
+		r.src = r.src[1:]
+		r.inTagRest--
+		r.pending = propertyColonEscape
+		return 0, nil
+	}
+	span := tagRem
+	if colon > 0 {
+		span = tagRem[:colon]
+	}
+	copied, err := r.emitBytes(dst, span)
+	r.src = r.src[copied:]
+	r.inTagRest -= copied
+	return copied, err
+}
+
+func (r *colonEscapeReader) advanceState() {
+	lt := bytes.IndexByte(r.src, '<')
+	if lt < 0 {
+		r.passthrough = len(r.src)
+		return
+	}
+	if lt > 0 {
+		r.passthrough = lt
+		return
+	}
+	afterLT := r.src[1:]
+	if skip := skipSpecialMarkup(afterLT); skip > 0 {
+		r.passthrough = 1 + skip
+		return
+	}
+	colons, n := scanTagColons(afterLT)
+	if colons < minMultiplyQualifiedColons {
+		r.passthrough = 1 + n
+		return
+	}
+	firstColon := bytes.IndexByte(afterLT[:n], ':')
+	r.passthrough = 1 + firstColon + 1
+	r.inTagRest = n - (firstColon + 1)
+}
+
+func (r *colonEscapeReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	written := 0
+	for written < len(p) {
+		switch {
+		case r.pending != "":
+			copied, err := r.emitBytes(p[written:], []byte(r.pending))
+			r.pending = r.pending[copied:]
+			written += copied
+			if err != nil {
+				return written, err
+			}
+		case r.passthrough > 0:
+			copied, err := r.emitBytes(p[written:], r.src[:r.passthrough])
+			r.src = r.src[copied:]
+			r.passthrough -= copied
+			written += copied
+			if err != nil {
+				return written, err
+			}
+		case r.inTagRest > 0:
+			copied, err := r.stepTagLocal(p[written:])
+			written += copied
+			if err != nil {
+				return written, err
+			}
+		case len(r.src) == 0:
+			if written > 0 {
+				return written, nil
+			}
+			return 0, io.EOF
+		default:
+			r.advanceState()
+		}
+	}
+	return written, nil
 }
 
 // PropertyDecoder accepts Apache custom tags like <C:matrix:root> or
 // <C:a:b:c>, which encoding/xml otherwise rejects as multiply qualified.
+// Standard DAV XML payloads decode directly from body with zero extra
+// allocations; multiply-qualified payloads stream through a bounded O(1)
+// reader capped at MaxPropertyDecoderOutputBytes.
 func PropertyDecoder(body []byte) *xml.Decoder {
-	if hasMultiplyQualifiedTag(body) {
-		body = escapeMultiplyQualifiedTags(body)
+	if !hasMultiplyQualifiedTag(body) {
+		return xml.NewDecoder(bytes.NewReader(body))
 	}
-	return xml.NewDecoder(bytes.NewReader(body))
+	return xml.NewDecoder(&colonEscapeReader{
+		src:    body,
+		maxOut: MaxPropertyDecoderOutputBytes,
+	})
 }
 
 // WireName maps a repository property to its DAV namespace and local name.
