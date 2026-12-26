@@ -1,7 +1,6 @@
 package authz
 
 import (
-	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -29,7 +28,10 @@ const (
 //
 // Ported from subversion/libsvn_repos/authz.c (1.15.0): svn_repos_authz_check_access
 func (a *Authz) Check(repo, path, user string, required Access) bool {
-	if a == nil {
+	// Zero-value &Authz{} (not constructed via Parse) has no default root deny
+	// ACL; without len(a.acls) == 0 here, global()'s initial min=write would
+	// fail open and grant access.
+	if a == nil || len(a.acls) == 0 {
 		return false
 	}
 	if path != "" && !canonical(path) {
@@ -58,8 +60,25 @@ func (a *Authz) Check(repo, path, user string, required Access) bool {
 	return a.tree(repo, user).lookup(path[1:], need, required&Recursive != 0)
 }
 
+// canonical reports whether p is a canonical absolute fspath without NUL bytes,
+// empty segments, trailing slashes (except "/"), or "." / ".." segments.
+// Single-pass and zero-allocation.
 func canonical(p string) bool {
-	return path.IsAbs(p) && !strings.ContainsRune(p, 0) && path.Clean(p) == p
+	if len(p) == 0 || p[0] != '/' {
+		return false
+	}
+	if len(p) == 1 {
+		return true
+	}
+	if p[len(p)-1] == '/' || strings.IndexByte(p, 0) >= 0 {
+		return false
+	}
+	for part := range strings.SplitSeq(p[1:], "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *rights) combine(other rights) { r.min &= other.min; r.max |= other.max }
@@ -247,12 +266,14 @@ const (
 	defaultLookupCap     = 8
 	maxPooledLookupNodes = 256
 	maxPooledRepeated    = 64
+	maxPooledRevBuf      = 256
 )
 
 type lookupScratch struct {
 	current  []*node
 	next     []*node
 	repeated recursiveVisits
+	revBuf   []byte
 }
 
 func newLookupScratch() *lookupScratch {
@@ -295,6 +316,11 @@ func releaseLookupScratch(s *lookupScratch) {
 	} else {
 		clear(s.repeated)
 	}
+	if cap(s.revBuf) > maxPooledRevBuf {
+		s.revBuf = nil
+	} else {
+		s.revBuf = s.revBuf[:0]
+	}
 	lookupScratchPool.Put(s)
 }
 
@@ -305,10 +331,12 @@ func (t *filteredTree) lookup(path string, need access, recurse bool) bool {
 	current.add(&t.root)
 	next := level{nodes: scratch.next[:0]}
 	repeated := scratch.repeated
+	revBuf := scratch.revBuf[:0]
 	defer func() {
 		scratch.current = current.nodes
 		scratch.next = next.nodes
 		scratch.repeated = repeated
+		scratch.revBuf = revBuf
 		releaseLookupScratch(scratch)
 	}()
 	// Apache consumes one empty segment when looking up the root.
@@ -325,7 +353,7 @@ func (t *filteredTree) lookup(path string, need access, recurse bool) bool {
 			if repeated.skip(n, t.hasSuffix) {
 				continue
 			}
-			part = next.matchChildren(n, part)
+			part, revBuf = next.matchChildren(n, part, revBuf)
 		}
 		if next.seq < 0 {
 			next.localRule = current.localRule
@@ -360,7 +388,7 @@ func (v *recursiveVisits) skip(n *node, hasSuffix bool) bool {
 	return false
 }
 
-func (l *level) matchChildren(n *node, part string) string {
+func (l *level) matchChildren(n *node, part string, revBuf []byte) (string, []byte) {
 	l.add(n.literals[part])
 	l.add(n.any)
 	if n.kind == recursive {
@@ -374,12 +402,12 @@ func (l *level) matchChildren(n *node, part string) string {
 	}
 	// Apache reverses the shared segment in place for suffix lookup.
 	if len(n.suffixes) > 0 {
-		b := []byte(part)
-		slices.Reverse(b)
-		part = string(b)
+		revBuf = append(revBuf[:0], part...)
+		slices.Reverse(revBuf)
+		part = string(revBuf)
 		l.matchPrefixes(n.suffixes, part)
 	}
-	return part
+	return part, revBuf
 }
 
 // Ported from subversion/libsvn_repos/authz.c (1.15.0): add_prefix_matches

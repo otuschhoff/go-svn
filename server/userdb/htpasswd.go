@@ -15,12 +15,20 @@ import (
 )
 
 const (
+	bcryptPrefix2a           = "$2a$"
+	bcryptPrefix2b           = "$2b$"
+	bcryptPrefix2y           = "$2y$"
+	shaPrefix                = "{SHA}"
 	apr1Prefix               = "$apr1$"
 	apr1Rounds               = 1000
 	apr1HashLen              = 22
 	apr1MaxSalt              = 8
+	apr1Mask6Bit             = 0x3f
+	apr1Shift6Bit            = 6
 	apr1Alphabet             = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 	authCacheBudget          = 1024
+	cacheKeyLenBytes         = 8
+	cacheKeyStackBuf         = 128
 	maxHTPasswdPasswordBytes = 4096
 )
 
@@ -101,9 +109,18 @@ func HTPasswdFile(data string) func(string, string) bool {
 	}
 }
 
+// bcryptCacheKey computes SHA-256(uint64le(len(name)) || name || password)
+// without heap allocations for typical credentials (<= 120 combined bytes).
 func bcryptCacheKey(name, password string) [sha256.Size]byte {
+	if total := cacheKeyLenBytes + len(name) + len(password); total <= cacheKeyStackBuf {
+		var buf [cacheKeyStackBuf]byte
+		binary.LittleEndian.PutUint64(buf[:cacheKeyLenBytes], uint64(len(name)))
+		n := cacheKeyLenBytes + copy(buf[cacheKeyLenBytes:], name)
+		n += copy(buf[n:], password)
+		return sha256.Sum256(buf[:n])
+	}
 	h := sha256.New()
-	var lenBuf [8]byte
+	var lenBuf [cacheKeyLenBytes]byte
 	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(name)))
 	_, _ = h.Write(lenBuf[:])
 	_, _ = h.Write([]byte(name))
@@ -114,7 +131,7 @@ func bcryptCacheKey(name, password string) [sha256.Size]byte {
 }
 
 func parseHTPasswdHash(value string) (htpasswdEntry, bool) {
-	if strings.HasPrefix(value, "$2a$") || strings.HasPrefix(value, "$2b$") || strings.HasPrefix(value, "$2y$") {
+	if strings.HasPrefix(value, bcryptPrefix2a) || strings.HasPrefix(value, bcryptPrefix2b) || strings.HasPrefix(value, bcryptPrefix2y) {
 		return htpasswdEntry{bcryptHash: []byte(value)}, true
 	}
 	if rest, ok := strings.CutPrefix(value, apr1Prefix); ok {
@@ -162,7 +179,8 @@ func encodeAPR1MD5(password, salt string) [apr1HashLen]byte {
 		}
 	}
 	var finalBuf [md5.Size]byte
-	final := apr1Stretch(ctx.Sum(finalBuf[:0]), pwBytes, saltBytes)
+	// Reuse alt's MD5 state for the 1000-round stretch to avoid a third allocation.
+	final := apr1Stretch(alt, ctx.Sum(finalBuf[:0]), pwBytes, saltBytes)
 
 	var out [apr1HashLen]byte
 	writeAPR1Group(out[0:4], uint32(final[0])<<16|uint32(final[6])<<8|uint32(final[12]))
@@ -174,8 +192,12 @@ func encodeAPR1MD5(password, salt string) [apr1HashLen]byte {
 	return out
 }
 
-func apr1Stretch(final, pwBytes, saltBytes []byte) []byte {
-	round := md5.New()
+func apr1Stretch(round interface {
+	Reset()
+	Write([]byte) (int, error)
+	Sum([]byte) []byte
+}, final, pwBytes, saltBytes []byte,
+) []byte {
 	for i := range apr1Rounds {
 		round.Reset()
 		if i&1 != 0 {
@@ -201,13 +223,13 @@ func apr1Stretch(final, pwBytes, saltBytes []byte) []byte {
 
 func writeAPR1Group(dst []byte, v uint32) {
 	for i := range dst {
-		dst[i] = apr1Alphabet[v&0x3f]
-		v >>= 6
+		dst[i] = apr1Alphabet[v&apr1Mask6Bit]
+		v >>= apr1Shift6Bit
 	}
 }
 
 func parseSHAHash(value string) ([]byte, bool) {
-	encoded, ok := strings.CutPrefix(value, "{SHA}")
+	encoded, ok := strings.CutPrefix(value, shaPrefix)
 	if !ok {
 		return nil, false
 	}

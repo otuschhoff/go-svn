@@ -229,6 +229,9 @@ func (p *parser) expandGroup(name string) error {
 
 // addMember returns a child to expand first if its members are not yet known.
 func (p *parser) addMember(g *group, member string) (*group, error) {
+	if member == "" {
+		return nil, nil //nolint:nilnil // empty member requires no child expansion and is not an error
+	}
 	switch member[0] {
 	case '@':
 		child := p.groups[member]
