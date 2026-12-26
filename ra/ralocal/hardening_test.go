@@ -141,6 +141,7 @@ func TestOpenFileURLValidationAndRedaction(t *testing.T) {
 		baseURL + "%00/trunk",
 		baseURL + "?",
 		baseURL + "?x=1",
+		baseURL + "#",
 		baseURL + "#frag",
 		"file://localhost:8080" + filepath.ToSlash(repoDir),
 		"file://remotehost.invalid" + filepath.ToSlash(repoDir),

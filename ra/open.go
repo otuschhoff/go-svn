@@ -17,6 +17,8 @@ const (
 	urlSchemeSep            = "://"
 	urlAuthorityPrefix      = "//"
 	urlAuthorityDelims      = "/?#"
+	urlSchemeForbidden      = "/?#:"
+	urlQueryFragmentDelims  = "?#"
 	redactedPasswordMask    = ":xxxxx@"
 )
 
@@ -46,10 +48,7 @@ func Register(scheme string, factory Factory) {
 	registry.factories[scheme] = factory
 }
 
-func isDecimalPort(s string) bool {
-	if s == "" {
-		return false
-	}
+func isOptionalDecimalPort(s string) bool {
 	for i := range len(s) {
 		if s[i] < '0' || s[i] > '9' {
 			return false
@@ -65,9 +64,9 @@ func isHostWithOptionalPort(authority, afterColon string) bool {
 			return false
 		}
 		portPart := authority[closeIdx+1:]
-		return portPart == "" || (portPart[0] == ':' && isDecimalPort(portPart[1:]))
+		return portPart == "" || (portPart[0] == ':' && isOptionalDecimalPort(portPart[1:]))
 	}
-	return isDecimalPort(afterColon)
+	return isOptionalDecimalPort(afterColon)
 }
 
 // RedactURL masks any ":password@" userinfo in a raw URL string so credentials
@@ -84,7 +83,7 @@ func RedactURL(raw string) string {
 	var prefix, rest string
 	if strings.HasPrefix(raw, urlAuthorityPrefix) {
 		prefix, rest = raw[:len(urlAuthorityPrefix)], raw[len(urlAuthorityPrefix):]
-	} else if sep := strings.Index(raw, urlSchemeSep); sep >= 0 && !strings.ContainsAny(raw[:sep], urlAuthorityDelims) {
+	} else if sep := strings.Index(raw, urlSchemeSep); sep >= 0 && !strings.ContainsAny(raw[:sep], urlSchemeForbidden) {
 		end := sep + len(urlSchemeSep)
 		prefix, rest = raw[:end], raw[end:]
 	} else {
@@ -112,7 +111,7 @@ func RedactURL(raw string) string {
 		return raw
 	}
 	if tail != "" && tail[0] != '/' {
-		if _, err := url.Parse(raw); err != nil {
+		if _, err := url.Parse(raw[:len(prefix)+len(authority)]); err != nil {
 			return redactAuthorityBeforeSlash(prefix, rest, u, raw)
 		}
 	}
@@ -146,6 +145,11 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", displayURL))
 	}
 	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	// url.Parse drops an empty trailing '#' (unlike '?' which sets ForceQuery),
+	// so reject raw '?'/'#' delimiters on file:// URLs before dispatching.
+	if parsed.Scheme == fileScheme && strings.ContainsAny(rawURL, urlQueryFragmentDelims) {
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", displayURL))
+	}
 	registry.RLock()
 	factory := registry.factories[parsed.Scheme]
 	if factory == nil && strings.HasPrefix(parsed.Scheme, svnTunnelSchemePrefix) {

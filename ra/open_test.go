@@ -178,6 +178,11 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			want: "http://example.com:8080?x=a@b",
 		},
 		{
+			name: "host_empty_port_with_query_at_unchanged",
+			raw:  "http://example.com:?x=a@b",
+			want: "http://example.com:?x=a@b",
+		},
+		{
 			name: "svn_host_port_with_query_at_unchanged",
 			raw:  "svn://example.com:3690?x=a@b",
 			want: "svn://example.com:3690?x=a@b",
@@ -193,6 +198,11 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			want: "http://[::1]?x=a:b@c",
 		},
 		{
+			name: "ipv6_host_empty_port_with_query_colon_and_at_unchanged",
+			raw:  "http://[::1]:?x=a:b@c",
+			want: "http://[::1]:?x=a:b@c",
+		},
+		{
 			name: "ipv6_host_port_with_query_colon_and_at_unchanged",
 			raw:  "http://[::1]:8080?x=a:b@c",
 			want: "http://[::1]:8080?x=a:b@c",
@@ -201,6 +211,16 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			name: "ipv6_host_with_password",
 			raw:  "http://alice:" + pw + "@[::1]:8080?x=a:b@c",
 			want: "http://alice:xxxxx@[::1]:8080?x=a:b@c",
+		},
+		{
+			name: "opaque_url_containing_scheme_sep_unchanged",
+			raw:  "urn:foo://a:b@c",
+			want: "urn:foo://a:b@c",
+		},
+		{
+			name: "valid_authority_with_invalid_control_in_query",
+			raw:  "https://alice:" + pw + "@example.com?x=y@z\x00",
+			want: "https://alice:xxxxx@example.com?x=y@z\x00",
 		},
 		{
 			name: "scheme_relative_authority_password",

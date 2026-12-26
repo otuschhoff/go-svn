@@ -108,7 +108,7 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 	if parsed.Host != "" && (!strings.EqualFold(parsed.Hostname(), localhostHost) || parsed.Port() != "") {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Local URL '%s' contains unsupported hostname", redacted))
 	}
-	if parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.RawFragment != "" {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", redacted))
 	}
 	decodedPath, err := url.PathUnescape(parsed.EscapedPath())
