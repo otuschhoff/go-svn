@@ -552,8 +552,10 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 func (database *Database) removeEmptyParents(ctx context.Context, external External) error {
 	parent := svnpath.RelpathDirname(external.LocalPath)
 	for dir := parent; dir != "" && dir != external.DefinitionPath; dir = svnpath.RelpathDirname(dir) {
-		if _, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(dir), adminDirName)); !errors.Is(err, os.ErrNotExist) {
-			return err // Inside another external, which may version these directories.
+		if _, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(dir), adminDirName)); err == nil {
+			return nil // Inside another external, which may version these directories.
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("inspect directory above external: %w", err)
 		}
 	}
 	for dir := parent; dir != "" && dir != external.DefinitionPath; dir = svnpath.RelpathDirname(dir) {
@@ -561,7 +563,7 @@ func (database *Database) removeEmptyParents(ctx context.Context, external Exter
 			return err
 		}
 		if err := os.Remove(filepath.Join(database.wcRoot, filepath.FromSlash(dir))); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil //nolint:nilerr // Not empty: the directory stays.
+			return nil // Not empty: the directory stays.
 		}
 	}
 	return nil
