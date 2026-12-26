@@ -44,16 +44,17 @@ type logRun struct {
 
 	xml, incremental, quiet, showDiff, allProps, noProps bool
 
-	printed   bool
 	parents   []svn.Revnum // the merges that contain the next entry
 	xmlFrames []logXMLFrame
-	result    logXML
 }
 
 func (cmd *command) log(ctx context.Context, args []string) error {
 	l, targets, err := cmd.parseLog(args)
 	if err != nil {
 		return err
+	}
+	if l.xml && !l.incremental {
+		fmt.Fprint(cmd.stdout, xml.Header, "<log>\n")
 	}
 	for _, target := range targets {
 		if err = ctx.Err(); err != nil {
@@ -63,24 +64,29 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 			return l.entry(ctx, target, entry)
 		})
 		if err != nil {
-			return err
+			return errors.Join(err, l.writeXMLEntries())
 		}
 		l.parents = l.parents[:0]
 		for len(l.xmlFrames) > 1 {
 			l.popXMLFrame()
 		}
 	}
-	if l.xml {
-		l.result.Entries = l.xmlFrames[0].entries
-		if l.incremental {
-			return writeXMLElements(l.cmd.stdout, l.result.Entries)
-		}
-		return writeXML(l.cmd.stdout, l.result)
+	if err = l.writeXMLEntries(); err != nil || l.incremental {
+		return err
 	}
-	if (l.printed || len(l.search) == 0) && !l.incremental {
+	if l.xml {
+		fmt.Fprintln(cmd.stdout, "</log>")
+	} else {
 		fmt.Fprintln(cmd.stdout, separatorLine)
 	}
 	return nil
+}
+
+func (l *logRun) writeXMLEntries() error {
+	if len(l.xmlFrames[0].entries) == 0 {
+		return nil
+	}
+	return writeXMLElements(l.cmd.stdout, l.xmlFrames[0].entries)
 }
 
 func (cmd *command) parseLog(args []string) (*logRun, []string, error) {
@@ -246,7 +252,6 @@ func (l *logRun) entry(ctx context.Context, target string, entry *svn.LogEntry) 
 
 func (l *logRun) print(ctx context.Context, target string, entry *svn.LogEntry) error {
 	out := l.cmd.stdout
-	l.printed = true
 	printLog(out, entry, l.options.DiscoverChangedPaths, l.quiet, l.parents...)
 	if !l.showDiff || entry.Revision <= 0 {
 		return nil
@@ -788,11 +793,6 @@ func parseDiffRevisions(value string) (svn.Revision, svn.Revision, error) {
 		end = svn.Revision{Kind: svn.RevisionWorking}
 	}
 	return start, end, nil
-}
-
-type logXML struct {
-	XMLName xml.Name      `xml:"log"`
-	Entries []logXMLEntry `xml:"logentry"`
 }
 
 type logProperties struct {

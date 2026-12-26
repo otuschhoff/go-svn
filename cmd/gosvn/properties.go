@@ -140,12 +140,17 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		read = o.readRevision
 	}
 	unversioned := false
+	var missing error
 	for _, target := range targets {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
 		err = read(ctx, target)
 		if err == nil {
+			continue
+		}
+		if err == svn.ErrBase { //nolint:errorlint // only the result of notFound, which printed a warning
+			missing = err
 			continue
 		}
 		if get || !errors.Is(err, svn.ErrUnversionedResource) {
@@ -163,7 +168,7 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		// Wrap bare ErrIllegalTarget so reportRunError prints both the summary and E200009 cause line like svn proplist.
 		return svn.Wrap(svn.ErrIllegalTarget, "Could not display properties of all targets because some targets are not versioned", svn.ErrIllegalTarget)
 	}
-	return nil
+	return missing
 }
 
 func (o *propReader) writeXML() error {

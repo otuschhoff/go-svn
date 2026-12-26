@@ -372,7 +372,7 @@ func TestCLIReadAndWorkingCopyMatrix(t *testing.T) {
 	if got := runCLI(t, "log", "-v", "--search", "SÉ?D", "--search-and", "RÉADME", rootURL+"/trunk"); !strings.Contains(got, "r1 |") {
 		t.Fatalf("log search=%q", got)
 	}
-	if got := runCLI(t, "log", "--search", "SÉ?D", "--search-and", "RÉADME", rootURL+"/trunk"); got != "" {
+	if got := runCLI(t, "log", "--search", "SÉ?D", "--search-and", "RÉADME", rootURL+"/trunk"); got != separatorLine+"\n" {
 		t.Fatalf("log search=%q", got)
 	}
 	var history logXML
@@ -1002,6 +1002,11 @@ func TestCLIURLMutationMatrix(t *testing.T) {
 	if got := runCLI(t, "delete", "-m", "delete", rootURL+"/trunk/copied"); !strings.Contains(got, "Committed revision 3.") {
 		t.Fatalf("delete=%q", got)
 	}
+}
+
+type logXML struct {
+	XMLName xml.Name      `xml:"log"`
+	Entries []logXMLEntry `xml:"logentry"`
 }
 
 func runCLI(t *testing.T, args ...string) string {

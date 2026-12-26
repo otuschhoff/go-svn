@@ -18,6 +18,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -363,10 +364,7 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 		if targetErr != nil {
 			return targetErr
 		}
-		if notFound {
-			missing = true
-			continue
-		}
+		missing = missing || notFound
 		result.Lists = append(result.Lists, list)
 	}
 	switch {
@@ -432,7 +430,14 @@ func (cmd *command) runListTarget(ctx context.Context, target string, rev svn.Re
 	if opts.human {
 		authorWidth, maxAuthorWidth, sizeWidth = 14, 22, 4
 	}
-	list := listXMLList{Path: target}
+	raw, _, err := client.SplitPegTarget(target)
+	if err != nil {
+		return listXMLList{}, false, err
+	}
+	if isURL(raw) {
+		raw = svnpath.URICanonicalize(raw)
+	}
+	list := listXMLList{Path: raw}
 	var parent, external string
 	listOpts := client.ListOptions{
 		IncludeExternals: opts.include,
@@ -441,7 +446,7 @@ func (cmd *command) runListTarget(ctx context.Context, target string, rev svn.Re
 		InfoOptions:      client.InfoOptions{Revision: rev},
 		Depth:            opts.depth,
 	}
-	err := cmd.client.List(ctx, target, listOpts, func(entry client.ListEntry) error {
+	err = cmd.client.List(ctx, target, listOpts, func(entry client.ListEntry) error {
 		cmd.handleListExternalHeader(entry, opts.xmlOutput, &parent, &external, &list)
 		cmd.emitListEntry(entry, opts, &list, &authorWidth, maxAuthorWidth, sizeWidth)
 		return nil
