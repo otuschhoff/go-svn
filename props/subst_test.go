@@ -42,7 +42,7 @@ func TestKeywordLimits(t *testing.T) {
 		{"$Rev::  $", true, "$Rev::  $"},
 		{"$Rev:: xx#$", false, "$Rev::    $"},
 	} {
-		got, _ := translateKeyword([]byte(tc.input), values, tc.expand)
+		got, _ := translateKeywordInto(nil, []byte(tc.input), values, tc.expand)
 		if string(got) != tc.want {
 			t.Errorf("%q: %q", tc.input, got)
 		}
@@ -106,10 +106,10 @@ func TestTranslateAdjacentDollarKeywordsAndNilIO(t *testing.T) {
 		t.Fatalf("unexpected output = %q, want %q", dollarOut.String(), "$$ $unclosed\r\n")
 	}
 
-	// Short candidates must not panic in translateKeyword.
+	// Short candidates must not panic in translateKeywordInto.
 	for _, short := range [][]byte{nil, {}, {'$'}} {
-		if got, matched := translateKeyword(short, values, true); matched || !bytes.Equal(got, short) {
-			t.Errorf("translateKeyword(%q) = (%q, %v), want (%q, false)", short, got, matched, short)
+		if got, matched := translateKeywordInto(nil, short, values, true); matched || !bytes.Equal(got, short) {
+			t.Errorf("translateKeywordInto(%q) = (%q, %v), want (%q, false)", short, got, matched, short)
 		}
 	}
 }
