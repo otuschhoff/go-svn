@@ -38,6 +38,7 @@ type command struct {
 	copyToURL        bool // the commit copies working copy nodes
 	commitBase       string
 	updateChanged    bool
+	inExternal       bool
 	exporting        bool
 	checkingOut      bool
 	shallowCopyDepth svn.Depth
