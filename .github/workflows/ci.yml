@@ -62,7 +62,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
             git fetch --no-tags --depth=1 origin "$BASE_REF" || true
-            changed="$(git diff --name-only "origin/$BASE_REF...HEAD" -- '*.go' ':!*_test.go' 2>/dev/null || true)"
+            changed="$(git diff --name-only "origin/$BASE_REF" HEAD -- '*.go' ':!*_test.go' 2>/dev/null || true)"
             if [ -n "$changed" ]; then
               module="$(go list -m)"
               diff_cov="$(go tool cover -func=coverage.out | awk -v mod="$module/" -v files="$changed" '
