@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/fs"
@@ -447,6 +449,24 @@ func LoadAuthzFile(ctx context.Context, repo *repos.Repository, revision svn.Rev
 	})
 }
 
+// validRepoRelpath validates an FSFS repository-relative path (after "^/").
+// FSFS uses '/' separators exclusively and treats backslashes and drive-like
+// prefixes (e.g. "C:policy", `policy\..\rules`) as literal filename characters.
+func validRepoRelpath(name string) bool {
+	if name == "" || !utf8.ValidString(name) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return false
+	}
+	if strings.HasPrefix(name, "/") {
+		return false
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 func readAuthzSource(ctx context.Context, repo *repos.Repository, revision svn.Revnum, file string) (configData, error) {
 	name, ok := strings.CutPrefix(file, "^/")
 	if !ok {
@@ -455,7 +475,7 @@ func readAuthzSource(ctx context.Context, repo *repos.Repository, revision svn.R
 	if repo == nil {
 		return configData{}, svn.ErrIncorrectParams
 	}
-	if name == "" || !validPath(name) {
+	if !validRepoRelpath(name) {
 		return configData{}, svn.ErrBadFilename
 	}
 	root, _, err := repo.Root(ctx, revision)

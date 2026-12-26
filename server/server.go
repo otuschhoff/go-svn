@@ -49,6 +49,18 @@ func nonNilContext(ctx context.Context) context.Context {
 	return ctx
 }
 
+func isDecimalPort(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // RedactURLPassword masks any ":password@" userinfo component in raw so
 // credentials are never echoed in server diagnostics, logs, or ReposURL,
 // while preserving passwordless "svn+ssh://user@host" authorities and RFC 3986
@@ -64,16 +76,36 @@ func RedactURLPassword(raw string) string {
 		authority, tail = rest[:sep], rest[sep:]
 	}
 	// Split on the LAST '@' (RFC 3986 §3.2) so passwords containing '@' are fully masked.
-	at := strings.LastIndexByte(authority, urlAuthorityUserSep)
+	if at := strings.LastIndexByte(authority, urlAuthorityUserSep); at >= 0 {
+		user, _, hasPass := strings.Cut(authority[:at], ":")
+		if !hasPass {
+			return raw
+		}
+		return scheme + urlSchemeSep + user + redactedPassMask + authority[at+1:] + tail
+	}
+	// Conservatively mask ambiguous user:pass@ credentials containing unencoded
+	// '?' or '#' before the first '/' (accepted by Locator.requestPath), while
+	// preserving valid host?q=a:b@c and http://host:8080?q=a@b URLs.
+	if tail == "" || tail[0] == '/' {
+		return raw
+	}
+	user, afterColon, hasColon := strings.Cut(authority, ":")
+	if !hasColon {
+		return raw
+	}
+	isSVNScheme := scheme == "svn" || strings.HasPrefix(scheme, "svn+")
+	if !isSVNScheme && isDecimalPort(afterColon) {
+		return raw
+	}
+	beforeSlash, slashTail := rest, ""
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		beforeSlash, slashTail = rest[:slash], rest[slash:]
+	}
+	at := strings.LastIndexByte(beforeSlash, urlAuthorityUserSep)
 	if at < 0 {
 		return raw
 	}
-	userinfo, host := authority[:at], authority[at+1:]
-	user, _, hasPass := strings.Cut(userinfo, ":")
-	if !hasPass {
-		return raw
-	}
-	return scheme + urlSchemeSep + user + redactedPassMask + host + tail
+	return scheme + urlSchemeSep + user + redactedPassMask + beforeSlash[at+1:] + slashTail
 }
 
 // Locate opens the nearest repository enclosing the requested svn:// path.

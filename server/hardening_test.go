@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/fs"
@@ -23,8 +24,14 @@ func TestRedactURLPasswordRFC3986Conformity(t *testing.T) {
 		{"password_with_at", "svn://alice:p@ss@w0rd@example.com/repo", "svn://alice:xxxxx@example.com/repo"},
 		{"query_without_slash_with_pass", "http://alice:s3cr3t@example.com?x=y@z", "http://alice:xxxxx@example.com?x=y@z"},
 		{"query_without_slash_no_pass", "http://example.com?x=a:b@c", "http://example.com?x=a:b@c"},
+		{"port_and_query_with_at", "http://example.com:8080?x=a@b", "http://example.com:8080?x=a@b"},
 		{"fragment_without_slash_with_pass", "https://alice:s3cr3t@example.com#sec@1", "https://alice:xxxxx@example.com#sec@1"},
 		{"empty_password", "svn://alice:@example.com/repo", "svn://alice:xxxxx@example.com/repo"},
+		{"svn_password_with_question_mark", "svn://alice:s3cr?et@host/missing", "svn://alice:xxxxx@host/missing"},
+		{"svn_password_with_hash", "svn://alice:s3cr#et@host/missing", "svn://alice:xxxxx@host/missing"},
+		{"svn_numeric_password_with_question_mark", "svn://alice:1234?56@host/missing", "svn://alice:xxxxx@host/missing"},
+		{"svn_password_with_question_mark_no_path", "svn://alice:s3cr?et@host", "svn://alice:xxxxx@host"},
+		{"http_password_with_question_mark", "http://alice:s3cr?et@host/repo", "http://alice:xxxxx@host/repo"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -33,6 +40,15 @@ func TestRedactURLPasswordRFC3986Conformity(t *testing.T) {
 				t.Fatalf("RedactURLPassword(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+
+	// Diagnostics from Locate must never leak passwords containing '?' or '#'.
+	rootDir := t.TempDir()
+	for _, bad := range []string{"svn://alice:s3cr?et@host/missing", "svn://alice:s3cr#et@host/missing"} {
+		_, err := (Locator{Root: rootDir}).Locate(t.Context(), bad)
+		if err == nil || strings.Contains(err.Error(), "s3cr") {
+			t.Fatalf("Locate(%q) error leaked password: %v", bad, err)
+		}
 	}
 }
 
@@ -66,9 +82,41 @@ func TestServerNilContextNoProgressAndAuthzPathHardening(t *testing.T) {
 	}
 
 	// LoadAuthzFile rejects empty and traversal ^/ paths before touching FSFS.
-	for _, bad := range []string{"^/", "^/../escape", "^/a\x00b"} {
+	for _, bad := range []string{"^/", "^/../escape", "^/a/../b", "^//abs", "^/a\x00b"} {
 		if _, err = LoadAuthzFile(nilCtx, repo, 0, bad); !errors.Is(err, svn.ErrBadFilename) {
 			t.Errorf("LoadAuthzFile(%q) = %v, want ErrBadFilename", bad, err)
+		}
+	}
+
+	// Valid FSFS filenames with drive prefixes or literal backslashes must load on all OSes.
+	f, err := fs.Open(t.Context(), repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txn, err := f.BeginTxn(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txnRoot, err := txn.Root(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const rulesBody = "[/]\nalice = rw\n"
+	for _, p := range []string{"/C:policy", `/policy\..\rules`} {
+		if err = txnRoot.MakeFile(t.Context(), p); err != nil {
+			t.Fatal(err)
+		}
+		if err = txnRoot.ApplyText(t.Context(), p, strings.NewReader(rulesBody)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = txn.Commit(t.Context(), nil, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"^/C:policy", `^/policy\..\rules`} {
+		az, loadErr := LoadAuthzFile(t.Context(), repo, 1, name)
+		if loadErr != nil || az == nil {
+			t.Fatalf("LoadAuthzFile(%q) = (%v, %v), want valid authz", name, az, loadErr)
 		}
 	}
 

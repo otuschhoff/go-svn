@@ -15,7 +15,7 @@ import (
 
 // TestPasswordReloaderDetectsSameSizeSameMtimeRotation verifies that rotating
 // a bcrypt password hash in-place with identical file size and preserved mtime
-// is still detected via content comparison after passwordReloadInterval.
+// is still detected via SHA-256 content digest after passwordReloadInterval.
 func TestPasswordReloaderDetectsSameSizeSameMtimeRotation(t *testing.T) {
 	t.Parallel()
 	pwFile := filepath.Join(t.TempDir(), "htpasswd")
@@ -91,5 +91,32 @@ func TestLocationsAllowsInitiallyEmptyPasswordFileWithVerifier(t *testing.T) {
 	if _, err = configureWithVerifier(cfgFile, dav.Handler{AuthzFile: authzFile}, passwords, verify,
 		func(p string, h http.Handler) error { return mountPrefix(mux, p, h) }, mux); err != nil {
 		t.Fatalf("configureWithVerifier with empty initial htpasswd failed: %v", err)
+	}
+}
+
+func TestGroupLocationsShareSingleReloaderPerFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	groupFile := filepath.Join(dir, "groups")
+	if err := os.WriteFile(groupFile, []byte("devs: alice\nops: bob\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaders := make(map[string]*groupReloader)
+	p1, err := buildLocationPolicy(location{Mode: "group", Group: "devs", GroupFile: groupFile}, nil, loaders)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := buildLocationPolicy(location{Mode: "group", Group: "ops", GroupFile: filepath.Join(dir, ".", "groups")}, nil, loaders)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaders) != 1 {
+		t.Fatalf("group loader count = %d, want 1 shared reloader", len(loaders))
+	}
+	if !p1.GroupFallback("alice") || p1.GroupFallback("bob") {
+		t.Fatal("unexpected devs membership")
+	}
+	if !p2.GroupFallback("bob") || p2.GroupFallback("alice") {
+		t.Fatal("unexpected ops membership")
 	}
 }
