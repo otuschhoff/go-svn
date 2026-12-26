@@ -65,12 +65,16 @@ func (conn *connection) lockBatch(ctx context.Context, command string, paths []s
 	return finalErr
 }
 
-func (conn *connection) readLockResults(command string, paths []string) ([]lockResult, error) {
+func (conn *connection) readLockResults(command string, paths []string) (_ []lockResult, resultErr error) {
+	defer func() {
+		if resultErr != nil {
+			_ = conn.closeStream()
+		}
+	}()
 	results := make([]lockResult, 0, len(paths))
 	for {
 		status, args, done, err := conn.reader.decodeResponseOrDone(maxFailureResponseItems, maxFailureResponseBytes)
 		if err != nil {
-			_ = conn.closeStream()
 			return nil, err
 		}
 		if done {

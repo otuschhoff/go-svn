@@ -666,4 +666,17 @@ func TestReadLockResultsBudgetsAndCloseOnError(t *testing.T) {
 			t.Fatalf("subsequent command after lock decode abort = %v, want ErrRASvnConnectionClosed", cmdErr)
 		}
 	})
+
+	t.Run("unknown_status_closes_stream", func(t *testing.T) {
+		t.Parallel()
+		wire := bytes.NewBufferString("( bogus ( ) ) done ( success ( ) ) ")
+		conn := newConnection(&bufferStream{wire}, nil, "", "", false)
+		_, err := conn.readLockResults("lock-many", []string{"file.txt"})
+		if !errors.Is(err, svn.ErrRASvnMalformedData) {
+			t.Fatalf("readLockResults(unknown status) = %v, want ErrRASvnMalformedData", err)
+		}
+		if _, cmdErr := conn.command(t.Context(), "get-latest-rev"); !errors.Is(cmdErr, svn.ErrRASvnConnectionClosed) {
+			t.Fatalf("subsequent command after unknown lock status = %v, want ErrRASvnConnectionClosed", cmdErr)
+		}
+	})
 }
