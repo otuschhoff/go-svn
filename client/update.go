@@ -96,11 +96,21 @@ func (client *Client) UpdateAt(ctx context.Context, targetPath string, operative
 		return svn.InvalidRevnum, err
 	}
 	defer func() { _ = database.Close() }()
+	updated := svn.InvalidRevnum
+	err = database.WithLock(ctx, targetPath, true, func() error {
+		var updateErr error
+		updated, updateErr = client.updateLocked(ctx, database, targetPath, operative, options)
+		return updateErr
+	})
+	return updated, err
+}
+
+func (client *Client) updateLocked(ctx context.Context, database *wc.Database, targetPath string, operative svn.Revision, options wc.UpdateOptions) (svn.Revnum, error) {
 	if skipped, skipErr := database.SkipsUpdate(ctx, targetPath, options); skipped || skipErr != nil {
 		return svn.InvalidRevnum, skipErr
 	}
 	if options.SetDepth != nil && *options.SetDepth != svn.DepthExclude {
-		if err = database.CropDepth(ctx, targetPath, *options.SetDepth, options.Notify); err != nil {
+		if err := database.CropDepth(ctx, targetPath, *options.SetDepth, options.Notify); err != nil {
 			return svn.InvalidRevnum, err
 		}
 	}
@@ -194,6 +204,16 @@ func (client *Client) SwitchAt(ctx context.Context, targetPath, switchURL string
 	}
 	defer func() { _ = database.Close() }()
 	defer func() { _ = session.Close() }()
+	updated := svn.InvalidRevnum
+	err = database.WithLock(ctx, targetPath, true, func() error {
+		var switchErr error
+		updated, switchErr = client.switchLocked(ctx, database, session, targetPath, switchURL, operative, options)
+		return switchErr
+	})
+	return updated, err
+}
+
+func (client *Client) switchLocked(ctx context.Context, database *wc.Database, session ra.Session, targetPath, switchURL string, operative svn.Revision, options wc.UpdateOptions) (svn.Revnum, error) {
 	previous, err := database.Externals(ctx)
 	if err != nil {
 		return svn.InvalidRevnum, err

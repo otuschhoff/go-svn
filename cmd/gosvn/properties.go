@@ -467,11 +467,11 @@ func checkLocalTargets(targets []string) error {
 }
 
 func (cmd *command) setProperties(ctx context.Context, target string, depth svn.Depth, filters stringListFlag, name string, value []byte, force bool) error {
-	err := cmd.client.WalkTargets(ctx, target, svn.Revision{}, depth, func(p string) error {
+	err := cmd.client.EditProperties(ctx, target, depth, func(p string, set client.SetPropertyFunc) error {
 		if match, err := cmd.matchesChangelist(ctx, p, filters); !match {
 			return err
 		}
-		err := cmd.setProperty(ctx, p, name, value, force)
+		err := cmd.setProperty(set, p, name, value, force)
 		if depth > svn.DepthEmpty && errors.Is(err, svn.ErrBadPropKind) {
 			return nil
 		}
@@ -551,8 +551,8 @@ func (cmd *command) checkPropset(name string, value []byte, force bool) error {
 	return nil
 }
 
-func (cmd *command) setProperty(ctx context.Context, path, name string, value []byte, force bool) error {
-	if err := cmd.client.SetProperty(ctx, path, name, value, force); err != nil {
+func (cmd *command) setProperty(set client.SetPropertyFunc, path, name string, value []byte, force bool) error {
+	if err := set(name, value, force); err != nil {
 		return err
 	}
 	if name == props.MIMEType && props.IsBinaryMIMEType(string(value)) && looksLikeText(path) {

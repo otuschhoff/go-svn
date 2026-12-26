@@ -46,7 +46,7 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 	if err != nil {
 		return err
 	}
-	db, err := wc.Open(ctx, root, wc.Options{Callbacks: client.Callbacks, Writable: !options.DryRun})
+	db, err := wc.Open(ctx, root, wc.Options{Callbacks: client.Callbacks, Writable: true})
 	if err != nil {
 		return err
 	}
@@ -56,15 +56,17 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 		}
 	}()
 	r := patchRun{options, db, root, map[string]bool{}, map[string]bool{}}
-	for _, p := range patches {
-		if err := ctx.Err(); err != nil {
-			return err
+	return db.WithLock(ctx, root, false, func() error {
+		for _, p := range patches {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := r.apply(ctx, p); err != nil {
+				return err
+			}
 		}
-		if err := r.apply(ctx, p); err != nil {
-			return err
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func loadPatchFile(patchFile string, options PatchOptions) ([]filePatch, error) {

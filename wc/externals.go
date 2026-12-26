@@ -422,7 +422,7 @@ func directoryExternalPaths(ctx context.Context, targetPath string) ([]*Status, 
 			return nil, fmt.Errorf("inspect directory external: %w", err)
 		}
 	}
-	nested, err := Open(ctx, targetPath, Options{})
+	nested, err := Open(ctx, targetPath, Options{Writable: true})
 	if err != nil {
 		return nil, err
 	}
@@ -431,18 +431,20 @@ func directoryExternalPaths(ctx context.Context, targetPath string) ([]*Status, 
 		return nil, svn.ErrWCObstructedUpdate
 	}
 	var paths []*Status
-	err = nested.Status(ctx, targetPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *Status) error {
-		switch s.NodeStatus {
-		case StatusUnversioned, StatusIgnored, StatusExternal:
-			return nil
-		case StatusNormal, StatusMissing:
-			if !s.Conflicted && !s.Switched && s.TextStatus != StatusModified && s.PropertyStatus != StatusModified {
-				paths = append(paths, s)
+	err = nested.WithLock(ctx, targetPath, false, func() error {
+		return nested.Status(ctx, targetPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *Status) error {
+			switch s.NodeStatus {
+			case StatusUnversioned, StatusIgnored, StatusExternal:
 				return nil
+			case StatusNormal, StatusMissing:
+				if !s.Conflicted && !s.Switched && s.TextStatus != StatusModified && s.PropertyStatus != StatusModified {
+					paths = append(paths, s)
+					return nil
+				}
+			case StatusNone, StatusModified, StatusAdded, StatusDeleted, StatusReplaced, StatusObstructed, StatusConflicted, StatusIncomplete:
 			}
-		case StatusNone, StatusModified, StatusAdded, StatusDeleted, StatusReplaced, StatusObstructed, StatusConflicted, StatusIncomplete:
-		}
-		return svn.NewError(svn.ErrClientModified, fmt.Sprintf("%s has local modifications", s.Path))
+			return svn.NewError(svn.ErrClientModified, fmt.Sprintf("%s has local modifications", s.Path))
+		})
 	})
 	closeErr := nested.Close()
 	if err != nil {

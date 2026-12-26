@@ -338,11 +338,12 @@ func adjustInheritedMergeinfo(info mergeinfo.Mergeinfo, suffix string, inheritab
 
 // SetWorkingCopyMergeinfo sets the mergeinfo of targetPath. With elide it drops redundant values.
 func (client *Client) SetWorkingCopyMergeinfo(ctx context.Context, targetPath string, value mergeinfo.Mergeinfo, elide bool) error {
-	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = database.Close() }()
+	return client.withLock(ctx, targetPath, false, func(database *wc.Database) error {
+		return client.setWorkingCopyMergeinfo(ctx, database, targetPath, value, elide)
+	})
+}
+
+func (client *Client) setWorkingCopyMergeinfo(ctx context.Context, database *wc.Database, targetPath string, value mergeinfo.Mergeinfo, elide bool) error {
 	if elide {
 		ancestor, err := client.WorkingCopyMergeinfo(ctx, targetPath, mergeinfo.InheritanceNearestAncestor)
 		if err != nil {

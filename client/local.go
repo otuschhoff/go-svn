@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -22,19 +23,21 @@ func (client *Client) Add(ctx context.Context, targetPath string, options wc.Add
 	if stat, err := os.Lstat(targetPath); err == nil && stat.Mode()&os.ModeSymlink != 0 {
 		anchor = filepath.Dir(targetPath)
 	}
-	return client.withDatabase(ctx, anchor, func(database *wc.Database) error { return database.Add(ctx, targetPath, options) })
+	return client.withDatabase(ctx, anchor, func(database *wc.Database) error {
+		return database.WithLock(ctx, targetPath, true, func() error { return database.Add(ctx, targetPath, options) })
+	})
 }
 
 // Mkdir creates a directory and schedules it for addition.
 func (client *Client) Mkdir(ctx context.Context, targetPath string, parents bool) error {
-	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error {
+	return client.withLock(ctx, targetPath, true, func(database *wc.Database) error {
 		return database.MkdirWithNotify(ctx, targetPath, parents, client.notify)
 	})
 }
 
 // Delete schedules a working copy path for deletion.
 func (client *Client) Delete(ctx context.Context, targetPath string, options wc.DeleteOptions) error {
-	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error {
+	return client.withLock(ctx, targetPath, true, func(database *wc.Database) error {
 		return database.DeleteWithNotify(ctx, targetPath, options, client.notify)
 	})
 }
@@ -115,7 +118,9 @@ func (c *workingCopier) add(ctx context.Context, source string) error {
 			return err
 		}
 	}
-	err = c.client.withDatabase(ctx, raw, func(db *wc.Database) error { return c.copy(ctx, db, raw, dst, pins) })
+	err = c.withLocks(ctx, raw, dst, func() error {
+		return c.client.withDatabase(ctx, raw, func(db *wc.Database) error { return c.copy(ctx, db, raw, dst, pins) })
+	})
 	if err != nil {
 		return c.destinationError(err)
 	}
@@ -164,6 +169,58 @@ func (c *workingCopier) path(raw string) (string, error) {
 		return "", fmt.Errorf("resolve copy source: %w", err)
 	}
 	return filepath.Join(c.destination, filepath.Base(abs)), nil
+}
+
+// withLocks holds the lock of the destination's parent and, for a move, of the source's.
+// Ported from libsvn_client/copy.c: do_wc_to_wc_moves.
+func (c *workingCopier) withLocks(ctx context.Context, raw, dst string, operation func() error) error {
+	root, directory, err := lockDirectory(ctx, filepath.Dir(dst))
+	if errors.Is(err, svn.ErrWCNotWorkingCopy) {
+		return operation() // it reports the destination
+	}
+	if err != nil {
+		return err
+	}
+	directories := []string{directory}
+	if c.move {
+		absolute, err := filepath.Abs(raw)
+		if err != nil {
+			return fmt.Errorf("resolve move source: %w", err)
+		}
+		sourceRoot, source, err := lockDirectory(ctx, filepath.Dir(absolute))
+		if err != nil {
+			return err
+		}
+		switch {
+		case sourceRoot == root && isWithin(source, directory):
+			directories = []string{source}
+		case sourceRoot != root || !isWithin(directory, source):
+			directories = []string{source, directory}
+		}
+	}
+	for _, directory := range slices.Backward(directories) {
+		next := operation
+		operation = func() error {
+			return c.client.withLock(ctx, directory, false, func(*wc.Database) error { return next() })
+		}
+	}
+	return operation()
+}
+
+func isWithin(parent, child string) bool {
+	relative, err := filepath.Rel(parent, child)
+	return err == nil && filepath.IsLocal(relative)
+}
+
+// lockDirectory returns the working copy root of directory and what to lock for a change in it.
+func lockDirectory(ctx context.Context, directory string) (string, string, error) {
+	db, err := wc.Open(ctx, directory, wc.Options{})
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = db.Close() }()
+	directory, err = db.LockDirectory(ctx, directory, false)
+	return db.RootPath(), directory, err
 }
 
 func (c *workingCopier) copy(ctx context.Context, db *wc.Database, raw, dst string, pins []Action) error {
@@ -225,7 +282,7 @@ func (client *Client) copyURLToWC(ctx context.Context, source, destination strin
 		}
 		destination = filepath.Join(destination, name)
 	}
-	return client.withDatabase(ctx, filepath.Dir(destination), func(db *wc.Database) error {
+	return client.withLock(ctx, filepath.Dir(destination), false, func(db *wc.Database) error {
 		return client.copySnapshot(ctx, db, target, destination, parents, opts)
 	})
 }
@@ -263,25 +320,42 @@ func (client *Client) Move(ctx context.Context, sourcePath, destinationPath stri
 
 // SetProperty sets a property of a working copy path. A nil value deletes it.
 func (client *Client) SetProperty(ctx context.Context, targetPath, name string, value []byte, force bool) error {
-	action := notify.ActionPropertyModified
-	err := client.withDatabase(ctx, targetPath, func(db *wc.Database) error {
-		if value == nil {
-			_, found, err := db.PropGet(ctx, targetPath, name, wc.PropertiesWorking)
-			if err != nil {
-				return err
-			}
-			if !found {
-				action = notify.ActionPropertyDeletedNonexistent
-				return nil
-			}
-			action = notify.ActionPropertyDeleted
-		}
-		return db.SetProperty(ctx, targetPath, name, value, force)
+	return client.EditProperties(ctx, targetPath, svn.DepthEmpty, func(_ string, set SetPropertyFunc) error { return set(name, value, force) })
+}
+
+// SetPropertyFunc sets a property of the visited path. A nil value deletes it.
+type SetPropertyFunc func(name string, value []byte, force bool) error
+
+// EditProperties visits targetPath and its descendants within depth while it holds the write lock of targetPath.
+func (client *Client) EditProperties(ctx context.Context, targetPath string, depth svn.Depth, visit func(path string, set SetPropertyFunc) error) error {
+	return client.withLock(ctx, targetPath, false, func(db *wc.Database) error {
+		return client.WalkTargets(ctx, targetPath, svn.Revision{}, depth, func(path string) error {
+			return visit(path, func(name string, value []byte, force bool) error {
+				return client.setProperty(ctx, db, path, name, value, force)
+			})
+		})
 	})
-	if err == nil {
-		client.notify(notify.Notify{Action: action, Path: targetPath, PropertyName: name})
+}
+
+func (client *Client) setProperty(ctx context.Context, db *wc.Database, targetPath, name string, value []byte, force bool) error {
+	action := notify.ActionPropertyModified
+	if value == nil {
+		_, found, err := db.PropGet(ctx, targetPath, name, wc.PropertiesWorking)
+		if err != nil {
+			return err
+		}
+		action = notify.ActionPropertyDeleted
+		if !found {
+			action = notify.ActionPropertyDeletedNonexistent
+		}
 	}
-	return err
+	if action != notify.ActionPropertyDeletedNonexistent {
+		if err := db.SetProperty(ctx, targetPath, name, value, force); err != nil {
+			return err
+		}
+	}
+	client.notify(notify.Notify{Action: action, Path: targetPath, PropertyName: name})
+	return nil
 }
 
 // SetChangelist assigns a file to a changelist. An empty name removes it from its changelist.
@@ -313,19 +387,37 @@ func (client *Client) SetChangelist(ctx context.Context, targetPath, changelist 
 
 // Revert undoes local changes.
 func (client *Client) Revert(ctx context.Context, targetPath string, options wc.RevertOptions) error {
-	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Revert(ctx, targetPath, options) })
+	return client.withLock(ctx, targetPath, true, func(database *wc.Database) error { return database.Revert(ctx, targetPath, options) })
 }
 
 // Resolve marks the conflicts of targetPath as resolved.
 func (client *Client) Resolve(ctx context.Context, targetPath string) error {
-	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Resolve(ctx, targetPath) })
+	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error {
+		return withResolveLock(ctx, database, targetPath, func() error { return database.Resolve(ctx, targetPath) })
+	})
 }
 
 // ResolveWithChoice resolves the conflicts of targetPath with choice.
 func (client *Client) ResolveWithChoice(ctx context.Context, targetPath string, choice wc.ConflictChoice) error {
 	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error {
-		return database.ResolveWithChoice(ctx, targetPath, choice)
+		return withResolveLock(ctx, database, targetPath, func() error { return database.ResolveWithChoice(ctx, targetPath, choice) })
 	})
+}
+
+// withResolveLock holds the write lock that resolving targetPath needs, none without a conflict.
+// shortcut: a tree conflict locks the whole working copy, port svn_wc__required_lock_for_resolve if that refuses too much.
+func withResolveLock(ctx context.Context, database *wc.Database, targetPath string, operation func() error) error {
+	info, err := database.InfoIncludingConflicts(ctx, targetPath)
+	if err != nil {
+		return err
+	}
+	switch {
+	case info.Conflict == nil:
+		return operation()
+	case conflictDescription(info).Tree:
+		targetPath = database.RootPath()
+	}
+	return database.WithLock(ctx, targetPath, false, operation)
 }
 
 // Cleanup finishes interrupted work, releases stale locks and removes unused pristine texts.
@@ -373,4 +465,11 @@ func (client *Client) withDatabase(ctx context.Context, targetPath string, opera
 	}
 	defer func() { _ = database.Close() }()
 	return operation(database)
+}
+
+// withLock is withDatabase with the write lock for a change of targetPath, see wc.Database.LockDirectory.
+func (client *Client) withLock(ctx context.Context, targetPath string, anchor bool, operation func(*wc.Database) error) error {
+	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error {
+		return database.WithLock(ctx, targetPath, anchor, func() error { return operation(database) })
+	})
 }

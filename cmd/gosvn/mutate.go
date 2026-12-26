@@ -474,6 +474,9 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 		if cmd.commitDeltas > 0 {
 			fmt.Fprintf(cmd.stdout, "Transmitting file data %s\n", strings.Repeat(".", cmd.commitDeltas))
 		}
+		if code, _ := svn.ErrorCode(err); code == svn.ErrWCLocked {
+			return svn.Wrap(code, "Commit failed (details follow):", err) // printed below the hint about cleanup
+		}
 		fmt.Fprintf(cmd.stderr, "%s: E%06d: Commit failed (details follow):\n", diagnosticName(), errorCode(err))
 	}
 	cmd.warnPostCommit(info)
@@ -880,6 +883,11 @@ func (cmd *command) resolveOne(ctx context.Context, path string, choice wc.Confl
 		cmd.flushStdout()
 		fmt.Fprintf(cmd.stderr, "%s: warning: W195024: Inapplicable conflict resolution option given for conflicted path '%s'\n", diagnosticName(), path)
 		return false, nil
+	}
+	if e, ok := errors.AsType[*svn.Error](err); ok && e.Code == svn.ErrWCLocked && e.Child != nil {
+		cmd.flushStdout()
+		fmt.Fprintf(cmd.stderr, "%s: warning: W155004: %s\n", diagnosticName(), errorText(e.Child))
+		return false, nil //nolint:nilerr // reported as a warning
 	}
 	return err == nil, err
 }

@@ -95,7 +95,7 @@ func (client *Client) processExternal(ctx context.Context, database *wc.Database
 }
 
 func isExternalFailure(err error) bool {
-	return errors.Is(err, svn.ErrRAIllegalURL) || errors.Is(err, svn.ErrWCBadPath) || errors.Is(err, svn.ErrWCPathFound) || errors.Is(err, svn.ErrWCPathUnexpectedStatus) || errors.Is(err, svn.ErrWCNotWorkingCopy)
+	return errors.Is(err, svn.ErrRAIllegalURL) || errors.Is(err, svn.ErrWCBadPath) || errors.Is(err, svn.ErrWCPathFound) || errors.Is(err, svn.ErrWCPathUnexpectedStatus) || errors.Is(err, svn.ErrWCNotWorkingCopy) || errors.Is(err, svn.ErrWCLocked)
 }
 
 func (client *Client) reconcileExternals(ctx context.Context, database *wc.Database, targetPath string, previous []wc.External, options wc.UpdateOptions) error {
@@ -150,13 +150,13 @@ func remainingExternals(ctx context.Context, database *wc.Database, targetPath s
 
 func removeExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions) error {
 	err := database.RemoveExternal(ctx, external, options.Force)
-	if err != nil && !errors.Is(err, svn.ErrClientModified) && !errors.Is(err, svn.ErrWCObstructedUpdate) {
-		return err
-	}
 	if options.Notify != nil {
 		options.Notify(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
 	}
-	return nil
+	if errors.Is(err, svn.ErrClientModified) || errors.Is(err, svn.ErrWCObstructedUpdate) {
+		return nil
+	}
+	return err
 }
 
 func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, external wc.External, repositoryURL, destination string, options wc.UpdateOptions, visited map[string]bool, dirsOnly bool) error {
@@ -397,35 +397,52 @@ func (client *Client) updateExternalWC(ctx context.Context, session ra.Session, 
 	if err != nil {
 		return err
 	}
-	if info.URL == repositoryURL {
-		if _, updateErr := database.Update(ctx, session, destination, revision, options); updateErr != nil {
-			return updateErr
-		}
-		return client.processExternals(ctx, database, destination, options, visited, false)
-	}
-	uuid, err := session.UUID(ctx)
+	same, err := inRepository(ctx, session, repositoryURL, info)
 	if err != nil {
 		return err
 	}
-	root, err := session.RepositoryRoot(ctx)
-	if err != nil {
-		return err
-	}
-	if uuid != info.RepositoryUUID || root != info.RepositoryRoot {
+	if !same {
 		if err := database.Close(); err != nil {
 			return err
 		}
-		if err := wc.RemoveDirectoryExternal(ctx, destination); err != nil {
+		return client.replaceExternal(ctx, repositoryURL, destination, revision, options, visited)
+	}
+	if info.URL != repositoryURL {
+		// The switch reporter describes the old URL, not the destination.
+		if err := session.Reparent(ctx, info.URL); err != nil {
 			return err
 		}
-		return client.updateDirectoryExternal(ctx, repositoryURL, destination, revision, options, visited)
 	}
-	// The switch reporter describes the old URL, not the destination.
-	if err := session.Reparent(ctx, info.URL); err != nil {
+	return database.WithLock(ctx, destination, false, func() error {
+		var err error
+		if info.URL == repositoryURL {
+			_, err = database.Update(ctx, session, destination, revision, options)
+		} else {
+			_, err = database.Switch(ctx, session, destination, repositoryURL, revision, options)
+		}
+		if err != nil {
+			return err
+		}
+		return client.processExternals(ctx, database, destination, options, visited, false)
+	})
+}
+
+// inRepository reports whether session, opened for repositoryURL, is to the repository of info.
+func inRepository(ctx context.Context, session ra.Session, repositoryURL string, info *wc.Info) (bool, error) {
+	if info.URL == repositoryURL {
+		return true, nil
+	}
+	uuid, err := session.UUID(ctx)
+	if err != nil {
+		return false, err
+	}
+	root, err := session.RepositoryRoot(ctx)
+	return uuid == info.RepositoryUUID && root == info.RepositoryRoot, err
+}
+
+func (client *Client) replaceExternal(ctx context.Context, repositoryURL, destination string, revision svn.Revnum, options wc.UpdateOptions, visited map[string]bool) error {
+	if err := wc.RemoveDirectoryExternal(ctx, destination); err != nil {
 		return err
 	}
-	if _, err := database.Switch(ctx, session, destination, repositoryURL, revision, options); err != nil {
-		return err
-	}
-	return client.processExternals(ctx, database, destination, options, visited, false)
+	return client.updateDirectoryExternal(ctx, repositoryURL, destination, revision, options, visited)
 }

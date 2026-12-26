@@ -90,6 +90,10 @@ func (cmd *command) notify(event notify.Notify) {
 		cmd.printExported(event.Revision)
 	case notify.ActionExternalRemoved:
 		cmd.updateChanged = true
+		if code, _ := svn.ErrorCode(event.Error); code == svn.ErrWCLocked {
+			fmt.Fprintf(cmd.stdout, "Removed external '%s': %s\n", event.Path, errorText(event.Error)) // as svn says, it is still there
+			return
+		}
 		fmt.Fprintf(cmd.stdout, "Removed external '%s'\n", event.Path)
 		if event.Error != nil {
 			fmt.Fprintf(cmd.stdout, "Left local modifications as '%s'\n", event.Path)
@@ -162,7 +166,7 @@ func (cmd *command) notifyPath(path string) string {
 
 func (cmd *command) warnExternal(event notify.Notify) {
 	code := errorCode(event.Error)
-	if cmd.exporting {
+	if cmd.exporting || code == int(svn.ErrWCLocked) {
 		defer fmt.Fprintln(cmd.stdout)
 	} else if code != int(svn.ErrWCBadPath) && code != int(svn.ErrWCPathFound) {
 		fmt.Fprintf(cmd.stderr, "%s: warning: W205011: Error handling externals definition for '%s':\n", diagnosticName(), event.Path)

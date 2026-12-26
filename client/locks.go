@@ -34,12 +34,22 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 	if err = target.reopenWritable(ctx, client.Callbacks); err != nil {
 		return nil, err
 	}
+	var result *svn.Lock
+	err = target.withLock(ctx, func() error {
+		var lockErr error
+		result, lockErr = client.lockTarget(ctx, target, targetValue, options)
+		return lockErr
+	})
+	return result, err
+}
+
+func (client *Client) lockTarget(ctx context.Context, target *resolvedTarget, targetValue string, options LockOptions) (*svn.Lock, error) {
 	revision := svn.InvalidRevnum // A URL is never out of date.
 	if target.workingInfo != nil {
 		revision = target.revision
 	}
 	var result *svn.Lock
-	err = target.session.Lock(ctx, map[string]svn.Revnum{target.path: revision}, options.Comment, options.Force, func(_ string, lock *svn.Lock, lockErr error) error {
+	err := target.session.Lock(ctx, map[string]svn.Revnum{target.path: revision}, options.Comment, options.Force, func(_ string, lock *svn.Lock, lockErr error) error {
 		result = lock
 		return lockErr
 	})
@@ -113,6 +123,18 @@ func (client *Client) Unlock(ctx context.Context, targetValue string, force bool
 	if err = target.reopenWritable(ctx, client.Callbacks); err != nil {
 		return err
 	}
+	return target.withLock(ctx, func() error { return client.unlockTarget(ctx, target, targetValue, force) })
+}
+
+// withLock holds the write lock of a working copy target, a URL needs none.
+func (target *resolvedTarget) withLock(ctx context.Context, operation func() error) error {
+	if target.workingCopy == nil {
+		return operation()
+	}
+	return target.workingCopy.WithLock(ctx, target.workingInfo.Path, false, operation)
+}
+
+func (client *Client) unlockTarget(ctx context.Context, target *resolvedTarget, targetValue string, force bool) error {
 	token, err := unlockToken(ctx, target, targetValue, force)
 	if err != nil {
 		return err

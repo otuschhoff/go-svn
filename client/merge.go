@@ -84,7 +84,19 @@ func (client *Client) reintegrateMerge(ctx context.Context, target, right string
 		return err
 	}
 	defer func() { _ = db.Close() }()
-	if err = checkReintegrateTarget(ctx, db, target, plan, options); err != nil {
+	return withMergeLock(ctx, db, target, options, func() error { return client.reintegrateLocked(ctx, db, target, right, plan, options) })
+}
+
+// withMergeLock holds the write lock for a merge into target, none for a dry run.
+func withMergeLock(ctx context.Context, db *wc.Database, target string, options MergeOptions, operation func() error) error {
+	if options.DryRun {
+		return operation()
+	}
+	return db.WithLock(ctx, target, false, operation)
+}
+
+func (client *Client) reintegrateLocked(ctx context.Context, db *wc.Database, target, right string, plan automaticMerge, options MergeOptions) error {
+	if err := checkReintegrateTarget(ctx, db, target, plan, options); err != nil {
 		return err
 	}
 	if plan.SourceRevision == plan.Ancestor {
@@ -174,7 +186,9 @@ func (client *Client) MergeTwoSources(ctx context.Context, left, right DiffTarge
 			return err
 		}
 	}
-	return client.mergeRange(ctx, database, left, right, targetPath, options, !options.IgnoreAncestry, false, 0, nil)
+	return withMergeLock(ctx, database, targetPath, options, func() error {
+		return client.mergeRange(ctx, database, left, right, targetPath, options, !options.IgnoreAncestry, false, 0, nil)
+	})
 }
 
 func (client *Client) mergeRange(ctx context.Context, database *wc.Database, left, right DiffTarget, targetPath string, options MergeOptions, checkAncestry, moreRanges bool, gapEnd svn.Revnum, touched map[string]bool) error {
@@ -304,6 +318,12 @@ func (client *Client) mergeRanges(ctx context.Context, source, targetPath string
 			return err
 		}
 	}
+	return withMergeLock(ctx, database, targetPath, options, func() error {
+		return client.mergeRangesLocked(ctx, database, source, targetPath, options)
+	})
+}
+
+func (client *Client) mergeRangesLocked(ctx context.Context, database *wc.Database, source, targetPath string, options MergeOptions) error {
 	touched := make(map[string]bool)
 	for i, revisionRange := range options.Ranges {
 		ranges, err := client.splitMergeRange(ctx, source, revisionRange)

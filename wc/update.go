@@ -69,7 +69,11 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 		}
 		database.callbacks = options.Callbacks
 	}
-	if _, err = database.Update(ctx, session, destination, revision, options); err != nil {
+	err = database.WithLock(ctx, destination, false, func() error {
+		_, updateErr := database.Update(ctx, session, destination, revision, options)
+		return updateErr
+	})
+	if err != nil {
 		_ = database.Close()
 		return nil, err
 	}
