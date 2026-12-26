@@ -81,8 +81,11 @@ func (q *request) propfind() error {
 	if f.Prop != nil {
 		for i := range f.Prop.Items {
 			n := &f.Prop.Items[i].XMLName
-			if n.Space == davxml.Custom {
+			switch n.Space {
+			case davxml.Custom:
 				n.Local = davxml.PropertyName(*n)
+			case davxml.SVNProp:
+				n.Local = strings.TrimPrefix(davxml.PropertyName(*n), davxml.SVN)
 			}
 		}
 	}

@@ -96,20 +96,29 @@ func TestPropertyDecoderDeepColonsAndCDATACommentPreservation(t *testing.T) {
 
 func TestPropertyDecoderReversibleLiteralMarkerNonCollision(t *testing.T) {
 	t.Parallel()
-	// Verify that property names containing literal marker substrings never
-	// collide with colon-containing property names across both S: and C:
-	// namespaces, including single-byte streaming reads.
+	// Verify that property names containing literal marker substrings (including
+	// overlapping partial prefixes like "foo__svn_esc:bar" vs
+	// "foo__svn_esc__svn_esc_c__bar") never collide with colon-containing names
+	// across both S: and C: namespaces, including single-byte streaming reads.
 	namesAndValues := [][2]string{
 		{"svn:foo:bar", "v1"},
 		{"svn:foo__svn_colon__bar", "v2"},
 		{"svn:foo__svn_esc_c__bar", "v3"},
-		{"svn:foo__svn_esc_e_c__bar", "v4"},
-		{"svn:foo__svn_esc_bar:baz", "v5"},
-		{"foo:bar", "v6"},
-		{"foo__svn_colon__bar", "v7"},
-		{"foo__svn_esc_c__bar", "v8"},
-		{"foo__svn_esc_e_c__bar", "v9"},
-		{"foo__svn_esc_bar:baz", "v10"},
+		{"svn:foo__svn_esc_e__bar", "v4"},
+		{"svn:foo__svn_esc_e___c__bar", "v5"},
+		{"svn:foo__svn_esc:bar", "v6"},
+		{"svn:foo__svn_esc__svn_esc_c__bar", "v7"},
+		{"svn:foo__svn_es:bar", "v8"},
+		{"svn:____svn_esc:bar", "v9"},
+		{"foo:bar", "v10"},
+		{"foo__svn_colon__bar", "v11"},
+		{"foo__svn_esc_c__bar", "v12"},
+		{"foo__svn_esc_e__bar", "v13"},
+		{"foo__svn_esc_e___c__bar", "v14"},
+		{"foo__svn_esc:bar", "v15"},
+		{"foo__svn_esc__svn_esc_c__bar", "v16"},
+		{"foo__svn_es:bar", "v17"},
+		{"____svn_esc:bar", "v18"},
 	}
 
 	var xmlBuf strings.Builder
@@ -155,6 +164,73 @@ func TestPropertyDecoderReversibleLiteralMarkerNonCollision(t *testing.T) {
 				t.Fatalf("%s property name collision on %q (prev=%q, cur=%q)", mode, gotName, prev, item.Text)
 			}
 			seen[gotName] = item.Text
+		}
+	}
+
+	// Direct PropertyName fallback on raw unescaped overlapping marker strings
+	// (when called without PropertyDecoder) must advance 1 byte and still decode
+	// the trailing valid escape token.
+	if got := PropertyName(xml.Name{Space: Custom, Local: "foo__svn_esc__svn_esc_c__bar"}); got != "foo__svn_esc:bar" {
+		t.Fatalf("direct Custom overlapping fallback = %q, want %q", got, "foo__svn_esc:bar")
+	}
+	if got := PropertyName(xml.Name{Space: SVNProp, Local: "foo__svn_esc__svn_esc_c__bar"}); got != "svn:foo__svn_esc:bar" {
+		t.Fatalf("direct SVNProp overlapping fallback = %q, want %q", got, "svn:foo__svn_esc:bar")
+	}
+}
+
+func TestPropertyDecoderUnicodeAndDefaultNamespaceEquivalence(t *testing.T) {
+	t.Parallel()
+	// Unicode prefixes (<é:...>), Unicode local names (<C:über...>), and
+	// unprefixed default-namespace tags (<foo__svn_esc_c__bar xmlns="..."/>)
+	// must all decode to the exact same PropertyName as standard prefixed tags.
+	payload := []byte(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/" xmlns:S="http://subversion.tigris.org/xmlns/svn/" xmlns:é="http://subversion.tigris.org/xmlns/custom/" xmlns:ś="http://subversion.tigris.org/xmlns/svn/">` +
+		`<é:foo__svn_esc_c__bar>u-prefix-lit</é:foo__svn_esc_c__bar>` +
+		`<é:foo:bar>u-prefix-colon</é:foo:bar>` +
+		`<C:über__svn_esc_c__bar>u-local-lit</C:über__svn_esc_c__bar>` +
+		`<C:über:café>u-local-colon</C:über:café>` +
+		`<ś:über__svn_esc_c__bar>svn-u-lit</ś:über__svn_esc_c__bar>` +
+		`<ś:über:café>svn-u-colon</ś:über:café>` +
+		`<foo__svn_esc_c__bar xmlns="http://subversion.tigris.org/xmlns/custom/">default-ns-custom</foo__svn_esc_c__bar>` +
+		`<empty__svn_esc_c__self xmlns="http://subversion.tigris.org/xmlns/custom/"/>` +
+		`<foo__svn_esc_c__bar xmlns="http://subversion.tigris.org/xmlns/svn/">default-ns-svn</foo__svn_esc_c__bar>` +
+		`</D:prop>`)
+
+	want := [][2]string{
+		{"foo__svn_esc_c__bar", "u-prefix-lit"},
+		{"foo:bar", "u-prefix-colon"},
+		{"über__svn_esc_c__bar", "u-local-lit"},
+		{"über:café", "u-local-colon"},
+		{"svn:über__svn_esc_c__bar", "svn-u-lit"},
+		{"svn:über:café", "svn-u-colon"},
+		{"foo__svn_esc_c__bar", "default-ns-custom"},
+		{"empty__svn_esc_c__self", ""},
+		{"svn:foo__svn_esc_c__bar", "default-ns-svn"},
+	}
+
+	for _, mode := range []string{"direct", "one-byte"} {
+		var dec *xml.Decoder
+		if mode == "direct" {
+			dec = PropertyDecoder(payload)
+		} else {
+			dec = xml.NewDecoder(iotest.OneByteReader(&colonEscapeReader{src: payload, maxOut: MaxPropertyDecoderOutputBytes}))
+		}
+		var parsed struct {
+			Items []struct {
+				XMLName xml.Name
+				Text    string `xml:",chardata"`
+			} `xml:",any"`
+		}
+		if err := dec.Decode(&parsed); err != nil {
+			t.Fatalf("%s Unicode/default-ns Decode failed: %v", mode, err)
+		}
+		if len(parsed.Items) != len(want) {
+			t.Fatalf("%s decoded %d items, want %d", mode, len(parsed.Items), len(want))
+		}
+		for i, item := range parsed.Items {
+			gotName := PropertyName(item.XMLName)
+			if gotName != want[i][0] || item.Text != want[i][1] {
+				t.Fatalf("%s item[%d] = (%q, %q), want (%q, %q)", mode, i, gotName, item.Text, want[i][0], want[i][1])
+			}
 		}
 	}
 }

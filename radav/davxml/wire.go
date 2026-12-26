@@ -65,17 +65,18 @@ type Error struct {
 }
 
 const (
-	// Reversible ASCII escape tokens for XML local tag names after the first
-	// namespace colon:
-	//   ":"           -> "__svn_esc_c__"
-	//   "__svn_esc_"  -> "__svn_esc_e_"
-	// Because any literal occurrence of propertyEscapePrefix in an element's
-	// local name is itself escaped to propertyPrefixReplacement, distinct
-	// property names such as "svn:foo:bar", "svn:foo__svn_colon__bar", and
-	// "svn:foo__svn_esc_c__bar" never collide on decode.
-	propertyEscapePrefix       = "__svn_esc_"
-	propertyColonSuffix        = "c__"
-	propertyLiteralEscSuffix   = "e_"
+	// Reversible ASCII escape tokens for XML local tag names:
+	//   ":"         -> "__svn_esc_c__"
+	//   "__svn_esc" -> "__svn_esc_e__"
+	//
+	// Note that 'c' appears only as the final byte of propertyEscapePrefix
+	// ("__svn_esc"), so no proper prefix of propertyEscapePrefix can overlap
+	// with the start of a following replacement token (e.g. "foo__svn_es:bar"
+	// encodes to "foo__svn_es__svn_esc_c__bar", while "foo__svn_esc:bar"
+	// escapes both tokens to "foo__svn_esc_e____svn_esc_c__bar").
+	propertyEscapePrefix       = "__svn_esc"
+	propertyColonSuffix        = "_c__"
+	propertyLiteralEscSuffix   = "_e__"
 	propertyColonReplacement   = propertyEscapePrefix + propertyColonSuffix
 	propertyPrefixReplacement  = propertyEscapePrefix + propertyLiteralEscSuffix
 	minMultiplyQualifiedColons = 2
@@ -96,8 +97,12 @@ const (
 // tags exceeded MaxPropertyDecoderOutputBytes.
 var ErrPropertyXMLTooLarge = errors.New("davxml: escaped property XML exceeds maximum size")
 
+// isXMLNameStartChar accepts ASCII XML NameStartChar bytes plus all multi-byte
+// UTF-8 bytes (>= 0x80) so Unicode namespace prefixes (e.g. <é:...>) and local
+// names (e.g. <C:über:...>) are scanned completely while delegating strict
+// Unicode XML Name validation to encoding/xml.
 func isXMLNameStartChar(b byte) bool {
-	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_'
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b >= utf8.RuneSelf
 }
 
 func isXMLTagChar(b byte) bool {
@@ -164,21 +169,32 @@ func scanTagColons(afterLT []byte) (int, int) {
 	return colons, pos
 }
 
-func tagNeedsLocalEscape(tag []byte, colons int) bool {
-	if colons >= minMultiplyQualifiedColons {
-		return true
+// tagLocalOffset returns the start offset of the local name within tag (after
+// any leading '/' or '<prefix>:') and whether that local name requires
+// escaping (extra ':' segments or a literal propertyEscapePrefix, including on
+// unprefixed default-namespace tags such as <foo__svn_esc_c__bar xmlns="..."/>).
+func tagLocalOffset(tag []byte, colons int) (int, bool) {
+	if len(tag) == 0 || (len(tag) == 1 && tag[0] == '/') {
+		return 0, false
 	}
 	if colons == 0 {
-		return false
+		start := 0
+		if tag[0] == '/' {
+			start = 1
+		}
+		return start, bytes.Contains(tag[start:], []byte(propertyEscapePrefix))
 	}
-	firstColon := bytes.IndexByte(tag, ':')
-	return firstColon >= 0 && bytes.Contains(tag[firstColon+1:], []byte(propertyEscapePrefix))
+	localStart := bytes.IndexByte(tag, ':') + 1
+	if colons >= minMultiplyQualifiedColons {
+		return localStart, true
+	}
+	return localStart, bytes.Contains(tag[localStart:], []byte(propertyEscapePrefix))
 }
 
 // hasTagNeedingEscape reports whether body contains an XML element tag whose
 // local part has extra colons (e.g. <C:matrix:root>) or a literal
-// propertyEscapePrefix marker, skipping comments and CDATA sections and
-// avoiding allocations on standard DAV XML payloads.
+// propertyEscapePrefix marker (prefixed or unprefixed), skipping comments and
+// CDATA sections and avoiding allocations on standard DAV XML payloads.
 func hasTagNeedingEscape(body []byte) bool {
 	for len(body) > 0 {
 		lt := bytes.IndexByte(body, '<')
@@ -191,7 +207,7 @@ func hasTagNeedingEscape(body []byte) bool {
 			continue
 		}
 		colons, n := scanTagColons(body)
-		if tagNeedsLocalEscape(body[:n], colons) {
+		if _, needs := tagLocalOffset(body[:n], colons); needs {
 			return true
 		}
 		body = body[n:]
@@ -275,13 +291,13 @@ func (r *colonEscapeReader) advanceState() {
 	}
 	colons, n := scanTagColons(afterLT)
 	tag := afterLT[:n]
-	if !tagNeedsLocalEscape(tag, colons) {
+	localStart, needs := tagLocalOffset(tag, colons)
+	if !needs {
 		r.passthrough = 1 + n
 		return
 	}
-	firstColon := bytes.IndexByte(tag, ':')
-	r.passthrough = 1 + firstColon + 1
-	r.inTagRest = n - (firstColon + 1)
+	r.passthrough = 1 + localStart
+	r.inTagRest = n - localStart
 }
 
 func (r *colonEscapeReader) Read(p []byte) (int, error) {
@@ -365,8 +381,11 @@ func unescapePropertyLocal(local string) string {
 			out.WriteString(propertyEscapePrefix)
 			local = rest[len(propertyLiteralEscSuffix):]
 		default:
-			out.WriteString(propertyEscapePrefix)
-			local = rest
+			// Unrecognized suffix (e.g. direct PropertyName call without
+			// PropertyDecoder): emit one byte and resume scanning from idx+1 so
+			// an overlapping valid escape immediately following is preserved.
+			out.WriteByte(local[idx])
+			local = local[idx+1:]
 		}
 		idx = strings.Index(local, propertyEscapePrefix)
 		if idx < 0 {
