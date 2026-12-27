@@ -92,10 +92,17 @@ const (
 	// from hostile ":a:a:..." metadata payloads while matching radav's 64 MiB cap.
 	MaxPropertyDecoderOutputBytes = 64 << 20
 
-	// MaxPropertyDecoderTagBytes bounds the raw and expanded length of any single
-	// XML start or end tag name accepted by PropertyDecoder (64 KiB) so
-	// encoding/xml never buffers multi-megabyte tag names in memory.
-	MaxPropertyDecoderTagBytes = 64 << 10
+	// MaxPropertyTagRawBytes bounds the raw wire length of any single XML start
+	// or end tag name (256 KiB), accommodating large Subversion property names
+	// (e.g. 10 KiB multi-colon or 70 KiB raw names accepted by Apache svn 1.15)
+	// while fitting dual start/end tags inside server/dav's 1 MiB request cap.
+	MaxPropertyTagRawBytes = 256 << 10
+
+	// MaxPropertyDecoderTagBytes bounds the expanded length of any single XML
+	// start or end tag name after escaping extra colons and literal markers
+	// (2 MiB), bounding encoding/xml's per-tag buffer without penalizing
+	// realistic colon-heavy property names.
+	MaxPropertyDecoderTagBytes = 2 << 20
 )
 
 var (
@@ -204,7 +211,7 @@ func skipSpecialMarkup(afterLT []byte) int {
 
 // scanTagColons inspects an XML start or end tag name immediately following '<'
 // and returns (colons, consumedBytes), scanning all contiguous XML NameChar and
-// ':' bytes up to MaxPropertyDecoderTagBytes+1 so leading-colon default-ns
+// ':' bytes up to MaxPropertyTagRawBytes+1 so leading-colon default-ns
 // names (e.g. <:foo__svn_esc_c__bar/>) and overlong digit-start/colon-start
 // names are both scanned and bounded before reaching encoding/xml.
 func scanTagColons(afterLT []byte) (int, int) {
@@ -213,7 +220,7 @@ func scanTagColons(afterLT []byte) (int, int) {
 		pos = 1
 	}
 	colons := 0
-	for pos < len(afterLT) && pos <= MaxPropertyDecoderTagBytes {
+	for pos < len(afterLT) && pos <= MaxPropertyTagRawBytes {
 		b := afterLT[pos]
 		if b == ':' {
 			colons++
@@ -313,7 +320,7 @@ func hasTagNeedingEscape(body []byte) bool {
 			continue
 		}
 		colons, n := scanTagColons(body)
-		if n > MaxPropertyDecoderTagBytes {
+		if n > MaxPropertyTagRawBytes {
 			return true
 		}
 		if _, needs := tagLocalOffset(body[:n], colons); needs {
@@ -402,13 +409,13 @@ func (r *colonEscapeReader) advanceState() {
 		return
 	}
 	colons, n := scanTagColons(afterLT)
+	if n > MaxPropertyTagRawBytes {
+		r.err = ErrPropertyTagTooLarge
+		return
+	}
 	maxTag := r.maxTag
 	if maxTag <= 0 {
 		maxTag = MaxPropertyDecoderTagBytes
-	}
-	if n > maxTag {
-		r.err = ErrPropertyTagTooLarge
-		return
 	}
 	tag := afterLT[:n]
 	localStart, needs := tagLocalOffset(tag, colons)
@@ -571,18 +578,12 @@ func expandedLocalExceedsLimit(local string, limit int) bool {
 	return false
 }
 
-// ValidPropertyTag reports whether local can be emitted after a DAV namespace
-// prefix (e.g. "<C:" + local + ">") and round-tripped losslessly through
-// PropertyDecoder + encoding/xml within MaxPropertyDecoderTagBytes.
-//
-// Matching Subversion's svn_prop_name_is_valid and Apache mod_dav_svn
-// (deadprops.c), local must start with [A-Za-z_:] or a Unicode XML
-// NameStartChar, continue with [A-Za-z0-9_.:-] or Unicode XML NameChar runes,
-// and fit within MaxPropertyDecoderTagBytes (both raw and after escaping ':'
-// and literal markers, accounting for wire prefix overhead).
-func ValidPropertyTag(local string) bool {
-	const maxLocalBudget = MaxPropertyDecoderTagBytes - maxWireTagPrefixBytes
-	if local == "" || len(local) > maxLocalBudget {
+// ValidPropertyTagSyntax reports whether local satisfies Subversion's DAV XML
+// property tag character grammar ([A-Za-z_:] or Unicode XML NameStartChar
+// followed by [A-Za-z0-9_.:-] or Unicode XML NameChar runes), independent of
+// wire length limits.
+func ValidPropertyTagSyntax(local string) bool {
+	if local == "" {
 		return false
 	}
 	hasNonASCII := false
@@ -596,19 +597,58 @@ func ValidPropertyTag(local string) bool {
 			return false
 		}
 	}
-	if expandedLocalExceedsLimit(local, maxLocalBudget) {
-		return false
-	}
 	if !hasNonASCII {
 		return true
 	}
 	if !utf8.ValidString(local) {
 		return false
 	}
-	sanitized := strings.ReplaceAll(local, ":", "_")
-	token, err := xml.NewDecoder(strings.NewReader("<" + sanitized + "/>")).RawToken()
+	sample := compactUnicodeNameSample(local)
+	token, err := xml.NewDecoder(strings.NewReader("<" + sample + "/>")).RawToken()
 	start, ok := token.(xml.StartElement)
-	return err == nil && ok && start.Name.Space == "" && start.Name.Local == sanitized && len(start.Attr) == 0
+	return err == nil && ok && start.Name.Space == "" && start.Name.Local == sample && len(start.Attr) == 0
+}
+
+func compactUnicodeNameSample(local string) string {
+	const directSampleLimit = 4096
+	if len(local) <= directSampleLimit {
+		return strings.ReplaceAll(local, ":", "_")
+	}
+	var b strings.Builder
+	seen := make(map[rune]struct{})
+	for i, r := range local {
+		if r == ':' {
+			r = '_'
+		}
+		if i == 0 {
+			b.WriteRune(r)
+			continue
+		}
+		if r < utf8.RuneSelf {
+			continue
+		}
+		if _, ok := seen[r]; ok {
+			continue
+		}
+		seen[r] = struct{}{}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// ValidPropertyTag reports whether local can be emitted after a DAV namespace
+// prefix (e.g. "<C:" + local + ">") and round-tripped losslessly through
+// PropertyDecoder + encoding/xml within MaxPropertyTagRawBytes and
+// MaxPropertyDecoderTagBytes.
+func ValidPropertyTag(local string) bool {
+	const (
+		maxLocalRawBudget      = MaxPropertyTagRawBytes - maxWireTagPrefixBytes
+		maxLocalExpandedBudget = MaxPropertyDecoderTagBytes - maxWireTagPrefixBytes
+	)
+	if local == "" || len(local) > maxLocalRawBudget || expandedLocalExceedsLimit(local, maxLocalExpandedBudget) {
+		return false
+	}
+	return ValidPropertyTagSyntax(local)
 }
 
 // PropertyName reverses WireName after PropertyDecoder, ignoring live properties.

@@ -102,6 +102,11 @@ func (session *Session) startCommit(revprops svn.Props, lockTokens map[string]st
 	if session.info.MeResource == "" || session.info.TxnRootStub == "" || session.info.TxnStub == "" {
 		return nil, svn.NewError(svn.ErrUnsupportedFeature, "server does not advertise Subversion HTTPv2 transaction resources")
 	}
+	for name := range revprops {
+		if err := validDAVPropertyName(name); err != nil {
+			return nil, err
+		}
+	}
 	for name, token := range lockTokens {
 		if err := validateRelpath(name); err != nil {
 			return nil, err

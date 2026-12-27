@@ -206,4 +206,40 @@ func TestHTTPv1SubpathDiscoveryAndHrefConfinement(t *testing.T) {
 	if got := outsideHits.Load(); got != 0 {
 		t.Fatalf("HTTPv1 confinement allowed %d requests outside /repo", got)
 	}
+
+	// 4) Root-mounted ("/") HTTPv1 repository opened both WITHOUT trailing slash
+	//    (http://host, parsed.Path == "") and WITH trailing slash (http://host/)
+	//    must normalize RepositoryRoot identically without producing "http://host/.".
+	rootMountedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodOptions:
+		case "PROPFIND":
+			w.Header().Set("Content-Type", contentXML)
+			w.WriteHeader(http.StatusMultiStatus)
+			switch r.URL.Path {
+			case "", "/":
+				_, _ = io.WriteString(w, multistatusXML(propResponseXML("/",
+					`<D:version-controlled-configuration><D:href>/!svn/vcc/default</D:href></D:version-controlled-configuration>`+
+						`<V:repository-uuid>root-v1-uuid</V:repository-uuid>`+
+						`<V:baseline-relative-path></V:baseline-relative-path>`)))
+			case "/!svn/vcc/default":
+				_, _ = io.WriteString(w, multistatusXML(propResponseXML(r.URL.Path, `<D:checked-in><D:href>/!svn/bln/7</D:href></D:checked-in>`)))
+			case "/!svn/bln/7":
+				_, _ = io.WriteString(w, multistatusXML(propResponseXML(r.URL.Path, `<D:version-name>7</D:version-name>`)))
+			}
+		}
+	}))
+	defer rootMountedSrv.Close()
+
+	for _, openURL := range []string{rootMountedSrv.URL, rootMountedSrv.URL + "/"} {
+		rootSess := openTestSession(t, openURL)
+		gotRoot, rootErr := rootSess.RepositoryRoot(t.Context())
+		if rootErr != nil || gotRoot != rootMountedSrv.URL {
+			t.Fatalf("open(%q) RepositoryRoot = (%q, %v), want (%q, nil)", openURL, gotRoot, rootErr, rootMountedSrv.URL)
+		}
+		gotRev, revErr := rootSess.LatestRevision(t.Context())
+		if revErr != nil || gotRev != 7 {
+			t.Fatalf("open(%q) LatestRevision = (%d, %v), want (7, nil)", openURL, gotRev, revErr)
+		}
+	}
 }

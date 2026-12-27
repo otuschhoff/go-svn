@@ -733,13 +733,27 @@ func TestPropertyNameBoundsAndInvalidInheritance(t *testing.T) {
 		"a<b>",
 		"a\x00b",
 		"bad\xffutf8",
-		"a" + strings.Repeat(":a", 5000),
+		"a" + strings.Repeat(":", 170000),
+		strings.Repeat("a", davxml.MaxPropertyTagRawBytes),
 	} {
 		if _, err := propertyUpdateXML(svn.Props{badProp: []byte("v")}, nil); !errors.Is(err, svn.ErrBadPropertyValue) {
 			t.Errorf("propertyUpdateXML(%q) = %v, want ErrBadPropertyValue", badProp, err)
 		}
 		if err := session.ChangeRevProp(ctx, 4, badProp, []byte("v"), nil, true); badProp != "" && !errors.Is(err, svn.ErrBadPropertyValue) {
 			t.Errorf("ChangeRevProp(%q) = %v, want ErrBadPropertyValue", badProp, err)
+		}
+		for _, createWithProps := range []bool{false, true} {
+			commitSess := &Session{
+				info: ServerInfo{
+					MeResource:     "http://example.test/repo/!svn/me",
+					TxnRootStub:    "http://example.test/repo/!svn/txr",
+					TxnStub:        "http://example.test/repo/!svn/txn",
+					SupportedPosts: map[string]bool{"create-txn-with-props": createWithProps},
+				},
+			}
+			if _, err := commitSess.GetCommitEditor(ctx, svn.Props{badProp: []byte("v")}, nil, false, nil); !errors.Is(err, svn.ErrBadPropertyValue) {
+				t.Errorf("GetCommitEditor(withProps=%v, %q) = %v, want ErrBadPropertyValue", createWithProps, badProp, err)
+			}
 		}
 		dir := &commitDir{properties: make(svn.Props)}
 		if err := dir.ChangeProp(ctx, badProp, []byte("v")); !errors.Is(err, svn.ErrBadPropertyValue) {

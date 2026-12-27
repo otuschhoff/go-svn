@@ -151,7 +151,6 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 		"svn:alice:" + secret + "@example.com/repo",
 		"svn+ssh:/alice:" + secret + "@example.com/repo",
 		"svn+ssh:alice:" + secret + "@example.com/repo",
-		"file:/alice:" + secret + "@example.com/repo",
 		"file:alice:" + secret + "@example.com/repo",
 		"unknown:/alice:" + secret + "@example.com/repo",
 		"http:///alice:" + secret + "@example.com/repo?token=" + qSecret,
@@ -164,6 +163,10 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 		"https :alice:" + secret + "@example.test/repo",
 		"1http:alice:" + secret + "@example.test/repo",
 		"alice:" + secret + "@example.test/repo",
+		"user_name:" + secret + "@example.test/repo",
+		"1alice:" + secret + "@example.test/repo",
+		"müller:" + secret + "@example.test/repo",
+		"user_name:p:" + secret + "@example.test/repo",
 		"https://alice:" + secret + "/part?tail@example.com/repo",
 		"file:///tmp/repo?token=" + qSecret,
 		"file:///tmp/repo#" + fSecret,
@@ -414,19 +417,47 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 		},
 		{
 			raw:  "https :alice:" + pw + "@example.test/repo",
-			want: "https :alice:xxxxx@example.test/repo",
+			want: "https :xxxxx@example.test/repo",
 		},
 		{
 			raw:  "1http:alice:" + pw + "@example.test/repo",
-			want: "1http:alice:xxxxx@example.test/repo",
+			want: "1http:xxxxx@example.test/repo",
 		},
 		{
 			raw:  "alice:" + pw + "@example.test/repo",
 			want: "alice:xxxxx@example.test/repo",
 		},
 		{
+			raw:  "user_name:" + pw + "@example.test/repo",
+			want: "user_name:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "1alice:" + pw + "@example.test/repo",
+			want: "1alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "müller:" + pw + "@example.test/repo",
+			want: "müller:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "user_name:p:" + pw + "@example.test/repo",
+			want: "user_name:xxxxx@example.test/repo",
+		},
+		{
 			raw:  "alice:1234?rest@example.test/repo",
 			want: "alice:xxxxx",
+		},
+		{
+			raw:  "user_name:1234?rest@example.test/repo",
+			want: "user_name:xxxxx",
+		},
+		{
+			raw:  "1alice:1234#rest@example.test/repo",
+			want: "1alice:xxxxx",
+		},
+		{
+			raw:  "müller:1234\n@example.test/repo",
+			want: "müller:xxxxx",
 		},
 		{
 			// Untruncated invalid-port URLs without '@' (with or without a path)
@@ -751,6 +782,7 @@ func TestRegisterPanicsAndNilFactorySession(t *testing.T) {
 		registry.Lock()
 		delete(registry.factories, "ra-nil-session")
 		delete(registry.factories, "ra-fail-secret")
+		delete(registry.factories, "ra-opaque")
 		registry.Unlock()
 	})
 	assertPanics := func(name string, fn func()) {
@@ -785,5 +817,17 @@ func TestRegisterPanicsAndNilFactorySession(t *testing.T) {
 	_, _, err := Open(t.Context(), "ra-fail-secret://alice:"+secret+"@example.com?x=y@z", nil)
 	if !errors.Is(err, svn.ErrRACannotCreateSession) || strings.Contains(err.Error(), secret) {
 		t.Fatalf("factory failure leaked password or wrong code: %v", err)
+	}
+
+	// Custom registered drivers must continue to receive opaque and single-slash URLs.
+	Register("ra-opaque", func(_ context.Context, parsed *url.URL, _ *Callbacks) (Session, string, error) {
+		return &stubSession{url: parsed.String()}, parsed.String(), nil
+	})
+	for _, customURL := range []string{"ra-opaque:custom/target", "ra-opaque:/custom/target"} {
+		sess, corrected, openErr := Open(t.Context(), customURL, nil)
+		if openErr != nil || sess == nil || corrected != customURL {
+			t.Fatalf("Open(%q) = (%v, %q, %v), want custom factory session", customURL, sess, corrected, openErr)
+		}
+		_ = sess.Close()
 	}
 }

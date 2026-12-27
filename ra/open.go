@@ -193,9 +193,6 @@ func splitURLPrefix(raw string) (string, string, bool, bool) {
 		slashes := len(raw[sep+1:]) - len(strings.TrimLeft(raw[sep+1:], "/"))
 		return raw[:sep+1+slashes], raw[sep+1+slashes:], false, true
 	}
-	if colon := strings.IndexByte(raw, ':'); colon > 0 && strings.IndexByte(raw[:colon], '/') < 0 {
-		return raw[:colon+1], raw[colon+1:], false, true
-	}
 	return "", "", false, false
 }
 
@@ -447,6 +444,28 @@ func sanitizeUntruncatedURL(subject string) string {
 	return trimSurroundingSpace(RedactURL(subject))
 }
 
+func isValidOpenRepositoryURL(rawURL string, parsed *url.URL) bool {
+	// Require "://" only for network authority schemes (http, https, svn, svn+*)
+	// and reject opaque file: URLs (which lack a leading '/' path), while still
+	// permitting file:/abs/repo and custom registered authority-less/opaque drivers.
+	if isNonFileAuthorityScheme(parsed.Scheme) {
+		if parsed.Opaque != "" || len(rawURL) <= len(parsed.Scheme) || !strings.HasPrefix(rawURL[len(parsed.Scheme)+1:], urlAuthorityPrefix) {
+			return false
+		}
+	}
+	if parsed.Scheme == fileScheme && parsed.Opaque != "" {
+		return false
+	}
+	// url.Parse drops an empty trailing '#' (unlike '?' which sets ForceQuery),
+	// so reject raw '?'/'#' delimiters on file/http/https repository URLs before dispatching.
+	if parsed.Scheme == fileScheme || parsed.Scheme == httpScheme || parsed.Scheme == httpsScheme {
+		if strings.ContainsAny(rawURL, urlQueryFragmentDelims) {
+			return false
+		}
+	}
+	return true
+}
+
 // Open selects a registered factory for rawURL and returns its session and
 // any corrected URL. The caller must close the session when finished.
 func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, string, error) {
@@ -458,13 +477,11 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	}
 	displayURL := SanitizeURL(rawURL)
 	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Scheme == "" || parsed.Opaque != "" || len(rawURL) <= len(parsed.Scheme) || !strings.HasPrefix(rawURL[len(parsed.Scheme)+1:], urlAuthorityPrefix) {
+	if err != nil || parsed.Scheme == "" {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", displayURL))
 	}
 	parsed.Scheme = strings.ToLower(parsed.Scheme)
-	// url.Parse drops an empty trailing '#' (unlike '?' which sets ForceQuery),
-	// so reject raw '?'/'#' delimiters on file/http/https repository URLs before dispatching.
-	if (parsed.Scheme == fileScheme || parsed.Scheme == httpScheme || parsed.Scheme == httpsScheme) && strings.ContainsAny(rawURL, urlQueryFragmentDelims) {
+	if !isValidOpenRepositoryURL(rawURL, parsed) {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", displayURL))
 	}
 	registry.RLock()

@@ -206,11 +206,8 @@ func encoded(v []byte, prefix string) (string, string) {
 }
 
 // safePropTag reports whether local can be serialized as a DAV XML property
-// element within davxml.MaxPropertyDecoderTagBytes (64 KiB). Skel keys stored
-// verbatim via create-txn-with-props (posts/create_txn.c:84-99), svn://, or
-// dump loads are validated here so Apache's extra colons and Unicode XML
-// NCNames are preserved while unparseable or oversized XML tag names are never
-// emitted.
+// element within davxml.MaxPropertyTagRawBytes (256 KiB) and
+// davxml.MaxPropertyDecoderTagBytes (2 MiB expanded).
 func safePropTag(local string) bool {
 	return davxml.ValidPropertyTag(local)
 }
@@ -305,7 +302,9 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 	if err := q.collectResourceProps(pc, name, bln); err != nil {
 		return nil, err
 	}
-	q.collectDeadAndCommonProps(pc)
+	if err := q.collectDeadAndCommonProps(pc); err != nil {
+		return nil, err
+	}
 	if err := q.collectLockAndFallbackType(pc, name); err != nil {
 		return nil, err
 	}
@@ -541,19 +540,24 @@ func (q *request) addCommittedFileChecksums(pc *propCollector, name string) erro
 	return nil
 }
 
-func (q *request) collectDeadAndCommonProps(pc *propCollector) {
+func (q *request) collectDeadAndCommonProps(pc *propCollector) error {
 	for _, k := range slices.Sorted(maps.Keys(pc.props)) {
 		wire := davxml.WireName(k)
-		// Stored keys that are not valid XML element names or exceed the 64 KiB
-		// DAV XML tag-name budget (property values are unaffected) are omitted
-		// deliberately: if >64 KiB tags were emitted, readback would be rejected
-		// by davxml.PropertyDecoder (ErrPropertyTagTooLarge) and Expat token
-		// limits would be exceeded, whereas if PROPFIND were failed with an
-		// error, read access to the resource would be denied by a single
-		// out-of-band skel key (see TestTxnPropNames and
-		// TestOversizedPropertyTagNamesAndLargeValuesEndToEnd).
-		if !safePropTag(wire.Local) {
+		// Non-XML skel keys (e.g. spaces or markup delimiters stored via
+		// create-txn-with-props; see TestTxnPropNames) cannot be serialized as
+		// XML element names and are skipped. Syntactically valid XML property
+		// names requested by the client (including allprop/propname) that exceed
+		// the DAV XML tag-size ceiling fail explicitly rather than returning an
+		// incomplete 200 OK property set that could cause svnsync CopyRevProps
+		// to delete existing properties on a mirror.
+		if !davxml.ValidPropertyTagSyntax(wire.Local) {
 			continue
+		}
+		if !pc.f.wantsProp(wire.Space, wire.Local) {
+			continue
+		}
+		if !safePropTag(wire.Local) {
+			return davError{http.StatusInternalServerError, "Stored property name exceeds DAV XML tag limit."}
 		}
 		a, v := encoded(pc.props[k], "V:")
 		pc.add(wire.Space, wire.Local, a, v)
@@ -563,6 +567,7 @@ func (q *request) collectDeadAndCommonProps(pc *propCollector) {
 	if !pc.collection {
 		pc.live("supportedlock", "<D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>")
 	}
+	return nil
 }
 
 func (q *request) addCommitMetadata(pc *propCollector) {

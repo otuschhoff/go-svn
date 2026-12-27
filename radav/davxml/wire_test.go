@@ -221,23 +221,33 @@ func TestPropertyDecoderReversibleLiteralMarkerNonCollision(t *testing.T) {
 		"a<b>",
 		"a\x00b",
 		"\xff",
-		"a" + strings.Repeat(":a", 5000), // 10,001 raw bytes -> ~70 KiB expanded > MaxPropertyDecoderTagBytes
-		strings.Repeat("a", MaxPropertyDecoderTagBytes-4), // raw local + wire prefix exceeds MaxPropertyDecoderTagBytes
-		strings.Repeat("__svn_esc", 5500),                 // 49.5 KiB raw -> ~71.5 KiB expanded > MaxPropertyDecoderTagBytes
+		"a" + strings.Repeat(":", 170000), // 170 KiB raw < 256 KiB, ~2.2 MiB expanded > MaxPropertyDecoderTagBytes
+		strings.Repeat("a", MaxPropertyTagRawBytes-4), // raw local + wire prefix exceeds MaxPropertyTagRawBytes
+		strings.Repeat("__svn_esc", 170000),           // exceeds MaxPropertyTagRawBytes and MaxPropertyDecoderTagBytes
 	} {
 		if ValidPropertyTag(invalidTag) {
 			t.Errorf("ValidPropertyTag(len=%d) = true, want false", len(invalidTag))
 		}
 	}
-	// Boundary-safe tag ("a" + 4,000 ":a" = ~56 KiB expanded < 64 KiB) is accepted
-	// by ValidPropertyTag AND round-trips through <C:...></C:...> + PropertyDecoder.
-	nearLimitTag := "a" + strings.Repeat(":a", 4000)
-	if !ValidPropertyTag(nearLimitTag) {
-		t.Fatal("ValidPropertyTag rejected ~56 KiB expanded tag within 64 KiB budget")
+	if !ValidPropertyTagSyntax(strings.Repeat("a", MaxPropertyTagRawBytes+32)) ||
+		!ValidPropertyTagSyntax("über"+strings.Repeat("ä", MaxPropertyTagRawBytes)) ||
+		ValidPropertyTagSyntax("odd name") || ValidPropertyTagSyntax("1bad") {
+		t.Fatal("unexpected ValidPropertyTagSyntax result")
 	}
-	var nearDoc struct{ XMLName xml.Name }
-	if err := PropertyDecoder([]byte(`<C:` + nearLimitTag + ` xmlns:C="http://subversion.tigris.org/xmlns/custom/">v</C:` + nearLimitTag + `>`)).Decode(&nearDoc); err != nil || PropertyName(nearDoc.XMLName) != nearLimitTag {
-		t.Fatalf("near-limit ValidPropertyTag round-trip err=%v", err)
+	// Apache svn 1.15-compatible 10 KiB multi-colon ("a" + 5,000 ":a") and 70 KiB
+	// raw names are accepted by ValidPropertyTag and round-trip losslessly.
+	for _, nearLimitTag := range []string{
+		"a" + strings.Repeat(":a", 5000),
+		strings.Repeat("a", 70000),
+		strings.Repeat("__svn_esc", 5500),
+	} {
+		if !ValidPropertyTag(nearLimitTag) {
+			t.Fatalf("ValidPropertyTag rejected len=%d tag within 256 KiB raw / 2 MiB expanded budget", len(nearLimitTag))
+		}
+		var nearDoc struct{ XMLName xml.Name }
+		if err := PropertyDecoder([]byte(`<C:` + nearLimitTag + ` xmlns:C="http://subversion.tigris.org/xmlns/custom/">v</C:` + nearLimitTag + `>`)).Decode(&nearDoc); err != nil || PropertyName(nearDoc.XMLName) != nearLimitTag {
+			t.Fatalf("ValidPropertyTag(len=%d) round-trip err=%v", len(nearLimitTag), err)
+		}
 	}
 	// Bare "<C: .../>" with no local name is never rewritten by PropertyDecoder
 	// and produces an ignored empty PropertyName, while a trailing-colon tag with
@@ -397,34 +407,34 @@ func TestColonEscapeReaderChunkSizesAndOutputCap(t *testing.T) {
 		t.Fatalf("small maxOut error = %v, want ErrPropertyXMLTooLarge", capErr)
 	}
 
-	// 1) Per-tag expanded length cap (MaxPropertyDecoderTagBytes = 64 KiB):
-	//    both a multiply-qualified tag that expands past 64 KiB and a raw
-	//    single-colon tag exceeding 64 KiB must fail with ErrPropertyTagTooLarge
-	//    before encoding/xml buffers the tag name.
+	// 1) Per-tag raw (MaxPropertyTagRawBytes = 256 KiB) and expanded
+	//    (MaxPropertyDecoderTagBytes = 2 MiB) caps: both a multiply-qualified
+	//    tag (<256 KiB raw) that expands past 2 MiB and a raw single-colon tag
+	//    exceeding 256 KiB must fail with ErrPropertyTagTooLarge before
+	//    encoding/xml buffers the tag name.
 	var overlongExpanded bytes.Buffer
 	overlongExpanded.WriteString(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:a`)
-	overlongExpanded.Write(bytes.Repeat([]byte(":a"), 5000)) // 10 KiB raw -> ~70 KiB expanded > 64 KiB
+	overlongExpanded.Write(bytes.Repeat([]byte(":"), 170000)) // ~170 KiB raw < 256 KiB -> ~2.2 MiB expanded > 2 MiB
 	overlongExpanded.WriteString(`/></D:prop>`)
 	var sink struct{}
 	if err = PropertyDecoder(overlongExpanded.Bytes()).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
 		t.Fatalf("overlong expanded tag = %v, want ErrPropertyTagTooLarge", err)
 	}
 
-	rawOverlongTag := []byte(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:` + strings.Repeat("a", MaxPropertyDecoderTagBytes+16) + `/></D:prop>`)
+	rawOverlongTag := []byte(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:` + strings.Repeat("a", MaxPropertyTagRawBytes+16) + `/></D:prop>`)
 	if err = PropertyDecoder(rawOverlongTag).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
 		t.Fatalf("overlong raw tag = %v, want ErrPropertyTagTooLarge", err)
 	}
 
 	// Leading-colon, digit-start, and trailing-colon literal-marker tags
-	// exceeding MaxPropertyDecoderTagBytes must also be rejected before
-	// reaching encoding/xml.
+	// exceeding raw/expanded limits must also be rejected before encoding/xml.
 	for _, overlongPrefix := range []string{":", "1"} {
-		overlongSpecial := []byte(`<D:prop xmlns:D="DAV:"><` + overlongPrefix + strings.Repeat("a", MaxPropertyDecoderTagBytes+16) + `/></D:prop>`)
+		overlongSpecial := []byte(`<D:prop xmlns:D="DAV:"><` + overlongPrefix + strings.Repeat("a", MaxPropertyTagRawBytes+16) + `/></D:prop>`)
 		if err = PropertyDecoder(overlongSpecial).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
 			t.Fatalf("overlong %q-start tag = %v, want ErrPropertyTagTooLarge", overlongPrefix, err)
 		}
 	}
-	overlongTrailing := []byte(`<D:prop xmlns:D="DAV:"><` + strings.Repeat("__svn_esc", 5500) + `: xmlns="http://subversion.tigris.org/xmlns/custom/"/></D:prop>`)
+	overlongTrailing := []byte(`<D:prop xmlns:D="DAV:"><__svn_esc` + strings.Repeat(":", 170000) + `: xmlns="http://subversion.tigris.org/xmlns/custom/"/></D:prop>`)
 	if err = PropertyDecoder(overlongTrailing).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
 		t.Fatalf("overlong trailing-colon literal-marker tag = %v, want ErrPropertyTagTooLarge", err)
 	}
@@ -462,7 +472,7 @@ func TestColonEscapeReaderChunkSizesAndOutputCap(t *testing.T) {
 				t.Fatalf("%s directive %q decode err=%v items=%+v", mode, directivePrefix, err, directiveDoc.Items)
 			}
 		}
-		directiveOverlong := []byte(directivePrefix + `<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:` + strings.Repeat("a", MaxPropertyDecoderTagBytes+16) + `/></D:prop>`)
+		directiveOverlong := []byte(directivePrefix + `<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:` + strings.Repeat("a", MaxPropertyTagRawBytes+16) + `/></D:prop>`)
 		if err = PropertyDecoder(directiveOverlong).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
 			t.Fatalf("overlong tag after directive %q = %v, want ErrPropertyTagTooLarge", directivePrefix, err)
 		}

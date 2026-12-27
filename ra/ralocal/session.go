@@ -104,7 +104,7 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 	if ctx == nil || parsed == nil {
 		return nil, "", svn.ErrIncorrectParams
 	}
-	redacted := parsed.Redacted()
+	redacted := ra.SanitizeURL(parsed.String())
 	if parsed.Host != "" && (!strings.EqualFold(parsed.Hostname(), localhostHost) || parsed.Port() != "") {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Local URL '%s' contains unsupported hostname", redacted))
 	}

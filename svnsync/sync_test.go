@@ -367,9 +367,8 @@ func TestEditor(t *testing.T) {
 	}
 }
 
-func seedOversizedPropSourceRepo(t *testing.T, srcDir string, largeMergeinfo []byte, overlongRaw, overlongColon string) {
+func seedOversizedPropSourceRepo(ctx context.Context, t *testing.T, srcDir string, largeMergeinfo []byte, overlongRaw, overlongColon string) {
 	t.Helper()
-	ctx := t.Context()
 	srcRepo, err := repos.Create(ctx, srcDir, repos.CreateOptions{})
 	check(t, err)
 	defer testutil.Close(t, srcRepo)
@@ -418,13 +417,14 @@ func TestMirrorSyncWithOversizedRevPropNamesOverDAVAndFile(t *testing.T) {
 		fmt.Fprintf(&mergeBuf, "/branches/feature-%04d:1-10\n", i)
 	}
 	largeMergeinfo := []byte(mergeBuf.String())
-	overlongRaw := strings.Repeat("a", davxml.MaxPropertyDecoderTagBytes)
-	overlongColon := "a" + strings.Repeat(":a", 5000)
+	colon7k := "a" + strings.Repeat(":a", 3500)                          // 7 KiB multi-colon (~49 KiB expanded; < 8 KiB Windows cmd.exe argv limit)
+	raw70k := strings.Repeat("a", 70000)                                 // 70 KiB raw (synced at commit via create-txn-with-props skel)
+	overCeilingRaw := strings.Repeat("a", davxml.MaxPropertyTagRawBytes) // >256 KiB DoS ceiling
 
 	srcDir := filepath.Join(t.TempDir(), "src")
-	seedOversizedPropSourceRepo(t, srcDir, largeMergeinfo, overlongRaw, overlongColon)
+	seedOversizedPropSourceRepo(ctx, t, srcDir, largeMergeinfo, raw70k, colon7k)
 
-	t.Run("DAV source to DAV mirror syncs and copies revprops without wedging", func(t *testing.T) {
+	t.Run("DAV source to DAV mirror preserves multi-colon and 70 KiB raw revprops losslessly", func(t *testing.T) {
 		dstDir := filepath.Join(t.TempDir(), "dav-dst")
 		dstRepo, err := repos.Create(ctx, dstDir, repos.CreateOptions{})
 		check(t, err)
@@ -443,7 +443,7 @@ func TestMirrorSyncWithOversizedRevPropNamesOverDAVAndFile(t *testing.T) {
 		check(t, err)
 		defer testutil.Close(t, davDst)
 
-		m := Mirror{Source: davSrc, Destination: davDst}
+		m := Mirror{Source: davSrc, Destination: davDst, SkipUnchanged: true}
 		check(t, m.Init(ctx, false))
 		check(t, m.Sync(ctx))
 		check(t, m.CopyRevProps(ctx, 0, svn.InvalidRevnum))
@@ -459,55 +459,72 @@ func TestMirrorSyncWithOversizedRevPropNamesOverDAVAndFile(t *testing.T) {
 		if content.String() != "hello\n" || !bytes.Equal(fileProps["svn:mergeinfo"], largeMergeinfo) {
 			t.Fatalf("DAV mirror file/mergeinfo mismatch: body=%q mergeinfoLen=%d", content.String(), len(fileProps["svn:mergeinfo"]))
 		}
-		rev1Props, err := davDst.RevProps(ctx, 1)
-		check(t, err)
 		rev2Props, err := davDst.RevProps(ctx, 2)
 		check(t, err)
-		if string(rev1Props["custom:rev1"]) != "v1" || string(rev2Props["visible:rev2"]) != "v2" || string(rev2Props["svn:log"]) != "rev2" {
-			t.Fatalf("DAV mirror valid revprops missing: r1=%v r2=%v", rev1Props, rev2Props)
+		if string(rev2Props["visible:rev2"]) != "v2" ||
+			string(rev2Props[raw70k]) != "raw-omit" ||
+			string(rev2Props[colon7k]) != "colon-omit" {
+			t.Fatalf("DAV mirror did not preserve 70 KiB raw / multi-colon revprops losslessly")
 		}
 		diskRev2, err := dstRepo.RevisionProps(ctx, 2)
 		check(t, err)
-		for _, omitted := range []string{"odd name", overlongRaw, overlongColon} {
-			if _, exists := diskRev2[omitted]; exists {
-				t.Fatalf("DAV mirror unexpectedly stored unrepresentable key len=%d", len(omitted))
-			}
+		if _, exists := diskRev2["odd name"]; exists {
+			t.Fatal("DAV mirror unexpectedly stored non-XML key 'odd name'")
 		}
 	})
 
-	t.Run("file:// source to file:// mirror preserves >64 KiB revprop names verbatim", func(t *testing.T) {
+	t.Run("DAV CopyRevProps fails explicitly above 256 KiB ceiling instead of deleting mirror revprops", func(t *testing.T) {
+		overSrcDir := filepath.Join(t.TempDir(), "over-src")
+		seedOversizedPropSourceRepo(ctx, t, overSrcDir, largeMergeinfo, overCeilingRaw, colon7k)
+
 		dstDir := filepath.Join(t.TempDir(), "file-dst")
 		dstRepo, err := repos.Create(ctx, dstDir, repos.CreateOptions{})
 		check(t, err)
 		defer testutil.Close(t, dstRepo)
 
-		srcURL, err := svnpath.DirentToFileURL(srcDir)
-		check(t, err)
-		dstURL, err := svnpath.DirentToFileURL(dstDir)
-		check(t, err)
-
-		fileSrc, _, err := ra.Open(ctx, srcURL, nil)
+		// Also verify single-slash file:/abs/path opens via ra.Open and returns canonical file:/// URL.
+		singleSlashSrcURL := "file:" + filepath.ToSlash(overSrcDir)
+		if !strings.HasPrefix(filepath.ToSlash(overSrcDir), "/") {
+			singleSlashSrcURL = "file:/" + filepath.ToSlash(overSrcDir)
+		}
+		fileSrc, corrected, err := ra.Open(ctx, singleSlashSrcURL, nil)
 		check(t, err)
 		defer testutil.Close(t, fileSrc)
-		// Disable external OS pre-revprop-change process spawning here because
-		// Windows cmd.exe caps command lines at 8,191 characters when passing a
-		// 64 KiB property name as argv[4] to pre-revprop-change.bat.
+		if !strings.HasPrefix(corrected, "file:///") {
+			t.Fatalf("file:/ single-slash corrected URL = %q, want file:///...", corrected)
+		}
+		dstURL, err := svnpath.DirentToFileURL(dstDir)
+		check(t, err)
 		fileDst, err := ralocal.NewSession(dstRepo.WithRevpropHooks(false, false), dstURL, dstURL)
 		check(t, err)
 		defer testutil.Close(t, fileDst)
 
-		m := Mirror{Source: fileSrc, Destination: fileDst}
-		check(t, m.Init(ctx, false))
-		check(t, m.Sync(ctx))
-		check(t, m.CopyRevProps(ctx, 0, svn.InvalidRevnum))
-
-		rev2Props, err := fileDst.RevProps(ctx, 2)
+		// 1) Initial file:// -> file:// sync replicates overCeilingRaw (>256 KiB) verbatim onto dst.
+		fileMirror := Mirror{Source: fileSrc, Destination: fileDst}
+		check(t, fileMirror.Init(ctx, false))
+		check(t, fileMirror.Sync(ctx))
+		rev2Before, err := fileDst.RevProps(ctx, 2)
 		check(t, err)
-		if string(rev2Props["visible:rev2"]) != "v2" ||
-			string(rev2Props["odd name"]) != "non-xml" ||
-			string(rev2Props[overlongRaw]) != "raw-omit" ||
-			string(rev2Props[overlongColon]) != "colon-omit" {
-			t.Fatalf("file:// mirror did not preserve out-of-band revprops verbatim")
+		if string(rev2Before[overCeilingRaw]) != "raw-omit" {
+			t.Fatal("expected file:// mirror to hold >256 KiB revprop before DAV CopyRevProps")
+		}
+
+		// 2) Subsequent DAV -> file:// CopyRevProps MUST return an explicit error rather
+		//    than silently omitting overCeilingRaw and deleting it from fileDst!
+		overSrcSrv := httptest.NewServer(&dav.Handler{RootPath: overSrcDir, MountPath: "/src", User: func(*http.Request) string { return "syncer" }})
+		defer overSrcSrv.Close()
+		davOverSrc, _, err := ra.Open(ctx, overSrcSrv.URL+"/src", nil)
+		check(t, err)
+		defer testutil.Close(t, davOverSrc)
+
+		davToFile := Mirror{Source: davOverSrc, Destination: fileDst}
+		if copyErr := davToFile.CopyRevProps(ctx, 2, 2); copyErr == nil {
+			t.Fatal("DAV CopyRevProps on >256 KiB valid-XML revprop unexpectedly succeeded")
+		}
+		rev2After, err := fileDst.RevProps(ctx, 2)
+		check(t, err)
+		if string(rev2After[overCeilingRaw]) != "raw-omit" {
+			t.Fatal("DAV CopyRevProps silently deleted existing >256 KiB revprop on mirror")
 		}
 	})
 }

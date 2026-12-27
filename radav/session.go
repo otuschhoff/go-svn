@@ -143,7 +143,11 @@ func deriveLegacyRepositoryRoot(ancestor, rawRelative string) (string, error) {
 		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid legacy repository ancestor %q", ra.SanitizeURL(ancestor)))
 	}
 	relative := strings.Trim(strings.TrimSpace(rawRelative), "/")
-	rootPath := strings.TrimSuffix(path.Clean(parsed.Path), "/")
+	cleanedPath := "/"
+	if parsed.Path != "" {
+		cleanedPath = path.Clean(parsed.Path)
+	}
+	rootPath := strings.TrimSuffix(cleanedPath, "/")
 	if relative != "" {
 		suffix := "/" + relative
 		if !strings.HasSuffix(rootPath, suffix) {
