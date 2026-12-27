@@ -634,6 +634,30 @@ func sanitizeMultiError(children []error, depth int, budget *int) (bool, error) 
 	return true, errors.Join(rebuilt...)
 }
 
+func isCleanSanitizedURL(u string) bool {
+	if u == "" || len(u) > maxSanitizedErrorTextBytes || strings.IndexByte(u, ' ') >= 0 || hasControlOrKnownParseLeak(u) {
+		return false
+	}
+	if strings.HasPrefix(u, "/") && !strings.HasPrefix(u, "//") {
+		return !strings.ContainsAny(u, ":@?#")
+	}
+	return isAlreadySanitizedURLToken(u)
+}
+
+func sanitizeTransportURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if len(raw) > maxSanitizedErrorTextBytes {
+		return "<truncated>"
+	}
+	san := ra.SanitizeURL(raw)
+	if !isCleanSanitizedURL(san) {
+		return "<redacted>"
+	}
+	return san
+}
+
 func sanitizeURLNode(urlErr *url.Error, depth int, budget *int) (bool, error) {
 	if urlErr.Op == urlErrorParseOp {
 		return true, svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP transport URL")
@@ -649,10 +673,7 @@ func sanitizeURLNode(urlErr *url.Error, depth int, budget *int) (bool, error) {
 	if !isCleanOperationName(sanOp) {
 		sanOp = "HTTP"
 	}
-	sanURL := "<truncated>"
-	if len(urlErr.URL) <= maxSanitizedErrorTextBytes {
-		sanURL = ra.SanitizeURL(urlErr.URL)
-	}
+	sanURL := sanitizeTransportURL(urlErr.URL)
 	if !childChanged && sanOp == urlErr.Op && sanURL == urlErr.URL {
 		return false, urlErr
 	}
@@ -1010,7 +1031,11 @@ func relocatedFromLocationSuffix(after string) *svn.Error {
 	if unqErr != nil {
 		return svn.NewError(svn.ErrRADAVRelocated, "invalid HTTP redirect Location header")
 	}
-	return svn.NewError(svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved to '%s'", ra.SanitizeURL(rawLoc)))
+	sanLoc := ra.SanitizeURL(rawLoc)
+	if !isCleanSanitizedURL(sanLoc) {
+		return svn.NewError(svn.ErrRADAVRelocated, "invalid HTTP redirect Location header")
+	}
+	return svn.NewError(svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved to '%s'", sanLoc))
 }
 
 // matchDirectMessageText converts leaf/field transport parse messages from

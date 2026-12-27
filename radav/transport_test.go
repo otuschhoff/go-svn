@@ -736,6 +736,48 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 			transport: errors.New("dial proxy https://" + proxySecret + "@proxy.test/ failed"),
 			wantCode:  svn.ErrRADAVRequestFailed,
 		},
+		{
+			name: "nested *url.Error with username-only bearer token in URL",
+			transport: &url.Error{
+				Op:  "proxyconnect",
+				URL: "https://" + proxySecret + "@proxy.test/",
+				Err: syscall.ECONNREFUSED,
+			},
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
+			name: "nested *url.Error with scheme-relative username-only bearer token in URL",
+			transport: &url.Error{
+				Op:  "proxyconnect",
+				URL: "//" + proxySecret + "@proxy.test/",
+				Err: syscall.ECONNREFUSED,
+			},
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
+			name: "nested *url.Error with non-numeric port secret in URL",
+			transport: &url.Error{
+				Op:  "proxyconnect",
+				URL: "https://proxy.test:" + proxySecret + "/repo",
+				Err: syscall.ECONNREFUSED,
+			},
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
+			name: "nested *url.Error with free-form colon secret in URL",
+			transport: &url.Error{
+				Op:  "proxyconnect",
+				URL: "proxy auth alice:" + proxySecret,
+				Err: syscall.ECONNREFUSED,
+			},
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
+			name:      "Location parse error with username-only bearer token",
+			transport: errors.New("failed to parse Location header \"https://" + proxySecret + "@other.test/%zz\": invalid URL escape"),
+			wantCode:  svn.ErrRADAVRelocated,
+			wantCause: svn.ErrRADAVRelocated,
+		},
 	} {
 		customClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 			return nil, customWrap.transport
@@ -820,6 +862,23 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 		t.Fatalf("unsafe inner *url.Error = %#v, want Op=\"HTTP\" and clean URL", innerURLErr)
 	}
 	assertNoSecretInChain(t, "unsafe inner *url.Error.Op", err)
+
+	// Nested *url.Error with username-only userinfo replaces URL with "<redacted>"
+	// while retaining clean Op and the underlying sentinel cause.
+	bearerURLTr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, &url.Error{Op: "proxyconnect", URL: "https://" + proxySecret + "@proxy.test/", Err: joinedSentinel}
+	})}}
+	resp, err = bearerURLTr.request(t.Context(), http.MethodGet, "https://missing.example.test/svn/repo", nil, nil)
+	drainAndClose(resp)
+	outerURLErr, ok = errors.AsType[*url.Error](err)
+	if !ok {
+		t.Fatalf("missing outer *url.Error: %v", err)
+	}
+	innerURLErr, ok = errors.AsType[*url.Error](outerURLErr.Err)
+	if !ok || innerURLErr.Op != "proxyconnect" || innerURLErr.URL != "<redacted>" || !errors.Is(err, joinedSentinel) {
+		t.Fatalf("bearer inner *url.Error = %#v, want Op=\"proxyconnect\" URL=\"<redacted>\"", innerURLErr)
+	}
+	assertNoSecretInChain(t, "bearer inner *url.Error.URL", err)
 
 	// 32-level diamond DAGs built via repeated errors.Join(e, e) (~4 billion
 	// virtual leaves if Error() were formatted on original wrapper nodes) must
