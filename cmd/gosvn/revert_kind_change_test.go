@@ -317,7 +317,6 @@ func TestRevertObstructionLimits(t *testing.T) {
 	runCLI(t, "up", "n")
 	runCLI(t, "ps", "svn:keywords", "Rev", "n/k")
 	write("n/k", "$Rev: 1 $\n")
-	runCLI(t, "ps", "p", "v", "n/l")
 	must(os.Rename(format, format+".off"))
 	runCLI(t, "revert", "-R", "n")
 	must(os.Rename(format+".off", format))
@@ -325,6 +324,21 @@ func TestRevertObstructionLimits(t *testing.T) {
 	if link, linkErr := os.Readlink(filepath.Join("n", "l")); linkErr != nil || link != "e" {
 		t.Errorf("versioned symlink: %q, %v", link, linkErr)
 	}
+
+	// The file of a property conflict is not removed through a symlink.
+	runCLI(t, "ps", "p", "theirs", "w/e")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "ps", "p", "mine", "n/e")
+	runCLI(t, "up", "--accept=postpone", "n")
+	if _, err = os.Stat(filepath.Join("n", "e", "dir_conflicts.prej")); err != nil {
+		t.Fatal(err)
+	}
+	must(os.Mkdir("outside", 0o700))
+	write("outside/dir_conflicts.prej", "mine\n")
+	must(os.RemoveAll(filepath.Join("n", "e")))
+	must(os.Symlink(filepath.Join("..", "outside"), filepath.Join("n", "e")))
+	runCLI(t, "revert", "n/e")
+	read("outside/dir_conflicts.prej", "mine\n")
 
 	// A symlink in the place of an empty directory stays, one with children is an error.
 	for _, target := range []string{"../w/c", "nowhere", "."} {

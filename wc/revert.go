@@ -695,8 +695,10 @@ func (database *Database) resolveWithChoice(ctx context.Context, targetPath stri
 	if err = installConflictMarker(selected, info.Path); err != nil {
 		return err
 	}
-	if err = removeConflictMarkers(markers); err != nil {
-		return err
+	if !database.replacedBySymlink(info, info.Conflict.PropertyPath) {
+		if err = removeConflictMarkers(markers); err != nil {
+			return err
+		}
 	}
 	return database.clearConflict(ctx, info.RelativePath)
 }
@@ -738,6 +740,16 @@ func (database *Database) validateConflictMarkers(info *Info, markers []string) 
 		}
 	}
 	return nil
+}
+
+// replacedBySymlink reports whether a marker inside of a directory would be found through a symlink in its place.
+// svn removes the file of that name in the target of the symlink.
+func (database *Database) replacedBySymlink(info *Info, marker string) bool {
+	if info.Path == database.wcRoot || marker == "" || filepath.Dir(marker) != info.Path {
+		return false
+	}
+	stat, err := os.Lstat(info.Path)
+	return err == nil && stat.Mode()&os.ModeSymlink != 0
 }
 
 func dirConflictPrefix(dirPath, propPath string) string {
