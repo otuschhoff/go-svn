@@ -482,3 +482,90 @@ func TestObstructedParentAPI(t *testing.T) {
 		t.Errorf("file behind the symlink: %q, %v", text, readErr)
 	}
 }
+
+// Changelist-filtered recursive revert must still inspect directories for
+// obstructing checkouts before applying the changelist filter (matching svn 1.15.0).
+func TestRevertChangelistObstructions(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name, text string) {
+		t.Helper()
+		must(os.WriteFile(filepath.FromSlash(name), []byte(text), 0o600))
+	}
+	read := func(name, want string) {
+		t.Helper()
+		if text, readErr := os.ReadFile(filepath.FromSlash(name)); readErr != nil || string(text) != want {
+			t.Errorf("%s: %q, %v", name, text, readErr)
+		}
+	}
+
+	runCLI(t, "co", repo.URL(), "w")
+	runCLI(t, "mkdir", "w/d")
+	write("w/a", "a\n")
+	write("w/d/f", "f\n")
+	write("w/d/u", "u\n")
+	runCLI(t, "add", "w/a", "w/d/f", "w/d/u")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "w")
+	runCLI(t, "cl", "cl", "w/a", "w/d/f")
+
+	// A nested working copy at w/d must not be entered even when w/d/f is in the outer changelist.
+	runCLI(t, "co", repo.URL()+"/d", "nested")
+	must(os.RemoveAll(filepath.Join("w", "d")))
+	must(os.Rename("nested", filepath.Join("w", "d")))
+	write("w/a", "a-mod\n")
+	write("w/d/f", "nested-edit\n")
+	runCLI(t, "revert", "-R", "--cl", "cl", "w")
+	read("w/a", "a\n")
+	read("w/d/f", "nested-edit\n")
+
+	// Restore w/d as part of the outer working copy for permission tests.
+	must(os.RemoveAll(filepath.Join("w", "d")))
+	runCLI(t, "cl", "--remove", "w/d/f")
+	runCLI(t, "revert", "-R", "w")
+
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		return
+	}
+
+	// An unrelated unreadable regular file does not interfere with changelist revert.
+	write("w/a", "a-mod\n")
+	must(os.Chmod(filepath.Join("w", "d", "u"), 0o000))
+	runCLI(t, "revert", "-R", "--cl", "cl", "w")
+	must(os.Chmod(filepath.Join("w", "d", "u"), 0o600))
+	read("w/a", "a\n")
+
+	// An unrelated unreadable directory causes preflight inspection to fail
+	// (matching svn 1.15.0) without reverting selected files.
+	write("w/a", "a-mod\n")
+	must(os.Chmod(filepath.Join("w", "d"), 0o600))
+	var stdout, stderr bytes.Buffer
+	code := run(t.Context(), []string{"revert", "-R", "--cl", "cl", "w"}, nil, &stdout, &stderr)
+	must(os.Chmod(filepath.Join("w", "d"), 0o700))
+	if code == 0 {
+		t.Errorf("revert succeeded with unreadable directory: %q", stdout.String())
+	}
+	read("w/a", "a-mod\n")
+
+	// An unrelated file obstructed by an unreadable directory fails the same way.
+	must(os.Remove(filepath.Join("w", "d", "u")))
+	must(os.Mkdir(filepath.Join("w", "d", "u"), 0o600))
+	stdout.Reset()
+	stderr.Reset()
+	code = run(t.Context(), []string{"revert", "-R", "--cl", "cl", "w"}, nil, &stdout, &stderr)
+	must(os.Chmod(filepath.Join("w", "d", "u"), 0o700))
+	if code == 0 {
+		t.Errorf("revert succeeded with unreadable obstructing directory: %q", stdout.String())
+	}
+	read("w/a", "a-mod\n")
+}

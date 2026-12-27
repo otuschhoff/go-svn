@@ -140,6 +140,10 @@ func (database *Database) evaluateRevertPath(ctx context.Context, relpath, curre
 	if err != nil {
 		return false, false, false, false, err
 	}
+	// Nested working copies must be checked before matchesRevertFilter:
+	// directories are excluded from changelists, so filtering first would
+	// allow a --cl revert to descend into an obstructing checkout. Checking
+	// every directory first also matches svn 1.15.0 on unreadable directories.
 	nested, err := isNestedWorkingCopy(current, p, info)
 	if err != nil {
 		return false, false, false, false, err
