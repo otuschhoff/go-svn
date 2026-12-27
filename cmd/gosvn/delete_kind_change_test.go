@@ -32,7 +32,8 @@ func TestDeleteKeepsItemOfOtherKind(t *testing.T) {
 	runCLI(t, "co", repo.URL(), "w")
 	runCLI(t, "mkdir", "w/d", "w/e")
 	must(os.WriteFile(filepath.Join("w", "c"), []byte("c\n"), 0o600))
-	runCLI(t, "add", "w/c")
+	must(os.WriteFile(filepath.Join("w", "e", "u"), []byte("u\n"), 0o600))
+	runCLI(t, "add", "w/c", "w/e/u")
 	runCLI(t, "ci", "-mx", "w")
 
 	// A file in the place of a directory, also if the directory is deleted already.
@@ -65,10 +66,22 @@ func TestDeleteKeepsItemOfOtherKind(t *testing.T) {
 	// svn empties the target of a symlink and then fails.
 	must(os.Mkdir("outside", 0o700))
 	must(os.WriteFile(filepath.Join("outside", "u"), []byte("mine\n"), 0o600))
-	must(os.Remove(filepath.Join("w", "e")))
+	must(os.RemoveAll(filepath.Join("w", "e")))
 	if err = os.Symlink(filepath.Join("..", "outside"), filepath.Join("w", "e")); err != nil {
 		t.Skipf("no symlinks: %v", err)
 	}
+	before = runCLI(t, "st", "w")
+	stderr.Reset()
+	if code := run(t.Context(), []string{"rm", "--force", "w/e/u"}, nil, &stdout, &stderr); code == 0 {
+		t.Error("rm through a symlink succeeded")
+	}
+	if after := runCLI(t, "st", "w"); after != before {
+		t.Errorf("status changed:\n%s\nwas:\n%s", after, before)
+	}
 	runCLI(t, "rm", "--force", "w/e")
+	read("w/e/u", "mine\n")
+	if code := run(t.Context(), []string{"rm", "--force", "w/e/u"}, nil, &stdout, &stderr); code == 0 {
+		t.Error("rm through the symlink of a deleted directory succeeded")
+	}
 	read("w/e/u", "mine\n")
 }

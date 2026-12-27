@@ -42,7 +42,6 @@ type DeleteOptions struct {
 	KeepLocal bool
 	Force     bool
 	DryRun    bool // Only check that the path can be deleted.
-	moved     bool // the item was moved away, of whatever kind it is
 }
 
 // RevertOptions selects which local changes to undo and how to report them.
@@ -853,7 +852,7 @@ func (database *Database) MoveWithRevisions(ctx context.Context, sourcePath, des
 	if fn != nil {
 		fn(notify.Notify{Action: notify.ActionCommitAdded, Path: destinationPath})
 	}
-	if err = database.DeleteWithNotify(ctx, sourcePath, DeleteOptions{Force: true, moved: true}, fn); err != nil {
+	if err = database.deleteWithNotify(ctx, sourcePath, DeleteOptions{Force: true}, true, fn); err != nil {
 		return err
 	}
 	if !recordMove {
@@ -984,6 +983,11 @@ func (database *Database) Delete(ctx context.Context, targetPath string, options
 
 // DeleteWithNotify also reports descendants removed with the target.
 func (database *Database) DeleteWithNotify(ctx context.Context, targetPath string, options DeleteOptions, fn notify.Func) error {
+	return database.deleteWithNotify(ctx, targetPath, options, false, fn)
+}
+
+// deleteWithNotify removes an item of whatever kind if it was moved away.
+func (database *Database) deleteWithNotify(ctx context.Context, targetPath string, options DeleteOptions, moved bool, fn notify.Func) error {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
@@ -1007,8 +1011,8 @@ func (database *Database) DeleteWithNotify(ctx context.Context, targetPath strin
 		}
 	}
 	keepItem := options.KeepLocal
-	if !keepItem && !options.moved {
-		if keepItem, err = keepsOtherKind(info.Path, info.Kind); err != nil {
+	if !keepItem && !moved {
+		if keepItem, err = database.keepsOtherKind(info); err != nil {
 			return err
 		}
 	}
@@ -1026,18 +1030,22 @@ func (database *Database) DeleteWithNotify(ctx context.Context, targetPath strin
 
 // keepsOtherKind reports whether an item in the place of a versioned directory stays, because it is not that directory.
 // svn fails on a directory in the place of a file only after it has changed the database.
-func keepsOtherKind(name string, kind svn.NodeKind) (bool, error) {
-	stat, err := os.Lstat(name)
+// It also deletes through a symlink in the place of a directory above, which is an error here.
+func (database *Database) keepsOtherKind(info *Info) (bool, error) {
+	if err := database.rejectSymlinkParents([]string{info.RelativePath}); err != nil {
+		return false, err
+	}
+	stat, err := os.Lstat(info.Path)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("inspect %s: %w", name, err)
+		return false, fmt.Errorf("inspect %s: %w", info.Path, err)
 	}
-	if kind == svn.NodeFile && stat.IsDir() {
-		return false, svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("'%s' is in the way of the resource actually under version control", name))
+	if info.Kind == svn.NodeFile && stat.IsDir() {
+		return false, svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("'%s' is in the way of the resource actually under version control", info.Path))
 	}
-	return kind == svn.NodeDir && !stat.IsDir(), nil
+	return info.Kind == svn.NodeDir && !stat.IsDir(), nil
 }
 
 func (database *Database) deleteUnversioned(ctx context.Context, relpath string, options DeleteOptions) error {
