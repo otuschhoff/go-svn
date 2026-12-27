@@ -205,9 +205,12 @@ func encoded(v []byte, prefix string) (string, string) {
 	return "", text
 }
 
-// posts/create_txn.c:84-99 accepts skel keys verbatim. deadprops.c:404-444,654-676
-// prints them directly as tags. Preserve Apache's extra colons (both ASCII and
-// Unicode XML NCNames) while never emitting unparseable XML markup.
+// safePropTag reports whether local can be serialized as a DAV XML property
+// element within davxml.MaxPropertyDecoderTagBytes (64 KiB). Skel keys stored
+// verbatim via create-txn-with-props (posts/create_txn.c:84-99), svn://, or
+// dump loads are validated here so Apache's extra colons and Unicode XML
+// NCNames are preserved while unparseable or oversized XML tag names are never
+// emitted.
 func safePropTag(local string) bool {
 	return davxml.ValidPropertyTag(local)
 }
@@ -541,6 +544,13 @@ func (q *request) addCommittedFileChecksums(pc *propCollector, name string) erro
 func (q *request) collectDeadAndCommonProps(pc *propCollector) {
 	for _, k := range slices.Sorted(maps.Keys(pc.props)) {
 		wire := davxml.WireName(k)
+		// Stored keys that are not valid XML element names or exceed the 64 KiB
+		// DAV XML tag-name budget (property values are unaffected) are omitted
+		// deliberately: if >64 KiB tags were emitted, readback would be rejected
+		// by davxml.PropertyDecoder (ErrPropertyTagTooLarge) and Expat token
+		// limits would be exceeded, whereas if PROPFIND were failed with an
+		// error, read access to the resource would be denied by a single
+		// out-of-band skel key (see TestTxnPropNames).
 		if !safePropTag(wire.Local) {
 			continue
 		}
