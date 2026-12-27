@@ -561,6 +561,81 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 			wantCause: joinedSentinel,
 		},
 		{
+			name: "*net.DNSError with multi-token URL diagnostic text in Name, Server, and Err",
+			transport: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: &net.DNSError{
+					Err:        "dial proxy https://user:" + proxySecret + "@proxy.test/?token=" + querySecret + " failed",
+					Name:       "lookup https://user:1234 " + proxySecret + "@dns.test",
+					Server:     "dns:53 via https://user:" + proxySecret + "@dns.test/?token=" + querySecret,
+					IsNotFound: true,
+				},
+			},
+			wantDNS:   true,
+			wantOpErr: true,
+		},
+		{
+			name:      "arbitrary leaf error message with URL password and query token",
+			transport: errors.New("dial proxy https://user:" + proxySecret + "@proxy.test/?token=" + querySecret + " failed"),
+			wantCode:  svn.ErrRADAVRequestFailed,
+		},
+		{
+			name:      "arbitrary leaf error message with query token only",
+			transport: errors.New("dial proxy https://proxy.test/?token=" + querySecret + " failed"),
+			wantCode:  svn.ErrRADAVRequestFailed,
+		},
+		{
+			name:      "arbitrary leaf error message with fragment token only",
+			transport: errors.New("dial proxy https://proxy.test/#" + fragSecret + " failed"),
+			wantCode:  svn.ErrRADAVRequestFailed,
+		},
+		{
+			name:      "arbitrary leaf error message with schemeless credentials",
+			transport: errors.New("dial proxy user:" + proxySecret + "@proxy.test failed"),
+			wantCode:  svn.ErrRADAVRequestFailed,
+		},
+		{
+			name:      "arbitrary leaf error message with space-split password",
+			transport: errors.New("dial proxy https://user:1234 " + proxySecret + "@proxy.test/ failed"),
+			wantCode:  svn.ErrRADAVRequestFailed,
+		},
+		{
+			name:      "arbitrary leaf error message with flattened invalid port leak",
+			transport: errors.New("parse \"https://alice\": invalid port \":" + proxySecret + "\" after host"),
+			wantCode:  svn.ErrRADAVRequestFailed,
+		},
+		{
+			name:      "join(sentinel, arbitrary leaf error with URL credentials)",
+			transport: errors.Join(joinedSentinel, errors.New("dial proxy "+origChildURL+" failed")),
+			wantCode:  svn.ErrRADAVRequestFailed,
+			wantCause: joinedSentinel,
+		},
+		{
+			name:      "*svn.Error with invalid proxy address Message",
+			transport: svn.NewError(svn.ErrAuthnNoProvider, "invalid proxy address \""+origChildURL+"\""),
+			wantCode:  svn.ErrAuthnNoProvider,
+			wantCause: svn.ErrAuthnNoProvider,
+		},
+		{
+			name:      "*svn.Error with Location parse Message",
+			transport: svn.NewError(svn.ErrAuthnNoProvider, "failed to parse Location header \""+origChildURL+"\": bad"),
+			wantCode:  svn.ErrAuthnNoProvider,
+			wantCause: svn.ErrAuthnNoProvider,
+		},
+		{
+			name:      "*svn.Error with arbitrary URL-bearing Message",
+			transport: svn.NewError(svn.ErrAuthnNoProvider, "dial proxy https://user:"+proxySecret+"@proxy.test/?token="+querySecret+" failed"),
+			wantCode:  svn.ErrAuthnNoProvider,
+			wantCause: svn.ErrAuthnNoProvider,
+		},
+		{
+			name:      "svn.Wrap with secret-bearing Message and ECONNREFUSED child",
+			transport: svn.Wrap(svn.ErrAuthnNoProvider, "proxy user:"+proxySecret+"@proxy.test", syscall.ECONNREFUSED),
+			wantCode:  svn.ErrAuthnNoProvider,
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
 			name:      "*certificateTrustError wrapping fmt.Errorf with secret URL",
 			transport: &certificateTrustError{cause: fmt.Errorf("proxy %s: %w", origChildURL, joinedSentinel), host: "missing.example.test"},
 			wantCode:  svn.ErrRADAVRequestFailed,
@@ -608,6 +683,17 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 			t.Fatalf("%s leaked secret in Error(): %v", customWrap.name, err)
 		}
 		assertNoSecretInChain(t, customWrap.name, err)
+	}
+
+	// Already-sanitized *svn.Error relocation/cycle messages must be preserved verbatim.
+	cleanRelocMsg := "Repository moved to 'https://alice:xxxxx@other.example:8443/moved'"
+	cleanRelocTr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, svn.NewError(svn.ErrRADAVRelocated, cleanRelocMsg)
+	})}}
+	resp, err = cleanRelocTr.request(t.Context(), http.MethodGet, "https://missing.example.test/svn/repo", nil, nil)
+	drainAndClose(resp)
+	if !errors.Is(err, svn.ErrRADAVRelocated) || err.Error() != cleanRelocMsg {
+		t.Fatalf("clean *svn.Error message = %q (%v), want %q", err.Error(), err, cleanRelocMsg)
 	}
 
 	// Wide multi-error exceeding maxSanitizedErrorNodes must still sanitize

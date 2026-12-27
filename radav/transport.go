@@ -458,7 +458,7 @@ func (transport *transport) installRedirectPolicy(client *http.Client) {
 		}
 		for _, prior := range via {
 			if prior.URL.String() == request.URL.String() {
-				return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("Redirect cycle detected for URL '%s'", request.URL))
+				return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("Redirect cycle detected for URL '%s'", ra.SanitizeURL(request.URL.String())))
 			}
 		}
 		request.Method = previous.Method
@@ -558,14 +558,18 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 }
 
 const (
-	maxSanitizedErrorDepth = 8
-	maxSanitizedErrorNodes = 64
-	locationParseErrPrefix = "failed to parse Location header "
-	invalidProxyAddrPrefix = "invalid proxy address "
-	urlErrorParseOp        = "parse"
+	maxSanitizedErrorDepth  = 8
+	maxSanitizedErrorNodes  = 64
+	locationParseErrPrefix  = "failed to parse Location header "
+	invalidProxyAddrPrefix  = "invalid proxy address "
+	invalidPortErrSubstring = "invalid port \""
+	urlErrorParseOp         = "parse"
 )
 
-var errTruncatedURLErrorChain = errors.New("nested URL error chain truncated")
+var (
+	errTruncatedURLErrorChain  = errors.New("nested URL error chain truncated")
+	errSanitizedTransportCause = errors.New("HTTP transport error")
+)
 
 type multiUnwrapper interface {
 	Unwrap() []error
@@ -651,11 +655,111 @@ func sanitizeURLNode(urlErr *url.Error, depth int, budget *int) (bool, error) {
 	return true, &cloned
 }
 
-func hasPotentialURLSecret(s string) bool {
-	return strings.Contains(s, "://") ||
-		strings.ContainsAny(s, "@?#") ||
-		strings.HasPrefix(s, invalidProxyAddrPrefix) ||
-		strings.HasPrefix(s, locationParseErrPrefix)
+func isDecimalDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isCleanHostPort(hostPort string) bool {
+	if hostPort == "" {
+		return false
+	}
+	if strings.HasPrefix(hostPort, "[") {
+		closeIdx := strings.IndexByte(hostPort, ']')
+		if closeIdx <= 1 {
+			return false
+		}
+		rest := hostPort[closeIdx+1:]
+		return rest == "" || (rest[0] == ':' && isDecimalDigits(rest[1:]))
+	}
+	host, port, hasColon := strings.Cut(hostPort, ":")
+	if host == "" {
+		return false
+	}
+	return !hasColon || isDecimalDigits(port)
+}
+
+func isValidSchemeToken(scheme string) bool {
+	if scheme == "" {
+		return false
+	}
+	for i := range len(scheme) {
+		b := scheme[i]
+		isAlpha := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && (b < '0' || b > '9') && b != '+' && b != '-' && b != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlreadySanitizedURLToken(tok string) bool {
+	trimmed := strings.TrimRight(tok, ",;)")
+	if len(trimmed) >= 2 && (trimmed[0] == '\'' || trimmed[0] == '"') {
+		trimmed = strings.TrimSuffix(trimmed, ":")
+	}
+	u := strings.Trim(trimmed, "'\"")
+	if u == "" || strings.ContainsAny(u, "?#") || ra.SanitizeURL(u) != u {
+		return false
+	}
+	scheme, rest, hasSep := strings.Cut(u, "://")
+	if !hasSep || !isValidSchemeToken(scheme) || strings.HasPrefix(rest, "/") {
+		return false
+	}
+	authPart, _, _ := strings.Cut(rest, "/")
+	if at := strings.LastIndexByte(authPart, '@'); at >= 0 {
+		if _, pass, hasColon := strings.Cut(authPart[:at], ":"); hasColon && pass != "xxxxx" {
+			return false
+		}
+		authPart = authPart[at+1:]
+	}
+	return isCleanHostPort(authPart)
+}
+
+func hasControlOrKnownParseLeak(s string) bool {
+	if strings.Contains(s, invalidProxyAddrPrefix) ||
+		strings.Contains(s, locationParseErrPrefix) ||
+		strings.Contains(s, invalidPortErrSubstring) {
+		return true
+	}
+	for i := range len(s) {
+		if s[i] < ' ' || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// isCleanDiagnosticMessage reports whether msg contains no URL query/fragment
+// tokens, control bytes, known proxy/redirect/port parse leaks, schemeless
+// userinfo, or unmasked URL credentials. Already-sanitized URL tokens (such as
+// "Repository moved to 'https://alice:xxxxx@other.example/moved'") are kept.
+func isCleanDiagnosticMessage(msg string) bool {
+	if hasControlOrKnownParseLeak(msg) {
+		return false
+	}
+	if !strings.Contains(msg, ":/") && !strings.ContainsAny(msg, "@?#") {
+		return true
+	}
+	if strings.ContainsAny(msg, "?#") {
+		return false
+	}
+	for tok := range strings.SplitSeq(msg, " ") {
+		if tok == "" || (!strings.Contains(tok, ":/") && strings.IndexByte(tok, '@') < 0) {
+			continue
+		}
+		if !isAlreadySanitizedURLToken(tok) {
+			return false
+		}
+	}
+	return true
 }
 
 func defaultSanitizedDNSErrText(isNotFound bool) string {
@@ -665,19 +769,25 @@ func defaultSanitizedDNSErrText(isNotFound bool) string {
 	return "DNS lookup failed"
 }
 
-func sanitizeLeafDNSNode(dnsErr *net.DNSError, sanName, sanServer string) (bool, error) {
-	sanErr := dnsErr.Err
-	if hasPotentialURLSecret(sanErr) {
-		sanErr = defaultSanitizedDNSErrText(dnsErr.IsNotFound)
+func sanitizeDNSField(raw, fallback string) string {
+	if raw == "" {
+		return ""
 	}
-	if sanErr == dnsErr.Err && sanName == dnsErr.Name && sanServer == dnsErr.Server {
-		return false, dnsErr
+	san := ra.SanitizeURL(raw)
+	if !isCleanDiagnosticMessage(san) {
+		return fallback
 	}
-	cloned := *dnsErr
-	cloned.Name = sanName
-	cloned.Server = sanServer
-	cloned.Err = sanErr
-	return true, &cloned
+	return san
+}
+
+func sanitizeDNSErrText(errText string, isNotFound bool) string {
+	if directErr := matchDirectMessageText(errText); directErr != nil {
+		return directErr.Message
+	}
+	if !isCleanDiagnosticMessage(errText) {
+		return defaultSanitizedDNSErrText(isNotFound)
+	}
+	return errText
 }
 
 // sanitizeDNSNode sanitizes net.DNSError's cached Err string alongside
@@ -685,20 +795,23 @@ func sanitizeLeafDNSNode(dnsErr *net.DNSError, sanName, sanServer string) (bool,
 // than UnwrapErr.Error(), and custom/DoH resolvers may cache URL-bearing error
 // strings or endpoint URLs there).
 func sanitizeDNSNode(dnsErr *net.DNSError, depth int, budget *int) (bool, error) {
-	sanName := ra.SanitizeURL(dnsErr.Name)
-	sanServer := ra.SanitizeURL(dnsErr.Server)
+	sanName := sanitizeDNSField(dnsErr.Name, "<redacted>")
+	sanServer := sanitizeDNSField(dnsErr.Server, "")
 	if dnsErr.UnwrapErr == nil {
-		return sanitizeLeafDNSNode(dnsErr, sanName, sanServer)
+		sanErr := sanitizeDNSErrText(dnsErr.Err, dnsErr.IsNotFound)
+		if sanErr == dnsErr.Err && sanName == dnsErr.Name && sanServer == dnsErr.Server {
+			return false, dnsErr
+		}
+		cloned := *dnsErr
+		cloned.Name = sanName
+		cloned.Server = sanServer
+		cloned.Err = sanErr
+		return true, &cloned
 	}
 	childChanged, sanChild := sanitizeErrorNode(dnsErr.UnwrapErr, depth+1, budget)
 	sanErr := errTruncatedURLErrorChain.Error()
 	if sanChild != nil {
-		sanErr = sanChild.Error()
-		if !childChanged && hasPotentialURLSecret(sanErr) {
-			sanErr = defaultSanitizedDNSErrText(dnsErr.IsNotFound)
-			sanChild = nil
-			childChanged = true
-		}
+		sanErr = sanitizeDNSErrText(sanChild.Error(), dnsErr.IsNotFound)
 	}
 	if !childChanged && sanErr == dnsErr.Err && sanName == dnsErr.Name && sanServer == dnsErr.Server {
 		return false, dnsErr
@@ -708,6 +821,37 @@ func sanitizeDNSNode(dnsErr *net.DNSError, depth int, budget *int) (bool, error)
 	cloned.Server = sanServer
 	cloned.UnwrapErr = sanChild
 	cloned.Err = sanErr
+	return true, &cloned
+}
+
+func sanitizeSVNMessage(msg string) (bool, string) {
+	if msg == "" {
+		return false, ""
+	}
+	if directErr := matchDirectMessageText(msg); directErr != nil {
+		return true, directErr.Message
+	}
+	if isCleanDiagnosticMessage(msg) {
+		return false, msg
+	}
+	return true, ""
+}
+
+func sanitizeSVNNode(svnErr *svn.Error, depth int, budget *int) (bool, error) {
+	msgChanged, sanMsg := sanitizeSVNMessage(svnErr.Message)
+	var (
+		childChanged bool
+		sanChild     error
+	)
+	if svnErr.Child != nil {
+		childChanged, sanChild = sanitizeErrorNode(svnErr.Child, depth+1, budget)
+	}
+	if !msgChanged && !childChanged {
+		return false, svnErr
+	}
+	cloned := *svnErr
+	cloned.Message = sanMsg
+	cloned.Child = sanChild
 	return true, &cloned
 }
 
@@ -777,16 +921,7 @@ func sanitizeErrorNode(err error, depth int, budget *int) (bool, error) {
 		return sanitizeMultiError(err, multi.Unwrap(), depth, budget)
 	}
 	if svnErr, ok := err.(*svn.Error); ok { //nolint:errorlint // inspecting current node on immediate unwrap walk
-		if svnErr.Child == nil {
-			return false, svnErr
-		}
-		changed, sanChild := sanitizeErrorNode(svnErr.Child, depth+1, budget)
-		if !changed {
-			return false, svnErr
-		}
-		cloned := *svnErr
-		cloned.Child = sanChild
-		return true, &cloned
+		return sanitizeSVNNode(svnErr, depth, budget)
 	}
 	if urlErr, ok := err.(*url.Error); ok { //nolint:errorlint // inspecting current node on immediate unwrap walk
 		return sanitizeURLNode(urlErr, depth, budget)
@@ -800,28 +935,43 @@ func sanitizeErrorNode(err error, depth int, budget *int) (bool, error) {
 	if directErr := matchDirectMessageError(err); directErr != nil {
 		return true, directErr
 	}
+	if !isCleanDiagnosticMessage(err.Error()) {
+		return true, errSanitizedTransportCause
+	}
 	return false, err
 }
 
-// matchDirectMessageError converts leaf/wrapper transport parse messages from
-// httpproxy ("invalid proxy address ...") or pre-CheckRedirect Location header
-// failures ("failed to parse Location header ...") into sanitized domain errors
-// without retaining raw ":password" port errors or pre-fragment-truncated URLs.
-func matchDirectMessageError(err error) error {
-	msg := err.Error()
-	if strings.HasPrefix(msg, invalidProxyAddrPrefix) {
+// matchDirectMessageText converts transport parse messages from httpproxy
+// ("invalid proxy address ..."), pre-CheckRedirect Location header failures
+// ("failed to parse Location header ..."), or flattened url.Parse port errors
+// ("invalid port \"...") into sanitized domain errors without retaining raw
+// ":password" port errors or pre-fragment-truncated URLs.
+func matchDirectMessageText(msg string) *svn.Error {
+	if strings.HasPrefix(msg, invalidProxyAddrPrefix) || strings.Contains(msg, invalidProxyAddrPrefix) {
 		return svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP proxy URL")
 	}
-	after, ok := strings.CutPrefix(msg, locationParseErrPrefix)
-	if !ok {
-		return nil
-	}
-	if quotedPrefix, quoteErr := strconv.QuotedPrefix(after); quoteErr == nil {
-		if rawLoc, unqErr := strconv.Unquote(quotedPrefix); unqErr == nil {
-			return svn.NewError(svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved to '%s'", ra.SanitizeURL(rawLoc)))
+	if after, ok := strings.CutPrefix(msg, locationParseErrPrefix); ok {
+		if quotedPrefix, quoteErr := strconv.QuotedPrefix(after); quoteErr == nil {
+			if rawLoc, unqErr := strconv.Unquote(quotedPrefix); unqErr == nil {
+				return svn.NewError(svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved to '%s'", ra.SanitizeURL(rawLoc)))
+			}
 		}
+		return svn.NewError(svn.ErrRADAVRelocated, "invalid HTTP redirect Location header")
 	}
-	return svn.NewError(svn.ErrRADAVRelocated, "invalid HTTP redirect Location header")
+	if strings.Contains(msg, locationParseErrPrefix) {
+		return svn.NewError(svn.ErrRADAVRelocated, "invalid HTTP redirect Location header")
+	}
+	if strings.Contains(msg, invalidPortErrSubstring) {
+		return svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP transport URL")
+	}
+	return nil
+}
+
+func matchDirectMessageError(err error) error {
+	if directErr := matchDirectMessageText(err.Error()); directErr != nil {
+		return directErr
+	}
+	return nil
 }
 
 const maxDrainBytes = 64 << 10
