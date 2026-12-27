@@ -64,9 +64,8 @@ func configureWithVerifier(file string, base dav.Handler, passwords string, veri
 		}
 	}
 	for _, rule := range cfg.Redirects {
-		if rule.Status != http.StatusMovedPermanently && rule.Status != http.StatusFound ||
-			!strings.HasPrefix(rule.From, "/") || !strings.HasPrefix(rule.To, "/") || strings.HasPrefix(rule.To, "//") {
-			return nil, errors.New("invalid redirect")
+		if err := validateRedirectRule(rule); err != nil {
+			return nil, err
 		}
 	}
 	return redirects(cfg.Redirects, next), nil
@@ -76,10 +75,13 @@ func mountLocation(loc location, base dav.Handler, hasAuth bool, verify func(str
 	if loc.Prefix == "" {
 		return errors.New("missing location prefix")
 	}
+	if _, err := validateMountPrefix(loc.Prefix); err != nil {
+		return err
+	}
 	if loc.Mode == "plain" {
 		return mount(loc.Prefix, http.HandlerFunc(plain))
 	}
-	if loc.Parent == "" || loc.Mode != "anonymous" && !hasAuth {
+	if strings.TrimSpace(loc.Parent) == "" || loc.Mode != "anonymous" && !hasAuth {
 		return fmt.Errorf("missing parent or password file for %s", loc.Prefix)
 	}
 	// Inherit base operational settings (Cache, RepCacheDriver, MaxRequestSize,
@@ -95,7 +97,10 @@ func mountLocation(loc location, base dav.Handler, hasAuth bool, verify func(str
 	if loc.AuthzFile != "" {
 		h.AuthzFile = loc.AuthzFile
 	}
-	if name, ok := strings.CutPrefix(h.AuthzFile, "^/"); ok && (name == "" || path.Clean("/"+name) != "/"+name) {
+	if err := validateAuthzPath(h.AuthzFile); err != nil {
+		return err
+	}
+	if name, ok := strings.CutPrefix(h.AuthzFile, repoAuthzPrefix); ok && path.Clean("/"+name) != "/"+name {
 		return errors.New("invalid repository authz path")
 	}
 	if h.AuthzFile == "" {
@@ -262,26 +267,51 @@ func parseCachedGroupFile(data []byte, digest [sha256.Size]byte) (map[string]map
 }
 
 func plain(w http.ResponseWriter, r *http.Request) {
-	if r.Method == "OPTIONS" {
-		w.Header().Set("Allow", "GET,POST,OPTIONS,HEAD,TRACE")
+	if r != nil && r.Method == http.MethodOptions {
+		w.Header().Set("Allow", plainAllowHeader)
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if r == nil {
+		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 		return
 	}
 	http.NotFound(w, r)
 }
 
+func serveRedirectMatch(w http.ResponseWriter, r *http.Request, rule redirect, suffix string) {
+	if hasEncodedSlash(r.URL.EscapedPath()) {
+		http.NotFound(w, r)
+		return
+	}
+	targetPath := rule.To + suffix
+	if !validRedirectHost(r.Host) || !isSafeRedirectTargetPath(targetPath) {
+		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return
+	}
+	u := url.URL{Scheme: "http", Host: r.Host, Path: targetPath, RawQuery: r.URL.RawQuery}
+	if r.TLS != nil {
+		u.Scheme = "https"
+	}
+	http.Redirect(w, r, u.String(), rule.Status)
+}
+
 func redirects(rules []redirect, next http.Handler) http.Handler {
+	if next == nil {
+		next = http.NotFoundHandler()
+	}
+	if len(rules) == 0 {
+		return next
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r == nil || r.URL == nil {
+			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+			return
+		}
 		for _, rule := range rules {
 			if suffix, ok := strings.CutPrefix(r.URL.Path, rule.From); ok {
-				if !validRedirectHost(r.Host) {
-					http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
-					return
-				}
-				u := url.URL{Scheme: "http", Host: r.Host, Path: rule.To + suffix, RawQuery: r.URL.RawQuery}
-				if r.TLS != nil {
-					u.Scheme = "https"
-				}
-				http.Redirect(w, r, u.String(), rule.Status)
+				serveRedirectMatch(w, r, rule, suffix)
 				return
 			}
 		}
@@ -289,13 +319,10 @@ func redirects(rules []redirect, next http.Handler) http.Handler {
 	})
 }
 
-// validRedirectHost rejects empty or malformed Host headers (e.g., userinfo,
-// path separators, whitespace, or control bytes) before constructing an
-// absolute Location header for Subversion clients.
+// validRedirectHost validates an HTTP Host header (RFC 9110 Section 7.2 /
+// RFC 3986 Section 3.2.2-3.2.3) with zero heap allocations, rejecting empty,
+// oversized, userinfo-bearing, slash-bearing, or non-decimal-port hosts before
+// constructing an absolute Location header for Subversion clients.
 func validRedirectHost(host string) bool {
-	if host == "" || strings.ContainsAny(host, "/\\@? \t\r\n") {
-		return false
-	}
-	parsed, err := url.Parse("http://" + host)
-	return err == nil && parsed.Host == host && parsed.User == nil && parsed.Path == "" && parsed.RawQuery == ""
+	return isValidHTTPAuthorityHost(host)
 }

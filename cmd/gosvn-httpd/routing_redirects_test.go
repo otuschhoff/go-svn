@@ -1,0 +1,193 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server/dav"
+)
+
+func TestMountPrefixValidationWildcardAndDuplicateGuards(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	repoPath := filepath.Join(dir, "repo")
+	if _, err := repos.Create(t.Context(), repoPath, repos.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Nil guards never panic.
+	if err := mountPrefix(nil, "/svn", http.NotFoundHandler()); err == nil {
+		t.Fatal("expected nil mux error")
+	}
+	if err := mountPrefix(http.NewServeMux(), "/svn", nil); err == nil {
+		t.Fatal("expected nil handler error")
+	}
+
+	// Malformed prefixes — including "//", Go 1.22+ ServeMux wildcards ("{x}",
+	// "{$}"), spaces, queries, fragments, backslashes, and traversals — must
+	// return clean errors instead of panicking in ServeMux.Handle.
+	for _, bad := range []string{
+		"//",
+		"//svn",
+		"svn",
+		"/svn//sub",
+		"/svn/../sub",
+		"/svn/.",
+		"/{wild}",
+		"/{bad",
+		"/svn/{repo}",
+		"/svn/{$}",
+		"/$bad",
+		"/svn /other",
+		"/svn?x=1",
+		"/svn#frag",
+		`/svn\sub`,
+		"/svn/\x00bad",
+		"/svn/\xff",
+	} {
+		if err := mountPrefix(http.NewServeMux(), bad, http.NotFoundHandler()); err == nil {
+			t.Errorf("mountPrefix(%q) = nil, want error", bad)
+		}
+		// Single-mount mode must validate MountPath identically!
+		opts := options{base: dav.Handler{RootPath: repoPath, MountPath: bad}}
+		if _, err := opts.handler(); err == nil {
+			t.Errorf("single-mount options.handler(MountPath=%q) = nil, want error", bad)
+		}
+	}
+
+	// Invalid ^/ authz path in single-mount mode is rejected upfront.
+	for _, badAuthz := range []string{"^/", "^/../secret", "^/a//b", "bad\npath"} {
+		opts := options{base: dav.Handler{RootPath: repoPath, AuthzFile: badAuthz}}
+		if _, err := opts.handler(); err == nil {
+			t.Errorf("single-mount options.handler(AuthzFile=%q) = nil, want error", badAuthz)
+		}
+	}
+
+	// Duplicate mounts across CLI flags (/svn vs /svn/, or "" vs "/") must
+	// return an error rather than panicking in http.ServeMux.Handle.
+	for _, dupOpts := range []options{
+		{
+			base:      dav.Handler{RootPath: repoPath, MountPath: "/svn"},
+			locations: []string{"/svn/=repo:" + repoPath},
+		},
+		{
+			base:      dav.Handler{RootPath: repoPath, MountPath: ""},
+			locations: []string{"/=repo:" + repoPath},
+		},
+		{
+			locations: []string{"/a=repo:" + repoPath, "/a=parent:" + dir},
+		},
+	} {
+		if _, err := dupOpts.handler(); err == nil {
+			t.Fatalf("duplicate mount options (%+v) = nil, want duplicate mount error", dupOpts)
+		}
+	}
+
+	// Malformed --location specs (missing '=', missing ':', whitespace dir) fail cleanly.
+	for _, badSpec := range []string{
+		"/svn",
+		"/svn=repo",
+		"/svn=repo:   ",
+		"svn=repo:" + repoPath,
+		"/{wild}=repo:" + repoPath,
+	} {
+		if _, err := parseLocation(dav.Handler{}, badSpec); err == nil {
+			t.Errorf("parseLocation(%q) = nil, want error", badSpec)
+		}
+	}
+}
+
+func TestRedirects307And308EncodedSlashesOpenRedirectAndPlainOptions(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// 1. 307 and 308 redirects preserve path suffix, query, and TLS scheme,
+	//    while len(rules) == 0 bypasses wrapper allocation.
+	sentinel := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	})
+	if got := redirects(nil, sentinel); got == nil {
+		t.Fatal("redirects(nil, sentinel) returned nil")
+	}
+
+	cfg307 := filepath.Join(dir, "redir307.json")
+	if err := os.WriteFile(cfg307, []byte(`{
+		"Redirects": [
+			{"From": "/v1/", "To": "/v2/", "Status": 307},
+			{"From": "/perm/", "To": "/", "Status": 308}
+		]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, err := configure(cfg307, dav.Handler{}, "", func(string, http.Handler) error { return nil }, sentinel)
+	if err != nil {
+		t.Fatalf("configure 307/308 redirects: %v", err)
+	}
+
+	r307 := httptest.NewRequest("PROPFIND", "https://[::1]:8443/v1/repo/trunk?p=1", nil)
+	w307 := httptest.NewRecorder()
+	h.ServeHTTP(w307, r307)
+	if w307.Code != http.StatusTemporaryRedirect || w307.Header().Get("Location") != "https://[::1]:8443/v2/repo/trunk?p=1" {
+		t.Fatalf("307 redirect = (%d, %q)", w307.Code, w307.Header().Get("Location"))
+	}
+
+	// Open-redirect guard when To="/" and request suffix begins with "/"
+	// ("/perm//evil.example/repo" -> would otherwise form "//evil.example/repo")!
+	rOpen := httptest.NewRequest(http.MethodGet, "http://example.org/perm//evil.example/repo", nil)
+	wOpen := httptest.NewRecorder()
+	h.ServeHTTP(wOpen, rOpen)
+	if wOpen.Code != http.StatusBadRequest {
+		t.Fatalf("protocol-relative suffix redirect = %d (%q), want 400", wOpen.Code, wOpen.Header().Get("Location"))
+	}
+
+	// Encoded slash (%2f / %2F) under redirect prefix returns 404 (AllowEncodedSlashes Off).
+	for _, esc := range []string{"/v1/repo%2ftrunk", "/v1/repo%2Ftrunk"} {
+		rEsc := httptest.NewRequest(http.MethodGet, "http://example.org"+esc, nil)
+		wEsc := httptest.NewRecorder()
+		h.ServeHTTP(wEsc, rEsc)
+		if wEsc.Code != http.StatusNotFound {
+			t.Fatalf("encoded slash %q status = %d, want 404", esc, wEsc.Code)
+		}
+	}
+
+	// Invalid redirect rules in JSON config are rejected at startup.
+	for _, badRule := range []string{
+		`{"Redirects":[{"From":"/a/","To":"/b/","Status":200}]}`,
+		`{"Redirects":[{"From":"//a/","To":"/b/","Status":301}]}`,
+		`{"Redirects":[{"From":"/a/../b","To":"/c/","Status":301}]}`,
+		`{"Redirects":[{"From":"/a/","To":"/b?x=1","Status":301}]}`,
+		`{"Redirects":[{"From":"/a/","To":"/b#frag","Status":301}]}`,
+		`{"Redirects":[{"From":"/a/","To":"/b\n","Status":301}]}`,
+	} {
+		badFile := filepath.Join(t.TempDir(), "bad.json")
+		if err := os.WriteFile(badFile, []byte(badRule), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := configure(badFile, dav.Handler{}, "", func(string, http.Handler) error { return nil }, sentinel); err == nil {
+			t.Fatalf("configure(%s) = nil, want error", badRule)
+		}
+	}
+
+	// Valid and invalid Host headers in validRedirectHost.
+	for _, goodHost := range []string{"example.org", "example.org:8080", "127.0.0.1:18080", "[::1]", "[::1]:8443"} {
+		if !validRedirectHost(goodHost) {
+			t.Errorf("validRedirectHost(%q) = false, want true", goodHost)
+		}
+	}
+	for _, badHost := range []string{"", ":8080", "example.org:abc", "[::1", "[::1]extra", "[fe80::1%25eth0]", "example.org#frag", "user:pw@example.org"} {
+		if validRedirectHost(badHost) {
+			t.Errorf("validRedirectHost(%q) = true, want false", badHost)
+		}
+	}
+
+	// plain handler explicitly writes 200 OK and Content-Length: 0 on OPTIONS.
+	wPlain := httptest.NewRecorder()
+	plain(wPlain, httptest.NewRequest(http.MethodOptions, "/web", nil))
+	if wPlain.Code != http.StatusOK || wPlain.Header().Get("Allow") != plainAllowHeader || wPlain.Header().Get("Content-Length") != "0" {
+		t.Fatalf("plain OPTIONS = (%d, %v)", wPlain.Code, wPlain.Header())
+	}
+}

@@ -113,6 +113,12 @@ func (o *options) handler() (http.Handler, error) {
 	if err := o.checkRepositories(); err != nil {
 		return nil, err
 	}
+	if _, err := validateMountPrefix(o.base.MountPath); err != nil {
+		return nil, err
+	}
+	if err := validateAuthzPath(o.base.AuthzFile); err != nil {
+		return nil, err
+	}
 	o.base.MaxRequestSize = int64(o.maxRequestMiB << mibShift) //nolint:gosec // checkRepositories limits the value.
 	var passwords string
 	var verify func(string, string) bool
@@ -137,7 +143,10 @@ func (o *options) handler() (http.Handler, error) {
 
 func (o *options) multiHandler(passwords string, verify func(string, string) bool, wrap func(dav.Handler) http.Handler) (http.Handler, error) {
 	mux := http.NewServeMux()
-	mount := func(prefix string, next http.Handler) error { return mountPrefix(mux, prefix, next) }
+	seen := make(map[string]struct{})
+	mount := func(prefix string, next http.Handler) error {
+		return mountUniquePrefix(mux, seen, prefix, next)
+	}
 	if o.base.RootPath != "" || o.base.ParentPath != "" {
 		if err := mount(o.base.MountPath, wrap(o.base)); err != nil {
 			return nil, err
@@ -159,11 +168,27 @@ func (o *options) multiHandler(passwords string, verify func(string, string) boo
 }
 
 func mountPrefix(mux *http.ServeMux, prefix string, next http.Handler) error {
-	prefix = strings.TrimSuffix(prefix, "/")
-	if prefix != "" && (!strings.HasPrefix(prefix, "/") || path.Clean(prefix) != prefix) {
+	return mountUniquePrefix(mux, nil, prefix, next)
+}
+
+func mountUniquePrefix(mux *http.ServeMux, seen map[string]struct{}, prefix string, next http.Handler) error {
+	if mux == nil || next == nil {
+		return errors.New("nil mux or handler")
+	}
+	clean, err := validateMountPrefix(prefix)
+	if err != nil {
+		return err
+	}
+	if clean != "" && path.Clean(clean) != clean {
 		return fmt.Errorf("invalid mount %q", prefix)
 	}
-	pattern := (&url.URL{Path: prefix}).EscapedPath()
+	if seen != nil {
+		if _, dup := seen[clean]; dup {
+			return fmt.Errorf("duplicate mount %q", prefix)
+		}
+		seen[clean] = struct{}{}
+	}
+	pattern := (&url.URL{Path: clean}).EscapedPath()
 	if pattern != "" {
 		mux.Handle(pattern, next)
 	}
@@ -173,13 +198,16 @@ func mountPrefix(mux *http.ServeMux, prefix string, next http.Handler) error {
 
 // parseLocation applies a --location value to a copy of base.
 func parseLocation(base dav.Handler, spec string) (dav.Handler, error) {
-	prefix, target, _ := strings.Cut(spec, "=")
-	kind, dir, _ := strings.Cut(target, ":")
-	if prefix == "" || dir == "" || (kind != "repo" && kind != "parent") {
+	prefix, target, hasEq := strings.Cut(spec, "=")
+	kind, dir, hasColon := strings.Cut(target, ":")
+	if !hasEq || !hasColon || prefix == "" || strings.TrimSpace(dir) == "" || (kind != locationKindRepo && kind != locationKindParent) {
 		return dav.Handler{}, fmt.Errorf("invalid location %q", spec)
 	}
+	if _, err := validateMountPrefix(prefix); err != nil {
+		return dav.Handler{}, fmt.Errorf("invalid location %q: %w", spec, err)
+	}
 	base.MountPath, base.RootPath, base.ParentPath = prefix, "", ""
-	if kind == "repo" {
+	if kind == locationKindRepo {
 		base.RootPath = dir
 	} else {
 		base.ParentPath = dir
