@@ -1,9 +1,11 @@
 package dav
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,12 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/conformance"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
 func TestControlInTarget(t *testing.T) {
@@ -370,6 +374,250 @@ func TestLockEdgeCases(t *testing.T) {
 		if !strings.Contains(gotTimed, `<ns0:owner xmlns:ns0="DAV:">raw</ns0:owner>`) ||
 			!strings.Contains(gotTimed, "<D:timeout>Second-") {
 			t.Fatalf("unexpected timed activeLock XML:\n%s", gotTimed)
+		}
+	})
+}
+
+func TestOversizedPropertyTagNamesAndLargeValuesEndToEnd(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "repo")
+	repo, err := repos.Create(ctx, dir, repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, repo)
+	testutil.InstallAcceptingHook(t, dir, "pre-revprop-change")
+
+	handler := &Handler{
+		RootPath:  dir,
+		MountPath: "/repo",
+		User:      func(*http.Request) string { return "alice" },
+	}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	sess, _, err := ra.Open(ctx, srv.URL+"/repo", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, sess)
+
+	// Build >128 KiB (> 2 * MaxPropertyDecoderTagBytes) mergeinfo and binary
+	// property values to prove the 64 KiB cap applies only to XML tag names.
+	var mergeBuf strings.Builder
+	for i := range 5000 {
+		fmt.Fprintf(&mergeBuf, "/branches/feature-%04d:1-10\n", i)
+	}
+	largeMergeinfo := []byte(mergeBuf.String())
+	if len(largeMergeinfo) <= 2*davxml.MaxPropertyDecoderTagBytes {
+		t.Fatalf("largeMergeinfo len = %d, want > %d", len(largeMergeinfo), 2*davxml.MaxPropertyDecoderTagBytes)
+	}
+	largeBinary := bytes.Repeat([]byte{0x00, 0x01, 0xfe, 0xff, 'x', 'y', 'z', '\n'}, 17000) // ~136 KiB
+
+	overlongRawName := strings.Repeat("a", davxml.MaxPropertyDecoderTagBytes)
+	overlongColonName := "a" + strings.Repeat(":a", 5000)
+	overlongEscMarkerName := strings.Repeat("__svn_esc", 5500)
+
+	t.Run("large >64 KiB property values round-trip over radav and server/dav", func(t *testing.T) {
+		ed, edErr := sess.GetCommitEditor(ctx, svn.Props{"svn:log": []byte("large prop values")}, nil, false, nil)
+		if edErr != nil {
+			t.Fatal(edErr)
+		}
+		rootDir, openErr := ed.OpenRoot(ctx, 0)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		fileEd, addErr := rootDir.AddFile(ctx, "file.txt", nil)
+		if addErr != nil {
+			t.Fatal(addErr)
+		}
+		if propErr := fileEd.ChangeProp(ctx, "svn:mergeinfo", largeMergeinfo); propErr != nil {
+			t.Fatal(propErr)
+		}
+		if propErr := fileEd.ChangeProp(ctx, "large:binary:payload", largeBinary); propErr != nil {
+			t.Fatal(propErr)
+		}
+		wh, deltaErr := fileEd.ApplyTextDelta(ctx, nil)
+		if deltaErr != nil {
+			t.Fatal(deltaErr)
+		}
+		if _, sendErr := delta.SendContents([]byte("hello\n"), wh); sendErr != nil {
+			t.Fatal(sendErr)
+		}
+		if closeErr := fileEd.Close(ctx, nil); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if closeErr := rootDir.Close(ctx); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if closeErr := ed.CloseEdit(ctx); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+
+		if revErr := sess.ChangeRevProp(ctx, 1, "large:rev:prop", largeMergeinfo, nil, false); revErr != nil {
+			t.Fatalf("ChangeRevProp(128 KiB value) failed: %v", revErr)
+		}
+
+		_, gotFileProps, getErr := sess.GetFile(ctx, "file.txt", 1, io.Discard, true)
+		if getErr != nil {
+			t.Fatalf("GetFile with >128 KiB property values failed: %v", getErr)
+		}
+		if !bytes.Equal(gotFileProps["svn:mergeinfo"], largeMergeinfo) || !bytes.Equal(gotFileProps["large:binary:payload"], largeBinary) {
+			t.Fatalf("GetFile large property value mismatch: mergeinfo=%d binary=%d", len(gotFileProps["svn:mergeinfo"]), len(gotFileProps["large:binary:payload"]))
+		}
+
+		gotRevProps, revPropsErr := sess.RevProps(ctx, 1)
+		if revPropsErr != nil || !bytes.Equal(gotRevProps["large:rev:prop"], largeMergeinfo) {
+			t.Fatalf("RevProps(128 KiB value) err=%v len=%d", revPropsErr, len(gotRevProps["large:rev:prop"]))
+		}
+	})
+
+	t.Run("PROPPATCH rejects >64 KiB raw and colon-expanded property names", func(t *testing.T) {
+		for _, badName := range []string{overlongRawName, overlongColonName, overlongEscMarkerName} {
+			if clientErr := sess.ChangeRevProp(ctx, 1, badName, []byte("v"), nil, false); !errors.Is(clientErr, svn.ErrBadPropertyValue) {
+				t.Fatalf("radav ChangeRevProp(len=%d) = %v, want ErrBadPropertyValue", len(badName), clientErr)
+			}
+			body := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:set><D:prop><C:` + badName + `>v</C:` + badName + `></D:prop></D:set></D:propertyupdate>`
+			req := httptest.NewRequest("PROPPATCH", "/repo/!svn/rev/1", strings.NewReader(body))
+			req.Header.Set("Content-Type", xmlType)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("server/dav PROPPATCH(len=%d) status = %d, want 400", len(badName), w.Code)
+			}
+		}
+		gotRevProps, revErr := sess.RevProps(ctx, 1)
+		if revErr != nil {
+			t.Fatal(revErr)
+		}
+		for _, badName := range []string{overlongRawName, overlongColonName, overlongEscMarkerName} {
+			if _, exists := gotRevProps[badName]; exists {
+				t.Fatalf("rejected PROPPATCH persisted oversized property len=%d", len(badName))
+			}
+		}
+	})
+
+	t.Run("out-of-band >64 KiB XML-valid property names are omitted in PROPFIND without breaking readback", func(t *testing.T) {
+		// 1) Out-of-band skel transaction properties via POST /repo/!svn/me (create-txn-with-props).
+		skelPayload, skelErr := skel.NewList(
+			skel.NewString("create-txn-with-props"),
+			skel.PropsToProplist(svn.Props{
+				"svn:log":         []byte("skel-txn"),
+				"keep:valid:prop": []byte("kept-skel-val"),
+				overlongRawName:   []byte("omit-raw"),
+				overlongColonName: []byte("omit-colon"),
+			}),
+		).MarshalBinary()
+		if skelErr != nil {
+			t.Fatal(skelErr)
+		}
+		postReq := httptest.NewRequest(http.MethodPost, "/repo/!svn/me", bytes.NewReader(skelPayload))
+		postReq.Header.Set("Content-Type", "application/vnd.svn-skel")
+		postResp := httptest.NewRecorder()
+		handler.ServeHTTP(postResp, postReq)
+		if postResp.Code != http.StatusCreated {
+			t.Fatalf("create-txn-with-props status = %d, want 201: %s", postResp.Code, postResp.Body.String())
+		}
+		txnName := postResp.Header().Get("SVN-Txn-Name")
+
+		pfReq := httptest.NewRequest("PROPFIND", "/repo/!svn/txn/"+txnName, strings.NewReader(`<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`))
+		pfReq.Header.Set("Depth", "0")
+		pfReq.Header.Set("Content-Type", xmlType)
+		pfResp := httptest.NewRecorder()
+		handler.ServeHTTP(pfResp, pfReq)
+		if pfResp.Code != http.StatusMultiStatus {
+			t.Fatalf("txn allprop PROPFIND status = %d, want 207", pfResp.Code)
+		}
+		var pfDoc struct {
+			Prop struct {
+				Items []struct {
+					XMLName xml.Name
+					Text    string `xml:",chardata"`
+				} `xml:",any"`
+			} `xml:"response>propstat>prop"`
+		}
+		if decErr := davxml.PropertyDecoder(pfResp.Body.Bytes()).Decode(&pfDoc); decErr != nil {
+			t.Fatalf("PropertyDecoder on txn allprop failed: %v", decErr)
+		}
+		decodedTxnProps := make(map[string]string, len(pfDoc.Prop.Items))
+		for _, item := range pfDoc.Prop.Items {
+			if name := davxml.PropertyName(item.XMLName); name != "" {
+				decodedTxnProps[name] = item.Text
+			}
+		}
+		if decodedTxnProps["keep:valid:prop"] != "kept-skel-val" || decodedTxnProps["svn:log"] != "skel-txn" {
+			t.Fatalf("expected valid txn props preserved, got %v", decodedTxnProps)
+		}
+		if _, leakedRaw := decodedTxnProps[overlongRawName]; leakedRaw {
+			t.Fatal("overlong raw property name was unexpectedly emitted")
+		}
+		if _, leakedColon := decodedTxnProps[overlongColonName]; leakedColon {
+			t.Fatal("overlong colon-expanded property name was unexpectedly emitted")
+		}
+
+		// 2) Out-of-band FSFS commit storing >64 KiB XML-valid property names on both a
+		//    committed node (/file.txt) and revision 2: radav GetFile, GetDir, and RevProps
+		//    must all succeed without 500 or ErrPropertyTagTooLarge.
+		txn, beginErr := repo.BeginTxnForCommit(ctx, repos.CommitOptions{
+			Properties: svn.Props{
+				"svn:log":          []byte("out-of-band fs commit"),
+				"visible:rev:prop": []byte("rev-ok"),
+				overlongRawName:    []byte("rev-omit-raw"),
+				overlongColonName:  []byte("rev-omit-colon"),
+			},
+		})
+		if beginErr != nil {
+			t.Fatal(beginErr)
+		}
+		txnRoot, rootErr := txn.Root(ctx)
+		if rootErr != nil {
+			t.Fatal(rootErr)
+		}
+		for k, v := range map[string][]byte{
+			"visible:node:prop": []byte("node-ok"),
+			overlongRawName:     []byte("node-omit-raw"),
+			overlongColonName:   []byte("node-omit-colon"),
+		} {
+			if chErr := txnRoot.ChangeNodeProp(ctx, "/file.txt", k, v); chErr != nil {
+				t.Fatal(chErr)
+			}
+		}
+		commitInfo, commitErr := repo.CommitTxn(ctx, txn, repos.CommitOptions{})
+		if commitErr != nil || commitInfo.Revision != 2 {
+			t.Fatalf("CommitTxn info=%+v err=%v", commitInfo, commitErr)
+		}
+
+		_, nodeProps, getErr := sess.GetFile(ctx, "file.txt", 2, io.Discard, true)
+		if getErr != nil {
+			t.Fatalf("radav GetFile on rev 2 failed: %v", getErr)
+		}
+		if string(nodeProps["visible:node:prop"]) != "node-ok" || !bytes.Equal(nodeProps["svn:mergeinfo"], largeMergeinfo) {
+			t.Fatalf("radav GetFile omitted valid sibling properties: visible=%q mergeinfoLen=%d", nodeProps["visible:node:prop"], len(nodeProps["svn:mergeinfo"]))
+		}
+		if _, hasRaw := nodeProps[overlongRawName]; hasRaw {
+			t.Fatal("overlong raw node prop unexpectedly returned over DAV")
+		}
+		if _, hasColon := nodeProps[overlongColonName]; hasColon {
+			t.Fatal("overlong colon node prop unexpectedly returned over DAV")
+		}
+
+		_, _, dirProps, dirErr := sess.GetDir(ctx, "", 2, svn.DirentAll)
+		if dirErr != nil || dirProps == nil {
+			t.Fatalf("radav GetDir on rev 2 failed: %v", dirErr)
+		}
+
+		rev2Props, rev2Err := sess.RevProps(ctx, 2)
+		if rev2Err != nil {
+			t.Fatalf("radav RevProps on rev 2 failed: %v", rev2Err)
+		}
+		if string(rev2Props["visible:rev:prop"]) != "rev-ok" {
+			t.Fatalf("radav RevProps visible:rev:prop = %q, want rev-ok", rev2Props["visible:rev:prop"])
+		}
+		if _, hasRaw := rev2Props[overlongRawName]; hasRaw {
+			t.Fatal("overlong raw revprop unexpectedly returned over DAV")
+		}
+		if _, hasColon := rev2Props[overlongColonName]; hasColon {
+			t.Fatal("overlong colon revprop unexpectedly returned over DAV")
 		}
 	})
 }

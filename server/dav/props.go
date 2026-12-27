@@ -550,7 +550,8 @@ func (q *request) collectDeadAndCommonProps(pc *propCollector) {
 		// by davxml.PropertyDecoder (ErrPropertyTagTooLarge) and Expat token
 		// limits would be exceeded, whereas if PROPFIND were failed with an
 		// error, read access to the resource would be denied by a single
-		// out-of-band skel key (see TestTxnPropNames).
+		// out-of-band skel key (see TestTxnPropNames and
+		// TestOversizedPropertyTagNamesAndLargeValuesEndToEnd).
 		if !safePropTag(wire.Local) {
 			continue
 		}
