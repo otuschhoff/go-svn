@@ -16,7 +16,6 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/spillbuf"
-	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
@@ -344,11 +343,8 @@ func (directory *commitDir) OpenDirectory(_ context.Context, name string, revisi
 }
 
 func validDAVPropertyName(name string) error {
-	if !props.ValidPropertyName(name) {
-		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid property name %q", name))
-	}
 	wire := davxml.WireName(name)
-	if wire.Local == "" || wire.Local[0] == ':' || !props.ValidPropertyName(wire.Local) {
+	if name == "" || !davxml.ValidPropertyTag(wire.Local) {
 		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid property name %q", name))
 	}
 	return nil

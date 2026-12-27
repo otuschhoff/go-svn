@@ -190,22 +190,25 @@ func normalizeURLPath(escapedPath string) (string, bool) {
 	return trimmed, true
 }
 
+func illegalRepositoryURL(rawURL string) error {
+	return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", ra.RedactURL(rawURL)))
+}
+
 func (session *Session) repositoryRelpath(rawURL string) (string, error) {
-	redacted := ra.RedactURL(rawURL)
 	// Reject raw '?' or '#' on the unparsed URL too because url.Parse drops a
 	// trailing empty '#' and leaves RawQuery empty on a trailing bare '?'.
 	if strings.ContainsAny(rawURL, "?#") {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
+		return "", illegalRepositoryURL(rawURL)
 	}
 	parsed, err := url.Parse(rawURL)
 	root, rootErr := url.Parse(session.info.RepositoryRoot)
 	if err != nil || rootErr != nil || canonicalOrigin(parsed) == "" || canonicalOrigin(parsed) != canonicalOrigin(root) || parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
+		return "", illegalRepositoryURL(rawURL)
 	}
 	trimmedRoot, rootOK := normalizeURLPath(root.EscapedPath())
 	trimmedPath, pathOK := normalizeURLPath(parsed.EscapedPath())
 	if !rootOK || !pathOK {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
+		return "", illegalRepositoryURL(rawURL)
 	}
 	switch {
 	case trimmedPath == trimmedRoot:
@@ -213,7 +216,7 @@ func (session *Session) repositoryRelpath(rawURL string) (string, error) {
 	case strings.HasPrefix(trimmedPath, trimmedRoot+"/"):
 		return trimmedPath[len(trimmedRoot)+1:], nil
 	default:
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", redacted))
+		return "", illegalRepositoryURL(rawURL)
 	}
 }
 
@@ -393,9 +396,9 @@ func extractDirChildName(href, parentPath string) (string, bool, error) {
 		return "", false, malformed("invalid PROPFIND href %q", ra.RedactURL(trimmedHref))
 	}
 	escaped := parsed.EscapedPath()
-	// Reject percent-encoded slashes ("%2f" / "%2F") so a single path segment
-	// cannot decode into a multi-segment path.
-	if strings.Contains(strings.ToLower(escaped), "%2f") {
+	// Reject percent-encoded slashes ("%2f" / "%2F") without allocating a
+	// lowercased copy so a single path segment cannot decode into multiple segments.
+	if strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%2F") {
 		return "", false, malformed("PROPFIND href contains encoded slash")
 	}
 	hrefPath, ok := normalizeURLPath(escaped)

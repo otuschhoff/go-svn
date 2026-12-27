@@ -25,4 +25,12 @@ func TestWireZeroAllocs(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("PropertyName custom without escape allocated %.1f objects, want 0", allocs)
 	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !ValidPropertyTag("org:team:owner") || ValidPropertyTag("foo:1bar") {
+			t.Fatal("unexpected ValidPropertyTag result")
+		}
+	}); allocs != 0 {
+		t.Fatalf("ValidPropertyTag ASCII allocated %.1f objects, want 0", allocs)
+	}
 }

@@ -145,7 +145,8 @@ func skipSpecialMarkup(afterLT []byte) int {
 
 // scanTagColons inspects an XML start or end tag name immediately following '<'
 // and returns (colonsInValidSegments, consumedBytes). Each colon-delimited
-// segment must begin with an XML NameStartChar ([A-Za-z_]).
+// segment must begin with an ASCII XML NameStartChar ([A-Za-z_]) or a
+// multi-byte UTF-8 byte (>= utf8.RuneSelf, validated downstream by encoding/xml).
 func scanTagColons(afterLT []byte) (int, int) {
 	pos := 0
 	if len(afterLT) > 0 && afterLT[0] == '/' {
@@ -216,9 +217,9 @@ func hasTagNeedingEscape(body []byte) bool {
 }
 
 // colonEscapeReader streams XML while reversibly rewriting extra colons (":" ->
-// "__svn_esc_c__") and literal escape prefixes ("__svn_esc_" -> "__svn_esc_e_")
-// in element local names after the namespace prefix with O(1) memory and a hard
-// output byte ceiling (maxOut), leaving comments, CDATA, PIs, and text intact.
+// "__svn_esc_c__") and literal escape prefixes ("__svn_esc" -> "__svn_esc_e__")
+// in element local names with O(1) memory and a hard output byte ceiling
+// (maxOut), leaving comments, CDATA, PIs, and element text intact.
 type colonEscapeReader struct {
 	src         []byte
 	passthrough int
@@ -262,7 +263,7 @@ func (r *colonEscapeReader) stepTagLocal(dst []byte) (int, error) {
 	}
 	// r.src[0] is guaranteed to be a literal byte; bound the lookahead to
 	// len(dst) and stop before the next ':' or '_' so small Read buffers stay O(N)
-	// and never split a potential "__svn_esc_" prefix prematurely.
+	// and never split a potential "__svn_esc" prefix prematurely.
 	window := r.src[:min(r.inTagRest, len(dst))]
 	span := window
 	if stop := bytes.IndexAny(window[1:], ":_"); stop >= 0 {
@@ -397,6 +398,61 @@ func UnescapeLocal(local string) string {
 			return out.String()
 		}
 	}
+}
+
+// ValidPropertyTag reports whether local can be emitted verbatim after a DAV
+// namespace prefix (e.g. "<C:" + local + ">") and round-tripped losslessly
+// through PropertyDecoder + encoding/xml.
+//
+// Every colon-separated segment must be a non-empty XML 1.0 NCName (ASCII
+// [A-Za-z_][A-Za-z0-9_.-]* on the zero-allocation fast path, or a valid UTF-8
+// Unicode XML NCName verified by encoding/xml). Empty segments ("foo::bar",
+// ":foo", "foo:") and segments starting with digits, '-', or '.' ("foo:1bar")
+// are rejected because PropertyDecoder cannot repair them.
+func ValidPropertyTag(local string) bool {
+	if local == "" {
+		return false
+	}
+	for seg := range strings.SplitSeq(local, ":") {
+		if !validNCNameSegment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIXMLNameStart(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_'
+}
+
+func isASCIIXMLNameChar(b byte) bool {
+	return isASCIIXMLNameStart(b) || b >= '0' && b <= '9' || b == '.' || b == '-'
+}
+
+func validNCNameSegment(seg string) bool {
+	if seg == "" {
+		return false
+	}
+	hasNonASCII := false
+	for i := range len(seg) {
+		b := seg[i]
+		if b >= utf8.RuneSelf {
+			hasNonASCII = true
+			continue
+		}
+		if i == 0 && !isASCIIXMLNameStart(b) || i > 0 && !isASCIIXMLNameChar(b) {
+			return false
+		}
+	}
+	if !hasNonASCII {
+		return true
+	}
+	if !utf8.ValidString(seg) {
+		return false
+	}
+	token, err := xml.NewDecoder(strings.NewReader("<" + seg + "/>")).RawToken()
+	start, ok := token.(xml.StartElement)
+	return err == nil && ok && start.Name.Space == "" && start.Name.Local == seg && len(start.Attr) == 0
 }
 
 // PropertyName reverses WireName after PropertyDecoder, ignoring live properties.

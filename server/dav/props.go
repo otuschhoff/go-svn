@@ -206,40 +206,10 @@ func encoded(v []byte, prefix string) (string, string) {
 }
 
 // posts/create_txn.c:84-99 accepts skel keys verbatim. deadprops.c:404-444,654-676
-// prints them directly as tags. Preserve Apache's extra colons but never emit markup.
+// prints them directly as tags. Preserve Apache's extra colons (both ASCII and
+// Unicode XML NCNames) while never emitting unparseable XML markup.
 func safePropTag(local string) bool {
-	if local == "" {
-		return false
-	}
-	hasNonASCII := false
-	for i := range len(local) {
-		c := local[i]
-		if c >= 0x80 {
-			hasNonASCII = true
-			break
-		}
-		if !isPropTagByte(c, i == 0) {
-			return false
-		}
-	}
-	if !hasNonASCII {
-		return true
-	}
-	name := strings.ReplaceAll(local, ":", "_")
-	token, err := xml.NewDecoder(strings.NewReader("<" + name + "/>")).RawToken()
-	start, ok := token.(xml.StartElement)
-	return err == nil && ok && start.Name.Local == name
-}
-
-func isPropTagByte(c byte, first bool) bool {
-	switch {
-	case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c == '_', c == ':':
-		return true
-	case c >= '0' && c <= '9', c == '.', c == '-':
-		return !first
-	default:
-		return false
-	}
+	return davxml.ValidPropertyTag(local)
 }
 
 // mod_dav_svn/liveprops.c:87-115, between mod_dav's resource type and lock properties.

@@ -179,6 +179,17 @@ func TestPropertyDecoderReversibleLiteralMarkerNonCollision(t *testing.T) {
 	if got := UnescapeLocal("foo__svn_esc_e___c__bar"); got != "foo__svn_esc_c__bar" {
 		t.Fatalf("UnescapeLocal = %q, want %q", got, "foo__svn_esc_c__bar")
 	}
+
+	for _, validTag := range []string{"eol-style", "matrix:root", "a:b:c", "über", "über:café", "_lead:ok-1.2"} {
+		if !ValidPropertyTag(validTag) {
+			t.Errorf("ValidPropertyTag(%q) = false, want true", validTag)
+		}
+	}
+	for _, invalidTag := range []string{"", ":lead", "trail:", "foo::bar", "foo:1bar", "foo:-bar", "foo:.bar", "1bad", "·bad", "foo:·bad", "bad/slash", "\xff"} {
+		if ValidPropertyTag(invalidTag) {
+			t.Errorf("ValidPropertyTag(%q) = true, want false", invalidTag)
+		}
+	}
 }
 
 func TestPropertyDecoderUnicodeAndDefaultNamespaceEquivalence(t *testing.T) {

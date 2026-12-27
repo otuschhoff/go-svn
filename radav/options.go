@@ -126,16 +126,15 @@ func resolveURL(base, reference string) (string, error) {
 		// Never wrap *url.Error with %w: url.Error.URL holds the unredacted input.
 		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV base URL %q", ra.RedactURL(base)))
 	}
-	redactedRef := ra.RedactURL(reference)
 	referenceURL, err := url.Parse(reference)
 	if err != nil || referenceURL.Opaque != "" || referenceURL.Fragment != "" || strings.Contains(reference, "#") {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", redactedRef))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.RedactURL(reference)))
 	}
 	referenceURL.User = nil
 	resolved := baseURL.ResolveReference(referenceURL)
 	baseOrigin := canonicalOrigin(baseURL)
 	if baseOrigin == "" || canonicalOrigin(resolved) != baseOrigin {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV reference %q", redactedRef))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV reference %q", ra.RedactURL(reference)))
 	}
 	return resolved.String(), nil
 }

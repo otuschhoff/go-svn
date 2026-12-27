@@ -38,15 +38,14 @@ type transport struct {
 }
 
 func (transport *transport) pinOrigin(rawURL string) error {
-	redacted := ra.RedactURL(rawURL)
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		// Never wrap *url.Error with %w: url.Error.URL holds the unredacted rawURL.
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", redacted))
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", ra.RedactURL(rawURL)))
 	}
 	origin := canonicalOrigin(parsed)
 	if origin == "" {
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", redacted))
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", ra.RedactURL(rawURL)))
 	}
 	transport.pinnedOrigin.Store(&origin)
 	return nil

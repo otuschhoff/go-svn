@@ -3,6 +3,7 @@ package radav
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"io"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -601,7 +603,25 @@ func TestPropertyNameBoundsAndInvalidInheritance(t *testing.T) {
 		t.Fatalf("List(DepthExclude) = %v, want ErrReposBadArgs", err)
 	}
 
-	for _, badProp := range []string{"", "foo/bar", "svn::bad", ":bad", "1start", "a<b>", "a\x00b"} {
+	for _, badProp := range []string{
+		"",
+		"foo/bar",
+		"svn:",
+		"svn::bad",
+		"svn:1bad",
+		":bad",
+		"trail:",
+		"foo::bar",
+		"foo:1bar",
+		"foo:-bar",
+		"foo:.bar",
+		"1start",
+		"·bad",
+		"foo:·bad",
+		"a<b>",
+		"a\x00b",
+		"bad\xffutf8",
+	} {
 		if _, err := propertyUpdateXML(svn.Props{badProp: []byte("v")}, nil); !errors.Is(err, svn.ErrBadPropertyValue) {
 			t.Errorf("propertyUpdateXML(%q) = %v, want ErrBadPropertyValue", badProp, err)
 		}
@@ -615,6 +635,34 @@ func TestPropertyNameBoundsAndInvalidInheritance(t *testing.T) {
 		file := &commitFile{properties: make(svn.Props)}
 		if err := file.ChangeProp(ctx, badProp, []byte("v")); !errors.Is(err, svn.ErrBadPropertyValue) {
 			t.Errorf("commitFile.ChangeProp(%q) = %v, want ErrBadPropertyValue", badProp, err)
+		}
+	}
+
+	// Valid Unicode and multi-colon property names (accepted by server/dav) must
+	// pass client validation and round-trip through propertyUpdateXML + PropertyDecoder.
+	for _, goodProp := range []string{"über", "über:café", "svn:über", "svn:über:café", "custom:multi:part"} {
+		dir := &commitDir{properties: make(svn.Props)}
+		if err := dir.ChangeProp(ctx, goodProp, []byte("val")); err != nil {
+			t.Fatalf("commitDir.ChangeProp(%q) = %v, want nil", goodProp, err)
+		}
+		file := &commitFile{properties: make(svn.Props)}
+		if err := file.ChangeProp(ctx, goodProp, []byte("val")); err != nil {
+			t.Fatalf("commitFile.ChangeProp(%q) = %v, want nil", goodProp, err)
+		}
+		xmlBody, err := propertyUpdateXML(svn.Props{goodProp: []byte("val")}, nil)
+		if err != nil {
+			t.Fatalf("propertyUpdateXML(%q) = %v, want nil", goodProp, err)
+		}
+		var doc struct {
+			Prop struct {
+				Items []struct {
+					XMLName xml.Name
+					Text    string `xml:",chardata"`
+				} `xml:",any"`
+			} `xml:"set>prop"`
+		}
+		if decErr := davxml.PropertyDecoder(xmlBody).Decode(&doc); decErr != nil || len(doc.Prop.Items) != 1 || davxml.PropertyName(doc.Prop.Items[0].XMLName) != goodProp {
+			t.Fatalf("round-trip propertyUpdateXML(%q): err=%v items=%+v", goodProp, decErr, doc.Prop.Items)
 		}
 	}
 
