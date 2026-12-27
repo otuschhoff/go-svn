@@ -112,7 +112,8 @@ func (cmd *command) mergeinfoEntries(ctx context.Context, source, target string,
 	start, end := svn.Revnum(1), svn.InvalidRevnum
 	if r != "" {
 		var err error
-		if start, end, err = cmd.resolveRange(ctx, source, r); err != nil {
+		// As in svn, the source need not exist at HEAD.
+		if start, end, err = cmd.resolveRange(ctx, target, r); err != nil {
 			return nil, err
 		}
 	}
@@ -134,16 +135,16 @@ func (cmd *command) mergeinfoEntries(ctx context.Context, source, target string,
 	return entries, nil
 }
 
-func (cmd *command) resolveRange(ctx context.Context, source, r string) (svn.Revnum, svn.Revnum, error) {
+func (cmd *command) resolveRange(ctx context.Context, target, r string) (svn.Revnum, svn.Revnum, error) {
 	a, b, err := parseRevisionRange(r)
 	if err != nil {
 		return svn.InvalidRevnum, svn.InvalidRevnum, err
 	}
-	start, err := cmd.client.ResolveRevision(ctx, source, a)
+	start, err := cmd.client.ResolveRevision(ctx, target, a)
 	if err != nil || b.Kind == svn.RevisionUnspecified {
 		return start, start, err
 	}
-	end, err := cmd.client.ResolveRevision(ctx, source, b)
+	end, err := cmd.client.ResolveRevision(ctx, target, b)
 	return start, end, err
 }
 

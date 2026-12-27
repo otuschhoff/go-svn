@@ -1176,20 +1176,33 @@ func (client *Client) walkMergeinfoEntries(ctx context.Context, sourceValue, tar
 		}
 		sourceRev, targetRev = sourcePeg, targetPeg
 	}
-	source, err := client.resolveTarget(ctx, sourceValue, InfoOptions{Revision: sourceRev, PegRevision: sourcePeg})
-	if err != nil {
-		return err
-	}
-	defer source.close()
 	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{Revision: targetRev})
 	if err != nil {
 		return err
 	}
 	defer target.close()
+	// mergeinfo.c, get_mergeinfo: a peg at another location asks for repository mergeinfo, not local property edits.
+	if info := target.workingInfo; info != nil && targetPeg.Kind != svn.RevisionUnspecified && targetPeg.Kind != svn.RevisionWorking &&
+		(info.URL != target.url || info.Revision != target.revision) {
+		target.workingInfo = nil
+	}
+	catalog, err := client.mergeinfoCatalog(ctx, target, recursive)
+	if err != nil {
+		return err
+	}
+	// mergeinfo.c:1825: without mergeinfo nothing is merged, whether the source exists or not.
+	if showMerged && len(catalog) == 0 {
+		return nil
+	}
+	source, err := client.resolveTarget(ctx, sourceValue, InfoOptions{Revision: sourceRev, PegRevision: sourcePeg})
+	if err != nil {
+		return err
+	}
+	defer source.close()
 	if err := checkSameRepository(ctx, source, target); err != nil {
 		return err
 	}
-	return client.selectMergeinfoEntries(ctx, source, target, targetPeg, showMerged, start, end, recursive, onEntry)
+	return selectMergeinfoEntries(ctx, source, target, catalog, showMerged, start, end, recursive, onEntry)
 }
 
 func checkSameRepository(ctx context.Context, source, target *resolvedTarget) error {
@@ -1207,8 +1220,8 @@ func checkSameRepository(ctx context.Context, source, target *resolvedTarget) er
 	return nil
 }
 
-func (client *Client) selectMergeinfoEntries(ctx context.Context, source, target *resolvedTarget, targetPeg svn.Revision, showMerged bool, start, end svn.Revnum, recursive bool, onEntry func(*svn.LogEntry, bool) error) error {
-	if !showMerged && end.IsValid() && end > source.revision {
+func selectMergeinfoEntries(ctx context.Context, source, target *resolvedTarget, catalog mergeinfo.Catalog, showMerged bool, start, end svn.Revnum, recursive bool, onEntry func(*svn.LogEntry, bool) error) error {
+	if end.IsValid() && end > source.revision {
 		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", end))
 	}
 	if !end.IsValid() {
@@ -1225,14 +1238,6 @@ func (client *Client) selectMergeinfoEntries(ctx context.Context, source, target
 	start = max(start, ancestor+1, 1)
 	if start > end {
 		return nil
-	}
-	// A historical peg asks for repository mergeinfo, not local property edits.
-	if targetPeg.Kind != svn.RevisionUnspecified && targetPeg.Kind != svn.RevisionWorking {
-		target.workingInfo = nil
-	}
-	catalog, err := client.mergeinfoCatalog(ctx, target, recursive)
-	if err != nil {
-		return err
 	}
 	return streamCatalogEntries(ctx, source, catalog, showMerged, start, end, recursive, onEntry)
 }

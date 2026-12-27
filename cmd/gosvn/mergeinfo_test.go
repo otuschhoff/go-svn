@@ -68,3 +68,46 @@ func TestMergeinfoBranchCreation(t *testing.T) {
 		t.Errorf("out-of-range -r3:9: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
+
+// The expected results are those of svn 1.15.0: the target comes first, then the source and the range.
+func TestMergeinfoMissingSourceAndRange(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	u := repo.URL()
+	runCLI(t, "mkdir", u+"/t", u+"/t/d", "-m1")
+	runCLI(t, "cp", u+"/t", u+"/br", "-m2")
+	runCLI(t, "mkdir", u+"/br/n", "-m3")
+	runCLI(t, "mv", u+"/t/d", u+"/t/e", "-m4")
+	runCLI(t, "co", u, "w")
+	check := func(want string, args ...string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), append([]string{"mergeinfo"}, args...), nil, &stdout, &stderr)
+		got := stdout.String() + stderr.String()
+		if (code != 0) != strings.HasPrefix(want, "E") || !strings.Contains(got, want) || want == "" && got != "" {
+			t.Errorf("%q: exit %d, got %q, want %q", args, code, got, want)
+		}
+	}
+	for _, target := range []string{u + "/br", "w/br"} {
+		check("", "--show-revs=merged", u+"/t/d", target)
+		check("", "--show-revs=merged", "-r1:HEAD", u+"/t/d@2", target)
+		check("", "--show-revs=merged", "-r3:99", u+"/t", target)
+		check("E160013", "--show-revs=eligible", u+"/t/d", target)
+		check("E160006", "--show-revs=eligible", "-r1:HEAD", u+"/t/d@2", target)
+	}
+	check("E160013", "--show-revs=merged", u+"/t", u+"/none")
+
+	runCLI(t, "ps", "svn:mergeinfo", "/br:3", "w/t")
+	for _, target := range []string{"w/t", "w/t@BASE"} {
+		check("r3\n", "--show-revs=merged", u+"/br", target)
+		check("E160006", "--show-revs=merged", "-r3:99", u+"/br", target)
+		check("E160006", "--show-revs=merged", "-r99:3", u+"/br", target)
+		check("E160006", "--show-revs=merged", "-r1:4", u+"/br@3", target)
+		check("E160013", "--show-revs=merged", u+"/none", target)
+	}
+	check("", "--show-revs=merged", u+"/br", "w/t@3") // the property is not in the repository
+}
