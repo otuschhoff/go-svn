@@ -826,8 +826,12 @@ func (database *Database) runWorkOperation(ctx context.Context, operation string
 	case workFileInstall:
 		return database.runFileInstall(ctx, arguments)
 	case workFileRemove:
-		target, err := database.workPath(arguments, 1, 0)
-		if err != nil {
+		relpath, ok := singleWorkAtom(arguments)
+		if !ok {
+			return fmt.Errorf("%w: expected 1 path argument", errInvalidWorkItem)
+		}
+		target, absent, err := database.resolveWorkRemovePath(relpath)
+		if err != nil || absent {
 			return err
 		}
 		return removeFile(target)
@@ -936,8 +940,8 @@ func (database *Database) runDirectoryRemove(arguments []*skel.Node) error {
 			return err
 		}
 	}
-	name, err := database.resolveWorkPath(relpath)
-	if err != nil {
+	name, absent, err := database.resolveWorkRemovePath(relpath)
+	if err != nil || absent {
 		return err
 	}
 	return removeDirectory(name, recursive)
@@ -1025,6 +1029,43 @@ func workBool(node *skel.Node) (bool, error) {
 	return value != 0, nil
 }
 
+// resolveWorkRemovePath resolves relpath for file-remove and dir-remove work
+// items. Like resolveWorkPath it rejects escapes and symlink traversal, but
+// treats a missing or regular-file-blocked ancestor as an already-absent target
+// (matching libsvn_wc/workqueue.c) so replay does not get stuck on ENOTDIR.
+func (database *Database) resolveWorkRemovePath(relpath string) (string, bool, error) {
+	clean := filepath.Clean(filepath.FromSlash(relpath))
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", false, fmt.Errorf("work path %q escapes working copy", relpath)
+	}
+	resolved := filepath.Join(database.wcRoot, clean)
+	current := database.wcRoot
+	parent, err := filepath.Rel(database.wcRoot, filepath.Dir(resolved))
+	if err != nil {
+		return "", false, fmt.Errorf("resolve parent of work path %q: %w", relpath, err)
+	}
+	if parent == "." {
+		return resolved, false, nil
+	}
+	for component := range strings.SplitSeq(parent, string(filepath.Separator)) {
+		current = filepath.Join(current, component)
+		info, statErr := os.Lstat(current)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return "", true, nil
+		}
+		if statErr != nil {
+			return "", false, fmt.Errorf("check parent of work path %q: %w", relpath, statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", false, fmt.Errorf("work path %q traverses symlink %s", relpath, current)
+		}
+		if !info.IsDir() {
+			return "", true, nil
+		}
+	}
+	return resolved, false, nil
+}
+
 func removeFile(name string) error {
 	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove working file: %w", err)
@@ -1033,13 +1074,26 @@ func removeFile(name string) error {
 }
 
 func removeDirectory(name string, recursive bool) error {
+	if !recursive {
+		stat, err := os.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("inspect working directory: %w", err)
+		}
+		if !stat.IsDir() {
+			return nil
+		}
+	}
 	remove := os.Remove
 	if recursive {
 		remove = os.RemoveAll
 	}
 	err := remove(name)
-	// Leave nonempty working directories and local obstructions in place.
-	if !recursive && (errors.Is(err, os.ErrExist) || errors.Is(err, syscall.ENOTDIR)) {
+	// Leave nonempty working directories and local obstructions in place
+	// (matching libsvn_wc/workqueue.c: run_dir_remove).
+	if !recursive && (errors.Is(err, os.ErrExist) || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.ENOTDIR)) {
 		return nil
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

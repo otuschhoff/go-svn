@@ -233,3 +233,73 @@ func TestWorkQueueRejectsMalformedAndEscapingItems(t *testing.T) {
 		t.Error("overly nested work item succeeded")
 	}
 }
+
+func TestWorkQueueRemoveUnderFileBlockedAncestorAndSymlink(t *testing.T) {
+	t.Parallel()
+	database := createTestWorkingCopy(t)
+	defer testutil.Close(t, database)
+	ctx := t.Context()
+
+	// A regular file occupying "e" blocks "e/vendor/fext.txt" and "e/vendor":
+	// replaying file-remove and non-recursive dir-remove must treat them as
+	// already absent, drain WORK_QUEUE, and preserve regular file "e".
+	fileE := filepath.Join(database.RootPath(), "e")
+	if err := os.WriteFile(fileE, []byte("regular file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Enqueue(ctx, FileRemoveWork("e/vendor/fext.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Enqueue(ctx, DirectoryRemoveWork("e/vendor", false)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Enqueue(ctx, DirectoryRemoveWork("e", false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.RunWorkQueue(ctx); err != nil {
+		t.Fatalf("RunWorkQueue(file-blocked ancestor) = %v, want nil", err)
+	}
+	if got := string(testutil.ReadFile(t, fileE)); got != "regular file\n" {
+		t.Fatalf("regular file e = %q, want preserved", got)
+	}
+	var queued int
+	if err := database.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 0 {
+		t.Fatalf("WORK_QUEUE count after replay = (%d, %v), want (0, nil)", queued, err)
+	}
+
+	// Non-empty directory must stay intact on non-recursive dir-remove.
+	nonEmpty := filepath.Join(database.RootPath(), "nonempty")
+	if err := os.MkdirAll(nonEmpty, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nonEmpty, "keep.txt"), []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Enqueue(ctx, DirectoryRemoveWork("nonempty", false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.RunWorkQueue(ctx); err != nil {
+		t.Fatalf("RunWorkQueue(non-empty dir-remove) = %v, want nil", err)
+	}
+	if got := string(testutil.ReadFile(t, filepath.Join(nonEmpty, "keep.txt"))); got != "keep\n" {
+		t.Fatalf("nonempty/keep.txt = %q, want preserved", got)
+	}
+
+	// Symlink traversal must still be rejected during file-remove replay.
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim.txt")
+	if err := os.WriteFile(victim, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(database.RootPath(), "link")); err == nil {
+		if _, err = database.Enqueue(ctx, FileRemoveWork("link/victim.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err = database.RunWorkQueue(ctx); err == nil {
+			t.Fatal("RunWorkQueue(file-remove through symlink) = nil, want error")
+		}
+		if got := string(testutil.ReadFile(t, victim)); got != "keep\n" {
+			t.Fatalf("symlink victim = %q, want preserved", got)
+		}
+	}
+}

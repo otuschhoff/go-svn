@@ -255,23 +255,25 @@ func TestRemoveFileExternalWorkQueueRecovery(t *testing.T) {
 	defer testutil.Close(t, db)
 	ctx := t.Context()
 
-	// Place a non-empty directory at the file-external path so runWorkQueue's
-	// file-remove fails after metadata and the WORK_QUEUE item commit atomically.
-	targetPath := filepath.Join(db.RootPath(), "obstructed.txt")
+	// Place a non-empty directory at vendor/obstructed.txt so runWorkQueue's
+	// file-remove fails after metadata, file-remove, and parent dir-remove
+	// work items commit atomically.
+	vendorDir := filepath.Join(db.RootPath(), "vendor")
+	targetPath := filepath.Join(vendorDir, "obstructed.txt")
 	if err := os.MkdirAll(filepath.Join(targetPath, "child"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	for _, stmt := range []string{
 		`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
-		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'obstructed.txt',0,'',1,'a/obstructed.txt',1,'normal','file',1,5)`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'vendor/obstructed.txt',0,'vendor',1,'a/obstructed.txt',1,'normal','file',1,5)`,
 	} {
 		if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
 	ext := External{
-		LocalPath:           "obstructed.txt",
-		ParentPath:          "",
+		LocalPath:           "vendor/obstructed.txt",
+		ParentPath:          "vendor",
 		RepositoryID:        1,
 		Presence:            PresenceNormal,
 		Kind:                svn.NodeFile,
@@ -285,14 +287,14 @@ func TestRemoveFileExternalWorkQueueRecovery(t *testing.T) {
 	if err := db.RemoveExternal(ctx, ext, true); err == nil {
 		t.Fatal("RemoveExternal(obstructed by non-empty dir) = nil, want error")
 	}
-	// Metadata was detached atomically alongside a durable WORK_QUEUE item.
+	// Both file-remove and non-recursive parent dir-remove items stay durably queued.
 	var queued int
-	if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 1 {
-		t.Fatalf("WORK_QUEUE count after failed unlink = (%d, %v), want (1, nil)", queued, err)
+	if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 2 {
+		t.Fatalf("WORK_QUEUE count after failed unlink = (%d, %v), want (2, nil)", queued, err)
 	}
 
 	// Replace the obstruction with a regular file and replay WORK_QUEUE (as
-	// `svn cleanup` does): the durable file-remove item must unlink it and drain.
+	// `svn cleanup` does): both the file and empty vendor dir must be removed.
 	if err := os.RemoveAll(targetPath); err != nil {
 		t.Fatal(err)
 	}
@@ -303,13 +305,16 @@ func TestRemoveFileExternalWorkQueueRecovery(t *testing.T) {
 		t.Fatalf("RunWorkQueue recovery = %v, want nil", err)
 	}
 	if _, err := os.Stat(targetPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("obstructed.txt still exists after RunWorkQueue: %v", err)
+		t.Fatalf("vendor/obstructed.txt still exists after RunWorkQueue: %v", err)
+	}
+	if _, err := os.Stat(vendorDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty parent dir vendor still exists after RunWorkQueue: %v", err)
 	}
 	if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 0 {
 		t.Fatalf("WORK_QUEUE count after recovery = (%d, %v), want (0, nil)", queued, err)
 	}
 	if _, err := db.Info(ctx, targetPath); !errors.Is(err, svn.ErrWCPathNotFound) {
-		t.Fatalf("Info(obstructed.txt) after recovery = %v, want ErrWCPathNotFound", err)
+		t.Fatalf("Info(vendor/obstructed.txt) after recovery = %v, want ErrWCPathNotFound", err)
 	}
 }
 

@@ -658,10 +658,15 @@ func (database *Database) RestoreExternal(ctx context.Context, external External
 
 // removeFileExternal atomically detaches a file external's ACTUAL_NODE, NODES,
 // and EXTERNALS metadata in a single SQLite transaction. When the working file
-// should be deleted (left == nil && !missing), it commits a durable
-// WORK_QUEUE file-remove item in the same transaction and replays it via
-// runWorkQueue, so cancellation or unlink failure never leaves a tracked
-// external missing after a rolled-back transaction (matching libsvn_wc).
+// should be deleted (left == nil && !missing), it commits standard Apache WC-NG
+// WORK_QUEUE items — (file-remove <relpath>) followed by non-recursive
+// (dir-remove <parent>) items for eligible empty parent directories owned by
+// this WC — in the same transaction and immediately replays them with
+// withoutCancel(ctx). Checking ctx.Err() before commit ensures a cancelled call
+// rolls back cleanly without stranding a queued removal, while draining
+// immediately after commit prevents cancellation from leaving a path-only
+// (file-remove) item behind while staying 100% compatible with Apache svn
+// cleanup (libsvn_wc/workqueue.c).
 // ACTUAL_NODE and NODES rows are only deleted when a tracked file_external=1
 // node exists, so clearing a stale EXTERNALS row never erases unrelated tree
 // conflicts.
@@ -670,26 +675,78 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 	if !remove && !errors.Is(left, svn.ErrWCLeftLocalMod) {
 		return false, left
 	}
-	var workData []byte
+	var workItems [][]byte
 	if left == nil && !missing {
 		var err error
-		workData, err = FileRemoveWork(external.LocalPath).MarshalBinary()
+		workItems, err = database.buildFileExternalRemovalWork(ctx, external)
 		if err != nil {
-			return false, fmt.Errorf("encode file external removal work item: %w", err)
+			return false, err
 		}
 	}
-	if err := database.detachFileExternalMetadata(ctx, external.LocalPath, workData); err != nil {
+	if err := database.detachFileExternalMetadata(ctx, external.LocalPath, workItems); err != nil {
 		return false, err
 	}
-	if len(workData) > 0 {
-		if err := database.runWorkQueue(ctx); err != nil {
+	if len(workItems) > 0 {
+		// Metadata and WORK_QUEUE items are already committed; drain immediately
+		// without cancellation so a late cancel cannot strand (file-remove) in
+		// WORK_QUEUE where a subsequent edit could race with `svn cleanup`.
+		if err := database.runWorkQueue(withoutCancel(ctx)); err != nil {
 			return false, err
 		}
 	}
 	return true, left
 }
 
-func (database *Database) detachFileExternalMetadata(ctx context.Context, localPath string, workData []byte) error {
+// buildFileExternalRemovalWork builds standard Apache WC-NG work items for
+// removing external's working file plus any prunable parent directories owned
+// by database up through external.DefinitionPath.
+func (database *Database) buildFileExternalRemovalWork(ctx context.Context, external External) ([][]byte, error) {
+	fileWork, err := FileRemoveWork(external.LocalPath).MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("encode file external removal work item: %w", err)
+	}
+	items := [][]byte{fileWork}
+	parent := svnpath.RelpathDirname(external.LocalPath)
+	if parent != "" {
+		walk, walkErr := database.walkExternalPath(parent)
+		if walkErr != nil {
+			return nil, walkErr
+		}
+		parent = walk.deepestDir
+	}
+	if parent == "" || !svnpath.RelpathIsAncestor(external.DefinitionPath, parent) || database.hasEnclosingExternalWC(parent, external.DefinitionPath) {
+		return items, nil
+	}
+	for dir := parent; dir != ""; dir = svnpath.RelpathDirname(dir) {
+		node, nodeErr := database.readNode(ctx, "NODES_CURRENT", dir)
+		if nodeErr != nil && !errors.Is(nodeErr, svn.ErrWCPathNotFound) {
+			return nil, nodeErr
+		}
+		if nodeErr == nil && (node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) {
+			break
+		}
+		dirWork, encErr := DirectoryRemoveWork(dir, false).MarshalBinary()
+		if encErr != nil {
+			return nil, fmt.Errorf("encode parent directory removal work item: %w", encErr)
+		}
+		items = append(items, dirWork)
+		if dir == external.DefinitionPath {
+			break
+		}
+	}
+	return items, nil
+}
+
+func (database *Database) hasEnclosingExternalWC(parent, defPath string) bool {
+	for dir := parent; dir != "" && dir != defPath; dir = svnpath.RelpathDirname(dir) {
+		if _, err := os.Lstat(filepath.Join(database.absolutePath(dir), adminDirName)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (database *Database) detachFileExternalMetadata(ctx context.Context, localPath string, workItems [][]byte) error {
 	tx, err := database.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return sqlTargetError("begin file external removal", localPath, err)
@@ -710,10 +767,13 @@ func (database *Database) detachFileExternalMetadata(ctx context.Context, localP
 	if _, err = tx.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, localPath); err != nil {
 		return sqlTargetError("delete external registration", localPath, err)
 	}
-	if len(workData) > 0 {
+	for _, workData := range workItems {
 		if _, err = tx.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES (?)`, workData); err != nil {
 			return sqlTargetError("enqueue file external removal", localPath, err)
 		}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
 	return sqlTargetError("commit file external removal", localPath, tx.Commit())
 }
