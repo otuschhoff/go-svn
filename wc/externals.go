@@ -616,13 +616,7 @@ func (database *Database) RemoveExternalWithEnclosing(ctx context.Context, exter
 	targetPath, missing, err := database.externalRemovalPath(external.LocalPath)
 	if err != nil {
 		if external.Kind != svn.NodeFile && errors.Is(err, svn.ErrWCObstructedUpdate) {
-			// Retire directory external registration on symlink obstruction
-			// without following the symlink so callers like --set-depth exclude
-			// do not leave a stale EXTERNALS row behind.
-			if _, delErr := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath); delErr != nil {
-				return sqlTargetError("delete external registration", external.LocalPath, delErr)
-			}
-			return err
+			return database.retireObstructedDirExternal(ctx, external, err)
 		}
 		return database.restoreRetriableExternal(ctx, external, err)
 	}
@@ -640,6 +634,22 @@ func (database *Database) RemoveExternalWithEnclosing(ctx context.Context, exter
 	return database.removeDirectoryExternalEntry(ctx, external, targetPath, missing, enclosing)
 }
 
+func (database *Database) retireObstructedDirExternal(ctx context.Context, external External, obstructionErr error) error {
+	// Retire directory external registration on symlink obstruction under
+	// txGate without following the symlink so callers like --set-depth exclude
+	// do not leave a stale EXTERNALS row behind and the DELETE cannot join
+	// another goroutine's transaction.
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	_, delErr := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath)
+	database.releaseTxGate()
+	if delErr != nil {
+		return sqlTargetError("delete external registration", external.LocalPath, delErr)
+	}
+	return obstructionErr
+}
+
 func (database *Database) removeDirectoryExternalEntry(ctx context.Context, external External, targetPath string, missing bool, enclosing map[string]External) error {
 	// Before detaching a directory external on disk, verify no ancestor below
 	// the outer WC root belongs to an independent replacement WC (an enclosing
@@ -653,36 +663,47 @@ func (database *Database) removeDirectoryExternalEntry(ctx context.Context, exte
 			return boundaryErr
 		}
 	}
-	// Retire EXTERNALS before destructive detachment on disk so a SQLite
-	// failure can never leave a persisted EXTERNALS row after nested .svn has
-	// already been removed (which would let a later update delete an
-	// independent replacement WC at the same path). WC-NG format 31/32 has no
-	// separate pending-removal table, so pre-detachment retirement is the
-	// fail-safe ordering across the SQLite/filesystem boundary (a mid-removal
-	// crash leaves an unversioned directory on disk rather than a stale row
-	// that could later destroy a replacement WC).
-	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath); err != nil {
-		return sqlTargetError("delete external registration", external.LocalPath, err)
+	// Hold txGate across EXTERNALS retirement, nested .svn detachment, and any
+	// pre-detachment restoration so the DELETE cannot join another goroutine's
+	// transaction on this handle and be rolled back after nested .svn is gone.
+	// WC-NG format 31/32 has no separate pending-removal table, so
+	// pre-detachment retirement is the fail-safe ordering across the
+	// SQLite/filesystem boundary (a mid-removal crash leaves an unversioned
+	// directory on disk rather than a stale row that could later destroy a
+	// replacement WC).
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
 	}
-	if independent {
-		return svn.ErrWCObstructedUpdate
-	}
-	var left error
-	if !missing {
-		left = RemoveDirectoryExternal(ctx, targetPath)
+	left, detachErr := database.detachDirectoryExternalLocked(ctx, external, targetPath, missing, independent)
+	database.releaseTxGate()
+	if detachErr != nil {
+		return detachErr
 	}
 	if left != nil {
-		if shouldRestoreDirExternalError(left) {
-			if restoreErr := database.RestoreExternal(withoutCancel(ctx), external); restoreErr != nil {
-				return errors.Join(ErrExternalRestore, left, restoreErr)
-			}
-		}
 		return left
 	}
 	if err := database.removeEmptyParents(withoutCancel(ctx), external, enclosing); err != nil {
 		return errors.Join(ErrExternalParentCleanup, err)
 	}
 	return nil
+}
+
+func (database *Database) detachDirectoryExternalLocked(ctx context.Context, external External, targetPath string, missing, independent bool) (left, fatal error) { //nolint:nonamedreturns // distinguishes soft detachment state from fatal error
+	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath); err != nil {
+		return nil, sqlTargetError("delete external registration", external.LocalPath, err)
+	}
+	if independent {
+		return svn.ErrWCObstructedUpdate, nil
+	}
+	if !missing {
+		left = RemoveDirectoryExternal(ctx, targetPath)
+	}
+	if left != nil && shouldRestoreDirExternalError(left) {
+		if restoreErr := database.RestoreExternal(withoutCancel(ctx), external); restoreErr != nil {
+			return nil, errors.Join(ErrExternalRestore, left, restoreErr)
+		}
+	}
+	return left, nil
 }
 
 // lookupRegisteredDirExternal returns the recorded External metadata for dir

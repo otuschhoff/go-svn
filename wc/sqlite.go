@@ -319,6 +319,16 @@ func (database *Database) acquireTxGate(ctx context.Context) error {
 	}
 }
 
+func (database *Database) tryAcquireTxGate() bool {
+	gate := database.getTxGate()
+	select {
+	case gate <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
 func (database *Database) releaseTxGate() {
 	<-database.getTxGate()
 }

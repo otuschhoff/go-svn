@@ -35,6 +35,99 @@ type CommitOptions struct {
 	KeepLocks          bool
 	IncludeExternals   bool
 	Notify             notify.Func
+	TargetLocks        *CommitTargetLocks // Optional pre-locked secondary primary WCs from LockCommitTargets.
+}
+
+// CommitTargetLocks holds write locks and open handles for secondary primary
+// working copies locked during commit preflight so they stay locked across
+// external commits and the main commit without a lock/re-lock gap.
+type CommitTargetLocks struct {
+	entries []commitTargetLock
+	byRoot  map[string]*Database
+}
+
+type commitTargetLock struct {
+	db   *Database
+	lock *WCLock
+}
+
+// Close releases all held secondary WC locks and closes their database handles.
+func (l *CommitTargetLocks) Close(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	noCancel := withoutCancel(ctx)
+	var result error
+	for _, entry := range slices.Backward(l.entries) {
+		if entry.lock != nil {
+			result = errors.Join(result, entry.lock.Release(noCancel))
+		}
+		if entry.db != nil {
+			result = errors.Join(result, entry.db.Close())
+		}
+	}
+	l.entries = nil
+	l.byRoot = nil
+	return result
+}
+
+func (l *CommitTargetLocks) database(root string) *Database {
+	if l == nil {
+		return nil
+	}
+	return l.byRoot[root]
+}
+
+// LockCommitTargets verifies the primary working copy has no pending work and
+// locks and verifies every distinct secondary primary working copy referenced
+// by targets, holding all secondary locks until Close is called.
+func (database *Database) LockCommitTargets(ctx context.Context, targets []string) (*CommitTargetLocks, error) {
+	if database == nil || database.sql == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if err := database.VerifyNoWork(ctx); err != nil {
+		return nil, err
+	}
+	locks := &CommitTargetLocks{byRoot: make(map[string]*Database)}
+	if len(targets) <= 1 {
+		return locks, nil
+	}
+	baseInfo, err := database.Info(ctx, database.wcRoot)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{database.wcRoot: true}
+	for _, target := range targets[1:] {
+		root, findErr := FindRoot(ctx, target)
+		if findErr != nil {
+			_ = locks.Close(ctx)
+			return nil, findErr
+		}
+		if seen[root] {
+			continue
+		}
+		seen[root] = true
+		db, openErr := Open(ctx, root, Options{Writable: true, Callbacks: database.callbacks})
+		if openErr != nil {
+			_ = locks.Close(ctx)
+			return nil, openErr
+		}
+		lock, lockErr := database.lockCommitRoot(ctx, db, root, baseInfo.URL)
+		if lockErr != nil {
+			_ = db.Close()
+			_ = locks.Close(ctx)
+			return nil, lockErr
+		}
+		if workErr := db.VerifyNoWork(ctx); workErr != nil {
+			_ = lock.Release(withoutCancel(ctx))
+			_ = db.Close()
+			_ = locks.Close(ctx)
+			return nil, workErr
+		}
+		locks.entries = append(locks.entries, commitTargetLock{db: db, lock: lock})
+		locks.byRoot[root] = db
+	}
+	return locks, nil
 }
 
 const (
@@ -154,6 +247,12 @@ func (database *Database) commitMultiple(ctx context.Context, connect func(conte
 		}
 		if group := byRoot[root]; group != nil {
 			group.paths = append(group.paths, target)
+			continue
+		}
+		if prelocked := options.TargetLocks.database(root); prelocked != nil {
+			group := &commitGroup{db: prelocked, paths: []string{target}}
+			groups = append(groups, group)
+			byRoot[root] = group
 			continue
 		}
 		db, err := Open(ctx, root, Options{Writable: true, Callbacks: database.callbacks})

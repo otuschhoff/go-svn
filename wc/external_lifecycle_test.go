@@ -2112,6 +2112,77 @@ func TestExternalMethodsRejectNilOrZeroDatabase(t *testing.T) {
 	}
 }
 
+func TestRemoveDirectoryExternalWaitsForBeginImmediateRollback(t *testing.T) {
+	t.Parallel()
+	outer := createTestWorkingCopy(t)
+	defer testutil.Close(t, outer)
+	ctx := t.Context()
+
+	if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+		t.Fatal(err)
+	}
+	extRoot := filepath.Join(outer.RootPath(), "ext")
+	inner, err := Create(ctx, extRoot, CreateOptions{
+		RepositoryRoot: outer.RepositoryRoot(),
+		RepositoryUUID: "uuid-ext",
+		RepositoryPath: "ext",
+		Revision:       1,
+		Depth:          svn.DepthInfinity,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = inner.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+		_ = inner.Close()
+		t.Fatal(err)
+	}
+	testutil.Close(t, inner)
+
+	ext := External{
+		LocalPath:           "ext",
+		ParentPath:          "",
+		RepositoryID:        1,
+		Presence:            PresenceNormal,
+		Kind:                svn.NodeDir,
+		DefinitionPath:      "",
+		DefinitionReposPath: "ext",
+	}
+	if err = outer.RegisterExternal(ctx, ext); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold BEGIN IMMEDIATE on outer: RemoveExternal must block on txGate so its
+	// EXTERNALS deletion cannot join the transaction and get rolled back after
+	// ext/.svn is deleted.
+	if err = outer.beginImmediate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		done <- outer.RemoveExternal(ctx, ext, false)
+	}()
+	<-started
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case rmErr := <-done:
+		outer.rollbackImmediate(ctx)
+		t.Fatalf("RemoveExternal completed while BEGIN IMMEDIATE was active: %v", rmErr)
+	default:
+	}
+	outer.rollbackImmediate(ctx)
+	if rmErr := <-done; rmErr != nil {
+		t.Fatalf("RemoveExternal after rollback = %v, want nil", rmErr)
+	}
+	if _, statErr := os.Stat(extRoot); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("ext still exists after removal: %v", statErr)
+	}
+	if externals, extErr := outer.Externals(ctx); extErr != nil || len(externals) != 0 {
+		t.Fatalf("EXTERNALS after removal = (%+v, %v), want empty", externals, extErr)
+	}
+}
+
 func TestRemoveExternalRestoreFailureMarksErrExternalRestore(t *testing.T) {
 	t.Parallel()
 	t.Run("obstructed_file_external", func(t *testing.T) {

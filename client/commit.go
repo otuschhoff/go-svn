@@ -58,9 +58,20 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 			resultErr = releaseErr
 		}
 	}()
-	if err = client.preflightCommitTargets(ctx, database, targets); err != nil {
+	return client.commitTargetsLocked(ctx, database, connect, targets, options)
+}
+
+func (client *Client) commitTargetsLocked(ctx context.Context, database *wc.Database, connect func(context.Context) (ra.Session, error), targets []string, options wc.CommitOptions) (_ *ra.CommitInfo, resultErr error) {
+	targetLocks, err := database.LockCommitTargets(ctx, targets)
+	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if closeErr := targetLocks.Close(context.WithoutCancel(ctx)); closeErr != nil && resultErr == nil {
+			resultErr = closeErr
+		}
+	}()
+	options.TargetLocks = targetLocks
 	var externalCommit *ra.CommitInfo
 	if options.IncludeExternals && options.Depth != svn.DepthEmpty && options.Depth != svn.DepthFiles {
 		externals, collectErr := client.commitExternals(ctx, database, connect, targets, options)
@@ -76,45 +87,6 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 		return externalCommit, nil
 	}
 	return committed, err
-}
-
-// preflightCommitTargets verifies that every distinct primary working copy
-// referenced by targets has no pending WORK_QUEUE items (and can be locked)
-// before commitExternals runs, preventing partial external commits when a
-// secondary primary target requires cleanup.
-func (client *Client) preflightCommitTargets(ctx context.Context, primary *wc.Database, targets []string) error {
-	if err := primary.VerifyNoWork(ctx); err != nil {
-		return err
-	}
-	if len(targets) <= 1 {
-		return nil
-	}
-	seen := map[string]bool{primary.RootPath(): true}
-	for _, target := range targets[1:] {
-		root, err := wc.FindRoot(ctx, target)
-		if err != nil {
-			return err
-		}
-		if seen[root] {
-			continue
-		}
-		seen[root] = true
-		db, err := wc.Open(ctx, root, wc.Options{Callbacks: client.Callbacks, Writable: true})
-		if err != nil {
-			return err
-		}
-		checkErr := db.WithLock(ctx, root, false, func() error {
-			return db.VerifyNoWork(ctx)
-		})
-		closeErr := db.Close()
-		if checkErr != nil {
-			return checkErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-	}
-	return nil
 }
 
 // commitAnchor returns the directory to lock for a commit of targets.

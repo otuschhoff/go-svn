@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/internal/spillbuf"
@@ -2177,5 +2178,124 @@ func TestMergeAndPatchRejectNonEmptyWorkQueueBeforeEditingExistingFiles(t *testi
 	}
 	if got, readErr := os.ReadFile(filePath); readErr != nil || string(got) != "one\n" { //nolint:gosec // test temp directory path
 		t.Fatalf("file.txt modified by failed Patch: (%q, %v)", got, readErr)
+	}
+}
+
+func TestIncomingDirectoryDeletionWithTouchedChildDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/dir"},
+		{Kind: client.ActionPut, Path: "trunk/dir/file.txt", Content: []byte("clean\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionDelete, Path: "trunk/dir", Revision: 1},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	// Touch dir/file.txt's mtime without modifying content so the incoming
+	// directory deletion's Diff -> Status walk triggers flushStatusFileInfo
+	// while updateEditor already holds txGate.
+	touched := filepath.Join(working, "dir", "file.txt")
+	future := time.Now().Add(10 * time.Second)
+	if err = os.Chtimes(touched, future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatalf("Update(incoming dir delete with touched clean child) = %v, want nil", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(working, "dir")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("deleted dir still exists: %v", statErr)
+	}
+}
+
+func TestCommitTargetsHoldsSecondaryWCLockAcrossExternalCommit(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionPut, Path: "trunk/note.txt", Content: []byte("one\n")},
+		{Kind: client.ActionMkdir, Path: "extlib"},
+		{Kind: client.ActionPut, Path: "extlib/file.txt", Content: []byte("ext-one\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/extlib vendor\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working1 := filepath.Join(t.TempDir(), "working1")
+	working2 := filepath.Join(t.TempDir(), "working2")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working1, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working2, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(working1, "vendor", "file.txt"), []byte("ext-two\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(working2, "note.txt"), []byte("two\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify working2's WC_LOCK is already held while working1's external
+	// commit is in progress (continuous lock lifetime from preflight through
+	// external and main commits).
+	sawExternalCommit := false
+	secondaryLockedDuringExternal := false
+	secondaryDBPath := filepath.Join(working2, ".svn", "wc.db")
+	if _, err = instance.CommitTargets(ctx, []string{working1, working2}, wc.CommitOptions{
+		Depth:              svn.DepthInfinity,
+		IncludeExternals:   true,
+		RevisionProperties: svn.Props{"svn:log": []byte("multi-wc with externals")},
+		Notify: func(event notify.Notify) {
+			if event.Action != notify.ActionCommitModified || !strings.HasSuffix(filepath.ToSlash(event.Path), "vendor/file.txt") {
+				return
+			}
+			sawExternalCommit = true
+			sqlDB, openErr := sql.Open("sqlite", secondaryDBPath)
+			if openErr != nil {
+				t.Errorf("open secondary wc.db: %v", openErr)
+				return
+			}
+			defer func() { _ = sqlDB.Close() }()
+			var locks int
+			if scanErr := sqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM WC_LOCK`).Scan(&locks); scanErr != nil {
+				t.Errorf("query secondary WC_LOCK: %v", scanErr)
+				return
+			}
+			secondaryLockedDuringExternal = locks > 0
+		},
+	}); err != nil {
+		t.Fatalf("CommitTargets(working1, working2, IncludeExternals) = %v, want nil", err)
+	}
+	if !sawExternalCommit || !secondaryLockedDuringExternal {
+		t.Fatalf("sawExternalCommit=%t secondaryLockedDuringExternal=%t, want both true", sawExternalCommit, secondaryLockedDuringExternal)
 	}
 }

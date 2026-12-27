@@ -613,8 +613,12 @@ func (database *Database) flushStatusFileInfo(ctx context.Context, updates []pen
 	if len(updates) == 0 {
 		return nil
 	}
-	if err := database.acquireTxGate(ctx); err != nil {
-		return err
+	// Stat-cache repairs are purely an optimization: skip when txGate is
+	// already held (e.g. an incoming directory deletion calling Diff -> Status
+	// inside updateEditor's BEGIN IMMEDIATE) so we never self-deadlock or
+	// nest a savepoint inside another goroutine's transaction.
+	if !database.tryAcquireTxGate() {
+		return nil
 	}
 	defer database.releaseTxGate()
 	if _, err := database.sql.ExecContext(ctx, statusFileInfoSavepoint); err != nil {
