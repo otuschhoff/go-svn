@@ -1,0 +1,104 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/otuschhoff/go-svn/repos"
+)
+
+// The expected results are those of svn 1.15.0, apart from the order of the lines.
+func TestRevertReplacesItemOfOtherKind(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	check := func(want string, args ...string) {
+		t.Helper()
+		if got := filepath.ToSlash(runCLI(t, args...)); got != want {
+			t.Errorf("%q:\n%s\nwant:\n%s", args, got, want)
+		}
+	}
+	write := func(name, text string) {
+		t.Helper()
+		if writeErr := os.WriteFile(filepath.FromSlash(name), []byte(text), 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+	}
+	read := func(name, want string) {
+		t.Helper()
+		if text, readErr := os.ReadFile(filepath.FromSlash(name)); readErr != nil || string(text) != want {
+			t.Errorf("%s: %q, %v", name, text, readErr)
+		}
+	}
+	runCLI(t, "co", repo.URL(), "w")
+	runCLI(t, "mkdir", "w/d", "w/d/s")
+	write("w/d/s/f", "f\n")
+	write("w/c", "c\n")
+	runCLI(t, "add", "w/d/s/f", "w/c")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "w")
+
+	// A file in the place of a directory: added, copied, unversioned.
+	const directory = "Reverted 'w/d'\nReverted 'w/d/s'\nReverted 'w/d/s/f'\n"
+	runCLI(t, "rm", "w/d")
+	write("w/d", "new\n")
+	runCLI(t, "add", "w/d")
+	check(directory, "revert", "-R", "w/d")
+	runCLI(t, "rm", "w/d")
+	runCLI(t, "cp", "w/c", "w/d")
+	check(directory, "revert", "-R", "w")
+	runCLI(t, "rm", "w/d")
+	write("w/d", "new\n")
+	check(directory, "revert", "-R", "w/d")
+	check("", "st", "w")
+	read("w/d/s/f", "f\n")
+
+	// A directory in the place of a file: added, copied, unversioned.
+	runCLI(t, "rm", "w/c")
+	runCLI(t, "mkdir", "w/c")
+	check("Reverted 'w/c'\n", "revert", "-R", "w/c")
+	runCLI(t, "rm", "w/c")
+	runCLI(t, "cp", "w/d", "w/c")
+	write("w/c/unversioned", "u\n")
+	runCLI(t, "revert", "-R", "w/c")
+	runCLI(t, "rm", "w/c")
+	if err = os.Mkdir(filepath.Join("w", "c"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write("w/c/unversioned", "u\n")
+	check("Reverted 'w/c'\n", "revert", "w/c")
+	check("", "st", "w")
+	read("w/c", "c\n")
+
+	// A working copy in the place of a file stays.
+	const skipped = "Skipped 'w/c' -- An obstructing working copy was found\n"
+	runCLI(t, "rm", "w/c")
+	runCLI(t, "co", repo.URL()+"/d/s", "w/c")
+	check(skipped+"Reverted 'w/c'\n", "revert", "-R", "w")
+	check(skipped, "revert", "-R", "w")
+	read("w/c/f", "f\n")
+	if err = os.RemoveAll(filepath.Join("w", "c")); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "revert", "w/c")
+
+	// Nothing is removed through a symlink.
+	if err = os.Mkdir("outside", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write("outside/s", "mine\n")
+	runCLI(t, "rm", "w/d")
+	if err = os.Symlink(filepath.Join("..", "outside"), filepath.Join("w", "d")); err != nil {
+		t.Skipf("no symlinks: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"revert", "-R", "w/d"}, nil, &stdout, &stderr); code == 0 {
+		t.Errorf("revert through a symlink: %q", stdout.String())
+	}
+	read("outside/s", "mine\n")
+}

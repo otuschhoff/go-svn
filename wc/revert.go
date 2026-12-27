@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
@@ -70,7 +71,7 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	if err = database.removeRevertedAdditions(ctx, addedPaths, copiedDirs); err != nil {
 		return err
 	}
-	if err = database.restoreRevertedNodes(ctx, selected); err != nil {
+	if err = database.restoreRevertedNodes(ctx, selected, options); err != nil {
 		return err
 	}
 	if err = database.RunWorkQueue(ctx); err != nil {
@@ -175,7 +176,7 @@ func hasPrefixDir(roots []string, current string) bool {
 }
 
 func isNestedWorkingCopy(current, p string, info *Info) bool {
-	if current == "" || (info.Kind != svn.NodeDir && info.Presence != PresenceNotPresent) {
+	if current == "" || (info.Kind != svn.NodeDir && info.Presence != PresenceNotPresent && info.Schedule != ScheduleNormal) {
 		return false
 	}
 	stat, err := os.Lstat(filepath.Join(p, adminDirName, wcDBFileName))
@@ -411,7 +412,7 @@ func (database *Database) removeRevertedAdditions(ctx context.Context, addedPath
 	return nil
 }
 
-func (database *Database) restoreRevertedNodes(ctx context.Context, paths []string) error {
+func (database *Database) restoreRevertedNodes(ctx context.Context, paths []string, options RevertOptions) error {
 	for _, current := range paths {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -424,6 +425,16 @@ func (database *Database) restoreRevertedNodes(ctx context.Context, paths []stri
 		if err != nil {
 			return sqlTargetError("query restored node kind for", current, err)
 		}
+		blocked, err := database.clearRevertObstruction(current, kind == svn.NodeDir.String())
+		if err != nil {
+			return err
+		}
+		if blocked {
+			if options.Skip != nil {
+				options.Skip(database.absolutePath(current))
+			}
+			continue
+		}
 		if kind == svn.NodeDir.String() {
 			if err = os.MkdirAll(filepath.Join(database.wcRoot, filepath.FromSlash(current)), workingDirectoryMode); err != nil {
 				return fmt.Errorf("restore directory %s: %w", current, err)
@@ -433,6 +444,34 @@ func (database *Database) restoreRevertedNodes(ctx context.Context, paths []stri
 		}
 	}
 	return nil
+}
+
+// clearRevertObstruction removes an item of the wrong kind from the place of a restored node, with all
+// its content. It keeps a symlink in the place of a directory, and reports a working copy, which it keeps too.
+//
+// Ported from subversion/libsvn_wc/revert.c (1.15.0): revert_wc_data.
+func (database *Database) clearRevertObstruction(relpath string, wantDir bool) (bool, error) {
+	name := database.absolutePath(relpath)
+	stat, err := os.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect reverted path %s: %w", relpath, err)
+	}
+	if stat.IsDir() == wantDir || !stat.IsDir() && (!wantDir || stat.Mode()&os.ModeSymlink != 0) {
+		return false, nil
+	}
+	if stat.IsDir() {
+		if _, err = os.Lstat(filepath.Join(name, adminDirName, wcDBFileName)); err == nil {
+			return true, nil
+		}
+	}
+	// A symlink above it could lead out of the working copy.
+	if name, err = database.resolveWorkPath(relpath); err != nil {
+		return false, err
+	}
+	return false, removeWorkingPath(name, false)
 }
 
 func (database *Database) emitRevertNotifications(changed []string, raised []notify.Notify, options RevertOptions) {
