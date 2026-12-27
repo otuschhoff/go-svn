@@ -61,6 +61,15 @@ func (nilDeltaFile) ApplyTextDelta(context.Context, *svn.Checksum) (delta.Window
 func (nilDeltaFile) ChangeProp(context.Context, string, []byte) error { return nil }
 func (nilDeltaFile) Close(context.Context, *svn.Checksum) error       { return nil }
 
+func sessionTransportForTest(t *testing.T) *transport {
+	t.Helper()
+	tr, err := newTransport(nil, "example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tr
+}
+
 func newMockDAVSession(t *testing.T, handler http.HandlerFunc) (*Session, *httptest.Server, *atomic.Int64) {
 	t.Helper()
 	var hits atomic.Int64
@@ -411,6 +420,9 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 		srv.URL + "/repo/trunk?token=" + redirQuerySecret + "#" + redirFragSecret,
 		"/repo?token=" + redirQuerySecret,
 		"https://alice:" + redirPassSecret + "@other.example/repo?sig=" + redirQuerySecret + "#" + redirFragSecret,
+		"https://alice:" + redirPassSecret + "@other.example/%zz?token=" + redirQuerySecret + "#" + redirFragSecret,
+		"https://alice:p@" + redirPassSecret + "?tail@other.example/%zz?token=" + redirQuerySecret,
+		"https://alice:987654?rest@" + redirPassSecret + ".example/repo",
 		srv.URL + "/repo/trunk?",
 		srv.URL + "/repo/trunk#",
 		srv.URL + "/repo/%2E%2E/outside",
@@ -422,13 +434,26 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 		"/repo%00bad",
 	} {
 		redirectTarget.Store(badRedirect)
-		_, _, redirErr := openSession(ctx, mustURL(t, srv.URL+"/redirect-me"), &ra.Callbacks{})
-		if !errors.Is(redirErr, svn.ErrRADAVRelocated) {
-			t.Errorf("redirect to %q = %v, want ErrRADAVRelocated", badRedirect, redirErr)
+		for _, cb := range []*ra.Callbacks{{}, {HTTP: &http.Client{}}} {
+			_, _, redirErr := openSession(ctx, mustURL(t, srv.URL+"/redirect-me"), cb)
+			if !errors.Is(redirErr, svn.ErrRADAVRelocated) {
+				t.Errorf("redirect to %q = %v, want ErrRADAVRelocated", badRedirect, redirErr)
+			}
+			if redirErr != nil && (strings.Contains(redirErr.Error(), redirQuerySecret) || strings.Contains(redirErr.Error(), redirFragSecret) || strings.Contains(redirErr.Error(), redirPassSecret) || strings.Contains(redirErr.Error(), "987654")) {
+				t.Errorf("redirect to %q leaked secret in error: %v", badRedirect, redirErr)
+			}
+			for unwrapped := errors.Unwrap(redirErr); unwrapped != nil; unwrapped = errors.Unwrap(unwrapped) {
+				if strings.Contains(unwrapped.Error(), redirQuerySecret) || strings.Contains(unwrapped.Error(), redirFragSecret) || strings.Contains(unwrapped.Error(), redirPassSecret) || strings.Contains(unwrapped.Error(), "987654") {
+					t.Errorf("redirect to %q leaked secret in unwrapped error chain: %v", badRedirect, unwrapped)
+				}
+			}
 		}
-		if redirErr != nil && (strings.Contains(redirErr.Error(), redirQuerySecret) || strings.Contains(redirErr.Error(), redirFragSecret) || strings.Contains(redirErr.Error(), redirPassSecret)) {
-			t.Errorf("redirect to %q leaked secret in error: %v", badRedirect, redirErr)
-		}
+	}
+	// Malformed request URL passed directly to transport.request must also sanitize secrets.
+	badReqResp, badReqErr := sessionTransportForTest(t).request(ctx, http.MethodGet, "https://alice:"+redirPassSecret+"@other.example/%zz?token="+redirQuerySecret, nil, nil)
+	drainAndClose(badReqResp)
+	if !errors.Is(badReqErr, svn.ErrRADAVCreatingRequest) || strings.Contains(badReqErr.Error(), redirPassSecret) || strings.Contains(badReqErr.Error(), redirQuerySecret) {
+		t.Fatalf("malformed transport.request leaked secret or wrong code: %v", badReqErr)
 	}
 	// Temporary redirects (302/307) in statusError must also sanitize Location.
 	tempResp := &http.Response{

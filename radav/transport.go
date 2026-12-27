@@ -535,7 +535,7 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	request, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
 		_ = body.Close()
-		return nil, svn.Wrap(svn.ErrRADAVCreatingRequest, "", err)
+		return nil, svn.NewError(svn.ErrRADAVCreatingRequest, fmt.Sprintf("invalid DAV request URL %q", ra.SanitizeURL(rawURL)))
 	}
 	if pinned := transport.origin(); pinned != "" && canonicalOrigin(request.URL) != pinned {
 		_ = body.Close()
@@ -552,18 +552,54 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	}
 	response, err := transport.client.Do(request)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if redirect, ok := errors.AsType[*svn.Error](err); ok {
-			return nil, redirect
-		}
-		if dialErr := ra.DialError(err, "Error running context", "nodename nor servname provided, or not known"); dialErr != nil {
-			return nil, dialErr
-		}
-		return nil, svn.Wrap(svn.ErrRADAVRequestFailed, "", err)
+		return nil, wrapClientDoError(ctx, err)
 	}
 	return response, nil
+}
+
+func wrapClientDoError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if redirect, ok := errors.AsType[*svn.Error](err); ok {
+		return redirect
+	}
+	if dialErr := ra.DialError(err, "Error running context", "nodename nor servname provided, or not known"); dialErr != nil {
+		return dialErr
+	}
+	if locErr := sanitizeLocationParseError(err); locErr != nil {
+		return locErr
+	}
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		sanitized := *urlErr
+		sanitized.URL = ra.SanitizeURL(urlErr.URL)
+		err = &sanitized
+	}
+	return svn.Wrap(svn.ErrRADAVRequestFailed, "", err)
+}
+
+const locationParseErrPrefix = "failed to parse Location header "
+
+// sanitizeLocationParseError converts net/http's pre-CheckRedirect Location
+// parse failure into a sanitized ErrRADAVRelocated domain error without
+// retaining the raw *url.Error cause (which embeds unredacted credentials and
+// query/fragment tokens from the malformed Location header).
+func sanitizeLocationParseError(err error) error {
+	cause := err
+	if urlErr, ok := errors.AsType[*url.Error](err); ok && urlErr.Err != nil {
+		cause = urlErr.Err
+	}
+	msg := cause.Error()
+	after, ok := strings.CutPrefix(msg, locationParseErrPrefix)
+	if !ok {
+		return nil
+	}
+	if quotedPrefix, err := strconv.QuotedPrefix(after); err == nil {
+		if rawLoc, unqErr := strconv.Unquote(quotedPrefix); unqErr == nil {
+			return svn.NewError(svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved to '%s'", ra.SanitizeURL(rawLoc)))
+		}
+	}
+	return svn.NewError(svn.ErrRADAVRelocated, "invalid HTTP redirect Location header")
 }
 
 const maxDrainBytes = 64 << 10

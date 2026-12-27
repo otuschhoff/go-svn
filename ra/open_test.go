@@ -129,6 +129,9 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 		"https://alice:" + secret + "\n@example.com/repo",
 		"https://alice:" + secret + "\r@example.com/repo",
 		"https://alice:" + secret + "\x00@example.com/repo",
+		"https://alice:1234?rest@" + secret + ".example/repo",
+		"https://alice:p@" + secret + "?tail@example.com/repo",
+		"https://alice:p@" + secret + "#tail@example.com/repo",
 		"file:///tmp/repo?token=" + qSecret,
 		"file:///tmp/repo#" + fSecret,
 		"unknown://example.com/repo?token=" + qSecret + "#" + fSecret,
@@ -195,6 +198,38 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 		{
 			raw:  "https://alice:1234" + "\n@example.test/repo",
 			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:1234?rest@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:1234#rest@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "?tail@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "#tail@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice@" + pw + "?tail@host/repo",
+			want: "https://alice@xxxxx",
+		},
+		{
+			raw:  "https://u@" + pw + ":1234?tail@host/repo",
+			want: "https://u@xxxxx",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "\n@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice@" + pw + "#tail@host/repo",
+			want: "https://alice@xxxxx",
 		},
 		{
 			raw:  "http://example.com:8080/repo?token=user@" + qSec,

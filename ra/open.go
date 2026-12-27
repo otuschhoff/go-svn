@@ -226,17 +226,24 @@ func redactMalformedRest(prefix, rest, raw string) string {
 	return prefix + user + redactedPasswordMask + rest[at+1:]
 }
 
-func redactSplitAuthority(trimmed, beforeQF string) (string, bool) {
-	prefix, rest, hasAuth, malformedScheme := splitURLPrefix(beforeQF)
+func redactSplitAuthority(trimmed, beforeTrunc string) (string, bool) {
+	prefix, rest, hasAuth, malformedScheme := splitURLPrefix(beforeTrunc)
 	if !hasAuth && !malformedScheme {
 		return "", false
 	}
-	authPart, _, _ := strings.Cut(rest, "/")
-	if strings.IndexByte(authPart, '@') >= 0 {
-		return "", false
+	authPart, _, hasSlash := strings.Cut(rest, "/")
+	suffix := trimmed[len(beforeTrunc):]
+	// When truncation occurs inside the authority (!hasSlash) and the discarded
+	// suffix contains '@', any ':...' or '@...' in authPart (such as
+	// "https://alice:1234?rest@host/repo" or "https://alice:p@secret?tail@host/repo")
+	// may be part of a split userinfo token before the real '@host'.
+	if !hasSlash && strings.IndexByte(suffix, '@') >= 0 {
+		if delim := strings.IndexAny(authPart, ":@"); delim >= 0 {
+			return prefix + authPart[:delim+1] + "xxxxx", true
+		}
 	}
 	user, _, hasColon := strings.Cut(authPart, ":")
-	if !hasColon {
+	if strings.IndexByte(authPart, '@') >= 0 || !hasColon {
 		return "", false
 	}
 	_, parseErr := url.Parse(trimmed)
