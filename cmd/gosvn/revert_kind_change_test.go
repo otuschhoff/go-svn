@@ -309,6 +309,23 @@ func TestRevertObstructionLimits(t *testing.T) {
 	runCLI(t, "revert", "-R", "alias/w")
 	read("w/c", "c\n")
 
+	// Text bases that only a working file has: expanded keywords, and an unchanged link to a directory.
+	write("w/k", "$Rev$\n")
+	must(os.Symlink("e", filepath.Join("w", "l")))
+	runCLI(t, "add", "w/k", "w/l")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "n")
+	runCLI(t, "ps", "svn:keywords", "Rev", "n/k")
+	write("n/k", "$Rev: 1 $\n")
+	runCLI(t, "ps", "p", "v", "n/l")
+	must(os.Rename(format, format+".off"))
+	runCLI(t, "revert", "-R", "n")
+	must(os.Rename(format+".off", format))
+	read("n/k", "$Rev$\n")
+	if link, linkErr := os.Readlink(filepath.Join("n", "l")); linkErr != nil || link != "e" {
+		t.Errorf("versioned symlink: %q, %v", link, linkErr)
+	}
+
 	// A symlink in the place of an empty directory stays, one with children is an error.
 	for _, target := range []string{"../w/c", "nowhere", "."} {
 		must(os.RemoveAll(filepath.Join("w", "e")))

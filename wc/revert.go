@@ -545,11 +545,26 @@ func (database *Database) fetchTextBases(ctx context.Context, relpath string, pa
 		if err != nil {
 			return svn.Wrap(svn.ErrWCCorrupt, err.Error(), err)
 		}
-		if err = closeTextBase(database.OpenPristine(ctx, checksum)); err != nil {
+		if err = database.storeTextBase(ctx, checksum); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// storeTextBase also stores a text base that is read from a working file, which the revert may change or remove.
+func (database *Database) storeTextBase(ctx context.Context, checksum svn.Checksum) error {
+	base, err := database.OpenPristine(ctx, checksum)
+	if err != nil {
+		return err
+	}
+	if _, inMemory := base.(memoryBase); inMemory {
+		_, err = database.installPristineReader(ctx, base)
+	}
+	if closeErr := base.Close(); err == nil && closeErr != nil {
+		err = fmt.Errorf("close text base: %w", closeErr)
+	}
+	return err
 }
 
 // closeTextBase only checks that a text base can be opened, which fetches it if necessary.
