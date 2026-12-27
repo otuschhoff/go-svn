@@ -18,15 +18,15 @@
 | `--disable-v2` | `false` | Advertise HTTPv1 DeltaV discovery only (`SVNAdvertiseV2Protocol Off`). |
 | `--max-request-size MiB` | `0` | Maximum HTTP request body size in MiB (`0` disables; control XML stays bounded). |
 | `--max-concurrent-requests N` | `0` | Shed excess concurrent requests with `503 Service Unavailable` (`0` unlimited). |
-| `--tls-cert FILE`, `--tls-key FILE` | | Enable HTTPS (enforces TLS 1.2+ and validates key pair before listening). |
+| `--tls-cert FILE`, `--tls-key FILE` | | Enable HTTPS with the given PEM certificate and private key. |
 | `--read-timeout`, `--write-timeout` | `0` | Optional `http.Server` read/write timeouts (`ReadHeaderTimeout` is `10s`, `IdleTimeout` is `60s`). |
-| `-h`, `--help`, `--version` | | Print usage or version and exit `0` (usage errors exit `2`; runtime errors exit `1`). |
+| `--version` | `false` | Print program version and exit `0`. |
 
 All locations share the process-wide FSFS caches (`16 MiB` by default). Set [the same cache flags as gosvnserve](../gosvnserve/README.md) on the command line, not per location: `-M`/`--memory-cache-size`, `--cache-txdeltas`, `--cache-fulltexts`, `--cache-nodeprops`, `--cache-revprops`, `--block-read`.
 
 Use `--parent-path DIR --mount-path /svn` for a collection, or `--root-path DIR` for one repository. Repeated `--location /prefix=parent:DIR` or `--location /prefix=repo:DIR` mounts share the command-line authentication and authz settings. Duplicate mount prefixes (such as `/svn` and `/svn/`, or `/` and an empty `--mount-path`) and Go `ServeMux` wildcard metacharacters (`{`, `}`, `$`) are rejected at startup.
 
-When `--password-file` is configured without `--require-user`, anonymous requests are allowed only for `GET`, `HEAD`, `PROPFIND`, `OPTIONS`, and `REPORT` (matching Apache Subversion's `<LimitExcept GET PROPFIND OPTIONS REPORT>` in `davautocheck.sh`), while `MOVE` and all mutating WebDAV methods require a valid non-empty Basic user.
+When `--password-file` is configured without `--require-user`, requests without an `Authorization` header bypass Basic authentication for methods outside `dav.IsWriteMethod` (challenging with `401` if `authz` denies anonymous access), while write and lock methods in `dav.IsWriteMethod` require Basic authentication.
 
 ## Multi-Location & Redirect JSON (`--locations`)
 
@@ -58,11 +58,11 @@ Each DAV location needs a decoded URL `Prefix`, a repository `Parent` directory,
 | user, anonymous-off | Require valid-user with Satisfy All. Turning AuthzSVNAnonymous off has the same effect here. |
 | mixed | Satisfy Any. Try anonymous access unless credentials were supplied; challenge if needed. |
 | no-auth-when-anonymous | AuthzSVNNoAuthWhenAnonymousAllowed. Reproduces httpd 2.4's 500 when the anonymous check succeeds (upstream XFAIL). |
-| group | Require authentication. If SVN rules deny access, fall back to `Group` in `GroupFile` (Apache `AuthGroupFile` syntax: `readers: alice bob "charlie smith"`, `#` comments, `\` line continuations, and merged duplicate group lines). This is **not** a group restriction on SVN grants. |
-| any, all | Require valid-user OR/AND an exact RFC 9110 `Header` = `Value` match, subject to SVN rules. |
+| group | Require authentication. If SVN rules deny access, fall back to `Group` in `GroupFile` (whitespace-separated lines like `readers: alice bob`, with `#` comment lines ignored). This is **not** a group restriction on SVN grants. |
+| any, all | Require valid-user OR/AND an exact `Header` = `Value` match, subject to SVN rules. |
 | plain | Non-DAV `OPTIONS` (`200 OK`, `Content-Length: 0`) and otherwise `404`. Only needs a prefix. |
 
-Except for `anonymous` and `plain`, modes require `--password-file`, an `htpasswd` file with bcrypt, `$apr1$`, or `{SHA}` entries. The server checks for a changed password or group file via SHA-256 content digest at most every two seconds, coalescing concurrent reloads. If it cannot read or parse the updated file, it logs a sanitized single-line warning and retains the previous entries. After removing a user, make a request with that name: it must fail with `401`. Unsalted `{SHA}` hashes and plain HTTP are for isolated tests, not deployment; use bcrypt + `--tls-cert`/`--tls-key` in production.
+Except for `anonymous` and `plain`, modes require `--password-file`, an `htpasswd` file with bcrypt, `$apr1$`, or `{SHA}` entries. The server checks for a changed password or group file via SHA-256 content digest at most every two seconds, coalescing concurrent reloads. If it cannot read the updated file, it logs the error and retains the previous entries; readable updates replace the active entries (lines without `:` are ignored). After removing a user, make a request with that name: it must fail with `401`. Unsalted `{SHA}` hashes and plain HTTP are for isolated tests, not deployment; use bcrypt + `--tls-cert`/`--tls-key` in production.
 
 Optional booleans: `Lowercase` folds ASCII for SVN rules only, `ListParentPath` enables a filtered parent index, and `DenyRecursiveRoot` implements `mod_dontdothat`'s `[recursive-actions] / = deny` for update and replay `REPORT`s.
 

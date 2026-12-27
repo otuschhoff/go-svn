@@ -59,12 +59,24 @@ func TestMountPrefixValidationWildcardAndDuplicateGuards(t *testing.T) {
 		}
 	}
 
-	// Invalid ^/ authz path in single-mount mode is rejected upfront.
+	// Invalid ^/ authz path in single-mount mode is rejected upfront, while
+	// literal FSFS backslashes (such as ^/policy\..\rules) remain valid on every OS.
 	for _, badAuthz := range []string{"^/", "^/../secret", "^/a//b", "bad\npath"} {
-		opts := options{base: dav.Handler{RootPath: repoPath, AuthzFile: badAuthz}}
+		opts := options{base: dav.Handler{RootPath: repoPath, MountPath: "/svn", AuthzFile: badAuthz}}
 		if _, err := opts.handler(); err == nil {
 			t.Errorf("single-mount options.handler(AuthzFile=%q) = nil, want error", badAuthz)
 		}
+	}
+	backslashAuthzOpts := options{base: dav.Handler{RootPath: repoPath, MountPath: "/svn", AuthzFile: `^/policy\..\rules`}}
+	if _, err := backslashAuthzOpts.handler(); err != nil {
+		t.Fatalf("literal FSFS backslash authz path rejected: %v", err)
+	}
+	backslashJSON := filepath.Join(dir, "backslash-authz.json")
+	if err := os.WriteFile(backslashJSON, []byte(`{"Locations":[{"Prefix":"/pub","Parent":"`+filepath.ToSlash(dir)+`","Mode":"anonymous","AuthzFile":"^/policy\\..\\rules"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configure(backslashJSON, dav.Handler{}, "", func(string, http.Handler) error { return nil }, http.NewServeMux()); err != nil {
+		t.Fatalf("JSON location literal FSFS backslash authz path rejected: %v", err)
 	}
 
 	// Duplicate mounts across CLI flags (/svn vs /svn/, or "" vs "/") must
@@ -135,13 +147,15 @@ func TestRedirects307And308EncodedSlashesOpenRedirectAndPlainOptions(t *testing.
 		t.Fatalf("307 redirect = (%d, %q)", w307.Code, w307.Header().Get("Location"))
 	}
 
-	// Open-redirect guard when To="/" and request suffix begins with "/"
-	// ("/perm//evil.example/repo" -> would otherwise form "//evil.example/repo")!
-	rOpen := httptest.NewRequest(http.MethodGet, "http://example.org/perm//evil.example/repo", nil)
-	wOpen := httptest.NewRecorder()
-	h.ServeHTTP(wOpen, rOpen)
-	if wOpen.Code != http.StatusBadRequest {
-		t.Fatalf("protocol-relative suffix redirect = %d (%q), want 400", wOpen.Code, wOpen.Header().Get("Location"))
+	// Open-redirect guard when To="/" and request suffix begins with "/" or "\"
+	// ("/perm//evil.example/repo" or "/perm/%5Cevil.example/repo")!
+	for _, openSuffix := range []string{"/perm//evil.example/repo", "/perm/%5cevil.example/repo", "/perm/%5Cevil.example/repo"} {
+		rOpen := httptest.NewRequest(http.MethodGet, "http://example.org"+openSuffix, nil)
+		wOpen := httptest.NewRecorder()
+		h.ServeHTTP(wOpen, rOpen)
+		if wOpen.Code != http.StatusBadRequest {
+			t.Fatalf("protocol-relative/backslash suffix %q redirect = %d (%q), want 400", openSuffix, wOpen.Code, wOpen.Header().Get("Location"))
+		}
 	}
 
 	// Encoded slash (%2f / %2F) under redirect prefix returns 404 (AllowEncodedSlashes Off).

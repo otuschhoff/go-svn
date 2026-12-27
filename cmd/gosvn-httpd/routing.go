@@ -56,7 +56,9 @@ func validateAuthzPath(spec string) error {
 		}
 	}
 	if name, ok := strings.CutPrefix(spec, repoAuthzPrefix); ok {
-		if name == "" || strings.Contains(name, "//") || strings.Contains(name, "\\") || path.Clean("/"+name) != "/"+name {
+		// Literal '\' is a valid FSFS filename character (see server/config.go),
+		// so only slash-segment cleanliness is enforced here.
+		if name == "" || strings.Contains(name, "//") || path.Clean("/"+name) != "/"+name {
 			return errors.New("invalid repository authz path")
 		}
 	}
@@ -106,7 +108,10 @@ func hasEncodedSlash(escapedPath string) bool {
 }
 
 func isSafeRedirectTargetPath(targetPath string) bool {
-	if !strings.HasPrefix(targetPath, "/") || strings.HasPrefix(targetPath, "//") || !utf8.ValidString(targetPath) {
+	if !strings.HasPrefix(targetPath, "/") || strings.HasPrefix(targetPath, "//") || strings.HasPrefix(targetPath, "/\\") || !utf8.ValidString(targetPath) {
+		return false
+	}
+	if len(targetPath) > 1 && (targetPath[1] == '/' || targetPath[1] == '\\') {
 		return false
 	}
 	for i := range len(targetPath) {
