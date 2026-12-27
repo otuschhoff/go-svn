@@ -50,11 +50,12 @@ const (
 	workQueueBatchSize      = 256
 	workQueueBatchInitCap   = 32
 	workQueueBatchSavepoint = "SAVEPOINT workqueue_batch"
-	// Deleting a negative INTEGER PRIMARY KEY dirties no pages while acquiring
-	// SQLite's RESERVED write lock before reading WORK_QUEUE (honoring
-	// busy_timeout since no SHARED lock is held yet, and nesting cleanly when
-	// an outer transaction such as updateEditor's BEGIN IMMEDIATE is active).
-	workQueueBatchWriteLock = "DELETE FROM WORK_QUEUE WHERE id = -1"
+	// Always-false DELETE acquires SQLite's RESERVED write lock via
+	// OP_Transaction(write=1) before reading WORK_QUEUE without touching or
+	// deleting any row (even explicit negative IDs), honoring busy_timeout
+	// and nesting cleanly inside outer transactions like updateEditor's
+	// BEGIN IMMEDIATE.
+	workQueueBatchWriteLock = "DELETE FROM WORK_QUEUE WHERE 0"
 	workQueueBatchRollback  = "ROLLBACK TO SAVEPOINT workqueue_batch"
 	workQueueBatchRelease   = "RELEASE SAVEPOINT workqueue_batch"
 

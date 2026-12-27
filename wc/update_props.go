@@ -160,7 +160,7 @@ func (database *Database) collectExternals(ctx context.Context, target, base, an
 		database.wcID, target, descendantPattern(target)); err != nil {
 		return sqlTargetError("clear externals of missing directories under", target, err)
 	}
-	rows, err := database.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),COALESCE(a.properties,n.properties)
+	rows, err := database.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),n.presence,COALESCE(a.properties,n.properties)
  FROM NODES_CURRENT n LEFT JOIN ACTUAL_NODE a ON n.wc_id=a.wc_id AND n.local_relpath=a.local_relpath
  WHERE n.wc_id=? AND n.kind='dir' AND n.presence IN ('normal','incomplete')
  AND (n.local_relpath=? OR n.local_relpath LIKE ? ESCAPE '#')
@@ -177,9 +177,18 @@ func (database *Database) collectExternals(ctx context.Context, target, base, an
 	var dirs []definition
 	for rows.Next() {
 		var d definition
+		var presence string
 		var data []byte
-		if err := rows.Scan(&d.local, &d.repos, &data); err != nil {
+		if err := rows.Scan(&d.local, &d.repos, &presence, &data); err != nil {
 			return sqlTargetError("scan external definition under", target, err)
+		}
+		// An incomplete defining directory whose property list has not been
+		// stored yet (NULL or zero-length; an explicitly empty property list
+		// is stored as the 2-byte skel "()") may have been selected solely via
+		// existing EXTERNALS rows. Retain those registrations until properties
+		// arrive rather than dropping them as an empty definition.
+		if presence == string(PresenceIncomplete) && len(data) == 0 {
+			continue
 		}
 		properties, err := parseProperties(data)
 		if err != nil {

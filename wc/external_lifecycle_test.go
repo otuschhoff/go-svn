@@ -152,13 +152,20 @@ func TestCollectExternalsClearsNonNormalOrReplacedDefiningNodes(t *testing.T) {
 	defer testutil.Close(t, db)
 	ctx := t.Context()
 
-	// Seed defining nodes: normal dir (kept), incomplete dir (kept per Apache
-	// STMT_SELECT_EXTERNAL_PROPERTIES), excluded dir (cleared), dir replaced
-	// by a file (cleared), and locally deleted dir (cleared).
+	// Seed defining nodes:
+	// - keep: normal dir with svn:externals (kept)
+	// - inc: incomplete dir with svn:externals (kept per Apache STMT_SELECT_EXTERNAL_PROPERTIES)
+	// - inc_noprops: incomplete dir with NULL properties (existing EXTERNALS kept until props arrive)
+	// - inc_empty: incomplete dir with zero-length properties (existing EXTERNALS kept until props arrive)
+	// - inc_cleared: incomplete dir with explicit empty skel '()' (cleared)
+	// - excl/file/del/gone: non-normal or non-dir defining nodes (cleared)
 	for _, stmt := range []string{
 		`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
 		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties) VALUES (1,'keep',0,'',1,'keep',1,'normal','dir','(svn:externals 8 ^/a ext )')`,
 		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties) VALUES (1,'inc',0,'',1,'inc',1,'incomplete','dir','(svn:externals 8 ^/a ext )')`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties) VALUES (1,'inc_noprops',0,'',1,'inc_noprops',1,'incomplete','dir',NULL)`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties) VALUES (1,'inc_empty',0,'',1,'inc_empty',1,'incomplete','dir',X'')`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties) VALUES (1,'inc_cleared',0,'',1,'inc_cleared',1,'incomplete','dir','()')`,
 		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'excl',0,'',1,'excl',1,'excluded','dir')`,
 		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'file',0,'',1,'file',1,'normal','file')`,
 		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'del',0,'',1,'del',1,'normal','dir')`,
@@ -168,7 +175,7 @@ func TestCollectExternalsClearsNonNormalOrReplacedDefiningNodes(t *testing.T) {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
-	for _, def := range []string{"keep", "inc", "excl", "file", "del", "gone"} {
+	for _, def := range []string{"keep", "inc", "inc_noprops", "inc_empty", "inc_cleared", "excl", "file", "del", "gone"} {
 		ext := External{
 			LocalPath:           def + "/ext",
 			ParentPath:          def,
@@ -190,8 +197,14 @@ func TestCollectExternalsClearsNonNormalOrReplacedDefiningNodes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Externals: %v", err)
 	}
-	if len(got) != 2 || got[0].LocalPath != "inc/ext" || got[1].LocalPath != "keep/ext" {
-		t.Fatalf("remaining externals = %+v, want only inc/ext and keep/ext", got)
+	want := []string{"inc/ext", "inc_empty/ext", "inc_noprops/ext", "keep/ext"}
+	if len(got) != len(want) {
+		t.Fatalf("remaining externals = %+v, want %v", got, want)
+	}
+	for i, w := range want {
+		if got[i].LocalPath != w {
+			t.Fatalf("remaining[%d] = %q, want %q (all=%+v)", i, got[i].LocalPath, w, got)
+		}
 	}
 }
 
@@ -852,56 +865,116 @@ func TestRemoveFileExternalRejectsObstructingEmptyDir(t *testing.T) {
 
 func TestRemoveExternalRejectsSymlinkedEnclosingAdminDir(t *testing.T) {
 	t.Parallel()
-	outer := createTestWorkingCopy(t)
-	defer testutil.Close(t, outer)
-	outside := createTestWorkingCopy(t)
-	defer testutil.Close(t, outside)
-	ctx := t.Context()
+	for _, tc := range []struct {
+		name      string
+		symlinkDB bool
+	}{
+		{name: "symlinked_enclosing_admin_dir", symlinkDB: false},
+		{name: "symlinked_enclosing_wc_db", symlinkDB: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			outer := createTestWorkingCopy(t)
+			defer testutil.Close(t, outer)
+			outside := createTestWorkingCopy(t)
+			defer testutil.Close(t, outside)
+			ctx := t.Context()
 
-	if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := outside.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
-		t.Fatal(err)
-	}
-	// Trigger on outside's WC_LOCK fails loudly if anything opens outside's wc.db
-	// writable and tries to lock it via the symlinked .svn entry.
-	if _, err := outside.sql.ExecContext(ctx, `CREATE TRIGGER forbid_lock BEFORE INSERT ON WC_LOCK BEGIN SELECT RAISE(ABORT, 'outside wc touched'); END`); err != nil {
-		t.Fatal(err)
+			if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := outside.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+				t.Fatal(err)
+			}
+			// Trigger on outside's WC_LOCK fails loudly if anything opens
+			// outside's wc.db writable and tries to lock it via the symlink.
+			if _, err := outside.sql.ExecContext(ctx, `CREATE TRIGGER forbid_lock BEFORE INSERT ON WC_LOCK BEGIN SELECT RAISE(ABORT, 'outside wc touched'); END`); err != nil {
+				t.Fatal(err)
+			}
+
+			parentDir := filepath.Join(outer.RootPath(), "parent")
+			subDir := filepath.Join(parentDir, "sub")
+			if err := os.MkdirAll(subDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if tc.symlinkDB {
+				parentAdmin := filepath.Join(parentDir, adminDirName)
+				if err := os.MkdirAll(parentAdmin, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(outside.RootPath(), adminDirName, wcDBFileName), filepath.Join(parentAdmin, wcDBFileName)); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			} else if err := os.Symlink(filepath.Join(outside.RootPath(), adminDirName), filepath.Join(parentDir, adminDirName)); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+
+			ext := External{
+				LocalPath:           "parent/sub/ext",
+				ParentPath:          "parent/sub",
+				RepositoryID:        1,
+				Presence:            PresenceNormal,
+				Kind:                svn.NodeDir,
+				DefinitionPath:      "",
+				DefinitionReposPath: "a",
+			}
+			if err := outer.RegisterExternal(ctx, ext); err != nil {
+				t.Fatal(err)
+			}
+
+			err := outer.RemoveExternal(ctx, ext, false)
+			if !errors.Is(err, ErrExternalParentCleanup) || !errors.Is(err, svn.ErrWCObstructedUpdate) {
+				t.Fatalf("RemoveExternal(%s) = %v, want ErrExternalParentCleanup + ErrWCObstructedUpdate", tc.name, err)
+			}
+			if externals, extErr := outer.Externals(ctx); extErr != nil || len(externals) != 0 {
+				t.Fatalf("EXTERNALS after %s = (%+v, %v), want unregistered", tc.name, externals, extErr)
+			}
+			if _, statErr := os.Stat(subDir); statErr != nil {
+				t.Fatalf("parent/sub unexpectedly removed across symlinked boundary: %v", statErr)
+			}
+		})
 	}
 
-	parentDir := filepath.Join(outer.RootPath(), "parent")
-	subDir := filepath.Join(parentDir, "sub")
-	if err := os.MkdirAll(subDir, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(outside.RootPath(), adminDirName), filepath.Join(parentDir, adminDirName)); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
-	}
+	t.Run("symlinked_dir_external_wc_db", func(t *testing.T) {
+		t.Parallel()
+		outer := createTestWorkingCopy(t)
+		defer testutil.Close(t, outer)
+		outside := createTestWorkingCopy(t)
+		defer testutil.Close(t, outside)
+		ctx := t.Context()
 
-	ext := External{
-		LocalPath:           "parent/sub/ext",
-		ParentPath:          "parent/sub",
-		RepositoryID:        1,
-		Presence:            PresenceNormal,
-		Kind:                svn.NodeDir,
-		DefinitionPath:      "",
-		DefinitionReposPath: "a",
-	}
-	if err := outer.RegisterExternal(ctx, ext); err != nil {
-		t.Fatal(err)
-	}
-
-	err := outer.RemoveExternal(ctx, ext, false)
-	if !errors.Is(err, ErrExternalParentCleanup) || !errors.Is(err, svn.ErrWCObstructedUpdate) {
-		t.Fatalf("RemoveExternal(symlinked parent .svn) = %v, want ErrExternalParentCleanup + ErrWCObstructedUpdate", err)
-	}
-	if externals, extErr := outer.Externals(ctx); extErr != nil || len(externals) != 0 {
-		t.Fatalf("EXTERNALS after symlinked parent .svn = (%+v, %v), want unregistered", externals, extErr)
-	}
-	if _, statErr := os.Stat(subDir); statErr != nil {
-		t.Fatalf("parent/sub unexpectedly removed across symlinked .svn boundary: %v", statErr)
-	}
+		if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := outside.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := outside.sql.ExecContext(ctx, `CREATE TRIGGER forbid_lock BEFORE INSERT ON WC_LOCK BEGIN SELECT RAISE(ABORT, 'outside wc touched'); END`); err != nil {
+			t.Fatal(err)
+		}
+		extAdmin := filepath.Join(outer.RootPath(), "ext", adminDirName)
+		if err := os.MkdirAll(extAdmin, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside.RootPath(), adminDirName, wcDBFileName), filepath.Join(extAdmin, wcDBFileName)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		ext := External{
+			LocalPath:           "ext",
+			ParentPath:          "",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      "",
+			DefinitionReposPath: "a",
+		}
+		if err := outer.RegisterExternal(ctx, ext); err != nil {
+			t.Fatal(err)
+		}
+		if err := outer.RemoveExternal(ctx, ext, false); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+			t.Fatalf("RemoveExternal(dir external with symlinked wc.db) = %v, want ErrWCObstructedUpdate", err)
+		}
+	})
 }
 
 func TestRemoveExternalRestoresTrackedFileExternalOnSymlinkObstruction(t *testing.T) {
@@ -1064,79 +1137,181 @@ func TestRemoveDirectoryExternalDetachedPermissionErrorUnregisters(t *testing.T)
 	}
 }
 
-func TestRemoveExternalDeleteFailureAfterDetachmentMarksDetached(t *testing.T) {
+func TestRemoveExternalDeleteFailurePreventsDetachment(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name           string
-		unversioned    bool
-		wantLeftModErr bool
-	}{
-		{name: "clean_dir_external", unversioned: false, wantLeftModErr: false},
-		{name: "dir_external_with_unversioned_files", unversioned: true, wantLeftModErr: true},
+	outer := createTestWorkingCopy(t)
+	defer testutil.Close(t, outer)
+	ctx := t.Context()
+
+	if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+		t.Fatal(err)
+	}
+	extRoot := filepath.Join(outer.RootPath(), "ext")
+	inner, err := Create(ctx, extRoot, CreateOptions{
+		RepositoryRoot: "file:///repo",
+		RepositoryUUID: "uuid-inner",
+		RepositoryPath: "lib",
+		Revision:       1,
+		Depth:          svn.DepthInfinity,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = inner.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+		_ = inner.Close()
+		t.Fatal(err)
+	}
+	if err = inner.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ext := External{
+		LocalPath:           "ext",
+		ParentPath:          "",
+		RepositoryID:        1,
+		Presence:            PresenceNormal,
+		Kind:                svn.NodeDir,
+		DefinitionPath:      "",
+		DefinitionReposPath: "lib",
+	}
+	if err = outer.RegisterExternal(ctx, ext); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = outer.sql.ExecContext(ctx, `CREATE TRIGGER reject_ext_delete BEFORE DELETE ON EXTERNALS BEGIN SELECT RAISE(ABORT, 'delete blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Because EXTERNALS is retired BEFORE destructive detachment, a DELETE
+	// failure leaves nested .svn and EXTERNALS intact rather than detaching
+	// the working copy while keeping a stale EXTERNALS row behind.
+	err = outer.RemoveExternal(ctx, ext, false)
+	if err == nil || !strings.Contains(err.Error(), "delete blocked") || errors.Is(err, ErrExternalDetached) {
+		t.Fatalf("RemoveExternal(delete SQL failure) = %v, want non-detached delete blocked error", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(extRoot, adminDirName, wcDBFileName)); statErr != nil {
+		t.Fatalf("ext/.svn/wc.db was detached despite DELETE failure: %v", statErr)
+	}
+	if externals, extErr := outer.Externals(ctx); extErr != nil || len(externals) != 1 {
+		t.Fatalf("EXTERNALS after DELETE failure = (%+v, %v), want preserved", externals, extErr)
+	}
+}
+
+func TestRestoreExternalProtectsIncompleteNodes(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	for _, stmt := range []string{
+		`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'incdir',0,'',1,'incdir',1,'incomplete','dir')`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'absentdir',0,'',1,'absentdir',1,'not-present','dir')`,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	for _, path := range []string{"incdir", "absentdir"} {
+		ext := External{
+			LocalPath:           path,
+			ParentPath:          "",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      "",
+			DefinitionReposPath: "lib",
+		}
+		if err := db.RestoreExternal(ctx, ext); err != nil {
+			t.Fatalf("RestoreExternal(%s): %v", path, err)
+		}
+	}
+	externals, err := db.Externals(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(externals) != 1 || externals[0].LocalPath != "absentdir" {
+		t.Fatalf("Externals() = %+v, want only absentdir (incomplete node incdir must be protected)", externals)
+	}
+}
+
+func TestRemoveExternalStopsPruningAtReplacementWCOnDefinitionPath(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []svn.NodeKind{svn.NodeDir, svn.NodeFile} {
+		t.Run(kind.String(), func(t *testing.T) {
 			t.Parallel()
 			outer := createTestWorkingCopy(t)
 			defer testutil.Close(t, outer)
 			ctx := t.Context()
 
-			if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
-				t.Fatal(err)
+			// Outer WC has deleted defining directory "def".
+			for _, stmt := range []string{
+				`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+				`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'def',0,'',1,'def',1,'normal','dir')`,
+				`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,presence,kind) VALUES (1,'def',1,'','base-deleted','dir')`,
+			} {
+				if _, err := outer.sql.ExecContext(ctx, stmt); err != nil {
+					t.Fatalf("%s: %v", stmt, err)
+				}
 			}
-			extRoot := filepath.Join(outer.RootPath(), "ext")
-			inner, err := Create(ctx, extRoot, CreateOptions{
-				RepositoryRoot: "file:///repo",
-				RepositoryUUID: "uuid-inner",
-				RepositoryPath: "lib",
+			// Replace "def" on disk with an independent WC owning a normal empty
+			// directory "def/sub".
+			defRoot := filepath.Join(outer.RootPath(), "def")
+			repl, err := Create(ctx, defRoot, CreateOptions{
+				RepositoryRoot: "file:///other-repo",
+				RepositoryUUID: "uuid-replacement",
+				RepositoryPath: "def",
 				Revision:       1,
 				Depth:          svn.DepthInfinity,
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = inner.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
-				_ = inner.Close()
-				t.Fatal(err)
-			}
-			if err = inner.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if tc.unversioned {
-				if err = os.WriteFile(filepath.Join(extRoot, "keep.txt"), []byte("keep\n"), 0o600); err != nil {
-					t.Fatal(err)
+			for _, stmt := range []string{
+				`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+				`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'sub',0,'',1,'def/sub',1,'normal','dir')`,
+			} {
+				if _, err = repl.sql.ExecContext(ctx, stmt); err != nil {
+					_ = repl.Close()
+					t.Fatalf("%s: %v", stmt, err)
 				}
+			}
+			if err = repl.Close(); err != nil {
+				t.Fatal(err)
+			}
+			subDir := filepath.Join(defRoot, "sub")
+			if err = os.MkdirAll(subDir, 0o750); err != nil {
+				t.Fatal(err)
 			}
 
 			ext := External{
-				LocalPath:           "ext",
-				ParentPath:          "",
+				LocalPath:           "def/sub/ext",
+				ParentPath:          "def/sub",
 				RepositoryID:        1,
 				Presence:            PresenceNormal,
-				Kind:                svn.NodeDir,
-				DefinitionPath:      "",
-				DefinitionReposPath: "lib",
+				Kind:                kind,
+				DefinitionPath:      "def",
+				DefinitionReposPath: "lib/ext",
+			}
+			if kind == svn.NodeFile {
+				if err = os.WriteFile(filepath.Join(subDir, "ext"), []byte("old\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = outer.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'def/sub/ext',0,'def/sub',1,'lib/ext',1,'normal','file',1,4)`); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err = outer.RegisterExternal(ctx, ext); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = outer.sql.ExecContext(ctx, `CREATE TRIGGER reject_ext_delete BEFORE DELETE ON EXTERNALS BEGIN SELECT RAISE(ABORT, 'delete blocked'); END`); err != nil {
-				t.Fatal(err)
+			if err = outer.RemoveExternal(ctx, ext, true); err != nil {
+				t.Fatalf("RemoveExternal(%s) = %v, want nil", kind, err)
 			}
-
-			err = outer.RemoveExternal(ctx, ext, false)
-			if !errors.Is(err, ErrExternalDetached) || !strings.Contains(err.Error(), "delete blocked") {
-				t.Fatalf("RemoveExternal(delete SQL failure) = %v, want ErrExternalDetached + delete blocked", err)
+			// Both def/sub and def belong to the replacement WC and must survive.
+			if stat, statErr := os.Stat(subDir); statErr != nil || !stat.IsDir() {
+				t.Fatalf("replacement WC dir def/sub = (%v, %v), want preserved", stat, statErr)
 			}
-			if errors.Is(err, svn.ErrWCLeftLocalMod) != tc.wantLeftModErr {
-				t.Fatalf("errors.Is(err, ErrWCLeftLocalMod) = %t (err=%v), want %t", errors.Is(err, svn.ErrWCLeftLocalMod), err, tc.wantLeftModErr)
-			}
-			if _, statErr := os.Stat(filepath.Join(extRoot, adminDirName)); !errors.Is(statErr, os.ErrNotExist) {
-				t.Fatalf("ext/.svn still exists: %v", statErr)
-			}
-			if tc.unversioned {
-				if got := string(testutil.ReadFile(t, filepath.Join(extRoot, "keep.txt"))); got != "keep\n" {
-					t.Fatalf("unversioned keep.txt = %q, want preserved", got)
-				}
+			if stat, statErr := os.Stat(filepath.Join(defRoot, adminDirName, wcDBFileName)); statErr != nil || !stat.Mode().IsRegular() {
+				t.Fatalf("replacement WC def/.svn/wc.db = (%v, %v), want preserved", stat, statErr)
 			}
 		})
 	}

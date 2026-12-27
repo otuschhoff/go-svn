@@ -537,4 +537,30 @@ func TestWorkQueueConcurrentHandlesSerializeReplay(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("explicit_negative_id_not_dropped_by_write_lock", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		src := filepath.Join(db.RootPath(), "neg-src.txt")
+		dst := filepath.Join(db.RootPath(), "neg-dst.txt")
+		if err := os.WriteFile(src, []byte("negative-id\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		data, err := FileMoveWork("neg-src.txt", "neg-dst.txt").MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.sql.ExecContext(ctx, `INSERT INTO WORK_QUEUE (id, work) VALUES (-1, ?)`, data); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.RunWorkQueue(ctx); err != nil {
+			t.Fatalf("RunWorkQueue(id=-1) = %v, want nil", err)
+		}
+		if got := string(testutil.ReadFile(t, dst)); got != "negative-id\n" {
+			t.Fatalf("neg-dst.txt = %q, want negative-id", got)
+		}
+	})
 }

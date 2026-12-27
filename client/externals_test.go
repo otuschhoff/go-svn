@@ -1515,7 +1515,7 @@ func TestProbingCallersSkipExternalUnderFileAncestor(t *testing.T) {
 	}
 }
 
-func TestDirExternalDeleteSQLFailureDoesNotResurrect(t *testing.T) {
+func TestDirExternalDeleteSQLFailureLeavesExternalIntact(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
@@ -1554,9 +1554,9 @@ func TestDirExternalDeleteSQLFailureDoesNotResurrect(t *testing.T) {
 
 	// After remainingExternals and processExternals finish (at ActionExternalEnd
 	// for k/keep, immediately before the removal loop), re-seed a/ext1 and block
-	// DELETE on a/ext1 so RemoveExternal detaches a/ext1/.svn on disk and then
-	// fails unregistering in SQLite. Also guard against restoring a/ext1 via
-	// BEFORE INSERT so any erroneous restoration fails loudly.
+	// DELETE on a/ext1. Because RemoveExternal retires EXTERNALS BEFORE
+	// destructive detachment, a/ext1/.svn stays intact and both a/ext1 and
+	// b/ext2 remain registered for a clean retry.
 	armed := false
 	_, err = instance.Update(ctx, working, 2, wc.UpdateOptions{
 		Depth: svn.DepthUnknown,
@@ -1574,7 +1574,6 @@ func TestDirExternalDeleteSQLFailureDoesNotResurrect(t *testing.T) {
 			for _, stmt := range []string{
 				`INSERT OR IGNORE INTO EXTERNALS (wc_id,local_relpath,parent_relpath,repos_id,presence,kind,def_local_relpath,def_repos_relpath) VALUES (1,'a/ext1','a',1,'normal','dir','a','lib')`,
 				`CREATE TRIGGER fail_del_ext1 BEFORE DELETE ON EXTERNALS WHEN OLD.local_relpath='a/ext1' BEGIN SELECT RAISE(ABORT, 'delete ext1 blocked'); END`,
-				`CREATE TRIGGER forbid_restore_ext1 BEFORE INSERT ON EXTERNALS WHEN NEW.local_relpath='a/ext1' BEGIN SELECT RAISE(ABORT, 'must not restore detached ext1'); END`,
 			} {
 				if _, execErr := sqlDB.ExecContext(ctx, stmt); execErr != nil {
 					t.Errorf("%s: %v", stmt, execErr)
@@ -1582,14 +1581,14 @@ func TestDirExternalDeleteSQLFailureDoesNotResurrect(t *testing.T) {
 			}
 		},
 	})
-	if !errors.Is(err, wc.ErrExternalDetached) || !strings.Contains(err.Error(), "delete ext1 blocked") {
-		t.Fatalf("Update(r2 with DELETE failure on a/ext1) = %v, want ErrExternalDetached + delete ext1 blocked", err)
+	if err == nil || !strings.Contains(err.Error(), "delete ext1 blocked") || errors.Is(err, wc.ErrExternalDetached) {
+		t.Fatalf("Update(r2 with DELETE failure on a/ext1) = %v, want non-detached delete ext1 blocked", err)
 	}
-	if strings.Contains(err.Error(), "must not restore detached ext1") {
-		t.Fatalf("reconcileExternals erroneously tried to restore detached a/ext1: %v", err)
+	if _, statErr := os.Stat(filepath.Join(working, "a", "ext1", ".svn", "wc.db")); statErr != nil {
+		t.Fatalf("a/ext1/.svn/wc.db was detached despite DELETE failure: %v", statErr)
 	}
 
-	// Verify the unattempted pending removal b/ext2 WAS restored for retry.
+	// Verify both a/ext1 and the unattempted pending removal b/ext2 are registered.
 	db, err := wc.Open(ctx, working, wc.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -1599,14 +1598,12 @@ func TestDirExternalDeleteSQLFailureDoesNotResurrect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundExt2 := false
+	seen := make(map[string]bool, len(externals))
 	for _, ext := range externals {
-		if ext.LocalPath == "b/ext2" {
-			foundExt2 = true
-		}
+		seen[ext.LocalPath] = true
 	}
-	if !foundExt2 {
-		t.Fatalf("pending removal b/ext2 was not restored after a/ext1 failure: %+v", externals)
+	if !seen["a/ext1"] || !seen["b/ext2"] {
+		t.Fatalf("expected both a/ext1 and b/ext2 registered for retry, got %+v", externals)
 	}
 }
 
