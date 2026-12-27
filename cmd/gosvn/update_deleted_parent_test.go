@@ -230,3 +230,29 @@ func TestUpdateKeepsWorkingCopyAtDeletedExternal(t *testing.T) {
 		}
 	}
 }
+
+// A commit of a copy with --depth empty leaves file_external=0 on its children, which are no externals.
+func TestRevertDeletedShallowCommittedCopy(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	url := repo.URL()
+	runCLI(t, "mkdir", "--parents", "-mx", url+"/src/s")
+	runCLI(t, "co", url, "w")
+	if err := os.WriteFile(filepath.Join("w", "src", "s", "f"), []byte("f\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "add", "w/src/s/f")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "w")
+	runCLI(t, "cp", "w/src", "w/c")
+	runCLI(t, "ci", "--depth", "empty", "-mx", "w/c")
+	runCLI(t, "rm", "w/c")
+	runCLI(t, "revert", "-R", "w/c")
+	if text, readErr := os.ReadFile(filepath.Join("w", "c", "s", "f")); readErr != nil || string(text) != "f\n" {
+		t.Errorf("reverted file: %q, %v", text, readErr)
+	}
+}

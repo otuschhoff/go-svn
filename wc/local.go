@@ -1091,18 +1091,8 @@ func (database *Database) resolveDeleteConflicts(ctx context.Context, relpath st
 }
 
 func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpath string, kind svn.NodeKind, keepLocal bool, fn notify.Func) error {
-	if err := database.unregisterExternalsBelow(ctx, relpath, keepLocal); err != nil {
-		return err
-	}
-	var err error
-	var deleted []string
-	if fn != nil && kind == svn.NodeDir {
-		deleted, err = database.presentPaths(ctx, relpath)
-		if err != nil {
-			return err
-		}
-	}
-	if err := database.insertDeleteLayer(ctx, relpath); err != nil {
+	deleted, err := database.deleteNodes(ctx, relpath, fn != nil && kind == svn.NodeDir, keepLocal)
+	if err != nil {
 		return err
 	}
 	if _, err := database.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET properties=NULL WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')", database.wcID, relpath, descendantPattern(relpath)); err != nil {
@@ -1131,12 +1121,45 @@ func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpa
 	return nil
 }
 
+// deleteNodes hides a node and forgets the externals below it, or does neither. With list it returns the nodes that were present.
+func (database *Database) deleteNodes(ctx context.Context, relpath string, list, keepLocal bool) ([]string, error) {
+	if _, err := database.sql.ExecContext(ctx, `SAVEPOINT delete_nodes`); err != nil {
+		return nil, sqlTargetError("create savepoint to delete", relpath, err)
+	}
+	released := false
+	defer func() {
+		if !released {
+			noCancel := context.WithoutCancel(ctx)
+			_, _ = database.sql.ExecContext(noCancel, `ROLLBACK TO delete_nodes`)
+			_, _ = database.sql.ExecContext(noCancel, `RELEASE delete_nodes`)
+		}
+	}()
+	if err := database.unregisterExternalsBelow(ctx, relpath, keepLocal); err != nil {
+		return nil, err
+	}
+	var deleted []string
+	if list {
+		var err error
+		if deleted, err = database.presentPaths(ctx, relpath); err != nil {
+			return nil, err
+		}
+	}
+	if err := database.insertDeleteLayer(ctx, relpath); err != nil {
+		return nil, err
+	}
+	if _, err := database.sql.ExecContext(ctx, `RELEASE delete_nodes`); err != nil {
+		return nil, sqlTargetError("release savepoint to delete", relpath, err)
+	}
+	released = true
+	return deleted, nil
+}
+
 // unregisterExternalsBelow forgets the externals of a deleted folder, but not the folders that stay on disk with keepDirs.
 // Otherwise a later update removes whatever is at their paths by then.
 //
 // Ported from subversion/libsvn_wc/wc_db.c (1.15.0): delete_node.
 func (database *Database) unregisterExternalsBelow(ctx context.Context, relpath string, keepDirs bool) error {
-	if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND op_depth=0 AND file_external IS NOT NULL`, database.wcID, descendantPattern(relpath)); err != nil {
+	if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND op_depth=0 AND file_external=1`, database.wcID, descendantPattern(relpath)); err != nil {
 		return sqlTargetError("delete file externals under", relpath, err)
 	}
 	_, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND (kind<>'dir' OR NOT ?)`, database.wcID, descendantPattern(relpath), keepDirs)
