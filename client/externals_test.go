@@ -2040,3 +2040,142 @@ func TestDroppedFileExternalQueueDeleteFailureSelfHealsOnNextUpdate(t *testing.T
 		t.Fatalf("EXTERNALS after retry Update = (%+v, %v), want empty", externals, err)
 	}
 }
+
+func TestDroppingEditedEnclosingAndLockedNestedExternalRemovesNestedOnRetry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "enc"},
+		{Kind: client.ActionPut, Path: "enc/file.txt", Content: []byte("enc\n")},
+		{Kind: client.ActionMkdir, Path: "inner"},
+		{Kind: client.ActionPut, Path: "inner/file.txt", Content: []byte("inner\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/enc enc\n^/inner enc/inner\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	// Edit enc and lock enc/inner, then drop both in r2.
+	encFile := filepath.Join(working, "enc", "file.txt")
+	if err = os.WriteFile(encFile, []byte("enc-edited\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := sql.Open("sqlite", filepath.Join(working, "enc", "inner", ".svn", "wc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sqlDB.ExecContext(ctx, `INSERT INTO WC_LOCK VALUES(1,'',-1)`); err != nil {
+		_ = sqlDB.Close()
+		t.Fatal(err)
+	}
+	if err = sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// First Update detaches enc (ErrClientModified) and keeps enc/inner registered.
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown}); !errors.Is(err, svn.ErrCLErrorProcessingExternals) {
+		t.Fatalf("first Update(r2) = %v, want ErrCLErrorProcessingExternals", err)
+	}
+	// Unlock enc/inner and retry Update: matches Apache svn 1.15.0 by removing
+	// enc/inner while preserving edited enc.
+	if err = instance.Cleanup(ctx, filepath.Join(working, "enc", "inner")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
+		t.Fatalf("retry Update(r2) = %v, want nil", err)
+	}
+	if got, readErr := os.ReadFile(encFile); readErr != nil || string(got) != "enc-edited\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("enc/file.txt = (%q, %v), want preserved", got, readErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(working, "enc", "inner")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("enc/inner still exists after unlock + retry Update: %v", statErr)
+	}
+}
+
+func TestMergeAndPatchRejectNonEmptyWorkQueueBeforeEditingExistingFiles(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionPut, Path: "trunk/file.txt", Content: []byte("one\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionCopy, Path: "branch", Source: rootURL + "/trunk", Revision: 1},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionPut, Path: "branch/file.txt", Content: []byte("two\n")},
+	}, client.MuccOptions{BaseRevision: 2, RevisionProperties: svn.Props{"svn:log": []byte("r3")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 3, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := sql.Open("sqlite", filepath.Join(working, ".svn", "wc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sqlDB.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES ('(file-remove missing.txt)')`); err != nil {
+		_ = sqlDB.Close()
+		t.Fatal(err)
+	}
+	if err = sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	filePath := filepath.Join(working, "file.txt")
+	// Edit-only Merge must fail with ErrWCCleanupRequired before modifying file.txt.
+	if err = instance.Merge(ctx, rootURL+"/branch", working, client.MergeOptions{
+		Ranges: []svn.RevisionRange{{Start: svn.Revision{Kind: svn.RevisionNumber, Number: 2}, End: svn.Revision{Kind: svn.RevisionNumber, Number: 3}}},
+	}); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("Merge(non-empty WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
+	}
+	if got, readErr := os.ReadFile(filePath); readErr != nil || string(got) != "one\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("file.txt modified by failed Merge: (%q, %v)", got, readErr)
+	}
+
+	// Edit-only Patch must fail with ErrWCCleanupRequired before modifying file.txt.
+	patchFile := filepath.Join(t.TempDir(), "edit.patch")
+	if err = os.WriteFile(patchFile, []byte("Index: file.txt\n===================================================================\n--- file.txt\t(revision 3)\n+++ file.txt\t(working copy)\n@@ -1 +1 @@\n-one\n+patched\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = instance.Patch(ctx, patchFile, working, client.PatchOptions{}); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("Patch(non-empty WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
+	}
+	if got, readErr := os.ReadFile(filePath); readErr != nil || string(got) != "one\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("file.txt modified by failed Patch: (%q, %v)", got, readErr)
+	}
+}

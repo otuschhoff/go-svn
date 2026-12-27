@@ -722,7 +722,7 @@ func TestRemoveEmptyParentsLocksEnclosingExternalWC(t *testing.T) {
 			}
 			innerRoot := filepath.Join(outer.RootPath(), "ext")
 			inner, err := Create(ctx, innerRoot, CreateOptions{
-				RepositoryRoot: "file:///repo",
+				RepositoryRoot: outer.RepositoryRoot(),
 				RepositoryUUID: "uuid-inner",
 				RepositoryPath: "ext",
 				Revision:       1,
@@ -796,6 +796,90 @@ func TestRemoveEmptyParentsLocksEnclosingExternalWC(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("higher_independent_wc_blocks_pruning_below_registered_enclosing", func(t *testing.T) {
+		t.Parallel()
+		outer := createTestWorkingCopy(t)
+		defer testutil.Close(t, outer)
+		ctx := t.Context()
+
+		if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			t.Fatal(err)
+		}
+		// Higher ancestor "a" is an independent replacement WC (unregistered),
+		// while "a/enc" is still registered in outer's EXTERNALS and has a
+		// --keep-local deleted directory "a/enc/d".
+		higherRoot := filepath.Join(outer.RootPath(), "a")
+		higher, err := Create(ctx, higherRoot, CreateOptions{
+			RepositoryRoot: "file:///other-repo",
+			RepositoryUUID: "uuid-higher",
+			RepositoryPath: "a",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.Close(t, higher)
+
+		encRoot := filepath.Join(higherRoot, "enc")
+		enc, err := Create(ctx, encRoot, CreateOptions{
+			RepositoryRoot: outer.RepositoryRoot(),
+			RepositoryUUID: "uuid-enc",
+			RepositoryPath: "enc",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{
+			`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+			`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'d',0,'',1,'enc/d',1,'normal','dir')`,
+			`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,presence,kind) VALUES (1,'d',1,'','base-deleted','dir')`,
+			`CREATE TRIGGER forbid_lock BEFORE INSERT ON WC_LOCK BEGIN SELECT RAISE(ABORT, 'should not lock below higher independent wc'); END`,
+		} {
+			if _, err = enc.sql.ExecContext(ctx, stmt); err != nil {
+				_ = enc.Close()
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		testutil.Close(t, enc)
+
+		if err = outer.RegisterExternal(ctx, External{
+			LocalPath:           "a/enc",
+			ParentPath:          "a",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      "",
+			DefinitionReposPath: "enc",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		deletedDir := filepath.Join(encRoot, "d")
+		if err = os.MkdirAll(deletedDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		ext := External{
+			LocalPath:           "a/enc/d/in",
+			ParentPath:          "a/enc/d",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      "",
+			DefinitionReposPath: "lib",
+		}
+		if err = outer.RegisterExternal(ctx, ext); err != nil {
+			t.Fatal(err)
+		}
+		if err = outer.RemoveExternal(ctx, ext, false); err != nil {
+			t.Fatalf("RemoveExternal(a/enc/d/in) = %v, want nil", err)
+		}
+		if stat, statErr := os.Stat(deletedDir); statErr != nil || !stat.IsDir() {
+			t.Fatalf("a/enc/d = (%v, %v), want preserved because higher ancestor a is independent WC", stat, statErr)
+		}
+	})
 }
 
 func TestRemoveEditedFileExternalDetachesAtomically(t *testing.T) {
@@ -1523,7 +1607,7 @@ func TestRemoveDirectoryExternalProtectsIndependentReplacementWC(t *testing.T) {
 		}
 		enclosingRoot := filepath.Join(outer.RootPath(), "enc")
 		enc, err := Create(ctx, enclosingRoot, CreateOptions{
-			RepositoryRoot: "file:///repo",
+			RepositoryRoot: outer.RepositoryRoot(),
 			RepositoryUUID: "uuid-enc",
 			RepositoryPath: "enc",
 			Revision:       1,
@@ -1540,7 +1624,7 @@ func TestRemoveDirectoryExternalProtectsIndependentReplacementWC(t *testing.T) {
 
 		innerRoot := filepath.Join(enclosingRoot, "inner")
 		inner, err := Create(ctx, innerRoot, CreateOptions{
-			RepositoryRoot: "file:///repo",
+			RepositoryRoot: outer.RepositoryRoot(),
 			RepositoryUUID: "uuid-inner",
 			RepositoryPath: "inner",
 			Revision:       1,
@@ -1568,6 +1652,64 @@ func TestRemoveDirectoryExternalProtectsIndependentReplacementWC(t *testing.T) {
 		}
 		if _, statErr := os.Stat(innerRoot); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("enc/inner still exists after legitimate removal: %v", statErr)
+		}
+	})
+
+	t.Run("registered_enclosing_replaced_by_different_repo_wc_preserved", func(t *testing.T) {
+		t.Parallel()
+		outer := createTestWorkingCopy(t)
+		defer testutil.Close(t, outer)
+		ctx := t.Context()
+
+		if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			t.Fatal(err)
+		}
+		// enc is registered in outer's EXTERNALS pointing to ^/enc, but on disk
+		// it was replaced by an independent WC from file:///other-repo containing
+		// an unrelated nested WC at enc/inner.
+		enclosingRoot := filepath.Join(outer.RootPath(), "enc")
+		enc, err := Create(ctx, enclosingRoot, CreateOptions{
+			RepositoryRoot: "file:///other-repo",
+			RepositoryUUID: "uuid-other",
+			RepositoryPath: "unrelated-enc",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.Close(t, enc)
+
+		innerRoot := filepath.Join(enclosingRoot, "inner")
+		inner, err := Create(ctx, innerRoot, CreateOptions{
+			RepositoryRoot: "file:///other-repo",
+			RepositoryUUID: "uuid-other-inner",
+			RepositoryPath: "unrelated-inner",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = inner.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			_ = inner.Close()
+			t.Fatal(err)
+		}
+		testutil.Close(t, inner)
+
+		encExt := External{LocalPath: "enc", ParentPath: "", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeDir, DefinitionPath: "", DefinitionReposPath: "enc"}
+		innerExt := External{LocalPath: "enc/inner", ParentPath: "enc", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeDir, DefinitionPath: "", DefinitionReposPath: "inner"}
+		if err = outer.RegisterExternal(ctx, encExt); err != nil {
+			t.Fatal(err)
+		}
+		if err = outer.RegisterExternal(ctx, innerExt); err != nil {
+			t.Fatal(err)
+		}
+		if err = outer.RemoveExternal(ctx, innerExt, false); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+			t.Fatalf("RemoveExternal(inside URL-mismatched enclosing WC) = %v, want ErrWCObstructedUpdate", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(innerRoot, adminDirName, wcDBFileName)); statErr != nil {
+			t.Fatalf("unrelated nested WC inside replacement enclosing WC was detached: %v", statErr)
 		}
 	})
 }

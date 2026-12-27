@@ -57,6 +57,11 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 	}()
 	r := patchRun{options, db, root, map[string]bool{}, map[string]bool{}}
 	return db.WithLock(ctx, root, false, func() error {
+		if !options.DryRun {
+			if err := db.VerifyNoWork(ctx); err != nil {
+				return err
+			}
+		}
 		for _, p := range patches {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -653,11 +658,6 @@ func (r *patchRun) writePatchedTarget(ctx context.Context, t *patchTarget) error
 		}
 	} else if t.patch.copy {
 		if err := r.db.Copy(ctx, t.path, t.dst); err != nil {
-			return err
-		}
-	}
-	if t.add {
-		if err := r.db.VerifyNoWork(ctx); err != nil {
 			return err
 		}
 	}

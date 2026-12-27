@@ -242,17 +242,17 @@ func remainingExternals(ctx context.Context, database *wc.Database, targetPath s
 	return present, nil
 }
 
-func dirExternalPaths(externals []wc.External) map[string]bool {
-	paths := make(map[string]bool, len(externals))
+func dirExternalPaths(externals []wc.External) map[string]wc.External {
+	paths := make(map[string]wc.External, len(externals))
 	for _, ext := range externals {
 		if ext.Kind == svn.NodeDir {
-			paths[ext.LocalPath] = true
+			paths[ext.LocalPath] = ext
 		}
 	}
 	return paths
 }
 
-func removeExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions, enclosing map[string]bool) error {
+func removeExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions, enclosing map[string]wc.External) error {
 	err := database.RemoveExternalWithEnclosing(ctx, external, options.Force, enclosing)
 	if options.Notify != nil {
 		options.Notify(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})

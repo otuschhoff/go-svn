@@ -299,10 +299,10 @@ func (database *Database) removeExcludedExternals(ctx context.Context, target st
 	if err != nil {
 		return excludedExternalsResult{}, err
 	}
-	enclosing := make(map[string]bool)
+	enclosing := make(map[string]External)
 	for _, ext := range externals {
 		if ext.Kind == svn.NodeDir {
-			enclosing[ext.LocalPath] = true
+			enclosing[ext.LocalPath] = ext
 		}
 	}
 	var res excludedExternalsResult
@@ -331,7 +331,7 @@ func (database *Database) removeExcludedExternals(ctx context.Context, target st
 	return res, nil
 }
 
-func (database *Database) removeExcludedExternal(ctx context.Context, ext External, enclosing map[string]bool, fn notify.Func) (lockedErr error, keepLeft bool, fatalErr error) { //nolint:nonamedreturns // distinguishes locked warning from fatal abort
+func (database *Database) removeExcludedExternal(ctx context.Context, ext External, enclosing map[string]External, fn notify.Func) (lockedErr error, keepLeft bool, fatalErr error) { //nolint:nonamedreturns // distinguishes locked warning from fatal abort
 	removeErr := database.RemoveExternalWithEnclosing(ctx, ext, false, enclosing)
 	extPath := filepath.Join(database.wcRoot, filepath.FromSlash(ext.LocalPath))
 	switch {
