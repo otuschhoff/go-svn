@@ -340,6 +340,23 @@ func TestRevertObstructionLimits(t *testing.T) {
 	runCLI(t, "revert", "n/e")
 	read("outside/dir_conflicts.prej", "mine\n")
 
+	// Nor through one in the place of a parent: resolve stops before any change, rm leaves the file.
+	runCLI(t, "ps", "p", "theirs", "w/d/s")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "ps", "p", "mine", "n/d/s")
+	runCLI(t, "up", "--accept=postpone", "n/d")
+	must(os.Rename(filepath.Join("n", "d"), "moved"))
+	must(os.Symlink(filepath.Join("..", "moved"), filepath.Join("n", "d")))
+	before = runCLI(t, "st", "n")
+	fails("resolve", "--accept=working", "n/d/s")
+	if after := runCLI(t, "st", "n"); after != before || !strings.Contains(after, "Property conflicts: 1") {
+		t.Errorf("status changed:\n%s\nwas:\n%s", after, before)
+	}
+	runCLI(t, "rm", "--keep-local", "n/d")
+	if _, err = os.Stat(filepath.Join("moved", "s", "dir_conflicts.prej")); err != nil {
+		t.Error(err)
+	}
+
 	// A symlink in the place of an empty directory stays, one with children is an error.
 	for _, target := range []string{"../w/c", "nowhere", "."} {
 		must(os.RemoveAll(filepath.Join("w", "e")))

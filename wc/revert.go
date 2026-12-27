@@ -656,8 +656,17 @@ func (database *Database) Resolve(ctx context.Context, targetPath string) error 
 // ResolveWithChoice resolves text, property, and tree conflicts at targetPath
 // according to choice.
 func (database *Database) ResolveWithChoice(ctx context.Context, targetPath string, choice ConflictChoice) error {
+	info, err := database.InfoIncludingConflicts(ctx, targetPath)
+	if err != nil {
+		return err
+	}
+	if info.Conflict != nil && (info.Conflict.Text || info.Conflict.Property) { // Their files are next to the item.
+		if err = database.rejectSymlinkParents([]string{info.RelativePath}); err != nil {
+			return err
+		}
+	}
 	if choice == ConflictWorking {
-		if err := database.breakHiddenMoves(ctx, targetPath); err != nil {
+		if err = database.breakHiddenMoves(ctx, targetPath); err != nil {
 			return err
 		}
 	}
@@ -690,10 +699,8 @@ func (database *Database) resolveWithChoice(ctx context.Context, targetPath stri
 	if err = installConflictMarker(selected, info.Path); err != nil {
 		return err
 	}
-	if !database.replacedBySymlink(info, info.Conflict.PropertyPath) {
-		if err = removeConflictMarkers(markers); err != nil {
-			return err
-		}
+	if err = removeConflictMarkers(slices.DeleteFunc(markers, database.behindSymlink)); err != nil {
+		return err
 	}
 	return database.clearConflict(ctx, info.RelativePath)
 }
@@ -737,14 +744,17 @@ func (database *Database) validateConflictMarkers(info *Info, markers []string) 
 	return nil
 }
 
-// replacedBySymlink reports whether a marker inside of a directory would be found through a symlink in its place.
+// behindSymlink reports whether a conflict file would be found through a symlink in the place of a directory.
 // svn removes the file of that name in the target of the symlink.
-func (database *Database) replacedBySymlink(info *Info, marker string) bool {
-	if info.Path == database.wcRoot || marker == "" || filepath.Dir(marker) != info.Path {
+func (database *Database) behindSymlink(marker string) bool {
+	if marker == "" {
 		return false
 	}
-	stat, err := os.Lstat(info.Path)
-	return err == nil && stat.Mode()&os.ModeSymlink != 0
+	relpath, err := filepath.Rel(database.wcRoot, marker)
+	if err == nil {
+		_, err = database.resolveWorkPath(relpath)
+	}
+	return err != nil
 }
 
 func dirConflictPrefix(dirPath, propPath string) string {
