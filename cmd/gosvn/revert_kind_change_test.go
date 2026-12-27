@@ -206,3 +206,90 @@ func TestRevertKeepsObstructingContent(t *testing.T) {
 		t.Errorf("created through a symlink: %v", err)
 	}
 }
+
+func TestRevertObstructionLimits(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name, text string) {
+		t.Helper()
+		must(os.WriteFile(filepath.FromSlash(name), []byte(text), 0o600))
+	}
+	read := func(name, want string) {
+		t.Helper()
+		if text, readErr := os.ReadFile(filepath.FromSlash(name)); readErr != nil || string(text) != want {
+			t.Errorf("%s: %q, %v", name, text, readErr)
+		}
+	}
+	fails := func(args ...string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if code := run(t.Context(), args, nil, &stdout, &stderr); code == 0 {
+			t.Errorf("%q succeeded: %q", args, stdout.String())
+		}
+	}
+	runCLI(t, "co", repo.URL(), "w")
+	runCLI(t, "mkdir", "w/d", "w/d/s", "w/e")
+	write("w/c", "c\n")
+	runCLI(t, "add", "w/c")
+	runCLI(t, "ci", "-mx", "w")
+
+	// The text base cannot be fetched: the content in the place of the file stays.
+	runCLI(t, "co", "--store-pristine=no", repo.URL(), "n")
+	must(os.Remove(filepath.Join("n", "c")))
+	must(os.Mkdir(filepath.Join("n", "c"), 0o700))
+	write("n/c/mine", "mine\n")
+	format := filepath.Join(repo.Path(), "format")
+	must(os.Rename(format, format+".off"))
+	fails("revert", "-R", "n")
+	read("n/c/mine", "mine\n")
+	must(os.Rename(format+".off", format))
+	runCLI(t, "revert", "-R", "n")
+	read("n/c", "c\n")
+
+	// A checkout of the old format is skipped as a whole, before anything below it is removed.
+	runCLI(t, "cp", "w/c", "w/d/copied")
+	must(os.RemoveAll(filepath.Join("w", "d")))
+	must(os.MkdirAll(filepath.Join("w", "d", ".svn"), 0o700))
+	write("w/d/.svn/entries", "10\n")
+	write("w/d/copied", "mine\n")
+	if out := runCLI(t, "revert", "-R", "w"); !strings.HasPrefix(out, "Skipped") || strings.Contains(out, "Reverted") {
+		t.Errorf("revert over an old checkout: %q", out)
+	}
+	read("w/d/copied", "mine\n")
+	must(os.RemoveAll(filepath.Join("w", "d")))
+	runCLI(t, "revert", "-R", "w")
+
+	// The working copy is reached through a symlink.
+	if err = os.Symlink(".", "alias"); err != nil {
+		t.Skipf("no symlinks: %v", err)
+	}
+	write("w/c", "edit\n")
+	runCLI(t, "revert", "-R", "alias/w")
+	read("w/c", "c\n")
+
+	// A symlink in the place of an empty directory stays, one with children is an error.
+	for _, target := range []string{"../w/c", "nowhere", "."} {
+		must(os.RemoveAll(filepath.Join("w", "e")))
+		must(os.Symlink(target, filepath.Join("w", "e")))
+		runCLI(t, "revert", "w/e")
+		if out := runCLI(t, "revert", "-R", "w"); strings.Contains(out, "Skipped") {
+			t.Errorf("revert with a symlink to %s: %q", target, out)
+		}
+		if link, linkErr := os.Readlink(filepath.Join("w", "e")); linkErr != nil || filepath.ToSlash(link) != target {
+			t.Errorf("symlink to %s: %q, %v", target, link, linkErr)
+		}
+	}
+	must(os.RemoveAll(filepath.Join("w", "d")))
+	must(os.Symlink(".", filepath.Join("w", "d")))
+	fails("revert", "-R", "w")
+}
