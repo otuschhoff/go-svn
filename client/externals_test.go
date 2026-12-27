@@ -1241,3 +1241,130 @@ func TestResumedCheckoutDepthExcludeReturnsValidRevision(t *testing.T) {
 		t.Fatalf("resumed Checkout(DepthExclude) rev = %d, want 1", rev)
 	}
 }
+
+func TestUpdateCancelPreservesUnchangedFileExternalKindForLaterDrop(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionPut, Path: "lib/f.txt", Content: []byte("content\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/lib/f.txt kept.txt\n^/lib drop\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/lib/f.txt kept.txt\n")},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{BaseRevision: 2, RevisionProperties: svn.Props{"svn:log": []byte("r3")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancel r2 at ActionUpdateCompleted before processExternals runs: kept.txt
+	// must retain Kind=NodeFile in EXTERNALS rather than being reset to NodeDir.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_, err = instance.Update(cancelCtx, working, 2, wc.UpdateOptions{
+		Depth: svn.DepthUnknown,
+		Notify: func(event notify.Notify) {
+			if event.Action == notify.ActionUpdateCompleted {
+				cancel()
+			}
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Update(r2) = %v, want context.Canceled", err)
+	}
+
+	// Updating to r3 drops kept.txt: it must be removed cleanly as a file external
+	// (no orphaned file_external=1 node left behind).
+	if _, err = instance.Update(ctx, working, 3, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
+		t.Fatalf("Update(r3) = %v, want nil", err)
+	}
+	keptPath := filepath.Join(working, "kept.txt")
+	if _, statErr := os.Stat(keptPath); !os.IsNotExist(statErr) {
+		t.Fatalf("kept.txt still exists after r3 drop: %v", statErr)
+	}
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, infoErr := db.Info(ctx, keptPath); !errors.Is(infoErr, svn.ErrWCPathNotFound) {
+		t.Fatalf("Info(kept.txt) after r3 = %v, want ErrWCPathNotFound", infoErr)
+	}
+}
+
+func TestParentCleanupErrorDoesNotResurrectDetachedDirExternal(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext/in\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	// Make parent directory "ext" look like a corrupt enclosing WC (.svn without
+	// valid wc.db) so RemoveExternal removes ext/in and detaches EXTERNALS, then
+	// fails in removeEmptyParents with ErrExternalParentCleanup.
+	corruptSVN := filepath.Join(working, "ext", ".svn")
+	if err = os.MkdirAll(corruptSVN, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(corruptSVN, "wc.db"), []byte("not-sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown})
+	if !errors.Is(err, wc.ErrExternalParentCleanup) {
+		t.Fatalf("Update(r2 with corrupt enclosing .svn) = %v, want ErrExternalParentCleanup", err)
+	}
+	// ext/in was already removed and must NOT be resurrected in EXTERNALS.
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if externals, extErr := db.Externals(ctx); extErr != nil || len(externals) != 0 {
+		t.Fatalf("EXTERNALS after parent cleanup error = (%+v, %v), want empty", externals, extErr)
+	}
+}

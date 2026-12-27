@@ -285,6 +285,28 @@ func TestWorkQueueRemoveUnderFileBlockedAncestorAndSymlink(t *testing.T) {
 		t.Fatalf("nonempty/keep.txt = %q, want preserved", got)
 	}
 
+	// A directory that became a normal versioned node (e.g. via Add or Revert
+	// before cleanup replays a queued non-recursive dir-remove) must be preserved.
+	versionedDir := filepath.Join(database.RootPath(), "readded")
+	if err := os.MkdirAll(versionedDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,presence,kind) VALUES (1,'readded',1,'','normal','dir')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Enqueue(ctx, DirectoryRemoveWork("readded", false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.RunWorkQueue(ctx); err != nil {
+		t.Fatalf("RunWorkQueue(normal versioned dir-remove) = %v, want nil", err)
+	}
+	if stat, statErr := os.Stat(versionedDir); statErr != nil || !stat.IsDir() {
+		t.Fatalf("normal versioned dir readded = (%v, %v), want preserved", stat, statErr)
+	}
+
 	// Symlink traversal must still be rejected during file-remove replay.
 	outside := t.TempDir()
 	victim := filepath.Join(outside, "victim.txt")

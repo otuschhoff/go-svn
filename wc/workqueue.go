@@ -836,7 +836,7 @@ func (database *Database) runWorkOperation(ctx context.Context, operation string
 		}
 		return removeFile(target)
 	case workDirRemove:
-		return database.runDirectoryRemove(arguments)
+		return database.runDirectoryRemove(ctx, arguments)
 	case workFileMove:
 		return database.runFileMove(arguments)
 	case workDirInstall:
@@ -925,7 +925,7 @@ func (database *Database) runFileInstall(ctx context.Context, arguments []*skel.
 	return database.installFile(ctx, relpath, source, useCommitTimes, record)
 }
 
-func (database *Database) runDirectoryRemove(arguments []*skel.Node) error {
+func (database *Database) runDirectoryRemove(ctx context.Context, arguments []*skel.Node) error {
 	if len(arguments) < 1 || len(arguments) > 2 {
 		return errInvalidDirRemove
 	}
@@ -943,6 +943,18 @@ func (database *Database) runDirectoryRemove(arguments []*skel.Node) error {
 	name, absent, err := database.resolveWorkRemovePath(relpath)
 	if err != nil || absent {
 		return err
+	}
+	if !recursive {
+		// Revalidate at replay time: never remove a directory that became a
+		// normal or incomplete versioned node (e.g. via Add or Revert before
+		// cleanup replays a queued dir-remove).
+		node, nodeErr := database.readNode(ctx, "NODES_CURRENT", relpath)
+		if nodeErr != nil && !errors.Is(nodeErr, svn.ErrWCPathNotFound) {
+			return nodeErr
+		}
+		if nodeErr == nil && node.kind == svn.NodeDir.String() && (node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) {
+			return nil
+		}
 	}
 	return removeDirectory(name, recursive)
 }

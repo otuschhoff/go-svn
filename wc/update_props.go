@@ -207,9 +207,14 @@ func (database *Database) recordUpdateExternals(ctx context.Context, definitionP
 		if parent == "." {
 			parent = ""
 		}
+		// Preserve kind='file' when a tracked file_external=1 node already exists
+		// so an unchanged file external is not clobbered to 'dir' if the update
+		// is cancelled before processExternals runs.
 		_, err := database.sql.ExecContext(ctx, `INSERT INTO EXTERNALS
 			(wc_id, local_relpath, parent_relpath, repos_id, presence, kind, def_local_relpath, def_repos_relpath,
-			def_operational_revision, def_revision) VALUES (?, ?, ?, ?, 'normal', 'dir', ?, ?, NULLIF(?, ''), NULLIF(?, ''))
+			def_operational_revision, def_revision) VALUES (?1, ?2, ?3, ?4, 'normal',
+			CASE WHEN EXISTS (SELECT 1 FROM NODES WHERE wc_id=?1 AND local_relpath=?2 AND file_external=1) THEN 'file' ELSE 'dir' END,
+			?5, ?6, NULLIF(?7, ''), NULLIF(?8, ''))
 			ON CONFLICT(wc_id, local_relpath) DO UPDATE SET parent_relpath=excluded.parent_relpath, repos_id=excluded.repos_id,
 			presence=excluded.presence, kind=excluded.kind, def_local_relpath=excluded.def_local_relpath,
 			def_repos_relpath=excluded.def_repos_relpath, def_operational_revision=excluded.def_operational_revision,

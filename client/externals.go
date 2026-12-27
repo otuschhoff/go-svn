@@ -135,7 +135,11 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 			continue
 		}
 		if err != nil {
-			return joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous[i:], present))
+			start := i
+			if errors.Is(err, wc.ErrExternalParentCleanup) {
+				start = i + 1
+			}
+			return joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous[start:], present))
 		}
 	}
 	return failed

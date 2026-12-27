@@ -558,6 +558,11 @@ func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
 	return nil
 }
 
+// ErrExternalParentCleanup marks an error returned by RemoveExternal after the
+// external itself was already removed and unregistered, during empty-parent
+// cleanup, so callers know not to restore the detached registration.
+var ErrExternalParentCleanup = errors.New("external parent cleanup failed")
+
 // RemoveExternal removes a registered external and the directories above it that it leaves empty.
 // Unless forced it keeps an edited file as an unversioned one and returns svn.ErrWCLeftLocalMod.
 // A locked external stays registered, so that the next update removes it.
@@ -604,7 +609,10 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	if left != nil {
 		return left
 	}
-	return database.removeEmptyParents(ctx, external)
+	if err = database.removeEmptyParents(withoutCancel(ctx), external); err != nil {
+		return errors.Join(ErrExternalParentCleanup, err)
+	}
+	return nil
 }
 
 // externalRemovalPath delegates to walkExternalPath, treating missing
@@ -658,15 +666,18 @@ func (database *Database) RestoreExternal(ctx context.Context, external External
 
 // removeFileExternal atomically detaches a file external's ACTUAL_NODE, NODES,
 // and EXTERNALS metadata in a single SQLite transaction. When the working file
-// should be deleted (left == nil && !missing), it commits standard Apache WC-NG
-// WORK_QUEUE items — (file-remove <relpath>) followed by non-recursive
-// (dir-remove <parent>) items for eligible empty parent directories owned by
-// this WC — in the same transaction and immediately replays them with
-// withoutCancel(ctx). Checking ctx.Err() before commit ensures a cancelled call
-// rolls back cleanly without stranding a queued removal, while draining
-// immediately after commit prevents cancellation from leaving a path-only
-// (file-remove) item behind while staying 100% compatible with Apache svn
-// cleanup (libsvn_wc/workqueue.c).
+// should be deleted (left == nil && !missing), it first stages targetPath into
+// .svn/tmp/ via os.Rename and commits standard Apache WC-NG WORK_QUEUE items —
+// (file-remove .svn/tmp/...) followed by non-recursive (dir-remove <parent>)
+// items for eligible empty parent directories owned by this WC — before
+// immediately replaying them with withoutCancel(ctx). Staging into .svn/tmp/
+// ensures:
+//   - unlink/rename obstructions fail before SQLite commits;
+//   - pre-commit cancellation or commit failure renames the original file back;
+//   - even after a crash between commit and replay, `svn cleanup` only deletes
+//     the staged temp file and can never delete a user's new edits/replacement
+//     at targetPath, while staying 100% Apache WC-NG compatible.
+//
 // ACTUAL_NODE and NODES rows are only deleted when a tracked file_external=1
 // node exists, so clearing a stale EXTERNALS row never erases unrelated tree
 // conflicts.
@@ -675,21 +686,31 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 	if !remove && !errors.Is(left, svn.ErrWCLeftLocalMod) {
 		return false, left
 	}
+	var stagedPath string
 	var workItems [][]byte
 	if left == nil && !missing {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+		var stagedRel string
 		var err error
-		workItems, err = database.buildFileExternalRemovalWork(ctx, external)
+		stagedPath, stagedRel, err = database.stageFileExternalRemoval(targetPath)
 		if err != nil {
+			return false, err
+		}
+		workItems, err = database.buildFileExternalRemovalWork(ctx, external, stagedRel)
+		if err != nil {
+			_ = os.Rename(stagedPath, targetPath)
 			return false, err
 		}
 	}
 	if err := database.detachFileExternalMetadata(ctx, external.LocalPath, workItems); err != nil {
+		if stagedPath != "" {
+			_ = os.Rename(stagedPath, targetPath)
+		}
 		return false, err
 	}
 	if len(workItems) > 0 {
-		// Metadata and WORK_QUEUE items are already committed; drain immediately
-		// without cancellation so a late cancel cannot strand (file-remove) in
-		// WORK_QUEUE where a subsequent edit could race with `svn cleanup`.
 		if err := database.runWorkQueue(withoutCancel(ctx)); err != nil {
 			return false, err
 		}
@@ -697,15 +718,53 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 	return true, left
 }
 
-// buildFileExternalRemovalWork builds standard Apache WC-NG work items for
-// removing external's working file plus any prunable parent directories owned
-// by database up through external.DefinitionPath.
-func (database *Database) buildFileExternalRemovalWork(ctx context.Context, external External) ([][]byte, error) {
-	fileWork, err := FileRemoveWork(external.LocalPath).MarshalBinary()
-	if err != nil {
-		return nil, fmt.Errorf("encode file external removal work item: %w", err)
+// stageFileExternalRemoval moves a non-directory working file into .svn/tmp/
+// before metadata detachment commits so WORK_QUEUE replay only ever unlinks the
+// staged temp file and never touches a replacement written at targetPath.
+func (database *Database) stageFileExternalRemoval(targetPath string) (string, string, error) {
+	stat, err := os.Lstat(targetPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", "", nil
 	}
-	items := [][]byte{fileWork}
+	if err != nil {
+		return "", "", fmt.Errorf("inspect file external before staging: %w", err)
+	}
+	if stat.IsDir() {
+		return "", "", fmt.Errorf("remove working file: %s is a directory", targetPath)
+	}
+	tmpDir := filepath.Join(database.wcRoot, adminDirName, adminTmpDirName)
+	if err = os.MkdirAll(tmpDir, workingDirectoryMode); err != nil {
+		return "", "", fmt.Errorf("create staging dir: %w", err)
+	}
+	tmpFile, err := os.CreateTemp(tmpDir, "ext-remove-*")
+	if err != nil {
+		return "", "", fmt.Errorf("allocate staging path: %w", err)
+	}
+	stagedPath := tmpFile.Name()
+	if closeErr := tmpFile.Close(); closeErr != nil {
+		_ = os.Remove(stagedPath)
+		return "", "", fmt.Errorf("close staging placeholder: %w", closeErr)
+	}
+	if err = os.Rename(targetPath, stagedPath); err != nil {
+		_ = os.Remove(stagedPath)
+		return "", "", fmt.Errorf("stage file external for removal: %w", err)
+	}
+	stagedRel := path.Join(adminDirName, adminTmpDirName, filepath.Base(stagedPath))
+	return stagedPath, stagedRel, nil
+}
+
+// buildFileExternalRemovalWork builds standard Apache WC-NG work items for
+// removing the staged temp file (when non-empty) plus any prunable parent
+// directories owned by database up through external.DefinitionPath.
+func (database *Database) buildFileExternalRemovalWork(ctx context.Context, external External, stagedRel string) ([][]byte, error) {
+	var items [][]byte
+	if stagedRel != "" {
+		fileWork, err := FileRemoveWork(stagedRel).MarshalBinary()
+		if err != nil {
+			return nil, fmt.Errorf("encode file external removal work item: %w", err)
+		}
+		items = append(items, fileWork)
+	}
 	parent := svnpath.RelpathDirname(external.LocalPath)
 	if parent != "" {
 		walk, walkErr := database.walkExternalPath(parent)
