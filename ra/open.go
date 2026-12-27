@@ -226,6 +226,18 @@ func redactMalformedRest(prefix, rest, raw string) string {
 	return prefix + user + redactedPasswordMask + rest[at+1:]
 }
 
+// SanitizeURL masks any embedded userinfo password via RedactURL and strips
+// query, fragment, and control characters so rejected repository or redirect
+// URLs never expose OAuth/presigned query tokens, fragments, or passwords in
+// error diagnostics.
+func SanitizeURL(raw string) string {
+	redacted := RedactURL(strings.TrimSpace(raw))
+	if idx := strings.IndexAny(redacted, "?#\r\n\x00"); idx >= 0 {
+		redacted = redacted[:idx]
+	}
+	return redacted
+}
+
 // Open selects a registered factory for rawURL and returns its session and
 // any corrected URL. The caller must close the session when finished.
 func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, string, error) {
@@ -235,7 +247,7 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	displayURL := RedactURL(rawURL)
+	displayURL := SanitizeURL(rawURL)
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Scheme == "" {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", displayURL))

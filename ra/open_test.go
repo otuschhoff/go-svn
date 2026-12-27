@@ -116,17 +116,26 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 	if !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "t-pass") {
 		t.Fatalf("malformed URL leaked password or unexpected error: %v", err)
 	}
-	// Empty trailing '?' and '#' delimiters on http/https/file repository URLs must be rejected.
+	// Empty trailing '?'/'#' and query/fragment secrets on http/https/file
+	// repository URLs must be rejected without leaking query or fragment values.
+	const qSecret = "query-s3cr3t-tok"
+	const fSecret = "frag-s3cr3t-tok"
 	for _, bad := range []string{
 		"http://example.com/repo?",
 		"http://example.com/repo#",
 		"https://example.com/repo/trunk?",
 		"https://example.com/repo/trunk#",
-		"file:///tmp/repo?",
-		"file:///tmp/repo#",
+		"https://example.com/repo?token=" + qSecret + "#" + fSecret,
+		"file:///tmp/repo?token=" + qSecret,
+		"file:///tmp/repo#" + fSecret,
+		"unknown://example.com/repo?token=" + qSecret + "#" + fSecret,
 	} {
-		if _, _, badErr := Open(t.Context(), bad, nil); !errors.Is(badErr, svn.ErrRAIllegalURL) {
+		_, _, badErr := Open(t.Context(), bad, nil)
+		if !errors.Is(badErr, svn.ErrRAIllegalURL) {
 			t.Errorf("Open(%q) = %v, want ErrRAIllegalURL", bad, badErr)
+		}
+		if badErr != nil && (strings.Contains(badErr.Error(), qSecret) || strings.Contains(badErr.Error(), fSecret)) {
+			t.Errorf("Open(%q) leaked query/fragment secret in error: %v", bad, badErr)
 		}
 	}
 }
@@ -134,6 +143,9 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 //nolint:gosec // G101: synthetic URL fixtures testing RedactURL password masking
 func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 	pw := "s3cr3t"
+	if got, want := SanitizeURL("https://alice:"+pw+"@example.com/repo?token=qsec#fsec"), "https://alice:xxxxx@example.com/repo"; got != want {
+		t.Fatalf("SanitizeURL = %q, want %q", got, want)
+	}
 	complexPW := "p@ss:w0rd"
 	cases := []struct {
 		name string

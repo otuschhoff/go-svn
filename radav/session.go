@@ -53,14 +53,13 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 	if ctx == nil || parsed == nil {
 		return nil, "", svn.ErrIncorrectParams
 	}
-	redactedInitial := ra.RedactURL(parsed.String())
 	if parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", redactedInitial))
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", ra.SanitizeURL(parsed.String())))
 	}
 	// Validate the initial path before OPTIONS discovery so a server 301 from
 	// e.g. "/repo/%2e%2e/outside" -> "/repo/" cannot launder an invalid URL.
 	if _, ok := normalizeURLPath(parsed.EscapedPath()); !ok {
-		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", redactedInitial))
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", ra.SanitizeURL(parsed.String())))
 	}
 	parsed.User = nil
 	transport, err := newTransport(callbacks, parsed.Hostname())
@@ -95,7 +94,7 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 func (session *Session) legacyAncestor(ctx context.Context) (string, []propResponse, error) {
 	u, err := url.Parse(session.url)
 	if err != nil {
-		return "", nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid legacy session URL %q", ra.RedactURL(session.url)))
+		return "", nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid legacy session URL %q", ra.SanitizeURL(session.url)))
 	}
 	for {
 		responses, err := session.propfind(ctx, u.String(), "0")
@@ -134,7 +133,7 @@ func (session *Session) completeLegacyIdentity(ctx context.Context) error {
 	}
 	parsed, parseErr := url.Parse(ancestor)
 	if parseErr != nil {
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid legacy repository ancestor %q", ra.RedactURL(ancestor)))
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid legacy repository ancestor %q", ra.SanitizeURL(ancestor)))
 	}
 	relative := strings.Trim(strings.TrimSpace(value.Text), "/")
 	rootPath := strings.TrimSuffix(path.Clean(parsed.Path), "/")
@@ -191,7 +190,7 @@ func normalizeURLPath(escapedPath string) (string, bool) {
 }
 
 func illegalRepositoryURL(rawURL string) error {
-	return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", ra.RedactURL(rawURL)))
+	return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", ra.SanitizeURL(rawURL)))
 }
 
 func (session *Session) repositoryRelpath(rawURL string) (string, error) {
@@ -403,15 +402,15 @@ const maxInitialGetDirCap = 256
 func extractDirChildName(href, resourceOrigin, parentPath string) (string, bool, error) {
 	trimmedHref := strings.TrimSpace(href)
 	if trimmedHref == "" || strings.ContainsAny(trimmedHref, "?#") {
-		return "", false, malformed("invalid PROPFIND href %q", ra.RedactURL(trimmedHref))
+		return "", false, malformed("invalid PROPFIND href %q", ra.SanitizeURL(trimmedHref))
 	}
 	parsed, err := url.Parse(trimmedHref)
 	if err != nil || parsed.Opaque != "" || parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", false, malformed("invalid PROPFIND href %q", ra.RedactURL(trimmedHref))
+		return "", false, malformed("invalid PROPFIND href %q", ra.SanitizeURL(trimmedHref))
 	}
 	if parsed.Scheme != "" || parsed.Host != "" || strings.HasPrefix(trimmedHref, "//") {
 		if resourceOrigin == "" || canonicalOrigin(parsed) != resourceOrigin {
-			return "", false, malformed("cross-origin PROPFIND href %q", ra.RedactURL(trimmedHref))
+			return "", false, malformed("cross-origin PROPFIND href %q", ra.SanitizeURL(trimmedHref))
 		}
 	}
 	escaped := parsed.EscapedPath()
@@ -422,14 +421,14 @@ func extractDirChildName(href, resourceOrigin, parentPath string) (string, bool,
 	}
 	hrefPath, ok := normalizeURLPath(escaped)
 	if !ok {
-		return "", false, malformed("invalid PROPFIND href path %q", ra.RedactURL(trimmedHref))
+		return "", false, malformed("invalid PROPFIND href path %q", ra.SanitizeURL(trimmedHref))
 	}
 	if hrefPath == parentPath {
 		return "", true, nil
 	}
 	prefix := parentPath + "/"
 	if !strings.HasPrefix(hrefPath, prefix) {
-		return "", false, malformed("PROPFIND child href %q is outside %q", ra.RedactURL(trimmedHref), parentPath)
+		return "", false, malformed("PROPFIND child href %q is outside %q", ra.SanitizeURL(trimmedHref), parentPath)
 	}
 	childName := hrefPath[len(prefix):]
 	if childName == "" || strings.Contains(childName, "/") || !isSafeCanonicalRelpath(childName) {

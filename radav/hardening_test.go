@@ -170,9 +170,11 @@ func TestRepositoryRelpathAndCredentialRedaction(t *testing.T) {
 	session, srv, hits := newMockDAVSession(t, nil)
 
 	const secret = "s3cr3t-radav"
+	const qTokenSecret = "qtok-s3cr3t"
+	const fragTokenSecret = "ftok-s3cr3t"
 	badURLs := []string{
-		"http://alice:" + secret + "@evil.invalid/repo/trunk?x=y@z",
-		"http://alice:" + secret + "@example.test/%zz",
+		"http://alice:" + secret + "@evil.invalid/repo/trunk?x=" + qTokenSecret + "#" + fragTokenSecret,
+		"http://alice:" + secret + "@example.test/%zz?tok=" + qTokenSecret,
 		strings.Replace(srv.URL, "http://", "http://alice:"+secret+"@", 1) + "/repo/trunk",
 		strings.Replace(srv.URL, "http://", "http://alice:"+secret+"@", 1) + "/repo/%zz",
 		srv.URL + "/repo/%2E%2E/outside",
@@ -180,9 +182,9 @@ func TestRepositoryRelpathAndCredentialRedaction(t *testing.T) {
 		srv.URL + "/repo/trunk%00bad",
 		srv.URL + "/repo//trunk",
 		srv.URL + "/repo/trunk//",
-		srv.URL + "/repo/trunk?x=1",
+		srv.URL + "/repo/trunk?token=" + qTokenSecret,
 		srv.URL + "/repo/trunk?",
-		srv.URL + "/repo/trunk#frag",
+		srv.URL + "/repo/trunk#" + fragTokenSecret,
 		srv.URL + "/repo/trunk#",
 		srv.URL + "/repo#",
 		srv.URL + "/repo?",
@@ -217,29 +219,31 @@ func TestRepositoryRelpathAndCredentialRedaction(t *testing.T) {
 			if !errors.Is(err, svn.ErrRAIllegalURL) {
 				t.Errorf("%s(%q) = %v, want ErrRAIllegalURL", name, bad, err)
 			}
-			if err != nil && strings.Contains(err.Error(), secret) {
+			if err != nil && (strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), qTokenSecret) || strings.Contains(err.Error(), fragTokenSecret)) {
 				t.Errorf("%s(%q) leaked secret in error: %v", name, bad, err)
 			}
 		}
 	}
 
-	// Malformed *url.Error inputs (e.g. invalid %zz escape) and cross-origin URLs
-	// must redact credentials in pinOrigin, resolveURL (base + reference), and
-	// legacyAncestor without wrapping raw *url.Error.URL.
+	// Malformed *url.Error inputs, advertised DAV references, and cross-origin URLs
+	// must strip query/fragment secrets and redact userinfo passwords.
 	var tr transport
-	if err := tr.pinOrigin("http://alice:" + secret + "@evil.invalid/%zz"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+	if err := tr.pinOrigin("http://alice:" + secret + "@evil.invalid/%zz?tok=" + qTokenSecret); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), qTokenSecret) {
 		t.Fatalf("pinOrigin malformed URL leaked secret or wrong code: %v", err)
 	}
-	if _, err := resolveURL("http://alice:"+secret+"@evil.invalid/%zz", "/svn"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+	if _, err := resolveAdvertisedURL(srv.URL+"/repo", "/repo/!svn/rvr?tok="+qTokenSecret+"#"+fragTokenSecret); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), qTokenSecret) || strings.Contains(err.Error(), fragTokenSecret) {
+		t.Fatalf("resolveAdvertisedURL leaked query/fragment secret or wrong code: %v", err)
+	}
+	if _, err := resolveURL("http://alice:"+secret+"@evil.invalid/%zz?tok="+qTokenSecret, "/svn"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), qTokenSecret) {
 		t.Fatalf("resolveURL malformed base leaked secret or wrong code: %v", err)
 	}
-	if _, err := resolveURL(srv.URL+"/repo", "http://alice:"+secret+"@evil.invalid/%zz"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+	if _, err := resolveURL(srv.URL+"/repo", "http://alice:"+secret+"@evil.invalid/%zz?tok="+qTokenSecret); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), qTokenSecret) {
 		t.Fatalf("resolveURL malformed ref leaked secret or wrong code: %v", err)
 	}
-	if _, err := resolveURL(srv.URL+"/repo", "/repo/!svn/rvr#"); !errors.Is(err, svn.ErrRAIllegalURL) {
-		t.Fatalf("resolveURL trailing '#' = %v, want ErrRAIllegalURL", err)
+	if _, err := resolveURL(srv.URL+"/repo", "/repo/!svn/rvr#"+fragTokenSecret); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), fragTokenSecret) {
+		t.Fatalf("resolveURL fragment leaked secret or wrong code: %v", err)
 	}
-	if _, err := resolveURL(srv.URL+"/repo", "http://alice:"+secret+"@evil.invalid/svn"); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) {
+	if _, err := resolveURL(srv.URL+"/repo", "http://alice:"+secret+"@evil.invalid/svn?tok="+qTokenSecret); !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), qTokenSecret) {
 		t.Fatalf("resolveURL leaked secret or wrong code: %v", err)
 	}
 	badLegacy := &Session{url: "http://alice:" + secret + "@evil.invalid/%zz"}
@@ -633,8 +637,8 @@ func TestGetDirAndListRejectUnsafePropfindChildHrefs(t *testing.T) {
 		"//other.example/repo/!svn/rvr/4/trunk/file.txt",
 		strings.Replace(srv.URL, "http://", "https://", 1) + "/repo/!svn/rvr/4/trunk/file.txt",
 		strings.Replace(srv.URL, "http://", "http://alice:"+secret+"@", 1) + "/repo/!svn/rvr/4/trunk/file.txt",
-		"/repo/!svn/rvr/4/trunk/file.txt?q=1",
-		"/repo/!svn/rvr/4/trunk/file.txt#frag",
+		"/repo/!svn/rvr/4/trunk/file.txt?q=" + secret,
+		"/repo/!svn/rvr/4/trunk/file.txt#" + secret,
 		"http://evil.invalid/%zz",
 	} {
 		childHref.Store(unsafeHref)
@@ -690,6 +694,7 @@ func TestPropertyNameBoundsAndInvalidInheritance(t *testing.T) {
 		"a<b>",
 		"a\x00b",
 		"bad\xffutf8",
+		"a" + strings.Repeat(":a", 5000),
 	} {
 		if _, err := propertyUpdateXML(svn.Props{badProp: []byte("v")}, nil); !errors.Is(err, svn.ErrBadPropertyValue) {
 			t.Errorf("propertyUpdateXML(%q) = %v, want ErrBadPropertyValue", badProp, err)

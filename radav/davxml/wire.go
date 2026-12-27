@@ -487,19 +487,53 @@ func isASCIIPropTagByte(b byte, first bool) bool {
 	}
 }
 
+// maxWireTagPrefixBytes reserves headroom for closing and namespace prefixes
+// (such as "/C:", "/S:", or "/g999:") so any local name accepted by
+// ValidPropertyTag fits within MaxPropertyDecoderTagBytes on both start and
+// end tags after escaping.
+const maxWireTagPrefixBytes = 8
+
+func expandedLocalExceedsLimit(local string, limit int) bool {
+	if len(local) > limit {
+		return true
+	}
+	expanded := 0
+	rem := local
+	for len(rem) > 0 {
+		switch {
+		case rem[0] == ':':
+			expanded += len(propertyColonReplacement)
+			rem = rem[1:]
+		case strings.HasPrefix(rem, propertyEscapePrefix):
+			expanded += len(propertyPrefixReplacement)
+			rem = rem[len(propertyEscapePrefix):]
+		default:
+			step := len(rem)
+			if stop := strings.IndexAny(rem[1:], ":_"); stop >= 0 {
+				step = 1 + stop
+			}
+			expanded += step
+			rem = rem[step:]
+		}
+		if expanded > limit {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidPropertyTag reports whether local can be emitted after a DAV namespace
 // prefix (e.g. "<C:" + local + ">") and round-tripped losslessly through
-// PropertyDecoder + encoding/xml.
+// PropertyDecoder + encoding/xml within MaxPropertyDecoderTagBytes.
 //
 // Matching Subversion's svn_prop_name_is_valid and Apache mod_dav_svn
 // (deadprops.c), local must start with [A-Za-z_:] or a Unicode XML
-// NameStartChar and continue with [A-Za-z0-9_.:-] or Unicode XML NameChar
-// runes. Multi-colon forms such as "foo::bar", "foo:1bar", ":lead", and
-// "trail:" are preserved because PropertyDecoder rewrites every ':' in the
-// local part to "__svn_esc_c__" (which starts with '_'), whereas names starting
-// with digits, '-', or '.' (e.g. "1bad") are rejected.
+// NameStartChar, continue with [A-Za-z0-9_.:-] or Unicode XML NameChar runes,
+// and fit within MaxPropertyDecoderTagBytes (both raw and after escaping ':'
+// and literal markers, accounting for wire prefix overhead).
 func ValidPropertyTag(local string) bool {
-	if local == "" {
+	const maxLocalBudget = MaxPropertyDecoderTagBytes - maxWireTagPrefixBytes
+	if local == "" || len(local) > maxLocalBudget {
 		return false
 	}
 	hasNonASCII := false
@@ -512,6 +546,9 @@ func ValidPropertyTag(local string) bool {
 		if !isASCIIPropTagByte(b, i == 0) {
 			return false
 		}
+	}
+	if expandedLocalExceedsLimit(local, maxLocalBudget) {
+		return false
 	}
 	if !hasNonASCII {
 		return true

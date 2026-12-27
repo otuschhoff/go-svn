@@ -211,10 +211,33 @@ func TestPropertyDecoderReversibleLiteralMarkerNonCollision(t *testing.T) {
 			t.Errorf("ValidPropertyTag(%q) = false, want true", validTag)
 		}
 	}
-	for _, invalidTag := range []string{"", "1bad", "-bad", ".bad", "·bad", "bad/slash", "a<b>", "a\x00b", "\xff"} {
+	for _, invalidTag := range []string{
+		"",
+		"1bad",
+		"-bad",
+		".bad",
+		"·bad",
+		"bad/slash",
+		"a<b>",
+		"a\x00b",
+		"\xff",
+		"a" + strings.Repeat(":a", 5000), // 10,001 raw bytes -> ~70 KiB expanded > MaxPropertyDecoderTagBytes
+		strings.Repeat("a", MaxPropertyDecoderTagBytes-4), // raw local + wire prefix exceeds MaxPropertyDecoderTagBytes
+		strings.Repeat("__svn_esc", 5500),                 // 49.5 KiB raw -> ~71.5 KiB expanded > MaxPropertyDecoderTagBytes
+	} {
 		if ValidPropertyTag(invalidTag) {
-			t.Errorf("ValidPropertyTag(%q) = true, want false", invalidTag)
+			t.Errorf("ValidPropertyTag(len=%d) = true, want false", len(invalidTag))
 		}
+	}
+	// Boundary-safe tag ("a" + 4,000 ":a" = ~56 KiB expanded < 64 KiB) is accepted
+	// by ValidPropertyTag AND round-trips through <C:...></C:...> + PropertyDecoder.
+	nearLimitTag := "a" + strings.Repeat(":a", 4000)
+	if !ValidPropertyTag(nearLimitTag) {
+		t.Fatal("ValidPropertyTag rejected ~56 KiB expanded tag within 64 KiB budget")
+	}
+	var nearDoc struct{ XMLName xml.Name }
+	if err := PropertyDecoder([]byte(`<C:` + nearLimitTag + ` xmlns:C="http://subversion.tigris.org/xmlns/custom/">v</C:` + nearLimitTag + `>`)).Decode(&nearDoc); err != nil || PropertyName(nearDoc.XMLName) != nearLimitTag {
+		t.Fatalf("near-limit ValidPropertyTag round-trip err=%v", err)
 	}
 	// Bare "<C: .../>" with no local name is never rewritten by PropertyDecoder
 	// and produces an ignored empty PropertyName.

@@ -41,11 +41,11 @@ func (transport *transport) pinOrigin(rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		// Never wrap *url.Error with %w: url.Error.URL holds the unredacted rawURL.
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", ra.RedactURL(rawURL)))
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", ra.SanitizeURL(rawURL)))
 	}
 	origin := canonicalOrigin(parsed)
 	if origin == "" {
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", ra.RedactURL(rawURL)))
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", ra.SanitizeURL(rawURL)))
 	}
 	transport.pinnedOrigin.Store(&origin)
 	return nil
@@ -539,7 +539,7 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	}
 	if pinned := transport.origin(); pinned != "" && canonicalOrigin(request.URL) != pinned {
 		_ = body.Close()
-		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV request %q (session pinned to %s)", ra.RedactURL(rawURL), pinned))
+		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV request %q (session pinned to %s)", ra.SanitizeURL(rawURL), pinned))
 	}
 	request.ContentLength = length
 	request.GetBody = getBody

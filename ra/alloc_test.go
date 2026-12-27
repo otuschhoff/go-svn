@@ -28,4 +28,18 @@ func TestRedactURLZeroAllocsWithoutPassword(t *testing.T) {
 			t.Fatalf("RedactURL(%q) allocated %.1f objects, want 0", raw, allocs)
 		}
 	}
+
+	for _, cleanURL := range []string{
+		"https://example.com/svn/repo/trunk",
+		"file:///var/svn/repos/project",
+	} {
+		allocs := testing.AllocsPerRun(100, func() {
+			if got := SanitizeURL(cleanURL); got != cleanURL {
+				t.Fatalf("SanitizeURL(%q) = %q", cleanURL, got)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("SanitizeURL(%q) allocated %.1f objects, want 0", cleanURL, allocs)
+		}
+	}
 }

@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `ra.Callbacks.DialContext` opens the TCP connections of `svn://` sessions, so that an application can apply its own network policy to the address it connects to. Nil keeps `net.Dialer`.
-- `davxml.UnescapeLocal`, `davxml.ValidPropertyTag`, `davxml.MaxPropertyDecoderOutputBytes`, `davxml.MaxPropertyDecoderTagBytes`, `davxml.ErrPropertyXMLTooLarge`, and `davxml.ErrPropertyTagTooLarge` in `radav/davxml` for bounded `O(1)`-memory streaming, per-tag length capping (`64 KiB`), and reversible decoding/validation of multiply-qualified and marker-bearing DAV XML property names across all namespaces.
+- `ra.SanitizeURL`, plus `davxml.UnescapeLocal`, `davxml.ValidPropertyTag`, `davxml.MaxPropertyDecoderOutputBytes`, `davxml.MaxPropertyDecoderTagBytes`, `davxml.ErrPropertyXMLTooLarge`, and `davxml.ErrPropertyTagTooLarge` in `radav/davxml` for URL diagnostic secret stripping, bounded `O(1)`-memory streaming, per-tag length capping (`64 KiB`), and reversible decoding/validation of multiply-qualified and marker-bearing DAV XML property names across all namespaces.
 
 ### Fixed
 - **DAV & RA security, URL/path confinement & wire parity (`ra`, `radav`, `radav/davxml`, `server/dav`):**

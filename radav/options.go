@@ -105,19 +105,19 @@ func (info *ServerInfo) resolveStubs(corrected string) error {
 // rejecting query/fragment delimiters, encoded slashes, ".", "..", "//", and NUL.
 func resolveAdvertisedURL(base, reference string) (string, error) {
 	if strings.ContainsAny(reference, "?#") {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.RedactURL(reference)))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.SanitizeURL(reference)))
 	}
 	refURL, err := url.Parse(reference)
 	if err != nil || refURL.Opaque != "" || refURL.User != nil || refURL.ForceQuery || refURL.RawQuery != "" || refURL.Fragment != "" {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.RedactURL(reference)))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.SanitizeURL(reference)))
 	}
 	escaped := refURL.EscapedPath()
 	if strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%2F") {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.RedactURL(reference)))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.SanitizeURL(reference)))
 	}
 	decoded, err := url.PathUnescape(escaped)
 	if err != nil || strings.Contains(decoded, "//") || !isSafeCanonicalRelpath(strings.Trim(decoded, "/")) {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.RedactURL(reference)))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.SanitizeURL(reference)))
 	}
 	return resolveURL(base, reference)
 }
@@ -152,17 +152,17 @@ func resolveURL(base, reference string) (string, error) {
 	baseURL, err := url.Parse(base)
 	if err != nil {
 		// Never wrap *url.Error with %w: url.Error.URL holds the unredacted input.
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV base URL %q", ra.RedactURL(base)))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV base URL %q", ra.SanitizeURL(base)))
 	}
 	referenceURL, err := url.Parse(reference)
 	if err != nil || referenceURL.Opaque != "" || referenceURL.Fragment != "" || strings.Contains(reference, "#") {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.RedactURL(reference)))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.SanitizeURL(reference)))
 	}
 	referenceURL.User = nil
 	resolved := baseURL.ResolveReference(referenceURL)
 	baseOrigin := canonicalOrigin(baseURL)
 	if baseOrigin == "" || canonicalOrigin(resolved) != baseOrigin {
-		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV reference %q", ra.RedactURL(reference)))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV reference %q", ra.SanitizeURL(reference)))
 	}
 	return resolved.String(), nil
 }
