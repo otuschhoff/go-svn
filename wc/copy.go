@@ -249,6 +249,9 @@ func (db *Database) recordMergeCopy(ctx context.Context, destination, local stri
 		return err
 	}
 	defer db.releaseTxGate()
+	if err := db.verifyNoWorkLocked(ctx); err != nil {
+		return err
+	}
 	if _, err := db.sql.ExecContext(ctx, "SAVEPOINT merge_copy"); err != nil {
 		return sqlTargetError("begin merge copy to", local, err)
 	}

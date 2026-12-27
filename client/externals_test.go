@@ -2785,3 +2785,70 @@ func TestUpdateReplayMovedAddsInstallsDestinationFilesAndDrainsWorkQueue(t *test
 		t.Fatalf("WORK_QUEUE count after replayMovedAdds update = (%d, %v), want (0, nil)", remaining, err)
 	}
 }
+
+func TestUpdateSetDepthEmptyAndExcludeRejectOverlappingPendingWork(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/right"},
+		{Kind: client.ActionPut, Path: "trunk/right/r.txt", Content: []byte("r1\n")},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionPut, Path: "lib/l.txt", Content: []byte("l1\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/right", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := sql.Open("sqlite", filepath.Join(working, ".svn", "wc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sqlDB.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES ('(file-remove right/r.txt)')`); err != nil {
+		_ = sqlDB.Close()
+		t.Fatal(err)
+	}
+	if err = sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rightDir := filepath.Join(working, "right")
+	empty := svn.DepthEmpty
+	if _, err = instance.Update(ctx, rightDir, 1, wc.UpdateOptions{Depth: svn.DepthInfinity, SetDepth: &empty}); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("Update(right, --set-depth empty) with overlapping work = %v, want ErrWCCleanupRequired", err)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(rightDir, "r.txt")); readErr != nil || string(got) != "r1\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("right/r.txt deleted by --set-depth empty despite pending work: (%q, %v)", got, readErr)
+	}
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if info, infoErr := db.Info(ctx, rightDir); infoErr != nil || info.Depth != svn.DepthInfinity {
+		t.Fatalf("right depth mutated by --set-depth empty despite pending work: (%+v, %v)", info, infoErr)
+	}
+
+	exclude := svn.DepthExclude
+	if _, err = instance.Update(ctx, rightDir, 1, wc.UpdateOptions{Depth: svn.DepthInfinity, SetDepth: &exclude}); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("Update(right, --set-depth exclude) with overlapping work = %v, want ErrWCCleanupRequired", err)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(rightDir, "ext", "l.txt")); readErr != nil || string(got) != "l1\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("right/ext removed by --set-depth exclude despite pending work: (%q, %v)", got, readErr)
+	}
+	if info, infoErr := db.Info(ctx, rightDir); infoErr != nil || info.Depth != svn.DepthInfinity || info.Presence != wc.PresenceNormal {
+		t.Fatalf("right excluded despite pending work: (%+v, %v)", info, infoErr)
+	}
+}

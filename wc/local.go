@@ -55,7 +55,15 @@ type RevertOptions struct {
 
 // Add schedules a working path and selected descendants for addition.
 func (database *Database) Add(ctx context.Context, targetPath string, options AddOptions) error {
-	if err := database.VerifyNoWork(ctx); err != nil {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
+	if err := database.verifyNoWorkLocked(ctx); err != nil {
 		return err
 	}
 	return database.addInTx(ctx, targetPath, options)
@@ -775,8 +783,16 @@ func (database *Database) copySource(ctx context.Context, sourcePath, sourceRelp
 }
 
 func (database *Database) prepareLocalCopy(ctx context.Context, destinationRelpath string, parents bool, fn notify.Func) error {
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
 	var events []notify.Notify
-	if err := database.prepareCopyDestination(ctx, destinationRelpath, parents, &events); err != nil {
+	err := database.verifyNoWorkLocked(ctx)
+	if err == nil {
+		err = database.prepareCopyDestination(ctx, destinationRelpath, parents, &events)
+	}
+	database.releaseTxGate()
+	if err != nil {
 		return err
 	}
 	if fn != nil {

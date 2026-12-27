@@ -1185,11 +1185,27 @@ func (database *Database) verifyNoWorkForPath(ctx context.Context, targetRel str
 }
 
 func (database *Database) verifyNoWorkForPathLocked(ctx context.Context, targetRel string) error {
+	return verifyNoWorkForPathQuery(ctx, database.sql, targetRel)
+}
+
+type workQueueQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func verifyNoWorkForPathQuery(ctx context.Context, q workQueueQuerier, targetRel string) error {
 	targetRel = svnpath.RelpathCanonicalize(targetRel)
 	if targetRel == "" {
-		return database.verifyNoWorkLocked(ctx)
+		var pending bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM WORK_QUEUE)`).Scan(&pending); err != nil {
+			return sqlError("check pending work queue", err)
+		}
+		if pending {
+			return svn.NewError(svn.ErrWCCleanupRequired, "Previous operation has not finished; run 'cleanup' if it was interrupted")
+		}
+		return nil
 	}
-	rows, err := database.sql.QueryContext(ctx, `SELECT work FROM WORK_QUEUE ORDER BY id`)
+	rows, err := q.QueryContext(ctx, `SELECT work FROM WORK_QUEUE ORDER BY id`)
 	if err != nil {
 		return sqlError("check pending work queue", err)
 	}
@@ -1278,7 +1294,7 @@ func workArgOverlapsPath(node *skel.Node, target string) bool {
 	return workRawPathOverlaps(raw, target)
 }
 
-func workRawPathOverlaps(raw, target string) bool {
+func hasUnsafeWorkPath(raw string) bool {
 	if strings.ContainsRune(raw, '\\') {
 		return true
 	}
@@ -1291,10 +1307,21 @@ func workRawPathOverlaps(raw, target string) bool {
 			return true
 		}
 	}
+	return false
+}
+
+func workRawPathOverlaps(raw, target string) bool {
+	if hasUnsafeWorkPath(raw) {
+		return true
+	}
+	rel := svnpath.RelpathCanonicalize(raw)
 	return svnpath.RelpathIsAncestor(target, rel) || svnpath.RelpathIsAncestor(rel, target)
 }
 
 func isAdminTempWorkPath(raw string) bool {
+	if hasUnsafeWorkPath(raw) {
+		return false
+	}
 	rel := svnpath.RelpathCanonicalize(raw)
 	return rel == adminDirName || strings.HasPrefix(rel, adminDirName+"/")
 }

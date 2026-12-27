@@ -56,6 +56,9 @@ func (database *Database) cropDepth(ctx context.Context, targetPath string, dept
 	if depth < svn.DepthExclude || depth >= svn.DepthInfinity {
 		return nil
 	}
+	if err = database.verifyNoWorkForPath(ctx, target); err != nil {
+		return err
+	}
 	c := &cropper{database: database, children: map[string][]cropNode{}, kept: map[string]bool{}, depths: map[string]svn.Depth{}}
 	if err = c.load(ctx, target); err != nil {
 		return err
@@ -260,6 +263,9 @@ func (c *cropper) apply(ctx context.Context) error {
 		return sqlTargetError("begin cropping", c.nodes[0].relpath, err)
 	}
 	defer finishTx()
+	if err = verifyNoWorkForPathQuery(ctx, transaction, c.nodes[0].relpath); err != nil {
+		return err
+	}
 	files, moved := c.removedNodes()
 	if err = c.updateRows(ctx, transaction, moved); err != nil {
 		return err

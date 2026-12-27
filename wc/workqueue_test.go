@@ -941,6 +941,85 @@ func TestWorkQueueConcurrentHandlesSerializeReplay(t *testing.T) {
 			t.Fatalf("VerifyNoWork after rollback = %v, want nil", err)
 		}
 	})
+
+	t.Run("same_handle_Add_waits_for_beginImmediate_rollback", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		added := filepath.Join(db.RootPath(), "added.txt")
+		if err := os.WriteFile(added, []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.beginImmediate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		started := make(chan struct{})
+		addErr := make(chan error, 1)
+		go func() {
+			close(started)
+			addErr <- db.Add(ctx, added, AddOptions{})
+		}()
+		<-started
+		time.Sleep(25 * time.Millisecond)
+		select {
+		case err := <-addErr:
+			db.rollbackImmediate(ctx)
+			t.Fatalf("Add joined active BEGIN IMMEDIATE transaction: %v", err)
+		default:
+		}
+		db.rollbackImmediate(ctx)
+		if err := <-addErr; err != nil {
+			t.Fatalf("Add after rollback = %v, want nil", err)
+		}
+		if info, err := db.Info(ctx, added); err != nil || info.Schedule != ScheduleAdd {
+			t.Fatalf("added.txt Info after rollback = (%+v, %v), want ScheduleAdd", info, err)
+		}
+	})
+
+	t.Run("same_handle_Copy_parents_waits_for_beginImmediate_rollback", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		src := filepath.Join(db.RootPath(), "src.txt")
+		if err := os.WriteFile(src, []byte("src\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'src.txt',0,'',1,'trunk/src.txt',1,'normal','file')`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.beginImmediate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(db.RootPath(), "newparent", "copied.txt")
+		started := make(chan struct{})
+		copyErr := make(chan error, 1)
+		go func() {
+			close(started)
+			copyErr <- db.CopyWithParents(ctx, src, dst, true, nil)
+		}()
+		<-started
+		time.Sleep(25 * time.Millisecond)
+		select {
+		case err := <-copyErr:
+			db.rollbackImmediate(ctx)
+			t.Fatalf("Copy(parents=true) joined active BEGIN IMMEDIATE transaction: %v", err)
+		default:
+		}
+		db.rollbackImmediate(ctx)
+		if err := <-copyErr; err != nil {
+			t.Fatalf("Copy(parents=true) after rollback = %v, want nil", err)
+		}
+		if info, err := db.Info(ctx, filepath.Dir(dst)); err != nil || info.Schedule != ScheduleAdd {
+			t.Fatalf("newparent Info after rollback = (%+v, %v), want ScheduleAdd", info, err)
+		}
+		if info, err := db.Info(ctx, dst); err != nil || info.Schedule != ScheduleAdd {
+			t.Fatalf("copied.txt Info after rollback = (%+v, %v), want ScheduleAdd", info, err)
+		}
+	})
 }
 
 func TestAddAndCommitRejectNonEmptyWorkQueue(t *testing.T) {
@@ -1135,6 +1214,8 @@ func TestVerifyNoWorkForPathOverlapMatrix(t *testing.T) {
 		{name: "file_move_dst_overlap", item: FileMoveWork("left/a.txt", "right/b.txt"), target: "right", wantBlocked: true},
 		{name: "file_move_src_overlap", item: FileMoveWork("right/a.txt", "left/b.txt"), target: "right", wantBlocked: true},
 		{name: "file_install_non_admin_src_overlap", item: FileInstallWork("left/a.txt", false, false, "right/src.tmp"), target: "right", wantBlocked: true},
+		{name: "admin_temp_traversal_src_blocked", item: FileInstallWork("left/a.txt", false, false, ".svn/tmp/../../right/source.txt"), target: "right", wantBlocked: true},
+		{name: "admin_temp_backslash_src_blocked", item: FileInstallWork("left/a.txt", false, false, `.svn\tmp\..\..\right\source.txt`), target: "right", wantBlocked: true},
 		{name: "composite_subitem_overlap", item: composite, target: "right", wantBlocked: true},
 		{name: "global_postupgrade", item: PostUpgradeWork(), target: "right", wantBlocked: true},
 		{name: "malformed_skel", rawWork: "(unclosed", target: "right", wantBlocked: true},

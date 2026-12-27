@@ -873,6 +873,14 @@ func (database *Database) validateRegisteredEnclosingWC(ctx context.Context, dir
 //   - ancestorDir is not a deleted versioned node in database;
 //   - targetPath is a real WC matching external's operative identity;
 //   - ancestorDir does not own targetPath in its own NODES_CURRENT or EXTERNALS.
+//
+// Apache svn 1.15.0 parity note: because standard WC-NG format 31/32 has no
+// detached-parent history table, an earlier update that drops both an edited
+// enclosing external (detached per Apache svn, left on disk) and a locked child
+// external (kept in EXTERNALS for retry) leaves ancestorDir unregistered when
+// the retry runs after cleanup. Removing this fallback would break that retry
+// workflow; RemoveDirectoryExternal still preserves targetPath if it contains
+// any local modifications or unversioned files.
 func (database *Database) matchesDetachedChildExternalRetry(ctx context.Context, external External, targetPath, ancestorDir string, ancestorStat os.FileInfo) bool {
 	if outerNode, err := database.readNode(ctx, "NODES_CURRENT", ancestorDir); err == nil && outerNode.presence != string(PresenceNotPresent) {
 		return false

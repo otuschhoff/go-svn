@@ -184,6 +184,9 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
+	if err = database.verifyNoWorkForPath(ctx, target); err != nil {
+		return svn.InvalidRevnum, err
+	}
 	if !options.UseCommitTimes && database.callbacks != nil && database.callbacks.Config != nil {
 		options.UseCommitTimes, err = database.callbacks.Config.GetBool("miscellany", "use-commit-times", false)
 		if err != nil {
