@@ -154,14 +154,18 @@ func TestDroppedExternals(t *testing.T) {
 		t.Errorf("excluded parent dir w/e still exists: %v", statErr)
 	}
 
-	// Matching Apache svn 1.15.0 (libsvn_client/externals.c): `--keep-local`
-	// only prevents `svn delete` itself from removing the tree; a subsequent
-	// `svn up` reconciles EXTERNALS against active normal directories, so:
-	// - clean dir/file externals are removed and empty deleted parents pruned;
-	// - locally modified dir/file externals are preserved as unversioned
-	//   ("Left local modifications") and their non-empty parents stay on disk;
-	// - an empty directory obstructing a file external is preserved without
-	//   unlinking it.
+	// Matching Apache svn 1.15.0 (libsvn_wc/wc_db.c:delete_node and
+	// libsvn_client/externals.c):
+	// - `svn rm --keep-local` immediately unregisters file externals (deleting
+	//   their file_external=1 NODES and EXTERNALS rows while leaving the files
+	//   on disk as unversioned '?'), while retaining directory-external
+	//   registrations so `st` still reports them as 'X' until reconciled;
+	// - a subsequent `svn up` reconciles remaining directory-external
+	//   registrations against active normal/incomplete directories, removing
+	//   clean directory externals (and pruning empty deleted parents) while
+	//   preserving locally modified directory externals as unversioned
+	//   ("Left local modifications") and leaving already-unregistered file
+	//   externals and obstructing directories untouched on disk.
 	runCLI(t, "mkdir", "-mx", url+"/k", url+"/km", url+"/kf", url+"/kfm", url+"/kfo")
 	runCLI(t, "up", "w")
 	if err = os.WriteFile(filepath.Join("w", "a", "base.txt"), []byte("orig\n"), 0o600); err != nil {
@@ -193,18 +197,18 @@ func TestDroppedExternals(t *testing.T) {
 	if code := run(t.Context(), []string{"--non-interactive", "up", "w"}, strings.NewReader(""), &stdout, &stderr); code != 0 ||
 		!strings.Contains(filepath.ToSlash(stdout.String()), "Removed external 'w/k/ext'\n") ||
 		!strings.Contains(filepath.ToSlash(stdout.String()), "Left local modifications as 'w/km/ext'\n") ||
-		!strings.Contains(filepath.ToSlash(stdout.String()), "Removed external 'w/kf/fext.txt'\n") ||
-		!strings.Contains(filepath.ToSlash(stdout.String()), "Left local modifications as 'w/kfm/fext.txt'\n") {
+		strings.Contains(filepath.ToSlash(stdout.String()), "fext.txt") {
 		t.Errorf("up after delete --keep-local: %d\n%s\n%s", code, stdout.String(), stderr.String())
 	}
-	check("D       w/k\nD       w/kf\nD       w/kfm\n?       w/kfm/fext.txt\nD       w/kfo\nD       w/km\n?       w/km/ext\n", "st", "w")
-	for _, pruned := range []string{"k", "kf"} {
-		if _, statErr := os.Lstat(filepath.Join("w", pruned)); !os.IsNotExist(statErr) {
-			t.Errorf("deleted parent dir w/%s still exists after clean external removal: %v", pruned, statErr)
-		}
+	check("D       w/k\nD       w/kf\n?       w/kf/fext.txt\nD       w/kfm\n?       w/kfm/fext.txt\nD       w/kfo\n?       w/kfo/fext.txt\nD       w/km\n?       w/km/ext\n", "st", "w")
+	if _, statErr := os.Lstat(filepath.Join("w", "k")); !os.IsNotExist(statErr) {
+		t.Errorf("deleted parent dir w/k still exists after clean external removal: %v", statErr)
 	}
 	if got, readErr := os.ReadFile(filepath.Join("w", "km", "ext", "dirty.txt")); readErr != nil || string(got) != "keep\n" {
 		t.Errorf("modified dir external file under w/km/ext = (%q, %v), want preserved", got, readErr)
+	}
+	if got, readErr := os.ReadFile(filepath.Join("w", "kf", "fext.txt")); readErr != nil || string(got) != "orig\n" {
+		t.Errorf("clean file external w/kf/fext.txt kept by --keep-local = (%q, %v), want preserved", got, readErr)
 	}
 	if got, readErr := os.ReadFile(filepath.Join("w", "kfm", "fext.txt")); readErr != nil || string(got) != "orig\nedited\n" {
 		t.Errorf("modified file external w/kfm/fext.txt = (%q, %v), want preserved", got, readErr)

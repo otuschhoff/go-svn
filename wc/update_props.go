@@ -141,14 +141,16 @@ func (database *Database) collectExternals(ctx context.Context, target, base, an
 	// an incomplete defining directory after an interrupted update retains its
 	// external registrations).
 	//
-	// Apache svn 1.15.0 parity note (libsvn_client/externals.c):
-	//  1. This also clears registrations for locally scheduled deletions
-	//     (`svn delete --keep-local`, where NODES_CURRENT has
-	//     presence='base-deleted'). Because `--keep-local` only governs
-	//     `svn delete` itself, a subsequent `svn up` reconciles EXTERNALS
-	//     against active normal/incomplete directories — removing clean
-	//     externals (and pruning now-empty parents) while preserving locally
-	//     modified externals as unversioned ("Left local modifications").
+	// Apache svn 1.15.0 parity note (libsvn_wc/wc_db.c:delete_node and
+	// libsvn_client/externals.c):
+	//  1. On `svn delete --keep-local`, delete_node immediately unregisters
+	//     file externals (leaving the working files unversioned on disk) while
+	//     retaining directory-external registrations. A subsequent `svn up`
+	//     reconciles remaining EXTERNALS against active normal/incomplete
+	//     directories — clearing registrations for locally deleted defining
+	//     dirs (`presence='base-deleted'`), removing clean directory externals
+	//     (and pruning now-empty parents), and preserving locally modified
+	//     directory externals as unversioned ("Left local modifications").
 	//  2. WC-NG format 31/32 has no separate pending-removal table; like Apache
 	//     svn, previous registrations are snapshotted in memory under the WC
 	//     lock across update and reconciliation (and restored on in-process
