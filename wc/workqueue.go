@@ -1295,7 +1295,7 @@ func workArgOverlapsPath(node *skel.Node, target string) bool {
 }
 
 func hasUnsafeWorkPath(raw string) bool {
-	if strings.ContainsRune(raw, '\\') {
+	if raw == "" || strings.HasPrefix(raw, "/") || strings.ContainsRune(raw, '\\') || !filepath.IsLocal(filepath.FromSlash(raw)) {
 		return true
 	}
 	rel := svnpath.RelpathCanonicalize(raw)

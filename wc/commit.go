@@ -282,6 +282,9 @@ func (database *Database) commitMultiple(ctx context.Context, connect func(conte
 			continue
 		}
 		if prelocked := options.TargetLocks.Database(root); prelocked != nil {
+			if err = database.verifyCommitRootIdentity(ctx, prelocked, root, base.URL); err != nil {
+				return nil, err
+			}
 			group := &commitGroup{db: prelocked, paths: []string{target}}
 			groups = append(groups, group)
 			byRoot[root] = group
@@ -312,13 +315,20 @@ func (database *Database) commitMultiple(ctx context.Context, connect func(conte
 	return database.commitGroups(ctx, connect, base, database.wcRoot, groups, options)
 }
 
-func (database *Database) lockCommitRoot(ctx context.Context, db *Database, root, baseURL string) (*WCLock, error) {
+func (database *Database) verifyCommitRootIdentity(ctx context.Context, db *Database, root, baseURL string) error {
 	info, err := db.Info(ctx, root)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !svnpath.URIIsAncestor(baseURL, info.URL) || db.RepositoryRoot() != database.RepositoryRoot() || db.RepositoryUUID() != database.RepositoryUUID() {
-		return nil, svn.NewError(svn.ErrWCNotWorkingCopy, "Are all targets part of the same working copy?")
+		return svn.NewError(svn.ErrWCNotWorkingCopy, "Are all targets part of the same working copy?")
+	}
+	return nil
+}
+
+func (database *Database) lockCommitRoot(ctx context.Context, db *Database, root, baseURL string) (*WCLock, error) {
+	if err := database.verifyCommitRootIdentity(ctx, db, root, baseURL); err != nil {
+		return nil, err
 	}
 	return db.AcquireLock(ctx, root, -1)
 }

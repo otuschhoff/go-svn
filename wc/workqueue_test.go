@@ -1219,6 +1219,8 @@ func TestVerifyNoWorkForPathOverlapMatrix(t *testing.T) {
 		{name: "composite_subitem_overlap", item: composite, target: "right", wantBlocked: true},
 		{name: "global_postupgrade", item: PostUpgradeWork(), target: "right", wantBlocked: true},
 		{name: "malformed_skel", rawWork: "(unclosed", target: "right", wantBlocked: true},
+		{name: "leading_slash_absolute_path", item: FileRemoveWork("/left/f.txt"), target: "right", wantBlocked: true},
+		{name: "double_slash_rooted_path", item: FileRemoveWork("//left/f.txt"), target: "right", wantBlocked: true},
 		{name: "parent_traversal_path", item: FileRemoveWork("left/../right/f.txt"), target: "right", wantBlocked: true},
 		{name: "root_target_blocks_everything", item: FileRemoveWork("left/a.txt"), target: "", wantBlocked: true},
 		{name: "disjoint_sibling", item: FileRemoveWork("left/a.txt"), target: "right", wantBlocked: false},
