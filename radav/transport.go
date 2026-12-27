@@ -645,14 +645,51 @@ func sanitizeURLNode(urlErr *url.Error, depth int, budget *int) (bool, error) {
 	if depth >= maxSanitizedErrorDepth {
 		return true, sanChild
 	}
+	sanOp := urlErr.Op
+	if !isCleanOperationName(sanOp) {
+		sanOp = "HTTP"
+	}
 	sanURL := ra.SanitizeURL(urlErr.URL)
-	if !childChanged && sanURL == urlErr.URL {
+	if !childChanged && sanOp == urlErr.Op && sanURL == urlErr.URL {
 		return false, urlErr
 	}
 	cloned := *urlErr
+	cloned.Op = sanOp
 	cloned.URL = sanURL
 	cloned.Err = sanChild
 	return true, &cloned
+}
+
+// isCleanOperationName reports whether op contains only benign operation/method
+// characters ([A-Za-z0-9_. -]), rejecting ':', '/', '@', '?', '#', quotes, and
+// control characters so URLs or credentials placed in url.Error.Op,
+// net.OpError.Op/Net, or os.SyscallError.Syscall never survive in diagnostics.
+func isCleanOperationName(op string) bool {
+	for i := range len(op) {
+		b := op[i]
+		isAlphaNum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+		if !isAlphaNum && b != ' ' && b != '-' && b != '_' && b != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isCleanEndpointString(s string) bool {
+	for i := range len(s) {
+		b := s[i]
+		if b <= ' ' || b >= 0x7f || b == '/' || b == '@' || b == '?' || b == '#' || b == '\'' || b == '"' {
+			return false
+		}
+	}
+	return isCleanHostPort(s)
+}
+
+func isCleanNetAddr(addr net.Addr) bool {
+	if addr == nil {
+		return true
+	}
+	return isCleanOperationName(addr.Network()) && isCleanEndpointString(addr.String())
 }
 
 func isDecimalDigits(s string) bool {
@@ -715,7 +752,8 @@ func isAlreadySanitizedURLToken(tok string) bool {
 	}
 	authPart, _, _ := strings.Cut(rest, "/")
 	if at := strings.LastIndexByte(authPart, '@'); at >= 0 {
-		if _, pass, hasColon := strings.Cut(authPart[:at], ":"); hasColon && pass != "xxxxx" {
+		_, pass, hasColon := strings.Cut(authPart[:at], ":")
+		if !hasColon || pass != "xxxxx" {
 			return false
 		}
 		authPart = authPart[at+1:]
@@ -855,10 +893,19 @@ func sanitizeSVNNode(svnErr *svn.Error, depth int, budget *int) (bool, error) {
 	return true, &cloned
 }
 
-func isKnownSafeSingleWrapper(err error) bool {
-	switch err.(type) { //nolint:errorlint // checking concrete wrapper node on immediate unwrap walk
-	case *net.OpError, *os.SyscallError, *tls.CertificateVerificationError, x509.SystemRootsError, *certificateTrustError:
+func hasCleanWrapperFields(err error) bool {
+	switch typed := err.(type) { //nolint:errorlint // inspecting concrete wrapper node on immediate unwrap walk
+	case *net.OpError:
+		return isCleanOperationName(typed.Op) &&
+			isCleanOperationName(typed.Net) &&
+			isCleanNetAddr(typed.Source) &&
+			isCleanNetAddr(typed.Addr)
+	case *os.SyscallError:
+		return isCleanOperationName(typed.Syscall)
+	case *tls.CertificateVerificationError, x509.SystemRootsError:
 		return true
+	case *certificateTrustError:
+		return typed.host == "" || isCleanEndpointString(typed.host)
 	default:
 		return false
 	}
@@ -895,12 +942,10 @@ func sanitizeSingleWrapper(err, next error, depth int, budget *int) (bool, error
 	if directErr := matchDirectMessageError(err); directErr != nil {
 		return true, errors.Join(directErr, sanNext)
 	}
-	// Unknown wrapper types (such as fmt.Errorf("dial proxy %s: %w", proxyURL,
-	// syscall.ECONNREFUSED) from custom Callbacks.HTTP transports) can embed raw
-	// URLs or credentials in their own message even when nextChanged is false;
-	// discard unknown wrapper text while retaining sanitized causes and known
-	// URL-free stdlib/TLS structural wrappers.
-	if !isKnownSafeSingleWrapper(err) {
+	// Unknown wrapper types — or known stdlib/TLS wrappers whose own diagnostic
+	// fields (Op, Net, Source, Addr, Syscall, host) carry URL/credential text —
+	// are discarded in favor of sanNext so secrets never survive in wrapper fields.
+	if !hasCleanWrapperFields(err) {
 		return true, sanNext
 	}
 	if !nextChanged {

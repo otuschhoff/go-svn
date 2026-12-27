@@ -184,6 +184,14 @@ func TestRequestPreservesTransportError(t *testing.T) {
 	}
 }
 
+type stringNetAddr struct {
+	network string
+	address string
+}
+
+func (a stringNetAddr) Network() string { return a.network }
+func (a stringNetAddr) String() string  { return a.address }
+
 //nolint:gosec // G101: synthetic URL tokens verifying dial error URL sanitization
 func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 	t.Parallel()
@@ -641,6 +649,85 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 			wantCode:  svn.ErrRADAVRequestFailed,
 			wantCause: joinedSentinel,
 		},
+		{
+			name: "nested *url.Error with URL/password-bearing Op, clean URL, and ECONNREFUSED",
+			transport: &url.Error{
+				Op:  "connect " + origChildURL,
+				URL: "https://clean.example.test/repo",
+				Err: syscall.ECONNREFUSED,
+			},
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
+			name: "nested *url.Error with colon-secret Op, clean URL, and ECONNREFUSED",
+			transport: &url.Error{
+				Op:  "proxy auth alice:" + proxySecret,
+				URL: "https://clean.example.test/repo",
+				Err: syscall.ECONNREFUSED,
+			},
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
+			name: "*net.OpError with URL/password-bearing Op and unchanged ECONNREFUSED",
+			transport: &net.OpError{
+				Op:  "connect " + origChildURL,
+				Net: "tcp",
+				Err: syscall.ECONNREFUSED,
+			},
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
+			name: "*net.OpError with URL/password-bearing Net and unchanged ECONNREFUSED",
+			transport: &net.OpError{
+				Op:  "dial",
+				Net: "tcp " + origChildURL,
+				Err: syscall.ECONNREFUSED,
+			},
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
+			name: "*net.OpError with URL/password-bearing Addr and unchanged ECONNREFUSED",
+			transport: &net.OpError{
+				Op:   "dial",
+				Net:  "tcp",
+				Addr: stringNetAddr{network: "tcp", address: origChildURL},
+				Err:  syscall.ECONNREFUSED,
+			},
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
+			name: "*net.OpError with clean TCPAddr and sanitized child preserves *net.OpError",
+			transport: &net.OpError{
+				Op:   "dial",
+				Net:  "tcp",
+				Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8080},
+				Err:  fmt.Errorf("proxy %s: %w", origChildURL, syscall.ECONNREFUSED),
+			},
+			wantCause: syscall.ECONNREFUSED,
+			wantOpErr: true,
+		},
+		{
+			name: "*os.SyscallError with URL/password-bearing Syscall and unchanged ECONNREFUSED",
+			transport: &os.SyscallError{
+				Syscall: "connect " + origChildURL,
+				Err:     syscall.ECONNREFUSED,
+			},
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
+			name: "*certificateTrustError with URL/password-bearing host falls back to sanitized cause",
+			transport: &certificateTrustError{
+				cause: joinedSentinel,
+				host:  origChildURL,
+			},
+			wantCode:  svn.ErrRADAVRequestFailed,
+			wantCause: joinedSentinel,
+		},
+		{
+			name:      "arbitrary leaf error message with bearer-style single-token userinfo",
+			transport: errors.New("dial proxy https://" + proxySecret + "@proxy.test/ failed"),
+			wantCode:  svn.ErrRADAVRequestFailed,
+		},
 	} {
 		customClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 			return nil, customWrap.transport
@@ -695,6 +782,36 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 	if !errors.Is(err, svn.ErrRADAVRelocated) || err.Error() != cleanRelocMsg {
 		t.Fatalf("clean *svn.Error message = %q (%v), want %q", err.Error(), err, cleanRelocMsg)
 	}
+
+	// Clean url.Error.Op names ("proxyconnect") are retained, while unsafe Op
+	// text is replaced with "HTTP" without losing the inner *url.Error or cause.
+	cleanOpTr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, &url.Error{Op: "proxyconnect", URL: "https://clean.example.test/repo", Err: joinedSentinel}
+	})}}
+	resp, err = cleanOpTr.request(t.Context(), http.MethodGet, "https://missing.example.test/svn/repo", nil, nil)
+	drainAndClose(resp)
+	outerURLErr, ok := errors.AsType[*url.Error](err)
+	if !ok {
+		t.Fatalf("missing outer *url.Error: %v", err)
+	}
+	innerURLErr, ok := errors.AsType[*url.Error](outerURLErr.Err)
+	if !ok || innerURLErr.Op != "proxyconnect" || !errors.Is(err, joinedSentinel) {
+		t.Fatalf("clean inner *url.Error = %#v, want Op=\"proxyconnect\"", innerURLErr)
+	}
+	unsafeOpTr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, &url.Error{Op: "connect " + origChildURL, URL: "https://clean.example.test/repo", Err: joinedSentinel}
+	})}}
+	resp, err = unsafeOpTr.request(t.Context(), http.MethodGet, "https://missing.example.test/svn/repo", nil, nil)
+	drainAndClose(resp)
+	outerURLErr, ok = errors.AsType[*url.Error](err)
+	if !ok {
+		t.Fatalf("missing outer *url.Error: %v", err)
+	}
+	innerURLErr, ok = errors.AsType[*url.Error](outerURLErr.Err)
+	if !ok || innerURLErr.Op != "HTTP" || innerURLErr.URL != "https://clean.example.test/repo" || !errors.Is(err, joinedSentinel) {
+		t.Fatalf("unsafe inner *url.Error = %#v, want Op=\"HTTP\" and clean URL", innerURLErr)
+	}
+	assertNoSecretInChain(t, "unsafe inner *url.Error.Op", err)
 
 	// Wide multi-error exceeding maxSanitizedErrorNodes must still sanitize
 	// trailing branches rather than leaving unvisited branches unsanitized.
