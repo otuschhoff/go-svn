@@ -148,10 +148,13 @@ func (db *Database) resolveMovedUpdate(ctx context.Context, victim *Info, breakM
 	if err != nil {
 		return err
 	}
+	if breakMove { // Queued no work. Running the queue would drop the text bases that a revert has fetched.
+		return nil
+	}
 	if err := db.RunWorkQueue(ctx); err != nil {
 		return err
 	}
-	if breakMove || db.callbacks == nil || db.callbacks.Notify == nil {
+	if db.callbacks == nil || db.callbacks.Notify == nil {
 		return nil
 	}
 	slices.SortStableFunc(events, func(a, b notify.Notify) int { return strings.Compare(a.Path, b.Path) })

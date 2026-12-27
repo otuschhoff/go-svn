@@ -328,6 +328,22 @@ func TestRevertObstructionLimits(t *testing.T) {
 		t.Errorf("versioned symlink: %q, %v", link, linkErr)
 	}
 
+	// Resolving a conflict of a move does not drop the text base of the link again.
+	write("w/d/s/f", "f2\n")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "w")
+	runCLI(t, "mv", "n/d", "n/moved")
+	if out := runCLI(t, "up", "--accept=postpone", "n"); !strings.Contains(out, "Tree conflicts: 1") {
+		t.Errorf("update below a moved directory: %q", out)
+	}
+	must(os.Rename(format, format+".off"))
+	runCLI(t, "revert", "-R", "n")
+	must(os.Rename(format+".off", format))
+	if link, linkErr := os.Readlink(filepath.Join("n", "l")); linkErr != nil || link != "e" {
+		t.Errorf("versioned symlink: %q, %v", link, linkErr)
+	}
+	must(os.RemoveAll(filepath.Join("n", "moved")))
+
 	// The file of a property conflict is not removed through a symlink.
 	runCLI(t, "ps", "p", "theirs", "w/e")
 	runCLI(t, "ci", "-mx", "w")
