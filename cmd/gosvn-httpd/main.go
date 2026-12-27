@@ -466,18 +466,28 @@ func reloadingVerifier(filePath string) (string, func(string, string) bool, erro
 }
 
 func basicWithVerifier(h dav.Handler, verify func(string, string) bool, require bool) http.Handler {
-	h.User = func(r *http.Request) string { user, _, _ := r.BasicAuth(); return user }
+	safeVerify := wrapSafeVerifier(verify)
+	h.User = authenticatedBasicUser
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Keep anonymous reads, but require a known author for commits when
-		// a password file is configured (davautocheck.sh:605-609).
-		if !require && r.Header.Get("Authorization") == "" && !dav.IsWriteMethod(r.Method) {
-			h.ServeHTTP(challenge{w}, r)
+		if r == nil {
+			sendUnauthorizedHTML(w, "", h.HideSignature)
 			return
 		}
-		name, password, ok := r.BasicAuth()
-		if !ok || !verify(name, password) {
-			w.Header().Set("WWW-Authenticate", realm)
-			w.WriteHeader(http.StatusUnauthorized)
+		authHeaders := r.Header.Values("Authorization")
+		// Match Apache davautocheck.sh:605-609 (<LimitExcept GET PROPFIND OPTIONS
+		// REPORT>, where GET implicitly covers HEAD): allow anonymous read-only
+		// requests only when no Authorization header field was sent at all.
+		if !require && len(authHeaders) == 0 && isAnonymousReadMethod(r.Method) {
+			h.ServeHTTP(challenge{&unauthorizedBodyAdapter{
+				ResponseWriter: w,
+				method:         r.Method,
+				hideSignature:  h.HideSignature,
+			}}, r)
+			return
+		}
+		name, password, ok := singleBasicAuth(r, authHeaders)
+		if !ok || safeVerify == nil || !safeVerify(name, password) {
+			sendUnauthorizedHTML(w, r.Method, h.HideSignature)
 			return
 		}
 		h.ServeHTTP(w, r)

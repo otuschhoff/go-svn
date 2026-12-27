@@ -110,16 +110,16 @@ func mountLocation(loc location, base dav.Handler, hasAuth bool, verify func(str
 }
 
 func buildLocationPolicy(loc location, verify func(string, string) bool, groupLoaders map[string]*groupReloader) (dav.AccessPolicy, error) {
-	a := dav.AccessPolicy{Verify: verify, Lowercase: loc.Lowercase}
+	a := dav.AccessPolicy{Verify: wrapSafeVerifier(verify), Lowercase: loc.Lowercase}
 	switch loc.Mode {
-	case "anonymous":
+	case modeAnonymous:
 		a.Verify = nil
-	case "mixed":
+	case modeMixed:
 		a.SatisfyAny = true
-	case "no-auth-when-anonymous":
+	case modeNoAuthWhenAnonymous:
 		a.NoAuthWhenAnonymousAllowed = true
-	case "user", "anonymous-off": // Require valid-user with Satisfy All in either case.
-	case "group":
+	case modeUser, modeAnonymousOff: // Require valid-user with Satisfy All in either case.
+	case modeGroup:
 		if loc.Group == "" || loc.GroupFile == "" {
 			return dav.AccessPolicy{}, errors.New("missing group or group file")
 		}
@@ -134,11 +134,11 @@ func buildLocationPolicy(loc location, verify func(string, string) bool, groupLo
 			}
 		}
 		a.GroupFallback = func(user string) bool { return loader.member(loc.Group, user) }
-	case "any", "all":
-		a.Header, a.Value, a.RequireAll = loc.Header, loc.Value, loc.Mode == "all"
-		if loc.Header == "" || loc.Value == "" {
-			return dav.AccessPolicy{}, errors.New("missing required header or value")
+	case modeAny, modeAll:
+		if err := validateHeaderRequirement(loc.Header, loc.Value); err != nil {
+			return dav.AccessPolicy{}, err
 		}
+		a.Header, a.Value, a.RequireAll = loc.Header, loc.Value, loc.Mode == modeAll
 	default:
 		return dav.AccessPolicy{}, fmt.Errorf("invalid location mode %q", loc.Mode)
 	}
