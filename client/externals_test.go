@@ -2399,3 +2399,164 @@ func TestPegRenamedEnclosingExternalAllowsNestedDrop(t *testing.T) {
 		t.Fatalf("enc/inner still exists under peg-renamed enclosing external: %v", statErr)
 	}
 }
+
+func TestCommitTargetsDepthImmediatesReusesPrelockedExternalHandle(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/sub"},
+		{Kind: client.ActionPut, Path: "trunk/sub/f.txt", Content: []byte("one\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/trunk/sub vendor\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	vendor := filepath.Join(working, "vendor")
+	if err = instance.SetProperty(ctx, vendor, "custom:p", []byte("val"), false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Targets [working, working/vendor] with IncludeExternals=true and
+	// DepthImmediates prelocks vendor in LockCommitTargets; the external pass
+	// must reuse that handle instead of deadlocking with ErrWCLocked.
+	if _, err = instance.CommitTargets(ctx, []string{working, vendor}, wc.CommitOptions{
+		Depth:              svn.DepthImmediates,
+		IncludeExternals:   true,
+		RevisionProperties: svn.Props{"svn:log": []byte("immediates with prelocked external")},
+	}); err != nil {
+		t.Fatalf("CommitTargets([w, w/vendor], DepthImmediates, IncludeExternals) = %v, want nil", err)
+	}
+}
+
+func TestCommitIncludeExternalsPreflightsNestedExternalBeforeSeparateExternalCommit(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/nested"},
+		{Kind: client.ActionPut, Path: "trunk/nested/n.txt", Content: []byte("n1\n")},
+		{Kind: client.ActionMkdir, Path: "other"},
+		{Kind: client.ActionPut, Path: "other/o.txt", Content: []byte("o1\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/other a_sep\n^/trunk/nested b_nest\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(working, "a_sep", "o.txt"), []byte("o2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := sql.Open("sqlite", filepath.Join(working, "b_nest", ".svn", "wc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sqlDB.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES ('(file-remove missing.txt)')`); err != nil {
+		_ = sqlDB.Close()
+		t.Fatal(err)
+	}
+	if err = sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = instance.Commit(ctx, working, wc.CommitOptions{
+		Depth:              svn.DepthInfinity,
+		IncludeExternals:   true,
+		RevisionProperties: svn.Props{"svn:log": []byte("should fail before separate external commit")},
+	}); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("Commit --include-externals(pending work in b_nest) = %v, want ErrWCCleanupRequired", err)
+	}
+	var content bytes.Buffer
+	if err = instance.Cat(ctx, rootURL+"/other/o.txt", &content, client.CatOptions{IgnoreKeywords: true}); err != nil || content.String() != "o1\n" {
+		t.Fatalf("separate external a_sep was partially committed before b_nest preflight failed: %q err=%v", content.String(), err)
+	}
+}
+
+func TestSubtreeUpdateDoesNotReplaySiblingWorkQueueItems(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/left"},
+		{Kind: client.ActionPut, Path: "trunk/left/keep.txt", Content: []byte("left\n")},
+		{Kind: client.ActionMkdir, Path: "trunk/right"},
+		{Kind: client.ActionPut, Path: "trunk/right/r.txt", Content: []byte("r1\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionPut, Path: "trunk/right/r.txt", Content: []byte("r2\n")},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a WORK_QUEUE item targeting sibling subtree left/keep.txt.
+	sqlDB, err := sql.Open("sqlite", filepath.Join(working, ".svn", "wc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sqlDB.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES ('(file-remove left/keep.txt)')`); err != nil {
+		_ = sqlDB.Close()
+		t.Fatal(err)
+	}
+	if err = sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Updating only right/ must replay only right/'s own work items and leave
+	// sibling left/keep.txt and its WORK_QUEUE item completely untouched.
+	if _, err = instance.Update(ctx, filepath.Join(working, "right"), 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatalf("Update(right/) = %v, want nil", err)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(working, "right", "r.txt")); readErr != nil || string(got) != "r2\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("right/r.txt = (%q, %v), want r2", got, readErr)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(working, "left", "keep.txt")); readErr != nil || string(got) != "left\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("sibling left/keep.txt was deleted by right/ update: (%q, %v)", got, readErr)
+	}
+	sqlDB, err = sql.Open("sqlite", filepath.Join(working, ".svn", "wc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+	var remaining int
+	if err = sqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&remaining); err != nil || remaining != 1 {
+		t.Fatalf("sibling WORK_QUEUE count = (%d, %v), want (1, nil)", remaining, err)
+	}
+}

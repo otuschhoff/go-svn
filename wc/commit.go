@@ -71,11 +71,43 @@ func (l *CommitTargetLocks) Close(ctx context.Context) error {
 	return result
 }
 
-func (l *CommitTargetLocks) database(root string) *Database {
+// Database returns the pre-locked Database handle for root, if held by l.
+func (l *CommitTargetLocks) Database(root string) *Database {
 	if l == nil {
 		return nil
 	}
 	return l.byRoot[root]
+}
+
+// LockRoot opens, acquires a WC write lock on, and runs VerifyNoWork on root
+// if not already held by l, returning the locked Database handle.
+func (l *CommitTargetLocks) LockRoot(ctx context.Context, root string, callbacks *ra.Callbacks) (*Database, error) {
+	if l == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if existing := l.byRoot[root]; existing != nil {
+		return existing, nil
+	}
+	db, err := Open(ctx, root, Options{Writable: true, Callbacks: callbacks})
+	if err != nil {
+		return nil, err
+	}
+	lock, err := db.AcquireLock(ctx, root, -1)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err = db.VerifyNoWork(ctx); err != nil {
+		_ = lock.Release(withoutCancel(ctx))
+		_ = db.Close()
+		return nil, err
+	}
+	if l.byRoot == nil {
+		l.byRoot = make(map[string]*Database)
+	}
+	l.entries = append(l.entries, commitTargetLock{db: db, lock: lock})
+	l.byRoot[root] = db
+	return db, nil
 }
 
 // LockCommitTargets verifies the primary working copy has no pending work and
@@ -249,7 +281,7 @@ func (database *Database) commitMultiple(ctx context.Context, connect func(conte
 			group.paths = append(group.paths, target)
 			continue
 		}
-		if prelocked := options.TargetLocks.database(root); prelocked != nil {
+		if prelocked := options.TargetLocks.Database(root); prelocked != nil {
 			group := &commitGroup{db: prelocked, paths: []string{target}}
 			groups = append(groups, group)
 			byRoot[root] = group

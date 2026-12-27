@@ -80,6 +80,7 @@ type updateEditor struct {
 	original             map[string]nodeRow
 	movedEdited          bool // an edit in an anchor that is options.movedAncestor
 	transactionOpen      bool
+	workIDs              []int64
 	shadowChanges        []notify.Notify
 	skipped              []string
 	externalObstructions []string
@@ -219,6 +220,15 @@ func (editor *updateEditor) OpenRoot(ctx context.Context, _ svn.Revnum) (delta.D
 
 // A skipped incoming file must be reported missing on the next update
 // if this edit also removed the obstructing external's definition.
+func (editor *updateEditor) enqueueWork(ctx context.Context, item *skel.Node) error {
+	id, err := editor.database.enqueueInTx(ctx, item)
+	if err != nil {
+		return err
+	}
+	editor.workIDs = append(editor.workIDs, id)
+	return nil
+}
+
 func (editor *updateEditor) retireFileExternal(ctx context.Context, name string) error {
 	db := editor.database
 	rel := editor.relpath(name)
@@ -240,8 +250,7 @@ func (editor *updateEditor) retireFileExternal(ctx context.Context, name string)
 	if _, err = db.sql.ExecContext(ctx, `UPDATE NODES SET presence='not-present',file_external=NULL,checksum=NULL,properties=NULL,repos_path=?,revision=? WHERE wc_id=? AND local_relpath=? AND op_depth=0 AND file_external=1`, editor.repositoryPath(name), editor.target, db.wcID, rel); err != nil {
 		return sqlTargetError("retire file external", rel, err)
 	}
-	_, err = db.enqueueInTx(ctx, FileRemoveWork(rel))
-	return err
+	return editor.enqueueWork(ctx, FileRemoveWork(rel))
 }
 
 func (editor *updateEditor) CloseEdit(ctx context.Context) error {
@@ -279,7 +288,7 @@ func (editor *updateEditor) commitUpdate(ctx context.Context) error {
 			}
 		}
 	}
-	if err := editor.database.runWorkQueueInTx(ctx); err != nil {
+	if err := editor.database.runWorkEntriesInTx(ctx, editor.workIDs); err != nil {
 		return err
 	}
 	err := editor.database.commitImmediate(ctx)
@@ -393,7 +402,7 @@ func (editor *updateEditor) bumpRevisions(ctx context.Context) error {
 	}
 	args = append(args, switchRoot)
 	if switchRoot != nil {
-		if err = db.refreshSwitchedKeywords(ctx, args...); err != nil {
+		if err = editor.refreshSwitchedKeywords(ctx, args...); err != nil {
 			return err
 		}
 	}
@@ -428,8 +437,8 @@ func (editor *updateEditor) bumpRevisionsFullWC(ctx context.Context) (bool, erro
 
 // Unchanged files may not receive an editor callback on switch. Close the
 // query before looking up working properties on the same connection.
-func (database *Database) refreshSwitchedKeywords(ctx context.Context, args ...any) error {
-	rows, err := database.sql.QueryContext(ctx, updateTree+`SELECT local_relpath FROM NODES_BASE WHERE wc_id=?1 AND presence='normal' AND kind='file'
+func (editor *updateEditor) refreshSwitchedKeywords(ctx context.Context, args ...any) error {
+	rows, err := editor.database.sql.QueryContext(ctx, updateTree+`SELECT local_relpath FROM NODES_BASE WHERE wc_id=?1 AND presence='normal' AND kind='file'
  AND local_relpath IN (SELECT local_relpath FROM tree) AND instr(properties,'svn:keywords')>0
  AND repos_path != trim(?6 || '/' || ltrim(substr(local_relpath,length(?2)+1),'/'),'/')`, args...)
 	if err != nil {
@@ -451,19 +460,19 @@ func (database *Database) refreshSwitchedKeywords(ctx context.Context, args ...a
 		return sqlError("iterate switched keyword files", err)
 	}
 	for _, name := range files {
-		if err := database.queueKeywordRefresh(ctx, name); err != nil {
+		if err := editor.queueKeywordRefresh(ctx, name); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (database *Database) queueKeywordRefresh(ctx context.Context, name string) error {
-	local, err := database.resolveWorkPath(name)
+func (editor *updateEditor) queueKeywordRefresh(ctx context.Context, name string) error {
+	local, err := editor.database.resolveWorkPath(name)
 	if err != nil {
 		return err
 	}
-	info, err := database.Info(ctx, local)
+	info, err := editor.database.Info(ctx, local)
 	if err != nil {
 		return err
 	}
@@ -480,8 +489,7 @@ func (database *Database) queueKeywordRefresh(ctx context.Context, name string) 
 	if !st.Mode().IsRegular() {
 		return nil
 	}
-	_, err = database.enqueueInTx(ctx, FileInstallWork(name, false, false, name))
-	return err
+	return editor.enqueueWork(ctx, FileInstallWork(name, false, false, name))
 }
 
 func (editor *updateEditor) AbortEdit(ctx context.Context) error {
@@ -723,7 +731,7 @@ func (editor *updateEditor) materializeCopyDirectory(ctx context.Context, editor
 		if row.kind == svn.NodeDir.String() {
 			op, arguments = workDirInstall, []string{relpath}
 		}
-		if _, err := editor.database.enqueueInTx(ctx, WorkItem(op, arguments...)); err != nil {
+		if err := editor.enqueueWork(ctx, WorkItem(op, arguments...)); err != nil {
 			return nil, err
 		}
 	}
@@ -814,7 +822,7 @@ func (directory *updateDirectory) DeleteEntry(ctx context.Context, name string, 
 // Only remove BASE children. Unversioned entries keep their directories alive.
 func (editor *updateEditor) queueDelete(ctx context.Context, name string, removals []*skel.Node) error {
 	if len(removals) > 0 {
-		if _, err := editor.database.enqueueInTx(ctx, skel.NewList(removals...)); err != nil {
+		if err := editor.enqueueWork(ctx, skel.NewList(removals...)); err != nil {
 			return err
 		}
 	}
@@ -1228,7 +1236,7 @@ func (editor *updateEditor) addDirectoryOnDisk(ctx context.Context, name, local 
 	if err := child.writeNode(ctx, PresenceIncomplete); err != nil {
 		return nil, err
 	}
-	if _, err := editor.database.enqueueInTx(ctx, WorkItem(workDirInstall, editor.relpath(name))); err != nil {
+	if err := editor.enqueueWork(ctx, WorkItem(workDirInstall, editor.relpath(name))); err != nil {
 		return nil, err
 	}
 	child.notifyAdded()

@@ -354,14 +354,11 @@ func (db *Database) prepareCopyParent(ctx context.Context, file string, stat os.
 		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf(format, file))
 	}
 	if stat == nil {
-		if err := db.VerifyNoWork(ctx); err != nil {
-			return err
-		}
 		if err := os.Mkdir(file, workingDirectoryMode); err != nil {
 			return fmt.Errorf("create copy parent: %w", err)
 		}
 	}
-	if err := db.Add(ctx, file, AddOptions{Depth: svn.DepthEmpty, NoIgnore: true}); err != nil {
+	if err := db.addInTx(ctx, file, AddOptions{Depth: svn.DepthEmpty, NoIgnore: true}); err != nil {
 		return err
 	}
 	*events = append(*events, notify.Notify{Action: notify.ActionCommitAdded, Path: file, Kind: svn.NodeDir})

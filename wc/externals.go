@@ -113,7 +113,10 @@ func (database *Database) InstallFileExternalReader(ctx context.Context, targetP
 		return sqlTargetError("commit file external installation for", relpath, err)
 	}
 	editor.transactionOpen = false
-	return database.RunWorkQueue(ctx)
+	if err = database.runWorkEntries(ctx, editor.workIDs); err != nil {
+		return err
+	}
+	return database.syncPristines(ctx)
 }
 
 func (database *Database) mergeFileExternal(ctx context.Context, editor *updateEditor, file *updateFile, modified *Info, repositoryRoot string, sha1Checksum svn.Checksum) (string, error) {
@@ -822,12 +825,17 @@ func (database *Database) matchesExternalIdentity(actual wcIdentity, recorded Ex
 	if recorded.Operative.Kind == svn.RevisionNumber && actual.revision != recorded.Operative.Number {
 		return false
 	}
-	// Verify the WC belongs to the same repository as wantURL.
-	if !strings.Contains(recorded.DefinitionReposPath, "://") && !strings.HasPrefix(recorded.DefinitionReposPath, "//") && !strings.HasPrefix(recorded.DefinitionReposPath, "/") {
-		return actual.repositoryRoot == svnpath.URICanonicalize(database.RepositoryRoot()) &&
-			(database.RepositoryUUID() == "" || actual.repositoryUUID == database.RepositoryUUID())
+	// Verify the WC belongs to the same repository as wantURL (works for both
+	// same-repo ^/... and sibling-repo ^/../library/... externals while
+	// rejecting unrelated replacement repositories).
+	if !svnpath.URIIsAncestor(actual.repositoryRoot, wantURL) {
+		return false
 	}
-	return svnpath.URIIsAncestor(actual.repositoryRoot, wantURL)
+	if actual.repositoryRoot == svnpath.URICanonicalize(database.RepositoryRoot()) &&
+		database.RepositoryUUID() != "" && actual.repositoryUUID != database.RepositoryUUID() {
+		return false
+	}
+	return true
 }
 
 // validateRegisteredEnclosingWC checks that the on-disk WC at dir matches at
@@ -1060,7 +1068,7 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 			return false, err
 		}
 	}
-	if err := database.detachAndReplayFileExternal(ctx, external.LocalPath, workItems); err != nil {
+	if err := database.detachAndReplayFileExternal(ctx, external, workItems); err != nil {
 		return false, err
 	}
 	return true, left
@@ -1070,6 +1078,11 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 // WORK_QUEUE items, and immediately replays those exact items inside one
 // BEGIN IMMEDIATE transaction under txGate -> workQueueMu (matching
 // updateEditor.commitUpdate):
+//   - when workItems is non-empty (working file will be unlinked), a guarded
+//     RestoreExternal runs BEFORE BEGIN IMMEDIATE so even if collectExternals
+//     already cleared EXTERNALS and the process crashes after unlink before
+//     COMMIT, SQLite rolls back BEGIN IMMEDIATE leaving both file_external=1
+//     in NODES and EXTERNALS intact for retry;
 //   - BEGIN IMMEDIATE acquires SQLite's RESERVED write lock before reading
 //     NODES (honoring busy_timeout under concurrent disjoint-subtree handles),
 //     and ROLLBACK always fully aborts the transaction even under
@@ -1081,17 +1094,22 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 //   - when completed == 0 (including both pre-unlink errors and the narrow
 //     edge case where unlink succeeded before DELETE FROM WORK_QUEUE failed),
 //     rolling back restores NODES (file_external=1) and leaves WORK_QUEUE empty
-//     without setting ErrExternalDetached: EXTERNALS stays intact for direct
-//     and --set-depth exclude calls and is restored by reconcileExternals for
-//     updates, so the next retry sees missing == true, cleanly detaches NODES
-//     and EXTERNALS, and prunes empty parents;
+//     without setting ErrExternalDetached: EXTERNALS stays durably registered,
+//     so the next retry sees missing == true, cleanly detaches NODES and
+//     EXTERNALS, and prunes empty parents;
 //   - when completed > 0 (e.g. file-remove completed and a later parent
 //     dir-remove failed), COMMIT commits the detached metadata plus the
 //     remaining WORK_QUEUE items and returns ErrExternalDetached so callers do
 //     not resurrect EXTERNALS while cleanup drains the remaining work item
 //     (if COMMIT itself fails and rolls back, ErrExternalDetached is omitted so
 //     reconciliation restores EXTERNALS for retry).
-func (database *Database) detachAndReplayFileExternal(ctx context.Context, localPath string, workItems [][]byte) error {
+func (database *Database) detachAndReplayFileExternal(ctx context.Context, external External, workItems [][]byte) error {
+	localPath := external.LocalPath
+	if len(workItems) > 0 {
+		if err := database.RestoreExternal(ctx, external); err != nil {
+			return err
+		}
+	}
 	deleteStmt, err := database.prepare(ctx, stmtWorkQueueDelete)
 	if err != nil {
 		return err

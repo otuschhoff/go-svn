@@ -58,6 +58,10 @@ func (database *Database) Add(ctx context.Context, targetPath string, options Ad
 	if err := database.VerifyNoWork(ctx); err != nil {
 		return err
 	}
+	return database.addInTx(ctx, targetPath, options)
+}
+
+func (database *Database) addInTx(ctx context.Context, targetPath string, options AddOptions) error {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err

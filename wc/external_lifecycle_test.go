@@ -2043,9 +2043,17 @@ func TestRemoveFileExternalDeleteQueueFailureSelfHealsOnRetry(t *testing.T) {
 		if err := db.RegisterExternal(ctx, ext); err != nil {
 			t.Fatal(err)
 		}
+		// Delete EXTERNALS right before RemoveExternal (simulating
+		// collectExternals having already cleared the dropped row):
+		// detachAndReplayFileExternal must durably persist EXTERNALS via
+		// RestoreExternal BEFORE beginImmediate so rollback leaves BOTH
+		// NODES (file_external=1) and EXTERNALS intact for crash recovery.
+		if _, err := db.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=1 AND local_relpath='vendor/ext.txt'`); err != nil {
+			t.Fatal(err)
+		}
 		// Fail DELETE FROM WORK_QUEUE right after file-remove unlinks ext.txt
-		// (completed == 0): savepoint rolls back cleanly so NODES and EXTERNALS
-		// stay intact with an empty WORK_QUEUE and ErrExternalDetached unset.
+		// (completed == 0): rollback leaves NODES and EXTERNALS intact with an
+		// empty WORK_QUEUE and ErrExternalDetached unset.
 		if _, err := db.sql.ExecContext(ctx, `CREATE TRIGGER fail_wq_delete BEFORE DELETE ON WORK_QUEUE BEGIN SELECT RAISE(ABORT, 'wq delete blocked'); END`); err != nil {
 			t.Fatal(err)
 		}
@@ -2257,6 +2265,60 @@ func TestRemoveDirectoryExternalWaitsForBeginImmediateRollback(t *testing.T) {
 	}
 	if externals, extErr := outer.Externals(ctx); extErr != nil || len(externals) != 0 {
 		t.Fatalf("EXTERNALS after removal = (%+v, %v), want empty", externals, extErr)
+	}
+}
+
+func TestMatchesExternalIdentitySiblingRepoPegHistory(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+
+	// Sibling repository peg-history external: outer root is file:///tmp/repository,
+	// external points to ^/../library/renamed@2 at -r1 (checked out at file:///tmp/library/orig).
+	siblingExt := External{
+		LocalPath:           "enc",
+		Kind:                svn.NodeDir,
+		DefinitionReposPath: "../library/renamed",
+		Operative:           svn.Revision{Kind: svn.RevisionNumber, Number: 1},
+		Peg:                 svn.Revision{Kind: svn.RevisionNumber, Number: 2},
+	}
+	matchingSibling := wcIdentity{
+		url:            "file:///tmp/library/orig",
+		repositoryRoot: "file:///tmp/library",
+		repositoryUUID: "uuid-library",
+		revision:       1,
+	}
+	if !db.matchesExternalIdentity(matchingSibling, siblingExt) {
+		t.Fatal("matchesExternalIdentity rejected valid sibling-repo peg-history external")
+	}
+	// Full-URL external pointing to a different repository with peg history.
+	fullURLExt := External{
+		LocalPath:           "enc-http",
+		Kind:                svn.NodeDir,
+		DefinitionReposPath: "https://example.test/library/renamed",
+		Operative:           svn.Revision{Kind: svn.RevisionNumber, Number: 1},
+		Peg:                 svn.Revision{Kind: svn.RevisionNumber, Number: 2},
+	}
+	matchingFullURL := wcIdentity{
+		url:            "https://example.test/library/orig",
+		repositoryRoot: "https://example.test/library",
+		repositoryUUID: "uuid-library",
+		revision:       1,
+	}
+	if !db.matchesExternalIdentity(matchingFullURL, fullURLExt) {
+		t.Fatal("matchesExternalIdentity rejected valid full-URL peg-history external")
+	}
+	unrelatedRepo := wcIdentity{
+		url:            "https://evil.example/other/orig",
+		repositoryRoot: "https://evil.example/other",
+		repositoryUUID: "uuid-evil",
+		revision:       1,
+	}
+	if db.matchesExternalIdentity(unrelatedRepo, siblingExt) {
+		t.Fatal("matchesExternalIdentity accepted unrelated replacement repository for sibling external")
+	}
+	if db.matchesExternalIdentity(unrelatedRepo, fullURLExt) {
+		t.Fatal("matchesExternalIdentity accepted unrelated replacement repository for full-URL external")
 	}
 }
 

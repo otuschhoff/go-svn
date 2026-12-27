@@ -908,6 +908,39 @@ func TestWorkQueueConcurrentHandlesSerializeReplay(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("same_handle_verifyNoWork_waits_for_beginImmediate_rollback", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		if err := db.beginImmediate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.enqueueInTx(ctx, FileRemoveWork("active-uncommitted.txt")); err != nil {
+			db.rollbackImmediate(ctx)
+			t.Fatal(err)
+		}
+		verifyStarted := make(chan struct{})
+		verifyErr := make(chan error, 1)
+		go func() {
+			close(verifyStarted)
+			verifyErr <- db.VerifyNoWork(ctx)
+		}()
+		<-verifyStarted
+		time.Sleep(25 * time.Millisecond)
+		select {
+		case err := <-verifyErr:
+			db.rollbackImmediate(ctx)
+			t.Fatalf("VerifyNoWork saw uncommitted work while BEGIN IMMEDIATE was active: %v", err)
+		default:
+		}
+		db.rollbackImmediate(ctx)
+		if err := <-verifyErr; err != nil {
+			t.Fatalf("VerifyNoWork after rollback = %v, want nil", err)
+		}
+	})
 }
 
 func TestAddAndCommitRejectNonEmptyWorkQueue(t *testing.T) {

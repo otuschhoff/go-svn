@@ -230,16 +230,6 @@ func (database *Database) nextWorkQueueBatch(ctx context.Context) ([]workQueueEn
 // items twice. Completed items in a batch are committed even if a later item
 // fails so the failing item stays at the head of WORK_QUEUE for crash-safe replay.
 func (database *Database) runWorkQueue(ctx context.Context) error {
-	return database.runWorkQueueWithLock(ctx, true)
-}
-
-// runWorkQueueInTx replays WORK_QUEUE inside an owning BEGIN IMMEDIATE
-// transaction that already holds database.txMu (e.g. updateEditor.commitUpdate).
-func (database *Database) runWorkQueueInTx(ctx context.Context) error {
-	return database.runWorkQueueWithLock(ctx, false)
-}
-
-func (database *Database) runWorkQueueWithLock(ctx context.Context, lockTx bool) error {
 	if database == nil || database.sql == nil {
 		return svn.ErrIncorrectParams
 	}
@@ -255,7 +245,7 @@ func (database *Database) runWorkQueueWithLock(ctx context.Context, lockTx bool)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		more, err := database.runNextWorkQueueBatch(ctx, deleteStmt, lockTx)
+		more, err := database.runNextWorkQueueBatch(ctx, deleteStmt)
 		if err != nil || !more {
 			return err
 		}
@@ -277,13 +267,11 @@ func (database *Database) beginWorkQueueBatch(ctx context.Context) error {
 	return nil
 }
 
-func (database *Database) runNextWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt, lockTx bool) (bool, error) {
-	if lockTx {
-		if err := database.acquireTxGate(ctx); err != nil {
-			return false, err
-		}
-		defer database.releaseTxGate()
+func (database *Database) runNextWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt) (bool, error) {
+	if err := database.acquireTxGate(ctx); err != nil {
+		return false, err
 	}
+	defer database.releaseTxGate()
 	database.workQueueMu.Lock()
 	defer database.workQueueMu.Unlock()
 	if err := database.beginWorkQueueBatch(ctx); err != nil {
@@ -319,6 +307,30 @@ func (database *Database) runWorkEntries(ctx context.Context, ids []int64) error
 		return err
 	}
 	defer database.releaseTxGate()
+	database.workQueueMu.Lock()
+	defer database.workQueueMu.Unlock()
+	_, err = database.runWorkEntriesLocked(ctx, deleteStmt, ids)
+	return err
+}
+
+// runWorkEntriesInTx replays only the caller-owned WORK_QUEUE row IDs inside
+// an owning BEGIN IMMEDIATE transaction that already holds database's txGate
+// (e.g. updateEditor.commitUpdate), avoiding draining sibling subtree items.
+func (database *Database) runWorkEntriesInTx(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if !database.writable {
+		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
+	}
+	deleteStmt, err := database.prepare(ctx, stmtWorkQueueDelete)
+	if err != nil {
+		return err
+	}
 	database.workQueueMu.Lock()
 	defer database.workQueueMu.Unlock()
 	_, err = database.runWorkEntriesLocked(ctx, deleteStmt, ids)
@@ -1116,13 +1128,25 @@ func (database *Database) hasNestedWCBoundary(relpath string) (bool, error) {
 
 // VerifyNoWork rejects mutating operations such as Add, Mkdir, and Commit when
 // WORK_QUEUE still has pending items from an interrupted operation, matching
-// Apache Subversion's libsvn_wc/wc_db.c:verify_no_work (E155037).
+// Apache Subversion's libsvn_wc/wc_db.c:verify_no_work (E155037). Standalone
+// callers serialize with txGate so uncommitted work rows from another
+// goroutine's active transaction on the same handle are not mistaken for
+// interrupted work.
 func (database *Database) VerifyNoWork(ctx context.Context) error {
 	if database == nil || database.sql == nil {
 		return svn.ErrIncorrectParams
 	}
+	ctx = nonNilContext(ctx)
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
+	return database.verifyNoWorkLocked(ctx)
+}
+
+func (database *Database) verifyNoWorkLocked(ctx context.Context) error {
 	var pending bool
-	if err := database.sql.QueryRowContext(nonNilContext(ctx), `SELECT EXISTS(SELECT 1 FROM WORK_QUEUE)`).Scan(&pending); err != nil {
+	if err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM WORK_QUEUE)`).Scan(&pending); err != nil {
 		return sqlError("check pending work queue", err)
 	}
 	if pending {
