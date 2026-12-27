@@ -83,6 +83,7 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionFailedExternal:
 		cmd.warnExternal(event)
 	case notify.ActionExternalBegin:
+		cmd.inExternal = true
 		fmt.Fprintf(cmd.stdout, "\nFetching external item into '%s':\n", event.Path)
 	case notify.ActionExternalEnd:
 		cmd.printExternalEnd(event)
@@ -164,9 +165,15 @@ func (cmd *command) notifyPath(path string) string {
 	return cmd.displayPath(path)
 }
 
+// warnExternal matches svn 1.15.0 (subversion/svn/notify.c): inExternal stays
+// true across a nested locked ActionExternalRemoved, so a locked child external
+// dropped during a parent update omits W205011 for the child (printing only
+// W155004), whereas a direct update of the outer external prints W205011.
 func (cmd *command) warnExternal(event notify.Notify) {
 	code := errorCode(event.Error)
-	if cmd.exporting || code == int(svn.ErrWCLocked) {
+	fetching := cmd.inExternal
+	cmd.inExternal = false
+	if cmd.exporting || fetching && code == int(svn.ErrWCLocked) {
 		defer fmt.Fprintln(cmd.stdout)
 	} else if code != int(svn.ErrWCBadPath) && code != int(svn.ErrWCPathFound) {
 		fmt.Fprintf(cmd.stderr, "%s: warning: W205011: Error handling externals definition for '%s':\n", diagnosticName(), event.Path)
@@ -186,6 +193,7 @@ func (cmd *command) printExported(revision svn.Revnum) {
 }
 
 func (cmd *command) printExternalEnd(event notify.Notify) {
+	cmd.inExternal = false
 	switch {
 	case cmd.exporting && event.Revision.IsValid():
 		fmt.Fprintf(cmd.stdout, "Exported external at revision %d.\n\n", event.Revision)

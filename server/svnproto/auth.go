@@ -12,13 +12,10 @@ import (
 )
 
 const (
-	mechAnonymous = "ANONYMOUS"
-	mechExternal  = "EXTERNAL"
-	mechCRAMMD5   = "CRAM-MD5"
-
-	wireSuccess = "success"
-	wireFailure = "failure"
-	wireStep    = "step"
+	mechAnonymous     = "ANONYMOUS"
+	mechExternal      = "EXTERNAL"
+	mechCRAMMD5       = "CRAM-MD5"
+	maxAuthMechanisms = 3
 )
 
 //nolint:gochecknoglobals // cached process hostname for CRAM-MD5 challenges
@@ -27,7 +24,7 @@ var cachedHostname = sync.OnceValues(os.Hostname)
 type mechanisms struct{ anonymous, external, cram bool }
 
 func (m mechanisms) items() []rasvn.Item {
-	var items []rasvn.Item
+	items := make([]rasvn.Item, 0, maxAuthMechanisms)
 	if m.anonymous {
 		items = append(items, rasvn.Word(mechAnonymous))
 	}

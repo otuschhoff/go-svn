@@ -24,6 +24,9 @@ func (h *logHandler) Enabled(context.Context, slog.Level) bool { return true }
 func (h *logHandler) WithAttrs([]slog.Attr) slog.Handler       { return h }
 func (h *logHandler) WithGroup(string) slog.Handler            { return h }
 func (h *logHandler) Handle(_ context.Context, r slog.Record) error {
+	if h == nil || h.out == nil {
+		return nil
+	}
 	host, user, repo := "-", "-", "-"
 	var code int64
 	r.Attrs(func(a slog.Attr) bool {
@@ -55,11 +58,20 @@ func (h *logHandler) Handle(_ context.Context, r slog.Record) error {
 }
 
 func sanitizeLogField(s string) string {
-	if !strings.ContainsAny(s, "\r\n") {
+	const asciiSpace = 0x20
+	const asciiDEL = 0x7f
+	hasCtrl := false
+	for i := range len(s) {
+		if s[i] < asciiSpace || s[i] == asciiDEL {
+			hasCtrl = true
+			break
+		}
+	}
+	if !hasCtrl {
 		return s
 	}
 	return strings.Map(func(r rune) rune {
-		if r == '\r' || r == '\n' {
+		if r < asciiSpace || r == asciiDEL {
 			return ' '
 		}
 		return r

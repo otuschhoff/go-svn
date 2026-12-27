@@ -3,12 +3,23 @@
 package svnio
 
 import (
+	"context"
 	"fmt"
 	"os"
 )
 
 // Rename atomically replaces to with from.
 func Rename(from, to string) error {
+	return os.Rename(from, to) //nolint:wrapcheck // *os.LinkError already names the operation and both paths.
+}
+
+// RenameContext atomically replaces to with from after checking ctx.
+func RenameContext(ctx context.Context, from, to string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	return os.Rename(from, to) //nolint:wrapcheck // *os.LinkError already names the operation and both paths.
 }
 

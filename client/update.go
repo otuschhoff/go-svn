@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -61,6 +62,13 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 		options.Format = format
 	}
 	options.Callbacks = client.Callbacks
+	var previous []wc.External
+	if !options.IgnoreExternals {
+		var err error
+		if previous, err = checkedOutExternals(ctx, destination); err != nil {
+			return svn.InvalidRevnum, err
+		}
+	}
 	database, err := wc.Checkout(ctx, session, destination, revision, options)
 	if err != nil {
 		return svn.InvalidRevnum, err
@@ -71,14 +79,40 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 		return svn.InvalidRevnum, err
 	}
 	if !options.IgnoreExternals {
+		if options.Depth != svn.DepthUnknown {
+			options.SetDepth = &options.Depth // As wc.Checkout does for an existing working copy.
+		}
 		err = database.WithLock(ctx, destination, false, func() error {
-			return client.processExternals(ctx, database, destination, options, make(map[string]bool), false)
+			return client.reconcileExternals(ctx, database, destination, previous, options, make(map[string]bool))
 		})
 		if err != nil && !errors.Is(err, svn.ErrCLErrorProcessingExternals) {
 			return svn.InvalidRevnum, err
 		}
 	}
 	return info.Revision, err // the checkout is complete without the failed externals
+}
+
+// checkedOutExternals returns the externals of the working copy that a checkout to destination resumes, if any.
+func checkedOutExternals(ctx context.Context, destination string) ([]wc.External, error) {
+	if _, err := os.Lstat(destination); errors.Is(err, os.ErrNotExist) {
+		return nil, nil // A missing directory gets a working copy of its own, even if the one around it has a node there.
+	}
+	database, err := wc.Open(ctx, destination, wc.Options{})
+	if errors.Is(err, svn.ErrWCNotWorkingCopy) || errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = database.Close() }()
+	// An unversioned directory gets a working copy of its own. These externals are of the one around it.
+	if _, err = database.Info(ctx, destination); errors.Is(err, svn.ErrWCPathNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return database.Externals(ctx)
 }
 
 // Update brings a working copy path to revision and updates its externals.
@@ -146,7 +180,7 @@ func (client *Client) updateLocked(ctx context.Context, database *wc.Database, t
 	}
 	updated, err := database.Update(ctx, session, targetPath, revision, options)
 	if err == nil && updated.IsValid() && !options.IgnoreExternals {
-		err = client.reconcileExternals(ctx, database, targetPath, previous, options)
+		err = client.reconcileExternals(ctx, database, targetPath, previous, options, make(map[string]bool))
 	}
 	return updated, err
 }
@@ -240,7 +274,7 @@ func (client *Client) switchLocked(ctx context.Context, database *wc.Database, s
 	}
 	updated, err := database.Switch(ctx, session, targetPath, switchURL, revision, options)
 	if err == nil && !options.IgnoreExternals {
-		err = client.reconcileExternals(ctx, database, targetPath, previous, options)
+		err = client.reconcileExternals(ctx, database, targetPath, previous, options, make(map[string]bool))
 	}
 	return updated, err
 }

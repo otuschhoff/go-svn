@@ -41,6 +41,7 @@ func init() {
 }
 
 func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Session, string, error) {
+	ctx = nonNilContext(ctx)
 	var conn *connection
 	var err error
 	if parsed.Scheme == "svn" {
@@ -247,7 +248,7 @@ func (session *Session) GetFile(ctx context.Context, path string, revision svn.R
 	resultRevision := svn.InvalidRevnum
 	var resultProps svn.Props
 	wantContents := destination != nil
-	err := session.conn.streamCommand(ctx, "get-file", func() error {
+	err := session.conn.streamCommand(ctx, "get-file", func(ctx context.Context) error {
 		items, err := session.conn.readResponse()
 		if err != nil {
 			return err
@@ -464,7 +465,7 @@ func (session *Session) GetInheritedProps(ctx context.Context, path string, revi
 
 // streamItems consumes the done marker and final response after the last item.
 func (conn *connection) streamItems(ctx context.Context, name string, visit func(Item) error, parameters ...Item) error {
-	return conn.streamCommand(ctx, name, func() error {
+	return conn.streamCommand(ctx, name, func(ctx context.Context) error {
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -600,6 +601,7 @@ func (session *Session) GetLocationSegments(ctx context.Context, path string, pe
 
 // GetFileRevs streams file revisions and drains unread delta chunks between callbacks.
 func (session *Session) GetFileRevs(ctx context.Context, path string, startRevision, endRevision svn.Revnum, includeMerged bool, handler ra.FileRevHandler) error {
+	ctx = nonNilContext(ctx)
 	return session.conn.streamItems(ctx, "get-file-revs", func(item Item) error {
 		revision, err := parseFileRevision(item)
 		if err != nil {
@@ -1171,7 +1173,7 @@ func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string
 
 // Replay drives editor with the changes made in a single revision.
 func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor) error {
-	return session.conn.streamCommand(ctx, "replay", func() error {
+	return session.conn.streamCommand(ctx, "replay", func(ctx context.Context) error {
 		if err := session.conn.driveEditor(ctx, editor, true); err != nil {
 			return err
 		}
@@ -1185,7 +1187,7 @@ func (session *Session) ReplayRange(ctx context.Context, start, end, lowWaterMar
 	if !start.IsValid() || end < start || !lowWaterMark.IsValid() || startRevision == nil || finishRevision == nil {
 		return svn.NewError(svn.ErrIncorrectParams, "invalid replay range")
 	}
-	return session.conn.streamCommand(ctx, "replay-range", func() error {
+	return session.conn.streamCommand(ctx, "replay-range", func(ctx context.Context) error {
 		for revision := start; ; revision++ {
 			if err := session.conn.replayRevision(ctx, revision, startRevision, finishRevision); err != nil {
 				return err

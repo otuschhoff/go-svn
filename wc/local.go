@@ -421,11 +421,11 @@ func (database *Database) partialCopyNodes(nodes []nodeRow, stop string, markers
 	return visited
 }
 
-func (database *Database) copyLayers(ctx context.Context, dst *Database, nodes []nodeRow) ([]nodeRow, map[string][]byte, error) {
+func (database *Database) copyLayers(ctx context.Context, dst *Database, nodes []nodeRow) ([]nodeRow, map[string]*actualRow, error) {
 	if dst == database {
 		return nodes, nil, nil
 	}
-	actual := make(map[string][]byte)
+	actual := make(map[string]*actualRow)
 	layers := make([]nodeRow, 0, len(nodes))
 	for _, node := range nodes {
 		if node.presence == string(PresenceBaseDeleted) {
@@ -434,7 +434,15 @@ func (database *Database) copyLayers(ctx context.Context, dst *Database, nodes [
 			if err != nil {
 				return nil, nil, sqlTargetError("read layer below deletion", node.relpath, err)
 			}
-			layers = append(layers, lower)
+			// Do not import ACTUAL_NODE for locally deleted children. writeNode
+			// writes lower (presence='normal') before the base-deleted overlay so
+			// the destination retains a pristine underneath the deletion; caching
+			// ACTUAL_NODE here would cause copyActual to attach the deleted child's
+			// changelist when writing lower. In svn 1.15.0, neither same-WC nor
+			// cross-WC copies transfer changelists for deleted children (and
+			// reverting the deletion at the destination does not restore one).
+			layers = append(layers, lower, node)
+			continue
 		}
 		layers = append(layers, node)
 		row, err := database.readActual(ctx, node.relpath)
@@ -442,7 +450,7 @@ func (database *Database) copyLayers(ctx context.Context, dst *Database, nodes [
 			return nil, nil, err
 		}
 		if row != nil {
-			actual[node.relpath] = row.properties
+			actual[node.relpath] = row
 		}
 	}
 	// Finish reading the source layers before installing any pristines.
@@ -583,8 +591,8 @@ type copyMetadata struct {
 	src, dst                          *Database
 	sourceRelpath, destinationRelpath string
 	moving                            bool
-	actual                            map[string][]byte  // Working properties imported from a different WC.
-	origins                           map[string]nodeRow // Destination layers indexed by copied path.
+	actual                            map[string]*actualRow // Working properties and changelists imported from a different WC.
+	origins                           map[string]nodeRow    // Destination layers indexed by copied path.
 }
 
 func (op *copyMetadata) write(ctx context.Context, nodes []nodeRow) error {
@@ -637,7 +645,7 @@ func (op *copyMetadata) writeNode(ctx context.Context, transaction *sql.Tx, node
 	if err != nil {
 		return sqlTargetError("insert copied node", relpath, err)
 	}
-	return op.copyProperties(ctx, transaction, node, relpath, parent)
+	return op.copyActual(ctx, transaction, node, relpath, parent)
 }
 
 func (op *copyMetadata) prepareCopyDepth(ctx context.Context, transaction *sql.Tx, node *nodeRow, relpath, parent string) (int, error) {
@@ -646,9 +654,13 @@ func (op *copyMetadata) prepareCopyDepth(ctx context.Context, transaction *sql.T
 		// Preserve the copied pristine under a local deletion (wc_db.c).
 		copyDepth := relpathDepth(op.destinationRelpath)
 		if op.dst == op.src {
+			// The delete marker of an earlier deletion or move may be in this layer. A move from here keeps its link.
 			_, err := transaction.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author)
             SELECT wc_id,?,?,?,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author FROM NODES
-            WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1`, relpath, copyDepth, parent, op.src.wcID, node.relpath, node.opDepth)
+            WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1
+            ON CONFLICT(wc_id,local_relpath,op_depth) DO UPDATE SET repos_id=excluded.repos_id,repos_path=excluded.repos_path,revision=excluded.revision,
+            presence=excluded.presence,kind=excluded.kind,properties=excluded.properties,depth=excluded.depth,checksum=excluded.checksum,
+            changed_revision=excluded.changed_revision,changed_date=excluded.changed_date,changed_author=excluded.changed_author`, relpath, copyDepth, parent, op.src.wcID, node.relpath, node.opDepth)
 			if err != nil {
 				return 0, sqlTargetError("copy layer below deletion", relpath, err)
 			}
@@ -690,18 +702,32 @@ func (op *copyMetadata) copyMoveTarget(ctx context.Context, transaction *sql.Tx,
 	return movedTo, nil
 }
 
-func (op *copyMetadata) copyProperties(ctx context.Context, transaction *sql.Tx, node *nodeRow, relpath, parent string) error {
+// copyActual copies working properties and changelists, matching svn 1.15.0
+// (libsvn_wc/wc_db.c): locally deleted children (base-deleted) do not copy
+// their ACTUAL_NODE row to the destination, and a source without working
+// properties or a changelist leaves any pre-existing destination ACTUAL_NODE
+// untouched (so moving back after removing a changelist restores the prior
+// changelist unless a property edit overwrites the row).
+func (op *copyMetadata) copyActual(ctx context.Context, transaction *sql.Tx, node *nodeRow, relpath, parent string) error {
+	if node.presence == string(PresenceBaseDeleted) {
+		return nil
+	}
 	if op.src == op.dst {
-		_, err := transaction.ExecContext(ctx, `INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties)
- SELECT wc_id,?,?,properties FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=? AND properties IS NOT NULL
- ON CONFLICT(wc_id,local_relpath) DO UPDATE SET properties=excluded.properties`, relpath, parent, op.src.wcID, node.relpath)
-		return sqlTargetError("copy working properties to", relpath, err)
+		_, err := transaction.ExecContext(ctx, `INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties,changelist)
+ SELECT wc_id,?,?,properties,changelist FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=? AND (properties IS NOT NULL OR changelist IS NOT NULL)
+ ON CONFLICT(wc_id,local_relpath) DO UPDATE SET properties=excluded.properties,changelist=excluded.changelist`, relpath, parent, op.src.wcID, node.relpath)
+		return sqlTargetError("copy working state to", relpath, err)
 	}
-	if data := op.actual[node.relpath]; data != nil && node.presence != string(PresenceBaseDeleted) {
-		_, err := transaction.ExecContext(ctx, "INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties) VALUES(?,?,?,?) ON CONFLICT(wc_id,local_relpath) DO UPDATE SET properties=excluded.properties", op.dst.wcID, relpath, parent, data)
-		return sqlTargetError("import working properties to", relpath, err)
+	row := op.actual[node.relpath]
+	if row == nil || row.properties == nil && row.changelist == "" {
+		return nil
 	}
-	return nil
+	var data any // NULL without working properties, not an empty blob
+	if row.properties != nil {
+		data = row.properties
+	}
+	_, err := transaction.ExecContext(ctx, "INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties,changelist) VALUES(?,?,?,?,NULLIF(?,'')) ON CONFLICT(wc_id,local_relpath) DO UPDATE SET properties=excluded.properties,changelist=excluded.changelist", op.dst.wcID, relpath, parent, data, row.changelist)
+	return sqlTargetError("import working state to", relpath, err)
 }
 
 func (database *Database) copySource(ctx context.Context, sourcePath, sourceRelpath, destinationPath, destinationRelpath, dstAbs string) (*Info, error) {
@@ -831,9 +857,6 @@ func (database *Database) MoveWithRevisions(ctx context.Context, sourcePath, des
 	if !recordMove {
 		return nil
 	}
-	if err = database.moveChangelist(ctx, sourcePath, destinationPath, sourceInfo); err != nil {
-		return err
-	}
 	return database.recordMove(ctx, sourceRelpath, destinationRelpath, sourceInfo)
 }
 
@@ -902,19 +925,6 @@ func checkMoveObstructions(ctx context.Context, sourcePath string) error {
 		return cancelErr
 	}
 	return fmt.Errorf("walk move source %q: %w", sourcePath, err)
-}
-
-func (database *Database) moveChangelist(ctx context.Context, sourcePath, destinationPath string, sourceInfo *Info) error {
-	if sourceInfo.Changelist == "" {
-		return nil
-	}
-	if err := database.SetChangelist(ctx, destinationPath, sourceInfo.Changelist); err != nil {
-		return err
-	}
-	if sourceInfo.Schedule == ScheduleAdd {
-		return database.SetChangelist(ctx, sourcePath, "")
-	}
-	return nil
 }
 
 func (database *Database) recordMove(ctx context.Context, sourceRelpath, destinationRelpath string, sourceInfo *Info) error {
@@ -1094,6 +1104,13 @@ func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpa
 	}
 	if _, err := database.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET properties=NULL WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')", database.wcID, relpath, descendantPattern(relpath)); err != nil {
 		return sqlTargetError("clear working properties of", relpath, err)
+	}
+	// A deleted addition leaves no node, so prune its ACTUAL_NODE row. Match
+	// svn 1.15.0 by checking any NODES row (including a not-present BASE row
+	// left after committing a prior deletion without updating the parent).
+	if _, err := database.sql.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')
+ AND NOT EXISTS (SELECT 1 FROM NODES n WHERE n.wc_id=ACTUAL_NODE.wc_id AND n.local_relpath=ACTUAL_NODE.local_relpath)`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
+		return sqlTargetError("clear changelists of", relpath, err)
 	}
 	if err := removeWorkingPath(targetPath, keepLocal); err != nil {
 		return err

@@ -31,7 +31,15 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
-const maxEntryRevPropCache = 4096
+const (
+	maxEntryRevPropCache = 4096
+	fileURLScheme        = "file"
+	localhostHost        = "localhost"
+	windowsOS            = "windows"
+	reposDBDir           = "db"
+	reposFSTypeFile      = "fs-type"
+	localLockClient      = "local"
+)
 
 // Session provides repository access relative to a URL within a local repository.
 type Session struct {
@@ -46,6 +54,13 @@ type Session struct {
 	entryRevProps       *flightlru.Shard[svn.Revnum, svn.Props] // bounded LRU cache for client-owned file:// sessions
 }
 
+func (session *Session) validSession(ctx context.Context) error {
+	if session == nil || session.repository == nil || ctx == nil {
+		return svn.ErrIncorrectParams
+	}
+	return ctx.Err()
+}
+
 // WithPassthroughTxnProps disables automatic injection of default local-client
 // svn:txn-* ephemeral properties in GetCommitEditor so server front-ends
 // (e.g. svnproto) forward the remote client's exact transaction properties
@@ -58,16 +73,17 @@ func (session *Session) WithPassthroughTxnProps() *Session {
 	return session
 }
 
-func init() { ra.Register("file", open) }
+func init() { ra.Register(fileURLScheme, open) }
 
 // NewSession returns a session over an already opened repository. rootURL is the URL clients use for the
 // repository root and sessionURL must equal rootURL or be below it. The session does not take ownership of
 // repository; Close does not close it.
 func NewSession(repository *repos.Repository, rootURL, sessionURL string) (*Session, error) {
-	if repository == nil {
+	trimmedRoot := strings.TrimSuffix(rootURL, "/")
+	if repository == nil || trimmedRoot == "" {
 		return nil, svn.ErrIncorrectParams
 	}
-	session := &Session{repository: repository, rootURL: strings.TrimSuffix(rootURL, "/")}
+	session := &Session{repository: repository, rootURL: trimmedRoot}
 	if err := session.reparent(sessionURL); err != nil {
 		return nil, err
 	}
@@ -75,6 +91,9 @@ func NewSession(repository *repos.Repository, rootURL, sessionURL string) (*Sess
 }
 
 func newSessionWithContext(ctx context.Context, repository *repos.Repository, rootURL, sessionURL string) (*Session, error) {
+	if ctx == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -82,12 +101,18 @@ func newSessionWithContext(ctx context.Context, repository *repos.Repository, ro
 }
 
 func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Session, string, error) {
+	if ctx == nil || parsed == nil {
+		return nil, "", svn.ErrIncorrectParams
+	}
 	redacted := parsed.Redacted()
-	if parsed.Host != "" && (!strings.EqualFold(parsed.Hostname(), "localhost") || parsed.Port() != "") {
+	if parsed.Host != "" && (!strings.EqualFold(parsed.Hostname(), localhostHost) || parsed.Port() != "") {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Local URL '%s' contains unsupported hostname", redacted))
 	}
+	if parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.RawFragment != "" {
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", redacted))
+	}
 	decodedPath, err := url.PathUnescape(parsed.EscapedPath())
-	if err != nil {
+	if err != nil || strings.IndexByte(decodedPath, 0) >= 0 {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, "invalid escaped file URL path")
 	}
 	localPath := localFilePath(decodedPath, runtime.GOOS)
@@ -129,7 +154,7 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 // SetUser sets the authenticated identity for subsequent writes, bypassing
 // username callbacks. An empty name explicitly selects anonymous access.
 func (session *Session) SetUser(name string) {
-	if session == nil {
+	if session == nil || session.repository == nil {
 		return
 	}
 	session.repository = session.repository.WithUser(name)
@@ -153,13 +178,17 @@ func (session *Session) getUsername(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if creds == nil {
+		session.credentials = nil
+		return nil
+	}
 	session.credentials.Accepted(ctx, creds)
 	session.SetUser(creds.Username)
 	return nil
 }
 
 func localFilePath(decodedPath, goos string) string {
-	if goos == "windows" && len(decodedPath) >= 3 && decodedPath[0] == '/' && decodedPath[2] == ':' && (decodedPath[1] >= 'A' && decodedPath[1] <= 'Z' || decodedPath[1] >= 'a' && decodedPath[1] <= 'z') {
+	if goos == windowsOS && len(decodedPath) >= 3 && decodedPath[0] == '/' && decodedPath[2] == ':' && (decodedPath[1] >= 'A' && decodedPath[1] <= 'Z' || decodedPath[1] >= 'a' && decodedPath[1] <= 'z') {
 		decodedPath = decodedPath[1:]
 	}
 	return filepath.Clean(filepath.FromSlash(decodedPath))
@@ -171,7 +200,7 @@ func findRepository(start string) (string, string, error) {
 		return "", "", fmt.Errorf("resolve local repository path %q: %w", start, err)
 	}
 	for candidate := absolute; ; candidate = filepath.Dir(candidate) {
-		info, statErr := os.Stat(filepath.Join(candidate, "db", "fs-type")) //nolint:gosec // G703: file URLs select a local path whose ancestors must be probed for the repository marker.
+		info, statErr := os.Stat(filepath.Join(candidate, reposDBDir, reposFSTypeFile)) //nolint:gosec // G703: file URLs select a local path whose ancestors must be probed for the repository marker.
 		if statErr == nil && info.Mode().IsRegular() {
 			base, err := filepath.Rel(candidate, absolute)
 			if err != nil {
@@ -190,21 +219,26 @@ func findRepository(start string) (string, string, error) {
 }
 
 func fileURL(localPath string) string {
-	path := filepath.ToSlash(localPath)
-	if len(path) >= 2 && path[1] == ':' && !strings.HasPrefix(path, "/") {
-		path = "/" + path
+	slashPath := filepath.ToSlash(localPath)
+	if len(slashPath) >= 2 && slashPath[1] == ':' && !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
 	}
-	return (&url.URL{Scheme: "file", Path: path}).String()
+	return (&url.URL{Scheme: fileURLScheme, Path: slashPath}).String()
 }
 
 // URL returns the current session URL.
-func (session *Session) URL() string { return session.url }
+func (session *Session) URL() string {
+	if session == nil {
+		return ""
+	}
+	return session.url
+}
 
 // Reparent moves the session to another URL in the same repository.
 func (session *Session) reparent(rawURL string) error {
 	base, ok := relativeURL(session.rootURL, rawURL)
 	if !ok {
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", ra.RedactURL(rawURL)))
 	}
 	session.url = strings.TrimSuffix(rawURL, "/")
 	session.base = base
@@ -213,22 +247,36 @@ func (session *Session) reparent(rawURL string) error {
 
 // Reparent updates the session URL to another path within the same repository.
 func (session *Session) Reparent(ctx context.Context, rawURL string) error {
-	if err := ctx.Err(); err != nil {
+	if err := session.validSession(ctx); err != nil {
 		return err
 	}
 	return session.reparent(rawURL)
 }
 
 // RepositoryRoot returns the client-facing URL of the repository root.
-func (session *Session) RepositoryRoot(context.Context) (string, error) { return session.rootURL, nil }
+func (session *Session) RepositoryRoot(ctx context.Context) (string, error) {
+	if err := session.validSession(ctx); err != nil {
+		return "", err
+	}
+	return session.rootURL, nil
+}
 
 // UUID returns the repository identifier.
 func (session *Session) UUID(ctx context.Context) (string, error) {
+	if err := session.validSession(ctx); err != nil {
+		return "", err
+	}
 	return session.repository.UUID(ctx)
 }
 
 // HasCapability reports which capabilities the local transport advertises.
-func (*Session) HasCapability(_ context.Context, capability ra.Capability) (bool, error) {
+func (session *Session) HasCapability(ctx context.Context, capability ra.Capability) (bool, error) {
+	if session == nil || ctx == nil {
+		return false, svn.ErrIncorrectParams
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	switch capability {
 	case ra.CapabilityAtomicRevprops, ra.CapabilityCommitRevprops, ra.CapabilityDepth, ra.CapabilityLogRevprops, ra.CapabilityMergeinfo, ra.CapabilityPartialReplay, ra.CapabilityInheritedProps:
 		return true, nil
@@ -240,11 +288,17 @@ func (*Session) HasCapability(_ context.Context, capability ra.Capability) (bool
 
 // LatestRevision returns the youngest committed revision.
 func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) {
+	if err := session.validSession(ctx); err != nil {
+		return svn.InvalidRevnum, err
+	}
 	return session.repository.Youngest(ctx)
 }
 
 // DatedRevision returns the newest revision at or before date.
 func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.Revnum, error) {
+	if err := session.validSession(ctx); err != nil {
+		return svn.InvalidRevnum, err
+	}
 	return session.repository.DatedRevision(ctx, date)
 }
 
@@ -257,6 +311,9 @@ func (session *Session) history() *repos.Repository {
 
 // RevProps returns the revision properties visible to this session.
 func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
+	if err := session.validSession(ctx); err != nil {
+		return nil, err
+	}
 	resolved, err := session.repository.ResolveRevision(ctx, revision)
 	if err != nil {
 		return nil, err
@@ -276,6 +333,9 @@ func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name s
 
 // ChangeRevProp sets or deletes a revision property, checking oldValue unless dontCare is set.
 func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
+	if err := session.validSession(ctx); err != nil {
+		return err
+	}
 	// Ported from subversion/svnserve/serve.c (1.15.0): do_change_rev_prop.
 	if session.authz != nil {
 		ok, err := session.authz(ctx, "", true, false)
@@ -304,7 +364,13 @@ func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, 
 //
 // Ported from subversion/svnserve/serve.c (1.15.0): check_path.
 func (session *Session) CheckPath(ctx context.Context, name string, revision svn.Revnum) (svn.NodeKind, error) {
-	fullPath := session.join(name)
+	if err := session.validSession(ctx); err != nil {
+		return svn.NodeUnknown, err
+	}
+	fullPath, err := session.joinPath(name)
+	if err != nil {
+		return svn.NodeUnknown, err
+	}
 	root, _, err := session.readRoot(ctx, fullPath, revision)
 	if err != nil {
 		return svn.NodeUnknown, err
@@ -317,7 +383,13 @@ func (session *Session) CheckPath(ctx context.Context, name string, revision svn
 // Ported from subversion/svnserve/serve.c (1.15.0): stat_cmd.
 // Ported from subversion/libsvn_repos/list.c (1.15.0): svn_repos_stat, fill_dirent.
 func (session *Session) Stat(ctx context.Context, name string, revision svn.Revnum) (*svn.Dirent, error) {
-	fullPath := session.join(name)
+	if err := session.validSession(ctx); err != nil {
+		return nil, err
+	}
+	fullPath, err := session.joinPath(name)
+	if err != nil {
+		return nil, err
+	}
 	root, _, err := session.readRoot(ctx, fullPath, revision)
 	if err != nil {
 		return nil, err
@@ -336,7 +408,13 @@ func (session *Session) Stat(ctx context.Context, name string, revision svn.Revn
 //
 // Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): get_file.
 func (session *Session) GetFile(ctx context.Context, name string, revision svn.Revnum, destination io.Writer, wantProps bool) (svn.Revnum, svn.Props, error) {
-	fullPath := session.join(name)
+	if err := session.validSession(ctx); err != nil {
+		return svn.InvalidRevnum, nil, err
+	}
+	fullPath, err := session.joinPath(name)
+	if err != nil {
+		return svn.InvalidRevnum, nil, err
+	}
 	root, resolved, err := session.readRoot(ctx, fullPath, revision)
 	if err != nil {
 		return svn.InvalidRevnum, nil, err
@@ -367,7 +445,13 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 //
 // Ported from subversion/svnserve/serve.c (1.15.0): get_dir.
 func (session *Session) GetDir(ctx context.Context, name string, revision svn.Revnum, fields svn.DirentFields) ([]svn.Dirent, svn.Revnum, svn.Props, error) {
-	fullPath := session.join(name)
+	if err := session.validSession(ctx); err != nil {
+		return nil, svn.InvalidRevnum, nil, err
+	}
+	fullPath, err := session.joinPath(name)
+	if err != nil {
+		return nil, svn.InvalidRevnum, nil, err
+	}
 	root, resolved, err := session.readRoot(ctx, fullPath, revision)
 	if err != nil {
 		return nil, svn.InvalidRevnum, nil, err
@@ -381,6 +465,9 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 	}
 	entries := make([]svn.Dirent, 0, len(children))
 	for _, child := range children {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, svn.InvalidRevnum, nil, ctxErr
+		}
 		childPath := path.Join(fullPath, child.Name)
 		if !session.lookupRead(ctx, childPath) {
 			continue
@@ -388,6 +475,9 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 		entry, entryErr := session.repository.Dirent(ctx, root, childPath, fields)
 		if entryErr != nil {
 			return nil, svn.InvalidRevnum, nil, entryErr
+		}
+		if entry == nil {
+			continue
 		}
 		entry.Path = child.Name
 		entries = append(entries, *entry)
@@ -402,7 +492,13 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 // Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): svn_ra_local__list.
 // Ported from subversion/libsvn_repos/list.c (1.15.0): svn_repos_list, do_list.
 func (session *Session) List(ctx context.Context, name string, revision svn.Revnum, patterns []string, depth svn.Depth, fields svn.DirentFields, handler func(string, *svn.Dirent) error) error {
-	start := session.join(name)
+	if err := session.validSession(ctx); err != nil {
+		return err
+	}
+	start, err := session.joinPath(name)
+	if err != nil {
+		return err
+	}
 	root, _, err := session.readRoot(ctx, start, revision)
 	if err != nil {
 		return err
@@ -472,7 +568,7 @@ func (w *listWalker) report(ctx context.Context, fullPath, name string, kind svn
 		return w.handler(name, &svn.Dirent{Path: name, Kind: kind})
 	}
 	entry, err := w.session.repository.Dirent(ctx, w.root, fullPath, svn.DirentAll)
-	if err != nil {
+	if err != nil || entry == nil {
 		return err
 	}
 	if kind == svn.NodeDir {
@@ -504,30 +600,58 @@ func (w *listWalker) walkChildren(ctx context.Context, fullPath string, depth sv
 
 // Log sends revision history for session-relative paths to handler.
 func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler func(*svn.LogEntry) error) error {
-	options.Paths = session.paths(options.Paths)
+	if err := session.validSession(ctx); err != nil {
+		return err
+	}
+	joinedPaths, err := session.joinPaths(options.Paths)
+	if err != nil {
+		return err
+	}
+	options.Paths = joinedPaths
 	return session.history().Log(ctx, options, handler)
 }
 
 // GetLocations follows a node at the peg revision to its paths in other revisions.
 func (session *Session) GetLocations(ctx context.Context, name string, peg svn.Revnum, revisions []svn.Revnum) (map[svn.Revnum]string, error) {
-	return session.history().GetLocations(ctx, session.join(name), peg, revisions)
+	if err := session.validSession(ctx); err != nil {
+		return nil, err
+	}
+	fullPath, err := session.joinPath(name)
+	if err != nil {
+		return nil, err
+	}
+	return session.history().GetLocations(ctx, fullPath, peg, revisions)
 }
 
 // GetLocationSegments reports successive ranges of revisions in which a node had the same path.
 func (session *Session) GetLocationSegments(ctx context.Context, name string, peg, start, end svn.Revnum, handler func(ra.LocationSegment) error) error {
+	if err := session.validSession(ctx); err != nil {
+		return err
+	}
+	fullPath, err := session.joinPath(name)
+	if err != nil {
+		return err
+	}
 	latest, err := session.LatestRevision(ctx)
 	if err != nil {
 		return err
 	}
 	start = resolve(start, resolve(peg, latest))
 	end = resolve(end, 0)
-	return session.history().GetLocationSegments(ctx, session.join(name), resolve(peg, latest), start, end, handler)
+	return session.history().GetLocationSegments(ctx, fullPath, resolve(peg, latest), start, end, handler)
 }
 
 // GetFileRevs sends changes to a file in the requested revision order, optionally including merges.
 //
 // Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_get_file_revs2.
 func (session *Session) GetFileRevs(ctx context.Context, name string, start, end svn.Revnum, includeMerged bool, handler ra.FileRevHandler) error {
+	if err := session.validSession(ctx); err != nil {
+		return err
+	}
+	fullPath, err := session.joinPath(name)
+	if err != nil {
+		return err
+	}
 	latest, err := session.LatestRevision(ctx)
 	if err != nil {
 		return err
@@ -536,7 +660,7 @@ func (session *Session) GetFileRevs(ctx context.Context, name string, start, end
 	if includeMerged && start > end {
 		return svn.ErrUnsupportedFeature
 	}
-	points, err := session.interestingFileRevisions(ctx, session.join(name), start, end, false)
+	points, err := session.interestingFileRevisions(ctx, fullPath, start, end, false)
 	if err != nil {
 		return err
 	}
@@ -582,7 +706,10 @@ func (session *Session) interestingFileRevisions(ctx context.Context, nodePath s
 	}
 	points := make([]fileRevisionPoint, 0, len(history))
 	for _, item := range history {
-		ok, err := session.canRead(ctx, "/"+clean(item.Path))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		ok, err := session.canRead(ctx, "/"+svnpath.RelpathCanonicalize(item.Path))
 		if err != nil {
 			return nil, err
 		}
@@ -618,8 +745,8 @@ func (session *Session) addMergedFileRevisions(ctx context.Context, mainline []f
 		if err != nil {
 			return nil, err
 		}
-		for source, ranges := range changes {
-			result, err = session.appendMergedRanges(ctx, result, seen, source, ranges, start)
+		for _, source := range slices.Sorted(maps.Keys(changes)) {
+			result, err = session.appendMergedRanges(ctx, result, seen, source, changes[source], start)
 			if err != nil {
 				return nil, err
 			}
@@ -789,9 +916,15 @@ func propertyDiff(previous, current svn.Props) svn.Props {
 // GetDeletedRev finds the revision in which the node at peg was deleted or replaced.
 //
 // Ported from subversion/svnserve/serve.c (1.15.0): get_deleted_rev.
-// No path check; the protocol represents an invalid revision with an error.
 func (session *Session) GetDeletedRev(ctx context.Context, name string, peg, end svn.Revnum) (svn.Revnum, error) {
-	return session.repository.GetDeletedRev(ctx, session.join(name), peg, end)
+	if err := session.validSession(ctx); err != nil {
+		return svn.InvalidRevnum, err
+	}
+	fullPath, err := session.joinPath(name)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	return session.repository.GetDeletedRev(ctx, fullPath, peg, end)
 }
 
 const (
@@ -799,22 +932,45 @@ const (
 	txnClientCompatVersion     = "1.15.0"
 	txnUserAgentProp           = "svn:txn-user-agent"
 	txnUserAgent               = "SVN/1.15.0 (go-svn)"
+	defaultTxnPropCount        = 2
 )
 
-// GetCommitEditor starts a commit rooted at the session URL.
-func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
+func (session *Session) prepareCommitLockTokens(ctx context.Context, lockTokens map[string]string) (map[string]string, error) {
+	tokens := make(map[string]string, len(lockTokens))
+	for name, token := range lockTokens {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		joined, err := session.joinPath(name)
+		if err != nil {
+			return nil, err
+		}
+		tokens["/"+joined] = token
+	}
 	if err := session.requireWrite(ctx, len(lockTokens) > 0); err != nil {
 		return nil, err
 	}
-	tokens := make(map[string]string, len(lockTokens))
-	for name, token := range lockTokens {
-		target := "/" + session.join(name)
+	for target := range tokens {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !session.lookupWrite(ctx, target) {
 			return nil, svn.ErrRANotAuthorized
 		}
-		tokens[target] = token
 	}
-	props := make(svn.Props, len(properties)+2)
+	return tokens, nil
+}
+
+// GetCommitEditor starts a commit rooted at the session URL.
+func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
+	if err := session.validSession(ctx); err != nil {
+		return nil, err
+	}
+	tokens, err := session.prepareCommitLockTokens(ctx, lockTokens)
+	if err != nil {
+		return nil, err
+	}
+	props := make(svn.Props, len(properties)+defaultTxnPropCount)
 	maps.Copy(props, properties)
 	if !session.passthroughTxnProps {
 		if _, ok := props[txnClientCompatVersionProp]; !ok {
@@ -845,7 +1001,7 @@ func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Prop
 // Lock requests locks on session-relative paths and reports each result to callback.
 func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.Revnum, comment string, steal bool, callback ra.LockCallback) error {
 	return changeLocks(ctx, session, pathRevisions, true, callback, func(targets map[string]svn.Revnum, report ra.LockCallback) error {
-		return session.repository.LockMany(ctx, session.base, targets, "local", comment, steal, report)
+		return session.repository.LockMany(ctx, session.base, targets, localLockClient, comment, steal, report)
 	})
 }
 
@@ -858,27 +1014,76 @@ func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string
 
 // Close closes the repository only if the session opened it.
 func (session *Session) Close() error {
-	if session.ownsRepository {
-		return session.repository.Close()
+	if session == nil || !session.ownsRepository || session.repository == nil {
+		return nil
 	}
-	return nil
+	return session.repository.Close()
 }
 
-func (session *Session) join(name string) string { return clean(path.Join(session.base, name)) }
+// joinPath resolves a session-relative path under session.base while rejecting
+// NUL bytes and ".." parent segments so callers cannot escape session.base.
+// Canonical relative paths avoid intermediate allocations.
+func (session *Session) joinPath(name string) (string, error) {
+	if name == "" {
+		return session.base, nil
+	}
+	canonical, ok := inspectRelpath(name)
+	if !ok {
+		return "", svn.ErrFSPathSyntax
+	}
+	cleaned := name
+	if !canonical {
+		cleaned = svnpath.RelpathCanonicalize(name)
+		if cleaned == "" {
+			return session.base, nil
+		}
+	}
+	if session.base == "" {
+		return cleaned, nil
+	}
+	return session.base + "/" + cleaned, nil
+}
 
-func (session *Session) paths(values []string) []string {
+func (session *Session) joinPaths(values []string) ([]string, error) {
 	if values == nil {
-		return nil
+		return nil, nil
 	}
 	result := make([]string, len(values))
 	for index, value := range values {
-		result[index] = session.join(value)
+		joined, err := session.joinPath(value)
+		if err != nil {
+			return nil, err
+		}
+		result[index] = joined
 	}
-	return result
+	return result, nil
 }
 
-func clean(value string) string {
-	return strings.Trim(strings.TrimPrefix(path.Clean("/"+value), "/"), "/")
+// inspectRelpath scans value in a single zero-allocation pass, returning ok=false
+// if value contains NUL bytes or any ".." parent segment, and canonical=true
+// when value has no leading/trailing "/", empty "//" segments, or "." segments.
+func inspectRelpath(value string) (bool, bool) {
+	if value == "" {
+		return true, true
+	}
+	canonical := true
+	segStart := 0
+	for i := 0; i <= len(value); i++ {
+		if i < len(value) && value[i] == 0 {
+			return false, false
+		}
+		if i == len(value) || value[i] == '/' {
+			seg := value[segStart:i]
+			if seg == ".." {
+				return false, false
+			}
+			if seg == "" || seg == "." {
+				canonical = false
+			}
+			segStart = i + 1
+		}
+	}
+	return canonical, true
 }
 
 func resolve(value, fallback svn.Revnum) svn.Revnum {
@@ -889,9 +1094,16 @@ func resolve(value, fallback svn.Revnum) svn.Revnum {
 }
 
 func relativeURL(root, raw string) (string, bool) {
+	if strings.ContainsAny(raw, "?#") {
+		return "", false
+	}
 	rel, ok := svnpath.URISkipAncestor(root, raw)
-	// Reject parent components rather than letting clean silently resolve them.
-	if !ok || strings.ContainsRune(rel, 0) || clean(rel) != rel {
+	if !ok {
+		return "", false
+	}
+	// Reject NUL, parent "..", ".", and empty segments without allocating.
+	canonical, valid := inspectRelpath(rel)
+	if !valid || !canonical {
 		return "", false
 	}
 	return rel, true

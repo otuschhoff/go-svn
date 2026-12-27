@@ -49,6 +49,7 @@ func (conn *connection) driveEditor(ctx context.Context, editor delta.Editor, re
 // an error from the local editor, it has already written the failure to the peer;
 // callers must not write it again. Apache returns SVN_NO_ERROR in this case.
 func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor, forReplay bool) error {
+	ctx = nonNilContext(ctx)
 	if editor == nil {
 		return svn.NewError(svn.ErrIncorrectParams, "nil editor")
 	}

@@ -13,6 +13,11 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	minListFieldsParam = 4
+	minListGlobsParam  = 5
+)
+
 // serve.c: get_mergeinfo, mergeinfo_receiver.
 func (c *connection) getMergeinfo(ctx context.Context, params []rasvn.Item) error {
 	var items []rasvn.Item
@@ -47,7 +52,7 @@ func (c *connection) getMergeinfo(ctx context.Context, params []rasvn.Item) erro
 		}
 		result = append(result, rasvn.List(str(p), str(mergeinfo.String(catalog[p]))))
 	}
-	return c.reply("w(l)", "success", result)
+	return c.reply("w(l)", wireSuccess, result)
 }
 
 func inheritedItems(parents []ra.InheritedProps) []rasvn.Item {
@@ -70,16 +75,12 @@ func (c *connection) getInheritedProps(ctx context.Context, params []rasvn.Item)
 	}
 	parents, err := c.session.GetInheritedProps(ctx, r.name, r.rev)
 	if errors.Is(err, svn.ErrFSNotFound) || errors.Is(err, svn.ErrFSNotDirectory) {
-		return c.failure(pathNotFound(r.full))
+		return c.failure(svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("'%s' path not found", r.full)))
 	}
 	if err != nil {
 		return c.readFailure(err, r.rev, r.full)
 	}
-	return c.reply("w(l)", "success", inheritedItems(parents))
-}
-
-func pathNotFound(full string) error {
-	return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("'%s' path not found", full))
+	return c.reply("w(l)", wireSuccess, inheritedItems(parents))
 }
 
 type listRequest struct {
@@ -106,10 +107,10 @@ func parseList(params []rasvn.Item) (listRequest, error) {
 	if err != nil {
 		return r, err
 	}
-	if len(params) < 4 {
+	if len(params) < minListFieldsParam {
 		r.fields = svn.DirentAll
 	}
-	if len(params) >= 5 {
+	if len(params) >= minListGlobsParam {
 		r.globs, err = stringsFrom(patterns, false)
 	}
 	r.depth, _ = svn.ParseDepth(word)
@@ -146,6 +147,9 @@ func (c *connection) list(ctx context.Context, params []rasvn.Item) error {
 
 // sendListEntry masks each field separately, unlike get-dir.
 func (c *connection) sendListEntry(path string, entry *svn.Dirent, fields svn.DirentFields) error {
+	if entry == nil {
+		return nil
+	}
 	kind := svn.NodeUnknown
 	if fields&svn.DirentKind != 0 {
 		kind = entry.Kind
@@ -174,6 +178,9 @@ func (c *connection) sendListEntry(path string, entry *svn.Dirent, fields svn.Di
 
 // serve.c: write_lock, get_lock, get_locks.
 func lockItem(lock *svn.Lock) rasvn.Item {
+	if lock == nil {
+		return rasvn.List()
+	}
 	comment, expires := rasvn.List(), rasvn.List()
 	if lock.Comment != "" {
 		comment = rasvn.List(str(lock.Comment))
@@ -205,9 +212,9 @@ func (c *connection) getLock(ctx context.Context, params []rasvn.Item) error {
 		return c.failure(err)
 	}
 	if lock == nil {
-		return c.reply("w(())", "success")
+		return c.reply("w(())", wireSuccess)
 	}
-	return c.reply("w((l))", "success", lockItem(lock).List)
+	return c.reply("w((l))", wireSuccess, lockItem(lock).List)
 }
 
 func (c *connection) getLocks(ctx context.Context, params []rasvn.Item) error {
@@ -238,7 +245,10 @@ func (c *connection) getLocks(ctx context.Context, params []rasvn.Item) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
+		if locks[p] == nil {
+			continue
+		}
 		result = append(result, lockItem(locks[p]))
 	}
-	return c.reply("w(l)", "success", result)
+	return c.reply("w(l)", wireSuccess, result)
 }

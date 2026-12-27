@@ -21,7 +21,7 @@ const minLogRevPropsParams = 9
 
 // Streaming commands terminate the item list even on a repository failure.
 func (c *connection) done(err error) error {
-	if e := c.writer.Encode(rasvn.Word("done")); e != nil {
+	if e := c.writer.Encode(rasvn.Word(wireDone)); e != nil {
 		return e
 	}
 	if err != nil {

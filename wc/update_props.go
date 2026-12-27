@@ -134,6 +134,12 @@ func (database *Database) collectExternals(ctx context.Context, target, base, an
 	if !hasExternals {
 		return nil
 	}
+	// A locked external can outlive the directory that defined it.
+	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND (def_local_relpath=? OR def_local_relpath LIKE ? ESCAPE '#')
+ AND NOT EXISTS (SELECT 1 FROM NODES n WHERE n.wc_id=EXTERNALS.wc_id AND n.local_relpath=EXTERNALS.def_local_relpath AND n.presence!='not-present')`,
+		database.wcID, target, descendantPattern(target)); err != nil {
+		return sqlTargetError("clear externals of missing directories under", target, err)
+	}
 	rows, err := database.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),COALESCE(a.properties,n.properties)
  FROM NODES_CURRENT n LEFT JOIN ACTUAL_NODE a ON n.wc_id=a.wc_id AND n.local_relpath=a.local_relpath
  WHERE n.wc_id=? AND n.kind='dir' AND n.presence='normal'

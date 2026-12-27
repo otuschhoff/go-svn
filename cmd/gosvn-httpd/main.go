@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -262,9 +263,9 @@ func (w challenge) WriteHeader(n int) {
 
 type passwordReloader struct {
 	filePath    string
+	refreshMu   sync.Mutex
 	mu          sync.RWMutex
-	modTime     time.Time
-	size        int64
+	digest      [sha256.Size]byte
 	lastChecked time.Time
 	verify      func(string, string) bool
 }
@@ -278,84 +279,186 @@ func (r *passwordReloader) check(name, password string) bool {
 	if stale {
 		fn = r.refresh(now)
 	}
+	if fn == nil {
+		return false
+	}
 	return fn(name, password)
 }
 
-const maxHTTPDConfigBytes = 16 << 20
+const (
+	maxHTTPDConfigBytes = 16 << 20
+	minPooledHTTPDBytes = 8 << 10
+	maxPooledHTTPDBytes = 256 << 10
+	maxEmptyHTTPDReads  = 100
+)
 
-// readBoundedConfigFile reads an operator-configured file up to
-// maxHTTPDConfigBytes. Error messages use label rather than formatting path so
-// filenames from --password-file are not interpolated directly into logs
-// (avoiding redundant path repetition and CodeQL go/clear-text-logging taint).
-func readBoundedConfigFile(path, label string) ([]byte, error) {
-	f, err := os.Open(path) //nolint:gosec // operator-configured server config/password path
+//nolint:gochecknoglobals // bounded buffer pool for hot-reloaded daemon config files
+var httpdReadPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, minPooledHTTPDBytes)
+		return &buf
+	},
+}
+
+func acquireHTTPDBuf() *[]byte {
+	if bufPtr, ok := httpdReadPool.Get().(*[]byte); ok && bufPtr != nil {
+		*bufPtr = (*bufPtr)[:0]
+		return bufPtr
+	}
+	buf := make([]byte, 0, minPooledHTTPDBytes)
+	return &buf
+}
+
+func releaseHTTPDBuf(bufPtr *[]byte) {
+	if bufPtr == nil || cap(*bufPtr) == 0 || cap(*bufPtr) > maxPooledHTTPDBytes {
+		return
+	}
+	*bufPtr = (*bufPtr)[:0]
+	httpdReadPool.Put(bufPtr)
+}
+
+func readPooledHTTPDBuf(r io.Reader, sizeHint int64, maxBytes int) (*[]byte, error) {
+	bufPtr := acquireHTTPDBuf()
+	b := (*bufPtr)[:0]
+	if sizeHint > 0 && sizeHint <= int64(maxBytes) {
+		if want := int(sizeHint) + 1; cap(b) < want {
+			b = make([]byte, 0, want)
+		}
+	}
+	limit := maxBytes + 1
+	emptyReads := 0
+	for len(b) < limit {
+		if len(b) == cap(b) {
+			nextCap := min(max(2*cap(b), minPooledHTTPDBytes), limit)
+			grown := make([]byte, len(b), nextCap)
+			copy(grown, b)
+			b = grown
+		}
+		n, err := r.Read(b[len(b):min(cap(b), limit)])
+		b = b[:len(b)+n]
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			*bufPtr = b
+			releaseHTTPDBuf(bufPtr)
+			return nil, fmt.Errorf("read stream: %w", err)
+		}
+		if n == 0 {
+			emptyReads++
+			if emptyReads >= maxEmptyHTTPDReads {
+				*bufPtr = b
+				releaseHTTPDBuf(bufPtr)
+				return nil, io.ErrNoProgress
+			}
+			continue
+		}
+		emptyReads = 0
+	}
+	*bufPtr = b
+	return bufPtr, nil
+}
+
+// readBoundedFileDigest reads an operator-configured file into a pooled buffer
+// up to maxHTTPDConfigBytes and returns its SHA-256 content digest. Error
+// messages omit path so filenames are not interpolated into daemon logs.
+func readBoundedFileDigest(path string) (*[]byte, [sha256.Size]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // operator-configured server file path
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", label, err)
+		return nil, [sha256.Size]byte{}, fmt.Errorf("open: %w", err)
 	}
 	info, statErr := f.Stat()
 	if statErr != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("stat %s: %w", label, statErr)
+		return nil, [sha256.Size]byte{}, fmt.Errorf("stat: %w", statErr)
 	}
 	if !info.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, fmt.Errorf("%s is not a regular file", label)
+		return nil, [sha256.Size]byte{}, errors.New("is not a regular file")
 	}
-	data, readErr := io.ReadAll(io.LimitReader(f, maxHTTPDConfigBytes+1))
+	bufPtr, readErr := readPooledHTTPDBuf(f, info.Size(), maxHTTPDConfigBytes)
 	closeErr := f.Close()
 	if readErr != nil {
-		return nil, fmt.Errorf("read %s: %w", label, readErr)
+		return nil, [sha256.Size]byte{}, readErr
 	}
 	if closeErr != nil {
-		return nil, fmt.Errorf("close %s: %w", label, closeErr)
+		releaseHTTPDBuf(bufPtr)
+		return nil, [sha256.Size]byte{}, fmt.Errorf("close: %w", closeErr)
 	}
+	data := *bufPtr
 	if len(data) > maxHTTPDConfigBytes {
-		return nil, fmt.Errorf("%s exceeds %d byte limit", label, maxHTTPDConfigBytes)
+		releaseHTTPDBuf(bufPtr)
+		return nil, [sha256.Size]byte{}, fmt.Errorf("exceeds %d byte limit", maxHTTPDConfigBytes)
 	}
-	return data, nil
+	return bufPtr, sha256.Sum256(data), nil
 }
 
+// readBoundedConfigFile reads an operator-configured file up to maxHTTPDConfigBytes.
+func readBoundedConfigFile(path, label string) ([]byte, error) {
+	bufPtr, _, err := readBoundedFileDigest(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", label, err)
+	}
+	out := append([]byte(nil), (*bufPtr)...)
+	releaseHTTPDBuf(bufPtr)
+	return out, nil
+}
+
+// refresh re-reads the htpasswd file at most once per passwordReloadInterval
+// outside r.mu (coalescing overlapping refreshes via refreshMu) and compares
+// its SHA-256 digest so same-size, same-mtime bcrypt rotations are detected
+// while unchanged files preserve their positive authCache.
 func (r *passwordReloader) refresh(now time.Time) func(string, string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if now.Sub(r.lastChecked) < passwordReloadInterval {
-		return r.verify
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+
+	r.mu.RLock()
+	curVerify, curDigest := r.verify, r.digest
+	fresh := now.Sub(r.lastChecked) < passwordReloadInterval
+	r.mu.RUnlock()
+	if fresh && curVerify != nil {
+		return curVerify
 	}
-	r.lastChecked = now
-	st, err := os.Stat(r.filePath)
-	if err == nil && st.ModTime().Equal(r.modTime) && st.Size() == r.size {
-		return r.verify
-	}
-	var raw []byte
-	if err == nil {
-		raw, err = readBoundedConfigFile(r.filePath, "password file")
-	}
+
+	bufPtr, sum, err := readBoundedFileDigest(r.filePath)
 	if err != nil {
 		log.Printf("password file not reloaded, the previous passwords stay valid: %v", err)
-		return r.verify
+		r.mu.Lock()
+		r.lastChecked = now
+		fn := r.verify
+		r.mu.Unlock()
+		return fn
 	}
-	r.verify = userdb.HTPasswdFile(string(raw))
-	r.modTime, r.size = st.ModTime(), st.Size()
-	return r.verify
+	defer releaseHTTPDBuf(bufPtr)
+
+	if sum == curDigest && curVerify != nil {
+		r.mu.Lock()
+		r.lastChecked = now
+		r.mu.Unlock()
+		return curVerify
+	}
+	next := userdb.HTPasswdFile(string(*bufPtr))
+	r.mu.Lock()
+	r.digest = sum
+	r.verify = next
+	r.lastChecked = now
+	r.mu.Unlock()
+	return next
 }
 
 // reloadingVerifier loads filePath once and hot-reloads it at most once per
 // passwordReloadInterval using a RWMutex fast path so concurrent requests do
-// not serialize on os.Stat.
+// not serialize on file I/O.
 func reloadingVerifier(filePath string) (string, func(string, string) bool, error) {
-	info, err := os.Stat(filePath)
+	bufPtr, sum, err := readBoundedFileDigest(filePath)
 	if err != nil {
-		return "", nil, fmt.Errorf("stat password file: %w", err)
+		return "", nil, fmt.Errorf("htpasswd file: %w", err)
 	}
-	data, err := readBoundedConfigFile(filePath, "password file")
-	if err != nil {
-		return "", nil, err
-	}
-	initial := string(data)
+	initial := string(*bufPtr)
+	releaseHTTPDBuf(bufPtr)
 	reloader := &passwordReloader{
 		filePath:    filePath,
-		modTime:     info.ModTime(),
-		size:        info.Size(),
+		digest:      sum,
 		lastChecked: time.Now(),
 		verify:      userdb.HTPasswdFile(initial),
 	}

@@ -377,7 +377,10 @@ func (database *Database) clearRevertedRow(ctx context.Context, current string, 
 		older_checksum=NULL, left_checksum=NULL, right_checksum=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, current); err != nil {
 		return sqlTargetError("clear actual node for", current, err)
 	}
-	if _, err := database.sql.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=? AND changelist IS NULL`, database.wcID, current); err != nil {
+	// Match svn 1.15.0: keep the changelist when any NODES row remains
+	// (including a not-present BASE row from a previously committed deletion).
+	if _, err := database.sql.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=? AND (changelist IS NULL
+ OR NOT EXISTS (SELECT 1 FROM NODES n WHERE n.wc_id=ACTUAL_NODE.wc_id AND n.local_relpath=ACTUAL_NODE.local_relpath))`, database.wcID, current); err != nil {
 		return sqlTargetError("prune actual node for", current, err)
 	}
 	return nil

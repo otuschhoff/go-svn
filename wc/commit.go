@@ -62,6 +62,11 @@ type commitNode struct {
 	replaceInherited bool
 }
 
+// inherited reports an unchanged node that is committed only as a part of its copied parent.
+func (node *commitNode) inherited() bool {
+	return node.info.Copied && node.info.OperationDepth < relpathDepth(node.path) && node.status.TextStatus != StatusModified && node.status.PropertyStatus != StatusModified
+}
+
 func (node *commitNode) notify(fn notify.Func, action notify.Action) {
 	if fn != nil {
 		fn(notify.Notify{Action: action, Path: node.info.Path, Kind: node.info.Kind, Copied: node.info.Copied, Revision: svn.InvalidRevnum, MimeType: string(node.properties[props.MIMEType])})
@@ -1298,7 +1303,7 @@ func (database *Database) promoteCommittedNode(ctx context.Context, transaction 
 		}
 	}
 	changedRev, date, author := committed.Revision, committedDate, committed.Author
-	if info.Copied && info.OperationDepth < relpathDepth(relpath) && node.status.TextStatus != StatusModified && node.status.PropertyStatus != StatusModified {
+	if node.inherited() {
 		changedRev, author, date = info.ChangedRevision, info.ChangedAuthor, 0
 		if !info.ChangedDate.IsZero() {
 			date = info.ChangedDate.UnixMicro()
@@ -1319,7 +1324,7 @@ func (database *Database) clearCommittedChanges(ctx context.Context, transaction
 	switch {
 	case node.status.NodeStatus == StatusDeleted:
 		_, err = transaction.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, database.wcID, relpath, descendantPattern(relpath))
-	case keepChangelists && node.info.Changelist != "":
+	case (keepChangelists || node.inherited()) && node.info.Changelist != "":
 		_, err = transaction.ExecContext(ctx, `UPDATE ACTUAL_NODE SET properties=NULL, conflict_data=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath)
 	default:
 		_, err = transaction.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath)

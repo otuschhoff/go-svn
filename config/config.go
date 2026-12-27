@@ -42,14 +42,15 @@ const (
 	decimalBase      = 10
 	int64BitSize     = 64
 
-	fileConfig     = "config"
-	fileServers    = "servers"
-	sectionGroups  = "groups"
-	sectionGlobal  = "global"
-	sectionDefault = "default"
-	utf8BOM        = "\ufeff"
-	interpPrefix   = "%("
-	interpSuffix   = ")s"
+	fileConfig       = "config"
+	fileServers      = "servers"
+	sectionGroups    = "groups"
+	sectionGlobal    = "global"
+	sectionDefault   = "default"
+	sectionAutoProps = "auto-props"
+	utf8BOM          = "\ufeff"
+	interpPrefix     = "%("
+	interpSuffix     = ")s"
 )
 
 // ErrConfigTooLarge is returned when a configuration file exceeds maxConfigBytes.
@@ -274,11 +275,12 @@ func (config *Config) GetFile(file, section, option, fallback string) string {
 
 // Section returns a snapshot of the expanded option values.
 func (document *Document) Section(section string) map[string]string {
-	values := make(map[string]string)
 	if document == nil {
-		return values
+		return make(map[string]string)
 	}
-	for key := range document.values[normalize(section)] {
+	entries := document.values[normalize(section)]
+	values := make(map[string]string, len(entries))
+	for key := range entries {
 		values[key] = document.Get(section, key, "")
 	}
 	return values
@@ -367,34 +369,98 @@ func (document *Document) storeValue(section, option, value string) {
 }
 
 // Set updates the last definition of an option or appends a new definition.
+// Invalid section or option names (containing INI delimiters or line breaks)
+// are ignored so Write cannot emit corrupt or injected INI syntax.
 func (document *Document) Set(section, option, value string) {
 	if document == nil {
 		return
 	}
+	if strings.ContainsAny(section, "\r\n") || strings.ContainsAny(option, "\r\n") {
+		return
+	}
 	section, option = normalize(section), normalize(option)
-	document.storeValue(section, option, value)
+	if !validSectionName(section) || !validOptionName(option) {
+		return
+	}
+	// Normalize multi-line values to INI continuation lines so Write -> Parse round-trips safely.
+	stored, formatted := normalizeOptionValue(value)
+	document.storeValue(section, option, stored)
 	sectionFound := false
+	insertAt := len(document.lines)
 	for index := len(document.lines) - 1; index >= 0; index-- {
 		item := &document.lines[index]
 		if item.section != section {
 			continue
 		}
-		sectionFound = true
+		if !sectionFound {
+			sectionFound = true
+			insertAt = index + 1
+		}
 		if item.option != option || item.continuation {
 			continue
 		}
-		item.raw = replaceOptionValue(item.raw, value)
+		item.raw = replaceOptionValue(item.raw, formatted)
 		for next := index + 1; next < len(document.lines) && document.lines[next].continuation && document.lines[next].section == section && document.lines[next].option == option; next++ {
 			document.lines[next].removed = true
 		}
 		return
 	}
+	newLine := line{raw: option + " = " + formatted, ending: "\n", section: section, option: option}
 	if !sectionFound {
-		document.ensureTrailingNewline()
-		document.lines = append(document.lines, line{raw: "[" + section + "]", ending: "\n", section: section})
+		document.ensureNewlineBefore(len(document.lines))
+		document.lines = append(document.lines,
+			line{raw: "[" + section + "]", ending: "\n", section: section},
+			newLine,
+		)
+		return
 	}
-	document.ensureTrailingNewline()
-	document.lines = append(document.lines, line{raw: option + " = " + value, ending: "\n", section: section, option: option})
+	document.ensureNewlineBefore(insertAt)
+	document.lines = slices.Insert(document.lines, insertAt, newLine)
+}
+
+func validSectionName(section string) bool {
+	return section != "" && !strings.ContainsAny(section, "]\r\n\x00")
+}
+
+func validOptionName(option string) bool {
+	if option == "" || strings.ContainsAny(option, " \t\r\n=:\x00") {
+		return false
+	}
+	switch option[0] {
+	case '[', '#', ';':
+		return false
+	}
+	return true
+}
+
+func validAutoPropsOverrideKey(option string) bool {
+	return option != "" && !strings.ContainsAny(option, " \t\r\n=\x00")
+}
+
+func normalizeOptionValue(value string) (string, string) {
+	if !strings.ContainsAny(value, "\r\n") {
+		return value, value
+	}
+	value = strings.ReplaceAll(value, "\r\n", "\n")
+	value = strings.ReplaceAll(value, "\r", "\n")
+	var stored, formatted strings.Builder
+	stored.Grow(len(value))
+	formatted.Grow(len(value) + 8)
+	first := true
+	for part := range strings.SplitSeq(value, "\n") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		if !first {
+			stored.WriteByte(' ')
+			formatted.WriteString("\n  ")
+		}
+		first = false
+		stored.WriteString(trimmed)
+		formatted.WriteString(trimmed)
+	}
+	return stored.String(), formatted.String()
 }
 
 // ApplyOverride applies a file:section:option=value assignment in memory.
@@ -411,18 +477,30 @@ func (config *Config) ApplyOverride(value string) error {
 		return fmt.Errorf("invalid config override %q", value)
 	}
 	option, optionValue, ok := strings.Cut(assignment, "=")
+	if !ok || strings.ContainsAny(file, "\r\n") || strings.ContainsAny(section, "\r\n") || strings.ContainsAny(option, "\r\n") {
+		return fmt.Errorf("invalid config override %q", value)
+	}
 	file = normalize(file)
 	section = normalize(section)
 	option = normalize(option)
-	if !ok || (file != fileConfig && file != fileServers) || section == "" || option == "" || strings.ContainsAny(option, " \t\r\n") {
+	if (file != fileConfig && file != fileServers) || !validSectionName(section) {
 		return fmt.Errorf("invalid config override %q", value)
 	}
 	document := config.files[file]
 	if document == nil {
 		return fmt.Errorf("config file %q is unavailable", file)
 	}
-	document.Set(section, option, optionValue)
-	return nil
+	if validOptionName(option) {
+		document.Set(section, option, optionValue)
+		return nil
+	}
+	if file == fileConfig && section == sectionAutoProps && validAutoPropsOverrideKey(option) {
+		// Keep glob keys like [ab]*.txt in memory only so Document.Write never emits an INI section header.
+		stored, _ := normalizeOptionValue(optionValue)
+		document.storeValue(section, option, stored)
+		return nil
+	}
+	return fmt.Errorf("invalid config override %q", value)
 }
 
 // Write emits the document with edits, preserving untouched lines and their endings.
@@ -449,9 +527,15 @@ func (document *Document) Write(writer io.Writer) error {
 	return nil
 }
 
-func (document *Document) ensureTrailingNewline() {
-	if len(document.lines) > 0 && document.lines[len(document.lines)-1].ending == "" {
-		document.lines[len(document.lines)-1].ending = "\n"
+func (document *Document) ensureNewlineBefore(limit int) {
+	for index := limit - 1; index >= 0; index-- {
+		if document.lines[index].removed {
+			continue
+		}
+		if document.lines[index].ending == "" {
+			document.lines[index].ending = "\n"
+		}
+		return
 	}
 }
 
@@ -636,11 +720,10 @@ func hostMatch(pattern, host string) bool {
 }
 
 func replaceOptionValue(raw, value string) string {
-	name, _, ok := cutOption(raw)
-	if !ok {
-		return normalize(name) + " = " + value
-	}
 	separator := strings.IndexAny(raw, "=:")
+	if separator < 0 {
+		return normalize(raw) + " = " + value
+	}
 	prefix := raw[:separator+1]
 	spaces := raw[separator+1:]
 	spaces = spaces[:len(spaces)-len(strings.TrimLeft(spaces, " \t"))]

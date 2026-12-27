@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/otuschhoff/go-svn/ra"
@@ -15,6 +15,33 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
+
+const (
+	fileChunkSize        = 4096
+	minGetDirFieldsParam = 5
+	direntBaseItems      = 6
+	direntNamedItems     = 7
+)
+
+//nolint:gochecknoglobals // process-wide sync.Pool for 4 KiB get-file streaming buffers (no pointers retained)
+var fileChunkPool = sync.Pool{
+	New: func() any {
+		return new([fileChunkSize]byte)
+	},
+}
+
+func acquireFileChunk() *[fileChunkSize]byte {
+	if buf, ok := fileChunkPool.Get().(*[fileChunkSize]byte); ok && buf != nil {
+		return buf
+	}
+	return new([fileChunkSize]byte)
+}
+
+func releaseFileChunk(buf *[fileChunkSize]byte) {
+	if buf != nil {
+		fileChunkPool.Put(buf)
+	}
+}
 
 // serve.c: get_dated_rev, rev_proplist, rev_prop.
 func (c *connection) dated(ctx context.Context, params []rasvn.Item) error {
@@ -33,7 +60,7 @@ func (c *connection) dated(ctx context.Context, params []rasvn.Item) error {
 	if err != nil {
 		return c.failure(err)
 	}
-	return c.reply("w(r)", "success", rev)
+	return c.reply("w(r)", wireSuccess, rev)
 }
 
 func (c *connection) revProplist(ctx context.Context, params []rasvn.Item) error {
@@ -48,7 +75,7 @@ func (c *connection) revProplist(ctx context.Context, params []rasvn.Item) error
 	if err != nil {
 		return c.readFailure(err, rev, "")
 	}
-	return c.reply("w(l)", "success", propItems(props))
+	return c.reply("w(l)", wireSuccess, propItems(props))
 }
 
 func (c *connection) revProp(ctx context.Context, params []rasvn.Item) error {
@@ -65,14 +92,17 @@ func (c *connection) revProp(ctx context.Context, params []rasvn.Item) error {
 		return c.readFailure(err, rev, "")
 	}
 	if !ok {
-		return c.reply("w(())", "success")
+		return c.reply("w(())", wireSuccess)
 	}
-	return c.reply("w((s))", "success", value)
+	return c.reply("w((s))", wireSuccess, value)
 }
 
 func str(value string) rasvn.Item { return rasvn.String([]byte(value)) }
 
 func propItems(props svn.Props) []rasvn.Item {
+	if len(props) == 0 {
+		return nil
+	}
 	names := make([]string, 0, len(props))
 	for name := range props {
 		names = append(names, name)
@@ -126,7 +156,7 @@ func parseRead(params []rasvn.Item, kind svn.NodeKind) (readRequest, error) {
 		err = rasvn.ParseTuple(params, "c(?r)bb?b", &r.name, &r.rev, &r.props, &r.contents, &r.iprops)
 	case svn.NodeDir:
 		err = rasvn.ParseTuple(params, "c(?r)bb?lb", &r.name, &r.rev, &r.props, &r.contents, &fields, &r.iprops)
-		if len(params) < 5 {
+		if len(params) < minGetDirFieldsParam {
 			r.fields = svn.DirentAll
 		}
 	default:
@@ -201,7 +231,7 @@ func (c *connection) checkPath(ctx context.Context, params []rasvn.Item) error {
 	if err != nil {
 		return c.readFailure(err, r.rev, r.full)
 	}
-	return c.reply("w(w)", "success", kind.String())
+	return c.reply("w(w)", wireSuccess, kind.String())
 }
 
 func (c *connection) stat(ctx context.Context, params []rasvn.Item) error {
@@ -217,15 +247,15 @@ func (c *connection) stat(ctx context.Context, params []rasvn.Item) error {
 		return c.readFailure(err, r.rev, r.full)
 	}
 	if entry == nil {
-		return c.reply("w(())", "success")
+		return c.reply("w(())", wireSuccess)
 	}
-	return c.reply("w((l))", "success", direntItems(*entry, false))
+	return c.reply("w((l))", wireSuccess, direntItems(*entry, false))
 }
 
 func direntItems(entry svn.Dirent, named bool) []rasvn.Item {
-	capHint := 6
+	capHint := direntBaseItems
 	if named {
-		capHint = 7
+		capHint = direntNamedItems
 	}
 	items := make([]rasvn.Item, 0, capHint)
 	if named {
@@ -249,7 +279,7 @@ func direntItems(entry svn.Dirent, named bool) []rasvn.Item {
 	}
 	return append(items, rasvn.Word(entry.Kind.String()),
 		rasvn.Number(uint64(entry.Size)), //nolint:gosec // serve.c uses the same cast.
-		rasvn.Word(strconv.FormatBool(entry.HasProps)),
+		boolean(entry.HasProps),
 		rasvn.Number(uint64(entry.CreatedRev)), //nolint:gosec // serve.c uses the same cast.
 		rasvn.List(date...), rasvn.List(author...))
 }
@@ -269,7 +299,7 @@ func (c *connection) get(ctx context.Context, params []rasvn.Item, kind svn.Node
 	if err != nil {
 		return c.failure(err)
 	}
-	if err = c.reply("wl", "success", reply); err != nil || !file || !r.contents {
+	if err = c.reply("wl", wireSuccess, reply); err != nil || !file || !r.contents {
 		return err
 	}
 	return c.sendContents(ctx, r)
@@ -365,12 +395,17 @@ func (c *connection) readInherited(ctx context.Context, r readRequest, file bool
 }
 
 func (c *connection) sendContents(ctx context.Context, r readRequest) error {
-	chunks := fileChunks{writer: c.writer}
+	buf := acquireFileChunk()
+	defer releaseFileChunk(buf)
+	chunks := fileChunks{writer: c.writer, buf: buf, ctxErr: ctx.Err}
 	_, _, err := c.session.GetFile(ctx, r.name, r.rev, &chunks, false)
 	if chunks.err != nil {
 		return chunks.err
 	}
 	if err == nil && chunks.used > 0 {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if e := c.writer.Encode(rasvn.String(chunks.buf[:chunks.used])); e != nil {
 			return e
 		}
@@ -381,7 +416,7 @@ func (c *connection) sendContents(ctx context.Context, r readRequest) error {
 	if err != nil {
 		return c.readFailure(err, r.rev, r.full)
 	}
-	return c.reply("w()", "success")
+	return c.reply("w()", wireSuccess)
 }
 
 // serve.c:get_props accepts files even for a get-dir without entries.
@@ -399,23 +434,28 @@ func nodeProps(ctx context.Context, session ra.Session, name string, rev svn.Rev
 }
 
 // libsvn_repos/fs-wrap.c: svn_repos_fs_get_inherited_props starts at the
-// parent even when the target doesn't exist. Keep the connection URL intact.
+// parent even when the target doesn't exist. Keep the connection URL intact
+// without copying ralocal.Session by value.
 func (c *connection) missingInherited(ctx context.Context, full string, rev svn.Revnum) ([]ra.InheritedProps, string, error) {
-	session := *c.session
-	if err := session.Reparent(ctx, c.root); err != nil {
+	origURL := c.session.URL()
+	if err := c.session.Reparent(ctx, c.root); err != nil {
 		return nil, full, err
 	}
+	defer func() { _ = c.session.Reparent(context.WithoutCancel(ctx), origURL) }()
 	for full != "/" {
+		if err := ctx.Err(); err != nil {
+			return nil, full, err
+		}
 		full = path.Dir(full)
 		name := full[1:]
-		parents, err := session.GetInheritedProps(ctx, name, rev)
+		parents, err := c.session.GetInheritedProps(ctx, name, rev)
 		if errors.Is(err, svn.ErrRANotAuthorized) {
 			continue
 		}
 		if err != nil {
 			return nil, full, err
 		}
-		props, err := nodeProps(ctx, &session, name, rev)
+		props, err := nodeProps(ctx, c.session, name, rev)
 		if err != nil {
 			return nil, full, err
 		}
@@ -435,14 +475,24 @@ func (c *connection) missingInherited(ctx context.Context, full string, rev svn.
 // svn_stream_read_full emits 4096-byte strings regardless of FS write sizes.
 type fileChunks struct {
 	writer *rasvn.Writer
-	buf    [4096]byte
+	buf    *[fileChunkSize]byte
+	ctxErr func() error
 	used   int
 	err    error
 }
 
 func (w *fileChunks) Write(p []byte) (int, error) {
+	if w.buf == nil {
+		w.buf = new([fileChunkSize]byte)
+	}
 	n := 0
 	for n < len(p) {
+		if w.ctxErr != nil {
+			if err := w.ctxErr(); err != nil {
+				w.err = err
+				return n, err
+			}
+		}
 		copied := copy(w.buf[w.used:], p[n:])
 		n += copied
 		w.used += copied

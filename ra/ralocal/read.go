@@ -11,6 +11,11 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	minEntryPropCount = 4
+	decimalBase       = 10
+)
+
 // UpdateNodeMeta holds the minimal metadata needed to emit a DAV update report
 // entry without reading node or revision properties.
 type UpdateNodeMeta struct {
@@ -30,6 +35,9 @@ type UpdateMetaReader struct {
 // OpenUpdateMetaReader opens a cached revision root for repeated
 // NodeUpdateInfo lookups within one REPORT.
 func (session *Session) OpenUpdateMetaReader(ctx context.Context, revision svn.Revnum) (*UpdateMetaReader, error) {
+	if err := session.validSession(ctx); err != nil {
+		return nil, err
+	}
 	root, rev, err := session.repository.Root(ctx, revision)
 	if err != nil {
 		return nil, err
@@ -40,7 +48,16 @@ func (session *Session) OpenUpdateMetaReader(ctx context.Context, revision svn.R
 // NodeUpdateInfo returns the safe created revision (mod_dav_svn's
 // dav_svn__get_safe_cr) and optional SHA-1 checksum for name.
 func (r *UpdateMetaReader) NodeUpdateInfo(ctx context.Context, name string, wantSHA1 bool) (UpdateNodeMeta, error) {
-	full := r.session.join(name)
+	if r == nil || r.root == nil {
+		return UpdateNodeMeta{}, svn.ErrIncorrectParams
+	}
+	if err := r.session.validSession(ctx); err != nil {
+		return UpdateNodeMeta{}, err
+	}
+	full, err := r.session.joinPath(name)
+	if err != nil {
+		return UpdateNodeMeta{}, err
+	}
 	if !r.session.lookupRead(ctx, full) {
 		return UpdateNodeMeta{}, svn.ErrRANotAuthorized
 	}
@@ -72,7 +89,13 @@ func (r *UpdateMetaReader) NodeUpdateInfo(ctx context.Context, name string, want
 // plus a revision at which the node is reachable by its current path. A copy
 // of a directory may leave its children's created revisions unchanged.
 func (session *Session) NodeMetadata(ctx context.Context, name string, revision svn.Revnum) (svn.Props, svn.Revnum, error) {
-	full := session.join(name)
+	if err := session.validSession(ctx); err != nil {
+		return nil, svn.InvalidRevnum, err
+	}
+	full, err := session.joinPath(name)
+	if err != nil {
+		return nil, svn.InvalidRevnum, err
+	}
 	root, rev, err := session.readRoot(ctx, full, revision)
 	if err != nil {
 		return nil, svn.InvalidRevnum, err
@@ -100,7 +123,13 @@ func (session *Session) NodeMetadata(ctx context.Context, name string, revision 
 
 // FileChecksum returns the stored checksum of a readable file.
 func (session *Session) FileChecksum(ctx context.Context, name string, revision svn.Revnum, kind svn.ChecksumKind) (*svn.Checksum, error) {
-	full := session.join(name)
+	if err := session.validSession(ctx); err != nil {
+		return nil, err
+	}
+	full, err := session.joinPath(name)
+	if err != nil {
+		return nil, err
+	}
 	root, rev, err := session.readRoot(ctx, full, revision)
 	if err != nil {
 		return nil, err
@@ -115,6 +144,9 @@ func (session *Session) FileChecksum(ctx context.Context, name string, revision 
 // FSFS tree.c: distinguish a file target from a non-directory ancestor.
 func (session *Session) notDirectory(ctx context.Context, root fs.Root, full string, rev svn.Revnum) error {
 	for i := range full {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if full[i] != '/' || !session.lookupRead(ctx, full[:i]) {
 			continue
 		}
@@ -156,10 +188,10 @@ func (session *Session) entryProps(ctx context.Context, root fs.Root, full strin
 		return nil, err
 	}
 	if entryProps == nil {
-		entryProps = make(svn.Props, 4)
+		entryProps = make(svn.Props, minEntryPropCount)
 	}
 	entryProps[svn.EntryUUID] = []byte(uuid)
-	entryProps[svn.EntryCommittedRev] = []byte(strconv.FormatInt(int64(created), 10))
+	entryProps[svn.EntryCommittedRev] = strconv.AppendInt(nil, int64(created), decimalBase)
 	if date, ok := info[props.Date]; ok {
 		entryProps[svn.EntryCommittedDate] = date
 	}

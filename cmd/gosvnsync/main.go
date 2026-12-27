@@ -88,9 +88,17 @@ type options struct {
 func (o *options) flags() *flag.FlagSet {
 	f := flag.NewFlagSet("svnsync", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
-	for prefix, c := range map[string]*credentials{"source-": &o.source, "sync-": &o.dest, "": &o.both} {
-		f.StringVar(&c.user, prefix+"username", "", "authentication username")
-		f.Func(prefix+"password", "authentication password", func(value string) error {
+	for _, entry := range [...]struct {
+		prefix string
+		creds  *credentials
+	}{
+		{"source-", &o.source},
+		{"sync-", &o.dest},
+		{"", &o.both},
+	} {
+		c := entry.creds
+		f.StringVar(&c.user, entry.prefix+"username", "", "authentication username")
+		f.Func(entry.prefix+"password", "authentication password", func(value string) error {
 			c.pass = &value
 			return nil
 		})
@@ -147,7 +155,18 @@ func parseArgs(f *flag.FlagSet, args []string) ([]string, error) {
 	return positional, nil
 }
 
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 func run(ctx context.Context, args []string, out io.Writer) error {
+	ctx = nonNilContext(ctx)
+	if out == nil {
+		out = io.Discard
+	}
 	var o options
 	f := o.flags()
 	positional, err := parseArgs(f, args)

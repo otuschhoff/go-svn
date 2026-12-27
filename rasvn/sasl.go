@@ -17,6 +17,7 @@ const (
 	// maxSASLAttempts bounds credential retries so a misbehaving server paired with
 	// a non-exhausting provider cannot spin indefinitely.
 	maxSASLAttempts       = 8
+	maxSASLSteps          = 2
 	maxSASLChallengeItems = 16
 	maxSASLChallengeBytes = 64 << 10
 
@@ -24,13 +25,17 @@ const (
 	saslMechAnonymous = "ANONYMOUS"
 	saslMechCRAMMD5   = "CRAM-MD5"
 	saslMechPlain     = "PLAIN"
-
-	saslStatusFailure = "failure"
-	saslStatusStep    = "step"
-	saslStatusSuccess = "success"
 )
 
-func (conn *connection) runSASL(ctx context.Context, mechanisms []string, serverRealm string) error {
+func (conn *connection) runSASL(ctx context.Context, mechanisms []string, serverRealm string) (resultErr error) {
+	defer func() {
+		if resultErr != nil {
+			// Once the server advertises non-empty SASL mechanisms, it remains in
+			// its auth loop until auth succeeds; close the stream on any failure so
+			// later commands cannot be written into a desynchronized auth state.
+			_ = conn.closeStream()
+		}
+	}()
 	if conn.tunneled && slices.Contains(mechanisms, saslMechExternal) {
 		_, err := conn.exchangeSASL(saslMechExternal, []byte{}, nil)
 		return err
@@ -57,6 +62,9 @@ func (conn *connection) authenticateWithPassword(ctx context.Context, serverReal
 	if err != nil {
 		return err
 	}
+	if credentials == nil {
+		return svn.NewError(svn.ErrRANotAuthorized, "Can't get password")
+	}
 	var rejected []*auth.Credentials
 	for range maxSASLAttempts {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -77,6 +85,9 @@ func (conn *connection) authenticateWithPassword(ctx context.Context, serverReal
 		}
 		if nextErr != nil {
 			return nextErr
+		}
+		if next == nil {
+			return err
 		}
 		credentials = next
 		conn.username, conn.password = credentials.Username, credentials.Password
@@ -101,6 +112,17 @@ func (conn *connection) authBaton(serverRealm string) auth.Baton {
 }
 
 func (conn *connection) exchangeCredentials(cram bool, credentials *auth.Credentials) (bool, error) {
+	var retry bool
+	var err error
+	defer func() {
+		if (err != nil && !retry) || (conn.writer != nil && conn.writer.writer != nil && conn.writer.writer.Buffered() > 0) {
+			// A failed SASL write/read can leave an incomplete frame on the
+			// wire; close the stream before scrubbing pending bytes so a later
+			// command cannot append to a desynchronized connection.
+			_ = conn.closeStream()
+		}
+		conn.writer.scrubBuffer()
+	}()
 	if !cram {
 		raw := make([]byte, 0, len(credentials.Username)+len(credentials.Password)+2)
 		raw = append(raw, 0)
@@ -108,16 +130,28 @@ func (conn *connection) exchangeCredentials(cram bool, credentials *auth.Credent
 		raw = append(raw, 0)
 		raw = append(raw, credentials.Password...)
 		encoded := base64.StdEncoding.AppendEncode(nil, raw)
-		return conn.exchangeSASL(saslMechPlain, encoded, nil)
+		clear(raw)
+		defer clear(encoded)
+		retry, err = conn.exchangeSASL(saslMechPlain, encoded, nil)
+		return retry, err
 	}
-	return conn.exchangeSASL(saslMechCRAMMD5, nil, func(token []byte) string {
-		mac := hmac.New(md5.New, []byte(credentials.Password))
+	retry, err = conn.exchangeSASL(saslMechCRAMMD5, nil, func(token []byte) []byte {
+		key := []byte(credentials.Password)
+		mac := hmac.New(md5.New, key)
+		clear(key)
 		_, _ = mac.Write(token)
 		var sumBuf [md5.Size]byte
 		var hexBuf [2 * md5.Size]byte
 		hex.Encode(hexBuf[:], mac.Sum(sumBuf[:0]))
-		return credentials.Username + " " + string(hexBuf[:])
+		reply := make([]byte, 0, len(credentials.Username)+1+len(hexBuf))
+		reply = append(reply, credentials.Username...)
+		reply = append(reply, ' ')
+		reply = append(reply, hexBuf[:]...)
+		clear(sumBuf[:])
+		clear(hexBuf[:])
+		return reply
 	})
+	return retry, err
 }
 
 func (conn *connection) credentials(ctx context.Context, baton *auth.Baton, realm string) (*auth.Credentials, error) {
@@ -128,6 +162,9 @@ func (conn *connection) credentials(ctx context.Context, baton *auth.Baton, real
 	if err != nil {
 		return nil, err
 	}
+	if credentials == nil {
+		return nil, svn.ErrAuthnCredsUnavailable
+	}
 	conn.username, conn.password = credentials.Username, credentials.Password
 	return credentials, nil
 }
@@ -137,7 +174,7 @@ func credentialsExhausted(err error) bool {
 }
 
 // Only an explicit server rejection permits a retry with new credentials.
-func (conn *connection) exchangeSASL(mechanism string, initial []byte, challenge func([]byte) string) (bool, error) {
+func (conn *connection) exchangeSASL(mechanism string, initial []byte, challenge func([]byte) []byte) (bool, error) {
 	var initialItems []Item
 	if initial != nil {
 		initialItems = append(initialItems, String(initial))
@@ -145,26 +182,29 @@ func (conn *connection) exchangeSASL(mechanism string, initial []byte, challenge
 	if err := conn.write(List(Word(mechanism), List(initialItems...))); err != nil {
 		return false, err
 	}
-	for {
+	for range maxSASLSteps {
 		status, args, err := conn.readSASLChallenge()
 		if err != nil {
 			return false, err
 		}
 		switch {
-		case status == saslStatusFailure && len(args) == 1:
+		case status == wireStatusFailure && len(args) == 1:
 			return true, svn.NewError(svn.ErrRANotAuthorized, "Authentication error from server: "+string(args[0].String))
-		case status == saslStatusStep && challenge != nil && len(args) == 1:
+		case status == wireStatusStep && challenge != nil && len(args) == 1:
 			response := challenge(args[0].String)
 			challenge = nil
-			if err := conn.write(String([]byte(response))); err != nil {
-				return false, err
+			writeErr := conn.write(String(response))
+			clear(response)
+			if writeErr != nil {
+				return false, writeErr
 			}
-		case status == saslStatusSuccess && challenge == nil && len(args) == 0:
+		case status == wireStatusSuccess && challenge == nil && len(args) == 0:
 			return false, nil
 		default:
 			return false, svn.NewError(svn.ErrRANotAuthorized, "Unexpected server response to authentication")
 		}
 	}
+	return false, svn.NewError(svn.ErrRANotAuthorized, "Unexpected server response to authentication")
 }
 
 func (conn *connection) readSASLChallenge() (string, []Item, error) {

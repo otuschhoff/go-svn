@@ -15,12 +15,6 @@ import (
 )
 
 // svnserve/serve.c (1.15.0): change_rev_prop, change_rev_prop2, do_change_rev_prop.
-func changeRevProp(atomic bool) func(*connection, context.Context, []rasvn.Item) error {
-	return func(c *connection, ctx context.Context, params []rasvn.Item) error {
-		return c.changeRevProp(ctx, params, atomic)
-	}
-}
-
 func (c *connection) changeRevProp(ctx context.Context, params []rasvn.Item, atomic bool) error {
 	var rev svn.Revnum
 	var name string
@@ -49,7 +43,7 @@ func (c *connection) changeRevProp(ctx context.Context, params []rasvn.Item, ato
 		}
 		return c.failure(readError(err, rev, ""))
 	}
-	return c.reply("w()", "success")
+	return c.reply("w()", wireSuccess)
 }
 
 // serve.c: add_lock_tokens. ralocal checks write access on each full path.
@@ -144,7 +138,7 @@ func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
 	if err != nil {
 		return c.failure(err)
 	}
-	if err = c.reply("w()", "success"); err != nil {
+	if err = c.reply("w()", wireSuccess); err != nil {
 		_ = editcleanup.Abort(ctx, editor)
 		return err
 	}
@@ -177,7 +171,7 @@ func (c *connection) readAbort() error {
 	if err := c.read("wl", &cmd, &args); err != nil {
 		return err
 	}
-	if cmd != "abort-edit" {
+	if cmd != wireAbortEdit {
 		return svn.ErrRASvnMalformedData
 	}
 	return nil

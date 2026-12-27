@@ -77,15 +77,12 @@ func parseReport(command string, params []rasvn.Item) (reportRequest, error) {
 
 // get_fs_path: ralocal validates the decoded repository-relative path.
 func (c *connection) illegalURL(url string) error {
+	if server.HasAmbiguousUserinfo(url) || server.HasAmbiguousUserinfo(c.root) {
+		return svn.NewError(svn.ErrRAIllegalURL, "Illegal repository URL")
+	}
 	target, _ := svnpath.URIDecode(server.RedactURLPassword(url))
 	root, _ := svnpath.URIDecode(server.RedactURLPassword(c.root))
 	return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("'%s' is not the same repository as '%s'", target, root))
-}
-
-func reportCommand(command string) func(*connection, context.Context, []rasvn.Item) error {
-	return func(c *connection, ctx context.Context, params []rasvn.Item) error {
-		return c.report(ctx, command, params)
-	}
 }
 
 func (c *connection) report(ctx context.Context, command string, params []rasvn.Item) error {
@@ -280,11 +277,11 @@ func (p *editPeer) readStatus() (err error) {
 		return err
 	}
 	switch status {
-	case "success":
+	case wireSuccess:
 		return nil
-	case "abort-edit":
+	case wireAbortEdit:
 		return svn.ErrCancelled
-	case "failure":
+	case wireFailure:
 		var child error
 		for _, param := range slices.Backward(params) {
 			var code, line uint64
@@ -321,7 +318,7 @@ func (p *editPeer) finish(ctx context.Context, driveErr error) error {
 	}
 	if status != nil && driveErr == nil {
 		// The failure raced close-edit. The peer may still be draining.
-		if err = c.reply("w()", "abort-edit"); err != nil {
+		if err = c.reply("w()", wireAbortEdit); err != nil {
 			return err
 		}
 		driveErr = status

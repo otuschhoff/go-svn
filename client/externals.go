@@ -110,7 +110,7 @@ func isExternalFailure(err error) bool {
 	return errors.Is(err, svn.ErrRAIllegalURL) || errors.Is(err, svn.ErrWCBadPath) || errors.Is(err, svn.ErrWCPathFound) || errors.Is(err, svn.ErrWCPathUnexpectedStatus) || errors.Is(err, svn.ErrWCNotWorkingCopy) || errors.Is(err, svn.ErrWCLocked)
 }
 
-func (client *Client) reconcileExternals(ctx context.Context, database *wc.Database, targetPath string, previous []wc.External, options wc.UpdateOptions) error {
+func (client *Client) reconcileExternals(ctx context.Context, database *wc.Database, targetPath string, previous []wc.External, options wc.UpdateOptions, visited map[string]bool) error {
 	if options.SetDepth != nil {
 		options.Depth = *options.SetDepth
 	}
@@ -118,7 +118,7 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 	if err != nil {
 		return err
 	}
-	failed := client.processExternals(ctx, database, targetPath, options, make(map[string]bool), false)
+	failed := client.processExternals(ctx, database, targetPath, options, visited, false)
 	if failed != nil && !errors.Is(failed, svn.ErrCLErrorProcessingExternals) {
 		return failed
 	}
@@ -436,7 +436,10 @@ func (client *Client) updateExternalWC(ctx context.Context, session ra.Session, 
 		}
 	}
 	return database.WithLock(ctx, destination, false, func() error {
-		var err error
+		previous, err := database.Externals(ctx)
+		if err != nil {
+			return err
+		}
 		if info.URL == repositoryURL {
 			_, err = database.Update(ctx, session, destination, revision, options)
 		} else {
@@ -445,7 +448,7 @@ func (client *Client) updateExternalWC(ctx context.Context, session ra.Session, 
 		if err != nil {
 			return err
 		}
-		return client.processExternals(ctx, database, destination, options, visited, false)
+		return client.reconcileExternals(ctx, database, destination, previous, options, visited)
 	})
 }
 

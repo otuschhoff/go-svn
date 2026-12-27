@@ -23,6 +23,7 @@ import (
 	"github.com/otuschhoff/go-svn/fs/fsfs"
 	"github.com/otuschhoff/go-svn/internal/buildinfo"
 	"github.com/otuschhoff/go-svn/internal/cacheflags"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/server/svnproto"
 )
 
@@ -39,6 +40,9 @@ type diagnostic string
 func (d diagnostic) Error() string { return string(d) }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	if err := serve(ctx, args, stdin, stdout, stderr); err != nil {
 		if _, ok := errors.AsType[diagnostic](err); !ok {
 			fmt.Fprint(stderr, "gosvnserve: ")
@@ -152,8 +156,22 @@ func parseArgs(f *flag.FlagSet, args []string) error {
 	return err //nolint:wrapcheck // Printed to the user, who needs no further context.
 }
 
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // svnserve.c: sub_main.
 func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	ctx = nonNilContext(ctx)
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	var o options
 	f := o.flags(args)
 	if err := parseArgs(f, args); err != nil {
@@ -367,7 +385,7 @@ func writePID(path string) error {
 	if err = errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	if err = os.Rename(file.Name(), path); err != nil {
+	if err = svnio.Rename(file.Name(), path); err != nil {
 		return fmt.Errorf("install PID file: %w", err)
 	}
 	return nil
