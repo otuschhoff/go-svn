@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/wc"
 )
 
 // The expected results are those of svn 1.15.0, apart from the order of the lines.
@@ -382,4 +384,64 @@ func TestRevertObstructionLimits(t *testing.T) {
 	must(os.RemoveAll(filepath.Join("w", "d")))
 	must(os.Symlink(".", filepath.Join("w", "d")))
 	fails("revert", "-R", "w")
+}
+
+// The command line refuses these earlier, the Go API does not.
+func TestObstructedParentAPI(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	runCLI(t, "co", repo.URL(), "w")
+	runCLI(t, "mkdir", "w/d", "w/d/s")
+	must(os.WriteFile(filepath.Join("w", "d", "f"), []byte("f\n"), 0o600))
+	runCLI(t, "add", "w/d/f")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "co", repo.URL(), "n")
+	must(os.WriteFile(filepath.Join("w", "d", "f"), []byte("f2\n"), 0o600))
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "rm", "n/d/f")
+	runCLI(t, "ps", "p", "v", "n/d/s")
+	runCLI(t, "up", "--accept=postpone", "n")
+	database, err := wc.Open(t.Context(), "n", wc.Options{Writable: true})
+	must(err)
+	t.Cleanup(func() { _ = database.Close() })
+	unchanged := func(before string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Error("no error")
+		}
+		if after := runCLI(t, "st", "n"); after != before {
+			t.Errorf("status changed:\n%s\nwas:\n%s", after, before)
+		}
+	}
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		must(os.Remove(filepath.Join("n", "d", "s")))
+		must(os.WriteFile(filepath.Join("n", "d", "s"), []byte("mine\n"), 0o600))
+		before := runCLI(t, "st", "n")
+		must(os.Chmod(filepath.Join("n", "d"), 0o600))
+		err = database.Revert(t.Context(), filepath.Join("n", "d", "s"), wc.RevertOptions{Depth: svn.DepthInfinity})
+		must(os.Chmod(filepath.Join("n", "d"), 0o700))
+		unchanged(before, err)
+	}
+
+	must(os.Rename(filepath.Join("n", "d"), "moved"))
+	if err = os.Symlink(filepath.Join("..", "moved"), filepath.Join("n", "d")); err != nil {
+		t.Skipf("no symlinks: %v", err)
+	}
+	must(os.WriteFile(filepath.Join("moved", "f"), []byte("mine\n"), 0o600))
+	before := runCLI(t, "st", "n")
+	unchanged(before, database.ResolveWithChoice(t.Context(), filepath.Join("n", "d", "f"), wc.ConflictTheirs))
+	if text, readErr := os.ReadFile(filepath.Join("moved", "f")); readErr != nil || string(text) != "mine\n" {
+		t.Errorf("file behind the symlink: %q, %v", text, readErr)
+	}
 }

@@ -203,8 +203,15 @@ func isNestedWorkingCopy(current, p string, info *Info) (bool, error) {
 	if current == "" || (info.Kind != svn.NodeDir && info.Presence != PresenceNotPresent && info.Schedule != ScheduleNormal) {
 		return false, nil
 	}
-	if stat, err := os.Lstat(p); err != nil || !stat.IsDir() {
-		return false, nil //nolint:nilerr // Nothing there is no working copy, and the restore reports other errors.
+	stat, err := os.Lstat(p)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect %s: %w", p, err)
+	}
+	if !stat.IsDir() {
+		return false, nil
 	}
 	return containsWorkingCopy(p)
 }
@@ -928,6 +935,9 @@ func findLinePrefix(lines [][]byte, start int, prefix []byte) int {
 }
 
 func (database *Database) resolveTreeWithIncoming(ctx context.Context, info *Info) error {
+	if err := database.rejectSymlinkParents([]string{info.RelativePath}); err != nil {
+		return err
+	}
 	baseCount, err := database.clearTreeConflictLayers(ctx, info.RelativePath)
 	if err != nil {
 		return err
