@@ -140,10 +140,10 @@ func skipCommentOrPI(afterLT []byte) int {
 }
 
 // skipDeclaration advances past an XML markup declaration starting at '!'
-// (such as <!DOCTYPE ... [<!ENTITY x "> <!--">]>) using the exact quote and
-// nested '<'/'>' depth rules of encoding/xml's Directive scanner so embedded
-// '>' or '<!--' tokens inside quoted strings can never desynchronize scanning
-// relative to encoding/xml.
+// (such as <!DOCTYPE ... [<!-- ' --> <!ENTITY x "> <!--">]>) using the exact
+// nested comment ('<!-- ... -->'), quote, and '<'/'>' depth rules of
+// encoding/xml's Directive scanner so embedded quotes or '>' inside nested
+// comments or string literals never desynchronize element-tag scanning.
 func skipDeclaration(afterLT []byte) int {
 	depth := 1
 	quote := byte(0)
@@ -159,6 +159,15 @@ func skipDeclaration(afterLT []byte) int {
 		case '"', '\'':
 			quote = b
 		case '<':
+			if bytes.HasPrefix(afterLT[i+1:], []byte(xmlCommentPrefix)) {
+				commentBody := afterLT[i+1+len(xmlCommentPrefix):]
+				end := bytes.Index(commentBody, []byte(xmlCommentSuffix))
+				if end < 0 {
+					return len(afterLT)
+				}
+				i += len(xmlCommentPrefix) + end + len(xmlCommentSuffix)
+				continue
+			}
 			depth++
 		case '>':
 			depth--

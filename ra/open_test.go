@@ -126,6 +126,9 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 		"https://example.com/repo/trunk?",
 		"https://example.com/repo/trunk#",
 		"https://example.com/repo?token=" + qSecret + "#" + fSecret,
+		"https://alice:" + secret + "\n@example.com/repo",
+		"https://alice:" + secret + "\r@example.com/repo",
+		"https://alice:" + secret + "\x00@example.com/repo",
 		"file:///tmp/repo?token=" + qSecret,
 		"file:///tmp/repo#" + fSecret,
 		"unknown://example.com/repo?token=" + qSecret + "#" + fSecret,
@@ -134,8 +137,8 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 		if !errors.Is(badErr, svn.ErrRAIllegalURL) {
 			t.Errorf("Open(%q) = %v, want ErrRAIllegalURL", bad, badErr)
 		}
-		if badErr != nil && (strings.Contains(badErr.Error(), qSecret) || strings.Contains(badErr.Error(), fSecret)) {
-			t.Errorf("Open(%q) leaked query/fragment secret in error: %v", bad, badErr)
+		if badErr != nil && (strings.Contains(badErr.Error(), secret) || strings.Contains(badErr.Error(), qSecret) || strings.Contains(badErr.Error(), fSecret)) {
+			t.Errorf("Open(%q) leaked secret in error: %v", bad, badErr)
 		}
 	}
 }
@@ -171,6 +174,26 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 		},
 		{
 			raw:  "https://alice:pa#ss" + pw + "@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:" + pw + "\n@example.test/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:" + pw + "\r@example.test/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:" + pw + "\x00@example.test/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:" + pw + "\x1b@example.test/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:1234" + "\n@example.test/repo",
 			want: "https://alice:xxxxx",
 		},
 		{

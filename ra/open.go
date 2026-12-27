@@ -246,28 +246,31 @@ func redactSplitAuthority(trimmed, beforeQF string) (string, bool) {
 	return "", false
 }
 
+func indexSanitizeTrunc(s string) int {
+	for i := range len(s) {
+		b := s[i]
+		if b < ' ' || b == asciiDEL || b == '?' || b == '#' {
+			return i
+		}
+	}
+	return -1
+}
+
 // SanitizeURL masks any embedded userinfo password and strips query, fragment,
-// and control characters so rejected repository or redirect URLs never expose
-// OAuth/presigned query tokens, fragments, or passwords in error diagnostics,
-// even when malformed percent-escapes or unencoded delimiters cause url.Parse
-// to fail.
-//
-// Stripping '?' and '#' before calling RedactURL ensures malformed-URL fallback
-// redaction cannot match an '@' inside query or fragment values (such as
-// "https://alice:pw@host/%zz?token=user@secret").
+// and ASCII control characters so rejected repository or redirect URLs never
+// expose OAuth/presigned query tokens, fragments, or passwords in diagnostics,
+// even when control characters, malformed percent-escapes, or unencoded
+// delimiters truncate or break authority parsing.
 func SanitizeURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if idx := strings.IndexAny(trimmed, "\r\n\x00"); idx >= 0 {
-		trimmed = trimmed[:idx]
-	}
-	beforeQF := trimmed
-	if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
-		beforeQF = trimmed[:idx]
-		if masked, ok := redactSplitAuthority(trimmed, beforeQF); ok {
+	beforeTrunc := trimmed
+	if idx := indexSanitizeTrunc(trimmed); idx >= 0 {
+		beforeTrunc = trimmed[:idx]
+		if masked, ok := redactSplitAuthority(trimmed, beforeTrunc); ok {
 			return masked
 		}
 	}
-	return RedactURL(beforeQF)
+	return RedactURL(beforeTrunc)
 }
 
 // Open selects a registered factory for rawURL and returns its session and

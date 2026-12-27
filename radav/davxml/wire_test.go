@@ -397,9 +397,11 @@ func TestColonEscapeReaderChunkSizesAndOutputCap(t *testing.T) {
 		}
 	}
 
-	// Quoted '>' / '<!--' and nested declarations inside <!DOCTYPE ... [...]>
-	// must not desynchronize scanning of subsequent literal-marker or overlong tags.
-	doctypePrefix := `<!DOCTYPE prop [<!ENTITY x "> <!--"> <!ENTITY y '> <!--'>]>`
+	// Quoted '>' / '<!--', nested '<!-- ... -->' comments with unclosed quotes
+	// or '<'/'>' inside <!DOCTYPE ... [...]>, and nested <!ENTITY ...>
+	// declarations must all match encoding/xml's Directive scanner without
+	// desynchronizing subsequent literal-marker or overlong tags.
+	doctypePrefix := `<!DOCTYPE prop [<!-- ' --> <!-- " > < --> <!ENTITY x "> <!--"> <!ENTITY y '> <!--'>]>`
 	doctypeValid := []byte(doctypePrefix + `<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:foo__svn_esc_c__bar>lit</C:foo__svn_esc_c__bar><C:foo:bar>col</C:foo:bar></D:prop>`)
 	var doctypeDoc struct {
 		Items []struct {
