@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -371,6 +372,20 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 			wantExtra: []error{secondSentinel, svn.ErrRADAVRequestFailed},
 		},
 		{
+			name:      "multi-wrap arbitrary proxy URL text with two unchanged sentinels",
+			transport: fmt.Errorf("dial proxy %s: %w and %w", origChildURL, joinedSentinel, syscall.ECONNREFUSED),
+			wantExtra: []error{syscall.ECONNREFUSED},
+		},
+		{
+			name: "single-wrap arbitrary proxy URL text with unchanged sentinel",
+			transport: errors.Join(joinedSentinel, fmt.Errorf("dial proxy %s: %w", origChildURL, &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED},
+			})),
+			wantExtra: []error{syscall.ECONNREFUSED},
+		},
+		{
 			name: "12-layer tail wrapping wrapped join(sentinel, *url.Error)",
 			transport: buildDeepURLChain(12, fmt.Errorf("tail wrapper: %w", errors.Join(joinedSentinel, &url.Error{
 				Op:  "proxyconnect",
@@ -411,6 +426,119 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 			t.Fatalf("%s leaked secret in Error(): %v", joinedCase.name, err)
 		}
 		assertNoSecretInChain(t, joinedCase.name, err)
+	}
+
+	// Custom Callbacks.HTTP transport returning fmt.Errorf("dial proxy %s: %w",
+	// proxyURL, syscall.ECONNREFUSED) (or wrapping *net.OpError / *net.DNSError /
+	// *svn.Error with an unchanged child) must discard the unknown wrapper's raw
+	// URL-bearing text while retaining APR dial codes, *net.OpError, *net.DNSError,
+	// *os.SyscallError, and *svn.Error codes.
+	for _, customWrap := range []struct {
+		name      string
+		transport error
+		wantCode  svn.Code
+		wantCause error
+		wantDNS   bool
+		wantOpErr bool
+	}{
+		{
+			name:      "fmt.Errorf around unchanged syscall.ECONNREFUSED",
+			transport: fmt.Errorf("dial proxy %s: %w", origChildURL, syscall.ECONNREFUSED),
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
+			name: "fmt.Errorf around unchanged *net.OpError + *os.SyscallError",
+			transport: fmt.Errorf("dial proxy %s: %w", origChildURL, &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED},
+			}),
+			wantCause: syscall.ECONNREFUSED,
+			wantOpErr: true,
+		},
+		{
+			name: "*net.DNSError wrapping fmt.Errorf with secret URL",
+			transport: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: &net.DNSError{
+					Err:        "no such host",
+					Name:       "missing.example.test",
+					IsNotFound: true,
+					UnwrapErr:  fmt.Errorf("resolver %s: %w", origChildURL, syscall.ECONNREFUSED),
+				},
+			},
+			wantCause: syscall.ECONNREFUSED,
+			wantDNS:   true,
+			wantOpErr: true,
+		},
+		{
+			name:      "fmt.Errorf with secret URL around unchanged *svn.Error",
+			transport: fmt.Errorf("dial proxy %s: %w", origChildURL, svn.NewError(svn.ErrAuthnNoProvider, "no credentials")),
+			wantCode:  svn.ErrAuthnNoProvider,
+			wantCause: svn.ErrAuthnNoProvider,
+		},
+		{
+			name:      "*os.SyscallError wrapping fmt.Errorf with secret URL",
+			transport: &os.SyscallError{Syscall: "connect", Err: fmt.Errorf("proxy %s: %w", origChildURL, syscall.ECONNREFUSED)},
+			wantCause: syscall.ECONNREFUSED,
+		},
+		{
+			name:      "*tls.CertificateVerificationError wrapping fmt.Errorf with secret URL",
+			transport: &tls.CertificateVerificationError{Err: fmt.Errorf("proxy %s: %w", origChildURL, joinedSentinel)},
+			wantCode:  svn.ErrRADAVRequestFailed,
+			wantCause: joinedSentinel,
+		},
+		{
+			name:      "x509.SystemRootsError wrapping fmt.Errorf with secret URL",
+			transport: x509.SystemRootsError{Err: fmt.Errorf("proxy %s: %w", origChildURL, joinedSentinel)},
+			wantCode:  svn.ErrRADAVRequestFailed,
+			wantCause: joinedSentinel,
+		},
+		{
+			name:      "*certificateTrustError wrapping fmt.Errorf with secret URL",
+			transport: &certificateTrustError{cause: fmt.Errorf("proxy %s: %w", origChildURL, joinedSentinel), host: "missing.example.test"},
+			wantCode:  svn.ErrRADAVRequestFailed,
+			wantCause: joinedSentinel,
+		},
+	} {
+		customClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, customWrap.transport
+		})}
+		customTr, trErr := newTransport(&ra.Callbacks{HTTP: customClient}, "missing.example.test")
+		if trErr != nil {
+			t.Fatalf("%s newTransport: %v", customWrap.name, trErr)
+		}
+		// Ensure even a clean outer request URL does not mask a leak in the inner wrapper.
+		resp, err = customTr.request(t.Context(), http.MethodGet, "https://missing.example.test/svn/repo", nil, nil)
+		drainAndClose(resp)
+		if err == nil {
+			t.Fatalf("%s unexpectedly succeeded", customWrap.name)
+		}
+		if customWrap.wantCode != 0 {
+			if !errors.Is(err, customWrap.wantCode) {
+				t.Fatalf("%s err = %v, want code %v", customWrap.name, err, customWrap.wantCode)
+			}
+		} else if errors.Is(err, svn.ErrRADAVRequestFailed) {
+			t.Fatalf("%s err = %v, want APR dial error code", customWrap.name, err)
+		}
+		if !errors.Is(err, customWrap.wantCause) {
+			t.Fatalf("%s lost cause %v: %v", customWrap.name, customWrap.wantCause, err)
+		}
+		if customWrap.wantDNS {
+			if dnsErr, ok := errors.AsType[*net.DNSError](err); !ok || !dnsErr.IsNotFound {
+				t.Fatalf("%s lost *net.DNSError: %v", customWrap.name, err)
+			}
+		}
+		if customWrap.wantOpErr {
+			if _, ok := errors.AsType[*net.OpError](err); !ok {
+				t.Fatalf("%s lost *net.OpError: %v", customWrap.name, err)
+			}
+		}
+		if strings.Contains(err.Error(), proxySecret) || strings.Contains(err.Error(), querySecret) || strings.Contains(err.Error(), fragSecret) {
+			t.Fatalf("%s leaked secret in Error(): %v", customWrap.name, err)
+		}
+		assertNoSecretInChain(t, customWrap.name, err)
 	}
 
 	// Wide multi-error exceeding maxSanitizedErrorNodes must still sanitize

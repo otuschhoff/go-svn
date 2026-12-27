@@ -605,32 +605,28 @@ func wrapClientDoError(ctx context.Context, err error) error {
 func sanitizeMultiError(err error, children []error, depth int, budget *int) (bool, error) {
 	capHint := min(len(children), max(1, *budget))
 	rebuilt := make([]error, 0, capHint)
-	anyChanged := false
 	for _, child := range children {
 		if child == nil {
 			continue
 		}
 		if *budget <= 0 {
 			rebuilt = append(rebuilt, errTruncatedURLErrorChain)
-			anyChanged = true
 			break
 		}
-		changed, sanChild := sanitizeErrorNode(child, depth+1, budget)
-		anyChanged = anyChanged || changed
+		_, sanChild := sanitizeErrorNode(child, depth+1, budget)
 		if sanChild != nil {
 			rebuilt = append(rebuilt, sanChild)
 		}
 	}
 	if directErr := matchDirectMessageError(err); directErr != nil {
 		rebuilt = append([]error{directErr}, rebuilt...)
-		anyChanged = true
-	}
-	if !anyChanged {
-		return false, err
 	}
 	if len(rebuilt) == 0 {
 		return true, errTruncatedURLErrorChain
 	}
+	// Always rebuild via errors.Join so custom multi-wrappers such as
+	// fmt.Errorf("dial proxy %s: %w and %w", proxyURL, e1, e2) cannot retain raw
+	// URL/credential text in their outer message even when children are unchanged.
 	return true, errors.Join(rebuilt...)
 }
 
@@ -655,20 +651,62 @@ func sanitizeURLNode(urlErr *url.Error, depth int, budget *int) (bool, error) {
 	return true, &cloned
 }
 
+func isKnownSafeSingleWrapper(err error) bool {
+	switch err.(type) { //nolint:errorlint // checking concrete wrapper node on immediate unwrap walk
+	case *net.OpError, *net.DNSError, *os.SyscallError, *tls.CertificateVerificationError, x509.SystemRootsError, *certificateTrustError:
+		return true
+	default:
+		return false
+	}
+}
+
+func cloneKnownSingleWrapper(err, sanNext error) error {
+	switch typed := err.(type) { //nolint:errorlint // cloning concrete wrapper node on immediate unwrap walk
+	case *net.OpError:
+		cloned := *typed
+		cloned.Err = sanNext
+		return &cloned
+	case *net.DNSError:
+		cloned := *typed
+		cloned.UnwrapErr = sanNext
+		return &cloned
+	case *os.SyscallError:
+		cloned := *typed
+		cloned.Err = sanNext
+		return &cloned
+	case *tls.CertificateVerificationError:
+		cloned := *typed
+		cloned.Err = sanNext
+		return &cloned
+	case x509.SystemRootsError:
+		typed.Err = sanNext
+		return typed
+	case *certificateTrustError:
+		cloned := *typed
+		cloned.cause = sanNext
+		return &cloned
+	default:
+		return sanNext
+	}
+}
+
 func sanitizeSingleWrapper(err, next error, depth int, budget *int) (bool, error) {
 	nextChanged, sanNext := sanitizeErrorNode(next, depth+1, budget)
 	if directErr := matchDirectMessageError(err); directErr != nil {
 		return true, errors.Join(directErr, sanNext)
 	}
+	// Unknown wrapper types (such as fmt.Errorf("dial proxy %s: %w", proxyURL,
+	// syscall.ECONNREFUSED) from custom Callbacks.HTTP transports) can embed raw
+	// URLs or credentials in their own message even when nextChanged is false;
+	// discard unknown wrapper text while retaining sanitized causes and known
+	// URL-free stdlib/TLS structural wrappers.
+	if !isKnownSafeSingleWrapper(err) {
+		return true, sanNext
+	}
 	if !nextChanged {
 		return false, err
 	}
-	if opErr, ok := err.(*net.OpError); ok { //nolint:errorlint // preserve *net.OpError node when sanitizing its immediate child
-		cloned := *opErr
-		cloned.Err = sanNext
-		return true, &cloned
-	}
-	return true, sanNext
+	return true, cloneKnownSingleWrapper(err, sanNext)
 }
 
 func sanitizeErrorNode(err error, depth int, budget *int) (bool, error) {
