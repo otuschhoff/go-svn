@@ -23,6 +23,9 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 	if !db.writable {
 		return svn.ErrWCNotLocked
 	}
+	if err := db.VerifyNoWork(ctx); err != nil {
+		return err
+	}
 	if session == nil || !revision.IsValid() {
 		return svn.ErrIncorrectParams
 	}

@@ -1712,6 +1712,83 @@ func TestRemoveDirectoryExternalProtectsIndependentReplacementWC(t *testing.T) {
 			t.Fatalf("unrelated nested WC inside replacement enclosing WC was detached: %v", statErr)
 		}
 	})
+
+	t.Run("detached_child_retry_respects_ancestor_externals_ownership", func(t *testing.T) {
+		t.Parallel()
+		outer := createTestWorkingCopy(t)
+		defer testutil.Close(t, outer)
+		ctx := t.Context()
+
+		if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			t.Fatal(err)
+		}
+		// Unregistered replacement WC at "enc" owns "inner" in its OWN
+		// EXTERNALS table pointing to the same URL as outer's stale "enc/inner".
+		encRoot := filepath.Join(outer.RootPath(), "enc")
+		enc, err := Create(ctx, encRoot, CreateOptions{
+			RepositoryRoot: outer.RepositoryRoot(),
+			RepositoryUUID: outer.RepositoryUUID(),
+			RepositoryPath: "other-enc",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = enc.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			_ = enc.Close()
+			t.Fatal(err)
+		}
+		if err = enc.RegisterExternal(ctx, External{
+			LocalPath:           "inner",
+			ParentPath:          "",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      "",
+			DefinitionReposPath: "inner",
+		}); err != nil {
+			_ = enc.Close()
+			t.Fatal(err)
+		}
+		testutil.Close(t, enc)
+
+		innerRoot := filepath.Join(encRoot, "inner")
+		inner, err := Create(ctx, innerRoot, CreateOptions{
+			RepositoryRoot: outer.RepositoryRoot(),
+			RepositoryUUID: outer.RepositoryUUID(),
+			RepositoryPath: "inner",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = inner.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			_ = inner.Close()
+			t.Fatal(err)
+		}
+		testutil.Close(t, inner)
+
+		ext := External{
+			LocalPath:           "enc/inner",
+			ParentPath:          "enc",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      "",
+			DefinitionReposPath: "inner",
+		}
+		if err = outer.RegisterExternal(ctx, ext); err != nil {
+			t.Fatal(err)
+		}
+		if err = outer.RemoveExternal(ctx, ext, false); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+			t.Fatalf("RemoveExternal(child owned by ancestor EXTERNALS) = %v, want ErrWCObstructedUpdate", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(innerRoot, adminDirName, wcDBFileName)); statErr != nil {
+			t.Fatalf("child external owned by ancestor WC was detached: %v", statErr)
+		}
+	})
 }
 
 func TestRemoveExcludedExternalsRetriesFailedRestore(t *testing.T) {

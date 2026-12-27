@@ -974,6 +974,16 @@ func TestAddAndCommitRejectNonEmptyWorkQueue(t *testing.T) {
 	if err := db.AddMergeCopy(ctx, newFile, mergeCopySrc, svn.Dirent{Kind: svn.NodeFile}, nil, []byte("hello\n")); !errors.Is(err, svn.ErrWCCleanupRequired) {
 		t.Fatalf("AddMergeCopy(non-empty WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
 	}
+	existingSrc := filepath.Join(db.RootPath(), "existing.txt")
+	if err := os.WriteFile(existingSrc, []byte("src\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'existing.txt',0,'',1,'existing.txt',1,'normal','file')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Copy(ctx, existingSrc, filepath.Join(db.RootPath(), "copied.txt")); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("Copy(non-empty WORK_QUEUE, existing parent) = %v, want ErrWCCleanupRequired", err)
+	}
 
 	// Once WORK_QUEUE is drained, Add and Mkdir succeed cleanly.
 	if err := db.RunWorkQueue(ctx); err != nil {
@@ -984,5 +994,55 @@ func TestAddAndCommitRejectNonEmptyWorkQueue(t *testing.T) {
 	}
 	if err := db.Mkdir(ctx, newDir, false); err != nil {
 		t.Fatalf("Mkdir after RunWorkQueue = %v, want nil", err)
+	}
+}
+
+func TestWorkQueueCompositeRowFailureRollsBackPartialSQLiteWrites(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	firstFile := filepath.Join(db.RootPath(), "first.txt")
+	if err := os.WriteFile(firstFile, []byte("remove\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trackedFile := filepath.Join(db.RootPath(), "tracked.txt")
+	if err := os.WriteFile(trackedFile, []byte("edited-contents\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,translated_size,last_mod_time) VALUES (1,'tracked.txt',0,'',1,'tracked.txt',1,'normal','file',1,1)`,
+	} {
+		if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	// Item 1 completes cleanly; item 2 is a composite list that runs
+	// record-fileinfo (updating NODES) and then fails on an invalid dir-remove.
+	if _, err := db.Enqueue(ctx, FileRemoveWork("first.txt")); err != nil {
+		t.Fatal(err)
+	}
+	composite := skel.NewList(RecordFileInfoWork("tracked.txt"), DirectoryRemoveWork("invalid\x00name", false))
+	if _, err := db.Enqueue(ctx, composite); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.RunWorkQueue(ctx); !errors.Is(err, svn.ErrWCBadAdmLog) {
+		t.Fatalf("RunWorkQueue(composite failing item) = %v, want ErrWCBadAdmLog", err)
+	}
+	// Item 1 stayed committed and deleted.
+	if _, statErr := os.Stat(firstFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("first.txt still exists after item 1 completed: %v", statErr)
+	}
+	// Item 2 stayed queued and its partial record-fileinfo write was rolled back.
+	var queued int
+	if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 1 {
+		t.Fatalf("WORK_QUEUE count = (%d, %v), want (1, nil)", queued, err)
+	}
+	var size, modTime int64
+	if err := db.sql.QueryRowContext(ctx, `SELECT translated_size, last_mod_time FROM NODES WHERE wc_id=1 AND local_relpath='tracked.txt'`).Scan(&size, &modTime); err != nil || size != 1 || modTime != 1 {
+		t.Fatalf("tracked.txt stat cache = (size=%d, mtime=%d, err=%v), want rolled back to (1, 1)", size, modTime, err)
 	}
 }

@@ -1347,9 +1347,9 @@ func TestParentCleanupErrorDoesNotResurrectDetachedDirExternal(t *testing.T) {
 		t.Fatal(err)
 	}
 	// After processExternals finishes updating registered enclosing external
-	// "ext" (at ActionExternalEnd), corrupt ext/.svn/wc.db so RemoveExternal
-	// legitimately detaches ext/in, then fails in removeEmptyParents with
-	// ErrExternalParentCleanup.
+	// "ext" (at ActionExternalEnd), corrupt ext/.svn/wc.db: enclosing WC
+	// validation must fail BEFORE detaching ext/in (preserving ext/in on disk
+	// and restoring ext/in's registration for retry).
 	corrupted := false
 	_, err = instance.Update(ctx, working, 2, wc.UpdateOptions{
 		Depth: svn.DepthUnknown,
@@ -1363,19 +1363,20 @@ func TestParentCleanupErrorDoesNotResurrectDetachedDirExternal(t *testing.T) {
 			}
 		},
 	})
-	if !errors.Is(err, wc.ErrExternalParentCleanup) {
-		t.Fatalf("Update(r2 with corrupt enclosing .svn) = %v, want ErrExternalParentCleanup", err)
+	if err == nil || errors.Is(err, wc.ErrExternalParentCleanup) {
+		t.Fatalf("Update(r2 with corrupt enclosing .svn) = %v, want pre-detachment validation error", err)
 	}
-	// ext/in was already removed and must NOT be resurrected in EXTERNALS (only
-	// the kept enclosing external "ext" remains).
+	if _, statErr := os.Stat(filepath.Join(working, "ext", "in", ".svn", "wc.db")); statErr != nil {
+		t.Fatalf("ext/in was detached despite corrupt enclosing wc.db: %v", statErr)
+	}
 	db, err := wc.Open(ctx, working, wc.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
 	externals, extErr := db.Externals(ctx)
-	if extErr != nil || len(externals) != 1 || externals[0].LocalPath != "ext" {
-		t.Fatalf("EXTERNALS after parent cleanup error = (%+v, %v), want only kept ext", externals, extErr)
+	if extErr != nil || len(externals) != 2 {
+		t.Fatalf("EXTERNALS after pre-detachment validation error = (%+v, %v), want both ext and ext/in preserved", externals, extErr)
 	}
 }
 
@@ -2297,5 +2298,104 @@ func TestCommitTargetsHoldsSecondaryWCLockAcrossExternalCommit(t *testing.T) {
 	}
 	if !sawExternalCommit || !secondaryLockedDuringExternal {
 		t.Fatalf("sawExternalCommit=%t secondaryLockedDuringExternal=%t, want both true", sawExternalCommit, secondaryLockedDuringExternal)
+	}
+}
+
+func TestSwitchEnclosingExternalAndDropNestedRemovesNested(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "old"},
+		{Kind: client.ActionPut, Path: "old/f.txt", Content: []byte("old\n")},
+		{Kind: client.ActionMkdir, Path: "new"},
+		{Kind: client.ActionPut, Path: "new/f.txt", Content: []byte("new\n")},
+		{Kind: client.ActionMkdir, Path: "inner"},
+		{Kind: client.ActionPut, Path: "inner/i.txt", Content: []byte("inner\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/old enc\n^/inner enc/inner\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/new enc\n")},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
+		t.Fatalf("Update(r2 switching enc to ^/new and dropping enc/inner) = %v, want nil", err)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(working, "enc", "f.txt")); readErr != nil || string(got) != "new\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("switched enc/f.txt = (%q, %v), want new", got, readErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(working, "enc", "inner")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("dropped enc/inner still exists after switching enclosing external: %v", statErr)
+	}
+}
+
+func TestPegRenamedEnclosingExternalAllowsNestedDrop(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "orig"},
+		{Kind: client.ActionPut, Path: "orig/f.txt", Content: []byte("orig\n")},
+		{Kind: client.ActionMkdir, Path: "inner"},
+		{Kind: client.ActionPut, Path: "inner/i.txt", Content: []byte("inner\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rename orig -> renamed in r2, then define -r1 ^/renamed@2 enc in r3
+	// (so enc's checked-out URL is /orig at r1 while DefinitionReposPath is renamed).
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionCopy, Path: "renamed", Source: rootURL + "/orig", Revision: 1, NodeKind: svn.NodeDir},
+		{Kind: client.ActionDelete, Path: "orig", Revision: 1},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("-r1 ^/renamed@2 enc\n^/inner enc/inner\n")},
+	}, client.MuccOptions{BaseRevision: 2, RevisionProperties: svn.Props{"svn:log": []byte("r3")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("-r1 ^/renamed@2 enc\n")},
+	}, client.MuccOptions{BaseRevision: 3, RevisionProperties: svn.Props{"svn:log": []byte("r4")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 3, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Update(ctx, working, 4, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
+		t.Fatalf("Update(r4 dropping enc/inner under peg-renamed enc) = %v, want nil", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(working, "enc", "inner")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("enc/inner still exists under peg-renamed enclosing external: %v", statErr)
 	}
 }

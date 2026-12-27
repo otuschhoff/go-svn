@@ -555,6 +555,14 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 	if dst != database {
 		defer func() { _ = dst.Close() }()
 	}
+	if err = dst.VerifyNoWork(ctx); err != nil {
+		return err
+	}
+	if moving && dst != database {
+		if err = database.VerifyNoWork(ctx); err != nil {
+			return err
+		}
+	}
 	destinationRelpath, err := dst.localRelpath(destinationPath)
 	if err != nil {
 		return err

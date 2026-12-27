@@ -699,30 +699,52 @@ func (database *Database) detachDirectoryExternalLocked(ctx context.Context, ext
 		left = RemoveDirectoryExternal(ctx, targetPath)
 	}
 	if left != nil && shouldRestoreDirExternalError(left) {
-		if restoreErr := database.RestoreExternal(withoutCancel(ctx), external); restoreErr != nil {
+		if restoreErr := database.restoreExternalLocked(withoutCancel(ctx), external); restoreErr != nil {
 			return nil, errors.Join(ErrExternalRestore, left, restoreErr)
 		}
 	}
 	return left, nil
 }
 
-// lookupRegisteredDirExternal returns the recorded External metadata for dir
-// from enclosing (pre-update/pre-exclusion snapshot) or live EXTERNALS.
-func (database *Database) lookupRegisteredDirExternal(ctx context.Context, dir string, enclosing map[string]External) (External, bool, error) {
-	if ext, ok := enclosing[dir]; ok && ext.Kind == svn.NodeDir {
-		return ext, true, nil
-	}
-	var defReposPath string
+// lookupRegisteredDirExternals returns all candidate recorded External entries
+// for dir: both the live EXTERNALS row (reflecting any switch completed during
+// processExternals) and the pre-update/pre-exclusion snapshot entry if distinct.
+func (database *Database) lookupRegisteredDirExternals(ctx context.Context, dir string, enclosing map[string]External) ([]External, error) {
+	var candidates []External
+	var defReposPath, opRev, pegRev string
 	err := database.sql.QueryRowContext(ctx,
-		`SELECT COALESCE(def_repos_relpath,'') FROM EXTERNALS WHERE wc_id=? AND local_relpath=? AND kind='dir'`,
-		database.wcID, dir).Scan(&defReposPath)
-	if errors.Is(err, sql.ErrNoRows) {
-		return External{}, false, nil
+		`SELECT COALESCE(def_repos_relpath,''),COALESCE(def_operational_revision,''),COALESCE(def_revision,'') FROM EXTERNALS WHERE wc_id=? AND local_relpath=? AND kind='dir'`,
+		database.wcID, dir).Scan(&defReposPath, &opRev, &pegRev)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, sqlTargetError("check enclosing external registration", dir, err)
 	}
-	if err != nil {
-		return External{}, false, sqlTargetError("check enclosing external registration", dir, err)
+	if err == nil {
+		live := External{
+			LocalPath:           dir,
+			Kind:                svn.NodeDir,
+			DefinitionReposPath: defReposPath,
+		}
+		if live.Operative, live.OperativeRevision, err = storedExternalRevision(opRev); err != nil {
+			return nil, err
+		}
+		if live.Peg, live.PegRevision, err = storedExternalRevision(pegRev); err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, live)
 	}
-	return External{LocalPath: dir, Kind: svn.NodeDir, DefinitionReposPath: defReposPath}, true, nil
+	if snap, ok := enclosing[dir]; ok && snap.Kind == svn.NodeDir {
+		if len(candidates) == 0 || candidates[0].DefinitionReposPath != snap.DefinitionReposPath || candidates[0].Operative != snap.Operative || candidates[0].Peg != snap.Peg {
+			candidates = append(candidates, snap)
+		}
+	}
+	return candidates, nil
+}
+
+type wcIdentity struct {
+	url            string
+	repositoryRoot string
+	repositoryUUID string
+	revision       svn.Revnum
 }
 
 func expectedExternalURL(repositoryRoot, location string) (string, bool) {
@@ -749,54 +771,90 @@ func expectedExternalURL(repositoryRoot, location string) (string, bool) {
 	}
 }
 
-func inspectWCURLReadOnly(ctx context.Context, root string, adminStat os.FileInfo) (string, error) {
+func inspectWCIdentityReadOnly(ctx context.Context, root string, adminStat os.FileInfo) (wcIdentity, error) {
 	if !adminStat.IsDir() {
-		return "", svn.ErrWCObstructedUpdate
+		return wcIdentity{}, svn.ErrWCObstructedUpdate
 	}
 	dbStat, dbErr := os.Lstat(filepath.Join(root, adminDirName, wcDBFileName))
 	if dbErr != nil && !errors.Is(dbErr, os.ErrNotExist) {
-		return "", fmt.Errorf("inspect wc database: %w", dbErr)
+		return wcIdentity{}, fmt.Errorf("inspect wc database: %w", dbErr)
 	}
 	if dbErr == nil && !dbStat.Mode().IsRegular() {
-		return "", svn.ErrWCObstructedUpdate
+		return wcIdentity{}, svn.ErrWCObstructedUpdate
 	}
 	child, err := Open(ctx, root, Options{})
 	if err != nil {
-		return "", err
+		return wcIdentity{}, err
 	}
 	defer func() { _ = child.Close() }()
 	if child.RootPath() != root {
-		return "", svn.ErrWCObstructedUpdate
+		return wcIdentity{}, svn.ErrWCObstructedUpdate
 	}
 	info, err := child.Info(ctx, root)
 	if err != nil {
-		return "", err
+		return wcIdentity{}, err
 	}
-	return svnpath.URICanonicalize(info.URL), nil
+	return wcIdentity{
+		url:            svnpath.URICanonicalize(info.URL),
+		repositoryRoot: svnpath.URICanonicalize(info.RepositoryRoot),
+		repositoryUUID: info.RepositoryUUID,
+		revision:       info.Revision,
+	}, nil
 }
 
-// validateRegisteredEnclosingWC checks that the on-disk WC at dir actually
-// matches recorded.DefinitionReposPath (read-only, after symlink validation) so
-// an enclosing external replaced by an independent WC is never trusted.
-func (database *Database) validateRegisteredEnclosingWC(ctx context.Context, dir string, adminStat os.FileInfo, recorded External) (bool, error) {
-	actualURL, err := inspectWCURLReadOnly(ctx, database.absolutePath(dir), adminStat)
+// matchesExternalIdentity checks whether an on-disk WC matches a recorded
+// External. Exact URL match always passes. When a peg-history operative
+// revision differs from the peg revision (e.g. "-r1 ^/renamed@2"), the
+// checked-out URL can legitimately differ from DefinitionReposPath due to
+// repository rename history; in that case verify repository identity and
+// operative revision instead.
+func (database *Database) matchesExternalIdentity(actual wcIdentity, recorded External) bool {
+	wantURL, ok := expectedExternalURL(database.RepositoryRoot(), recorded.DefinitionReposPath)
+	if !ok {
+		return false
+	}
+	if actual.url == wantURL {
+		return true
+	}
+	if recorded.Operative.Kind == svn.RevisionUnspecified || recorded.Operative == recorded.Peg {
+		return false
+	}
+	if recorded.Operative.Kind == svn.RevisionNumber && actual.revision != recorded.Operative.Number {
+		return false
+	}
+	// Verify the WC belongs to the same repository as wantURL.
+	if !strings.Contains(recorded.DefinitionReposPath, "://") && !strings.HasPrefix(recorded.DefinitionReposPath, "//") && !strings.HasPrefix(recorded.DefinitionReposPath, "/") {
+		return actual.repositoryRoot == svnpath.URICanonicalize(database.RepositoryRoot()) &&
+			(database.RepositoryUUID() == "" || actual.repositoryUUID == database.RepositoryUUID())
+	}
+	return svnpath.URIIsAncestor(actual.repositoryRoot, wantURL)
+}
+
+// validateRegisteredEnclosingWC checks that the on-disk WC at dir matches at
+// least one candidate recorded External (live registration or pre-update
+// snapshot), read-only after symlink checks, so an enclosing external replaced
+// by an independent WC is never trusted while switched externals succeed.
+func (database *Database) validateRegisteredEnclosingWC(ctx context.Context, dir string, adminStat os.FileInfo, candidates []External) (bool, error) {
+	actual, err := inspectWCIdentityReadOnly(ctx, database.absolutePath(dir), adminStat)
 	if err != nil {
 		return false, err
 	}
-	wantURL, ok := expectedExternalURL(database.RepositoryRoot(), recorded.DefinitionReposPath)
-	if !ok {
-		return false, nil
+	for _, recorded := range candidates {
+		if database.matchesExternalIdentity(actual, recorded) {
+			return true, nil
+		}
 	}
-	return actualURL == wantURL, nil
+	return false, nil
 }
 
 // matchesDetachedChildExternalRetry checks whether targetPath is a locked child
 // directory external retrying after an edited enclosing directory external at
 // ancestorDir was already detached on an earlier update (matching Apache
-// svn 1.15.0 without custom WC-NG tables):
+// svn 1.15.0 within standard WC-NG format 31/32 schema, which stores no
+// separate detached-parent history table):
 //   - ancestorDir is not a deleted versioned node in database;
-//   - targetPath is a real WC whose URL matches external.DefinitionReposPath;
-//   - ancestorDir does not version targetPath as a normal node in its own wc.db.
+//   - targetPath is a real WC matching external's operative identity;
+//   - ancestorDir does not own targetPath in its own NODES_CURRENT or EXTERNALS.
 func (database *Database) matchesDetachedChildExternalRetry(ctx context.Context, external External, targetPath, ancestorDir string, ancestorStat os.FileInfo) bool {
 	if outerNode, err := database.readNode(ctx, "NODES_CURRENT", ancestorDir); err == nil && outerNode.presence != string(PresenceNotPresent) {
 		return false
@@ -805,12 +863,11 @@ func (database *Database) matchesDetachedChildExternalRetry(ctx context.Context,
 	if err != nil {
 		return false
 	}
-	actualURL, err := inspectWCURLReadOnly(ctx, targetPath, targetStat)
+	actual, err := inspectWCIdentityReadOnly(ctx, targetPath, targetStat)
 	if err != nil {
 		return false
 	}
-	wantURL, ok := expectedExternalURL(database.RepositoryRoot(), external.DefinitionReposPath)
-	if !ok || actualURL != wantURL || !ancestorStat.IsDir() {
+	if !database.matchesExternalIdentity(actual, external) || !ancestorStat.IsDir() {
 		return false
 	}
 	ancestorRoot := database.absolutePath(ancestorDir)
@@ -832,6 +889,10 @@ func (database *Database) matchesDetachedChildExternalRetry(ctx context.Context,
 	}
 	if node, nodeErr := ancestorDB.readNode(ctx, "NODES_CURRENT", childRel); nodeErr == nil &&
 		(node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) {
+		return false
+	}
+	var ownedByAncestor bool
+	if extErr := ancestorDB.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM EXTERNALS WHERE wc_id=? AND local_relpath=?)`, ancestorDB.wcID, childRel).Scan(&ownedByAncestor); extErr != nil || ownedByAncestor {
 		return false
 	}
 	return true
@@ -859,19 +920,19 @@ func (database *Database) inIndependentEnclosingWC(ctx context.Context, external
 }
 
 func (database *Database) enclosingBoundaryAllowsRemoval(ctx context.Context, external External, targetPath, dir string, stat os.FileInfo, enclosing map[string]External) (bool, error) {
-	recorded, ok, err := database.lookupRegisteredDirExternal(ctx, dir, enclosing)
+	candidates, err := database.lookupRegisteredDirExternals(ctx, dir, enclosing)
 	if err != nil {
 		return false, err
 	}
-	if !ok {
+	if len(candidates) == 0 {
 		return database.matchesDetachedChildExternalRetry(ctx, external, targetPath, dir, stat), nil
 	}
-	matches, valErr := database.validateRegisteredEnclosingWC(ctx, dir, stat, recorded)
+	matches, valErr := database.validateRegisteredEnclosingWC(ctx, dir, stat, candidates)
 	if valErr != nil {
-		// Let a corrupted registered enclosing external fail during
-		// post-detachment parent cleanup rather than silently skipping
-		// detachment, while rejecting symlink/obstruction errors.
-		return !errors.Is(valErr, svn.ErrWCObstructedUpdate), nil
+		if errors.Is(valErr, svn.ErrWCObstructedUpdate) {
+			return false, nil
+		}
+		return false, valErr
 	}
 	return matches, nil
 }
@@ -918,7 +979,12 @@ func (database *Database) RegisterExternal(ctx context.Context, external Externa
 	if database == nil || database.sql == nil {
 		return svn.ErrIncorrectParams
 	}
-	_, err := database.sql.ExecContext(nonNilContext(ctx), `INSERT OR IGNORE INTO EXTERNALS
+	ctx = nonNilContext(ctx)
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
+	_, err := database.sql.ExecContext(ctx, `INSERT OR IGNORE INTO EXTERNALS
  (wc_id,local_relpath,parent_relpath,repos_id,presence,kind,def_local_relpath,def_repos_relpath,def_operational_revision,def_revision)
  VALUES (?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''))`, database.wcID, external.LocalPath, external.ParentPath, external.RepositoryID,
 		external.Presence, external.Kind.String(), external.DefinitionPath, external.DefinitionReposPath,
@@ -937,6 +1003,14 @@ func (database *Database) RestoreExternal(ctx context.Context, external External
 		return svn.ErrIncorrectParams
 	}
 	ctx = nonNilContext(ctx)
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
+	return database.restoreExternalLocked(ctx, external)
+}
+
+func (database *Database) restoreExternalLocked(ctx context.Context, external External) error {
 	if external.Kind == svn.NodeFile {
 		_, err := database.sql.ExecContext(ctx, `INSERT OR IGNORE INTO EXTERNALS
  (wc_id,local_relpath,parent_relpath,repos_id,presence,kind,def_local_relpath,def_repos_relpath,def_operational_revision,def_revision)
@@ -1244,14 +1318,14 @@ func (database *Database) enclosingParentOwner(ctx context.Context, parent, defP
 		if err != nil {
 			return nil, "", "", fmt.Errorf("inspect directory above external: %w", err)
 		}
-		recorded, ok, regErr := database.lookupRegisteredDirExternal(ctx, dir, enclosing)
+		candidates, regErr := database.lookupRegisteredDirExternals(ctx, dir, enclosing)
 		if regErr != nil {
 			return nil, "", "", regErr
 		}
-		if !ok {
+		if len(candidates) == 0 {
 			return nil, "", "", nil
 		}
-		matches, valErr := database.validateRegisteredEnclosingWC(ctx, dir, stat, recorded)
+		matches, valErr := database.validateRegisteredEnclosingWC(ctx, dir, stat, candidates)
 		if valErr != nil {
 			return nil, "", "", valErr
 		}

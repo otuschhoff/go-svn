@@ -59,6 +59,9 @@ const (
 	workQueueBatchWriteLock = "DELETE FROM WORK_QUEUE WHERE 0"
 	workQueueBatchRollback  = "ROLLBACK TO SAVEPOINT workqueue_batch"
 	workQueueBatchRelease   = "RELEASE SAVEPOINT workqueue_batch"
+	workQueueEntrySavepoint = "SAVEPOINT workqueue_entry"
+	workQueueEntryRollback  = "ROLLBACK TO SAVEPOINT workqueue_entry"
+	workQueueEntryRelease   = "RELEASE SAVEPOINT workqueue_entry"
 
 	adminTmpDirName          = "tmp"
 	installTempPrefix        = "install-"
@@ -584,16 +587,32 @@ func (database *Database) finishPreparedCommits(ctx context.Context, deleteStmt 
 }
 
 func (database *Database) runSingleWorkEntry(ctx context.Context, deleteStmt *sql.Stmt, entryID int64, item *skel.Node, parseErr error) error {
-	err := parseErr
-	if err == nil {
-		err = database.runWorkItem(ctx, item)
+	if parseErr != nil {
+		return fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), entryID, parseErr)
 	}
-	if err != nil {
+	// Wrap each entry in a nested savepoint so a failing composite item (e.g.
+	// record-fileinfo followed by a failing operation) rolls back its partial
+	// SQLite writes without undoing previously completed rows in workqueue_batch.
+	if _, err := database.sql.ExecContext(ctx, workQueueEntrySavepoint); err != nil {
+		return fmt.Errorf("begin work item %d: %w", entryID, err)
+	}
+	rollbackEntry := func() {
+		noCancel := withoutCancel(ctx)
+		_, _ = database.sql.ExecContext(noCancel, workQueueEntryRollback)
+		_, _ = database.sql.ExecContext(noCancel, workQueueEntryRelease)
+	}
+	if err := database.runWorkItem(ctx, item); err != nil {
+		rollbackEntry()
 		// Keep the work queue code primary even when the cause is an *svn.Error.
 		return fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), entryID, err)
 	}
 	if _, err := deleteStmt.ExecContext(ctx, entryID); err != nil {
+		rollbackEntry()
 		return fmt.Errorf("delete completed work item %d: %w", entryID, err)
+	}
+	if _, err := database.sql.ExecContext(withoutCancel(ctx), workQueueEntryRelease); err != nil {
+		rollbackEntry()
+		return fmt.Errorf("commit work item %d: %w", entryID, err)
 	}
 	return nil
 }
