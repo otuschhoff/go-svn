@@ -519,19 +519,20 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	case !missing:
 		left = RemoveDirectoryExternal(ctx, targetPath)
 	}
-	if errors.Is(left, svn.ErrWCLocked) || errors.Is(left, svn.ErrWCObstructedUpdate) {
+	if errors.Is(left, svn.ErrWCLocked) || (external.Kind == svn.NodeFile && errors.Is(left, svn.ErrWCObstructedUpdate)) {
 		// The update that dropped the definition dropped the registration too.
-		// Re-register locked or obstructed externals whose metadata was not
-		// detached so a later update can retry once unlocked/unobstructed (if
-		// the defining directory was deleted, excluded, or replaced by a file,
-		// collectExternals clears this row on the next update before
-		// remainingExternals is computed).
+		// Re-register locked externals and obstructed file externals whose
+		// parent NODES metadata was not detached so a later update can retry
+		// once unlocked/unobstructed (if the defining directory was deleted,
+		// excluded, or replaced by a file, collectExternals clears this row on
+		// the next update before remainingExternals is computed).
 		//
 		// Apache svn 1.15.0 parity note: ErrClientModified (a dropped directory
-		// external with local edits) is intentionally NOT re-registered —
-		// Apache svn detaches it from EXTERNALS (status '?') so subsequent
-		// updates leave the user's edited nested working copy untouched even
-		// if those edits are later reverted.
+		// external with local edits) and ErrWCObstructedUpdate for a directory
+		// external (replaced by a plain file or directory without .svn) are
+		// intentionally NOT re-registered — there is no parent NODES row to
+		// detach, and Apache svn leaves them unversioned ('?') without repeated
+		// removal warnings on subsequent updates.
 		if err = database.RegisterExternal(ctx, external); err != nil {
 			return err
 		}

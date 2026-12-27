@@ -822,3 +822,101 @@ func TestDroppedObstructedFileExternalRetriesWhileModifiedDirExternalStaysDetach
 		t.Fatalf("detached directory external d/ext was unexpectedly removed: %v", statErr)
 	}
 }
+
+func TestDroppedObstructedDirExternalDoesNotReregister(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/f"},
+		{Kind: client.ActionMkdir, Path: "trunk/d"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionSetProperty, Path: "trunk/f", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/d", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drop both directory externals in r2.
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk/f", PropertyName: "svn:externals", PropertyValue: nil},
+		{Kind: client.ActionSetProperty, Path: "trunk/d", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r2")}, BaseRevision: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace f/ext with a plain regular file and d/ext with a plain directory
+	// without .svn (both trigger ErrWCObstructedUpdate from openDirectoryExternal).
+	fileReplacement := filepath.Join(working, "f", "ext")
+	if err = os.RemoveAll(fileReplacement); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(fileReplacement, []byte("plain file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dirReplacement := filepath.Join(working, "d", "ext")
+	if err = os.RemoveAll(dirReplacement); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.MkdirAll(dirReplacement, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dirReplacement, "keep.txt"), []byte("plain dir\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
+		t.Fatalf("first Update(r2) = %v, want nil", err)
+	}
+
+	// Neither obstructed directory external should be re-registered in EXTERNALS,
+	// and both unversioned replacements must stay intact.
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	externals, err := db.Externals(ctx)
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(externals) != 0 {
+		t.Fatalf("obstructed directory externals were re-registered: %+v", externals)
+	}
+	if got, readErr := os.ReadFile(fileReplacement); readErr != nil || string(got) != "plain file\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("f/ext = (%q, %v), want preserved regular file", got, readErr)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(dirReplacement, "keep.txt")); readErr != nil || string(got) != "plain dir\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("d/ext/keep.txt = (%q, %v), want preserved directory contents", got, readErr)
+	}
+
+	// A second Update must not emit repeated ActionExternalRemoved notifications.
+	var removedEvents []string
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{
+		Depth: svn.DepthUnknown,
+		Notify: func(event notify.Notify) {
+			if event.Action == notify.ActionExternalRemoved {
+				removedEvents = append(removedEvents, event.Path)
+			}
+		},
+	}); err != nil {
+		t.Fatalf("second Update(r2) = %v, want nil", err)
+	}
+	if len(removedEvents) != 0 {
+		t.Fatalf("second Update emitted repeated removal notifications: %v", removedEvents)
+	}
+}
