@@ -220,12 +220,22 @@ func (session *Session) repositoryRelpath(rawURL string) (string, error) {
 	}
 }
 
-// Reparent moves the session anchor within the same repository.
-//
-// Any single trailing slash on rawURL is preserved verbatim because relative
-// DAV stubs (such as "!svn/rvr") are resolved against session.url via RFC 3986
-// reference resolution, where "/repo/" + "!svn/rvr" resolves to "/repo/!svn/rvr"
-// whereas stripping the trailing slash would resolve to "/!svn/rvr".
+// stubBase returns the immutable discovery URL against which advertised DAV
+// stubs were received, falling back to RepositoryRoot or url on synthetic
+// struct-literal sessions in tests.
+func (session *Session) stubBase() string {
+	if session.optionsURL != "" {
+		return session.optionsURL
+	}
+	if session.info.RepositoryRoot != "" {
+		return session.info.RepositoryRoot
+	}
+	return session.url
+}
+
+// Reparent moves the session anchor within the same repository, preserving any
+// single trailing slash on rawURL while keeping advertised DAV stubs anchored
+// to the original discovery URL.
 func (session *Session) Reparent(ctx context.Context, rawURL string) error {
 	if _, err := session.prepareState(ctx); err != nil {
 		return err
@@ -383,17 +393,23 @@ func (session *Session) Stat(ctx context.Context, name string, revision svn.Revn
 // the first child entry is validated.
 const maxInitialGetDirCap = 256
 
-// extractDirChildName resolves a PROPFIND Depth:1 <D:href> against parentPath,
-// returning isSelf=true for the queried collection itself, or a validated
-// single-segment child basename free of ".", "..", "/", and NUL bytes.
-func extractDirChildName(href, parentPath string) (string, bool, error) {
+// extractDirChildName resolves a PROPFIND Depth:1 <D:href> against the queried
+// collection's canonical origin and path, returning isSelf=true for the
+// collection itself, or a validated single-segment child basename free of
+// cross-origin authorities, ".", "..", "/", and NUL bytes.
+func extractDirChildName(href, resourceOrigin, parentPath string) (string, bool, error) {
 	trimmedHref := strings.TrimSpace(href)
-	if trimmedHref == "" {
-		return "", false, malformed("PROPFIND response has empty href")
+	if trimmedHref == "" || strings.ContainsAny(trimmedHref, "?#") {
+		return "", false, malformed("invalid PROPFIND href %q", ra.RedactURL(trimmedHref))
 	}
 	parsed, err := url.Parse(trimmedHref)
-	if err != nil {
+	if err != nil || parsed.Opaque != "" || parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", false, malformed("invalid PROPFIND href %q", ra.RedactURL(trimmedHref))
+	}
+	if parsed.Scheme != "" || parsed.Host != "" || strings.HasPrefix(trimmedHref, "//") {
+		if resourceOrigin == "" || canonicalOrigin(parsed) != resourceOrigin {
+			return "", false, malformed("cross-origin PROPFIND href %q", ra.RedactURL(trimmedHref))
+		}
 	}
 	escaped := parsed.EscapedPath()
 	// Reject percent-encoded slashes ("%2f" / "%2F") without allocating a
@@ -437,11 +453,16 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 	if len(responses) == 0 {
 		return nil, svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFound, name)
 	}
-	resourcePath := responsePath(resource)
+	resourceURL, parseResourceErr := url.Parse(resource)
+	if parseResourceErr != nil {
+		return nil, svn.InvalidRevnum, nil, malformed("invalid directory resource URL")
+	}
+	resourceOrigin := canonicalOrigin(resourceURL)
+	resourcePath := strings.TrimSuffix(resourceURL.Path, "/")
 	entries := make([]svn.Dirent, 0, min(max(0, len(responses)-1), maxInitialGetDirCap))
 	var props svn.Props
 	for _, response := range responses {
-		childName, isSelf, hrefErr := extractDirChildName(response.Href, resourcePath)
+		childName, isSelf, hrefErr := extractDirChildName(response.Href, resourceOrigin, resourcePath)
 		if hrefErr != nil {
 			return nil, svn.InvalidRevnum, nil, hrefErr
 		}

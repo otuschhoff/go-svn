@@ -102,6 +102,10 @@ func TestPropertyDecoderReversibleLiteralMarkerNonCollision(t *testing.T) {
 	// across both S: and C: namespaces, including single-byte streaming reads.
 	namesAndValues := [][2]string{
 		{"svn:foo:bar", "v1"},
+		{"svn:foo::bar", "v1a"},
+		{"svn:foo:1bar", "v1b"},
+		{"svn::lead", "v1c"},
+		{"svn:trail:", "v1d"},
 		{"svn:foo__svn_colon__bar", "v2"},
 		{"svn:foo__svn_esc_c__bar", "v3"},
 		{"svn:foo__svn_esc_e__bar", "v4"},
@@ -111,6 +115,13 @@ func TestPropertyDecoderReversibleLiteralMarkerNonCollision(t *testing.T) {
 		{"svn:foo__svn_es:bar", "v8"},
 		{"svn:____svn_esc:bar", "v9"},
 		{"foo:bar", "v10"},
+		{"foo::bar", "v10a"},
+		{"foo:1bar", "v10b"},
+		{"foo:-bar", "v10c"},
+		{"foo:.bar", "v10d"},
+		{":lead", "v10e"},
+		{"trail:", "v10f"},
+		{":", "v10g"},
 		{"foo__svn_colon__bar", "v11"},
 		{"foo__svn_esc_c__bar", "v12"},
 		{"foo__svn_esc_e__bar", "v13"},
@@ -180,15 +191,37 @@ func TestPropertyDecoderReversibleLiteralMarkerNonCollision(t *testing.T) {
 		t.Fatalf("UnescapeLocal = %q, want %q", got, "foo__svn_esc_c__bar")
 	}
 
-	for _, validTag := range []string{"eol-style", "matrix:root", "a:b:c", "über", "über:café", "_lead:ok-1.2"} {
+	for _, validTag := range []string{
+		"eol-style",
+		"matrix:root",
+		"a:b:c",
+		"foo::bar",
+		"foo:1bar",
+		"foo:-bar",
+		"foo:.bar",
+		":lead",
+		"trail:",
+		":",
+		"über",
+		"über:café",
+		"über:1café",
+		"_lead:ok-1.2",
+	} {
 		if !ValidPropertyTag(validTag) {
 			t.Errorf("ValidPropertyTag(%q) = false, want true", validTag)
 		}
 	}
-	for _, invalidTag := range []string{"", ":lead", "trail:", "foo::bar", "foo:1bar", "foo:-bar", "foo:.bar", "1bad", "·bad", "foo:·bad", "bad/slash", "\xff"} {
+	for _, invalidTag := range []string{"", "1bad", "-bad", ".bad", "·bad", "bad/slash", "a<b>", "a\x00b", "\xff"} {
 		if ValidPropertyTag(invalidTag) {
 			t.Errorf("ValidPropertyTag(%q) = true, want false", invalidTag)
 		}
+	}
+	// Bare "<C: .../>" with no local name is never rewritten by PropertyDecoder
+	// and produces an ignored empty PropertyName.
+	var emptyLocal struct{ XMLName xml.Name }
+	_ = PropertyDecoder([]byte(`<C: xmlns:C="http://subversion.tigris.org/xmlns/custom/"/>`)).Decode(&emptyLocal)
+	if got := PropertyName(emptyLocal.XMLName); got != "" {
+		t.Fatalf("PropertyName on bare <C:> = %q, want empty", got)
 	}
 }
 

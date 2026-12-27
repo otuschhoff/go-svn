@@ -289,9 +289,16 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 			return
 		}
 		switch {
-		case r.Method == "PROPFIND" && r.URL.Path == "/repo/!svn/rvr/2/readme.txt":
+		case r.Method == "PROPFIND" && (r.URL.Path == "/repo/!svn/rvr/2/readme.txt" || r.URL.Path == "/repo/!svn/rvr/2/trunk/readme.txt"):
+			href := "/repo/!svn/rvr/2/readme.txt"
+			if r.URL.Path == "/repo/!svn/rvr/2/trunk/readme.txt" {
+				href = "/repo/!svn/rvr/2/trunk/readme.txt"
+			}
 			w.WriteHeader(http.StatusMultiStatus)
-			_, _ = io.WriteString(w, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/repo/!svn/rvr/2/readme.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>5</D:getcontentlength><D:version-name>2</D:version-name></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`)
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>`+href+`</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>5</D:getcontentlength><D:version-name>2</D:version-name></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`)
+		case r.Method == "REPORT" && r.URL.Path == "/repo/!svn/me":
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:version-name>2</D:version-name></S:dated-rev-report>`)
 		case r.Method == http.MethodPost && r.URL.Path == "/repo/!svn/me":
 			w.Header().Set("SVN-Txn-Name", "2-1")
 			w.WriteHeader(http.StatusCreated)
@@ -384,9 +391,9 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 	testutil.Close(t, cleanRedirSess)
 	redirectTarget.Store("")
 
-	// 2. Reparent to "/repo/" MUST preserve the trailing slash so relative stubs
-	// ("!svn/rvr", "!svn/me", "!svn/txr", "!svn/txn") resolve under "/repo/"
-	// rather than "/!svn/...".
+	// 2. Reparenting from "/repo/" to "/repo/trunk/" MUST preserve the trailing
+	// slash AND keep relative stubs ("!svn/rvr", "!svn/me", "!svn/txr", "!svn/txn")
+	// anchored at "/repo/!svn/..." (never "/repo/trunk/!svn/...").
 	rawSess, _, err := openSession(ctx, mustURL(t, srv.URL+"/repo/"), &ra.Callbacks{})
 	if err != nil {
 		t.Fatalf("openSession(/repo/): %v", err)
@@ -394,15 +401,18 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 	defer testutil.Close(t, rawSess)
 	sess := rawSess.(*Session)
 
-	if err = sess.Reparent(ctx, srv.URL+"/repo/"); err != nil {
-		t.Fatalf("Reparent(/repo/): %v", err)
+	if err = sess.Reparent(ctx, srv.URL+"/repo/trunk/"); err != nil {
+		t.Fatalf("Reparent(/repo/trunk/): %v", err)
 	}
-	if sess.URL() != srv.URL+"/repo/" {
-		t.Fatalf("URL after Reparent(/repo/) = %q, want trailing slash preserved", sess.URL())
+	if sess.URL() != srv.URL+"/repo/trunk/" {
+		t.Fatalf("URL after Reparent(/repo/trunk/) = %q, want trailing slash preserved", sess.URL())
 	}
 	entry, err := sess.Stat(ctx, "readme.txt", 2)
 	if err != nil || entry == nil || entry.Kind != svn.NodeFile {
-		t.Fatalf("Stat with relative !svn/rvr stub after Reparent(/repo/) = (%+v, %v)", entry, err)
+		t.Fatalf("Stat with relative !svn/rvr stub after Reparent(/repo/trunk/) = (%+v, %v)", entry, err)
+	}
+	if datedRev, datedErr := sess.DatedRevision(ctx, time.Now()); datedErr != nil || datedRev != 2 {
+		t.Fatalf("DatedRevision with relative !svn/me stub after Reparent(/repo/trunk/) = (%d, %v)", datedRev, datedErr)
 	}
 	commitEd, err := sess.GetCommitEditor(ctx, svn.Props{"svn:log": []byte("msg")}, nil, false, nil)
 	if err != nil {
@@ -410,7 +420,7 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 	}
 	rootEd, err := commitEd.OpenRoot(ctx, 2)
 	if err != nil {
-		t.Fatalf("OpenRoot with relative !svn/me stub after Reparent(/repo/): %v", err)
+		t.Fatalf("OpenRoot with relative !svn/me stub after Reparent(/repo/trunk/): %v", err)
 	}
 	_ = rootEd.Close(ctx)
 	if err = commitEd.AbortEdit(ctx); err != nil {
@@ -547,7 +557,7 @@ func TestGetDirBoundedInitialCapacityAndLargeDirectory(t *testing.T) {
 func TestGetDirAndListRejectUnsafePropfindChildHrefs(t *testing.T) {
 	ctx := t.Context()
 	var childHref atomic.Value
-	session, _, _ := newMockDAVSession(t, func(w http.ResponseWriter, r *http.Request) {
+	session, srv, _ := newMockDAVSession(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "PROPFIND" {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -562,6 +572,7 @@ func TestGetDirAndListRejectUnsafePropfindChildHrefs(t *testing.T) {
 		_, _ = io.WriteString(w, multistatusXML(selfXML+childXML))
 	})
 
+	const secret = "href-s3cr3t"
 	for _, unsafeHref := range []string{
 		"",
 		"/",
@@ -571,24 +582,41 @@ func TestGetDirAndListRejectUnsafePropfindChildHrefs(t *testing.T) {
 		"/repo/!svn/rvr/4/trunk/%2e%2e",
 		"/repo/!svn/rvr/4/trunk/bad%00name",
 		"/repo/!svn/rvr/4/trunk/sub%2fname",
+		"/repo/!svn/rvr/4/trunk/sub%2Fname",
 		"/repo/!svn/rvr/4/trunk/a/b",
 		"/repo/!svn/rvr/4/other/sibling",
+		"http://other.example/repo/!svn/rvr/4/trunk/file.txt",
+		"//other.example/repo/!svn/rvr/4/trunk/file.txt",
+		strings.Replace(srv.URL, "http://", "https://", 1) + "/repo/!svn/rvr/4/trunk/file.txt",
+		strings.Replace(srv.URL, "http://", "http://alice:"+secret+"@", 1) + "/repo/!svn/rvr/4/trunk/file.txt",
+		"/repo/!svn/rvr/4/trunk/file.txt?q=1",
+		"/repo/!svn/rvr/4/trunk/file.txt#frag",
 		"http://evil.invalid/%zz",
 	} {
 		childHref.Store(unsafeHref)
-		if _, _, _, err := session.GetDir(ctx, "", 4, svn.DirentAll); !errors.Is(err, svn.ErrRADAVMalformedData) {
-			t.Errorf("GetDir(href=%q) = %v, want ErrRADAVMalformedData", unsafeHref, err)
+		_, _, _, dirErr := session.GetDir(ctx, "", 4, svn.DirentAll)
+		if !errors.Is(dirErr, svn.ErrRADAVMalformedData) {
+			t.Errorf("GetDir(href=%q) = %v, want ErrRADAVMalformedData", unsafeHref, dirErr)
 		}
-		if err := session.List(ctx, "", 4, nil, svn.DepthInfinity, svn.DirentKind, nil); !errors.Is(err, svn.ErrRADAVMalformedData) {
-			t.Errorf("List(href=%q) = %v, want ErrRADAVMalformedData (no recursion loop)", unsafeHref, err)
+		if dirErr != nil && strings.Contains(dirErr.Error(), secret) {
+			t.Errorf("GetDir(href=%q) leaked secret: %v", unsafeHref, dirErr)
+		}
+		if listErr := session.List(ctx, "", 4, nil, svn.DepthInfinity, svn.DirentKind, nil); !errors.Is(listErr, svn.ErrRADAVMalformedData) {
+			t.Errorf("List(href=%q) = %v, want ErrRADAVMalformedData (no recursion loop)", unsafeHref, listErr)
 		}
 	}
 
-	// Valid percent-encoded child href with spaces and trailing collection slash succeeds.
-	childHref.Store("/repo/!svn/rvr/4/trunk/my%20dir/")
-	entries, _, _, err := session.GetDir(ctx, "", 4, svn.DirentAll)
-	if err != nil || len(entries) != 1 || entries[0].Path != "my dir" || entries[0].Kind != svn.NodeDir {
-		t.Fatalf("GetDir valid escaped child = (%+v, %v), want [\"my dir\" dir]", entries, err)
+	// Both absolute-path hrefs (with spaces/trailing slash) and same-origin
+	// absolute-URI hrefs must succeed.
+	for _, validHref := range []string{
+		"/repo/!svn/rvr/4/trunk/my%20dir/",
+		srv.URL + "/repo/!svn/rvr/4/trunk/my%20dir/",
+	} {
+		childHref.Store(validHref)
+		entries, _, _, err := session.GetDir(ctx, "", 4, svn.DirentAll)
+		if err != nil || len(entries) != 1 || entries[0].Path != "my dir" || entries[0].Kind != svn.NodeDir {
+			t.Fatalf("GetDir(%q) = (%+v, %v), want [\"my dir\" dir]", validHref, entries, err)
+		}
 	}
 }
 
@@ -607,17 +635,14 @@ func TestPropertyNameBoundsAndInvalidInheritance(t *testing.T) {
 		"",
 		"foo/bar",
 		"svn:",
-		"svn::bad",
 		"svn:1bad",
-		":bad",
-		"trail:",
-		"foo::bar",
-		"foo:1bar",
-		"foo:-bar",
-		"foo:.bar",
+		"svn:-bad",
+		"svn:.bad",
+		"svn:·bad",
 		"1start",
+		"-start",
+		".start",
 		"·bad",
-		"foo:·bad",
 		"a<b>",
 		"a\x00b",
 		"bad\xffutf8",
@@ -638,9 +663,27 @@ func TestPropertyNameBoundsAndInvalidInheritance(t *testing.T) {
 		}
 	}
 
-	// Valid Unicode and multi-colon property names (accepted by server/dav) must
-	// pass client validation and round-trip through propertyUpdateXML + PropertyDecoder.
-	for _, goodProp := range []string{"über", "über:café", "svn:über", "svn:über:café", "custom:multi:part"} {
+	// Valid Subversion multi-colon and Unicode property names (including
+	// "foo::bar", "foo:1bar", ":lead", "trail:", "svn::bar", "svn:foo:1bar",
+	// and "über:1café") must pass client validation and round-trip through
+	// propertyUpdateXML + PropertyDecoder.
+	for _, goodProp := range []string{
+		"über",
+		"über:café",
+		"über:1café",
+		"svn:über",
+		"svn:über:café",
+		"custom:multi:part",
+		"foo::bar",
+		"foo:1bar",
+		"foo:-bar",
+		"foo:.bar",
+		":lead",
+		"trail:",
+		"svn::bar",
+		"svn:foo::bar",
+		"svn:foo:1bar",
+	} {
 		dir := &commitDir{properties: make(svn.Props)}
 		if err := dir.ChangeProp(ctx, goodProp, []byte("val")); err != nil {
 			t.Fatalf("commitDir.ChangeProp(%q) = %v, want nil", goodProp, err)

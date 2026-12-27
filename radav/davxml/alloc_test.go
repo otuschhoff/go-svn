@@ -27,7 +27,7 @@ func TestWireZeroAllocs(t *testing.T) {
 	}
 
 	if allocs := testing.AllocsPerRun(100, func() {
-		if !ValidPropertyTag("org:team:owner") || ValidPropertyTag("foo:1bar") {
+		if !ValidPropertyTag("org:team:owner") || !ValidPropertyTag("foo::1bar") || ValidPropertyTag("1bad") {
 			t.Fatal("unexpected ValidPropertyTag result")
 		}
 	}); allocs != 0 {

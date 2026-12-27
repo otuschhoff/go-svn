@@ -62,7 +62,7 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 	if err != nil {
 		return ServerInfo{}, corrected, err
 	}
-	if err := info.validateStubs(corrected); err != nil {
+	if err := info.resolveStubs(corrected); err != nil {
 		return ServerInfo{}, corrected, err
 	}
 	if raw := response.Header.Get(davxml.YoungestRev); raw != "" {
@@ -79,17 +79,23 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 	return info, corrected, nil
 }
 
-func (info *ServerInfo) validateStubs(corrected string) error {
-	for _, stub := range [...]string{
-		info.MeResource, info.RevRootStub, info.RevStub,
-		info.TxnRootStub, info.TxnStub, info.VTxnRootStub, info.VTxnStub,
+// resolveStubs resolves and retains all HTTPv2 stubs against the OPTIONS
+// discovery URL (RFC 3986 Section 5.1.3) so subsequent Reparent calls to
+// deeper subpaths (e.g. "/repo/trunk/") never shift relative stubs such as
+// "!svn/rvr" or "!svn/me" off the repository mount point.
+func (info *ServerInfo) resolveStubs(corrected string) error {
+	for _, stub := range [...]*string{
+		&info.MeResource, &info.RevRootStub, &info.RevStub,
+		&info.TxnRootStub, &info.TxnStub, &info.VTxnRootStub, &info.VTxnStub,
 	} {
-		if stub == "" {
+		if *stub == "" {
 			continue
 		}
-		if _, stubErr := resolveURL(corrected, stub); stubErr != nil {
+		resolved, stubErr := resolveURL(corrected, *stub)
+		if stubErr != nil {
 			return stubErr
 		}
+		*stub = resolved
 	}
 	return nil
 }

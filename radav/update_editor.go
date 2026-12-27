@@ -403,7 +403,7 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 	var revRootURL string
 	if session.info.RevRootStub != "" {
 		var err error
-		if revRootURL, err = resolveURL(session.url, session.info.RevRootStub); err != nil {
+		if revRootURL, err = resolveURL(session.stubBase(), session.info.RevRootStub); err != nil {
 			return err
 		}
 	}

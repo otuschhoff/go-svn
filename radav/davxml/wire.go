@@ -144,9 +144,12 @@ func skipSpecialMarkup(afterLT []byte) int {
 }
 
 // scanTagColons inspects an XML start or end tag name immediately following '<'
-// and returns (colonsInValidSegments, consumedBytes). Each colon-delimited
-// segment must begin with an ASCII XML NameStartChar ([A-Za-z_]) or a
-// multi-byte UTF-8 byte (>= utf8.RuneSelf, validated downstream by encoding/xml).
+// and returns (colons, consumedBytes). The element or namespace prefix before
+// the first ':' must begin with an ASCII XML NameStartChar ([A-Za-z_]) or a
+// multi-byte UTF-8 byte (>= utf8.RuneSelf); after the first ':', any XML
+// NameChar or ':' (including Apache custom tags like <C:foo::bar>,
+// <C:foo:1bar>, <C::lead>, and <C:trail:>) is consumed as part of the local
+// tag name so colonEscapeReader can rewrite every extra ':' into a valid NCName.
 func scanTagColons(afterLT []byte) (int, int) {
 	pos := 0
 	if len(afterLT) > 0 && afterLT[0] == '/' {
@@ -159,13 +162,22 @@ func scanTagColons(afterLT []byte) (int, int) {
 	for pos < len(afterLT) && isXMLTagChar(afterLT[pos]) {
 		pos++
 	}
-	colons := 0
-	for pos+1 < len(afterLT) && afterLT[pos] == ':' && isXMLNameStartChar(afterLT[pos+1]) {
-		colons++
-		pos += 2
-		for pos < len(afterLT) && isXMLTagChar(afterLT[pos]) {
+	if pos+1 >= len(afterLT) || afterLT[pos] != ':' || (!isXMLTagChar(afterLT[pos+1]) && afterLT[pos+1] != ':') {
+		return 0, pos
+	}
+	colons := 1
+	pos++
+	for pos < len(afterLT) {
+		b := afterLT[pos]
+		if b == ':' {
+			colons++
 			pos++
+			continue
 		}
+		if !isXMLTagChar(b) {
+			break
+		}
+		pos++
 	}
 	return colons, pos
 }
@@ -400,59 +412,53 @@ func UnescapeLocal(local string) string {
 	}
 }
 
-// ValidPropertyTag reports whether local can be emitted verbatim after a DAV
-// namespace prefix (e.g. "<C:" + local + ">") and round-tripped losslessly
-// through PropertyDecoder + encoding/xml.
+func isASCIIPropTagByte(b byte, first bool) bool {
+	switch {
+	case b >= 'A' && b <= 'Z', b >= 'a' && b <= 'z', b == '_', b == ':':
+		return true
+	case b >= '0' && b <= '9', b == '.', b == '-':
+		return !first
+	default:
+		return false
+	}
+}
+
+// ValidPropertyTag reports whether local can be emitted after a DAV namespace
+// prefix (e.g. "<C:" + local + ">") and round-tripped losslessly through
+// PropertyDecoder + encoding/xml.
 //
-// Every colon-separated segment must be a non-empty XML 1.0 NCName (ASCII
-// [A-Za-z_][A-Za-z0-9_.-]* on the zero-allocation fast path, or a valid UTF-8
-// Unicode XML NCName verified by encoding/xml). Empty segments ("foo::bar",
-// ":foo", "foo:") and segments starting with digits, '-', or '.' ("foo:1bar")
-// are rejected because PropertyDecoder cannot repair them.
+// Matching Subversion's svn_prop_name_is_valid and Apache mod_dav_svn
+// (deadprops.c), local must start with [A-Za-z_:] or a Unicode XML
+// NameStartChar and continue with [A-Za-z0-9_.:-] or Unicode XML NameChar
+// runes. Multi-colon forms such as "foo::bar", "foo:1bar", ":lead", and
+// "trail:" are preserved because PropertyDecoder rewrites every ':' in the
+// local part to "__svn_esc_c__" (which starts with '_'), whereas names starting
+// with digits, '-', or '.' (e.g. "1bad") are rejected.
 func ValidPropertyTag(local string) bool {
 	if local == "" {
 		return false
 	}
-	for seg := range strings.SplitSeq(local, ":") {
-		if !validNCNameSegment(seg) {
-			return false
-		}
-	}
-	return true
-}
-
-func isASCIIXMLNameStart(b byte) bool {
-	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_'
-}
-
-func isASCIIXMLNameChar(b byte) bool {
-	return isASCIIXMLNameStart(b) || b >= '0' && b <= '9' || b == '.' || b == '-'
-}
-
-func validNCNameSegment(seg string) bool {
-	if seg == "" {
-		return false
-	}
 	hasNonASCII := false
-	for i := range len(seg) {
-		b := seg[i]
+	for i := range len(local) {
+		b := local[i]
 		if b >= utf8.RuneSelf {
 			hasNonASCII = true
 			continue
 		}
-		if i == 0 && !isASCIIXMLNameStart(b) || i > 0 && !isASCIIXMLNameChar(b) {
+		if !isASCIIPropTagByte(b, i == 0) {
 			return false
 		}
 	}
 	if !hasNonASCII {
 		return true
 	}
-	if !utf8.ValidString(seg) {
+	if !utf8.ValidString(local) {
 		return false
 	}
-	token, err := xml.NewDecoder(strings.NewReader("<" + seg + "/>")).RawToken()
+	sanitized := strings.ReplaceAll(local, ":", "_")
+	token, err := xml.NewDecoder(strings.NewReader("<" + sanitized + "/>")).RawToken()
 	start, ok := token.(xml.StartElement)
-	return err == nil && ok && start.Name.Space == "" && start.Name.Local == seg && len(start.Attr) == 0
+	return err == nil && ok && start.Name.Space == "" && start.Name.Local == sanitized && len(start.Attr) == 0
 }
 
 // PropertyName reverses WireName after PropertyDecoder, ignoring live properties.

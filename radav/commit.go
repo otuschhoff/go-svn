@@ -178,7 +178,7 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	resource, err := resolveURL(editor.session.url, editor.session.info.MeResource)
+	resource, err := resolveURL(editor.session.stubBase(), editor.session.info.MeResource)
 	if err != nil {
 		return err
 	}
@@ -199,11 +199,11 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	if transactionName == "" || rootStub == "" || txnStub == "" {
 		return malformed("POST did not return usable transaction information")
 	}
-	txnRoot, err := resolveURL(editor.session.url, rootStub)
+	txnRoot, err := resolveURL(editor.session.stubBase(), rootStub)
 	if err != nil {
 		return err
 	}
-	txn, err := resolveURL(editor.session.url, txnStub)
+	txn, err := resolveURL(editor.session.stubBase(), txnStub)
 	if err != nil {
 		return err
 	}
@@ -344,7 +344,7 @@ func (directory *commitDir) OpenDirectory(_ context.Context, name string, revisi
 
 func validDAVPropertyName(name string) error {
 	wire := davxml.WireName(name)
-	if name == "" || !davxml.ValidPropertyTag(wire.Local) {
+	if !davxml.ValidPropertyTag(name) || !davxml.ValidPropertyTag(wire.Local) {
 		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid property name %q", name))
 	}
 	return nil

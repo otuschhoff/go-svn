@@ -119,7 +119,7 @@ func (session *Session) repositoryRevisionURL(ctx context.Context, revision svn.
 		}
 		return appendURLPath(collection, name), discovered, nil
 	}
-	stub, err := resolveURL(session.url, session.info.RevRootStub)
+	stub, err := resolveURL(session.stubBase(), session.info.RevRootStub)
 	if err != nil {
 		return "", svn.InvalidRevnum, err
 	}
@@ -171,7 +171,7 @@ func (session *Session) revisionPropURL(ctx context.Context, revision svn.Revnum
 		_, baseline, _, err := session.legacyRevisionResources(ctx, revision)
 		return baseline, err
 	}
-	stub, err := resolveURL(session.url, session.info.RevStub)
+	stub, err := resolveURL(session.stubBase(), session.info.RevStub)
 	if err != nil {
 		return "", err
 	}
@@ -215,7 +215,7 @@ func (session *Session) legacyLatestRevision(ctx context.Context) (svn.Revnum, e
 
 func (session *Session) reportResource(ctx context.Context) (string, error) {
 	if session.info.MeResource != "" {
-		return resolveURL(session.url, session.info.MeResource)
+		return resolveURL(session.stubBase(), session.info.MeResource)
 	}
 	return session.legacyVCC(ctx)
 }

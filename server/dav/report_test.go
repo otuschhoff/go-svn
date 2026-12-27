@@ -127,6 +127,8 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 		`<C:svn__svn_colon__1bad>v</C:svn__svn_colon__1bad>` +
 		`<C:svn__svn_esc_c__1bad>v2</C:svn__svn_esc_c__1bad>` +
 		`<default__svn_esc_c__prop xmlns="http://subversion.tigris.org/xmlns/custom/">v3</default__svn_esc_c__prop>` +
+		`<C:foo::bar>double-colon</C:foo::bar>` +
+		`<C:foo:1bar>colon-digit</C:foo:1bar>` +
 		`<S:foo__svn_esc_c__bar>svn-lit</S:foo__svn_esc_c__bar>` +
 		`<S:foo:bar>svn-colon</S:foo:bar>` +
 		`</D:prop></D:set></D:propertyupdate>`
@@ -189,6 +191,37 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 		if gotProps[k] != wantVal {
 			t.Fatalf("explicit PROPFIND prop[%q] = %q, want %q (all=%v)", k, gotProps[k], wantVal, gotProps)
 		}
+	}
+
+	// Verify allprop PROPFIND also preserves stored Subversion property names
+	// such as "foo::bar" and "foo:1bar" without dropping them.
+	allpropReq := httptest.NewRequest("PROPFIND", "/basic/!svn/txn/"+txnName, strings.NewReader(`<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`))
+	allpropReq.Header.Set("Depth", "0")
+	allpropReq.Header.Set("Content-Type", "text/xml; charset=utf-8")
+	allpropResp := httptest.NewRecorder()
+	h.ServeHTTP(allpropResp, allpropReq)
+	if allpropResp.Code != http.StatusMultiStatus {
+		t.Fatalf("allprop PROPFIND status = %d, want 207", allpropResp.Code)
+	}
+	var allpropDoc struct {
+		Prop struct {
+			Items []struct {
+				XMLName xml.Name
+				Text    string `xml:",chardata"`
+			} `xml:",any"`
+		} `xml:"response>propstat>prop"`
+	}
+	if err := davxml.PropertyDecoder(allpropResp.Body.Bytes()).Decode(&allpropDoc); err != nil {
+		t.Fatalf("decode allprop PROPFIND response: %v\nbody:\n%s", err, allpropResp.Body.String())
+	}
+	allpropMap := make(map[string]string, len(allpropDoc.Prop.Items))
+	for _, item := range allpropDoc.Prop.Items {
+		if name := davxml.PropertyName(item.XMLName); name != "" {
+			allpropMap[name] = item.Text
+		}
+	}
+	if allpropMap["foo::bar"] != "double-colon" || allpropMap["foo:1bar"] != "colon-digit" {
+		t.Fatalf("allprop PROPFIND omitted multi-colon Subversion properties: %v", allpropMap)
 	}
 
 	// 4) Explicit PROPFIND requesting missing properties in non-SVN/non-Custom
