@@ -2,6 +2,7 @@ package wc
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -430,4 +431,110 @@ func TestWorkQueueRemoveUnderFileBlockedAncestorAndSymlink(t *testing.T) {
 			t.Fatalf("symlink victim = %q, want preserved", got)
 		}
 	}
+}
+
+func TestWorkQueueConcurrentHandlesSerializeReplay(t *testing.T) {
+	t.Parallel()
+	const moveCount = 16
+
+	t.Run("two_RunWorkQueue_handles", func(t *testing.T) {
+		t.Parallel()
+		db1 := createTestWorkingCopy(t)
+		defer testutil.Close(t, db1)
+		ctx := t.Context()
+
+		db2, err := Open(ctx, db1.RootPath(), Options{Writable: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer testutil.Close(t, db2)
+
+		// FileMoveWork fails if executed twice because the source disappears
+		// on the first move, directly exposing any concurrent prefetch race.
+		for i := range moveCount {
+			src := fmt.Sprintf("src-%d.txt", i)
+			dst := fmt.Sprintf("dst-%d.txt", i)
+			if err = os.WriteFile(filepath.Join(db1.RootPath(), src), []byte(dst), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = db1.Enqueue(ctx, FileMoveWork(src, dst)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		for _, handle := range []*Database{db1, db2} {
+			go func(h *Database) {
+				<-start
+				errs <- h.RunWorkQueue(ctx)
+			}(handle)
+		}
+		close(start)
+		for range 2 {
+			if runErr := <-errs; runErr != nil {
+				t.Fatalf("concurrent RunWorkQueue error = %v, want nil", runErr)
+			}
+		}
+		for i := range moveCount {
+			dst := fmt.Sprintf("dst-%d.txt", i)
+			if got := string(testutil.ReadFile(t, filepath.Join(db1.RootPath(), dst))); got != dst {
+				t.Fatalf("%s = %q, want %q", dst, got, dst)
+			}
+		}
+		var queued int
+		if err = db1.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 0 {
+			t.Fatalf("WORK_QUEUE count after concurrent replay = (%d, %v), want (0, nil)", queued, err)
+		}
+	})
+
+	t.Run("runWorkEntries_vs_RunWorkQueue", func(t *testing.T) {
+		t.Parallel()
+		db1 := createTestWorkingCopy(t)
+		defer testutil.Close(t, db1)
+		ctx := t.Context()
+
+		db2, err := Open(ctx, db1.RootPath(), Options{Writable: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer testutil.Close(t, db2)
+
+		ids := make([]int64, 0, moveCount)
+		for i := range moveCount {
+			src := fmt.Sprintf("scoped-src-%d.txt", i)
+			dst := fmt.Sprintf("scoped-dst-%d.txt", i)
+			if err = os.WriteFile(filepath.Join(db1.RootPath(), src), []byte(dst), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			id, enqErr := db1.Enqueue(ctx, FileMoveWork(src, dst))
+			if enqErr != nil {
+				t.Fatal(enqErr)
+			}
+			ids = append(ids, id)
+		}
+
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		go func() {
+			<-start
+			errs <- db1.runWorkEntries(ctx, ids)
+		}()
+		go func() {
+			<-start
+			errs <- db2.RunWorkQueue(ctx)
+		}()
+		close(start)
+		for range 2 {
+			if runErr := <-errs; runErr != nil {
+				t.Fatalf("concurrent runWorkEntries/RunWorkQueue error = %v, want nil", runErr)
+			}
+		}
+		for i := range moveCount {
+			dst := fmt.Sprintf("scoped-dst-%d.txt", i)
+			if got := string(testutil.ReadFile(t, filepath.Join(db1.RootPath(), dst))); got != dst {
+				t.Fatalf("%s = %q, want %q", dst, got, dst)
+			}
+		}
+	})
 }

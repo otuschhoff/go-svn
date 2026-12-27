@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -147,7 +148,7 @@ func (e *externalCommits) selected(path string) bool {
 }
 
 func (e *externalCommits) commit(ctx context.Context, path string) error {
-	if _, err := os.Stat(filepath.Join(path, ".svn", "wc.db")); errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(path, ".svn", "wc.db")); errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("check external working copy: %w", err)

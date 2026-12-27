@@ -370,7 +370,7 @@ func TestRemoveFileExternalWorkQueueRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = db.detachFileExternalMetadata(ctx, ext.LocalPath, workItems); err != nil {
+		if _, err = db.detachFileExternalMetadata(ctx, ext.LocalPath, workItems); err != nil {
 			t.Fatal(err)
 		}
 		if err = db.RunWorkQueue(ctx); err != nil {
@@ -385,6 +385,70 @@ func TestRemoveFileExternalWorkQueueRecovery(t *testing.T) {
 		var queued int
 		if err = db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 0 {
 			t.Fatalf("WORK_QUEUE count after replay = (%d, %v), want (0, nil)", queued, err)
+		}
+	})
+
+	t.Run("remove_file_external_replays_only_its_own_work_items", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		vendorDir := filepath.Join(db.RootPath(), "vendor")
+		targetPath := filepath.Join(vendorDir, "ext.txt")
+		if err := os.MkdirAll(vendorDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(targetPath, []byte("ext\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		otherFile := filepath.Join(db.RootPath(), "other-subtree.txt")
+		if err := os.WriteFile(otherFile, []byte("other\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{
+			`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+			`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'vendor/ext.txt',0,'vendor',1,'a/ext.txt',1,'normal','file',1,4)`,
+		} {
+			if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		// Seed a WORK_QUEUE item owned by another disjoint subtree lock.
+		otherID, err := db.Enqueue(ctx, FileRemoveWork("other-subtree.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ext := External{
+			LocalPath:           "vendor/ext.txt",
+			ParentPath:          "vendor",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeFile,
+			DefinitionPath:      "",
+			DefinitionReposPath: "a/ext.txt",
+		}
+		if err = db.RegisterExternal(ctx, ext); err != nil {
+			t.Fatal(err)
+		}
+
+		// RemoveExternal must replay only its own work items and leave the
+		// disjoint subtree's WORK_QUEUE item and file untouched.
+		if err = db.RemoveExternal(ctx, ext, true); err != nil {
+			t.Fatalf("RemoveExternal = %v, want nil", err)
+		}
+		if _, statErr := os.Stat(targetPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("vendor/ext.txt still exists: %v", statErr)
+		}
+		if _, statErr := os.Stat(vendorDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("empty parent dir vendor still exists: %v", statErr)
+		}
+		if got := string(testutil.ReadFile(t, otherFile)); got != "other\n" {
+			t.Fatalf("other-subtree.txt = %q, want preserved", got)
+		}
+		var remaining int
+		if err = db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE WHERE id = ?`, otherID).Scan(&remaining); err != nil || remaining != 1 {
+			t.Fatalf("other WORK_QUEUE item count = (%d, %v), want (1, nil)", remaining, err)
 		}
 	})
 }

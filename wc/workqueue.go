@@ -50,6 +50,11 @@ const (
 	workQueueBatchSize      = 256
 	workQueueBatchInitCap   = 32
 	workQueueBatchSavepoint = "SAVEPOINT workqueue_batch"
+	// Deleting a negative INTEGER PRIMARY KEY dirties no pages while acquiring
+	// SQLite's RESERVED write lock before reading WORK_QUEUE (honoring
+	// busy_timeout since no SHARED lock is held yet, and nesting cleanly when
+	// an outer transaction such as updateEditor's BEGIN IMMEDIATE is active).
+	workQueueBatchWriteLock = "DELETE FROM WORK_QUEUE WHERE id = -1"
 	workQueueBatchRollback  = "ROLLBACK TO SAVEPOINT workqueue_batch"
 	workQueueBatchRelease   = "RELEASE SAVEPOINT workqueue_batch"
 
@@ -193,10 +198,11 @@ func (database *Database) nextWorkQueueBatch(ctx context.Context) ([]workQueueEn
 	return batch, nil
 }
 
-// runWorkQueue replays WORK_QUEUE items in batches inside SQLite transactions so
-// large checkouts/commits avoid two autocommitted journal fsyncs per file.
-// Completed items in a batch are committed even if a later item fails so the
-// failing item stays at the head of WORK_QUEUE for crash-safe replay.
+// runWorkQueue replays WORK_QUEUE items in batches inside write-locked SQLite
+// savepoints so large checkouts/commits avoid two autocommitted journal fsyncs
+// per file and concurrent handles/processes cannot prefetch or execute the same
+// items twice. Completed items in a batch are committed even if a later item
+// fails so the failing item stays at the head of WORK_QUEUE for crash-safe replay.
 func (database *Database) runWorkQueue(ctx context.Context) error {
 	if database == nil || database.sql == nil {
 		return svn.ErrIncorrectParams
@@ -213,24 +219,83 @@ func (database *Database) runWorkQueue(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		batch, err := database.nextWorkQueueBatch(ctx)
-		if err != nil || len(batch) == 0 {
-			return err
-		}
-		if err := database.runWorkQueueBatch(ctx, deleteStmt, batch); err != nil {
+		more, err := database.runNextWorkQueueBatch(ctx, deleteStmt)
+		if err != nil || !more {
 			return err
 		}
 	}
 }
 
-func (database *Database) runWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt, batch []workQueueEntry) error {
+func (database *Database) beginWorkQueueBatch(ctx context.Context) error {
 	// SAVEPOINT starts a transaction when called standalone and nests safely
 	// when a caller already holds an outer transaction on the single connection.
 	if _, err := database.sql.ExecContext(ctx, workQueueBatchSavepoint); err != nil {
 		return fmt.Errorf("begin work queue batch: %w", err)
 	}
+	if _, err := database.sql.ExecContext(ctx, workQueueBatchWriteLock); err != nil {
+		noCancel := withoutCancel(ctx)
+		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRollback)
+		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRelease)
+		return fmt.Errorf("lock work queue batch: %w", err)
+	}
+	return nil
+}
+
+func (database *Database) runNextWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt) (bool, error) {
+	if err := database.beginWorkQueueBatch(ctx); err != nil {
+		return false, err
+	}
+	batch, err := database.nextWorkQueueBatch(ctx)
+	if err != nil || len(batch) == 0 {
+		return false, database.finishWorkQueueBatch(ctx, 0, err)
+	}
+	completed, runErr := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
+	return true, database.finishWorkQueueBatch(ctx, completed, runErr)
+}
+
+// runWorkEntries replays only the caller-owned WORK_QUEUE row IDs inside a
+// write-locked savepoint, avoiding draining or racing with WORK_QUEUE items
+// belonging to disjoint subtree locks in the same working copy.
+func (database *Database) runWorkEntries(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if !database.writable {
+		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
+	}
+	deleteStmt, err := database.prepare(ctx, stmtWorkQueueDelete)
+	if err != nil {
+		return err
+	}
+	if err = database.beginWorkQueueBatch(ctx); err != nil {
+		return err
+	}
+	batch, err := database.loadWorkQueueEntries(ctx, ids)
+	if err != nil || len(batch) == 0 {
+		return database.finishWorkQueueBatch(ctx, 0, err)
+	}
 	completed, runErr := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
 	return database.finishWorkQueueBatch(ctx, completed, runErr)
+}
+
+func (database *Database) loadWorkQueueEntries(ctx context.Context, ids []int64) ([]workQueueEntry, error) {
+	batch := make([]workQueueEntry, 0, len(ids))
+	for _, id := range ids {
+		var data []byte
+		err := database.sql.QueryRowContext(ctx, `SELECT work FROM WORK_QUEUE WHERE id = ?`, id).Scan(&data)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read work item %d: %w", id, err)
+		}
+		batch = append(batch, workQueueEntry{id: id, data: data})
+	}
+	return batch, nil
 }
 
 func (database *Database) finishWorkQueueBatch(ctx context.Context, completed int, runErr error) error {

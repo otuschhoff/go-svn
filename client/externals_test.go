@@ -1491,9 +1491,12 @@ func TestProbingCallersSkipExternalUnderFileAncestor(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Probing callers (copy, relocate, commit --include-externals on an
-	// unrelated target) must skip the absent external under the file ancestor
-	// rather than aborting inside ExternalPath.
+	// Probing callers (status, copy, relocate, and root commit --include-externals)
+	// must treat ENOTDIR under the regular-file ancestor as an absent external
+	// rather than aborting (matching Apache svn 1.15.0).
+	if _, err = instance.Status(ctx, working, svn.Revision{}, wc.StatusOptions{Depth: svn.DepthInfinity}, func(*wc.Status) error { return nil }); err != nil {
+		t.Fatalf("Status with file-blocked external parent = %v, want nil", err)
+	}
 	if err = instance.Copy(ctx, filepath.Join(working, "d"), filepath.Join(working, "d-copy")); err != nil {
 		t.Fatalf("Copy with file-blocked external parent = %v, want nil", err)
 	}
@@ -1503,12 +1506,12 @@ func TestProbingCallersSkipExternalUnderFileAncestor(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(working, "note.txt"), []byte("two\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = instance.Commit(ctx, filepath.Join(working, "note.txt"), wc.CommitOptions{
+	if _, err = instance.Commit(ctx, working, wc.CommitOptions{
 		Depth:              svn.DepthInfinity,
 		IncludeExternals:   true,
 		RevisionProperties: svn.Props{"svn:log": []byte("r2")},
 	}); err != nil {
-		t.Fatalf("Commit --include-externals on sibling target = %v, want nil", err)
+		t.Fatalf("root Commit --include-externals with file-blocked external parent = %v, want nil", err)
 	}
 }
 

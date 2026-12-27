@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/internal/svnutf"
@@ -280,14 +281,14 @@ func (run *statusRun) external(ctx context.Context, base string, ext wc.External
 
 func isWorkingCopyRoot(name string) (bool, error) {
 	stat, err := os.Lstat(name)
-	if errors.Is(err, os.ErrNotExist) || err == nil && !stat.IsDir() {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || err == nil && !stat.IsDir() {
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("stat external %s: %w", name, err)
 	}
 	_, err = os.Stat(filepath.Join(name, wcAdminDirName, wcDBFileName))
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return false, nil
 	}
 	if err != nil {

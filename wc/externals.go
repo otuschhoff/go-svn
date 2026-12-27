@@ -461,10 +461,10 @@ func (database *Database) walkExternalPath(local string) (externalPathWalk, erro
 
 // ExternalPath resolves and validates an external's WC-relative path, rejecting
 // symlinks, working-copy metadata segments, and invalid filenames. Regular-file
-// ancestors still return the validated full path so probing callers (copy,
-// relocate, include-externals commit) skip absent externals instead of
-// aborting; creation and update callers enforce directory-ancestor checks when
-// materializing the external.
+// ancestors still return the validated full path; probing callers (status,
+// copy, relocate, upgrade, include-externals commit) treat os.ErrNotExist and
+// syscall.ENOTDIR as absent externals instead of aborting, while creation and
+// update callers enforce directory-ancestor checks when materializing it.
 func (database *Database) ExternalPath(local string) (string, error) {
 	walk, err := database.walkExternalPath(local)
 	if err != nil {
@@ -724,11 +724,12 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 			return false, err
 		}
 	}
-	if err := database.detachFileExternalMetadata(ctx, external.LocalPath, workItems); err != nil {
+	workIDs, err := database.detachFileExternalMetadata(ctx, external.LocalPath, workItems)
+	if err != nil {
 		return false, err
 	}
-	if len(workItems) > 0 {
-		if err := database.runWorkQueue(withoutCancel(ctx)); err != nil {
+	if len(workIDs) > 0 {
+		if err := database.runWorkEntries(withoutCancel(ctx), workIDs); err != nil {
 			return false, errors.Join(ErrExternalDetached, err)
 		}
 	}
@@ -798,36 +799,46 @@ func (database *Database) hasEnclosingExternalWC(parent, defPath string) bool {
 	return false
 }
 
-func (database *Database) detachFileExternalMetadata(ctx context.Context, localPath string, workItems [][]byte) error {
+func (database *Database) detachFileExternalMetadata(ctx context.Context, localPath string, workItems [][]byte) ([]int64, error) {
 	tx, err := database.sql.BeginTx(ctx, nil)
 	if err != nil {
-		return sqlTargetError("begin file external removal", localPath, err)
+		return nil, sqlTargetError("begin file external removal", localPath, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	var hasFileExternal bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES WHERE wc_id=? AND local_relpath=? AND file_external=1)`, database.wcID, localPath).Scan(&hasFileExternal); err != nil {
-		return sqlTargetError("check file external node", localPath, err)
+		return nil, sqlTargetError("check file external node", localPath, err)
 	}
 	if hasFileExternal {
 		if _, err = tx.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, localPath); err != nil {
-			return sqlTargetError("delete changes of file external", localPath, err)
+			return nil, sqlTargetError("delete changes of file external", localPath, err)
 		}
 		if _, err = tx.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND (file_external=1 OR (op_depth>0 AND presence='base-deleted'))`, database.wcID, localPath); err != nil {
-			return sqlTargetError("delete file external node", localPath, err)
+			return nil, sqlTargetError("delete file external node", localPath, err)
 		}
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, localPath); err != nil {
-		return sqlTargetError("delete external registration", localPath, err)
+		return nil, sqlTargetError("delete external registration", localPath, err)
 	}
+	workIDs := make([]int64, 0, len(workItems))
 	for _, workData := range workItems {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES (?)`, workData); err != nil {
-			return sqlTargetError("enqueue file external removal", localPath, err)
+		res, execErr := tx.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES (?)`, workData)
+		if execErr != nil {
+			return nil, sqlTargetError("enqueue file external removal", localPath, execErr)
 		}
+		id, idErr := res.LastInsertId()
+		if idErr != nil {
+			return nil, sqlTargetError("read file external removal work id", localPath, idErr)
+		}
+		workIDs = append(workIDs, id)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
+		return nil, ctxErr
 	}
-	return sqlTargetError("commit file external removal", localPath, tx.Commit())
+	if err = tx.Commit(); err != nil {
+		return nil, sqlTargetError("commit file external removal", localPath, err)
+	}
+	return workIDs, nil
 }
 
 // removeEmptyParents prunes empty parent directories from the external up

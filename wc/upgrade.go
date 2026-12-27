@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/ra"
@@ -184,7 +185,7 @@ func (db *Database) upgradeExternal(ctx context.Context, ext External, legacy bo
 		return err
 	}
 	_, err = os.Lstat(filepath.Join(dir, ".svn"))
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil
 	}
 	if err != nil {
