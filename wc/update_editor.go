@@ -832,33 +832,48 @@ func (directory *updateDirectory) childInfo(ctx context.Context, name string) (*
 	return directory.editor.database.Info(ctx, directory.editor.localPath(name))
 }
 
+// lowestLayer selects the lowest local layer of a node and its descendants.
+// The bounds use the primary key: this runs once for each incoming deletion.
+const lowestLayer = `s.wc_id=? AND (s.local_relpath=? OR s.local_relpath>? AND s.local_relpath<?)
+ AND s.op_depth=(SELECT MIN(w.op_depth) FROM NODES w WHERE w.wc_id=s.wc_id AND w.local_relpath=s.local_relpath AND w.op_depth>0)`
+
 // deleteShadowed removes the delete markers that hid a BASE node, but not those that hide a copy.
 //
 // Ported from subversion/libsvn_wc/wc_db.c (1.15.0): db_retract_parent_delete.
 func (editor *updateEditor) deleteShadowed(ctx context.Context, name, relpath string, kind svn.NodeKind) error {
 	db := editor.database
-	// The bounds use the primary key: this runs once for each incoming deletion.
-	const lowest = `s.wc_id=? AND (s.local_relpath=? OR s.local_relpath>? AND s.local_relpath<?)
- AND s.op_depth=(SELECT MIN(w.op_depth) FROM NODES w WHERE w.wc_id=s.wc_id AND w.local_relpath=s.local_relpath AND w.op_depth>0)`
 	args := []any{db.wcID, relpath, relpath + "/", relpath + "0"} // '0' follows '/'
-	var moved bool
-	if err := db.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES s WHERE s.moved_to IS NOT NULL AND `+lowest+`)`, args...).Scan(&moved); err != nil {
-		return sqlTargetError("read moves from", relpath, err)
+	moves, err := db.movesFrom(ctx, relpath, args)
+	if err != nil {
+		return err
 	}
-	if moved { // A move from here becomes a copy.
-		if _, err := db.sql.ExecContext(ctx, `UPDATE NODES SET moved_here=NULL WHERE moved_here=1 AND EXISTS (SELECT 1 FROM NODES s WHERE `+lowest+`
- AND s.wc_id=NODES.wc_id AND NODES.op_depth=length(s.moved_to)-length(replace(s.moved_to,'/',''))+1
- AND substr(NODES.local_relpath||'/',1,length(s.moved_to)+1)=s.moved_to||'/')`, args...); err != nil {
-			return sqlTargetError("clear moves from", relpath, err)
-		}
-		if _, err := db.sql.ExecContext(ctx, `UPDATE NODES AS s SET moved_to=NULL WHERE s.moved_to IS NOT NULL AND `+lowest, args...); err != nil {
-			return sqlTargetError("clear moves from", relpath, err)
+	for _, move := range moves { // A move from here becomes a copy.
+		if err := db.breakUpdateMove(ctx, move[0], move[1]); err != nil {
+			return err
 		}
 	}
-	if _, err := db.sql.ExecContext(ctx, `DELETE FROM NODES AS s WHERE s.presence='base-deleted' AND `+lowest, args...); err != nil {
+	if _, err := db.sql.ExecContext(ctx, `DELETE FROM NODES AS s WHERE s.presence='base-deleted' AND `+lowestLayer, args...); err != nil {
 		return sqlTargetError("clear local delete markers under", relpath, err)
 	}
 	return editor.closeShadow(ctx, name, kind, 'D', 0)
+}
+
+// movesFrom returns the source and destination of each move in lowestLayer. It releases the query before the caller writes.
+func (database *Database) movesFrom(ctx context.Context, relpath string, args []any) ([][2]string, error) {
+	rows, err := database.sql.QueryContext(ctx, `SELECT s.local_relpath,s.moved_to FROM NODES s WHERE s.moved_to IS NOT NULL AND `+lowestLayer, args...)
+	if err != nil {
+		return nil, sqlTargetError("read moves from", relpath, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var moves [][2]string
+	for rows.Next() {
+		var move [2]string
+		if err := rows.Scan(&move[0], &move[1]); err != nil {
+			return nil, sqlTargetError("scan move from", relpath, err)
+		}
+		moves = append(moves, move)
+	}
+	return moves, sqlTargetError("read moves from", relpath, rows.Err())
 }
 
 func (directory *updateDirectory) prepareDelete(ctx context.Context, name, relpath string, info *Info) (string, error) {

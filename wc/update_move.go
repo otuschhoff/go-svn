@@ -202,7 +202,8 @@ func (db *Database) applyMovedUpdate(ctx context.Context, victim *Info, breakMov
 
 // breakUpdateMove clears the source last, so that an interrupted resolution finds the move again.
 func (db *Database) breakUpdateMove(ctx context.Context, src, dst string) error {
-	_, err := db.sql.ExecContext(ctx, "UPDATE NODES SET moved_here=NULL WHERE wc_id=? AND op_depth=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')", db.wcID, relpathDepth(dst), dst, descendantPattern(dst))
+	// The bounds use the primary key, which LIKE cannot: an update can break many moves. '0' follows '/'.
+	_, err := db.sql.ExecContext(ctx, "UPDATE NODES SET moved_here=NULL WHERE wc_id=? AND op_depth=? AND (local_relpath=? OR local_relpath>? AND local_relpath<?)", db.wcID, relpathDepth(dst), dst, dst+"/", dst+"0")
 	if err != nil {
 		return sqlTargetError("clear move destination", dst, err)
 	}

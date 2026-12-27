@@ -175,3 +175,29 @@ func TestUpdateBelowDeletedDirectory(t *testing.T) {
 		t.Errorf("deleted folder of the copy: %v", statErr)
 	}
 }
+
+// Only the moves whose source goes away become copies. The expected output is that of svn 1.15.0.
+func TestUpdateBreaksMovesBelowDeletedDirectory(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	url := repo.URL()
+	runCLI(t, "mkdir", "--parents", "-mx", url+"/h/i/f", url+"/h/i/j/x", url+"/z/x", url+"/out")
+	runCLI(t, "co", url, "w")
+	runCLI(t, "mv", "w/h/i/f", "w/out/f")
+	runCLI(t, "mv", "w/h/i/j", "w/out/j")
+	runCLI(t, "mv", "w/z", "w/out/j0")
+	runCLI(t, "rm", "w/h")
+	runCLI(t, "rm", "-mx", url+"/h/i/f", url+"/h/i/j")
+	want := "Updating 'w/h/i':\n   D w/h/i/f\n   D w/h/i/j\n   U w/h/i\n   U w/h\nUpdated to revision 2.\n"
+	if got := filepath.ToSlash(runCLI(t, "up", "w/h/i")); got != want {
+		t.Errorf("update:\n%s\nwant:\n%s", got, want)
+	}
+	want = "D       w/h\nA  +    w/out/f\nA  +    w/out/j\nA  +    w/out/j0\n        > moved from w/z\nD       w/z\n        > moved to w/out/j0\n"
+	if got := filepath.ToSlash(runCLI(t, "st", "w")); got != want {
+		t.Errorf("status:\n%s\nwant:\n%s", got, want)
+	}
+}
