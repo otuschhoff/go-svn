@@ -261,28 +261,110 @@ func (w challenge) WriteHeader(n int) {
 	w.ResponseWriter.WriteHeader(n)
 }
 
-type passwordReloader struct {
-	filePath    string
+// fileReloader hot-reloads an operator-configured file at most once per
+// passwordReloadInterval using a RWMutex fast path, coalescing concurrent
+// refreshes under refreshMu and comparing SHA-256 content digests so same-size,
+// same-mtime rotations take effect while unchanged files preserve cached state.
+type fileReloader[T any] struct {
 	refreshMu   sync.Mutex
 	mu          sync.RWMutex
 	digest      [sha256.Size]byte
+	hasValue    bool
 	lastChecked time.Time
-	verify      func(string, string) bool
+	value       T
+}
+
+func (r *fileReloader[T]) load(filePath, kind, plural string, parse func([]byte, [sha256.Size]byte) (T, error)) (T, bool) {
+	now := time.Now()
+	r.mu.RLock()
+	val, ok := r.value, r.hasValue
+	stale := r.lastChecked.IsZero() || now.Sub(r.lastChecked) >= passwordReloadInterval
+	r.mu.RUnlock()
+	if stale {
+		return r.refresh(now, filePath, kind, plural, parse)
+	}
+	return val, ok
+}
+
+func (r *fileReloader[T]) refresh(now time.Time, filePath, kind, plural string, parse func([]byte, [sha256.Size]byte) (T, error)) (T, bool) {
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+
+	r.mu.RLock()
+	curVal, curDigest, hasVal := r.value, r.digest, r.hasValue
+	fresh := !r.lastChecked.IsZero() && now.Sub(r.lastChecked) < passwordReloadInterval
+	r.mu.RUnlock()
+	if fresh {
+		return curVal, hasVal
+	}
+
+	bufPtr, sum, err := readBoundedFileDigest(filePath)
+	if err != nil {
+		logReloadFailure(kind, plural, err)
+		r.mu.Lock()
+		r.lastChecked = now
+		val, ok := r.value, r.hasValue
+		r.mu.Unlock()
+		return val, ok
+	}
+	defer releaseHTTPDBuf(bufPtr)
+
+	if hasVal && sum == curDigest {
+		r.mu.Lock()
+		r.lastChecked = now
+		r.mu.Unlock()
+		return curVal, true
+	}
+	next, err := parse(*bufPtr, sum)
+	if err != nil {
+		logReloadFailure(kind, plural, err)
+		r.mu.Lock()
+		r.lastChecked = now
+		val, ok := r.value, r.hasValue
+		r.mu.Unlock()
+		return val, ok
+	}
+	r.mu.Lock()
+	r.digest = sum
+	r.value = next
+	r.hasValue = true
+	r.lastChecked = now
+	r.mu.Unlock()
+	return next, true
+}
+
+func logReloadFailure(kind, plural string, err error) {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	b := []byte(msg)
+	for i, c := range b {
+		if c < ' ' || c == 0x7f {
+			b[i] = '?'
+		}
+	}
+	log.Printf("%s file not reloaded, the previous %s stay valid: %s", kind, plural, string(b))
+}
+
+type passwordReloader struct {
+	filePath string
+	reloader fileReloader[func(string, string) bool]
 }
 
 func (r *passwordReloader) check(name, password string) bool {
-	now := time.Now()
-	r.mu.RLock()
-	fn := r.verify
-	stale := now.Sub(r.lastChecked) >= passwordReloadInterval
-	r.mu.RUnlock()
-	if stale {
-		fn = r.refresh(now)
+	if r == nil {
+		return false
 	}
-	if fn == nil {
+	fn, ok := r.reloader.load(r.filePath, "password", "passwords", parseHTPasswdVerifier)
+	if !ok || fn == nil {
 		return false
 	}
 	return fn(name, password)
+}
+
+func parseHTPasswdVerifier(data []byte, _ [sha256.Size]byte) (func(string, string) bool, error) {
+	return userdb.HTPasswdFile(string(data)), nil
 }
 
 const (
@@ -300,15 +382,6 @@ var httpdReadPool = sync.Pool{
 	},
 }
 
-func acquireHTTPDBuf() *[]byte {
-	if bufPtr, ok := httpdReadPool.Get().(*[]byte); ok && bufPtr != nil {
-		*bufPtr = (*bufPtr)[:0]
-		return bufPtr
-	}
-	buf := make([]byte, 0, minPooledHTTPDBytes)
-	return &buf
-}
-
 func releaseHTTPDBuf(bufPtr *[]byte) {
 	if bufPtr == nil || cap(*bufPtr) == 0 || cap(*bufPtr) > maxPooledHTTPDBytes {
 		return
@@ -318,7 +391,14 @@ func releaseHTTPDBuf(bufPtr *[]byte) {
 }
 
 func readPooledHTTPDBuf(r io.Reader, sizeHint int64, maxBytes int) (*[]byte, error) {
-	bufPtr := acquireHTTPDBuf()
+	var bufPtr *[]byte
+	if pooled, ok := httpdReadPool.Get().(*[]byte); ok && pooled != nil {
+		*pooled = (*pooled)[:0]
+		bufPtr = pooled
+	} else {
+		fresh := make([]byte, 0, minPooledHTTPDBytes)
+		bufPtr = &fresh
+	}
 	b := (*bufPtr)[:0]
 	if sizeHint > 0 && sizeHint <= int64(maxBytes) {
 		if want := int(sizeHint) + 1; cap(b) < want {
@@ -393,57 +473,15 @@ func readBoundedFileDigest(path string) (*[]byte, [sha256.Size]byte, error) {
 	return bufPtr, sha256.Sum256(data), nil
 }
 
-// readBoundedConfigFile reads an operator-configured file up to maxHTTPDConfigBytes.
+// readBoundedConfigFile reads a static operator-configured file up to
+// maxHTTPDConfigBytes without computing an unused SHA-256 digest or copying
+// through httpdReadPool.
 func readBoundedConfigFile(path, label string) ([]byte, error) {
-	bufPtr, _, err := readBoundedFileDigest(path)
+	data, err := readBoundedRawFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", label, err)
 	}
-	out := append([]byte(nil), (*bufPtr)...)
-	releaseHTTPDBuf(bufPtr)
-	return out, nil
-}
-
-// refresh re-reads the htpasswd file at most once per passwordReloadInterval
-// outside r.mu (coalescing overlapping refreshes via refreshMu) and compares
-// its SHA-256 digest so same-size, same-mtime bcrypt rotations are detected
-// while unchanged files preserve their positive authCache.
-func (r *passwordReloader) refresh(now time.Time) func(string, string) bool {
-	r.refreshMu.Lock()
-	defer r.refreshMu.Unlock()
-
-	r.mu.RLock()
-	curVerify, curDigest := r.verify, r.digest
-	fresh := now.Sub(r.lastChecked) < passwordReloadInterval
-	r.mu.RUnlock()
-	if fresh && curVerify != nil {
-		return curVerify
-	}
-
-	bufPtr, sum, err := readBoundedFileDigest(r.filePath)
-	if err != nil {
-		log.Printf("password file not reloaded, the previous passwords stay valid: %v", err)
-		r.mu.Lock()
-		r.lastChecked = now
-		fn := r.verify
-		r.mu.Unlock()
-		return fn
-	}
-	defer releaseHTTPDBuf(bufPtr)
-
-	if sum == curDigest && curVerify != nil {
-		r.mu.Lock()
-		r.lastChecked = now
-		r.mu.Unlock()
-		return curVerify
-	}
-	next := userdb.HTPasswdFile(string(*bufPtr))
-	r.mu.Lock()
-	r.digest = sum
-	r.verify = next
-	r.lastChecked = now
-	r.mu.Unlock()
-	return next
+	return data, nil
 }
 
 // reloadingVerifier loads filePath once and hot-reloads it at most once per
@@ -457,10 +495,13 @@ func reloadingVerifier(filePath string) (string, func(string, string) bool, erro
 	initial := string(*bufPtr)
 	releaseHTTPDBuf(bufPtr)
 	reloader := &passwordReloader{
-		filePath:    filePath,
-		digest:      sum,
-		lastChecked: time.Now(),
-		verify:      userdb.HTPasswdFile(initial),
+		filePath: filePath,
+		reloader: fileReloader[func(string, string) bool]{
+			digest:      sum,
+			hasValue:    true,
+			lastChecked: time.Now(),
+			value:       userdb.HTPasswdFile(initial),
+		},
 	}
 	return initial, reloader.check, nil
 }

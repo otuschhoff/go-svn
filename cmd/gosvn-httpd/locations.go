@@ -7,13 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/server/dav"
@@ -153,71 +150,20 @@ const (
 )
 
 type groupReloader struct {
-	filePath    string
-	refreshMu   sync.Mutex
-	mu          sync.RWMutex
-	digest      [sha256.Size]byte
-	hasDigest   bool
-	lastChecked time.Time
-	groups      map[string]map[string]struct{}
+	filePath string
+	reloader fileReloader[map[string]map[string]struct{}]
 }
 
 func (g *groupReloader) member(group, user string) bool {
-	now := time.Now()
-	g.mu.RLock()
-	current := g.groups
-	stale := now.Sub(g.lastChecked) >= passwordReloadInterval
-	g.mu.RUnlock()
-	if stale {
-		current = g.refresh(now)
+	if g == nil || group == "" || user == "" {
+		return false
 	}
-	_, ok := current[group][user]
-	return ok
-}
-
-func (g *groupReloader) refresh(now time.Time) map[string]map[string]struct{} {
-	g.refreshMu.Lock()
-	defer g.refreshMu.Unlock()
-
-	g.mu.RLock()
-	curGroups, curDigest, hasDigest := g.groups, g.digest, g.hasDigest
-	fresh := now.Sub(g.lastChecked) < passwordReloadInterval
-	g.mu.RUnlock()
-	if fresh {
-		return curGroups
+	current, ok := g.reloader.load(g.filePath, "group", "groups", parseCachedGroupFile)
+	if !ok {
+		return false
 	}
-
-	bufPtr, sum, err := readBoundedFileDigest(g.filePath)
-	if err != nil {
-		log.Printf("group file not reloaded, the previous groups stay valid: %v", err)
-		g.mu.Lock()
-		g.lastChecked = now
-		g.mu.Unlock()
-		return curGroups
-	}
-	defer releaseHTTPDBuf(bufPtr)
-
-	if hasDigest && sum == curDigest {
-		g.mu.Lock()
-		g.lastChecked = now
-		g.mu.Unlock()
-		return curGroups
-	}
-	loaded, err := parseCachedGroupFile(*bufPtr, sum)
-	if err != nil {
-		log.Printf("group file not reloaded, the previous groups stay valid: %v", err)
-		g.mu.Lock()
-		g.lastChecked = now
-		g.mu.Unlock()
-		return curGroups
-	}
-	g.mu.Lock()
-	g.digest = sum
-	g.hasDigest = true
-	g.groups = loaded
-	g.lastChecked = now
-	g.mu.Unlock()
-	return loaded
+	_, found := current[group][user]
+	return found
 }
 
 //nolint:gochecknoglobals // process-wide bounded SHA-256-keyed LRU cache for Apache group files
@@ -234,30 +180,7 @@ func loadParsedGroupFile(file string) (map[string]map[string]struct{}, error) {
 
 func parseCachedGroupFile(data []byte, digest [sha256.Size]byte) (map[string]map[string]struct{}, error) {
 	return parsedGroupFiles.Do(digest, maxGroupCacheBudget, func() (map[string]map[string]struct{}, int, error) {
-		parsed := make(map[string]map[string]struct{})
-		cost := groupEntryBaseCost + len(data)
-		for line := range bytes.Lines(data) {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) == 0 || trimmed[0] == '#' {
-				continue
-			}
-			name, users, ok := bytes.Cut(trimmed, []byte(":"))
-			if !ok {
-				continue
-			}
-			key := string(bytes.TrimSpace(name))
-			set := parsed[key]
-			if set == nil {
-				set = make(map[string]struct{})
-				parsed[key] = set
-				cost += groupMapEntryCost + len(key)
-			}
-			for u := range bytes.FieldsSeq(users) {
-				set[string(u)] = struct{}{}
-				cost += groupMemberCost
-			}
-		}
-		return parsed, min(cost, maxGroupCacheBudget), nil
+		return parseApacheGroupBytes(data)
 	})
 }
 
