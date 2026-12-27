@@ -480,7 +480,6 @@ func TestMirrorSyncWithOversizedRevPropNamesOverDAVAndFile(t *testing.T) {
 		dstRepo, err := repos.Create(ctx, dstDir, repos.CreateOptions{})
 		check(t, err)
 		defer testutil.Close(t, dstRepo)
-		testutil.InstallAcceptingHook(t, dstDir, "pre-revprop-change")
 
 		srcURL, err := svnpath.DirentToFileURL(srcDir)
 		check(t, err)
@@ -490,7 +489,10 @@ func TestMirrorSyncWithOversizedRevPropNamesOverDAVAndFile(t *testing.T) {
 		fileSrc, _, err := ra.Open(ctx, srcURL, nil)
 		check(t, err)
 		defer testutil.Close(t, fileSrc)
-		fileDst, _, err := ra.Open(ctx, dstURL, nil)
+		// Disable external OS pre-revprop-change process spawning here because
+		// Windows cmd.exe caps command lines at 8,191 characters when passing a
+		// 64 KiB property name as argv[4] to pre-revprop-change.bat.
+		fileDst, err := ralocal.NewSession(dstRepo.WithRevpropHooks(false, false), dstURL, dstURL)
 		check(t, err)
 		defer testutil.Close(t, fileDst)
 

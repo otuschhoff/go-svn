@@ -189,12 +189,14 @@ func splitURLPrefix(raw string) (string, string, bool, bool) {
 	if colon := strings.IndexByte(raw, ':'); colon > 0 && isValidSimpleScheme(raw[:colon]) {
 		return splitValidSchemePrefix(raw, colon)
 	}
-	sep := strings.Index(raw, urlSchemeSep)
-	if sep < 0 {
-		return "", "", false, false
+	if sep := strings.Index(raw, ":/"); sep >= 0 {
+		slashes := len(raw[sep+1:]) - len(strings.TrimLeft(raw[sep+1:], "/"))
+		return raw[:sep+1+slashes], raw[sep+1+slashes:], false, true
 	}
-	end := sep + len(urlSchemeSep)
-	return raw[:end], raw[end:], false, true
+	if colon := strings.IndexByte(raw, ':'); colon > 0 && strings.IndexByte(raw[:colon], '/') < 0 {
+		return raw[:colon+1], raw[colon+1:], false, true
+	}
+	return "", "", false, false
 }
 
 // RedactURL masks any ":password@" userinfo in a raw URL string so credentials
@@ -205,9 +207,11 @@ func splitURLPrefix(raw string) (string, string, bool, bool) {
 // so query or fragment parameters containing ":" and "@" (such as
 // "http://example.com?x=a:b@c" or "http://[::1]?x=a:b@c") are preserved
 // unmodified with zero heap allocations when no password is present in
-// authority. Malformed URLs rejected by url.Parse (for example unencoded "/",
-// "?", "#", or whitespace inside userinfo before "@") conservatively mask from
-// the first ":" through the last "@".
+// authority. Malformed URLs rejected by url.Parse that contain "@" (for example
+// unencoded "/", "?", "#", or whitespace inside userinfo before "@")
+// conservatively mask from the first ":" through the last "@", while
+// untruncated URLs without "@" (such as invalid ports like
+// "http://127.0.0.1:abc/x") are preserved for Apache Subversion E170000 parity.
 func RedactURL(raw string) string {
 	prefix, rest, hasAuthority, malformedScheme := splitURLPrefix(raw)
 	if malformedScheme {
@@ -259,19 +263,20 @@ func redactMalformedRest(prefix, rest, raw string) string {
 }
 
 func redactSplitAuthority(subject, beforeTrunc string, malformed bool) (string, bool) {
+	suffix := subject[len(beforeTrunc):]
+	suffixHasAt := strings.IndexByte(suffix, '@') >= 0
 	prefix, rest, hasAuth, malformedScheme := splitURLPrefix(beforeTrunc)
 	if !hasAuth && !malformedScheme {
-		return "", false
+		return redactSchemelessSanitize(beforeTrunc, suffixHasAt)
 	}
 	malformed = malformed || malformedScheme
 	authPart, _, hasSlash := strings.Cut(rest, "/")
-	suffix := subject[len(beforeTrunc):]
 	// When truncation occurs inside a valid URL's authority (!hasSlash) or
 	// anywhere in a malformed URL, and the discarded suffix contains '@', any
 	// ':...' or '@...' in the retained portion (including across '/' on
 	// malformed input such as "https://alice:p@s3cr3t/part%zz?tail@host/repo")
 	// may belong to userinfo split before the real '@host'.
-	if (!hasSlash || malformed) && strings.IndexByte(suffix, '@') >= 0 {
+	if (!hasSlash || malformed) && suffixHasAt {
 		if delim := strings.IndexAny(rest, ":@"); delim >= 0 {
 			return prefix + rest[:delim+1] + "xxxxx", true
 		}
@@ -283,7 +288,7 @@ func redactSplitAuthority(subject, beforeTrunc string, malformed bool) (string, 
 	if strings.IndexByte(authPart, '@') >= 0 || !hasColon {
 		return "", false
 	}
-	if malformedScheme || (!hasSlash && malformed) || !isSimpleASCIIHostPort(authPart) {
+	if malformedScheme || (malformed && (!hasSlash || !isSimpleASCIIHostPort(authPart))) {
 		return prefix + user + ":xxxxx", true
 	}
 	return "", false
@@ -293,7 +298,7 @@ func redactMalformedBeforeTrunc(beforeTrunc string) (string, bool) {
 	trimmed := trimSurroundingSpace(beforeTrunc)
 	prefix, rest, hasAuth, malformedScheme := splitURLPrefix(trimmed)
 	if !hasAuth && !malformedScheme {
-		return "", false
+		return redactSchemelessSanitize(trimmed, false)
 	}
 	if strings.IndexByte(rest, '@') >= 0 {
 		return redactMalformedRest(prefix, rest, trimmed), true
@@ -302,6 +307,23 @@ func redactMalformedBeforeTrunc(beforeTrunc string) (string, bool) {
 	user, _, hasColon := strings.Cut(authPart, ":")
 	if hasColon && (malformedScheme || !hasSlash || !isSimpleASCIIHostPort(authPart)) {
 		return prefix + user + ":xxxxx", true
+	}
+	return "", false
+}
+
+func redactSchemelessSanitize(trimmed string, suffixHasAt bool) (string, bool) {
+	if _, _, hasAuth, malformedScheme := splitURLPrefix(trimmed); hasAuth || malformedScheme {
+		return "", false
+	}
+	colon := strings.IndexByte(trimmed, ':')
+	if colon <= 0 || strings.IndexByte(trimmed[:colon], '/') >= 0 {
+		return "", false
+	}
+	if suffixHasAt {
+		return trimmed[:colon] + ":xxxxx", true
+	}
+	if at := strings.LastIndexByte(trimmed, '@'); at > colon {
+		return trimmed[:colon] + redactedPasswordMask + trimmed[at+1:], true
 	}
 	return "", false
 }
@@ -397,7 +419,7 @@ func SanitizeURL(raw string) string {
 	idx := indexSanitizeTrunc(subject)
 	hasSpace := len(subject) != len(raw) || hasWhitespace(subject)
 	if idx < 0 && !hasSpace {
-		return trimSurroundingSpace(RedactURL(subject))
+		return sanitizeUntruncatedURL(subject)
 	}
 	malformed := hasSpace || isMalformedRawURL(raw)
 	beforeTrunc := subject
@@ -410,6 +432,15 @@ func SanitizeURL(raw string) string {
 		return masked
 	}
 	return trimSurroundingSpace(RedactURL(beforeTrunc))
+}
+
+func sanitizeUntruncatedURL(subject string) string {
+	if !strings.HasPrefix(subject, urlAuthorityPrefix) && !strings.Contains(subject, urlSchemeSep) {
+		if masked, ok := redactSchemelessSanitize(subject, false); ok {
+			return masked
+		}
+	}
+	return trimSurroundingSpace(RedactURL(subject))
 }
 
 // Open selects a registered factory for rawURL and returns its session and

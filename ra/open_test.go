@@ -156,6 +156,14 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 		"unknown:/alice:" + secret + "@example.com/repo",
 		"http:///alice:" + secret + "@example.com/repo?token=" + qSecret,
 		"https:///alice:" + secret + "@example.com/repo#" + fSecret,
+		"https :/alice:" + secret + "@example.test/repo",
+		"http?:/alice:" + secret + "@example.test/repo",
+		"http/bad:/alice:" + secret + "@example.test/repo",
+		"1http:/alice:" + secret + "@example.test/repo",
+		":/alice:" + secret + "@example.test/repo",
+		"https :alice:" + secret + "@example.test/repo",
+		"1http:alice:" + secret + "@example.test/repo",
+		"alice:" + secret + "@example.test/repo",
 		"https://alice:" + secret + "/part?tail@example.com/repo",
 		"file:///tmp/repo?token=" + qSecret,
 		"file:///tmp/repo#" + fSecret,
@@ -379,6 +387,64 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 		{
 			raw:  "https:\\\\alice:" + pw + "@example.com/repo",
 			want: "https:\\\\alice:xxxxx@example.com/repo",
+		},
+		{
+			raw:  "https :/alice:" + pw + "@example.test/repo",
+			want: "https :/alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "http?:/alice:" + pw + "@example.test/repo?tok=" + qSec,
+			want: "http",
+		},
+		{
+			raw:  "http!:/alice:" + pw + "@example.test/repo?tok=" + qSec,
+			want: "http!:/alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "http/bad:/alice:" + pw + "@example.test/repo",
+			want: "http/bad:/alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "1http:/alice:" + pw + "@example.test/repo",
+			want: "1http:/alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  ":/alice:" + pw + "@example.test/repo",
+			want: ":/alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "https :alice:" + pw + "@example.test/repo",
+			want: "https :alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "1http:alice:" + pw + "@example.test/repo",
+			want: "1http:alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "alice:" + pw + "@example.test/repo",
+			want: "alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "alice:1234?rest@example.test/repo",
+			want: "alice:xxxxx",
+		},
+		{
+			// Untruncated invalid-port URLs without '@' must be preserved verbatim
+			// to match Apache Subversion CLI E170000 diagnostics (cmd/gosvn TestConnectErrors).
+			raw:  "http://127.0.0.1:abc/x",
+			want: "http://127.0.0.1:abc/x",
+		},
+		{
+			raw:  "https://example.com:8080/repo%zz",
+			want: "https://example.com:8080/repo%zz",
+		},
+		{
+			raw:  "http://[fe80::1%25eth0]:8080/repo?tok=" + qSec,
+			want: "http://[fe80::1%25eth0]:8080/repo",
+		},
+		{
+			raw:  "http://münich.example:8080/repo?tok=" + qSec,
+			want: "http://münich.example:8080/repo",
 		},
 		{
 			raw:  "https://alice:p@" + pw + "/part@host/repo?q=%zz",
