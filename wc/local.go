@@ -1005,14 +1005,14 @@ func (database *Database) deleteWithNotify(ctx context.Context, targetPath strin
 	if err = database.checkDeleteTarget(ctx, info, relpath, targetPath); err != nil {
 		return err
 	}
-	if !options.Force && !options.KeepLocal {
-		if err = database.checkDeleteSafe(ctx, targetPath); err != nil {
-			return err
-		}
-	}
 	keepItem := options.KeepLocal
 	if !keepItem && !moved {
 		if keepItem, err = database.keepsOtherKind(info); err != nil {
+			return err
+		}
+	}
+	if !options.Force && !options.KeepLocal {
+		if err = database.checkDeleteSafe(ctx, targetPath); err != nil {
 			return err
 		}
 	}
@@ -1020,7 +1020,7 @@ func (database *Database) deleteWithNotify(ctx context.Context, targetPath strin
 		return nil
 	}
 	if info.Schedule == ScheduleDelete {
-		return removeWorkingPath(targetPath, keepItem)
+		return removeWorkingPath(info.Path, keepItem)
 	}
 	if err = database.resolveDeleteConflicts(ctx, relpath); err != nil {
 		return err
@@ -1037,7 +1037,7 @@ func (database *Database) keepsOtherKind(info *Info) (bool, error) {
 	}
 	stat, err := os.Lstat(info.Path)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-		return false, nil
+		return true, nil // Nothing to remove.
 	}
 	if err != nil {
 		return false, fmt.Errorf("inspect %s: %w", info.Path, err)
@@ -1137,14 +1137,14 @@ func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpa
  AND NOT EXISTS (SELECT 1 FROM NODES n WHERE n.wc_id=ACTUAL_NODE.wc_id AND n.local_relpath=ACTUAL_NODE.local_relpath)`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
 		return sqlTargetError("clear changelists of", relpath, err)
 	}
-	if err := removeWorkingPath(targetPath, keepItem); err != nil {
+	rootPath := filepath.Join(database.wcRoot, filepath.FromSlash(relpath)) // targetPath may have ".." after a symlink.
+	if err := removeWorkingPath(rootPath, keepItem); err != nil {
 		return err
 	}
 	if fn == nil {
 		return nil
 	}
 	fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: targetPath})
-	rootPath := filepath.Join(database.wcRoot, filepath.FromSlash(relpath))
 	for _, p := range deleted {
 		if p != rootPath {
 			fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: p})

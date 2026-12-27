@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/otuschhoff/go-svn/repos"
 )
@@ -84,4 +86,67 @@ func TestDeleteKeepsItemOfOtherKind(t *testing.T) {
 		t.Error("rm through the symlink of a deleted directory succeeded")
 	}
 	read("w/e/u", "mine\n")
+}
+
+func TestDeleteBelowItemOfOtherKind(t *testing.T) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	must(err)
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	runCLI(t, "co", repo.URL(), "w")
+	write := func(name, text string) {
+		t.Helper()
+		must(os.MkdirAll(filepath.Dir(name), 0o700))
+		must(os.WriteFile(name, []byte(text), 0o600))
+	}
+	for _, name := range []string{"w/c", "w/d/f", "w/d/g", "w/e/f"} {
+		write(name, "aaa\n")
+	}
+	runCLI(t, "add", "w/c", "w/d", "w/e")
+	runCLI(t, "ci", "-mx", "w")
+
+	must(os.RemoveAll("w/d"))
+	write("w/d", "mine\n")
+	runCLI(t, "rm", "--force", "w/d/f", "w/d/g")
+	runCLI(t, "rm", "--force", "w/d", "w/d/f")
+	if data, err := os.ReadFile("w/d"); err != nil || string(data) != "mine\n" {
+		t.Errorf("w/d: %q, %v", data, err)
+	}
+
+	// The refused rm must not save the size and time of the file outside as those of the text base.
+	write("outside/f", "aaa\n")
+	write("outside/sub/x", "")
+	write("outside/c", "mine\n")
+	stamp := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	must(os.Chtimes("outside/f", stamp, stamp))
+	must(os.RemoveAll("w/e"))
+	if err := os.Symlink(filepath.Join("..", "outside"), "w/e"); err != nil {
+		t.Skip(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"rm", "w/e/f"}, nil, &stdout, &stderr); code == 0 {
+		t.Error("rm through a symlink succeeded")
+	}
+	must(os.Remove("w/e"))
+	write("w/e/f", "bbb\n")
+	must(os.Chtimes("w/e/f", stamp, stamp))
+	if out := runCLI(t, "st", "w/e"); !strings.HasPrefix(out, "M ") {
+		t.Errorf("modified file: status %q", out)
+	}
+
+	must(os.RemoveAll("w/e"))
+	must(os.Symlink(filepath.Join("..", "outside", "sub"), "w/e"))
+	runCLI(t, "rm", "--force", "w/e/../c")
+	if _, err := os.Lstat("w/c"); !os.IsNotExist(err) {
+		t.Errorf("w/c: %v", err)
+	}
+	if _, err := os.Lstat("outside/c"); err != nil {
+		t.Error(err)
+	}
 }
