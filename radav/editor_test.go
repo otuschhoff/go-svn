@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -441,5 +442,118 @@ func TestSkeltaNilWindowHandlerDrainsCleanly(t *testing.T) {
 	svndiffBuf.WriteString("SVN\x00")
 	if err := streamSvndiffDelta(ctx, strings.NewReader(svndiffBuf.String()), nil); err != nil {
 		t.Fatalf("streamSvndiffDelta(nil): %v", err)
+	}
+}
+
+//nolint:gosec // G101: synthetic URL token fixtures verifying skelta href error sanitization
+func TestSkeltaCheckedInHrefConfinementSingleAndBatched(t *testing.T) {
+	t.Parallel()
+	const (
+		qSecret = "skelta-query-s3cr3t"
+		fSecret = "skelta-frag-s3cr3t"
+		pSecret = "skelta-pass-s3cr3t"
+	)
+	var (
+		reportBody     atomic.Value
+		outsideRepoGET atomic.Int64
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodOptions:
+			w.Header().Set("SVN-Repository-Root", "/repo")
+			w.Header().Set("SVN-Repository-UUID", "uuid")
+			w.Header().Set("SVN-Youngest-Rev", "4")
+			w.Header().Set("SVN-Rev-Root-Stub", "/repo/!svn/rvr")
+			w.Header().Set("SVN-Me-Resource", "/repo/!svn/me")
+		case r.Method == "REPORT" && r.URL.Path == "/repo/!svn/me":
+			w.Header().Set("Content-Type", contentXML)
+			_, _ = io.WriteString(w, reportBody.Load().(string))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repo/"):
+			_, _ = io.WriteString(w, "confined-ok")
+		default:
+			outsideRepoGET.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "leaked-private-data")
+		}
+	}))
+	defer srv.Close()
+
+	session := openTestSession(t, srv.URL+"/repo/trunk")
+
+	for _, badHref := range []string{
+		"/repo/../../private",
+		"/repo/%2e%2e/%2e%2e/private",
+		"/repo/%2E%2E/private",
+		"/repo/trunk/../secret",
+		"../../private",
+		"../trunk/secret",
+		"/repo%2F../private",
+		"/repo%2fcontent",
+		"/repo//content",
+		"/private",
+		"/repo-other/secret",
+		srv.URL + "/private",
+		"/repo/!svn/rvr/4/trunk/f?token=" + qSecret + "#" + fSecret,
+		"/repo/!svn/rvr/4/trunk/f?",
+		"/repo/!svn/rvr/4/trunk/f#",
+		strings.Replace(srv.URL, "http://", "http://alice:"+pSecret+"@", 1) + "/repo/../../private?tok=" + qSecret,
+	} {
+		// 1) Single-file skelta fetch (DoUpdate).
+		reportBody.Store(`<S:update-report xmlns:S="svn:" xmlns:D="DAV:"><S:open-directory rev="1"><S:add-file name="f1"><D:checked-in><D:href>` + badHref + `</D:href></D:checked-in></S:add-file></S:open-directory></S:update-report>`)
+		rep, err := session.DoUpdate(t.Context(), 4, "", svn.DepthInfinity, false, false, &recordingDAVEditor{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = rep.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, "")
+		singleErr := rep.FinishReport(t.Context())
+		if !errors.Is(singleErr, svn.ErrRAIllegalURL) {
+			t.Fatalf("single skelta badHref=%q err = %v, want ErrRAIllegalURL", badHref, singleErr)
+		}
+		if strings.Contains(singleErr.Error(), qSecret) || strings.Contains(singleErr.Error(), fSecret) || strings.Contains(singleErr.Error(), pSecret) {
+			t.Fatalf("single skelta badHref=%q leaked secret in error: %v", badHref, singleErr)
+		}
+
+		// 2) Batched parallel skelta prefetch (DoDiff with multiple queued files).
+		reportBody.Store(`<S:update-report xmlns:S="svn:" xmlns:D="DAV:"><S:open-directory rev="1">` +
+			`<S:add-file name="ok1"><D:checked-in><D:href>/repo/!svn/rvr/4/trunk/ok1</D:href></D:checked-in></S:add-file>` +
+			`<S:add-file name="bad"><D:checked-in><D:href>` + badHref + `</D:href></D:checked-in></S:add-file>` +
+			`<S:add-file name="ok2"><D:checked-in><D:href>/repo/!svn/rvr/4/trunk/ok2</D:href></D:checked-in></S:add-file>` +
+			`</S:open-directory></S:update-report>`)
+		diffRep, err := session.DoDiff(t.Context(), 4, "", svn.DepthInfinity, true, true, srv.URL+"/repo/trunk", &recordingDAVEditor{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = diffRep.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, "")
+		batchErr := diffRep.FinishReport(t.Context())
+		if !errors.Is(batchErr, svn.ErrRAIllegalURL) {
+			t.Fatalf("batched skelta badHref=%q err = %v, want ErrRAIllegalURL", badHref, batchErr)
+		}
+		if strings.Contains(batchErr.Error(), qSecret) || strings.Contains(batchErr.Error(), fSecret) || strings.Contains(batchErr.Error(), pSecret) {
+			t.Fatalf("batched skelta badHref=%q leaked secret in error: %v", badHref, batchErr)
+		}
+		if got := outsideRepoGET.Load(); got != 0 {
+			t.Fatalf("badHref=%q triggered %d requests outside /repo", badHref, got)
+		}
+	}
+
+	// Valid DAV collection hrefs (including repository-root /repo/!svn/rvr/... above
+	// session subpath /repo/trunk, percent-encoded '?'/'#'/' ', and relative hrefs)
+	// must continue to succeed in both single and batched fetches.
+	reportBody.Store(`<S:update-report xmlns:S="svn:" xmlns:D="DAV:"><S:open-directory rev="1">` +
+		`<S:add-file name="special"><D:checked-in><D:href>/repo/!svn/rvr/4/dir/file%20%231%3F.txt</D:href></D:checked-in></S:add-file>` +
+		`<S:add-file name="rel"><D:checked-in><D:href>!svn/rvr/4/trunk/rel.txt</D:href></D:checked-in></S:add-file>` +
+		`</S:open-directory></S:update-report>`)
+	ed := &recordingDAVEditor{}
+	diffRep, err := session.DoDiff(t.Context(), 4, "", svn.DepthInfinity, true, true, srv.URL+"/repo/trunk", ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = diffRep.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, "")
+	if finishErr := diffRep.FinishReport(t.Context()); finishErr != nil {
+		t.Fatalf("valid confined skelta batch failed: %v", finishErr)
+	}
+	if outsideRepoGET.Load() != 0 {
+		t.Fatalf("valid skelta batch hit %d outside paths", outsideRepoGET.Load())
 	}
 }

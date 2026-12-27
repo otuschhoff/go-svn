@@ -2,13 +2,16 @@ package radav
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -86,5 +89,121 @@ func TestHTTPv1BaselineDiscovery(t *testing.T) {
 	}
 	if got := rootPropfinds.Load(); got != 1 {
 		t.Fatalf("HTTPv1 root PROPFIND count = %d, want 1 (cached VCC)", got)
+	}
+}
+
+func TestHTTPv1SubpathDiscoveryAndHrefConfinement(t *testing.T) {
+	t.Parallel()
+	var (
+		vccHref      atomic.Value
+		blnHref      atomic.Value
+		bcHref       atomic.Value
+		skeltaHref   atomic.Value
+		outsideHits  atomic.Int64
+		stubOverride atomic.Value
+	)
+	vccHref.Store("/repo/!svn/vcc/default")
+	blnHref.Store("/repo/!svn/bln/4")
+	bcHref.Store("/repo/!svn/bc/4/")
+	skeltaHref.Store("/repo/!svn/ver/4/trunk/f.txt")
+	stubOverride.Store("")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			if stub := stubOverride.Load().(string); stub != "" {
+				w.Header().Set("SVN-Repository-Root", "/repo")
+				w.Header().Set("SVN-Me-Resource", stub)
+				w.Header().Set("SVN-Rev-Root-Stub", "/repo/!svn/rvr")
+			}
+			return
+		}
+		if !strings.HasPrefix(r.URL.Path, "/repo") {
+			outsideHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		switch r.Method {
+		case "PROPFIND":
+			w.Header().Set("Content-Type", contentXML)
+			w.WriteHeader(http.StatusMultiStatus)
+			switch r.URL.Path {
+			case "/repo/trunk":
+				_, _ = io.WriteString(w, multistatusXML(propResponseXML("/repo/trunk",
+					`<D:version-controlled-configuration><D:href>`+vccHref.Load().(string)+`</D:href></D:version-controlled-configuration>`+
+						`<V:repository-uuid>v1-uuid</V:repository-uuid>`+
+						`<V:baseline-relative-path>trunk</V:baseline-relative-path>`)))
+			case "/repo/!svn/vcc/default":
+				if r.Header.Get("Label") != "" {
+					_, _ = io.WriteString(w, multistatusXML(propResponseXML(blnHref.Load().(string),
+						`<D:version-name>4</D:version-name><D:baseline-collection><D:href>`+bcHref.Load().(string)+`</D:href></D:baseline-collection>`)))
+					return
+				}
+				_, _ = io.WriteString(w, multistatusXML(propResponseXML(r.URL.Path, `<D:checked-in><D:href>`+blnHref.Load().(string)+`</D:href></D:checked-in>`)))
+			case "/repo/!svn/bln/4":
+				_, _ = io.WriteString(w, multistatusXML(propResponseXML(r.URL.Path, `<D:version-name>4</D:version-name>`)))
+			}
+		case "REPORT":
+			w.Header().Set("Content-Type", contentXML)
+			_, _ = io.WriteString(w, `<S:update-report xmlns:S="svn:" xmlns:D="DAV:"><S:open-directory rev="1"><S:add-file name="f.txt"><D:checked-in><D:href>`+skeltaHref.Load().(string)+`</D:href></D:checked-in></S:add-file></S:open-directory></S:update-report>`)
+		case http.MethodGet:
+			_, _ = io.WriteString(w, "v1-data")
+		}
+	}))
+	defer srv.Close()
+
+	// 1) Advertised HTTPv2 stub escaping SVN-Repository-Root (/repo vs /private) must fail at open time.
+	for _, badStub := range []string{"/private/!svn/me", "/repo/../../private"} {
+		stubOverride.Store(badStub)
+		if _, _, err := openSession(t.Context(), mustURL(t, srv.URL+"/repo/trunk"), &ra.Callbacks{}); !errors.Is(err, svn.ErrRAIllegalURL) {
+			t.Fatalf("out-of-root stub %q err = %v, want ErrRAIllegalURL", badStub, err)
+		}
+	}
+	stubOverride.Store("")
+
+	// 2) Valid HTTPv1 subpath session (/repo/trunk -> discovered root /repo) allows /repo/!svn/ver/... skelta GETs,
+	//    while rejecting /repo/../../private and /private.
+	sess := openTestSession(t, srv.URL+"/repo/trunk")
+	ed := &recordingDAVEditor{}
+	rep, err := sess.DoUpdate(t.Context(), 4, "", svn.DepthInfinity, false, false, ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rep.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, "")
+	if finishErr := rep.FinishReport(t.Context()); finishErr != nil {
+		t.Fatalf("valid HTTPv1 subpath skelta update failed: %v", finishErr)
+	}
+	for _, badSkelta := range []string{"/repo/../../private", "/private"} {
+		skeltaHref.Store(badSkelta)
+		rep, err = sess.DoUpdate(t.Context(), 4, "", svn.DepthInfinity, false, false, &recordingDAVEditor{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = rep.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, "")
+		if finishErr := rep.FinishReport(t.Context()); !errors.Is(finishErr, svn.ErrRAIllegalURL) {
+			t.Fatalf("HTTPv1 bad skelta %q err = %v, want ErrRAIllegalURL", badSkelta, finishErr)
+		}
+	}
+
+	// 3) Out-of-collection HTTPv1 VCC, checked-in baseline, and baseline-collection hrefs fail closed.
+	for _, badHref := range []string{"/repo/../../private", "/private"} {
+		blnHref.Store(badHref)
+		if _, revErr := sess.LatestRevision(t.Context()); !errors.Is(revErr, svn.ErrRAIllegalURL) {
+			t.Fatalf("HTTPv1 bad checked-in baseline %q err = %v, want ErrRAIllegalURL", badHref, revErr)
+		}
+		blnHref.Store("/repo/!svn/bln/4")
+		bcHref.Store(badHref)
+		if _, _, getErr := sess.GetFile(t.Context(), "f.txt", 4, io.Discard, false); !errors.Is(getErr, svn.ErrRAIllegalURL) {
+			t.Fatalf("HTTPv1 bad baseline-collection %q err = %v, want ErrRAIllegalURL", badHref, getErr)
+		}
+		bcHref.Store("/repo/!svn/bc/4/")
+		vccHref.Store(badHref)
+		badVCCSession := openTestSession(t, srv.URL+"/repo/trunk")
+		if _, vccErr := badVCCSession.LatestRevision(t.Context()); !errors.Is(vccErr, svn.ErrRAIllegalURL) {
+			t.Fatalf("HTTPv1 bad VCC %q err = %v, want ErrRAIllegalURL", badHref, vccErr)
+		}
+		vccHref.Store("/repo/!svn/vcc/default")
+	}
+	if got := outsideHits.Load(); got != 0 {
+		t.Fatalf("HTTPv1 confinement allowed %d requests outside /repo", got)
 	}
 }

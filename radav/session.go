@@ -114,40 +114,46 @@ func (session *Session) completeLegacyIdentity(ctx context.Context) error {
 	if len(responses) == 0 {
 		return malformed("legacy identity PROPFIND returned no responses")
 	}
-	if vcc, hasVCC := responseDAVHref(responses, "version-controlled-configuration"); hasVCC {
-		// Cache valid same-origin VCC URLs immediately; invalid cross-origin hrefs
-		// remain uncached so subsequent operations report ErrRAIllegalURL lazily.
-		if resolved, vccErr := resolveURL(ancestor, vcc); vccErr == nil {
-			session.legacyVCCURL.Store(&resolved)
-		}
-	}
 	properties := successfulProperties(responses[0])
 	if session.info.UUID == "" {
 		if value, ok := findProperty(properties, nsDAVSVN, "repository-uuid"); ok {
 			session.info.UUID = strings.TrimSpace(value.Text)
 		}
 	}
-	value, ok := findProperty(properties, nsDAVSVN, "baseline-relative-path")
-	if !ok {
-		return nil
+	if value, ok := findProperty(properties, nsDAVSVN, "baseline-relative-path"); ok {
+		rootURL, rootErr := deriveLegacyRepositoryRoot(ancestor, value.Text)
+		if rootErr != nil {
+			return rootErr
+		}
+		session.info.RepositoryRoot = rootURL
 	}
+	if vcc, hasVCC := responseDAVHref(responses, "version-controlled-configuration"); hasVCC {
+		// Cache valid confined VCC URLs immediately; invalid or out-of-collection
+		// hrefs remain uncached so subsequent operations report ErrRAIllegalURL lazily.
+		if resolved, vccErr := session.resolveRepositoryResource(ancestor, vcc); vccErr == nil {
+			session.legacyVCCURL.Store(&resolved)
+		}
+	}
+	return nil
+}
+
+func deriveLegacyRepositoryRoot(ancestor, rawRelative string) (string, error) {
 	parsed, parseErr := url.Parse(ancestor)
 	if parseErr != nil {
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid legacy repository ancestor %q", ra.SanitizeURL(ancestor)))
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid legacy repository ancestor %q", ra.SanitizeURL(ancestor)))
 	}
-	relative := strings.Trim(strings.TrimSpace(value.Text), "/")
+	relative := strings.Trim(strings.TrimSpace(rawRelative), "/")
 	rootPath := strings.TrimSuffix(path.Clean(parsed.Path), "/")
 	if relative != "" {
 		suffix := "/" + relative
 		if !strings.HasSuffix(rootPath, suffix) {
-			return malformed("baseline-relative-path %q does not match session URL", relative)
+			return "", malformed("baseline-relative-path %q does not match session URL", relative)
 		}
 		rootPath = strings.TrimSuffix(rootPath, suffix)
 	}
 	parsed.Path = rootPath
 	parsed.RawPath = ""
-	session.info.RepositoryRoot = parsed.String()
-	return nil
+	return parsed.String(), nil
 }
 
 // RedirectedURL is the final OPTIONS redirect destination, or empty if not redirected.
@@ -200,14 +206,14 @@ func illegalRepositoryURL(rawURL string) error {
 	return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", ra.SanitizeURL(rawURL)))
 }
 
-func (session *Session) repositoryRelpath(rawURL string) (string, error) {
+func confinedRelpath(rootURL, rawURL string) (string, error) {
 	// Reject raw '?' or '#' on both unparsed URLs because url.Parse drops a
 	// trailing empty '#' and leaves RawQuery empty on a trailing bare '?'.
-	if strings.ContainsAny(rawURL, "?#") || strings.ContainsAny(session.info.RepositoryRoot, "?#") {
+	if strings.ContainsAny(rawURL, "?#") || strings.ContainsAny(rootURL, "?#") {
 		return "", illegalRepositoryURL(rawURL)
 	}
 	parsed, err := url.Parse(rawURL)
-	root, rootErr := url.Parse(session.info.RepositoryRoot)
+	root, rootErr := url.Parse(rootURL)
 	if err != nil || rootErr != nil ||
 		canonicalOrigin(parsed) == "" || canonicalOrigin(parsed) != canonicalOrigin(root) ||
 		parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" ||
@@ -227,6 +233,37 @@ func (session *Session) repositoryRelpath(rawURL string) (string, error) {
 	default:
 		return "", illegalRepositoryURL(rawURL)
 	}
+}
+
+func (session *Session) repositoryRelpath(rawURL string) (string, error) {
+	return confinedRelpath(session.info.RepositoryRoot, rawURL)
+}
+
+// davCollectionRoot returns the advertised or discovered DAV repository root
+// collection URL, falling back to optionsURL or url on synthetic test sessions.
+func (session *Session) davCollectionRoot() string {
+	if session.info.RepositoryRoot != "" {
+		return session.info.RepositoryRoot
+	}
+	if session.optionsURL != "" {
+		return session.optionsURL
+	}
+	return session.url
+}
+
+// resolveRepositoryResource validates an untrusted DAV href or resource
+// reference before RFC 3986 resolution (rejecting raw "..", ".", "//", "%2F",
+// NUL, userinfo, query, and fragment components) and confines the resolved
+// resource to the session's advertised or discovered DAV collection.
+func (session *Session) resolveRepositoryResource(base, reference string) (string, error) {
+	resolved, err := resolveAdvertisedURL(base, reference)
+	if err != nil {
+		return "", err
+	}
+	if _, err := confinedRelpath(session.davCollectionRoot(), resolved); err != nil {
+		return "", illegalRepositoryURL(reference)
+	}
+	return resolved, nil
 }
 
 // stubBase returns the immutable discovery URL against which advertised DAV

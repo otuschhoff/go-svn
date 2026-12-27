@@ -191,7 +191,7 @@ func (session *Session) legacyLatestRevision(ctx context.Context) (svn.Revnum, e
 	if !ok {
 		return svn.InvalidRevnum, malformed("checked-in baseline is missing")
 	}
-	baseline, err = resolveURL(vcc, baseline)
+	baseline, err = session.resolveRepositoryResource(vcc, baseline)
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
@@ -232,7 +232,7 @@ func (session *Session) legacyVCC(ctx context.Context) (string, error) {
 	if !ok {
 		return "", malformed("version-controlled configuration is missing")
 	}
-	resolved, err := resolveURL(ancestor, vcc)
+	resolved, err := session.resolveRepositoryResource(ancestor, vcc)
 	if err != nil {
 		return "", err
 	}
@@ -254,7 +254,7 @@ func (session *Session) legacyRevisionResources(ctx context.Context, revision sv
 	if len(responses) == 0 {
 		return "", "", svn.InvalidRevnum, malformed("baseline PROPFIND returned no responses")
 	}
-	baseline, err := resolveURL(vcc, responses[0].Href)
+	baseline, err := session.resolveRepositoryResource(vcc, responses[0].Href)
 	if err != nil {
 		return "", "", svn.InvalidRevnum, err
 	}
@@ -262,7 +262,7 @@ func (session *Session) legacyRevisionResources(ctx context.Context, revision sv
 	if !ok {
 		return "", "", svn.InvalidRevnum, malformed("baseline collection is missing")
 	}
-	collection, err = resolveURL(baseline, collection)
+	collection, err = session.resolveRepositoryResource(baseline, collection)
 	if err != nil {
 		return "", "", svn.InvalidRevnum, err
 	}

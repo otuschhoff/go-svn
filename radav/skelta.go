@@ -68,7 +68,7 @@ func (session *Session) openDeltaResponse(ctx context.Context, href, deltaBase s
 	if href == "" {
 		return nil, malformed("fetch-file without href")
 	}
-	resource, err := resolveURL(session.url, href)
+	resource, err := session.resolveRepositoryResource(session.url, href)
 	if err != nil {
 		return nil, err
 	}

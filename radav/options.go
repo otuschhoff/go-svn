@@ -95,6 +95,9 @@ func (info *ServerInfo) resolveStubs(corrected string) error {
 		if stubErr != nil {
 			return stubErr
 		}
+		if _, confErr := confinedRelpath(info.RepositoryRoot, resolved); confErr != nil {
+			return illegalRepositoryURL(*stub)
+		}
 		*stub = resolved
 	}
 	return nil
