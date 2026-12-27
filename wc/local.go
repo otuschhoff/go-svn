@@ -1091,6 +1091,9 @@ func (database *Database) resolveDeleteConflicts(ctx context.Context, relpath st
 }
 
 func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpath string, kind svn.NodeKind, keepLocal bool, fn notify.Func) error {
+	if err := database.unregisterExternalsBelow(ctx, relpath, keepLocal); err != nil {
+		return err
+	}
 	var err error
 	var deleted []string
 	if fn != nil && kind == svn.NodeDir {
@@ -1126,6 +1129,18 @@ func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpa
 		}
 	}
 	return nil
+}
+
+// unregisterExternalsBelow forgets the externals of a deleted folder, but not the folders that stay on disk with keepDirs.
+// Otherwise a later update removes whatever is at their paths by then.
+//
+// Ported from subversion/libsvn_wc/wc_db.c (1.15.0): delete_node.
+func (database *Database) unregisterExternalsBelow(ctx context.Context, relpath string, keepDirs bool) error {
+	if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND op_depth=0 AND file_external IS NOT NULL`, database.wcID, descendantPattern(relpath)); err != nil {
+		return sqlTargetError("delete file externals under", relpath, err)
+	}
+	_, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND (kind<>'dir' OR NOT ?)`, database.wcID, descendantPattern(relpath), keepDirs)
+	return sqlTargetError("delete external registrations under", relpath, err)
 }
 
 func removeWorkingPath(name string, keepLocal bool) error {

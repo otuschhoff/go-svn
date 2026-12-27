@@ -201,3 +201,32 @@ func TestUpdateBreaksMovesBelowDeletedDirectory(t *testing.T) {
 		t.Errorf("status:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+// Deleting a folder forgets its externals at once, so a later update leaves alone what the user puts at their paths.
+func TestUpdateKeepsWorkingCopyAtDeletedExternal(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	url := repo.URL()
+	runCLI(t, "mkdir", "--parents", "-mx", url+"/p/h", url+"/plain", url+"/ext/d", url+"/mine/d")
+	runCLI(t, "co", url, "w")
+	runCLI(t, "ps", "svn:externals", "^/ext e", "w/p/h")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "w")
+	runCLI(t, "rm", "-mx", url+"/p/h")
+	runCLI(t, "rm", "--force", "w/p/h")
+	runCLI(t, "cp", "w/plain", "w/p/h")
+	runCLI(t, "up", "--depth", "immediates", "w/p")
+	runCLI(t, "co", url+"/mine", "w/p/h/e")
+	if got, want := runCLI(t, "up", "w"), "Updating 'w':\nAt revision 3.\n"; filepath.ToSlash(got) != want {
+		t.Errorf("update:\n%s\nwant:\n%s", got, want)
+	}
+	for _, name := range []string{".svn", "d"} {
+		if _, statErr := os.Stat(filepath.Join("w", "p", "h", "e", name)); statErr != nil {
+			t.Errorf("independent working copy: %v", statErr)
+		}
+	}
+}
