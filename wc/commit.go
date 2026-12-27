@@ -116,6 +116,9 @@ func (database *Database) CommitTargetsWith(ctx context.Context, connect func(co
 	if connect == nil {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "nil RA session connector")
 	}
+	if err := database.verifyNoWork(ctx); err != nil {
+		return nil, err
+	}
 	safeConnect := func(ctx context.Context) (ra.Session, error) {
 		session, err := connect(ctx)
 		if err != nil {
@@ -240,6 +243,9 @@ func (group *commitGroup) removeStagedFiles() {
 }
 
 func (group *commitGroup) harvest(ctx context.Context, connect func(context.Context) (ra.Session, error), plan *commitPlan, options CommitOptions, selected map[string]bool) error {
+	if err := group.db.verifyNoWork(ctx); err != nil {
+		return err
+	}
 	group.nodes = make(map[string]*commitNode)
 	for _, target := range group.paths {
 		_, err := group.db.InfoIncludingConflicts(ctx, target)

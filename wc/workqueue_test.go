@@ -1,6 +1,7 @@
 package wc
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
@@ -414,6 +416,68 @@ func TestWorkQueueRemoveUnderFileBlockedAncestorAndSymlink(t *testing.T) {
 		t.Fatalf(".svn/tmp/cleanup.tmp still exists after replay: %v", statErr)
 	}
 
+	// An empty directory replacing a detached file must NOT be deleted by a
+	// stale queued file-remove (matching Apache svn_io_remove_file2).
+	replacedByDir := filepath.Join(database.RootPath(), "replaced-by-dir")
+	if err := os.Mkdir(replacedByDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Enqueue(ctx, FileRemoveWork("replaced-by-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.RunWorkQueue(ctx); err != nil {
+		t.Fatalf("RunWorkQueue(file-remove on empty dir) = %v, want nil", err)
+	}
+	if stat, statErr := os.Lstat(replacedByDir); statErr != nil || !stat.IsDir() {
+		t.Fatalf("empty dir replacement at replaced-by-dir = (%v, %v), want preserved", stat, statErr)
+	}
+
+	// Queued file-remove and non-recursive dir-remove must respect ancestor
+	// working-copy boundaries (including replacement WCs rooted above an old
+	// defining directory) and never delete files or directories owned by another WC.
+	nestedRoot := filepath.Join(database.RootPath(), "nested")
+	nestedWC, err := Create(ctx, nestedRoot, CreateOptions{
+		RepositoryRoot: "file:///other-repo",
+		RepositoryUUID: "uuid-nested",
+		RepositoryPath: "nested",
+		Revision:       1,
+		Depth:          svn.DepthInfinity,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.Close(t, nestedWC)
+	nestedDir := filepath.Join(nestedRoot, "b", "sub")
+	nestedEmpty := filepath.Join(nestedRoot, "b", "empty")
+	if err = os.MkdirAll(nestedDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.MkdirAll(nestedEmpty, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	nestedFile := filepath.Join(nestedDir, "keep.txt")
+	if err = os.WriteFile(nestedFile, []byte("nested-wc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []*skel.Node{
+		FileRemoveWork("nested/b/sub/keep.txt"),
+		DirectoryRemoveWork("nested/b/empty", false),
+		DirectoryRemoveWork("nested", false),
+	} {
+		if _, err = database.Enqueue(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = database.RunWorkQueue(ctx); err != nil {
+		t.Fatalf("RunWorkQueue(nested WC boundary) = %v, want nil", err)
+	}
+	if got := string(testutil.ReadFile(t, nestedFile)); got != "nested-wc\n" {
+		t.Fatalf("nested WC file = %q, want preserved", got)
+	}
+	if stat, statErr := os.Stat(nestedEmpty); statErr != nil || !stat.IsDir() {
+		t.Fatalf("nested WC empty dir = (%v, %v), want preserved", stat, statErr)
+	}
+
 	// Symlink traversal must still be rejected during file-remove replay.
 	outside := t.TempDir()
 	victim := filepath.Join(outside, "victim.txt")
@@ -563,4 +627,44 @@ func TestWorkQueueConcurrentHandlesSerializeReplay(t *testing.T) {
 			t.Fatalf("neg-dst.txt = %q, want negative-id", got)
 		}
 	})
+}
+
+func TestAddAndCommitRejectNonEmptyWorkQueue(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	if _, err := db.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+		t.Fatal(err)
+	}
+	newFile := filepath.Join(db.RootPath(), "new.txt")
+	if err := os.WriteFile(newFile, []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Enqueue(ctx, FileRemoveWork("missing-stale.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Matching Apache svn 1.15.0 (E155037 / verify_no_work): Add and Commit
+	// must refuse to run while WORK_QUEUE has pending items from an interrupted
+	// operation, preventing a replacement from being added and committed before
+	// cleanup replays stale removals.
+	if err := db.Add(ctx, newFile, AddOptions{}); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("Add(non-empty WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
+	}
+	if _, err := db.CommitTargetsWith(ctx, func(context.Context) (ra.Session, error) {
+		t.Fatal("commit connector must not be called while WORK_QUEUE is non-empty")
+		return nil, nil
+	}, []string{db.RootPath()}, CommitOptions{}); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("CommitTargetsWith(non-empty WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
+	}
+
+	// Once WORK_QUEUE is drained, Add succeeds cleanly.
+	if err := db.RunWorkQueue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Add(ctx, newFile, AddOptions{}); err != nil {
+		t.Fatalf("Add after RunWorkQueue = %v, want nil", err)
+	}
 }

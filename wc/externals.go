@@ -613,7 +613,11 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	// Retire EXTERNALS before destructive detachment on disk so a SQLite
 	// failure can never leave a persisted EXTERNALS row after nested .svn has
 	// already been removed (which would let a later update delete an
-	// independent replacement WC at the same path).
+	// independent replacement WC at the same path). WC-NG format 31/32 has no
+	// separate pending-removal table, so pre-detachment retirement is the
+	// fail-safe ordering across the SQLite/filesystem boundary (a mid-removal
+	// crash leaves an unversioned directory on disk rather than a stale row
+	// that could later destroy a replacement WC).
 	if _, err = database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath); err != nil {
 		return sqlTargetError("delete external registration", external.LocalPath, err)
 	}
@@ -781,7 +785,7 @@ func (database *Database) buildFileExternalRemovalWork(ctx context.Context, exte
 		}
 		parent = walk.deepestDir
 	}
-	if parent == "" || !svnpath.RelpathIsAncestor(external.DefinitionPath, parent) || database.hasEnclosingExternalWC(parent, external.DefinitionPath) {
+	if parent == "" || !svnpath.RelpathIsAncestor(external.DefinitionPath, parent) || database.hasEnclosingExternalWC(parent) {
 		return items, nil
 	}
 	for dir := parent; dir != ""; dir = svnpath.RelpathDirname(dir) {
@@ -804,8 +808,8 @@ func (database *Database) buildFileExternalRemovalWork(ctx context.Context, exte
 	return items, nil
 }
 
-func (database *Database) hasEnclosingExternalWC(parent, defPath string) bool {
-	for dir := parent; dir != "" && svnpath.RelpathIsAncestor(defPath, dir); dir = svnpath.RelpathDirname(dir) {
+func (database *Database) hasEnclosingExternalWC(parent string) bool {
+	for dir := parent; dir != ""; dir = svnpath.RelpathDirname(dir) {
 		if _, err := os.Lstat(filepath.Join(database.absolutePath(dir), adminDirName)); err == nil {
 			return true
 		}
@@ -902,7 +906,11 @@ func (database *Database) removeEmptyParents(ctx context.Context, external Exter
 }
 
 func (database *Database) enclosingParentOwner(ctx context.Context, parent, defPath string) (*Database, string, string, error) {
-	for dir := parent; dir != "" && svnpath.RelpathIsAncestor(defPath, dir); dir = svnpath.RelpathDirname(dir) {
+	// Search all ancestors below the outer WC root (including above defPath) so
+	// an independent replacement WC rooted above a deleted defining directory
+	// (e.g. replacement WC at "a" for an external defined on "a/b") is found
+	// and locked, while keeping pruning bounded at the deeper of dir and defPath.
+	for dir := parent; dir != ""; dir = svnpath.RelpathDirname(dir) {
 		root := database.absolutePath(dir)
 		stat, err := os.Lstat(filepath.Join(root, adminDirName))
 		if errors.Is(err, os.ErrNotExist) {
@@ -936,7 +944,11 @@ func (database *Database) enclosingParentOwner(ctx context.Context, parent, defP
 			_ = owner.Close()
 			return nil, "", "", svn.ErrWCObstructedUpdate
 		}
-		return owner, dir, root, nil
+		top := defPath
+		if svnpath.RelpathIsAncestor(defPath, dir) {
+			top = dir
+		}
+		return owner, top, root, nil
 	}
 	return database, defPath, "", nil
 }

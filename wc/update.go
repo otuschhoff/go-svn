@@ -313,8 +313,17 @@ func (database *Database) removeExcludedExternals(ctx context.Context, target st
 		switch {
 		case errors.Is(removeErr, ErrExternalDetached) || errors.Is(removeErr, ErrExternalRestore) || errors.Is(removeErr, ErrExternalParentCleanup):
 			return excludedExternalsResult{}, removeErr
-		case errors.Is(removeErr, svn.ErrWCLeftLocalMod):
+		case errors.Is(removeErr, svn.ErrWCLeftLocalMod) || errors.Is(removeErr, svn.ErrClientModified):
+			// Matching Apache svn 1.15.0: an edited or unversioned-file-bearing
+			// external stays on disk while exclusion completes and prints
+			// "Left local modifications as ...".
 			res.left = append(res.left, ext.LocalPath)
+		case ext.Kind != svn.NodeFile && errors.Is(removeErr, svn.ErrWCObstructedUpdate):
+			// Matching Apache svn 1.15.0: a directory external replaced by a
+			// plain file or non-WC directory is detached, left on disk, and
+			// excluded cleanly without "Left local modifications".
+			res.left = append(res.left, ext.LocalPath)
+			removeErr = nil
 		case errors.Is(removeErr, svn.ErrWCLocked):
 			// Include the locked path in left so holdsOnly ignores any
 			// unversioned intermediate directories (e.g. e/vendor for

@@ -1053,9 +1053,11 @@ func TestResumedCheckoutDepthExcludeDoesNotRestoreDetachedFileExternal(t *testin
 	}
 
 	// Resumed Checkout with Depth: svn.DepthExclude (and SetDepth == nil) must
-	// recognize exclusion and not restore the detached edited.txt registration.
-	if _, coErr := instance.Checkout(ctx, rootURL+"/trunk/e", filepath.Join(working, "e"), 1, wc.UpdateOptions{Depth: svn.DepthExclude}); !errors.Is(coErr, svn.ErrCLErrorProcessingExternals) {
-		t.Fatalf("resumed Checkout(DepthExclude) = %v, want ErrCLErrorProcessingExternals", coErr)
+	// recognize exclusion, return the completed target revision alongside
+	// ErrCLErrorProcessingExternals, and not restore detached edited.txt.
+	rev, coErr := instance.Checkout(ctx, rootURL+"/trunk/e", filepath.Join(working, "e"), 1, wc.UpdateOptions{Depth: svn.DepthExclude})
+	if !errors.Is(coErr, svn.ErrCLErrorProcessingExternals) || rev != 1 {
+		t.Fatalf("resumed Checkout(DepthExclude) = (rev=%d, err=%v), want (1, ErrCLErrorProcessingExternals)", rev, coErr)
 	}
 	db, err := wc.Open(ctx, working, wc.Options{})
 	if err != nil {
@@ -1688,5 +1690,100 @@ func TestObstructedFileExternalRestoreFailureIsPropagated(t *testing.T) {
 	}
 	if len(externals) != 1 || externals[0].LocalPath != "b/ext2" {
 		t.Fatalf("EXTERNALS after obstructed restore failure = %+v, want b/ext2 preserved", externals)
+	}
+}
+
+func TestExcludeWithEditedAndObstructedDirExternalMatchesApacheSVN(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/ed"},
+		{Kind: client.ActionMkdir, Path: "trunk/ob"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionPut, Path: "lib/f.txt", Content: []byte("orig\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/ed", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/ob", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Modify versioned file inside ed/ext (ErrClientModified).
+	edFile := filepath.Join(working, "ed", "ext", "f.txt")
+	if err = os.WriteFile(edFile, []byte("local edit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Replace ob/ext with a plain file (ErrWCObstructedUpdate).
+	obPath := filepath.Join(working, "ob", "ext")
+	if err = os.RemoveAll(obPath); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(obPath, []byte("plain file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	exclude := svn.DepthExclude
+	var edEvent, obEvent notify.Notify
+	if _, err = instance.Update(ctx, filepath.Join(working, "ed"), 1, wc.UpdateOptions{
+		Depth:    svn.DepthUnknown,
+		SetDepth: &exclude,
+		Notify: func(e notify.Notify) {
+			if e.Action == notify.ActionExternalRemoved {
+				edEvent = e
+			}
+		},
+	}); err != nil {
+		t.Fatalf("exclude ed with edited dir external = %v, want nil (Apache svn 1.15.0 parity)", err)
+	}
+	if !errors.Is(edEvent.Error, svn.ErrClientModified) {
+		t.Fatalf("ed ActionExternalRemoved error = %v, want ErrClientModified", edEvent.Error)
+	}
+	if _, err = instance.Update(ctx, filepath.Join(working, "ob"), 1, wc.UpdateOptions{
+		Depth:    svn.DepthUnknown,
+		SetDepth: &exclude,
+		Notify: func(e notify.Notify) {
+			if e.Action == notify.ActionExternalRemoved {
+				obEvent = e
+			}
+		},
+	}); err != nil {
+		t.Fatalf("exclude ob with obstructed dir external = %v, want nil (Apache svn 1.15.0 parity)", err)
+	}
+	if obEvent.Action != notify.ActionExternalRemoved || obEvent.Error != nil {
+		t.Fatalf("ob ActionExternalRemoved = %+v, want nil error", obEvent)
+	}
+
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	for _, rel := range []string{"ed", "ob"} {
+		info, infoErr := db.Info(ctx, filepath.Join(working, rel))
+		if infoErr != nil || info.Presence != wc.PresenceExcluded {
+			t.Fatalf("Info(%s) = (%+v, %v), want PresenceExcluded", rel, info, infoErr)
+		}
+	}
+	if externals, extErr := db.Externals(ctx); extErr != nil || len(externals) != 0 {
+		t.Fatalf("EXTERNALS after excluding ed and ob = (%+v, %v), want empty", externals, extErr)
+	}
+	if got, readErr := os.ReadFile(edFile); readErr != nil || string(got) != "local edit\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("ed/ext/f.txt = (%q, %v), want preserved", got, readErr)
+	}
+	if got, readErr := os.ReadFile(obPath); readErr != nil || string(got) != "plain file\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("ob/ext = (%q, %v), want preserved", got, readErr)
 	}
 }

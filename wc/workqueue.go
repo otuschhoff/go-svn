@@ -18,6 +18,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
@@ -992,16 +993,23 @@ func (database *Database) runFileRemove(ctx context.Context, arguments []*skel.N
 	if err != nil || absent {
 		return err
 	}
-	// Revalidate at replay time using the normalized WC-relative path so a
-	// stale queued file-remove (e.g. left behind after an interrupted removal
-	// before `svn add` registered a replacement without draining WORK_QUEUE)
-	// cannot delete a normal or incomplete working-layer node (op_depth>0),
-	// while still allowing base-layer (op_depth=0) remove/install sequences
-	// and .svn/tmp temp-file removals.
 	canonicalRel, relErr := database.localRelpath(target)
 	if relErr != nil {
 		return relErr
 	}
+	// Never remove a file inside an independent or nested working copy
+	// (including replacement WCs rooted above an old external's defining dir),
+	// while still allowing .svn/tmp temp-file removals in this WC.
+	if canonicalRel != adminDirName && !strings.HasPrefix(canonicalRel, adminDirName+"/") {
+		inNested, nestedErr := database.hasNestedWCBoundary(svnpath.RelpathDirname(canonicalRel))
+		if nestedErr != nil || inNested {
+			return nestedErr
+		}
+	}
+	// Revalidate at replay time using the normalized WC-relative path so a
+	// stale queued file-remove cannot delete a normal or incomplete
+	// working-layer node (op_depth>0), while still allowing base-layer
+	// (op_depth=0) remove/install sequences and .svn/tmp temp-file removals.
 	node, nodeErr := database.readNode(ctx, "NODES_CURRENT", canonicalRel)
 	if nodeErr != nil && !errors.Is(nodeErr, svn.ErrWCPathNotFound) {
 		return nodeErr
@@ -1009,7 +1017,47 @@ func (database *Database) runFileRemove(ctx context.Context, arguments []*skel.N
 	if nodeErr == nil && node.opDepth > 0 && (node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) {
 		return nil
 	}
+	// Match Apache svn_io_remove_file2: never let Go's os.Remove fall back to
+	// rmdir and silently delete an empty directory that replaced the file.
+	stat, statErr := os.Lstat(target)
+	if errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, syscall.ENOTDIR) {
+		return nil
+	}
+	if statErr != nil {
+		return fmt.Errorf("inspect file before removal: %w", statErr)
+	}
+	if stat.IsDir() {
+		return nil
+	}
 	return removeFile(target)
+}
+
+func (database *Database) hasNestedWCBoundary(relpath string) (bool, error) {
+	for dir := relpath; dir != ""; dir = svnpath.RelpathDirname(dir) {
+		_, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(dir), adminDirName))
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			continue
+		}
+		return false, fmt.Errorf("inspect ancestor working-copy boundary %q: %w", dir, err)
+	}
+	return false, nil
+}
+
+// verifyNoWork rejects mutating operations such as Add and Commit when
+// WORK_QUEUE still has pending items from an interrupted operation, matching
+// Apache Subversion's libsvn_wc/wc_db.c:verify_no_work (E155037).
+func (database *Database) verifyNoWork(ctx context.Context) error {
+	var pending bool
+	if err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM WORK_QUEUE)`).Scan(&pending); err != nil {
+		return sqlError("check pending work queue", err)
+	}
+	if pending {
+		return svn.NewError(svn.ErrWCCleanupRequired, "Previous operation has not finished; run 'cleanup' if it was interrupted")
+	}
+	return nil
 }
 
 func (database *Database) runDirectoryRemove(ctx context.Context, arguments []*skel.Node) error {
@@ -1032,28 +1080,43 @@ func (database *Database) runDirectoryRemove(ctx context.Context, arguments []*s
 		return err
 	}
 	if !recursive {
-		// Revalidate at replay time using the normalized WC-relative path so
-		// equivalent spellings like "./readded" cannot bypass protection of:
-		//  - any normal or incomplete versioned directory (base or working layer), or
-		//  - any normal or incomplete working-layer node regardless of kind
-		//    (e.g. a locally re-added file obstructed by an empty directory).
-		// Incoming base-layer directory-to-file replacements (op_depth=0,
-		// kind='file') remain allowed so a subsequent file-install can place
-		// the incoming file.
-		canonicalRel, relErr := database.localRelpath(name)
-		if relErr != nil {
-			return relErr
-		}
-		node, nodeErr := database.readNode(ctx, "NODES_CURRENT", canonicalRel)
-		if nodeErr != nil && !errors.Is(nodeErr, svn.ErrWCPathNotFound) {
-			return nodeErr
-		}
-		if nodeErr == nil && (node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) &&
-			(node.kind == svn.NodeDir.String() || node.opDepth > 0) {
-			return nil
+		protected, checkErr := database.shouldPreserveDirectoryOnRemove(ctx, name)
+		if checkErr != nil || protected {
+			return checkErr
 		}
 	}
 	return removeDirectory(name, recursive)
+}
+
+// shouldPreserveDirectoryOnRemove revalidates a non-recursive dir-remove at
+// replay time using the normalized WC-relative path so equivalent spellings
+// like "./readded" cannot bypass protection of:
+//   - any directory owned by a nested/replacement WC (including ancestors),
+//   - any normal or incomplete versioned directory (base or working layer), or
+//   - any normal or incomplete working-layer node regardless of kind (e.g. a
+//     locally re-added file obstructed by an empty directory).
+//
+// Incoming base-layer directory-to-file replacements (op_depth=0, kind='file')
+// remain allowed so a subsequent file-install can place the incoming file.
+func (database *Database) shouldPreserveDirectoryOnRemove(ctx context.Context, name string) (bool, error) {
+	canonicalRel, err := database.localRelpath(name)
+	if err != nil {
+		return false, err
+	}
+	if inNested, nestedErr := database.hasNestedWCBoundary(canonicalRel); nestedErr != nil || inNested {
+		return inNested, nestedErr
+	}
+	node, err := database.readNode(ctx, "NODES_CURRENT", canonicalRel)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if node.presence != string(PresenceNormal) && node.presence != string(PresenceIncomplete) {
+		return false, nil
+	}
+	return node.kind == svn.NodeDir.String() || node.opDepth > 0, nil
 }
 
 func (database *Database) runRecordFileInfo(ctx context.Context, arguments []*skel.Node) error {

@@ -91,13 +91,19 @@ func (client *Client) checkoutLocked(ctx context.Context, database *wc.Database,
 		}
 	}
 	updated, err := database.Update(ctx, session, destination, revision, options)
+	excluding := options.Depth == svn.DepthExclude || (options.SetDepth != nil && *options.SetDepth == svn.DepthExclude)
+	if err != nil && excluding && errors.Is(err, svn.ErrCLErrorProcessingExternals) {
+		if info, infoErr := database.Info(ctx, destination); infoErr == nil {
+			return info.Revision, err
+		}
+		return svn.InvalidRevnum, err
+	}
 	if err != nil {
 		if shouldRestoreExternals(options, err) {
 			err = joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
 		}
 		return svn.InvalidRevnum, err
 	}
-	excluding := options.Depth == svn.DepthExclude || (options.SetDepth != nil && *options.SetDepth == svn.DepthExclude)
 	if !updated.IsValid() && !excluding {
 		return svn.InvalidRevnum, nil
 	}

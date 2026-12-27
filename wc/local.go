@@ -55,6 +55,9 @@ type RevertOptions struct {
 
 // Add schedules a working path and selected descendants for addition.
 func (database *Database) Add(ctx context.Context, targetPath string, options AddOptions) error {
+	if err := database.verifyNoWork(ctx); err != nil {
+		return err
+	}
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
