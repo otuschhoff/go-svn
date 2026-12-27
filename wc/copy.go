@@ -344,6 +344,9 @@ func (db *Database) prepareCopyParent(ctx context.Context, file string, stat os.
 		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf(format, file))
 	}
 	if stat == nil {
+		if err := db.VerifyNoWork(ctx); err != nil {
+			return err
+		}
 		if err := os.Mkdir(file, workingDirectoryMode); err != nil {
 			return fmt.Errorf("create copy parent: %w", err)
 		}

@@ -150,6 +150,7 @@ type Database struct {
 	inherited       map[string][]InheritedProperties
 	writable        bool
 	mu              sync.Mutex
+	workQueueMu     sync.Mutex
 	hydrateMu       sync.Mutex
 	hydrateSessions map[string][]ra.Session
 	caseOnce        sync.Once

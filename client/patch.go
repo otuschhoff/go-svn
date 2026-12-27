@@ -656,6 +656,11 @@ func (r *patchRun) writePatchedTarget(ctx context.Context, t *patchTarget) error
 			return err
 		}
 	}
+	if t.add {
+		if err := r.db.VerifyNoWork(ctx); err != nil {
+			return err
+		}
+	}
 	if err := r.installPatchedContent(t); err != nil {
 		return err
 	}

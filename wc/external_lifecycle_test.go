@@ -534,15 +534,28 @@ func TestRemoveExternalUnderFileAncestorAndSymlinkGuard(t *testing.T) {
 		t.Fatalf(".svn/tmp was unexpectedly affected: %v", err)
 	}
 
-	// Symlink ancestors must still be rejected with ErrWCObstructedUpdate.
-	if err := os.Symlink(t.TempDir(), filepath.Join(db.RootPath(), "link")); err == nil {
-		if _, err = db.ExternalPath("link/ext"); !errors.Is(err, svn.ErrWCObstructedUpdate) {
-			t.Fatalf("ExternalPath(symlink ancestor) = %v, want ErrWCObstructedUpdate", err)
-		}
-		symExt := External{LocalPath: "link/ext", ParentPath: "link", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeDir, DefinitionPath: "link", DefinitionReposPath: "a"}
-		if err = db.RemoveExternal(ctx, symExt, false); !errors.Is(err, svn.ErrWCObstructedUpdate) {
-			t.Fatalf("RemoveExternal(symlink ancestor) = %v, want ErrWCObstructedUpdate", err)
-		}
+	// Symlink ancestors must still be rejected with ErrWCObstructedUpdate, and
+	// directory externals must retire their EXTERNALS row without following the
+	// symlink so --set-depth exclude does not leave a stale registration behind.
+	linkTarget := t.TempDir()
+	if err := os.Symlink(linkTarget, filepath.Join(db.RootPath(), "link")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := db.ExternalPath("link/ext"); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+		t.Fatalf("ExternalPath(symlink ancestor) = %v, want ErrWCObstructedUpdate", err)
+	}
+	symExt := External{LocalPath: "link/ext", ParentPath: "link", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeDir, DefinitionPath: "link", DefinitionReposPath: "a"}
+	if err := db.RegisterExternal(ctx, symExt); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RemoveExternal(ctx, symExt, false); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+		t.Fatalf("RemoveExternal(symlink ancestor) = %v, want ErrWCObstructedUpdate", err)
+	}
+	if externals, extErr := db.Externals(ctx); extErr != nil || len(externals) != 0 {
+		t.Fatalf("EXTERNALS after dir symlink obstruction = (%+v, %v), want retired", externals, extErr)
+	}
+	if _, statErr := os.Stat(linkTarget); statErr != nil {
+		t.Fatalf("symlink target unexpectedly affected: %v", statErr)
 	}
 }
 
@@ -1396,6 +1409,246 @@ func TestRemoveExternalStopsPruningAtReplacementWCOnDefinitionPath(t *testing.T)
 				t.Fatalf("replacement WC dir a/b = (%v, %v), want preserved", stat, statErr)
 			}
 		})
+	}
+}
+
+func TestRemoveDirectoryExternalProtectsIndependentReplacementWC(t *testing.T) {
+	t.Parallel()
+	t.Run("independent_replacement_wc_preserved", func(t *testing.T) {
+		t.Parallel()
+		outer := createTestWorkingCopy(t)
+		defer testutil.Close(t, outer)
+		ctx := t.Context()
+
+		if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			t.Fatal(err)
+		}
+		// Replace deleted "def" with an independent WC (NOT registered in
+		// outer's EXTERNALS) containing a clean nested WC at "def/nested".
+		defRoot := filepath.Join(outer.RootPath(), "def")
+		repl, err := Create(ctx, defRoot, CreateOptions{
+			RepositoryRoot: "file:///other-repo",
+			RepositoryUUID: "uuid-repl",
+			RepositoryPath: "def",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.Close(t, repl)
+
+		nestedRoot := filepath.Join(defRoot, "nested")
+		nested, err := Create(ctx, nestedRoot, CreateOptions{
+			RepositoryRoot: "file:///other-repo",
+			RepositoryUUID: "uuid-nested",
+			RepositoryPath: "lib",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = nested.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			_ = nested.Close()
+			t.Fatal(err)
+		}
+		testutil.Close(t, nested)
+
+		ext := External{
+			LocalPath:           "def/nested",
+			ParentPath:          "def",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      "def",
+			DefinitionReposPath: "lib",
+		}
+		if err = outer.RegisterExternal(ctx, ext); err != nil {
+			t.Fatal(err)
+		}
+
+		if err = outer.RemoveExternal(ctx, ext, false); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+			t.Fatalf("RemoveExternal(nested inside independent replacement WC) = %v, want ErrWCObstructedUpdate", err)
+		}
+		if externals, extErr := outer.Externals(ctx); extErr != nil || len(externals) != 0 {
+			t.Fatalf("EXTERNALS = (%+v, %v), want retired", externals, extErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(nestedRoot, adminDirName, wcDBFileName)); statErr != nil {
+			t.Fatalf("independent nested WC .svn/wc.db was detached: %v", statErr)
+		}
+	})
+
+	t.Run("registered_enclosing_dir_external_still_detaches", func(t *testing.T) {
+		t.Parallel()
+		outer := createTestWorkingCopy(t)
+		defer testutil.Close(t, outer)
+		ctx := t.Context()
+
+		if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			t.Fatal(err)
+		}
+		enclosingRoot := filepath.Join(outer.RootPath(), "enc")
+		enc, err := Create(ctx, enclosingRoot, CreateOptions{
+			RepositoryRoot: "file:///repo",
+			RepositoryUUID: "uuid-enc",
+			RepositoryPath: "enc",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = enc.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			_ = enc.Close()
+			t.Fatal(err)
+		}
+		testutil.Close(t, enc)
+
+		innerRoot := filepath.Join(enclosingRoot, "inner")
+		inner, err := Create(ctx, innerRoot, CreateOptions{
+			RepositoryRoot: "file:///repo",
+			RepositoryUUID: "uuid-inner",
+			RepositoryPath: "inner",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = inner.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			_ = inner.Close()
+			t.Fatal(err)
+		}
+		testutil.Close(t, inner)
+
+		encExt := External{LocalPath: "enc", ParentPath: "", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeDir, DefinitionPath: "", DefinitionReposPath: "enc"}
+		innerExt := External{LocalPath: "enc/inner", ParentPath: "enc", RepositoryID: 1, Presence: PresenceNormal, Kind: svn.NodeDir, DefinitionPath: "", DefinitionReposPath: "inner"}
+		if err = outer.RegisterExternal(ctx, encExt); err != nil {
+			t.Fatal(err)
+		}
+		if err = outer.RegisterExternal(ctx, innerExt); err != nil {
+			t.Fatal(err)
+		}
+		if err = outer.RemoveExternal(ctx, innerExt, false); err != nil {
+			t.Fatalf("RemoveExternal(legitimate nested external inside registered dir external) = %v, want nil", err)
+		}
+		if _, statErr := os.Stat(innerRoot); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("enc/inner still exists after legitimate removal: %v", statErr)
+		}
+	})
+}
+
+func TestRemoveExcludedExternalsRetriesFailedRestore(t *testing.T) {
+	t.Parallel()
+	outer := createTestWorkingCopy(t)
+	defer testutil.Close(t, outer)
+	ctx := t.Context()
+
+	if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+		t.Fatal(err)
+	}
+	// Seed an earlier clean external "e/a_clean" and a locked external "e/b_locked".
+	cleanRoot := filepath.Join(outer.RootPath(), "e", "a_clean")
+	clean, err := Create(ctx, cleanRoot, CreateOptions{
+		RepositoryRoot: "file:///repo",
+		RepositoryUUID: "uuid-clean",
+		RepositoryPath: "lib",
+		Revision:       1,
+		Depth:          svn.DepthInfinity,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = clean.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+		_ = clean.Close()
+		t.Fatal(err)
+	}
+	testutil.Close(t, clean)
+
+	lockedRoot := filepath.Join(outer.RootPath(), "e", "b_locked")
+	locked, err := Create(ctx, lockedRoot, CreateOptions{
+		RepositoryRoot: "file:///repo",
+		RepositoryUUID: "uuid-locked",
+		RepositoryPath: "lib",
+		Revision:       1,
+		Depth:          svn.DepthInfinity,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+		`INSERT INTO WC_LOCK VALUES(1,'',-1)`,
+	} {
+		if _, err = locked.sql.ExecContext(ctx, stmt); err != nil {
+			_ = locked.Close()
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	testutil.Close(t, locked)
+
+	for _, name := range []string{"e/a_clean", "e/b_locked"} {
+		if err = outer.RegisterExternal(ctx, External{
+			LocalPath:           name,
+			ParentPath:          "e",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      "e",
+			DefinitionReposPath: "lib",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Block INSERT on EXTERNALS so RemoveExternal's RestoreExternal fails with
+	// ErrExternalRestore, and removeExcludedExternals retries RestoreExternal
+	// (joining the retry failure) without re-registering e/a_clean.
+	if _, err = outer.sql.ExecContext(ctx, `CREATE TRIGGER reject_restore BEFORE INSERT ON EXTERNALS BEGIN SELECT RAISE(ABORT, 'restore blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = outer.removeExcludedExternals(ctx, "e", nil)
+	if !errors.Is(err, ErrExternalRestore) || !errors.Is(err, svn.ErrWCLocked) {
+		t.Fatalf("removeExcludedExternals = %v, want ErrExternalRestore + ErrWCLocked", err)
+	}
+	if strings.Count(err.Error(), "restore blocked") < 2 {
+		t.Fatalf("expected removeExcludedExternals to retry RestoreExternal before returning, got: %v", err)
+	}
+	if externals, extErr := outer.Externals(ctx); extErr != nil || len(externals) != 0 {
+		t.Fatalf("EXTERNALS = (%+v, %v), want e/a_clean not re-registered", externals, extErr)
+	}
+}
+
+func TestBuildFileExternalRemovalWorkPropagatesBoundaryError(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX directory permission enforcement required")
+	}
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx := t.Context()
+
+	blockedDir := filepath.Join(db.RootPath(), "blocked")
+	if err := os.Mkdir(blockedDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blockedDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(blockedDir, 0o750) })
+
+	ext := External{
+		LocalPath:           "blocked/fext.txt",
+		ParentPath:          "blocked",
+		RepositoryID:        1,
+		Presence:            PresenceNormal,
+		Kind:                svn.NodeFile,
+		DefinitionPath:      "",
+		DefinitionReposPath: "a/fext.txt",
+	}
+	if _, err := db.buildFileExternalRemovalWork(ctx, ext); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("buildFileExternalRemovalWork(unsearchable dir) = %v, want ErrPermission", err)
 	}
 }
 

@@ -55,7 +55,7 @@ type RevertOptions struct {
 
 // Add schedules a working path and selected descendants for addition.
 func (database *Database) Add(ctx context.Context, targetPath string, options AddOptions) error {
-	if err := database.verifyNoWork(ctx); err != nil {
+	if err := database.VerifyNoWork(ctx); err != nil {
 		return err
 	}
 	relpath, err := database.localRelpath(targetPath)
@@ -290,6 +290,9 @@ func (database *Database) Mkdir(ctx context.Context, targetPath string, parents 
 
 // MkdirWithNotify also reports additions, including newly versioned parents.
 func (database *Database) MkdirWithNotify(ctx context.Context, targetPath string, parents bool, fn notify.Func) error {
+	if err := database.VerifyNoWork(ctx); err != nil {
+		return err
+	}
 	if info, infoErr := database.InfoIncludingConflicts(ctx, targetPath); infoErr == nil && info.Conflict != nil && info.Conflict.Tree {
 		return database.Add(ctx, targetPath, AddOptions{})
 	}

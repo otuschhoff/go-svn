@@ -244,6 +244,8 @@ func (database *Database) beginWorkQueueBatch(ctx context.Context) error {
 }
 
 func (database *Database) runNextWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt) (bool, error) {
+	database.workQueueMu.Lock()
+	defer database.workQueueMu.Unlock()
 	if err := database.beginWorkQueueBatch(ctx); err != nil {
 		return false, err
 	}
@@ -273,6 +275,8 @@ func (database *Database) runWorkEntries(ctx context.Context, ids []int64) error
 	if err != nil {
 		return err
 	}
+	database.workQueueMu.Lock()
+	defer database.workQueueMu.Unlock()
 	if err = database.beginWorkQueueBatch(ctx); err != nil {
 		return err
 	}
@@ -1046,12 +1050,15 @@ func (database *Database) hasNestedWCBoundary(relpath string) (bool, error) {
 	return false, nil
 }
 
-// verifyNoWork rejects mutating operations such as Add and Commit when
+// VerifyNoWork rejects mutating operations such as Add, Mkdir, and Commit when
 // WORK_QUEUE still has pending items from an interrupted operation, matching
 // Apache Subversion's libsvn_wc/wc_db.c:verify_no_work (E155037).
-func (database *Database) verifyNoWork(ctx context.Context) error {
+func (database *Database) VerifyNoWork(ctx context.Context) error {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
 	var pending bool
-	if err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM WORK_QUEUE)`).Scan(&pending); err != nil {
+	if err := database.sql.QueryRowContext(nonNilContext(ctx), `SELECT EXISTS(SELECT 1 FROM WORK_QUEUE)`).Scan(&pending); err != nil {
 		return sqlError("check pending work queue", err)
 	}
 	if pending {

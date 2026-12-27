@@ -1329,13 +1329,13 @@ func TestParentCleanupErrorDoesNotResurrectDetachedDirExternal(t *testing.T) {
 	_, err = instance.Mucc(ctx, rootURL, []client.Action{
 		{Kind: client.ActionMkdir, Path: "trunk"},
 		{Kind: client.ActionMkdir, Path: "lib"},
-		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext/in\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext\n^/lib ext/in\n")},
 	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = instance.Mucc(ctx, rootURL, []client.Action{
-		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: nil},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext\n")},
 	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
 	if err != nil {
 		t.Fatal(err)
@@ -1345,29 +1345,36 @@ func TestParentCleanupErrorDoesNotResurrectDetachedDirExternal(t *testing.T) {
 	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	// Make parent directory "ext" look like a corrupt enclosing WC (.svn without
-	// valid wc.db) so RemoveExternal removes ext/in and detaches EXTERNALS, then
-	// fails in removeEmptyParents with ErrExternalParentCleanup.
-	corruptSVN := filepath.Join(working, "ext", ".svn")
-	if err = os.MkdirAll(corruptSVN, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(filepath.Join(corruptSVN, "wc.db"), []byte("not-sqlite"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown})
+	// After processExternals finishes updating registered enclosing external
+	// "ext" (at ActionExternalEnd), corrupt ext/.svn/wc.db so RemoveExternal
+	// legitimately detaches ext/in, then fails in removeEmptyParents with
+	// ErrExternalParentCleanup.
+	corrupted := false
+	_, err = instance.Update(ctx, working, 2, wc.UpdateOptions{
+		Depth: svn.DepthUnknown,
+		Notify: func(event notify.Notify) {
+			if corrupted || event.Action != notify.ActionExternalEnd {
+				return
+			}
+			corrupted = true
+			if writeErr := os.WriteFile(filepath.Join(working, "ext", ".svn", "wc.db"), []byte("not-sqlite"), 0o600); writeErr != nil {
+				t.Errorf("corrupt enclosing wc.db: %v", writeErr)
+			}
+		},
+	})
 	if !errors.Is(err, wc.ErrExternalParentCleanup) {
 		t.Fatalf("Update(r2 with corrupt enclosing .svn) = %v, want ErrExternalParentCleanup", err)
 	}
-	// ext/in was already removed and must NOT be resurrected in EXTERNALS.
+	// ext/in was already removed and must NOT be resurrected in EXTERNALS (only
+	// the kept enclosing external "ext" remains).
 	db, err := wc.Open(ctx, working, wc.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	if externals, extErr := db.Externals(ctx); extErr != nil || len(externals) != 0 {
-		t.Fatalf("EXTERNALS after parent cleanup error = (%+v, %v), want empty", externals, extErr)
+	externals, extErr := db.Externals(ctx)
+	if extErr != nil || len(externals) != 1 || externals[0].LocalPath != "ext" {
+		t.Fatalf("EXTERNALS after parent cleanup error = (%+v, %v), want only kept ext", externals, extErr)
 	}
 }
 

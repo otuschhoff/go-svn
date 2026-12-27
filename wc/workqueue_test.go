@@ -627,13 +627,107 @@ func TestWorkQueueConcurrentHandlesSerializeReplay(t *testing.T) {
 			t.Fatalf("neg-dst.txt = %q, want negative-id", got)
 		}
 	})
+
+	t.Run("same_handle_two_RunWorkQueue_goroutines", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		for i := range moveCount {
+			src := fmt.Sprintf("same-src-%d.txt", i)
+			dst := fmt.Sprintf("same-dst-%d.txt", i)
+			if err := os.WriteFile(filepath.Join(db.RootPath(), src), []byte(dst), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Enqueue(ctx, FileMoveWork(src, dst)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() {
+				<-start
+				errs <- db.RunWorkQueue(ctx)
+			}()
+		}
+		close(start)
+		for range 2 {
+			if runErr := <-errs; runErr != nil {
+				t.Fatalf("same-handle concurrent RunWorkQueue error = %v, want nil", runErr)
+			}
+		}
+		for i := range moveCount {
+			dst := fmt.Sprintf("same-dst-%d.txt", i)
+			if got := string(testutil.ReadFile(t, filepath.Join(db.RootPath(), dst))); got != dst {
+				t.Fatalf("%s = %q, want %q", dst, got, dst)
+			}
+		}
+	})
+
+	t.Run("same_handle_runWorkEntries_vs_RunWorkQueue", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		ids := make([]int64, 0, moveCount)
+		for i := range moveCount {
+			src := fmt.Sprintf("same-scoped-src-%d.txt", i)
+			dst := fmt.Sprintf("same-scoped-dst-%d.txt", i)
+			if err := os.WriteFile(filepath.Join(db.RootPath(), src), []byte(dst), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			id, err := db.Enqueue(ctx, FileMoveWork(src, dst))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		go func() {
+			<-start
+			errs <- db.runWorkEntries(ctx, ids)
+		}()
+		go func() {
+			<-start
+			errs <- db.RunWorkQueue(ctx)
+		}()
+		close(start)
+		for range 2 {
+			if runErr := <-errs; runErr != nil {
+				t.Fatalf("same-handle concurrent runWorkEntries/RunWorkQueue error = %v, want nil", runErr)
+			}
+		}
+		for i := range moveCount {
+			dst := fmt.Sprintf("same-scoped-dst-%d.txt", i)
+			if got := string(testutil.ReadFile(t, filepath.Join(db.RootPath(), dst))); got != dst {
+				t.Fatalf("%s = %q, want %q", dst, got, dst)
+			}
+		}
+	})
 }
 
 func TestAddAndCommitRejectNonEmptyWorkQueue(t *testing.T) {
 	t.Parallel()
+	ctx := t.Context()
+
+	// Nil and zero-value Database handles must return ErrIncorrectParams
+	// without panicking.
+	var nilDB *Database
+	if err := nilDB.VerifyNoWork(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("(*Database)(nil).VerifyNoWork = %v, want ErrIncorrectParams", err)
+	}
+	if err := (&Database{}).Add(ctx, "anything", AddOptions{}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("(&Database{}).Add = %v, want ErrIncorrectParams", err)
+	}
+
 	db := createTestWorkingCopy(t)
 	defer testutil.Close(t, db)
-	ctx := t.Context()
 
 	if _, err := db.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
 		t.Fatal(err)
@@ -646,12 +740,25 @@ func TestAddAndCommitRejectNonEmptyWorkQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Matching Apache svn 1.15.0 (E155037 / verify_no_work): Add and Commit
-	// must refuse to run while WORK_QUEUE has pending items from an interrupted
-	// operation, preventing a replacement from being added and committed before
-	// cleanup replays stale removals.
+	// Matching Apache svn 1.15.0 (E155037 / verify_no_work): Add, Mkdir, and
+	// Commit must refuse to run while WORK_QUEUE has pending items from an
+	// interrupted operation — without leaving newly created directories behind.
 	if err := db.Add(ctx, newFile, AddOptions{}); !errors.Is(err, svn.ErrWCCleanupRequired) {
 		t.Fatalf("Add(non-empty WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
+	}
+	newDir := filepath.Join(db.RootPath(), "created-dir")
+	if err := db.Mkdir(ctx, newDir, false); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("Mkdir(non-empty WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
+	}
+	if _, statErr := os.Lstat(newDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Mkdir created %s on disk despite pending WORK_QUEUE: %v", newDir, statErr)
+	}
+	nestedDir := filepath.Join(db.RootPath(), "p1", "p2")
+	if err := db.Mkdir(ctx, nestedDir, true); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("Mkdir --parents(non-empty WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(db.RootPath(), "p1")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Mkdir --parents created p1 on disk despite pending WORK_QUEUE: %v", statErr)
 	}
 	if _, err := db.CommitTargetsWith(ctx, func(context.Context) (ra.Session, error) {
 		t.Fatal("commit connector must not be called while WORK_QUEUE is non-empty")
@@ -660,11 +767,14 @@ func TestAddAndCommitRejectNonEmptyWorkQueue(t *testing.T) {
 		t.Fatalf("CommitTargetsWith(non-empty WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
 	}
 
-	// Once WORK_QUEUE is drained, Add succeeds cleanly.
+	// Once WORK_QUEUE is drained, Add and Mkdir succeed cleanly.
 	if err := db.RunWorkQueue(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Add(ctx, newFile, AddOptions{}); err != nil {
 		t.Fatalf("Add after RunWorkQueue = %v, want nil", err)
+	}
+	if err := db.Mkdir(ctx, newDir, false); err != nil {
+		t.Fatalf("Mkdir after RunWorkQueue = %v, want nil", err)
 	}
 }

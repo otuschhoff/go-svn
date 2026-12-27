@@ -308,44 +308,64 @@ func (database *Database) removeExcludedExternals(ctx context.Context, target st
 		if !svnpath.RelpathIsAncestor(target, ext.DefinitionPath) || !svnpath.RelpathIsAncestor(ext.DefinitionPath, ext.LocalPath) {
 			continue
 		}
-		removeErr := database.RemoveExternal(ctx, ext, false)
-		extPath := filepath.Join(database.wcRoot, filepath.FromSlash(ext.LocalPath))
-		switch {
-		case errors.Is(removeErr, ErrExternalDetached) || errors.Is(removeErr, ErrExternalRestore) || errors.Is(removeErr, ErrExternalParentCleanup):
-			return excludedExternalsResult{}, removeErr
-		case errors.Is(removeErr, svn.ErrWCLeftLocalMod) || errors.Is(removeErr, svn.ErrClientModified):
-			// Matching Apache svn 1.15.0: an edited or unversioned-file-bearing
-			// external stays on disk while exclusion completes and prints
-			// "Left local modifications as ...".
-			res.left = append(res.left, ext.LocalPath)
-		case ext.Kind != svn.NodeFile && errors.Is(removeErr, svn.ErrWCObstructedUpdate):
-			// Matching Apache svn 1.15.0: a directory external replaced by a
-			// plain file or non-WC directory is detached, left on disk, and
-			// excluded cleanly without "Left local modifications".
-			res.left = append(res.left, ext.LocalPath)
-			removeErr = nil
-		case errors.Is(removeErr, svn.ErrWCLocked):
-			// Include the locked path in left so holdsOnly ignores any
-			// unversioned intermediate directories (e.g. e/vendor for
-			// e/vendor/ext) and cropDepth still marks target excluded.
-			res.left = append(res.left, ext.LocalPath)
-			if fn != nil {
-				fn(notify.Notify{Action: notify.ActionExternalRemoved, Path: extPath, Error: removeErr})
-				fn(notify.Notify{Action: notify.ActionFailedExternal, Path: extPath, Error: removeErr})
-			}
-			lockedCauses = errors.Join(lockedCauses, removeErr)
-			continue
-		case removeErr != nil:
-			return excludedExternalsResult{}, removeErr
+		lockedErr, keepLeft, fatalErr := database.removeExcludedExternal(ctx, ext, fn)
+		if fatalErr != nil {
+			return excludedExternalsResult{}, fatalErr
 		}
-		if fn != nil {
-			fn(notify.Notify{Action: notify.ActionExternalRemoved, Path: extPath, Error: removeErr})
+		if keepLeft {
+			res.left = append(res.left, ext.LocalPath)
+		}
+		if lockedErr != nil {
+			lockedCauses = errors.Join(lockedCauses, lockedErr)
 		}
 	}
 	if lockedCauses != nil {
 		res.failure = svn.Wrap(svn.ErrCLErrorProcessingExternals, svn.ErrExternalsProcessingMessage, lockedCauses)
 	}
 	return res, nil
+}
+
+func (database *Database) removeExcludedExternal(ctx context.Context, ext External, fn notify.Func) (lockedErr error, keepLeft bool, fatalErr error) { //nolint:nonamedreturns // distinguishes locked warning from fatal abort
+	removeErr := database.RemoveExternal(ctx, ext, false)
+	extPath := filepath.Join(database.wcRoot, filepath.FromSlash(ext.LocalPath))
+	switch {
+	case errors.Is(removeErr, ErrExternalRestore):
+		// Retry restoring only this failed entry before aborting exclusion
+		// so a locked external's registration is not lost, without touching
+		// earlier completed removals.
+		if retryErr := database.RestoreExternal(withoutCancel(ctx), ext); retryErr != nil {
+			removeErr = errors.Join(removeErr, retryErr)
+		}
+		return nil, false, removeErr
+	case errors.Is(removeErr, ErrExternalDetached) || errors.Is(removeErr, ErrExternalParentCleanup):
+		return nil, false, removeErr
+	case errors.Is(removeErr, svn.ErrWCLeftLocalMod) || errors.Is(removeErr, svn.ErrClientModified):
+		// Matching Apache svn 1.15.0: an edited or unversioned-file-bearing
+		// external stays on disk while exclusion completes and prints
+		// "Left local modifications as ...".
+		keepLeft = true
+	case ext.Kind != svn.NodeFile && errors.Is(removeErr, svn.ErrWCObstructedUpdate):
+		// Matching Apache svn 1.15.0: a directory external replaced by a
+		// plain file, non-WC directory, or symlink is detached, left on disk,
+		// and excluded cleanly without "Left local modifications".
+		keepLeft = true
+		removeErr = nil
+	case errors.Is(removeErr, svn.ErrWCLocked):
+		// Include the locked path in left so holdsOnly ignores any
+		// unversioned intermediate directories (e.g. e/vendor for
+		// e/vendor/ext) and cropDepth still marks target excluded.
+		if fn != nil {
+			fn(notify.Notify{Action: notify.ActionExternalRemoved, Path: extPath, Error: removeErr})
+			fn(notify.Notify{Action: notify.ActionFailedExternal, Path: extPath, Error: removeErr})
+		}
+		return removeErr, true, nil
+	case removeErr != nil:
+		return nil, false, removeErr
+	}
+	if fn != nil {
+		fn(notify.Notify{Action: notify.ActionExternalRemoved, Path: extPath, Error: removeErr})
+	}
+	return nil, keepLeft, nil
 }
 
 type updateDrive struct {
