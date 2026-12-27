@@ -30,32 +30,53 @@ func reparentRestore(ctx context.Context, session ra.Session, originalURL string
 
 // Checkout creates or resumes a matching working copy. The caller closes the returned database.
 func Checkout(ctx context.Context, session ra.Session, destination string, revision svn.Revnum, options UpdateOptions) (*Database, error) {
+	database, resolvedRev, opts, err := PrepareCheckout(ctx, session, destination, revision, options)
+	if err != nil {
+		return nil, err
+	}
+	err = database.WithLock(ctx, destination, false, func() error {
+		_, updateErr := database.Update(ctx, session, destination, resolvedRev, opts)
+		return updateErr
+	})
+	if err != nil {
+		_ = database.Close()
+		return nil, err
+	}
+	return database, nil
+}
+
+// PrepareCheckout validates the target URL, resolves revision, and either
+// resumes an existing matching working copy or creates a new one without
+// running Update yet. Callers that need external reconciliation can acquire
+// one Database.WithLock spanning snapshot capture, Update, reconciliation,
+// and abort recovery. The caller closes the returned database.
+func PrepareCheckout(ctx context.Context, session ra.Session, destination string, revision svn.Revnum, options UpdateOptions) (*Database, svn.Revnum, UpdateOptions, error) {
 	if session == nil {
-		return nil, svn.NewError(svn.ErrIncorrectParams, "nil RA session")
+		return nil, svn.InvalidRevnum, options, svn.NewError(svn.ErrIncorrectParams, "nil RA session")
 	}
 	if !revision.IsValid() {
 		var err error
 		revision, err = session.LatestRevision(ctx)
 		if err != nil {
-			return nil, err
+			return nil, svn.InvalidRevnum, options, err
 		}
 	}
 	root, err := session.RepositoryRoot(ctx)
 	if err != nil {
-		return nil, err
+		return nil, svn.InvalidRevnum, options, err
 	}
 	uuid, err := session.UUID(ctx)
 	if err != nil {
-		return nil, err
+		return nil, svn.InvalidRevnum, options, err
 	}
 	reposPath, err := checkoutRepositoryPath(ctx, session, root, revision)
 	if err != nil {
-		return nil, err
+		return nil, svn.InvalidRevnum, options, err
 	}
 	options.AddsAsModification = true
 	database, err := resumeCheckout(ctx, session, destination, uuid, &options)
 	if err != nil {
-		return nil, err
+		return nil, svn.InvalidRevnum, options, err
 	}
 	if database == nil {
 		if options.Depth == svn.DepthUnknown {
@@ -66,19 +87,11 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 			Revision: revision, Depth: options.Depth, Format: options.Format, StorePristine: options.StorePristine,
 		})
 		if err != nil {
-			return nil, err
+			return nil, svn.InvalidRevnum, options, err
 		}
 		database.callbacks = options.Callbacks
 	}
-	err = database.WithLock(ctx, destination, false, func() error {
-		_, updateErr := database.Update(ctx, session, destination, revision, options)
-		return updateErr
-	})
-	if err != nil {
-		_ = database.Close()
-		return nil, err
-	}
-	return database, nil
+	return database, revision, options, nil
 }
 
 func checkoutRepositoryPath(ctx context.Context, session ra.Session, root string, revision svn.Revnum) (string, error) {

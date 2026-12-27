@@ -467,13 +467,16 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 	if !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("stat external: %w", statErr)
 	}
-	database, err := wc.Checkout(ctx, session, destination, revision, options)
+	database, resolvedRev, opts, err := wc.PrepareCheckout(ctx, session, destination, revision, options)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = database.Close() }()
 	return database.WithLock(ctx, destination, false, func() error {
-		return client.processExternals(ctx, database, destination, options, visited, false)
+		if _, updateErr := database.Update(ctx, session, destination, resolvedRev, opts); updateErr != nil {
+			return updateErr
+		}
+		return client.processExternals(ctx, database, destination, opts, visited, false)
 	})
 }
 

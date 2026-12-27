@@ -1070,3 +1070,83 @@ func TestResumedCheckoutDepthExcludeDoesNotRestoreDetachedFileExternal(t *testin
 		t.Fatalf("externals after resumed Checkout(DepthExclude) = %+v, want only e/locked", externals)
 	}
 }
+
+func TestResumedCheckoutHoldsSingleLockAcrossUpdateAndReconcile(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/lib drop\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify WC_LOCK remains continuously held across ActionUpdateCompleted and
+	// ActionExternalRemoved (same single lock lifetime, no unlock/relock gap).
+	// Tag the active WC_LOCK row at ActionUpdateCompleted and verify the tag
+	// survives into ActionExternalRemoved (an unlock+relock would recreate it
+	// with locked_levels=-1).
+	const lockTag = 42
+	sawUpdateCompleted, sawExternalRemoved := false, false
+	dbPath := filepath.Join(working, ".svn", "wc.db")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 2, wc.UpdateOptions{
+		Depth: svn.DepthInfinity,
+		Notify: func(event notify.Notify) {
+			if event.Action != notify.ActionUpdateCompleted && event.Action != notify.ActionExternalRemoved {
+				return
+			}
+			sqlDB, openErr := sql.Open("sqlite", dbPath)
+			if openErr != nil {
+				t.Errorf("open wc.db during %v: %v", event.Action, openErr)
+				return
+			}
+			defer func() { _ = sqlDB.Close() }()
+			if event.Action == notify.ActionUpdateCompleted {
+				sawUpdateCompleted = true
+				res, execErr := sqlDB.ExecContext(ctx, "UPDATE WC_LOCK SET locked_levels=? WHERE wc_id=1", lockTag)
+				if execErr != nil {
+					t.Errorf("tag WC_LOCK during ActionUpdateCompleted: %v", execErr)
+					return
+				}
+				if rows, _ := res.RowsAffected(); rows != 1 {
+					t.Errorf("tagged %d WC_LOCK rows during ActionUpdateCompleted, want 1", rows)
+				}
+				return
+			}
+			sawExternalRemoved = true
+			var levels int
+			if scanErr := sqlDB.QueryRowContext(ctx, "SELECT locked_levels FROM WC_LOCK WHERE wc_id=1 LIMIT 1").Scan(&levels); scanErr != nil {
+				t.Errorf("read WC_LOCK during ActionExternalRemoved: %v", scanErr)
+				return
+			}
+			if levels != lockTag {
+				t.Errorf("WC_LOCK locked_levels = %d during ActionExternalRemoved, want %d (lock was released and reacquired)", levels, lockTag)
+			}
+		},
+	}); err != nil {
+		t.Fatalf("resumed Checkout(r2) = %v, want nil", err)
+	}
+	if !sawUpdateCompleted || !sawExternalRemoved {
+		t.Fatalf("expected both checkpoints (updateCompleted=%t, externalRemoved=%t)", sawUpdateCompleted, sawExternalRemoved)
+	}
+}

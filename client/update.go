@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -62,100 +61,52 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 		options.Format = format
 	}
 	options.Callbacks = client.Callbacks
+	database, resolvedRev, opts, err := wc.PrepareCheckout(ctx, session, destination, revision, options)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	defer func() { _ = database.Close() }()
+	rev := svn.InvalidRevnum
+	err = database.WithLock(ctx, destination, false, func() error {
+		var lockErr error
+		rev, lockErr = client.checkoutLocked(ctx, database, session, destination, resolvedRev, opts)
+		return lockErr
+	})
+	if err != nil && !errors.Is(err, svn.ErrCLErrorProcessingExternals) {
+		return svn.InvalidRevnum, err
+	}
+	return rev, err // the checkout is complete without the failed externals
+}
+
+func (client *Client) checkoutLocked(ctx context.Context, database *wc.Database, session ra.Session, destination string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
 	var previous []wc.External
 	if !options.IgnoreExternals {
 		var err error
-		if previous, err = checkedOutExternals(ctx, destination); err != nil {
+		if previous, err = externalsUnderTarget(ctx, database, destination); err != nil {
 			return svn.InvalidRevnum, err
 		}
 	}
-	if len(previous) > 0 && options.Depth != svn.DepthUnknown && options.SetDepth == nil {
-		depth := options.Depth
-		options.SetDepth = &depth // Match wc.Checkout's resumed-checkout depth normalization before recovery.
-	}
-	database, err := wc.Checkout(ctx, session, destination, revision, options)
+	updated, err := database.Update(ctx, session, destination, revision, options)
 	if err != nil {
-		return svn.InvalidRevnum, joinRestoreError(err, restoreCheckedOutExternals(ctx, destination, previous, options, err))
+		if shouldRestoreExternals(options, err) {
+			err = joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
+		}
+		return svn.InvalidRevnum, err
 	}
-	defer func() { _ = database.Close() }()
+	if !updated.IsValid() {
+		return svn.InvalidRevnum, nil
+	}
 	info, err := database.Info(ctx, destination)
 	if err != nil {
-		return svn.InvalidRevnum, joinRestoreError(err, restorePendingExternalRemovalsLocked(ctx, database, destination, previous, options, err))
-	}
-	if !options.IgnoreExternals {
-		if options.Depth != svn.DepthUnknown {
-			options.SetDepth = &options.Depth // As wc.Checkout does for an existing working copy.
+		if shouldRestoreExternals(options, err) {
+			err = joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
 		}
-		err = client.reconcileCheckoutLocked(ctx, database, destination, previous, options)
-		if err != nil && !errors.Is(err, svn.ErrCLErrorProcessingExternals) {
-			return svn.InvalidRevnum, err
-		}
+		return svn.InvalidRevnum, err
 	}
-	return info.Revision, err // the checkout is complete without the failed externals
-}
-
-func (client *Client) reconcileCheckoutLocked(ctx context.Context, database *wc.Database, destination string, previous []wc.External, options wc.UpdateOptions) error {
-	reconciled := false
-	err := database.WithLock(ctx, destination, false, func() error {
-		reconciled = true
-		return client.reconcileExternals(ctx, database, destination, previous, options, make(map[string]bool))
-	})
-	if err != nil && !reconciled {
-		return joinRestoreError(err, restorePendingExternalRemovalsLocked(ctx, database, destination, previous, options, err))
+	if options.IgnoreExternals {
+		return info.Revision, nil
 	}
-	return err
-}
-
-// restorePendingExternalRemovalsLocked reacquires the working copy lock before
-// restoring previous registrations, preventing unlocked writes when another
-// process holds the lock.
-func restorePendingExternalRemovalsLocked(ctx context.Context, database *wc.Database, targetPath string, previous []wc.External, options wc.UpdateOptions, origErr error) error {
-	if len(previous) == 0 || !shouldRestoreExternals(options, origErr) {
-		return nil
-	}
-	restoreCtx := context.WithoutCancel(ctx)
-	return database.WithLock(restoreCtx, targetPath, false, func() error {
-		return restorePendingExternalRemovals(restoreCtx, database, previous, nil)
-	})
-}
-
-// restoreCheckedOutExternals restores previous registrations under the working
-// copy lock when a resumed wc.Checkout commits its update and then fails before
-// returning a database.
-func restoreCheckedOutExternals(ctx context.Context, destination string, previous []wc.External, options wc.UpdateOptions, origErr error) error {
-	if len(previous) == 0 || !shouldRestoreExternals(options, origErr) {
-		return nil
-	}
-	restoreCtx := context.WithoutCancel(ctx)
-	database, err := wc.Open(restoreCtx, destination, wc.Options{Writable: true})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = database.Close() }()
-	return restorePendingExternalRemovalsLocked(restoreCtx, database, destination, previous, options, origErr)
-}
-
-// checkedOutExternals returns the externals of the working copy that a checkout to destination resumes, if any.
-func checkedOutExternals(ctx context.Context, destination string) ([]wc.External, error) {
-	if _, err := os.Lstat(destination); errors.Is(err, os.ErrNotExist) {
-		return nil, nil // A missing directory gets a working copy of its own, even if the one around it has a node there.
-	}
-	database, err := wc.Open(ctx, destination, wc.Options{})
-	if errors.Is(err, svn.ErrWCNotWorkingCopy) || errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = database.Close() }()
-	// An unversioned directory gets a working copy of its own. These externals are of the one around it.
-	if _, err = database.Info(ctx, destination); errors.Is(err, svn.ErrWCPathNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return externalsUnderTarget(ctx, database, destination)
+	return info.Revision, client.reconcileExternals(ctx, database, destination, previous, options, make(map[string]bool))
 }
 
 // Update brings a working copy path to revision and updates its externals.

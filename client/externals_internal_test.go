@@ -73,63 +73,6 @@ func TestRestorePendingExternalRemovalsJoinsErrors(t *testing.T) {
 	}
 }
 
-func TestRestoreCheckedOutExternalsRequiresWCLock(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	working := filepath.Join(t.TempDir(), "wc")
-	db, err := wc.Create(ctx, working, wc.CreateOptions{
-		RepositoryRoot: "file:///repo",
-		RepositoryUUID: "uuid-1",
-		RepositoryPath: "",
-		Revision:       1,
-		Depth:          svn.DepthInfinity,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ext := wc.External{
-		LocalPath:           "ext",
-		ParentPath:          "",
-		RepositoryID:        1,
-		Presence:            wc.PresenceNormal,
-		Kind:                svn.NodeDir,
-		DefinitionPath:      "",
-		DefinitionReposPath: "lib",
-	}
-	if err = db.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Lock the WC with an empty EXTERNALS table, then invoke recovery with a
-	// non-lock original error (context.Canceled) so lock acquisition inside
-	// restoreCheckedOutExternals -> restorePendingExternalRemovalsLocked is the
-	// sole guard preventing an unlocked write.
-	sqlDB, err := sql.Open("sqlite", filepath.Join(working, ".svn", "wc.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = sqlDB.ExecContext(ctx, "INSERT INTO WC_LOCK VALUES(1,'',-1)"); err != nil {
-		_ = sqlDB.Close()
-		t.Fatal(err)
-	}
-	if closeErr := sqlDB.Close(); closeErr != nil {
-		t.Fatal(closeErr)
-	}
-
-	restoreErr := restoreCheckedOutExternals(ctx, working, []wc.External{ext}, wc.UpdateOptions{}, context.Canceled)
-	if !errors.Is(restoreErr, svn.ErrWCLocked) {
-		t.Fatalf("restoreCheckedOutExternals(locked WC) = %v, want ErrWCLocked", restoreErr)
-	}
-	roDB, err := wc.Open(ctx, working, wc.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = roDB.Close() }()
-	if externals, extErr := roDB.Externals(ctx); extErr != nil || len(externals) != 0 {
-		t.Fatalf("EXTERNALS after locked restore = (%+v, %v), want empty", externals, extErr)
-	}
-}
-
 func TestRestoreExternalGuardsAgainstStaleOrDetachedNodes(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
