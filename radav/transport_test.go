@@ -457,13 +457,14 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 			wantOpErr: true,
 		},
 		{
-			name: "*net.DNSError wrapping fmt.Errorf with secret URL",
+			name: "*net.DNSError caching inner fmt.Errorf message in Err alongside UnwrapErr",
 			transport: &net.OpError{
 				Op:  "dial",
 				Net: "tcp",
 				Err: &net.DNSError{
-					Err:        "no such host",
+					Err:        fmt.Sprintf("resolver %s: %v", origChildURL, syscall.ECONNREFUSED),
 					Name:       "missing.example.test",
+					Server:     origChildURL,
 					IsNotFound: true,
 					UnwrapErr:  fmt.Errorf("resolver %s: %w", origChildURL, syscall.ECONNREFUSED),
 				},
@@ -473,10 +474,74 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 			wantOpErr: true,
 		},
 		{
+			name: "*net.DNSError caching inner *url.Error message in Err alongside UnwrapErr",
+			transport: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: &net.DNSError{
+					Err:        (&url.Error{Op: "Post", URL: origChildURL, Err: syscall.ECONNREFUSED}).Error(),
+					Name:       "missing.example.test",
+					Server:     origChildURL,
+					IsNotFound: true,
+					UnwrapErr:  &url.Error{Op: "Post", URL: origChildURL, Err: syscall.ECONNREFUSED},
+				},
+			},
+			wantCause: syscall.ECONNREFUSED,
+			wantDNS:   true,
+			wantOpErr: true,
+		},
+		{
+			name: "*net.DNSError caching secret URL in Err with unchanged UnwrapErr",
+			transport: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: &net.DNSError{
+					Err:        fmt.Sprintf("resolver %s: %v", origChildURL, syscall.ECONNREFUSED),
+					Name:       "missing.example.test",
+					IsNotFound: true,
+					UnwrapErr:  syscall.ECONNREFUSED,
+				},
+			},
+			wantCause: syscall.ECONNREFUSED,
+			wantDNS:   true,
+			wantOpErr: true,
+		},
+		{
+			name: "*net.DNSError caching secret URL in Err and Server with nil UnwrapErr",
+			transport: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: &net.DNSError{
+					Err:        fmt.Sprintf("dial proxy %s: connection refused", origChildURL),
+					Name:       "missing.example.test",
+					Server:     origChildURL,
+					IsNotFound: true,
+				},
+			},
+			wantDNS:   true,
+			wantOpErr: true,
+		},
+		{
 			name:      "fmt.Errorf with secret URL around unchanged *svn.Error",
 			transport: fmt.Errorf("dial proxy %s: %w", origChildURL, svn.NewError(svn.ErrAuthnNoProvider, "no credentials")),
 			wantCode:  svn.ErrAuthnNoProvider,
 			wantCause: svn.ErrAuthnNoProvider,
+		},
+		{
+			name: "*net.DNSError with raw URL-bearing leaf UnwrapErr",
+			transport: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: &net.DNSError{
+					Err:        "doh " + origChildURL,
+					Name:       "missing.example.test",
+					Server:     origChildURL,
+					IsNotFound: true,
+					UnwrapErr:  errors.New("doh " + origChildURL),
+				},
+			},
+			wantDNS:   true,
+			wantOpErr: true,
 		},
 		{
 			name:      "*os.SyscallError wrapping fmt.Errorf with secret URL",
@@ -522,12 +587,16 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 		} else if errors.Is(err, svn.ErrRADAVRequestFailed) {
 			t.Fatalf("%s err = %v, want APR dial error code", customWrap.name, err)
 		}
-		if !errors.Is(err, customWrap.wantCause) {
+		if customWrap.wantCause != nil && !errors.Is(err, customWrap.wantCause) {
 			t.Fatalf("%s lost cause %v: %v", customWrap.name, customWrap.wantCause, err)
 		}
 		if customWrap.wantDNS {
-			if dnsErr, ok := errors.AsType[*net.DNSError](err); !ok || !dnsErr.IsNotFound {
+			dnsErr, ok := errors.AsType[*net.DNSError](err)
+			if !ok || !dnsErr.IsNotFound {
 				t.Fatalf("%s lost *net.DNSError: %v", customWrap.name, err)
+			}
+			if strings.Contains(dnsErr.Error(), proxySecret) || strings.Contains(dnsErr.Error(), querySecret) || strings.Contains(dnsErr.Error(), fragSecret) {
+				t.Fatalf("%s leaked secret in *net.DNSError.Error(): %q", customWrap.name, dnsErr.Error())
 			}
 		}
 		if customWrap.wantOpErr {

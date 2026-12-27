@@ -651,9 +651,69 @@ func sanitizeURLNode(urlErr *url.Error, depth int, budget *int) (bool, error) {
 	return true, &cloned
 }
 
+func hasPotentialURLSecret(s string) bool {
+	return strings.Contains(s, "://") ||
+		strings.ContainsAny(s, "@?#") ||
+		strings.HasPrefix(s, invalidProxyAddrPrefix) ||
+		strings.HasPrefix(s, locationParseErrPrefix)
+}
+
+func defaultSanitizedDNSErrText(isNotFound bool) string {
+	if isNotFound {
+		return "no such host"
+	}
+	return "DNS lookup failed"
+}
+
+func sanitizeLeafDNSNode(dnsErr *net.DNSError, sanName, sanServer string) (bool, error) {
+	sanErr := dnsErr.Err
+	if hasPotentialURLSecret(sanErr) {
+		sanErr = defaultSanitizedDNSErrText(dnsErr.IsNotFound)
+	}
+	if sanErr == dnsErr.Err && sanName == dnsErr.Name && sanServer == dnsErr.Server {
+		return false, dnsErr
+	}
+	cloned := *dnsErr
+	cloned.Name = sanName
+	cloned.Server = sanServer
+	cloned.Err = sanErr
+	return true, &cloned
+}
+
+// sanitizeDNSNode sanitizes net.DNSError's cached Err string alongside
+// UnwrapErr, Name, and Server (since net.DNSError.Error() formats Err rather
+// than UnwrapErr.Error(), and custom/DoH resolvers may cache URL-bearing error
+// strings or endpoint URLs there).
+func sanitizeDNSNode(dnsErr *net.DNSError, depth int, budget *int) (bool, error) {
+	sanName := ra.SanitizeURL(dnsErr.Name)
+	sanServer := ra.SanitizeURL(dnsErr.Server)
+	if dnsErr.UnwrapErr == nil {
+		return sanitizeLeafDNSNode(dnsErr, sanName, sanServer)
+	}
+	childChanged, sanChild := sanitizeErrorNode(dnsErr.UnwrapErr, depth+1, budget)
+	sanErr := errTruncatedURLErrorChain.Error()
+	if sanChild != nil {
+		sanErr = sanChild.Error()
+		if !childChanged && hasPotentialURLSecret(sanErr) {
+			sanErr = defaultSanitizedDNSErrText(dnsErr.IsNotFound)
+			sanChild = nil
+			childChanged = true
+		}
+	}
+	if !childChanged && sanErr == dnsErr.Err && sanName == dnsErr.Name && sanServer == dnsErr.Server {
+		return false, dnsErr
+	}
+	cloned := *dnsErr
+	cloned.Name = sanName
+	cloned.Server = sanServer
+	cloned.UnwrapErr = sanChild
+	cloned.Err = sanErr
+	return true, &cloned
+}
+
 func isKnownSafeSingleWrapper(err error) bool {
 	switch err.(type) { //nolint:errorlint // checking concrete wrapper node on immediate unwrap walk
-	case *net.OpError, *net.DNSError, *os.SyscallError, *tls.CertificateVerificationError, x509.SystemRootsError, *certificateTrustError:
+	case *net.OpError, *os.SyscallError, *tls.CertificateVerificationError, x509.SystemRootsError, *certificateTrustError:
 		return true
 	default:
 		return false
@@ -665,10 +725,6 @@ func cloneKnownSingleWrapper(err, sanNext error) error {
 	case *net.OpError:
 		cloned := *typed
 		cloned.Err = sanNext
-		return &cloned
-	case *net.DNSError:
-		cloned := *typed
-		cloned.UnwrapErr = sanNext
 		return &cloned
 	case *os.SyscallError:
 		cloned := *typed
@@ -734,6 +790,9 @@ func sanitizeErrorNode(err error, depth int, budget *int) (bool, error) {
 	}
 	if urlErr, ok := err.(*url.Error); ok { //nolint:errorlint // inspecting current node on immediate unwrap walk
 		return sanitizeURLNode(urlErr, depth, budget)
+	}
+	if dnsErr, ok := err.(*net.DNSError); ok { //nolint:errorlint // inspecting concrete *net.DNSError node on immediate unwrap walk
+		return sanitizeDNSNode(dnsErr, depth, budget)
 	}
 	if next := errors.Unwrap(err); next != nil {
 		return sanitizeSingleWrapper(err, next, depth, budget)
