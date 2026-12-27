@@ -192,6 +192,14 @@ type stringNetAddr struct {
 func (a stringNetAddr) Network() string { return a.network }
 func (a stringNetAddr) String() string  { return a.address }
 
+type lazyWrapError struct {
+	prefix string
+	err    error
+}
+
+func (e lazyWrapError) Error() string { return e.prefix + ": " + e.err.Error() }
+func (e lazyWrapError) Unwrap() error { return e.err }
+
 //nolint:gosec // G101: synthetic URL tokens verifying dial error URL sanitization
 func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 	t.Parallel()
@@ -812,6 +820,74 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 		t.Fatalf("unsafe inner *url.Error = %#v, want Op=\"HTTP\" and clean URL", innerURLErr)
 	}
 	assertNoSecretInChain(t, "unsafe inner *url.Error.Op", err)
+
+	// 32-level diamond DAGs built via repeated errors.Join(e, e) (~4 billion
+	// virtual leaves if Error() were formatted on original wrapper nodes) must
+	// complete in O(maxSanitizedErrorNodes) without exponential memory growth,
+	// both at top-level/single-wrapped nodes and inside *net.DNSError.UnwrapErr.
+	diamondLeaf := errors.New("dial proxy " + origChildURL + " failed")
+	for range 32 {
+		diamondLeaf = errors.Join(diamondLeaf, diamondLeaf)
+	}
+	for _, diamondCase := range []struct {
+		name      string
+		transport error
+		wantDNS   bool
+	}{
+		{
+			name:      "single-wrapped 32-level errors.Join(e, e) diamond",
+			transport: lazyWrapError{prefix: "outer proxy " + origChildURL, err: errors.Join(joinedSentinel, diamondLeaf)},
+		},
+		{
+			name:      "direct 32-level errors.Join(e, e) diamond",
+			transport: errors.Join(joinedSentinel, diamondLeaf),
+		},
+		{
+			name: "*net.DNSError wrapping 32-level errors.Join(e, e) diamond",
+			transport: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: &net.DNSError{
+					Err:        "doh " + origChildURL,
+					Name:       "missing.example.test",
+					IsNotFound: true,
+					UnwrapErr:  errors.Join(joinedSentinel, diamondLeaf),
+				},
+			},
+			wantDNS: true,
+		},
+	} {
+		diamondTr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, diamondCase.transport
+		})}}
+		resp, err = diamondTr.request(t.Context(), http.MethodGet, rawHref, nil, nil)
+		drainAndClose(resp)
+		if !errors.Is(err, joinedSentinel) || !errors.Is(err, errTruncatedURLErrorChain) {
+			t.Fatalf("%s = %v, want joinedSentinel and errTruncatedURLErrorChain", diamondCase.name, err)
+		}
+		if diamondCase.wantDNS {
+			if dnsErr, ok := errors.AsType[*net.DNSError](err); !ok || !dnsErr.IsNotFound {
+				t.Fatalf("%s lost *net.DNSError: %v", diamondCase.name, err)
+			}
+		}
+		if len(err.Error()) > maxSanitizedErrorTextBytes {
+			t.Fatalf("%s Error() length = %d, exceeds %d", diamondCase.name, len(err.Error()), maxSanitizedErrorTextBytes)
+		}
+		assertNoSecretInChain(t, diamondCase.name, err)
+	}
+
+	// Oversized leaf error strings (> maxSanitizedErrorTextBytes) with trailing
+	// secrets are replaced in O(1) without retaining or leaking the payload.
+	oversizedLeaf := errors.New(strings.Repeat("a", maxSanitizedErrorTextBytes+64) + " " + origChildURL)
+	oversizedTr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, oversizedLeaf
+	})}}
+	resp, err = oversizedTr.request(t.Context(), http.MethodGet, "https://missing.example.test/svn/repo", nil, nil)
+	drainAndClose(resp)
+	if !errors.Is(err, svn.ErrRADAVRequestFailed) || len(err.Error()) > maxSanitizedErrorTextBytes {
+		t.Fatalf("oversized leaf error = %v (len=%d)", err, len(err.Error()))
+	}
+	assertNoSecretInChain(t, "oversized leaf error", err)
 
 	// Wide multi-error exceeding maxSanitizedErrorNodes must still sanitize
 	// trailing branches rather than leaving unvisited branches unsanitized.
