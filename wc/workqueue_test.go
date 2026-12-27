@@ -710,6 +710,51 @@ func TestWorkQueueConcurrentHandlesSerializeReplay(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("same_handle_enqueue_preserved_when_first_item_fails", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		if _, err := db.Enqueue(ctx, DirectoryRemoveWork("invalid\x00name", false)); err != nil {
+			t.Fatal(err)
+		}
+		const extra = 8
+		start := make(chan struct{})
+		enqIDs := make(chan int64, extra)
+		enqErrs := make(chan error, extra)
+		runDone := make(chan error, 1)
+		go func() {
+			<-start
+			runDone <- db.RunWorkQueue(ctx)
+		}()
+		for i := range extra {
+			go func(idx int) {
+				<-start
+				id, err := db.Enqueue(ctx, FileRemoveWork(fmt.Sprintf("extra-%d.txt", idx)))
+				enqIDs <- id
+				enqErrs <- err
+			}(i)
+		}
+		close(start)
+		if runErr := <-runDone; runErr == nil {
+			t.Fatal("RunWorkQueue(missing source) = nil, want error")
+		}
+		ids := make([]int64, 0, extra)
+		for range extra {
+			if err := <-enqErrs; err != nil {
+				t.Fatalf("concurrent Enqueue error = %v", err)
+			}
+			ids = append(ids, <-enqIDs)
+		}
+		for _, id := range ids {
+			var count int
+			if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE WHERE id = ?`, id).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("concurrently enqueued work item %d lost after failed replay (count=%d, err=%v)", id, count, err)
+			}
+		}
+	})
 }
 
 func TestAddAndCommitRejectNonEmptyWorkQueue(t *testing.T) {
@@ -765,6 +810,16 @@ func TestAddAndCommitRejectNonEmptyWorkQueue(t *testing.T) {
 		return nil, nil
 	}, []string{db.RootPath()}, CommitOptions{}); !errors.Is(err, svn.ErrWCCleanupRequired) {
 		t.Fatalf("CommitTargetsWith(non-empty WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
+	}
+	mergeCopySrc := ConflictVersion{
+		UUID:     db.RepositoryUUID(),
+		Root:     db.RepositoryRoot(),
+		Path:     "src/copied.txt",
+		Revision: 1,
+		Kind:     svn.NodeFile,
+	}
+	if err := db.AddMergeCopy(ctx, newFile, mergeCopySrc, svn.Dirent{Kind: svn.NodeFile}, nil, []byte("hello\n")); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("AddMergeCopy(non-empty WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
 	}
 
 	// Once WORK_QUEUE is drained, Add and Mkdir succeed cleanly.

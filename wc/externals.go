@@ -796,16 +796,71 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 			return false, err
 		}
 	}
-	workIDs, err := database.detachFileExternalMetadata(ctx, external.LocalPath, workItems)
-	if err != nil {
+	if err := database.detachAndReplayFileExternal(ctx, external.LocalPath, workItems); err != nil {
 		return false, err
 	}
-	if len(workIDs) > 0 {
-		if err := database.runWorkEntries(withoutCancel(ctx), workIDs); err != nil {
-			return false, errors.Join(ErrExternalDetached, err)
-		}
-	}
 	return true, left
+}
+
+const (
+	fileExternalSavepoint = "SAVEPOINT file_external_remove"
+	fileExternalRollback  = "ROLLBACK TO SAVEPOINT file_external_remove"
+	fileExternalRelease   = "RELEASE SAVEPOINT file_external_remove"
+)
+
+// detachAndReplayFileExternal detaches metadata, inserts standard WC-NG
+// WORK_QUEUE items, and immediately replays those items inside one write-locked
+// savepoint under workQueueMu so:
+//   - SQLite's RESERVED write lock is acquired before reading NODES (honoring
+//     busy_timeout under concurrent disjoint-subtree handles);
+//   - concurrent RunWorkQueue/Cleanup calls on disjoint subtrees cannot see or
+//     execute these WORK_QUEUE rows before replay finishes;
+//   - if item 0 fails before changing disk, the entire detachment rolls back
+//     cleanly with zero leftover WORK_QUEUE entries.
+func (database *Database) detachAndReplayFileExternal(ctx context.Context, localPath string, workItems [][]byte) error {
+	deleteStmt, err := database.prepare(ctx, stmtWorkQueueDelete)
+	if err != nil {
+		return err
+	}
+	database.workQueueMu.Lock()
+	defer database.workQueueMu.Unlock()
+	if _, err = database.sql.ExecContext(ctx, fileExternalSavepoint); err != nil {
+		return sqlTargetError("begin file external removal", localPath, err)
+	}
+	rollback := func() {
+		noCancel := withoutCancel(ctx)
+		_, _ = database.sql.ExecContext(noCancel, fileExternalRollback)
+		_, _ = database.sql.ExecContext(noCancel, fileExternalRelease)
+	}
+	if _, err = database.sql.ExecContext(ctx, workQueueBatchWriteLock); err != nil {
+		rollback()
+		return sqlTargetError("lock file external removal", localPath, err)
+	}
+	workIDs, err := database.detachFileExternalMetadataLocked(ctx, localPath, workItems)
+	if err != nil {
+		rollback()
+		return err
+	}
+	var completed int
+	var runErr error
+	if len(workIDs) > 0 {
+		completed, runErr = database.runWorkEntriesLocked(withoutCancel(ctx), deleteStmt, workIDs)
+	}
+	if runErr != nil && completed == 0 {
+		rollback()
+		return runErr
+	}
+	if _, relErr := database.sql.ExecContext(withoutCancel(ctx), fileExternalRelease); relErr != nil {
+		rollback()
+		if runErr != nil {
+			return errors.Join(ErrExternalDetached, runErr, sqlTargetError("commit partial file external removal", localPath, relErr))
+		}
+		return sqlTargetError("commit file external removal", localPath, relErr)
+	}
+	if runErr != nil {
+		return errors.Join(ErrExternalDetached, runErr)
+	}
+	return nil
 }
 
 func (database *Database) prepareFileExternalRemovalWork(ctx context.Context, external External, targetPath string) ([][]byte, error) {
@@ -870,29 +925,51 @@ func (database *Database) buildFileExternalRemovalWork(ctx context.Context, exte
 }
 
 func (database *Database) detachFileExternalMetadata(ctx context.Context, localPath string, workItems [][]byte) ([]int64, error) {
-	tx, err := database.sql.BeginTx(ctx, nil)
-	if err != nil {
+	database.workQueueMu.Lock()
+	defer database.workQueueMu.Unlock()
+	if _, err := database.sql.ExecContext(ctx, fileExternalSavepoint); err != nil {
 		return nil, sqlTargetError("begin file external removal", localPath, err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	rollback := func() {
+		noCancel := withoutCancel(ctx)
+		_, _ = database.sql.ExecContext(noCancel, fileExternalRollback)
+		_, _ = database.sql.ExecContext(noCancel, fileExternalRelease)
+	}
+	if _, err := database.sql.ExecContext(ctx, workQueueBatchWriteLock); err != nil {
+		rollback()
+		return nil, sqlTargetError("lock file external removal", localPath, err)
+	}
+	workIDs, err := database.detachFileExternalMetadataLocked(ctx, localPath, workItems)
+	if err != nil {
+		rollback()
+		return nil, err
+	}
+	if _, err = database.sql.ExecContext(ctx, fileExternalRelease); err != nil {
+		rollback()
+		return nil, sqlTargetError("commit file external removal", localPath, err)
+	}
+	return workIDs, nil
+}
+
+func (database *Database) detachFileExternalMetadataLocked(ctx context.Context, localPath string, workItems [][]byte) ([]int64, error) {
 	var hasFileExternal bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES WHERE wc_id=? AND local_relpath=? AND file_external=1)`, database.wcID, localPath).Scan(&hasFileExternal); err != nil {
+	if err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES WHERE wc_id=? AND local_relpath=? AND file_external=1)`, database.wcID, localPath).Scan(&hasFileExternal); err != nil {
 		return nil, sqlTargetError("check file external node", localPath, err)
 	}
 	if hasFileExternal {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, localPath); err != nil {
+		if _, err := database.sql.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, localPath); err != nil {
 			return nil, sqlTargetError("delete changes of file external", localPath, err)
 		}
-		if _, err = tx.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND (file_external=1 OR (op_depth>0 AND presence='base-deleted'))`, database.wcID, localPath); err != nil {
+		if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND (file_external=1 OR (op_depth>0 AND presence='base-deleted'))`, database.wcID, localPath); err != nil {
 			return nil, sqlTargetError("delete file external node", localPath, err)
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, localPath); err != nil {
+	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, localPath); err != nil {
 		return nil, sqlTargetError("delete external registration", localPath, err)
 	}
 	workIDs := make([]int64, 0, len(workItems))
 	for _, workData := range workItems {
-		res, execErr := tx.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES (?)`, workData)
+		res, execErr := database.sql.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES (?)`, workData)
 		if execErr != nil {
 			return nil, sqlTargetError("enqueue file external removal", localPath, execErr)
 		}
@@ -904,9 +981,6 @@ func (database *Database) detachFileExternalMetadata(ctx context.Context, localP
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, sqlTargetError("commit file external removal", localPath, err)
 	}
 	return workIDs, nil
 }

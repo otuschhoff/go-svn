@@ -191,6 +191,9 @@ func (db *Database) AddMergeCopy(ctx context.Context, destination string, source
 	if !db.writable {
 		return svn.ErrWCNotLocked
 	}
+	if err := db.VerifyNoWork(ctx); err != nil {
+		return err
+	}
 	if source.Kind != svn.NodeFile && source.Kind != svn.NodeDir || source.Kind != entry.Kind ||
 		source.UUID != db.repository.UUID || source.Root != db.repository.Root ||
 		!source.Revision.IsValid() || !svnpath.RelpathIsCanonical(source.Path) {

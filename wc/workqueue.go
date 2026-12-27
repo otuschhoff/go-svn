@@ -149,6 +149,8 @@ func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, 
 	if err != nil {
 		return 0, err
 	}
+	database.workQueueMu.Lock()
+	defer database.workQueueMu.Unlock()
 	result, err := prepared.ExecContext(ctx, data)
 	if err != nil {
 		return 0, fmt.Errorf("enqueue work item: %w", err)
@@ -251,10 +253,10 @@ func (database *Database) runNextWorkQueueBatch(ctx context.Context, deleteStmt 
 	}
 	batch, err := database.nextWorkQueueBatch(ctx)
 	if err != nil || len(batch) == 0 {
-		return false, database.finishWorkQueueBatch(ctx, 0, err)
+		return false, database.finishWorkQueueBatch(ctx, err)
 	}
-	completed, runErr := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
-	return true, database.finishWorkQueueBatch(ctx, completed, runErr)
+	_, runErr := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
+	return true, database.finishWorkQueueBatch(ctx, runErr)
 }
 
 // runWorkEntries replays only the caller-owned WORK_QUEUE row IDs inside a
@@ -277,15 +279,20 @@ func (database *Database) runWorkEntries(ctx context.Context, ids []int64) error
 	}
 	database.workQueueMu.Lock()
 	defer database.workQueueMu.Unlock()
-	if err = database.beginWorkQueueBatch(ctx); err != nil {
-		return err
+	_, err = database.runWorkEntriesLocked(ctx, deleteStmt, ids)
+	return err
+}
+
+func (database *Database) runWorkEntriesLocked(ctx context.Context, deleteStmt *sql.Stmt, ids []int64) (int, error) {
+	if err := database.beginWorkQueueBatch(ctx); err != nil {
+		return 0, err
 	}
 	batch, err := database.loadWorkQueueEntries(ctx, ids)
 	if err != nil || len(batch) == 0 {
-		return database.finishWorkQueueBatch(ctx, 0, err)
+		return 0, database.finishWorkQueueBatch(ctx, err)
 	}
 	completed, runErr := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
-	return database.finishWorkQueueBatch(ctx, completed, runErr)
+	return completed, database.finishWorkQueueBatch(ctx, runErr)
 }
 
 func (database *Database) loadWorkQueueEntries(ctx context.Context, ids []int64) ([]workQueueEntry, error) {
@@ -304,13 +311,12 @@ func (database *Database) loadWorkQueueEntries(ctx context.Context, ids []int64)
 	return batch, nil
 }
 
-func (database *Database) finishWorkQueueBatch(ctx context.Context, completed int, runErr error) error {
+func (database *Database) finishWorkQueueBatch(ctx context.Context, runErr error) error {
 	noCancel := withoutCancel(ctx)
-	if completed == 0 && runErr != nil {
-		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRollback)
-		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRelease)
-		return runErr
-	}
+	// Release rather than roll back when completed == 0: no work item has
+	// committed SQLite writes before failing, so releasing avoids rolling back
+	// any unrelated write on the same connection while keeping the failing item
+	// at the head of WORK_QUEUE.
 	if _, releaseErr := database.sql.ExecContext(noCancel, workQueueBatchRelease); releaseErr != nil {
 		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRollback)
 		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRelease)

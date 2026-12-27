@@ -1652,6 +1652,108 @@ func TestBuildFileExternalRemovalWorkPropagatesBoundaryError(t *testing.T) {
 	}
 }
 
+func TestConcurrentFileExternalRemovalsAcrossHandlesDoNotSQLiteBusy(t *testing.T) {
+	t.Parallel()
+	db1 := createTestWorkingCopy(t)
+	defer testutil.Close(t, db1)
+	ctx := t.Context()
+
+	if _, err := db1.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(ctx, db1.RootPath(), Options{Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, db2)
+	db3, err := Open(ctx, db1.RootPath(), Options{Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, db3)
+
+	const count = 8
+	exts := make([]External, 0, count)
+	for i := range count {
+		dir := string(rune('a' + i))
+		rel := dir + "/fext.txt"
+		full := filepath.Join(db1.RootPath(), dir, "fext.txt")
+		if err = os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(full, []byte("orig\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db1.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,?,0,?,1,?,1,'normal','file',1,5)`, rel, dir, "lib/"+rel); err != nil {
+			t.Fatal(err)
+		}
+		ext := External{
+			LocalPath:           rel,
+			ParentPath:          dir,
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeFile,
+			DefinitionPath:      "",
+			DefinitionReposPath: "lib/" + rel,
+		}
+		if err = db1.RegisterExternal(ctx, ext); err != nil {
+			t.Fatal(err)
+		}
+		exts = append(exts, ext)
+	}
+
+	// Race two disjoint handles removing half of the file externals each while
+	// a third handle concurrently runs RunWorkQueue: write-locked savepoints
+	// must avoid SQLITE_BUSY upgrades and keep in-flight work items isolated.
+	start := make(chan struct{})
+	errs := make(chan error, 3)
+	go func() {
+		<-start
+		for _, ext := range exts[:count/2] {
+			if rmErr := db1.RemoveExternal(ctx, ext, true); rmErr != nil {
+				errs <- rmErr
+				return
+			}
+		}
+		errs <- nil
+	}()
+	go func() {
+		<-start
+		for _, ext := range exts[count/2:] {
+			if rmErr := db2.RemoveExternal(ctx, ext, true); rmErr != nil {
+				errs <- rmErr
+				return
+			}
+		}
+		errs <- nil
+	}()
+	go func() {
+		<-start
+		for range count {
+			if wqErr := db3.RunWorkQueue(ctx); wqErr != nil {
+				errs <- wqErr
+				return
+			}
+		}
+		errs <- nil
+	}()
+	close(start)
+	for range 3 {
+		if runErr := <-errs; runErr != nil {
+			t.Fatalf("concurrent file-external removal error = %v, want nil", runErr)
+		}
+	}
+	if remaining, extErr := db1.Externals(ctx); extErr != nil || len(remaining) != 0 {
+		t.Fatalf("remaining EXTERNALS = (%+v, %v), want empty", remaining, extErr)
+	}
+	for i := range count {
+		dir := filepath.Join(db1.RootPath(), string(rune('a'+i)))
+		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("empty parent dir %s still exists: %v", dir, statErr)
+		}
+	}
+}
+
 func TestRemoveExternalRestoreFailureMarksErrExternalRestore(t *testing.T) {
 	t.Parallel()
 	t.Run("obstructed_file_external", func(t *testing.T) {

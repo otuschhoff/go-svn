@@ -1003,10 +1003,8 @@ func (m *mergeDriver) installAddedNode(ctx context.Context, name, local string, 
 	if propsOut != nil {
 		after.properties = propsOut
 	}
-	if !copyNode {
-		if err = m.db.VerifyNoWork(ctx); err != nil {
-			return after, err
-		}
+	if err = m.db.VerifyNoWork(ctx); err != nil {
+		return after, err
 	}
 	if err = writeAddedNodeOnDisk(local, after, existingDir); err != nil {
 		return after, err
