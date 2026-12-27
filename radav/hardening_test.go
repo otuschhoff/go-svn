@@ -419,6 +419,8 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 	for _, badRedirect := range []string{
 		srv.URL + "/repo/trunk?token=" + redirQuerySecret + "#" + redirFragSecret,
 		"/repo?token=" + redirQuerySecret,
+		"https://" + redirPassSecret + "@other.example/repo",
+		"//" + redirPassSecret + "@other.example/repo",
 		"https://alice:" + redirPassSecret + "@other.example/repo?sig=" + redirQuerySecret + "#" + redirFragSecret,
 		"https://alice:" + redirPassSecret + "@other.example/%zz?token=" + redirQuerySecret + "#" + redirFragSecret,
 		"http:/alice:" + redirPassSecret + "@other.example/repo?token=" + redirQuerySecret,
@@ -468,6 +470,46 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 	tempErr := statusError(tempResp)
 	if tempErr.Code != svn.ErrRADAVRelocated || strings.Contains(tempErr.Message, redirPassSecret) || strings.Contains(tempErr.Message, redirQuerySecret) || strings.Contains(tempErr.Message, redirFragSecret) || !strings.Contains(tempErr.Message, "https://alice:xxxxx@other.example/moved") {
 		t.Fatalf("temporary redirect statusError = %q", tempErr.Message)
+	}
+	// Permanent and temporary redirect diagnostics (301/302/303/307/308), DAV
+	// reference/href validators, and confinement errors must also redact
+	// username-only bearer tokens ("https://token@host/...").
+	for _, statusCode := range []int{
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect,
+	} {
+		bearerResp := &http.Response{
+			StatusCode: statusCode,
+			Header:     http.Header{"Location": []string{"https://" + redirPassSecret + "@other.example/repo"}},
+		}
+		bearerErr := statusError(bearerResp)
+		if bearerErr.Code != svn.ErrRADAVRelocated || strings.Contains(bearerErr.Message, redirPassSecret) || !strings.Contains(bearerErr.Message, "'<redacted>'") {
+			t.Fatalf("statusError(%d, bearer Location) = %q, want redacted relocation", statusCode, bearerErr.Message)
+		}
+	}
+	if _, advErr := resolveAdvertisedURL(srv.URL+"/repo", "https://"+redirPassSecret+"@other.example/repo"); !errors.Is(advErr, svn.ErrRAIllegalURL) || strings.Contains(advErr.Error(), redirPassSecret) {
+		t.Fatalf("resolveAdvertisedURL(bearer) = %v", advErr)
+	}
+	if _, resErr := resolveURL(srv.URL+"/repo", "https://"+redirPassSecret+"@other.example/repo"); !errors.Is(resErr, svn.ErrRAIllegalURL) || strings.Contains(resErr.Error(), redirPassSecret) {
+		t.Fatalf("resolveURL(bearer) = %v", resErr)
+	}
+	if _, _, childErr := extractDirChildName("https://"+redirPassSecret+"@other.example/repo/child", "https://example.test", "/repo"); childErr == nil || strings.Contains(childErr.Error(), redirPassSecret) {
+		t.Fatalf("extractDirChildName(bearer) = %v", childErr)
+	}
+	if confBearerErr := illegalRepositoryURL("https://" + redirPassSecret + "@other.example/repo"); !errors.Is(confBearerErr, svn.ErrRAIllegalURL) || strings.Contains(confBearerErr.Error(), redirPassSecret) {
+		t.Fatalf("illegalRepositoryURL(bearer) = %v", confBearerErr)
+	}
+	pinnedTr := sessionTransportForTest(t)
+	if pinErr := pinnedTr.pinOrigin("https://example.test/repo"); pinErr != nil {
+		t.Fatal(pinErr)
+	}
+	bearerCrossResp, bearerCrossErr := pinnedTr.request(ctx, http.MethodGet, "https://"+redirPassSecret+"@other.example/repo", nil, nil)
+	drainAndClose(bearerCrossResp)
+	if !errors.Is(bearerCrossErr, svn.ErrRAIllegalURL) || strings.Contains(bearerCrossErr.Error(), redirPassSecret) {
+		t.Fatalf("transport.request(bearer) = %v", bearerCrossErr)
 	}
 	// Whereas a clean 301 discovery redirect ("/redirect-me" -> "/repo/") still succeeds!
 	redirectTarget.Store("/repo/")

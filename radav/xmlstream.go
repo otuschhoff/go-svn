@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -59,9 +58,9 @@ func statusError(response *http.Response) *svn.Error {
 	var message string
 	switch response.StatusCode {
 	case http.StatusMovedPermanently:
-		code, message = svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved permanently to '%s'", ra.SanitizeURL(response.Header.Get("Location")))
+		code, message = svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved permanently to '%s'", sanitizeTransportURL(response.Header.Get("Location")))
 	case http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
-		code, message = svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved temporarily to '%s'", ra.SanitizeURL(response.Header.Get("Location")))
+		code, message = svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved temporarily to '%s'", sanitizeTransportURL(response.Header.Get("Location")))
 	case http.StatusCreated:
 		message = fmt.Sprintf("Path '%s' unexpectedly created", target)
 	case http.StatusNoContent:

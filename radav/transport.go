@@ -41,11 +41,11 @@ func (transport *transport) pinOrigin(rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		// Never wrap *url.Error with %w: url.Error.URL holds the unredacted rawURL.
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", ra.SanitizeURL(rawURL)))
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", sanitizeTransportURL(rawURL)))
 	}
 	origin := canonicalOrigin(parsed)
 	if origin == "" {
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", ra.SanitizeURL(rawURL)))
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", sanitizeTransportURL(rawURL)))
 	}
 	transport.pinnedOrigin.Store(&origin)
 	return nil
@@ -458,7 +458,7 @@ func (transport *transport) installRedirectPolicy(client *http.Client) {
 		}
 		for _, prior := range via {
 			if prior.URL.String() == request.URL.String() {
-				return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("Redirect cycle detected for URL '%s'", ra.SanitizeURL(request.URL.String())))
+				return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("Redirect cycle detected for URL '%s'", sanitizeTransportURL(request.URL.String())))
 			}
 		}
 		request.Method = previous.Method
@@ -535,11 +535,11 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	request, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
 		_ = body.Close()
-		return nil, svn.NewError(svn.ErrRADAVCreatingRequest, fmt.Sprintf("invalid DAV request URL %q", ra.SanitizeURL(rawURL)))
+		return nil, svn.NewError(svn.ErrRADAVCreatingRequest, fmt.Sprintf("invalid DAV request URL %q", sanitizeTransportURL(rawURL)))
 	}
 	if pinned := transport.origin(); pinned != "" && canonicalOrigin(request.URL) != pinned {
 		_ = body.Close()
-		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV request %q (session pinned to %s)", ra.SanitizeURL(rawURL), pinned))
+		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV request %q (session pinned to %s)", sanitizeTransportURL(rawURL), pinned))
 	}
 	request.ContentLength = length
 	request.GetBody = getBody
