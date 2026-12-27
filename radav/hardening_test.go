@@ -751,8 +751,13 @@ func TestPropertyNameBoundsAndInvalidInheritance(t *testing.T) {
 					SupportedPosts: map[string]bool{"create-txn-with-props": createWithProps},
 				},
 			}
-			if _, err := commitSess.GetCommitEditor(ctx, svn.Props{badProp: []byte("v")}, nil, false, nil); !errors.Is(err, svn.ErrBadPropertyValue) {
-				t.Errorf("GetCommitEditor(withProps=%v, %q) = %v, want ErrBadPropertyValue", createWithProps, badProp, err)
+			_, commitErr := commitSess.GetCommitEditor(ctx, svn.Props{badProp: []byte("v")}, nil, false, nil)
+			wantReject := !createWithProps || badProp == "" || strings.IndexByte(badProp, 0) >= 0
+			if wantReject && !errors.Is(commitErr, svn.ErrBadPropertyValue) {
+				t.Errorf("GetCommitEditor(withProps=%v, %q) = %v, want ErrBadPropertyValue", createWithProps, badProp, commitErr)
+			}
+			if !wantReject && commitErr != nil {
+				t.Errorf("GetCommitEditor(withProps=true, skel %q) = %v, want nil", badProp, commitErr)
 			}
 		}
 		dir := &commitDir{properties: make(svn.Props)}
@@ -813,6 +818,11 @@ func TestPropertyNameBoundsAndInvalidInheritance(t *testing.T) {
 
 	if got := hits.Load(); got != 0 {
 		t.Fatalf("validation failures triggered %d HTTP requests, want 0", got)
+	}
+	if confErr := illegalRepositoryURL("https://alice:s3cr3t@example.test/outside?tok=q"); !errors.Is(confErr, svn.ErrRAIllegalURL) ||
+		!strings.Contains(confErr.Error(), "is invalid or outside the repository") ||
+		strings.Contains(confErr.Error(), "s3cr3t") || strings.Contains(confErr.Error(), "tok=") {
+		t.Fatalf("illegalRepositoryURL diagnostic = %q", confErr.Error())
 	}
 }
 

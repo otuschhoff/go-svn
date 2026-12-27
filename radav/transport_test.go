@@ -191,12 +191,18 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 		querySecret = "dial-query-s3cr3t"
 		fragSecret  = "dial-frag-s3cr3t"
 	)
-	assertNoSecretInChain := func(t *testing.T, label string, err error) {
+	var assertNoSecretInChain func(t *testing.T, label string, err error)
+	assertNoSecretInChain = func(t *testing.T, label string, err error) {
 		t.Helper()
 		for cur := err; cur != nil; cur = errors.Unwrap(cur) {
 			msg := cur.Error()
 			if strings.Contains(msg, passSecret) || strings.Contains(msg, proxySecret) || strings.Contains(msg, querySecret) || strings.Contains(msg, fragSecret) {
 				t.Fatalf("%s leaked secret in error chain %T: %v", label, cur, cur)
+			}
+			if multi, ok := cur.(interface{ Unwrap() []error }); ok {
+				for _, child := range multi.Unwrap() {
+					assertNoSecretInChain(t, label, child)
+				}
 			}
 		}
 	}
@@ -279,6 +285,50 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 		t.Fatalf("joined *svn.Error = %v, want ErrAuthnNoProvider", err)
 	}
 	assertNoSecretInChain(t, "svn.Wrap(errors.Join)", err)
+
+	// Custom transport returning errors.Join(sentinel, *url.Error / *svn.Error / parseErr)
+	// must sanitize all branches while preserving every joined cause for errors.Is.
+	joinedSentinel := errors.New("custom-joined-sentinel")
+	badJoinedProxy := "https://alice:" + proxySecret + "#rest@proxy.example.test/"
+	_, joinedParseErr := url.Parse(badJoinedProxy) //nolint:staticcheck // SA1007: intentionally constructing a malformed-URL parse error fixture
+	for _, joinedCase := range []struct {
+		name      string
+		transport error
+		wantExtra error
+	}{
+		{
+			name: "join(sentinel, *url.Error)",
+			transport: errors.Join(joinedSentinel, &url.Error{
+				Op:  "proxyconnect",
+				URL: origChildURL,
+				Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+			}),
+			wantExtra: syscall.ECONNREFUSED,
+		},
+		{
+			name:      "join(sentinel, svn.Wrap(*url.Error))",
+			transport: errors.Join(joinedSentinel, svn.Wrap(svn.ErrAuthnNoProvider, "proxy", &url.Error{Op: "Get", URL: origChildURL, Err: syscall.ECONNREFUSED})),
+			wantExtra: svn.ErrAuthnNoProvider,
+		},
+		{
+			name:      "join(sentinel, url.Parse)",
+			transport: errors.Join(joinedSentinel, joinedParseErr),
+			wantExtra: svn.ErrRADAVRequestFailed,
+		},
+	} {
+		joinedTr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, joinedCase.transport
+		})}}
+		resp, err = joinedTr.request(t.Context(), http.MethodGet, rawHref, nil, nil)
+		drainAndClose(resp)
+		if !errors.Is(err, joinedSentinel) || !errors.Is(err, joinedCase.wantExtra) {
+			t.Fatalf("%s lost joined causes: err=%v", joinedCase.name, err)
+		}
+		if strings.Contains(err.Error(), passSecret) || strings.Contains(err.Error(), proxySecret) || strings.Contains(err.Error(), querySecret) || strings.Contains(err.Error(), fragSecret) {
+			t.Fatalf("%s leaked secret in Error(): %v", joinedCase.name, err)
+		}
+		assertNoSecretInChain(t, joinedCase.name, err)
+	}
 
 	// 4) Deep *url.Error chains beyond maxSanitizedErrorDepth (e.g. 12 layers and
 	//    80 layers, as well as nil-leaf chains) must never expose trailing

@@ -559,22 +559,50 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 
 const (
 	maxSanitizedErrorDepth = 8
-	maxTailUnwrapSteps     = 64
+	maxSanitizedErrorNodes = 64
 )
 
 var errTruncatedURLErrorChain = errors.New("nested URL error chain truncated")
+
+type multiUnwrapper interface {
+	Unwrap() []error
+}
+
+func hasMultiUnwrap(err error) bool {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if _, ok := cur.(multiUnwrapper); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func topSVNError(err error) (*svn.Error, bool) {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if _, isMulti := cur.(multiUnwrapper); isMulti {
+			return nil, false
+		}
+		if svnErr, ok := cur.(*svn.Error); ok { //nolint:errorlint // walk single-parent chain before any multi-error fork
+			return svnErr, true
+		}
+	}
+	return nil, false
+}
 
 func wrapClientDoError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if svnErr, ok := errors.AsType[*svn.Error](err); ok {
+	if svnErr, ok := topSVNError(err); ok {
 		return sanitizeSVNError(svnErr)
 	}
-	if parseErr := sanitizeTransportParseError(err); parseErr != nil {
-		return parseErr
+	if !hasMultiUnwrap(err) {
+		if parseErr := sanitizeTransportParseError(err); parseErr != nil {
+			return parseErr
+		}
 	}
-	err = sanitizeErrorChain(err, 0)
+	budget := maxSanitizedErrorNodes
+	err = sanitizeErrorChain(err, 0, &budget)
 	if dialErr := ra.DialError(err, "Error running context", "nodename nor servname provided, or not known"); dialErr != nil {
 		return dialErr
 	}
@@ -588,16 +616,28 @@ func sanitizeSVNError(svnErr *svn.Error) error {
 	if _, hasURL := errors.AsType[*url.Error](svnErr.Child); !hasURL && sanitizeTransportParseError(svnErr.Child) == nil {
 		return svnErr
 	}
+	budget := maxSanitizedErrorNodes
 	cloned := *svnErr
-	cloned.Child = sanitizeErrorChain(svnErr.Child, 1)
+	cloned.Child = sanitizeErrorChain(svnErr.Child, 1, &budget)
 	return &cloned
 }
 
-func stripURLErrorsFromTail(err error) error {
+func stripURLErrorsFromTail(err error, budget *int) error {
 	cur := err
-	for range maxTailUnwrapSteps {
+	for *budget > 0 {
+		*budget--
 		if cur == nil {
 			return errTruncatedURLErrorChain
+		}
+		if multi, ok := cur.(multiUnwrapper); ok {
+			children := multi.Unwrap()
+			rebuilt := make([]error, 0, len(children))
+			for _, child := range children {
+				if child != nil {
+					rebuilt = append(rebuilt, stripURLErrorsFromTail(child, budget))
+				}
+			}
+			return errors.Join(rebuilt...)
 		}
 		if parseErr := sanitizeTransportParseError(cur); parseErr != nil {
 			return parseErr
@@ -611,9 +651,23 @@ func stripURLErrorsFromTail(err error) error {
 	return errTruncatedURLErrorChain
 }
 
-func sanitizeErrorChain(err error, depth int) error {
+func sanitizeErrorChain(err error, depth int, budget *int) error {
 	if err == nil {
 		return nil
+	}
+	if *budget <= 0 {
+		return errTruncatedURLErrorChain
+	}
+	*budget--
+	if multi, ok := err.(multiUnwrapper); ok {
+		children := multi.Unwrap()
+		rebuilt := make([]error, 0, len(children))
+		for _, child := range children {
+			if child != nil {
+				rebuilt = append(rebuilt, sanitizeErrorChain(child, depth+1, budget))
+			}
+		}
+		return errors.Join(rebuilt...)
 	}
 	if parseErr := sanitizeTransportParseError(err); parseErr != nil {
 		return parseErr
@@ -622,24 +676,24 @@ func sanitizeErrorChain(err error, depth int) error {
 		return err
 	}
 	if depth >= maxSanitizedErrorDepth {
-		return stripURLErrorsFromTail(err)
+		return stripURLErrorsFromTail(err, budget)
 	}
 	if svnErr, ok := err.(*svn.Error); ok { //nolint:errorlint // inspecting current node in bounded unwrap chain
 		cloned := *svnErr
-		cloned.Child = sanitizeErrorChain(svnErr.Child, depth+1)
+		cloned.Child = sanitizeErrorChain(svnErr.Child, depth+1, budget)
 		return &cloned
 	}
 	if urlErr, ok := err.(*url.Error); ok { //nolint:errorlint // inspecting current node in bounded unwrap chain
 		cloned := *urlErr
 		cloned.URL = ra.SanitizeURL(urlErr.URL)
-		cloned.Err = sanitizeErrorChain(urlErr.Err, depth+1)
+		cloned.Err = sanitizeErrorChain(urlErr.Err, depth+1, budget)
 		return &cloned
 	}
 	if innerSVN, ok := errors.AsType[*svn.Error](err); ok {
-		return sanitizeErrorChain(innerSVN, depth+1)
+		return sanitizeErrorChain(innerSVN, depth+1, budget)
 	}
 	if innerURL, ok := errors.AsType[*url.Error](err); ok {
-		return sanitizeErrorChain(innerURL, depth+1)
+		return sanitizeErrorChain(innerURL, depth+1, budget)
 	}
 	return errTruncatedURLErrorChain
 }
@@ -656,6 +710,9 @@ const (
 // cause (which can embed ":password" port errors or pre-fragment-truncated
 // userinfo directly inside url.Error.Err / error text).
 func sanitizeTransportParseError(err error) error {
+	if hasMultiUnwrap(err) {
+		return nil
+	}
 	cause := err
 	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		if urlErr.Op == urlErrorParseOp {

@@ -207,7 +207,7 @@ func normalizeURLPath(escapedPath string) (string, bool) {
 }
 
 func illegalRepositoryURL(rawURL string) error {
-	return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", ra.SanitizeURL(rawURL)))
+	return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL %q is invalid or outside the repository", ra.SanitizeURL(rawURL)))
 }
 
 func confinedRelpath(rootURL, rawURL string) (string, error) {

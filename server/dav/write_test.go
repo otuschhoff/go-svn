@@ -487,15 +487,23 @@ func TestOversizedPropertyTagNamesAndLargeValuesEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("PROPPATCH and GetCommitEditor reject >256 KiB raw and >2 MiB expanded property names", func(t *testing.T) {
+	t.Run("PROPPATCH rejects >256 KiB raw / >2 MiB expanded names while skel commits preserve non-XML parity", func(t *testing.T) {
 		for _, badName := range []string{overlongRawName, overlongColonName, overlongEscMarkerName, "odd name"} {
 			if clientErr := sess.ChangeRevProp(ctx, 1, badName, []byte("v"), nil, false); !errors.Is(clientErr, svn.ErrBadPropertyValue) {
 				t.Fatalf("radav ChangeRevProp(len=%d) = %v, want ErrBadPropertyValue", len(badName), clientErr)
 			}
-			if _, commitEdErr := sess.GetCommitEditor(ctx, svn.Props{badName: []byte("v")}, nil, false, nil); !errors.Is(commitEdErr, svn.ErrBadPropertyValue) {
-				t.Fatalf("radav GetCommitEditor(len=%d) = %v, want ErrBadPropertyValue", len(badName), commitEdErr)
-			}
 			if badName == "odd name" {
+				// HTTPv2 create-txn-with-props sends commit revprops as skel atoms
+				// (matching libsvn_ra_serf/commit.c and svnsync 1.15), so GetCommitEditor
+				// accepts "odd name" while still rejecting empty and NUL-containing names.
+				skelEd, skelEdErr := sess.GetCommitEditor(ctx, svn.Props{"odd name": []byte("v")}, nil, false, nil)
+				if skelEdErr != nil {
+					t.Fatalf("radav HTTPv2 skel GetCommitEditor(\"odd name\") = %v, want nil", skelEdErr)
+				}
+				_ = skelEd.AbortEdit(ctx)
+				if _, nulErr := sess.GetCommitEditor(ctx, svn.Props{"bad\x00name": []byte("v")}, nil, false, nil); !errors.Is(nulErr, svn.ErrBadPropertyValue) {
+					t.Fatalf("radav GetCommitEditor(NUL) = %v, want ErrBadPropertyValue", nulErr)
+				}
 				continue
 			}
 			body := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:set><D:prop><C:` + badName + `>v</C:` + badName + `></D:prop></D:set></D:propertyupdate>`

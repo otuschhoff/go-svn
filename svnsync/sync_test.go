@@ -469,7 +469,35 @@ func TestMirrorSyncWithOversizedRevPropNamesOverDAVAndFile(t *testing.T) {
 		diskRev2, err := dstRepo.RevisionProps(ctx, 2)
 		check(t, err)
 		if _, exists := diskRev2["odd name"]; exists {
-			t.Fatal("DAV mirror unexpectedly stored non-XML key 'odd name'")
+			t.Fatal("DAV->DAV mirror unexpectedly stored non-XML key 'odd name'")
+		}
+
+		// Verify file:// -> HTTPv2 DAV Sync preserves non-XML skel revprops ("odd name")
+		// via create-txn-with-props, matching Apache svnsync 1.15.0.
+		fileToDAVDir := filepath.Join(t.TempDir(), "file-to-dav-dst")
+		fileToDAVRepo, err := repos.Create(ctx, fileToDAVDir, repos.CreateOptions{})
+		check(t, err)
+		defer testutil.Close(t, fileToDAVRepo)
+		testutil.InstallAcceptingHook(t, fileToDAVDir, "pre-revprop-change")
+		fileToDAVSrv := httptest.NewServer(&dav.Handler{RootPath: fileToDAVDir, MountPath: "/dst", User: func(*http.Request) string { return "syncer" }})
+		defer fileToDAVSrv.Close()
+
+		srcFileURL, err := svnpath.DirentToFileURL(srcDir)
+		check(t, err)
+		fileSrcSess, _, err := ra.Open(ctx, srcFileURL, nil)
+		check(t, err)
+		defer testutil.Close(t, fileSrcSess)
+		davDstSess, _, err := ra.Open(ctx, fileToDAVSrv.URL+"/dst", nil)
+		check(t, err)
+		defer testutil.Close(t, davDstSess)
+
+		fileToDAVMirror := Mirror{Source: fileSrcSess, Destination: davDstSess}
+		check(t, fileToDAVMirror.Init(ctx, false))
+		check(t, fileToDAVMirror.Sync(ctx))
+		fileToDAVDiskRev2, err := fileToDAVRepo.RevisionProps(ctx, 2)
+		check(t, err)
+		if string(fileToDAVDiskRev2["odd name"]) != "non-xml" {
+			t.Fatalf("file://->HTTPv2 DAV Sync did not preserve skel 'odd name' revprop: %v", fileToDAVDiskRev2)
 		}
 	})
 

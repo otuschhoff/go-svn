@@ -249,6 +249,35 @@ func TestPropertyDecoderReversibleLiteralMarkerNonCollision(t *testing.T) {
 			t.Fatalf("ValidPropertyTag(len=%d) round-trip err=%v", len(nearLimitTag), err)
 		}
 	}
+	// Exact boundary-length start/end tags ("C:" + local == MaxPropertyTagRawBytes,
+	// where the closing tag "</C:..." has 1 extra '/' byte, as well as exact
+	// MaxPropertyDecoderTagBytes expanded length) must decode cleanly on both
+	// start and end tags, while +1 byte fails with ErrPropertyTagTooLarge.
+	exactRawLocal := strings.Repeat("a", MaxPropertyTagRawBytes-len("C:"))
+	var exactRawDoc struct {
+		XMLName xml.Name
+		Text    string `xml:",chardata"`
+	}
+	exactRawXML := []byte(`<C:` + exactRawLocal + ` xmlns:C="http://subversion.tigris.org/xmlns/custom/">exact-raw</C:` + exactRawLocal + `>`)
+	if err := PropertyDecoder(exactRawXML).Decode(&exactRawDoc); err != nil || PropertyName(exactRawDoc.XMLName) != exactRawLocal || exactRawDoc.Text != "exact-raw" {
+		t.Fatalf("exact MaxPropertyTagRawBytes start/end tag decode failed: err=%v text=%q", err, exactRawDoc.Text)
+	}
+	// Exact expanded limit: "C:" (2 bytes) + 161,319 ":" (161,319 * 13 = 2,097,147) + "aaa" (3) == 2,097,152 == MaxPropertyDecoderTagBytes.
+	const exactColons = (MaxPropertyDecoderTagBytes - len("C:")) / len(propertyColonReplacement)
+	const exactPad = (MaxPropertyDecoderTagBytes - len("C:")) % len(propertyColonReplacement)
+	exactExpLocal := strings.Repeat("a", exactPad) + strings.Repeat(":", exactColons)
+	var exactExpDoc struct {
+		XMLName xml.Name
+		Text    string `xml:",chardata"`
+	}
+	exactExpXML := []byte(`<C:` + exactExpLocal + ` xmlns:C="http://subversion.tigris.org/xmlns/custom/">exact-exp</C:` + exactExpLocal + `>`)
+	if err := PropertyDecoder(exactExpXML).Decode(&exactExpDoc); err != nil || PropertyName(exactExpDoc.XMLName) != exactExpLocal || exactExpDoc.Text != "exact-exp" {
+		t.Fatalf("exact MaxPropertyDecoderTagBytes start/end tag decode failed: err=%v text=%q", err, exactExpDoc.Text)
+	}
+	overByOneExpXML := []byte(`<C:b` + exactExpLocal + ` xmlns:C="http://subversion.tigris.org/xmlns/custom/">x</C:b` + exactExpLocal + `>`)
+	if err := PropertyDecoder(overByOneExpXML).Decode(&exactExpDoc); !errors.Is(err, ErrPropertyTagTooLarge) {
+		t.Fatalf("expanded +1 byte = %v, want ErrPropertyTagTooLarge", err)
+	}
 	// Bare "<C: .../>" with no local name is never rewritten by PropertyDecoder
 	// and produces an ignored empty PropertyName, while a trailing-colon tag with
 	// a literal marker escapes the marker and preserves namespace resolution.

@@ -211,16 +211,16 @@ func skipSpecialMarkup(afterLT []byte) int {
 
 // scanTagColons inspects an XML start or end tag name immediately following '<'
 // and returns (colons, consumedBytes), scanning all contiguous XML NameChar and
-// ':' bytes up to MaxPropertyTagRawBytes+1 so leading-colon default-ns
-// names (e.g. <:foo__svn_esc_c__bar/>) and overlong digit-start/colon-start
-// names are both scanned and bounded before reaching encoding/xml.
+// ':' bytes up to MaxPropertyTagRawBytes+1 (excluding any leading '/' on end
+// tags) so start and end tags share the exact same tag-name limit.
 func scanTagColons(afterLT []byte) (int, int) {
-	pos := 0
+	start := 0
 	if len(afterLT) > 0 && afterLT[0] == '/' {
-		pos = 1
+		start = 1
 	}
+	pos := start
 	colons := 0
-	for pos < len(afterLT) && pos <= MaxPropertyTagRawBytes {
+	for pos < len(afterLT) && pos-start <= MaxPropertyTagRawBytes {
 		b := afterLT[pos]
 		if b == ':' {
 			colons++
@@ -235,11 +235,19 @@ func scanTagColons(afterLT []byte) (int, int) {
 	return colons, pos
 }
 
+func tagNameLen(tag []byte) (int, int) {
+	if len(tag) > 0 && tag[0] == '/' {
+		return 1, len(tag) - 1
+	}
+	return 0, len(tag)
+}
+
 func expandedTagExceedsLimit(tag []byte, localStart, limit int) bool {
-	if len(tag) > limit {
+	start, nameLen := tagNameLen(tag)
+	if nameLen > limit {
 		return true
 	}
-	expanded := localStart
+	expanded := localStart - start
 	rem := tag[localStart:]
 	for len(rem) > 0 {
 		switch {
@@ -320,7 +328,7 @@ func hasTagNeedingEscape(body []byte) bool {
 			continue
 		}
 		colons, n := scanTagColons(body)
-		if n > MaxPropertyTagRawBytes {
+		if _, nameLen := tagNameLen(body[:n]); nameLen > MaxPropertyTagRawBytes {
 			return true
 		}
 		if _, needs := tagLocalOffset(body[:n], colons); needs {
@@ -409,7 +417,8 @@ func (r *colonEscapeReader) advanceState() {
 		return
 	}
 	colons, n := scanTagColons(afterLT)
-	if n > MaxPropertyTagRawBytes {
+	tag := afterLT[:n]
+	if _, nameLen := tagNameLen(tag); nameLen > MaxPropertyTagRawBytes {
 		r.err = ErrPropertyTagTooLarge
 		return
 	}
@@ -417,7 +426,6 @@ func (r *colonEscapeReader) advanceState() {
 	if maxTag <= 0 {
 		maxTag = MaxPropertyDecoderTagBytes
 	}
-	tag := afterLT[:n]
 	localStart, needs := tagLocalOffset(tag, colons)
 	if !needs {
 		r.passthrough = 1 + n

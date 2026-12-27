@@ -102,9 +102,18 @@ func (session *Session) startCommit(revprops svn.Props, lockTokens map[string]st
 	if session.info.MeResource == "" || session.info.TxnRootStub == "" || session.info.TxnStub == "" {
 		return nil, svn.NewError(svn.ErrUnsupportedFeature, "server does not advertise Subversion HTTPv2 transaction resources")
 	}
+	withProperties := session.info.SupportedPosts["create-txn-with-props"]
 	for name := range revprops {
-		if err := validDAVPropertyName(name); err != nil {
-			return nil, err
+		// create-txn-with-props sends commit revprops as skel atoms rather than
+		// XML tags (matching libsvn_ra_serf/commit.c and svnsync file://->HTTPv2),
+		// so enforce XML tag grammar upfront only for the PROPPATCH fallback.
+		if name == "" || strings.IndexByte(name, 0) >= 0 {
+			return nil, svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid property name %q", name))
+		}
+		if !withProperties {
+			if err := validDAVPropertyName(name); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for name, token := range lockTokens {
