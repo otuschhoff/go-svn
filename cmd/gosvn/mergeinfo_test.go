@@ -110,4 +110,13 @@ func TestMergeinfoMissingSourceAndRange(t *testing.T) {
 		check("E160013", "--show-revs=merged", u+"/none", target)
 	}
 	check("", "--show-revs=merged", u+"/br", "w/t@3") // the property is not in the repository
+
+	// A target that is gone at HEAD.
+	runCLI(t, "ci", "-m5", "w")
+	runCLI(t, "cp", u+"/t", u+"/a@b@", "-m6")
+	runCLI(t, "rm", u+"/a@b@", "-m7")
+	for _, r := range []string{"-r1:HEAD", "-r{2001-01-01}:HEAD", "-r1:7"} {
+		check("r3\n", "--show-revs=merged", r, u+"/br", u+"/a@b@6")
+		check("E160013", "--show-revs=merged", r, u+"/br", u+"/a@b@")
+	}
 }

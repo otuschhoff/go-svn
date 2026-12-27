@@ -1072,7 +1072,11 @@ func (client *Client) ResolveRevision(ctx context.Context, value string, rev svn
 	if rev.Kind == svn.RevisionNumber {
 		return rev.Number, nil // the target need not exist at HEAD
 	}
-	target, err := client.resolveTarget(ctx, value, InfoOptions{})
+	_, peg, err := SplitPegTarget(value)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	target, err := client.resolveTarget(ctx, value, InfoOptions{Revision: peg}) // nor if it has a peg
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
