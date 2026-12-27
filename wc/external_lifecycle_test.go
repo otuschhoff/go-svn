@@ -1787,6 +1787,156 @@ func TestConcurrentFileExternalRemovalsAcrossHandlesDoNotSQLiteBusy(t *testing.T
 	}
 }
 
+func TestRemoveFileExternalDeleteQueueFailureSelfHealsOnRetry(t *testing.T) {
+	t.Parallel()
+
+	t.Run("completed_zero_after_unlink_rolls_back_and_self_heals", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		vendorDir := filepath.Join(db.RootPath(), "vendor")
+		targetPath := filepath.Join(vendorDir, "ext.txt")
+		if err := os.MkdirAll(vendorDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(targetPath, []byte("orig\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{
+			`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+			`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'vendor/ext.txt',0,'vendor',1,'lib/ext.txt',1,'normal','file',1,5)`,
+		} {
+			if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		ext := External{
+			LocalPath:           "vendor/ext.txt",
+			ParentPath:          "vendor",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeFile,
+			DefinitionPath:      "",
+			DefinitionReposPath: "lib/ext.txt",
+		}
+		if err := db.RegisterExternal(ctx, ext); err != nil {
+			t.Fatal(err)
+		}
+		// Fail DELETE FROM WORK_QUEUE right after file-remove unlinks ext.txt
+		// (completed == 0): savepoint rolls back cleanly so NODES and EXTERNALS
+		// stay intact with an empty WORK_QUEUE and ErrExternalDetached unset.
+		if _, err := db.sql.ExecContext(ctx, `CREATE TRIGGER fail_wq_delete BEFORE DELETE ON WORK_QUEUE BEGIN SELECT RAISE(ABORT, 'wq delete blocked'); END`); err != nil {
+			t.Fatal(err)
+		}
+
+		err := db.RemoveExternal(ctx, ext, true)
+		if err == nil || !strings.Contains(err.Error(), "wq delete blocked") || errors.Is(err, ErrExternalDetached) {
+			t.Fatalf("RemoveExternal(WORK_QUEUE delete failure) = %v, want non-detached wq delete blocked", err)
+		}
+		if _, statErr := os.Stat(targetPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected vendor/ext.txt already unlinked before queue delete failed: %v", statErr)
+		}
+		if info, infoErr := db.Info(ctx, targetPath); infoErr != nil || !info.FileExternal {
+			t.Fatalf("Info(vendor/ext.txt) after rollback = (%+v, %v), want file_external=1 preserved for retry", info, infoErr)
+		}
+		if externals, extErr := db.Externals(ctx); extErr != nil || len(externals) != 1 {
+			t.Fatalf("EXTERNALS after rollback = (%+v, %v), want preserved for retry", externals, extErr)
+		}
+		var queued int
+		if err = db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 0 {
+			t.Fatalf("WORK_QUEUE count after rollback = (%d, %v), want (0, nil)", queued, err)
+		}
+
+		// Drop the trigger and retry: RemoveExternal sees missing == true,
+		// cleanly detaches NODES + EXTERNALS, and prunes empty parent vendor/.
+		if _, err = db.sql.ExecContext(ctx, `DROP TRIGGER fail_wq_delete`); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.RemoveExternal(ctx, ext, true); err != nil {
+			t.Fatalf("retry RemoveExternal = %v, want nil", err)
+		}
+		if _, infoErr := db.Info(ctx, targetPath); !errors.Is(infoErr, svn.ErrWCPathNotFound) {
+			t.Fatalf("Info(vendor/ext.txt) after retry = %v, want ErrWCPathNotFound", infoErr)
+		}
+		if externals, extErr := db.Externals(ctx); extErr != nil || len(externals) != 0 {
+			t.Fatalf("EXTERNALS after retry = (%+v, %v), want empty", externals, extErr)
+		}
+		if _, statErr := os.Stat(vendorDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("empty parent vendor still exists after retry: %v", statErr)
+		}
+	})
+
+	t.Run("completed_gt_zero_commits_partial_detachment_and_retains_remaining_work", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		vendorDir := filepath.Join(db.RootPath(), "vendor")
+		targetPath := filepath.Join(vendorDir, "ext.txt")
+		if err := os.MkdirAll(vendorDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(targetPath, []byte("orig\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{
+			`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+			`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'vendor/ext.txt',0,'vendor',1,'lib/ext.txt',1,'normal','file',1,5)`,
+		} {
+			if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		ext := External{
+			LocalPath:           "vendor/ext.txt",
+			ParentPath:          "vendor",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeFile,
+			DefinitionPath:      "",
+			DefinitionReposPath: "lib/ext.txt",
+		}
+		if err := db.RegisterExternal(ctx, ext); err != nil {
+			t.Fatal(err)
+		}
+		// Allow item 0 (file-remove, completed == 1) to delete its queue row
+		// and fail only on item 1 (dir-remove): detachment commits with the
+		// remaining dir-remove work item retained and ErrExternalDetached set.
+		if _, err := db.sql.ExecContext(ctx, `CREATE TRIGGER fail_dir_wq_delete BEFORE DELETE ON WORK_QUEUE WHEN instr(CAST(OLD.work AS TEXT), 'dir-remove') > 0 BEGIN SELECT RAISE(ABORT, 'dir-remove wq delete blocked'); END`); err != nil {
+			t.Fatal(err)
+		}
+
+		err := db.RemoveExternal(ctx, ext, true)
+		if !errors.Is(err, ErrExternalDetached) || !strings.Contains(err.Error(), "dir-remove wq delete blocked") {
+			t.Fatalf("RemoveExternal(second-item queue delete failure) = %v, want ErrExternalDetached + dir-remove wq delete blocked", err)
+		}
+		if _, infoErr := db.Info(ctx, targetPath); !errors.Is(infoErr, svn.ErrWCPathNotFound) {
+			t.Fatalf("Info(vendor/ext.txt) after partial commit = %v, want ErrWCPathNotFound", infoErr)
+		}
+		if externals, extErr := db.Externals(ctx); extErr != nil || len(externals) != 0 {
+			t.Fatalf("EXTERNALS after partial commit = (%+v, %v), want empty", externals, extErr)
+		}
+		var queued int
+		if err = db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 1 {
+			t.Fatalf("WORK_QUEUE count after partial commit = (%d, %v), want (1, nil)", queued, err)
+		}
+
+		// Dropping the trigger and draining WORK_QUEUE finishes cleanup cleanly.
+		if _, err = db.sql.ExecContext(ctx, `DROP TRIGGER fail_dir_wq_delete`); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.RunWorkQueue(ctx); err != nil {
+			t.Fatalf("RunWorkQueue after partial commit = %v, want nil", err)
+		}
+		if err = db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 0 {
+			t.Fatalf("WORK_QUEUE count after drain = (%d, %v), want (0, nil)", queued, err)
+		}
+	})
+}
+
 func TestRemoveExternalRestoreFailureMarksErrExternalRestore(t *testing.T) {
 	t.Parallel()
 	t.Run("obstructed_file_external", func(t *testing.T) {

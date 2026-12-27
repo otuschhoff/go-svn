@@ -1908,3 +1908,113 @@ func TestDroppingEditedEnclosingAndCleanNestedExternalRemovesNested(t *testing.T
 		t.Fatalf("EXTERNALS after dropping enc and enc/inner = (%+v, %v), want empty", externals, extErr)
 	}
 }
+
+func TestDroppedFileExternalQueueDeleteFailureSelfHealsOnNextUpdate(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionPut, Path: "lib/f.txt", Content: []byte("orig\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/lib/f.txt vendor/fext.txt\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(working, ".svn", "wc.db")
+	fextPath := filepath.Join(working, "vendor", "fext.txt")
+	vendorDir := filepath.Join(working, "vendor")
+
+	// Right after collectExternals finishes (at ActionUpdateCompleted), fail
+	// DELETE FROM WORK_QUEUE so file-remove unlinks vendor/fext.txt and then
+	// rolls back (completed == 0). reconcileExternals must restore EXTERNALS
+	// (because file_external=1 was rolled back and ErrExternalDetached is unset).
+	armed := false
+	_, err = instance.Update(ctx, working, 2, wc.UpdateOptions{
+		Depth: svn.DepthUnknown,
+		Notify: func(event notify.Notify) {
+			if armed || event.Action != notify.ActionUpdateCompleted {
+				return
+			}
+			armed = true
+			sqlDB, openErr := sql.Open("sqlite", dbPath)
+			if openErr != nil {
+				t.Errorf("open wc.db: %v", openErr)
+				return
+			}
+			defer func() { _ = sqlDB.Close() }()
+			if _, execErr := sqlDB.ExecContext(ctx, `CREATE TRIGGER fail_wq_delete BEFORE DELETE ON WORK_QUEUE BEGIN SELECT RAISE(ABORT, 'wq delete blocked'); END`); execErr != nil {
+				t.Errorf("create trigger: %v", execErr)
+			}
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "wq delete blocked") || errors.Is(err, wc.ErrExternalDetached) {
+		t.Fatalf("Update(r2 with WORK_QUEUE delete failure) = %v, want non-detached wq delete blocked", err)
+	}
+	if _, statErr := os.Stat(fextPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected vendor/fext.txt already unlinked on disk: %v", statErr)
+	}
+
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, infoErr := db.Info(ctx, fextPath); infoErr != nil || !info.FileExternal {
+		_ = db.Close()
+		t.Fatalf("Info(vendor/fext.txt) after rollback = (%+v, %v), want file_external=1 preserved", info, infoErr)
+	}
+	externals, err := db.Externals(ctx)
+	_ = db.Close()
+	if err != nil || len(externals) != 1 || externals[0].LocalPath != "vendor/fext.txt" {
+		t.Fatalf("EXTERNALS after rollback = (%+v, %v), want vendor/fext.txt restored for retry", externals, err)
+	}
+
+	// Remove the trigger and retry Update: self-heals via missing == true,
+	// detaching NODES + EXTERNALS and pruning the empty parent vendor/.
+	sqlDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sqlDB.ExecContext(ctx, `DROP TRIGGER fail_wq_delete`); err != nil {
+		_ = sqlDB.Close()
+		t.Fatal(err)
+	}
+	if err = sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
+		t.Fatalf("retry Update(r2) = %v, want nil", err)
+	}
+	if _, statErr := os.Stat(vendorDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("empty parent vendor still exists after retry Update: %v", statErr)
+	}
+	db, err = wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, infoErr := db.Info(ctx, fextPath); !errors.Is(infoErr, svn.ErrWCPathNotFound) {
+		t.Fatalf("Info(vendor/fext.txt) after retry Update = %v, want ErrWCPathNotFound", infoErr)
+	}
+	if externals, err = db.Externals(ctx); err != nil || len(externals) != 0 {
+		t.Fatalf("EXTERNALS after retry Update = (%+v, %v), want empty", externals, err)
+	}
+}

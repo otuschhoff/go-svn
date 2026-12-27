@@ -792,18 +792,18 @@ func (database *Database) RestoreExternal(ctx context.Context, external External
 }
 
 // removeFileExternal atomically detaches a file external's ACTUAL_NODE, NODES,
-// and EXTERNALS metadata in a single SQLite transaction. When the working file
-// should be deleted (left == nil && !missing), it commits standard Apache WC-NG
-// WORK_QUEUE items — (file-remove <relpath>) followed by non-recursive
-// (dir-remove <parent>) items for eligible empty parent directories owned by
-// this WC — in the same transaction (matching libsvn_wc/adm_ops.c and
-// libsvn_wc/workqueue.c) and immediately replays them with withoutCancel(ctx).
-// Using standard WC-NG work items avoids cross-device EXDEV issues, symlinked
-// .svn/tmp staging risks, and non-standard schema/opcodes that would break
-// Apache `svn cleanup` interoperability.
+// and EXTERNALS metadata in a single write-locked SQLite savepoint. When the
+// working file should be deleted (left == nil && !missing), it enqueues
+// standard Apache WC-NG WORK_QUEUE items — (file-remove <relpath>) followed by
+// non-recursive (dir-remove <parent>) items for eligible empty parent
+// directories owned by this WC — and immediately replays them inside the same
+// savepoint with withoutCancel(ctx) (matching updateEditor.commitUpdate in
+// wc/update_editor.go). Using standard WC-NG work items avoids cross-device
+// EXDEV issues, symlinked .svn/tmp staging risks, and non-standard schema or
+// opcodes that would break Apache `svn cleanup` interoperability.
 //
 // Directory obstructions are rejected with svn.ErrWCObstructedUpdate before
-// committing (even with force=true), and ACTUAL_NODE/NODES rows are only
+// mutating SQLite (even with force=true), and ACTUAL_NODE/NODES rows are only
 // deleted when a tracked file_external=1 node exists so clearing a stale
 // EXTERNALS row never erases unrelated tree conflicts.
 func (database *Database) removeFileExternal(ctx context.Context, external External, targetPath string, missing, force bool) (bool, error) {
@@ -831,14 +831,26 @@ const (
 )
 
 // detachAndReplayFileExternal detaches metadata, inserts standard WC-NG
-// WORK_QUEUE items, and immediately replays those items inside one write-locked
-// savepoint under workQueueMu so:
+// WORK_QUEUE items, and immediately replays those exact items inside one
+// write-locked savepoint under txMu -> workQueueMu (matching
+// updateEditor.commitUpdate):
 //   - SQLite's RESERVED write lock is acquired before reading NODES (honoring
 //     busy_timeout under concurrent disjoint-subtree handles);
-//   - concurrent RunWorkQueue/Cleanup calls on disjoint subtrees cannot see or
-//     execute these WORK_QUEUE rows before replay finishes;
-//   - if item 0 fails before changing disk, the entire detachment rolls back
-//     cleanly with zero leftover WORK_QUEUE entries.
+//   - because Apache WC-NG format 31/32 WORK_QUEUE has only (id, work) with no
+//     lock-scope column, keeping replay inside the savepoint prevents
+//     concurrent RunWorkQueue/Cleanup calls on disjoint subtrees from seeing or
+//     executing these rows without owning this external's WC lock;
+//   - when completed == 0 (including both pre-unlink errors and the narrow
+//     edge case where unlink succeeded before DELETE FROM WORK_QUEUE failed),
+//     rolling back restores NODES (file_external=1) and leaves WORK_QUEUE empty
+//     without setting ErrExternalDetached: EXTERNALS stays intact for direct
+//     and --set-depth exclude calls and is restored by reconcileExternals for
+//     updates, so the next retry sees missing == true, cleanly detaches NODES
+//     and EXTERNALS, and prunes empty parents;
+//   - when completed > 0 (e.g. file-remove completed and a later parent
+//     dir-remove failed), releasing commits the detached metadata plus the
+//     remaining WORK_QUEUE items and returns ErrExternalDetached so callers do
+//     not resurrect EXTERNALS while cleanup drains the remaining work item.
 func (database *Database) detachAndReplayFileExternal(ctx context.Context, localPath string, workItems [][]byte) error {
 	deleteStmt, err := database.prepare(ctx, stmtWorkQueueDelete)
 	if err != nil {
