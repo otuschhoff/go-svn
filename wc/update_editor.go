@@ -950,9 +950,9 @@ VALUES (?,?,0,?,?,?,?,'not-present',?)`, db.wcID, relpath, svnpath.RelpathDirnam
 			return sqlTargetError("record deleted update target", relpath, err)
 		}
 	}
-	// A local copy that covers BASE keeps its definitions.
+	// A folder of a local copy that covers BASE keeps its definitions.
 	_, err := db.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND (def_local_relpath=? OR def_local_relpath LIKE ? ESCAPE '#')
- AND NOT EXISTS (SELECT 1 FROM NODES n WHERE n.wc_id=EXTERNALS.wc_id AND n.local_relpath=EXTERNALS.def_local_relpath AND n.op_depth>0 AND n.presence='normal')`, db.wcID, relpath, descendantPattern(relpath))
+ AND NOT EXISTS (SELECT 1 FROM NODES_CURRENT n WHERE n.wc_id=EXTERNALS.wc_id AND n.local_relpath=EXTERNALS.def_local_relpath AND n.op_depth>0 AND n.kind='dir' AND n.presence='normal')`, db.wcID, relpath, descendantPattern(relpath))
 	return sqlTargetError("delete external definitions under", relpath, err)
 }
 

@@ -162,4 +162,16 @@ func TestUpdateBelowDeletedDirectory(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join("w", "h", "i", "new", "ext", ".svn")); statErr != nil {
 		t.Errorf("external of the copy: %v", statErr)
 	}
+
+	// A folder deleted from the copy defines none.
+	runCLI(t, "revert", "-R", "w")
+	runCLI(t, "up", "-r10", "w")
+	runCLI(t, "rm", "--force", "w/h")
+	runCLI(t, "cp", "w/k", "w/h")
+	runCLI(t, "up", "-r9", "w")
+	runCLI(t, "rm", "--force", "w/h/i/new")
+	runCLI(t, "up", "w/h/i")
+	if _, statErr := os.Stat(filepath.Join("w", "h", "i", "new")); !os.IsNotExist(statErr) {
+		t.Errorf("deleted folder of the copy: %v", statErr)
+	}
 }
