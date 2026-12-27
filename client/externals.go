@@ -122,11 +122,12 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 	if failed != nil && !errors.Is(failed, svn.ErrCLErrorProcessingExternals) {
 		return joinRestoreError(failed, restorePendingExternalRemovals(ctx, database, previous, present))
 	}
+	enclosing := dirExternalPaths(previous)
 	for i, external := range previous {
 		if present[external.LocalPath] {
 			continue
 		}
-		err := removeExternal(ctx, database, external, options)
+		err := removeExternal(ctx, database, external, options, enclosing)
 		if errors.Is(err, svn.ErrWCLocked) && !errors.Is(err, wc.ErrExternalRestore) {
 			if options.Notify != nil {
 				options.Notify(notify.Notify{Action: notify.ActionFailedExternal, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
@@ -241,8 +242,18 @@ func remainingExternals(ctx context.Context, database *wc.Database, targetPath s
 	return present, nil
 }
 
-func removeExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions) error {
-	err := database.RemoveExternal(ctx, external, options.Force)
+func dirExternalPaths(externals []wc.External) map[string]bool {
+	paths := make(map[string]bool, len(externals))
+	for _, ext := range externals {
+		if ext.Kind == svn.NodeDir {
+			paths[ext.LocalPath] = true
+		}
+	}
+	return paths
+}
+
+func removeExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions, enclosing map[string]bool) error {
+	err := database.RemoveExternalWithEnclosing(ctx, external, options.Force, enclosing)
 	if options.Notify != nil {
 		options.Notify(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
 	}

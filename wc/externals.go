@@ -63,7 +63,7 @@ func (database *Database) InstallFileExternalReader(ctx context.Context, targetP
 	if err != nil {
 		return err
 	}
-	if _, err = database.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if err = database.beginImmediate(ctx); err != nil {
 		return sqlTargetError("begin file external installation for", relpath, err)
 	}
 	editor := &updateEditor{
@@ -107,7 +107,7 @@ func (database *Database) InstallFileExternalReader(ctx context.Context, targetP
 	if err = file.enqueueInstall(ctx, source, false); err != nil {
 		return err
 	}
-	if _, err = database.sql.ExecContext(ctx, "COMMIT"); err != nil {
+	if err = database.commitImmediate(ctx); err != nil {
 		return sqlTargetError("commit file external installation for", relpath, err)
 	}
 	editor.transactionOpen = false
@@ -596,6 +596,14 @@ var ErrExternalParentCleanup = errors.New("external parent cleanup failed")
 // Unless forced it keeps an edited file as an unversioned one and returns svn.ErrWCLeftLocalMod.
 // A locked external stays registered, so that the next update removes it.
 func (database *Database) RemoveExternal(ctx context.Context, external External, force bool) error {
+	return database.RemoveExternalWithEnclosing(ctx, external, force, nil)
+}
+
+// RemoveExternalWithEnclosing behaves like RemoveExternal, additionally
+// treating any path in enclosing (a pre-update or pre-exclusion snapshot of
+// directory externals registered in database) as a validated enclosing
+// external even if its EXTERNALS row was already cleared during refresh.
+func (database *Database) RemoveExternalWithEnclosing(ctx context.Context, external External, force bool, enclosing map[string]bool) error {
 	targetPath, missing, err := database.externalRemovalPath(external.LocalPath)
 	if err != nil {
 		if external.Kind != svn.NodeFile && errors.Is(err, svn.ErrWCObstructedUpdate) {
@@ -615,22 +623,22 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 		if !removed || left != nil {
 			return left
 		}
-		if err = database.removeEmptyParents(withoutCancel(ctx), external); err != nil {
+		if err = database.removeEmptyParents(withoutCancel(ctx), external, enclosing); err != nil {
 			return errors.Join(ErrExternalParentCleanup, err)
 		}
 		return nil
 	}
-	return database.removeDirectoryExternalEntry(ctx, external, targetPath, missing)
+	return database.removeDirectoryExternalEntry(ctx, external, targetPath, missing, enclosing)
 }
 
-func (database *Database) removeDirectoryExternalEntry(ctx context.Context, external External, targetPath string, missing bool) error {
+func (database *Database) removeDirectoryExternalEntry(ctx context.Context, external External, targetPath string, missing bool, enclosing map[string]bool) error {
 	// Before detaching a directory external on disk, verify no ancestor below
 	// the outer WC root belongs to an independent replacement WC (an enclosing
 	// .svn that is not a directory external registered in this WC).
 	independent := false
 	if !missing {
 		var boundaryErr error
-		if independent, boundaryErr = database.inIndependentEnclosingWC(ctx, svnpath.RelpathDirname(external.LocalPath)); boundaryErr != nil {
+		if independent, boundaryErr = database.inIndependentEnclosingWC(ctx, svnpath.RelpathDirname(external.LocalPath), enclosing); boundaryErr != nil {
 			return boundaryErr
 		}
 	}
@@ -660,10 +668,26 @@ func (database *Database) removeDirectoryExternalEntry(ctx context.Context, exte
 		}
 		return left
 	}
-	if err := database.removeEmptyParents(withoutCancel(ctx), external); err != nil {
+	if err := database.removeEmptyParents(withoutCancel(ctx), external, enclosing); err != nil {
 		return errors.Join(ErrExternalParentCleanup, err)
 	}
 	return nil
+}
+
+// isRegisteredDirExternal reports whether dir is a validated enclosing
+// directory external of database — either present in the pre-update/pre-exclude
+// enclosing snapshot or currently registered in EXTERNALS with kind='dir'.
+func (database *Database) isRegisteredDirExternal(ctx context.Context, dir string, enclosing map[string]bool) (bool, error) {
+	if enclosing[dir] {
+		return true, nil
+	}
+	var registered bool
+	if err := database.sql.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM EXTERNALS WHERE wc_id=? AND local_relpath=? AND kind='dir')`,
+		database.wcID, dir).Scan(&registered); err != nil {
+		return false, sqlTargetError("check enclosing external registration", dir, err)
+	}
+	return registered, nil
 }
 
 // inIndependentEnclosingWC reports whether any ancestor directory below the
@@ -671,7 +695,7 @@ func (database *Database) removeDirectoryExternalEntry(ctx context.Context, exte
 // directory external registered in database. Such an ancestor belongs to an
 // independent replacement working copy rather than this WC, so outer external
 // removal must not detach nested working copies inside it.
-func (database *Database) inIndependentEnclosingWC(ctx context.Context, parent string) (bool, error) {
+func (database *Database) inIndependentEnclosingWC(ctx context.Context, parent string, enclosing map[string]bool) (bool, error) {
 	for dir := parent; dir != ""; dir = svnpath.RelpathDirname(dir) {
 		_, err := os.Lstat(filepath.Join(database.absolutePath(dir), adminDirName))
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
@@ -680,11 +704,9 @@ func (database *Database) inIndependentEnclosingWC(ctx context.Context, parent s
 		if err != nil {
 			return false, fmt.Errorf("inspect ancestor working-copy boundary %q: %w", dir, err)
 		}
-		var registered bool
-		if qErr := database.sql.QueryRowContext(ctx,
-			`SELECT EXISTS(SELECT 1 FROM EXTERNALS WHERE wc_id=? AND local_relpath=? AND kind='dir')`,
-			database.wcID, dir).Scan(&registered); qErr != nil {
-			return false, sqlTargetError("check enclosing external registration", dir, qErr)
+		registered, qErr := database.isRegisteredDirExternal(ctx, dir, enclosing)
+		if qErr != nil {
+			return false, qErr
 		}
 		if !registered {
 			return true, nil
@@ -822,6 +844,8 @@ func (database *Database) detachAndReplayFileExternal(ctx context.Context, local
 	if err != nil {
 		return err
 	}
+	database.txMu.Lock()
+	defer database.txMu.Unlock()
 	database.workQueueMu.Lock()
 	defer database.workQueueMu.Unlock()
 	if _, err = database.sql.ExecContext(ctx, fileExternalSavepoint); err != nil {
@@ -925,6 +949,8 @@ func (database *Database) buildFileExternalRemovalWork(ctx context.Context, exte
 }
 
 func (database *Database) detachFileExternalMetadata(ctx context.Context, localPath string, workItems [][]byte) ([]int64, error) {
+	database.txMu.Lock()
+	defer database.txMu.Unlock()
 	database.workQueueMu.Lock()
 	defer database.workQueueMu.Unlock()
 	if _, err := database.sql.ExecContext(ctx, fileExternalSavepoint); err != nil {
@@ -992,7 +1018,7 @@ func (database *Database) detachFileExternalMetadataLocked(ctx context.Context, 
 // directories and versioned-but-non-normal directories (excluded, not-present,
 // or scheduled-for-deletion) left empty after the external is removed.
 // Like libsvn_client/externals.c: handle_external_item_removal.
-func (database *Database) removeEmptyParents(ctx context.Context, external External) error {
+func (database *Database) removeEmptyParents(ctx context.Context, external External, enclosing map[string]bool) error {
 	parent := svnpath.RelpathDirname(external.LocalPath)
 	if parent != "" {
 		walk, err := database.walkExternalPath(parent)
@@ -1006,8 +1032,8 @@ func (database *Database) removeEmptyParents(ctx context.Context, external Exter
 	if parent == "" || !svnpath.RelpathIsAncestor(external.DefinitionPath, parent) {
 		return nil
 	}
-	owner, top, ownerRoot, err := database.enclosingParentOwner(ctx, parent, external.DefinitionPath)
-	if err != nil {
+	owner, top, ownerRoot, err := database.enclosingParentOwner(ctx, parent, external.DefinitionPath, enclosing)
+	if err != nil || owner == nil {
 		return err
 	}
 	if owner != database {
@@ -1031,11 +1057,16 @@ func (database *Database) removeEmptyParents(ctx context.Context, external Exter
 	return nil
 }
 
-func (database *Database) enclosingParentOwner(ctx context.Context, parent, defPath string) (*Database, string, string, error) {
-	// Search all ancestors below the outer WC root (including above defPath) so
-	// an independent replacement WC rooted above a deleted defining directory
-	// (e.g. replacement WC at "a" for an external defined on "a/b") is found
-	// and locked, while keeping pruning bounded at the deeper of dir and defPath.
+func (database *Database) enclosingParentOwner(ctx context.Context, parent, defPath string, enclosing map[string]bool) (*Database, string, string, error) {
+	// Search all ancestors below the outer WC root (including above defPath).
+	// If an ancestor has .svn:
+	//  - When it is NOT a validated enclosing directory external of database,
+	//    it belongs to an independent replacement WC — stop pruning completely
+	//    (return nil owner) so even --keep-local deleted directories inside
+	//    that replacement WC are never touched.
+	//  - When it IS a validated enclosing directory external, validate .svn
+	//    and .svn/wc.db against symlinks, open writable, and lock it before
+	//    pruning, bounded at the deeper of dir and defPath.
 	for dir := parent; dir != ""; dir = svnpath.RelpathDirname(dir) {
 		root := database.absolutePath(dir)
 		stat, err := os.Lstat(filepath.Join(root, adminDirName))
@@ -1045,30 +1076,13 @@ func (database *Database) enclosingParentOwner(ctx context.Context, parent, defP
 		if err != nil {
 			return nil, "", "", fmt.Errorf("inspect directory above external: %w", err)
 		}
-		if !stat.IsDir() {
-			return nil, "", "", svn.ErrWCObstructedUpdate
+		registered, regErr := database.isRegisteredDirExternal(ctx, dir, enclosing)
+		if regErr != nil || !registered {
+			return nil, "", "", regErr
 		}
-		// Reject a symlinked or non-regular wc.db inside a real .svn directory
-		// before Open follows it into another working copy's database.
-		dbStat, dbErr := os.Lstat(filepath.Join(root, adminDirName, wcDBFileName))
-		if dbErr != nil && !errors.Is(dbErr, os.ErrNotExist) {
-			return nil, "", "", fmt.Errorf("inspect enclosing wc database: %w", dbErr)
-		}
-		if dbErr == nil && !dbStat.Mode().IsRegular() {
-			return nil, "", "", svn.ErrWCObstructedUpdate
-		}
-		// Inside another external or replacement WC, which may version these
-		// directories. Open writable so pruning acquires its WC lock before
-		// inspecting or removing any non-normal versioned parent directories,
-		// verifying the opened root matches root so a malformed .svn cannot
-		// walk outward.
-		owner, err := Open(ctx, root, Options{Writable: true})
-		if err != nil {
-			return nil, "", "", err
-		}
-		if owner.RootPath() != root {
-			_ = owner.Close()
-			return nil, "", "", svn.ErrWCObstructedUpdate
+		owner, openErr := openValidatedEnclosingWC(ctx, root, stat)
+		if openErr != nil {
+			return nil, "", "", openErr
 		}
 		top := defPath
 		if svnpath.RelpathIsAncestor(defPath, dir) {
@@ -1077,6 +1091,30 @@ func (database *Database) enclosingParentOwner(ctx context.Context, parent, defP
 		return owner, top, root, nil
 	}
 	return database, defPath, "", nil
+}
+
+func openValidatedEnclosingWC(ctx context.Context, root string, adminStat os.FileInfo) (*Database, error) {
+	if !adminStat.IsDir() {
+		return nil, svn.ErrWCObstructedUpdate
+	}
+	// Reject a symlinked or non-regular wc.db inside a real .svn directory
+	// before Open follows it into another working copy's database.
+	dbStat, dbErr := os.Lstat(filepath.Join(root, adminDirName, wcDBFileName))
+	if dbErr != nil && !errors.Is(dbErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect enclosing wc database: %w", dbErr)
+	}
+	if dbErr == nil && !dbStat.Mode().IsRegular() {
+		return nil, svn.ErrWCObstructedUpdate
+	}
+	owner, err := Open(ctx, root, Options{Writable: true})
+	if err != nil {
+		return nil, err
+	}
+	if owner.RootPath() != root {
+		_ = owner.Close()
+		return nil, svn.ErrWCObstructedUpdate
+	}
+	return owner, nil
 }
 
 func removeEmptyParentDir(ctx context.Context, owner *Database, name string) (bool, error) {

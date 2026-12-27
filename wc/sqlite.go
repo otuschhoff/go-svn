@@ -150,6 +150,7 @@ type Database struct {
 	inherited       map[string][]InheritedProperties
 	writable        bool
 	mu              sync.Mutex
+	txMu            sync.Mutex
 	workQueueMu     sync.Mutex
 	hydrateMu       sync.Mutex
 	hydrateSessions map[string][]ra.Session
@@ -298,6 +299,31 @@ func (database *Database) prepare(ctx context.Context, query statement) (*sql.St
 	database.statements[query] = prepared
 	database.mu.Unlock()
 	return prepared, nil
+}
+
+// beginImmediate acquires txMu and starts a SQLite BEGIN IMMEDIATE transaction
+// so work-queue replay on the same Database handle cannot interleave with or
+// join another goroutine's transaction on the single SQLite connection.
+func (database *Database) beginImmediate(ctx context.Context) error {
+	database.txMu.Lock()
+	if _, err := database.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		database.txMu.Unlock()
+		return sqlError("begin immediate transaction", err)
+	}
+	return nil
+}
+
+func (database *Database) commitImmediate(ctx context.Context) error {
+	if _, err := database.sql.ExecContext(ctx, "COMMIT"); err != nil {
+		return sqlError("commit immediate transaction", err)
+	}
+	database.txMu.Unlock()
+	return nil
+}
+
+func (database *Database) rollbackImmediate(ctx context.Context) {
+	_, _ = database.sql.ExecContext(withoutCancel(ctx), "ROLLBACK")
+	database.txMu.Unlock()
 }
 
 const (

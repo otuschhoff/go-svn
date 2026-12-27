@@ -208,6 +208,16 @@ func (database *Database) nextWorkQueueBatch(ctx context.Context) ([]workQueueEn
 // items twice. Completed items in a batch are committed even if a later item
 // fails so the failing item stays at the head of WORK_QUEUE for crash-safe replay.
 func (database *Database) runWorkQueue(ctx context.Context) error {
+	return database.runWorkQueueWithLock(ctx, true)
+}
+
+// runWorkQueueInTx replays WORK_QUEUE inside an owning BEGIN IMMEDIATE
+// transaction that already holds database.txMu (e.g. updateEditor.commitUpdate).
+func (database *Database) runWorkQueueInTx(ctx context.Context) error {
+	return database.runWorkQueueWithLock(ctx, false)
+}
+
+func (database *Database) runWorkQueueWithLock(ctx context.Context, lockTx bool) error {
 	if database == nil || database.sql == nil {
 		return svn.ErrIncorrectParams
 	}
@@ -223,7 +233,7 @@ func (database *Database) runWorkQueue(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		more, err := database.runNextWorkQueueBatch(ctx, deleteStmt)
+		more, err := database.runNextWorkQueueBatch(ctx, deleteStmt, lockTx)
 		if err != nil || !more {
 			return err
 		}
@@ -245,7 +255,11 @@ func (database *Database) beginWorkQueueBatch(ctx context.Context) error {
 	return nil
 }
 
-func (database *Database) runNextWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt) (bool, error) {
+func (database *Database) runNextWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt, lockTx bool) (bool, error) {
+	if lockTx {
+		database.txMu.Lock()
+		defer database.txMu.Unlock()
+	}
 	database.workQueueMu.Lock()
 	defer database.workQueueMu.Unlock()
 	if err := database.beginWorkQueueBatch(ctx); err != nil {
@@ -277,6 +291,8 @@ func (database *Database) runWorkEntries(ctx context.Context, ids []int64) error
 	if err != nil {
 		return err
 	}
+	database.txMu.Lock()
+	defer database.txMu.Unlock()
 	database.workQueueMu.Lock()
 	defer database.workQueueMu.Unlock()
 	_, err = database.runWorkEntriesLocked(ctx, deleteStmt, ids)

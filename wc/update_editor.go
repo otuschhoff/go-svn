@@ -173,7 +173,7 @@ func NewUpdateEditor(ctx context.Context, database *Database, anchorPath string,
 			return nil, svn.NewError(svn.ErrWCInvalidSwitch, options.SwitchURL)
 		}
 	}
-	if _, err := database.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if err := database.beginImmediate(ctx); err != nil {
 		return nil, sqlTargetError("begin update at", anchor, err)
 	}
 	return &updateEditor{database: database, anchor: anchor, repositoryBase: repositoryBase, repositoryTarget: options.switchTarget, options: options, target: svn.InvalidRevnum, deleted: make(map[string]bool), copySources: make(map[string]nodeRow), original: make(map[string]nodeRow), transactionOpen: true}, nil
@@ -279,10 +279,10 @@ func (editor *updateEditor) commitUpdate(ctx context.Context) error {
 			}
 		}
 	}
-	if err := editor.database.runWorkQueue(ctx); err != nil {
+	if err := editor.database.runWorkQueueInTx(ctx); err != nil {
 		return err
 	}
-	_, err := editor.database.sql.ExecContext(ctx, "COMMIT")
+	err := editor.database.commitImmediate(ctx)
 	return sqlError("commit working copy update", err)
 }
 
@@ -503,7 +503,7 @@ AND (local_relpath='' OR instr(?,local_relpath||'/')=1)`, editor.target, editor.
 
 func (editor *updateEditor) rollback(ctx context.Context) {
 	if editor.transactionOpen {
-		_, _ = editor.database.sql.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+		editor.database.rollbackImmediate(ctx)
 		editor.transactionOpen = false
 	}
 }

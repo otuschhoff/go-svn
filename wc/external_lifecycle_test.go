@@ -701,12 +701,15 @@ func TestRemoveExternalPreservesObstructedNormalVersionedFile(t *testing.T) {
 func TestRemoveEmptyParentsLocksEnclosingExternalWC(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name       string
-		lockInner  bool
-		wantExists bool
+		name              string
+		registerEnclosing bool
+		lockInner         bool
+		forbidInnerTouch  bool
+		wantExists        bool
 	}{
-		{"enclosing_wc_locked_skips_pruning", true, true},
-		{"enclosing_wc_unlocked_prunes_deleted_dir", false, false},
+		{"enclosing_wc_locked_skips_pruning", true, true, false, true},
+		{"enclosing_wc_unlocked_prunes_deleted_dir", true, false, false, false},
+		{"independent_replacement_wc_keep_local_deleted_dir_untouched", false, false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -744,8 +747,27 @@ func TestRemoveEmptyParentsLocksEnclosingExternalWC(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.forbidInnerTouch {
+				if _, err = inner.sql.ExecContext(ctx, `CREATE TRIGGER forbid_lock BEFORE INSERT ON WC_LOCK BEGIN SELECT RAISE(ABORT, 'independent wc locked'); END`); err != nil {
+					_ = inner.Close()
+					t.Fatal(err)
+				}
+			}
 			if err = inner.Close(); err != nil {
 				t.Fatal(err)
+			}
+			if tc.registerEnclosing {
+				if err = outer.RegisterExternal(ctx, External{
+					LocalPath:           "ext",
+					ParentPath:          "",
+					RepositoryID:        1,
+					Presence:            PresenceNormal,
+					Kind:                svn.NodeDir,
+					DefinitionPath:      "",
+					DefinitionReposPath: "ext",
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			innerDeletedDir := filepath.Join(innerRoot, "d")
@@ -922,6 +944,17 @@ func TestRemoveExternalRejectsSymlinkedEnclosingAdminDir(t *testing.T) {
 				t.Skipf("symlinks unavailable: %v", err)
 			}
 
+			if err := outer.RegisterExternal(ctx, External{
+				LocalPath:           "parent",
+				ParentPath:          "",
+				RepositoryID:        1,
+				Presence:            PresenceNormal,
+				Kind:                svn.NodeDir,
+				DefinitionPath:      "",
+				DefinitionReposPath: "parent",
+			}); err != nil {
+				t.Fatal(err)
+			}
 			ext := External{
 				LocalPath:           "parent/sub/ext",
 				ParentPath:          "parent/sub",
@@ -939,8 +972,8 @@ func TestRemoveExternalRejectsSymlinkedEnclosingAdminDir(t *testing.T) {
 			if !errors.Is(err, ErrExternalParentCleanup) || !errors.Is(err, svn.ErrWCObstructedUpdate) {
 				t.Fatalf("RemoveExternal(%s) = %v, want ErrExternalParentCleanup + ErrWCObstructedUpdate", tc.name, err)
 			}
-			if externals, extErr := outer.Externals(ctx); extErr != nil || len(externals) != 0 {
-				t.Fatalf("EXTERNALS after %s = (%+v, %v), want unregistered", tc.name, externals, extErr)
+			if externals, extErr := outer.Externals(ctx); extErr != nil || len(externals) != 1 || externals[0].LocalPath != "parent" {
+				t.Fatalf("EXTERNALS after %s = (%+v, %v), want only parent kept", tc.name, externals, extErr)
 			}
 			if _, statErr := os.Stat(subDir); statErr != nil {
 				t.Fatalf("parent/sub unexpectedly removed across symlinked boundary: %v", statErr)

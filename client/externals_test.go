@@ -1794,3 +1794,117 @@ func TestExcludeWithEditedAndObstructedDirExternalMatchesApacheSVN(t *testing.T)
 		t.Fatalf("ob/ext = (%q, %v), want preserved", got, readErr)
 	}
 }
+
+func TestCommitIncludeExternalsRejectsPrimaryPendingWorkBeforeExternalCommit(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "extlib"},
+		{Kind: client.ActionPut, Path: "extlib/file.txt", Content: []byte("one\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/extlib vendor\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	// Edit the external outside trunk's URL and leave pending WORK_QUEUE in the
+	// primary WC: Commit --include-externals must fail with ErrWCCleanupRequired
+	// BEFORE committing the external.
+	if err = os.WriteFile(filepath.Join(working, "vendor", "file.txt"), []byte("two\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := sql.Open("sqlite", filepath.Join(working, ".svn", "wc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sqlDB.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES ('(file-remove missing.txt)')`); err != nil {
+		_ = sqlDB.Close()
+		t.Fatal(err)
+	}
+	if err = sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = instance.Commit(ctx, working, wc.CommitOptions{
+		Depth:              svn.DepthInfinity,
+		IncludeExternals:   true,
+		RevisionProperties: svn.Props{"svn:log": []byte("should fail")},
+	}); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("Commit --include-externals(pending primary WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
+	}
+	var content bytes.Buffer
+	if err = instance.Cat(ctx, rootURL+"/extlib/file.txt", &content, client.CatOptions{IgnoreKeywords: true}); err != nil || content.String() != "one\n" {
+		t.Fatalf("extlib/file.txt was partially committed: content=%q err=%v", content.String(), err)
+	}
+}
+
+func TestDroppingEditedEnclosingAndCleanNestedExternalRemovesNested(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "enc"},
+		{Kind: client.ActionPut, Path: "enc/file.txt", Content: []byte("enc\n")},
+		{Kind: client.ActionMkdir, Path: "inner"},
+		{Kind: client.ActionPut, Path: "inner/file.txt", Content: []byte("inner\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/enc enc\n^/inner enc/inner\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	// Modify enc so enc stays on disk with enc/.svn intact while enc/inner is clean.
+	encFile := filepath.Join(working, "enc", "file.txt")
+	if err = os.WriteFile(encFile, []byte("enc-edited\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
+		t.Fatalf("Update(r2 dropping edited enc and clean enc/inner) = %v, want nil", err)
+	}
+	// enc stays preserved with its local modification, while clean enc/inner
+	// must be removed rather than misidentified as an independent replacement WC.
+	if got, readErr := os.ReadFile(encFile); readErr != nil || string(got) != "enc-edited\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("enc/file.txt = (%q, %v), want preserved local edit", got, readErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(working, "enc", "inner")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("clean nested external enc/inner still exists: %v", statErr)
+	}
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if externals, extErr := db.Externals(ctx); extErr != nil || len(externals) != 0 {
+		t.Fatalf("EXTERNALS after dropping enc and enc/inner = (%+v, %v), want empty", externals, extErr)
+	}
+}

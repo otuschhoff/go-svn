@@ -167,13 +167,13 @@ func (db *Database) resolveMovedUpdate(ctx context.Context, victim *Info, breakM
 
 // wc_db_update_move.c: roll back the whole replay if a local change cannot be merged.
 func (db *Database) applyMovedUpdate(ctx context.Context, victim *Info, breakMove bool) ([]notify.Notify, error) {
-	if _, err := db.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if err := db.beginImmediate(ctx); err != nil {
 		return nil, sqlError("begin move resolution", err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = db.sql.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+			db.rollbackImmediate(ctx)
 		}
 	}()
 	src := victim.RelativePath
@@ -196,7 +196,7 @@ func (db *Database) applyMovedUpdate(ctx context.Context, victim *Info, breakMov
 	if err := db.clearConflict(ctx, src); err != nil {
 		return nil, err
 	}
-	if _, err := db.sql.ExecContext(ctx, "COMMIT"); err != nil {
+	if err := db.commitImmediate(ctx); err != nil {
 		return nil, sqlError("commit move resolution", err)
 	}
 	committed = true

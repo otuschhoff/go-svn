@@ -58,6 +58,9 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 			resultErr = releaseErr
 		}
 	}()
+	if err = database.VerifyNoWork(ctx); err != nil {
+		return nil, err
+	}
 	var externalCommit *ra.CommitInfo
 	if options.IncludeExternals && options.Depth != svn.DepthEmpty && options.Depth != svn.DepthFiles {
 		externals, collectErr := client.commitExternals(ctx, database, connect, targets, options)

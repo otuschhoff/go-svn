@@ -80,13 +80,13 @@ type repositoryCopy struct {
 }
 
 func (op *repositoryCopy) queue(ctx context.Context, db *Database, entry svn.Dirent, parents bool) error {
-	if _, err := db.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if err := db.beginImmediate(ctx); err != nil {
 		return sqlTargetError("begin repository copy to", op.dstRelpath, err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = db.sql.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+			db.rollbackImmediate(ctx)
 		}
 	}()
 	if err := db.prepareCopyDestination(ctx, op.dstRelpath, parents, &op.events); err != nil {
@@ -101,7 +101,7 @@ func (op *repositoryCopy) queue(ctx context.Context, db *Database, entry svn.Dir
 	if _, statErr := os.Lstat(op.destination); !errors.Is(statErr, os.ErrNotExist) {
 		return svn.NewError(svn.ErrEntryExists, op.destination)
 	}
-	if _, err := db.sql.ExecContext(ctx, "COMMIT"); err != nil {
+	if err := db.commitImmediate(ctx); err != nil {
 		return sqlTargetError("commit repository copy to", op.dstRelpath, err)
 	}
 	committed = true

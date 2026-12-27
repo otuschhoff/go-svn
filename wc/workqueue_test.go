@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
@@ -753,6 +754,50 @@ func TestWorkQueueConcurrentHandlesSerializeReplay(t *testing.T) {
 			if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE WHERE id = ?`, id).Scan(&count); err != nil || count != 1 {
 				t.Fatalf("concurrently enqueued work item %d lost after failed replay (count=%d, err=%v)", id, count, err)
 			}
+		}
+	})
+
+	t.Run("same_handle_replay_waits_for_beginImmediate_rollback", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		target := filepath.Join(db.RootPath(), "tx-target.txt")
+		if err := os.WriteFile(target, []byte("remove-me\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Enqueue(ctx, FileRemoveWork("tx-target.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.beginImmediate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		replayStarted := make(chan struct{})
+		replayDone := make(chan error, 1)
+		go func() {
+			close(replayStarted)
+			replayDone <- db.RunWorkQueue(ctx)
+		}()
+		<-replayStarted
+		// Give RunWorkQueue a moment to block on txMu before rolling back.
+		time.Sleep(25 * time.Millisecond)
+		select {
+		case err := <-replayDone:
+			db.rollbackImmediate(ctx)
+			t.Fatalf("RunWorkQueue completed while BEGIN IMMEDIATE was active: %v", err)
+		default:
+		}
+		db.rollbackImmediate(ctx)
+		if err := <-replayDone; err != nil {
+			t.Fatalf("RunWorkQueue after rollback = %v, want nil", err)
+		}
+		if _, statErr := os.Stat(target); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("tx-target.txt still exists after replay: %v", statErr)
+		}
+		var queued int
+		if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 0 {
+			t.Fatalf("WORK_QUEUE count after replay = (%d, %v), want (0, nil)", queued, err)
 		}
 	})
 }
