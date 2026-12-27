@@ -180,6 +180,13 @@ func TestRevertKeepsObstructingContent(t *testing.T) {
 	}
 	runCLI(t, "revert", "-R", "w")
 	read("w/c", "c\n")
+	must(os.Remove(filepath.Join("w", "c")))
+	must(os.Symlink("k", filepath.Join("w", "c")))
+	write("w/k/mine", "mine\n")
+	runCLI(t, "revert", "-R", "w")
+	read("w/c", "c\n")
+	read("w/k/mine", "mine\n") // only the link is removed
+	must(os.Remove(filepath.Join("w", "k", "mine")))
 
 	// A symlink in the place of a directory: revert fails and changes nothing.
 	runCLI(t, "cp", "w/c", "w/d/copied")

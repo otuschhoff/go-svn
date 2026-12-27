@@ -481,6 +481,12 @@ func (database *Database) restoreRevertedNodes(ctx context.Context, paths []stri
 	return nil
 }
 
+// isDirectory follows symlinks. Windows cannot rename a file over a symlink to a directory.
+func isDirectory(name string) bool {
+	stat, err := os.Stat(name)
+	return err == nil && stat.IsDir()
+}
+
 // clearRevertObstruction removes an item of the wrong kind from the place of a restored node, with all
 // its content. It keeps a symlink in the place of a directory, and reports a working copy, which it keeps too.
 //
@@ -502,7 +508,8 @@ func (database *Database) clearRevertObstruction(relpath string, wantDir bool, s
 			return blocked, inspectErr
 		}
 	}
-	if stat.IsDir() == wantDir || !stat.IsDir() && (!wantDir || stat.Mode()&os.ModeSymlink != 0) {
+	symlink := stat.Mode()&os.ModeSymlink != 0
+	if stat.IsDir() == wantDir && !symlink || symlink && (wantDir || !isDirectory(name)) {
 		return false, nil
 	}
 	// The root keeps the removal inside of the working copy, even if a directory above is replaced meanwhile.
