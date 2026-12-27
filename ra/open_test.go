@@ -163,6 +163,18 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 		"https :alice:" + secret + "@example.test/repo",
 		"1http:alice:" + secret + "@example.test/repo",
 		"alice:" + secret + "@example.test/repo",
+		"alice:" + secret + "@example.com/repo/next=https://other.example",
+		"alice:" + secret + "@example.com/repo/next=https://bob:" + secret + "@other.example",
+		"alice:pw://" + secret + "@example.test/repo",
+		"user_name:pw://" + secret + "@example.test/repo",
+		"user_name:pw:/" + secret + "@example.test/repo",
+		"1alice:pw://" + secret + "@example.test/repo",
+		"müller:pw://" + secret + "@example.test/repo",
+		"alice:/" + secret + "@example.test/repo",
+		"user_name://" + secret + "@example.test/repo",
+		"alice:pw://" + secret + "?rest@example.test/repo",
+		"user_name:pw://" + secret + "#rest@example.test/repo",
+		"alice:/" + secret + "?rest@example.test/repo",
 		"user_name:" + secret + "@example.test/repo",
 		"1alice:" + secret + "@example.test/repo",
 		"müller:" + secret + "@example.test/repo",
@@ -426,6 +438,74 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 		{
 			raw:  "alice:" + pw + "@example.test/repo",
 			want: "alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "alice:" + pw + "@example.com/repo/next=https://other.example",
+			want: "alice:xxxxx@example.com/repo/next=https://other.example",
+		},
+		{
+			raw:  "alice:" + pw + "@example.com/repo/next=https://bob:" + pw + "@other.example",
+			want: "alice:xxxxx@other.example",
+		},
+		{
+			raw:  "alice:pw://" + pw + "@example.test/repo",
+			want: "alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "alice:pw://" + pw + "%zz@example.test/repo",
+			want: "alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "user_name:pw://" + pw + "@example.test/repo",
+			want: "user_name:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "user_name:pw:/" + pw + "@example.test/repo",
+			want: "user_name:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "1alice:pw://" + pw + "@example.test/repo",
+			want: "1alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "müller:pw://" + pw + "@example.test/repo",
+			want: "müller:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "alice:/" + pw + "@example.test/repo",
+			want: "alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "user_name://" + pw + "@example.test/repo",
+			want: "user_name:xxxxx@example.test/repo",
+		},
+		{
+			raw:  " alice:pw://" + pw + "@example.test/repo\n",
+			want: "alice:xxxxx@example.test/repo",
+		},
+		{
+			raw:  " user_name:pw://" + pw + "@example.test/repo ",
+			want: "user_name:xxxxx@example.test/repo",
+		},
+		{
+			raw:  "alice:pw://" + pw + "?rest@example.test/repo",
+			want: "alice:xxxxx",
+		},
+		{
+			raw:  "user_name:pw://" + pw + "#rest@example.test/repo",
+			want: "user_name:xxxxx",
+		},
+		{
+			raw:  "alice:/" + pw + "?rest@example.test/repo",
+			want: "alice:xxxxx",
+		},
+		{
+			raw:  ":/" + pw + "@example.test/repo",
+			want: ":xxxxx@example.test/repo",
+		},
+		{
+			raw:  ":" + pw + "@example.test/repo",
+			want: ":xxxxx@example.test/repo",
 		},
 		{
 			raw:  "user_name:" + pw + "@example.test/repo",

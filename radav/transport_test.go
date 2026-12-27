@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -190,13 +191,14 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 		proxySecret = "proxy-pass-s3cr3t"
 		querySecret = "dial-query-s3cr3t"
 		fragSecret  = "dial-frag-s3cr3t"
+		tailSecret  = "deep-tail-layer11-s3cr3t"
 	)
 	var assertNoSecretInChain func(t *testing.T, label string, err error)
 	assertNoSecretInChain = func(t *testing.T, label string, err error) {
 		t.Helper()
 		for cur := err; cur != nil; cur = errors.Unwrap(cur) {
 			msg := cur.Error()
-			if strings.Contains(msg, passSecret) || strings.Contains(msg, proxySecret) || strings.Contains(msg, querySecret) || strings.Contains(msg, fragSecret) {
+			if strings.Contains(msg, passSecret) || strings.Contains(msg, proxySecret) || strings.Contains(msg, querySecret) || strings.Contains(msg, fragSecret) || strings.Contains(msg, tailSecret) {
 				t.Fatalf("%s leaked secret in error chain %T: %v", label, cur, cur)
 			}
 			if multi, ok := cur.(interface{ Unwrap() []error }); ok {
@@ -287,54 +289,17 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 	assertNoSecretInChain(t, "svn.Wrap(errors.Join)", err)
 
 	// Custom transport returning errors.Join(sentinel, *url.Error / *svn.Error / parseErr)
-	// must sanitize all branches while preserving every joined cause for errors.Is.
+	// Custom transport returning direct or single-wrapped errors.Join(sentinel,
+	// *url.Error / *svn.Error / parseErr / plain "invalid proxy address ..." /
+	// "failed to parse Location header ...") — including inside svn.Wrap/Trace and
+	// beyond maxSanitizedErrorDepth — must sanitize every branch while preserving
+	// all joined causes and SVN error codes for errors.Is.
 	joinedSentinel := errors.New("custom-joined-sentinel")
+	secondSentinel := errors.New("custom-second-sentinel")
 	badJoinedProxy := "https://alice:" + proxySecret + "#rest@proxy.example.test/"
 	_, joinedParseErr := url.Parse(badJoinedProxy) //nolint:staticcheck // SA1007: intentionally constructing a malformed-URL parse error fixture
-	for _, joinedCase := range []struct {
-		name      string
-		transport error
-		wantExtra error
-	}{
-		{
-			name: "join(sentinel, *url.Error)",
-			transport: errors.Join(joinedSentinel, &url.Error{
-				Op:  "proxyconnect",
-				URL: origChildURL,
-				Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
-			}),
-			wantExtra: syscall.ECONNREFUSED,
-		},
-		{
-			name:      "join(sentinel, svn.Wrap(*url.Error))",
-			transport: errors.Join(joinedSentinel, svn.Wrap(svn.ErrAuthnNoProvider, "proxy", &url.Error{Op: "Get", URL: origChildURL, Err: syscall.ECONNREFUSED})),
-			wantExtra: svn.ErrAuthnNoProvider,
-		},
-		{
-			name:      "join(sentinel, url.Parse)",
-			transport: errors.Join(joinedSentinel, joinedParseErr),
-			wantExtra: svn.ErrRADAVRequestFailed,
-		},
-	} {
-		joinedTr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-			return nil, joinedCase.transport
-		})}}
-		resp, err = joinedTr.request(t.Context(), http.MethodGet, rawHref, nil, nil)
-		drainAndClose(resp)
-		if !errors.Is(err, joinedSentinel) || !errors.Is(err, joinedCase.wantExtra) {
-			t.Fatalf("%s lost joined causes: err=%v", joinedCase.name, err)
-		}
-		if strings.Contains(err.Error(), passSecret) || strings.Contains(err.Error(), proxySecret) || strings.Contains(err.Error(), querySecret) || strings.Contains(err.Error(), fragSecret) {
-			t.Fatalf("%s leaked secret in Error(): %v", joinedCase.name, err)
-		}
-		assertNoSecretInChain(t, joinedCase.name, err)
-	}
-
-	// 4) Deep *url.Error chains beyond maxSanitizedErrorDepth (e.g. 12 layers and
-	//    80 layers, as well as nil-leaf chains) must never expose trailing
-	//    URL-bearing causes in Error() or errors.Unwrap while retaining typed
-	//    network errors within maxTailUnwrapSteps.
-	const tailSecret = "deep-tail-layer11-s3cr3t"
+	plainInvalidProxyErr := errors.New("invalid proxy address \"" + origChildURL + "\": invalid port")
+	plainLocationParseErr := errors.New("failed to parse Location header \"" + origChildURL + "\": invalid URL escape")
 	buildDeepURLChain := func(layers int, leaf error) error {
 		cur := leaf
 		for i := layers - 1; i >= 0; i-- {
@@ -346,6 +311,130 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 		}
 		return cur
 	}
+
+	for _, joinedCase := range []struct {
+		name      string
+		transport error
+		wantExtra []error
+	}{
+		{
+			name: "join(sentinel, *url.Error)",
+			transport: errors.Join(joinedSentinel, &url.Error{
+				Op:  "proxyconnect",
+				URL: origChildURL,
+				Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+			}),
+			wantExtra: []error{syscall.ECONNREFUSED},
+		},
+		{
+			name: "wrapped join(sentinel, *url.Error)",
+			transport: fmt.Errorf("custom wrapper: %w", errors.Join(joinedSentinel, &url.Error{
+				Op:  "proxyconnect",
+				URL: origChildURL,
+				Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+			})),
+			wantExtra: []error{syscall.ECONNREFUSED},
+		},
+		{
+			name:      "join(sentinel, svn.Wrap(*url.Error))",
+			transport: errors.Join(joinedSentinel, svn.Wrap(svn.ErrAuthnNoProvider, "proxy", &url.Error{Op: "Get", URL: origChildURL, Err: syscall.ECONNREFUSED})),
+			wantExtra: []error{svn.ErrAuthnNoProvider, syscall.ECONNREFUSED},
+		},
+		{
+			name:      "wrapped join(sentinel, svn.Wrap(*url.Error))",
+			transport: fmt.Errorf("custom wrapper: %w", errors.Join(joinedSentinel, svn.Wrap(svn.ErrAuthnNoProvider, "proxy", &url.Error{Op: "Get", URL: origChildURL, Err: syscall.ECONNREFUSED}))),
+			wantExtra: []error{svn.ErrAuthnNoProvider, syscall.ECONNREFUSED},
+		},
+		{
+			name:      "join(sentinel, url.Parse)",
+			transport: errors.Join(joinedSentinel, joinedParseErr),
+			wantExtra: []error{svn.ErrRADAVRequestFailed},
+		},
+		{
+			name:      "wrapped join(sentinel, plain invalid proxy address)",
+			transport: fmt.Errorf("custom wrapper: %w", errors.Join(joinedSentinel, plainInvalidProxyErr)),
+			wantExtra: []error{svn.ErrRADAVRequestFailed},
+		},
+		{
+			name:      "wrapped join(sentinel, Location header parse)",
+			transport: fmt.Errorf("custom wrapper: %w", errors.Join(joinedSentinel, plainLocationParseErr)),
+			wantExtra: []error{svn.ErrRADAVRelocated},
+		},
+		{
+			name:      "svn.Wrap(join(sentinel, plain invalid proxy address))",
+			transport: svn.Trace(svn.Wrap(svn.ErrAuthnNoProvider, "proxy auth", fmt.Errorf("custom wrapper: %w", errors.Join(joinedSentinel, plainInvalidProxyErr)))),
+			wantExtra: []error{svn.ErrAuthnNoProvider, svn.ErrRADAVRequestFailed},
+		},
+		{
+			name:      "multi-wrap invalid proxy address with two sentinels",
+			transport: fmt.Errorf("invalid proxy address %q: %w and %w", origChildURL, joinedSentinel, secondSentinel),
+			wantExtra: []error{secondSentinel, svn.ErrRADAVRequestFailed},
+		},
+		{
+			name: "12-layer tail wrapping wrapped join(sentinel, *url.Error)",
+			transport: buildDeepURLChain(12, fmt.Errorf("tail wrapper: %w", errors.Join(joinedSentinel, &url.Error{
+				Op:  "proxyconnect",
+				URL: origChildURL,
+				Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+			}))),
+			wantExtra: []error{syscall.ECONNREFUSED},
+		},
+		{
+			name: "*net.OpError wrapping join(sentinel, *url.Error)",
+			transport: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: errors.Join(joinedSentinel, &url.Error{Op: "proxyconnect", URL: origChildURL, Err: syscall.ECONNREFUSED}),
+			},
+			wantExtra: []error{syscall.ECONNREFUSED},
+		},
+		{
+			name:      "12-layer tail wrapping wrapped join(sentinel, plain invalid proxy address)",
+			transport: buildDeepURLChain(12, fmt.Errorf("tail wrapper: %w", errors.Join(joinedSentinel, plainInvalidProxyErr))),
+			wantExtra: []error{svn.ErrRADAVRequestFailed},
+		},
+	} {
+		joinedTr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, joinedCase.transport
+		})}}
+		resp, err = joinedTr.request(t.Context(), http.MethodGet, rawHref, nil, nil)
+		drainAndClose(resp)
+		if !errors.Is(err, joinedSentinel) {
+			t.Fatalf("%s lost joined sentinel: err=%v", joinedCase.name, err)
+		}
+		for _, want := range joinedCase.wantExtra {
+			if !errors.Is(err, want) {
+				t.Fatalf("%s lost expected cause %v: err=%v", joinedCase.name, want, err)
+			}
+		}
+		if strings.Contains(err.Error(), passSecret) || strings.Contains(err.Error(), proxySecret) || strings.Contains(err.Error(), querySecret) || strings.Contains(err.Error(), fragSecret) || strings.Contains(err.Error(), tailSecret) {
+			t.Fatalf("%s leaked secret in Error(): %v", joinedCase.name, err)
+		}
+		assertNoSecretInChain(t, joinedCase.name, err)
+	}
+
+	// Wide multi-error exceeding maxSanitizedErrorNodes must still sanitize
+	// trailing branches rather than leaving unvisited branches unsanitized.
+	wideChildren := make([]error, 0, maxSanitizedErrorNodes+8)
+	wideChildren = append(wideChildren, joinedSentinel)
+	for range maxSanitizedErrorNodes + 4 {
+		wideChildren = append(wideChildren, errors.New("benign-branch"))
+	}
+	wideChildren = append(wideChildren, plainInvalidProxyErr, &url.Error{Op: "Get", URL: origChildURL, Err: syscall.ECONNREFUSED})
+	wideTr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.Join(wideChildren...)
+	})}}
+	resp, err = wideTr.request(t.Context(), http.MethodGet, rawHref, nil, nil)
+	drainAndClose(resp)
+	if !errors.Is(err, joinedSentinel) || !errors.Is(err, errTruncatedURLErrorChain) {
+		t.Fatalf("wide multi-error = %v, want sentinel and truncation error", err)
+	}
+	assertNoSecretInChain(t, "wide multi-error", err)
+
+	// 4) Deep *url.Error chains beyond maxSanitizedErrorDepth (e.g. 12 layers and
+	//    80 layers, as well as nil-leaf chains) must never expose trailing
+	//    URL-bearing causes in Error() or errors.Unwrap while retaining typed
+	//    network errors within maxSanitizedErrorNodes.
 
 	deep12 := buildDeepURLChain(12, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
 	deep12Transport := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {

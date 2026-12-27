@@ -560,21 +560,15 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 const (
 	maxSanitizedErrorDepth = 8
 	maxSanitizedErrorNodes = 64
+	locationParseErrPrefix = "failed to parse Location header "
+	invalidProxyAddrPrefix = "invalid proxy address "
+	urlErrorParseOp        = "parse"
 )
 
 var errTruncatedURLErrorChain = errors.New("nested URL error chain truncated")
 
 type multiUnwrapper interface {
 	Unwrap() []error
-}
-
-func hasMultiUnwrap(err error) bool {
-	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
-		if _, ok := cur.(multiUnwrapper); ok {
-			return true
-		}
-	}
-	return false
 }
 
 func topSVNError(err error) (*svn.Error, bool) {
@@ -589,143 +583,135 @@ func topSVNError(err error) (*svn.Error, bool) {
 	return nil, false
 }
 
+// wrapClientDoError sanitizes every reachable error node along immediate
+// single- and multi-unwrap edges before extracting *svn.Error or APR dial
+// codes, ensuring URL/proxy credentials, query tokens, and fragments never leak
+// while preserving joined sentinels, *svn.Error codes, and typed causes.
 func wrapClientDoError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if svnErr, ok := topSVNError(err); ok {
-		return sanitizeSVNError(svnErr)
-	}
-	if !hasMultiUnwrap(err) {
-		if parseErr := sanitizeTransportParseError(err); parseErr != nil {
-			return parseErr
-		}
-	}
 	budget := maxSanitizedErrorNodes
-	err = sanitizeErrorChain(err, 0, &budget)
+	_, err = sanitizeErrorNode(err, 0, &budget)
+	if svnErr, ok := topSVNError(err); ok {
+		return svnErr
+	}
 	if dialErr := ra.DialError(err, "Error running context", "nodename nor servname provided, or not known"); dialErr != nil {
 		return dialErr
 	}
 	return svn.Wrap(svn.ErrRADAVRequestFailed, "", err)
 }
 
-func sanitizeSVNError(svnErr *svn.Error) error {
-	if svnErr == nil || svnErr.Child == nil {
-		return svnErr
+func sanitizeMultiError(err error, children []error, depth int, budget *int) (bool, error) {
+	capHint := min(len(children), max(1, *budget))
+	rebuilt := make([]error, 0, capHint)
+	anyChanged := false
+	for _, child := range children {
+		if child == nil {
+			continue
+		}
+		if *budget <= 0 {
+			rebuilt = append(rebuilt, errTruncatedURLErrorChain)
+			anyChanged = true
+			break
+		}
+		changed, sanChild := sanitizeErrorNode(child, depth+1, budget)
+		anyChanged = anyChanged || changed
+		if sanChild != nil {
+			rebuilt = append(rebuilt, sanChild)
+		}
 	}
-	if _, hasURL := errors.AsType[*url.Error](svnErr.Child); !hasURL && sanitizeTransportParseError(svnErr.Child) == nil {
-		return svnErr
+	if directErr := matchDirectMessageError(err); directErr != nil {
+		rebuilt = append([]error{directErr}, rebuilt...)
+		anyChanged = true
 	}
-	budget := maxSanitizedErrorNodes
-	cloned := *svnErr
-	cloned.Child = sanitizeErrorChain(svnErr.Child, 1, &budget)
-	return &cloned
+	if !anyChanged {
+		return false, err
+	}
+	if len(rebuilt) == 0 {
+		return true, errTruncatedURLErrorChain
+	}
+	return true, errors.Join(rebuilt...)
 }
 
-func stripURLErrorsFromTail(err error, budget *int) error {
-	cur := err
-	for *budget > 0 {
-		*budget--
-		if cur == nil {
-			return errTruncatedURLErrorChain
-		}
-		if multi, ok := cur.(multiUnwrapper); ok {
-			children := multi.Unwrap()
-			rebuilt := make([]error, 0, len(children))
-			for _, child := range children {
-				if child != nil {
-					rebuilt = append(rebuilt, stripURLErrorsFromTail(child, budget))
-				}
-			}
-			return errors.Join(rebuilt...)
-		}
-		if parseErr := sanitizeTransportParseError(cur); parseErr != nil {
-			return parseErr
-		}
-		innerURL, ok := errors.AsType[*url.Error](cur)
-		if !ok {
-			return cur
-		}
-		cur = innerURL.Err
+func sanitizeURLNode(urlErr *url.Error, depth int, budget *int) (bool, error) {
+	if urlErr.Op == urlErrorParseOp {
+		return true, svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP transport URL")
 	}
-	return errTruncatedURLErrorChain
+	if urlErr.Err == nil {
+		return true, errTruncatedURLErrorChain
+	}
+	childChanged, sanChild := sanitizeErrorNode(urlErr.Err, depth+1, budget)
+	if depth >= maxSanitizedErrorDepth {
+		return true, sanChild
+	}
+	sanURL := ra.SanitizeURL(urlErr.URL)
+	if !childChanged && sanURL == urlErr.URL {
+		return false, urlErr
+	}
+	cloned := *urlErr
+	cloned.URL = sanURL
+	cloned.Err = sanChild
+	return true, &cloned
 }
 
-func sanitizeErrorChain(err error, depth int, budget *int) error {
+func sanitizeSingleWrapper(err, next error, depth int, budget *int) (bool, error) {
+	nextChanged, sanNext := sanitizeErrorNode(next, depth+1, budget)
+	if directErr := matchDirectMessageError(err); directErr != nil {
+		return true, errors.Join(directErr, sanNext)
+	}
+	if !nextChanged {
+		return false, err
+	}
+	if opErr, ok := err.(*net.OpError); ok { //nolint:errorlint // preserve *net.OpError node when sanitizing its immediate child
+		cloned := *opErr
+		cloned.Err = sanNext
+		return true, &cloned
+	}
+	return true, sanNext
+}
+
+func sanitizeErrorNode(err error, depth int, budget *int) (bool, error) {
 	if err == nil {
-		return nil
+		return false, nil
 	}
 	if *budget <= 0 {
-		return errTruncatedURLErrorChain
+		return true, errTruncatedURLErrorChain
 	}
 	*budget--
 	if multi, ok := err.(multiUnwrapper); ok {
-		children := multi.Unwrap()
-		rebuilt := make([]error, 0, len(children))
-		for _, child := range children {
-			if child != nil {
-				rebuilt = append(rebuilt, sanitizeErrorChain(child, depth+1, budget))
-			}
+		return sanitizeMultiError(err, multi.Unwrap(), depth, budget)
+	}
+	if svnErr, ok := err.(*svn.Error); ok { //nolint:errorlint // inspecting current node on immediate unwrap walk
+		if svnErr.Child == nil {
+			return false, svnErr
 		}
-		return errors.Join(rebuilt...)
-	}
-	if parseErr := sanitizeTransportParseError(err); parseErr != nil {
-		return parseErr
-	}
-	if _, hasURL := errors.AsType[*url.Error](err); !hasURL {
-		return err
-	}
-	if depth >= maxSanitizedErrorDepth {
-		return stripURLErrorsFromTail(err, budget)
-	}
-	if svnErr, ok := err.(*svn.Error); ok { //nolint:errorlint // inspecting current node in bounded unwrap chain
+		changed, sanChild := sanitizeErrorNode(svnErr.Child, depth+1, budget)
+		if !changed {
+			return false, svnErr
+		}
 		cloned := *svnErr
-		cloned.Child = sanitizeErrorChain(svnErr.Child, depth+1, budget)
-		return &cloned
+		cloned.Child = sanChild
+		return true, &cloned
 	}
-	if urlErr, ok := err.(*url.Error); ok { //nolint:errorlint // inspecting current node in bounded unwrap chain
-		cloned := *urlErr
-		cloned.URL = ra.SanitizeURL(urlErr.URL)
-		cloned.Err = sanitizeErrorChain(urlErr.Err, depth+1, budget)
-		return &cloned
+	if urlErr, ok := err.(*url.Error); ok { //nolint:errorlint // inspecting current node on immediate unwrap walk
+		return sanitizeURLNode(urlErr, depth, budget)
 	}
-	if innerSVN, ok := errors.AsType[*svn.Error](err); ok {
-		return sanitizeErrorChain(innerSVN, depth+1, budget)
+	if next := errors.Unwrap(err); next != nil {
+		return sanitizeSingleWrapper(err, next, depth, budget)
 	}
-	if innerURL, ok := errors.AsType[*url.Error](err); ok {
-		return sanitizeErrorChain(innerURL, depth+1, budget)
+	if directErr := matchDirectMessageError(err); directErr != nil {
+		return true, directErr
 	}
-	return errTruncatedURLErrorChain
+	return false, err
 }
 
-const (
-	locationParseErrPrefix = "failed to parse Location header "
-	invalidProxyAddrPrefix = "invalid proxy address "
-	urlErrorParseOp        = "parse"
-)
-
-// sanitizeTransportParseError converts URL parse failures from redirect
-// Location headers, httpproxy environment variables, or custom Proxy/Transport
-// url.Parse callbacks into sanitized domain errors without retaining the raw
-// cause (which can embed ":password" port errors or pre-fragment-truncated
-// userinfo directly inside url.Error.Err / error text).
-func sanitizeTransportParseError(err error) error {
-	if hasMultiUnwrap(err) {
-		return nil
-	}
-	cause := err
-	if urlErr, ok := errors.AsType[*url.Error](err); ok {
-		if urlErr.Op == urlErrorParseOp {
-			return svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP transport URL")
-		}
-		if urlErr.Err != nil {
-			cause = urlErr.Err
-		}
-		if innerParse, innerOK := errors.AsType[*url.Error](urlErr.Err); innerOK && innerParse.Op == urlErrorParseOp {
-			return svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP transport URL")
-		}
-	}
-	msg := cause.Error()
+// matchDirectMessageError converts leaf/wrapper transport parse messages from
+// httpproxy ("invalid proxy address ...") or pre-CheckRedirect Location header
+// failures ("failed to parse Location header ...") into sanitized domain errors
+// without retaining raw ":password" port errors or pre-fragment-truncated URLs.
+func matchDirectMessageError(err error) error {
+	msg := err.Error()
 	if strings.HasPrefix(msg, invalidProxyAddrPrefix) {
 		return svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP proxy URL")
 	}
@@ -733,7 +719,7 @@ func sanitizeTransportParseError(err error) error {
 	if !ok {
 		return nil
 	}
-	if quotedPrefix, err := strconv.QuotedPrefix(after); err == nil {
+	if quotedPrefix, quoteErr := strconv.QuotedPrefix(after); quoteErr == nil {
 		if rawLoc, unqErr := strconv.Unquote(quotedPrefix); unqErr == nil {
 			return svn.NewError(svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved to '%s'", ra.SanitizeURL(rawLoc)))
 		}
