@@ -200,7 +200,7 @@ func hasPrefixDir(roots []string, current string) bool {
 }
 
 func isNestedWorkingCopy(current, p string, info *Info) (bool, error) {
-	if current == "" || (info.Kind != svn.NodeDir && info.Presence != PresenceNotPresent && info.Schedule != ScheduleNormal) {
+	if current == "" {
 		return false, nil
 	}
 	stat, err := os.Lstat(p)
@@ -213,7 +213,9 @@ func isNestedWorkingCopy(current, p string, info *Info) (bool, error) {
 	if !stat.IsDir() {
 		return false, nil
 	}
-	return containsWorkingCopy(p)
+	nested, err := containsWorkingCopy(p)
+	// svn reverts the metadata of a deleted or replaced file even if a working copy is in its place.
+	return nested && (info.Kind == svn.NodeDir || info.Presence == PresenceNotPresent || info.Schedule == ScheduleNormal), err
 }
 
 // containsWorkingCopy reports whether a directory is the root of a working copy of any format.
@@ -860,7 +862,7 @@ func removeConflictMarkers(markers []string) error {
 		if marker == "" {
 			continue
 		}
-		if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			return fmt.Errorf("remove conflict marker %s: %w", marker, err)
 		}
 	}

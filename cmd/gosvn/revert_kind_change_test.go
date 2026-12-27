@@ -336,6 +336,16 @@ func TestRevertObstructionLimits(t *testing.T) {
 	if _, err = os.Stat(filepath.Join("n", "e", "dir_conflicts.prej")); err != nil {
 		t.Fatal(err)
 	}
+	// Nothing to remove if a file is in the place of the directory.
+	must(os.RemoveAll(filepath.Join("n", "e")))
+	write("n/e", "mine\n")
+	runCLI(t, "revert", "n/e")
+	if out := runCLI(t, "st", "n/e"); out != "" {
+		t.Errorf("status of a reverted directory: %q", out)
+	}
+	runCLI(t, "up", "-r", "PREV", "n/e")
+	runCLI(t, "ps", "p", "mine", "n/e")
+	runCLI(t, "up", "--accept=postpone", "n/e")
 	must(os.Mkdir("outside", 0o700))
 	write("outside/dir_conflicts.prej", "mine\n")
 	must(os.RemoveAll(filepath.Join("n", "e")))
@@ -403,12 +413,13 @@ func TestObstructedParentAPI(t *testing.T) {
 	runCLI(t, "co", repo.URL(), "w")
 	runCLI(t, "mkdir", "w/d", "w/d/s")
 	must(os.WriteFile(filepath.Join("w", "d", "f"), []byte("f\n"), 0o600))
-	runCLI(t, "add", "w/d/f")
+	must(os.WriteFile(filepath.Join("w", "d", "g"), []byte("g\n"), 0o600))
+	runCLI(t, "add", "w/d/f", "w/d/g")
 	runCLI(t, "ci", "-mx", "w")
 	runCLI(t, "co", repo.URL(), "n")
 	must(os.WriteFile(filepath.Join("w", "d", "f"), []byte("f2\n"), 0o600))
 	runCLI(t, "ci", "-mx", "w")
-	runCLI(t, "rm", "n/d/f")
+	runCLI(t, "rm", "n/d/f", "n/d/g")
 	runCLI(t, "ps", "p", "v", "n/d/s")
 	runCLI(t, "up", "--accept=postpone", "n")
 	database, err := wc.Open(t.Context(), "n", wc.Options{Writable: true})
@@ -428,9 +439,19 @@ func TestObstructedParentAPI(t *testing.T) {
 		must(os.Remove(filepath.Join("n", "d", "s")))
 		must(os.WriteFile(filepath.Join("n", "d", "s"), []byte("mine\n"), 0o600))
 		before := runCLI(t, "st", "n")
-		must(os.Chmod(filepath.Join("n", "d"), 0o600))
-		err = database.Revert(t.Context(), filepath.Join("n", "d", "s"), wc.RevertOptions{Depth: svn.DepthInfinity})
-		must(os.Chmod(filepath.Join("n", "d"), 0o700))
+		for _, name := range []string{"s", "f", "g"} {
+			must(os.Chmod(filepath.Join("n", "d"), 0o600))
+			err = database.Revert(t.Context(), filepath.Join("n", "d", name), wc.RevertOptions{Depth: svn.DepthInfinity})
+			must(os.Chmod(filepath.Join("n", "d"), 0o700))
+			unchanged(before, err)
+		}
+
+		// A directory that cannot be inspected in the place of a deleted file.
+		must(os.MkdirAll(filepath.Join("n", "d", "g", ".svn"), 0o700))
+		must(os.Chmod(filepath.Join("n", "d", "g"), 0o600))
+		err = database.Revert(t.Context(), filepath.Join("n", "d", "g"), wc.RevertOptions{Depth: svn.DepthInfinity})
+		must(os.Chmod(filepath.Join("n", "d", "g"), 0o700))
+		must(os.RemoveAll(filepath.Join("n", "d", "g")))
 		unchanged(before, err)
 	}
 
