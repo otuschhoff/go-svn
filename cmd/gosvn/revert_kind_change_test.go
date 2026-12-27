@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/repos"
@@ -101,4 +102,100 @@ func TestRevertReplacesItemOfOtherKind(t *testing.T) {
 		t.Errorf("revert through a symlink: %q", stdout.String())
 	}
 	read("outside/s", "mine\n")
+}
+
+// Copies and local edits that revert must not touch.
+func TestRevertKeepsObstructingContent(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name, text string) {
+		t.Helper()
+		must(os.WriteFile(filepath.FromSlash(name), []byte(text), 0o600))
+	}
+	read := func(name, want string) {
+		t.Helper()
+		if text, readErr := os.ReadFile(filepath.FromSlash(name)); readErr != nil || string(text) != want {
+			t.Errorf("%s: %q, %v", name, text, readErr)
+		}
+	}
+	fresh := func() {
+		t.Helper()
+		must(os.RemoveAll("w"))
+		runCLI(t, "co", repo.URL(), "w")
+	}
+	fresh()
+	runCLI(t, "mkdir", "w/d", "w/d/s", "w/k")
+	write("w/d/s/f", "f\n")
+	write("w/c", "c\n")
+	runCLI(t, "add", "w/d/s/f", "w/c")
+	runCLI(t, "ci", "-mx", "w")
+
+	// A checkout in the place of a directory that is scheduled to become a file.
+	fresh()
+	runCLI(t, "rm", "w/d")
+	write("w/d", "new\n")
+	runCLI(t, "add", "w/d")
+	must(os.Remove(filepath.Join("w", "d")))
+	runCLI(t, "co", repo.URL()+"/d", "w/d")
+	write("w/d/s/f", "edit\n")
+	if out := runCLI(t, "revert", "-R", "w"); !strings.Contains(out, "Skipped") {
+		t.Errorf("revert over a checkout: %q", out)
+	}
+	read("w/d/s/f", "edit\n")
+
+	// A checkout of the old format stays, a directory with the name of the database is no checkout.
+	fresh()
+	must(os.Remove(filepath.Join("w", "c")))
+	must(os.MkdirAll(filepath.Join("w", "c", ".svn"), 0o700))
+	write("w/c/.svn/entries", "10\n")
+	write("w/c/mine", "mine\n")
+	runCLI(t, "revert", "-R", "w")
+	read("w/c/mine", "mine\n")
+	must(os.RemoveAll(filepath.Join("w", "c")))
+	must(os.MkdirAll(filepath.Join("w", "c", ".svn", "wc.db"), 0o700))
+	runCLI(t, "revert", "-R", "w")
+	read("w/c", "c\n")
+
+	// A copy below a directory that is now a file.
+	runCLI(t, "cp", "w/c", "w/d/copied")
+	must(os.RemoveAll(filepath.Join("w", "d")))
+	write("w/d", "new\n")
+	runCLI(t, "revert", "-R", "w")
+	read("w/d/s/f", "f\n")
+
+	// A symlink to a working copy is no checkout.
+	must(os.Remove(filepath.Join("w", "c")))
+	if err = os.Symlink(".", filepath.Join("w", "c")); err != nil {
+		t.Skipf("no symlinks: %v", err)
+	}
+	runCLI(t, "revert", "-R", "w")
+	read("w/c", "c\n")
+
+	// A symlink in the place of a directory: revert fails and changes nothing.
+	runCLI(t, "cp", "w/c", "w/d/copied")
+	must(os.RemoveAll(filepath.Join("w", "d")))
+	must(os.Symlink("k", filepath.Join("w", "d")))
+	write("w/k/copied", "mine\n")
+	before := runCLI(t, "st", "w")
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"revert", "-R", "w"}, nil, &stdout, &stderr); code == 0 {
+		t.Errorf("revert through a symlink: %q", stdout.String())
+	}
+	if after := runCLI(t, "st", "w"); after != before {
+		t.Errorf("status changed:\n%s\nwas:\n%s", after, before)
+	}
+	read("w/k/copied", "mine\n")
+	if _, err = os.Lstat(filepath.Join("w", "k", "s")); !os.IsNotExist(err) {
+		t.Errorf("created through a symlink: %v", err)
+	}
 }

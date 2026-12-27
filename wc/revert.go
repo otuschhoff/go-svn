@@ -60,6 +60,9 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	if err != nil {
 		return err
 	}
+	if err = database.rejectSymlinkParents(selected); err != nil {
+		return err
+	}
 	raised, err := database.resolveRevertConflicts(ctx, conflicts, options.Depth)
 	if err != nil {
 		return err
@@ -78,6 +81,17 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 		return err
 	}
 	database.emitRevertNotifications(changed, raised, options)
+	return nil
+}
+
+// rejectSymlinkParents fails before any change. svn follows a symlink in the place of a directory,
+// and so changes files elsewhere.
+func (database *Database) rejectSymlinkParents(paths []string) error {
+	for _, current := range paths {
+		if _, err := database.resolveWorkPath(current); err != nil && !errors.Is(err, syscall.ENOTDIR) {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -179,8 +193,27 @@ func isNestedWorkingCopy(current, p string, info *Info) bool {
 	if current == "" || (info.Kind != svn.NodeDir && info.Presence != PresenceNotPresent && info.Schedule != ScheduleNormal) {
 		return false
 	}
+	if info.Kind != svn.NodeDir {
+		if stat, err := os.Lstat(p); err != nil || !stat.IsDir() {
+			return false
+		}
+	}
 	stat, err := os.Lstat(filepath.Join(p, adminDirName, wcDBFileName))
 	return err == nil && stat.Mode().IsRegular()
+}
+
+// containsWorkingCopy reports whether a directory is the root of a working copy of any format.
+func containsWorkingCopy(directory string) (bool, error) {
+	for _, name := range []string{wcDBFileName, "entries"} {
+		stat, err := os.Lstat(filepath.Join(directory, adminDirName, name))
+		if err == nil && stat.Mode().IsRegular() {
+			return true, nil
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return false, fmt.Errorf("inspect directory %s: %w", directory, err)
+		}
+	}
+	return false, nil
 }
 
 func matchesRevertFilter(current, relpath string, info *Info, options RevertOptions) bool {
@@ -405,7 +438,7 @@ func (database *Database) removeRevertedAdditions(ctx context.Context, addedPath
 		if err == nil && stat.IsDir() == copiedDirs[added] {
 			err = root.Remove(name)
 		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) && (!copiedDirs[added] || !errors.Is(err, os.ErrExist)) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) && (!copiedDirs[added] || !errors.Is(err, os.ErrExist)) {
 			return fmt.Errorf("remove reverted addition %s: %w", added, err)
 		}
 	}
@@ -413,9 +446,13 @@ func (database *Database) removeRevertedAdditions(ctx context.Context, addedPath
 }
 
 func (database *Database) restoreRevertedNodes(ctx context.Context, paths []string, options RevertOptions) error {
+	var obstructions []string
 	for _, current := range paths {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if hasPrefixDir(obstructions, current) {
+			continue
 		}
 		var kind string
 		err := database.sql.QueryRowContext(ctx, `SELECT kind FROM NODES_CURRENT WHERE wc_id=? AND local_relpath=? AND presence='normal'`, database.wcID, current).Scan(&kind)
@@ -425,14 +462,12 @@ func (database *Database) restoreRevertedNodes(ctx context.Context, paths []stri
 		if err != nil {
 			return sqlTargetError("query restored node kind for", current, err)
 		}
-		blocked, err := database.clearRevertObstruction(current, kind == svn.NodeDir.String())
+		blocked, err := database.clearRevertObstruction(current, kind == svn.NodeDir.String(), options.Skip)
 		if err != nil {
 			return err
 		}
 		if blocked {
-			if options.Skip != nil {
-				options.Skip(database.absolutePath(current))
-			}
+			obstructions = append(obstructions, current)
 			continue
 		}
 		if kind == svn.NodeDir.String() {
@@ -450,7 +485,7 @@ func (database *Database) restoreRevertedNodes(ctx context.Context, paths []stri
 // its content. It keeps a symlink in the place of a directory, and reports a working copy, which it keeps too.
 //
 // Ported from subversion/libsvn_wc/revert.c (1.15.0): revert_wc_data.
-func (database *Database) clearRevertObstruction(relpath string, wantDir bool) (bool, error) {
+func (database *Database) clearRevertObstruction(relpath string, wantDir bool, skip func(string)) (bool, error) {
 	name := database.absolutePath(relpath)
 	stat, err := os.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
@@ -459,19 +494,27 @@ func (database *Database) clearRevertObstruction(relpath string, wantDir bool) (
 	if err != nil {
 		return false, fmt.Errorf("inspect reverted path %s: %w", relpath, err)
 	}
+	if stat.IsDir() && relpath != "" {
+		if blocked, inspectErr := containsWorkingCopy(name); blocked || inspectErr != nil {
+			if blocked && skip != nil {
+				skip(name)
+			}
+			return blocked, inspectErr
+		}
+	}
 	if stat.IsDir() == wantDir || !stat.IsDir() && (!wantDir || stat.Mode()&os.ModeSymlink != 0) {
 		return false, nil
 	}
-	if stat.IsDir() {
-		if _, err = os.Lstat(filepath.Join(name, adminDirName, wcDBFileName)); err == nil {
-			return true, nil
-		}
+	// The root keeps the removal inside of the working copy, even if a directory above is replaced meanwhile.
+	root, err := os.OpenRoot(database.wcRoot)
+	if err != nil {
+		return false, fmt.Errorf("open wc root: %w", err)
 	}
-	// A symlink above it could lead out of the working copy.
-	if name, err = database.resolveWorkPath(relpath); err != nil {
-		return false, err
+	defer func() { _ = root.Close() }()
+	if err = root.RemoveAll(filepath.FromSlash(relpath)); err != nil {
+		return false, fmt.Errorf("remove obstruction of %s: %w", relpath, err)
 	}
-	return false, removeWorkingPath(name, false)
+	return false, nil
 }
 
 func (database *Database) emitRevertNotifications(changed []string, raised []notify.Notify, options RevertOptions) {
