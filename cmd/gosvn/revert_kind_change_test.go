@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -345,6 +346,15 @@ func TestRevertObstructionLimits(t *testing.T) {
 	runCLI(t, "ci", "-mx", "w")
 	runCLI(t, "ps", "p", "mine", "n/d/s")
 	runCLI(t, "up", "--accept=postpone", "n/d")
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 { // An unreadable parent is an error, not a symlink.
+		before = runCLI(t, "st", "n")
+		must(os.Chmod(filepath.Join("n", "d"), 0o600))
+		fails("rm", "--keep-local", "n/d")
+		must(os.Chmod(filepath.Join("n", "d"), 0o700))
+		if after := runCLI(t, "st", "n"); after != before {
+			t.Errorf("status changed:\n%s\nwas:\n%s", after, before)
+		}
+	}
 	must(os.Rename(filepath.Join("n", "d"), "moved"))
 	must(os.Symlink(filepath.Join("..", "moved"), filepath.Join("n", "d")))
 	before = runCLI(t, "st", "n")

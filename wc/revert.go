@@ -754,7 +754,7 @@ func (database *Database) behindSymlink(marker string) bool {
 	if err == nil {
 		_, err = database.resolveWorkPath(relpath)
 	}
-	return err != nil
+	return errors.Is(err, errTraversesSymlink)
 }
 
 func dirConflictPrefix(dirPath, propPath string) string {
