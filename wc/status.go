@@ -1374,7 +1374,7 @@ func (database *Database) walkUnversionedTree(ctx context.Context, target string
 	root := filepath.Join(database.wcRoot, filepath.FromSlash(target))
 	err := filepath.WalkDir(root, func(localPath string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			if errors.Is(walkErr, os.ErrNotExist) {
+			if errors.Is(walkErr, os.ErrNotExist) || errors.Is(walkErr, syscall.ENOTDIR) {
 				return nil
 			}
 			return walkErr

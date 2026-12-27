@@ -113,6 +113,16 @@ func TestDeleteBelowItemOfOtherKind(t *testing.T) {
 
 	must(os.RemoveAll("w/d"))
 	write("w/d", "mine\n")
+	if out := runCLI(t, "st", "w/d/f"); !strings.HasPrefix(out, "!  ") {
+		t.Errorf("st: %q", out)
+	}
+	if out := runCLI(t, "diff", "w/d/f"); out != "" {
+		t.Errorf("diff: %q", out)
+	}
+	runCLI(t, "rm", "w/d/f")
+	runCLI(t, "revert", "-R", "w/d")
+	must(os.RemoveAll("w/d"))
+	write("w/d", "mine\n")
 	runCLI(t, "rm", "--force", "w/d/f", "w/d/g")
 	runCLI(t, "rm", "--force", "w/d", "w/d/f")
 	if data, err := os.ReadFile("w/d"); err != nil || string(data) != "mine\n" {
