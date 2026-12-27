@@ -11,6 +11,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/ra/inmem"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
@@ -1245,5 +1246,82 @@ func TestVerifyNoWorkForPathOverlapMatrix(t *testing.T) {
 		if !tc.wantBlocked && err != nil {
 			t.Fatalf("%s: verifyNoWorkForPath(%q) = %v, want nil", tc.name, tc.target, err)
 		}
+	}
+}
+
+type statHookSession struct {
+	ra.Session
+	onStat func(context.Context) error
+}
+
+func (s *statHookSession) Stat(ctx context.Context, name string, revision svn.Revnum) (*svn.Dirent, error) {
+	if s.onStat != nil {
+		if err := s.onStat(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return s.Session.Stat(ctx, name, revision)
+}
+
+func TestCopyFromRepositoryRechecksWorkQueueAfterRALookup(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	const repoURL = "memory://copy-recheck"
+	repo := inmem.NewRepository(repoURL, "copy-recheck-uuid")
+	repo.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{
+		"trunk": inmem.Directory(map[string]*inmem.Node{
+			"src.txt": inmem.File([]byte("hello\n")),
+		}),
+	})})
+	session, err := repo.Open(repoURL + "/trunk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, session)
+	db, err := Checkout(ctx, session, filepath.Join(t.TempDir(), "wc"), 1, UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, db)
+
+	fileSession, err := repo.Open(repoURL + "/trunk/src.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, fileSession)
+
+	// Simulate another handle committing pending work during the RA Stat lookup
+	// after CopyFromRepository's initial VerifyNoWork passed.
+	otherHandle, err := Open(ctx, db.RootPath(), Options{Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, otherHandle)
+	keepFile := filepath.Join(db.RootPath(), "keep.txt")
+	if err = os.WriteFile(keepFile, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hooked := &statHookSession{
+		Session: fileSession,
+		onStat: func(hookCtx context.Context) error {
+			_, enqErr := otherHandle.Enqueue(hookCtx, FileRemoveWork("keep.txt"))
+			return enqErr
+		},
+	}
+
+	dst := filepath.Join(db.RootPath(), "missing-parent", "copied.txt")
+	if err = db.CopyFromRepository(ctx, hooked, dst, 1, true, nil); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("CopyFromRepository with work committed during RA lookup = %v, want ErrWCCleanupRequired", err)
+	}
+	if _, statErr := os.Stat(filepath.Dir(dst)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("missing-parent created despite ErrWCCleanupRequired: %v", statErr)
+	}
+	if got, readErr := os.ReadFile(keepFile); readErr != nil || string(got) != "keep\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("unrelated keep.txt deleted by CopyFromRepository: (%q, %v)", got, readErr)
+	}
+	var queued int
+	if err = db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 1 {
+		t.Fatalf("WORK_QUEUE count = (%d, %v), want (1, nil)", queued, err)
 	}
 }

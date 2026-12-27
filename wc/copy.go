@@ -62,7 +62,7 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 	if err = op.queue(ctx, db, *entry, parents); err != nil {
 		return err
 	}
-	if err = db.RunWorkQueue(ctx); err != nil {
+	if err = db.runWorkEntries(ctx, op.workIDs); err != nil {
 		return err
 	}
 	if fn != nil {
@@ -80,6 +80,7 @@ type repositoryCopy struct {
 	foreign                 bool
 	destination, dstRelpath string
 	events                  []notify.Notify
+	workIDs                 []int64
 }
 
 func (op *repositoryCopy) queue(ctx context.Context, db *Database, entry svn.Dirent, parents bool) error {
@@ -92,6 +93,9 @@ func (op *repositoryCopy) queue(ctx context.Context, db *Database, entry svn.Dir
 			db.rollbackImmediate(ctx)
 		}
 	}()
+	if err := db.verifyNoWorkLocked(ctx); err != nil {
+		return err
+	}
 	if err := db.prepareCopyDestination(ctx, op.dstRelpath, parents, &op.events); err != nil {
 		return err
 	}
@@ -152,9 +156,11 @@ func (op *repositoryCopy) visit(ctx context.Context, db *Database, name string, 
 	if err = db.insertCopyNode(ctx, local, opDepth, reposID, reposPath, rev, item, properties, depth, checksum); err != nil {
 		return err
 	}
-	if _, err = db.enqueueInTx(ctx, work); err != nil {
+	workID, err := db.enqueueInTx(ctx, work)
+	if err != nil {
 		return err
 	}
+	op.workIDs = append(op.workIDs, workID)
 	op.events = append(op.events, notify.Notify{Action: notify.ActionCommitAdded, Path: filepath.Join(op.destination, filepath.FromSlash(name)), Kind: item.Kind})
 	for _, child := range children {
 		if !validCopyName(child.Path) {
