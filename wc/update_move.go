@@ -510,7 +510,7 @@ func (editor *updateEditor) replayMovedAdds(ctx context.Context, name string) er
 	if len(plan.adds) == 0 {
 		return nil
 	}
-	return plan.apply(ctx, db, src, editor.options.Notify)
+	return plan.apply(ctx, editor, src)
 }
 
 type movedAdd struct {
@@ -557,7 +557,9 @@ func (plan *movedAddPlan) followMoves(ctx context.Context, db *Database, target 
 	}
 }
 
-func (plan *movedAddPlan) apply(ctx context.Context, db *Database, src string, fn notify.Func) error {
+func (plan *movedAddPlan) apply(ctx context.Context, editor *updateEditor, src string) error {
+	db := editor.database
+	fn := editor.options.Notify
 	for _, a := range plan.adds {
 		if err := db.copyMovedBase(ctx, a.source, a.target, a.depth, false); err != nil {
 			return err
@@ -572,7 +574,7 @@ func (plan *movedAddPlan) apply(ctx context.Context, db *Database, src string, f
 		if a.kind == svn.NodeFile {
 			work = FileInstallWork(a.target, false, true, "")
 		}
-		if _, err := db.enqueueInTx(ctx, work); err != nil {
+		if err := editor.enqueueWork(ctx, work); err != nil {
 			return err
 		}
 	}

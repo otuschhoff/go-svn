@@ -12,6 +12,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
 func TestInstallFileExternalRollback(t *testing.T) {
@@ -1860,7 +1861,7 @@ func TestRemoveExcludedExternalsRetriesFailedRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = outer.removeExcludedExternals(ctx, "e", nil)
+	_, err = outer.removeExcludedExternals(ctx, nil, "e", nil)
 	if !errors.Is(err, ErrExternalRestore) || !errors.Is(err, svn.ErrWCLocked) {
 		t.Fatalf("removeExcludedExternals = %v, want ErrExternalRestore + ErrWCLocked", err)
 	}
@@ -2273,52 +2274,116 @@ func TestMatchesExternalIdentitySiblingRepoPegHistory(t *testing.T) {
 	db := createTestWorkingCopy(t)
 	defer testutil.Close(t, db)
 
-	// Sibling repository peg-history external: outer root is file:///tmp/repository,
-	// external points to ^/../library/renamed@2 at -r1 (checked out at file:///tmp/library/orig).
+	// Sibling repository peg-history external with caller-resolved OperativeURL:
+	// -r1 ^/../library/renamed@2 resolved through peg history to file:///tmp/library/orig.
 	siblingExt := External{
 		LocalPath:           "enc",
 		Kind:                svn.NodeDir,
 		DefinitionReposPath: "../library/renamed",
 		Operative:           svn.Revision{Kind: svn.RevisionNumber, Number: 1},
 		Peg:                 svn.Revision{Kind: svn.RevisionNumber, Number: 2},
+		OperativeURL:        "file:///tmp/library/orig",
 	}
-	matchingSibling := wcIdentity{
-		url:            "file:///tmp/library/orig",
-		repositoryRoot: "file:///tmp/library",
-		repositoryUUID: "uuid-library",
-		revision:       1,
+	if !db.matchesExternalIdentity(wcIdentity{url: "file:///tmp/library/orig"}, siblingExt) {
+		t.Fatal("matchesExternalIdentity rejected verified sibling-repo peg-history OperativeURL")
 	}
-	if !db.matchesExternalIdentity(matchingSibling, siblingExt) {
-		t.Fatal("matchesExternalIdentity rejected valid sibling-repo peg-history external")
+	if db.matchesExternalIdentity(wcIdentity{url: "file:///tmp/library/other"}, siblingExt) {
+		t.Fatal("matchesExternalIdentity accepted unrelated URL in same sibling repository")
 	}
-	// Full-URL external pointing to a different repository with peg history.
+	// Without a caller-resolved OperativeURL, a mismatched URL in the same
+	// repository must NOT be trusted.
+	unresolvedExt := siblingExt
+	unresolvedExt.OperativeURL = ""
+	if db.matchesExternalIdentity(wcIdentity{url: "file:///tmp/library/orig"}, unresolvedExt) {
+		t.Fatal("matchesExternalIdentity accepted unresolved peg-history URL mismatch")
+	}
+	// Full-URL external pointing to a different repository with verified OperativeURL.
 	fullURLExt := External{
 		LocalPath:           "enc-http",
 		Kind:                svn.NodeDir,
 		DefinitionReposPath: "https://example.test/library/renamed",
 		Operative:           svn.Revision{Kind: svn.RevisionNumber, Number: 1},
 		Peg:                 svn.Revision{Kind: svn.RevisionNumber, Number: 2},
+		OperativeURL:        "https://example.test/library/orig",
 	}
-	matchingFullURL := wcIdentity{
-		url:            "https://example.test/library/orig",
-		repositoryRoot: "https://example.test/library",
-		repositoryUUID: "uuid-library",
-		revision:       1,
+	if !db.matchesExternalIdentity(wcIdentity{url: "https://example.test/library/orig"}, fullURLExt) {
+		t.Fatal("matchesExternalIdentity rejected verified full-URL peg-history OperativeURL")
 	}
-	if !db.matchesExternalIdentity(matchingFullURL, fullURLExt) {
-		t.Fatal("matchesExternalIdentity rejected valid full-URL peg-history external")
-	}
-	unrelatedRepo := wcIdentity{
-		url:            "https://evil.example/other/orig",
-		repositoryRoot: "https://evil.example/other",
-		repositoryUUID: "uuid-evil",
-		revision:       1,
-	}
-	if db.matchesExternalIdentity(unrelatedRepo, siblingExt) {
-		t.Fatal("matchesExternalIdentity accepted unrelated replacement repository for sibling external")
-	}
-	if db.matchesExternalIdentity(unrelatedRepo, fullURLExt) {
+	if db.matchesExternalIdentity(wcIdentity{url: "https://evil.example/other/orig"}, fullURLExt) {
 		t.Fatal("matchesExternalIdentity accepted unrelated replacement repository for full-URL external")
+	}
+}
+
+func TestInstallFileExternalRejectsOverlappingPendingWorkAndPreservesSiblingWork(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+
+	if err := os.MkdirAll(filepath.Join(db.RootPath(), "vendor"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(db.RootPath(), "other"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	siblingFile := filepath.Join(db.RootPath(), "other", "keep.txt")
+	if err := os.WriteFile(siblingFile, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'vendor',0,'',1,'trunk/vendor',1,'normal','dir')`); err != nil {
+		t.Fatal(err)
+	}
+	extPath := filepath.Join(db.RootPath(), "vendor", "ext.txt")
+	if err := db.RegisterExternal(ctx, External{
+		LocalPath: "vendor/ext.txt", ParentPath: "vendor", RepositoryID: 1,
+		Presence: PresenceNormal, Kind: svn.NodeFile, DefinitionPath: "", DefinitionReposPath: "lib/ext.txt",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Overlapping work items (exact path and ancestor dir) must fail with
+	// ErrWCCleanupRequired before mutating NODES or disk.
+	for _, tc := range []struct {
+		name string
+		item *skel.Node
+	}{
+		{name: "same_file", item: FileRemoveWork("vendor/ext.txt")},
+		{name: "ancestor_dir", item: DirectoryRemoveWork("vendor", false)},
+	} {
+		if _, err := db.sql.ExecContext(ctx, `DELETE FROM WORK_QUEUE`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Enqueue(ctx, tc.item); err != nil {
+			t.Fatal(err)
+		}
+		err := db.InstallFileExternal(ctx, extPath, db.RepositoryRoot(), db.RepositoryUUID(), "lib/ext.txt", 1, nil, []byte("v1\n"), 1, time.Time{}, "alice", false)
+		if !errors.Is(err, svn.ErrWCCleanupRequired) {
+			t.Fatalf("InstallFileExternal(%s pending work) = %v, want ErrWCCleanupRequired", tc.name, err)
+		}
+		if _, statErr := os.Stat(extPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("InstallFileExternal(%s) created file despite pending work: %v", tc.name, statErr)
+		}
+	}
+
+	// Disjoint sibling work item must be left untouched while vendor/ext.txt installs.
+	if _, err := db.sql.ExecContext(ctx, `DELETE FROM WORK_QUEUE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Enqueue(ctx, FileRemoveWork("other/keep.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InstallFileExternal(ctx, extPath, db.RepositoryRoot(), db.RepositoryUUID(), "lib/ext.txt", 1, nil, []byte("v1\n"), 1, time.Time{}, "alice", false); err != nil {
+		t.Fatalf("InstallFileExternal with disjoint sibling work = %v, want nil", err)
+	}
+	if got, err := os.ReadFile(extPath); err != nil || string(got) != "v1\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("vendor/ext.txt = (%q, %v), want v1", got, err)
+	}
+	if got, err := os.ReadFile(siblingFile); err != nil || string(got) != "keep\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("sibling other/keep.txt = (%q, %v), want preserved", got, err)
+	}
+	var remaining int
+	if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&remaining); err != nil || remaining != 1 {
+		t.Fatalf("remaining sibling WORK_QUEUE count = (%d, %v), want (1, nil)", remaining, err)
 	}
 }
 

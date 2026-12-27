@@ -2559,4 +2559,229 @@ func TestSubtreeUpdateDoesNotReplaySiblingWorkQueueItems(t *testing.T) {
 	if err = sqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&remaining); err != nil || remaining != 1 {
 		t.Fatalf("sibling WORK_QUEUE count = (%d, %v), want (1, nil)", remaining, err)
 	}
+
+	// Conversely, an overlapping pending WORK_QUEUE item on right/ must be
+	// rejected with ErrWCCleanupRequired before updating right/ so an older
+	// file-remove cannot survive and later delete the freshly installed BASE file.
+	if _, err = sqlDB.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES ('(file-remove right/r.txt)')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Update(ctx, filepath.Join(working, "right"), 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("Update(right/) with overlapping WORK_QUEUE = %v, want ErrWCCleanupRequired", err)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(working, "right", "r.txt")); readErr != nil || string(got) != "r2\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("right/r.txt mutated despite ErrWCCleanupRequired: (%q, %v)", got, readErr)
+	}
+}
+
+func TestPegRenamedEnclosingExternalRejectsSameRepoSameRevReplacementWC(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "orig"},
+		{Kind: client.ActionPut, Path: "orig/o.txt", Content: []byte("orig\n")},
+		{Kind: client.ActionMkdir, Path: "other"},
+		{Kind: client.ActionPut, Path: "other/x.txt", Content: []byte("other\n")},
+		{Kind: client.ActionMkdir, Path: "inner"},
+		{Kind: client.ActionPut, Path: "inner/i.txt", Content: []byte("inner\n")},
+		{Kind: client.ActionMkdir, Path: "trunk"},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionCopy, Path: "renamed", Source: rootURL + "/orig", Revision: 1, NodeKind: svn.NodeDir},
+		{Kind: client.ActionDelete, Path: "orig", Revision: 1},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2 rename")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("-r1 ^/renamed@2 enc\n^/inner enc/inner\n")},
+	}, client.MuccOptions{BaseRevision: 2, RevisionProperties: svn.Props{"svn:log": []byte("r3 externals")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 3, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace enc with a WC from the SAME repository at the SAME revision r1,
+	// pointing to unrelated URL ^/other instead of peg-history ^/orig, with a
+	// local edit so dropping enc preserves it at ^/other@1 while enc/inner is
+	// evaluated.
+	encPath := filepath.Join(working, "enc")
+	if err = os.RemoveAll(encPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Checkout(ctx, rootURL+"/other", encPath, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(encPath, "x.txt"), []byte("modified\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Place an independent nested WC at enc/inner inside the replacement WC.
+	innerPath := filepath.Join(encPath, "inner")
+	if _, err = instance.Checkout(ctx, rootURL+"/inner", innerPath, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dropping both enc and enc/inner must NOT trust the unrelated ^/other@1
+	// replacement WC as the peg-history external -r1 ^/renamed@2 (whose proven
+	// operative URL is ^/orig@1): enc/inner must be preserved untouched.
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("")},
+	}, client.MuccOptions{BaseRevision: 3, RevisionProperties: svn.Props{"svn:log": []byte("r4 drop externals")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Update(ctx, working, 4, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatalf("Update dropping enc/inner inside same-repo/same-rev unrelated replacement = %v", err)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(innerPath, "i.txt")); readErr != nil || string(got) != "inner\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("enc/inner inside unrelated ^/other@1 replacement WC was removed: (%q, %v)", got, readErr)
+	}
+}
+
+func TestSwitchedDirectoryExternalRemovedCleanlyAndModifiedReplacementPreserved(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	otherRepo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "other"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = otherRepo.Close() })
+	rootURL := repository.URL()
+	otherURL := otherRepo.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, otherURL, []client.Action{
+		{Kind: client.ActionPut, Path: "precious.txt", Content: []byte("other\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("other r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "lib1"},
+		{Kind: client.ActionPut, Path: "lib1/a.txt", Content: []byte("v1\n")},
+		{Kind: client.ActionMkdir, Path: "d"},
+		{Kind: client.ActionSetProperty, Path: "d", PropertyName: "svn:externals", PropertyValue: []byte("^/lib1 ext\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionCopy, Path: "lib2", Source: rootURL + "/lib1", Revision: 1, NodeKind: svn.NodeDir},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Apache svn 1.15.0 parity: a locally switched clean directory external is
+	// removed cleanly when dropped.
+	w1 := filepath.Join(t.TempDir(), "w1")
+	if _, err = instance.Checkout(ctx, rootURL, w1, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Switch(ctx, filepath.Join(w1, "d", "ext"), rootURL+"/lib2", 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if err = instance.SetProperty(ctx, filepath.Join(w1, "d"), "svn:externals", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Update(ctx, w1, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatalf("Update dropping switched clean directory external = %v, want nil", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(w1, "d", "ext")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("switched clean directory external still exists: %v", statErr)
+	}
+
+	// After rm --keep-local d, a replacement WC with local edits is preserved
+	// on disk (ErrClientModified) and never loses uncommitted work.
+	w2 := filepath.Join(t.TempDir(), "w2")
+	if _, err = instance.Checkout(ctx, rootURL, w2, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if err = instance.Delete(ctx, filepath.Join(w2, "d"), wc.DeleteOptions{KeepLocal: true}); err != nil {
+		t.Fatal(err)
+	}
+	extPath := filepath.Join(w2, "d", "ext")
+	if err = os.RemoveAll(extPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Checkout(ctx, otherURL, extPath, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(extPath, "precious.txt"), []byte("local edit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Update(ctx, w2, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatalf("Update with rm --keep-local d and modified replacement WC = %v, want nil", err)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(extPath, "precious.txt")); readErr != nil || string(got) != "local edit\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("modified replacement WC file lost: (%q, %v)", got, readErr)
+	}
+}
+
+func TestUpdateReplayMovedAddsInstallsDestinationFilesAndDrainsWorkQueue(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/dir"},
+		{Kind: client.ActionPut, Path: "trunk/dir/existing.txt", Content: []byte("one\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk/dir/sub"},
+		{Kind: client.ActionPut, Path: "trunk/dir/sub/added.txt", Content: []byte("incoming\n")},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if err = instance.Move(ctx, filepath.Join(working, "dir"), filepath.Join(working, "moved"), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthInfinity, Accept: wc.ConflictMineConflict}); err != nil {
+		t.Fatalf("Update with incoming adds under locally moved dir = %v, want nil", err)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(working, "moved", "sub", "added.txt")); readErr != nil || string(got) != "incoming\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("moved/sub/added.txt = (%q, %v), want incoming", got, readErr)
+	}
+	sqlDB, err := sql.Open("sqlite", filepath.Join(working, ".svn", "wc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+	var remaining int
+	if err = sqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("WORK_QUEUE count after replayMovedAdds update = (%d, %v), want (0, nil)", remaining, err)
+	}
 }

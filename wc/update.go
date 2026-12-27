@@ -192,7 +192,7 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	}
 	// libsvn_client/update.c: exclusion is local, not an RA request depth.
 	if options.SetDepth != nil && *options.SetDepth == svn.DepthExclude {
-		return svn.InvalidRevnum, database.excludeTarget(ctx, target, targetPath, &options)
+		return svn.InvalidRevnum, database.excludeTarget(ctx, session, target, targetPath, &options)
 	}
 	op := updateDrive{
 		session: session, revision: revision, switchURL: switchURL, options: options,
@@ -261,7 +261,7 @@ func (op *updateDrive) skipsOrphan(ctx context.Context, db *Database, parent str
 	return true, nil
 }
 
-func (database *Database) excludeTarget(ctx context.Context, target, targetPath string, options *UpdateOptions) error {
+func (database *Database) excludeTarget(ctx context.Context, session ra.Session, target, targetPath string, options *UpdateOptions) error {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
 		return err
@@ -275,7 +275,7 @@ func (database *Database) excludeTarget(ctx context.Context, target, targetPath 
 	}
 	var excluded excludedExternalsResult
 	if !options.IgnoreExternals {
-		if excluded, err = database.removeExcludedExternals(ctx, target, options.Notify); err != nil {
+		if excluded, err = database.removeExcludedExternals(ctx, session, target, options.Notify); err != nil {
 			return err
 		}
 	}
@@ -294,7 +294,7 @@ type excludedExternalsResult struct {
 // left local files behind (including locked externals so holdsOnly ignores
 // their unversioned intermediate directories) and a soft E205011 failure when
 // one or more externals were locked.
-func (database *Database) removeExcludedExternals(ctx context.Context, target string, fn notify.Func) (excludedExternalsResult, error) {
+func (database *Database) removeExcludedExternals(ctx context.Context, session ra.Session, target string, fn notify.Func) (excludedExternalsResult, error) {
 	externals, err := database.Externals(ctx)
 	if err != nil {
 		return excludedExternalsResult{}, err
@@ -314,6 +314,7 @@ func (database *Database) removeExcludedExternals(ctx context.Context, target st
 		if !svnpath.RelpathIsAncestor(target, ext.DefinitionPath) || !svnpath.RelpathIsAncestor(ext.DefinitionPath, ext.LocalPath) {
 			continue
 		}
+		ext = database.resolveExcludedPegContext(ctx, session, ext, enclosing)
 		lockedErr, keepLeft, fatalErr := database.removeExcludedExternal(ctx, ext, enclosing, fn)
 		if fatalErr != nil {
 			return excludedExternalsResult{}, fatalErr
@@ -329,6 +330,107 @@ func (database *Database) removeExcludedExternals(ctx context.Context, target st
 		res.failure = svn.Wrap(svn.ErrCLErrorProcessingExternals, svn.ErrExternalsProcessingMessage, lockedCauses)
 	}
 	return res, nil
+}
+
+func (database *Database) resolveExcludedPegContext(ctx context.Context, session ra.Session, ext External, enclosing map[string]External) External {
+	if session == nil {
+		return ext
+	}
+	resolveEnclosingPegURLs(ctx, session, database.RepositoryRoot(), database.callbacks, ext.LocalPath, enclosing)
+	if ext.Kind == svn.NodeDir && ext.OperativeURL == "" && needsPegURLResolution(ext) {
+		ext.OperativeURL = resolvePegOperativeURL(ctx, session, database.RepositoryRoot(), database.callbacks, ext)
+	}
+	return ext
+}
+
+func needsPegURLResolution(ext External) bool {
+	return ext.Operative.Kind != svn.RevisionUnspecified && ext.Operative != ext.Peg
+}
+
+func resolveEnclosingPegURLs(ctx context.Context, session ra.Session, repoRoot string, callbacks *ra.Callbacks, targetRel string, enclosing map[string]External) {
+	for dir, enc := range enclosing {
+		if dir == targetRel || !svnpath.RelpathIsAncestor(dir, targetRel) || enc.OperativeURL != "" || !needsPegURLResolution(enc) {
+			continue
+		}
+		if resolved := resolvePegOperativeURL(ctx, session, repoRoot, callbacks, enc); resolved != "" {
+			enc.OperativeURL = resolved
+			enclosing[dir] = enc
+		}
+	}
+}
+
+type pegSession struct {
+	session ra.Session
+	root    string
+	relPath string
+	cleanup func()
+}
+
+func openPegSession(ctx context.Context, session ra.Session, wantURL string, callbacks *ra.Callbacks) (pegSession, bool) {
+	if p, underSession := svnpath.URISkipAncestor(session.URL(), wantURL); underSession {
+		root, err := session.RepositoryRoot(ctx)
+		if err != nil {
+			return pegSession{}, false
+		}
+		return pegSession{session: session, root: root, relPath: p, cleanup: func() {}}, true
+	}
+	extSession, _, err := ra.Open(ctx, wantURL, callbacks)
+	if err != nil {
+		return pegSession{}, false
+	}
+	root, err := extSession.RepositoryRoot(ctx)
+	if err != nil {
+		_ = extSession.Close()
+		return pegSession{}, false
+	}
+	return pegSession{session: extSession, root: root, cleanup: func() { _ = extSession.Close() }}, true
+}
+
+func resolvePegOperativeURL(ctx context.Context, session ra.Session, repoRoot string, callbacks *ra.Callbacks, ext External) string {
+	wantURL, ok := expectedExternalURL(repoRoot, ext.DefinitionReposPath)
+	if !ok {
+		return ""
+	}
+	ps, ok := openPegSession(ctx, session, wantURL, callbacks)
+	if !ok {
+		return ""
+	}
+	defer ps.cleanup()
+	pegRev, err := resolveExternalRevision(ctx, ps.session, ext.Peg)
+	if err != nil {
+		return ""
+	}
+	opRev, err := resolveExternalRevision(ctx, ps.session, ext.Operative)
+	if err != nil {
+		return ""
+	}
+	if pegRev == opRev {
+		return wantURL
+	}
+	locations, err := ps.session.GetLocations(ctx, ps.relPath, pegRev, []svn.Revnum{opRev})
+	if err != nil {
+		return ""
+	}
+	loc, ok := locations[opRev]
+	if !ok {
+		return ""
+	}
+	return svnpath.URIJoin(ps.root, strings.TrimPrefix(loc, "/"))
+}
+
+func resolveExternalRevision(ctx context.Context, session ra.Session, rev svn.Revision) (svn.Revnum, error) {
+	switch rev.Kind {
+	case svn.RevisionNumber:
+		return rev.Number, nil
+	case svn.RevisionDate:
+		return session.DatedRevision(ctx, rev.Date)
+	case svn.RevisionHead, svn.RevisionUnspecified:
+		return session.LatestRevision(ctx)
+	case svn.RevisionCommitted, svn.RevisionPrevious, svn.RevisionBase, svn.RevisionWorking:
+		return svn.InvalidRevnum, svn.ErrClientBadRevision
+	default:
+		return svn.InvalidRevnum, svn.ErrClientBadRevision
+	}
 }
 
 func (database *Database) removeExcludedExternal(ctx context.Context, ext External, enclosing map[string]External, fn notify.Func) (lockedErr error, keepLeft bool, fatalErr error) { //nolint:nonamedreturns // distinguishes locked warning from fatal abort

@@ -54,6 +54,9 @@ func (database *Database) InstallFileExternalReader(ctx context.Context, targetP
 	if err != nil {
 		return err
 	}
+	if err = database.verifyNoWorkForPath(ctx, relpath); err != nil {
+		return err
+	}
 	modified, err := database.modifiedFileExternal(ctx, targetPath, repositoryUUID, properties)
 	if err != nil {
 		return err
@@ -65,7 +68,14 @@ func (database *Database) InstallFileExternalReader(ctx context.Context, targetP
 	if err != nil {
 		return err
 	}
-	if err = database.beginImmediate(ctx); err != nil {
+	if err = database.installFileExternalTx(ctx, relpath, repositoryRoot, repositoryUUID, repositoryPath, revision, properties, sha1Checksum, changedRevision, changedDate, changedAuthor, modified); err != nil {
+		return err
+	}
+	return database.syncPristines(ctx)
+}
+
+func (database *Database) installFileExternalTx(ctx context.Context, relpath, repositoryRoot, repositoryUUID, repositoryPath string, revision svn.Revnum, properties svn.Props, sha1Checksum svn.Checksum, changedRevision svn.Revnum, changedDate time.Time, changedAuthor string, modified *Info) error {
+	if err := database.beginImmediate(ctx); err != nil {
 		return sqlTargetError("begin file external installation for", relpath, err)
 	}
 	editor := &updateEditor{
@@ -73,9 +83,13 @@ func (database *Database) InstallFileExternalReader(ctx context.Context, targetP
 		repositoryTarget: relpath, repositoryBase: strings.TrimPrefix(repositoryPath, "/"),
 	}
 	defer editor.rollback(ctx)
+	if err := database.verifyNoWorkForPathLocked(ctx, relpath); err != nil {
+		return err
+	}
 	file := updateFile{editor: editor, path: relpath, props: properties, localModified: modified != nil}
 	var source string
 	if modified != nil && !modified.Checksum.Equal(sha1Checksum) {
+		var err error
 		source, err = database.mergeFileExternal(ctx, editor, &file, modified, repositoryRoot, sha1Checksum)
 		if err != nil {
 			return err
@@ -113,10 +127,7 @@ func (database *Database) InstallFileExternalReader(ctx context.Context, targetP
 		return sqlTargetError("commit file external installation for", relpath, err)
 	}
 	editor.transactionOpen = false
-	if err = database.runWorkEntries(ctx, editor.workIDs); err != nil {
-		return err
-	}
-	return database.syncPristines(ctx)
+	return database.runWorkEntries(ctx, editor.workIDs)
 }
 
 func (database *Database) mergeFileExternal(ctx context.Context, editor *updateEditor, file *updateFile, modified *Info, repositoryRoot string, sha1Checksum svn.Checksum) (string, error) {
@@ -357,6 +368,10 @@ type External struct {
 	PegRevision         svn.Revnum
 	Operative           svn.Revision
 	Peg                 svn.Revision
+	// OperativeURL optionally carries the exact operative repository URL
+	// resolved through peg history by the caller (in-memory only; not persisted
+	// in WC-NG's EXTERNALS schema).
+	OperativeURL string
 }
 
 // Externals lists registrations in local path order.
@@ -691,6 +706,19 @@ func (database *Database) removeDirectoryExternalEntry(ctx context.Context, exte
 	return nil
 }
 
+// detachDirectoryExternalLocked removes the EXTERNALS row and, when the target
+// is neither missing nor inside an independent replacement parent WC, removes
+// the target directory external via RemoveDirectoryExternal.
+//
+// Apache svn 1.15.0 parity note: matching libsvn_client/externals.c
+// (handle_external_item_removal -> svn_wc_remove_from_revision_control2), we
+// intentionally do NOT reject a URL mismatch on the target WC itself. Locally
+// switched clean directory externals (e.g. `svn switch` inside an external
+// followed by dropping it) and clean replacement WCs are removed cleanly,
+// whereas any WC with local modifications or unversioned files is preserved on
+// disk via ErrClientModified / ErrWCLeftLocalMod. By contrast, ancestor WCs
+// above the target are verified by validateRegisteredEnclosingWC so removal
+// never descends into or prunes an unrelated enclosing working copy.
 func (database *Database) detachDirectoryExternalLocked(ctx context.Context, external External, targetPath string, missing, independent bool) (left, fatal error) { //nolint:nonamedreturns // distinguishes soft detachment state from fatal error
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath); err != nil {
 		return nil, sqlTargetError("delete external registration", external.LocalPath, err)
@@ -736,7 +764,12 @@ func (database *Database) lookupRegisteredDirExternals(ctx context.Context, dir 
 		candidates = append(candidates, live)
 	}
 	if snap, ok := enclosing[dir]; ok && snap.Kind == svn.NodeDir {
-		if len(candidates) == 0 || candidates[0].DefinitionReposPath != snap.DefinitionReposPath || candidates[0].Operative != snap.Operative || candidates[0].Peg != snap.Peg {
+		switch {
+		case len(candidates) == 0:
+			candidates = append(candidates, snap)
+		case candidates[0].DefinitionReposPath == snap.DefinitionReposPath && candidates[0].Operative == snap.Operative && candidates[0].Peg == snap.Peg:
+			candidates[0].OperativeURL = snap.OperativeURL
+		default:
 			candidates = append(candidates, snap)
 		}
 	}
@@ -744,10 +777,7 @@ func (database *Database) lookupRegisteredDirExternals(ctx context.Context, dir 
 }
 
 type wcIdentity struct {
-	url            string
-	repositoryRoot string
-	repositoryUUID string
-	revision       svn.Revnum
+	url string
 }
 
 func expectedExternalURL(repositoryRoot, location string) (string, bool) {
@@ -798,44 +828,24 @@ func inspectWCIdentityReadOnly(ctx context.Context, root string, adminStat os.Fi
 		return wcIdentity{}, err
 	}
 	return wcIdentity{
-		url:            svnpath.URICanonicalize(info.URL),
-		repositoryRoot: svnpath.URICanonicalize(info.RepositoryRoot),
-		repositoryUUID: info.RepositoryUUID,
-		revision:       info.Revision,
+		url: svnpath.URICanonicalize(info.URL),
 	}, nil
 }
 
 // matchesExternalIdentity checks whether an on-disk WC matches a recorded
-// External. Exact URL match always passes. When a peg-history operative
-// revision differs from the peg revision (e.g. "-r1 ^/renamed@2"), the
-// checked-out URL can legitimately differ from DefinitionReposPath due to
-// repository rename history; in that case verify repository identity and
-// operative revision instead.
+// External. When OperativeURL has been resolved through peg history by the
+// caller (e.g. "-r1 ^/renamed@2" -> "^/orig"), compare against that verified
+// operative URL; otherwise compare strictly against expectedExternalURL so an
+// unrelated WC from the same repository at the same revision is never trusted.
 func (database *Database) matchesExternalIdentity(actual wcIdentity, recorded External) bool {
+	if recorded.OperativeURL != "" {
+		return actual.url == svnpath.URICanonicalize(recorded.OperativeURL)
+	}
 	wantURL, ok := expectedExternalURL(database.RepositoryRoot(), recorded.DefinitionReposPath)
 	if !ok {
 		return false
 	}
-	if actual.url == wantURL {
-		return true
-	}
-	if recorded.Operative.Kind == svn.RevisionUnspecified || recorded.Operative == recorded.Peg {
-		return false
-	}
-	if recorded.Operative.Kind == svn.RevisionNumber && actual.revision != recorded.Operative.Number {
-		return false
-	}
-	// Verify the WC belongs to the same repository as wantURL (works for both
-	// same-repo ^/... and sibling-repo ^/../library/... externals while
-	// rejecting unrelated replacement repositories).
-	if !svnpath.URIIsAncestor(actual.repositoryRoot, wantURL) {
-		return false
-	}
-	if actual.repositoryRoot == svnpath.URICanonicalize(database.RepositoryRoot()) &&
-		database.RepositoryUUID() != "" && actual.repositoryUUID != database.RepositoryUUID() {
-		return false
-	}
-	return true
+	return actual.url == wantURL
 }
 
 // validateRegisteredEnclosingWC checks that the on-disk WC at dir matches at

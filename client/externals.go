@@ -127,7 +127,7 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 		if present[external.LocalPath] {
 			continue
 		}
-		err := removeExternal(ctx, database, external, options, enclosing)
+		err := client.removeDroppedExternal(ctx, database, external, options, enclosing)
 		if errors.Is(err, svn.ErrWCLocked) && !errors.Is(err, wc.ErrExternalRestore) {
 			if options.Notify != nil {
 				options.Notify(notify.Notify{Action: notify.ActionFailedExternal, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
@@ -250,6 +250,42 @@ func dirExternalPaths(externals []wc.External) map[string]wc.External {
 		}
 	}
 	return paths
+}
+
+func (client *Client) removeDroppedExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions, enclosing map[string]wc.External) error {
+	client.resolveEnclosingPegURLs(ctx, database, external.LocalPath, enclosing)
+	if external.Kind == svn.NodeDir {
+		external.OperativeURL = client.resolvePegExternalOperativeURL(ctx, database, external)
+	}
+	return removeExternal(ctx, database, external, options, enclosing)
+}
+
+func (client *Client) resolveEnclosingPegURLs(ctx context.Context, database *wc.Database, targetRel string, enclosing map[string]wc.External) {
+	for dir, enc := range enclosing {
+		if dir == targetRel || !svnpath.RelpathIsAncestor(dir, targetRel) || enc.OperativeURL != "" {
+			continue
+		}
+		if resolved := client.resolvePegExternalOperativeURL(ctx, database, enc); resolved != "" {
+			enc.OperativeURL = resolved
+			enclosing[dir] = enc
+		}
+	}
+}
+
+func (client *Client) resolvePegExternalOperativeURL(ctx context.Context, database *wc.Database, ext wc.External) string {
+	if ext.OperativeURL != "" || ext.Operative.Kind == svn.RevisionUnspecified || ext.Operative == ext.Peg {
+		return ext.OperativeURL
+	}
+	repositoryURL, err := resolveExternalURL(database.RepositoryRoot(), ext.DefinitionReposPath)
+	if err != nil {
+		return ""
+	}
+	target, err := client.resolveTarget(ctx, repositoryURL+"@", InfoOptions{PegRevision: ext.Peg, Revision: ext.Operative})
+	if err != nil {
+		return ""
+	}
+	defer target.close()
+	return target.url
 }
 
 func removeExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions, enclosing map[string]wc.External) error {

@@ -177,6 +177,10 @@ func NewUpdateEditor(ctx context.Context, database *Database, anchorPath string,
 	if err := database.beginImmediate(ctx); err != nil {
 		return nil, sqlTargetError("begin update at", anchor, err)
 	}
+	if err := database.verifyNoWorkForPathLocked(ctx, svnpath.RelpathJoin(anchor, options.switchTarget)); err != nil {
+		database.rollbackImmediate(ctx)
+		return nil, err
+	}
 	return &updateEditor{database: database, anchor: anchor, repositoryBase: repositoryBase, repositoryTarget: options.switchTarget, options: options, target: svn.InvalidRevnum, deleted: make(map[string]bool), copySources: make(map[string]nodeRow), original: make(map[string]nodeRow), transactionOpen: true}, nil
 }
 

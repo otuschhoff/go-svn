@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -341,11 +342,24 @@ func (database *Database) runWorkEntriesLocked(ctx context.Context, deleteStmt *
 	if err := database.beginWorkQueueBatch(ctx); err != nil {
 		return 0, err
 	}
-	batch, err := database.loadWorkQueueEntries(ctx, ids)
-	if err != nil || len(batch) == 0 {
-		return 0, database.finishWorkQueueBatch(ctx, err)
+	completed := 0
+	var runErr error
+	for chunk := range slices.Chunk(ids, workQueueBatchSize) {
+		batch, err := database.loadWorkQueueEntries(ctx, chunk)
+		if err != nil {
+			runErr = err
+			break
+		}
+		if len(batch) == 0 {
+			continue
+		}
+		n, err := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
+		completed += n
+		if err != nil {
+			runErr = err
+			break
+		}
 	}
-	completed, runErr := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
 	return completed, database.finishWorkQueueBatch(ctx, runErr)
 }
 
@@ -1153,6 +1167,136 @@ func (database *Database) verifyNoWorkLocked(ctx context.Context) error {
 		return svn.NewError(svn.ErrWCCleanupRequired, "Previous operation has not finished; run 'cleanup' if it was interrupted")
 	}
 	return nil
+}
+
+// verifyNoWorkForPath rejects a subtree mutation when WORK_QUEUE already has
+// pending work overlapping targetRel (same path, ancestor, descendant, global,
+// or malformed), while leaving strictly disjoint sibling subtrees untouched.
+func (database *Database) verifyNoWorkForPath(ctx context.Context, targetRel string) error {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
+	return database.verifyNoWorkForPathLocked(ctx, targetRel)
+}
+
+func (database *Database) verifyNoWorkForPathLocked(ctx context.Context, targetRel string) error {
+	targetRel = svnpath.RelpathCanonicalize(targetRel)
+	if targetRel == "" {
+		return database.verifyNoWorkLocked(ctx)
+	}
+	rows, err := database.sql.QueryContext(ctx, `SELECT work FROM WORK_QUEUE ORDER BY id`)
+	if err != nil {
+		return sqlError("check pending work queue", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var data []byte
+		if err = rows.Scan(&data); err != nil {
+			return sqlError("scan pending work queue", err)
+		}
+		if workItemOverlapsPath(data, targetRel) {
+			return svn.NewError(svn.ErrWCCleanupRequired, "Previous operation has not finished; run 'cleanup' if it was interrupted")
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return sqlError("iterate pending work queue", err)
+	}
+	return nil
+}
+
+func workItemOverlapsPath(data []byte, target string) bool {
+	node, err := skel.Parse(data)
+	if err != nil || node == nil {
+		return true
+	}
+	return workItemOverlapsNode(node, target, 0)
+}
+
+func workItemOverlapsNode(node *skel.Node, target string, depth int) bool {
+	if depth > maxWorkItemDepth || node.IsAtom() || len(node.Children) == 0 {
+		return true
+	}
+	if !node.Children[0].IsAtom() {
+		for _, child := range node.Children {
+			if workItemOverlapsNode(child, target, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	op, ok := workAtom(node.Children[0])
+	if !ok {
+		return true
+	}
+	return workOpOverlapsPath(op, node.Children[1:], target)
+}
+
+func workOpOverlapsPath(op string, args []*skel.Node, target string) bool {
+	switch op {
+	case workFileCommit, workFileRemove, workDirRemove, workDirInstall, workSyncFlags, workRecordFileInfo:
+		return len(args) < 1 || workArgOverlapsPath(args[0], target)
+	case workFileMove:
+		return len(args) < 2 || workArgOverlapsPath(args[0], target) || workArgOverlapsPath(args[1], target)
+	case workFileInstall:
+		if len(args) < 1 || workArgOverlapsPath(args[0], target) {
+			return true
+		}
+		if len(args) == 4 {
+			return workOptionalSourceOverlaps(args, 3, target)
+		}
+		return workOptionalSourceOverlaps(args, 5, target)
+	case workPrejInstall:
+		return len(args) < 1 || workArgOverlapsPath(args[0], target) || workOptionalSourceOverlaps(args, 1, target)
+	default:
+		// Global operations (e.g. postupgrade) and unknown opcodes conservatively
+		// overlap every target so cleanup must run first.
+		return true
+	}
+}
+
+func workOptionalSourceOverlaps(args []*skel.Node, idx int, target string) bool {
+	if len(args) <= idx {
+		return false
+	}
+	src, ok := workAtom(args[idx])
+	if !ok {
+		return true
+	}
+	return src != "" && !isAdminTempWorkPath(src) && workRawPathOverlaps(src, target)
+}
+
+func workArgOverlapsPath(node *skel.Node, target string) bool {
+	raw, ok := workAtom(node)
+	if !ok {
+		return true
+	}
+	return workRawPathOverlaps(raw, target)
+}
+
+func workRawPathOverlaps(raw, target string) bool {
+	if strings.ContainsRune(raw, '\\') {
+		return true
+	}
+	rel := svnpath.RelpathCanonicalize(raw)
+	if rel == "" || !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return true
+	}
+	for part := range strings.SplitSeq(rel, "/") {
+		if part == ".." {
+			return true
+		}
+	}
+	return svnpath.RelpathIsAncestor(target, rel) || svnpath.RelpathIsAncestor(rel, target)
+}
+
+func isAdminTempWorkPath(raw string) bool {
+	rel := svnpath.RelpathCanonicalize(raw)
+	return rel == adminDirName || strings.HasPrefix(rel, adminDirName+"/")
 }
 
 func (database *Database) runDirectoryRemove(ctx context.Context, arguments []*skel.Node) error {

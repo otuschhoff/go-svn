@@ -1079,3 +1079,88 @@ func TestWorkQueueCompositeRowFailureRollsBackPartialSQLiteWrites(t *testing.T) 
 		t.Fatalf("tracked.txt stat cache = (size=%d, mtime=%d, err=%v), want rolled back to (1, 1)", size, modTime, err)
 	}
 }
+
+func TestRunWorkEntriesExecutesMoreThanOneBatch(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+
+	const total = workQueueBatchSize + 44
+	ids := make([]int64, 0, total)
+	for i := range total {
+		name := fmt.Sprintf("item-%03d.txt", i)
+		full := filepath.Join(db.RootPath(), name)
+		if err := os.WriteFile(full, []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		id, err := db.Enqueue(ctx, FileRemoveWork(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := db.runWorkEntries(ctx, ids); err != nil {
+		t.Fatalf("runWorkEntries(%d items) = %v, want nil", total, err)
+	}
+	for i := range total {
+		name := fmt.Sprintf("item-%03d.txt", i)
+		if _, err := os.Stat(filepath.Join(db.RootPath(), name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s still exists after multi-batch runWorkEntries: %v", name, err)
+		}
+	}
+	var remaining int
+	if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("WORK_QUEUE count after multi-batch runWorkEntries = (%d, %v), want (0, nil)", remaining, err)
+	}
+}
+
+func TestVerifyNoWorkForPathOverlapMatrix(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+
+	composite := skel.NewList(FileRemoveWork("left/a.txt"), FileRemoveWork("right/b.txt"))
+	cases := []struct {
+		name        string
+		rawWork     string
+		item        *skel.Node
+		target      string
+		wantBlocked bool
+	}{
+		{name: "exact_match", item: FileRemoveWork("right/f.txt"), target: "right/f.txt", wantBlocked: true},
+		{name: "descendant_under_target", item: FileRemoveWork("right/sub/f.txt"), target: "right", wantBlocked: true},
+		{name: "ancestor_of_target", item: DirectoryRemoveWork("right", false), target: "right/f.txt", wantBlocked: true},
+		{name: "file_move_dst_overlap", item: FileMoveWork("left/a.txt", "right/b.txt"), target: "right", wantBlocked: true},
+		{name: "file_move_src_overlap", item: FileMoveWork("right/a.txt", "left/b.txt"), target: "right", wantBlocked: true},
+		{name: "file_install_non_admin_src_overlap", item: FileInstallWork("left/a.txt", false, false, "right/src.tmp"), target: "right", wantBlocked: true},
+		{name: "composite_subitem_overlap", item: composite, target: "right", wantBlocked: true},
+		{name: "global_postupgrade", item: PostUpgradeWork(), target: "right", wantBlocked: true},
+		{name: "malformed_skel", rawWork: "(unclosed", target: "right", wantBlocked: true},
+		{name: "parent_traversal_path", item: FileRemoveWork("left/../right/f.txt"), target: "right", wantBlocked: true},
+		{name: "root_target_blocks_everything", item: FileRemoveWork("left/a.txt"), target: "", wantBlocked: true},
+		{name: "disjoint_sibling", item: FileRemoveWork("left/a.txt"), target: "right", wantBlocked: false},
+		{name: "prefix_named_sibling", item: FileRemoveWork("right2/a.txt"), target: "right", wantBlocked: false},
+		{name: "file_install_admin_temp_src_disjoint", item: FileInstallWork("left/a.txt", false, false, ".svn/tmp/t"), target: "right", wantBlocked: false},
+	}
+	for _, tc := range cases {
+		if _, err := db.sql.ExecContext(ctx, `DELETE FROM WORK_QUEUE`); err != nil {
+			t.Fatal(err)
+		}
+		if tc.rawWork != "" {
+			if _, err := db.sql.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES (?)`, tc.rawWork); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := db.Enqueue(ctx, tc.item); err != nil {
+			t.Fatal(err)
+		}
+		err := db.verifyNoWorkForPath(ctx, tc.target)
+		if tc.wantBlocked && !errors.Is(err, svn.ErrWCCleanupRequired) {
+			t.Fatalf("%s: verifyNoWorkForPath(%q) = %v, want ErrWCCleanupRequired", tc.name, tc.target, err)
+		}
+		if !tc.wantBlocked && err != nil {
+			t.Fatalf("%s: verifyNoWorkForPath(%q) = %v, want nil", tc.name, tc.target, err)
+		}
+	}
+}
