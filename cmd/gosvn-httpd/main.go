@@ -26,6 +26,8 @@ import (
 )
 
 const (
+	defaultListenAddr      = "127.0.0.1:8080"
+	defaultMaxHeaderBytes  = 1 << 20
 	maxRequestMiB          = 1 << 43
 	mibShift               = 20
 	readHeaderTimeout      = 10 * time.Second
@@ -36,7 +38,7 @@ const (
 
 type options struct {
 	base                         dav.Handler
-	version, requireUser         bool
+	version, help, requireUser   bool
 	listen, passwordFile, config string
 	tlsCert, tlsKey              string
 	maxRequestMiB                uint64
@@ -47,8 +49,10 @@ type options struct {
 
 func (o *options) register(f *flag.FlagSet) {
 	h := &o.base
+	f.BoolVar(&o.help, "h", false, "print usage and exit")
+	f.BoolVar(&o.help, "help", false, "print usage and exit")
 	f.BoolVar(&o.version, "version", false, "print program version and exit")
-	f.StringVar(&o.listen, "listen", "127.0.0.1:8080", "HTTP listen address")
+	f.StringVar(&o.listen, "listen", defaultListenAddr, "HTTP listen address")
 	f.StringVar(&h.ParentPath, "parent-path", "", "directory of repositories")
 	f.StringVar(&h.MountPath, "mount-path", "", "decoded URL prefix, e.g. /svn")
 	f.StringVar(&h.RootPath, "root-path", "", "single repository")
@@ -70,27 +74,34 @@ func (o *options) register(f *flag.FlagSet) {
 }
 
 func main() {
-	var o options
-	o.register(flag.CommandLine)
-	buildCache := cacheflags.Register(flag.CommandLine)
-	flag.Parse()
-	if o.version {
-		_, _ = fmt.Fprintf(os.Stdout, "gosvn-httpd, version %s\n", buildinfo.String())
+	o, handler, code, ok := prepareCLI(os.Args[1:], os.Stdout, os.Stderr)
+	if !ok {
+		if code != 0 {
+			os.Exit(code)
+		}
 		return
 	}
-	o.base.Cache = buildCache()
-	handler, err := o.handler()
-	if err != nil {
-		log.Fatal(err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop) // A second signal ends the process at once.
+	code = servePrepared(ctx, o, handler, os.Stderr)
+	stop()
+	if code != 0 {
+		os.Exit(code)
 	}
-	if err = o.checkServer(); err != nil {
-		log.Fatal(err)
-	}
-	if o.maxConcurrentRequests > 0 {
-		handler = limitConcurrency(o.maxConcurrentRequests, handler)
-	}
-	if err = o.serve(handler); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+}
+
+func formatVersion(w io.Writer) {
+	_, _ = fmt.Fprintf(w, "gosvn-httpd, version %s\n", buildinfo.String())
+}
+
+func buildFlagSet(o *options) (*flag.FlagSet, func() *dav.Handler) {
+	f := flag.NewFlagSet("gosvn-httpd", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	o.register(f)
+	buildCache := cacheflags.Register(f)
+	return f, func() *dav.Handler {
+		o.base.Cache = buildCache()
+		return &o.base
 	}
 }
 
@@ -188,6 +199,12 @@ func parseLocation(base dav.Handler, spec string) (dav.Handler, error) {
 }
 
 func (o *options) checkServer() error {
+	if o == nil {
+		return errors.New("nil options")
+	}
+	if strings.TrimSpace(o.listen) == "" {
+		return errors.New("--listen must not be empty")
+	}
 	if (o.tlsCert == "") != (o.tlsKey == "") {
 		return errors.New("specify both --tls-cert and --tls-key")
 	}
@@ -197,46 +214,66 @@ func (o *options) checkServer() error {
 	return nil
 }
 
-func (o *options) serve(handler http.Handler) error {
-	s := &http.Server{
-		Addr:              o.listen,
-		Handler:           handler,
-		ReadHeaderTimeout: readHeaderTimeout,
-		ReadTimeout:       o.readTimeout,
-		WriteTimeout:      o.writeTimeout,
-		IdleTimeout:       idleTimeout,
+func (o *options) serve(ctx context.Context, handler http.Handler, stderr io.Writer) error {
+	s, err := o.newHTTPServer(handler, stderr)
+	if err != nil {
+		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	context.AfterFunc(ctx, stop) // A second signal ends the process at once.
 	if o.tlsCert != "" {
-		return runServer(ctx, s, func() error { return s.ListenAndServeTLS(o.tlsCert, o.tlsKey) })
+		return runServer(ctx, s, func() error { return s.ListenAndServeTLS("", "") })
 	}
 	return runServer(ctx, s, s.ListenAndServe)
 }
 
-// runServer runs listen until ctx ends and then waits for the requests in progress.
-// Listen returns as soon as Shutdown starts, not when it has finished.
+// runServer runs listen until ctx ends and then waits for in-flight requests to
+// finish within shutdownTimeout. If listen fails before ctx ends (for example
+// EADDRINUSE), listenDone closes immediately so the shutdown watcher goroutine
+// exits instead of leaking until ctx is canceled.
+//
+// Note: http.Server.BaseContext is intentionally NOT bound to ctx so SIGTERM
+// allows active Subversion commits (MERGE) and streaming REPORTs to drain
+// cleanly during s.Shutdown rather than canceling r.Context() mid-operation.
 func runServer(ctx context.Context, s *http.Server, listen func() error) error {
+	ctx = nonNilContext(ctx)
+	if s == nil || listen == nil {
+		return errors.New("nil HTTP server or listen function")
+	}
+	listenDone := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
-		defer cancel()
-		done <- s.Shutdown(shutdownCtx)
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+			defer cancel()
+			done <- s.Shutdown(shutdownCtx)
+		case <-listenDone:
+			done <- nil
+		}
 	}()
-	if err := listen(); !errors.Is(err, http.ErrServerClosed) {
+	err := listen()
+	close(listenDone)
+	if !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	if err := <-done; err != nil {
-		return fmt.Errorf("shut down with requests in progress: %w", err)
+	if shutdownErr := <-done; shutdownErr != nil {
+		return fmt.Errorf("shut down with requests in progress: %w", shutdownErr)
 	}
 	return nil
 }
 
 func limitConcurrency(limit int, next http.Handler) http.Handler {
+	if next == nil {
+		return http.NotFoundHandler()
+	}
+	if limit <= 0 {
+		return next
+	}
 	sem := make(chan struct{}, limit)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r != nil && r.Context().Err() != nil {
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
 		select {
 		case sem <- struct{}{}:
 			defer func() { <-sem }()
