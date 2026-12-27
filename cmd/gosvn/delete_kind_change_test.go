@@ -142,6 +142,17 @@ func TestDeleteBelowItemOfOtherKind(t *testing.T) {
 
 	must(os.RemoveAll("w/e"))
 	must(os.Symlink(filepath.Join("..", "outside", "sub"), "w/e"))
+	// mv checks the directory that it moves: the nested checkout would lose its .svn.
+	write("outside/d/x", "")
+	must(os.Remove("w/d"))
+	runCLI(t, "revert", "-R", "w/d")
+	runCLI(t, "co", repo.URL()+"/e", "w/d/nested")
+	if code := run(t.Context(), []string{"mv", "w/e/../d", "w/z"}, nil, &stdout, &stderr); code == 0 {
+		t.Error("mv of a nested checkout succeeded")
+	}
+	if _, err := os.Lstat("w/d/nested/.svn"); err != nil {
+		t.Error(err)
+	}
 	runCLI(t, "rm", "--force", "w/e/../c")
 	if _, err := os.Lstat("w/c"); !os.IsNotExist(err) {
 		t.Errorf("w/c: %v", err)

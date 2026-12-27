@@ -842,7 +842,7 @@ func (database *Database) MoveWithRevisions(ctx context.Context, sourcePath, des
 	if err != nil {
 		return err
 	}
-	recordMove, err := database.checkMoveTree(ctx, sourcePath, sourceInfo, !crossWC, allowMixed)
+	recordMove, err := database.checkMoveTree(ctx, sourceInfo, !crossWC, allowMixed)
 	if err != nil {
 		return err
 	}
@@ -864,7 +864,7 @@ func (database *Database) MoveWithRevisions(ctx context.Context, sourcePath, des
 func (database *Database) moveSource(ctx context.Context, sourcePath, destinationPath string) (*Info, error) {
 	sourceInfo, err := database.Info(ctx, sourcePath)
 	if errors.Is(err, svn.ErrWCPathNotFound) {
-		if _, statErr := os.Lstat(sourcePath); errors.Is(statErr, os.ErrNotExist) {
+		if _, statErr := os.Lstat(absolutePath(sourcePath)); errors.Is(statErr, os.ErrNotExist) {
 			return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", absolutePath(sourcePath)))
 		}
 		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' is not under version control", absolutePath(sourcePath)))
@@ -878,13 +878,13 @@ func (database *Database) moveSource(ctx context.Context, sourcePath, destinatio
 	if sourceInfo.RepositoryPath == "" && sourceInfo.Schedule == ScheduleNormal {
 		return nil, svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' represents the repository root and cannot be moved", sourcePath))
 	}
-	if _, err = os.Lstat(sourcePath); err != nil {
+	if _, err = os.Lstat(absolutePath(sourcePath)); err != nil {
 		return nil, svn.Wrap(svn.ErrWCPathNotFound, fmt.Sprintf("Can't move '%s' to '%s': %v", sourcePath, destinationPath, err), err)
 	}
 	return sourceInfo, nil
 }
 
-func (database *Database) checkMoveTree(ctx context.Context, sourcePath string, sourceInfo *Info, recordMove, allowMixed bool) (bool, error) {
+func (database *Database) checkMoveTree(ctx context.Context, sourceInfo *Info, recordMove, allowMixed bool) (bool, error) {
 	if sourceInfo.Kind != svn.NodeDir {
 		return recordMove, nil
 	}
@@ -902,7 +902,7 @@ AND presence IN ('normal','incomplete') AND file_external IS NULL`, database.wcI
 			return false, svn.NewError(svn.ErrWCMixedRevisions, fmt.Sprintf("Cannot move mixed-revision subtree '%s' [%d:%d]; try updating it first", sourceInfo.Path, lo.Int64, hi.Int64))
 		}
 	}
-	return recordMove, checkMoveObstructions(ctx, sourcePath)
+	return recordMove, checkMoveObstructions(ctx, sourceInfo.Path)
 }
 
 // copyTree omits administrative data; never delete a nested working copy.
