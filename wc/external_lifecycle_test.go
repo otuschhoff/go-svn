@@ -342,6 +342,11 @@ func TestRemoveExternalUnderFileAncestorAndSymlinkGuard(t *testing.T) {
 	if externals, err := db.Externals(ctx); err != nil || len(externals) != 0 {
 		t.Fatalf("Externals() = (%+v, %v), want empty", externals, err)
 	}
+	// ExternalPath (used for fetch/create) must reject a regular-file ancestor
+	// with ErrWCObstructedUpdate via the shared walkExternalPath walker.
+	if _, err := db.ExternalPath("replaced/vendor/ext"); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+		t.Fatalf("ExternalPath(file ancestor) = %v, want ErrWCObstructedUpdate", err)
+	}
 
 	// Path-traversal and .svn components must be rejected even when an earlier
 	// prefix is missing or a regular file, so .svn/tmp cannot be touched.

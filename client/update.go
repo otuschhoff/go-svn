@@ -69,6 +69,10 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 			return svn.InvalidRevnum, err
 		}
 	}
+	if len(previous) > 0 && options.Depth != svn.DepthUnknown && options.SetDepth == nil {
+		depth := options.Depth
+		options.SetDepth = &depth // Match wc.Checkout's resumed-checkout depth normalization before recovery.
+	}
 	database, err := wc.Checkout(ctx, session, destination, revision, options)
 	if err != nil {
 		return svn.InvalidRevnum, joinRestoreError(err, restoreCheckedOutExternals(ctx, destination, previous, options, err))

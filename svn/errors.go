@@ -16,6 +16,10 @@ const (
 	ErrAPRNoEnt                 Code = 2      // APR_ENOENT (POSIX ENOENT)
 	ErrAPRExist                 Code = 17     // APR_EEXIST (POSIX EEXIST)
 	ErrWCDifferentStorePristine Code = 155042 // SVN_ERR_WC_INCOMPATIBLE_SETTINGS
+
+	// ErrExternalsProcessingMessage matches Apache Subversion's E205011 summary
+	// message emitted when one or more externals fail during update/checkout/export.
+	ErrExternalsProcessingMessage = "Failure occurred processing one or more externals definitions"
 )
 
 func (code Code) String() string {

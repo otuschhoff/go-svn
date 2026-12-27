@@ -55,7 +55,7 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 
 // externalsFailure adds err to failed, the result of the externals before it, and keeps every cause.
 func externalsFailure(failed, err error) error {
-	return &svn.Error{Code: svn.ErrCLErrorProcessingExternals, Message: "Failure occurred processing one or more externals definitions", Child: errors.Join(externalsCause(failed), externalsCause(err))}
+	return &svn.Error{Code: svn.ErrCLErrorProcessingExternals, Message: svn.ErrExternalsProcessingMessage, Child: errors.Join(externalsCause(failed), externalsCause(err))}
 }
 
 func externalsCause(err error) error {
@@ -143,8 +143,9 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 
 // restorePendingExternalRemovals re-registers dropped externals that were not
 // yet removed when an update or reconciliation aborted early (e.g. context
-// cancellation), so a subsequent update can still remove them instead of
-// leaving untracked directories. It attempts every entry and joins any errors.
+// cancellation), using RestoreExternal so retired/detached file externals and
+// paths occupied by normal versioned nodes are never resurrected. It attempts
+// every entry and joins any errors.
 func restorePendingExternalRemovals(ctx context.Context, database *wc.Database, pending []wc.External, present map[string]bool) error {
 	if len(pending) == 0 {
 		return nil
@@ -155,7 +156,7 @@ func restorePendingExternalRemovals(ctx context.Context, database *wc.Database, 
 		if present[external.LocalPath] {
 			continue
 		}
-		if err := database.RegisterExternal(restoreCtx, external); err != nil {
+		if err := database.RestoreExternal(restoreCtx, external); err != nil {
 			restoreErr = errors.Join(restoreErr, err)
 		}
 	}
@@ -195,7 +196,7 @@ func shouldRestoreExternals(options wc.UpdateOptions, err error) bool {
 	if options.IgnoreExternals || err == nil {
 		return false
 	}
-	if options.SetDepth != nil && *options.SetDepth == svn.DepthExclude {
+	if options.Depth == svn.DepthExclude || (options.SetDepth != nil && *options.SetDepth == svn.DepthExclude) {
 		return false
 	}
 	return !errors.Is(err, svn.ErrWCLocked)

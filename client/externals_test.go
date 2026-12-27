@@ -920,3 +920,153 @@ func TestDroppedObstructedDirExternalDoesNotReregister(t *testing.T) {
 		t.Fatalf("second Update emitted repeated removal notifications: %v", removedEvents)
 	}
 }
+
+func TestIncomingFileCancelDoesNotResurrectRetiredFileExternal(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "library"},
+		{Kind: client.ActionPut, Path: "library/file", Content: []byte("external\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("-r1 ^/library/file@1 external-file\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionPut, Path: "trunk/external-file", Content: []byte("normal\n")},
+	}, client.MuccOptions{BaseRevision: 2, RevisionProperties: svn.Props{"svn:log": []byte("r3")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancel at ActionUpdateCompleted after retireFileExternal cleared file_external:
+	// recovery must NOT resurrect the already-retired file external registration.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_, err = instance.Update(cancelCtx, working, 3, wc.UpdateOptions{
+		Depth: svn.DepthInfinity,
+		Notify: func(event notify.Notify) {
+			if event.Action == notify.ActionUpdateCompleted {
+				cancel()
+			}
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Update(r3) = %v, want context.Canceled", err)
+	}
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	externals, err := db.Externals(ctx)
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(externals) != 0 {
+		t.Fatalf("retired file external was resurrected: %+v", externals)
+	}
+
+	// Retry Update installs the ordinary file cleanly, and a follow-up Update
+	// emits zero removal notifications.
+	if _, err = instance.Update(ctx, working, 3, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatalf("retry Update(r3) = %v, want nil", err)
+	}
+	filePath := filepath.Join(working, "external-file")
+	if got, readErr := os.ReadFile(filePath); readErr != nil || string(got) != "normal\n" { //nolint:gosec // test temp directory path
+		t.Fatalf("ordinary file = (%q, %v), want normal", got, readErr)
+	}
+	var removedEvents []string
+	if _, err = instance.Update(ctx, working, 3, wc.UpdateOptions{
+		Depth: svn.DepthInfinity,
+		Notify: func(event notify.Notify) {
+			if event.Action == notify.ActionExternalRemoved {
+				removedEvents = append(removedEvents, event.Path)
+			}
+		},
+	}); err != nil {
+		t.Fatalf("follow-up Update(r3) = %v, want nil", err)
+	}
+	if len(removedEvents) != 0 {
+		t.Fatalf("follow-up Update emitted repeated removal notifications: %v", removedEvents)
+	}
+}
+
+func TestResumedCheckoutDepthExcludeDoesNotRestoreDetachedFileExternal(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/e"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionPut, Path: "lib/file", Content: []byte("orig\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/e", PropertyName: "svn:externals", PropertyValue: []byte("^/lib/file edited.txt\n^/lib locked\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	editedPath := filepath.Join(working, "e", "edited.txt")
+	if err = os.WriteFile(editedPath, []byte("local edit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := sql.Open("sqlite", filepath.Join(working, "e", "locked", ".svn", "wc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sqlDB.ExecContext(ctx, "INSERT INTO WC_LOCK VALUES(1,'',-1)"); err != nil {
+		_ = sqlDB.Close()
+		t.Fatal(err)
+	}
+	if closeErr := sqlDB.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+
+	// Resumed Checkout with Depth: svn.DepthExclude (and SetDepth == nil) must
+	// recognize exclusion and not restore the detached edited.txt registration.
+	if _, coErr := instance.Checkout(ctx, rootURL+"/trunk/e", filepath.Join(working, "e"), 1, wc.UpdateOptions{Depth: svn.DepthExclude}); !errors.Is(coErr, svn.ErrCLErrorProcessingExternals) {
+		t.Fatalf("resumed Checkout(DepthExclude) = %v, want ErrCLErrorProcessingExternals", coErr)
+	}
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	externals, err := db.Externals(ctx)
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(externals) != 1 || externals[0].LocalPath != "e/locked" {
+		t.Fatalf("externals after resumed Checkout(DepthExclude) = %+v, want only e/locked", externals)
+	}
+}
