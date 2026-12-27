@@ -143,6 +143,19 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 		"\thttps://alice:p@" + secret + "/part@example.com/repo",
 		"unknown://alice:p@" + secret + "/part@example.com/repo ",
 		"  //alice:" + secret + "@example.com/repo  ",
+		"http:/alice:" + secret + "@example.com/repo",
+		"https:/alice:" + secret + "@example.com/repo",
+		"http:alice:" + secret + "@example.com/repo",
+		"https:alice:" + secret + "@example.com/repo",
+		"svn:/alice:" + secret + "@example.com/repo",
+		"svn:alice:" + secret + "@example.com/repo",
+		"svn+ssh:/alice:" + secret + "@example.com/repo",
+		"svn+ssh:alice:" + secret + "@example.com/repo",
+		"file:/alice:" + secret + "@example.com/repo",
+		"file:alice:" + secret + "@example.com/repo",
+		"unknown:/alice:" + secret + "@example.com/repo",
+		"http:///alice:" + secret + "@example.com/repo?token=" + qSecret,
+		"https:///alice:" + secret + "@example.com/repo#" + fSecret,
 		"https://alice:" + secret + "/part?tail@example.com/repo",
 		"file:///tmp/repo?token=" + qSecret,
 		"file:///tmp/repo#" + fSecret,
@@ -306,6 +319,66 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 		{
 			raw:  "http://example.com:8080/repo\n",
 			want: "http://example.com:8080/repo",
+		},
+		{
+			raw:  "http:/alice:" + pw + "@example.com/repo",
+			want: "http:/alice:xxxxx@example.com/repo",
+		},
+		{
+			raw:  "HTTPS:/alice:" + pw + "@example.com/repo?tok=" + qSec + "#" + fSec,
+			want: "HTTPS:/alice:xxxxx@example.com/repo",
+		},
+		{
+			raw:  "http:alice:" + pw + "@example.com/repo?tok=" + qSec,
+			want: "http:alice:xxxxx@example.com/repo",
+		},
+		{
+			raw:  "https:alice:p@" + pw + "/part@example.com/repo\n",
+			want: "https:alice:xxxxx@example.com/repo",
+		},
+		{
+			raw:  "http:/alice:1234?rest@example.com/repo",
+			want: "http:/alice:xxxxx",
+		},
+		{
+			raw:  "http:/alice:p@" + pw + "/part?tail@example.com/repo",
+			want: "http:/alice:xxxxx",
+		},
+		{
+			raw:  "http:/alice:" + pw + "@host/repo?next=https://other.example",
+			want: "http:/alice:xxxxx@host/repo",
+		},
+		{
+			raw:  "http:alice:" + pw + "@host/repo?next=https://other.example",
+			want: "http:alice:xxxxx@host/repo",
+		},
+		{
+			raw:  "svn:/alice:" + pw + "@example.com/repo",
+			want: "svn:/alice:xxxxx@example.com/repo",
+		},
+		{
+			raw:  "svn+ssh:alice:" + pw + "@example.com/repo",
+			want: "svn+ssh:alice:xxxxx@example.com/repo",
+		},
+		{
+			raw:  "file:/alice:" + pw + "@example.com/repo",
+			want: "file:/alice:xxxxx@example.com/repo",
+		},
+		{
+			raw:  "dav:/alice:" + pw + "@example.com/repo",
+			want: "dav:/alice:xxxxx@example.com/repo",
+		},
+		{
+			raw:  "http:///alice:" + pw + "@example.com/repo?tok=" + qSec,
+			want: "http:///alice:xxxxx@example.com/repo",
+		},
+		{
+			raw:  "https:///alice:p@" + pw + "/part@example.com/repo",
+			want: "https:///alice:xxxxx@example.com/repo",
+		},
+		{
+			raw:  "https:\\\\alice:" + pw + "@example.com/repo",
+			want: "https:\\\\alice:xxxxx@example.com/repo",
 		},
 		{
 			raw:  "https://alice:p@" + pw + "/part@host/repo?q=%zz",

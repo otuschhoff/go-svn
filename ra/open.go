@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	svnScheme               = "svn"
 	svnTunnelSchemePrefix   = "svn+"
 	svnTunnelWildcardScheme = "svn+*"
 	fileScheme              = "file"
@@ -22,7 +23,6 @@ const (
 	urlSchemeSep            = "://"
 	urlAuthorityPrefix      = "//"
 	urlAuthorityDelims      = "/?#"
-	urlSchemeForbidden      = "/?#:"
 	urlQueryFragmentDelims  = "?#"
 	urlInvalidAuthorityByte = "\"<>[]\\^`{|}"
 	asciiDEL                = 0x7f
@@ -130,12 +130,16 @@ func isValidSimplePrefix(prefix string) bool {
 	return ok && isValidSimpleScheme(scheme)
 }
 
-func isValidOpaqueURL(raw string, sep int) bool {
-	if scheme, _, hasColon := strings.Cut(raw[:sep], ":"); hasColon && isValidSimpleScheme(scheme) && isSimpleTail(raw[len(scheme)+1:]) {
+func isNonFileAuthorityScheme(scheme string) bool {
+	if strings.EqualFold(scheme, httpScheme) || strings.EqualFold(scheme, httpsScheme) || strings.EqualFold(scheme, svnScheme) {
 		return true
 	}
-	parsed, err := url.Parse(raw)
-	return err == nil && parsed.Scheme != ""
+	return len(scheme) > len(svnTunnelSchemePrefix) &&
+		strings.EqualFold(scheme[:len(svnTunnelSchemePrefix)], svnTunnelSchemePrefix)
+}
+
+func isAuthorityScheme(scheme string) bool {
+	return isNonFileAuthorityScheme(scheme) || strings.EqualFold(scheme, fileScheme)
 }
 
 func isSimpleTail(tail string) bool {
@@ -148,23 +152,49 @@ func isSimpleTail(tail string) bool {
 	return true
 }
 
+func splitValidSchemePrefix(raw string, colon int) (string, string, bool, bool) {
+	scheme := raw[:colon]
+	afterColon := raw[colon+1:]
+	if strings.HasPrefix(afterColon, urlAuthorityPrefix) {
+		rest := afterColon[len(urlAuthorityPrefix):]
+		if strings.HasPrefix(rest, "/") && isNonFileAuthorityScheme(scheme) {
+			slashes := len(rest) - len(strings.TrimLeft(rest, "/"))
+			return raw[:colon+1+len(urlAuthorityPrefix)+slashes], rest[slashes:], false, true
+		}
+		return raw[:colon+1+len(urlAuthorityPrefix)], rest, true, false
+	}
+	if strings.HasPrefix(afterColon, "/") {
+		return raw[:colon+2], afterColon[1:], false, true
+	}
+	if isAuthorityScheme(scheme) {
+		return raw[:colon+1], afterColon, false, true
+	}
+	if isSimpleTail(afterColon) {
+		return "", "", false, false
+	}
+	if parsed, err := url.Parse(raw); err == nil && parsed.Scheme != "" {
+		return "", "", false, false
+	}
+	if sep := strings.Index(raw, urlSchemeSep); sep >= 0 {
+		end := sep + len(urlSchemeSep)
+		return raw[:end], raw[end:], false, true
+	}
+	return "", "", false, false
+}
+
 func splitURLPrefix(raw string) (string, string, bool, bool) {
 	if strings.HasPrefix(raw, urlAuthorityPrefix) {
 		return raw[:len(urlAuthorityPrefix)], raw[len(urlAuthorityPrefix):], true, false
+	}
+	if colon := strings.IndexByte(raw, ':'); colon > 0 && isValidSimpleScheme(raw[:colon]) {
+		return splitValidSchemePrefix(raw, colon)
 	}
 	sep := strings.Index(raw, urlSchemeSep)
 	if sep < 0 {
 		return "", "", false, false
 	}
 	end := sep + len(urlSchemeSep)
-	prefix, rest := raw[:end], raw[end:]
-	if !strings.ContainsAny(raw[:sep], urlSchemeForbidden) {
-		return prefix, rest, true, false
-	}
-	if isValidOpaqueURL(raw, sep) {
-		return "", "", false, false
-	}
-	return prefix, rest, false, true
+	return raw[:end], raw[end:], false, true
 }
 
 // RedactURL masks any ":password@" userinfo in a raw URL string so credentials
@@ -393,7 +423,7 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	}
 	displayURL := SanitizeURL(rawURL)
 	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Scheme == "" {
+	if err != nil || parsed.Scheme == "" || parsed.Opaque != "" || len(rawURL) <= len(parsed.Scheme) || !strings.HasPrefix(rawURL[len(parsed.Scheme)+1:], urlAuthorityPrefix) {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", displayURL))
 	}
 	parsed.Scheme = strings.ToLower(parsed.Scheme)
