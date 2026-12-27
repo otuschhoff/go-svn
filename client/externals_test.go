@@ -1368,3 +1368,146 @@ func TestParentCleanupErrorDoesNotResurrectDetachedDirExternal(t *testing.T) {
 		t.Fatalf("EXTERNALS after parent cleanup error = (%+v, %v), want empty", externals, extErr)
 	}
 }
+
+func TestDetachedDirExternalRootRemovalFailureDoesNotResurrect(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX directory permission enforcement required")
+	}
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/a"},
+		{Kind: client.ActionMkdir, Path: "trunk/b"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionSetProperty, Path: "trunk/a", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext1\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/b", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext2\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk/a", PropertyName: "svn:externals", PropertyValue: nil},
+		{Kind: client.ActionSetProperty, Path: "trunk/b", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make parent "a" read-only so RemoveDirectoryExternal deletes a/ext1/.svn
+	// (detaching a/ext1) and then fails removing a/ext1 itself.
+	parentA := filepath.Join(working, "a")
+	if err = os.Chmod(parentA, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parentA, 0o750) })
+
+	_, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown})
+	if !errors.Is(err, wc.ErrExternalDetached) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Update(r2 with read-only parent a) = %v, want ErrExternalDetached + ErrPermission", err)
+	}
+
+	// a/ext1 was already detached and must NOT be re-registered in EXTERNALS,
+	// while the unattempted pending removal b/ext2 IS preserved for retry.
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	externals, err := db.Externals(ctx)
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(externals) != 1 || externals[0].LocalPath != "b/ext2" {
+		t.Fatalf("EXTERNALS after detached failure = %+v, want only b/ext2", externals)
+	}
+
+	// Restore permissions and place an independent replacement WC at a/ext1:
+	// retrying Update must clean up b/ext2 without touching the replacement WC.
+	if err = os.Chmod(parentA, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.RemoveAll(filepath.Join(parentA, "ext1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Checkout(ctx, rootURL+"/lib", filepath.Join(parentA, "ext1"), 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Update(ctx, working, 2, wc.UpdateOptions{Depth: svn.DepthUnknown}); err != nil {
+		t.Fatalf("retry Update(r2) = %v, want nil", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(parentA, "ext1", ".svn", "wc.db")); statErr != nil {
+		t.Fatalf("replacement WC at a/ext1 was unexpectedly removed: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(working, "b", "ext2")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("b/ext2 still exists after retry Update: %v", statErr)
+	}
+}
+
+func TestProbingCallersSkipExternalUnderFileAncestor(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/d"},
+		{Kind: client.ActionPut, Path: "trunk/note.txt", Content: []byte("one\n")},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionSetProperty, Path: "trunk/d", PropertyName: "svn:externals", PropertyValue: []byte("^/lib vendor/ext\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace the unversioned intermediate parent "d/vendor" with a regular file.
+	vendorPath := filepath.Join(working, "d", "vendor")
+	if err = os.RemoveAll(vendorPath); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(vendorPath, []byte("file blocking vendor\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Probing callers (copy, relocate, commit --include-externals on an
+	// unrelated target) must skip the absent external under the file ancestor
+	// rather than aborting inside ExternalPath.
+	if err = instance.Copy(ctx, filepath.Join(working, "d"), filepath.Join(working, "d-copy")); err != nil {
+		t.Fatalf("Copy with file-blocked external parent = %v, want nil", err)
+	}
+	if err = instance.Relocate(ctx, working, rootURL); err != nil {
+		t.Fatalf("Relocate with file-blocked external parent = %v, want nil", err)
+	}
+	if err = os.WriteFile(filepath.Join(working, "note.txt"), []byte("two\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Commit(ctx, filepath.Join(working, "note.txt"), wc.CommitOptions{
+		Depth:              svn.DepthInfinity,
+		IncludeExternals:   true,
+		RevisionProperties: svn.Props{"svn:log": []byte("r2")},
+	}); err != nil {
+		t.Fatalf("Commit --include-externals on sibling target = %v, want nil", err)
+	}
+}

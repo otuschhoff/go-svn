@@ -310,6 +310,49 @@ func TestWorkQueueRemoveUnderFileBlockedAncestorAndSymlink(t *testing.T) {
 		t.Fatalf("normal versioned dir readded = (%v, %v), want preserved", stat, statErr)
 	}
 
+	// A locally re-added working-layer file (op_depth>0) obstructed by an empty
+	// directory must also be preserved by a stale non-recursive dir-remove so
+	// cleanup does not silently turn the obstruction into a missing file.
+	readdedFileDir := filepath.Join(database.RootPath(), "readded-file")
+	if err := os.MkdirAll(readdedFileDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,presence,kind) VALUES (1,'readded-file',1,'','normal','file')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Enqueue(ctx, DirectoryRemoveWork("readded-file", false)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Enqueue(ctx, DirectoryRemoveWork("./readded-file", false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.RunWorkQueue(ctx); err != nil {
+		t.Fatalf("RunWorkQueue(working-layer file dir-remove) = %v, want nil", err)
+	}
+	if stat, statErr := os.Stat(readdedFileDir); statErr != nil || !stat.IsDir() {
+		t.Fatalf("obstructing empty dir at working-layer file = (%v, %v), want preserved", stat, statErr)
+	}
+
+	// By contrast, an incoming base-layer directory-to-file replacement
+	// (op_depth=0, kind='file') must still allow non-recursive dir-remove to
+	// clear the old empty directory before file-install runs.
+	baseReplacedDir := filepath.Join(database.RootPath(), "base-file-replace")
+	if err := os.MkdirAll(baseReplacedDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'base-file-replace',0,'',1,'base-file-replace',2,'normal','file')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Enqueue(ctx, DirectoryRemoveWork("base-file-replace", false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.RunWorkQueue(ctx); err != nil {
+		t.Fatalf("RunWorkQueue(base-layer dir-to-file replace) = %v, want nil", err)
+	}
+	if _, statErr := os.Stat(baseReplacedDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("base-file-replace dir still exists after base dir-to-file replacement: %v", statErr)
+	}
+
 	// Symlink traversal must still be rejected during file-remove replay.
 	outside := t.TempDir()
 	victim := filepath.Join(outside, "victim.txt")

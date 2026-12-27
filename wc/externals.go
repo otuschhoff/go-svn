@@ -459,15 +459,16 @@ func (database *Database) walkExternalPath(local string) (externalPathWalk, erro
 	return res, nil
 }
 
-// ExternalPath rejects paths through symlinks, working copy metadata, and
-// non-directory ancestors.
+// ExternalPath resolves and validates an external's WC-relative path, rejecting
+// symlinks, working-copy metadata segments, and invalid filenames. Regular-file
+// ancestors still return the validated full path so probing callers (copy,
+// relocate, include-externals commit) skip absent externals instead of
+// aborting; creation and update callers enforce directory-ancestor checks when
+// materializing the external.
 func (database *Database) ExternalPath(local string) (string, error) {
 	walk, err := database.walkExternalPath(local)
 	if err != nil {
 		return "", err
-	}
-	if walk.state == externalPathBlockedByFile {
-		return "", svn.ErrWCObstructedUpdate
 	}
 	return walk.fullPath, nil
 }
@@ -546,17 +547,29 @@ func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
 	if err = nested.Close(); err != nil {
 		return err
 	}
-	if err = os.RemoveAll(filepath.Join(targetPath, ".svn")); err != nil {
-		return fmt.Errorf("remove external administrative directory: %w", err)
+	adminDir := filepath.Join(targetPath, adminDirName)
+	if err = os.RemoveAll(adminDir); err != nil {
+		removeErr := fmt.Errorf("remove external administrative directory: %w", err)
+		if _, statErr := os.Lstat(filepath.Join(adminDir, wcDBFileName)); errors.Is(statErr, os.ErrNotExist) {
+			return errors.Join(ErrExternalDetached, removeErr)
+		}
+		return removeErr
 	}
 	if err = removeDirectory(targetPath, false); err != nil {
-		return err
+		return errors.Join(ErrExternalDetached, err)
 	}
 	if _, err = os.Lstat(targetPath); err == nil {
 		return svn.NewError(svn.ErrWCLeftLocalMod, fmt.Sprintf("'%s' still has unversioned files", targetPath))
 	}
 	return nil
 }
+
+// ErrExternalDetached marks an error returned after a directory external's
+// nested .svn administrative directory was already removed (detaching it from
+// version control), e.g. when removing the external root directory fails due
+// to parent directory permissions. Callers must not re-register the external
+// in EXTERNALS, or a later retry could delete an independent replacement WC.
+var ErrExternalDetached = errors.New("external already detached")
 
 // ErrExternalParentCleanup marks an error returned by RemoveExternal after the
 // external itself was already removed and unregistered, during empty-parent
@@ -569,7 +582,7 @@ var ErrExternalParentCleanup = errors.New("external parent cleanup failed")
 func (database *Database) RemoveExternal(ctx context.Context, external External, force bool) error {
 	targetPath, missing, err := database.externalRemovalPath(external.LocalPath)
 	if err != nil {
-		return err
+		return database.restoreRetriableExternal(ctx, external, err)
 	}
 	removed, left := true, error(nil)
 	switch {
@@ -578,25 +591,9 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	case !missing:
 		left = RemoveDirectoryExternal(ctx, targetPath)
 	}
-	if errors.Is(left, svn.ErrWCLocked) || (external.Kind == svn.NodeFile && errors.Is(left, svn.ErrWCObstructedUpdate)) {
-		// The update that dropped the definition dropped the registration too.
-		// Re-register locked externals and obstructed file externals whose
-		// parent NODES metadata was not detached so a later update can retry
-		// once unlocked/unobstructed (if the defining directory was deleted,
-		// excluded, or replaced by a file, collectExternals clears this row on
-		// the next update before remainingExternals is computed).
-		//
-		// Apache svn 1.15.0 parity note: ErrClientModified (a dropped directory
-		// external with local edits) and ErrWCObstructedUpdate for a directory
-		// external (replaced by a plain file or directory without .svn) are
-		// intentionally NOT re-registered — there is no parent NODES row to
-		// detach, and Apache svn leaves them unversioned ('?') without repeated
-		// removal warnings on subsequent updates.
-		if err = database.RestoreExternal(ctx, external); err != nil {
-			return err
-		}
-	}
-	if !removed || left != nil && !errors.Is(left, svn.ErrWCLeftLocalMod) {
+	left = database.restoreRetriableExternal(ctx, external, left)
+	detached := errors.Is(left, ErrExternalDetached)
+	if !removed || left != nil && !errors.Is(left, svn.ErrWCLeftLocalMod) && !detached {
 		return left
 	}
 	// File externals already detached EXTERNALS atomically inside removeFileExternal.
@@ -604,9 +601,12 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	// so complete unregistering without cancellation to avoid resurrecting an
 	// already-detached directory external on abort recovery.
 	if external.Kind != svn.NodeFile {
-		_, err = database.sql.ExecContext(withoutCancel(ctx), `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath)
-		if err != nil {
-			return sqlTargetError("delete external registration", external.LocalPath, err)
+		if _, err = database.sql.ExecContext(withoutCancel(ctx), `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath); err != nil {
+			delErr := sqlTargetError("delete external registration", external.LocalPath, err)
+			if detached {
+				return errors.Join(left, delErr)
+			}
+			return delErr
 		}
 	}
 	if left != nil {
@@ -616,6 +616,25 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 		return errors.Join(ErrExternalParentCleanup, err)
 	}
 	return nil
+}
+
+// restoreRetriableExternal re-registers locked externals and obstructed file
+// externals (whose parent NODES metadata was not detached) so a later update
+// retries once unlocked or unobstructed.
+//
+// Apache svn 1.15.0 parity note: ErrClientModified (a dropped directory
+// external with local edits) and ErrWCObstructedUpdate for a directory
+// external (replaced by a plain file or directory without .svn) are
+// intentionally NOT re-registered — there is no parent NODES row to detach,
+// and Apache svn leaves them unversioned ('?') without repeated warnings.
+func (database *Database) restoreRetriableExternal(ctx context.Context, external External, err error) error {
+	if !errors.Is(err, svn.ErrWCLocked) && (external.Kind != svn.NodeFile || !errors.Is(err, svn.ErrWCObstructedUpdate)) {
+		return err
+	}
+	if restoreErr := database.RestoreExternal(withoutCancel(ctx), external); restoreErr != nil {
+		return errors.Join(err, restoreErr)
+	}
+	return err
 }
 
 // externalRemovalPath delegates to walkExternalPath, treating missing
@@ -849,19 +868,27 @@ func (database *Database) removeEmptyParents(ctx context.Context, external Exter
 func (database *Database) enclosingParentOwner(ctx context.Context, parent, defPath string) (*Database, string, string, error) {
 	for dir := parent; dir != "" && dir != defPath; dir = svnpath.RelpathDirname(dir) {
 		root := database.absolutePath(dir)
-		_, err := os.Lstat(filepath.Join(root, adminDirName))
+		stat, err := os.Lstat(filepath.Join(root, adminDirName))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return nil, "", "", fmt.Errorf("inspect directory above external: %w", err)
 		}
+		if !stat.IsDir() {
+			return nil, "", "", svn.ErrWCObstructedUpdate
+		}
 		// Inside another external, which may version these directories.
 		// Open writable so pruning acquires its WC lock before inspecting or
-		// removing any non-normal versioned parent directories.
+		// removing any non-normal versioned parent directories, verifying the
+		// opened root matches root so a malformed .svn cannot walk outward.
 		owner, err := Open(ctx, root, Options{Writable: true})
 		if err != nil {
 			return nil, "", "", err
+		}
+		if owner.RootPath() != root {
+			_ = owner.Close()
+			return nil, "", "", svn.ErrWCObstructedUpdate
 		}
 		return owner, dir, root, nil
 	}

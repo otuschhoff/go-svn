@@ -136,7 +136,7 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 		}
 		if err != nil {
 			start := i
-			if errors.Is(err, wc.ErrExternalParentCleanup) {
+			if errors.Is(err, wc.ErrExternalParentCleanup) || errors.Is(err, wc.ErrExternalDetached) {
 				start = i + 1
 			}
 			return joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous[start:], present))
@@ -246,7 +246,8 @@ func removeExternal(ctx context.Context, database *wc.Database, external wc.Exte
 	if options.Notify != nil {
 		options.Notify(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
 	}
-	if errors.Is(err, svn.ErrClientModified) || errors.Is(err, svn.ErrWCLeftLocalMod) || errors.Is(err, svn.ErrWCObstructedUpdate) {
+	if !errors.Is(err, wc.ErrExternalParentCleanup) && !errors.Is(err, wc.ErrExternalDetached) &&
+		(errors.Is(err, svn.ErrClientModified) || errors.Is(err, svn.ErrWCLeftLocalMod) || errors.Is(err, svn.ErrWCObstructedUpdate)) {
 		return nil
 	}
 	return err

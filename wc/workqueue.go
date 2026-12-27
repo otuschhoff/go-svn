@@ -946,8 +946,13 @@ func (database *Database) runDirectoryRemove(ctx context.Context, arguments []*s
 	}
 	if !recursive {
 		// Revalidate at replay time using the normalized WC-relative path so
-		// equivalent spellings like "./readded" cannot bypass protection of a
-		// normal or incomplete versioned directory.
+		// equivalent spellings like "./readded" cannot bypass protection of:
+		//  - any normal or incomplete versioned directory (base or working layer), or
+		//  - any normal or incomplete working-layer node regardless of kind
+		//    (e.g. a locally re-added file obstructed by an empty directory).
+		// Incoming base-layer directory-to-file replacements (op_depth=0,
+		// kind='file') remain allowed so a subsequent file-install can place
+		// the incoming file.
 		canonicalRel, relErr := database.localRelpath(name)
 		if relErr != nil {
 			return relErr
@@ -956,7 +961,8 @@ func (database *Database) runDirectoryRemove(ctx context.Context, arguments []*s
 		if nodeErr != nil && !errors.Is(nodeErr, svn.ErrWCPathNotFound) {
 			return nodeErr
 		}
-		if nodeErr == nil && node.kind == svn.NodeDir.String() && (node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) {
+		if nodeErr == nil && (node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) &&
+			(node.kind == svn.NodeDir.String() || node.opDepth > 0) {
 			return nil
 		}
 	}
