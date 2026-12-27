@@ -571,8 +571,8 @@ func wrapClientDoError(ctx context.Context, err error) error {
 	if svnErr, ok := errors.AsType[*svn.Error](err); ok {
 		return sanitizeSVNError(svnErr)
 	}
-	if locErr := sanitizeLocationParseError(err); locErr != nil {
-		return locErr
+	if parseErr := sanitizeTransportParseError(err); parseErr != nil {
+		return parseErr
 	}
 	err = sanitizeErrorChain(err, 0)
 	if dialErr := ra.DialError(err, "Error running context", "nodename nor servname provided, or not known"); dialErr != nil {
@@ -585,7 +585,7 @@ func sanitizeSVNError(svnErr *svn.Error) error {
 	if svnErr == nil || svnErr.Child == nil {
 		return svnErr
 	}
-	if _, hasURL := errors.AsType[*url.Error](svnErr.Child); !hasURL && sanitizeLocationParseError(svnErr.Child) == nil {
+	if _, hasURL := errors.AsType[*url.Error](svnErr.Child); !hasURL && sanitizeTransportParseError(svnErr.Child) == nil {
 		return svnErr
 	}
 	cloned := *svnErr
@@ -599,8 +599,8 @@ func stripURLErrorsFromTail(err error) error {
 		if cur == nil {
 			return errTruncatedURLErrorChain
 		}
-		if locErr := sanitizeLocationParseError(cur); locErr != nil {
-			return locErr
+		if parseErr := sanitizeTransportParseError(cur); parseErr != nil {
+			return parseErr
 		}
 		innerURL, ok := errors.AsType[*url.Error](cur)
 		if !ok {
@@ -615,8 +615,8 @@ func sanitizeErrorChain(err error, depth int) error {
 	if err == nil {
 		return nil
 	}
-	if locErr := sanitizeLocationParseError(err); locErr != nil {
-		return locErr
+	if parseErr := sanitizeTransportParseError(err); parseErr != nil {
+		return parseErr
 	}
 	if _, hasURL := errors.AsType[*url.Error](err); !hasURL {
 		return err
@@ -644,18 +644,34 @@ func sanitizeErrorChain(err error, depth int) error {
 	return errTruncatedURLErrorChain
 }
 
-const locationParseErrPrefix = "failed to parse Location header "
+const (
+	locationParseErrPrefix = "failed to parse Location header "
+	invalidProxyAddrPrefix = "invalid proxy address "
+	urlErrorParseOp        = "parse"
+)
 
-// sanitizeLocationParseError converts net/http's pre-CheckRedirect Location
-// parse failure into a sanitized ErrRADAVRelocated domain error without
-// retaining the raw *url.Error cause (which embeds unredacted credentials and
-// query/fragment tokens from the malformed Location header).
-func sanitizeLocationParseError(err error) error {
+// sanitizeTransportParseError converts URL parse failures from redirect
+// Location headers, httpproxy environment variables, or custom Proxy/Transport
+// url.Parse callbacks into sanitized domain errors without retaining the raw
+// cause (which can embed ":password" port errors or pre-fragment-truncated
+// userinfo directly inside url.Error.Err / error text).
+func sanitizeTransportParseError(err error) error {
 	cause := err
-	if urlErr, ok := errors.AsType[*url.Error](err); ok && urlErr.Err != nil {
-		cause = urlErr.Err
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		if urlErr.Op == urlErrorParseOp {
+			return svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP transport URL")
+		}
+		if urlErr.Err != nil {
+			cause = urlErr.Err
+		}
+		if innerParse, innerOK := errors.AsType[*url.Error](urlErr.Err); innerOK && innerParse.Op == urlErrorParseOp {
+			return svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP transport URL")
+		}
 	}
 	msg := cause.Error()
+	if strings.HasPrefix(msg, invalidProxyAddrPrefix) {
+		return svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP proxy URL")
+	}
 	after, ok := strings.CutPrefix(msg, locationParseErrPrefix)
 	if !ok {
 		return nil

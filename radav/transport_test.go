@@ -335,6 +335,52 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 		}
 		assertNoSecretInChain(t, tc.name, err)
 	}
+
+	// 5) Proxy callback and httpproxy url.Parse failures (where net/url embeds
+	//    invalid port ":proxy-password" inside url.Error.Err or truncates '#'
+	//    before '@host') must convert to sanitized domain errors without
+	//    retaining the parse failure cause, including in svn.Wrap and deep tails.
+	for _, badProxyURL := range []string{
+		"https://alice:" + proxySecret + "?rest@proxy.example.test/",
+		"https://alice:" + proxySecret + "#rest@proxy.example.test/",
+		"https://alice:" + proxySecret + "@proxy.example.test/%zz?tok=" + querySecret,
+	} {
+		proxyHTTPTransport := &http.Transport{
+			Proxy: func(*http.Request) (*url.URL, error) {
+				return url.Parse(badProxyURL)
+			},
+		}
+		proxyTr := &transport{client: &http.Client{Transport: proxyHTTPTransport}}
+		resp, err = proxyTr.request(t.Context(), http.MethodGet, rawHref, nil, nil)
+		drainAndClose(resp)
+		if !errors.Is(err, svn.ErrRADAVRequestFailed) {
+			t.Fatalf("proxy url.Parse(%q) err = %v, want ErrRADAVRequestFailed", badProxyURL, err)
+		}
+		assertNoSecretInChain(t, "proxy url.Parse", err)
+
+		// Also verify inside caller svn.Wrap and beyond maxSanitizedErrorDepth (12 layers).
+		_, rawParseErr := url.Parse(badProxyURL)
+		for _, wrappedCase := range []error{
+			svn.Wrap(svn.ErrAuthnNoProvider, "proxy setup", rawParseErr),
+			buildDeepURLChain(12, rawParseErr),
+			errors.New("invalid proxy address \"" + badProxyURL + "\": " + rawParseErr.Error()),
+		} {
+			wrappedTr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, wrappedCase
+			})}}
+			resp, err = wrappedTr.request(t.Context(), http.MethodGet, rawHref, nil, nil)
+			drainAndClose(resp)
+			if err == nil {
+				t.Fatal("expected error from wrapped proxy parse failure")
+			}
+			for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+				if strings.Contains(cur.Error(), tailSecret) {
+					t.Fatalf("wrapped proxy parse leaked tailSecret in %T: %v", cur, cur)
+				}
+			}
+			assertNoSecretInChain(t, "wrapped proxy parse", err)
+		}
+	}
 }
 
 func TestCustomDefaultTransport(t *testing.T) {

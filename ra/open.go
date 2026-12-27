@@ -414,6 +414,10 @@ func indexSanitizeTrunc(s string) int {
 // malformed-URL detection before trimming the sanitized output so inputs such
 // as "https://alice:p@s3cr3t/part@host/repo\n" (or CR/HTAB/space variants)
 // mask through the final '@host' instead of appearing valid prematurely.
+// Untruncated URLs containing no '@' anywhere (such as "https://host:badport"
+// or "http://127.0.0.1:abc/x") have invalid ':port' syntax rather than userinfo
+// per RFC 3986 Section 3.2 and are preserved verbatim for Apache Subversion CLI
+// E170000 diagnostic parity (see cmd/gosvn TestConnectErrors).
 func SanitizeURL(raw string) string {
 	subject := trimLeadingSpace(raw)
 	idx := indexSanitizeTrunc(subject)

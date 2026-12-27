@@ -429,10 +429,15 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 			want: "alice:xxxxx",
 		},
 		{
-			// Untruncated invalid-port URLs without '@' must be preserved verbatim
-			// to match Apache Subversion CLI E170000 diagnostics (cmd/gosvn TestConnectErrors).
+			// Untruncated invalid-port URLs without '@' (with or without a path)
+			// must be preserved verbatim to match Apache Subversion CLI E170000
+			// diagnostics (svn ls https://alice:badport; cmd/gosvn TestConnectErrors).
 			raw:  "http://127.0.0.1:abc/x",
 			want: "http://127.0.0.1:abc/x",
+		},
+		{
+			raw:  "https://alice:badport",
+			want: "https://alice:badport",
 		},
 		{
 			raw:  "https://example.com:8080/repo%zz",
