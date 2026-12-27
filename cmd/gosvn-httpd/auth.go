@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+
+	"github.com/otuschhoff/go-svn/server/dav"
 )
 
 const (
@@ -37,6 +39,9 @@ const (
 // covers HEAD), requiring authentication on MOVE and all mutating/unknown
 // HTTP/WebDAV methods.
 func isAnonymousReadMethod(method string) bool {
+	if dav.IsWriteMethod(method) {
+		return false
+	}
 	switch method {
 	case http.MethodGet, http.MethodHead, "PROPFIND", http.MethodOptions, "REPORT":
 		return true

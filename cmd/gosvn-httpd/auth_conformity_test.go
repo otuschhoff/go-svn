@@ -188,4 +188,86 @@ func TestBuildLocationPolicyHeaderAndVerifierValidation(t *testing.T) {
 	if modePlain != "plain" {
 		t.Fatalf("modePlain = %q", modePlain)
 	}
+	if !dav.IsWriteMethod("MOVE") || dav.IsWriteMethod(http.MethodGet) {
+		t.Fatal("unexpected dav.IsWriteMethod classification")
+	}
+}
+
+func TestMountedLocationsEnforceAuthorizationHeaderCardinalityAndEmptyField(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if _, err := repos.Create(t.Context(), filepath.Join(dir, "repo"), repos.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	authzFile := filepath.Join(dir, "authz")
+	if err := os.WriteFile(authzFile, []byte("[/]\n$anonymous = r\nalice = rw\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	groupFile := filepath.Join(dir, "groups")
+	if err := os.WriteFile(groupFile, []byte("devs: alice\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const sha = "{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g="
+	passwords := "alice:" + sha + "\n"
+
+	cfgFile := filepath.Join(dir, "locations.json")
+	cfgData := `{
+		"Locations": [
+			{"Prefix": "/anon", "Parent": "` + filepath.ToSlash(dir) + `", "Mode": "anonymous"},
+			{"Prefix": "/mixed", "Parent": "` + filepath.ToSlash(dir) + `", "Mode": "mixed"},
+			{"Prefix": "/user", "Parent": "` + filepath.ToSlash(dir) + `", "Mode": "user"},
+			{"Prefix": "/group", "Parent": "` + filepath.ToSlash(dir) + `", "Mode": "group", "Group": "devs", "GroupFile": "` + filepath.ToSlash(groupFile) + `"},
+			{"Prefix": "/any", "Parent": "` + filepath.ToSlash(dir) + `", "Mode": "any", "Header": "X-Gate", "Value": "allow"},
+			{"Prefix": "/all", "Parent": "` + filepath.ToSlash(dir) + `", "Mode": "all", "Header": "X-Gate", "Value": "allow"}
+		]
+	}`
+	if err := os.WriteFile(cfgFile, []byte(cfgData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	h, err := configure(cfgFile, dav.Handler{AuthzFile: authzFile}, passwords, func(p string, next http.Handler) error {
+		return mountPrefix(mux, p, next)
+	}, mux)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	validBasic := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:password"))
+	otherBasic := "Basic " + base64.StdEncoding.EncodeToString([]byte("bob:wrong"))
+
+	// Intentionally unauthenticated "anonymous" mode ignores Authorization headers.
+	for _, hdrs := range [][]string{{""}, {validBasic, otherBasic}} {
+		req := httptest.NewRequest(http.MethodGet, "http://example.org/anon/repo/", nil)
+		for _, v := range hdrs {
+			req.Header.Add("Authorization", v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("anonymous location with Authorization=%v got %d, want 200", hdrs, rec.Code)
+		}
+	}
+
+	// Authenticated and mixed/header-fallback modes must reject both duplicate
+	// Authorization headers (even when the first is valid!) and an explicitly
+	// empty Authorization field with 401 + WWW-Authenticate.
+	for _, mount := range []string{"/mixed/repo/", "/user/repo/", "/group/repo/", "/any/repo/", "/all/repo/"} {
+		for _, hdrs := range [][]string{
+			{""},
+			{"", validBasic},
+			{validBasic, otherBasic},
+			{validBasic, validBasic},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "http://example.org"+mount, nil)
+			req.Header.Set("X-Gate", "allow")
+			for _, v := range hdrs {
+				req.Header.Add("Authorization", v)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != realm {
+				t.Fatalf("mount %s Authorization=%v = (%d, %v), want 401 with challenge", mount, hdrs, rec.Code, rec.Header())
+			}
+		}
+	}
 }

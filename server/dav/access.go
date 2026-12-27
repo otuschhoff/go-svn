@@ -26,24 +26,38 @@ const basicRealm = `Basic realm="Subversion Repository"`
 // IsWriteMethod reports whether method mutates repository state or locks.
 func IsWriteMethod(method string) bool {
 	switch method {
-	case "MKACTIVITY", "CHECKOUT", "POST", "PUT", "MKCOL", "DELETE", "COPY", "PROPPATCH", "MERGE", "LOCK", "UNLOCK":
+	case "MKACTIVITY", "CHECKOUT", "POST", "PUT", "MKCOL", "DELETE", "COPY", "MOVE", "PROPPATCH", "MERGE", "LOCK", "UNLOCK":
 		return true
 	default:
 		return false
 	}
 }
 
+func isValidAuthUsername(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		if name[i] < ' ' || name[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // mod_authz_svn.c:949-1105. Explicit credentials force authentication
 // under Satisfy Any; check_user_id runs before Basic for NoAuthWhenAnonymousAllowed.
 func (h *Handler) login(w http.ResponseWriter, r *http.Request, anonOK bool) (string, bool) {
 	a := h.Access
+	authHeaders := r.Header.Values("Authorization")
+	hasAuthHeader := len(authHeaders) > 0
 	if a.Header != "" {
 		match := subtle.ConstantTimeCompare([]byte(r.Header.Get(a.Header)), []byte(a.Value)) == 1
 		if a.RequireAll && !match {
 			h.sendHTML(w, r, http.StatusForbidden, "")
 			return "", false
 		}
-		if !a.RequireAll && match && r.Header.Get("Authorization") == "" {
+		if !a.RequireAll && match && !hasAuthHeader {
 			return "", true
 		}
 	}
@@ -52,11 +66,16 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request, anonOK bool) (st
 		h.sendHTML(w, r, http.StatusInternalServerError, "")
 		return "", false
 	}
-	if a.Verify == nil || a.SatisfyAny && r.Header.Get("Authorization") == "" && anonOK {
+	if a.Verify == nil || a.SatisfyAny && !hasAuthHeader && anonOK {
 		return "", true
 	}
+	if len(authHeaders) != 1 || authHeaders[0] == "" {
+		w.Header().Set("WWW-Authenticate", basicRealm)
+		h.sendHTML(w, r, http.StatusUnauthorized, "")
+		return "", false
+	}
 	name, pw, ok := r.BasicAuth()
-	if !ok || !a.Verify(name, pw) {
+	if !ok || !isValidAuthUsername(name) || !a.Verify(name, pw) {
 		w.Header().Set("WWW-Authenticate", basicRealm)
 		h.sendHTML(w, r, http.StatusUnauthorized, "")
 		return "", false
