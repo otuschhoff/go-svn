@@ -240,19 +240,32 @@ func TestPropertyDecoderReversibleLiteralMarkerNonCollision(t *testing.T) {
 		t.Fatalf("near-limit ValidPropertyTag round-trip err=%v", err)
 	}
 	// Bare "<C: .../>" with no local name is never rewritten by PropertyDecoder
-	// and produces an ignored empty PropertyName.
+	// and produces an ignored empty PropertyName, while a trailing-colon tag with
+	// a literal marker escapes the marker and preserves namespace resolution.
 	var emptyLocal struct{ XMLName xml.Name }
 	_ = PropertyDecoder([]byte(`<C: xmlns:C="http://subversion.tigris.org/xmlns/custom/"/>`)).Decode(&emptyLocal)
 	if got := PropertyName(emptyLocal.XMLName); got != "" {
 		t.Fatalf("PropertyName on bare <C:> = %q, want empty", got)
+	}
+	var nonDefaultTrailing struct{ XMLName xml.Name }
+	if err := PropertyDecoder([]byte(`<x__svn_esc_c__: xmlns:C="http://subversion.tigris.org/xmlns/custom/"/>`)).Decode(&nonDefaultTrailing); err != nil {
+		t.Fatalf("non-default trailing-colon literal marker decode failed: %v", err)
+	}
+	if gotSpace, gotLocal := PropertyName(nonDefaultTrailing.XMLName), UnescapeLocal(nonDefaultTrailing.XMLName.Local); gotSpace != "" || gotLocal != "x__svn_esc_c__:" {
+		t.Fatalf("non-default <x__svn_esc_c__:> = (%q, %q), want (\"\", \"x__svn_esc_c__:\")", gotSpace, gotLocal)
+	}
+	if hasTagNeedingEscape([]byte(`<plain: xmlns="http://subversion.tigris.org/xmlns/custom/">v</plain:>`)) {
+		t.Fatal("hasTagNeedingEscape(<plain:>) = true, want false when no literal marker is present")
 	}
 }
 
 func TestPropertyDecoderUnicodeAndDefaultNamespaceEquivalence(t *testing.T) {
 	t.Parallel()
 	// Unicode prefixes (<é:...>), Unicode local names (<C:über...>), and
-	// unprefixed default-namespace tags (<foo__svn_esc_c__bar xmlns="..."/>)
-	// must all decode to the exact same PropertyName as standard prefixed tags.
+	// unprefixed default-namespace tags (<foo__svn_esc_c__bar xmlns="..."/>,
+	// leading-colon <:...>, and trailing-colon <x__svn_esc_c__: xmlns="..."/>)
+	// must all decode to the exact same PropertyName as standard prefixed tags
+	// and never collide with multi-colon <C:x::>.
 	payload := []byte(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/" xmlns:S="http://subversion.tigris.org/xmlns/svn/" xmlns:é="http://subversion.tigris.org/xmlns/custom/" xmlns:ś="http://subversion.tigris.org/xmlns/svn/">` +
 		`<é:foo__svn_esc_c__bar>u-prefix-lit</é:foo__svn_esc_c__bar>` +
 		`<é:foo:bar>u-prefix-colon</é:foo:bar>` +
@@ -265,6 +278,13 @@ func TestPropertyDecoderUnicodeAndDefaultNamespaceEquivalence(t *testing.T) {
 		`<foo__svn_esc_c__bar xmlns="http://subversion.tigris.org/xmlns/svn/">default-ns-svn</foo__svn_esc_c__bar>` +
 		`<:foo__svn_esc_c__bar xmlns="http://subversion.tigris.org/xmlns/custom/">lead-colon-lit</:foo__svn_esc_c__bar>` +
 		`<:foo:bar xmlns="http://subversion.tigris.org/xmlns/custom/">lead-colon-multi</:foo:bar>` +
+		`<x__svn_esc_c__: xmlns="http://subversion.tigris.org/xmlns/custom/">trail-colon-lit-c</x__svn_esc_c__:>` +
+		`<x__svn_esc_e__: xmlns="http://subversion.tigris.org/xmlns/custom/">trail-colon-lit-e</x__svn_esc_e__:>` +
+		`<x__svn_esc_c__: xmlns="http://subversion.tigris.org/xmlns/custom/"/>` +
+		`<:x__svn_esc_c__: xmlns="http://subversion.tigris.org/xmlns/custom/">both-colon-lit</:x__svn_esc_c__:>` +
+		`<x__svn_esc_c__: xmlns="http://subversion.tigris.org/xmlns/svn/">svn-trail-colon-lit</x__svn_esc_c__:>` +
+		`<plain: xmlns="http://subversion.tigris.org/xmlns/custom/">trail-colon-plain</plain:>` +
+		`<C:x::>prefixed-double-colon</C:x::>` +
 		`</D:prop>`)
 
 	want := [][2]string{
@@ -279,6 +299,13 @@ func TestPropertyDecoderUnicodeAndDefaultNamespaceEquivalence(t *testing.T) {
 		{"svn:foo__svn_esc_c__bar", "default-ns-svn"},
 		{":foo__svn_esc_c__bar", "lead-colon-lit"},
 		{":foo:bar", "lead-colon-multi"},
+		{"x__svn_esc_c__:", "trail-colon-lit-c"},
+		{"x__svn_esc_e__:", "trail-colon-lit-e"},
+		{"x__svn_esc_c__:", ""},
+		{":x__svn_esc_c__:", "both-colon-lit"},
+		{"svn:x__svn_esc_c__:", "svn-trail-colon-lit"},
+		{"plain:", "trail-colon-plain"},
+		{"x::", "prefixed-double-colon"},
 	}
 
 	for _, mode := range []string{"direct", "one-byte"} {
@@ -388,13 +415,18 @@ func TestColonEscapeReaderChunkSizesAndOutputCap(t *testing.T) {
 		t.Fatalf("overlong raw tag = %v, want ErrPropertyTagTooLarge", err)
 	}
 
-	// Leading-colon and digit-start tags exceeding MaxPropertyDecoderTagBytes
-	// must also be rejected before reaching encoding/xml.
+	// Leading-colon, digit-start, and trailing-colon literal-marker tags
+	// exceeding MaxPropertyDecoderTagBytes must also be rejected before
+	// reaching encoding/xml.
 	for _, overlongPrefix := range []string{":", "1"} {
 		overlongSpecial := []byte(`<D:prop xmlns:D="DAV:"><` + overlongPrefix + strings.Repeat("a", MaxPropertyDecoderTagBytes+16) + `/></D:prop>`)
 		if err = PropertyDecoder(overlongSpecial).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
 			t.Fatalf("overlong %q-start tag = %v, want ErrPropertyTagTooLarge", overlongPrefix, err)
 		}
+	}
+	overlongTrailing := []byte(`<D:prop xmlns:D="DAV:"><` + strings.Repeat("__svn_esc", 5500) + `: xmlns="http://subversion.tigris.org/xmlns/custom/"/></D:prop>`)
+	if err = PropertyDecoder(overlongTrailing).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
+		t.Fatalf("overlong trailing-colon literal-marker tag = %v, want ErrPropertyTagTooLarge", err)
 	}
 
 	// Quoted '>' / '<!--', nested '<!-- ... -->' comments with unclosed quotes

@@ -557,6 +557,8 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	return response, nil
 }
 
+const maxNestedURLErrors = 8
+
 func wrapClientDoError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -564,18 +566,33 @@ func wrapClientDoError(ctx context.Context, err error) error {
 	if redirect, ok := errors.AsType[*svn.Error](err); ok {
 		return redirect
 	}
-	if dialErr := ra.DialError(err, "Error running context", "nodename nor servname provided, or not known"); dialErr != nil {
-		return dialErr
-	}
 	if locErr := sanitizeLocationParseError(err); locErr != nil {
 		return locErr
 	}
 	if urlErr, ok := errors.AsType[*url.Error](err); ok {
-		sanitized := *urlErr
-		sanitized.URL = ra.SanitizeURL(urlErr.URL)
-		err = &sanitized
+		err = sanitizeURLError(urlErr)
+	}
+	if dialErr := ra.DialError(err, "Error running context", "nodename nor servname provided, or not known"); dialErr != nil {
+		return dialErr
 	}
 	return svn.Wrap(svn.ErrRADAVRequestFailed, "", err)
+}
+
+func sanitizeURLError(urlErr *url.Error) error {
+	sanitized := *urlErr
+	sanitized.URL = ra.SanitizeURL(urlErr.URL)
+	cur := &sanitized
+	for range maxNestedURLErrors {
+		nested, ok := errors.AsType[*url.Error](cur.Err)
+		if !ok {
+			break
+		}
+		next := *nested
+		next.URL = ra.SanitizeURL(nested.URL)
+		cur.Err = &next
+		cur = &next
+	}
+	return &sanitized
 }
 
 const locationParseErrPrefix = "failed to parse Location header "

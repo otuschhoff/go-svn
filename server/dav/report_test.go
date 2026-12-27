@@ -129,6 +129,8 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 		`<default__svn_esc_c__prop xmlns="http://subversion.tigris.org/xmlns/custom/">v3</default__svn_esc_c__prop>` +
 		`<:lead__svn_esc_c__prop xmlns="http://subversion.tigris.org/xmlns/custom/">lead-lit</:lead__svn_esc_c__prop>` +
 		`<:lead:prop xmlns="http://subversion.tigris.org/xmlns/custom/">lead-colon</:lead:prop>` +
+		`<C:x::>orig-double-colon</C:x::>` +
+		`<x__svn_esc_c__: xmlns="http://subversion.tigris.org/xmlns/custom/">orig-trail-lit</x__svn_esc_c__:>` +
 		`<C:foo::bar>double-colon</C:foo::bar>` +
 		`<C:foo:1bar>colon-digit</C:foo:1bar>` +
 		`<S:foo__svn_esc_c__bar>svn-lit</S:foo__svn_esc_c__bar>` +
@@ -145,6 +147,18 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 	}
 	assertValidXML("PROPPATCH 207", patchResp.Body.String(), true)
 
+	// Updating <x__svn_esc_c__: xmlns="http://subversion.tigris.org/xmlns/custom/">
+	// must modify ONLY "x__svn_esc_c__:" and leave "x::" ("orig-double-colon") untouched.
+	updateTrailLitBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:"><D:set><D:prop>` +
+		`<x__svn_esc_c__: xmlns="http://subversion.tigris.org/xmlns/custom/">updated-trail-lit</x__svn_esc_c__:>` +
+		`</D:prop></D:set></D:propertyupdate>`
+	trailPatchReq := httptest.NewRequest("PROPPATCH", "/basic/!svn/txn/"+txnName, strings.NewReader(updateTrailLitBody))
+	trailPatchResp := httptest.NewRecorder()
+	h.ServeHTTP(trailPatchResp, trailPatchReq)
+	if trailPatchResp.Code != http.StatusMultiStatus {
+		t.Fatalf("PROPPATCH trailing-colon literal marker status = %d, want 207", trailPatchResp.Code)
+	}
+
 	// 3) Explicit PROPFIND <D:prop> requesting <S:foo__svn_esc_c__bar/>, <S:foo:bar/>,
 	//    <C:svn__svn_esc_c__1bad/>, and default-namespace <default__svn_esc_c__prop/>
 	//    must restore escaped SVN and Custom names and return 200 OK values without
@@ -154,6 +168,8 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 		`<S:foo:bar/>` +
 		`<C:svn__svn_esc_c__1bad/>` +
 		`<default__svn_esc_c__prop xmlns="http://subversion.tigris.org/xmlns/custom/"/>` +
+		`<C:x::/>` +
+		`<x__svn_esc_c__: xmlns="http://subversion.tigris.org/xmlns/custom/"/>` +
 		`</D:prop></D:propfind>`
 	pfReq := httptest.NewRequest("PROPFIND", "/basic/!svn/txn/"+txnName, strings.NewReader(explicitPropfindBody))
 	pfReq.Header.Set("Depth", "0")
@@ -188,6 +204,8 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 		"svn:foo:bar":              "svn-colon",
 		"svn__svn_esc_c__1bad":     "v2",
 		"default__svn_esc_c__prop": "v3",
+		"x::":                      "orig-double-colon",
+		"x__svn_esc_c__:":          "updated-trail-lit",
 	}
 	for k, wantVal := range wantProps {
 		if gotProps[k] != wantVal {
@@ -223,8 +241,9 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 		}
 	}
 	if allpropMap["foo::bar"] != "double-colon" || allpropMap["foo:1bar"] != "colon-digit" ||
-		allpropMap[":lead__svn_esc_c__prop"] != "lead-lit" || allpropMap[":lead:prop"] != "lead-colon" {
-		t.Fatalf("allprop PROPFIND omitted or collided multi-colon/leading-colon properties: %v", allpropMap)
+		allpropMap[":lead__svn_esc_c__prop"] != "lead-lit" || allpropMap[":lead:prop"] != "lead-colon" ||
+		allpropMap["x::"] != "orig-double-colon" || allpropMap["x__svn_esc_c__:"] != "updated-trail-lit" {
+		t.Fatalf("allprop PROPFIND omitted or collided multi-colon/leading-colon/trailing-colon properties: %v", allpropMap)
 	}
 
 	// 4) Explicit PROPFIND requesting missing properties in non-SVN/non-Custom

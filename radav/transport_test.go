@@ -7,12 +7,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -178,6 +180,69 @@ func TestRequestPreservesTransportError(t *testing.T) {
 	if !errors.Is(err, svn.ErrRADAVRequestFailed) || !errors.Is(err, cause) {
 		t.Fatalf("expected DAV request failure wrapping transport error, got %v", err)
 	}
+}
+
+//nolint:gosec // G101: synthetic URL tokens verifying dial error URL sanitization
+func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
+	t.Parallel()
+	const (
+		passSecret  = "dial-pass-s3cr3t"
+		proxySecret = "proxy-pass-s3cr3t"
+		querySecret = "dial-query-s3cr3t"
+		fragSecret  = "dial-frag-s3cr3t"
+	)
+	assertNoSecretInChain := func(t *testing.T, label string, err error) {
+		t.Helper()
+		for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+			msg := cur.Error()
+			if strings.Contains(msg, passSecret) || strings.Contains(msg, proxySecret) || strings.Contains(msg, querySecret) || strings.Contains(msg, fragSecret) {
+				t.Fatalf("%s leaked secret in error chain %T: %v", label, cur, cur)
+			}
+		}
+	}
+
+	rawHref := "https://alice:" + passSecret + "@missing.example.test/svn/!svn/bc/1/trunk?token=" + querySecret + "#" + fragSecret
+
+	// 1) DNS IsNotFound error must return APR host-not-found code via ra.DialError,
+	//    preserve *net.DNSError, and sanitize *url.Error.URL in the wrapped chain.
+	dnsCause := &net.OpError{
+		Op:  "dial",
+		Net: "tcp",
+		Err: &net.DNSError{Err: "no such host", Name: "missing.example.test", IsNotFound: true},
+	}
+	dnsTransport := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, dnsCause
+	})}}
+	resp, err := dnsTransport.request(t.Context(), http.MethodGet, rawHref, nil, nil)
+	drainAndClose(resp)
+	if err == nil || errors.Is(err, svn.ErrRADAVRequestFailed) {
+		t.Fatalf("DNS not-found error = %v, want APR dial error code", err)
+	}
+	if dnsErr, ok := errors.AsType[*net.DNSError](err); !ok || !dnsErr.IsNotFound {
+		t.Fatalf("DNS typed cause lost: %v", err)
+	}
+	assertNoSecretInChain(t, "DNS not-found", err)
+
+	// 2) syscall.Errno (ECONNREFUSED), including nested proxy *url.Error chains,
+	//    must return APR errno via ra.DialError, preserve syscall.ECONNREFUSED,
+	//    and sanitize every *url.Error in the chain.
+	connCause := &url.Error{
+		Op:  "proxyconnect",
+		URL: "http://proxyuser:" + proxySecret + "@proxy.example.test:8080?sig=" + querySecret,
+		Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+	}
+	connTransport := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, connCause
+	})}}
+	resp, err = connTransport.request(t.Context(), http.MethodGet, rawHref, nil, nil)
+	drainAndClose(resp)
+	if err == nil || errors.Is(err, svn.ErrRADAVRequestFailed) {
+		t.Fatalf("ECONNREFUSED error = %v, want APR dial error code", err)
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("syscall.ECONNREFUSED cause lost: %v", err)
+	}
+	assertNoSecretInChain(t, "ECONNREFUSED", err)
 }
 
 func TestCustomDefaultTransport(t *testing.T) {

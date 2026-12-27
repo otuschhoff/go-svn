@@ -205,7 +205,7 @@ func RedactURL(raw string) string {
 			return raw
 		}
 	}
-	if _, err := url.Parse(raw); err != nil {
+	if _, err := url.Parse(raw); err != nil || hasInvalidPercentEscape(raw) {
 		return redactMalformedRest(prefix, rest, raw)
 	}
 	if !hasPass {
@@ -233,24 +233,48 @@ func redactSplitAuthority(trimmed, beforeTrunc string) (string, bool) {
 	}
 	authPart, _, hasSlash := strings.Cut(rest, "/")
 	suffix := trimmed[len(beforeTrunc):]
-	// When truncation occurs inside the authority (!hasSlash) and the discarded
-	// suffix contains '@', any ':...' or '@...' in authPart (such as
-	// "https://alice:1234?rest@host/repo" or "https://alice:p@secret?tail@host/repo")
-	// may be part of a split userinfo token before the real '@host'.
-	if !hasSlash && strings.IndexByte(suffix, '@') >= 0 {
-		if delim := strings.IndexAny(authPart, ":@"); delim >= 0 {
-			return prefix + authPart[:delim+1] + "xxxxx", true
+	_, parseErr := url.Parse(trimmed)
+	malformed := malformedScheme || parseErr != nil || hasInvalidPercentEscape(trimmed)
+	// When truncation occurs inside a valid URL's authority (!hasSlash) or
+	// anywhere in a malformed URL, and the discarded suffix contains '@', any
+	// ':...' or '@...' in the retained portion (including across '/' on
+	// malformed input such as "https://alice:p@s3cr3t/part%zz?tail@host/repo")
+	// may belong to userinfo split before the real '@host'.
+	if (!hasSlash || malformed) && strings.IndexByte(suffix, '@') >= 0 {
+		if delim := strings.IndexAny(rest, ":@"); delim >= 0 {
+			return prefix + rest[:delim+1] + "xxxxx", true
 		}
+	}
+	if malformed && strings.IndexByte(rest, '@') >= 0 {
+		return redactMalformedRest(prefix, rest, beforeTrunc), true
 	}
 	user, _, hasColon := strings.Cut(authPart, ":")
 	if strings.IndexByte(authPart, '@') >= 0 || !hasColon {
 		return "", false
 	}
-	_, parseErr := url.Parse(trimmed)
-	if malformedScheme || parseErr != nil || !isSimpleASCIIHostPort(authPart) {
+	if malformed || !isSimpleASCIIHostPort(authPart) {
 		return prefix + user + ":xxxxx", true
 	}
 	return "", false
+}
+
+func isHexDigit(b byte) bool {
+	return b >= '0' && b <= '9' || b >= 'A' && b <= 'F' || b >= 'a' && b <= 'f'
+}
+
+// hasInvalidPercentEscape reports whether s contains a '%' not followed by two
+// ASCII hexadecimal digits (RFC 3986 Section 2.1), catching malformed query
+// escapes that net/url.Parse leaves unvalidated in RawQuery.
+func hasInvalidPercentEscape(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' {
+			if i+2 >= len(s) || !isHexDigit(s[i+1]) || !isHexDigit(s[i+2]) {
+				return true
+			}
+			i += 2
+		}
+	}
+	return false
 }
 
 func indexSanitizeTrunc(s string) int {
@@ -264,10 +288,16 @@ func indexSanitizeTrunc(s string) int {
 }
 
 // SanitizeURL masks any embedded userinfo password and strips query, fragment,
-// and ASCII control characters so rejected repository or redirect URLs never
-// expose OAuth/presigned query tokens, fragments, or passwords in diagnostics,
-// even when control characters, malformed percent-escapes, or unencoded
-// delimiters truncate or break authority parsing.
+// and ASCII control characters so rejected repository, redirect, or failed
+// transport URLs never expose OAuth/presigned query tokens, fragments, or
+// passwords in diagnostics.
+//
+// Valid URLs preserve authority and path boundaries before '?'/'#' (for example
+// "http://example.com:8080/repo?token=user@secret" ->
+// "http://example.com:8080/repo"), whereas URLs truncated inside an authority
+// or rejected as malformed conservatively mask split userinfo across ':', '@',
+// and '/' whenever the discarded suffix or retained prefix could carry password
+// characters before '@host'.
 func SanitizeURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	beforeTrunc := trimmed

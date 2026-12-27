@@ -132,6 +132,10 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 		"https://alice:1234?rest@" + secret + ".example/repo",
 		"https://alice:p@" + secret + "?tail@example.com/repo",
 		"https://alice:p@" + secret + "#tail@example.com/repo",
+		"https://alice:p@" + secret + "/part%zz?tail@example.com/repo",
+		"https://alice:p@" + secret + "/part%zz#tail@example.com/repo",
+		"https://alice:p@" + secret + "/part\n@example.com/repo",
+		"https://alice:" + secret + "/part?tail@example.com/repo",
 		"file:///tmp/repo?token=" + qSecret,
 		"file:///tmp/repo#" + fSecret,
 		"unknown://example.com/repo?token=" + qSecret + "#" + fSecret,
@@ -161,15 +165,83 @@ func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 		},
 		{
 			raw:  "https://alice:" + pw + "@host/%zz?token=user@" + qSec,
-			want: "https://alice:xxxxx@host/%zz",
+			want: "https://alice:xxxxx",
 		},
 		{
 			raw:  "https://alice:" + pw + "@host/repo#frag=user@" + fSec + "%zz",
-			want: "https://alice:xxxxx@host/repo",
+			want: "https://alice:xxxxx",
 		},
 		{
 			raw:  "https://host/%zz?token=user:" + pw + "@" + qSec,
 			want: "https://host/%zz",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "/part%zz?tail@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "/part%zz#tail@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "/part?q=%zz#tail@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "/part#tail%zz@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "/part\n@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "/part\r@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "/part\x00@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "/part\x7f@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:" + pw + "/part?tail@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:" + pw + "/part#tail@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:" + pw + "/part\n@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:1234/" + pw + "%zz?tail@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://u@" + pw + "/part%zz?tail@host/repo",
+			want: "https://u@xxxxx",
+		},
+		{
+			raw:  "https://u@" + pw + "/part%zz#tail@host/repo",
+			want: "https://u@xxxxx",
+		},
+		{
+			raw:  "https://u@" + pw + "/part\n@host/repo",
+			want: "https://u@xxxxx",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "/part@host/repo\x07",
+			want: "https://alice:xxxxx@host/repo",
+		},
+		{
+			raw:  "https://alice:p@" + pw + "/part@host/repo?q=%zz",
+			want: "https://alice:xxxxx@host/repo",
 		},
 		{
 			raw:  "https://alice:pa?ss" + pw + "@host/repo?tok=" + qSec,

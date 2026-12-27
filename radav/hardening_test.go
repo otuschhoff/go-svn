@@ -422,6 +422,8 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 		"https://alice:" + redirPassSecret + "@other.example/repo?sig=" + redirQuerySecret + "#" + redirFragSecret,
 		"https://alice:" + redirPassSecret + "@other.example/%zz?token=" + redirQuerySecret + "#" + redirFragSecret,
 		"https://alice:p@" + redirPassSecret + "?tail@other.example/%zz?token=" + redirQuerySecret,
+		"https://alice:p@" + redirPassSecret + "/part%zz?tail@other.example/repo",
+		"https://alice:p@" + redirPassSecret + "/part%zz#tail@other.example/repo",
 		"https://alice:987654?rest@" + redirPassSecret + ".example/repo",
 		srv.URL + "/repo/trunk?",
 		srv.URL + "/repo/trunk#",

@@ -259,7 +259,9 @@ func expandedTagExceedsLimit(tag []byte, localStart, limit int) bool {
 // tagLocalOffset returns the start offset of the local name within tag (after
 // any leading '/' or '<prefix>:') and whether that local name requires
 // escaping (extra ':' segments, leading-colon default-namespace names such as
-// <:foo__svn_esc_c__bar xmlns="..."/>, or a literal propertyEscapePrefix).
+// <:foo__svn_esc_c__bar xmlns="..."/>, trailing-colon default-namespace names
+// containing literal markers such as <x__svn_esc_c__: xmlns="..."/>, or any
+// other tag containing a literal propertyEscapePrefix).
 func tagLocalOffset(tag []byte, colons int) (int, bool) {
 	start := 0
 	if len(tag) > 0 && tag[0] == '/' {
@@ -280,7 +282,11 @@ func tagLocalOffset(tag []byte, colons int) (int, bool) {
 	}
 	firstColon := bytes.IndexByte(name, ':')
 	if firstColon+1 >= len(name) {
-		return 0, false
+		// encoding/xml's Decoder.nsname treats a single trailing-colon tag
+		// (local == "", e.g. <foo: xmlns="..."/>) as an unprefixed local name
+		// in the default namespace; escape from start when a literal marker is
+		// present so <x__svn_esc_c__: xmlns="..."/> never collides with <C:x::>.
+		return start, bytes.Contains(name, []byte(propertyEscapePrefix))
 	}
 	localStart := start + firstColon + 1
 	if colons >= minMultiplyQualifiedColons {
