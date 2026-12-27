@@ -613,6 +613,10 @@ func (database *Database) flushStatusFileInfo(ctx context.Context, updates []pen
 	if len(updates) == 0 {
 		return nil
 	}
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
 	if _, err := database.sql.ExecContext(ctx, statusFileInfoSavepoint); err != nil {
 		return fmt.Errorf("begin status file info batch: %w", err)
 	}

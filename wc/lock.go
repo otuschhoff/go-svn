@@ -33,11 +33,11 @@ func (database *Database) AcquireLock(ctx context.Context, targetPath string, le
 	if err != nil {
 		return nil, err
 	}
-	transaction, err := database.sql.BeginTx(ctx, nil)
+	transaction, finishTx, err := database.beginTx(ctx)
 	if err != nil {
 		return nil, sqlTargetError("begin working-copy lock transaction for", targetPath, err)
 	}
-	defer func() { _ = transaction.Rollback() }()
+	defer finishTx()
 	rows, err := transaction.QueryContext(ctx, `SELECT local_dir_relpath, locked_levels FROM WC_LOCK WHERE wc_id = ?`, database.wcID)
 	if err != nil {
 		return nil, sqlTargetError("list working-copy locks for", targetPath, err)

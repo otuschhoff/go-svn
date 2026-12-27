@@ -467,6 +467,9 @@ func (database *Database) walkExternalPath(local string) (externalPathWalk, erro
 // syscall.ENOTDIR as absent externals instead of aborting, while creation and
 // update callers enforce directory-ancestor checks when materializing it.
 func (database *Database) ExternalPath(local string) (string, error) {
+	if database == nil {
+		return "", svn.ErrIncorrectParams
+	}
 	walk, err := database.walkExternalPath(local)
 	if err != nil {
 		return "", err
@@ -604,6 +607,10 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 // directory externals registered in database) as a validated enclosing
 // external even if its EXTERNALS row was already cleared during refresh.
 func (database *Database) RemoveExternalWithEnclosing(ctx context.Context, external External, force bool, enclosing map[string]bool) error {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	targetPath, missing, err := database.externalRemovalPath(external.LocalPath)
 	if err != nil {
 		if external.Kind != svn.NodeFile && errors.Is(err, svn.ErrWCObstructedUpdate) {
@@ -754,7 +761,10 @@ func (database *Database) externalRemovalPath(local string) (string, bool, error
 
 // RegisterExternal inserts external into EXTERNALS if it is not already present.
 func (database *Database) RegisterExternal(ctx context.Context, external External) error {
-	_, err := database.sql.ExecContext(ctx, `INSERT OR IGNORE INTO EXTERNALS
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	_, err := database.sql.ExecContext(nonNilContext(ctx), `INSERT OR IGNORE INTO EXTERNALS
  (wc_id,local_relpath,parent_relpath,repos_id,presence,kind,def_local_relpath,def_repos_relpath,def_operational_revision,def_revision)
  VALUES (?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''))`, database.wcID, external.LocalPath, external.ParentPath, external.RepositoryID,
 		external.Presence, external.Kind.String(), external.DefinitionPath, external.DefinitionReposPath,
@@ -769,6 +779,10 @@ func (database *Database) RegisterExternal(ctx context.Context, external Externa
 //   - For directory externals, insertion requires no normal or incomplete
 //     non-external node at the same path in NODES_CURRENT.
 func (database *Database) RestoreExternal(ctx context.Context, external External) error {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	if external.Kind == svn.NodeFile {
 		_, err := database.sql.ExecContext(ctx, `INSERT OR IGNORE INTO EXTERNALS
  (wc_id,local_relpath,parent_relpath,repos_id,presence,kind,def_local_relpath,def_repos_relpath,def_operational_revision,def_revision)
@@ -856,8 +870,10 @@ func (database *Database) detachAndReplayFileExternal(ctx context.Context, local
 	if err != nil {
 		return err
 	}
-	database.txMu.Lock()
-	defer database.txMu.Unlock()
+	if err = database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
 	database.workQueueMu.Lock()
 	defer database.workQueueMu.Unlock()
 	if _, err = database.sql.ExecContext(ctx, fileExternalSavepoint); err != nil {
@@ -961,8 +977,10 @@ func (database *Database) buildFileExternalRemovalWork(ctx context.Context, exte
 }
 
 func (database *Database) detachFileExternalMetadata(ctx context.Context, localPath string, workItems [][]byte) ([]int64, error) {
-	database.txMu.Lock()
-	defer database.txMu.Unlock()
+	if err := database.acquireTxGate(ctx); err != nil {
+		return nil, err
+	}
+	defer database.releaseTxGate()
 	database.workQueueMu.Lock()
 	defer database.workQueueMu.Unlock()
 	if _, err := database.sql.ExecContext(ctx, fileExternalSavepoint); err != nil {

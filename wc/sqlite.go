@@ -150,7 +150,8 @@ type Database struct {
 	inherited       map[string][]InheritedProperties
 	writable        bool
 	mu              sync.Mutex
-	txMu            sync.Mutex
+	txGateOnce      sync.Once
+	txGate          chan struct{}
 	workQueueMu     sync.Mutex
 	hydrateMu       sync.Mutex
 	hydrateSessions map[string][]ra.Session
@@ -301,13 +302,62 @@ func (database *Database) prepare(ctx context.Context, query statement) (*sql.St
 	return prepared, nil
 }
 
-// beginImmediate acquires txMu and starts a SQLite BEGIN IMMEDIATE transaction
-// so work-queue replay on the same Database handle cannot interleave with or
-// join another goroutine's transaction on the single SQLite connection.
+// acquireTxGate serializes top-level SQLite transactions, savepoints, and
+// work-queue replays on database's single SQLite connection while honoring ctx
+// cancellation and deadlines.
+func (database *Database) acquireTxGate(ctx context.Context) error {
+	ctx = nonNilContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	gate := database.getTxGate()
+	select {
+	case gate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (database *Database) releaseTxGate() {
+	<-database.getTxGate()
+}
+
+func (database *Database) getTxGate() chan struct{} {
+	database.txGateOnce.Do(func() {
+		database.txGate = make(chan struct{}, 1)
+	})
+	return database.txGate
+}
+
+// beginTx acquires the context-aware transaction gate and starts a *sql.Tx.
+// Callers must defer the returned cleanup function, which rolls back any
+// uncommitted transaction and releases the gate.
+func (database *Database) beginTx(ctx context.Context) (*sql.Tx, func(), error) {
+	if err := database.acquireTxGate(ctx); err != nil {
+		return nil, nil, err
+	}
+	tx, err := database.sql.BeginTx(ctx, nil)
+	if err != nil {
+		database.releaseTxGate()
+		return nil, nil, sqlError("begin transaction", err)
+	}
+	return tx, func() {
+		_ = tx.Rollback()
+		database.releaseTxGate()
+	}, nil
+}
+
+// beginImmediate acquires txGate and starts a SQLite BEGIN IMMEDIATE
+// transaction so work-queue replay on the same Database handle cannot
+// interleave with or join another goroutine's transaction on the single SQLite
+// connection.
 func (database *Database) beginImmediate(ctx context.Context) error {
-	database.txMu.Lock()
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
 	if _, err := database.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		database.txMu.Unlock()
+		database.releaseTxGate()
 		return sqlError("begin immediate transaction", err)
 	}
 	return nil
@@ -317,13 +367,13 @@ func (database *Database) commitImmediate(ctx context.Context) error {
 	if _, err := database.sql.ExecContext(ctx, "COMMIT"); err != nil {
 		return sqlError("commit immediate transaction", err)
 	}
-	database.txMu.Unlock()
+	database.releaseTxGate()
 	return nil
 }
 
 func (database *Database) rollbackImmediate(ctx context.Context) {
 	_, _ = database.sql.ExecContext(withoutCancel(ctx), "ROLLBACK")
-	database.txMu.Unlock()
+	database.releaseTxGate()
 }
 
 const (

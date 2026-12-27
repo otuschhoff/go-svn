@@ -240,7 +240,7 @@ func (editor *updateEditor) retireFileExternal(ctx context.Context, name string)
 	if _, err = db.sql.ExecContext(ctx, `UPDATE NODES SET presence='not-present',file_external=NULL,checksum=NULL,properties=NULL,repos_path=?,revision=? WHERE wc_id=? AND local_relpath=? AND op_depth=0 AND file_external=1`, editor.repositoryPath(name), editor.target, db.wcID, rel); err != nil {
 		return sqlTargetError("retire file external", rel, err)
 	}
-	_, err = db.Enqueue(ctx, FileRemoveWork(rel))
+	_, err = db.enqueueInTx(ctx, FileRemoveWork(rel))
 	return err
 }
 
@@ -480,7 +480,7 @@ func (database *Database) queueKeywordRefresh(ctx context.Context, name string) 
 	if !st.Mode().IsRegular() {
 		return nil
 	}
-	_, err = database.Enqueue(ctx, FileInstallWork(name, false, false, name))
+	_, err = database.enqueueInTx(ctx, FileInstallWork(name, false, false, name))
 	return err
 }
 
@@ -723,7 +723,7 @@ func (editor *updateEditor) materializeCopyDirectory(ctx context.Context, editor
 		if row.kind == svn.NodeDir.String() {
 			op, arguments = workDirInstall, []string{relpath}
 		}
-		if _, err := editor.database.Enqueue(ctx, WorkItem(op, arguments...)); err != nil {
+		if _, err := editor.database.enqueueInTx(ctx, WorkItem(op, arguments...)); err != nil {
 			return nil, err
 		}
 	}
@@ -814,7 +814,7 @@ func (directory *updateDirectory) DeleteEntry(ctx context.Context, name string, 
 // Only remove BASE children. Unversioned entries keep their directories alive.
 func (editor *updateEditor) queueDelete(ctx context.Context, name string, removals []*skel.Node) error {
 	if len(removals) > 0 {
-		if _, err := editor.database.Enqueue(ctx, skel.NewList(removals...)); err != nil {
+		if _, err := editor.database.enqueueInTx(ctx, skel.NewList(removals...)); err != nil {
 			return err
 		}
 	}
@@ -1228,7 +1228,7 @@ func (editor *updateEditor) addDirectoryOnDisk(ctx context.Context, name, local 
 	if err := child.writeNode(ctx, PresenceIncomplete); err != nil {
 		return nil, err
 	}
-	if _, err := editor.database.Enqueue(ctx, WorkItem(workDirInstall, editor.relpath(name))); err != nil {
+	if _, err := editor.database.enqueueInTx(ctx, WorkItem(workDirInstall, editor.relpath(name))); err != nil {
 		return nil, err
 	}
 	child.notifyAdded()

@@ -360,6 +360,10 @@ func (database *Database) collectMovedChildrenOnRevert(ctx context.Context, p st
 // clearRevertedNodes clears NODES and ACTUAL_NODE rows inside a single
 // SAVEPOINT so recursive reverts commit atomically in one SQLite fsync.
 func (database *Database) clearRevertedNodes(ctx context.Context, relpath string, paths []string, options RevertOptions) ([]string, map[string]bool, error) {
+	if err := database.acquireTxGate(ctx); err != nil {
+		return nil, nil, err
+	}
+	defer database.releaseTxGate()
 	if _, err := database.sql.ExecContext(ctx, revertClearSavepoint); err != nil {
 		return nil, nil, sqlError("begin revert metadata clear", err)
 	}
@@ -958,11 +962,11 @@ func (database *Database) resolveTreeWithIncoming(ctx context.Context, info *Inf
 }
 
 func (database *Database) clearTreeConflictLayers(ctx context.Context, relpath string) (int, error) {
-	transaction, err := database.sql.BeginTx(ctx, nil)
+	transaction, finishTx, err := database.beginTx(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin tree conflict resolve: %w", err)
 	}
-	defer func() { _ = transaction.Rollback() }()
+	defer finishTx()
 	pattern := descendantPattern(relpath)
 	if _, err = transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND
 		(local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth>0`, database.wcID, relpath, pattern); err != nil {

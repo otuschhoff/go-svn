@@ -1848,6 +1848,28 @@ func TestCommitIncludeExternalsRejectsPrimaryPendingWorkBeforeExternalCommit(t *
 	if err = instance.Cat(ctx, rootURL+"/extlib/file.txt", &content, client.CatOptions{IgnoreKeywords: true}); err != nil || content.String() != "one\n" {
 		t.Fatalf("extlib/file.txt was partially committed: content=%q err=%v", content.String(), err)
 	}
+
+	// Also verify multi-WC CommitTargets --include-externals: clean primary WC
+	// plus a second primary WC with pending WORK_QUEUE must fail BEFORE
+	// committing the external.
+	workingClean := filepath.Join(t.TempDir(), "working-clean")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", workingClean, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(workingClean, "vendor", "file.txt"), []byte("three\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.CommitTargets(ctx, []string{workingClean, working}, wc.CommitOptions{
+		Depth:              svn.DepthInfinity,
+		IncludeExternals:   true,
+		RevisionProperties: svn.Props{"svn:log": []byte("should fail secondary")},
+	}); !errors.Is(err, svn.ErrWCCleanupRequired) {
+		t.Fatalf("CommitTargets(clean primary + dirty secondary WORK_QUEUE) = %v, want ErrWCCleanupRequired", err)
+	}
+	content.Reset()
+	if err = instance.Cat(ctx, rootURL+"/extlib/file.txt", &content, client.CatOptions{IgnoreKeywords: true}); err != nil || content.String() != "one\n" {
+		t.Fatalf("extlib/file.txt was partially committed on secondary pending work: content=%q err=%v", content.String(), err)
+	}
 }
 
 func TestDroppingEditedEnclosingAndCleanNestedExternalRemovesNested(t *testing.T) {

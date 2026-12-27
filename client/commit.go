@@ -58,7 +58,7 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 			resultErr = releaseErr
 		}
 	}()
-	if err = database.VerifyNoWork(ctx); err != nil {
+	if err = client.preflightCommitTargets(ctx, database, targets); err != nil {
 		return nil, err
 	}
 	var externalCommit *ra.CommitInfo
@@ -76,6 +76,45 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 		return externalCommit, nil
 	}
 	return committed, err
+}
+
+// preflightCommitTargets verifies that every distinct primary working copy
+// referenced by targets has no pending WORK_QUEUE items (and can be locked)
+// before commitExternals runs, preventing partial external commits when a
+// secondary primary target requires cleanup.
+func (client *Client) preflightCommitTargets(ctx context.Context, primary *wc.Database, targets []string) error {
+	if err := primary.VerifyNoWork(ctx); err != nil {
+		return err
+	}
+	if len(targets) <= 1 {
+		return nil
+	}
+	seen := map[string]bool{primary.RootPath(): true}
+	for _, target := range targets[1:] {
+		root, err := wc.FindRoot(ctx, target)
+		if err != nil {
+			return err
+		}
+		if seen[root] {
+			continue
+		}
+		seen[root] = true
+		db, err := wc.Open(ctx, root, wc.Options{Callbacks: client.Callbacks, Writable: true})
+		if err != nil {
+			return err
+		}
+		checkErr := db.WithLock(ctx, root, false, func() error {
+			return db.VerifyNoWork(ctx)
+		})
+		closeErr := db.Close()
+		if checkErr != nil {
+			return checkErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	return nil
 }
 
 // commitAnchor returns the directory to lock for a commit of targets.

@@ -800,6 +800,114 @@ func TestWorkQueueConcurrentHandlesSerializeReplay(t *testing.T) {
 			t.Fatalf("WORK_QUEUE count after replay = (%d, %v), want (0, nil)", queued, err)
 		}
 	})
+
+	t.Run("same_handle_enqueue_waits_for_beginImmediate_rollback", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		if err := db.beginImmediate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		enqStarted := make(chan struct{})
+		enqID := make(chan int64, 1)
+		enqErr := make(chan error, 1)
+		go func() {
+			close(enqStarted)
+			id, err := db.Enqueue(ctx, FileRemoveWork("after-rollback.txt"))
+			enqID <- id
+			enqErr <- err
+		}()
+		<-enqStarted
+		time.Sleep(25 * time.Millisecond)
+		select {
+		case err := <-enqErr:
+			db.rollbackImmediate(ctx)
+			t.Fatalf("Enqueue completed inside another goroutine's BEGIN IMMEDIATE: %v", err)
+		default:
+		}
+		db.rollbackImmediate(ctx)
+		if err := <-enqErr; err != nil {
+			t.Fatalf("Enqueue after rollback = %v, want nil", err)
+		}
+		id := <-enqID
+		var count int
+		if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE WHERE id = ?`, id).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("enqueued work item %d lost after rollback (count=%d, err=%v)", id, count, err)
+		}
+	})
+
+	t.Run("same_handle_txGate_honors_context_cancellation", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		if err := db.beginImmediate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer db.rollbackImmediate(ctx)
+
+		timeoutCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+		defer cancel()
+		if err := db.RunWorkQueue(timeoutCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("RunWorkQueue(blocked on txGate with timeout) = %v, want DeadlineExceeded", err)
+		}
+		timeoutCtx2, cancel2 := context.WithTimeout(ctx, 25*time.Millisecond)
+		defer cancel2()
+		if _, err := db.Enqueue(timeoutCtx2, FileRemoveWork("never.txt")); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Enqueue(blocked on txGate with timeout) = %v, want DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("same_handle_deleteNodes_serialized_with_RunWorkQueue", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		if _, err := db.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			t.Fatal(err)
+		}
+		for i := range moveCount {
+			name := fmt.Sprintf("del-%d.txt", i)
+			if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,?,0,'',1,?,1,'normal','file')`, name, name); err != nil {
+				t.Fatal(err)
+			}
+			src := fmt.Sprintf("wq-src-%d.txt", i)
+			dst := fmt.Sprintf("wq-dst-%d.txt", i)
+			if err := os.WriteFile(filepath.Join(db.RootPath(), src), []byte(dst), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Enqueue(ctx, FileMoveWork(src, dst)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		go func() {
+			<-start
+			for i := range moveCount {
+				if _, err := db.deleteNodes(ctx, fmt.Sprintf("del-%d.txt", i), false, true); err != nil {
+					errs <- err
+					return
+				}
+			}
+			errs <- nil
+		}()
+		go func() {
+			<-start
+			errs <- db.RunWorkQueue(ctx)
+		}()
+		close(start)
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatalf("concurrent deleteNodes/RunWorkQueue error = %v, want nil", err)
+			}
+		}
+	})
 }
 
 func TestAddAndCommitRejectNonEmptyWorkQueue(t *testing.T) {

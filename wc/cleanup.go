@@ -263,6 +263,10 @@ func (database *Database) deleteVacuumedPristineRows(ctx context.Context, remove
 		return nil
 	}
 	noCancel := withoutCancel(ctx)
+	if err := database.acquireTxGate(noCancel); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
 	if _, err := database.sql.ExecContext(noCancel, vacuumPristinesSavepoint); err != nil {
 		return sqlError("begin pristine vacuum", err)
 	}

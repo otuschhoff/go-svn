@@ -149,7 +149,7 @@ func (op *repositoryCopy) visit(ctx context.Context, db *Database, name string, 
 	if err = db.insertCopyNode(ctx, local, opDepth, reposID, reposPath, rev, item, properties, depth, checksum); err != nil {
 		return err
 	}
-	if _, err = db.Enqueue(ctx, work); err != nil {
+	if _, err = db.enqueueInTx(ctx, work); err != nil {
 		return err
 	}
 	op.events = append(op.events, notify.Notify{Action: notify.ActionCommitAdded, Path: filepath.Join(op.destination, filepath.FromSlash(name)), Kind: item.Kind})
@@ -242,6 +242,10 @@ func (db *Database) mergeCopyDepth(ctx context.Context, destination, local strin
 }
 
 func (db *Database) recordMergeCopy(ctx context.Context, destination, local string, opDepth int, source ConflictVersion, entry svn.Dirent, properties svn.Props, depth, checksum any) error {
+	if err := db.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer db.releaseTxGate()
 	if _, err := db.sql.ExecContext(ctx, "SAVEPOINT merge_copy"); err != nil {
 		return sqlTargetError("begin merge copy to", local, err)
 	}

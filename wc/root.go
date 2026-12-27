@@ -193,11 +193,11 @@ func (database *Database) Relocate(ctx context.Context, repositoryRoot string) e
 		return svn.NewError(svn.ErrRAIllegalURL, repositoryRoot)
 	}
 	// File externals can already reference the destination repository row.
-	tx, err := database.sql.BeginTx(ctx, nil)
+	tx, finishTx, err := database.beginTx(ctx)
 	if err != nil {
 		return sqlError("begin repository relocation", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer finishTx()
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO REPOSITORY(root,uuid) VALUES(?,?)`, repositoryRoot, database.repository.UUID); err != nil {
 		return sqlError("insert relocation destination", err)
 	}

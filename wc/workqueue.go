@@ -130,7 +130,20 @@ func withoutCancel(ctx context.Context) context.Context {
 }
 
 // Enqueue stores a work item for replay and returns its queue ID.
+// Standalone callers serialize with database's transaction gate so the insert
+// cannot enter and be rolled back by a concurrent same-handle transaction.
 func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, error) {
+	return database.enqueueWithLock(ctx, item, true)
+}
+
+// enqueueInTx stores a work item inside an owning transaction that already
+// holds database's transaction gate (e.g. updateEditor, repositoryCopy,
+// applyMovedUpdate, or InstallFileExternal).
+func (database *Database) enqueueInTx(ctx context.Context, item *skel.Node) (int64, error) {
+	return database.enqueueWithLock(ctx, item, false)
+}
+
+func (database *Database) enqueueWithLock(ctx context.Context, item *skel.Node, lockTx bool) (int64, error) {
 	if database == nil || database.sql == nil {
 		return 0, svn.ErrIncorrectParams
 	}
@@ -148,6 +161,12 @@ func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, 
 	prepared, err := database.prepare(ctx, stmtInsertWorkQueue) //nolint:sqlclosecheck // statement cached in Database.statements
 	if err != nil {
 		return 0, err
+	}
+	if lockTx {
+		if err = database.acquireTxGate(ctx); err != nil {
+			return 0, err
+		}
+		defer database.releaseTxGate()
 	}
 	database.workQueueMu.Lock()
 	defer database.workQueueMu.Unlock()
@@ -257,8 +276,10 @@ func (database *Database) beginWorkQueueBatch(ctx context.Context) error {
 
 func (database *Database) runNextWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt, lockTx bool) (bool, error) {
 	if lockTx {
-		database.txMu.Lock()
-		defer database.txMu.Unlock()
+		if err := database.acquireTxGate(ctx); err != nil {
+			return false, err
+		}
+		defer database.releaseTxGate()
 	}
 	database.workQueueMu.Lock()
 	defer database.workQueueMu.Unlock()
@@ -291,8 +312,10 @@ func (database *Database) runWorkEntries(ctx context.Context, ids []int64) error
 	if err != nil {
 		return err
 	}
-	database.txMu.Lock()
-	defer database.txMu.Unlock()
+	if err = database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
 	database.workQueueMu.Lock()
 	defer database.workQueueMu.Unlock()
 	_, err = database.runWorkEntriesLocked(ctx, deleteStmt, ids)

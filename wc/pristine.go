@@ -267,11 +267,11 @@ func (db *Database) syncPristines(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tx, err := db.sql.BeginTx(ctx, nil)
+	tx, finishTx, err := db.beginTx(ctx)
 	if err != nil {
 		return sqlError("begin pristine sync", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer finishTx()
 	for _, r := range refs {
 		q := "DELETE FROM TEXTBASE_REFS WHERE wc_id=? AND local_relpath=? AND op_depth=?"
 		if r.keep {

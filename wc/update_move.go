@@ -370,11 +370,11 @@ func (r *moveReplay) installNode(ctx context.Context, source, target string, lay
 	if text {
 		work = FileInstallWork(target, false, merged == "", merged)
 	}
-	if _, err = r.db.Enqueue(ctx, work); err != nil {
+	if _, err = r.db.enqueueInTx(ctx, work); err != nil {
 		return err
 	}
 	if merged != "" {
-		_, err = r.db.Enqueue(ctx, FileRemoveWork(merged))
+		_, err = r.db.enqueueInTx(ctx, FileRemoveWork(merged))
 	}
 	return err
 }
@@ -470,7 +470,7 @@ func (r *moveReplay) deleteNode(ctx context.Context, target string) error {
 	if _, err = db.sql.ExecContext(ctx, "DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=?", db.wcID, target, r.depth); err != nil {
 		return sqlTargetError("delete move destination", target, err)
 	}
-	_, err = db.Enqueue(ctx, FileRemoveWork(target))
+	_, err = db.enqueueInTx(ctx, FileRemoveWork(target))
 	return err
 }
 
@@ -572,7 +572,7 @@ func (plan *movedAddPlan) apply(ctx context.Context, db *Database, src string, f
 		if a.kind == svn.NodeFile {
 			work = FileInstallWork(a.target, false, true, "")
 		}
-		if _, err := db.Enqueue(ctx, work); err != nil {
+		if _, err := db.enqueueInTx(ctx, work); err != nil {
 			return err
 		}
 	}

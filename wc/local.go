@@ -603,11 +603,11 @@ type copyMetadata struct {
 }
 
 func (op *copyMetadata) write(ctx context.Context, nodes []nodeRow) error {
-	transaction, err := op.dst.sql.BeginTx(ctx, nil)
+	transaction, finishTx, err := op.dst.beginTx(ctx)
 	if err != nil {
 		return sqlTargetError("begin local copy to", op.destinationRelpath, err)
 	}
-	defer func() { _ = transaction.Rollback() }()
+	defer finishTx()
 	// Mixed revisions and switches start their own copy operations.
 	op.origins = make(map[string]nodeRow, len(nodes))
 	for _, node := range nodes {
@@ -1161,6 +1161,10 @@ func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpa
 
 // deleteNodes hides a node and forgets the externals below it, or does neither. With list it returns the nodes that were present.
 func (database *Database) deleteNodes(ctx context.Context, relpath string, list, keepLocal bool) ([]string, error) {
+	if err := database.acquireTxGate(ctx); err != nil {
+		return nil, err
+	}
+	defer database.releaseTxGate()
 	if _, err := database.sql.ExecContext(ctx, `SAVEPOINT delete_nodes`); err != nil {
 		return nil, sqlTargetError("create savepoint to delete", relpath, err)
 	}

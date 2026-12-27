@@ -255,11 +255,11 @@ func (c *cropper) apply(ctx context.Context) error {
 	if len(c.removed) == 0 && len(c.depths) == 0 {
 		return nil
 	}
-	transaction, err := c.database.sql.BeginTx(ctx, nil)
+	transaction, finishTx, err := c.database.beginTx(ctx)
 	if err != nil {
 		return sqlTargetError("begin cropping", c.nodes[0].relpath, err)
 	}
-	defer func() { _ = transaction.Rollback() }()
+	defer finishTx()
 	files, moved := c.removedNodes()
 	if err = c.updateRows(ctx, transaction, moved); err != nil {
 		return err

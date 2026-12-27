@@ -1084,11 +1084,11 @@ func (database *Database) installPristineBytesOn(ctx context.Context, exec sqlEx
 
 // Collapse only harvested layers into BASE, as in libsvn_wc/wc_db.c global_commit.
 func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes map[string]*commitNode, repositoryBase string, lockTokens map[string]string, committed *ra.CommitInfo, options CommitOptions) error {
-	transaction, err := database.sql.BeginTx(ctx, nil)
+	transaction, finishTx, err := database.beginTx(ctx)
 	if err != nil {
 		return sqlError("begin committed metadata update", err)
 	}
-	defer func() { _ = transaction.Rollback() }()
+	defer finishTx()
 	// Install pristine rows inside the commit metadata transaction so multi-file
 	// commits avoid N separate autocommitted SQLite journal fsyncs.
 	checksums, err := database.installCommittedPristines(ctx, transaction, nodes)

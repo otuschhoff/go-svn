@@ -1937,6 +1937,39 @@ func TestRemoveFileExternalDeleteQueueFailureSelfHealsOnRetry(t *testing.T) {
 	})
 }
 
+func TestExternalMethodsRejectNilOrZeroDatabase(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	ext := External{LocalPath: "ext", Kind: svn.NodeDir}
+	for _, tc := range []struct {
+		name string
+		db   *Database
+	}{
+		{"nil", nil},
+		{"zero", &Database{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := tc.db.RegisterExternal(ctx, ext); !errors.Is(err, svn.ErrIncorrectParams) {
+				t.Fatalf("RegisterExternal = %v, want ErrIncorrectParams", err)
+			}
+			if err := tc.db.RestoreExternal(ctx, ext); !errors.Is(err, svn.ErrIncorrectParams) {
+				t.Fatalf("RestoreExternal = %v, want ErrIncorrectParams", err)
+			}
+			if err := tc.db.RemoveExternal(ctx, ext, false); !errors.Is(err, svn.ErrIncorrectParams) {
+				t.Fatalf("RemoveExternal = %v, want ErrIncorrectParams", err)
+			}
+			if err := tc.db.RemoveExternalWithEnclosing(ctx, ext, false, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+				t.Fatalf("RemoveExternalWithEnclosing = %v, want ErrIncorrectParams", err)
+			}
+		})
+	}
+	var nilDB *Database
+	if _, err := nilDB.ExternalPath("ext"); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("(*Database)(nil).ExternalPath = %v, want ErrIncorrectParams", err)
+	}
+}
+
 func TestRemoveExternalRestoreFailureMarksErrExternalRestore(t *testing.T) {
 	t.Parallel()
 	t.Run("obstructed_file_external", func(t *testing.T) {

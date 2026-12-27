@@ -413,7 +413,7 @@ func (file *updateFile) isOnlyBrokenLock() bool {
 
 func (file *updateFile) finishBrokenLock(ctx context.Context) error {
 	if !file.localDeleted && file.shadowDepth == 0 && len(file.props[props.NeedsLock]) > 0 {
-		if _, err := file.editor.database.Enqueue(ctx, SyncFileFlagsWork(file.editor.relpath(file.path))); err != nil {
+		if _, err := file.editor.database.enqueueInTx(ctx, SyncFileFlagsWork(file.editor.relpath(file.path))); err != nil {
 			return err
 		}
 	}
@@ -488,11 +488,11 @@ func (file *updateFile) enqueueInstall(ctx context.Context, installSource string
 		arguments[2] = "0" // merged text must not populate the pristine stat cache
 		arguments = append(arguments, installSource)
 	}
-	if _, err := file.editor.database.Enqueue(ctx, WorkItem(workFileInstall, arguments...)); err != nil {
+	if _, err := file.editor.database.enqueueInTx(ctx, WorkItem(workFileInstall, arguments...)); err != nil {
 		return err
 	}
 	if installSource != "" && !retranslate {
-		if _, err := file.editor.database.Enqueue(ctx, WorkItem(workFileRemove, installSource)); err != nil {
+		if _, err := file.editor.database.enqueueInTx(ctx, WorkItem(workFileRemove, installSource)); err != nil {
 			return err
 		}
 	}
