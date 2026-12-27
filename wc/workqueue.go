@@ -998,7 +998,7 @@ func (database *Database) resolveWorkPath(relpath string) (string, error) {
 		for component := range strings.SplitSeq(parent, string(filepath.Separator)) {
 			current = filepath.Join(current, component)
 			info, err := os.Lstat(current)
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 				break
 			}
 			if err != nil {

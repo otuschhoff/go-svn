@@ -240,7 +240,8 @@ func TestRevertObstructionLimits(t *testing.T) {
 	runCLI(t, "co", repo.URL(), "w")
 	runCLI(t, "mkdir", "w/d", "w/d/s", "w/e")
 	write("w/c", "c\n")
-	runCLI(t, "add", "w/c")
+	write("w/d/s/f", "f\n")
+	runCLI(t, "add", "w/c", "w/d/s/f")
 	runCLI(t, "ci", "-mx", "w")
 
 	// The text base cannot be fetched: the content in the place of the file stays.
@@ -255,6 +256,14 @@ func TestRevertObstructionLimits(t *testing.T) {
 	must(os.Rename(format+".off", format))
 	runCLI(t, "revert", "-R", "n")
 	read("n/c", "c\n")
+	must(os.RemoveAll(filepath.Join("n", "d")))
+	write("n/d", "mine\n")
+	must(os.Rename(format, format+".off"))
+	fails("revert", "-R", "n")
+	read("n/d", "mine\n")
+	must(os.Rename(format+".off", format))
+	runCLI(t, "revert", "-R", "n")
+	read("n/d/s/f", "f\n")
 
 	// A checkout of the old format is skipped as a whole, before anything below it is removed.
 	runCLI(t, "cp", "w/c", "w/d/copied")

@@ -71,6 +71,9 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	if err != nil {
 		return err
 	}
+	if err = database.fetchTextBases(ctx, selected); err != nil {
+		return err
+	}
 	if err = database.removeRevertedAdditions(ctx, addedPaths, copiedDirs); err != nil {
 		return err
 	}
@@ -91,7 +94,7 @@ func (database *Database) rejectSymlinkParents(paths []string) error {
 		if current == "" { // The working copy itself may be reached through a symlink.
 			continue
 		}
-		if _, err := database.resolveWorkPath(current); err != nil && !errors.Is(err, syscall.ENOTDIR) {
+		if _, err := database.resolveWorkPath(current); err != nil {
 			return err
 		}
 	}
@@ -522,7 +525,28 @@ func (database *Database) clearRevertObstruction(ctx context.Context, relpath st
 	return false, database.removeObstruction(ctx, relpath, wantDir)
 }
 
-// ensureTextBase fetches a text base that is not stored locally. Nothing may be removed if that fails.
+// fetchTextBases fetches the text bases of all restored files that are not stored locally.
+// Nothing may be removed if that fails.
+func (database *Database) fetchTextBases(ctx context.Context, paths []string) error {
+	if database.StorePristine() {
+		return nil
+	}
+	for _, current := range paths {
+		var file bool
+		err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES_CURRENT WHERE wc_id=? AND local_relpath=? AND presence='normal' AND kind!='dir')`, database.wcID, current).Scan(&file)
+		if err != nil {
+			return sqlTargetError("query restored file", current, err)
+		}
+		if file {
+			if err = database.ensureTextBase(ctx, database.absolutePath(current)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ensureTextBase checks that a text base can be read, and fetches it if necessary.
 func (database *Database) ensureTextBase(ctx context.Context, name string) error {
 	base, err := database.OpenTextBase(ctx, name)
 	if err != nil {
