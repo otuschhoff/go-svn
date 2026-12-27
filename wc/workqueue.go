@@ -596,16 +596,19 @@ func (database *Database) finishPreparedCommits(ctx context.Context, deleteStmt 
 			return completed, ctxErr
 		}
 		item := &items[i]
-		if item.err == nil && item.needsInstall {
-			item.err = database.installFile(ctx, item.pending.relpath, "", false, true)
-		} else if item.err == nil && item.recordStat {
-			item.err = database.saveFileInfo(ctx, item.pending.relpath, item.stat)
-		}
 		if item.err != nil {
 			return completed, fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), item.pending.entryID, item.err)
 		}
-		if _, err := deleteStmt.ExecContext(ctx, item.pending.entryID); err != nil {
-			return completed, fmt.Errorf("delete completed work item %d: %w", item.pending.entryID, err)
+		if err := database.runWorkEntrySavepoint(ctx, deleteStmt, item.pending.entryID, func() error {
+			if item.needsInstall {
+				return database.installFile(ctx, item.pending.relpath, "", false, true)
+			}
+			if item.recordStat {
+				return database.saveFileInfo(ctx, item.pending.relpath, item.stat)
+			}
+			return nil
+		}); err != nil {
+			return completed, err
 		}
 		completed++
 	}
@@ -616,9 +619,16 @@ func (database *Database) runSingleWorkEntry(ctx context.Context, deleteStmt *sq
 	if parseErr != nil {
 		return fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), entryID, parseErr)
 	}
-	// Wrap each entry in a nested savepoint so a failing composite item (e.g.
-	// record-fileinfo followed by a failing operation) rolls back its partial
-	// SQLite writes without undoing previously completed rows in workqueue_batch.
+	return database.runWorkEntrySavepoint(ctx, deleteStmt, entryID, func() error {
+		return database.runWorkItem(ctx, item)
+	})
+}
+
+// runWorkEntrySavepoint wraps one work item's SQLite writes and WORK_QUEUE
+// deletion in a nested savepoint so a failing operation or WORK_QUEUE delete
+// rolls back that entry's partial metadata changes without undoing previously
+// completed rows in workqueue_batch.
+func (database *Database) runWorkEntrySavepoint(ctx context.Context, deleteStmt *sql.Stmt, entryID int64, fn func() error) error {
 	if _, err := database.sql.ExecContext(ctx, workQueueEntrySavepoint); err != nil {
 		return fmt.Errorf("begin work item %d: %w", entryID, err)
 	}
@@ -627,7 +637,7 @@ func (database *Database) runSingleWorkEntry(ctx context.Context, deleteStmt *sq
 		_, _ = database.sql.ExecContext(noCancel, workQueueEntryRollback)
 		_, _ = database.sql.ExecContext(noCancel, workQueueEntryRelease)
 	}
-	if err := database.runWorkItem(ctx, item); err != nil {
+	if err := fn(); err != nil {
 		rollbackEntry()
 		// Keep the work queue code primary even when the cause is an *svn.Error.
 		return fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), entryID, err)
@@ -734,13 +744,13 @@ func (database *Database) commitPreparedInstalls(ctx context.Context, deleteStmt
 		if item.err != nil {
 			return completed, fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), item.pending.entryID, item.err)
 		}
-		if item.pending.record {
-			if err := database.saveFileInfo(ctx, item.pending.relpath, item.stat); err != nil {
-				return completed, fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), item.pending.entryID, err)
+		if err := database.runWorkEntrySavepoint(ctx, deleteStmt, item.pending.entryID, func() error {
+			if item.pending.record {
+				return database.saveFileInfo(ctx, item.pending.relpath, item.stat)
 			}
-		}
-		if _, err := deleteStmt.ExecContext(ctx, item.pending.entryID); err != nil {
-			return completed, fmt.Errorf("delete completed work item %d: %w", item.pending.entryID, err)
+			return nil
+		}); err != nil {
+			return completed, err
 		}
 		completed++
 	}

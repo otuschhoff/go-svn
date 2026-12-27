@@ -302,11 +302,19 @@ func (database *Database) Mkdir(ctx context.Context, targetPath string, parents 
 
 // MkdirWithNotify also reports additions, including newly versioned parents.
 func (database *Database) MkdirWithNotify(ctx context.Context, targetPath string, parents bool, fn notify.Func) error {
-	if err := database.VerifyNoWork(ctx); err != nil {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
+	if err := database.verifyNoWorkLocked(ctx); err != nil {
 		return err
 	}
 	if info, infoErr := database.InfoIncludingConflicts(ctx, targetPath); infoErr == nil && info.Conflict != nil && info.Conflict.Tree {
-		return database.Add(ctx, targetPath, AddOptions{})
+		return database.addInTx(ctx, targetPath, AddOptions{})
 	}
 	var err error
 	message := "Can't create directory '%s'"
@@ -326,7 +334,7 @@ func (database *Database) MkdirWithNotify(ctx context.Context, targetPath string
 		}
 		return fmt.Errorf("create working directory %q: %w", targetPath, err)
 	}
-	return database.Add(ctx, targetPath, AddOptions{Depth: svn.DepthEmpty, Parents: parents, Notify: fn})
+	return database.addInTx(ctx, targetPath, AddOptions{Depth: svn.DepthEmpty, Parents: parents, Notify: fn})
 }
 
 func (database *Database) copyExclusions(ctx context.Context, sourceRelpath string, kind svn.NodeKind, victims []string, markers map[string]bool) error {

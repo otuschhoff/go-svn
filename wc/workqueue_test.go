@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1021,6 +1022,43 @@ func TestWorkQueueConcurrentHandlesSerializeReplay(t *testing.T) {
 			t.Fatalf("copied.txt Info after rollback = (%+v, %v), want ScheduleAdd", info, err)
 		}
 	})
+
+	t.Run("same_handle_Mkdir_waits_for_txGate_and_leaves_no_dir_on_committed_work", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		if err := db.beginImmediate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.enqueueInTx(ctx, FileRemoveWork("pending.txt")); err != nil {
+			db.rollbackImmediate(ctx)
+			t.Fatal(err)
+		}
+		newDir := filepath.Join(db.RootPath(), "never-created", "child")
+		started := make(chan struct{})
+		mkdirErr := make(chan error, 1)
+		go func() {
+			close(started)
+			mkdirErr <- db.Mkdir(ctx, newDir, true)
+		}()
+		<-started
+		time.Sleep(25 * time.Millisecond)
+		if _, statErr := os.Stat(filepath.Dir(newDir)); !errors.Is(statErr, os.ErrNotExist) {
+			db.rollbackImmediate(ctx)
+			t.Fatalf("Mkdir created directory while BEGIN IMMEDIATE held txGate: %v", statErr)
+		}
+		if err := db.commitImmediate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-mkdirErr; !errors.Is(err, svn.ErrWCCleanupRequired) {
+			t.Fatalf("Mkdir after committed work = %v, want ErrWCCleanupRequired", err)
+		}
+		if _, statErr := os.Stat(filepath.Dir(newDir)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("Mkdir left unversioned directory behind after ErrWCCleanupRequired: %v", statErr)
+		}
+	})
 }
 
 func TestAddAndCommitRejectNonEmptyWorkQueue(t *testing.T) {
@@ -1323,5 +1361,77 @@ func TestCopyFromRepositoryRechecksWorkQueueAfterRALookup(t *testing.T) {
 	var queued int
 	if err = db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 1 {
 		t.Fatalf("WORK_QUEUE count = (%d, %v), want (1, nil)", queued, err)
+	}
+}
+
+func TestPreparedFileInstallAndCommitDeleteFailureRollsBackStatCache(t *testing.T) {
+	t.Parallel()
+
+	for _, op := range []string{"file-install", "file-commit"} {
+		t.Run(op, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db := createTestWorkingCopy(t)
+			defer testutil.Close(t, db)
+
+			sum, err := db.installPristineBytes(ctx, []byte("base-content\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, rel := range []string{"a.txt", "b.txt"} {
+				if err = os.WriteFile(filepath.Join(db.RootPath(), rel), []byte("base-content\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = db.sql.ExecContext(ctx,
+					`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,checksum,translated_size,last_mod_time)
+					 VALUES (1,?,0,'',1,?,1,'normal','file',?,1,1)`,
+					rel, "trunk/"+rel, sum.Serialize()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			makeItem := func(rel string) *skel.Node {
+				if op == "file-install" {
+					return FileInstallWork(rel, false, true, "")
+				}
+				return WorkItem(workFileCommit, rel)
+			}
+			idA, err := db.Enqueue(ctx, makeItem("a.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			idB, err := db.Enqueue(ctx, makeItem("b.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Fail DELETE on the first item (idA) to verify zero-completed
+			// stat-cache rollback; then switch the trigger to idB to verify
+			// idA commits while idB's stat-cache write rolls back.
+			if _, err = db.sql.ExecContext(ctx, fmt.Sprintf(`CREATE TRIGGER block_del_a BEFORE DELETE ON WORK_QUEUE WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'del-a blocked'); END`, idA)); err != nil {
+				t.Fatal(err)
+			}
+			if err = db.RunWorkQueue(ctx); err == nil || !strings.Contains(err.Error(), "del-a blocked") {
+				t.Fatalf("RunWorkQueue(%s, block idA) = %v, want del-a blocked", op, err)
+			}
+			var sizeA, mtimeA int64
+			if err = db.sql.QueryRowContext(ctx, `SELECT translated_size, last_mod_time FROM NODES WHERE wc_id=1 AND local_relpath='a.txt'`).Scan(&sizeA, &mtimeA); err != nil || sizeA != 1 || mtimeA != 1 {
+				t.Fatalf("%s idA stat cache after failed delete = (%d, %d, %v), want rolled back to (1, 1)", op, sizeA, mtimeA, err)
+			}
+			if _, err = db.sql.ExecContext(ctx, `DROP TRIGGER block_del_a`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = db.sql.ExecContext(ctx, fmt.Sprintf(`CREATE TRIGGER block_del_b BEFORE DELETE ON WORK_QUEUE WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'del-b blocked'); END`, idB)); err != nil {
+				t.Fatal(err)
+			}
+			if err = db.RunWorkQueue(ctx); err == nil || !strings.Contains(err.Error(), "del-b blocked") {
+				t.Fatalf("RunWorkQueue(%s, block idB) = %v, want del-b blocked", op, err)
+			}
+			if err = db.sql.QueryRowContext(ctx, `SELECT translated_size, last_mod_time FROM NODES WHERE wc_id=1 AND local_relpath='a.txt'`).Scan(&sizeA, &mtimeA); err != nil || sizeA != int64(len("base-content\n")) {
+				t.Fatalf("%s idA stat cache after idA completed = (%d, %d, %v), want updated size", op, sizeA, mtimeA, err)
+			}
+			var sizeB, mtimeB int64
+			if err = db.sql.QueryRowContext(ctx, `SELECT translated_size, last_mod_time FROM NODES WHERE wc_id=1 AND local_relpath='b.txt'`).Scan(&sizeB, &mtimeB); err != nil || sizeB != 1 || mtimeB != 1 {
+				t.Fatalf("%s idB stat cache after failed delete = (%d, %d, %v), want rolled back to (1, 1)", op, sizeB, mtimeB, err)
+			}
+		})
 	}
 }
