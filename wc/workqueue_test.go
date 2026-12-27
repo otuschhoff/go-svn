@@ -353,6 +353,66 @@ func TestWorkQueueRemoveUnderFileBlockedAncestorAndSymlink(t *testing.T) {
 		t.Fatalf("base-file-replace dir still exists after base dir-to-file replacement: %v", statErr)
 	}
 
+	// A stale queued file-remove must protect normal or incomplete working-layer
+	// nodes (op_depth>0, e.g. locally added replacement files) even under
+	// non-canonical spellings, while still removing base-layer (op_depth=0)
+	// files, unversioned files, and .svn/tmp temp files.
+	for _, tc := range []struct {
+		name, rel, presence, content string
+		opDepth                      int
+		insertNode                   bool
+		wantPreserved                bool
+	}{
+		{name: "working_normal_file", rel: "added-normal.txt", opDepth: 1, presence: "normal", content: "new add\n", insertNode: true, wantPreserved: true},
+		{name: "working_incomplete_file", rel: "added-incomplete.txt", opDepth: 1, presence: "incomplete", content: "partial add\n", insertNode: true, wantPreserved: true},
+		{name: "base_layer_file", rel: "base-replaced.txt", opDepth: 0, presence: "normal", content: "old base\n", insertNode: true, wantPreserved: false},
+		{name: "unversioned_file", rel: "unversioned.txt", content: "drop me\n", insertNode: false, wantPreserved: false},
+	} {
+		full := filepath.Join(database.RootPath(), tc.rel)
+		if err := os.WriteFile(full, []byte(tc.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if tc.insertNode {
+			if _, err := database.sql.ExecContext(ctx, `INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,?,?,?,1,?,1,?,'file')`,
+				tc.rel, tc.opDepth, "", tc.rel, tc.presence); err != nil {
+				t.Fatalf("%s insert: %v", tc.name, err)
+			}
+		}
+		if _, err := database.Enqueue(ctx, FileRemoveWork(tc.rel)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.Enqueue(ctx, FileRemoveWork("./"+tc.rel)); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.RunWorkQueue(ctx); err != nil {
+			t.Fatalf("RunWorkQueue(%s) = %v, want nil", tc.name, err)
+		}
+		_, statErr := os.Stat(full)
+		if tc.wantPreserved {
+			if statErr != nil || string(testutil.ReadFile(t, full)) != tc.content {
+				t.Fatalf("%s was unexpectedly removed or altered (err=%v)", tc.name, statErr)
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("%s still exists after file-remove replay: %v", tc.name, statErr)
+		}
+	}
+	tmpFile := filepath.Join(database.RootPath(), adminDirName, adminTmpDirName, "cleanup.tmp")
+	if err := os.MkdirAll(filepath.Dir(tmpFile), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmpFile, []byte("tmp\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Enqueue(ctx, FileRemoveWork(".svn/tmp/cleanup.tmp")); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.RunWorkQueue(ctx); err != nil {
+		t.Fatalf("RunWorkQueue(.svn/tmp/cleanup.tmp) = %v, want nil", err)
+	}
+	if _, statErr := os.Stat(tmpFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf(".svn/tmp/cleanup.tmp still exists after replay: %v", statErr)
+	}
+
 	// Symlink traversal must still be rejected during file-remove replay.
 	outside := t.TempDir()
 	victim := filepath.Join(outside, "victim.txt")

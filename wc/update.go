@@ -311,6 +311,8 @@ func (database *Database) removeExcludedExternals(ctx context.Context, target st
 		removeErr := database.RemoveExternal(ctx, ext, false)
 		extPath := filepath.Join(database.wcRoot, filepath.FromSlash(ext.LocalPath))
 		switch {
+		case errors.Is(removeErr, ErrExternalDetached) || errors.Is(removeErr, ErrExternalRestore) || errors.Is(removeErr, ErrExternalParentCleanup):
+			return excludedExternalsResult{}, removeErr
 		case errors.Is(removeErr, svn.ErrWCLeftLocalMod):
 			res.left = append(res.left, ext.LocalPath)
 		case errors.Is(removeErr, svn.ErrWCLocked):

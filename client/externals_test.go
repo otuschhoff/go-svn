@@ -1511,3 +1511,182 @@ func TestProbingCallersSkipExternalUnderFileAncestor(t *testing.T) {
 		t.Fatalf("Commit --include-externals on sibling target = %v, want nil", err)
 	}
 }
+
+func TestDirExternalDeleteSQLFailureDoesNotResurrect(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/k"},
+		{Kind: client.ActionMkdir, Path: "trunk/a"},
+		{Kind: client.ActionMkdir, Path: "trunk/b"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionSetProperty, Path: "trunk/k", PropertyName: "svn:externals", PropertyValue: []byte("^/lib keep\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/a", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext1\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/b", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext2\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk/a", PropertyName: "svn:externals", PropertyValue: nil},
+		{Kind: client.ActionSetProperty, Path: "trunk/b", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(working, ".svn", "wc.db")
+
+	// After remainingExternals and processExternals finish (at ActionExternalEnd
+	// for k/keep, immediately before the removal loop), re-seed a/ext1 and block
+	// DELETE on a/ext1 so RemoveExternal detaches a/ext1/.svn on disk and then
+	// fails unregistering in SQLite. Also guard against restoring a/ext1 via
+	// BEFORE INSERT so any erroneous restoration fails loudly.
+	armed := false
+	_, err = instance.Update(ctx, working, 2, wc.UpdateOptions{
+		Depth: svn.DepthUnknown,
+		Notify: func(event notify.Notify) {
+			if armed || event.Action != notify.ActionExternalEnd {
+				return
+			}
+			armed = true
+			sqlDB, openErr := sql.Open("sqlite", dbPath)
+			if openErr != nil {
+				t.Errorf("open wc.db: %v", openErr)
+				return
+			}
+			defer func() { _ = sqlDB.Close() }()
+			for _, stmt := range []string{
+				`INSERT OR IGNORE INTO EXTERNALS (wc_id,local_relpath,parent_relpath,repos_id,presence,kind,def_local_relpath,def_repos_relpath) VALUES (1,'a/ext1','a',1,'normal','dir','a','lib')`,
+				`CREATE TRIGGER fail_del_ext1 BEFORE DELETE ON EXTERNALS WHEN OLD.local_relpath='a/ext1' BEGIN SELECT RAISE(ABORT, 'delete ext1 blocked'); END`,
+				`CREATE TRIGGER forbid_restore_ext1 BEFORE INSERT ON EXTERNALS WHEN NEW.local_relpath='a/ext1' BEGIN SELECT RAISE(ABORT, 'must not restore detached ext1'); END`,
+			} {
+				if _, execErr := sqlDB.ExecContext(ctx, stmt); execErr != nil {
+					t.Errorf("%s: %v", stmt, execErr)
+				}
+			}
+		},
+	})
+	if !errors.Is(err, wc.ErrExternalDetached) || !strings.Contains(err.Error(), "delete ext1 blocked") {
+		t.Fatalf("Update(r2 with DELETE failure on a/ext1) = %v, want ErrExternalDetached + delete ext1 blocked", err)
+	}
+	if strings.Contains(err.Error(), "must not restore detached ext1") {
+		t.Fatalf("reconcileExternals erroneously tried to restore detached a/ext1: %v", err)
+	}
+
+	// Verify the unattempted pending removal b/ext2 WAS restored for retry.
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	externals, err := db.Externals(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundExt2 := false
+	for _, ext := range externals {
+		if ext.LocalPath == "b/ext2" {
+			foundExt2 = true
+		}
+	}
+	if !foundExt2 {
+		t.Fatalf("pending removal b/ext2 was not restored after a/ext1 failure: %+v", externals)
+	}
+}
+
+func TestObstructedFileExternalRestoreFailureIsPropagated(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/a"},
+		{Kind: client.ActionMkdir, Path: "trunk/b"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionPut, Path: "lib/f.txt", Content: []byte("orig\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/a", PropertyName: "svn:externals", PropertyValue: []byte("^/lib/f.txt fext.txt\n")},
+		{Kind: client.ActionSetProperty, Path: "trunk/b", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext2\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionSetProperty, Path: "trunk/a", PropertyName: "svn:externals", PropertyValue: nil},
+		{Kind: client.ActionSetProperty, Path: "trunk/b", PropertyName: "svn:externals", PropertyValue: nil},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace a/fext.txt with an empty directory so RemoveExternal hits
+	// ErrWCObstructedUpdate and attempts RestoreExternal.
+	fextPath := filepath.Join(working, "a", "fext.txt")
+	if err = os.Remove(fextPath); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(fextPath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Block INSERT on a/fext.txt after collectExternals so RestoreExternal
+	// fails: Update must NOT swallow the error and must restore sibling b/ext2.
+	dbPath := filepath.Join(working, ".svn", "wc.db")
+	_, err = instance.Update(ctx, working, 2, wc.UpdateOptions{
+		Depth: svn.DepthUnknown,
+		Notify: func(event notify.Notify) {
+			if event.Action != notify.ActionUpdateCompleted {
+				return
+			}
+			sqlDB, openErr := sql.Open("sqlite", dbPath)
+			if openErr != nil {
+				t.Errorf("open wc.db: %v", openErr)
+				return
+			}
+			defer func() { _ = sqlDB.Close() }()
+			if _, execErr := sqlDB.ExecContext(ctx, `CREATE TRIGGER fail_restore_fext BEFORE INSERT ON EXTERNALS WHEN NEW.local_relpath='a/fext.txt' BEGIN SELECT RAISE(ABORT, 'restore fext blocked'); END`); execErr != nil {
+				t.Errorf("create trigger: %v", execErr)
+			}
+		},
+	})
+	if !errors.Is(err, wc.ErrExternalRestore) || !errors.Is(err, svn.ErrWCObstructedUpdate) || !strings.Contains(err.Error(), "restore fext blocked") {
+		t.Fatalf("Update(r2 with restore failure on obstructed file external) = %v, want ErrExternalRestore + ErrWCObstructedUpdate + restore fext blocked", err)
+	}
+
+	// Verify sibling pending removal b/ext2 was restored by abort recovery.
+	db, err := wc.Open(ctx, working, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	externals, err := db.Externals(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(externals) != 1 || externals[0].LocalPath != "b/ext2" {
+		t.Fatalf("EXTERNALS after obstructed restore failure = %+v, want b/ext2 preserved", externals)
+	}
+}

@@ -564,12 +564,20 @@ func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
 	return nil
 }
 
-// ErrExternalDetached marks an error returned after a directory external's
-// nested .svn administrative directory was already removed (detaching it from
-// version control), e.g. when removing the external root directory fails due
-// to parent directory permissions. Callers must not re-register the external
-// in EXTERNALS, or a later retry could delete an independent replacement WC.
+// ErrExternalDetached marks an error returned after an external has already
+// been detached from version control — either a directory external whose nested
+// .svn administrative directory was already removed (before root-directory
+// removal or EXTERNALS unregistering failed), or a file external whose metadata
+// detachment already committed (before WORK_QUEUE replay failed). Callers must
+// not re-register the external in EXTERNALS, or a later retry could delete an
+// independent replacement working copy.
 var ErrExternalDetached = errors.New("external already detached")
+
+// ErrExternalRestore marks a failure to re-register a retriable (locked or
+// obstructed file) external in EXTERNALS after removal did not complete, so
+// callers do not swallow the underlying obstruction/lock error and can retry
+// restoration during abort recovery.
+var ErrExternalRestore = errors.New("restore external registration failed")
 
 // ErrExternalParentCleanup marks an error returned by RemoveExternal after the
 // external itself was already removed and unregistered, during empty-parent
@@ -606,7 +614,7 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 			if detached {
 				return errors.Join(left, delErr)
 			}
-			return delErr
+			return errors.Join(ErrExternalDetached, left, delErr)
 		}
 	}
 	if left != nil {
@@ -628,11 +636,14 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 // intentionally NOT re-registered — there is no parent NODES row to detach,
 // and Apache svn leaves them unversioned ('?') without repeated warnings.
 func (database *Database) restoreRetriableExternal(ctx context.Context, external External, err error) error {
+	if errors.Is(err, ErrExternalDetached) {
+		return err
+	}
 	if !errors.Is(err, svn.ErrWCLocked) && (external.Kind != svn.NodeFile || !errors.Is(err, svn.ErrWCObstructedUpdate)) {
 		return err
 	}
 	if restoreErr := database.RestoreExternal(withoutCancel(ctx), external); restoreErr != nil {
-		return errors.Join(err, restoreErr)
+		return errors.Join(ErrExternalRestore, err, restoreErr)
 	}
 	return err
 }
@@ -718,7 +729,7 @@ func (database *Database) removeFileExternal(ctx context.Context, external Exter
 	}
 	if len(workItems) > 0 {
 		if err := database.runWorkQueue(withoutCancel(ctx)); err != nil {
-			return false, err
+			return false, errors.Join(ErrExternalDetached, err)
 		}
 	}
 	return true, left

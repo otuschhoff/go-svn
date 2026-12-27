@@ -826,15 +826,7 @@ func (database *Database) runWorkOperation(ctx context.Context, operation string
 	case workFileInstall:
 		return database.runFileInstall(ctx, arguments)
 	case workFileRemove:
-		relpath, ok := singleWorkAtom(arguments)
-		if !ok {
-			return fmt.Errorf("%w: expected 1 path argument", errInvalidWorkItem)
-		}
-		target, absent, err := database.resolveWorkRemovePath(relpath)
-		if err != nil || absent {
-			return err
-		}
-		return removeFile(target)
+		return database.runFileRemove(ctx, arguments)
 	case workDirRemove:
 		return database.runDirectoryRemove(ctx, arguments)
 	case workFileMove:
@@ -923,6 +915,35 @@ func (database *Database) runFileInstall(ctx context.Context, arguments []*skel.
 		}
 	}
 	return database.installFile(ctx, relpath, source, useCommitTimes, record)
+}
+
+func (database *Database) runFileRemove(ctx context.Context, arguments []*skel.Node) error {
+	relpath, ok := singleWorkAtom(arguments)
+	if !ok {
+		return fmt.Errorf("%w: expected 1 path argument", errInvalidWorkItem)
+	}
+	target, absent, err := database.resolveWorkRemovePath(relpath)
+	if err != nil || absent {
+		return err
+	}
+	// Revalidate at replay time using the normalized WC-relative path so a
+	// stale queued file-remove (e.g. left behind after an interrupted removal
+	// before `svn add` registered a replacement without draining WORK_QUEUE)
+	// cannot delete a normal or incomplete working-layer node (op_depth>0),
+	// while still allowing base-layer (op_depth=0) remove/install sequences
+	// and .svn/tmp temp-file removals.
+	canonicalRel, relErr := database.localRelpath(target)
+	if relErr != nil {
+		return relErr
+	}
+	node, nodeErr := database.readNode(ctx, "NODES_CURRENT", canonicalRel)
+	if nodeErr != nil && !errors.Is(nodeErr, svn.ErrWCPathNotFound) {
+		return nodeErr
+	}
+	if nodeErr == nil && node.opDepth > 0 && (node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) {
+		return nil
+	}
+	return removeFile(target)
 }
 
 func (database *Database) runDirectoryRemove(ctx context.Context, arguments []*skel.Node) error {

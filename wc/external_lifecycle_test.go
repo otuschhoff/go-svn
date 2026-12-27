@@ -999,3 +999,168 @@ func TestRemoveDirectoryExternalDetachedPermissionErrorUnregisters(t *testing.T)
 		t.Fatalf("EXTERNALS after detached permission error = (%+v, %v), want empty", externals, extErr)
 	}
 }
+
+func TestRemoveExternalDeleteFailureAfterDetachmentMarksDetached(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		unversioned    bool
+		wantLeftModErr bool
+	}{
+		{name: "clean_dir_external", unversioned: false, wantLeftModErr: false},
+		{name: "dir_external_with_unversioned_files", unversioned: true, wantLeftModErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			outer := createTestWorkingCopy(t)
+			defer testutil.Close(t, outer)
+			ctx := t.Context()
+
+			if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+				t.Fatal(err)
+			}
+			extRoot := filepath.Join(outer.RootPath(), "ext")
+			inner, err := Create(ctx, extRoot, CreateOptions{
+				RepositoryRoot: "file:///repo",
+				RepositoryUUID: "uuid-inner",
+				RepositoryPath: "lib",
+				Revision:       1,
+				Depth:          svn.DepthInfinity,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = inner.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+				_ = inner.Close()
+				t.Fatal(err)
+			}
+			if err = inner.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.unversioned {
+				if err = os.WriteFile(filepath.Join(extRoot, "keep.txt"), []byte("keep\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ext := External{
+				LocalPath:           "ext",
+				ParentPath:          "",
+				RepositoryID:        1,
+				Presence:            PresenceNormal,
+				Kind:                svn.NodeDir,
+				DefinitionPath:      "",
+				DefinitionReposPath: "lib",
+			}
+			if err = outer.RegisterExternal(ctx, ext); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = outer.sql.ExecContext(ctx, `CREATE TRIGGER reject_ext_delete BEFORE DELETE ON EXTERNALS BEGIN SELECT RAISE(ABORT, 'delete blocked'); END`); err != nil {
+				t.Fatal(err)
+			}
+
+			err = outer.RemoveExternal(ctx, ext, false)
+			if !errors.Is(err, ErrExternalDetached) || !strings.Contains(err.Error(), "delete blocked") {
+				t.Fatalf("RemoveExternal(delete SQL failure) = %v, want ErrExternalDetached + delete blocked", err)
+			}
+			if errors.Is(err, svn.ErrWCLeftLocalMod) != tc.wantLeftModErr {
+				t.Fatalf("errors.Is(err, ErrWCLeftLocalMod) = %t (err=%v), want %t", errors.Is(err, svn.ErrWCLeftLocalMod), err, tc.wantLeftModErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(extRoot, adminDirName)); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("ext/.svn still exists: %v", statErr)
+			}
+			if tc.unversioned {
+				if got := string(testutil.ReadFile(t, filepath.Join(extRoot, "keep.txt"))); got != "keep\n" {
+					t.Fatalf("unversioned keep.txt = %q, want preserved", got)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoveExternalRestoreFailureMarksErrExternalRestore(t *testing.T) {
+	t.Parallel()
+	t.Run("obstructed_file_external", func(t *testing.T) {
+		t.Parallel()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
+
+		obstructDir := filepath.Join(db.RootPath(), "fext.txt")
+		if err := os.Mkdir(obstructDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{
+			`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+			`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'fext.txt',0,'',1,'a/fext.txt',1,'normal','file',1,5)`,
+			`CREATE TRIGGER reject_ext_restore BEFORE INSERT ON EXTERNALS BEGIN SELECT RAISE(ABORT, 'restore blocked'); END`,
+		} {
+			if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		ext := External{
+			LocalPath:           "fext.txt",
+			ParentPath:          "",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeFile,
+			DefinitionPath:      "",
+			DefinitionReposPath: "a/fext.txt",
+		}
+		err := db.RemoveExternal(ctx, ext, false)
+		if !errors.Is(err, ErrExternalRestore) || !errors.Is(err, svn.ErrWCObstructedUpdate) || !strings.Contains(err.Error(), "restore blocked") {
+			t.Fatalf("RemoveExternal(obstructed file + restore failure) = %v, want ErrExternalRestore + ErrWCObstructedUpdate + restore blocked", err)
+		}
+	})
+
+	t.Run("locked_dir_external", func(t *testing.T) {
+		t.Parallel()
+		outer := createTestWorkingCopy(t)
+		defer testutil.Close(t, outer)
+		ctx := t.Context()
+
+		if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			t.Fatal(err)
+		}
+		extRoot := filepath.Join(outer.RootPath(), "locked")
+		inner, err := Create(ctx, extRoot, CreateOptions{
+			RepositoryRoot: "file:///repo",
+			RepositoryUUID: "uuid-inner",
+			RepositoryPath: "lib",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{
+			`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+			`INSERT INTO WC_LOCK VALUES(1,'',-1)`,
+		} {
+			if _, err = inner.sql.ExecContext(ctx, stmt); err != nil {
+				_ = inner.Close()
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		if err = inner.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = outer.sql.ExecContext(ctx, `CREATE TRIGGER reject_ext_restore BEFORE INSERT ON EXTERNALS BEGIN SELECT RAISE(ABORT, 'restore blocked'); END`); err != nil {
+			t.Fatal(err)
+		}
+		ext := External{
+			LocalPath:           "locked",
+			ParentPath:          "",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      "",
+			DefinitionReposPath: "lib",
+		}
+		err = outer.RemoveExternal(ctx, ext, false)
+		if !errors.Is(err, ErrExternalRestore) || !errors.Is(err, svn.ErrWCLocked) || !strings.Contains(err.Error(), "restore blocked") {
+			t.Fatalf("RemoveExternal(locked dir + restore failure) = %v, want ErrExternalRestore + ErrWCLocked + restore blocked", err)
+		}
+	})
+}
