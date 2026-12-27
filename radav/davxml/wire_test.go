@@ -176,6 +176,9 @@ func TestPropertyDecoderReversibleLiteralMarkerNonCollision(t *testing.T) {
 	if got := PropertyName(xml.Name{Space: SVNProp, Local: "foo__svn_esc__svn_esc_c__bar"}); got != "svn:foo__svn_esc:bar" {
 		t.Fatalf("direct SVNProp overlapping fallback = %q, want %q", got, "svn:foo__svn_esc:bar")
 	}
+	if got := UnescapeLocal("foo__svn_esc_e___c__bar"); got != "foo__svn_esc_c__bar" {
+		t.Fatalf("UnescapeLocal = %q, want %q", got, "foo__svn_esc_c__bar")
+	}
 }
 
 func TestPropertyDecoderUnicodeAndDefaultNamespaceEquivalence(t *testing.T) {

@@ -708,7 +708,11 @@ func (multistatus proppatchMultiStatus) checkStatuses() error {
 			if description == "" || len(propstat.Prop.Names) == 0 {
 				return err
 			}
-			return svn.Wrap(svn.ErrRADAVProppatchFailed, fmt.Sprintf("While handling the '%s' property on '%s':", davxml.PropertyName(propstat.Prop.Names[0].XMLName), item.Href), svn.NewError(svn.ErrRADAVProppatchFailed, description))
+			propName := davxml.PropertyName(propstat.Prop.Names[0].XMLName)
+			if propName == "" {
+				propName = davxml.UnescapeLocal(propstat.Prop.Names[0].XMLName.Local)
+			}
+			return svn.Wrap(svn.ErrRADAVProppatchFailed, fmt.Sprintf("While handling the '%s' property on '%s':", propName, item.Href), svn.NewError(svn.ErrRADAVProppatchFailed, description))
 		}
 	}
 	return dependency

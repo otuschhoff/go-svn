@@ -190,6 +190,61 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 			t.Fatalf("explicit PROPFIND prop[%q] = %q, want %q (all=%v)", k, gotProps[k], wantVal, gotProps)
 		}
 	}
+
+	// 4) Explicit PROPFIND requesting missing properties in non-SVN/non-Custom
+	//    namespaces (arbitrary URI "urn:example", "DAV:", and unqualified "")
+	//    with literal marker substrings or extra colons must echo the original
+	//    unescaped local names in the 404 propstat (never "__svn_esc_e__").
+	missingPropfindBody := `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" xmlns:X="urn:example"><D:prop>` +
+		`<X:foo__svn_esc_c__bar/>` +
+		`<X:foo:bar/>` +
+		`<D:dav__svn_esc_c__missing/>` +
+		`<unqual__svn_esc_c__missing xmlns=""/>` +
+		`</D:prop></D:propfind>`
+	missReq := httptest.NewRequest("PROPFIND", "/basic/!svn/txn/"+txnName, strings.NewReader(missingPropfindBody))
+	missReq.Header.Set("Depth", "0")
+	missReq.Header.Set("Content-Type", "text/xml; charset=utf-8")
+	missResp := httptest.NewRecorder()
+	h.ServeHTTP(missResp, missReq)
+	if missResp.Code != http.StatusMultiStatus {
+		t.Fatalf("missing-ns PROPFIND status = %d, want 207", missResp.Code)
+	}
+	missText := missResp.Body.String()
+	assertValidXML("missing-ns PROPFIND 207", missText, true)
+	if strings.Contains(missText, "__svn_esc_e__") {
+		t.Fatalf("missing-ns PROPFIND leaked internal escape marker in 404 propstat:\n%s", missText)
+	}
+	var missDoc struct {
+		Propstats []struct {
+			Status string `xml:"status"`
+			Prop   struct {
+				Items []struct {
+					XMLName xml.Name
+				} `xml:",any"`
+			} `xml:"prop"`
+		} `xml:"response>propstat"`
+	}
+	if err := davxml.PropertyDecoder(missResp.Body.Bytes()).Decode(&missDoc); err != nil {
+		t.Fatalf("decode missing-ns PROPFIND response: %v", err)
+	}
+	missingSet := make(map[xml.Name]bool)
+	for _, ps := range missDoc.Propstats {
+		if strings.Contains(ps.Status, "404") {
+			for _, item := range ps.Prop.Items {
+				missingSet[xml.Name{Space: item.XMLName.Space, Local: davxml.UnescapeLocal(item.XMLName.Local)}] = true
+			}
+		}
+	}
+	for _, wantMissing := range []xml.Name{
+		{Space: "urn:example", Local: "foo__svn_esc_c__bar"},
+		{Space: "urn:example", Local: "foo:bar"},
+		{Space: davxml.DAV, Local: "dav__svn_esc_c__missing"},
+		{Space: "", Local: "unqual__svn_esc_c__missing"},
+	} {
+		if !missingSet[wantMissing] {
+			t.Fatalf("404 propstat missing %+v (got %+v)\nbody:\n%s", wantMissing, missingSet, missText)
+		}
+	}
 }
 
 func TestActivitySweepGateCoalescesConcurrentCallers(t *testing.T) {

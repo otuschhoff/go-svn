@@ -363,7 +363,11 @@ func WireName(name string) xml.Name {
 	return xml.Name{Space: Custom, Local: name}
 }
 
-func unescapePropertyLocal(local string) string {
+// UnescapeLocal reverses PropertyDecoder's local-name escaping for any XML
+// namespace (Custom, SVNProp, DAV:, vendor/arbitrary URIs, or unqualified
+// names) in a single left-to-right pass, returning local unchanged with zero
+// allocations when no escape prefix is present.
+func UnescapeLocal(local string) string {
 	idx := strings.Index(local, propertyEscapePrefix)
 	if idx < 0 {
 		return local
@@ -381,9 +385,9 @@ func unescapePropertyLocal(local string) string {
 			out.WriteString(propertyEscapePrefix)
 			local = rest[len(propertyLiteralEscSuffix):]
 		default:
-			// Unrecognized suffix (e.g. direct PropertyName call without
-			// PropertyDecoder): emit one byte and resume scanning from idx+1 so
-			// an overlapping valid escape immediately following is preserved.
+			// Unrecognized suffix (e.g. direct UnescapeLocal/PropertyName call
+			// without PropertyDecoder): emit one byte and resume scanning from
+			// idx+1 so an overlapping valid escape immediately following is preserved.
 			out.WriteByte(local[idx])
 			local = local[idx+1:]
 		}
@@ -402,9 +406,9 @@ func unescapePropertyLocal(local string) string {
 func PropertyName(name xml.Name) string {
 	switch name.Space {
 	case SVNProp:
-		return SVN + unescapePropertyLocal(name.Local)
+		return SVN + UnescapeLocal(name.Local)
 	case Custom:
-		return unescapePropertyLocal(name.Local)
+		return UnescapeLocal(name.Local)
 	}
 	return ""
 }

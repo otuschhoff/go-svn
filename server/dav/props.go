@@ -80,13 +80,10 @@ func (q *request) propfind() error {
 	}
 	if f.Prop != nil {
 		for i := range f.Prop.Items {
-			n := &f.Prop.Items[i].XMLName
-			switch n.Space {
-			case davxml.Custom:
-				n.Local = davxml.PropertyName(*n)
-			case davxml.SVNProp:
-				n.Local = strings.TrimPrefix(davxml.PropertyName(*n), davxml.SVN)
-			}
+			// Restore escaped local names across all namespaces (Custom, SVNProp,
+			// DAV:, third-party URIs, and unqualified names) before matching or
+			// echoing 404 propstats.
+			f.Prop.Items[i].XMLName.Local = davxml.UnescapeLocal(f.Prop.Items[i].XMLName.Local)
 		}
 	}
 	if q.r.Header.Get(davxml.Label) != "" {
