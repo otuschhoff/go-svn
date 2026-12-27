@@ -472,11 +472,13 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 		return err
 	}
 	defer func() { _ = database.Close() }()
+	// Keep PrepareCheckout's AddsAsModification=true scoped to the checkout
+	// update itself; nested external updates preserve the caller's options.
 	return database.WithLock(ctx, destination, false, func() error {
 		if _, updateErr := database.Update(ctx, session, destination, resolvedRev, opts); updateErr != nil {
 			return updateErr
 		}
-		return client.processExternals(ctx, database, destination, opts, visited, false)
+		return client.processExternals(ctx, database, destination, options, visited, false)
 	})
 }
 

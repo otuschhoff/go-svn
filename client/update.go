@@ -61,15 +61,19 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 		options.Format = format
 	}
 	options.Callbacks = client.Callbacks
-	database, resolvedRev, opts, err := wc.PrepareCheckout(ctx, session, destination, revision, options)
+	database, resolvedRev, checkoutOpts, err := wc.PrepareCheckout(ctx, session, destination, revision, options)
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
 	defer func() { _ = database.Close() }()
+	// Keep checkout's AddsAsModification=true scoped to the main checkout update
+	// so nested external updates preserve the caller's tree-conflict semantics.
+	externalOpts := checkoutOpts
+	externalOpts.AddsAsModification = options.AddsAsModification
 	rev := svn.InvalidRevnum
 	err = database.WithLock(ctx, destination, false, func() error {
 		var lockErr error
-		rev, lockErr = client.checkoutLocked(ctx, database, session, destination, resolvedRev, opts)
+		rev, lockErr = client.checkoutLocked(ctx, database, session, destination, resolvedRev, checkoutOpts, externalOpts)
 		return lockErr
 	})
 	if err != nil && !errors.Is(err, svn.ErrCLErrorProcessingExternals) {
@@ -78,7 +82,7 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 	return rev, err // the checkout is complete without the failed externals
 }
 
-func (client *Client) checkoutLocked(ctx context.Context, database *wc.Database, session ra.Session, destination string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
+func (client *Client) checkoutLocked(ctx context.Context, database *wc.Database, session ra.Session, destination string, revision svn.Revnum, options, externalOptions wc.UpdateOptions) (svn.Revnum, error) {
 	var previous []wc.External
 	if !options.IgnoreExternals {
 		var err error
@@ -93,7 +97,8 @@ func (client *Client) checkoutLocked(ctx context.Context, database *wc.Database,
 		}
 		return svn.InvalidRevnum, err
 	}
-	if !updated.IsValid() {
+	excluding := options.Depth == svn.DepthExclude || (options.SetDepth != nil && *options.SetDepth == svn.DepthExclude)
+	if !updated.IsValid() && !excluding {
 		return svn.InvalidRevnum, nil
 	}
 	info, err := database.Info(ctx, destination)
@@ -103,10 +108,10 @@ func (client *Client) checkoutLocked(ctx context.Context, database *wc.Database,
 		}
 		return svn.InvalidRevnum, err
 	}
-	if options.IgnoreExternals {
+	if options.IgnoreExternals || excluding {
 		return info.Revision, nil
 	}
-	return info.Revision, client.reconcileExternals(ctx, database, destination, previous, options, make(map[string]bool))
+	return info.Revision, client.reconcileExternals(ctx, database, destination, previous, externalOptions, make(map[string]bool))
 }
 
 // Update brings a working copy path to revision and updates its externals.

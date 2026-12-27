@@ -1150,3 +1150,94 @@ func TestResumedCheckoutHoldsSingleLockAcrossUpdateAndReconcile(t *testing.T) {
 		t.Fatalf("expected both checkpoints (updateCompleted=%t, externalRemoved=%t)", sawUpdateCompleted, sawExternalRemoved)
 	}
 }
+
+func TestResumedCheckoutDoesNotLeakAddsAsModificationToExternals(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "lib"},
+		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/lib ext\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "lib/sub"},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Schedule a local directory addition inside the existing external that
+	// collides with incoming lib/sub in r2.
+	localSub := filepath.Join(working, "ext", "sub")
+	if err = os.Mkdir(localSub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err = instance.Add(ctx, localSub, wc.AddOptions{Depth: svn.DepthEmpty}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Resumed Checkout must NOT leak PrepareCheckout's AddsAsModification=true
+	// into ext's update, so lib/sub records a tree conflict instead of adopting
+	// the local add.
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatalf("resumed Checkout(r2) = %v, want nil", err)
+	}
+	extDB, err := wc.Open(ctx, filepath.Join(working, "ext"), wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = extDB.Close() }()
+	info, err := extDB.Info(ctx, localSub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Conflict == nil || !info.Conflict.Tree {
+		t.Fatalf("ext/sub conflict = %+v, want tree conflict (AddsAsModification must not leak into externals)", info.Conflict)
+	}
+}
+
+func TestResumedCheckoutDepthExcludeReturnsValidRevision(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.Close() })
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/e"},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	working := filepath.Join(t.TempDir(), "working")
+	if _, err = instance.Checkout(ctx, rootURL+"/trunk", working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+
+	rev, err := instance.Checkout(ctx, rootURL+"/trunk/e", filepath.Join(working, "e"), 1, wc.UpdateOptions{Depth: svn.DepthExclude})
+	if err != nil {
+		t.Fatalf("resumed Checkout(DepthExclude) = %v, want nil", err)
+	}
+	if rev != 1 {
+		t.Fatalf("resumed Checkout(DepthExclude) rev = %d, want 1", rev)
+	}
+}

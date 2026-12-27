@@ -249,14 +249,14 @@ func TestRemoveFileExternalPreservesNodeOnFailure(t *testing.T) {
 	}
 }
 
-func TestRemoveFileExternalRollsBackOnUnlinkFailure(t *testing.T) {
+func TestRemoveFileExternalWorkQueueRecovery(t *testing.T) {
 	t.Parallel()
 	db := createTestWorkingCopy(t)
 	defer testutil.Close(t, db)
 	ctx := t.Context()
 
-	// Place a non-empty directory at the file-external path so os.Remove fails
-	// after the transactional DELETE statements have executed.
+	// Place a non-empty directory at the file-external path so runWorkQueue's
+	// file-remove fails after metadata and the WORK_QUEUE item commit atomically.
 	targetPath := filepath.Join(db.RootPath(), "obstructed.txt")
 	if err := os.MkdirAll(filepath.Join(targetPath, "child"), 0o750); err != nil {
 		t.Fatal(err)
@@ -285,19 +285,31 @@ func TestRemoveFileExternalRollsBackOnUnlinkFailure(t *testing.T) {
 	if err := db.RemoveExternal(ctx, ext, true); err == nil {
 		t.Fatal("RemoveExternal(obstructed by non-empty dir) = nil, want error")
 	}
-	if _, err := db.Info(ctx, targetPath); err != nil {
-		t.Fatalf("Info(obstructed.txt) after failed unlink = %v, want NODES row preserved", err)
+	// Metadata was detached atomically alongside a durable WORK_QUEUE item.
+	var queued int
+	if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 1 {
+		t.Fatalf("WORK_QUEUE count after failed unlink = (%d, %v), want (1, nil)", queued, err)
 	}
 
-	// Clear the obstruction and confirm retry completes cleanly.
+	// Replace the obstruction with a regular file and replay WORK_QUEUE (as
+	// `svn cleanup` does): the durable file-remove item must unlink it and drain.
 	if err := os.RemoveAll(targetPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.RemoveExternal(ctx, ext, true); err != nil {
-		t.Fatalf("retry RemoveExternal = %v, want nil", err)
+	if err := os.WriteFile(targetPath, []byte("stale\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RunWorkQueue(ctx); err != nil {
+		t.Fatalf("RunWorkQueue recovery = %v, want nil", err)
+	}
+	if _, err := os.Stat(targetPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("obstructed.txt still exists after RunWorkQueue: %v", err)
+	}
+	if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 0 {
+		t.Fatalf("WORK_QUEUE count after recovery = (%d, %v), want (0, nil)", queued, err)
 	}
 	if _, err := db.Info(ctx, targetPath); !errors.Is(err, svn.ErrWCPathNotFound) {
-		t.Fatalf("Info(obstructed.txt) after retry = %v, want ErrWCPathNotFound", err)
+		t.Fatalf("Info(obstructed.txt) after recovery = %v, want ErrWCPathNotFound", err)
 	}
 }
 
@@ -509,6 +521,84 @@ func TestRemoveExternalPreservesObstructedNormalVersionedFile(t *testing.T) {
 	stat, err := os.Lstat(obstructDir)
 	if err != nil || !stat.IsDir() {
 		t.Fatalf("obstructing dir at normal file r = (%v, %v), want preserved directory", stat, err)
+	}
+}
+
+func TestRemoveEmptyParentsLocksEnclosingExternalWC(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		lockInner  bool
+		wantExists bool
+	}{
+		{"enclosing_wc_locked_skips_pruning", true, true},
+		{"enclosing_wc_unlocked_prunes_deleted_dir", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			outer := createTestWorkingCopy(t)
+			defer testutil.Close(t, outer)
+			ctx := t.Context()
+
+			if _, err := outer.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+				t.Fatal(err)
+			}
+			innerRoot := filepath.Join(outer.RootPath(), "ext")
+			inner, err := Create(ctx, innerRoot, CreateOptions{
+				RepositoryRoot: "file:///repo",
+				RepositoryUUID: "uuid-inner",
+				RepositoryPath: "ext",
+				Revision:       1,
+				Depth:          svn.DepthInfinity,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, stmt := range []string{
+				`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+				`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'d',0,'',1,'ext/d',1,'normal','dir')`,
+				`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,presence,kind) VALUES (1,'d',1,'','base-deleted','dir')`,
+			} {
+				if _, err = inner.sql.ExecContext(ctx, stmt); err != nil {
+					_ = inner.Close()
+					t.Fatalf("%s: %v", stmt, err)
+				}
+			}
+			if tc.lockInner {
+				if _, err = inner.sql.ExecContext(ctx, `INSERT INTO WC_LOCK VALUES(1,'',-1)`); err != nil {
+					_ = inner.Close()
+					t.Fatal(err)
+				}
+			}
+			if err = inner.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			innerDeletedDir := filepath.Join(innerRoot, "d")
+			if err = os.MkdirAll(innerDeletedDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			ext := External{
+				LocalPath:           "ext/d/in",
+				ParentPath:          "ext/d",
+				RepositoryID:        1,
+				Presence:            PresenceNormal,
+				Kind:                svn.NodeDir,
+				DefinitionPath:      "",
+				DefinitionReposPath: "a",
+			}
+			if err = outer.RegisterExternal(ctx, ext); err != nil {
+				t.Fatal(err)
+			}
+			if err = outer.RemoveExternal(ctx, ext, false); err != nil {
+				t.Fatalf("RemoveExternal(ext/d/in) = %v, want nil", err)
+			}
+			_, statErr := os.Stat(innerDeletedDir)
+			exists := statErr == nil
+			if exists != tc.wantExists {
+				t.Fatalf("inner dir ext/d exists = %t (err=%v), want %t", exists, statErr, tc.wantExists)
+			}
+		})
 	}
 }
 
