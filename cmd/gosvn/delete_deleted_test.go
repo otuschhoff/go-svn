@@ -1,7 +1,6 @@
 package main
 
 import (
-	"os"
 	"strings"
 	"testing"
 )
@@ -27,16 +26,14 @@ func TestDeleteDeleted(t *testing.T) {
 			t.Error(got)
 		}
 	})
-	t.Run("file in its place is removed", func(t *testing.T) {
+	t.Run("file in its place stays", func(t *testing.T) {
 		f := setup(t)
 		runCLI(t, "rm", "wc/trunk/d")
 		f.write("wc/trunk/d", "new\n")
 		runCLI(t, "rm", "--keep-local", "wc/trunk/d")
 		f.text("wc/trunk/d", "new\n")
 		runCLI(t, "rm", "--force", "wc/trunk/d")
-		if _, err := os.Lstat("wc/trunk/d"); !os.IsNotExist(err) {
-			t.Error(err)
-		}
+		f.text("wc/trunk/d", "new\n")
 	})
 	t.Run("deleted child is not reported again", func(t *testing.T) {
 		setup(t)

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
@@ -41,6 +42,7 @@ type DeleteOptions struct {
 	KeepLocal bool
 	Force     bool
 	DryRun    bool // Only check that the path can be deleted.
+	moved     bool // the item was moved away, of whatever kind it is
 }
 
 // RevertOptions selects which local changes to undo and how to report them.
@@ -851,7 +853,7 @@ func (database *Database) MoveWithRevisions(ctx context.Context, sourcePath, des
 	if fn != nil {
 		fn(notify.Notify{Action: notify.ActionCommitAdded, Path: destinationPath})
 	}
-	if err = database.DeleteWithNotify(ctx, sourcePath, DeleteOptions{Force: true}, fn); err != nil {
+	if err = database.DeleteWithNotify(ctx, sourcePath, DeleteOptions{Force: true, moved: true}, fn); err != nil {
 		return err
 	}
 	if !recordMove {
@@ -1004,16 +1006,38 @@ func (database *Database) DeleteWithNotify(ctx context.Context, targetPath strin
 			return err
 		}
 	}
+	keepItem := options.KeepLocal
+	if !keepItem && !options.moved {
+		if keepItem, err = keepsOtherKind(info.Path, info.Kind); err != nil {
+			return err
+		}
+	}
 	if options.DryRun {
 		return nil
 	}
 	if info.Schedule == ScheduleDelete {
-		return removeWorkingPath(targetPath, options.KeepLocal)
+		return removeWorkingPath(targetPath, keepItem)
 	}
 	if err = database.resolveDeleteConflicts(ctx, relpath); err != nil {
 		return err
 	}
-	return database.deleteVersioned(ctx, targetPath, relpath, info.Kind, options.KeepLocal, fn)
+	return database.deleteVersioned(ctx, targetPath, relpath, info.Kind, options.KeepLocal, keepItem, fn)
+}
+
+// keepsOtherKind reports whether an item in the place of a versioned directory stays, because it is not that directory.
+// svn fails on a directory in the place of a file only after it has changed the database.
+func keepsOtherKind(name string, kind svn.NodeKind) (bool, error) {
+	stat, err := os.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect %s: %w", name, err)
+	}
+	if kind == svn.NodeFile && stat.IsDir() {
+		return false, svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("'%s' is in the way of the resource actually under version control", name))
+	}
+	return kind == svn.NodeDir && !stat.IsDir(), nil
 }
 
 func (database *Database) deleteUnversioned(ctx context.Context, relpath string, options DeleteOptions) error {
@@ -1090,7 +1114,7 @@ func (database *Database) resolveDeleteConflicts(ctx context.Context, relpath st
 	return nil
 }
 
-func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpath string, kind svn.NodeKind, keepLocal bool, fn notify.Func) error {
+func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpath string, kind svn.NodeKind, keepLocal, keepItem bool, fn notify.Func) error {
 	deleted, err := database.deleteNodes(ctx, relpath, fn != nil && kind == svn.NodeDir, keepLocal)
 	if err != nil {
 		return err
@@ -1105,7 +1129,7 @@ func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpa
  AND NOT EXISTS (SELECT 1 FROM NODES n WHERE n.wc_id=ACTUAL_NODE.wc_id AND n.local_relpath=ACTUAL_NODE.local_relpath)`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
 		return sqlTargetError("clear changelists of", relpath, err)
 	}
-	if err := removeWorkingPath(targetPath, keepLocal); err != nil {
+	if err := removeWorkingPath(targetPath, keepItem); err != nil {
 		return err
 	}
 	if fn == nil {
