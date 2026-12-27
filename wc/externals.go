@@ -917,9 +917,11 @@ func (database *Database) matchesDetachedChildExternalRetry(ctx context.Context,
 		(node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) {
 		return false
 	}
-	var ownedByAncestor bool
-	if extErr := ancestorDB.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM EXTERNALS WHERE wc_id=? AND local_relpath=?)`, ancestorDB.wcID, childRel).Scan(&ownedByAncestor); extErr != nil || ownedByAncestor {
-		return false
+	for rel := childRel; rel != ""; rel = svnpath.RelpathDirname(rel) {
+		var ownedByAncestor bool
+		if extErr := ancestorDB.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM EXTERNALS WHERE wc_id=? AND local_relpath=?)`, ancestorDB.wcID, rel).Scan(&ownedByAncestor); extErr != nil || ownedByAncestor {
+			return false
+		}
 	}
 	return true
 }

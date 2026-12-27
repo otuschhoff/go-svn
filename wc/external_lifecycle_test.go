@@ -1790,6 +1790,74 @@ func TestRemoveDirectoryExternalProtectsIndependentReplacementWC(t *testing.T) {
 			t.Fatalf("child external owned by ancestor WC was detached: %v", statErr)
 		}
 	})
+
+	t.Run("child_under_ancestor_registered_dir_external", func(t *testing.T) {
+		t.Parallel()
+		outer := createTestWorkingCopy(t)
+		defer testutil.Close(t, outer)
+		ctx := t.Context()
+
+		encRoot := filepath.Join(outer.RootPath(), "enc")
+		enc, err := Create(ctx, encRoot, CreateOptions{
+			RepositoryRoot: "file:///other-repo",
+			RepositoryUUID: "uuid-other",
+			RepositoryPath: "trunk",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = enc.RegisterExternal(ctx, External{
+			LocalPath:           "sub",
+			ParentPath:          "",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      "",
+			DefinitionReposPath: "sub",
+		}); err != nil {
+			_ = enc.Close()
+			t.Fatal(err)
+		}
+		testutil.Close(t, enc)
+
+		childRoot := filepath.Join(encRoot, "sub", "child")
+		child, err := Create(ctx, childRoot, CreateOptions{
+			RepositoryRoot: outer.RepositoryRoot(),
+			RepositoryUUID: outer.RepositoryUUID(),
+			RepositoryPath: "child",
+			Revision:       1,
+			Depth:          svn.DepthInfinity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = child.sql.ExecContext(ctx, `UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`); err != nil {
+			_ = child.Close()
+			t.Fatal(err)
+		}
+		testutil.Close(t, child)
+
+		ext := External{
+			LocalPath:           "enc/sub/child",
+			ParentPath:          "enc/sub",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeDir,
+			DefinitionPath:      "",
+			DefinitionReposPath: "child",
+		}
+		if err = outer.RegisterExternal(ctx, ext); err != nil {
+			t.Fatal(err)
+		}
+		if err = outer.RemoveExternal(ctx, ext, false); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+			t.Fatalf("RemoveExternal(child under ancestor EXTERNALS dir) = %v, want ErrWCObstructedUpdate", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(childRoot, adminDirName, wcDBFileName)); statErr != nil {
+			t.Fatalf("child under ancestor registered dir external was detached: %v", statErr)
+		}
+	})
 }
 
 func TestRemoveExcludedExternalsRetriesFailedRestore(t *testing.T) {
