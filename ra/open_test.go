@@ -143,8 +143,45 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 //nolint:gosec // G101: synthetic URL fixtures testing RedactURL password masking
 func TestRedactURLRFC3986AuthorityBoundaries(t *testing.T) {
 	pw := "s3cr3t"
-	if got, want := SanitizeURL("https://alice:"+pw+"@example.com/repo?token=qsec#fsec"), "https://alice:xxxxx@example.com/repo"; got != want {
-		t.Fatalf("SanitizeURL = %q, want %q", got, want)
+	qSec := "q-s3cr3t"
+	fSec := "f-s3cr3t"
+	for _, sc := range []struct {
+		raw  string
+		want string
+	}{
+		{
+			raw:  "https://alice:" + pw + "@example.com/repo?token=" + qSec + "#" + fSec,
+			want: "https://alice:xxxxx@example.com/repo",
+		},
+		{
+			raw:  "https://alice:" + pw + "@host/%zz?token=user@" + qSec,
+			want: "https://alice:xxxxx@host/%zz",
+		},
+		{
+			raw:  "https://alice:" + pw + "@host/repo#frag=user@" + fSec + "%zz",
+			want: "https://alice:xxxxx@host/repo",
+		},
+		{
+			raw:  "https://host/%zz?token=user:" + pw + "@" + qSec,
+			want: "https://host/%zz",
+		},
+		{
+			raw:  "https://alice:pa?ss" + pw + "@host/repo?tok=" + qSec,
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "https://alice:pa#ss" + pw + "@host/repo",
+			want: "https://alice:xxxxx",
+		},
+		{
+			raw:  "http://example.com:8080/repo?token=user@" + qSec,
+			want: "http://example.com:8080/repo",
+		},
+	} {
+		got := SanitizeURL(sc.raw)
+		if got != sc.want || strings.Contains(got, pw) || strings.Contains(got, qSec) || strings.Contains(got, fSec) {
+			t.Fatalf("SanitizeURL(%q) = %q, want %q", sc.raw, got, sc.want)
+		}
 	}
 	complexPW := "p@ss:w0rd"
 	cases := []struct {

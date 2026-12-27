@@ -263,6 +263,8 @@ func TestPropertyDecoderUnicodeAndDefaultNamespaceEquivalence(t *testing.T) {
 		`<foo__svn_esc_c__bar xmlns="http://subversion.tigris.org/xmlns/custom/">default-ns-custom</foo__svn_esc_c__bar>` +
 		`<empty__svn_esc_c__self xmlns="http://subversion.tigris.org/xmlns/custom/"/>` +
 		`<foo__svn_esc_c__bar xmlns="http://subversion.tigris.org/xmlns/svn/">default-ns-svn</foo__svn_esc_c__bar>` +
+		`<:foo__svn_esc_c__bar xmlns="http://subversion.tigris.org/xmlns/custom/">lead-colon-lit</:foo__svn_esc_c__bar>` +
+		`<:foo:bar xmlns="http://subversion.tigris.org/xmlns/custom/">lead-colon-multi</:foo:bar>` +
 		`</D:prop>`)
 
 	want := [][2]string{
@@ -275,6 +277,8 @@ func TestPropertyDecoderUnicodeAndDefaultNamespaceEquivalence(t *testing.T) {
 		{"foo__svn_esc_c__bar", "default-ns-custom"},
 		{"empty__svn_esc_c__self", ""},
 		{"svn:foo__svn_esc_c__bar", "default-ns-svn"},
+		{":foo__svn_esc_c__bar", "lead-colon-lit"},
+		{":foo:bar", "lead-colon-multi"},
 	}
 
 	for _, mode := range []string{"direct", "one-byte"} {
@@ -382,6 +386,35 @@ func TestColonEscapeReaderChunkSizesAndOutputCap(t *testing.T) {
 	rawOverlongTag := []byte(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:` + strings.Repeat("a", MaxPropertyDecoderTagBytes+16) + `/></D:prop>`)
 	if err = PropertyDecoder(rawOverlongTag).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
 		t.Fatalf("overlong raw tag = %v, want ErrPropertyTagTooLarge", err)
+	}
+
+	// Leading-colon and digit-start tags exceeding MaxPropertyDecoderTagBytes
+	// must also be rejected before reaching encoding/xml.
+	for _, overlongPrefix := range []string{":", "1"} {
+		overlongSpecial := []byte(`<D:prop xmlns:D="DAV:"><` + overlongPrefix + strings.Repeat("a", MaxPropertyDecoderTagBytes+16) + `/></D:prop>`)
+		if err = PropertyDecoder(overlongSpecial).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
+			t.Fatalf("overlong %q-start tag = %v, want ErrPropertyTagTooLarge", overlongPrefix, err)
+		}
+	}
+
+	// Quoted '>' / '<!--' and nested declarations inside <!DOCTYPE ... [...]>
+	// must not desynchronize scanning of subsequent literal-marker or overlong tags.
+	doctypePrefix := `<!DOCTYPE prop [<!ENTITY x "> <!--"> <!ENTITY y '> <!--'>]>`
+	doctypeValid := []byte(doctypePrefix + `<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:foo__svn_esc_c__bar>lit</C:foo__svn_esc_c__bar><C:foo:bar>col</C:foo:bar></D:prop>`)
+	var doctypeDoc struct {
+		Items []struct {
+			XMLName xml.Name
+			Text    string `xml:",chardata"`
+		} `xml:",any"`
+	}
+	if err = PropertyDecoder(doctypeValid).Decode(&doctypeDoc); err != nil || len(doctypeDoc.Items) != 2 ||
+		PropertyName(doctypeDoc.Items[0].XMLName) != "foo__svn_esc_c__bar" ||
+		PropertyName(doctypeDoc.Items[1].XMLName) != "foo:bar" {
+		t.Fatalf("DOCTYPE quoted/nested decode err=%v items=%+v", err, doctypeDoc.Items)
+	}
+	doctypeOverlong := []byte(doctypePrefix + `<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:` + strings.Repeat("a", MaxPropertyDecoderTagBytes+16) + `/></D:prop>`)
+	if err = PropertyDecoder(doctypeOverlong).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
+		t.Fatalf("overlong tag after DOCTYPE = %v, want ErrPropertyTagTooLarge", err)
 	}
 
 	// 2) Cumulative stream cap (MaxPropertyDecoderOutputBytes = 64 MiB):

@@ -127,6 +127,8 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 		`<C:svn__svn_colon__1bad>v</C:svn__svn_colon__1bad>` +
 		`<C:svn__svn_esc_c__1bad>v2</C:svn__svn_esc_c__1bad>` +
 		`<default__svn_esc_c__prop xmlns="http://subversion.tigris.org/xmlns/custom/">v3</default__svn_esc_c__prop>` +
+		`<:lead__svn_esc_c__prop xmlns="http://subversion.tigris.org/xmlns/custom/">lead-lit</:lead__svn_esc_c__prop>` +
+		`<:lead:prop xmlns="http://subversion.tigris.org/xmlns/custom/">lead-colon</:lead:prop>` +
 		`<C:foo::bar>double-colon</C:foo::bar>` +
 		`<C:foo:1bar>colon-digit</C:foo:1bar>` +
 		`<S:foo__svn_esc_c__bar>svn-lit</S:foo__svn_esc_c__bar>` +
@@ -220,8 +222,9 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 			allpropMap[name] = item.Text
 		}
 	}
-	if allpropMap["foo::bar"] != "double-colon" || allpropMap["foo:1bar"] != "colon-digit" {
-		t.Fatalf("allprop PROPFIND omitted multi-colon Subversion properties: %v", allpropMap)
+	if allpropMap["foo::bar"] != "double-colon" || allpropMap["foo:1bar"] != "colon-digit" ||
+		allpropMap[":lead__svn_esc_c__prop"] != "lead-lit" || allpropMap[":lead:prop"] != "lead-colon" {
+		t.Fatalf("allprop PROPFIND omitted or collided multi-colon/leading-colon properties: %v", allpropMap)
 	}
 
 	// 4) Explicit PROPFIND requesting missing properties in non-SVN/non-Custom

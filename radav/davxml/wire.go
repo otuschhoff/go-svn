@@ -120,10 +120,7 @@ func isXMLTagChar(b byte) bool {
 	return isXMLNameStartChar(b) || b >= '0' && b <= '9' || b == '.' || b == '-'
 }
 
-// skipSpecialMarkup advances past XML comments, CDATA sections, processing
-// instructions, and declarations starting right after '<', returning the
-// number of bytes to skip (0 when tag starts a normal start/end element).
-func skipSpecialMarkup(afterLT []byte) int {
+func skipCommentOrPI(afterLT []byte) int {
 	if len(afterLT) == 0 {
 		return 0
 	}
@@ -133,14 +130,58 @@ func skipSpecialMarkup(afterLT []byte) int {
 		}
 		return len(afterLT)
 	}
-	if afterLT[0] != '!' {
-		return 0
-	}
 	if bytes.HasPrefix(afterLT, []byte(xmlCommentPrefix)) {
 		if end := bytes.Index(afterLT[len(xmlCommentPrefix):], []byte(xmlCommentSuffix)); end >= 0 {
 			return len(xmlCommentPrefix) + end + len(xmlCommentSuffix)
 		}
 		return len(afterLT)
+	}
+	return 0
+}
+
+// skipDeclaration advances past an XML markup declaration starting at '!'
+// (such as <!DOCTYPE ... [<!ENTITY x "> <!--">]>) using the exact quote and
+// nested '<'/'>' depth rules of encoding/xml's Directive scanner so embedded
+// '>' or '<!--' tokens inside quoted strings can never desynchronize scanning
+// relative to encoding/xml.
+func skipDeclaration(afterLT []byte) int {
+	depth := 1
+	quote := byte(0)
+	for i := 1; i < len(afterLT); i++ {
+		b := afterLT[i]
+		if quote != 0 {
+			if b == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch b {
+		case '"', '\'':
+			quote = b
+		case '<':
+			depth++
+		case '>':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return len(afterLT)
+}
+
+// skipSpecialMarkup advances past XML comments, CDATA sections, processing
+// instructions, and declarations starting right after '<', returning the
+// number of bytes to skip (0 when tag starts a normal start/end element).
+func skipSpecialMarkup(afterLT []byte) int {
+	if len(afterLT) == 0 {
+		return 0
+	}
+	if skip := skipCommentOrPI(afterLT); skip > 0 {
+		return skip
+	}
+	if afterLT[0] != '!' {
+		return 0
 	}
 	if bytes.HasPrefix(afterLT, []byte(xmlCDATAPrefix)) {
 		if end := bytes.Index(afterLT[len(xmlCDATAPrefix):], []byte(xmlCDATASuffix)); end >= 0 {
@@ -148,39 +189,20 @@ func skipSpecialMarkup(afterLT []byte) int {
 		}
 		return len(afterLT)
 	}
-	if end := bytes.IndexByte(afterLT, '>'); end >= 0 {
-		return end + 1
-	}
-	return len(afterLT)
+	return skipDeclaration(afterLT)
 }
 
 // scanTagColons inspects an XML start or end tag name immediately following '<'
-// and returns (colons, consumedBytes). The element or namespace prefix before
-// the first ':' must begin with an ASCII XML NameStartChar ([A-Za-z_]) or a
-// multi-byte UTF-8 byte (>= utf8.RuneSelf); after the first ':', any XML
-// NameChar or ':' (including Apache custom tags like <C:foo::bar>,
-// <C:foo:1bar>, <C::lead>, and <C:trail:>) is consumed as part of the local
-// tag name so colonEscapeReader can rewrite every extra ':' into a valid NCName.
+// and returns (colons, consumedBytes), scanning all contiguous XML NameChar and
+// ':' bytes up to MaxPropertyDecoderTagBytes+1 so leading-colon default-ns
+// names (e.g. <:foo__svn_esc_c__bar/>) and overlong digit-start/colon-start
+// names are both scanned and bounded before reaching encoding/xml.
 func scanTagColons(afterLT []byte) (int, int) {
 	pos := 0
 	if len(afterLT) > 0 && afterLT[0] == '/' {
 		pos = 1
 	}
-	if pos >= len(afterLT) || !isXMLNameStartChar(afterLT[pos]) {
-		return 0, pos
-	}
-	pos++
-	for pos < len(afterLT) && pos <= MaxPropertyDecoderTagBytes && isXMLTagChar(afterLT[pos]) {
-		pos++
-	}
-	if pos > MaxPropertyDecoderTagBytes {
-		return 0, pos
-	}
-	if pos+1 >= len(afterLT) || afterLT[pos] != ':' || (!isXMLTagChar(afterLT[pos+1]) && afterLT[pos+1] != ':') {
-		return 0, pos
-	}
-	colons := 1
-	pos++
+	colons := 0
 	for pos < len(afterLT) && pos <= MaxPropertyDecoderTagBytes {
 		b := afterLT[pos]
 		if b == ':' {
@@ -227,20 +249,31 @@ func expandedTagExceedsLimit(tag []byte, localStart, limit int) bool {
 
 // tagLocalOffset returns the start offset of the local name within tag (after
 // any leading '/' or '<prefix>:') and whether that local name requires
-// escaping (extra ':' segments or a literal propertyEscapePrefix, including on
-// unprefixed default-namespace tags such as <foo__svn_esc_c__bar xmlns="..."/>).
+// escaping (extra ':' segments, leading-colon default-namespace names such as
+// <:foo__svn_esc_c__bar xmlns="..."/>, or a literal propertyEscapePrefix).
 func tagLocalOffset(tag []byte, colons int) (int, bool) {
-	if len(tag) == 0 || (len(tag) == 1 && tag[0] == '/') {
+	start := 0
+	if len(tag) > 0 && tag[0] == '/' {
+		start = 1
+	}
+	name := tag[start:]
+	if len(name) == 0 {
+		return 0, false
+	}
+	if name[0] == ':' {
+		return start, true
+	}
+	if !isXMLNameStartChar(name[0]) {
 		return 0, false
 	}
 	if colons == 0 {
-		start := 0
-		if tag[0] == '/' {
-			start = 1
-		}
-		return start, bytes.Contains(tag[start:], []byte(propertyEscapePrefix))
+		return start, bytes.Contains(name, []byte(propertyEscapePrefix))
 	}
-	localStart := bytes.IndexByte(tag, ':') + 1
+	firstColon := bytes.IndexByte(name, ':')
+	if firstColon+1 >= len(name) {
+		return 0, false
+	}
+	localStart := start + firstColon + 1
 	if colons >= minMultiplyQualifiedColons {
 		return localStart, true
 	}

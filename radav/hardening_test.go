@@ -188,6 +188,9 @@ func TestRepositoryRelpathAndCredentialRedaction(t *testing.T) {
 		srv.URL + "/repo/trunk#",
 		srv.URL + "/repo#",
 		srv.URL + "/repo?",
+		srv.URL + "/repo%2Ftrunk",
+		srv.URL + "/repo%2ftrunk",
+		srv.URL + "/repo/trunk%2Fsub",
 		srv.URL + "/repoX/trunk",
 	}
 
@@ -330,6 +333,8 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 		srv.URL + "/repo/%2E/sub",
 		srv.URL + "/repo%00bad",
 		srv.URL + "/repo//sub",
+		srv.URL + "/repo%2Ftrunk",
+		srv.URL + "/repo%2ftrunk",
 	} {
 		parsed := mustURL(t, badOpen)
 		if _, _, err := openSession(ctx, parsed, &ra.Callbacks{}); !errors.Is(err, svn.ErrRAIllegalURL) {
@@ -357,6 +362,8 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 		srv.URL + "/repo/%2E/sub",
 		srv.URL + "/repo%00bad",
 		srv.URL + "/repo//sub",
+		srv.URL + "/repo%2Ftrunk",
+		srv.URL + "/repo%2ftrunk",
 	} {
 		if _, _, omitErr := openSession(ctx, mustURL(t, badOmittedRoot), &ra.Callbacks{}); !errors.Is(omitErr, svn.ErrRAIllegalURL) {
 			t.Errorf("omitted SVN-Repository-Root openSession(%q) = %v, want ErrRAIllegalURL", badOmittedRoot, omitErr)
@@ -410,6 +417,8 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 		"/repo/../outside",
 		"../repo",
 		"/repo//trunk",
+		"/repo%2Ftrunk",
+		"/repo%2ftrunk",
 		"/repo%00bad",
 	} {
 		redirectTarget.Store(badRedirect)

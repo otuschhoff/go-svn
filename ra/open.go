@@ -226,16 +226,48 @@ func redactMalformedRest(prefix, rest, raw string) string {
 	return prefix + user + redactedPasswordMask + rest[at+1:]
 }
 
-// SanitizeURL masks any embedded userinfo password via RedactURL and strips
-// query, fragment, and control characters so rejected repository or redirect
-// URLs never expose OAuth/presigned query tokens, fragments, or passwords in
-// error diagnostics.
-func SanitizeURL(raw string) string {
-	redacted := RedactURL(strings.TrimSpace(raw))
-	if idx := strings.IndexAny(redacted, "?#\r\n\x00"); idx >= 0 {
-		redacted = redacted[:idx]
+func redactSplitAuthority(trimmed, beforeQF string) (string, bool) {
+	prefix, rest, hasAuth, malformedScheme := splitURLPrefix(beforeQF)
+	if !hasAuth && !malformedScheme {
+		return "", false
 	}
-	return redacted
+	authPart, _, _ := strings.Cut(rest, "/")
+	if strings.IndexByte(authPart, '@') >= 0 {
+		return "", false
+	}
+	user, _, hasColon := strings.Cut(authPart, ":")
+	if !hasColon {
+		return "", false
+	}
+	_, parseErr := url.Parse(trimmed)
+	if malformedScheme || parseErr != nil || !isSimpleASCIIHostPort(authPart) {
+		return prefix + user + ":xxxxx", true
+	}
+	return "", false
+}
+
+// SanitizeURL masks any embedded userinfo password and strips query, fragment,
+// and control characters so rejected repository or redirect URLs never expose
+// OAuth/presigned query tokens, fragments, or passwords in error diagnostics,
+// even when malformed percent-escapes or unencoded delimiters cause url.Parse
+// to fail.
+//
+// Stripping '?' and '#' before calling RedactURL ensures malformed-URL fallback
+// redaction cannot match an '@' inside query or fragment values (such as
+// "https://alice:pw@host/%zz?token=user@secret").
+func SanitizeURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if idx := strings.IndexAny(trimmed, "\r\n\x00"); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	beforeQF := trimmed
+	if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
+		beforeQF = trimmed[:idx]
+		if masked, ok := redactSplitAuthority(trimmed, beforeQF); ok {
+			return masked
+		}
+	}
+	return RedactURL(beforeQF)
 }
 
 // Open selects a registered factory for rawURL and returns its session and

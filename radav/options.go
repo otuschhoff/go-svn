@@ -112,7 +112,7 @@ func resolveAdvertisedURL(base, reference string) (string, error) {
 		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.SanitizeURL(reference)))
 	}
 	escaped := refURL.EscapedPath()
-	if strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%2F") {
+	if containsEncodedSlash(escaped) {
 		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.SanitizeURL(reference)))
 	}
 	decoded, err := url.PathUnescape(escaped)

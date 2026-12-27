@@ -166,15 +166,22 @@ func (session *Session) URL() string {
 	return session.url
 }
 
+func containsEncodedSlash(escaped string) bool {
+	return strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%2F")
+}
+
 // normalizeURLPath unescapes an HTTP URL path and verifies that the full path
-// (including any repository root prefix) contains no NUL bytes, "." or ".."
-// segments, or empty "//" segments, returning the slash-trimmed "/seg1/seg2"
-// form (or "" for "/" or "").
+// (including any repository root prefix) contains no encoded slashes ("%2f" /
+// "%2F"), NUL bytes, "." or ".." segments, or empty "//" segments, returning
+// the slash-trimmed "/seg1/seg2" form (or "" for "/" or "").
 //
-// Validating both full paths prevents parent/NUL segments from bypassing
-// confinement when an HTTPv1 server omits SVN-Repository-Root on OPTIONS and
-// discovery defaults RepositoryRoot to the session URL itself.
+// Rejecting encoded slashes before unescaping prevents "/repo%2Ftrunk" from
+// passing confinement when proxies or servers interpret "%2F" differently, and
+// validating both full paths closes omitted-SVN-Repository-Root HTTPv1 bypasses.
 func normalizeURLPath(escapedPath string) (string, bool) {
+	if containsEncodedSlash(escapedPath) {
+		return "", false
+	}
 	decoded, err := url.PathUnescape(escapedPath)
 	if err != nil || strings.Contains(decoded, "//") {
 		return "", false
@@ -414,11 +421,6 @@ func extractDirChildName(href, resourceOrigin, parentPath string) (string, bool,
 		}
 	}
 	escaped := parsed.EscapedPath()
-	// Reject percent-encoded slashes ("%2f" / "%2F") without allocating a
-	// lowercased copy so a single path segment cannot decode into multiple segments.
-	if strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%2F") {
-		return "", false, malformed("PROPFIND href contains encoded slash")
-	}
 	hrefPath, ok := normalizeURLPath(escaped)
 	if !ok {
 		return "", false, malformed("invalid PROPFIND href path %q", ra.SanitizeURL(trimmedHref))

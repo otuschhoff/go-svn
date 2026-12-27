@@ -424,7 +424,7 @@ func hasSafeDiscoveryRedirectTarget(rawLocation string, resolved *url.URL) bool 
 	// Inspect the raw Location header too because net/http's ResolveReference
 	// collapses unescaped '..' segments before invoking CheckRedirect.
 	locURL, err := url.Parse(rawLocation)
-	if err != nil {
+	if err != nil || containsEncodedSlash(locURL.EscapedPath()) {
 		return false
 	}
 	decodedLoc, err := url.PathUnescape(locURL.EscapedPath())
