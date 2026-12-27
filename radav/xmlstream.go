@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -58,9 +59,9 @@ func statusError(response *http.Response) *svn.Error {
 	var message string
 	switch response.StatusCode {
 	case http.StatusMovedPermanently:
-		code, message = svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved permanently to '%s'", response.Header.Get("Location"))
+		code, message = svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved permanently to '%s'", sanitizeRelocationURL(response.Header.Get("Location")))
 	case http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
-		code, message = svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved temporarily to '%s'", response.Header.Get("Location"))
+		code, message = svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved temporarily to '%s'", sanitizeRelocationURL(response.Header.Get("Location")))
 	case http.StatusCreated:
 		message = fmt.Sprintf("Path '%s' unexpectedly created", target)
 	case http.StatusNoContent:
@@ -89,6 +90,18 @@ func statusError(response *http.Response) *svn.Error {
 		message = fmt.Sprintf("Unexpected HTTP status %d '%s' on '%s'", response.StatusCode, reason, target)
 	}
 	return &svn.Error{Code: code, Message: message}
+}
+
+// sanitizeRelocationURL redacts any embedded userinfo password and strips
+// query, fragment, and control characters from an HTTP Location header before
+// embedding it in an ErrRADAVRelocated diagnostic so OAuth/presigned query
+// tokens or credentials in rejected redirects are never exposed.
+func sanitizeRelocationURL(raw string) string {
+	redacted := ra.RedactURL(strings.TrimSpace(raw))
+	if idx := strings.IndexAny(redacted, "?#\r\n\x00"); idx >= 0 {
+		redacted = redacted[:idx]
+	}
+	return redacted
 }
 
 func statusReason(response *http.Response) string {

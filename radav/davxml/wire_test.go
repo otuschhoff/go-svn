@@ -343,29 +343,44 @@ func TestColonEscapeReaderChunkSizesAndOutputCap(t *testing.T) {
 		t.Fatalf("small maxOut error = %v, want ErrPropertyXMLTooLarge", capErr)
 	}
 
-	// End-to-end PropertyDecoder cap: ~10.5 MiB input of ":a" segments would
-	// expand past MaxPropertyDecoderOutputBytes (64 MiB) by 7x; PropertyDecoder
-	// must abort with ErrPropertyXMLTooLarge without allocating an 80 MiB buffer.
-	var hostile bytes.Buffer
-	hostile.Grow((11 << 20) + 64)
-	hostile.WriteString(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:a`)
-	const repeats = 5_200_000 // 5.2M * 14 bytes ("__svn_colon__a") > 64 MiB
-	chunk := bytes.Repeat([]byte(":a"), 4096)
-	for rem := repeats; rem > 0; {
-		step := min(rem, 4096)
-		hostile.Write(chunk[:step*2])
-		rem -= step
-	}
-	hostile.WriteString(`/></D:prop>`)
+	// 1) Per-tag expanded length cap (MaxPropertyDecoderTagBytes = 64 KiB):
+	//    both a multiply-qualified tag that expands past 64 KiB and a raw
+	//    single-colon tag exceeding 64 KiB must fail with ErrPropertyTagTooLarge
+	//    before encoding/xml buffers the tag name.
+	var overlongExpanded bytes.Buffer
+	overlongExpanded.WriteString(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:a`)
+	overlongExpanded.Write(bytes.Repeat([]byte(":a"), 5000)) // 10 KiB raw -> ~70 KiB expanded > 64 KiB
+	overlongExpanded.WriteString(`/></D:prop>`)
 	var sink struct{}
+	if err = PropertyDecoder(overlongExpanded.Bytes()).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
+		t.Fatalf("overlong expanded tag = %v, want ErrPropertyTagTooLarge", err)
+	}
+
+	rawOverlongTag := []byte(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:` + strings.Repeat("a", MaxPropertyDecoderTagBytes+16) + `/></D:prop>`)
+	if err = PropertyDecoder(rawOverlongTag).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
+		t.Fatalf("overlong raw tag = %v, want ErrPropertyTagTooLarge", err)
+	}
+
+	// 2) Cumulative stream cap (MaxPropertyDecoderOutputBytes = 64 MiB):
+	//    many valid tags (each ~35 KiB expanded < 64 KiB per tag) whose combined
+	//    expanded stream exceeds 64 MiB must abort with ErrPropertyXMLTooLarge.
+	singleTag := `<C:a` + strings.Repeat(":a", 2500) + `/>` // ~35 KiB expanded (< 64 KiB tag cap)
+	const tagCount = 2000                                   // 2000 * 35 KiB ≈ 70 MiB > 64 MiB stream cap
+	var hostile bytes.Buffer
+	hostile.Grow(len(singleTag)*tagCount + 128)
+	hostile.WriteString(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/">`)
+	for range tagCount {
+		hostile.WriteString(singleTag)
+	}
+	hostile.WriteString(`</D:prop>`)
 	if err = PropertyDecoder(hostile.Bytes()).Decode(&sink); !errors.Is(err, ErrPropertyXMLTooLarge) {
-		t.Fatalf("PropertyDecoder hostile expansion = %v, want ErrPropertyXMLTooLarge", err)
+		t.Fatalf("PropertyDecoder cumulative hostile expansion = %v, want ErrPropertyXMLTooLarge", err)
 	}
 
 	// Regression guard against O(N^2) rescanning on small Read buffers:
-	// a 128 KiB colon-free local segment inside a multiply-qualified tag read
+	// a 32 KiB colon-free local segment inside a multiply-qualified tag read
 	// 1 byte at a time must complete in linear time and match full-buffer output.
-	longSeg := strings.Repeat("x", 128<<10)
+	longSeg := strings.Repeat("x", 32<<10)
 	longTagXML := []byte(`<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:first:` + longSeg + `:last>ok</C:first:` + longSeg + `:last></D:prop>`)
 	oneByteAll, err := io.ReadAll(iotest.OneByteReader(&colonEscapeReader{src: longTagXML, maxOut: MaxPropertyDecoderOutputBytes}))
 	if err != nil {

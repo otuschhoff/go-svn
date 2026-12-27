@@ -358,17 +358,48 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 			t.Errorf("omitted SVN-Repository-Root openSession(%q) = %v, want ErrRAIllegalURL", badOmittedRoot, omitErr)
 		}
 	}
-	// A server advertising '..' or NUL inside SVN-Repository-Root itself must also fail closed.
-	rootHeader.Store("/repo/%2E%2E/outside")
-	if _, _, badRootErr := openSession(ctx, mustURL(t, srv.URL+"/outside/trunk"), &ra.Callbacks{}); !errors.Is(badRootErr, svn.ErrRAIllegalURL) {
-		t.Fatalf("dotdot SVN-Repository-Root openSession = %v, want ErrRAIllegalURL", badRootErr)
+	// A server advertising '..' (escaped or unescaped), '.', '//', '?', '#',
+	// '%2f', or NUL inside SVN-Repository-Root itself must fail closed before
+	// ResolveReference can collapse '..' into '/outside'.
+	for _, badRootHdr := range []string{
+		"/repo/../outside",
+		"/repo/%2E%2E/outside",
+		"/repo/./outside",
+		"/outside?x=1",
+		"/outside?",
+		"/outside#",
+		"/outside//sub",
+		"/outside%2fsub",
+	} {
+		rootHeader.Store(badRootHdr)
+		if _, _, badRootErr := openSession(ctx, mustURL(t, srv.URL+"/outside/trunk"), &ra.Callbacks{}); !errors.Is(badRootErr, svn.ErrRAIllegalURL) {
+			t.Errorf("SVN-Repository-Root=%q openSession = %v, want ErrRAIllegalURL", badRootHdr, badRootErr)
+		}
 	}
 	rootHeader.Store("/repo")
+	// Direct repositoryRelpath must also reject query/fragment/userinfo on RepositoryRoot.
+	for _, badStoredRoot := range []string{
+		srv.URL + "/repo?x=1",
+		srv.URL + "/repo?",
+		srv.URL + "/repo#",
+		strings.Replace(srv.URL, "http://", "http://alice:pw@", 1) + "/repo",
+	} {
+		corruptRootSess := &Session{info: ServerInfo{RepositoryRoot: badStoredRoot}}
+		if _, relErr := corruptRootSess.repositoryRelpath(srv.URL + "/repo/trunk"); !errors.Is(relErr, svn.ErrRAIllegalURL) {
+			t.Errorf("repositoryRelpath with RepositoryRoot=%q = %v, want ErrRAIllegalURL", badStoredRoot, relErr)
+		}
+	}
 
 	// 301 discovery redirects to URLs with '?', '#', '..', '.', '//', or NUL
-	// (escaped or unescaped) must not be followed into a session.
+	// (escaped or unescaped) must not be followed into a session, AND relocation
+	// diagnostics must strip query/fragment secrets and redact userinfo passwords.
+	const redirQuerySecret = "q-s3cr3t-tok"
+	const redirFragSecret = "f-s3cr3t-tok"
+	const redirPassSecret = "p-s3cr3t-pw"
 	for _, badRedirect := range []string{
-		srv.URL + "/repo/trunk?x=1",
+		srv.URL + "/repo/trunk?token=" + redirQuerySecret + "#" + redirFragSecret,
+		"/repo?token=" + redirQuerySecret,
+		"https://alice:" + redirPassSecret + "@other.example/repo?sig=" + redirQuerySecret + "#" + redirFragSecret,
 		srv.URL + "/repo/trunk?",
 		srv.URL + "/repo/trunk#",
 		srv.URL + "/repo/%2E%2E/outside",
@@ -378,9 +409,22 @@ func TestOpenSessionAnchorValidationAndRelativeStubTrailingSlash(t *testing.T) {
 		"/repo%00bad",
 	} {
 		redirectTarget.Store(badRedirect)
-		if _, _, redirErr := openSession(ctx, mustURL(t, srv.URL+"/redirect-me"), &ra.Callbacks{}); !errors.Is(redirErr, svn.ErrRADAVRelocated) {
+		_, _, redirErr := openSession(ctx, mustURL(t, srv.URL+"/redirect-me"), &ra.Callbacks{})
+		if !errors.Is(redirErr, svn.ErrRADAVRelocated) {
 			t.Errorf("redirect to %q = %v, want ErrRADAVRelocated", badRedirect, redirErr)
 		}
+		if redirErr != nil && (strings.Contains(redirErr.Error(), redirQuerySecret) || strings.Contains(redirErr.Error(), redirFragSecret) || strings.Contains(redirErr.Error(), redirPassSecret)) {
+			t.Errorf("redirect to %q leaked secret in error: %v", badRedirect, redirErr)
+		}
+	}
+	// Temporary redirects (302/307) in statusError must also sanitize Location.
+	tempResp := &http.Response{
+		StatusCode: http.StatusTemporaryRedirect,
+		Header:     http.Header{"Location": []string{"https://alice:" + redirPassSecret + "@other.example/moved?token=" + redirQuerySecret + "#" + redirFragSecret}},
+	}
+	tempErr := statusError(tempResp)
+	if tempErr.Code != svn.ErrRADAVRelocated || strings.Contains(tempErr.Message, redirPassSecret) || strings.Contains(tempErr.Message, redirQuerySecret) || strings.Contains(tempErr.Message, redirFragSecret) || !strings.Contains(tempErr.Message, "https://alice:xxxxx@other.example/moved") {
+		t.Fatalf("temporary redirect statusError = %q", tempErr.Message)
 	}
 	// Whereas a clean 301 discovery redirect ("/redirect-me" -> "/repo/") still succeeds!
 	redirectTarget.Store("/repo/")

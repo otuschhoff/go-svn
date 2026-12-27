@@ -58,7 +58,7 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 	if root == "" {
 		root = corrected
 	}
-	info.RepositoryRoot, err = resolveURL(corrected, root)
+	info.RepositoryRoot, err = resolveAdvertisedURL(corrected, root)
 	if err != nil {
 		return ServerInfo{}, corrected, err
 	}
@@ -91,13 +91,35 @@ func (info *ServerInfo) resolveStubs(corrected string) error {
 		if *stub == "" {
 			continue
 		}
-		resolved, stubErr := resolveURL(corrected, *stub)
+		resolved, stubErr := resolveAdvertisedURL(corrected, *stub)
 		if stubErr != nil {
 			return stubErr
 		}
 		*stub = resolved
 	}
 	return nil
+}
+
+// resolveAdvertisedURL validates a raw OPTIONS-advertised repository root or
+// stub reference before RFC 3986 ResolveReference can collapse ".." segments,
+// rejecting query/fragment delimiters, encoded slashes, ".", "..", "//", and NUL.
+func resolveAdvertisedURL(base, reference string) (string, error) {
+	if strings.ContainsAny(reference, "?#") {
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.RedactURL(reference)))
+	}
+	refURL, err := url.Parse(reference)
+	if err != nil || refURL.Opaque != "" || refURL.User != nil || refURL.ForceQuery || refURL.RawQuery != "" || refURL.Fragment != "" {
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.RedactURL(reference)))
+	}
+	escaped := refURL.EscapedPath()
+	if strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%2F") {
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.RedactURL(reference)))
+	}
+	decoded, err := url.PathUnescape(escaped)
+	if err != nil || strings.Contains(decoded, "//") || !isSafeCanonicalRelpath(strings.Trim(decoded, "/")) {
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", ra.RedactURL(reference)))
+	}
+	return resolveURL(base, reference)
 }
 
 func advertisedCapabilities(headers []string) map[ra.Capability]bool {

@@ -195,14 +195,17 @@ func illegalRepositoryURL(rawURL string) error {
 }
 
 func (session *Session) repositoryRelpath(rawURL string) (string, error) {
-	// Reject raw '?' or '#' on the unparsed URL too because url.Parse drops a
+	// Reject raw '?' or '#' on both unparsed URLs because url.Parse drops a
 	// trailing empty '#' and leaves RawQuery empty on a trailing bare '?'.
-	if strings.ContainsAny(rawURL, "?#") {
+	if strings.ContainsAny(rawURL, "?#") || strings.ContainsAny(session.info.RepositoryRoot, "?#") {
 		return "", illegalRepositoryURL(rawURL)
 	}
 	parsed, err := url.Parse(rawURL)
 	root, rootErr := url.Parse(session.info.RepositoryRoot)
-	if err != nil || rootErr != nil || canonicalOrigin(parsed) == "" || canonicalOrigin(parsed) != canonicalOrigin(root) || parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if err != nil || rootErr != nil ||
+		canonicalOrigin(parsed) == "" || canonicalOrigin(parsed) != canonicalOrigin(root) ||
+		parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		root.User != nil || root.ForceQuery || root.RawQuery != "" || root.Fragment != "" {
 		return "", illegalRepositoryURL(rawURL)
 	}
 	trimmedRoot, rootOK := normalizeURLPath(root.EscapedPath())

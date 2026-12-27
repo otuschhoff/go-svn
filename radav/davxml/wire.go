@@ -91,11 +91,22 @@ const (
 	// (each extra ':' expands to 13 bytes), preventing memory or CPU amplification
 	// from hostile ":a:a:..." metadata payloads while matching radav's 64 MiB cap.
 	MaxPropertyDecoderOutputBytes = 64 << 20
+
+	// MaxPropertyDecoderTagBytes bounds the raw and expanded length of any single
+	// XML start or end tag name accepted by PropertyDecoder (64 KiB) so
+	// encoding/xml never buffers multi-megabyte tag names in memory.
+	MaxPropertyDecoderTagBytes = 64 << 10
 )
 
-// ErrPropertyXMLTooLarge reports that rewriting multiply-qualified XML property
-// tags exceeded MaxPropertyDecoderOutputBytes.
-var ErrPropertyXMLTooLarge = errors.New("davxml: escaped property XML exceeds maximum size")
+var (
+	// ErrPropertyXMLTooLarge reports that rewriting multiply-qualified XML
+	// property tags exceeded MaxPropertyDecoderOutputBytes.
+	ErrPropertyXMLTooLarge = errors.New("davxml: escaped property XML exceeds maximum size")
+
+	// ErrPropertyTagTooLarge reports that a single raw or expanded XML element
+	// tag name exceeded MaxPropertyDecoderTagBytes.
+	ErrPropertyTagTooLarge = errors.New("davxml: property XML tag exceeds maximum length")
+)
 
 // isXMLNameStartChar accepts ASCII XML NameStartChar bytes plus all multi-byte
 // UTF-8 bytes (>= 0x80) so Unicode namespace prefixes (e.g. <é:...>) and local
@@ -159,15 +170,18 @@ func scanTagColons(afterLT []byte) (int, int) {
 		return 0, pos
 	}
 	pos++
-	for pos < len(afterLT) && isXMLTagChar(afterLT[pos]) {
+	for pos < len(afterLT) && pos <= MaxPropertyDecoderTagBytes && isXMLTagChar(afterLT[pos]) {
 		pos++
+	}
+	if pos > MaxPropertyDecoderTagBytes {
+		return 0, pos
 	}
 	if pos+1 >= len(afterLT) || afterLT[pos] != ':' || (!isXMLTagChar(afterLT[pos+1]) && afterLT[pos+1] != ':') {
 		return 0, pos
 	}
 	colons := 1
 	pos++
-	for pos < len(afterLT) {
+	for pos < len(afterLT) && pos <= MaxPropertyDecoderTagBytes {
 		b := afterLT[pos]
 		if b == ':' {
 			colons++
@@ -180,6 +194,35 @@ func scanTagColons(afterLT []byte) (int, int) {
 		pos++
 	}
 	return colons, pos
+}
+
+func expandedTagExceedsLimit(tag []byte, localStart, limit int) bool {
+	if len(tag) > limit {
+		return true
+	}
+	expanded := localStart
+	rem := tag[localStart:]
+	for len(rem) > 0 {
+		switch {
+		case rem[0] == ':':
+			expanded += len(propertyColonReplacement)
+			rem = rem[1:]
+		case bytes.HasPrefix(rem, []byte(propertyEscapePrefix)):
+			expanded += len(propertyPrefixReplacement)
+			rem = rem[len(propertyEscapePrefix):]
+		default:
+			step := len(rem)
+			if stop := bytes.IndexAny(rem[1:], ":_"); stop >= 0 {
+				step = 1 + stop
+			}
+			expanded += step
+			rem = rem[step:]
+		}
+		if expanded > limit {
+			return true
+		}
+	}
+	return false
 }
 
 // tagLocalOffset returns the start offset of the local name within tag (after
@@ -205,9 +248,10 @@ func tagLocalOffset(tag []byte, colons int) (int, bool) {
 }
 
 // hasTagNeedingEscape reports whether body contains an XML element tag whose
-// local part has extra colons (e.g. <C:matrix:root>) or a literal
-// propertyEscapePrefix marker (prefixed or unprefixed), skipping comments and
-// CDATA sections and avoiding allocations on standard DAV XML payloads.
+// local part has extra colons (e.g. <C:matrix:root>), a literal
+// propertyEscapePrefix marker (prefixed or unprefixed), or an overlong tag
+// exceeding MaxPropertyDecoderTagBytes, skipping comments and CDATA sections
+// and avoiding allocations on standard DAV XML payloads.
 func hasTagNeedingEscape(body []byte) bool {
 	for len(body) > 0 {
 		lt := bytes.IndexByte(body, '<')
@@ -220,6 +264,9 @@ func hasTagNeedingEscape(body []byte) bool {
 			continue
 		}
 		colons, n := scanTagColons(body)
+		if n > MaxPropertyDecoderTagBytes {
+			return true
+		}
 		if _, needs := tagLocalOffset(body[:n], colons); needs {
 			return true
 		}
@@ -230,8 +277,9 @@ func hasTagNeedingEscape(body []byte) bool {
 
 // colonEscapeReader streams XML while reversibly rewriting extra colons (":" ->
 // "__svn_esc_c__") and literal escape prefixes ("__svn_esc" -> "__svn_esc_e__")
-// in element local names with O(1) memory and a hard output byte ceiling
-// (maxOut), leaving comments, CDATA, PIs, and element text intact.
+// in element local names with O(1) memory, per-tag expanded length enforcement
+// (maxTag), and a hard output byte ceiling (maxOut), leaving comments, CDATA,
+// PIs, and element text intact.
 type colonEscapeReader struct {
 	src         []byte
 	passthrough int
@@ -239,6 +287,8 @@ type colonEscapeReader struct {
 	pending     string
 	emitted     int64
 	maxOut      int64
+	maxTag      int
+	err         error
 }
 
 func (r *colonEscapeReader) emitBytes(dst, chunk []byte) (int, error) {
@@ -303,10 +353,22 @@ func (r *colonEscapeReader) advanceState() {
 		return
 	}
 	colons, n := scanTagColons(afterLT)
+	maxTag := r.maxTag
+	if maxTag <= 0 {
+		maxTag = MaxPropertyDecoderTagBytes
+	}
+	if n > maxTag {
+		r.err = ErrPropertyTagTooLarge
+		return
+	}
 	tag := afterLT[:n]
 	localStart, needs := tagLocalOffset(tag, colons)
 	if !needs {
 		r.passthrough = 1 + n
+		return
+	}
+	if expandedTagExceedsLimit(tag, localStart, maxTag) {
+		r.err = ErrPropertyTagTooLarge
 		return
 	}
 	r.passthrough = 1 + localStart
@@ -320,6 +382,8 @@ func (r *colonEscapeReader) Read(p []byte) (int, error) {
 	written := 0
 	for written < len(p) {
 		switch {
+		case r.err != nil:
+			return written, r.err
 		case r.pending != "":
 			copied, err := r.emitBytes(p[written:], []byte(r.pending))
 			r.pending = r.pending[copied:]
