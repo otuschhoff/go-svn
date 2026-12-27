@@ -243,6 +243,98 @@ func TestRequestSanitizesURLBeforeDialErrors(t *testing.T) {
 		t.Fatalf("syscall.ECONNREFUSED cause lost: %v", err)
 	}
 	assertNoSecretInChain(t, "ECONNREFUSED", err)
+
+	// 3) Caller-supplied RoundTripper returning *svn.Error whose Child wraps a
+	//    *url.Error (including via svn.Trace) must clone the *svn.Error, retain
+	//    its svn.Code and typed network cause, and sanitize all nested URLs
+	//    without mutating the caller's original error structs.
+	origChildURL := "http://proxyuser:" + proxySecret + "@proxy.example.test:8080?sig=" + querySecret + "#" + fragSecret
+	origInnerURLErr := &url.Error{
+		Op:  "proxyconnect",
+		URL: origChildURL,
+		Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+	}
+	origSVNErr := svn.Trace(svn.Wrap(svn.ErrAuthnNoProvider, "", origInnerURLErr))
+	svnWrapTransport := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, origSVNErr
+	})}}
+	resp, err = svnWrapTransport.request(t.Context(), http.MethodGet, rawHref, nil, nil)
+	drainAndClose(resp)
+	if !errors.Is(err, svn.ErrAuthnNoProvider) || !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("wrapped *svn.Error lost code or ECONNREFUSED: %v", err)
+	}
+	assertNoSecretInChain(t, "svn.Wrap(*url.Error)", err)
+	if origInnerURLErr.URL != origChildURL {
+		t.Fatal("sanitizeSVNError mutated caller-owned *url.Error in place")
+	}
+
+	// Uncomparable error inside *svn.Error (e.g. errors.Join) must never panic.
+	joinSVNErr := svn.Wrap(svn.ErrAuthnNoProvider, "joined", errors.Join(errors.New("e1"), errors.New("e2")))
+	joinTransport := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, joinSVNErr
+	})}}
+	resp, err = joinTransport.request(t.Context(), http.MethodGet, rawHref, nil, nil)
+	drainAndClose(resp)
+	if !errors.Is(err, svn.ErrAuthnNoProvider) {
+		t.Fatalf("joined *svn.Error = %v, want ErrAuthnNoProvider", err)
+	}
+	assertNoSecretInChain(t, "svn.Wrap(errors.Join)", err)
+
+	// 4) Deep *url.Error chains beyond maxSanitizedErrorDepth (e.g. 12 layers and
+	//    80 layers, as well as nil-leaf chains) must never expose trailing
+	//    URL-bearing causes in Error() or errors.Unwrap while retaining typed
+	//    network errors within maxTailUnwrapSteps.
+	const tailSecret = "deep-tail-layer11-s3cr3t"
+	buildDeepURLChain := func(layers int, leaf error) error {
+		cur := leaf
+		for i := layers - 1; i >= 0; i-- {
+			cur = &url.Error{
+				Op:  "Get",
+				URL: "https://user:" + tailSecret + "@hop.example.test/p?tok=" + querySecret + "#" + fragSecret,
+				Err: cur,
+			}
+		}
+		return cur
+	}
+
+	deep12 := buildDeepURLChain(12, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+	deep12Transport := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, deep12
+	})}}
+	resp, err = deep12Transport.request(t.Context(), http.MethodGet, rawHref, nil, nil)
+	drainAndClose(resp)
+	if err == nil || errors.Is(err, svn.ErrRADAVRequestFailed) || !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("12-layer *url.Error chain lost APR dial error or ECONNREFUSED: %v", err)
+	}
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if strings.Contains(cur.Error(), tailSecret) {
+			t.Fatalf("12-layer *url.Error chain leaked tail secret in %T: %v", cur, cur)
+		}
+	}
+	assertNoSecretInChain(t, "12-layer *url.Error", err)
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"80-layer", buildDeepURLChain(80, syscall.ECONNREFUSED)},
+		{"12-layer-nil-leaf", buildDeepURLChain(12, nil)},
+	} {
+		deepTr := &transport{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, tc.err
+		})}}
+		resp, err = deepTr.request(t.Context(), http.MethodGet, rawHref, nil, nil)
+		drainAndClose(resp)
+		if !errors.Is(err, svn.ErrRADAVRequestFailed) || strings.Contains(err.Error(), "%!s(<nil>)") {
+			t.Fatalf("%s error = %v, want clean ErrRADAVRequestFailed", tc.name, err)
+		}
+		for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+			if strings.Contains(cur.Error(), tailSecret) {
+				t.Fatalf("%s leaked tail secret in %T: %v", tc.name, cur, cur)
+			}
+		}
+		assertNoSecretInChain(t, tc.name, err)
+	}
 }
 
 func TestCustomDefaultTransport(t *testing.T) {

@@ -430,25 +430,42 @@ func TestColonEscapeReaderChunkSizesAndOutputCap(t *testing.T) {
 	}
 
 	// Quoted '>' / '<!--', nested '<!-- ... -->' comments with unclosed quotes
-	// or '<'/'>' inside <!DOCTYPE ... [...]>, and nested <!ENTITY ...>
-	// declarations must all match encoding/xml's Directive scanner without
-	// desynchronizing subsequent literal-marker or overlong tags.
-	doctypePrefix := `<!DOCTYPE prop [<!-- ' --> <!-- " > < --> <!ENTITY x "> <!--"> <!ENTITY y '> <!--'>]>`
-	doctypeValid := []byte(doctypePrefix + `<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:foo__svn_esc_c__bar>lit</C:foo__svn_esc_c__bar><C:foo:bar>col</C:foo:bar></D:prop>`)
-	var doctypeDoc struct {
-		Items []struct {
-			XMLName xml.Name
-			Text    string `xml:",chardata"`
-		} `xml:",any"`
-	}
-	if err = PropertyDecoder(doctypeValid).Decode(&doctypeDoc); err != nil || len(doctypeDoc.Items) != 2 ||
-		PropertyName(doctypeDoc.Items[0].XMLName) != "foo__svn_esc_c__bar" ||
-		PropertyName(doctypeDoc.Items[1].XMLName) != "foo:bar" {
-		t.Fatalf("DOCTYPE quoted/nested decode err=%v items=%+v", err, doctypeDoc.Items)
-	}
-	doctypeOverlong := []byte(doctypePrefix + `<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:` + strings.Repeat("a", MaxPropertyDecoderTagBytes+16) + `/></D:prop>`)
-	if err = PropertyDecoder(doctypeOverlong).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
-		t.Fatalf("overlong tag after DOCTYPE = %v, want ErrPropertyTagTooLarge", err)
+	// or '<'/'>' inside <!DOCTYPE ... [...]>, nested <!ENTITY ...> declarations,
+	// and directives whose first byte after '!' is verbatim ('<!">', "<!'>",
+	// '<!<>', '<!>>', '<!<!-- -->>') must all match encoding/xml's Directive
+	// scanner without desynchronizing subsequent literal-marker or overlong tags.
+	for _, directivePrefix := range []string{
+		`<!DOCTYPE prop [<!-- ' --> <!-- " > < --> <!ENTITY x "> <!--"> <!ENTITY y '> <!--'>]>`,
+		`<!">`,
+		`<!'>`,
+		`<!<>`,
+		`<!>>`,
+		`<!<!-- -->>`,
+	} {
+		directiveValid := []byte(directivePrefix + `<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:foo__svn_esc_c__bar>lit</C:foo__svn_esc_c__bar><C:foo:bar>col</C:foo:bar></D:prop>`)
+		for _, mode := range []string{"direct", "one-byte"} {
+			var dec *xml.Decoder
+			if mode == "direct" {
+				dec = PropertyDecoder(directiveValid)
+			} else {
+				dec = xml.NewDecoder(iotest.OneByteReader(&colonEscapeReader{src: directiveValid, maxOut: MaxPropertyDecoderOutputBytes}))
+			}
+			var directiveDoc struct {
+				Items []struct {
+					XMLName xml.Name
+					Text    string `xml:",chardata"`
+				} `xml:",any"`
+			}
+			if err = dec.Decode(&directiveDoc); err != nil || len(directiveDoc.Items) != 2 ||
+				PropertyName(directiveDoc.Items[0].XMLName) != "foo__svn_esc_c__bar" ||
+				PropertyName(directiveDoc.Items[1].XMLName) != "foo:bar" {
+				t.Fatalf("%s directive %q decode err=%v items=%+v", mode, directivePrefix, err, directiveDoc.Items)
+			}
+		}
+		directiveOverlong := []byte(directivePrefix + `<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><C:` + strings.Repeat("a", MaxPropertyDecoderTagBytes+16) + `/></D:prop>`)
+		if err = PropertyDecoder(directiveOverlong).Decode(&sink); !errors.Is(err, ErrPropertyTagTooLarge) {
+			t.Fatalf("overlong tag after directive %q = %v, want ErrPropertyTagTooLarge", directivePrefix, err)
+		}
 	}
 
 	// 2) Cumulative stream cap (MaxPropertyDecoderOutputBytes = 64 MiB):

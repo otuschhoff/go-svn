@@ -557,42 +557,91 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	return response, nil
 }
 
-const maxNestedURLErrors = 8
+const (
+	maxSanitizedErrorDepth = 8
+	maxTailUnwrapSteps     = 64
+)
+
+var errTruncatedURLErrorChain = errors.New("nested URL error chain truncated")
 
 func wrapClientDoError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if redirect, ok := errors.AsType[*svn.Error](err); ok {
-		return redirect
+	if svnErr, ok := errors.AsType[*svn.Error](err); ok {
+		return sanitizeSVNError(svnErr)
 	}
 	if locErr := sanitizeLocationParseError(err); locErr != nil {
 		return locErr
 	}
-	if urlErr, ok := errors.AsType[*url.Error](err); ok {
-		err = sanitizeURLError(urlErr)
-	}
+	err = sanitizeErrorChain(err, 0)
 	if dialErr := ra.DialError(err, "Error running context", "nodename nor servname provided, or not known"); dialErr != nil {
 		return dialErr
 	}
 	return svn.Wrap(svn.ErrRADAVRequestFailed, "", err)
 }
 
-func sanitizeURLError(urlErr *url.Error) error {
-	sanitized := *urlErr
-	sanitized.URL = ra.SanitizeURL(urlErr.URL)
-	cur := &sanitized
-	for range maxNestedURLErrors {
-		nested, ok := errors.AsType[*url.Error](cur.Err)
-		if !ok {
-			break
-		}
-		next := *nested
-		next.URL = ra.SanitizeURL(nested.URL)
-		cur.Err = &next
-		cur = &next
+func sanitizeSVNError(svnErr *svn.Error) error {
+	if svnErr == nil || svnErr.Child == nil {
+		return svnErr
 	}
-	return &sanitized
+	if _, hasURL := errors.AsType[*url.Error](svnErr.Child); !hasURL && sanitizeLocationParseError(svnErr.Child) == nil {
+		return svnErr
+	}
+	cloned := *svnErr
+	cloned.Child = sanitizeErrorChain(svnErr.Child, 1)
+	return &cloned
+}
+
+func stripURLErrorsFromTail(err error) error {
+	cur := err
+	for range maxTailUnwrapSteps {
+		if cur == nil {
+			return errTruncatedURLErrorChain
+		}
+		if locErr := sanitizeLocationParseError(cur); locErr != nil {
+			return locErr
+		}
+		innerURL, ok := errors.AsType[*url.Error](cur)
+		if !ok {
+			return cur
+		}
+		cur = innerURL.Err
+	}
+	return errTruncatedURLErrorChain
+}
+
+func sanitizeErrorChain(err error, depth int) error {
+	if err == nil {
+		return nil
+	}
+	if locErr := sanitizeLocationParseError(err); locErr != nil {
+		return locErr
+	}
+	if _, hasURL := errors.AsType[*url.Error](err); !hasURL {
+		return err
+	}
+	if depth >= maxSanitizedErrorDepth {
+		return stripURLErrorsFromTail(err)
+	}
+	if svnErr, ok := err.(*svn.Error); ok { //nolint:errorlint // inspecting current node in bounded unwrap chain
+		cloned := *svnErr
+		cloned.Child = sanitizeErrorChain(svnErr.Child, depth+1)
+		return &cloned
+	}
+	if urlErr, ok := err.(*url.Error); ok { //nolint:errorlint // inspecting current node in bounded unwrap chain
+		cloned := *urlErr
+		cloned.URL = ra.SanitizeURL(urlErr.URL)
+		cloned.Err = sanitizeErrorChain(urlErr.Err, depth+1)
+		return &cloned
+	}
+	if innerSVN, ok := errors.AsType[*svn.Error](err); ok {
+		return sanitizeErrorChain(innerSVN, depth+1)
+	}
+	if innerURL, ok := errors.AsType[*url.Error](err); ok {
+		return sanitizeErrorChain(innerURL, depth+1)
+	}
+	return errTruncatedURLErrorChain
 }
 
 const locationParseErrPrefix = "failed to parse Location header "

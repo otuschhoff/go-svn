@@ -438,3 +438,91 @@ func TestAbortEditDeletesTxnOnCanceledContext(t *testing.T) {
 		t.Fatal("expected DELETE transaction request even with canceled context")
 	}
 }
+
+func TestCreateTransactionValidatesSingleSegmentTxnNames(t *testing.T) {
+	t.Parallel()
+	var (
+		txnHeaderName atomic.Value
+		txnHeaderVal  atomic.Value
+		outOfBoundsOp atomic.Int64
+	)
+	txnHeaderName.Store(headerSVNTxnName)
+	txnHeaderVal.Store("")
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch {
+		case request.Method == http.MethodOptions:
+			setHTTPv2Headers(writer.Header(), false)
+			writer.Header().Set("SVN-VTxn-Root-Stub", "/repo/!svn/vtxr")
+			writer.Header().Set("SVN-VTxn-Stub", "/repo/!svn/vtxn")
+		case request.Method == http.MethodPost && request.URL.Path == "/repo/!svn/me":
+			writer.Header().Set(txnHeaderName.Load().(string), txnHeaderVal.Load().(string))
+			writer.WriteHeader(http.StatusCreated)
+		case strings.HasPrefix(request.URL.Path, "/repo/!svn/txn/valid-") || strings.HasPrefix(request.URL.Path, "/repo/!svn/vtxn/valid-"):
+			if request.Method == "PROPPATCH" {
+				writer.Header().Set("Content-Type", contentXML)
+				writer.WriteHeader(http.StatusMultiStatus)
+				_, _ = writer.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/repo/!svn/txn/valid</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`))
+				return
+			}
+			writer.WriteHeader(http.StatusNoContent)
+		default:
+			outOfBoundsOp.Add(1)
+			writer.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+
+	for _, rawBad := range []string{"", ".", "..", "../../x", "1-1/../../x", "a/b", "/1-1", "1-1/", "1-1\x00bad", "1-1\nbad", "1-1\rbad", "1-1\x7fbad", "1-1\x07bad"} {
+		if isValidTxnSegment(rawBad) {
+			t.Fatalf("isValidTxnSegment(%q) = true, want false", rawBad)
+		}
+	}
+
+	session := openTestSession(t, server.URL+"/repo")
+	for _, hdr := range []string{headerSVNTxnName, headerSVNVTxnName} {
+		txnHeaderName.Store(hdr)
+		for _, bad := range []string{
+			"",
+			".",
+			"..",
+			"../../x",
+			"1-1/../../x",
+			"a/b",
+			"/1-1",
+			"1-1/",
+			"1\t1",
+		} {
+			txnHeaderVal.Store(bad)
+			editor, err := session.GetCommitEditor(t.Context(), svn.Props{"svn:log": []byte("msg")}, nil, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, openErr := editor.OpenRoot(t.Context(), 0); !errors.Is(openErr, svn.ErrRADAVMalformedData) {
+				t.Fatalf("%s=%q OpenRoot err = %v, want ErrRADAVMalformedData", hdr, bad, openErr)
+			}
+			if abortErr := editor.AbortEdit(t.Context()); abortErr != nil {
+				t.Fatalf("%s=%q AbortEdit err = %v", hdr, bad, abortErr)
+			}
+			if outOfBoundsOp.Load() != 0 {
+				t.Fatalf("%s=%q issued %d out-of-bounds write/cleanup requests", hdr, bad, outOfBoundsOp.Load())
+			}
+		}
+
+		// Valid single-segment transaction names (including UUID-style VTxn IDs) must succeed.
+		txnHeaderVal.Store("valid-550e8400-e29b-41d4-a716-446655440000")
+		editor, err := session.GetCommitEditor(t.Context(), svn.Props{"svn:log": []byte("msg")}, nil, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, openErr := editor.OpenRoot(t.Context(), 0); openErr != nil {
+			t.Fatalf("%s valid segment OpenRoot failed: %v", hdr, openErr)
+		}
+		if abortErr := editor.AbortEdit(t.Context()); abortErr != nil {
+			t.Fatalf("%s valid segment AbortEdit failed: %v", hdr, abortErr)
+		}
+		if outOfBoundsOp.Load() != 0 {
+			t.Fatalf("%s valid segment hit unexpected path", hdr)
+		}
+	}
+}

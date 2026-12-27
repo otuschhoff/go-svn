@@ -196,7 +196,7 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 		transactionName = response.Header.Get(headerSVNVTxnName)
 		rootStub, txnStub = editor.session.info.VTxnRootStub, editor.session.info.VTxnStub
 	}
-	if transactionName == "" || rootStub == "" || txnStub == "" {
+	if !isValidTxnSegment(transactionName) || rootStub == "" || txnStub == "" {
 		return malformed("POST did not return usable transaction information")
 	}
 	txnRoot, err := resolveURL(editor.session.stubBase(), rootStub)
@@ -220,6 +220,24 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+const asciiDEL = 0x7f
+
+// isValidTxnSegment reports whether seg is a single non-empty canonical URI
+// path segment free of '/', '.', '..', NUL, and ASCII control characters so an
+// untrusted SVN-Txn-Name or SVN-VTxn-Name response header can never escape the
+// advertised transaction collection via path.Join.
+func isValidTxnSegment(seg string) bool {
+	if seg == "" || strings.Contains(seg, "/") || !isSafeCanonicalRelpath(seg) {
+		return false
+	}
+	for i := range len(seg) {
+		if seg[i] < ' ' || seg[i] == asciiDEL {
+			return false
+		}
+	}
+	return true
 }
 
 func (session *Session) sessionAnchor() (string, error) {
