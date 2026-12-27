@@ -18,16 +18,30 @@ func TestApacheGroupFileContinuationsQuotesMergingAndNULRejection(t *testing.T) 
 	dir := t.TempDir()
 	groupFile := filepath.Join(dir, "groups")
 
+	// Test all 4 Apache httpd ap_cfg_getline_core / ap_getword_conf invariants:
+	// 1. A '#' comment line ending with '\' continues onto the next physical line,
+	//    commenting out the continued line ("devs: mallory_from_comment_cont").
+	// 2. Continued lines concatenate without inserting synthetic whitespace
+	//    ("spl\" + "\n" + "ituser" -> "splituser", NOT "spl" and "ituser").
+	// 3. Even-backslash line endings ("double_bs: lead\\" + "\n" + " next") still
+	//    continue (stripping only the single final '\'), whereas a trailing '\' at
+	//    EOF without a newline ("eof_no_nl: literal\\") is preserved verbatim.
+	// 4. Backslashes before characters other than '\' or the active quote are
+	//    preserved ("\"DOMAIN\\alice\"", "'DOMAIN\\bob'", "'o\\'connor'").
 	content := strings.Join([]string{
-		"# comment with trailing backslash \\",
-		"devs: alice \\",
-		"  bob \"charlie smith\" \"d\\\"quote\"",
+		"# disabled \\",
+		"devs: mallory_from_comment_cont",
+		"devs: spl\\",
+		"ituser \\",
+		"  bob \"charlie smith\" \"d\\\"quote\" \"DOMAIN\\alice\" 'DOMAIN\\bob' 'o\\'connor' unquoted\\\\bs",
 		"devs: dave\r",
+		"double_bs: lead\\\\",
+		" next",
 		"   ",
 		"no_colon_line",
 		": empty_group_name",
-		"trailing_cont: eve \\",
-	}, "\n")
+		"eof_no_nl: literal\\",
+	}, "\n") // Note: no trailing '\n' after "eof_no_nl: literal\"!
 	if err := os.WriteFile(groupFile, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -36,13 +50,26 @@ func TestApacheGroupFileContinuationsQuotesMergingAndNULRejection(t *testing.T) 
 	if err != nil {
 		t.Fatalf("loadParsedGroupFile: %v", err)
 	}
-	for _, want := range []string{"alice", "bob", "charlie smith", `d"quote`, "dave"} {
+	for _, want := range []string{
+		"splituser", "bob", "charlie smith", `d"quote`,
+		`DOMAIN\alice`, `DOMAIN\bob`, `o'connor`, `unquoted\bs`, "dave",
+	} {
 		if _, ok := groups["devs"][want]; !ok {
 			t.Fatalf("missing member %q in devs: %#v", want, groups["devs"])
 		}
 	}
-	if _, ok := groups["trailing_cont"]["eve"]; !ok {
-		t.Fatalf("missing member eve in trailing_cont: %#v", groups["trailing_cont"])
+	for _, unwanted := range []string{"mallory_from_comment_cont", "spl", "ituser"} {
+		if _, bad := groups["devs"][unwanted]; bad {
+			t.Fatalf("unintended member %q granted in devs: %#v", unwanted, groups["devs"])
+		}
+	}
+	for _, want := range []string{`lead\`, "next"} {
+		if _, ok := groups["double_bs"][want]; !ok {
+			t.Fatalf("missing member %q in double_bs: %#v", want, groups["double_bs"])
+		}
+	}
+	if _, ok := groups["eof_no_nl"][`literal\`]; !ok {
+		t.Fatalf("EOF backslash without newline not preserved: %#v", groups["eof_no_nl"])
 	}
 	if _, hasEmpty := groups[""]; hasEmpty {
 		t.Fatal("empty group name unexpectedly accepted")

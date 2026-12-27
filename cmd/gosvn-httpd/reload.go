@@ -40,10 +40,37 @@ func readBoundedRawFile(filePath string) ([]byte, error) {
 	return data, nil
 }
 
+func isAPRSpace(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', '\v', '\f':
+		return true
+	default:
+		return false
+	}
+}
+
+func trimAPRSpace(b []byte) []byte {
+	start := 0
+	for start < len(b) && isAPRSpace(b[start]) {
+		start++
+	}
+	end := len(b)
+	for end > start && isAPRSpace(b[end-1]) {
+		end--
+	}
+	return b[start:end]
+}
+
 // parseApacheGroupBytes parses an Apache mod_authz_groupfile AuthGroupFile per
-// httpd's ap_cfg_getline / ap_getword_conf rules: '#' comment lines, trailing
-// '\' line continuations, multiple lines merging into the same group,
-// whitespace-delimited and double-quoted member tokens, and NUL-byte rejection.
+// httpd's ap_varbuf_cfg_getline / ap_getword / ap_getword_conf rules
+// (server/util.c, modules/aaa/mod_authz_groupfile.c):
+//   - physical lines ending with '\' immediately before LF/CRLF concatenate
+//     directly onto the next line without inserting whitespace (EOF without LF
+//     preserves a trailing '\');
+//   - '#' comments and empty lines are filtered after continuation folding;
+//   - tokens support '...' and "..." quoting and unescape only '\\' and the
+//     active quote character (preserving e.g. "DOMAIN\alice");
+//   - NUL bytes are rejected.
 func parseApacheGroupBytes(data []byte) (map[string]map[string]struct{}, int, error) {
 	if bytes.IndexByte(data, 0) >= 0 {
 		return nil, 0, errors.New("NUL byte in group file")
@@ -66,25 +93,21 @@ func foldGroupContinuations(data []byte) [][]byte {
 	var logical [][]byte
 	var current []byte
 	for raw := range bytes.Lines(data) {
-		line := bytes.TrimRight(raw, "\r\n")
-		if len(current) == 0 {
-			trimmedLead := bytes.TrimLeft(line, " \t")
-			if len(trimmedLead) == 0 || trimmedLead[0] == '#' {
+		endedWithLF := len(raw) > 0 && raw[len(raw)-1] == '\n'
+		line := raw
+		if endedWithLF {
+			line = line[:len(line)-1]
+			if len(line) > 0 && line[len(line)-1] == '\r' {
+				line = line[:len(line)-1]
+			}
+			if len(line) > 0 && line[len(line)-1] == '\\' {
+				current = append(current, line[:len(line)-1]...)
 				continue
 			}
 		}
-		continued := hasTrailingUnescapedBackslash(line)
-		if continued {
-			line = line[:len(line)-1]
-		}
-		if len(current) > 0 {
-			current = append(current, ' ')
-		}
 		current = append(current, line...)
-		if !continued {
-			logical = append(logical, current)
-			current = nil
-		}
+		logical = append(logical, current)
+		current = nil
 	}
 	if len(current) > 0 {
 		logical = append(logical, current)
@@ -92,16 +115,8 @@ func foldGroupContinuations(data []byte) [][]byte {
 	return logical
 }
 
-func hasTrailingUnescapedBackslash(line []byte) bool {
-	count := 0
-	for i := len(line) - 1; i >= 0 && line[i] == '\\'; i-- {
-		count++
-	}
-	return count%2 == 1
-}
-
 func addApacheGroupLine(parsed map[string]map[string]struct{}, line []byte) int {
-	trimmed := bytes.TrimSpace(line)
+	trimmed := trimAPRSpace(line)
 	if len(trimmed) == 0 || trimmed[0] == '#' {
 		return 0
 	}
@@ -109,11 +124,14 @@ func addApacheGroupLine(parsed map[string]map[string]struct{}, line []byte) int 
 	if colon <= 0 {
 		return 0
 	}
-	key := string(bytes.TrimSpace(trimmed[:colon]))
+	key := string(trimAPRSpace(trimmed[:colon]))
 	if key == "" {
 		return 0
 	}
-	rest := trimmed[colon+1:]
+	for colon < len(trimmed) && trimmed[colon] == ':' {
+		colon++
+	}
+	rest := trimmed[colon:]
 	set := parsed[key]
 	addedCost := 0
 	if set == nil {
@@ -121,10 +139,14 @@ func addApacheGroupLine(parsed map[string]map[string]struct{}, line []byte) int 
 		parsed[key] = set
 		addedCost += groupMapEntryCost + len(key)
 	}
-	if bytes.IndexByte(rest, '"') < 0 && bytes.IndexByte(rest, '\\') < 0 {
-		for u := range bytes.FieldsSeq(rest) {
-			set[string(u)] = struct{}{}
-			addedCost += groupMemberCost
+	if bytes.IndexByte(rest, '"') < 0 && bytes.IndexByte(rest, '\'') < 0 && bytes.IndexByte(rest, '\\') < 0 {
+		for len(rest) > 0 {
+			tok, tail := nextSimpleField(rest)
+			rest = tail
+			if tok != "" {
+				set[tok] = struct{}{}
+				addedCost += groupMemberCost
+			}
 		}
 		return addedCost
 	}
@@ -139,33 +161,61 @@ func addApacheGroupLine(parsed map[string]map[string]struct{}, line []byte) int 
 	return addedCost
 }
 
-// nextApacheGroupToken extracts one ap_getword_conf token from s.
+func nextSimpleField(s []byte) (string, []byte) {
+	i := 0
+	for i < len(s) && isAPRSpace(s[i]) {
+		i++
+	}
+	s = s[i:]
+	end := 0
+	for end < len(s) && !isAPRSpace(s[end]) {
+		end++
+	}
+	return string(s[:end]), s[end:]
+}
+
+func apacheSubstringConf(span []byte, quote byte) string {
+	if bytes.IndexByte(span, '\\') < 0 {
+		return string(span)
+	}
+	out := make([]byte, 0, len(span))
+	for i := 0; i < len(span); i++ {
+		if span[i] == '\\' && i+1 < len(span) && (span[i+1] == '\\' || (quote != 0 && span[i+1] == quote)) {
+			i++
+		}
+		out = append(out, span[i])
+	}
+	return string(out)
+}
+
+// nextApacheGroupToken extracts one ap_getword_conf token from s (server/util.c:805-860).
 func nextApacheGroupToken(s []byte) (string, []byte) {
-	s = bytes.TrimLeft(s, " \t\r\n")
+	i := 0
+	for i < len(s) && isAPRSpace(s[i]) {
+		i++
+	}
+	s = s[i:]
 	if len(s) == 0 {
 		return "", nil
 	}
-	if s[0] != '"' {
-		i := 0
-		for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' {
-			i++
+	if quote := s[0]; quote == '"' || quote == '\'' {
+		strend := 1
+		for strend < len(s) && s[strend] != quote {
+			if s[strend] == '\\' && strend+1 < len(s) && (s[strend+1] == quote || s[strend+1] == '\\') {
+				strend += 2
+			} else {
+				strend++
+			}
 		}
-		return string(s[:i]), s[i:]
+		tok := apacheSubstringConf(s[1:strend], quote)
+		if strend < len(s) && s[strend] == quote {
+			strend++
+		}
+		return tok, s[strend:]
 	}
-	var out []byte
-	i := 1
-	for i < len(s) {
-		if s[i] == '\\' && i+1 < len(s) {
-			out = append(out, s[i+1])
-			i += 2
-			continue
-		}
-		if s[i] == '"' {
-			i++
-			break
-		}
-		out = append(out, s[i])
-		i++
+	strend := 0
+	for strend < len(s) && !isAPRSpace(s[strend]) {
+		strend++
 	}
-	return string(out), s[i:]
+	return apacheSubstringConf(s[:strend], 0), s[strend:]
 }
