@@ -136,23 +136,31 @@ func (database *Database) collectExternals(ctx context.Context, target, base, an
 	}
 	// A locked or interrupted external can outlive a defining directory that was
 	// deleted, excluded, or replaced by a file; keep this predicate symmetric
-	// with the NODES_CURRENT dir/normal query below.
+	// with the NODES_CURRENT dir/(normal|incomplete) query below (matching
+	// Apache Subversion's STMT_SELECT_EXTERNAL_PROPERTIES in wc-queries.sql so
+	// an incomplete defining directory after an interrupted update retains its
+	// external registrations).
 	//
-	// Apache svn 1.15.0 parity note (libsvn_client/externals.c): this also
-	// clears registrations for locally scheduled deletions (`svn delete
-	// --keep-local`, where NODES_CURRENT has presence='base-deleted'). Because
-	// `--keep-local` only governs `svn delete` itself, a subsequent `svn up`
-	// reconciles EXTERNALS solely against active normal directories — removing
-	// a clean external (and pruning the now-empty parent dir) while preserving
-	// a locally modified external as unversioned ("Left local modifications").
+	// Apache svn 1.15.0 parity note (libsvn_client/externals.c):
+	//  1. This also clears registrations for locally scheduled deletions
+	//     (`svn delete --keep-local`, where NODES_CURRENT has
+	//     presence='base-deleted'). Because `--keep-local` only governs
+	//     `svn delete` itself, a subsequent `svn up` reconciles EXTERNALS
+	//     against active normal/incomplete directories — removing clean
+	//     externals (and pruning now-empty parents) while preserving locally
+	//     modified externals as unversioned ("Left local modifications").
+	//  2. WC-NG format 31/32 has no separate pending-removal table; like Apache
+	//     svn, previous registrations are snapshotted in memory under the WC
+	//     lock across update and reconciliation (and restored on in-process
+	//     abort/cancellation).
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND (def_local_relpath=? OR def_local_relpath LIKE ? ESCAPE '#')
- AND NOT EXISTS (SELECT 1 FROM NODES_CURRENT n WHERE n.wc_id=EXTERNALS.wc_id AND n.local_relpath=EXTERNALS.def_local_relpath AND n.kind='dir' AND n.presence='normal')`,
+ AND NOT EXISTS (SELECT 1 FROM NODES_CURRENT n WHERE n.wc_id=EXTERNALS.wc_id AND n.local_relpath=EXTERNALS.def_local_relpath AND n.kind='dir' AND n.presence IN ('normal','incomplete'))`,
 		database.wcID, target, descendantPattern(target)); err != nil {
 		return sqlTargetError("clear externals of missing directories under", target, err)
 	}
 	rows, err := database.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),COALESCE(a.properties,n.properties)
  FROM NODES_CURRENT n LEFT JOIN ACTUAL_NODE a ON n.wc_id=a.wc_id AND n.local_relpath=a.local_relpath
- WHERE n.wc_id=? AND n.kind='dir' AND n.presence='normal'
+ WHERE n.wc_id=? AND n.kind='dir' AND n.presence IN ('normal','incomplete')
  AND (n.local_relpath=? OR n.local_relpath LIKE ? ESCAPE '#')
  AND (instr(COALESCE(a.properties,n.properties),'svn:externals')>0 OR n.local_relpath IN
  (SELECT def_local_relpath FROM EXTERNALS WHERE wc_id=?))`, database.wcID, target, descendantPattern(target), database.wcID)

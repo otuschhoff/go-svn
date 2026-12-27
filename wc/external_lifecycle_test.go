@@ -151,11 +151,13 @@ func TestCollectExternalsClearsNonNormalOrReplacedDefiningNodes(t *testing.T) {
 	defer testutil.Close(t, db)
 	ctx := t.Context()
 
-	// Seed four defining nodes: normal dir (kept), excluded dir (cleared),
-	// dir replaced by a file (cleared), and locally deleted dir (cleared).
+	// Seed defining nodes: normal dir (kept), incomplete dir (kept per Apache
+	// STMT_SELECT_EXTERNAL_PROPERTIES), excluded dir (cleared), dir replaced
+	// by a file (cleared), and locally deleted dir (cleared).
 	for _, stmt := range []string{
 		`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
 		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties) VALUES (1,'keep',0,'',1,'keep',1,'normal','dir','(svn:externals 8 ^/a ext )')`,
+		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties) VALUES (1,'inc',0,'',1,'inc',1,'incomplete','dir','(svn:externals 8 ^/a ext )')`,
 		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'excl',0,'',1,'excl',1,'excluded','dir')`,
 		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'file',0,'',1,'file',1,'normal','file')`,
 		`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind) VALUES (1,'del',0,'',1,'del',1,'normal','dir')`,
@@ -165,7 +167,7 @@ func TestCollectExternalsClearsNonNormalOrReplacedDefiningNodes(t *testing.T) {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
-	for _, def := range []string{"keep", "excl", "file", "del", "gone"} {
+	for _, def := range []string{"keep", "inc", "excl", "file", "del", "gone"} {
 		ext := External{
 			LocalPath:           def + "/ext",
 			ParentPath:          def,
@@ -187,8 +189,8 @@ func TestCollectExternalsClearsNonNormalOrReplacedDefiningNodes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Externals: %v", err)
 	}
-	if len(got) != 1 || got[0].LocalPath != "keep/ext" {
-		t.Fatalf("remaining externals = %+v, want only keep/ext", got)
+	if len(got) != 2 || got[0].LocalPath != "inc/ext" || got[1].LocalPath != "keep/ext" {
+		t.Fatalf("remaining externals = %+v, want only inc/ext and keep/ext", got)
 	}
 }
 
@@ -278,7 +280,7 @@ func TestRemoveFileExternalPreservesNodeOnFailure(t *testing.T) {
 
 func TestRemoveFileExternalWorkQueueRecovery(t *testing.T) {
 	t.Parallel()
-	t.Run("directory_obstruction_fails_before_commit", func(t *testing.T) {
+	t.Run("directory_obstruction_returns_obstructed_even_with_force", func(t *testing.T) {
 		t.Parallel()
 		db := createTestWorkingCopy(t)
 		defer testutil.Close(t, db)
@@ -310,10 +312,11 @@ func TestRemoveFileExternalWorkQueueRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Staging rejects a directory before SQLite commits, preserving NODES,
-		// EXTERNALS, and leaving WORK_QUEUE empty.
-		if err := db.RemoveExternal(ctx, ext, true); err == nil {
-			t.Fatal("RemoveExternal(obstructed by non-empty dir) = nil, want error")
+		// A directory obstructing a file external returns typed
+		// svn.ErrWCObstructedUpdate before SQLite commits (even with force=true),
+		// preserving NODES, EXTERNALS, and leaving WORK_QUEUE empty.
+		if err := db.RemoveExternal(ctx, ext, true); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+			t.Fatalf("RemoveExternal(obstructed by non-empty dir, force=true) = %v, want ErrWCObstructedUpdate", err)
 		}
 		var queued int
 		if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 0 {
@@ -322,82 +325,65 @@ func TestRemoveFileExternalWorkQueueRecovery(t *testing.T) {
 		if _, err := db.Info(ctx, targetPath); err != nil {
 			t.Fatalf("Info(vendor/obstructed.txt) = %v, want NODES preserved", err)
 		}
+		if externals, extErr := db.Externals(ctx); extErr != nil || len(externals) != 1 {
+			t.Fatalf("EXTERNALS after directory obstruction = (%+v, %v), want retained", externals, extErr)
+		}
 	})
 
-	t.Run("crash_replay_preserves_new_user_replacement_and_prunes_when_empty", func(t *testing.T) {
+	t.Run("committed_workqueue_replay_removes_file_and_empty_parent", func(t *testing.T) {
 		t.Parallel()
-		for _, recreate := range []bool{true, false} {
-			db := createTestWorkingCopy(t)
-			ctx := t.Context()
+		db := createTestWorkingCopy(t)
+		defer testutil.Close(t, db)
+		ctx := t.Context()
 
-			vendorDir := filepath.Join(db.RootPath(), "vendor")
-			targetPath := filepath.Join(vendorDir, "ext.txt")
-			if err := os.MkdirAll(vendorDir, 0o750); err != nil {
-				t.Fatal(err)
+		vendorDir := filepath.Join(db.RootPath(), "vendor")
+		targetPath := filepath.Join(vendorDir, "ext.txt")
+		if err := os.MkdirAll(vendorDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(targetPath, []byte("old\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{
+			`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
+			`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'vendor/ext.txt',0,'vendor',1,'a/ext.txt',1,'normal','file',1,4)`,
+		} {
+			if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
 			}
-			if err := os.WriteFile(targetPath, []byte("old\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			for _, stmt := range []string{
-				`UPDATE NODES SET presence='normal' WHERE wc_id=1 AND local_relpath=''`,
-				`INSERT INTO NODES (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,file_external,translated_size) VALUES (1,'vendor/ext.txt',0,'vendor',1,'a/ext.txt',1,'normal','file',1,4)`,
-			} {
-				if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
-					t.Fatalf("%s: %v", stmt, err)
-				}
-			}
-			ext := External{
-				LocalPath:           "vendor/ext.txt",
-				ParentPath:          "vendor",
-				RepositoryID:        1,
-				Presence:            PresenceNormal,
-				Kind:                svn.NodeFile,
-				DefinitionPath:      "",
-				DefinitionReposPath: "a/ext.txt",
-			}
-			if err := db.RegisterExternal(ctx, ext); err != nil {
-				t.Fatal(err)
-			}
+		}
+		ext := External{
+			LocalPath:           "vendor/ext.txt",
+			ParentPath:          "vendor",
+			RepositoryID:        1,
+			Presence:            PresenceNormal,
+			Kind:                svn.NodeFile,
+			DefinitionPath:      "",
+			DefinitionReposPath: "a/ext.txt",
+		}
+		if err := db.RegisterExternal(ctx, ext); err != nil {
+			t.Fatal(err)
+		}
 
-			// Simulate a crash immediately after staging + committing metadata
-			// and WORK_QUEUE items, before runWorkQueue executes.
-			stagedPath, stagedRel, err := db.stageFileExternalRemoval(targetPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			workItems, err := db.buildFileExternalRemovalWork(ctx, ext, stagedRel)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = db.detachFileExternalMetadata(ctx, ext.LocalPath, workItems); err != nil {
-				t.Fatal(err)
-			}
-			if recreate {
-				if err = os.WriteFile(targetPath, []byte("brand new user edits\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			if err = db.RunWorkQueue(ctx); err != nil {
-				t.Fatalf("RunWorkQueue(recreate=%t) = %v, want nil", recreate, err)
-			}
-			if _, statErr := os.Stat(stagedPath); !errors.Is(statErr, os.ErrNotExist) {
-				t.Fatalf("staged temp file still exists after replay: %v", statErr)
-			}
-			if recreate {
-				if got := string(testutil.ReadFile(t, targetPath)); got != "brand new user edits\n" {
-					t.Fatalf("user replacement at %s = %q, want preserved", targetPath, got)
-				}
-			} else {
-				if _, statErr := os.Stat(vendorDir); !errors.Is(statErr, os.ErrNotExist) {
-					t.Fatalf("empty parent dir vendor still exists after replay: %v", statErr)
-				}
-			}
-			var queued int
-			if err = db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 0 {
-				t.Fatalf("WORK_QUEUE count after replay = (%d, %v), want (0, nil)", queued, err)
-			}
-			testutil.Close(t, db)
+		workItems, err := db.buildFileExternalRemovalWork(ctx, ext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = db.detachFileExternalMetadata(ctx, ext.LocalPath, workItems); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.RunWorkQueue(ctx); err != nil {
+			t.Fatalf("RunWorkQueue = %v, want nil", err)
+		}
+		if _, statErr := os.Stat(targetPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("vendor/ext.txt still exists after replay: %v", statErr)
+		}
+		if _, statErr := os.Stat(vendorDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("empty parent dir vendor still exists after replay: %v", statErr)
+		}
+		var queued int
+		if err = db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM WORK_QUEUE`).Scan(&queued); err != nil || queued != 0 {
+			t.Fatalf("WORK_QUEUE count after replay = (%d, %v), want (0, nil)", queued, err)
 		}
 	})
 }

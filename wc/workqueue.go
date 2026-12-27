@@ -945,10 +945,14 @@ func (database *Database) runDirectoryRemove(ctx context.Context, arguments []*s
 		return err
 	}
 	if !recursive {
-		// Revalidate at replay time: never remove a directory that became a
-		// normal or incomplete versioned node (e.g. via Add or Revert before
-		// cleanup replays a queued dir-remove).
-		node, nodeErr := database.readNode(ctx, "NODES_CURRENT", relpath)
+		// Revalidate at replay time using the normalized WC-relative path so
+		// equivalent spellings like "./readded" cannot bypass protection of a
+		// normal or incomplete versioned directory.
+		canonicalRel, relErr := database.localRelpath(name)
+		if relErr != nil {
+			return relErr
+		}
+		node, nodeErr := database.readNode(ctx, "NODES_CURRENT", canonicalRel)
 		if nodeErr != nil && !errors.Is(nodeErr, svn.ErrWCPathNotFound) {
 			return nodeErr
 		}

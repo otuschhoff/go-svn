@@ -300,6 +300,9 @@ func TestWorkQueueRemoveUnderFileBlockedAncestorAndSymlink(t *testing.T) {
 	if _, err := database.Enqueue(ctx, DirectoryRemoveWork("readded", false)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := database.Enqueue(ctx, DirectoryRemoveWork("./readded", false)); err != nil {
+		t.Fatal(err)
+	}
 	if err := database.RunWorkQueue(ctx); err != nil {
 		t.Fatalf("RunWorkQueue(normal versioned dir-remove) = %v, want nil", err)
 	}
