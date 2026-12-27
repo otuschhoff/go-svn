@@ -265,6 +265,29 @@ func TestRevertObstructionLimits(t *testing.T) {
 	runCLI(t, "revert", "-R", "n")
 	read("n/d/s/f", "f\n")
 
+	// A failed fetch keeps conflicts, their files and scheduled additions too.
+	write("w/c", "c2\n")
+	runCLI(t, "ci", "-mx", "w")
+	write("n/c", "mine\n")
+	runCLI(t, "up", "--accept=postpone", "n")
+	runCLI(t, "cp", "n/d/s/f", "n/copy")
+	write("n/copy", "mine\n")
+	must(os.Remove(filepath.Join("n", "d", "s", "f")))
+	before := runCLI(t, "st", "n")
+	must(os.Rename(format, format+".off"))
+	fails("revert", "-R", "n")
+	read("n/c.mine", "mine\n")
+	read("n/copy", "mine\n")
+	if after := runCLI(t, "st", "n"); after != before {
+		t.Errorf("status changed:\n%s\nwas:\n%s", after, before)
+	}
+	must(os.Rename(format+".off", format))
+	runCLI(t, "revert", "-R", "n")
+	read("n/c", "c2\n")
+	read("n/d/s/f", "f\n")
+	write("w/c", "c\n")
+	runCLI(t, "ci", "-mx", "w")
+
 	// A checkout of the old format is skipped as a whole, before anything below it is removed.
 	runCLI(t, "cp", "w/c", "w/d/copied")
 	must(os.RemoveAll(filepath.Join("w", "d")))

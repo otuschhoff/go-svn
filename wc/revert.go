@@ -63,15 +63,15 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	if err = database.rejectSymlinkParents(selected); err != nil {
 		return err
 	}
+	if err = database.fetchTextBases(ctx, relpath, selected, options); err != nil {
+		return err
+	}
 	raised, err := database.resolveRevertConflicts(ctx, conflicts, options.Depth)
 	if err != nil {
 		return err
 	}
 	addedPaths, copiedDirs, err := database.clearRevertedNodes(ctx, relpath, selected, options)
 	if err != nil {
-		return err
-	}
-	if err = database.fetchTextBases(ctx, selected); err != nil {
 		return err
 	}
 	if err = database.removeRevertedAdditions(ctx, addedPaths, copiedDirs); err != nil {
@@ -525,35 +525,40 @@ func (database *Database) clearRevertObstruction(ctx context.Context, relpath st
 	return false, database.removeObstruction(ctx, relpath, wantDir)
 }
 
-// fetchTextBases fetches the text bases of all restored files that are not stored locally.
-// Nothing may be removed if that fails.
-func (database *Database) fetchTextBases(ctx context.Context, paths []string) error {
+// fetchTextBases fetches the text bases that the reverted files will have and that are not stored locally.
+// It runs before any change, because nothing may be lost if it fails.
+func (database *Database) fetchTextBases(ctx context.Context, relpath string, paths []string, options RevertOptions) error {
 	if database.StorePristine() {
 		return nil
 	}
 	for _, current := range paths {
-		var file bool
-		err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES_CURRENT WHERE wc_id=? AND local_relpath=? AND presence='normal' AND kind!='dir')`, database.wcID, current).Scan(&file)
-		if err != nil {
-			return sqlTargetError("query restored file", current, err)
+		var serialized sql.NullString
+		err := database.sql.QueryRowContext(ctx, `SELECT CASE WHEN presence='normal' THEN checksum END FROM NODES
+ WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1`, database.wcID, current, revertDepth(relpath, current, options)).Scan(&serialized)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && !serialized.Valid {
+			continue
 		}
-		if file {
-			if err = database.ensureTextBase(ctx, database.absolutePath(current)); err != nil {
-				return err
-			}
+		if err != nil {
+			return sqlTargetError("query restored text base of", current, err)
+		}
+		checksum, err := svn.ParseChecksum(serialized.String)
+		if err != nil {
+			return svn.Wrap(svn.ErrWCCorrupt, err.Error(), err)
+		}
+		if err = closeTextBase(database.OpenPristine(ctx, checksum)); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// ensureTextBase checks that a text base can be read, and fetches it if necessary.
-func (database *Database) ensureTextBase(ctx context.Context, name string) error {
-	base, err := database.OpenTextBase(ctx, name)
+// closeTextBase only checks that a text base can be opened, which fetches it if necessary.
+func closeTextBase(base io.ReadCloser, err error) error {
 	if err != nil {
 		return err
 	}
 	if err = base.Close(); err != nil {
-		return fmt.Errorf("close text base of %s: %w", name, err)
+		return fmt.Errorf("close text base: %w", err)
 	}
 	return nil
 }
@@ -561,7 +566,7 @@ func (database *Database) ensureTextBase(ctx context.Context, name string) error
 // removeObstruction stays inside of the working copy, even if a directory above is replaced meanwhile.
 func (database *Database) removeObstruction(ctx context.Context, relpath string, wantDir bool) error {
 	if !wantDir {
-		if err := database.ensureTextBase(ctx, database.absolutePath(relpath)); err != nil {
+		if err := closeTextBase(database.OpenTextBase(ctx, database.absolutePath(relpath))); err != nil {
 			return err
 		}
 	}
