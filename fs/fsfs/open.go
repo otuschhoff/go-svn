@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -210,16 +209,6 @@ func readRepoMetaFromDisk(absolute string, stamps repoMetaStamps) (cachedRepoMet
 // trigger unbounded allocations during Open or YoungestRevision.
 const maxSmallMetadataBytes int64 = 64 << 10
 
-func safeOpenCtx(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
-	}
-	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer && v.IsNil() {
-		return context.Background()
-	}
-	return ctx
-}
-
 func validUUIDToken(value string) bool {
 	if value == "" {
 		return false
@@ -235,7 +224,7 @@ func validUUIDToken(value string) bool {
 // OpenWithOptions opens an FSFS repository with explicit cache and rep-cache
 // driver settings.
 func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, error) {
-	ctx = safeOpenCtx(ctx)
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -371,7 +360,7 @@ func (filesystem *FS) UUID(ctx context.Context) (string, error) {
 	if filesystem == nil {
 		return "", svn.ErrIncorrectParams
 	}
-	ctx = safeOpenCtx(ctx)
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -394,7 +383,7 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
 	}
-	ctx = safeOpenCtx(ctx)
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -437,7 +426,7 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 	if filesystem == nil {
 		return svn.InvalidRevnum, 0, 0, svn.ErrIncorrectParams
 	}
-	ctx = safeOpenCtx(ctx)
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return svn.InvalidRevnum, 0, 0, err
 	}

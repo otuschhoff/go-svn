@@ -17,7 +17,7 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
 	}
-	ctx = safeRevpropCtx(ctx)
+	ctx = nonNilContext(ctx)
 	youngest, err := filesystem.YoungestRevision(ctx)
 	if err != nil {
 		return err
@@ -64,7 +64,7 @@ func (filesystem *FS) verifyPack(ctx context.Context, rev svn.Revnum) (svn.Revnu
 }
 
 func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first svn.Revnum, count int64) error {
-	ctx = safeRevpropCtx(ctx)
+	ctx = nonNilContext(ctx)
 	if reader == nil {
 		return svn.ErrIncorrectParams
 	}

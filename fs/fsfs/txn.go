@@ -67,11 +67,21 @@ type commitIO interface {
 	Rename(oldpath, newpath string) error
 }
 
-func nonNilContext(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
 	}
-	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer && v.IsNil() {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() { //nolint:exhaustive // only pointer/interface/func/slice/map/chan values can be nil inside a non-nil interface
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Slice, reflect.Map, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func nonNilContext(ctx context.Context) context.Context {
+	if isNilInterface(ctx) {
 		return context.Background()
 	}
 	return ctx

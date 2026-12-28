@@ -180,7 +180,7 @@ func (c *readCache[K, V]) put(key K, value V, cost int) {
 }
 
 func (c *readCache[K, V]) getOrLoad(ctx context.Context, key K, load func(context.Context) (V, int, error)) (V, error) {
-	ctx = safeOpenCtx(ctx)
+	ctx = nonNilContext(ctx)
 	if c.budget <= 0 {
 		val, _, err := load(ctx)
 		return val, err

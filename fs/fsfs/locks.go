@@ -40,7 +40,7 @@ func (filesystem *FS) GetLock(ctx context.Context, nodePath string) (*svn.Lock, 
 	if filesystem == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	ctx = safeTreeCtx(ctx)
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -66,7 +66,7 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 	if filesystem == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	ctx = safeTreeCtx(ctx)
+	ctx = nonNilContext(ctx)
 	canonical, err := cleanPath(nodePath)
 	if err != nil {
 		return nil, err
@@ -164,7 +164,7 @@ func (filesystem *FS) Unlock(ctx context.Context, nodePath, token string, breakL
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
 	}
-	ctx = safeTreeCtx(ctx)
+	ctx = nonNilContext(ctx)
 	canonical, err := cleanPath(nodePath)
 	if err != nil {
 		return err
@@ -282,7 +282,7 @@ func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.D
 	if depth == svn.DepthExclude || depth < svn.DepthUnknown || depth > svn.DepthInfinity {
 		return nil, lockError(svn.ErrIncorrectParams, "invalid lock depth")
 	}
-	ctx = safeTreeCtx(ctx)
+	ctx = nonNilContext(ctx)
 	canonical, err := cleanPath(nodePath)
 	if err != nil {
 		return nil, err

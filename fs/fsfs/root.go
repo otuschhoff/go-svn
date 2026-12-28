@@ -30,7 +30,7 @@ func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*R
 	if filesystem == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	ctx = safeTreeCtx(ctx)
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

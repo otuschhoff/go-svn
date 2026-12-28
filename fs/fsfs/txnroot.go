@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,19 +52,6 @@ type txnNode struct {
 
 func (root *TxnRoot) valid() bool {
 	return root != nil && root.transaction != nil && root.transaction.filesystem != nil
-}
-
-func isNilTxnIOArg(v any) bool {
-	if v == nil {
-		return true
-	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() { //nolint:exhaustive // only pointer/interface/func/slice/map/chan values can be nil inside a non-nil interface
-	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Slice, reflect.Map, reflect.Chan:
-		return rv.IsNil()
-	default:
-		return false
-	}
 }
 
 func isWildcardTxnChecksum(sum *svn.Checksum) bool {
@@ -205,7 +191,7 @@ func (root *TxnRoot) DirEntries(ctx context.Context, nodePath string) ([]fsapi.D
 
 // FileContents writes the current full text of a file to writer.
 func (root *TxnRoot) FileContents(ctx context.Context, nodePath string, writer io.Writer) error {
-	if !root.valid() || isNilTxnIOArg(writer) {
+	if !root.valid() || isNilInterface(writer) {
 		return svn.ErrIncorrectParams
 	}
 	ctx = nonNilContext(ctx)
@@ -419,7 +405,7 @@ func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, 
 
 // ApplyText replaces the file contents with the full text from reader.
 func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.Reader) error {
-	if !root.valid() || isNilTxnIOArg(reader) {
+	if !root.valid() || isNilInterface(reader) {
 		return svn.ErrIncorrectParams
 	}
 	ctx = nonNilContext(ctx)

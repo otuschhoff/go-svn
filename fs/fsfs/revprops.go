@@ -12,7 +12,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -52,23 +51,13 @@ var revpropZlibReaderPool = sync.Pool{}
 //nolint:gochecknoglobals // process-wide sync.Pool reusing default-level zlib writers for packed revprops
 var revpropZlibWriterPool = sync.Pool{}
 
-func safeRevpropCtx(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
-	}
-	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer && v.IsNil() {
-		return context.Background()
-	}
-	return ctx
-}
-
 // ChangeRevisionProp sets or deletes a revision property under the write lock.
 // Unless dontCare is set, oldValue must match; nil means the property must be absent.
 func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
 	}
-	ctx = safeRevpropCtx(ctx)
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -373,7 +362,7 @@ func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (s
 	if filesystem == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	ctx = safeRevpropCtx(ctx)
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
