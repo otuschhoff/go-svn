@@ -225,7 +225,7 @@ func (q *request) lock(old *svn.Lock) error {
 		}
 		comment, target.DAVComment = x.comment(client)
 	}
-	l, err := q.repository.Lock(fsaccess.WithLockTarget(q.ctx, target), p, token, q.repository.Username(), comment, lockExpiry(h.Get(davHeaderTimeout)), steal)
+	l, err := q.repository.Lock(fsaccess.WithLockTarget(q.ctx, target), p, token, q.repository.Username(), comment, lockExpiry(h.Values(davHeaderTimeout)), steal)
 	if err = q.lockFailure(err, target.Revision, client); err != nil {
 		return err
 	}
@@ -334,16 +334,18 @@ func parseSVNAtolRev(v string) svn.Revnum {
 	return svn.Revnum(acc)
 }
 
-// lockExpiry returns the first usable value of a Timeout header, or zero for no expiry.
-func lockExpiry(timeout string) time.Time {
-	for v := range strings.SplitSeq(timeout, ",") {
-		v = strings.TrimSpace(v)
-		if v == davTimeoutInfinite {
-			break
-		}
-		if s, ok := strings.CutPrefix(v, davTimeoutSecondPrefix); ok {
-			if n, e := strconv.ParseUint(s, revnumBase, lockTimeoutBits); e == nil {
-				return time.Unix(time.Now().Unix()+int64(n), 0)
+// lockExpiry returns the first usable value across Timeout header lines, or zero for no expiry.
+func lockExpiry(timeouts []string) time.Time {
+	for _, timeout := range timeouts {
+		for v := range strings.SplitSeq(timeout, ",") {
+			v = strings.TrimSpace(v)
+			if v == davTimeoutInfinite {
+				return time.Time{}
+			}
+			if s, ok := strings.CutPrefix(v, davTimeoutSecondPrefix); ok {
+				if n, e := strconv.ParseUint(s, revnumBase, lockTimeoutBits); e == nil {
+					return time.Unix(time.Now().Unix()+int64(n), 0)
+				}
 			}
 		}
 	}

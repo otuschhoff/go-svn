@@ -62,8 +62,30 @@ const (
 	reportValZero = "0"
 	reportValOne  = "1"
 
-	resourceKindVCC = "vcc"
+	resourceKindVCC    = "vcc"
+	stackReportKeySlot = 16
 )
+
+func forEachSortedPropKey(m svn.Props, fn func(string) error) error {
+	if len(m) == 0 {
+		return nil
+	}
+	var keyStack [stackReportKeySlot]string
+	keys := keyStack[:0]
+	if len(m) > len(keyStack) {
+		keys = make([]string, 0, len(m))
+	}
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if err := fn(k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 type report struct {
 	XMLName xml.Name
@@ -416,11 +438,12 @@ func (q *request) inheritedPropsReport(b *bufio.Writer, x *report) error {
 		if _, writeErr := fmt.Fprintf(b, "<S:iprop-item><S:iprop-path>%s</S:iprop-path>", escape(item.Path)); writeErr != nil {
 			return writeErr
 		}
-		for _, k := range slices.Sorted(maps.Keys(item.Props)) {
+		if err := forEachSortedPropKey(item.Props, func(k string) error {
 			a, v := encoded(item.Props[k], "")
-			if _, writeErr := fmt.Fprintf(b, "<S:iprop-propname>%s</S:iprop-propname><S:iprop-propval%s>%s</S:iprop-propval>", escape(k), a, v); writeErr != nil {
-				return writeErr
-			}
+			_, writeErr := fmt.Fprintf(b, "<S:iprop-propname>%s</S:iprop-propname><S:iprop-propval%s>%s</S:iprop-propval>", escape(k), a, v)
+			return writeErr
+		}); err != nil {
+			return err
 		}
 		if _, writeErr := b.WriteString("</S:iprop-item>"); writeErr != nil {
 			return writeErr
@@ -499,15 +522,15 @@ func (q *request) writeFileRevision(b *bufio.Writer, f ra.FileRevision) error {
 	if _, err := fmt.Fprintf(b, `<S:file-rev path="%s" rev="%d">`, escape(f.Path), f.Revision); err != nil {
 		return err
 	}
-	for _, k := range slices.Sorted(maps.Keys(f.RevProps)) {
-		if err := prop(b, "rev-prop", k, f.RevProps[k]); err != nil {
-			return err
-		}
+	if err := forEachSortedPropKey(f.RevProps, func(k string) error {
+		return prop(b, "rev-prop", k, f.RevProps[k])
+	}); err != nil {
+		return err
 	}
-	for _, k := range slices.Sorted(maps.Keys(f.PropDiffs)) {
-		if err := prop(b, "set-prop", k, f.PropDiffs[k]); err != nil {
-			return err
-		}
+	if err := forEachSortedPropKey(f.PropDiffs, func(k string) error {
+		return prop(b, "set-prop", k, f.PropDiffs[k])
+	}); err != nil {
+		return err
 	}
 	if f.Merged {
 		if _, err := b.WriteString("<S:merged-revision/>"); err != nil {
@@ -641,10 +664,10 @@ func writeLogEntry(ctx context.Context, b *bufio.Writer, l *svn.LogEntry) error 
 	if _, err := fmt.Fprintf(b, "<D:version-name>%d</D:version-name>", l.Revision); err != nil {
 		return err
 	}
-	for _, k := range slices.Sorted(maps.Keys(l.RevProps)) {
-		if err := writeLogRevProp(b, k, l.RevProps[k]); err != nil {
-			return err
-		}
+	if err := forEachSortedPropKey(l.RevProps, func(k string) error {
+		return writeLogRevProp(b, k, l.RevProps[k])
+	}); err != nil {
+		return err
 	}
 	return writeLogEntryFooter(b, l)
 }

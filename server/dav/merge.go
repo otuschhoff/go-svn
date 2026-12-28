@@ -97,7 +97,16 @@ func (q *request) tokens(p string, list lockList) (map[string]string, error) {
 
 // addIfTokens reads the If header. A list without a tag applies to p.
 func (q *request) addIfTokens(p string, tokens map[string]string) error {
-	s := strings.TrimSpace(strings.Join(q.r.Header.Values(davHeaderIf), " "))
+	lines := q.r.Header.Values(davHeaderIf)
+	if len(lines) == 0 {
+		return nil
+	}
+	var s string
+	if len(lines) == 1 {
+		s = strings.TrimSpace(lines[0])
+	} else {
+		s = strings.TrimSpace(strings.Join(lines, " "))
+	}
 	for s != "" {
 		name := p
 		if strings.HasPrefix(s, "<") {

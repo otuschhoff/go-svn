@@ -14,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 type trackingDeltaCloser struct {
@@ -157,5 +158,51 @@ func TestPutWildcardMD5HeadersAndWriteFileRevisionClosesDelta(t *testing.T) {
 	_ = q2.writeFileRevision(bufio.NewWriter(&bytes.Buffer{}), ra.FileRevision{Path: "/file.txt", Revision: 1, Delta: stream2})
 	if !stream2.closed {
 		t.Fatal("writeFileRevision did not close f.Delta after NextWindow error")
+	}
+
+	// 4. Fulltext PUT with exact X-SVN-Base-Fulltext-MD5 verifies against stored
+	// FSFS checksum without staging base fulltext, and rejects mismatched base MD5.
+	v2Sum := svn.Sum(svn.ChecksumMD5, []byte("v2\n")).Hex()
+	mismatchRec := httptest.NewRecorder()
+	mismatchReq := httptest.NewRequestWithContext(ctx, http.MethodPut, "/svn/!svn/txr/"+txnName+"/file.txt", strings.NewReader("v3\n"))
+	mismatchReq.Header.Set(headerSVNBaseMD5, strings.Repeat("1", 32))
+	h.ServeHTTP(mismatchRec, mismatchReq)
+	if mismatchRec.Code != http.StatusInternalServerError || !strings.Contains(mismatchRec.Body.String(), baseChecksumMismatchMsg) {
+		t.Fatalf("PUT mismatched base MD5 = (%d, %s), want 500 base checksum mismatch", mismatchRec.Code, mismatchRec.Body.String())
+	}
+
+	okPutRec := httptest.NewRecorder()
+	okPutReq := httptest.NewRequestWithContext(ctx, http.MethodPut, "/svn/!svn/txr/"+txnName+"/file.txt", strings.NewReader("v3\n"))
+	okPutReq.Header.Set(headerSVNBaseMD5, v2Sum)
+	h.ServeHTTP(okPutRec, okPutReq)
+	if okPutRec.Code != http.StatusNoContent {
+		t.Fatalf("PUT matching base MD5 = (%d, %s), want 204", okPutRec.Code, okPutRec.Body.String())
+	}
+
+	// 5. PROPPATCH svn:mergeinfo accepts Apache 1.15.0 dot-segment paths and
+	// trailing-comma-before-LF while rejecting trailing-comma-at-EOF and CR in rangelists.
+	for _, validMI := range []string{"/a/../b:1\n", "/trunk:1,\n"} {
+		ppBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:S="http://subversion.tigris.org/xmlns/svn/"><D:set><D:prop><S:mergeinfo>` + validMI + `</S:mergeinfo></D:prop></D:set></D:propertyupdate>`
+		ppRec := httptest.NewRecorder()
+		h.ServeHTTP(ppRec, httptest.NewRequestWithContext(ctx, "PROPPATCH", "/svn/!svn/txr/"+txnName+"/file.txt", strings.NewReader(ppBody)))
+		if ppRec.Code != http.StatusMultiStatus || !strings.Contains(ppRec.Body.String(), "200 OK") {
+			t.Fatalf("PROPPATCH valid mergeinfo %q = (%d, %s), want 207 with 200 OK", validMI, ppRec.Code, ppRec.Body.String())
+		}
+	}
+	for _, badMI := range []string{"/trunk:1,", "/trunk:1-0", "/trunk:1-5,3*"} {
+		ppBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:S="http://subversion.tigris.org/xmlns/svn/"><D:set><D:prop><S:mergeinfo>` + badMI + `</S:mergeinfo></D:prop></D:set></D:propertyupdate>`
+		ppRec := httptest.NewRecorder()
+		h.ServeHTTP(ppRec, httptest.NewRequestWithContext(ctx, "PROPPATCH", "/svn/!svn/txr/"+txnName+"/file.txt", strings.NewReader(ppBody)))
+		if ppRec.Code != http.StatusMultiStatus || !strings.Contains(ppRec.Body.String(), "500 (status)") {
+			t.Fatalf("PROPPATCH invalid mergeinfo %q = (%d, %s), want 207 with 500 (status)", badMI, ppRec.Code, ppRec.Body.String())
+		}
+	}
+
+	// 6. lockExpiry honors multiple Timeout header lines.
+	if exp := lockExpiry([]string{"Custom-Unsupported", "Second-60"}); exp.IsZero() {
+		t.Fatal("lockExpiry failed to honor Second-60 on second Timeout header line")
+	}
+	if exp := lockExpiry([]string{"Infinite", "Second-60"}); !exp.IsZero() {
+		t.Fatalf("lockExpiry(Infinite first) = %v, want zero time", exp)
 	}
 }

@@ -62,11 +62,15 @@ func (q *request) put(p string, kind svn.NodeKind) error {
 		return err
 	}
 	var source io.ReadSeeker
-	if diff || base != "" {
+	if diff {
 		sourceBuf := spillbuf.Buffer{Pattern: spillPatternSource}
 		defer func() { _ = sourceBuf.Close() }()
 		var e error
 		if source, e = q.readBase(&sourceBuf, p, kind, base); e != nil {
+			return e
+		}
+	} else if base != "" {
+		if e := q.verifyBaseMD5(p, kind, base); e != nil {
 			return e
 		}
 	}
@@ -139,6 +143,35 @@ func (q *request) readBase(buf *spillbuf.Buffer, p string, kind svn.NodeKind, ch
 		return nil, fmt.Errorf("open base buffer: %w", e)
 	}
 	return source, nil
+}
+
+// verifyBaseMD5 checks X-SVN-Base-Fulltext-MD5 on a fulltext PUT without
+// staging the existing file into a spillbuf, using stored FSFS checksums in
+// O(1) when available.
+func (q *request) verifyBaseMD5(p string, kind svn.NodeKind, want string) error {
+	if q.tree == nil {
+		return svn.ErrFSNotFound
+	}
+	if kind != svn.NodeFile {
+		return checkMD5(p, baseChecksumMismatchMsg, want, svn.EmptyMD5.Hex())
+	}
+	if summer, ok := q.tree.(interface {
+		FileChecksum(context.Context, string, svn.ChecksumKind) (*svn.Checksum, error)
+	}); ok {
+		sum, err := summer.FileChecksum(q.ctx, p, svn.ChecksumMD5)
+		if err != nil {
+			return err
+		}
+		if sum != nil {
+			return checkMD5(p, baseChecksumMismatchMsg, want, sum.Hex())
+		}
+	}
+	h := md5.New()
+	if err := q.tree.FileContents(q.ctx, p, h); err != nil {
+		return err
+	}
+	var mdSum [md5.Size]byte
+	return checkMD5(p, baseChecksumMismatchMsg, want, hex.EncodeToString(h.Sum(mdSum[:0])))
 }
 
 type ctxReader struct {

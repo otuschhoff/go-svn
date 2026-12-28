@@ -17,11 +17,13 @@
 //     get-deleted-rev, dated-rev, mergeinfo, inherited-props, and get-locks).
 //   - Writes and locks: HTTPv2 POST /!svn/me skel transactions and HTTPv1
 //     MKACTIVITY/CHECKOUT working resources, staged PUT (fulltext and svndiff
-//     with base/result MD5 verification, honoring Subversion's 32-zero-hex
-//     wildcard digest sentinel), MKCOL, COPY, DELETE, atomic PROPPATCH with
-//     detached rollback, MERGE commit publication, and LOCK/UNLOCK (matching
+//     with base/result MD5 verification — verifying fulltext PUT base MD5s via
+//     stored FSFS checksums without staging the prior fulltext, and honoring
+//     Subversion's 32-zero-hex wildcard digest sentinel), MKCOL, COPY, DELETE,
+//     atomic PROPPATCH (with bounded context-aware svn:mergeinfo validation and
+//     detached rollback), MERGE commit publication, and LOCK/UNLOCK (matching
 //     Apache httpd ap_find_token HTTP token boundaries across all
-//     X-SVN-Options header lines).
+//     X-SVN-Options header lines and RFC 4918 multi-line Timeout headers).
 //
 // # Streaming, Pooling, and Security Invariants
 //
