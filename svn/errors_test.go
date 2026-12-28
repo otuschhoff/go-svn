@@ -101,6 +101,13 @@ type nanBranchCycleErr struct {
 func (nanBranchCycleErr) Error() string     { return "nan-branch-cycle" }
 func (e nanBranchCycleErr) Unwrap() []error { return []error{e, e} }
 
+type nonComparableMultiErr struct {
+	children []error
+}
+
+func (nonComparableMultiErr) Error() string     { return "non-comparable-multi" }
+func (e nonComparableMultiErr) Unwrap() []error { return e.children }
+
 func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 	t.Parallel()
 	var typedNilSVN *Error
@@ -232,6 +239,39 @@ func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 	}
 	if traced := Trace(wrappedWide); !errors.Is(traced, ErrWCLocked) {
 		t.Fatalf("Trace(wrapped wide non-comparable join) = %v, want ErrWCLocked", traced)
+	}
+
+	// Distinct acyclic same-type nesting (three nested nonComparableWrapperErr
+	// and two nested nonComparableMultiErr) before a later sibling must not be
+	// falsely pruned as a cycle in either ErrorCode or Trace.
+	nestedSingle := nonComparableWrapperErr{
+		tags: []string{"1"},
+		child: nonComparableWrapperErr{
+			tags: []string{"2"},
+			child: nonComparableWrapperErr{
+				tags:  []string{"3"},
+				child: NewError(ErrFSNotFound, "deep-acyclic"),
+			},
+		},
+	}
+	nestedSingleJoined := errors.Join(nestedSingle, NewError(ErrWCLocked, "second"))
+	if code, ok := ErrorCode(nestedSingleJoined); !ok || code != ErrFSNotFound {
+		t.Fatalf("ErrorCode(3x nested non-comparable wrappers) = (%v, %v), want (ErrFSNotFound, true)", code, ok)
+	}
+	if traced := Trace(nestedSingleJoined); !errors.Is(traced, ErrFSNotFound) {
+		t.Fatalf("Trace(3x nested non-comparable wrappers) = %v, want ErrFSNotFound", traced)
+	}
+	nestedMulti := nonComparableMultiErr{
+		children: []error{
+			nonComparableMultiErr{children: []error{NewError(ErrFSNotFound, "nested-multi")}},
+		},
+	}
+	nestedMultiJoined := errors.Join(nestedMulti, NewError(ErrWCLocked, "second"))
+	if code, ok := ErrorCode(nestedMultiJoined); !ok || code != ErrFSNotFound {
+		t.Fatalf("ErrorCode(2x nested non-comparable multi-errors) = (%v, %v), want (ErrFSNotFound, true)", code, ok)
+	}
+	if traced := Trace(nestedMultiJoined); !errors.Is(traced, ErrFSNotFound) {
+		t.Fatalf("Trace(2x nested non-comparable multi-errors) = %v, want ErrFSNotFound", traced)
 	}
 
 	// Subslices sharing a backing-array start but having different lengths must

@@ -1,6 +1,7 @@
 package svn
 
 import (
+	"math"
 	"reflect"
 	"strconv"
 )
@@ -13,7 +14,7 @@ type Code int32
 
 const (
 	maxErrorChainDepth        = 64
-	maxUnkeyableBranchRepeats = 2
+	maxShallowValueFieldDepth = 16
 	errorDecimalBase          = 10
 )
 
@@ -172,7 +173,7 @@ func ErrorCode(err error) (Code, bool) {
 		return e, true
 	}
 	var state errorCodeWalkState
-	if code, ok := state.walk(err, 0, 0); ok {
+	if code, ok := state.walk(err, 0); ok {
 		return code, true
 	}
 	return state.bareCode, state.foundBare
@@ -182,7 +183,7 @@ type errorCodeWalkState struct {
 	bareCode        Code
 	foundBare       bool
 	visited         map[any]int
-	activeUnkeyable map[reflect.Type]int
+	activeUnkeyable []reflect.Value
 }
 
 type refErrorKey struct {
@@ -199,7 +200,7 @@ func errorVisitKey(err error) (any, bool) {
 	}
 	// Require reflexive equality so comparable error values containing NaN
 	// (where rv.Equal(rv) is false and map lookups never match) fall back to
-	// active-path unkeyable cycle bounding instead of bypassing deduplication.
+	// active-path shallow-value cycle detection instead of missing map lookups.
 	if rv.Comparable() {
 		if rv.Equal(rv) { //nolint:gocritic // intentional reflexive check to exclude NaN-containing values
 			return err, true
@@ -227,64 +228,121 @@ func (s *errorCodeWalkState) markVisitedKey(key any, depth int) bool {
 	return false
 }
 
-// enterUnkeyable tracks unkeyable error types along the active DFS path only
-// (popping on exit so independent sibling subtrees in wide joins never starve
-// one another) while stopping branching cycles involving unkeyable/NaN values.
-func (s *errorCodeWalkState) enterUnkeyable(err error, branchDepth int) (reflect.Type, bool) {
-	_, isMulti := any(err).(interface{ Unwrap() []error })
-	if branchDepth == 0 && !isMulti {
-		return nil, true
+// pushUnkeyable checks whether an unkeyable/NaN error value matches any active
+// ancestor by shallow bitwise identity (distinguishing true cycles from distinct
+// acyclic same-type wrappers) and appends it to the active path stack.
+func (s *errorCodeWalkState) pushUnkeyable(err error) bool {
+	rv := reflect.ValueOf(err)
+	for _, prev := range s.activeUnkeyable {
+		if sameShallowValue(rv, prev, 0) {
+			return false
+		}
 	}
-	typ := reflect.TypeOf(err)
-	limit := maxUnkeyableBranchRepeats
-	if isMulti {
-		limit = 1
-	}
-	if s.activeUnkeyable[typ] >= limit {
-		return nil, false
-	}
-	if s.activeUnkeyable == nil {
-		s.activeUnkeyable = make(map[reflect.Type]int)
-	}
-	s.activeUnkeyable[typ]++
-	return typ, true
+	s.activeUnkeyable = append(s.activeUnkeyable, rv)
+	return true
 }
 
-func (s *errorCodeWalkState) walk(err error, depth, branchDepth int) (Code, bool) {
+func sameShallowValue(a, b reflect.Value, depth int) bool {
+	if depth >= maxShallowValueFieldDepth || !a.IsValid() || !b.IsValid() || a.Type() != b.Type() {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Bool:
+		return a.Bool() == b.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return a.Int() == b.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return a.Uint() == b.Uint()
+	case reflect.String:
+		return a.String() == b.String()
+	case reflect.Float32:
+		return math.Float32bits(float32(a.Float())) == math.Float32bits(float32(b.Float()))
+	case reflect.Float64:
+		return math.Float64bits(a.Float()) == math.Float64bits(b.Float())
+	case reflect.Complex64, reflect.Complex128:
+		return sameComplexBits(a, b)
+	case reflect.Slice:
+		return a.Pointer() == b.Pointer() && a.Len() == b.Len() && a.Cap() == b.Cap()
+	case reflect.Map, reflect.Func, reflect.Chan, reflect.Pointer, reflect.UnsafePointer:
+		return a.Pointer() == b.Pointer()
+	case reflect.Interface:
+		return sameShallowInterface(a, b, depth)
+	case reflect.Struct:
+		return sameShallowStruct(a, b, depth)
+	case reflect.Array:
+		return sameShallowArray(a, b, depth)
+	case reflect.Invalid:
+		return false
+	}
+	return false
+}
+
+func sameComplexBits(a, b reflect.Value) bool {
+	if a.Kind() == reflect.Complex64 {
+		ca, cb := complex64(a.Complex()), complex64(b.Complex())
+		return math.Float32bits(real(ca)) == math.Float32bits(real(cb)) && math.Float32bits(imag(ca)) == math.Float32bits(imag(cb))
+	}
+	ca, cb := a.Complex(), b.Complex()
+	return math.Float64bits(real(ca)) == math.Float64bits(real(cb)) && math.Float64bits(imag(ca)) == math.Float64bits(imag(cb))
+}
+
+func sameShallowInterface(a, b reflect.Value, depth int) bool {
+	if a.IsNil() || b.IsNil() {
+		return a.IsNil() == b.IsNil()
+	}
+	return sameShallowValue(a.Elem(), b.Elem(), depth+1)
+}
+
+func sameShallowStruct(a, b reflect.Value, depth int) bool {
+	for i := range a.NumField() {
+		if !sameShallowValue(a.Field(i), b.Field(i), depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameShallowArray(a, b reflect.Value, depth int) bool {
+	for i := range a.Len() {
+		if !sameShallowValue(a.Index(i), b.Index(i), depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *errorCodeWalkState) walk(err error, depth int) (Code, bool) {
 	if depth >= maxErrorChainDepth || isNilError(err) {
 		return 0, false
 	}
 	key, keyable := errorVisitKey(err)
 	if !keyable {
-		tracked, ok := s.enterUnkeyable(err, branchDepth)
-		if !ok {
+		if !s.pushUnkeyable(err) {
 			return 0, false
 		}
-		if tracked != nil {
-			defer func() { s.activeUnkeyable[tracked]-- }()
-		}
+		defer func() { s.activeUnkeyable = s.activeUnkeyable[:len(s.activeUnkeyable)-1] }()
 	} else if s.visited != nil && s.markVisitedKey(key, depth) {
 		return 0, false
 	}
 	if code, matched := matchErrorCodeNode(err, &s.bareCode, &s.foundBare); matched {
 		return code, true
 	}
-	return s.walkChildren(err, key, keyable, depth, branchDepth)
+	return s.walkChildren(err, key, keyable, depth)
 }
 
-func (s *errorCodeWalkState) walkChildren(err error, key any, keyable bool, depth, branchDepth int) (Code, bool) {
+func (s *errorCodeWalkState) walkChildren(err error, key any, keyable bool, depth int) (Code, bool) {
 	switch u := any(err).(type) {
 	case interface{ Unwrap() error }:
 		if keyable && depth > 0 && s.visited == nil {
 			s.markVisitedKey(key, depth)
 		}
-		return s.walk(u.Unwrap(), depth+1, branchDepth)
+		return s.walk(u.Unwrap(), depth+1)
 	case interface{ Unwrap() []error }:
 		if keyable && s.visited == nil {
 			s.markVisitedKey(key, depth)
 		}
 		for _, child := range u.Unwrap() {
-			if code, matched := s.walk(child, depth+1, branchDepth+1); matched {
+			if code, matched := s.walk(child, depth+1); matched {
 				return code, true
 			}
 		}
