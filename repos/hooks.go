@@ -8,13 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -43,14 +41,21 @@ const (
 	maxHooksEnvLeaderRetries = 2
 	minHooksEnvBufBytes      = 4 << 10
 	maxHooksEnvPooledBytes   = 64 << 10
+	stackHooksEnvKeySlots    = 16
+)
+
+//nolint:gochecknoglobals // immutable OS hook extension lists
+var (
+	posixHookExts   = []string{""}
+	windowsHookExts = []string{".exe", ".cmd", ".bat", ".wsf"}
 )
 
 // Ported from subversion/libsvn_repos/hooks.c (1.15.0): check_hook_cmd
 func hookExtensions(goos string) []string {
 	if goos == osWindows {
-		return []string{".exe", ".cmd", ".bat", ".wsf"}
+		return windowsHookExts
 	}
-	return []string{""}
+	return posixHookExts
 }
 
 // Ported from subversion/libsvn_repos/hooks.c (1.15.0): check_hook_cmd, hook_symlink_error
@@ -373,20 +378,23 @@ func loadHooksEnvDoc(ctx context.Context, stamp hooksEnvStamp, data []byte) (*ho
 
 const hooksEnvUTF8BOM = "\xef\xbb\xbf"
 
+//nolint:gochecknoglobals // immutable UTF-8 BOM byte slice stripped from hooks-env
+var hooksEnvUTF8BOMBytes = []byte(hooksEnvUTF8BOM)
+
 func parseHooksEnvDocument(data []byte) (*hooksEnvDoc, error) {
 	if bytes.IndexByte(data, 0) >= 0 {
 		return nil, svn.NewError(svn.ErrMalformedFile, "hooks-env contains NUL byte")
 	}
-	data = bytes.TrimPrefix(data, []byte(hooksEnvUTF8BOM))
+	data = bytes.TrimPrefix(data, hooksEnvUTF8BOMBytes)
 	parser := hooksEnvParser{sections: make(map[string]map[string]string)}
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	for scanner.Scan() {
-		if err := parser.applyLine(scanner.Text()); err != nil {
+	for rawLine := range bytes.SplitSeq(data, []byte{'\n'}) {
+		if len(rawLine) >= bufio.MaxScanTokenSize {
+			return nil, svn.Wrap(svn.ErrMalformedFile, "read hooks-env", bufio.ErrTooLong)
+		}
+		rawLine = bytes.TrimSuffix(rawLine, []byte{'\r'})
+		if err := parser.applyLine(rawLine); err != nil {
 			return nil, err
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, svn.Wrap(svn.ErrMalformedFile, "read hooks-env", err)
 	}
 	parser.flush()
 	return &hooksEnvDoc{sections: compileHooksEnvSections(parser.sections)}, nil
@@ -419,9 +427,9 @@ func (p *hooksEnvParser) flush() {
 	p.hasValue = false
 }
 
-func (p *hooksEnvParser) applyLine(rawLine string) error {
-	line := strings.TrimSpace(rawLine)
-	if line == "" {
+func (p *hooksEnvParser) applyLine(rawLine []byte) error {
+	line := bytes.TrimSpace(rawLine)
+	if len(line) == 0 {
 		// Blank lines terminate any active continuation.
 		p.flush()
 		return nil
@@ -444,26 +452,26 @@ func (p *hooksEnvParser) applyLine(rawLine string) error {
 		return nil
 	}
 	if line[0] == '[' {
-		end := strings.IndexByte(line, ']')
+		end := bytes.IndexByte(line, ']')
 		if end <= 1 {
 			return svn.NewError(svn.ErrMalformedFile, "invalid hooks-env section header")
 		}
-		p.section = line[1:end]
+		p.section = string(line[1:end])
 		return nil
 	}
 	if p.section == "" {
 		return svn.NewError(svn.ErrMalformedFile, "hooks-env option outside section")
 	}
-	separator := strings.IndexAny(line, "=:")
+	separator := bytes.IndexAny(line, "=:")
 	if separator < 0 {
 		return svn.NewError(svn.ErrMalformedFile, "invalid hooks-env option")
 	}
 	// Empty-key options ("= val") are ignored, but retain continuation state
 	// until flushed so indented continuations match Apache parse_option.
-	p.key = strings.TrimSpace(line[:separator])
+	p.key = string(bytes.TrimSpace(line[:separator]))
 	p.valBuf = p.valBuf[:0]
 	if p.key != "" {
-		p.valBuf = append(p.valBuf, strings.TrimSpace(line[separator+1:])...)
+		p.valBuf = append(p.valBuf, bytes.TrimSpace(line[separator+1:])...)
 	}
 	p.hasValue = true
 	return nil
@@ -471,12 +479,21 @@ func (p *hooksEnvParser) applyLine(rawLine string) error {
 
 func compileHooksEnvSections(rawSections map[string]map[string]string) map[string][]string {
 	compiled := make(map[string][]string, len(rawSections))
+	var keyStack [stackHooksEnvKeySlots]string
 	for sec, kv := range rawSections {
 		if len(kv) == 0 {
 			continue
 		}
-		env := make([]string, 0, len(kv))
-		for _, k := range slices.Sorted(maps.Keys(kv)) {
+		keys := keyStack[:0]
+		if len(kv) > len(keyStack) {
+			keys = make([]string, 0, len(kv))
+		}
+		for k := range kv {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		env := make([]string, 0, len(keys))
+		for _, k := range keys {
 			env = append(env, k+"="+kv[k])
 		}
 		compiled[sec] = env

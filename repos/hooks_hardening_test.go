@@ -171,6 +171,29 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 		}
 	}
 
+	// Lines up to bufio.MaxScanTokenSize - 1 bytes (65535B) and > 16 variables in
+	// one section parse cleanly without Scanner buffer/per-line string allocations.
+	longComment := "# " + strings.Repeat("c", 32_000) + "\r\n"
+	longVal := strings.Repeat("x", 32_000)
+	var bigEnv strings.Builder
+	bigEnv.WriteString(hooksEnvUTF8BOM)
+	bigEnv.WriteString(longComment)
+	bigEnv.WriteString("[default]\r\nBIG = ")
+	bigEnv.WriteString(longVal)
+	bigEnv.WriteString("\r\n")
+	for i := range 20 {
+		bigEnv.WriteString("VAR_")
+		bigEnv.WriteByte(byte('A' + i))
+		bigEnv.WriteString(" = ok\r\n")
+	}
+	parsedBig, err := parseHooksEnvDocument([]byte(bigEnv.String()))
+	if err != nil {
+		t.Fatalf("parseHooksEnvDocument(32KiB CRLF lines + >16 vars): %v", err)
+	}
+	if !slices.Contains(parsedBig.sections["default"], "BIG="+longVal) || len(parsedBig.sections["default"]) != 21 {
+		t.Fatalf("unexpected parsed hooks-env entries (count=%d)", len(parsedBig.sections["default"]))
+	}
+
 	// Cross-check malformed hooks-env rejection against Apache svn CLI (E200002).
 	if runtime.GOOS == "windows" {
 		return

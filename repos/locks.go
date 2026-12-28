@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -23,6 +22,7 @@ const (
 	lockActionUnlock       = "unlock"
 	hookFlagFalse          = "0"
 	hookFlagTrue           = "1"
+	stackLockKeySlots      = 16
 )
 
 // libsvn_fs/fs-loader.c: svn_fs_lock_many. Printable ASCII is XML-safe.
@@ -82,8 +82,17 @@ func (repository *Repository) LockMany(ctx context.Context, base string, revisio
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	targets := make([]lockTarget, 0, len(revisions))
-	for _, name := range slices.Sorted(maps.Keys(revisions)) {
+	var nameStack [stackLockKeySlots]string
+	names := nameStack[:0]
+	if len(revisions) > len(nameStack) {
+		names = make([]string, 0, len(revisions))
+	}
+	for name := range revisions {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	targets := make([]lockTarget, 0, len(names))
+	for _, name := range names {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -108,8 +117,17 @@ func (repository *Repository) UnlockMany(ctx context.Context, base string, token
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	targets := make([]lockTarget, 0, len(tokens))
-	for _, name := range slices.Sorted(maps.Keys(tokens)) {
+	var nameStack [stackLockKeySlots]string
+	names := nameStack[:0]
+	if len(tokens) > len(nameStack) {
+		names = make([]string, 0, len(tokens))
+	}
+	for name := range tokens {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	targets := make([]lockTarget, 0, len(names))
+	for _, name := range names {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -150,7 +168,7 @@ func (repository *Repository) changeLocks(ctx context.Context, targets []lockTar
 		return svn.ErrFSNoUser
 	}
 	paths := batch.apply(ctx, ready, expiration, force, checkRevision)
-	if paths == "" {
+	if len(paths) == 0 {
 		return batch.callbackErr
 	}
 	return batch.postHook(ctx, paths)
@@ -207,8 +225,8 @@ func (batch *lockBatch) prepare(ctx context.Context, targets []lockTarget, flag 
 	return ready
 }
 
-func (batch *lockBatch) apply(ctx context.Context, ready []lockTarget, expiration time.Time, force, checkRevision bool) string {
-	var paths strings.Builder
+func (batch *lockBatch) apply(ctx context.Context, ready []lockTarget, expiration time.Time, force, checkRevision bool) []byte {
+	var paths []byte
 	for _, target := range ready {
 		if err := ctx.Err(); err != nil {
 			batch.report(target.name, nil, err)
@@ -216,12 +234,12 @@ func (batch *lockBatch) apply(ctx context.Context, ready []lockTarget, expiratio
 		}
 		lock, err := batch.applyTarget(ctx, target, expiration, force, checkRevision)
 		if err == nil {
-			paths.WriteString(target.path)
-			paths.WriteByte('\n')
+			paths = append(paths, target.path...)
+			paths = append(paths, '\n')
 		}
 		batch.report(target.name, lock, err)
 	}
-	return paths.String()
+	return paths
 }
 
 func (batch *lockBatch) applyTarget(ctx context.Context, target lockTarget, expiration time.Time, force, checkRevision bool) (*svn.Lock, error) {
@@ -234,10 +252,10 @@ func (batch *lockBatch) applyTarget(ctx context.Context, target lockTarget, expi
 	return batch.repo.fs.Lock(ctx, target.path, target.token, batch.user, batch.comment, expiration, force)
 }
 
-func (batch *lockBatch) postHook(ctx context.Context, paths string) error {
+func (batch *lockBatch) postHook(ctx context.Context, paths []byte) error {
 	postCtx, cancelPost := postHookContext(ctx)
 	defer cancelPost()
-	_, err := batch.repo.RunHook(postCtx, "post-"+batch.action, []string{batch.repo.path, batch.user}, []byte(paths))
+	_, err := batch.repo.RunHook(postCtx, "post-"+batch.action, []string{batch.repo.path, batch.user}, paths)
 	if err == nil {
 		return batch.callbackErr
 	}
