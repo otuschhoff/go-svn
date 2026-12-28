@@ -160,11 +160,8 @@ func (a *unauthorizedBodyAdapter) Write(p []byte) (int, error) {
 	if a.rewrote401 {
 		return len(p), nil
 	}
-	n, err := a.ResponseWriter.Write(p)
-	if err != nil {
-		return n, fmt.Errorf("write response: %w", err)
-	}
-	return n, nil
+	var out io.Writer = a.ResponseWriter
+	return out.Write(p)
 }
 
 // isHTTPTokenChar reports whether b is an RFC 9110 Section 5.1 tchar.
