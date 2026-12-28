@@ -114,7 +114,7 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 	return &Report{
 		repo: r, base: base, target: target, dest: dest, uuid: []byte(uuid), revision: revision,
 		editor: editor, text: textDeltas, depth: depth, ignore: ignoreAncestry, copyfrom: sendCopyfrom,
-		switching: switchPath != "", authz: authzRead, infos: make(map[svn.Revnum]reportRevInfo),
+		switching: switchPath != "", authz: authzRead,
 	}, nil
 }
 

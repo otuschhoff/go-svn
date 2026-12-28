@@ -204,4 +204,35 @@ func TestEmitPropDiffsCancellationBothLoops(t *testing.T) {
 			t.Fatalf("emitPropDiffs(additions mid-cancel) = (%v, seen=%v), want (context.Canceled, [add1])", err, seen)
 		}
 	})
+
+	t.Run("reportStream_inline_scratch_and_heap_fallback_roundtrip", func(t *testing.T) {
+		t.Parallel()
+		var s reportStream
+		t.Cleanup(func() { _ = s.close() })
+		shortPath := "trunk/short.txt"
+		longPath := "trunk/" + string(make([]byte, inlineScratchBytes+32))
+		longBuf := []byte(longPath)
+		for i := len("trunk/"); i < len(longBuf); i++ {
+			longBuf[i] = 'x'
+		}
+		longPath = string(longBuf)
+		if err := s.append(pathInfo{name: shortPath, rev: 1, depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.append(pathInfo{name: longPath, link: "/link", token: "opaquelocktoken:1", rev: 2, depth: svn.DepthFiles, empty: true}); err != nil { //nolint:gosec // Subversion lock URI, not a credential
+			t.Fatal(err)
+		}
+		if err := s.rewind(); err != nil {
+			t.Fatal(err)
+		}
+		if s.lookahead == nil || s.lookahead.name != shortPath || s.scratch != nil {
+			t.Fatalf("short record allocated heap scratch or mismatched: lookahead=%+v scratchLen=%d", s.lookahead, len(s.scratch))
+		}
+		if err := s.advance(); err != nil {
+			t.Fatal(err)
+		}
+		if s.lookahead == nil || s.lookahead.name != longPath || s.lookahead.link != "/link" || s.lookahead.token != "opaquelocktoken:1" {
+			t.Fatalf("long record mismatch: %+v", s.lookahead)
+		}
+	})
 }

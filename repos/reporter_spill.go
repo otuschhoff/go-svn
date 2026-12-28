@@ -21,6 +21,7 @@ const (
 	// so a misbehaving client cannot exhaust server temporary storage.
 	maxReportSpillBytes int64 = 256 << 20
 	reportSpillPattern        = "svn-report-*"
+	inlineScratchBytes        = 256
 )
 
 //nolint:gochecknoglobals // immutable zero-length io.Reader used to detach pooled bufio.Reader references
@@ -37,16 +38,17 @@ var reportReaderPool = sync.Pool{
 }
 
 type reportStream struct {
-	memory    bytes.Buffer
-	file      *os.File
-	writer    *bufio.Writer
-	reader    *bufio.Reader
-	scratch   []byte
-	written   int64
-	maxBytes  int64 // zero defaults to maxReportSpillBytes; tests may override
-	remaining int64
-	maxField  uint64
-	lookahead *pathInfo
+	memory        bytes.Buffer
+	file          *os.File
+	writer        *bufio.Writer
+	reader        *bufio.Reader
+	scratch       []byte
+	inlineScratch [inlineScratchBytes]byte
+	written       int64
+	maxBytes      int64 // zero defaults to maxReportSpillBytes; tests may override
+	remaining     int64
+	maxField      uint64
+	lookahead     *pathInfo
 }
 
 func (s *reportStream) Write(p []byte) (int, error) {
@@ -190,10 +192,15 @@ func (s *reportStream) advance() error {
 			return svn.ErrReposBadRevisionReport
 		}
 		size := int(n) //nolint:gosec // G115: bounded by s.maxField, which tracks Go string lengths written to this stream.
-		if cap(s.scratch) < size {
-			s.scratch = make([]byte, size)
+		var data []byte
+		if size <= len(s.inlineScratch) {
+			data = s.inlineScratch[:size]
+		} else {
+			if cap(s.scratch) < size {
+				s.scratch = make([]byte, size)
+			}
+			data = s.scratch[:size]
 		}
-		data := s.scratch[:size]
 		if _, err := io.ReadFull(r, data); err != nil {
 			return err
 		}
