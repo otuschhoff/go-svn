@@ -386,6 +386,9 @@ func (c *connection) fileRev(ctx context.Context, rev ra.FileRevision) error {
 	}
 	diffs := make([]rasvn.Item, 0, len(rev.PropDiffs))
 	for _, name := range slices.Sorted(maps.Keys(rev.PropDiffs)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		diffs = append(diffs, rasvn.List(str(name), optionalValue(rev.PropDiffs[name])))
 	}
 	if err := c.writer.WriteTuple("crllb", rev.Path, rev.Revision, propItems(rev.RevProps), diffs, rev.Merged); err != nil {

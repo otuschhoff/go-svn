@@ -423,6 +423,29 @@ func TestLargeListHelpersHonorContextCancellation(t *testing.T) {
 	if err := c.fileRev(canceled, ra.FileRevision{Path: "/a", Revision: 1}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("fileRev(canceled) = %v, want context.Canceled", err)
 	}
+	// Cancellation arriving mid-PropDiffs loop must abort before writing metadata or terminator.
+	var midOut bytes.Buffer
+	cMid := &connection{output: &midOut}
+	cMid.writer = rasvn.NewWriter(cMid)
+	midCtx := &cancelAfterNErrChecks{Context: t.Context(), remaining: 2}
+	err := cMid.fileRev(midCtx, ra.FileRevision{
+		Path:     "/a",
+		Revision: 1,
+		PropDiffs: svn.Props{
+			"k1": []byte("v1"),
+			"k2": []byte("v2"),
+			"k3": []byte("v3"),
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("fileRev(mid-PropDiffs cancel) = %v, want context.Canceled", err)
+	}
+	if flushErr := cMid.writer.Flush(); flushErr != nil {
+		t.Fatal(flushErr)
+	}
+	if midOut.Len() != 0 {
+		t.Fatalf("expected 0 bytes written after mid-PropDiffs cancellation, got %q", midOut.String())
+	}
 
 	// parseLockTargets preserves both canonical names and raw wire spellings.
 	targets, err := parseLockTargets(t.Context(), []rasvn.Item{rasvn.List(str("/trunk//a.txt"), rasvn.List(str("tok")))}, true)
@@ -432,6 +455,19 @@ func TestLargeListHelpersHonorContextCancellation(t *testing.T) {
 	if targets.names[0] != "trunk/a.txt" || targets.originals[0] != "/trunk//a.txt" {
 		t.Fatalf("parseLockTargets = (canonical=%q, original=%q)", targets.names[0], targets.originals[0])
 	}
+}
+
+type cancelAfterNErrChecks struct {
+	context.Context
+	remaining int
+}
+
+func (c *cancelAfterNErrChecks) Err() error {
+	if c.remaining <= 0 {
+		return context.Canceled
+	}
+	c.remaining--
+	return nil
 }
 
 func TestLogEventSanitizesControlCharacters(t *testing.T) {
