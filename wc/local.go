@@ -839,7 +839,8 @@ func (op *copyMetadata) syncDestination(ctx context.Context, dstAbs string, part
 		if node.kind != svn.NodeFile.String() || node.presence != string(PresenceNormal) || !strings.Contains(node.properties, props.NeedsLock) {
 			continue
 		}
-		if err := op.dst.syncFileFlags(ctx, rel); err != nil {
+		// A file that is missing in the source is missing in the copy too.
+		if err := op.dst.syncFileFlags(ctx, rel); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			return err
 		}
 	}

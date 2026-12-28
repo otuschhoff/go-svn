@@ -57,3 +57,43 @@ func TestCopyMissingSource(t *testing.T) {
 		t.Errorf("w/d: %q, %v", data, err)
 	}
 }
+
+// The flags of svn:needs-lock are not set on files that are missing, also in a directory that is only partly missing.
+func TestCopyMissingNeedsLock(t *testing.T) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	must(err)
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	runCLI(t, "co", repo.URL(), "w")
+	runCLI(t, "mkdir", "w/d")
+	for _, name := range []string{"w/d/f", "w/d/g"} {
+		must(os.WriteFile(name, []byte("aaa\n"), 0o600))
+		runCLI(t, "add", name)
+		runCLI(t, "ps", "svn:needs-lock", "x", name)
+	}
+	runCLI(t, "ci", "-mx", "w")
+
+	must(os.Remove("w/d/f"))
+	runCLI(t, "cp", "w/d/f", "w/file")
+	runCLI(t, "cp", "w/d", "w/copy")
+	runCLI(t, "mv", "w/d", "w/moved")
+	for _, name := range []string{"w/file", "w/copy/f", "w/moved/f"} {
+		if out := runCLI(t, "st", "--depth", "empty", name); out != "!       "+filepath.FromSlash(name)+"\n" {
+			t.Errorf("status of %s: %q", name, out)
+		}
+	}
+	if out := runCLI(t, "info", "--show-item", "schedule", "w/d"); out != "delete\n" {
+		t.Errorf("schedule of the moved directory: %q", out)
+	}
+	for _, name := range []string{"w/copy/g", "w/moved/g"} {
+		if _, err := os.Stat(name); err != nil {
+			t.Error(err)
+		}
+	}
+}
