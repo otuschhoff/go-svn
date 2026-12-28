@@ -77,13 +77,32 @@ func TestDumpLoadFormatV1ConcatenatedStreamsMissingHeaderAndTypedNil(t *testing.
 		}
 	}
 
-	// Format version 1 is accepted (matching Apache svnadmin load), while 0 and 4 are rejected.
-	const v1Stream = "SVN-fs-dump-format-version: 1\n\n" +
-		"Revision-number: 0\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n" +
-		"Revision-number: 1\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n" +
-		"Node-path: v1.txt\nNode-kind: file\nNode-action: add\nProp-content-length: 10\nText-content-length: 3\nContent-length: 13\n\nPROPS-END\nv1\n\n\n"
+	// Format version 1 is accepted (matching Apache svnadmin load), including
+	// legacy v1 node records that omit Prop-content-length / Text-content-length
+	// (even when a property value itself contains literal "PROPS-END\n"), while
+	// 0 and 4 are rejected.
+	const v1PropVal = "line1\nPROPS-END\nline2"
+	v1PropBlock := fmt.Sprintf("K 7\ncustomp\nV %d\n%s\nPROPS-END\n", len(v1PropVal), v1PropVal)
+	const v1Body = "v1 legacy text\n"
+	v1Stream := "SVN-fs-dump-format-version: 1\n\n" +
+		"Revision-number: 0\nContent-length: 10\n\nPROPS-END\n\n" +
+		"Revision-number: 1\nContent-length: 10\n\nPROPS-END\n\n" +
+		"Node-path: v1dir\nNode-kind: dir\nNode-action: add\nContent-length: 10\n\nPROPS-END\n\n" +
+		fmt.Sprintf("Node-path: v1dir/v1.txt\nNode-kind: file\nNode-action: add\nContent-length: %d\n\n%s%s\n\n", len(v1PropBlock)+len(v1Body), v1PropBlock, v1Body)
 	if err = repo.Load(typedNilCtx, strings.NewReader(v1Stream), LoadOptions{}); err != nil {
-		t.Fatalf("Load(format v1) failed: %v", err)
+		t.Fatalf("Load(legacy format v1 without Prop/Text-content-length) failed: %v", err)
+	}
+	r1Root, _, err := repo.Root(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotV1Text bytes.Buffer
+	if err = r1Root.FileContents(ctx, "/v1dir/v1.txt", &gotV1Text); err != nil || gotV1Text.String() != v1Body {
+		t.Fatalf("v1 loaded file text = (%q, %v), want %q", gotV1Text.String(), err, v1Body)
+	}
+	gotV1Props, err := r1Root.NodeProps(ctx, "/v1dir/v1.txt")
+	if err != nil || string(gotV1Props["customp"]) != v1PropVal {
+		t.Fatalf("v1 loaded file props = (%q, %v), want %q", gotV1Props["customp"], err, v1PropVal)
 	}
 	for _, badVer := range []string{"0", "4"} {
 		badStream := "SVN-fs-dump-format-version: " + badVer + "\n\n"
@@ -148,11 +167,39 @@ func TestDumpLoadFormatV1ConcatenatedStreamsMissingHeaderAndTypedNil(t *testing.
 		t.Fatalf("concatenated Load UUID = (%q, %v), want first stream UUID %q", gotUUID, err, origUUID)
 	}
 
-	// Canceled context during large readDumpContent returns context.Canceled directly (Tier 1).
+	// Call readDumpContent directly to exercise the large-read cancellation loop
+	// and assert exact unwrapped context.Canceled identity (Tier 1).
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	bigHeader := fmt.Sprintf("SVN-fs-dump-format-version: 2\n\nNode-path: x\nContent-length: %d\n\n", initialDumpRecordAllocCap*2)
-	if err = dst.Load(canceled, strings.NewReader(bigHeader), LoadOptions{}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Load(canceled) = %v, want context.Canceled", err)
+	bigPayload := bytes.Repeat([]byte("a"), initialDumpRecordAllocCap*2)
+	if _, err = readDumpContent(canceled, bytes.NewReader(bigPayload), len(bigPayload)); err != context.Canceled { //nolint:errorlint // intentionally verifying zero-alloc Tier-1 unwrapped pass-through
+		t.Fatalf("readDumpContent(pre-canceled) = %v (%T), want exact context.Canceled", err, err)
 	}
+
+	// Cancellation arriving mid-stream between chunks also returns exact context.Canceled.
+	midCtx, midCancel := context.WithCancel(ctx)
+	defer midCancel()
+	midReader := &cancelAfterFirstRead{data: bigPayload, cancel: midCancel}
+	if _, err = readDumpContent(midCtx, midReader, len(bigPayload)); err != context.Canceled { //nolint:errorlint // intentionally verifying zero-alloc Tier-1 unwrapped pass-through
+		t.Fatalf("readDumpContent(mid-canceled) = %v (%T), want exact context.Canceled", err, err)
+	}
+}
+
+type cancelAfterFirstRead struct {
+	data   []byte
+	offset int
+	cancel context.CancelFunc
+}
+
+func (r *cancelAfterFirstRead) Read(p []byte) (int, error) {
+	if r.offset >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.offset:])
+	r.offset += n
+	if r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+	}
+	return n, nil
 }

@@ -190,7 +190,7 @@ func (s *loadState) handleRecord(ctx context.Context, record dumpRecord) error {
 		if s.current == nil || s.current.transaction == nil {
 			return svn.NewError(svn.ErrMalformedFile, "node record outside a revision")
 		}
-		return s.repo.applyLoadNode(ctx, s.current, record, s.parentDir, s.revisionMap)
+		return s.repo.applyLoadNode(ctx, s.current, record, s.version, s.parentDir, s.revisionMap)
 	default:
 		return svn.NewError(svn.ErrMalformedFile, "unknown dump record")
 	}
@@ -289,7 +289,7 @@ func (repository *Repository) replaceRevisionProperties(ctx context.Context, rev
 	})
 }
 
-func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadRevision, record dumpRecord, parentDir string, revisions map[svn.Revnum]svn.Revnum) error {
+func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadRevision, record dumpRecord, formatVersion int, parentDir string, revisions map[svn.Revnum]svn.Revnum) error {
 	nodePath, err := joinLoadPath(parentDir, record.headers[dumpHeaderNodePath])
 	if err != nil {
 		return err
@@ -301,29 +301,92 @@ func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadR
 	if action == dumpActionDelete {
 		return nil
 	}
-	propertyLength, err := dumpLength(record.headers, dumpHeaderPropContentLen)
+	propertyLength, textLength, hasText, err := nodeContentSplit(record, formatVersion)
 	if err != nil {
 		return err
-	}
-	textLength, err := dumpLength(record.headers, dumpHeaderTextContentLen)
-	if err != nil {
-		return err
-	}
-	if propertyLength > len(record.content) || textLength > len(record.content)-propertyLength {
-		return svn.NewError(svn.ErrIncompleteData, "node content is truncated")
-	}
-	if propertyLength+textLength != len(record.content) {
-		return svn.NewError(svn.ErrMalformedFile, "node content lengths do not match Content-length")
 	}
 	if propertyLength != 0 {
 		if err := applyLoadProps(ctx, revision.root, nodePath, record.content[:propertyLength], record.headers[dumpHeaderPropDelta] == dumpBoolTrue); err != nil {
 			return err
 		}
 	}
-	if textLength != 0 || record.headers[dumpHeaderTextContentLen] != "" {
+	if hasText {
 		return applyLoadText(ctx, revision.root, nodePath, record.content[propertyLength:propertyLength+textLength], record.headers)
 	}
 	return nil
+}
+
+// nodeContentSplit determines property and text byte slices for a node record.
+// Format v1 (notes/dump-load-format.txt) omitted Prop-content-length and
+// Text-content-length, placing a PROPS-END-terminated hash directly before the
+// node's fulltext inside Content-length.
+func nodeContentSplit(record dumpRecord, formatVersion int) (int, int, bool, error) {
+	hasPropHeader := record.headers[dumpHeaderPropContentLen] != ""
+	hasTextHeader := record.headers[dumpHeaderTextContentLen] != ""
+	if formatVersion == dumpFormatV1 && !hasPropHeader && !hasTextHeader && len(record.content) > 0 {
+		propLen, err := v1PropBlockLen(record.content)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		textLen := len(record.content) - propLen
+		kind := parseDumpNodeKind(record.headers["Node-kind"])
+		if textLen > 0 && kind == svn.NodeDir {
+			return 0, 0, false, svn.NewError(svn.ErrMalformedFile, "directory node has unexpected text content")
+		}
+		return propLen, textLen, textLen > 0 || kind == svn.NodeFile, nil
+	}
+	propLen, err := dumpLength(record.headers, dumpHeaderPropContentLen)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	textLen, err := dumpLength(record.headers, dumpHeaderTextContentLen)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if propLen > len(record.content) || textLen > len(record.content)-propLen {
+		return 0, 0, false, svn.NewError(svn.ErrIncompleteData, "node content is truncated")
+	}
+	if propLen+textLen != len(record.content) {
+		return 0, 0, false, svn.NewError(svn.ErrMalformedFile, "node content lengths do not match Content-length")
+	}
+	return propLen, textLen, textLen != 0 || hasTextHeader, nil
+}
+
+// v1PropBlockLen scans a format-v1 property hash block from offset 0 through
+// its terminating "PROPS-END\n" using exact K/V byte lengths so property
+// values containing literal "PROPS-END\n" are never mis-split.
+func v1PropBlockLen(data []byte) (int, error) {
+	pos := 0
+	for pos < len(data) {
+		if bytes.HasPrefix(data[pos:], []byte(dumpPropsEnd)) {
+			return pos + len(dumpPropsEnd), nil
+		}
+		var err error
+		if pos, err = skipV1HashEntry(data, pos, 'K'); err != nil {
+			return 0, err
+		}
+		if pos, err = skipV1HashEntry(data, pos, 'V'); err != nil {
+			return 0, err
+		}
+	}
+	return 0, svn.NewError(svn.ErrMalformedFile, "property block has no PROPS-END")
+}
+
+func skipV1HashEntry(data []byte, pos int, kind byte) (int, error) {
+	nl := bytes.IndexByte(data[pos:], '\n')
+	if nl < 3 || data[pos] != kind || data[pos+1] != ' ' {
+		return 0, svn.NewError(svn.ErrMalformedFile, "invalid v1 property hash entry")
+	}
+	n, err := strconv.ParseUint(string(data[pos+2:pos+nl]), 10, 31)
+	if err != nil {
+		return 0, svn.NewError(svn.ErrMalformedFile, "invalid v1 property length")
+	}
+	valStart := pos + nl + 1
+	valEnd := valStart + int(n)
+	if valEnd >= len(data) || data[valEnd] != '\n' {
+		return 0, svn.NewError(svn.ErrIncompleteData, "v1 property block is truncated")
+	}
+	return valEnd + 1, nil
 }
 
 func applyLoadAction(ctx context.Context, revision *loadRevision, nodePath, action string, headers map[string]string, parentDir string, revisions map[svn.Revnum]svn.Revnum) error {
