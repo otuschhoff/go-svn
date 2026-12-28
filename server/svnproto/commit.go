@@ -2,19 +2,24 @@ package svnproto
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
-	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 // svnserve/serve.c (1.15.0): change_rev_prop, change_rev_prop2, do_change_rev_prop.
@@ -276,8 +281,16 @@ type (
 	}
 )
 
+const commitMergeinfoLeadingSpace = " \t\v\f"
+
+type commitMergeRange struct {
+	start       int64
+	end         int64
+	inheritable bool
+}
+
 // libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_change_node_prop.
-func validateCommitNodeProp(nodePath, name string, value []byte) error {
+func validateCommitNodeProp(ctx context.Context, nodePath, name string, value []byte) error {
 	if err := repos.ValidateWriteProp(name, value); err != nil {
 		return err
 	}
@@ -287,8 +300,127 @@ func validateCommitNodeProp(nodePath, name string, value []byte) error {
 	if bytes.IndexByte(value, 0) >= 0 {
 		return svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Commit rejected because mergeinfo on '%s' contains unexpected string terminator", nodePath))
 	}
-	if _, err := mergeinfo.Parse(string(value)); err != nil {
+	if err := validateCommitMergeinfo(ctx, string(value)); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		return svn.Wrap(svn.ErrMergeinfoParseError, fmt.Sprintf("Commit rejected because mergeinfo on '%s' is syntactically invalid", nodePath), err)
+	}
+	return nil
+}
+
+// validateCommitMergeinfo validates svn:mergeinfo syntax per Apache Subversion's
+// libsvn_subr/mergeinfo.c (svn_mergeinfo_parse) without mutating the property
+// bytes. Ranges for repeated paths are accumulated and checked once in O(N log N)
+// with context cancellation so crafted multi-line payloads cannot trigger
+// quadratic merge churn on a server worker.
+func validateCommitMergeinfo(ctx context.Context, value string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if value == "" {
+		return nil
+	}
+	if trimmed, hadLF := strings.CutSuffix(value, "\n"); hadLF && trimmed != "" && trimmed != "\r" {
+		value = trimmed
+	}
+	byPath := make(map[string][]commitMergeRange)
+	for line := range strings.SplitSeq(value, "\n") {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		line = strings.TrimSuffix(line, "\r")
+		sep := strings.LastIndexByte(line, ':')
+		if sep < 0 {
+			return svn.NewError(svn.ErrMergeinfoParseError, "Pathname not terminated by ':'")
+		}
+		rawPath, rawRanges := line[:sep], line[sep+1:]
+		if !utf8.ValidString(rawPath) || strings.IndexByte(rawPath, 0) >= 0 {
+			return svn.NewError(svn.ErrMergeinfoParseError, "invalid mergeinfo path")
+		}
+		canon := svnpath.FspathCanonicalize(rawPath)
+		updated, err := appendCommitRangelist(ctx, byPath[canon], rawRanges)
+		if err != nil {
+			return err
+		}
+		byPath[canon] = updated
+	}
+	for _, ranges := range byPath {
+		if err := checkCommitMergeinfoConflicts(ctx, ranges); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func appendCommitRangelist(ctx context.Context, dst []commitMergeRange, value string) ([]commitMergeRange, error) {
+	value = strings.TrimLeft(value, commitMergeinfoLeadingSpace)
+	if value == "" {
+		return nil, svn.NewError(svn.ErrMergeinfoParseError, "empty rangelist")
+	}
+	for field := range strings.SplitSeq(value, ",") {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		inheritable := !strings.HasSuffix(field, "*")
+		trimmed := strings.TrimSuffix(field, "*")
+		first, last, paired := strings.Cut(trimmed, "-")
+		start, err := parseCommitMergeRev(first)
+		if err != nil {
+			return nil, err
+		}
+		end := start
+		if paired {
+			end, err = parseCommitMergeRev(last)
+			if err != nil {
+				return nil, err
+			}
+			if end <= start {
+				return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Unable to parse reversed revision range '%s'", trimmed))
+			}
+		}
+		dst = append(dst, commitMergeRange{start: start - 1, end: end, inheritable: inheritable})
+	}
+	return dst, nil
+}
+
+func parseCommitMergeRev(field string) (int64, error) {
+	if field == "" || field[0] < '0' || field[0] > '9' {
+		return 0, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Could not parse mergeinfo string '%s'", field))
+	}
+	n, err := strconv.ParseInt(field, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Could not parse mergeinfo string '%s'", field))
+	}
+	return n, nil
+}
+
+func checkCommitMergeinfoConflicts(ctx context.Context, ranges []commitMergeRange) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(ranges) < 2 {
+		return nil
+	}
+	slices.SortFunc(ranges, func(a, b commitMergeRange) int {
+		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.end, b.end))
+	})
+	var maxInh, maxNonInh int64
+	for _, r := range ranges {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if r.inheritable {
+			if maxNonInh > r.start {
+				return svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
+			}
+			maxInh = max(maxInh, r.end)
+		} else {
+			if maxInh > r.start {
+				return svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
+			}
+			maxNonInh = max(maxNonInh, r.end)
+		}
 	}
 	return nil
 }
@@ -350,14 +482,14 @@ func (d commitDir) DeleteEntry(ctx context.Context, name string, rev svn.Revnum)
 }
 
 func (d commitDir) ChangeProp(ctx context.Context, name string, value []byte) error {
-	if err := validateCommitNodeProp(d.path, name, value); err != nil {
+	if err := validateCommitNodeProp(ctx, d.path, name, value); err != nil {
 		return err
 	}
 	return editError(d.DirEditor.ChangeProp(ctx, name, value))
 }
 
 func (f commitFileEditor) ChangeProp(ctx context.Context, name string, value []byte) error {
-	if err := validateCommitNodeProp(f.path, name, value); err != nil {
+	if err := validateCommitNodeProp(ctx, f.path, name, value); err != nil {
 		return err
 	}
 	return editError(f.FileEditor.ChangeProp(ctx, name, value))

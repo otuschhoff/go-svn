@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +37,7 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 	t.Parallel()
 	ctx := t.Context()
 
-	err := validateCommitNodeProp("/trunk/a.txt", props.Mergeinfo, []byte("badinfo"))
+	err := validateCommitNodeProp(ctx, "/trunk/a.txt", props.Mergeinfo, []byte("badinfo"))
 	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrMergeinfoParseError {
 		t.Fatalf("validateCommitNodeProp(bad syntax) = %v, want ErrMergeinfoParseError (200020)", err)
 	}
@@ -44,7 +45,7 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 		t.Fatalf("unexpected error message: %v", err)
 	}
 
-	nulErr := validateCommitNodeProp("/trunk", props.Mergeinfo, []byte("/a:1\x00junk"))
+	nulErr := validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte("/a:1\x00junk"))
 	if code, ok := svn.ErrorCode(nulErr); !ok || code != svn.ErrMergeinfoParseError {
 		t.Fatalf("validateCommitNodeProp(NUL) = %v, want ErrMergeinfoParseError (200020)", nulErr)
 	}
@@ -52,12 +53,41 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 		t.Fatalf("unexpected NUL error message: %v", nulErr)
 	}
 
-	// Valid mergeinfo and nil deletion values pass cleanly.
-	if err = validateCommitNodeProp("/trunk", props.Mergeinfo, []byte("/branches/b1:2-4\n")); err != nil {
-		t.Fatalf("validateCommitNodeProp(valid) = %v", err)
+	// Valid mergeinfo (including relative/canonicalizable paths per Apache issue #3547)
+	// and nil deletion values pass cleanly.
+	for _, valid := range []string{"", "/branches/b1:2-4\n", "trunk:1\n", "/trunk/:1\n", "//trunk: \v1,2\n"} {
+		if err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte(valid)); err != nil {
+			t.Fatalf("validateCommitNodeProp(valid %q) = %v", valid, err)
+		}
 	}
-	if err = validateCommitNodeProp("/trunk", props.Mergeinfo, nil); err != nil {
+	if err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, nil); err != nil {
 		t.Fatalf("validateCommitNodeProp(delete nil) = %v", err)
+	}
+
+	// Repeated relative + absolute paths with conflicting inheritance fail with ErrMergeinfoParseError,
+	// and blank lines or spaces around commas are rejected matching Apache svn_mergeinfo_parse.
+	for _, invalid := range []string{"trunk:1-5\n/trunk:3-4*", "\n", "/trunk:1\n\n/b:2", "/trunk:1 ,2"} {
+		if err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte(invalid)); !errors.Is(err, svn.ErrMergeinfoParseError) {
+			t.Fatalf("validateCommitNodeProp(invalid %q) = %v, want ErrMergeinfoParseError", invalid, err)
+		}
+	}
+
+	// Pre-canceled context returns unwrapped context.Canceled directly (Tier 1).
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err = validateCommitNodeProp(canceled, "/trunk", props.Mergeinfo, []byte("/a:1\n/a:3\n")); err != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
+		t.Fatalf("validateCommitNodeProp(canceled) = %v, want context.Canceled", err)
+	}
+
+	// Large repeated-path input scales in O(N log N) without quadratic merge churn.
+	var manyLines strings.Builder
+	for i := range 20000 {
+		manyLines.WriteString("/a:")
+		manyLines.WriteString(strconv.Itoa(i*2 + 1))
+		manyLines.WriteByte('\n')
+	}
+	if err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte(manyLines.String())); err != nil {
+		t.Fatalf("validateCommitNodeProp(20k repeated-path lines) = %v", err)
 	}
 
 	// Verify full end-to-end ra_svn wire parity on a subpath session (svn://h/repo/trunk).
@@ -170,6 +200,26 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 	if !strings.Contains(out5.String(), "Commit rejected because mergeinfo on '/trunk/a/b/c.txt' is syntactically invalid") {
 		t.Fatalf("nested open-file duplicated path segment: %s", out5.String())
 	}
+
+	// Relative merge-source path (trunk:1) succeeds over ra_svn and preserves original bytes.
+	relWire := "( 2 ( edit-pipeline svndiff1 ) 18:svn://h/repo/trunk 4:test ( ) ) ( EXTERNAL ( ) ) " +
+		"( commit ( 3:rel ) ) ( open-root ( ( 2 ) 1:r ) ) " +
+		"( change-dir-prop ( 1:r 13:svn:mergeinfo ( 7:trunk:1 ) ) ) " +
+		"( close-dir ( 1:r ) ) ( close-edit ( ) ) "
+	var outRel bytes.Buffer
+	cRel := connection{reader: rasvn.NewReader(strings.NewReader(relWire)), writer: rasvn.NewWriter(&outRel), tunnelUser: "alice"}
+	if err = cRel.handshake(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, cRel.session)
+	outRel.Reset()
+	if err = cRel.commands(ctx); err != nil {
+		t.Fatalf("relative mergeinfo commit failed: %v (wire=%s)", err, outRel.String())
+	}
+	_, _, props3, err := cRel.session.GetDir(ctx, "", 3, 0)
+	if err != nil || string(props3[props.Mergeinfo]) != "trunk:1" {
+		t.Fatalf("stored relative mergeinfo = (%q, %v), want %q", props3[props.Mergeinfo], err, "trunk:1")
+	}
 }
 
 func TestSVNServeMergeinfoParityOracle(t *testing.T) {
@@ -204,6 +254,23 @@ func TestSVNServeMergeinfoParityOracle(t *testing.T) {
 	}
 	if !bytes.Contains(out, []byte("200020")) || !bytes.Contains(out, []byte("Commit rejected because mergeinfo on '/' is syntactically invalid")) {
 		t.Fatalf("unexpected svnserve output: %s", out)
+	}
+
+	// Relative merge-source path (trunk:1) is accepted by Apache svnserve.
+	relWire := "( 2 ( edit-pipeline svndiff1 absent-entries depth mergeinfo log-revprops ) 15:svn://localhost 10:SVN/1.15.0 ( ) ) " +
+		"( ANONYMOUS ( 0: ) ) " +
+		"( commit ( 4:test ( ) false ( ( 7:svn:log 4:test ) ) ) ) " +
+		"( open-root ( ( 0 ) 2:d0 ) ) " +
+		"( change-dir-prop ( 2:d0 13:svn:mergeinfo ( 7:trunk:1 ) ) ) " +
+		"( close-dir ( 2:d0 ) ) ( close-edit ( ) ) "
+	relCmd := exec.CommandContext(ctx, "svnserve", "-i", "-r", repoDir, "--config-file", confPath) //nolint:gosec // test-only invocation of local Apache svnserve binary
+	relCmd.Stdin = strings.NewReader(relWire)
+	relOut, relErr := relCmd.CombinedOutput()
+	if relErr != nil {
+		t.Fatalf("svnserve -i (relative mergeinfo): %v: %s", relErr, relOut)
+	}
+	if bytes.Contains(relOut, []byte("200020")) || !bytes.Contains(relOut, []byte("( 1 (")) {
+		t.Fatalf("Apache svnserve did not commit relative mergeinfo trunk:1: %s", relOut)
 	}
 }
 
