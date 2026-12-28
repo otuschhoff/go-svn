@@ -375,59 +375,85 @@ func parseHooksEnvDocument(data []byte) (*hooksEnvDoc, error) {
 	if bytes.IndexByte(data, 0) >= 0 {
 		return nil, svn.NewError(svn.ErrMalformedFile, "hooks-env contains NUL byte")
 	}
-	rawSections := make(map[string]map[string]string)
-	section := ""
-	lastKey := ""
+	parser := hooksEnvParser{sections: make(map[string]map[string]string)}
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
-		var err error
-		section, lastKey, err = applyHooksEnvLine(rawSections, section, lastKey, scanner.Text())
-		if err != nil {
+		if err := parser.applyLine(scanner.Text()); err != nil {
 			return nil, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, svn.Wrap(svn.ErrMalformedFile, "read hooks-env", err)
 	}
-	return &hooksEnvDoc{sections: compileHooksEnvSections(rawSections)}, nil
+	parser.flush()
+	return &hooksEnvDoc{sections: compileHooksEnvSections(parser.sections)}, nil
 }
 
-// applyHooksEnvLine parses one INI line matching libsvn_subr/config_file.c:
-// comment lines (#/;), [section] headers, indented RFC-822 continuation lines,
-// and key=value / key:value options, rejecting malformed headers/orphan lines
-// with svn.ErrMalformedFile (E200002).
-func applyHooksEnvLine(rawSections map[string]map[string]string, section, lastKey, rawLine string) (string, string, error) {
-	line := strings.TrimSpace(rawLine)
-	if line == "" || line[0] == '#' || line[0] == ';' {
-		return section, "", nil
+// hooksEnvParser parses INI hooks-env files matching libsvn_subr/config_file.c:
+// comment lines (#/;), [section] headers, indented RFC-822 continuation lines
+// (including indented #/; text before any blank line), and key=value / key:value
+// options, accumulating continuations in a reusable byte buffer to stay O(N).
+type hooksEnvParser struct {
+	sections map[string]map[string]string
+	section  string
+	key      string
+	valBuf   []byte
+	hasValue bool
+}
+
+func (p *hooksEnvParser) flush() {
+	if !p.hasValue {
+		return
 	}
-	if (rawLine[0] == ' ' || rawLine[0] == '\t') && section != "" && lastKey != "" {
-		rawSections[section][lastKey] += " " + line
-		return section, lastKey, nil
+	if p.sections[p.section] == nil {
+		p.sections[p.section] = make(map[string]string)
+	}
+	p.sections[p.section][p.key] = string(p.valBuf)
+	p.valBuf = p.valBuf[:0]
+	p.key = ""
+	p.hasValue = false
+}
+
+func (p *hooksEnvParser) applyLine(rawLine string) error {
+	line := strings.TrimSpace(rawLine)
+	if line == "" {
+		// Blank lines terminate any active continuation.
+		p.flush()
+		return nil
+	}
+	// Non-blank indented continuation lines take precedence over #/; comment prefixes.
+	if (rawLine[0] == ' ' || rawLine[0] == '\t') && p.hasValue {
+		p.valBuf = append(p.valBuf, ' ')
+		p.valBuf = append(p.valBuf, line...)
+		return nil
+	}
+	p.flush()
+	if line[0] == '#' || line[0] == ';' {
+		return nil
 	}
 	if line[0] == '[' {
 		end := strings.IndexByte(line, ']')
 		if end <= 1 {
-			return "", "", svn.NewError(svn.ErrMalformedFile, "invalid hooks-env section header")
+			return svn.NewError(svn.ErrMalformedFile, "invalid hooks-env section header")
 		}
-		return line[1:end], "", nil
+		p.section = line[1:end]
+		return nil
 	}
-	if section == "" {
-		return "", "", svn.NewError(svn.ErrMalformedFile, "hooks-env option outside section")
+	if p.section == "" {
+		return svn.NewError(svn.ErrMalformedFile, "hooks-env option outside section")
 	}
 	separator := strings.IndexAny(line, "=:")
 	if separator < 0 {
-		return "", "", svn.NewError(svn.ErrMalformedFile, "invalid hooks-env option")
+		return svn.NewError(svn.ErrMalformedFile, "invalid hooks-env option")
 	}
 	key := strings.TrimSpace(line[:separator])
 	if key == "" {
-		return section, "", nil
+		return nil
 	}
-	if rawSections[section] == nil {
-		rawSections[section] = make(map[string]string)
-	}
-	rawSections[section][key] = strings.TrimSpace(line[separator+1:])
-	return section, key, nil
+	p.key = key
+	p.valBuf = append(p.valBuf[:0], strings.TrimSpace(line[separator+1:])...)
+	p.hasValue = true
+	return nil
 }
 
 func compileHooksEnvSections(rawSections map[string]map[string]string) map[string][]string {

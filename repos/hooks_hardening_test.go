@@ -134,15 +134,28 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 		t.Fatalf("readHooksEnvBytes(mid-canceled) = %v (%T), want exact context.Canceled", err, err)
 	}
 
-	// Indented continuation lines join with a single space, while malformed
-	// headers, orphan options, and separatorless lines fail with ErrMalformedFile (Apache E200002).
-	contDoc, err := parseHooksEnvDocument([]byte("[default]\nMULTI = first\n  second\n\tthird\n"))
-	if err != nil || !slices.Equal(contDoc.sections["default"], []string{"MULTI=first second third"}) {
+	// Indented continuation lines join with a single space — including indented #/;
+	// lines (matching Apache config_file.c) — while blank lines terminate continuations
+	// and malformed headers, orphan options, and separatorless lines fail with ErrMalformedFile (E200002).
+	contDoc, err := parseHooksEnvDocument([]byte("[default]\nMULTI = first\n  #second\n\t;third\n  fourth\n\n# real comment\n"))
+	if err != nil || !slices.Equal(contDoc.sections["default"], []string{"MULTI=first #second ;third fourth"}) {
 		t.Fatalf("parseHooksEnvDocument(continuation) = (%+v, %v)", contDoc, err)
+	}
+	// Many continuation lines scale linearly rather than quadratically.
+	const contLines = 20000
+	var largeCont bytes.Buffer
+	largeCont.WriteString("[default]\nBIG=start\n")
+	for range contLines {
+		largeCont.WriteString("  x\n")
+	}
+	largeDoc, err := parseHooksEnvDocument(largeCont.Bytes())
+	if err != nil || len(largeDoc.sections["default"]) != 1 || len(largeDoc.sections["default"][0]) != len("BIG=start")+contLines*2 {
+		t.Fatalf("parseHooksEnvDocument(large continuations) = (%v, err=%v)", len(largeDoc.sections["default"]), err)
 	}
 	for _, malformed := range []string{
 		"ORPHAN = 1\n[default]\nA = 2\n",
 		"  indented_before_section\n[default]\nA = 2\n",
+		"[default]\nA = 1\n\n  indented_after_blank\n",
 		"[unclosed\nA = 1\n",
 		"[]\nA = 1\n",
 		"[default]\nNO_SEPARATOR_HERE\n",
