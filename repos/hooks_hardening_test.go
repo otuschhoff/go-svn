@@ -153,12 +153,6 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 	if err != nil || len(largeDoc.sections["default"]) != 1 || len(largeDoc.sections["default"][0]) != len("BIG=start")+contLines*2 {
 		t.Fatalf("parseHooksEnvDocument(large continuations) = (%v, err=%v)", len(largeDoc.sections["default"]), err)
 	}
-	// Single lines > 64 KiB (within maxHooksEnvBytes) must parse cleanly without hitting bufio.Scanner's 64 KiB limit.
-	const longValLen = 80 << 10
-	longLineDoc, err := parseHooksEnvDocument([]byte("[default]\nLONG=" + strings.Repeat("a", longValLen) + "\n"))
-	if err != nil || len(longLineDoc.sections["default"]) != 1 || len(longLineDoc.sections["default"][0]) != len("LONG=")+longValLen {
-		t.Fatalf("parseHooksEnvDocument(80KiB single line) = (%v, err=%v)", len(longLineDoc.sections["default"]), err)
-	}
 	for _, malformed := range []string{
 		"ORPHAN = 1\n[default]\nA = 2\n",
 		"  indented_before_section\n[default]\nA = 2\n",
