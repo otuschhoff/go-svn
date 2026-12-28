@@ -24,7 +24,7 @@ func TestCommitProps(t *testing.T) {
 		{[]rasvn.Item{}, svn.Props{}},
 		{[]rasvn.Item{rasvn.List(str("svn:log"), str("table")), rasvn.List(str("empty"), str("")), rasvn.List(str("svn:author"), str("forged")), rasvn.List(str("svn:txn-user-agent"), str("agent")), rasvn.List(str("svn:txn-client-compat-version"), str("1.15"))}, svn.Props{"svn:log": []byte("table"), "empty": {}, "svn:txn-user-agent": []byte("agent"), "svn:txn-client-compat-version": []byte("1.15")}},
 	} {
-		got, err := commitProps("legacy", tc.items)
+		got, err := commitProps(t.Context(), "legacy", tc.items)
 		if err != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("got %#v, %v; want %#v", got, err, tc.want)
 		}
@@ -33,11 +33,11 @@ func TestCommitProps(t *testing.T) {
 
 func TestCommitTokens(t *testing.T) {
 	for _, bad := range []rasvn.Item{str(""), rasvn.List(), rasvn.List(str("file")), rasvn.List(str("../file"), str("token"))} {
-		if _, err := commitTokens([]rasvn.Item{bad}); !errors.Is(err, svn.ErrRASvnMalformedData) {
+		if _, err := commitTokens(t.Context(), []rasvn.Item{bad}); !errors.Is(err, svn.ErrRASvnMalformedData) {
 			t.Fatalf("%v: %v", bad, err)
 		}
 	}
-	tokens, err := commitTokens([]rasvn.Item{rasvn.List(str("d/./file"), str("token"))})
+	tokens, err := commitTokens(t.Context(), []rasvn.Item{rasvn.List(str("d/./file"), str("token"))})
 	if err != nil || tokens["d/file"] != "token" {
 		t.Fatalf("%v: %v", tokens, err)
 	}

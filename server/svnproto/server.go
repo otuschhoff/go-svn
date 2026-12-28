@@ -58,11 +58,12 @@ func clampCompressionLevel(level int) int {
 
 // ErrServerClosed is returned by Serve and ServeConn after Shutdown.
 var (
-	ErrServerClosed   = errors.New("svnproto: server closed")
-	errNilServer      = errors.New("svnproto: nil server")
-	errNilListener    = errors.New("svnproto: nil listener")
-	errNilStream      = errors.New("svnproto: nil stream")
-	errNilBaseContext = errors.New("svnproto: BaseContext returned nil")
+	ErrServerClosed    = errors.New("svnproto: server closed")
+	errNilServer       = errors.New("svnproto: nil server")
+	errNilListener     = errors.New("svnproto: nil listener")
+	errNilStream       = errors.New("svnproto: nil stream")
+	errNilBaseContext  = errors.New("svnproto: BaseContext returned nil")
+	errInvalidMaxConns = errors.New("svnproto: negative MaxConnections")
 )
 
 // Server must not be copied or reconfigured after first use.
@@ -101,6 +102,9 @@ func (s *Server) Serve(l net.Listener) error {
 		return errNilListener
 	}
 	defer func() { _ = l.Close() }()
+	if s.MaxConnections < 0 {
+		return errInvalidMaxConns
+	}
 	baseCtx := context.Background()
 	if s.BaseContext != nil {
 		baseCtx = s.BaseContext(l)
@@ -116,6 +120,8 @@ func (s *Server) Serve(l net.Listener) error {
 	defer s.removeListener(l)
 	var slots connectionSlots
 	if s.MaxConnections > 0 {
+		// chan struct{} has zero-byte elements so Go allocates only the fixed hchan
+		// header regardless of MaxConnections (no O(MaxConnections) ring buffer).
 		slots = make(connectionSlots, s.MaxConnections)
 	}
 	var delay time.Duration

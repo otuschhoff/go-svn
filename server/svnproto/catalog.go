@@ -131,6 +131,9 @@ func (c *connection) list(ctx context.Context, params []rasvn.Item) error {
 		return err
 	}
 	err = c.session.List(ctx, r.name, r.rev, r.globs, r.depth, r.fields, func(path string, entry *svn.Dirent) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return c.sendListEntry(path, entry, r.fields)
 	})
 	if errors.Is(err, svn.ErrFSNoSuchRevision) {
@@ -224,10 +227,12 @@ func (c *connection) getLocks(ctx context.Context, params []rasvn.Item) error {
 	}
 	depth := svn.DepthInfinity
 	if word != "" {
-		depth, _ = svn.ParseDepth(word)
-		if depth < svn.DepthEmpty {
+		// serve.c:get_locks only accepts depths >= DepthEmpty (empty, files, immediates, infinity).
+		parsed, parseErr := svn.ParseDepth(word)
+		if parseErr != nil || parsed < svn.DepthEmpty {
 			return c.failure(svn.NewError(svn.ErrIncorrectParams, "Invalid 'depth' specified in get-locks request"))
 		}
+		depth = parsed
 	}
 	name, err := readName(name)
 	if err != nil {

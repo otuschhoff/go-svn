@@ -931,6 +931,45 @@ OIDC JWKS verification) uses the Go standard library and in-tree packages.
   across authz boundaries (404 vs 403 policy matches `mod_dav_svn`: 403 for
   known-but-forbidden roots only when `list-parent-path` is on).
 
+### 10.1 Runtime hardening, streaming, and protocol special cases
+
+The `server/` packages enforce several non-obvious invariants to preserve both
+Apache wire parity and DoS/panic resilience under concurrent load:
+
+* **Streaming DAV responses with O(1) per-child memory (`server/dav`):**
+  `PROPFIND Depth:1` renders the target resource into a pooled scratch buffer
+  before committing HTTP `207 Multi-Status` so missing/forbidden targets still
+  return `404`/`403`; non-empty collections then stream each child
+  `<D:response>` incrementally via the pooled 32 KiB `bufio.Writer`
+  (`acquireReportWriter`) with per-child `ctx.Err()` checks. Similarly,
+  directory `GET` listings up to 64 entries (`maxBufferedDirEntries`) are sent
+  with an exact `Content-Length`, while larger directories stream incrementally.
+  Streaming `http.ResponseWriter` / `bufio.Writer` errors pass through directly
+  (Tier-1 zero-alloc error policy), and `textDelta` checks `ctx.Err()` per delta
+  window.
+* **Bounded control & skel bodies (`server/dav`):** Control XML (`REPORT`,
+  `LOCK`, `MERGE`, `CHECKOUT`) and `POST /!svn/me` skel bodies are bounded via
+  `http.MaxBytesReader` (16 MiB default cap when `Handler.MaxRequestSize == 0`),
+  returning `413 Request Entity Too Large` on `*http.MaxBytesError`. `PROPFIND`/
+  `PROPPATCH` XML bodies are bounded to 1,000,000 bytes (`LimitXMLRequestBody`).
+* **Apache `SVN_STR_TO_REV` / `atol` header parsing (`server/dav/lock.go`):**
+  `X-SVN-Version-Name` on `LOCK` uses `parseSVNAtolRev` (zero-alloc,
+  reflection-free) to match Apache's `svn_types.h:398` `atol` macro (skipping
+  leading ASCII whitespace, accepting optional sign + leading digits, defaulting
+  to `0` on non-numeric input, and saturating on `int64` overflow).
+* **`svn://` nil/typed-nil, error-chain, and request-budget guards
+  (`server/svnproto`):** `Serve` and `ServeConn` reject nil receivers (closing
+  owned listeners/`io.Closer` streams before returning `errNilServer`), reject
+  typed-nil interfaces (e.g. `(*net.TCPConn)(nil)`) before wrapping or calling
+  `RemoteAddr`, and reject negative `MaxConnections` (`chan struct{}` has
+  zero-byte elements, so positive `MaxConnections` allocates no ring buffer).
+  Wire failure serialization uses `boundedSVNError` (left-first DFS capped at
+  `maxErrorChainDepth = 64` visits and child pushes) so cyclic or wide
+  multi-error chains cannot spin or exhaust memory while preserving primary
+  `*svn.Error` precedence over bare `svn.Code`. Command decoding scales
+  `DecodeLimited` item/byte budgets with `Server.MaxRequestSize` (defaulting to
+  256 KiB items / 64 MiB string bytes so 20k-target `lock-many` commands fit).
+
 ---
 
 ## 11. Design decisions

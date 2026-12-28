@@ -141,7 +141,7 @@ type lockTargets struct {
 	tokens    map[string]string
 }
 
-func parseLockTargets(requests []rasvn.Item, unlock bool) (lockTargets, error) {
+func parseLockTargets(ctx context.Context, requests []rasvn.Item, unlock bool) (lockTargets, error) {
 	targets := lockTargets{names: make([]string, len(requests))}
 	if unlock {
 		targets.tokens = make(map[string]string, len(requests))
@@ -149,6 +149,9 @@ func parseLockTargets(requests []rasvn.Item, unlock bool) (lockTargets, error) {
 		targets.revisions = make(map[string]svn.Revnum, len(requests))
 	}
 	for i, item := range requests {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return lockTargets{}, ctxErr
+		}
 		if item.Kind != rasvn.ListKind {
 			return lockTargets{}, svn.ErrRASvnMalformedData
 		}
@@ -206,7 +209,7 @@ func (c *connection) lockMany(ctx context.Context, params []rasvn.Item, unlock b
 	if err = c.mustHaveAccess(ctx, "", true, !unlock || !force); err != nil {
 		return err
 	}
-	targets, err := parseLockTargets(requests, unlock)
+	targets, err := parseLockTargets(ctx, requests, unlock)
 	if err != nil {
 		return err
 	}

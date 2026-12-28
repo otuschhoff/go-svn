@@ -349,3 +349,62 @@ func TestFoldUsernameConformity(t *testing.T) {
 		}
 	}
 }
+
+func TestServeRejectsNegativeMaxConnectionsAndClosesListener(t *testing.T) {
+	t.Parallel()
+	ln := &closeTrackingListener{}
+	s := &Server{MaxConnections: -1}
+	if err := s.Serve(ln); !errors.Is(err, errInvalidMaxConns) || !ln.closed {
+		t.Fatalf("Serve(MaxConnections=-1) = %v (closed=%v), want errInvalidMaxConns and closed=true", err, ln.closed)
+	}
+}
+
+func TestGetLocksRejectsInvalidDepthWords(t *testing.T) {
+	t.Parallel()
+	for _, word := range []string{"unknown", "exclude", "bogus"} {
+		t.Run(word, func(t *testing.T) {
+			t.Parallel()
+			var out bytes.Buffer
+			c := &connection{output: &out, ctx: t.Context()}
+			c.writer = rasvn.NewWriter(c)
+			params := []rasvn.Item{str(""), rasvn.List(rasvn.Word(word))}
+			if err := c.getLocks(t.Context(), params); err != nil {
+				t.Fatalf("getLocks(%q) returned transport error %v, want wire failure", word, err)
+			}
+			decoded, err := rasvn.NewReader(&out).Decode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(decoded.List) != 2 || decoded.List[0].Word != wireFailure {
+				t.Fatalf("getLocks(%q) reply = %+v, want failure", word, decoded)
+			}
+			if got := decoded.List[1].List[0].List[0].Number; got != uint64(svn.ErrIncorrectParams) {
+				t.Fatalf("getLocks(%q) code = %d, want %d", word, got, svn.ErrIncorrectParams)
+			}
+		})
+	}
+}
+
+func TestLargeListHelpersHonorContextCancellation(t *testing.T) {
+	t.Parallel()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	lockReqs := []rasvn.Item{rasvn.List(str("a"), rasvn.List())}
+	if _, err := parseLockTargets(canceled, lockReqs, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("parseLockTargets(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := parseLockTargets(canceled, lockReqs, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("parseLockTargets(unlock, canceled) = %v, want context.Canceled", err)
+	}
+
+	tokenItems := []rasvn.Item{rasvn.List(str("a"), str("opaquelocktoken:1"))}
+	if _, err := commitTokens(canceled, tokenItems); !errors.Is(err, context.Canceled) {
+		t.Fatalf("commitTokens(canceled) = %v, want context.Canceled", err)
+	}
+
+	propItemList := []rasvn.Item{rasvn.List(str("svn:log"), str("msg"))}
+	if _, err := commitProps(canceled, "msg", propItemList); !errors.Is(err, context.Canceled) {
+		t.Fatalf("commitProps(canceled) = %v, want context.Canceled", err)
+	}
+}

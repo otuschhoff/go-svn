@@ -47,9 +47,12 @@ func (c *connection) changeRevProp(ctx context.Context, params []rasvn.Item, ato
 }
 
 // serve.c: add_lock_tokens. ralocal checks write access on each full path.
-func commitTokens(items []rasvn.Item) (map[string]string, error) {
+func commitTokens(ctx context.Context, items []rasvn.Item) (map[string]string, error) {
 	tokens := make(map[string]string, len(items))
 	for _, item := range items {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if item.Kind != rasvn.ListKind {
 			return nil, svn.NewError(svn.ErrRASvnMalformedData, "Lock tokens aren't a list of lists")
 		}
@@ -69,12 +72,15 @@ func commitTokens(items []rasvn.Item) (map[string]string, error) {
 }
 
 // serve.c: commit. The table replaces (rather than supplements) the legacy log.
-func commitProps(log string, items []rasvn.Item) (svn.Props, error) {
+func commitProps(ctx context.Context, log string, items []rasvn.Item) (svn.Props, error) {
 	if items == nil {
 		return svn.Props{props.Log: []byte(log)}, repos.ValidateWriteProp(props.Log, []byte(log))
 	}
 	revProps := make(svn.Props, len(items))
 	for _, item := range items {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if item.Kind != rasvn.ListKind {
 			return nil, svn.ErrRASvnMalformedData
 		}
@@ -121,11 +127,11 @@ func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
 	if err = c.mustHaveAccess(ctx, "", true, len(req.locks) != 0); err != nil {
 		return err
 	}
-	tokens, err := commitTokens(req.locks)
+	tokens, err := commitTokens(ctx, req.locks)
 	if err != nil {
 		return c.failure(err)
 	}
-	props, err := commitProps(req.log, req.revProps)
+	props, err := commitProps(ctx, req.log, req.revProps)
 	if err != nil {
 		return c.failure(err)
 	}

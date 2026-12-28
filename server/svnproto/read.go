@@ -355,6 +355,9 @@ func (c *connection) readNode(ctx context.Context, r readRequest, file bool) ([]
 	if !file {
 		children := make([]rasvn.Item, 0, len(entries))
 		for _, entry := range entries {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			children = append(children, rasvn.List(direntItems(entry, true)...))
 		}
 		reply = append(reply, rasvn.List(children...))
