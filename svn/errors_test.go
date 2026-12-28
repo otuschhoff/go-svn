@@ -66,6 +66,26 @@ type cyclicWrapperErr struct {
 func (*cyclicWrapperErr) Error() string   { return "cycle" }
 func (e *cyclicWrapperErr) Unwrap() error { return e.next }
 
+type branchingCycleErr struct {
+	children []error
+}
+
+func (*branchingCycleErr) Error() string     { return "branch-cycle" }
+func (e *branchingCycleErr) Unwrap() []error { return e.children }
+
+type sliceBranchCycleErr []error
+
+func (sliceBranchCycleErr) Error() string     { return "slice-branch-cycle" }
+func (e sliceBranchCycleErr) Unwrap() []error { return e }
+
+type nonComparableWrapperErr struct {
+	tags  []string
+	child error
+}
+
+func (nonComparableWrapperErr) Error() string   { return "non-comparable" }
+func (e nonComparableWrapperErr) Unwrap() error { return e.child }
+
 func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 	t.Parallel()
 	var typedNilSVN *Error
@@ -135,6 +155,31 @@ func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 	cyc.next = cyc
 	if code, ok := ErrorCode(cyc); ok || code != 0 {
 		t.Fatalf("ErrorCode(cyclic wrapper) = (%v, %v), want (0, false)", code, ok)
+	}
+
+	// Branching cycle (Unwrap() []error returning [self, self]) before a valid
+	// sibling must finish immediately without exponential blowup, in both ErrorCode and Trace.
+	branch := &branchingCycleErr{}
+	branch.children = []error{branch, branch}
+	branchJoined := errors.Join(branch, NewError(ErrWCLocked, "after-cycle"))
+	if code, ok := ErrorCode(branchJoined); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(branching cycle + ErrWCLocked) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+	if traced := Trace(branchJoined); !errors.Is(traced, ErrWCLocked) {
+		t.Fatalf("Trace(branching cycle + ErrWCLocked) = %v, want ErrWCLocked", traced)
+	}
+
+	// Non-comparable slice branching cycle and non-comparable struct wrappers must
+	// neither panic nor hang.
+	sliceCyc := make(sliceBranchCycleErr, 2)
+	sliceCyc[0] = sliceCyc
+	sliceCyc[1] = sliceCyc
+	if code, ok := ErrorCode(errors.Join(sliceCyc, NewError(ErrFSNotFound, "after-slice-cycle"))); !ok || code != ErrFSNotFound {
+		t.Fatalf("ErrorCode(slice branching cycle + ErrFSNotFound) = (%v, %v), want (ErrFSNotFound, true)", code, ok)
+	}
+	nonComp := nonComparableWrapperErr{tags: []string{"a", "b"}, child: NewError(ErrFSNotFound, "wrapped")}
+	if code, ok := ErrorCode(errors.Join(nonComp, NewError(ErrWCLocked, "second"))); !ok || code != ErrFSNotFound {
+		t.Fatalf("ErrorCode(non-comparable struct wrapper) = (%v, %v), want (ErrFSNotFound, true)", code, ok)
 	}
 
 	// Nil receiver helpers.

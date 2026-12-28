@@ -154,9 +154,10 @@ type errorDefinition struct {
 // ErrorCode returns the code of the first non-nil *Error in the depth-first,
 // left-to-right error tree of err, or else of the first bare Code. The result
 // is false when there is neither. Typed-nil errors anywhere inside wrappers or
-// joins are skipped without invoking their methods, and recursion depth is
-// bounded to maxErrorChainDepth so cycles terminate without dropping siblings
-// in wide joins.
+// joins are skipped without invoking their methods, repeated nodes on cycles or
+// branching DAGs are visited at most once without panicking on non-comparable
+// error types, and recursion depth is bounded to maxErrorChainDepth while wide
+// joins still visit every distinct sibling.
 func ErrorCode(err error) (Code, bool) {
 	switch e := any(err).(type) {
 	case nil:
@@ -169,27 +170,75 @@ func ErrorCode(err error) (Code, bool) {
 	case Code:
 		return e, true
 	}
-	var bareCode Code
-	var foundBare bool
-	if code, ok := walkErrorCodeDFS(err, 0, &bareCode, &foundBare); ok {
+	var state errorCodeWalkState
+	if code, ok := state.walk(err, 0); ok {
 		return code, true
 	}
-	return bareCode, foundBare
+	return state.bareCode, state.foundBare
 }
 
-func walkErrorCodeDFS(err error, depth int, bareCode *Code, foundBare *bool) (Code, bool) {
+type errorCodeWalkState struct {
+	bareCode  Code
+	foundBare bool
+	visited   map[any]struct{}
+}
+
+type refErrorKey struct {
+	typ reflect.Type
+	ptr uintptr
+}
+
+func errorVisitKey(err error) (any, bool) {
+	rv := reflect.ValueOf(err)
+	if !rv.IsValid() {
+		return nil, false
+	}
+	if rv.Comparable() {
+		return err, true
+	}
+	if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map {
+		return refErrorKey{typ: rv.Type(), ptr: rv.Pointer()}, true
+	}
+	return nil, false
+}
+
+func (s *errorCodeWalkState) markVisited(err error) bool {
+	key, ok := errorVisitKey(err)
+	if !ok {
+		return false
+	}
+	if s.visited == nil {
+		s.visited = make(map[any]struct{})
+	}
+	if _, seen := s.visited[key]; seen {
+		return true
+	}
+	s.visited[key] = struct{}{}
+	return false
+}
+
+func (s *errorCodeWalkState) walk(err error, depth int) (Code, bool) {
 	if depth >= maxErrorChainDepth || isNilError(err) {
 		return 0, false
 	}
-	if code, ok := matchErrorCodeNode(err, bareCode, foundBare); ok {
+	if s.visited != nil && s.markVisited(err) {
+		return 0, false
+	}
+	if code, ok := matchErrorCodeNode(err, &s.bareCode, &s.foundBare); ok {
 		return code, true
 	}
 	switch u := any(err).(type) {
 	case interface{ Unwrap() error }:
-		return walkErrorCodeDFS(u.Unwrap(), depth+1, bareCode, foundBare)
+		if depth > 0 && s.visited == nil {
+			s.markVisited(err)
+		}
+		return s.walk(u.Unwrap(), depth+1)
 	case interface{ Unwrap() []error }:
+		if s.visited == nil {
+			s.markVisited(err)
+		}
 		for _, child := range u.Unwrap() {
-			if code, ok := walkErrorCodeDFS(child, depth+1, bareCode, foundBare); ok {
+			if code, ok := s.walk(child, depth+1); ok {
 				return code, true
 			}
 		}
