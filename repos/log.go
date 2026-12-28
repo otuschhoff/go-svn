@@ -1,6 +1,7 @@
 package repos
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -495,4 +496,39 @@ func (walk *logWalk) sendBand(ctx context.Context, span mergeinfo.Range, sources
 		}
 	}
 	return nil
+}
+
+func svnChanges(changes map[string]fs.PathChange) []svn.ChangedPath {
+	result := make([]svn.ChangedPath, 0, len(changes))
+	for _, change := range changes {
+		action := svn.LogModified
+		switch change.Kind {
+		case fs.ChangeAdd:
+			action = svn.LogAdded
+		case fs.ChangeDelete:
+			action = svn.LogDeleted
+		case fs.ChangeReplace:
+			action = svn.LogReplaced
+		case fs.ChangeModify, fs.ChangeReset:
+			// Both use the default modification action.
+		}
+		result = append(result, svn.ChangedPath{
+			Path:          change.Path,
+			Action:        action,
+			CopyfromPath:  change.CopyFromPath,
+			CopyfromRev:   change.CopyFromRev,
+			NodeKind:      change.NodeKind,
+			TextModified:  tristate(change.TextModified),
+			PropsModified: tristate(change.PropsModified),
+		})
+	}
+	slices.SortFunc(result, func(left, right svn.ChangedPath) int { return cmp.Compare(left.Path, right.Path) })
+	return result
+}
+
+func tristate(value bool) svn.Tristate {
+	if value {
+		return svn.TristateTrue
+	}
+	return svn.TristateFalse
 }

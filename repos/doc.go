@@ -26,9 +26,12 @@
 //     hook-supplied lock tokens) and coalesce post-lock/post-unlock invocations.
 //   - History, replay, and update reporter: [Repository.Log],
 //     [Repository.GetLocations], [Repository.GetLocationSegments],
-//     [Repository.GetDeletedRev], [Repository.Replay], and
-//     [Repository.BeginReport] implement authz-filtered history walks and
-//     spill-backed working-copy state reconciliation.
+//     [Repository.GetDeletedRev], [Repository.GetInheritedProps],
+//     [Repository.GetMergeinfo], [Repository.Replay], and
+//     [Repository.BeginReport] implement authz-filtered history walks,
+//     inherited-property/mergeinfo ancestor traversal (verifying target
+//     existence, skipping unreadable ancestors, and filtering to regular
+//     properties), and spill-backed working-copy state reconciliation.
 //   - Dump and load streams: [Dump] and [Load] serialize and apply Subversion
 //     dumpstream versions 1, 2, and 3 (fulltext and svndiff deltas) with MD5
 //     and SHA-1 verification.
