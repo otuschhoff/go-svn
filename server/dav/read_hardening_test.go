@@ -14,6 +14,7 @@ import (
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestHEADHeaderParityGetDeltaCleanFailureAndTypedNilWriter(t *testing.T) {
@@ -66,11 +67,14 @@ func TestHEADHeaderParityGetDeltaCleanFailureAndTypedNilWriter(t *testing.T) {
 		t.Fatalf("HEAD Vary = %q, GET Vary = %q (want matching non-empty Vary)", headRec.Header().Get("Vary"), getRec.Header().Get("Vary"))
 	}
 
-	// HEAD with ?kw=1 also commits 200 OK cleanly with empty body.
+	// HEAD with ?kw=1 also commits 200 OK cleanly with empty body and matching Vary header.
 	headKW := httptest.NewRecorder()
 	h.ServeHTTP(headKW, httptest.NewRequestWithContext(ctx, http.MethodHead, "/svn/readme.txt?kw=1", nil))
 	if headKW.Code != http.StatusOK || headKW.Body.Len() != 0 {
 		t.Fatalf("HEAD ?kw=1 = (status=%d, len=%d), want (200, 0)", headKW.Code, headKW.Body.Len())
+	}
+	if headKW.Header().Get("Vary") != getRec.Header().Get("Vary") {
+		t.Fatalf("HEAD ?kw=1 Vary = %q, want %q", headKW.Header().Get("Vary"), getRec.Header().Get("Vary"))
 	}
 
 	// 3. GET with X-SVN-VR-Base pointing to a missing base resource returns 404 HTML
@@ -173,5 +177,32 @@ func TestLowercaseUsernameAndPublicURIZeroAlloc(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("publicURI(unescaped) allocs/op = %v, want 0", allocs)
+	}
+
+	// diffVersion honors multi-line Accept-Encoding/Accept headers, rejects
+	// out-of-range/NaN/Inf quality weights, and allocates 0 bytes.
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/svn/readme.txt", nil)
+	req.Header.Add("Accept-Encoding", "gzip, svndiff1;q=0.8")
+	req.Header.Add("Accept-Encoding", "svndiff2;q=Inf, svndiff;q=-0.5, svndiff2;q=0.9")
+	q := &request{r: req, resource: resource{rev: 7}}
+	if got := q.diffVersion(); got != 2 {
+		t.Fatalf("diffVersion(multi-header) = %d, want 2", got)
+	}
+	reqInf := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/svn/readme.txt", nil)
+	reqInf.Header.Add("Accept-Encoding", "svndiff1;q=0.5, svndiff2;q=Inf, svndiff2;q=2.0, svndiff2;q=NaN")
+	if got := (&request{r: reqInf}).diffVersion(); got != 1 {
+		t.Fatalf("diffVersion(reject Inf/2.0/NaN) = %d, want 1", got)
+	}
+
+	// refineDAVErrorMessage handles typed-nil *svn.Error without panicking.
+	var typedNilSVNErr *svn.Error
+	var errIface error = typedNilSVNErr
+	st, msg := refineDAVErrorMessage("REPORT", q, errIface, http.StatusInternalServerError, svn.ErrFSNoSuchRevision, "fallback")
+	if st != http.StatusInternalServerError || msg != "No such revision 7" {
+		t.Fatalf("refineDAVErrorMessage(typed-nil) = (%d, %q), want (500, 'No such revision 7')", st, msg)
+	}
+	st2, msg2 := refineDAVErrorMessage("REPORT", q, errIface, http.StatusBadRequest, svn.ErrFSPathSyntax, "fallback")
+	if st2 != http.StatusBadRequest || msg2 != "fallback" {
+		t.Fatalf("refineDAVErrorMessage(REPORT typed-nil) = (%d, %q), want (400, 'fallback')", st2, msg2)
 	}
 }

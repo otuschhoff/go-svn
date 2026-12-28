@@ -2,10 +2,18 @@
 
 package dav
 
-import "testing"
+import (
+	"net/http"
+	"testing"
+)
 
 func TestDAVHelpersZeroAllocs(t *testing.T) {
 	inmHeaders := []string{`"1//old", W/"4//trunk/a,b.txt", "9//other"`}
+	diffReq := &http.Request{Header: http.Header{
+		"Accept-Encoding": {"gzip, svndiff1;q=0.8", "svndiff2;q=0.9"},
+		"Accept":          {"application/vnd.svn-svndiff"},
+	}}
+	diffQ := &request{r: diffReq}
 	for _, tc := range []struct {
 		name string
 		fn   func()
@@ -20,6 +28,7 @@ func TestDAVHelpersZeroAllocs(t *testing.T) {
 		{"if_none_match_star", func() { _ = ifNoneMatchMatches([]string{" * "}, `W/"4//trunk"`) }},
 		{"parse_svn_atol_rev", func() { _ = parseSVNAtolRev("  +12345xyz") }},
 		{"escape_clean_ascii", func() { _ = escape("/basic/!svn/rvr/4/trunk/README.txt") }},
+		{"diff_version_multi_header", func() { _ = diffQ.diffVersion() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if allocs := testing.AllocsPerRun(100, tc.fn); allocs != 0 {

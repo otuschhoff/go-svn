@@ -614,14 +614,14 @@ func refineDAVErrorMessage(method string, q *request, e error, status int, code 
 		return status, "The requested report is unknown"
 	case code == svn.ErrFSNoSuchRevision:
 		// A report names a revision of its own, not that of the URL.
-		if e, ok := errors.AsType[*svn.Error](e); ok && strings.HasPrefix(e.Message, noSuchRevision) {
-			return status, e.Message
+		if se, ok := errors.AsType[*svn.Error](e); ok && se != nil && strings.HasPrefix(se.Message, noSuchRevision) {
+			return status, se.Message
 		}
 		return status, fmt.Sprintf(noSuchRevision+"%d", q.rev)
 	case method == "COPY" && code == svn.ErrFSPathSyntax:
 		return http.StatusBadRequest, "Request specifies an invalid path."
 	case method == "REPORT":
-		if public, ok := errors.AsType[*svn.Error](e); ok && (code == svn.ErrFSPathSyntax || code == svn.ErrFSNotFile || code == svn.ErrFSNotFound) {
+		if public, ok := errors.AsType[*svn.Error](e); ok && public != nil && (code == svn.ErrFSPathSyntax || code == svn.ErrFSNotFile || code == svn.ErrFSNotFound) {
 			return status, public.Message
 		}
 	}

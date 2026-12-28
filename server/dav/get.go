@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -41,6 +42,7 @@ const (
 	headerCacheControl    = "Cache-Control"
 	headerLastModified    = "Last-Modified"
 	headerAcceptRanges    = "Accept-Ranges"
+	headerAccept          = "Accept"
 	headerLocation        = "Location"
 	weakETagPrefix        = "W/"
 	maxHostHeaderBytes    = 1024
@@ -56,28 +58,47 @@ var errDAVStreamPanic = errors.New("dav: stream panic")
 
 func (q *request) diffVersion() int {
 	best, quality := 0, 0.0
-	for token := range strings.SplitSeq(q.r.Header.Get("Accept-Encoding")+","+q.r.Header.Get("Accept"), ",") {
-		k, opt, _ := strings.Cut(strings.TrimSpace(token), ";")
-		var v int
-		switch k {
-		case "svndiff":
-			v = 0
-		case "svndiff1":
-			v = 1
-		case "svndiff2":
-			v = 2
-		default:
-			continue
-		}
-		weight := 1.0
-		if opt != "" {
-			weight, _ = strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(opt), "q="), 64)
-		}
-		if weight > quality || weight == quality && weight > 0 && v > best {
-			best, quality = v, weight
+	for _, headerName := range [2]string{httpEncodingAccept, headerAccept} {
+		for _, line := range q.r.Header.Values(headerName) {
+			for token := range strings.SplitSeq(line, ",") {
+				v, weight, ok := parseSvndiffMediaToken(token)
+				if !ok {
+					continue
+				}
+				if weight > quality || weight == quality && weight > 0 && v > best {
+					best, quality = v, weight
+				}
+			}
 		}
 	}
 	return best
+}
+
+func parseSvndiffMediaToken(token string) (int, float64, bool) {
+	k, opt, hasParam := strings.Cut(trimHTTPOWS(token), ";")
+	var v int
+	switch trimHTTPOWS(k) {
+	case "svndiff":
+		v = 0
+	case "svndiff1":
+		v = 1
+	case "svndiff2":
+		v = 2
+	default:
+		return 0, 0, false
+	}
+	if !hasParam {
+		return v, 1.0, true
+	}
+	qVal, hasQ := strings.CutPrefix(trimHTTPOWS(opt), "q=")
+	if !hasQ || qVal == "" {
+		return 0, 0, false
+	}
+	weight, err := strconv.ParseFloat(qVal, 64)
+	if err != nil || math.IsNaN(weight) || weight < 0 || weight > 1.0 {
+		return 0, 0, false
+	}
+	return v, weight, true
 }
 
 func (q *request) relative(raw string) (string, error) {
@@ -741,13 +762,13 @@ func (q *request) getFile(d *svn.Dirent, props svn.Props, expand bool) error {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Content-Security-Policy", "sandbox")
 	}
+	if strings.HasPrefix(typ, "text/") {
+		h.Set(httpHeaderVary, httpEncodingAccept)
+	}
 	if spec := string(props[subst.Keywords]); spec != "" && expand {
 		return q.getExpanded(d, spec)
 	}
 	h.Set(httpHeaderContentLength, strconv.FormatInt(d.Size, 10))
-	if strings.HasPrefix(typ, "text/") {
-		h.Set(httpHeaderVary, httpEncodingAccept)
-	}
 	if q.r.Method == http.MethodHead {
 		q.w.WriteHeader(http.StatusOK)
 		return nil

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"maps"
 	"net/http"
 	"path"
 	"slices"
@@ -52,8 +51,11 @@ type find struct {
 	} `xml:"DAV: prop"`
 }
 
-// httpd's default LimitXMLRequestBody bounds the tag repair buffer.
-const maxDAVPropXMLBytes = 1_000_000
+const (
+	maxDAVPropXMLBytes = 1_000_000 // httpd's default LimitXMLRequestBody bounds the tag repair buffer
+	etagStackBufBytes  = 96
+	stackDeadPropSlots = 16
+)
 
 func (q *request) decodeProperties(v any) error {
 	bodyReader := q.r.Body
@@ -230,11 +232,20 @@ func (q *request) author(s string) string {
 }
 
 func etag(d *svn.Dirent, name string) string {
-	weak := ""
-	if d.Kind == svn.NodeDir {
-		weak = "W/"
+	var stack [etagStackBufBytes]byte
+	buf := stack[:0]
+	if want := 6 + 20 + len(name); want > len(stack) {
+		buf = make([]byte, 0, want)
 	}
-	return fmt.Sprintf(`%s"%d//%s"`, weak, d.CreatedRev, name)
+	if d.Kind == svn.NodeDir {
+		buf = append(buf, 'W', '/')
+	}
+	buf = append(buf, '"')
+	buf = strconv.AppendInt(buf, int64(d.CreatedRev), revnumBase)
+	buf = append(buf, '/', '/')
+	buf = append(buf, name...)
+	buf = append(buf, '"')
+	return string(buf)
 }
 
 // httpd escapes the response URI with lowercase hex, unlike SVN's checked-in href.
@@ -395,7 +406,7 @@ func (q *request) collectResourceProps(pc *propCollector, name, bln string) erro
 		pc.live("resourcetype", "<D:baseline/>")
 		pc.live("getetag", "")
 		pc.live("baseline-collection", href(fmt.Sprintf("%s/!svn/bc/%d/", q.root, q.rev)))
-		pc.live("version-name", fmt.Sprint(q.rev))
+		pc.live("version-name", strconv.FormatInt(int64(q.rev), revnumBase))
 		return nil
 	default:
 		return q.collectNodeResourceProps(pc, name, bln)
@@ -657,7 +668,16 @@ func (q *request) addCommittedFileChecksums(pc *propCollector, name string) erro
 }
 
 func (q *request) collectDeadAndCommonProps(pc *propCollector) error {
-	for _, k := range slices.Sorted(maps.Keys(pc.props)) {
+	var keyStack [stackDeadPropSlots]string
+	keys := keyStack[:0]
+	if len(pc.props) > len(keyStack) {
+		keys = make([]string, 0, len(pc.props))
+	}
+	for k := range pc.props {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
 		wire := davxml.WireName(k)
 		// Non-XML skel keys (e.g. spaces or markup delimiters stored via
 		// create-txn-with-props; see TestTxnPropNames) cannot be serialized as
