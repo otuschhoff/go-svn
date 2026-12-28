@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -235,4 +236,83 @@ func TestEmitPropDiffsCancellationBothLoops(t *testing.T) {
 			t.Fatalf("long record mismatch: %+v", s.lookahead)
 		}
 	})
+}
+
+func TestReplayRelevantChangesCapacityHint(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repo, err := Create(ctx, filepath.Join(t.TempDir(), "replay-sizing"), CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+
+	txn, err := repo.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	txnRoot, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = txnRoot.MakeDir(ctx, "/other"); err != nil {
+		t.Fatal(err)
+	}
+	const fileCount = 24
+	for i := range fileCount {
+		if err = txnRoot.MakeFile(ctx, "/other/f"+strconv.Itoa(i)+".txt"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = txnRoot.MakeDir(ctx, "/sub"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := repo.CommitTxn(ctx, txn, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revRoot, _, err := repo.Root(ctx, info.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allChanges, err := revRoot.PathsChanged(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unfiltered whole-repository replay preallocates to the full revision size.
+	unfiltered := &replay{repo: repo, root: revRoot}
+	unfilteredPaths, err := unfiltered.relevantChanges(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unfiltered.changes) != len(allChanges) || cap(unfilteredPaths) != len(allChanges) {
+		t.Fatalf("unfiltered relevantChanges: len(changes)=%d cap(paths)=%d, want %d", len(unfiltered.changes), cap(unfilteredPaths), len(allChanges))
+	}
+
+	// Subtree-filtered replay with no matching entries avoids revision-sized preallocation.
+	subtree := &replay{repo: repo, root: revRoot, base: "missing"}
+	subtreePaths, err := subtree.relevantChanges(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subtree.changes) != 0 || cap(subtreePaths) != 0 {
+		t.Fatalf("subtree relevantChanges: len(changes)=%d cap(paths)=%d, want 0", len(subtree.changes), cap(subtreePaths))
+	}
+
+	// Authz-filtered replay denying all paths also avoids revision-sized preallocation.
+	denied := &replay{
+		repo: repo,
+		root: revRoot,
+		authz: func(context.Context, string) (bool, error) {
+			return false, nil
+		},
+	}
+	deniedPaths, err := denied.relevantChanges(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(denied.changes) != 0 || cap(deniedPaths) != 0 {
+		t.Fatalf("authz-denied relevantChanges: len(changes)=%d cap(paths)=%d, want 0", len(denied.changes), cap(deniedPaths))
+	}
 }

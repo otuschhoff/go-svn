@@ -109,8 +109,14 @@ func (b *replay) relevantChanges(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.changes = make(map[string]fs.PathChange, len(changes))
-	paths := make([]string, 0, len(changes))
+	// Reserve the full revision size only for unfiltered whole-repository
+	// replays; subtree or authz-filtered replays may retain few or no entries.
+	capHint := 0
+	if b.base == "" && b.authz == nil {
+		capHint = len(changes)
+	}
+	b.changes = make(map[string]fs.PathChange, capHint)
+	paths := make([]string, 0, capHint)
 	for name, change := range changes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
