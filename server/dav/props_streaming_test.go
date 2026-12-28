@@ -12,7 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
@@ -171,5 +173,120 @@ func TestGetDirLargeDirectoryStreamsWithoutContentLength(t *testing.T) {
 	body := w.Body.String()
 	if !strings.Contains(body, `href="f0"`) || !strings.Contains(body, `href="f`+strconv.Itoa(count-1)+`"`) {
 		t.Fatalf("missing expected entries in streamed dir listing (len=%d)", len(body))
+	}
+}
+
+func TestPropfindDepth1CommitsChildLockHeadersBeforeWriteHeader(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	parent := t.TempDir()
+	repo, err := repos.Create(ctx, filepath.Join(parent, "locks"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = repo.Close() }()
+
+	txn, err := repo.BeginTxnForCommit(ctx, repos.CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = root.MakeDir(ctx, "/dir"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"/dir/a.txt", "/dir/b.txt", "/dir/c.txt"} {
+		if err = root.MakeFile(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = repo.CommitTxn(ctx, txn, repos.CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	lockCtx := fsaccess.WithLockTarget(ctx, fsaccess.LockTarget{Revision: svn.InvalidRevnum})
+	lockA, err := repo.Lock(lockCtx, "/dir/a.txt", fsaccess.NewLockToken(), "alice", "first lock", time.Time{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockB, err := repo.Lock(lockCtx, "/dir/b.txt", fsaccess.NewLockToken(), "bob", "second lock", time.Time{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCreation := svn.FormatDate(lockB.CreationDate)
+
+	h := &Handler{ParentPath: parent}
+
+	// Verify via ResponseRecorder.Result().Header (which snapshots headers at WriteHeader(207) time).
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantOwner string
+		wantDate  string
+	}{
+		{
+			name:      "allprop",
+			body:      `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`,
+			wantOwner: "bob",
+			wantDate:  wantCreation,
+		},
+		{
+			name:      "explicit-lockdiscovery",
+			body:      `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:lockdiscovery/></D:prop></D:propfind>`,
+			wantOwner: "bob",
+			wantDate:  wantCreation,
+		},
+		{
+			name:      "non-lock-prop",
+			body:      `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>`,
+			wantOwner: "",
+			wantDate:  "",
+		},
+	} {
+		req := httptest.NewRequest("PROPFIND", "/locks/dir", strings.NewReader(tc.body))
+		req.Header.Set(davxml.Depth, "1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		res := w.Result()
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusMultiStatus {
+			t.Fatalf("%s: status = %d, want 207", tc.name, res.StatusCode)
+		}
+		if got := res.Header.Get(davxml.LockOwner); got != tc.wantOwner {
+			t.Fatalf("%s: committed %s = %q, want %q", tc.name, davxml.LockOwner, got, tc.wantOwner)
+		}
+		if got := res.Header.Get(davxml.CreationDate); got != tc.wantDate {
+			t.Fatalf("%s: committed %s = %q, want %q", tc.name, davxml.CreationDate, got, tc.wantDate)
+		}
+		if tc.wantOwner != "" {
+			xmlBody := w.Body.String()
+			if !strings.Contains(xmlBody, lockA.Token) || !strings.Contains(xmlBody, lockB.Token) {
+				t.Fatalf("%s: expected both lock tokens in multistatus body:\n%s", tc.name, xmlBody)
+			}
+		}
+	}
+
+	// Verify over a real net/http wire round-trip as well.
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	wireReq, err := http.NewRequestWithContext(ctx, "PROPFIND", srv.URL+"/locks/dir", strings.NewReader(`<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:lockdiscovery/></D:prop></D:propfind>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireReq.Header.Set(davxml.Depth, "1")
+	wireResp, err := srv.Client().Do(wireReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = wireResp.Body.Close() }()
+	if wireResp.StatusCode != http.StatusMultiStatus {
+		t.Fatalf("wire status = %d, want 207", wireResp.StatusCode)
+	}
+	if got := wireResp.Header.Get(davxml.LockOwner); got != "bob" {
+		t.Fatalf("wire %s = %q, want \"bob\"", davxml.LockOwner, got)
+	}
+	if got := wireResp.Header.Get(davxml.CreationDate); got != wantCreation {
+		t.Fatalf("wire %s = %q, want %q", davxml.CreationDate, got, wantCreation)
 	}
 }
