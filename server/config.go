@@ -46,11 +46,38 @@ type RepoConfig struct {
 	HooksEnv               string
 }
 
+const (
+	maxConfigFileBytes   = 16 << 20
+	maxConfigPoolEntries = 64
+	minPooledConfigBytes = 8 << 10
+	maxPooledConfigBytes = 256 << 10
+	maxEmptyConfigReads  = 100
+
+	confDirName          = "conf"
+	defaultSVNServeConf  = "svnserve.conf"
+	repoRelativePrefix   = "^/"
+	sectionGeneral       = "general"
+	sectionSASL          = "sasl"
+	optRealm             = "realm"
+	optAnonAccess        = "anon-access"
+	optAuthAccess        = "auth-access"
+	optHooksEnv          = "hooks-env"
+	optPasswordDB        = "password-db"
+	optAuthzDB           = "authz-db"
+	optGroupsDB          = "groups-db"
+	optForceUsernameCase = "force-username-case"
+	optUseSASL           = "use-sasl"
+	accessModeWrite      = "write"
+	accessModeRead       = "read"
+	usernameCaseUpper    = "upper"
+	usernameCaseLower    = "lower"
+)
+
 func access(value string) Access {
 	switch value {
-	case "write":
+	case accessModeWrite:
 		return WriteAccess
-	case "read":
+	case accessModeRead:
 		return ReadAccess
 	default:
 		return NoAccess
@@ -81,14 +108,6 @@ func (d *configData) release() {
 	}
 }
 
-const (
-	maxConfigFileBytes   = 16 << 20
-	maxConfigPoolEntries = 64
-	minPooledConfigBytes = 8 << 10
-	maxPooledConfigBytes = 256 << 10
-	maxEmptyConfigReads  = 100
-)
-
 //nolint:gochecknoglobals // process-wide sync.Pool for reading server config/authz files without heap churn
 var configReadPool = sync.Pool{
 	New: func() any {
@@ -114,7 +133,17 @@ func releaseConfigBuf(bufPtr *[]byte) {
 	configReadPool.Put(bufPtr)
 }
 
-func readIntoPooledBuf(r io.Reader, sizeHint int64, maxBytes int) (*[]byte, error) {
+func growConfigBuf(b []byte, limit int) []byte {
+	if len(b) < cap(b) {
+		return b
+	}
+	nextCap := min(max(2*cap(b), minPooledConfigBytes), limit)
+	grown := make([]byte, len(b), nextCap)
+	copy(grown, b)
+	return grown
+}
+
+func readIntoPooledBuf(ctx context.Context, r io.Reader, sizeHint int64, maxBytes int) (*[]byte, error) {
 	bufPtr := acquireConfigBuf()
 	b := (*bufPtr)[:0]
 	if sizeHint > 0 && sizeHint <= int64(maxBytes) {
@@ -125,12 +154,12 @@ func readIntoPooledBuf(r io.Reader, sizeHint int64, maxBytes int) (*[]byte, erro
 	limit := maxBytes + 1
 	emptyReads := 0
 	for len(b) < limit {
-		if len(b) == cap(b) {
-			nextCap := min(max(2*cap(b), minPooledConfigBytes), limit)
-			grown := make([]byte, len(b), nextCap)
-			copy(grown, b)
-			b = grown
+		if err := ctx.Err(); err != nil {
+			*bufPtr = b
+			releaseConfigBuf(bufPtr)
+			return nil, err
 		}
+		b = growConfigBuf(b, limit)
 		n, err := r.Read(b[len(b):min(cap(b), limit)])
 		b = b[:len(b)+n]
 		if errors.Is(err, io.EOF) {
@@ -139,7 +168,7 @@ func readIntoPooledBuf(r io.Reader, sizeHint int64, maxBytes int) (*[]byte, erro
 		if err != nil {
 			*bufPtr = b
 			releaseConfigBuf(bufPtr)
-			return nil, fmt.Errorf("read config stream: %w", err)
+			return nil, wrapConfigStreamErr(err)
 		}
 		if n == 0 {
 			emptyReads++
@@ -156,7 +185,17 @@ func readIntoPooledBuf(r io.Reader, sizeHint int64, maxBytes int) (*[]byte, erro
 	return bufPtr, nil
 }
 
-func diskConfig(path string) (configData, error) {
+func wrapConfigStreamErr(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return fmt.Errorf("read config stream: %w", err)
+}
+
+func diskConfig(ctx context.Context, path string) (configData, error) {
+	if err := ctx.Err(); err != nil {
+		return configData{}, err
+	}
 	f, err := os.Open(path) //nolint:gosec // operator-configured server config path
 	if err != nil {
 		return configData{}, fmt.Errorf("open config %s: %w", path, err)
@@ -169,8 +208,11 @@ func diskConfig(path string) (configData, error) {
 	if !info.Mode().IsRegular() {
 		return configData{}, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("config path %s is not a regular file", path))
 	}
-	bufPtr, err := readIntoPooledBuf(f, info.Size(), maxConfigFileBytes)
+	bufPtr, err := readIntoPooledBuf(ctx, f, info.Size(), maxConfigFileBytes)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return configData{}, err
+		}
 		return configData{}, fmt.Errorf("read config %s: %w", path, err)
 	}
 	data := *bufPtr
@@ -182,6 +224,7 @@ func diskConfig(path string) (configData, error) {
 }
 
 type pooledConfigWriter struct {
+	ctxErr   func() error
 	buf      *[]byte
 	maxBytes int
 }
@@ -189,11 +232,16 @@ type pooledConfigWriter struct {
 var errConfigStreamTooLarge = errors.New("config stream exceeds maximum size")
 
 func (w *pooledConfigWriter) Write(p []byte) (int, error) {
+	if w.ctxErr != nil {
+		if err := w.ctxErr(); err != nil {
+			return 0, err
+		}
+	}
 	b := *w.buf
-	if len(b)+len(p) > w.maxBytes {
+	if len(p) > w.maxBytes-len(b) {
 		return 0, errConfigStreamTooLarge
 	}
-	if len(b)+len(p) > cap(b) {
+	if len(p) > cap(b)-len(b) {
 		nextCap := min(max(2*cap(b), len(b)+len(p), minPooledConfigBytes), w.maxBytes)
 		grown := make([]byte, len(b), nextCap)
 		copy(grown, b)
@@ -207,6 +255,9 @@ func (w *pooledConfigWriter) Write(p []byte) (int, error) {
 func repoConfigData(ctx context.Context, root fs.Root, fsPath string) (configData, error) {
 	size, err := root.FileLength(ctx, fsPath)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return configData{}, err
+		}
 		return configData{}, fmt.Errorf("stat repository config %s: %w", fsPath, err)
 	}
 	if size < 0 || size > maxConfigFileBytes {
@@ -217,8 +268,11 @@ func repoConfigData(ctx context.Context, root fs.Root, fsPath string) (configDat
 		grown := make([]byte, 0, int(size))
 		*bufPtr = grown
 	}
-	if err := root.FileContents(ctx, fsPath, &pooledConfigWriter{buf: bufPtr, maxBytes: maxConfigFileBytes}); err != nil {
+	if err := root.FileContents(ctx, fsPath, &pooledConfigWriter{ctxErr: ctx.Err, buf: bufPtr, maxBytes: maxConfigFileBytes}); err != nil {
 		releaseConfigBuf(bufPtr)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return configData{}, err
+		}
 		if errors.Is(err, errConfigStreamTooLarge) {
 			return configData{}, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("config file exceeds %d bytes", maxConfigFileBytes))
 		}
@@ -273,18 +327,21 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 	if loc == nil || loc.Repository == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	conf := filepath.Join(loc.ReposRoot, "conf")
+	conf := filepath.Join(loc.ReposRoot, confDirName)
 	local := configFile == ""
 	if local {
-		configFile = filepath.Join(conf, "svnserve.conf")
+		configFile = filepath.Join(conf, defaultSVNServeConf)
 	}
-	data, err := diskConfig(configFile)
+	data, err := diskConfig(ctx, configFile)
 	if err != nil && (!local || !errors.Is(err, os.ErrNotExist)) {
 		return nil, err
 	}
 	defer data.release()
 	doc, err := configs.get(ctx, data, configData{}, func() (*config.Document, error) { return config.Parse(bytes.NewReader(data.data)) })
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		// config.Parse can quote a whole line containing credentials.
 		if reason, _, quoted := strings.Cut(err.Error(), ` "`); quoted {
 			err = errors.New(reason)
@@ -306,10 +363,10 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 	if err != nil {
 		return nil, err
 	}
-	c.Realm = doc.Get("general", "realm", uuid)
-	c.AnonAccess = access(doc.Get("general", "anon-access", "read"))
-	c.AuthAccess = access(doc.Get("general", "auth-access", "write"))
-	if name, ok := doc.Lookup("general", "hooks-env"); ok {
+	c.Realm = doc.Get(sectionGeneral, optRealm, uuid)
+	c.AnonAccess = access(doc.Get(sectionGeneral, optAnonAccess, accessModeRead))
+	c.AuthAccess = access(doc.Get(sectionGeneral, optAuthAccess, accessModeWrite))
+	if name, ok := doc.Lookup(sectionGeneral, optHooksEnv); ok {
 		// svn_repos_hooks_setenv always uses the repository's conf directory.
 		c.HooksEnv = configPath(conf, name)
 	}
@@ -317,15 +374,18 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 }
 
 func (c *RepoConfig) loadUsers(ctx context.Context, doc *config.Document, base string) error {
-	name, ok := doc.Lookup("general", "password-db")
+	name, ok := doc.Lookup(sectionGeneral, optPasswordDB)
 	if !ok {
 		return nil
 	}
 	path := configPath(base, name)
-	file, err := diskConfig(path)
+	file, err := diskConfig(ctx, path)
 	if err == nil {
 		c.Users, err = passwords.get(ctx, file, configData{}, func() (*userdb.DB, error) { return userdb.Parse(bytes.NewReader(file.data)) })
 		file.release()
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
 	}
 	// Like load_pwdb_config, omit password authentication in these two cases.
 	if err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, svn.ErrBadFilename) {
@@ -335,21 +395,27 @@ func (c *RepoConfig) loadUsers(ctx context.Context, doc *config.Document, base s
 }
 
 func (c *RepoConfig) loadAuthz(ctx context.Context, loc *Location, doc *config.Document, base string) error {
-	name, ok := doc.Lookup("general", "authz-db")
+	name, ok := doc.Lookup(sectionGeneral, optAuthzDB)
 	if !ok {
 		return nil
 	}
 	path := accessPath(base, name)
 	rules, err := readAccessFile(ctx, loc, path)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		return svn.Wrap(svn.ErrAuthzInvalidConfig, path+": "+err.Error(), err)
 	}
 	defer rules.release()
 	var groups configData
-	if groupsName, found := doc.Lookup("general", "groups-db"); found {
+	if groupsName, found := doc.Lookup(sectionGeneral, optGroupsDB); found {
 		groupPath := accessPath(base, groupsName)
 		groups, err = readAccessFile(ctx, loc, groupPath)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			return svn.Wrap(svn.ErrAuthzInvalidConfig, groupPath+": "+err.Error(), err)
 		}
 		defer groups.release()
@@ -363,17 +429,20 @@ func (c *RepoConfig) loadAuthz(ctx context.Context, loc *Location, doc *config.D
 		return authz.Parse(bytes.NewReader(rules.data), g)
 	})
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		return svn.Wrap(svn.ErrAuthzInvalidConfig, path+": "+err.Error(), err)
 	}
-	force := doc.Get("general", "force-username-case", "")
-	if force == "upper" || force == "lower" {
+	force := doc.Get(sectionGeneral, optForceUsernameCase, "")
+	if force == usernameCaseUpper || force == usernameCaseLower {
 		c.ForceUsernameCase = force
 	}
 	return nil
 }
 
 func checkSASL(doc *config.Document) error {
-	switch strings.ToLower(doc.Get("sasl", "use-sasl", "false")) {
+	switch strings.ToLower(doc.Get(sectionSASL, optUseSASL, "false")) {
 	case "true", "yes", "on", "1":
 		return svn.NewError(svn.ErrBadConfigValue, "SASL requested but not compiled in; set 'use-sasl' to 'false' or recompile svnserve with SASL support")
 	case "false", "no", "off", "0":
@@ -384,7 +453,7 @@ func checkSASL(doc *config.Document) error {
 }
 
 func accessPath(base, name string) string {
-	if strings.HasPrefix(name, "^/") || svnpath.IsURL(name) {
+	if strings.HasPrefix(name, repoRelativePrefix) || svnpath.IsURL(name) {
 		return name
 	}
 	return configPath(base, name)
@@ -393,10 +462,10 @@ func accessPath(base, name string) string {
 // canonicalize_access_file and get_repos_config: file URLs identify versioned
 // files at HEAD, possibly in a different repository, never plain disk files.
 func readAccessFile(ctx context.Context, loc *Location, name string) (configData, error) {
-	if strings.HasPrefix(name, "^/") {
+	if strings.HasPrefix(name, repoRelativePrefix) {
 		name = loc.Repository.URL() + name[1:]
 	} else if !svnpath.IsURL(name) {
-		return diskConfig(name)
+		return diskConfig(ctx, name)
 	}
 	path, err := svnpath.URIToDirent(name)
 	if err != nil {
@@ -468,9 +537,9 @@ func validRepoRelpath(name string) bool {
 }
 
 func readAuthzSource(ctx context.Context, repo *repos.Repository, revision svn.Revnum, file string) (configData, error) {
-	name, ok := strings.CutPrefix(file, "^/")
+	name, ok := strings.CutPrefix(file, repoRelativePrefix)
 	if !ok {
-		return diskConfig(file)
+		return diskConfig(ctx, file)
 	}
 	if repo == nil {
 		return configData{}, svn.ErrIncorrectParams
@@ -480,6 +549,9 @@ func readAuthzSource(ctx context.Context, repo *repos.Repository, revision svn.R
 	}
 	root, _, err := repo.Root(ctx, revision)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return configData{}, err
+		}
 		return configData{}, fmt.Errorf("open authz revision %d: %w", revision, err)
 	}
 	return repoConfigData(ctx, root, "/"+name)

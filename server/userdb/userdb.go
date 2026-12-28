@@ -19,15 +19,17 @@ import (
 )
 
 const (
-	challengeNonceBytes  = 8
-	cramDigestHexLen     = 2 * md5.Size
-	maxPasswordDBBytes   = 16 << 20
-	asciiDEL             = 0x7f
-	defaultChallengeHost = "localhost"
-	cramUsersSection     = "users"
-	cramErrMalformed     = "Malformed client response in authentication"
-	cramErrUserNotFound  = "Username not found"
-	cramErrBadPassword   = "Password incorrect"
+	challengeNonceBytes   = 8
+	cramDigestHexLen      = 2 * md5.Size
+	maxPasswordDBBytes    = 16 << 20
+	maxCRAMChallengeBytes = 4096
+	maxCRAMResponseBytes  = 4096
+	asciiDEL              = 0x7f
+	defaultChallengeHost  = "localhost"
+	cramUsersSection      = "users"
+	cramErrMalformed      = "Malformed client response in authentication"
+	cramErrUserNotFound   = "Username not found"
+	cramErrBadPassword    = "Password incorrect"
 )
 
 var (
@@ -64,7 +66,7 @@ func Load(path string) (*DB, error) {
 	if err != nil {
 		return nil, err //nolint:wrapcheck // Callers may test the *os.PathError, which already names the path.
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err //nolint:wrapcheck // Callers may test the *os.PathError.
@@ -75,7 +77,7 @@ func Load(path string) (*DB, error) {
 	if info.Size() > maxPasswordDBBytes {
 		return nil, errPasswordTooLarge
 	}
-	return Parse(file)
+	return Parse(io.LimitReader(file, maxPasswordDBBytes+1))
 }
 
 // Challenge returns a fresh CRAM-MD5 challenge for hostname. An empty hostname
@@ -111,6 +113,9 @@ func (db *DB) VerifyCRAM(challenge, response string) (string, bool) {
 // VerifyCRAMResponse returns the authenticated user or svnserve's wire failure
 // message. Unlike VerifyCRAM this distinguishes unknown users from bad passwords.
 func (db *DB) VerifyCRAMResponse(challenge, response string) (string, string) {
+	if len(challenge) > maxCRAMChallengeBytes || len(response) > maxCRAMResponseBytes {
+		return "", cramErrMalformed
+	}
 	sep := strings.LastIndexByte(response, ' ')
 	if sep < 0 || len(response)-sep-1 != cramDigestHexLen || strings.IndexByte(response, 0) >= 0 {
 		return "", cramErrMalformed
@@ -133,7 +138,7 @@ func (db *DB) VerifyCRAMResponse(challenge, response string) (string, string) {
 		return "", cramErrUserNotFound
 	}
 	mac := hmac.New(md5.New, []byte(password))
-	mac.Write([]byte(challenge))
+	_, _ = io.WriteString(mac, challenge)
 	var sumBuf [md5.Size]byte
 	var expected, got [cramDigestHexLen]byte
 	hex.Encode(expected[:], mac.Sum(sumBuf[:0]))

@@ -124,3 +124,79 @@ func TestHTPasswdConcurrentBcryptAndAPR1(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestHTPasswdModAuthnFileConformityAndHardening(t *testing.T) {
+	t.Parallel()
+	bcryptFirst, err := bcrypt.GenerateFromPassword([]byte("first-pw"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bcryptSecond, err := bcrypt.GenerateFromPassword([]byte("second-pw"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const shaFixture = "{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=" // "password"
+	apr1 := encodeAPR1MD5("gecos-pw", "Salt1234")
+
+	data := strings.Join([]string{
+		"# Apache mod_authn_file top-down rules:",
+		"dup:" + string(bcryptFirst) + ":First GECOS field",
+		"dup:" + string(bcryptSecond),
+		"disabled:!locked",
+		"disabled:" + string(bcryptSecond),
+		"gecos-sha:" + shaFixture + ":Alice Smith:extra",
+		"gecos-apr1:$apr1$Salt1234$" + string(apr1[:]) + ":APR1 Comment",
+		"bad-bcrypt:$2y$99$invalidcostandlength",
+		"bad\x00user:" + shaFixture,
+		"bad\tuser:" + shaFixture,
+		"bad\x7fuser:" + shaFixture,
+	}, "\n") + "\n"
+
+	verify := HTPasswdFile(data)
+	if !verify("dup", "first-pw") {
+		t.Fatal("first entry for duplicate user should authenticate")
+	}
+	if verify("dup", "second-pw") {
+		t.Fatal("second duplicate entry must not override first entry")
+	}
+	if verify("disabled", "second-pw") {
+		t.Fatal("later entry must not re-enable disabled leading entry")
+	}
+	if !verify("gecos-sha", "password") {
+		t.Fatal("trailing :comment field broke {SHA} verification")
+	}
+	if !verify("gecos-apr1", "gecos-pw") {
+		t.Fatal("trailing :comment field broke $apr1$ verification")
+	}
+	if verify("bad-bcrypt", "anything") {
+		t.Fatal("malformed bcrypt hash unexpectedly accepted")
+	}
+	for _, ctrlUser := range []string{"bad\x00user", "bad\tuser", "bad\x7fuser"} {
+		if verify(ctrlUser, "password") {
+			t.Fatalf("control-char username %q unexpectedly accepted", ctrlUser)
+		}
+	}
+
+	// SHAFile also honors first-entry-wins and trailing :comment fields.
+	shaVerify := SHAFile("locked:*\nlocked:" + shaFixture + "\nok:" + shaFixture + ":comment\n")
+	if shaVerify("locked", "password") {
+		t.Fatal("SHAFile allowed second entry to bypass disabled leading entry")
+	}
+	if !shaVerify("ok", "password") {
+		t.Fatal("SHAFile rejected valid {SHA} entry with trailing :comment")
+	}
+
+	// VerifyCRAMResponse rejects oversized challenges and responses cleanly.
+	db, err := Parse(strings.NewReader("[users]\ntim = tanstaaftanstaaf\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigChallenge := "<" + strings.Repeat("1", maxCRAMChallengeBytes+1) + "@localhost>"
+	if u, msg := db.VerifyCRAMResponse(bigChallenge, "tim "+strings.Repeat("a", cramDigestHexLen)); u != "" || msg != cramErrMalformed {
+		t.Fatalf("oversized challenge = (%q, %q), want (\"\", %q)", u, msg, cramErrMalformed)
+	}
+	bigResp := strings.Repeat("u", maxCRAMResponseBytes) + " " + strings.Repeat("a", cramDigestHexLen)
+	if u, msg := db.VerifyCRAMResponse("<1.2@localhost>", bigResp); u != "" || msg != cramErrMalformed {
+		t.Fatalf("oversized response = (%q, %q), want (\"\", %q)", u, msg, cramErrMalformed)
+	}
+}

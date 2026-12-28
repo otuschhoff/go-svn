@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"unicode"
@@ -40,11 +41,22 @@ const (
 	redactedPassMask    = ":xxxxx@"
 	urlAuthorityUserSep = '@'
 	urlAuthorityEnd     = "/?#"
+	schemeSVN           = "svn"
+	schemeSVNPrefix     = "svn+"
+	vhostPathPrefix     = "vhost/"
+	repoFormatEntry     = "format"
+	repoDBEntry         = "db"
 )
 
 func nonNilContext(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()
+	}
+	switch rv := reflect.ValueOf(ctx); rv.Kind() { //nolint:exhaustive // only nillable reflect.Kind values can wrap a typed nil
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		if rv.IsNil() {
+			return context.Background()
+		}
 	}
 	return ctx
 }
@@ -153,8 +165,8 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 // requestPath decodes the path that url names below Root. The result is not mappable to a local
 // directory when it starts with a virtual host that Windows would read as a volume.
 func (l Locator) requestPath(url string) (string, bool, error) {
-	scheme, path, _ := strings.Cut(url, "://")
-	if !svnpath.IsURL(url) || (scheme != "svn" && !strings.HasPrefix(scheme, "svn+")) {
+	scheme, path, _ := strings.Cut(url, urlSchemeSep)
+	if !svnpath.IsURL(url) || (scheme != schemeSVN && !strings.HasPrefix(scheme, schemeSVNPrefix)) {
 		return "", false, svn.NewError(svn.ErrBadURL, fmt.Sprintf("Non-svn URL passed to svn server: '%s'", url))
 	}
 	authority, rest, _ := strings.Cut(path, "/")
@@ -181,7 +193,7 @@ func (l Locator) requestPath(url string) (string, bool, error) {
 	mappable := os.PathSeparator != '\\' || !l.VirtualHost || !strings.Contains(host, ":")
 	if !mappable {
 		// Validate the entire decoded path without interpreting the host as a volume.
-		path = "vhost/" + path
+		path = vhostPathPrefix + path
 	}
 	if err != nil || !validPath(path) {
 		return "", false, svn.NewError(svn.ErrBadFilename, fmt.Sprintf("Couldn't determine repository path for '%s'", url))
@@ -219,14 +231,14 @@ func findRoot(ctx context.Context, candidate string) (string, error) {
 }
 
 func isRepository(dir string) bool {
-	format, err := os.Lstat(filepath.Join(dir, "format"))
+	format, err := os.Lstat(filepath.Join(dir, repoFormatEntry))
 	if err != nil {
 		return probeFailed(err)
 	}
 	if !format.Mode().IsRegular() && format.Mode()&os.ModeSymlink == 0 {
 		return false
 	}
-	db, err := os.Stat(filepath.Join(dir, "db"))
+	db, err := os.Stat(filepath.Join(dir, repoDBEntry))
 	if err != nil {
 		return probeFailed(err)
 	}

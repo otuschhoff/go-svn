@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/repos"
@@ -145,7 +146,7 @@ func TestServerNilContextNoProgressAndAuthzPathHardening(t *testing.T) {
 	}
 
 	// readIntoPooledBuf bounds consecutive (0, nil) reads via io.ErrNoProgress.
-	if _, err = readIntoPooledBuf(zeroProgressReader{}, 0, 1024); !errors.Is(err, io.ErrNoProgress) {
+	if _, err = readIntoPooledBuf(t.Context(), zeroProgressReader{}, 0, 1024); !errors.Is(err, io.ErrNoProgress) {
 		t.Fatalf("readIntoPooledBuf(zeroProgress) = %v, want io.ErrNoProgress", err)
 	}
 
@@ -153,4 +154,39 @@ func TestServerNilContextNoProgressAndAuthzPathHardening(t *testing.T) {
 	if _, err = repoConfigData(t.Context(), negativeSizeRoot{}, "/authz"); !errors.Is(err, svn.ErrMalformedFile) {
 		t.Fatalf("repoConfigData(negative size) = %v, want ErrMalformedFile", err)
 	}
+
+	// Typed-nil context.Context values must not panic in Locate, LoadRepoConfig, or LoadAuthzFile.
+	var typedNilCtx *typedNilTestCtx
+	loc2, err := (Locator{Root: rootDir}).Locate(typedNilCtx, "svn://example.com/r/trunk")
+	if err != nil {
+		t.Fatalf("Locate(typedNilCtx): %v", err)
+	}
+	t.Cleanup(func() { _ = loc2.Repository.Close() })
+	if _, err = LoadRepoConfig(typedNilCtx, loc2, ""); err != nil {
+		t.Fatalf("LoadRepoConfig(typedNilCtx): %v", err)
+	}
+	if _, err = LoadAuthzFile(typedNilCtx, repo, 1, "^/C:policy"); err != nil {
+		t.Fatalf("LoadAuthzFile(typedNilCtx): %v", err)
+	}
+
+	// Canceled contexts abort readIntoPooledBuf and pooledConfigWriter with Tier-1 ctx.Err() directly.
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err = readIntoPooledBuf(canceled, strings.NewReader("data"), 4, 1024); !errors.Is(err, context.Canceled) {
+		t.Fatalf("readIntoPooledBuf(canceled) = %v, want context.Canceled", err)
+	}
+	buf := make([]byte, 0, 16)
+	pw := &pooledConfigWriter{ctxErr: canceled.Err, buf: &buf, maxBytes: 1024}
+	if _, err = pw.Write([]byte("abc")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pooledConfigWriter.Write(canceled) = %v, want context.Canceled", err)
+	}
 }
+
+type typedNilTestCtx struct {
+	parent context.Context //nolint:containedctx // test stub verifying typed-nil context handling
+}
+
+func (c *typedNilTestCtx) Deadline() (time.Time, bool) { return c.parent.Deadline() }
+func (c *typedNilTestCtx) Done() <-chan struct{}       { return c.parent.Done() }
+func (c *typedNilTestCtx) Err() error                  { return c.parent.Err() }
+func (c *typedNilTestCtx) Value(key any) any           { return c.parent.Value(key) }

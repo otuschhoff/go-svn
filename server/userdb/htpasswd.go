@@ -36,18 +36,45 @@ type htpasswdEntry struct {
 	sha1Sum    []byte
 }
 
+// forEachHTPasswdLine visits the first occurrence of each valid username in an
+// Apache htpasswd payload, matching mod_authn_file.c:authn_file_check_password:
+// blank/comment lines are skipped, optional trailing ":comment" fields after
+// the hash are ignored via ap_getword(&rpw, ':'), and duplicate lines for an
+// already-seen user are ignored so a disabled leading entry ("user:!") cannot
+// be bypassed by a stale entry lower in the file.
 func forEachHTPasswdLine(data string, visit func(name, value string)) {
+	var seen map[string]struct{}
 	for line := range strings.Lines(data) {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		name, value, ok := strings.Cut(trimmed, ":")
-		if !ok || name == "" {
+		name, rest, ok := strings.Cut(trimmed, ":")
+		if !ok || !isValidHTPasswdUsername(name) {
 			continue
 		}
-		visit(name, value)
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		seen[name] = struct{}{}
+		hashField, _, _ := strings.Cut(rest, ":")
+		visit(name, hashField)
 	}
+}
+
+func isValidHTPasswdUsername(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		if name[i] < ' ' || name[i] == asciiDEL {
+			return false
+		}
+	}
+	return true
 }
 
 func parseHTPasswdEntries(data string) map[string]htpasswdEntry {
@@ -128,7 +155,11 @@ func bcryptCacheKey(name, password string) [sha256.Size]byte {
 
 func parseHTPasswdHash(value string) (htpasswdEntry, bool) {
 	if strings.HasPrefix(value, bcryptPrefix2a) || strings.HasPrefix(value, bcryptPrefix2b) || strings.HasPrefix(value, bcryptPrefix2y) {
-		return htpasswdEntry{bcryptHash: []byte(value)}, true
+		hash := []byte(value)
+		if _, err := bcrypt.Cost(hash); err != nil {
+			return htpasswdEntry{}, false
+		}
+		return htpasswdEntry{bcryptHash: hash}, true
 	}
 	if rest, ok := strings.CutPrefix(value, apr1Prefix); ok {
 		salt, hash, found := strings.Cut(rest, "$")
