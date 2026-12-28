@@ -185,7 +185,7 @@ func configInt(document *config.Document, section, option string, fallback, mini
 func parseCompression(document *config.Document, format int, result *Config) error {
 	value := strings.ToLower(strings.TrimSpace(document.Get("deltification", "compression", "")))
 	// libsvn_fs_fs/fs_fs.c:864-927. The legacy setting always selects svndiff1.
-	if document.Get("deltification", "compression-level", "") != "" {
+	if strings.TrimSpace(document.Get("deltification", "compression-level", "")) != "" {
 		if value != "" {
 			return svn.NewError(svn.ErrFSCorrupt, "compression and compression-level are mutually exclusive")
 		}

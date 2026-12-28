@@ -3,6 +3,9 @@ package fs
 import (
 	"context"
 	"io"
+	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,6 +13,18 @@ import (
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+const inlineOpenerSlots = 4
+
+func nonNilFSContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer && v.IsNil() {
+		return context.Background()
+	}
+	return ctx
+}
 
 // Opener attempts to open a repository with one filesystem backend.
 type Opener func(context.Context, string) (FS, error)
@@ -31,14 +46,30 @@ func RegisterOpener(opener Opener) {
 
 // Open tries registered backends in order and returns the first error if none succeed.
 func Open(ctx context.Context, path string) (FS, error) {
+	ctx = nonNilFSContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.IndexByte(path, 0) >= 0 {
+		return nil, svn.NewError(svn.ErrFSPathSyntax, "invalid repository path")
+	}
+	var inline [inlineOpenerSlots]Opener
 	registry.mu.RLock()
-	registered := append([]Opener(nil), registry.openers...)
+	var registered []Opener
+	if n := len(registry.openers); n <= len(inline) {
+		registered = inline[:copy(inline[:], registry.openers)]
+	} else {
+		registered = slices.Clone(registry.openers)
+	}
 	registry.mu.RUnlock()
 	if len(registered) == 0 {
 		return nil, svn.NewError(svn.ErrFSUnsupportedFormat, "no filesystem backend registered")
 	}
 	var firstErr error
 	for _, opener := range registered {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		filesystem, err := opener(ctx, path)
 		if err == nil {
 			return filesystem, nil

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -209,12 +210,37 @@ func readRepoMetaFromDisk(absolute string, stamps repoMetaStamps) (cachedRepoMet
 // trigger unbounded allocations during Open or YoungestRevision.
 const maxSmallMetadataBytes int64 = 64 << 10
 
+func safeOpenCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer && v.IsNil() {
+		return context.Background()
+	}
+	return ctx
+}
+
+func validUUIDToken(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := range len(value) {
+		if b := value[i]; b <= ' ' || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // OpenWithOptions opens an FSFS repository with explicit cache and rep-cache
 // driver settings.
 func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, error) {
-	ctx = nonNilContext(ctx)
+	ctx = safeOpenCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if strings.IndexByte(path, 0) >= 0 {
+		return nil, svn.NewError(svn.ErrFSPathSyntax, "invalid repository path")
 	}
 	absolute, err := filepath.Abs(path)
 	if err != nil {
@@ -290,6 +316,9 @@ func readUUIDLines(absolute string) ([]byte, []string, error) {
 	if err != nil {
 		return nil, nil, svn.Wrap(svn.ErrFSCorrupt, "read UUID: "+err.Error(), err)
 	}
+	if bytes.IndexByte(uuidData, 0) >= 0 {
+		return nil, nil, svn.NewError(svn.ErrFSCorrupt, "repository UUID contains NUL")
+	}
 	uuidLines := strings.Fields(string(uuidData))
 	if len(uuidLines) == 0 {
 		return nil, nil, svn.NewError(svn.ErrFSCorrupt, "repository UUID is missing")
@@ -342,10 +371,9 @@ func (filesystem *FS) UUID(ctx context.Context) (string, error) {
 	if filesystem == nil {
 		return "", svn.ErrIncorrectParams
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
+	ctx = safeOpenCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	return filesystem.currentUUID(), nil
 }
@@ -366,13 +394,14 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
 	}
-	ctx = nonNilContext(ctx)
+	ctx = safeOpenCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	// readUUIDLines parses db/uuid with strings.Fields (token 0 = UUID, token 1 =
-	// instanceID), so any whitespace inside uuid would corrupt instanceID on reopen.
-	if uuid == "" || strings.ContainsAny(uuid, " \t\r\n\v\f") {
+	// instanceID) and separates cachePrefix with NUL, so reject empty, whitespace,
+	// NUL, and ASCII control bytes.
+	if !validUUIDToken(uuid) {
 		return svn.NewError(svn.ErrIncorrectParams, "invalid repository UUID")
 	}
 	return filesystem.withDBLock(ctx, "write-lock", func() error {
@@ -408,10 +437,9 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 	if filesystem == nil {
 		return svn.InvalidRevnum, 0, 0, svn.ErrIncorrectParams
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return svn.InvalidRevnum, 0, 0, err
-		}
+	ctx = safeOpenCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return svn.InvalidRevnum, 0, 0, err
 	}
 	path := filepath.Join(filesystem.path, "db", "current")
 	if filesystem.format.Number >= fsfsFormatCurrentSimple {
@@ -425,22 +453,50 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 	if err != nil {
 		return svn.InvalidRevnum, 0, 0, fmt.Errorf("read legacy current file: %w", err)
 	}
-	line, ok := strings.CutSuffix(string(data), "\n")
+	line, ok := bytes.CutSuffix(data, []byte{'\n'})
 	if !ok {
 		return svn.InvalidRevnum, 0, 0, svn.ErrFSCorrupt
 	}
-	revText, rest, ok1 := strings.Cut(line, " ")
-	nodeText, copyText, ok2 := strings.Cut(rest, " ")
-	if !ok1 || !ok2 || strings.IndexByte(copyText, ' ') >= 0 {
+	line = bytes.TrimSuffix(line, []byte{'\r'})
+	revBytes, rest, ok1 := bytes.Cut(line, []byte{' '})
+	nodeBytes, copyBytes, ok2 := bytes.Cut(rest, []byte{' '})
+	if !ok1 || !ok2 || bytes.IndexByte(copyBytes, ' ') >= 0 {
 		return svn.InvalidRevnum, 0, 0, svn.ErrFSCorrupt
 	}
-	rev, revErr := strconv.ParseUint(revText, 10, 63)
-	node, nodeErr := strconv.ParseUint(nodeText, 36, 64)
-	copyID, copyErr := strconv.ParseUint(copyText, 36, 64)
-	if revErr != nil || nodeErr != nil || copyErr != nil || node == 0 || copyID == 0 {
+	rev, revOK := parseNonNegInt64Bytes(revBytes)
+	node, nodeOK := parseUintBytes(nodeBytes, 36)
+	copyID, copyOK := parseUintBytes(copyBytes, 36)
+	if !revOK || !nodeOK || !copyOK || node == 0 || copyID == 0 {
 		return svn.InvalidRevnum, 0, 0, svn.ErrFSCorrupt
 	}
 	return svn.Revnum(rev), node, copyID, nil
+}
+
+func parseUintBytes(field []byte, base int) (uint64, bool) {
+	if len(field) == 0 {
+		return 0, false
+	}
+	const maxVal = ^uint64(0)
+	ubase := uint64(base) //nolint:gosec // base is a small positive constant (36)
+	var n uint64
+	for _, b := range field {
+		var digit uint64
+		switch {
+		case b >= '0' && b <= '9':
+			digit = uint64(b - '0')
+		case b >= 'a' && b <= 'z':
+			digit = uint64(b-'a') + 10
+		case b >= 'A' && b <= 'Z':
+			digit = uint64(b-'A') + 10
+		default:
+			return 0, false
+		}
+		if digit >= ubase || n > (maxVal-digit)/ubase {
+			return 0, false
+		}
+		n = n*ubase + digit
+	}
+	return n, true
 }
 
 var errEmptyFile = errors.New("empty file")

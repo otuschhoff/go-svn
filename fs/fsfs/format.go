@@ -1,7 +1,7 @@
 package fsfs
 
 import (
-	"bufio"
+	"bytes"
 	"fmt"
 	"strconv"
 	"strings"
@@ -36,22 +36,26 @@ type Format struct {
 }
 
 func parseFormat(data []byte) (Format, error) {
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
-	if !scanner.Scan() {
+	if len(data) == 0 {
 		return Format{}, formatError("missing FSFS format number")
 	}
-	number, err := strconv.Atoi(strings.TrimSpace(scanner.Text()))
+	firstLine, rest, _ := bytes.Cut(data, []byte{'\n'})
+	firstText := string(bytes.TrimSpace(firstLine))
+	number, err := strconv.Atoi(firstText)
 	if err != nil || number < 1 || number == 5 || number > 8 {
-		return Format{}, formatError("unsupported FSFS format %q", strings.TrimSpace(scanner.Text()))
+		return Format{}, formatError("unsupported FSFS format %q", firstText)
 	}
 	format := Format{Number: number, Layout: LayoutLinear, Addressing: AddressingPhysical}
-	for scanner.Scan() {
-		if err = format.parseOption(scanner.Text()); err != nil {
+	for len(rest) > 0 {
+		rawLine, after, _ := bytes.Cut(rest, []byte{'\n'})
+		rest = after
+		rawLine = bytes.TrimSuffix(rawLine, []byte{'\r'})
+		if len(bytes.TrimSpace(rawLine)) == 0 {
+			continue
+		}
+		if err = format.parseOption(string(rawLine)); err != nil {
 			return Format{}, err
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return Format{}, err
 	}
 	// fs_fs.c:573,1385: upgrades preserve physical addressing, even in format 8.
 	if format.Addressing == AddressingLogical && format.Layout != LayoutSharded {

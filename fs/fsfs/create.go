@@ -52,9 +52,12 @@ func validateCreateCompression(format int, compression Compression) error {
 
 // Create initializes a new repository directory with an empty revision zero.
 func Create(ctx context.Context, repositoryPath string, options CreateOptions) (*FS, error) {
-	ctx = nonNilContext(ctx)
+	ctx = safeOpenCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if strings.IndexByte(repositoryPath, 0) >= 0 {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid repository path")
 	}
 	if options.Format == 0 {
 		options.Format = defaultFSFSFormat
@@ -85,6 +88,9 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 		}
 	}()
 	if err = initializeRepository(absolute, options); err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
 	cleanup = false

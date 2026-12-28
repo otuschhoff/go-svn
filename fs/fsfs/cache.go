@@ -1,4 +1,3 @@
-// Package fsfs implements Subversion's filesystem-backed repository format.
 package fsfs
 
 import (
@@ -110,9 +109,10 @@ func NewCache(cfg CacheConfig) *Cache {
 }
 
 const (
-	cacheShards        = 16
-	cacheMediumShards  = 4
-	minShardBudgetSize = 256 << 10
+	cacheShards              = 16
+	cacheMediumShards        = 4
+	minShardBudgetSize       = 256 << 10
+	maxCanceledLeaderRetries = 2
 )
 
 // Charge immutable entries by estimated retained bytes, including fixed
@@ -180,26 +180,28 @@ func (c *readCache[K, V]) put(key K, value V, cost int) {
 }
 
 func (c *readCache[K, V]) getOrLoad(ctx context.Context, key K, load func(context.Context) (V, int, error)) (V, error) {
-	ctx = nonNilContext(ctx)
+	ctx = safeOpenCtx(ctx)
 	if c.budget <= 0 {
 		val, _, err := load(ctx)
 		return val, err
 	}
 	s, shardBudget := c.shardFor(key)
-	val, err := s.DoContext(ctx, key, shardBudget, func() (V, int, error) {
-		return load(ctx)
-	})
-	if err != nil && ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-		retryVal, cost, retryErr := load(ctx)
-		if retryErr == nil && cost > 0 && cost <= shardBudget {
-			s.Put(key, retryVal, cost, shardBudget)
+	var val V
+	var err error
+	for range maxCanceledLeaderRetries + 1 {
+		val, err = s.DoContext(ctx, key, shardBudget, func() (V, int, error) {
+			return load(ctx)
+		})
+		if err == nil || ctx.Err() != nil || (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) {
+			return val, err
 		}
-		return retryVal, retryErr
 	}
-	if err != nil {
-		return val, err
+	// Final uncoalesced fallback if repeated replacement leaders were also canceled.
+	retryVal, cost, retryErr := load(ctx)
+	if retryErr == nil && cost > 0 && cost <= shardBudget {
+		s.Put(key, retryVal, cost, shardBudget)
 	}
-	return val, nil
+	return retryVal, retryErr
 }
 
 func (c *readCache[K, V]) remove(key K) {
