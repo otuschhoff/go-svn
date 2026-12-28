@@ -2,11 +2,19 @@
 
 package repos
 
-import "testing"
+import (
+	"context"
+	"strings"
+	"testing"
+)
 
 func TestReposCoreZeroAllocs(t *testing.T) {
 	propValue := []byte("2026-01-01T00:00:00.000000Z")
+	mergeValue := []byte("/branches/feature-a:2-10,14*\n")
+	longCleanPath := strings.Repeat("subpackage/", 12) + "handler.go"
+	longDotDotPath := strings.Repeat("subpackage/", 12) + "../escape.go"
 	singleToken := map[string]string{"/trunk/a b.txt": "opaquelocktoken:12345678-1234-1234-1234-1234567890ab"}
+	ctx := context.Background()
 
 	for _, tc := range []struct {
 		name string
@@ -14,7 +22,10 @@ func TestReposCoreZeroAllocs(t *testing.T) {
 	}{
 		{"validate_custom_prop", func() { _ = ValidateWriteProp("custom:key", propValue) }},
 		{"validate_svn_eol", func() { _ = ValidateWriteProp("svn:eol-style", []byte("native")) }},
+		{"validate_node_mergeinfo", func() { _ = ValidateNodeWriteProp(ctx, "/trunk/file.go", "svn:mergeinfo", mergeValue) }},
 		{"invalid_edit_path_clean", func() { _ = invalidEditPath("trunk/sub/file.go") }},
+		{"invalid_edit_path_long_clean", func() { _ = invalidEditPath(longCleanPath) }},
+		{"invalid_edit_path_long_dotdot", func() { _ = invalidEditPath(longDotDotPath) }},
 		{"validate_lock_token", func() { _ = validateLockToken("opaquelocktoken:1234") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

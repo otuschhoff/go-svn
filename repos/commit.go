@@ -2,6 +2,7 @@ package repos
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
@@ -10,6 +11,7 @@ import (
 	"hash"
 	"hash/fnv"
 	"maps"
+	"math"
 	"path"
 	"slices"
 	"strconv"
@@ -19,7 +21,6 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
-	"github.com/otuschhoff/go-svn/mergeinfo"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -93,23 +94,242 @@ const (
 	upperHexDigits      = "0123456789ABCDEF"
 	hookLockEscapeExtra = 2 // "%XX" adds 2 bytes over the original ASCII byte
 	hookLockEntryDelim  = 2 // "|" + "\n"
+	stackCommitKeySlots = 16
+
+	commitMergeinfoLeadingSpace = " \t\v\f\r"
+	maxCommitMergeRevDigits     = 10      // svn_revnum_parse in libsvn_subr/types.c
+	maxCommitMergeRangesPerLine = 1 << 17 // 131,072 disjoint ranges per line
+	inlineCommitMergeRangeSlots = 8
 )
 
-// validateNodeWriteProp enforces libsvn_repos/fs-wrap.c:svn_repos_fs_change_node_prop
-// (validate_prop) on node property writes through GetCommitEditor: property
-// deletion (value == nil) is always allowed (including legacy svn:wc:*/svn:entry:*),
-// non-regular writes are rejected, svn:* values must be valid UTF-8 with LF-only
-// line endings (plus svn:date syntax), and svn:mergeinfo values must parse cleanly.
-func validateNodeWriteProp(name string, value []byte) error {
-	if err := ValidateWriteProp(name, value); err != nil {
+type commitMergeRange struct {
+	start       int32
+	end         int32
+	inheritable bool
+}
+
+func sortedMapKeys[V any](m map[string]V, scratch *[stackCommitKeySlots]string) []string {
+	keys := scratch[:0]
+	if len(m) > len(scratch) {
+		keys = make([]string, 0, len(m))
+	}
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// ValidateNodeWriteProp validates a node property write in the exact order of
+// Apache Subversion 1.15.0 libsvn_repos/fs-wrap.c:svn_repos_fs_change_node_prop:
+//
+//  1. For non-nil svn:mergeinfo values, reject embedded NUL terminators and
+//     invalid mergeinfo syntax with ErrMergeinfoParseError (E200020) BEFORE
+//     generic UTF-8/LF validation so combined NUL/syntax + CRLF/UTF-8 inputs
+//     report E200020 rather than E125005/E125017.
+//  2. Delegate to ValidateWriteProp for property-name checks, non-regular
+//     svn:wc:*/svn:entry:* rejection (allowing nil deletions), UTF-8 and LF-only
+//     svn:* checks, and svn:date syntax validation.
+func ValidateNodeWriteProp(ctx context.Context, nodePath, name string, value []byte) error {
+	ctx = nonNilCoreCtx(ctx)
+	if name != svnprops.Mergeinfo || value == nil {
+		return ValidateWriteProp(name, value)
+	}
+	if nodePath == "" {
+		nodePath = "/"
+	}
+	if bytes.IndexByte(value, 0) >= 0 {
+		return svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Commit rejected because mergeinfo on '%s' contains unexpected string terminator", nodePath))
+	}
+	if err := validateCommitMergeinfoBytes(ctx, value); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return svn.Wrap(svn.ErrMergeinfoParseError, fmt.Sprintf("Commit rejected because mergeinfo on '%s' is syntactically invalid", nodePath), err)
+	}
+	return ValidateWriteProp(name, value)
+}
+
+func validateCommitMergeinfoBytes(ctx context.Context, value []byte) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if value != nil && name == svnprops.Mergeinfo {
-		if _, err := mergeinfo.Parse(string(value)); err != nil {
-			return svn.Wrap(svn.ErrMergeinfoParseError, "Invalid svn:mergeinfo value", err)
+	if len(value) == 0 {
+		return nil
+	}
+	var inline [inlineCommitMergeRangeSlots]commitMergeRange
+	ranges := inline[:0]
+	for rest := value; ; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		line, after, hadLF := bytes.Cut(rest, []byte{'\n'})
+		var err error
+		ranges, err = validateCommitMergeinfoLine(ctx, line, hadLF, ranges[:0])
+		if err != nil {
+			return err
+		}
+		if !hadLF || len(after) == 0 {
+			return nil
+		}
+		rest = after
+	}
+}
+
+func hasCommitMergeinfoDotSegment(rawPath []byte) bool {
+	for rem := rawPath; ; {
+		seg, rest, more := bytes.Cut(rem, []byte{'/'})
+		if len(seg) == 1 && seg[0] == '.' || len(seg) == 2 && seg[0] == '.' && seg[1] == '.' {
+			return true
+		}
+		if !more {
+			return false
+		}
+		rem = rest
+	}
+}
+
+func validateCommitMergeinfoLine(ctx context.Context, line []byte, hadLF bool, dst []commitMergeRange) ([]commitMergeRange, error) {
+	if hadLF && len(line) > 0 && line[len(line)-1] == ',' {
+		line = line[:len(line)-1]
+	}
+	sep := bytes.LastIndexByte(line, ':')
+	if sep < 0 {
+		return dst, svn.NewError(svn.ErrMergeinfoParseError, "Pathname not terminated by ':'")
+	}
+	rawPath, rawRanges := line[:sep], bytes.TrimLeft(line[sep+1:], commitMergeinfoLeadingSpace)
+	if bytes.IndexByte(rawPath, 0) >= 0 || hasCommitMergeinfoDotSegment(rawPath) || len(rawRanges) == 0 {
+		return dst, svn.NewError(svn.ErrMergeinfoParseError, "empty or invalid mergeinfo line")
+	}
+	for rem := rawRanges; ; {
+		if err := ctx.Err(); err != nil {
+			return dst, err
+		}
+		field, rest, more := bytes.Cut(rem, []byte{','})
+		next, err := parseCommitMergeRange(field)
+		if err != nil {
+			return dst, err
+		}
+		dst, err = pushCommitMergeRange(ctx, dst, next)
+		if err != nil {
+			return dst, err
+		}
+		if !more {
+			break
+		}
+		rem = rest
+	}
+	dst, err := compactCommitMergeRanges(ctx, dst)
+	if err != nil {
+		return dst, err
+	}
+	if len(dst) > maxCommitMergeRangesPerLine {
+		return dst, svn.NewError(svn.ErrMergeinfoParseError, "mergeinfo rangelist exceeds maximum range limit")
+	}
+	return dst, nil
+}
+
+func pushCommitMergeRange(ctx context.Context, dst []commitMergeRange, next commitMergeRange) ([]commitMergeRange, error) {
+	if len(dst) > 0 {
+		last := &dst[len(dst)-1]
+		if next.start < last.end && last.start < next.end && next.inheritable != last.inheritable {
+			return nil, svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
+		}
+		if next.inheritable == last.inheritable && next.start <= last.end && last.start <= next.end {
+			last.start = min(last.start, next.start)
+			last.end = max(last.end, next.end)
+			return dst, nil
 		}
 	}
-	return nil
+	dst = append(dst, next)
+	if len(dst) >= maxCommitMergeRangesPerLine*2 {
+		var err error
+		dst, err = compactCommitMergeRanges(ctx, dst)
+		if err != nil {
+			return nil, err
+		}
+		if len(dst) > maxCommitMergeRangesPerLine {
+			return nil, svn.NewError(svn.ErrMergeinfoParseError, "mergeinfo rangelist exceeds maximum range limit")
+		}
+	}
+	return dst, nil
+}
+
+func parseCommitMergeRange(field []byte) (commitMergeRange, error) {
+	inheritable := len(field) == 0 || field[len(field)-1] != '*'
+	trimmed := field
+	if !inheritable {
+		trimmed = field[:len(field)-1]
+	}
+	first, last, paired := bytes.Cut(trimmed, []byte{'-'})
+	start, ok := parseCommitMergeRev(first)
+	if !ok {
+		return commitMergeRange{}, svn.NewError(svn.ErrMergeinfoParseError, "invalid mergeinfo revision")
+	}
+	end := start
+	if paired {
+		end, ok = parseCommitMergeRev(last)
+		if !ok {
+			return commitMergeRange{}, svn.NewError(svn.ErrMergeinfoParseError, "invalid mergeinfo revision")
+		}
+		if end <= start {
+			return commitMergeRange{}, svn.NewError(svn.ErrMergeinfoParseError, "reversed mergeinfo revision range")
+		}
+	}
+	return commitMergeRange{start: start - 1, end: end, inheritable: inheritable}, nil
+}
+
+func parseCommitMergeRev(field []byte) (int32, bool) {
+	if len(field) == 0 || len(field) > maxCommitMergeRevDigits {
+		return 0, false
+	}
+	var n int64
+	for _, b := range field {
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		n = n*10 + int64(b-'0')
+	}
+	if n <= 0 || n > math.MaxInt32 {
+		return 0, false
+	}
+	return int32(n), true
+}
+
+func compactCommitMergeRanges(ctx context.Context, ranges []commitMergeRange) ([]commitMergeRange, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(ranges) < 2 {
+		return ranges, nil
+	}
+	slices.SortFunc(ranges, func(a, b commitMergeRange) int {
+		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.end, b.end))
+	})
+	var maxInh, maxNonInh int32
+	out := ranges[:0]
+	for _, r := range ranges {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if r.inheritable {
+			if maxNonInh > r.start {
+				return nil, svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
+			}
+			maxInh = max(maxInh, r.end)
+		} else {
+			if maxInh > r.start {
+				return nil, svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
+			}
+			maxNonInh = max(maxNonInh, r.end)
+		}
+		if n := len(out); n > 0 && out[n-1].inheritable == r.inheritable && r.start <= out[n-1].end {
+			out[n-1].end = max(out[n-1].end, r.end)
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 // ValidateWriteProp checks client properties (libsvn_repos/fs-wrap.c:206-263).
@@ -176,7 +396,8 @@ func (repository *Repository) BeginTxnForCommit(ctx context.Context, options Com
 		return nil, err
 	}
 	options.Properties = repository.commitProperties(options.Properties)
-	for _, name := range slices.Sorted(maps.Keys(options.Properties)) {
+	var keyScratch [stackCommitKeySlots]string
+	for _, name := range sortedMapKeys(options.Properties, &keyScratch) {
 		if err := transaction.ChangeProperty(ctx, name, options.Properties[name]); err != nil {
 			_ = transaction.Abort(withoutCancel(ctx))
 			return nil, err
@@ -273,12 +494,8 @@ func lockTokenContent(tokens map[string]string) []byte {
 		}
 		return append(out, '\n')
 	}
-	names := make([]string, 0, len(tokens))
-	for name := range tokens {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for _, name := range names {
+	var keyScratch [stackCommitKeySlots]string
+	for _, name := range sortedMapKeys(tokens, &keyScratch) {
 		out = appendEscapedLockEntry(out, name, tokens[name])
 	}
 	return append(out, '\n')
@@ -319,7 +536,8 @@ func stripTxnProperties(ctx context.Context, txn fs.Txn) (svn.Props, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range slices.Sorted(maps.Keys(props)) {
+	var keyScratch [stackCommitKeySlots]string
+	for _, name := range sortedMapKeys(props, &keyScratch) {
 		if !strings.HasPrefix(name, txnPropPrefix) {
 			continue
 		}
@@ -337,7 +555,8 @@ func cleanupFailedCommit(ctx context.Context, txn fs.Txn, props svn.Props, commi
 		return
 	}
 	// libsvn_repos/fs-wrap.c:96-113: best-effort restoration on failed publication.
-	for _, name := range slices.Sorted(maps.Keys(props)) {
+	var keyScratch [stackCommitKeySlots]string
+	for _, name := range sortedMapKeys(props, &keyScratch) {
 		if strings.HasPrefix(name, txnPropPrefix) {
 			_ = txn.ChangeProperty(cleanupCtx, name, props[name])
 		}
@@ -557,10 +776,10 @@ func (directory *commitDir) ChangeProp(ctx context.Context, name string, value [
 	if directory == nil || directory.editor == nil {
 		return svn.ErrIncorrectParams
 	}
-	if err := validateNodeWriteProp(name, value); err != nil {
+	ctx = nonNilCoreCtx(ctx)
+	if err := ValidateNodeWriteProp(ctx, directory.nodePath, name, value); err != nil {
 		return err
 	}
-	ctx = nonNilCoreCtx(ctx)
 	// Matches libsvn_repos/commit.c: open_directory permits mixed-revision
 	// parents; change_dir_prop checks the directory's own base revision.
 	if !directory.checkedWrite {
@@ -677,10 +896,10 @@ func (file *commitFile) ChangeProp(ctx context.Context, name string, value []byt
 	if file == nil || file.editor == nil {
 		return svn.ErrIncorrectParams
 	}
-	if err := validateNodeWriteProp(name, value); err != nil {
+	ctx = nonNilCoreCtx(ctx)
+	if err := ValidateNodeWriteProp(ctx, file.nodePath, name, value); err != nil {
 		return err
 	}
-	ctx = nonNilCoreCtx(ctx)
 	if err := file.checkWrite(ctx); err != nil {
 		return err
 	}
@@ -732,7 +951,11 @@ func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error
 
 // Never let path.Join resolve a backpath against the session base.
 func invalidEditPath(name string) bool {
-	return strings.ContainsRune(name, 0) || strings.Contains("/"+name+"/", "/../")
+	return strings.IndexByte(name, 0) >= 0 ||
+		name == ".." ||
+		strings.HasPrefix(name, "../") ||
+		strings.HasSuffix(name, "/..") ||
+		strings.Contains(name, "/../")
 }
 
 func (editor *commitEditor) fullPath(name string) (string, error) {

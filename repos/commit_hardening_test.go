@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -140,7 +141,7 @@ func TestCommitEditorWildcardZeroChecksumsAndNilBatons(t *testing.T) {
 	if err = fe2.ChangeProp(ctx, svnprops.Date, []byte("not-a-date")); !errors.Is(err, svn.ErrBadPropertyValue) {
 		t.Fatalf("FileEditor.ChangeProp(bad svn:date) = %v, want ErrBadPropertyValue", err)
 	}
-	for _, badMI := range []string{"not-valid-mergeinfo", "\n", "\n/trunk:1", "/trunk:1\n\n/branch:2", "/trunk:1\n\n", "/trunk:1 ,2", "/trunk:1, 2", "/trunk:1,2 "} {
+	for _, badMI := range []string{"not-valid-mergeinfo", "\n", "\n/trunk:1", "/trunk:1\n\n/branch:2", "/trunk:1\n\n", "/trunk:1 ,2", "/trunk:1, 2", "/trunk:1,2 ", "/trunk:1,", "/trunk:1,\r\n", "/a/../b:1\n", "/a/./b:1\n", "/trunk:1-5,3*", "/trunk:1\x00\r\n", "bad\r\n"} {
 		if err = rootDir2.ChangeProp(ctx, svnprops.Mergeinfo, []byte(badMI)); !errors.Is(err, svn.ErrMergeinfoParseError) {
 			t.Fatalf("DirEditor.ChangeProp(bad svn:mergeinfo %q) = %v, want ErrMergeinfoParseError", badMI, err)
 		}
@@ -148,13 +149,16 @@ func TestCommitEditorWildcardZeroChecksumsAndNilBatons(t *testing.T) {
 			t.Fatalf("FileEditor.ChangeProp(bad svn:mergeinfo %q) = %v, want ErrMergeinfoParseError", badMI, err)
 		}
 	}
-	for _, validMI := range []string{"", "/branches/ok:1\n", "trunk:1\n", "/trunk/:1\n", "//trunk: 1,2\n", "/trunk:\v1\n", "/trunk:\f1\n"} {
+	for _, validMI := range []string{"", "/branches/ok:1\n", "trunk:1\n", "/trunk/:1\n", "//trunk: 1,2\n", "/trunk:\v1\n", "/trunk:\f1\n", "/trunk:1,\n"} {
 		if err = rootDir2.ChangeProp(ctx, svnprops.Mergeinfo, []byte(validMI)); err != nil {
 			t.Fatalf("DirEditor.ChangeProp(valid svn:mergeinfo %q) = %v", validMI, err)
 		}
 		if err = fe2.ChangeProp(ctx, svnprops.Mergeinfo, []byte(validMI)); err != nil {
 			t.Fatalf("FileEditor.ChangeProp(valid svn:mergeinfo %q) = %v", validMI, err)
 		}
+	}
+	if miErr := fe2.ChangeProp(ctx, svnprops.Mergeinfo, []byte("badinfo")); miErr == nil || !strings.Contains(miErr.Error(), "'/wildcard.txt'") {
+		t.Fatalf("expected baton path '/wildcard.txt' in mergeinfo error, got %v", miErr)
 	}
 	if err = fe2.ChangeProp(ctx, "custom:binary", []byte("a\r\n\xff")); err != nil {
 		t.Fatalf("FileEditor.ChangeProp(custom binary) = %v", err)
