@@ -332,6 +332,11 @@ func (repository *Repository) ResolveRevision(ctx context.Context, revision svn.
 }
 
 // DatedRevision finds the youngest revision at or before date, falling back to r0.
+// It performs a midpoint binary search over [0, youngest] reading svn:date
+// directly from the filesystem (ignoring history authz), stops immediately on
+// an exact timestamp match, and returns ErrFSGeneral (E160000) for an absent
+// svn:date or ErrBadDate (E125003) for a malformed svn:date on any probed
+// revision — including during non-exact searches that probe a corrupt midpoint.
 //
 // Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_dated_revision, get_time.
 func (repository *Repository) DatedRevision(ctx context.Context, date time.Time) (svn.Revnum, error) {

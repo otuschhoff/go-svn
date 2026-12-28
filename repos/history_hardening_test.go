@@ -87,6 +87,18 @@ func TestDatedRevisionAuthzIsolationAndMissingDateConformity(t *testing.T) {
 			t.Fatalf("Apache svn log exact match with malformed r2 = (%v, %s), want r1", runErr, out)
 		}
 	}
+	// Conversely, a non-exact search after r1 probes r2 and intentionally fails
+	// with ErrBadDate (E125003), matching Apache svn_repos_dated_revision.
+	_, err = repo.DatedRevision(ctx, t1.Add(12*time.Hour))
+	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrBadDate {
+		t.Fatalf("DatedRevision(non-exact t1+12h with malformed r2) = %v (code=%v ok=%v), want ErrBadDate", err, code, ok)
+	}
+	if lookErr == nil {
+		out, runErr := exec.CommandContext(ctx, svnBin, "log", "-q", "-r", "{2024-01-02T12:00:00Z}", repo.URL()).CombinedOutput() //nolint:gosec // local svn CLI conformity check in t.TempDir()
+		if runErr == nil || !bytes.Contains(out, []byte("E125003")) {
+			t.Fatalf("Apache svn log non-exact with malformed r2 = (%v, %s), want E125003", runErr, out)
+		}
+	}
 	if err = repo.fs.ChangeRevisionProp(ctx, 2, svnprops.Date, []byte(svn.FormatDate(t2)), nil, true); err != nil {
 		t.Fatal(err)
 	}
