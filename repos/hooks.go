@@ -151,7 +151,7 @@ func (repository *Repository) RunHook(ctx context.Context, name string, argument
 		return "", nil
 	}
 	command := hookCommand(ctx, hookPath, arguments)
-	command.Env, err = repository.hookEnvironmentWithContext(ctx, name)
+	command.Env, err = repository.hookEnvironment(ctx, name)
 	if err != nil {
 		return "", err
 	}
@@ -265,11 +265,16 @@ func releaseHooksEnvBuf(bufPtr *[]byte) {
 	hooksEnvReadPool.Put(bufPtr)
 }
 
-func readHooksEnvBytes(r io.Reader, sizeHint int64) (*[]byte, error) {
+func readHooksEnvBytes(ctx context.Context, r io.Reader, sizeHint int64) (*[]byte, error) {
 	bufPtr := acquireHooksEnvBuf(sizeHint)
 	b := (*bufPtr)[:0]
 	limit := maxHooksEnvBytes + 1
 	for len(b) < limit {
+		if err := ctx.Err(); err != nil {
+			*bufPtr = b
+			releaseHooksEnvBuf(bufPtr)
+			return nil, err
+		}
 		if len(b) == cap(b) {
 			nextCap := min(max(2*cap(b), minHooksEnvBufBytes), limit)
 			grown := make([]byte, len(b), nextCap)
@@ -284,6 +289,9 @@ func readHooksEnvBytes(r io.Reader, sizeHint int64) (*[]byte, error) {
 		if err != nil {
 			*bufPtr = b
 			releaseHooksEnvBuf(bufPtr)
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
 			return nil, fmt.Errorf("read hooks environment: %w", err)
 		}
 		if n == 0 {
@@ -296,11 +304,11 @@ func readHooksEnvBytes(r io.Reader, sizeHint int64) (*[]byte, error) {
 	return bufPtr, nil
 }
 
-func (repository *Repository) hookEnvironment(hookName string) ([]string, error) {
-	return repository.hookEnvironmentWithContext(context.Background(), hookName)
-}
-
-func (repository *Repository) hookEnvironmentWithContext(ctx context.Context, hookName string) ([]string, error) {
+func (repository *Repository) hookEnvironment(ctx context.Context, hookName string) ([]string, error) {
+	ctx = nonNilHookCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Match APR + libsvn_repos/hooks.c: when hooks-env is absent or has no
 	// matching section entries, nil Cmd.Env on Windows inherits the parent
 	// environment (whereas Unix passes an empty environment). When hooks-env
@@ -330,7 +338,7 @@ func (repository *Repository) hookEnvironmentWithContext(ctx context.Context, ho
 	if !info.Mode().IsRegular() {
 		return nil, svn.NewError(svn.ErrMalformedFile, "hooks-env path is not a regular file")
 	}
-	bufPtr, err := readHooksEnvBytes(file, info.Size())
+	bufPtr, err := readHooksEnvBytes(ctx, file, info.Size())
 	if err != nil {
 		return nil, err
 	}

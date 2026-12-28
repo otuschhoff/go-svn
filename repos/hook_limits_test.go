@@ -27,7 +27,7 @@ func TestHookEnvironmentValidationAndSorting(t *testing.T) {
 	dir := t.TempDir()
 	// Directory passed as hooks-env is rejected as non-regular.
 	r := (&Repository{path: dir}).WithHooksEnv(dir)
-	if _, err := r.hookEnvironment("pre-commit"); !errors.Is(err, svn.ErrMalformedFile) {
+	if _, err := r.hookEnvironment(t.Context(), "pre-commit"); !errors.Is(err, svn.ErrMalformedFile) {
 		t.Fatalf("directory hooks-env err = %v, want ErrMalformedFile", err)
 	}
 
@@ -36,7 +36,7 @@ func TestHookEnvironmentValidationAndSorting(t *testing.T) {
 	if err := os.WriteFile(longLine, []byte("[default]\nBIG="+strings.Repeat("a", 70<<10)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (&Repository{path: dir}).WithHooksEnv(longLine).hookEnvironment("pre-commit"); !errors.Is(err, svn.ErrMalformedFile) {
+	if _, err := (&Repository{path: dir}).WithHooksEnv(longLine).hookEnvironment(t.Context(), "pre-commit"); !errors.Is(err, svn.ErrMalformedFile) {
 		t.Fatalf("oversized line hooks-env err = %v, want ErrMalformedFile", err)
 	}
 
@@ -45,7 +45,7 @@ func TestHookEnvironmentValidationAndSorting(t *testing.T) {
 	if err := os.WriteFile(valid, []byte("[default]\nZ_VAR = 3\nA_VAR = 1\nM_VAR = 2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	env, err := (&Repository{path: dir}).WithHooksEnv(valid).hookEnvironment("pre-commit")
+	env, err := (&Repository{path: dir}).WithHooksEnv(valid).hookEnvironment(t.Context(), "pre-commit")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package repos
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -62,7 +63,7 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 	if err := os.WriteFile(envFile, []byte("[default]\nBAD=val\x00ue\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.WithHooksEnv(envFile).hookEnvironment(hookNamePreCommit); !errors.Is(err, svn.ErrMalformedFile) {
+	if _, err := r.WithHooksEnv(envFile).hookEnvironment(t.Context(), hookNamePreCommit); !errors.Is(err, svn.ErrMalformedFile) {
 		t.Fatalf("hooks-env NUL = %v, want ErrMalformedFile", err)
 	}
 
@@ -79,14 +80,14 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
-			gotLock, err := envRepo.hookEnvironment(hookNamePreLock)
+			gotLock, err := envRepo.hookEnvironment(t.Context(), hookNamePreLock)
 			if err != nil || !slices.Equal(gotLock, []string{"LOCK_ONLY=yes"}) {
 				t.Errorf("pre-lock env = (%v, %v)", gotLock, err)
 				return
 			}
 			// Mutate caller slice to verify cached slice isolation.
 			gotLock[0] = "MUTATED=1"
-			gotDefault, err := envRepo.hookEnvironment(hookNamePreCommit)
+			gotDefault, err := envRepo.hookEnvironment(t.Context(), hookNamePreCommit)
 			if err != nil || !slices.Equal(gotDefault, []string{"SHARED=v1"}) {
 				t.Errorf("pre-commit env = (%v, %v)", gotDefault, err)
 			}
@@ -113,8 +114,39 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 	if !afterInfo.ModTime().Equal(origInfo.ModTime()) || afterInfo.Size() != origInfo.Size() {
 		t.Fatalf("failed to preserve mtime/size: got (%v, %d), want (%v, %d)", afterInfo.ModTime(), afterInfo.Size(), origInfo.ModTime(), origInfo.Size())
 	}
-	updated, err := envRepo.hookEnvironment(hookNamePreCommit)
+	updated, err := envRepo.hookEnvironment(t.Context(), hookNamePreCommit)
 	if err != nil || !slices.Equal(updated, []string{"SHARED=v2"}) {
 		t.Fatalf("updated hooks-env = (%v, %v), want [SHARED=v2]", updated, err)
 	}
+
+	// readHooksEnvBytes honors both pre-read and mid-read chunk cancellation
+	// directly with unwrapped context.Canceled (Tier 1).
+	if _, err := readHooksEnvBytes(canceled, strings.NewReader("KEY=1\n"), 6); err != context.Canceled { //nolint:errorlint // intentionally verifying zero-alloc Tier-1 unwrapped pass-through
+		t.Fatalf("readHooksEnvBytes(pre-canceled) = %v (%T), want exact context.Canceled", err, err)
+	}
+	midCtx, midCancel := context.WithCancel(t.Context())
+	defer midCancel()
+	midData := strings.Repeat("K=V\n", 16384)
+	if _, err := readHooksEnvBytes(midCtx, &cancelHooksReader{data: midData, cancel: midCancel}, int64(len(midData))); err != context.Canceled { //nolint:errorlint // intentionally verifying zero-alloc Tier-1 unwrapped pass-through
+		t.Fatalf("readHooksEnvBytes(mid-canceled) = %v (%T), want exact context.Canceled", err, err)
+	}
+}
+
+type cancelHooksReader struct {
+	data   string
+	offset int
+	cancel context.CancelFunc
+}
+
+func (r *cancelHooksReader) Read(p []byte) (int, error) {
+	if r.offset >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.offset:])
+	r.offset += n
+	if r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+	}
+	return n, nil
 }

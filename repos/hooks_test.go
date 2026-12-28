@@ -106,7 +106,7 @@ func TestHookEnvironmentSectionNames(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "hooks-env"), []byte(environment), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		got, err := repository.hookEnvironment("start-commit")
+		got, err := repository.hookEnvironment(t.Context(), "start-commit")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -124,7 +124,7 @@ func TestHookEnvironmentScanError(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo := Repository{}.WithHooksEnv(path)
-	if got, err := repo.hookEnvironment("pre-commit"); got != nil || !errors.Is(err, bufio.ErrTooLong) {
+	if got, err := repo.hookEnvironment(t.Context(), "pre-commit"); got != nil || !errors.Is(err, bufio.ErrTooLong) {
 		t.Fatalf("oversized line: got %q, %v; want no environment and a scanner error", got, err)
 	}
 
@@ -132,7 +132,7 @@ func TestHookEnvironmentScanError(t *testing.T) {
 	if err := os.WriteFile(path, []byte(oversizedFile), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := repo.hookEnvironment("pre-commit"); got != nil || !errors.Is(err, svn.ErrMalformedFile) {
+	if got, err := repo.hookEnvironment(t.Context(), "pre-commit"); got != nil || !errors.Is(err, svn.ErrMalformedFile) {
 		t.Fatalf("oversized file: got %q, %v; want ErrMalformedFile", got, err)
 	}
 }

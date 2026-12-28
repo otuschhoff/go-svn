@@ -185,7 +185,9 @@ func (repository *Repository) OpenTxn(ctx context.Context, name string) (fs.Txn,
 }
 
 // GetCommitEditor opens a transaction at HEAD. CloseEdit commits the changes;
-// AbortEdit discards them.
+// AbortEdit discards them. File batons treat valid-length all-zero hex
+// checksums in ApplyTextDelta and Close as Subversion wildcard sentinels
+// matching any content (libsvn_subr/checksum.c:svn_checksum_match).
 func (repository *Repository) GetCommitEditor(ctx context.Context, options CommitOptions) (delta.Editor, error) {
 	if repository == nil || repository.fs == nil {
 		return nil, svn.ErrIncorrectParams
@@ -394,6 +396,10 @@ func (editor *commitEditor) AbortEdit(ctx context.Context) error {
 }
 
 func (directory *commitDir) DeleteEntry(ctx context.Context, name string, revision svn.Revnum) error {
+	if directory == nil || directory.editor == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilCoreCtx(ctx)
 	nodePath, err := directory.editor.fullPath(name)
 	if err != nil {
 		return err
@@ -492,6 +498,10 @@ func (editor *commitEditor) checkCopySource(ctx context.Context, sourcePath stri
 }
 
 func (directory *commitDir) AddDirectory(ctx context.Context, name string, source *delta.CopySource) (delta.DirEditor, error) {
+	if directory == nil || directory.editor == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilCoreCtx(ctx)
 	nodePath, err := directory.editor.fullPath(name)
 	if err != nil {
 		return nil, err
@@ -504,6 +514,10 @@ func (directory *commitDir) AddDirectory(ctx context.Context, name string, sourc
 }
 
 func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revision svn.Revnum) (delta.DirEditor, error) {
+	if directory == nil || directory.editor == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilCoreCtx(ctx)
 	nodePath, err := directory.editor.fullPath(name)
 	if err != nil {
 		return nil, err
@@ -522,6 +536,10 @@ func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revi
 }
 
 func (directory *commitDir) ChangeProp(ctx context.Context, name string, value []byte) error {
+	if directory == nil || directory.editor == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilCoreCtx(ctx)
 	// Matches libsvn_repos/commit.c: open_directory permits mixed-revision
 	// parents; change_dir_prop checks the directory's own base revision.
 	if !directory.checkedWrite {
@@ -539,6 +557,10 @@ func (directory *commitDir) ChangeProp(ctx context.Context, name string, value [
 func (*commitDir) AbsentDirectory(context.Context, string) error { return nil }
 
 func (directory *commitDir) AddFile(ctx context.Context, name string, source *delta.CopySource) (delta.FileEditor, error) {
+	if directory == nil || directory.editor == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilCoreCtx(ctx)
 	nodePath, err := directory.editor.fullPath(name)
 	if err != nil {
 		return nil, err
@@ -551,6 +573,10 @@ func (directory *commitDir) AddFile(ctx context.Context, name string, source *de
 }
 
 func (directory *commitDir) OpenFile(ctx context.Context, name string, revision svn.Revnum) (delta.FileEditor, error) {
+	if directory == nil || directory.editor == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilCoreCtx(ctx)
 	nodePath, err := directory.editor.fullPath(name)
 	if err != nil {
 		return nil, err
@@ -584,14 +610,53 @@ func (file *commitFile) checkWrite(ctx context.Context) error {
 	return nil
 }
 
+// isWildcardZeroChecksum reports whether sum is a valid-length all-zero digest
+// (Subversion's wildcard checksum sentinel in libsvn_subr/checksum.c:svn_checksum_match).
+func isWildcardZeroChecksum(sum *svn.Checksum) bool {
+	if sum == nil {
+		return false
+	}
+	var wantLen int
+	switch sum.Kind {
+	case svn.ChecksumMD5:
+		wantLen = md5.Size
+	case svn.ChecksumSHA1:
+		wantLen = sha1.Size
+	case svn.ChecksumFNV1a32:
+		wantLen = 4
+	default:
+		return false
+	}
+	if len(sum.Digest) != wantLen {
+		return false
+	}
+	for _, b := range sum.Digest {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (file *commitFile) ApplyTextDelta(ctx context.Context, checksum *svn.Checksum) (delta.WindowHandler, error) {
+	if file == nil || file.editor == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilCoreCtx(ctx)
 	if err := file.checkWrite(ctx); err != nil {
 		return nil, err
+	}
+	if isWildcardZeroChecksum(checksum) {
+		checksum = nil
 	}
 	return file.editor.root.ApplyTextDelta(ctx, file.nodePath, checksum)
 }
 
 func (file *commitFile) ChangeProp(ctx context.Context, name string, value []byte) error {
+	if file == nil || file.editor == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilCoreCtx(ctx)
 	if err := file.checkWrite(ctx); err != nil {
 		return err
 	}
@@ -599,9 +664,13 @@ func (file *commitFile) ChangeProp(ctx context.Context, name string, value []byt
 }
 
 func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error {
-	if checksum == nil {
+	if file == nil || file.editor == nil {
+		return svn.ErrIncorrectParams
+	}
+	if checksum == nil || isWildcardZeroChecksum(checksum) {
 		return nil
 	}
+	ctx = nonNilCoreCtx(ctx)
 	// Fast path: FSFS transactions already compute and store MD5/SHA-1 during
 	// ApplyTextDelta/ApplyText, avoiding a second full-file protorev read.
 	if summer, ok := file.editor.root.(interface {

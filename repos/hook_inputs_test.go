@@ -12,7 +12,7 @@ func TestHookEnvironmentSelection(t *testing.T) {
 	repo := &Repository{path: t.TempDir()}
 	check := func(name string, want ...string) {
 		t.Helper()
-		got, err := repo.hookEnvironment(name)
+		got, err := repo.hookEnvironment(t.Context(), name)
 		inherit := runtime.GOOS == "windows" && len(want) == 0
 		if err != nil || (got == nil) != inherit || !slices.Equal(got, want) {
 			t.Fatalf("%s env %#v: %v, want %v (inherit=%t)", name, got, err, want, inherit)
