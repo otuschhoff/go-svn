@@ -145,3 +145,37 @@ func TestParityPerfTrackerConcurrencyCapAndSummaryFile(t *testing.T) {
 		t.Fatal("FlushSummaryFile(directory) = nil, want error")
 	}
 }
+
+func TestParityPerfTrackerReservoirAndExactExtremaBeyondSampleCap(t *testing.T) {
+	t.Parallel()
+	tr := NewParityPerfTracker("reservoir-shift", "", "")
+
+	// Fill the initial 16,384 slots with fast 1ms requests, then append 20,000
+	// slow 100ms requests plus late global min (100ns) and max (1s) outliers.
+	for range maxPerfSamplesPerCategory {
+		tr.RecordTarget("HTTP:SHIFT", time.Millisecond, 64)
+	}
+	for range 20000 {
+		tr.RecordTarget("HTTP:SHIFT", 100*time.Millisecond, 64)
+	}
+	tr.RecordTarget("HTTP:SHIFT", 100*time.Nanosecond, 64)
+	tr.RecordTarget("HTTP:SHIFT", time.Second, 64)
+
+	snap := tr.Snapshot()
+	if len(snap) != 1 {
+		t.Fatalf("len(Snapshot) = %d, want 1", len(snap))
+	}
+	got := snap[0].Target
+	wantCount := maxPerfSamplesPerCategory + 20002
+	if got.Count != wantCount {
+		t.Fatalf("Count = %d, want %d", got.Count, wantCount)
+	}
+	if got.Min != 100*time.Nanosecond || got.Max != time.Second {
+		t.Fatalf("exact extrema after cap = (Min=%v, Max=%v), want (100ns, 1s)", got.Min, got.Max)
+	}
+	// With >54% of the stream at 100ms, uniform reservoir sampling must shift
+	// both P50 and P95 to 100ms instead of remaining stuck at the initial 1ms prefix.
+	if got.P50 != 100*time.Millisecond || got.P95 != 100*time.Millisecond {
+		t.Fatalf("reservoir quantiles = (P50=%v, P95=%v), want (100ms, 100ms)", got.P50, got.P95)
+	}
+}

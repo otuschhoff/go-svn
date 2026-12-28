@@ -275,17 +275,18 @@ func TestOracleDaemonMultiLocationAndAuthParity(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, path, user, pass string
+		want                   int
 	}{
-		{"inrepo-anon-challenges-401", "/inrepo/basic/trunk/README.txt", "", ""},
-		{"inrepo-alice-authz-file-denied-403", "/inrepo/basic/authz", "alice", "secret"},
-		{"inrepo-alice-trunk-allowed-200", "/inrepo/basic/trunk/README.txt", "alice", "secret"},
-		{"inrepo-nonexistent-repo-anon-401", "/inrepo/missing-repo/trunk", "", ""},
-		{"inrepo-nonexistent-repo-alice-403", "/inrepo/missing-repo/trunk", "alice", "secret"},
+		{"inrepo-anon-challenges-401", "/inrepo/basic/trunk/README.txt", "", "", http.StatusUnauthorized},
+		{"inrepo-alice-authz-file-denied-403", "/inrepo/basic/authz", "alice", "secret", http.StatusForbidden},
+		{"inrepo-alice-trunk-allowed-200", "/inrepo/basic/trunk/README.txt", "alice", "secret", http.StatusOK},
+		{"inrepo-nonexistent-repo-anon-401", "/inrepo/missing-repo/trunk", "", "", http.StatusUnauthorized},
+		{"inrepo-nonexistent-repo-alice-403", "/inrepo/missing-repo/trunk", "alice", "secret", http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ap, gs := doPairedHTTP(t, daemons, client, "InRepoAuthz:GET", http.MethodGet, tc.path, tc.user, tc.pass, nil, nil)
-			if ap.status != gs.status {
-				t.Fatalf("GET %s: apache=%d gosvn=%d", tc.path, ap.status, gs.status)
+			if ap.status != tc.want || gs.status != tc.want {
+				t.Fatalf("GET %s: apache=%d gosvn=%d, want %d", tc.path, ap.status, gs.status, tc.want)
 			}
 		})
 	}
@@ -531,7 +532,7 @@ func TestOracleDaemonGenericWebDAVAndHotReloadParity(t *testing.T) {
 		TLS:              true,
 		Users:            map[string]string{"alice": "secret", "bob": "secret"},
 		Groups:           map[string][]string{"ops": {"bob"}},
-		AuthzContent:     "[/]\nalice = rw\n[/tags]\n* =\n",
+		AuthzContent:     "[/]\nalice = rw\nbob = rw\n[/tags]\n* =\n",
 		Locations: []servers.DaemonLocationSpec{
 			{Prefix: "/grp", Mode: servers.LocationModeGroup, Group: "ops", ListParentPath: true},
 		},
@@ -618,12 +619,15 @@ func TestOracleDaemonGenericWebDAVAndHotReloadParity(t *testing.T) {
 		t.Fatalf("LOCK refresh status: apache=%d gosvn=%d", apRef.status, gsRef.status)
 	}
 
-	// Conflicting LOCK by bob without X-SVN-Options: lock-steal must fail with 423 Locked + matching errcode.
+	// Conflicting LOCK by authorized user bob without X-SVN-Options: lock-steal
+	// must fail with 423 Locked + matching non-empty DAV errcode on both sides.
 	apSteal, gsSteal := doPairedHTTP(t, daemons, client, "WebDAV:LOCK-conflict", "LOCK", "/svn/basic/trunk/README.txt", "bob", "secret",
 		map[string]string{"Content-Type": `text/xml; charset="utf-8"`}, lockXML)
-	if apSteal.status != gsSteal.status || extractDaemonDAVErrorCode(apSteal.body) != extractDaemonDAVErrorCode(gsSteal.body) {
-		t.Fatalf("conflicting LOCK: ap=(%d,%s) gs=(%d,%s)",
-			apSteal.status, extractDaemonDAVErrorCode(apSteal.body), gsSteal.status, extractDaemonDAVErrorCode(gsSteal.body))
+	apStealCode := extractDaemonDAVErrorCode(apSteal.body)
+	gsStealCode := extractDaemonDAVErrorCode(gsSteal.body)
+	if apSteal.status != http.StatusLocked || gsSteal.status != http.StatusLocked || apStealCode == "" || apStealCode != gsStealCode {
+		t.Fatalf("conflicting LOCK: ap=(%d,%q) gs=(%d,%q), want (423, matching non-empty errcode)",
+			apSteal.status, apStealCode, gsSteal.status, gsStealCode)
 	}
 
 	// UNLOCK on both sides.
@@ -644,6 +648,13 @@ func TestOracleDaemonGenericWebDAVAndHotReloadParity(t *testing.T) {
 	}
 	if apU, gsU := unlockSide(daemons.Apache.URL, apTok), unlockSide(daemons.Gosvn.URL, gsTok); apU != http.StatusNoContent || gsU != http.StatusNoContent {
 		t.Fatalf("UNLOCK status: apache=%d gosvn=%d, want 204", apU, gsU)
+	}
+
+	// Warm /grp's AuthGroupFile cache before rotating so the post-rotation check
+	// verifies hot-reloading cached memberships rather than initial lazy loading.
+	apGrpWarm, gsGrpWarm := doPairedHTTP(t, daemons, client, "HotReload:warm-group", http.MethodGet, "/grp/basic/trunk/README.txt", "bob", "secret", nil, nil)
+	if apGrpWarm.status != http.StatusOK || gsGrpWarm.status != http.StatusOK {
+		t.Fatalf("pre-rotation group member bob on /grp: apache=%d gosvn=%d, want 200", apGrpWarm.status, gsGrpWarm.status)
 	}
 
 	// 3. Hot-reload of htpasswd, AuthGroupFile, and authz without restarting either daemon!
@@ -674,7 +685,9 @@ func TestOracleDaemonGenericWebDAVAndHotReloadParity(t *testing.T) {
 	// Advance past gosvn-httpd's 2-second fileReloader interval.
 	time.Sleep(passwordReloadInterval + 150*time.Millisecond)
 
-	// Old password for alice and removed user bob must now 401; dave in group "ops" must 200 on /grp!
+	// Old password for alice and removed user bob must now 401; alice's new
+	// password must authenticate on /svn and receive 403 from the reloaded authz;
+	// dave in group "ops" must 200 on /grp!
 	apOld, gsOld := doPairedHTTP(t, daemons, client, "HotReload:old-pass", http.MethodGet, "/grp/basic/trunk/README.txt", "alice", "secret", nil, nil)
 	if apOld.status != http.StatusUnauthorized || gsOld.status != http.StatusUnauthorized {
 		t.Fatalf("old password after hot reload: apache=%d gosvn=%d, want 401", apOld.status, gsOld.status)
@@ -682,6 +695,10 @@ func TestOracleDaemonGenericWebDAVAndHotReloadParity(t *testing.T) {
 	apBob, gsBob := doPairedHTTP(t, daemons, client, "HotReload:removed-user", http.MethodGet, "/grp/basic/trunk/README.txt", "bob", "secret", nil, nil)
 	if apBob.status != http.StatusUnauthorized || gsBob.status != http.StatusUnauthorized {
 		t.Fatalf("removed user bob after hot reload: apache=%d gosvn=%d, want 401", apBob.status, gsBob.status)
+	}
+	apAuthz, gsAuthz := doPairedHTTP(t, daemons, client, "HotReload:authz-deny", http.MethodGet, "/svn/basic/trunk/README.txt", "alice", "rotated", nil, nil)
+	if apAuthz.status != http.StatusForbidden || gsAuthz.status != http.StatusForbidden {
+		t.Fatalf("alice with rotated password after authz deny reload: apache=%d gosvn=%d, want 403", apAuthz.status, gsAuthz.status)
 	}
 	apDave, gsDave := doPairedHTTP(t, daemons, client, "HotReload:new-group-member", http.MethodGet, "/grp/basic/trunk/README.txt", "dave", "newpass", nil, nil)
 	if apDave.status != http.StatusOK || gsDave.status != http.StatusOK {

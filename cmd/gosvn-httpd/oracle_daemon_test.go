@@ -7,10 +7,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,9 +130,10 @@ func TestDaemonWireFramingTLSHTTP2AndLimits(t *testing.T) {
 
 	// 2. HTTP/1.1 chunked POST /!svn/me + Expect: 100-continue PUT + MERGE commit.
 	h1Transport := &http.Transport{
-		ForceAttemptHTTP2: false,
-		TLSNextProto:      make(map[string]func(string, *tls.Conn) http.RoundTripper),
-		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // self-signed test certificate
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // self-signed test certificate
+		ExpectContinueTimeout: 2 * time.Second,
 	}
 	h1Client := &http.Client{Transport: h1Transport}
 
@@ -159,7 +162,11 @@ func TestDaemonWireFramingTLSHTTP2AndLimits(t *testing.T) {
 	}
 
 	payload := []byte("committed via Expect: 100-continue\n")
-	putReq, err := http.NewRequestWithContext(t.Context(), http.MethodPut, srv.URL+"/svn/basic/!svn/txr/"+txnName+"/trunk/expect100.txt", bytes.NewReader(payload))
+	var got100Continue atomic.Bool
+	putTraceCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+		Got100Continue: func() { got100Continue.Store(true) },
+	})
+	putReq, err := http.NewRequestWithContext(putTraceCtx, http.MethodPut, srv.URL+"/svn/basic/!svn/txr/"+txnName+"/trunk/expect100.txt", bytes.NewReader(payload))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +182,9 @@ func TestDaemonWireFramingTLSHTTP2AndLimits(t *testing.T) {
 	perf.RecordTarget("HTTPS/H1:PUT-100-continue", time.Since(t0), int64(len(payload)))
 	if putResp.StatusCode != http.StatusCreated {
 		t.Fatalf("PUT with Expect: 100-continue = %d, want 201", putResp.StatusCode)
+	}
+	if !got100Continue.Load() {
+		t.Fatal("PUT with Expect: 100-continue did not receive 100 Continue interim response")
 	}
 
 	mergeBody := `<D:merge xmlns:D="DAV:"><D:source><D:href>/svn/basic/!svn/txn/` + txnName + `</D:href></D:source></D:merge>`
@@ -263,20 +273,9 @@ func TestDaemonGracefulDrainConcurrencySheddingAndNativeRA(t *testing.T) {
 		t.Fatalf("prepareCLI failed: code=%d stderr=%s", code, stderr.String())
 	}
 
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var enteredOnce sync.Once
-	var handlerCtxErr error
-	gatedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("hold") == "1" {
-			enteredOnce.Do(func() { close(entered) })
-			<-release
-			handlerCtxErr = r.Context().Err()
-		}
-		baseHandler.ServeHTTP(w, r)
-	})
-	// Wrap gatedHandler inside limitConcurrency(1) to test both shedding and drain.
-	httpSrv, err := cliOpts.newHTTPServer(limitConcurrency(1, gatedHandler), &stderr)
+	// Serve baseHandler directly (no extra test limiter) so the CLI-installed
+	// --max-concurrent-requests=1 middleware is exercised under real contention.
+	httpSrv, err := cliOpts.newHTTPServer(baseHandler, &stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,6 +287,13 @@ func TestDaemonGracefulDrainConcurrencySheddingAndNativeRA(t *testing.T) {
 	}()
 
 	baseURL := "http://" + addr + "/svn/basic"
+	streamClient := &http.Client{
+		Transport: &http.Transport{
+			ExpectContinueTimeout: 2 * time.Second,
+		},
+	}
+	defer streamClient.CloseIdleConnections()
+
 	waitReadyCtx, cancelReady := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancelReady()
 	for {
@@ -295,7 +301,7 @@ func TestDaemonGracefulDrainConcurrencySheddingAndNativeRA(t *testing.T) {
 		if reqErr != nil {
 			t.Fatal(reqErr)
 		}
-		resp, doErr := http.DefaultClient.Do(req)
+		resp, doErr := streamClient.Do(req)
 		if doErr == nil {
 			_ = resp.Body.Close()
 			break
@@ -306,56 +312,106 @@ func TestDaemonGracefulDrainConcurrencySheddingAndNativeRA(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	// Start 1 held request occupying the single concurrency slot.
+	// startHeldOptions opens an OPTIONS request whose XML body streams via an
+	// io.Pipe with Expect: 100-continue. Go's http.Server sends 100 Continue
+	// only once dav.Handler (inside prepareCLI's limitConcurrency(1)) starts
+	// reading r.Body, giving a deterministic barrier that the single slot is held.
 	type holdResult struct {
-		status int
-		err    error
+		status   int
+		youngest string
+		err      error
 	}
-	heldDone := make(chan holdResult, 1)
-	go func() {
-		req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/trunk/README.txt?hold=1", nil)
-		if reqErr != nil {
-			heldDone <- holdResult{err: reqErr}
-			return
+	const optBody = `<D:options xmlns:D="DAV:"><D:activity-collection-set/></D:options>`
+	startHeldOptions := func() (func(), <-chan holdResult) {
+		pr, pw := io.Pipe()
+		entered := make(chan struct{})
+		var enteredOnce sync.Once
+		resCh := make(chan holdResult, 1)
+		go func() {
+			traceCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+				Got100Continue: func() { enteredOnce.Do(func() { close(entered) }) },
+			})
+			req, reqErr := http.NewRequestWithContext(traceCtx, http.MethodOptions, baseURL, pr)
+			if reqErr != nil {
+				resCh <- holdResult{err: reqErr}
+				return
+			}
+			req.ContentLength = int64(len(optBody))
+			req.Header.Set("Content-Type", `text/xml; charset="utf-8"`)
+			req.Header.Set("Expect", "100-continue")
+			resp, doErr := streamClient.Do(req)
+			if doErr != nil {
+				resCh <- holdResult{err: doErr}
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			resCh <- holdResult{status: resp.StatusCode, youngest: resp.Header.Get("SVN-Youngest-Rev")}
+		}()
+		select {
+		case <-entered:
+		case res := <-resCh:
+			t.Fatalf("held OPTIONS completed before 100 Continue: status=%d err=%v", res.status, res.err)
+		case <-time.After(5 * time.Second):
+			_ = pw.CloseWithError(context.DeadlineExceeded)
+			t.Fatal("timed out waiting for 100 Continue from prepared handler")
 		}
-		resp, doErr := http.DefaultClient.Do(req)
-		if doErr != nil {
-			heldDone <- holdResult{err: doErr}
-			return
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		heldDone <- holdResult{status: resp.StatusCode}
-	}()
-	<-entered
+		return func() {
+			_, _ = io.WriteString(pw, optBody)
+			_ = pw.Close()
+		}, resCh
+	}
 
-	// Second concurrent request must be shed immediately with 503 Service Unavailable.
+	// 1a. Occupy the CLI-created concurrency slot and verify excess load sheds with 503.
+	releaseFirst, firstDone := startHeldOptions()
+
 	shedReq, err := http.NewRequestWithContext(t.Context(), http.MethodOptions, baseURL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	shedResp, err := http.DefaultClient.Do(shedReq)
+	shedResp, err := streamClient.Do(shedReq)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = io.Copy(io.Discard, shedResp.Body)
 	_ = shedResp.Body.Close()
 	if shedResp.StatusCode != http.StatusServiceUnavailable {
+		releaseFirst()
 		t.Fatalf("excess concurrent request status = %d, want 503", shedResp.StatusCode)
 	}
 
-	// Trigger graceful shutdown while the first request is STILL in flight:
-	// r.Context().Err() must remain nil so active Subversion operations finish cleanly.
+	releaseFirst()
+	firstRes := <-firstDone
+	if firstRes.err != nil || firstRes.status != http.StatusOK || firstRes.youngest != "4" {
+		t.Fatalf("held request = (%d, youngest=%q, %v), want (200, \"4\", nil)", firstRes.status, firstRes.youngest, firstRes.err)
+	}
+
+	// 1b. After the held request completes, the slot recovers and serves 200 OK.
+	recovReq, err := http.NewRequestWithContext(t.Context(), http.MethodOptions, baseURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovResp, err := streamClient.Do(recovReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, recovResp.Body)
+	_ = recovResp.Body.Close()
+	if recovResp.StatusCode != http.StatusOK {
+		t.Fatalf("post-shed recovery status = %d, want 200", recovResp.StatusCode)
+	}
+
+	// 1c. Trigger graceful shutdown while another request is in flight inside
+	// baseHandler: active requests must finish cleanly (200 + SVN-Youngest-Rev: 4)
+	// because BaseContext is intentionally unbound from srvCtx.
+	releaseDrain, drainDone := startHeldOptions()
 	cancelSrv()
 	time.Sleep(50 * time.Millisecond)
-	close(release)
+	releaseDrain()
 
-	res := <-heldDone
-	if res.err != nil || res.status != http.StatusOK {
-		t.Fatalf("in-flight request during graceful drain = (%d, %v), want (200, nil)", res.status, res.err)
-	}
-	if handlerCtxErr != nil {
-		t.Fatalf("r.Context().Err() during graceful drain = %v, want nil", handlerCtxErr)
+	res := <-drainDone
+	if res.err != nil || res.status != http.StatusOK || res.youngest != "4" {
+		t.Fatalf("in-flight request during graceful drain = (%d, youngest=%q, %v), want (200, \"4\", nil)", res.status, res.youngest, res.err)
 	}
 	if shutdownErr := <-srvDone; shutdownErr != nil {
 		t.Fatalf("runServer graceful shutdown = %v, want nil", shutdownErr)

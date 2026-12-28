@@ -3,6 +3,7 @@ package testutil
 import (
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"strings"
@@ -19,6 +20,8 @@ const (
 	defaultOracleName         = "apache-httpd"
 	defaultTargetName         = "gosvn-httpd"
 	maxPerfSamplesPerCategory = 16384
+	perfReservoirSeedLo       = 0x9e3779b97f4a7c15
+	perfReservoirSeedHi       = 0xbf58476d1ce4e5b9
 	bytesPerMiB               = 1 << 20
 	p50Numerator              = 50
 	p95Numerator              = 95
@@ -27,6 +30,12 @@ const (
 
 // PerfSideStats summarizes latency and throughput measurements for one side
 // (oracle or target) of a conformance category.
+//
+// Count, Total, Mean, Min, Max, Bytes, OpsPerSec, and MiBPerSec are exact
+// across every recorded observation. P50 and P95 are exact up to
+// maxPerfSamplesPerCategory (16,384) observations and approximated via uniform
+// Algorithm R reservoir sampling across the full observation stream beyond
+// that bound so later latencies remain represented in bounded memory.
 type PerfSideStats struct {
 	Count     int
 	Total     time.Duration
@@ -53,14 +62,23 @@ type PerfCategorySummary struct {
 type perfBucket struct {
 	count   int
 	totalNs int64
+	minNs   int64
+	maxNs   int64
 	bytes   int64
 	samples []int64
+	rng     *rand.Rand
 }
 
 func (b *perfBucket) record(d time.Duration, payloadBytes int64) {
 	ns := max(int64(0), d.Nanoseconds())
 	sz := max(int64(0), payloadBytes)
 	b.count++
+	if b.count == 1 || ns < b.minNs {
+		b.minNs = ns
+	}
+	if b.count == 1 || ns > b.maxNs {
+		b.maxNs = ns
+	}
 	if ns <= maxInt64Value-b.totalNs {
 		b.totalNs += ns
 	} else {
@@ -73,6 +91,16 @@ func (b *perfBucket) record(d time.Duration, payloadBytes int64) {
 	}
 	if len(b.samples) < maxPerfSamplesPerCategory {
 		b.samples = append(b.samples, ns)
+		return
+	}
+	// Algorithm R uniform reservoir sampling: every observation in [0, count)
+	// has equal probability maxPerfSamplesPerCategory/count of appearing in
+	// b.samples, keeping P50/P95 representative across arbitrarily long runs.
+	if b.rng == nil {
+		b.rng = rand.New(rand.NewPCG(perfReservoirSeedLo, perfReservoirSeedHi)) //nolint:gosec // non-cryptographic deterministic reservoir sampling for test telemetry
+	}
+	if slot := b.rng.IntN(b.count); slot < maxPerfSamplesPerCategory {
+		b.samples[slot] = ns
 	}
 }
 
@@ -87,12 +115,12 @@ func (b *perfBucket) summarize() PerfSideStats {
 	sorted := slices.Clone(b.samples)
 	slices.Sort(sorted)
 
-	var minDur, p50Dur, p95Dur, maxDur time.Duration
+	minDur := time.Duration(b.minNs)
+	maxDur := time.Duration(b.maxNs)
+	var p50Dur, p95Dur time.Duration
 	if len(sorted) > 0 {
-		minDur = time.Duration(sorted[0])
 		p50Dur = time.Duration(percentileNearestRank(sorted, p50Numerator))
 		p95Dur = time.Duration(percentileNearestRank(sorted, p95Numerator))
-		maxDur = time.Duration(sorted[len(sorted)-1])
 	}
 
 	var opsPerSec, mibPerSec float64

@@ -731,9 +731,10 @@ func writeApacheLocationBlock(
 	if loc.AuthzFile != "" {
 		authzSpec = loc.AuthzFile
 	}
-	if strings.HasPrefix(authzSpec, "^/") {
-		fmt.Fprintf(b, "  AuthzSVNReposRelativeAccessFile %s\n", directiveQuote(authzSpec))
-	} else if authzSpec != "" {
+	// Apache mod_authz_svn/INSTALL uses AuthzSVNAccessFile for both filesystem
+	// paths and in-repository "^/..." URLs; AuthzSVNReposRelativeAccessFile
+	// instead looks up relative filesystem paths under <repo>/conf.
+	if authzSpec != "" {
 		fmt.Fprintf(b, "  AuthzSVNAccessFile %s\n", directiveQuote(authzSpec))
 	}
 	if loc.Lowercase {

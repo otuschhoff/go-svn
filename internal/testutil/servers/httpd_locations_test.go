@@ -76,7 +76,7 @@ func TestCompileDualDaemonConfigsAllModesAndRedirects(t *testing.T) {
 		"<LimitExcept GET PROPFIND OPTIONS REPORT>",
 		"SVNPath ",
 		"Satisfy Any",
-		`AuthzSVNReposRelativeAccessFile "^/authz"`,
+		`AuthzSVNAccessFile "^/authz"`,
 		"AuthzSVNNoAuthWhenAnonymousAllowed On",
 		"AuthzForceUsernameCase Lower",
 		"DontDoThatConfigFile ",
@@ -96,6 +96,9 @@ func TestCompileDualDaemonConfigsAllModesAndRedirects(t *testing.T) {
 		if !strings.Contains(artifacts.ApacheConfig, want) {
 			t.Errorf("ApacheConfig missing %q:\n%s", want, artifacts.ApacheConfig)
 		}
+	}
+	if strings.Contains(artifacts.ApacheConfig, "AuthzSVNReposRelativeAccessFile") {
+		t.Errorf("ApacheConfig must use AuthzSVNAccessFile (not AuthzSVNReposRelativeAccessFile) for ^/authz:\n%s", artifacts.ApacheConfig)
 	}
 
 	// Single-repo primary mount (--root-path / SVNPath) with RequireUser=true.
