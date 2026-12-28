@@ -382,8 +382,13 @@ func skipV1HashEntry(data []byte, pos int, kind byte) (int, error) {
 		return 0, svn.NewError(svn.ErrMalformedFile, "invalid v1 property length")
 	}
 	valStart := pos + nl + 1
+	// n fits in 31 bits (non-negative int on both 32- and 64-bit targets);
+	// compare against remaining bytes before adding to avoid 32-bit overflow.
+	if valStart >= len(data) || int(n) >= len(data)-valStart {
+		return 0, svn.NewError(svn.ErrIncompleteData, "v1 property block is truncated")
+	}
 	valEnd := valStart + int(n)
-	if valEnd >= len(data) || data[valEnd] != '\n' {
+	if data[valEnd] != '\n' {
 		return 0, svn.NewError(svn.ErrIncompleteData, "v1 property block is truncated")
 	}
 	return valEnd + 1, nil

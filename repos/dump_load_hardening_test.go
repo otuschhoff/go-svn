@@ -104,6 +104,10 @@ func TestDumpLoadFormatV1ConcatenatedStreamsMissingHeaderAndTypedNil(t *testing.
 	if err != nil || string(gotV1Props["customp"]) != v1PropVal {
 		t.Fatalf("v1 loaded file props = (%q, %v), want %q", gotV1Props["customp"], err, v1PropVal)
 	}
+	// MaxInt32 K/V length in a truncated v1 property block must fail cleanly without 32-bit overflow panic.
+	if _, v1Err := v1PropBlockLen([]byte("K 2147483647\nx\n")); !errors.Is(v1Err, svn.ErrIncompleteData) {
+		t.Fatalf("v1PropBlockLen(MaxInt32) = %v, want ErrIncompleteData", v1Err)
+	}
 	for _, badVer := range []string{"0", "4"} {
 		badStream := "SVN-fs-dump-format-version: " + badVer + "\n\n"
 		if err = repo.Load(ctx, strings.NewReader(badStream), LoadOptions{}); !errors.Is(err, svn.ErrMalformedFile) {
