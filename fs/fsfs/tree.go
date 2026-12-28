@@ -71,6 +71,7 @@ func (root *Root) CheckPath(ctx context.Context, nodePath string) (svn.NodeKind,
 
 // NodeProps returns a private copy of the properties stored on the node.
 func (root *Root) NodeProps(ctx context.Context, nodePath string) (svn.Props, error) {
+	ctx = safeTreeCtx(ctx)
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
 		return nil, err
@@ -101,6 +102,7 @@ func (root *Root) NodeProps(ctx context.Context, nodePath string) (svn.Props, er
 
 // DirEntries lists immediate children in name order.
 func (root *Root) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirEntry, error) {
+	ctx = safeTreeCtx(ctx)
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
 		return nil, err
@@ -123,6 +125,7 @@ func (root *Root) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirE
 // SortDirEntries orders a subset of directory names by physical location
 // (libsvn_fs_fs/pack.c:649) without opening each child node.
 func (root *Root) SortDirEntries(ctx context.Context, nodePath string, names []string) error {
+	ctx = safeTreeCtx(ctx)
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
 		return err

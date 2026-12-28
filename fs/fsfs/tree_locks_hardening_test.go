@@ -116,6 +116,9 @@ func TestRootAndLockNilTypedNilAndChecksumKindGuards(t *testing.T) {
 	if err = tr.ApplyText(t.Context(), "/hello.txt", bytes.NewReader([]byte("hello\n"))); err != nil {
 		t.Fatal(err)
 	}
+	if err = tr.ChangeNodeProp(t.Context(), "/hello.txt", "custom:k", []byte("v")); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = tx.Commit(t.Context(), nil, false); err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +128,21 @@ func TestRootAndLockNilTypedNilAndChecksumKindGuards(t *testing.T) {
 		t.Fatalf("RevisionRoot(typed-nil ctx) = %v", err)
 	}
 	r1 := r1Iface.(*Root)
+
+	// NodeProps, DirEntries, and SortDirEntries normalize typed-nil ctx before
+	// loading stored properties or directory representations through caches.
+	props, err := r1.NodeProps(typedNilCtx, "/hello.txt")
+	if err != nil || string(props["custom:k"]) != "v" {
+		t.Fatalf("NodeProps(typed-nil ctx) = (%+v, %v), want custom:k=v", props, err)
+	}
+	entries, err := r1.DirEntries(typedNilCtx, "/")
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("DirEntries(typed-nil ctx) = (%+v, %v), want 2 entries", entries, err)
+	}
+	names := []string{"hello.txt", "empty.txt"}
+	if err = r1.SortDirEntries(typedNilCtx, "/", names); err != nil {
+		t.Fatalf("SortDirEntries(typed-nil ctx) = %v", err)
+	}
 
 	// Typed-nil io.Writer in FileContents returns ErrIncorrectParams.
 	if err = r1.FileContents(typedNilCtx, "/hello.txt", writerIface); !errors.Is(err, svn.ErrIncorrectParams) {
