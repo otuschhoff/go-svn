@@ -281,7 +281,10 @@ type (
 )
 
 const (
-	commitMergeinfoLeadingSpace = " \t\v\f"
+	// Apache libsvn_subr/mergeinfo.c:parse_revlist skips leading ASCII isspace
+	// bytes other than '\n' (' ', '\t', '\v', '\f', '\r'), allowing leading CR
+	// to reach ValidateWriteProp's E125005/E125017 non-LF check.
+	commitMergeinfoLeadingSpace = " \t\v\f\r"
 	maxCommitMergeRevDigits     = 10      // svn_revnum_parse in libsvn_subr/types.c
 	maxCommitMergeRangesPerLine = 1 << 17 // 131,072 distinct disjoint ranges (2x staging watermark <= ~3 MiB scratch cap)
 )

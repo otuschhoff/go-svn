@@ -120,6 +120,10 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrBadPropertyValue || !errors.Is(err, svn.ErrBadPropertyValueEol) {
 		t.Fatalf("validateCommitNodeProp(CR in path) = %v (code=%v ok=%v), want ErrBadPropertyValue/ErrBadPropertyValueEol", err, code, ok)
 	}
+	err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte("/trunk:\r1"))
+	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrBadPropertyValue || !errors.Is(err, svn.ErrBadPropertyValueEol) {
+		t.Fatalf("validateCommitNodeProp(leading CR before rev) = %v (code=%v ok=%v), want ErrBadPropertyValue/ErrBadPropertyValueEol", err, code, ok)
+	}
 
 	// Pre-canceled context returns unwrapped context.Canceled directly (Tier 1).
 	canceled, cancel := context.WithCancel(ctx)
@@ -360,6 +364,7 @@ func TestSVNServeMergeinfoParityOracle(t *testing.T) {
 		{"nul_and_bad_utf8", "/trunk:\xff\x00", svn.ErrMergeinfoParseError, "unexpected string terminator"},
 		{"bad_utf8_path_valid_rev", "/\xff:1", svn.ErrBadPropertyValue, "UTF-8"},
 		{"cr_in_path_valid_rev", "/a\rb:1", svn.ErrBadPropertyValueEol, "non-LF"},
+		{"leading_cr_before_rev", "/trunk:\r1", svn.ErrBadPropertyValueEol, "non-LF"},
 	} {
 		caseRepo := filepath.Join(t.TempDir(), tc.name)
 		if createOut, createErr := exec.CommandContext(ctx, "svnadmin", "create", caseRepo).CombinedOutput(); createErr != nil { //nolint:gosec // test-only invocation of local Apache svnadmin binary
