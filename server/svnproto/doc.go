@@ -7,9 +7,12 @@
 // bounding (MaxConnections via a zero-byte-element semaphore channel), exponential
 // accept backoff under descriptor exhaustion, and coordinated [Server.Shutdown]
 // cancellation. [Server.ServeConn] serves an arbitrary [io.ReadWriter] stream
-// (including inetd and SSH tunnel modes), enforcing optional HandshakeTimeout,
+// (including inetd and SSH tunnel modes). When the supplied stream implements
+// [net.Conn], [Server.ServeConn] enforces optional HandshakeTimeout,
 // IdleTimeout, and WriteTimeout deadlines with coalesced SetReadDeadline /
-// SetWriteDeadline refreshes.
+// SetWriteDeadline refreshes; non-[net.Conn] streams (such as stdin/stdout
+// pipes in inetd or SSH tunnel mode) receive no deadline wrapper and rely on
+// caller-driven context cancellation or closing the stream to unblock I/O.
 //
 // # Framing Budgets, Error Chains, and Log Safety
 //
