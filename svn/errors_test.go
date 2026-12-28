@@ -3,6 +3,7 @@ package svn
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"testing"
 )
 
@@ -58,6 +59,13 @@ type customNilPtrErr struct{}
 
 func (*customNilPtrErr) Error() string { return "custom" }
 
+type cyclicWrapperErr struct {
+	next error
+}
+
+func (*cyclicWrapperErr) Error() string   { return "cycle" }
+func (e *cyclicWrapperErr) Unwrap() error { return e.next }
+
 func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 	t.Parallel()
 	var typedNilSVN *Error
@@ -85,6 +93,48 @@ func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 	joined := errors.Join(errSVN, NewError(ErrWCLocked, "locked"))
 	if code, ok := ErrorCode(joined); !ok || code != ErrWCLocked {
 		t.Fatalf("ErrorCode(Join(typed-nil, ErrWCLocked)) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+
+	// Depth-first, left-to-right order: wrapped ErrFSNotFound before sibling ErrWCLocked
+	// must select ErrFSNotFound even when preceded by a typed-nil *Error.
+	dfsOrdered := errors.Join(errSVN, fmt.Errorf("context: %w", NewError(ErrFSNotFound, "")), NewError(ErrWCLocked, ""))
+	if code, ok := ErrorCode(dfsOrdered); !ok || code != ErrFSNotFound {
+		t.Fatalf("ErrorCode(DFS left-to-right) = (%v, %v), want (ErrFSNotFound, true)", code, ok)
+	}
+
+	// Wide join (> maxErrorChainDepth siblings) must still reach valid trailing errors.
+	wideChildren := make([]error, maxErrorChainDepth+10)
+	for i := range maxErrorChainDepth + 9 {
+		wideChildren[i] = errSVN
+	}
+	wideChildren[len(wideChildren)-1] = NewError(ErrWCLocked, "late sibling")
+	if code, ok := ErrorCode(errors.Join(wideChildren...)); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(wide join) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+
+	// Typed-nil *url.Error inside a join (whose Unwrap dereferences its receiver)
+	// must not panic during either *Error or bare-Code search, or in Trace.
+	var typedNilURL *url.Error
+	joinWithNilURL := errors.Join(typedNilURL, NewError(ErrWCLocked, "locked"))
+	if code, ok := ErrorCode(joinWithNilURL); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(Join(nil *url.Error, *Error)) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+	if traced := Trace(joinWithNilURL); !errors.Is(traced, ErrWCLocked) {
+		t.Fatalf("Trace(Join(nil *url.Error, *Error)) = %v, want ErrWCLocked", traced)
+	}
+	joinWithNilURLBare := errors.Join(typedNilURL, ErrFSNotFound)
+	if code, ok := ErrorCode(joinWithNilURLBare); !ok || code != ErrFSNotFound {
+		t.Fatalf("ErrorCode(Join(nil *url.Error, bare Code)) = (%v, %v), want (ErrFSNotFound, true)", code, ok)
+	}
+	if traced := Trace(joinWithNilURLBare); !errors.Is(traced, ErrFSNotFound) {
+		t.Fatalf("Trace(Join(nil *url.Error, bare Code)) = %v, want ErrFSNotFound", traced)
+	}
+
+	// Cyclic error wrappers terminate cleanly without stack overflow.
+	cyc := &cyclicWrapperErr{}
+	cyc.next = cyc
+	if code, ok := ErrorCode(cyc); ok || code != 0 {
+		t.Fatalf("ErrorCode(cyclic wrapper) = (%v, %v), want (0, false)", code, ok)
 	}
 
 	// Nil receiver helpers.

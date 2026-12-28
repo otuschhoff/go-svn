@@ -67,12 +67,13 @@ func TestChecksumSerializeAllocAndEmptyImmutability(t *testing.T) {
 	}
 
 	// Mutating exported EmptyMD5.Digest in place (if a caller ever did so by
-	// mistake) must not corrupt IsEmpty(), and we restore it immediately.
+	// mistake) must not corrupt IsEmpty(): evaluate while mutated, then restore.
 	orig := EmptyMD5.Digest[0]
 	EmptyMD5.Digest[0] ^= 0xff
 	freshEmpty := Sum(ChecksumMD5, nil)
+	isEmptyWhileMutated := freshEmpty.IsEmpty()
 	EmptyMD5.Digest[0] = orig
-	if !freshEmpty.IsEmpty() {
+	if !isEmptyWhileMutated {
 		t.Fatal("IsEmpty() depended on mutable EmptyMD5.Digest slice")
 	}
 	if got := ChecksumKind(99).String(); got != "ChecksumKind(99)" {

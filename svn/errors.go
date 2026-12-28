@@ -1,7 +1,6 @@
 package svn
 
 import (
-	"errors"
 	"reflect"
 	"strconv"
 )
@@ -152,53 +151,79 @@ type errorDefinition struct {
 	message string
 }
 
-// ErrorCode returns the code of the first non-nil *Error in the chain of err, or else of
-// the first bare Code. The result is false when there is neither.
+// ErrorCode returns the code of the first non-nil *Error in the depth-first,
+// left-to-right error tree of err, or else of the first bare Code. The result
+// is false when there is neither. Typed-nil errors anywhere inside wrappers or
+// joins are skipped without invoking their methods, and recursion depth is
+// bounded to maxErrorChainDepth so cycles terminate without dropping siblings
+// in wide joins.
 func ErrorCode(err error) (Code, bool) {
-	if isNilError(err) {
+	switch e := any(err).(type) {
+	case nil:
+		return 0, false
+	case *Error:
+		if e == nil {
+			return 0, false
+		}
+		return e.Code, true
+	case Code:
+		return e, true
+	}
+	var bareCode Code
+	var foundBare bool
+	if code, ok := walkErrorCodeDFS(err, 0, &bareCode, &foundBare); ok {
+		return code, true
+	}
+	return bareCode, foundBare
+}
+
+func walkErrorCodeDFS(err error, depth int, bareCode *Code, foundBare *bool) (Code, bool) {
+	if depth >= maxErrorChainDepth || isNilError(err) {
 		return 0, false
 	}
-	if svnError, ok := errors.AsType[*Error](err); ok {
-		if svnError != nil {
-			return svnError.Code, true
-		}
-		if code, found := findNonNilErrorPtrCode(err); found {
-			return code, true
-		}
-	}
-	if code, ok := errors.AsType[Code](err); ok {
+	if code, ok := matchErrorCodeNode(err, bareCode, foundBare); ok {
 		return code, true
+	}
+	switch u := any(err).(type) {
+	case interface{ Unwrap() error }:
+		return walkErrorCodeDFS(u.Unwrap(), depth+1, bareCode, foundBare)
+	case interface{ Unwrap() []error }:
+		for _, child := range u.Unwrap() {
+			if code, ok := walkErrorCodeDFS(child, depth+1, bareCode, foundBare); ok {
+				return code, true
+			}
+		}
 	}
 	return 0, false
 }
 
-func findNonNilErrorPtrCode(root error) (Code, bool) {
-	queue := [maxErrorChainDepth]error{root}
-	head, tail := 0, 1
-	for head < tail {
-		cur := queue[head]
-		head++
-		if isNilError(cur) {
-			continue
+func matchErrorCodeNode(err error, bareCode *Code, foundBare *bool) (Code, bool) {
+	switch e := any(err).(type) {
+	case *Error:
+		if e != nil {
+			return e.Code, true
 		}
-		if se, ok := any(cur).(*Error); ok && se != nil {
-			return se.Code, true
+		return 0, false
+	case Code:
+		if !*foundBare {
+			*bareCode = e
+			*foundBare = true
 		}
-		if single := errors.Unwrap(cur); single != nil {
-			if tail < maxErrorChainDepth {
-				queue[tail] = single
-				tail++
-			}
-			continue
-		}
-		if multi, ok := any(cur).(interface{ Unwrap() []error }); ok {
-			for _, child := range multi.Unwrap() {
-				if tail >= maxErrorChainDepth {
-					break
-				}
-				queue[tail] = child
-				tail++
-			}
+		return 0, false
+	}
+	asErr, ok := any(err).(interface{ As(any) bool })
+	if !ok {
+		return 0, false
+	}
+	var target *Error
+	if asErr.As(&target) && target != nil {
+		return target.Code, true
+	}
+	if !*foundBare {
+		var targetCode Code
+		if asErr.As(&targetCode) {
+			*bareCode = targetCode
+			*foundBare = true
 		}
 	}
 	return 0, false
