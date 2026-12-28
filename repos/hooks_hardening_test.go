@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -65,8 +66,13 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 		t.Fatalf("hooks-env NUL = %v, want ErrMalformedFile", err)
 	}
 
-	if err := os.WriteFile(envFile, []byte("[default]\n  = ignored\nSHARED = v1\n[pre-lock]\nLOCK_ONLY = yes\n"), 0o600); err != nil {
+	origContent := "[default]\n  = ignored\nSHARED = v1\n[pre-lock]\nLOCK_ONLY = yes\n"
+	if err := os.WriteFile(envFile, []byte(origContent), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	origInfo, statErr := os.Stat(envFile)
+	if statErr != nil {
+		t.Fatal(statErr)
 	}
 	envRepo := r.WithHooksEnv(envFile)
 
@@ -88,9 +94,24 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Updating hooks-env content (even within the same timestamp second) refreshes via SHA-256 stamp.
-	if err := os.WriteFile(envFile, []byte("[default]\nSHARED = v2\n"), 0o600); err != nil {
+	// Rewrite with identical byte length and restore exact nanosecond mtime so
+	// only content-hash (SHA-256) invalidation can detect the update.
+	updatedContent := strings.Replace(origContent, "SHARED = v1", "SHARED = v2", 1)
+	if len(updatedContent) != len(origContent) {
+		t.Fatalf("test fixture length mismatch: %d vs %d", len(updatedContent), len(origContent))
+	}
+	if err := os.WriteFile(envFile, []byte(updatedContent), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if err := os.Chtimes(envFile, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	afterInfo, afterErr := os.Stat(envFile)
+	if afterErr != nil {
+		t.Fatal(afterErr)
+	}
+	if !afterInfo.ModTime().Equal(origInfo.ModTime()) || afterInfo.Size() != origInfo.Size() {
+		t.Fatalf("failed to preserve mtime/size: got (%v, %d), want (%v, %d)", afterInfo.ModTime(), afterInfo.Size(), origInfo.ModTime(), origInfo.Size())
 	}
 	updated, err := envRepo.hookEnvironment(hookNamePreCommit)
 	if err != nil || !slices.Equal(updated, []string{"SHARED=v2"}) {
