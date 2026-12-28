@@ -3,6 +3,7 @@ package authz
 import (
 	"io"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -42,12 +43,24 @@ const (
 	reservedNameStarts = "@$&*~"
 )
 
+func isNilAuthzReader(r io.Reader) bool {
+	if r == nil {
+		return true
+	}
+	switch rv := reflect.ValueOf(r); rv.Kind() { //nolint:exhaustive // only nillable reflect.Kind values can wrap a typed nil
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // Parse reads authorization rules and an optional separate global groups file.
 // On any error it returns a nil model. The caller controls input size.
 //
 // Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): svn_authz__parse, create_ctor_baton, insert_default_acl
 func Parse(rules io.Reader, groups io.Reader) (*Authz, error) {
-	if rules == nil {
+	if isNilAuthzReader(rules) {
 		return nil, svn.ErrIncorrectParams
 	}
 	deny := grant{set: true}
@@ -61,7 +74,7 @@ func Parse(rules io.Reader, groups io.Reader) (*Authz, error) {
 	if err := p.parseFile(rules, false); err != nil {
 		return nil, err
 	}
-	if groups != nil {
+	if !isNilAuthzReader(groups) {
 		if len(p.order) > 0 {
 			return nil, p.groups[p.order[0]].loc.wrap(invalid("Authz file cannot contain any groups when global groups are being used."))
 		}

@@ -1,6 +1,7 @@
 package authz
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"path"
@@ -223,4 +224,33 @@ func TestSectionHeaderStopsAtFirstClosingBracket(t *testing.T) {
 	if model.Check("r", "/a", "alice", Read) {
 		t.Fatal("unexpected character-class match for \"/a\"")
 	}
+}
+
+func TestParseTypedNilReadersAndConcurrentReaderPoolReuse(t *testing.T) {
+	t.Parallel()
+	var typedNilRules *bytes.Reader
+	var rulesIface io.Reader = typedNilRules
+	if _, err := Parse(rulesIface, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Parse(typed-nil rules) = %v, want ErrIncorrectParams", err)
+	}
+
+	var typedNilGroups *bytes.Reader
+	var groupsIface io.Reader = typedNilGroups
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 25 {
+				az, err := Parse(strings.NewReader("[groups]\ndevs = alice\n[/]\n@devs = rw\n"), groupsIface)
+				if err != nil {
+					t.Errorf("Parse(valid rules, typed-nil groups) = %v, want nil", err)
+					return
+				}
+				if !az.Check("", "/trunk", "alice", Write) {
+					t.Error("expected alice write access when groups reader is typed-nil")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

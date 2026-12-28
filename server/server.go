@@ -1,4 +1,3 @@
-// Package server implements a Subversion server core shared by protocol front-ends.
 package server
 
 import (

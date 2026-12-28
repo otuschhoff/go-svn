@@ -16,6 +16,10 @@ func TestParseAndLoadHardening(t *testing.T) {
 	if _, err := Parse(nil); !errors.Is(err, errInvalidPasswordDB) {
 		t.Fatalf("Parse(nil) = %v, want errInvalidPasswordDB", err)
 	}
+	var typedNilFile *os.File
+	if _, err := Parse(typedNilFile); !errors.Is(err, errInvalidPasswordDB) {
+		t.Fatalf("Parse(typed-nil *os.File) = %v, want errInvalidPasswordDB", err)
+	}
 	// Load rejects directories (non-regular files).
 	if _, err := Load(t.TempDir()); !errors.Is(err, errPasswordNotRegular) {
 		t.Fatalf("Load(dir) = %v, want errPasswordNotRegular", err)

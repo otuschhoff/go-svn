@@ -47,11 +47,12 @@ type RepoConfig struct {
 }
 
 const (
-	maxConfigFileBytes   = 16 << 20
-	maxConfigPoolEntries = 64
-	minPooledConfigBytes = 8 << 10
-	maxPooledConfigBytes = 256 << 10
-	maxEmptyConfigReads  = 100
+	maxConfigFileBytes     = 16 << 20
+	maxConfigPoolEntries   = 64
+	maxConfigLeaderRetries = 2
+	minPooledConfigBytes   = 8 << 10
+	maxPooledConfigBytes   = 256 << 10
+	maxEmptyConfigReads    = 100
 
 	confDirName          = "conf"
 	defaultSVNServeConf  = "svnserve.conf"
@@ -292,17 +293,25 @@ var errConfigParseAborted = flightlru.ErrAborted
 
 func (p *configPool[T]) get(ctx context.Context, file, groups configData, parse func() (*T, error)) (*T, error) {
 	key := [2]configStamp{file.stamp, groups.stamp}
-	val, err := p.shard.DoContext(ctx, key, maxConfigPoolEntries, func() (*T, int, error) {
-		parsed, parseErr := parse()
-		if parseErr != nil || parsed == nil {
-			return parsed, 0, parseErr
+	var val *T
+	var err error
+	for range maxConfigLeaderRetries + 1 {
+		val, err = p.shard.DoContext(ctx, key, maxConfigPoolEntries, func() (*T, int, error) {
+			parsed, parseErr := parse()
+			if parseErr != nil || parsed == nil {
+				return parsed, 0, parseErr
+			}
+			return parsed, 1, nil
+		})
+		if err == nil || ctx.Err() != nil || (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) {
+			return val, err
 		}
-		return parsed, 1, nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	return val, nil
+	val, err = parse()
+	if err == nil && val != nil {
+		p.shard.Put(key, val, 1, maxConfigPoolEntries)
+	}
+	return val, err
 }
 
 //nolint:gochecknoglobals // process-wide parsed configuration, password, and authz LRU pools

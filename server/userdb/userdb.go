@@ -1,4 +1,3 @@
-// Package userdb reads svnserve password databases and verifies CRAM-MD5 responses.
 package userdb
 
 import (
@@ -12,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,9 +45,21 @@ type DB struct {
 	doc *config.Document
 }
 
+func isNilPasswordReader(r io.Reader) bool {
+	if r == nil {
+		return true
+	}
+	switch rv := reflect.ValueOf(r); rv.Kind() { //nolint:exhaustive // only nillable reflect.Kind values can wrap a typed nil
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // Parse reads an svnserve password database.
 func Parse(r io.Reader) (*DB, error) {
-	if r == nil {
+	if isNilPasswordReader(r) {
 		return nil, errInvalidPasswordDB
 	}
 	doc, err := config.Parse(r)
@@ -99,7 +112,16 @@ func Challenge(hostname string) (string, error) {
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return "", fmt.Errorf("generate challenge: %w", err)
 	}
-	return fmt.Sprintf("<%d.%d@%s>", binary.BigEndian.Uint64(nonce[:]), time.Now().UnixMicro(), hostname), nil
+	const challengeOverhead = 44 // '<' + max uint64 (20) + '.' + max int64 (19) + '@' + '>'
+	out := make([]byte, 0, challengeOverhead+len(hostname))
+	out = append(out, '<')
+	out = strconv.AppendUint(out, binary.BigEndian.Uint64(nonce[:]), 10)
+	out = append(out, '.')
+	out = strconv.AppendInt(out, time.Now().UnixMicro(), 10)
+	out = append(out, '@')
+	out = append(out, hostname...)
+	out = append(out, '>')
+	return string(out), nil
 }
 
 // VerifyCRAM checks a "user hexdigest" response and returns the authenticated user.

@@ -18,5 +18,6 @@
 // file://) configuration artifacts into pooled buffers capped at 16 MiB, key
 // immutable parsed results by SHA-256 content digest (plus mtime for disk
 // files), and coalesce concurrent cache misses with [context.Context]
-// cancellation propagation.
+// cancellation propagation — retrying cleanly when an in-flight leader's
+// context cancels or times out while surviving callers remain active.
 package server

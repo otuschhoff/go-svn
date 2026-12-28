@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -18,7 +19,32 @@ const (
 	globalGroupsLabel   = "global groups"
 	utf8BOM             = "\ufeff"
 	maxAuthzStreamBytes = 64 << 20
+	authzReaderBufBytes = 4 << 10
 )
+
+//nolint:gochecknoglobals // immutable empty reader used to detach pooled authz bufio.Readers
+var emptyAuthzReader = strings.NewReader("")
+
+//nolint:gochecknoglobals // process-wide sync.Pool reusing 4 KiB authz stream bufio.Readers
+var authzReaderPool = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(emptyAuthzReader, authzReaderBufBytes) },
+}
+
+func acquireAuthzReader(r io.Reader) *bufio.Reader {
+	if br, ok := authzReaderPool.Get().(*bufio.Reader); ok && br != nil {
+		br.Reset(r)
+		return br
+	}
+	return bufio.NewReaderSize(r, authzReaderBufBytes)
+}
+
+func releaseAuthzReader(br *bufio.Reader) {
+	if br == nil || br.Size() != authzReaderBufBytes {
+		return
+	}
+	br.Reset(emptyAuthzReader)
+	authzReaderPool.Put(br)
+}
 
 type location struct {
 	file string
@@ -62,7 +88,8 @@ func (p *parser) parseFile(src io.Reader, global bool) error {
 	}
 	f := fileParser{parser: p, global: global, seen: make(map[string]bool), pendingOption: &pendingOption{}}
 	lr := &io.LimitedReader{R: src, N: maxAuthzStreamBytes + 1}
-	r := bufio.NewReader(lr)
+	r := acquireAuthzReader(lr)
+	defer releaseAuthzReader(r)
 	for n := 1; ; n++ {
 		loc := location{file, n}
 		line, err := r.ReadString('\n')

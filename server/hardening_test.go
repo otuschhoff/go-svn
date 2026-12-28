@@ -180,6 +180,23 @@ func TestServerNilContextNoProgressAndAuthzPathHardening(t *testing.T) {
 	if _, err = pw.Write([]byte("abc")); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pooledConfigWriter.Write(canceled) = %v, want context.Canceled", err)
 	}
+
+	// configPool.get recovers when an inflight leader's context cancels while
+	// the surviving caller's context remains active.
+	var testPool configPool[int]
+	stamp := configData{stamp: configStamp{modified: 42}}
+	attempts := 0
+	gotVal, err := testPool.get(t.Context(), stamp, configData{}, func() (*int, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, context.Canceled
+		}
+		v := 99
+		return &v, nil
+	})
+	if err != nil || gotVal == nil || *gotVal != 99 || attempts != 2 {
+		t.Fatalf("configPool.get(canceled-leader recovery) = (%v, %v, attempts=%d), want (99, nil, 2)", gotVal, err, attempts)
+	}
 }
 
 type typedNilTestCtx struct {
