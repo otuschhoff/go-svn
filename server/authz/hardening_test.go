@@ -164,3 +164,63 @@ alice = r
 		t.Fatal("unexpected match when double-reversed segment returns to forward 'x.log'")
 	}
 }
+
+func TestReversedSegmentMultipleComplexGlobs(t *testing.T) {
+	t.Parallel()
+	// First active node (/a) has a suffix rule and reverses the segment; second
+	// active node (/*) has multiple complex globs matching the reversed segment.
+	model, err := Parse(strings.NewReader(`
+[/]
+* =
+[:glob:/a/*.suffix/end]
+alice = r
+[:glob:/*/x?y*z/end]
+alice = r
+[:glob:/*/dcba*1234/end]
+alice = rw
+`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Long segment whose reverse starts with "dcba" and ends with "1234".
+	seg := "4321" + strings.Repeat("m", 80) + "abcd"
+	if !model.Check("r", "/a/"+seg+"/end", "alice", Write) {
+		t.Fatal("expected complex glob on reversed long segment to grant write")
+	}
+	if model.Check("r", "/a/nonmatching-segment/end", "alice", Read) {
+		t.Fatal("unexpected read grant on non-matching reversed segment")
+	}
+}
+
+func TestParserKeyBufReuseDetectsDuplicateRules(t *testing.T) {
+	t.Parallel()
+	var b strings.Builder
+	b.WriteString("[/]\n* = r\n")
+	for i := range 32 {
+		b.WriteString("[/dir")
+		b.WriteString(strings.Repeat("x", i+1))
+		b.WriteString("]\nalice = r\n")
+	}
+	// Duplicate of an earlier rule must still be caught after keyBuf has been reused many times.
+	b.WriteString("[:glob:/dirxxx]\nalice = rw\n")
+	if _, err := Parse(strings.NewReader(b.String()), nil); err == nil {
+		t.Fatal("expected duplicate rule error after keyBuf reuse")
+	}
+}
+
+func TestSectionHeaderStopsAtFirstClosingBracket(t *testing.T) {
+	t.Parallel()
+	// Matching Apache svn_config section-header parsing, startLine ends the
+	// section name at the first ']', so [:glob:/[abc]] becomes the literal
+	// path "/[abc" rather than a bracket character class matching "/a".
+	model, err := Parse(strings.NewReader("[/]\n* =\n[:glob:/[abc]]\nalice = r\n"), nil)
+	if err != nil {
+		t.Fatalf("Parse([:glob:/[abc]]): %v", err)
+	}
+	if !model.Check("r", "/[abc", "alice", Read) {
+		t.Fatal("expected literal path \"/[abc\" to match truncated section header")
+	}
+	if model.Check("r", "/a", "alice", Read) {
+		t.Fatal("unexpected character-class match for \"/a\"")
+	}
+}

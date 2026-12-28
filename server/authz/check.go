@@ -426,9 +426,14 @@ func (l *level) matchReversedChildren(n *node, origPart string, revBuf []byte) b
 		l.add(n)
 	}
 	l.matchPrefixesBytes(n.prefixes, revBuf)
-	for _, p := range n.complex {
-		if apr.Match(p.pattern, string(revBuf)) {
-			l.add(p)
+	if len(n.complex) > 0 {
+		// Convert revBuf once for all complex patterns on this node instead of
+		// allocating a string per pattern on long segments.
+		revPart := string(revBuf)
+		for _, p := range n.complex {
+			if apr.Match(p.pattern, revPart) {
+				l.add(p)
+			}
 		}
 	}
 	if len(n.suffixes) > 0 {

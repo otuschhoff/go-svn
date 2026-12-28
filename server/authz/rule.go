@@ -127,19 +127,20 @@ func (c *acl) appendGlob(s segment) {
 
 // Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): check_unique_rule
 func (p *parser) unique(c *acl, section string) error {
-	p.keyBuf.Reset()
-	p.keyBuf.WriteString(c.repo)
-	p.keyBuf.WriteByte('\n')
+	p.keyBuf = p.keyBuf[:0]
+	p.keyBuf = append(p.keyBuf, c.repo...)
+	p.keyBuf = append(p.keyBuf, '\n')
 	for _, s := range c.path {
-		p.keyBuf.WriteByte(ruleKeyKindOffset + byte(s.kind))
-		p.keyBuf.WriteString(s.pattern)
-		p.keyBuf.WriteByte('\n')
+		p.keyBuf = append(p.keyBuf, ruleKeyKindOffset+byte(s.kind))
+		p.keyBuf = append(p.keyBuf, s.pattern...)
+		p.keyBuf = append(p.keyBuf, '\n')
 	}
-	key := p.keyBuf.String()
-	if prev, ok := p.rules[key]; ok {
+	// Go's compiler avoids allocating for map[string]V lookups keyed by string([]byte);
+	// only unique entries copy p.keyBuf into an immutable string key.
+	if prev, ok := p.rules[string(p.keyBuf)]; ok {
 		return invalid("Section [%s] describes the same rule as section [%s]", section, prev)
 	}
-	p.rules[key] = section
+	p.rules[string(p.keyBuf)] = section
 	return nil
 }
 

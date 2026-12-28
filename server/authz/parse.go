@@ -16,7 +16,7 @@ type parser struct {
 	groups  map[string]*group
 	order   []string
 	pending []parsedACL
-	keyBuf  strings.Builder
+	keyBuf  []byte
 }
 
 type group struct {

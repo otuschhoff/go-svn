@@ -8,10 +8,14 @@
 //     unqualified rules on the exact same path pattern; among matching rules at
 //     the longest matched path depth, the rule defined last in the file wins,
 //     and multiple matching entries within one ACL combine via bitwise OR.
-//   - Wildcard rules ([:glob:/path]): supports "*", "**", leading-star suffix
-//     globs ("*.secret"), trailing-star prefix globs ("release-*"), and full
-//     APR fnmatch character classes, including Apache authz.c's in-place
-//     segment-reversal behavior when suffix patterns are present at a level.
+//   - Wildcard rules ([:glob:/path]): supports "*", "**", "?", leading-star
+//     suffix globs ("*.secret"), trailing-star prefix globs ("release-*"), and
+//     APR fnmatch patterns within the section-header grammar — note that
+//     section headers terminate at the first "]" (matching Apache Subversion's
+//     svn_config parser), so complete bracket character classes ("[...]")
+//     cannot appear inside section names. Also reproduces Apache authz.c's
+//     in-place segment-reversal behavior when suffix patterns are present at a
+//     level.
 //   - Two-stage pruning and caching: [Authz.Check] first evaluates precomputed
 //     per-user/per-repository min/max bitmasks in O(1), then lazily builds and
 //     caches per-(repo, user) pruned prefix tries (up to 256 entries via
