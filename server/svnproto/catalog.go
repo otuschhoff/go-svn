@@ -209,15 +209,19 @@ func lockItem(lock *svn.Lock) rasvn.Item {
 	if lock == nil {
 		return rasvn.List()
 	}
-	var opt [2]rasvn.Item
 	var comment, expires []rasvn.Item
-	if lock.Comment != "" {
-		opt[0] = str(lock.Comment)
-		comment = opt[0:1]
-	}
-	if !lock.ExpirationDate.IsZero() {
-		opt[1] = str(svn.FormatDate(lock.ExpirationDate))
-		expires = opt[1:2]
+	hasComment := lock.Comment != ""
+	hasExpiry := !lock.ExpirationDate.IsZero()
+	if hasComment || hasExpiry {
+		var opt [2]rasvn.Item
+		if hasComment {
+			opt[0] = str(lock.Comment)
+			comment = opt[0:1]
+		}
+		if hasExpiry {
+			opt[1] = str(svn.FormatDate(lock.ExpirationDate))
+			expires = opt[1:2]
+		}
 	}
 	return rasvn.List(
 		str(lock.Path),

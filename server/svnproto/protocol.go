@@ -146,8 +146,19 @@ func failureCode(err error) svn.Code {
 // svn.Code without risking an infinite loop on cyclic non-SVN wrappers or
 // unbounded stack growth on wide multi-errors.
 func boundedSVNError(err error) (svn.Code, *svn.Error) {
-	if err == nil {
+	code, detail, ok := lookupBoundedSVNError(err)
+	if !ok {
 		return svn.ErrFSGeneral, nil
+	}
+	return code, detail
+}
+
+// lookupBoundedSVNError extracts the first non-nil *svn.Error or bare svn.Code
+// in bounded left-first DFS order without panicking on typed-nil errors or
+// looping on cyclic wrappers.
+func lookupBoundedSVNError(err error) (svn.Code, *svn.Error, bool) {
+	if isNilInterface(err) {
+		return 0, nil, false
 	}
 	var stackBuf [maxErrorChainDepth]error
 	stack := append(stackBuf[:0], err)
@@ -156,14 +167,14 @@ func boundedSVNError(err error) (svn.Code, *svn.Error) {
 	for steps := 0; len(stack) > 0 && steps < maxErrorChainDepth; steps++ {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if cur == nil {
+		if isNilInterface(cur) {
 			continue
 		}
 		if e, ok := cur.(*svn.Error); ok { //nolint:errorlint // intentionally bounded non-recursive unwrap to guard against cyclic error chains
 			if e == nil {
 				continue
 			}
-			return e.Code, e
+			return e.Code, e, true
 		}
 		if code, ok := cur.(svn.Code); ok && !hasCode { //nolint:errorlint // intentionally bounded non-recursive unwrap to guard against cyclic error chains
 			firstCode, hasCode = code, true
@@ -175,9 +186,9 @@ func boundedSVNError(err error) (svn.Code, *svn.Error) {
 		stack = pushBoundedUnwrap(stack, cur, remaining)
 	}
 	if hasCode {
-		return firstCode, nil
+		return firstCode, nil, true
 	}
-	return svn.ErrFSGeneral, nil
+	return 0, nil, false
 }
 
 // pushBoundedUnwrap pushes err's unwrapped child(ren) in left-first DFS order,

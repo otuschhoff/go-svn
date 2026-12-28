@@ -70,10 +70,10 @@ func (c *connection) unlock(ctx context.Context, params []rasvn.Item) error {
 // libsvn_fs_fs/lock.c and libsvn_fs_util: recover FSFS diagnostics from
 // ralocal's portable errors. Use authorized session reads for extra details.
 func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum, err error) error {
-	if err == nil {
+	if isNilInterface(err) {
 		return nil
 	}
-	code, ok := svn.ErrorCode(err)
+	code, detail, ok := lookupBoundedSVNError(err)
 	if !ok || code == svn.ErrRANotAuthorized {
 		return err
 	}
@@ -90,7 +90,7 @@ func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum,
 	case svn.ErrFSNoUser:
 		msg = fmt.Sprintf("No username is currently associated with filesystem '%s'", uuid)
 	case svn.ErrFSOutOfDate:
-		if detail, ok := errors.AsType[*svn.Error](err); ok && detail != nil && detail.Code == code &&
+		if detail != nil && detail.Code == code &&
 			(strings.HasPrefix(detail.Message, "Lock failed:") || strings.HasPrefix(detail.Message, "Path '")) {
 			return detail
 		}
@@ -101,7 +101,7 @@ func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum,
 		code = svn.ErrFSNoSuchLock
 		msg = fmt.Sprintf("No lock on path '%s' in filesystem '%s'", full, uuid)
 	case svn.ErrFSPathAlreadyLocked, svn.ErrFSLockOwnerMismatch:
-		return c.lockedError(ctx, name, full, uuid, err)
+		return c.lockedError(ctx, name, full, uuid, code, err)
 	default:
 		return err
 	}
@@ -123,12 +123,12 @@ func (c *connection) notFileError(ctx context.Context, name, full, uuid string, 
 	return svn.NewError(code, fmt.Sprintf("Path '%s' doesn't exist in HEAD revision", full))
 }
 
-func (c *connection) lockedError(ctx context.Context, name, full, uuid string, err error) error {
+func (c *connection) lockedError(ctx context.Context, name, full, uuid string, code svn.Code, err error) error {
 	l, e := c.session.GetLock(ctx, name)
 	if e != nil || l == nil {
 		return err
 	}
-	if code, _ := svn.ErrorCode(err); code == svn.ErrFSPathAlreadyLocked {
+	if code == svn.ErrFSPathAlreadyLocked {
 		return svn.NewError(code, fmt.Sprintf("Path '%s' is already locked by user '%s' in filesystem '%s'", full, l.Owner, uuid))
 	}
 	return svn.NewError(svn.ErrFSLockOwnerMismatch, fmt.Sprintf("User '%s' is trying to use a lock owned by '%s' in filesystem '%s'", c.user, l.Owner, uuid))

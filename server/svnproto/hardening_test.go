@@ -505,6 +505,17 @@ func TestTypedNilSVNErrorAndReadNameHardening(t *testing.T) {
 		t.Fatalf("boundedSVNError(Join(typed-nil, ErrFSConflict)) = (%v, %v), want ErrFSConflict", code, se)
 	}
 
+	// lockError must handle both a bare typed-nil *svn.Error and one joined before
+	// a real SVN error without panicking during code lookup.
+	var lockConn connection
+	if got := lockConn.lockError(t.Context(), "a.txt", svn.InvalidRevnum, errIface); got != nil {
+		t.Fatalf("lockError(typed-nil *svn.Error) = %v, want nil", got)
+	}
+	joinUnauth := errors.Join(errIface, svn.NewError(svn.ErrRANotAuthorized, "denied"))
+	if got := lockConn.lockError(t.Context(), "a.txt", svn.InvalidRevnum, joinUnauth); !errors.Is(got, svn.ErrRANotAuthorized) {
+		t.Fatalf("lockError(Join(typed-nil, ErrRANotAuthorized)) = %v, want ErrRANotAuthorized", got)
+	}
+
 	for _, bad := range []string{"..", "../a", "a/..", "a/../b", "a\x00b"} {
 		if _, err := readName(bad); !errors.Is(err, svn.ErrRASvnMalformedData) {
 			t.Fatalf("readName(%q) = %v, want ErrRASvnMalformedData", bad, err)
