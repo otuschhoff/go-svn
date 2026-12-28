@@ -1,6 +1,7 @@
 package repos
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -8,8 +9,10 @@ import (
 	"io"
 	"maps"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
@@ -19,13 +22,89 @@ import (
 )
 
 const (
+	dumpFormatV1       = 1
 	dumpFormatV2       = 2
 	dumpFormatV3       = 3
 	dumpPropsEnd       = "PROPS-END\n"
 	dumpSpillPattern   = "gosvn-dump-*"
 	dumpDeltaSvndiffV1 = 1
 	maxReposTreeDepth  = 1024
+	dumpWriterBufBytes = 32 << 10
+	dumpPropOverhead   = 16
+
+	dumpHeaderFormatVersion  = "SVN-fs-dump-format-version"
+	dumpHeaderUUID           = "UUID"
+	dumpHeaderRevisionNumber = "Revision-number"
+	dumpHeaderPropContentLen = "Prop-content-length"
+	dumpHeaderTextContentLen = "Text-content-length"
+	dumpHeaderContentLen     = "Content-length"
+	dumpHeaderNodePath       = "Node-path"
+	dumpHeaderNodeKind       = "Node-kind"
+	dumpHeaderNodeAction     = "Node-action"
+	dumpHeaderCopyfromRev    = "Node-copyfrom-rev"
+	dumpHeaderCopyfromPath   = "Node-copyfrom-path"
+	dumpHeaderPropDelta      = "Prop-delta"
+	dumpHeaderTextDelta      = "Text-delta"
+	dumpHeaderTextContentMD5 = "Text-content-md5"
+	dumpHeaderTextContentSHA = "Text-content-sha1"
+	dumpHeaderDeltaBaseMD5   = "Text-delta-base-md5"
+	dumpHeaderDeltaBaseSHA   = "Text-delta-base-sha1"
+	dumpHeaderCopySourceMD5  = "Text-copy-source-md5"
+	dumpHeaderCopySourceSHA  = "Text-copy-source-sha1"
+
+	dumpBoolTrue      = "true"
+	dumpActionAdd     = "add"
+	dumpActionDelete  = "delete"
+	dumpActionChange  = "change"
+	dumpActionReplace = "replace"
+	dumpKindFile      = "file"
+	dumpKindDir       = "dir"
 )
+
+//nolint:gochecknoglobals // process-wide sync.Pool for 32 KiB buffered dump writers
+var dumpWriterPool = sync.Pool{
+	New: func() any { return bufio.NewWriterSize(io.Discard, dumpWriterBufBytes) },
+}
+
+func acquireDumpWriter(w io.Writer) (io.Writer, *bufio.Writer) {
+	switch w.(type) {
+	case *bytes.Buffer, *bufio.Writer:
+		return w, nil
+	}
+	if bw, ok := dumpWriterPool.Get().(*bufio.Writer); ok && bw != nil {
+		bw.Reset(w)
+		return bw, bw
+	}
+	bw := bufio.NewWriterSize(w, dumpWriterBufBytes)
+	return bw, bw
+}
+
+func releaseDumpWriter(bw *bufio.Writer) {
+	if bw == nil || bw.Size() != dumpWriterBufBytes {
+		return
+	}
+	bw.Reset(io.Discard)
+	dumpWriterPool.Put(bw)
+}
+
+func isNilStreamArg(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch rv := reflect.ValueOf(v); rv.Kind() { //nolint:exhaustive // only nillable reflect.Kind values can hold a typed nil
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func nonNilStreamCtx(ctx context.Context) context.Context {
+	if isNilStreamArg(ctx) {
+		return context.Background()
+	}
+	return ctx
+}
 
 // DumpOptions configures repository dump stream generation.
 type DumpOptions struct {
@@ -46,9 +125,10 @@ func Dump(ctx context.Context, repository *Repository, writer io.Writer, options
 // Dump writes the requested revision range, starting with a complete snapshot
 // for a non-incremental range that starts after revision zero.
 func (repository *Repository) Dump(ctx context.Context, writer io.Writer, options DumpOptions) error {
-	if repository == nil || repository.fs == nil || writer == nil {
+	if repository == nil || repository.fs == nil || isNilStreamArg(writer) {
 		return svn.ErrIncorrectParams
 	}
+	ctx = nonNilStreamCtx(ctx)
 	youngest, err := repository.Youngest(ctx)
 	if err != nil {
 		return err
@@ -72,16 +152,24 @@ func (repository *Repository) Dump(ctx context.Context, writer io.Writer, option
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(writer, "SVN-fs-dump-format-version: %d\n\nUUID: %s\n\n", version, uuid); err != nil {
+	out, pooled := acquireDumpWriter(writer)
+	defer releaseDumpWriter(pooled)
+	if _, err := fmt.Fprintf(out, "%s: %d\n\n%s: %s\n\n", dumpHeaderFormatVersion, version, dumpHeaderUUID, uuid); err != nil {
 		return err
 	}
-	for revision := start; revision <= end; revision++ {
+	for revision := start; ; revision++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := repository.dumpRevision(ctx, writer, revision, revision == start && !options.Incremental, options.UseDeltas); err != nil {
+		if err := repository.dumpRevision(ctx, out, revision, revision == start && !options.Incremental, options.UseDeltas); err != nil {
 			return err
 		}
+		if revision == end {
+			break
+		}
+	}
+	if pooled != nil {
+		return pooled.Flush()
 	}
 	return nil
 }
@@ -125,7 +213,7 @@ func (repository *Repository) dumpRevision(ctx context.Context, writer io.Writer
 }
 
 func writeDumpRevisionHeader(writer io.Writer, revision svn.Revnum, propertyData []byte) error {
-	if _, err := fmt.Fprintf(writer, "Revision-number: %d\nProp-content-length: %d\nContent-length: %d\n\n", revision, len(propertyData), len(propertyData)); err != nil {
+	if _, err := fmt.Fprintf(writer, "%s: %d\n%s: %d\n%s: %d\n\n", dumpHeaderRevisionNumber, revision, dumpHeaderPropContentLen, len(propertyData), dumpHeaderContentLen, len(propertyData)); err != nil {
 		return err
 	}
 	if _, err := writer.Write(propertyData); err != nil {
@@ -164,10 +252,8 @@ func (repository *Repository) dumpNode(ctx context.Context, writer io.Writer, re
 		return err
 	}
 	if change.Kind == fs.ChangeDelete {
-		if _, err := io.WriteString(writer, "\n\n"); err != nil {
-			return fmt.Errorf("write dump delete separator: %w", err)
-		}
-		return nil
+		_, err := io.WriteString(writer, "\n\n")
+		return err
 	}
 	isFreshAdd := (change.Kind == fs.ChangeAdd || change.Kind == fs.ChangeReplace) && !change.CopyFromRev.IsValid()
 	includeProperties := change.PropsModified || isFreshAdd
@@ -176,7 +262,7 @@ func (repository *Repository) dumpNode(ctx context.Context, writer io.Writer, re
 	if includeProperties {
 		properties, readErr := root.NodeProps(ctx, nodePath)
 		if readErr != nil {
-			return fmt.Errorf("read dump node props %s: %w", nodePath, readErr)
+			return readErr
 		}
 		propertyData = encodeDumpProperties(properties)
 	}
@@ -194,20 +280,20 @@ func (repository *Repository) dumpNode(ctx context.Context, writer io.Writer, re
 }
 
 func writeDumpNodeHeader(writer io.Writer, nodePath string, change fs.PathChange) error {
-	if _, err := fmt.Fprintf(writer, "Node-path: %s\n", strings.TrimPrefix(nodePath, "/")); err != nil {
-		return fmt.Errorf("write Node-path: %w", err)
+	if _, err := fmt.Fprintf(writer, "%s: %s\n", dumpHeaderNodePath, strings.TrimPrefix(nodePath, "/")); err != nil {
+		return err
 	}
 	if change.Kind != fs.ChangeDelete {
-		if _, err := fmt.Fprintf(writer, "Node-kind: %s\n", change.NodeKind); err != nil {
-			return fmt.Errorf("write Node-kind: %w", err)
+		if _, err := fmt.Fprintf(writer, "%s: %s\n", dumpHeaderNodeKind, change.NodeKind); err != nil {
+			return err
 		}
 	}
-	if _, err := fmt.Fprintf(writer, "Node-action: %s\n", dumpAction(change.Kind)); err != nil {
-		return fmt.Errorf("write Node-action: %w", err)
+	if _, err := fmt.Fprintf(writer, "%s: %s\n", dumpHeaderNodeAction, dumpAction(change.Kind)); err != nil {
+		return err
 	}
 	if change.CopyFromRev.IsValid() && change.CopyFromPath != "" {
-		if _, err := fmt.Fprintf(writer, "Node-copyfrom-rev: %d\nNode-copyfrom-path: %s\n", change.CopyFromRev, strings.TrimPrefix(change.CopyFromPath, "/")); err != nil {
-			return fmt.Errorf("write Node-copyfrom: %w", err)
+		if _, err := fmt.Fprintf(writer, "%s: %d\n%s: %s\n", dumpHeaderCopyfromRev, change.CopyFromRev, dumpHeaderCopyfromPath, strings.TrimPrefix(change.CopyFromPath, "/")); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -222,8 +308,8 @@ func (repository *Repository) dumpFilePayload(ctx context.Context, writer io.Wri
 		if err != nil {
 			return 0, nil, err
 		}
-		if _, err := fmt.Fprintf(writer, "Text-copy-source-md5: %s\nText-copy-source-sha1: %s\n", md5Sum.Hex(), sha1Sum.Hex()); err != nil {
-			return 0, nil, fmt.Errorf("write copy source checksums: %w", err)
+		if _, err := fmt.Fprintf(writer, "%s: %s\n%s: %s\n", dumpHeaderCopySourceMD5, md5Sum.Hex(), dumpHeaderCopySourceSHA, sha1Sum.Hex()); err != nil {
+			return 0, nil, err
 		}
 		return 0, nil, nil
 	}
@@ -231,12 +317,12 @@ func (repository *Repository) dumpFilePayload(ctx context.Context, writer io.Wri
 	if err != nil {
 		return 0, nil, err
 	}
-	if _, err := fmt.Fprintf(writer, "Text-content-md5: %s\nText-content-sha1: %s\n", md5Sum.Hex(), sha1Sum.Hex()); err != nil {
-		return 0, nil, fmt.Errorf("write text checksums: %w", err)
+	if _, err := fmt.Fprintf(writer, "%s: %s\n%s: %s\n", dumpHeaderTextContentMD5, md5Sum.Hex(), dumpHeaderTextContentSHA, sha1Sum.Hex()); err != nil {
+		return 0, nil, err
 	}
 	if useDeltas {
-		if _, err := fmt.Fprintln(writer, "Text-delta: true"); err != nil {
-			return 0, nil, fmt.Errorf("write Text-delta: %w", err)
+		if _, err := fmt.Fprintf(writer, "%s: %s\n", dumpHeaderTextDelta, dumpBoolTrue); err != nil {
+			return 0, nil, err
 		}
 	}
 	return textLen, writeText, nil
@@ -257,24 +343,22 @@ func (repository *Repository) prepareDumpFileText(ctx context.Context, writer io
 			return 0, nil, nil, nil, fmt.Errorf("open staged dump delta: %w", readerErr)
 		}
 		return deltaBuf.Size(), func(out io.Writer) error {
-			if _, copyErr := io.Copy(out, reader); copyErr != nil {
-				return fmt.Errorf("write dump delta %s: %w", nodePath, copyErr)
-			}
-			return nil
+			_, copyErr := io.Copy(out, reader)
+			return copyErr
 		}, md5Sum, sha1Sum, nil
 	}
 	textLen := knownLen
 	if textLen < 0 {
 		textLen, err = root.FileLength(ctx, nodePath)
 		if err != nil {
-			return 0, nil, nil, nil, fmt.Errorf("stat dump file %s: %w", nodePath, err)
+			return 0, nil, nil, nil, err
+		}
+		if textLen < 0 {
+			return 0, nil, nil, nil, svn.NewError(svn.ErrFSCorrupt, "negative file length for "+nodePath)
 		}
 	}
 	return textLen, func(out io.Writer) error {
-		if streamErr := root.FileContents(ctx, nodePath, out); streamErr != nil {
-			return fmt.Errorf("stream dump file %s: %w", nodePath, streamErr)
-		}
-		return nil
+		return root.FileContents(ctx, nodePath, out)
 	}, md5Sum, sha1Sum, nil
 }
 
@@ -315,11 +399,11 @@ func dumpFileMetadata(ctx context.Context, root fs.Root, nodePath string) (*svn.
 func fileChecksums(ctx context.Context, root fs.Root, nodePath string) (*svn.Checksum, *svn.Checksum, error) {
 	md5Sum, err := root.FileChecksum(ctx, nodePath, svn.ChecksumMD5)
 	if err != nil {
-		return nil, nil, fmt.Errorf("md5 checksum %s: %w", nodePath, err)
+		return nil, nil, err
 	}
 	sha1Sum, err := root.FileChecksum(ctx, nodePath, svn.ChecksumSHA1)
 	if err != nil {
-		return nil, nil, fmt.Errorf("sha1 checksum %s: %w", nodePath, err)
+		return nil, nil, err
 	}
 	if md5Sum == nil || sha1Sum == nil {
 		return nil, nil, svn.NewError(svn.ErrFSCorrupt, "missing file checksum for "+nodePath)
@@ -338,14 +422,14 @@ func (repository *Repository) openDumpDeltaBase(ctx context.Context, writer io.W
 	}
 	sourceRoot, err := repository.fs.RevisionRoot(ctx, sourceRevision)
 	if err != nil {
-		return nil, "", fmt.Errorf("open delta base rev %d: %w", sourceRevision, err)
+		return nil, "", err
 	}
 	baseMD5, baseSHA1, err := fileChecksums(ctx, sourceRoot, sourcePath)
 	if err != nil {
 		return nil, "", err
 	}
-	if _, err := fmt.Fprintf(writer, "Text-delta-base-md5: %s\nText-delta-base-sha1: %s\n", baseMD5.Hex(), baseSHA1.Hex()); err != nil {
-		return nil, "", fmt.Errorf("write delta base checksums: %w", err)
+	if _, err := fmt.Fprintf(writer, "%s: %s\n%s: %s\n", dumpHeaderDeltaBaseMD5, baseMD5.Hex(), dumpHeaderDeltaBaseSHA, baseSHA1.Hex()); err != nil {
+		return nil, "", err
 	}
 	return sourceRoot, sourcePath, nil
 }
@@ -357,11 +441,14 @@ func (repository *Repository) encodeDumpDelta(ctx context.Context, writer io.Wri
 	}
 	encoder, err := delta.NewEncoder(dst, dumpDeltaSvndiffV1)
 	if err != nil {
-		return fmt.Errorf("create delta encoder: %w", err)
+		return err
 	}
 	windows, err := root.GetFileDelta(ctx, sourceRoot, sourcePath, nodePath)
 	if err != nil {
-		return fmt.Errorf("get file delta %s: %w", nodePath, err)
+		return err
+	}
+	if closer, ok := windows.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -372,63 +459,63 @@ func (repository *Repository) encodeDumpDelta(ctx context.Context, writer io.Wri
 			break
 		}
 		if winErr != nil {
-			return fmt.Errorf("read delta window %s: %w", nodePath, winErr)
+			return winErr
 		}
 		if window == nil {
 			return svn.NewError(svn.ErrSvndiffCorruptWindow, "nil delta window for "+nodePath)
 		}
 		if err := encoder.WriteWindow(*window); err != nil {
-			return fmt.Errorf("encode delta window %s: %w", nodePath, err)
+			return err
 		}
 	}
-	if err := encoder.Close(); err != nil {
-		return fmt.Errorf("close delta encoder: %w", err)
-	}
-	return nil
+	return encoder.Close()
 }
 
 func writeDumpNodeStream(writer io.Writer, includeProperties, includeText bool, propertyData []byte, textLen int64, writeText func(io.Writer) error) error {
 	if includeProperties {
-		if _, err := fmt.Fprintf(writer, "Prop-content-length: %d\n", len(propertyData)); err != nil {
-			return fmt.Errorf("write Prop-content-length: %w", err)
+		if _, err := fmt.Fprintf(writer, "%s: %d\n", dumpHeaderPropContentLen, len(propertyData)); err != nil {
+			return err
 		}
 	}
 	if includeText {
-		if _, err := fmt.Fprintf(writer, "Text-content-length: %d\n", textLen); err != nil {
-			return fmt.Errorf("write Text-content-length: %w", err)
+		if _, err := fmt.Fprintf(writer, "%s: %d\n", dumpHeaderTextContentLen, textLen); err != nil {
+			return err
 		}
 	}
 	if total := int64(len(propertyData)) + textLen; total != 0 {
-		if _, err := fmt.Fprintf(writer, "Content-length: %d\n", total); err != nil {
-			return fmt.Errorf("write Content-length: %w", err)
+		if _, err := fmt.Fprintf(writer, "%s: %d\n", dumpHeaderContentLen, total); err != nil {
+			return err
 		}
 	}
 	if _, err := io.WriteString(writer, "\n"); err != nil {
-		return fmt.Errorf("write dump header end: %w", err)
+		return err
 	}
 	if _, err := writer.Write(propertyData); err != nil {
-		return fmt.Errorf("write dump props: %w", err)
+		return err
 	}
 	if writeText != nil {
 		if err := writeText(writer); err != nil {
 			return err
 		}
 	}
-	if _, err := io.WriteString(writer, "\n\n"); err != nil {
-		return fmt.Errorf("write dump record end: %w", err)
-	}
-	return nil
+	_, err := io.WriteString(writer, "\n\n")
+	return err
 }
 
 func dumpAction(kind fs.ChangeKind) string {
 	if kind == fs.ChangeModify {
-		return "change"
+		return dumpActionChange
 	}
 	return string(kind)
 }
 
 func encodeDumpProperties(properties svn.Props) []byte {
 	var data bytes.Buffer
+	approx := len(dumpPropsEnd)
+	for name, val := range properties {
+		approx += len(name) + len(val) + dumpPropOverhead
+	}
+	data.Grow(approx)
 	for _, name := range slices.Sorted(maps.Keys(properties)) {
 		value := properties[name]
 		fmt.Fprintf(&data, "K %d\n%s\nV %d\n", len(name), name, len(value))

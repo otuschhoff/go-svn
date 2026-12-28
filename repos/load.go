@@ -104,9 +104,10 @@ func (repository *Repository) validateLoadOptions(ctx context.Context, options *
 
 // Load reads a Subversion dumpfile stream from input and commits its revisions.
 func (repository *Repository) Load(ctx context.Context, input io.Reader, options LoadOptions) error {
-	if repository == nil || repository.fs == nil || input == nil {
+	if repository == nil || repository.fs == nil || isNilStreamArg(input) {
 		return svn.ErrIncorrectParams
 	}
+	ctx = nonNilStreamCtx(ctx)
 	parentDir, youngest, err := repository.validateLoadOptions(ctx, &options)
 	if err != nil {
 		return err
@@ -123,7 +124,7 @@ func (repository *Repository) Load(ctx context.Context, input io.Reader, options
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return abortLoad(ctx, state.current, ctxErr)
 		}
-		record, readErr := readDumpRecord(buffered)
+		record, readErr := readDumpRecordWithContext(ctx, buffered)
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
@@ -150,22 +151,43 @@ type loadState struct {
 	revisionMap map[svn.Revnum]svn.Revnum
 }
 
+func (s *loadState) flushCurrent(ctx context.Context) error {
+	if s.current == nil {
+		return nil
+	}
+	if err := s.repo.finishLoadRevision(ctx, s.current, s.revisionMap); err != nil {
+		return err
+	}
+	s.current = nil
+	var err error
+	s.youngest, err = s.repo.Youngest(ctx)
+	return err
+}
+
 func (s *loadState) handleRecord(ctx context.Context, record dumpRecord) error {
-	switch {
-	case record.headers["SVN-fs-dump-format-version"] != "":
-		value := record.headers["SVN-fs-dump-format-version"]
+	if value := record.headers[dumpHeaderFormatVersion]; value != "" {
+		// Flush any open revision from an earlier concatenated dump stream before
+		// parsing the next header or applying UUIDDefault against s.youngest.
+		if err := s.flushCurrent(ctx); err != nil {
+			return err
+		}
 		version, err := strconv.Atoi(value)
-		if err != nil || version < dumpFormatV2 || version > dumpFormatV3 {
+		if err != nil || version < dumpFormatV1 || version > dumpFormatV3 {
 			return svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("unsupported dump format %q", value))
 		}
 		s.version = version
 		return nil
-	case record.headers["UUID"] != "":
-		return s.repo.applyLoadUUID(ctx, record.headers["UUID"], s.uuidAction, s.youngest)
-	case record.headers["Revision-number"] != "":
+	}
+	if s.version == 0 {
+		return svn.NewError(svn.ErrMalformedFile, "missing dump format version header")
+	}
+	switch {
+	case record.headers[dumpHeaderUUID] != "":
+		return s.repo.applyLoadUUID(ctx, record.headers[dumpHeaderUUID], s.uuidAction, s.youngest)
+	case record.headers[dumpHeaderRevisionNumber] != "":
 		return s.beginRevision(ctx, record)
-	case record.headers["Node-path"] != "":
-		if s.version == 0 || s.current == nil || s.current.transaction == nil {
+	case record.headers[dumpHeaderNodePath] != "":
+		if s.current == nil || s.current.transaction == nil {
 			return svn.NewError(svn.ErrMalformedFile, "node record outside a revision")
 		}
 		return s.repo.applyLoadNode(ctx, s.current, record, s.parentDir, s.revisionMap)
@@ -175,16 +197,10 @@ func (s *loadState) handleRecord(ctx context.Context, record dumpRecord) error {
 }
 
 func (s *loadState) beginRevision(ctx context.Context, record dumpRecord) error {
-	if s.current != nil {
-		if err := s.repo.finishLoadRevision(ctx, s.current, s.revisionMap); err != nil {
-			return err
-		}
-		var err error
-		if s.youngest, err = s.repo.Youngest(ctx); err != nil {
-			return err
-		}
+	if err := s.flushCurrent(ctx); err != nil {
+		return err
 	}
-	value := record.headers["Revision-number"]
+	value := record.headers[dumpHeaderRevisionNumber]
 	number, parseErr := strconv.ParseInt(value, 10, 64)
 	if parseErr != nil || number < 0 {
 		return svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid revision number %q", value))
@@ -274,22 +290,22 @@ func (repository *Repository) replaceRevisionProperties(ctx context.Context, rev
 }
 
 func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadRevision, record dumpRecord, parentDir string, revisions map[svn.Revnum]svn.Revnum) error {
-	nodePath, err := joinLoadPath(parentDir, record.headers["Node-path"])
+	nodePath, err := joinLoadPath(parentDir, record.headers[dumpHeaderNodePath])
 	if err != nil {
 		return err
 	}
-	action := record.headers["Node-action"]
+	action := record.headers[dumpHeaderNodeAction]
 	if actionErr := applyLoadAction(ctx, revision, nodePath, action, record.headers, parentDir, revisions); actionErr != nil {
 		return actionErr
 	}
-	if action == "delete" {
+	if action == dumpActionDelete {
 		return nil
 	}
-	propertyLength, err := dumpLength(record.headers, "Prop-content-length")
+	propertyLength, err := dumpLength(record.headers, dumpHeaderPropContentLen)
 	if err != nil {
 		return err
 	}
-	textLength, err := dumpLength(record.headers, "Text-content-length")
+	textLength, err := dumpLength(record.headers, dumpHeaderTextContentLen)
 	if err != nil {
 		return err
 	}
@@ -300,11 +316,11 @@ func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadR
 		return svn.NewError(svn.ErrMalformedFile, "node content lengths do not match Content-length")
 	}
 	if propertyLength != 0 {
-		if err := applyLoadProps(ctx, revision.root, nodePath, record.content[:propertyLength], record.headers["Prop-delta"] == "true"); err != nil {
+		if err := applyLoadProps(ctx, revision.root, nodePath, record.content[:propertyLength], record.headers[dumpHeaderPropDelta] == dumpBoolTrue); err != nil {
 			return err
 		}
 	}
-	if textLength != 0 || record.headers["Text-content-length"] != "" {
+	if textLength != 0 || record.headers[dumpHeaderTextContentLen] != "" {
 		return applyLoadText(ctx, revision.root, nodePath, record.content[propertyLength:propertyLength+textLength], record.headers)
 	}
 	return nil
@@ -314,19 +330,16 @@ func applyLoadAction(ctx context.Context, revision *loadRevision, nodePath, acti
 	switch action {
 	case "":
 		return svn.NewError(svn.ErrMalformedFile, "node action is missing")
-	case "delete":
-		if err := revision.root.Delete(ctx, nodePath); err != nil {
-			return fmt.Errorf("delete %s: %w", nodePath, err)
-		}
+	case dumpActionDelete:
+		return revision.root.Delete(ctx, nodePath)
+	case dumpActionChange:
 		return nil
-	case "change":
-		return nil
-	case "replace":
+	case dumpActionReplace:
 		if err := revision.root.Delete(ctx, nodePath); err != nil {
-			return fmt.Errorf("delete %s for replace: %w", nodePath, err)
+			return err
 		}
 		return applyLoadAdd(ctx, revision, nodePath, headers, parentDir, revisions)
-	case "add":
+	case dumpActionAdd:
 		return applyLoadAdd(ctx, revision, nodePath, headers, parentDir, revisions)
 	default:
 		return svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid node action %q", action))
@@ -364,8 +377,8 @@ func applyLoadAdd(ctx context.Context, revision *loadRevision, nodePath string, 
 }
 
 func parseCopyFromHeaders(headers map[string]string, revisions map[svn.Revnum]svn.Revnum) (svn.Revnum, string, error) {
-	copyPathValue := headers["Node-copyfrom-path"]
-	revValue := headers["Node-copyfrom-rev"]
+	copyPathValue := headers[dumpHeaderCopyfromPath]
+	revValue := headers[dumpHeaderCopyfromRev]
 	if revValue == "" {
 		if copyPathValue != "" {
 			return svn.InvalidRevnum, "", svn.NewError(svn.ErrMalformedFile, "copyfrom revision is missing")
@@ -407,12 +420,12 @@ func applyLoadProps(ctx context.Context, root fs.TxnRoot, nodePath string, raw [
 }
 
 func applyLoadText(ctx context.Context, root fs.TxnRoot, nodePath string, text []byte, headers map[string]string) error {
-	if headers["Text-delta"] == "true" {
+	if headers[dumpHeaderTextDelta] == dumpBoolTrue {
 		if err := applyLoadDelta(ctx, root, nodePath, text, headers); err != nil {
 			return err
 		}
 	} else if err := root.ApplyText(ctx, nodePath, bytes.NewReader(text)); err != nil {
-		return fmt.Errorf("apply text %s: %w", nodePath, err)
+		return err
 	}
 	return verifyLoadChecksums(ctx, root, nodePath, headers)
 }
@@ -455,11 +468,11 @@ func parseDeltaBaseChecksum(headers map[string]string) (*svn.Checksum, error) {
 	for _, candidate := range [...]struct {
 		name string
 		kind svn.ChecksumKind
-	}{{"Text-delta-base-md5", svn.ChecksumMD5}, {"Text-delta-base-sha1", svn.ChecksumSHA1}} {
+	}{{dumpHeaderDeltaBaseMD5, svn.ChecksumMD5}, {dumpHeaderDeltaBaseSHA, svn.ChecksumSHA1}} {
 		if value := headers[candidate.name]; value != "" {
 			parsed, err := svn.ParseChecksumHex(candidate.kind, value)
 			if err != nil {
-				return nil, fmt.Errorf("parse %s: %w", candidate.name, err)
+				return nil, err
 			}
 			return &parsed, nil
 		}
@@ -468,7 +481,7 @@ func parseDeltaBaseChecksum(headers map[string]string) (*svn.Checksum, error) {
 }
 
 func verifyLoadChecksums(ctx context.Context, root fs.TxnRoot, nodePath string, headers map[string]string) error {
-	wantMD5, wantSHA1 := headers["Text-content-md5"], headers["Text-content-sha1"]
+	wantMD5, wantSHA1 := headers[dumpHeaderTextContentMD5], headers[dumpHeaderTextContentSHA]
 	if wantMD5 == "" && wantSHA1 == "" {
 		return nil
 	}
@@ -505,12 +518,14 @@ func verifyLoadChecksums(ctx context.Context, root fs.TxnRoot, nodePath string, 
 		writers = append(writers, sha1Hash)
 	}
 	if err := root.FileContents(ctx, nodePath, io.MultiWriter(writers...)); err != nil {
-		return fmt.Errorf("read loaded file %s: %w", nodePath, err)
+		return err
 	}
-	if md5Hash != nil && !bytes.Equal(md5Hash.Sum(nil), expectedMD5.Digest) {
+	var md5Buf [md5.Size]byte
+	if md5Hash != nil && !bytes.Equal(md5Hash.Sum(md5Buf[:0]), expectedMD5.Digest) {
 		return svn.NewError(svn.ErrChecksumMismatch, "text content for "+nodePath)
 	}
-	if sha1Hash != nil && !bytes.Equal(sha1Hash.Sum(nil), expectedSHA1.Digest) {
+	var sha1Buf [sha1.Size]byte
+	if sha1Hash != nil && !bytes.Equal(sha1Hash.Sum(sha1Buf[:0]), expectedSHA1.Digest) {
 		return svn.NewError(svn.ErrChecksumMismatch, "text content for "+nodePath)
 	}
 	return nil
@@ -613,8 +628,15 @@ func readDumpHeader(reader *bufio.Reader, headers map[string]string) (bool, erro
 }
 
 func readDumpRecord(reader *bufio.Reader) (dumpRecord, error) {
+	return readDumpRecordWithContext(context.Background(), reader)
+}
+
+func readDumpRecordWithContext(ctx context.Context, reader *bufio.Reader) (dumpRecord, error) {
 	headers := make(map[string]string)
 	for {
+		if err := ctx.Err(); err != nil {
+			return dumpRecord{}, err
+		}
 		done, err := readDumpHeader(reader, headers)
 		if err != nil {
 			return dumpRecord{}, err
@@ -623,14 +645,14 @@ func readDumpRecord(reader *bufio.Reader) (dumpRecord, error) {
 			break
 		}
 	}
-	length, err := dumpLength(headers, "Content-length")
+	length, err := dumpLength(headers, dumpHeaderContentLen)
 	if err != nil {
 		return dumpRecord{}, err
 	}
 	if length > maxDumpRecordBytes {
 		return dumpRecord{}, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("dump record exceeds %d bytes", maxDumpRecordBytes))
 	}
-	content, err := readDumpContent(reader, length)
+	content, err := readDumpContent(ctx, reader, length)
 	if err != nil {
 		return dumpRecord{}, err
 	}
@@ -640,19 +662,25 @@ func readDumpRecord(reader *bufio.Reader) (dumpRecord, error) {
 // readDumpContent grows allocations incrementally above initialDumpRecordAllocCap
 // so a truncated stream with a large Content-length header cannot force huge heap
 // allocations without supplying matching payload bytes.
-func readDumpContent(reader io.Reader, length int) ([]byte, error) {
+func readDumpContent(ctx context.Context, reader io.Reader, length int) ([]byte, error) {
 	if length == 0 {
 		return []byte{}, nil
 	}
 	if length <= initialDumpRecordAllocCap {
 		content := make([]byte, length)
 		if _, err := io.ReadFull(reader, content); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
 			return nil, svn.Wrap(svn.ErrIncompleteData, "dump content is truncated", err)
 		}
 		return content, nil
 	}
 	content := make([]byte, 0, initialDumpRecordAllocCap)
 	for len(content) < length {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if len(content) == cap(content) {
 			grown := make([]byte, len(content), min(2*cap(content), length))
 			copy(grown, content)
@@ -662,6 +690,9 @@ func readDumpContent(reader io.Reader, length int) ([]byte, error) {
 		n, err := io.ReadFull(reader, chunk)
 		content = content[:len(content)+n]
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
 			return nil, svn.Wrap(svn.ErrIncompleteData, "dump content is truncated", err)
 		}
 	}
@@ -704,9 +735,9 @@ func parseDumpProperties(data []byte, incremental bool, base svn.Props) (svn.Pro
 
 func parseDumpNodeKind(value string) svn.NodeKind {
 	switch value {
-	case "file":
+	case dumpKindFile:
 		return svn.NodeFile
-	case "dir":
+	case dumpKindDir:
 		return svn.NodeDir
 	default:
 		return svn.NodeUnknown
