@@ -148,6 +148,9 @@ func (h *l2pHeader) readPageTable(ctx context.Context, r *bufio.Reader, counts [
 		}
 		group := make([]l2pPage, 0, min(n, maxL2PInitialCap))
 		for i := range n {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			bytes, err := binary.ReadUvarint(r)
 			if err != nil || bytes == 0 || bytes > math.MaxInt64 || int64(bytes) > length-total {
 				return 0, corruptIndex("invalid L2P page size")
@@ -164,12 +167,15 @@ func (h *l2pHeader) readPageTable(ctx context.Context, r *bufio.Reader, counts [
 	return total, nil
 }
 
-func (h *l2pHeader) readPage(reader io.ReaderAt, p l2pPage) ([]int64, error) {
+func (h *l2pHeader) readPage(ctx context.Context, reader io.ReaderAt, p l2pPage) ([]int64, error) {
 	r := acquireRepBufReader(io.NewSectionReader(reader, p.offset, p.size))
 	defer releaseRepBufReader(r)
 	offsets := make([]int64, 0, min(maxL2PInitialCap, p.entries))
 	var offset int64
 	for range p.entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		delta, err := binary.ReadVarint(r)
 		if err != nil || delta < -offset || delta > h.footer.l2pOffset-offset {
 			return nil, corruptIndex("invalid L2P offset")
@@ -205,8 +211,8 @@ func (file *revisionFile) itemOffset(ctx context.Context, revision svn.Revnum, i
 	}
 	p := h.revisions[rev][page]
 	key := pageKey{h.generation, p.offset}
-	offsets, err := file.pages.getOrLoad(ctx, key, func(context.Context) ([]int64, int, error) {
-		loaded, readErr := h.readPage(file.reader, p)
+	offsets, err := file.pages.getOrLoad(ctx, key, func(loadCtx context.Context) ([]int64, int, error) {
+		loaded, readErr := h.readPage(loadCtx, file.reader, p)
 		if readErr != nil {
 			return nil, 0, readErr
 		}

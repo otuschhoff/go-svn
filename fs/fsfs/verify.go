@@ -107,7 +107,7 @@ func (h *l2pHeader) readLocations(ctx context.Context, reader io.ReaderAt) (map[
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			items, err := h.readPage(reader, p)
+			items, err := h.readPage(ctx, reader, p)
 			if err != nil {
 				return nil, err
 			}

@@ -137,7 +137,7 @@ func (filesystem *FS) revpropPath(revision svn.Revnum) (string, []string, error)
 	minimum := int64(0)
 	if filesystem.format.Number >= 6 {
 		var err error
-		minimum, err = readNumber(filepath.Join(filesystem.path, "db", "min-unpacked-rev"))
+		minimum, err = readMinUnpackedRev(filesystem.path, filesystem.format)
 		if err != nil {
 			return "", nil, err
 		}
@@ -395,39 +395,11 @@ func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (s
 	return properties, nil
 }
 
-func (filesystem *FS) tryLooseRevpropData(revision svn.Revnum) ([]byte, bool, error) {
-	if filesystem.format.Layout != LayoutSharded || filesystem.format.Number < 6 {
-		return nil, false, nil
-	}
-	if revision > 0 && revision < filesystem.MinUnpackedRevision() {
-		return nil, false, nil
-	}
-	shard := strconv.FormatInt(int64(revision)/filesystem.format.ShardSize, 10)
-	loosePath := filepath.Join(filesystem.path, "db", "revprops", shard, strconv.FormatInt(int64(revision), 10))
-	data, err := svnio.ReadFileLimit(loosePath, maxLooseRevpropBytes)
-	if err == nil {
-		return data, true, nil
-	}
-	if errors.Is(err, svnio.ErrFileTooLarge) {
-		return nil, false, svn.Wrap(svn.ErrFSCorrupt, fmt.Sprintf("%s: %s", svn.ErrFSCorrupt, err), err)
-	}
-	// If revision 0 is missing, or if a loose revision was concurrently packed,
-	// fall back to revpropPath to re-read db/min-unpacked-rev and retry.
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
-	}
-	return nil, false, svn.Wrap(svn.ErrFSNoSuchRevision, fmt.Sprintf("%s: %s", svn.ErrFSNoSuchRevision, err), err)
-}
-
 func (filesystem *FS) revisionPropData(ctx context.Context, revision svn.Revnum) ([]byte, error) {
-	if data, ok, err := filesystem.tryLooseRevpropData(revision); err != nil || ok {
-		return data, err
-	}
-	return filesystem.readRevpropWithRetry(ctx, revision)
-}
-
-func (filesystem *FS) readRevpropWithRetry(ctx context.Context, revision svn.Revnum) ([]byte, error) {
-	// A concurrent split may unlink the file selected by the previous manifest.
+	// Always consult revpropPath (which refreshes db/min-unpacked-rev) before
+	// reading a loose file: Apache publishes min-unpacked-rev before deleting
+	// loose shards, so interrupted cleanup can leave obsolete loose files behind.
+	// A concurrent split may also unlink the file selected by a previous manifest.
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err

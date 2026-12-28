@@ -830,7 +830,7 @@ func parseP2L(ctx context.Context, index []byte, fileSize int64, first svn.Revnu
 		return nil, corruptIndex("missing P2L index marker")
 	}
 	reader := varintReader{data: index[len("P2L-INDEX\n"):]}
-	pageSizes, indexedSize, err := reader.readP2LHeader(fileSize, first)
+	pageSizes, indexedSize, err := reader.readP2LHeader(ctx, fileSize, first)
 	if err != nil {
 		return nil, err
 	}
@@ -849,7 +849,7 @@ func parseP2L(ctx context.Context, index []byte, fileSize int64, first svn.Revnu
 		}
 		page := p2lPageReader{varintReader: varintReader{data: data[:encodedSize]}, revision: int64(first)}
 		var pageOrdered bool
-		entries, pageOrdered, err = page.readEntries(fileSize, indexedSize, entries)
+		entries, pageOrdered, err = page.readEntries(ctx, fileSize, indexedSize, entries)
 		if err != nil {
 			return nil, err
 		}
@@ -886,7 +886,7 @@ func sortAndDeduplicateP2L(entries []p2lEntry) ([]p2lEntry, error) {
 	return out, nil
 }
 
-func (reader *varintReader) readP2LHeader(fileSize int64, first svn.Revnum) ([]uint64, int64, error) {
+func (reader *varintReader) readP2LHeader(ctx context.Context, fileSize int64, first svn.Revnum) ([]uint64, int64, error) {
 	firstRevision, err := reader.unsigned()
 	if err != nil || first < 0 || firstRevision != uint64(first) {
 		return nil, 0, corruptIndex("invalid P2L first revision")
@@ -906,6 +906,9 @@ func (reader *varintReader) readP2LHeader(fileSize int64, first svn.Revnum) ([]u
 	}
 	pageSizes := make([]uint64, pageCount)
 	for page := range pageSizes {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, 0, ctxErr
+		}
 		pageSizes[page], err = reader.unsigned()
 		if err != nil {
 			return nil, 0, err
@@ -939,7 +942,7 @@ func appendP2LEntry(entries []p2lEntry, entry p2lEntry) ([]p2lEntry, bool, error
 	return append(entries, entry), entry.offset > last.offset, nil
 }
 
-func (page *p2lPageReader) readEntries(fileSize, indexedSize int64, entries []p2lEntry) ([]p2lEntry, bool, error) {
+func (page *p2lPageReader) readEntries(ctx context.Context, fileSize, indexedSize int64, entries []p2lEntry) ([]p2lEntry, bool, error) {
 	start, err := page.unsigned()
 	if err != nil || start > math.MaxInt64 || int64(start) > fileSize {
 		return nil, false, corruptIndex("invalid P2L item offset")
@@ -947,6 +950,9 @@ func (page *p2lPageReader) readEntries(fileSize, indexedSize int64, entries []p2
 	offset := int64(start)
 	ordered := true
 	for page.index < len(page.data) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
 		entry, readErr := page.readEntry(offset, indexedSize)
 		if readErr != nil {
 			return nil, false, readErr
