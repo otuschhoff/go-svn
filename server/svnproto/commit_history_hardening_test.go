@@ -53,9 +53,22 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 		t.Fatalf("unexpected NUL error message: %v", nulErr)
 	}
 
-	// Valid mergeinfo (including relative/canonicalizable paths per Apache issue #3547)
+	// Valid mergeinfo (including relative/canonicalizable paths, repeated paths
+	// with differing inheritance across lines, trailing comma directly before LF,
+	// MaxInt32, and 10-digit leading-zero revisions per Apache svn_mergeinfo_parse)
 	// and nil deletion values pass cleanly.
-	for _, valid := range []string{"", "/branches/b1:2-4\n", "trunk:1\n", "/trunk/:1\n", "//trunk: \v1,2\n"} {
+	for _, valid := range []string{
+		"",
+		"/branches/b1:2-4\n",
+		"trunk:1\n",
+		"/trunk/:1\n",
+		"//trunk: \v1,2\n",
+		"/trunk:1,\n",
+		"/trunk:1,\n/b:2",
+		"trunk:1-5\n/trunk:3-4*",
+		"/trunk:2147483647",
+		"/trunk:0000000001",
+	} {
 		if err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte(valid)); err != nil {
 			t.Fatalf("validateCommitNodeProp(valid %q) = %v", valid, err)
 		}
@@ -64,12 +77,26 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 		t.Fatalf("validateCommitNodeProp(delete nil) = %v", err)
 	}
 
-	// Repeated relative + absolute paths with conflicting inheritance fail with ErrMergeinfoParseError,
-	// and blank lines or spaces around commas are rejected matching Apache svn_mergeinfo_parse.
-	for _, invalid := range []string{"trunk:1-5\n/trunk:3-4*", "\n", "/trunk:1\n\n/b:2", "/trunk:1 ,2"} {
+	// Same-line inheritance conflicts, trailing comma at EOF or before CR, empty
+	// comma-only ranges, blank lines, spaces around commas, revisions > MaxInt32,
+	// and >10-digit revision tokens fail with ErrMergeinfoParseError.
+	for _, invalid := range []string{
+		"/trunk:1-5,3-4*",
+		"/trunk:1,",
+		"/trunk:,\n",
+		"/trunk:1,,\n",
+		"\n",
+		"/trunk:1\n\n/b:2",
+		"/trunk:1 ,2",
+		"/trunk:2147483648",
+		"/trunk:00000000001",
+	} {
 		if err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte(invalid)); !errors.Is(err, svn.ErrMergeinfoParseError) {
 			t.Fatalf("validateCommitNodeProp(invalid %q) = %v, want ErrMergeinfoParseError", invalid, err)
 		}
+	}
+	if err = validateCommitMergeinfo(ctx, "/trunk:1,\r\n"); !errors.Is(err, svn.ErrMergeinfoParseError) {
+		t.Fatalf("validateCommitMergeinfo(trailing comma before CR) = %v, want ErrMergeinfoParseError", err)
 	}
 
 	// Pre-canceled context returns unwrapped context.Canceled directly (Tier 1).
@@ -256,21 +283,41 @@ func TestSVNServeMergeinfoParityOracle(t *testing.T) {
 		t.Fatalf("unexpected svnserve output: %s", out)
 	}
 
-	// Relative merge-source path (trunk:1) is accepted by Apache svnserve.
-	relWire := "( 2 ( edit-pipeline svndiff1 absent-entries depth mergeinfo log-revprops ) 15:svn://localhost 10:SVN/1.15.0 ( ) ) " +
-		"( ANONYMOUS ( 0: ) ) " +
-		"( commit ( 4:test ( ) false ( ( 7:svn:log 4:test ) ) ) ) " +
-		"( open-root ( ( 0 ) 2:d0 ) ) " +
-		"( change-dir-prop ( 2:d0 13:svn:mergeinfo ( 7:trunk:1 ) ) ) " +
-		"( close-dir ( 2:d0 ) ) ( close-edit ( ) ) "
-	relCmd := exec.CommandContext(ctx, "svnserve", "-i", "-r", repoDir, "--config-file", confPath) //nolint:gosec // test-only invocation of local Apache svnserve binary
-	relCmd.Stdin = strings.NewReader(relWire)
-	relOut, relErr := relCmd.CombinedOutput()
-	if relErr != nil {
-		t.Fatalf("svnserve -i (relative mergeinfo): %v: %s", relErr, relOut)
-	}
-	if bytes.Contains(relOut, []byte("200020")) || !bytes.Contains(relOut, []byte("( 1 (")) {
-		t.Fatalf("Apache svnserve did not commit relative mergeinfo trunk:1: %s", relOut)
+	// Cross-check Apache svnserve parity for accepted and rejected edge cases:
+	// trailing comma before LF, repeated path with differing inheritance across lines,
+	// relative source path, trailing comma at EOF, and >MaxInt32 / >10-digit revisions.
+	for _, tc := range []struct {
+		name       string
+		value      string
+		wantReject bool
+	}{
+		{"relative_path", "trunk:1", false},
+		{"trailing_comma_before_lf", "/trunk:1,\n", false},
+		{"repeated_path_diff_inh", "trunk:1-5\n/trunk:3-4*", false},
+		{"trailing_comma_at_eof", "/trunk:1,", true},
+		{"rev_over_max_int32", "/trunk:2147483648", true},
+		{"rev_over_10_digits", "/trunk:00000000001", true},
+	} {
+		caseRepo := filepath.Join(t.TempDir(), tc.name)
+		if createOut, createErr := exec.CommandContext(ctx, "svnadmin", "create", caseRepo).CombinedOutput(); createErr != nil { //nolint:gosec // test-only invocation of local Apache svnadmin binary
+			t.Fatalf("svnadmin create (%s): %v: %s", tc.name, createErr, createOut)
+		}
+		caseWire := "( 2 ( edit-pipeline svndiff1 absent-entries depth mergeinfo log-revprops ) 15:svn://localhost 10:SVN/1.15.0 ( ) ) " +
+			"( ANONYMOUS ( 0: ) ) " +
+			"( commit ( 4:test ( ) false ( ( 7:svn:log 4:test ) ) ) ) " +
+			"( open-root ( ( 0 ) 2:d0 ) ) " +
+			"( change-dir-prop ( 2:d0 13:svn:mergeinfo ( " + strconv.Itoa(len(tc.value)) + ":" + tc.value + " ) ) ) " +
+			"( close-dir ( 2:d0 ) ) ( close-edit ( ) ) "
+		caseCmd := exec.CommandContext(ctx, "svnserve", "-i", "-r", caseRepo, "--config-file", confPath) //nolint:gosec // test-only invocation of local Apache svnserve binary
+		caseCmd.Stdin = strings.NewReader(caseWire)
+		caseOut, caseErr := caseCmd.CombinedOutput()
+		if caseErr != nil {
+			t.Fatalf("svnserve -i (%s): %v: %s", tc.name, caseErr, caseOut)
+		}
+		gotReject := bytes.Contains(caseOut, []byte("200020"))
+		if gotReject != tc.wantReject {
+			t.Fatalf("Apache svnserve (%s, %q): rejected=%v, want %v (out=%s)", tc.name, tc.value, gotReject, tc.wantReject, caseOut)
+		}
 	}
 }
 

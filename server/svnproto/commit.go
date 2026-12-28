@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"slices"
 	"strconv"
@@ -19,7 +20,6 @@ import (
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
-	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 // svnserve/serve.c (1.15.0): change_rev_prop, change_rev_prop2, do_change_rev_prop.
@@ -281,7 +281,10 @@ type (
 	}
 )
 
-const commitMergeinfoLeadingSpace = " \t\v\f"
+const (
+	commitMergeinfoLeadingSpace = " \t\v\f"
+	maxCommitMergeRevDigits     = 10 // svn_revnum_parse in libsvn_subr/types.c
+)
 
 type commitMergeRange struct {
 	start       int64
@@ -309,11 +312,11 @@ func validateCommitNodeProp(ctx context.Context, nodePath, name string, value []
 	return nil
 }
 
-// validateCommitMergeinfo validates svn:mergeinfo syntax per Apache Subversion's
-// libsvn_subr/mergeinfo.c (svn_mergeinfo_parse) without mutating the property
-// bytes. Ranges for repeated paths are accumulated and checked once in O(N log N)
-// with context cancellation so crafted multi-line payloads cannot trigger
-// quadratic merge churn on a server worker.
+// validateCommitMergeinfo validates svn:mergeinfo syntax per Apache Subversion
+// 1.15.0 libsvn_subr/mergeinfo.c (svn_mergeinfo_parse) without mutating the
+// property bytes. Each line is validated independently in O(K log K) using a
+// single reused scratch slice (matching Apache's per-line parse_revlist
+// conflict check before repeated-path merge) with context cancellation checks.
 func validateCommitMergeinfo(ctx context.Context, value string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -321,36 +324,45 @@ func validateCommitMergeinfo(ctx context.Context, value string) error {
 	if value == "" {
 		return nil
 	}
-	if trimmed, hadLF := strings.CutSuffix(value, "\n"); hadLF && trimmed != "" && trimmed != "\r" {
-		value = trimmed
-	}
-	byPath := make(map[string][]commitMergeRange)
-	for line := range strings.SplitSeq(value, "\n") {
+	var ranges []commitMergeRange
+	for rest := value; ; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		line, after, hadLF := strings.Cut(rest, "\n")
+		if err := validateCommitMergeinfoLine(ctx, line, hadLF, &ranges); err != nil {
+			return err
+		}
+		if !hadLF || after == "" {
+			return nil
+		}
+		rest = after
+	}
+}
+
+func validateCommitMergeinfoLine(ctx context.Context, line string, hadLF bool, ranges *[]commitMergeRange) error {
+	// libsvn_subr/mergeinfo.c:579-621 permits a trailing comma immediately before
+	// LF (e.g. "/trunk:1,\n"), while rejecting trailing commas at EOF or before CR.
+	trailingCommaBeforeLF := hadLF && strings.HasSuffix(line, ",")
+	if trailingCommaBeforeLF {
+		line = line[:len(line)-1]
+	} else {
 		line = strings.TrimSuffix(line, "\r")
-		sep := strings.LastIndexByte(line, ':')
-		if sep < 0 {
-			return svn.NewError(svn.ErrMergeinfoParseError, "Pathname not terminated by ':'")
-		}
-		rawPath, rawRanges := line[:sep], line[sep+1:]
-		if !utf8.ValidString(rawPath) || strings.IndexByte(rawPath, 0) >= 0 {
-			return svn.NewError(svn.ErrMergeinfoParseError, "invalid mergeinfo path")
-		}
-		canon := svnpath.FspathCanonicalize(rawPath)
-		updated, err := appendCommitRangelist(ctx, byPath[canon], rawRanges)
-		if err != nil {
-			return err
-		}
-		byPath[canon] = updated
 	}
-	for _, ranges := range byPath {
-		if err := checkCommitMergeinfoConflicts(ctx, ranges); err != nil {
-			return err
-		}
+	sep := strings.LastIndexByte(line, ':')
+	if sep < 0 {
+		return svn.NewError(svn.ErrMergeinfoParseError, "Pathname not terminated by ':'")
 	}
-	return nil
+	rawPath, rawRanges := line[:sep], line[sep+1:]
+	if !utf8.ValidString(rawPath) || strings.IndexByte(rawPath, 0) >= 0 {
+		return svn.NewError(svn.ErrMergeinfoParseError, "invalid mergeinfo path")
+	}
+	parsed, err := appendCommitRangelist(ctx, (*ranges)[:0], rawRanges)
+	if err != nil {
+		return err
+	}
+	*ranges = parsed
+	return checkCommitMergeinfoConflicts(ctx, parsed)
 }
 
 func appendCommitRangelist(ctx context.Context, dst []commitMergeRange, value string) ([]commitMergeRange, error) {
@@ -384,12 +396,14 @@ func appendCommitRangelist(ctx context.Context, dst []commitMergeRange, value st
 	return dst, nil
 }
 
+// parseCommitMergeRev enforces Apache libsvn_subr/types.c:svn_revnum_parse limits:
+// positive decimal revision numbers of at most 10 digits and <= math.MaxInt32.
 func parseCommitMergeRev(field string) (int64, error) {
-	if field == "" || field[0] < '0' || field[0] > '9' {
+	if field == "" || len(field) > maxCommitMergeRevDigits || field[0] < '0' || field[0] > '9' {
 		return 0, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Could not parse mergeinfo string '%s'", field))
 	}
 	n, err := strconv.ParseInt(field, 10, 64)
-	if err != nil || n <= 0 {
+	if err != nil || n <= 0 || n > math.MaxInt32 {
 		return 0, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Could not parse mergeinfo string '%s'", field))
 	}
 	return n, nil
