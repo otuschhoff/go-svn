@@ -1,4 +1,35 @@
-// Package repos implements the Subversion repository coordination layer,
-// including commit transactions, repository hooks, authz history filtering,
-// and dump/load streams.
+// Package repos implements the Apache Subversion repository coordination layer
+// (ported from subversion/libsvn_repos 1.15.0), sitting between storage
+// backends (fs / fsfs) and protocol or client layers (ra/ralocal, server/dav,
+// server/svnproto, svnsync).
+//
+// # Repository Views and Concurrency
+//
+// [Open], [OpenWithCache], [OpenWithOptions], and [Create] open a [Repository]
+// backed by an [fs.FS]. Derived configuration methods ([Repository.WithUser],
+// [Repository.WithHookRunner], [Repository.WithHooksEnv],
+// [Repository.WithClientCapabilities], [Repository.WithRevpropHooks], and
+// [Repository.WithHistoryAuthz]) return lightweight value-copied views that
+// share the underlying filesystem handle without mutating existing views, so
+// concurrent requests can safely attach per-request identities and authz
+// callbacks.
+//
+// # Subsystems and Invariants
+//
+//   - Commits and properties: [Repository.BeginTxnForCommit],
+//     [Repository.OpenTxn], [Repository.GetCommitEditor], [Repository.CommitTxn],
+//     and [ValidateWriteProp] enforce Subversion property syntax/UTF-8/LF rules,
+//     out-of-date checks, copy-source authorization (including root "/" child
+//     traversal), ephemeral svn:txn-* stripping, and start/pre/post-commit hooks.
+//   - Locks: [Repository.Lock], [Repository.Unlock], [Repository.LockMany], and
+//     [Repository.UnlockMany] run per-path pre-lock/pre-unlock hooks (honoring
+//     hook-supplied lock tokens) and coalesce post-lock/post-unlock invocations.
+//   - History, replay, and update reporter: [Repository.Log],
+//     [Repository.GetLocations], [Repository.GetLocationSegments],
+//     [Repository.GetDeletedRev], [Repository.Replay], and
+//     [Repository.BeginReport] implement authz-filtered history walks and
+//     spill-backed working-copy state reconciliation.
+//   - Dump and load streams: [Dump] and [Load] serialize and apply Subversion
+//     dumpstream versions 1, 2, and 3 (fulltext and svndiff deltas) with MD5
+//     and SHA-1 verification.
 package repos

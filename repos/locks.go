@@ -19,6 +19,10 @@ const (
 	minPrintableASCII byte = 0x20
 	asciiDEL          byte = 0x7f
 	opaqueLockScheme       = "opaquelocktoken:"
+	lockActionLock         = "lock"
+	lockActionUnlock       = "unlock"
+	hookFlagFalse          = "0"
+	hookFlagTrue           = "1"
 )
 
 // libsvn_fs/fs-loader.c: svn_fs_lock_many. Printable ASCII is XML-safe.
@@ -41,21 +45,36 @@ type lockTarget struct {
 
 // Lock acquires a file lock, replacing an existing lock only if steal is true.
 func (repository *Repository) Lock(ctx context.Context, nodePath, token, owner, comment string, expiration time.Time, steal bool) (*svn.Lock, error) {
+	if repository == nil || repository.fs == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if invalidEditPath(nodePath) {
+		return nil, svn.ErrFSPathSyntax
+	}
 	var lock *svn.Lock
-	target := lockTarget{path: "/" + strings.TrimPrefix(nodePath, "/"), token: token, revision: svn.InvalidRevnum}
-	err := repository.changeLocks(ctx, []lockTarget{target}, owner, comment, expiration, false, steal, false, func(_ string, l *svn.Lock, err error) error { lock = l; return err })
+	target := lockTarget{path: cleanCommitPath(nodePath), token: token, revision: svn.InvalidRevnum}
+	err := repository.changeLocks(nonNilCoreCtx(ctx), []lockTarget{target}, owner, comment, expiration, false, steal, false, func(_ string, l *svn.Lock, err error) error { lock = l; return err })
 	return lock, err
 }
 
 // Unlock releases the file lock identified by token, or breaks it when requested.
 func (repository *Repository) Unlock(ctx context.Context, nodePath, token string, breakLock bool) error {
-	target := lockTarget{path: "/" + strings.TrimPrefix(nodePath, "/"), token: token}
-	return repository.changeLocks(ctx, []lockTarget{target}, "", "", time.Time{}, true, breakLock, false, nil)
+	if repository == nil || repository.fs == nil {
+		return svn.ErrIncorrectParams
+	}
+	if invalidEditPath(nodePath) {
+		return svn.ErrFSPathSyntax
+	}
+	target := lockTarget{path: cleanCommitPath(nodePath), token: token}
+	return repository.changeLocks(nonNilCoreCtx(ctx), []lockTarget{target}, "", "", time.Time{}, true, breakLock, false, nil)
 }
 
 // LockMany locks files relative to base. WithUser overrides owner. The callback
 // receives per-path results before the single post-lock hook runs.
 func (repository *Repository) LockMany(ctx context.Context, base string, revisions map[string]svn.Revnum, owner, comment string, steal bool, callback ra.LockCallback) error {
+	if repository == nil || repository.fs == nil {
+		return svn.ErrIncorrectParams
+	}
 	if invalidEditPath(base) {
 		return svn.ErrFSPathSyntax
 	}
@@ -66,12 +85,15 @@ func (repository *Repository) LockMany(ctx context.Context, base string, revisio
 		}
 		targets = append(targets, lockTarget{name, path.Join("/", base, name), fsaccess.NewLockToken(), revisions[name]})
 	}
-	return repository.changeLocks(ctx, targets, owner, comment, time.Time{}, false, steal, true, callback)
+	return repository.changeLocks(nonNilCoreCtx(ctx), targets, owner, comment, time.Time{}, false, steal, true, callback)
 }
 
 // UnlockMany unlocks paths relative to base, reporting post-unlock failure
 // separately from the per-path callback results.
 func (repository *Repository) UnlockMany(ctx context.Context, base string, tokens map[string]string, breakLock bool, callback ra.LockCallback) error {
+	if repository == nil || repository.fs == nil {
+		return svn.ErrIncorrectParams
+	}
 	if invalidEditPath(base) {
 		return svn.ErrFSPathSyntax
 	}
@@ -82,7 +104,7 @@ func (repository *Repository) UnlockMany(ctx context.Context, base string, token
 		}
 		targets = append(targets, lockTarget{name: name, path: path.Join("/", base, name), token: tokens[name]})
 	}
-	return repository.changeLocks(ctx, targets, "", "", time.Time{}, true, breakLock, false, callback)
+	return repository.changeLocks(nonNilCoreCtx(ctx), targets, "", "", time.Time{}, true, breakLock, false, callback)
 }
 
 // Ported from libsvn_repos/fs-wrap.c: svn_repos_fs_{lock,unlock}_many.
@@ -97,12 +119,12 @@ func (repository *Repository) changeLocks(ctx context.Context, targets []lockTar
 	if user == "" && (!unlock || (repository.user != nil && !force)) {
 		return svn.ErrFSNoUser
 	}
-	action, flag := "lock", "0"
+	action, flag := lockActionLock, hookFlagFalse
 	if unlock {
-		action = "unlock"
+		action = lockActionUnlock
 	}
 	if force {
-		flag = "1"
+		flag = hookFlagTrue
 	}
 	batch := lockBatch{repo: repository, user: user, comment: comment, action: action, unlock: unlock, callback: callback}
 	ready := batch.prepare(ctx, targets, flag)

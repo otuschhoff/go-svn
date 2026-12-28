@@ -80,9 +80,17 @@ func (options *CommitOptions) checkAuthz(ctx context.Context, name string, write
 }
 
 const (
-	txnPropPrefix   = "svn:txn-"
-	wcPropPrefix    = "svn:wc:"
-	entryPropPrefix = "svn:entry:"
+	txnPropPrefix       = "svn:txn-"
+	wcPropPrefix        = "svn:wc:"
+	entryPropPrefix     = "svn:entry:"
+	svnPropPrefix       = "svn:"
+	commitHookStart     = "start-commit"
+	commitHookPre       = "pre-commit"
+	commitHookPost      = "post-commit"
+	hookLockStdinHeader = "LOCK-TOKENS:\n"
+	hookLockUnsafeASCII = " \"<>\\^`{|}"
+	upperHexDigits      = "0123456789ABCDEF"
+	hookLockEntrySlack  = 8
 )
 
 // ValidateWriteProp checks client properties (libsvn_repos/fs-wrap.c:206-263).
@@ -90,7 +98,7 @@ func ValidateWriteProp(name string, value []byte) error {
 	if name == "" || strings.ContainsRune(name, 0) {
 		return svn.ErrIncorrectParams
 	}
-	if value == nil || !strings.HasPrefix(name, "svn:") {
+	if value == nil || !strings.HasPrefix(name, svnPropPrefix) {
 		return nil
 	}
 	if strings.HasPrefix(name, wcPropPrefix) || strings.HasPrefix(name, entryPropPrefix) {
@@ -136,6 +144,7 @@ func (repository *Repository) BeginTxnForCommit(ctx context.Context, options Com
 	if repository == nil || repository.fs == nil {
 		return nil, svn.ErrIncorrectParams
 	}
+	ctx = nonNilCoreCtx(ctx)
 	if err := options.checkAuthz(ctx, "", true, false); err != nil {
 		return nil, err
 	}
@@ -155,7 +164,7 @@ func (repository *Repository) BeginTxnForCommit(ctx context.Context, options Com
 		}
 	}
 	author := string(options.Properties[svnprops.Author])
-	if _, err := repository.RunHook(ctx, "start-commit", []string{repository.path, author, repository.capabilities, transaction.Name()}, nil); err != nil {
+	if _, err := repository.RunHook(ctx, commitHookStart, []string{repository.path, author, repository.capabilities, transaction.Name()}, nil); err != nil {
 		_ = transaction.Abort(withoutCancel(ctx))
 		return nil, err
 	}
@@ -171,7 +180,7 @@ func (repository *Repository) OpenTxn(ctx context.Context, name string) (fs.Txn,
 	if !ok {
 		return nil, svn.ErrUnsupportedFeature
 	}
-	return opener.OpenTxn(ctx, name)
+	return opener.OpenTxn(nonNilCoreCtx(ctx), name)
 }
 
 // GetCommitEditor opens a transaction at HEAD. CloseEdit commits the changes;
@@ -180,6 +189,7 @@ func (repository *Repository) GetCommitEditor(ctx context.Context, options Commi
 	if repository == nil || repository.fs == nil {
 		return nil, svn.ErrIncorrectParams
 	}
+	ctx = nonNilCoreCtx(ctx)
 	if invalidEditPath(options.BasePath) {
 		return nil, svn.ErrFSPathSyntax
 	}
@@ -204,6 +214,9 @@ func (repository *Repository) GetCommitEditor(ctx context.Context, options Commi
 func (*commitEditor) SetTargetRevision(context.Context, svn.Revnum) error { return nil }
 
 func (editor *commitEditor) OpenRoot(_ context.Context, revision svn.Revnum) (delta.DirEditor, error) {
+	if editor == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	// An omitted open-root revision means this transaction's HEAD, not a later commit.
 	if revision == svn.InvalidRevnum {
 		revision = editor.base
@@ -222,24 +235,47 @@ func lockTokenContent(tokens map[string]string) []byte {
 	if len(tokens) == 0 {
 		return nil
 	}
-	var buf bytes.Buffer
-	buf.WriteString("LOCK-TOKENS:\n")
-	for _, name := range slices.Sorted(maps.Keys(tokens)) {
-		for i := 0; i < len(name); i++ {
-			c := name[i]
-			if strings.IndexByte(" \"<>\\^`{|}", c) >= 0 {
-				fmt.Fprintf(&buf, "%%%02X", c)
-			} else {
-				buf.WriteByte(c)
-			}
-		}
-		fmt.Fprintf(&buf, "|%s\n", tokens[name])
+	capHint := len(hookLockStdinHeader) + 1
+	for name, tok := range tokens {
+		capHint += len(name) + len(tok) + hookLockEntrySlack
 	}
-	buf.WriteByte('\n')
-	return buf.Bytes()
+	out := make([]byte, 0, capHint)
+	out = append(out, hookLockStdinHeader...)
+	if len(tokens) == 1 {
+		for name, tok := range tokens {
+			out = appendEscapedLockEntry(out, name, tok)
+		}
+		return append(out, '\n')
+	}
+	names := make([]string, 0, len(tokens))
+	for name := range tokens {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		out = appendEscapedLockEntry(out, name, tokens[name])
+	}
+	return append(out, '\n')
+}
+
+func appendEscapedLockEntry(out []byte, name, tok string) []byte {
+	for i := range len(name) {
+		c := name[i]
+		if strings.IndexByte(hookLockUnsafeASCII, c) >= 0 {
+			out = append(out, '%', upperHexDigits[c>>4], upperHexDigits[c&0x0f])
+		} else {
+			out = append(out, c)
+		}
+	}
+	out = append(out, '|')
+	out = append(out, tok...)
+	return append(out, '\n')
 }
 
 func (editor *commitEditor) CloseEdit(ctx context.Context) error {
+	if editor == nil {
+		return svn.ErrIncorrectParams
+	}
 	if editor.done {
 		return svn.NewError(svn.ErrIncorrectParams, "commit editor complete")
 	}
@@ -287,9 +323,10 @@ func cleanupFailedCommit(ctx context.Context, txn fs.Txn, props svn.Props, commi
 // are warnings on the returned info, never a reason to retry the commit.
 // libsvn_repos/fs-wrap.c:48-126, mod_dav_svn/version.c:1512-1546.
 func (repository *Repository) CommitTxn(ctx context.Context, txn fs.Txn, options CommitOptions) (*ra.CommitInfo, error) {
-	if repository == nil || repository.fs == nil || txn == nil {
+	if repository == nil || repository.fs == nil || isNilCoreArg(txn) {
 		return nil, svn.ErrIncorrectParams
 	}
+	ctx = nonNilCoreCtx(ctx)
 	// A stale MERGE must not run hooks or abort the newer writer's transaction.
 	if _, err := txn.Root(ctx); err != nil {
 		return nil, err
@@ -297,7 +334,7 @@ func (repository *Repository) CommitTxn(ctx context.Context, txn fs.Txn, options
 	if repository.user != nil && *repository.user == "" {
 		options.LockTokens = nil
 	}
-	if _, err := repository.RunHook(ctx, "pre-commit", []string{repository.path, txn.Name()}, lockTokenContent(options.LockTokens)); err != nil {
+	if _, err := repository.RunHook(ctx, commitHookPre, []string{repository.path, txn.Name()}, lockTokenContent(options.LockTokens)); err != nil {
 		// libsvn_fs_fs/transaction.c:1453-1495: abort purges by ID, including edits made while the hook ran.
 		_ = txn.Abort(withoutCancel(ctx))
 		return nil, err
@@ -317,7 +354,7 @@ func (repository *Repository) CommitTxn(ctx context.Context, txn fs.Txn, options
 		return nil, fsErr
 	}
 	postCtx, cancelPost := postHookContext(ctx)
-	_, postCommitErr := repository.RunHook(postCtx, "post-commit", []string{repository.path, strconv.FormatInt(int64(revision), 10), txn.Name()}, nil)
+	_, postCommitErr := repository.RunHook(postCtx, commitHookPost, []string{repository.path, strconv.FormatInt(int64(revision), 10), txn.Name()}, nil)
 	cancelPost()
 
 	properties, err := repository.RevisionProps(withoutCancel(ctx), revision)
@@ -343,11 +380,11 @@ func (repository *Repository) CommitTxn(ctx context.Context, txn fs.Txn, options
 }
 
 func (editor *commitEditor) AbortEdit(ctx context.Context) error {
-	if editor.done {
+	if editor == nil || editor.done {
 		return nil
 	}
 	editor.done = true
-	return editor.transaction.Abort(ctx)
+	return editor.transaction.Abort(nonNilCoreCtx(ctx))
 }
 
 func (directory *commitDir) DeleteEntry(ctx context.Context, name string, revision svn.Revnum) error {
@@ -587,7 +624,8 @@ func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error
 	if err := file.editor.root.FileContents(ctx, file.nodePath, digest); err != nil {
 		return err
 	}
-	if !bytes.Equal(digest.Sum(nil), checksum.Digest) {
+	var sumBuf [sha1.Size]byte
+	if !bytes.Equal(digest.Sum(sumBuf[:0]), checksum.Digest) {
 		return svn.NewError(svn.ErrChecksumMismatch, "result checksum")
 	}
 	return nil
