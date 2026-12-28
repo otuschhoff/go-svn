@@ -2,6 +2,7 @@ package dav
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/hex"
@@ -59,19 +60,20 @@ func (q *request) decodeProperties(v any) error {
 	if bodyReader == nil {
 		bodyReader = http.NoBody
 	}
-	body, err := io.ReadAll(io.LimitReader(bodyReader, maxDAVPropXMLBytes+1))
-	if err != nil {
+	buf := acquireBuffer()
+	defer releaseBuffer(buf)
+	if _, err := buf.ReadFrom(io.LimitReader(bodyReader, maxDAVPropXMLBytes+1)); err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			// writeError maps *http.MaxBytesError to 413 Request Entity Too Large.
-			return err
+			return fmt.Errorf("read dav property xml: %w", err)
 		}
 		return svn.ErrIncorrectParams
 	}
-	if len(body) > maxDAVPropXMLBytes {
+	if buf.Len() > maxDAVPropXMLBytes {
 		return httpError(http.StatusRequestEntityTooLarge)
 	}
 
-	return decodeXML(davxml.PropertyDecoder(body), v)
+	return decodeXML(davxml.PropertyDecoder(buf.Bytes()), v)
 }
 
 func (q *request) propfind() error {
@@ -237,13 +239,19 @@ func etag(d *svn.Dirent, name string) string {
 
 // httpd escapes the response URI with lowercase hex, unlike SVN's checked-in href.
 func publicURI(name string) string {
-	s := []byte(uri(name))
-	for i := 0; i+2 < len(s); i++ {
+	enc := uri(name)
+	pct := strings.IndexByte(enc, '%')
+	if pct < 0 {
+		return enc
+	}
+	s := []byte(enc)
+	for i := pct; i+2 < len(s); i++ {
 		if s[i] == '%' {
-			for j := i + 1; j <= i+2; j++ {
-				if s[j] >= 'A' && s[j] <= 'F' {
-					s[j] += 'a' - 'A'
-				}
+			if s[i+1] >= 'A' && s[i+1] <= 'F' {
+				s[i+1] += 'a' - 'A'
+			}
+			if s[i+2] >= 'A' && s[i+2] <= 'F' {
+				s[i+2] += 'a' - 'A'
 			}
 			i += 2
 		}
@@ -478,6 +486,13 @@ func (q *request) measureAndHashTxnFile(pc *propCollector, p string) error {
 	if !wantLen && !wantMD5 && !wantSHA1 {
 		return nil
 	}
+	if !wantLen {
+		if summer, ok := q.tree.(interface {
+			FileChecksum(context.Context, string, svn.ChecksumKind) (*svn.Checksum, error)
+		}); ok {
+			return recordStoredTxnChecksums(q.ctx, summer, pc, p, wantMD5, wantSHA1)
+		}
+	}
 	var n byteCount
 	writers := make([]io.Writer, 0, 3)
 	writers = append(writers, &n)
@@ -501,6 +516,36 @@ func (q *request) measureAndHashTxnFile(pc *propCollector, p string) error {
 	if sha != nil {
 		var shaBuf [sha1.Size]byte
 		pc.vendor("sha1-checksum", hex.EncodeToString(sha.Sum(shaBuf[:0])))
+	}
+	return nil
+}
+
+func recordStoredTxnChecksums(
+	ctx context.Context,
+	summer interface {
+		FileChecksum(context.Context, string, svn.ChecksumKind) (*svn.Checksum, error)
+	},
+	pc *propCollector,
+	p string,
+	wantMD5, wantSHA1 bool,
+) error {
+	if wantMD5 {
+		sum, err := summer.FileChecksum(ctx, p, svn.ChecksumMD5)
+		if err != nil {
+			return err
+		}
+		if sum != nil {
+			pc.vendor("md5-checksum", sum.Hex())
+		}
+	}
+	if wantSHA1 {
+		sum, err := summer.FileChecksum(ctx, p, svn.ChecksumSHA1)
+		if err != nil {
+			return err
+		}
+		if sum != nil {
+			pc.vendor("sha1-checksum", sum.Hex())
+		}
 	}
 	return nil
 }

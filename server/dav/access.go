@@ -88,12 +88,19 @@ func (a *AccessPolicy) member(user string) bool {
 }
 
 func (a *AccessPolicy) username(user string) string {
-	if a != nil && a.Lowercase {
-		// apr_tolower operates on bytes, not Unicode (mod_authz_svn.c:540-565).
+	if a == nil || !a.Lowercase {
+		return user
+	}
+	// apr_tolower operates on bytes, not Unicode (mod_authz_svn.c:540-565).
+	// Return user without allocating when no ASCII uppercase byte is present.
+	for i := range len(user) {
+		if user[i] < 'A' || user[i] > 'Z' {
+			continue
+		}
 		b := []byte(user)
-		for i, c := range b {
-			if c >= 'A' && c <= 'Z' {
-				b[i] += 'a' - 'A'
+		for j := i; j < len(b); j++ {
+			if b[j] >= 'A' && b[j] <= 'Z' {
+				b[j] += 'a' - 'A'
 			}
 		}
 		return string(b)

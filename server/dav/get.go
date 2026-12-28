@@ -120,18 +120,11 @@ func (q *request) fulltext(a resource) *io.PipeReader {
 }
 
 func (q *request) sendDelta(base resource, w delta.WindowHandler) error {
-	srcInfo, e := q.Stat(q.ctx, base.name, base.rev)
-	if e != nil {
-		return e
-	}
-	if srcInfo == nil || srcInfo.Kind != svn.NodeFile {
-		return svn.ErrFSNotFound
-	}
 	src := q.fulltext(base)
 	defer func() { _ = src.Close() }()
 	dst := q.fulltext(q.resource)
 	defer func() { _ = dst.Close() }()
-	_, e = delta.SendStream(src, dst, w)
+	_, e := delta.SendStream(src, dst, w)
 	return e
 }
 
@@ -699,20 +692,33 @@ func (q *request) getDelta(base string) (bool, error) {
 	if a.kind != "ver" && a.kind != "rvr" && a.kind != "bc" {
 		return false, nil
 	}
+	srcInfo, err := q.Stat(q.ctx, a.name, a.rev)
+	if err != nil {
+		return false, err
+	}
+	if srcInfo == nil || srcInfo.Kind != svn.NodeFile {
+		return false, svn.ErrFSNotFound
+	}
 	var out io.Writer = q
-	if q.r.Method == "HEAD" {
+	if q.r.Method == http.MethodHead {
 		out = io.Discard
 	}
 	buf := acquireReportWriter(out)
 	defer releaseReportWriter(buf)
 	h := q.w.Header()
-	h.Set("Content-Type", davxml.Svndiff)
-	h.Set("Vary", davxml.DeltaBase)
+	h.Set(httpHeaderContentType, davxml.Svndiff)
+	h.Set(httpHeaderVary, davxml.DeltaBase)
 	h.Set(davxml.DeltaBase, base)
 	if err = q.sendDelta(a, delta.NewSvndiffWriter(buf, q.diffVersion(), zlib.DefaultCompression)); err != nil {
 		return false, err
 	}
-	return true, buf.Flush()
+	if err = buf.Flush(); err != nil {
+		return false, err
+	}
+	if q.r.Method == http.MethodHead {
+		q.w.WriteHeader(http.StatusOK)
+	}
+	return true, nil
 }
 
 func (q *request) contentType(props svn.Props, svnClient bool) string {
@@ -739,11 +745,12 @@ func (q *request) getFile(d *svn.Dirent, props svn.Props, expand bool) error {
 		return q.getExpanded(d, spec)
 	}
 	h.Set(httpHeaderContentLength, strconv.FormatInt(d.Size, 10))
-	if q.r.Method == http.MethodHead {
-		return nil
-	}
 	if strings.HasPrefix(typ, "text/") {
 		h.Set(httpHeaderVary, httpEncodingAccept)
+	}
+	if q.r.Method == http.MethodHead {
+		q.w.WriteHeader(http.StatusOK)
+		return nil
 	}
 	_, _, e := q.GetFile(q.ctx, q.name, q.rev, q, false)
 	return e
@@ -751,6 +758,7 @@ func (q *request) getFile(d *svn.Dirent, props svn.Props, expand bool) error {
 
 func (q *request) getExpanded(d *svn.Dirent, spec string) error {
 	if q.r.Method == http.MethodHead {
+		q.w.WriteHeader(http.StatusOK)
 		return nil
 	}
 	scheme := "http"

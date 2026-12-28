@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -275,9 +276,21 @@ func (rt *responseTracker) Unwrap() http.ResponseWriter {
 	return rt.ResponseWriter
 }
 
+func isNilResponseWriter(w http.ResponseWriter) bool {
+	if w == nil {
+		return true
+	}
+	switch rv := reflect.ValueOf(w); rv.Kind() { //nolint:exhaustive // only nillable reflect.Kind values can wrap a typed nil
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // ServeHTTP opens a separate authenticated RA session for each request.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if w == nil {
+	if isNilResponseWriter(w) {
 		return
 	}
 	if h == nil {
