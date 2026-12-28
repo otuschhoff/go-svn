@@ -232,7 +232,7 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 	compress := filesystem.config.CompressPackedRevProps
 	ends := packEnds(values, changed, filesystem.config.RevPropPackSize)
 	if len(ends) == 1 {
-		encoded, err := encodeRevpropPack(start, values, compress)
+		encoded, err := encodeRevpropPack(start, values, compress, maxPackedRevpropExpansionFactor)
 		if err != nil {
 			return err
 		}
@@ -258,7 +258,7 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 		if slices.Contains(manifest, file) {
 			return svn.ErrFSCorruptRevpropManifest
 		}
-		encoded, encodeErr := encodeRevpropPack(first, values[from:end], compress)
+		encoded, encodeErr := encodeRevpropPack(first, values[from:end], compress, maxPackedRevpropExpansionFactor)
 		if encodeErr != nil {
 			return encodeErr
 		}
@@ -293,10 +293,12 @@ func (filesystem *FS) revpropManifestOffset(manifest []string, old string, start
 
 // encodeRevpropPack encodes a revprop pack container, optionally applying zlib
 // compression per libsvn_fs_fs/revprops.c and libsvn_subr/compress_zlib.c:
-// payloads shorter than minCompressedRevpropBytes or whose compressed representation
-// is not strictly smaller than the uncompressed container are stored uncompressed
-// so decodePackedString's len(payload) == origLen check remains unambiguous.
-func encodeRevpropPack(start int64, values [][]byte, compress bool) ([]byte, error) {
+// payloads shorter than minCompressedRevpropBytes, whose compressed representation
+// is not strictly smaller than the uncompressed container, or whose expansion
+// ratio would exceed maxExpansion (decodePackedString's limit) are stored
+// uncompressed so roundtrip reads never fail and len(payload) == origLen
+// remains unambiguous.
+func encodeRevpropPack(start int64, values [][]byte, compress bool, maxExpansion uint64) ([]byte, error) {
 	var result bytes.Buffer
 	result.Write(strconv.AppendInt(result.AvailableBuffer(), start, 10))
 	result.WriteByte('\n')
@@ -312,12 +314,13 @@ func encodeRevpropPack(start int64, values [][]byte, compress bool) ([]byte, err
 	}
 	data := result.Bytes()
 	prefix := encodePackedUint(uint64(len(data)))
-	if compress && len(data) >= minCompressedRevpropBytes {
+	if compress && len(data) >= minCompressedRevpropBytes && maxExpansion > 0 {
 		compressed, err := deflatePackedRevprops(data)
 		if err != nil {
 			return nil, err
 		}
-		if len(compressed) < len(data) {
+		encodedLen := uint64(len(prefix)) + uint64(len(compressed))
+		if len(compressed) < len(data) && (uint64(len(data))-1)/maxExpansion < encodedLen {
 			out := make([]byte, 0, len(prefix)+len(compressed))
 			out = append(out, prefix...)
 			return append(out, compressed...), nil

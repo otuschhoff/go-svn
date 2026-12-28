@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,14 +32,15 @@ func TestCompressPackedRevPropsConformityAndUnpackedFallback(t *testing.T) {
 	ctx := t.Context()
 
 	// 1. Unit check on encodeRevpropPack: compressible payloads shrink with zlib,
-	// whereas incompressible payloads fall back to uncompressed framing so
-	// len(payload) == origLen is never violated.
+	// whereas incompressible payloads and payloads whose compressed ratio exceeds
+	// maxExpansion fall back to uncompressed framing so len(payload) == origLen
+	// and decodePackedString's expansion guard are never violated.
 	compressible := [][]byte{bytes.Repeat([]byte("K 7\nsvn:log\nV 40\nrepeated-log-text-for-zlib\nEND\n"), 20)}
-	packedComp, err := encodeRevpropPack(1, compressible, true)
+	packedComp, err := encodeRevpropPack(1, compressible, true, maxPackedRevpropExpansionFactor)
 	if err != nil {
 		t.Fatal(err)
 	}
-	packedRaw, err := encodeRevpropPack(1, compressible, false)
+	packedRaw, err := encodeRevpropPack(1, compressible, false, maxPackedRevpropExpansionFactor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,11 +56,26 @@ func TestCompressPackedRevPropsConformityAndUnpackedFallback(t *testing.T) {
 		t.Fatalf("parseRevpropPack(compressed) = (%d, %d, %v)", start, len(vals), err)
 	}
 
+	// When compression exceeds maxExpansion, encodeRevpropPack must fall back to
+	// raw framing (identical to compress=false) so decodePackedString succeeds.
+	packedCapped, err := encodeRevpropPack(1, compressible, true, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(packedCapped, packedRaw) {
+		t.Fatalf("expected raw fallback when ratio exceeds maxExpansion: got %d bytes, want %d", len(packedCapped), len(packedRaw))
+	}
+	if decodedCapped, decErr := decodePackedString(packedCapped); decErr != nil {
+		t.Fatalf("decodePackedString(expansion-capped fallback) = %v", decErr)
+	} else if _, cappedVals, parseErr := parseRevpropPack(decodedCapped, 1); parseErr != nil || !bytes.Equal(cappedVals[0], compressible[0]) {
+		t.Fatalf("roundtrip expansion-capped revprop pack failed: %v", parseErr)
+	}
+
 	incompressible := make([]byte, 64)
 	if _, err = rand.Read(incompressible); err != nil {
 		t.Fatal(err)
 	}
-	packedRand, err := encodeRevpropPack(1, [][]byte{incompressible}, true)
+	packedRand, err := encodeRevpropPack(1, [][]byte{incompressible}, true, maxPackedRevpropExpansionFactor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,8 +88,10 @@ func TestCompressPackedRevPropsConformityAndUnpackedFallback(t *testing.T) {
 	}
 
 	// 2. Negative revision and invalid property names fail upfront before locking.
+	// ShardSize: 3 places r0, r1, r2 in shard 0 so packing shard 0 puts multiple
+	// nonzero revisions (r1 and r2) into one pack that splits on oversized edits.
 	repoDir := filepath.Join(t.TempDir(), "repo")
-	f, err := Create(ctx, repoDir, CreateOptions{Format: 8, ShardSize: 2})
+	f, err := Create(ctx, repoDir, CreateOptions{Format: 8, ShardSize: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,15 +108,15 @@ func TestCompressPackedRevPropsConformityAndUnpackedFallback(t *testing.T) {
 		}
 	}
 
-	// Commit 2 revisions so shard 0 can be packed by svnadmin when available.
-	for _, pathName := range []string{"/a", "/b"} {
-		tx, txErr := f.BeginTxn(ctx, svn.Revnum(len(pathName)-2))
+	// Commit 3 revisions so shard 0 (r0..r2, with packed revprops r1..r2) is complete.
+	for _, pathName := range []string{"/a", "/b", "/c"} {
+		y, yErr := f.YoungestRevision(ctx)
+		if yErr != nil {
+			t.Fatal(yErr)
+		}
+		tx, txErr := f.BeginTxn(ctx, y)
 		if txErr != nil {
-			y, _ := f.YoungestRevision(ctx)
-			tx, txErr = f.BeginTxn(ctx, y)
-			if txErr != nil {
-				t.Fatal(txErr)
-			}
+			t.Fatal(txErr)
 		}
 		tr, rootErr := tx.Root(ctx)
 		if rootErr != nil {
@@ -111,9 +130,9 @@ func TestCompressPackedRevPropsConformityAndUnpackedFallback(t *testing.T) {
 		}
 	}
 
-	// Enable compress-packed-revprops = true and reopen so f2 observes it, while
-	// keeping an earlier handle staleHandle with MinUnpackedRevision == 0 to verify
-	// external svnadmin pack fallback in RevisionProps!
+	// Enable compress-packed-revprops = true and reopen so staleHandle observes it,
+	// while starting with MinUnpackedRevision == 0 to verify external svnadmin pack
+	// fallback in RevisionProps!
 	confData := "[packed-revprops]\ncompress-packed-revprops = true\nrevprop-pack-size = 1\n"
 	if err = os.WriteFile(filepath.Join(repoDir, "db", "fsfs.conf"), []byte(confData), 0o600); err != nil {
 		t.Fatal(err)
@@ -142,25 +161,55 @@ func TestCompressPackedRevPropsConformityAndUnpackedFallback(t *testing.T) {
 		t.Fatalf("staleHandle.RevisionProps(1) after external svnadmin pack = %v", err)
 	}
 
-	// Rewrite r1 and r2 revprops via go-svn with compressible text (causing both
-	// zlib compression AND pack splitting under revprop-pack-size = 1 KiB), then
-	// verify Apache svn and svnadmin read the compressed packs without error!
-	bigLog := []byte(strings.Repeat("compressed packed revprop line for Apache interop\n", 40))
-	if err = staleHandle.ChangeRevisionProp(ctx, 1, svnprops.Log, bigLog, nil, true); err != nil {
-		t.Fatalf("ChangeRevisionProp(r1 compressed) = %v", err)
+	// Rewrite r1 and r2 revprops via go-svn with compressible text exceeding
+	// revprop-pack-size = 1 KiB, forcing shard 0's multi-revision pack to split
+	// into distinct compressed pack files.
+	bigLogR1 := []byte(strings.Repeat("compressed packed revprop r1 line for Apache interop\n", 40))
+	bigLogR2 := []byte(strings.Repeat("compressed packed revprop r2 line for Apache interop\n", 40))
+	if err = staleHandle.ChangeRevisionProp(ctx, 1, svnprops.Log, bigLogR1, nil, true); err != nil {
+		t.Fatalf("ChangeRevisionProp(r1 compressed split) = %v", err)
 	}
-	if err = staleHandle.ChangeRevisionProp(ctx, 2, svnprops.Log, bigLog, nil, true); err != nil {
-		t.Fatalf("ChangeRevisionProp(r2 compressed split) = %v", err)
+	if err = staleHandle.ChangeRevisionProp(ctx, 2, svnprops.Log, bigLogR2, nil, true); err != nil {
+		t.Fatalf("ChangeRevisionProp(r2 compressed) = %v", err)
 	}
-	gotProps, err := staleHandle.RevisionProps(ctx, 1)
-	if err != nil || !bytes.Equal(gotProps[svnprops.Log], bigLog) {
-		t.Fatalf("RevisionProps(r1) mismatch after compressed rewrite: err=%v", err)
+	packDir := filepath.Join(repoDir, "db", "revprops", "0.pack")
+	manifestBytes, err := os.ReadFile(filepath.Join(packDir, "manifest")) //nolint:gosec // reading test repository manifest in t.TempDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestFiles := strings.Fields(string(manifestBytes))
+	if len(manifestFiles) != 2 || manifestFiles[0] == manifestFiles[1] {
+		t.Fatalf("expected shard 0 manifest to split r1 and r2 into distinct packs, got %v", manifestFiles)
+	}
+	packRoot, err := os.OpenRoot(packDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testutil.Close(t, packRoot) })
+	for i, packFile := range manifestFiles {
+		info, statErr := packRoot.Stat(packFile)
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		if info.Size() >= int64(len(bigLogR1)) {
+			t.Fatalf("split pack %s (r%d) was not compressed: size=%d >= raw log len=%d", packFile, i+1, info.Size(), len(bigLogR1))
+		}
+	}
+	gotR1, err := staleHandle.RevisionProps(ctx, 1)
+	if err != nil || !bytes.Equal(gotR1[svnprops.Log], bigLogR1) {
+		t.Fatalf("RevisionProps(r1) mismatch after compressed split: err=%v", err)
+	}
+	gotR2, err := staleHandle.RevisionProps(ctx, 2)
+	if err != nil || !bytes.Equal(gotR2[svnprops.Log], bigLogR2) {
+		t.Fatalf("RevisionProps(r2) mismatch after compressed split: err=%v", err)
 	}
 
-	repoURL := "file://" + filepath.ToSlash(repoDir)
-	out, err := exec.CommandContext(ctx, svnBin, "propget", "--revprop", "-r", "1", "--strict", "svn:log", repoURL).CombinedOutput() //nolint:gosec // local svn CLI conformity check in t.TempDir()
-	if err != nil || !bytes.Equal(out, bigLog) {
-		t.Fatalf("Apache svn propget on go-svn compressed revprop pack = (%v, len=%d), want len=%d (%s)", err, len(out), len(bigLog), out)
+	repoURL := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(repoDir), "/")}).String()
+	for revStr, wantLog := range map[string][]byte{"1": bigLogR1, "2": bigLogR2} {
+		out, propErr := exec.CommandContext(ctx, svnBin, "propget", "--revprop", "-r", revStr, "--strict", "svn:log", repoURL).CombinedOutput() //nolint:gosec // local svn CLI conformity check in t.TempDir()
+		if propErr != nil || !bytes.Equal(out, wantLog) {
+			t.Fatalf("Apache svn propget -r %s on go-svn compressed split revprop pack = (%v, len=%d), want len=%d (%s)", revStr, propErr, len(out), len(wantLog), out)
+		}
 	}
 	if verifyOut, verifyErr := exec.CommandContext(ctx, svnadminBin, "verify", "-q", repoDir).CombinedOutput(); verifyErr != nil { //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
 		t.Fatalf("Apache svnadmin verify on go-svn compressed revprop pack failed: %v (%s)", verifyErr, verifyOut)
