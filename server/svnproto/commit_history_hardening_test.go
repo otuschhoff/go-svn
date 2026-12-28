@@ -117,6 +117,27 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 		t.Fatalf("validateCommitNodeProp(20k repeated-path lines) = %v", err)
 	}
 
+	// Repeated "1,1,1,..." coalesces inline in O(1) memory, unsorted duplicates
+	// compact in-place within the budget, and >maxRanges distinct disjoint ranges
+	// fail cleanly with ErrMergeinfoParseError instead of allocating unboundedly.
+	repeatedOne := strings.Repeat("1,", 100000) + "1"
+	gotOne, err := appendCommitRangelist(ctx, nil, repeatedOne, 4)
+	if err != nil || len(gotOne) != 1 || gotOne[0] != (commitMergeRange{start: 0, end: 1, inheritable: true}) {
+		t.Fatalf("appendCommitRangelist(100k repeated '1') = (%+v, %v), want single coalesced range", gotOne, err)
+	}
+	unsortedDup := strings.Repeat("3,1,", 64) + "3,1"
+	gotUnsorted, err := appendCommitRangelist(ctx, nil, unsortedDup, 4)
+	if err != nil {
+		t.Fatalf("appendCommitRangelist(unsorted duplicates) = %v", err)
+	}
+	gotUnsorted, err = compactCommitMergeRanges(ctx, gotUnsorted)
+	if err != nil || len(gotUnsorted) != 2 {
+		t.Fatalf("compactCommitMergeRanges(unsorted duplicates) = (%+v, %v), want 2 ranges", gotUnsorted, err)
+	}
+	if _, err = appendCommitRangelist(ctx, nil, "1,3,5,7,9", 4); !errors.Is(err, svn.ErrMergeinfoParseError) {
+		t.Fatalf("appendCommitRangelist(exceeds maxRanges) = %v, want ErrMergeinfoParseError", err)
+	}
+
 	// Verify full end-to-end ra_svn wire parity on a subpath session (svn://h/repo/trunk).
 	s := newServer(t)
 	mkTrunk := hello + "( EXTERNAL ( ) ) " +

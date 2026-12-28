@@ -283,12 +283,13 @@ type (
 
 const (
 	commitMergeinfoLeadingSpace = " \t\v\f"
-	maxCommitMergeRevDigits     = 10 // svn_revnum_parse in libsvn_subr/types.c
+	maxCommitMergeRevDigits     = 10      // svn_revnum_parse in libsvn_subr/types.c
+	maxCommitMergeRangesPerLine = 1 << 18 // 262,144 distinct disjoint ranges (~3 MiB scratch cap per worker)
 )
 
 type commitMergeRange struct {
-	start       int64
-	end         int64
+	start       int32
+	end         int32
 	inheritable bool
 }
 
@@ -357,15 +358,19 @@ func validateCommitMergeinfoLine(ctx context.Context, line string, hadLF bool, r
 	if !utf8.ValidString(rawPath) || strings.IndexByte(rawPath, 0) >= 0 {
 		return svn.NewError(svn.ErrMergeinfoParseError, "invalid mergeinfo path")
 	}
-	parsed, err := appendCommitRangelist(ctx, (*ranges)[:0], rawRanges)
+	parsed, err := appendCommitRangelist(ctx, (*ranges)[:0], rawRanges, maxCommitMergeRangesPerLine)
 	if err != nil {
 		return err
 	}
-	*ranges = parsed
-	return checkCommitMergeinfoConflicts(ctx, parsed)
+	compacted, err := compactCommitMergeRanges(ctx, parsed)
+	if err != nil {
+		return err
+	}
+	*ranges = compacted
+	return nil
 }
 
-func appendCommitRangelist(ctx context.Context, dst []commitMergeRange, value string) ([]commitMergeRange, error) {
+func appendCommitRangelist(ctx context.Context, dst []commitMergeRange, value string, maxRanges int) ([]commitMergeRange, error) {
 	value = strings.TrimLeft(value, commitMergeinfoLeadingSpace)
 	if value == "" {
 		return nil, svn.NewError(svn.ErrMergeinfoParseError, "empty rangelist")
@@ -374,31 +379,70 @@ func appendCommitRangelist(ctx context.Context, dst []commitMergeRange, value st
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		inheritable := !strings.HasSuffix(field, "*")
-		trimmed := strings.TrimSuffix(field, "*")
-		first, last, paired := strings.Cut(trimmed, "-")
-		start, err := parseCommitMergeRev(first)
+		next, err := parseCommitMergeRange(field)
 		if err != nil {
 			return nil, err
 		}
-		end := start
-		if paired {
-			end, err = parseCommitMergeRev(last)
-			if err != nil {
-				return nil, err
-			}
-			if end <= start {
-				return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Unable to parse reversed revision range '%s'", trimmed))
-			}
+		dst, err = pushCommitMergeRange(ctx, dst, next, maxRanges)
+		if err != nil {
+			return nil, err
 		}
-		dst = append(dst, commitMergeRange{start: start - 1, end: end, inheritable: inheritable})
 	}
 	return dst, nil
 }
 
+// pushCommitMergeRange coalesces repeated/adjacent same-inheritance ranges
+// inline (keeping "1,1,1,..." O(1) memory) and compacts in-place before
+// enforcing the maxRanges scratch-memory budget.
+func pushCommitMergeRange(ctx context.Context, dst []commitMergeRange, next commitMergeRange, maxRanges int) ([]commitMergeRange, error) {
+	if len(dst) > 0 {
+		last := &dst[len(dst)-1]
+		if next.start < last.end && last.start < next.end && next.inheritable != last.inheritable {
+			return nil, svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
+		}
+		if next.inheritable == last.inheritable && next.start <= last.end && last.start <= next.end {
+			last.start = min(last.start, next.start)
+			last.end = max(last.end, next.end)
+			return dst, nil
+		}
+	}
+	if len(dst) >= maxRanges {
+		var err error
+		dst, err = compactCommitMergeRanges(ctx, dst)
+		if err != nil {
+			return nil, err
+		}
+		if len(dst) >= maxRanges {
+			return nil, svn.NewError(svn.ErrMergeinfoParseError, "mergeinfo rangelist exceeds maximum range limit")
+		}
+	}
+	return append(dst, next), nil
+}
+
+func parseCommitMergeRange(field string) (commitMergeRange, error) {
+	inheritable := !strings.HasSuffix(field, "*")
+	trimmed := strings.TrimSuffix(field, "*")
+	first, last, paired := strings.Cut(trimmed, "-")
+	start, err := parseCommitMergeRev(first)
+	if err != nil {
+		return commitMergeRange{}, err
+	}
+	end := start
+	if paired {
+		end, err = parseCommitMergeRev(last)
+		if err != nil {
+			return commitMergeRange{}, err
+		}
+		if end <= start {
+			return commitMergeRange{}, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Unable to parse reversed revision range '%s'", trimmed))
+		}
+	}
+	return commitMergeRange{start: start - 1, end: end, inheritable: inheritable}, nil
+}
+
 // parseCommitMergeRev enforces Apache libsvn_subr/types.c:svn_revnum_parse limits:
 // positive decimal revision numbers of at most 10 digits and <= math.MaxInt32.
-func parseCommitMergeRev(field string) (int64, error) {
+func parseCommitMergeRev(field string) (int32, error) {
 	if field == "" || len(field) > maxCommitMergeRevDigits || field[0] < '0' || field[0] > '9' {
 		return 0, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Could not parse mergeinfo string '%s'", field))
 	}
@@ -406,37 +450,46 @@ func parseCommitMergeRev(field string) (int64, error) {
 	if err != nil || n <= 0 || n > math.MaxInt32 {
 		return 0, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Could not parse mergeinfo string '%s'", field))
 	}
-	return n, nil
+	return int32(n), nil
 }
 
-func checkCommitMergeinfoConflicts(ctx context.Context, ranges []commitMergeRange) error {
+// compactCommitMergeRanges sorts ranges in-place, rejects overlapping ranges
+// with differing inheritance, and coalesces adjacent/overlapping same-inheritance
+// intervals to keep per-line scratch memory bounded.
+func compactCommitMergeRanges(ctx context.Context, ranges []commitMergeRange) ([]commitMergeRange, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if len(ranges) < 2 {
-		return nil
+		return ranges, nil
 	}
 	slices.SortFunc(ranges, func(a, b commitMergeRange) int {
 		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.end, b.end))
 	})
-	var maxInh, maxNonInh int64
+	var maxInh, maxNonInh int32
+	out := ranges[:0]
 	for _, r := range ranges {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		if r.inheritable {
 			if maxNonInh > r.start {
-				return svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
+				return nil, svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
 			}
 			maxInh = max(maxInh, r.end)
 		} else {
 			if maxInh > r.start {
-				return svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
+				return nil, svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
 			}
 			maxNonInh = max(maxNonInh, r.end)
 		}
+		if n := len(out); n > 0 && out[n-1].inheritable == r.inheritable && r.start <= out[n-1].end {
+			out[n-1].end = max(out[n-1].end, r.end)
+			continue
+		}
+		out = append(out, r)
 	}
-	return nil
+	return out, nil
 }
 
 func (d commitDir) AddDirectory(ctx context.Context, name string, src *delta.CopySource) (delta.DirEditor, error) {
