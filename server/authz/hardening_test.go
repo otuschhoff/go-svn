@@ -1,10 +1,14 @@
 package authz
 
 import (
+	"errors"
+	"io"
 	"path"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 // TestZeroValueAuthzFailsClosed verifies that an unparsed zero-value &Authz{}
@@ -99,4 +103,64 @@ bob =
 		})
 	}
 	wg.Wait()
+}
+
+type endlessRepeatReader struct {
+	b byte
+}
+
+func (r endlessRepeatReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = r.b
+	}
+	return len(p), nil
+}
+
+func TestParseBoundsNewlineFreeAndOversizedStreams(t *testing.T) {
+	t.Parallel()
+	// A newline-free stream exceeding maxAuthzStreamBytes must fail cleanly with ErrMalformedFile.
+	_, err := Parse(io.LimitReader(endlessRepeatReader{b: 'a'}, maxAuthzStreamBytes+4096), nil)
+	if !errors.Is(err, svn.ErrMalformedFile) {
+		t.Fatalf("Parse(oversized newline-free rules) = %v, want ErrMalformedFile", err)
+	}
+
+	// Global groups stream is bounded identically.
+	_, err = Parse(strings.NewReader("[/]\n* = r\n"), io.LimitReader(endlessRepeatReader{b: '#'}, maxAuthzStreamBytes+4096))
+	if !errors.Is(err, svn.ErrMalformedFile) {
+		t.Fatalf("Parse(oversized global groups) = %v, want ErrMalformedFile", err)
+	}
+}
+
+func TestDoubleSuffixReversalParityWithApacheAuthz(t *testing.T) {
+	t.Parallel()
+	// Two active nodes with suffix sub-patterns on the same segment flip the
+	// shared segment to reversed on the first node and back to forward on the
+	// second, matching Apache Subversion 1.15.0 authz.c in-place reversal.
+	model, err := Parse(strings.NewReader(`
+[/]
+* =
+[:glob:/a/*.txt/leaf]
+alice = r
+[:glob:/*/*.log/leaf]
+alice = rw
+[:glob:/a/cba/after]
+alice = r
+`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !model.Check("r", "/a/doc.txt/leaf", "alice", Read) {
+		t.Fatal("expected single suffix rule to grant read")
+	}
+	// globSegment("*.log") stores the byte-reversed prefix "gol.".
+	// On "/a/gol.x/leaf": first node (/a) reverses "gol.x" -> "x.log", then
+	// second node (/*) reverses "x.log" back -> "gol.x", which has prefix "gol."
+	// and therefore matches; "/a/x.log/leaf" double-reverses back to "x.log"
+	// (no "gol." prefix) and therefore does NOT match.
+	if !model.Check("r", "/a/gol.x/leaf", "alice", Write) {
+		t.Fatal("expected second suffix node to observe double-reversed segment matching reversed prefix 'gol.'")
+	}
+	if model.Check("r", "/a/x.log/leaf", "alice", Write) {
+		t.Fatal("unexpected match when double-reversed segment returns to forward 'x.log'")
+	}
 }

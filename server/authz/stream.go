@@ -11,12 +11,13 @@ import (
 )
 
 const (
-	space             = " \t\v\f\r\n"
-	sectionGroups     = "groups"
-	sectionAliases    = "aliases"
-	authzFileName     = "authz"
-	globalGroupsLabel = "global groups"
-	utf8BOM           = "\ufeff"
+	space               = " \t\v\f\r\n"
+	sectionGroups       = "groups"
+	sectionAliases      = "aliases"
+	authzFileName       = "authz"
+	globalGroupsLabel   = "global groups"
+	utf8BOM             = "\ufeff"
+	maxAuthzStreamBytes = 64 << 20
 )
 
 type location struct {
@@ -60,10 +61,14 @@ func (p *parser) parseFile(src io.Reader, global bool) error {
 		file = globalGroupsLabel
 	}
 	f := fileParser{parser: p, global: global, seen: make(map[string]bool), pendingOption: &pendingOption{}}
-	r := bufio.NewReader(src)
+	lr := &io.LimitedReader{R: src, N: maxAuthzStreamBytes + 1}
+	r := bufio.NewReader(lr)
 	for n := 1; ; n++ {
 		loc := location{file, n}
 		line, err := r.ReadString('\n')
+		if lr.N <= 0 {
+			return loc.wrap(malformed("Authz stream exceeds maximum size"))
+		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			return loc.wrap(err)
 		}

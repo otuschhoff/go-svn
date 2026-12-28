@@ -16,6 +16,9 @@ func TestAuthzZeroAllocs(t *testing.T) {
 [/trunk/private]
 alice = rw
 * =
+[:glob:/**/*.secret]
+alice = rw
+bob =
 `), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -23,6 +26,9 @@ alice = rw
 	// Warm the filtered-tree cache and lookup scratch pool.
 	if !model.Check("repo", "/trunk/private/file.go", "alice", Write) {
 		t.Fatal("warm-up check failed")
+	}
+	if model.Check("repo", "/trunk/docs/key.secret", "bob", Read) {
+		t.Fatal("warm-up suffix deny check failed")
 	}
 
 	for _, tc := range []struct {
@@ -33,6 +39,8 @@ alice = rw
 		{"canonical_invalid", func() { _ = canonical("/trunk/../escape") }},
 		{"check_cached_allow", func() { _ = model.Check("repo", "/trunk/private/file.go", "alice", Write) }},
 		{"check_cached_deny", func() { _ = model.Check("repo", "/trunk/private/file.go", "bob", Read) }},
+		{"check_suffix_glob_allow", func() { _ = model.Check("repo", "/trunk/docs/key.secret", "alice", Write) }},
+		{"check_suffix_glob_deny", func() { _ = model.Check("repo", "/trunk/docs/key.secret", "bob", Read) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if allocs := testing.AllocsPerRun(100, tc.fn); allocs != 0 {

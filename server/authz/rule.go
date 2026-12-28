@@ -127,15 +127,15 @@ func (c *acl) appendGlob(s segment) {
 
 // Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): check_unique_rule
 func (p *parser) unique(c *acl, section string) error {
-	var b strings.Builder
-	b.WriteString(c.repo)
-	b.WriteByte('\n')
+	p.keyBuf.Reset()
+	p.keyBuf.WriteString(c.repo)
+	p.keyBuf.WriteByte('\n')
 	for _, s := range c.path {
-		b.WriteByte(ruleKeyKindOffset + byte(s.kind))
-		b.WriteString(s.pattern)
-		b.WriteByte('\n')
+		p.keyBuf.WriteByte(ruleKeyKindOffset + byte(s.kind))
+		p.keyBuf.WriteString(s.pattern)
+		p.keyBuf.WriteByte('\n')
 	}
-	key := b.String()
+	key := p.keyBuf.String()
 	if prev, ok := p.rules[key]; ok {
 		return invalid("Section [%s] describes the same rule as section [%s]", section, prev)
 	}

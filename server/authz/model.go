@@ -1,5 +1,3 @@
-// Package authz parses Subversion path-based authorization files.
-// Derived from Apache Subversion 1.15.0 (Apache License 2.0).
 package authz
 
 import "github.com/otuschhoff/go-svn/internal/flightlru"

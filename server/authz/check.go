@@ -349,11 +349,12 @@ func (t *filteredTree) lookup(path string, need access, recurse bool) bool {
 		}
 		next = level{nodes: next.nodes[:0], localRule: localRule{seq: -1}, limits: rights{min: write}}
 		clear(repeated)
+		reversed := false
 		for _, n := range current.nodes {
 			if repeated.skip(n, t.hasSuffix) {
 				continue
 			}
-			part, revBuf = next.matchChildren(n, part, revBuf)
+			reversed, revBuf = next.matchChildren(n, part, reversed, revBuf)
 		}
 		if next.seq < 0 {
 			next.localRule = current.localRule
@@ -388,26 +389,53 @@ func (v *recursiveVisits) skip(n *node, hasSuffix bool) bool {
 	return false
 }
 
-func (l *level) matchChildren(n *node, part string, revBuf []byte) (string, []byte) {
-	l.add(n.literals[part])
+func (l *level) matchChildren(n *node, origPart string, reversed bool, revBuf []byte) (bool, []byte) {
+	if reversed {
+		return l.matchReversedChildren(n, origPart, revBuf), revBuf
+	}
+	if len(n.literals) > 0 {
+		l.add(n.literals[origPart])
+	}
 	l.add(n.any)
 	if n.kind == recursive {
 		l.add(n)
 	}
-	l.matchPrefixes(n.prefixes, part)
+	l.matchPrefixes(n.prefixes, origPart)
 	for _, p := range n.complex {
-		if apr.Match(p.pattern, part) {
+		if apr.Match(p.pattern, origPart) {
 			l.add(p)
 		}
 	}
-	// Apache reverses the shared segment in place for suffix lookup.
+	// Apache reverses the shared segment in place for suffix lookup; track the
+	// reversed state against pooled revBuf so suffix lookups do not allocate.
 	if len(n.suffixes) > 0 {
-		revBuf = append(revBuf[:0], part...)
+		revBuf = append(revBuf[:0], origPart...)
 		slices.Reverse(revBuf)
-		part = string(revBuf)
-		l.matchPrefixes(n.suffixes, part)
+		l.matchPrefixesBytes(n.suffixes, revBuf)
+		return true, revBuf
 	}
-	return part, revBuf
+	return false, revBuf
+}
+
+func (l *level) matchReversedChildren(n *node, origPart string, revBuf []byte) bool {
+	if len(n.literals) > 0 {
+		l.add(n.literals[string(revBuf)])
+	}
+	l.add(n.any)
+	if n.kind == recursive {
+		l.add(n)
+	}
+	l.matchPrefixesBytes(n.prefixes, revBuf)
+	for _, p := range n.complex {
+		if apr.Match(p.pattern, string(revBuf)) {
+			l.add(p)
+		}
+	}
+	if len(n.suffixes) > 0 {
+		l.matchPrefixes(n.suffixes, origPart)
+		return false
+	}
+	return true
 }
 
 // Ported from subversion/libsvn_repos/authz.c (1.15.0): add_prefix_matches
@@ -415,6 +443,14 @@ func (l *level) matchPrefixes(patterns []*node, part string) {
 	// Apache visits the longest matching prefix first.
 	for _, p := range slices.Backward(patterns) {
 		if strings.HasPrefix(part, p.pattern) {
+			l.add(p)
+		}
+	}
+}
+
+func (l *level) matchPrefixesBytes(patterns []*node, part []byte) {
+	for _, p := range slices.Backward(patterns) {
+		if len(part) >= len(p.pattern) && string(part[:len(p.pattern)]) == p.pattern {
 			l.add(p)
 		}
 	}
