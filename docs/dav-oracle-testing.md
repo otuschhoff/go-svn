@@ -1,7 +1,9 @@
 # Verifying `gosvn-httpd` Parity with Apache `httpd` + `mod_dav_svn`
 
-`go-svn` verifies `gosvn-httpd` (`server/dav`) compatibility with Apache
-`httpd` + `mod_dav_svn` using five complementary layers:
+`go-svn` verifies `gosvn-httpd` (`cmd/gosvn-httpd` + `server/dav`) compatibility
+with Apache `httpd` + `mod_dav_svn` across library, full-daemon binary, fuzzing,
+and upstream `cmdline` layers, while capturing side-by-side latency and
+throughput telemetry.
 
 ## 1. Native Go Fuzzing (`server/dav/fuzz_test.go`)
 
@@ -110,10 +112,96 @@ Tests using these comparators:
 
 ```sh
 # Run all differential oracle tests (requires httpd + mod_dav_svn.so or GOSVN_DOCKER=1)
-GOSVN_ORACLE_SEEDS=10 go test -tags integration -v -run 'TestOracle|TestFSFSApacheVerifyAndPackInterop' ./server/dav ./server/svnproto ./svnsync ./fs/fsfs
+GOSVN_ORACLE_SEEDS=10 go test -tags integration -v -run 'TestOracle|TestFSFSApacheVerifyAndPackInterop' ./cmd/gosvn-httpd ./server/dav ./server/svnproto ./svnsync ./fs/fsfs
 ```
 
-## 5. Apache Subversion's Official `cmdline` Suite & Nightly Stress (`.github/workflows/apache-cmdline.yml`)
+## 5. Binary-Level Dual-Daemon E2E (`cmd/gosvn-httpd` vs. `httpd` + `mod_dav_svn`)
+
+While `startDualDAV` exercises `dav.Handler` in-process via `httptest.NewServer`,
+`gosvn-httpd` adds a full outer daemon layer (`prepareCLI`, `newHTTPServer`,
+`basicWithVerifier`, `unauthorizedBodyAdapter`, `--locations` JSON routing,
+`redirects`, `fileReloader` hot-reloading, concurrency shedding, and `SIGTERM`
+graceful draining). Layer A tests that complete compiled binary end-to-end:
+
+### Declarative Config Compiler & Dual Launcher (`internal/testutil/servers/httpd_locations.go`)
+
+- **`servers.CompileDualDaemonConfigs`** compiles a single `DaemonSuiteOptions`
+  into **both** an Apache 2.4 `httpd.conf` (`mod_dav_svn`, `mod_authz_svn`,
+  `mod_authn_file`, `mod_authz_groupfile`, `mod_access_compat`, `mod_alias`,
+  `mod_dontdothat`, `mod_ssl`) and `gosvn-httpd` CLI flags + `locations.json` +
+  `htpasswd` + `groups`.
+- **`servers.StartDualHTTPDDaemons`** spawns both live daemons on ephemeral
+  loopback ports over HTTP or HTTPS (TLS 1.2+) and attaches a
+  `testutil.ParityPerfTracker`.
+
+### Daemon Conformity Suites (`cmd/gosvn-httpd/oracle_daemon*_test.go`)
+
+- **Pure-Go daemon wire & lifecycle suite (`oracle_daemon_test.go`, runs in `make check`):**
+  - `TestDaemonWireFramingTLSHTTP2AndLimits`: verifies TLS 1.2+ HTTP/2 ALPN
+    negotiation, HTTP/1.1 `Transfer-Encoding: chunked` `POST /!svn/me` + `MERGE`,
+    `Expect: 100-continue` `PUT`, `MaxHeaderBytes` (`431`), and
+    `--max-request-size` (`413`).
+  - `TestDaemonGracefulDrainConcurrencySheddingAndNativeRA`: proves
+    `--max-concurrent-requests` sheds excess requests with `503 Service Unavailable`,
+    verifies `runServer` leaves `http.Server.BaseContext` unbound so in-flight
+    requests complete cleanly during `SIGTERM` shutdown without mid-operation
+    `r.Context()` cancellation, and mirrors a repository end-to-end via pure-Go
+    `radav` + `svnsync.Mirror`.
+- **Live dual-daemon Apache parity suite (`oracle_daemon_integration_test.go`, `-tags integration`):**
+  - `TestOracleDaemonMultiLocationAndAuthParity`: compares CLI `<LimitExcept GET PROPFIND OPTIONS REPORT>`,
+    all `--locations` modes (`anonymous`, `mixed`, `user`, `anonymous-off`,
+    `group`, `any`, `all`, `plain`, `Lowercase`, `^/authz`, `ListParentPath`),
+    and `RedirectMatch` `301`/`302`/`307`/`308` rules against live Apache `httpd`.
+  - `TestOracleDaemonFourClientInteropMatrix`: exercises all four client drivers
+    (`{Apache svn/svnmucc/svnrdump/svnsync, go-svn gosvn/gosvnsync} × {httpd, gosvn-httpd}`)
+    across `HTTPv2-TLS` and `HTTPv1-TLS`, asserting canonical dump equivalence
+    and `svnadmin verify`.
+  - `TestOracleDaemonGenericWebDAVAndHotReloadParity`: verifies `ETag` /
+    `If-None-Match` (`304`), `?p=` immutable `Cache-Control`, `X-SVN-VR-Base`
+    `svndiff` deltas, RFC 4918 `LOCK` + empty-body `If` lock refresh + `UNLOCK`,
+    and live `htpasswd` + `AuthGroupFile` + `authz` rotation without restarting
+    either daemon.
+
+### Special Cases & Apache 2.4 Nuances
+
+- **`<LimitExcept GET PROPFIND OPTIONS REPORT>` vs. `--require-user`:** When
+  `--password-file` is set without `--require-user`, anonymous read requests
+  denied by `authz` are rewritten from `403` to `401 Unauthorized` with a
+  matching `401` HTML body (and an empty body for `HEAD`) via `challenge` +
+  `unauthorizedBodyAdapter`, matching `davautocheck.sh:605-609`.
+- **Apache 2.4 `Satisfy Any` / `Satisfy All`:** `mixed`, `any`, and `all`
+  `<Location>` blocks require `mod_access_compat.so` (`access_compat_module`)
+  alongside `mod_authz_core.so`; `discoverSuiteHTTPDModules` auto-discovers it
+  and skips cleanly when optional modules (such as `mod_dontdothat.so`) are absent.
+- **In-repository `^/authz` on missing repositories (`CVE-2020-17525`):**
+  Unauthenticated requests to `/inrepo/<nonexistent>` challenge with `401`, while
+  authenticated requests fail closed with `403 Forbidden` without leaking
+  filesystem layout.
+- **Hot-reload coalescing interval:** `gosvn-httpd`'s `fileReloader` checks
+  `htpasswd` and `AuthGroupFile` SHA-256 digests at most once every `2s`
+  (`passwordReloadInterval`); live-rotation tests advance past `2.15s` before
+  probing rotated credentials.
+
+## 6. Conformance Runtime, Latency & Speedup Telemetry (`internal/testutil/perf.go`)
+
+`testutil.ParityPerfTracker` records concurrency-safe wall-clock latency and
+payload throughput for both the oracle (`apache-httpd`) and target
+(`gosvn-httpd`) without brittle timing assertions that would flake on shared CI
+runners:
+
+- Computes sample count, total runtime, mean, min, nearest-rank `p50`/`p95`,
+  max, `ops/s`, `MiB/s`, and `Speedup` (`oracleTotal / targetTotal`, where
+  `> 1.00x` means `gosvn-httpd` completed the category faster than Apache `httpd`).
+- Logs a compact plain-text table at `t.Cleanup` when running `go test -v`.
+- Appends a GitHub-flavored Markdown comparison table whenever
+  `GOSVN_PERF_SUMMARY_FILE` is set (for example `GOSVN_PERF_SUMMARY_FILE="$GITHUB_STEP_SUMMARY"`
+  in CI):
+
+```sh
+GOSVN_PERF_SUMMARY_FILE=/tmp/perf.md go test -tags integration -v ./cmd/gosvn-httpd
+```
+
+## 7. Apache Subversion's Official `cmdline` Suite & Nightly Stress (`.github/workflows/apache-cmdline.yml`)
 
 Manual (`workflow_dispatch`) and daily/weekly scheduled GitHub Actions workflow
 with three jobs:
