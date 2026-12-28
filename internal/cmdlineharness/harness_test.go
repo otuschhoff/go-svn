@@ -1,0 +1,272 @@
+package cmdlineharness
+
+import (
+	"bytes"
+	"encoding/json"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPrepareHTTPDFixtureMatchesDavautocheckLayout(t *testing.T) {
+	t.Parallel()
+	if _, err := PrepareHTTPDFixture("", t.TempDir()); err == nil {
+		t.Fatal("expected empty workDir to fail")
+	}
+	if err := (*HTTPDFixture)(nil).ResetSharedAuthz(); err == nil {
+		t.Fatal("expected nil ResetSharedAuthz to fail")
+	}
+
+	workDir := t.TempDir()
+	cmdlineDir := t.TempDir()
+	fix, err := PrepareHTTPDFixture(workDir, cmdlineDir)
+	if err != nil {
+		t.Fatalf("PrepareHTTPDFixture: %v", err)
+	}
+
+	// Verify all 5 davautocheck.sh users exist in passwd.
+	passwdRaw, err := os.ReadFile(fix.PasswdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantUser := range []string{"jrandom:", "jconstant:", "__dumpster__:", "JRANDOM:", "JCONSTANT:"} {
+		if !strings.Contains(string(passwdRaw), wantUser) {
+			t.Errorf("passwd missing %q:\n%s", wantUser, passwdRaw)
+		}
+	}
+
+	// Verify groups and shared authz file.
+	groupsRaw, err := os.ReadFile(fix.GroupsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(groupsRaw) != "random: jrandom\nconstant: jconstant\n" {
+		t.Fatalf("unexpected groups content: %q", groupsRaw)
+	}
+
+	// Dirty shared authz and verify ResetSharedAuthz restores default rules.
+	if err = os.Remove(fix.SharedAuthzPath); err != nil {
+		t.Fatal(err)
+	}
+	if err = fix.ResetSharedAuthz(); err != nil {
+		t.Fatal(err)
+	}
+	authzRaw, err := os.ReadFile(fix.SharedAuthzPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(authzRaw) != defaultAuthzRules {
+		t.Fatalf("ResetSharedAuthz wrote %q, want %q", authzRaw, defaultAuthzRules)
+	}
+
+	// Verify 12 locations + 2 redirects in locations.json.
+	locRaw, err := os.ReadFile(fix.LocationsCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed jsonConfig
+	dec := json.NewDecoder(bytes.NewReader(locRaw))
+	dec.DisallowUnknownFields()
+	if err = dec.Decode(&parsed); err != nil {
+		t.Fatalf("decode locations.json: %v", err)
+	}
+	if len(parsed.Locations) != 12 || len(parsed.Redirects) != 2 {
+		t.Fatalf("locations=%d redirects=%d, want 12 and 2", len(parsed.Locations), len(parsed.Redirects))
+	}
+
+	args := fix.GosvnHTTPDArgs("127.0.0.1:18080", true)
+	for _, want := range []string{"--require-user", "--disable-v2=true", "--locations", "--authz-file"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("GosvnHTTPDArgs missing %q: %v", want, args)
+		}
+	}
+}
+
+func TestSuiteClassificationBuildArgsAndParsing(t *testing.T) {
+	t.Parallel()
+	if got := ParseSuites(" basic_tests.py, dav_tests.py\n./basic_tests.py  mod_authz_svn_tests.py "); !slices.Equal(got, []string{"basic_tests.py", "dav_tests.py", "mod_authz_svn_tests.py"}) {
+		t.Fatalf("ParseSuites = %v", got)
+	}
+
+	if len(DefaultHTTPDSuites()) < 30 || len(DefaultSVNServeSuites()) < 20 {
+		t.Fatalf("unexpected default suite counts: httpd=%d svnserve=%d", len(DefaultHTTPDSuites()), len(DefaultSVNServeSuites()))
+	}
+	for _, s := range DefaultSVNServeSuites() {
+		if IsDAVOnlySuite(s) {
+			t.Errorf("DefaultSVNServeSuites unexpectedly contains DAV-only suite %q", s)
+		}
+	}
+
+	httpSerialArgs := BuildSuiteArgs("mod_authz_svn_tests.py", "http://127.0.0.1:18080", "/usr/bin", "")
+	if !slices.Contains(httpSerialArgs, "--parallel-instances=0") || !slices.Contains(httpSerialArgs, "--httpd-version=2.4.62") {
+		t.Fatalf("unexpected HTTP serial suite args: %v", httpSerialArgs)
+	}
+	svnParallelArgs := BuildSuiteArgs("basic_tests.py", "svn://127.0.0.1:13690", "/usr/bin", "2.4.62")
+	if !slices.Contains(svnParallelArgs, "--parallel") {
+		t.Fatalf("expected --parallel for basic_tests.py: %v", svnParallelArgs)
+	}
+	for _, a := range svnParallelArgs {
+		if strings.HasPrefix(a, "--httpd-version=") {
+			t.Fatalf("svn:// args unexpectedly included %q", a)
+		}
+	}
+}
+
+func TestParseSuiteOutputAndSummaries(t *testing.T) {
+	t.Parallel()
+	sampleOut := strings.Join([]string{
+		"PASS:  mod_authz_svn_tests.py 1: test anonymous access",
+		"PASS:  mod_authz_svn_tests.py 2: test mixed anonymous and authenticated access",
+		"XFAIL: mod_authz_svn_tests.py 3: test mixed with noauthwhenanon directive",
+		"SKIP:  mod_authz_svn_tests.py 4: skipped case",
+	}, "\n")
+	m1 := ParseSuiteOutput("mod_authz_svn_tests.py", sampleOut, 0, 2*time.Second)
+	if !m1.OK() || !m1.Serial || m1.Pass != 2 || m1.XFail != 1 || m1.Skip != 1 || m1.TotalTests() != 4 {
+		t.Fatalf("unexpected parsed metric: %+v", m1)
+	}
+	if m1.AvgTestTime != 500*time.Millisecond || m1.TestsPerSec < 1.99 || m1.TestsPerSec > 2.01 {
+		t.Fatalf("unexpected timing stats: avg=%s rate=%v", m1.AvgTestTime, m1.TestsPerSec)
+	}
+
+	mSkip := SuiteRunMetric{Suite: "dav_tests.py", Skipped: true}
+	mFail := ParseSuiteOutput("basic_tests.py", "PASS: basic_tests.py 1: ok\nXPASS: basic_tests.py 50: auth\n", 1, time.Second)
+	if mFail.OK() || mFail.XPass != 1 {
+		t.Fatalf("expected XPASS suite to fail OK(): %+v", mFail)
+	}
+
+	metrics := []SuiteRunMetric{m1, mSkip, mFail}
+	tbl := FormatSummaryTable("gosvn-httpd (HTTPv2)", metrics, 3*time.Second)
+	for _, want := range []string{"mod_authz_svn_tests.py", "dav_tests.py", "SKIP", "FAIL", "TOTAL"} {
+		if !strings.Contains(tbl, want) {
+			t.Errorf("FormatSummaryTable missing %q:\n%s", want, tbl)
+		}
+	}
+
+	md := FormatSummaryMarkdown("gosvn-httpd (HTTPv2)", "1.15.0", metrics, 3*time.Second)
+	for _, want := range []string{
+		"### Apache Subversion `1.15.0` Cmdline Conformance",
+		"serial (`--parallel-instances=0`)",
+		"SKIP (DAV-only)",
+		"| **Total (6 tests)** |",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("FormatSummaryMarkdown missing %q:\n%s", want, md)
+		}
+	}
+
+	summaryFile := filepath.Join(t.TempDir(), "summary.md")
+	if err := AppendSummaryFile("", md); err != nil {
+		t.Fatalf("AppendSummaryFile(\"\"): %v", err)
+	}
+	if err := AppendSummaryFile(summaryFile, md); err != nil {
+		t.Fatalf("AppendSummaryFile: %v", err)
+	}
+	written, err := os.ReadFile(summaryFile) //nolint:gosec // test temp file
+	if err != nil || string(written) != md {
+		t.Fatalf("summary file mismatch: err=%v", err)
+	}
+	if got := tailLines("a\nb\nc\nd\n", 2); got != "c\nd" {
+		t.Fatalf("tailLines = %q, want %q", got, "c\nd")
+	}
+}
+
+func TestExecuteValidationAndEndToEndMockSuite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell mock python script")
+	}
+	var outBuf, errBuf bytes.Buffer
+	if _, err := Execute(t.Context(), RunConfig{Mode: "invalid"}, &outBuf, &errBuf); err == nil {
+		t.Fatal("expected invalid mode error")
+	}
+	if _, err := Execute(t.Context(), RunConfig{Mode: "httpd"}, &outBuf, &errBuf); err == nil {
+		t.Fatal("expected missing paths error")
+	}
+
+	// Build a tiny mock python3 script and use a real compiled gosvnserve to
+	// exercise Execute() end-to-end (including DAV-only suite skipping, serial
+	// authz handling, summary file generation, and clean daemon shutdown).
+	cmdlineDir := t.TempDir()
+	workDir := t.TempDir()
+	mockPy := filepath.Join(workDir, "mock-python.sh")
+	script := "#!/bin/sh\n" +
+		"echo 'PASS:  mock 1: first case'\n" +
+		"echo 'XFAIL: mock 2: expected failure'\n" +
+		"exit 0\n"
+	if err := os.WriteFile(mockPy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mock svnserve binary that listens on the requested TCP port until SIGTERM.
+	mockSrvSrc := filepath.Join(workDir, "mocksrv.go")
+	mockSrvCode := `package main
+import (
+	"flag"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+)
+func main() {
+	var d, fg bool
+	var host, port, root string
+	flag.BoolVar(&d, "d", false, "")
+	flag.BoolVar(&fg, "foreground", false, "")
+	flag.StringVar(&host, "listen-host", "127.0.0.1", "")
+	flag.StringVar(&port, "listen-port", "0", "")
+	flag.StringVar(&root, "r", ".", "")
+	flag.Parse()
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
+	if err != nil { os.Exit(1) }
+	defer ln.Close()
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	<-sig
+}
+`
+	if err := os.WriteFile(mockSrvSrc, []byte(mockSrvCode), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	mockSrvBin := filepath.Join(workDir, "mocksrv")
+	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", mockSrvBin, mockSrvSrc) //nolint:gosec // compiles local test helper
+	if out, bErr := buildCmd.CombinedOutput(); bErr != nil {
+		t.Fatalf("build mocksrv: %v\n%s", bErr, out)
+	}
+
+	summaryPath := filepath.Join(workDir, "summary.md")
+	outBuf.Reset()
+	errBuf.Reset()
+	metrics, err := Execute(t.Context(), RunConfig{
+		Mode:        "svnserve",
+		ServerBin:   mockSrvBin,
+		CmdlineDir:  cmdlineDir,
+		WorkDir:     workDir,
+		ListenAddr:  addr,
+		PythonBin:   mockPy,
+		SVNTag:      "1.15.0",
+		SummaryFile: summaryPath,
+		Suites:      []string{"dav_tests.py", "authz_tests.py", "basic_tests.py"},
+	}, &outBuf, &errBuf)
+	if err != nil {
+		t.Fatalf("Execute failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+	if len(metrics) != 3 || !metrics[0].Skipped || !metrics[1].Serial || metrics[2].Pass != 1 {
+		t.Fatalf("unexpected metrics: %+v", metrics)
+	}
+	summaryBytes, err := os.ReadFile(summaryPath) //nolint:gosec // test temp file
+	if err != nil || !strings.Contains(string(summaryBytes), "SKIP (DAV-only)") {
+		t.Fatalf("unexpected summary file: err=%v content=%q", err, summaryBytes)
+	}
+}

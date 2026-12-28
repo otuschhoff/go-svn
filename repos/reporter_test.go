@@ -168,6 +168,23 @@ func TestReport(t *testing.T) {
 		if err := r.FinishReport(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
 			t.Fatal(err)
 		}
+
+		// subversion/libsvn_repos/reporter.c:1395-1402: exact E160005 wire wording
+		// when updating/diffing a directory at a revision where it does not exist,
+		// or when fsBase points at a file rather than a directory.
+		missingRoot := begin(t, delta.NewTreeBuilder(), 0, "/old", "", "", deep)
+		mustHistory(t, missingRoot.SetPath(ctx, "", 3, deep, false, ""))
+		err := missingRoot.FinishReport(ctx)
+		if !errors.Is(err, svn.ErrFSPathSyntax) || err == nil || !strings.Contains(err.Error(), "Target path '/old' does not exist") {
+			t.Fatalf("missing root target err = %v, want E160005 containing \"Target path '/old' does not exist\"", err)
+		}
+
+		fileAsRoot := begin(t, delta.NewTreeBuilder(), 3, "/old/f", "", "", deep)
+		mustHistory(t, fileAsRoot.SetPath(ctx, "", 3, deep, false, ""))
+		err = fileAsRoot.FinishReport(ctx)
+		if !errors.Is(err, svn.ErrFSPathSyntax) || err == nil || !strings.Contains(err.Error(), "Cannot replace a directory from within") {
+			t.Fatalf("file as root target err = %v, want E160005 containing \"Cannot replace a directory from within\"", err)
+		}
 	})
 }
 

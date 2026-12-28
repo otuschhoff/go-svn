@@ -371,15 +371,18 @@ func (b *Report) drive(ctx context.Context, rev svn.Revnum, info *pathInfo) erro
 	return dir.Close(ctx)
 }
 
+// validateRoot enforces subversion/libsvn_repos/reporter.c:1395-1402 root
+// target checks, preserving exact E160005 wire diagnostic wording expected by
+// Apache Subversion 1.15.0 update_tests.py (#50) and diff_tests.py (#89).
 func (b *Report) validateRoot(sk, tk svn.NodeKind) error {
 	if b.target != "" {
 		return nil
 	}
 	if tk == svn.NodeNone {
-		return svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("target %q does not exist", b.dest))
+		return svn.NewError(svn.ErrFSPathSyntax, "Target path '"+b.dest+"' does not exist")
 	}
 	if sk != svn.NodeDir || tk != svn.NodeDir {
-		return svn.NewError(svn.ErrFSPathSyntax, "cannot replace a directory from within")
+		return svn.NewError(svn.ErrFSPathSyntax, "Cannot replace a directory from within")
 	}
 	return nil
 }

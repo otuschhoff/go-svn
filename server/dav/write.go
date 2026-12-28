@@ -272,10 +272,10 @@ func (q *request) beginActivity(id string, props svn.Props) error {
 }
 
 // repos.c:949-1043,1121-1142. Never reuse a transaction handle across requests.
+// Note: SVNAdvertiseV2Protocol Off (DisableV2) only suppresses advertising
+// HTTPv2 headers in OPTIONS (mod_dav_svn.c:98, version.c:285); direct HTTPv2
+// transaction resources remain addressable (verified by mod_dav_svn_tests.py #8).
 func (q *request) openTxn() error {
-	if !q.v2 && q.kind != "act" && q.kind != "wrk" && q.kind != "wbl" {
-		return svn.ErrFSNotFound
-	}
 	name, e := q.txnName()
 	if e != nil || name == "" {
 		return e
@@ -450,9 +450,6 @@ func (q *request) writeRequest() error {
 	case "COPY":
 		return q.copyResource()
 	case "PROPPATCH":
-		if q.kind == "rev" && !q.v2 {
-			return httpError(http.StatusMethodNotAllowed)
-		}
 		if q.kind == "bln" {
 			q.kind = "rev"
 		}
@@ -468,9 +465,6 @@ func (q *request) writeRequest() error {
 }
 
 func (q *request) post() error {
-	if !q.v2 {
-		return httpError(http.StatusMethodNotAllowed)
-	}
 	if q.kind == "me" {
 		return q.createTxn()
 	}

@@ -5,12 +5,12 @@ on:
     inputs:
       svn_tag:
         description: Apache Subversion tag to pull cmdline tests from
-        default: 1.14.5
+        default: 1.15.0
         required: true
       suites:
-        description: Space-separated cmdline *_tests.py files to run
-        default: basic_tests.py commit_tests.py update_tests.py lock_tests.py prop_tests.py log_tests.py copy_tests.py stat_tests.py diff_tests.py switch_tests.py authz_tests.py
-        required: true
+        description: Optional space/comma-separated *_tests.py list (empty runs full verified 32-suite httpd / 25-suite svnserve defaults)
+        default: ""
+        required: false
   schedule:
     # Daily 02:00 UTC high-seed oracle stress & fuzz smoke.
     - cron: '0 2 * * *'
@@ -25,7 +25,7 @@ jobs:
     name: Apache cmdline vs gosvn-httpd (disable-v2=${{ matrix.disable_v2 }})
     if: github.event_name != 'schedule' || github.event.schedule == '0 3 * * 0'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -46,69 +46,41 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends subversion python3 gcc libsvn-dev libapr1-dev
 
-      - name: Build gosvn-httpd
+      - name: Build gosvn-httpd and cmdline conformance runner
         run: |
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/gosvn-httpd" ./cmd/gosvn-httpd
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/gosvn-cmdline-runner" ./internal/cmdlineharness/cmd/gosvn-cmdline-runner
 
       - name: Fetch Apache Subversion cmdline tests and build test helpers
         uses: ./.github/actions/build-svn-cmdline-helpers
         with:
-          svn-tag: ${{ inputs.svn_tag || '1.14.5' }}
+          svn-tag: ${{ inputs.svn_tag || '1.15.0' }}
           dest-dir: ${{ runner.temp }}/subversion
 
-      - name: Run Apache cmdline tests against gosvn-httpd
+      - name: Run Apache cmdline tests against gosvn-httpd with runtime telemetry
         env:
-          SUITES: ${{ inputs.suites || 'basic_tests.py commit_tests.py update_tests.py lock_tests.py prop_tests.py log_tests.py copy_tests.py stat_tests.py diff_tests.py switch_tests.py authz_tests.py' }}
+          SVN_TAG: ${{ inputs.svn_tag || '1.15.0' }}
+          SUITES: ${{ inputs.suites }}
           DISABLE_V2: ${{ matrix.disable_v2 }}
         run: |
-          set -euo pipefail
-          CMDLINE_DIR="$RUNNER_TEMP/subversion/subversion/tests/cmdline"
-          WORKDIR="$RUNNER_TEMP/work"
-          mkdir -p "$WORKDIR" "$CMDLINE_DIR/svn-test-work/repositories" "$CMDLINE_DIR/svn-test-work/local_tmp"
-          HASH=$(python3 -c 'import hashlib,base64; print("{SHA}"+base64.b64encode(hashlib.sha1(b"rayjandom").digest()).decode())')
-          cat > "$WORKDIR/passwd" <<EOF
-          jrandom:$HASH
-          jconstant:$HASH
-          EOF
-          cat > "$WORKDIR/authz" <<'EOF'
-          [/]
-          * = rw
-          EOF
-          "$RUNNER_TEMP/gosvn-httpd" \
-            --listen 127.0.0.1:18080 \
-            --location "/svn-test-work/repositories=parent:$CMDLINE_DIR/svn-test-work/repositories" \
-            --location "/svn-test-work/local_tmp/repos=repo:$CMDLINE_DIR/svn-test-work/local_tmp/repos" \
-            --location "/svn-test-work/local_tmp/trojan=repo:$CMDLINE_DIR/svn-test-work/local_tmp/trojan" \
-            --password-file "$WORKDIR/passwd" \
-            --authz-file "$WORKDIR/authz" \
+          "$RUNNER_TEMP/gosvn-cmdline-runner" \
+            --mode=httpd \
+            --server-bin="$RUNNER_TEMP/gosvn-httpd" \
+            --cmdline-dir="$RUNNER_TEMP/subversion/subversion/tests/cmdline" \
+            --work-dir="$RUNNER_TEMP/work-httpd" \
+            --listen=127.0.0.1:18080 \
             --disable-v2="$DISABLE_V2" \
-            > "$WORKDIR/gosvn-httpd.log" 2>&1 &
-          SERVER_PID=$!
-          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
-
-          for _ in $(seq 1 30); do
-            if curl -fsS -o /dev/null http://127.0.0.1:18080/ 2>/dev/null || [ $? -eq 22 ]; then
-              break
-            fi
-            sleep 0.2
-          done
-
-          cd "$CMDLINE_DIR"
-          read -ra suites <<< "$SUITES"
-          for suite in "${suites[@]}"; do
-            echo "=== Running $suite against gosvn-httpd (disable-v2=$DISABLE_V2) ==="
-            python3 "./$suite" \
-              --url=http://127.0.0.1:18080 \
-              --fs-type=fsfs \
-              --bin=/usr/bin \
-              --parallel
-          done
+            --svn-bin=/usr/bin \
+            --svn-tag="$SVN_TAG" \
+            --label="gosvn-httpd (disable-v2=$DISABLE_V2)" \
+            --summary-file="$GITHUB_STEP_SUMMARY" \
+            --suites="$SUITES"
 
   apache-cmdline-svnserve:
     name: Apache cmdline vs gosvnserve (svn://)
     if: github.event_name != 'schedule' || github.event.schedule == '0 3 * * 0'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -125,56 +97,33 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends subversion python3 gcc libsvn-dev libapr1-dev
 
-      - name: Build gosvnserve
+      - name: Build gosvnserve and cmdline conformance runner
         run: |
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/gosvnserve" ./cmd/gosvnserve
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/gosvn-cmdline-runner" ./internal/cmdlineharness/cmd/gosvn-cmdline-runner
 
       - name: Fetch Apache Subversion cmdline tests and build test helpers
         uses: ./.github/actions/build-svn-cmdline-helpers
         with:
-          svn-tag: ${{ inputs.svn_tag || '1.14.5' }}
+          svn-tag: ${{ inputs.svn_tag || '1.15.0' }}
           dest-dir: ${{ runner.temp }}/subversion
 
-      - name: Run Apache cmdline tests against gosvnserve
+      - name: Run Apache cmdline tests against gosvnserve with runtime telemetry
         env:
-          SUITES: ${{ inputs.suites || 'basic_tests.py' }}
+          SVN_TAG: ${{ inputs.svn_tag || '1.15.0' }}
+          SUITES: ${{ inputs.suites }}
         run: |
-          set -euo pipefail
-          CMDLINE_DIR="$RUNNER_TEMP/subversion/subversion/tests/cmdline"
-          mkdir -p "$CMDLINE_DIR/svn-test-work/repositories" "$CMDLINE_DIR/svn-test-work/local_tmp"
-          "$RUNNER_TEMP/gosvnserve" \
-            -d \
-            --listen-host 127.0.0.1 \
-            --listen-port 13690 \
-            -r "$CMDLINE_DIR" \
-            > "$RUNNER_TEMP/gosvnserve.log" 2>&1 &
-          SERVER_PID=$!
-          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
-
-          # Wait for TCP readiness instead of a fixed sleep to avoid startup flakes.
-          ready=false
-          for _ in $(seq 1 30); do
-            if python3 -c 'import socket; s = socket.create_connection(("127.0.0.1", 13690), 0.2); s.close()' 2>/dev/null; then
-              ready=true
-              break
-            fi
-            sleep 0.2
-          done
-          if [ "$ready" != "true" ]; then
-            cat "$RUNNER_TEMP/gosvnserve.log"
-            exit 1
-          fi
-
-          cd "$CMDLINE_DIR"
-          read -ra suites <<< "$SUITES"
-          for suite in "${suites[@]}"; do
-            echo "=== Running $suite against gosvnserve ==="
-            python3 "./$suite" \
-              --url=svn://127.0.0.1:13690 \
-              --fs-type=fsfs \
-              --bin=/usr/bin \
-              --parallel
-          done
+          "$RUNNER_TEMP/gosvn-cmdline-runner" \
+            --mode=svnserve \
+            --server-bin="$RUNNER_TEMP/gosvnserve" \
+            --cmdline-dir="$RUNNER_TEMP/subversion/subversion/tests/cmdline" \
+            --work-dir="$RUNNER_TEMP/work-svnserve" \
+            --listen=127.0.0.1:13690 \
+            --svn-bin=/usr/bin \
+            --svn-tag="$SVN_TAG" \
+            --label="gosvnserve (svn://)" \
+            --summary-file="$GITHUB_STEP_SUMMARY" \
+            --suites="$SUITES"
 
   nightly-oracle-stress:
     name: High-seed DAV oracle stress & fuzz smoke
@@ -200,7 +149,8 @@ jobs:
       - name: Run high-seed differential oracle & DAV fuzz smoke
         env:
           GOSVN_ORACLE_SEEDS: "25"
+          GOSVN_PERF_SUMMARY_FILE: ${{ github.step_summary }}
         run: |
-          CGO_ENABLED=0 go test -tags integration -count=1 -v -timeout 20m -run '^(TestOracle|TestFSFSApacheVerifyAndPackInterop)' ./server/dav ./server/svnproto ./svnsync ./fs/fsfs
+          CGO_ENABLED=0 go test -tags integration -count=1 -v -timeout 20m -run '^(TestOracle|TestFSFSApacheVerifyAndPackInterop)' ./cmd/gosvn-httpd ./server/dav ./server/svnproto ./svnsync ./fs/fsfs
           CGO_ENABLED=0 go test -run '^$' -fuzz='^FuzzDAVHandler$' -fuzztime=20s ./server/dav
           CGO_ENABLED=0 go test -run '^$' -fuzz='^FuzzDAVControlXML$' -fuzztime=20s ./server/dav

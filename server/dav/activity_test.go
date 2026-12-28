@@ -29,6 +29,28 @@ func TestSVNKitDAV(t *testing.T) {
 	do("REPORT", "/!svn/bc/4/trunk", `<mergeinfo-report xmlns="svn:"><revision>-1</revision><path/></mergeinfo-report>`, 200)
 
 	h.DisableV2 = true
+	// SVNAdvertiseV2Protocol Off suppresses HTTPv2 discovery headers on OPTIONS
+	// while keeping direct HTTPv2 endpoints addressable (mod_dav_svn.c:98,
+	// version.c:285, mod_dav_svn_tests.py #8).
+	optV1 := do("OPTIONS", "/", `<options xmlns="DAV:"><activity-collection-set/></options>`, 200)
+	meKey, youngestKey := "SVN-Me-Resource", "SVN-Youngest-Rev"
+	if len(optV1.Header()[meKey]) != 0 {
+		t.Fatalf("DisableV2 OPTIONS unexpectedly advertised SVN-Me-Resource: %v", optV1.Header())
+	}
+	if len(optV1.Header()[youngestKey]) != 1 {
+		t.Fatalf("DisableV2 OPTIONS missing SVN-Youngest-Rev: %v", optV1.Header())
+	}
+	directV2Post := httptest.NewRequest("POST", "/basic/!svn/me", strings.NewReader("( create-txn )"))
+	directV2Post.Header.Set("Content-Type", "application/vnd.svn-skel")
+	directV2Rec := httptest.NewRecorder()
+	h.ServeHTTP(directV2Rec, directV2Post)
+	if directV2Rec.Code != 201 {
+		t.Fatalf("DisableV2 direct POST /!svn/me: got %d, want 201: %s", directV2Rec.Code, directV2Rec.Body)
+	}
+	directTxn := directV2Rec.Header().Get("SVN-Txn-Name")
+	do("MKCOL", "/!svn/txr/"+directTxn+"/tab%09name", "", 400)
+	do("DELETE", "/!svn/txn/"+directTxn, "", 204)
+
 	const act = "/!svn/act/test"
 	const checkout = `<checkout xmlns="DAV:"><activity-set><href>/basic` + act + `</href></activity-set></checkout>`
 	do("MKACTIVITY", act, "", 201)

@@ -102,4 +102,23 @@ jobs:
         run: go test -tags integration -count=1 -v -run '^TestCLIParityWithSVN$' ./cmd/gosvn
 
       - name: Run full integration & oracle suite against Apache SVN ${{ env.SVN_VERSION }}
+        env:
+          GOSVN_PERF_SUMMARY_FILE: ${{ github.step_summary }}
         run: go test -tags integration -count=1 -timeout 20m ./...
+
+      - name: Run DAV, mod_dav_svn, mod_authz_svn & redirect cmdline suites against gosvn-httpd
+        run: |
+          prefix="${HOME}/.local/apache-svn-${SVN_VERSION}"
+          go build -o "$RUNNER_TEMP/gosvn-httpd" ./cmd/gosvn-httpd
+          go build -o "$RUNNER_TEMP/gosvn-cmdline-runner" ./internal/cmdlineharness/cmd/gosvn-cmdline-runner
+          "$RUNNER_TEMP/gosvn-cmdline-runner" \
+            --mode=httpd \
+            --server-bin="$RUNNER_TEMP/gosvn-httpd" \
+            --cmdline-dir="${SVN_SRC}/subversion/tests/cmdline" \
+            --work-dir="$RUNNER_TEMP/cmdline-work" \
+            --listen=127.0.0.1:18081 \
+            --svn-bin="${prefix}/bin" \
+            --svn-tag="${SVN_VERSION}" \
+            --label="gosvn-httpd daily DAV/authz smoke" \
+            --summary-file="$GITHUB_STEP_SUMMARY" \
+            --suites="dav_tests.py mod_dav_svn_tests.py mod_authz_svn_tests.py redirect_tests.py"
