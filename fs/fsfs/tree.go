@@ -12,6 +12,7 @@ import (
 	"hash/fnv"
 	"io"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -25,9 +26,33 @@ import (
 
 const (
 	propEntryCacheCost       = 96
+	nodeRevCacheBaseCost     = 640
 	maxCachedFulltextBytes   = 128 << 10
 	maxFulltextBudgetDivisor = 8
 )
+
+func safeTreeCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer && v.IsNil() {
+		return context.Background()
+	}
+	return ctx
+}
+
+func isNilTreeArg(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() { //nolint:exhaustive // only pointer/interface/func/slice/map/chan values can be nil inside a non-nil interface
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Slice, reflect.Map, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
 
 // CheckPath returns the node kind, or svn.NodeNone if the path is absent.
 func (root *Root) CheckPath(ctx context.Context, nodePath string) (svn.NodeKind, error) {
@@ -118,9 +143,10 @@ func (root *Root) SortDirEntries(ctx context.Context, nodePath string, names []s
 
 // FileContents writes the expanded file contents to writer.
 func (root *Root) FileContents(ctx context.Context, nodePath string, writer io.Writer) error {
-	if writer == nil {
+	if root == nil || root.filesystem == nil || isNilTreeArg(writer) {
 		return svn.ErrIncorrectParams
 	}
+	ctx = safeTreeCtx(ctx)
 	rep, err := root.fileRep(ctx, nodePath)
 	if err != nil {
 		return err
@@ -189,6 +215,15 @@ func (root *Root) FileLength(ctx context.Context, nodePath string) (int64, error
 
 // FileChecksum returns a stored checksum when available or computes one from the file contents.
 func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.ChecksumKind) (*svn.Checksum, error) {
+	if root == nil || root.filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = safeTreeCtx(ctx)
+	switch kind {
+	case svn.ChecksumMD5, svn.ChecksumSHA1, svn.ChecksumFNV1a32:
+	default:
+		return nil, svn.NewError(svn.ErrBadChecksumKind, kind.String())
+	}
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
 		return nil, err
@@ -238,6 +273,10 @@ func checksumHash(kind svn.ChecksumKind) (hash.Hash, error) {
 
 // PathsChanged returns this revision's path changes, including node kinds for legacy revisions.
 func (root *Root) PathsChanged(ctx context.Context) (map[string]fsapi.PathChange, error) {
+	if root == nil || root.filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = safeTreeCtx(ctx)
 	changes, err := root.readChangedPaths(ctx)
 	if err != nil {
 		return nil, err
@@ -288,7 +327,7 @@ func (root *Root) readChangedPaths(ctx context.Context) (map[string]fsapi.PathCh
 	}
 	defer func() { _ = file.close() }()
 	if root.filesystem.format.Addressing == AddressingLogical {
-		offset, err := file.itemOffset(ctx, root.revision, 1)
+		offset, err := file.itemOffset(ctx, root.revision, logicalChangesItem)
 		if err != nil {
 			return nil, err
 		}
@@ -339,6 +378,7 @@ func (root *Root) NodeCreatedPath(ctx context.Context, nodePath string) (string,
 
 // NodeOrigin follows predecessors to the oldest revision in the node's lineage.
 func (root *Root) NodeOrigin(ctx context.Context, nodePath string) (svn.Revnum, error) {
+	ctx = safeTreeCtx(ctx)
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
 		return svn.InvalidRevnum, err
@@ -367,6 +407,10 @@ func (filesystem *FS) readPredecessor(ctx context.Context, id ID, seen map[ID]st
 // ClosestCopy returns the youngest copy affecting nodePath, or svn.InvalidRevnum if none exists.
 // Ported from subversion/libsvn_fs_fs/tree.c (1.15.0): fs_closest_copy, find_youngest_copyroot.
 func (root *Root) ClosestCopy(ctx context.Context, nodePath string) (string, svn.Revnum, error) {
+	if root == nil || root.filesystem == nil {
+		return "", svn.InvalidRevnum, svn.ErrIncorrectParams
+	}
+	ctx = safeTreeCtx(ctx)
 	cleaned, err := cleanPath(nodePath)
 	if err != nil {
 		return "", svn.InvalidRevnum, err
@@ -414,6 +458,10 @@ func (root *Root) wasCopied(ctx context.Context, nodePath, nodeID string) (bool,
 
 // NodeHistory lists node revisions newest first, optionally following copy sources.
 func (root *Root) NodeHistory(ctx context.Context, nodePath string, crossCopies bool) ([]fsapi.HistoryEntry, error) {
+	if root == nil || root.filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = safeTreeCtx(ctx)
 	cleaned, err := cleanPath(nodePath)
 	if err != nil {
 		return nil, err
@@ -491,7 +539,6 @@ func (root *Root) historySinceCopy(ctx context.Context, node NodeRevision, copyR
 	return history, nil
 }
 
-// Mergeinfo returns explicit mergeinfo for nodePath and, if requested, its descendants.
 // Mergeinfo returns explicit mergeinfo on nodePath and, when descendants is true, on its descendants.
 func (root *Root) Mergeinfo(ctx context.Context, nodePath string, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
 	return root.MergeinfoFiltered(ctx, nodePath, descendants, nil)
@@ -503,6 +550,10 @@ func (root *Root) Mergeinfo(ctx context.Context, nodePath string, descendants bo
 // any with malformed svn:mergeinfo) are omitted without error while readable
 // descendants under unreadable directories remain discoverable.
 func (root *Root) MergeinfoFiltered(ctx context.Context, nodePath string, descendants bool, readable func(context.Context, string) (bool, error)) (map[string]mergeinfo.Mergeinfo, error) {
+	if root == nil || root.filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = safeTreeCtx(ctx)
 	cleaned, err := cleanPath(nodePath)
 	if err != nil {
 		return nil, err
@@ -571,6 +622,13 @@ func (root *Root) collectNodeMergeinfo(ctx context.Context, nodePath string, rea
 
 // GetFileDelta streams changes from the source file to targetPath, using an empty source when source is nil.
 func (root *Root) GetFileDelta(ctx context.Context, source fsapi.Root, sourcePath, targetPath string) (delta.WindowReader, error) {
+	if root == nil || root.filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = safeTreeCtx(ctx)
+	if isNilTreeArg(source) {
+		source = nil
+	}
 	rep, err := root.fileRep(ctx, targetPath)
 	if err != nil {
 		return nil, err
@@ -649,6 +707,9 @@ func (reader *cleanupWindowReader) openDeltaSource(ctx context.Context, src *Roo
 }
 
 func (reader *cleanupWindowReader) NextWindow() (*delta.Window, error) {
+	if reader == nil || reader.WindowReader == nil {
+		return nil, io.EOF
+	}
 	window, err := reader.WindowReader.NextWindow()
 	if err != nil {
 		if errors.Is(err, io.EOF) && reader.source != nil {
@@ -662,8 +723,13 @@ func (reader *cleanupWindowReader) NextWindow() (*delta.Window, error) {
 }
 
 func (reader *cleanupWindowReader) Close() error {
-	reader.target.close()
-	reader.target = nil
+	if reader == nil {
+		return nil
+	}
+	if reader.target != nil {
+		reader.target.close()
+		reader.target = nil
+	}
 	switch s := reader.source.(type) {
 	case *baseStream:
 		s.close()
@@ -697,8 +763,15 @@ func (root *Root) nodeAt(ctx context.Context, nodePath string) (NodeRevision, er
 }
 
 func (root *Root) findNode(ctx context.Context, nodePath string) (NodeRevision, bool, error) {
+	if root == nil || root.filesystem == nil {
+		return NodeRevision{}, false, svn.ErrIncorrectParams
+	}
+	ctx = safeTreeCtx(ctx)
 	cleaned, err := cleanPath(nodePath)
 	if err != nil {
+		return NodeRevision{}, false, err
+	}
+	if err := ctx.Err(); err != nil {
 		return NodeRevision{}, false, err
 	}
 	node := root.root
@@ -775,15 +848,20 @@ func parseDirectoryEntries(data []byte) (map[string]directoryEntry, error) {
 func directoryValues(values svn.Props, txn string) (map[string]directoryEntry, error) {
 	entries := make(map[string]directoryEntry, len(values))
 	for name, value := range values {
-		kindText, idText, ok := strings.Cut(string(value), " ")
+		kindBytes, idBytes, ok := bytes.Cut(value, []byte{' '})
 		if !ok {
 			return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid directory entry %q", value))
 		}
-		kind, err := svn.ParseNodeKind(kindText)
-		if err != nil || kind != svn.NodeFile && kind != svn.NodeDir {
-			return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid directory entry kind %q", kindText))
+		var kind svn.NodeKind
+		switch string(kindBytes) {
+		case "file":
+			kind = svn.NodeFile
+		case "dir":
+			kind = svn.NodeDir
+		default:
+			return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid directory entry kind %q", kindBytes))
 		}
-		id, err := parseNodeID(idText, txn)
+		id, err := parseNodeID(string(idBytes), txn)
 		if err != nil {
 			return nil, err
 		}
@@ -805,13 +883,34 @@ func (filesystem *FS) readNode(ctx context.Context, id ID) (NodeRevision, error)
 	if offset < 0 || offset >= file.size {
 		return NodeRevision{}, corruptIndex("invalid node-revision offset")
 	}
-	var key pageKey
-	if file.index != nil {
-		key = pageKey{file.index.generation, offset}
-		if node, ok := filesystem.nodes.get(key); ok && node.ID == id {
-			return cloneNode(node), nil
-		}
+	if file.index == nil {
+		return readNodeUncached(ctx, file, offset, id)
 	}
+	key := pageKey{file.index.generation, offset}
+	if node, ok := filesystem.nodes.get(key); ok && node.ID == id {
+		return cloneNode(node), nil
+	}
+	node, err := filesystem.nodes.getOrLoad(ctx, key, func(loadCtx context.Context) (NodeRevision, int, error) {
+		data, readErr := file.recordData(loadCtx, offset)
+		if readErr != nil {
+			return NodeRevision{}, 0, readErr
+		}
+		parsed, parseErr := parseNodeRevision(data)
+		if parseErr != nil {
+			return NodeRevision{}, 0, parseErr
+		}
+		return parsed, nodeRevCacheBaseCost + len(data), nil
+	})
+	if err != nil {
+		return NodeRevision{}, err
+	}
+	if node.ID != id {
+		return NodeRevision{}, corruptIndex("node-revision ID mismatch")
+	}
+	return cloneNode(node), nil
+}
+
+func readNodeUncached(ctx context.Context, file *revisionFile, offset int64, id ID) (NodeRevision, error) {
 	data, err := file.recordData(ctx, offset)
 	if err != nil {
 		return NodeRevision{}, err
@@ -822,9 +921,6 @@ func (filesystem *FS) readNode(ctx context.Context, id ID) (NodeRevision, error)
 	}
 	if node.ID != id {
 		return NodeRevision{}, corruptIndex("node-revision ID mismatch")
-	}
-	if file.index != nil {
-		filesystem.nodes.put(key, cloneNode(node), 640+len(data))
 	}
 	return node, nil
 }

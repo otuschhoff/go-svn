@@ -8,8 +8,11 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-// logicalRootNodeItem matches SVN_FS_FS__ITEM_INDEX_ROOT_NODE in libsvn_fs_fs/index.h.
-const logicalRootNodeItem int64 = 2
+// Logical item numbers matching SVN_FS_FS__ITEM_INDEX_* in libsvn_fs_fs/index.h.
+const (
+	logicalChangesItem  int64 = 1
+	logicalRootNodeItem int64 = 2
+)
 
 // Root provides a read-only view of a committed FSFS revision.
 type Root struct {
@@ -27,7 +30,7 @@ func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*R
 	if filesystem == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	ctx = nonNilContext(ctx)
+	ctx = safeTreeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

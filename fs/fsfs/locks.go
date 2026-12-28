@@ -23,8 +23,24 @@ func lockError(code svn.Code, detail string) *svn.Error {
 	return svn.NewError(code, code.DefaultMessage()+": "+detail)
 }
 
+func validLockToken(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := range len(value) {
+		if b := value[i]; b < ' ' || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // GetLock returns the active lock on nodePath, or nil if there is none.
 func (filesystem *FS) GetLock(ctx context.Context, nodePath string) (*svn.Lock, error) {
+	if filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = safeTreeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -47,11 +63,15 @@ func (filesystem *FS) GetLock(ctx context.Context, nodePath string) (*svn.Lock, 
 
 // Lock publishes a lock on nodePath, replacing any active lock only when steal is set.
 func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment string, expiration time.Time, steal bool) (*svn.Lock, error) {
+	if filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = safeTreeCtx(ctx)
 	canonical, err := cleanPath(nodePath)
 	if err != nil {
 		return nil, err
 	}
-	if canonical == "/" || token == "" || owner == "" {
+	if canonical == "/" || !validLockToken(token) || owner == "" || strings.IndexByte(owner, 0) >= 0 || strings.IndexByte(comment, 0) >= 0 {
 		return nil, lockError(svn.ErrIncorrectParams, "invalid lock parameters")
 	}
 	var result *svn.Lock
@@ -141,6 +161,10 @@ func (filesystem *FS) writeLock(lock *svn.Lock) error {
 
 // Unlock removes a lock after checking its token and owner unless breakLock is set.
 func (filesystem *FS) Unlock(ctx context.Context, nodePath, token string, breakLock bool) error {
+	if filesystem == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = safeTreeCtx(ctx)
 	canonical, err := cleanPath(nodePath)
 	if err != nil {
 		return err
@@ -252,6 +276,13 @@ func (filesystem *FS) lockPath(digest string) string {
 
 // GetLocks lists active locks at and below nodePath within the requested depth.
 func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.Depth) (map[string]*svn.Lock, error) {
+	if filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if depth == svn.DepthExclude || depth < svn.DepthUnknown || depth > svn.DepthInfinity {
+		return nil, lockError(svn.ErrIncorrectParams, "invalid lock depth")
+	}
+	ctx = safeTreeCtx(ctx)
 	canonical, err := cleanPath(nodePath)
 	if err != nil {
 		return nil, err

@@ -113,20 +113,28 @@ func (f *nodeRevFields) set(nameBytes, valBytes []byte) bool {
 }
 
 func (f *nodeRevFields) parse(data []byte) error {
+	terminated := false
 	for rest := data; len(rest) > 0; {
-		rawLine, after, _ := bytes.Cut(rest, []byte{'\n'})
+		rawLine, after, hasNL := bytes.Cut(rest, []byte{'\n'})
 		rest = after
 		if len(rawLine) >= maxNodeRevisionLineBytes {
 			return svn.Wrap(svn.ErrFSCorrupt, "node-revision line exceeds limit", bufio.ErrTooLong)
 		}
+		if !hasNL {
+			return svn.NewError(svn.ErrFSCorrupt, "truncated node-revision header")
+		}
 		rawLine = bytes.TrimSuffix(rawLine, []byte{'\r'})
 		if len(rawLine) == 0 {
+			terminated = true
 			break
 		}
 		nameBytes, valBytes, ok := bytes.Cut(rawLine, []byte(": "))
 		if !ok || !f.set(nameBytes, valBytes) {
 			return invalidField(svn.ErrFSCorrupt, "node-revision field", string(rawLine))
 		}
+	}
+	if !terminated {
+		return svn.NewError(svn.ErrFSCorrupt, "missing node-revision header terminator")
 	}
 	return nil
 }

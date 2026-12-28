@@ -3,29 +3,46 @@ package fsfs
 import (
 	"bufio"
 	"bytes"
-	"fmt"
 	"io"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func writeBoolWord(data *bytes.Buffer, v bool) {
+	if v {
+		data.WriteString(" true")
+		return
+	}
+	data.WriteString(" false")
+}
+
 // Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): read_change.
 // low_level.c:636-639: both change lists use the same format gates.
 func (t *Transaction) writeChange(data *bytes.Buffer, id string, change fs.PathChange) {
 	format := t.filesystem.format.Number
-	fmt.Fprintf(data, "%s %s", id, change.Kind)
+	data.WriteString(id)
+	data.WriteByte(' ')
+	data.WriteString(string(change.Kind))
 	if format >= 4 {
-		fmt.Fprintf(data, "-%s", change.NodeKind.String())
+		data.WriteByte('-')
+		data.WriteString(change.NodeKind.String())
 	}
-	fmt.Fprintf(data, " %t %t", change.TextModified, change.PropsModified)
+	writeBoolWord(data, change.TextModified)
+	writeBoolWord(data, change.PropsModified)
 	if format >= 7 {
-		fmt.Fprintf(data, " %t", change.MergeinfoModified)
+		writeBoolWord(data, change.MergeinfoModified)
 	}
-	fmt.Fprintf(data, " %s\n", change.Path)
+	data.WriteByte(' ')
+	data.WriteString(change.Path)
+	data.WriteByte('\n')
 	if change.CopyFromRev.IsValid() && change.CopyFromPath != "" {
-		fmt.Fprintf(data, "%d %s", change.CopyFromRev, change.CopyFromPath)
+		data.Write(strconv.AppendInt(data.AvailableBuffer(), int64(change.CopyFromRev), 10))
+		data.WriteByte(' ')
+		data.WriteString(change.CopyFromPath)
 	}
 	data.WriteByte('\n')
 }
@@ -53,13 +70,23 @@ const (
 	maxChangesLineBytes   = 16 << 20
 )
 
+//nolint:gochecknoglobals // process-wide sync.Pool reusing 4 KiB changed-paths scanner buffers
+var changesScannerBufPool = sync.Pool{
+	New: func() any { return new([changesScannerInitBuf]byte) },
+}
+
 func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, error) {
 	var result map[string]fs.PathChange
 	if root == nil {
 		result = make(map[string]fs.PathChange)
 	}
+	bufPtr, ok := changesScannerBufPool.Get().(*[changesScannerInitBuf]byte)
+	if !ok || bufPtr == nil {
+		bufPtr = new([changesScannerInitBuf]byte)
+	}
+	defer changesScannerBufPool.Put(bufPtr)
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, changesScannerInitBuf), maxChangesLineBytes)
+	scanner.Buffer(bufPtr[:], maxChangesLineBytes)
 	for scanner.Scan() {
 		line := scanner.Text()
 		// low_level.c:313: a blank first line terminates the changes item.
