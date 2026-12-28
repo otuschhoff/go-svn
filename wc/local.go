@@ -612,7 +612,7 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 	if err != nil {
 		return err
 	}
-	if err := copyTree(source.Path, dstAbs, markers); err != nil {
+	if err := copySourceTree(source.Path, dstAbs, markers, moving); err != nil {
 		return err
 	}
 	op := copyMetadata{src: database, dst: dst, sourceRelpath: sourceRelpath, destinationRelpath: destinationRelpath, actual: actual, moving: moving}
@@ -1515,6 +1515,14 @@ func scanNode(scanner nodeScanner, node *nodeRow) error {
 	return scanner.Scan(&node.relpath, &node.opDepth, &node.reposID, &node.reposPath, &node.revision, &node.presence,
 		&node.movedHere, &node.movedTo, &node.kind, &node.properties, &node.depth, &node.checksum, &node.symlinkTarget,
 		&node.changedRevision, &node.changedDate, &node.changedAuthor, &node.translatedSize, &node.lastModified, &node.fileExternal)
+}
+
+// copySourceTree is copyTree, but as in svn a copy of an item that is missing on disk is missing too.
+func copySourceTree(source, destination string, markers map[string]bool, moving bool) error {
+	if _, err := os.Lstat(source); !moving && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+		return nil
+	}
+	return copyTree(source, destination, markers)
 }
 
 func copyTree(source, destination string, markers map[string]bool) error {
