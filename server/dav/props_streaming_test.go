@@ -141,7 +141,7 @@ func TestGetDirLargeDirectoryStreamsWithoutContentLength(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = repo.Close() }()
-	txn, err := repo.BeginTxn(ctx, 0)
+	txn, err := repo.BeginTxnForCommit(ctx, repos.CommitOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func TestGetDirLargeDirectoryStreamsWithoutContentLength(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err = txn.Commit(ctx, nil, false); err != nil {
+	if _, err = repo.CommitTxn(ctx, txn, repos.CommitOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
