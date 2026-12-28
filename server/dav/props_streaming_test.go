@@ -8,10 +8,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/radav/davxml"
+	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -126,5 +129,47 @@ func TestGetDirStreamingHTMLXMLHeadAndCancellation(t *testing.T) {
 	}
 	if err := q.writeXMLIndex(bw, children, ""); !errors.Is(err, context.Canceled) {
 		t.Fatalf("writeXMLIndex(canceled) = %v, want context.Canceled", err)
+	}
+}
+
+func TestGetDirLargeDirectoryStreamsWithoutContentLength(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	parent := t.TempDir()
+	repo, err := repos.Create(ctx, filepath.Join(parent, "many"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = repo.Close() }()
+	txn, err := repo.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = maxBufferedDirEntries + 6
+	for i := range count {
+		if err = root.MakeFile(ctx, "/f"+strconv.Itoa(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = txn.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &Handler{ParentPath: parent}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/many/", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("large dir GET status = %d, want 200", w.Code)
+	}
+	if w.Header().Get("Content-Length") != "" {
+		t.Fatalf("expected streamed large dir response without Content-Length, got %q", w.Header().Get("Content-Length"))
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `href="f0"`) || !strings.Contains(body, `href="f`+strconv.Itoa(count-1)+`"`) {
+		t.Fatalf("missing expected entries in streamed dir listing (len=%d)", len(body))
 	}
 }

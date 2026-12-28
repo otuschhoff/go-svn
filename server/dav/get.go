@@ -1,7 +1,6 @@
 package dav
 
 import (
-	"bufio"
 	"compress/zlib"
 	"context"
 	"errors"
@@ -29,6 +28,10 @@ const (
 	apacheServerVersion   = "1.15.0 (r1937767)"
 	cacheControlDynamic   = "max-age=0"
 	cacheControlImmutable = "max-age=604800" // 7 days (mod_dav_svn/repos.c:3204)
+	// Directories up to this size are rendered into a small pooled buffer with
+	// an exact Content-Length; larger directories stream through a pooled 32 KiB
+	// writer to keep per-request memory O(1) in directory size.
+	maxBufferedDirEntries = 64
 )
 
 var errDAVStreamPanic = errors.New("dav: stream panic")
@@ -355,8 +358,9 @@ func (q *request) redirectRevision(query url.Values) (bool, error) {
 }
 
 // getDir lists a directory. Links keep the peg revision of the request.
-// Streams HTML/XML incrementally through a pooled 32 KiB writer to avoid
-// double-buffering large directory listings in memory.
+// Small directories use a pooled buffer with exact Content-Length; larger
+// directories stream HTML/XML incrementally through a pooled 32 KiB writer to
+// avoid double-buffering large listings in memory.
 func (q *request) getDir(peg string) error {
 	if !strings.HasSuffix(q.r.URL.Path, "/") {
 		redirectDir(q.w, q.r)
@@ -366,31 +370,42 @@ func (q *request) getDir(peg string) error {
 	if e != nil {
 		return e
 	}
-	h := q.w.Header()
-	h.Set("Vary", "Accept-Encoding")
-	h.Set("Content-Type", q.indexType())
+	query := ""
+	if peg != "" {
+		query = "?p=" + peg
+	}
+	q.w.Header().Set("Vary", "Accept-Encoding")
+	if len(children) <= maxBufferedDirEntries {
+		b := acquireBuffer()
+		defer releaseBuffer(b)
+		if err := q.writeDirIndex(b, children, query); err != nil {
+			return err
+		}
+		q.send(http.StatusOK, q.indexType(), b)
+		return nil
+	}
+	q.w.Header().Set("Content-Type", q.indexType())
 	q.w.WriteHeader(http.StatusOK)
 	q.started = true
 	if q.r.Method == http.MethodHead {
 		return nil
 	}
-	query := ""
-	if peg != "" {
-		query = "?p=" + peg
-	}
 	bw := acquireReportWriter(q)
 	defer releaseReportWriter(bw)
-	if q.indexXSLT != "" {
-		if err := q.writeXMLIndex(bw, children, query); err != nil {
-			return err
-		}
-	} else if err := q.writeHTMLIndex(bw, children, query); err != nil {
+	if err := q.writeDirIndex(bw, children, query); err != nil {
 		return err
 	}
 	return bw.Flush()
 }
 
-func (q *request) writeXMLIndex(b *bufio.Writer, children []svn.Dirent, query string) error {
+func (q *request) writeDirIndex(w io.Writer, children []svn.Dirent, query string) error {
+	if q.indexXSLT != "" {
+		return q.writeXMLIndex(w, children, query)
+	}
+	return q.writeHTMLIndex(w, children, query)
+}
+
+func (q *request) writeXMLIndex(b io.Writer, children []svn.Dirent, query string) error {
 	if _, err := fmt.Fprintf(b, `<?xml version="1.0"?>
 <?xml-stylesheet type="text/xsl" href="%s"?>
 %s<svn version="%s"
@@ -412,11 +427,11 @@ func (q *request) writeXMLIndex(b *bufio.Writer, children []svn.Dirent, query st
 			return err
 		}
 	}
-	_, err := b.WriteString("  </index>\n</svn>\n")
+	_, err := io.WriteString(b, "  </index>\n</svn>\n")
 	return err
 }
 
-func (q *request) writeHTMLIndex(b *bufio.Writer, children []svn.Dirent, query string) error {
+func (q *request) writeHTMLIndex(b io.Writer, children []svn.Dirent, query string) error {
 	title := fmt.Sprintf("%s - Revision %d: /%s", escape(q.repo), q.rev, escape(q.name))
 	if _, err := fmt.Fprintf(b, "<html><head><title>%s</title></head>\n<body>\n <h2>%s</h2>\n <ul>\n", title, title); err != nil {
 		return err
@@ -436,10 +451,10 @@ func (q *request) writeHTMLIndex(b *bufio.Writer, children []svn.Dirent, query s
 		}
 	}
 	if q.hideSignature {
-		_, err := b.WriteString(" </ul>\n</body></html>")
+		_, err := io.WriteString(b, " </ul>\n</body></html>")
 		return err
 	}
-	_, err := b.WriteString(" </ul>\n <hr noshade><em>Powered by <a href=\"https://subversion.apache.org/\">Apache Subversion</a> version " + apacheServerVersion + ".</em>\n</body></html>")
+	_, err := io.WriteString(b, " </ul>\n <hr noshade><em>Powered by <a href=\"https://subversion.apache.org/\">Apache Subversion</a> version "+apacheServerVersion+".</em>\n</body></html>")
 	return err
 }
 
