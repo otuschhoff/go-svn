@@ -385,3 +385,25 @@ func TestLimitConcurrencyAndRecoverMiddleware(t *testing.T) {
 		}()
 	}
 }
+
+type failingResponseWriter struct {
+	http.ResponseWriter
+	n   int
+	err error
+}
+
+func (f failingResponseWriter) Write([]byte) (int, error) { return f.n, f.err }
+
+func TestPanicCommitTrackerWritePassesErrorDirectly(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("broken pipe")
+	var gotN int
+	var gotErr error
+	handler := recoverMiddleware(newSanitizedLogger(nil), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		gotN, gotErr = w.Write([]byte("hello"))
+	}))
+	handler.ServeHTTP(failingResponseWriter{ResponseWriter: httptest.NewRecorder(), n: 2, err: sentinel}, httptest.NewRequest(http.MethodGet, "/", nil))
+	if gotN != 2 || gotErr != sentinel { //nolint:errorlint // intentionally assert exact unwrapped error identity
+		t.Fatalf("Write() = (%d, %v), want (2, exact sentinel %v)", gotN, gotErr, sentinel)
+	}
+}

@@ -373,15 +373,9 @@ func (r *fileReloader[T]) refresh(now time.Time, filePath, kind, plural string, 
 func logReloadFailure(kind, plural string, err error) {
 	msg := ""
 	if err != nil {
-		msg = err.Error()
+		msg = sanitizeLogLine(err.Error())
 	}
-	b := []byte(msg)
-	for i, c := range b {
-		if c < ' ' || c == 0x7f {
-			b[i] = '?'
-		}
-	}
-	log.Printf("%s file not reloaded, the previous %s stay valid: %s", kind, plural, string(b))
+	log.Printf("%s file not reloaded, the previous %s stay valid: %s", kind, plural, msg)
 }
 
 type passwordReloader struct {

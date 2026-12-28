@@ -252,11 +252,8 @@ func (t *panicCommitTracker) WriteHeader(code int) {
 
 func (t *panicCommitTracker) Write(p []byte) (int, error) {
 	t.committed = true
-	n, err := t.ResponseWriter.Write(p)
-	if err != nil {
-		return n, fmt.Errorf("write http response: %w", err)
-	}
-	return n, nil
+	var out io.Writer = t.ResponseWriter
+	return out.Write(p)
 }
 
 // recoverMiddleware guards the outer HTTP middleware chain (redirects,
