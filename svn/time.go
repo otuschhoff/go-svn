@@ -20,6 +20,7 @@ const (
 	maxDay                = 31
 	maxHour               = 23
 	maxMinuteOrSecond     = 59
+	maxLeapSecond         = 60 // APR apr_time_exp_t permits tm_sec == 60 for leap seconds
 	legacyDayPrefix       = "(day "
 	legacyDSTSep          = ", dst "
 	legacyGMTOffSep       = ", gmt_off "
@@ -126,12 +127,19 @@ func parseCanonicalDate(value string) (time.Time, bool) {
 }
 
 func validCalendarTime(year, month, day, hour, minute, sec, nsec int, loc *time.Location) (time.Time, bool) {
-	if month < 1 || month > maxMonth || day < 1 || day > maxDay || hour < 0 || hour > maxHour || minute < 0 || minute > maxMinuteOrSecond || sec < 0 || sec > maxMinuteOrSecond {
+	if month < 1 || month > maxMonth || day < 1 || day > maxDay || hour < 0 || hour > maxHour || minute < 0 || minute > maxMinuteOrSecond || sec < 0 || sec > maxLeapSecond {
 		return time.Time{}, false
 	}
-	parsed := time.Date(year, time.Month(month), day, hour, minute, sec, nsec, loc)
+	// Validate the calendar date against the non-leap second before rolling
+	// sec == 60 forward by one second (matching APR apr_time_exp_gmt_get) so
+	// invalid dates such as 2024-02-30T23:59:60Z are still rejected.
+	baseSec := min(sec, maxMinuteOrSecond)
+	parsed := time.Date(year, time.Month(month), day, hour, minute, baseSec, nsec, loc)
 	if parsed.Year() != year || int(parsed.Month()) != month || parsed.Day() != day {
 		return time.Time{}, false
+	}
+	if sec == maxLeapSecond {
+		parsed = parsed.Add(time.Second)
 	}
 	return parsed, true
 }

@@ -46,6 +46,8 @@ func TestParseRevision(t *testing.T) {
 		{"{2024-01-01 12:30:45 +0200}", RevisionDate, "{2024-01-01T12:30:45+02:00}"},
 		{"{20240101T1230Z}", RevisionDate, "{2024-01-01T12:30:00Z}"},
 		{"{20240101T123045.5Z}", RevisionDate, "{2024-01-01T12:30:45.5Z}"},
+		{"{2024-06-30T23:59:60Z}", RevisionDate, "{2024-07-01T00:00:00Z}"},
+		{"{2024-01-01T12:30:60.5Z}", RevisionDate, "{2024-01-01T12:31:00.5Z}"},
 		{"{20240101T123045+0200}", RevisionDate, "{2024-01-01T12:30:45+02:00}"},
 	}
 	for _, test := range tests {
@@ -80,6 +82,7 @@ func TestParseRevisionRejectsInvalid(t *testing.T) {
 		"{2024-01-01 12:30:45Z}", "{2024-01-01 12:30:45 +02:00}",
 		"{20240101T123045+02:00}", "{2024-01-01T12:30:45+25:00}",
 		"{2024-01-01T12:30:45+00:60}", "{2024-01-01T12:30:45.Z}",
+		"{2024-01-01T12:30:61Z}", "{2024-02-30T23:59:60Z}",
 	} {
 		if _, err := ParseRevision(input); err == nil {
 			t.Errorf("ParseRevision(%q) succeeded", input)
@@ -121,6 +124,10 @@ func TestParseRevisionDateParityWithApacheSVN(t *testing.T) {
 		{"{20240101}", true},
 		{"{20240101T123045Z}", true},
 		{"{20240101T123045.123456Z}", true},
+		{"{2024-06-30T23:59:60Z}", true},
+		{"{2024-01-01T12:30:60Z}", true},
+		{"{2024-01-01T12:30:61Z}", false},
+		{"{2024-02-30T23:59:60Z}", false},
 		{"{2024-01-01T}", false},
 		{"{2024-1-1T}", false},
 		{"{2024-01-01 }", false},
