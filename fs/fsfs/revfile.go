@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -504,17 +505,12 @@ const (
 )
 
 func readBoundedFile(name string, limit int64) ([]byte, error) {
-	file, err := os.Open(name) //nolint:gosec // repository-internal metadata path
+	data, err := svnio.ReadFileLimit(name, limit)
 	if err != nil {
-		return nil, fmt.Errorf("open metadata file %q: %w", name, err)
-	}
-	defer func() { _ = file.Close() }()
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
+		if errors.Is(err, svnio.ErrFileTooLarge) {
+			return nil, corruptIndex("metadata file exceeds maximum size")
+		}
 		return nil, fmt.Errorf("read metadata file %q: %w", name, err)
-	}
-	if int64(len(data)) > limit {
-		return nil, corruptIndex("metadata file exceeds maximum size")
 	}
 	return data, nil
 }
@@ -529,20 +525,35 @@ func (filesystem *FS) loadPackManifest(ctx context.Context, shardText, manifestP
 			}
 			return nil, 0, fmt.Errorf("read pack manifest: %w", err)
 		}
-		fields := strings.Fields(string(manifest))
-		if filesystem.format.ShardSize > 0 && int64(len(fields)) > filesystem.format.ShardSize {
-			return nil, 0, corruptIndex("pack manifest exceeds shard size")
-		}
-		offsets := make([]int64, len(fields))
-		for i, field := range fields {
-			parsed, parseErr := strconv.ParseInt(field, 10, 64)
-			if parseErr != nil || parsed < 0 || (i > 0 && parsed < offsets[i-1]) {
-				return nil, 0, corruptIndex("invalid pack manifest")
-			}
-			offsets[i] = parsed
+		offsets, err := parsePackManifestOffsets(manifest, filesystem.format.ShardSize)
+		if err != nil {
+			return nil, 0, err
 		}
 		return offsets, manifestBaseCost + len(key) + manifestOffsetCost*cap(offsets), nil
 	})
+}
+
+func parsePackManifestOffsets(manifest []byte, shardSize int64) ([]int64, error) {
+	initCap := maxL2PInitialCap
+	if shardSize > 0 && shardSize < int64(initCap) {
+		initCap = int(shardSize)
+	}
+	offsets := make([]int64, 0, initCap)
+	for rest := manifest; ; {
+		field, after := nextASCIIField(rest)
+		if len(field) == 0 {
+			return offsets, nil
+		}
+		rest = after
+		if shardSize > 0 && int64(len(offsets)) >= shardSize {
+			return nil, corruptIndex("pack manifest exceeds shard size")
+		}
+		parsed, ok := parseNonNegInt64Bytes(field)
+		if !ok || (len(offsets) > 0 && parsed < offsets[len(offsets)-1]) {
+			return nil, corruptIndex("invalid pack manifest")
+		}
+		offsets = append(offsets, parsed)
+	}
 }
 
 func (file *revisionFile) physicalTrailer(ctx context.Context) (int64, int64, error) {
@@ -555,17 +566,19 @@ func (file *revisionFile) physicalTrailer(ctx context.Context) (int64, int64, er
 	}
 	data = bytes.TrimSuffix(data, []byte("\n"))
 	lineStart := bytes.LastIndexByte(data, '\n') + 1
-	fields := strings.Fields(string(data[lineStart:]))
-	if len(fields) != 2 {
+	first, rest := nextASCIIField(data[lineStart:])
+	second, rest := nextASCIIField(rest)
+	extra, _ := nextASCIIField(rest)
+	if len(first) == 0 || len(second) == 0 || len(extra) != 0 {
 		return 0, 0, corruptIndex("invalid physical revision trailer")
 	}
 	span := file.end - file.start
-	root, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil || root < 0 || root > span {
+	root, ok := parseNonNegInt64Bytes(first)
+	if !ok || root > span {
 		return 0, 0, corruptIndex("invalid root offset")
 	}
-	changes, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil || changes < 0 || changes > span {
+	changes, ok := parseNonNegInt64Bytes(second)
+	if !ok || changes > span {
 		return 0, 0, corruptIndex("invalid changes offset")
 	}
 	return file.start + root, file.start + changes, nil
@@ -752,9 +765,8 @@ func checksumRange(reader io.ReaderAt, offset, size int64, buffer []byte) (uint3
 	return fnvFinalize(hashes, tail), nil
 }
 
-func isHexString(s string) bool {
-	for i := range len(s) {
-		c := s[i]
+func isHexBytes(s []byte) bool {
+	for _, c := range s {
 		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
@@ -763,25 +775,29 @@ func isHexString(s string) bool {
 }
 
 func parseLogicalFooterAt(data []byte, base int64) (logicalFooter, error) {
-	fields := strings.Fields(string(data[:len(data)-1]))
-	if len(fields) != 4 || len(fields[1]) != md5.Size*2 || len(fields[3]) != md5.Size*2 {
+	f0, rest := nextASCIIField(data[:len(data)-1])
+	f1, rest := nextASCIIField(rest)
+	f2, rest := nextASCIIField(rest)
+	f3, rest := nextASCIIField(rest)
+	extra, _ := nextASCIIField(rest)
+	if len(f0) == 0 || len(f1) != md5.Size*2 || len(f2) == 0 || len(f3) != md5.Size*2 || len(extra) != 0 {
 		return logicalFooter{}, corruptIndex("invalid logical revision footer")
 	}
-	l2pOffset, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil || l2pOffset < 0 || l2pOffset >= base {
+	l2pOffset, ok := parseNonNegInt64Bytes(f0)
+	if !ok || l2pOffset >= base {
 		return logicalFooter{}, corruptIndex("invalid L2P offset")
 	}
-	p2lOffset, err := strconv.ParseInt(fields[2], 10, 64)
-	if err != nil || p2lOffset <= l2pOffset || p2lOffset >= base {
+	p2lOffset, ok := parseNonNegInt64Bytes(f2)
+	if !ok || p2lOffset <= l2pOffset || p2lOffset >= base {
 		return logicalFooter{}, corruptIndex("invalid P2L offset")
 	}
-	if !isHexString(fields[1]) {
+	if !isHexBytes(f1) {
 		return logicalFooter{}, corruptIndex("invalid L2P checksum")
 	}
-	if !isHexString(fields[3]) {
+	if !isHexBytes(f3) {
 		return logicalFooter{}, corruptIndex("invalid P2L checksum")
 	}
-	return logicalFooter{l2pOffset: l2pOffset, p2lOffset: p2lOffset, endOffset: base, l2pDigest: fields[1], p2lDigest: fields[3]}, nil
+	return logicalFooter{l2pOffset: l2pOffset, p2lOffset: p2lOffset, endOffset: base, l2pDigest: string(f1), p2lDigest: string(f3)}, nil
 }
 
 func parseLogicalFooter(data []byte) (logicalFooter, error) {
@@ -809,7 +825,7 @@ func checkMD5(reader io.Reader, want, name string) error {
 	return nil
 }
 
-func parseP2L(index []byte, fileSize int64, first svn.Revnum) ([]p2lEntry, error) {
+func parseP2L(ctx context.Context, index []byte, fileSize int64, first svn.Revnum) ([]p2lEntry, error) {
 	if !bytes.HasPrefix(index, []byte("P2L-INDEX\n")) {
 		return nil, corruptIndex("missing P2L index marker")
 	}
@@ -822,6 +838,9 @@ func parseP2L(index []byte, fileSize int64, first svn.Revnum) ([]p2lEntry, error
 	entries := make([]p2lEntry, 0, min(len(pageSizes)*8, maxP2LInitialEntries))
 	ordered := true
 	for _, encodedSize := range pageSizes {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if encodedSize > uint64(len(data)) {
 			return nil, corruptIndex("truncated P2L page")
 		}
