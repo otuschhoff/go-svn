@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
@@ -293,13 +292,22 @@ type commitMergeRange struct {
 	inheritable bool
 }
 
-// libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_change_node_prop.
+// validateCommitNodeProp validates a node property write in the exact order of
+// Apache Subversion 1.15.0 libsvn_repos/fs-wrap.c:svn_repos_fs_change_node_prop:
+//
+//  1. For non-nil svn:mergeinfo values, check for embedded NUL terminators
+//     (E200020) and validate mergeinfo syntax (E200020, rejecting CR in
+//     rangelists) BEFORE generic property validation. On multi-failure inputs
+//     such as NUL+CRLF, NUL+invalid-UTF-8, or invalid-syntax+CRLF/UTF-8,
+//     Apache surfaces E200020 rather than E125005/E125017.
+//  2. Delegate to repos.ValidateWriteProp (libsvn_repos/fs-wrap.c:validate_prop)
+//     for property name checks, non-regular svn:wc:*/svn:entry:* rejection
+//     (allowing nil deletion), UTF-8 and LF-only checks on svn:* (including
+//     invalid UTF-8 or CR inside a syntactically valid mergeinfo path), and
+//     svn:date syntax validation.
 func validateCommitNodeProp(ctx context.Context, nodePath, name string, value []byte) error {
-	if err := repos.ValidateWriteProp(name, value); err != nil {
-		return err
-	}
 	if name != props.Mergeinfo || value == nil {
-		return nil
+		return repos.ValidateWriteProp(name, value)
 	}
 	if bytes.IndexByte(value, 0) >= 0 {
 		return svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Commit rejected because mergeinfo on '%s' contains unexpected string terminator", nodePath))
@@ -310,14 +318,15 @@ func validateCommitNodeProp(ctx context.Context, nodePath, name string, value []
 		}
 		return svn.Wrap(svn.ErrMergeinfoParseError, fmt.Sprintf("Commit rejected because mergeinfo on '%s' is syntactically invalid", nodePath), err)
 	}
-	return nil
+	return repos.ValidateWriteProp(name, value)
 }
 
 // validateCommitMergeinfo validates svn:mergeinfo syntax per Apache Subversion
 // 1.15.0 libsvn_subr/mergeinfo.c (svn_mergeinfo_parse) without mutating the
 // property bytes. Each line is validated independently in O(K log K) using a
 // single reused scratch slice (matching Apache's per-line parse_revlist
-// conflict check before repeated-path merge) with context cancellation checks.
+// conflict check before repeated-path merge) with context cancellation checks
+// and bounded scratch memory.
 func validateCommitMergeinfo(ctx context.Context, value string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -344,18 +353,17 @@ func validateCommitMergeinfo(ctx context.Context, value string) error {
 func validateCommitMergeinfoLine(ctx context.Context, line string, hadLF bool, ranges *[]commitMergeRange) error {
 	// libsvn_subr/mergeinfo.c:579-621 permits a trailing comma immediately before
 	// LF (e.g. "/trunk:1,\n"), while rejecting trailing commas at EOF or before CR.
-	trailingCommaBeforeLF := hadLF && strings.HasSuffix(line, ",")
-	if trailingCommaBeforeLF {
+	// CR is intentionally not stripped here: Apache's parse_revlist rejects '\r'
+	// in rangelists with E200020 before validate_prop's E125017 LF check runs.
+	if hadLF && strings.HasSuffix(line, ",") {
 		line = line[:len(line)-1]
-	} else {
-		line = strings.TrimSuffix(line, "\r")
 	}
 	sep := strings.LastIndexByte(line, ':')
 	if sep < 0 {
 		return svn.NewError(svn.ErrMergeinfoParseError, "Pathname not terminated by ':'")
 	}
 	rawPath, rawRanges := line[:sep], line[sep+1:]
-	if !utf8.ValidString(rawPath) || strings.IndexByte(rawPath, 0) >= 0 {
+	if strings.IndexByte(rawPath, 0) >= 0 {
 		return svn.NewError(svn.ErrMergeinfoParseError, "invalid mergeinfo path")
 	}
 	compacted, err := appendCommitRangelist(ctx, (*ranges)[:0], rawRanges, maxCommitMergeRangesPerLine)

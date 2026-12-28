@@ -78,25 +78,47 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 	}
 
 	// Same-line inheritance conflicts, trailing comma at EOF or before CR, empty
-	// comma-only ranges, blank lines, spaces around commas, revisions > MaxInt32,
-	// and >10-digit revision tokens fail with ErrMergeinfoParseError.
+	// comma-only ranges, blank lines, CRLF in rangelists, spaces around commas,
+	// revisions > MaxInt32, and >10-digit revision tokens fail with ErrMergeinfoParseError.
 	for _, invalid := range []string{
 		"/trunk:1-5,3-4*",
 		"/trunk:1,",
+		"/trunk:1\r\n",
+		"/trunk:1,\r\n",
+		"badinfo\r\n",
+		"bad\xff",
 		"/trunk:,\n",
 		"/trunk:1,,\n",
 		"\n",
+		"\r\n",
 		"/trunk:1\n\n/b:2",
 		"/trunk:1 ,2",
 		"/trunk:2147483648",
 		"/trunk:00000000001",
 	} {
-		if err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte(invalid)); !errors.Is(err, svn.ErrMergeinfoParseError) {
-			t.Fatalf("validateCommitNodeProp(invalid %q) = %v, want ErrMergeinfoParseError", invalid, err)
+		err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte(invalid))
+		if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrMergeinfoParseError {
+			t.Fatalf("validateCommitNodeProp(invalid %q) = %v (code=%v ok=%v), want ErrMergeinfoParseError (200020)", invalid, err, code, ok)
 		}
 	}
-	if err = validateCommitMergeinfo(ctx, "/trunk:1,\r\n"); !errors.Is(err, svn.ErrMergeinfoParseError) {
-		t.Fatalf("validateCommitMergeinfo(trailing comma before CR) = %v, want ErrMergeinfoParseError", err)
+
+	// Multi-failure precedence matching Apache libsvn_repos/fs-wrap.c:
+	// - NUL + CRLF or NUL + invalid UTF-8 surfaces E200020 ("unexpected string terminator").
+	for _, nulCombo := range [][]byte{[]byte("/trunk:1\x00\r\n"), []byte("/trunk:\xff\x00")} {
+		err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, nulCombo)
+		if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrMergeinfoParseError || !strings.Contains(err.Error(), "unexpected string terminator") {
+			t.Fatalf("validateCommitNodeProp(NUL combo %q) = %v, want E200020 unexpected string terminator", nulCombo, err)
+		}
+	}
+	// - Syntactically valid rangelist with invalid UTF-8 or CR in the path falls through
+	//   to repos.ValidateWriteProp -> E125005 / E125017.
+	err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte("/\xff:1"))
+	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrBadPropertyValue {
+		t.Fatalf("validateCommitNodeProp(bad UTF-8 path) = %v (code=%v ok=%v), want ErrBadPropertyValue (125005)", err, code, ok)
+	}
+	err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte("/a\rb:1"))
+	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrBadPropertyValue || !errors.Is(err, svn.ErrBadPropertyValueEol) {
+		t.Fatalf("validateCommitNodeProp(CR in path) = %v (code=%v ok=%v), want ErrBadPropertyValue/ErrBadPropertyValueEol", err, code, ok)
 	}
 
 	// Pre-canceled context returns unwrapped context.Canceled directly (Tier 1).
@@ -317,20 +339,27 @@ func TestSVNServeMergeinfoParityOracle(t *testing.T) {
 		t.Fatalf("unexpected svnserve output: %s", out)
 	}
 
-	// Cross-check Apache svnserve parity for accepted and rejected edge cases:
-	// trailing comma before LF, repeated path with differing inheritance across lines,
-	// relative source path, trailing comma at EOF, and >MaxInt32 / >10-digit revisions.
+	// Cross-check Apache svnserve parity for accepted, rejected, and multi-failure
+	// precedence edge cases (exact wire error code + diagnostic substring).
 	for _, tc := range []struct {
-		name       string
-		value      string
-		wantReject bool
+		name      string
+		value     string
+		wantCode  svn.Code // 0 means commit must succeed
+		wantMatch string
 	}{
-		{"relative_path", "trunk:1", false},
-		{"trailing_comma_before_lf", "/trunk:1,\n", false},
-		{"repeated_path_diff_inh", "trunk:1-5\n/trunk:3-4*", false},
-		{"trailing_comma_at_eof", "/trunk:1,", true},
-		{"rev_over_max_int32", "/trunk:2147483648", true},
-		{"rev_over_10_digits", "/trunk:00000000001", true},
+		{"relative_path", "trunk:1", 0, ""},
+		{"trailing_comma_before_lf", "/trunk:1,\n", 0, ""},
+		{"repeated_path_diff_inh", "trunk:1-5\n/trunk:3-4*", 0, ""},
+		{"trailing_comma_at_eof", "/trunk:1,", svn.ErrMergeinfoParseError, "syntactically invalid"},
+		{"rev_over_max_int32", "/trunk:2147483648", svn.ErrMergeinfoParseError, "syntactically invalid"},
+		{"rev_over_10_digits", "/trunk:00000000001", svn.ErrMergeinfoParseError, "syntactically invalid"},
+		{"crlf_in_rangelist", "/trunk:1\r\n", svn.ErrMergeinfoParseError, "syntactically invalid"},
+		{"bad_syntax_and_crlf", "badinfo\r\n", svn.ErrMergeinfoParseError, "syntactically invalid"},
+		{"bad_syntax_and_utf8", "bad\xff", svn.ErrMergeinfoParseError, "syntactically invalid"},
+		{"nul_and_crlf", "/trunk:1\x00\r\n", svn.ErrMergeinfoParseError, "unexpected string terminator"},
+		{"nul_and_bad_utf8", "/trunk:\xff\x00", svn.ErrMergeinfoParseError, "unexpected string terminator"},
+		{"bad_utf8_path_valid_rev", "/\xff:1", svn.ErrBadPropertyValue, "UTF-8"},
+		{"cr_in_path_valid_rev", "/a\rb:1", svn.ErrBadPropertyValueEol, "non-LF"},
 	} {
 		caseRepo := filepath.Join(t.TempDir(), tc.name)
 		if createOut, createErr := exec.CommandContext(ctx, "svnadmin", "create", caseRepo).CombinedOutput(); createErr != nil { //nolint:gosec // test-only invocation of local Apache svnadmin binary
@@ -348,9 +377,27 @@ func TestSVNServeMergeinfoParityOracle(t *testing.T) {
 		if caseErr != nil {
 			t.Fatalf("svnserve -i (%s): %v: %s", tc.name, caseErr, caseOut)
 		}
-		gotReject := bytes.Contains(caseOut, []byte("200020"))
-		if gotReject != tc.wantReject {
-			t.Fatalf("Apache svnserve (%s, %q): rejected=%v, want %v (out=%s)", tc.name, tc.value, gotReject, tc.wantReject, caseOut)
+		if tc.wantCode == 0 {
+			if bytes.Contains(caseOut, []byte("failure (")) {
+				t.Fatalf("Apache svnserve (%s, %q) unexpectedly failed: %s", tc.name, tc.value, caseOut)
+			}
+		} else {
+			codeStr := strconv.Itoa(int(tc.wantCode))
+			if !bytes.Contains(caseOut, []byte(codeStr)) || !bytes.Contains(caseOut, []byte(tc.wantMatch)) {
+				t.Fatalf("Apache svnserve (%s, %q): want code %s + %q, got: %s", tc.name, tc.value, codeStr, tc.wantMatch, caseOut)
+			}
+		}
+
+		// Mirror the exact same input against our own validateCommitNodeProp.
+		localErr := validateCommitNodeProp(ctx, "/", props.Mergeinfo, []byte(tc.value))
+		if tc.wantCode == 0 {
+			if localErr != nil {
+				t.Fatalf("validateCommitNodeProp(%s, %q) = %v, want nil (Apache accepted)", tc.name, tc.value, localErr)
+			}
+			continue
+		}
+		if !errors.Is(localErr, tc.wantCode) {
+			t.Fatalf("validateCommitNodeProp(%s, %q) = %v, want error containing %d", tc.name, tc.value, localErr, tc.wantCode)
 		}
 	}
 }
