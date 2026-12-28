@@ -1,7 +1,6 @@
 package repos
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -379,14 +378,11 @@ func parseHooksEnvDocument(data []byte) (*hooksEnvDoc, error) {
 	}
 	data = bytes.TrimPrefix(data, []byte(hooksEnvUTF8BOM))
 	parser := hooksEnvParser{sections: make(map[string]map[string]string)}
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	for scanner.Scan() {
-		if err := parser.applyLine(scanner.Text()); err != nil {
+	for rawLine := range bytes.SplitSeq(data, []byte("\n")) {
+		rawLine = bytes.TrimSuffix(rawLine, []byte("\r"))
+		if err := parser.applyLine(string(rawLine)); err != nil {
 			return nil, err
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, svn.Wrap(svn.ErrMalformedFile, "read hooks-env", err)
 	}
 	parser.flush()
 	return &hooksEnvDoc{sections: compileHooksEnvSections(parser.sections)}, nil
