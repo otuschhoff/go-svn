@@ -234,14 +234,14 @@ func TestLoadCopySourceMD5AndAllZeroWildcardChecksums(t *testing.T) {
 		t.Fatalf("Load(mismatched Text-copy-source-md5) = %v, want ErrChecksumMismatch", err)
 	}
 
-	// 3. Malformed Text-copy-source-md5 hex also fails with ErrChecksumMismatch.
+	// 3. Malformed Text-copy-source-md5 hex fails with ErrBadChecksumParse (svnadmin E125012).
 	const malformedCopyMD5Dump = "SVN-fs-dump-format-version: 2\n\n" +
 		"Revision-number: 3\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n" +
 		"Node-path: copy-malformed.txt\nNode-kind: file\nNode-action: add\n" +
 		"Node-copyfrom-rev: 1\nNode-copyfrom-path: src.txt\n" +
 		"Text-copy-source-md5: not-a-hex-md5\n\n\n"
-	if err = repo.Load(ctx, strings.NewReader(malformedCopyMD5Dump), LoadOptions{}); !errors.Is(err, svn.ErrChecksumMismatch) {
-		t.Fatalf("Load(malformed Text-copy-source-md5) = %v, want ErrChecksumMismatch", err)
+	if err = repo.Load(ctx, strings.NewReader(malformedCopyMD5Dump), LoadOptions{}); !errors.Is(err, svn.ErrBadChecksumParse) {
+		t.Fatalf("Load(malformed Text-copy-source-md5) = %v, want ErrBadChecksumParse", err)
 	}
 
 	// 4. Matching non-zero Text-copy-source-md5 and all-zero Text-delta-base-md5 succeed.
@@ -307,22 +307,30 @@ func TestLoadCopySourceMD5AndAllZeroWildcardChecksums(t *testing.T) {
 	}
 
 	// 5. Cross-check against Apache svnadmin load when installed:
-	//    all-zero wildcard checksums succeed, while mismatched Text-copy-source-md5 fails with E200014.
-	if svnadminBin, lookErr := exec.LookPath("svnadmin"); lookErr == nil {
-		refDir := filepath.Join(t.TempDir(), "svnadmin-ref")
-		if out, cErr := exec.CommandContext(ctx, svnadminBin, "create", refDir).CombinedOutput(); cErr != nil { //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
-			t.Fatalf("svnadmin create: %v (%s)", cErr, out)
-		}
-		loadWild := exec.CommandContext(ctx, svnadminBin, "load", "-q", refDir) //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
-		loadWild.Stdin = strings.NewReader(wildcardDump)
-		if out, lErr := loadWild.CombinedOutput(); lErr != nil {
-			t.Fatalf("svnadmin load(wildcardDump) failed: %v (%s)", lErr, out)
-		}
-		loadBad := exec.CommandContext(ctx, svnadminBin, "load", "-q", refDir) //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
-		loadBad.Stdin = strings.NewReader(badCopyMD5Dump)
-		if out, lErr := loadBad.CombinedOutput(); lErr == nil || !bytes.Contains(out, []byte("E200014")) {
-			t.Fatalf("svnadmin load(badCopyMD5Dump) = (%v, %s), want E200014", lErr, out)
-		}
+	//    all-zero wildcard checksums succeed, mismatched Text-copy-source-md5 fails with E200014,
+	//    and malformed Text-copy-source-md5 hex fails with E125012.
+	svnadminBin, lookErr := exec.LookPath("svnadmin")
+	if lookErr != nil {
+		return
+	}
+	refDir := filepath.Join(t.TempDir(), "svnadmin-ref")
+	if out, cErr := exec.CommandContext(ctx, svnadminBin, "create", refDir).CombinedOutput(); cErr != nil { //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
+		t.Fatalf("svnadmin create: %v (%s)", cErr, out)
+	}
+	loadWild := exec.CommandContext(ctx, svnadminBin, "load", "-q", refDir) //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
+	loadWild.Stdin = strings.NewReader(wildcardDump)
+	if out, lErr := loadWild.CombinedOutput(); lErr != nil {
+		t.Fatalf("svnadmin load(wildcardDump) failed: %v (%s)", lErr, out)
+	}
+	loadBad := exec.CommandContext(ctx, svnadminBin, "load", "-q", refDir) //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
+	loadBad.Stdin = strings.NewReader(badCopyMD5Dump)
+	if out, lErr := loadBad.CombinedOutput(); lErr == nil || !bytes.Contains(out, []byte("E200014")) {
+		t.Fatalf("svnadmin load(badCopyMD5Dump) = (%v, %s), want E200014", lErr, out)
+	}
+	loadMalformed := exec.CommandContext(ctx, svnadminBin, "load", "-q", refDir) //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
+	loadMalformed.Stdin = strings.NewReader(malformedCopyMD5Dump)
+	if out, lErr := loadMalformed.CombinedOutput(); lErr == nil || !bytes.Contains(out, []byte("E125012")) {
+		t.Fatalf("svnadmin load(malformedCopyMD5Dump) = (%v, %s), want E125012", lErr, out)
 	}
 }
 

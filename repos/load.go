@@ -456,7 +456,7 @@ func (repository *Repository) applyLoadAdd(ctx context.Context, revision *loadRe
 func (repository *Repository) verifyCopySourceMD5(ctx context.Context, copyRevision svn.Revnum, copyPath, nodePath string, headers map[string]string) error {
 	wantMD5, err := parseNonZeroDumpChecksum(svn.ChecksumMD5, headers[dumpHeaderCopySourceMD5])
 	if err != nil {
-		return svn.NewError(svn.ErrChecksumMismatch, "invalid copy source MD5 for "+nodePath)
+		return err
 	}
 	if wantMD5 == nil {
 		return nil
