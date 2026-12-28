@@ -22,6 +22,7 @@ const (
 	nonInheritableSlot     = 0
 	inheritableSlot        = 1
 	maxPreallocRevs        = 1 << 20
+	mergeinfoLeadingSpace  = " \t\v\f"
 )
 
 // Inheritance selects where a mergeinfo lookup may take its value from.
@@ -55,19 +56,25 @@ type Catalog map[string]Mergeinfo
 // Parse decodes an svn:mergeinfo property value and merges repeated paths.
 func Parse(value string) (Mergeinfo, error) {
 	result := make(Mergeinfo)
+	if value == "" {
+		return result, nil
+	}
+	// Apache libsvn_subr/mergeinfo.c:parse_top permits a single optional terminal
+	// newline on a non-empty value while rejecting leading, interior, or extra
+	// trailing blank lines (including standalone "\n" or "\r\n").
+	if trimmed, hadLF := strings.CutSuffix(value, "\n"); hadLF && trimmed != "" && trimmed != "\r" {
+		value = trimmed
+	}
 	lineNumber := 0
 	for line := range strings.SplitSeq(value, "\n") {
 		lineNumber++
 		line = strings.TrimSuffix(line, "\r")
-		if line == "" {
-			continue
-		}
 		separator := strings.LastIndexByte(line, ':')
 		if separator < 0 {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, "Pathname not terminated by ':'")
 		}
 		path, ranges := line[:separator], line[separator+1:]
-		if strings.TrimLeft(ranges, " \t") == "" {
+		if strings.TrimLeft(ranges, mergeinfoLeadingSpace) == "" {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Mergeinfo for '%s' maps to an empty revision range", path))
 		}
 		if !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 || hasDotSegment(path) {
@@ -89,10 +96,10 @@ func Parse(value string) (Mergeinfo, error) {
 // ParseRangelist decodes a comma-separated list such as "3,5-8*". A trailing "*" marks a
 // non-inheritable range.
 func ParseRangelist(value string) (Rangelist, error) {
-	// Apache libsvn_subr/mergeinfo.c:parse_revlist permits leading whitespace
-	// before the first range but rejects whitespace around commas, hyphens,
-	// '*', or after the final range.
-	value = strings.TrimLeft(value, " \t")
+	// Apache libsvn_subr/mergeinfo.c:parse_revlist permits leading ASCII horizontal/
+	// vertical whitespace (' ', '\t', '\v', '\f') before the first range but rejects
+	// whitespace around commas, hyphens, '*', or after the final range.
+	value = strings.TrimLeft(value, mergeinfoLeadingSpace)
 	if value == "" {
 		return nil, svn.NewError(svn.ErrMergeinfoParseError, "empty rangelist")
 	}
