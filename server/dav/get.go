@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -52,12 +51,15 @@ const (
 	maxIPv6HexDigits      = 4
 	ipv4OctetCount        = 4
 	maxIPv4Octet          = 255
+	maxQValueMillis       = 1000
+	maxQValueFracDigits   = 3
+	qValueDecimalBase     = 10
 )
 
 var errDAVStreamPanic = errors.New("dav: stream panic")
 
 func (q *request) diffVersion() int {
-	best, quality := 0, 0.0
+	best, quality := 0, 0
 	for _, headerName := range [2]string{httpEncodingAccept, headerAccept} {
 		for _, line := range q.r.Header.Values(headerName) {
 			for token := range strings.SplitSeq(line, ",") {
@@ -74,7 +76,7 @@ func (q *request) diffVersion() int {
 	return best
 }
 
-func parseSvndiffMediaToken(token string) (int, float64, bool) {
+func parseSvndiffMediaToken(token string) (int, int, bool) {
 	k, opt, hasParam := strings.Cut(trimHTTPOWS(token), ";")
 	var v int
 	switch trimHTTPOWS(k) {
@@ -88,17 +90,55 @@ func parseSvndiffMediaToken(token string) (int, float64, bool) {
 		return 0, 0, false
 	}
 	if !hasParam {
-		return v, 1.0, true
+		return v, maxQValueMillis, true
 	}
 	qVal, hasQ := strings.CutPrefix(trimHTTPOWS(opt), "q=")
-	if !hasQ || qVal == "" {
+	if !hasQ {
 		return 0, 0, false
 	}
-	weight, err := strconv.ParseFloat(qVal, 64)
-	if err != nil || math.IsNaN(weight) || weight < 0 || weight > 1.0 {
+	weight, ok := parseRFC9110QValue(qVal)
+	if !ok {
 		return 0, 0, false
 	}
 	return v, weight, true
+}
+
+// parseRFC9110QValue parses an RFC 9110 §12.4.2 qvalue:
+//
+//	qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+//
+// returning an exact weight in [0, 1000] without floating-point rounding.
+func parseRFC9110QValue(s string) (int, bool) {
+	if len(s) == 0 || (s[0] != '0' && s[0] != '1') {
+		return 0, false
+	}
+	if len(s) == 1 {
+		return int(s[0]-'0') * maxQValueMillis, true
+	}
+	if s[1] != '.' || len(s)-2 > maxQValueFracDigits {
+		return 0, false
+	}
+	frac := s[2:]
+	if s[0] == '1' {
+		for i := range len(frac) {
+			if frac[i] != '0' {
+				return 0, false
+			}
+		}
+		return maxQValueMillis, true
+	}
+	weight := 0
+	for i := range maxQValueFracDigits {
+		weight *= qValueDecimalBase
+		if i < len(frac) {
+			c := frac[i]
+			if c < '0' || c > '9' {
+				return 0, false
+			}
+			weight += int(c - '0')
+		}
+	}
+	return weight, true
 }
 
 func (q *request) relative(raw string) (string, error) {

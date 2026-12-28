@@ -189,9 +189,14 @@ func TestLowercaseUsernameAndPublicURIZeroAlloc(t *testing.T) {
 		t.Fatalf("diffVersion(multi-header) = %d, want 2", got)
 	}
 	reqInf := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/svn/readme.txt", nil)
-	reqInf.Header.Add("Accept-Encoding", "svndiff1;q=0.5, svndiff2;q=Inf, svndiff2;q=2.0, svndiff2;q=NaN")
+	reqInf.Header.Add("Accept-Encoding", "svndiff1;q=0.5, svndiff2;q=Inf, svndiff2;q=2.0, svndiff2;q=NaN, svndiff2;q=+0.9, svndiff2;q=9e-1, svndiff2;q=0.1234, svndiff2;q=1.0000000000000001")
 	if got := (&request{r: reqInf}).diffVersion(); got != 1 {
-		t.Fatalf("diffVersion(reject Inf/2.0/NaN) = %d, want 1", got)
+		t.Fatalf("diffVersion(reject non-RFC9110 qvalues) = %d, want 1", got)
+	}
+	reqEdge := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/svn/readme.txt", nil)
+	reqEdge.Header.Add("Accept-Encoding", "svndiff1;q=0.999, svndiff2;q=1.000")
+	if got := (&request{r: reqEdge}).diffVersion(); got != 2 {
+		t.Fatalf("diffVersion(valid RFC9110 q=1.000 vs 0.999) = %d, want 2", got)
 	}
 
 	// refineDAVErrorMessage handles typed-nil *svn.Error without panicking.
