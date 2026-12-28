@@ -24,6 +24,13 @@ const (
 	deltaChainShardSizeBase  = 128
 )
 
+func revShard(rev svn.Revnum, format Format) svn.Revnum {
+	if format.Layout == LayoutLinear || format.ShardSize <= 0 {
+		return 0
+	}
+	return rev / svn.Revnum(format.ShardSize)
+}
+
 // libsvn_fs_fs/transaction.c:1971-2127 (shards_spanned, choose_delta_base).
 func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) (*Representation, error) {
 	fs := t.filesystem
@@ -32,8 +39,7 @@ func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) 
 	if node.newNode || walk <= 0 || walk > fs.config.MaxDeltificationWalk {
 		return nil, nil
 	}
-	shardSize := svn.Revnum(max(1, fs.format.ShardSize))
-	base, jumps, err := t.walkPredecessors(ctx, node.baseNode, walk, shardSize)
+	base, jumps, err := t.walkPredecessors(ctx, node.baseNode, walk)
 	if err != nil {
 		return nil, err
 	}
@@ -47,11 +53,12 @@ func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) 
 	if rep == nil || rep.ExpandedSize < minDeltaBaseExpandedSize {
 		return nil, nil
 	}
-	return fs.checkDeltaChain(ctx, rep, shardSize)
+	return fs.checkDeltaChain(ctx, rep)
 }
 
-func (t *Transaction) walkPredecessors(ctx context.Context, base NodeRevision, walk int64, shardSize svn.Revnum) (NodeRevision, int, error) {
-	last := t.base / shardSize
+func (t *Transaction) walkPredecessors(ctx context.Context, base NodeRevision, walk int64) (NodeRevision, int, error) {
+	format := t.filesystem.format
+	last := revShard(t.base, format)
 	jumps := 0
 	for i := range walk {
 		if err := ctx.Err(); err != nil {
@@ -67,7 +74,7 @@ func (t *Transaction) walkPredecessors(ctx context.Context, base NodeRevision, w
 				return NodeRevision{}, 0, err
 			}
 		}
-		if shard := base.ID.Revision / shardSize; shard != last {
+		if shard := revShard(base.ID.Revision, format); shard != last {
 			jumps++
 			last = shard
 		}
@@ -76,9 +83,9 @@ func (t *Transaction) walkPredecessors(ctx context.Context, base NodeRevision, w
 }
 
 // Shared representations can have a different chain than the noderev.
-func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation, shardSize svn.Revnum) (*Representation, error) {
+func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation) (*Representation, error) {
 	shards := 1
-	last := rep.Revision / shardSize
+	last := revShard(rep.Revision, fs.format)
 	for r, n := rep, int64(1); r != nil; n++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -86,7 +93,7 @@ func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation, shardSiz
 		if n >= 2*fs.config.MaxLinearDeltification+2 || n >= maxRepresentationDepth {
 			return nil, nil
 		}
-		if shard := r.Revision / shardSize; shard != last {
+		if shard := revShard(r.Revision, fs.format); shard != last {
 			last = shard
 			shards++
 			if shards >= maxDeltaChainShards || deltaChainShardSizeBase<<shards >= rep.ExpandedSize {

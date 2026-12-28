@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"sync"
@@ -68,6 +69,9 @@ type commitIO interface {
 
 func nonNilContext(ctx context.Context) context.Context {
 	if ctx == nil {
+		return context.Background()
+	}
+	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer && v.IsNil() {
 		return context.Background()
 	}
 	return ctx
@@ -155,13 +159,12 @@ func (transaction *Transaction) BaseRevision() svn.Revnum {
 
 // Root returns the mutable root handle for this transaction.
 func (transaction *Transaction) Root(ctx context.Context) (fsapi.TxnRoot, error) {
-	if transaction == nil {
+	if transaction == nil || transaction.filesystem == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("txn root: %w", err)
-		}
+	ctx = nonNilContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("txn root: %w", err)
 	}
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
@@ -173,13 +176,12 @@ func (transaction *Transaction) Root(ctx context.Context) (fsapi.TxnRoot, error)
 
 // Properties reads the current transaction properties from disk.
 func (transaction *Transaction) Properties(ctx context.Context) (svn.Props, error) {
-	if transaction == nil {
+	if transaction == nil || transaction.filesystem == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("txn properties: %w", err)
-		}
+	ctx = nonNilContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("txn properties: %w", err)
 	}
 	file, err := os.Open(transaction.path("props"))
 	if err != nil {
@@ -195,7 +197,7 @@ func (transaction *Transaction) Properties(ctx context.Context) (svn.Props, erro
 
 // ChangeProperty sets or deletes (when value is nil) a transaction property.
 func (transaction *Transaction) ChangeProperty(ctx context.Context, name string, value []byte) error {
-	if transaction == nil {
+	if transaction == nil || transaction.filesystem == nil {
 		return svn.ErrIncorrectParams
 	}
 	ctx = nonNilContext(ctx)
@@ -223,10 +225,10 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 
 // Abort discards the transaction and removes its on-disk state.
 func (transaction *Transaction) Abort(ctx context.Context) error {
-	if transaction == nil {
+	if transaction == nil || transaction.filesystem == nil {
 		return nil
 	}
-	defer func() { _ = transaction.filesystem.Close() }()
+	defer func() { _ = transaction.filesystem.closeRepCacheHandle() }()
 	if err := transaction.withLock(withoutCancel(ctx), transaction.removeData); err != nil {
 		return err
 	}
@@ -419,18 +421,10 @@ func writeHashAtomic(name string, properties svn.Props) error {
 }
 
 func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
-	if err := replaceFile(name, data, mode); err != nil {
+	if err := replaceFileAtomicWith(name, data, mode, true, nil); err != nil {
 		return err
 	}
 	return syncDirectory(filepath.Dir(name))
-}
-
-func replaceFile(name string, data []byte, mode os.FileMode) error {
-	return replaceFileAtomicWith(name, data, mode, true, nil)
-}
-
-func replaceFileAtomic(name string, data []byte, mode os.FileMode, flush bool) error {
-	return replaceFileAtomicWith(name, data, mode, flush, nil)
 }
 
 func replaceFileAtomicWith(name string, data []byte, mode os.FileMode, flush bool, hooks commitIO) error {

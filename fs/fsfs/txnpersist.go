@@ -288,5 +288,5 @@ func writeTxnHash(name string, values svn.Props) error {
 		return err
 	}
 	// transaction.c:1214: txn state needs atomic replacement, not durability.
-	return replaceFileAtomic(name, data.Bytes(), 0o666, false)
+	return replaceFileAtomicWith(name, data.Bytes(), txnFileMode, false, nil)
 }

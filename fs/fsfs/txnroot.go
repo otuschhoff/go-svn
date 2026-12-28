@@ -3,12 +3,15 @@ package fsfs
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
 	"os"
 	"path"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -48,12 +51,59 @@ type txnNode struct {
 	mutableCopy     string
 }
 
+func (root *TxnRoot) valid() bool {
+	return root != nil && root.transaction != nil && root.transaction.filesystem != nil
+}
+
+func isNilTxnIOArg(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() { //nolint:exhaustive // only pointer/interface/func/slice/map/chan values can be nil inside a non-nil interface
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Slice, reflect.Map, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func isWildcardTxnChecksum(sum *svn.Checksum) bool {
+	if sum == nil {
+		return true
+	}
+	var wantLen int
+	switch sum.Kind {
+	case svn.ChecksumMD5:
+		wantLen = md5.Size
+	case svn.ChecksumSHA1:
+		wantLen = sha1.Size
+	case svn.ChecksumFNV1a32:
+		wantLen = 4
+	default:
+		return false
+	}
+	if len(sum.Digest) != wantLen {
+		return false
+	}
+	for _, b := range sum.Digest {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func newTxnNode(root *Root, nodePath string, node NodeRevision) *txnNode {
 	return &txnNode{base: root, baseNode: node, basePath: nodePath, kind: node.Kind, createdPath: nodePath, copyFromRev: svn.InvalidRevnum}
 }
 
 // CheckPath returns the node kind, or svn.NodeNone if the path is absent.
 func (root *TxnRoot) CheckPath(ctx context.Context, nodePath string) (svn.NodeKind, error) {
+	if !root.valid() {
+		return svn.NodeUnknown, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
 	node, _, err := root.lookup(ctx, nodePath)
@@ -72,6 +122,10 @@ func (root *TxnRoot) CheckPath(ctx context.Context, nodePath string) (svn.NodeKi
 // NodeCreatedRevision mirrors svn_fs_node_created_rev for a working resource:
 // mutable nodes have no revision yet (mod_dav_svn/repos.c:1930-1976).
 func (root *TxnRoot) NodeCreatedRevision(ctx context.Context, nodePath string) (svn.Revnum, error) {
+	if !root.valid() {
+		return svn.InvalidRevnum, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
 	node, _, err := root.require(ctx, nodePath)
@@ -84,6 +138,10 @@ func (root *TxnRoot) NodeCreatedRevision(ctx context.Context, nodePath string) (
 // BaseNodeUnchanged compares full node-revision IDs, not just the common
 // ancestor's node ID (libsvn_fs_fs/tree.c:1385-1467, mod_dav_svn/repos.c:1997-2048).
 func (root *TxnRoot) BaseNodeUnchanged(ctx context.Context, p string, rev svn.Revnum) (bool, error) {
+	if !root.valid() {
+		return false, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	t := root.transaction
 	id := func(r svn.Revnum) (ID, error) {
 		base, e := t.filesystem.revisionRoot(ctx, r)
@@ -103,6 +161,10 @@ func (root *TxnRoot) BaseNodeUnchanged(ctx context.Context, p string, rev svn.Re
 
 // NodeProps returns a copy of the current node properties.
 func (root *TxnRoot) NodeProps(ctx context.Context, nodePath string) (svn.Props, error) {
+	if !root.valid() {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
 	node, _, err := root.require(ctx, nodePath)
@@ -117,6 +179,10 @@ func (root *TxnRoot) NodeProps(ctx context.Context, nodePath string) (svn.Props,
 
 // DirEntries lists immediate children in name order.
 func (root *TxnRoot) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirEntry, error) {
+	if !root.valid() {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
 	node, _, err := root.require(ctx, nodePath)
@@ -139,9 +205,10 @@ func (root *TxnRoot) DirEntries(ctx context.Context, nodePath string) ([]fsapi.D
 
 // FileContents writes the current full text of a file to writer.
 func (root *TxnRoot) FileContents(ctx context.Context, nodePath string, writer io.Writer) error {
-	if writer == nil {
+	if !root.valid() || isNilTxnIOArg(writer) {
 		return svn.ErrIncorrectParams
 	}
+	ctx = nonNilContext(ctx)
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
 	node, _, err := root.require(ctx, nodePath)
@@ -157,6 +224,10 @@ func (root *TxnRoot) FileContents(ctx context.Context, nodePath string, writer i
 // FileChecksum returns the stored or computed checksum of a file in the
 // transaction without re-reading protorev when MD5/SHA-1 is already recorded.
 func (root *TxnRoot) FileChecksum(ctx context.Context, nodePath string, kind svn.ChecksumKind) (*svn.Checksum, error) {
+	if !root.valid() {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	digest, err := checksumHash(kind)
 	if err != nil {
 		return nil, err
@@ -228,6 +299,10 @@ func (root *TxnRoot) addParent(ctx context.Context, cleaned, parentPath, name st
 }
 
 func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.NodeKind) error {
+	if !root.valid() {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	return root.transaction.withLock(ctx, func() error {
 		cleaned, parentPath, name, err := splitTxnPath(nodePath)
 		if err != nil {
@@ -251,6 +326,10 @@ func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.Nod
 
 // Delete removes a node and its descendants from the transaction.
 func (root *TxnRoot) Delete(ctx context.Context, nodePath string) error {
+	if !root.valid() {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	return root.transaction.withLock(ctx, func() error {
 		cleaned, parentPath, name, err := splitTxnPath(nodePath)
 		if err != nil {
@@ -277,6 +356,10 @@ func (root *TxnRoot) Delete(ctx context.Context, nodePath string) error {
 
 // Copy adds a copy of a committed node, preserving its history.
 func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, sourcePath, destinationPath string) error {
+	if !root.valid() {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	return root.transaction.withLock(ctx, func() error {
 		cleaned, parentPath, name, err := splitTxnPath(destinationPath)
 		if err != nil {
@@ -309,6 +392,10 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 
 // ChangeNodeProp sets a node property or deletes it when value is nil.
 func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, value []byte) error {
+	if !root.valid() {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	if name == "" {
 		return svn.NewError(svn.ErrIncorrectParams, "empty node property name")
 	}
@@ -332,6 +419,10 @@ func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, 
 
 // ApplyText replaces the file contents with the full text from reader.
 func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.Reader) error {
+	if !root.valid() || isNilTxnIOArg(reader) {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	t := root.transaction
 	return root.transaction.withLock(ctx, func() error {
 		if err := ctx.Err(); err != nil {
@@ -356,6 +447,10 @@ const deltaTargetFilePerm = 0o600
 // ApplyTextDelta checks the optional base checksum and stages windows in the transaction directory.
 // The handler owns the base descriptor until completion or a window error.
 func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checksum *svn.Checksum) (_ delta.WindowHandler, err error) {
+	if !root.valid() {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	t := root.transaction
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -402,6 +497,10 @@ func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksu
 		digest, err = checksumHash(checksum.Kind)
 		if err != nil {
 			return nil, 0, svn.ErrChecksumMismatch
+		}
+		if isWildcardTxnChecksum(checksum) {
+			digest = nil
+			checksum = nil
 		}
 	}
 	if node.text == nil && node.baseNode.Text == nil {
@@ -484,6 +583,9 @@ var (
 )
 
 func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
+	if h == nil || h.root == nil {
+		return svn.ErrIncorrectParams
+	}
 	if w == nil {
 		return h.Close()
 	}
@@ -522,6 +624,9 @@ func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
 }
 
 func (h *txnWindowHandler) Close() (err error) {
+	if h == nil || h.root == nil {
+		return svn.ErrIncorrectParams
+	}
 	if h.closed {
 		return errDeltaAlreadyClosed
 	}

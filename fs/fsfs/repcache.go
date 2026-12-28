@@ -126,7 +126,18 @@ func (fs *FS) Close() error {
 	if fs.revFiles != nil {
 		fs.revFileCleanup.Stop()
 		fs.revFiles.closeAll()
+		// Clear revFiles so any subsequent read re-arms runtime.AddCleanup.
+		fs.revFiles = nil
 	}
+	return fs.closeRepCache()
+}
+
+func (fs *FS) closeRepCacheHandle() error {
+	if fs == nil {
+		return nil
+	}
+	fs.cacheMu.Lock()
+	defer fs.cacheMu.Unlock()
 	return fs.closeRepCache()
 }
 

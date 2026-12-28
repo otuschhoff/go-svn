@@ -72,7 +72,7 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 	}
 	ctx = nonNilContext(ctx)
 	defer func() {
-		if closeErr := transaction.filesystem.Close(); resultErr == nil {
+		if closeErr := transaction.filesystem.closeRepCacheHandle(); resultErr == nil {
 			resultErr = closeErr
 		} else if closeErr != nil {
 			resultErr = errors.Join(resultErr, closeErr)
@@ -243,6 +243,35 @@ func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revn
 	if err := transaction.finalize(ctx, revisionPath, revisionData, next-1); err != nil {
 		_ = os.Remove(revpropPath)
 		return err
+	}
+	if err := transaction.verifyStagedRevision(ctx, revisionPath, next); err != nil {
+		_ = os.Remove(revisionPath)
+		_ = os.Remove(revpropPath)
+		return err
+	}
+	return nil
+}
+
+// verifyStagedRevision enforces [debug] verify-before-commit on logical-addressed
+// repositories before db/current is replaced (libsvn_fs_fs/transaction.c:3908).
+func (transaction *Transaction) verifyStagedRevision(ctx context.Context, revisionPath string, next svn.Revnum) error {
+	if !transaction.filesystem.config.VerifyBeforeCommit || transaction.filesystem.format.Addressing != AddressingLogical {
+		return nil
+	}
+	f, err := os.Open(revisionPath) //nolint:gosec // staged revision file inside db/revs
+	if err != nil {
+		return fmt.Errorf("open staged revision r%d for verification: %w", next, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat staged revision r%d for verification: %w", next, err)
+	}
+	if err = verifyIndexes(ctx, f, info.Size(), next, 1); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return fmt.Errorf("verify-before-commit r%d: %w", next, err)
 	}
 	return nil
 }

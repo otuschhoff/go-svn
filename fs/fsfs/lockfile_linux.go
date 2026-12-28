@@ -15,9 +15,13 @@ func lockFile(file *os.File) error {
 	if err := waitLock(func() error { return unix.Flock(int(file.Fd()), unix.LOCK_EX) }); err != nil {
 		return err
 	}
-	return waitLock(func() error {
+	if err := waitLock(func() error {
 		return unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLKW, &unix.Flock_t{Type: unix.F_WRLCK})
-	})
+	}); err != nil {
+		_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
+		return err
+	}
+	return nil
 }
 
 func tryLockFile(file *os.File) error {
@@ -25,6 +29,7 @@ func tryLockFile(file *os.File) error {
 		return fmt.Errorf("try flock %s: %w", file.Name(), err)
 	}
 	if err := unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_WRLCK}); err != nil {
+		_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
 		return fmt.Errorf("try record lock on %s: %w", file.Name(), err)
 	}
 	return nil
