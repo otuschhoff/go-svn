@@ -94,7 +94,6 @@ const (
 	upperHexDigits      = "0123456789ABCDEF"
 	hookLockEscapeExtra = 2 // "%XX" adds 2 bytes over the original ASCII byte
 	hookLockEntryDelim  = 2 // "|" + "\n"
-	stackCommitKeySlots = 16
 
 	commitMergeinfoLeadingSpace = " \t\v\f\r"
 	maxCommitMergeRevDigits     = 10      // svn_revnum_parse in libsvn_subr/types.c
@@ -106,18 +105,6 @@ type commitMergeRange struct {
 	start       int32
 	end         int32
 	inheritable bool
-}
-
-func sortedMapKeys[V any](m map[string]V, scratch *[stackCommitKeySlots]string) []string {
-	keys := scratch[:0]
-	if len(m) > len(scratch) {
-		keys = make([]string, 0, len(m))
-	}
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
 }
 
 // ValidateNodeWriteProp validates a node property write in the exact order of
@@ -414,7 +401,7 @@ func (repository *Repository) BeginTxnForCommit(ctx context.Context, options Com
 		return nil, err
 	}
 	options.Properties = repository.commitProperties(options.Properties)
-	var keyScratch [stackCommitKeySlots]string
+	var keyScratch [stackMapKeySlots]string
 	for _, name := range sortedMapKeys(options.Properties, &keyScratch) {
 		if err := transaction.ChangeProperty(ctx, name, options.Properties[name]); err != nil {
 			_ = transaction.Abort(withoutCancel(ctx))
@@ -512,7 +499,7 @@ func lockTokenContent(tokens map[string]string) []byte {
 		}
 		return append(out, '\n')
 	}
-	var keyScratch [stackCommitKeySlots]string
+	var keyScratch [stackMapKeySlots]string
 	for _, name := range sortedMapKeys(tokens, &keyScratch) {
 		out = appendEscapedLockEntry(out, name, tokens[name])
 	}
@@ -554,7 +541,7 @@ func stripTxnProperties(ctx context.Context, txn fs.Txn) (svn.Props, error) {
 	if err != nil {
 		return nil, err
 	}
-	var keyScratch [stackCommitKeySlots]string
+	var keyScratch [stackMapKeySlots]string
 	for _, name := range sortedMapKeys(props, &keyScratch) {
 		if !strings.HasPrefix(name, txnPropPrefix) {
 			continue
@@ -573,7 +560,7 @@ func cleanupFailedCommit(ctx context.Context, txn fs.Txn, props svn.Props, commi
 		return
 	}
 	// libsvn_repos/fs-wrap.c:96-113: best-effort restoration on failed publication.
-	var keyScratch [stackCommitKeySlots]string
+	var keyScratch [stackMapKeySlots]string
 	for _, name := range sortedMapKeys(props, &keyScratch) {
 		if strings.HasPrefix(name, txnPropPrefix) {
 			_ = txn.ChangeProperty(cleanupCtx, name, props[name])

@@ -41,7 +41,6 @@ const (
 	maxHooksEnvLeaderRetries = 2
 	minHooksEnvBufBytes      = 4 << 10
 	maxHooksEnvPooledBytes   = 64 << 10
-	stackHooksEnvKeySlots    = 16
 )
 
 //nolint:gochecknoglobals // immutable OS hook extension lists
@@ -479,19 +478,12 @@ func (p *hooksEnvParser) applyLine(rawLine []byte) error {
 
 func compileHooksEnvSections(rawSections map[string]map[string]string) map[string][]string {
 	compiled := make(map[string][]string, len(rawSections))
-	var keyStack [stackHooksEnvKeySlots]string
+	var keyStack [stackMapKeySlots]string
 	for sec, kv := range rawSections {
 		if len(kv) == 0 {
 			continue
 		}
-		keys := keyStack[:0]
-		if len(kv) > len(keyStack) {
-			keys = make([]string, 0, len(kv))
-		}
-		for k := range kv {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
+		keys := sortedMapKeys(kv, &keyStack)
 		env := make([]string, 0, len(keys))
 		for _, k := range keys {
 			env = append(env, k+"="+kv[k])

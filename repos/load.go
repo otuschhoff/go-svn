@@ -11,7 +11,6 @@ import (
 	"hash"
 	"io"
 	"path"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +29,6 @@ const (
 	maxDumpHeaderLineBytes    = 64 << 10
 	initialDumpRecordAllocCap = 64 << 10
 	loadReaderBufBytes        = 32 << 10
-	stackLoadKeySlots         = 16
 	dumpAbortTimeout          = 5 * time.Second
 	hashfileEnd               = "END\n"
 )
@@ -260,18 +258,6 @@ func (s *loadState) beginRevision(ctx context.Context, record dumpRecord) error 
 	return s.openLoadTransaction(ctx, properties)
 }
 
-func sortedLoadPropKeys(m svn.Props, scratch *[stackLoadKeySlots]string) []string {
-	keys := scratch[:0]
-	if len(m) > len(scratch) {
-		keys = make([]string, 0, len(m))
-	}
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
 func (s *loadState) openLoadTransaction(ctx context.Context, properties svn.Props) error {
 	transaction, err := s.repo.fs.BeginTxn(ctx, s.youngest)
 	if err != nil {
@@ -285,8 +271,8 @@ func (s *loadState) openLoadTransaction(ctx context.Context, properties svn.Prop
 		return fmt.Errorf("open load txn root: %w", err)
 	}
 	s.current.transaction, s.current.root = transaction, root
-	var keyStack [stackLoadKeySlots]string
-	for _, name := range sortedLoadPropKeys(properties, &keyStack) {
+	var keyStack [stackMapKeySlots]string
+	for _, name := range sortedMapKeys(properties, &keyStack) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -298,8 +284,8 @@ func (s *loadState) openLoadTransaction(ctx context.Context, properties svn.Prop
 }
 
 func reconcileLoadedProps(ctx context.Context, current, desired svn.Props, apply func(name string, value []byte) error) error {
-	var keyStack [stackLoadKeySlots]string
-	for _, name := range sortedLoadPropKeys(current, &keyStack) {
+	var keyStack [stackMapKeySlots]string
+	for _, name := range sortedMapKeys(current, &keyStack) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -310,7 +296,7 @@ func reconcileLoadedProps(ctx context.Context, current, desired svn.Props, apply
 			return err
 		}
 	}
-	for _, name := range sortedLoadPropKeys(desired, &keyStack) {
+	for _, name := range sortedMapKeys(desired, &keyStack) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

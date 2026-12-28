@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"path"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +29,6 @@ const (
 	maxReposTreeDepth  = 1024
 	dumpWriterBufBytes = 32 << 10
 	dumpPropOverhead   = 16
-	stackDumpKeySlots  = 16
 	dumpDecimalBase    = 10
 
 	dumpHeaderFormatVersion  = "SVN-fs-dump-format-version"
@@ -185,16 +183,8 @@ func (repository *Repository) dumpRevision(ctx context.Context, writer io.Writer
 			return err
 		}
 	}
-	var pathStack [stackDumpKeySlots]string
-	nodePaths := pathStack[:0]
-	if len(changes) > len(pathStack) {
-		nodePaths = make([]string, 0, len(changes))
-	}
-	for nodePath := range changes {
-		nodePaths = append(nodePaths, nodePath)
-	}
-	slices.Sort(nodePaths)
-	for _, nodePath := range nodePaths {
+	var pathStack [stackMapKeySlots]string
+	for _, nodePath := range sortedMapKeys(changes, &pathStack) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -512,16 +502,8 @@ func encodeDumpProperties(properties svn.Props) []byte {
 		approx += len(name) + len(val) + dumpPropOverhead
 	}
 	data.Grow(approx)
-	var keyStack [stackDumpKeySlots]string
-	names := keyStack[:0]
-	if len(properties) > len(keyStack) {
-		names = make([]string, 0, len(properties))
-	}
-	for name := range properties {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for _, name := range names {
+	var keyStack [stackMapKeySlots]string
+	for _, name := range sortedMapKeys(properties, &keyStack) {
 		value := properties[name]
 		hdr := data.AvailableBuffer()
 		hdr = append(hdr, 'K', ' ')

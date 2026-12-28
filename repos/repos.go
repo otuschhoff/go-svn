@@ -7,6 +7,7 @@ import (
 	"io"
 	"path"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,7 +25,27 @@ const (
 	revpropActionAdd    = "A"
 	revpropHookPre      = "pre-revprop-change"
 	revpropHookPost     = "post-revprop-change"
+	stackMapKeySlots    = 16
 )
+
+func sortedMapKeys[V any](m map[string]V, scratch *[stackMapKeySlots]string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	var keys []string
+	if scratch != nil && len(m) <= len(scratch) {
+		keys = scratch[:0]
+	} else {
+		keys = make([]string, 0, len(m))
+	}
+	for k := range m {
+		keys = append(keys, k)
+	}
+	if len(keys) > 1 {
+		slices.Sort(keys)
+	}
+	return keys
+}
 
 func isNilCoreArg(v any) bool {
 	if v == nil {

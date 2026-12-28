@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"slices"
 	"strings"
 	"time"
 
@@ -22,7 +21,6 @@ const (
 	lockActionUnlock       = "unlock"
 	hookFlagFalse          = "0"
 	hookFlagTrue           = "1"
-	stackLockKeySlots      = 16
 )
 
 // libsvn_fs/fs-loader.c: svn_fs_lock_many. Printable ASCII is XML-safe.
@@ -82,15 +80,8 @@ func (repository *Repository) LockMany(ctx context.Context, base string, revisio
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var nameStack [stackLockKeySlots]string
-	names := nameStack[:0]
-	if len(revisions) > len(nameStack) {
-		names = make([]string, 0, len(revisions))
-	}
-	for name := range revisions {
-		names = append(names, name)
-	}
-	slices.Sort(names)
+	var nameStack [stackMapKeySlots]string
+	names := sortedMapKeys(revisions, &nameStack)
 	targets := make([]lockTarget, 0, len(names))
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
@@ -117,15 +108,8 @@ func (repository *Repository) UnlockMany(ctx context.Context, base string, token
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var nameStack [stackLockKeySlots]string
-	names := nameStack[:0]
-	if len(tokens) > len(nameStack) {
-		names = make([]string, 0, len(tokens))
-	}
-	for name := range tokens {
-		names = append(names, name)
-	}
-	slices.Sort(names)
+	var nameStack [stackMapKeySlots]string
+	names := sortedMapKeys(tokens, &nameStack)
 	targets := make([]lockTarget, 0, len(names))
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
