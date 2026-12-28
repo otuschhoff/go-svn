@@ -19,7 +19,6 @@ import (
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/ra"
-	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server/authz"
 	"github.com/otuschhoff/go-svn/svn"
@@ -232,11 +231,10 @@ func (q *request) merge() error {
 	case resourceKindVTxn:
 		_ = os.Remove(q.activity(a.id))
 	}
-	options := q.r.Header.Get(davxml.Options)
-	if strings.Contains(options, davOptionReleaseLocks) && len(tokens) > 0 {
+	if hasDAVOption(q.r.Header, davOptionReleaseLocks) && len(tokens) > 0 {
 		_ = q.repository.UnlockMany(q.ctx, "/", tokens, false, nil)
 	}
-	q.mergeResponse(info, strings.Contains(options, davOptionNoMergeResponse))
+	q.mergeResponse(info, hasDAVOption(q.r.Header, davOptionNoMergeResponse))
 	return nil
 }
 

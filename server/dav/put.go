@@ -20,11 +20,27 @@ const (
 	httpHeaderContentType     = "Content-Type"
 	headerSVNBaseMD5          = "X-SVN-Base-Fulltext-MD5"
 	headerSVNResultMD5        = "X-SVN-Result-Fulltext-MD5"
+	wildcardMD5Hex            = "00000000000000000000000000000000"
 	spillPatternSource        = "dav-source-*"
 	spillPatternPut           = "dav-put-*"
 	baseChecksumMismatchMsg   = "Base checksum mismatch on"
 	resultChecksumMismatchMsg = "Checksum mismatch for"
 )
+
+func parseOptionalMD5Header(val string) (string, error) {
+	if val == "" {
+		return "", nil
+	}
+	if _, err := svn.ParseChecksumHex(svn.ChecksumMD5, val); err != nil {
+		return "", svn.ErrIncorrectParams
+	}
+	// Apache svn_checksum_parse_hex returns a NULL checksum for an all-zero digest,
+	// treating it as a wildcard that always matches.
+	if val == wildcardMD5Hex {
+		return "", nil
+	}
+	return val, nil
+}
 
 // repos.c:2935-3025,3047-3086. Stage the fulltext before editing the
 // transaction so a truncated request cannot install partial data.
@@ -37,12 +53,13 @@ func (q *request) put(p string, kind svn.NodeKind) error {
 		return svn.ErrFSNotFound
 	}
 	diff := q.r.Header.Get(httpHeaderContentType) == davxml.Svndiff
-	base := q.r.Header.Get(headerSVNBaseMD5)
-	resultMD5 := q.r.Header.Get(headerSVNResultMD5)
-	if base != "" {
-		if _, err := svn.ParseChecksumHex(svn.ChecksumMD5, base); err != nil {
-			return svn.ErrIncorrectParams
-		}
+	base, err := parseOptionalMD5Header(q.r.Header.Get(headerSVNBaseMD5))
+	if err != nil {
+		return err
+	}
+	resultMD5, err := parseOptionalMD5Header(q.r.Header.Get(headerSVNResultMD5))
+	if err != nil {
+		return err
 	}
 	var source io.ReadSeeker
 	if diff || base != "" {
@@ -180,7 +197,7 @@ func stagePutPayload(ctx context.Context, body io.Reader, diff bool, source io.R
 }
 
 func checkMD5(p, which, want, got string) error {
-	if want == "" || strings.EqualFold(want, got) {
+	if want == "" || want == wildcardMD5Hex || strings.EqualFold(want, got) {
 		return nil
 	}
 	if _, e := svn.ParseChecksumHex(svn.ChecksumMD5, want); e != nil {

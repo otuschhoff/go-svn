@@ -490,6 +490,9 @@ func (q *request) fileRevsReport(b *bufio.Writer, x *report) error {
 }
 
 func (q *request) writeFileRevision(b *bufio.Writer, f ra.FileRevision) error {
+	if closer, ok := f.Delta.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
+	}
 	if err := q.ctx.Err(); err != nil {
 		return err
 	}

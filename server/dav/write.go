@@ -565,7 +565,7 @@ func (q *request) deletePath(p string, kind svn.NodeKind, lock *svn.Lock) error 
 		return e
 	}
 	// mod_dav_svn/lock.c:885-935: DELETE releases a direct lock before MERGE.
-	if lock != nil && !strings.Contains(q.r.Header.Get(davxml.Options), davOptionKeepLocks) {
+	if lock != nil && !hasDAVOption(q.r.Header, davOptionKeepLocks) {
 		if e := q.repository.Unlock(q.ctx, p, lock.Token, false); e != nil {
 			return e
 		}
