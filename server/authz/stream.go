@@ -2,6 +2,7 @@ package authz
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -64,11 +65,15 @@ func invalid(format string, args ...any) *svn.Error {
 
 func malformed(msg string) *svn.Error { return svn.NewError(svn.ErrMalformedFile, msg) }
 
+//nolint:gochecknoglobals // immutable UTF-8 BOM byte prefix stripped on line 1
+var utf8BOMBytes = []byte(utf8BOM)
+
 type fileParser struct {
 	*parser
 	*pendingOption
-	global bool
-	seen   map[string]bool
+	global  bool
+	seen    map[string]bool
+	lineBuf []byte
 }
 
 type pendingOption struct {
@@ -76,6 +81,24 @@ type pendingOption struct {
 	name    string
 	start   location
 	value   strings.Builder
+}
+
+// readAuthzLine returns the next '\n'-delimited line directly from r's buffer
+// without heap allocations when the line fits in authzReaderBufBytes (4 KiB),
+// spilling to *scratch only for lines longer than the buffer.
+func readAuthzLine(r *bufio.Reader, lr *io.LimitedReader, scratch *[]byte) ([]byte, error) {
+	part, err := r.ReadSlice('\n')
+	if !errors.Is(err, bufio.ErrBufferFull) || lr.N <= 0 {
+		return part, err
+	}
+	buf := (*scratch)[:0]
+	buf = append(buf, part...)
+	for errors.Is(err, bufio.ErrBufferFull) && lr.N > 0 {
+		part, err = r.ReadSlice('\n')
+		buf = append(buf, part...)
+	}
+	*scratch = buf
+	return buf, err
 }
 
 // Ported from subversion/libsvn_subr/config_file.c (1.15.0): svn_config__parse_stream,
@@ -92,7 +115,7 @@ func (p *parser) parseFile(src io.Reader, global bool) error {
 	defer releaseAuthzReader(r)
 	for n := 1; ; n++ {
 		loc := location{file, n}
-		line, err := r.ReadString('\n')
+		line, err := readAuthzLine(r, lr, &f.lineBuf)
 		if lr.N <= 0 {
 			return loc.wrap(malformed("Authz stream exceeds maximum size"))
 		}
@@ -108,22 +131,22 @@ func (p *parser) parseFile(src io.Reader, global bool) error {
 	}
 }
 
-func (f *fileParser) parseLine(line string, loc location) error {
-	line = strings.TrimLeft(line, "\r")
+func (f *fileParser) parseLine(line []byte, loc location) error {
+	line = bytes.TrimLeft(line, "\r")
 	if loc.line == 1 {
-		line = strings.TrimPrefix(line, utf8BOM)
+		line = bytes.TrimPrefix(line, utf8BOMBytes)
 	}
-	trimmed := strings.TrimLeft(line, space)
+	trimmed := bytes.TrimLeft(line, space)
 	indented := len(trimmed) != len(line)
-	if f.start.line != 0 && indented && trimmed != "" {
+	if f.start.line != 0 && indented && len(trimmed) != 0 {
 		f.value.WriteByte(' ')
-		f.value.WriteString(strings.TrimRight(trimmed, space))
+		f.value.Write(bytes.TrimRight(trimmed, space))
 		return nil
 	}
 	if err := f.flush(); err != nil {
 		return err
 	}
-	if trimmed == "" {
+	if len(trimmed) == 0 {
 		return nil
 	}
 	return loc.wrap(f.startLine(trimmed, indented, loc))
@@ -139,7 +162,7 @@ func (f *fileParser) flush() error {
 	return err
 }
 
-func (f *fileParser) startLine(line string, indented bool, loc location) error {
+func (f *fileParser) startLine(line []byte, indented bool, loc location) error {
 	switch line[0] {
 	case '#':
 		if indented {
@@ -150,11 +173,12 @@ func (f *fileParser) startLine(line string, indented bool, loc location) error {
 		if indented {
 			return malformed("Section header must start in the first column")
 		}
-		header, _, _ := strings.Cut(line[1:], "\x00")
-		section, _, ok := strings.Cut(header, "]")
+		header, _, _ := bytes.Cut(line[1:], []byte{0})
+		sectionBytes, _, ok := bytes.Cut(header, []byte{']'})
 		if !ok {
 			return malformed("Section header must end with ']'")
 		}
+		section := string(sectionBytes)
 		f.section = section
 		return f.open(section, loc.file)
 	}
@@ -164,13 +188,13 @@ func (f *fileParser) startLine(line string, indented bool, loc location) error {
 	if indented {
 		return malformed("Option expected")
 	}
-	sep := strings.IndexAny(line, ":=\x00")
+	sep := bytes.IndexAny(line, ":=\x00")
 	if sep < 0 || line[sep] == 0 {
 		return malformed("Option must end with ':' or '='")
 	}
-	f.name = strings.TrimRight(line[:sep], space)
+	f.name = string(bytes.TrimRight(line[:sep], space))
 	f.start = loc
-	f.value.WriteString(strings.Trim(line[sep+1:], space))
+	f.value.Write(bytes.Trim(line[sep+1:], space))
 	return nil
 }
 

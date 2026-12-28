@@ -154,6 +154,8 @@ func TestHTPasswdModAuthnFileConformityAndHardening(t *testing.T) {
 		"emptyhash:" + shaFixture,
 		"gecos-sha:" + shaFixture + ":Alice Smith:extra",
 		"gecos-apr1:$apr1$Salt1234$" + string(apr1[:]) + ":APR1 Comment",
+		"bad-apr1:$apr1$Salt1234$!!!!!!!!!!!!!!!!!!!!!!",
+		"bad-apr1:" + shaFixture,
 		"bad-bcrypt:$2y$99$invalidcostandlength",
 		"bad\x00user:" + shaFixture,
 		"bad\tuser:" + shaFixture,
@@ -184,6 +186,16 @@ func TestHTPasswdModAuthnFileConformityAndHardening(t *testing.T) {
 	}
 	if verify("bad-bcrypt", "anything") {
 		t.Fatal("malformed bcrypt hash unexpectedly accepted")
+	}
+	if verify("bad-apr1", "password") {
+		t.Fatal("corrupt leading $apr1$ entry must not fall through to duplicate line")
+	}
+	// Long (>64-byte) APR1 passwords exercise encodeAPR1MD5's heap fallback.
+	longAPR1Pass := strings.Repeat("LongPass!", 10)
+	longAPR1Hash := encodeAPR1MD5(longAPR1Pass, "Ab12Cd34")
+	longVerify := HTPasswdFile("long:$apr1$Ab12Cd34$" + string(longAPR1Hash[:]) + "\n")
+	if !longVerify("long", longAPR1Pass) || longVerify("long", longAPR1Pass+"x") {
+		t.Fatal("APR1 verification failed for >64-byte password")
 	}
 	for _, ctrlUser := range []string{"bad\x00user", "bad\tuser", "bad\x7fuser"} {
 		if verify(ctrlUser, "password") {

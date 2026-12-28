@@ -16,9 +16,11 @@
 // $2y$), APR1-MD5 ($apr1$), and legacy {SHA} digests, matching Apache httpd
 // mod_authn_file's top-down scan:
 //
-//   - Only the first entry for a given username is considered; a disabled
-//     leading entry (such as "alice:!" or "alice:*") cannot be re-enabled by a
-//     later duplicate line.
+//   - Only the first entry for a given username is considered; a disabled or
+//     malformed leading entry (such as "alice:!", "alice:*", or an invalid
+//     bcrypt/$apr1$/{SHA} digest) is rejected at parse time while still
+//     recording the username so it cannot be re-enabled by a later duplicate
+//     line.
 //   - Optional trailing colon-delimited fields ("user:hash:comment") are
 //     ignored after the password hash field.
 //   - Usernames containing ASCII control characters and passwords exceeding

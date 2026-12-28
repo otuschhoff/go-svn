@@ -45,6 +45,8 @@ const (
 	vhostPathPrefix     = "vhost/"
 	repoFormatEntry     = "format"
 	repoDBEntry         = "db"
+	winErrInvalidName   = syscall.Errno(123) // ERROR_INVALID_NAME
+	winErrDirectory     = syscall.Errno(267) // ERROR_DIRECTORY
 )
 
 func nonNilContext(ctx context.Context) context.Context {
@@ -248,14 +250,8 @@ func isRepository(dir string) bool {
 // silently falling back to an enclosing repository (check_repos_path).
 func probeFailed(err error) bool {
 	// svn_types.h:277-287, io.c:2154-2164: valid FS names may be invalid on disk.
-	if os.PathSeparator == '\\' {
-		const (
-			errorInvalidName = syscall.Errno(123)
-			errorDirectory   = syscall.Errno(267)
-		)
-		if errors.Is(err, errorInvalidName) || errors.Is(err, errorDirectory) {
-			return false
-		}
+	if os.PathSeparator == '\\' && (errors.Is(err, winErrInvalidName) || errors.Is(err, winErrDirectory)) {
+		return false
 	}
 	return !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)
 }

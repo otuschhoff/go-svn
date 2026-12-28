@@ -418,7 +418,8 @@ func (c *RepoConfig) loadAuthz(ctx context.Context, loc *Location, doc *config.D
 	}
 	defer rules.release()
 	var groups configData
-	if groupsName, found := doc.Lookup(sectionGeneral, optGroupsDB); found {
+	groupsName, hasGroups := doc.Lookup(sectionGeneral, optGroupsDB)
+	if hasGroups {
 		groupPath := accessPath(base, groupsName)
 		groups, err = readAccessFile(ctx, loc, groupPath)
 		if err != nil {
@@ -432,7 +433,7 @@ func (c *RepoConfig) loadAuthz(ctx context.Context, loc *Location, doc *config.D
 	}
 	c.Authz, err = rulesets.get(ctx, rules, groups, func() (*authz.Authz, error) {
 		var g io.Reader
-		if groups.stamp != (configStamp{}) {
+		if hasGroups {
 			g = bytes.NewReader(groups.data)
 		}
 		return authz.Parse(bytes.NewReader(rules.data), g)

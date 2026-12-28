@@ -253,4 +253,27 @@ func TestParseTypedNilReadersAndConcurrentReaderPoolReuse(t *testing.T) {
 		})
 	}
 	wg.Wait()
+
+	// Long (> 4 KiB) comment, section, and group lines spill cleanly across ReadSlice chunks,
+	// and >16 ACEs in one rule exercise the heap-fallback key sort in expandACL.
+	longComment := "# " + strings.Repeat("c", 10_000) + "\n"
+	longGroupLine := "devs = " + strings.Repeat("u,", 2500) + "alice\n"
+	var manyACEs strings.Builder
+	manyACEs.WriteString("\ufeff")
+	manyACEs.WriteString(longComment)
+	manyACEs.WriteString("[groups]\n")
+	manyACEs.WriteString(longGroupLine)
+	manyACEs.WriteString("[/]\n@devs = rw\n* = r\n")
+	for i := range 20 {
+		manyACEs.WriteString("user")
+		manyACEs.WriteByte(byte('a' + i))
+		manyACEs.WriteString(" = r\n")
+	}
+	azLong, err := Parse(strings.NewReader(manyACEs.String()), nil)
+	if err != nil {
+		t.Fatalf("Parse(>4KiB lines + >16 ACEs): %v", err)
+	}
+	if !azLong.Check("", "/trunk", "alice", Write) || azLong.Check("", "/trunk", "bob", Write) {
+		t.Fatal("unexpected access result after >4KiB line spill")
+	}
 }

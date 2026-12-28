@@ -26,8 +26,32 @@ const (
 	authCacheBudget          = 1024
 	cacheKeyLenBytes         = 8
 	cacheKeyStackBuf         = 128
+	apr1PasswordStackBuf     = 64
 	maxHTPasswdPasswordBytes = 4096
 )
+
+//nolint:gochecknoglobals // immutable APR1 base64-64 alphabet membership table
+var apr1ValidTable = buildAPR1ValidTable()
+
+func buildAPR1ValidTable() [256]bool {
+	var t [256]bool
+	for i := range len(apr1Alphabet) {
+		t[apr1Alphabet[i]] = true
+	}
+	return t
+}
+
+func isValidAPR1Hash(hash string) bool {
+	if len(hash) != apr1HashLen {
+		return false
+	}
+	for i := range len(hash) {
+		if !apr1ValidTable[hash[i]] {
+			return false
+		}
+	}
+	return true
+}
 
 type htpasswdEntry struct {
 	bcryptHash []byte
@@ -169,7 +193,7 @@ func parseHTPasswdHash(value string) (htpasswdEntry, bool) {
 	}
 	if rest, ok := strings.CutPrefix(value, apr1Prefix); ok {
 		salt, hash, found := strings.Cut(rest, "$")
-		if !found || len(salt) == 0 || len(salt) > apr1MaxSalt || len(hash) != apr1HashLen {
+		if !found || len(salt) == 0 || len(salt) > apr1MaxSalt || !isValidAPR1Hash(hash) {
 			return htpasswdEntry{}, false
 		}
 		return htpasswdEntry{apr1Salt: salt, apr1Hash: []byte(hash)}, true
@@ -187,8 +211,15 @@ var (
 )
 
 func encodeAPR1MD5(password, salt string) [apr1HashLen]byte {
-	pwBytes := []byte(password)
-	saltBytes := []byte(salt)
+	var pwStack [apr1PasswordStackBuf]byte
+	var pwBytes []byte
+	if len(password) <= len(pwStack) {
+		pwBytes = pwStack[:copy(pwStack[:], password)]
+	} else {
+		pwBytes = []byte(password)
+	}
+	var saltStack [apr1MaxSalt]byte
+	saltBytes := saltStack[:copy(saltStack[:], salt)]
 
 	alt := md5.New()
 	_, _ = alt.Write(pwBytes)
