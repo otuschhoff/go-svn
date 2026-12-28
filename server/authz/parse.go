@@ -39,10 +39,11 @@ type pendingACE struct {
 }
 
 const (
-	tokenAnonymous     = "$anonymous"
-	tokenAuthenticated = "$authenticated"
-	reservedNameStarts = "@$&*~"
-	stackACEKeySlots   = 16
+	tokenAnonymous        = "$anonymous"
+	tokenAuthenticated    = "$authenticated"
+	reservedNameStarts    = "@$&*~"
+	stackACEKeySlots      = 16
+	maxReusableMergedACEs = 64
 )
 
 func isNilAuthzReader(r io.Reader) bool {
@@ -302,28 +303,36 @@ func (p *parser) expandACL(c *parsedACL) error {
 	if len(c.pending) == 0 {
 		return nil
 	}
-	if p.merged == nil {
-		p.merged = make(map[string]pendingACE, len(c.pending))
+	// Reuse p.merged only for typical-sized ACLs so a single large early ACL
+	// never leaves p.merged oversized for subsequent small ACLs.
+	var merged map[string]pendingACE
+	if len(c.pending) <= maxReusableMergedACEs {
+		if p.merged == nil {
+			p.merged = make(map[string]pendingACE, len(c.pending))
+		} else {
+			clear(p.merged)
+		}
+		merged = p.merged
 	} else {
-		clear(p.merged)
+		merged = make(map[string]pendingACE, len(c.pending))
 	}
 	for _, e := range c.pending {
-		if err := p.mergeAlias(p.merged, e); err != nil {
+		if err := p.mergeAlias(merged, e); err != nil {
 			return err
 		}
 	}
 	var keyStack [stackACEKeySlots]string
 	keys := keyStack[:0]
-	if len(p.merged) > len(keyStack) {
-		keys = make([]string, 0, len(p.merged))
+	if len(merged) > len(keyStack) {
+		keys = make([]string, 0, len(merged))
 	}
-	for key := range p.merged {
+	for key := range merged {
 		keys = append(keys, key)
 	}
 	slices.Sort(keys)
 	c.entries = make([]ace, 0, len(keys))
 	for _, key := range keys {
-		e := p.merged[key]
+		e := merged[key]
 		if strings.HasPrefix(e.name, "@") {
 			g := p.groups[e.name]
 			if g == nil {

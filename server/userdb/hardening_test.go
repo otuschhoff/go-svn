@@ -190,6 +190,11 @@ func TestHTPasswdModAuthnFileConformityAndHardening(t *testing.T) {
 	if verify("bad-apr1", "password") {
 		t.Fatal("corrupt leading $apr1$ entry must not fall through to duplicate line")
 	}
+	if parsedEntries := parseHTPasswdEntries(data); len(parsedEntries) == 0 {
+		t.Fatal("expected valid entries in parseHTPasswdEntries")
+	} else if _, kept := parsedEntries["bad-apr1"]; kept {
+		t.Fatal("parseHTPasswdEntries retained corrupt $apr1$ digest instead of rejecting it at parse time")
+	}
 	// Long (>64-byte) APR1 passwords exercise encodeAPR1MD5's heap fallback.
 	longAPR1Pass := strings.Repeat("LongPass!", 10)
 	longAPR1Hash := encodeAPR1MD5(longAPR1Pass, "Ab12Cd34")
