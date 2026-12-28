@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/conformance"
 	_ "github.com/otuschhoff/go-svn/radav"
@@ -357,5 +359,111 @@ func TestWriteErrorLogsTypedIntegerAttributesOnly(t *testing.T) {
 	}
 	if attrs[1].Key != "code" || attrs[1].Value.Kind() != slog.KindInt64 || attrs[1].Value.Int64() != int64(svn.ErrRADAVRequestFailed) {
 		t.Fatalf("attr[1] = (%q, %v, %v), want (\"code\", Int64, %d)", attrs[1].Key, attrs[1].Value.Kind(), attrs[1].Value, int64(svn.ErrRADAVRequestFailed))
+	}
+}
+
+func TestServeHTTPNilGuards(t *testing.T) {
+	t.Parallel()
+	root := fixture(t)
+
+	// Nil ResponseWriter must return cleanly without panicking.
+	(&Handler{ParentPath: root}).ServeHTTP(nil, httptest.NewRequest(http.MethodGet, "/", nil))
+
+	// Nil Handler must answer 500 without panicking inside deferred recoverPanic.
+	var nilHandler *Handler
+	w := httptest.NewRecorder()
+	nilHandler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("nil Handler status = %d, want 500", w.Code)
+	}
+
+	h := &Handler{ParentPath: root, MaxRequestSize: 1024}
+
+	// Nil *http.Request must answer 400 Bad Request.
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, nil)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("nil Request status = %d, want 400", w.Code)
+	}
+
+	// Request with nil URL must answer 400 Bad Request.
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, &http.Request{Method: http.MethodGet})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("nil URL status = %d, want 400", w.Code)
+	}
+
+	// Synthetic request with nil Body and MaxRequestSize > 0 must not panic.
+	req := httptest.NewRequest(http.MethodOptions, "/basic", nil)
+	req.Body = nil
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("nil Body OPTIONS status = %d, want 200", w.Code)
+	}
+
+	// Direct request.decode with nil Body must return io.EOF cleanly.
+	q := &request{r: &http.Request{Method: "PROPFIND"}, w: httptest.NewRecorder()}
+	var dst struct{}
+	if err := q.decode(&dst); !errors.Is(err, io.EOF) {
+		t.Fatalf("decode(nil Body) = %v, want io.EOF", err)
+	}
+}
+
+type failingResponseWriter struct {
+	header http.Header
+	err    error
+}
+
+func (f *failingResponseWriter) Header() http.Header {
+	if f.header == nil {
+		f.header = make(http.Header)
+	}
+	return f.header
+}
+
+func (*failingResponseWriter) WriteHeader(int) {}
+
+func (f *failingResponseWriter) Write([]byte) (int, error) {
+	return 0, f.err
+}
+
+func TestStreamingWriteErrorsPassThroughUnwrapped(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("broken pipe")
+	fw := &failingResponseWriter{err: sentinel}
+
+	rt := &responseTracker{ResponseWriter: fw}
+	if _, err := rt.Write([]byte("x")); err != sentinel { //nolint:errorlint // intentionally asserting zero-alloc direct pass-through identity
+		t.Fatalf("responseTracker.Write error = %v (%T), want exact sentinel", err, err)
+	}
+	if !rt.committed {
+		t.Fatal("expected responseTracker.committed == true after Write")
+	}
+
+	q := &request{
+		r: httptest.NewRequest("REPORT", "/basic", nil),
+		w: fw,
+	}
+	if _, err := q.Write([]byte("<S:report/>")); err != sentinel { //nolint:errorlint // intentionally asserting zero-alloc direct pass-through identity
+		t.Fatalf("request.Write error = %v (%T), want exact sentinel", err, err)
+	}
+	if !q.started {
+		t.Fatal("expected request.started == true after Write")
+	}
+}
+
+type stubTxnRoot struct{ fs.TxnRoot }
+
+func TestWriteErrorCopyNilTxnGuard(t *testing.T) {
+	t.Parallel()
+	h := &Handler{}
+	r := httptest.NewRequest("COPY", "/basic/trunk", nil)
+	w := httptest.NewRecorder()
+	// Non-nil tree with nil txn must not panic on q.txn.Name() when formatting COPY ErrFSNotFound.
+	q := &request{ctx: t.Context(), r: r, w: w, tree: stubTxnRoot{}}
+	h.writeError(w, r, q, svn.ErrFSNotFound)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", w.Code)
 	}
 }

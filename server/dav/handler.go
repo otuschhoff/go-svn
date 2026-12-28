@@ -51,10 +51,16 @@ type Handler struct {
 }
 
 const (
-	xmlType               = `text/xml; charset="utf-8"`
-	declaration           = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-	maxIfHeaderBytes      = 8190     // httpd.h LimitRequestFieldSize
-	maxDAVXMLRequestBytes = 16 << 20 // bound control/REPORT XML when MaxRequestSize is 0
+	xmlType                 = `text/xml; charset="utf-8"`
+	htmlErrorType           = "text/html; charset=iso-8859-1"
+	octetStreamType         = "application/octet-stream"
+	declaration             = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+	httpHeaderContentLength = "Content-Length"
+	httpHeaderVary          = "Vary"
+	httpHeaderAllow         = "Allow"
+	httpEncodingAccept      = "Accept-Encoding"
+	maxIfHeaderBytes        = 8190     // httpd.h LimitRequestFieldSize
+	maxDAVXMLRequestBytes   = 16 << 20 // bound control/REPORT XML when MaxRequestSize is 0
 )
 
 type resource struct {
@@ -217,18 +223,22 @@ func (h *Handler) sendHTML(w http.ResponseWriter, r *http.Request, status int, e
 		rt.committed = true
 		w = rt.ResponseWriter
 	}
-	w.Header().Set("Content-Type", "text/html; charset=iso-8859-1")
+	w.Header().Set(httpHeaderContentType, htmlErrorType)
 	w.WriteHeader(status)
-	if r.Method == "HEAD" {
+	methodName := ""
+	if r != nil {
+		methodName = r.Method
+	}
+	if methodName == http.MethodHead {
 		return
 	}
-	method := html.EscapeString(r.Method)
+	method := html.EscapeString(methodName)
 	escapedExtra := html.EscapeString(extra)
 	escapedMsg := html.EscapeString(http.StatusText(status))
 	escapedStatus := html.EscapeString(strconv.Itoa(status))
 	detail := htmlStatusDetail(status, method, escapedExtra)
 	separator := "<hr>\n"
-	if h.HideSignature {
+	if h != nil && h.HideSignature {
 		separator = ""
 	}
 	body := "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n" +
@@ -251,18 +261,15 @@ func (rt *responseTracker) WriteHeader(statusCode int) {
 func (rt *responseTracker) Write(p []byte) (int, error) {
 	w := rt.ResponseWriter
 	if !rt.committed {
-		ct := w.Header().Get("Content-Type")
+		ct := w.Header().Get(httpHeaderContentType)
 		if ct == "" {
-			ct = "application/octet-stream"
+			ct = octetStreamType
 		}
-		w.Header().Set("Content-Type", ct)
+		w.Header().Set(httpHeaderContentType, ct)
 		rt.committed = true
 	}
-	n, err := w.Write(p)
-	if err != nil {
-		return n, fmt.Errorf("write response: %w", err)
-	}
-	return n, nil
+	// Pass streaming ResponseWriter.Write errors through directly (Tier 1).
+	return w.Write(p) //nolint:wrapcheck // caller-owned streaming http.ResponseWriter
 }
 
 func (rt *responseTracker) Unwrap() http.ResponseWriter {
@@ -271,15 +278,29 @@ func (rt *responseTracker) Unwrap() http.ResponseWriter {
 
 // ServeHTTP opens a separate authenticated RA session for each request.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if w == nil {
+		return
+	}
+	if h == nil {
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	if r == nil || r.URL == nil {
+		h.sendHTML(w, r, http.StatusBadRequest, "")
+		return
+	}
 	rt := &responseTracker{ResponseWriter: w}
 	w = rt
 	defer h.recoverPanic(rt, r)
+	if r.Body == nil {
+		r.Body = http.NoBody
+	}
 	if h.MaxRequestSize > 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, h.MaxRequestSize)
 	}
 	// httpd.h:197-198 LimitRequestFieldSize; ra_serf/commit.c:1450-1468
 	// retries a DELETE with a lock-token-list body after a 400.
-	for _, v := range r.Header.Values("If") {
+	for _, v := range r.Header.Values(davHeaderIf) {
 		if len("If: ")+len(v) > maxIfHeaderBytes {
 			h.sendHTML(w, r, http.StatusBadRequest, "Size of a request header field exceeds server limit.")
 			return
@@ -543,7 +564,7 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, q *request,
 		)
 	}
 	// repos.c:4243-4250: COPY errors identify the missing destination, not the source URI.
-	copyTargetMissing := code == svn.ErrFSNotFound && r.Method == "COPY" && q.tree != nil
+	copyTargetMissing := code == svn.ErrFSNotFound && r.Method == "COPY" && q.tree != nil && q.txn != nil
 	if copyTargetMissing {
 		message = fmt.Sprintf("File not found: transaction '%s', path '/%s'", q.txn.Name(), q.name)
 	}
@@ -588,8 +609,7 @@ func refineDAVErrorMessage(method string, q *request, e error, status int, code 
 	case method == "COPY" && code == svn.ErrFSPathSyntax:
 		return http.StatusBadRequest, "Request specifies an invalid path."
 	case method == "REPORT":
-		var public *svn.Error
-		if errors.As(e, &public) && (code == svn.ErrFSPathSyntax || code == svn.ErrFSNotFile || code == svn.ErrFSNotFound) {
+		if public, ok := errors.AsType[*svn.Error](e); ok && (code == svn.ErrFSPathSyntax || code == svn.ErrFSNotFile || code == svn.ErrFSNotFound) {
 			return status, public.Message
 		}
 	}
@@ -597,7 +617,7 @@ func refineDAVErrorMessage(method string, q *request, e error, status int, code 
 }
 
 func sendError(w http.ResponseWriter, status int, code svn.Code, message string) {
-	w.Header().Set("Content-Type", xmlType)
+	w.Header().Set(httpHeaderContentType, xmlType)
 	w.WriteHeader(status)
 	// util.c:775-794. ra_serf's multistatus parser needs explicit prefixes.
 	fmt.Fprintf(w, declaration+`<D:error xmlns:D="%s" xmlns:m="http://apache.org/dav/xmlns" xmlns:C="%s"><C:error/><m:human-readable errcode="%d">
@@ -629,29 +649,29 @@ func (q *request) requestAllowed() bool {
 // transfer, not append an XML error to file contents or a partial REPORT.
 func (q *request) Write(p []byte) (int, error) {
 	if !q.started && q.r.Method == "REPORT" {
-		q.w.Header().Set("Content-Type", xmlType)
-		vary := "Accept-Encoding"
+		q.w.Header().Set(httpHeaderContentType, xmlType)
+		vary := httpEncodingAccept
 		if q.r.Header.Get(davxml.Label) != "" {
 			vary = davxml.Label + "," + vary
 		}
-		q.w.Header().Set("Vary", vary)
+		q.w.Header().Set(httpHeaderVary, vary)
 	}
 	q.started = true
-	n, e := q.w.Write(p)
-	if e != nil {
-		return n, fmt.Errorf("write response: %w", e)
-	}
-	return n, nil
+	// Pass streaming ResponseWriter.Write errors through directly (Tier 1).
+	return q.w.Write(p) //nolint:wrapcheck // caller-owned streaming http.ResponseWriter
 }
 
 func (q *request) decode(v any) error {
-	return decodeXML(xml.NewDecoder(http.MaxBytesReader(q.w, q.r.Body, maxDAVXMLRequestBytes)), v)
+	body := q.r.Body
+	if body == nil {
+		body = http.NoBody
+	}
+	return decodeXML(xml.NewDecoder(http.MaxBytesReader(q.w, body, maxDAVXMLRequestBytes)), v)
 }
 
 func decodeXML(d *xml.Decoder, v any) error {
 	if e := d.Decode(v); e != nil {
-		var maxBytes *http.MaxBytesError
-		if errors.Is(e, io.EOF) || errors.As(e, &maxBytes) {
+		if _, isMaxBytes := errors.AsType[*http.MaxBytesError](e); errors.Is(e, io.EOF) || isMaxBytes {
 			return e //nolint:wrapcheck // callers tell an empty or oversized body from malformed XML
 		}
 		return svn.ErrIncorrectParams
@@ -664,10 +684,10 @@ func decodeXML(d *xml.Decoder, v any) error {
 
 func (q *request) send(status int, typ string, b *bytes.Buffer) {
 	h := q.w.Header()
-	h.Set("Content-Type", typ)
-	h.Set("Content-Length", strconv.Itoa(b.Len()))
+	h.Set(httpHeaderContentType, typ)
+	h.Set(httpHeaderContentLength, strconv.Itoa(b.Len()))
 	q.w.WriteHeader(status)
-	if q.r.Method != "HEAD" {
+	if q.r.Method != http.MethodHead {
 		_, _ = b.WriteTo(q.w)
 	}
 }
@@ -706,7 +726,7 @@ func (q *request) options(v1 bool) error {
 	if kind == svn.NodeNone {
 		allow = "OPTIONS,MKCOL,PUT,LOCK"
 	}
-	h.Set("Allow", allow)
+	h.Set(httpHeaderAllow, allow)
 	var x struct {
 		XMLName  xml.Name  `xml:"DAV: options"`
 		Activity *struct{} `xml:"DAV: activity-collection-set"`
@@ -728,7 +748,7 @@ func (q *request) options(v1 bool) error {
 		fmt.Fprintf(b, "<D:activity-collection-set><D:href>%s/!svn/act/</D:href></D:activity-collection-set>", escape(q.root))
 	}
 	b.WriteString("</D:options-response>\n")
-	h.Set("Vary", "Accept-Encoding")
+	h.Set(httpHeaderVary, httpEncodingAccept)
 	q.send(http.StatusOK, xmlType, b)
 	return nil
 }
@@ -743,7 +763,7 @@ func addCapabilities(h http.Header, list string) {
 func (q *request) advertise(v1 bool) {
 	h := q.w.Header()
 	// Preserve svn_dav.h spelling: SVNKit matches OPTIONS header names case-sensitively.
-	h[davxml.YoungestRev] = []string{fmt.Sprint(q.youngest)}
+	h[davxml.YoungestRev] = []string{strconv.FormatInt(int64(q.youngest), revnumBase)}
 	h[davxml.RepositoryUUID] = []string{q.uuid}
 	h[davxml.RepositoryMergeInfo] = []string{"yes"}
 	if !v1 {
