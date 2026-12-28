@@ -651,21 +651,18 @@ func (q *request) addCommitMetadata(pc *propCollector) {
 }
 
 func (q *request) collectLockAndFallbackType(pc *propCollector, name string) error {
-	if pc.d != nil && pc.d.Kind == svn.NodeFile && pc.wantsLock {
-		lock := pc.preloadedLock
-		if !pc.lockPreloaded {
-			var err error
-			lock, err = q.GetLock(q.ctx, name)
-			if err != nil {
-				return err
-			}
-			if lock != nil {
-				q.lockHeaders(lock)
-			}
+	fileWantsLock := pc.d != nil && pc.d.Kind == svn.NodeFile && pc.wantsLock
+	lock := pc.preloadedLock
+	if fileWantsLock && !pc.lockPreloaded {
+		var err error
+		lock, err = q.GetLock(q.ctx, name)
+		if err != nil {
+			return err
 		}
-		if lock != nil {
-			pc.lockXML = activeLock(lock, "0")
-		}
+		q.lockHeaders(lock)
+	}
+	if fileWantsLock && lock != nil {
+		pc.lockXML = activeLock(lock, "0")
 	}
 	pc.live("lockdiscovery", pc.lockXML)
 	if pc.f.Prop == nil && pc.d != nil && !pc.collection && q.kind != "ver" {
