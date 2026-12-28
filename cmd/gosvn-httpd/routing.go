@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"path"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -18,16 +19,21 @@ const (
 	maxHostHeaderBytes = 1024
 )
 
+func hasUnicodeControl(s string) bool {
+	return strings.IndexFunc(s, unicode.IsControl) >= 0
+}
+
 // validateMountPrefix canonicalizes and validates an HTTP mount prefix.
 // Empty "" and "/" both normalize to "" (the server root). It rejects "//",
-// traversal segments, whitespace/control bytes, '?', '#', '\', and Go 1.22+
-// http.ServeMux routing metacharacters ('{', '}', '$') so ServeMux.Handle can
-// never panic or interpret a repository prefix as a wildcard parameter.
+// traversal segments, Unicode whitespace/control runes (matching server/dav),
+// '?', '#', '\', and Go 1.22+ http.ServeMux routing metacharacters ('{', '}',
+// '$') so ServeMux.Handle can never panic or capture wildcards.
 func validateMountPrefix(raw string) (string, error) {
 	if raw == "" || raw == "/" {
 		return "", nil
 	}
-	if !utf8.ValidString(raw) || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+	if !utf8.ValidString(raw) || hasUnicodeControl(raw) || strings.IndexFunc(raw, unicode.IsSpace) >= 0 ||
+		!strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
 		return "", fmt.Errorf("invalid mount %q", raw)
 	}
 	for i := range len(raw) {
@@ -44,8 +50,9 @@ func validateMountPrefix(raw string) (string, error) {
 }
 
 // validateAuthzPath validates an optional --authz-file or location AuthzFile
-// value, ensuring in-repository "^/path" specs are clean, non-empty, and free
-// of control characters.
+// value, ensuring in-repository "^/path" specs are valid UTF-8, free of
+// Unicode control characters (including C1 controls per server/config.go), and
+// slash-segment clean while still allowing literal FSFS backslashes.
 func validateAuthzPath(spec string) error {
 	if spec == "" {
 		return nil
@@ -56,9 +63,7 @@ func validateAuthzPath(spec string) error {
 		}
 	}
 	if name, ok := strings.CutPrefix(spec, repoAuthzPrefix); ok {
-		// Literal '\' is a valid FSFS filename character (see server/config.go),
-		// so only slash-segment cleanliness is enforced here.
-		if name == "" || strings.Contains(name, "//") || path.Clean("/"+name) != "/"+name {
+		if name == "" || !utf8.ValidString(name) || hasUnicodeControl(name) || strings.Contains(name, "//") || path.Clean("/"+name) != "/"+name {
 			return errors.New("invalid repository authz path")
 		}
 	}
@@ -75,7 +80,7 @@ func isAllowedRedirectStatus(status int) bool {
 }
 
 func isCleanRedirectPrefix(p string) bool {
-	if p == "" || !utf8.ValidString(p) || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+	if p == "" || !utf8.ValidString(p) || hasUnicodeControl(p) || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
 		return false
 	}
 	for i := range len(p) {
@@ -114,12 +119,7 @@ func isSafeRedirectTargetPath(targetPath string) bool {
 	if len(targetPath) > 1 && (targetPath[1] == '/' || targetPath[1] == '\\') {
 		return false
 	}
-	for i := range len(targetPath) {
-		if targetPath[i] < ' ' || targetPath[i] == 0x7f || targetPath[i] == '\\' {
-			return false
-		}
-	}
-	return true
+	return !hasUnicodeControl(targetPath)
 }
 
 func isValidOptionalPort(port string) bool {

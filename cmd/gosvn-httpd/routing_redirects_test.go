@@ -47,6 +47,9 @@ func TestMountPrefixValidationWildcardAndDuplicateGuards(t *testing.T) {
 		"/svn#frag",
 		`/svn\sub`,
 		"/svn/\x00bad",
+		"/svn/\u0085bad",
+		"/svn/\u009fbad",
+		"/svn/\u00a0bad",
 		"/svn/\xff",
 	} {
 		if err := mountPrefix(http.NewServeMux(), bad, http.NotFoundHandler()); err == nil {
@@ -59,9 +62,10 @@ func TestMountPrefixValidationWildcardAndDuplicateGuards(t *testing.T) {
 		}
 	}
 
-	// Invalid ^/ authz path in single-mount mode is rejected upfront, while
-	// literal FSFS backslashes (such as ^/policy\..\rules) remain valid on every OS.
-	for _, badAuthz := range []string{"^/", "^/../secret", "^/a//b", "bad\npath"} {
+	// Invalid ^/ authz path in single-mount mode (including invalid UTF-8 and
+	// Unicode C1 controls such as U+0085) is rejected upfront, while literal FSFS
+	// backslashes (such as ^/policy\..\rules) remain valid on every OS.
+	for _, badAuthz := range []string{"^/", "^/../secret", "^/a//b", "bad\npath", "^/policy\u0085", "^/policy\xff"} {
 		opts := options{base: dav.Handler{RootPath: repoPath, MountPath: "/svn", AuthzFile: badAuthz}}
 		if _, err := opts.handler(); err == nil {
 			t.Errorf("single-mount options.handler(AuthzFile=%q) = nil, want error", badAuthz)
@@ -145,6 +149,23 @@ func TestRedirects307And308EncodedSlashesOpenRedirectAndPlainOptions(t *testing.
 	h.ServeHTTP(w307, r307)
 	if w307.Code != http.StatusTemporaryRedirect || w307.Header().Get("Location") != "https://[::1]:8443/v2/repo/trunk?p=1" {
 		t.Fatalf("307 redirect = (%d, %q)", w307.Code, w307.Header().Get("Location"))
+	}
+
+	// Literal backslash filenames in repository suffix components (e.g. c:%5Chi)
+	// must redirect cleanly with %5C preserved in Location.
+	rBackslash := httptest.NewRequest(http.MethodGet, "http://example.org/v1/repo/c:%5Chi", nil)
+	wBackslash := httptest.NewRecorder()
+	h.ServeHTTP(wBackslash, rBackslash)
+	if wBackslash.Code != http.StatusTemporaryRedirect || wBackslash.Header().Get("Location") != "http://example.org/v2/repo/c:%5Chi" {
+		t.Fatalf("backslash filename redirect = (%d, %q), want (307, http://example.org/v2/repo/c:%%5Chi)", wBackslash.Code, wBackslash.Header().Get("Location"))
+	}
+
+	// Unicode C1 control characters (U+0085) in request suffix are rejected with 400.
+	rC1 := httptest.NewRequest(http.MethodGet, "http://example.org/v1/repo/%C2%85bad", nil)
+	wC1 := httptest.NewRecorder()
+	h.ServeHTTP(wC1, rC1)
+	if wC1.Code != http.StatusBadRequest {
+		t.Fatalf("C1 control suffix redirect = %d, want 400", wC1.Code)
 	}
 
 	// Open-redirect guard when To="/" and request suffix begins with "/" or "\"
