@@ -75,13 +75,32 @@ func TestDatedRevisionAuthzIsolationAndMissingDateConformity(t *testing.T) {
 	if err = repo.fs.ChangeRevisionProp(ctx, 1, svnprops.Date, nil, nil, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = repo.DatedRevision(ctx, t1); !errors.Is(err, svn.ErrFSGeneral) {
-		t.Fatalf("DatedRevision(missing svn:date) = %v, want ErrFSGeneral", err)
+	_, err = repo.DatedRevision(ctx, t1)
+	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrFSGeneral {
+		t.Fatalf("DatedRevision(missing svn:date) = %v (code=%v ok=%v), want ErrFSGeneral", err, code, ok)
 	}
-	if svnBin, lookErr := exec.LookPath("svn"); lookErr == nil {
+	svnBin, lookErr := exec.LookPath("svn")
+	if lookErr == nil {
 		out, runErr := exec.CommandContext(ctx, svnBin, "log", "-r", "{2024-01-02T00:00:00Z}", repo.URL()).CombinedOutput() //nolint:gosec // local svn CLI conformity check in t.TempDir()
 		if runErr == nil || !bytes.Contains(out, []byte("E160000")) {
 			t.Fatalf("Apache svn log on missing svn:date = (%v, %s), want E160000", runErr, out)
+		}
+	}
+
+	// Present empty or malformed svn:date propagates ErrBadDate (Apache E125003) directly.
+	for _, badDate := range []string{"", "not-a-date"} {
+		if err = repo.fs.ChangeRevisionProp(ctx, 1, svnprops.Date, []byte(badDate), nil, true); err != nil {
+			t.Fatal(err)
+		}
+		_, err = repo.DatedRevision(ctx, t1)
+		if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrBadDate {
+			t.Fatalf("DatedRevision(svn:date=%q) = %v (code=%v ok=%v), want ErrBadDate", badDate, err, code, ok)
+		}
+	}
+	if lookErr == nil {
+		out, runErr := exec.CommandContext(ctx, svnBin, "log", "-r", "{2024-01-02T00:00:00Z}", repo.URL()).CombinedOutput() //nolint:gosec // local svn CLI conformity check in t.TempDir()
+		if runErr == nil || !bytes.Contains(out, []byte("E125003")) {
+			t.Fatalf("Apache svn log on malformed svn:date = (%v, %s), want E125003", runErr, out)
 		}
 	}
 }

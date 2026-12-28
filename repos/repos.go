@@ -368,19 +368,17 @@ func (repository *Repository) DatedRevision(ctx context.Context, date time.Time)
 func (repository *Repository) fsRevisionTime(ctx context.Context, rev svn.Revnum) (time.Time, error) {
 	// rev_hunt.c:get_time queries svn_fs_revision_prop directly so unreadable
 	// revisions under WithHistoryAuthz do not hide svn:date and corrupt the search.
+	// Only an absent property maps to ErrFSGeneral (E160000); a present empty or
+	// malformed value propagates svn.ParseDate's ErrBadDate (E125003) unchanged.
 	props, err := repository.fs.RevisionProps(ctx, rev)
 	if err != nil {
 		return time.Time{}, err
 	}
-	raw := strings.TrimSpace(string(props[svnprops.Date]))
-	if raw == "" {
+	raw, ok := props[svnprops.Date]
+	if !ok {
 		return time.Time{}, svn.NewError(svn.ErrFSGeneral, fmt.Sprintf("Failed to find time on revision %d", rev))
 	}
-	stamp, err := svn.ParseDate(raw)
-	if err != nil {
-		return time.Time{}, svn.Wrap(svn.ErrFSGeneral, fmt.Sprintf("Failed to find time on revision %d", rev), err)
-	}
-	return stamp, nil
+	return svn.ParseDate(strings.TrimSpace(string(raw)))
 }
 
 // Dirent returns the requested fields for nodePath, or nil for a missing node.
