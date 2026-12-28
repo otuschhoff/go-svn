@@ -371,10 +371,13 @@ func loadHooksEnvDoc(ctx context.Context, stamp hooksEnvStamp, data []byte) (*ho
 	return doc, err
 }
 
+const hooksEnvUTF8BOM = "\xef\xbb\xbf"
+
 func parseHooksEnvDocument(data []byte) (*hooksEnvDoc, error) {
 	if bytes.IndexByte(data, 0) >= 0 {
 		return nil, svn.NewError(svn.ErrMalformedFile, "hooks-env contains NUL byte")
 	}
+	data = bytes.TrimPrefix(data, []byte(hooksEnvUTF8BOM))
 	parser := hooksEnvParser{sections: make(map[string]map[string]string)}
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {

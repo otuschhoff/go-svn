@@ -137,9 +137,9 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 	// Indented continuation lines join with a single space — including indented #/;
 	// lines (matching Apache config_file.c) — while blank lines terminate continuations
 	// and malformed headers, orphan options, and separatorless lines fail with ErrMalformedFile (E200002).
-	contDoc, err := parseHooksEnvDocument([]byte("[default]\nMULTI = first\n  #second\n\t;third\n  fourth\n\n# real comment\n"))
+	contDoc, err := parseHooksEnvDocument([]byte(hooksEnvUTF8BOM + "[default]\nMULTI = first\n  #second\n\t;third\n  fourth\n\n# real comment\n"))
 	if err != nil || !slices.Equal(contDoc.sections["default"], []string{"MULTI=first #second ;third fourth"}) {
-		t.Fatalf("parseHooksEnvDocument(continuation) = (%+v, %v)", contDoc, err)
+		t.Fatalf("parseHooksEnvDocument(BOM + continuation) = (%+v, %v)", contDoc, err)
 	}
 	// Many continuation lines scale linearly rather than quadratically.
 	const contLines = 20000
