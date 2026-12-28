@@ -1,0 +1,177 @@
+package repos
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	svnprops "github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+func TestDatedRevisionAuthzIsolationAndMissingDateConformity(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repo, err := Create(ctx, filepath.Join(t.TempDir(), "dated-repo"), CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+
+	// Set deterministic monotonic svn:date stamps on r0, r1 (/secret), and r2 (/public).
+	t0 := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	t1 := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	t2 := time.Date(2024, 1, 3, 0, 0, 0, 0, time.UTC)
+	if err = repo.fs.ChangeRevisionProp(ctx, 0, svnprops.Date, []byte(svn.FormatDate(t0)), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		dir   string
+		stamp time.Time
+	}{
+		{"/secret", t1},
+		{"/public", t2},
+	} {
+		txn, bErr := repo.BeginTxnForCommit(ctx, CommitOptions{})
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		root, rErr := txn.Root(ctx)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if err = root.MakeDir(ctx, item.dir); err != nil {
+			t.Fatal(err)
+		}
+		info, cErr := repo.CommitTxn(ctx, txn, CommitOptions{})
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		if err = repo.fs.ChangeRevisionProp(ctx, info.Revision, svnprops.Date, []byte(svn.FormatDate(item.stamp)), nil, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Restrict /secret so r1 has noAccess in RevisionProps. DatedRevision must
+	// still read fs svn:date directly without treating r1 as year 0001.
+	restricted := repo.WithHistoryAuthz(func(_ context.Context, p string) (bool, error) {
+		return p != "/secret", nil
+	})
+	gotBeforeR1, err := restricted.DatedRevision(ctx, t0.Add(12*time.Hour))
+	if err != nil || gotBeforeR1 != 0 {
+		t.Fatalf("DatedRevision(between r0 and unreadable r1) = (%d, %v), want (0, nil)", gotBeforeR1, err)
+	}
+	gotAtR1, err := restricted.DatedRevision(ctx, t1.Add(time.Hour))
+	if err != nil || gotAtR1 != 1 {
+		t.Fatalf("DatedRevision(between unreadable r1 and r2) = (%d, %v), want (1, nil)", gotAtR1, err)
+	}
+
+	// Missing svn:date on a probed revision returns ErrFSGeneral (Apache E160000).
+	if err = repo.fs.ChangeRevisionProp(ctx, 1, svnprops.Date, nil, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.DatedRevision(ctx, t1); !errors.Is(err, svn.ErrFSGeneral) {
+		t.Fatalf("DatedRevision(missing svn:date) = %v, want ErrFSGeneral", err)
+	}
+	if svnBin, lookErr := exec.LookPath("svn"); lookErr == nil {
+		out, runErr := exec.CommandContext(ctx, svnBin, "log", "-r", "{2024-01-02T00:00:00Z}", repo.URL()).CombinedOutput() //nolint:gosec // local svn CLI conformity check in t.TempDir()
+		if runErr == nil || !bytes.Contains(out, []byte("E160000")) {
+			t.Fatalf("Apache svn log on missing svn:date = (%v, %s), want E160000", runErr, out)
+		}
+	}
+}
+
+func TestMergeinfoChangesHEADAndAuthzAndLogPathValidation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repo, err := Create(ctx, filepath.Join(t.TempDir(), "mi-repo"), CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+
+	// 1. MergeinfoChanges on InvalidRevnum (HEAD) when HEAD == 0 returns empty map cleanly.
+	mi0, err := repo.MergeinfoChanges(ctx, svn.InvalidRevnum, []string{"/"})
+	if err != nil || len(mi0) != 0 {
+		t.Fatalf("MergeinfoChanges(HEAD=0) = (%v, %v), want (empty, nil)", mi0, err)
+	}
+
+	// Create /trunk and /secret in r1, then add svn:mergeinfo to both in r2.
+	txn1, err := repo.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, err := txn1.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r1.MakeDir(ctx, "/trunk"); err != nil {
+		t.Fatal(err)
+	}
+	if err = r1.MakeDir(ctx, "/secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.CommitTxn(ctx, txn1, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	txn2, err := repo.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := txn2.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r2.ChangeNodeProp(ctx, "/trunk", svnprops.Mergeinfo, []byte("/branches/pub:1\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err = r2.ChangeNodeProp(ctx, "/secret", svnprops.Mergeinfo, []byte("/branches/sec:1\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.CommitTxn(ctx, txn2, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. MergeinfoChanges(InvalidRevnum) resolves HEAD (r2) against r1 and omits unreadable targets.
+	restricted := repo.WithHistoryAuthz(func(_ context.Context, p string) (bool, error) {
+		return p != "/secret", nil
+	})
+	changesHEAD, err := restricted.MergeinfoChanges(ctx, svn.InvalidRevnum, []string{"/trunk", "/secret"})
+	if err != nil {
+		t.Fatalf("MergeinfoChanges(HEAD=2) = %v", err)
+	}
+	if _, ok := changesHEAD["/branches/pub"]; !ok {
+		t.Fatalf("MergeinfoChanges(HEAD=2) missed /branches/pub: %+v", changesHEAD)
+	}
+	if _, leaked := changesHEAD["/branches/sec"]; leaked {
+		t.Fatalf("MergeinfoChanges(HEAD=2) leaked unreadable /secret mergeinfo: %+v", changesHEAD)
+	}
+
+	// 3. Log rejects ".." backpaths and NUL bytes with ErrFSPathSyntax before calling authz/history.
+	for _, bad := range []string{"../secret", "trunk/../secret", "bad\x00path"} {
+		err = restricted.Log(ctx, ra.LogOptions{Paths: []string{bad}}, func(*svn.LogEntry) error { return nil })
+		if !errors.Is(err, svn.ErrFSPathSyntax) {
+			t.Fatalf("Log(%q) = %v, want ErrFSPathSyntax", bad, err)
+		}
+	}
+}
+
+func TestReportKeysSmallMapStackScratchAlloc(t *testing.T) {
+	// reportKeys with 2..16 entries uses stack bucket scratch (1 heap alloc for result slice only).
+	smallMap := map[string]int{"a": 1, "b": 2, "c": 3, "d": 4}
+	allocs := testing.AllocsPerRun(50, func() {
+		keys := reportKeys(smallMap)
+		if len(keys) != 4 {
+			t.Fatalf("len(keys) = %d", len(keys))
+		}
+	})
+	if allocs != 1 {
+		t.Fatalf("reportKeys(4 entries) allocs/op = %v, want 1", allocs)
+	}
+}

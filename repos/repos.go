@@ -332,6 +332,8 @@ func (repository *Repository) ResolveRevision(ctx context.Context, revision svn.
 }
 
 // DatedRevision finds the youngest revision at or before date, falling back to r0.
+//
+// Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_dated_revision, get_time.
 func (repository *Repository) DatedRevision(ctx context.Context, date time.Time) (svn.Revnum, error) {
 	if repository == nil || repository.fs == nil {
 		return svn.InvalidRevnum, svn.ErrIncorrectParams
@@ -347,12 +349,11 @@ func (repository *Repository) DatedRevision(ctx context.Context, date time.Time)
 			return svn.InvalidRevnum, err
 		}
 		middle := low + (high-low)/2
-		props, err := repository.RevisionProps(ctx, middle)
+		stamp, err := repository.fsRevisionTime(ctx, middle)
 		if err != nil {
 			return svn.InvalidRevnum, err
 		}
-		stamp, err := revisionDate(props)
-		if err != nil || stamp.After(date) {
+		if stamp.After(date) {
 			high = middle - 1
 		} else {
 			low = middle + 1
@@ -362,6 +363,24 @@ func (repository *Repository) DatedRevision(ctx context.Context, date time.Time)
 		return 0, nil
 	}
 	return high, nil
+}
+
+func (repository *Repository) fsRevisionTime(ctx context.Context, rev svn.Revnum) (time.Time, error) {
+	// rev_hunt.c:get_time queries svn_fs_revision_prop directly so unreadable
+	// revisions under WithHistoryAuthz do not hide svn:date and corrupt the search.
+	props, err := repository.fs.RevisionProps(ctx, rev)
+	if err != nil {
+		return time.Time{}, err
+	}
+	raw := strings.TrimSpace(string(props[svnprops.Date]))
+	if raw == "" {
+		return time.Time{}, svn.NewError(svn.ErrFSGeneral, fmt.Sprintf("Failed to find time on revision %d", rev))
+	}
+	stamp, err := svn.ParseDate(raw)
+	if err != nil {
+		return time.Time{}, svn.Wrap(svn.ErrFSGeneral, fmt.Sprintf("Failed to find time on revision %d", rev), err)
+	}
+	return stamp, nil
 }
 
 // Dirent returns the requested fields for nodePath, or nil for a missing node.
@@ -441,7 +460,7 @@ func filterProps(properties svn.Props, names []string) svn.Props {
 	if names == nil {
 		return properties.Clone()
 	}
-	result := make(svn.Props)
+	result := make(svn.Props, min(len(names), len(properties)))
 	for _, name := range names {
 		if value, ok := properties[name]; ok {
 			result[name] = bytes.Clone(value)

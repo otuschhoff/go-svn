@@ -35,27 +35,36 @@ func (repository *Repository) MergeinfoChanges(ctx context.Context, revision svn
 	if revision == 0 {
 		return result, nil
 	}
-	current, _, err := repository.Root(ctx, revision)
-	if err != nil {
-		return nil, err
+	current, resolved, err := repository.Root(ctx, revision)
+	if err != nil || resolved == 0 {
+		return result, err
 	}
 	changes, err := current.PathsChanged(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return repository.collectTargetsMergeinfoDelta(ctx, current, resolved, changes, targetPaths, result)
+}
+
+func (repository *Repository) collectTargetsMergeinfoDelta(ctx context.Context, current fs.Root, resolved svn.Revnum, changes map[string]fs.PathChange, targetPaths []string, result mergeinfo.Mergeinfo) (mergeinfo.Mergeinfo, error) {
 	var previous fs.Root
 	for _, target := range targetPaths {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
 		name := "/" + clean(target)
-		if !ancestorPropsChanged(changes, name) {
+		ok, authzErr := repository.readable(ctx, name)
+		if authzErr != nil {
+			return nil, authzErr
+		}
+		if !ok || !ancestorPropsChanged(changes, name) {
 			continue
 		}
 		if previous == nil {
-			previous, _, err = repository.Root(ctx, revision-1)
-			if err != nil {
-				return nil, err
+			var rootErr error
+			previous, _, rootErr = repository.Root(ctx, resolved-1)
+			if rootErr != nil {
+				return nil, rootErr
 			}
 		}
 		delta, err := targetMergeinfoChanges(ctx, previous, current, name)

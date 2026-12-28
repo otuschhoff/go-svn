@@ -19,8 +19,9 @@ import (
 const (
 	// aprHashInitialMax and aprHashMultiplier match APR's INITIAL_MAX (15) and
 	// DJBX33A hash multiplier (33) in apr_hash.c / libsvn_subr/hash.c.
-	aprHashInitialMax = 15
-	aprHashMultiplier = 33
+	aprHashInitialMax      = 15
+	aprHashMultiplier      = 33
+	inlineReportKeyBuckets = 16
 
 	entryPropCommittedRev  = "svn:entry:committed-rev"
 	entryPropCommittedDate = "svn:entry:committed-date"
@@ -73,7 +74,13 @@ func reportKeys[V any](entries map[string]V) []string {
 		bucket int
 		key    string
 	}
-	items := make([]bucketedKey, 0, len(entries))
+	var inline [inlineReportKeyBuckets]bucketedKey
+	var items []bucketedKey
+	if len(entries) <= len(inline) {
+		items = inline[:0]
+	} else {
+		items = make([]bucketedKey, 0, len(entries))
+	}
 	for key := range entries {
 		h := 0
 		for i := range len(key) {

@@ -24,6 +24,9 @@ func (repository *Repository) Log(ctx context.Context, options ra.LogOptions, ha
 	if repository == nil || repository.fs == nil {
 		return svn.ErrIncorrectParams
 	}
+	if slices.ContainsFunc(options.Paths, invalidEditPath) {
+		return svn.ErrFSPathSyntax
+	}
 	ctx = nonNilContext(ctx)
 	head, err := repository.Youngest(ctx)
 	if err != nil {
