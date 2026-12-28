@@ -144,8 +144,39 @@ func TestNilIOAndRemainingBytesBudget(t *testing.T) {
 	}
 	// readRecord must reject lengths exceeding remainingBytes before allocating payload.
 	br := bufio.NewReader(strings.NewReader("K 100\n"))
-	if _, _, err := readRecord(br, 50); !errors.Is(err, svn.ErrMalformedFile) {
+	if _, _, err := readRecord(br, 50, nil); !errors.Is(err, svn.ErrMalformedFile) {
 		t.Errorf("readRecord(exceeds budget) = %v, want ErrMalformedFile", err)
+	}
+
+	// Typed-nil readers and writers (including *bufio.Reader and *bufio.Writer)
+	// must return ErrIncorrectParams without dereferencing nil pointers.
+	var nilBufReader *bufio.Reader
+	var nilBytesReader *bytes.Reader
+	for _, r := range []io.Reader{nilBufReader, nilBytesReader} {
+		if _, err := Read(r); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("Read(%T(nil)) = %v, want ErrIncorrectParams", r, err)
+		}
+		if _, err := ReadIncremental(r, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("ReadIncremental(%T(nil)) = %v, want ErrIncorrectParams", r, err)
+		}
+	}
+	var nilBufWriter *bufio.Writer
+	var nilBytesBuffer *bytes.Buffer
+	for _, w := range []io.Writer{nilBufWriter, nilBytesBuffer} {
+		if err := Write(w, svn.Props{"a": []byte("1")}); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Errorf("Write(%T(nil)) = %v, want ErrIncorrectParams", w, err)
+		}
+	}
+
+	// Keys longer than keyScratchBytes (128B) fall back cleanly to heap allocation.
+	longKey := strings.Repeat("k", 200)
+	var longBuf bytes.Buffer
+	if err := Write(&longBuf, svn.Props{longKey: []byte("val")}); err != nil {
+		t.Fatal(err)
+	}
+	longProps, err := Read(&longBuf)
+	if err != nil || string(longProps[longKey]) != "val" {
+		t.Fatalf("Read(200-byte key) = (%v, %v)", longProps, err)
 	}
 }
 

@@ -179,8 +179,22 @@ func TestRejectsMalformedSkeletons(t *testing.T) {
 	if _, err := Read(nil); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Errorf("Read(nil) error = %v, want ErrIncorrectParams", err)
 	}
+	var typedNilReader *bytes.Reader
+	if _, err := Read(typedNilReader); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("Read(typed-nil) error = %v, want ErrIncorrectParams", err)
+	}
 	if err := NewString("a").Write(nil); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Errorf("Write(nil) error = %v, want ErrIncorrectParams", err)
+	}
+	var typedNilWriter *bytes.Buffer
+	if err := NewString("a").Write(typedNilWriter); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("Write(typed-nil) error = %v, want ErrIncorrectParams", err)
+	}
+	// Cyclic *Node graphs must fail cleanly via maxDepth without overflowing the stack.
+	cyclic := NewList()
+	cyclic.Children = append(cyclic.Children, cyclic)
+	if _, err := cyclic.MarshalBinary(); !errors.Is(err, svn.ErrFSMalformedSkel) {
+		t.Errorf("MarshalBinary(cyclic) error = %v, want ErrFSMalformedSkel", err)
 	}
 	// Oversized atom must fail proactively in write() without allocating a 64+ MiB output buffer.
 	oversized := &Node{Atom: make([]byte, maxSize+1)}

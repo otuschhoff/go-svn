@@ -1,4 +1,22 @@
-// Package hashfile reads and writes Subversion length-prefixed property hashes.
+// Package hashfile reads and writes Subversion length-prefixed property hashes
+// (svn_hash_read2 / svn_hash_write2 in libsvn_subr/hash.c).
+//
+// # Wire Format and Incremental Streams
+//
+// Each complete hash consists of sorted "K <len>\n<key>\nV <len>\n<val>\n"
+// pairs terminated by "END\n" (CRLF record terminators are also accepted on
+// input). [ReadIncremental] additionally accepts "D <len>\n<key>\n" deletion
+// records layered onto a deep copy of a base [svn.Props] map. When the caller
+// passes a [*bufio.Reader] with at least 128 bytes of buffer capacity, [Read]
+// and [ReadIncremental] consume directly from that reader without over-reading
+// past "END\n" so back-to-back hash blocks on one stream remain aligned.
+//
+// # Defensive Bounds and Pooling
+//
+// Individual records are capped at 64 MiB, header lines at 128 bytes, record
+// counts at 1,000,000, and aggregate payload bytes at 256 MiB per stream.
+// Internal reader and writer buffers are pooled via [sync.Pool] and detached
+// before return so caller streams are never retained.
 package hashfile
 
 import (
@@ -7,7 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"sync"
@@ -27,6 +45,8 @@ const (
 
 	minRecordHeaderLen = 3 // "<kind> <digit>"
 	decimalBase        = 10
+	stackKeySortSlots  = 16
+	keyScratchBytes    = 128
 	endRecordToken     = "END"
 	endRecordLine      = "END\n"
 )
@@ -44,11 +64,23 @@ var hashWriterPool = sync.Pool{
 	New: func() any { return bufio.NewWriter(io.Discard) },
 }
 
+func isNilStream(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch rv := reflect.ValueOf(v); rv.Kind() { //nolint:exhaustive // only nillable reflect.Kind values can wrap a typed nil
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func acquireHashReader(r io.Reader) (*bufio.Reader, bool) {
 	// Preserve caller stream position when r is already a sufficiently sized
 	// *bufio.Reader (matching stdlib bufio.NewReaderSize, e.g. FSFS txn props
 	// where incremental records immediately follow END\n on the same reader).
-	if br, ok := r.(*bufio.Reader); ok && br.Size() >= maxRecordHeaderBytes {
+	if br, ok := r.(*bufio.Reader); ok && br != nil && br.Size() >= maxRecordHeaderBytes {
 		return br, false
 	}
 	if br, ok := hashReaderPool.Get().(*bufio.Reader); ok && br != nil {
@@ -67,7 +99,7 @@ func releaseHashReader(br *bufio.Reader, pooled bool) {
 }
 
 func acquireHashWriter(w io.Writer) (*bufio.Writer, bool) {
-	if bw, ok := w.(*bufio.Writer); ok {
+	if bw, ok := w.(*bufio.Writer); ok && bw != nil {
 		return bw, false
 	}
 	if bw, ok := hashWriterPool.Get().(*bufio.Writer); ok && bw != nil {
@@ -97,12 +129,21 @@ func ReadIncremental(reader io.Reader, base svn.Props) (svn.Props, error) {
 
 // Write emits properties in key order followed by an END record.
 func Write(writer io.Writer, properties svn.Props) error {
-	if writer == nil {
+	if isNilStream(writer) {
 		return svn.ErrIncorrectParams
 	}
 	buffered, pooled := acquireHashWriter(writer)
 	defer releaseHashWriter(buffered, pooled)
-	for _, key := range slices.Sorted(maps.Keys(properties)) {
+	var keyStack [stackKeySortSlots]string
+	keys := keyStack[:0]
+	if len(properties) > len(keyStack) {
+		keys = make([]string, 0, len(properties))
+	}
+	for key := range properties {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
 		value := properties[key]
 		if len(key) > maxRecordSize || len(value) > maxRecordSize {
 			return malformed("record exceeds %d bytes", maxRecordSize)
@@ -121,7 +162,7 @@ func Write(writer io.Writer, properties svn.Props) error {
 }
 
 func read(reader io.Reader, base svn.Props, incremental bool) (svn.Props, error) {
-	if reader == nil {
+	if isNilStream(reader) {
 		return nil, svn.ErrIncorrectParams
 	}
 	properties := base.Clone()
@@ -132,8 +173,9 @@ func read(reader io.Reader, base svn.Props, incremental bool) (svn.Props, error)
 	defer releaseHashReader(buffered, pooled)
 	records := 0
 	var totalBytes int64
+	var keyScratch [keyScratchBytes]byte
 	for {
-		done, err := readEntry(buffered, properties, incremental, &records, &totalBytes)
+		done, err := readEntry(buffered, properties, incremental, &records, &totalBytes, keyScratch[:])
 		if err != nil {
 			return nil, err
 		}
@@ -143,8 +185,39 @@ func read(reader io.Reader, base svn.Props, incremental bool) (svn.Props, error)
 	}
 }
 
-func readEntry(buffered *bufio.Reader, properties svn.Props, incremental bool, records *int, totalBytes *int64) (bool, error) {
-	kind, payload, err := readRecord(buffered, maxHashBytes-*totalBytes)
+func internPropKey(raw []byte) string {
+	switch string(raw) {
+	case "svn:author":
+		return "svn:author"
+	case "svn:date":
+		return "svn:date"
+	case "svn:log":
+		return "svn:log"
+	case "svn:mergeinfo":
+		return "svn:mergeinfo"
+	case "svn:eol-style":
+		return "svn:eol-style"
+	case "svn:mime-type":
+		return "svn:mime-type"
+	case "svn:executable":
+		return "svn:executable"
+	case "svn:keywords":
+		return "svn:keywords"
+	case "svn:special":
+		return "svn:special"
+	case "svn:ignore":
+		return "svn:ignore"
+	case "svn:externals":
+		return "svn:externals"
+	case "svn:needs-lock":
+		return "svn:needs-lock"
+	default:
+		return string(raw)
+	}
+}
+
+func readEntry(buffered *bufio.Reader, properties svn.Props, incremental bool, records *int, totalBytes *int64, keyScratch []byte) (bool, error) {
+	kind, payload, err := readRecord(buffered, maxHashBytes-*totalBytes, keyScratch)
 	if err != nil {
 		return false, err
 	}
@@ -164,7 +237,8 @@ func readEntry(buffered *bufio.Reader, properties svn.Props, incremental bool, r
 		delete(properties, string(payload))
 		return false, nil
 	case 'K':
-		valueKind, value, valErr := readRecord(buffered, maxHashBytes-*totalBytes)
+		key := internPropKey(payload)
+		valueKind, value, valErr := readRecord(buffered, maxHashBytes-*totalBytes, nil)
 		if valErr != nil {
 			return false, valErr
 		}
@@ -175,14 +249,14 @@ func readEntry(buffered *bufio.Reader, properties svn.Props, incremental bool, r
 		if *totalBytes > maxHashBytes {
 			return false, malformed("hashfile exceeds maximum size")
 		}
-		properties[string(payload)] = value
+		properties[key] = value
 		return false, nil
 	default:
 		return false, malformed("unexpected record type %q", kind)
 	}
 }
 
-func readRecord(reader *bufio.Reader, remainingBytes int64) (byte, []byte, error) {
+func readRecord(reader *bufio.Reader, remainingBytes int64, keyScratch []byte) (byte, []byte, error) {
 	header, err := reader.ReadSlice('\n')
 	if err != nil {
 		if errors.Is(err, bufio.ErrBufferFull) {
@@ -193,12 +267,7 @@ func readRecord(reader *bufio.Reader, remainingBytes int64) (byte, []byte, error
 		}
 		return 0, nil, svn.Wrap(svn.ErrMalformedFile, "read hash record header", err)
 	}
-	if len(header) > 0 && header[len(header)-1] == '\n' {
-		header = header[:len(header)-1]
-	}
-	if len(header) > 0 && header[len(header)-1] == '\r' {
-		header = header[:len(header)-1]
-	}
+	header = bytes.TrimSuffix(header[:len(header)-1], []byte{'\r'})
 	if string(header) == endRecordToken {
 		return 'E', nil, nil
 	}
@@ -209,7 +278,12 @@ func readRecord(reader *bufio.Reader, remainingBytes int64) (byte, []byte, error
 	if int64(length) > remainingBytes {
 		return 0, nil, malformed("hashfile exceeds maximum size")
 	}
-	payload := make([]byte, length)
+	var payload []byte
+	if (kind == 'K' || kind == 'D') && length <= len(keyScratch) {
+		payload = keyScratch[:length]
+	} else {
+		payload = make([]byte, length)
+	}
 	if _, readFullErr := io.ReadFull(reader, payload); readFullErr != nil {
 		return 0, nil, svn.Wrap(svn.ErrIncompleteData, "hash record data is truncated", readFullErr)
 	}

@@ -1,11 +1,29 @@
-// Package skel encodes and decodes Subversion skeletons, nested lists of binary atoms.
+// Package skel encodes and decodes Subversion skeletons (ported from
+// libsvn_subr/skel.c), nested lists of binary atoms used across FSFS,
+// WebDAV HTTPv2 POST bodies, and WC-NG metadata.
+//
+// # Canonical Implicit vs Explicit Atoms
+//
+// An atom is serialized in implicit form when it is 1..99 bytes long, starts
+// with an ASCII letter ('A'..'Z' or 'a'..'z'), and contains neither skel
+// whitespace ('\t', '\n', '\f', '\r', ' ') nor parenthesis/bracket delimiters
+// ('(', ')', '[', ']'); all other atoms use explicit "<decimal-len> <bytes>"
+// framing. [ProplistToProps] decodes zero-length value atoms as non-nil empty
+// slices ([]byte{}) so callers can distinguish set empty properties from nil
+// property deletions in [svn.Props].
+//
+// # Defensive Bounds
+//
+// Inputs and outputs are capped at 64 MiB, list nesting depth at 64 levels
+// (which also rejects cyclic [*Node] graphs during [Node.MarshalBinary]), and
+// parsed node count at 1,000,000 nodes per skeleton.
 package skel
 
 import (
 	"bytes"
 	"fmt"
 	"io"
-	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 
@@ -21,6 +39,7 @@ const (
 	// maxImplicitAtomLen matches libsvn_subr/skel.c:unparse (< 100 bytes).
 	maxImplicitAtomLen = 100
 	decimalBase        = 10
+	stackPropKeySlots  = 16
 )
 
 // Node is either a byte-string atom or an ordered list of nodes.
@@ -63,9 +82,34 @@ func IsValidProplist(node *Node) bool {
 	return true
 }
 
+func isNilSkelStream(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch rv := reflect.ValueOf(v); rv.Kind() { //nolint:exhaustive // only nillable reflect.Kind values can wrap a typed nil
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // PropsToProplist copies the properties into a list ordered by name.
 func PropsToProplist(properties svn.Props) *Node {
-	keys := slices.Sorted(maps.Keys(properties))
+	if len(properties) == 0 {
+		return &Node{Children: []*Node{}, list: true}
+	}
+	var keyStack [stackPropKeySlots]string
+	var keys []string
+	if len(properties) <= len(keyStack) {
+		keys = keyStack[:0]
+	} else {
+		keys = make([]string, 0, len(properties))
+	}
+	for key := range properties {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
 	children := make([]*Node, 0, len(keys)*2)
 	for _, key := range keys {
 		children = append(children, NewString(key), NewAtom(properties[key]))
@@ -111,7 +155,7 @@ func Parse(data []byte) (*Node, error) {
 
 // Read reads and parses a single skeleton of at most 64 MiB.
 func Read(reader io.Reader) (*Node, error) {
-	if reader == nil {
+	if isNilSkelStream(reader) {
 		return nil, svn.ErrIncorrectParams
 	}
 	data, err := io.ReadAll(io.LimitReader(reader, maxSize+1))
@@ -138,7 +182,7 @@ func (node *Node) MarshalBinary() ([]byte, error) {
 
 // Write writes the binary skeleton to writer after validating the entire tree.
 func (node *Node) Write(writer io.Writer) error {
-	if writer == nil {
+	if isNilSkelStream(writer) {
 		return svn.ErrIncorrectParams
 	}
 	data, err := node.MarshalBinary()
