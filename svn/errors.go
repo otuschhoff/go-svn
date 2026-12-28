@@ -12,8 +12,9 @@ import (
 type Code int32
 
 const (
-	maxErrorChainDepth = 64
-	errorDecimalBase   = 10
+	maxErrorChainDepth       = 64
+	maxUnkeyableBranchVisits = 256
+	errorDecimalBase         = 10
 )
 
 // Well-known APR/Subversion error codes not present in the generated table.
@@ -171,7 +172,7 @@ func ErrorCode(err error) (Code, bool) {
 		return e, true
 	}
 	var state errorCodeWalkState
-	if code, ok := state.walk(err, 0); ok {
+	if code, ok := state.walk(err, 0, nil); ok {
 		return code, true
 	}
 	return state.bareCode, state.foundBare
@@ -208,11 +209,7 @@ func errorVisitKey(err error) (any, bool) {
 	}
 }
 
-func (s *errorCodeWalkState) markVisited(err error, depth int) bool {
-	key, ok := errorVisitKey(err)
-	if !ok {
-		return false
-	}
+func (s *errorCodeWalkState) markVisitedKey(key any, depth int) bool {
 	if s.visited == nil {
 		s.visited = make(map[any]int)
 	}
@@ -223,28 +220,50 @@ func (s *errorCodeWalkState) markVisited(err error, depth int) bool {
 	return false
 }
 
-func (s *errorCodeWalkState) walk(err error, depth int) (Code, bool) {
+func (s *errorCodeWalkState) enterNode(err error, depth int, unkeyableBudget *int) (any, bool, *int, bool) {
+	key, keyable := errorVisitKey(err)
+	if !keyable {
+		// Bound re-expansion inside an unkeyable struct-valued subtree without
+		// consuming budget from later siblings in an enclosing join.
+		if unkeyableBudget == nil {
+			budget := maxUnkeyableBranchVisits
+			unkeyableBudget = &budget
+		}
+		if *unkeyableBudget <= 0 {
+			return nil, false, unkeyableBudget, false
+		}
+		*unkeyableBudget--
+		return nil, false, unkeyableBudget, true
+	}
+	if s.visited != nil && s.markVisitedKey(key, depth) {
+		return nil, true, unkeyableBudget, false
+	}
+	return key, true, unkeyableBudget, true
+}
+
+func (s *errorCodeWalkState) walk(err error, depth int, unkeyableBudget *int) (Code, bool) {
 	if depth >= maxErrorChainDepth || isNilError(err) {
 		return 0, false
 	}
-	if s.visited != nil && s.markVisited(err, depth) {
+	key, keyable, unkeyableBudget, ok := s.enterNode(err, depth, unkeyableBudget)
+	if !ok {
 		return 0, false
 	}
-	if code, ok := matchErrorCodeNode(err, &s.bareCode, &s.foundBare); ok {
+	if code, matched := matchErrorCodeNode(err, &s.bareCode, &s.foundBare); matched {
 		return code, true
 	}
 	switch u := any(err).(type) {
 	case interface{ Unwrap() error }:
-		if depth > 0 && s.visited == nil {
-			s.markVisited(err, depth)
+		if keyable && depth > 0 && s.visited == nil {
+			s.markVisitedKey(key, depth)
 		}
-		return s.walk(u.Unwrap(), depth+1)
+		return s.walk(u.Unwrap(), depth+1, unkeyableBudget)
 	case interface{ Unwrap() []error }:
-		if s.visited == nil {
-			s.markVisited(err, depth)
+		if keyable && s.visited == nil {
+			s.markVisitedKey(key, depth)
 		}
 		for _, child := range u.Unwrap() {
-			if code, ok := s.walk(child, depth+1); ok {
+			if code, matched := s.walk(child, depth+1, unkeyableBudget); matched {
 				return code, true
 			}
 		}

@@ -86,6 +86,13 @@ type nonComparableWrapperErr struct {
 func (nonComparableWrapperErr) Error() string   { return "non-comparable" }
 func (e nonComparableWrapperErr) Unwrap() error { return e.child }
 
+type structBranchCycleErr struct {
+	children []error
+}
+
+func (structBranchCycleErr) Error() string     { return "struct-branch-cycle" }
+func (e structBranchCycleErr) Unwrap() []error { return []error{e, e} }
+
 func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 	t.Parallel()
 	var typedNilSVN *Error
@@ -180,6 +187,28 @@ func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 	nonComp := nonComparableWrapperErr{tags: []string{"a", "b"}, child: NewError(ErrFSNotFound, "wrapped")}
 	if code, ok := ErrorCode(errors.Join(nonComp, NewError(ErrWCLocked, "second"))); !ok || code != ErrFSNotFound {
 		t.Fatalf("ErrorCode(non-comparable struct wrapper) = (%v, %v), want (ErrFSNotFound, true)", code, ok)
+	}
+
+	// Non-comparable value-receiver struct cycle returning [e, e] before a valid
+	// sibling must terminate quickly without dropping the sibling in ErrorCode or Trace.
+	structCycle := structBranchCycleErr{children: make([]error, 1)}
+	structCycleJoined := errors.Join(structCycle, NewError(ErrWCLocked, "after-struct-cycle"))
+	if code, ok := ErrorCode(structCycleJoined); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(struct branching cycle + ErrWCLocked) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+	if traced := Trace(structCycleJoined); !errors.Is(traced, ErrWCLocked) {
+		t.Fatalf("Trace(struct branching cycle + ErrWCLocked) = %v, want ErrWCLocked", traced)
+	}
+
+	// Wide join of >maxUnkeyableBranchVisits distinct non-comparable wrappers
+	// before a valid sibling must still reach the trailing sibling.
+	wideNonComp := make([]error, maxUnkeyableBranchVisits+10)
+	for i := range maxUnkeyableBranchVisits + 9 {
+		wideNonComp[i] = nonComparableWrapperErr{tags: []string{"x"}}
+	}
+	wideNonComp[len(wideNonComp)-1] = NewError(ErrFSNotFound, "late-noncomp-sibling")
+	if code, ok := ErrorCode(errors.Join(wideNonComp...)); !ok || code != ErrFSNotFound {
+		t.Fatalf("ErrorCode(wide non-comparable join) = (%v, %v), want (ErrFSNotFound, true)", code, ok)
 	}
 
 	// Subslices sharing a backing-array start but having different lengths must
