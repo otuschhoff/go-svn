@@ -936,27 +936,27 @@ OIDC JWKS verification) uses the Go standard library and in-tree packages.
 The `server/` packages enforce several non-obvious invariants to preserve both
 Apache wire parity and DoS/panic resilience under concurrent load:
 
-* **Streaming DAV responses with O(1) per-child memory (`server/dav`):**
-  `PROPFIND Depth:1` renders the target resource into a pooled scratch buffer
-  before committing HTTP `207 Multi-Status` so missing/forbidden targets still
-  return `404`/`403`; non-empty collections then stream each child
-  `<D:response>` incrementally via the pooled 32 KiB `bufio.Writer`
-  (`acquireReportWriter`) with per-child `ctx.Err()` checks. Similarly,
-  directory `GET` listings up to 64 entries (`maxBufferedDirEntries`) are sent
-  with an exact `Content-Length`, while larger directories stream incrementally.
-  Streaming `http.ResponseWriter` / `bufio.Writer` errors pass through directly
-  (Tier-1 zero-alloc error policy), and `textDelta` checks `ctx.Err()` per delta
-  window.
-* **Bounded control & skel bodies (`server/dav`):** Control XML (`REPORT`,
-  `LOCK`, `MERGE`, `CHECKOUT`) and `POST /!svn/me` skel bodies are bounded via
-  `http.MaxBytesReader` (16 MiB default cap when `Handler.MaxRequestSize == 0`),
-  returning `413 Request Entity Too Large` on `*http.MaxBytesError`. `PROPFIND`/
-  `PROPPATCH` XML bodies are bounded to 1,000,000 bytes (`LimitXMLRequestBody`).
-* **Apache `SVN_STR_TO_REV` / `atol` header parsing (`server/dav/lock.go`):**
-  `X-SVN-Version-Name` on `LOCK` uses `parseSVNAtolRev` (zero-alloc,
-  reflection-free) to match Apache's `svn_types.h:398` `atol` macro (skipping
-  leading ASCII whitespace, accepting optional sign + leading digits, defaulting
-  to `0` on non-numeric input, and saturating on `int64` overflow).
+* **Streaming DAV `REPORT` & file `GET` responses (`server/dav`):**
+  `REPORT` handlers (`update-report`, `replay-report`, `log-report`,
+  `get-locations`, `get-location-segments`, `mergeinfo-report`,
+  `file-revs-report`, `list-report`) stream XML output through a pooled 32 KiB
+  `bufio.Writer` (`acquireReportWriter`) after pre-validating arguments and
+  repository state so invalid requests still return clean `4xx`/`5xx` responses
+  before `200 OK` is committed. File `GET` streams fulltexts (`io.Copy`) and
+  svndiff deltas (`delta.SendStream`) directly from FSFS, while `PROPFIND`
+  (`writeMultistatus`) and directory `GET` assemble metadata payloads in pooled
+  scratch buffers. `PROPFIND` child loops and history `REPORT` callbacks check
+  `ctx.Err()` per entry, and `responseTracker` tracks response commitment so
+  mid-stream failures abort cleanly rather than appending trailing `<D:error>`
+  XML to an already-started HTTP body.
+* **Bounded DAV request bodies & activity sweeps (`server/dav`):** `Handler`
+  applies `http.MaxBytesReader` whenever `MaxRequestSize > 0`, while control XML
+  decoders (`REPORT`, `LOCK`, `MERGE`, `CHECKOUT`) additionally enforce a 16 MiB
+  default ceiling (`maxDAVXMLRequestBytes`), mapping `*http.MaxBytesError` to
+  `413 Request Entity Too Large`. `PROPFIND` and `PROPPATCH` XML bodies are
+  bounded to 1,000,000 bytes (`LimitXMLRequestBody`), and stale
+  `dav/activities.d/` cleanup uses a process-wide throttled sweep with bounded
+  transaction-abort timeouts (`activityAbortTimeout`).
 * **`svn://` nil/typed-nil, error-chain, and request-budget guards
   (`server/svnproto`):** `Serve` and `ServeConn` reject nil receivers (closing
   owned listeners/`io.Closer` streams before returning `errNilServer`), reject
