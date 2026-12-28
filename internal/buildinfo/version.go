@@ -9,7 +9,7 @@ import (
 // Version is the semantic version of go-svn, overridable via -ldflags -X.
 //
 //nolint:gochecknoglobals // link-time version variable for -ldflags -X
-var Version = "0.2.4"
+var Version = "0.3.0"
 
 // String returns the effective semantic version without a leading "v".
 func String() string {
@@ -19,5 +19,5 @@ func String() string {
 	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
 		return strings.TrimPrefix(info.Main.Version, "v")
 	}
-	return "0.2.4"
+	return "0.3.0"
 }

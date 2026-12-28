@@ -37,7 +37,7 @@ func TestHelpAndVersion(t *testing.T) {
 		{[]string{"help", "-v", "ann"}, "Global options:\n  --username ARG"},
 		{[]string{"help", "auth"}, "usage: 1. custom auth"},
 		{[]string{"help", "version"}, "usage: custom --version"},
-		{[]string{"--version"}, "custom, version 0.2.4 ("},
+		{[]string{"--version"}, "custom, version 0.3.0 ("},
 		{[]string{"--version"}, "\n* ra_serf : "},
 		{[]string{"--version", "--verbose"}, "System information:\n\n* running on "},
 		{[]string{"--version", plaintext, "--config-option=config:auth:store-passwords=no"}, "* Plaintext cache in " + dir},
