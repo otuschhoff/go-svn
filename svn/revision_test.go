@@ -1,6 +1,8 @@
 package svn
 
 import (
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -22,7 +24,20 @@ func TestParseRevision(t *testing.T) {
 		{"R123", RevisionNumber, "123"},
 		{"123", RevisionNumber, "123"},
 		{"{2024-01-01}", RevisionDate, "{2024-01-01T00:00:00Z}"},
+		{"{2024-01-01T12:30}", RevisionDate, "{2024-01-01T12:30:00Z}"},
+		{"{2024-01-01T12:30Z}", RevisionDate, "{2024-01-01T12:30:00Z}"},
+		{"{2024-01-01T12:34:56}", RevisionDate, "{2024-01-01T12:34:56Z}"},
 		{"{2024-01-01T12:34:56.123456Z}", RevisionDate, "{2024-01-01T12:34:56.123456Z}"},
+		{"{2024-01-01T12:34:56,5Z}", RevisionDate, "{2024-01-01T12:34:56.5Z}"},
+		{"{2024-01-01T12:34:56+02:00}", RevisionDate, "{2024-01-01T12:34:56+02:00}"},
+		{"{2024-01-01T12:34:56+0200}", RevisionDate, "{2024-01-01T12:34:56+02:00}"},
+		{"{2024-01-01T12:34:56-05}", RevisionDate, "{2024-01-01T12:34:56-05:00}"},
+		{"{2024-01-01 12:30}", RevisionDate, "{2024-01-01T12:30:00Z}"},
+		{"{2024-01-01 12:30:45.123456}", RevisionDate, "{2024-01-01T12:30:45.123456Z}"},
+		{"{2024-01-01 12:30:45 +0200}", RevisionDate, "{2024-01-01T12:30:45+02:00}"},
+		{"{20240101T1230Z}", RevisionDate, "{2024-01-01T12:30:00Z}"},
+		{"{20240101T123045.5Z}", RevisionDate, "{2024-01-01T12:30:45.5Z}"},
+		{"{20240101T123045+0200}", RevisionDate, "{2024-01-01T12:30:45+02:00}"},
 	}
 	for _, test := range tests {
 		t.Run(test.input, func(t *testing.T) {
@@ -46,9 +61,51 @@ func TestRevisionStringUnspecifiedAndUnknown(t *testing.T) {
 }
 
 func TestParseRevisionRejectsInvalid(t *testing.T) {
-	for _, input := range []string{"", "r", "-1", "1.2", "{today}", "{2024-99-99}"} {
+	for _, input := range []string{
+		"", "r", "-1", "1.2", "{today}", "{2024-99-99}", "{2023-02-29}",
+		"{2024-01-01 12:30:45Z}", "{2024-01-01 12:30:45 +02:00}",
+		"{20240101T123045+02:00}", "{2024-01-01T12:30:45+25:00}",
+		"{2024-01-01T12:30:45+00:60}", "{2024-01-01T12:30:45.Z}",
+	} {
 		if _, err := ParseRevision(input); err == nil {
 			t.Errorf("ParseRevision(%q) succeeded", input)
+		}
+	}
+}
+
+func TestParseRevisionDateParityWithApacheSVN(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("svnadmin"); err != nil {
+		t.Skip("svnadmin not installed")
+	}
+	if _, err := exec.LookPath("svn"); err != nil {
+		t.Skip("svn not installed")
+	}
+	ctx := t.Context()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	if out, err := exec.CommandContext(ctx, "svnadmin", "create", repoDir).CombinedOutput(); err != nil { //nolint:gosec // test-only invocation of local Apache svnadmin
+		t.Fatalf("svnadmin create: %v: %s", err, out)
+	}
+	repoURL := "file://" + filepath.ToSlash(repoDir)
+	cases := []struct {
+		spec string
+		ok   bool
+	}{
+		{"{2024-01-01}", true},
+		{"{2024-01-01 12:30}", true},
+		{"{2024-01-01 12:30:45.123456}", true},
+		{"{2024-01-01 12:30:45 +0200}", true},
+		{"{2024-01-01T12:30}", true},
+		{"{2024-01-01T12:30:45,5Z}", true},
+		{"{20240101T123045Z}", true},
+		{"{2024-01-01 12:30:45Z}", false},
+		{"{2024-01-01 12:30:45 +02:00}", false},
+	}
+	for _, tc := range cases {
+		_, goErr := ParseRevision(tc.spec)
+		svnErr := exec.CommandContext(ctx, "svn", "log", "-r", tc.spec, repoURL).Run() //nolint:gosec // test-only invocation of local Apache svn CLI
+		if (goErr == nil) != tc.ok || (svnErr == nil) != tc.ok {
+			t.Fatalf("spec %q: goErr=%v svnErr=%v, want ok=%v", tc.spec, goErr, svnErr, tc.ok)
 		}
 	}
 }
