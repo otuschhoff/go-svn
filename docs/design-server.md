@@ -936,23 +936,26 @@ OIDC JWKS verification) uses the Go standard library and in-tree packages.
 The `server/` packages enforce several non-obvious invariants to preserve both
 Apache wire parity and DoS/panic resilience under concurrent load:
 
-* **Streaming DAV `REPORT` & file `GET` responses (`server/dav`):**
+* **Streaming DAV `REPORT`, `PROPFIND`, & `GET` responses (`server/dav`):**
   `REPORT` handlers (`update-report`, `replay-report`, `log-report`,
   `get-locations`, `get-location-segments`, `mergeinfo-report`,
   `file-revs-report`, `list-report`) stream XML output through a pooled 32 KiB
   `bufio.Writer` (`acquireReportWriter`) after pre-validating arguments and
   repository state so invalid requests still return clean `4xx`/`5xx` responses
   before `200 OK` is committed. File `GET` streams fulltexts (`io.Copy`) and
-  svndiff deltas (`delta.SendStream`) directly from FSFS, while `PROPFIND`
-  (`writeMultistatus`) and directory `GET` assemble metadata payloads in pooled
-  scratch buffers. `PROPFIND` child loops and history `REPORT` callbacks check
-  `ctx.Err()` per entry, and `responseTracker` tracks response commitment so
-  mid-stream failures abort cleanly rather than appending trailing `<D:error>`
-  XML to an already-started HTTP body.
+  svndiff deltas (`delta.SendStream`) directly from FSFS; `PROPFIND Depth:1`
+  and large directory `GET` listings (`> 64` entries) likewise stream through
+  pooled 32 KiB writers in `O(1)` buffer memory (resolving `Depth:1` child lock
+  headers before `WriteHeader`), while small directory `GET` responses remain
+  buffered with an exact `Content-Length`. `PROPFIND`/directory loops and
+  history `REPORT` callbacks check `ctx.Err()` per entry, and `responseTracker`
+  tracks response commitment so mid-stream failures abort cleanly rather than
+  appending trailing `<D:error>` XML to an already-started HTTP body.
 * **Bounded DAV request bodies & activity sweeps (`server/dav`):** `Handler`
   applies `http.MaxBytesReader` whenever `MaxRequestSize > 0`, while control XML
-  decoders (`REPORT`, `LOCK`, `MERGE`, `CHECKOUT`) additionally enforce a 16 MiB
-  default ceiling (`maxDAVXMLRequestBytes`), mapping `*http.MaxBytesError` to
+  decoders (`REPORT`, `LOCK`, `MERGE`, `CHECKOUT`) and skel `POST`
+  (`create-txn`) additionally enforce a 16 MiB default ceiling
+  (`maxDAVXMLRequestBytes`), mapping `*http.MaxBytesError` to
   `413 Request Entity Too Large`. `PROPFIND` and `PROPPATCH` XML bodies are
   bounded to 1,000,000 bytes (`LimitXMLRequestBody`), and stale
   `dav/activities.d/` cleanup uses a process-wide throttled sweep with bounded

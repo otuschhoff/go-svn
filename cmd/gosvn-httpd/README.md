@@ -26,7 +26,7 @@ All locations share the process-wide FSFS caches (`16 MiB` by default). Set [the
 
 Use `--parent-path DIR --mount-path /svn` for a collection, or `--root-path DIR` for one repository. Repeated `--location /prefix=parent:DIR` or `--location /prefix=repo:DIR` mounts share the command-line authentication and authz settings. Duplicate mount prefixes (such as `/svn` and `/svn/`, or `/` and an empty `--mount-path`) and Go `ServeMux` wildcard metacharacters (`{`, `}`, `$`) are rejected at startup.
 
-When `--password-file` is configured without `--require-user`, requests without an `Authorization` header bypass Basic authentication for methods outside `dav.IsWriteMethod` (challenging with `401` if `authz` denies anonymous access), while write and lock methods in `dav.IsWriteMethod` require Basic authentication.
+When `--password-file` is configured without `--require-user`, requests without an `Authorization` header bypass Basic authentication for read-only methods matching Apache's `<LimitExcept GET PROPFIND OPTIONS REPORT>` (`GET`, `HEAD`, `PROPFIND`, `OPTIONS`, `REPORT`, challenging with `401` if `authz` denies anonymous access), while write, lock, `MOVE`, and unknown methods require Basic authentication.
 
 ## Multi-Location & Redirect JSON (`--locations`)
 

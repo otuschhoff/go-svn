@@ -75,10 +75,10 @@ func mountLocation(loc location, base dav.Handler, hasAuth bool, verify func(str
 	if _, err := validateMountPrefix(loc.Prefix); err != nil {
 		return err
 	}
-	if loc.Mode == "plain" {
+	if loc.Mode == modePlain {
 		return mount(loc.Prefix, http.HandlerFunc(plain))
 	}
-	if strings.TrimSpace(loc.Parent) == "" || loc.Mode != "anonymous" && !hasAuth {
+	if strings.TrimSpace(loc.Parent) == "" || loc.Mode != modeAnonymous && !hasAuth {
 		return fmt.Errorf("missing parent or password file for %s", loc.Prefix)
 	}
 	// Inherit base operational settings (Cache, RepCacheDriver, MaxRequestSize,
