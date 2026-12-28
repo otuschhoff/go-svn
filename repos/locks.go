@@ -78,14 +78,21 @@ func (repository *Repository) LockMany(ctx context.Context, base string, revisio
 	if invalidEditPath(base) {
 		return svn.ErrFSPathSyntax
 	}
+	ctx = nonNilCoreCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	targets := make([]lockTarget, 0, len(revisions))
 	for _, name := range slices.Sorted(maps.Keys(revisions)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if invalidEditPath(name) {
 			return svn.ErrFSPathSyntax
 		}
 		targets = append(targets, lockTarget{name, path.Join("/", base, name), fsaccess.NewLockToken(), revisions[name]})
 	}
-	return repository.changeLocks(nonNilCoreCtx(ctx), targets, owner, comment, time.Time{}, false, steal, true, callback)
+	return repository.changeLocks(ctx, targets, owner, comment, time.Time{}, false, steal, true, callback)
 }
 
 // UnlockMany unlocks paths relative to base, reporting post-unlock failure
@@ -97,14 +104,21 @@ func (repository *Repository) UnlockMany(ctx context.Context, base string, token
 	if invalidEditPath(base) {
 		return svn.ErrFSPathSyntax
 	}
+	ctx = nonNilCoreCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	targets := make([]lockTarget, 0, len(tokens))
 	for _, name := range slices.Sorted(maps.Keys(tokens)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if invalidEditPath(name) {
 			return svn.ErrFSPathSyntax
 		}
 		targets = append(targets, lockTarget{name: name, path: path.Join("/", base, name), token: tokens[name]})
 	}
-	return repository.changeLocks(nonNilCoreCtx(ctx), targets, "", "", time.Time{}, true, breakLock, false, callback)
+	return repository.changeLocks(ctx, targets, "", "", time.Time{}, true, breakLock, false, callback)
 }
 
 // Ported from libsvn_repos/fs-wrap.c: svn_repos_fs_{lock,unlock}_many.

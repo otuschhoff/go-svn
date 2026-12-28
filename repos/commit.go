@@ -19,6 +19,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
+	"github.com/otuschhoff/go-svn/mergeinfo"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -93,6 +94,31 @@ const (
 	hookLockEscapeExtra = 2 // "%XX" adds 2 bytes over the original ASCII byte
 	hookLockEntryDelim  = 2 // "|" + "\n"
 )
+
+// validateNodeWriteProp enforces libsvn_repos/fs-wrap.c:svn_repos_fs_change_node_prop
+// (validate_prop) on node property writes through GetCommitEditor: non-regular
+// svn:wc:* and svn:entry:* properties are rejected (even on delete), svn:* values
+// must be valid UTF-8, and svn:mergeinfo values must parse cleanly.
+func validateNodeWriteProp(name string, value []byte) error {
+	if name == "" || strings.ContainsRune(name, 0) {
+		return svn.ErrIncorrectParams
+	}
+	if strings.HasPrefix(name, wcPropPrefix) || strings.HasPrefix(name, entryPropPrefix) {
+		return svn.NewError(svn.ErrReposBadArgs, fmt.Sprintf("Storage of non-regular property '%s' is disallowed through the repository interface, and could indicate a bug in your client", name))
+	}
+	if value == nil || !strings.HasPrefix(name, svnPropPrefix) {
+		return nil
+	}
+	if !utf8.Valid(value) {
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("Cannot accept '%s' property because it is not encoded in UTF-8", name))
+	}
+	if name == svnprops.Mergeinfo {
+		if _, err := mergeinfo.Parse(string(value)); err != nil {
+			return svn.Wrap(svn.ErrMergeinfoParseError, "Invalid svn:mergeinfo value", err)
+		}
+	}
+	return nil
+}
 
 // ValidateWriteProp checks client properties (libsvn_repos/fs-wrap.c:206-263).
 func ValidateWriteProp(name string, value []byte) error {
@@ -539,6 +565,9 @@ func (directory *commitDir) ChangeProp(ctx context.Context, name string, value [
 	if directory == nil || directory.editor == nil {
 		return svn.ErrIncorrectParams
 	}
+	if err := validateNodeWriteProp(name, value); err != nil {
+		return err
+	}
 	ctx = nonNilCoreCtx(ctx)
 	// Matches libsvn_repos/commit.c: open_directory permits mixed-revision
 	// parents; change_dir_prop checks the directory's own base revision.
@@ -655,6 +684,9 @@ func (file *commitFile) ApplyTextDelta(ctx context.Context, checksum *svn.Checks
 func (file *commitFile) ChangeProp(ctx context.Context, name string, value []byte) error {
 	if file == nil || file.editor == nil {
 		return svn.ErrIncorrectParams
+	}
+	if err := validateNodeWriteProp(name, value); err != nil {
+		return err
 	}
 	ctx = nonNilCoreCtx(ctx)
 	if err := file.checkWrite(ctx); err != nil {

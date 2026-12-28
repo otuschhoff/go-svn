@@ -19,8 +19,10 @@
 //   - Commits and properties: [Repository.BeginTxnForCommit],
 //     [Repository.OpenTxn], [Repository.GetCommitEditor], [Repository.CommitTxn],
 //     and [ValidateWriteProp] enforce Subversion property syntax/UTF-8/LF rules,
-//     out-of-date checks, copy-source authorization (including root "/" child
-//     traversal), ephemeral svn:txn-* stripping, and start/pre/post-commit hooks.
+//     reject non-regular `svn:wc:*`/`svn:entry:*` properties and malformed
+//     `svn:mergeinfo` on commit-editor batons, perform out-of-date and
+//     copy-source authorization checks (including root "/" child traversal),
+//     strip ephemeral `svn:txn-*` flags, and run start/pre/post-commit hooks.
 //   - Locks: [Repository.Lock], [Repository.Unlock], [Repository.LockMany], and
 //     [Repository.UnlockMany] run per-path pre-lock/pre-unlock hooks (honoring
 //     hook-supplied lock tokens) and coalesce post-lock/post-unlock invocations.

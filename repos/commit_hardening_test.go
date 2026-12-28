@@ -1,6 +1,7 @@
 package repos
 
 import (
+	"context"
 	"crypto/md5"
 	"crypto/sha1"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -110,5 +112,37 @@ func TestCommitEditorWildcardZeroChecksumsAndNilBatons(t *testing.T) {
 	}
 	if err = fe2.Close(ctx, &svn.Checksum{Kind: svn.ChecksumMD5, Digest: []byte{0, 0}}); !errors.Is(err, svn.ErrChecksumMismatch) {
 		t.Fatalf("Close(short zero digest) = %v, want ErrChecksumMismatch", err)
+	}
+
+	// CommitEditor DirEditor/FileEditor ChangeProp enforces libsvn_repos validate_prop:
+	// non-regular svn:wc:*/svn:entry:* -> ErrReposBadArgs, invalid UTF-8 svn:* -> ErrBadPropertyValue,
+	// malformed svn:mergeinfo -> ErrMergeinfoParseError, while custom binary/CRLF props succeed.
+	if err = rootDir2.ChangeProp(ctx, "svn:entry:committed-rev", []byte("1")); !errors.Is(err, svn.ErrReposBadArgs) {
+		t.Fatalf("DirEditor.ChangeProp(svn:entry:*) = %v, want ErrReposBadArgs", err)
+	}
+	if err = fe2.ChangeProp(ctx, "svn:wc:ra_dav:version-url", nil); !errors.Is(err, svn.ErrReposBadArgs) {
+		t.Fatalf("FileEditor.ChangeProp(svn:wc:* delete) = %v, want ErrReposBadArgs", err)
+	}
+	if err = fe2.ChangeProp(ctx, "svn:custom", []byte{0xff, 0xfe}); !errors.Is(err, svn.ErrBadPropertyValue) {
+		t.Fatalf("FileEditor.ChangeProp(non-UTF-8 svn:*) = %v, want ErrBadPropertyValue", err)
+	}
+	if err = rootDir2.ChangeProp(ctx, svnprops.Mergeinfo, []byte("not-valid-mergeinfo")); !errors.Is(err, svn.ErrMergeinfoParseError) {
+		t.Fatalf("DirEditor.ChangeProp(bad svn:mergeinfo) = %v, want ErrMergeinfoParseError", err)
+	}
+	if err = rootDir2.ChangeProp(ctx, svnprops.Mergeinfo, []byte("/branches/ok:1\n")); err != nil {
+		t.Fatalf("DirEditor.ChangeProp(valid svn:mergeinfo) = %v", err)
+	}
+	if err = fe2.ChangeProp(ctx, "custom:binary", []byte("a\r\n\xff")); err != nil {
+		t.Fatalf("FileEditor.ChangeProp(custom binary) = %v", err)
+	}
+
+	// LockMany and UnlockMany honor pre-canceled context with unwrapped context.Canceled (Tier 1).
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err = repo.LockMany(canceled, "/", map[string]svn.Revnum{"wildcard.txt": 1}, "alice", "", false, nil); err != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
+		t.Fatalf("LockMany(canceled) = %v (%T), want exact context.Canceled", err, err)
+	}
+	if err = repo.UnlockMany(canceled, "/", map[string]string{"wildcard.txt": "opaquelocktoken:1"}, false, nil); err != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
+		t.Fatalf("UnlockMany(canceled) = %v (%T), want exact context.Canceled", err, err)
 	}
 }
