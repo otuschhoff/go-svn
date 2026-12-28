@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -19,13 +20,14 @@ const (
 	ChecksumSHA1
 	ChecksumFNV1a32
 
-	fnv1a32Size   = 4
-	fnv1a32Offset = uint32(2166136261)
-	fnv1a32Prime  = uint32(16777619)
-	md5Prefix     = "$md5 $"
-	md5AltPrefix  = "$md5$"
-	sha1Prefix    = "$sha1$"
-	fnv1a32Prefix = "$fnv1$"
+	fnv1a32Size            = 4
+	fnv1a32Offset          = uint32(2166136261)
+	fnv1a32Prime           = uint32(16777619)
+	md5Prefix              = "$md5 $"
+	md5AltPrefix           = "$md5$"
+	sha1Prefix             = "$sha1$"
+	fnv1a32Prefix          = "$fnv1$"
+	serializeStackBufBytes = 64
 )
 
 // Checksum is a digest together with the algorithm that produced it.
@@ -33,6 +35,14 @@ type Checksum struct {
 	Kind   ChecksumKind
 	Digest []byte
 }
+
+// Immutable empty-content digest arrays used by IsEmpty so external mutation of
+// the exported Empty* variables can never corrupt empty-digest checks.
+var (
+	emptyMD5Digest     = md5.Sum(nil)                              //nolint:gochecknoglobals // immutable fixed-size digest array
+	emptySHA1Digest    = sha1.Sum(nil)                             //nolint:gochecknoglobals // immutable fixed-size digest array
+	emptyFNV1a32Digest = [fnv1a32Size]byte{0x81, 0x1c, 0x9d, 0xc5} //nolint:gochecknoglobals // immutable fixed-size digest array
+)
 
 // Digests of empty content, one per supported algorithm. Treat them as read-only.
 var (
@@ -50,7 +60,7 @@ func (kind ChecksumKind) String() string {
 	case ChecksumFNV1a32:
 		return "fnv1"
 	default:
-		return fmt.Sprintf("ChecksumKind(%d)", kind)
+		return "ChecksumKind(" + strconv.FormatUint(uint64(kind), errorDecimalBase) + ")"
 	}
 }
 
@@ -151,7 +161,17 @@ func (checksum Checksum) Serialize() string {
 	default:
 		prefix = "$" + checksum.Kind.String() + "$"
 	}
-	return prefix + checksum.Hex()
+	total := len(prefix) + hex.EncodedLen(len(checksum.Digest))
+	var stack [serializeStackBufBytes]byte
+	var buf []byte
+	if total <= len(stack) {
+		buf = stack[:total]
+	} else {
+		buf = make([]byte, total)
+	}
+	n := copy(buf, prefix)
+	hex.Encode(buf[n:], checksum.Digest)
+	return string(buf)
 }
 
 // Equal reports whether both the kinds and the digests match.
@@ -163,11 +183,11 @@ func (checksum Checksum) Equal(other Checksum) bool {
 func (checksum Checksum) IsEmpty() bool {
 	switch checksum.Kind {
 	case ChecksumMD5:
-		return bytes.Equal(checksum.Digest, EmptyMD5.Digest)
+		return bytes.Equal(checksum.Digest, emptyMD5Digest[:])
 	case ChecksumSHA1:
-		return bytes.Equal(checksum.Digest, EmptySHA1.Digest)
+		return bytes.Equal(checksum.Digest, emptySHA1Digest[:])
 	case ChecksumFNV1a32:
-		return bytes.Equal(checksum.Digest, EmptyFNV1a32.Digest)
+		return bytes.Equal(checksum.Digest, emptyFNV1a32Digest[:])
 	default:
 		return len(checksum.Digest) == 0
 	}

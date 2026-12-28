@@ -1,4 +1,13 @@
-// Package notify defines the progress events reported by working copy and client operations.
+// Package notify defines the progress events reported by working-copy and
+// client operations (ported from Apache Subversion's svn_wc_notify_t and
+// svn_wc_notify_action_t).
+//
+// Callers supply an optional [Func] callback in client or working-copy options
+// structs. Each [Notify] value carries an [Action] identifying the event kind;
+// fields irrelevant to that action remain at their Go zero values. When
+// [Notify.ContentState] or [Notify.PropertyState] is populated, it holds the
+// single-byte Subversion status column character (such as 'A', 'D', 'U', 'C',
+// 'G', 'E', 'R', 'B', or 'W').
 package notify
 
 import (

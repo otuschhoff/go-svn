@@ -2,7 +2,8 @@ package svn
 
 import (
 	"errors"
-	"fmt"
+	"reflect"
+	"strconv"
 )
 
 //go:generate go run ./internal/generrors -header ../testdata/svn_error_codes.h -output errors_codes.go
@@ -10,6 +11,11 @@ import (
 // Code is an Apache Subversion or APR error number. It is itself an error, so a bare
 // Code can be returned and matched with errors.Is.
 type Code int32
+
+const (
+	maxErrorChainDepth = 64
+	errorDecimalBase   = 10
+)
 
 // Well-known APR/Subversion error codes not present in the generated table.
 const (
@@ -26,7 +32,7 @@ func (code Code) String() string {
 	if definition, ok := errorDefinitions[code]; ok {
 		return definition.name
 	}
-	return fmt.Sprintf("SVN_ERR_%d", code)
+	return "SVN_ERR_" + strconv.FormatInt(int64(code), errorDecimalBase)
 }
 
 func (code Code) Error() string {
@@ -47,27 +53,47 @@ type Error struct {
 	Child   error
 }
 
+func isNilError(err error) bool {
+	if err == nil {
+		return true
+	}
+	switch e := any(err).(type) {
+	case Code:
+		return false
+	case *Error:
+		return e == nil
+	default:
+		switch rv := reflect.ValueOf(err); rv.Kind() { //nolint:exhaustive // only nillable reflect.Kind values can wrap a typed nil
+		case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+			return rv.IsNil()
+		default:
+			return false
+		}
+	}
+}
+
 // NewError returns an Error without a cause. An empty message selects the default for code.
 func NewError(code Code, message string) *Error {
 	return &Error{Code: code, Message: message}
 }
 
-// Wrap returns an Error caused by child, or nil when child is nil.
+// Wrap returns an Error caused by child, or nil when child is nil or a typed-nil error.
 func Wrap(code Code, message string, child error) error {
-	if child == nil {
+	if isNilError(child) {
 		return nil
 	}
 	return &Error{Code: code, Message: message, Child: child}
 }
 
-// Trace adds an Error with the code of the first *Error in the chain of err and its default
-// message. Errors without one are returned unchanged.
+// Trace adds an Error with the code of the first *Error or bare Code in the chain of err
+// and its default message. Nil/typed-nil errors return nil; errors without a Subversion
+// code are returned unchanged.
 func Trace(err error) error {
-	if err == nil {
+	if isNilError(err) {
 		return nil
 	}
-	if svnError, ok := errors.AsType[*Error](err); ok {
-		return &Error{Code: svnError.Code, Child: err}
+	if code, ok := ErrorCode(err); ok {
+		return &Error{Code: code, Child: err}
 	}
 	return err
 }
@@ -76,14 +102,27 @@ func (err *Error) Error() string {
 	if err == nil {
 		return "<nil>"
 	}
-	message := err.Message
-	if message == "" {
-		message = err.Code.DefaultMessage()
+	current := err
+	for range maxErrorChainDepth {
+		if current.Message != "" {
+			return current.Message
+		}
+		if def := current.Code.DefaultMessage(); def != "" {
+			return def
+		}
+		if isNilError(current.Child) {
+			return ""
+		}
+		next, ok := any(current.Child).(*Error)
+		if !ok {
+			return current.Child.Error()
+		}
+		if next == nil {
+			return "<nil>"
+		}
+		current = next
 	}
-	if message == "" && err.Child != nil {
-		return err.Child.Error()
-	}
-	return message
+	return err.Code.String()
 }
 
 func (err *Error) Unwrap() error {
@@ -113,14 +152,54 @@ type errorDefinition struct {
 	message string
 }
 
-// ErrorCode returns the code of the first *Error in the chain of err, or else of the first
-// bare Code. The result is false when there is neither.
+// ErrorCode returns the code of the first non-nil *Error in the chain of err, or else of
+// the first bare Code. The result is false when there is neither.
 func ErrorCode(err error) (Code, bool) {
+	if isNilError(err) {
+		return 0, false
+	}
 	if svnError, ok := errors.AsType[*Error](err); ok {
-		return svnError.Code, true
+		if svnError != nil {
+			return svnError.Code, true
+		}
+		if code, found := findNonNilErrorPtrCode(err); found {
+			return code, true
+		}
 	}
 	if code, ok := errors.AsType[Code](err); ok {
 		return code, true
+	}
+	return 0, false
+}
+
+func findNonNilErrorPtrCode(root error) (Code, bool) {
+	queue := [maxErrorChainDepth]error{root}
+	head, tail := 0, 1
+	for head < tail {
+		cur := queue[head]
+		head++
+		if isNilError(cur) {
+			continue
+		}
+		if se, ok := any(cur).(*Error); ok && se != nil {
+			return se.Code, true
+		}
+		if single := errors.Unwrap(cur); single != nil {
+			if tail < maxErrorChainDepth {
+				queue[tail] = single
+				tail++
+			}
+			continue
+		}
+		if multi, ok := any(cur).(interface{ Unwrap() []error }); ok {
+			for _, child := range multi.Unwrap() {
+				if tail >= maxErrorChainDepth {
+					break
+				}
+				queue[tail] = child
+				tail++
+			}
+		}
 	}
 	return 0, false
 }

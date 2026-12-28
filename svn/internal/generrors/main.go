@@ -12,9 +12,25 @@ import (
 	"strings"
 )
 
+const (
+	minErrorDefinitions = 300
+	categoryBaseCode    = 120000
+	categoryStride      = 5000
+	generatedFilePerm   = 0o644
+)
+
 var (
 	definitionPattern = regexp.MustCompile(`(?s)SVN_ERRDEF\s*\(\s*(SVN_ERR_[A-Z0-9_]+)\s*,\s*([^,]+?)\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+)\)`)
 	stringPattern     = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
+
+	//nolint:gochecknoglobals // immutable identifier-casing table for code generation
+	initialisms = map[string]string{
+		"APR": "APR", "AUTHN": "Authn", "AUTHZ": "Authz", "CL": "CL", "DAV": "DAV",
+		"DB": "DB", "FS": "FS", "GSSAPI": "GSSAPI", "HTTP": "HTTP", "ID": "ID",
+		"IO": "IO", "IP": "IP", "LZ4": "LZ4", "MD5": "MD5", "RA": "RA",
+		"SQLITE": "SQLite", "SSL": "SSL", "URI": "URI", "URL": "URL", "UTF8": "UTF8",
+		"UUID": "UUID", "WC": "WC", "XML": "XML", "X509": "X509",
+	}
 )
 
 type definition struct {
@@ -43,8 +59,7 @@ func main() {
 	if err != nil {
 		fatalf("render: %v", err)
 	}
-	//nolint:gosec // Generated source is world-readable like the rest of the tree.
-	if err := os.WriteFile(*outputPath, generated, 0o644); err != nil {
+	if err := os.WriteFile(*outputPath, generated, generatedFilePerm); err != nil {
 		fatalf("write output: %v", err)
 	}
 }
@@ -67,7 +82,7 @@ func parse(contents []byte) ([]definition, error) {
 		values[name] = value
 		definitions = append(definitions, definition{name, goName(name), value, message})
 	}
-	if len(definitions) < 300 {
+	if len(definitions) < minErrorDefinitions {
 		return nil, fmt.Errorf("found only %d definitions", len(definitions))
 	}
 	return definitions, nil
@@ -77,16 +92,16 @@ func evaluate(expression string, starts, values map[string]int) (int, error) {
 	if value, ok := values[expression]; ok {
 		return value, nil
 	}
-	parts := strings.Split(expression, "+")
-	if len(parts) != 2 {
+	left, right, ok := strings.Cut(expression, "+")
+	if !ok || strings.Contains(right, "+") {
 		return 0, fmt.Errorf("unsupported value expression %q", expression)
 	}
-	baseName := strings.TrimSpace(parts[0])
+	baseName := strings.TrimSpace(left)
 	base, ok := starts[baseName]
 	if !ok {
 		return 0, fmt.Errorf("unknown category %q", baseName)
 	}
-	offset, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	offset, err := strconv.Atoi(strings.TrimSpace(right))
 	if err != nil {
 		return 0, fmt.Errorf("invalid offset: %w", err)
 	}
@@ -129,20 +144,12 @@ func render(definitions []definition) ([]byte, error) {
 }
 
 func goName(name string) string {
-	initialisms := map[string]string{
-		"APR": "APR", "AUTHN": "Authn", "AUTHZ": "Authz", "CL": "CL", "DAV": "DAV",
-		"DB": "DB", "FS": "FS", "GSSAPI": "GSSAPI", "HTTP": "HTTP", "ID": "ID",
-		"IO": "IO", "IP": "IP", "LZ4": "LZ4", "MD5": "MD5", "RA": "RA",
-		"SQLITE": "SQLite", "SSL": "SSL", "URI": "URI", "URL": "URL", "UTF8": "UTF8",
-		"UUID": "UUID", "WC": "WC", "XML": "XML", "X509": "X509",
-	}
-	words := strings.Split(strings.TrimPrefix(name, "SVN_ERR_"), "_")
 	var result strings.Builder
 	result.WriteString("Err")
-	for _, word := range words {
+	for word := range strings.SplitSeq(strings.TrimPrefix(name, "SVN_ERR_"), "_") {
 		if replacement, ok := initialisms[word]; ok {
 			result.WriteString(replacement)
-		} else {
+		} else if word != "" {
 			result.WriteString(strings.ToUpper(word[:1]))
 			result.WriteString(strings.ToLower(word[1:]))
 		}
@@ -154,7 +161,7 @@ func categoryStarts() map[string]int {
 	names := []string{"BAD", "XML", "IO", "STREAM", "NODE", "ENTRY", "WC", "FS", "REPOS", "RA", "RA_DAV", "RA_LOCAL", "SVNDIFF", "APMOD", "CLIENT", "MISC", "CL", "RA_SVN", "AUTHN", "AUTHZ", "DIFF", "RA_SERF", "MALFUNC", "X509"}
 	starts := make(map[string]int, len(names))
 	for index, name := range names {
-		starts["SVN_ERR_"+name+"_CATEGORY_START"] = 120000 + (index+1)*5000
+		starts["SVN_ERR_"+name+"_CATEGORY_START"] = categoryBaseCode + (index+1)*categoryStride
 	}
 	return starts
 }

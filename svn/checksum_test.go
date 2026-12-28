@@ -51,4 +51,31 @@ func TestChecksumRejectsMalformedInput(t *testing.T) {
 			t.Errorf("ParseChecksum(%q) error = %v", value, err)
 		}
 	}
+	if _, err := ParseChecksumHex(ChecksumKind(99), "deadbeef"); !errors.Is(err, ErrBadChecksumKind) {
+		t.Errorf("ParseChecksumHex(unknown kind) = %v, want ErrBadChecksumKind", err)
+	}
+}
+
+func TestChecksumSerializeAllocAndEmptyImmutability(t *testing.T) {
+	sum := Sum(ChecksumSHA1, []byte("abcde"))
+	if allocs := testing.AllocsPerRun(50, func() {
+		if s := sum.Serialize(); s != "$sha1$03de6c570bfe24bfc328ccd7ca46b76eadaf4334" {
+			t.Fatal(s)
+		}
+	}); allocs > 1 {
+		t.Fatalf("Checksum.Serialize() allocs/op = %v, want <= 1", allocs)
+	}
+
+	// Mutating exported EmptyMD5.Digest in place (if a caller ever did so by
+	// mistake) must not corrupt IsEmpty(), and we restore it immediately.
+	orig := EmptyMD5.Digest[0]
+	EmptyMD5.Digest[0] ^= 0xff
+	freshEmpty := Sum(ChecksumMD5, nil)
+	EmptyMD5.Digest[0] = orig
+	if !freshEmpty.IsEmpty() {
+		t.Fatal("IsEmpty() depended on mutable EmptyMD5.Digest slice")
+	}
+	if got := ChecksumKind(99).String(); got != "ChecksumKind(99)" {
+		t.Fatalf("ChecksumKind(99).String() = %q, want ChecksumKind(99)", got)
+	}
 }

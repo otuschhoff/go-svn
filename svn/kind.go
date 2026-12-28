@@ -1,6 +1,9 @@
 package svn
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+)
 
 // NodeKind is the type of a versioned node.
 type NodeKind uint8
@@ -27,18 +30,26 @@ func (kind NodeKind) String() string {
 	case NodeSymlink:
 		return "symlink"
 	default:
-		return fmt.Sprintf("NodeKind(%d)", kind)
+		return "NodeKind(" + strconv.FormatUint(uint64(kind), errorDecimalBase) + ")"
 	}
 }
 
 // ParseNodeKind converts the output of NodeKind.String back into a NodeKind.
 func ParseNodeKind(value string) (NodeKind, error) {
-	for _, kind := range []NodeKind{NodeNone, NodeFile, NodeDir, NodeUnknown, NodeSymlink} {
-		if value == kind.String() {
-			return kind, nil
-		}
+	switch value {
+	case "none":
+		return NodeNone, nil
+	case "file":
+		return NodeFile, nil
+	case "dir":
+		return NodeDir, nil
+	case "unknown":
+		return NodeUnknown, nil
+	case "symlink":
+		return NodeSymlink, nil
+	default:
+		return NodeUnknown, fmt.Errorf("unknown node kind %q", value)
 	}
-	return NodeUnknown, fmt.Errorf("unknown node kind %q", value)
 }
 
 // Depth limits how far an operation descends into a directory.
@@ -70,18 +81,28 @@ func (depth Depth) String() string {
 	case DepthInfinity:
 		return "infinity"
 	default:
-		return fmt.Sprintf("Depth(%d)", depth)
+		return "Depth(" + strconv.FormatInt(int64(depth), errorDecimalBase) + ")"
 	}
 }
 
 // ParseDepth converts the output of Depth.String back into a Depth.
 func ParseDepth(value string) (Depth, error) {
-	for _, depth := range []Depth{DepthUnknown, DepthExclude, DepthEmpty, DepthFiles, DepthImmediates, DepthInfinity} {
-		if value == depth.String() {
-			return depth, nil
-		}
+	switch value {
+	case "unknown":
+		return DepthUnknown, nil
+	case "exclude":
+		return DepthExclude, nil
+	case "empty":
+		return DepthEmpty, nil
+	case "files":
+		return DepthFiles, nil
+	case "immediates":
+		return DepthImmediates, nil
+	case "infinity":
+		return DepthInfinity, nil
+	default:
+		return DepthUnknown, fmt.Errorf("unknown depth %q", value)
 	}
-	return DepthUnknown, fmt.Errorf("unknown depth %q", value)
 }
 
 // Tristate is a boolean that may be unknown.
