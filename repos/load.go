@@ -103,6 +103,10 @@ func (repository *Repository) validateLoadOptions(ctx context.Context, options *
 }
 
 // Load reads a Subversion dumpfile stream from input and commits its revisions.
+// Non-zero Text-content-md5/sha1, Text-delta-base-md5/sha1, and
+// Text-copy-source-md5 headers are verified against target or copy-source
+// content; valid-length all-zero hex digests act as Subversion wildcard
+// sentinels (libsvn_subr/checksum.c:svn_checksum_parse_hex).
 func (repository *Repository) Load(ctx context.Context, input io.Reader, options LoadOptions) error {
 	if repository == nil || repository.fs == nil || isNilStreamArg(input) {
 		return svn.ErrIncorrectParams
@@ -124,7 +128,7 @@ func (repository *Repository) Load(ctx context.Context, input io.Reader, options
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return abortLoad(ctx, state.current, ctxErr)
 		}
-		record, readErr := readDumpRecordWithContext(ctx, buffered)
+		record, readErr := readDumpRecord(ctx, buffered)
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
@@ -295,7 +299,7 @@ func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadR
 		return err
 	}
 	action := record.headers[dumpHeaderNodeAction]
-	if actionErr := applyLoadAction(ctx, revision, nodePath, action, record.headers, parentDir, revisions); actionErr != nil {
+	if actionErr := repository.applyLoadAction(ctx, revision, nodePath, action, record.headers, parentDir, revisions); actionErr != nil {
 		return actionErr
 	}
 	if action == dumpActionDelete {
@@ -329,7 +333,7 @@ func nodeContentSplit(record dumpRecord, formatVersion int) (int, int, bool, err
 			return 0, 0, false, err
 		}
 		textLen := len(record.content) - propLen
-		kind := parseDumpNodeKind(record.headers["Node-kind"])
+		kind := parseDumpNodeKind(record.headers[dumpHeaderNodeKind])
 		if textLen > 0 && kind == svn.NodeDir {
 			return 0, 0, false, svn.NewError(svn.ErrMalformedFile, "directory node has unexpected text content")
 		}
@@ -394,7 +398,7 @@ func skipV1HashEntry(data []byte, pos int, kind byte) (int, error) {
 	return valEnd + 1, nil
 }
 
-func applyLoadAction(ctx context.Context, revision *loadRevision, nodePath, action string, headers map[string]string, parentDir string, revisions map[svn.Revnum]svn.Revnum) error {
+func (repository *Repository) applyLoadAction(ctx context.Context, revision *loadRevision, nodePath, action string, headers map[string]string, parentDir string, revisions map[svn.Revnum]svn.Revnum) error {
 	switch action {
 	case "":
 		return svn.NewError(svn.ErrMalformedFile, "node action is missing")
@@ -406,15 +410,15 @@ func applyLoadAction(ctx context.Context, revision *loadRevision, nodePath, acti
 		if err := revision.root.Delete(ctx, nodePath); err != nil {
 			return err
 		}
-		return applyLoadAdd(ctx, revision, nodePath, headers, parentDir, revisions)
+		return repository.applyLoadAdd(ctx, revision, nodePath, headers, parentDir, revisions)
 	case dumpActionAdd:
-		return applyLoadAdd(ctx, revision, nodePath, headers, parentDir, revisions)
+		return repository.applyLoadAdd(ctx, revision, nodePath, headers, parentDir, revisions)
 	default:
 		return svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid node action %q", action))
 	}
 }
 
-func applyLoadAdd(ctx context.Context, revision *loadRevision, nodePath string, headers map[string]string, parentDir string, revisions map[svn.Revnum]svn.Revnum) error {
+func (repository *Repository) applyLoadAdd(ctx context.Context, revision *loadRevision, nodePath string, headers map[string]string, parentDir string, revisions map[svn.Revnum]svn.Revnum) error {
 	copyRevision, copyPathValue, err := parseCopyFromHeaders(headers, revisions)
 	if err != nil {
 		return err
@@ -424,12 +428,15 @@ func applyLoadAdd(ctx context.Context, revision *loadRevision, nodePath string, 
 		if err != nil {
 			return err
 		}
+		if err := repository.verifyCopySourceMD5(ctx, copyRevision, copyPath, nodePath, headers); err != nil {
+			return err
+		}
 		if err := revision.root.Copy(ctx, copyRevision, copyPath, nodePath); err != nil {
 			return fmt.Errorf("copy %s@%d to %s: %w", copyPath, copyRevision, nodePath, err)
 		}
 		return nil
 	}
-	switch parseDumpNodeKind(headers["Node-kind"]) {
+	switch parseDumpNodeKind(headers[dumpHeaderNodeKind]) {
 	case svn.NodeDir:
 		if err := revision.root.MakeDir(ctx, nodePath); err != nil {
 			return fmt.Errorf("mkdir %s: %w", nodePath, err)
@@ -440,6 +447,37 @@ func applyLoadAdd(ctx context.Context, revision *loadRevision, nodePath string, 
 		}
 	case svn.NodeNone, svn.NodeUnknown, svn.NodeSymlink:
 		return svn.NewError(svn.ErrMalformedFile, "node kind is missing")
+	}
+	return nil
+}
+
+// verifyCopySourceMD5 enforces Text-copy-source-md5 when present and non-zero,
+// matching Apache Subversion libsvn_repos/load-fs-vtable.c:maybe_add_with_history.
+func (repository *Repository) verifyCopySourceMD5(ctx context.Context, copyRevision svn.Revnum, copyPath, nodePath string, headers map[string]string) error {
+	wantMD5, err := parseNonZeroDumpChecksum(svn.ChecksumMD5, headers[dumpHeaderCopySourceMD5])
+	if err != nil {
+		return svn.NewError(svn.ErrChecksumMismatch, "invalid copy source MD5 for "+nodePath)
+	}
+	if wantMD5 == nil {
+		return nil
+	}
+	srcRoot, err := repository.fs.RevisionRoot(ctx, copyRevision)
+	if err != nil {
+		return err
+	}
+	actual, err := srcRoot.FileChecksum(ctx, copyPath, svn.ChecksumMD5)
+	if err != nil {
+		return err
+	}
+	if actual == nil || !actual.Equal(*wantMD5) {
+		actualHex := ""
+		if actual != nil {
+			actualHex = actual.Hex()
+		}
+		return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf(
+			"Copy source checksum mismatch on copy from '%s'@%d to '%s':\n   expected:  %s\n     actual:  %s\n",
+			strings.TrimPrefix(copyPath, "/"), copyRevision, strings.TrimPrefix(nodePath, "/"), wantMD5.Hex(), actualHex,
+		))
 	}
 	return nil
 }
@@ -532,41 +570,52 @@ func applyLoadDelta(ctx context.Context, root fs.TxnRoot, nodePath string, text 
 	return nil
 }
 
+// parseNonZeroDumpChecksum parses a dumpfile hex digest, returning (nil, nil)
+// when value is empty or all-zero hex (matching Apache Subversion
+// libsvn_subr/checksum.c:svn_checksum_parse_hex wildcard semantics).
+func parseNonZeroDumpChecksum(kind svn.ChecksumKind, value string) (*svn.Checksum, error) {
+	if value == "" {
+		return nil, nil //nolint:nilnil // absent dump checksum header means no verification requested
+	}
+	parsed, err := svn.ParseChecksumHex(kind, value)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range parsed.Digest {
+		if b != 0 {
+			return &parsed, nil
+		}
+	}
+	return nil, nil //nolint:nilnil // all-zero Subversion checksum sentinel matches any content
+}
+
 func parseDeltaBaseChecksum(headers map[string]string) (*svn.Checksum, error) {
 	for _, candidate := range [...]struct {
 		name string
 		kind svn.ChecksumKind
 	}{{dumpHeaderDeltaBaseMD5, svn.ChecksumMD5}, {dumpHeaderDeltaBaseSHA, svn.ChecksumSHA1}} {
-		if value := headers[candidate.name]; value != "" {
-			parsed, err := svn.ParseChecksumHex(candidate.kind, value)
-			if err != nil {
-				return nil, err
-			}
-			return &parsed, nil
+		parsed, err := parseNonZeroDumpChecksum(candidate.kind, headers[candidate.name])
+		if err != nil {
+			return nil, err
+		}
+		if parsed != nil {
+			return parsed, nil
 		}
 	}
-	return nil, nil
+	return nil, nil //nolint:nilnil // omitted or all-zero base checksum skips base check
 }
 
 func verifyLoadChecksums(ctx context.Context, root fs.TxnRoot, nodePath string, headers map[string]string) error {
-	wantMD5, wantSHA1 := headers[dumpHeaderTextContentMD5], headers[dumpHeaderTextContentSHA]
-	if wantMD5 == "" && wantSHA1 == "" {
+	expectedMD5, err := parseNonZeroDumpChecksum(svn.ChecksumMD5, headers[dumpHeaderTextContentMD5])
+	if err != nil {
+		return svn.NewError(svn.ErrChecksumMismatch, "invalid MD5 for "+nodePath)
+	}
+	expectedSHA1, err := parseNonZeroDumpChecksum(svn.ChecksumSHA1, headers[dumpHeaderTextContentSHA])
+	if err != nil {
+		return svn.NewError(svn.ErrChecksumMismatch, "invalid SHA-1 for "+nodePath)
+	}
+	if expectedMD5 == nil && expectedSHA1 == nil {
 		return nil
-	}
-	var expectedMD5, expectedSHA1 *svn.Checksum
-	if wantMD5 != "" {
-		parsed, err := svn.ParseChecksumHex(svn.ChecksumMD5, wantMD5)
-		if err != nil {
-			return svn.NewError(svn.ErrChecksumMismatch, "invalid MD5 for "+nodePath)
-		}
-		expectedMD5 = &parsed
-	}
-	if wantSHA1 != "" {
-		parsed, err := svn.ParseChecksumHex(svn.ChecksumSHA1, wantSHA1)
-		if err != nil {
-			return svn.NewError(svn.ErrChecksumMismatch, "invalid SHA-1 for "+nodePath)
-		}
-		expectedSHA1 = &parsed
 	}
 	// Fast path: FSFS transactions already compute and store MD5/SHA-1 during
 	// ApplyText/ApplyTextDelta, avoiding a full-file protorev re-read on load.
@@ -695,11 +744,7 @@ func readDumpHeader(reader *bufio.Reader, headers map[string]string) (bool, erro
 	return false, nil
 }
 
-func readDumpRecord(reader *bufio.Reader) (dumpRecord, error) {
-	return readDumpRecordWithContext(context.Background(), reader)
-}
-
-func readDumpRecordWithContext(ctx context.Context, reader *bufio.Reader) (dumpRecord, error) {
+func readDumpRecord(ctx context.Context, reader *bufio.Reader) (dumpRecord, error) {
 	headers := make(map[string]string)
 	for {
 		if err := ctx.Err(); err != nil {

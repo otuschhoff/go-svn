@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -186,6 +188,141 @@ func TestDumpLoadFormatV1ConcatenatedStreamsMissingHeaderAndTypedNil(t *testing.
 	midReader := &cancelAfterFirstRead{data: bigPayload, cancel: midCancel}
 	if _, err = readDumpContent(midCtx, midReader, len(bigPayload)); err != context.Canceled { //nolint:errorlint // intentionally verifying zero-alloc Tier-1 unwrapped pass-through
 		t.Fatalf("readDumpContent(mid-canceled) = %v (%T), want exact context.Canceled", err, err)
+	}
+}
+
+func TestLoadCopySourceMD5AndAllZeroWildcardChecksums(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repo, err := Create(ctx, filepath.Join(t.TempDir(), "checksum-repo"), CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+
+	// 1. All-zero Text-content-md5, Text-content-sha1, and Text-copy-source-md5 succeed
+	// as Subversion wildcard checksums (matching Apache svnadmin load).
+	const zeroMD5 = "00000000000000000000000000000000"
+	const zeroSHA1 = "0000000000000000000000000000000000000000"
+	const propsBlock = "PROPS-END\n"
+	const body = "hello\n"
+	wildcardDump := fmt.Sprintf(
+		"SVN-fs-dump-format-version: 2\n\n"+
+			"Revision-number: 1\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n"+
+			"Node-path: src.txt\nNode-kind: file\nNode-action: add\n"+
+			"Text-content-md5: %s\nText-content-sha1: %s\n"+
+			"Prop-content-length: %d\nText-content-length: %d\nContent-length: %d\n\n%s%s\n\n"+
+			"Revision-number: 2\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n"+
+			"Node-path: copy-zero.txt\nNode-kind: file\nNode-action: add\n"+
+			"Node-copyfrom-rev: 1\nNode-copyfrom-path: src.txt\n"+
+			"Text-copy-source-md5: %s\n\n\n",
+		zeroMD5, zeroSHA1,
+		len(propsBlock), len(body), len(propsBlock)+len(body), propsBlock, body,
+		zeroMD5,
+	)
+	if err = repo.Load(ctx, strings.NewReader(wildcardDump), LoadOptions{}); err != nil {
+		t.Fatalf("Load(all-zero wildcard checksums) = %v, want nil", err)
+	}
+
+	// 2. Non-zero mismatched Text-copy-source-md5 fails with ErrChecksumMismatch (svnadmin E200014).
+	const badCopyMD5Dump = "SVN-fs-dump-format-version: 2\n\n" +
+		"Revision-number: 3\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n" +
+		"Node-path: copy-bad.txt\nNode-kind: file\nNode-action: add\n" +
+		"Node-copyfrom-rev: 1\nNode-copyfrom-path: src.txt\n" +
+		"Text-copy-source-md5: 11111111111111111111111111111111\n\n\n"
+	if err = repo.Load(ctx, strings.NewReader(badCopyMD5Dump), LoadOptions{}); !errors.Is(err, svn.ErrChecksumMismatch) {
+		t.Fatalf("Load(mismatched Text-copy-source-md5) = %v, want ErrChecksumMismatch", err)
+	}
+
+	// 3. Malformed Text-copy-source-md5 hex also fails with ErrChecksumMismatch.
+	const malformedCopyMD5Dump = "SVN-fs-dump-format-version: 2\n\n" +
+		"Revision-number: 3\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n" +
+		"Node-path: copy-malformed.txt\nNode-kind: file\nNode-action: add\n" +
+		"Node-copyfrom-rev: 1\nNode-copyfrom-path: src.txt\n" +
+		"Text-copy-source-md5: not-a-hex-md5\n\n\n"
+	if err = repo.Load(ctx, strings.NewReader(malformedCopyMD5Dump), LoadOptions{}); !errors.Is(err, svn.ErrChecksumMismatch) {
+		t.Fatalf("Load(malformed Text-copy-source-md5) = %v, want ErrChecksumMismatch", err)
+	}
+
+	// 4. Matching non-zero Text-copy-source-md5 and all-zero Text-delta-base-md5 succeed.
+	var deltaDump bytes.Buffer
+	if err = repo.Dump(ctx, &deltaDump, DumpOptions{StartRevision: 2, EndRevision: 2, Incremental: true, UseDeltas: true}); err != nil {
+		t.Fatal(err)
+	}
+	root1, _, err := repo.Root(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcMD5, err := root1.FileChecksum(ctx, "/src.txt", svn.ChecksumMD5)
+	if err != nil || srcMD5 == nil {
+		t.Fatalf("FileChecksum(/src.txt) = (%v, %v)", srcMD5, err)
+	}
+	goodCopyDump := fmt.Sprintf(
+		"SVN-fs-dump-format-version: 2\n\n"+
+			"Revision-number: 3\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n"+
+			"Node-path: copy-good.txt\nNode-kind: file\nNode-action: add\n"+
+			"Node-copyfrom-rev: 1\nNode-copyfrom-path: src.txt\n"+
+			"Text-copy-source-md5: %s\n\n\n",
+		srcMD5.Hex(),
+	)
+	if err = repo.Load(ctx, strings.NewReader(goodCopyDump), LoadOptions{}); err != nil {
+		t.Fatalf("Load(matching Text-copy-source-md5) = %v, want nil", err)
+	}
+
+	// Build a delta modification on copy-good.txt with all-zero Text-delta-base-md5.
+	var diffBuf bytes.Buffer
+	enc, err := delta.NewEncoder(&diffBuf, dumpDeltaSvndiffV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const updatedBody = "hello world\n"
+	if err = enc.Window(&delta.Window{
+		TargetLength: len(updatedBody),
+		Ops:          []delta.Op{{Kind: delta.OpNew, Length: len(updatedBody)}},
+		NewData:      []byte(updatedBody),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deltaZeroBaseDump := fmt.Sprintf(
+		"SVN-fs-dump-format-version: 3\n\n"+
+			"Revision-number: 4\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n"+
+			"Node-path: copy-good.txt\nNode-kind: file\nNode-action: change\n"+
+			"Text-delta: true\nText-delta-base-md5: %s\n"+
+			"Text-content-length: %d\nContent-length: %d\n\n%s\n\n",
+		zeroMD5, diffBuf.Len(), diffBuf.Len(), diffBuf.String(),
+	)
+	if err = repo.Load(ctx, strings.NewReader(deltaZeroBaseDump), LoadOptions{}); err != nil {
+		t.Fatalf("Load(all-zero Text-delta-base-md5) = %v, want nil", err)
+	}
+	root4, _, err := repo.Root(ctx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotData, err := ReadFile(ctx, root4, "/copy-good.txt")
+	if err != nil || string(gotData) != updatedBody {
+		t.Fatalf("ReadFile(/copy-good.txt@4) = (%q, %v), want %q", gotData, err, updatedBody)
+	}
+
+	// 5. Cross-check against Apache svnadmin load when installed:
+	//    all-zero wildcard checksums succeed, while mismatched Text-copy-source-md5 fails with E200014.
+	if svnadminBin, lookErr := exec.LookPath("svnadmin"); lookErr == nil {
+		refDir := filepath.Join(t.TempDir(), "svnadmin-ref")
+		if out, cErr := exec.CommandContext(ctx, svnadminBin, "create", refDir).CombinedOutput(); cErr != nil { //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
+			t.Fatalf("svnadmin create: %v (%s)", cErr, out)
+		}
+		loadWild := exec.CommandContext(ctx, svnadminBin, "load", "-q", refDir) //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
+		loadWild.Stdin = strings.NewReader(wildcardDump)
+		if out, lErr := loadWild.CombinedOutput(); lErr != nil {
+			t.Fatalf("svnadmin load(wildcardDump) failed: %v (%s)", lErr, out)
+		}
+		loadBad := exec.CommandContext(ctx, svnadminBin, "load", "-q", refDir) //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
+		loadBad.Stdin = strings.NewReader(badCopyMD5Dump)
+		if out, lErr := loadBad.CombinedOutput(); lErr == nil || !bytes.Contains(out, []byte("E200014")) {
+			t.Fatalf("svnadmin load(badCopyMD5Dump) = (%v, %s), want E200014", lErr, out)
+		}
 	}
 }
 

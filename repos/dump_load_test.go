@@ -41,12 +41,13 @@ func verifyRepository(t *testing.T, svnadmin, path string) {
 }
 
 func TestReadDumpRecord(t *testing.T) {
+	ctx := t.Context()
 	reader := bufio.NewReader(strings.NewReader("\r\n\nNode-path: f\r\nContent-length: 2\r\n\r\nok\n"))
-	record, err := readDumpRecord(reader)
+	record, err := readDumpRecord(ctx, reader)
 	if err != nil || record.headers["Node-path"] != "f" || string(record.content) != "ok" {
 		t.Fatalf("record = %+v, err = %v", record, err)
 	}
-	if _, err = readDumpRecord(reader); !errors.Is(err, io.EOF) {
+	if _, err = readDumpRecord(ctx, reader); !errors.Is(err, io.EOF) {
 		t.Fatalf("trailing separator: %v", err)
 	}
 	for input, code := range map[string]svn.Code{
@@ -56,13 +57,13 @@ func TestReadDumpRecord(t *testing.T) {
 		"Content-length: 268435456\n\nx": svn.ErrIncompleteData,
 		"Node-path: " + strings.Repeat("a", maxDumpHeaderLineBytes) + "\n": svn.ErrMalformedFile,
 	} {
-		if _, err = readDumpRecord(bufio.NewReader(strings.NewReader(input))); !errors.Is(err, code) {
+		if _, err = readDumpRecord(ctx, bufio.NewReader(strings.NewReader(input))); !errors.Is(err, code) {
 			t.Errorf("%q: got %v, want %v", input, err, code)
 		}
 	}
 	largeBody := strings.Repeat("x", initialDumpRecordAllocCap*2+17)
 	largeInput := "Node-path: big\nContent-length: " + strconv.Itoa(len(largeBody)) + "\n\n" + largeBody
-	largeRec, err := readDumpRecord(bufio.NewReader(strings.NewReader(largeInput)))
+	largeRec, err := readDumpRecord(ctx, bufio.NewReader(strings.NewReader(largeInput)))
 	if err != nil || string(largeRec.content) != largeBody {
 		t.Fatalf("large record len=%d err=%v", len(largeRec.content), err)
 	}
