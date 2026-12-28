@@ -29,9 +29,12 @@
 //     [Repository.GetDeletedRev], [Repository.GetInheritedProps],
 //     [Repository.GetMergeinfo], [Repository.Replay], and
 //     [Repository.BeginReport] implement authz-filtered history walks,
-//     inherited-property/mergeinfo ancestor traversal (verifying target
-//     existence, skipping unreadable ancestors, and filtering to regular
-//     properties), and spill-backed working-copy state reconciliation.
+//     inherited-property ancestor traversal (verifying target existence,
+//     skipping unreadable ancestors, and filtering to regular properties),
+//     mergeinfo queries (omitting unreadable requested targets and descendants
+//     while inheriting ancestor svn:mergeinfo under the requested inheritance
+//     mode without filtering intermediate ancestors), and spill-backed
+//     working-copy state reconciliation.
 //   - Dump and load streams: [Dump] and [Load] serialize and apply Subversion
 //     dumpstream versions 1, 2, and 3 (fulltext and svndiff deltas) with MD5
 //     and SHA-1 verification.

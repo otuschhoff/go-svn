@@ -102,6 +102,15 @@ func TestInheritedPropsAndMergeinfoConformityAndPathGuards(t *testing.T) {
 	if len(descMI) != 0 {
 		t.Fatalf("GetMergeinfo(descendants=true) leaked unreadable descendant mergeinfo: %+v", descMI)
 	}
+	// Unlike GetInheritedProps, GetMergeinfo inherits ancestor svn:mergeinfo for a
+	// readable target without authz-filtering intermediate ancestors.
+	inheritedMI, err := denyLeafMI.GetMergeinfo(ctx, []string{"/hidden/open/file.txt"}, 1, mergeinfo.InheritanceInherited, false)
+	if err != nil {
+		t.Fatalf("GetMergeinfo(inherited from unreadable ancestor) = %v", err)
+	}
+	if got := inheritedMI["/hidden/open/file.txt"]; len(got["/branches/b/file.txt"]) == 0 {
+		t.Fatalf("GetMergeinfo(InheritanceInherited) = %+v, want inherited /branches/b/file.txt range", inheritedMI)
+	}
 
 	// 4. NUL bytes and "../" backpaths are rejected consistently with ErrFSPathSyntax.
 	revRoot, _, err := repo.Root(ctx, 1)
@@ -145,7 +154,7 @@ func TestInheritedPropsAndMergeinfoConformityAndPathGuards(t *testing.T) {
 
 	// 5. Cross-check missing-leaf behavior against Apache svn CLI when installed.
 	if svnBin, lookErr := exec.LookPath("svn"); lookErr == nil {
-		cmd := exec.CommandContext(ctx, svnBin, "propget", "--show-inherited-props", "root:prop", "file://"+filepath.ToSlash(repo.Path())+"/hidden/open/no-such-file.txt@1") //nolint:gosec // local svn CLI conformity check against t.TempDir() repository
+		cmd := exec.CommandContext(ctx, svnBin, "propget", "--show-inherited-props", "root:prop", repo.URL()+"/hidden/open/no-such-file.txt@1") //nolint:gosec // local svn CLI conformity check against t.TempDir() repository
 		out, runErr := cmd.CombinedOutput()
 		if runErr == nil || !bytes.Contains(out, []byte("E150000")) && !bytes.Contains(out, []byte("E200009")) && !bytes.Contains(out, []byte("E160013")) {
 			t.Fatalf("Apache svn propget --show-inherited-props on missing leaf = (%v, %s), want non-zero missing-target error", runErr, out)
