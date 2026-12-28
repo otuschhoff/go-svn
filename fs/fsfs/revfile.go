@@ -55,6 +55,7 @@ type cachedRevFile struct {
 // Close()-invalidated descriptors valid until all active readers release them.
 type revFileCache struct {
 	mu      sync.Mutex
+	closed  bool
 	entries []*cachedRevFile // MRU at index 0
 }
 
@@ -114,6 +115,14 @@ func (c *revFileCache) get(key string) *cachedRevFile {
 func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
 	var toClose *os.File
 	c.mu.Lock()
+	if c.closed {
+		// Pool was closed concurrently before this late open finished: keep the
+		// entry detached and mark it closed so release closes the descriptor.
+		entry.refs = 1
+		entry.closed = true
+		c.mu.Unlock()
+		return entry
+	}
 	for i, existing := range c.entries {
 		if existing.key != entry.key {
 			continue
@@ -182,6 +191,7 @@ func (c *revFileCache) release(entry *cachedRevFile) error {
 func (c *revFileCache) closeAll() {
 	var toClose []*os.File
 	c.mu.Lock()
+	c.closed = true
 	for _, e := range c.entries {
 		e.closed = true
 		if e.refs == 0 {

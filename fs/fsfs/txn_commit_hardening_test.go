@@ -216,17 +216,51 @@ func TestLinearLayoutDeltaChainPreservedAndRevFileCacheSurvivesCommitAndClose(t 
 	if f8.revFiles == nil || len(f8.revFiles.entries) == 0 {
 		t.Fatal("Transaction.Abort unexpectedly evicted revFileCache on POSIX")
 	}
+	oldPool := f8.revFiles
 	if err = f8.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if f8.revFiles != nil {
 		t.Fatal("FS.Close did not reset revFiles to nil for cleanup re-arming")
 	}
+
+	// A late openRevision racing with FS.Close must not retain its descriptor in
+	// the detached closed pool, and releasing it must close the OS handle immediately.
+	rev0Path := f8.unpackedRevisionPath(0)
+	lateFile, err := os.Open(rev0Path) //nolint:gosec // test repository rev 0 path in t.TempDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev0Info, err := lateFile.Stat()
+	if err != nil {
+		_ = lateFile.Close()
+		t.Fatal(err)
+	}
+	lateEntry := oldPool.put(&cachedRevFile{
+		key:  rev0Path,
+		file: lateFile,
+		info: rev0Info,
+		size: rev0Info.Size(),
+	})
+	if len(oldPool.entries) != 0 || !lateEntry.closed || lateEntry.refs != 1 {
+		t.Fatalf("late put into closed pool = (entries=%d closed=%v refs=%d), want (0, true, 1)", len(oldPool.entries), lateEntry.closed, lateEntry.refs)
+	}
+	var probe [1]byte
+	if _, err = lateFile.ReadAt(probe[:], 0); err != nil {
+		t.Fatalf("lateFile unreadable before release: %v", err)
+	}
+	if err = oldPool.release(lateEntry); err != nil {
+		t.Fatalf("oldPool.release(lateEntry) = %v", err)
+	}
+	if _, err = lateFile.ReadAt(probe[:], 0); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("lateFile.ReadAt after release = %v, want os.ErrClosed", err)
+	}
+
 	if _, err = f8.RevisionRoot(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
-	if f8.revFiles == nil {
-		t.Fatal("subsequent read after Close did not reinitialize revFiles")
+	if f8.revFiles == nil || f8.revFiles == oldPool {
+		t.Fatal("subsequent read after Close did not allocate a fresh revFileCache")
 	}
 }
 
