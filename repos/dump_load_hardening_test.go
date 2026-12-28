@@ -1,6 +1,7 @@
 package repos
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -331,6 +333,158 @@ func TestLoadCopySourceMD5AndAllZeroWildcardChecksums(t *testing.T) {
 	loadMalformed.Stdin = strings.NewReader(malformedCopyMD5Dump)
 	if out, lErr := loadMalformed.CombinedOutput(); lErr == nil || !bytes.Contains(out, []byte("E125012")) {
 		t.Fatalf("svnadmin load(malformedCopyMD5Dump) = (%v, %s), want E125012", lErr, out)
+	}
+}
+
+func TestLoadNonEmptyRepoPreservesR0RevpropsAndDumpFlushesCallerBufio(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Source repository with custom r0 property and one revision.
+	src, err := Create(ctx, filepath.Join(t.TempDir(), "src"), CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = src.Close() })
+	if err = src.fs.ChangeRevisionProp(ctx, 0, svnprops.Date, []byte("2020-01-02T03:04:05.000000Z"), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if err = src.fs.ChangeRevisionProp(ctx, 0, "custom:src-r0", []byte("from-src"), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	srcTxn, err := src.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcRoot, err := srcTxn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = srcRoot.MakeFile(ctx, "/hello.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = srcRoot.ApplyText(ctx, "/hello.txt", strings.NewReader("hi\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = src.CommitTxn(ctx, srcTxn, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dump via caller-supplied *bufio.Writer without manually calling Flush;
+	// Dump must flush callerBuf before returning.
+	var dumpRaw bytes.Buffer
+	callerBuf := bufio.NewWriter(&dumpRaw)
+	if err = src.Dump(ctx, callerBuf, DumpOptions{}); err != nil {
+		t.Fatalf("Dump(caller *bufio.Writer) = %v", err)
+	}
+	if dumpRaw.Len() == 0 {
+		t.Fatal("Dump did not flush caller *bufio.Writer")
+	}
+
+	// 1. Empty target repository (youngest == 0) DOES apply r0 revprops from the dump.
+	emptyDst, err := Create(ctx, filepath.Join(t.TempDir(), "empty-dst"), CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = emptyDst.Close() })
+	if err = emptyDst.Load(ctx, bytes.NewReader(dumpRaw.Bytes()), LoadOptions{}); err != nil {
+		t.Fatalf("Load(into empty dst) = %v", err)
+	}
+	emptyR0, err := emptyDst.RevisionProps(ctx, 0)
+	if err != nil || string(emptyR0["custom:src-r0"]) != "from-src" {
+		t.Fatalf("empty dst r0 props = (%v, %v), want custom:src-r0=from-src", emptyR0, err)
+	}
+
+	// 2. Non-empty target repository (youngest > 0) MUST preserve its own r0 revprops
+	// (matching Apache svnadmin load --parent-dir).
+	nonEmptyDst, err := Create(ctx, filepath.Join(t.TempDir(), "nonempty-dst"), CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = nonEmptyDst.Close() })
+	if err = nonEmptyDst.fs.ChangeRevisionProp(ctx, 0, "svnsync:keep", []byte("must-survive"), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	dstTxn, err := nonEmptyDst.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstRoot, err := dstTxn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = dstRoot.MakeDir(ctx, "/imported"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = nonEmptyDst.CommitTxn(ctx, dstTxn, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	origR0Props, err := nonEmptyDst.RevisionProps(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = nonEmptyDst.Load(ctx, bufio.NewReader(bytes.NewReader(dumpRaw.Bytes())), LoadOptions{ParentDir: "/imported"}); err != nil {
+		t.Fatalf("Load(into non-empty dst) = %v", err)
+	}
+	afterR0Props, err := nonEmptyDst.RevisionProps(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterR0Props["svnsync:keep"]) != "must-survive" || string(afterR0Props[svnprops.Date]) != string(origR0Props[svnprops.Date]) {
+		t.Fatalf("non-empty Load clobbered existing r0 revprops: got %v, want %v", afterR0Props, origR0Props)
+	}
+	if _, leaked := afterR0Props["custom:src-r0"]; leaked {
+		t.Fatalf("non-empty Load applied source r0 revprop onto non-empty repo: %v", afterR0Props)
+	}
+
+	// 3. Cross-check against Apache svnadmin load --parent-dir when installed.
+	svnadminBin, lookErr := exec.LookPath("svnadmin")
+	if lookErr != nil {
+		return
+	}
+	refDir := filepath.Join(t.TempDir(), "svnadmin-nonempty")
+	refRepo, err := Create(ctx, refDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = refRepo.fs.ChangeRevisionProp(ctx, 0, "svnsync:keep", []byte("must-survive"), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	refTxn, err := refRepo.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refRoot, err := refTxn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = refRoot.MakeDir(ctx, "/imported"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = refRepo.CommitTxn(ctx, refTxn, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_ = refRepo.Close()
+
+	cmd := exec.CommandContext(ctx, svnadminBin, "load", "-q", "--parent-dir", "/imported", refDir) //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
+	cmd.Stdin = bytes.NewReader(dumpRaw.Bytes())
+	if out, lErr := cmd.CombinedOutput(); lErr != nil {
+		t.Fatalf("svnadmin load --parent-dir failed: %v (%s)", lErr, out)
+	}
+	reopened, err := Open(ctx, refDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	refR0, err := reopened.RevisionProps(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(refR0["svnsync:keep"]) != "must-survive" {
+		t.Fatalf("Apache svnadmin did not preserve r0 svnsync:keep: %v", refR0)
+	}
+	if _, leaked := refR0["custom:src-r0"]; leaked {
+		t.Fatalf("Apache svnadmin unexpectedly applied source r0 prop: %v", refR0)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -29,9 +30,38 @@ const (
 	maxDumpHeaders            = 64
 	maxDumpHeaderLineBytes    = 64 << 10
 	initialDumpRecordAllocCap = 64 << 10
+	loadReaderBufBytes        = 32 << 10
 	dumpAbortTimeout          = 5 * time.Second
 	hashfileEnd               = "END\n"
 )
+
+//nolint:gochecknoglobals // immutable zero-length io.Reader used to detach pooled Load bufio.Readers
+var emptyLoadReader = bytes.NewReader(nil)
+
+//nolint:gochecknoglobals // process-wide sync.Pool for 32 KiB buffered dump-stream readers
+var loadReaderPool = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(emptyLoadReader, loadReaderBufBytes) },
+}
+
+func acquireLoadReader(r io.Reader) (*bufio.Reader, *bufio.Reader) {
+	if br, ok := r.(*bufio.Reader); ok {
+		return br, nil
+	}
+	if br, ok := loadReaderPool.Get().(*bufio.Reader); ok && br != nil {
+		br.Reset(r)
+		return br, br
+	}
+	br := bufio.NewReaderSize(r, loadReaderBufBytes)
+	return br, br
+}
+
+func releaseLoadReader(br *bufio.Reader) {
+	if br == nil || br.Size() != loadReaderBufBytes {
+		return
+	}
+	br.Reset(emptyLoadReader)
+	loadReaderPool.Put(br)
+}
 
 // UUIDAction controls how Load handles a UUID header in a dump stream.
 type UUIDAction string
@@ -108,10 +138,10 @@ func (repository *Repository) validateLoadOptions(ctx context.Context, options *
 // content; valid-length all-zero hex digests act as Subversion wildcard
 // sentinels (libsvn_subr/checksum.c:svn_checksum_parse_hex).
 func (repository *Repository) Load(ctx context.Context, input io.Reader, options LoadOptions) error {
-	if repository == nil || repository.fs == nil || isNilStreamArg(input) {
+	if repository == nil || repository.fs == nil || isNilReportArg(input) {
 		return svn.ErrIncorrectParams
 	}
-	ctx = nonNilStreamCtx(ctx)
+	ctx = nonNilContext(ctx)
 	parentDir, youngest, err := repository.validateLoadOptions(ctx, &options)
 	if err != nil {
 		return err
@@ -123,7 +153,8 @@ func (repository *Repository) Load(ctx context.Context, input io.Reader, options
 		youngest:    youngest,
 		revisionMap: make(map[svn.Revnum]svn.Revnum),
 	}
-	buffered := bufio.NewReader(input)
+	buffered, pooled := acquireLoadReader(input)
+	defer releaseLoadReader(pooled)
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return abortLoad(ctx, state.current, ctxErr)
@@ -215,8 +246,13 @@ func (s *loadState) beginRevision(ctx context.Context, record dumpRecord) error 
 	}
 	s.current = &loadRevision{number: svn.Revnum(number), properties: properties}
 	if number == 0 {
-		if propErr := s.repo.replaceRevisionProperties(ctx, 0, properties); propErr != nil {
-			return propErr
+		// libsvn_repos/load-fs-vtable.c:set_revision_property applies r0
+		// revprops only when the destination repository is empty (youngest == 0),
+		// preserving existing r0 revprops (svn:date, svnsync:*, etc.) on imports.
+		if s.youngest == 0 {
+			if propErr := s.repo.replaceRevisionProperties(ctx, 0, properties); propErr != nil {
+				return propErr
+			}
 		}
 		s.revisionMap[0] = 0
 		return nil
@@ -540,6 +576,9 @@ func applyLoadDelta(ctx context.Context, root fs.TxnRoot, nodePath string, text 
 	decoder, err := delta.NewSvndiffReader(bytes.NewReader(text))
 	if err != nil {
 		return fmt.Errorf("decode text delta %s: %w", nodePath, err)
+	}
+	if closer, ok := decoder.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
 	}
 	baseChecksum, err := parseDeltaBaseChecksum(headers)
 	if err != nil {

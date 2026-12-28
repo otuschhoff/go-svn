@@ -9,7 +9,6 @@ import (
 	"io"
 	"maps"
 	"path"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -66,17 +65,19 @@ var dumpWriterPool = sync.Pool{
 	New: func() any { return bufio.NewWriterSize(io.Discard, dumpWriterBufBytes) },
 }
 
-func acquireDumpWriter(w io.Writer) (io.Writer, *bufio.Writer) {
-	switch w.(type) {
-	case *bytes.Buffer, *bufio.Writer:
-		return w, nil
+func acquireDumpWriter(w io.Writer) (io.Writer, *bufio.Writer, *bufio.Writer) {
+	switch v := w.(type) {
+	case *bytes.Buffer:
+		return w, nil, nil
+	case *bufio.Writer:
+		return v, v, nil
 	}
 	if bw, ok := dumpWriterPool.Get().(*bufio.Writer); ok && bw != nil {
 		bw.Reset(w)
-		return bw, bw
+		return bw, bw, bw
 	}
 	bw := bufio.NewWriterSize(w, dumpWriterBufBytes)
-	return bw, bw
+	return bw, bw, bw
 }
 
 func releaseDumpWriter(bw *bufio.Writer) {
@@ -85,25 +86,6 @@ func releaseDumpWriter(bw *bufio.Writer) {
 	}
 	bw.Reset(io.Discard)
 	dumpWriterPool.Put(bw)
-}
-
-func isNilStreamArg(v any) bool {
-	if v == nil {
-		return true
-	}
-	switch rv := reflect.ValueOf(v); rv.Kind() { //nolint:exhaustive // only nillable reflect.Kind values can hold a typed nil
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return rv.IsNil()
-	default:
-		return false
-	}
-}
-
-func nonNilStreamCtx(ctx context.Context) context.Context {
-	if isNilStreamArg(ctx) {
-		return context.Background()
-	}
-	return ctx
 }
 
 // DumpOptions configures repository dump stream generation.
@@ -125,10 +107,10 @@ func Dump(ctx context.Context, repository *Repository, writer io.Writer, options
 // Dump writes the requested revision range, starting with a complete snapshot
 // for a non-incremental range that starts after revision zero.
 func (repository *Repository) Dump(ctx context.Context, writer io.Writer, options DumpOptions) error {
-	if repository == nil || repository.fs == nil || isNilStreamArg(writer) {
+	if repository == nil || repository.fs == nil || isNilReportArg(writer) {
 		return svn.ErrIncorrectParams
 	}
-	ctx = nonNilStreamCtx(ctx)
+	ctx = nonNilContext(ctx)
 	youngest, err := repository.Youngest(ctx)
 	if err != nil {
 		return err
@@ -152,7 +134,7 @@ func (repository *Repository) Dump(ctx context.Context, writer io.Writer, option
 	if err != nil {
 		return err
 	}
-	out, pooled := acquireDumpWriter(writer)
+	out, flushBuf, pooled := acquireDumpWriter(writer)
 	defer releaseDumpWriter(pooled)
 	if _, err := fmt.Fprintf(out, "%s: %d\n\n%s: %s\n\n", dumpHeaderFormatVersion, version, dumpHeaderUUID, uuid); err != nil {
 		return err
@@ -168,8 +150,8 @@ func (repository *Repository) Dump(ctx context.Context, writer io.Writer, option
 			break
 		}
 	}
-	if pooled != nil {
-		return pooled.Flush()
+	if flushBuf != nil {
+		return flushBuf.Flush()
 	}
 	return nil
 }
@@ -304,7 +286,7 @@ func (repository *Repository) dumpFilePayload(ctx context.Context, writer io.Wri
 		if !change.CopyFromRev.IsValid() {
 			return 0, nil, nil
 		}
-		md5Sum, sha1Sum, err := fileChecksums(ctx, root, nodePath)
+		md5Sum, sha1Sum, _, err := dumpFileMetadata(ctx, root, nodePath)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -424,7 +406,7 @@ func (repository *Repository) openDumpDeltaBase(ctx context.Context, writer io.W
 	if err != nil {
 		return nil, "", err
 	}
-	baseMD5, baseSHA1, err := fileChecksums(ctx, sourceRoot, sourcePath)
+	baseMD5, baseSHA1, _, err := dumpFileMetadata(ctx, sourceRoot, sourcePath)
 	if err != nil {
 		return nil, "", err
 	}
