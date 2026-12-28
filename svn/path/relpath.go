@@ -13,13 +13,28 @@ func RelpathIsCanonical(value string) bool {
 // RelpathIsRoot reports whether value is the empty relative path.
 func RelpathIsRoot(value string) bool { return value == "" }
 
+const stackJoinSlots = 8
+
 // RelpathJoin appends components as relative paths even if they start with a slash.
 func RelpathJoin(base string, components ...string) string {
 	result := RelpathCanonicalize(base)
-	for _, component := range components {
-		result = joinCanonical(result, RelpathCanonicalize(component))
+	if len(components) == 0 {
+		return result
 	}
-	return result
+	if len(components) == 1 {
+		return joinCanonical(result, RelpathCanonicalize(components[0]))
+	}
+	var scratch [stackJoinSlots]string
+	var clean []string
+	if len(components) <= len(scratch) {
+		clean = scratch[:len(components)]
+	} else {
+		clean = make([]string, len(components))
+	}
+	for i, component := range components {
+		clean[i] = RelpathCanonicalize(component)
+	}
+	return joinCanonical(result, clean...)
 }
 
 // RelpathDirname returns the canonical relative parent path, empty for a single component.

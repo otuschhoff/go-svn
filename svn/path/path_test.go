@@ -553,6 +553,53 @@ func TestWindowsPathTraversalAndHardening(t *testing.T) {
 	if got := direntCanonicalize(`\\HOST\share\.\a\.\b`, true); got != "//host/share/a/b" {
 		t.Fatalf("direntCanonicalize UNC = %q, want //host/share/a/b", got)
 	}
+	if got := direntCanonicalize(`\\host\share\`, true); got != "//host/share" {
+		t.Fatalf("direntCanonicalize UNC root trailing slash = %q, want //host/share", got)
+	}
+
+	// Windows drive-relative ("X:foo") vs drive-root ("X:/foo") conformity with Apache dirent_uri.c.
+	if dir, base := direntSplitForOS("X:foo", true); dir != "X:" || base != "foo" {
+		t.Fatalf("direntSplitForOS(X:foo) = (%q, %q), want (X:, foo)", dir, base)
+	}
+	if dir, base := direntSplitForOS("X:/foo", true); dir != "X:/" || base != "foo" {
+		t.Fatalf("direntSplitForOS(X:/foo) = (%q, %q), want (X:/, foo)", dir, base)
+	}
+	if dir, base := direntSplitForOS("//host/share/foo", true); dir != "//host/share" || base != "foo" {
+		t.Fatalf("direntSplitForOS(//host/share/foo) = (%q, %q), want (//host/share, foo)", dir, base)
+	}
+	if got := direntJoinForOS(true, "X:", "foo"); got != "X:foo" {
+		t.Fatalf("direntJoinForOS(X:, foo) = %q, want X:foo", got)
+	}
+	if got := direntJoinForOS(true, "X:/", "foo"); got != "X:/foo" {
+		t.Fatalf("direntJoinForOS(X:/, foo) = %q, want X:/foo", got)
+	}
+	if got, ok := direntIsUnderRoot("C:", "foo/bar/..", true); !ok || got != "C:foo" {
+		t.Fatalf("direntIsUnderRoot(C:, foo/bar/..) = (%q, %v), want (C:foo, true)", got, ok)
+	}
+	if rem, ok := direntSkipAncestorForOS("X:", "X:foo/bar", true); !ok || rem != "foo/bar" {
+		t.Fatalf("direntSkipAncestorForOS(X:, X:foo/bar) = (%q, %v), want (foo/bar, true)", rem, ok)
+	}
+	if rem, ok := direntSkipAncestorForOS("X:", "X:/foo", true); ok || rem != "" {
+		t.Fatalf("direntSkipAncestorForOS(X:, X:/foo) = (%q, %v), want ('', false)", rem, ok)
+	}
+	if got := direntLongestAncestorForOS("X:foo", "X:bar", true); got != "X:" {
+		t.Fatalf("direntLongestAncestorForOS(X:foo, X:bar) = %q, want X:", got)
+	}
+	if !direntIsRootForOS("C:", true) || !direntIsRootForOS("C:/", true) || !direntIsRootForOS("//host/share", true) || direntIsRootForOS("//host/share/sub", true) {
+		t.Fatal("direntIsRootForOS Windows checks failed")
+	}
+	if !direntIsRootForOS("/", false) || direntIsRootForOS("C:", false) {
+		t.Fatal("direntIsRootForOS POSIX checks failed")
+	}
+	if got, ok := direntIsUnderRoot("/wc", "sub/../ok", false); !ok || got != "/wc/ok" {
+		t.Fatalf("direntIsUnderRoot POSIX = (%q, %v), want (/wc/ok, true)", got, ok)
+	}
+	if got := RelpathJoin("a", "/b/", "./c", "d"); got != "a/b/c/d" {
+		t.Fatalf("RelpathJoin multi = %q, want a/b/c/d", got)
+	}
+	if got := FspathJoin("/a", "/b/", "./c", "d"); got != "/a/b/c/d" {
+		t.Fatalf("FspathJoin multi = %q, want /a/b/c/d", got)
+	}
 	if got := joinCanonical("a", "", "b", "c", ""); got != "a/b/c" {
 		t.Fatalf("joinCanonical multi = %q, want a/b/c", got)
 	}

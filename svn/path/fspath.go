@@ -16,10 +16,23 @@ func FspathIsRoot(value string) bool { return value == "/" }
 // FspathJoin appends components to a repository path, ignoring leading slashes on components.
 func FspathJoin(base string, components ...string) string {
 	result := FspathCanonicalize(base)
-	for _, component := range components {
-		result = joinCanonical(result, RelpathCanonicalize(component))
+	if len(components) == 0 {
+		return result
 	}
-	return FspathCanonicalize(result)
+	if len(components) == 1 {
+		return FspathCanonicalize(joinCanonical(result, RelpathCanonicalize(components[0])))
+	}
+	var scratch [stackJoinSlots]string
+	var clean []string
+	if len(components) <= len(scratch) {
+		clean = scratch[:len(components)]
+	} else {
+		clean = make([]string, len(components))
+	}
+	for i, component := range components {
+		clean[i] = RelpathCanonicalize(component)
+	}
+	return FspathCanonicalize(joinCanonical(result, clean...))
 }
 
 // FspathDirname returns the canonical parent repository path, or "/" for the root.

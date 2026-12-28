@@ -326,13 +326,16 @@ func defaultSchemePort(scheme string) (string, bool) {
 
 func canonicalAuthority(scheme, authority string) string {
 	userInfo := ""
-	hostPort := authority
+	origHostPort := authority
 	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
-		userInfo, hostPort = authority[:at+1], authority[at+1:]
+		userInfo, origHostPort = authority[:at+1], authority[at+1:]
 	}
-	hostPort = strings.ToLower(hostPort)
+	hostPort := strings.ToLower(origHostPort)
 	port, ok := defaultSchemePort(scheme)
 	if !ok {
+		if hostPort == origHostPort {
+			return authority
+		}
 		return userInfo + hostPort
 	}
 	separator := -1
@@ -349,12 +352,44 @@ func canonicalAuthority(scheme, authority string) string {
 			hostPort = hostPort[:separator]
 		}
 	}
+	if hostPort == origHostPort {
+		return authority
+	}
 	return userInfo + hostPort
+}
+
+func hasCanonicalURIEscapes(value string) bool {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c != '%' {
+			if !uriSafeTable[c] {
+				return false
+			}
+			continue
+		}
+		if i+2 >= len(value) || !isUpperHex(value[i+1]) || !isUpperHex(value[i+2]) {
+			return false
+		}
+		high, _ := fromHex(value[i+1])
+		low, _ := fromHex(value[i+2])
+		if uriSafeTable[high<<4|low] {
+			return false
+		}
+		i += 2
+	}
+	return true
+}
+
+func isUpperHex(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F')
 }
 
 func normalizeURIEscapes(value string) string {
 	if strings.IndexByte(value, '%') < 0 {
 		return URIEncode(value)
+	}
+	if hasCanonicalURIEscapes(value) {
+		return value
 	}
 	decoded := make([]byte, 0, len(value))
 	for index := 0; index < len(value); index++ {

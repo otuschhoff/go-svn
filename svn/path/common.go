@@ -1,5 +1,22 @@
-// Package path handles Subversion local paths (dirents), relative paths (relpaths),
-// absolute repository paths (fspaths) and URIs. Canonicalization preserves .. components.
+// Package path manipulates the four Subversion path representations defined by
+// Apache Subversion's libsvn_subr/dirent_uri.c:
+//
+//   - Local filesystem paths (Dirent*): platform-aware paths using '/' in
+//     internal form, supporting POSIX roots ("/"), Windows drive roots ("C:/")
+//     and drive-relative paths ("C:foo"), and Windows UNC shares
+//     ("//server/share").
+//   - Relative paths (Relpath*): unrooted, slash-separated, unescaped paths
+//     whose root is "".
+//   - Repository filesystem paths (Fspath*): slash-separated paths always
+//     prefixed by "/", whose root is "/".
+//   - URIs (URI*): RFC 3986 / Subversion URLs with lowercase scheme and host,
+//     omitted default ports (80/443/3690), and canonical uppercase percent
+//     escapes for bytes outside Subversion's URI-safe set.
+//
+// Matching Apache Subversion, *Canonicalize functions collapse repeated
+// slashes, trailing slashes, and "." segments while intentionally preserving
+// ".." segments. Security boundaries that must reject upward traversal above a
+// base directory must call [DirentIsUnderRoot].
 package path
 
 import (
@@ -98,10 +115,10 @@ func splitPath(value, root string) (string, string) {
 		return value, ""
 	}
 	index := strings.LastIndexByte(value, '/')
-	if index < 0 {
-		return root, value
-	}
 	if index < len(root) {
+		if len(value) <= len(root) {
+			return root, ""
+		}
 		return root, value[len(root):]
 	}
 	if index == 0 {

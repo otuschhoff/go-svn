@@ -23,15 +23,48 @@ func direntCanonicalize(value string, windows bool) string {
 	if isUNC(value) {
 		return canonicalUNC(value)
 	}
-	prefix := ""
 	if isDrive(value) {
-		prefix = strings.ToUpper(value[:2])
-		value = value[2:]
+		origPrefix := value[:2]
+		prefix := origPrefix
+		if origPrefix[0] >= 'a' && origPrefix[0] <= 'z' {
+			prefix = string([]byte{origPrefix[0] - ('a' - 'A'), ':'})
+		}
+		rest := value[2:]
+		canonRest := canonicalComponents(rest, strings.HasPrefix(rest, "/"))
+		if prefix == origPrefix && canonRest == rest {
+			return value
+		}
+		return prefix + canonRest
 	}
-	return prefix + canonicalComponents(value, strings.HasPrefix(value, "/"))
+	return canonicalComponents(value, strings.HasPrefix(value, "/"))
+}
+
+func isCanonicalUNC(value string) bool {
+	host, rest, ok := strings.Cut(value[2:], "/")
+	if !ok || host == "" {
+		return false
+	}
+	for i := range len(host) {
+		// Lowercase ASCII letters/digits/symbols stay unchanged; fall back to
+		// canonicalUNC on uppercase ASCII or non-ASCII UTF-8 bytes.
+		if (host[i] >= 'A' && host[i] <= 'Z') || host[i] >= 0x80 {
+			return false
+		}
+	}
+	share, tail, hasMore := strings.Cut(rest, "/")
+	if share == "" {
+		return false
+	}
+	if !hasMore {
+		return true
+	}
+	return tail != "" && hasCleanSegments(tail)
 }
 
 func canonicalUNC(value string) string {
+	if isCanonicalUNC(value) {
+		return value
+	}
 	parts := make([]string, 0, strings.Count(value[2:], "/")+1)
 	for part := range strings.SplitSeq(value[2:], "/") {
 		if part == "" || (len(parts) >= 2 && part == ".") {
@@ -39,12 +72,21 @@ func canonicalUNC(value string) string {
 		}
 		parts = append(parts, part)
 	}
+	if len(parts) == 0 {
+		return "/"
+	}
 	parts[0] = strings.ToLower(parts[0])
 	return "//" + strings.Join(parts, "/")
 }
 
 // DirentIsCanonical reports whether value is already in canonical local path form.
-func DirentIsCanonical(value string) bool { return value == DirentCanonicalize(value) }
+func DirentIsCanonical(value string) bool {
+	return direntIsCanonical(value, runtime.GOOS == "windows")
+}
+
+func direntIsCanonical(value string, windows bool) bool {
+	return value == direntCanonicalize(value, windows)
+}
 
 // DirentIsAbsolute reports whether an internal-style local path is absolute on this platform.
 func DirentIsAbsolute(value string) bool {
@@ -60,11 +102,15 @@ func direntIsAbsolute(value string, windows bool) bool {
 
 // DirentIsRoot recognizes the local root and, on Windows, drive and UNC share roots.
 func DirentIsRoot(value string) bool {
-	value = DirentCanonicalize(value)
+	return direntIsRootForOS(value, runtime.GOOS == "windows")
+}
+
+func direntIsRootForOS(value string, windows bool) bool {
+	value = direntCanonicalize(value, windows)
 	if value == "/" {
 		return true
 	}
-	if runtime.GOOS == "windows" {
+	if windows {
 		if isDrive(value) && (len(value) == 2 || value[2:] == "/") {
 			return true
 		}
@@ -77,55 +123,77 @@ func DirentIsRoot(value string) bool {
 
 // DirentJoin joins local paths, starting over at an absolute component or a Windows drive.
 func DirentJoin(base string, components ...string) string {
-	result := DirentCanonicalize(base)
+	return direntJoinForOS(runtime.GOOS == "windows", base, components...)
+}
+
+func direntJoinForOS(windows bool, base string, components ...string) string {
+	result := direntCanonicalize(base, windows)
 	for _, component := range components {
-		component = DirentCanonicalize(component)
+		component = direntCanonicalize(component, windows)
 		if component == "" {
 			continue
 		}
-		if DirentIsAbsolute(component) || (runtime.GOOS == "windows" && isDrive(component)) {
+		if direntIsAbsolute(component, windows) || (windows && isDrive(component)) {
 			result = component
 			continue
 		}
 		if strings.HasPrefix(component, "/") {
-			if runtime.GOOS == "windows" && isDrive(result) {
+			if windows && isDrive(result) {
 				result = result[:2] + component
 			} else {
 				result = component
 			}
 			continue
 		}
-		result = joinCanonical(result, component)
+		result = joinDirentRelative(result, component, windows)
 	}
-	return DirentCanonicalize(result)
+	return direntCanonicalize(result, windows)
+}
+
+func joinDirentRelative(base, component string, windows bool) string {
+	// On Windows, "X:" is drive-relative; joining "foo" must yield "X:foo"
+	// rather than the absolute drive-root path "X:/foo" (dirent_uri.c).
+	if windows && len(base) == 2 && isDrive(base) {
+		return base + component
+	}
+	return joinCanonical(base, component)
 }
 
 // DirentDirname returns the canonical parent directory, leaving a root unchanged.
 func DirentDirname(value string) string {
-	value = DirentCanonicalize(value)
-	root := direntRoot(value)
-	directory, _ := splitPath(value, root)
+	directory, _ := direntSplitForOS(value, runtime.GOOS == "windows")
 	return directory
 }
 
 // DirentBasename returns the last local path component, or an empty string for a root.
 func DirentBasename(value string) string {
-	value = DirentCanonicalize(value)
-	_, basename := splitPath(value, direntRoot(value))
+	_, basename := direntSplitForOS(value, runtime.GOOS == "windows")
 	return basename
 }
 
 // DirentSplit returns the canonical local directory and final component.
 func DirentSplit(value string) (string, string) {
-	value = DirentCanonicalize(value)
-	return splitPath(value, direntRoot(value))
+	return direntSplitForOS(value, runtime.GOOS == "windows")
+}
+
+func direntSplitForOS(value string, windows bool) (string, string) {
+	value = direntCanonicalize(value, windows)
+	return splitPath(value, direntRootForOS(value, windows))
 }
 
 // DirentSkipAncestor returns the path from parent to child if child is at or below parent.
 func DirentSkipAncestor(parent, child string) (string, bool) {
-	parent, child = DirentCanonicalize(parent), DirentCanonicalize(child)
-	if !sameDirentRoot(parent, child) {
+	return direntSkipAncestorForOS(parent, child, runtime.GOOS == "windows")
+}
+
+func direntSkipAncestorForOS(parent, child string, windows bool) (string, bool) {
+	parent = direntCanonicalize(parent, windows)
+	child = direntCanonicalize(child, windows)
+	if !sameDirentRootForOS(parent, child, windows) {
 		return "", false
+	}
+	if windows && len(parent) == 2 && isDrive(parent) {
+		return child[2:], true
 	}
 	return skipAncestor(parent, child)
 }
@@ -144,8 +212,26 @@ func DirentIsChild(parent, child string) (string, bool) {
 
 // DirentLongestAncestor returns the deepest common directory or an empty string for different roots.
 func DirentLongestAncestor(first, second string) string {
-	first, second = DirentCanonicalize(first), DirentCanonicalize(second)
-	return longestAncestor(first, second, DirentDirname, sameDirentRoot)
+	return direntLongestAncestorForOS(first, second, runtime.GOOS == "windows")
+}
+
+func direntLongestAncestorForOS(first, second string, windows bool) string {
+	first = direntCanonicalize(first, windows)
+	second = direntCanonicalize(second, windows)
+	if !sameDirentRootForOS(first, second, windows) {
+		return ""
+	}
+	candidate := first
+	for {
+		if _, ok := direntSkipAncestorForOS(candidate, second, windows); ok {
+			return candidate
+		}
+		parent, _ := direntSplitForOS(candidate, windows)
+		if parent == candidate {
+			return ""
+		}
+		candidate = parent
+	}
 }
 
 // DirentCondense returns the common directory and targets relative to it when possible.
@@ -212,7 +298,7 @@ func direntIsUnderRoot(base, relative string, windows bool) (string, bool) {
 			if windows && isDrive(part) {
 				return "", false
 			}
-			result = joinCanonical(result, part)
+			result = joinDirentRelative(result, part, windows)
 			depth++
 		}
 	}
@@ -235,10 +321,6 @@ func DirentAbsolute(value string) (string, error) {
 	return DirentJoin(DirentInternalStyle(workingDirectory), value), nil
 }
 
-func direntRoot(value string) string {
-	return direntRootForOS(value, runtime.GOOS == "windows")
-}
-
 func direntRootForOS(value string, windows bool) string {
 	if windows && isUNC(value) {
 		host, rest, _ := strings.Cut(value[2:], "/")
@@ -257,8 +339,8 @@ func direntRootForOS(value string, windows bool) string {
 	return ""
 }
 
-func sameDirentRoot(first, second string) bool {
-	return direntRoot(first) == direntRoot(second)
+func sameDirentRootForOS(first, second string, windows bool) bool {
+	return direntRootForOS(first, windows) == direntRootForOS(second, windows)
 }
 
 func isDrive(value string) bool {
