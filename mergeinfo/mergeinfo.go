@@ -59,16 +59,18 @@ func Parse(value string) (Mergeinfo, error) {
 	if value == "" {
 		return result, nil
 	}
-	// Apache libsvn_subr/mergeinfo.c:parse_top permits a single optional terminal
-	// newline on a non-empty value while rejecting leading, interior, or extra
-	// trailing blank lines (including standalone "\n" or "\r\n").
-	if trimmed, hadLF := strings.CutSuffix(value, "\n"); hadLF && trimmed != "" && trimmed != "\r" {
-		value = trimmed
-	}
 	lineNumber := 0
-	for line := range strings.SplitSeq(value, "\n") {
+	for rest := value; ; {
 		lineNumber++
-		line = strings.TrimSuffix(line, "\r")
+		line, after, hadLF := strings.Cut(rest, "\n")
+		// Apache libsvn_subr/mergeinfo.c:579-621 permits a trailing comma
+		// immediately before LF (e.g. "/trunk:1,\n") while rejecting trailing
+		// commas at EOF ("/trunk:1,") or before CR ("/trunk:1,\r\n").
+		if hadLF && strings.HasSuffix(line, ",") {
+			line = line[:len(line)-1]
+		} else {
+			line = strings.TrimSuffix(line, "\r")
+		}
 		separator := strings.LastIndexByte(line, ':')
 		if separator < 0 {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, "Pathname not terminated by ':'")
@@ -89,8 +91,11 @@ func Parse(value string) (Mergeinfo, error) {
 			return nil, err
 		}
 		result[path] = MergeRangelists(result[path], parsed)
+		if !hadLF || after == "" {
+			return result, nil
+		}
+		rest = after
 	}
-	return result, nil
 }
 
 // ParseRangelist decodes a comma-separated list such as "3,5-8*". A trailing "*" marks a

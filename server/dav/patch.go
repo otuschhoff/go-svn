@@ -305,7 +305,7 @@ func validateDAVMergeinfoLine(ctx context.Context, line string, hadLF bool, rang
 		return svn.ErrMergeinfoParseError
 	}
 	rawPath, rawRanges := line[:sep], line[sep+1:]
-	if strings.IndexByte(rawPath, 0) >= 0 {
+	if strings.IndexByte(rawPath, 0) >= 0 || hasDAVMergeinfoDotSegment(rawPath) {
 		return svn.ErrMergeinfoParseError
 	}
 	rawRanges = strings.TrimLeft(rawRanges, davMergeinfoLeadingSpace)
@@ -336,6 +336,15 @@ func validateDAVMergeinfoLine(ctx context.Context, line string, hadLF bool, rang
 	}
 	*ranges = dst
 	return nil
+}
+
+func hasDAVMergeinfoDotSegment(rawPath string) bool {
+	for seg := range strings.SplitSeq(rawPath, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func pushDAVMergeRange(ctx context.Context, dst []davMergeRange, next davMergeRange) ([]davMergeRange, error) {

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
@@ -179,23 +180,39 @@ func TestPutWildcardMD5HeadersAndWriteFileRevisionClosesDelta(t *testing.T) {
 		t.Fatalf("PUT matching base MD5 = (%d, %s), want 204", okPutRec.Code, okPutRec.Body.String())
 	}
 
-	// 5. PROPPATCH svn:mergeinfo accepts Apache 1.15.0 dot-segment paths and
-	// trailing-comma-before-LF while rejecting trailing-comma-at-EOF and CR in rangelists.
-	for _, validMI := range []string{"/a/../b:1\n", "/trunk:1,\n"} {
-		ppBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:S="http://subversion.tigris.org/xmlns/svn/"><D:set><D:prop><S:mergeinfo>` + validMI + `</S:mergeinfo></D:prop></D:set></D:propertyupdate>`
-		ppRec := httptest.NewRecorder()
-		h.ServeHTTP(ppRec, httptest.NewRequestWithContext(ctx, "PROPPATCH", "/svn/!svn/txr/"+txnName+"/file.txt", strings.NewReader(ppBody)))
-		if ppRec.Code != http.StatusMultiStatus || !strings.Contains(ppRec.Body.String(), "200 OK") {
-			t.Fatalf("PROPPATCH valid mergeinfo %q = (%d, %s), want 207 with 200 OK", validMI, ppRec.Code, ppRec.Body.String())
+	// 5. PROPPATCH svn:mergeinfo accepts trailing-comma-before-LF (matching
+	// mergeinfo.Parse so committed properties read back via GetMergeinfo/FSFS)
+	// while rejecting dot-segment paths, trailing-comma-at-EOF, and CR in rangelists.
+	const validMI = "/trunk:1,\n"
+	ppBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:S="http://subversion.tigris.org/xmlns/svn/"><D:set><D:prop><S:mergeinfo>` + validMI + `</S:mergeinfo></D:prop></D:set></D:propertyupdate>`
+	ppRec := httptest.NewRecorder()
+	h.ServeHTTP(ppRec, httptest.NewRequestWithContext(ctx, "PROPPATCH", "/svn/!svn/txr/"+txnName+"/file.txt", strings.NewReader(ppBody)))
+	if ppRec.Code != http.StatusMultiStatus || !strings.Contains(ppRec.Body.String(), "200 OK") {
+		t.Fatalf("PROPPATCH valid mergeinfo %q = (%d, %s), want 207 with 200 OK", validMI, ppRec.Code, ppRec.Body.String())
+	}
+	for _, badMI := range []string{"/a/../b:1\n", "/trunk:1,", "/trunk:1-0", "/trunk:1-5,3*"} {
+		badPPBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:S="http://subversion.tigris.org/xmlns/svn/"><D:set><D:prop><S:mergeinfo>` + badMI + `</S:mergeinfo></D:prop></D:set></D:propertyupdate>`
+		badPPRec := httptest.NewRecorder()
+		h.ServeHTTP(badPPRec, httptest.NewRequestWithContext(ctx, "PROPPATCH", "/svn/!svn/txr/"+txnName+"/file.txt", strings.NewReader(badPPBody)))
+		if badPPRec.Code != http.StatusMultiStatus || !strings.Contains(badPPRec.Body.String(), "500 (status)") {
+			t.Fatalf("PROPPATCH invalid mergeinfo %q = (%d, %s), want 207 with 500 (status)", badMI, badPPRec.Code, badPPRec.Body.String())
 		}
 	}
-	for _, badMI := range []string{"/trunk:1,", "/trunk:1-0", "/trunk:1-5,3*"} {
-		ppBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:S="http://subversion.tigris.org/xmlns/svn/"><D:set><D:prop><S:mergeinfo>` + badMI + `</S:mergeinfo></D:prop></D:set></D:propertyupdate>`
-		ppRec := httptest.NewRecorder()
-		h.ServeHTTP(ppRec, httptest.NewRequestWithContext(ctx, "PROPPATCH", "/svn/!svn/txr/"+txnName+"/file.txt", strings.NewReader(ppBody)))
-		if ppRec.Code != http.StatusMultiStatus || !strings.Contains(ppRec.Body.String(), "500 (status)") {
-			t.Fatalf("PROPPATCH invalid mergeinfo %q = (%d, %s), want 207 with 500 (status)", badMI, ppRec.Code, ppRec.Body.String())
-		}
+
+	// Commit the transaction via MERGE and verify GetMergeinfo (including FSFS
+	// descendant collection) parses the committed "/trunk:1,\n" property cleanly.
+	mergeBody := `<?xml version="1.0" encoding="utf-8"?><D:merge xmlns:D="DAV:"><D:source><D:href>/svn/!svn/txn/` + txnName + `</D:href></D:source><D:no-auto-merge/><D:no-checkout/></D:merge>`
+	mergeRec := httptest.NewRecorder()
+	h.ServeHTTP(mergeRec, httptest.NewRequestWithContext(ctx, "MERGE", "/svn", strings.NewReader(mergeBody)))
+	if mergeRec.Code != http.StatusOK {
+		t.Fatalf("MERGE txn = (%d, %s), want 200", mergeRec.Code, mergeRec.Body.String())
+	}
+	gotMI, err := repo.GetMergeinfo(ctx, []string{"/"}, 2, mergeinfo.InheritanceExplicit, true)
+	if err != nil {
+		t.Fatalf("repo.GetMergeinfo after PROPPATCH+MERGE = %v", err)
+	}
+	if fileMI := gotMI["file.txt"]; len(fileMI["/trunk"]) != 1 || fileMI["/trunk"][0].End != 1 {
+		t.Fatalf("committed mergeinfo on file.txt = %+v, want /trunk:1", gotMI)
 	}
 
 	// 6. lockExpiry honors multiple Timeout header lines.

@@ -172,6 +172,9 @@ func TestParseRejectsInvalidMergeinfo(t *testing.T) {
 		"/trunk:1\v",
 		"/trunk:1\f",
 		"/trunk:\r1",
+		"/trunk:1,",
+		"/trunk:1,\r\n",
+		"/trunk:,\n",
 	} {
 		if _, err := Parse(value); err == nil {
 			t.Errorf("Parse(%q) succeeded", value)
@@ -182,8 +185,9 @@ func TestParseRejectsInvalidMergeinfo(t *testing.T) {
 	}
 	// Apache libsvn_subr/mergeinfo.c:parse_pathname canonicalizes relative paths,
 	// trailing slashes, and redundant slashes; parse_revlist allows leading ASCII
-	// whitespace (' ', '\t', '\v', '\f') and a single optional terminal newline.
-	canon, err := Parse("trunk:1\n/trunk/:2\n//trunk: \t\v\f3\nbranches/a:\v3-4\nbranches/b:\f5\n:6\n")
+	// whitespace (' ', '\t', '\v', '\f'), a trailing comma immediately before LF,
+	// and a single optional terminal newline.
+	canon, err := Parse("trunk:1,\n/trunk/:2\n//trunk: \t\v\f3\nbranches/a:\v3-4\nbranches/b:\f5,\n:6\n")
 	if err != nil {
 		t.Fatalf("Parse(canonicalized paths) = %v", err)
 	}
