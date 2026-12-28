@@ -347,29 +347,32 @@ func (repository *Repository) GetInheritedProps(ctx context.Context, nodePath st
 	if kind == svn.NodeNone {
 		return nil, svn.NewError(svn.ErrFSNotFound, "/"+cleaned)
 	}
-	result := make([]ra.InheritedProps, 0)
 	// libsvn_repos/fs-wrap.c:726 stops before taking the dirname of root.
 	if cleaned == "" {
-		return result, nil
+		return []ra.InheritedProps{}, nil
 	}
+	result := make([]ra.InheritedProps, 0, strings.Count(cleaned, "/")+1)
 	return repository.collectAncestorInheritedProps(ctx, root, cleaned, result)
 }
 
 func (repository *Repository) collectAncestorInheritedProps(ctx context.Context, root fs.Root, cleaned string, result []ra.InheritedProps) ([]ra.InheritedProps, error) {
+	full := "/" + cleaned
 	for offset := -1; ; {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		ancestor := ""
+		ancestorFS := "/"
 		if offset >= 0 {
 			ancestor = cleaned[:offset]
+			ancestorFS = full[:offset+1]
 		}
 		ok, err := repository.readable(ctx, ancestor)
 		if err != nil {
 			return nil, err
 		}
 		if ok {
-			props, propErr := regularNodeProps(ctx, root, ancestor)
+			props, propErr := regularNodeProps(ctx, root, ancestorFS)
 			if propErr != nil {
 				return nil, propErr
 			}

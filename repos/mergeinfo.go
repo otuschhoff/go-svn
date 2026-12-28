@@ -402,19 +402,23 @@ func (repository *Repository) collectReadableNodeMergeinfo(ctx context.Context, 
 }
 
 func mergeinfoForPath(ctx context.Context, root fs.Root, target string, inheritance mergeinfo.Inheritance) (mergeinfo.Mergeinfo, error) {
-	for current := target; ; current = clean(path.Dir("/" + current)) {
+	targetFS := "/"
+	if target != "" {
+		targetFS = "/" + target
+	}
+	for currentFS := targetFS; ; currentFS = svnpath.FspathDirname(currentFS) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		props, err := root.NodeProps(ctx, current)
+		props, err := root.NodeProps(ctx, currentFS)
 		if err != nil {
 			return nil, err
 		}
 		raw, ok := props[svnprops.Mergeinfo]
-		if ok && (current != target || inheritance != mergeinfo.InheritanceNearestAncestor) {
-			return parsePathMergeinfo(raw, current, target)
+		if ok && (currentFS != targetFS || inheritance != mergeinfo.InheritanceNearestAncestor) {
+			return parsePathMergeinfo(raw, strings.TrimPrefix(currentFS, "/"), target)
 		}
-		if inheritance == mergeinfo.InheritanceExplicit || current == "" {
+		if inheritance == mergeinfo.InheritanceExplicit || currentFS == "/" {
 			return nil, nil
 		}
 	}

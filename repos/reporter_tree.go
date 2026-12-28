@@ -391,7 +391,7 @@ func (b *Report) deleteMissing(ctx context.Context, dir delta.DirEditor, e *repo
 
 func (b *Report) unreportedChildren(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]fs.DirEntry, treeDepth int) error {
 	childWC, childReq := below(e.wc), below(e.requested)
-	candidates := make([]string, 0, len(entries))
+	var candidates []string
 	for child, te := range entries {
 		if err := ctx.Err(); err != nil {
 			return err

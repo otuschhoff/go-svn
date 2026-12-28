@@ -115,12 +115,13 @@ func (walk *logWalk) logAscending(ctx context.Context, low, high svn.Revnum) err
 	}
 	next := 0 // the oldest entry of a full ring
 	err := walk.logHistory(ctx, walk.options.Paths, low, high, 0, false, func(rev svn.Revnum, paths []string) error {
+		cloned := slices.Clone(paths)
 		if limit > 0 && len(pending) == limit {
-			pending[next] = result{rev, paths}
+			pending[next] = result{rev, cloned}
 			next = (next + 1) % limit
 			return nil
 		}
-		pending = append(pending, result{rev, paths})
+		pending = append(pending, result{rev, cloned})
 		return nil
 	})
 	if err != nil {
@@ -214,15 +215,18 @@ func (walk *logWalk) logHistory(ctx context.Context, paths []string, low, high s
 		cursors[i].next = fs.HistoryEntry{Path: "/" + clean(name), Revision: high}
 		cursors[i].rev = high
 	}
+	targetScratch := make([]string, 0, len(cursors))
 	for current, count := high, 1; ; count++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		latest, targets, err := walk.advanceCursors(ctx, cursors, current, low, merged)
+		var latest svn.Revnum
+		var err error
+		latest, targetScratch, err = walk.advanceCursors(ctx, cursors, current, low, merged, targetScratch[:0])
 		if err != nil || !latest.IsValid() {
 			return err
 		}
-		if err := send(latest, targets); err != nil {
+		if err := send(latest, targetScratch); err != nil {
 			return err
 		}
 		if count == limit || latest == low {
@@ -232,21 +236,20 @@ func (walk *logWalk) logHistory(ctx context.Context, paths []string, low, high s
 	}
 }
 
-func (walk *logWalk) advanceCursors(ctx context.Context, cursors []logCursor, current, low svn.Revnum, merged bool) (svn.Revnum, []string, error) {
+func (walk *logWalk) advanceCursors(ctx context.Context, cursors []logCursor, current, low svn.Revnum, merged bool, targets []string) (svn.Revnum, []string, error) {
 	latest := svn.InvalidRevnum
 	for i := range cursors {
 		c := &cursors[i]
 		if c.rev == current {
 			if err := walk.advance(ctx, c, low, merged); err != nil {
-				return svn.InvalidRevnum, nil, err
+				return svn.InvalidRevnum, targets, err
 			}
 		}
 		latest = max(latest, c.rev)
 	}
 	if !latest.IsValid() {
-		return latest, nil, nil
+		return latest, targets, nil
 	}
-	var targets []string
 	for _, c := range cursors {
 		if c.rev == latest {
 			targets = append(targets, c.next.Path)

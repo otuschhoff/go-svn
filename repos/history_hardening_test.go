@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/mergeinfo"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -209,6 +210,59 @@ func TestMergeinfoChangesHEADAndAuthzAndLogPathValidation(t *testing.T) {
 		if !errors.Is(err, svn.ErrFSPathSyntax) {
 			t.Fatalf("Log(%q) = %v, want ErrFSPathSyntax", bad, err)
 		}
+	}
+
+	// 4. Deep GetInheritedProps and GetMergeinfo (Inherited & NearestAncestor) preserve
+	// exact relative ancestor paths while walking canonical /-prefixed fspaths, and
+	// ascending/descending multi-path Log preserves distinct revisions without aliasing.
+	txn3, err := repo.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3, err := txn3.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r3.ChangeNodeProp(ctx, "/", "org:root", []byte("rval")); err != nil {
+		t.Fatal(err)
+	}
+	if err = r3.ChangeNodeProp(ctx, "/trunk", "org:trunk", []byte("tval")); err != nil {
+		t.Fatal(err)
+	}
+	if err = r3.MakeDir(ctx, "/trunk/pkg"); err != nil {
+		t.Fatal(err)
+	}
+	if err = r3.MakeFile(ctx, "/trunk/pkg/main.go"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.CommitTxn(ctx, txn3, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	iprops, err := restricted.GetInheritedProps(ctx, "trunk/pkg/main.go", 3)
+	if err != nil || len(iprops) != 2 || iprops[0].Path != "" || iprops[1].Path != "trunk" {
+		t.Fatalf("GetInheritedProps(trunk/pkg/main.go) = (%+v, %v), want ['', 'trunk']", iprops, err)
+	}
+	miNear, err := restricted.GetMergeinfo(ctx, []string{"trunk/pkg/main.go"}, 3, mergeinfo.InheritanceNearestAncestor, false)
+	if err != nil || len(miNear["trunk/pkg/main.go"]["/branches/pub/pkg/main.go"]) != 1 {
+		t.Fatalf("GetMergeinfo(NearestAncestor) = (%+v, %v)", miNear, err)
+	}
+
+	var ascRevs, descRevs []svn.Revnum
+	if err = restricted.Log(ctx, ra.LogOptions{Paths: []string{"trunk", "trunk/pkg/main.go"}, Start: 1, End: 3, Limit: 2}, func(e *svn.LogEntry) error {
+		ascRevs = append(ascRevs, e.Revision)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = restricted.Log(ctx, ra.LogOptions{Paths: []string{"trunk", "trunk/pkg/main.go"}, Start: 3, End: 1, Limit: 2}, func(e *svn.LogEntry) error {
+		descRevs = append(descRevs, e.Revision)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ascRevs) != 2 || ascRevs[0] != 1 || ascRevs[1] != 2 || len(descRevs) != 2 || descRevs[0] != 3 || descRevs[1] != 2 {
+		t.Fatalf("Log revs asc=%v desc=%v", ascRevs, descRevs)
 	}
 }
 
