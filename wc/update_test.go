@@ -87,7 +87,7 @@ func TestUpdatePathErrors(t *testing.T) {
 	if adopted, err := editor.adoptAdd(t.Context(), info, info.Kind); adopted || err == nil {
 		t.Errorf("adoptAdd(invalid) = %t, %v", adopted, err)
 	}
-	if err := db.restoreMissing(t.Context(), row, &opts); err == nil {
+	if err := db.restoreMissing(t.Context(), row, &opts, true); err == nil {
 		t.Error("restoreMissing ignored invalid path")
 	}
 }

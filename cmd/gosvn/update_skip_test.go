@@ -10,6 +10,49 @@ import (
 	"github.com/otuschhoff/go-svn/repos"
 )
 
+func TestUpdateFileBelowMissingParent(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	runCLI(t, "co", repo.URL(), "w")
+	runCLI(t, "mkdir", "--parents", "w/h/d")
+	for _, name := range []string{"w/h/d/f", "w/h/d/g"} {
+		if err := os.WriteFile(name, []byte("base"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runCLI(t, "add", "w/h/d/f", "w/h/d/g")
+	runCLI(t, "ci", "-mx", "w")
+	if err := os.RemoveAll("w/h"); err != nil {
+		t.Fatal(err)
+	}
+	if got := filepath.ToSlash(runCLI(t, "up", "w/h/d/f")); got != "Updating 'w/h/d/f':\nRestored 'w/h/d/f'\nAt revision 1.\n" {
+		t.Errorf("up: %s", got)
+	}
+	if data, err := os.ReadFile("w/h/d/f"); err != nil || string(data) != "base" {
+		t.Errorf("restored file: %q, %v", data, err)
+	}
+	if got := filepath.ToSlash(runCLI(t, "st", "w")); got != "!       w/h/d/g\n" {
+		t.Errorf("status: %s", got)
+	}
+	if err := os.RemoveAll("w/h"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("w/h", []byte("local"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"up", "w/h/d/f"}, strings.NewReader(""), &stdout, &stderr); code == 0 || !strings.Contains(stderr.String(), "E155009") {
+		t.Errorf("obstructed update: exit %d, %s%s", code, &stdout, &stderr)
+	}
+	if data, err := os.ReadFile("w/h"); err != nil || string(data) != "local" {
+		t.Errorf("obstruction: %q, %v", data, err)
+	}
+}
+
 // The repository is gone, so only what update does before it connects can succeed.
 func TestUpdateBeforeConnecting(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "repo")

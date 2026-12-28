@@ -197,7 +197,7 @@ func (database *Database) restoreMissingNodes(ctx context.Context, nodes []repor
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := database.restoreMissing(ctx, nodes[index].row, update); err != nil {
+			if err := database.restoreMissing(ctx, nodes[index].row, update, index == 0); err != nil {
 				return err
 			}
 		}
@@ -212,7 +212,7 @@ func (database *Database) restoreMissingNodes(ctx context.Context, nodes []repor
 			return probeErrs[i]
 		}
 		if missing[i] {
-			if err := database.restoreMissing(ctx, nodes[i].row, update); err != nil {
+			if err := database.restoreMissing(ctx, nodes[i].row, update, i == 0); err != nil {
 				return err
 			}
 		}
@@ -349,14 +349,15 @@ func (item reportNode) report(ctx context.Context, reporter ra.Reporter, name, l
 }
 
 // libsvn_wc/adm_crawler.c: restore missing BASE nodes before reporting them.
-func (database *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *UpdateOptions) error {
+func (database *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *UpdateOptions, first bool) error {
 	if !row.presentForReport() || row.relpath == "" {
 		return nil
 	}
 	name := filepath.Join(database.wcRoot, filepath.FromSlash(row.relpath))
-	if _, err := os.Lstat(name); err == nil || errors.Is(err, syscall.ENOTDIR) {
+	fileTarget := first && row.kind == svn.NodeFile.String()
+	if _, err := os.Lstat(name); err == nil || !fileTarget && errors.Is(err, syscall.ENOTDIR) {
 		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return fmt.Errorf("check for missing node: %w", err)
 	}
 	info, err := database.Info(ctx, name)
@@ -366,23 +367,30 @@ func (database *Database) restoreMissing(ctx context.Context, row *nodeRow, opts
 	if info.OperationDepth != 0 && info.Presence != PresenceIncomplete || info.Conflict != nil && (info.Conflict.Tree || info.Kind != svn.NodeFile || !info.Conflict.Text) {
 		return nil
 	}
-	ready, err := database.restoreParentsPresent(name)
+	ready, err := database.canRestoreBelowParents(name, fileTarget)
 	if err != nil || !ready {
 		return err
 	}
 	return database.restoreNode(ctx, row.relpath, info, opts)
 }
 
-func (database *Database) restoreParentsPresent(name string) (bool, error) {
+func (database *Database) canRestoreBelowParents(name string, fileTarget bool) (bool, error) {
 	for p := filepath.Dir(name); p != database.wcRoot; p = filepath.Dir(p) {
 		stat, err := os.Lstat(p)
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			// Let installFile create missing parents for an explicit file target.
+			if fileTarget {
+				continue
+			}
 			return false, nil
 		}
 		if err != nil {
 			return false, fmt.Errorf("check parent before restore: %w", err)
 		}
 		if !stat.IsDir() {
+			if fileTarget {
+				return false, svn.NewError(svn.ErrWCBadAdmLog, fmt.Sprintf("Cannot restore '%s': '%s' is not a directory", name, p))
+			}
 			return false, nil
 		}
 	}
