@@ -37,7 +37,8 @@ func TestCanonicalWCPropertyRules(t *testing.T) {
 		{file, "svn:unknown", "value", true, "value", nil},
 		{file, "invalid name", "value", true, "", svn.ErrClientPropertyName},
 		{file, props.Mergeinfo, "branch:1*", true, "", svn.ErrMergeinfoParseError},
-		{file, props.Mergeinfo, "branch*:1\n\n/other:2\n", false, "/branch*:1\n/other:2", nil},
+		{file, props.Mergeinfo, "branch*:1\n/other:2\n", false, "/branch*:1\n/other:2", nil},
+		{file, props.Mergeinfo, "branch*:1\n\n/other:2\n", false, "", svn.ErrMergeinfoParseError},
 		{dir, props.Mergeinfo, "branch:1*", false, "/branch:1*", nil},
 	} {
 		got, err := canonicalWCProperty(tc.info, tc.name, []byte(tc.value), tc.force)
