@@ -13,8 +13,8 @@ const (
 	nanosecondDigits  = 9
 	secondsPerHour    = 3600
 	secondsPerMinute  = 60
-	isoBasicHeadBytes = 9  // "YYYYMMDDT"
-	isoExtDateBytes   = 10 // "YYYY-MM-DD"
+	isoBasicDateBytes = 8 // "YYYYMMDD"
+	isoExtMinBytes    = 8 // "YYYY-M-D"
 )
 
 var errUnsupportedDateFormat = errors.New("unsupported date format")
@@ -150,10 +150,11 @@ type revClock struct {
 
 // parseRevisionDate implements Subversion's full-date revision grammar from
 // subversion/libsvn_subr/date.c (svn_parse_date):
-//   - "YYYY-MM-DD"
-//   - "YYYY-MM-DDTHH:MM[:SS[(.|,)f..f]][Z|[+-]HH[:MM]]"
+//   - "YYYY-M[M]-D[D]"
+//   - "YYYY-M[M]-D[D]Th[h]:MM[:SS[(.|,)f..f]][Z|[+-]HH[:MM]]"
+//   - "YYYYMMDD"
 //   - "YYYYMMDDTHHMM[SS[(.|,)f..f]][Z|[+-]HH[MM]]"
-//   - "YYYY-MM-DD HH:MM[:SS[(.|,)f..f]][ [+-]HH[MM]]"
+//   - "YYYY-M[M]-D[D] h[h]:MM[:SS[(.|,)f..f]][ [+-]HH[MM]]"
 func parseRevisionDate(value string) (time.Time, error) {
 	head, ok := parseRevisionDatePrefix(value)
 	if !ok {
@@ -180,64 +181,97 @@ func parseRevisionDate(value string) (time.Time, error) {
 	return parsed, nil
 }
 
-func parseRevisionDatePrefix(value string) (revDateHead, bool) {
-	if len(value) >= isoExtDateBytes && value[4] == '-' && value[7] == '-' {
-		y, okY := parseFixedDigits(value[0:4])
-		m, okM := parseFixedDigits(value[5:7])
-		d, okD := parseFixedDigits(value[8:10])
-		if !okY || !okM || !okD {
-			return revDateHead{}, false
-		}
-		if len(value) == isoExtDateBytes {
-			return revDateHead{year: y, month: m, day: d, dateOnly: true, extended: true}, true
-		}
-		switch value[isoExtDateBytes] {
-		case 'T':
-			return revDateHead{year: y, month: m, day: d, rest: value[isoExtDateBytes+1:], extended: true}, true
-		case ' ':
-			return revDateHead{year: y, month: m, day: d, rest: value[isoExtDateBytes+1:], extended: true, spaceSep: true}, true
-		default:
-			return revDateHead{}, false
-		}
+func parseOneOrTwoDigits(s string) (int, string, bool) {
+	if len(s) == 0 || !isDigitByte(s[0]) {
+		return 0, "", false
 	}
-	if len(value) > isoBasicHeadBytes && value[8] == 'T' {
-		y, okY := parseFixedDigits(value[0:4])
-		m, okM := parseFixedDigits(value[4:6])
-		d, okD := parseFixedDigits(value[6:8])
-		if !okY || !okM || !okD {
-			return revDateHead{}, false
-		}
-		return revDateHead{year: y, month: m, day: d, rest: value[isoBasicHeadBytes:]}, true
+	if len(s) >= 2 && isDigitByte(s[1]) {
+		return int(s[0]-'0')*decimalBase + int(s[1]-'0'), s[2:], true
+	}
+	return int(s[0] - '0'), s[1:], true
+}
+
+func parseRevisionDatePrefix(value string) (revDateHead, bool) {
+	if len(value) >= isoExtMinBytes && value[4] == '-' {
+		return parseExtendedDatePrefix(value)
+	}
+	if len(value) >= isoBasicDateBytes {
+		return parseBasicDatePrefix(value)
+	}
+	return revDateHead{}, false
+}
+
+func parseExtendedDatePrefix(value string) (revDateHead, bool) {
+	y, okY := parseFixedDigits(value[0:4])
+	if !okY {
+		return revDateHead{}, false
+	}
+	m, rest, okM := parseOneOrTwoDigits(value[5:])
+	if !okM || len(rest) < 2 || rest[0] != '-' {
+		return revDateHead{}, false
+	}
+	d, rest, okD := parseOneOrTwoDigits(rest[1:])
+	if !okD {
+		return revDateHead{}, false
+	}
+	if rest == "" {
+		return revDateHead{year: y, month: m, day: d, dateOnly: true, extended: true}, true
+	}
+	switch rest[0] {
+	case 'T':
+		return revDateHead{year: y, month: m, day: d, rest: rest[1:], extended: true}, true
+	case ' ':
+		return revDateHead{year: y, month: m, day: d, rest: rest[1:], extended: true, spaceSep: true}, true
+	default:
+		return revDateHead{}, false
+	}
+}
+
+func parseBasicDatePrefix(value string) (revDateHead, bool) {
+	y, okY := parseFixedDigits(value[0:4])
+	m, okM := parseFixedDigits(value[4:6])
+	d, okD := parseFixedDigits(value[6:8])
+	if !okY || !okM || !okD {
+		return revDateHead{}, false
+	}
+	if len(value) == isoBasicDateBytes {
+		return revDateHead{year: y, month: m, day: d, dateOnly: true}, true
+	}
+	if len(value) > isoBasicDateBytes+1 && value[isoBasicDateBytes] == 'T' {
+		return revDateHead{year: y, month: m, day: d, rest: value[isoBasicDateBytes+1:]}, true
 	}
 	return revDateHead{}, false
 }
 
 func parseRevisionClock(s string, extended bool) (revClock, string, bool) {
-	if len(s) < 2 {
+	hour, rest, okH := parseRevisionHour(s, extended)
+	if !okH || len(rest) < 2 {
 		return revClock{}, "", false
 	}
-	hour, okH := parseFixedDigits(s[0:2])
-	if !okH {
-		return revClock{}, "", false
-	}
-	s = s[2:]
-	if extended {
-		if len(s) < 3 || s[0] != ':' {
-			return revClock{}, "", false
-		}
-		s = s[1:]
-	} else if len(s) < 2 {
-		return revClock{}, "", false
-	}
-	minute, okM := parseFixedDigits(s[0:2])
+	minute, okM := parseFixedDigits(rest[0:2])
 	if !okM {
 		return revClock{}, "", false
 	}
-	sec, nsec, rest, ok := parseOptionalSeconds(s[2:], extended)
+	sec, nsec, tail, ok := parseOptionalSeconds(rest[2:], extended)
 	if !ok {
 		return revClock{}, "", false
 	}
-	return revClock{hour: hour, minute: minute, sec: sec, nsec: nsec}, rest, true
+	return revClock{hour: hour, minute: minute, sec: sec, nsec: nsec}, tail, true
+}
+
+func parseRevisionHour(s string, extended bool) (int, string, bool) {
+	if extended {
+		hour, rest, ok := parseOneOrTwoDigits(s)
+		if !ok || len(rest) < 3 || rest[0] != ':' {
+			return 0, "", false
+		}
+		return hour, rest[1:], true
+	}
+	if len(s) < 4 {
+		return 0, "", false
+	}
+	hour, ok := parseFixedDigits(s[0:2])
+	return hour, s[2:], ok
 }
 
 func parseOptionalSeconds(s string, extended bool) (int, int, string, bool) {
