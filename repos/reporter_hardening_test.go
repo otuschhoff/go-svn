@@ -119,11 +119,89 @@ func TestHistoryReplayAndReporterTypedNilAndFastPaths(t *testing.T) {
 		t.Fatalf("reportKeys(1 entry) = %v", got)
 	}
 
-	// sendPropDiffs fast-returns on empty maps and honors canceled context on populated maps.
+	// sendPropDiffs fast-returns on empty maps.
 	if err = sendPropDiffs(t.Context(), root0, "/", root0, "/", func(context.Context, string, []byte) error {
 		t.Fatal("unexpected prop diff on empty r0 root")
 		return nil
 	}); err != nil {
 		t.Fatalf("sendPropDiffs(empty) = %v", err)
 	}
+}
+
+func TestEmitPropDiffsCancellationBothLoops(t *testing.T) {
+	t.Parallel()
+
+	t.Run("already_canceled_deletions_and_modifications", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		calls := 0
+		err := emitPropDiffs(ctx,
+			svn.Props{"a": []byte("1"), "b": []byte("2")},
+			svn.Props{"a": []byte("changed")},
+			func(context.Context, string, []byte) error {
+				calls++
+				return nil
+			},
+		)
+		if !errors.Is(err, context.Canceled) || calls != 0 {
+			t.Fatalf("emitPropDiffs = (%v, calls=%d), want (context.Canceled, 0)", err, calls)
+		}
+	})
+
+	t.Run("already_canceled_additions_loop", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		calls := 0
+		err := emitPropDiffs(ctx,
+			nil,
+			svn.Props{"x": []byte("1"), "y": []byte("2")},
+			func(context.Context, string, []byte) error {
+				calls++
+				return nil
+			},
+		)
+		if !errors.Is(err, context.Canceled) || calls != 0 {
+			t.Fatalf("emitPropDiffs(additions) = (%v, calls=%d), want (context.Canceled, 0)", err, calls)
+		}
+	})
+
+	t.Run("cancel_during_first_modification_stops_remaining_and_additions", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var seen []string
+		err := emitPropDiffs(ctx,
+			svn.Props{"a": []byte("old-a"), "b": []byte("old-b")},
+			svn.Props{"a": []byte("new-a"), "c": []byte("added-c")},
+			func(_ context.Context, key string, _ []byte) error {
+				seen = append(seen, key)
+				cancel()
+				return nil
+			},
+		)
+		if !errors.Is(err, context.Canceled) || !slices.Equal(seen, []string{"a"}) {
+			t.Fatalf("emitPropDiffs = (%v, seen=%v), want (context.Canceled, [a])", err, seen)
+		}
+	})
+
+	t.Run("cancel_during_first_addition_stops_subsequent_additions", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var seen []string
+		err := emitPropDiffs(ctx,
+			svn.Props{"same": []byte("v")},
+			svn.Props{"same": []byte("v"), "add1": []byte("1"), "add2": []byte("2")},
+			func(_ context.Context, key string, _ []byte) error {
+				seen = append(seen, key)
+				cancel()
+				return nil
+			},
+		)
+		if !errors.Is(err, context.Canceled) || !slices.Equal(seen, []string{"add1"}) {
+			t.Fatalf("emitPropDiffs(additions mid-cancel) = (%v, seen=%v), want (context.Canceled, [add1])", err, seen)
+		}
+	})
 }
