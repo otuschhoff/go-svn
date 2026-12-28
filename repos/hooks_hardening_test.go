@@ -60,7 +60,7 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 		t.Fatalf("RunHook(canceled) = %v (called=%t), want context.Canceled and called=false", err, runnerCalled)
 	}
 
-	// hooks-env rejects NUL bytes, ignores empty keys ("  = val"), returns defensive copies,
+	// hooks-env rejects NUL bytes, ignores column-0 empty keys ("= val"), returns defensive copies,
 	// and invalidates immediately when file content changes.
 	envFile := filepath.Join(dir, "hooks-env")
 	if err := os.WriteFile(envFile, []byte("[default]\nBAD=val\x00ue\n"), 0o600); err != nil {
@@ -70,7 +70,7 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 		t.Fatalf("hooks-env NUL = %v, want ErrMalformedFile", err)
 	}
 
-	origContent := "[default]\n  = ignored\nSHARED = v1\n[pre-lock]\nLOCK_ONLY = yes\n"
+	origContent := "[default]\n= ignored\nSHARED = v1\n[pre-lock]\nLOCK_ONLY = yes\n"
 	if err := os.WriteFile(envFile, []byte(origContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -156,6 +156,10 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 	for _, malformed := range []string{
 		"ORPHAN = 1\n[default]\nA = 2\n",
 		"  indented_before_section\n[default]\nA = 2\n",
+		"  [default]\nA = 1\n",
+		"[default]\n  B = 2\n",
+		"[default]\nA = 1\n\n  B = 2\n",
+		"[default]\nA = 1\n\n  # indented comment\n",
 		"[default]\nA = 1\n\n  indented_after_blank\n",
 		"[unclosed\nA = 1\n",
 		"[]\nA = 1\n",

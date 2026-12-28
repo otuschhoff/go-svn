@@ -424,10 +424,13 @@ func (p *hooksEnvParser) applyLine(rawLine string) error {
 		p.flush()
 		return nil
 	}
-	// Non-blank indented continuation lines take precedence over #/; comment
-	// prefixes, matching libsvn_subr/config_file.c's svn_ctype_isspace check
-	// (' ', '\t', '\v', '\f').
-	if (rawLine[0] == ' ' || rawLine[0] == '\t' || rawLine[0] == '\v' || rawLine[0] == '\f') && p.hasValue {
+	// Non-blank lines starting with ASCII whitespace (' ', '\t', '\v', '\f') are
+	// only valid as continuations of an active option (libsvn_subr/config_file.c:
+	// orphaned indented options, comments, and section headers fail with E200002).
+	if rawLine[0] == ' ' || rawLine[0] == '\t' || rawLine[0] == '\v' || rawLine[0] == '\f' {
+		if !p.hasValue {
+			return svn.NewError(svn.ErrMalformedFile, "unexpected leading whitespace in hooks-env")
+		}
 		p.valBuf = append(p.valBuf, ' ')
 		p.valBuf = append(p.valBuf, line...)
 		return nil
