@@ -250,6 +250,9 @@ func reportEntries(ctx context.Context, root fs.Root, name string) (map[string]f
 	}
 	result := make(map[string]fs.DirEntry, len(entries))
 	for _, e := range entries {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		result[e.Name] = e
 	}
 	return result, nil
@@ -390,19 +393,12 @@ func (b *Report) unreportedChildren(ctx context.Context, dir delta.DirEditor, e 
 	childWC, childReq := below(e.wc), below(e.requested)
 	candidates := make([]string, 0, len(entries))
 	for child, te := range entries {
-		tk := te.Kind
-		upgrading := depthUpgrade(e.wc, e.requested, tk)
-		if !upgrading {
-			if e.skipChild(tk) {
-				continue
-			}
-			// Fast path matching libsvn_repos/reporter.c:delta_dirs: identical
-			// immutable node-revision IDs skip opening both FSFS nodes.
-			if oe := old[child]; oe.Kind == tk && oe.ID != "" && oe.ID == te.ID && (childReq <= childWC || tk == svn.NodeFile) {
-				continue
-			}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		candidates = append(candidates, child)
+		if e.needsUnreportedUpdate(te, old[child], childWC, childReq) {
+			candidates = append(candidates, child)
+		}
 	}
 	ordered, err := b.optimalOrderNames(ctx, e.to, candidates)
 	if err != nil {
@@ -423,6 +419,19 @@ func (b *Report) unreportedChildren(ctx context.Context, dir delta.DirEditor, e 
 		}
 	}
 	return nil
+}
+
+func (e *reportEntry) needsUnreportedUpdate(te, oe fs.DirEntry, childWC, childReq svn.Depth) bool {
+	tk := te.Kind
+	if depthUpgrade(e.wc, e.requested, tk) {
+		return true
+	}
+	if e.skipChild(tk) {
+		return false
+	}
+	// Fast path matching libsvn_repos/reporter.c:delta_dirs: identical
+	// immutable node-revision IDs skip opening both FSFS nodes.
+	return oe.Kind != tk || oe.ID == "" || oe.ID != te.ID || (childReq > childWC && tk != svn.NodeFile)
 }
 
 func (e *reportEntry) skipChild(kind svn.NodeKind) bool {

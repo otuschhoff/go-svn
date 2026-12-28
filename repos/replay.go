@@ -37,9 +37,13 @@ type replay struct {
 //
 // Ported from subversion/libsvn_repos/replay.c (1.15.0): svn_repos_replay2.
 func (r *Repository) Replay(ctx context.Context, root fs.Root, basePath string, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor, authzRead func(context.Context, string) (bool, error)) error {
-	if r == nil || r.fs == nil || root == nil || editor == nil || !root.Revision().IsValid() {
+	if r == nil || r.fs == nil || isNilReportArg(root) || isNilReportArg(editor) || !root.Revision().IsValid() {
 		return svn.ErrIncorrectParams
 	}
+	if invalidEditPath(basePath) {
+		return svn.ErrFSPathSyntax
+	}
+	ctx = nonNilContext(ctx)
 	rev := root.Revision()
 	if rev == 0 {
 		return editor.SetTargetRevision(ctx, 0)

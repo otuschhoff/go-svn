@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"reflect"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -56,8 +57,20 @@ type Report struct {
 	infos                             map[svn.Revnum]reportRevInfo
 }
 
+func isNilReportArg(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch rv := reflect.ValueOf(v); rv.Kind() { //nolint:exhaustive // only nillable reflect.Kind values can hold a typed nil
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func nonNilContext(ctx context.Context) context.Context {
-	if ctx == nil {
+	if isNilReportArg(ctx) {
 		return context.Background()
 	}
 	return ctx
@@ -72,7 +85,7 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 	authzRead func(ctx context.Context, path string) (bool, error),
 ) (*Report, error) {
 	ctx = nonNilContext(ctx)
-	if r == nil || r.fs == nil || editor == nil {
+	if r == nil || r.fs == nil || isNilReportArg(editor) {
 		return nil, svn.ErrIncorrectParams
 	}
 	if !revision.IsValid() {
@@ -152,10 +165,8 @@ func (b *Report) writePathInfo(ctx context.Context, p pathInfo) error {
 	if b == nil || b.done {
 		return svn.ErrIncorrectParams
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	if err := nonNilContext(ctx).Err(); err != nil {
+		return err
 	}
 	if p.depth < svn.DepthExclude || p.depth > svn.DepthInfinity {
 		return svn.NewError(svn.ErrReposBadArgs, fmt.Sprintf("unsupported report depth %s", p.depth))

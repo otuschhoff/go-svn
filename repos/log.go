@@ -23,6 +23,7 @@ func (repository *Repository) Log(ctx context.Context, options ra.LogOptions, ha
 	if repository == nil || repository.fs == nil {
 		return svn.ErrIncorrectParams
 	}
+	ctx = nonNilContext(ctx)
 	head, err := repository.Youngest(ctx)
 	if err != nil {
 		return err
@@ -300,6 +301,9 @@ type logWalk struct {
 
 // Ported from subversion/libsvn_repos/log.c (1.15.0): send_log, handle_merged_revisions.
 func (walk *logWalk) sendLog(ctx context.Context, rev svn.Revnum, targets []string, nested, subtractive bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Mergeinfo is user supplied and may refer back to this revision.
 	if walk.active[rev] {
 		return nil

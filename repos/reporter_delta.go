@@ -60,6 +60,11 @@ func reportKeys[V any](entries map[string]V) []string {
 	if len(entries) == 0 {
 		return nil
 	}
+	if len(entries) == 1 {
+		for key := range entries {
+			return []string{key}
+		}
+	}
 	mask := aprHashInitialMax
 	for len(entries) > mask {
 		mask = mask*2 + 1
@@ -152,24 +157,34 @@ func sendPropDiffs(ctx context.Context, src fs.Root, from string, root fs.Root, 
 		}
 	}
 	props, err := root.NodeProps(ctx, to)
-	if err != nil {
+	if err != nil || (len(old) == 0 && len(props) == 0) {
 		return err
 	}
+	return emitPropDiffs(ctx, old, props, change)
+}
+
+func emitPropDiffs(ctx context.Context, old, props svn.Props, change func(context.Context, string, []byte) error) error {
 	// svn_prop_diffs emits deletions and modifications before additions.
 	for _, key := range reportKeys(old) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		value, exists := props[key]
 		if exists && bytes.Equal(old[key], value) {
 			continue
 		}
-		if err = change(ctx, key, value); err != nil {
+		if err := change(ctx, key, value); err != nil {
 			return err
 		}
 	}
 	for _, key := range reportKeys(props) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if _, exists := old[key]; exists {
 			continue
 		}
-		if err = change(ctx, key, props[key]); err != nil {
+		if err := change(ctx, key, props[key]); err != nil {
 			return err
 		}
 	}
