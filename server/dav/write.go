@@ -34,6 +34,12 @@ const (
 	maxTrackedSweepDirs   = 256
 	maxActivityFileBytes  = 4 << 10
 	activitiesDirPerm     = 0o750
+	svnSkelContentType    = "application/vnd.svn-skel"
+	headerSVNVTxnName     = "SVN-VTxn-Name"
+	headerSVNTxnName      = "SVN-Txn-Name"
+	headerDestination     = "Destination"
+	headerOverwrite       = "Overwrite"
+	davOptionKeepLocks    = "keep-locks"
 )
 
 type activitySweepGate struct {
@@ -176,11 +182,19 @@ func abortActivityTxn(ctx context.Context, repo *repos.Repository, activityPath 
 // posts/create_txn.c:35-123 and activity.c:231-273.
 func (q *request) createTxn() error {
 	// repos.c:4956-4984: POST accepts only a skel on the me resource.
-	if q.r.Header.Get("Content-Type") != "application/vnd.svn-skel" {
+	if q.r.Header.Get(httpHeaderContentType) != svnSkelContentType {
 		return davError{http.StatusBadRequest, "Unsupported POST request type."}
 	}
-	n, e := skel.Read(q.r.Body)
+	body := q.r.Body
+	if body == nil {
+		body = http.NoBody
+	}
+	n, e := skel.Read(http.MaxBytesReader(q.w, body, maxDAVXMLRequestBytes))
 	if e != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](e); ok {
+			// writeError maps *http.MaxBytesError to 413 Request Entity Too Large.
+			return e
+		}
 		return davError{http.StatusBadRequest, "Error parsing skel POST request body."}
 	}
 	if len(n.Children) == 0 || n.Children[0] == nil {
@@ -190,7 +204,7 @@ func (q *request) createTxn() error {
 	if e != nil {
 		return e
 	}
-	id := q.r.Header.Get("SVN-VTxn-Name")
+	id := q.r.Header.Get(headerSVNVTxnName)
 	if !valid(id) || strings.Contains(id, "/") {
 		return svn.ErrIncorrectParams
 	}
@@ -235,7 +249,7 @@ func (q *request) beginActivity(id string, props svn.Props) error {
 		return e
 	}
 	if id == "" {
-		q.w.Header().Set("SVN-Txn-Name", txn.Name())
+		q.w.Header().Set(headerSVNTxnName, txn.Name())
 		q.w.WriteHeader(http.StatusCreated)
 		return nil
 	}
@@ -252,7 +266,7 @@ func (q *request) beginActivity(id string, props svn.Props) error {
 		q.created()
 		return nil
 	}
-	q.w.Header().Set("SVN-VTxn-Name", id)
+	q.w.Header().Set(headerSVNVTxnName, id)
 	q.w.WriteHeader(http.StatusCreated)
 	return nil
 }
@@ -526,7 +540,7 @@ func (q *request) editTree() error {
 func (q *request) makeDir(p string, kind svn.NodeKind) error {
 	if kind != svn.NodeNone {
 		// repos.c:1063-1082.
-		if strings.HasPrefix(q.r.UserAgent(), "SVN/") {
+		if strings.HasPrefix(q.r.UserAgent(), svnUserAgentPrefix) {
 			return svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("Path already exists, path '%s'", p))
 		}
 		q.w.WriteHeader(http.StatusMethodNotAllowed)
@@ -547,7 +561,7 @@ func (q *request) deletePath(p string, kind svn.NodeKind, lock *svn.Lock) error 
 		return e
 	}
 	// mod_dav_svn/lock.c:885-935: DELETE releases a direct lock before MERGE.
-	if lock != nil && !strings.Contains(q.r.Header.Get(davxml.Options), "keep-locks") {
+	if lock != nil && !strings.Contains(q.r.Header.Get(davxml.Options), davOptionKeepLocks) {
 		if e := q.repository.Unlock(q.ctx, p, lock.Token, false); e != nil {
 			return e
 		}
@@ -625,7 +639,7 @@ func (q *request) copyResource() error {
 		q.w.WriteHeader(http.StatusMethodNotAllowed)
 		return nil
 	}
-	dst, e := q.target(q.r.Header.Get("Destination"))
+	dst, e := q.target(q.r.Header.Get(headerDestination))
 	if e != nil {
 		return e
 	}
@@ -641,8 +655,8 @@ func (q *request) copyResource() error {
 	if e = q.checkCopySource(src); e != nil {
 		return e
 	}
-	switch q.r.Header.Get("Depth") {
-	case "", "infinity", "0":
+	switch q.r.Header.Get(davxml.Depth) {
+	case "", davDepthInfinity, davDepthZero:
 	default:
 		return svn.ErrIncorrectParams
 	}
@@ -682,6 +696,9 @@ func (q *request) checkCopySource(src resource) error {
 		return e
 	}
 	for _, d := range entries {
+		if ctxErr := q.ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if !q.allowed("/"+d.Name, authz.Read|authz.Recursive) {
 			return svn.ErrAuthzUnreadable
 		}
@@ -695,7 +712,7 @@ func (q *request) copyTree(src resource, p string) error {
 	if e != nil {
 		return e
 	}
-	if old != svn.NodeNone && q.r.Header.Get("Overwrite") == "F" {
+	if old != svn.NodeNone && q.r.Header.Get(headerOverwrite) == "F" {
 		q.w.WriteHeader(http.StatusPreconditionFailed)
 		return nil
 	}

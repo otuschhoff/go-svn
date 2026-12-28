@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -180,10 +181,7 @@ func (q *request) lock(old *svn.Lock) error {
 		target.DAVComment = old.IsDAVComment
 	} else {
 		if v := h.Get(davxml.VersionName); v != "" {
-			// svn_types.h:398 SVN_STR_TO_REV uses atol, including its zero default.
-			var n int64
-			_, _ = fmt.Sscanf(v, "%d", &n)
-			target.Revision = svn.Revnum(n)
+			target.Revision = parseSVNAtolRev(v)
 		}
 		comment, target.DAVComment = x.comment(client)
 	}
@@ -249,6 +247,51 @@ func (q *request) checkLockable() error {
 		return svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'/' is not a file in filesystem '%s'", q.uuid))
 	}
 	return nil
+}
+
+// parseSVNAtolRev reproduces Apache's SVN_STR_TO_REV(str) macro
+// (svn_types.h:398), which delegates to C atol: skip leading ASCII whitespace,
+// accept an optional sign, parse leading decimal digits, default to 0 on
+// non-numeric input, and saturate cleanly on int64 overflow without reflection.
+func parseSVNAtolRev(v string) svn.Revnum {
+	i := 0
+	for i < len(v) && (v[i] == ' ' || v[i] == '\t' || v[i] == '\n' || v[i] == '\r' || v[i] == '\v' || v[i] == '\f') {
+		i++
+	}
+	if i == len(v) {
+		return 0
+	}
+	neg := false
+	switch v[i] {
+	case '-':
+		neg = true
+		i++
+	case '+':
+		i++
+	}
+	var acc uint64
+	limit := uint64(math.MaxInt64)
+	if neg {
+		limit++
+	}
+	for i < len(v) && v[i] >= '0' && v[i] <= '9' {
+		d := uint64(v[i] - '0')
+		if acc > (limit-d)/revnumBase {
+			if neg {
+				return svn.Revnum(math.MinInt64)
+			}
+			return svn.Revnum(math.MaxInt64)
+		}
+		acc = acc*revnumBase + d
+		i++
+	}
+	if neg {
+		if acc == uint64(math.MaxInt64)+1 {
+			return svn.Revnum(math.MinInt64)
+		}
+		return -svn.Revnum(acc)
+	}
+	return svn.Revnum(acc)
 }
 
 // lockExpiry returns the first usable value of a Timeout header, or zero for no expiry.
