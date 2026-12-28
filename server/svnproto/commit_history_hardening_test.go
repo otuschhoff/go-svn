@@ -90,6 +90,86 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 	if !strings.Contains(out2.String(), "200020") || !strings.Contains(out2.String(), "Commit rejected because mergeinfo on '/trunk/a.txt' is syntactically invalid") {
 		t.Fatalf("unexpected subpath mergeinfo wire output: %s", out2.String())
 	}
+
+	// Verify nested edit-root-relative paths (add-dir "a" -> add-dir "a/b" -> add-file "a/b/c.txt")
+	// do not duplicate parent segments in diagnostics (must report '/trunk/a/b/c.txt', not '/trunk/a/a/b/...').
+	nestedAddWire := "( 2 ( edit-pipeline svndiff1 ) 18:svn://h/repo/trunk 4:test ( ) ) ( EXTERNAL ( ) ) " +
+		"( commit ( 4:test ) ) ( open-root ( ( 1 ) 1:r ) ) " +
+		"( add-dir ( 1:a 1:r 2:d1 ( ) ) ) " +
+		"( add-dir ( 3:a/b 2:d1 2:d2 ( ) ) ) " +
+		"( add-file ( 9:a/b/c.txt 2:d2 2:f1 ( ) ) ) " +
+		"( change-file-prop ( 2:f1 13:svn:mergeinfo ( 7:badinfo ) ) ) " +
+		"( close-file ( 2:f1 ( ) ) ) ( close-dir ( 2:d2 ) ) ( close-dir ( 2:d1 ) ) ( close-dir ( 1:r ) ) ( close-edit ( ) ) "
+	var out3 bytes.Buffer
+	c3 := connection{reader: rasvn.NewReader(strings.NewReader(nestedAddWire)), writer: rasvn.NewWriter(&out3), tunnelUser: "alice"}
+	if err = c3.handshake(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, c3.session)
+	out3.Reset()
+	_ = c3.commands(ctx)
+	_ = c3.writer.Flush()
+	if !strings.Contains(out3.String(), "Commit rejected because mergeinfo on '/trunk/a/b/c.txt' is syntactically invalid") {
+		t.Fatalf("nested add-dir/add-file duplicated path segment: %s", out3.String())
+	}
+
+	// Commit /trunk/a/b/c.txt cleanly, then verify open-dir "a" -> open-dir "a/b" -> open-file "a/b/c.txt"
+	// also resolves edit-root-relative paths accurately for both directory and file batons.
+	seedNested := "( 2 ( edit-pipeline svndiff1 ) 18:svn://h/repo/trunk 4:test ( ) ) ( EXTERNAL ( ) ) " +
+		"( commit ( 4:seed ) ) ( open-root ( ( 1 ) 1:r ) ) " +
+		"( add-dir ( 1:a 1:r 2:d1 ( ) ) ) " +
+		"( add-dir ( 3:a/b 2:d1 2:d2 ( ) ) ) " +
+		"( add-file ( 9:a/b/c.txt 2:d2 2:f1 ( ) ) ) " +
+		"( close-file ( 2:f1 ( ) ) ) ( close-dir ( 2:d2 ) ) ( close-dir ( 2:d1 ) ) ( close-dir ( 1:r ) ) ( close-edit ( ) ) "
+	var outSeed bytes.Buffer
+	cSeed := connection{reader: rasvn.NewReader(strings.NewReader(seedNested)), writer: rasvn.NewWriter(&outSeed), tunnelUser: "alice"}
+	if err = cSeed.handshake(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if err = cSeed.commands(ctx); err != nil {
+		testutil.Close(t, cSeed.session)
+		t.Fatal(err)
+	}
+	testutil.Close(t, cSeed.session)
+
+	nestedOpenDirWire := "( 2 ( edit-pipeline svndiff1 ) 18:svn://h/repo/trunk 4:test ( ) ) ( EXTERNAL ( ) ) " +
+		"( commit ( 4:test ) ) ( open-root ( ( 2 ) 1:r ) ) " +
+		"( open-dir ( 1:a 1:r 2:d1 ( 2 ) ) ) " +
+		"( open-dir ( 3:a/b 2:d1 2:d2 ( 2 ) ) ) " +
+		"( change-dir-prop ( 2:d2 13:svn:mergeinfo ( 7:badinfo ) ) ) " +
+		"( close-dir ( 2:d2 ) ) ( close-dir ( 2:d1 ) ) ( close-dir ( 1:r ) ) ( close-edit ( ) ) "
+	var out4 bytes.Buffer
+	c4 := connection{reader: rasvn.NewReader(strings.NewReader(nestedOpenDirWire)), writer: rasvn.NewWriter(&out4), tunnelUser: "alice"}
+	if err = c4.handshake(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, c4.session)
+	out4.Reset()
+	_ = c4.commands(ctx)
+	_ = c4.writer.Flush()
+	if !strings.Contains(out4.String(), "Commit rejected because mergeinfo on '/trunk/a/b' is syntactically invalid") {
+		t.Fatalf("nested open-dir duplicated path segment: %s", out4.String())
+	}
+
+	nestedOpenFileWire := "( 2 ( edit-pipeline svndiff1 ) 18:svn://h/repo/trunk 4:test ( ) ) ( EXTERNAL ( ) ) " +
+		"( commit ( 4:test ) ) ( open-root ( ( 2 ) 1:r ) ) " +
+		"( open-dir ( 1:a 1:r 2:d1 ( 2 ) ) ) " +
+		"( open-dir ( 3:a/b 2:d1 2:d2 ( 2 ) ) ) " +
+		"( open-file ( 9:a/b/c.txt 2:d2 2:f1 ( 2 ) ) ) " +
+		"( change-file-prop ( 2:f1 13:svn:mergeinfo ( 7:badinfo ) ) ) " +
+		"( close-file ( 2:f1 ( ) ) ) ( close-dir ( 2:d2 ) ) ( close-dir ( 2:d1 ) ) ( close-dir ( 1:r ) ) ( close-edit ( ) ) "
+	var out5 bytes.Buffer
+	c5 := connection{reader: rasvn.NewReader(strings.NewReader(nestedOpenFileWire)), writer: rasvn.NewWriter(&out5), tunnelUser: "alice"}
+	if err = c5.handshake(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, c5.session)
+	out5.Reset()
+	_ = c5.commands(ctx)
+	_ = c5.writer.Flush()
+	if !strings.Contains(out5.String(), "Commit rejected because mergeinfo on '/trunk/a/b/c.txt' is syntactically invalid") {
+		t.Fatalf("nested open-file duplicated path segment: %s", out5.String())
+	}
 }
 
 func TestSVNServeMergeinfoParityOracle(t *testing.T) {

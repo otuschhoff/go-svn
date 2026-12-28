@@ -234,7 +234,7 @@ func (e *commitEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (delta.DirE
 	if root == "" {
 		root = "/"
 	}
-	return commitDir{DirEditor: d, path: root}, nil
+	return commitDir{DirEditor: d, root: root, path: root}, nil
 }
 
 func (e *commitEditor) AbortEdit(ctx context.Context) error {
@@ -265,6 +265,9 @@ func editError(err error) error {
 type (
 	commitDir struct {
 		delta.DirEditor
+		// root is the edit-root fspath (session anchor); Subversion delta-editor
+		// callback paths are always relative to the edit root, not the parent baton.
+		root string
 		path string
 	}
 	commitFileEditor struct {
@@ -299,7 +302,7 @@ func (d commitDir) AddDirectory(ctx context.Context, name string, src *delta.Cop
 	if err != nil || child == nil {
 		return nil, editError(err)
 	}
-	return commitDir{DirEditor: child, path: path.Join(d.path, name)}, nil
+	return commitDir{DirEditor: child, root: d.root, path: path.Join(d.root, name)}, nil
 }
 
 func (d commitDir) OpenDirectory(ctx context.Context, name string, rev svn.Revnum) (delta.DirEditor, error) {
@@ -311,7 +314,7 @@ func (d commitDir) OpenDirectory(ctx context.Context, name string, rev svn.Revnu
 	if err != nil || child == nil {
 		return nil, editError(err)
 	}
-	return commitDir{DirEditor: child, path: path.Join(d.path, name)}, nil
+	return commitDir{DirEditor: child, root: d.root, path: path.Join(d.root, name)}, nil
 }
 
 func (d commitDir) AddFile(ctx context.Context, name string, src *delta.CopySource) (delta.FileEditor, error) {
@@ -323,7 +326,7 @@ func (d commitDir) AddFile(ctx context.Context, name string, src *delta.CopySour
 	if err != nil || file == nil {
 		return nil, editError(err)
 	}
-	return commitFileEditor{FileEditor: file, path: path.Join(d.path, name)}, nil
+	return commitFileEditor{FileEditor: file, path: path.Join(d.root, name)}, nil
 }
 
 func (d commitDir) OpenFile(ctx context.Context, name string, rev svn.Revnum) (delta.FileEditor, error) {
@@ -335,7 +338,7 @@ func (d commitDir) OpenFile(ctx context.Context, name string, rev svn.Revnum) (d
 	if err != nil || file == nil {
 		return nil, editError(err)
 	}
-	return commitFileEditor{FileEditor: file, path: path.Join(d.path, name)}, nil
+	return commitFileEditor{FileEditor: file, path: path.Join(d.root, name)}, nil
 }
 
 func (d commitDir) DeleteEntry(ctx context.Context, name string, rev svn.Revnum) error {
