@@ -424,8 +424,10 @@ func (p *hooksEnvParser) applyLine(rawLine string) error {
 		p.flush()
 		return nil
 	}
-	// Non-blank indented continuation lines take precedence over #/; comment prefixes.
-	if (rawLine[0] == ' ' || rawLine[0] == '\t') && p.hasValue {
+	// Non-blank indented continuation lines take precedence over #/; comment
+	// prefixes, matching libsvn_subr/config_file.c's svn_ctype_isspace check
+	// (' ', '\t', '\v', '\f').
+	if (rawLine[0] == ' ' || rawLine[0] == '\t' || rawLine[0] == '\v' || rawLine[0] == '\f') && p.hasValue {
 		p.valBuf = append(p.valBuf, ' ')
 		p.valBuf = append(p.valBuf, line...)
 		return nil
