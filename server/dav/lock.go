@@ -132,29 +132,39 @@ func (q *request) lockRequest() error {
 	return q.lock(old)
 }
 
-const (
-	canonicalOptionsHeader = "X-Svn-Options"
-	davOptionSeparators    = " \t\r\n,"
-)
+const canonicalOptionsHeader = "X-Svn-Options"
 
-// hasDAVOption reports whether any X-SVN-Options header line contains want as a
-// whitespace- or comma-delimited token, matching Apache httpd ap_find_token.
-// Using the pre-canonicalized MIME header key avoids per-call string allocation
-// inside textproto.CanonicalMIMEHeaderKey.
+// isHTTPTokenChar reports whether b is an RFC 9110 §5.6.2 tchar, matching
+// Apache httpd's !T_HTTP_TOKEN_STOP table in server/gen_test_char.c used by
+// ap_find_token.
+func isHTTPTokenChar(b byte) bool {
+	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	default:
+		return false
+	}
+}
+
+// hasDAVOption reports whether any X-SVN-Options header line contains want as an
+// RFC 9110 HTTP token (delimited by any non-tchar byte such as whitespace,
+// comma, or semicolon), matching Apache httpd ap_find_token. Using the
+// pre-canonicalized MIME header key avoids per-call string allocation inside
+// textproto.CanonicalMIMEHeaderKey.
 func hasDAVOption(h http.Header, want string) bool {
 	for _, line := range h.Values(canonicalOptionsHeader) {
-		for {
-			line = strings.TrimLeft(line, davOptionSeparators)
-			if line == "" {
-				break
+		for i := 0; i < len(line); {
+			for i < len(line) && !isHTTPTokenChar(line[i]) {
+				i++
 			}
-			token := line
-			if idx := strings.IndexAny(line, davOptionSeparators); idx >= 0 {
-				token, line = line[:idx], line[idx+1:]
-			} else {
-				line = ""
+			start := i
+			for i < len(line) && isHTTPTokenChar(line[i]) {
+				i++
 			}
-			if strings.EqualFold(token, want) {
+			if start < i && strings.EqualFold(line[start:i], want) {
 				return true
 			}
 		}

@@ -46,6 +46,15 @@ func TestHasDAVOptionMultiHeaderAndExactTokenMatching(t *testing.T) {
 	if !hasDAVOption(h, davOptionKeepLocks) {
 		t.Fatal("expected case-insensitive token match for 'keep-locks'")
 	}
+
+	// Punctuation delimiters (such as ';') are non-tchar HTTP token boundaries
+	// per Apache httpd ap_find_token / T_HTTP_TOKEN_STOP.
+	punct := make(http.Header)
+	punct.Add(davxml.Options, "keep-locks;no-merge-response")
+	if !hasDAVOption(punct, davOptionKeepLocks) || !hasDAVOption(punct, davOptionNoMergeResponse) {
+		t.Fatal("expected semicolon-delimited X-SVN-Options to match both keep-locks and no-merge-response")
+	}
+
 	if allocs := testing.AllocsPerRun(50, func() {
 		if !hasDAVOption(h, davOptionKeepLocks) {
 			t.Fatal("expected match")
@@ -105,6 +114,21 @@ func TestPutWildcardMD5HeadersAndWriteFileRevisionClosesDelta(t *testing.T) {
 	h.ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("PUT malformed result MD5 status = %d, want 400", badRec.Code)
+	}
+	openTxn, err := repo.OpenTxn(ctx, txnName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openRoot, err := openTxn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var beforeWildcard bytes.Buffer
+	if err = openRoot.FileContents(ctx, "/file.txt", &beforeWildcard); err != nil {
+		t.Fatal(err)
+	}
+	if beforeWildcard.String() != "v1\n" {
+		t.Fatalf("txn /file.txt mutated after rejected PUT: got %q, want %q", beforeWildcard.String(), "v1\n")
 	}
 
 	// 2. All-zero 32-hex MD5 is accepted as Subversion's wildcard checksum sentinel

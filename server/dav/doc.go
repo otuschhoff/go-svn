@@ -20,7 +20,8 @@
 //     with base/result MD5 verification, honoring Subversion's 32-zero-hex
 //     wildcard digest sentinel), MKCOL, COPY, DELETE, atomic PROPPATCH with
 //     detached rollback, MERGE commit publication, and LOCK/UNLOCK (matching
-//     Apache httpd ap_find_token across all X-SVN-Options header lines).
+//     Apache httpd ap_find_token HTTP token boundaries across all
+//     X-SVN-Options header lines).
 //
 // # Streaming, Pooling, and Security Invariants
 //
