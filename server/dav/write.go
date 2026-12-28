@@ -347,11 +347,15 @@ func (q *request) target(raw string) (resource, error) {
 }
 
 func (q *request) created() {
-	scheme := "http"
-	if q.r.TLS != nil {
-		scheme = "https"
+	rel := q.root + "/!svn/" + q.kind + "/" + uri(strings.TrimSuffix(q.id+"/"+q.name, "/"))
+	if validHTTPRequestHost(q.r.Host) {
+		scheme := "http"
+		if q.r.TLS != nil {
+			scheme = "https"
+		}
+		rel = scheme + "://" + q.r.Host + rel
 	}
-	q.w.Header().Set("Location", scheme+"://"+q.r.Host+q.root+"/!svn/"+q.kind+"/"+uri(strings.TrimSuffix(q.id+"/"+q.name, "/")))
+	q.w.Header().Set(headerLocation, rel)
 	q.w.WriteHeader(http.StatusCreated)
 }
 

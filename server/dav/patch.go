@@ -210,7 +210,7 @@ func (x *element) change(set bool) (propChange, error) {
 	// Reject both empty/unsafe property names and smuggled __svn_colon__ names
 	// (e.g. <C:svn__svn_colon__1bad> -> "svn:1bad") whose WireName local part
 	// ("1bad") would emit invalid <S:1bad/> XML in 207 Multi-Status responses.
-	if !safePropTag(c.name) || !safePropTag(davxml.WireName(c.name).Local) {
+	if !davxml.ValidPropertyTag(c.name) || !davxml.ValidPropertyTag(davxml.WireName(c.name).Local) {
 		return c, svn.ErrIncorrectParams
 	}
 	var e error

@@ -8,6 +8,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"maps"
 	"net/http"
@@ -258,13 +259,6 @@ func encoded(v []byte, prefix string) (string, string) {
 	return "", text
 }
 
-// safePropTag reports whether local can be serialized as a DAV XML property
-// element within davxml.MaxPropertyTagRawBytes (256 KiB) and
-// davxml.MaxPropertyDecoderTagBytes (2 MiB expanded).
-func safePropTag(local string) bool {
-	return davxml.ValidPropertyTag(local)
-}
-
 // mod_dav_svn/liveprops.c:87-115, between mod_dav's resource type and lock properties.
 var liveOrder = [...]string{ //nolint:gochecknoglobals // immutable DAV live-property ordering table
 	"resourcetype", "getcontentlength", "getcontenttype", "getetag", "creationdate", "getlastmodified",
@@ -345,12 +339,8 @@ func (pc *propCollector) vendor(k, v string) { pc.add(davxml.DAVSVN, k, "", v) }
 
 // Keep duplicate getcontenttype values for allprop: httpd also contributes the public MIME mapping.
 func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent, error) {
-	pc := &propCollector{
-		f:         f,
-		seen:      make(map[xml.Name]bool),
-		hrefURI:   q.root + "/!svn/" + q.kind,
-		wantsLock: f.wantsProp(davxml.DAV, "lockdiscovery"),
-	}
+	pc := acquirePropCollector(f, q.root+"/!svn/"+q.kind, f.wantsProp(davxml.DAV, "lockdiscovery"))
+	defer releasePropCollector(pc)
 	bln := fmt.Sprintf("%s/!svn/bln/%d", q.root, q.rev)
 	if err := q.collectResourceProps(pc, name, bln); err != nil {
 		return nil, err
@@ -362,7 +352,9 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 		return nil, err
 	}
 	pc.writeXML(b)
-	return pc.children, nil
+	children := pc.children
+	pc.children = nil
+	return children, nil
 }
 
 func (q *request) collectResourceProps(pc *propCollector, name, bln string) error {
@@ -471,17 +463,46 @@ func (q *request) loadTxnPropNode(pc *propCollector, name string) error {
 	}
 	pc.d = &svn.Dirent{Kind: kind, CreatedRev: cr, Size: -1}
 	if kind == svn.NodeFile {
-		md, sha := md5.New(), sha1.New()
-		var n byteCount
-		if err = q.tree.FileContents(q.ctx, p, io.MultiWriter(md, sha, &n)); err != nil {
+		if err = q.measureAndHashTxnFile(pc, p); err != nil {
 			return err
 		}
-		pc.d.Size = int64(n)
-		pc.vendor("md5-checksum", hex.EncodeToString(md.Sum(nil)))
-		pc.vendor("sha1-checksum", hex.EncodeToString(sha.Sum(nil)))
 	}
 	pc.props, err = q.tree.NodeProps(q.ctx, p)
 	return err
+}
+
+func (q *request) measureAndHashTxnFile(pc *propCollector, p string) error {
+	wantLen := pc.f.wantsProp(davxml.DAV, "getcontentlength")
+	wantMD5 := pc.f.wantsProp(davxml.DAVSVN, "md5-checksum")
+	wantSHA1 := pc.f.wantsProp(davxml.DAVSVN, "sha1-checksum")
+	if !wantLen && !wantMD5 && !wantSHA1 {
+		return nil
+	}
+	var n byteCount
+	writers := make([]io.Writer, 0, 3)
+	writers = append(writers, &n)
+	var md, sha hash.Hash
+	if wantMD5 {
+		md = md5.New()
+		writers = append(writers, md)
+	}
+	if wantSHA1 {
+		sha = sha1.New()
+		writers = append(writers, sha)
+	}
+	if err := q.tree.FileContents(q.ctx, p, io.MultiWriter(writers...)); err != nil {
+		return err
+	}
+	pc.d.Size = int64(n)
+	if md != nil {
+		var mdBuf [md5.Size]byte
+		pc.vendor("md5-checksum", hex.EncodeToString(md.Sum(mdBuf[:0])))
+	}
+	if sha != nil {
+		var shaBuf [sha1.Size]byte
+		pc.vendor("sha1-checksum", hex.EncodeToString(sha.Sum(shaBuf[:0])))
+	}
+	return nil
 }
 
 func (q *request) resolveNodeHrefAndMeta(pc *propCollector, name string) error {
@@ -606,7 +627,7 @@ func (q *request) collectDeadAndCommonProps(pc *propCollector) error {
 		if !pc.f.wantsProp(wire.Space, wire.Local) {
 			continue
 		}
-		if !safePropTag(wire.Local) {
+		if !davxml.ValidPropertyTag(wire.Local) {
 			return davError{http.StatusInternalServerError, "Stored property name exceeds DAV XML tag limit."}
 		}
 		a, v := encoded(pc.props[k], "V:")
@@ -675,12 +696,20 @@ func (pc *propCollector) writeXML(b *bytes.Buffer) {
 	}
 	pc.writeMissingProps(b)
 	b.WriteString(">\n" + href(pc.hrefURI) + "\n")
-	for _, s := range [2]struct{ props, status string }{{pc.ok.String(), "200 OK"}, {pc.missing.String(), "404 Not Found"}} {
-		if s.props != "" {
-			fmt.Fprintf(b, "<D:propstat>\n<D:prop>\n%s</D:prop>\n<D:status>HTTP/1.1 %s</D:status>\n</D:propstat>\n", s.props, s.status)
-		}
-	}
+	writePropstatBlock(b, &pc.ok, "200 OK")
+	writePropstatBlock(b, &pc.missing, "404 Not Found")
 	b.WriteString("</D:response>\n")
+}
+
+func writePropstatBlock(b *bytes.Buffer, body *strings.Builder, status string) {
+	if body.Len() == 0 {
+		return
+	}
+	b.WriteString("<D:propstat>\n<D:prop>\n")
+	b.WriteString(body.String())
+	b.WriteString("</D:prop>\n<D:status>HTTP/1.1 ")
+	b.WriteString(status)
+	b.WriteString("</D:status>\n</D:propstat>\n")
 }
 
 func (pc *propCollector) writeMissingProps(b *bytes.Buffer) {
@@ -690,7 +719,7 @@ func (pc *propCollector) writeMissingProps(b *bytes.Buffer) {
 	spaces := make(map[string]int)
 	for _, el := range pc.f.Prop.Items {
 		n := el.XMLName
-		if pc.seen[n] || !safePropTag(n.Local) {
+		if pc.seen[n] || !davxml.ValidPropertyTag(n.Local) {
 			continue
 		}
 		if n.Space == "" {

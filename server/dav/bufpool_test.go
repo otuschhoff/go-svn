@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/internal/spillbuf"
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -61,24 +62,24 @@ func TestReportWriterPoolSafePropTagEscapeAndPutPool(t *testing.T) {
 	}
 
 	for _, valid := range []string{"eol-style", "custom:prop:sub", "_under-score.1", "über"} {
-		if !safePropTag(valid) {
-			t.Fatalf("expected safePropTag(%q) = true", valid)
+		if !davxml.ValidPropertyTag(valid) {
+			t.Fatalf("expected ValidPropertyTag(%q) = true", valid)
 		}
 	}
 	for _, invalid := range []string{"", "1leading-digit", "-leading-dash", "bad<tag>", "bad space", "a/b"} {
-		if safePropTag(invalid) {
-			t.Fatalf("expected safePropTag(%q) = false", invalid)
+		if davxml.ValidPropertyTag(invalid) {
+			t.Fatalf("expected ValidPropertyTag(%q) = false", invalid)
 		}
 	}
 	if allocs := testing.AllocsPerRun(50, func() {
-		if !safePropTag("svn:mergeinfo") {
+		if !davxml.ValidPropertyTag("svn:mergeinfo") {
 			t.Fatal("unexpected false")
 		}
 		if got := escape("trunk/pkg/main.go"); got != "trunk/pkg/main.go" {
 			t.Fatal(got)
 		}
 	}); allocs != 0 {
-		t.Fatalf("expected 0 allocs/op for ASCII safePropTag + escape, got %v", allocs)
+		t.Fatalf("expected 0 allocs/op for ASCII ValidPropertyTag + escape, got %v", allocs)
 	}
 
 	for _, sample := range []string{"plain/path", "a&b<c>d'e\"f", "line1\nline2\t\r", "ctrl\x01char", "über & <tag>"} {

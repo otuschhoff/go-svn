@@ -1,4 +1,3 @@
-// Package dav serves Subversion HTTPv1 and HTTPv2 reads, locks and commits.
 package dav
 
 import (

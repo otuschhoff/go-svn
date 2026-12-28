@@ -1,8 +1,10 @@
 package dav
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -53,7 +55,7 @@ func (q *request) put(p string, kind svn.NodeKind) error {
 	}
 	out := spillbuf.Buffer{Pattern: spillPatternPut}
 	defer func() { _ = out.Close() }()
-	sum, err := stagePutPayload(q.r.Body, diff, source, &out)
+	sum, err := stagePutPayload(q.ctx, q.r.Body, diff, source, &out)
 	if err != nil {
 		return err
 	}
@@ -122,9 +124,27 @@ func (q *request) readBase(buf *spillbuf.Buffer, p string, kind svn.NodeKind, ch
 	return source, nil
 }
 
-func stagePutPayload(body io.Reader, diff bool, source io.ReadSeeker, out io.Writer) (string, error) {
+type ctxReader struct {
+	ctx context.Context //nolint:containedctx // short-lived adapter checking ctx.Err() per PUT body read
+	r   io.Reader
+}
+
+func (cr ctxReader) Read(p []byte) (int, error) {
+	if cr.ctx != nil {
+		if err := cr.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	return cr.r.Read(p)
+}
+
+func stagePutPayload(ctx context.Context, body io.Reader, diff bool, source io.ReadSeeker, out io.Writer) (string, error) {
+	if body == nil {
+		body = http.NoBody
+	}
+	guarded := ctxReader{ctx: ctx, r: body}
 	if diff {
-		windows, err := delta.NewSvndiffReader(body)
+		windows, err := delta.NewSvndiffReader(guarded)
 		if err != nil {
 			return "", err
 		}
@@ -135,8 +155,25 @@ func stagePutPayload(body io.Reader, diff bool, source io.ReadSeeker, out io.Wri
 		return digest.Hex(), nil
 	}
 	h := md5.New()
-	if _, err := io.Copy(io.MultiWriter(out, h), body); err != nil {
-		return "", fmt.Errorf("stage put body: %w", err)
+	chunk := acquireCopyBuf()
+	defer releaseCopyBuf(chunk)
+	for {
+		n, readErr := guarded.Read(chunk[:])
+		if n > 0 {
+			if _, writeErr := out.Write(chunk[:n]); writeErr != nil {
+				return "", fmt.Errorf("stage put body: %w", writeErr)
+			}
+			_, _ = h.Write(chunk[:n])
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			if _, isMaxBytes := errors.AsType[*http.MaxBytesError](readErr); isMaxBytes || errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+				return "", readErr
+			}
+			return "", fmt.Errorf("stage put body: %w", readErr)
+		}
 	}
 	var mdSum [md5.Size]byte
 	return hex.EncodeToString(h.Sum(mdSum[:0])), nil

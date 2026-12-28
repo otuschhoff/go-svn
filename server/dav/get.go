@@ -32,6 +32,24 @@ const (
 	// an exact Content-Length; larger directories stream through a pooled 32 KiB
 	// writer to keep per-request memory O(1) in directory size.
 	maxBufferedDirEntries = 64
+
+	htmlUTF8Type          = "text/html; charset=UTF-8"
+	plainXMLType          = "text/xml"
+	plainTextType         = "text/plain"
+	headerIfNoneMatch     = "If-None-Match"
+	headerETag            = "ETag"
+	headerCacheControl    = "Cache-Control"
+	headerLastModified    = "Last-Modified"
+	headerAcceptRanges    = "Accept-Ranges"
+	headerLocation        = "Location"
+	weakETagPrefix        = "W/"
+	maxHostHeaderBytes    = 1024
+	minIPv6HostLiteralLen = 2  // "::"
+	maxIPv6HostLiteralLen = 45 // "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"
+	ipv6GroupCount        = 8
+	maxIPv6HexDigits      = 4
+	ipv4OctetCount        = 4
+	maxIPv4Octet          = 255
 )
 
 var errDAVStreamPanic = errors.New("dav: stream panic")
@@ -119,9 +137,9 @@ func (q *request) sendDelta(base resource, w delta.WindowHandler) error {
 
 func (q *request) indexType() string {
 	if q.indexXSLT != "" {
-		return "text/xml"
+		return plainXMLType
 	}
-	return "text/html; charset=UTF-8"
+	return htmlUTF8Type
 }
 
 // repos.c: emit_collection_head.
@@ -182,11 +200,14 @@ func (h *Handler) parentIndex(w http.ResponseWriter, r *http.Request) {
 		h.sendHTML(w, r, http.StatusInternalServerError, "")
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=UTF-8")
-	if r.Method == "HEAD" {
+	w.Header().Set(httpHeaderContentType, htmlUTF8Type)
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
 		return
 	}
-	fmt.Fprint(w, "<html><head><title>Collection of Repositories</title></head>\n<body>\n <h2>Collection of Repositories</h2>\n <ul>\n")
+	bw := acquireReportWriter(w)
+	defer releaseReportWriter(bw)
+	_, _ = bw.WriteString("<html><head><title>Collection of Repositories</title></head>\n<body>\n <h2>Collection of Repositories</h2>\n <ul>\n")
 	ctx := r.Context()
 	diskRules, diskRulesFailed := h.preloadParentAuthz(ctx, user)
 	for _, d := range dirs {
@@ -201,9 +222,10 @@ func (h *Handler) parentIndex(w http.ResponseWriter, r *http.Request) {
 		if !isDirOrSymlinkDir(dir, d) || diskRulesFailed || !h.parentEntryAllowed(ctx, dir, name, user, diskRules) {
 			continue
 		}
-		fmt.Fprintf(w, "  <li><a href=\"%s/\">%s/</a></li>\n", escape(uri(name)), escape(name))
+		_, _ = fmt.Fprintf(bw, "  <li><a href=\"%s/\">%s/</a></li>\n", escape(uri(name)), escape(name))
 	}
-	fmt.Fprint(w, " </ul>\n</body></html>")
+	_, _ = bw.WriteString(" </ul>\n</body></html>")
+	_ = bw.Flush()
 }
 
 func (h *Handler) preloadParentAuthz(ctx context.Context, user string) (*authz.Authz, bool) {
@@ -253,19 +275,217 @@ func redirectDir(w http.ResponseWriter, r *http.Request) {
 		Path:     cleaned,
 		RawQuery: r.URL.RawQuery,
 	}
-	if r.Host != "" {
+	host := ""
+	if validHTTPRequestHost(r.Host) {
+		host = r.Host
 		target.Scheme = "http"
 		if r.TLS != nil {
 			target.Scheme = "https"
 		}
-		target.Host = r.Host
+		target.Host = host
 	}
 	loc := target.String()
-	if !isValidRedirect(loc, r.Host) {
+	if !isValidRedirect(loc, host) {
 		http.NotFound(w, r)
 		return
 	}
 	http.Redirect(w, r, loc, http.StatusMovedPermanently)
+}
+
+// validHTTPRequestHost validates r.Host as an RFC 3986 §3.2.2 host [ ":" port ]
+// authority (without userinfo, zone identifiers, slashes, queries, fragments,
+// whitespace, or control bytes) with zero heap allocations.
+func validHTTPRequestHost(host string) bool {
+	if host == "" || len(host) > maxHostHeaderBytes {
+		return false
+	}
+	if strings.HasPrefix(host, "[") {
+		closeIdx := strings.IndexByte(host, ']')
+		if closeIdx <= 1 || !validIPv6Literal(host[1:closeIdx]) {
+			return false
+		}
+		rest := host[closeIdx+1:]
+		return rest == "" || (rest[0] == ':' && validDecimalPort(rest[1:]))
+	}
+	regName, port, hasColon := strings.Cut(host, ":")
+	if regName == "" || (hasColon && !validDecimalPort(port)) {
+		return false
+	}
+	for i := range len(regName) {
+		b := regName[i]
+		if b <= ' ' || b >= 0x7f || strings.IndexByte("/\\@?#[]\"<>^`{|}%", b) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func validDecimalPort(port string) bool {
+	for i := range len(port) {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validIPv6Literal(s string) bool {
+	if len(s) < minIPv6HostLiteralLen || len(s) > maxIPv6HostLiteralLen {
+		return false
+	}
+	head, tail, compressed := strings.Cut(s, "::")
+	if !compressed {
+		groups, ok := countIPv6Groups(s, true)
+		return ok && groups == ipv6GroupCount
+	}
+	if strings.Contains(tail, "::") {
+		return false
+	}
+	headGroups, ok := countIPv6Groups(head, false)
+	if !ok {
+		return false
+	}
+	tailGroups, ok := countIPv6Groups(tail, tail != "")
+	return ok && headGroups+tailGroups < ipv6GroupCount
+}
+
+func countIPv6Groups(part string, allowIPv4 bool) (int, bool) {
+	if part == "" {
+		return 0, true
+	}
+	groups := 0
+	for len(part) > 0 {
+		tok, rest, hasMore := strings.Cut(part, ":")
+		if tok == "" || (hasMore && rest == "") {
+			return 0, false
+		}
+		if !hasMore && allowIPv4 && strings.IndexByte(tok, '.') >= 0 {
+			if !validIPv4Dotted(tok) || groups+2 > ipv6GroupCount {
+				return 0, false
+			}
+			return groups + 2, true
+		}
+		if !validIPv6HexToken(tok) || groups+1 > ipv6GroupCount {
+			return 0, false
+		}
+		groups++
+		part = rest
+	}
+	return groups, true
+}
+
+func validIPv6HexToken(tok string) bool {
+	if len(tok) == 0 || len(tok) > maxIPv6HexDigits {
+		return false
+	}
+	for i := range len(tok) {
+		b := tok[i]
+		if (b < '0' || b > '9') && (b < 'a' || b > 'f') && (b < 'A' || b > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func validIPv4Dotted(s string) bool {
+	for idx := range ipv4OctetCount {
+		tok := s
+		if idx < ipv4OctetCount-1 {
+			var ok bool
+			tok, s, ok = strings.Cut(s, ".")
+			if !ok {
+				return false
+			}
+		} else if strings.IndexByte(tok, '.') >= 0 {
+			return false
+		}
+		if len(tok) == 0 || len(tok) > 3 || (len(tok) > 1 && tok[0] == '0') {
+			return false
+		}
+		val := 0
+		for i := range len(tok) {
+			if tok[i] < '0' || tok[i] > '9' {
+				return false
+			}
+			val = val*revnumBase + int(tok[i]-'0')
+		}
+		if val > maxIPv4Octet {
+			return false
+		}
+	}
+	return true
+}
+
+// ifNoneMatchMatches evaluates RFC 9110 §13.1.2 If-None-Match header values
+// using weak entity-tag comparison (RFC 9110 §8.8.3.2) and "*" wildcard
+// matching with zero heap allocations, preserving commas inside quoted ETags.
+func ifNoneMatchMatches(headerValues []string, currentETag string) bool {
+	currentOpaque := strings.TrimPrefix(currentETag, weakETagPrefix)
+	if len(headerValues) == 0 || currentOpaque == "" {
+		return false
+	}
+	for _, raw := range headerValues {
+		if matchIfNoneMatchField(raw, currentOpaque) {
+			return true
+		}
+	}
+	return false
+}
+
+func trimHTTPOWS(s string) string {
+	start := 0
+	for start < len(s) && (s[start] == ' ' || s[start] == '\t') {
+		start++
+	}
+	end := len(s)
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t') {
+		end--
+	}
+	return s[start:end]
+}
+
+func matchIfNoneMatchField(s, currentOpaque string) bool {
+	s = trimHTTPOWS(s)
+	if s == "*" {
+		return true
+	}
+	for s != "" {
+		if s[0] == ',' {
+			s = trimHTTPOWS(s[1:])
+			continue
+		}
+		candidate := strings.TrimPrefix(s, weakETagPrefix)
+		if strings.HasPrefix(candidate, currentOpaque) {
+			after := trimHTTPOWS(candidate[len(currentOpaque):])
+			if after == "" || after[0] == ',' {
+				return true
+			}
+		}
+		var ok bool
+		s, ok = skipEntityTagElement(candidate)
+		if !ok {
+			return false
+		}
+	}
+	return false
+}
+
+func skipEntityTagElement(candidate string) (string, bool) {
+	if candidate == "" || candidate[0] != '"' {
+		return "", false
+	}
+	closeQuote := strings.IndexByte(candidate[1:], '"')
+	if closeQuote < 0 {
+		return "", false
+	}
+	after := trimHTTPOWS(candidate[closeQuote+2:])
+	if after == "" {
+		return "", true
+	}
+	if after[0] != ',' {
+		return "", false
+	}
+	return trimHTTPOWS(after[1:]), true
 }
 
 // repos.c: set_headers, deliver and deliver_directory.
@@ -294,7 +514,7 @@ func (q *request) get() error {
 		return e
 	}
 	q.setNodeHeaders(d, peg != "")
-	if q.r.Header.Get("If-None-Match") == q.w.Header().Get("ETag") {
+	if ifNoneMatchMatches(q.r.Header.Values(headerIfNoneMatch), q.w.Header().Get(headerETag)) {
 		q.w.WriteHeader(http.StatusNotModified)
 		return nil
 	}
@@ -311,16 +531,16 @@ func (q *request) get() error {
 
 func (q *request) setNodeHeaders(d *svn.Dirent, pegged bool) {
 	h := q.w.Header()
-	h.Set("Cache-Control", cacheControlDynamic)
+	h.Set(headerCacheControl, cacheControlDynamic)
 	// mod_dav_svn/repos.c:3199-3217: listings include dynamic, authz-filtered data.
 	if d.Kind == svn.NodeFile && (q.kind != "" || pegged) {
-		h.Set("Cache-Control", cacheControlImmutable)
+		h.Set(headerCacheControl, cacheControlImmutable)
 	}
 	if q.kind == "" && !d.Time.IsZero() {
-		h.Set("Last-Modified", d.Time.UTC().Format(http.TimeFormat))
+		h.Set(headerLastModified, d.Time.UTC().Format(http.TimeFormat))
 	}
-	h.Set("ETag", etag(d, q.name))
-	h.Set("Accept-Ranges", "bytes")
+	h.Set(headerETag, etag(d, q.name))
+	h.Set(headerAcceptRanges, "bytes")
 }
 
 // redirectRevision sends the client to the path the node had in the older revision r.
@@ -501,16 +721,16 @@ func (q *request) contentType(props svn.Props, svnClient bool) string {
 		typ = mappedType(q.name)
 	}
 	if typ == "" || strings.ContainsAny(typ, "\x00\r\n") {
-		typ = "text/plain"
+		typ = plainTextType
 	}
 	return typ
 }
 
 func (q *request) getFile(d *svn.Dirent, props svn.Props, expand bool) error {
 	h := q.w.Header()
-	isSVNClient := strings.HasPrefix(q.r.UserAgent(), "SVN/")
+	isSVNClient := strings.HasPrefix(q.r.UserAgent(), svnUserAgentPrefix)
 	typ := q.contentType(props, isSVNClient)
-	h.Set("Content-Type", typ)
+	h.Set(httpHeaderContentType, typ)
 	if !isSVNClient {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Content-Security-Policy", "sandbox")
@@ -518,26 +738,30 @@ func (q *request) getFile(d *svn.Dirent, props svn.Props, expand bool) error {
 	if spec := string(props[subst.Keywords]); spec != "" && expand {
 		return q.getExpanded(d, spec)
 	}
-	h.Set("Content-Length", strconv.FormatInt(d.Size, 10))
-	if q.r.Method == "HEAD" {
+	h.Set(httpHeaderContentLength, strconv.FormatInt(d.Size, 10))
+	if q.r.Method == http.MethodHead {
 		return nil
 	}
 	if strings.HasPrefix(typ, "text/") {
-		h.Set("Vary", "Accept-Encoding")
+		h.Set(httpHeaderVary, httpEncodingAccept)
 	}
 	_, _, e := q.GetFile(q.ctx, q.name, q.rev, q, false)
 	return e
 }
 
 func (q *request) getExpanded(d *svn.Dirent, spec string) error {
-	if q.r.Method == "HEAD" {
+	if q.r.Method == http.MethodHead {
 		return nil
 	}
 	scheme := "http"
 	if q.r.TLS != nil {
 		scheme = "https"
 	}
-	root := scheme + "://" + q.r.Host + q.root
+	host := "localhost"
+	if validHTTPRequestHost(q.r.Host) {
+		host = q.r.Host
+	}
+	root := scheme + "://" + host + q.root
 	values := subst.ParseKeywords(spec, subst.KeywordContext{Author: d.LastAuthor, Basename: path.Base(q.name), Date: d.Time, Path: q.name, Revision: d.CreatedRev, RootURL: root, URL: root + "/" + uri(q.name)})
 	src := q.fulltext(q.resource)
 	defer func() { _ = src.Close() }()
