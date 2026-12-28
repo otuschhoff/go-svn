@@ -40,7 +40,8 @@ type htpasswdEntry struct {
 // Apache htpasswd payload, matching mod_authn_file.c:authn_file_check_password:
 // blank/comment lines are skipped, optional trailing ":comment" fields after
 // the hash are ignored via ap_getword(&rpw, ':'), and duplicate lines for an
-// already-seen user are ignored so a disabled leading entry ("user:!") cannot
+// already-seen user are ignored — including leading username-only lines without
+// a colon — so a disabled or malformed leading entry ("user" or "user:!") cannot
 // be bypassed by a stale entry lower in the file.
 func forEachHTPasswdLine(data string, visit func(name, value string)) {
 	var seen map[string]struct{}
@@ -50,7 +51,7 @@ func forEachHTPasswdLine(data string, visit func(name, value string)) {
 			continue
 		}
 		name, rest, ok := strings.Cut(trimmed, ":")
-		if !ok || !isValidHTPasswdUsername(name) {
+		if !isValidHTPasswdUsername(name) {
 			continue
 		}
 		if _, dup := seen[name]; dup {
@@ -60,6 +61,11 @@ func forEachHTPasswdLine(data string, visit func(name, value string)) {
 			seen = make(map[string]struct{})
 		}
 		seen[name] = struct{}{}
+		if !ok {
+			// mod_authn_file.c:87-96 stops at the first matching username even
+			// without a colon; keep the user recorded in seen without visiting.
+			continue
+		}
 		hashField, _, _ := strings.Cut(rest, ":")
 		visit(name, hashField)
 	}

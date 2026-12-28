@@ -144,6 +144,10 @@ func TestHTPasswdModAuthnFileConformityAndHardening(t *testing.T) {
 		"dup:" + string(bcryptSecond),
 		"disabled:!locked",
 		"disabled:" + string(bcryptSecond),
+		"nocolon",
+		"nocolon:" + shaFixture,
+		"emptyhash:",
+		"emptyhash:" + shaFixture,
 		"gecos-sha:" + shaFixture + ":Alice Smith:extra",
 		"gecos-apr1:$apr1$Salt1234$" + string(apr1[:]) + ":APR1 Comment",
 		"bad-bcrypt:$2y$99$invalidcostandlength",
@@ -162,6 +166,12 @@ func TestHTPasswdModAuthnFileConformityAndHardening(t *testing.T) {
 	if verify("disabled", "second-pw") {
 		t.Fatal("later entry must not re-enable disabled leading entry")
 	}
+	if verify("nocolon", "password") {
+		t.Fatal("later entry must not authenticate after leading username-only line without colon")
+	}
+	if verify("emptyhash", "password") {
+		t.Fatal("later entry must not authenticate after leading empty-hash line")
+	}
 	if !verify("gecos-sha", "password") {
 		t.Fatal("trailing :comment field broke {SHA} verification")
 	}
@@ -177,10 +187,13 @@ func TestHTPasswdModAuthnFileConformityAndHardening(t *testing.T) {
 		}
 	}
 
-	// SHAFile also honors first-entry-wins and trailing :comment fields.
-	shaVerify := SHAFile("locked:*\nlocked:" + shaFixture + "\nok:" + shaFixture + ":comment\n")
+	// SHAFile also honors first-entry-wins (including username-only lines) and trailing :comment fields.
+	shaVerify := SHAFile("locked:*\nlocked:" + shaFixture + "\nnocolon\nnocolon:" + shaFixture + "\nok:" + shaFixture + ":comment\n")
 	if shaVerify("locked", "password") {
 		t.Fatal("SHAFile allowed second entry to bypass disabled leading entry")
+	}
+	if shaVerify("nocolon", "password") {
+		t.Fatal("SHAFile allowed second entry to bypass leading username-only line without colon")
 	}
 	if !shaVerify("ok", "password") {
 		t.Fatal("SHAFile rejected valid {SHA} entry with trailing :comment")
