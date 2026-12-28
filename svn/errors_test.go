@@ -312,6 +312,56 @@ func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 		t.Fatalf("Trace(closure branching cycle) = %v, want ErrWCLocked", traced)
 	}
 
+	// Wide closure children (260 distinct closureWrapErr siblings) beneath a
+	// closure-valued multi-error ancestor must not exhaust a shared budget and
+	// hide the trailing sibling.
+	wideClosures := make([]error, wideCount)
+	for i := range wideCount - 1 {
+		wideClosures[i] = makeClosureWrap(errors.New("plain"))
+	}
+	wideClosures[len(wideClosures)-1] = makeClosureWrap(NewError(ErrWCLocked, "late-closure-sibling"))
+	wideClosureAncestor := closureMultiErr(func() []error { return wideClosures })
+	if code, ok := ErrorCode(wideClosureAncestor); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(closureMultiErr with 260 closureWrapErr children) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+	if traced := Trace(wideClosureAncestor); !errors.Is(traced, ErrWCLocked) {
+		t.Fatalf("Trace(closureMultiErr with 260 closureWrapErr children) = %v, want ErrWCLocked", traced)
+	}
+
+	// A closure-valued ancestor containing a cyclic closure child followed by a
+	// valid closure sibling must terminate cleanly and still reach the sibling.
+	cyclicUnderClosure := closureMultiErr(func() []error {
+		return []error{cyclicClosure, makeClosureWrap(NewError(ErrWCLocked, "after-cyclic-child"))}
+	})
+	if code, ok := ErrorCode(cyclicUnderClosure); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(closureMultiErr with cyclic + valid child) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+	if traced := Trace(cyclicUnderClosure); !errors.Is(traced, ErrWCLocked) {
+		t.Fatalf("Trace(closureMultiErr with cyclic + valid child) = %v, want ErrWCLocked", traced)
+	}
+
+	// Same cases nested inside a keyable errors.Join or closureWrapErr ancestor.
+	nestedWideClosure := errors.Join(errors.New("first"), wideClosureAncestor)
+	if code, ok := ErrorCode(nestedWideClosure); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(Join(plain, wideClosureAncestor)) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+	wrappedWideJoin := makeClosureWrap(errors.Join(wideClosures...))
+	if code, ok := ErrorCode(wrappedWideJoin); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(closureWrap(Join(260 closures))) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+
+	// Closure returning a fresh errors.Join cycle on every Unwrap() call must
+	// still terminate cleanly and reach a trailing sibling.
+	var freshJoinCycle closureWrapErr
+	freshJoinCycle = func() error { return errors.Join(freshJoinCycle, freshJoinCycle) }
+	freshJoinCycleJoined := errors.Join(freshJoinCycle, NewError(ErrWCLocked, "after-fresh-join-cycle"))
+	if code, ok := ErrorCode(freshJoinCycleJoined); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(fresh-join closure cycle) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+	if traced := Trace(freshJoinCycleJoined); !errors.Is(traced, ErrWCLocked) {
+		t.Fatalf("Trace(fresh-join closure cycle) = %v, want ErrWCLocked", traced)
+	}
+
 	// 40-level diamond DAG of non-comparable multi-errors (2^40 paths without
 	// memoization) before a valid trailing sibling must finish in microseconds.
 	dag := errors.New("leaf")

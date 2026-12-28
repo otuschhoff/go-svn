@@ -176,11 +176,19 @@ func ErrorCode(err error) (Code, bool) {
 		return e, true
 	}
 	var state errorCodeWalkState
-	if code, ok := state.walk(err, 0, 0, nil); ok {
+	if code, ok := state.walk(err, 0, opaqueNone, nil); ok {
 		return code, true
 	}
 	return state.bareCode, state.foundBare
 }
+
+type opaquePhase uint8
+
+const (
+	opaqueNone opaquePhase = iota
+	opaqueAncestor
+	opaqueBranched
+)
 
 type errorCodeWalkState struct {
 	bareCode         Code
@@ -244,26 +252,27 @@ func (s *errorCodeWalkState) markVisitedKey(key any, depth int) bool {
 // enterUnkeyable memoizes identifiable unkeyable/NaN errors by shallow bitwise
 // identity and minimum visited depth (preventing both cycles and exponential
 // DAG re-expansion while preserving shallower revisits). Errors containing
-// non-nil func closures cannot be compared by code pointer and instead use a
-// per-branch visit budget when branching.
-func (s *errorCodeWalkState) enterUnkeyable(err error, depth, branchDepth int, opaqueBudget *int) (*int, bool) {
+// non-nil func closures cannot be compared by code pointer; they defer
+// allocating a visit budget until after branching beneath an opaque ancestor so
+// independent sibling subtrees under a closure-valued ancestor do not exhaust
+// each other's budget while cyclic closure subtrees remain bounded.
+func (s *errorCodeWalkState) enterUnkeyable(err error, depth int, phase opaquePhase, opaqueBudget *int) (opaquePhase, *int, bool) {
 	rv := reflect.ValueOf(err)
 	if hash, identifiable := hashShallowValue(rv, 0); identifiable {
-		return opaqueBudget, s.recordUnkeyableVisit(rv, hash, depth)
+		return phase, opaqueBudget, s.recordUnkeyableVisit(rv, hash, depth)
 	}
-	_, isMulti := any(err).(interface{ Unwrap() []error })
-	if branchDepth == 0 && !isMulti {
-		return opaqueBudget, true
+	if phase != opaqueBranched {
+		return opaqueAncestor, opaqueBudget, true
 	}
 	if opaqueBudget == nil {
 		b := maxOpaqueClosureVisits
 		opaqueBudget = &b
 	}
 	if *opaqueBudget <= 0 {
-		return opaqueBudget, false
+		return phase, opaqueBudget, false
 	}
 	*opaqueBudget--
-	return opaqueBudget, true
+	return phase, opaqueBudget, true
 }
 
 func (s *errorCodeWalkState) recordUnkeyableVisit(rv reflect.Value, hash uint64, depth int) bool {
@@ -461,14 +470,14 @@ func sameShallowArray(a, b reflect.Value, depth int) bool {
 	return true
 }
 
-func (s *errorCodeWalkState) walk(err error, depth, branchDepth int, opaqueBudget *int) (Code, bool) {
+func (s *errorCodeWalkState) walk(err error, depth int, phase opaquePhase, opaqueBudget *int) (Code, bool) {
 	if depth >= maxErrorChainDepth || isNilError(err) {
 		return 0, false
 	}
 	key, keyable := errorVisitKey(err)
 	if !keyable {
 		var ok bool
-		opaqueBudget, ok = s.enterUnkeyable(err, depth, branchDepth, opaqueBudget)
+		phase, opaqueBudget, ok = s.enterUnkeyable(err, depth, phase, opaqueBudget)
 		if !ok {
 			return 0, false
 		}
@@ -478,22 +487,26 @@ func (s *errorCodeWalkState) walk(err error, depth, branchDepth int, opaqueBudge
 	if code, matched := matchErrorCodeNode(err, &s.bareCode, &s.foundBare); matched {
 		return code, true
 	}
-	return s.walkChildren(err, key, keyable, depth, branchDepth, opaqueBudget)
+	return s.walkChildren(err, key, keyable, depth, phase, opaqueBudget)
 }
 
-func (s *errorCodeWalkState) walkChildren(err error, key any, keyable bool, depth, branchDepth int, opaqueBudget *int) (Code, bool) {
+func (s *errorCodeWalkState) walkChildren(err error, key any, keyable bool, depth int, phase opaquePhase, opaqueBudget *int) (Code, bool) {
 	switch u := any(err).(type) {
 	case interface{ Unwrap() error }:
 		if keyable && depth > 0 && s.visited == nil {
 			s.markVisitedKey(key, depth)
 		}
-		return s.walk(u.Unwrap(), depth+1, branchDepth, opaqueBudget)
+		return s.walk(u.Unwrap(), depth+1, phase, opaqueBudget)
 	case interface{ Unwrap() []error }:
 		if keyable && s.visited == nil {
 			s.markVisitedKey(key, depth)
 		}
+		childPhase := phase
+		if childPhase == opaqueAncestor {
+			childPhase = opaqueBranched
+		}
 		for _, child := range u.Unwrap() {
-			if code, matched := s.walk(child, depth+1, branchDepth+1, opaqueBudget); matched {
+			if code, matched := s.walk(child, depth+1, childPhase, opaqueBudget); matched {
 				return code, true
 			}
 		}
