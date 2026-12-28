@@ -115,29 +115,46 @@ func TestCommitEditorWildcardZeroChecksumsAndNilBatons(t *testing.T) {
 	}
 
 	// CommitEditor DirEditor/FileEditor ChangeProp enforces libsvn_repos validate_prop:
-	// non-regular svn:wc:*/svn:entry:* -> ErrReposBadArgs, invalid UTF-8 svn:* -> ErrBadPropertyValue,
-	// malformed svn:mergeinfo -> ErrMergeinfoParseError, while custom binary/CRLF props succeed.
+	// non-regular svn:wc:*/svn:entry:* writes -> ErrReposBadArgs (while nil deletion is allowed),
+	// invalid UTF-8 / CRLF / bad svn:date on svn:* -> ErrBadPropertyValue,
+	// malformed svn:mergeinfo (including spaces around commas) -> ErrMergeinfoParseError,
+	// while canonicalizable mergeinfo spellings and custom binary/CRLF props succeed.
 	if err = rootDir2.ChangeProp(ctx, "svn:entry:committed-rev", []byte("1")); !errors.Is(err, svn.ErrReposBadArgs) {
-		t.Fatalf("DirEditor.ChangeProp(svn:entry:*) = %v, want ErrReposBadArgs", err)
+		t.Fatalf("DirEditor.ChangeProp(svn:entry:* write) = %v, want ErrReposBadArgs", err)
 	}
-	if err = fe2.ChangeProp(ctx, "svn:wc:ra_dav:version-url", nil); !errors.Is(err, svn.ErrReposBadArgs) {
-		t.Fatalf("FileEditor.ChangeProp(svn:wc:* delete) = %v, want ErrReposBadArgs", err)
+	if err = fe2.ChangeProp(ctx, "svn:wc:ra_dav:version-url", []byte("v")); !errors.Is(err, svn.ErrReposBadArgs) {
+		t.Fatalf("FileEditor.ChangeProp(svn:wc:* write) = %v, want ErrReposBadArgs", err)
+	}
+	if err = fe2.ChangeProp(ctx, "svn:wc:ra_dav:version-url", nil); err != nil {
+		t.Fatalf("FileEditor.ChangeProp(svn:wc:* delete) = %v, want nil", err)
+	}
+	if err = rootDir2.ChangeProp(ctx, "svn:entry:committed-rev", nil); err != nil {
+		t.Fatalf("DirEditor.ChangeProp(svn:entry:* delete) = %v, want nil", err)
 	}
 	if err = fe2.ChangeProp(ctx, "svn:custom", []byte{0xff, 0xfe}); !errors.Is(err, svn.ErrBadPropertyValue) {
 		t.Fatalf("FileEditor.ChangeProp(non-UTF-8 svn:*) = %v, want ErrBadPropertyValue", err)
 	}
-	if err = rootDir2.ChangeProp(ctx, svnprops.Mergeinfo, []byte("not-valid-mergeinfo")); !errors.Is(err, svn.ErrMergeinfoParseError) {
-		t.Fatalf("DirEditor.ChangeProp(bad svn:mergeinfo) = %v, want ErrMergeinfoParseError", err)
+	if err = rootDir2.ChangeProp(ctx, svnprops.Ignore, []byte("*.o\r\n")); !errors.Is(err, svn.ErrBadPropertyValueEol) {
+		t.Fatalf("DirEditor.ChangeProp(CRLF svn:ignore) = %v, want ErrBadPropertyValueEol", err)
 	}
-	if err = rootDir2.ChangeProp(ctx, svnprops.Mergeinfo, []byte("/branches/ok:1\n")); err != nil {
-		t.Fatalf("DirEditor.ChangeProp(valid svn:mergeinfo) = %v", err)
+	if err = fe2.ChangeProp(ctx, svnprops.Date, []byte("not-a-date")); !errors.Is(err, svn.ErrBadPropertyValue) {
+		t.Fatalf("FileEditor.ChangeProp(bad svn:date) = %v, want ErrBadPropertyValue", err)
 	}
-	// Relative mergeinfo source paths (Apache issue #3547) are accepted by both batons.
-	if err = rootDir2.ChangeProp(ctx, svnprops.Mergeinfo, []byte("trunk:1\n")); err != nil {
-		t.Fatalf("DirEditor.ChangeProp(relative svn:mergeinfo) = %v", err)
+	for _, badMI := range []string{"not-valid-mergeinfo", "/trunk:1 ,2", "/trunk:1, 2", "/trunk:1,2 "} {
+		if err = rootDir2.ChangeProp(ctx, svnprops.Mergeinfo, []byte(badMI)); !errors.Is(err, svn.ErrMergeinfoParseError) {
+			t.Fatalf("DirEditor.ChangeProp(bad svn:mergeinfo %q) = %v, want ErrMergeinfoParseError", badMI, err)
+		}
+		if err = fe2.ChangeProp(ctx, svnprops.Mergeinfo, []byte(badMI)); !errors.Is(err, svn.ErrMergeinfoParseError) {
+			t.Fatalf("FileEditor.ChangeProp(bad svn:mergeinfo %q) = %v, want ErrMergeinfoParseError", badMI, err)
+		}
 	}
-	if err = fe2.ChangeProp(ctx, svnprops.Mergeinfo, []byte("branches/rel:1\n")); err != nil {
-		t.Fatalf("FileEditor.ChangeProp(relative svn:mergeinfo) = %v", err)
+	for _, validMI := range []string{"/branches/ok:1\n", "trunk:1\n", "/trunk/:1\n", "//trunk: 1,2\n"} {
+		if err = rootDir2.ChangeProp(ctx, svnprops.Mergeinfo, []byte(validMI)); err != nil {
+			t.Fatalf("DirEditor.ChangeProp(valid svn:mergeinfo %q) = %v", validMI, err)
+		}
+		if err = fe2.ChangeProp(ctx, svnprops.Mergeinfo, []byte(validMI)); err != nil {
+			t.Fatalf("FileEditor.ChangeProp(valid svn:mergeinfo %q) = %v", validMI, err)
+		}
 	}
 	if err = fe2.ChangeProp(ctx, "custom:binary", []byte("a\r\n\xff")); err != nil {
 		t.Fatalf("FileEditor.ChangeProp(custom binary) = %v", err)

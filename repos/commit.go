@@ -96,23 +96,15 @@ const (
 )
 
 // validateNodeWriteProp enforces libsvn_repos/fs-wrap.c:svn_repos_fs_change_node_prop
-// (validate_prop) on node property writes through GetCommitEditor: non-regular
-// svn:wc:* and svn:entry:* properties are rejected (even on delete), svn:* values
-// must be valid UTF-8, and svn:mergeinfo values must parse cleanly.
+// (validate_prop) on node property writes through GetCommitEditor: property
+// deletion (value == nil) is always allowed (including legacy svn:wc:*/svn:entry:*),
+// non-regular writes are rejected, svn:* values must be valid UTF-8 with LF-only
+// line endings (plus svn:date syntax), and svn:mergeinfo values must parse cleanly.
 func validateNodeWriteProp(name string, value []byte) error {
-	if name == "" || strings.ContainsRune(name, 0) {
-		return svn.ErrIncorrectParams
+	if err := ValidateWriteProp(name, value); err != nil {
+		return err
 	}
-	if strings.HasPrefix(name, wcPropPrefix) || strings.HasPrefix(name, entryPropPrefix) {
-		return svn.NewError(svn.ErrReposBadArgs, fmt.Sprintf("Storage of non-regular property '%s' is disallowed through the repository interface, and could indicate a bug in your client", name))
-	}
-	if value == nil || !strings.HasPrefix(name, svnPropPrefix) {
-		return nil
-	}
-	if !utf8.Valid(value) {
-		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("Cannot accept '%s' property because it is not encoded in UTF-8", name))
-	}
-	if name == svnprops.Mergeinfo {
+	if value != nil && name == svnprops.Mergeinfo {
 		if _, err := mergeinfo.Parse(string(value)); err != nil {
 			return svn.Wrap(svn.ErrMergeinfoParseError, "Invalid svn:mergeinfo value", err)
 		}

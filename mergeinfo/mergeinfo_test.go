@@ -150,18 +150,33 @@ func TestMergeinfoDiagnostics(t *testing.T) {
 }
 
 func TestParseRejectsInvalidMergeinfo(t *testing.T) {
-	for _, value := range []string{"/trunk/:1", "//trunk:1", "/trunk:0", "/trunk:3-1", "/trunk:3-3", "/trunk:3-7*,4-8", "/trunk:", "/a/../b:1", "a/../b:1"} {
+	for _, value := range []string{
+		"/trunk:0",
+		"/trunk:3-1",
+		"/trunk:3-3",
+		"/trunk:3-7*,4-8",
+		"/trunk:",
+		"/a/../b:1",
+		"a/../b:1",
+		"/trunk:1 ,2",
+		"/trunk:1, 2",
+		"/trunk:1,2 ",
+		"/trunk:1 -2",
+		"/trunk:1- 2",
+		"/trunk:1-2 *",
+	} {
 		if _, err := Parse(value); err == nil {
 			t.Errorf("Parse(%q) succeeded", value)
 		}
 	}
-	// Apache Subversion issue #3547: relative repository paths are converted to absolute fspaths.
-	rel, err := Parse("trunk:1\n/trunk:2\nbranches/a:3-4\n:5")
+	// Apache libsvn_subr/mergeinfo.c:parse_pathname canonicalizes relative paths,
+	// trailing slashes, and redundant slashes; parse_revlist allows leading whitespace.
+	canon, err := Parse("trunk:1\n/trunk/:2\n//trunk: 3\nbranches/a:3-4\n:5")
 	if err != nil {
-		t.Fatalf("Parse(relative paths) = %v", err)
+		t.Fatalf("Parse(canonicalized paths) = %v", err)
 	}
-	if got := String(rel); got != "/:5\n/branches/a:3-4\n/trunk:1-2" {
-		t.Fatalf("String(relative paths) = %q, want %q", got, "/:5\n/branches/a:3-4\n/trunk:1-2")
+	if got := String(canon); got != "/:5\n/branches/a:3-4\n/trunk:1-3" {
+		t.Fatalf("String(canonicalized paths) = %q, want %q", got, "/:5\n/branches/a:3-4\n/trunk:1-3")
 	}
 	if info, err := Parse("/:path:3"); err != nil || info["/:path"].String() != "3" {
 		t.Fatalf("colon path = %#v, %v", info, err)
