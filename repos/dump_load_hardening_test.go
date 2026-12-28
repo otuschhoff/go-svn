@@ -308,8 +308,40 @@ func TestLoadCopySourceMD5AndAllZeroWildcardChecksums(t *testing.T) {
 		t.Fatalf("ReadFile(/copy-good.txt@4) = (%q, %v), want %q", gotData, err, updatedBody)
 	}
 
-	// 5. Cross-check against Apache svnadmin load when installed:
-	//    all-zero wildcard checksums succeed, mismatched Text-copy-source-md5 fails with E200014,
+	// 5. Matching Text-copy-source-md5 with a mismatched Text-copy-source-sha1 is
+	// accepted by Load (matching Apache svnadmin load / maybe_add_with_history).
+	copyIgnoredSHA1Dump := fmt.Sprintf(
+		"SVN-fs-dump-format-version: 2\n\n"+
+			"Revision-number: 3\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n"+
+			"Node-path: copy-sha1-ignored.txt\nNode-kind: file\nNode-action: add\n"+
+			"Node-copyfrom-rev: 1\nNode-copyfrom-path: src.txt\n"+
+			"Text-copy-source-md5: %s\n"+
+			"Text-copy-source-sha1: 1111111111111111111111111111111111111111\n\n\n",
+		srcMD5.Hex(),
+	)
+	if err = repo.Load(ctx, strings.NewReader(copyIgnoredSHA1Dump), LoadOptions{}); err != nil {
+		t.Fatalf("Load(mismatched Text-copy-source-sha1 with valid md5) = %v, want nil", err)
+	}
+
+	// 6. Typed-nil *bufio.Reader returns ErrIncorrectParams cleanly, and > 16
+	// properties round-trip through encodeDumpProperties / parseDumpProperties.
+	var typedNilBufReader *bufio.Reader
+	if err = repo.Load(ctx, typedNilBufReader, LoadOptions{}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Load(typed-nil *bufio.Reader) = %v, want ErrIncorrectParams", err)
+	}
+	manyProps := make(svn.Props, 20)
+	for i := range 20 {
+		manyProps[fmt.Sprintf("custom:key-%02d", i)] = []byte(fmt.Sprintf("val-%02d", i))
+	}
+	encodedMany := encodeDumpProperties(manyProps)
+	decodedMany, err := parseDumpProperties(encodedMany, false, nil)
+	if err != nil || len(decodedMany) != 20 || string(decodedMany["custom:key-19"]) != "val-19" {
+		t.Fatalf("20-prop dump/load codec round-trip = (%v, %v)", len(decodedMany), err)
+	}
+
+	// 7. Cross-check against Apache svnadmin load when installed:
+	//    all-zero wildcard checksums and mismatched Text-copy-source-sha1 succeed,
+	//    mismatched Text-copy-source-md5 fails with E200014,
 	//    and malformed Text-copy-source-md5 hex fails with E125012.
 	svnadminBin, lookErr := exec.LookPath("svnadmin")
 	if lookErr != nil {
@@ -323,6 +355,11 @@ func TestLoadCopySourceMD5AndAllZeroWildcardChecksums(t *testing.T) {
 	loadWild.Stdin = strings.NewReader(wildcardDump)
 	if out, lErr := loadWild.CombinedOutput(); lErr != nil {
 		t.Fatalf("svnadmin load(wildcardDump) failed: %v (%s)", lErr, out)
+	}
+	loadIgnoreSHA1 := exec.CommandContext(ctx, svnadminBin, "load", "-q", refDir) //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
+	loadIgnoreSHA1.Stdin = strings.NewReader(copyIgnoredSHA1Dump)
+	if out, lErr := loadIgnoreSHA1.CombinedOutput(); lErr != nil {
+		t.Fatalf("svnadmin load(copyIgnoredSHA1Dump) failed: %v (%s)", lErr, out)
 	}
 	loadBad := exec.CommandContext(ctx, svnadminBin, "load", "-q", refDir) //nolint:gosec // local svnadmin CLI conformity check in t.TempDir()
 	loadBad.Stdin = strings.NewReader(badCopyMD5Dump)

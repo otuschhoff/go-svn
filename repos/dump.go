@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -30,6 +30,8 @@ const (
 	maxReposTreeDepth  = 1024
 	dumpWriterBufBytes = 32 << 10
 	dumpPropOverhead   = 16
+	stackDumpKeySlots  = 16
+	dumpDecimalBase    = 10
 
 	dumpHeaderFormatVersion  = "SVN-fs-dump-format-version"
 	dumpHeaderUUID           = "UUID"
@@ -183,7 +185,16 @@ func (repository *Repository) dumpRevision(ctx context.Context, writer io.Writer
 			return err
 		}
 	}
-	for _, nodePath := range slices.Sorted(maps.Keys(changes)) {
+	var pathStack [stackDumpKeySlots]string
+	nodePaths := pathStack[:0]
+	if len(changes) > len(pathStack) {
+		nodePaths = make([]string, 0, len(changes))
+	}
+	for nodePath := range changes {
+		nodePaths = append(nodePaths, nodePath)
+	}
+	slices.Sort(nodePaths)
+	for _, nodePath := range nodePaths {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -492,15 +503,35 @@ func dumpAction(kind fs.ChangeKind) string {
 }
 
 func encodeDumpProperties(properties svn.Props) []byte {
+	if len(properties) == 0 {
+		return []byte(dumpPropsEnd)
+	}
 	var data bytes.Buffer
 	approx := len(dumpPropsEnd)
 	for name, val := range properties {
 		approx += len(name) + len(val) + dumpPropOverhead
 	}
 	data.Grow(approx)
-	for _, name := range slices.Sorted(maps.Keys(properties)) {
+	var keyStack [stackDumpKeySlots]string
+	names := keyStack[:0]
+	if len(properties) > len(keyStack) {
+		names = make([]string, 0, len(properties))
+	}
+	for name := range properties {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
 		value := properties[name]
-		fmt.Fprintf(&data, "K %d\n%s\nV %d\n", len(name), name, len(value))
+		hdr := data.AvailableBuffer()
+		hdr = append(hdr, 'K', ' ')
+		hdr = strconv.AppendInt(hdr, int64(len(name)), dumpDecimalBase)
+		hdr = append(hdr, '\n')
+		hdr = append(hdr, name...)
+		hdr = append(hdr, '\n', 'V', ' ')
+		hdr = strconv.AppendInt(hdr, int64(len(value)), dumpDecimalBase)
+		hdr = append(hdr, '\n')
+		data.Write(hdr)
 		data.Write(value)
 		data.WriteByte('\n')
 	}

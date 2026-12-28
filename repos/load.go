@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"maps"
 	"path"
 	"slices"
 	"strconv"
@@ -31,6 +30,7 @@ const (
 	maxDumpHeaderLineBytes    = 64 << 10
 	initialDumpRecordAllocCap = 64 << 10
 	loadReaderBufBytes        = 32 << 10
+	stackLoadKeySlots         = 16
 	dumpAbortTimeout          = 5 * time.Second
 	hashfileEnd               = "END\n"
 )
@@ -44,7 +44,7 @@ var loadReaderPool = sync.Pool{
 }
 
 func acquireLoadReader(r io.Reader) (*bufio.Reader, *bufio.Reader) {
-	if br, ok := r.(*bufio.Reader); ok {
+	if br, ok := r.(*bufio.Reader); ok && br != nil {
 		return br, nil
 	}
 	if br, ok := loadReaderPool.Get().(*bufio.Reader); ok && br != nil {
@@ -260,6 +260,18 @@ func (s *loadState) beginRevision(ctx context.Context, record dumpRecord) error 
 	return s.openLoadTransaction(ctx, properties)
 }
 
+func sortedLoadPropKeys(m svn.Props, scratch *[stackLoadKeySlots]string) []string {
+	keys := scratch[:0]
+	if len(m) > len(scratch) {
+		keys = make([]string, 0, len(m))
+	}
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
 func (s *loadState) openLoadTransaction(ctx context.Context, properties svn.Props) error {
 	transaction, err := s.repo.fs.BeginTxn(ctx, s.youngest)
 	if err != nil {
@@ -273,7 +285,8 @@ func (s *loadState) openLoadTransaction(ctx context.Context, properties svn.Prop
 		return fmt.Errorf("open load txn root: %w", err)
 	}
 	s.current.transaction, s.current.root = transaction, root
-	for _, name := range slices.Sorted(maps.Keys(properties)) {
+	var keyStack [stackLoadKeySlots]string
+	for _, name := range sortedLoadPropKeys(properties, &keyStack) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -285,7 +298,8 @@ func (s *loadState) openLoadTransaction(ctx context.Context, properties svn.Prop
 }
 
 func reconcileLoadedProps(ctx context.Context, current, desired svn.Props, apply func(name string, value []byte) error) error {
-	for _, name := range slices.Sorted(maps.Keys(current)) {
+	var keyStack [stackLoadKeySlots]string
+	for _, name := range sortedLoadPropKeys(current, &keyStack) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -296,7 +310,7 @@ func reconcileLoadedProps(ctx context.Context, current, desired svn.Props, apply
 			return err
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(desired)) {
+	for _, name := range sortedLoadPropKeys(desired, &keyStack) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -488,7 +502,9 @@ func (repository *Repository) applyLoadAdd(ctx context.Context, revision *loadRe
 }
 
 // verifyCopySourceMD5 enforces Text-copy-source-md5 when present and non-zero,
-// matching Apache Subversion libsvn_repos/load-fs-vtable.c:maybe_add_with_history.
+// matching Apache Subversion libsvn_repos/load-fs-vtable.c:maybe_add_with_history
+// (which intentionally verifies only Text-copy-source-md5 and ignores
+// Text-copy-source-sha1).
 func (repository *Repository) verifyCopySourceMD5(ctx context.Context, copyRevision svn.Revnum, copyPath, nodePath string, headers map[string]string) error {
 	wantMD5, err := parseNonZeroDumpChecksum(svn.ChecksumMD5, headers[dumpHeaderCopySourceMD5])
 	if err != nil {
@@ -874,11 +890,34 @@ func dumpLength(headers map[string]string, name string) (int, error) {
 	return int(length), nil
 }
 
+type dumpPropReader struct {
+	body []byte
+	tail string
+}
+
+func (r *dumpPropReader) Read(p []byte) (int, error) {
+	if len(r.body) > 0 {
+		n := copy(p, r.body)
+		r.body = r.body[n:]
+		return n, nil
+	}
+	if len(r.tail) > 0 {
+		n := copy(p, r.tail)
+		r.tail = r.tail[n:]
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
 func parseDumpProperties(data []byte, incremental bool, base svn.Props) (svn.Props, error) {
-	if len(data) < len(dumpPropsEnd) || string(data[len(data)-len(dumpPropsEnd):]) != dumpPropsEnd {
+	if !bytes.HasSuffix(data, []byte(dumpPropsEnd)) {
 		return nil, svn.NewError(svn.ErrMalformedFile, "property block has no PROPS-END")
 	}
-	stream := io.MultiReader(bytes.NewReader(data[:len(data)-len(dumpPropsEnd)]), strings.NewReader(hashfileEnd))
+	body := data[:len(data)-len(dumpPropsEnd)]
+	if len(body) == 0 && !incremental {
+		return make(svn.Props), nil
+	}
+	stream := &dumpPropReader{body: body, tail: hashfileEnd}
 	if incremental {
 		return hashfile.ReadIncremental(stream, base)
 	}
