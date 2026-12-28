@@ -353,9 +353,13 @@ func (repository *Repository) DatedRevision(ctx context.Context, date time.Time)
 		if err != nil {
 			return svn.InvalidRevnum, err
 		}
-		if stamp.After(date) {
+		switch {
+		case stamp.Equal(date):
+			// rev_hunt.c:svn_repos_dated_revision stops immediately on an exact match.
+			return middle, nil
+		case stamp.After(date):
 			high = middle - 1
-		} else {
+		default:
 			low = middle + 1
 		}
 	}

@@ -71,6 +71,26 @@ func TestDatedRevisionAuthzIsolationAndMissingDateConformity(t *testing.T) {
 		t.Fatalf("DatedRevision(between unreadable r1 and r2) = (%d, %v), want (1, nil)", gotAtR1, err)
 	}
 
+	// Exact match stops immediately (Apache rev_hunt.c): with r0/r1 valid and r2
+	// malformed, querying r1's exact timestamp returns r1 without probing r2.
+	if err = repo.fs.ChangeRevisionProp(ctx, 2, svnprops.Date, []byte("not-a-date"), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	gotExactR1, err := repo.DatedRevision(ctx, t1)
+	if err != nil || gotExactR1 != 1 {
+		t.Fatalf("DatedRevision(exact t1 with malformed r2) = (%d, %v), want (1, nil)", gotExactR1, err)
+	}
+	svnBin, lookErr := exec.LookPath("svn")
+	if lookErr == nil {
+		out, runErr := exec.CommandContext(ctx, svnBin, "log", "-q", "-r", "{2024-01-02T00:00:00Z}", repo.URL()).CombinedOutput() //nolint:gosec // local svn CLI conformity check in t.TempDir()
+		if runErr != nil || !bytes.Contains(out, []byte("r1 |")) {
+			t.Fatalf("Apache svn log exact match with malformed r2 = (%v, %s), want r1", runErr, out)
+		}
+	}
+	if err = repo.fs.ChangeRevisionProp(ctx, 2, svnprops.Date, []byte(svn.FormatDate(t2)), nil, true); err != nil {
+		t.Fatal(err)
+	}
+
 	// Missing svn:date on a probed revision returns ErrFSGeneral (Apache E160000).
 	if err = repo.fs.ChangeRevisionProp(ctx, 1, svnprops.Date, nil, nil, true); err != nil {
 		t.Fatal(err)
@@ -79,7 +99,6 @@ func TestDatedRevisionAuthzIsolationAndMissingDateConformity(t *testing.T) {
 	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrFSGeneral {
 		t.Fatalf("DatedRevision(missing svn:date) = %v (code=%v ok=%v), want ErrFSGeneral", err, code, ok)
 	}
-	svnBin, lookErr := exec.LookPath("svn")
 	if lookErr == nil {
 		out, runErr := exec.CommandContext(ctx, svnBin, "log", "-r", "{2024-01-02T00:00:00Z}", repo.URL()).CombinedOutput() //nolint:gosec // local svn CLI conformity check in t.TempDir()
 		if runErr == nil || !bytes.Contains(out, []byte("E160000")) {
