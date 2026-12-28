@@ -16,7 +16,14 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
-const legacyDiffParamCount = 5
+const (
+	legacyDiffParamCount = 5
+	wireAbortReport      = "abort-report"
+	wireFinishReport     = "finish-report"
+	reportSetPath        = "set-path"
+	reportDeletePath     = "delete-path"
+	reportLinkPath       = "link-path"
+)
 
 type reportRequest struct {
 	rev                    svn.Revnum
@@ -33,15 +40,15 @@ func parseReport(command string, params []rasvn.Item) (reportRequest, error) {
 	var depth string
 	var copyfrom, ignore rasvn.TriState
 	switch command {
-	case "update":
+	case cmdUpdate:
 		err = rasvn.ParseTuple(params, "(?r)cb?w3?3", &r.rev, &r.target, &recurse, &depth, &copyfrom, &ignore)
 		r.ignore = ignore == rasvn.TriStateTrue
-	case "switch":
+	case cmdSwitch:
 		err = rasvn.ParseTuple(params, "(?r)cbc?w?33", &r.rev, &r.target, &recurse, &r.url, &depth, &copyfrom, &ignore)
 		r.ignore = ignore != rasvn.TriStateFalse
-	case "status":
+	case cmdStatus:
 		err = rasvn.ParseTuple(params, "cb?(?r)?w", &r.target, &recurse, &r.rev, &depth)
-	case "diff":
+	case cmdDiff:
 		if len(params) == legacyDiffParamCount {
 			err = rasvn.ParseTuple(params, "(?r)cbbc", &r.rev, &r.target, &recurse, &r.ignore, &r.url)
 			r.text = true
@@ -56,7 +63,7 @@ func parseReport(command string, params []rasvn.Item) (reportRequest, error) {
 	if r.target, err = readName(r.target); err != nil {
 		return r, err
 	}
-	if command == "switch" || command == "diff" {
+	if command == cmdSwitch || command == cmdDiff {
 		r.url = svnpath.URICanonicalize(r.url)
 		if !svnpath.URIIsCanonical(r.url) {
 			return r, svn.ErrBadURL
@@ -67,7 +74,7 @@ func parseReport(command string, params []rasvn.Item) (reportRequest, error) {
 		r.depth, _ = svn.ParseDepth(depth) // svn_depth_from_word returns unknown for unrecognized words.
 	case recurse:
 		r.depth = svn.DepthInfinity
-	case command == "status":
+	case command == cmdStatus:
 		r.depth = svn.DepthEmpty
 	default:
 		r.depth = svn.DepthFiles
@@ -90,7 +97,7 @@ func (c *connection) report(ctx context.Context, command string, params []rasvn.
 	if err != nil {
 		return err
 	}
-	if command == "update" {
+	if command == cmdUpdate {
 		full, pathErr := c.fullPath(r.target)
 		if pathErr != nil {
 			return pathErr
@@ -106,13 +113,13 @@ func (c *connection) report(ctx context.Context, command string, params []rasvn.
 	editor := rasvn.NewCompressedEditor(c.writer, c.svndiff, c.compression, peer.pending)
 	var reporter ra.Reporter
 	switch command {
-	case "update":
+	case cmdUpdate:
 		reporter, err = c.session.DoUpdate(ctx, r.rev, r.target, r.depth, r.copyfrom, r.ignore, editor)
-	case "switch":
+	case cmdSwitch:
 		reporter, err = c.session.DoSwitch(ctx, r.rev, r.target, r.depth, r.url, r.copyfrom, r.ignore, editor)
-	case "status":
+	case cmdStatus:
 		reporter, err = c.session.DoStatus(ctx, r.target, r.rev, r.depth, editor)
-	case "diff":
+	case cmdDiff:
 		reporter, err = c.session.DoDiff(ctx, r.rev, r.target, r.depth, r.ignore, r.text, r.url, editor)
 	}
 	if errors.Is(err, svn.ErrRAIllegalURL) {
@@ -166,9 +173,9 @@ func (c *connection) readReport(ctx context.Context, reporter ra.Reporter) (bool
 			return false, nil, err
 		}
 		switch name {
-		case "abort-report":
+		case wireAbortReport:
 			return false, reportErr, nil
-		case "finish-report":
+		case wireFinishReport:
 			return true, reportErr, c.trivialAuthRequest()
 		}
 		entry, err := parseReportEntry(name, params)
@@ -185,9 +192,9 @@ func (c *connection) readReport(ctx context.Context, reporter ra.Reporter) (bool
 
 func (c *connection) applyReportEntry(ctx context.Context, reporter ra.Reporter, name string, entry reportEntry) error {
 	switch name {
-	case "set-path":
+	case reportSetPath:
 		return reporter.SetPath(ctx, entry.path, entry.rev, entry.depth, entry.empty, entry.token)
-	case "delete-path":
+	case reportDeletePath:
 		return reporter.DeletePath(ctx, entry.path)
 	default: // link-path; parseReportEntry rejects other names.
 		err := reporter.LinkPath(ctx, entry.path, entry.url, entry.rev, entry.depth, entry.empty, entry.token)
@@ -210,11 +217,11 @@ func parseReportEntry(name string, params []rasvn.Item) (reportEntry, error) {
 	var err error
 	var depth string
 	switch name {
-	case "set-path":
+	case reportSetPath:
 		err = rasvn.ParseTuple(params, "crb?(?c)?w", &e.path, &e.rev, &e.empty, &e.token, &depth)
-	case "delete-path":
+	case reportDeletePath:
 		err = rasvn.ParseTuple(params, "c", &e.path)
-	case "link-path":
+	case reportLinkPath:
 		err = rasvn.ParseTuple(params, "ccrb?(?c)?w", &e.path, &e.url, &e.rev, &e.empty, &e.token, &depth)
 	default:
 		return e, svn.ErrRASvnUnknownCmd
@@ -222,7 +229,7 @@ func parseReportEntry(name string, params []rasvn.Item) (reportEntry, error) {
 	if err != nil {
 		return e, err
 	}
-	if name == "link-path" {
+	if name == reportLinkPath {
 		e.url = svnpath.URICanonicalize(e.url)
 		if !svnpath.URIIsCanonical(e.url) {
 			return e, svn.ErrBadURL

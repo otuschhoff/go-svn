@@ -1,4 +1,3 @@
-// Package svnproto serves the ra_svn protocol over streams and TCP listeners.
 package svnproto
 
 import (

@@ -363,7 +363,11 @@ func (c *connection) readNode(ctx context.Context, r readRequest, file bool) ([]
 		reply = append(reply, rasvn.List(children...))
 	}
 	if r.iprops {
-		reply = append(reply, rasvn.List(inheritedItems(parents)...))
+		ipropsItems, ipropsErr := inheritedItems(ctx, parents)
+		if ipropsErr != nil {
+			return nil, ipropsErr
+		}
+		reply = append(reply, rasvn.List(ipropsItems...))
 	}
 	return reply, nil
 }

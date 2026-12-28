@@ -136,13 +136,17 @@ func (c *connection) lockedError(ctx context.Context, name, full, uuid string, e
 
 // lockTargets holds the canonical targets of a lock-many or unlock-many command.
 type lockTargets struct {
-	names     []string // In request order.
+	names     []string // Canonical targets in request order.
+	originals []string // Raw wire spellings in request order.
 	revisions map[string]svn.Revnum
 	tokens    map[string]string
 }
 
 func parseLockTargets(ctx context.Context, requests []rasvn.Item, unlock bool) (lockTargets, error) {
-	targets := lockTargets{names: make([]string, len(requests))}
+	targets := lockTargets{
+		names:     make([]string, len(requests)),
+		originals: make([]string, len(requests)),
+	}
 	if unlock {
 		targets.tokens = make(map[string]string, len(requests))
 	} else {
@@ -155,21 +159,22 @@ func parseLockTargets(ctx context.Context, requests []rasvn.Item, unlock bool) (
 		if item.Kind != rasvn.ListKind {
 			return lockTargets{}, svn.ErrRASvnMalformedData
 		}
-		var name, token string
+		var rawName, token string
 		var rev svn.Revnum
 		var err error
 		if unlock {
-			err = rasvn.ParseTuple(item.List, "c(?c)", &name, &token)
+			err = rasvn.ParseTuple(item.List, "c(?c)", &rawName, &token)
 		} else {
-			err = rasvn.ParseTuple(item.List, "c(?r)", &name, &rev)
+			err = rasvn.ParseTuple(item.List, "c(?r)", &rawName, &rev)
 		}
 		if err != nil {
 			return lockTargets{}, err
 		}
-		name, err = readName(name)
+		name, err := readName(rawName)
 		if err != nil {
 			return lockTargets{}, err
 		}
+		targets.originals[i] = rawName
 		targets.names[i] = name
 		if unlock {
 			targets.tokens[name] = token
@@ -225,7 +230,7 @@ func (c *connection) lockMany(ctx context.Context, params []rasvn.Item, unlock b
 			return ctxErr
 		}
 		r, ok := results[name]
-		original := string(requests[i].List[0].String)
+		original := targets.originals[i]
 		if !ok || r.missing(unlock) {
 			r.err = svn.NewError(svn.ErrFSLockOperationFailed, fmt.Sprintf("No result for '%s'.", original))
 		}

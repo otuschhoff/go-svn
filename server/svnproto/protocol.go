@@ -9,7 +9,9 @@ import (
 	"math"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
@@ -58,12 +60,32 @@ func nonNilContext(ctx context.Context) context.Context {
 	return ctx
 }
 
+func sanitizeLogString(s string) string {
+	if strings.IndexFunc(s, unicode.IsControl) < 0 {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
 func (c *connection) logEvent(ctx context.Context, level slog.Level, message string, code int) {
 	if c.logger == nil {
 		return
 	}
 	ctx = nonNilContext(ctx)
-	c.logger.Log(ctx, level, message, "host", c.host, "user", c.user, "repo", c.logRepo, "apr_err", code)
+	if !c.logger.Enabled(ctx, level) {
+		return
+	}
+	c.logger.LogAttrs(ctx, level, message,
+		slog.String("host", sanitizeLogString(c.host)),
+		slog.String("user", sanitizeLogString(c.user)),
+		slog.String("repo", sanitizeLogString(c.logRepo)),
+		slog.Int("apr_err", code),
+	)
 }
 
 const (
@@ -81,6 +103,17 @@ const (
 	wireAbortEdit    = "abort-edit"
 	wireFinishReplay = "finish-replay"
 	wireRevProps     = "revprops"
+
+	capEditPipeline    = "edit-pipeline"
+	capSvndiff1        = "svndiff1"
+	capAcceptsSvndiff2 = "accepts-svndiff2"
+	capMergeinfo       = "mergeinfo"
+	caseUpper          = "upper"
+	caseLower          = "lower"
+	cmdUpdate          = "update"
+	cmdSwitch          = "switch"
+	cmdStatus          = "status"
+	cmdDiff            = "diff"
 )
 
 func (c *connection) read(pattern string, values ...any) error {
@@ -272,7 +305,7 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 	}
 	var repoCaps []rasvn.Item
 	if mergeinfo {
-		repoCaps = append(repoCaps, rasvn.Word("mergeinfo"))
+		repoCaps = append(repoCaps, rasvn.Word(capMergeinfo))
 	}
 	c.logEvent(ctx, slog.LevelInfo, "open", 0)
 	return c.reply("w(ccl)", wireSuccess, uuid, c.root, repoCaps)
@@ -287,13 +320,13 @@ func (c *connection) negotiate(caps []rasvn.Item) ([]string, error) {
 			return nil, svn.ErrRASvnMalformedData
 		}
 		switch item.Word {
-		case "edit-pipeline":
+		case capEditPipeline:
 			pipeline = true
-		case "svndiff1":
+		case capSvndiff1:
 			c.svndiff = max(c.svndiff, 1)
-		case "accepts-svndiff2":
+		case capAcceptsSvndiff2:
 			c.svndiff = 2
-		case "mergeinfo":
+		case capMergeinfo:
 			hooks = append(hooks, item.Word)
 		}
 	}
@@ -366,9 +399,9 @@ func foldUsername(user, mode string) string {
 	const asciiCaseBit = 'a' - 'A'
 	var lo, hi byte
 	switch mode {
-	case "upper":
+	case caseUpper:
 		lo, hi = 'a', 'z'
-	case "lower":
+	case caseLower:
 		lo, hi = 'A', 'Z'
 	default:
 		return user
@@ -427,17 +460,17 @@ var commands = map[string]func(*connection, context.Context, []rasvn.Item) error
 	"change-rev-prop2": func(c *connection, ctx context.Context, p []rasvn.Item) error {
 		return c.changeRevProp(ctx, p, true)
 	},
-	"update": func(c *connection, ctx context.Context, p []rasvn.Item) error {
-		return c.report(ctx, "update", p)
+	cmdUpdate: func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.report(ctx, cmdUpdate, p)
 	},
-	"switch": func(c *connection, ctx context.Context, p []rasvn.Item) error {
-		return c.report(ctx, "switch", p)
+	cmdSwitch: func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.report(ctx, cmdSwitch, p)
 	},
-	"status": func(c *connection, ctx context.Context, p []rasvn.Item) error {
-		return c.report(ctx, "status", p)
+	cmdStatus: func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.report(ctx, cmdStatus, p)
 	},
-	"diff": func(c *connection, ctx context.Context, p []rasvn.Item) error {
-		return c.report(ctx, "diff", p)
+	cmdDiff: func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.report(ctx, cmdDiff, p)
 	},
 	"reparent":       (*connection).reparent,
 	"get-latest-rev": (*connection).latest,

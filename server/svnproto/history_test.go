@@ -27,7 +27,7 @@ func TestParseLog(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		o, err := parseLog(item.List)
+		o, err := parseLog(t.Context(), item.List)
 		if err != nil || len(o.Paths) != 1 || o.Paths[0] != "d/f" || o.Start != svn.InvalidRevnum || o.End != 0 || !o.DiscoverChangedPaths || !o.StrictNodeHistory || o.Limit != tc.limit || o.IncludeMerged != tc.merged || !reflect.DeepEqual(o.RevProps, tc.props) {
 			t.Errorf("%q: %+v, %v", tc.tail, o, err)
 		}
@@ -45,7 +45,7 @@ func TestMalformedLog(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := parseLog(item.List); err == nil {
+		if _, err := parseLog(t.Context(), item.List); err == nil {
 			t.Errorf("accepted %q", params)
 		}
 	}

@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	minListFieldsParam = 4
-	minListGlobsParam  = 5
+	minListFieldsParam         = 4
+	minListGlobsParam          = 5
+	inheritWordInherited       = "inherited"
+	inheritWordNearestAncestor = "nearest-ancestor"
 )
 
 // serve.c: get_mergeinfo, mergeinfo_receiver.
@@ -27,15 +29,15 @@ func (c *connection) getMergeinfo(ctx context.Context, params []rasvn.Item) erro
 	if err := rasvn.ParseTuple(params, "l(?r)wb", &items, &rev, &word, &descendants); err != nil {
 		return err
 	}
-	paths, err := stringsFrom(items, true)
+	paths, err := stringsFrom(ctx, items, true)
 	if err != nil {
 		return err
 	}
 	inheritance := mergeinfo.InheritanceExplicit
 	switch word {
-	case "inherited":
+	case inheritWordInherited:
 		inheritance = mergeinfo.InheritanceInherited
-	case "nearest-ancestor":
+	case inheritWordNearestAncestor:
 		inheritance = mergeinfo.InheritanceNearestAncestor
 	}
 	if err = c.trivialAuthRequest(); err != nil {
@@ -55,12 +57,15 @@ func (c *connection) getMergeinfo(ctx context.Context, params []rasvn.Item) erro
 	return c.reply("w(l)", wireSuccess, result)
 }
 
-func inheritedItems(parents []ra.InheritedProps) []rasvn.Item {
+func inheritedItems(ctx context.Context, parents []ra.InheritedProps) ([]rasvn.Item, error) {
 	inherited := make([]rasvn.Item, 0, len(parents))
 	for _, parent := range parents {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		inherited = append(inherited, rasvn.List(str(parent.Path), rasvn.List(propItems(parent.Props)...)))
 	}
-	return inherited
+	return inherited, nil
 }
 
 // serve.c: get_inherited_props.
@@ -80,7 +85,11 @@ func (c *connection) getInheritedProps(ctx context.Context, params []rasvn.Item)
 	if err != nil {
 		return c.readFailure(err, r.rev, r.full)
 	}
-	return c.reply("w(l)", wireSuccess, inheritedItems(parents))
+	items, err := inheritedItems(ctx, parents)
+	if err != nil {
+		return err
+	}
+	return c.reply("w(l)", wireSuccess, items)
 }
 
 type listRequest struct {
@@ -91,7 +100,7 @@ type listRequest struct {
 	globs  []string
 }
 
-func parseList(params []rasvn.Item) (listRequest, error) {
+func parseList(ctx context.Context, params []rasvn.Item) (listRequest, error) {
 	var r listRequest
 	var word string
 	var requested, patterns []rasvn.Item
@@ -111,7 +120,7 @@ func parseList(params []rasvn.Item) (listRequest, error) {
 		r.fields = svn.DirentAll
 	}
 	if len(params) >= minListGlobsParam {
-		r.globs, err = stringsFrom(patterns, false)
+		r.globs, err = stringsFrom(ctx, patterns, false)
 	}
 	r.depth, _ = svn.ParseDepth(word)
 	return r, err
@@ -119,7 +128,7 @@ func parseList(params []rasvn.Item) (listRequest, error) {
 
 // serve.c: list, list_receiver.
 func (c *connection) list(ctx context.Context, params []rasvn.Item) error {
-	r, err := parseList(params)
+	r, err := parseList(ctx, params)
 	if err != nil {
 		return err
 	}

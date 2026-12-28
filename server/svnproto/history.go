@@ -17,7 +17,12 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const minLogRevPropsParams = 9
+const (
+	minLogRevPropsParams = 9
+	logModeAllRevProps   = "all-revprops"
+	wordTrue             = "true"
+	wordFalse            = "false"
+)
 
 // Streaming commands terminate the item list even on a repository failure.
 func (c *connection) done(err error) error {
@@ -109,9 +114,12 @@ func (c *connection) missingRevision(ctx context.Context, err error, start, end 
 	return readError(err, rev, "")
 }
 
-func stringsFrom(items []rasvn.Item, paths bool) ([]string, error) {
+func stringsFrom(ctx context.Context, items []rasvn.Item, paths bool) ([]string, error) {
 	result := make([]string, len(items))
 	for i, item := range items {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if item.Kind != rasvn.StringKind {
 			return nil, svn.ErrRASvnMalformedData
 		}
@@ -129,7 +137,7 @@ func stringsFrom(items []rasvn.Item, paths bool) ([]string, error) {
 }
 
 // serve.c: log_cmd. Omitted, all and empty revprops are distinct requests.
-func parseLog(params []rasvn.Item) (ra.LogOptions, error) {
+func parseLog(ctx context.Context, params []rasvn.Item) (ra.LogOptions, error) {
 	var o ra.LogOptions
 	var paths, revPropItems []rasvn.Item
 	var limit uint64
@@ -143,19 +151,19 @@ func parseLog(params []rasvn.Item) (ra.LogOptions, error) {
 	if limit <= math.MaxInt32 {
 		o.Limit = int(limit)
 	}
-	o.Paths, err = stringsFrom(paths, true)
+	o.Paths, err = stringsFrom(ctx, paths, true)
 	if err != nil {
 		return o, err
 	}
 	switch mode {
 	case "":
 		o.RevProps = []string{props.Author, props.Date, props.Log}
-	case "all-revprops":
-	case "revprops":
+	case logModeAllRevProps:
+	case wireRevProps:
 		if len(params) < minLogRevPropsParams {
 			return o, svn.ErrRASvnMalformedData
 		}
-		o.RevProps, err = stringsFrom(revPropItems, false)
+		o.RevProps, err = stringsFrom(ctx, revPropItems, false)
 	default:
 		return o, svn.ErrRASvnMalformedData
 	}
@@ -164,9 +172,9 @@ func parseLog(params []rasvn.Item) (ra.LogOptions, error) {
 
 func boolean(b bool) rasvn.Item {
 	if b {
-		return rasvn.Word("true")
+		return rasvn.Word(wordTrue)
 	}
-	return rasvn.Word("false")
+	return rasvn.Word(wordFalse)
 }
 
 func optionalValue(value []byte) rasvn.Item {
@@ -193,7 +201,7 @@ func extraLogPropItems(revProps svn.Props) []rasvn.Item {
 // serve.c: path_change_receiver, revision_receiver. ralocal emits balanced
 // invalid-revision markers for the end of each nested merge.
 func (c *connection) log(ctx context.Context, params []rasvn.Item) error {
-	o, err := parseLog(params)
+	o, err := parseLog(ctx, params)
 	if err != nil {
 		return err
 	}
@@ -209,6 +217,9 @@ func (c *connection) log(ctx context.Context, params []rasvn.Item) error {
 		}
 		changes := make([]rasvn.Item, 0, len(entry.ChangedPaths))
 		for _, ch := range entry.ChangedPaths {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			from := rasvn.List()
 			if ch.CopyfromPath != "" && ch.CopyfromRev.IsValid() {
 				from = rasvn.List(str(ch.CopyfromPath), rasvn.Number(uint64(ch.CopyfromRev))) //nolint:gosec // Validated non-negative by CopyfromRev.IsValid().
@@ -234,9 +245,12 @@ func (c *connection) locationDone(ctx context.Context, err error, rev svn.Revnum
 	return c.done(c.historyError(ctx, err, rev, rev, ""))
 }
 
-func parseRevisions(items []rasvn.Item) ([]svn.Revnum, error) {
+func parseRevisions(ctx context.Context, items []rasvn.Item) ([]svn.Revnum, error) {
 	revs := make([]svn.Revnum, len(items))
 	for i, item := range items {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if item.Kind != rasvn.NumberKind || item.Number > math.MaxInt64 {
 			return nil, svn.ErrRASvnMalformedData
 		}
@@ -257,7 +271,7 @@ func (c *connection) getLocations(ctx context.Context, params []rasvn.Item) erro
 	if err != nil {
 		return err
 	}
-	revs, err := parseRevisions(items)
+	revs, err := parseRevisions(ctx, items)
 	if err != nil {
 		return err
 	}
@@ -277,17 +291,10 @@ func (c *connection) getLocations(ctx context.Context, params []rasvn.Item) erro
 		}
 	}
 	// svn_repos_trace_node_locations checks younger revisions in descending order.
-	if err != nil {
-		peg = slices.Max(append(revs, peg))
+	if err != nil && len(revs) > 0 {
+		peg = max(peg, slices.Max(revs))
 	}
 	return c.locationDone(ctx, err, peg)
-}
-
-func revisionOr(rev, fallback svn.Revnum) svn.Revnum {
-	if rev.IsValid() {
-		return rev
-	}
-	return fallback
 }
 
 // serve.c: get_location_segments, gls_receiver.
@@ -309,7 +316,12 @@ func (c *connection) getLocationSegments(ctx context.Context, params []rasvn.Ite
 		if headErr != nil {
 			return c.done(headErr)
 		}
-		start, peg = revisionOr(start, head), revisionOr(peg, head)
+		if !start.IsValid() {
+			start = head
+		}
+		if !peg.IsValid() {
+			peg = head
+		}
 	}
 	if end > start {
 		return c.done(svn.NewError(svn.ErrFSNoSuchRevision, "Get-location-segments end revision must not be younger than start revision"))
@@ -369,6 +381,9 @@ func (w deltaChunks) Write(p []byte) (int, error) {
 }
 
 func (c *connection) fileRev(ctx context.Context, rev ra.FileRevision) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	diffs := make([]rasvn.Item, 0, len(rev.PropDiffs))
 	for _, name := range slices.Sorted(maps.Keys(rev.PropDiffs)) {
 		diffs = append(diffs, rasvn.List(str(name), optionalValue(rev.PropDiffs[name])))
