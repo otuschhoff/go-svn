@@ -143,7 +143,7 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 		t.Fatalf("validateCommitNodeProp(20k repeated-path lines) = %v", err)
 	}
 
-	if err := validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte("/a/../b:1\n")); !errors.Is(err, svn.ErrMergeinfoParseError) {
+	if err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte("/a/../b:1\n")); !errors.Is(err, svn.ErrMergeinfoParseError) {
 		t.Fatalf("validateCommitNodeProp(dot segment) = %v, want ErrMergeinfoParseError", err)
 	}
 
