@@ -2,6 +2,7 @@ package dav
 
 import (
 	"bufio"
+	"compress/zlib"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
@@ -143,10 +144,7 @@ func (q *request) report() error {
 			return err
 		}
 	}
-	if err := b.Flush(); err != nil {
-		return fmt.Errorf("flush report response: %w", err)
-	}
-	return nil
+	return b.Flush()
 }
 
 func (q *request) ensureReportTargetExists() error {
@@ -288,15 +286,13 @@ func (q *request) writeHistoryReport(b *bufio.Writer, name string, x *report) er
 		name += "-report"
 	}
 	if _, err := fmt.Fprintf(b, `%s<S:%s xmlns:S="`+davxml.SVN+`" xmlns:D="`+davxml.DAV+`">`+"\n", declaration, name); err != nil {
-		return fmt.Errorf("write report header: %w", err)
+		return err
 	}
 	if err := handler(q, b, x); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(b, "</S:%s>\n", name); err != nil {
-		return fmt.Errorf("write report footer: %w", err)
-	}
-	return nil
+	_, err := fmt.Fprintf(b, "</S:%s>\n", name)
+	return err
 }
 
 func depth(s string) (svn.Depth, error) {
@@ -319,10 +315,8 @@ func (q *request) datedRevReport(b *bufio.Writer, x *report) error {
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(b, "<D:version-name>%d</D:version-name>", n); err != nil {
-		return fmt.Errorf("write dated-rev-report: %w", err)
-	}
-	return nil
+	_, err = fmt.Fprintf(b, "<D:version-name>%d</D:version-name>", n)
+	return err
 }
 
 func (q *request) deletedRevReport(b *bufio.Writer, x *report) error {
@@ -330,10 +324,8 @@ func (q *request) deletedRevReport(b *bufio.Writer, x *report) error {
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(b, "<D:version-name>%d</D:version-name>", n); err != nil {
-		return fmt.Errorf("write get-deleted-rev-report: %w", err)
-	}
-	return nil
+	_, err = fmt.Fprintf(b, "<D:version-name>%d</D:version-name>", n)
+	return err
 }
 
 func (q *request) locationsReport(b *bufio.Writer, x *report) error {
@@ -359,7 +351,7 @@ func (q *request) locationsReport(b *bufio.Writer, x *report) error {
 			return ctxErr
 		}
 		if _, writeErr := fmt.Fprintf(b, `<S:location rev="%d" path="%s"/>`, r, escape(m[r])); writeErr != nil {
-			return fmt.Errorf("write location: %w", writeErr)
+			return writeErr
 		}
 	}
 	return nil
@@ -372,17 +364,15 @@ func (q *request) locationSegmentsReport(b *bufio.Writer, x *report) error {
 			return ctxErr
 		}
 		if _, writeErr := b.WriteString("<S:location-segment"); writeErr != nil {
-			return fmt.Errorf("write location-segment: %w", writeErr)
+			return writeErr
 		}
 		if s.Path != "" || p == "" && q.name == "" {
 			if _, writeErr := fmt.Fprintf(b, ` path="%s"`, escape(strings.TrimPrefix(s.Path, "/"))); writeErr != nil {
-				return fmt.Errorf("write location-segment path: %w", writeErr)
+				return writeErr
 			}
 		}
-		if _, writeErr := fmt.Fprintf(b, ` range-start="%d" range-end="%d"/>`, s.RangeStart, s.RangeEnd); writeErr != nil {
-			return fmt.Errorf("write location-segment range: %w", writeErr)
-		}
-		return nil
+		_, writeErr := fmt.Fprintf(b, ` range-start="%d" range-end="%d"/>`, s.RangeStart, s.RangeEnd)
+		return writeErr
 	})
 }
 
@@ -408,7 +398,7 @@ func (q *request) mergeinfoReport(b *bufio.Writer, x *report) error {
 			return ctxErr
 		}
 		if _, writeErr := fmt.Fprintf(b, "<S:mergeinfo-item><S:mergeinfo-path>%s</S:mergeinfo-path><S:mergeinfo-info>%s</S:mergeinfo-info></S:mergeinfo-item>", escape(k), escape(mergeinfo.String(m[k]))); writeErr != nil {
-			return fmt.Errorf("write mergeinfo-item: %w", writeErr)
+			return writeErr
 		}
 	}
 	return nil
@@ -424,16 +414,16 @@ func (q *request) inheritedPropsReport(b *bufio.Writer, x *report) error {
 			return ctxErr
 		}
 		if _, writeErr := fmt.Fprintf(b, "<S:iprop-item><S:iprop-path>%s</S:iprop-path>", escape(item.Path)); writeErr != nil {
-			return fmt.Errorf("write iprop-path: %w", writeErr)
+			return writeErr
 		}
 		for _, k := range slices.Sorted(maps.Keys(item.Props)) {
 			a, v := encoded(item.Props[k], "")
 			if _, writeErr := fmt.Fprintf(b, "<S:iprop-propname>%s</S:iprop-propname><S:iprop-propval%s>%s</S:iprop-propval>", escape(k), a, v); writeErr != nil {
-				return fmt.Errorf("write iprop-propval: %w", writeErr)
+				return writeErr
 			}
 		}
 		if _, writeErr := b.WriteString("</S:iprop-item>"); writeErr != nil {
-			return fmt.Errorf("write iprop-item end: %w", writeErr)
+			return writeErr
 		}
 	}
 	return nil
@@ -464,25 +454,23 @@ func writeReportLock(b *bufio.Writer, l *svn.Lock) error {
 		return nil
 	}
 	if _, err := fmt.Fprintf(b, "<S:lock><S:path>%s</S:path><S:token>%s</S:token><S:creationdate>%s</S:creationdate>", escape(l.Path), escape(l.Token), svn.FormatDate(l.CreationDate)); err != nil {
-		return fmt.Errorf("write lock header: %w", err)
+		return err
 	}
 	if !l.ExpirationDate.IsZero() {
 		if _, err := fmt.Fprintf(b, "<S:expirationdate>%s</S:expirationdate>", svn.FormatDate(l.ExpirationDate)); err != nil {
-			return fmt.Errorf("write lock expiration: %w", err)
+			return err
 		}
 	}
 	for _, field := range [2]struct{ tag, val string }{{"owner", l.Owner}, {"comment", l.Comment}} {
 		if field.val != "" {
 			a, val := encoded([]byte(field.val), "")
 			if _, err := fmt.Fprintf(b, "<S:%s%s>%s</S:%s>", field.tag, a, val, field.tag); err != nil {
-				return fmt.Errorf("write lock %s: %w", field.tag, err)
+				return err
 			}
 		}
 	}
-	if _, err := b.WriteString("</S:lock>"); err != nil {
-		return fmt.Errorf("write lock footer: %w", err)
-	}
-	return nil
+	_, err := b.WriteString("</S:lock>")
+	return err
 }
 
 func (q *request) fileRevsReport(b *bufio.Writer, x *report) error {
@@ -506,7 +494,7 @@ func (q *request) writeFileRevision(b *bufio.Writer, f ra.FileRevision) error {
 		return err
 	}
 	if _, err := fmt.Fprintf(b, `<S:file-rev path="%s" rev="%d">`, escape(f.Path), f.Revision); err != nil {
-		return fmt.Errorf("write file-rev start: %w", err)
+		return err
 	}
 	for _, k := range slices.Sorted(maps.Keys(f.RevProps)) {
 		if err := prop(b, "rev-prop", k, f.RevProps[k]); err != nil {
@@ -520,7 +508,7 @@ func (q *request) writeFileRevision(b *bufio.Writer, f ra.FileRevision) error {
 	}
 	if f.Merged {
 		if _, err := b.WriteString("<S:merged-revision/>"); err != nil {
-			return fmt.Errorf("write merged-revision: %w", err)
+			return err
 		}
 	}
 	if f.Delta != nil {
@@ -528,18 +516,16 @@ func (q *request) writeFileRevision(b *bufio.Writer, f ra.FileRevision) error {
 			return err
 		}
 	}
-	if _, err := b.WriteString("</S:file-rev>"); err != nil {
-		return fmt.Errorf("write file-rev end: %w", err)
-	}
-	return nil
+	_, err := b.WriteString("</S:file-rev>")
+	return err
 }
 
 func (q *request) writeFileRevDelta(b *bufio.Writer, stream delta.WindowReader) error {
 	if _, err := b.WriteString("<S:txdelta>"); err != nil {
-		return fmt.Errorf("write txdelta start: %w", err)
+		return err
 	}
 	enc := base64.NewEncoder(base64.StdEncoding, b)
-	w := delta.NewSvndiffWriter(enc, q.diffVersion(), -1)
+	w := delta.NewSvndiffWriter(enc, q.diffVersion(), zlib.DefaultCompression)
 	for {
 		if err := q.ctx.Err(); err != nil {
 			return err
@@ -549,36 +535,30 @@ func (q *request) writeFileRevDelta(b *bufio.Writer, stream delta.WindowReader) 
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("read file-rev delta window: %w", err)
+			return err
 		}
 		if writeErr := w.Window(win); writeErr != nil {
-			return fmt.Errorf("write file-rev delta window: %w", writeErr)
+			return writeErr
 		}
 	}
 	if err := w.Close(); err != nil {
-		return fmt.Errorf("close svndiff writer: %w", err)
+		return err
 	}
 	if err := enc.Close(); err != nil {
-		return fmt.Errorf("close base64 encoder: %w", err)
+		return err
 	}
-	if _, err := b.WriteString("</S:txdelta>"); err != nil {
-		return fmt.Errorf("write txdelta end: %w", err)
-	}
-	return nil
+	_, err := b.WriteString("</S:txdelta>")
+	return err
 }
 
 func prop(b *bufio.Writer, tag, k string, value []byte) error {
 	if value == nil && tag == "set-prop" {
-		if _, err := fmt.Fprintf(b, `<S:remove-prop name="%s"/>`, escape(k)); err != nil {
-			return fmt.Errorf("write remove-prop: %w", err)
-		}
-		return nil
+		_, err := fmt.Fprintf(b, `<S:remove-prop name="%s"/>`, escape(k))
+		return err
 	}
 	a, v := encoded(value, "")
-	if _, err := fmt.Fprintf(b, `<S:%s name="%s"%s>%s</S:%s>`, tag, escape(k), a, v, tag); err != nil {
-		return fmt.Errorf("write %s: %w", tag, err)
-	}
-	return nil
+	_, err := fmt.Fprintf(b, `<S:%s name="%s"%s>%s</S:%s>`, tag, escape(k), a, v, tag)
+	return err
 }
 
 func logChangeActionTag(action svn.LogChangeAction) (string, bool) {
@@ -647,7 +627,7 @@ func writeLogEntry(ctx context.Context, b *bufio.Writer, l *svn.LogEntry) error 
 		return err
 	}
 	if _, err := b.WriteString("<S:log-item>"); err != nil {
-		return fmt.Errorf("write log-item start: %w", err)
+		return err
 	}
 	for _, c := range l.ChangedPaths {
 		if err := writeLogChangedPath(b, c); err != nil {
@@ -656,7 +636,7 @@ func writeLogEntry(ctx context.Context, b *bufio.Writer, l *svn.LogEntry) error 
 	}
 	// The -1 record closes a merged child list (reports/log.c:250).
 	if _, err := fmt.Fprintf(b, "<D:version-name>%d</D:version-name>", l.Revision); err != nil {
-		return fmt.Errorf("write log version-name: %w", err)
+		return err
 	}
 	for _, k := range slices.Sorted(maps.Keys(l.RevProps)) {
 		if err := writeLogRevProp(b, k, l.RevProps[k]); err != nil {
@@ -669,18 +649,16 @@ func writeLogEntry(ctx context.Context, b *bufio.Writer, l *svn.LogEntry) error 
 func writeLogEntryFooter(b *bufio.Writer, l *svn.LogEntry) error {
 	if l.HasChildren {
 		if _, err := b.WriteString("<S:has-children/>"); err != nil {
-			return fmt.Errorf("write has-children: %w", err)
+			return err
 		}
 	}
 	if l.SubtractiveMerge {
 		if _, err := b.WriteString("<S:subtractive-merge/>"); err != nil {
-			return fmt.Errorf("write subtractive-merge: %w", err)
+			return err
 		}
 	}
-	if _, err := b.WriteString("</S:log-item>"); err != nil {
-		return fmt.Errorf("write log-item end: %w", err)
-	}
-	return nil
+	_, err := b.WriteString("</S:log-item>")
+	return err
 }
 
 func writeLogChangedPath(b *bufio.Writer, c svn.ChangedPath) error {
@@ -689,17 +667,15 @@ func writeLogChangedPath(b *bufio.Writer, c svn.ChangedPath) error {
 		return nil
 	}
 	if _, err := fmt.Fprintf(b, "<S:%s-path", tag); err != nil {
-		return fmt.Errorf("write changed-path start: %w", err)
+		return err
 	}
 	if c.CopyfromPath != "" {
 		if _, err := fmt.Fprintf(b, ` copyfrom-path="%s" copyfrom-rev="%d"`, escape(c.CopyfromPath), c.CopyfromRev); err != nil {
-			return fmt.Errorf("write changed-path copyfrom: %w", err)
+			return err
 		}
 	}
-	if _, err := fmt.Fprintf(b, ` node-kind="%s" text-mods="%s" prop-mods="%s">%s</S:%s-path>`, c.NodeKind, c.TextModified.String(), c.PropsModified.String(), escape(c.Path), tag); err != nil {
-		return fmt.Errorf("write changed-path body: %w", err)
-	}
-	return nil
+	_, err := fmt.Fprintf(b, ` node-kind="%s" text-mods="%s" prop-mods="%s">%s</S:%s-path>`, c.NodeKind, c.TextModified.String(), c.PropsModified.String(), escape(c.Path), tag)
+	return err
 }
 
 func writeLogRevProp(b *bufio.Writer, name string, val []byte) error {
@@ -708,10 +684,8 @@ func writeLogRevProp(b *bufio.Writer, name string, val []byte) error {
 		return prop(b, "revprop", name, val)
 	}
 	a, s := encoded(val, "")
-	if _, err := fmt.Fprintf(b, "<%s%s>%s</%s>", tag, a, s, tag); err != nil {
-		return fmt.Errorf("write log %s: %w", tag, err)
-	}
-	return nil
+	_, err := fmt.Fprintf(b, "<%s%s>%s</%s>", tag, a, s, tag)
+	return err
 }
 
 func listDirentField(propName string) svn.DirentFields {
@@ -771,10 +745,10 @@ func (q *request) writeListItem(b *bufio.Writer, fields svn.DirentFields, author
 		return err
 	}
 	if err := b.WriteByte('>'); err != nil {
-		return fmt.Errorf("write list item path: %w", err)
+		return err
 	}
 	if _, err := b.WriteString(escape(p)); err != nil {
-		return fmt.Errorf("write list item path: %w", err)
+		return err
 	}
 	if fields&svn.DirentLastAuthor != 0 && i.LastAuthor != "" {
 		escapedAuthor, err := q.cachedListAuthor(authors, i.CreatedRev)
@@ -782,13 +756,11 @@ func (q *request) writeListItem(b *bufio.Writer, fields svn.DirentFields, author
 			return err
 		}
 		if _, err := fmt.Fprintf(b, "<D:creator-displayname>%s</D:creator-displayname>", escapedAuthor); err != nil {
-			return fmt.Errorf("write list item author: %w", err)
+			return err
 		}
 	}
-	if _, err := b.WriteString("</S:item>"); err != nil {
-		return fmt.Errorf("write list item end: %w", err)
-	}
-	return nil
+	_, err := b.WriteString("</S:item>")
+	return err
 }
 
 func (q *request) cachedListAuthor(authors map[svn.Revnum]string, rev svn.Revnum) (string, error) {
@@ -815,26 +787,26 @@ func writeListItemOpenTag(b *bufio.Writer, fields svn.DirentFields, i *svn.Diren
 		kind = i.Kind.String()
 	}
 	if _, err := fmt.Fprintf(b, `<S:item node-kind="%s"`, kind); err != nil {
-		return fmt.Errorf("write list item start: %w", err)
+		return err
 	}
 	if fields&svn.DirentSize != 0 {
 		if _, err := fmt.Fprintf(b, ` size="%d"`, i.Size); err != nil {
-			return fmt.Errorf("write list item size: %w", err)
+			return err
 		}
 	}
 	if fields&svn.DirentHasProps != 0 {
 		if _, err := fmt.Fprintf(b, ` has-props="%t"`, i.HasProps); err != nil {
-			return fmt.Errorf("write list item has-props: %w", err)
+			return err
 		}
 	}
 	if fields&svn.DirentCreatedRev != 0 {
 		if _, err := fmt.Fprintf(b, ` created-rev="%d"`, i.CreatedRev); err != nil {
-			return fmt.Errorf("write list item created-rev: %w", err)
+			return err
 		}
 	}
 	if fields&svn.DirentTime != 0 {
 		if _, err := fmt.Fprintf(b, ` date="%s"`, svn.FormatDate(i.Time)); err != nil {
-			return fmt.Errorf("write list item date: %w", err)
+			return err
 		}
 	}
 	return nil

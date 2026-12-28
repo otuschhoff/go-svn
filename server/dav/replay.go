@@ -53,7 +53,7 @@ func (q *request) replay(b *bufio.Writer, x *report) error {
 	}
 	q.rev = rev
 	if _, err := b.WriteString(replayHeader); err != nil {
-		return fmt.Errorf("write replay report header: %w", err)
+		return err
 	}
 	if err := q.Replay(q.ctx, rev, low, send != reportValZero, replayEditor{b, q.diffVersion()}); err != nil {
 		return err
@@ -141,13 +141,11 @@ func (replayEditor) AbsentDirectory(context.Context, string) error { return nil 
 func (replayEditor) AbsentFile(context.Context, string) error      { return nil }
 func (e replayEditor) prop(ctx context.Context, kind, k string, v []byte) error {
 	if v == nil {
-		if _, err := fmt.Fprintf(e.b, `<S:change-%s-prop name="%s" del="true"/>`, kind, escape(k)); err != nil {
-			return fmt.Errorf("write replay property deletion: %w", err)
-		}
-		return nil
+		_, err := fmt.Fprintf(e.b, `<S:change-%s-prop name="%s" del="true"/>`, kind, escape(k))
+		return err
 	}
 	if _, err := fmt.Fprintf(e.b, `<S:change-%s-prop name="%s">`, kind, escape(k)); err != nil {
-		return fmt.Errorf("write replay property header: %w", err)
+		return err
 	}
 	var line [replayBase64EncodedLineBytes]byte
 	for len(v) > 0 {
@@ -158,10 +156,10 @@ func (e replayEditor) prop(ctx context.Context, kind, k string, v []byte) error 
 		encLen := base64.StdEncoding.EncodedLen(n)
 		base64.StdEncoding.Encode(line[:encLen], v[:n])
 		if _, err := e.b.Write(line[:encLen]); err != nil {
-			return fmt.Errorf("write replay property value: %w", err)
+			return err
 		}
 		if err := e.b.WriteByte('\n'); err != nil {
-			return fmt.Errorf("write replay property newline: %w", err)
+			return err
 		}
 		v = v[n:]
 	}
@@ -190,30 +188,28 @@ func writeReplayChecksumAttr(b *bufio.Writer, sum *svn.Checksum) error {
 	return b.WriteByte('"')
 }
 
-func (e replayFile) ApplyTextDelta(_ context.Context, sum *svn.Checksum) (delta.WindowHandler, error) {
+func (e replayFile) ApplyTextDelta(ctx context.Context, sum *svn.Checksum) (delta.WindowHandler, error) {
 	if _, err := e.b.WriteString("<S:apply-textdelta"); err != nil {
-		return nil, fmt.Errorf("write replay apply-textdelta: %w", err)
+		return nil, err
 	}
 	if err := writeReplayChecksumAttr(e.b, sum); err != nil {
-		return nil, fmt.Errorf("write replay apply-textdelta: %w", err)
+		return nil, err
 	}
 	if err := e.b.WriteByte('>'); err != nil {
-		return nil, fmt.Errorf("write replay apply-textdelta: %w", err)
+		return nil, err
 	}
-	return textDelta(e.b, e.version, replayApplyTextDeltaEnd), nil
+	return textDelta(ctx, e.b, e.version, replayApplyTextDeltaEnd), nil
 }
 
 func (e replayFile) Close(_ context.Context, sum *svn.Checksum) error {
 	if _, err := e.b.WriteString("<S:close-file"); err != nil {
-		return fmt.Errorf("write replay close-file: %w", err)
+		return err
 	}
 	if err := writeReplayChecksumAttr(e.b, sum); err != nil {
-		return fmt.Errorf("write replay close-file: %w", err)
+		return err
 	}
-	if _, err := e.b.WriteString(davEmptyTagClose); err != nil {
-		return fmt.Errorf("write replay close-file: %w", err)
-	}
-	return nil
+	_, err := e.b.WriteString(davEmptyTagClose)
+	return err
 }
 
 func (e replayEditor) Close(context.Context) error {

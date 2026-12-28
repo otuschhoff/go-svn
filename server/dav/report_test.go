@@ -393,7 +393,7 @@ func TestReportEdgeCases(t *testing.T) {
 		if err := writeListItemOpenTag(bw, svn.DirentAll, nil); err != nil {
 			t.Fatalf("writeListItemOpenTag(nil): %v", err)
 		}
-		if h := textDelta(nil, 0, "</S:txdelta>"); h != nil {
+		if h := textDelta(t.Context(), nil, 0, "</S:txdelta>"); h != nil {
 			t.Fatalf("textDelta(nil) = %v, want nil", h)
 		}
 		if err := bw.Flush(); err != nil || buf.Len() != 0 {

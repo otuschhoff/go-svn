@@ -2,6 +2,7 @@ package dav
 
 import (
 	"bufio"
+	"compress/zlib"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -80,30 +81,25 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 	if e = rp.FinishReport(ctx); e != nil {
 		return e
 	}
-	if _, err := b.WriteString(updateReportFooter); err != nil {
-		return fmt.Errorf("write update report footer: %w", err)
-	}
-	return nil
+	_, err := b.WriteString(updateReportFooter)
+	return err
 }
 
 func (ed *updateEditor) writeHeader() error {
 	if _, err := ed.b.WriteString(updateReportHeader); err != nil {
-		return fmt.Errorf("write update report header: %w", err)
+		return err
 	}
 	if ed.bulk {
 		if _, err := ed.b.WriteString(` send-all="true"`); err != nil {
-			return fmt.Errorf("write update report header: %w", err)
+			return err
 		}
 	}
 	if ed.inline {
 		if _, err := ed.b.WriteString(` inline-props="true"`); err != nil {
-			return fmt.Errorf("write update report header: %w", err)
+			return err
 		}
 	}
-	if err := ed.b.WriteByte('>'); err != nil {
-		return fmt.Errorf("write update report header: %w", err)
-	}
-	return nil
+	return ed.b.WriteByte('>')
 }
 
 // beginReport selects the operation that the request arguments describe.
@@ -348,10 +344,7 @@ func (i *item) writeOpenTail(sha1 *svn.Checksum, wantSHA1 bool, created svn.Revn
 	if !i.added || i.shaHex == "" {
 		return nil
 	}
-	if err := i.writeAttr(" sha1-checksum", i.shaHex); err != nil {
-		return fmt.Errorf("write update file checksum: %w", err)
-	}
-	return nil
+	return i.writeAttr(" sha1-checksum", i.shaHex)
 }
 
 func (ed *updateEditor) writeSpecialURL(stub string, created svn.Revnum, escapedFull string) error {
@@ -450,7 +443,7 @@ func (d directory) Close(context.Context) error {
 	return d.b.WriteByte('>')
 }
 
-func (f file) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
+func (f file) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
 	f.changed = true
 	if base != nil {
 		f.baseHex = base.Hex()
@@ -459,26 +452,31 @@ func (f file) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.Windo
 		return nil, nil
 	}
 	if _, err := f.b.WriteString("<S:txdelta"); err != nil {
-		return nil, fmt.Errorf("write update txdelta: %w", err)
+		return nil, err
 	}
 	if f.baseHex != "" {
 		if err := f.writeAttr(" base-checksum", f.baseHex); err != nil {
-			return nil, fmt.Errorf("write update txdelta: %w", err)
+			return nil, err
 		}
 	}
 	if err := f.b.WriteByte('>'); err != nil {
-		return nil, fmt.Errorf("write update txdelta: %w", err)
+		return nil, err
 	}
-	return textDelta(f.b, f.q.diffVersion(), updateTxDeltaEnd), nil
+	return textDelta(ctx, f.b, f.q.diffVersion(), updateTxDeltaEnd), nil
 }
 
-func textDelta(b *bufio.Writer, version int, end string) delta.WindowHandler {
+func textDelta(ctx context.Context, b *bufio.Writer, version int, end string) delta.WindowHandler {
 	if b == nil {
 		return nil
 	}
 	enc := base64.NewEncoder(base64.StdEncoding, b)
-	w := delta.NewSvndiffWriter(enc, version, -1)
+	w := delta.NewSvndiffWriter(enc, version, zlib.DefaultCompression)
 	return delta.WindowHandlerFunc(func(win *delta.Window) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if win != nil {
 			return w.Window(win)
 		}
