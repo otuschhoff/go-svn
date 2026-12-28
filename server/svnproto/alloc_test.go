@@ -7,6 +7,8 @@ import (
 	"errors"
 	"log/slog"
 	"testing"
+
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 type noopEnabledHandler struct{}
@@ -29,6 +31,11 @@ func TestSvnprotoZeroAllocs(t *testing.T) {
 
 	disabledConn := &connection{logger: slog.New(slog.DiscardHandler), host: "127.0.0.1", user: "alice", logRepo: "repo", ctx: t.Context()}
 	enabledConn := &connection{logger: slog.New(noopEnabledHandler{}), host: "127.0.0.1", user: "alice", logRepo: "repo", ctx: t.Context()}
+	stdRevProps := svn.Props{
+		"svn:author": []byte("alice"),
+		"svn:date":   []byte("2026-01-01T00:00:00.000000Z"),
+		"svn:log":    []byte("commit message"),
+	}
 
 	for _, tc := range []struct {
 		name string
@@ -37,6 +44,9 @@ func TestSvnprotoZeroAllocs(t *testing.T) {
 		{"foldUsername_lower_noop", func() { _ = foldUsername("alice", caseLower) }},
 		{"foldUsername_upper_noop", func() { _ = foldUsername("ALICE", caseUpper) }},
 		{"propItems_empty", func() { _ = propItems(nil) }},
+		{"extraLogPropItems_standard_only", func() { _ = extraLogPropItems(stdRevProps) }},
+		{"readName_canonical", func() { _, _ = readName("trunk/pkg/service/handler.go") }},
+		{"logActionWord_modified", func() { _ = logActionWord(svn.LogModified) }},
 		{"boundedSVNError_wide_multi", func() { _, _ = boundedSVNError(wideErr) }},
 		{"sanitizeLogString_clean", func() { _ = sanitizeLogString("alice-dev_01") }},
 		{"logEvent_disabled_handler", func() { disabledConn.logEvent(disabledConn.ctx, slog.LevelInfo, "get-latest-rev", 0) }},

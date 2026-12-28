@@ -160,6 +160,9 @@ func boundedSVNError(err error) (svn.Code, *svn.Error) {
 			continue
 		}
 		if e, ok := cur.(*svn.Error); ok { //nolint:errorlint // intentionally bounded non-recursive unwrap to guard against cyclic error chains
+			if e == nil {
+				continue
+			}
 			return e.Code, e
 		}
 		if code, ok := cur.(svn.Code); ok && !hasCode { //nolint:errorlint // intentionally bounded non-recursive unwrap to guard against cyclic error chains
@@ -180,6 +183,9 @@ func boundedSVNError(err error) (svn.Code, *svn.Error) {
 // pushBoundedUnwrap pushes err's unwrapped child(ren) in left-first DFS order,
 // capping both inspected children and total pending stack depth to remaining.
 func pushBoundedUnwrap(stack []error, err error, remaining int) []error {
+	if isNilInterface(err) {
+		return stack
+	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		children := multi.Unwrap()
 		if len(children) > remaining {

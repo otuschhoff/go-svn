@@ -20,9 +20,9 @@
 //     capped at 262,144 items / 64 MiB by default (scaling proportionally when a
 //     larger MaxRequestSize is configured).
 //   - Error serialization walks up to 64 unwrap hops iteratively via
-//     boundedSVNError (safe against cyclic wrappers and wide multi-errors) and
-//     emits only public SVN error codes/messages without leaking local paths or
-//     credentials.
+//     boundedSVNError (safe against cyclic wrappers, wide multi-errors, and
+//     typed-nil *svn.Error values) and emits only public SVN error
+//     codes/messages without leaking local paths or credentials.
 //   - Commit property validation follows Apache svnserve /
 //     libsvn_repos/fs-wrap.c:svn_repos_fs_change_node_prop precedence:
 //     non-nil svn:mergeinfo values are checked for NUL terminators and bounded

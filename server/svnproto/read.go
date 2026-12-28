@@ -198,9 +198,13 @@ func parseFields(fields []rasvn.Item) (svn.DirentFields, error) {
 	return result, nil
 }
 
+func hasDotDotRelpath(name string) bool {
+	return name == ".." || strings.HasPrefix(name, "../") || strings.HasSuffix(name, "/..") || strings.Contains(name, "/../")
+}
+
 func readName(name string) (string, error) {
 	name = svnpath.RelpathCanonicalize(name)
-	if strings.ContainsRune(name, 0) || strings.Contains("/"+name+"/", "/../") {
+	if strings.IndexByte(name, 0) >= 0 || hasDotDotRelpath(name) {
 		return "", svn.ErrRASvnMalformedData
 	}
 	return name, nil

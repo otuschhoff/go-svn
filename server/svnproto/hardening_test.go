@@ -492,3 +492,38 @@ func TestLogEventSanitizesControlCharacters(t *testing.T) {
 		t.Fatalf("unexpected sanitized log output: %q", trimmed)
 	}
 }
+
+func TestTypedNilSVNErrorAndReadNameHardening(t *testing.T) {
+	t.Parallel()
+	var typedNil *svn.Error
+	var errIface error = typedNil
+	if code, se := boundedSVNError(errIface); code != svn.ErrFSGeneral || se != nil {
+		t.Fatalf("boundedSVNError(typed-nil *svn.Error) = (%v, %v), want (ErrFSGeneral, nil)", code, se)
+	}
+	joined := errors.Join(errIface, svn.NewError(svn.ErrFSConflict, "real conflict"))
+	if code, se := boundedSVNError(joined); code != svn.ErrFSConflict || se == nil || se.Message != "real conflict" {
+		t.Fatalf("boundedSVNError(Join(typed-nil, ErrFSConflict)) = (%v, %v), want ErrFSConflict", code, se)
+	}
+
+	for _, bad := range []string{"..", "../a", "a/..", "a/../b", "a\x00b"} {
+		if _, err := readName(bad); !errors.Is(err, svn.ErrRASvnMalformedData) {
+			t.Fatalf("readName(%q) = %v, want ErrRASvnMalformedData", bad, err)
+		}
+	}
+	for _, valid := range []string{"", "trunk/pkg/a..b/..hidden/file.go"} {
+		if got, err := readName(valid); err != nil || got != valid {
+			t.Fatalf("readName(%q) = (%q, %v), want (%q, nil)", valid, got, err, valid)
+		}
+	}
+
+	// extraLogPropItems returns nil for standard-only revprops and sorts extra revprops.
+	stdOnly := svn.Props{"svn:author": []byte("alice"), "svn:date": []byte("2026-01-01T00:00:00.000000Z"), "svn:log": []byte("msg")}
+	if got := extraLogPropItems(stdOnly); got != nil {
+		t.Fatalf("extraLogPropItems(stdOnly) = %+v, want nil", got)
+	}
+	withExtra := svn.Props{"svn:author": []byte("alice"), "z:custom": []byte("2"), "a:custom": []byte("1")}
+	extra := extraLogPropItems(withExtra)
+	if len(extra) != 2 || string(extra[0].List[0].String) != "a:custom" || string(extra[1].List[0].String) != "z:custom" {
+		t.Fatalf("extraLogPropItems(withExtra) = %+v", extra)
+	}
+}

@@ -90,7 +90,7 @@ func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum,
 	case svn.ErrFSNoUser:
 		msg = fmt.Sprintf("No username is currently associated with filesystem '%s'", uuid)
 	case svn.ErrFSOutOfDate:
-		if detail, ok := errors.AsType[*svn.Error](err); ok && detail.Code == code &&
+		if detail, ok := errors.AsType[*svn.Error](err); ok && detail != nil && detail.Code == code &&
 			(strings.HasPrefix(detail.Message, "Lock failed:") || strings.HasPrefix(detail.Message, "Path '")) {
 			return detail
 		}

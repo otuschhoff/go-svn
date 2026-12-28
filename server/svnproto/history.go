@@ -77,7 +77,7 @@ func (c *connection) historyErrorRev(ctx context.Context, start, end svn.Revnum)
 }
 
 func (c *connection) notFoundHistoryError(ctx context.Context, err error, start, end svn.Revnum, name string) error {
-	if detail, ok := errors.AsType[*svn.Error](err); ok && strings.HasPrefix(detail.Message, "File not found:") {
+	if detail, ok := errors.AsType[*svn.Error](err); ok && detail != nil && strings.HasPrefix(detail.Message, "File not found:") {
 		return err
 	}
 	rev, revErr := c.historyErrorRev(ctx, start, end)
@@ -85,7 +85,7 @@ func (c *connection) notFoundHistoryError(ctx context.Context, err error, start,
 		return err
 	}
 	missingPath := name
-	if detail, ok := errors.AsType[*svn.Error](err); ok && detail.Message != "" {
+	if detail, ok := errors.AsType[*svn.Error](err); ok && detail != nil && detail.Message != "" {
 		missingPath = detail.Message
 	}
 	full := "/" + strings.TrimPrefix(missingPath, "/")
@@ -188,14 +188,43 @@ func extraLogPropItems(revProps svn.Props) []rasvn.Item {
 	if len(revProps) == 0 {
 		return nil
 	}
-	items := make([]rasvn.Item, 0, len(revProps))
-	for _, name := range slices.Sorted(maps.Keys(revProps)) {
+	var keyStack [stackPropNameSlots]string
+	keys := keyStack[:0]
+	for name := range revProps {
 		if name == props.Author || name == props.Date || name == props.Log {
 			continue
 		}
+		if len(keys) == cap(keys) && len(keys) == len(keyStack) {
+			grown := make([]string, len(keys), len(revProps))
+			copy(grown, keys)
+			keys = grown
+		}
+		keys = append(keys, name)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	slices.Sort(keys)
+	items := make([]rasvn.Item, 0, len(keys))
+	for _, name := range keys {
 		items = append(items, rasvn.List(str(name), rasvn.String(revProps[name])))
 	}
 	return items
+}
+
+func logActionWord(action svn.LogChangeAction) rasvn.Item {
+	switch action {
+	case svn.LogAdded:
+		return rasvn.Word("A")
+	case svn.LogDeleted:
+		return rasvn.Word("D")
+	case svn.LogModified:
+		return rasvn.Word("M")
+	case svn.LogReplaced:
+		return rasvn.Word("R")
+	default:
+		return rasvn.Word(string(action))
+	}
 }
 
 // serve.c: path_change_receiver, revision_receiver. ralocal emits balanced
@@ -225,7 +254,7 @@ func (c *connection) log(ctx context.Context, params []rasvn.Item) error {
 				from = rasvn.List(str(ch.CopyfromPath), rasvn.Number(uint64(ch.CopyfromRev))) //nolint:gosec // Validated non-negative by CopyfromRev.IsValid().
 			}
 			flags := rasvn.List(str(ch.NodeKind.String()), boolean(ch.TextModified == svn.TristateTrue), boolean(ch.PropsModified == svn.TristateTrue))
-			changes = append(changes, rasvn.List(str(ch.Path), rasvn.Word(string(ch.Action)), from, flags))
+			changes = append(changes, rasvn.List(str(ch.Path), logActionWord(ch.Action), from, flags))
 		}
 		revProps := entry.RevProps
 		author, date, msg := revProps[props.Author], revProps[props.Date], revProps[props.Log]
@@ -387,8 +416,17 @@ func (c *connection) fileRev(ctx context.Context, rev ra.FileRevision) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	diffs := make([]rasvn.Item, 0, len(rev.PropDiffs))
-	for _, name := range slices.Sorted(maps.Keys(rev.PropDiffs)) {
+	var diffKeyStack [stackPropNameSlots]string
+	diffKeys := diffKeyStack[:0]
+	if len(rev.PropDiffs) > len(diffKeyStack) {
+		diffKeys = make([]string, 0, len(rev.PropDiffs))
+	}
+	for name := range rev.PropDiffs {
+		diffKeys = append(diffKeys, name)
+	}
+	slices.Sort(diffKeys)
+	diffs := make([]rasvn.Item, 0, len(diffKeys))
+	for _, name := range diffKeys {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
