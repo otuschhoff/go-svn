@@ -108,6 +108,20 @@ type nonComparableMultiErr struct {
 func (nonComparableMultiErr) Error() string     { return "non-comparable-multi" }
 func (e nonComparableMultiErr) Unwrap() []error { return e.children }
 
+type closureWrapErr func() error
+
+func (closureWrapErr) Error() string   { return "closure-wrap" }
+func (f closureWrapErr) Unwrap() error { return f() }
+
+type closureMultiErr func() []error
+
+func (closureMultiErr) Error() string     { return "closure-multi" }
+func (f closureMultiErr) Unwrap() []error { return f() }
+
+func makeClosureWrap(child error) closureWrapErr {
+	return func() error { return child }
+}
+
 func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 	t.Parallel()
 	var typedNilSVN *Error
@@ -272,6 +286,44 @@ func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 	}
 	if traced := Trace(nestedMultiJoined); !errors.Is(traced, ErrFSNotFound) {
 		t.Fatalf("Trace(2x nested non-comparable multi-errors) = %v, want ErrFSNotFound", traced)
+	}
+
+	// Distinct closures created at the same call site share a function code pointer
+	// but capture different children; nesting them must not conflate them as a cycle.
+	nestedClosures := errors.Join(
+		makeClosureWrap(makeClosureWrap(NewError(ErrFSNotFound, "from-closure"))),
+		NewError(ErrWCLocked, "later-sibling"),
+	)
+	if code, ok := ErrorCode(nestedClosures); !ok || code != ErrFSNotFound {
+		t.Fatalf("ErrorCode(nested closures) = (%v, %v), want (ErrFSNotFound, true)", code, ok)
+	}
+	if traced := Trace(nestedClosures); !errors.Is(traced, ErrFSNotFound) {
+		t.Fatalf("Trace(nested closures) = %v, want ErrFSNotFound", traced)
+	}
+
+	// Branching closure cycle still terminates cleanly and reaches trailing sibling.
+	var cyclicClosure closureMultiErr
+	cyclicClosure = func() []error { return []error{cyclicClosure, cyclicClosure} }
+	cyclicClosureJoined := errors.Join(cyclicClosure, NewError(ErrWCLocked, "after-closure-cycle"))
+	if code, ok := ErrorCode(cyclicClosureJoined); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(closure branching cycle) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+	if traced := Trace(cyclicClosureJoined); !errors.Is(traced, ErrWCLocked) {
+		t.Fatalf("Trace(closure branching cycle) = %v, want ErrWCLocked", traced)
+	}
+
+	// 40-level diamond DAG of non-comparable multi-errors (2^40 paths without
+	// memoization) before a valid trailing sibling must finish in microseconds.
+	dag := errors.New("leaf")
+	for range 40 {
+		dag = nonComparableMultiErr{children: []error{dag, dag}}
+	}
+	dagJoined := errors.Join(dag, NewError(ErrWCLocked, "after-40-level-dag"))
+	if code, ok := ErrorCode(dagJoined); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(40-level non-comparable DAG) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+	if traced := Trace(dagJoined); !errors.Is(traced, ErrWCLocked) {
+		t.Fatalf("Trace(40-level non-comparable DAG) = %v, want ErrWCLocked", traced)
 	}
 
 	// Subslices sharing a backing-array start but having different lengths must

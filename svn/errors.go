@@ -15,6 +15,9 @@ type Code int32
 const (
 	maxErrorChainDepth        = 64
 	maxShallowValueFieldDepth = 16
+	maxOpaqueClosureVisits    = 256
+	fnvOffset64               = 14695981039346656037
+	fnvPrime64                = 1099511628211
 	errorDecimalBase          = 10
 )
 
@@ -173,17 +176,17 @@ func ErrorCode(err error) (Code, bool) {
 		return e, true
 	}
 	var state errorCodeWalkState
-	if code, ok := state.walk(err, 0); ok {
+	if code, ok := state.walk(err, 0, 0, nil); ok {
 		return code, true
 	}
 	return state.bareCode, state.foundBare
 }
 
 type errorCodeWalkState struct {
-	bareCode        Code
-	foundBare       bool
-	visited         map[any]int
-	activeUnkeyable []reflect.Value
+	bareCode         Code
+	foundBare        bool
+	visited          map[any]int
+	visitedUnkeyable map[unkeyableBucketKey][]unkeyableVisit
 }
 
 type refErrorKey struct {
@@ -193,6 +196,16 @@ type refErrorKey struct {
 	capacity int
 }
 
+type unkeyableBucketKey struct {
+	typ  reflect.Type
+	hash uint64
+}
+
+type unkeyableVisit struct {
+	rv       reflect.Value
+	minDepth int
+}
+
 func errorVisitKey(err error) (any, bool) {
 	rv := reflect.ValueOf(err)
 	if !rv.IsValid() {
@@ -200,7 +213,7 @@ func errorVisitKey(err error) (any, bool) {
 	}
 	// Require reflexive equality so comparable error values containing NaN
 	// (where rv.Equal(rv) is false and map lookups never match) fall back to
-	// active-path shallow-value cycle detection instead of missing map lookups.
+	// shallow-value memoization instead of missing map lookups.
 	if rv.Comparable() {
 		if rv.Equal(rv) { //nolint:gocritic // intentional reflexive check to exclude NaN-containing values
 			return err, true
@@ -228,18 +241,152 @@ func (s *errorCodeWalkState) markVisitedKey(key any, depth int) bool {
 	return false
 }
 
-// pushUnkeyable checks whether an unkeyable/NaN error value matches any active
-// ancestor by shallow bitwise identity (distinguishing true cycles from distinct
-// acyclic same-type wrappers) and appends it to the active path stack.
-func (s *errorCodeWalkState) pushUnkeyable(err error) bool {
+// enterUnkeyable memoizes identifiable unkeyable/NaN errors by shallow bitwise
+// identity and minimum visited depth (preventing both cycles and exponential
+// DAG re-expansion while preserving shallower revisits). Errors containing
+// non-nil func closures cannot be compared by code pointer and instead use a
+// per-branch visit budget when branching.
+func (s *errorCodeWalkState) enterUnkeyable(err error, depth, branchDepth int, opaqueBudget *int) (*int, bool) {
 	rv := reflect.ValueOf(err)
-	for _, prev := range s.activeUnkeyable {
-		if sameShallowValue(rv, prev, 0) {
-			return false
+	if hash, identifiable := hashShallowValue(rv, 0); identifiable {
+		return opaqueBudget, s.recordUnkeyableVisit(rv, hash, depth)
+	}
+	_, isMulti := any(err).(interface{ Unwrap() []error })
+	if branchDepth == 0 && !isMulti {
+		return opaqueBudget, true
+	}
+	if opaqueBudget == nil {
+		b := maxOpaqueClosureVisits
+		opaqueBudget = &b
+	}
+	if *opaqueBudget <= 0 {
+		return opaqueBudget, false
+	}
+	*opaqueBudget--
+	return opaqueBudget, true
+}
+
+func (s *errorCodeWalkState) recordUnkeyableVisit(rv reflect.Value, hash uint64, depth int) bool {
+	bucketKey := unkeyableBucketKey{typ: rv.Type(), hash: hash}
+	if s.visitedUnkeyable == nil {
+		s.visitedUnkeyable = make(map[unkeyableBucketKey][]unkeyableVisit)
+	}
+	bucket := s.visitedUnkeyable[bucketKey]
+	for i := range bucket {
+		if sameShallowValue(rv, bucket[i].rv, 0) {
+			if bucket[i].minDepth <= depth {
+				return false
+			}
+			bucket[i].minDepth = depth
+			return true
 		}
 	}
-	s.activeUnkeyable = append(s.activeUnkeyable, rv)
+	s.visitedUnkeyable[bucketKey] = append(bucket, unkeyableVisit{rv: rv, minDepth: depth})
 	return true
+}
+
+func fnvMixUint64(h, v uint64) uint64 {
+	return (h ^ v) * fnvPrime64
+}
+
+func hashShallowValue(v reflect.Value, depth int) (uint64, bool) {
+	if depth >= maxShallowValueFieldDepth || !v.IsValid() {
+		return 0, false
+	}
+	h := fnvMixUint64(fnvOffset64, uint64(v.Kind()))
+	switch v.Kind() {
+	case reflect.Bool:
+		if v.Bool() {
+			return fnvMixUint64(h, 1), true
+		}
+		return fnvMixUint64(h, 0), true
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return fnvMixUint64(h, uint64(v.Int())), true //nolint:gosec // bit-preserving hash mix
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return fnvMixUint64(h, v.Uint()), true
+	case reflect.String:
+		return hashShallowString(h, v.String()), true
+	case reflect.Float32:
+		return fnvMixUint64(h, uint64(math.Float32bits(float32(v.Float())))), true
+	case reflect.Float64:
+		return fnvMixUint64(h, math.Float64bits(v.Float())), true
+	case reflect.Complex64, reflect.Complex128:
+		return hashComplexBits(h, v), true
+	case reflect.Slice:
+		h = fnvMixUint64(h, uint64(v.Pointer()))
+		h = fnvMixUint64(h, uint64(v.Len()))          //nolint:gosec // non-negative slice length
+		return fnvMixUint64(h, uint64(v.Cap())), true //nolint:gosec // non-negative slice capacity
+	case reflect.Map, reflect.Chan, reflect.Pointer, reflect.UnsafePointer:
+		return fnvMixUint64(h, uint64(v.Pointer())), true
+	case reflect.Func:
+		// reflect.Value.Pointer returns code address, not closure state; only
+		// nil functions have reliable identity.
+		if v.IsNil() {
+			return h, true
+		}
+		return 0, false
+	case reflect.Interface:
+		return hashShallowInterface(h, v, depth)
+	case reflect.Struct:
+		return hashShallowStruct(h, v, depth)
+	case reflect.Array:
+		return hashShallowArray(h, v, depth)
+	case reflect.Invalid:
+		return 0, false
+	}
+	return 0, false
+}
+
+func hashShallowString(h uint64, s string) uint64 {
+	h = fnvMixUint64(h, uint64(len(s)))
+	for i := range len(s) {
+		h = fnvMixUint64(h, uint64(s[i]))
+	}
+	return h
+}
+
+func hashComplexBits(h uint64, v reflect.Value) uint64 {
+	if v.Kind() == reflect.Complex64 {
+		c := complex64(v.Complex())
+		h = fnvMixUint64(h, uint64(math.Float32bits(real(c))))
+		return fnvMixUint64(h, uint64(math.Float32bits(imag(c))))
+	}
+	c := v.Complex()
+	h = fnvMixUint64(h, math.Float64bits(real(c)))
+	return fnvMixUint64(h, math.Float64bits(imag(c)))
+}
+
+func hashShallowInterface(h uint64, v reflect.Value, depth int) (uint64, bool) {
+	if v.IsNil() {
+		return h, true
+	}
+	eh, ok := hashShallowValue(v.Elem(), depth+1)
+	if !ok {
+		return 0, false
+	}
+	return fnvMixUint64(h, eh), true
+}
+
+func hashShallowStruct(h uint64, v reflect.Value, depth int) (uint64, bool) {
+	for _, fv := range v.Fields() {
+		fh, ok := hashShallowValue(fv, depth+1)
+		if !ok {
+			return 0, false
+		}
+		h = fnvMixUint64(h, fh)
+	}
+	return h, true
+}
+
+func hashShallowArray(h uint64, v reflect.Value, depth int) (uint64, bool) {
+	for i := range v.Len() {
+		eh, ok := hashShallowValue(v.Index(i), depth+1)
+		if !ok {
+			return 0, false
+		}
+		h = fnvMixUint64(h, eh)
+	}
+	return h, true
 }
 
 func sameShallowValue(a, b reflect.Value, depth int) bool {
@@ -263,8 +410,11 @@ func sameShallowValue(a, b reflect.Value, depth int) bool {
 		return sameComplexBits(a, b)
 	case reflect.Slice:
 		return a.Pointer() == b.Pointer() && a.Len() == b.Len() && a.Cap() == b.Cap()
-	case reflect.Map, reflect.Func, reflect.Chan, reflect.Pointer, reflect.UnsafePointer:
+	case reflect.Map, reflect.Chan, reflect.Pointer, reflect.UnsafePointer:
 		return a.Pointer() == b.Pointer()
+	case reflect.Func:
+		// Distinct closures share a code pointer; never conflate non-nil funcs.
+		return a.IsNil() && b.IsNil()
 	case reflect.Interface:
 		return sameShallowInterface(a, b, depth)
 	case reflect.Struct:
@@ -311,38 +461,39 @@ func sameShallowArray(a, b reflect.Value, depth int) bool {
 	return true
 }
 
-func (s *errorCodeWalkState) walk(err error, depth int) (Code, bool) {
+func (s *errorCodeWalkState) walk(err error, depth, branchDepth int, opaqueBudget *int) (Code, bool) {
 	if depth >= maxErrorChainDepth || isNilError(err) {
 		return 0, false
 	}
 	key, keyable := errorVisitKey(err)
 	if !keyable {
-		if !s.pushUnkeyable(err) {
+		var ok bool
+		opaqueBudget, ok = s.enterUnkeyable(err, depth, branchDepth, opaqueBudget)
+		if !ok {
 			return 0, false
 		}
-		defer func() { s.activeUnkeyable = s.activeUnkeyable[:len(s.activeUnkeyable)-1] }()
 	} else if s.visited != nil && s.markVisitedKey(key, depth) {
 		return 0, false
 	}
 	if code, matched := matchErrorCodeNode(err, &s.bareCode, &s.foundBare); matched {
 		return code, true
 	}
-	return s.walkChildren(err, key, keyable, depth)
+	return s.walkChildren(err, key, keyable, depth, branchDepth, opaqueBudget)
 }
 
-func (s *errorCodeWalkState) walkChildren(err error, key any, keyable bool, depth int) (Code, bool) {
+func (s *errorCodeWalkState) walkChildren(err error, key any, keyable bool, depth, branchDepth int, opaqueBudget *int) (Code, bool) {
 	switch u := any(err).(type) {
 	case interface{ Unwrap() error }:
 		if keyable && depth > 0 && s.visited == nil {
 			s.markVisitedKey(key, depth)
 		}
-		return s.walk(u.Unwrap(), depth+1)
+		return s.walk(u.Unwrap(), depth+1, branchDepth, opaqueBudget)
 	case interface{ Unwrap() []error }:
 		if keyable && s.visited == nil {
 			s.markVisitedKey(key, depth)
 		}
 		for _, child := range u.Unwrap() {
-			if code, matched := s.walk(child, depth+1); matched {
+			if code, matched := s.walk(child, depth+1, branchDepth+1, opaqueBudget); matched {
 				return code, true
 			}
 		}
