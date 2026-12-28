@@ -943,14 +943,16 @@ Apache wire parity and DoS/panic resilience under concurrent load:
   `bufio.Writer` (`acquireReportWriter`) after pre-validating arguments and
   repository state so invalid requests still return clean `4xx`/`5xx` responses
   before `200 OK` is committed. File `GET` streams fulltexts (`io.Copy`) and
-  svndiff deltas (`delta.SendStream`) directly from FSFS; `PROPFIND Depth:1`
-  and large directory `GET` listings (`> 64` entries) likewise stream through
-  pooled 32 KiB writers in `O(1)` buffer memory (resolving `Depth:1` child lock
-  headers before `WriteHeader`), while small directory `GET` responses remain
-  buffered with an exact `Content-Length`. `PROPFIND`/directory loops and
-  history `REPORT` callbacks check `ctx.Err()` per entry, and `responseTracker`
-  tracks response commitment so mid-stream failures abort cleanly rather than
-  appending trailing `<D:error>` XML to an already-started HTTP body.
+  svndiff deltas (`delta.SendStream`) directly from FSFS; non-empty `PROPFIND
+  Depth:1` collections and large directory `GET` listings (`> 64` entries)
+  likewise stream through pooled 32 KiB writers in `O(1)` buffer memory
+  (resolving the final `Depth:1` child lock headers before `WriteHeader`), while
+  `PROPFIND Depth:0`, empty `Depth:1` collections, and small directory `GET`
+  responses (`<= 64` entries) remain buffered with an exact `Content-Length`.
+  `PROPFIND`/directory loops and history `REPORT` callbacks check `ctx.Err()`
+  per entry, and `responseTracker` tracks response commitment so mid-stream
+  failures abort cleanly rather than appending trailing `<D:error>` XML to an
+  already-started HTTP body.
 * **Bounded DAV request bodies & activity sweeps (`server/dav`):** `Handler`
   applies `http.MaxBytesReader` whenever `MaxRequestSize > 0`, while control XML
   decoders (`REPORT`, `LOCK`, `MERGE`, `CHECKOUT`) and skel `POST`

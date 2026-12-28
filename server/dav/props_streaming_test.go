@@ -45,6 +45,28 @@ func TestPropfindDepth1StreamsValidMultistatusAndPreservesErrors(t *testing.T) {
 	if len(ms.Responses) < 2 {
 		t.Fatalf("expected parent + children responses, got %d: %+v", len(ms.Responses), ms.Responses)
 	}
+	if w.Header().Get("Content-Length") != "" {
+		t.Fatalf("expected non-empty Depth:1 PROPFIND to stream without Content-Length, got %q", w.Header().Get("Content-Length"))
+	}
+
+	// Depth:1 on an empty collection stays buffered with an exact Content-Length.
+	emptyParent := t.TempDir()
+	emptyRepo, err := repos.Create(t.Context(), filepath.Join(emptyParent, "empty"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = emptyRepo.Close() }()
+	hEmpty := &Handler{ParentPath: emptyParent}
+	reqEmpty := httptest.NewRequest("PROPFIND", "/empty", nil)
+	reqEmpty.Header.Set(davxml.Depth, "1")
+	wEmpty := httptest.NewRecorder()
+	hEmpty.ServeHTTP(wEmpty, reqEmpty)
+	if wEmpty.Code != http.StatusMultiStatus {
+		t.Fatalf("empty Depth:1 PROPFIND status = %d, want 207", wEmpty.Code)
+	}
+	if got := wEmpty.Header().Get("Content-Length"); got != strconv.Itoa(wEmpty.Body.Len()) {
+		t.Fatalf("empty Depth:1 Content-Length = %q, want %d", got, wEmpty.Body.Len())
+	}
 
 	// Depth:0 on a single resource preserves exact Content-Length.
 	req0 := httptest.NewRequest("PROPFIND", "/basic/trunk", nil)
