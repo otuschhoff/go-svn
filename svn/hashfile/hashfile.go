@@ -13,10 +13,15 @@
 //
 // # Defensive Bounds and Pooling
 //
-// Individual records are capped at 64 MiB, header lines at 128 bytes, record
-// counts at 1,000,000, and aggregate payload bytes at 256 MiB per stream.
-// Internal reader and writer buffers are pooled via [sync.Pool] and detached
-// before return so caller streams are never retained.
+// Both [Read]/[ReadIncremental] and [Write] cap individual keys and values at
+// 64 MiB. On decode, [Read] and [ReadIncremental] additionally cap record
+// counts at 1,000,000 and aggregate payload bytes at 256 MiB per stream, and
+// bound each header line to the active [*bufio.Reader] buffer size (128 bytes
+// with the default internal pooled reader, or the caller-supplied buffer size
+// when reusing a [*bufio.Reader] of at least 128 bytes); [Write] does not
+// enforce the entry-count or aggregate-payload limits. Internal reader and
+// writer buffers are pooled via [sync.Pool] and detached before return so
+// caller streams are never retained.
 package hashfile
 
 import (
