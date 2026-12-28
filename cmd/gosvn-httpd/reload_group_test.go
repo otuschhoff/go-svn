@@ -37,6 +37,11 @@ func TestApacheGroupFileContinuationsQuotesMergingAndNULRejection(t *testing.T) 
 		"devs: dave\r",
 		"double_bs: lead\\\\",
 		" next",
+		"blank_cont: al\\\\",
+		"",
+		"ice cr\\\\\r",
+		"\r",
+		"lf",
 		"   ",
 		"no_colon_line",
 		": empty_group_name",
@@ -68,11 +73,30 @@ func TestApacheGroupFileContinuationsQuotesMergingAndNULRejection(t *testing.T) 
 			t.Fatalf("missing member %q in double_bs: %#v", want, groups["double_bs"])
 		}
 	}
+	for _, want := range []string{"alice", "crlf"} {
+		if _, ok := groups["blank_cont"][want]; !ok {
+			t.Fatalf("missing blank-line-continued member %q in blank_cont: %#v", want, groups["blank_cont"])
+		}
+	}
+	if _, bad := groups["blank_cont"][`al\`]; bad {
+		t.Fatalf("blank-line continuation left unconsumed backslash: %#v", groups["blank_cont"])
+	}
 	if _, ok := groups["eof_no_nl"][`literal\`]; !ok {
 		t.Fatalf("EOF backslash without newline not preserved: %#v", groups["eof_no_nl"])
 	}
 	if _, hasEmpty := groups[""]; hasEmpty {
 		t.Fatal("empty group name unexpectedly accepted")
+	}
+
+	// Many blank lines following a single backslash comment must stream in O(1)
+	// scratch space without retaining per-line slices.
+	manyBlank := "# cont \\\n\n" + strings.Repeat("\n", 100_000) + "ops: zoe\n"
+	parsedBlank, _, err := parseApacheGroupBytes([]byte(manyBlank))
+	if err != nil {
+		t.Fatalf("parseApacheGroupBytes(manyBlank): %v", err)
+	}
+	if _, ok := parsedBlank["ops"]["zoe"]; !ok {
+		t.Fatalf("missing zoe after blank lines: %#v", parsedBlank)
 	}
 
 	// Binary/NUL-containing group files must be rejected cleanly, and reloading

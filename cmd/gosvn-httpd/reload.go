@@ -61,13 +61,26 @@ func trimAPRSpace(b []byte) []byte {
 	return b[start:end]
 }
 
+func hasContinuationLineEnd(raw []byte) bool {
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+		return false
+	}
+	raw = raw[:len(raw)-1]
+	if len(raw) > 0 && raw[len(raw)-1] == '\r' {
+		raw = raw[:len(raw)-1]
+	}
+	return len(raw) > 0 && raw[len(raw)-1] == '\\'
+}
+
 // parseApacheGroupBytes parses an Apache mod_authz_groupfile AuthGroupFile per
 // httpd's ap_varbuf_cfg_getline / ap_getword / ap_getword_conf rules
 // (server/util.c, modules/aaa/mod_authz_groupfile.c):
-//   - physical lines ending with '\' immediately before LF/CRLF concatenate
-//     directly onto the next line without inserting whitespace (EOF without LF
-//     preserves a trailing '\');
-//   - '#' comments and empty lines are filtered after continuation folding;
+//   - physical lines are accumulated into a single reusable continuation buffer
+//     and inspected after appending (so e.g. "al\\" + "\n" + "\n" + "ice"
+//     consumes the second '\' on the blank line to form "alice", while EOF
+//     without LF preserves a trailing '\');
+//   - completed logical lines are parsed immediately without retaining all
+//     lines in memory, filtering '#' comments and empty lines after folding;
 //   - tokens support '...' and "..." quoting and unescape only '\\' and the
 //     active quote character (preserving e.g. "DOMAIN\alice");
 //   - NUL bytes are rejected.
@@ -77,42 +90,30 @@ func parseApacheGroupBytes(data []byte) (map[string]map[string]struct{}, int, er
 	}
 	parsed := make(map[string]map[string]struct{})
 	cost := groupEntryBaseCost + len(data)
-	if bytes.IndexByte(data, '\\') < 0 {
-		for line := range bytes.Lines(data) {
-			cost += addApacheGroupLine(parsed, line)
-		}
-		return parsed, min(cost, maxGroupCacheBudget), nil
-	}
-	for _, line := range foldGroupContinuations(data) {
-		cost += addApacheGroupLine(parsed, line)
-	}
-	return parsed, min(cost, maxGroupCacheBudget), nil
-}
-
-func foldGroupContinuations(data []byte) [][]byte {
-	var logical [][]byte
 	var current []byte
 	for raw := range bytes.Lines(data) {
-		endedWithLF := len(raw) > 0 && raw[len(raw)-1] == '\n'
-		line := raw
-		if endedWithLF {
-			line = line[:len(line)-1]
-			if len(line) > 0 && line[len(line)-1] == '\r' {
-				line = line[:len(line)-1]
+		if len(current) == 0 && !hasContinuationLineEnd(raw) {
+			cost += addApacheGroupLine(parsed, raw)
+			continue
+		}
+		current = append(current, raw...)
+		if len(current) > 0 && current[len(current)-1] == '\n' {
+			current = current[:len(current)-1]
+			if len(current) > 0 && current[len(current)-1] == '\r' {
+				current = current[:len(current)-1]
 			}
-			if len(line) > 0 && line[len(line)-1] == '\\' {
-				current = append(current, line[:len(line)-1]...)
+			if len(current) > 0 && current[len(current)-1] == '\\' {
+				current = current[:len(current)-1]
 				continue
 			}
 		}
-		current = append(current, line...)
-		logical = append(logical, current)
-		current = nil
+		cost += addApacheGroupLine(parsed, current)
+		current = current[:0]
 	}
 	if len(current) > 0 {
-		logical = append(logical, current)
+		cost += addApacheGroupLine(parsed, current)
 	}
-	return logical
+	return parsed, min(cost, maxGroupCacheBudget), nil
 }
 
 func addApacheGroupLine(parsed map[string]map[string]struct{}, line []byte) int {
