@@ -138,7 +138,7 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 	// lines and \v/\f ASCII whitespace (matching Apache config_file.c svn_ctype_isspace) —
 	// while blank lines terminate continuations and malformed headers, orphan options,
 	// and separatorless lines fail with ErrMalformedFile (E200002).
-	contDoc, err := parseHooksEnvDocument([]byte(hooksEnvUTF8BOM + "[default]\nMULTI = first\n  #second\n\t;third\n\vfourth\n\ffifth\n\n# real comment\n"))
+	contDoc, err := parseHooksEnvDocument([]byte(hooksEnvUTF8BOM + "[default]\n= ignored\n  = also ignored\n  plain continuation\nMULTI = first\n  #second\n\t;third\n\vfourth\n\ffifth\n\n# real comment\n"))
 	if err != nil || !slices.Equal(contDoc.sections["default"], []string{"MULTI=first #second ;third fourth fifth"}) {
 		t.Fatalf("parseHooksEnvDocument(BOM + continuation) = (%+v, %v)", contDoc, err)
 	}
@@ -161,6 +161,7 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 		"[default]\nA = 1\n\n  B = 2\n",
 		"[default]\nA = 1\n\n  # indented comment\n",
 		"[default]\nA = 1\n\n  indented_after_blank\n",
+		"[default]\n= ignored\n\n  orphaned_after_empty_key\n",
 		"[unclosed\nA = 1\n",
 		"[]\nA = 1\n",
 		"[default]\nNO_SEPARATOR_HERE\n",
