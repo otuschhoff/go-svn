@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/netip"
 	"path"
 	"strings"
 	"unicode"
@@ -140,12 +139,7 @@ func isValidHTTPAuthorityHost(host string) bool {
 		if closeIdx <= 1 {
 			return false
 		}
-		literal := host[1:closeIdx]
-		if strings.IndexByte(literal, '%') >= 0 {
-			return false
-		}
-		addr, err := netip.ParseAddr(literal)
-		if err != nil || !addr.Is6() {
+		if !isValidIPv6HostLiteral(host[1:closeIdx]) {
 			return false
 		}
 		rest := host[closeIdx+1:]
@@ -158,6 +152,107 @@ func isValidHTTPAuthorityHost(host string) bool {
 	for i := range len(regName) {
 		b := regName[i]
 		if b <= ' ' || b >= 0x7f || strings.IndexByte("/\\@?#[]\"<>^`{|}%", b) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+const (
+	minIPv6LiteralBytes = 2  // "::"
+	maxIPv6LiteralBytes = 45 // "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"
+	ipv6GroupTotal      = 8
+	maxIPv6GroupHexLen  = 4
+	ipv4OctetTotal      = 4
+	maxIPv4OctetVal     = 255
+	decimalBase         = 10
+)
+
+// isValidIPv6HostLiteral validates an RFC 3986 §3.2.2 / RFC 4291 §2.2 IPv6
+// address literal (without zone identifiers) with zero heap allocations on both
+// valid and malformed inputs.
+func isValidIPv6HostLiteral(s string) bool {
+	if len(s) < minIPv6LiteralBytes || len(s) > maxIPv6LiteralBytes {
+		return false
+	}
+	head, tail, compressed := strings.Cut(s, "::")
+	if !compressed {
+		groups, ok := parseIPv6GroupSeq(s, true)
+		return ok && groups == ipv6GroupTotal
+	}
+	if strings.Contains(tail, "::") {
+		return false
+	}
+	headGroups, ok := parseIPv6GroupSeq(head, false)
+	if !ok {
+		return false
+	}
+	tailGroups, ok := parseIPv6GroupSeq(tail, tail != "")
+	return ok && headGroups+tailGroups < ipv6GroupTotal
+}
+
+func parseIPv6GroupSeq(part string, allowTrailingIPv4 bool) (int, bool) {
+	if part == "" {
+		return 0, true
+	}
+	groups := 0
+	for len(part) > 0 {
+		tok, rest, hasMore := strings.Cut(part, ":")
+		if tok == "" || (hasMore && rest == "") {
+			return 0, false
+		}
+		if !hasMore && allowTrailingIPv4 && strings.IndexByte(tok, '.') >= 0 {
+			if !isValidIPv4Literal(tok) || groups+2 > ipv6GroupTotal {
+				return 0, false
+			}
+			return groups + 2, true
+		}
+		if !isValidIPv6HexGroup(tok) || groups+1 > ipv6GroupTotal {
+			return 0, false
+		}
+		groups++
+		part = rest
+	}
+	return groups, true
+}
+
+func isValidIPv6HexGroup(tok string) bool {
+	if len(tok) == 0 || len(tok) > maxIPv6GroupHexLen {
+		return false
+	}
+	for i := range len(tok) {
+		b := tok[i]
+		isHex := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidIPv4Literal(s string) bool {
+	for octetIdx := range ipv4OctetTotal {
+		tok := s
+		if octetIdx < ipv4OctetTotal-1 {
+			var hasDot bool
+			tok, s, hasDot = strings.Cut(s, ".")
+			if !hasDot {
+				return false
+			}
+		} else if strings.IndexByte(tok, '.') >= 0 {
+			return false
+		}
+		if len(tok) == 0 || len(tok) > 3 || (len(tok) > 1 && tok[0] == '0') {
+			return false
+		}
+		val := 0
+		for i := range len(tok) {
+			if tok[i] < '0' || tok[i] > '9' {
+				return false
+			}
+			val = val*decimalBase + int(tok[i]-'0')
+		}
+		if val > maxIPv4OctetVal {
 			return false
 		}
 	}

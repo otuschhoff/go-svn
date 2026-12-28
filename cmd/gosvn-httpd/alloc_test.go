@@ -14,8 +14,18 @@ func TestRedirectHostAndPassthroughZeroAllocs(t *testing.T) {
 		"svn.example.org:8080",
 		"127.0.0.1:18080",
 		"[::1]:8443",
+		"[2001:db8:85a3::8a2e:370:7334]:443",
+		"[::ffff:192.0.2.128]:8080",
 		"bad/host",
 		"example.org:notaport",
+		"[1::2::3]",
+		"[gggg::1]",
+		"[::1",
+		"[::1]extra",
+		"[127.0.0.1]",
+		"[fe80::1%25eth0]",
+		"[::256.0.0.1]",
+		"[1:2:3:4:5:6:7::8]",
 	} {
 		if allocs := testing.AllocsPerRun(100, func() {
 			_ = validRedirectHost(host)

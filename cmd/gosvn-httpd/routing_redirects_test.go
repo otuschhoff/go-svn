@@ -3,8 +3,10 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/repos"
@@ -224,5 +226,56 @@ func TestRedirects307And308EncodedSlashesOpenRedirectAndPlainOptions(t *testing.
 	plain(wPlain, httptest.NewRequest(http.MethodOptions, "/web", nil))
 	if wPlain.Code != http.StatusOK || wPlain.Header().Get("Allow") != plainAllowHeader || wPlain.Header().Get("Content-Length") != "0" {
 		t.Fatalf("plain OPTIONS = (%d, %v)", wPlain.Code, wPlain.Header())
+	}
+}
+
+func TestIPv6HostLiteralParityWithNetip(t *testing.T) {
+	t.Parallel()
+	literals := []string{
+		"",
+		":",
+		"::",
+		":::",
+		"::1",
+		"1::",
+		":1::2",
+		"1::2:",
+		"1:::2",
+		"1::2::3",
+		"2001:db8:85a3::8a2e:370:7334",
+		"2001:0db8:85a3:0000:0000:8a2e:0370:7334",
+		"1:2:3:4:5:6:7:8",
+		"1:2:3:4:5:6:7:8:9",
+		"1:2:3:4:5:6:7",
+		"1:2:3:4:5:6:7::8",
+		"1:2:3:4:5:6::8",
+		"12345::1",
+		"gggg::1",
+		"::ffff:192.0.2.128",
+		"::192.0.2.128",
+		"0:0:0:0:0:ffff:192.0.2.128",
+		"1:2:3:4:5::192.0.2.128",
+		"1:2:3:4:5:6::192.0.2.128",
+		"192.0.2.128::",
+		"192.0.2.128::1",
+		"192.0.2.128",
+		"::01.2.3.4",
+		"::256.0.0.1",
+		"::1.2.3",
+		"::1.2.3.4.5",
+		"::1.2.3.",
+		"fe80::1%eth0",
+		"fe80::1%25eth0",
+		strings.Repeat("ffff:", 10) + "1",
+	}
+	for _, lit := range literals {
+		addr, err := netip.ParseAddr(lit)
+		want := err == nil && addr.Is6() && addr.Zone() == ""
+		if got := isValidIPv6HostLiteral(lit); got != want {
+			t.Errorf("isValidIPv6HostLiteral(%q) = %v, netip oracle want %v", lit, got, want)
+		}
+		if gotHost := validRedirectHost("[" + lit + "]:8443"); gotHost != want {
+			t.Errorf("validRedirectHost(\"[%s]:8443\") = %v, want %v", lit, gotHost, want)
+		}
 	}
 }
