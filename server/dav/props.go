@@ -54,7 +54,11 @@ type find struct {
 const maxDAVPropXMLBytes = 1_000_000
 
 func (q *request) decodeProperties(v any) error {
-	body, err := io.ReadAll(io.LimitReader(q.r.Body, maxDAVPropXMLBytes+1))
+	bodyReader := q.r.Body
+	if bodyReader == nil {
+		bodyReader = http.NoBody
+	}
+	body, err := io.ReadAll(io.LimitReader(bodyReader, maxDAVPropXMLBytes+1))
 	if err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			// writeError maps *http.MaxBytesError to 413 Request Entity Too Large.
@@ -89,13 +93,7 @@ func (q *request) propfind() error {
 	if q.r.Header.Get(davxml.Label) != "" {
 		q.w.Header().Set("Vary", davxml.Label)
 	}
-	b := acquireBuffer()
-	defer releaseBuffer(b)
-	if e := q.writeMultistatus(b, &f, depth == "1"); e != nil {
-		return e
-	}
-	q.send(http.StatusMultiStatus, xmlType, b)
-	return nil
+	return q.sendMultistatus(&f, depth == "1")
 }
 
 // checkDepth reports false after refusing a recursive walk.
@@ -119,7 +117,14 @@ func (q *request) checkDepth(depth string) (bool, error) {
 	return true, nil
 }
 
-func (q *request) writeMultistatus(b *bytes.Buffer, f *find, withChildren bool) error {
+// sendMultistatus renders the target resource before committing HTTP 207 so
+// missing or unauthorized targets still return normal error responses. Depth:0
+// (and empty collections) are sent with an exact Content-Length, while non-empty
+// Depth:1 collections stream each child <D:response> through a pooled 32 KiB
+// writer to keep per-request memory O(1) in directory size.
+func (q *request) sendMultistatus(f *find, withChildren bool) error {
+	b := acquireBuffer()
+	defer releaseBuffer(b)
 	b.WriteString(declaration + `<D:multistatus xmlns:D="DAV:"`)
 	if f.Prop != nil && slices.ContainsFunc(f.Prop.Items, func(i element) bool { return i.XMLName.Space == davxml.DAVSVN }) {
 		b.WriteString(` xmlns:ns1="` + davxml.DAVSVN + `"`)
@@ -129,18 +134,35 @@ func (q *request) writeMultistatus(b *bytes.Buffer, f *find, withChildren bool) 
 	if e != nil {
 		return e
 	}
-	if withChildren {
-		for _, child := range children {
-			if ctxErr := q.ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			if _, e = q.response(b, f, path.Join(q.name, child.Path)); e != nil {
-				return e
-			}
+	if !withChildren || len(children) == 0 {
+		b.WriteString("</D:multistatus>\n")
+		q.send(http.StatusMultiStatus, xmlType, b)
+		return nil
+	}
+	q.w.Header().Set("Content-Type", xmlType)
+	q.w.WriteHeader(http.StatusMultiStatus)
+	q.started = true
+	bw := acquireReportWriter(q)
+	defer releaseReportWriter(bw)
+	if _, err := bw.Write(b.Bytes()); err != nil {
+		return err
+	}
+	for _, child := range children {
+		if ctxErr := q.ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		b.Reset()
+		if _, e = q.response(b, f, path.Join(q.name, child.Path)); e != nil {
+			return e
+		}
+		if _, err := bw.Write(b.Bytes()); err != nil {
+			return err
 		}
 	}
-	b.WriteString("</D:multistatus>\n")
-	return nil
+	if _, err := bw.WriteString("</D:multistatus>\n"); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
 func (q *request) node(name string) (*svn.Dirent, svn.Props, svn.Revnum, error) {
@@ -407,7 +429,7 @@ func (q *request) loadTxnPropNode(pc *propCollector, name string) error {
 	p := "/" + name
 	kind, err := q.tree.CheckPath(q.ctx, p)
 	if err != nil {
-		return fmt.Errorf("check txn path %s: %w", p, err)
+		return err
 	}
 	if kind == svn.NodeNone {
 		return svn.ErrFSNotFound
@@ -421,17 +443,14 @@ func (q *request) loadTxnPropNode(pc *propCollector, name string) error {
 		md, sha := md5.New(), sha1.New()
 		var n byteCount
 		if err = q.tree.FileContents(q.ctx, p, io.MultiWriter(md, sha, &n)); err != nil {
-			return fmt.Errorf("read txn file %s: %w", p, err)
+			return err
 		}
 		pc.d.Size = int64(n)
 		pc.vendor("md5-checksum", hex.EncodeToString(md.Sum(nil)))
 		pc.vendor("sha1-checksum", hex.EncodeToString(sha.Sum(nil)))
 	}
 	pc.props, err = q.tree.NodeProps(q.ctx, p)
-	if err != nil {
-		return fmt.Errorf("read txn node props %s: %w", p, err)
-	}
-	return nil
+	return err
 }
 
 func (q *request) resolveNodeHrefAndMeta(pc *propCollector, name string) error {
@@ -442,14 +461,14 @@ func (q *request) resolveNodeHrefAndMeta(pc *propCollector, name string) error {
 		if pc.d.CreatedRev.IsValid() {
 			rp, err := q.RevProps(q.ctx, pc.d.CreatedRev)
 			if err != nil {
-				return fmt.Errorf("read created rev props: %w", err)
+				return err
 			}
 			pc.date, pc.author = string(rp[props.Date]), string(rp[props.Author])
 		}
 	case q.kind == "":
 		pc.hrefURI = q.root
 	default:
-		pc.hrefURI += fmt.Sprintf("/%d", q.rev)
+		pc.hrefURI += "/" + strconv.FormatInt(int64(q.rev), revnumBase)
 	}
 	pc.hrefURI += "/" + publicURI(name)
 	return nil
@@ -462,9 +481,12 @@ func (q *request) loadCollectionChildren(pc *propCollector, name string) error {
 	if q.tree != nil {
 		entries, err := q.tree.DirEntries(q.ctx, "/"+name)
 		if err != nil {
-			return fmt.Errorf("read txn dir entries: %w", err)
+			return err
 		}
 		for _, entry := range entries {
+			if ctxErr := q.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			if q.allowed(path.Join("/", name, entry.Name), authz.Read) {
 				pc.children = append(pc.children, svn.Dirent{Path: entry.Name})
 			}
@@ -473,10 +495,7 @@ func (q *request) loadCollectionChildren(pc *propCollector, name string) error {
 	}
 	var err error
 	pc.children, _, _, err = q.GetDir(q.ctx, name, q.rev, svn.DirentKind)
-	if err != nil {
-		return fmt.Errorf("get dir %s: %w", name, err)
-	}
-	return nil
+	return err
 }
 
 func (q *request) addNonCollectionTypeAndSize(pc *propCollector) {
@@ -517,7 +536,7 @@ func (q *request) addNodeVersionAndETag(pc *propCollector, name, bln string, sta
 	} else {
 		pc.live("getetag", strings.ReplaceAll(escape(etag(pc.d, name)), "&#34;", `"`))
 	}
-	pc.live("version-name", fmt.Sprint(pc.d.CreatedRev))
+	pc.live("version-name", strconv.FormatInt(int64(pc.d.CreatedRev), revnumBase))
 }
 
 func (q *request) addCommittedFileChecksums(pc *propCollector, name string) error {
@@ -531,7 +550,7 @@ func (q *request) addCommittedFileChecksums(pc *propCollector, name string) erro
 		}
 		sum, err := q.FileChecksum(q.ctx, name, q.rev, kind)
 		if err != nil {
-			return fmt.Errorf("file checksum %s: %w", name, err)
+			return err
 		}
 		if sum != nil {
 			pc.vendor(propKey, sum.Hex())
@@ -592,7 +611,7 @@ func (q *request) collectLockAndFallbackType(pc *propCollector, name string) err
 	if pc.d != nil && pc.d.Kind == svn.NodeFile && pc.wantsLock {
 		lock, err := q.GetLock(q.ctx, name)
 		if err != nil {
-			return fmt.Errorf("get file lock %s: %w", name, err)
+			return err
 		}
 		if lock != nil {
 			q.lockHeaders(lock)

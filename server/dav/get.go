@@ -1,7 +1,8 @@
 package dav
 
 import (
-	"bytes"
+	"bufio"
+	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +23,12 @@ import (
 	"github.com/otuschhoff/go-svn/server"
 	"github.com/otuschhoff/go-svn/server/authz"
 	"github.com/otuschhoff/go-svn/svn"
+)
+
+const (
+	apacheServerVersion   = "1.15.0 (r1937767)"
+	cacheControlDynamic   = "max-age=0"
+	cacheControlImmutable = "max-age=604800" // 7 days (mod_dav_svn/repos.c:3204)
 )
 
 var errDAVStreamPanic = errors.New("dav: stream panic")
@@ -301,10 +308,10 @@ func (q *request) get() error {
 
 func (q *request) setNodeHeaders(d *svn.Dirent, pegged bool) {
 	h := q.w.Header()
-	h.Set("Cache-Control", "max-age=0")
+	h.Set("Cache-Control", cacheControlDynamic)
 	// mod_dav_svn/repos.c:3199-3217: listings include dynamic, authz-filtered data.
 	if d.Kind == svn.NodeFile && (q.kind != "" || pegged) {
-		h.Set("Cache-Control", "max-age=604800")
+		h.Set("Cache-Control", cacheControlImmutable)
 	}
 	if q.kind == "" && !d.Time.IsZero() {
 		h.Set("Last-Modified", d.Time.UTC().Format(http.TimeFormat))
@@ -348,6 +355,8 @@ func (q *request) redirectRevision(query url.Values) (bool, error) {
 }
 
 // getDir lists a directory. Links keep the peg revision of the request.
+// Streams HTML/XML incrementally through a pooled 32 KiB writer to avoid
+// double-buffering large directory listings in memory.
 func (q *request) getDir(peg string) error {
 	if !strings.HasSuffix(q.r.URL.Path, "/") {
 		redirectDir(q.w, q.r)
@@ -357,53 +366,81 @@ func (q *request) getDir(peg string) error {
 	if e != nil {
 		return e
 	}
+	h := q.w.Header()
+	h.Set("Vary", "Accept-Encoding")
+	h.Set("Content-Type", q.indexType())
+	q.w.WriteHeader(http.StatusOK)
+	q.started = true
+	if q.r.Method == http.MethodHead {
+		return nil
+	}
 	query := ""
 	if peg != "" {
 		query = "?p=" + peg
 	}
-	b := acquireBuffer()
-	defer releaseBuffer(b)
+	bw := acquireReportWriter(q)
+	defer releaseReportWriter(bw)
 	if q.indexXSLT != "" {
-		q.writeXMLIndex(b, children, query)
-	} else {
-		q.writeHTMLIndex(b, children, query)
+		if err := q.writeXMLIndex(bw, children, query); err != nil {
+			return err
+		}
+	} else if err := q.writeHTMLIndex(bw, children, query); err != nil {
+		return err
 	}
-	q.w.Header().Set("Vary", "Accept-Encoding")
-	q.send(http.StatusOK, q.indexType(), b)
-	return nil
+	return bw.Flush()
 }
 
-func (q *request) writeXMLIndex(b *bytes.Buffer, children []svn.Dirent, query string) {
-	fmt.Fprintf(b, `<?xml version="1.0"?>
+func (q *request) writeXMLIndex(b *bufio.Writer, children []svn.Dirent, query string) error {
+	if _, err := fmt.Fprintf(b, `<?xml version="1.0"?>
 <?xml-stylesheet type="text/xsl" href="%s"?>
-%s<svn version="1.15.0 (r1937767)"
+%s<svn version="%s"
      href="https://subversion.apache.org/">
   <index rev="%d" path="/%s" base="%s">
-`, escape(q.indexXSLT), indexDTD, q.rev, escape(q.name), escape(q.repo))
+`, escape(q.indexXSLT), indexDTD, apacheServerVersion, q.rev, escape(q.name), escape(q.repo)); err != nil {
+		return err
+	}
 	if q.name != "" || q.root != "" {
-		fmt.Fprintf(b, "    <updir href=\"../%s\"/>\n", query)
+		if _, err := fmt.Fprintf(b, "    <updir href=\"../%s\"/>\n", query); err != nil {
+			return err
+		}
 	}
 	for _, c := range children {
-		fmt.Fprintf(b, "    <%s name=\"%s\" href=\"%s\" />\n", c.Kind, escape(c.Path), escape(uri(indexLabel(c))+query))
+		if ctxErr := q.ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if _, err := fmt.Fprintf(b, "    <%s name=\"%s\" href=\"%s\" />\n", c.Kind, escape(c.Path), escape(uri(indexLabel(c))+query)); err != nil {
+			return err
+		}
 	}
-	b.WriteString("  </index>\n</svn>\n")
+	_, err := b.WriteString("  </index>\n</svn>\n")
+	return err
 }
 
-func (q *request) writeHTMLIndex(b *bytes.Buffer, children []svn.Dirent, query string) {
+func (q *request) writeHTMLIndex(b *bufio.Writer, children []svn.Dirent, query string) error {
 	title := fmt.Sprintf("%s - Revision %d: /%s", escape(q.repo), q.rev, escape(q.name))
-	fmt.Fprintf(b, "<html><head><title>%s</title></head>\n<body>\n <h2>%s</h2>\n <ul>\n", title, title)
+	if _, err := fmt.Fprintf(b, "<html><head><title>%s</title></head>\n<body>\n <h2>%s</h2>\n <ul>\n", title, title); err != nil {
+		return err
+	}
 	if q.name != "" || q.root != "" {
-		fmt.Fprintf(b, "  <li><a href=\"../%s\">..</a></li>\n", query)
+		if _, err := fmt.Fprintf(b, "  <li><a href=\"../%s\">..</a></li>\n", query); err != nil {
+			return err
+		}
 	}
 	for _, c := range children {
+		if ctxErr := q.ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		label := indexLabel(c)
-		fmt.Fprintf(b, "  <li><a href=\"%s\">%s</a></li>\n", escape(uri(label)+query), escape(label))
+		if _, err := fmt.Fprintf(b, "  <li><a href=\"%s\">%s</a></li>\n", escape(uri(label)+query), escape(label)); err != nil {
+			return err
+		}
 	}
 	if q.hideSignature {
-		b.WriteString(" </ul>\n</body></html>")
-	} else {
-		b.WriteString(" </ul>\n <hr noshade><em>Powered by <a href=\"https://subversion.apache.org/\">Apache Subversion</a> version 1.15.0 (r1937767).</em>\n</body></html>")
+		_, err := b.WriteString(" </ul>\n</body></html>")
+		return err
 	}
+	_, err := b.WriteString(" </ul>\n <hr noshade><em>Powered by <a href=\"https://subversion.apache.org/\">Apache Subversion</a> version " + apacheServerVersion + ".</em>\n</body></html>")
+	return err
 }
 
 func indexLabel(c svn.Dirent) string {
@@ -437,7 +474,7 @@ func (q *request) getDelta(base string) (bool, error) {
 	h.Set("Content-Type", davxml.Svndiff)
 	h.Set("Vary", davxml.DeltaBase)
 	h.Set(davxml.DeltaBase, base)
-	if err = q.sendDelta(a, delta.NewSvndiffWriter(buf, q.diffVersion(), -1)); err != nil {
+	if err = q.sendDelta(a, delta.NewSvndiffWriter(buf, q.diffVersion(), zlib.DefaultCompression)); err != nil {
 		return false, err
 	}
 	return true, buf.Flush()
