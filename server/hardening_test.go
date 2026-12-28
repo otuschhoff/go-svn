@@ -6,7 +6,10 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otuschhoff/go-svn/fs"
@@ -180,23 +183,99 @@ func TestServerNilContextNoProgressAndAuthzPathHardening(t *testing.T) {
 	if _, err = pw.Write([]byte("abc")); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pooledConfigWriter.Write(canceled) = %v, want context.Canceled", err)
 	}
+}
 
-	// configPool.get recovers when an inflight leader's context cancels while
-	// the surviving caller's context remains active.
-	var testPool configPool[int]
-	stamp := configData{stamp: configStamp{modified: 42}}
-	attempts := 0
-	gotVal, err := testPool.get(t.Context(), stamp, configData{}, func() (*int, error) {
-		attempts++
-		if attempts == 1 {
-			return nil, context.Canceled
+func TestConfigPoolCanceledLeaderCoalescedRecoveryAndWaiterCancel(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var pool configPool[int]
+		stamp := configData{stamp: configStamp{modified: 42}}
+
+		leaderCtx, cancelLeader := context.WithCancel(t.Context())
+		defer cancelLeader()
+		leaderStarted := make(chan struct{})
+		leaderErrCh := make(chan error, 1)
+
+		go func() {
+			_, err := pool.get(leaderCtx, stamp, configData{}, func() (*int, error) {
+				close(leaderStarted)
+				<-leaderCtx.Done()
+				return nil, leaderCtx.Err()
+			})
+			leaderErrCh <- err
+		}()
+		<-leaderStarted
+
+		// 1. A canceled waiter must return promptly while the leader is still blocked.
+		waiterCtx, cancelWaiter := context.WithCancel(t.Context())
+		canceledWaiterErr := make(chan error, 1)
+		go func() {
+			_, err := pool.get(waiterCtx, stamp, configData{}, func() (*int, error) {
+				t.Error("canceled waiter must not run parse")
+				return nil, nil
+			})
+			canceledWaiterErr <- err
+		}()
+		synctest.Wait()
+		cancelWaiter()
+		synctest.Wait()
+		select {
+		case err := <-canceledWaiterErr:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled waiter err = %v, want context.Canceled", err)
+			}
+		default:
+			t.Fatal("canceled waiter did not return promptly while leader was still inflight")
 		}
-		v := 99
-		return &v, nil
+
+		// 2. Multiple surviving waiters join the leader, then coalesce onto a single
+		// replacement parse after the leader is canceled.
+		const survivorCount = 3
+		var replacementParses atomic.Int32
+		replacementStarted := make(chan struct{})
+		releaseReplacement := make(chan struct{})
+		var startOnce sync.Once
+
+		type result struct {
+			val *int
+			err error
+		}
+		results := make(chan result, survivorCount)
+		for range survivorCount {
+			go func() {
+				v, err := pool.get(t.Context(), stamp, configData{}, func() (*int, error) {
+					replacementParses.Add(1)
+					startOnce.Do(func() { close(replacementStarted) })
+					<-releaseReplacement
+					out := 99
+					return &out, nil
+				})
+				results <- result{v, err}
+			}()
+		}
+
+		// Ensure all surviving waiters are blocked on the leader's inflight call.
+		synctest.Wait()
+		cancelLeader()
+		if err := <-leaderErrCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("leader err = %v, want context.Canceled", err)
+		}
+
+		// Wait for the replacement leader to start and the other survivors to join it.
+		<-replacementStarted
+		synctest.Wait()
+		close(releaseReplacement)
+
+		for range survivorCount {
+			res := <-results
+			if res.err != nil || res.val == nil || *res.val != 99 {
+				t.Fatalf("surviving waiter got (%v, %v), want (99, nil)", res.val, res.err)
+			}
+		}
+		if got := replacementParses.Load(); got != 1 {
+			t.Fatalf("replacement parses = %d, want 1 (coalesced across %d surviving waiters)", got, survivorCount)
+		}
 	})
-	if err != nil || gotVal == nil || *gotVal != 99 || attempts != 2 {
-		t.Fatalf("configPool.get(canceled-leader recovery) = (%v, %v, attempts=%d), want (99, nil, 2)", gotVal, err, attempts)
-	}
 }
 
 type typedNilTestCtx struct {
