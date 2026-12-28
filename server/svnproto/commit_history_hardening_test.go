@@ -127,12 +127,25 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 	}
 	unsortedDup := strings.Repeat("3,1,", 64) + "3,1"
 	gotUnsorted, err := appendCommitRangelist(ctx, nil, unsortedDup, 4)
-	if err != nil {
-		t.Fatalf("appendCommitRangelist(unsorted duplicates) = %v", err)
-	}
-	gotUnsorted, err = compactCommitMergeRanges(ctx, gotUnsorted)
 	if err != nil || len(gotUnsorted) != 2 {
-		t.Fatalf("compactCommitMergeRanges(unsorted duplicates) = (%+v, %v), want 2 ranges", gotUnsorted, err)
+		t.Fatalf("appendCommitRangelist(unsorted duplicates) = (%+v, %v), want 2 ranges", gotUnsorted, err)
+	}
+	// Near-budget alternating duplicates (maxRanges-1 disjoint odd revisions followed
+	// by tens of thousands of "1,3,1,3,...") amortize compaction in O(N log M).
+	const nearBudget = 2048
+	var altDup strings.Builder
+	for i := range nearBudget - 1 {
+		if i > 0 {
+			altDup.WriteByte(',')
+		}
+		altDup.WriteString(strconv.Itoa(i*2 + 1))
+	}
+	for range 25000 {
+		altDup.WriteString(",1,3")
+	}
+	gotAlt, err := appendCommitRangelist(ctx, nil, altDup.String(), nearBudget)
+	if err != nil || len(gotAlt) != nearBudget-1 {
+		t.Fatalf("appendCommitRangelist(near-budget alternating duplicates) = (len=%d, %v), want (%d, nil)", len(gotAlt), err, nearBudget-1)
 	}
 	if _, err = appendCommitRangelist(ctx, nil, "1,3,5,7,9", 4); !errors.Is(err, svn.ErrMergeinfoParseError) {
 		t.Fatalf("appendCommitRangelist(exceeds maxRanges) = %v, want ErrMergeinfoParseError", err)

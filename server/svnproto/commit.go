@@ -284,7 +284,7 @@ type (
 const (
 	commitMergeinfoLeadingSpace = " \t\v\f"
 	maxCommitMergeRevDigits     = 10      // svn_revnum_parse in libsvn_subr/types.c
-	maxCommitMergeRangesPerLine = 1 << 18 // 262,144 distinct disjoint ranges (~3 MiB scratch cap per worker)
+	maxCommitMergeRangesPerLine = 1 << 17 // 131,072 distinct disjoint ranges (2x staging watermark <= ~3 MiB scratch cap)
 )
 
 type commitMergeRange struct {
@@ -358,11 +358,7 @@ func validateCommitMergeinfoLine(ctx context.Context, line string, hadLF bool, r
 	if !utf8.ValidString(rawPath) || strings.IndexByte(rawPath, 0) >= 0 {
 		return svn.NewError(svn.ErrMergeinfoParseError, "invalid mergeinfo path")
 	}
-	parsed, err := appendCommitRangelist(ctx, (*ranges)[:0], rawRanges, maxCommitMergeRangesPerLine)
-	if err != nil {
-		return err
-	}
-	compacted, err := compactCommitMergeRanges(ctx, parsed)
+	compacted, err := appendCommitRangelist(ctx, (*ranges)[:0], rawRanges, maxCommitMergeRangesPerLine)
 	if err != nil {
 		return err
 	}
@@ -388,12 +384,22 @@ func appendCommitRangelist(ctx context.Context, dst []commitMergeRange, value st
 			return nil, err
 		}
 	}
+	dst, err := compactCommitMergeRanges(ctx, dst)
+	if err != nil {
+		return nil, err
+	}
+	if len(dst) > maxRanges {
+		return nil, svn.NewError(svn.ErrMergeinfoParseError, "mergeinfo rangelist exceeds maximum range limit")
+	}
 	return dst, nil
 }
 
 // pushCommitMergeRange coalesces repeated/adjacent same-inheritance ranges
-// inline (keeping "1,1,1,..." O(1) memory) and compacts in-place before
-// enforcing the maxRanges scratch-memory budget.
+// inline (keeping "1,1,1,..." O(1) memory) and amortizes compaction using a
+// 2*maxRanges staging watermark: each compaction shrinks dst to <= maxRanges
+// (or rejects overflow), guaranteeing at least maxRanges new inputs between
+// compactions and strict O(N log M) worst-case time even on near-budget
+// alternating duplicates.
 func pushCommitMergeRange(ctx context.Context, dst []commitMergeRange, next commitMergeRange, maxRanges int) ([]commitMergeRange, error) {
 	if len(dst) > 0 {
 		last := &dst[len(dst)-1]
@@ -406,17 +412,18 @@ func pushCommitMergeRange(ctx context.Context, dst []commitMergeRange, next comm
 			return dst, nil
 		}
 	}
-	if len(dst) >= maxRanges {
+	dst = append(dst, next)
+	if len(dst) >= maxRanges*2 {
 		var err error
 		dst, err = compactCommitMergeRanges(ctx, dst)
 		if err != nil {
 			return nil, err
 		}
-		if len(dst) >= maxRanges {
+		if len(dst) > maxRanges {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, "mergeinfo rangelist exceeds maximum range limit")
 		}
 	}
-	return append(dst, next), nil
+	return dst, nil
 }
 
 func parseCommitMergeRange(field string) (commitMergeRange, error) {
