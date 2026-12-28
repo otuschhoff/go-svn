@@ -120,9 +120,9 @@ func (q *request) checkDepth(depth string) (bool, error) {
 // sendMultistatus renders the target resource before committing HTTP 207 so
 // missing or unauthorized targets still return normal error responses. Depth:0
 // (and empty collections) are sent with an exact Content-Length, while non-empty
-// Depth:1 collections resolve child lock headers upfront and stream each child
-// <D:response> through a pooled 32 KiB writer to keep XML memory O(1) in
-// directory size.
+// Depth:1 collections resolve the final child lock headers in O(1) memory and
+// stream each child <D:response> through a pooled 32 KiB writer to keep
+// per-request memory O(1) in directory size.
 func (q *request) sendMultistatus(f *find, withChildren bool) error {
 	b := acquireBuffer()
 	defer releaseBuffer(b)
@@ -131,7 +131,7 @@ func (q *request) sendMultistatus(f *find, withChildren bool) error {
 		b.WriteString(` xmlns:ns1="` + davxml.DAVSVN + `"`)
 	}
 	b.WriteString(` xmlns:ns0="DAV:">` + "\n")
-	children, e := q.response(b, f, q.name, nil, false)
+	children, e := q.response(b, f, q.name)
 	if e != nil {
 		return e
 	}
@@ -140,9 +140,7 @@ func (q *request) sendMultistatus(f *find, withChildren bool) error {
 		q.send(http.StatusMultiStatus, xmlType, b)
 		return nil
 	}
-	wantsLock := f.wantsProp(davxml.DAV, "lockdiscovery")
-	childLocks, e := q.preloadChildLocks(children, wantsLock)
-	if e != nil {
+	if e = q.setLastChildLockHeaders(children, f.wantsProp(davxml.DAV, "lockdiscovery")); e != nil {
 		return e
 	}
 	q.w.Header().Set("Content-Type", xmlType)
@@ -158,8 +156,7 @@ func (q *request) sendMultistatus(f *find, withChildren bool) error {
 			return ctxErr
 		}
 		b.Reset()
-		childName := path.Join(q.name, child.Path)
-		if _, e = q.response(b, f, childName, childLocks[childName], wantsLock); e != nil {
+		if _, e = q.response(b, f, path.Join(q.name, child.Path)); e != nil {
 			return e
 		}
 		if _, err := bw.Write(b.Bytes()); err != nil {
@@ -172,36 +169,31 @@ func (q *request) sendMultistatus(f *find, withChildren bool) error {
 	return bw.Flush()
 }
 
-// preloadChildLocks resolves child file locks before WriteHeader(207) freezes
-// HTTP response headers so X-SVN-Lock-Owner and X-SVN-Creation-Date match
-// Apache mod_dav_svn, while keeping the map nil (zero allocations) when no
-// child files in the collection are locked.
-func (q *request) preloadChildLocks(children []svn.Dirent, wantsLock bool) (map[string]*svn.Lock, error) {
+// setLastChildLockHeaders scans children in reverse before WriteHeader(207)
+// freezes HTTP response headers and applies X-SVN-Lock-Owner and
+// X-SVN-Creation-Date from the last locked file in response order, retaining
+// O(1) memory regardless of how many files in the directory are locked.
+func (q *request) setLastChildLockHeaders(children []svn.Dirent, wantsLock bool) error {
 	if !wantsLock {
-		return nil, nil
+		return nil
 	}
-	var locks map[string]*svn.Lock
-	for _, child := range children {
+	for _, child := range slices.Backward(children) {
 		if ctxErr := q.ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return ctxErr
 		}
 		if child.Kind != svn.NodeFile {
 			continue
 		}
-		childName := path.Join(q.name, child.Path)
-		lock, err := q.GetLock(q.ctx, childName)
+		lock, err := q.GetLock(q.ctx, path.Join(q.name, child.Path))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if lock != nil {
 			q.lockHeaders(lock)
-			if locks == nil {
-				locks = make(map[string]*svn.Lock)
-			}
-			locks[childName] = lock
+			return nil
 		}
 	}
-	return locks, nil
+	return nil
 }
 
 func (q *request) node(name string) (*svn.Dirent, svn.Props, svn.Revnum, error) {
@@ -308,22 +300,20 @@ func propNSPrefix(ns, key string) string {
 }
 
 type propCollector struct {
-	f             *find
-	ok            strings.Builder
-	missing       strings.Builder
-	ordered       [len(liveOrder)]string
-	seen          map[xml.Name]bool
-	props         svn.Props
-	children      []svn.Dirent
-	d             *svn.Dirent
-	hrefURI       string
-	date          string
-	author        string
-	lockXML       string
-	collection    bool
-	wantsLock     bool
-	lockPreloaded bool
-	preloadedLock *svn.Lock
+	f          *find
+	ok         strings.Builder
+	missing    strings.Builder
+	ordered    [len(liveOrder)]string
+	seen       map[xml.Name]bool
+	props      svn.Props
+	children   []svn.Dirent
+	d          *svn.Dirent
+	hrefURI    string
+	date       string
+	author     string
+	lockXML    string
+	collection bool
+	wantsLock  bool
 }
 
 func (pc *propCollector) add(ns, key, attrs, value string) {
@@ -354,14 +344,12 @@ func (pc *propCollector) live(k, v string)   { pc.add(davxml.DAV, k, "", v) }
 func (pc *propCollector) vendor(k, v string) { pc.add(davxml.DAVSVN, k, "", v) }
 
 // Keep duplicate getcontenttype values for allprop: httpd also contributes the public MIME mapping.
-func (q *request) response(b *bytes.Buffer, f *find, name string, preloadedLock *svn.Lock, lockPreloaded bool) ([]svn.Dirent, error) {
+func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent, error) {
 	pc := &propCollector{
-		f:             f,
-		seen:          make(map[xml.Name]bool),
-		hrefURI:       q.root + "/!svn/" + q.kind,
-		wantsLock:     f.wantsProp(davxml.DAV, "lockdiscovery"),
-		lockPreloaded: lockPreloaded,
-		preloadedLock: preloadedLock,
+		f:         f,
+		seen:      make(map[xml.Name]bool),
+		hrefURI:   q.root + "/!svn/" + q.kind,
+		wantsLock: f.wantsProp(davxml.DAV, "lockdiscovery"),
 	}
 	bln := fmt.Sprintf("%s/!svn/bln/%d", q.root, q.rev)
 	if err := q.collectResourceProps(pc, name, bln); err != nil {
@@ -651,17 +639,18 @@ func (q *request) addCommitMetadata(pc *propCollector) {
 }
 
 func (q *request) collectLockAndFallbackType(pc *propCollector, name string) error {
-	fileWantsLock := pc.d != nil && pc.d.Kind == svn.NodeFile && pc.wantsLock
-	lock := pc.preloadedLock
-	if fileWantsLock && !pc.lockPreloaded {
+	var lock *svn.Lock
+	if pc.d != nil && pc.d.Kind == svn.NodeFile && pc.wantsLock {
 		var err error
 		lock, err = q.GetLock(q.ctx, name)
 		if err != nil {
 			return err
 		}
+	}
+	if !q.started {
 		q.lockHeaders(lock)
 	}
-	if fileWantsLock && lock != nil {
+	if lock != nil {
 		pc.lockXML = activeLock(lock, "0")
 	}
 	pc.live("lockdiscovery", pc.lockXML)
