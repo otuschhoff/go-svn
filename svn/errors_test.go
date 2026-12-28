@@ -182,6 +182,29 @@ func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 		t.Fatalf("ErrorCode(non-comparable struct wrapper) = (%v, %v), want (ErrFSNotFound, true)", code, ok)
 	}
 
+	// Subslices sharing a backing-array start but having different lengths must
+	// not collide in visited-node deduplication.
+	sharedBacking := sliceBranchCycleErr{errors.New("plain"), NewError(ErrWCLocked, "second")}
+	if code, ok := ErrorCode(errors.Join(sharedBacking[:1], sharedBacking)); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(Join(b[:1], b)) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+
+	// A shared node first encountered at depth maxErrorChainDepth-1 (so its child
+	// is truncated by the depth limit) must still be explored when reached again
+	// at a shallower depth.
+	shared := fmt.Errorf("shared: %w", NewError(ErrFSNotFound, "shallow-retry"))
+	deep := shared
+	for range maxErrorChainDepth - 2 {
+		deep = fmt.Errorf("layer: %w", deep)
+	}
+	deepThenShallow := errors.Join(deep, shared)
+	if code, ok := ErrorCode(deepThenShallow); !ok || code != ErrFSNotFound {
+		t.Fatalf("ErrorCode(Join(deep, shared)) = (%v, %v), want (ErrFSNotFound, true)", code, ok)
+	}
+	if traced := Trace(deepThenShallow); !errors.Is(traced, ErrFSNotFound) {
+		t.Fatalf("Trace(Join(deep, shared)) = %v, want ErrFSNotFound", traced)
+	}
+
 	// Nil receiver helpers.
 	if typedNilSVN.Error() != "<nil>" || typedNilSVN.Unwrap() != nil || typedNilSVN.Is(ErrFSNotFound) {
 		t.Fatal("nil *Error methods misbehaved")

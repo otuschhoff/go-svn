@@ -180,12 +180,14 @@ func ErrorCode(err error) (Code, bool) {
 type errorCodeWalkState struct {
 	bareCode  Code
 	foundBare bool
-	visited   map[any]struct{}
+	visited   map[any]int
 }
 
 type refErrorKey struct {
-	typ reflect.Type
-	ptr uintptr
+	typ      reflect.Type
+	ptr      uintptr
+	length   int
+	capacity int
 }
 
 func errorVisitKey(err error) (any, bool) {
@@ -196,24 +198,28 @@ func errorVisitKey(err error) (any, bool) {
 	if rv.Comparable() {
 		return err, true
 	}
-	if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map {
+	switch rv.Kind() { //nolint:exhaustive // only non-comparable reference kinds have stable pointer identities
+	case reflect.Slice:
+		return refErrorKey{typ: rv.Type(), ptr: rv.Pointer(), length: rv.Len(), capacity: rv.Cap()}, true
+	case reflect.Map:
 		return refErrorKey{typ: rv.Type(), ptr: rv.Pointer()}, true
+	default:
+		return nil, false
 	}
-	return nil, false
 }
 
-func (s *errorCodeWalkState) markVisited(err error) bool {
+func (s *errorCodeWalkState) markVisited(err error, depth int) bool {
 	key, ok := errorVisitKey(err)
 	if !ok {
 		return false
 	}
 	if s.visited == nil {
-		s.visited = make(map[any]struct{})
+		s.visited = make(map[any]int)
 	}
-	if _, seen := s.visited[key]; seen {
+	if prevDepth, seen := s.visited[key]; seen && prevDepth <= depth {
 		return true
 	}
-	s.visited[key] = struct{}{}
+	s.visited[key] = depth
 	return false
 }
 
@@ -221,7 +227,7 @@ func (s *errorCodeWalkState) walk(err error, depth int) (Code, bool) {
 	if depth >= maxErrorChainDepth || isNilError(err) {
 		return 0, false
 	}
-	if s.visited != nil && s.markVisited(err) {
+	if s.visited != nil && s.markVisited(err, depth) {
 		return 0, false
 	}
 	if code, ok := matchErrorCodeNode(err, &s.bareCode, &s.foundBare); ok {
@@ -230,12 +236,12 @@ func (s *errorCodeWalkState) walk(err error, depth int) (Code, bool) {
 	switch u := any(err).(type) {
 	case interface{ Unwrap() error }:
 		if depth > 0 && s.visited == nil {
-			s.markVisited(err)
+			s.markVisited(err, depth)
 		}
 		return s.walk(u.Unwrap(), depth+1)
 	case interface{ Unwrap() []error }:
 		if s.visited == nil {
-			s.markVisited(err)
+			s.markVisited(err, depth)
 		}
 		for _, child := range u.Unwrap() {
 			if code, ok := s.walk(child, depth+1); ok {
