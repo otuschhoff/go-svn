@@ -24,6 +24,13 @@ func (c *typedNilTreeCtx) Done() <-chan struct{}       { return c.parent.Done() 
 func (c *typedNilTreeCtx) Err() error                  { return c.parent.Err() }
 func (c *typedNilTreeCtx) Value(key any) any           { return c.parent.Value(key) }
 
+type typedNilFuncTreeCtx func() context.Context
+
+func (f typedNilFuncTreeCtx) Deadline() (time.Time, bool) { return f().Deadline() }
+func (f typedNilFuncTreeCtx) Done() <-chan struct{}       { return f().Done() }
+func (f typedNilFuncTreeCtx) Err() error                  { return f().Err() }
+func (f typedNilFuncTreeCtx) Value(key any) any           { return f().Value(key) }
+
 func TestRootAndLockNilTypedNilAndChecksumKindGuards(t *testing.T) {
 	t.Parallel()
 	var nilFS *FS
@@ -142,6 +149,17 @@ func TestRootAndLockNilTypedNilAndChecksumKindGuards(t *testing.T) {
 	names := []string{"hello.txt", "empty.txt"}
 	if err = r1.SortDirEntries(typedNilCtx, "/", names); err != nil {
 		t.Fatalf("SortDirEntries(typed-nil ctx) = %v", err)
+	}
+	var typedNilFn typedNilFuncTreeCtx
+	var typedNilFuncCtx context.Context = typedNilFn
+	if _, err = f.RevisionRoot(typedNilFuncCtx, 1); err != nil {
+		t.Fatalf("RevisionRoot(typed-nil func ctx) = %v", err)
+	}
+	if _, err = r1.NodeProps(typedNilFuncCtx, "/hello.txt"); err != nil {
+		t.Fatalf("NodeProps(typed-nil func ctx) = %v", err)
+	}
+	if _, err = f.GetLock(typedNilFuncCtx, "/hello.txt"); err != nil {
+		t.Fatalf("GetLock(typed-nil func ctx) = %v", err)
 	}
 
 	// Typed-nil io.Writer in FileContents returns ErrIncorrectParams.

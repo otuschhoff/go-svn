@@ -32,10 +32,7 @@ const (
 )
 
 func safeTreeCtx(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
-	}
-	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer && v.IsNil() {
+	if isNilTreeArg(ctx) {
 		return context.Background()
 	}
 	return ctx
