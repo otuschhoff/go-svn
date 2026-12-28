@@ -1,11 +1,14 @@
 package repos
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -121,14 +124,58 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 
 	// readHooksEnvBytes honors both pre-read and mid-read chunk cancellation
 	// directly with unwrapped context.Canceled (Tier 1).
-	if _, err := readHooksEnvBytes(canceled, strings.NewReader("KEY=1\n"), 6); err != context.Canceled { //nolint:errorlint // intentionally verifying zero-alloc Tier-1 unwrapped pass-through
+	if _, err = readHooksEnvBytes(canceled, strings.NewReader("KEY=1\n"), 6); err != context.Canceled { //nolint:errorlint // intentionally verifying zero-alloc Tier-1 unwrapped pass-through
 		t.Fatalf("readHooksEnvBytes(pre-canceled) = %v (%T), want exact context.Canceled", err, err)
 	}
 	midCtx, midCancel := context.WithCancel(t.Context())
 	defer midCancel()
 	midData := strings.Repeat("K=V\n", 16384)
-	if _, err := readHooksEnvBytes(midCtx, &cancelHooksReader{data: midData, cancel: midCancel}, int64(len(midData))); err != context.Canceled { //nolint:errorlint // intentionally verifying zero-alloc Tier-1 unwrapped pass-through
+	if _, err = readHooksEnvBytes(midCtx, &cancelHooksReader{data: midData, cancel: midCancel}, int64(len(midData))); err != context.Canceled { //nolint:errorlint // intentionally verifying zero-alloc Tier-1 unwrapped pass-through
 		t.Fatalf("readHooksEnvBytes(mid-canceled) = %v (%T), want exact context.Canceled", err, err)
+	}
+
+	// Indented continuation lines join with a single space, while malformed
+	// headers, orphan options, and separatorless lines fail with ErrMalformedFile (Apache E200002).
+	contDoc, err := parseHooksEnvDocument([]byte("[default]\nMULTI = first\n  second\n\tthird\n"))
+	if err != nil || !slices.Equal(contDoc.sections["default"], []string{"MULTI=first second third"}) {
+		t.Fatalf("parseHooksEnvDocument(continuation) = (%+v, %v)", contDoc, err)
+	}
+	for _, malformed := range []string{
+		"ORPHAN = 1\n[default]\nA = 2\n",
+		"  indented_before_section\n[default]\nA = 2\n",
+		"[unclosed\nA = 1\n",
+		"[]\nA = 1\n",
+		"[default]\nNO_SEPARATOR_HERE\n",
+	} {
+		if _, err = parseHooksEnvDocument([]byte(malformed)); !errors.Is(err, svn.ErrMalformedFile) {
+			t.Fatalf("parseHooksEnvDocument(%q) = %v, want ErrMalformedFile", malformed, err)
+		}
+	}
+
+	// Cross-check malformed hooks-env rejection against Apache svn CLI (E200002).
+	if runtime.GOOS == "windows" {
+		return
+	}
+	svnBin, lookErr := exec.LookPath("svn")
+	if lookErr != nil {
+		return
+	}
+	cliRepo, err := Create(t.Context(), filepath.Join(t.TempDir(), "cli-hooks"), CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cliRepo.Close() })
+	malformedEnv := filepath.Join(cliRepo.Path(), "conf", "hooks-env")
+	if err = os.WriteFile(malformedEnv, []byte("ORPHAN = 1\n[default]\nA = 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hookScript := filepath.Join(cliRepo.Path(), "hooks", "start-commit")
+	if err = os.WriteFile(hookScript, []byte("#!/bin/sh\nexit 0\n"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	out, runErr := exec.CommandContext(t.Context(), svnBin, "mkdir", "-m", "t", cliRepo.URL()+"/check-env").CombinedOutput() //nolint:gosec // local svn CLI conformity check in t.TempDir()
+	if runErr == nil || !bytes.Contains(out, []byte("E200002")) {
+		t.Fatalf("Apache svn mkdir with malformed hooks-env = (%v, %s), want E200002", runErr, out)
 	}
 }
 

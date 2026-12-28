@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -25,38 +24,26 @@ import (
 )
 
 const (
-	osWindows              = "windows"
-	hooksDirName           = "hooks"
-	hooksConfDirName       = "conf"
-	hooksEnvFileName       = "hooks-env"
-	hooksDefaultSection    = "default"
-	hookNameStartCommit    = "start-commit"
-	hookNamePreCommit      = "pre-commit"
-	hookNamePostCommit     = "post-commit"
-	hookNamePreRevprop     = "pre-revprop-change"
-	hookNamePostRevprop    = "post-revprop-change"
-	hookNamePreLock        = "pre-lock"
-	hookNamePostLock       = "post-lock"
-	hookNamePreUnlock      = "pre-unlock"
-	hookNamePostUnlock     = "post-unlock"
-	hookWaitDelay          = time.Second
-	maxHooksEnvPoolEntries = 64
-	minHooksEnvBufBytes    = 4 << 10
-	maxHooksEnvPooledBytes = 64 << 10
+	osWindows                = "windows"
+	hooksDirName             = "hooks"
+	hooksConfDirName         = "conf"
+	hooksEnvFileName         = "hooks-env"
+	hooksDefaultSection      = "default"
+	hookNameStartCommit      = "start-commit"
+	hookNamePreCommit        = "pre-commit"
+	hookNamePostCommit       = "post-commit"
+	hookNamePreRevprop       = "pre-revprop-change"
+	hookNamePostRevprop      = "post-revprop-change"
+	hookNamePreLock          = "pre-lock"
+	hookNamePostLock         = "post-lock"
+	hookNamePreUnlock        = "pre-unlock"
+	hookNamePostUnlock       = "post-unlock"
+	hookWaitDelay            = time.Second
+	maxHooksEnvPoolEntries   = 64
+	maxHooksEnvLeaderRetries = 2
+	minHooksEnvBufBytes      = 4 << 10
+	maxHooksEnvPooledBytes   = 64 << 10
 )
-
-func nonNilHookCtx(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
-	}
-	switch rv := reflect.ValueOf(ctx); rv.Kind() { //nolint:exhaustive // only nillable reflect.Kind values can wrap a typed nil
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		if rv.IsNil() {
-			return context.Background()
-		}
-	}
-	return ctx
-}
 
 // Ported from subversion/libsvn_repos/hooks.c (1.15.0): check_hook_cmd
 func hookExtensions(goos string) []string {
@@ -111,7 +98,7 @@ func (out *hookOutput) Write(p []byte) (int, error) {
 }
 
 func withoutCancel(ctx context.Context) context.Context {
-	return context.WithoutCancel(nonNilHookCtx(ctx))
+	return context.WithoutCancel(nonNilContext(ctx))
 }
 
 func postHookContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -132,7 +119,7 @@ func (repository *Repository) RunHook(ctx context.Context, name string, argument
 	default:
 		return "", svn.NewError(svn.ErrReposBadArgs, "Invalid hook name")
 	}
-	ctx = nonNilHookCtx(ctx)
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -305,7 +292,7 @@ func readHooksEnvBytes(ctx context.Context, r io.Reader, sizeHint int64) (*[]byt
 }
 
 func (repository *Repository) hookEnvironment(ctx context.Context, hookName string) ([]string, error) {
-	ctx = nonNilHookCtx(ctx)
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -348,13 +335,7 @@ func (repository *Repository) hookEnvironment(ctx context.Context, hookName stri
 		return nil, svn.NewError(svn.ErrMalformedFile, "hooks-env file exceeds maximum size")
 	}
 	stamp := hooksEnvStamp{modified: info.ModTime().UnixNano(), digest: sha256.Sum256(data)}
-	doc, err := hooksEnvCache.DoContext(ctx, stamp, maxHooksEnvPoolEntries, func() (*hooksEnvDoc, int, error) {
-		parsed, parseErr := parseHooksEnvDocument(data)
-		if parseErr != nil {
-			return nil, 0, parseErr
-		}
-		return parsed, 1, nil
-	})
+	doc, err := loadHooksEnvDoc(ctx, stamp, data)
 	if err != nil {
 		return nil, err
 	}
@@ -368,15 +349,42 @@ func (repository *Repository) hookEnvironment(ctx context.Context, hookName stri
 	return slices.Clone(selected), nil
 }
 
+func loadHooksEnvDoc(ctx context.Context, stamp hooksEnvStamp, data []byte) (*hooksEnvDoc, error) {
+	var doc *hooksEnvDoc
+	var err error
+	for range maxHooksEnvLeaderRetries + 1 {
+		doc, err = hooksEnvCache.DoContext(ctx, stamp, maxHooksEnvPoolEntries, func() (*hooksEnvDoc, int, error) {
+			parsed, parseErr := parseHooksEnvDocument(data)
+			if parseErr != nil {
+				return nil, 0, parseErr
+			}
+			return parsed, 1, nil
+		})
+		if err == nil || ctx.Err() != nil || (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) {
+			return doc, err
+		}
+	}
+	doc, err = parseHooksEnvDocument(data)
+	if err == nil {
+		hooksEnvCache.Put(stamp, doc, 1, maxHooksEnvPoolEntries)
+	}
+	return doc, err
+}
+
 func parseHooksEnvDocument(data []byte) (*hooksEnvDoc, error) {
 	if bytes.IndexByte(data, 0) >= 0 {
 		return nil, svn.NewError(svn.ErrMalformedFile, "hooks-env contains NUL byte")
 	}
 	rawSections := make(map[string]map[string]string)
 	section := ""
+	lastKey := ""
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
-		section = applyHooksEnvLine(rawSections, section, scanner.Text())
+		var err error
+		section, lastKey, err = applyHooksEnvLine(rawSections, section, lastKey, scanner.Text())
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, svn.Wrap(svn.ErrMalformedFile, "read hooks-env", err)
@@ -384,30 +392,42 @@ func parseHooksEnvDocument(data []byte) (*hooksEnvDoc, error) {
 	return &hooksEnvDoc{sections: compileHooksEnvSections(rawSections)}, nil
 }
 
-func applyHooksEnvLine(rawSections map[string]map[string]string, section, rawLine string) string {
+// applyHooksEnvLine parses one INI line matching libsvn_subr/config_file.c:
+// comment lines (#/;), [section] headers, indented RFC-822 continuation lines,
+// and key=value / key:value options, rejecting malformed headers/orphan lines
+// with svn.ErrMalformedFile (E200002).
+func applyHooksEnvLine(rawSections map[string]map[string]string, section, lastKey, rawLine string) (string, string, error) {
 	line := strings.TrimSpace(rawLine)
-	if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-		return section
+	if line == "" || line[0] == '#' || line[0] == ';' {
+		return section, "", nil
+	}
+	if (rawLine[0] == ' ' || rawLine[0] == '\t') && section != "" && lastKey != "" {
+		rawSections[section][lastKey] += " " + line
+		return section, lastKey, nil
 	}
 	if line[0] == '[' {
-		if end := strings.IndexByte(line, ']'); end >= 0 {
-			section = line[1:end]
+		end := strings.IndexByte(line, ']')
+		if end <= 1 {
+			return "", "", svn.NewError(svn.ErrMalformedFile, "invalid hooks-env section header")
 		}
-		return section
+		return line[1:end], "", nil
+	}
+	if section == "" {
+		return "", "", svn.NewError(svn.ErrMalformedFile, "hooks-env option outside section")
 	}
 	separator := strings.IndexAny(line, "=:")
-	if separator <= 0 || section == "" {
-		return section
+	if separator < 0 {
+		return "", "", svn.NewError(svn.ErrMalformedFile, "invalid hooks-env option")
 	}
 	key := strings.TrimSpace(line[:separator])
 	if key == "" {
-		return section
+		return section, "", nil
 	}
 	if rawSections[section] == nil {
 		rawSections[section] = make(map[string]string)
 	}
 	rawSections[section][key] = strings.TrimSpace(line[separator+1:])
-	return section
+	return section, key, nil
 }
 
 func compileHooksEnvSections(rawSections map[string]map[string]string) map[string][]string {
