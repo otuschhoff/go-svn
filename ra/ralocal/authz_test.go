@@ -227,3 +227,69 @@ func TestAuthzLookupErrors(t *testing.T) {
 		t.Errorf("unrestricted stat %v: %v", d, err)
 	}
 }
+
+func TestGetInheritedPropsFiltersNonRegularProps(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "repo")
+	filesystem, err := fsfs.Create(ctx, dir, fsfs.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	txn, err := filesystem.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = root.ChangeNodeProp(ctx, "", "regular:root", []byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if err = root.ChangeNodeProp(ctx, "", "svn:entry:secret", []byte("internal")); err != nil {
+		t.Fatal(err)
+	}
+	if err = root.ChangeNodeProp(ctx, "", "svn:wc:secret", []byte("internal-wc")); err != nil {
+		t.Fatal(err)
+	}
+	if err = root.MakeDir(ctx, "trunk"); err != nil {
+		t.Fatal(err)
+	}
+	if err = root.ChangeNodeProp(ctx, "trunk", "svn:entry:only", []byte("strip-me")); err != nil {
+		t.Fatal(err)
+	}
+	if err = root.MakeFile(ctx, "trunk/file.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = txn.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := repos.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	session, err := NewSession(repo, clientRoot, clientRoot+"/trunk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	iprops, err := session.GetInheritedProps(ctx, "file.txt", 1)
+	if err != nil {
+		t.Fatalf("Session.GetInheritedProps = %v", err)
+	}
+	if len(iprops) != 1 || iprops[0].Path != "" {
+		t.Fatalf("Session.GetInheritedProps = %+v, want only root with regular prop", iprops)
+	}
+	if string(iprops[0].Props["regular:root"]) != "ok" {
+		t.Fatalf("missing regular:root prop: %+v", iprops[0].Props)
+	}
+	if _, leaked := iprops[0].Props["svn:entry:secret"]; leaked {
+		t.Fatalf("svn:entry:* leaked through Session.GetInheritedProps: %+v", iprops[0].Props)
+	}
+	if _, leaked := iprops[0].Props["svn:wc:secret"]; leaked {
+		t.Fatalf("svn:wc:* leaked through Session.GetInheritedProps: %+v", iprops[0].Props)
+	}
+}

@@ -112,6 +112,44 @@ func TestInheritedPropsAndMergeinfoConformityAndPathGuards(t *testing.T) {
 		t.Fatalf("GetMergeinfo(InheritanceInherited) = %+v, want inherited /branches/b/file.txt range", inheritedMI)
 	}
 
+	// Unreadable descendant with malformed svn:mergeinfo must be skipped before
+	// loading/parsing its properties, without hiding readable sibling descendants
+	// under an unreadable parent directory.
+	badTxn, err := repo.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRoot, err := badTxn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = badRoot.MakeFile(ctx, "/hidden/bad-mi.txt"); err != nil {
+		t.Fatal(err)
+	}
+	// Write malformed mergeinfo directly to FSFS (bypassing CommitEditor validation).
+	if err = badRoot.ChangeNodeProp(ctx, "/hidden/bad-mi.txt", svnprops.Mergeinfo, []byte("not-valid-mergeinfo")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.CommitTxn(ctx, badTxn, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.GetMergeinfo(ctx, []string{"/"}, 2, mergeinfo.InheritanceExplicit, true); !errors.Is(err, svn.ErrMergeinfoParseError) {
+		t.Fatalf("unrestricted GetMergeinfo(malformed descendant) = %v, want ErrMergeinfoParseError", err)
+	}
+	denyBadAndParent := repo.WithHistoryAuthz(func(_ context.Context, p string) (bool, error) {
+		return p != "/hidden" && p != "/hidden/bad-mi.txt", nil
+	})
+	filteredDescMI, err := denyBadAndParent.GetMergeinfo(ctx, []string{"/"}, 2, mergeinfo.InheritanceExplicit, true)
+	if err != nil {
+		t.Fatalf("restricted GetMergeinfo(unreadable malformed descendant) = %v, want nil", err)
+	}
+	if _, ok := filteredDescMI["hidden/open"]; !ok {
+		t.Fatalf("restricted GetMergeinfo omitted readable descendant hidden/open: %+v", filteredDescMI)
+	}
+	if _, leaked := filteredDescMI["hidden/bad-mi.txt"]; leaked {
+		t.Fatalf("restricted GetMergeinfo leaked unreadable descendant: %+v", filteredDescMI)
+	}
+
 	// 4. NUL bytes and "../" backpaths are rejected consistently with ErrFSPathSyntax.
 	revRoot, _, err := repo.Root(ctx, 1)
 	if err != nil {

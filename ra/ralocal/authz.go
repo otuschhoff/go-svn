@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"path"
 	"slices"
 
 	"github.com/otuschhoff/go-svn/fs"
@@ -167,7 +166,7 @@ func (session *Session) readRoot(ctx context.Context, fullPath string, revision 
 	return session.repository.Root(ctx, revision)
 }
 
-// GetInheritedProps returns properties of readable ancestors in root-to-parent order.
+// GetInheritedProps returns regular properties of readable ancestors in root-to-parent order.
 //
 // Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): svn_ra_local__get_inherited_props.
 // Ported from subversion/svnserve/serve.c (1.15.0): get_inherited_props.
@@ -180,40 +179,10 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 	if err != nil {
 		return nil, err
 	}
-	root, _, err := session.readRoot(ctx, fullPath, revision)
-	if err != nil {
-		return nil, err
+	if !session.lookupRead(ctx, fullPath) {
+		return nil, svn.ErrRANotAuthorized
 	}
-	kind, err := root.CheckPath(ctx, fullPath)
-	if err != nil {
-		return nil, err
-	}
-	if kind == svn.NodeNone {
-		return nil, svn.NewError(svn.ErrFSNotFound, name)
-	}
-	result := make([]ra.InheritedProps, 0)
-	for parent := "/" + fullPath; parent != "/"; {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		parent = path.Dir(parent)
-		allowed, err := session.canRead(ctx, parent)
-		if err != nil {
-			return nil, err
-		}
-		if !allowed {
-			continue
-		}
-		props, err := root.NodeProps(ctx, parent[1:])
-		if err != nil {
-			return nil, err
-		}
-		if len(props) != 0 {
-			result = append(result, ra.InheritedProps{Path: parent[1:], Props: props})
-		}
-	}
-	slices.Reverse(result)
-	return result, nil
+	return session.repository.WithHistoryAuthz(session.authzRead()).GetInheritedProps(ctx, fullPath, revision)
 }
 
 // GetMergeinfo returns merge information for readable targets, keyed by session-relative path.

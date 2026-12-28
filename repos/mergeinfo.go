@@ -3,6 +3,7 @@ package repos
 import (
 	"context"
 	"errors"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -310,25 +311,84 @@ func (repository *Repository) GetMergeinfo(ctx context.Context, paths []string, 
 	return result, nil
 }
 
+type filteredMergeinfoRoot interface {
+	MergeinfoFiltered(ctx context.Context, nodePath string, descendants bool, readable func(context.Context, string) (bool, error)) (map[string]mergeinfo.Mergeinfo, error)
+}
+
 func (repository *Repository) copyReadableDescendantMergeinfo(ctx context.Context, root fs.Root, target string, dst map[string]mergeinfo.Mergeinfo) error {
-	catalog, err := root.Mergeinfo(ctx, target, true)
+	if repository.readHistory == nil {
+		catalog, err := root.Mergeinfo(ctx, target, true)
+		if err != nil {
+			return err
+		}
+		delete(catalog, target)
+		maps.Copy(dst, catalog)
+		return nil
+	}
+	descReadable := func(checkCtx context.Context, relPath string) (bool, error) {
+		if relPath == target {
+			return false, nil
+		}
+		return repository.readable(checkCtx, relPath)
+	}
+	if filtered, ok := root.(filteredMergeinfoRoot); ok {
+		catalog, err := filtered.MergeinfoFiltered(ctx, target, true, descReadable)
+		if err != nil {
+			return err
+		}
+		maps.Copy(dst, catalog)
+		return nil
+	}
+	return repository.walkReadableDescendantMergeinfo(ctx, root, target, dst)
+}
+
+func (repository *Repository) walkReadableDescendantMergeinfo(ctx context.Context, root fs.Root, dir string, dst map[string]mergeinfo.Mergeinfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	kind, err := root.CheckPath(ctx, dir)
+	if err != nil || kind != svn.NodeDir {
+		return err
+	}
+	entries, err := root.DirEntries(ctx, dir)
 	if err != nil {
 		return err
 	}
-	// Root.Mergeinfo includes the target; only readable descendants belong here.
-	delete(catalog, target)
-	for descPath, descInfo := range catalog {
-		if err := ctx.Err(); err != nil {
+	for _, entry := range entries {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		child := path.Join(dir, entry.Name)
+		if err = repository.collectReadableNodeMergeinfo(ctx, root, child, dst); err != nil {
 			return err
 		}
-		ok, authzErr := repository.readable(ctx, descPath)
-		if authzErr != nil {
-			return authzErr
-		}
-		if ok {
-			dst[descPath] = descInfo
+		if entry.Kind == svn.NodeDir {
+			if err = repository.walkReadableDescendantMergeinfo(ctx, root, child, dst); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
+}
+
+func (repository *Repository) collectReadableNodeMergeinfo(ctx context.Context, root fs.Root, child string, dst map[string]mergeinfo.Mergeinfo) error {
+	ok, err := repository.readable(ctx, child)
+	if err != nil || !ok {
+		return err
+	}
+	props, err := root.NodeProps(ctx, child)
+	if err != nil {
+		return err
+	}
+	raw, found := props[svnprops.Mergeinfo]
+	if !found {
+		return nil
+	}
+	parsed, err := mergeinfo.Parse(string(raw))
+	if err != nil {
+		return err
+	}
+	dst[child] = parsed
 	return nil
 }
 

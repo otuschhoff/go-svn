@@ -492,19 +492,29 @@ func (root *Root) historySinceCopy(ctx context.Context, node NodeRevision, copyR
 }
 
 // Mergeinfo returns explicit mergeinfo for nodePath and, if requested, its descendants.
+// Mergeinfo returns explicit mergeinfo on nodePath and, when descendants is true, on its descendants.
 func (root *Root) Mergeinfo(ctx context.Context, nodePath string, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
+	return root.MergeinfoFiltered(ctx, nodePath, descendants, nil)
+}
+
+// MergeinfoFiltered returns explicit mergeinfo on readable nodes at nodePath and,
+// when descendants is true, below it. When readable is non-nil, it is checked
+// before loading or parsing a node's properties so unreadable nodes (including
+// any with malformed svn:mergeinfo) are omitted without error while readable
+// descendants under unreadable directories remain discoverable.
+func (root *Root) MergeinfoFiltered(ctx context.Context, nodePath string, descendants bool, readable func(context.Context, string) (bool, error)) (map[string]mergeinfo.Mergeinfo, error) {
 	cleaned, err := cleanPath(nodePath)
 	if err != nil {
 		return nil, err
 	}
 	result := make(map[string]mergeinfo.Mergeinfo)
-	if err := root.collectMergeinfo(ctx, cleaned, descendants, result); err != nil {
+	if err := root.collectMergeinfo(ctx, cleaned, descendants, readable, result); err != nil {
 		return nil, err
 	}
 	return result, nil
 }
 
-func (root *Root) collectMergeinfo(ctx context.Context, nodePath string, descendants bool, result map[string]mergeinfo.Mergeinfo) error {
+func (root *Root) collectMergeinfo(ctx context.Context, nodePath string, descendants bool, readable func(context.Context, string) (bool, error), result map[string]mergeinfo.Mergeinfo) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -515,16 +525,10 @@ func (root *Root) collectMergeinfo(ctx context.Context, nodePath string, descend
 	if node.HasMergeinfoCount && node.MergeinfoCount == 0 {
 		return nil
 	}
-	props, err := root.NodeProps(ctx, nodePath)
-	if err != nil {
-		return err
-	}
-	if raw, found := props[svnprops.Mergeinfo]; found {
-		parsed, parseErr := mergeinfo.Parse(string(raw))
-		if parseErr != nil {
-			return parseErr
+	if node.Properties != nil {
+		if propErr := root.collectNodeMergeinfo(ctx, nodePath, readable, result); propErr != nil {
+			return propErr
 		}
-		result[strings.TrimPrefix(nodePath, "/")] = parsed
 	}
 	if !descendants || node.Kind != svn.NodeDir {
 		return nil
@@ -534,10 +538,34 @@ func (root *Root) collectMergeinfo(ctx context.Context, nodePath string, descend
 		return err
 	}
 	for _, entry := range entries {
-		if err := root.collectMergeinfo(ctx, path.Join(nodePath, entry.Name), true, result); err != nil {
+		if err := root.collectMergeinfo(ctx, path.Join(nodePath, entry.Name), true, readable, result); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+func (root *Root) collectNodeMergeinfo(ctx context.Context, nodePath string, readable func(context.Context, string) (bool, error), result map[string]mergeinfo.Mergeinfo) error {
+	relPath := strings.TrimPrefix(nodePath, "/")
+	if readable != nil {
+		ok, err := readable(ctx, relPath)
+		if err != nil || !ok {
+			return err
+		}
+	}
+	props, err := root.NodeProps(ctx, nodePath)
+	if err != nil {
+		return err
+	}
+	raw, found := props[svnprops.Mergeinfo]
+	if !found {
+		return nil
+	}
+	parsed, err := mergeinfo.Parse(string(raw))
+	if err != nil {
+		return err
+	}
+	result[relPath] = parsed
 	return nil
 }
 
