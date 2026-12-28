@@ -150,10 +150,18 @@ func TestMergeinfoDiagnostics(t *testing.T) {
 }
 
 func TestParseRejectsInvalidMergeinfo(t *testing.T) {
-	for _, value := range []string{"trunk:1", "/trunk:0", "/trunk:3-1", "/trunk:3-3", "/trunk:3-7*,4-8", "/trunk:", "/a/../b:1"} {
+	for _, value := range []string{"/trunk/:1", "//trunk:1", "/trunk:0", "/trunk:3-1", "/trunk:3-3", "/trunk:3-7*,4-8", "/trunk:", "/a/../b:1", "a/../b:1"} {
 		if _, err := Parse(value); err == nil {
 			t.Errorf("Parse(%q) succeeded", value)
 		}
+	}
+	// Apache Subversion issue #3547: relative repository paths are converted to absolute fspaths.
+	rel, err := Parse("trunk:1\n/trunk:2\nbranches/a:3-4\n:5")
+	if err != nil {
+		t.Fatalf("Parse(relative paths) = %v", err)
+	}
+	if got := String(rel); got != "/:5\n/branches/a:3-4\n/trunk:1-2" {
+		t.Fatalf("String(relative paths) = %q, want %q", got, "/:5\n/branches/a:3-4\n/trunk:1-2")
 	}
 	if info, err := Parse("/:path:3"); err != nil || info["/:path"].String() != "3" {
 		t.Fatalf("colon path = %#v, %v", info, err)

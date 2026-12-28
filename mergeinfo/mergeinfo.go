@@ -70,6 +70,12 @@ func Parse(value string) (Mergeinfo, error) {
 		if strings.TrimSpace(ranges) == "" {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Mergeinfo for '%s' maps to an empty revision range", path))
 		}
+		if !strings.HasPrefix(path, "/") {
+			// Apache Subversion issue #3547 (libsvn_subr/mergeinfo.c:parse_pathname):
+			// tolerate relative repository merge-source paths and convert them to
+			// canonical absolute fspaths.
+			path = "/" + path
+		}
 		if !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 || !svnpath.FspathIsCanonical(path) || hasDotSegment(path) {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("invalid mergeinfo line %d", lineNumber))
 		}

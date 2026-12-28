@@ -132,6 +132,13 @@ func TestCommitEditorWildcardZeroChecksumsAndNilBatons(t *testing.T) {
 	if err = rootDir2.ChangeProp(ctx, svnprops.Mergeinfo, []byte("/branches/ok:1\n")); err != nil {
 		t.Fatalf("DirEditor.ChangeProp(valid svn:mergeinfo) = %v", err)
 	}
+	// Relative mergeinfo source paths (Apache issue #3547) are accepted by both batons.
+	if err = rootDir2.ChangeProp(ctx, svnprops.Mergeinfo, []byte("trunk:1\n")); err != nil {
+		t.Fatalf("DirEditor.ChangeProp(relative svn:mergeinfo) = %v", err)
+	}
+	if err = fe2.ChangeProp(ctx, svnprops.Mergeinfo, []byte("branches/rel:1\n")); err != nil {
+		t.Fatalf("FileEditor.ChangeProp(relative svn:mergeinfo) = %v", err)
+	}
 	if err = fe2.ChangeProp(ctx, "custom:binary", []byte("a\r\n\xff")); err != nil {
 		t.Fatalf("FileEditor.ChangeProp(custom binary) = %v", err)
 	}
