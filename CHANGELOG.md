@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `ra.Callbacks.DialContext` so embedders can supply a custom TCP dialer for `svn://` sessions (`#331`), plus `ra.RedactURL`, `ra.SanitizeURL`, and `server.HasAmbiguousUserinfo` for diagnostic credential redaction (`#333`, `#334`, `#340`).
 - Bounded, reversible DAV XML property escaping and validation in `radav/davxml`: `UnescapeLocal`, `ValidPropertyTag`, `ValidPropertyTagSyntax`, `MaxPropertyDecoderOutputBytes` (`64 MiB`), `MaxPropertyTagRawBytes` (`256 KiB`), `MaxPropertyDecoderTagBytes` (`2 MiB`), `ErrPropertyXMLTooLarge`, and `ErrPropertyTagTooLarge` (`#340`).
-- Working-copy and externals lifecycle APIs: `wc.PrepareCheckout`, `wc.RemoveDirectoryExternal`, `wc.ErrExternalDetached`, `wc.ErrExternalRestore`, `wc.ErrExternalParentCleanup`, `wc.CommitTargetLocks`, `wc.CleanupOptions.KeepLocks`, `svn.CanonicalizePegTarget`, and `svn.ErrExternalsProcessingMessage` (`#292`, `#300`, `#336`, `#339`).
+- Working-copy and externals lifecycle APIs: `wc.PrepareCheckout`, `wc.RemoveDirectoryExternal`, `wc.ErrExternalDetached`, `wc.ErrExternalRestore`, `wc.ErrExternalParentCleanup`, `wc.CommitTargetLocks`, `wc.CleanupOptions.KeepLocks`, `svn/path.CanonicalizePegTarget`, and `svn.ErrExternalsProcessingMessage` (`#292`, `#300`, `#336`, `#339`).
 - Expanded Apache Subversion differential oracle, fuzz, and CI assurance suites: `mod_dav_svn` / `svnserve` / TLS / `svnsync` / FSFS format-pack-verify / WC-NG hand-off oracles, multi-WC stateful & DAV wire fuzzers, `deadcode` enforcement, `benchstat`, diff coverage, SBOM attestation, Cosign signing, PR release dry-run, and weekly NilAway audit (`#297`, `#298`, `#309`, `#312`, `#317`–`#319`).
 
 ### Changed
