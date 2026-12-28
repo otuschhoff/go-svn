@@ -3,6 +3,7 @@ package svn
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"testing"
 )
@@ -92,6 +93,13 @@ type structBranchCycleErr struct {
 
 func (structBranchCycleErr) Error() string     { return "struct-branch-cycle" }
 func (e structBranchCycleErr) Unwrap() []error { return []error{e, e} }
+
+type nanBranchCycleErr struct {
+	v float64
+}
+
+func (nanBranchCycleErr) Error() string     { return "nan-branch-cycle" }
+func (e nanBranchCycleErr) Unwrap() []error { return []error{e, e} }
 
 func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 	t.Parallel()
@@ -200,15 +208,30 @@ func TestTypedNilAndCyclicErrorSafety(t *testing.T) {
 		t.Fatalf("Trace(struct branching cycle + ErrWCLocked) = %v, want ErrWCLocked", traced)
 	}
 
-	// Wide join of >maxUnkeyableBranchVisits distinct non-comparable wrappers
-	// before a valid sibling must still reach the trailing sibling.
-	wideNonComp := make([]error, maxUnkeyableBranchVisits+10)
-	for i := range maxUnkeyableBranchVisits + 9 {
+	// Comparable error containing NaN (err != err) returning [e, e] must not
+	// bypass cycle detection and stall ErrorCode or Trace.
+	nanCycleJoined := errors.Join(nanBranchCycleErr{v: math.NaN()}, NewError(ErrWCLocked, "after-nan-cycle"))
+	if code, ok := ErrorCode(nanCycleJoined); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(NaN branching cycle + ErrWCLocked) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+	if traced := Trace(nanCycleJoined); !errors.Is(traced, ErrWCLocked) {
+		t.Fatalf("Trace(NaN branching cycle + ErrWCLocked) = %v, want ErrWCLocked", traced)
+	}
+
+	// Wide join of 260 distinct non-comparable wrappers wrapped inside another
+	// non-comparable ancestor must still reach the valid trailing sibling.
+	const wideCount = 260
+	wideNonComp := make([]error, wideCount)
+	for i := range wideCount - 1 {
 		wideNonComp[i] = nonComparableWrapperErr{tags: []string{"x"}}
 	}
-	wideNonComp[len(wideNonComp)-1] = NewError(ErrFSNotFound, "late-noncomp-sibling")
-	if code, ok := ErrorCode(errors.Join(wideNonComp...)); !ok || code != ErrFSNotFound {
-		t.Fatalf("ErrorCode(wide non-comparable join) = (%v, %v), want (ErrFSNotFound, true)", code, ok)
+	wideNonComp[len(wideNonComp)-1] = nonComparableWrapperErr{tags: []string{"last"}, child: NewError(ErrWCLocked, "late-noncomp-sibling")}
+	wrappedWide := nonComparableWrapperErr{tags: []string{"outer"}, child: errors.Join(wideNonComp...)}
+	if code, ok := ErrorCode(wrappedWide); !ok || code != ErrWCLocked {
+		t.Fatalf("ErrorCode(wrapped wide non-comparable join) = (%v, %v), want (ErrWCLocked, true)", code, ok)
+	}
+	if traced := Trace(wrappedWide); !errors.Is(traced, ErrWCLocked) {
+		t.Fatalf("Trace(wrapped wide non-comparable join) = %v, want ErrWCLocked", traced)
 	}
 
 	// Subslices sharing a backing-array start but having different lengths must

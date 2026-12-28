@@ -12,9 +12,9 @@ import (
 type Code int32
 
 const (
-	maxErrorChainDepth       = 64
-	maxUnkeyableBranchVisits = 256
-	errorDecimalBase         = 10
+	maxErrorChainDepth        = 64
+	maxUnkeyableBranchRepeats = 2
+	errorDecimalBase          = 10
 )
 
 // Well-known APR/Subversion error codes not present in the generated table.
@@ -172,16 +172,17 @@ func ErrorCode(err error) (Code, bool) {
 		return e, true
 	}
 	var state errorCodeWalkState
-	if code, ok := state.walk(err, 0, nil); ok {
+	if code, ok := state.walk(err, 0, 0); ok {
 		return code, true
 	}
 	return state.bareCode, state.foundBare
 }
 
 type errorCodeWalkState struct {
-	bareCode  Code
-	foundBare bool
-	visited   map[any]int
+	bareCode        Code
+	foundBare       bool
+	visited         map[any]int
+	activeUnkeyable map[reflect.Type]int
 }
 
 type refErrorKey struct {
@@ -196,8 +197,14 @@ func errorVisitKey(err error) (any, bool) {
 	if !rv.IsValid() {
 		return nil, false
 	}
+	// Require reflexive equality so comparable error values containing NaN
+	// (where rv.Equal(rv) is false and map lookups never match) fall back to
+	// active-path unkeyable cycle bounding instead of bypassing deduplication.
 	if rv.Comparable() {
-		return err, true
+		if rv.Equal(rv) { //nolint:gocritic // intentional reflexive check to exclude NaN-containing values
+			return err, true
+		}
+		return nil, false
 	}
 	switch rv.Kind() { //nolint:exhaustive // only non-comparable reference kinds have stable pointer identities
 	case reflect.Slice:
@@ -220,50 +227,64 @@ func (s *errorCodeWalkState) markVisitedKey(key any, depth int) bool {
 	return false
 }
 
-func (s *errorCodeWalkState) enterNode(err error, depth int, unkeyableBudget *int) (any, bool, *int, bool) {
-	key, keyable := errorVisitKey(err)
-	if !keyable {
-		// Bound re-expansion inside an unkeyable struct-valued subtree without
-		// consuming budget from later siblings in an enclosing join.
-		if unkeyableBudget == nil {
-			budget := maxUnkeyableBranchVisits
-			unkeyableBudget = &budget
-		}
-		if *unkeyableBudget <= 0 {
-			return nil, false, unkeyableBudget, false
-		}
-		*unkeyableBudget--
-		return nil, false, unkeyableBudget, true
+// enterUnkeyable tracks unkeyable error types along the active DFS path only
+// (popping on exit so independent sibling subtrees in wide joins never starve
+// one another) while stopping branching cycles involving unkeyable/NaN values.
+func (s *errorCodeWalkState) enterUnkeyable(err error, branchDepth int) (reflect.Type, bool) {
+	_, isMulti := any(err).(interface{ Unwrap() []error })
+	if branchDepth == 0 && !isMulti {
+		return nil, true
 	}
-	if s.visited != nil && s.markVisitedKey(key, depth) {
-		return nil, true, unkeyableBudget, false
+	typ := reflect.TypeOf(err)
+	limit := maxUnkeyableBranchRepeats
+	if isMulti {
+		limit = 1
 	}
-	return key, true, unkeyableBudget, true
+	if s.activeUnkeyable[typ] >= limit {
+		return nil, false
+	}
+	if s.activeUnkeyable == nil {
+		s.activeUnkeyable = make(map[reflect.Type]int)
+	}
+	s.activeUnkeyable[typ]++
+	return typ, true
 }
 
-func (s *errorCodeWalkState) walk(err error, depth int, unkeyableBudget *int) (Code, bool) {
+func (s *errorCodeWalkState) walk(err error, depth, branchDepth int) (Code, bool) {
 	if depth >= maxErrorChainDepth || isNilError(err) {
 		return 0, false
 	}
-	key, keyable, unkeyableBudget, ok := s.enterNode(err, depth, unkeyableBudget)
-	if !ok {
+	key, keyable := errorVisitKey(err)
+	if !keyable {
+		tracked, ok := s.enterUnkeyable(err, branchDepth)
+		if !ok {
+			return 0, false
+		}
+		if tracked != nil {
+			defer func() { s.activeUnkeyable[tracked]-- }()
+		}
+	} else if s.visited != nil && s.markVisitedKey(key, depth) {
 		return 0, false
 	}
 	if code, matched := matchErrorCodeNode(err, &s.bareCode, &s.foundBare); matched {
 		return code, true
 	}
+	return s.walkChildren(err, key, keyable, depth, branchDepth)
+}
+
+func (s *errorCodeWalkState) walkChildren(err error, key any, keyable bool, depth, branchDepth int) (Code, bool) {
 	switch u := any(err).(type) {
 	case interface{ Unwrap() error }:
 		if keyable && depth > 0 && s.visited == nil {
 			s.markVisitedKey(key, depth)
 		}
-		return s.walk(u.Unwrap(), depth+1, unkeyableBudget)
+		return s.walk(u.Unwrap(), depth+1, branchDepth)
 	case interface{ Unwrap() []error }:
 		if keyable && s.visited == nil {
 			s.markVisitedKey(key, depth)
 		}
 		for _, child := range u.Unwrap() {
-			if code, matched := s.walk(child, depth+1, unkeyableBudget); matched {
+			if code, matched := s.walk(child, depth+1, branchDepth+1); matched {
 				return code, true
 			}
 		}
