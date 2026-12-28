@@ -167,25 +167,41 @@ func (c *connection) sendListEntry(path string, entry *svn.Dirent, fields svn.Di
 		kind = entry.Kind
 	}
 	if fields&^svn.DirentKind == 0 {
-		return c.writer.WriteTuple("cw", path, kind.String())
+		var pair [2]rasvn.Item
+		pair[0] = str(path)
+		pair[1] = rasvn.Word(kind.String())
+		return c.writer.Encode(rasvn.Item{Kind: rasvn.ListKind, List: pair[:]})
 	}
-	var size, props, created, date, author []rasvn.Item
+	var opt [5]rasvn.Item
+	var tuple [7]rasvn.Item
+	tuple[0] = str(path)
+	tuple[1] = rasvn.Word(kind.String())
+	tuple[2] = rasvn.Item{Kind: rasvn.ListKind}
+	tuple[3] = rasvn.Item{Kind: rasvn.ListKind}
+	tuple[4] = rasvn.Item{Kind: rasvn.ListKind}
+	tuple[5] = rasvn.Item{Kind: rasvn.ListKind}
+	tuple[6] = rasvn.Item{Kind: rasvn.ListKind}
 	if fields&svn.DirentSize != 0 {
-		size = []rasvn.Item{rasvn.Number(uint64(entry.Size))} //nolint:gosec // serve.c uses the same cast.
+		opt[0] = rasvn.Number(uint64(entry.Size)) //nolint:gosec // serve.c uses the same cast.
+		tuple[2].List = opt[0:1]
 	}
 	if fields&svn.DirentHasProps != 0 {
-		props = []rasvn.Item{boolean(entry.HasProps)}
+		opt[1] = boolean(entry.HasProps)
+		tuple[3].List = opt[1:2]
 	}
 	if fields&svn.DirentCreatedRev != 0 {
-		created = []rasvn.Item{rasvn.Number(uint64(entry.CreatedRev))} //nolint:gosec // serve.c uses the same cast.
+		opt[2] = rasvn.Number(uint64(entry.CreatedRev)) //nolint:gosec // serve.c uses the same cast.
+		tuple[4].List = opt[2:3]
 	}
 	if fields&svn.DirentTime != 0 {
-		date = []rasvn.Item{str(svn.FormatDate(entry.Time))}
+		opt[3] = str(svn.FormatDate(entry.Time))
+		tuple[5].List = opt[3:4]
 	}
 	if fields&svn.DirentLastAuthor != 0 && entry.LastAuthor != "" {
-		author = []rasvn.Item{str(entry.LastAuthor)}
+		opt[4] = str(entry.LastAuthor)
+		tuple[6].List = opt[4:5]
 	}
-	return c.writer.WriteTuple("cwlllll", path, kind.String(), size, props, created, date, author)
+	return c.writer.Encode(rasvn.Item{Kind: rasvn.ListKind, List: tuple[:]})
 }
 
 // serve.c: write_lock, get_lock, get_locks.

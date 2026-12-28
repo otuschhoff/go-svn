@@ -99,11 +99,19 @@ func (c *connection) revProp(ctx context.Context, params []rasvn.Item) error {
 
 func str(value string) rasvn.Item { return rasvn.String([]byte(value)) }
 
+const stackPropNameSlots = 16
+
 func propItems(props svn.Props) []rasvn.Item {
 	if len(props) == 0 {
 		return nil
 	}
-	names := make([]string, 0, len(props))
+	var nameScratch [stackPropNameSlots]string
+	var names []string
+	if len(props) <= len(nameScratch) {
+		names = nameScratch[:0]
+	} else {
+		names = make([]string, 0, len(props))
+	}
 	for name := range props {
 		names = append(names, name)
 	}
@@ -270,18 +278,22 @@ func direntItems(entry svn.Dirent, named bool) []rasvn.Item {
 			entry.Time = time.Unix(0, 0)
 		}
 	}
+	var opt [2]rasvn.Item
 	var date, author []rasvn.Item
 	if !entry.Time.IsZero() {
-		date = []rasvn.Item{str(svn.FormatDate(entry.Time))}
+		opt[0] = str(svn.FormatDate(entry.Time))
+		date = opt[0:1]
 	}
 	if entry.LastAuthor != "" {
-		author = []rasvn.Item{str(entry.LastAuthor)}
+		opt[1] = str(entry.LastAuthor)
+		author = opt[1:2]
 	}
 	return append(items, rasvn.Word(entry.Kind.String()),
 		rasvn.Number(uint64(entry.Size)), //nolint:gosec // serve.c uses the same cast.
 		boolean(entry.HasProps),
 		rasvn.Number(uint64(entry.CreatedRev)), //nolint:gosec // serve.c uses the same cast.
-		rasvn.List(date...), rasvn.List(author...))
+		rasvn.Item{Kind: rasvn.ListKind, List: date},
+		rasvn.Item{Kind: rasvn.ListKind, List: author})
 }
 
 // serve.c: get_file, get_dir.

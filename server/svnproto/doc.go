@@ -23,6 +23,10 @@
 //     boundedSVNError (safe against cyclic wrappers and wide multi-errors) and
 //     emits only public SVN error codes/messages without leaking local paths or
 //     credentials.
+//   - Commit property validation rejects malformed or NUL-containing
+//     svn:mergeinfo node properties with E200020 (matching Apache svnserve /
+//     svn_repos_fs_change_node_prop) and closes get-file-revs delta streams
+//     deterministically on mid-stream errors or context cancellation.
 //   - Structured slog diagnostics check Logger.Enabled upfront, emit typed
 //     LogAttrs without interface boxing, and strip control characters from
 //     remote host, username, and repository attributes to prevent log injection.

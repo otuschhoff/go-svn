@@ -1,12 +1,15 @@
 package svnproto
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"path"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
+	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
@@ -149,7 +152,11 @@ func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
 		return err
 	}
 	// DriveEditor writes the close/abort status or the editor failure itself.
-	drive := &commitEditor{Editor: editor}
+	rootPath, _ := c.fullPath("")
+	if rootPath == "" {
+		rootPath = "/"
+	}
+	drive := &commitEditor{Editor: editor, rootPath: rootPath}
 	if err = rasvn.DriveEditor(ctx, c.reader, c.writer, drive, false); err != nil {
 		c.commandCode = failureCode(err)
 		if drive.closeFailed {
@@ -214,6 +221,7 @@ func (c *connection) replyCommit(info *ra.CommitInfo) error {
 
 type commitEditor struct {
 	delta.Editor
+	rootPath    string
 	closeFailed bool
 }
 
@@ -222,7 +230,11 @@ func (e *commitEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (delta.DirE
 	if err != nil || d == nil {
 		return nil, err
 	}
-	return commitDir{d}, nil
+	root := e.rootPath
+	if root == "" {
+		root = "/"
+	}
+	return commitDir{DirEditor: d, path: root}, nil
 }
 
 func (e *commitEditor) AbortEdit(ctx context.Context) error {
@@ -251,9 +263,32 @@ func editError(err error) error {
 }
 
 type (
-	commitDir        struct{ delta.DirEditor }
-	commitFileEditor struct{ delta.FileEditor }
+	commitDir struct {
+		delta.DirEditor
+		path string
+	}
+	commitFileEditor struct {
+		delta.FileEditor
+		path string
+	}
 )
+
+// libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_change_node_prop.
+func validateCommitNodeProp(nodePath, name string, value []byte) error {
+	if err := repos.ValidateWriteProp(name, value); err != nil {
+		return err
+	}
+	if name != props.Mergeinfo || value == nil {
+		return nil
+	}
+	if bytes.IndexByte(value, 0) >= 0 {
+		return svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Commit rejected because mergeinfo on '%s' contains unexpected string terminator", nodePath))
+	}
+	if _, err := mergeinfo.Parse(string(value)); err != nil {
+		return svn.Wrap(svn.ErrMergeinfoParseError, fmt.Sprintf("Commit rejected because mergeinfo on '%s' is syntactically invalid", nodePath), err)
+	}
+	return nil
+}
 
 func (d commitDir) AddDirectory(ctx context.Context, name string, src *delta.CopySource) (delta.DirEditor, error) {
 	name, err := readName(name)
@@ -264,7 +299,7 @@ func (d commitDir) AddDirectory(ctx context.Context, name string, src *delta.Cop
 	if err != nil || child == nil {
 		return nil, editError(err)
 	}
-	return commitDir{child}, nil
+	return commitDir{DirEditor: child, path: path.Join(d.path, name)}, nil
 }
 
 func (d commitDir) OpenDirectory(ctx context.Context, name string, rev svn.Revnum) (delta.DirEditor, error) {
@@ -276,7 +311,7 @@ func (d commitDir) OpenDirectory(ctx context.Context, name string, rev svn.Revnu
 	if err != nil || child == nil {
 		return nil, editError(err)
 	}
-	return commitDir{child}, nil
+	return commitDir{DirEditor: child, path: path.Join(d.path, name)}, nil
 }
 
 func (d commitDir) AddFile(ctx context.Context, name string, src *delta.CopySource) (delta.FileEditor, error) {
@@ -288,7 +323,7 @@ func (d commitDir) AddFile(ctx context.Context, name string, src *delta.CopySour
 	if err != nil || file == nil {
 		return nil, editError(err)
 	}
-	return commitFileEditor{file}, nil
+	return commitFileEditor{FileEditor: file, path: path.Join(d.path, name)}, nil
 }
 
 func (d commitDir) OpenFile(ctx context.Context, name string, rev svn.Revnum) (delta.FileEditor, error) {
@@ -300,7 +335,7 @@ func (d commitDir) OpenFile(ctx context.Context, name string, rev svn.Revnum) (d
 	if err != nil || file == nil {
 		return nil, editError(err)
 	}
-	return commitFileEditor{file}, nil
+	return commitFileEditor{FileEditor: file, path: path.Join(d.path, name)}, nil
 }
 
 func (d commitDir) DeleteEntry(ctx context.Context, name string, rev svn.Revnum) error {
@@ -312,14 +347,14 @@ func (d commitDir) DeleteEntry(ctx context.Context, name string, rev svn.Revnum)
 }
 
 func (d commitDir) ChangeProp(ctx context.Context, name string, value []byte) error {
-	if err := repos.ValidateWriteProp(name, value); err != nil {
+	if err := validateCommitNodeProp(d.path, name, value); err != nil {
 		return err
 	}
 	return editError(d.DirEditor.ChangeProp(ctx, name, value))
 }
 
 func (f commitFileEditor) ChangeProp(ctx context.Context, name string, value []byte) error {
-	if err := repos.ValidateWriteProp(name, value); err != nil {
+	if err := validateCommitNodeProp(f.path, name, value); err != nil {
 		return err
 	}
 	return editError(f.FileEditor.ChangeProp(ctx, name, value))

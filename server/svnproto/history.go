@@ -381,6 +381,9 @@ func (w deltaChunks) Write(p []byte) (int, error) {
 }
 
 func (c *connection) fileRev(ctx context.Context, rev ra.FileRevision) error {
+	if closer, ok := rev.Delta.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
