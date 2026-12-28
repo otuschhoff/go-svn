@@ -24,10 +24,21 @@ func TestReposCoreZeroAllocs(t *testing.T) {
 		})
 	}
 
-	// lockTokenContent with a single entry allocates only the returned []byte slice.
-	if allocs := testing.AllocsPerRun(100, func() {
-		_ = lockTokenContent(singleToken)
-	}); allocs != 1 {
-		t.Fatalf("lockTokenContent(1 entry) allocated %.1f objects/op, want 1", allocs)
+	// lockTokenContent with a single entry allocates only the returned []byte slice,
+	// even when the path contains many URI-escaped characters.
+	for _, tc := range []struct {
+		name   string
+		tokens map[string]string
+	}{
+		{"single_space", singleToken},
+		{"multi_escapes", map[string]string{"/trunk/a b c d e|<>\"\\^`{}.txt": "opaquelocktoken:12345678-1234-1234-1234-1234567890ab"}},
+	} {
+		t.Run("lockTokenContent_"+tc.name, func(t *testing.T) {
+			if allocs := testing.AllocsPerRun(100, func() {
+				_ = lockTokenContent(tc.tokens)
+			}); allocs != 1 {
+				t.Fatalf("lockTokenContent(%s) allocated %.1f objects/op, want 1", tc.name, allocs)
+			}
+		})
 	}
 }

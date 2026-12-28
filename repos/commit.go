@@ -90,7 +90,8 @@ const (
 	hookLockStdinHeader = "LOCK-TOKENS:\n"
 	hookLockUnsafeASCII = " \"<>\\^`{|}"
 	upperHexDigits      = "0123456789ABCDEF"
-	hookLockEntrySlack  = 8
+	hookLockEscapeExtra = 2 // "%XX" adds 2 bytes over the original ASCII byte
+	hookLockEntryDelim  = 2 // "|" + "\n"
 )
 
 // ValidateWriteProp checks client properties (libsvn_repos/fs-wrap.c:206-263).
@@ -237,7 +238,12 @@ func lockTokenContent(tokens map[string]string) []byte {
 	}
 	capHint := len(hookLockStdinHeader) + 1
 	for name, tok := range tokens {
-		capHint += len(name) + len(tok) + hookLockEntrySlack
+		capHint += len(name) + len(tok) + hookLockEntryDelim
+		for i := range len(name) {
+			if strings.IndexByte(hookLockUnsafeASCII, name[i]) >= 0 {
+				capHint += hookLockEscapeExtra
+			}
+		}
 	}
 	out := make([]byte, 0, capHint)
 	out = append(out, hookLockStdinHeader...)
