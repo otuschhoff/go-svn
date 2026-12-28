@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func TestParseRevision(t *testing.T) {
@@ -63,6 +65,9 @@ func TestRevisionStringUnspecifiedAndUnknown(t *testing.T) {
 func TestParseRevisionRejectsInvalid(t *testing.T) {
 	for _, input := range []string{
 		"", "r", "-1", "1.2", "{today}", "{2024-99-99}", "{2023-02-29}",
+		"{2024-01-01T}", "{2024-01-01 }", "{20240101T}",
+		"{20240101T123045.1234567Z}", "{2024-01-01T12:30:45.1234567Z}",
+		"{20240101T123045z}", "{2024-01-01T12:30:45z}",
 		"{2024-01-01 12:30:45Z}", "{2024-01-01 12:30:45 +02:00}",
 		"{20240101T123045+02:00}", "{2024-01-01T12:30:45+25:00}",
 		"{2024-01-01T12:30:45+00:60}", "{2024-01-01T12:30:45.Z}",
@@ -86,7 +91,10 @@ func TestParseRevisionDateParityWithApacheSVN(t *testing.T) {
 	if out, err := exec.CommandContext(ctx, "svnadmin", "create", repoDir).CombinedOutput(); err != nil { //nolint:gosec // test-only invocation of local Apache svnadmin
 		t.Fatalf("svnadmin create: %v: %s", err, out)
 	}
-	repoURL := "file://" + filepath.ToSlash(repoDir)
+	repoURL, err := svnpath.DirentToFileURL(repoDir)
+	if err != nil {
+		t.Fatalf("DirentToFileURL(%q): %v", repoDir, err)
+	}
 	cases := []struct {
 		spec string
 		ok   bool
@@ -98,6 +106,13 @@ func TestParseRevisionDateParityWithApacheSVN(t *testing.T) {
 		{"{2024-01-01T12:30}", true},
 		{"{2024-01-01T12:30:45,5Z}", true},
 		{"{20240101T123045Z}", true},
+		{"{20240101T123045.123456Z}", true},
+		{"{2024-01-01T}", false},
+		{"{2024-01-01 }", false},
+		{"{20240101T123045.1234567Z}", false},
+		{"{2024-01-01T12:30:45.1234567Z}", false},
+		{"{20240101T123045z}", false},
+		{"{2024-01-01T12:30:45z}", false},
 		{"{2024-01-01 12:30:45Z}", false},
 		{"{2024-01-01 12:30:45 +02:00}", false},
 	}

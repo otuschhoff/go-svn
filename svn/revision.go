@@ -139,9 +139,9 @@ func revisionRangeSeparator(value string) int {
 }
 
 type revDateHead struct {
-	year, month, day   int
-	rest               string
-	extended, spaceSep bool
+	year, month, day             int
+	rest                         string
+	dateOnly, extended, spaceSep bool
 }
 
 type revClock struct {
@@ -159,7 +159,7 @@ func parseRevisionDate(value string) (time.Time, error) {
 	if !ok {
 		return time.Time{}, errUnsupportedDateFormat
 	}
-	if head.rest == "" && head.extended && !head.spaceSep {
+	if head.dateOnly {
 		if parsed, valid := validCalendarTime(head.year, head.month, head.day, 0, 0, 0, 0, time.UTC); valid {
 			return parsed, nil
 		}
@@ -189,7 +189,7 @@ func parseRevisionDatePrefix(value string) (revDateHead, bool) {
 			return revDateHead{}, false
 		}
 		if len(value) == isoExtDateBytes {
-			return revDateHead{year: y, month: m, day: d, extended: true}, true
+			return revDateHead{year: y, month: m, day: d, dateOnly: true, extended: true}, true
 		}
 		switch value[isoExtDateBytes] {
 		case 'T':
@@ -269,7 +269,9 @@ func parseOptionalFraction(s string) (int, string, bool) {
 	for n < len(s) && isDigitByte(s[n]) {
 		n++
 	}
-	if n == 0 || n > nanosecondDigits {
+	// Apache libsvn_subr/date.c templates accept 1..6 fractional digits
+	// (microsecond precision); scale to nanoseconds for time.Time.
+	if n == 0 || n > microsecondDigits {
 		return 0, "", false
 	}
 	nsec := 0
@@ -292,7 +294,8 @@ func parseRevisionZone(s string, extended, spaceSep bool) (*time.Location, bool)
 		}
 		return parseSignedZoneOffset(s[1:], false)
 	}
-	if s == "Z" || s == "z" {
+	// Apache libsvn_subr/date.c accepts only uppercase 'Z'.
+	if s == "Z" {
 		return time.UTC, true
 	}
 	return parseSignedZoneOffset(s, extended)
