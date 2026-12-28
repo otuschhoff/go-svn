@@ -17,6 +17,7 @@ import (
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
+	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -37,17 +38,17 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 	t.Parallel()
 	ctx := t.Context()
 
-	err := validateCommitNodeProp(ctx, "/trunk/a.txt", props.Mergeinfo, []byte("badinfo"))
+	err := repos.ValidateNodeWriteProp(ctx, "/trunk/a.txt", props.Mergeinfo, []byte("badinfo"))
 	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrMergeinfoParseError {
-		t.Fatalf("validateCommitNodeProp(bad syntax) = %v, want ErrMergeinfoParseError (200020)", err)
+		t.Fatalf("ValidateNodeWriteProp(bad syntax) = %v, want ErrMergeinfoParseError (200020)", err)
 	}
 	if !strings.Contains(err.Error(), "Commit rejected because mergeinfo on '/trunk/a.txt' is syntactically invalid") {
 		t.Fatalf("unexpected error message: %v", err)
 	}
 
-	nulErr := validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte("/a:1\x00junk"))
+	nulErr := repos.ValidateNodeWriteProp(ctx, "/trunk", props.Mergeinfo, []byte("/a:1\x00junk"))
 	if code, ok := svn.ErrorCode(nulErr); !ok || code != svn.ErrMergeinfoParseError {
-		t.Fatalf("validateCommitNodeProp(NUL) = %v, want ErrMergeinfoParseError (200020)", nulErr)
+		t.Fatalf("ValidateNodeWriteProp(NUL) = %v, want ErrMergeinfoParseError (200020)", nulErr)
 	}
 	if !strings.Contains(nulErr.Error(), "Commit rejected because mergeinfo on '/trunk' contains unexpected string terminator") {
 		t.Fatalf("unexpected NUL error message: %v", nulErr)
@@ -69,12 +70,12 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 		"/trunk:2147483647",
 		"/trunk:0000000001",
 	} {
-		if err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte(valid)); err != nil {
-			t.Fatalf("validateCommitNodeProp(valid %q) = %v", valid, err)
+		if err = repos.ValidateNodeWriteProp(ctx, "/trunk", props.Mergeinfo, []byte(valid)); err != nil {
+			t.Fatalf("ValidateNodeWriteProp(valid %q) = %v", valid, err)
 		}
 	}
-	if err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, nil); err != nil {
-		t.Fatalf("validateCommitNodeProp(delete nil) = %v", err)
+	if err = repos.ValidateNodeWriteProp(ctx, "/trunk", props.Mergeinfo, nil); err != nil {
+		t.Fatalf("ValidateNodeWriteProp(delete nil) = %v", err)
 	}
 
 	// Same-line inheritance conflicts, trailing comma at EOF or before CR, empty
@@ -96,40 +97,40 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 		"/trunk:2147483648",
 		"/trunk:00000000001",
 	} {
-		err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte(invalid))
+		err = repos.ValidateNodeWriteProp(ctx, "/trunk", props.Mergeinfo, []byte(invalid))
 		if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrMergeinfoParseError {
-			t.Fatalf("validateCommitNodeProp(invalid %q) = %v (code=%v ok=%v), want ErrMergeinfoParseError (200020)", invalid, err, code, ok)
+			t.Fatalf("ValidateNodeWriteProp(invalid %q) = %v (code=%v ok=%v), want ErrMergeinfoParseError (200020)", invalid, err, code, ok)
 		}
 	}
 
 	// Multi-failure precedence matching Apache libsvn_repos/fs-wrap.c:
 	// - NUL + CRLF or NUL + invalid UTF-8 surfaces E200020 ("unexpected string terminator").
 	for _, nulCombo := range [][]byte{[]byte("/trunk:1\x00\r\n"), []byte("/trunk:\xff\x00")} {
-		err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, nulCombo)
+		err = repos.ValidateNodeWriteProp(ctx, "/trunk", props.Mergeinfo, nulCombo)
 		if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrMergeinfoParseError || !strings.Contains(err.Error(), "unexpected string terminator") {
-			t.Fatalf("validateCommitNodeProp(NUL combo %q) = %v, want E200020 unexpected string terminator", nulCombo, err)
+			t.Fatalf("ValidateNodeWriteProp(NUL combo %q) = %v, want E200020 unexpected string terminator", nulCombo, err)
 		}
 	}
 	// - Syntactically valid rangelist with invalid UTF-8 or CR in the path falls through
 	//   to repos.ValidateWriteProp -> E125005 / E125017.
-	err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte("/\xff:1"))
+	err = repos.ValidateNodeWriteProp(ctx, "/trunk", props.Mergeinfo, []byte("/\xff:1"))
 	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrBadPropertyValue {
-		t.Fatalf("validateCommitNodeProp(bad UTF-8 path) = %v (code=%v ok=%v), want ErrBadPropertyValue (125005)", err, code, ok)
+		t.Fatalf("ValidateNodeWriteProp(bad UTF-8 path) = %v (code=%v ok=%v), want ErrBadPropertyValue (125005)", err, code, ok)
 	}
-	err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte("/a\rb:1"))
+	err = repos.ValidateNodeWriteProp(ctx, "/trunk", props.Mergeinfo, []byte("/a\rb:1"))
 	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrBadPropertyValue || !errors.Is(err, svn.ErrBadPropertyValueEol) {
-		t.Fatalf("validateCommitNodeProp(CR in path) = %v (code=%v ok=%v), want ErrBadPropertyValue/ErrBadPropertyValueEol", err, code, ok)
+		t.Fatalf("ValidateNodeWriteProp(CR in path) = %v (code=%v ok=%v), want ErrBadPropertyValue/ErrBadPropertyValueEol", err, code, ok)
 	}
-	err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte("/trunk:\r1"))
+	err = repos.ValidateNodeWriteProp(ctx, "/trunk", props.Mergeinfo, []byte("/trunk:\r1"))
 	if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrBadPropertyValue || !errors.Is(err, svn.ErrBadPropertyValueEol) {
-		t.Fatalf("validateCommitNodeProp(leading CR before rev) = %v (code=%v ok=%v), want ErrBadPropertyValue/ErrBadPropertyValueEol", err, code, ok)
+		t.Fatalf("ValidateNodeWriteProp(leading CR before rev) = %v (code=%v ok=%v), want ErrBadPropertyValue/ErrBadPropertyValueEol", err, code, ok)
 	}
 
 	// Pre-canceled context returns unwrapped context.Canceled directly (Tier 1).
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if err = validateCommitNodeProp(canceled, "/trunk", props.Mergeinfo, []byte("/a:1\n/a:3\n")); err != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
-		t.Fatalf("validateCommitNodeProp(canceled) = %v, want context.Canceled", err)
+	if err = repos.ValidateNodeWriteProp(canceled, "/trunk", props.Mergeinfo, []byte("/a:1\n/a:3\n")); err != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
+		t.Fatalf("ValidateNodeWriteProp(canceled) = %v, want context.Canceled", err)
 	}
 
 	// Large repeated-path input scales in O(N log N) without quadratic merge churn.
@@ -139,42 +140,8 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 		manyLines.WriteString(strconv.Itoa(i*2 + 1))
 		manyLines.WriteByte('\n')
 	}
-	if err = validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte(manyLines.String())); err != nil {
-		t.Fatalf("validateCommitNodeProp(20k repeated-path lines) = %v", err)
-	}
-
-	// Repeated "1,1,1,..." coalesces inline in O(1) memory, unsorted duplicates
-	// compact in-place within the budget, and >maxRanges distinct disjoint ranges
-	// fail cleanly with ErrMergeinfoParseError instead of allocating unboundedly.
-	repeatedOne := strings.Repeat("1,", 100000) + "1"
-	gotOne, err := appendCommitRangelist(ctx, nil, repeatedOne, 4)
-	if err != nil || len(gotOne) != 1 || gotOne[0] != (commitMergeRange{start: 0, end: 1, inheritable: true}) {
-		t.Fatalf("appendCommitRangelist(100k repeated '1') = (%+v, %v), want single coalesced range", gotOne, err)
-	}
-	unsortedDup := strings.Repeat("3,1,", 64) + "3,1"
-	gotUnsorted, err := appendCommitRangelist(ctx, nil, unsortedDup, 4)
-	if err != nil || len(gotUnsorted) != 2 {
-		t.Fatalf("appendCommitRangelist(unsorted duplicates) = (%+v, %v), want 2 ranges", gotUnsorted, err)
-	}
-	// Near-budget alternating duplicates (maxRanges-1 disjoint odd revisions followed
-	// by tens of thousands of "1,3,1,3,...") amortize compaction in O(N log M).
-	const nearBudget = 2048
-	var altDup strings.Builder
-	for i := range nearBudget - 1 {
-		if i > 0 {
-			altDup.WriteByte(',')
-		}
-		altDup.WriteString(strconv.Itoa(i*2 + 1))
-	}
-	for range 25000 {
-		altDup.WriteString(",1,3")
-	}
-	gotAlt, err := appendCommitRangelist(ctx, nil, altDup.String(), nearBudget)
-	if err != nil || len(gotAlt) != nearBudget-1 {
-		t.Fatalf("appendCommitRangelist(near-budget alternating duplicates) = (len=%d, %v), want (%d, nil)", len(gotAlt), err, nearBudget-1)
-	}
-	if _, err = appendCommitRangelist(ctx, nil, "1,3,5,7,9", 4); !errors.Is(err, svn.ErrMergeinfoParseError) {
-		t.Fatalf("appendCommitRangelist(exceeds maxRanges) = %v, want ErrMergeinfoParseError", err)
+	if err = repos.ValidateNodeWriteProp(ctx, "/trunk", props.Mergeinfo, []byte(manyLines.String())); err != nil {
+		t.Fatalf("ValidateNodeWriteProp(20k repeated-path lines) = %v", err)
 	}
 
 	// Verify full end-to-end ra_svn wire parity on a subpath session (svn://h/repo/trunk).
@@ -393,16 +360,16 @@ func TestSVNServeMergeinfoParityOracle(t *testing.T) {
 			}
 		}
 
-		// Mirror the exact same input against our own validateCommitNodeProp.
-		localErr := validateCommitNodeProp(ctx, "/", props.Mergeinfo, []byte(tc.value))
+		// Mirror the exact same input against repos.ValidateNodeWriteProp.
+		localErr := repos.ValidateNodeWriteProp(ctx, "/", props.Mergeinfo, []byte(tc.value))
 		if tc.wantCode == 0 {
 			if localErr != nil {
-				t.Fatalf("validateCommitNodeProp(%s, %q) = %v, want nil (Apache accepted)", tc.name, tc.value, localErr)
+				t.Fatalf("ValidateNodeWriteProp(%s, %q) = %v, want nil (Apache accepted)", tc.name, tc.value, localErr)
 			}
 			continue
 		}
 		if !errors.Is(localErr, tc.wantCode) {
-			t.Fatalf("validateCommitNodeProp(%s, %q) = %v, want error containing %d", tc.name, tc.value, localErr, tc.wantCode)
+			t.Fatalf("ValidateNodeWriteProp(%s, %q) = %v, want error containing %d", tc.name, tc.value, localErr, tc.wantCode)
 		}
 	}
 }

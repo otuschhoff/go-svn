@@ -190,6 +190,10 @@ func hasCommitMergeinfoDotSegment(rawPath []byte) bool {
 }
 
 func validateCommitMergeinfoLine(ctx context.Context, line []byte, hadLF bool, dst []commitMergeRange) ([]commitMergeRange, error) {
+	// libsvn_subr/mergeinfo.c:579-621 permits a trailing comma immediately before
+	// LF (e.g. "/trunk:1,\n"), while rejecting trailing commas at EOF or before CR.
+	// CR is intentionally not stripped here: Apache's parse_revlist rejects '\r'
+	// in rangelists with E200020 before validate_prop's E125017 LF check runs.
 	if hadLF && len(line) > 0 && line[len(line)-1] == ',' {
 		line = line[:len(line)-1]
 	}
@@ -197,9 +201,17 @@ func validateCommitMergeinfoLine(ctx context.Context, line []byte, hadLF bool, d
 	if sep < 0 {
 		return dst, svn.NewError(svn.ErrMergeinfoParseError, "Pathname not terminated by ':'")
 	}
-	rawPath, rawRanges := line[:sep], bytes.TrimLeft(line[sep+1:], commitMergeinfoLeadingSpace)
-	if bytes.IndexByte(rawPath, 0) >= 0 || hasCommitMergeinfoDotSegment(rawPath) || len(rawRanges) == 0 {
-		return dst, svn.NewError(svn.ErrMergeinfoParseError, "empty or invalid mergeinfo line")
+	rawPath, rawRanges := line[:sep], line[sep+1:]
+	if bytes.IndexByte(rawPath, 0) >= 0 || hasCommitMergeinfoDotSegment(rawPath) {
+		return dst, svn.NewError(svn.ErrMergeinfoParseError, "invalid mergeinfo path")
+	}
+	return appendCommitRangelist(ctx, dst, rawRanges, maxCommitMergeRangesPerLine)
+}
+
+func appendCommitRangelist(ctx context.Context, dst []commitMergeRange, rawRanges []byte, limit int) ([]commitMergeRange, error) {
+	rawRanges = bytes.TrimLeft(rawRanges, commitMergeinfoLeadingSpace)
+	if len(rawRanges) == 0 {
+		return dst, svn.NewError(svn.ErrMergeinfoParseError, "empty rangelist")
 	}
 	for rem := rawRanges; ; {
 		if err := ctx.Err(); err != nil {
@@ -210,7 +222,7 @@ func validateCommitMergeinfoLine(ctx context.Context, line []byte, hadLF bool, d
 		if err != nil {
 			return dst, err
 		}
-		dst, err = pushCommitMergeRange(ctx, dst, next)
+		dst, err = pushCommitMergeRange(ctx, dst, next, limit)
 		if err != nil {
 			return dst, err
 		}
@@ -223,13 +235,19 @@ func validateCommitMergeinfoLine(ctx context.Context, line []byte, hadLF bool, d
 	if err != nil {
 		return dst, err
 	}
-	if len(dst) > maxCommitMergeRangesPerLine {
+	if len(dst) > limit {
 		return dst, svn.NewError(svn.ErrMergeinfoParseError, "mergeinfo rangelist exceeds maximum range limit")
 	}
 	return dst, nil
 }
 
-func pushCommitMergeRange(ctx context.Context, dst []commitMergeRange, next commitMergeRange) ([]commitMergeRange, error) {
+// pushCommitMergeRange coalesces repeated/adjacent same-inheritance ranges
+// inline (keeping "1,1,1,..." O(1) memory) and amortizes compaction using a
+// 2*limit staging watermark: each compaction shrinks dst to <= limit (or
+// rejects overflow), guaranteeing at least limit new inputs between
+// compactions and O(N log M) worst-case time even on near-budget alternating
+// duplicates.
+func pushCommitMergeRange(ctx context.Context, dst []commitMergeRange, next commitMergeRange, limit int) ([]commitMergeRange, error) {
 	if len(dst) > 0 {
 		last := &dst[len(dst)-1]
 		if next.start < last.end && last.start < next.end && next.inheritable != last.inheritable {
@@ -242,13 +260,13 @@ func pushCommitMergeRange(ctx context.Context, dst []commitMergeRange, next comm
 		}
 	}
 	dst = append(dst, next)
-	if len(dst) >= maxCommitMergeRangesPerLine*2 {
+	if limit <= 0 || len(dst) >= limit && len(dst)-limit >= limit {
 		var err error
 		dst, err = compactCommitMergeRanges(ctx, dst)
 		if err != nil {
 			return nil, err
 		}
-		if len(dst) > maxCommitMergeRangesPerLine {
+		if len(dst) > limit {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, "mergeinfo rangelist exceeds maximum range limit")
 		}
 	}
@@ -264,16 +282,16 @@ func parseCommitMergeRange(field []byte) (commitMergeRange, error) {
 	first, last, paired := bytes.Cut(trimmed, []byte{'-'})
 	start, ok := parseCommitMergeRev(first)
 	if !ok {
-		return commitMergeRange{}, svn.NewError(svn.ErrMergeinfoParseError, "invalid mergeinfo revision")
+		return commitMergeRange{}, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Could not parse mergeinfo string '%s'", first))
 	}
 	end := start
 	if paired {
 		end, ok = parseCommitMergeRev(last)
 		if !ok {
-			return commitMergeRange{}, svn.NewError(svn.ErrMergeinfoParseError, "invalid mergeinfo revision")
+			return commitMergeRange{}, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Could not parse mergeinfo string '%s'", last))
 		}
 		if end <= start {
-			return commitMergeRange{}, svn.NewError(svn.ErrMergeinfoParseError, "reversed mergeinfo revision range")
+			return commitMergeRange{}, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Unable to parse reversed revision range '%s'", trimmed))
 		}
 	}
 	return commitMergeRange{start: start - 1, end: end, inheritable: inheritable}, nil

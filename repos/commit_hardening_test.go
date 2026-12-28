@@ -6,8 +6,10 @@ import (
 	"crypto/sha1"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
 	svnprops "github.com/otuschhoff/go-svn/props"
@@ -172,5 +174,121 @@ func TestCommitEditorWildcardZeroChecksumsAndNilBatons(t *testing.T) {
 	}
 	if err = repo.UnlockMany(canceled, "/", map[string]string{"wildcard.txt": "opaquelocktoken:1"}, false, nil); err != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
 		t.Fatalf("UnlockMany(canceled) = %v (%T), want exact context.Canceled", err, err)
+	}
+}
+
+func TestValidateNodeWritePropMergeinfoCompactionAndCancellation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// More than inlineCommitMergeRangeSlots (8) disjoint unsorted ranges spill
+	// from stack scratch to heap-backed storage and pass cleanly.
+	manyDisjoint := "/trunk:31,29,27,25,23,21,19,17,15,13,11,9,7,5,3,1\n"
+	if err := ValidateNodeWriteProp(ctx, "/trunk", svnprops.Mergeinfo, []byte(manyDisjoint)); err != nil {
+		t.Fatalf("ValidateNodeWriteProp(16 disjoint ranges) = %v, want nil", err)
+	}
+
+	// Non-adjacent inheritance conflicts separated by other ranges (including
+	// across >8 ranges spilling to heap scratch) must be detected after sorting.
+	for _, conflict := range []string{
+		"/trunk:10-20,1-2,15*\n",
+		"/trunk:15*,1-2,10-20\n",
+		"/trunk:31,29,27,25,23,21,19,17,15,10-12,1-2,11*\n",
+		"/trunk:31*,29,27,25,23,21,19,17,15,13,11,30-32\n",
+	} {
+		err := ValidateNodeWriteProp(ctx, "/trunk", svnprops.Mergeinfo, []byte(conflict))
+		if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrMergeinfoParseError {
+			t.Fatalf("ValidateNodeWriteProp(non-adjacent conflict %q) = %v, want ErrMergeinfoParseError", conflict, err)
+		}
+	}
+
+	// Boundary revision numbers (10-digit MaxInt32 vs >MaxInt32 and >10 digits)
+	// and multi-failure precedence matching svn_repos_fs_change_node_prop.
+	for _, valid := range []string{"/trunk:2147483647", "/trunk:0000000001", "trunk:1-5\n/trunk:3-4*"} {
+		if err := ValidateNodeWriteProp(ctx, "/trunk", svnprops.Mergeinfo, []byte(valid)); err != nil {
+			t.Fatalf("ValidateNodeWriteProp(valid %q) = %v, want nil", valid, err)
+		}
+	}
+	for _, invalid := range []string{"/trunk:2147483648", "/trunk:00000000001", "/trunk:5-3", "/trunk:5-5"} {
+		err := ValidateNodeWriteProp(ctx, "/trunk", svnprops.Mergeinfo, []byte(invalid))
+		if code, ok := svn.ErrorCode(err); !ok || code != svn.ErrMergeinfoParseError {
+			t.Fatalf("ValidateNodeWriteProp(invalid %q) = %v, want ErrMergeinfoParseError", invalid, err)
+		}
+	}
+	if err := ValidateNodeWriteProp(ctx, "/trunk", svnprops.Mergeinfo, []byte("/trunk:\r1")); !errors.Is(err, svn.ErrBadPropertyValueEol) {
+		t.Fatalf("ValidateNodeWriteProp(leading CR before rev) = %v, want ErrBadPropertyValueEol", err)
+	}
+	if err := ValidateNodeWriteProp(ctx, "/trunk", svnprops.Mergeinfo, []byte("/\xff:1")); !errors.Is(err, svn.ErrBadPropertyValue) {
+		t.Fatalf("ValidateNodeWriteProp(invalid UTF-8 path) = %v, want ErrBadPropertyValue", err)
+	}
+	if err := ValidateNodeWriteProp(ctx, "", svnprops.Mergeinfo, []byte("/a:1\x00\r\n")); !errors.Is(err, svn.ErrMergeinfoParseError) || !strings.Contains(err.Error(), "'/'") {
+		t.Fatalf("ValidateNodeWriteProp(empty path NUL+CRLF) = %v, want E200020 on '/'", err)
+	}
+
+	// Inline coalescing ("1,1,1,...") stays O(1), unsorted duplicates trigger the
+	// 2*limit compaction watermark without overflowing, near-budget alternating
+	// duplicates amortize cleanly, and >limit distinct disjoint ranges fail with
+	// ErrMergeinfoParseError.
+	repeatedOne := []byte(strings.Repeat("1,", 100000) + "1")
+	gotOne, err := appendCommitRangelist(ctx, nil, repeatedOne, 4)
+	if err != nil || len(gotOne) != 1 || gotOne[0] != (commitMergeRange{start: 0, end: 1, inheritable: true}) {
+		t.Fatalf("appendCommitRangelist(100k repeated '1') = (%+v, %v), want single coalesced range", gotOne, err)
+	}
+	unsortedDup := []byte(strings.Repeat("3,1,", 64) + "3,1")
+	gotUnsorted, err := appendCommitRangelist(ctx, nil, unsortedDup, 4)
+	if err != nil || len(gotUnsorted) != 2 {
+		t.Fatalf("appendCommitRangelist(unsorted duplicates) = (%+v, %v), want 2 ranges", gotUnsorted, err)
+	}
+	const nearBudget = 2048
+	var altDup strings.Builder
+	for i := range nearBudget - 1 {
+		if i > 0 {
+			altDup.WriteByte(',')
+		}
+		altDup.WriteString(strconv.Itoa(i*2 + 1))
+	}
+	for range 25000 {
+		altDup.WriteString(",1,3")
+	}
+	gotAlt, err := appendCommitRangelist(ctx, nil, []byte(altDup.String()), nearBudget)
+	if err != nil || len(gotAlt) != nearBudget-1 {
+		t.Fatalf("appendCommitRangelist(near-budget alternating duplicates) = (len=%d, %v), want (%d, nil)", len(gotAlt), err, nearBudget-1)
+	}
+	if _, err = appendCommitRangelist(ctx, nil, []byte("1,3,5,7,9"), 4); !errors.Is(err, svn.ErrMergeinfoParseError) {
+		t.Fatalf("appendCommitRangelist(exceeds limit=4) = %v, want ErrMergeinfoParseError", err)
+	}
+
+	// Exceeding the production per-line maxCommitMergeRangesPerLine limit fails
+	// cleanly through ValidateNodeWriteProp with ErrMergeinfoParseError.
+	var overLimit strings.Builder
+	overLimit.Grow((maxCommitMergeRangesPerLine + 2) * 8)
+	overLimit.WriteString("/trunk:")
+	for i := range maxCommitMergeRangesPerLine + 1 {
+		if i > 0 {
+			overLimit.WriteByte(',')
+		}
+		overLimit.WriteString(strconv.Itoa(i*2 + 1))
+	}
+	if err = ValidateNodeWriteProp(ctx, "/trunk", svnprops.Mergeinfo, []byte(overLimit.String())); !errors.Is(err, svn.ErrMergeinfoParseError) {
+		t.Fatalf("ValidateNodeWriteProp(>maxCommitMergeRangesPerLine) = %v, want ErrMergeinfoParseError", err)
+	}
+
+	// Pre-canceled and deadline-exceeded contexts return unwrapped Tier-1 errors
+	// from ValidateNodeWriteProp, appendCommitRangelist, and compactCommitMergeRanges.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err = ValidateNodeWriteProp(canceled, "/trunk", svnprops.Mergeinfo, []byte("/a:1,3,5\n")); err != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
+		t.Fatalf("ValidateNodeWriteProp(canceled) = %v, want exact context.Canceled", err)
+	}
+	if _, err = appendCommitRangelist(canceled, nil, []byte("1,3,5"), 4); err != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
+		t.Fatalf("appendCommitRangelist(canceled) = %v, want exact context.Canceled", err)
+	}
+	if _, err = compactCommitMergeRanges(canceled, []commitMergeRange{{start: 2, end: 3, inheritable: true}, {start: 0, end: 1, inheritable: true}}); err != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
+		t.Fatalf("compactCommitMergeRanges(canceled) = %v, want exact context.Canceled", err)
+	}
+	expired, expCancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer expCancel()
+	if err = ValidateNodeWriteProp(expired, "/trunk", svnprops.Mergeinfo, []byte("/a:1\n")); err != context.DeadlineExceeded { //nolint:errorlint // verifying Tier-1 unwrapped context.DeadlineExceeded identity
+		t.Fatalf("ValidateNodeWriteProp(expired) = %v, want exact context.DeadlineExceeded", err)
 	}
 }

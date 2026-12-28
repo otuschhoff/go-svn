@@ -1,16 +1,10 @@
 package svnproto
 
 import (
-	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"path"
-	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
@@ -280,236 +274,6 @@ type (
 	}
 )
 
-const (
-	// Apache libsvn_subr/mergeinfo.c:parse_revlist skips leading ASCII isspace
-	// bytes other than '\n' (' ', '\t', '\v', '\f', '\r'), allowing leading CR
-	// to reach ValidateWriteProp's E125005/E125017 non-LF check.
-	commitMergeinfoLeadingSpace = " \t\v\f\r"
-	maxCommitMergeRevDigits     = 10      // svn_revnum_parse in libsvn_subr/types.c
-	maxCommitMergeRangesPerLine = 1 << 17 // 131,072 distinct disjoint ranges (2x staging watermark <= ~3 MiB scratch cap)
-)
-
-type commitMergeRange struct {
-	start       int32
-	end         int32
-	inheritable bool
-}
-
-// validateCommitNodeProp validates a node property write in the exact order of
-// Apache Subversion 1.15.0 libsvn_repos/fs-wrap.c:svn_repos_fs_change_node_prop:
-//
-//  1. For non-nil svn:mergeinfo values, check for embedded NUL terminators
-//     (E200020) and validate mergeinfo syntax (E200020, rejecting CR in
-//     rangelists) BEFORE generic property validation. On multi-failure inputs
-//     such as NUL+CRLF, NUL+invalid-UTF-8, or invalid-syntax+CRLF/UTF-8,
-//     Apache surfaces E200020 rather than E125005/E125017.
-//  2. Delegate to repos.ValidateWriteProp (libsvn_repos/fs-wrap.c:validate_prop)
-//     for property name checks, non-regular svn:wc:*/svn:entry:* rejection
-//     (allowing nil deletion), UTF-8 and LF-only checks on svn:* (including
-//     invalid UTF-8 or CR inside a syntactically valid mergeinfo path), and
-//     svn:date syntax validation.
-func validateCommitNodeProp(ctx context.Context, nodePath, name string, value []byte) error {
-	if name != props.Mergeinfo || value == nil {
-		return repos.ValidateWriteProp(name, value)
-	}
-	if bytes.IndexByte(value, 0) >= 0 {
-		return svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Commit rejected because mergeinfo on '%s' contains unexpected string terminator", nodePath))
-	}
-	if err := validateCommitMergeinfo(ctx, string(value)); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
-		}
-		return svn.Wrap(svn.ErrMergeinfoParseError, fmt.Sprintf("Commit rejected because mergeinfo on '%s' is syntactically invalid", nodePath), err)
-	}
-	return repos.ValidateWriteProp(name, value)
-}
-
-// validateCommitMergeinfo validates svn:mergeinfo syntax per Apache Subversion
-// 1.15.0 libsvn_subr/mergeinfo.c (svn_mergeinfo_parse) without mutating the
-// property bytes. Each line is validated independently in O(K log K) using a
-// single reused scratch slice (matching Apache's per-line parse_revlist
-// conflict check before repeated-path merge) with context cancellation checks
-// and bounded scratch memory.
-func validateCommitMergeinfo(ctx context.Context, value string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if value == "" {
-		return nil
-	}
-	var ranges []commitMergeRange
-	for rest := value; ; {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		line, after, hadLF := strings.Cut(rest, "\n")
-		if err := validateCommitMergeinfoLine(ctx, line, hadLF, &ranges); err != nil {
-			return err
-		}
-		if !hadLF || after == "" {
-			return nil
-		}
-		rest = after
-	}
-}
-
-func validateCommitMergeinfoLine(ctx context.Context, line string, hadLF bool, ranges *[]commitMergeRange) error {
-	// libsvn_subr/mergeinfo.c:579-621 permits a trailing comma immediately before
-	// LF (e.g. "/trunk:1,\n"), while rejecting trailing commas at EOF or before CR.
-	// CR is intentionally not stripped here: Apache's parse_revlist rejects '\r'
-	// in rangelists with E200020 before validate_prop's E125017 LF check runs.
-	if hadLF && strings.HasSuffix(line, ",") {
-		line = line[:len(line)-1]
-	}
-	sep := strings.LastIndexByte(line, ':')
-	if sep < 0 {
-		return svn.NewError(svn.ErrMergeinfoParseError, "Pathname not terminated by ':'")
-	}
-	rawPath, rawRanges := line[:sep], line[sep+1:]
-	if strings.IndexByte(rawPath, 0) >= 0 {
-		return svn.NewError(svn.ErrMergeinfoParseError, "invalid mergeinfo path")
-	}
-	compacted, err := appendCommitRangelist(ctx, (*ranges)[:0], rawRanges, maxCommitMergeRangesPerLine)
-	if err != nil {
-		return err
-	}
-	*ranges = compacted
-	return nil
-}
-
-func appendCommitRangelist(ctx context.Context, dst []commitMergeRange, value string, maxRanges int) ([]commitMergeRange, error) {
-	value = strings.TrimLeft(value, commitMergeinfoLeadingSpace)
-	if value == "" {
-		return nil, svn.NewError(svn.ErrMergeinfoParseError, "empty rangelist")
-	}
-	for field := range strings.SplitSeq(value, ",") {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		next, err := parseCommitMergeRange(field)
-		if err != nil {
-			return nil, err
-		}
-		dst, err = pushCommitMergeRange(ctx, dst, next, maxRanges)
-		if err != nil {
-			return nil, err
-		}
-	}
-	dst, err := compactCommitMergeRanges(ctx, dst)
-	if err != nil {
-		return nil, err
-	}
-	if len(dst) > maxRanges {
-		return nil, svn.NewError(svn.ErrMergeinfoParseError, "mergeinfo rangelist exceeds maximum range limit")
-	}
-	return dst, nil
-}
-
-// pushCommitMergeRange coalesces repeated/adjacent same-inheritance ranges
-// inline (keeping "1,1,1,..." O(1) memory) and amortizes compaction using a
-// 2*maxRanges staging watermark: each compaction shrinks dst to <= maxRanges
-// (or rejects overflow), guaranteeing at least maxRanges new inputs between
-// compactions and strict O(N log M) worst-case time even on near-budget
-// alternating duplicates.
-func pushCommitMergeRange(ctx context.Context, dst []commitMergeRange, next commitMergeRange, maxRanges int) ([]commitMergeRange, error) {
-	if len(dst) > 0 {
-		last := &dst[len(dst)-1]
-		if next.start < last.end && last.start < next.end && next.inheritable != last.inheritable {
-			return nil, svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
-		}
-		if next.inheritable == last.inheritable && next.start <= last.end && last.start <= next.end {
-			last.start = min(last.start, next.start)
-			last.end = max(last.end, next.end)
-			return dst, nil
-		}
-	}
-	dst = append(dst, next)
-	if len(dst) >= maxRanges*2 {
-		var err error
-		dst, err = compactCommitMergeRanges(ctx, dst)
-		if err != nil {
-			return nil, err
-		}
-		if len(dst) > maxRanges {
-			return nil, svn.NewError(svn.ErrMergeinfoParseError, "mergeinfo rangelist exceeds maximum range limit")
-		}
-	}
-	return dst, nil
-}
-
-func parseCommitMergeRange(field string) (commitMergeRange, error) {
-	inheritable := !strings.HasSuffix(field, "*")
-	trimmed := strings.TrimSuffix(field, "*")
-	first, last, paired := strings.Cut(trimmed, "-")
-	start, err := parseCommitMergeRev(first)
-	if err != nil {
-		return commitMergeRange{}, err
-	}
-	end := start
-	if paired {
-		end, err = parseCommitMergeRev(last)
-		if err != nil {
-			return commitMergeRange{}, err
-		}
-		if end <= start {
-			return commitMergeRange{}, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Unable to parse reversed revision range '%s'", trimmed))
-		}
-	}
-	return commitMergeRange{start: start - 1, end: end, inheritable: inheritable}, nil
-}
-
-// parseCommitMergeRev enforces Apache libsvn_subr/types.c:svn_revnum_parse limits:
-// positive decimal revision numbers of at most 10 digits and <= math.MaxInt32.
-func parseCommitMergeRev(field string) (int32, error) {
-	if field == "" || len(field) > maxCommitMergeRevDigits || field[0] < '0' || field[0] > '9' {
-		return 0, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Could not parse mergeinfo string '%s'", field))
-	}
-	n, err := strconv.ParseInt(field, 10, 64)
-	if err != nil || n <= 0 || n > math.MaxInt32 {
-		return 0, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Could not parse mergeinfo string '%s'", field))
-	}
-	return int32(n), nil
-}
-
-// compactCommitMergeRanges sorts ranges in-place, rejects overlapping ranges
-// with differing inheritance, and coalesces adjacent/overlapping same-inheritance
-// intervals to keep per-line scratch memory bounded.
-func compactCommitMergeRanges(ctx context.Context, ranges []commitMergeRange) ([]commitMergeRange, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(ranges) < 2 {
-		return ranges, nil
-	}
-	slices.SortFunc(ranges, func(a, b commitMergeRange) int {
-		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.end, b.end))
-	})
-	var maxInh, maxNonInh int32
-	out := ranges[:0]
-	for _, r := range ranges {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if r.inheritable {
-			if maxNonInh > r.start {
-				return nil, svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
-			}
-			maxInh = max(maxInh, r.end)
-		} else {
-			if maxInh > r.start {
-				return nil, svn.NewError(svn.ErrMergeinfoParseError, "overlapping revision ranges with different inheritance types")
-			}
-			maxNonInh = max(maxNonInh, r.end)
-		}
-		if n := len(out); n > 0 && out[n-1].inheritable == r.inheritable && r.start <= out[n-1].end {
-			out[n-1].end = max(out[n-1].end, r.end)
-			continue
-		}
-		out = append(out, r)
-	}
-	return out, nil
-}
-
 func (d commitDir) AddDirectory(ctx context.Context, name string, src *delta.CopySource) (delta.DirEditor, error) {
 	name, err := readName(name)
 	if err != nil {
@@ -567,14 +331,14 @@ func (d commitDir) DeleteEntry(ctx context.Context, name string, rev svn.Revnum)
 }
 
 func (d commitDir) ChangeProp(ctx context.Context, name string, value []byte) error {
-	if err := validateCommitNodeProp(ctx, d.path, name, value); err != nil {
+	if err := repos.ValidateNodeWriteProp(ctx, d.path, name, value); err != nil {
 		return err
 	}
 	return editError(d.DirEditor.ChangeProp(ctx, name, value))
 }
 
 func (f commitFileEditor) ChangeProp(ctx context.Context, name string, value []byte) error {
-	if err := validateCommitNodeProp(ctx, f.path, name, value); err != nil {
+	if err := repos.ValidateNodeWriteProp(ctx, f.path, name, value); err != nil {
 		return err
 	}
 	return editError(f.FileEditor.ChangeProp(ctx, name, value))
