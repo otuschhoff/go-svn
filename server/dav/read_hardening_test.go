@@ -1,6 +1,10 @@
 package dav
 
 import (
+	"crypto/md5"
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -104,8 +108,43 @@ func TestHEADHeaderParityGetDeltaCleanFailureAndTypedNilWriter(t *testing.T) {
 	pfReq := httptest.NewRequestWithContext(ctx, "PROPFIND", "/svn/!svn/txr/"+txnName+"/readme.txt", strings.NewReader(pfBody))
 	pfReq.Header.Set("Depth", "0")
 	h.ServeHTTP(pfRec, pfReq)
-	if pfRec.Code != http.StatusMultiStatus || !strings.Contains(pfRec.Body.String(), "md5-checksum") || !strings.Contains(pfRec.Body.String(), "sha1-checksum") {
-		t.Fatalf("txn checksum PROPFIND = (%d, %s)", pfRec.Code, pfRec.Body.String())
+	if pfRec.Code != http.StatusMultiStatus {
+		t.Fatalf("txn checksum PROPFIND status = %d, want 207 (%s)", pfRec.Code, pfRec.Body.String())
+	}
+	var ms struct {
+		Responses []struct {
+			Propstats []struct {
+				Status string `xml:"status"`
+				Prop   struct {
+					MD5  string `xml:"http://subversion.tigris.org/xmlns/dav/ md5-checksum"`
+					SHA1 string `xml:"http://subversion.tigris.org/xmlns/dav/ sha1-checksum"`
+				} `xml:"prop"`
+			} `xml:"propstat"`
+		} `xml:"response"`
+	}
+	if err = xml.Unmarshal(pfRec.Body.Bytes(), &ms); err != nil {
+		t.Fatalf("unmarshal txn checksum PROPFIND XML: %v (%s)", err, pfRec.Body.String())
+	}
+	md5Sum := md5.Sum([]byte("hello $Id$\n"))
+	sha1Sum := sha1.Sum([]byte("hello $Id$\n"))
+	wantMD5 := hex.EncodeToString(md5Sum[:])
+	wantSHA1 := hex.EncodeToString(sha1Sum[:])
+	var gotMD5, gotSHA1 string
+	for _, resp := range ms.Responses {
+		for _, ps := range resp.Propstats {
+			if !strings.Contains(ps.Status, "200 OK") {
+				t.Fatalf("unexpected non-200 propstat %q in txn checksum PROPFIND (%s)", ps.Status, pfRec.Body.String())
+			}
+			if ps.Prop.MD5 != "" {
+				gotMD5 = ps.Prop.MD5
+			}
+			if ps.Prop.SHA1 != "" {
+				gotSHA1 = ps.Prop.SHA1
+			}
+		}
+	}
+	if gotMD5 != wantMD5 || gotSHA1 != wantSHA1 {
+		t.Fatalf("txn checksum PROPFIND digests = (md5=%q, sha1=%q), want (%q, %q)", gotMD5, gotSHA1, wantMD5, wantSHA1)
 	}
 }
 
