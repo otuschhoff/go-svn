@@ -143,38 +143,8 @@ func TestCommitEditorRejectsInvalidMergeinfoWithExactSVNServeError(t *testing.T)
 		t.Fatalf("validateCommitNodeProp(20k repeated-path lines) = %v", err)
 	}
 
-	// Repeated "1,1,1,..." coalesces inline in O(1) memory, unsorted duplicates
-	// compact in-place within the budget, and >maxRanges distinct disjoint ranges
-	// fail cleanly with ErrMergeinfoParseError instead of allocating unboundedly.
-	repeatedOne := strings.Repeat("1,", 100000) + "1"
-	gotOne, err := appendCommitRangelist(ctx, nil, repeatedOne, 4)
-	if err != nil || len(gotOne) != 1 || gotOne[0] != (commitMergeRange{start: 0, end: 1, inheritable: true}) {
-		t.Fatalf("appendCommitRangelist(100k repeated '1') = (%+v, %v), want single coalesced range", gotOne, err)
-	}
-	unsortedDup := strings.Repeat("3,1,", 64) + "3,1"
-	gotUnsorted, err := appendCommitRangelist(ctx, nil, unsortedDup, 4)
-	if err != nil || len(gotUnsorted) != 2 {
-		t.Fatalf("appendCommitRangelist(unsorted duplicates) = (%+v, %v), want 2 ranges", gotUnsorted, err)
-	}
-	// Near-budget alternating duplicates (maxRanges-1 disjoint odd revisions followed
-	// by tens of thousands of "1,3,1,3,...") amortize compaction in O(N log M).
-	const nearBudget = 2048
-	var altDup strings.Builder
-	for i := range nearBudget - 1 {
-		if i > 0 {
-			altDup.WriteByte(',')
-		}
-		altDup.WriteString(strconv.Itoa(i*2 + 1))
-	}
-	for range 25000 {
-		altDup.WriteString(",1,3")
-	}
-	gotAlt, err := appendCommitRangelist(ctx, nil, altDup.String(), nearBudget)
-	if err != nil || len(gotAlt) != nearBudget-1 {
-		t.Fatalf("appendCommitRangelist(near-budget alternating duplicates) = (len=%d, %v), want (%d, nil)", len(gotAlt), err, nearBudget-1)
-	}
-	if _, err = appendCommitRangelist(ctx, nil, "1,3,5,7,9", 4); !errors.Is(err, svn.ErrMergeinfoParseError) {
-		t.Fatalf("appendCommitRangelist(exceeds maxRanges) = %v, want ErrMergeinfoParseError", err)
+	if err := validateCommitNodeProp(ctx, "/trunk", props.Mergeinfo, []byte("/a/../b:1\n")); !errors.Is(err, svn.ErrMergeinfoParseError) {
+		t.Fatalf("validateCommitNodeProp(dot segment) = %v, want ErrMergeinfoParseError", err)
 	}
 
 	// Verify full end-to-end ra_svn wire parity on a subpath session (svn://h/repo/trunk).

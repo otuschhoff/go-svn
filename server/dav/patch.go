@@ -2,23 +2,21 @@ package dav
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server/internal/mergevalidate"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -235,18 +233,6 @@ func (x *element) change(set bool) (propChange, error) {
 	return c, e
 }
 
-const (
-	davMergeinfoLeadingSpace = " \t\v\f\r"
-	maxDAVMergeRevDigits     = 10
-	maxDAVMergeRangesPerLine = 1 << 17
-)
-
-type davMergeRange struct {
-	start       int32
-	end         int32
-	inheritable bool
-}
-
 // rejectChange returns the response description for an invalid change, or an empty string.
 func (q *request) rejectChange(c propChange) (string, error) {
 	// deadprops.c:172-182; libsvn_repos/fs-wrap.c:294-339.
@@ -254,7 +240,7 @@ func (q *request) rejectChange(c propChange) (string, error) {
 	if q.tree != nil && c.name == props.Mergeinfo && c.value != nil {
 		if bytes.IndexByte(c.value, 0) >= 0 {
 			e = svn.ErrMergeinfoParseError
-		} else if e = validateDAVMergeinfo(q.ctx, string(c.value)); errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
+		} else if e = mergevalidate.Validate(q.ctx, string(c.value)); errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
 			return "", e
 		}
 	}
@@ -268,174 +254,6 @@ func (q *request) rejectChange(c propChange) (string, error) {
 		return code.Error(), nil
 	}
 	return proppatchFailedMsg, nil
-}
-
-// validateDAVMergeinfo validates svn:mergeinfo syntax per Apache Subversion
-// 1.15.0 libsvn_subr/mergeinfo.c (svn_mergeinfo_parse) using a single reused
-// per-line scratch slice with context cancellation checks and range bounds.
-func validateDAVMergeinfo(ctx context.Context, value string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if value == "" {
-		return nil
-	}
-	var ranges []davMergeRange
-	for rest := value; ; {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		line, after, hadLF := strings.Cut(rest, "\n")
-		if err := validateDAVMergeinfoLine(ctx, line, hadLF, &ranges); err != nil {
-			return err
-		}
-		if !hadLF || after == "" {
-			return nil
-		}
-		rest = after
-	}
-}
-
-func validateDAVMergeinfoLine(ctx context.Context, line string, hadLF bool, ranges *[]davMergeRange) error {
-	if hadLF && strings.HasSuffix(line, ",") {
-		line = line[:len(line)-1]
-	}
-	sep := strings.LastIndexByte(line, ':')
-	if sep < 0 {
-		return svn.ErrMergeinfoParseError
-	}
-	rawPath, rawRanges := line[:sep], line[sep+1:]
-	if strings.IndexByte(rawPath, 0) >= 0 || hasDAVMergeinfoDotSegment(rawPath) {
-		return svn.ErrMergeinfoParseError
-	}
-	rawRanges = strings.TrimLeft(rawRanges, davMergeinfoLeadingSpace)
-	if rawRanges == "" {
-		return svn.ErrMergeinfoParseError
-	}
-	dst := (*ranges)[:0]
-	for field := range strings.SplitSeq(rawRanges, ",") {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		next, ok := parseDAVMergeRange(field)
-		if !ok {
-			return svn.ErrMergeinfoParseError
-		}
-		var err error
-		dst, err = pushDAVMergeRange(ctx, dst, next)
-		if err != nil {
-			return err
-		}
-	}
-	dst, err := compactDAVMergeRanges(ctx, dst)
-	if err != nil {
-		return err
-	}
-	if len(dst) > maxDAVMergeRangesPerLine {
-		return svn.ErrMergeinfoParseError
-	}
-	*ranges = dst
-	return nil
-}
-
-func hasDAVMergeinfoDotSegment(rawPath string) bool {
-	for seg := range strings.SplitSeq(rawPath, "/") {
-		if seg == "." || seg == ".." {
-			return true
-		}
-	}
-	return false
-}
-
-func pushDAVMergeRange(ctx context.Context, dst []davMergeRange, next davMergeRange) ([]davMergeRange, error) {
-	if len(dst) > 0 {
-		last := &dst[len(dst)-1]
-		if next.start < last.end && last.start < next.end && next.inheritable != last.inheritable {
-			return nil, svn.ErrMergeinfoParseError
-		}
-		if next.inheritable == last.inheritable && next.start <= last.end && last.start <= next.end {
-			last.start = min(last.start, next.start)
-			last.end = max(last.end, next.end)
-			return dst, nil
-		}
-	}
-	dst = append(dst, next)
-	if len(dst) >= maxDAVMergeRangesPerLine*2 {
-		var err error
-		dst, err = compactDAVMergeRanges(ctx, dst)
-		if err != nil {
-			return nil, err
-		}
-		if len(dst) > maxDAVMergeRangesPerLine {
-			return nil, svn.ErrMergeinfoParseError
-		}
-	}
-	return dst, nil
-}
-
-func parseDAVMergeRange(field string) (davMergeRange, bool) {
-	inheritable := !strings.HasSuffix(field, "*")
-	trimmed := strings.TrimSuffix(field, "*")
-	first, last, paired := strings.Cut(trimmed, "-")
-	start, ok := parseDAVMergeRev(first)
-	if !ok {
-		return davMergeRange{}, false
-	}
-	end := start
-	if paired {
-		end, ok = parseDAVMergeRev(last)
-		if !ok || end <= start {
-			return davMergeRange{}, false
-		}
-	}
-	return davMergeRange{start: start - 1, end: end, inheritable: inheritable}, true
-}
-
-func parseDAVMergeRev(field string) (int32, bool) {
-	if field == "" || len(field) > maxDAVMergeRevDigits || field[0] < '0' || field[0] > '9' {
-		return 0, false
-	}
-	n, err := strconv.ParseInt(field, revnumBase, 64)
-	if err != nil || n <= 0 || n > math.MaxInt32 {
-		return 0, false
-	}
-	return int32(n), true
-}
-
-func compactDAVMergeRanges(ctx context.Context, ranges []davMergeRange) ([]davMergeRange, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(ranges) < 2 {
-		return ranges, nil
-	}
-	slices.SortFunc(ranges, func(a, b davMergeRange) int {
-		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.end, b.end))
-	})
-	var maxInh, maxNonInh int32
-	out := ranges[:0]
-	for _, r := range ranges {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if r.inheritable {
-			if maxNonInh > r.start {
-				return nil, svn.ErrMergeinfoParseError
-			}
-			maxInh = max(maxInh, r.end)
-		} else {
-			if maxInh > r.start {
-				return nil, svn.ErrMergeinfoParseError
-			}
-			maxNonInh = max(maxNonInh, r.end)
-		}
-		if n := len(out); n > 0 && out[n-1].inheritable == r.inheritable && r.start <= out[n-1].end {
-			out[n-1].end = max(out[n-1].end, r.end)
-			continue
-		}
-		out = append(out, r)
-	}
-	return out, nil
 }
 
 // applyChanges applies all property changes atomically per RFC 4918 §9.2 and
