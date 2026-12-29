@@ -438,5 +438,11 @@ func formatBoldCell(val string) string {
 }
 
 func sanitizeMarkdownCodeCell(s string) string {
-	return strings.NewReplacer("`", "'", "|", `\|`, "\r", " ", "\n", " ").Replace(s)
+	return strings.NewReplacer(
+		`\`, `\\`,
+		"`", "'",
+		"|", `\|`,
+		"\r", " ",
+		"\n", " ",
+	).Replace(s)
 }

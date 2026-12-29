@@ -234,13 +234,13 @@ func TestParityPerfTrackerSingleSideTotalsAndPairedSpeedupIsolation(t *testing.T
 		t.Parallel()
 		tr := NewParityPerfTracker("mixed", "", "")
 		// Paired category: exact 2.00x speedup (40ms vs 20ms).
-		tr.RecordPair("DAV|PROPFIND`v2\r\nline2\rline3", 40*time.Millisecond, 20*time.Millisecond, 256)
+		tr.RecordPair(`DAV\|PROPFIND`+"`v2\r\nline2\rline3", 40*time.Millisecond, 20*time.Millisecond, 256)
 		// Unpaired target-only lifecycle check (500ms) must be included in target
 		// wall-clock total (520ms) without skewing the paired Speedup away from 2.00x.
 		tr.RecordTarget("Lifecycle:graceful-drain", 500*time.Millisecond, 0)
 
 		md := tr.FormatMarkdown()
-		if !strings.Contains(md, "| `DAV\\|PROPFIND'v2  line2 line3` | 1 |") {
+		if !strings.Contains(md, `| `+"`"+`DAV\\\|PROPFIND'v2  line2 line3`+"`"+` | 1 |`) {
 			t.Fatalf("expected escaped single-line Markdown category cell:\n%s", md)
 		}
 		if strings.Contains(md, "\r") {
