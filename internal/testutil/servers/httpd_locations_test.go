@@ -77,7 +77,7 @@ func TestCompileDualDaemonConfigsAllModesAndRedirects(t *testing.T) {
 		"SVNAdvertiseV2Protocol Off",
 		"SVNAllowBulkUpdates Off",
 		"<LimitExcept GET PROPFIND OPTIONS REPORT>",
-		`SVNPath "` + filepath.Join(apacheRepos, "basic") + `"`,
+		"SVNPath " + directiveQuote(filepath.Join(apacheRepos, "basic")),
 		"SVNListParentPath Off",
 		"SVNListParentPath On",
 		"Satisfy Any",
@@ -105,7 +105,7 @@ func TestCompileDualDaemonConfigsAllModesAndRedirects(t *testing.T) {
 	if strings.Contains(artifacts.ApacheConfig, "AuthzSVNReposRelativeAccessFile") {
 		t.Errorf("ApacheConfig must use AuthzSVNAccessFile (not AuthzSVNReposRelativeAccessFile) for ^/authz:\n%s", artifacts.ApacheConfig)
 	}
-	if strings.Contains(artifacts.ApacheConfig, goRepos) {
+	if strings.Contains(artifacts.ApacheConfig, goRepos) || strings.Contains(artifacts.ApacheConfig, strings.Trim(directiveQuote(goRepos), `"`)) {
 		t.Errorf("ApacheConfig leaked goRepos path %q:\n%s", goRepos, artifacts.ApacheConfig)
 	}
 	joinedGoArgs := strings.Join(artifacts.GoArgs, " ")
