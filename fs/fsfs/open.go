@@ -225,7 +225,7 @@ func readRepoMetaFromDisk(absolute string, stamps repoMetaStamps) (cachedRepoMet
 		uuid:        uuidLines[0],
 		cachePrefix: absolute + "\x00" + string(uuidData),
 	}
-	if len(uuidLines) > 1 {
+	if format.Number >= minLogAddressingFormat && len(uuidLines) > 1 {
 		meta.instanceID = uuidLines[1]
 	}
 	return meta, nil

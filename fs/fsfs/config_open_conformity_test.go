@@ -205,6 +205,27 @@ func TestOpenUUIDFileTokenValidation(t *testing.T) {
 			testutil.Close(t, reopened)
 		})
 	}
+
+	// Pre-format-7 repositories do not support db/uuid instance IDs; even if a
+	// second token is present on disk, InstanceID() must remain empty so callers
+	// (such as server's in-repo authz cache) treat format < 7 consistently.
+	fmt6Dir := filepath.Join(t.TempDir(), "fmt6")
+	fs6, err := Create(t.Context(), fmt6Dir, CreateOptions{Format: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.Close(t, fs6)
+	if err = os.WriteFile(filepath.Join(fmt6Dir, "db", "uuid"), []byte("11111111-2222-3333-4444-555555555555\n66666666-7777-8888-9999-aaaaaaaaaaaa\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reopened6, err := Open(t.Context(), fmt6Dir)
+	if err != nil {
+		t.Fatalf("Open(format 6 with 2-line uuid) = %v", err)
+	}
+	defer testutil.Close(t, reopened6)
+	if got := reopened6.InstanceID(); got != "" {
+		t.Fatalf("format 6 InstanceID() = %q, want empty", got)
+	}
 }
 
 func TestNativeSvnadminVerifyCreatedFormats(t *testing.T) {

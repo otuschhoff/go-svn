@@ -406,14 +406,19 @@ func TestHistorySinceCopyHugeCountBoundsAndNilRootGuards(t *testing.T) {
 	}
 
 	// Cached root NodeRevision isolation: mutating NodeRevisionAt("/") must not
-	// poison subsequent RevisionRoot calls.
+	// poison either the same *Root snapshot or subsequent RevisionRoot calls.
 	nr, err := rawRoot.NodeRevisionAt(ctx, "/")
 	if err != nil || nr.Text == nil {
 		t.Fatalf("NodeRevisionAt(/) = (%+v, %v)", nr, err)
 	}
+	origMD5 := nr.Text.MD5
 	nr.Text.MD5 = "mutated"
+	sameRootAgain, err := rawRoot.NodeRevisionAt(ctx, "/")
+	if err != nil || sameRootAgain.Text == nil || sameRootAgain.Text.MD5 != origMD5 {
+		t.Fatalf("same-snapshot NodeRevisionAt(/) was aliased: got=%+v, want MD5=%q, err=%v", sameRootAgain, origMD5, err)
+	}
 	freshRoot, err := fsys.revisionRoot(ctx, 1)
-	if err != nil || freshRoot.root.Text == nil || freshRoot.root.Text.MD5 == "mutated" {
+	if err != nil || freshRoot.root.Text == nil || freshRoot.root.Text.MD5 != origMD5 {
 		t.Fatalf("cached root NodeRevision was mutated: %+v, err=%v", freshRoot, err)
 	}
 
