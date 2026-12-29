@@ -153,8 +153,7 @@ func TestOpenPooledRepositoryReuseInvalidationEvictionAndLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 4. Bounded LRU eviction (> 16 * 8 = 128 repos) evicts and closes cold entries cleanly
-	// without leaking descriptors or failing concurrent callers.
+	// 4. Concurrent multi-repository open/release under -race.
 	manyRoot := t.TempDir()
 	const repoCount = 24
 	dirs := make([]string, repoCount)
@@ -186,4 +185,105 @@ func TestOpenPooledRepositoryReuseInvalidationEvictionAndLeases(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestOpenPooledRepositoryPreservedMtimeUUIDAndFormatInvalidation(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX inode and pooled handle reuse semantics are tested on Unix")
+	}
+	ctx := t.Context()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	created, err := repos.Create(ctx, repoDir, repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = created.Close()
+
+	repoRoot, err := os.OpenRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repoRoot.Close() })
+
+	// 1. Replacing db/uuid with a different same-length UUID on a new inode
+	// while preserving the exact original mtime must invalidate BOTH the repo
+	// pool and fsfs.loadRepoMeta in the shared *fsfs.Cache.
+	sharedCache := fsfs.NewCache(fsfs.DefaultCacheConfig())
+	r1, rel1, err := server.OpenPooledRepository(ctx, repoDir, sharedCache, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origUUID, err := r1.UUID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rel1()
+
+	origInfo, err := repoRoot.Stat("db/uuid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origRaw, err := repoRoot.ReadFile("db/uuid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacedUUID := "11111111-2222-3333-4444-555555555555"
+	if origUUID == replacedUUID {
+		replacedUUID = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+	}
+	newRaw := strings.Replace(string(origRaw), origUUID, replacedUUID, 1)
+	if len(newRaw) != len(origRaw) {
+		t.Fatalf("same-length UUID fixture mismatch: %d vs %d", len(newRaw), len(origRaw))
+	}
+	if err = repoRoot.WriteFile("db/uuid.new", []byte(newRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = repoRoot.Chtimes("db/uuid.new", origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err = repoRoot.Rename("db/uuid.new", "db/uuid"); err != nil {
+		t.Fatal(err)
+	}
+
+	r2, rel2, err := server.OpenPooledRepository(ctx, repoDir, sharedCache, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotReplaced, err := r2.UUID(ctx)
+	_ = rel2()
+	if err != nil || r2 == r1 || gotReplaced != replacedUUID {
+		t.Fatalf("preserved-mtime UUID inode replacement = (samePtr=%t, uuid=%q, err=%v), want (false, %q, nil)",
+			r2 == r1, gotReplaced, err, replacedUUID)
+	}
+
+	// 2. Format-only change (db/format updated while db/uuid and db/fsfs.conf
+	// remain untouched) must invalidate the pooled entry, and a failing reopen
+	// after stale eviction must still close the evicted idle repository cleanly.
+	origFmtRaw, err := repoRoot.ReadFile("db/format")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bump := time.Now().Add(4 * time.Second)
+	if err = repoRoot.Chtimes("db/format", bump, bump); err != nil {
+		t.Fatal(err)
+	}
+	r3, rel3, err := server.OpenPooledRepository(ctx, repoDir, sharedCache, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rel3()
+	if r3 == r2 {
+		t.Fatal("expected db/format change alone to invalidate pooled repository")
+	}
+
+	if err = repoRoot.WriteFile("db/format", []byte("999\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, badErr := server.OpenPooledRepository(ctx, repoDir, sharedCache, ""); badErr == nil {
+		t.Fatal("expected corrupt db/format reopen to fail")
+	}
+	if err = repoRoot.WriteFile("db/format", origFmtRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }

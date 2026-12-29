@@ -94,9 +94,20 @@ func OpenWithCache(ctx context.Context, path string, cache *Cache) (*FS, error) 
 }
 
 type fileStamp struct {
+	info    os.FileInfo
 	exists  bool
 	modTime int64
 	size    int64
+}
+
+func (a fileStamp) matches(b fileStamp) bool {
+	if a.exists != b.exists {
+		return false
+	}
+	if !a.exists {
+		return true
+	}
+	return a.modTime == b.modTime && a.size == b.size && os.SameFile(a.info, b.info)
 }
 
 type repoMetaStamps struct {
@@ -105,6 +116,14 @@ type repoMetaStamps struct {
 	dbFormat   fileStamp
 	fsfsConf   fileStamp
 	uuid       fileStamp
+}
+
+func (a repoMetaStamps) matches(b repoMetaStamps) bool {
+	return a.repoFormat.matches(b.repoFormat) &&
+		a.fsType.matches(b.fsType) &&
+		a.dbFormat.matches(b.dbFormat) &&
+		a.fsfsConf.matches(b.fsfsConf) &&
+		a.uuid.matches(b.uuid)
 }
 
 type cachedRepoMeta struct {
@@ -127,7 +146,7 @@ func statFileStamp(root *os.Root, rel string) (fileStamp, error) {
 	if !info.Mode().IsRegular() {
 		return fileStamp{}, fmt.Errorf("stat %s: not a regular file", rel)
 	}
-	return fileStamp{exists: true, modTime: info.ModTime().UnixNano(), size: info.Size()}, nil
+	return fileStamp{info: info, exists: true, modTime: info.ModTime().UnixNano(), size: info.Size()}, nil
 }
 
 func readRepoMetaStamps(absolute string) (repoMetaStamps, bool) {
@@ -164,7 +183,7 @@ func loadRepoMeta(ctx context.Context, absolute string, cache *Cache) (cachedRep
 		return readRepoMetaFromDisk(absolute, repoMetaStamps{})
 	}
 	if meta, ok := cache.repos.get(absolute); ok {
-		if meta.stamps == stamps {
+		if meta.stamps.matches(stamps) {
 			return meta, nil
 		}
 		cache.repos.remove(absolute)

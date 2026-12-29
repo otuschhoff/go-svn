@@ -43,48 +43,77 @@ type repoPoolKey struct {
 	driver string
 }
 
+type diskFileStamp struct {
+	info    os.FileInfo
+	mtimeNs int64
+	size    int64
+	exists  bool
+}
+
+func statDiskFile(path string, optional bool) (diskFileStamp, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if optional && os.IsNotExist(err) {
+			return diskFileStamp{}, true
+		}
+		return diskFileStamp{}, false
+	}
+	if !info.Mode().IsRegular() {
+		return diskFileStamp{}, false
+	}
+	return diskFileStamp{
+		info:    info,
+		mtimeNs: info.ModTime().UnixNano(),
+		size:    info.Size(),
+		exists:  true,
+	}, true
+}
+
+func (a diskFileStamp) matches(b diskFileStamp) bool {
+	if a.exists != b.exists {
+		return false
+	}
+	if !a.exists {
+		return true
+	}
+	return a.mtimeNs == b.mtimeNs && a.size == b.size && os.SameFile(a.info, b.info)
+}
+
 type repoDiskStamps struct {
-	uuidInfo    os.FileInfo
-	uuidMtimeNs int64
-	uuidSize    int64
-	confExists  bool
-	confMtimeNs int64
-	confSize    int64
+	repoFormat diskFileStamp
+	fsType     diskFileStamp
+	dbFormat   diskFileStamp
+	uuid       diskFileStamp
+	fsfsConf   diskFileStamp
 }
 
 func readRepoDiskStamps(absDir string) (repoDiskStamps, bool) {
-	uInfo, err := os.Stat(filepath.Join(absDir, "db", "uuid"))
-	if err != nil || !uInfo.Mode().IsRegular() {
+	var st repoDiskStamps
+	var ok bool
+	if st.repoFormat, ok = statDiskFile(filepath.Join(absDir, "format"), false); !ok {
 		return repoDiskStamps{}, false
 	}
-	st := repoDiskStamps{
-		uuidInfo:    uInfo,
-		uuidMtimeNs: uInfo.ModTime().UnixNano(),
-		uuidSize:    uInfo.Size(),
+	if st.fsType, ok = statDiskFile(filepath.Join(absDir, "db", "fs-type"), false); !ok {
+		return repoDiskStamps{}, false
 	}
-	cInfo, cErr := os.Stat(filepath.Join(absDir, "db", "fsfs.conf"))
-	if cErr == nil {
-		if !cInfo.Mode().IsRegular() {
-			return repoDiskStamps{}, false
-		}
-		st.confExists = true
-		st.confMtimeNs = cInfo.ModTime().UnixNano()
-		st.confSize = cInfo.Size()
-		return st, true
+	if st.dbFormat, ok = statDiskFile(filepath.Join(absDir, "db", "format"), false); !ok {
+		return repoDiskStamps{}, false
 	}
-	if os.IsNotExist(cErr) {
-		return st, true
+	if st.uuid, ok = statDiskFile(filepath.Join(absDir, "db", "uuid"), false); !ok {
+		return repoDiskStamps{}, false
 	}
-	return repoDiskStamps{}, false
+	if st.fsfsConf, ok = statDiskFile(filepath.Join(absDir, "db", "fsfs.conf"), true); !ok {
+		return repoDiskStamps{}, false
+	}
+	return st, true
 }
 
 func (a repoDiskStamps) matches(b repoDiskStamps) bool {
-	return a.uuidMtimeNs == b.uuidMtimeNs &&
-		a.uuidSize == b.uuidSize &&
-		a.confExists == b.confExists &&
-		a.confMtimeNs == b.confMtimeNs &&
-		a.confSize == b.confSize &&
-		os.SameFile(a.uuidInfo, b.uuidInfo)
+	return a.repoFormat.matches(b.repoFormat) &&
+		a.fsType.matches(b.fsType) &&
+		a.dbFormat.matches(b.dbFormat) &&
+		a.uuid.matches(b.uuid) &&
+		a.fsfsConf.matches(b.fsfsConf)
 }
 
 type pooledRepoEntry struct {
@@ -127,9 +156,10 @@ func openUnpooledRepository(ctx context.Context, dir string, cache *fsfs.Cache, 
 //
 // On POSIX platforms, open repositories (and their cached read-only revision/pack
 // file descriptors) are retained in a sharded, lease-counted LRU validated
-// against db/uuid inode/mtime/size and db/fsfs.conf mtime/size so replaced
-// repositories or edited fsfs.conf files invalidate immediately. On Windows,
-// handles close on release so open revision files never block directory removal.
+// against format, db/fs-type, db/format, db/uuid, and db/fsfs.conf inode,
+// mtime, and size so replaced repositories, format upgrades, or edited
+// fsfs.conf files invalidate immediately. On Windows, handles close on release
+// so open revision files never block directory removal.
 func OpenPooledRepository(ctx context.Context, dir string, cache *fsfs.Cache, repCacheDriver string) (*repos.Repository, func() error, error) {
 	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -152,10 +182,13 @@ func OpenPooledRepository(ctx context.Context, dir string, cache *fsfs.Cache, re
 
 	key := repoPoolKey{absDir: absDir, cache: cache, driver: repCacheDriver}
 	shard := shardForPath(absDir)
-	if entry, staleClose := shard.acquireHit(key, stamps); entry != nil {
-		if staleClose != nil {
-			_ = staleClose.Close()
-		}
+	entry, staleClose := shard.acquireHit(key, stamps)
+	if staleClose != nil {
+		// Always close an evicted idle repository immediately, including when
+		// entry is nil and the subsequent reopen fails.
+		_ = staleClose.Close()
+	}
+	if entry != nil {
 		return entry.repo, shard.makeRelease(entry), nil
 	}
 
