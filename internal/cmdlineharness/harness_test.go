@@ -314,6 +314,23 @@ func main() {
 			t.Errorf("failure stderr lost %q:\n%s", want, errBuf.String())
 		}
 	}
+
+	// Missing python executable must surface the exec launch error in stderr
+	// rather than printing an empty failure transcript.
+	outBuf.Reset()
+	errBuf.Reset()
+	launchMetric, launchStepErr := executeSuiteStep(t.Context(), RunConfig{
+		Mode:       "svnserve",
+		CmdlineDir: cmdlineDir,
+		PythonBin:  filepath.Join(workDir, "no-such-python-binary"),
+		Label:      "mock",
+	}, "svn://"+addr, nil, "basic_tests.py", &outBuf, &errBuf)
+	if launchStepErr != nil {
+		t.Fatalf("executeSuiteStep(missing python) returned unexpected err: %v", launchStepErr)
+	}
+	if launchMetric.OK() || !strings.Contains(errBuf.String(), "exec error:") {
+		t.Fatalf("missing python launch failure = (%+v, stderr=%q), want failed metric with exec error diagnostic", launchMetric, errBuf.String())
+	}
 }
 
 func TestLockedBufferConcurrentWriteAndSnapshot(t *testing.T) {

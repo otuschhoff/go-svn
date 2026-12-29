@@ -827,15 +827,18 @@ func runSingleSuite(ctx context.Context, cfg RunConfig, baseURL, suite string) (
 	t0 := time.Now()
 	out, err := cmd.CombinedOutput()
 	dur := time.Since(t0)
-	exitCode := 0
-	if err != nil {
-		exitCode = 1
-		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
-			exitCode = exitErr.ExitCode()
-		}
-	}
 	raw := string(out)
-	return ParseSuiteOutput(suite, raw, exitCode, dur), raw
+	if err == nil {
+		return ParseSuiteOutput(suite, raw, 0, dur), raw
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return ParseSuiteOutput(suite, raw, exitErr.ExitCode(), dur), raw
+	}
+	if raw != "" && !strings.HasSuffix(raw, "\n") {
+		raw += "\n"
+	}
+	raw += "exec error: " + err.Error() + "\n"
+	return ParseSuiteOutput(suite, raw, 1, dur), raw
 }
 
 func tailLines(s string, maxLines int) string {

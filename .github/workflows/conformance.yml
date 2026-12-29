@@ -83,7 +83,7 @@ jobs:
           CMDLINE_DIR="${prefix}/src/subversion/tests/cmdline"
           WCTEST_DIR="${prefix}/src/subversion/tests/libsvn_wc"
           CFLAGS=(-O2 -I"${prefix}/include/subversion-1" -I/usr/include/apr-1.0 -Isubversion -Isubversion/include)
-          LDFLAGS=(-L"${prefix}/lib" -Wl,-rpath,"${prefix}/lib")
+          LDFLAGS=("-L${prefix}/lib" "-Wl,-rpath,${prefix}/lib")
           gcc "${CFLAGS[@]}" "$CMDLINE_DIR/entries-dump.c" -o "$CMDLINE_DIR/entries-dump" "${LDFLAGS[@]}" -lsvn_wc-1 -lsvn_subr-1 -lapr-1
           gcc "${CFLAGS[@]}" "$CMDLINE_DIR/lock-helper.c" -o "$CMDLINE_DIR/lock-helper" "${LDFLAGS[@]}" -lsvn_fs-1 -lsvn_subr-1 -lapr-1
           gcc "${CFLAGS[@]}" "$CMDLINE_DIR/atomic-ra-revprop-change.c" -o "$CMDLINE_DIR/atomic-ra-revprop-change" "${LDFLAGS[@]}" -lsvn_ra-1 -lsvn_subr-1 -lapr-1
