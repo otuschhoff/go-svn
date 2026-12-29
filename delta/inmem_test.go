@@ -270,9 +270,14 @@ func TestTreeBuilderLifecyclePathValidationAbsentIsolationAndClone(t *testing.T)
 	if err = f.Close(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	// Post-Close FileEditor mutations must fail with errTreeEditorClosed.
+	// Post-Close FileEditor mutations must fail with errTreeEditorClosed, and
+	// SetCopyBase must be a no-op after file.Close.
 	if err = f.ChangeProp(ctx, "late", []byte("1")); !errors.Is(err, errTreeEditorClosed) {
 		t.Fatalf("post-Close file.ChangeProp = %v, want errTreeEditorClosed", err)
+	}
+	f.(*treeFile).SetCopyBase([]byte("overwritten"), svn.Props{"k": []byte("bad")})
+	if string(b.Root().Children["copied.txt"].Content) != "pristine" || string(b.Root().Children["copied.txt"].Props["k"]) != "v" {
+		t.Fatalf("post-Close SetCopyBase mutated closed file: %+v", b.Root().Children["copied.txt"])
 	}
 
 	snap := b.Root().Clone()

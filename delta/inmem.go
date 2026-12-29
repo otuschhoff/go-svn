@@ -327,7 +327,7 @@ func (directory *treeDir) child(path string, kind svn.NodeKind) (*TreeNode, erro
 // SetCopyBase seeds a copied file when the driver can supply its pristine
 // bytes and properties. The subsequent edit is relative to this source.
 func (file *treeFile) SetCopyBase(contents []byte, props svn.Props) {
-	if file == nil || file.node == nil {
+	if file.checkWritable() != nil {
 		return
 	}
 	cloned := bytes.Clone(contents)
