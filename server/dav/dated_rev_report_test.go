@@ -3,8 +3,12 @@ package dav
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/repos"
 )
 
 // TestDatedRevReportConformity verifies mod_dav_svn/reports/dated-rev.c:64-85
@@ -12,11 +16,41 @@ import (
 // (svn.ParseDate), retaining the last valid element and returning 400 Bad
 // Request when no valid DAV:creationdate is present or when RFC 3339 variants
 // rejected by svn_time_from_cstring (non-UTC offsets, missing fractional
-// seconds, >6 fractional digits, or wrong XML namespace) are supplied.
+// seconds, or wrong XML namespace) are supplied.
 func TestDatedRevReportConformity(t *testing.T) {
 	t.Parallel()
+	parentPath := fixture(t)
+
+	// Commit r5 at 2020-01-05T00:00:00.000100Z (100us after r4) to verify
+	// integer-microsecond subsecond boundary selection (.5 -> 5us selects r4,
+	// whereas .0000100Z -> 100us selects r5).
+	ctx := t.Context()
+	r, err := repos.Open(ctx, filepath.Join(parentPath, "basic"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	txn, err := r.BeginTxnForCommit(ctx, repos.CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = root.MakeFile(ctx, "/subsec.txt"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := r.CommitTxn(ctx, txn, repos.CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.WithRevpropHooks(false, false).ChangeRevisionProp(ctx, info.Revision, props.Date, []byte("2020-01-05T00:00:00.000100Z"), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+
 	h := Handler{
-		ParentPath: fixture(t),
+		ParentPath: parentPath,
 		User:       func(*http.Request) string { return "alice" },
 	}
 
@@ -46,9 +80,39 @@ func TestDatedRevReportConformity(t *testing.T) {
 			wantRev: "<D:version-name>1</D:version-name>",
 		},
 		{
+			name:    "over_six_digit_usec_0000001Z_is_1us",
+			body:    `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>2020-01-05T00:00:00.0000001Z</D:creationdate></S:dated-rev-report>`,
+			wantRev: "<D:version-name>4</D:version-name>",
+		},
+		{
+			name:    "over_six_digit_usec_overflows_second_into_r2",
+			body:    `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>2020-01-02T23:59:59.1000000Z</D:creationdate></S:dated-rev-report>`,
+			wantRev: "<D:version-name>2</D:version-name>",
+		},
+		{
 			name:    "legacy_pre_0_14_gmt_offset",
 			body:    `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>Fri 3 Jan 2020 03:00:00.000000 (day 003, dst 0, gmt_off 010800)</D:creationdate></S:dated-rev-report>`,
 			wantRev: "<D:version-name>2</D:version-name>",
+		},
+		{
+			name:    "legacy_short_fraction_integer_micros",
+			body:    `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>Fri 3 Jan 2020 03:00:00.5 (day 003, dst 0, gmt_off 010800)</D:creationdate></S:dated-rev-report>`,
+			wantRev: "<D:version-name>2</D:version-name>",
+		},
+		{
+			name:    "subsecond_boundary_canonical_5us_selects_r4_not_r5",
+			body:    `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>2020-01-05T00:00:00.5Z</D:creationdate></S:dated-rev-report>`,
+			wantRev: "<D:version-name>4</D:version-name>",
+		},
+		{
+			name:    "subsecond_boundary_legacy_5us_selects_r4_not_r5",
+			body:    `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>Sun 5 Jan 2020 00:00:00.5 (day 005, dst 0, gmt_off 000000)</D:creationdate></S:dated-rev-report>`,
+			wantRev: "<D:version-name>4</D:version-name>",
+		},
+		{
+			name:    "subsecond_boundary_7_digit_100us_selects_r5",
+			body:    `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>2020-01-05T00:00:00.0000100Z</D:creationdate></S:dated-rev-report>`,
+			wantRev: "<D:version-name>5</D:version-name>",
 		},
 		{
 			name:    "multiple_creationdate_last_valid_wins",
@@ -110,8 +174,12 @@ func TestDatedRevReportConformity(t *testing.T) {
 			body: `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>2020-01-05T00:00:00Z</D:creationdate></S:dated-rev-report>`,
 		},
 		{
-			name: "nanosecond_9_digits_rejected",
-			body: `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>2020-01-05T00:00:00.123456789Z</D:creationdate></S:dated-rev-report>`,
+			name: "int32_usec_overflow_rejected",
+			body: `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>2020-01-05T00:00:00.2147483648Z</D:creationdate></S:dated-rev-report>`,
+		},
+		{
+			name: "legacy_over_6_digit_usec_rejected",
+			body: `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>Fri 3 Jan 2020 03:00:00.1234567 (day 003, dst 0, gmt_off 010800)</D:creationdate></S:dated-rev-report>`,
 		},
 		{
 			name: "lowercase_t_and_z_rejected",

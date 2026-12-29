@@ -2,14 +2,15 @@ package svn
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
 
 const (
 	dateLayout            = "2006-01-02T15:04:05.000000Z"
-	minCanonicalDateBytes = 22 // "YYYY-MM-DDTHH:MM:SS.fZ"
-	maxCanonicalDateBytes = 27 // "YYYY-MM-DDTHH:MM:SS.ffffffZ"
+	minCanonicalDateBytes = 21 // "YYYY-MM-DDTHH:MM:SS.Z" (svn__strtoul allows 0 digits before 'Z')
+	canonicalDateLen      = 27 // "YYYY-MM-DDTHH:MM:SS.ffffffZ"
 	minLegacyDateBytes    = 53
 	maxLegacyDateBytes    = 68
 	maxFourDigitYear      = 9999
@@ -35,7 +36,7 @@ func FormatDate(value time.Time) string {
 	}
 	hour, minute, sec := utc.Clock()
 	usec := utc.Nanosecond() / nsPerMicrosecond
-	var buf [maxCanonicalDateBytes]byte
+	var buf [canonicalDateLen]byte
 	putDecimal(buf[0:4], year)
 	buf[4] = '-'
 	putDecimal(buf[5:7], int(month))
@@ -86,33 +87,44 @@ func parseFixedDigits(s string) (int, bool) {
 	return n, true
 }
 
-func parseMicroseconds(frac string) (int, bool) {
+// parseCanonicalMicros parses the fractional field of a canonical Subversion
+// timestamp as an unsigned integer microsecond count bounded to apr_int32_t
+// (0..math.MaxInt32), matching libsvn_subr/time.c:155:
+//
+//	exploded_time.tm_usec = (apr_int32_t) svn__strtoul(c, &c);
+func parseCanonicalMicros(frac string) (int64, bool) {
+	var n uint64
+	for i := range len(frac) {
+		b := frac[i]
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		n = n*decimalBase + uint64(b-'0')
+		if n > math.MaxInt32 {
+			return 0, false
+		}
+	}
+	return int64(n), true
+}
+
+// parseLegacyMicros parses the %06d microsecond field in OLD_TIMESTAMP_FORMAT
+// (1..6 decimal digits interpreted as an integer microsecond count).
+func parseLegacyMicros(frac string) (int, bool) {
 	if len(frac) == 0 || len(frac) > microsecondDigits {
 		return 0, false
 	}
-	usec := 0
-	for i := range microsecondDigits {
-		usec *= decimalBase
-		if i < len(frac) {
-			b := frac[i]
-			if b < '0' || b > '9' {
-				return 0, false
-			}
-			usec += int(b - '0')
-		}
-	}
-	return usec, true
+	return parseFixedDigits(frac)
 }
 
-// parseCanonicalDate parses "YYYY-MM-DDTHH:MM:SS.f..fZ" (1..6 fractional digits)
-// with zero heap allocations. Matching Apache libsvn_subr/time.c:145-169
-// (svn_time_from_cstring), scanning stops at the terminating 'Z' so repository
-// dump fixtures carrying a trailing newline after 'Z' parse cleanly.
+// parseCanonicalDate parses "YYYY-MM-DDTHH:MM:SS.<usec>Z" with zero heap
+// allocations. Matching Apache libsvn_subr/time.c:145-169
+// (svn_time_from_cstring), scanning stops at the terminating 'Z' and parses
+// <usec> as an integer microsecond count (0..math.MaxInt32).
 func parseCanonicalDate(value string) (time.Time, bool) {
 	if z := strings.IndexByte(value, 'Z'); z >= 0 {
 		value = value[:z+1]
 	}
-	if len(value) < minCanonicalDateBytes || len(value) > maxCanonicalDateBytes {
+	if len(value) < minCanonicalDateBytes {
 		return time.Time{}, false
 	}
 	if value[4] != '-' || value[7] != '-' || value[10] != 'T' || value[13] != ':' || value[16] != ':' || value[19] != '.' || value[len(value)-1] != 'Z' {
@@ -124,27 +136,31 @@ func parseCanonicalDate(value string) (time.Time, bool) {
 	hour, okHour := parseFixedDigits(value[11:13])
 	minute, okMin := parseFixedDigits(value[14:16])
 	sec, okSec := parseFixedDigits(value[17:19])
-	usec, okUsec := parseMicroseconds(value[20 : len(value)-1])
+	usec, okUsec := parseCanonicalMicros(value[20 : len(value)-1])
 	if !okYear || !okMonth || !okDay || !okHour || !okMin || !okSec || !okUsec {
 		return time.Time{}, false
 	}
-	return validCalendarTime(year, month, day, hour, minute, sec, usec*nsPerMicrosecond, time.UTC)
+	return validCalendarTime(year, month, day, hour, minute, sec, time.Duration(usec)*time.Microsecond, time.UTC)
 }
 
-func validCalendarTime(year, month, day, hour, minute, sec, nsec int, loc *time.Location) (time.Time, bool) {
+func validCalendarTime(year, month, day, hour, minute, sec int, subsec time.Duration, loc *time.Location) (time.Time, bool) {
 	if month < 1 || month > maxMonth || day < 1 || day > maxDay || hour < 0 || hour > maxHour || minute < 0 || minute > maxMinuteOrSecond || sec < 0 || sec > maxLeapSecond {
 		return time.Time{}, false
 	}
-	// Validate the calendar date against the non-leap second before rolling
-	// sec == 60 forward by one second (matching APR apr_time_exp_gmt_get) so
-	// invalid dates such as 2024-02-30T23:59:60Z are still rejected.
+	// Validate the calendar date against the non-leap, zero-subsecond base
+	// before adding leap seconds and subsecond duration (matching APR
+	// apr_time_exp_get: *t = days * APR_USEC_PER_SEC + xt->tm_usec) so invalid
+	// dates such as 2024-02-30T23:59:60Z are still rejected.
 	baseSec := min(sec, maxMinuteOrSecond)
-	parsed := time.Date(year, time.Month(month), day, hour, minute, baseSec, nsec, loc)
+	parsed := time.Date(year, time.Month(month), day, hour, minute, baseSec, 0, loc)
 	if parsed.Year() != year || int(parsed.Month()) != month || parsed.Day() != day {
 		return time.Time{}, false
 	}
 	if sec == maxLeapSecond {
-		parsed = parsed.Add(time.Second)
+		subsec += time.Second
+	}
+	if subsec != 0 {
+		parsed = parsed.Add(subsec)
 	}
 	return parsed, true
 }
@@ -177,13 +193,13 @@ func parseLegacyDate(value string) (time.Time, bool, error) {
 	hour, okHour := parseFixedDigits(clockStr[0:2])
 	minute, okMin := parseFixedDigits(clockStr[3:5])
 	sec, okSec := parseFixedDigits(clockStr[6:8])
-	usec, okUsec := parseMicroseconds(clockStr[9:])
+	usec, okUsec := parseLegacyMicros(clockStr[9:])
 	offsetSeconds, okTail := parseLegacyTail(tail)
 	if !okHour || !okMin || !okSec || !okUsec || !okTail {
 		return time.Time{}, false, nil
 	}
 	loc := time.FixedZone("legacy-svn", offsetSeconds)
-	parsed, valid := validCalendarTime(year, month, day, hour, minute, sec, usec*nsPerMicrosecond, loc)
+	parsed, valid := validCalendarTime(year, month, day, hour, minute, sec, time.Duration(usec)*time.Microsecond, loc)
 	if !valid {
 		return time.Time{}, true, NewError(ErrBadDate, "invalid calendar date or time")
 	}

@@ -27,7 +27,7 @@ func TestCanonicalize(t *testing.T) {
 		{"mime", MIMEType, "Text/Plain; charset=utf-8", svn.NodeFile, "text/plain; charset=utf-8", 0},
 		{"bad mime", MIMEType, "not a mime", svn.NodeFile, "", svn.ErrBadMimeType},
 		{"directory ignore", Ignore, "one\r\ntwo\r", svn.NodeDir, "one\ntwo\n", 0},
-		{"date", Date, "2026-01-02T03:04:05.6Z", svn.NodeNone, "2026-01-02T03:04:05.600000Z", 0},
+		{"date", Date, "2026-01-02T03:04:05.6Z", svn.NodeNone, "2026-01-02T03:04:05.000006Z", 0},
 		{"invalid date", Date, "bad", svn.NodeNone, "", svn.ErrBadDate},
 		{"date on file", Date, "bad", svn.NodeFile, "", svn.ErrBadPropKind},
 		{"mergeinfo on file", Mergeinfo, "/path:1,2", svn.NodeFile, "/path:1-2", 0},

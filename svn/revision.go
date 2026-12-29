@@ -174,7 +174,7 @@ func parseRevisionDate(value string) (time.Time, error) {
 	if !ok {
 		return time.Time{}, errUnsupportedDateFormat
 	}
-	parsed, valid := validCalendarTime(head.year, head.month, head.day, clock.hour, clock.minute, clock.sec, clock.nsec, loc)
+	parsed, valid := validCalendarTime(head.year, head.month, head.day, clock.hour, clock.minute, clock.sec, time.Duration(clock.nsec), loc)
 	if !valid {
 		return time.Time{}, errUnsupportedDateFormat
 	}

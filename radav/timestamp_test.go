@@ -14,15 +14,19 @@ import (
 func TestParseDAVTimestampVariantsAcrossEndpoints(t *testing.T) {
 	t.Parallel()
 	wantLegacy := time.Date(2002, 5, 13, 19, 0, 50, 966679000, time.UTC)
+	wantLegacyShort := time.Date(2002, 5, 13, 19, 0, 50, 5000, time.UTC)
 	wantLeap := time.Date(2017, 1, 1, 0, 0, 0, 0, time.UTC)
 	wantNewline := time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC)
+	wantSevenDigit := time.Date(2020, 1, 5, 0, 0, 0, 1000, time.UTC)
 	wantOffset := time.Date(2021, 6, 15, 10, 30, 0, 0, time.UTC)
 
 	const (
-		rawLegacy  = "Mon 13 May 2002 22:00:50.966679 (day 133, dst 1, gmt_off 010800)"
-		rawLeap    = "2016-12-31T23:59:60.000000Z"
-		rawNewline = "2020-01-02T00:00:00.000000Z\n"
-		rawOffset  = "2021-06-15T12:30:00+02:00"
+		rawLegacy      = "Mon 13 May 2002 22:00:50.966679 (day 133, dst 1, gmt_off 010800)"
+		rawLegacyShort = "Mon 13 May 2002 22:00:50.5 (day 133, dst 1, gmt_off 010800)"
+		rawLeap        = "2016-12-31T23:59:60.000000Z"
+		rawNewline     = "2020-01-02T00:00:00.000000Z\n"
+		rawSevenDigit  = "2020-01-05T00:00:00.0000001Z"
+		rawOffset      = "2021-06-15T12:30:00+02:00"
 	)
 
 	// 1. direntFromProperties (PROPFIND D:creationdate).
@@ -32,8 +36,10 @@ func TestParseDAVTimestampVariantsAcrossEndpoints(t *testing.T) {
 		want time.Time
 	}{
 		{"legacy", rawLegacy, wantLegacy},
+		{"legacy_short_5us", rawLegacyShort, wantLegacyShort},
 		{"leap_second", rawLeap, wantLeap},
 		{"trailing_newline", rawNewline, wantNewline},
+		{"seven_digit_1us", rawSevenDigit, wantSevenDigit},
 		{"rfc3339_offset_fallback", rawOffset, wantOffset},
 	} {
 		t.Run("propfind_"+tc.name, func(t *testing.T) {
