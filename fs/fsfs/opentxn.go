@@ -396,7 +396,7 @@ func (t *Transaction) decodeProtoIndexes(p, l []byte) error {
 		return svn.ErrFSCorrupt
 	}
 	legacyEntries := int(legacyBytes / protoLegacySizeDelta)
-	t.entries = make([]p2lEntry, 0, entrySliceCap)
+	t.entries = make([]p2lEntry, 0, min(entrySliceCap, maxP2LInitialEntries))
 	u := binary.LittleEndian.Uint64
 	var end int64
 	for len(p) > 0 {

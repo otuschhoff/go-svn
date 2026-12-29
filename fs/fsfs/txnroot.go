@@ -242,7 +242,7 @@ func (root *TxnRoot) FileChecksum(ctx context.Context, nodePath string, kind svn
 	case svn.ChecksumSHA1:
 		hexValue = rep.SHA1
 	}
-	if hexValue != "" {
+	if hexValue != "" && !allZeroASCIIHex(hexValue) {
 		sum, parseErr := svn.ParseChecksumHex(kind, hexValue)
 		return &sum, parseErr
 	}
@@ -376,14 +376,26 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 	})
 }
 
+func allZeroASCIIHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
 // ChangeNodeProp sets a node property or deletes it when value is nil.
 func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, value []byte) error {
 	if !root.valid() {
 		return svn.ErrIncorrectParams
 	}
 	ctx = nonNilContext(ctx)
-	if name == "" {
-		return svn.NewError(svn.ErrIncorrectParams, "empty node property name")
+	if name == "" || strings.ContainsAny(name, "\x00\r\n") {
+		return svn.NewError(svn.ErrIncorrectParams, "invalid node property name")
 	}
 	return root.transaction.withLock(ctx, func() error {
 		node, ancestors, err := root.require(ctx, nodePath)
@@ -517,15 +529,18 @@ func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksu
 }
 
 type txnWindowHandler struct {
-	root         *TxnRoot
-	ctx          context.Context
-	base         *os.File
-	targetFile   *os.File
-	sourceBuf    []byte
-	targetBuf    []byte
-	target, path string
-	size         int64
-	closed       bool
+	root             *TxnRoot
+	ctx              context.Context
+	base             *os.File
+	targetFile       *os.File
+	sourceBuf        []byte
+	targetBuf        []byte
+	target, path     string
+	size             int64
+	lastSourceOffset int64
+	lastSourceLen    int
+	hasView          bool
+	closed           bool
 }
 
 func (h *txnWindowHandler) cleanup(err error) error {
@@ -589,14 +604,9 @@ func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
 	if w.SourceLength < 0 || w.SourceLength > delta.MaxWindowSize || w.TargetLength < 0 || w.TargetLength > delta.MaxWindowSize || w.SourceOffset < 0 || w.SourceOffset > h.size-int64(w.SourceLength) {
 		return svn.NewError(svn.ErrSvndiffInvalidOps, "source view")
 	}
-	if cap(h.sourceBuf) < w.SourceLength {
-		h.sourceBuf = make([]byte, w.SourceLength)
-	}
-	source := h.sourceBuf[:w.SourceLength]
-	if len(source) > 0 {
-		if _, err = h.base.ReadAt(source, w.SourceOffset); err != nil {
-			return fmt.Errorf("read delta source at offset %d: %w", w.SourceOffset, err)
-		}
+	source, err := h.loadSourceWindow(w.SourceOffset, w.SourceLength)
+	if err != nil {
+		return err
 	}
 	data, err := delta.ApplyWindowInto(h.targetBuf, source, *w)
 	if err != nil {
@@ -607,6 +617,42 @@ func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
 		return fmt.Errorf("write delta target: %w", err)
 	}
 	return nil
+}
+
+// loadSourceWindow enforces Apache Subversion's non-backwards-sliding source
+// view invariant (svndiff.c:663-669, text_delta.c:650-656) while reusing any
+// overlapping bytes already buffered in h.sourceBuf.
+func (h *txnWindowHandler) loadSourceWindow(offset int64, length int) ([]byte, error) {
+	if length == 0 {
+		return nil, nil
+	}
+	if h.hasView && (offset < h.lastSourceOffset || offset+int64(length) < h.lastSourceOffset+int64(h.lastSourceLen)) {
+		return nil, svn.NewError(svn.ErrSvndiffBackwardView, "backward-sliding delta source view")
+	}
+	overlap := 0
+	if h.hasView {
+		prevEnd := h.lastSourceOffset + int64(h.lastSourceLen)
+		if offset < prevEnd {
+			skip := int(offset - h.lastSourceOffset)
+			overlap = min(h.lastSourceLen-skip, length)
+			copy(h.sourceBuf[:overlap], h.sourceBuf[skip:skip+overlap])
+		}
+	}
+	if cap(h.sourceBuf) < length {
+		grown := make([]byte, length)
+		copy(grown, h.sourceBuf[:overlap])
+		h.sourceBuf = grown
+	}
+	source := h.sourceBuf[:length]
+	if overlap < length {
+		if _, err := h.base.ReadAt(source[overlap:], offset+int64(overlap)); err != nil {
+			return nil, fmt.Errorf("read delta source at offset %d: %w", offset+int64(overlap), err)
+		}
+	}
+	h.hasView = true
+	h.lastSourceOffset = offset
+	h.lastSourceLen = length
+	return source, nil
 }
 
 func (h *txnWindowHandler) Close() (err error) {

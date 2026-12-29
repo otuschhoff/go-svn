@@ -37,6 +37,17 @@ func validLockToken(value string) bool {
 	return true
 }
 
+func isLockExpired(lock *svn.Lock, now time.Time) bool {
+	return lock != nil && !lock.ExpirationDate.IsZero() && now.After(lock.ExpirationDate)
+}
+
+type preparedBatchLock struct {
+	index    int
+	digest   string
+	lock     *svn.Lock
+	children []string
+}
+
 // GetLock returns the active lock on nodePath, or nil if there is none.
 func (filesystem *FS) GetLock(ctx context.Context, nodePath string) (*svn.Lock, error) {
 	if filesystem == nil {
@@ -57,7 +68,7 @@ func (filesystem *FS) GetLock(ctx context.Context, nodePath string) (*svn.Lock, 
 	if lock != nil && lock.Path != canonical {
 		return nil, lockError(svn.ErrFSCorrupt, "lock path digest mismatch")
 	}
-	if lock != nil && !lock.ExpirationDate.IsZero() && time.Now().After(lock.ExpirationDate) {
+	if isLockExpired(lock, time.Now()) {
 		return nil, nil
 	}
 	return lock, nil
@@ -108,24 +119,45 @@ func (filesystem *FS) LockBatch(ctx context.Context, targets []fsapi.BatchLockTa
 		}
 		perm := filesystem.lockReferencePerm()
 		now := time.Now().UTC()
-		var dirty map[string][]string
+		var (
+			dirty      map[string][]string
+			prepared   []preparedBatchLock
+			inBatchMap map[string]*svn.Lock
+		)
 		for i, t := range targets {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				results[i].Err = ctxErr
 				continue
 			}
-			lk, digest, stepErr := filesystem.lockOneUnderLock(ctx, t, head, root, owner, comment, now, expiration, steal, perm)
+			lk, digest, children, stepErr := filesystem.prepareLockUnderLock(ctx, t, head, root, owner, comment, now, expiration, steal, inBatchMap)
 			if stepErr != nil {
 				results[i].Err = stepErr
 				continue
 			}
-			results[i].Lock = lk
 			if dirty == nil {
 				dirty = make(map[string][]string)
 			}
+			if inBatchMap == nil {
+				inBatchMap = make(map[string]*svn.Lock, len(targets))
+			}
+			inBatchMap[lk.Path] = lk
 			scheduleLockAncestors(dirty, lk.Path, digest)
+			prepared = append(prepared, preparedBatchLock{index: i, digest: digest, lock: lk, children: children})
 		}
-		return filesystem.applyLockIndexUpdates(dirty, true, perm)
+		// Apache Subversion 1.15.0 libsvn_fs_fs/lock.c:697-714 updates ancestor
+		// digest indexes BEFORE publishing leaf lock files so an interrupted
+		// batch never leaves unindexed leaf locks invisible to GetLocks/Delete.
+		if err := filesystem.applyLockIndexUpdates(dirty, true, perm); err != nil {
+			return err
+		}
+		for _, p := range prepared {
+			if writeErr := filesystem.writeLockLeaf(p.digest, p.lock, p.children, perm); writeErr != nil {
+				results[p.index].Err = writeErr
+				continue
+			}
+			results[p.index].Lock = p.lock
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -155,7 +187,7 @@ func (filesystem *FS) openBatchLockRoot(ctx context.Context, targets []fsapi.Bat
 	return head, root, nil
 }
 
-func (filesystem *FS) lockOneUnderLock(
+func (filesystem *FS) prepareLockUnderLock(
 	ctx context.Context,
 	t fsapi.BatchLockTarget,
 	head svn.Revnum,
@@ -163,33 +195,36 @@ func (filesystem *FS) lockOneUnderLock(
 	owner, comment string,
 	now, expiration time.Time,
 	steal bool,
-	perm os.FileMode,
-) (*svn.Lock, string, error) {
+	inBatch map[string]*svn.Lock,
+) (*svn.Lock, string, []string, error) {
 	canonical, err := cleanPath(t.Path)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	if canonical == "/" || !validLockToken(t.Token) {
-		return nil, "", lockError(svn.ErrIncorrectParams, "invalid lock parameters")
+		return nil, "", nil, lockError(svn.ErrIncorrectParams, "invalid lock parameters")
 	}
 	if t.CheckRevision {
 		if checkErr := filesystem.checkLockTargetWithRoot(ctx, head, root, canonical, t.Revision); checkErr != nil {
-			return nil, "", checkErr
+			return nil, "", nil, checkErr
 		}
 	}
 	digest := lockDigest(canonical)
 	existing, children, err := readLockFile(filesystem.lockPath(digest))
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	if existing != nil && existing.Path != canonical {
-		return nil, "", lockError(svn.ErrFSCorrupt, "lock path digest mismatch")
+		return nil, "", nil, lockError(svn.ErrFSCorrupt, "lock path digest mismatch")
 	}
-	if existing != nil && !existing.ExpirationDate.IsZero() && now.After(existing.ExpirationDate) {
+	if isLockExpired(existing, now) {
 		existing = nil
 	}
+	if prev := inBatch[canonical]; prev != nil && !isLockExpired(prev, now) {
+		existing = prev
+	}
 	if existing != nil && !steal {
-		return nil, "", svn.NewError(svn.ErrFSPathAlreadyLocked, fmt.Sprintf("Path '%s' is already locked by user '%s' in filesystem '%s'", canonical, existing.Owner, filesystem.currentUUID()))
+		return nil, "", nil, svn.NewError(svn.ErrFSPathAlreadyLocked, fmt.Sprintf("Path '%s' is already locked by user '%s' in filesystem '%s'", canonical, existing.Owner, filesystem.currentUUID()))
 	}
 	lock := &svn.Lock{
 		Path:           canonical,
@@ -200,10 +235,7 @@ func (filesystem *FS) lockOneUnderLock(
 		CreationDate:   now,
 		ExpirationDate: expiration,
 	}
-	if err := filesystem.writeLockLeaf(digest, lock, children, perm); err != nil {
-		return nil, "", err
-	}
-	return lock, digest, nil
+	return lock, digest, children, nil
 }
 
 // Check HEAD under the same write lock as publication.
@@ -335,7 +367,7 @@ func (filesystem *FS) unlockOneUnderLock(
 	if lock != nil && lock.Path != canonical {
 		return "", "", lockError(svn.ErrFSCorrupt, "lock path digest mismatch")
 	}
-	if lock != nil && !lock.ExpirationDate.IsZero() && now.After(lock.ExpirationDate) {
+	if isLockExpired(lock, now) {
 		lock = nil
 	}
 	if lock == nil || (!breakLock && t.Token != lock.Token) {
@@ -544,7 +576,8 @@ func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.D
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
-	children, err := filesystem.collectLock(digest, canonical, depth, result)
+	now := time.Now()
+	children, err := filesystem.collectLock(digest, canonical, depth, now, result)
 	if err != nil {
 		return nil, err
 	}
@@ -562,14 +595,14 @@ func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.D
 		if _, err := hex.Decode(hexScratch[:], []byte(child)); err != nil {
 			return nil, lockError(svn.ErrFSCorrupt, "invalid lock digest")
 		}
-		if _, err := filesystem.collectLock(child, canonical, depth, result); err != nil {
+		if _, err := filesystem.collectLock(child, canonical, depth, now, result); err != nil {
 			return nil, err
 		}
 	}
 	return result, nil
 }
 
-func (filesystem *FS) collectLock(digest, canonical string, depth svn.Depth, result map[string]*svn.Lock) ([]string, error) {
+func (filesystem *FS) collectLock(digest, canonical string, depth svn.Depth, now time.Time, result map[string]*svn.Lock) ([]string, error) {
 	lock, children, err := readLockFile(filesystem.lockPath(digest))
 	if err != nil {
 		return nil, err
@@ -580,7 +613,7 @@ func (filesystem *FS) collectLock(digest, canonical string, depth svn.Depth, res
 	if lockDigest(lock.Path) != digest {
 		return nil, lockError(svn.ErrFSCorrupt, "lock path digest mismatch")
 	}
-	if (lock.ExpirationDate.IsZero() || time.Now().Before(lock.ExpirationDate)) && lockWithinDepth(canonical, lock.Path, depth) {
+	if !isLockExpired(lock, now) && lockWithinDepth(canonical, lock.Path, depth) {
 		result[lock.Path] = lock
 	}
 	return children, nil

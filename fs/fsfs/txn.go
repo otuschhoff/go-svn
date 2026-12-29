@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -246,8 +247,8 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 	case "svn:check-ood", "svn:check-locks", "svn:client-date":
 		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("Attempt to modify internal transaction property '%s'", name))
 	}
-	if name == "" {
-		return svn.NewError(svn.ErrIncorrectParams, "empty transaction property name")
+	if name == "" || strings.ContainsAny(name, "\x00\r\n") {
+		return svn.NewError(svn.ErrIncorrectParams, "invalid transaction property name")
 	}
 	return transaction.withLock(ctx, func() error {
 		properties, err := transaction.Properties(ctx)

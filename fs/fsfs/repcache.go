@@ -32,8 +32,13 @@ var repComparePool = sync.Pool{
 }
 
 func ensureRepCacheFile(dir, path string) error {
-	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+	if info, statErr := os.Stat(path); statErr == nil {
+		if !info.Mode().IsRegular() {
+			return svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is not a regular file")
+		}
 		return nil
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat rep-cache.db: %w", statErr)
 	}
 	current, err := os.Stat(filepath.Join(dir, "current"))
 	if err != nil {
@@ -292,8 +297,17 @@ func (t *Transaction) lookupRepCache(ctx context.Context, hash string, propertie
 	}
 	fs.cacheMu.Unlock()
 	if err != nil {
-		// transaction.c:get_shared_rep treats SQLite lookup errors as cache misses.
-		return repCandidate{}, nil //nolint:nilerr // cache lookup failures fall back to unshared rep
+		if errors.Is(err, sql.ErrNoRows) {
+			return repCandidate{}, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return repCandidate{}, ctxErr
+		}
+		if fs.config.FailStop {
+			return repCandidate{}, svn.Wrap(svn.ErrSQLiteError, "lookup representation cache: "+err.Error(), err)
+		}
+		// transaction.c:get_shared_rep treats SQLite lookup errors as cache misses when fail-stop is false.
+		return repCandidate{}, nil
 	}
 	if !r.Revision.IsValid() {
 		return repCandidate{}, svn.NewError(svn.ErrFSCorrupt, "checksum "+hash+" in rep-cache is beyond HEAD")
