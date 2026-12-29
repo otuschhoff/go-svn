@@ -356,6 +356,18 @@ func verifySymlinkAndCaseGateAliases(ctx context.Context, t *testing.T, baseTmp,
 	if sharedRefs != 2 {
 		t.Fatalf("withWriteLock symlink waiter did not share lockGates[%q]: max refs=%d, want 2", wlKey, sharedRefs)
 	}
+
+	// Recovered panic inside withWriteLock action must still release gate.busy
+	// and delete lockGates[wlKey] via deferred cleanup (review comment 5090261245).
+	func() {
+		defer func() { _ = recover() }()
+		_ = withWriteLock(ctx, wlRealFile, func() error {
+			panic("boom")
+		})
+	}()
+	if afterErr := withWriteLock(ctx, wlRealFile, func() error { return nil }); afterErr != nil {
+		t.Fatalf("withWriteLock after recovered panic = %v", afterErr)
+	}
 }
 
 func copyTreeForTest(t *testing.T, src, dst string) {

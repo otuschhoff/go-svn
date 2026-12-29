@@ -62,34 +62,37 @@ const maxWriteLockGateRetries = 8
 func withWriteLock(ctx context.Context, name string, action func() error) error {
 	ctx = nonNilContext(ctx)
 	for range maxWriteLockGateRetries {
-		if err := ctx.Err(); err != nil {
+		retry, err := tryWriteLockOnce(ctx, name, action)
+		if !retry {
 			return err
 		}
-		key, gate, err := registerWriteLockGate(name)
-		if err != nil {
-			return err
-		}
-		select {
-		case gate.busy <- struct{}{}:
-		case <-ctx.Done():
-			releaseGateRef(key, gate)
-			return ctx.Err()
-		}
-		// Re-verify under gate.busy that name still resolves to key before
-		// opening a descriptor so an unlinked/recreated lock file retries on
-		// the replacement inode's gate without touching an active F_SETLK fd.
-		curKey, statErr := physicalLockIdentity(name)
-		if statErr != nil || curKey != key {
-			<-gate.busy
-			releaseGateRef(key, gate)
-			continue
-		}
-		err = withFileLock(ctx, name, false, action)
-		<-gate.busy
-		releaseGateRef(key, gate)
-		return err
 	}
 	return fmt.Errorf("resolve write lock %q: concurrent lock file replacement", name)
+}
+
+func tryWriteLockOnce(ctx context.Context, name string, action func() error) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	key, gate, err := registerWriteLockGate(name)
+	if err != nil {
+		return false, err
+	}
+	defer releaseGateRef(key, gate)
+	select {
+	case gate.busy <- struct{}{}:
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	defer func() { <-gate.busy }()
+	// Re-verify under gate.busy that name still resolves to key before opening
+	// a descriptor so an unlinked/recreated lock file retries on the
+	// replacement inode's gate without touching an active F_SETLK fd.
+	curKey, statErr := physicalLockIdentity(name)
+	if statErr != nil || curKey != key {
+		return true, nil
+	}
+	return false, withFileLock(ctx, name, false, action)
 }
 
 // registerWriteLockGate holds gatesMu across O_CREATE|O_EXCL creation, close,
