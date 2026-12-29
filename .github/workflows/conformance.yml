@@ -50,7 +50,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/apache-svn-${{ env.SVN_VERSION }}
-          key: apache-svn-${{ runner.os }}-${{ runner.arch }}-${{ env.SVN_VERSION }}-v2
+          key: apache-svn-${{ runner.os }}-${{ runner.arch }}-${{ env.SVN_VERSION }}-v3
 
       - name: Build Apache Subversion ${{ env.SVN_VERSION }} from official tarball
         if: steps.svn-cache.outputs.cache-hit != 'true'
@@ -78,8 +78,17 @@ jobs:
             --without-gnome-keyring
           make -j"$(nproc)"
           make install
-          mkdir -p "${prefix}/src/subversion/tests"
+          mkdir -p "${prefix}/src/subversion/tests/libsvn_wc"
           cp -r subversion/tests/cmdline "${prefix}/src/subversion/tests/"
+          CMDLINE_DIR="${prefix}/src/subversion/tests/cmdline"
+          WCTEST_DIR="${prefix}/src/subversion/tests/libsvn_wc"
+          CFLAGS=(-O2 -I"${prefix}/include/subversion-1" -I/usr/include/apr-1.0 -Isubversion -Isubversion/include)
+          LDFLAGS=(-L"${prefix}/lib" -Wl,-rpath,"${prefix}/lib")
+          gcc "${CFLAGS[@]}" "$CMDLINE_DIR/entries-dump.c" -o "$CMDLINE_DIR/entries-dump" "${LDFLAGS[@]}" -lsvn_wc-1 -lsvn_subr-1 -lapr-1
+          gcc "${CFLAGS[@]}" "$CMDLINE_DIR/lock-helper.c" -o "$CMDLINE_DIR/lock-helper" "${LDFLAGS[@]}" -lsvn_fs-1 -lsvn_subr-1 -lapr-1
+          gcc "${CFLAGS[@]}" "$CMDLINE_DIR/atomic-ra-revprop-change.c" -o "$CMDLINE_DIR/atomic-ra-revprop-change" "${LDFLAGS[@]}" -lsvn_ra-1 -lsvn_subr-1 -lapr-1
+          gcc "${CFLAGS[@]}" subversion/tests/libsvn_wc/wc-lock-tester.c -o "$WCTEST_DIR/wc-lock-tester" "${LDFLAGS[@]}" -lsvn_wc-1 -lsvn_subr-1 -lapr-1
+          gcc "${CFLAGS[@]}" subversion/tests/libsvn_wc/wc-incomplete-tester.c -o "$WCTEST_DIR/wc-incomplete-tester" "${LDFLAGS[@]}" -lsvn_wc-1 -lsvn_subr-1 -lapr-1
 
       - name: Configure Apache Subversion PATH and report version
         run: |
@@ -102,9 +111,9 @@ jobs:
         run: go test -tags integration -count=1 -v -run '^TestCLIParityWithSVN$' ./cmd/gosvn
 
       - name: Run full integration & oracle suite against Apache SVN ${{ env.SVN_VERSION }}
-        env:
-          GOSVN_PERF_SUMMARY_FILE: ${{ github.step_summary }}
-        run: go test -tags integration -count=1 -timeout 20m ./...
+        run: |
+          export GOSVN_PERF_SUMMARY_FILE="$GITHUB_STEP_SUMMARY"
+          go test -tags integration -count=1 -timeout 20m ./...
 
       - name: Run DAV, mod_dav_svn, mod_authz_svn & redirect cmdline suites against gosvn-httpd
         run: |

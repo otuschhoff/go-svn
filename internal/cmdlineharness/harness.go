@@ -129,7 +129,7 @@ func IsSerialAuthzSuite(suite string) bool {
 func IsDAVOnlySuite(suite string) bool {
 	switch filepath.Base(suite) {
 	case "dav_tests.py", "mod_dav_svn_tests.py", "mod_authz_svn_tests.py",
-		"redirect_tests.py", "relocate_tests.py":
+		"redirect_tests.py":
 		return true
 	default:
 		return false
@@ -608,7 +608,7 @@ func executeSuiteStep(ctx context.Context, cfg RunConfig, baseURL string, fix *H
 		metric.Suite, metric.Pass, metric.XFail, metric.Skip, metric.Fail+metric.XPass,
 		metric.Duration.Round(time.Millisecond), metric.TestsPerSec)
 	if !metric.OK() {
-		fmt.Fprintf(stderr, "=== Failure output for %s ===\n%s\n", metric.Suite, tailLines(rawOut, 80))
+		fmt.Fprintf(stderr, "=== Failure output for %s ===\n%s\n", metric.Suite, strings.TrimRight(rawOut, "\r\n"))
 	}
 	return metric, nil
 }
@@ -650,13 +650,31 @@ func normalizeAndValidateRunConfig(cfg *RunConfig) error {
 	return nil
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, _ := b.buf.Write(p)
+	return n, nil
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type runningDaemon struct {
 	cmd     *exec.Cmd
 	cancel  context.CancelFunc
 	done    chan struct{}
 	mu      sync.Mutex
 	waitErr error
-	logBuf  bytes.Buffer
+	logBuf  lockedBuffer
 }
 
 func (d *runningDaemon) logs() string {

@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -101,6 +102,14 @@ func TestSuiteClassificationBuildArgsAndParsing(t *testing.T) {
 		if IsDAVOnlySuite(s) {
 			t.Errorf("DefaultSVNServeSuites unexpectedly contains DAV-only suite %q", s)
 		}
+	}
+	for _, davSuite := range []string{"dav_tests.py", "mod_dav_svn_tests.py", "mod_authz_svn_tests.py", "redirect_tests.py"} {
+		if !IsDAVOnlySuite(davSuite) {
+			t.Errorf("IsDAVOnlySuite(%q) = false, want true", davSuite)
+		}
+	}
+	if IsDAVOnlySuite("relocate_tests.py") {
+		t.Error("IsDAVOnlySuite(\"relocate_tests.py\") = true, want false (relocate_tests.py applies to svn:// as well)")
 	}
 
 	httpSerialArgs := BuildSuiteArgs("mod_authz_svn_tests.py", "http://127.0.0.1:18080", "/usr/bin", "")
@@ -268,5 +277,65 @@ func main() {
 	summaryBytes, err := os.ReadFile(summaryPath) //nolint:gosec // test temp file
 	if err != nil || !strings.Contains(string(summaryBytes), "SKIP (DAV-only)") {
 		t.Fatalf("unexpected summary file: err=%v content=%q", err, summaryBytes)
+	}
+
+	// Verify an early FAIL + traceback followed by >80 PASS lines is printed in
+	// full to stderr rather than truncated away.
+	failPy := filepath.Join(workDir, "mock-fail-python.sh")
+	failScript := "#!/bin/sh\n" +
+		"echo 'Traceback (most recent call last):'\n" +
+		"echo '  File \"basic_tests.py\", line 42, in early_failure'\n" +
+		"echo 'FAIL:  basic_tests.py 1: early failure must survive'\n" +
+		"i=2\n" +
+		"while [ \"$i\" -le 105 ]; do\n" +
+		"  echo \"PASS:  basic_tests.py $i: trailing pass\"\n" +
+		"  i=$((i + 1))\n" +
+		"done\n" +
+		"exit 1\n"
+	if err = os.WriteFile(failPy, []byte(failScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outBuf.Reset()
+	errBuf.Reset()
+	failMetric, stepErr := executeSuiteStep(t.Context(), RunConfig{
+		Mode:       "svnserve",
+		CmdlineDir: cmdlineDir,
+		PythonBin:  failPy,
+		Label:      "mock",
+	}, "svn://"+addr, nil, "basic_tests.py", &outBuf, &errBuf)
+	if stepErr != nil {
+		t.Fatalf("executeSuiteStep returned unexpected err: %v", stepErr)
+	}
+	if failMetric.OK() || failMetric.Fail != 1 || failMetric.Pass != 104 {
+		t.Fatalf("unexpected fail metric: %+v", failMetric)
+	}
+	for _, want := range []string{"Traceback (most recent call last):", "FAIL:  basic_tests.py 1: early failure must survive", "PASS:  basic_tests.py 105: trailing pass"} {
+		if !strings.Contains(errBuf.String(), want) {
+			t.Errorf("failure stderr lost %q:\n%s", want, errBuf.String())
+		}
+	}
+}
+
+func TestLockedBufferConcurrentWriteAndSnapshot(t *testing.T) {
+	t.Parallel()
+	var buf lockedBuffer
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 200 {
+				_, _ = buf.Write([]byte("daemon log line\n"))
+			}
+		})
+	}
+	for range 4 {
+		wg.Go(func() {
+			for range 200 {
+				_ = buf.String()
+			}
+		})
+	}
+	wg.Wait()
+	if got := strings.Count(buf.String(), "daemon log line\n"); got != 800 {
+		t.Fatalf("lockedBuffer line count = %d, want 800", got)
 	}
 }

@@ -8,8 +8,9 @@
 
 ## Running Locally
 
-Assuming Apache Subversion's `subversion/tests/cmdline` checkout and compiled C
-helpers are present at `$CMDLINE_DIR`:
+Assuming Apache Subversion `1.15.0` binaries are installed at `$SVN_PREFIX/bin`
+and its `subversion/tests/cmdline` checkout + compiled C helpers are present at
+`$CMDLINE_DIR`:
 
 ```sh
 CGO_ENABLED=0 go build -o /tmp/gosvn-httpd ./cmd/gosvn-httpd
@@ -20,7 +21,7 @@ CGO_ENABLED=0 go build -o /tmp/gosvn-cmdline-runner ./internal/cmdlineharness/cm
   --server-bin=/tmp/gosvn-httpd \
   --cmdline-dir="$CMDLINE_DIR" \
   --work-dir=/tmp/gosvn-cmdline-work \
-  --svn-bin=/usr/bin \
+  --svn-bin="$SVN_PREFIX/bin" \
   --svn-tag=1.15.0 \
   --summary-file=/tmp/cmdline-summary.md
 ```

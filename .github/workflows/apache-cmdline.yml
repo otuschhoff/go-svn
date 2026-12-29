@@ -41,17 +41,20 @@ jobs:
           check-latest: true
           cache: true
 
-      - name: Install Subversion CLI, Python, and C dev headers
+      - name: Install Subversion build dependencies and Python
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends subversion python3 gcc libsvn-dev libapr1-dev
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl bzip2 \
+            libapr1-dev libaprutil1-dev libsqlite3-dev zlib1g-dev \
+            libserf-dev pkg-config python3
 
       - name: Build gosvn-httpd and cmdline conformance runner
         run: |
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/gosvn-httpd" ./cmd/gosvn-httpd
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/gosvn-cmdline-runner" ./internal/cmdlineharness/cmd/gosvn-cmdline-runner
 
-      - name: Fetch Apache Subversion cmdline tests and build test helpers
+      - name: Build Apache Subversion ${{ inputs.svn_tag || '1.15.0' }} binaries and cmdline test helpers
         uses: ./.github/actions/build-svn-cmdline-helpers
         with:
           svn-tag: ${{ inputs.svn_tag || '1.15.0' }}
@@ -63,14 +66,15 @@ jobs:
           SUITES: ${{ inputs.suites }}
           DISABLE_V2: ${{ matrix.disable_v2 }}
         run: |
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/subversion/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           "$RUNNER_TEMP/gosvn-cmdline-runner" \
             --mode=httpd \
             --server-bin="$RUNNER_TEMP/gosvn-httpd" \
-            --cmdline-dir="$RUNNER_TEMP/subversion/subversion/tests/cmdline" \
+            --cmdline-dir="$RUNNER_TEMP/subversion/src/subversion/tests/cmdline" \
             --work-dir="$RUNNER_TEMP/work-httpd" \
             --listen=127.0.0.1:18080 \
             --disable-v2="$DISABLE_V2" \
-            --svn-bin=/usr/bin \
+            --svn-bin="$RUNNER_TEMP/subversion/bin" \
             --svn-tag="$SVN_TAG" \
             --label="gosvn-httpd (disable-v2=$DISABLE_V2)" \
             --summary-file="$GITHUB_STEP_SUMMARY" \
@@ -92,17 +96,20 @@ jobs:
           check-latest: true
           cache: true
 
-      - name: Install Subversion CLI, Python, and C dev headers
+      - name: Install Subversion build dependencies and Python
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends subversion python3 gcc libsvn-dev libapr1-dev
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl bzip2 \
+            libapr1-dev libaprutil1-dev libsqlite3-dev zlib1g-dev \
+            libserf-dev pkg-config python3
 
       - name: Build gosvnserve and cmdline conformance runner
         run: |
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/gosvnserve" ./cmd/gosvnserve
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/gosvn-cmdline-runner" ./internal/cmdlineharness/cmd/gosvn-cmdline-runner
 
-      - name: Fetch Apache Subversion cmdline tests and build test helpers
+      - name: Build Apache Subversion ${{ inputs.svn_tag || '1.15.0' }} binaries and cmdline test helpers
         uses: ./.github/actions/build-svn-cmdline-helpers
         with:
           svn-tag: ${{ inputs.svn_tag || '1.15.0' }}
@@ -113,13 +120,14 @@ jobs:
           SVN_TAG: ${{ inputs.svn_tag || '1.15.0' }}
           SUITES: ${{ inputs.suites }}
         run: |
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/subversion/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           "$RUNNER_TEMP/gosvn-cmdline-runner" \
             --mode=svnserve \
             --server-bin="$RUNNER_TEMP/gosvnserve" \
-            --cmdline-dir="$RUNNER_TEMP/subversion/subversion/tests/cmdline" \
+            --cmdline-dir="$RUNNER_TEMP/subversion/src/subversion/tests/cmdline" \
             --work-dir="$RUNNER_TEMP/work-svnserve" \
             --listen=127.0.0.1:13690 \
-            --svn-bin=/usr/bin \
+            --svn-bin="$RUNNER_TEMP/subversion/bin" \
             --svn-tag="$SVN_TAG" \
             --label="gosvnserve (svn://)" \
             --summary-file="$GITHUB_STEP_SUMMARY" \
@@ -149,8 +157,8 @@ jobs:
       - name: Run high-seed differential oracle & DAV fuzz smoke
         env:
           GOSVN_ORACLE_SEEDS: "25"
-          GOSVN_PERF_SUMMARY_FILE: ${{ github.step_summary }}
         run: |
+          export GOSVN_PERF_SUMMARY_FILE="$GITHUB_STEP_SUMMARY"
           CGO_ENABLED=0 go test -tags integration -count=1 -v -timeout 20m -run '^(TestOracle|TestFSFSApacheVerifyAndPackInterop)' ./cmd/gosvn-httpd ./server/dav ./server/svnproto ./svnsync ./fs/fsfs
           CGO_ENABLED=0 go test -run '^$' -fuzz='^FuzzDAVHandler$' -fuzztime=20s ./server/dav
           CGO_ENABLED=0 go test -run '^$' -fuzz='^FuzzDAVControlXML$' -fuzztime=20s ./server/dav
