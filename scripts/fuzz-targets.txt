@@ -1,3 +1,5 @@
+./cmd/gosvn-httpd FuzzHTTPDConfigAndAuthFiles
+./cmd/gosvn-httpd FuzzHTTPDDaemonWire
 ./config FuzzParse
 ./delta FuzzDecoder
 ./delta FuzzTxDeltaRoundTrip
