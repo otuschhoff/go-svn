@@ -30,6 +30,10 @@ func TestReadFileAndRename(t *testing.T) {
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("ReadFileLimit(exact) = (%q, %v)", got, err)
 	}
+	gotWithInfo, info, err := ReadFileLimitWithInfo(src, int64(len(want)))
+	if err != nil || info == nil || info.Size() != int64(len(want)) || !bytes.Equal(gotWithInfo, want) {
+		t.Fatalf("ReadFileLimitWithInfo(exact) = (%q, %v, %v), want %q", gotWithInfo, info, err, want)
+	}
 	// Limit smaller than file fails with ErrFileTooLarge.
 	if _, err = ReadFileLimit(src, int64(len(want)-1)); !errors.Is(err, ErrFileTooLarge) {
 		t.Fatalf("ReadFileLimit(small) = %v, want ErrFileTooLarge", err)

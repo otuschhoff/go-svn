@@ -201,24 +201,12 @@ func (filesystem *FS) loadRevpropManifest(ctx context.Context, manifestPath stri
 }
 
 func readRevpropManifestFromDisk(manifestPath string) ([]string, os.FileInfo, int, error) {
-	file, openErr := os.Open(manifestPath) //nolint:gosec // repository-internal revprop manifest path
-	if openErr != nil {
-		return nil, nil, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, openErr), openErr)
+	manifest, info, err := svnio.ReadFileLimitWithInfo(manifestPath, maxPackManifestBytes)
+	if err != nil {
+		return nil, nil, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, err), err)
 	}
-	defer func() { _ = file.Close() }()
-	info, statErr := file.Stat()
-	if statErr != nil {
-		return nil, nil, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, statErr), statErr)
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxPackManifestBytes {
+	if !info.Mode().IsRegular() {
 		return nil, nil, 0, svn.NewError(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: invalid revprop manifest file", svn.ErrFSCorruptRevpropManifest))
-	}
-	manifest, readErr := io.ReadAll(io.LimitReader(file, maxPackManifestBytes+1))
-	if readErr != nil || int64(len(manifest)) > maxPackManifestBytes {
-		if readErr == nil {
-			readErr = svnio.ErrFileTooLarge
-		}
-		return nil, nil, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, readErr), readErr)
 	}
 	files := strings.Fields(string(manifest))
 	for _, entry := range files {
