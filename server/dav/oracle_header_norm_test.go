@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,27 +22,29 @@ func normalizeIntentionalGoDAVHeaders(method string, status int, gotHeaders, wan
 		gotHeaders.Get(httpHeaderContentType) == davxml.Svndiff {
 		return nil
 	}
-	if got := gotHeaders.Get("Content-Security-Policy"); got != "sandbox" {
-		return fmt.Errorf("Content-Security-Policy = %q on Go %s response, want %q", got, method, "sandbox")
+	if got := gotHeaders.Values("Content-Security-Policy"); !slices.Equal(got, []string{"sandbox"}) {
+		return fmt.Errorf("Content-Security-Policy = %q on Go %s response, want [%q]", got, method, "sandbox")
 	}
-	if got := gotHeaders.Get("X-Content-Type-Options"); got != "nosniff" {
-		return fmt.Errorf("X-Content-Type-Options = %q on Go %s response, want %q", got, method, "nosniff")
+	if got := gotHeaders.Values("X-Content-Type-Options"); !slices.Equal(got, []string{"nosniff"}) {
+		return fmt.Errorf("X-Content-Type-Options = %q on Go %s response, want [%q]", got, method, "nosniff")
 	}
-	if wantHeaders.Get("Content-Security-Policy") == "" {
+	if len(wantHeaders.Values("Content-Security-Policy")) == 0 {
 		gotHeaders.Del("Content-Security-Policy")
 	}
-	if wantHeaders.Get("X-Content-Type-Options") == "" {
+	if len(wantHeaders.Values("X-Content-Type-Options")) == 0 {
 		gotHeaders.Del("X-Content-Type-Options")
 	}
 
 	// RFC 9110 §9.3.2 requires HEAD to carry the same cache-key Vary header as
 	// GET for compressible text/* payloads, whereas Apache mod_dav returns DONE
 	// on header_only requests before mod_deflate's output body filter runs.
+	// Inspect all Vary header values so extra lines (e.g. Vary: Origin) are
+	// never masked by Del before the Apache DeepEqual comparison.
 	if method == http.MethodHead && strings.HasPrefix(gotHeaders.Get(httpHeaderContentType), "text/") {
-		if got := gotHeaders.Get(httpHeaderVary); got != httpEncodingAccept {
-			return fmt.Errorf("HEAD text/* Vary = %q on Go response, want %q", got, httpEncodingAccept)
+		if got := gotHeaders.Values(httpHeaderVary); !slices.Equal(got, []string{httpEncodingAccept}) {
+			return fmt.Errorf("HEAD text/* Vary = %q on Go response, want [%q]", got, httpEncodingAccept)
 		}
-		if wantHeaders.Get(httpHeaderVary) == "" {
+		if len(wantHeaders.Values(httpHeaderVary)) == 0 {
 			gotHeaders.Del(httpHeaderVary)
 		}
 	}
@@ -75,14 +78,20 @@ func TestNormalizeIntentionalGoDAVHeaders(t *testing.T) {
 
 	t.Run("head-text-missing-or-wrong-vary-rejected", func(t *testing.T) {
 		t.Parallel()
-		for _, badVary := range []string{"", "Origin"} {
+		for _, badVary := range [][]string{
+			nil,
+			{"Origin"},
+			{"Accept-Encoding, Origin"},
+			{"Accept-Encoding", "Origin"},
+			{"Accept-Encoding", "Accept-Encoding"},
+		} {
 			got := http.Header{
 				"Content-Type":            []string{"text/plain"},
 				"Content-Security-Policy": []string{"sandbox"},
 				"X-Content-Type-Options":  []string{"nosniff"},
 			}
-			if badVary != "" {
-				got.Set("Vary", badVary)
+			for _, v := range badVary {
+				got.Add("Vary", v)
 			}
 			if err := normalizeIntentionalGoDAVHeaders(http.MethodHead, http.StatusOK, got, http.Header{}); err == nil {
 				t.Fatalf("bad Vary %q on HEAD text/plain unexpectedly succeeded", badVary)
