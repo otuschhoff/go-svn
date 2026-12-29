@@ -25,7 +25,7 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
-func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.CancelFunc) {
+func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.CancelFunc) error {
 	if cmd != nil && cmd.Process != nil {
 		if err := killWindowsProcessTree(cmd.Process.Pid); err != nil {
 			_ = cmd.Process.Kill()
@@ -35,7 +35,7 @@ func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.Ca
 		cancel()
 	}
 	if done == nil {
-		return
+		return nil
 	}
 	select {
 	case <-done:
@@ -45,6 +45,7 @@ func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.Ca
 		}
 		<-done
 	}
+	return nil
 }
 
 func killWindowsProcessTree(pid int) error {

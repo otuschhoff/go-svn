@@ -45,20 +45,34 @@ func TestProcessTreeHelper(t *testing.T) {
 		return
 	}
 
+	if role == "reaper" {
+		if err := enableChildSubreaper(); err != nil {
+			t.Fatalf("enableChildSubreaper: %v", err)
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		verifyForcedKillEscalation(t, exe, pidFile, true)
+		return
+	}
+
 	if role == "master" {
 		exe, err := os.Executable()
 		if err != nil {
 			t.Fatal(err)
 		}
 		const workerCount = 3
+		workers := make([]*exec.Cmd, 0, workerCount)
 		for range workerCount {
 			cmd := exec.Command(exe, "-test.run=^TestProcessTreeHelper$") //nolint:gosec // reruns test binary as simulated MPM worker
 			cmd.Env = append(os.Environ(), "GO_SVN_PROC_TREE_ROLE=worker")
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
-			if err := cmd.Start(); err != nil {
+			if err = cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
+			workers = append(workers, cmd)
 		}
 		if ignoreTerm {
 			signal.Ignore(syscall.SIGTERM)
@@ -68,6 +82,11 @@ func TestProcessTreeHelper(t *testing.T) {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGTERM)
 		<-ch
+		// Reap every worker child before exiting (matching Apache httpd's
+		// graceful MPM shutdown) so tests do not rely on PID 1 reaping orphans.
+		for _, w := range workers {
+			_ = w.Wait()
+		}
 	}
 }
 
@@ -112,26 +131,24 @@ func TestProcessStopReapsGracefulWorkerProcessGroup(t *testing.T) {
 	workerPIDs := waitForWorkerPIDs(t, pidFile, 3)
 
 	started := time.Now()
-	proc.stop()
+	if err = proc.stop(); err != nil {
+		t.Fatalf("graceful proc.stop: %v", err)
+	}
 	if elapsed := time.Since(started); elapsed > processStopGrace+500*time.Millisecond {
 		t.Fatalf("graceful process-group stop took %s, want <= %s", elapsed, processStopGrace+500*time.Millisecond)
 	}
-	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
+	if err = syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("process group %d still alive after stop: err=%v", pgid, err)
 	}
 	for _, pid := range workerPIDs {
-		if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		if err = syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
 			t.Fatalf("worker PID %d survived graceful stop: err=%v", pid, err)
 		}
 	}
 }
 
-func TestProcessStopEscalatesToSIGKILLForIgnoringWorkers(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pidFile := filepath.Join(t.TempDir(), "workers-ignore.pids")
+func verifyForcedKillEscalation(t *testing.T, exe, pidFile string, reapDescendants bool) {
+	t.Helper()
 	t.Setenv("GO_SVN_PROC_TREE_ROLE", "master")
 	t.Setenv("GO_SVN_PROC_IGNORE_TERM", "1")
 	t.Setenv("GO_SVN_PROC_PID_FILE", pidFile)
@@ -140,7 +157,33 @@ func TestProcessStopEscalatesToSIGKILLForIgnoringWorkers(t *testing.T) {
 	pgid := proc.cmd.Process.Pid
 	workerPIDs := waitForWorkerPIDs(t, pidFile, 3)
 
-	proc.stop()
+	// When running inside a subreaper helper (Linux), reap reparented worker
+	// children as soon as the master exits so non-reaping container PID 1s
+	// cannot leave zombie workers holding the process group open.
+	var reapDone chan struct{}
+	if reapDescendants {
+		reapDone = make(chan struct{})
+		go func() {
+			defer close(reapDone)
+			<-proc.done
+			for _, pid := range workerPIDs {
+				var ws syscall.WaitStatus
+				for {
+					_, wErr := syscall.Wait4(pid, &ws, 0, nil)
+					if !errors.Is(wErr, syscall.EINTR) {
+						break
+					}
+				}
+			}
+		}()
+	}
+
+	if err := proc.stop(); err != nil {
+		t.Fatalf("forced proc.stop: %v", err)
+	}
+	if reapDone != nil {
+		<-reapDone
+	}
 	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("SIGTERM-ignoring process group %d survived SIGKILL escalation: err=%v", pgid, err)
 	}
@@ -151,9 +194,41 @@ func TestProcessStopEscalatesToSIGKILLForIgnoringWorkers(t *testing.T) {
 	}
 }
 
-func TestProcessStopNilSafeAndConcurrentIdempotent(t *testing.T) {
+func TestProcessStopEscalatesToSIGKILLForIgnoringWorkers(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "workers-ignore.pids")
+	if supportsChildSubreaper() {
+		// Run inside a dedicated subreaper subprocess on Linux so orphaned
+		// SIGKILLed workers are reaped deterministically even under a
+		// non-reaping container PID 1.
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestProcessTreeHelper$") //nolint:gosec // reruns test binary as subreaper harness
+		cmd.Env = append(os.Environ(),
+			"GO_SVN_PROC_TREE_ROLE=reaper",
+			"GO_SVN_PROC_IGNORE_TERM=1",
+			"GO_SVN_PROC_PID_FILE="+pidFile,
+		)
+		if out, runErr := cmd.CombinedOutput(); runErr != nil {
+			t.Fatalf("subreaper forced-kill test failed: %v\n%s", runErr, out)
+		}
+		return
+	}
+	verifyForcedKillEscalation(t, exe, pidFile, false)
+}
+
+func TestProcessStopNilSafeConcurrentIdempotentAndTimeout(t *testing.T) {
 	var nilProc *process
-	nilProc.stop()
+	if err := nilProc.stop(); err != nil {
+		t.Fatalf("nilProc.stop = %v, want nil", err)
+	}
+
+	// Verify waitForProcessGroupExit returns false when a live process group
+	// does not exit before the deadline (without killing our own process group).
+	if waitForProcessGroupExit(syscall.Getpgrp(), nil, 25*time.Millisecond) {
+		t.Fatal("waitForProcessGroupExit(self pgrp, 25ms) = true, want false")
+	}
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -168,10 +243,17 @@ func TestProcessStopNilSafeAndConcurrentIdempotent(t *testing.T) {
 	_ = waitForWorkerPIDs(t, pidFile, 3)
 
 	var wg sync.WaitGroup
+	errs := make(chan error, 8)
 	for range 8 {
 		wg.Go(func() {
-			proc.stop()
+			errs <- proc.stop()
 		})
 	}
 	wg.Wait()
+	close(errs)
+	for stopErr := range errs {
+		if stopErr != nil {
+			t.Fatalf("concurrent proc.stop = %v, want nil", stopErr)
+		}
+	}
 }

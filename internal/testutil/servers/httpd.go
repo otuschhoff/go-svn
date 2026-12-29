@@ -112,7 +112,7 @@ func StartHTTPD(t testing.TB, repositoriesRoot string, options HTTPDOptions) *HT
 
 	serverProcess := startProcess(t, options.Path, "-f", configPath, "-DFOREGROUND")
 	if err := serverProcess.waitForTCP(address, options.StartupTimeout); err != nil {
-		serverProcess.stop()
+		_ = serverProcess.stop()
 		t.Fatal(err)
 	}
 
@@ -134,7 +134,7 @@ func StartHTTPD(t testing.TB, repositoriesRoot string, options HTTPDOptions) *HT
 
 func (s *HTTPD) Close() {
 	if s != nil && s.process != nil {
-		s.process.stop()
+		_ = s.process.stop()
 	}
 }
 

@@ -10,12 +10,12 @@ import (
 
 func configureProcessGroup(*exec.Cmd) {}
 
-func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.CancelFunc) {
+func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.CancelFunc) error {
 	if cancel != nil {
 		cancel()
 	}
 	if done == nil {
-		return
+		return nil
 	}
 	select {
 	case <-done:
@@ -25,4 +25,5 @@ func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.Ca
 		}
 		<-done
 	}
+	return nil
 }

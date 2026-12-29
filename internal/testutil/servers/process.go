@@ -22,13 +22,14 @@ const (
 )
 
 type process struct {
-	cancel context.CancelFunc
-	cmd    *exec.Cmd
-	done   chan struct{}
-	output *lockedBuffer
-	once   sync.Once
-	mu     sync.Mutex
-	err    error
+	cancel  context.CancelFunc
+	cmd     *exec.Cmd
+	done    chan struct{}
+	output  *lockedBuffer
+	once    sync.Once
+	stopErr error
+	mu      sync.Mutex
+	err     error
 }
 
 func startProcess(t testing.TB, executable string, args ...string) *process {
@@ -56,17 +57,22 @@ func startProcess(t testing.TB, executable string, args ...string) *process {
 		serverProcess.mu.Unlock()
 		close(serverProcess.done)
 	}()
-	t.Cleanup(serverProcess.stop)
+	t.Cleanup(func() {
+		if err := serverProcess.stop(); err != nil {
+			t.Errorf("stop %s: %v", executable, err)
+		}
+	})
 	return serverProcess
 }
 
-func (p *process) stop() {
+func (p *process) stop() error {
 	if p == nil {
-		return
+		return nil
 	}
 	p.once.Do(func() {
-		terminateProcessTree(p.cmd, p.done, p.cancel)
+		p.stopErr = terminateProcessTree(p.cmd, p.done, p.cancel)
 	})
+	return p.stopErr
 }
 
 func (p *process) waitForTCP(address string, timeout time.Duration) error {

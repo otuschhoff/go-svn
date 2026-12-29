@@ -22,7 +22,9 @@ func TestProcessEarlyExitCanBeStopped(t *testing.T) {
 	if err := serverProcess.waitForTCP(address, time.Second); err == nil {
 		t.Fatal("waitForTCP succeeded after the process exited")
 	}
-	serverProcess.stop()
+	if err := serverProcess.stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
 }
 
 func TestProcessHelperExit(*testing.T) {}
@@ -42,7 +44,9 @@ func TestProcessStopDoesNotWaitForInheritedPipes(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	started := time.Now()
-	serverProcess.stop()
+	if err := serverProcess.stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
 	if elapsed := time.Since(started); elapsed > processWaitDelay+time.Second {
 		t.Fatalf("stop took %s", elapsed)
 	}

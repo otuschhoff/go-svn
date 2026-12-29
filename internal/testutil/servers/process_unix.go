@@ -5,6 +5,7 @@ package servers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"syscall"
 	"time"
@@ -23,7 +24,7 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
-func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.CancelFunc) {
+func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.CancelFunc) error {
 	if cmd == nil || cmd.Process == nil {
 		if cancel != nil {
 			cancel()
@@ -31,7 +32,7 @@ func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.Ca
 		if done != nil {
 			<-done
 		}
-		return
+		return nil
 	}
 	pgid := cmd.Process.Pid
 	// Signal the entire process group with SIGTERM first so multi-process
@@ -42,7 +43,7 @@ func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.Ca
 		if cancel != nil {
 			cancel()
 		}
-		return
+		return nil
 	}
 	// Escalate to SIGKILL across the full process group if any master or worker
 	// process outlived the grace window.
@@ -50,7 +51,10 @@ func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.Ca
 	if cancel != nil {
 		cancel()
 	}
-	waitForProcessGroupExit(pgid, done, processKillWait)
+	if !waitForProcessGroupExit(pgid, done, processKillWait) {
+		return fmt.Errorf("process group %d still present after SIGKILL within %s", pgid, processKillWait)
+	}
+	return nil
 }
 
 func waitForProcessGroupExit(pgid int, done <-chan struct{}, timeout time.Duration) bool {

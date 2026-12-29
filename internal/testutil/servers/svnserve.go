@@ -64,7 +64,7 @@ func StartSvnserve(t testing.TB, repositoryRoot string, options SvnserveOptions)
 		"-r", repositoryRoot,
 	)
 	if err := serverProcess.waitForTCP(address, options.StartupTimeout); err != nil {
-		serverProcess.stop()
+		_ = serverProcess.stop()
 		t.Fatal(err)
 	}
 
@@ -79,7 +79,7 @@ func StartSvnserve(t testing.TB, repositoryRoot string, options SvnserveOptions)
 
 func (s *Svnserve) Close() {
 	if s != nil && s.process != nil {
-		s.process.stop()
+		_ = s.process.stop()
 	}
 }
 

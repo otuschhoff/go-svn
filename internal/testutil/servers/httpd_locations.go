@@ -217,7 +217,7 @@ func StartGosvnHTTPD(t testing.TB, binPath string, tlsEnabled bool, readinessPat
 	startT0 := time.Now()
 	proc := startProcess(t, binPath, args...)
 	if err := proc.waitForTCP(address, startupTimeout); err != nil {
-		proc.stop()
+		_ = proc.stop()
 		t.Fatalf("start gosvn-httpd: %v", err)
 	}
 	if readinessPath == "" {
@@ -231,7 +231,7 @@ func StartGosvnHTTPD(t testing.TB, binPath string, tlsEnabled bool, readinessPat
 	waitCtx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	if err := waitForHTTP(waitCtx, readyURL); err != nil {
-		proc.stop()
+		_ = proc.stop()
 		t.Fatalf("wait for gosvn-httpd HTTP readiness (%s): %v\noutput:\n%s", readyURL, err, proc.output.String())
 	}
 	if perf != nil {
@@ -301,7 +301,7 @@ func (g *GosvnHTTPD) StopGraceful(timeout time.Duration) error {
 // Close stops gosvn-httpd if it is still running.
 func (g *GosvnHTTPD) Close() {
 	if g != nil && g.process != nil {
-		g.process.stop()
+		_ = g.process.stop()
 	}
 }
 
@@ -951,7 +951,7 @@ func StartDualHTTPDDaemons(t testing.TB, apacheReposRoot, goReposRoot string, op
 	apT0 := time.Now()
 	apacheProc := startProcess(t, opts.HTTPDPath, "-f", configPath, "-DFOREGROUND")
 	if err := apacheProc.waitForTCP(apacheAddr, opts.StartupTimeout); err != nil {
-		apacheProc.stop()
+		_ = apacheProc.stop()
 		t.Fatal(err)
 	}
 	scheme := "http"
@@ -969,7 +969,7 @@ func StartDualHTTPDDaemons(t testing.TB, apacheReposRoot, goReposRoot string, op
 	waitCtx, cancel := context.WithTimeout(t.Context(), opts.StartupTimeout)
 	defer cancel()
 	if err := waitForHTTP(waitCtx, apacheReadyURL); err != nil {
-		apacheProc.stop()
+		_ = apacheProc.stop()
 		t.Fatalf("wait for apache HTTP readiness (%s): %v\noutput:\n%s", apacheReadyURL, err, apacheProc.output.String())
 	}
 	perf.RecordOracle("Daemon:Startup", time.Since(apT0), 0)
