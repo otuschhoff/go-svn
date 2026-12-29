@@ -2,7 +2,10 @@
 
 package servers
 
-import "syscall"
+import (
+	"errors"
+	"syscall"
+)
 
 // prSetChildSubreaper is Linux's PR_SET_CHILD_SUBREAPER prctl constant.
 const prSetChildSubreaper = 36
@@ -15,4 +18,17 @@ func enableChildSubreaper() error {
 		return errno
 	}
 	return nil
+}
+
+func reapAdoptedProcess(pid int) {
+	if pid <= 0 {
+		return
+	}
+	var ws syscall.WaitStatus
+	for {
+		_, err := syscall.Wait4(pid, &ws, 0, nil)
+		if !errors.Is(err, syscall.EINTR) {
+			return
+		}
+	}
 }

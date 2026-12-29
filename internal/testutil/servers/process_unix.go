@@ -11,20 +11,32 @@ import (
 	"time"
 )
 
-func configureProcessGroup(cmd *exec.Cmd) {
-	if cmd == nil {
-		return
-	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+type processTree struct {
+	cmd *exec.Cmd
 }
 
-func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}, cancel context.CancelFunc) error {
+func prepareProcessTree(cmd *exec.Cmd) (*processTree, error) {
+	if cmd != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+	}
+	return &processTree{cmd: cmd}, nil
+}
+
+func (*processTree) attachStartedProcess() error { return nil }
+
+func (*processTree) release() {}
+
+func (t *processTree) terminate(done <-chan struct{}, cancel context.CancelFunc) error {
+	var cmd *exec.Cmd
+	if t != nil {
+		cmd = t.cmd
+	}
 	if cmd == nil || cmd.Process == nil {
 		if cancel != nil {
 			cancel()

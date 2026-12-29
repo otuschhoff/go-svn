@@ -1,9 +1,11 @@
 package servers
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -34,18 +36,56 @@ func TestProcessStopDoesNotWaitForInheritedPipes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	inSubreaper := os.Getenv("GO_SVN_INHERITED_PIPE_REAPER") == "1"
+	if supportsChildSubreaper() && !inSubreaper {
+		cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestProcessStopDoesNotWaitForInheritedPipes$") //nolint:gosec // reruns test inside dedicated Linux subreaper
+		cmd.Env = append(os.Environ(), "GO_SVN_INHERITED_PIPE_REAPER=1")
+		if out, runErr := cmd.CombinedOutput(); runErr != nil {
+			t.Fatalf("subreaper inherited-pipe test failed: %v\n%s", runErr, out)
+		}
+		return
+	}
+	if inSubreaper {
+		if reapErr := enableChildSubreaper(); reapErr != nil {
+			t.Fatalf("enableChildSubreaper: %v", reapErr)
+		}
+	}
+
 	t.Setenv("GO_SVN_PROCESS_PARENT", "1")
 	serverProcess := startProcess(t, executable, "-test.run=^TestProcessHelperWithDescendant$")
 	deadline := time.Now().Add(2 * time.Second)
-	for !strings.Contains(serverProcess.output.String(), "descendant-started") {
+	var descendantPID int
+	for {
+		if _, after, ok := strings.Cut(serverProcess.output.String(), "descendant-started:"); ok {
+			pidStr, _, hasNewline := strings.Cut(after, "\n")
+			if hasNewline {
+				descendantPID, err = strconv.Atoi(strings.TrimSpace(pidStr))
+				if err != nil {
+					t.Fatalf("parse descendant PID %q: %v", pidStr, err)
+				}
+				break
+			}
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("helper descendant did not start")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	var reapDone chan struct{}
+	if inSubreaper && descendantPID > 0 {
+		reapDone = make(chan struct{})
+		go func() {
+			defer close(reapDone)
+			<-serverProcess.done
+			reapAdoptedProcess(descendantPID)
+		}()
+	}
 	started := time.Now()
 	if err := serverProcess.stop(); err != nil {
 		t.Fatalf("stop: %v", err)
+	}
+	if reapDone != nil {
+		<-reapDone
 	}
 	if elapsed := time.Since(started); elapsed > processWaitDelay+time.Second {
 		t.Fatalf("stop took %s", elapsed)
@@ -71,7 +111,7 @@ func TestProcessHelperWithDescendant(t *testing.T) {
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
-	println("descendant-started")
+	fmt.Printf("descendant-started:%d\n", command.Process.Pid)
 }
 
 func TestSvnserveOptionsDefaults(t *testing.T) {

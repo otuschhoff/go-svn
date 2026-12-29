@@ -24,6 +24,7 @@ const (
 type process struct {
 	cancel  context.CancelFunc
 	cmd     *exec.Cmd
+	tree    *processTree
 	done    chan struct{}
 	output  *lockedBuffer
 	once    sync.Once
@@ -40,14 +41,27 @@ func startProcess(t testing.TB, executable string, args ...string) *process {
 	command.Stdout = output
 	command.Stderr = output
 	command.WaitDelay = processWaitDelay
-	configureProcessGroup(command)
+	tree, err := prepareProcessTree(command)
+	if err != nil {
+		cancel()
+		t.Fatalf("prepare process tree for %s: %v", executable, err)
+	}
 	if err := command.Start(); err != nil {
+		tree.release()
 		cancel()
 		t.Fatalf("start %s: %v", executable, err)
+	}
+	if err := tree.attachStartedProcess(); err != nil {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		tree.release()
+		cancel()
+		t.Fatalf("attach process tree for %s: %v", executable, err)
 	}
 	serverProcess := &process{
 		cancel: cancel,
 		cmd:    command,
+		tree:   tree,
 		done:   make(chan struct{}),
 		output: output,
 	}
@@ -70,7 +84,7 @@ func (p *process) stop() error {
 		return nil
 	}
 	p.once.Do(func() {
-		p.stopErr = terminateProcessTree(p.cmd, p.done, p.cancel)
+		p.stopErr = p.tree.terminate(p.done, p.cancel)
 	})
 	return p.stopErr
 }

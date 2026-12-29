@@ -24,7 +24,8 @@ func TestProcessTreeHelper(t *testing.T) {
 	ignoreTerm := os.Getenv("GO_SVN_PROC_IGNORE_TERM") == "1"
 	pidFile := os.Getenv("GO_SVN_PROC_PID_FILE")
 
-	if role == "worker" {
+	switch role {
+	case "worker":
 		if ignoreTerm {
 			signal.Ignore(syscall.SIGTERM)
 		} else {
@@ -42,10 +43,7 @@ func TestProcessTreeHelper(t *testing.T) {
 		_, _ = f.WriteString(strconv.Itoa(os.Getpid()) + "\n")
 		_ = f.Close()
 		time.Sleep(30 * time.Second)
-		return
-	}
-
-	if role == "reaper" {
+	case "reaper":
 		if err := enableChildSubreaper(); err != nil {
 			t.Fatalf("enableChildSubreaper: %v", err)
 		}
@@ -54,10 +52,17 @@ func TestProcessTreeHelper(t *testing.T) {
 			t.Fatal(err)
 		}
 		verifyForcedKillEscalation(t, exe, pidFile, true)
-		return
-	}
-
-	if role == "master" {
+	case "master":
+		var sigTerm chan os.Signal
+		if ignoreTerm {
+			signal.Ignore(syscall.SIGTERM)
+		} else {
+			// Install SIGTERM handling before spawning workers so stop() can
+			// never hit the default signal disposition right after workers
+			// publish their PIDs.
+			sigTerm = make(chan os.Signal, 1)
+			signal.Notify(sigTerm, syscall.SIGTERM)
+		}
 		exe, err := os.Executable()
 		if err != nil {
 			t.Fatal(err)
@@ -75,13 +80,10 @@ func TestProcessTreeHelper(t *testing.T) {
 			workers = append(workers, cmd)
 		}
 		if ignoreTerm {
-			signal.Ignore(syscall.SIGTERM)
 			time.Sleep(30 * time.Second)
 			return
 		}
-		ch := make(chan os.Signal, 1)
-		signal.Notify(ch, syscall.SIGTERM)
-		<-ch
+		<-sigTerm
 		// Reap every worker child before exiting (matching Apache httpd's
 		// graceful MPM shutdown) so tests do not rely on PID 1 reaping orphans.
 		for _, w := range workers {
@@ -167,13 +169,7 @@ func verifyForcedKillEscalation(t *testing.T, exe, pidFile string, reapDescendan
 			defer close(reapDone)
 			<-proc.done
 			for _, pid := range workerPIDs {
-				var ws syscall.WaitStatus
-				for {
-					_, wErr := syscall.Wait4(pid, &ws, 0, nil)
-					if !errors.Is(wErr, syscall.EINTR) {
-						break
-					}
-				}
+				reapAdoptedProcess(pid)
 			}
 		}()
 	}
