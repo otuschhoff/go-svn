@@ -59,6 +59,21 @@ func readSingleRevRepo(t *testing.T, r *repos.Repository) {
 	}
 }
 
+func countIdlePooledRepos() int {
+	idle := 0
+	for i := range sharedRepos {
+		sh := &sharedRepos[i]
+		sh.mu.Lock()
+		for _, e := range sh.entries {
+			if e.leases == 0 {
+				idle++
+			}
+		}
+		sh.mu.Unlock()
+	}
+	return idle
+}
+
 func TestRepoPoolProcessWideBudgetAndEMFILEReclamation(t *testing.T) {
 	evictAllIdleAcrossShards()
 	t.Cleanup(func() { evictAllIdleAcrossShards() })
@@ -89,7 +104,7 @@ func TestRepoPoolProcessWideBudgetAndEMFILEReclamation(t *testing.T) {
 		}
 	}
 
-	if int(totalPooledRepos.Load()) == 0 {
+	if countIdlePooledRepos() == 0 {
 		t.Fatal("expected idle repositories in pool before EMFILE injection")
 	}
 
@@ -107,8 +122,8 @@ func TestRepoPoolProcessWideBudgetAndEMFILEReclamation(t *testing.T) {
 			if attempts == 1 {
 				return nil, fmt.Errorf("open root: %w", syscall.EMFILE)
 			}
-			if got := totalPooledRepos.Load(); got != 0 {
-				t.Errorf("totalPooledRepos before retry = %d, want 0 after EMFILE reclamation", got)
+			if got := countIdlePooledRepos(); got != 0 {
+				t.Errorf("idle pooled repos before retry = %d, want 0 after EMFILE reclamation", got)
 			}
 			return repos.OpenWithOptions(callCtx, absDir, opts)
 		},
@@ -127,8 +142,8 @@ func TestRepoPoolProcessWideBudgetAndEMFILEReclamation(t *testing.T) {
 		t.Fatal(err)
 	}
 	CloseIdleRepositories()
-	if got := totalPooledRepos.Load(); got != 0 {
-		t.Fatalf("totalPooledRepos after CloseIdleRepositories = %d, want 0", got)
+	if got := countIdlePooledRepos(); got != 0 {
+		t.Fatalf("idle pooled repos after CloseIdleRepositories = %d, want 0", got)
 	}
 }
 

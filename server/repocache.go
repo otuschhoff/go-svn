@@ -251,7 +251,7 @@ func openPooledRepositoryWith(
 
 func trimPoolToBudget(startIdx, maxAllowed int) {
 	for int(totalPooledRepos.Load()) > maxAllowed {
-		if !evictOneIdleAcrossShards(startIdx) {
+		if !evictOneIdleAcrossShards(startIdx) && !unlinkOneLeasedAcrossShards(startIdx) {
 			return
 		}
 	}
@@ -300,6 +300,24 @@ func evictOneIdleAcrossShards(startIdx int) bool {
 			_ = victim.Close()
 			return true
 		}
+	}
+	return false
+}
+
+func unlinkOneLeasedAcrossShards(startIdx int) bool {
+	for offset := range repoPoolShardCount {
+		sh := &sharedRepos[(startIdx+offset)%repoPoolShardCount]
+		sh.mu.Lock()
+		if len(sh.entries) > 0 {
+			if r := sh.removeEntryLocked(len(sh.entries) - 1); r != nil {
+				sh.mu.Unlock()
+				_ = r.Close()
+				return true
+			}
+			sh.mu.Unlock()
+			return true
+		}
+		sh.mu.Unlock()
 	}
 	return false
 }
