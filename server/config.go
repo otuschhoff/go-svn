@@ -49,6 +49,7 @@ type RepoConfig struct {
 const (
 	maxConfigFileBytes     = 16 << 20
 	maxConfigPoolEntries   = 64
+	maxInRepoAuthzEntries  = 256
 	maxConfigLeaderRetries = 2
 	minPooledConfigBytes   = 8 << 10
 	maxPooledConfigBytes   = 256 << 10
@@ -314,11 +315,19 @@ func (p *configPool[T]) get(ctx context.Context, file, groups configData, parse 
 	return val, err
 }
 
+type inRepoAuthzKey struct {
+	repoPath string
+	uuid     string
+	rev      svn.Revnum
+	relPath  string
+}
+
 //nolint:gochecknoglobals // process-wide parsed configuration, password, and authz LRU pools
 var (
-	configs   configPool[config.Document]
-	passwords configPool[userdb.DB]
-	rulesets  configPool[authz.Authz]
+	configs        configPool[config.Document]
+	passwords      configPool[userdb.DB]
+	rulesets       configPool[authz.Authz]
+	inRepoRulesets flightlru.Shard[inRepoAuthzKey, *authz.Authz]
 )
 
 // LoadRepoConfig loads configFile (--config-file) or the repository's optional
@@ -512,13 +521,21 @@ func readAccessFile(ctx context.Context, loc *Location, name string) (configData
 }
 
 // LoadAuthzFile loads and parses an authz file from disk or a repository-relative
-// "^/" path at revision, reusing the shared SHA-256-keyed parse cache.
+// "^/" path at revision, reusing a two-level cache:
+//  1. For "^/" paths, a (repoPath, UUID, rev, relPath) flightlru shard skips
+//     FSFS root opens, decompression, and SHA-256 hashing on unchanged revisions
+//     (matching libsvn_repos/authz.c).
+//  2. On revision advances or disk files, the SHA-256-keyed rulesets cache
+//     avoids re-parsing unchanged authz content.
 func LoadAuthzFile(ctx context.Context, repo *repos.Repository, revision svn.Revnum, file string) (*authz.Authz, error) {
 	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	rules, err := readAuthzSource(ctx, repo, revision, file)
+	if name, ok := strings.CutPrefix(file, repoRelativePrefix); ok {
+		return loadInRepoAuthzFile(ctx, repo, revision, name)
+	}
+	rules, err := diskConfig(ctx, file)
 	if err != nil {
 		return nil, err
 	}
@@ -526,6 +543,63 @@ func LoadAuthzFile(ctx context.Context, repo *repos.Repository, revision svn.Rev
 	return rulesets.get(ctx, rules, configData{}, func() (*authz.Authz, error) {
 		return authz.Parse(bytes.NewReader(rules.data), nil)
 	})
+}
+
+func loadInRepoAuthzFile(ctx context.Context, repo *repos.Repository, revision svn.Revnum, name string) (*authz.Authz, error) {
+	if repo == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if !validRepoRelpath(name) {
+		return nil, svn.ErrBadFilename
+	}
+	rev := revision
+	if !rev.IsValid() {
+		var err error
+		rev, err = repo.Youngest(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	uuid, err := repo.UUID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	key := inRepoAuthzKey{
+		repoPath: repo.Path(),
+		uuid:     uuid,
+		rev:      rev,
+		relPath:  name,
+	}
+	if cached, ok := inRepoRulesets.Get(key); ok {
+		return cached, nil
+	}
+	loadAndParse := func() (*authz.Authz, error) {
+		rules, rErr := readInRepoAuthzData(ctx, repo, rev, name)
+		if rErr != nil {
+			return nil, rErr
+		}
+		defer rules.release()
+		return rulesets.get(ctx, rules, configData{}, func() (*authz.Authz, error) {
+			return authz.Parse(bytes.NewReader(rules.data), nil)
+		})
+	}
+	for range maxConfigLeaderRetries + 1 {
+		val, doErr := inRepoRulesets.DoContext(ctx, key, maxInRepoAuthzEntries, func() (*authz.Authz, int, error) {
+			parsed, pErr := loadAndParse()
+			if pErr != nil || parsed == nil {
+				return parsed, 0, pErr
+			}
+			return parsed, 1, nil
+		})
+		if doErr == nil || ctx.Err() != nil || (!errors.Is(doErr, context.Canceled) && !errors.Is(doErr, context.DeadlineExceeded)) {
+			return val, doErr
+		}
+	}
+	val, err := loadAndParse()
+	if err == nil && val != nil {
+		inRepoRulesets.Put(key, val, 1, maxInRepoAuthzEntries)
+	}
+	return val, err
 }
 
 // validRepoRelpath validates an FSFS repository-relative path (after "^/").
@@ -546,17 +620,7 @@ func validRepoRelpath(name string) bool {
 	return true
 }
 
-func readAuthzSource(ctx context.Context, repo *repos.Repository, revision svn.Revnum, file string) (configData, error) {
-	name, ok := strings.CutPrefix(file, repoRelativePrefix)
-	if !ok {
-		return diskConfig(ctx, file)
-	}
-	if repo == nil {
-		return configData{}, svn.ErrIncorrectParams
-	}
-	if !validRepoRelpath(name) {
-		return configData{}, svn.ErrBadFilename
-	}
+func readInRepoAuthzData(ctx context.Context, repo *repos.Repository, revision svn.Revnum, name string) (configData, error) {
 	root, _, err := repo.Root(ctx, revision)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

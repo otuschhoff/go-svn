@@ -173,10 +173,14 @@ graceful draining). Layer A tests that complete compiled binary end-to-end:
   `<Location>` blocks require `mod_access_compat.so` (`access_compat_module`)
   alongside `mod_authz_core.so`; `discoverSuiteHTTPDModules` auto-discovers it
   and skips cleanly when optional modules (such as `mod_dontdothat.so`) are absent.
-- **In-repository `^/authz` on missing repositories (`CVE-2020-17525`):**
+- **In-repository `^/authz` two-level caching & missing repositories (`CVE-2020-17525`):**
   Unauthenticated requests to `/inrepo/<nonexistent>` challenge with `401`, while
   authenticated requests fail closed with `403 Forbidden` without leaking
-  filesystem layout.
+  filesystem layout. For existing repositories, `server.LoadAuthzFile` caches
+  parsed `^/` rules in a `flightlru` shard keyed by `(repoPath, UUID, rev, relPath)`
+  (0 heap allocations and 0 FSFS reads on unchanged `HEAD` revisions, matching
+  `libsvn_repos/authz.c`), backed by the content-SHA-256 `rulesets` cache when
+  `HEAD` advances without modifying the authz file.
 - **Hot-reload coalescing interval:** `gosvn-httpd`'s `fileReloader` checks
   `htpasswd` and `AuthGroupFile` SHA-256 digests at most once every `2s`
   (`passwordReloadInterval`); live-rotation tests advance past `2.15s` before
