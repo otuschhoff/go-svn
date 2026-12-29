@@ -76,7 +76,7 @@ func TestCompileDualDaemonConfigsAllModesAndRedirects(t *testing.T) {
 		"SSLEngine On",
 		"SVNAdvertiseV2Protocol Off",
 		"SVNAllowBulkUpdates Off",
-		"<LimitExcept GET PROPFIND OPTIONS REPORT>",
+		"Require valid-user",
 		"SVNPath " + directiveQuote(filepath.Join(apacheRepos, "basic")),
 		"SVNListParentPath Off",
 		"SVNListParentPath On",
@@ -129,7 +129,7 @@ func TestCompileDualDaemonConfigsAllModesAndRedirects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileDualDaemonConfigs(single repo): %v", err)
 	}
-	if !strings.Contains(singleArtifacts.ApacheConfig, "SVNPath ") || strings.Contains(singleArtifacts.ApacheConfig, "<LimitExcept") {
+	if !strings.Contains(singleArtifacts.ApacheConfig, "SVNPath ") || strings.Contains(singleArtifacts.ApacheConfig, "Satisfy Any") {
 		t.Fatalf("unexpected single-repo ApacheConfig:\n%s", singleArtifacts.ApacheConfig)
 	}
 	joinedArgs := strings.Join(singleArtifacts.GoArgs, " ")

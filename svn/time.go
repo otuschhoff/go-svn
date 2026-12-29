@@ -105,8 +105,13 @@ func parseMicroseconds(frac string) (int, bool) {
 }
 
 // parseCanonicalDate parses "YYYY-MM-DDTHH:MM:SS.f..fZ" (1..6 fractional digits)
-// with zero heap allocations.
+// with zero heap allocations. Matching Apache libsvn_subr/time.c:145-169
+// (svn_time_from_cstring), scanning stops at the terminating 'Z' so repository
+// dump fixtures carrying a trailing newline after 'Z' parse cleanly.
 func parseCanonicalDate(value string) (time.Time, bool) {
+	if z := strings.IndexByte(value, 'Z'); z >= 0 {
+		value = value[:z+1]
+	}
 	if len(value) < minCanonicalDateBytes || len(value) > maxCanonicalDateBytes {
 		return time.Time{}, false
 	}

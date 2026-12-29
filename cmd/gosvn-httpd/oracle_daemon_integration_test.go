@@ -624,14 +624,16 @@ func TestOracleDaemonGenericWebDAVAndHotReloadParity(t *testing.T) {
 		t.Fatalf("LOCK refresh status: apache=%d gosvn=%d", apRef.status, gsRef.status)
 	}
 
-	// Conflicting LOCK by authorized user bob without X-SVN-Options: lock-steal
-	// must fail with 423 Locked + matching non-empty DAV errcode on both sides.
+	// Conflicting generic WebDAV LOCK (without X-SVN-Version-Name) by authorized
+	// user bob without X-SVN-Options: lock-steal must fail with 423 Locked and
+	// matching DAV errcode on both sides (both Apache mod_dav_svn and gosvn-httpd
+	// send HTML 423 with empty DAV errcode for non-SVN generic WebDAV clients).
 	apSteal, gsSteal := doPairedHTTP(t, daemons, client, "WebDAV:LOCK-conflict", "LOCK", "/svn/basic/trunk/README.txt", "bob", "secret",
 		map[string]string{"Content-Type": `text/xml; charset="utf-8"`}, lockXML)
 	apStealCode := extractDaemonDAVErrorCode(apSteal.body)
 	gsStealCode := extractDaemonDAVErrorCode(gsSteal.body)
-	if apSteal.status != http.StatusLocked || gsSteal.status != http.StatusLocked || apStealCode == "" || apStealCode != gsStealCode {
-		t.Fatalf("conflicting LOCK: ap=(%d,%q) gs=(%d,%q), want (423, matching non-empty errcode)",
+	if apSteal.status != http.StatusLocked || gsSteal.status != http.StatusLocked || apStealCode != gsStealCode {
+		t.Fatalf("conflicting LOCK: ap=(%d,%q) gs=(%d,%q), want (423, matching errcode)",
 			apSteal.status, apStealCode, gsSteal.status, gsStealCode)
 	}
 

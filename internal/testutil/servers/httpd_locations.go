@@ -722,12 +722,13 @@ func writeApacheCLIAuthDirectives(b *strings.Builder, passwdPath, realm string, 
 		b.WriteString("  Require all granted\n")
 		return
 	}
-	fmt.Fprintf(b, "  AuthType Basic\n  AuthName %s\n  AuthUserFile %s\n", directiveQuote(realm), directiveQuote(passwdPath))
-	if requireUser {
-		b.WriteString("  Require valid-user\n")
-		return
+	fmt.Fprintf(b, "  AuthType Basic\n  AuthName %s\n  AuthUserFile %s\n  Require valid-user\n", directiveQuote(realm), directiveQuote(passwdPath))
+	// Without --require-user, gosvn-httpd allows anonymous reads on readable paths
+	// and converts anonymous authz 403 denials into 401 Basic challenges (matching
+	// Apache mod_authz_svn mixed mode: Require valid-user + Satisfy Any).
+	if !requireUser {
+		b.WriteString("  Satisfy Any\n")
 	}
-	b.WriteString("  <LimitExcept GET PROPFIND OPTIONS REPORT>\n    Require valid-user\n  </LimitExcept>\n")
 }
 
 func writeApacheLocationBlock(

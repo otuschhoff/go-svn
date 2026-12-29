@@ -621,6 +621,37 @@ func normalizeAndValidateRunConfig(cfg *RunConfig) error {
 	if strings.TrimSpace(cfg.ServerBin) == "" || strings.TrimSpace(cfg.CmdlineDir) == "" || strings.TrimSpace(cfg.WorkDir) == "" {
 		return errors.New("server-bin, cmdline-dir, and work-dir are required")
 	}
+	if err := normalizeRunConfigPaths(cfg); err != nil {
+		return err
+	}
+	if cfg.HTTPDVersion == "" {
+		cfg.HTTPDVersion = DefaultHTTPDVersion
+	}
+	if cfg.Mode == "httpd" {
+		if cfg.ListenAddr == "" {
+			cfg.ListenAddr = "127.0.0.1:18080"
+		}
+		if len(cfg.Suites) == 0 {
+			cfg.Suites = DefaultHTTPDSuites()
+		}
+		if cfg.Label == "" {
+			cfg.Label = fmt.Sprintf("gosvn-httpd (disable-v2=%t)", cfg.DisableV2)
+		}
+		return nil
+	}
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = "127.0.0.1:13690"
+	}
+	if len(cfg.Suites) == 0 {
+		cfg.Suites = DefaultSVNServeSuites()
+	}
+	if cfg.Label == "" {
+		cfg.Label = "gosvnserve (svn://)"
+	}
+	return nil
+}
+
+func normalizeRunConfigPaths(cfg *RunConfig) error {
 	absCmdline, err := filepath.Abs(cfg.CmdlineDir)
 	if err != nil {
 		return fmt.Errorf("abs cmdline-dir: %w", err)
@@ -646,30 +677,6 @@ func normalizeAndValidateRunConfig(cfg *RunConfig) error {
 			return fmt.Errorf("abs python: %w", pyErr)
 		}
 		cfg.PythonBin = absPy
-	}
-	if cfg.HTTPDVersion == "" {
-		cfg.HTTPDVersion = DefaultHTTPDVersion
-	}
-	if cfg.Mode == "httpd" {
-		if cfg.ListenAddr == "" {
-			cfg.ListenAddr = "127.0.0.1:18080"
-		}
-		if len(cfg.Suites) == 0 {
-			cfg.Suites = DefaultHTTPDSuites()
-		}
-		if cfg.Label == "" {
-			cfg.Label = fmt.Sprintf("gosvn-httpd (disable-v2=%t)", cfg.DisableV2)
-		}
-		return nil
-	}
-	if cfg.ListenAddr == "" {
-		cfg.ListenAddr = "127.0.0.1:13690"
-	}
-	if len(cfg.Suites) == 0 {
-		cfg.Suites = DefaultSVNServeSuites()
-	}
-	if cfg.Label == "" {
-		cfg.Label = "gosvnserve (svn://)"
 	}
 	return nil
 }
