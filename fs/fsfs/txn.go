@@ -134,19 +134,45 @@ func (filesystem *FS) beginSequencedTxn(ctx context.Context, base svn.Revnum) (*
 		if parseErr != nil || sequence < 0 || sequence == math.MaxInt64 {
 			return svn.NewError(svn.ErrFSCorrupt, "invalid transaction sequence")
 		}
-		name := strconv.FormatInt(int64(base), 10) + "-" + strconv.FormatInt(sequence, txnSequenceBase)
-		transaction = &Transaction{filesystem: filesystem, name: name, base: base, batchReps: true}
-		if createErr := transaction.create(ctx); createErr != nil {
-			return createErr
+		var next int64
+		var allocErr error
+		transaction, next, allocErr = filesystem.allocateSequencedTxn(ctx, base, sequence)
+		if allocErr != nil {
+			return allocErr
 		}
-		nextSeq := []byte(strconv.FormatInt(sequence+1, txnSequenceBase) + "\n")
-		if writeErr := writeFileAtomic(currentPath, nextSeq, txnFileMode); writeErr != nil {
+		nextSeq := []byte(strconv.FormatInt(next, txnSequenceBase) + "\n")
+		if writeErr := replaceFileAtomicWith(currentPath, nextSeq, txnFileMode, false, nil); writeErr != nil {
 			_ = transaction.remove()
 			return writeErr
 		}
 		return nil
 	})
 	return transaction, err
+}
+
+// allocateSequencedTxn creates <base>-<seq>.txn, self-healing past any orphaned
+// transaction directories left behind if an unclean power loss occurred before
+// an unsynced db/txn-current update reached disk.
+func (filesystem *FS) allocateSequencedTxn(ctx context.Context, base svn.Revnum, sequence int64) (*Transaction, int64, error) {
+	for range maxLegacyTxnSuffix {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		if sequence > math.MaxInt64-1 {
+			return nil, 0, svn.NewError(svn.ErrFSCorrupt, "invalid transaction sequence")
+		}
+		name := strconv.FormatInt(int64(base), 10) + "-" + strconv.FormatInt(sequence, txnSequenceBase)
+		t := &Transaction{filesystem: filesystem, name: name, base: base, batchReps: true}
+		err := t.create(ctx)
+		if err == nil {
+			return t, sequence + 1, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, 0, err
+		}
+		sequence++
+	}
+	return nil, 0, svn.ErrIOUniqueNamesExhausted
 }
 
 // Name returns the unique FSFS transaction identifier.
@@ -238,7 +264,7 @@ func (transaction *Transaction) Abort(ctx context.Context) error {
 	if transaction == nil || transaction.filesystem == nil {
 		return nil
 	}
-	defer func() { _ = transaction.filesystem.closeRepCacheHandle() }()
+	defer func() { _ = transaction.filesystem.releaseIdleRepCache() }()
 	if err := transaction.withLock(withoutCancel(ctx), transaction.removeData); err != nil {
 		return err
 	}
@@ -282,9 +308,14 @@ func (transaction *Transaction) create(ctx context.Context) error {
 		return dirErr
 	}
 	properties := svn.Props{svnprops.Date: []byte(svn.FormatDate(time.Now().UTC()))}
-	if propErr := writeTxnHash(transaction.path("props"), properties); propErr != nil {
+	var propBuf bytes.Buffer
+	if propErr := hashfile.Write(&propBuf, properties); propErr != nil {
 		_ = transaction.remove()
 		return propErr
+	}
+	if propErr := os.WriteFile(transaction.path("props"), propBuf.Bytes(), txnFileMode); propErr != nil {
+		_ = transaction.remove()
+		return fmt.Errorf("write initial txn props: %w", propErr)
 	}
 	if initErr := transaction.writeInitialFiles(node); initErr != nil {
 		_ = transaction.remove()

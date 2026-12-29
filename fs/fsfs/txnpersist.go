@@ -11,11 +11,24 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
+)
+
+const maxPooledTxnHashCap = 64 << 10
+
+//nolint:gochecknoglobals // reusable encoding buffer pool and monotonic temp suffix for writeTxnHash
+var (
+	txnHashBufPool = sync.Pool{
+		New: func() any { return new(bytes.Buffer) },
+	}
+	txnHashTmpSeq atomic.Uint64
 )
 
 const (
@@ -282,11 +295,44 @@ func (t *Transaction) writeItemIdx(next int64) error {
 	return nil
 }
 
+// writeTxnHash atomically replaces an uncommitted transaction hashfile without
+// fsync (transaction.c:1214). Callers hold the exclusive per-transaction
+// protorev-lock, so a deterministic "<name>.tmp" staging path avoids crypto/rand,
+// pre-Stat, Chmod, and post-rename ENOENT Remove syscalls.
 func writeTxnHash(name string, values svn.Props) error {
-	var data bytes.Buffer
-	if err := hashfile.Write(&data, values); err != nil {
+	buf, _ := txnHashBufPool.Get().(*bytes.Buffer)
+	if buf == nil {
+		buf = new(bytes.Buffer)
+	}
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= maxPooledTxnHashCap {
+			buf.Reset()
+			txnHashBufPool.Put(buf)
+		}
+	}()
+	if err := hashfile.Write(buf, values); err != nil {
 		return err
 	}
-	// transaction.c:1214: txn state needs atomic replacement, not durability.
-	return replaceFileAtomicWith(name, data.Bytes(), txnFileMode, false, nil)
+	var suffix [16]byte
+	tmpName := name + ".t" + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), 36))
+	f, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, txnFileMode) //nolint:gosec // repository-internal txn staging file
+	if err != nil {
+		return fmt.Errorf("open txn temp %s: %w", tmpName, err)
+	}
+	_, writeErr := f.Write(buf.Bytes())
+	closeErr := f.Close()
+	if writeErr != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("write txn temp %s: %w", tmpName, writeErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("close txn temp %s: %w", tmpName, closeErr)
+	}
+	if err := svnio.Rename(tmpName, name); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("replace txn hash %s: %w", name, err)
+	}
+	return nil
 }

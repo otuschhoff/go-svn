@@ -12,11 +12,24 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const emptySHA1Hex = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+const (
+	emptySHA1Hex       = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+	repCompareChunkLen = 32 << 10
+)
+
+type repCompareScratch struct {
+	a, b [repCompareChunkLen]byte
+}
+
+//nolint:gochecknoglobals // reusable 64 KiB buffer pair avoiding heap escape in compareRepContents
+var repComparePool = sync.Pool{
+	New: func() any { return new(repCompareScratch) },
+}
 
 func ensureRepCacheFile(dir, path string) error {
 	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
@@ -96,13 +109,19 @@ func (fs *FS) openRepCache(ctx context.Context) error {
  hash TEXT NOT NULL PRIMARY KEY, revision INTEGER NOT NULL, offset INTEGER NOT NULL,
  size INTEGER NOT NULL, expanded_size INTEGER NOT NULL)`+suffix)
 	}
-	var lookup *sql.Stmt
+	var lookup, insert *sql.Stmt
 	if err == nil {
 		lookup, err = db.PrepareContext(ctx, `SELECT revision,offset,size,expanded_size FROM rep_cache WHERE hash=?`)
+	}
+	if err == nil {
+		insert, err = db.PrepareContext(ctx, `INSERT OR IGNORE INTO rep_cache (hash,revision,offset,size,expanded_size) VALUES (?,?,?,?,?)`)
 	}
 	if err != nil {
 		if lookup != nil {
 			_ = lookup.Close()
+		}
+		if insert != nil {
+			_ = insert.Close()
 		}
 		if closeErr := db.Close(); closeErr != nil {
 			err = errors.Join(err, closeErr)
@@ -111,6 +130,7 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 	}
 	fs.cache = db
 	fs.cacheLookup = lookup
+	fs.cacheInsert = insert
 	// Older FS callers have no Close method in their interface.
 	fs.cacheCleanup = runtime.AddCleanup(fs, func(db *sql.DB) { _ = db.Close() }, db)
 	return nil
@@ -132,6 +152,13 @@ func (fs *FS) Close() error {
 	return fs.closeRepCache()
 }
 
+func (fs *FS) releaseIdleRepCache() error {
+	if fs == nil || fs.keepRepCacheOpen {
+		return nil
+	}
+	return fs.closeRepCacheHandle()
+}
+
 func (fs *FS) closeRepCacheHandle() error {
 	if fs == nil {
 		return nil
@@ -145,6 +172,10 @@ func (fs *FS) closeRepCache() error {
 	if fs.cacheLookup != nil {
 		_ = fs.cacheLookup.Close()
 		fs.cacheLookup = nil
+	}
+	if fs.cacheInsert != nil {
+		_ = fs.cacheInsert.Close()
+		fs.cacheInsert = nil
 	}
 	if fs.cache == nil {
 		return nil
@@ -180,10 +211,7 @@ func (t *Transaction) cacheReps(ctx context.Context, reps []*Representation) (er
 			err = errors.Join(err, rollback, fs.closeRepCache())
 		}
 	}()
-	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO rep_cache (hash,revision,offset,size,expanded_size) VALUES (?,?,?,?,?)`)
-	if err != nil {
-		return fmt.Errorf("prepare representation cache insert: %w", err)
-	}
+	stmt := tx.StmtContext(ctx, fs.cacheInsert)
 	defer func() {
 		if closeErr := stmt.Close(); closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("close representation cache insert: %w", closeErr))
@@ -259,7 +287,7 @@ func (t *Transaction) lookupRepCache(ctx context.Context, hash string, propertie
 		err = fs.cacheLookup.QueryRowContext(ctx, hash).Scan(&r.Revision, &r.Item, &r.Length, &r.ExpandedSize)
 	}
 	// Property lookups always run inside Commit, even on a resumed txn.
-	if !t.batchReps && !properties {
+	if !t.batchReps && !properties && !fs.keepRepCacheOpen {
 		_ = fs.closeRepCache()
 	}
 	fs.cacheMu.Unlock()
@@ -290,21 +318,25 @@ func (t *Transaction) lookupRepCache(ctx context.Context, hash string, propertie
 func compareRepContents(ctx context.Context, previous, current io.Reader, left int64, hash string) error {
 	// Compare fulltexts, not just digests: a corrupt cache or a SHA1 collision
 	// must never turn into a noderev pointing at different contents.
-	var a, b [32768]byte
+	scratch, _ := repComparePool.Get().(*repCompareScratch)
+	if scratch == nil {
+		scratch = new(repCompareScratch)
+	}
+	defer repComparePool.Put(scratch)
 	for {
-		size := min(int64(len(a)), left)
+		size := min(int64(len(scratch.a)), left)
 		if size == 0 {
 			size = 1
 		}
-		_, e := io.ReadFull(previous, a[:size])
-		_, f := io.ReadFull(current, b[:size])
+		_, e := io.ReadFull(previous, scratch.a[:size])
+		_, f := io.ReadFull(current, scratch.b[:size])
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if left == 0 && e == io.EOF && f == io.EOF {
 			return nil
 		}
-		if left == 0 || e != nil || f != nil || !bytes.Equal(a[:size], b[:size]) {
+		if left == 0 || e != nil || f != nil || !bytes.Equal(scratch.a[:size], scratch.b[:size]) {
 			return svn.NewError(svn.ErrFSAmbiguousChecksumRep, "SHA1 "+hash+" matches but contents differ")
 		}
 		left -= size

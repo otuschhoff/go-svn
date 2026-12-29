@@ -31,20 +31,22 @@ const (
 
 // FS is a handle to an FSFS repository and its read and representation caches.
 type FS struct {
-	path           string
-	format         Format
-	config         Config
-	minUnpackedRev atomic.Int64
-	cacheMu        sync.Mutex
-	cache          *sql.DB
-	cacheLookup    *sql.Stmt
-	cacheCleanup   runtime.Cleanup
-	uuidMu         sync.RWMutex
-	uuid           string
-	instanceID     string
-	repCacheDriver string
-	revFiles       *revFileCache
-	revFileCleanup runtime.Cleanup
+	path             string
+	format           Format
+	config           Config
+	minUnpackedRev   atomic.Int64
+	cacheMu          sync.Mutex
+	cache            *sql.DB
+	cacheLookup      *sql.Stmt
+	cacheInsert      *sql.Stmt
+	cacheCleanup     runtime.Cleanup
+	keepRepCacheOpen bool
+	uuidMu           sync.RWMutex
+	uuid             string
+	instanceID       string
+	repCacheDriver   string
+	revFiles         *revFileCache
+	revFileCleanup   runtime.Cleanup
 	*Cache
 	cachePrefix string
 }
@@ -74,6 +76,12 @@ type OpenOptions struct {
 	// multi-statement ExecContext calls without arguments, WITHOUT ROWID
 	// tables (format 8), and SetMaxOpenConns(1).
 	RepCacheDriver string
+
+	// KeepRepCacheOpen retains the open db/rep-cache.db SQLite handle and its
+	// prepared statements across transactions until Close is called. Callers
+	// that manage deterministic FS.Close lifecycles (such as long-lived server
+	// pools) avoid per-commit SQLite open, PRAGMA, and statement-prepare work.
+	KeepRepCacheOpen bool
 }
 
 func init() {
@@ -248,14 +256,15 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 		cache = NewCache(DefaultCacheConfig())
 	}
 	filesystem := &FS{
-		Cache:          cache,
-		path:           absolute,
-		format:         meta.format,
-		config:         meta.config,
-		uuid:           meta.uuid,
-		instanceID:     meta.instanceID,
-		cachePrefix:    meta.cachePrefix,
-		repCacheDriver: opts.RepCacheDriver,
+		Cache:            cache,
+		path:             absolute,
+		format:           meta.format,
+		config:           meta.config,
+		uuid:             meta.uuid,
+		instanceID:       meta.instanceID,
+		cachePrefix:      meta.cachePrefix,
+		repCacheDriver:   opts.RepCacheDriver,
+		keepRepCacheOpen: opts.KeepRepCacheOpen,
 	}
 	filesystem.minUnpackedRev.Store(minimum)
 	return filesystem, nil
