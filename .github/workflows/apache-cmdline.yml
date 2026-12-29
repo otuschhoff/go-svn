@@ -1,4 +1,4 @@
-name: Apache cmdline suite (gosvn-httpd)
+name: Apache cmdline suite (gosvn-httpd & gosvnserve)
 
 on:
   workflow_dispatch:
@@ -81,10 +81,14 @@ jobs:
             --suites="$SUITES"
 
   apache-cmdline-svnserve:
-    name: Apache cmdline vs gosvnserve (svn://)
+    name: Apache cmdline vs gosvnserve (svn://, compression=${{ matrix.compression }})
     if: github.event_name != 'schedule' || github.event.schedule == '0 3 * * 0'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        compression: [5, 0]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -119,17 +123,20 @@ jobs:
         env:
           SVN_TAG: ${{ inputs.svn_tag || '1.15.0' }}
           SUITES: ${{ inputs.suites }}
+          COMPRESSION: ${{ matrix.compression }}
         run: |
           export LD_LIBRARY_PATH="$RUNNER_TEMP/subversion/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           "$RUNNER_TEMP/gosvn-cmdline-runner" \
             --mode=svnserve \
             --server-bin="$RUNNER_TEMP/gosvnserve" \
             --cmdline-dir="$RUNNER_TEMP/subversion/src/subversion/tests/cmdline" \
-            --work-dir="$RUNNER_TEMP/work-svnserve" \
+            --work-dir="$RUNNER_TEMP/work-svnserve-c$COMPRESSION" \
             --listen=127.0.0.1:13690 \
+            --threaded \
+            --compression="$COMPRESSION" \
             --svn-bin="$RUNNER_TEMP/subversion/bin" \
             --svn-tag="$SVN_TAG" \
-            --label="gosvnserve (svn://)" \
+            --label="gosvnserve (svn://, -T -c $COMPRESSION)" \
             --summary-file="$GITHUB_STEP_SUMMARY" \
             --suites="$SUITES"
 

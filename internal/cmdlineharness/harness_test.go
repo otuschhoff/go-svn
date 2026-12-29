@@ -16,6 +16,51 @@ import (
 	"time"
 )
 
+func TestPrepareSVNServeFixtureMatchesSvnserveautocheckLayout(t *testing.T) {
+	t.Parallel()
+	if _, err := PrepareSVNServeFixture("", t.TempDir()); err == nil {
+		t.Fatal("expected empty workDir to fail")
+	}
+	if err := (*SVNServeFixture)(nil).ResetSharedAuthz(); err == nil {
+		t.Fatal("expected nil SVNServeFixture.ResetSharedAuthz to fail")
+	}
+	if _, err := (*SVNServeFixture)(nil).GosvnserveArgs("127.0.0.1:13690", false, -1); err == nil {
+		t.Fatal("expected nil SVNServeFixture.GosvnserveArgs to fail")
+	}
+
+	fix, err := PrepareSVNServeFixture(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatalf("PrepareSVNServeFixture: %v", err)
+	}
+	// Dirty shared authz and verify ResetSharedAuthz restores permissive rules.
+	if err = os.WriteFile(fix.SharedAuthzPath, []byte("[/]\n* =\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = fix.ResetSharedAuthz(); err != nil {
+		t.Fatal(err)
+	}
+	authzRaw, err := os.ReadFile(fix.SharedAuthzPath)
+	if err != nil || string(authzRaw) != defaultAuthzRules {
+		t.Fatalf("ResetSharedAuthz = (%q, %v), want %q", authzRaw, err, defaultAuthzRules)
+	}
+
+	args, err := fix.GosvnserveArgs("127.0.0.1:13690", true, 0)
+	if err != nil {
+		t.Fatalf("GosvnserveArgs: %v", err)
+	}
+	for _, want := range []string{"-d", "--foreground", "-T", "-c", "0", "--pid-file", fix.PIDPath, "--log-file", fix.LogPath} {
+		if !slices.Contains(args, want) {
+			t.Errorf("GosvnserveArgs missing %q: %v", want, args)
+		}
+	}
+	if _, err = fix.GosvnserveArgs("bad-addr", false, -1); err == nil {
+		t.Fatal("expected bad listen address error")
+	}
+	if _, err = fix.GosvnserveArgs("127.0.0.1:13690", false, 10); err == nil {
+		t.Fatal("expected out-of-range compression error")
+	}
+}
+
 func TestPrepareHTTPDFixtureMatchesDavautocheckLayout(t *testing.T) {
 	t.Parallel()
 	if _, err := PrepareHTTPDFixture("", t.TempDir()); err == nil {
@@ -96,8 +141,13 @@ func TestSuiteClassificationBuildArgsAndParsing(t *testing.T) {
 		t.Fatalf("ParseSuites = %v", got)
 	}
 
-	if len(DefaultHTTPDSuites()) < 30 || len(DefaultSVNServeSuites()) < 20 {
-		t.Fatalf("unexpected default suite counts: httpd=%d svnserve=%d", len(DefaultHTTPDSuites()), len(DefaultSVNServeSuites()))
+	if len(DefaultHTTPDSuites()) != 32 || len(DefaultSVNServeSuites()) != 28 {
+		t.Fatalf("unexpected default suite counts: httpd=%d svnserve=%d (want 32 and 28)", len(DefaultHTTPDSuites()), len(DefaultSVNServeSuites()))
+	}
+	for _, wantSvnserve := range []string{"lock_tests.py", "merge_tests.py", "relocate_tests.py"} {
+		if !slices.Contains(DefaultSVNServeSuites(), wantSvnserve) {
+			t.Errorf("DefaultSVNServeSuites missing %q", wantSvnserve)
+		}
 	}
 	for _, s := range DefaultSVNServeSuites() {
 		if IsDAVOnlySuite(s) {
@@ -230,6 +280,10 @@ func main() {
 	flag.StringVar(&host, "listen-host", "127.0.0.1", "")
 	flag.StringVar(&port, "listen-port", "0", "")
 	flag.StringVar(&root, "r", ".", "")
+	flag.String("pid-file", "", "")
+	flag.String("log-file", "", "")
+	flag.Bool("T", false, "")
+	flag.Int("c", 5, "")
 	flag.Parse()
 	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
 	if err != nil { os.Exit(1) }
@@ -264,6 +318,8 @@ func main() {
 		CmdlineDir:  cmdlineDir,
 		WorkDir:     workDir,
 		ListenAddr:  addr,
+		Threaded:    true,
+		Compression: 0,
 		PythonBin:   mockPy,
 		SVNTag:      "1.15.0",
 		SummaryFile: summaryPath,

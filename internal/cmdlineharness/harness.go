@@ -75,12 +75,14 @@ func DefaultHTTPDSuites() []string {
 }
 
 // DefaultSVNServeSuites returns the verified Apache Subversion 1.15.0 cmdline
-// test suites exercised against gosvnserve (svn://).
+// test suites exercised against gosvnserve (svn://) — all 28 non-DAV suites
+// matching DefaultHTTPDSuites() minus the 4 HTTP/WebDAV-only suites.
 func DefaultSVNServeSuites() []string {
 	return []string{
 		"basic_tests.py",
 		"commit_tests.py",
 		"update_tests.py",
+		"lock_tests.py",
 		"prop_tests.py",
 		"log_tests.py",
 		"copy_tests.py",
@@ -95,11 +97,13 @@ func DefaultSVNServeSuites() []string {
 		"mergeinfo_tests.py",
 		"merge_reintegrate_tests.py",
 		"merge_automatic_tests.py",
+		"merge_tests.py",
 		"blame_tests.py",
 		"externals_tests.py",
 		"svnmucc_tests.py",
 		"svnsync_tests.py",
 		"svnrdump_tests.py",
+		"relocate_tests.py",
 		"depth_tests.py",
 		"move_tests.py",
 		"special_tests.py",
@@ -181,6 +185,102 @@ type jsonRedirect struct {
 type jsonConfig struct {
 	Locations []jsonLocation `json:"Locations"`
 	Redirects []jsonRedirect `json:"Redirects"`
+}
+
+// SVNServeFixture holds the generated svnserveautocheck.sh-compatible
+// filesystem paths for running Apache Subversion's cmdline test suite against
+// gosvnserve.
+type SVNServeFixture struct {
+	WorkDir         string
+	CmdlineDir      string
+	RepositoriesDir string
+	LocalTmpDir     string
+	SharedAuthzPath string
+	PIDPath         string
+	LogPath         string
+}
+
+// ResetSharedAuthz restores svn-test-work/authz to permissive default rules so
+// serial authz suites never pollute subsequent suites.
+func (f *SVNServeFixture) ResetSharedAuthz() error {
+	if f == nil || f.SharedAuthzPath == "" {
+		return errors.New("nil SVNServeFixture or empty SharedAuthzPath")
+	}
+	if err := os.MkdirAll(filepath.Dir(f.SharedAuthzPath), 0o755); err != nil { //nolint:gosec // test workdir
+		return fmt.Errorf("create authz parent dir: %w", err)
+	}
+	if err := os.WriteFile(f.SharedAuthzPath, []byte(defaultAuthzRules), 0o600); err != nil {
+		return fmt.Errorf("write shared authz: %w", err)
+	}
+	return nil
+}
+
+// GosvnserveArgs returns the CLI flags launching gosvnserve with
+// svnserveautocheck.sh:172-186 parity (-d --foreground -r <cmdlineDir>
+// --listen-host --listen-port --pid-file --log-file plus optional -T and -c).
+func (f *SVNServeFixture) GosvnserveArgs(listenAddr string, threaded bool, compressionLevel int) ([]string, error) {
+	if f == nil {
+		return nil, errors.New("nil SVNServeFixture")
+	}
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid svnserve listen address %q: %w", listenAddr, err)
+	}
+	if compressionLevel > 9 {
+		return nil, fmt.Errorf("invalid svnserve compression level %d (want -1 or 0..9)", compressionLevel)
+	}
+	args := []string{
+		"-d", "--foreground",
+		"-r", f.CmdlineDir,
+		"--listen-host", host,
+		"--listen-port", port,
+		"--pid-file", f.PIDPath,
+		"--log-file", f.LogPath,
+	}
+	if threaded {
+		args = append(args, "-T")
+	}
+	if compressionLevel >= 0 {
+		args = append(args, "-c", strconv.Itoa(compressionLevel))
+	}
+	return args, nil
+}
+
+// PrepareSVNServeFixture materializes the svn-test-work directory tree, shared
+// authz file, and PID/log paths matching Apache Subversion 1.15.0
+// svnserveautocheck.sh.
+func PrepareSVNServeFixture(workDir, cmdlineDir string) (*SVNServeFixture, error) {
+	if strings.TrimSpace(workDir) == "" || strings.TrimSpace(cmdlineDir) == "" {
+		return nil, errors.New("workDir and cmdlineDir must not be empty")
+	}
+	absWork, err := filepath.Abs(workDir)
+	if err != nil {
+		return nil, fmt.Errorf("abs workDir: %w", err)
+	}
+	absCmdline, err := filepath.Abs(cmdlineDir)
+	if err != nil {
+		return nil, fmt.Errorf("abs cmdlineDir: %w", err)
+	}
+	reposDir := filepath.Join(absCmdline, "svn-test-work", "repositories")
+	localTmp := filepath.Join(absCmdline, "svn-test-work", "local_tmp")
+	for _, dir := range []string{absWork, reposDir, localTmp} {
+		if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil { //nolint:gosec // test fixture directories
+			return nil, fmt.Errorf("mkdir %s: %w", dir, mkErr)
+		}
+	}
+	fix := &SVNServeFixture{
+		WorkDir:         absWork,
+		CmdlineDir:      absCmdline,
+		RepositoriesDir: reposDir,
+		LocalTmpDir:     localTmp,
+		SharedAuthzPath: filepath.Join(absCmdline, "svn-test-work", "authz"),
+		PIDPath:         filepath.Join(absWork, "gosvnserve.pid"),
+		LogPath:         filepath.Join(absWork, "gosvnserve.log"),
+	}
+	if err = fix.ResetSharedAuthz(); err != nil {
+		return nil, err
+	}
+	return fix, nil
 }
 
 // HTTPDFixture holds the generated davautocheck.sh-compatible filesystem paths
@@ -535,6 +635,8 @@ type RunConfig struct {
 	WorkDir      string
 	ListenAddr   string
 	DisableV2    bool
+	Threaded     bool
+	Compression  int // -1 uses daemon default; 0..9 passes -c <level> to gosvnserve
 	HTTPDVersion string
 	SVNBinDir    string
 	PythonBin    string
@@ -558,7 +660,7 @@ func Execute(ctx context.Context, cfg RunConfig, stdout, stderr io.Writer) ([]Su
 		return nil, err
 	}
 
-	daemon, baseURL, fix, err := startTargetDaemon(ctx, cfg)
+	daemon, baseURL, resetAuthz, err := startTargetDaemon(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -569,7 +671,7 @@ func Execute(ctx context.Context, cfg RunConfig, stdout, stderr io.Writer) ([]Su
 	var failedSuites []string
 
 	for _, suite := range cfg.Suites {
-		metric, err := executeSuiteStep(ctx, cfg, baseURL, fix, suite, stdout, stderr)
+		metric, err := executeSuiteStep(ctx, cfg, baseURL, resetAuthz, suite, stdout, stderr)
 		if err != nil {
 			return metrics, err
 		}
@@ -591,19 +693,19 @@ func Execute(ctx context.Context, cfg RunConfig, stdout, stderr io.Writer) ([]Su
 	return metrics, nil
 }
 
-func executeSuiteStep(ctx context.Context, cfg RunConfig, baseURL string, fix *HTTPDFixture, suite string, stdout, stderr io.Writer) (SuiteRunMetric, error) {
+func executeSuiteStep(ctx context.Context, cfg RunConfig, baseURL string, resetAuthz func() error, suite string, stdout, stderr io.Writer) (SuiteRunMetric, error) {
 	if cfg.Mode == "svnserve" && IsDAVOnlySuite(suite) {
 		return SuiteRunMetric{Suite: filepath.Base(suite), Skipped: true}, nil
 	}
-	if fix != nil && IsSerialAuthzSuite(suite) {
-		if resetErr := fix.ResetSharedAuthz(); resetErr != nil {
+	if resetAuthz != nil && IsSerialAuthzSuite(suite) {
+		if resetErr := resetAuthz(); resetErr != nil {
 			return SuiteRunMetric{}, resetErr
 		}
 	}
 	fmt.Fprintf(stdout, "=== Running %s against %s (%s) ===\n", suite, cfg.Label, baseURL)
 	metric, rawOut := runSingleSuite(ctx, cfg, baseURL, suite)
-	if fix != nil && IsSerialAuthzSuite(suite) {
-		_ = fix.ResetSharedAuthz()
+	if resetAuthz != nil && IsSerialAuthzSuite(suite) {
+		_ = resetAuthz()
 	}
 	fmt.Fprintf(stdout, "--> %s: pass=%d xfail=%d skip=%d fail=%d dur=%s (%.2f tests/s)\n",
 		metric.Suite, metric.Pass, metric.XFail, metric.Skip, metric.Fail+metric.XPass,
@@ -638,6 +740,9 @@ func normalizeAndValidateRunConfig(cfg *RunConfig) error {
 			cfg.Label = fmt.Sprintf("gosvn-httpd (disable-v2=%t)", cfg.DisableV2)
 		}
 		return nil
+	}
+	if cfg.Compression < -1 || cfg.Compression > 9 {
+		return fmt.Errorf("invalid compression %d (want -1 or 0..9)", cfg.Compression)
 	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:13690"
@@ -739,7 +844,7 @@ func (d *runningDaemon) stop() {
 	d.cancel()
 }
 
-func startTargetDaemon(ctx context.Context, cfg RunConfig) (*runningDaemon, string, *HTTPDFixture, error) {
+func startTargetDaemon(ctx context.Context, cfg RunConfig) (*runningDaemon, string, func() error, error) {
 	if cfg.Mode == "httpd" {
 		fix, err := PrepareHTTPDFixture(cfg.WorkDir, cfg.CmdlineDir)
 		if err != nil {
@@ -755,23 +860,18 @@ func startTargetDaemon(ctx context.Context, cfg RunConfig) (*runningDaemon, stri
 			d.stop()
 			return nil, "", nil, fmt.Errorf("gosvn-httpd readiness failed: %w\n%s", waitErr, logs)
 		}
-		return d, baseURL, fix, nil
+		return d, baseURL, fix.ResetSharedAuthz, nil
 	}
 
-	absCmdline, err := filepath.Abs(cfg.CmdlineDir)
+	svnFix, err := PrepareSVNServeFixture(cfg.WorkDir, cfg.CmdlineDir)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("abs cmdlineDir: %w", err)
+		return nil, "", nil, err
 	}
-	for _, sub := range []string{"repositories", "local_tmp"} {
-		if mkErr := os.MkdirAll(filepath.Join(absCmdline, "svn-test-work", sub), 0o755); mkErr != nil { //nolint:gosec // test workdir
-			return nil, "", nil, fmt.Errorf("mkdir %s: %w", sub, mkErr)
-		}
-	}
-	host, port, err := net.SplitHostPort(cfg.ListenAddr)
+	args, err := svnFix.GosvnserveArgs(cfg.ListenAddr, cfg.Threaded, cfg.Compression)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("invalid svnserve listen address %q: %w", cfg.ListenAddr, err)
+		return nil, "", nil, err
 	}
-	d, err := spawnDaemon(ctx, cfg.ServerBin, "-d", "--foreground", "--listen-host", host, "--listen-port", port, "-r", absCmdline)
+	d, err := spawnDaemon(ctx, cfg.ServerBin, args...)
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -780,7 +880,7 @@ func startTargetDaemon(ctx context.Context, cfg RunConfig) (*runningDaemon, stri
 		d.stop()
 		return nil, "", nil, fmt.Errorf("gosvnserve readiness failed: %w\n%s", waitErr, logs)
 	}
-	return d, "svn://" + cfg.ListenAddr, nil, nil
+	return d, "svn://" + cfg.ListenAddr, svnFix.ResetSharedAuthz, nil
 }
 
 func spawnDaemon(parent context.Context, bin string, args ...string) (*runningDaemon, error) {

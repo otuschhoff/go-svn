@@ -62,14 +62,18 @@ func (c *connection) unlock(ctx context.Context, params []rasvn.Item) error {
 		err = targetErr
 	}
 	if err != nil {
-		return c.failure(c.lockError(ctx, name, svn.InvalidRevnum, err))
+		return c.failure(c.lockOpError(ctx, name, svn.InvalidRevnum, true, err))
 	}
 	return c.reply("w()", wireSuccess)
 }
 
+func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum, err error) error {
+	return c.lockOpError(ctx, name, rev, false, err)
+}
+
 // libsvn_fs_fs/lock.c and libsvn_fs_util: recover FSFS diagnostics from
 // ralocal's portable errors. Use authorized session reads for extra details.
-func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum, err error) error {
+func (c *connection) lockOpError(ctx context.Context, name string, rev svn.Revnum, unlock bool, err error) error {
 	if isNilInterface(err) {
 		return nil
 	}
@@ -97,8 +101,15 @@ func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum,
 		msg = fmt.Sprintf("Lock failed: newer version of '%s' exists", full)
 	case svn.ErrFSNotFile:
 		return c.notFileError(ctx, name, full, uuid, rev, err)
-	case svn.ErrFSBadLockToken, svn.ErrFSNoSuchLock:
+	case svn.ErrFSBadLockToken:
+		// Preserve E160037 on lock/lock-many (e.g. invalid token emitted by a
+		// pre-lock hook in lock_tests.py #43); only unlock maps bad tokens to E160040.
+		if !unlock {
+			return err
+		}
 		code = svn.ErrFSNoSuchLock
+		msg = fmt.Sprintf("No lock on path '%s' in filesystem '%s'", full, uuid)
+	case svn.ErrFSNoSuchLock:
 		msg = fmt.Sprintf("No lock on path '%s' in filesystem '%s'", full, uuid)
 	case svn.ErrFSPathAlreadyLocked, svn.ErrFSLockOwnerMismatch:
 		return c.lockedError(ctx, name, full, uuid, code, err)
@@ -234,12 +245,12 @@ func (c *connection) lockMany(ctx context.Context, params []rasvn.Item, unlock b
 		if !ok || r.missing(unlock) {
 			r.err = svn.NewError(svn.ErrFSLockOperationFailed, fmt.Sprintf("No result for '%s'.", original))
 		}
-		r.err = c.lockError(ctx, name, targets.revisions[name], r.err)
+		r.err = c.lockOpError(ctx, name, targets.revisions[name], unlock, r.err)
 		if e := c.replyLock(original, r, unlock); e != nil {
 			return e
 		}
 	}
-	return c.done(c.lockError(ctx, "", svn.InvalidRevnum, err))
+	return c.done(c.lockOpError(ctx, "", svn.InvalidRevnum, unlock, err))
 }
 
 func (c *connection) replyLock(name string, r lockResult, unlock bool) error {

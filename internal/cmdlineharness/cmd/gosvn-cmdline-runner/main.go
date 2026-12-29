@@ -35,6 +35,8 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&cfg.WorkDir, "work-dir", "", "working directory for generated auth/locations files")
 	fs.StringVar(&cfg.ListenAddr, "listen", "", "daemon host:port listen address")
 	fs.BoolVar(&cfg.DisableV2, "disable-v2", false, "pass --disable-v2 to gosvn-httpd")
+	fs.BoolVar(&cfg.Threaded, "threaded", false, "pass -T (threaded mode) to gosvnserve")
+	fs.IntVar(&cfg.Compression, "compression", -1, "pass -c <0..9> compression level to gosvnserve (-1 uses default)")
 	fs.StringVar(&cfg.HTTPDVersion, "httpd-version", cmdlineharness.DefaultHTTPDVersion, "Apache httpd version reported to svntest")
 	fs.StringVar(&cfg.SVNBinDir, "svn-bin", "", "directory containing svn/svnadmin/svnsync/svnmucc/svnrdump")
 	fs.StringVar(&cfg.PythonBin, "python", "python3", "Python 3 interpreter")

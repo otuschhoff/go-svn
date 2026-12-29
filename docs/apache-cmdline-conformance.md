@@ -27,8 +27,27 @@ CGO_ENABLED=0 go build -o /tmp/gosvn-cmdline-runner ./internal/cmdlineharness/cm
 ```
 
 Omit `--suites` to run all **32** verified HTTP/WebDAV suites (`gosvn-httpd`) or
-all **25** verified `svn://` suites (`gosvnserve`), or pass a space/comma-separated
+all **28** verified `svn://` suites (`gosvnserve` — every non-DAV suite in the
+32-suite HTTP matrix, including `lock_tests.py`, `merge_tests.py`, and
+`relocate_tests.py`), or pass a space/comma-separated
 list (for example `--suites="dav_tests.py mod_dav_svn_tests.py mod_authz_svn_tests.py redirect_tests.py"`).
+
+To run the `svn://` suite locally against `gosvnserve`:
+
+```sh
+CGO_ENABLED=0 go build -o /tmp/gosvnserve ./cmd/gosvnserve
+
+/tmp/gosvn-cmdline-runner \
+  --mode=svnserve \
+  --server-bin=/tmp/gosvnserve \
+  --cmdline-dir="$CMDLINE_DIR" \
+  --work-dir=/tmp/gosvnserve-cmdline-work \
+  --threaded \
+  --compression=5 \
+  --svn-bin="$SVN_PREFIX/bin" \
+  --svn-tag=1.15.0 \
+  --summary-file=/tmp/cmdline-svnserve-summary.md
+```
 
 ## `davautocheck.sh` Multi-Location Mapping
 
@@ -114,6 +133,18 @@ list (for example `--suites="dav_tests.py mod_dav_svn_tests.py mod_authz_svn_tes
      truncation.
    - Omits `<D:checked-in>` on the root `<S:open-directory>` whenever
      `<S:update-target>` is non-empty.
+8. **`svnserveautocheck.sh` Parity & `E160037` Pre-Lock Token Diagnostic (`lock_tests.py` #43):**
+   - `cmdlineharness.PrepareSVNServeFixture` mirrors `svnserveautocheck.sh:172-186`
+     (`-d --foreground -r <cmdlineDir> --listen-host --listen-port --pid-file --log-file`,
+     plus `-T` threaded mode and `-c` `0`/`5` compression matrix in CI) and
+     resets `svn-test-work/authz` before and after every `IsSerialAuthzSuite`
+     execution.
+   - `server/svnproto/lock.go` (`lockOpError`) preserves `svn.ErrFSBadLockToken`
+     (`E160037` / `W160037`: `lock token URI '...' has bad scheme; expected 'opaquelocktoken'`)
+     during `lock` and `lock-many` (tested by `lock_tests.py` #43
+     `lock_invalid_token`), rewriting `ErrFSBadLockToken` to `ErrFSNoSuchLock`
+     (`E160040`) solely during `unlock` and `unlock-many` (`lock_tests.py` #32
+     `unlock_wrong_token`).
 
 ## Runtime, Latency & Throughput Telemetry
 
