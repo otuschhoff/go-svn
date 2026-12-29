@@ -323,7 +323,7 @@ func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.Nod
 	}
 	ctx = nonNilContext(ctx)
 	return root.transaction.withLock(ctx, func() error {
-		cleaned, parentPath, name, err := splitTxnPath(nodePath)
+		cleaned, parentPath, name, err := splitNewTxnPath(nodePath)
 		if err != nil {
 			return err
 		}
@@ -380,7 +380,11 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 	}
 	ctx = nonNilContext(ctx)
 	return root.transaction.withLock(ctx, func() error {
-		cleaned, parentPath, name, err := splitTxnPath(destinationPath)
+		cleaned, parentPath, name, err := splitNewTxnPath(destinationPath)
+		if err != nil {
+			return err
+		}
+		cleanedSource, err := cleanPath(sourcePath)
 		if err != nil {
 			return err
 		}
@@ -392,16 +396,15 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 		if err != nil {
 			return err
 		}
-		sourceNode, err := sourceRoot.nodeAt(ctx, sourcePath)
+		sourceNode, err := sourceRoot.nodeAt(ctx, cleanedSource)
 		if err != nil {
 			return err
 		}
 		// libsvn_fs_fs/tree.c: copy_helper uses the requested path, not
 		// the last changed path of a descendant shared with an older tree.
-		sourcePath = path.Join("/", sourcePath)
-		copyNode := newTxnNode(sourceRoot, sourcePath, sourceNode)
+		copyNode := newTxnNode(sourceRoot, cleanedSource, sourceNode)
 		copyNode.createdPath = cleaned
-		copyNode.copyFromPath = sourcePath
+		copyNode.copyFromPath = cleanedSource
 		copyNode.copyFromRev = sourceRevision
 		copyNode.baseNode.CopyRootRev, copyNode.baseNode.CopyRootPath = svn.InvalidRevnum, cleaned
 		parent.children[name] = copyNode
@@ -921,6 +924,17 @@ func (root *TxnRoot) pruneDeletedDescendants(change fsapi.PathChange) {
 
 func splitTxnPath(value string) (string, string, string, error) {
 	cleaned, err := cleanPath(value)
+	if err != nil {
+		return "", "", "", err
+	}
+	if cleaned == "/" {
+		return "", "", "", svn.NewError(svn.ErrIncorrectParams, "cannot replace transaction root")
+	}
+	return cleaned, path.Dir(cleaned), path.Base(cleaned), nil
+}
+
+func splitNewTxnPath(value string) (string, string, string, error) {
+	cleaned, err := cleanValidNewPath(value)
 	if err != nil {
 		return "", "", "", err
 	}

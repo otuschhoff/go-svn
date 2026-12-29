@@ -36,6 +36,7 @@ const (
 	p2lTypeMask                = 7
 	p2lItemShift               = 3
 	maxP2LInitialEntries       = 4096
+	p2lIndexMarker             = "P2L-INDEX\n"
 )
 
 type cachedRevFile struct {
@@ -283,12 +284,19 @@ func (file *revisionFile) recordData(ctx context.Context, offset int64) ([]byte,
 	if file.index != nil {
 		end = file.index.footer.l2pOffset
 	}
+	if offset < 0 || offset >= end {
+		return nil, corruptIndex("invalid node-revision offset")
+	}
 	// cached_data.c:487 reads a single node record, not the rest of the revision.
 	for size := initialNodeRecordLen; size <= maxNodeRecordLen; size *= 2 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		data, err := file.readRange(ctx, offset, min(end, offset+size))
+		readEnd := end
+		if size < end-offset {
+			readEnd = offset + size
+		}
+		data, err := file.readRange(ctx, offset, readEnd)
 		if err != nil {
 			return nil, err
 		}
@@ -851,10 +859,10 @@ func verifyMD5Digest(sum []byte, want, name string) error {
 }
 
 func parseP2L(ctx context.Context, index []byte, fileSize int64, first svn.Revnum) ([]p2lEntry, error) {
-	if !bytes.HasPrefix(index, []byte("P2L-INDEX\n")) {
+	if !bytes.HasPrefix(index, []byte(p2lIndexMarker)) {
 		return nil, corruptIndex("missing P2L index marker")
 	}
-	reader := varintReader{data: index[len("P2L-INDEX\n"):]}
+	reader := varintReader{data: index[len(p2lIndexMarker):]}
 	pageSizes, indexedSize, err := reader.readP2LHeader(ctx, fileSize, first)
 	if err != nil {
 		return nil, err

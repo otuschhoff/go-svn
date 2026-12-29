@@ -240,7 +240,7 @@ func (filesystem *FS) prepareLockUnderLock(
 	steal bool,
 	inBatch map[string]*svn.Lock,
 ) (*svn.Lock, string, []string, error) {
-	canonical, err := cleanPath(t.Path)
+	canonical, err := cleanValidNewPath(t.Path)
 	if err != nil {
 		return nil, "", nil, err
 	}
