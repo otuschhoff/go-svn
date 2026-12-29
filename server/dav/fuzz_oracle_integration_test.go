@@ -164,8 +164,14 @@ func TestOracleDifferentialWireFuzzCorpus(t *testing.T) {
 			oracle := startPersistentFuzzOracle(t, label, disableV2)
 			for idx, seed := range seedDifferentialWireCorpora() {
 				spec := decodeFuzzWireSpec(seed)
-				oracle.checkWireSpec(t, spec)
-				_ = idx
+				ap := oracle.sendOne(t, oracle.apacheBase, spec)
+				gs := oracle.sendOne(t, oracle.goBase, spec)
+				oracle.perf.recordPair(ap.Duration, gs.Duration)
+				if err := compareDifferentialWireResponses(spec, ap, gs); err != nil {
+					t.Errorf("seed #%d differential wire mismatch on %s %s: %v\n\nReproducer:\n%s",
+						idx, spec.Method, spec.Path, err,
+						renderCurlReproducer(oracle.apacheBase, oracle.goBase, spec, oracle.user, oracle.pass))
+				}
 			}
 		})
 	}

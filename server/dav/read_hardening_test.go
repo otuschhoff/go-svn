@@ -238,7 +238,9 @@ func TestLowercaseUsernameAndPublicURIZeroAlloc(t *testing.T) {
 		{http.MethodHead, "/revcheck/!svn/bln/99", http.StatusNotFound, ""},
 		{http.MethodOptions, "/revcheck/!svn/bln/0", http.StatusOK, ""},
 		{http.MethodGet, "/revcheck/!svn/rev/0", http.StatusConflict, ""},
-		{http.MethodHead, "/revcheck/!svn/bln/0", http.StatusConflict, ""},
+		{http.MethodHead, "/revcheck/!svn/bln/0", http.StatusOK, ""},
+		{http.MethodHead, "/revcheck/!svn/rev/0", http.StatusOK, ""},
+		{http.MethodHead, "/revcheck/!svn/vcc/default", http.StatusOK, ""},
 	} {
 		w := httptest.NewRecorder()
 		revHandler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, nil))

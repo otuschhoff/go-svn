@@ -546,6 +546,13 @@ func skipEntityTagElement(candidate string) (string, bool) {
 func (q *request) get() error {
 	switch q.kind {
 	case "me", "vcc", "rev", "bln":
+		// Apache mod_dav.c:dav_method_get returns 200 OK after set_headers on
+		// HEAD (r->header_only) before invoking repos.c:deliver (which returns
+		// 409 Conflict on GET for non-regular resources).
+		if q.r.Method == http.MethodHead {
+			q.w.WriteHeader(http.StatusOK)
+			return nil
+		}
 		q.w.WriteHeader(http.StatusConflict)
 		return nil
 	}
