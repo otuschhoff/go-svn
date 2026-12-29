@@ -129,10 +129,10 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 	}
 	sourceOffset := int64(header[0]) //nolint:gosec // bounded by math.MaxInt64 check above
 	sourceLength := int(header[1])   //nolint:gosec // bounded by MaxWindowSize check above
-	// Apache Subversion 1.15.0 subversion/libsvn_delta/svndiff.c:663-669 and
-	// notes/svndiff: non-empty source views must advance monotonically in both
-	// start and end offset, while sview_len == 0 windows (pure literals/target
-	// copies) do not reference the source stream and may carry sview_offset == 0.
+	// Apache Subversion 1.15.0 subversion/libsvn_delta/svndiff.c:663-678 and
+	// notes/svndiff: non-empty source views must not slide backward from the
+	// immediately preceding window's source view, while sview_len == 0 windows
+	// skip the comparison yet still update lastSourceOffset/lastSourceLength.
 	if sourceLength > 0 {
 		lastEnd := decoder.lastSourceOffset + int64(decoder.lastSourceLength)
 		if sourceOffset < decoder.lastSourceOffset || sourceOffset+int64(sourceLength) < lastEnd {
@@ -189,10 +189,8 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 	if err := window.Validate(); err != nil {
 		return nil, err
 	}
-	if sourceLength > 0 {
-		decoder.lastSourceOffset = sourceOffset
-		decoder.lastSourceLength = sourceLength
-	}
+	decoder.lastSourceOffset = sourceOffset
+	decoder.lastSourceLength = sourceLength
 	return window, nil
 }
 

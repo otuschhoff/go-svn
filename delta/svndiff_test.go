@@ -368,11 +368,11 @@ func TestDecoderSourceViewMonotonicityConformity(t *testing.T) {
 		t.Fatalf("after 3 windows = %v, want io.EOF", err)
 	}
 
-	// 2. Invalid: empty-source window must NOT reset the high-water mark and
-	// allow a subsequent non-empty window to slide backwards ([100,150) -> [0,0) -> [80,160)).
-	smuggledBackward := encodeSeq(t,
+	// 2. Valid per svndiff.c:663-678: an empty-source window at [0,0) resets
+	// last_sview to (0,0), so [0,50) -> [0,0) -> [10,40) is accepted by Apache.
+	resetByEmpty := encodeSeq(t,
 		Window{
-			SourceOffset: 100,
+			SourceOffset: 0,
 			SourceLength: 50,
 			TargetLength: 10,
 			Ops:          []Op{{Kind: OpSource, Offset: 0, Length: 10}},
@@ -385,23 +385,60 @@ func TestDecoderSourceViewMonotonicityConformity(t *testing.T) {
 			NewData:      []byte("lit"),
 		},
 		Window{
-			SourceOffset: 80,
-			SourceLength: 80,
+			SourceOffset: 10,
+			SourceLength: 30,
 			TargetLength: 10,
 			Ops:          []Op{{Kind: OpSource, Offset: 0, Length: 10}},
 		},
 	)
-	dec2, err := NewDecoder(bytes.NewReader(smuggledBackward))
+	dec2, err := NewDecoder(bytes.NewReader(resetByEmpty))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err = dec2.NextWindow(); err != nil {
+			t.Fatalf("[0,50)->[0,0)->[10,40) window %d: unexpected error %v", i, err)
+		}
+	}
+	if _, err = dec2.NextWindow(); !errors.Is(err, io.EOF) {
+		t.Fatalf("[0,50)->[0,0)->[10,40) EOF = %v, want io.EOF", err)
+	}
+
+	// 3. Invalid per svndiff.c:663-678: an empty-source window at [100,100)
+	// advances last_sview to (100,0), so [0,10) -> [100,100) -> [50,110) must
+	// fail with ErrSvndiffBackwardView (50 < 100).
+	emptyAdvancesView := encodeSeq(t,
+		Window{
+			SourceOffset: 0,
+			SourceLength: 10,
+			TargetLength: 5,
+			Ops:          []Op{{Kind: OpSource, Offset: 0, Length: 5}},
+		},
+		Window{
+			SourceOffset: 100,
+			SourceLength: 0,
+			TargetLength: 3,
+			Ops:          []Op{{Kind: OpNew, Offset: 0, Length: 3}},
+			NewData:      []byte("lit"),
+		},
+		Window{
+			SourceOffset: 50,
+			SourceLength: 60,
+			TargetLength: 5,
+			Ops:          []Op{{Kind: OpSource, Offset: 0, Length: 5}},
+		},
+	)
+	dec2b, err := NewDecoder(bytes.NewReader(emptyAdvancesView))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if _, err = dec2.NextWindow(); err != nil {
+		if _, err = dec2b.NextWindow(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err = dec2.NextWindow(); !errors.Is(err, svn.ErrSvndiffBackwardView) {
-		t.Fatalf("smuggled backward view = %v, want ErrSvndiffBackwardView", err)
+	if _, err = dec2b.NextWindow(); !errors.Is(err, svn.ErrSvndiffBackwardView) {
+		t.Fatalf("[0,10)->[100,100)->[50,110) = %v, want ErrSvndiffBackwardView", err)
 	}
 
 	// 3. Invalid per svndiff.c:664-665: start advances (10 -> 15) while right
