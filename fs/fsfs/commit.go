@@ -808,7 +808,7 @@ func appendEncodedP2L(dst *bytes.Buffer, revision svn.Revnum, dataSize int64, en
 	lastCompound, lastRevision := int64(0), int64(revision)
 	const maxShiftableItem = math.MaxInt64 >> p2lItemShift
 	for _, entry := range entries {
-		if entry.item < 0 || entry.item > maxShiftableItem || entry.kind > p2lTypeMask {
+		if entry.item < 0 || entry.item > maxShiftableItem || entry.kind > p2lChanges {
 			return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "P2L item number out of range")
 		}
 		// index.c:2043-2063: an item belongs to the page where it ends.

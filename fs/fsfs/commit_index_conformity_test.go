@@ -49,10 +49,12 @@ func TestCommitIndexBoundsZeroDataSizeAndOverflowGuards(t *testing.T) {
 	}}, 1024); !errors.Is(err, svn.ErrFSCorrupt) {
 		t.Fatalf("appendEncodedP2L(item overflow) = %v, want ErrFSCorrupt", err)
 	}
-	if _, err = appendEncodedP2L(&scratch, 1, 10, []p2lEntry{{
-		offset: 0, size: 10, kind: 99, item: 1, revision: 1,
-	}}, 1024); !errors.Is(err, svn.ErrFSCorrupt) {
-		t.Fatalf("appendEncodedP2L(kind > 7) = %v, want ErrFSCorrupt", err)
+	for _, badKind := range []uint64{p2lChanges + 1, 99} {
+		if _, err = appendEncodedP2L(&scratch, 1, 10, []p2lEntry{{
+			offset: 0, size: 10, kind: badKind, item: 1, revision: 1,
+		}}, 1024); !errors.Is(err, svn.ErrFSCorrupt) {
+			t.Fatalf("appendEncodedP2L(kind=%d) = %v, want ErrFSCorrupt", badKind, err)
+		}
 	}
 
 	// 3. permanentIDPart guards invalid base-36 and uint64 addition overflow on legacy start != 0.
