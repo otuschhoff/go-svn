@@ -127,7 +127,12 @@ gh workflow run conformance.yml -f svn_version=1.15.0
 It downloads and SHA-512 verifies the official Apache Subversion tarball,
 compiles `svn`/`svnadmin`/`svnserve`/`svnsync`/`mod_dav_svn`/`mod_authz_svn`,
 caches the prefix, exports `SVN_SRC` for upstream `svnsync_tests_data`, and
-runs both `TestCLIParityWithSVN` and the full `-tags integration` suite.
+runs both `TestCLIParityWithSVN` and the full `-tags integration` suite. When
+Docker fallback containers (`GOSVN_DOCKER=1`, `testdata/docker/compose.yaml`)
+are used across parallel package test binaries, `servers.StartDockerServers`
+publishes `"127.0.0.1:0:<containerPort>"` and resolves kernel-assigned ports
+via `docker compose port` so image build latency never introduces a host-port
+TOCTOU collision.
 
 ### 3. Performance Benchmark Methodology
 

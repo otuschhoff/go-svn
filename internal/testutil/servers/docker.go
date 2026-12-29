@@ -3,7 +3,9 @@ package servers
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net"
@@ -120,14 +122,6 @@ func startDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 	if output, err := exec.Command(docker, "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil { //nolint:gosec // Runs the docker client selected for the tests.
 		t.Skipf("Docker daemon is unavailable: %v: %s", err, output)
 	}
-	_, svnPort, err := reserveAddress("127.0.0.1")
-	if err != nil {
-		t.Fatalf("reserve Docker svnserve port: %v", err)
-	}
-	_, httpPort, err := reserveAddress("127.0.0.1")
-	if err != nil {
-		t.Fatalf("reserve Docker httpd port: %v", err)
-	}
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o755); err != nil { //nolint:gosec // Docker bind-mount fixture directory must be world-traversable
 		t.Fatal(err)
@@ -153,21 +147,19 @@ func startDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 		authzFile = "/run/go-svn/options/authz"
 	}
 	write("dav.conf", []byte(davDirectives(options.DisableV2, authzFile)+access))
-	project := "gosvn-" + strconv.Itoa(os.Getpid()) + "-" + svnPort
+	// Bind host port 0 ("127.0.0.1:0:<containerPort>") so Docker allocates
+	// ephemeral loopback ports atomically at container start rather than
+	// racing a closed reserveAddress socket across a multi-second image build.
+	project := fmt.Sprintf("gosvn-%d-%s", os.Getpid(), strings.ToLower(rand.Text()))
 	environment := append(os.Environ(),
 		"GOSVN_REPOS_ROOT="+repositoriesRoot,
-		"GOSVN_SVNSERVE_PORT="+svnPort,
-		"GOSVN_HTTPD_PORT="+httpPort,
+		"GOSVN_SVNSERVE_PORT=0",
+		"GOSVN_HTTPD_PORT=0",
 		"GOSVN_HTTPD_OPTIONS="+dir,
 		"GOSVN_USERNAME="+options.Username,
 		"GOSVN_PASSWORD="+options.Password,
 	)
 	composeArgs := []string{"compose", "-f", composePath, "-p", project}
-	up := exec.Command(docker, append(composeArgs, "up", "-d", "--build")...) //nolint:gosec // Runs the docker client selected for the tests.
-	up.Env = environment
-	if output, err := up.CombinedOutput(); err != nil {
-		t.Fatalf("start Docker integration servers: %v:\n%s", err, output)
-	}
 
 	closeServers := func() {
 		// Make any subdirectories created by container www-data (such as
@@ -189,14 +181,32 @@ func startDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 		return string(composeOutput) + string(apacheOutput)
 	}
 	servers := &DockerServers{
-		SvnURL:   "svn://127.0.0.1:" + svnPort + "/",
-		HTTPURL:  scheme + "://127.0.0.1:" + httpPort + "/svn/",
 		Username: options.Username,
 		Password: options.Password,
 		close:    closeServers,
 		output:   serverOutput,
 	}
 	t.Cleanup(servers.Close)
+
+	up := exec.Command(docker, append(composeArgs, "up", "-d", "--build")...) //nolint:gosec // Runs the docker client selected for the tests.
+	up.Env = environment
+	if output, err := up.CombinedOutput(); err != nil {
+		servers.Close()
+		t.Fatalf("start Docker integration servers: %v:\n%s", err, output)
+	}
+
+	svnPort, err := queryComposePublishedPort(docker, composeArgs, environment, "svnserve", "3690")
+	if err != nil {
+		servers.Close()
+		t.Fatalf("discover Docker svnserve port: %v", err)
+	}
+	httpPort, err := queryComposePublishedPort(docker, composeArgs, environment, "httpd", "8080")
+	if err != nil {
+		servers.Close()
+		t.Fatalf("discover Docker httpd port: %v", err)
+	}
+	servers.SvnURL = "svn://127.0.0.1:" + svnPort + "/"
+	servers.HTTPURL = scheme + "://127.0.0.1:" + httpPort + "/svn/"
 
 	ctx, cancel := context.WithTimeout(context.Background(), options.StartupTimeout)
 	defer cancel()
@@ -209,6 +219,35 @@ func startDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 		t.Fatalf("wait for Docker httpd: %v", err)
 	}
 	return servers
+}
+
+func queryComposePublishedPort(docker string, composeArgs, env []string, service, containerPort string) (string, error) {
+	cmd := exec.Command(docker, append(composeArgs, "port", service, containerPort)...) //nolint:gosec // Runs the docker client selected for the tests.
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("docker compose port %s %s: %w (%s)", service, containerPort, err, strings.TrimSpace(string(out)))
+	}
+	return parseComposePublishedPort(string(out))
+}
+
+func parseComposePublishedPort(raw string) (string, error) {
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		_, portStr, err := net.SplitHostPort(line)
+		if err != nil {
+			return "", fmt.Errorf("parse published endpoint %q: %w", line, err)
+		}
+		n, err := strconv.Atoi(portStr)
+		if err != nil || n <= 0 || n > 65535 {
+			return "", fmt.Errorf("invalid published port %q in %q", portStr, line)
+		}
+		return portStr, nil
+	}
+	return "", errors.New("empty docker compose port output")
 }
 
 // Output returns the container logs collected so far.
