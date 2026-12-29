@@ -10,7 +10,6 @@ import (
 	"math"
 	"os"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -39,10 +38,48 @@ const (
 	protoL2PItemOffset           = 8
 )
 
-var (
-	txnName = regexp.MustCompile(`^[0-9]+-[0-9a-z]+$`)
-	txnPart = regexp.MustCompile(`^(_[0-9a-z]+|[0-9a-z]+(-[0-9]+)?)$`)
-)
+// validTxnName matches ^[0-9]+-[0-9a-z]+$ without regex overhead.
+func validTxnName(s string) bool {
+	revPart, seqPart, ok := strings.Cut(s, "-")
+	return ok && isASCIIDigits(revPart) && isLowerBase36(seqPart)
+}
+
+// validTxnPart matches ^(_[0-9a-z]+|[0-9a-z]+(-[0-9]+)?)$ without regex overhead.
+func validTxnPart(s string) bool {
+	if after, ok := strings.CutPrefix(s, "_"); ok {
+		return isLowerBase36(after)
+	}
+	head, tail, hasDash := strings.Cut(s, "-")
+	if !hasDash {
+		return isLowerBase36(head)
+	}
+	return isLowerBase36(head) && isASCIIDigits(tail)
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerBase36(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'z') {
+			return false
+		}
+	}
+	return true
+}
 
 func readTxnFile(op, filePath string, limit int64) ([]byte, error) {
 	data, err := readBoundedFile(filePath, limit)
@@ -65,7 +102,7 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !txnName.MatchString(name) {
+	if !validTxnName(name) {
 		return nil, svn.ErrFSMalformedTxnID
 	}
 	t := &Transaction{filesystem: f, name: name, changes: make(map[string]fs.PathChange)}
@@ -76,7 +113,7 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("inspect transaction directory: %w", err)
 	}
-	if f.format.Number < 3 {
+	if f.format.Number < legacyTxnFormatCutoff {
 		t.legacyChanges, err = os.Stat(t.path("changes"))
 		if err != nil {
 			return nil, fmt.Errorf("identify legacy transaction changes: %w", err)
@@ -114,7 +151,7 @@ func (t *Transaction) checkFresh() error {
 }
 
 func (t *Transaction) load(ctx context.Context) error {
-	root, err := t.readMutable(ID{Node: "0", Copy: "0", Revision: -1})
+	root, err := t.readMutable(ID{Node: "0", Copy: "0", Revision: svn.InvalidRevnum})
 	if err != nil {
 		return err
 	}
@@ -136,11 +173,16 @@ func (t *Transaction) load(ctx context.Context) error {
 		return svn.ErrFSCorrupt
 	}
 	for i, num := range [...]*int64{&t.nextNode, &t.nextCopy} {
-		*num, err = strconv.ParseInt(ids[i], 36, 64)
-		if err != nil || *num < 0 {
+		if !isLowerBase36(ids[i]) {
+			return svn.ErrFSCorrupt
+		}
+		*num, err = strconv.ParseInt(ids[i], txnSequenceBase, 64)
+		if err != nil || *num < 0 || *num == math.MaxInt64 {
 			return svn.ErrFSCorrupt
 		}
 	}
+	t.persistedNextNode = t.nextNode
+	t.persistedNextCopy = t.nextCopy
 	if err = t.loadIndexes(); err != nil {
 		return err
 	}
@@ -161,10 +203,10 @@ func (t *Transaction) load(ctx context.Context) error {
 func parseNodeID(value, txn string) (ID, error) {
 	if txn != "" && strings.HasSuffix(value, ".t"+txn) {
 		node, copyID, ok := strings.Cut(strings.TrimSuffix(value, ".t"+txn), ".")
-		if !ok || !txnPart.MatchString(node) || !txnPart.MatchString(copyID) {
+		if !ok || !validTxnPart(node) || !validTxnPart(copyID) {
 			return ID{}, svn.ErrFSCorrupt
 		}
-		return ID{Node: node, Copy: copyID, Revision: -1}, nil
+		return ID{Node: node, Copy: copyID, Revision: svn.InvalidRevnum}, nil
 	}
 	return ParseID(value)
 }
@@ -307,7 +349,7 @@ func (t *Transaction) restoreChildren(ctx context.Context, n *txnNode, seen map[
 	n.children = make(map[string]*txnNode, len(entries))
 	n.childrenReady, n.childrenWritten = true, true
 	for name, entry := range entries {
-		if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+		if name == "" || name == "." || name == ".." || strings.IndexByte(name, '/') >= 0 || strings.IndexByte(name, 0) >= 0 {
 			return svn.ErrFSCorrupt
 		}
 		child, err := t.restoreChild(ctx, n, name, entry, seen, depth)
@@ -334,21 +376,23 @@ func (t *Transaction) restoreChild(ctx context.Context, parent *txnNode, name st
 }
 
 func (t *Transaction) readChildren(n *txnNode) (map[string]directoryEntry, error) {
-	f, err := os.Open(t.nodePath(n) + ".children")
+	raw, err := readTxnFile("read transaction directory entries", t.nodePath(n)+".children", maxTxnNodeFileBytes)
 	if err != nil {
-		return nil, fmt.Errorf("open transaction directory entries: %w", err)
+		return nil, err
 	}
-	defer f.Close()
 	// cached_data.c:2603-2634. The initial hash ends at END; incremental K/D records end at EOF.
-	reader := acquireRepBufReader(f)
+	br := bytes.NewReader(raw)
+	reader := acquireRepBufReader(br)
 	defer releaseRepBufReader(reader)
 	values, err := hashfile.Read(reader)
 	if err != nil {
 		return nil, err
 	}
-	values, err = hashfile.ReadIncremental(io.MultiReader(reader, strings.NewReader("END\n")), values)
-	if err != nil {
-		return nil, err
+	if reader.Buffered() > 0 || br.Len() > 0 {
+		values, err = hashfile.ReadIncremental(io.MultiReader(reader, strings.NewReader("END\n")), values)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return directoryValues(values, t.name)
 }

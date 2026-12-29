@@ -75,9 +75,8 @@ func readHeader(ctx context.Context, reader io.ReaderAt, size int64, first svn.R
 	section := io.NewSectionReader(reader, footer.l2pOffset, length)
 	r := acquireRepBufReader(section)
 	defer releaseRepBufReader(r)
-	const marker = "L2P-INDEX\n"
-	var prefix [len(marker)]byte
-	if _, err = io.ReadFull(r, prefix[:]); err != nil || string(prefix[:]) != marker {
+	var prefix [len(l2pIndexMarker)]byte
+	if _, err = io.ReadFull(r, prefix[:]); err != nil || string(prefix[:]) != l2pIndexMarker {
 		return nil, corruptIndex("missing L2P index marker")
 	}
 	start, err := binary.ReadUvarint(r)
@@ -109,7 +108,10 @@ func readHeader(ctx context.Context, reader io.ReaderAt, size int64, first svn.R
 	return h, nil
 }
 
-const maxL2PInitialCap = 4096
+const (
+	l2pIndexMarker   = "L2P-INDEX\n"
+	maxL2PInitialCap = 4096
+)
 
 func readL2PCounts(ctx context.Context, r *bufio.Reader, count, length int64) ([]uint64, error) {
 	revisions, err := binary.ReadUvarint(r)

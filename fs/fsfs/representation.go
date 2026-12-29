@@ -96,7 +96,10 @@ func (filesystem *FS) recordRepBase(rep *Representation, base *Representation) {
 }
 
 func (filesystem *FS) representationBase(ctx context.Context, rep *Representation) (*Representation, error) {
-	if rep != nil && rep.Revision.IsValid() && filesystem.repBases.budget > 0 {
+	if rep == nil {
+		return nil, nil
+	}
+	if rep.Revision.IsValid() && filesystem.repBases.budget > 0 {
 		key := repBaseKey{repo: filesystem.cachePrefix, rev: rep.Revision, item: rep.Item, length: rep.Length}
 		if entry, ok := filesystem.repBases.get(key); ok {
 			if !entry.hasBase {
@@ -115,6 +118,9 @@ func (filesystem *FS) representationBase(ctx context.Context, rep *Representatio
 }
 
 func (filesystem *FS) readRepresentation(ctx context.Context, representation *Representation) (representationHeader, error) {
+	if representation == nil {
+		return representationHeader{}, svn.ErrIncorrectParams
+	}
 	file, err := filesystem.openRevision(ctx, representation.Revision)
 	if err != nil {
 		return representationHeader{}, err
