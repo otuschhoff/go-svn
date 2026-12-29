@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -228,9 +230,10 @@ func TestKeepRepCacheOpenReusesSingleSQLiteConnectionAcrossLifecycle(t *testing.
 }
 
 // TestWriteTxnHashLeavesNoTempArtifacts verifies writeTxnHash replaces target
-// files atomically without leaving stale *.t* staging files behind.
+// files atomically without leaving stale *.t* staging files behind, preserves
+// existing target permissions on replacement, and retries past stale .t<seq>
+// files (including falling back to UUID suffixes when all retries collide).
 func TestWriteTxnHashLeavesNoTempArtifacts(t *testing.T) {
-	t.Parallel()
 	dir := t.TempDir()
 	target := filepath.Join(dir, "props")
 	for i := range 10 {
@@ -248,5 +251,53 @@ func TestWriteTxnHashLeavesNoTempArtifacts(t *testing.T) {
 	}
 	if err = writeTxnHash(filepath.Join(dir, "missing-subdir", "props"), svn.Props{"k": []byte("v")}); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("writeTxnHash(missing parent) = %v, want ErrNotExist", err)
+	}
+
+	// Stale .t<seq> staging files left behind by a prior crashed process must
+	// not cause EEXIST or be clobbered on resumed transaction writes (including
+	// exercising both the retry loop and the UUID fallback after maxTxnTempRetries).
+	nextSeq := txnHashTmpSeq.Load() + 1
+	staleFiles := make([]string, 0, maxTxnTempRetries+2)
+	for i := range maxTxnTempRetries + 2 {
+		stale := target + ".t" + strconv.FormatUint(nextSeq+uint64(i), 36)
+		if err = os.WriteFile(stale, []byte("abandoned"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		staleFiles = append(staleFiles, stale)
+	}
+	if err = writeTxnHash(target, svn.Props{"resumed": []byte("ok")}); err != nil {
+		t.Fatalf("writeTxnHash(with stale .t<seq> collisions): %v", err)
+	}
+	for _, stale := range staleFiles {
+		raw, rErr := os.ReadFile(stale) //nolint:gosec // test temp dir
+		if rErr != nil || string(raw) != "abandoned" {
+			t.Fatalf("stale staging file %s = (%q, %v), want preserved \"abandoned\"", stale, raw, rErr)
+		}
+	}
+}
+
+// TestWriteTxnHashPreservesTargetPerms verifies that replacing a private 0600
+// transaction hashfile preserves its mode rather than widening to 0666 &^ umask.
+func TestWriteTxnHashPreservesTargetPerms(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file mode bits are not enforced on Windows")
+	}
+	target := filepath.Join(t.TempDir(), "props")
+	if err := writeTxnHash(target, svn.Props{"k": []byte("v1")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTxnHash(target, svn.Props{"secret": []byte("private")}); err != nil {
+		t.Fatalf("writeTxnHash(0600 target): %v", err)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPerm := info.Mode().Perm(); gotPerm != 0o600 {
+		t.Fatalf("replaced 0600 target perm = %04o, want 0600", gotPerm)
 	}
 }

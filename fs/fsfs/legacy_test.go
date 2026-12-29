@@ -55,7 +55,7 @@ func TestLegacyAllocation(t *testing.T) {
 	if err := reused.root.MakeDir(ctx, "/new"); err != nil {
 		t.Fatal(err)
 	}
-	if err := replaceFileAtomicWith(current, []byte("2 bad! 1\n"), txnFileMode, true, nil); err != nil {
+	if err := replaceFileAtomicWith(current, []byte("2 bad! 1\n"), txnFileMode, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reused.Commit(ctx, nil, false); !errors.Is(err, svn.ErrFSCorrupt) {

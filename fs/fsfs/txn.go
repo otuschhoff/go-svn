@@ -141,7 +141,11 @@ func (filesystem *FS) beginSequencedTxn(ctx context.Context, base svn.Revnum) (*
 			return allocErr
 		}
 		nextSeq := []byte(strconv.FormatInt(next, txnSequenceBase) + "\n")
-		if writeErr := replaceFileAtomicWith(currentPath, nextSeq, txnFileMode, false, nil); writeErr != nil {
+		// Sync the staging file (flush=true) so power loss can never leave
+		// db/txn-current zero-length or corrupt after rename, while skipping
+		// the separate directory fsync; allocateSequencedTxn self-heals past
+		// any orphaned .txn directories if the rename itself is lost.
+		if writeErr := replaceFileAtomicWith(currentPath, nextSeq, txnFileMode, nil); writeErr != nil {
 			_ = transaction.remove()
 			return writeErr
 		}
@@ -462,13 +466,13 @@ func writeHashAtomic(name string, properties svn.Props) error {
 }
 
 func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
-	if err := replaceFileAtomicWith(name, data, mode, true, nil); err != nil {
+	if err := replaceFileAtomicWith(name, data, mode, nil); err != nil {
 		return err
 	}
 	return syncDirectory(filepath.Dir(name))
 }
 
-func replaceFileAtomicWith(name string, data []byte, mode os.FileMode, flush bool, hooks commitIO) error {
+func replaceFileAtomicWith(name string, data []byte, mode os.FileMode, hooks commitIO) error {
 	syncFn := syncFile
 	renameFn := svnio.Rename
 	if hooks != nil {
@@ -493,7 +497,7 @@ func replaceFileAtomicWith(name string, data []byte, mode os.FileMode, flush boo
 	if err == nil && info != nil {
 		err = temporary.Chmod(info.Mode().Perm())
 	}
-	if err == nil && flush {
+	if err == nil {
 		err = syncFn(temporary)
 	}
 	if closeErr := temporary.Close(); err == nil {

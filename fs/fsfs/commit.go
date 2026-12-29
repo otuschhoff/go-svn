@@ -220,7 +220,7 @@ func (builder *commitBuilder) publish(ctx context.Context, currentPath string, s
 	if err := transaction.writeRevision(ctx, builder.revision, revisionData); err != nil {
 		return err
 	}
-	return replaceFileAtomicWith(currentPath, []byte(current), txnFileMode, true, transaction.io)
+	return replaceFileAtomicWith(currentPath, []byte(current), txnFileMode, transaction.io)
 }
 
 func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revnum, revisionData []byte) error {

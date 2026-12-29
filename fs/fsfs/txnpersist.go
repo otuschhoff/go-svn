@@ -295,10 +295,34 @@ func (t *Transaction) writeItemIdx(next int64) error {
 	return nil
 }
 
+const maxTxnTempRetries = 16
+
+func openTxnHashTemp(name string, createMode os.FileMode) (*os.File, string, error) {
+	var suffix [16]byte
+	for range maxTxnTempRetries {
+		tmpName := name + ".t" + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), 36))
+		f, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode) //nolint:gosec // repository-internal txn staging file
+		if err == nil {
+			return f, tmpName, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, tmpName, fmt.Errorf("open txn temp %s: %w", tmpName, err)
+		}
+	}
+	tmpName := name + ".t" + randomUUID()
+	f, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode) //nolint:gosec // repository-internal txn staging file
+	if err != nil {
+		return nil, tmpName, fmt.Errorf("open txn temp %s: %w", tmpName, err)
+	}
+	return f, tmpName, nil
+}
+
 // writeTxnHash atomically replaces an uncommitted transaction hashfile without
-// fsync (transaction.c:1214). Callers hold the exclusive per-transaction
-// protorev-lock, so a deterministic "<name>.tmp" staging path avoids crypto/rand,
-// pre-Stat, Chmod, and post-rename ENOENT Remove syscalls.
+// fsync (transaction.c:1214). When replacing an existing file it stages with
+// private 0600 permissions and restores the target's mode before renaming so
+// previously private transaction files are never widened by umask; on first
+// creation it retains standard umask permissions. Collisions with stale .t<seq>
+// files left behind by a crashed process retry automatically.
 func writeTxnHash(name string, values svn.Props) error {
 	buf, _ := txnHashBufPool.Get().(*bytes.Buffer)
 	if buf == nil {
@@ -314,17 +338,31 @@ func writeTxnHash(name string, values svn.Props) error {
 	if err := hashfile.Write(buf, values); err != nil {
 		return err
 	}
-	var suffix [16]byte
-	tmpName := name + ".t" + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), 36))
-	f, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, txnFileMode) //nolint:gosec // repository-internal txn staging file
+	info, statErr := os.Stat(name)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat txn hash %s: %w", name, statErr)
+	}
+	createMode := os.FileMode(txnFileMode)
+	if info != nil {
+		createMode = txnTempFileMode
+	}
+	f, tmpName, err := openTxnHashTemp(name, createMode)
 	if err != nil {
-		return fmt.Errorf("open txn temp %s: %w", tmpName, err)
+		return err
 	}
 	_, writeErr := f.Write(buf.Bytes())
+	var chmodErr error
+	if writeErr == nil && info != nil {
+		chmodErr = f.Chmod(info.Mode().Perm())
+	}
 	closeErr := f.Close()
 	if writeErr != nil {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("write txn temp %s: %w", tmpName, writeErr)
+	}
+	if chmodErr != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("chmod txn temp %s: %w", tmpName, chmodErr)
 	}
 	if closeErr != nil {
 		_ = os.Remove(tmpName)
