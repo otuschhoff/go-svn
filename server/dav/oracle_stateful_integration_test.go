@@ -704,11 +704,12 @@ func TestOracleConcurrentCommitAndLockContention(t *testing.T) {
 		return winners, loserCode, loserStderr
 	}
 
-	// Two uncoordinated OS `svn ci` subprocesses can interleave in two valid
+	// Two uncoordinated OS `svn ci` subprocesses can interleave in three valid
 	// ways: (1) both PUTs complete before MERGE, failing at MERGE with top-level
-	// E160024 (SVN_ERR_FS_CONFLICT), or (2) the winner's MERGE completes before
-	// the loser's PUT, failing at PUT with top-level E155011
-	// (SVN_ERR_WC_OUT_OF_DATE) wrapping E160024 in stderr.
+	// E160024 (SVN_ERR_FS_CONFLICT), (2) the winner's MERGE completes before the
+	// loser's PUT against an earlier txn, failing at PUT with E155011 wrapping
+	// E160024, or (3) the loser opens its txn after the winner's MERGE, failing
+	// at PUT with E155011 wrapping E170004 (SVN_ERR_RA_OUT_OF_DATE).
 	apWin, apCode, apStderr := raceCommits(d.apacheURL)
 	goWin, goCode, goStderr := raceCommits(d.goURL)
 	if apWin != 1 || goWin != 1 {
@@ -720,7 +721,9 @@ func TestOracleConcurrentCommitAndLockContention(t *testing.T) {
 		{"apache", apCode, apStderr},
 		{"gosvn-httpd", goCode, goStderr},
 	} {
-		if (side.code != "E155011" && side.code != "E160024") || !strings.Contains(side.stderr, "E160024") {
+		validConflict := side.code == "E160024" ||
+			(side.code == "E155011" && (strings.Contains(side.stderr, "E160024") || strings.Contains(side.stderr, "E170004")))
+		if !validConflict {
 			t.Errorf("%s concurrent loser unexpected error (%s):\n%s", side.name, side.code, side.stderr)
 		}
 	}
@@ -740,7 +743,7 @@ func TestOracleConcurrentCommitAndLockContention(t *testing.T) {
 		openTxn := func() (string, string, string) {
 			resp := d.do(t, baseURL, http.MethodPost, "/!svn/me", http.Header{
 				"Content-Type": {"application/vnd.svn-skel"},
-			}, []byte("( 10:create-txn )"), true)
+			}, []byte("( create-txn )"), true)
 			if resp.status != http.StatusCreated {
 				t.Fatalf("create-txn (%s): status=%d body=%s", baseURL, resp.status, resp.body)
 			}
