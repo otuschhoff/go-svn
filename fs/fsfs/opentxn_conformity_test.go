@@ -154,6 +154,48 @@ func TestOpenTxnNextIDsPersistenceBoundsChildrenNULAndNilRepGuards(t *testing.T)
 	if err = txnDirRoot.WriteFile("node.0.0.children", origChildren, 0o600); err != nil {
 		t.Fatal(err)
 	}
+
+	// Append-only .children logs exceeding maxTxnNodeFileBytes (16 MiB) due to
+	// repeated add/delete churn must still stream and reopen cleanly via OpenTxn
+	// even when the final live directory is small (review comment 5090844582).
+	var churnChunk bytes.Buffer
+	churnVal := "file _0.0.t" + tx.Name()
+	fmt.Fprintf(&churnChunk, "K 9\nchurn.txt\nV %d\n%s\nD 9\nchurn.txt\n", len(churnVal), churnVal)
+	chunk := churnChunk.Bytes()
+	reps := int(maxTxnNodeFileBytes)/len(chunk) + 64
+	fChurn, err := txnDirRoot.OpenFile("node.0.0.children", os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigBuf := bytes.Repeat(chunk, 1024)
+	for full := reps / 1024; full > 0; full-- {
+		if _, wErr := fChurn.Write(bigBuf); wErr != nil {
+			_ = fChurn.Close()
+			t.Fatal(wErr)
+		}
+	}
+	for rem := reps % 1024; rem > 0; rem-- {
+		if _, wErr := fChurn.Write(chunk); wErr != nil {
+			_ = fChurn.Close()
+			t.Fatal(wErr)
+		}
+	}
+	if closeErr := fChurn.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	churnResumed, err := fsys.OpenTxn(ctx, tx.Name())
+	if err != nil {
+		t.Fatalf("OpenTxn(>16 MiB incremental .children churn log) = %v", err)
+	}
+	churnRoot, err := churnResumed.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootEntries, err := churnRoot.DirEntries(ctx, "/")
+	if err != nil || len(rootEntries) != 1 || rootEntries[0].Name != "dir" {
+		t.Fatalf("OpenTxn DirEntries(/) after >16 MiB churn = (%+v, %v), want [dir]", rootEntries, err)
+	}
+
 	_ = txnDirRoot.Close()
 	if err = tx.Abort(ctx); err != nil {
 		t.Fatal(err)

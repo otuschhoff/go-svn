@@ -375,24 +375,41 @@ func (t *Transaction) restoreChild(ctx context.Context, parent *txnNode, name st
 	return t.restoreNode(ctx, parent.base, path.Join(parent.basePath, name), path.Join(parent.createdPath, name), rev, seen, depth)
 }
 
-func (t *Transaction) readChildren(n *txnNode) (map[string]directoryEntry, error) {
-	raw, err := readTxnFile("read transaction directory entries", t.nodePath(n)+".children", maxTxnNodeFileBytes)
+func (t *Transaction) readChildren(n *txnNode) (_ map[string]directoryEntry, err error) {
+	// Stream directly from the open descriptor rather than imposing a whole-file
+	// byte cap: updateChild appends incremental K/D records without compaction,
+	// so a long add/delete history can exceed maxTxnNodeFileBytes while its live
+	// map stays tiny, and hashfile bounds individual key/value record sizes.
+	f, err := os.Open(t.nodePath(n) + ".children")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open transaction directory entries: %w", err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close transaction directory entries: %w", closeErr)
+		}
+	}()
+	info, statErr := f.Stat()
+	if statErr != nil {
+		return nil, fmt.Errorf("stat transaction directory entries: %w", statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, svn.ErrFSCorrupt
 	}
 	// cached_data.c:2603-2634. The initial hash ends at END; incremental K/D records end at EOF.
-	br := bytes.NewReader(raw)
-	reader := acquireRepBufReader(br)
+	reader := acquireRepBufReader(f)
 	defer releaseRepBufReader(reader)
 	values, err := hashfile.Read(reader)
 	if err != nil {
 		return nil, err
 	}
-	if reader.Buffered() > 0 || br.Len() > 0 {
+	if _, peekErr := reader.Peek(1); peekErr == nil {
 		values, err = hashfile.ReadIncremental(io.MultiReader(reader, strings.NewReader("END\n")), values)
 		if err != nil {
 			return nil, err
 		}
+	} else if !errors.Is(peekErr, io.EOF) {
+		return nil, fmt.Errorf("read incremental transaction directory entries: %w", peekErr)
 	}
 	return directoryValues(values, t.name)
 }
