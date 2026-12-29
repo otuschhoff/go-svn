@@ -47,12 +47,19 @@ Apache Subversion releases over the last 5 years span two minor lines:
 `go-svn` intentionally applies stricter bounds and HTTP hardening than stock
 Apache Subversion defaults:
 
-- **Raw `GET`/`HEAD` security headers in `server/dav`:** `gosvn-httpd` emits
-  `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff` on
-  raw file responses to prevent stored-XSS execution when repositories are
-  browsed directly in a web browser. Apache `mod_dav_svn` does not send these
-  headers by default (which appears as a header diff in `TestApacheDAV` when
-  comparing raw HTTP headers verbatim).
+- **Raw `GET`/`HEAD` security & RFC 9110 §9.3.2 `Vary` headers in `server/dav`:**
+  - `gosvn-httpd` emits `Content-Security-Policy: sandbox` and
+    `X-Content-Type-Options: nosniff` on non-SVN raw file `GET`/`HEAD`
+    responses to prevent stored-XSS execution when repositories are browsed
+    directly in a web browser; stock Apache `mod_dav_svn` does not send these
+    headers by default.
+  - On `HEAD` requests for compressible `text/*` files, `gosvn-httpd` preserves
+    `Vary: Accept-Encoding` to match `GET` per RFC 9110 §9.3.2 (preventing HTTP
+    intermediaries from conflating gzip and identity cache keys), whereas
+    Apache `mod_dav` returns `DONE` on `r->header_only` before `mod_deflate`'s
+    body output filter runs and therefore omits `Vary: Accept-Encoding` on
+    `HEAD`. `TestApacheDAV` explicitly asserts both invariants on `gosvn-httpd`
+    before comparing the remaining headers verbatim against Apache `httpd`.
 - **Explicit memory & disk bounds:** Bounded WebDAV XML request/metadata
   decoding (`16 MiB` control/REPORT, `1 MiB` PROPFIND/PROPPATCH), `rasvn`
   wire responses (`128 MiB`), `repos` report spill (`256 MiB`), `repos.Load`

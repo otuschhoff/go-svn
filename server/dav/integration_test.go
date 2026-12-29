@@ -209,6 +209,7 @@ func TestApacheDAV(t *testing.T) {
 						{"PROPFIND", "props/!svn/bc/2/trunk/props.txt", "", "0"},
 						{"PROPFIND", "props/!svn/bc/2/trunk/props.txt", `<D:propfind xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:prop><C:custom:text/></D:prop></D:propfind>`, "0"},
 						{"GET", "binary/trunk/data.bin", "", ""},
+						{"HEAD", "binary/trunk/data.bin", "", ""},
 						{"REPORT", "basic/!svn/bc/3", `<S:get-deleted-rev-report xmlns:S="svn:"><S:path>trunk/run.sh</S:path><S:peg-revision>3</S:peg-revision><S:end-revision>4</S:end-revision></S:get-deleted-rev-report>`, ""},
 						{"REPORT", "basic", `<S:get-locks-report xmlns:S="svn:" depth="infinity"/>`, ""},
 						{"REPORT", "props/!svn/bc/3", `<S:inherited-props-report xmlns:S="svn:"><S:revision>3</S:revision><S:path>trunk/props.txt</S:path></S:inherited-props-report>`, ""},
@@ -248,18 +249,8 @@ func TestApacheDAV(t *testing.T) {
 							for _, label := range labels {
 								want := p.run(t, a.HTTPURL, anonymous, label)
 								got := p.run(t, g.URL+"/svn/", anonymous, label)
-								// gosvn-httpd intentionally adds CSP sandbox + nosniff on raw
-								// GET/HEAD responses (not svndiff delta responses); documented
-								// in docs/conformance.md.
-								if (p.method == "GET" || p.method == "HEAD") && got.status == http.StatusOK && got.headers.Get("Content-Type") != "application/vnd.svn-svndiff" {
-									if got.headers.Get("Content-Security-Policy") != "sandbox" {
-										t.Errorf("Label=%q missing Content-Security-Policy: sandbox on Go response", label)
-									}
-									if got.headers.Get("X-Content-Type-Options") != "nosniff" {
-										t.Errorf("Label=%q missing X-Content-Type-Options: nosniff on Go response", label)
-									}
-									got.headers.Del("Content-Security-Policy")
-									got.headers.Del("X-Content-Type-Options")
+								if err := normalizeIntentionalGoDAVHeaders(p.method, got.status, got.headers, want.headers); err != nil {
+									t.Errorf("Label=%q %v", label, err)
 								}
 								if !reflect.DeepEqual(got, want) {
 									t.Errorf("Label=%q Apache: %+v\nGo: %+v", label, want, got)
