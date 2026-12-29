@@ -97,6 +97,23 @@ list (for example `--suites="dav_tests.py mod_dav_svn_tests.py mod_authz_svn_tes
    unsalted `{SHA}` (`crypto/sha1`), avoiding CodeQL `CWE-328`/`CWE-916`
    findings while remaining natively supported by `gosvn-httpd`'s
    `userdb.HTPasswdFile`.
+7. **HTTPv1 skelta `update-report` switched-target path mapping (`switch_tests.py` #5 & #6):**
+   Under `--disable-v2` (`SVNAdvertiseV2Protocol Off`) or `SVNAllowBulkUpdates Off`,
+   `ra_serf` requests skelta `update-report` responses (`send-all` omitted) and
+   fetches modified files from each item's `<D:checked-in>` version resource URL.
+   Matching `mod_dav_svn/reports/update.c` (`1.15.0` lines 164–235, 431–434,
+   787–806, 977–984), `server/dav/update.go`:
+   - Resolves `<S:entry linkpath="...">` paths relative to `<S:update-target>`
+     (`path.Join(ed.target, i.Text)`), matching `libsvn_repos/reporter.c`'s
+     two-entry anchor + target protocol (`SetPath("")` for the anchor revision
+     followed by `LinkPath("")` for the switched operand) so updating a switched
+     file or directory operand maps the operand — never the anchor root — to
+     `linkpath`.
+   - Walks ancestor prefixes cleanly to `""` so nested descendants inside a
+     switched directory or root link inherit its `linkpath` without `"."`
+     truncation.
+   - Omits `<D:checked-in>` on the root `<S:open-directory>` whenever
+     `<S:update-target>` is non-empty.
 
 ## Runtime, Latency & Throughput Telemetry
 

@@ -59,7 +59,7 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 		return e
 	}
 	ed := &updateEditor{
-		q: q, b: b, meta: meta, rev: rev, src: src, target: target, escapedRoot: escape(q.root),
+		q: q, b: b, meta: meta, rev: rev, dst: src, target: target, escapedRoot: escape(q.root),
 		bulk: x.SendAll == reportValTrue, inline: x.SendAll == reportValTrue || x.get("include-props") == reportValYes,
 	}
 	rp, e := ed.beginReport(ctx, x, base, d)
@@ -112,17 +112,23 @@ func (ed *updateEditor) beginReport(ctx context.Context, x *report, base string,
 		}
 		return q.DoUpdate(ctx, ed.rev, ed.target, d, copyfrom, ignore, ed)
 	}
-	var e error
-	ed.dst, e = q.relative(x.get(reportElemDstPath))
+	dst, e := q.relative(x.get(reportElemDstPath))
 	if e != nil {
 		return nil, e
 	}
 	ed.switched = true
-	dst := base + "/" + uri(ed.dst)
-	if copyfrom {
-		return q.DoSwitch(ctx, ed.rev, ed.target, d, dst, true, ignore, ed)
+	ed.dst = dst
+	if ed.target != "" {
+		// reports/update.c:789-799: split anchor/target switches telescope dst by
+		// dirname while mapping the target subtree itself to dst.
+		ed.dst = strings.TrimPrefix(path.Dir("/"+dst), "/")
+		ed.links = map[string]string{ed.target: dst}
 	}
-	return q.DoDiff(ctx, ed.rev, ed.target, d, ignore, ed.bulk && x.get("text-deltas") != reportValNo, dst, ed)
+	dstURL := base + "/" + uri(dst)
+	if copyfrom {
+		return q.DoSwitch(ctx, ed.rev, ed.target, d, dstURL, true, ignore, ed)
+	}
+	return q.DoDiff(ctx, ed.rev, ed.target, d, ignore, ed.bulk && x.get("text-deltas") != reportValNo, dstURL, ed)
 }
 
 // readReport passes the working copy state described by the request to rp.
@@ -173,20 +179,24 @@ func (ed *updateEditor) reportEntry(ctx context.Context, rp ra.Reporter, base st
 	if !valid(link) || !strings.HasPrefix(link, "/") {
 		return svn.ErrIncorrectParams
 	}
+	if err := rp.LinkPath(ctx, i.Text, base+uri(link), n, dep, empty, token); err != nil {
+		return err
+	}
 	if !ed.switched {
 		if ed.links == nil {
 			ed.links = map[string]string{}
 		}
-		ed.links[i.Text] = strings.TrimPrefix(link, "/")
+		// reports/update.c:977-984: reported entry paths are relative to update-target.
+		ed.links[path.Join(ed.target, i.Text)] = strings.TrimPrefix(link, "/")
 	}
-	return rp.LinkPath(ctx, i.Text, base+uri(link), n, dep, empty, token)
+	return nil
 }
 
 type updateEditor struct {
 	q                      *request
 	b                      *bufio.Writer
 	meta                   *ralocal.UpdateMetaReader
-	src, dst, target       string
+	dst, target            string
 	escapedRoot            string
 	rev                    svn.Revnum
 	bulk, inline, switched bool
@@ -276,31 +286,22 @@ func (ed *updateEditor) writeRevAttr(prefix string, rev svn.Revnum) error {
 
 // repositoryPath maps an edit path to the repository path it shows, following switches and links.
 func (ed *updateEditor) repositoryPath(p string) string {
-	full := path.Join(ed.src, p)
-	if ed.switched && (ed.target == "" || p == ed.target || strings.HasPrefix(p, ed.target+"/")) {
-		full = path.Join(ed.dst, strings.TrimPrefix(p, ed.target))
-	}
-	if ed.switched && ed.target != "" && p == "" {
-		full = path.Dir(ed.dst)
-	}
-	for anchor := p; len(ed.links) > 0; anchor = path.Dir(anchor) {
+	for anchor := p; len(ed.links) > 0; {
 		if link, ok := ed.links[anchor]; ok {
-			full = path.Join(link, strings.TrimPrefix(p, anchor))
+			rel := strings.TrimPrefix(strings.TrimPrefix(p, anchor), "/")
+			return strings.TrimPrefix(path.Join("/", link, rel), "/")
+		}
+		if anchor == "" {
 			break
 		}
-		if anchor == "" || anchor == "." || anchor == "/" {
-			break
+		if anchor = path.Dir(anchor); anchor == "." || anchor == "/" {
+			anchor = ""
 		}
 	}
-	if full == "." {
-		return ""
-	}
-	return full
+	return strings.TrimPrefix(path.Join("/", ed.dst, p), "/")
 }
 
 func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopySource) (*item, error) {
-	q := ed.q
-	full := ed.repositoryPath(p)
 	i := &item{updateEditor: ed, tag: "open-" + kind, added: !n.IsValid()}
 	if i.added {
 		i.tag = "add-" + kind
@@ -308,6 +309,13 @@ func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopyS
 	if err := ed.writeOpenHeader(p, i.tag, i.added, n, copyfrom); err != nil {
 		return nil, err
 	}
+	// reports/update.c:431-434: omit the root directory's checked-in URL when
+	// an explicit update-target was requested.
+	if p == "" && !i.added && ed.target != "" {
+		return i, ed.b.WriteByte('>')
+	}
+	q := ed.q
+	full := ed.repositoryPath(p)
 	wantSHA1 := kind == "file"
 	meta, e := ed.meta.NodeUpdateInfo(q.ctx, full, wantSHA1)
 	created := meta.CreatedRev
