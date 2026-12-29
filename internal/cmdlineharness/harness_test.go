@@ -141,9 +141,9 @@ func TestSuiteClassificationBuildArgsAndParsing(t *testing.T) {
 		t.Fatalf("ParseSuites = %v", got)
 	}
 
-	if len(DefaultHTTPDSuites()) != 50 || len(DefaultSVNServeSuites()) != 46 || len(LocalOnlyUpstreamSuites()) != 12 {
-		t.Fatalf("unexpected suite counts: httpd=%d svnserve=%d local=%d (want 50, 46, 12)",
-			len(DefaultHTTPDSuites()), len(DefaultSVNServeSuites()), len(LocalOnlyUpstreamSuites()))
+	if len(DefaultHTTPDSuites()) != 62 || len(DefaultSVNServeSuites()) != 58 {
+		t.Fatalf("unexpected suite counts: httpd=%d svnserve=%d (want 62, 58)",
+			len(DefaultHTTPDSuites()), len(DefaultSVNServeSuites()))
 	}
 	for _, wantSvnserve := range []string{
 		"lock_tests.py",
@@ -152,6 +152,9 @@ func TestSuiteClassificationBuildArgsAndParsing(t *testing.T) {
 		"store_pristine_tests.py",
 		"merge_tree_conflict_tests.py",
 		"patch_tests.py",
+		"entries_tests.py",
+		"svnauthz_tests.py",
+		"wc_tests.py",
 	} {
 		if !slices.Contains(DefaultSVNServeSuites(), wantSvnserve) {
 			t.Errorf("DefaultSVNServeSuites missing %q", wantSvnserve)
@@ -565,49 +568,28 @@ func TestUpstreamApache1150SuitePartitionIsCompleteAndDisjoint(t *testing.T) {
 
 	httpd := DefaultHTTPDSuites()
 	svnserve := DefaultSVNServeSuites()
-	localOnly := LocalOnlyUpstreamSuites()
 
 	// Verify defensive copies prevent caller mutation of internal tables.
 	httpd[0] = "mutated_tests.py"
 	svnserve[0] = "mutated_tests.py"
-	localOnly[0] = "mutated_tests.py"
 	httpd = DefaultHTTPDSuites()
 	svnserve = DefaultSVNServeSuites()
-	localOnly = LocalOnlyUpstreamSuites()
 
-	seen := make(map[string]string, len(wantUpstream62))
+	seen := make(map[string]struct{}, len(wantUpstream62))
 	for _, s := range httpd {
-		if prev, dup := seen[s]; dup {
-			t.Fatalf("duplicate suite %q in %s and DefaultHTTPDSuites", s, prev)
+		if _, dup := seen[s]; dup {
+			t.Fatalf("duplicate suite %q in DefaultHTTPDSuites", s)
 		}
-		seen[s] = "DefaultHTTPDSuites"
-		if IsLocalOnlyUpstreamSuite(s) {
-			t.Errorf("RA suite %q misclassified as local-only", s)
-		}
+		seen[s] = struct{}{}
 		if IsDAVOnlySuite(s) == slices.Contains(svnserve, s) {
 			t.Errorf("suite %q DAV-only=%v inconsistent with DefaultSVNServeSuites membership", s, IsDAVOnlySuite(s))
 		}
 	}
-	for _, s := range localOnly {
-		if prev, dup := seen[s]; dup {
-			t.Fatalf("suite %q overlaps between %s and LocalOnlyUpstreamSuites", s, prev)
-		}
-		seen[s] = "LocalOnlyUpstreamSuites"
-		if !IsLocalOnlyUpstreamSuite(filepath.Join("/tmp/cmdline", s)) {
-			t.Errorf("IsLocalOnlyUpstreamSuite(%q) = false, want true", s)
-		}
-		if IsDAVOnlySuite(s) {
-			t.Errorf("local-only suite %q misclassified as DAV-only", s)
-		}
-	}
 
-	gotUnion := make([]string, 0, len(seen))
-	for s := range seen {
-		gotUnion = append(gotUnion, s)
-	}
-	slices.Sort(gotUnion)
-	if !slices.Equal(gotUnion, wantUpstream62) {
-		t.Fatalf("62-suite union mismatch:\ngot (%d):  %v\nwant (%d): %v",
-			len(gotUnion), gotUnion, len(wantUpstream62), wantUpstream62)
+	gotSorted := slices.Clone(httpd)
+	slices.Sort(gotSorted)
+	if !slices.Equal(gotSorted, wantUpstream62) {
+		t.Fatalf("62-suite inventory mismatch:\ngot (%d):  %v\nwant (%d): %v",
+			len(gotSorted), gotSorted, len(wantUpstream62), wantUpstream62)
 	}
 }

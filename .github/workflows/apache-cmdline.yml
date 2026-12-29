@@ -8,7 +8,7 @@ on:
         default: 1.15.0
         required: true
       suites:
-        description: Optional space/comma-separated *_tests.py list (empty runs full verified 32-suite httpd / 25-suite svnserve defaults)
+        description: Optional space/comma-separated *_tests.py list (empty runs all 62 httpd / 58 svnserve upstream suites)
         default: ""
         required: false
   schedule:

@@ -17,7 +17,7 @@ runs:
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: ${{ inputs.dest-dir }}
-        key: svn-cmdline-full-${{ runner.os }}-${{ runner.arch }}-${{ inputs.svn-tag }}-v4
+        key: svn-cmdline-full-${{ runner.os }}-${{ runner.arch }}-${{ inputs.svn-tag }}-v5
 
     - name: Build Apache Subversion ${{ inputs.svn-tag }} and cmdline C helpers
       if: steps.cache.outputs.cache-hit != 'true'
@@ -48,11 +48,12 @@ runs:
         make -j"$(nproc)"
         make install
 
-        mkdir -p "$DEST_DIR/src/subversion/tests/libsvn_wc"
+        mkdir -p "$DEST_DIR/src/subversion/tests/libsvn_wc" "$DEST_DIR/src/tools/server-side"
         cp -r subversion/tests/cmdline "$DEST_DIR/src/subversion/tests/"
         CMDLINE_DIR="$DEST_DIR/src/subversion/tests/cmdline"
         WCTEST_DIR="$DEST_DIR/src/subversion/tests/libsvn_wc"
-        # Compile the five standalone C test helpers (svntest/main.py:186-190)
+        TOOLS_DIR="$DEST_DIR/src/tools/server-side"
+        # Compile the standalone C test helpers (svntest/main.py:186-199)
         # directly against the installed $SVN_TAG headers/libraries with an
         # embedded rpath so the cached tree has no libtool build-dir wrappers.
         CFLAGS=(-O2 -I"$DEST_DIR/include/subversion-1" -I/usr/include/apr-1.0 -Isubversion -Isubversion/include)
@@ -62,10 +63,12 @@ runs:
         gcc "${CFLAGS[@]}" subversion/tests/cmdline/atomic-ra-revprop-change.c -o "$CMDLINE_DIR/atomic-ra-revprop-change" "${LDFLAGS[@]}" -lsvn_ra-1 -lsvn_subr-1 -lapr-1
         gcc "${CFLAGS[@]}" subversion/tests/libsvn_wc/wc-lock-tester.c -o "$WCTEST_DIR/wc-lock-tester" "${LDFLAGS[@]}" -lsvn_wc-1 -lsvn_subr-1 -lapr-1
         gcc "${CFLAGS[@]}" subversion/tests/libsvn_wc/wc-incomplete-tester.c -o "$WCTEST_DIR/wc-incomplete-tester" "${LDFLAGS[@]}" -lsvn_wc-1 -lsvn_subr-1 -lapr-1
+        gcc "${CFLAGS[@]}" tools/server-side/svnauthz.c -o "$TOOLS_DIR/svnauthz" "${LDFLAGS[@]}" -lsvn_repos-1 -lsvn_fs-1 -lsvn_subr-1 -lapr-1
+        ln -sf svnauthz "$TOOLS_DIR/svnauthz-validate"
 
     - name: Save Apache Subversion binaries and cmdline helpers before tests run
       if: steps.cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: ${{ inputs.dest-dir }}
-        key: svn-cmdline-full-${{ runner.os }}-${{ runner.arch }}-${{ inputs.svn-tag }}-v4
+        key: svn-cmdline-full-${{ runner.os }}-${{ runner.arch }}-${{ inputs.svn-tag }}-v5

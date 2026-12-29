@@ -26,9 +26,9 @@ CGO_ENABLED=0 go build -o /tmp/gosvn-cmdline-runner ./internal/cmdlineharness/cm
   --summary-file=/tmp/cmdline-summary.md
 ```
 
-Omit `--suites` to run all **50** verified HTTP/WebDAV RA suites (`gosvn-httpd`,
-`1,755` tests per mode across `HTTPv2` and `HTTPv1`) or all **46** verified
-`svn://` RA suites (`gosvnserve`, `1,727` tests per mode across `-c 5` and
+Omit `--suites` to run **all 62** Apache Subversion `1.15.0` `cmdline` suites
+(`gosvn-httpd`, `2,007` tests per mode across `HTTPv2` and `HTTPv1`) or **all
+58** non-DAV suites (`gosvnserve`, `1,979` tests per mode across `-c 5` and
 `-c 0`), or pass a space/comma-separated
 list (for example `--suites="dav_tests.py mod_dav_svn_tests.py mod_authz_svn_tests.py redirect_tests.py"`).
 
@@ -56,7 +56,7 @@ CGO_ENABLED=0 go build -o /tmp/gosvnserve ./cmd/gosvnserve
 
 | `davautocheck.sh` Directive / Mount | `gosvn-httpd` Flag / `--locations` Mapping | Exercised By |
 | --- | --- | --- |
-| `<Location /svn-test-work/repositories>` + `Require valid-user` | `--require-user` + `--location /svn-test-work/repositories=parent:...` | All 50 HTTP suites |
+| `<Location /svn-test-work/repositories>` + `Require valid-user` | `--require-user` + `--location /svn-test-work/repositories=parent:...` | All 62 HTTP suites |
 | `<Location /svn-test-work/local_tmp/{repos,trojan}>` (`SVNPath`) | `--location /svn-test-work/local_tmp/{repos,trojan}=repo:...` | Read-only & Trojan sandboxes |
 | `Alias /nodavroot` | `{"Prefix": "/nodavroot", "Mode": "plain"}` | `dav_tests.py` |
 | `<Location /ddt-test-work/repositories>` (`DontDoThatConfigFile`) | `{"Prefix": "/ddt-test-work/repositories", "Mode": "user", "DenyRecursiveRoot": true}` | `authz_tests.py` #28 |
@@ -95,12 +95,14 @@ CGO_ENABLED=0 go build -o /tmp/gosvnserve ./cmd/gosvnserve
    `svntest/main.py:1738` calls `options.httpd_version.split('.')` inside
    `is_httpd_authz_provider_enabled()` (`@SkipUnless` on `mod_authz_svn_tests.py`
    #8–9 `sallrany`/`sallrall`).
-4. **All five standalone C test helpers (`svntest/main.py:186-190`):**
+4. **All standalone C test & server-side helpers (`svntest/main.py:186-199`):**
    [`.github/actions/build-svn-cmdline-helpers/action.yml`](../.github/actions/build-svn-cmdline-helpers/action.yml)
    compiles `entries-dump`, `lock-helper` (used by `lock_tests.py` #53 expiry
-   tests), `atomic-ra-revprop-change`, `wc-lock-tester`, and
+   tests), `atomic-ra-revprop-change`, `wc-lock-tester`,
    `wc-incomplete-tester` (used by `commit_tests.py` #63, `update_tests.py` #73,
-   `copy_tests.py` #111, and `diff_tests.py` #86–87).
+   `copy_tests.py` #111, and `diff_tests.py` #86–87), and
+   `tools/server-side/svnauthz` + `svnauthz-validate` (used by
+   `svnauthz_tests.py` pre-commit transaction hook tests).
 5. **Exact `1.15.0` wire diagnostics & `SVNAdvertiseV2Protocol Off` semantics:**
    - `repos/reporter.go` (`validateRoot`) emits `libsvn_repos/reporter.c`'s exact
      `E160005` messages (`Target path '<path>' does not exist` and
@@ -146,18 +148,17 @@ CGO_ENABLED=0 go build -o /tmp/gosvnserve ./cmd/gosvnserve
      (`E160040`) solely during `unlock` and `unlock-many` (`lock_tests.py` #32
      `unlock_wrong_token`).
 
-## Complete 62-Suite Upstream Partition (`1.15.0`)
+## Complete 62-Suite Upstream Coverage (`1.15.0`)
 
 Apache Subversion `1.15.0` ships **62** `*_tests.py` files under
-`subversion/tests/cmdline/`, partitioned exhaustively and disjointly by
+`subversion/tests/cmdline/`, and **100% (`62/62`)** are enabled by default in
 `internal/cmdlineharness` (`TestUpstreamApache1150SuitePartitionIsCompleteAndDisjoint`):
 
 | Partition | Suites | Tests / Mode | Exercised By |
 | :--- | ---: | ---: | :--- |
 | **HTTP/WebDAV-only suites** (`dav_tests.py`, `mod_dav_svn_tests.py`, `mod_authz_svn_tests.py`, `redirect_tests.py`) | **4** | `28` | `DefaultHTTPDSuites()` (`HTTPv2` + `HTTPv1`) & `conformance.yml` smoke |
-| **Protocol-agnostic RA suites** (`basic`, `commit`, `update`, `lock`, `prop`, `log`, `copy`, `stat`, `diff`, `switch`, `*authz*`, `iprop`, `merge*`, `blame`, `externals`, `svnmucc`, `svnsync`, `svnrdump`, `relocate`, `depth`, `move`, `special`, `store_pristine`, `checkout`, `export`, `import`, `cat`, `info`, `history`, `merge_tree_conflict`, `tree_conflict`, `resolve`, `revert`, `trans`, `autoprop`, `changelist`, `patch`, `pegrev_parse`, `input_validation`, `schedule`) | **46** | `1,727` | Both `DefaultHTTPDSuites()` (`50` total = `1,755` tests/mode) and `DefaultSVNServeSuites()` (`46` total = `1,727` tests/mode, `-c 5` + `-c 0`) |
-| **Local/admin/offline WC-only suites** (`LocalOnlyUpstreamSuites()`: `entries`, `getopt`, `shelf`, `shelf2`, `svnadmin`, `svnauthz`, `svndumpfilter`, `svnfsfs`, `svnlook`, `svnversion`, `upgrade`, `wc`) | **12** | — | Offline CLI/FSFS/WC utilities that never contact an RA server |
-| **Total upstream `1.15.0` `cmdline` inventory** | **62** | **`6,964` RA test runs / CI dispatch** | `2 × 1,755` (`gosvn-httpd`) + `2 × 1,727` (`gosvnserve`) |
+| **Shared protocol-agnostic suites** (all remaining 58 upstream `*_tests.py` suites, including `store_pristine`, `merge*`, `*authz*`, `svnauthz`, `entries`, `upgrade`, `wc`, `svnlook`, `svnversion`, `svnadmin`, `svndumpfilter`, `svnfsfs`, `shelf*`, `getopt`) | **58** | `1,979` | Both `DefaultHTTPDSuites()` (**`62` total = `2,007` tests/mode**) and `DefaultSVNServeSuites()` (**`58` total = `1,979` tests/mode**, `-c 5` + `-c 0`) |
+| **Total upstream `1.15.0` `cmdline` inventory** | **62 (`100%`)** | **`7,972` test runs / CI dispatch** | `2 × 2,007` (`gosvn-httpd`) + `2 × 1,979` (`gosvnserve`) |
 
 ## Runtime, Latency & Throughput Telemetry
 
