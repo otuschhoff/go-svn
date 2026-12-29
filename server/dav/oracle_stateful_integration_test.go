@@ -649,8 +649,11 @@ func TestOracleMultiUserAndMergeinfoParity(t *testing.T) {
 }
 
 // TestOracleConcurrentCommitAndLockContention races two goroutines committing
-// edits to the same file against both Apache and gosvn-httpd, verifying that
-// exactly one succeeds and the loser receives an identical SVN error code.
+// edits to the same file against both Apache and gosvn-httpd (asserting
+// single-winner atomicity and underlying E160024 conflict reporting regardless
+// of OS subprocess scheduling), and also exercises both HTTPv2 conflict
+// interleavings (PUT-before-MERGE and MERGE-before-PUT) in lock-step for exact
+// status and DAV error-code parity.
 func TestOracleConcurrentCommitAndLockContention(t *testing.T) {
 	d := startDualDAV(t, dualDAVOptions{
 		username: "alice",
@@ -658,7 +661,7 @@ func TestOracleConcurrentCommitAndLockContention(t *testing.T) {
 		authz:    "[/]\nalice = rw\n",
 	})
 
-	raceCommits := func(baseURL string) (int, string) {
+	raceCommits := func(baseURL string) (int, string, string) {
 		root := t.TempDir()
 		wcs := [2]string{filepath.Join(root, "wc0"), filepath.Join(root, "wc1")}
 		for i, w := range wcs {
@@ -689,23 +692,113 @@ func TestOracleConcurrentCommitAndLockContention(t *testing.T) {
 		wg.Wait()
 
 		winners := 0
-		var loserErr string
+		var loserCode, loserStderr string
 		for _, r := range results {
 			if r.code == 0 {
 				winners++
 			} else {
-				loserErr = extractSVNErrorCode(r.stderr)
+				loserCode = extractSVNErrorCode(r.stderr)
+				loserStderr = r.stderr
 			}
 		}
-		return winners, loserErr
+		return winners, loserCode, loserStderr
 	}
 
-	apWin, apErr := raceCommits(d.apacheURL)
-	goWin, goErr := raceCommits(d.goURL)
+	// Two uncoordinated OS `svn ci` subprocesses can interleave in two valid
+	// ways: (1) both PUTs complete before MERGE, failing at MERGE with top-level
+	// E160024 (SVN_ERR_FS_CONFLICT), or (2) the winner's MERGE completes before
+	// the loser's PUT, failing at PUT with top-level E155011
+	// (SVN_ERR_WC_OUT_OF_DATE) wrapping E160024 in stderr.
+	apWin, apCode, apStderr := raceCommits(d.apacheURL)
+	goWin, goCode, goStderr := raceCommits(d.goURL)
 	if apWin != 1 || goWin != 1 {
 		t.Fatalf("expected exactly 1 concurrent winner: go=%d apache=%d", goWin, apWin)
 	}
-	if apErr != goErr {
-		t.Errorf("concurrent loser error code mismatch: go=%s apache=%s", goErr, apErr)
+	for _, side := range []struct {
+		name, code, stderr string
+	}{
+		{"apache", apCode, apStderr},
+		{"gosvn-httpd", goCode, goStderr},
+	} {
+		if (side.code != "E155011" && side.code != "E160024") || !strings.Contains(side.stderr, "E160024") {
+			t.Errorf("%s concurrent loser unexpected error (%s):\n%s", side.name, side.code, side.stderr)
+		}
 	}
+
+	// Deterministic lock-step HTTPv2 parity across both conflict interleavings.
+	runInterleaving := func(t *testing.T, baseURL string, mergeBeforeSecondPut bool, tag string) (int, string) {
+		t.Helper()
+		optResp := d.do(t, baseURL, http.MethodOptions, "", nil, []byte(`<?xml version="1.0" encoding="utf-8"?><D:options xmlns:D="DAV:"><D:activity-collection-set/></D:options>`), true)
+		if optResp.status != http.StatusOK {
+			t.Fatalf("OPTIONS (%s): status=%d body=%s", baseURL, optResp.status, optResp.body)
+		}
+		baseRev := optResp.header.Get("SVN-Youngest-Rev")
+		if baseRev == "" {
+			t.Fatalf("OPTIONS (%s) missing SVN-Youngest-Rev header", baseURL)
+		}
+
+		openTxn := func() (string, string, string) {
+			resp := d.do(t, baseURL, http.MethodPost, "/!svn/me", http.Header{
+				"Content-Type": {"application/vnd.svn-skel"},
+			}, []byte("( 10:create-txn )"), true)
+			if resp.status != http.StatusCreated {
+				t.Fatalf("create-txn (%s): status=%d body=%s", baseURL, resp.status, resp.body)
+			}
+			if txn := resp.header.Get("SVN-Txn-Name"); txn != "" {
+				return txn, "/!svn/txr/", "/!svn/txn/"
+			}
+			return resp.header.Get("SVN-VTxn-Name"), "/!svn/vtxr/", "/!svn/vtxn/"
+		}
+		putFile := func(txrStub, txn, content string) rawDAVResponse {
+			return d.do(t, baseURL, http.MethodPut, txrStub+txn+"/trunk/README.txt", http.Header{
+				"X-SVN-Version-Name": {baseRev},
+			}, []byte(content), true)
+		}
+		mergeTxn := func(txnStub, txn string) rawDAVResponse {
+			body := `<?xml version="1.0" encoding="utf-8"?><D:merge xmlns:D="DAV:" xmlns:S="svn:"><D:source><D:href>` + baseURL + txnStub + txn + `</D:href></D:source><D:no-auto-merge/><D:no-checkout/><D:prop><D:checked-in/><D:version-name/><D:resourcetype/><D:creationdate/><D:creator-displayname/></D:prop></D:merge>`
+			return d.do(t, baseURL, "MERGE", "", http.Header{
+				"Content-Type": {"text/xml; charset=utf-8"},
+			}, []byte(body), true)
+		}
+
+		txnA, txrA, txnStubA := openTxn()
+		if r := putFile(txrA, txnA, tag+"-winner\n"); r.status != http.StatusNoContent {
+			t.Fatalf("winner PUT (%s): status=%d body=%s", baseURL, r.status, r.body)
+		}
+		if mergeBeforeSecondPut {
+			if r := mergeTxn(txnStubA, txnA); r.status != http.StatusOK {
+				t.Fatalf("winner MERGE (%s): status=%d body=%s", baseURL, r.status, r.body)
+			}
+			txnB, txrB, txnStubB := openTxn()
+			defer func() { _ = d.do(t, baseURL, http.MethodDelete, txnStubB+txnB, nil, nil, true) }()
+			loser := putFile(txrB, txnB, tag+"-loser\n")
+			return loser.status, extractDAVErrorCode(loser.body)
+		}
+		txnB, txrB, txnStubB := openTxn()
+		defer func() { _ = d.do(t, baseURL, http.MethodDelete, txnStubB+txnB, nil, nil, true) }()
+		if r := putFile(txrB, txnB, tag+"-loser\n"); r.status != http.StatusNoContent {
+			t.Fatalf("loser pre-merge PUT (%s): status=%d body=%s", baseURL, r.status, r.body)
+		}
+		if r := mergeTxn(txnStubA, txnA); r.status != http.StatusOK {
+			t.Fatalf("winner MERGE (%s): status=%d body=%s", baseURL, r.status, r.body)
+		}
+		loser := mergeTxn(txnStubB, txnB)
+		return loser.status, extractDAVErrorCode(loser.body)
+	}
+
+	t.Run("put-before-merge-conflict", func(t *testing.T) {
+		apStatus, apErrCode := runInterleaving(t, d.apacheURL, false, "put-first")
+		goStatus, goErrCode := runInterleaving(t, d.goURL, false, "put-first")
+		if apStatus != http.StatusConflict || goStatus != apStatus || goErrCode != apErrCode {
+			t.Fatalf("put-before-merge parity mismatch: go=(%d,%s) apache=(%d,%s)", goStatus, goErrCode, apStatus, apErrCode)
+		}
+	})
+
+	t.Run("merge-before-put-out-of-date", func(t *testing.T) {
+		apStatus, apErrCode := runInterleaving(t, d.apacheURL, true, "merge-first")
+		goStatus, goErrCode := runInterleaving(t, d.goURL, true, "merge-first")
+		if apStatus != http.StatusConflict || goStatus != apStatus || goErrCode != apErrCode {
+			t.Fatalf("merge-before-put parity mismatch: go=(%d,%s) apache=(%d,%s)", goStatus, goErrCode, apStatus, apErrCode)
+		}
+	})
 }
