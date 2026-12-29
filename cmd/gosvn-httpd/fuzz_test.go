@@ -262,8 +262,10 @@ func FuzzHTTPDDaemonWire(f *testing.F) {
 		if method == http.MethodHead {
 			resp, doErr := headClient.Do(req)
 			if doErr != nil {
-				// Fuzz-mutated Host/header values rejected by net/http's client
-				// serializer before reaching the daemon are not daemon bugs.
+				// Always inspect captured daemon logs first so a server-side
+				// post-WriteHeader panic that aborts the connection (EOF) is
+				// caught instead of being mistaken for a client serialization error.
+				assertDaemonFuzzLogs(t, method, rawTarget, stderrLog.Drain())
 				return
 			}
 			var readErr error
@@ -331,12 +333,27 @@ func buildFuzzDaemonRequest(t *testing.T, baseOrigin, method, rawTarget, hostHdr
 	return req, true
 }
 
-func assertDaemonFuzzInvariants(t *testing.T, method, rawTarget string, status int, hdr http.Header, respBody []byte, logs string) {
+func assertDaemonFuzzLogs(t *testing.T, method, rawTarget, logs string) {
 	t.Helper()
-	// Invariant 1 & 2: Never panic and never emit 500 Internal Server Error.
 	if strings.Contains(logs, "request panic") || strings.Contains(logs, "stream panic") {
 		t.Fatalf("%s %q triggered daemon panic: %s", method, rawTarget, logs)
 	}
+	for i := range len(logs) {
+		b := logs[i]
+		if (b < ' ' && b != '\n') || b == 0x7f {
+			t.Fatalf("unsanitized control byte 0x%02x in daemon log: %q", b, logs)
+		}
+	}
+	if strings.Contains(logs, "password") || strings.Contains(logs, "YWxpY2U6cGFzc3dvcmQ=") || strings.Contains(logs, "Ym9iOnBhc3N3b3Jk") {
+		t.Fatalf("daemon log leaked credentials: %q", logs)
+	}
+}
+
+func assertDaemonFuzzInvariants(t *testing.T, method, rawTarget string, status int, hdr http.Header, respBody []byte, logs string) {
+	t.Helper()
+	// Invariant 1 & 6: Never panic, never emit control bytes, and never leak credentials.
+	assertDaemonFuzzLogs(t, method, rawTarget, logs)
+	// Invariant 2: Never emit 500 Internal Server Error.
 	if status == http.StatusInternalServerError {
 		t.Fatalf("%s %q returned 500: %s", method, rawTarget, string(respBody))
 	}
@@ -362,16 +379,6 @@ func assertDaemonFuzzInvariants(t *testing.T, method, rawTarget string, status i
 		if _, err := url.Parse(loc); err != nil {
 			t.Fatalf("%s %q status=%d invalid Location=%q: %v", method, rawTarget, status, loc, err)
 		}
-	}
-	// Invariant 6: Sanitized daemon logs must never contain raw control bytes or credentials.
-	for i := range len(logs) {
-		b := logs[i]
-		if (b < ' ' && b != '\n') || b == 0x7f {
-			t.Fatalf("unsanitized control byte 0x%02x in daemon log: %q", b, logs)
-		}
-	}
-	if strings.Contains(logs, "password") || strings.Contains(logs, "YWxpY2U6cGFzc3dvcmQ=") || strings.Contains(logs, "Ym9iOnBhc3N3b3Jk") {
-		t.Fatalf("daemon log leaked credentials: %q", logs)
 	}
 }
 
