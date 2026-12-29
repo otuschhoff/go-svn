@@ -5,7 +5,10 @@
 // Backends such as [github.com/otuschhoff/go-svn/fs/fsfs] register an [Opener]
 // during package initialization. Callers that want backend auto-detection
 // import the desired backend package (for side effects or directly) and call
-// [Open].
+// [Open]. When multiple backends are registered, [Open] probes them in order,
+// aborts immediately on context cancellation/timeout, and prefers a concrete
+// backend failure (such as [svn.ErrFSCorrupt]) over generic format-miss errors
+// ([svn.ErrFSUnsupportedFormat], [svn.ErrFSNotFound]).
 //
 // # Snapshots, Transactions, and Concurrency
 //

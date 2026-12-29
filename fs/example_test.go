@@ -123,3 +123,68 @@ func Example_commitAndBatchLock() {
 	fmt.Printf("committed r%d, locked=%v\n", rev, locked[0].Lock.Owner)
 	// Output: committed r1, locked=alice
 }
+
+func ExampleRoot() {
+	ctx := context.Background()
+	directory, err := os.MkdirTemp("", "go-svn-fs-root-")
+	if err != nil {
+		return
+	}
+	defer func() { _ = os.RemoveAll(directory) }()
+
+	repository, err := repos.Create(ctx, filepath.Join(directory, "repo"), repos.CreateOptions{})
+	if err != nil {
+		return
+	}
+	defer func() { _ = repository.Close() }()
+
+	filesystem, err := fs.Open(ctx, repository.Path())
+	if err != nil {
+		return
+	}
+	if closer, ok := filesystem.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
+	}
+
+	txn, err := filesystem.BeginTxn(ctx, 0)
+	if err != nil {
+		return
+	}
+	if err = txn.ChangeProperty(ctx, "svn:log", []byte("initial")); err != nil {
+		return
+	}
+	txnRoot, err := txn.Root(ctx)
+	if err != nil {
+		return
+	}
+	if err = txnRoot.MakeFile(ctx, "/hello.txt"); err != nil {
+		return
+	}
+	if err = txnRoot.ApplyText(ctx, "/hello.txt", bytes.NewReader([]byte("v1\n"))); err != nil {
+		return
+	}
+	rev, err := txn.Commit(ctx, nil, false)
+	if err != nil {
+		return
+	}
+
+	// Compare-and-swap revision property update (dontCare = false).
+	if err = filesystem.ChangeRevisionProp(ctx, rev, "svn:log", []byte("updated"), []byte("initial"), false); err != nil {
+		return
+	}
+	root, err := filesystem.RevisionRoot(ctx, rev)
+	if err != nil {
+		return
+	}
+	changes, err := root.PathsChanged(ctx)
+	if err != nil {
+		return
+	}
+	history, err := root.NodeHistory(ctx, "/hello.txt", true)
+	if err != nil {
+		return
+	}
+	ch := changes["/hello.txt"]
+	fmt.Printf("kind=%s valid=%v history=%d\n", ch.Kind, ch.Kind.Valid(), len(history))
+	// Output: kind=add valid=true history=1
+}

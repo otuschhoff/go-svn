@@ -2,6 +2,7 @@ package fs
 
 import (
 	"context"
+	"errors"
 	"io"
 	"reflect"
 	"slices"
@@ -29,8 +30,8 @@ func nonNilFSContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-// Opener attempts to open a repository with one filesystem backend.
-type Opener func(context.Context, string) (FS, error)
+// Opener attempts to open a repository at path with one filesystem backend.
+type Opener func(ctx context.Context, path string) (FS, error)
 
 var registry struct { //nolint:gochecknoglobals // Backends register once at package initialization for all callers of Open.
 	mu      sync.RWMutex
@@ -47,7 +48,15 @@ func RegisterOpener(opener Opener) {
 	registry.mu.Unlock()
 }
 
-// Open tries registered backends in order and returns the first error if none succeed.
+func isBackendFormatMiss(err error) bool {
+	return errors.Is(err, svn.ErrFSUnsupportedFormat) || errors.Is(err, svn.ErrFSNotFound)
+}
+
+// Open tries registered backends in registration order and returns the first
+// matching filesystem. Context cancellation or deadline errors abort probing
+// immediately. When all backends fail, Open prefers the first concrete backend
+// failure (such as [svn.ErrFSCorrupt] or an OS permission error) over generic
+// backend-miss errors ([svn.ErrFSUnsupportedFormat] or [svn.ErrFSNotFound]).
 func Open(ctx context.Context, path string) (FS, error) {
 	ctx = nonNilFSContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -68,7 +77,7 @@ func Open(ctx context.Context, path string) (FS, error) {
 	if len(registered) == 0 {
 		return nil, svn.NewError(svn.ErrFSUnsupportedFormat, "no filesystem backend registered")
 	}
-	var firstErr error
+	var bestErr error
 	for _, opener := range registered {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -77,11 +86,17 @@ func Open(ctx context.Context, path string) (FS, error) {
 		if err == nil {
 			return filesystem, nil
 		}
-		if firstErr == nil {
-			firstErr = err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		if bestErr == nil || (isBackendFormatMiss(bestErr) && !isBackendFormatMiss(err)) {
+			bestErr = err
 		}
 	}
-	return nil, firstErr
+	return nil, bestErr
 }
 
 // ChangeKind describes how a path changed in a revision or transaction.
@@ -95,6 +110,19 @@ const (
 	ChangeReplace ChangeKind = "replace"
 	ChangeReset   ChangeKind = "reset"
 )
+
+// String returns the wire and on-disk change token.
+func (k ChangeKind) String() string { return string(k) }
+
+// Valid reports whether k is one of the five defined Subversion path-change kinds.
+func (k ChangeKind) Valid() bool {
+	switch k {
+	case ChangeAdd, ChangeDelete, ChangeModify, ChangeReplace, ChangeReset:
+		return true
+	default:
+		return false
+	}
+}
 
 // PathChange records a change and, for copies, the source path and revision.
 type PathChange struct {
@@ -124,23 +152,37 @@ type HistoryEntry struct {
 }
 
 // FS provides access to repository revisions, transactions, and locks.
+// Backends holding pooled descriptors implement [io.Closer].
 type FS interface { //nolint:interfacebloat // Open must expose the full public backend contract to repository callers.
+	// Path returns the filesystem's repository directory path.
 	Path() string
-	UUID(context.Context) (string, error)
-	YoungestRevision(context.Context) (svn.Revnum, error)
-	BeginTxn(context.Context, svn.Revnum) (Txn, error)
-	RevisionProps(context.Context, svn.Revnum) (svn.Props, error)
-	ChangeRevisionProp(context.Context, svn.Revnum, string, []byte, []byte, bool) error
-	RevisionRoot(context.Context, svn.Revnum) (Root, error)
-	Lock(context.Context, string, string, string, string, time.Time, bool) (*svn.Lock, error)
-	Unlock(context.Context, string, string, bool) error
-	GetLock(context.Context, string) (*svn.Lock, error)
-	GetLocks(context.Context, string, svn.Depth) (map[string]*svn.Lock, error)
+	// UUID returns the repository UUID.
+	UUID(ctx context.Context) (string, error)
+	// YoungestRevision returns the most recently committed revision number.
+	YoungestRevision(ctx context.Context) (svn.Revnum, error)
+	// BeginTxn starts a new uncommitted transaction rooted at base.
+	BeginTxn(ctx context.Context, base svn.Revnum) (Txn, error)
+	// RevisionProps returns a mutable copy of rev's unversioned properties.
+	RevisionProps(ctx context.Context, rev svn.Revnum) (svn.Props, error)
+	// ChangeRevisionProp sets name to value (or deletes it when value is nil) on rev.
+	// When dontCare is false, oldValue must match the current value (nil requires absence)
+	// or [svn.ErrFSPropBasevalueMismatch] is returned.
+	ChangeRevisionProp(ctx context.Context, rev svn.Revnum, name string, value, oldValue []byte, dontCare bool) error
+	// RevisionRoot opens an immutable tree snapshot for rev.
+	RevisionRoot(ctx context.Context, rev svn.Revnum) (Root, error)
+	// Lock acquires a file lock on path, replacing an existing lock only when steal is true.
+	Lock(ctx context.Context, path, token, owner, comment string, expiration time.Time, steal bool) (*svn.Lock, error)
+	// Unlock releases the lock on path, bypassing token/owner validation only when breakLock is true.
+	Unlock(ctx context.Context, path, token string, breakLock bool) error
+	// GetLock returns the active lock on path, or (nil, nil) if unlocked or expired.
+	GetLock(ctx context.Context, path string) (*svn.Lock, error)
+	// GetLocks returns active locks at and below path within depth, keyed by canonical path.
+	GetLocks(ctx context.Context, path string, depth svn.Depth) (map[string]*svn.Lock, error)
 }
 
 // TxnOpener is implemented by filesystems that can resume a named transaction.
 type TxnOpener interface {
-	OpenTxn(context.Context, string) (Txn, error)
+	OpenTxn(ctx context.Context, name string) (Txn, error)
 }
 
 // BatchLockTarget describes one file to lock in a coalesced batch.
@@ -174,47 +216,69 @@ type BatchLocker interface {
 
 // Txn collects edits against a base revision until commit or abort.
 type Txn interface { //nolint:interfacebloat // BeginTxn and OpenTxn return the same public transaction lifecycle and property API.
+	// Name returns the unique backend transaction identifier.
 	Name() string
+	// BaseRevision returns the revision against which the transaction was opened or merged.
 	BaseRevision() svn.Revnum
-	Properties(context.Context) (svn.Props, error)
-	ChangeProperty(context.Context, string, []byte) error
-	Root(context.Context) (TxnRoot, error)
-	// Commit returns a valid revision iff published, even on a later error.
-	Commit(context.Context, map[string]string, bool) (svn.Revnum, error)
-	Abort(context.Context) error
+	// Properties returns the transaction's uncommitted revision properties.
+	Properties(ctx context.Context) (svn.Props, error)
+	// ChangeProperty sets name to value, or deletes name when value is nil.
+	ChangeProperty(ctx context.Context, name string, value []byte) error
+	// Root returns the editable tree handle for this transaction.
+	Root(ctx context.Context) (TxnRoot, error)
+	// Commit publishes the transaction as a new revision, validating lockTokens
+	// and releasing matched locks unless keepLocks is true. A valid returned
+	// revision means publication succeeded even if post-commit sync/cleanup
+	// also returns a non-nil error.
+	Commit(ctx context.Context, lockTokens map[string]string, keepLocks bool) (svn.Revnum, error)
+	// Abort discards the transaction and removes its uncommitted state.
+	Abort(ctx context.Context) error
 }
 
 // TxnRoot is the editable tree of a transaction.
 type TxnRoot interface { //nolint:interfacebloat // Txn.Root exposes reads and edits on one public transaction tree.
-	CheckPath(context.Context, string) (svn.NodeKind, error)
-	NodeProps(context.Context, string) (svn.Props, error)
-	DirEntries(context.Context, string) ([]DirEntry, error)
-	FileContents(context.Context, string, io.Writer) error
-	MakeDir(context.Context, string) error
-	MakeFile(context.Context, string) error
-	Delete(context.Context, string) error
-	Copy(context.Context, svn.Revnum, string, string) error
-	ChangeNodeProp(context.Context, string, string, []byte) error
-	ApplyText(context.Context, string, io.Reader) error
-	ApplyTextDelta(context.Context, string, *svn.Checksum) (delta.WindowHandler, error)
+	CheckPath(ctx context.Context, path string) (svn.NodeKind, error)
+	NodeProps(ctx context.Context, path string) (svn.Props, error)
+	DirEntries(ctx context.Context, path string) ([]DirEntry, error)
+	FileContents(ctx context.Context, path string, dst io.Writer) error
+	MakeDir(ctx context.Context, path string) error
+	MakeFile(ctx context.Context, path string) error
+	Delete(ctx context.Context, path string) error
+	// Copy copies srcPath at srcRev to dstPath in the transaction, preserving history.
+	Copy(ctx context.Context, srcRev svn.Revnum, srcPath, dstPath string) error
+	// ChangeNodeProp sets name to value on path, or deletes name when value is nil.
+	ChangeNodeProp(ctx context.Context, path, name string, value []byte) error
+	// ApplyText replaces path's file contents with the stream read from src.
+	ApplyText(ctx context.Context, path string, src io.Reader) error
+	// ApplyTextDelta applies svndiff windows against path's current base text,
+	// optionally verifying baseChecksum before staging.
+	ApplyTextDelta(ctx context.Context, path string, baseChecksum *svn.Checksum) (delta.WindowHandler, error)
 }
 
 // Root is a read-only view of a committed revision tree.
+// Concrete returned WindowReaders from [Root.GetFileDelta] may also implement
+// [io.Closer] for early stream teardown.
 type Root interface { //nolint:interfacebloat // RevisionRoot exposes both tree reads and history on the same public snapshot.
 	Revision() svn.Revnum
-	CheckPath(context.Context, string) (svn.NodeKind, error)
-	NodeProps(context.Context, string) (svn.Props, error)
-	DirEntries(context.Context, string) ([]DirEntry, error)
-	FileContents(context.Context, string, io.Writer) error
-	FileLength(context.Context, string) (int64, error)
-	FileChecksum(context.Context, string, svn.ChecksumKind) (*svn.Checksum, error)
-	GetFileDelta(context.Context, Root, string, string) (delta.WindowReader, error)
-	PathsChanged(context.Context) (map[string]PathChange, error)
-	NodeID(context.Context, string) (string, error)
-	NodeCreatedRevision(context.Context, string) (svn.Revnum, error)
-	NodeCreatedPath(context.Context, string) (string, error)
-	NodeOrigin(context.Context, string) (svn.Revnum, error)
-	ClosestCopy(context.Context, string) (string, svn.Revnum, error)
-	NodeHistory(context.Context, string, bool) ([]HistoryEntry, error)
-	Mergeinfo(context.Context, string, bool) (map[string]mergeinfo.Mergeinfo, error)
+	CheckPath(ctx context.Context, path string) (svn.NodeKind, error)
+	NodeProps(ctx context.Context, path string) (svn.Props, error)
+	DirEntries(ctx context.Context, path string) ([]DirEntry, error)
+	FileContents(ctx context.Context, path string, dst io.Writer) error
+	FileLength(ctx context.Context, path string) (int64, error)
+	FileChecksum(ctx context.Context, path string, kind svn.ChecksumKind) (*svn.Checksum, error)
+	// GetFileDelta streams svndiff windows transforming sourcePath in source into
+	// targetPath in this root; when source is nil, windows are computed against an empty stream.
+	GetFileDelta(ctx context.Context, source Root, sourcePath, targetPath string) (delta.WindowReader, error)
+	PathsChanged(ctx context.Context) (map[string]PathChange, error)
+	NodeID(ctx context.Context, path string) (string, error)
+	NodeCreatedRevision(ctx context.Context, path string) (svn.Revnum, error)
+	NodeCreatedPath(ctx context.Context, path string) (string, error)
+	NodeOrigin(ctx context.Context, path string) (svn.Revnum, error)
+	// ClosestCopy returns the youngest copy destination path and revision affecting
+	// path, or ("", [svn.InvalidRevnum], nil) if path was never copied.
+	ClosestCopy(ctx context.Context, path string) (string, svn.Revnum, error)
+	// NodeHistory returns path's revision history newest-first, following copies when crossCopies is true.
+	NodeHistory(ctx context.Context, path string, crossCopies bool) ([]HistoryEntry, error)
+	// Mergeinfo returns explicit mergeinfo on path and, when includeDescendants is true, its subtree.
+	Mergeinfo(ctx context.Context, path string, includeDescendants bool) (map[string]mergeinfo.Mergeinfo, error)
 }

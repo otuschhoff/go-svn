@@ -153,3 +153,89 @@ func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 		t.Fatalf("Open(hit) allocs/op = %v, want 0", allocs)
 	}
 }
+
+func TestOpenErrorPriorityDeadlineShortCircuitOverflowSliceAndChangeKind(t *testing.T) {
+	registry.mu.Lock()
+	origOpeners := registry.openers
+	t.Cleanup(func() {
+		registry.mu.Lock()
+		registry.openers = origOpeners
+		registry.mu.Unlock()
+	})
+	registry.openers = nil
+	registry.mu.Unlock()
+
+	// 1. Concrete backend error (e.g. ErrFSCorrupt from backend #2) wins over
+	// prior format-miss errors (ErrFSUnsupportedFormat / ErrFSNotFound), while
+	// a later format-miss does NOT overwrite that concrete error.
+	corruptErr := svn.NewError(svn.ErrFSCorrupt, "corrupt custom backend header")
+	registry.mu.Lock()
+	registry.openers = []Opener{
+		func(context.Context, string) (FS, error) {
+			return nil, svn.NewError(svn.ErrFSUnsupportedFormat, "not fsfs")
+		},
+		func(context.Context, string) (FS, error) {
+			return nil, svn.NewError(svn.ErrFSNotFound, "missing bdb")
+		},
+		func(context.Context, string) (FS, error) {
+			return nil, corruptErr
+		},
+		func(context.Context, string) (FS, error) {
+			return nil, svn.NewError(svn.ErrFSUnsupportedFormat, "not third backend")
+		},
+		// 5th opener also exercises len(openers) > inlineOpenerSlots (4).
+		func(context.Context, string) (FS, error) {
+			return nil, svn.NewError(svn.ErrFSNotFound, "not fifth backend")
+		},
+	}
+	registry.mu.Unlock()
+
+	if _, err := Open(t.Context(), "/repo"); !errors.Is(err, svn.ErrFSCorrupt) || err != corruptErr { //nolint:errorlint // verifying exact opener error preservation
+		t.Fatalf("Open(concrete backend error) = %v, want exact %v", err, corruptErr)
+	}
+
+	// 2. When all backends return format-miss errors across > inlineOpenerSlots,
+	// the first opener's error is preserved.
+	firstMiss := svn.NewError(svn.ErrFSUnsupportedFormat, "first miss")
+	registry.mu.Lock()
+	registry.openers = []Opener{
+		func(context.Context, string) (FS, error) { return nil, firstMiss },
+		func(context.Context, string) (FS, error) { return nil, svn.ErrFSNotFound },
+		func(context.Context, string) (FS, error) { return nil, svn.ErrFSUnsupportedFormat },
+		func(context.Context, string) (FS, error) { return nil, svn.ErrFSNotFound },
+		func(context.Context, string) (FS, error) { return nil, svn.ErrFSUnsupportedFormat },
+	}
+	registry.mu.Unlock()
+	if _, err := Open(t.Context(), "/repo"); err != firstMiss { //nolint:errorlint // verifying exact first-miss preservation
+		t.Fatalf("Open(all format misses) = %v, want exact %v", err, firstMiss)
+	}
+
+	// 3. An opener returning context.DeadlineExceeded (e.g. from an internal
+	// sub-operation timeout even while parent ctx is still live) aborts probing
+	// immediately without invoking later openers.
+	laterInvoked := false
+	registry.mu.Lock()
+	registry.openers = []Opener{
+		func(context.Context, string) (FS, error) { return nil, context.DeadlineExceeded },
+		func(context.Context, string) (FS, error) {
+			laterInvoked = true
+			return nil, nil
+		},
+	}
+	registry.mu.Unlock()
+	if _, err := Open(t.Context(), "/repo"); !errors.Is(err, context.DeadlineExceeded) || laterInvoked {
+		t.Fatalf("Open(DeadlineExceeded opener) = (%v, laterInvoked=%v), want (DeadlineExceeded, false)", err, laterInvoked)
+	}
+
+	// 4. ChangeKind.Valid and ChangeKind.String cover all defined kinds and reject unknown values.
+	for _, validKind := range []ChangeKind{ChangeAdd, ChangeDelete, ChangeModify, ChangeReplace, ChangeReset} {
+		if !validKind.Valid() || validKind.String() != string(validKind) {
+			t.Fatalf("ChangeKind(%q) = (Valid=%v, String=%q)", validKind, validKind.Valid(), validKind.String())
+		}
+	}
+	for _, invalidKind := range []ChangeKind{"", "copy", "ADD", "modify-file"} {
+		if invalidKind.Valid() {
+			t.Fatalf("expected ChangeKind(%q).Valid() = false", invalidKind)
+		}
+	}
+}
