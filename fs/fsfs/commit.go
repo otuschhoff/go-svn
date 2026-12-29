@@ -154,7 +154,10 @@ func (transaction *Transaction) commitLocks(ctx context.Context, lockTokens map[
 			return nil, err
 		}
 		change := transaction.changes[nodePath]
-		if change.Kind == fsapi.ChangeReplace || change.Kind == fsapi.ChangeDelete && change.NodeKind == svn.NodeDir {
+		// Pre-format-4 transactions omit node kinds in on-disk changes records,
+		// so reopened deletions carry NodeUnknown; check descendants whenever
+		// NodeKind is not explicitly NodeFile.
+		if change.Kind == fsapi.ChangeReplace || change.Kind == fsapi.ChangeDelete && change.NodeKind != svn.NodeFile {
 			// Removing a directory also touches locked descendants.
 			locks, err := transaction.filesystem.GetLocks(ctx, nodePath, svn.DepthInfinity)
 			if err != nil {
@@ -290,17 +293,30 @@ func (transaction *Transaction) finishCommit(currentPath string, locked map[stri
 	if err := syncDir(filepath.Dir(currentPath)); err != nil {
 		return err
 	}
-	if !keepLocks {
+	if !keepLocks && len(locked) > 0 {
 		// Post-commit lock release is best-effort (libsvn_fs_fs/transaction.c):
 		// current has already been published, so failing here would misreport
-		// a committed revision as failed.
-		for _, nodePath := range slices.Sorted(maps.Keys(locked)) {
-			digest := lockDigest(nodePath)
-			_ = os.Remove(transaction.filesystem.lockPath(digest))
-			_ = transaction.filesystem.updateLockParents(nodePath, digest, false)
-		}
+		// a committed revision as failed. Coalesce ancestor index updates across
+		// all unlocked paths and preserve any child digests on parent lock files.
+		transaction.filesystem.releaseCommittedLocks(locked)
 	}
 	return transaction.removeData()
+}
+
+func (filesystem *FS) releaseCommittedLocks(locked map[string]*svn.Lock) {
+	perm := filesystem.lockReferencePerm()
+	dirty := make(map[string][]string)
+	for _, nodePath := range slices.Sorted(maps.Keys(locked)) {
+		digest := lockDigest(nodePath)
+		filePath := filesystem.lockPath(digest)
+		if _, children, err := readLockFile(filePath); err == nil && len(children) > 0 {
+			_ = writeLockFile(filePath, svn.Props{"children": []byte(strings.Join(children, "\n") + "\n")}, perm)
+		} else {
+			_ = removeLockFile(filePath)
+		}
+		scheduleLockAncestors(dirty, nodePath, digest)
+	}
+	_ = filesystem.applyLockIndexUpdates(dirty, false, perm)
 }
 
 // transaction.c: write_final_rev. Append only metadata and publish the

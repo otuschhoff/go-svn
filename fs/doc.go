@@ -18,4 +18,17 @@
 //   - Repository paths passed to [Root], [TxnRoot], and lock methods are
 //     POSIX-style '/'-separated UTF-8 paths; NUL bytes are rejected with
 //     [svn.ErrFSPathSyntax].
+//
+// # Lifecycle, Batch Locking, and Errors
+//
+//   - Backends that cache open revision or representation-cache descriptors
+//     implement [io.Closer]; callers should close opened [FS] handles when
+//     finished to release file descriptors deterministically.
+//   - Multi-path lock and unlock operations should type-assert [BatchLocker]
+//     when available to acquire the repository write lock once and coalesce
+//     ancestor lock-index updates across targets.
+//   - Domain failures carry [svn.Code] sentinels inspectable via [errors.Is],
+//     including [svn.ErrFSNotFound], [svn.ErrFSAlreadyExists],
+//     [svn.ErrFSConflict], [svn.ErrFSPathAlreadyLocked], [svn.ErrFSNoSuchLock],
+//     [svn.ErrFSBadLockToken], and [svn.ErrFSCorrupt].
 package fs

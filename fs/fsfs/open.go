@@ -524,6 +524,9 @@ func parseUintBytes(field []byte, base int) (uint64, bool) {
 var errEmptyFile = errors.New("empty file")
 
 func parseLeadingInt64(data []byte) (int64, error) {
+	if bytes.IndexByte(data, 0) >= 0 {
+		return 0, strconv.ErrSyntax
+	}
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
 		return 0, errEmptyFile
@@ -531,6 +534,12 @@ func parseLeadingInt64(data []byte) (int64, error) {
 	end := bytes.IndexAny(trimmed, " \t\r\n\v\f")
 	if end >= 0 {
 		trimmed = trimmed[:end]
+	}
+	if trimmed[0] == '+' {
+		return 0, strconv.ErrSyntax
+	}
+	if n, ok := parseNonNegInt64Bytes(trimmed); ok {
+		return n, nil
 	}
 	return strconv.ParseInt(string(trimmed), 10, 64) //nolint:wrapcheck // caller readNumber wraps with file path context
 }

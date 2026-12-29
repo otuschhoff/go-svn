@@ -128,21 +128,40 @@ func (root *TxnRoot) BaseNodeUnchanged(ctx context.Context, p string, rev svn.Re
 		return false, svn.ErrIncorrectParams
 	}
 	ctx = nonNilContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	t := root.transaction
-	id := func(r svn.Revnum) (ID, error) {
-		base, e := t.filesystem.revisionRoot(ctx, r)
-		if e != nil {
-			return ID{}, e
+	t.mu.Lock()
+	baseRev := t.base
+	var baseRoot *Root
+	if t.root != nil && t.root.node != nil {
+		baseRoot = t.root.node.base
+	}
+	t.mu.Unlock()
+	if baseRoot == nil || baseRoot.revision != baseRev {
+		var err error
+		baseRoot, err = t.filesystem.revisionRoot(ctx, baseRev)
+		if err != nil {
+			return false, err
 		}
-		n, e := base.NodeRevisionAt(ctx, p)
-		return n.ID, e
 	}
-	a, e := id(t.BaseRevision())
-	if e != nil {
-		return false, e
+	aNode, err := baseRoot.nodeAt(ctx, p)
+	if err != nil {
+		return false, err
 	}
-	b, e := id(rev)
-	return a == b, e
+	if rev == baseRev {
+		return true, nil
+	}
+	otherRoot, err := t.filesystem.revisionRoot(ctx, rev)
+	if err != nil {
+		return false, err
+	}
+	bNode, err := otherRoot.nodeAt(ctx, p)
+	if err != nil {
+		return false, err
+	}
+	return aNode.ID == bNode.ID, nil
 }
 
 // NodeProps returns a copy of the current node properties.
