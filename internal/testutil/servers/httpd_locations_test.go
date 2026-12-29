@@ -77,6 +77,7 @@ func TestCompileDualDaemonConfigsAllModesAndRedirects(t *testing.T) {
 		"SVNAdvertiseV2Protocol Off",
 		"SVNAllowBulkUpdates Off",
 		"Require valid-user",
+		"<Limit GET PROPFIND OPTIONS REPORT>",
 		"SVNPath " + directiveQuote(filepath.Join(apacheRepos, "basic")),
 		"SVNListParentPath Off",
 		"SVNListParentPath On",
@@ -131,6 +132,12 @@ func TestCompileDualDaemonConfigsAllModesAndRedirects(t *testing.T) {
 	}
 	if !strings.Contains(singleArtifacts.ApacheConfig, "SVNPath ") || strings.Contains(singleArtifacts.ApacheConfig, "Satisfy Any") {
 		t.Fatalf("unexpected single-repo ApacheConfig:\n%s", singleArtifacts.ApacheConfig)
+	}
+	if needsSatisfyCompat(singleOpts) {
+		t.Fatal("needsSatisfyCompat(RequireUser=true) = true, want false")
+	}
+	if !needsSatisfyCompat(DaemonSuiteOptions{MountPrefix: "/svn", Users: map[string]string{"alice": "secret"}}) {
+		t.Fatal("needsSatisfyCompat(CLI mount with Users and RequireUser=false) = false, want true")
 	}
 	joinedArgs := strings.Join(singleArtifacts.GoArgs, " ")
 	if !strings.Contains(joinedArgs, "--root-path") || !strings.Contains(joinedArgs, "--require-user") {

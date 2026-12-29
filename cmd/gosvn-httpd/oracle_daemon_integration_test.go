@@ -395,29 +395,43 @@ func TestOracleDaemonFourClientInteropMatrix(t *testing.T) {
 			goDur := exerciseApacheClients(daemons.Gosvn.URL)
 			daemons.Perf.RecordPair("CLI:svn+svnmucc("+modeLabel+")", apDur, goDur, 0)
 
-			// 2. Native `gosvn` CLI checkout, add, propset, and commit against both daemons.
+			// 2. Native `gosvn` CLI checkout against both daemons (and full add/propset/commit
+			// under HTTPv2; radav intentionally rejects HTTPv1 commits with E200007).
 			exerciseGosvnCLI := func(baseURL string) time.Duration {
 				t0 := time.Now()
 				repoURL := baseURL + "/svn/basic"
 				wcDir := filepath.Join(t.TempDir(), "wc-gosvn")
-				runGo := func(args ...string) {
+				runGo := func(args ...string) ([]byte, error) {
 					full := append([]string{
 						"--non-interactive", "--no-auth-cache",
 						"--trust-server-cert-failures=unknown-ca,cn-mismatch",
 						"--username", "alice", "--password", "secret",
 					}, args...)
-					if out, err := exec.CommandContext(t.Context(), gosvnBin, full...).CombinedOutput(); err != nil { //nolint:gosec // compiled gosvn binary
-						t.Fatalf("gosvn %v: %v\n%s", full, err, out)
-					}
+					return exec.CommandContext(t.Context(), gosvnBin, full...).CombinedOutput() //nolint:gosec // compiled gosvn binary
 				}
-				runGo("co", repoURL, wcDir)
+				if out, err := runGo("co", repoURL, wcDir); err != nil {
+					t.Fatalf("gosvn co: %v\n%s", err, out)
+				}
 				f := filepath.Join(wcDir, "trunk", "from-gosvn.txt")
 				if err := os.WriteFile(f, []byte("committed by gosvn over radav\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				runGo("add", f)
-				runGo("ps", "custom:client", "gosvn", f)
-				runGo("ci", "-m", "commit from gosvn", wcDir)
+				if out, err := runGo("add", f); err != nil {
+					t.Fatalf("gosvn add: %v\n%s", err, out)
+				}
+				if out, err := runGo("ps", "custom:client", "gosvn", f); err != nil {
+					t.Fatalf("gosvn ps: %v\n%s", err, out)
+				}
+				ciOut, ciErr := runGo("ci", "-m", "commit from gosvn", wcDir)
+				if disableV2 {
+					if ciErr == nil || !bytes.Contains(ciOut, []byte("E200007")) {
+						t.Fatalf("gosvn ci over HTTPv1 = (%v, %s), want E200007", ciErr, ciOut)
+					}
+					return time.Since(t0)
+				}
+				if ciErr != nil {
+					t.Fatalf("gosvn ci: %v\n%s", ciErr, ciOut)
+				}
 				return time.Since(t0)
 			}
 			apDur = exerciseGosvnCLI(daemons.Apache.URL)
@@ -450,18 +464,29 @@ func TestOracleDaemonFourClientInteropMatrix(t *testing.T) {
 			daemons.Perf.RecordPair("CLI:svnrdump("+modeLabel+")", apDur, goDur, 0)
 			testutil.AssertEquivalentRepoDumps(t, "apache-rdump", apRdumpDst, "gosvn-rdump", goRdumpDst)
 
-			// 4. Both Apache `svnsync` AND `gosvnsync` mirroring over HTTPS against both daemons.
+			// 4. Apache `svnsync` (both HTTPv1 and HTTPv2) AND `gosvnsync` (HTTPv2)
+			// mirroring over HTTPS against both daemons.
+			svnsyncFlags := []string{
+				"--non-interactive", "--no-auth-cache",
+				"--source-trust-server-cert-failures=unknown-ca,cn-mismatch",
+				"--sync-trust-server-cert-failures=unknown-ca,cn-mismatch",
+				"--source-username", "alice", "--source-password", "secret",
+				"--sync-username", "alice", "--sync-password", "secret",
+			}
 			exerciseSvnsyncPair := func(baseURL string) (time.Duration, time.Duration) {
 				tC := time.Now()
-				initArgs := append(append([]string{"init"}, tlsFlags...), baseURL+"/svn/sync-c", baseURL+"/svn/basic")
+				initArgs := append(append([]string{"init"}, svnsyncFlags...), baseURL+"/svn/sync-c", baseURL+"/svn/basic")
 				if out, err := exec.CommandContext(t.Context(), svnsyncBin, initArgs...).CombinedOutput(); err != nil { //nolint:gosec // local svnsync
 					t.Fatalf("svnsync init: %v\n%s", err, out)
 				}
-				syncArgs := append(append([]string{"sync"}, tlsFlags...), baseURL+"/svn/sync-c")
+				syncArgs := append(append([]string{"sync"}, svnsyncFlags...), baseURL+"/svn/sync-c")
 				if out, err := exec.CommandContext(t.Context(), svnsyncBin, syncArgs...).CombinedOutput(); err != nil { //nolint:gosec // local svnsync
 					t.Fatalf("svnsync sync: %v\n%s", err, out)
 				}
 				cDur := time.Since(tC)
+				if disableV2 {
+					return cDur, 0
+				}
 
 				tG := time.Now()
 				goCfgDir := t.TempDir()
@@ -488,7 +513,9 @@ func TestOracleDaemonFourClientInteropMatrix(t *testing.T) {
 			apCDur, apGDur := exerciseSvnsyncPair(daemons.Apache.URL)
 			goCDur, goGDur := exerciseSvnsyncPair(daemons.Gosvn.URL)
 			daemons.Perf.RecordPair("CLI:svnsync("+modeLabel+")", apCDur, goCDur, 0)
-			daemons.Perf.RecordPair("CLI:gosvnsync("+modeLabel+")", apGDur, goGDur, 0)
+			if !disableV2 {
+				daemons.Perf.RecordPair("CLI:gosvnsync("+modeLabel+")", apGDur, goGDur, 0)
+			}
 
 			// Compare synced revisions r1:HEAD --incremental because r0 carries each
 			// side's distinct source URL port in svn:sync-from-url.
@@ -511,7 +538,9 @@ func TestOracleDaemonFourClientInteropMatrix(t *testing.T) {
 				}
 			}
 			assertIncrementalDumpsEqual("apache-svnsync", apSyncC, "gosvn-svnsync", goSyncC)
-			assertIncrementalDumpsEqual("apache-gosvnsync", apSyncGo, "gosvn-gosvnsync", goSyncGo)
+			if !disableV2 {
+				assertIncrementalDumpsEqual("apache-gosvnsync", apSyncGo, "gosvn-gosvnsync", goSyncGo)
+			}
 
 			for _, verifyDir := range []string{filepath.Join(goRoot, "basic"), goRdumpDst, goSyncC, goSyncGo} {
 				if out, err := exec.CommandContext(t.Context(), svnadminBin, "verify", "-q", verifyDir).CombinedOutput(); err != nil { //nolint:gosec // local svnadmin
@@ -689,8 +718,11 @@ func TestOracleDaemonGenericWebDAVAndHotReloadParity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Advance past gosvn-httpd's 2-second fileReloader interval.
+	// Advance past gosvn-httpd's 2-second fileReloader interval and close idle
+	// keep-alive sockets so Apache mod_authz_svn (which caches AuthzSVNAccessFile
+	// per connection) also picks up the rotated authz file without a daemon restart.
 	time.Sleep(passwordReloadInterval + 150*time.Millisecond)
+	client.CloseIdleConnections()
 
 	// Old password for alice and removed user bob must now 401; alice's new
 	// password must authenticate on /svn and receive 403 from the reloaded authz;

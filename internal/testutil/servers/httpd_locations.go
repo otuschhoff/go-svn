@@ -723,11 +723,13 @@ func writeApacheCLIAuthDirectives(b *strings.Builder, passwdPath, realm string, 
 		return
 	}
 	fmt.Fprintf(b, "  AuthType Basic\n  AuthName %s\n  AuthUserFile %s\n  Require valid-user\n", directiveQuote(realm), directiveQuote(passwdPath))
-	// Without --require-user, gosvn-httpd allows anonymous reads on readable paths
-	// and converts anonymous authz 403 denials into 401 Basic challenges (matching
-	// Apache mod_authz_svn mixed mode: Require valid-user + Satisfy Any).
+	// Without --require-user, gosvn-httpd allows anonymous reads on readable
+	// paths and converts anonymous authz 403 denials into 401 Basic challenges
+	// while still challenging all anonymous writes unconditionally. Restricting
+	// Satisfy Any to GET (which covers HEAD), PROPFIND, OPTIONS, and REPORT
+	// matches basicWithVerifier even when authz grants "* = rw".
 	if !requireUser {
-		b.WriteString("  Satisfy Any\n")
+		b.WriteString("  <Limit GET PROPFIND OPTIONS REPORT>\n    Satisfy Any\n  </Limit>\n")
 	}
 }
 
@@ -831,7 +833,7 @@ func discoverSuiteHTTPDModules(opts DaemonSuiteOptions) ([]string, string) {
 	dirs := apacheModuleDirectories(opts.HTTPDPath, opts.ModuleDir, string(versionOut))
 
 	var extra []apacheModule
-	if needsSatisfyCompat(opts.Locations) {
+	if needsSatisfyCompat(opts) {
 		extra = append(extra, apacheModule{identifier: "access_compat_module", filenames: []string{"mod_access_compat.so"}})
 	}
 	if len(opts.Groups) > 0 {
@@ -866,8 +868,11 @@ func hasLocationAuthz(locs []DaemonLocationSpec) bool {
 	return false
 }
 
-func needsSatisfyCompat(locs []DaemonLocationSpec) bool {
-	for _, loc := range locs {
+func needsSatisfyCompat(opts DaemonSuiteOptions) bool {
+	if len(opts.Users) > 0 && !opts.RequireUser && (opts.MountPrefix != "" || len(opts.ExtraMounts) > 0) {
+		return true
+	}
+	for _, loc := range opts.Locations {
 		switch loc.Mode {
 		case LocationModeMixed, LocationModeAny, LocationModeAll:
 			return true
