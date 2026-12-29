@@ -542,18 +542,31 @@ func skipEntityTagElement(candidate string) (string, bool) {
 	return trimHTTPOWS(after[1:]), true
 }
 
-// repos.c: set_headers, deliver and deliver_directory.
-func (q *request) get() error {
+func (q *request) writeNonDeliverableGetOrHead() bool {
 	switch q.kind {
-	case "me", "vcc", "rev", "bln":
-		// Apache mod_dav.c:dav_method_get returns 200 OK after set_headers on
-		// HEAD (r->header_only) before invoking repos.c:deliver (which returns
-		// 409 Conflict on GET for non-regular resources).
+	case "rev", "bln":
 		if q.r.Method == http.MethodHead {
+			q.w.Header().Set(headerCacheControl, cacheControlImmutable)
 			q.w.WriteHeader(http.StatusOK)
-			return nil
+			return true
 		}
 		q.w.WriteHeader(http.StatusConflict)
+		return true
+	case "me", "vcc":
+		if q.r.Method == http.MethodHead {
+			q.w.WriteHeader(http.StatusOK)
+			return true
+		}
+		q.w.WriteHeader(http.StatusConflict)
+		return true
+	default:
+		return false
+	}
+}
+
+// repos.c: set_headers, deliver and deliver_directory.
+func (q *request) get() error {
+	if q.writeNonDeliverableGetOrHead() {
 		return nil
 	}
 	query := q.r.URL.Query()

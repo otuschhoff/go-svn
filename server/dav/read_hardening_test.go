@@ -251,4 +251,11 @@ func TestLowercaseUsernameAndPublicURIZeroAlloc(t *testing.T) {
 			t.Fatalf("%s %s body missing %s: %q", tc.method, tc.path, tc.wantCode, w.Body.String())
 		}
 	}
+	for _, immutableHead := range []string{"/revcheck/!svn/rev/0", "/revcheck/!svn/bln/0"} {
+		wh := httptest.NewRecorder()
+		revHandler.ServeHTTP(wh, httptest.NewRequestWithContext(t.Context(), http.MethodHead, immutableHead, nil))
+		if gotCC := wh.Header().Get(headerCacheControl); gotCC != cacheControlImmutable {
+			t.Fatalf("HEAD %s Cache-Control = %q, want %q", immutableHead, gotCC, cacheControlImmutable)
+		}
+	}
 }
