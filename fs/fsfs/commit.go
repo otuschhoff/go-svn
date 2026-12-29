@@ -309,12 +309,19 @@ func (filesystem *FS) releaseCommittedLocks(locked map[string]*svn.Lock) {
 	for _, nodePath := range slices.Sorted(maps.Keys(locked)) {
 		digest := lockDigest(nodePath)
 		filePath := filesystem.lockPath(digest)
-		if _, children, err := readLockFile(filePath); err == nil && len(children) > 0 {
-			_ = writeLockFile(filePath, svn.Props{"children": []byte(strings.Join(children, "\n") + "\n")}, perm)
-		} else {
-			_ = removeLockFile(filePath)
+		_, children, readErr := readLockFile(filePath)
+		if readErr != nil {
+			continue
 		}
-		scheduleLockAncestors(dirty, nodePath, digest)
+		var cleanErr error
+		if len(children) > 0 {
+			cleanErr = writeLockFile(filePath, svn.Props{"children": []byte(strings.Join(children, "\n") + "\n")}, perm)
+		} else {
+			cleanErr = removeLockFile(filePath)
+		}
+		if cleanErr == nil {
+			scheduleLockAncestors(dirty, nodePath, digest)
+		}
 	}
 	_ = filesystem.applyLockIndexUpdates(dirty, false, perm)
 }

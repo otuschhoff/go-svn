@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -167,6 +169,23 @@ func TestPostCommitUnlockPreservesChildLockIndexes(t *testing.T) {
 	}
 	if len(remaining) != 1 || remaining["/dir/b.txt"] == nil {
 		t.Fatalf("remaining locks under /dir = %v, want only /dir/b.txt", remaining)
+	}
+
+	// If leaf lock removal/rewrite fails during best-effort post-commit cleanup,
+	// its digest must NOT be stripped from ancestor indexes (review comment 5089805253).
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		bShardDir := filepath.Dir(fsys.lockPath(lockDigest("/dir/b.txt")))
+		if chmodErr := os.Chmod(bShardDir, 0o500); chmodErr != nil {
+			t.Fatal(chmodErr)
+		}
+		fsys.releaseCommittedLocks(map[string]*svn.Lock{"/dir/b.txt": res[2].Lock})
+		if chmodErr := os.Chmod(bShardDir, 0o755); chmodErr != nil {
+			t.Fatal(chmodErr)
+		}
+		stillIndexed, getErr := fsys.GetLocks(ctx, "/", svn.DepthInfinity)
+		if getErr != nil || stillIndexed["/dir/b.txt"] == nil {
+			t.Fatalf("failed leaf removal unindexed active lock: (%v, %v)", stillIndexed, getErr)
+		}
 	}
 }
 
