@@ -30,12 +30,12 @@ func TestPrepareHTTPDFixtureMatchesDavautocheckLayout(t *testing.T) {
 		t.Fatalf("PrepareHTTPDFixture: %v", err)
 	}
 
-	// Verify all 5 davautocheck.sh users exist in passwd.
+	// Verify all 5 davautocheck.sh users exist in passwd as bcrypt ($2a$) hashes.
 	passwdRaw, err := os.ReadFile(fix.PasswdPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, wantUser := range []string{"jrandom:", "jconstant:", "__dumpster__:", "JRANDOM:", "JCONSTANT:"} {
+	for _, wantUser := range []string{"jrandom:$2a$", "jconstant:$2a$", "__dumpster__:$2a$", "JRANDOM:$2a$", "JCONSTANT:$2a$"} {
 		if !strings.Contains(string(passwdRaw), wantUser) {
 			t.Errorf("passwd missing %q:\n%s", wantUser, passwdRaw)
 		}

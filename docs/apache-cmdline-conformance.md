@@ -90,6 +90,12 @@ list (for example `--suites="dav_tests.py mod_dav_svn_tests.py mod_authz_svn_tes
      `--disable-v2` (`SVNAdvertiseV2Protocol Off`) omits HTTPv2 headers from
      `OPTIONS` discovery while keeping direct HTTPv2 endpoints (`/!svn/me`,
      `/!svn/txr/`) operational for raw wire tests such as `mod_dav_svn_tests.py` #8.
+6. **`bcrypt` `htpasswd` entries (avoiding CodeQL `go/weak-sensitive-data-hashing`):**
+   `PrepareHTTPDFixture` hashes the five `davautocheck.sh` test accounts with
+   `bcrypt.GenerateFromPassword(..., bcrypt.MinCost)` (`$2a$`) rather than
+   unsalted `{SHA}` (`crypto/sha1`), avoiding CodeQL `CWE-328`/`CWE-916`
+   findings while remaining natively supported by `gosvn-httpd`'s
+   `userdb.HTPasswdFile`.
 
 ## Runtime, Latency & Throughput Telemetry
 

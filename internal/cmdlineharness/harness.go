@@ -7,8 +7,6 @@ package cmdlineharness
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +22,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -227,9 +227,12 @@ func (f *HTTPDFixture) GosvnHTTPDArgs(listenAddr string, disableV2 bool) []strin
 	}
 }
 
-func sha1HTPasswdHash(password string) string {
-	sum := sha1.Sum([]byte(password))
-	return "{SHA}" + base64.StdEncoding.EncodeToString(sum[:])
+func bcryptHTPasswdHash(secret string) (string, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(secret), bcrypt.MinCost)
+	if err != nil {
+		return "", fmt.Errorf("hash test credential: %w", err)
+	}
+	return string(hash), nil
 }
 
 // PrepareHTTPDFixture materializes the users, groups, shared authz file, and
@@ -270,9 +273,18 @@ func PrepareHTTPDFixture(workDir, cmdlineDir string) (*HTTPDFixture, error) {
 		return nil, err
 	}
 
-	// Match davautocheck.sh:442-446 (jrandom, jconstant, __dumpster__, JRANDOM, JCONSTANT).
-	rayHash := sha1HTPasswdHash("rayjandom")
-	dumpHash := sha1HTPasswdHash("__loadster__")
+	// Match davautocheck.sh:442-446 (jrandom, jconstant, __dumpster__, JRANDOM,
+	// JCONSTANT) using bcrypt.MinCost rather than unsalted {SHA} so CodeQL
+	// go/weak-sensitive-data-hashing stays clean while gosvn-httpd's
+	// userdb.HTPasswdFile verifies credentials identically.
+	rayHash, err := bcryptHTPasswdHash("rayjandom")
+	if err != nil {
+		return nil, err
+	}
+	dumpHash, err := bcryptHTPasswdHash("__loadster__")
+	if err != nil {
+		return nil, err
+	}
 	passwdContent := strings.Join([]string{
 		"jrandom:" + rayHash,
 		"jconstant:" + rayHash,
