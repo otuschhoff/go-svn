@@ -285,14 +285,14 @@ func (p *ParityPerfTracker) FormatTable() string {
 		"CATEGORY", "N", "ORA_P50", "TGT_P50", "ORA_P95", "TGT_P95", "TGT_OPS/S", "SPEEDUP")
 	for _, r := range rows {
 		n := max(r.Oracle.Count, r.Target.Count)
-		fmt.Fprintf(&b, "  %-28s %6d %10s %10s %10s %10s %10.1f %9s\n",
+		fmt.Fprintf(&b, "  %-28s %6d %10s %10s %10s %10s %10s %9s\n",
 			r.Category,
 			n,
 			formatCompactDuration(r.Oracle.P50, r.Oracle.Count),
 			formatCompactDuration(r.Target.P50, r.Target.Count),
 			formatCompactDuration(r.Oracle.P95, r.Oracle.Count),
 			formatCompactDuration(r.Target.P95, r.Target.Count),
-			r.Target.OpsPerSec,
+			formatOpsPerSec(r.Target.OpsPerSec, r.Target.Count),
 			formatSpeedup(r.Speedup),
 		)
 	}
@@ -301,6 +301,11 @@ func (p *ParityPerfTracker) FormatTable() string {
 
 // FormatMarkdown renders a GitHub-flavored Markdown summary table suitable for
 // $GITHUB_STEP_SUMMARY.
+//
+// Sides with zero recorded samples render "-" rather than "0ns", and overall
+// Speedup is computed strictly across paired categories (where both sides
+// recorded samples) so single-side setup or lifecycle categories never skew
+// the aggregate speedup ratio.
 func (p *ParityPerfTracker) FormatMarkdown() string {
 	rows := p.Snapshot()
 	if len(rows) == 0 {
@@ -312,15 +317,21 @@ func (p *ParityPerfTracker) FormatMarkdown() string {
 	fmt.Fprintf(&b, "| Category | Samples | `%s` p50 / p95 | `%s` p50 / p95 | `%s` Total | `%s` Total | `%s` ops/s | Speedup |\n",
 		p.oracleName, p.targetName, p.oracleName, p.targetName, p.targetName)
 	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
-	var totalOracle, totalTarget time.Duration
-	var totalSamples int
+	var totalOracle, totalTarget, pairedOracle, pairedTarget time.Duration
+	var totalSamples, oracleSamples, targetSamples int
 	for _, r := range rows {
 		n := max(r.Oracle.Count, r.Target.Count)
 		totalSamples += n
+		oracleSamples += r.Oracle.Count
+		targetSamples += r.Target.Count
 		totalOracle += r.Oracle.Total
 		totalTarget += r.Target.Total
-		fmt.Fprintf(&b, "| `%s` | %d | %s / %s | %s / %s | %s | %s | %.1f | %s |\n",
-			r.Category,
+		if r.Oracle.Count > 0 && r.Target.Count > 0 {
+			pairedOracle += r.Oracle.Total
+			pairedTarget += r.Target.Total
+		}
+		fmt.Fprintf(&b, "| `%s` | %d | %s / %s | %s / %s | %s | %s | %s | %s |\n",
+			sanitizeMarkdownCodeCell(r.Category),
 			n,
 			formatCompactDuration(r.Oracle.P50, r.Oracle.Count),
 			formatCompactDuration(r.Oracle.P95, r.Oracle.Count),
@@ -328,19 +339,19 @@ func (p *ParityPerfTracker) FormatMarkdown() string {
 			formatCompactDuration(r.Target.P95, r.Target.Count),
 			formatCompactDuration(r.Oracle.Total, r.Oracle.Count),
 			formatCompactDuration(r.Target.Total, r.Target.Count),
-			r.Target.OpsPerSec,
+			formatOpsPerSec(r.Target.OpsPerSec, r.Target.Count),
 			formatSpeedup(r.Speedup),
 		)
 	}
 	var overallSpeedup float64
-	if totalOracle > 0 && totalTarget > 0 {
-		overallSpeedup = float64(totalOracle) / float64(totalTarget)
+	if pairedOracle > 0 && pairedTarget > 0 {
+		overallSpeedup = float64(pairedOracle) / float64(pairedTarget)
 	}
-	fmt.Fprintf(&b, "| **Total** | **%d** | — | — | **%s** | **%s** | — | **%s** |\n\n",
+	fmt.Fprintf(&b, "| **Total** | **%d** | — | — | %s | %s | — | %s |\n\n",
 		totalSamples,
-		formatCompactDuration(totalOracle, totalSamples),
-		formatCompactDuration(totalTarget, totalSamples),
-		formatSpeedup(overallSpeedup),
+		formatBoldCell(formatCompactDuration(totalOracle, oracleSamples)),
+		formatBoldCell(formatCompactDuration(totalTarget, targetSamples)),
+		formatBoldCell(formatSpeedup(overallSpeedup)),
 	)
 	return b.String()
 }
@@ -410,4 +421,24 @@ func formatSpeedup(speedup float64) string {
 		return "-"
 	}
 	return fmt.Sprintf("%.2fx", speedup)
+}
+
+func formatOpsPerSec(opsPerSec float64, count int) string {
+	if count == 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.1f", opsPerSec)
+}
+
+func formatBoldCell(val string) string {
+	if val == "-" {
+		return "-"
+	}
+	return "**" + val + "**"
+}
+
+func sanitizeMarkdownCodeCell(s string) string {
+	s = strings.ReplaceAll(s, "`", "'")
+	s = strings.ReplaceAll(s, "|", `\|`)
+	return strings.ReplaceAll(s, "\n", " ")
 }

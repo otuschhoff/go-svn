@@ -179,3 +179,73 @@ func TestParityPerfTrackerReservoirAndExactExtremaBeyondSampleCap(t *testing.T) 
 		t.Fatalf("reservoir quantiles = (P50=%v, P95=%v), want (100ms, 100ms)", got.P50, got.P95)
 	}
 }
+
+func TestParityPerfTrackerSingleSideTotalsAndPairedSpeedupIsolation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("target-only-renders-dash-for-unrecorded-oracle-total", func(t *testing.T) {
+		t.Parallel()
+		tr := NewParityPerfTracker("pure-go-daemon", "apache-httpd", "gosvn-httpd")
+		tr.RecordTarget("TLS:h2-alpn", 25*time.Millisecond, 1024)
+		tr.RecordTarget("HTTP:drain", 75*time.Millisecond, 2048)
+
+		md := tr.FormatMarkdown()
+		if strings.Contains(md, "0ns") {
+			t.Fatalf("target-only FormatMarkdown leaked 0ns for unrecorded oracle:\n%s", md)
+		}
+		wantTotal := "| **Total** | **2** | — | — | - | **100.00ms** | — | - |"
+		if !strings.Contains(md, wantTotal) {
+			t.Fatalf("FormatMarkdown missing %q:\n%s", wantTotal, md)
+		}
+	})
+
+	t.Run("oracle-only-renders-dash-for-unrecorded-target-total-and-ops", func(t *testing.T) {
+		t.Parallel()
+		tr := NewParityPerfTracker("oracle-baseline", "apache-httpd", "gosvn-httpd")
+		tr.RecordOracle("HTTP:OPTIONS", 40*time.Millisecond, 512)
+
+		md := tr.FormatMarkdown()
+		if strings.Contains(md, "0ns") || strings.Contains(md, "| 0.0 |") {
+			t.Fatalf("oracle-only FormatMarkdown leaked 0ns or 0.0 ops/s:\n%s", md)
+		}
+		wantTotal := "| **Total** | **1** | — | — | **40.00ms** | - | — | - |"
+		if !strings.Contains(md, wantTotal) {
+			t.Fatalf("FormatMarkdown missing %q:\n%s", wantTotal, md)
+		}
+		table := tr.FormatTable()
+		if strings.Contains(table, "0ns") || strings.Contains(table, " 0.0 ") {
+			t.Fatalf("oracle-only FormatTable leaked 0ns or 0.0 ops/s:\n%s", table)
+		}
+	})
+
+	t.Run("explicit-zero-duration-sample-still-renders-0ns", func(t *testing.T) {
+		t.Parallel()
+		tr := NewParityPerfTracker("zero-dur", "", "")
+		tr.RecordTarget("fast-op", 0, 0)
+
+		md := tr.FormatMarkdown()
+		wantTotal := "| **Total** | **1** | — | — | - | **0ns** | — | - |"
+		if !strings.Contains(md, wantTotal) {
+			t.Fatalf("explicit 0ns sample FormatMarkdown missing %q:\n%s", wantTotal, md)
+		}
+	})
+
+	t.Run("mixed-paired-and-single-side-preserves-paired-speedup-and-escapes-pipes", func(t *testing.T) {
+		t.Parallel()
+		tr := NewParityPerfTracker("mixed", "", "")
+		// Paired category: exact 2.00x speedup (40ms vs 20ms).
+		tr.RecordPair("DAV|PROPFIND`v2", 40*time.Millisecond, 20*time.Millisecond, 256)
+		// Unpaired target-only lifecycle check (500ms) must be included in target
+		// wall-clock total (520ms) without skewing the paired Speedup away from 2.00x.
+		tr.RecordTarget("Lifecycle:graceful-drain", 500*time.Millisecond, 0)
+
+		md := tr.FormatMarkdown()
+		if !strings.Contains(md, "| `DAV\\|PROPFIND'v2` | 1 |") {
+			t.Fatalf("expected escaped Markdown category cell:\n%s", md)
+		}
+		wantTotal := "| **Total** | **2** | — | — | **40.00ms** | **520.00ms** | — | **2.00x** |"
+		if !strings.Contains(md, wantTotal) {
+			t.Fatalf("mixed FormatMarkdown missing %q:\n%s", wantTotal, md)
+		}
+	})
+}
