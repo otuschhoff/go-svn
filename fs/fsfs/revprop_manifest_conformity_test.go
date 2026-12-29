@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -121,16 +122,61 @@ func TestRevpropManifestCacheCoherenceSplitAndValidation(t *testing.T) {
 		if wErr := os.WriteFile(badFile, []byte(badManifest), 0o600); wErr != nil {
 			t.Fatal(wErr)
 		}
-		if _, _, mErr := readRevpropManifestFromDisk(badFile); !errors.Is(mErr, svn.ErrFSCorruptRevpropManifest) {
+		if _, _, _, mErr := readRevpropManifestFromDisk(badFile); !errors.Is(mErr, svn.ErrFSCorruptRevpropManifest) {
 			t.Fatalf("readRevpropManifestFromDisk(%q) = %v, want ErrFSCorruptRevpropManifest", badManifest, mErr)
 		}
 	}
+}
 
-	// Forged huge count in parseRevpropPack fails cleanly without huge upfront slice allocation.
-	var forged bytes.Buffer
-	forged.WriteString("1\n500000\ntruncated")
-	forged.Write(make([]byte, 4096))
-	if _, _, err = parseRevpropPack(forged.Bytes(), 1); !errors.Is(err, svn.ErrFSPackedRevpropReadFailure) {
-		t.Fatalf("parseRevpropPack(forged huge count) = %v, want ErrFSPackedRevpropReadFailure", err)
+func TestParseRevpropPackCapBoundAndLargePackGrowth(t *testing.T) {
+	// Measure heap allocation before calling t.Parallel() so background parallel
+	// tests cannot skew ReadMemStats.TotalAlloc.
+	// With len(forged) == 2 MiB and count == 500,000, 4096 < count <= len(data)/2
+	// passes the count guard and exercises maxRevpropPackInitialCap (4096 * 8 = 32 KiB
+	// vs 4 MiB if make([]int, count) were used).
+	forged := make([]byte, 2<<20)
+	copy(forged, "1\n500000\ntruncated\n")
+	// Warm the bufio.Reader pool once so pool initialization is not charged.
+	_, _, _ = parseRevpropPack([]byte("1\n1\n0\n\n"), 1)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, _, err := parseRevpropPack(forged, 1)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, svn.ErrFSPackedRevpropReadFailure) {
+		t.Fatalf("parseRevpropPack(truncated 500k count) = %v, want ErrFSPackedRevpropReadFailure", err)
+	}
+	allocated := after.TotalAlloc - before.TotalAlloc
+	const maxExpectedAllocBytes = 256 << 10
+	if allocated > maxExpectedAllocBytes {
+		t.Fatalf("parseRevpropPack allocated %d bytes (> %d), expected capped initial slice", allocated, maxExpectedAllocBytes)
+	}
+
+	t.Parallel()
+
+	// Valid pack above maxRevpropPackInitialCap (4100 entries > 4096) exercises
+	// append growth and round-trips every entry accurately.
+	const entryCount = maxRevpropPackInitialCap + 4
+	largeValues := make([][]byte, entryCount)
+	for i := range largeValues {
+		largeValues[i] = []byte("END\n")
+	}
+	largeValues[0] = []byte("K 1\na\nV 5\nfirst\nEND\n")
+	largeValues[entryCount-1] = []byte("K 1\nz\nV 4\nlast\nEND\n")
+
+	encoded, err := encodeRevpropPack(1, largeValues, false, maxPackedRevpropExpansionFactor)
+	if err != nil {
+		t.Fatalf("encodeRevpropPack(%d entries) = %v", entryCount, err)
+	}
+	decoded, err := decodePackedString(encoded)
+	if err != nil {
+		t.Fatalf("decodePackedString(%d entries) = %v", entryCount, err)
+	}
+	start, parsed, err := parseRevpropPack(decoded, entryCount)
+	if err != nil || start != 1 || len(parsed) != entryCount {
+		t.Fatalf("parseRevpropPack(%d entries) = (start=%d, len=%d, err=%v)", entryCount, start, len(parsed), err)
+	}
+	if !bytes.Equal(parsed[0], largeValues[0]) || !bytes.Equal(parsed[entryCount-1], largeValues[entryCount-1]) {
+		t.Fatalf("unexpected boundary values in %d-entry pack: [0]=%q [last]=%q", entryCount, parsed[0], parsed[entryCount-1])
 	}
 }

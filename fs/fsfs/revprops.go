@@ -172,7 +172,7 @@ func (filesystem *FS) revpropPathResolved(ctx context.Context, revision svn.Revn
 
 func (filesystem *FS) loadRevpropManifest(ctx context.Context, manifestPath string, forceDisk bool) ([]string, error) {
 	if forceDisk || filesystem.Cache == nil || filesystem.revpropManifests.budget <= 0 {
-		files, _, err := readRevpropManifestFromDisk(manifestPath)
+		files, _, _, err := readRevpropManifestFromDisk(manifestPath)
 		return files, err
 	}
 	info, statErr := os.Stat(manifestPath)
@@ -186,15 +186,11 @@ func (filesystem *FS) loadRevpropManifest(ctx context.Context, manifestPath stri
 		filesystem.revpropManifests.remove(manifestPath)
 	}
 	loaded, err := filesystem.revpropManifests.getOrLoad(ctx, manifestPath, func(context.Context) (cachedRevpropManifest, int, error) {
-		files, byteCost, readErr := readRevpropManifestFromDisk(manifestPath)
+		files, fdInfo, byteCost, readErr := readRevpropManifestFromDisk(manifestPath)
 		if readErr != nil {
 			return cachedRevpropManifest{}, 0, readErr
 		}
-		freshInfo, freshStatErr := os.Stat(manifestPath)
-		if freshStatErr != nil {
-			return cachedRevpropManifest{}, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, freshStatErr), freshStatErr)
-		}
-		entry := cachedRevpropManifest{info: freshInfo, files: files}
+		entry := cachedRevpropManifest{info: fdInfo, files: files}
 		cost := manifestBaseCost + len(manifestPath) + byteCost + revpropManifestEntryCost*cap(files)
 		return entry, cost, nil
 	})
@@ -204,25 +200,40 @@ func (filesystem *FS) loadRevpropManifest(ctx context.Context, manifestPath stri
 	return loaded.files, nil
 }
 
-func readRevpropManifestFromDisk(manifestPath string) ([]string, int, error) {
-	manifest, err := svnio.ReadFileLimit(manifestPath, maxPackManifestBytes)
-	if err != nil {
-		return nil, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, err), err)
+func readRevpropManifestFromDisk(manifestPath string) ([]string, os.FileInfo, int, error) {
+	file, openErr := os.Open(manifestPath) //nolint:gosec // repository-internal revprop manifest path
+	if openErr != nil {
+		return nil, nil, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, openErr), openErr)
+	}
+	defer func() { _ = file.Close() }()
+	info, statErr := file.Stat()
+	if statErr != nil {
+		return nil, nil, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, statErr), statErr)
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxPackManifestBytes {
+		return nil, nil, 0, svn.NewError(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: invalid revprop manifest file", svn.ErrFSCorruptRevpropManifest))
+	}
+	manifest, readErr := io.ReadAll(io.LimitReader(file, maxPackManifestBytes+1))
+	if readErr != nil || int64(len(manifest)) > maxPackManifestBytes {
+		if readErr == nil {
+			readErr = svnio.ErrFileTooLarge
+		}
+		return nil, nil, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, readErr), readErr)
 	}
 	files := strings.Fields(string(manifest))
-	for _, file := range files {
-		first, tag, ok := strings.Cut(file, ".")
+	for _, entry := range files {
+		first, tag, ok := strings.Cut(entry, ".")
 		if !ok || strings.IndexByte(tag, '.') >= 0 {
-			return nil, 0, svn.ErrFSCorruptRevpropManifest
+			return nil, nil, 0, svn.ErrFSCorruptRevpropManifest
 		}
 		if _, firstOK := parseNonNegInt64String(first); !firstOK {
-			return nil, 0, svn.ErrFSCorruptRevpropManifest
+			return nil, nil, 0, svn.ErrFSCorruptRevpropManifest
 		}
 		if _, tagOK := parseNonNegInt64String(tag); !tagOK {
-			return nil, 0, svn.ErrFSCorruptRevpropManifest
+			return nil, nil, 0, svn.ErrFSCorruptRevpropManifest
 		}
 	}
-	return files, len(manifest), nil
+	return files, info, len(manifest), nil
 }
 
 type propPack struct {
