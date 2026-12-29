@@ -370,7 +370,7 @@ func (c *connection) open(ctx context.Context, s *Server, url string, hooks []st
 	}
 	defer func() {
 		if c.session == nil {
-			_ = loc.Repository.Close()
+			_ = loc.Close()
 		}
 	}()
 	cfg, err := server.LoadRepoConfig(ctx, loc, s.ConfigFile)
@@ -393,7 +393,7 @@ func (c *connection) open(ctx context.Context, s *Server, url string, hooks []st
 		return c.reject(err)
 	}
 	c.session = session.WithPassthroughTxnProps()
-	c.repository = loc.Repository
+	c.repository = loc
 	return nil
 }
 

@@ -26,13 +26,15 @@ type Locator struct {
 	RepCacheDriver string      // Optional database/sql driver name for FSFS rep-cache.db.
 }
 
-// Location is the result of Locate.
+// Location is the result of Locate. Callers should call [Location.Close] when
+// finished with the located repository.
 type Location struct {
 	Repository     *repos.Repository
 	ReposRoot      string // Local repository directory.
 	FSPath         string // Decoded path within the repository, starting with /.
 	ReposURL       string // Canonical client URL with the FSPath components removed.
 	AuthzReposName string // Name for [name:/path]; "" means only rules without a repository name apply.
+	release        func() error
 }
 
 const (
@@ -144,10 +146,7 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 		return nil, svn.NewError(svn.ErrRASvnReposNotFound, fmt.Sprintf("No repository found in '%s'", url))
 	}
 	local := svnpath.DirentLocalStyle(candidate)
-	repo, err := repos.OpenWithOptions(ctx, local, repos.OpenOptions{
-		Cache:          l.Cache,
-		RepCacheDriver: l.RepCacheDriver,
-	})
+	repo, releaseRepo, err := OpenPooledRepository(ctx, local, l.Cache, l.RepCacheDriver)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +159,7 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 			reposURL = reposURL[:max(0, strings.LastIndexByte(reposURL, '/'))]
 		}
 	}
-	return &Location{Repository: repo, ReposRoot: local, FSPath: fsPath, ReposURL: reposURL, AuthzReposName: name}, nil
+	return &Location{Repository: repo, ReposRoot: local, FSPath: fsPath, ReposURL: reposURL, AuthzReposName: name, release: releaseRepo}, nil
 }
 
 // requestPath decodes the path that url names below Root. The result is not mappable to a local

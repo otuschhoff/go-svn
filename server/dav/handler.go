@@ -26,6 +26,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server"
 	"github.com/otuschhoff/go-svn/server/authz"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -323,15 +324,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	repo, e := repos.OpenWithOptions(ctx, loc.dir, repos.OpenOptions{
-		Cache:          h.Cache,
-		RepCacheDriver: h.RepCacheDriver,
-	})
+	repo, releaseRepo, e := server.OpenPooledRepository(ctx, loc.dir, h.Cache, h.RepCacheDriver)
 	if e != nil {
 		h.openFailed(w, r, loc.dir)
 		return
 	}
-	defer func() { _ = repo.Close() }()
+	defer func() { _ = releaseRepo() }()
 	root := uri(loc.mount)
 	base := "http://localhost" + root
 	s, e := ralocal.NewSession(repo, base, base)
