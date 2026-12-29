@@ -141,11 +141,11 @@ func (filesystem *FS) beginSequencedTxn(ctx context.Context, base svn.Revnum) (*
 			return allocErr
 		}
 		nextSeq := []byte(strconv.FormatInt(next, txnSequenceBase) + "\n")
-		// Sync the staging file (flush=true) so power loss can never leave
-		// db/txn-current zero-length or corrupt after rename, while skipping
-		// the separate directory fsync; allocateSequencedTxn self-heals past
-		// any orphaned .txn directories if the rename itself is lost.
-		if writeErr := replaceFileAtomicWith(currentPath, nextSeq, txnFileMode, nil); writeErr != nil {
+		// Sync both the staging file and db/ directory (matching Apache
+		// transaction.c:svn_io_write_atomic2 flush_to_disk=TRUE) so power loss
+		// can never reuse a previously returned transaction name; allocateSequencedTxn
+		// still self-heals past any pre-existing orphaned .txn directories.
+		if writeErr := writeFileAtomic(currentPath, nextSeq, txnFileMode); writeErr != nil {
 			_ = transaction.remove()
 			return writeErr
 		}

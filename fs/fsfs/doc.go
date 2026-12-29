@@ -33,11 +33,10 @@
 //   - Uncommitted transaction scratch files (`db/transactions/<id>.txn/*`) use
 //     atomic temp-file replacement without `fsync` (preserving existing target
 //     permissions and retrying past stale `.t<seq>` staging files), whereas
-//     `db/txn-current` still `fsync`s its replacement staging file before
-//     renaming while skipping the separate parent-directory `fsync` (and
-//     self-healing past any orphaned `<base>-<seq>.txn` directories left behind
-//     if the rename itself was lost). Commit publication strictly `fsync`s
-//     revision data, revision properties, and `db/current`.
+//     `db/txn-current` and commit publication (`db/revs/<rev>`,
+//     `db/revprops/<rev>`, and `db/current`) strictly `fsync` both file data
+//     and parent directories (with `allocateSequencedTxn` also self-healing
+//     past any orphaned `<base>-<seq>.txn` directories).
 //   - Writes serialize across goroutines and native Subversion processes using
 //     both in-process keyed gates and OS advisory locks (`db/write-lock`,
 //     `db/txn-current-lock`, and per-transaction `protorev-lock`).
