@@ -119,3 +119,17 @@ special cases.
   leading/trailing whitespace so `stat`, `get-dir`, and `list --xml` responses
   match `log` and `blame` byte-for-byte on imported repositories whose
   `svn:author` values contain trailing newlines.
+- **Verbatim `svn:date` (`cdate`) in `get-dir` vs. canonical `apr_time_t` in `stat` and `list`:**
+  In `subversion/svnserve/serve.c:1857-1880`, `get_dir` calls
+  `svn_repos_get_committed_info(&created_rev, &cdate, &last_author, ...)` and
+  transmits the raw `svn:date` revision property bytes (`cdate`) verbatim
+  whenever any committed-info field (`created-rev`, `time`, or `last-author`) is
+  requested (falling back to `"1970-01-01T00:00:00.000000Z"` when `svn:date` is
+  absent or `dirent-fields` is empty). By contrast, both `stat`
+  (`serve.c:stat_cmd`, which checks `dirent->time == (time_t)-1`) and `list`
+  (`marshal.c:svn_ra_svn__write_dirent`) serialize `apr_time_t` via
+  `svn_time_to_cstring` (`svn.FormatDate`), yielding
+  `"1970-01-01T00:00:00.000000Z"` on dateless revisions (`dirent->time == 0`)
+  rather than `()` or Go's year-0001 zero `time.Time`. `server/svnproto`
+  replicates all three upstream wire paths and caches raw `svn:date` per
+  distinct `CreatedRev` within each `get-dir` call.

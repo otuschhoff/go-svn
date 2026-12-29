@@ -194,7 +194,7 @@ func (c *connection) sendListEntry(path string, entry *svn.Dirent, fields svn.Di
 		tuple[4].List = opt[2:3]
 	}
 	if fields&svn.DirentTime != 0 {
-		opt[3] = str(svn.FormatDate(entry.Time))
+		opt[3] = str(formatDirentDate(entry.Time))
 		tuple[5].List = opt[3:4]
 	}
 	if fields&svn.DirentLastAuthor != 0 && entry.LastAuthor != "" {

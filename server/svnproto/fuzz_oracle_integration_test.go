@@ -27,6 +27,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/testutil/servers"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
+	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -89,7 +90,8 @@ func sendRawSVNProtoSpec(addr string, spec svnProtoFuzzSpec) (parsedCommandOutco
 func readOptionalCommandStream(dec *rasvn.Reader, commandWire string) (string, parsedCommandOutcome, bool, error) {
 	isLog := strings.HasPrefix(commandWire, "( log ")
 	isGetLocs := strings.HasPrefix(commandWire, "( get-locations ")
-	if !isLog && !isGetLocs {
+	isList := strings.HasPrefix(commandWire, "( list ")
+	if !isLog && !isGetLocs && !isList {
 		return "", parsedCommandOutcome{}, false, nil
 	}
 	var streamItems []rasvn.Item
@@ -107,7 +109,7 @@ func readOptionalCommandStream(dec *rasvn.Reader, commandWire string) (string, p
 		}
 		streamItems = append(streamItems, canonicalizeRASVNItem(item))
 	}
-	if isGetLocs {
+	if isGetLocs || isList {
 		slices.SortFunc(streamItems, compareLocationTuples)
 	}
 	prefix := formatCanonicalItem(rasvn.Item{Kind: rasvn.ListKind, List: streamItems}) + "|"
@@ -267,6 +269,9 @@ func FuzzOracleSVNProtoWireDifferential(f *testing.F) {
 	for i := range 20 {
 		f.Add([]byte{byte(i), byte(i * 5), byte(i * 9), byte(i % 5), byte(i % 10)})
 	}
+	// Regression seed: get-dir on root at r3 where basic.dump carries a
+	// trailing-newline svn:date revprop ("2020-01-02T00:00:00.000000Z\n").
+	f.Add([]byte{0, 3, 3, 2, 3})
 
 	f.Fuzz(func(t *testing.T, seed []byte) {
 		spec := decodeSVNProtoFuzzSpec(seed)
@@ -293,10 +298,6 @@ func loadBasicSvnserveRepoForFuzz(tb testing.TB, svnadmin, svnserveConf string, 
 	if err != nil {
 		tb.Fatal(err)
 	}
-	// Normalize basic.dump's trailing-newline svn:author fixture value here so
-	// Layer C (PR #417) and Layer A's repos.Dirent LastAuthor fix (PR #415)
-	// remain strictly file-disjoint and mergeable in either order.
-	dumpRaw = bytes.ReplaceAll(dumpRaw, []byte("V 8\nfixture\n\n"), []byte("V 7\nfixture\n"))
 	createOut, err := exec.CommandContext(tb.Context(), svnadmin, "create", repo).CombinedOutput() //nolint:gosec // integration test invokes local svnadmin
 	if err != nil {
 		tb.Fatalf("svnadmin create: %v\n%s", err, createOut)
@@ -487,5 +488,113 @@ func exercisePairedLockUnlock(ctx context.Context, t *testing.T, perf *testutil.
 	}
 	if uErr := goSess.Unlock(ctx, map[string]string{fileRel: goTok}, false, nil); uErr != nil {
 		t.Fatalf("gosvnserve unlock: %v", uErr)
+	}
+}
+
+// TestOracleSVNProtoDirentDatesDifferential verifies live wire-level parity
+// between Apache svnserve and gosvnserve across get-dir (with and without
+// committed fields), stat, and list when revisions carry trailing-newline,
+// short-fractional, pre-0.14 legacy, leap-second (:60Z), or deleted svn:date
+// revision properties.
+func TestOracleSVNProtoDirentDatesDifferential(t *testing.T) {
+	svnadmin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
+	conf := "[general]\nanon-access = read\nauth-access = write\npassword-db = passwd\nrealm = DirentDates\n"
+	extra := map[string]string{ //nolint:gosec // test fixture credentials
+		"passwd": "[users]\nalice = fixture\n",
+	}
+	apRoot, apRepo := loadBasicSvnserveRepoForFuzz(t, svnadmin, conf, extra)
+	goRoot, goRepo := loadBasicSvnserveRepoForFuzz(t, svnadmin, conf, extra)
+
+	seedDateRevs := func(repoPath string) {
+		ctx := t.Context()
+		r, err := repos.Open(ctx, repoPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = r.Close() }()
+		for _, tc := range []struct {
+			name    string
+			rawDate string
+			delDate bool
+		}{
+			{"d-newline.txt", "2020-01-02T00:00:00.000000Z\n", false},
+			{"d-canon.txt", "2002-05-13T19:00:50.966679Z", false},
+			{"d-legacy.txt", "Mon 13 May 2002 22:00:50.966679 (day 133, dst 1, gmt_off 010800)", false},
+			{"d-leap.txt", "2016-12-31T23:59:60.000000Z", false},
+			{"d-nodate.txt", "", true},
+		} {
+			txn, tErr := r.BeginTxnForCommit(ctx, repos.CommitOptions{})
+			if tErr != nil {
+				t.Fatal(tErr)
+			}
+			root, tErr := txn.Root(ctx)
+			if tErr != nil {
+				t.Fatal(tErr)
+			}
+			if tErr = root.MakeFile(ctx, "/"+tc.name); tErr != nil {
+				t.Fatal(tErr)
+			}
+			if tErr = root.ApplyText(ctx, "/"+tc.name, strings.NewReader("payload\n")); tErr != nil {
+				t.Fatal(tErr)
+			}
+			info, tErr := r.CommitTxn(ctx, txn, repos.CommitOptions{})
+			if tErr != nil {
+				t.Fatal(tErr)
+			}
+			var val []byte
+			if !tc.delDate {
+				val = []byte(tc.rawDate)
+			}
+			if tErr = r.WithRevpropHooks(false, false).ChangeRevisionProp(ctx, info.Revision, "svn:date", val, nil, true); tErr != nil {
+				t.Fatal(tErr)
+			}
+		}
+	}
+	seedDateRevs(apRepo)
+	seedDateRevs(goRepo)
+
+	apSrv := servers.StartSvnserve(t, apRoot, servers.SvnserveOptions{
+		Username:            "alice",
+		Password:            "fixture",
+		Realm:               "DirentDates",
+		AnonymousAccess:     servers.AccessRead,
+		AuthenticatedAccess: servers.AccessWrite,
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goSrv := &Server{Locator: server.Locator{Root: goRoot}}
+	go func() { _ = goSrv.Serve(ln) }()
+	t.Cleanup(func() { _ = goSrv.Shutdown(context.Background()) })
+	goAddr := ln.Addr().String()
+
+	queries := []string{
+		"( get-dir ( 0: ( ) false true ( kind size has-props created-rev time last-author ) ) )\n",
+		"( get-dir ( 0: ( ) false true ( time ) ) )\n",
+		"( get-dir ( 0: ( ) false true ( ) ) )\n",
+		"( list ( 0: ( ) immediates ( kind size has-props created-rev time last-author ) ) )\n",
+		"( stat ( 13:d-newline.txt ( ) ) )\n",
+		"( stat ( 11:d-canon.txt ( ) ) )\n",
+		"( stat ( 12:d-legacy.txt ( ) ) )\n",
+		"( stat ( 10:d-leap.txt ( ) ) )\n",
+		"( stat ( 12:d-nodate.txt ( ) ) )\n",
+	}
+	for _, q := range queries {
+		spec := svnProtoFuzzSpec{
+			Category:    "DirentDates",
+			CommandWire: q,
+		}
+		apOut, _, apErr := sendRawSVNProtoSpec(apSrv.Address, spec)
+		if apErr != nil {
+			t.Fatalf("apache (%q): %v", q, apErr)
+		}
+		goOut, _, goErr := sendRawSVNProtoSpec(goAddr, spec)
+		if goErr != nil {
+			t.Fatalf("gosvnserve (%q): %v", q, goErr)
+		}
+		if cErr := compareCommandOutcomes(apOut, goOut); cErr != nil {
+			t.Fatalf("wire divergence for %q:\n%v", q, cErr)
+		}
 	}
 }

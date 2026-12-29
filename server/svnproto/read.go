@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
@@ -21,6 +22,9 @@ const (
 	minGetDirFieldsParam = 5
 	direntBaseItems      = 6
 	direntNamedItems     = 7
+	maxDateCacheHint     = 8
+	epochDateString      = "1970-01-01T00:00:00.000000Z"
+	committedDirentMask  = svn.DirentCreatedRev | svn.DirentTime | svn.DirentLastAuthor
 )
 
 //nolint:gochecknoglobals // process-wide sync.Pool for 4 KiB get-file streaming buffers (no pointers retained)
@@ -261,10 +265,20 @@ func (c *connection) stat(ctx context.Context, params []rasvn.Item) error {
 	if entry == nil {
 		return c.reply("w(())", wireSuccess)
 	}
-	return c.reply("w((l))", wireSuccess, direntItems(*entry, false))
+	return c.reply("w((l))", wireSuccess, direntItems(*entry, false, nil))
 }
 
-func direntItems(entry svn.Dirent, named bool) []rasvn.Item {
+// formatDirentDate formats t as a canonical Subversion timestamp, mapping Go's
+// zero time.Time (missing svn:date) to Unix epoch to match C svn_repos_stat and
+// svn_repos_list leaving dirent->time at apr_time_t(0).
+func formatDirentDate(t time.Time) string {
+	if t.IsZero() {
+		return epochDateString
+	}
+	return svn.FormatDate(t)
+}
+
+func direntItems(entry svn.Dirent, named bool, rawDate *string) []rasvn.Item {
 	capHint := direntBaseItems
 	if named {
 		capHint = direntNamedItems
@@ -278,16 +292,18 @@ func direntItems(entry svn.Dirent, named bool) []rasvn.Item {
 		if !entry.CreatedRev.IsValid() {
 			entry.CreatedRev = 0
 		}
-		if entry.Time.IsZero() {
-			entry.Time = time.Unix(0, 0)
-		}
 	}
 	var opt [2]rasvn.Item
-	var date, author []rasvn.Item
-	if !entry.Time.IsZero() {
-		opt[0] = str(svn.FormatDate(entry.Time))
-		date = opt[0:1]
+	dateStr := epochDateString
+	switch {
+	case rawDate != nil:
+		dateStr = *rawDate
+	case !named:
+		dateStr = formatDirentDate(entry.Time)
 	}
+	opt[0] = str(dateStr)
+	date := opt[0:1]
+	var author []rasvn.Item
 	if entry.LastAuthor != "" {
 		opt[1] = str(entry.LastAuthor)
 		author = opt[1:2]
@@ -369,12 +385,9 @@ func (c *connection) readNode(ctx context.Context, r readRequest, file bool) ([]
 	}
 	reply = append(reply, rasvn.Number(uint64(r.rev)), rasvn.List(propItems(props)...)) //nolint:gosec // readRevision returns a valid revision.
 	if !file {
-		children := make([]rasvn.Item, 0, len(entries))
-		for _, entry := range entries {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
-			}
-			children = append(children, rasvn.List(direntItems(entry, true)...))
+		children, dirErr := c.buildGetDirChildren(ctx, entries, r.fields)
+		if dirErr != nil {
+			return nil, readError(dirErr, r.rev, r.full)
 		}
 		reply = append(reply, rasvn.List(children...))
 	}
@@ -386,6 +399,65 @@ func (c *connection) readNode(ctx context.Context, r readRequest, file bool) ([]
 		reply = append(reply, rasvn.List(ipropsItems...))
 	}
 	return reply, nil
+}
+
+// buildGetDirChildren encodes get-dir dirent tuples matching serve.c:1857-1880:
+// whenever any committed-info field (created-rev, time, or last-author) is
+// requested, get_dir transmits the raw svn:date revprop string (cdate) verbatim
+// and falls back to epoch ("1970-01-01T00:00:00.000000Z") only when cdate is NULL.
+func (c *connection) buildGetDirChildren(ctx context.Context, entries []svn.Dirent, fields svn.DirentFields) ([]rasvn.Item, error) {
+	children := make([]rasvn.Item, 0, len(entries))
+	wantCommitted := fields&committedDirentMask != 0
+	var revDates map[svn.Revnum]string
+	if wantCommitted && len(entries) > 0 {
+		revDates = make(map[svn.Revnum]string, min(len(entries), maxDateCacheHint))
+	}
+	for _, entry := range entries {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		var rawDatePtr *string
+		if wantCommitted && entry.CreatedRev.IsValid() {
+			cdate, err := c.cachedCommittedDate(ctx, revDates, entry.CreatedRev)
+			if err != nil {
+				return nil, err
+			}
+			rawDatePtr = &cdate
+		}
+		children = append(children, rasvn.List(direntItems(entry, true, rawDatePtr)...))
+	}
+	return children, nil
+}
+
+type rawRevPropReader interface {
+	RevisionProps(ctx context.Context, revision svn.Revnum) (svn.Props, error)
+}
+
+func (c *connection) cachedCommittedDate(ctx context.Context, cache map[svn.Revnum]string, rev svn.Revnum) (string, error) {
+	if cached, ok := cache[rev]; ok {
+		return cached, nil
+	}
+	var raw []byte
+	var found bool
+	if rr, ok := c.repository.(rawRevPropReader); ok && rr != nil {
+		rp, err := rr.RevisionProps(ctx, rev)
+		if err != nil {
+			return "", err
+		}
+		raw, found = rp[props.Date]
+	} else {
+		var err error
+		raw, found, err = c.session.RevProp(ctx, rev, props.Date)
+		if err != nil {
+			return "", err
+		}
+	}
+	cdate := epochDateString
+	if found {
+		cdate = string(raw)
+	}
+	cache[rev] = cdate
+	return cdate, nil
 }
 
 // readProps returns the requested properties, and the entries when both come from one read.
