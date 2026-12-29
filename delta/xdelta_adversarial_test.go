@@ -41,40 +41,63 @@ func TestXdeltaBackwardExtensionEmptyTargetAndOpCoalescing(t *testing.T) {
 		t.Fatalf("empty.Validate(): %v", err)
 	}
 
-	// 2. Saturate one rolling-hash bucket past xdeltaMaxBucketChain (256) with
-	// identical 64-byte blocks so a later occurrence of that same 64-byte block
-	// is dropped from the bucket, followed immediately by a unique 64-byte
-	// anchor block. Backward match extension (xdelta.c:309-315) must walk back
-	// from the unique anchor across the unindexed prefix and coalesce into a
-	// single OpSource with 0 literal bytes.
-	repeatedBlock := bytes.Repeat([]byte("R"), xdeltaBlockSize)
+	// 2. Saturate the rolling-hash buckets for the first 3 offsets of
+	// target = prefix + anchorBlock with non-matching decoy blocks so those
+	// positions miss during forward scanning and accumulate as pending literals.
+	// When anchorBlock matches at target offset len(prefix), backward match
+	// extension (xdelta.c:309-315) must walk back across all 3 pending prefix
+	// bytes and emit a single OpSource with 0 literal bytes.
+	bucketOf := func(block []byte) uint32 {
+		return (rollingHash(block) * xdeltaHashMultiplier) >> xdeltaHashShift
+	}
+	findDecoy := func(wantBucket uint32, avoid []byte) []byte {
+		cand := make([]byte, xdeltaBlockSize)
+		for i := range cand {
+			cand[i] = byte(0x80 + (i % 61))
+		}
+		for n := uint32(0); ; n++ {
+			cand[0] = byte(n)
+			cand[1] = byte(n >> 8)
+			cand[2] = byte(n >> 16)
+			cand[3] = byte(n >> 24)
+			if bucketOf(cand) == wantBucket && !bytes.Equal(cand, avoid) {
+				return cand
+			}
+		}
+	}
+
+	prefix := []byte("XYZ")
 	anchorBlock := make([]byte, xdeltaBlockSize)
 	for i := range anchorBlock {
 		anchorBlock[i] = byte(i + 1)
 	}
+	dst := append(append([]byte(nil), prefix...), anchorBlock...)
+	anchorBucket := bucketOf(anchorBlock)
+
 	var src bytes.Buffer
-	for range xdeltaMaxBucketChain + 8 {
-		src.Write(repeatedBlock)
-		src.WriteByte(0xff) // break contiguous run so early copies cannot extend into anchor
+	for k := range len(prefix) {
+		winBlock := dst[k : k+xdeltaBlockSize]
+		b := bucketOf(winBlock)
+		if b == anchorBucket {
+			t.Fatalf("unexpected bucket collision between prefix[%d] and anchorBlock", k)
+		}
+		decoy := findDecoy(b, winBlock)
+		for range xdeltaMaxBucketChain {
+			src.Write(decoy)
+			src.WriteByte(0)
+		}
 	}
-	prefix := []byte("UNALIGNED-PREFIX-")
 	wantStart := src.Len()
-	src.Write(prefix)
-	src.Write(repeatedBlock)
-	src.Write(anchorBlock)
+	src.Write(dst)
+	src.WriteString("END-NO-TRAILER-MATCH")
 
-	var dst bytes.Buffer
-	dst.Write(prefix)
-	dst.Write(repeatedBlock)
-	dst.Write(anchorBlock)
-
-	win := buildWindow(src.Bytes(), dst.Bytes(), 0)
+	win := buildWindow(src.Bytes(), dst, 0)
 	rebuilt, err := ApplyWindow(src.Bytes(), win)
-	if err != nil || !bytes.Equal(rebuilt, dst.Bytes()) {
-		t.Fatalf("ApplyWindow = (%v, match=%v)", err, bytes.Equal(rebuilt, dst.Bytes()))
+	if err != nil || !bytes.Equal(rebuilt, dst) {
+		t.Fatalf("ApplyWindow = (%v, match=%v)", err, bytes.Equal(rebuilt, dst))
 	}
-	if len(win.Ops) != 1 || win.Ops[0] != (Op{Kind: OpSource, Offset: wantStart, Length: dst.Len()}) || len(win.NewData) != 0 {
-		t.Fatalf("backward-extended window = (ops=%+v, newData=%d), want single OpSource at %d len %d", win.Ops, len(win.NewData), wantStart, dst.Len())
+	if len(win.Ops) != 1 || win.Ops[0] != (Op{Kind: OpSource, Offset: wantStart, Length: len(dst)}) || len(win.NewData) != 0 {
+		t.Fatalf("backward-extended window = (ops=%+v, newData=%d), want single OpSource at %d len %d", win.Ops, len(win.NewData), wantStart, len(dst))
 	}
 
 	// 3. Contiguous OpSource and OpNew operations coalesce in place.
