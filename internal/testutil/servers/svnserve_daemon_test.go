@@ -192,3 +192,20 @@ func TestStartGosvnserveSubprocessPIDLogAndTunnelWrapper(t *testing.T) {
 		t.Fatalf("StopGraceful: %v", err)
 	}
 }
+
+func TestFormatSVNSSHPathQuotesMetacharacters(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"/tmp/simple/tunnel.sh", "/tmp/simple/tunnel.sh"},
+		{"/tmp/dir with space/tunnel.sh", `"/tmp/dir with space/tunnel.sh"`},
+		{"C:/Users/O'Brien/tunnel.exe", `"C:/Users/O'Brien/tunnel.exe"`},
+		{`/tmp/dir"quote/tunnel.sh`, `"/tmp/dir\"quote/tunnel.sh"`},
+	} {
+		if got := formatSVNSSHPath(tc.in); got != tc.want {
+			t.Errorf("formatSVNSSHPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

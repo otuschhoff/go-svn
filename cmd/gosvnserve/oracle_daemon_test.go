@@ -563,9 +563,15 @@ func TestDaemonConcurrencySlotsMidCommitShutdownIntegrityAndNativeMirror(t *test
 
 	// Release slot 1 and verify the queued second client finishes cleanly.
 	_ = sess1.Close()
-	if secondErr := <-secondDone; secondErr != nil {
+	select {
+	case secondErr := <-secondDone:
+		if secondErr != nil {
+			cancelSrv()
+			t.Fatalf("queued second session failed after slot release: %v", secondErr)
+		}
+	case <-time.After(10 * time.Second):
 		cancelSrv()
-		t.Fatalf("queued second session failed after slot release: %v", secondErr)
+		t.Fatal("queued second session timed out waiting for --max-threads=1 slot release")
 	}
 
 	// Open an uncommitted transaction over rasvn and trigger daemon shutdown

@@ -199,12 +199,19 @@ func allKeyedSublists(items []rasvn.Item) bool {
 	if len(items) < 2 {
 		return false
 	}
+	allTwoTupleListVal := true
 	for _, it := range items {
 		if it.Kind != rasvn.ListKind || len(it.List) < 2 || it.List[0].Kind != rasvn.StringKind {
 			return false
 		}
+		if len(it.List) != 2 || it.List[1].Kind != rasvn.ListKind {
+			allTwoTupleListVal = false
+		}
 	}
-	return true
+	// Preserve order for 2-tuple ( <path:string> ( <proplist> ) ) lists such as
+	// get-iprops responses, where root-to-child ancestor order is semantically
+	// significant in the ra_svn wire protocol.
+	return !allTwoTupleListVal
 }
 
 func formatCanonicalItem(it rasvn.Item) string {
@@ -269,6 +276,30 @@ func TestDecodeAndCompareSVNProtoFuzzOutcomes(t *testing.T) {
 	}
 	if cmpErr := compareCommandOutcomes(apOut, gsOut); cmpErr != nil {
 		t.Fatalf("expected unordered proplist equality, got %v", cmpErr)
+	}
+
+	// Inherited-property ancestor lists ( ( <path> ( <proplist> ) ) ... ) must
+	// preserve root-to-child ordering while still canonicalizing inner proplists.
+	ipropRootFirst := []byte("( success ( ( ( 0: ( ( 1:b 1:2 ) ( 1:a 1:1 ) ) ) ( 5:trunk ( ( 1:c 1:3 ) ) ) ) ) )\n")
+	ipropRootFirstReorderedProps := []byte("( success ( ( ( 0: ( ( 1:a 1:1 ) ( 1:b 1:2 ) ) ) ( 5:trunk ( ( 1:c 1:3 ) ) ) ) ) )\n")
+	ipropChildFirst := []byte("( success ( ( ( 5:trunk ( ( 1:c 1:3 ) ) ) ( 0: ( ( 1:a 1:1 ) ( 1:b 1:2 ) ) ) ) ) )\n")
+	ip1, err := parseCommandOutcome(ipropRootFirst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip2, err := parseCommandOutcome(ipropRootFirstReorderedProps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip3, err := parseCommandOutcome(ipropChildFirst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmpErr := compareCommandOutcomes(ip1, ip2); cmpErr != nil {
+		t.Fatalf("expected inner iprop proplist reordering to match, got %v", cmpErr)
+	}
+	if cmpErr := compareCommandOutcomes(ip1, ip3); cmpErr == nil {
+		t.Fatal("reversed get-iprops ancestor order was masked by canonicalization")
 	}
 
 	// Matching failure error codes compare equal regardless of server-specific path wording;

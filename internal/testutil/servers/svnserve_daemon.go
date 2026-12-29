@@ -176,10 +176,10 @@ func buildWindowsTunnelLauncher(t testing.TB, binaryPath, repositoryRoot string,
 
 func formatSVNSSHPath(path string) string {
 	slash := filepath.ToSlash(path)
-	if strings.ContainsAny(slash, " \t") {
-		return `"` + slash + `"`
+	if !strings.ContainsAny(slash, " \t'\"") {
+		return slash
 	}
-	return slash
+	return `"` + strings.ReplaceAll(slash, `"`, `\"`) + `"`
 }
 
 func waitForNonEmptyFile(path string, timeout time.Duration) error {
