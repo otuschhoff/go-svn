@@ -141,8 +141,9 @@ func runPairedSVN(
 	apArgs, goArgs []string,
 ) pairedSVNResult {
 	t.Helper()
+	cfgDir := t.TempDir()
 	execSide := func(args []string) (string, time.Duration, error) {
-		full := append([]string{"--non-interactive", "--no-auth-cache"}, args...)
+		full := append([]string{"--non-interactive", "--no-auth-cache", "--config-dir", cfgDir}, args...)
 		t0 := time.Now()
 		out, err := exec.CommandContext(t.Context(), svnBin, full...).CombinedOutput() //nolint:gosec // invokes local svn CLI
 		return string(out), time.Since(t0), err
@@ -262,7 +263,7 @@ func TestOracleSvnserveDaemonAuthConfigAndHotReloadParity(t *testing.T) {
 		{"apache", daemons.Apache.URL + "/basic"},
 		{"gosvn", daemons.Gosvn.URL + "/basic"},
 	} {
-		args := []string{"--non-interactive", "--no-auth-cache", "--username", "alice", "--password", "secret", "-U", side.url, "-m", "alice put", "put", srcFile, "trunk/alice.txt"}
+		args := []string{"--non-interactive", "--no-auth-cache", "--config-dir", t.TempDir(), "--username", "alice", "--password", "secret", "-U", side.url, "-m", "alice put", "put", srcFile, "trunk/alice.txt"}
 		if out, err := exec.CommandContext(t.Context(), svnmuccBin, args...).CombinedOutput(); err != nil { //nolint:gosec // local svnmucc CLI
 			t.Fatalf("%s svnmucc put: %v\n%s", side.name, err, out)
 		}
@@ -359,7 +360,8 @@ func TestOracleSvnserveDaemonFourClientInteropMatrix(t *testing.T) {
 
 			var apBaseURL, goBaseURL string
 			var apEnv, goEnv []string
-			authFlags := []string{"--non-interactive", "--no-auth-cache", "--username", "alice", "--password", "secret"}
+			isolatedCfg := t.TempDir()
+			authFlags := []string{"--non-interactive", "--no-auth-cache", "--config-dir", isolatedCfg, "--username", "alice", "--password", "secret"}
 			syncFlags := []string{
 				"--non-interactive", "--no-auth-cache",
 				"--source-username", "alice", "--source-password", "secret",
@@ -387,7 +389,7 @@ func TestOracleSvnserveDaemonFourClientInteropMatrix(t *testing.T) {
 				goBaseURL = "svn+ssh://localhost"
 				apEnv = append(os.Environ(), "SVN_SSH="+apSSH)
 				goEnv = append(os.Environ(), "SVN_SSH="+goSSH)
-				authFlags = []string{"--non-interactive", "--no-auth-cache"}
+				authFlags = []string{"--non-interactive", "--no-auth-cache", "--config-dir", isolatedCfg}
 				syncFlags = []string{"--non-interactive", "--no-auth-cache"}
 			}
 
@@ -473,8 +475,9 @@ func TestOracleSvnserveDaemonFourClientInteropMatrix(t *testing.T) {
 			// 4. Both Apache svnsync AND native gosvnsync mirroring against both servers.
 			exerciseSvnsyncPair := func(baseURL string, env []string) (time.Duration, time.Duration) {
 				tC := time.Now()
-				runTool(env, svnsyncBin, append(append([]string{"init"}, syncFlags...), baseURL+"/sync-c", baseURL+"/basic")...)
-				runTool(env, svnsyncBin, append(append([]string{"sync"}, syncFlags...), baseURL+"/sync-c")...)
+				cCfgDir := t.TempDir()
+				runTool(env, svnsyncBin, append(append([]string{"init", "--config-dir", cCfgDir}, syncFlags...), baseURL+"/sync-c", baseURL+"/basic")...)
+				runTool(env, svnsyncBin, append(append([]string{"sync", "--config-dir", cCfgDir}, syncFlags...), baseURL+"/sync-c")...)
 				cDur := time.Since(tC)
 
 				tG := time.Now()

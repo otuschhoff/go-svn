@@ -215,6 +215,83 @@ func verifyPostHandshakeMaxRequestSize(t *testing.T, addr, user, credKey string)
 	}
 }
 
+func fetchReplaySvndiff1Stream(t *testing.T, addr, user, credKey string, rev int) []byte {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	dec := rasvn.NewReader(conn)
+	if _, err = dec.Decode(); err != nil {
+		t.Fatalf("decode greeting: %v", err)
+	}
+	repoURL := "svn://" + addr + "/basic"
+	if _, err = fmt.Fprintf(conn, "( 2 ( edit-pipeline svndiff1 absent-entries depth mergeinfo log-revprops ) %d:%s 10:replay-cap ( ) )\n", len(repoURL), repoURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = dec.Decode(); err != nil {
+		t.Fatalf("decode auth challenge: %v", err)
+	}
+	if _, err = io.WriteString(conn, "( CRAM-MD5 ( ) )\n"); err != nil {
+		t.Fatal(err)
+	}
+	stepItem, err := dec.Decode()
+	if err != nil || stepItem.Kind != rasvn.ListKind || len(stepItem.List) < 2 || len(stepItem.List[1].List) == 0 {
+		t.Fatalf("decode CRAM-MD5 step: (%+v, %v)", stepItem, err)
+	}
+	mac := hmac.New(md5.New, []byte(credKey))
+	_, _ = mac.Write(stepItem.List[1].List[0].String)
+	reply := user + " " + hex.EncodeToString(mac.Sum(nil))
+	if _, err = fmt.Fprintf(conn, "%d:%s ", len(reply), reply); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = dec.Decode(); err != nil {
+		t.Fatalf("decode auth result: %v", err)
+	}
+	if _, err = dec.Decode(); err != nil {
+		t.Fatalf("decode repos info: %v", err)
+	}
+
+	// Send update from r4 to r5 so gosvnserve streams outgoing svndiff1 chunks.
+	if _, err = fmt.Fprintf(conn, "( update ( ( %d ) 0: true infinity false ) )\n", rev); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = dec.Decode(); err != nil {
+		t.Fatalf("decode update auth request: %v", err)
+	}
+	if _, err = io.WriteString(conn, "( set-path ( 0: 4 false ( ) infinity ) ) ( finish-report ( ) )\n"); err != nil {
+		t.Fatal(err)
+	}
+	// Read post-report auth request.
+	if _, err = dec.Decode(); err != nil {
+		t.Fatalf("decode post-report auth request: %v", err)
+	}
+	var svndiff bytes.Buffer
+	for {
+		item, stepErr := dec.Decode()
+		if stepErr != nil {
+			t.Fatalf("decode replay editor item: %v", stepErr)
+		}
+		if item.Kind != rasvn.ListKind || len(item.List) < 2 || item.List[0].Kind != rasvn.WordKind {
+			continue
+		}
+		cmdName := item.List[0].Word
+		if cmdName == "textdelta-chunk" && item.List[1].Kind == rasvn.ListKind && len(item.List[1].List) >= 2 {
+			svndiff.Write(item.List[1].List[1].String)
+		}
+		if cmdName == "close-edit" || cmdName == "abort-edit" {
+			_, _ = io.WriteString(conn, "( success ( ) )\n")
+			break
+		}
+	}
+	// Read final command response after close-edit acknowledgement.
+	_, _ = dec.Decode()
+	return svndiff.Bytes()
+}
+
 // TestDaemonWireFramingModesCompressionAndLimits exercises compiled gosvnserve
 // wire behavior across daemon (-d), listen-once (-X), inetd (-i), and SSH
 // tunnel (-t --tunnel-user) modes, compression levels (-c 0 vs -c 9),
@@ -226,8 +303,11 @@ func TestDaemonWireFramingModesCompressionAndLimits(t *testing.T) {
 	ctx := t.Context()
 
 	// 1. Verify compression levels -c 0 (uncompressed svndiff) and -c 9 (zlib)
-	//    round-trip commits and reads accurately, plus --max-request-size=1
-	//    rejects >1 MiB wire frames without crashing the daemon.
+	//    round-trip commits AND outgoing server-encoded svndiff1 replay streams,
+	//    plus --max-request-size=1 and --max-auth-attempts=2 enforcement.
+	svndiffWireBytes := make(map[int]int, 2)
+	const repeatedLine = "compressible-svnserve-payload-line\n"
+	expectedPayload := bytes.Repeat([]byte(repeatedLine), 600)
 	for _, comp := range []int{0, 9} {
 		parentDir := t.TempDir()
 		seedSvnserveBasicRepo(t, parentDir, "basic")
@@ -248,22 +328,41 @@ func TestDaemonWireFramingModesCompressionAndLimits(t *testing.T) {
 			srv.Close()
 			t.Fatalf("ra.Open(c=%d): %v", comp, err)
 		}
-		payload := bytes.Repeat([]byte("compressible-svnserve-payload-line\n"), 600)
 		fileRel := fmt.Sprintf("trunk/comp-%d.txt", comp)
-		newRev, err := commitSingleFileOverRA(ctx, sess, fileRel, "compression test", payload)
+		newRev, err := commitSingleFileOverRA(ctx, sess, fileRel, "compression test", expectedPayload)
+		_ = sess.Close()
 		if err != nil || newRev != 5 {
-			_ = sess.Close()
 			srv.Close()
 			t.Fatalf("commit(c=%d) = (%d, %v), want (5, nil)", comp, newRev, err)
 		}
-		var gotBuf bytes.Buffer
-		gotRev, _, err := sess.GetFile(ctx, fileRel, newRev, &gotBuf, false)
-		_ = sess.Close()
-		if err != nil || gotRev != 5 || !bytes.Equal(gotBuf.Bytes(), payload) {
-			srv.Close()
-			t.Fatalf("GetFile(c=%d) = (rev=%d, len=%d, err=%v), want (5, %d, nil)", comp, gotRev, gotBuf.Len(), err, len(payload))
+
+		// Explicitly negotiate svndiff1 and capture the server-emitted replay
+		// textdelta-chunk stream for rev 5 to verify outgoing -c 0 vs -c 9 encoding.
+		svndiffRaw := fetchReplaySvndiff1Stream(t, srv.Address, "alice", "secret", 5)
+		wantMagic := []byte("SVN\x01")
+		if comp == 0 {
+			wantMagic = []byte("SVN\x00")
 		}
-		perf.RecordTarget(fmt.Sprintf("RASVN:Commit+GetFile(c=%d)", comp), time.Since(t0), int64(len(payload)))
+		if !bytes.HasPrefix(svndiffRaw, wantMagic) {
+			srv.Close()
+			t.Fatalf("update(c=%d) svndiff header = %q, want %q", comp, svndiffRaw[:min(4, len(svndiffRaw))], wantMagic)
+		}
+		winReader, err := delta.NewSvndiffReader(bytes.NewReader(svndiffRaw))
+		if err != nil {
+			srv.Close()
+			t.Fatalf("NewSvndiffReader(c=%d): %v", comp, err)
+		}
+		var decoded bytes.Buffer
+		if _, err = delta.Apply(bytes.NewReader(nil), &decoded, winReader, nil); err != nil {
+			srv.Close()
+			t.Fatalf("delta.Apply(c=%d): %v", comp, err)
+		}
+		if !bytes.Equal(decoded.Bytes(), expectedPayload) {
+			srv.Close()
+			t.Fatalf("decoded replay payload(c=%d) len=%d, want %d", comp, decoded.Len(), len(expectedPayload))
+		}
+		svndiffWireBytes[comp] = len(svndiffRaw)
+		perf.RecordTarget(fmt.Sprintf("RASVN:Commit+ReplaySvndiff1(c=%d)", comp), time.Since(t0), int64(len(svndiffRaw)))
 
 		// Verify --max-auth-attempts=2 on a single TCP connection: attempt 1
 		// receives a retryable failure tuple, attempt 2 receives a failure tuple
@@ -291,6 +390,10 @@ func TestDaemonWireFramingModesCompressionAndLimits(t *testing.T) {
 		if err := srv.StopGraceful(); err != nil {
 			t.Fatalf("StopGraceful(c=%d): %v", comp, err)
 		}
+	}
+	if svndiffWireBytes[9] >= svndiffWireBytes[0]/2 {
+		t.Fatalf("expected -c 9 outgoing svndiff1 (%d B) to be substantially smaller than -c 0 (%d B)",
+			svndiffWireBytes[9], svndiffWireBytes[0])
 	}
 
 	// 2. Verify --read-only (-R) blocks mutations even when auth-access = write.
@@ -480,18 +583,21 @@ func TestDaemonConcurrencySlotsMidCommitShutdownIntegrityAndNativeMirror(t *test
 	}
 	rootEd, err := ed.OpenRoot(ctx, 4)
 	if err != nil {
+		_ = ed.AbortEdit(ctx)
 		_ = midSess.Close()
 		cancelSrv()
 		t.Fatalf("OpenRoot: %v", err)
 	}
 	fileEd, err := rootEd.AddFile(ctx, "trunk/never-committed.txt", nil)
 	if err != nil {
+		_ = ed.AbortEdit(ctx)
 		_ = midSess.Close()
 		cancelSrv()
 		t.Fatalf("AddFile: %v", err)
 	}
 	_, err = fileEd.ApplyTextDelta(ctx, nil)
 	if err != nil {
+		_ = ed.AbortEdit(ctx)
 		_ = midSess.Close()
 		cancelSrv()
 		t.Fatalf("ApplyTextDelta: %v", err)

@@ -182,6 +182,26 @@ func formatSVNSSHPath(path string) string {
 	return slash
 }
 
+func waitForNonEmptyFile(path string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = defaultStartupTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		raw, err := os.ReadFile(path) //nolint:gosec // test harness PID file path
+		if err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return fmt.Errorf("read %s: %w", path, err)
+			}
+			return fmt.Errorf("%s remained empty after %s", path, timeout)
+		}
+		time.Sleep(processPollInterval)
+	}
+}
+
 func (opts *SvnserveSuiteOptions) applyDefaults() {
 	if opts.Host == "" {
 		opts.Host = "127.0.0.1"
@@ -472,6 +492,12 @@ func StartGosvnserve(t testing.TB, binPath, reposRoot string, opts SvnserveSuite
 	if err := proc.waitForTCP(address, opts.StartupTimeout); err != nil {
 		_ = proc.stop()
 		t.Fatalf("start gosvnserve: %v", err)
+	}
+	if artifacts.GoPIDPath != "" {
+		if err := waitForNonEmptyFile(artifacts.GoPIDPath, opts.StartupTimeout); err != nil {
+			_ = proc.stop()
+			t.Fatalf("wait for gosvnserve PID file %s: %v", artifacts.GoPIDPath, err)
+		}
 	}
 	if opts.Perf != nil {
 		opts.Perf.RecordTarget("Daemon:Startup", time.Since(t0), 0)
