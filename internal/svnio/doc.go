@@ -11,15 +11,18 @@ import (
 // ErrFileTooLarge indicates ReadFileLimit observed more than maxBytes.
 var ErrFileTooLarge = errors.New("file exceeds maximum size")
 
-func readFileBoundedWithInfo(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
+func readFileBounded(path string, maxBytes int64, wantInfo bool) ([]byte, os.FileInfo, error) {
 	file, err := os.Open(path) //nolint:gosec // callers pass validated repository paths
 	if err != nil {
 		return nil, nil, err //nolint:wrapcheck // platform wrapper formats path context after optional retry
 	}
 	defer func() { _ = file.Close() }()
-	info, statErr := file.Stat()
-	if statErr != nil {
-		return nil, nil, statErr //nolint:wrapcheck // platform wrapper formats path context after optional retry
+	var info os.FileInfo
+	if wantInfo {
+		info, err = file.Stat()
+		if err != nil {
+			return nil, nil, err //nolint:wrapcheck // platform wrapper formats path context after optional retry
+		}
 	}
 	// Avoid maxBytes+1 signed overflow when maxBytes == math.MaxInt64.
 	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
