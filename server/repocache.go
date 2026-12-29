@@ -261,7 +261,9 @@ func trimIdlePoolToBudget(startIdx, maxAllowed int) {
 func (s *repoPoolShard) removeEntryLocked(i int) *repos.Repository {
 	e := s.entries[i]
 	e.evicted = true
-	s.entries = append(s.entries[:i], s.entries[i+1:]...)
+	copy(s.entries[i:], s.entries[i+1:])
+	s.entries[len(s.entries)-1] = nil
+	s.entries = s.entries[:len(s.entries)-1]
 	if e.leases == 0 {
 		idlePooledRepos.Add(-1)
 		return e.repo

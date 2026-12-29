@@ -160,8 +160,6 @@ type DualHTTPDDaemons struct {
 
 // BuildGosvnHTTPDBinary compiles ./cmd/gosvn-httpd with CGO_ENABLED=0 into a
 // temporary executable for subprocess E2E conformance tests.
-// BuildGosvnHTTPDBinary compiles ./cmd/gosvn-httpd with CGO_ENABLED=0 into a
-// temporary executable for subprocess E2E conformance tests.
 func BuildGosvnHTTPDBinary(t testing.TB) string {
 	t.Helper()
 	return buildDaemonBinary(t, "./cmd/gosvn-httpd", "gosvn-httpd")
