@@ -10,18 +10,26 @@ import (
 // Compose forwards edits to each non-nil editor in order. Opening a child stops
 // at the first failure; operations that return only an error join all failures.
 func Compose(editors ...Editor) Editor {
-	filtered := make([]Editor, 0, len(editors))
+	nonNilCount := 0
+	var single Editor
 	for _, editor := range editors {
 		if editor != nil {
-			filtered = append(filtered, editor)
+			nonNilCount++
+			single = editor
 		}
 	}
-	switch len(filtered) {
+	switch nonNilCount {
 	case 0:
 		return Noop()
 	case 1:
-		return filtered[0]
+		return single
 	default:
+		filtered := make([]Editor, 0, nonNilCount)
+		for _, editor := range editors {
+			if editor != nil {
+				filtered = append(filtered, editor)
+			}
+		}
 		return &composedEditor{editors: filtered}
 	}
 }
@@ -41,6 +49,10 @@ type (
 )
 
 func (editor *composedEditor) SetTargetRevision(ctx context.Context, revision svn.Revnum) error {
+	if editor == nil {
+		return nil
+	}
+	ctx = nonNilContext(ctx)
 	var result error
 	for _, child := range editor.editors {
 		result = errors.Join(result, child.SetTargetRevision(ctx, revision))
@@ -49,6 +61,10 @@ func (editor *composedEditor) SetTargetRevision(ctx context.Context, revision sv
 }
 
 func (editor *composedEditor) OpenRoot(ctx context.Context, revision svn.Revnum) (DirEditor, error) {
+	if editor == nil {
+		return noopDir{}, nil
+	}
+	ctx = nonNilContext(ctx)
 	children := make([]DirEditor, 0, len(editor.editors))
 	for i, child := range editor.editors {
 		opened, err := child.OpenRoot(ctx, revision)
@@ -66,10 +82,17 @@ func (editor *composedEditor) OpenRoot(ctx context.Context, revision svn.Revnum)
 			children = append(children, opened)
 		}
 	}
+	if len(children) == 0 {
+		return noopDir{}, nil
+	}
 	return &composedDir{editors: children}, nil
 }
 
 func (editor *composedEditor) CloseEdit(ctx context.Context) error {
+	if editor == nil {
+		return nil
+	}
+	ctx = nonNilContext(ctx)
 	var result error
 	for _, child := range editor.editors {
 		result = errors.Join(result, child.CloseEdit(ctx))
@@ -78,6 +101,10 @@ func (editor *composedEditor) CloseEdit(ctx context.Context) error {
 }
 
 func (editor *composedEditor) AbortEdit(ctx context.Context) error {
+	if editor == nil {
+		return nil
+	}
+	ctx = nonNilContext(ctx)
 	var result error
 	for _, child := range editor.editors {
 		result = errors.Join(result, child.AbortEdit(ctx))
@@ -86,6 +113,10 @@ func (editor *composedEditor) AbortEdit(ctx context.Context) error {
 }
 
 func (directory *composedDir) DeleteEntry(ctx context.Context, path string, revision svn.Revnum) error {
+	if directory == nil {
+		return nil
+	}
+	ctx = nonNilContext(ctx)
 	var result error
 	for _, child := range directory.editors {
 		result = errors.Join(result, child.DeleteEntry(ctx, path, revision))
@@ -94,14 +125,19 @@ func (directory *composedDir) DeleteEntry(ctx context.Context, path string, revi
 }
 
 func (directory *composedDir) AddDirectory(ctx context.Context, path string, source *CopySource) (DirEditor, error) {
+	ctx = nonNilContext(ctx)
 	return directory.openDirs(ctx, func(child DirEditor) (DirEditor, error) { return child.AddDirectory(ctx, path, source) })
 }
 
 func (directory *composedDir) OpenDirectory(ctx context.Context, path string, revision svn.Revnum) (DirEditor, error) {
+	ctx = nonNilContext(ctx)
 	return directory.openDirs(ctx, func(child DirEditor) (DirEditor, error) { return child.OpenDirectory(ctx, path, revision) })
 }
 
 func (directory *composedDir) openDirs(ctx context.Context, open func(DirEditor) (DirEditor, error)) (DirEditor, error) {
+	if directory == nil {
+		return noopDir{}, nil
+	}
 	children := make([]DirEditor, 0, len(directory.editors))
 	for _, child := range directory.editors {
 		opened, err := open(child)
@@ -116,10 +152,17 @@ func (directory *composedDir) openDirs(ctx context.Context, open func(DirEditor)
 			children = append(children, opened)
 		}
 	}
+	if len(children) == 0 {
+		return noopDir{}, nil
+	}
 	return &composedDir{editors: children}, nil
 }
 
 func (directory *composedDir) ChangeProp(ctx context.Context, name string, value []byte) error {
+	if directory == nil {
+		return nil
+	}
+	ctx = nonNilContext(ctx)
 	var result error
 	for _, child := range directory.editors {
 		result = errors.Join(result, child.ChangeProp(ctx, name, value))
@@ -128,6 +171,10 @@ func (directory *composedDir) ChangeProp(ctx context.Context, name string, value
 }
 
 func (directory *composedDir) AbsentDirectory(ctx context.Context, path string) error {
+	if directory == nil {
+		return nil
+	}
+	ctx = nonNilContext(ctx)
 	var result error
 	for _, child := range directory.editors {
 		result = errors.Join(result, child.AbsentDirectory(ctx, path))
@@ -136,14 +183,19 @@ func (directory *composedDir) AbsentDirectory(ctx context.Context, path string) 
 }
 
 func (directory *composedDir) AddFile(ctx context.Context, path string, source *CopySource) (FileEditor, error) {
+	ctx = nonNilContext(ctx)
 	return directory.openFiles(ctx, func(child DirEditor) (FileEditor, error) { return child.AddFile(ctx, path, source) })
 }
 
 func (directory *composedDir) OpenFile(ctx context.Context, path string, revision svn.Revnum) (FileEditor, error) {
+	ctx = nonNilContext(ctx)
 	return directory.openFiles(ctx, func(child DirEditor) (FileEditor, error) { return child.OpenFile(ctx, path, revision) })
 }
 
 func (directory *composedDir) openFiles(ctx context.Context, open func(DirEditor) (FileEditor, error)) (FileEditor, error) {
+	if directory == nil {
+		return noopFile{}, nil
+	}
 	children := make([]FileEditor, 0, len(directory.editors))
 	for _, child := range directory.editors {
 		opened, err := open(child)
@@ -158,10 +210,17 @@ func (directory *composedDir) openFiles(ctx context.Context, open func(DirEditor
 			children = append(children, opened)
 		}
 	}
+	if len(children) == 0 {
+		return noopFile{}, nil
+	}
 	return &composedFile{editors: children}, nil
 }
 
 func (directory *composedDir) AbsentFile(ctx context.Context, path string) error {
+	if directory == nil {
+		return nil
+	}
+	ctx = nonNilContext(ctx)
 	var result error
 	for _, child := range directory.editors {
 		result = errors.Join(result, child.AbsentFile(ctx, path))
@@ -170,6 +229,10 @@ func (directory *composedDir) AbsentFile(ctx context.Context, path string) error
 }
 
 func (directory *composedDir) Close(ctx context.Context) error {
+	if directory == nil {
+		return nil
+	}
+	ctx = nonNilContext(ctx)
 	var result error
 	for _, child := range directory.editors {
 		result = errors.Join(result, child.Close(ctx))
@@ -178,6 +241,10 @@ func (directory *composedDir) Close(ctx context.Context) error {
 }
 
 func (file *composedFile) ApplyTextDelta(ctx context.Context, checksum *svn.Checksum) (WindowHandler, error) {
+	if file == nil {
+		return nil, nil
+	}
+	ctx = nonNilContext(ctx)
 	handlers := make([]WindowHandler, 0, len(file.editors))
 	for _, child := range file.editors {
 		handler, err := child.ApplyTextDelta(ctx, checksum)
@@ -198,6 +265,10 @@ func (file *composedFile) ApplyTextDelta(ctx context.Context, checksum *svn.Chec
 }
 
 func (file *composedFile) ChangeProp(ctx context.Context, name string, value []byte) error {
+	if file == nil {
+		return nil
+	}
+	ctx = nonNilContext(ctx)
 	var result error
 	for _, child := range file.editors {
 		result = errors.Join(result, child.ChangeProp(ctx, name, value))
@@ -206,6 +277,10 @@ func (file *composedFile) ChangeProp(ctx context.Context, name string, value []b
 }
 
 func (file *composedFile) Close(ctx context.Context, checksum *svn.Checksum) error {
+	if file == nil {
+		return nil
+	}
+	ctx = nonNilContext(ctx)
 	var result error
 	for _, child := range file.editors {
 		result = errors.Join(result, child.Close(ctx, checksum))

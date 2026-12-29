@@ -22,40 +22,27 @@ type depthEditor struct {
 	depth  svn.Depth
 	target string
 }
+
 type depthDir struct {
 	DirEditor
-	depth  svn.Depth
-	target string
+	depth   svn.Depth
+	target  string
+	dirPath string
+}
+
+func (wrapper *depthEditor) SetTargetRevision(ctx context.Context, rev svn.Revnum) error {
+	if wrapper == nil || wrapper.Editor == nil {
+		return nil
+	}
+	return wrapper.Editor.SetTargetRevision(nonNilContext(ctx), rev)
 }
 
 func (wrapper *depthEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (DirEditor, error) {
-	child, err := wrapper.Editor.OpenRoot(ctx, rev)
-	if err != nil || child == nil {
-		return nil, err
-	}
-	return &depthDir{DirEditor: child, depth: wrapper.depth, target: wrapper.target}, nil
-}
-
-func (wrapper *depthDir) DeleteEntry(ctx context.Context, path string, rev svn.Revnum) error {
-	if !allowsFile(wrapper.depth, relativeLevel(wrapper.target, path)) {
-		return nil
-	}
-	return wrapper.DirEditor.DeleteEntry(ctx, path, rev)
-}
-
-func (wrapper *depthDir) AddDirectory(ctx context.Context, path string, source *CopySource) (DirEditor, error) {
-	return wrapper.directory(ctx, path, func() (DirEditor, error) { return wrapper.DirEditor.AddDirectory(ctx, path, source) })
-}
-
-func (wrapper *depthDir) OpenDirectory(ctx context.Context, path string, rev svn.Revnum) (DirEditor, error) {
-	return wrapper.directory(ctx, path, func() (DirEditor, error) { return wrapper.DirEditor.OpenDirectory(ctx, path, rev) })
-}
-
-func (wrapper *depthDir) directory(_ context.Context, path string, open func() (DirEditor, error)) (DirEditor, error) {
-	if !allowsDirectory(wrapper.depth, relativeLevel(wrapper.target, path)) {
+	if wrapper == nil || wrapper.Editor == nil {
 		return noopDir{}, nil
 	}
-	child, err := open()
+	ctx = nonNilContext(ctx)
+	child, err := wrapper.Editor.OpenRoot(ctx, rev)
 	if err != nil {
 		return nil, err
 	}
@@ -65,23 +52,154 @@ func (wrapper *depthDir) directory(_ context.Context, path string, open func() (
 	return &depthDir{DirEditor: child, depth: wrapper.depth, target: wrapper.target}, nil
 }
 
+func (wrapper *depthEditor) CloseEdit(ctx context.Context) error {
+	if wrapper == nil || wrapper.Editor == nil {
+		return nil
+	}
+	return wrapper.Editor.CloseEdit(nonNilContext(ctx))
+}
+
+func (wrapper *depthEditor) AbortEdit(ctx context.Context) error {
+	if wrapper == nil || wrapper.Editor == nil {
+		return nil
+	}
+	return wrapper.Editor.AbortEdit(nonNilContext(ctx))
+}
+
+func (wrapper *depthDir) allowsAllUnscoped() bool {
+	return wrapper.target == "" && (wrapper.depth == svn.DepthInfinity || wrapper.depth == svn.DepthUnknown)
+}
+
+func (wrapper *depthDir) inTargetScope() bool {
+	if !allowsDirectory(wrapper.depth, 0) {
+		return false
+	}
+	return wrapper.target == "" || svnpath.RelpathIsAncestor(wrapper.target, wrapper.dirPath)
+}
+
+func (wrapper *depthDir) DeleteEntry(ctx context.Context, path string, rev svn.Revnum) error {
+	if wrapper == nil || wrapper.DirEditor == nil {
+		return nil
+	}
+	if !wrapper.allowsAllUnscoped() && !allowsFile(wrapper.depth, relativeLevel(wrapper.target, path)) {
+		return nil
+	}
+	return wrapper.DirEditor.DeleteEntry(nonNilContext(ctx), path, rev)
+}
+
+func (wrapper *depthDir) AddDirectory(ctx context.Context, path string, source *CopySource) (DirEditor, error) {
+	if wrapper == nil || wrapper.DirEditor == nil {
+		return noopDir{}, nil
+	}
+	ctx = nonNilContext(ctx)
+	return wrapper.directory(path, func() (DirEditor, error) { return wrapper.DirEditor.AddDirectory(ctx, path, source) })
+}
+
+func (wrapper *depthDir) OpenDirectory(ctx context.Context, path string, rev svn.Revnum) (DirEditor, error) {
+	if wrapper == nil || wrapper.DirEditor == nil {
+		return noopDir{}, nil
+	}
+	ctx = nonNilContext(ctx)
+	return wrapper.directory(path, func() (DirEditor, error) { return wrapper.DirEditor.OpenDirectory(ctx, path, rev) })
+}
+
+func (wrapper *depthDir) directory(path string, open func() (DirEditor, error)) (DirEditor, error) {
+	var canonPath string
+	if wrapper.allowsAllUnscoped() {
+		canonPath = path
+	} else {
+		canonPath = svnpath.RelpathCanonicalize(path)
+		if !allowsDirectory(wrapper.depth, relativeLevelCanonical(wrapper.target, canonPath)) {
+			return noopDir{}, nil
+		}
+	}
+	child, err := open()
+	if err != nil {
+		return nil, err
+	}
+	if child == nil {
+		return noopDir{}, nil
+	}
+	return &depthDir{DirEditor: child, depth: wrapper.depth, target: wrapper.target, dirPath: canonPath}, nil
+}
+
+func (wrapper *depthDir) ChangeProp(ctx context.Context, name string, value []byte) error {
+	if wrapper == nil || wrapper.DirEditor == nil || !wrapper.inTargetScope() {
+		return nil
+	}
+	return wrapper.DirEditor.ChangeProp(nonNilContext(ctx), name, value)
+}
+
+func (wrapper *depthDir) AbsentDirectory(ctx context.Context, path string) error {
+	if wrapper == nil || wrapper.DirEditor == nil || !wrapper.allowsAbsent(path) {
+		return nil
+	}
+	return wrapper.DirEditor.AbsentDirectory(nonNilContext(ctx), path)
+}
+
 func (wrapper *depthDir) AddFile(ctx context.Context, path string, source *CopySource) (FileEditor, error) {
-	return wrapper.file(ctx, path, func() (FileEditor, error) { return wrapper.DirEditor.AddFile(ctx, path, source) })
+	if wrapper == nil || wrapper.DirEditor == nil {
+		return noopFile{}, nil
+	}
+	ctx = nonNilContext(ctx)
+	return wrapper.file(path, func() (FileEditor, error) { return wrapper.DirEditor.AddFile(ctx, path, source) })
 }
 
 func (wrapper *depthDir) OpenFile(ctx context.Context, path string, rev svn.Revnum) (FileEditor, error) {
-	return wrapper.file(ctx, path, func() (FileEditor, error) { return wrapper.DirEditor.OpenFile(ctx, path, rev) })
-}
-
-func (wrapper *depthDir) file(_ context.Context, path string, open func() (FileEditor, error)) (FileEditor, error) {
-	if !allowsFile(wrapper.depth, relativeLevel(wrapper.target, path)) {
+	if wrapper == nil || wrapper.DirEditor == nil {
 		return noopFile{}, nil
 	}
-	return open()
+	ctx = nonNilContext(ctx)
+	return wrapper.file(path, func() (FileEditor, error) { return wrapper.DirEditor.OpenFile(ctx, path, rev) })
+}
+
+func (wrapper *depthDir) file(path string, open func() (FileEditor, error)) (FileEditor, error) {
+	if !wrapper.allowsAllUnscoped() && !allowsFile(wrapper.depth, relativeLevel(wrapper.target, path)) {
+		return noopFile{}, nil
+	}
+	child, err := open()
+	if err != nil {
+		return nil, err
+	}
+	if child == nil {
+		return noopFile{}, nil
+	}
+	return child, nil
+}
+
+func (wrapper *depthDir) AbsentFile(ctx context.Context, path string) error {
+	if wrapper == nil || wrapper.DirEditor == nil || !wrapper.allowsAbsent(path) {
+		return nil
+	}
+	return wrapper.DirEditor.AbsentFile(nonNilContext(ctx), path)
+}
+
+func (wrapper *depthDir) Close(ctx context.Context) error {
+	if wrapper == nil || wrapper.DirEditor == nil {
+		return nil
+	}
+	return wrapper.DirEditor.Close(nonNilContext(ctx))
+}
+
+// allowsAbsent mirrors Apache Subversion 1.15.0
+// subversion/libsvn_delta/depth_filter_editor.c:348-377: absent entries on an
+// included directory are forwarded (even under DepthEmpty), while DepthExclude
+// and out-of-target ancestor siblings are suppressed.
+func (wrapper *depthDir) allowsAbsent(path string) bool {
+	if !allowsDirectory(wrapper.depth, 0) {
+		return false
+	}
+	if wrapper.target == "" || svnpath.RelpathIsAncestor(wrapper.target, wrapper.dirPath) {
+		return true
+	}
+	return svnpath.RelpathCanonicalize(path) == wrapper.target
 }
 
 func relativeLevel(target, path string) int {
-	path = svnpath.RelpathCanonicalize(path)
+	return relativeLevelCanonical(target, svnpath.RelpathCanonicalize(path))
+}
+
+func relativeLevelCanonical(target, path string) int {
 	if target != "" {
 		remaining, ok := svnpath.RelpathSkipAncestor(target, path)
 		if !ok {

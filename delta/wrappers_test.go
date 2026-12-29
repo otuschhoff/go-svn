@@ -166,6 +166,14 @@ func (d nilChildDir) OpenDirectory(context.Context, string, svn.Revnum) (DirEdit
 	return nil, d.err
 }
 
+func (d nilChildDir) AddFile(context.Context, string, *CopySource) (FileEditor, error) {
+	return nil, d.err
+}
+
+func (d nilChildDir) OpenFile(context.Context, string, svn.Revnum) (FileEditor, error) {
+	return nil, d.err
+}
+
 type nilChildEditor struct {
 	noopEditor
 	dir nilChildDir
@@ -202,6 +210,20 @@ func TestDepthFilterNilChildFallbackAndErrorPropagation(t *testing.T) {
 	}
 	if err = opened.Close(ctx); err != nil {
 		t.Fatalf("opened.Close: %v", err)
+	}
+	addedFile, err := root.AddFile(ctx, "f1", nil)
+	if err != nil || addedFile == nil {
+		t.Fatalf("AddFile = (%#v, %v), want non-nil FileEditor and nil error", addedFile, err)
+	}
+	if err = addedFile.Close(ctx, nil); err != nil {
+		t.Fatalf("addedFile.Close: %v", err)
+	}
+	openedFile, err := root.OpenFile(ctx, "f2", 1)
+	if err != nil || openedFile == nil {
+		t.Fatalf("OpenFile = (%#v, %v), want non-nil FileEditor and nil error", openedFile, err)
+	}
+	if err = openedFile.Close(ctx, nil); err != nil {
+		t.Fatalf("openedFile.Close: %v", err)
 	}
 	if err = root.Close(ctx); err != nil {
 		t.Fatalf("root.Close: %v", err)
@@ -296,5 +318,153 @@ func TestNilCodecStreamGuardsAndComposeFastPaths(t *testing.T) {
 		return nil, nil
 	}); err != nil {
 		t.Fatalf("PathDriver(nil ctx) = %v", err)
+	}
+}
+
+type strictNonNilCtxEditor struct{}
+
+func requireNonNilCtx(ctx context.Context) {
+	if ctx == nil {
+		panic("nil context forwarded to downstream Editor")
+	}
+}
+
+func (strictNonNilCtxEditor) SetTargetRevision(ctx context.Context, _ svn.Revnum) error {
+	requireNonNilCtx(ctx)
+	return nil
+}
+
+func (strictNonNilCtxEditor) OpenRoot(ctx context.Context, _ svn.Revnum) (DirEditor, error) {
+	requireNonNilCtx(ctx)
+	return strictNonNilCtxDir{}, nil
+}
+
+func (strictNonNilCtxEditor) CloseEdit(ctx context.Context) error { requireNonNilCtx(ctx); return nil }
+
+func (strictNonNilCtxEditor) AbortEdit(ctx context.Context) error { requireNonNilCtx(ctx); return nil }
+
+type strictNonNilCtxDir struct{}
+
+func (strictNonNilCtxDir) DeleteEntry(ctx context.Context, _ string, _ svn.Revnum) error {
+	requireNonNilCtx(ctx)
+	return nil
+}
+
+func (strictNonNilCtxDir) AddDirectory(ctx context.Context, _ string, _ *CopySource) (DirEditor, error) {
+	requireNonNilCtx(ctx)
+	return strictNonNilCtxDir{}, nil
+}
+
+func (strictNonNilCtxDir) OpenDirectory(ctx context.Context, _ string, _ svn.Revnum) (DirEditor, error) {
+	requireNonNilCtx(ctx)
+	return strictNonNilCtxDir{}, nil
+}
+
+func (strictNonNilCtxDir) ChangeProp(ctx context.Context, _ string, _ []byte) error {
+	requireNonNilCtx(ctx)
+	return nil
+}
+
+func (strictNonNilCtxDir) AbsentDirectory(ctx context.Context, _ string) error {
+	requireNonNilCtx(ctx)
+	return nil
+}
+
+func (strictNonNilCtxDir) AddFile(ctx context.Context, _ string, _ *CopySource) (FileEditor, error) {
+	requireNonNilCtx(ctx)
+	return strictNonNilCtxFile{}, nil
+}
+
+func (strictNonNilCtxDir) OpenFile(ctx context.Context, _ string, _ svn.Revnum) (FileEditor, error) {
+	requireNonNilCtx(ctx)
+	return strictNonNilCtxFile{}, nil
+}
+
+func (strictNonNilCtxDir) AbsentFile(ctx context.Context, _ string) error {
+	requireNonNilCtx(ctx)
+	return nil
+}
+
+func (strictNonNilCtxDir) Close(ctx context.Context) error { requireNonNilCtx(ctx); return nil }
+
+type strictNonNilCtxFile struct{}
+
+func (strictNonNilCtxFile) ApplyTextDelta(ctx context.Context, _ *svn.Checksum) (WindowHandler, error) {
+	requireNonNilCtx(ctx)
+	return noopWindows{}, nil
+}
+
+func (strictNonNilCtxFile) ChangeProp(ctx context.Context, _ string, _ []byte) error {
+	requireNonNilCtx(ctx)
+	return nil
+}
+
+func (strictNonNilCtxFile) Close(ctx context.Context, _ *svn.Checksum) error {
+	requireNonNilCtx(ctx)
+	return nil
+}
+
+func TestTraceSanitizesControlBytesAndWrappersNormalizeNilContext(t *testing.T) {
+	t.Parallel()
+
+	// 1. Trace hex-escapes control characters (\n, \r, \x00, \x1b, \x7f) in
+	// paths and property names so untrusted inputs cannot forge trace lines.
+	var traceBuf bytes.Buffer
+	var nilCtx context.Context
+	pipeline := Cancel(nilCtx, Trace(&traceBuf, DepthFilter(Compose(strictNonNilCtxEditor{}, strictNonNilCtxEditor{}), svn.DepthInfinity, "")))
+
+	_ = pipeline.SetTargetRevision(nilCtx, 3)
+	root, err := pipeline.OpenRoot(nilCtx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = root.DeleteEntry(nilCtx, "bad\nline\r\x1b[31m", 2)
+	sub, err := root.AddDirectory(nilCtx, "dir\x00nul", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sub.ChangeProp(nilCtx, "prop\nname\x7f", []byte("val"))
+	_ = sub.AbsentDirectory(nilCtx, "abs\ndir")
+	_ = sub.AbsentFile(nilCtx, "abs\rfile")
+	f, err := sub.AddFile(nilCtx, "file\nforged", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.ChangeProp(nilCtx, "fprop\x1b", []byte("x"))
+	wh, err := f.ApplyTextDelta(nilCtx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = wh.Window(&Window{TargetLength: 1})
+	_ = wh.Close()
+	_ = f.Close(nilCtx, nil)
+	_ = sub.Close(nilCtx)
+	_ = root.Close(nilCtx)
+	_ = pipeline.CloseEdit(nilCtx)
+	_ = pipeline.AbortEdit(nilCtx)
+
+	lines := strings.Split(strings.TrimSuffix(traceBuf.String(), "\n"), "\n")
+	if len(lines) != 17 {
+		t.Fatalf("trace line count = %d, want 17 (no injected lines):\n%s", len(lines), traceBuf.String())
+	}
+	if strings.ContainsAny(traceBuf.String(), "\r\x00\x1b\x7f") {
+		t.Fatalf("trace output retained unescaped control bytes: %q", traceBuf.String())
+	}
+	if !strings.Contains(traceBuf.String(), `delete-entry bad\x0aline\x0d\x1b[31m 2`) {
+		t.Fatalf("unexpected sanitized trace: %q", traceBuf.String())
+	}
+
+	// 2. Typed-nil internal wrapper pointers never panic.
+	for _, ed := range []Editor{(*cancelEditor)(nil), (*traceEditor)(nil), (*composedEditor)(nil), (*depthEditor)(nil)} {
+		_ = ed.SetTargetRevision(nilCtx, 1)
+		r, rErr := ed.OpenRoot(nilCtx, 1)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if r != nil {
+			_ = r.Close(nilCtx)
+		}
+		_ = ed.CloseEdit(nilCtx)
+		_ = ed.AbortEdit(nilCtx)
 	}
 }
