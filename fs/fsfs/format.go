@@ -3,6 +3,7 @@ package fsfs
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -94,8 +95,10 @@ func (format *Format) parseLayout(line string, fields []string) error {
 	case len(fields) == 2 && fields[1] == string(LayoutLinear):
 		format.Layout, format.ShardSize = LayoutLinear, 0
 	case len(fields) == 3 && fields[1] == string(LayoutSharded):
+		// Apache Subversion 1.15.0 libsvn_fs_fs/fs_fs.c:553 parses shard size
+		// with svn_cstring_atoi (32-bit signed positive int).
 		shardSize, err := strconv.ParseInt(fields[2], 10, 64)
-		if err != nil || shardSize <= 0 {
+		if err != nil || shardSize <= 0 || shardSize > math.MaxInt32 {
 			return formatError("invalid sharded layout %q", line)
 		}
 		format.Layout, format.ShardSize = LayoutSharded, shardSize

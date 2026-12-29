@@ -18,6 +18,30 @@ func (c *typedNilFSCtx) Done() <-chan struct{}       { return c.parent.Done() }
 func (c *typedNilFSCtx) Err() error                  { return c.parent.Err() }
 func (c *typedNilFSCtx) Value(key any) any           { return c.parent.Value(key) }
 
+type (
+	typedNilFuncFSCtx  func()
+	typedNilSliceFSCtx []byte
+	typedNilMapFSCtx   map[string]any
+	typedNilChanFSCtx  chan struct{}
+)
+
+func (typedNilFuncFSCtx) Deadline() (time.Time, bool)  { return time.Time{}, false }
+func (typedNilFuncFSCtx) Done() <-chan struct{}        { return nil }
+func (typedNilFuncFSCtx) Err() error                   { return nil }
+func (typedNilFuncFSCtx) Value(any) any                { return nil }
+func (typedNilSliceFSCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (typedNilSliceFSCtx) Done() <-chan struct{}       { return nil }
+func (typedNilSliceFSCtx) Err() error                  { return nil }
+func (typedNilSliceFSCtx) Value(any) any               { return nil }
+func (typedNilMapFSCtx) Deadline() (time.Time, bool)   { return time.Time{}, false }
+func (typedNilMapFSCtx) Done() <-chan struct{}         { return nil }
+func (typedNilMapFSCtx) Err() error                    { return nil }
+func (typedNilMapFSCtx) Value(any) any                 { return nil }
+func (typedNilChanFSCtx) Deadline() (time.Time, bool)  { return time.Time{}, false }
+func (typedNilChanFSCtx) Done() <-chan struct{}        { return nil }
+func (typedNilChanFSCtx) Err() error                   { return nil }
+func (typedNilChanFSCtx) Value(any) any                { return nil }
+
 func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 	registry.mu.Lock()
 	origOpeners := registry.openers
@@ -68,6 +92,16 @@ func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 	}
 	if _, err := Open(typedNilIface, "/repo"); !errors.Is(err, errFirst) {
 		t.Fatalf("Open(typed-nil ctx) = %v, want %v", err, errFirst)
+	}
+	for _, tc := range []context.Context{
+		typedNilFuncFSCtx(nil),
+		typedNilSliceFSCtx(nil),
+		typedNilMapFSCtx(nil),
+		typedNilChanFSCtx(nil),
+	} {
+		if _, err := Open(tc, "/repo"); !errors.Is(err, errFirst) {
+			t.Fatalf("Open(%T nil) = %v, want %v", tc, err, errFirst)
+		}
 	}
 
 	// Mid-loop cancellation between registered openers returns exact context.Canceled.

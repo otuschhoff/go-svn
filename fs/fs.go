@@ -20,8 +20,11 @@ func nonNilFSContext(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()
 	}
-	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer && v.IsNil() {
-		return context.Background()
+	switch v := reflect.ValueOf(ctx); v.Kind() { //nolint:exhaustive // only pointer/interface/func/slice/map/chan values can be nil inside a non-nil interface
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Slice, reflect.Map, reflect.Chan:
+		if v.IsNil() {
+			return context.Background()
+		}
 	}
 	return ctx
 }

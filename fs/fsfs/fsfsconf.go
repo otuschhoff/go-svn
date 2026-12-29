@@ -41,31 +41,54 @@ type Config struct {
 }
 
 const (
-	bytesPerKiB      = 1024
-	defaultZlibLevel = 5
-	maxZlibLevel     = 9
-	maxFSFSConfBytes = 1 << 20
+	bytesPerKiB                       = 1024
+	defaultZlibLevel                  = 5
+	maxZlibLevel                      = 9
+	maxFSFSConfBytes                  = 1 << 20
+	minDeltificationFormat            = 4
+	minPackedRevpropFormat            = 6
+	minLogAddressingFormat            = 7
+	minLZ4Format                      = 8
+	defaultMaxDeltificationWalk       = 1023
+	defaultMaxLinearDeltification     = 16
+	defaultUncompressedRevpropPackKiB = 16
+	defaultCompressedRevpropPackKiB   = 64
+	legacyBlockSizeBytes              = 4 * bytesPerKiB
+	defaultLogicalBlockKiB            = 64
+	defaultL2PPageEntries             = 8192
+	defaultP2LPageKiB                 = 1024
+	l2pEntrySizeBytes                 = 8
 )
 
 func defaultConfig(format int) Config {
 	compression := CompressionZlib
+	compressionLevel := defaultZlibLevel
 	if format < 2 {
 		compression = CompressionNone
-	} else if format >= 8 {
+		compressionLevel = 0
+	} else if format >= minLZ4Format {
 		compression = CompressionLZ4
 	}
+	blockSize := int64(legacyBlockSizeBytes)
+	if format >= minLogAddressingFormat {
+		blockSize = defaultLogicalBlockKiB * bytesPerKiB
+	}
+	revpropPackSize := int64(defaultCompressedRevpropPackKiB * bytesPerKiB)
+	if format >= minPackedRevpropFormat {
+		revpropPackSize = defaultUncompressedRevpropPackKiB * bytesPerKiB
+	}
 	return Config{
-		EnableRepSharing:         format >= 4,
-		EnableDirDeltification:   format >= 4,
-		EnablePropsDeltification: format >= 4,
-		MaxDeltificationWalk:     1023,
-		MaxLinearDeltification:   16,
+		EnableRepSharing:         format >= minDeltificationFormat,
+		EnableDirDeltification:   format >= minDeltificationFormat,
+		EnablePropsDeltification: format >= minDeltificationFormat,
+		MaxDeltificationWalk:     defaultMaxDeltificationWalk,
+		MaxLinearDeltification:   defaultMaxLinearDeltification,
 		Compression:              compression,
-		CompressionLevel:         defaultZlibLevel,
-		RevPropPackSize:          16 * bytesPerKiB,
-		BlockSize:                64 * bytesPerKiB,
-		L2PPageSize:              8192,
-		P2LPageSize:              bytesPerKiB * bytesPerKiB,
+		CompressionLevel:         compressionLevel,
+		RevPropPackSize:          revpropPackSize,
+		BlockSize:                blockSize,
+		L2PPageSize:              defaultL2PPageEntries,
+		P2LPageSize:              defaultP2LPageKiB * bytesPerKiB,
 	}
 }
 
@@ -105,26 +128,11 @@ func readConfig(path string, format int) (Config, error) {
 	if err = parseRepSettings(document, format, &result); err != nil {
 		return Config{}, err
 	}
-	if result.RevPropPackSize, err = configInt(document, "packed-revprops", "revprop-pack-size", result.RevPropPackSize/bytesPerKiB, 1); err != nil {
+	if err = parsePackedRevpropSettings(document, format, &result); err != nil {
 		return Config{}, err
 	}
-	result.RevPropPackSize *= bytesPerKiB
-	if result.CompressPackedRevProps, err = configBool(document, "packed-revprops", "compress-packed-revprops", result.CompressPackedRevProps); err != nil {
+	if err = parseIOSettings(document, format, &result); err != nil {
 		return Config{}, err
-	}
-	if result.BlockSize, err = configInt(document, "io", "block-size", result.BlockSize/bytesPerKiB, 1); err != nil {
-		return Config{}, err
-	}
-	result.BlockSize *= bytesPerKiB
-	if result.L2PPageSize, err = configInt(document, "io", "l2p-page-size", result.L2PPageSize, 1); err != nil {
-		return Config{}, err
-	}
-	if result.P2LPageSize, err = configInt(document, "io", "p2l-page-size", result.P2LPageSize/bytesPerKiB, 1); err != nil {
-		return Config{}, err
-	}
-	result.P2LPageSize *= bytesPerKiB
-	if !powerOfTwo(result.BlockSize) || !powerOfTwo(result.L2PPageSize) || !powerOfTwo(result.P2LPageSize) {
-		return Config{}, svn.NewError(svn.ErrFSCorrupt, "FSFS page sizes must be powers of two")
 	}
 	if result.VerifyBeforeCommit, err = configBool(document, "debug", "verify-before-commit", result.VerifyBeforeCommit); err != nil {
 		return Config{}, err
@@ -132,8 +140,65 @@ func readConfig(path string, format int) (Config, error) {
 	return result, nil
 }
 
+// parsePackedRevpropSettings mirrors Apache Subversion 1.15.0
+// subversion/libsvn_fs_fs/fs_fs.c:808-824: [packed-revprops] applies only to
+// format >= 6, and revprop-pack-size defaults to 64 KiB when compression is
+// enabled vs 16 KiB otherwise.
+func parsePackedRevpropSettings(document *config.Document, format int, result *Config) error {
+	if format < minPackedRevpropFormat {
+		return nil
+	}
+	var err error
+	if result.CompressPackedRevProps, err = configBool(document, "packed-revprops", "compress-packed-revprops", false); err != nil {
+		return err
+	}
+	defaultKiB := int64(defaultUncompressedRevpropPackKiB)
+	if result.CompressPackedRevProps {
+		defaultKiB = defaultCompressedRevpropPackKiB
+	}
+	packKiB, err := configInt(document, "packed-revprops", "revprop-pack-size", defaultKiB, 1)
+	if err != nil {
+		return err
+	}
+	result.RevPropPackSize = packKiB * bytesPerKiB
+	return nil
+}
+
+// parseIOSettings mirrors Apache Subversion 1.15.0
+// subversion/libsvn_fs_fs/fs_fs.c:650-685,826-858: [io] applies only to
+// logical-addressing formats (>= 7), and verify_block_size requires powers of
+// two whose byte size fits within SVN_MAX_OBJECT_SIZE (math.MaxInt).
+func parseIOSettings(document *config.Document, format int, result *Config) error {
+	if format < minLogAddressingFormat {
+		return nil
+	}
+	maxObjectBytes := int64(math.MaxInt)
+	blockKiB, err := configInt(document, "io", "block-size", defaultLogicalBlockKiB, 1)
+	if err != nil {
+		return err
+	}
+	l2pEntries, err := configInt(document, "io", "l2p-page-size", defaultL2PPageEntries, 1)
+	if err != nil {
+		return err
+	}
+	p2lKiB, err := configInt(document, "io", "p2l-page-size", defaultP2LPageKiB, 1)
+	if err != nil {
+		return err
+	}
+	if !powerOfTwo(blockKiB) || !powerOfTwo(l2pEntries) || !powerOfTwo(p2lKiB) {
+		return svn.NewError(svn.ErrFSCorrupt, "FSFS page sizes must be powers of two")
+	}
+	if blockKiB > maxObjectBytes/bytesPerKiB || l2pEntries > maxObjectBytes/l2pEntrySizeBytes || p2lKiB > maxObjectBytes/bytesPerKiB {
+		return svn.NewError(svn.ErrFSCorrupt, "FSFS page size exceeds addressable limit")
+	}
+	result.BlockSize = blockKiB * bytesPerKiB
+	result.L2PPageSize = l2pEntries
+	result.P2LPageSize = p2lKiB * bytesPerKiB
+	return nil
+}
+
 func parseRepSettings(document *config.Document, format int, result *Config) error {
-	if format < 4 {
+	if format < minDeltificationFormat {
 		return nil
 	}
 	var err error

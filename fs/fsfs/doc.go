@@ -11,11 +11,12 @@
 //   - Formats 3–6 add [LayoutSharded], prototype revision files under
 //     `db/txn-protorevs`, packed revision shards (`*.pack`), `db/fsfs.conf`,
 //     representation sharing (`db/rep-cache.db`), and packed revision
-//     properties (`db/revprops/*.pack`).
+//     properties (`db/revprops/*.pack`, defaulting `revprop-pack-size` to
+//     16 KiB uncompressed or 64 KiB when `compress-packed-revprops = true`).
 //   - Formats 7–8 default to [AddressingLogical] (`L2P-INDEX` and `P2L-INDEX`
-//     varint tables verified by [FS.Verify]), instance IDs in `db/uuid`, and
-//     (in format 8) LZ4 delta compression ([CompressionLZ4]) and `WITHOUT ROWID`
-//     `rep-cache.db` schemas.
+//     varint tables verified by [FS.Verify] and configured via `[io]` in
+//     `db/fsfs.conf`), instance IDs in `db/uuid`, and (in format 8) LZ4 delta
+//     compression ([CompressionLZ4]) and `WITHOUT ROWID` `rep-cache.db` schemas.
 //
 // # Caching, Coalescing, and Concurrency
 //

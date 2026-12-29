@@ -1,6 +1,6 @@
 // Package fs defines the backend-neutral Apache Subversion repository
-// filesystem contract ([FS], [Root], [Txn], [TxnRoot], and [TxnOpener]) and
-// backend opener registry ([RegisterOpener], [Open]).
+// filesystem contract ([FS], [Root], [Txn], [TxnRoot], [TxnOpener], and
+// [BatchLocker]) and backend opener registry ([RegisterOpener], [Open]).
 //
 // Backends such as [github.com/otuschhoff/go-svn/fs/fsfs] register an [Opener]
 // during package initialization. Callers that want backend auto-detection

@@ -337,8 +337,13 @@ func readUUIDLines(absolute string) ([]byte, []string, error) {
 		return nil, nil, svn.NewError(svn.ErrFSCorrupt, "repository UUID contains NUL")
 	}
 	uuidLines := strings.Fields(string(uuidData))
-	if len(uuidLines) == 0 {
-		return nil, nil, svn.NewError(svn.ErrFSCorrupt, "repository UUID is missing")
+	if len(uuidLines) == 0 || len(uuidLines) > 2 {
+		return nil, nil, svn.NewError(svn.ErrFSCorrupt, "invalid repository UUID file")
+	}
+	for _, token := range uuidLines {
+		if !validUUIDToken(token) {
+			return nil, nil, svn.NewError(svn.ErrFSCorrupt, "invalid repository UUID token")
+		}
 	}
 	return uuidData, uuidLines, nil
 }

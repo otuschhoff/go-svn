@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,8 +38,25 @@ type CreateOptions struct {
 
 func validateCreateCompression(format int, compression Compression) error {
 	switch compression {
-	case "", CompressionNone, CompressionZlib,
-		"zlib-1", "zlib-2", "zlib-3", "zlib-4", "zlib-5", "zlib-6", "zlib-7", "zlib-8", "zlib-9":
+	case "":
+		return nil
+	case CompressionNone:
+		if format >= 2 && format < minDeltificationFormat {
+			return svn.NewError(svn.ErrFSUnsupportedFormat, fmt.Sprintf("compression override %q requires FSFS format 4", compression))
+		}
+		return nil
+	case CompressionZlib, "zlib-5":
+		if format < 2 {
+			return svn.NewError(svn.ErrFSUnsupportedFormat, "zlib compression requires FSFS format 2")
+		}
+		if format < minDeltificationFormat && compression != CompressionZlib {
+			return svn.NewError(svn.ErrFSUnsupportedFormat, fmt.Sprintf("compression override %q requires FSFS format 4", compression))
+		}
+		return nil
+	case "zlib-1", "zlib-2", "zlib-3", "zlib-4", "zlib-6", "zlib-7", "zlib-8", "zlib-9":
+		if format < minDeltificationFormat {
+			return svn.NewError(svn.ErrFSUnsupportedFormat, fmt.Sprintf("compression override %q requires FSFS format 4", compression))
+		}
 		return nil
 	case CompressionLZ4:
 		if format < defaultFSFSFormat {
@@ -71,7 +89,7 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 	if options.ShardSize == 0 {
 		options.ShardSize = defaultShardSize
 	}
-	if options.ShardSize < 1 {
+	if options.ShardSize < 1 || options.ShardSize > math.MaxInt32 {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid shard size")
 	}
 	absolute, err := filepath.Abs(repositoryPath)
