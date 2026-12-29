@@ -712,9 +712,9 @@ func parseListField(entry *svn.Dirent, field svn.DirentFields, value Item) error
 		if value.Kind != StringKind {
 			return malformed("invalid list entry date")
 		}
-		parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(value.String)))
+		parsed, err := parseWireTimestamp(string(value.String), "invalid list entry date")
 		if err != nil {
-			return malformedCause(err, "invalid list entry date")
+			return err
 		}
 		entry.Time = parsed
 	case svn.DirentLastAuthor:
@@ -778,9 +778,9 @@ func parseLogHeader(item Item) (*svn.LogEntry, error) {
 			*target = value
 			continue
 		}
-		entry.Date, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(value))
+		entry.Date, err = parseWireTimestamp(value, "invalid log date")
 		if err != nil {
-			return nil, malformedCause(err, "invalid log date")
+			return nil, err
 		}
 	}
 	return entry, nil
@@ -1024,9 +1024,9 @@ func parseDirent(items []Item, path string) (*svn.Dirent, error) {
 		return nil, malformed("invalid directory entry date")
 	}
 	if len(items[4].List) == 1 {
-		dirent.Time, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(rawDate))
+		dirent.Time, err = parseWireTimestamp(rawDate, "invalid directory entry date")
 		if err != nil {
-			return nil, malformedCause(err, "invalid directory entry date")
+			return nil, err
 		}
 	}
 	if len(items) > 5 {
@@ -1039,6 +1039,22 @@ func parseDirent(items []Item, path string) (*svn.Dirent, error) {
 	return dirent, nil
 }
 
+// parseWireTimestamp decodes an ra_svn timestamp string. Canonical Subversion
+// UTC microsecond dates, trailing-Z commentary, leap seconds (:60Z), and
+// pre-0.14 legacy dates take the zero-allocation svn.ParseDate fast path;
+// non-canonical RFC 3339 variants fall back to time.Parse.
+func parseWireTimestamp(raw, errMsg string) (time.Time, error) {
+	trimmed := strings.TrimSpace(raw)
+	if parsed, err := svn.ParseDate(trimmed); err == nil {
+		return parsed, nil
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, trimmed)
+	if err != nil {
+		return time.Time{}, malformedCause(err, errMsg)
+	}
+	return parsed, nil
+}
+
 func parseLock(items []Item) (*svn.Lock, error) {
 	if len(items) < 6 || items[0].Kind != StringKind || items[1].Kind != StringKind || items[2].Kind != StringKind || items[3].Kind != ListKind || items[4].Kind != StringKind || items[5].Kind != ListKind {
 		return nil, malformed("invalid lock description")
@@ -1048,14 +1064,14 @@ func parseLock(items []Item) (*svn.Lock, error) {
 	if len(items[3].List) == 1 {
 		lock.Comment = string(items[3].List[0].String)
 	}
-	lock.CreationDate, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(string(items[4].String)))
+	lock.CreationDate, err = parseWireTimestamp(string(items[4].String), "invalid lock creation date")
 	if err != nil {
-		return nil, malformedCause(err, "invalid lock creation date")
+		return nil, err
 	}
 	if len(items[5].List) == 1 {
-		lock.ExpirationDate, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(string(items[5].List[0].String)))
+		lock.ExpirationDate, err = parseWireTimestamp(string(items[5].List[0].String), "invalid lock expiration date")
 		if err != nil {
-			return nil, malformedCause(err, "invalid lock expiration date")
+			return nil, err
 		}
 	}
 	return lock, nil

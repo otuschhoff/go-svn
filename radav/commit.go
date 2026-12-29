@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/spillbuf"
@@ -838,8 +837,9 @@ func (props mergeProperties) commitInfo(repositoryRoot string) (*ra.CommitInfo, 
 	}
 	info := &ra.CommitInfo{Revision: svn.Revnum(revision), Author: props.Author, PostCommitError: props.Error, ReposRoot: repositoryRoot}
 	if value := strings.TrimSpace(props.Date); value != "" {
-		info.Date, err = time.Parse(time.RFC3339Nano, value)
-		if err != nil {
+		var ok bool
+		info.Date, ok = parseDAVTimestamp(value)
+		if !ok {
 			return nil, malformed("invalid commit date %q", value)
 		}
 	}

@@ -30,6 +30,16 @@ func TestRasvnZeroAllocs(t *testing.T) {
 			_ = enc.Encode(wordItem)
 		}},
 		{"validWord", func() { _ = validWord("edit-pipeline") }},
+		{"parseWireTimestamp_canonical", func() {
+			if _, err := parseWireTimestamp("2024-06-08T13:06:14.897123Z", "invalid date"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"parseWireTimestamp_leap", func() {
+			if _, err := parseWireTimestamp("2016-12-31T23:59:60.000000Z", "invalid date"); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if allocs := testing.AllocsPerRun(100, tc.fn); allocs != 0 {

@@ -356,8 +356,8 @@ func direntFromProperties(name string, properties []property) (*svn.Dirent, erro
 		entry.CreatedRev = svn.Revnum(revision)
 	}
 	if value, ok := findProperty(properties, nsDAV, "creationdate"); ok && strings.TrimSpace(value.Text) != "" {
-		parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value.Text))
-		if err != nil {
+		parsed, validDate := parseDAVTimestamp(value.Text)
+		if !validDate {
 			return nil, malformed("invalid creation date for %s", name)
 		}
 		entry.Time = parsed

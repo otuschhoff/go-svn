@@ -14,4 +14,17 @@ func TestRelpathValidationZeroAllocs(t *testing.T) {
 			t.Fatalf("validateRelpath(%q) allocated %.1f objects, want 0", rel, allocs)
 		}
 	}
+	for _, ts := range []string{
+		"2024-06-08T13:06:14.897123Z",
+		"2016-12-31T23:59:60.000000Z",
+		"2020-01-02T00:00:00.000000Z\n",
+	} {
+		if allocs := testing.AllocsPerRun(100, func() {
+			if _, ok := parseDAVTimestamp(ts); !ok {
+				t.Fatalf("parseDAVTimestamp(%q) failed", ts)
+			}
+		}); allocs != 0 {
+			t.Fatalf("parseDAVTimestamp(%q) allocated %.1f objects, want 0", ts, allocs)
+		}
+	}
 }

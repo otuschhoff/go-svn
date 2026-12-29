@@ -55,6 +55,7 @@ const (
 	reportElemLowWaterMark   = "low-water-mark"
 	reportElemSendDeltas     = "send-deltas"
 	reportElemIncludePath    = "include-path"
+	reportElemCreationDate   = "creationdate"
 
 	reportValYes  = "yes"
 	reportValNo   = "no"
@@ -213,7 +214,11 @@ func (q *request) parseReportBody() (*report, error) {
 
 func parseReportItem(x *report, item *element) error {
 	k := item.XMLName.Local
-	if item.XMLName.Space != davxml.SVN && item.XMLName != (xml.Name{Space: davxml.DAV, Local: "creationdate"}) {
+	if item.XMLName == (xml.Name{Space: davxml.DAV, Local: reportElemCreationDate}) {
+		x.values[k] = append(x.values[k], item.Text)
+		return nil
+	}
+	if item.XMLName.Space != davxml.SVN || k == reportElemCreationDate {
 		return nil
 	}
 	v := item.Text
@@ -328,9 +333,18 @@ func depth(s string) (svn.Depth, error) {
 	return d, nil
 }
 
+// mod_dav_svn/reports/dated-rev.c:64-85: scans DAV:creationdate children via
+// svn_time_from_cstring (ignoring invalid elements while retaining the last
+// valid timestamp) and returns 400 Bad Request if none parsed cleanly.
 func (q *request) datedRevReport(b *bufio.Writer, x *report) error {
-	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(x.get("creationdate")))
-	if err != nil {
+	var t time.Time
+	var found bool
+	for _, raw := range x.values[reportElemCreationDate] {
+		if parsed, err := svn.ParseDate(strings.TrimSpace(raw)); err == nil {
+			t, found = parsed, true
+		}
+	}
+	if !found {
 		return svn.ErrIncorrectParams
 	}
 	n, err := q.DatedRevision(q.ctx, t)

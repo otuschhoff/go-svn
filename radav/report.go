@@ -408,15 +408,15 @@ func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Dep
 		}
 		lock := &svn.Lock{Path: value.Path, Token: value.Token, Owner: value.Owner, Comment: value.Comment, IsDAVComment: value.IsDAV}
 		if value.Created != "" {
-			parsed, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(value.Created))
-			if parseErr != nil {
+			parsed, ok := parseDAVTimestamp(value.Created)
+			if !ok {
 				return malformed("invalid lock creation date")
 			}
 			lock.CreationDate = parsed
 		}
 		if value.Expires != "" {
-			parsed, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(value.Expires))
-			if parseErr != nil {
+			parsed, ok := parseDAVTimestamp(value.Expires)
+			if !ok {
 				return malformed("invalid lock expiration date")
 			}
 			lock.ExpirationDate = parsed

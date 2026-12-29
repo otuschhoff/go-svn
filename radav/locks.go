@@ -91,8 +91,8 @@ func decodeLock(response *http.Response, name string) (*svn.Lock, error) {
 	value := parsed.Discovery.Locks[0]
 	lock := &svn.Lock{Path: name, Token: strings.TrimSpace(value.Token), Owner: response.Header.Get(davxml.LockOwner), Comment: value.Owner}
 	if created := response.Header.Get(davxml.CreationDate); created != "" {
-		date, err := time.Parse(time.RFC3339Nano, created)
-		if err != nil {
+		date, ok := parseDAVTimestamp(created)
+		if !ok {
 			return nil, malformed("invalid lock creation date %q", created)
 		}
 		lock.CreationDate = date

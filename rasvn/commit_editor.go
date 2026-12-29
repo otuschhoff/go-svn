@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/props"
@@ -227,9 +226,9 @@ func parseCommitInfo(item Item, repositoryURL string) (*ra.CommitInfo, error) {
 		return nil, malformedCause(err, "invalid commit date")
 	}
 	if date != "" {
-		info.Date, err = time.Parse(time.RFC3339Nano, date)
+		info.Date, err = parseWireTimestamp(date, "invalid commit date")
 		if err != nil {
-			return nil, malformedCause(err, "invalid commit date")
+			return nil, err
 		}
 	}
 	info.Author, err = optionalItemString(item.List[2])

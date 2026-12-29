@@ -110,6 +110,20 @@ func logReportBody(options ra.LogOptions) []byte {
 	return []byte(body.String())
 }
 
+// parseDAVTimestamp decodes a DAV/SVN XML or HTTP header timestamp string.
+// Canonical Subversion UTC microsecond dates, trailing-Z commentary, leap
+// seconds (:60Z), and pre-0.14 legacy dates take the zero-allocation
+// svn.ParseDate fast path; non-canonical RFC 3339 variants fall back to
+// time.Parse.
+func parseDAVTimestamp(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if parsed, err := svn.ParseDate(trimmed); err == nil {
+		return parsed, true
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, trimmed)
+	return parsed, err == nil
+}
+
 func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
 	// svn.InvalidRevnum closes the children of a merged revision.
 	if item.Revision == nil || !item.Revision.IsValid() && *item.Revision != svn.InvalidRevnum {
@@ -121,13 +135,8 @@ func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
 		date = item.CreationDate
 	}
 	if trimmed := strings.TrimSpace(date); trimmed != "" {
-		// Fast-path canonical Subversion timestamps; fall back to RFC3339Nano
-		// for DAV servers emitting timezone offsets or omitted fractional seconds.
-		parsed, err := svn.ParseDate(trimmed)
-		if err != nil {
-			parsed, err = time.Parse(time.RFC3339Nano, trimmed)
-		}
-		if err != nil {
+		parsed, ok := parseDAVTimestamp(trimmed)
+		if !ok {
 			return nil, malformed("invalid log date")
 		}
 		entry.Date = parsed

@@ -181,6 +181,17 @@ graceful draining). Layer A tests that complete compiled binary end-to-end:
   `htpasswd` and `AuthGroupFile` SHA-256 digests at most once every `2s`
   (`passwordReloadInterval`); live-rotation tests advance past `2.15s` before
   probing rotated credentials.
+- **`dated-rev-report` (`DAV:creationdate` + `svn_time_from_cstring`):**
+  Matching `mod_dav_svn/reports/dated-rev.c:64-85`, `server/dav` accepts only
+  `DAV:creationdate` elements (rejecting `<S:creationdate>` in the `svn:`
+  namespace), parses CDATA via zero-allocation `svn.ParseDate` (accepting
+  canonical UTC microsecond timestamps, trailing characters after `Z`, `:60Z`
+  leap seconds, and pre-0.14 legacy dates while rejecting non-UTC numeric
+  offsets and fractional-less timestamps with `400 Bad Request`), and retains
+  the last valid `DAV:creationdate` element when multiple are supplied
+  (`TestDatedRevReportConformity`, `TestOracleDatedRevReportConformity`). Both
+  `radav` and `rasvn` likewise decode wire timestamps via `svn.ParseDate` first
+  with zero heap allocations before falling back to `time.RFC3339Nano`.
 
 ## 6. Conformance Runtime, Latency & Speedup Telemetry (`internal/testutil/perf.go`)
 
