@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,15 +26,19 @@ import (
 )
 
 const (
-	p2lFileRepresentation = 1
-	p2lDirRepresentation  = 2
-	p2lFileProperties     = 3
-	p2lDirProperties      = 4
-	p2lNodeRevision       = 5
-	p2lChanges            = 6
-	revShardDirPerm       = 0o755
-	revpropShardDirPerm   = 0o750
-	minMergeinfoFormat    = 3
+	p2lFileRepresentation     = 1
+	p2lDirRepresentation      = 2
+	p2lFileProperties         = 3
+	p2lDirProperties          = 4
+	p2lNodeRevision           = 5
+	p2lChanges                = 6
+	revShardDirPerm           = 0o755
+	revpropShardDirPerm       = 0o750
+	minMergeinfoFormat        = 3
+	maxLogicalFooterLen       = math.MaxUint8
+	logicalFooterBufBytes     = 128
+	defaultRootNodeID         = "0.0.r0/2"
+	indexFooterEstimatedBytes = 256
 )
 
 type revisionItem struct {
@@ -215,7 +221,7 @@ func (builder *commitBuilder) publish(ctx context.Context, currentPath string, s
 	if builder.physical {
 		changes = fmt.Appendf(changes, "%d %d\n", builder.nodes[transaction.root.node].id.Item, builder.offset)
 	}
-	builder.addItem(1, p2lChanges, changes)
+	builder.addItem(logicalChangesItem, p2lChanges, changes)
 	revisionData, err := builder.revisionSuffix()
 	if err != nil {
 		return err
@@ -404,6 +410,9 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if !node.newNode && (node.baseNode.Count < 0 || node.baseNode.Count == math.MaxInt64) {
+		return svn.NewError(svn.ErrFSCorrupt, "invalid predecessor count")
+	}
 	info := &commitNode{text: node.baseNode.Text, properties: node.baseNode.Properties}
 	builder.nodes[node] = info
 	var err error
@@ -430,8 +439,7 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 			return err
 		}
 	}
-	builder.addNode(node, info)
-	return nil
+	return builder.addNode(node, info)
 }
 
 // countMergeinfo applies the changes of node and its children to the count of the predecessor.
@@ -520,7 +528,7 @@ func removedChildMergeinfo(ctx context.Context, node *txnNode, previous map[stri
 	return total, nil
 }
 
-func (builder *commitBuilder) addNode(node *txnNode, info *commitNode) {
+func (builder *commitBuilder) addNode(node *txnNode, info *commitNode) error {
 	if builder.props != nil {
 		for _, r := range []*Representation{info.text, info.properties} {
 			if r != nil && r.SHA1 != "" && r.Revision == builder.revision {
@@ -528,20 +536,28 @@ func (builder *commitBuilder) addNode(node *txnNode, info *commitNode) {
 			}
 		}
 	}
-	item := int64(2)
+	item := logicalRootNodeItem
 	if builder.physical || node != builder.transaction.root.node {
 		item = builder.nextNumber()
 	}
 	nodeID, copyID := node.baseNode.ID.Node, node.copyID()
+	var err error
 	if strings.HasPrefix(copyID, "_") {
-		copyID = builder.permanentIDPart(copyID, builder.startCopy)
+		copyID, err = builder.permanentIDPart(copyID, builder.startCopy)
+		if err != nil {
+			return err
+		}
 	}
 	if node.newNode {
-		nodeID = builder.permanentIDPart(node.temporaryID, builder.startNode)
+		nodeID, err = builder.permanentIDPart(node.temporaryID, builder.startNode)
+		if err != nil {
+			return err
+		}
 	}
 	info.id = ID{Node: nodeID, Copy: copyID, Revision: builder.revision, Item: item}
 
 	builder.addItem(item, p2lNodeRevision, builder.nodeRecord(node, info))
+	return nil
 }
 
 func (builder *commitBuilder) buildDirectory(ctx context.Context, node *txnNode) (*Representation, error) {
@@ -588,34 +604,43 @@ func (builder *commitBuilder) nodeID(node *txnNode) ID {
 }
 
 func (builder *commitBuilder) nodeRecord(node *txnNode, info *commitNode) []byte {
-	var record bytes.Buffer
-	fmt.Fprintf(&record, "id: %s\ntype: %s\n", info.id.String(), node.kind.String())
+	record := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(record)
+	record.WriteString("id: ")
+	appendIDInto(record, info.id)
+	record.WriteString("\ntype: ")
+	record.WriteString(node.kind.String())
+	record.WriteByte('\n')
 	if !node.newNode {
-		fmt.Fprintf(&record, "pred: %s\ncount: %d\n", node.baseNode.ID.String(), node.baseNode.Count+1)
+		record.WriteString("pred: ")
+		appendIDInto(record, node.baseNode.ID)
+		record.WriteString("\ncount: ")
+		record.Write(strconv.AppendInt(record.AvailableBuffer(), node.baseNode.Count+1, 10))
+		record.WriteByte('\n')
 	} else {
-		fmt.Fprintln(&record, "count: 0")
+		record.WriteString("count: 0\n")
 	}
 	if info.text != nil {
 		record.WriteString("text: ")
-		appendRepresentationInto(&record, info.text)
+		appendRepresentationInto(record, info.text)
 		record.WriteByte('\n')
 	}
 	if info.properties != nil {
 		props := *info.properties
-		if builder.transaction.filesystem.format.Number >= 8 {
+		if builder.transaction.filesystem.format.Number >= minLZ4Format {
 			props.SHA1 = ""
 		}
 		record.WriteString("props: ")
-		appendRepresentationInto(&record, &props)
+		appendRepresentationInto(record, &props)
 		record.WriteByte('\n')
 	}
 	record.WriteString("cpath: ")
 	record.WriteString(node.createdPath)
 	record.WriteByte('\n')
-	node.writeCopyHeaders(&record, info.id.Revision)
-	writeMergeinfoHeaders(&record, info.mergeinfoCount, info.mergeinfoHere)
+	node.writeCopyHeaders(record, info.id.Revision)
+	writeMergeinfoHeaders(record, info.mergeinfoCount, info.mergeinfoHere)
 	record.WriteByte('\n')
-	return record.Bytes()
+	return bytes.Clone(record.Bytes())
 }
 
 const zeroMD5Hex = "00000000000000000000000000000000"
@@ -638,23 +663,40 @@ func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
 		change := builder.transaction.changes[nodePath]
 		id := builder.transaction.legacyIDs[nodePath]
 		if id == "" {
-			id = "0.0.r0/2"
+			id = defaultRootNodeID
 			if node, _, err := builder.transaction.root.lookup(ctx, nodePath); err == nil && node != nil {
 				id = builder.nodeID(node).String()
 			}
 		}
 		builder.transaction.writeChange(&data, id, change)
 	}
-	fmt.Fprintln(&data)
+	data.WriteByte('\n')
 	return data.Bytes()
 }
 
 func (builder *commitBuilder) revisionSuffix() ([]byte, error) {
-	var data bytes.Buffer
-	var entries []p2lEntry
 	var start int64
+	var baseEntryCount int
 	if builder.transaction != nil {
 		start = builder.transaction.protoSize
+		baseEntryCount = len(builder.transaction.entries)
+	}
+	var itemBytes int
+	for _, item := range builder.items {
+		itemBytes += len(item.data)
+	}
+	var data bytes.Buffer
+	if builder.physical {
+		data.Grow(itemBytes)
+		for _, item := range builder.items {
+			data.Write(item.data)
+		}
+		return data.Bytes(), nil
+	}
+	data.Grow(itemBytes + indexFooterEstimatedBytes)
+	// Reserve +1 slot for encodeP2L's trailing page-padding entry.
+	entries := make([]p2lEntry, 0, baseEntryCount+len(builder.items)+1)
+	if builder.transaction != nil {
 		entries = append(entries, builder.transaction.entries...)
 	}
 	locations := make(map[int64]int64, len(entries)+len(builder.items))
@@ -665,36 +707,51 @@ func (builder *commitBuilder) revisionSuffix() ([]byte, error) {
 	for _, item := range builder.items {
 		offset := start + int64(data.Len())
 		data.Write(item.data)
-		if !builder.physical {
-			locations[item.number] = offset
-			entries = append(entries, p2lEntry{offset: offset, size: int64(len(item.data)), kind: item.kind, checksum: fnv1a32x4(item.data), revision: builder.revision, item: item.number})
-		}
-	}
-	if builder.physical {
-		return data.Bytes(), nil
+		locations[item.number] = offset
+		entries = append(entries, p2lEntry{offset: offset, size: int64(len(item.data)), kind: item.kind, checksum: fnv1a32x4(item.data), revision: builder.revision, item: item.number})
 	}
 	l2pOffset := start + int64(data.Len())
-	config := defaultConfig(8)
+	config := defaultConfig(defaultFSFSFormat)
 	if builder.transaction != nil {
 		config = builder.transaction.filesystem.config
 	}
-	l2p := encodeL2P(builder.revision, locations, config.L2PPageSize)
-	p2l := encodeP2L(builder.revision, l2pOffset, entries, config.P2LPageSize)
-	data.Write(l2p)
+	l2pDigest, err := appendEncodedL2P(&data, builder.revision, locations, config.L2PPageSize)
+	if err != nil {
+		return nil, err
+	}
 	p2lOffset := start + int64(data.Len())
-	data.Write(p2l)
-	l2pDigest, p2lDigest := md5.Sum(l2p), md5.Sum(p2l)
-	footer := fmt.Sprintf("%d %x %d %x", l2pOffset, l2pDigest, p2lOffset, p2lDigest)
+	p2lDigest, err := appendEncodedP2L(&data, builder.revision, l2pOffset, entries, config.P2LPageSize)
+	if err != nil {
+		return nil, err
+	}
+	return appendLogicalFooter(&data, l2pOffset, l2pDigest, p2lOffset, p2lDigest)
+}
+
+func appendLogicalFooter(data *bytes.Buffer, l2pOffset int64, l2pDigest [md5.Size]byte, p2lOffset int64, p2lDigest [md5.Size]byte) ([]byte, error) {
+	var footerBuf [logicalFooterBufBytes]byte
+	var hexBuf [md5.Size * 2]byte
+	footer := strconv.AppendInt(footerBuf[:0], l2pOffset, 10)
+	footer = append(footer, ' ')
+	hex.Encode(hexBuf[:], l2pDigest[:])
+	footer = append(footer, hexBuf[:]...)
+	footer = append(footer, ' ')
+	footer = strconv.AppendInt(footer, p2lOffset, 10)
+	footer = append(footer, ' ')
+	hex.Encode(hexBuf[:], p2lDigest[:])
+	footer = append(footer, hexBuf[:]...)
 	footerSize := len(footer)
-	if footerSize > 255 {
+	if footerSize > maxLogicalFooterLen {
 		return nil, svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.Error()+": logical footer is too long")
 	}
-	data.WriteString(footer)
+	data.Write(footer)
 	data.WriteByte(byte(footerSize))
 	return data.Bytes(), nil
 }
 
-func encodeL2P(revision svn.Revnum, locations map[int64]int64, pageSize int64) []byte {
+func appendEncodedL2P(dst *bytes.Buffer, revision svn.Revnum, locations map[int64]int64, pageSize int64) ([md5.Size]byte, error) {
+	if pageSize <= 0 {
+		return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "invalid L2P page size")
+	}
 	maximum := int64(0)
 	for item := range locations {
 		if item > maximum {
@@ -703,13 +760,15 @@ func encodeL2P(revision svn.Revnum, locations map[int64]int64, pageSize int64) [
 	}
 	// index.c:845-860: offsets are delta-coded independently per page.
 	pages := maximum/pageSize + 1
-	var index, page bytes.Buffer
-	index.WriteString("L2P-INDEX\n")
-	writeUnsigned(&index, int64(revision))
-	writeUnsigned(&index, pageSize)
-	writeUnsigned(&index, 1)
-	writeUnsigned(&index, pages)
-	writeUnsigned(&index, pages)
+	page := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(page)
+	beforeLen := dst.Len()
+	dst.WriteString("L2P-INDEX\n")
+	writeUnsigned(dst, int64(revision))
+	writeUnsigned(dst, pageSize)
+	writeUnsigned(dst, 1)
+	writeUnsigned(dst, pages)
+	writeUnsigned(dst, pages)
 	for first := int64(0); first <= maximum; first += pageSize {
 		size := min(pageSize, maximum+1-first)
 		start := page.Len()
@@ -719,48 +778,59 @@ func encodeL2P(revision svn.Revnum, locations map[int64]int64, pageSize int64) [
 			if offset, ok := locations[item]; ok {
 				current = offset + 1
 			}
-			writeSigned(&page, current-previous)
+			writeSigned(page, current-previous)
 			previous = current
 		}
-		writeUnsigned(&index, int64(page.Len()-start))
-		writeUnsigned(&index, size)
+		writeUnsigned(dst, int64(page.Len()-start))
+		writeUnsigned(dst, size)
 	}
-	index.Write(page.Bytes())
-	return index.Bytes()
+	dst.Write(page.Bytes())
+	return md5.Sum(dst.Bytes()[beforeLen:]), nil
 }
 
-func encodeP2L(revision svn.Revnum, dataSize int64, entries []p2lEntry, pageSize int64) []byte {
-	pages := (dataSize-1)/pageSize + 1
+func appendEncodedP2L(dst *bytes.Buffer, revision svn.Revnum, dataSize int64, entries []p2lEntry, pageSize int64) ([md5.Size]byte, error) {
+	if pageSize <= 0 || dataSize < 0 {
+		return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "invalid P2L parameters")
+	}
+	// Apache Subversion 1.15.0 libsvn_fs_fs/index.c:2007 ensures at least one
+	// P2L page even when dataSize == 0 (where (0-1)/1 + 1 would underflow to 0).
+	pages := (max(dataSize, 1)-1)/pageSize + 1
 	entries = append(entries, p2lEntry{offset: dataSize, size: pages*pageSize - dataSize, revision: revision})
-	var index, page bytes.Buffer
-	index.WriteString("P2L-INDEX\n")
-	writeUnsigned(&index, int64(revision))
-	writeUnsigned(&index, dataSize)
-	writeUnsigned(&index, pageSize)
-	writeUnsigned(&index, pages)
+	page := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(page)
+	beforeLen := dst.Len()
+	dst.WriteString("P2L-INDEX\n")
+	writeUnsigned(dst, int64(revision))
+	writeUnsigned(dst, dataSize)
+	writeUnsigned(dst, pageSize)
+	writeUnsigned(dst, pages)
 	start, end := 0, pageSize
 	lastCompound, lastRevision := int64(0), int64(revision)
+	const maxShiftableItem = math.MaxInt64 >> p2lItemShift
 	for _, entry := range entries {
+		if entry.item < 0 || entry.item > maxShiftableItem || entry.kind > p2lTypeMask {
+			return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "P2L item number out of range")
+		}
 		// index.c:2043-2063: an item belongs to the page where it ends.
 		for entry.offset+entry.size > end {
-			writeUnsigned(&index, int64(page.Len()-start))
+			writeUnsigned(dst, int64(page.Len()-start))
 			start = page.Len()
 			end += pageSize
 		}
 		if page.Len() == start {
-			writeUnsigned(&page, entry.offset)
+			writeUnsigned(page, entry.offset)
 			lastCompound, lastRevision = 0, int64(revision)
 		}
-		writeUnsigned(&page, entry.size)
-		compound := entry.item*8 + int64(entry.kind) //nolint:gosec // FSFS reserves the low three bits for the item kind (0 through 6).
-		writeSigned(&page, compound-lastCompound)
-		writeSigned(&page, int64(entry.revision)-lastRevision)
-		writeUnsigned(&page, int64(entry.checksum))
+		writeUnsigned(page, entry.size)
+		compound := (entry.item << p2lItemShift) | int64(entry.kind)
+		writeSigned(page, compound-lastCompound)
+		writeSigned(page, int64(entry.revision)-lastRevision)
+		writeUnsigned(page, int64(entry.checksum))
 		lastCompound, lastRevision = compound, int64(entry.revision)
 	}
-	writeUnsigned(&index, int64(page.Len()-start))
-	index.Write(page.Bytes())
-	return index.Bytes()
+	writeUnsigned(dst, int64(page.Len()-start))
+	dst.Write(page.Bytes())
+	return md5.Sum(dst.Bytes()[beforeLen:]), nil
 }
 
 func writeUnsigned(writer *bytes.Buffer, value int64) {
@@ -781,31 +851,35 @@ func sortedTxnChildren(children map[string]*txnNode) []string {
 }
 
 // transaction.c:3091: global base-36 IDs before format 3, revision-local thereafter.
-func (builder *commitBuilder) permanentIDPart(temporary string, start uint64) string {
+func (builder *commitBuilder) permanentIDPart(temporary string, start uint64) (string, error) {
 	counter := strings.TrimPrefix(temporary, "_")
 	if counter == "" {
 		counter = "0"
 	}
 	if start != 0 {
-		n, _ := strconv.ParseUint(counter, 36, 64) // validated when restoring mutable IDs
-		return strconv.FormatUint(start+n, 36)
+		n, err := strconv.ParseUint(counter, txnSequenceBase, 64)
+		if err != nil || n > math.MaxUint64-start {
+			return "", svn.NewError(svn.ErrFSCorrupt, "invalid temporary ID "+temporary)
+		}
+		return strconv.FormatUint(start+n, txnSequenceBase), nil
 	}
 	// Apache libsvn_fs_fs/id.c:171-175 uses a base-36 counter but a decimal revision.
-	return counter + "-" + strconv.FormatInt(int64(builder.revision), 10)
+	return counter + "-" + strconv.FormatInt(int64(builder.revision), 10), nil
 }
 
 func (filesystem *FS) unpackedRevisionPath(revision svn.Revnum) string {
-	base := filepath.Join(filesystem.path, "db", "revs")
-	if filesystem.format.Layout == LayoutLinear {
-		return filepath.Join(base, strconv.FormatInt(int64(revision), 10))
-	}
-	return filepath.Join(base, strconv.FormatInt(int64(revision)/filesystem.format.ShardSize, 10), strconv.FormatInt(int64(revision), 10))
+	return filesystem.unpackedShardPath("revs", revision)
 }
 
 func (filesystem *FS) unpackedRevpropPath(revision svn.Revnum) string {
-	base := filepath.Join(filesystem.path, "db", "revprops")
+	return filesystem.unpackedShardPath("revprops", revision)
+}
+
+func (filesystem *FS) unpackedShardPath(subdir string, revision svn.Revnum) string {
+	base := filepath.Join(filesystem.path, "db", subdir)
+	revStr := strconv.FormatInt(int64(revision), 10)
 	if filesystem.format.Layout == LayoutLinear {
-		return filepath.Join(base, strconv.FormatInt(int64(revision), 10))
+		return filepath.Join(base, revStr)
 	}
-	return filepath.Join(base, strconv.FormatInt(int64(revision)/filesystem.format.ShardSize, 10), strconv.FormatInt(int64(revision), 10))
+	return filepath.Join(base, strconv.FormatInt(int64(revision)/filesystem.format.ShardSize, 10), revStr)
 }
