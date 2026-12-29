@@ -454,7 +454,46 @@ func TestTraceSanitizesControlBytesAndWrappersNormalizeNilContext(t *testing.T) 
 		t.Fatalf("unexpected sanitized trace: %q", traceBuf.String())
 	}
 
-	// 2. Typed-nil internal wrapper pointers never panic.
+	// 2. Standalone DepthFilter normalizes nil contexts on directories AND on
+	// included files returned by both AddFile and OpenFile (no outer wrapper).
+	standalone := DepthFilter(strictNonNilCtxEditor{}, svn.DepthInfinity, "")
+	if err = standalone.SetTargetRevision(nilCtx, 1); err != nil {
+		t.Fatal(err)
+	}
+	sRoot, err := standalone.OpenRoot(nilCtx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, openFileFn := range []func() (FileEditor, error){
+		func() (FileEditor, error) { return sRoot.AddFile(nilCtx, "added.txt", nil) },
+		func() (FileEditor, error) { return sRoot.OpenFile(nilCtx, "opened.txt", 1) },
+	} {
+		sf, fErr := openFileFn()
+		if fErr != nil {
+			t.Fatal(fErr)
+		}
+		if fErr = sf.ChangeProp(nilCtx, "k", []byte("v")); fErr != nil {
+			t.Fatal(fErr)
+		}
+		if _, fErr = sf.ApplyTextDelta(nilCtx, nil); fErr != nil {
+			t.Fatal(fErr)
+		}
+		if fErr = sf.Close(nilCtx, nil); fErr != nil {
+			t.Fatal(fErr)
+		}
+	}
+	if err = sRoot.Close(nilCtx); err != nil {
+		t.Fatal(err)
+	}
+	if err = standalone.CloseEdit(nilCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Typed-nil internal wrapper pointers and zero depthFile never panic.
+	var zeroDepthFile depthFile
+	_ = zeroDepthFile.ChangeProp(nilCtx, "k", nil)
+	_, _ = zeroDepthFile.ApplyTextDelta(nilCtx, nil)
+	_ = zeroDepthFile.Close(nilCtx, nil)
 	for _, ed := range []Editor{(*cancelEditor)(nil), (*traceEditor)(nil), (*composedEditor)(nil), (*depthEditor)(nil)} {
 		_ = ed.SetTargetRevision(nilCtx, 1)
 		r, rErr := ed.OpenRoot(nilCtx, 1)

@@ -164,7 +164,32 @@ func (wrapper *depthDir) file(path string, open func() (FileEditor, error)) (Fil
 	if child == nil {
 		return noopFile{}, nil
 	}
-	return child, nil
+	return depthFile{FileEditor: child}, nil
+}
+
+type depthFile struct {
+	FileEditor
+}
+
+func (wrapper depthFile) ChangeProp(ctx context.Context, name string, value []byte) error {
+	if wrapper.FileEditor == nil {
+		return nil
+	}
+	return wrapper.FileEditor.ChangeProp(nonNilContext(ctx), name, value)
+}
+
+func (wrapper depthFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (WindowHandler, error) {
+	if wrapper.FileEditor == nil {
+		return nil, nil
+	}
+	return wrapper.FileEditor.ApplyTextDelta(nonNilContext(ctx), base)
+}
+
+func (wrapper depthFile) Close(ctx context.Context, checksum *svn.Checksum) error {
+	if wrapper.FileEditor == nil {
+		return nil
+	}
+	return wrapper.FileEditor.Close(nonNilContext(ctx), checksum)
 }
 
 func (wrapper *depthDir) AbsentFile(ctx context.Context, path string) error {
