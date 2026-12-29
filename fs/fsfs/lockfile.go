@@ -36,53 +36,111 @@ func (filesystem *FS) withDBLock(ctx context.Context, base string, action func()
 }
 
 func (filesystem *FS) withRepoLock(ctx context.Context, base string, try bool, action func() error) error {
-	target := filepath.Join(filesystem.path, "db", base)
-	key, err := lockTargetKey(target, try)
+	key, err := repoLockKey(filesystem.path, base)
 	if err != nil {
 		return err
 	}
-	return withKeyedLock(ctx, key, target, try, action)
+	return withKeyedLock(ctx, key, filepath.Join(filesystem.path, "db", base), try, action)
 }
+
+// repoLockKey keys repository locks by the physical identity (device+inode on
+// Unix, volume+file-index on Windows) of <repo>/db plus the normalized lock
+// subpath. Because <repo>/db persists across legacy format 1/2 transaction
+// directory deletion/recreation, paused callers never land on a superseded
+// lock-file inode's gate, shared db/ symlinks and case-folded paths share one
+// gate, and cloned repositories remain isolated without opening any lock fd.
+func repoLockKey(repoPath, base string) (string, error) {
+	dbID, err := physicalLockIdentity(filepath.Join(repoPath, "db"))
+	if err != nil {
+		return "", fmt.Errorf("resolve repository db lock key: %w", err)
+	}
+	return dbID + ":" + filepath.ToSlash(base), nil
+}
+
+const maxWriteLockGateRetries = 8
 
 func withWriteLock(ctx context.Context, name string, action func() error) error {
-	key, err := lockTargetKey(name, false)
-	if err != nil {
+	ctx = nonNilContext(ctx)
+	for range maxWriteLockGateRetries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		key, gate, err := registerWriteLockGate(name)
+		if err != nil {
+			return err
+		}
+		select {
+		case gate.busy <- struct{}{}:
+		case <-ctx.Done():
+			releaseGateRef(key, gate)
+			return ctx.Err()
+		}
+		// Re-verify under gate.busy that name still resolves to key before
+		// opening a descriptor so an unlinked/recreated lock file retries on
+		// the replacement inode's gate without touching an active F_SETLK fd.
+		curKey, statErr := physicalLockIdentity(name)
+		if statErr != nil || curKey != key {
+			<-gate.busy
+			releaseGateRef(key, gate)
+			continue
+		}
+		err = withFileLock(ctx, name, false, action)
+		<-gate.busy
+		releaseGateRef(key, gate)
 		return err
 	}
-	return withKeyedLock(ctx, key, name, false, action)
+	return fmt.Errorf("resolve write lock %q: concurrent lock file replacement", name)
 }
 
-// lockTargetKey resolves the physical identity (device+inode on Unix,
-// volume+file-index on Windows) of the lock file without opening/closing an
-// existing descriptor on POSIX (which would drop process-owned F_SETLK locks).
-// When !try and the lock file does not yet exist, O_CREATE|O_EXCL materializes
-// the brand-new inode safely because no lock can exist on a file prior to its
-// creation, and EEXIST fails in the kernel without opening a descriptor.
-func lockTargetKey(name string, try bool) (string, error) {
-	if key, err := physicalLockIdentity(name); err == nil {
-		return key, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("resolve repository lock key %q: %w", name, err)
+// registerWriteLockGate holds gatesMu across O_CREATE|O_EXCL creation, close,
+// identity lookup, and gate ref registration so no sibling goroutine can
+// acquire the gate or place an F_SETLK lock before the creation fd is closed.
+func registerWriteLockGate(name string) (string, *lockGate, error) {
+	gatesMu.Lock()
+	defer gatesMu.Unlock()
+	key, err := physicalLockIdentity(name)
+	if errors.Is(err, os.ErrNotExist) {
+		if createErr := createLockFileIfMissing(name); createErr != nil {
+			return "", nil, createErr
+		}
+		key, err = physicalLockIdentity(name)
 	}
-	if try {
-		return "", svn.ErrFSNoSuchTransaction
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve write lock key %q: %w", name, err)
 	}
+	gate := lockGates[key]
+	if gate == nil {
+		gate = &lockGate{busy: make(chan struct{}, 1)}
+		lockGates[key] = gate
+	}
+	gate.refs++
+	return key, gate, nil
+}
+
+func createLockFileIfMissing(name string) error {
 	if mkdirErr := os.MkdirAll(filepath.Dir(name), lockDirPerm); mkdirErr != nil {
-		return "", fmt.Errorf("create repository lock directory: %w", mkdirErr)
+		return fmt.Errorf("create repository lock directory: %w", mkdirErr)
 	}
 	f, createErr := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, lockFilePerm) //nolint:gosec // repository-internal advisory lock file
-	if createErr == nil {
-		if closeErr := f.Close(); closeErr != nil {
-			return "", fmt.Errorf("close newly created lock file: %w", closeErr)
-		}
-	} else if !errors.Is(createErr, os.ErrExist) {
-		return "", fmt.Errorf("create repository lock: %w", createErr)
+	if errors.Is(createErr, os.ErrExist) {
+		return nil
 	}
-	key, err := physicalLockIdentity(name)
-	if err != nil {
-		return "", fmt.Errorf("resolve repository lock key %q: %w", name, err)
+	if createErr != nil {
+		return fmt.Errorf("create repository lock: %w", createErr)
 	}
-	return key, nil
+	if closeErr := f.Close(); closeErr != nil {
+		return fmt.Errorf("close newly created lock file: %w", closeErr)
+	}
+	return nil
+}
+
+func releaseGateRef(key string, gate *lockGate) {
+	gatesMu.Lock()
+	gate.refs--
+	if gate.refs == 0 {
+		delete(lockGates, key)
+	}
+	gatesMu.Unlock()
 }
 
 func withKeyedLock(ctx context.Context, key, name string, try bool, action func() error) error {

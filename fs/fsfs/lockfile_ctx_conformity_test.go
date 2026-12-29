@@ -188,12 +188,12 @@ func TestClonedRepositoriesSharingInstanceIDDoNotCollideAndSymlinksShareGate(t *
 
 	// Direct gate-identity checks:
 	// 1. Cloned repoB has a distinct physical lock key from repoA despite identical instanceID.
-	keyA, err := lockTargetKey(filepath.Join(repoADir, "db", "write-lock"), true)
+	keyA, err := repoLockKey(repoADir, "write-lock")
 	if err != nil {
 		close(releaseA)
 		t.Fatal(err)
 	}
-	keyB, err := lockTargetKey(filepath.Join(repoBDir, "db", "write-lock"), true)
+	keyB, err := repoLockKey(repoBDir, "write-lock")
 	if err != nil || keyA == keyB {
 		close(releaseA)
 		t.Fatalf("expected distinct physical lock keys for clones: keyA=%q keyB=%q err=%v", keyA, keyB, err)
@@ -207,6 +207,41 @@ func TestClonedRepositoriesSharingInstanceIDDoNotCollideAndSymlinksShareGate(t *
 	if lockErr := <-errACh; lockErr != nil {
 		t.Fatalf("repoA lock holder: %v", lockErr)
 	}
+
+	// 3. Legacy format-1 transaction path reuse after Abort (0-1.txn/rev-lock
+	// deleted and recreated with a new file inode) retains the exact same
+	// repoLockKey so paused callers never open/close a replacement inode under
+	// a superseded gate (review comment 5090001544).
+	f1Dir := filepath.Join(baseTmp, "legacy-fmt1")
+	f1, err := Create(ctx, f1Dir, CreateOptions{Format: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testutil.Close(t, f1) })
+	tx1, err := f1.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relLock1 := tx1.(*Transaction).protoRelative() + "-lock"
+	keyBeforeAbort, err := repoLockKey(f1Dir, relLock1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tx1.Abort(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tx2, err := f1.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx2.Abort(ctx) }()
+	if tx2.Name() != tx1.Name() {
+		t.Fatalf("expected format-1 txn name reuse: %q vs %q", tx2.Name(), tx1.Name())
+	}
+	keyAfterRecreate, err := repoLockKey(f1Dir, tx2.(*Transaction).protoRelative()+"-lock")
+	if err != nil || keyAfterRecreate != keyBeforeAbort {
+		t.Fatalf("format-1 reused txn lock key changed across Abort+BeginTxn: (%q, %v), want %q", keyAfterRecreate, err, keyBeforeAbort)
+	}
 }
 
 func verifySymlinkAndCaseGateAliases(ctx context.Context, t *testing.T, baseTmp, repoADir, keyA string) {
@@ -216,7 +251,7 @@ func verifySymlinkAndCaseGateAliases(ctx context.Context, t *testing.T, baseTmp,
 	caseAltDir := filepath.Join(baseTmp, "REPOA")
 	if infoOrig, err1 := os.Stat(repoADir); err1 == nil {
 		if infoAlt, err2 := os.Stat(caseAltDir); err2 == nil && os.SameFile(infoOrig, infoAlt) {
-			keyCase, keyErr := lockTargetKey(filepath.Join(caseAltDir, "db", "write-lock"), true)
+			keyCase, keyErr := repoLockKey(caseAltDir, "write-lock")
 			if keyErr != nil || keyCase != keyA {
 				t.Fatalf("case-folded alias key = (%q, %v), want %q", keyCase, keyErr, keyA)
 			}
@@ -227,7 +262,7 @@ func verifySymlinkAndCaseGateAliases(ctx context.Context, t *testing.T, baseTmp,
 	if symErr := os.Symlink(repoADir, symlinkPath); symErr != nil {
 		return // Symlinks unavailable (e.g. unprivileged Windows runner).
 	}
-	keyLink, err := lockTargetKey(filepath.Join(symlinkPath, "db", "write-lock"), true)
+	keyLink, err := repoLockKey(symlinkPath, "write-lock")
 	if err != nil || keyLink != keyA {
 		t.Fatalf("repo-symlink lock key = (%q, %v), want %q", keyLink, err, keyA)
 	}
@@ -242,7 +277,7 @@ func verifySymlinkAndCaseGateAliases(ctx context.Context, t *testing.T, baseTmp,
 		if dbSymErr := os.Symlink(filepath.Join(repoADir, "db"), filepath.Join(aliasRoot, "db")); dbSymErr != nil {
 			t.Fatal(dbSymErr)
 		}
-		aliasKey, keyErr := lockTargetKey(filepath.Join(aliasRoot, "db", "write-lock"), true)
+		aliasKey, keyErr := repoLockKey(aliasRoot, "write-lock")
 		if keyErr != nil || aliasKey != keyA {
 			t.Fatalf("%s lock key = (%q, %v), want %q", aliasName, aliasKey, keyErr, keyA)
 		}
@@ -285,7 +320,7 @@ func verifySymlinkAndCaseGateAliases(ctx context.Context, t *testing.T, baseTmp,
 	}()
 	<-wlEntered
 
-	wlKey, err := lockTargetKey(wlLinkFile, true)
+	wlKey, err := physicalLockIdentity(wlLinkFile)
 	if err != nil {
 		close(wlRelease)
 		t.Fatal(err)

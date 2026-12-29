@@ -49,15 +49,16 @@ func physicalLockIdentity(name string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("utf16 lock path: %w", err)
 	}
-	// DesiredAccess = 0 queries file-index metadata without interfering with
-	// exclusive byte-range locks.
+	// DesiredAccess = 0 with FILE_FLAG_BACKUP_SEMANTICS queries file-index
+	// metadata for both directories (<repo>\db) and lock files without
+	// interfering with exclusive byte-range locks.
 	h, err := windows.CreateFile(
 		pathp,
 		0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
 		0,
 	)
 	if err != nil {
