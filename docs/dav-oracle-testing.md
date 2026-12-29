@@ -192,10 +192,11 @@ runners:
 - Computes sample count, total runtime, mean, min, nearest-rank `p50`/`p95`,
   max, `ops/s`, `MiB/s`, and `Speedup` (`oracleTotal / targetTotal`, where
   `> 1.00x` means `gosvn-httpd` completed the category faster than Apache `httpd`).
-- Renders `-` (never `0ns` or `0.0`) whenever a category or suite records
-  target-only or oracle-only measurements, and computes the `**Total**` row's
-  aggregate `Speedup` strictly across paired categories so single-side lifecycle
-  checks never skew paired latency ratios.
+- Renders `-` for unrecorded sides whenever a category or suite records
+  target-only or oracle-only measurements (while preserving `0ns` and `0.0`
+  for explicitly recorded zero-duration samples), and computes the `**Total**`
+  row's aggregate `Speedup` strictly across paired categories so single-side
+  lifecycle checks never skew paired latency ratios.
 - Logs a compact plain-text table at `t.Cleanup` when running `go test -v`.
 - Appends a GitHub-flavored Markdown comparison table whenever
   `GOSVN_PERF_SUMMARY_FILE` is set (for example `GOSVN_PERF_SUMMARY_FILE="$GITHUB_STEP_SUMMARY"`
