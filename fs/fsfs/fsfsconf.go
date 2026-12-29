@@ -173,15 +173,15 @@ func parseIOSettings(document *config.Document, format int, result *Config) erro
 		return nil
 	}
 	maxObjectBytes := int64(math.MaxInt)
-	blockKiB, err := configInt(document, "io", "block-size", defaultLogicalBlockKiB, 1)
+	blockKiB, err := configInt64(document, "io", "block-size", defaultLogicalBlockKiB, 1, math.MaxInt64)
 	if err != nil {
 		return err
 	}
-	l2pEntries, err := configInt(document, "io", "l2p-page-size", defaultL2PPageEntries, 1)
+	l2pEntries, err := configInt64(document, "io", "l2p-page-size", defaultL2PPageEntries, 1, math.MaxInt64)
 	if err != nil {
 		return err
 	}
-	p2lKiB, err := configInt(document, "io", "p2l-page-size", defaultP2LPageKiB, 1)
+	p2lKiB, err := configInt64(document, "io", "p2l-page-size", defaultP2LPageKiB, 1, math.MaxInt64)
 	if err != nil {
 		return err
 	}
@@ -236,12 +236,16 @@ func configBool(document *config.Document, section, option string, fallback bool
 }
 
 func configInt(document *config.Document, section, option string, fallback, minimum int64) (int64, error) {
+	return configInt64(document, section, option, fallback, minimum, math.MaxInt32)
+}
+
+func configInt64(document *config.Document, section, option string, fallback, minimum, maximum int64) (int64, error) {
 	value := strings.TrimSpace(document.Get(section, option, ""))
 	if value == "" {
 		return fallback, nil
 	}
 	parsed, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || parsed < minimum || parsed > math.MaxInt32 {
+	if err != nil || parsed < minimum || parsed > maximum {
 		return fallback, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid integer %q for [%s] %s", value, section, option))
 	}
 	return parsed, nil

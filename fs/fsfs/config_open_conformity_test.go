@@ -77,6 +77,36 @@ func TestReadConfigFormatGatesAndCompressedRevpropDefaults(t *testing.T) {
 	if cfgFmt6.BlockSize != 4*1024 || cfgFmt6.L2PPageSize != 8192 || cfgFmt6.P2LPageSize != 1024*1024 {
 		t.Fatalf("format 6 I/O defaults = (%d, %d, %d), want (4096, 8192, 1048576)", cfgFmt6.BlockSize, cfgFmt6.L2PPageSize, cfgFmt6.P2LPageSize)
 	}
+
+	// Apache fs_fs.c:646-667 (verify_block_size) parses [io] sizes as int64 and
+	// bounds only their byte size against SVN_MAX_OBJECT_SIZE (math.MaxInt).
+	if strconv.IntSize == 64 {
+		const aboveInt32Pow2 = int64(1) << 31 // 2,147,483,648 (> math.MaxInt32, <= math.MaxInt/1024)
+		ioLarge := "[io]\nblock-size = 2147483648\nl2p-page-size = 2147483648\np2l-page-size = 2147483648\n"
+		if err = os.WriteFile(confPath, []byte(ioLarge), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgLarge, lErr := readConfig(confPath, 8)
+		if lErr != nil {
+			t.Fatalf("readConfig([io] > MaxInt32 power-of-two on 64-bit) = %v", lErr)
+		}
+		if cfgLarge.BlockSize != aboveInt32Pow2*1024 || cfgLarge.L2PPageSize != aboveInt32Pow2 || cfgLarge.P2LPageSize != aboveInt32Pow2*1024 {
+			t.Fatalf("64-bit large [io] = (%d, %d, %d)", cfgLarge.BlockSize, cfgLarge.L2PPageSize, cfgLarge.P2LPageSize)
+		}
+	}
+	// Values whose byte size exceeds math.MaxInt (e.g. 2^53 KiB == 2^63 B) must fail with ErrFSCorrupt.
+	for _, oversized := range []string{
+		"[io]\nblock-size = 9007199254740992\n",
+		"[io]\np2l-page-size = 9007199254740992\n",
+		"[io]\nl2p-page-size = 1152921504606846976\n", // 2^60 * 8 == 2^63 > MaxInt
+	} {
+		if err = os.WriteFile(confPath, []byte(oversized), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, oErr := readConfig(confPath, 8); !errors.Is(oErr, svn.ErrFSCorrupt) {
+			t.Fatalf("readConfig(%q) = %v, want ErrFSCorrupt", oversized, oErr)
+		}
+	}
 }
 
 func TestCreateCompressionFormatBoundsAndShardBounds(t *testing.T) {
