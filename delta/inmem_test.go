@@ -202,3 +202,116 @@ func TestTreeBuilderNilGuardsAndMalformedWindows(t *testing.T) {
 		t.Fatalf("content = %q, want %q", got, "abcdef")
 	}
 }
+
+func TestTreeBuilderLifecyclePathValidationAbsentIsolationAndClone(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// 1. Non-directory root is rejected; zero-Kind root normalizes to NodeDir.
+	fileRootBuilder := NewTreeBuilderFrom(&TreeNode{Kind: svn.NodeFile})
+	if _, err := fileRootBuilder.OpenRoot(ctx, 0); !errors.Is(err, svn.ErrFSNotDirectory) {
+		t.Fatalf("OpenRoot(NodeFile) = %v, want ErrFSNotDirectory", err)
+	}
+	zeroKindBuilder := NewTreeBuilderFrom(&TreeNode{})
+	if zeroKindBuilder.Root().Kind != svn.NodeDir {
+		t.Fatalf("zeroKindBuilder.Root().Kind = %v, want NodeDir", zeroKindBuilder.Root().Kind)
+	}
+
+	// 2. Empty, root, "..", and NUL paths are rejected with ErrFSPathSyntax;
+	// absent entries cannot be reopened via OpenDirectory/OpenFile.
+	b := NewTreeBuilder()
+	root, err := b.OpenRoot(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "/", ".", "..", "../x", "a/../b", "a\x00b"} {
+		if _, err = root.AddDirectory(ctx, bad, nil); !errors.Is(err, svn.ErrFSPathSyntax) {
+			t.Fatalf("AddDirectory(%q) = %v, want ErrFSPathSyntax", bad, err)
+		}
+		if _, err = root.AddFile(ctx, bad, nil); !errors.Is(err, svn.ErrFSPathSyntax) {
+			t.Fatalf("AddFile(%q) = %v, want ErrFSPathSyntax", bad, err)
+		}
+		if err = root.DeleteEntry(ctx, bad, 0); !errors.Is(err, svn.ErrFSPathSyntax) {
+			t.Fatalf("DeleteEntry(%q) = %v, want ErrFSPathSyntax", bad, err)
+		}
+		if err = root.AbsentDirectory(ctx, bad); !errors.Is(err, svn.ErrFSPathSyntax) {
+			t.Fatalf("AbsentDirectory(%q) = %v, want ErrFSPathSyntax", bad, err)
+		}
+		if err = root.AbsentFile(ctx, bad); !errors.Is(err, svn.ErrFSPathSyntax) {
+			t.Fatalf("AbsentFile(%q) = %v, want ErrFSPathSyntax", bad, err)
+		}
+	}
+	if err = root.AbsentDirectory(ctx, "hidden-dir"); err != nil {
+		t.Fatal(err)
+	}
+	if err = root.AbsentFile(ctx, "hidden-file"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = root.OpenDirectory(ctx, "hidden-dir", 0); !errors.Is(err, svn.ErrFSNotFound) {
+		t.Fatalf("OpenDirectory(absent) = %v, want ErrFSNotFound", err)
+	}
+	if _, err = root.OpenFile(ctx, "hidden-file", 0); !errors.Is(err, svn.ErrFSNotFound) {
+		t.Fatalf("OpenFile(absent) = %v, want ErrFSNotFound", err)
+	}
+
+	// 3. SetCopyBase defensively clones contents, and TreeNode.Clone isolates snapshots.
+	f, err := root.AddFile(ctx, "copied.txt", &CopySource{Path: "/src.txt", Rev: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedBytes := []byte("pristine")
+	seedProps := svn.Props{"k": []byte("v")}
+	f.(*treeFile).SetCopyBase(seedBytes, seedProps)
+	seedBytes[0] = 'X'
+	seedProps["k"][0] = 'Z'
+	if string(b.Root().Children["copied.txt"].Content) != "pristine" || string(b.Root().Children["copied.txt"].Props["k"]) != "v" {
+		t.Fatalf("SetCopyBase aliased caller buffers: %+v", b.Root().Children["copied.txt"])
+	}
+	if err = f.Close(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Post-Close FileEditor mutations must fail with errTreeEditorClosed.
+	if err = f.ChangeProp(ctx, "late", []byte("1")); !errors.Is(err, errTreeEditorClosed) {
+		t.Fatalf("post-Close file.ChangeProp = %v, want errTreeEditorClosed", err)
+	}
+
+	snap := b.Root().Clone()
+	if (*TreeNode)(nil).Clone() != nil {
+		t.Fatal("nil TreeNode.Clone() must return nil")
+	}
+	if err = root.DeleteEntry(ctx, "copied.txt", 0); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Children["copied.txt"] == nil || string(snap.Children["copied.txt"].Content) != "pristine" {
+		t.Fatalf("TreeNode.Clone was mutated by subsequent edit: %+v", snap)
+	}
+
+	if err = root.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = root.ChangeProp(ctx, "after-dir-close", []byte("x")); !errors.Is(err, errTreeEditorClosed) {
+		t.Fatalf("post-Close dir.ChangeProp = %v, want errTreeEditorClosed", err)
+	}
+	if err = b.CloseEdit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.CloseEdit(ctx); !errors.Is(err, errTreeEditorClosed) {
+		t.Fatalf("second CloseEdit = %v, want errTreeEditorClosed", err)
+	}
+	if err = b.SetTargetRevision(ctx, 99); !errors.Is(err, errTreeEditorClosed) {
+		t.Fatalf("SetTargetRevision after CloseEdit = %v, want errTreeEditorClosed", err)
+	}
+
+	// 4. AbortEdit immediately blocks open handles and in-flight WindowHandlers.
+	abortedBuilder := NewTreeBuilder()
+	aRoot, _ := abortedBuilder.OpenRoot(ctx, 0)
+	aFile, _ := aRoot.AddFile(ctx, "inflight.txt", nil)
+	aWH, _ := aFile.ApplyTextDelta(ctx, nil)
+	_ = abortedBuilder.AbortEdit(ctx)
+	if err = aWH.Window(&Window{TargetLength: 1, Ops: []Op{{Kind: OpNew, Length: 1}}, NewData: []byte("a")}); !errors.Is(err, errTreeEditorClosed) {
+		t.Fatalf("Window after AbortEdit = %v, want errTreeEditorClosed", err)
+	}
+	if err = aWH.Close(); !errors.Is(err, errTreeEditorClosed) {
+		t.Fatalf("WindowHandler.Close after AbortEdit = %v, want errTreeEditorClosed", err)
+	}
+}

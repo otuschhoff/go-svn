@@ -152,6 +152,25 @@ Access checks, expected-old-value checks and sync locking still apply.
 for example, an `svn:log` containing CR is rejected even with hooks disabled.
 See Apache 1.15.0 `subversion/libsvn_repos/fs-wrap.c:378–455`.
 
+## Streaming text and tree deltas (`delta`)
+
+Applications that process repository dumps, custom `ra.Session` update/replay
+reports, or raw `svndiff` streams directly can use package `delta` without a
+working copy:
+
+- **Streaming text deltas:** Pair `delta.SendStream` (or `delta.NewTxDeltaStream`)
+  with `delta.NewSvndiffWriter` (`version` `0`, `1` for zlib, or `2` for LZ4) to
+  encode bounded 100 KiB windows, and `delta.NewSvndiffReader` + `delta.Apply`
+  to reconstruct and MD5-verify target streams in constant memory.
+- **Editor pipelines:** Wrap any `delta.Editor` with `delta.Cancel(ctx, ed)` for
+  per-operation cancellation, `delta.DepthFilter(ed, depth, target)` for scoped
+  depth filtering, `delta.Compose(ed1, ed2)` for fan-out, and
+  `delta.PathDriver` / `delta.PathDriverRevisions` to drive unordered relative
+  paths in Subversion subtree order.
+- **In-memory snapshots:** Use `delta.NewTreeBuilder` (and `TreeNode.Clone` +
+  `delta.NewTreeBuilderFrom` across incremental revisions) to materialize tree
+  edits in memory when disk output is unnecessary.
+
 ## Pure-Go deployment
 
 The SQLite implementation used for WC-NG is pure Go. Validate deployment with:
