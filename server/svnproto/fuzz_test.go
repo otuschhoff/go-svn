@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +21,25 @@ const (
 	maxProtoFuzzInputBytes = 32 << 10
 	connectionPanicErrText = "svnproto: connection panic"
 )
+
+type protoLogCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *protoLogCapture) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *protoLogCapture) Drain() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.buf.String()
+	l.buf.Reset()
+	return s
+}
 
 type duplexBuffer struct {
 	io.Reader
@@ -81,8 +102,10 @@ func FuzzSVNProtoWire(f *testing.F) {
 		f.Add([]byte(seed))
 	}
 
+	var logCap protoLogCapture
 	srv := &Server{
 		Locator:         server.Locator{Root: parentDir},
+		Logger:          slog.New(slog.NewTextHandler(&logCap, nil)),
 		ReadOnly:        true,
 		MaxRequestSize:  64 << 10,
 		MaxResponseSize: 256 << 10,
@@ -96,10 +119,18 @@ func FuzzSVNProtoWire(f *testing.F) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		rw := &duplexBuffer{Reader: bytes.NewReader(raw)}
-		if err := srv.ServeConn(ctx, rw, ""); err != nil && err.Error() == connectionPanicErrText {
-			t.Fatalf("ServeConn panic error: %v", err)
+		err := srv.ServeConn(ctx, rw, "")
+		logs := logCap.Drain()
+		if (err != nil && err.Error() == connectionPanicErrText) || hasEditPeerPanicLog(logs) {
+			t.Fatalf("ServeConn panic: err=%v logs=%s", err, logs)
 		}
 	})
+}
+
+func hasEditPeerPanicLog(logs string) bool {
+	return strings.Contains(logs, connectionPanicErrText) ||
+		strings.Contains(logs, "svnproto: panic ") ||
+		strings.Contains(logs, "panic in edit peer status read")
 }
 
 // FuzzSVNProtoCommands translates compact fuzz seeds into valid ra_svn v2
@@ -111,8 +142,10 @@ func FuzzSVNProtoCommands(f *testing.F) {
 	f.Add([]byte{6, 7, 8, 9, 10}, "../escape\x00bad")
 	f.Add([]byte{11, 12, 13, 0}, "trunk")
 
+	var cmdLogCap protoLogCapture
 	srv := &Server{
 		Locator:         server.Locator{Root: parentDir},
+		Logger:          slog.New(slog.NewTextHandler(&cmdLogCap, nil)),
 		ReadOnly:        true,
 		MaxRequestSize:  64 << 10,
 		MaxResponseSize: 256 << 10,
@@ -155,17 +188,19 @@ func FuzzSVNProtoCommands(f *testing.F) {
 			case 11:
 				fmt.Fprintf(&wire, "( get-mergeinfo ( ( %s ) ( 4 ) explicit false ) ) ", pathToken)
 			case 12:
-				fmt.Fprintf(&wire, "( status ( %s true ( 4 ) infinity ) ) ( set-path ( 0: 4 false ( ) infinity ) ) ( finish-report ( ) ) ", pathToken)
+				fmt.Fprintf(&wire, "( status ( %s true ( 4 ) infinity ) ) ( set-path ( 0: 4 false ( ) infinity ) ) ( finish-report ( ) ) ( success ( ) ) ", pathToken)
 			case 13:
-				wire.WriteString("( replay ( 4 0 true ) ) ")
+				wire.WriteString("( replay ( 4 0 true ) ) ( success ( ) ) ")
 			}
 		}
 
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		rw := &duplexBuffer{Reader: strings.NewReader(wire.String())}
-		if err := srv.ServeConn(ctx, rw, "alice"); err != nil && err.Error() == connectionPanicErrText {
-			t.Fatalf("ServeConn panic error: %v", err)
+		err := srv.ServeConn(ctx, rw, "alice")
+		logs := cmdLogCap.Drain()
+		if (err != nil && err.Error() == connectionPanicErrText) || hasEditPeerPanicLog(logs) {
+			t.Fatalf("ServeConn panic: err=%v logs=%s", err, logs)
 		}
 	})
 }

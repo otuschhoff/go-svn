@@ -25,7 +25,6 @@ import (
 const (
 	maxSVNServeFuzzWireBytes   = 32 << 10
 	maxSVNServeFuzzConfigBytes = 8 << 10
-	svnserveFuzzTxnSweepMask   = 0xff
 	maxSVNServeFuzzPerfSamples = 8192
 	fuzzCanaryMarker           = "canary-cram-marker-do-not-leak-98765"
 )
@@ -97,18 +96,23 @@ func (b *syncedLogBuffer) Drain() string {
 	return s
 }
 
-func setupSVNServeFuzzParent(tb testing.TB) (string, string) {
+func setupSVNServeFuzzParent(tb testing.TB) (string, string, []byte) {
 	tb.Helper()
-	ctx := tb.Context()
-	parentDir := tb.TempDir()
-	repoDir := filepath.Join(parentDir, "basic")
-	repo, err := repos.Create(ctx, repoDir, repos.CreateOptions{})
+	dumpBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "repos", "basic.dump"))
 	if err != nil {
 		tb.Fatal(err)
 	}
-	dumpBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "repos", "basic.dump"))
+	parentDir := tb.TempDir()
+	repoDir := filepath.Join(parentDir, "basic")
+	populateSVNServeFuzzRepo(tb, repoDir, dumpBytes)
+	return parentDir, repoDir, dumpBytes
+}
+
+func populateSVNServeFuzzRepo(tb testing.TB, repoDir string, dumpBytes []byte) {
+	tb.Helper()
+	ctx := tb.Context()
+	repo, err := repos.Create(ctx, repoDir, repos.CreateOptions{})
 	if err != nil {
-		_ = repo.Close()
 		tb.Fatal(err)
 	}
 	if err := repo.Load(ctx, bytes.NewReader(dumpBytes), repos.LoadOptions{}); err != nil {
@@ -132,25 +136,27 @@ func setupSVNServeFuzzParent(tb testing.TB) (string, string) {
 	if err := os.WriteFile(filepath.Join(confDir, "authz"), []byte(authzINI), 0o600); err != nil {
 		tb.Fatal(err)
 	}
-	return parentDir, repoDir
 }
 
-func sweepUncommittedTxns(repoDir string) {
-	txnsDir := filepath.Join(repoDir, "db", "transactions")
-	entries, err := os.ReadDir(txnsDir)
-	if err != nil {
+func restoreFuzzRepoBaseline(tb testing.TB, repoDir string, dumpBytes []byte) {
+	tb.Helper()
+	cur, err := os.ReadFile(filepath.Join(repoDir, "db", "current")) //nolint:gosec // test fixture path
+	if err != nil || strings.TrimSpace(string(cur)) != "4" {
+		if rmErr := os.RemoveAll(repoDir); rmErr != nil {
+			tb.Fatal(rmErr)
+		}
+		populateSVNServeFuzzRepo(tb, repoDir, dumpBytes)
 		return
 	}
-	for _, e := range entries {
-		_ = os.RemoveAll(filepath.Join(txnsDir, e.Name()))
-	}
-	protoDir := filepath.Join(repoDir, "db", "txn-protorevs")
-	protos, err := os.ReadDir(protoDir)
-	if err != nil {
-		return
-	}
-	for _, e := range protos {
-		_ = os.RemoveAll(filepath.Join(protoDir, e.Name()))
+	for _, sub := range []string{"transactions", "txn-protorevs", "locks"} {
+		dir := filepath.Join(repoDir, "db", sub)
+		entries, readErr := os.ReadDir(dir)
+		if readErr != nil {
+			continue
+		}
+		for _, e := range entries {
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
 	}
 }
 
@@ -168,7 +174,7 @@ func (m *memStream) Write(p []byte) (int, error) {
 // lock/commit commands, compression, and request/response size caps), asserting
 // zero panics and zero credential leaks across arbitrary wire payloads.
 func FuzzSVNServeDaemonWire(f *testing.F) {
-	parentDir, repoDir := setupSVNServeFuzzParent(f)
+	parentDir, repoDir, dumpBytes := setupSVNServeFuzzParent(f)
 	perf := newSVNServeFuzzPerf("FuzzSVNServeDaemonWire")
 	perf.registerCleanup(f)
 
@@ -183,7 +189,7 @@ func FuzzSVNServeDaemonWire(f *testing.F) {
 		{1, []byte(clientHello + extAuth + "( get-latest-rev ( ) ) ( check-path ( 16:trunk/README.txt ( 4 ) ) ) ")},
 		{0, []byte(clientHello + anonAuth + "( stat ( 16:trunk/README.txt ( 4 ) ) ) ( get-dir ( 5:trunk ( 4 ) true true ( kind size has-props created-rev time last-author ) ) ) ")},
 		{1, []byte(clientHello + extAuth + "( log ( ( 0: ) ( 4 ) ( 1 ) true false 0 true all-revprops ( ) ) ) ")},
-		{1, []byte(clientHello + extAuth + "( update ( ( 4 ) 0: true infinity false ) ) ( set-path ( 0: 1 true ( ) infinity ) ) ( finish-report ( ) ) ")},
+		{1, []byte(clientHello + extAuth + "( update ( ( 4 ) 0: true infinity false ) ) ( set-path ( 0: 1 true ( ) infinity ) ) ( finish-report ( ) ) ( success ( ) ) ")},
 		{1, []byte(clientHello + extAuth + "( lock-many ( ( 4:lock ) false ( ( 16:trunk/README.txt ( 4 ) ) ) ) ) ( unlock-many ( true ( ( 16:trunk/README.txt ( ) ) ) ) ) ")},
 		{1, []byte(clientHello + extAuth + "( commit ( 3:msg ( ) false ( ( 7:svn:log 3:msg ) ) ) ) ( open-root ( ( 4 ) 2:d0 ) ) ( abort-edit ( ) ) ")},
 		{2, []byte("( 2 ( edit-pipeline ) 24:svn://localhost/../basic 4:fuzz ( ) ) ")},
@@ -203,10 +209,11 @@ func FuzzSVNServeDaemonWire(f *testing.F) {
 		if mode&2 != 0 {
 			comp = 0
 		}
+		readOnly := mode&4 != 0
 		srv := &svnproto.Server{
 			Locator:         server.Locator{Root: parentDir},
 			Logger:          slog.New(&logHandler{out: &logBuf}),
-			ReadOnly:        mode&4 != 0,
+			ReadOnly:        readOnly,
 			Compression:     &comp,
 			MaxRequestSize:  64 << 10,
 			MaxResponseSize: 256 << 10,
@@ -223,10 +230,10 @@ func FuzzSVNServeDaemonWire(f *testing.F) {
 		stream := &memStream{Reader: bytes.NewReader(wire)}
 		t0 := time.Now()
 		err := srv.ServeConn(ctx, stream, tunnelUser)
-		n := perf.record(time.Since(t0))
+		perf.record(time.Since(t0))
 
-		if n&svnserveFuzzTxnSweepMask == 0 {
-			sweepUncommittedTxns(repoDir)
+		if !readOnly {
+			restoreFuzzRepoBaseline(t, repoDir, dumpBytes)
 		}
 
 		logs := logBuf.Drain()
@@ -234,7 +241,7 @@ func FuzzSVNServeDaemonWire(f *testing.F) {
 		if isRecoveredProtoPanic(err) {
 			t.Fatalf("ServeConn returned panic error: %v", err)
 		}
-		if strings.Contains(logs, "svnproto: connection panic") || strings.Contains(logs, "svnproto: panic ") {
+		if hasRecoveredPanicLog(logs) {
 			t.Fatalf("daemon logger recorded panic: %s", logs)
 		}
 		if !bytes.Contains(wire, []byte(fuzzCanaryMarker)) &&
@@ -248,11 +255,17 @@ func isRecoveredProtoPanic(err error) bool {
 	return errors.Is(err, errServePanic) || (err != nil && err.Error() == "svnproto: connection panic")
 }
 
+func hasRecoveredPanicLog(logs string) bool {
+	return strings.Contains(logs, "svnproto: connection panic") ||
+		strings.Contains(logs, "svnproto: panic ") ||
+		strings.Contains(logs, "panic in edit peer status read")
+}
+
 // FuzzSVNServeConfigAndAuthFiles fuzzes gosvnserve CLI option parsing together
 // with arbitrary svnserve.conf, passwd, and authz contents to ensure malformed
 // configuration or credential files never trigger panics or secret leaks.
 func FuzzSVNServeConfigAndAuthFiles(f *testing.F) {
-	parentDir, _ := setupSVNServeFuzzParent(f)
+	parentDir, _, _ := setupSVNServeFuzzParent(f)
 	perf := newSVNServeFuzzPerf("FuzzSVNServeConfigAndAuthFiles")
 	perf.registerCleanup(f)
 
@@ -269,8 +282,6 @@ func FuzzSVNServeConfigAndAuthFiles(f *testing.F) {
 		"--config-file\x00",
 	)
 
-	// Give each parallel fuzz worker process its own private scratch directory
-	// so workers never contend or race on shared config/passwd/authz files.
 	workerDir, err := os.MkdirTemp(f.TempDir(), "worker-*")
 	if err != nil {
 		f.Fatal(err)
@@ -278,6 +289,7 @@ func FuzzSVNServeConfigAndAuthFiles(f *testing.F) {
 	confPath := filepath.Join(workerDir, "svnserve.conf")
 	passwdPath := filepath.Join(workerDir, "passwd")
 	authzPath := filepath.Join(workerDir, "authz")
+	var cfgLogBuf syncedLogBuffer
 
 	f.Fuzz(func(t *testing.T, confRaw, passwdRaw, authzRaw []byte, rawArgs string) {
 		if len(confRaw) > maxSVNServeFuzzConfigBytes {
@@ -305,17 +317,11 @@ func FuzzSVNServeConfigAndAuthFiles(f *testing.F) {
 			_ = o.applyLimits()
 		}
 
-		// 2. Exercise in-memory config + authz parsers on every iteration, and
-		//    run full disk-backed Locator + ServeConn whenever svnserve.conf parses.
-		_, authzErr := authz.Parse(bytes.NewReader(authzRaw), nil)
-		_, passwdErr := config.Parse(bytes.NewReader(passwdRaw))
-		_, confErr := config.Parse(bytes.NewReader(confRaw))
-		_ = authzErr
-		_ = passwdErr
-		if confErr != nil {
-			perf.record(time.Since(t0))
-			return
-		}
+		// 2. Exercise both in-memory parsers and the full disk-backed Locator +
+		//    configFailure / ServeConn path (including malformed configuration
+		//    inputs) while capturing logs and wire responses for secret-leak checks.
+		_, _ = authz.Parse(bytes.NewReader(authzRaw), nil)
+		_, _ = config.Parse(bytes.NewReader(passwdRaw))
 
 		if err := os.WriteFile(passwdPath, passwdRaw, 0o600); err != nil {
 			t.Fatal(err)
@@ -333,6 +339,7 @@ func FuzzSVNServeConfigAndAuthFiles(f *testing.F) {
 		srv := &svnproto.Server{
 			Locator:         server.Locator{Root: parentDir},
 			ConfigFile:      confPath,
+			Logger:          slog.New(&logHandler{out: &cfgLogBuf}),
 			ReadOnly:        true,
 			MaxRequestSize:  16 << 10,
 			MaxResponseSize: 64 << 10,
@@ -343,8 +350,15 @@ func FuzzSVNServeConfigAndAuthFiles(f *testing.F) {
 		err := srv.ServeConn(ctx, stream, "")
 		perf.record(time.Since(t0))
 
-		if isRecoveredProtoPanic(err) {
-			t.Fatalf("ServeConn panicked on fuzzed config/authz: %v", err)
+		logs := cfgLogBuf.Drain()
+		resp := stream.out.String()
+		if isRecoveredProtoPanic(err) || hasRecoveredPanicLog(logs) {
+			t.Fatalf("ServeConn panicked on fuzzed config/authz: err=%v logs=%s", err, logs)
+		}
+		if !bytes.Contains(confRaw, []byte(fuzzCanaryMarker)) &&
+			!bytes.Contains(authzRaw, []byte(fuzzCanaryMarker)) &&
+			(strings.Contains(logs, fuzzCanaryMarker) || strings.Contains(resp, fuzzCanaryMarker)) {
+			t.Fatal("credential secret leaked from passwd into wire output or logs")
 		}
 	})
 }

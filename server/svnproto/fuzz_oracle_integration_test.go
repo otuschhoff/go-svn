@@ -431,7 +431,8 @@ func TestOracleDifferentialSVNProtoMutationSeeds(t *testing.T) {
 						_ = ed.AbortEdit(ctx)
 						return time.Since(t0), cErr
 					}
-					return time.Since(t0), ed.CloseEdit(ctx)
+					closeErr := ed.CloseEdit(ctx)
+					return time.Since(t0), closeErr
 				}
 
 				apDur, apStepErr := applyCommit(apSess)
