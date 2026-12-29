@@ -518,6 +518,7 @@ func TestOracleSVNProtoDirentDatesDifferential(t *testing.T) {
 			delDate bool
 		}{
 			{"d-newline.txt", "2020-01-02T00:00:00.000000Z\n", false},
+			{"d-nulsuffix.txt", "2020-01-03T12:34:56.789000Z\x00suffix", false},
 			{"d-canon.txt", "2002-05-13T19:00:50.966679Z", false},
 			{"d-legacy.txt", "Mon 13 May 2002 22:00:50.966679 (day 133, dst 1, gmt_off 010800)", false},
 			{"d-leap.txt", "2016-12-31T23:59:60.000000Z", false},
@@ -575,6 +576,7 @@ func TestOracleSVNProtoDirentDatesDifferential(t *testing.T) {
 		"( get-dir ( 0: ( ) false true ( ) ) )\n",
 		"( list ( 0: ( ) immediates ( kind size has-props created-rev time last-author ) ) )\n",
 		"( stat ( 13:d-newline.txt ( ) ) )\n",
+		"( stat ( 15:d-nulsuffix.txt ( ) ) )\n",
 		"( stat ( 11:d-canon.txt ( ) ) )\n",
 		"( stat ( 12:d-legacy.txt ( ) ) )\n",
 		"( stat ( 10:d-leap.txt ( ) ) )\n",

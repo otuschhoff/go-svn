@@ -1,6 +1,7 @@
 package svnproto
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
@@ -265,20 +265,43 @@ func (c *connection) stat(ctx context.Context, params []rasvn.Item) error {
 	if entry == nil {
 		return c.reply("w(())", wireSuccess)
 	}
-	return c.reply("w((l))", wireSuccess, direntItems(*entry, false, nil))
-}
-
-// formatDirentDate formats t as a canonical Subversion timestamp, mapping Go's
-// zero time.Time (missing svn:date) to Unix epoch to match C svn_repos_stat and
-// svn_repos_list leaving dirent->time at apr_time_t(0).
-func formatDirentDate(t time.Time) string {
-	if t.IsZero() {
-		return epochDateString
+	dateStr, err := c.formatParsedDirentDate(ctx, nil, *entry)
+	if err != nil {
+		return c.readFailure(err, r.rev, r.full)
 	}
-	return svn.FormatDate(t)
+	return c.reply("w((l))", wireSuccess, direntItems(*entry, false, dateStr))
 }
 
-func direntItems(entry svn.Dirent, named bool, rawDate *string) []rasvn.Item {
+// formatParsedDirentDate formats entry.Time as a canonical Subversion
+// timestamp. When entry.Time.IsZero(), it checks whether svn:date is actually
+// present on entry.CreatedRev so an explicit "0001-01-01T00:00:00.000000Z"
+// property is preserved while an absent svn:date maps to Unix epoch
+// ("1970-01-01T00:00:00.000000Z", matching C dirent->time == apr_time_t(0)).
+func (c *connection) formatParsedDirentDate(ctx context.Context, hasDateCache map[svn.Revnum]bool, entry svn.Dirent) (string, error) {
+	if !entry.Time.IsZero() {
+		return svn.FormatDate(entry.Time), nil
+	}
+	if !entry.CreatedRev.IsValid() {
+		return epochDateString, nil
+	}
+	hasDate, cached := hasDateCache[entry.CreatedRev]
+	if !cached {
+		var err error
+		_, hasDate, err = c.rawCommittedDate(ctx, entry.CreatedRev)
+		if err != nil {
+			return "", err
+		}
+		if hasDateCache != nil {
+			hasDateCache[entry.CreatedRev] = hasDate
+		}
+	}
+	if hasDate {
+		return svn.FormatDate(entry.Time), nil
+	}
+	return epochDateString, nil
+}
+
+func direntItems(entry svn.Dirent, named bool, dateStr string) []rasvn.Item {
 	capHint := direntBaseItems
 	if named {
 		capHint = direntNamedItems
@@ -294,13 +317,6 @@ func direntItems(entry svn.Dirent, named bool, rawDate *string) []rasvn.Item {
 		}
 	}
 	var opt [2]rasvn.Item
-	dateStr := epochDateString
-	switch {
-	case rawDate != nil:
-		dateStr = *rawDate
-	case !named:
-		dateStr = formatDirentDate(entry.Time)
-	}
 	opt[0] = str(dateStr)
 	date := opt[0:1]
 	var author []rasvn.Item
@@ -416,15 +432,15 @@ func (c *connection) buildGetDirChildren(ctx context.Context, entries []svn.Dire
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		var rawDatePtr *string
+		dateStr := epochDateString
 		if wantCommitted && entry.CreatedRev.IsValid() {
-			cdate, err := c.cachedCommittedDate(ctx, revDates, entry.CreatedRev)
+			var err error
+			dateStr, err = c.cachedCommittedDate(ctx, revDates, entry.CreatedRev)
 			if err != nil {
 				return nil, err
 			}
-			rawDatePtr = &cdate
 		}
-		children = append(children, rasvn.List(direntItems(entry, true, rawDatePtr)...))
+		children = append(children, rasvn.List(direntItems(entry, true, dateStr)...))
 	}
 	return children, nil
 }
@@ -433,28 +449,45 @@ type rawRevPropReader interface {
 	RevisionProps(ctx context.Context, revision svn.Revnum) (svn.Props, error)
 }
 
-func (c *connection) cachedCommittedDate(ctx context.Context, cache map[svn.Revnum]string, rev svn.Revnum) (string, error) {
-	if cached, ok := cache[rev]; ok {
-		return cached, nil
-	}
+// rawCommittedDate fetches the raw svn:date revision property for rev and
+// truncates at the first NUL byte so (?c) C-string serialization matches
+// Apache libsvn_ra_svn/marshal.c:write_tuple_cstring_opt.
+func (c *connection) rawCommittedDate(ctx context.Context, rev svn.Revnum) (string, bool, error) {
 	var raw []byte
 	var found bool
 	if rr, ok := c.repository.(rawRevPropReader); ok && rr != nil {
 		rp, err := rr.RevisionProps(ctx, rev)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		raw, found = rp[props.Date]
 	} else {
 		var err error
 		raw, found, err = c.session.RevProp(ctx, rev, props.Date)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
+	}
+	if !found {
+		return "", false, nil
+	}
+	if nul := bytes.IndexByte(raw, 0); nul >= 0 {
+		raw = raw[:nul]
+	}
+	return string(raw), true, nil
+}
+
+func (c *connection) cachedCommittedDate(ctx context.Context, cache map[svn.Revnum]string, rev svn.Revnum) (string, error) {
+	if cached, ok := cache[rev]; ok {
+		return cached, nil
+	}
+	rawStr, found, err := c.rawCommittedDate(ctx, rev)
+	if err != nil {
+		return "", err
 	}
 	cdate := epochDateString
 	if found {
-		cdate = string(raw)
+		cdate = rawStr
 	}
 	cache[rev] = cdate
 	return cdate, nil

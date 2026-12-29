@@ -67,13 +67,15 @@ func TestGetDirPreservesRawCDateVsStatAndListCanonicalDate(t *testing.T) {
 
 	// r1: trailing newline after Z (like basic.dump).
 	commitFileWithRawDate("newline.txt", "2020-01-02T00:00:00.000000Z\n", false)
-	// r2: single fractional digit.
-	commitFileWithRawDate("shortfrac.txt", "2020-01-03T12:34:56.5Z", false)
+	// r2: NUL byte + trailing suffix after Z (marshal.c write_tuple_cstring_opt stops at NUL).
+	commitFileWithRawDate("nulsuffix.txt", "2020-01-03T12:34:56.789000Z\x00suffix", false)
 	// r3: pre-0.14 legacy Subversion date format.
 	commitFileWithRawDate("legacy.txt", "Mon 13 May 2002 22:00:50.966679 (day 133, dst 1, gmt_off 000000)", false)
-	// r4: leap-second :60Z timestamp clamped by svn_time_from_cstring.
+	// r4: leap-second :60Z timestamp rolled forward by svn_time_from_cstring.
 	commitFileWithRawDate("leap.txt", "2016-12-31T23:59:60.000000Z", false)
-	// r5: missing svn:date (cdate == NULL -> epoch fallback in get-dir and list, empty () in stat).
+	// r5: explicit year-0001 timestamp (equals Go zero time.Time, must NOT map to 1970 epoch).
+	commitFileWithRawDate("year0001.txt", "0001-01-01T00:00:00.000000Z", false)
+	// r6: missing svn:date (cdate == NULL -> epoch fallback in get-dir, stat, and list).
 	commitFileWithRawDate("nodate.txt", "", true)
 
 	srv := &Server{Locator: server.Locator{Root: parentDir}}
@@ -96,8 +98,9 @@ func TestGetDirPreservesRawCDateVsStatAndListCanonicalDate(t *testing.T) {
 		return items
 	}
 
-	// 1. get-dir with committed fields preserves raw cdate verbatim and uses epoch for nodate.txt.
-	items := runWire("( get-dir ( 0: ( 5 ) false true ( kind size has-props created-rev time last-author ) ) ) ")
+	// 1. get-dir with committed fields preserves raw cdate verbatim (truncated at
+	// NUL per ?c C-string serialization) and uses epoch for nodate.txt.
+	items := runWire("( get-dir ( 0: ( 6 ) false true ( kind size has-props created-rev time last-author ) ) ) ")
 	// Greeting(0), AuthChallenge(1), AuthSuccess(2), ReposInfo(3), CmdAuth(4), GetDirResp(5).
 	if len(items) < 6 {
 		t.Fatalf("expected >= 6 wire tuples, got %d", len(items))
@@ -110,9 +113,10 @@ func TestGetDirPreservesRawCDateVsStatAndListCanonicalDate(t *testing.T) {
 	}
 	wantGetDirDates := map[string]string{
 		"newline.txt":   "2020-01-02T00:00:00.000000Z\n",
-		"shortfrac.txt": "2020-01-03T12:34:56.5Z",
+		"nulsuffix.txt": "2020-01-03T12:34:56.789000Z",
 		"legacy.txt":    "Mon 13 May 2002 22:00:50.966679 (day 133, dst 1, gmt_off 000000)",
 		"leap.txt":      "2016-12-31T23:59:60.000000Z",
+		"year0001.txt":  "0001-01-01T00:00:00.000000Z",
 		"nodate.txt":    epochDateString,
 	}
 	for name, want := range wantGetDirDates {
@@ -122,26 +126,28 @@ func TestGetDirPreservesRawCDateVsStatAndListCanonicalDate(t *testing.T) {
 	}
 
 	// 2. get-dir with empty dirent-fields () emits epoch placeholder on every entry.
-	emptyFieldItems := runWire("( get-dir ( 0: ( 5 ) false true ( ) ) ) ")
+	emptyFieldItems := runWire("( get-dir ( 0: ( 6 ) false true ( ) ) ) ")
 	for _, e := range emptyFieldItems[5].List[1].List[2].List {
 		if got := string(e.List[5].List[0].String); got != epochDateString {
 			t.Fatalf("get-dir(fields=()) date = %q, want %q", got, epochDateString)
 		}
 	}
 
-	// 3. stat (serve.c:stat_cmd) normalizes parsed dates via svn.FormatDate and
-	// formats missing svn:date (apr_time_t(0)) as epochDateString.
+	// 3. stat (serve.c:stat_cmd) normalizes parsed dates via svn.FormatDate,
+	// preserves explicit 0001-01-01T00:00:00.000000Z, and formats missing
+	// svn:date (apr_time_t(0)) as epochDateString.
 	for _, tc := range []struct {
 		file string
 		want string
 	}{
 		{"newline.txt", "2020-01-02T00:00:00.000000Z"},
-		{"shortfrac.txt", "2020-01-03T12:34:56.500000Z"},
+		{"nulsuffix.txt", "2020-01-03T12:34:56.789000Z"},
 		{"legacy.txt", "2002-05-13T22:00:50.966679Z"},
 		{"leap.txt", "2017-01-01T00:00:00.000000Z"},
+		{"year0001.txt", "0001-01-01T00:00:00.000000Z"},
 		{"nodate.txt", epochDateString},
 	} {
-		stItems := runWire(fmt.Sprintf("( stat ( %d:%s ( 5 ) ) ) ", len(tc.file), tc.file))
+		stItems := runWire(fmt.Sprintf("( stat ( %d:%s ( 6 ) ) ) ", len(tc.file), tc.file))
 		dateList := stItems[5].List[1].List[0].List[0].List[4].List
 		var got string
 		if len(dateList) > 0 {
@@ -153,9 +159,10 @@ func TestGetDirPreservesRawCDateVsStatAndListCanonicalDate(t *testing.T) {
 	}
 
 	// 4. list (marshal.c:svn_ra_svn__write_dirent) formats apr_time_t via
-	// svn_time_to_cstring, yielding epochDateString when svn:date is absent.
-	listItems := runWire("( list ( 0: ( 5 ) immediates ( kind time ) ) ) ")
-	gotListDates := make(map[string]string, 6)
+	// svn_time_to_cstring, preserving explicit year-0001 while yielding
+	// epochDateString when svn:date is absent.
+	listItems := runWire("( list ( 0: ( 6 ) immediates ( kind time ) ) ) ")
+	gotListDates := make(map[string]string, 7)
 	for i := 5; i < len(listItems); i++ {
 		if listItems[i].Kind == rasvn.WordKind && listItems[i].Word == "done" {
 			break
@@ -168,9 +175,10 @@ func TestGetDirPreservesRawCDateVsStatAndListCanonicalDate(t *testing.T) {
 	}
 	for name, want := range map[string]string{
 		"newline.txt":   "2020-01-02T00:00:00.000000Z",
-		"shortfrac.txt": "2020-01-03T12:34:56.500000Z",
+		"nulsuffix.txt": "2020-01-03T12:34:56.789000Z",
 		"legacy.txt":    "2002-05-13T22:00:50.966679Z",
 		"leap.txt":      "2017-01-01T00:00:00.000000Z",
+		"year0001.txt":  "0001-01-01T00:00:00.000000Z",
 		"nodate.txt":    epochDateString,
 	} {
 		if got := gotListDates[name]; got != want {

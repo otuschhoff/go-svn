@@ -139,11 +139,23 @@ func (c *connection) list(ctx context.Context, params []rasvn.Item) error {
 	if err = c.mustHaveAccess(ctx, full, false, false); err != nil {
 		return err
 	}
+	var hasDateCache map[svn.Revnum]bool
 	err = c.session.List(ctx, r.name, r.rev, r.globs, r.depth, r.fields, func(path string, entry *svn.Dirent) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		return c.sendListEntry(path, entry, r.fields)
+		var dateStr string
+		if entry != nil && r.fields&svn.DirentTime != 0 {
+			if entry.Time.IsZero() && hasDateCache == nil {
+				hasDateCache = make(map[svn.Revnum]bool)
+			}
+			var dErr error
+			dateStr, dErr = c.formatParsedDirentDate(ctx, hasDateCache, *entry)
+			if dErr != nil {
+				return dErr
+			}
+		}
+		return c.sendListEntryWithDate(path, entry, r.fields, dateStr)
 	})
 	if errors.Is(err, svn.ErrFSNoSuchRevision) {
 		return c.readFailure(err, r.rev, full)
@@ -159,6 +171,18 @@ func (c *connection) list(ctx context.Context, params []rasvn.Item) error {
 
 // sendListEntry masks each field separately, unlike get-dir.
 func (c *connection) sendListEntry(path string, entry *svn.Dirent, fields svn.DirentFields) error {
+	var dateStr string
+	if entry != nil && fields&svn.DirentTime != 0 {
+		if entry.Time.IsZero() {
+			dateStr = epochDateString
+		} else {
+			dateStr = svn.FormatDate(entry.Time)
+		}
+	}
+	return c.sendListEntryWithDate(path, entry, fields, dateStr)
+}
+
+func (c *connection) sendListEntryWithDate(path string, entry *svn.Dirent, fields svn.DirentFields, dateStr string) error {
 	if entry == nil {
 		return nil
 	}
@@ -194,7 +218,7 @@ func (c *connection) sendListEntry(path string, entry *svn.Dirent, fields svn.Di
 		tuple[4].List = opt[2:3]
 	}
 	if fields&svn.DirentTime != 0 {
-		opt[3] = str(formatDirentDate(entry.Time))
+		opt[3] = str(dateStr)
 		tuple[5].List = opt[3:4]
 	}
 	if fields&svn.DirentLastAuthor != 0 && entry.LastAuthor != "" {
