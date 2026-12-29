@@ -231,7 +231,18 @@ func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.Ch
 	if err != nil {
 		return nil, err
 	}
-	if err := root.filesystem.writeRepresentation(ctx, node.Text, digest); err != nil {
+	rep := node.Text
+	if isAllZeroDigest(rep.MD5) || isAllZeroDigest(rep.SHA1) {
+		copied := *rep
+		if isAllZeroDigest(copied.MD5) {
+			copied.MD5 = ""
+		}
+		if isAllZeroDigest(copied.SHA1) {
+			copied.SHA1 = ""
+		}
+		rep = &copied
+	}
+	if err := root.filesystem.writeRepresentation(ctx, rep, digest); err != nil {
 		return nil, err
 	}
 	checksum := svn.Checksum{Kind: kind, Digest: digest.Sum(nil)}
@@ -465,7 +476,7 @@ func (root *Root) descendClosestCopy(ctx context.Context, node NodeRevision, cle
 		if err != nil {
 			return NodeRevision{}, "", svn.InvalidRevnum, err
 		}
-		if node.CopyRootRev > closestRevision && node.CopyRootRev > 0 {
+		if node.CopyRootRev >= closestRevision && node.CopyRootRev > 0 {
 			closestPath, closestRevision = node.CopyRootPath, node.CopyRootRev
 		}
 	}
