@@ -70,9 +70,11 @@ func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 
 	// NUL byte in path fails closed before invoking openers.
 	calls := 0
+	var gotBackground bool
 	errFirst := errors.New("backend-1 miss")
 	RegisterOpener(func(ctx context.Context, _ string) (FS, error) {
 		calls++
+		gotBackground = ctx == context.Background()
 		if ctx == nil {
 			t.Error("opener received nil ctx")
 		}
@@ -82,25 +84,38 @@ func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 		t.Fatalf("Open(NUL path) = (%v, calls=%d), want (ErrFSPathSyntax, 0)", err, calls)
 	}
 
-	// Nil and typed-nil contexts are normalized without panicking, and zero-alloc
-	// inline opener snapshot avoids heap allocations on successful open.
+	// Nil and typed-nil contexts (pointer, func, slice, map, chan) must normalize
+	// directly to context.Background(), while non-nil values pass through intact.
 	var nilCtx context.Context
 	var typedNil *typedNilFSCtx
 	var typedNilIface context.Context = typedNil
-	if _, err := Open(nilCtx, "/repo"); !errors.Is(err, errFirst) {
-		t.Fatalf("Open(nil ctx) = %v, want %v", err, errFirst)
-	}
-	if _, err := Open(typedNilIface, "/repo"); !errors.Is(err, errFirst) {
-		t.Fatalf("Open(typed-nil ctx) = %v, want %v", err, errFirst)
-	}
 	for _, tc := range []context.Context{
+		nilCtx,
+		typedNilIface,
 		typedNilFuncFSCtx(nil),
 		typedNilSliceFSCtx(nil),
 		typedNilMapFSCtx(nil),
 		typedNilChanFSCtx(nil),
 	} {
+		if norm := nonNilFSContext(tc); norm != context.Background() {
+			t.Fatalf("nonNilFSContext(%T nil) = %#v, want context.Background()", tc, norm)
+		}
+		gotBackground = false
 		if _, err := Open(tc, "/repo"); !errors.Is(err, errFirst) {
 			t.Fatalf("Open(%T nil) = %v, want %v", tc, err, errFirst)
+		}
+		if !gotBackground {
+			t.Fatalf("Open(%T nil) did not forward context.Background() to opener", tc)
+		}
+	}
+	for _, nonNil := range []context.Context{
+		typedNilFuncFSCtx(func() {}),
+		typedNilSliceFSCtx{1},
+		typedNilMapFSCtx{"k": 1},
+		make(typedNilChanFSCtx),
+	} {
+		if norm := nonNilFSContext(nonNil); norm == context.Background() {
+			t.Fatalf("nonNilFSContext(%T non-nil) unexpectedly replaced valid ctx with context.Background()", nonNil)
 		}
 	}
 

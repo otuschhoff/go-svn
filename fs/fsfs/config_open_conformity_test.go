@@ -189,7 +189,7 @@ func TestNativeSvnadminVerifyCreatedFormats(t *testing.T) {
 			repoDir := filepath.Join(t.TempDir(), "repo")
 			// Create top-level SVN repository wrapper files expected by svnadmin,
 			// then replace db/ with fsfs.Create at the target format.
-			initCmd := exec.CommandContext(t.Context(), svnadminPath, "create", repoDir)
+			initCmd := exec.CommandContext(t.Context(), svnadminPath, "create", repoDir) //nolint:gosec // local svnadmin interop verification in t.TempDir()
 			if out, runErr := initCmd.CombinedOutput(); runErr != nil {
 				t.Fatalf("svnadmin create: %v\n%s", runErr, out)
 			}
@@ -206,7 +206,7 @@ func TestNativeSvnadminVerifyCreatedFormats(t *testing.T) {
 				t.Fatal(renameErr)
 			}
 
-			verifyCmd := exec.CommandContext(t.Context(), svnadminPath, "verify", "--quiet", repoDir)
+			verifyCmd := exec.CommandContext(t.Context(), svnadminPath, "verify", "--quiet", repoDir) //nolint:gosec // local svnadmin interop verification in t.TempDir()
 			if out, verifyErr := verifyCmd.CombinedOutput(); verifyErr != nil && !strings.Contains(string(out), "Unsupported repository version") {
 				t.Fatalf("svnadmin verify(format %d): %v\n%s", fmtNum, verifyErr, out)
 			}
