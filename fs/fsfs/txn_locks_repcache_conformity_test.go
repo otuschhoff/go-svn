@@ -3,6 +3,7 @@ package fsfs
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"errors"
 	"os"
 	"path/filepath"
@@ -49,10 +50,11 @@ func TestLockBatchIndexBeforeLeafDuplicatesAndExpirationBoundary(t *testing.T) {
 	}
 
 	// Duplicate non-steal targets in one LockBatch: first wins, second gets ErrFSPathAlreadyLocked.
-	res, err := fsys.LockBatch(ctx, []fsapi.BatchLockTarget{
-		{Path: "/sub/a.txt", Token: "opaquelocktoken:first", Revision: 1, CheckRevision: true},
-		{Path: "sub/a.txt", Token: "opaquelocktoken:second", Revision: 1, CheckRevision: true},
-	}, "alice", "batch", time.Time{}, false)
+	dupTargets := []fsapi.BatchLockTarget{
+		{Path: "/sub/a.txt", Token: "opaquelocktoken:first", Revision: 1, CheckRevision: true}, //nolint:gosec // synthetic WebDAV lock token URI in test
+		{Path: "sub/a.txt", Token: "opaquelocktoken:second", Revision: 1, CheckRevision: true}, //nolint:gosec // synthetic WebDAV lock token URI in test
+	}
+	res, err := fsys.LockBatch(ctx, dupTargets, "alice", "batch", time.Time{}, false)
 	if err != nil {
 		t.Fatalf("LockBatch(dup non-steal) = %v", err)
 	}
@@ -68,16 +70,49 @@ func TestLockBatchIndexBeforeLeafDuplicatesAndExpirationBoundary(t *testing.T) {
 	}
 
 	// Duplicate steal=true targets in one LockBatch: second replaces first.
-	resSteal, err := fsys.LockBatch(ctx, []fsapi.BatchLockTarget{
-		{Path: "/sub/a.txt", Token: "opaquelocktoken:steal-1", Revision: 1, CheckRevision: true},
-		{Path: "/sub/a.txt", Token: "opaquelocktoken:steal-2", Revision: 1, CheckRevision: true},
-	}, "bob", "steal", time.Time{}, true)
+	stealTargets := []fsapi.BatchLockTarget{
+		{Path: "/sub/a.txt", Token: "opaquelocktoken:steal-1", Revision: 1, CheckRevision: true}, //nolint:gosec // synthetic WebDAV lock token URI in test
+		{Path: "/sub/a.txt", Token: "opaquelocktoken:steal-2", Revision: 1, CheckRevision: true}, //nolint:gosec // synthetic WebDAV lock token URI in test
+	}
+	resSteal, err := fsys.LockBatch(ctx, stealTargets, "bob", "steal", time.Time{}, true)
 	if err != nil || resSteal[0].Err != nil || resSteal[1].Err != nil {
 		t.Fatalf("LockBatch(dup steal) = (%+v, %v)", resSteal, err)
 	}
 	gotLock, err = fsys.GetLock(ctx, "/sub/a.txt")
 	if err != nil || gotLock == nil || gotLock.Token != "opaquelocktoken:steal-2" {
 		t.Fatalf("GetLock after dup steal = (%+v, %v)", gotLock, err)
+	}
+
+	// CheckRevision=false batch locking both "/virtual" and "/virtual/child":
+	// "/virtual"'s leaf write must preserve "/virtual/child" in its children index.
+	parentAndChild := []fsapi.BatchLockTarget{
+		{Path: "/virtual", Token: "opaquelocktoken:parent"},      //nolint:gosec // synthetic WebDAV lock token URI in test
+		{Path: "/virtual/child", Token: "opaquelocktoken:child"}, //nolint:gosec // synthetic WebDAV lock token URI in test
+	}
+	resNested, err := fsys.LockBatch(ctx, parentAndChild, "alice", "nested", time.Time{}, false)
+	if err != nil || resNested[0].Err != nil || resNested[1].Err != nil {
+		t.Fatalf("LockBatch(parent+child) = (%+v, %v)", resNested, err)
+	}
+	nestedLocks, err := fsys.GetLocks(ctx, "/virtual", svn.DepthInfinity)
+	if err != nil || nestedLocks["/virtual"] == nil || nestedLocks["/virtual/child"] == nil {
+		t.Fatalf("GetLocks(/virtual, DepthInfinity) = (%v, %v), want both /virtual and /virtual/child", nestedLocks, err)
+	}
+
+	// Publication-phase context cancellation marks unpublished targets canceled
+	// without writing their leaf lock files.
+	cancelPubCtx, cancelPub := context.WithCancel(ctx)
+	cancelPub()
+	pubResults := make([]fsapi.BatchLockResult, 1)
+	fsys.publishBatchLockLeaves(cancelPubCtx, []preparedBatchLock{{
+		index:  0,
+		digest: lockDigest("/unpublished.txt"),
+		lock:   &svn.Lock{Path: "/unpublished.txt", Token: "t", Owner: "alice"},
+	}}, nil, 0o600, pubResults)
+	if !errors.Is(pubResults[0].Err, context.Canceled) {
+		t.Fatalf("publishBatchLockLeaves(canceled) = %v, want context.Canceled", pubResults[0].Err)
+	}
+	if _, statErr := os.Stat(fsys.lockPath(lockDigest("/unpublished.txt"))); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("canceled publication wrote leaf lock file: %v", statErr)
 	}
 
 	// Index-before-leaf crash safety: if updating an ancestor index fails,
@@ -290,5 +325,71 @@ func TestTxnPropNameValidationAndWindowHandlerSourceViews(t *testing.T) {
 	}
 	if err = txn2.Abort(ctx); err != nil {
 		t.Fatal(err)
+	}
+
+	// End-to-end TxnRoot.FileChecksum with an on-disk wildcard all-zero MD5:
+	// patch a physical format-4 revision's MD5 to 0000...0000 and verify
+	// TxnRoot.FileChecksum computes the real content MD5 instead of failing.
+	wcDir := filepath.Join(t.TempDir(), "wildcard-repo")
+	wcFS, err := Create(ctx, wcDir, CreateOptions{Format: 4, Compression: CompressionNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt1, err := wcFS.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wr1, err := wt1.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wcPayload := []byte("txnroot-wildcard-md5-payload")
+	if err = wr1.MakeFile(ctx, "/wc.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = wr1.ApplyText(ctx, "/wc.txt", bytes.NewReader(wcPayload)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = wt1.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	wcRevRoot, err := wcFS.revisionRoot(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wcNode, err := wcRevRoot.nodeAt(ctx, "/wc.txt")
+	if err != nil || wcNode.Text == nil {
+		t.Fatalf("nodeAt(/wc.txt) = (%+v, %v)", wcNode, err)
+	}
+	origMD5 := wcNode.Text.MD5
+	testutil.Close(t, wcFS)
+
+	rev1File := filepath.Join(wcDir, "db", "revs", "0", "1")
+	rev1Bytes := testutil.ReadFile(t, rev1File)
+	patchedBytes := bytes.Replace(rev1Bytes, []byte(origMD5), []byte("00000000000000000000000000000000"), 1)
+	if err = os.Chmod(rev1File, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(rev1File, patchedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wcReopened, err := Open(ctx, wcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testutil.Close(t, wcReopened) })
+	wt2, err := wcReopened.BeginTxn(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = wt2.Abort(ctx) }()
+	wr2, err := wt2.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMD5 := md5.Sum(wcPayload)
+	gotSum, err := wr2.(*TxnRoot).FileChecksum(ctx, "/wc.txt", svn.ChecksumMD5)
+	if err != nil || !bytes.Equal(gotSum.Digest, wantMD5[:]) {
+		t.Fatalf("TxnRoot.FileChecksum(on-disk wildcard MD5) = (%v, %v), want %x", gotSum, err, wantMD5)
 	}
 }

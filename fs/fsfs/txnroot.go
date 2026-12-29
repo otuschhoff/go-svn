@@ -246,11 +246,25 @@ func (root *TxnRoot) FileChecksum(ctx context.Context, nodePath string, kind svn
 		sum, parseErr := svn.ParseChecksumHex(kind, hexValue)
 		return &sum, parseErr
 	}
-	if err := root.transaction.fileContents(ctx, node, digest); err != nil {
+	if err := root.transaction.streamNodeForChecksum(ctx, node, rep, digest); err != nil {
 		return nil, err
 	}
 	sum := svn.Checksum{Kind: kind, Digest: digest.Sum(nil)}
 	return &sum, nil
+}
+
+func (t *Transaction) streamNodeForChecksum(ctx context.Context, node *txnNode, rep *Representation, dst io.Writer) error {
+	if !rep.Revision.IsValid() {
+		return t.fileContents(ctx, node, dst)
+	}
+	cleanRep := *rep
+	if allZeroASCIIHex(cleanRep.MD5) {
+		cleanRep.MD5 = ""
+	}
+	if allZeroASCIIHex(cleanRep.SHA1) {
+		cleanRep.SHA1 = ""
+	}
+	return t.filesystem.writeRepresentation(ctx, &cleanRep, dst)
 }
 
 // MakeDir creates an empty directory under an existing parent.

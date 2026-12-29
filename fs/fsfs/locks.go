@@ -113,56 +113,99 @@ func (filesystem *FS) LockBatch(ctx context.Context, targets []fsapi.BatchLockTa
 	}
 	results := make([]fsapi.BatchLockResult, len(targets))
 	err := filesystem.withDBLock(ctx, "write-lock", func() error {
-		head, root, rootErr := filesystem.openBatchLockRoot(ctx, targets)
-		if rootErr != nil {
-			return rootErr
-		}
-		perm := filesystem.lockReferencePerm()
-		now := time.Now().UTC()
-		var (
-			dirty      map[string][]string
-			prepared   []preparedBatchLock
-			inBatchMap map[string]*svn.Lock
-		)
-		for i, t := range targets {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				results[i].Err = ctxErr
-				continue
-			}
-			lk, digest, children, stepErr := filesystem.prepareLockUnderLock(ctx, t, head, root, owner, comment, now, expiration, steal, inBatchMap)
-			if stepErr != nil {
-				results[i].Err = stepErr
-				continue
-			}
-			if dirty == nil {
-				dirty = make(map[string][]string)
-			}
-			if inBatchMap == nil {
-				inBatchMap = make(map[string]*svn.Lock, len(targets))
-			}
-			inBatchMap[lk.Path] = lk
-			scheduleLockAncestors(dirty, lk.Path, digest)
-			prepared = append(prepared, preparedBatchLock{index: i, digest: digest, lock: lk, children: children})
-		}
-		// Apache Subversion 1.15.0 libsvn_fs_fs/lock.c:697-714 updates ancestor
-		// digest indexes BEFORE publishing leaf lock files so an interrupted
-		// batch never leaves unindexed leaf locks invisible to GetLocks/Delete.
-		if err := filesystem.applyLockIndexUpdates(dirty, true, perm); err != nil {
-			return err
-		}
-		for _, p := range prepared {
-			if writeErr := filesystem.writeLockLeaf(p.digest, p.lock, p.children, perm); writeErr != nil {
-				results[p.index].Err = writeErr
-				continue
-			}
-			results[p.index].Lock = p.lock
-		}
-		return nil
+		return filesystem.lockBatchUnderLock(ctx, targets, owner, comment, expiration, steal, results)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return results, nil
+}
+
+func (filesystem *FS) lockBatchUnderLock(
+	ctx context.Context,
+	targets []fsapi.BatchLockTarget,
+	owner, comment string,
+	expiration time.Time,
+	steal bool,
+	results []fsapi.BatchLockResult,
+) error {
+	head, root, err := filesystem.openBatchLockRoot(ctx, targets)
+	if err != nil {
+		return err
+	}
+	perm := filesystem.lockReferencePerm()
+	now := time.Now().UTC()
+	var (
+		dirty      map[string][]string
+		prepared   []preparedBatchLock
+		inBatchMap map[string]*svn.Lock
+	)
+	for i, t := range targets {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			results[i].Err = ctxErr
+			continue
+		}
+		lk, digest, children, stepErr := filesystem.prepareLockUnderLock(ctx, t, head, root, owner, comment, now, expiration, steal, inBatchMap)
+		if stepErr != nil {
+			results[i].Err = stepErr
+			continue
+		}
+		if dirty == nil {
+			dirty = make(map[string][]string)
+			inBatchMap = make(map[string]*svn.Lock, len(targets))
+		}
+		inBatchMap[lk.Path] = lk
+		scheduleLockAncestors(dirty, lk.Path, digest)
+		prepared = append(prepared, preparedBatchLock{index: i, digest: digest, lock: lk, children: children})
+	}
+	// Apache Subversion 1.15.0 libsvn_fs_fs/lock.c:697-714 updates ancestor
+	// digest indexes BEFORE publishing leaf lock files so an interrupted
+	// batch never leaves unindexed leaf locks invisible to GetLocks/Delete.
+	if err = filesystem.applyLockIndexUpdates(dirty, true, perm); err != nil {
+		return err
+	}
+	filesystem.publishBatchLockLeaves(ctx, prepared, dirty, perm, results)
+	return nil
+}
+
+func (filesystem *FS) publishBatchLockLeaves(
+	ctx context.Context,
+	prepared []preparedBatchLock,
+	dirty map[string][]string,
+	perm os.FileMode,
+	results []fsapi.BatchLockResult,
+) {
+	for _, p := range prepared {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			results[p.index].Err = ctxErr
+			continue
+		}
+		children := mergeLockChildren(p.children, dirty[p.lock.Path])
+		if writeErr := filesystem.writeLockLeaf(p.digest, p.lock, children, perm); writeErr != nil {
+			results[p.index].Err = writeErr
+			continue
+		}
+		results[p.index].Lock = p.lock
+	}
+}
+
+func mergeLockChildren(existing, added []string) []string {
+	if len(added) == 0 {
+		return existing
+	}
+	set := make(map[string]struct{}, len(existing)+len(added))
+	for _, c := range existing {
+		set[c] = struct{}{}
+	}
+	for _, c := range added {
+		set[c] = struct{}{}
+	}
+	merged := make([]string, 0, len(set))
+	for c := range set {
+		merged = append(merged, c)
+	}
+	slices.Sort(merged)
+	return merged
 }
 
 func (filesystem *FS) openBatchLockRoot(ctx context.Context, targets []fsapi.BatchLockTarget) (svn.Revnum, fsapi.Root, error) {
