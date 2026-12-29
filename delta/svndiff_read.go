@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/internal/lz4"
@@ -20,14 +21,16 @@ const (
 	maxBytesPerInstruction    = 21
 	maxInstructionSectionSize = MaxWindowSize * maxBytesPerInstruction
 	// Apache svndiff.c allows SVN__MAX_ENCODED_UINT_LEN bytes for the original length.
-	maxEncodedVarintLen    = 10
-	svndiffHeaderPrefix    = "SVN"
-	svndiffHeaderLen       = 4
-	svndiffMaxVersion      = 2
-	svndiffReaderBufSize   = 512
-	maxInitialDecodedOps   = 1024
-	svndiffOpKindShift     = 6
-	svndiffInlineLengthMax = 0x3f
+	maxEncodedVarintLen       = 10
+	svndiffHeaderPrefix       = "SVN"
+	svndiffHeaderLen          = 4
+	svndiffMaxVersion         = 2
+	svndiffReaderBufSize      = 512
+	maxInitialDecodedOps      = 1024
+	svndiffOpKindShift        = 6
+	svndiffInlineLengthMax    = 0x3f
+	maxEagerSectionAlloc      = 64 << 10
+	maxRetainedDecoderScratch = MaxWindowSize
 )
 
 // emptyZlibStream is an 8-byte valid empty zlib stream used to detach pooled
@@ -44,12 +47,19 @@ type pooledZlibReader struct {
 //nolint:gochecknoglobals // process-wide sync.Pool reusing zlib decompressors across svndiff1 windows
 var zlibReaderPool = sync.Pool{}
 
+type svndiffInput interface {
+	io.Reader
+	io.ByteScanner
+}
+
 // Decoder reads and validates successive windows of an svndiff stream.
 type Decoder struct {
-	reader           *bufio.Reader
+	reader           svndiffInput
 	version          byte
 	lastSourceOffset int64
-	started          bool
+	lastSourceLength int
+	instrRaw         []byte
+	instrDecoded     []byte
 }
 
 func normalizeEOF(err error) error {
@@ -60,11 +70,16 @@ func normalizeEOF(err error) error {
 }
 
 // NewDecoder reads the stream header and accepts svndiff versions 0, 1 and 2.
+// Callers passing a *bytes.Reader, *bytes.Buffer, *strings.Reader, or
+// *bufio.Reader avoid an extra bufio.Reader allocation.
 func NewDecoder(input io.Reader) (*Decoder, error) {
 	if input == nil {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "nil svndiff input reader")
 	}
-	reader := bufio.NewReaderSize(input, svndiffReaderBufSize)
+	reader, ok := input.(svndiffInput)
+	if !ok {
+		reader = bufio.NewReaderSize(input, svndiffReaderBufSize)
+	}
 	var header [svndiffHeaderLen]byte
 	if _, err := io.ReadFull(reader, header[:]); err != nil {
 		return nil, svn.Wrap(svn.ErrSvndiffInvalidHeader, "", normalizeEOF(err))
@@ -93,10 +108,13 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 	if decoder == nil || decoder.reader == nil {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "nil svndiff decoder")
 	}
-	if _, err := decoder.reader.Peek(1); errors.Is(err, io.EOF) {
+	if _, err := decoder.reader.ReadByte(); errors.Is(err, io.EOF) {
 		return nil, io.EOF
 	} else if err != nil {
 		return nil, err
+	}
+	if err := decoder.reader.UnreadByte(); err != nil {
+		return nil, fmt.Errorf("unread svndiff window header byte: %w", err)
 	}
 	var header [5]uint64
 	for index := range header {
@@ -110,17 +128,50 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 		return nil, svn.NewError(svn.ErrSvndiffCorruptWindow, "window sizes exceed limits")
 	}
 	sourceOffset := int64(header[0]) //nolint:gosec // bounded by math.MaxInt64 check above
-	if decoder.started && sourceOffset < decoder.lastSourceOffset {
-		return nil, svn.NewError(svn.ErrSvndiffBackwardView, fmt.Sprintf("source view moved from %d to %d", decoder.lastSourceOffset, sourceOffset))
+	sourceLength := int(header[1])   //nolint:gosec // bounded by MaxWindowSize check above
+	// Apache Subversion 1.15.0 subversion/libsvn_delta/svndiff.c:663-669 and
+	// notes/svndiff: non-empty source views must advance monotonically in both
+	// start and end offset, while sview_len == 0 windows (pure literals/target
+	// copies) do not reference the source stream and may carry sview_offset == 0.
+	if sourceLength > 0 {
+		lastEnd := decoder.lastSourceOffset + int64(decoder.lastSourceLength)
+		if sourceOffset < decoder.lastSourceOffset || sourceOffset+int64(sourceLength) < lastEnd {
+			return nil, svn.NewError(
+				svn.ErrSvndiffBackwardView,
+				fmt.Sprintf(
+					"source view [%d,%d) slides backward from [%d,%d)",
+					sourceOffset,
+					sourceOffset+int64(sourceLength),
+					decoder.lastSourceOffset,
+					lastEnd,
+				),
+			)
+		}
 	}
-	decoder.started = true
-	decoder.lastSourceOffset = sourceOffset
 
-	instructions, err := readSection(decoder.reader, int(header[3]), decoder.version, maxInstructionSectionSize) //nolint:gosec // bounded by maxInstructionSectionSize check above
+	instructions, nextRaw, nextDecoded, err := decodeSection(
+		decoder.instrRaw,
+		decoder.instrDecoded,
+		decoder.reader,
+		int(header[3]), //nolint:gosec // bounded by maxInstructionSectionSize check above
+		decoder.version,
+		maxInstructionSectionSize,
+		false,
+	)
+	decoder.instrRaw = boundDecoderScratch(nextRaw)
+	decoder.instrDecoded = boundDecoderScratch(nextDecoded)
 	if err != nil {
 		return nil, err
 	}
-	newData, err := readSection(decoder.reader, int(header[4]), decoder.version, MaxWindowSize) //nolint:gosec // bounded by MaxWindowSize+maxEncodedVarintLen check above
+	newData, _, _, err := decodeSection(
+		nil,
+		nil,
+		decoder.reader,
+		int(header[4]), //nolint:gosec // bounded by MaxWindowSize+maxEncodedVarintLen check above
+		decoder.version,
+		MaxWindowSize,
+		true,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +181,7 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 	}
 	window := &Window{
 		SourceOffset: sourceOffset,
-		SourceLength: int(header[1]), //nolint:gosec // bounded by MaxWindowSize check above
+		SourceLength: sourceLength,
 		TargetLength: int(header[2]), //nolint:gosec // bounded by MaxWindowSize check above
 		Ops:          operations,
 		NewData:      newData,
@@ -138,46 +189,117 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 	if err := window.Validate(); err != nil {
 		return nil, err
 	}
+	if sourceLength > 0 {
+		decoder.lastSourceOffset = sourceOffset
+		decoder.lastSourceLength = sourceLength
+	}
 	return window, nil
 }
 
-func readSection(reader io.Reader, encodedLength int, version byte, limit int) ([]byte, error) {
+func boundDecoderScratch(buf []byte) []byte {
+	if cap(buf) > maxRetainedDecoderScratch {
+		return nil
+	}
+	return buf[:0]
+}
+
+// readEncodedSectionInto reads encodedLength bytes into dst, growing large
+// untrusted sections (> maxEagerSectionAlloc) incrementally as bytes arrive so
+// truncated headers claiming megabytes cannot trigger large upfront allocations.
+func readEncodedSectionInto(dst []byte, reader io.Reader, encodedLength int) ([]byte, error) {
 	if encodedLength < 0 {
 		return nil, svn.NewError(svn.ErrSvndiffCorruptWindow, "negative section length")
 	}
-	encoded := make([]byte, encodedLength)
-	if _, err := io.ReadFull(reader, encoded); err != nil {
-		return nil, svn.Wrap(svn.ErrSvndiffUnexpectedEnd, "section", normalizeEOF(err))
+	if encodedLength == 0 {
+		return dst[:0], nil
+	}
+	if encodedLength <= maxEagerSectionAlloc {
+		if cap(dst) < encodedLength {
+			dst = make([]byte, encodedLength)
+		} else {
+			dst = dst[:encodedLength]
+		}
+		if _, err := io.ReadFull(reader, dst); err != nil {
+			return nil, svn.Wrap(svn.ErrSvndiffUnexpectedEnd, "section", normalizeEOF(err))
+		}
+		return dst, nil
+	}
+	buf := dst[:0]
+	if cap(buf) < maxEagerSectionAlloc {
+		buf = make([]byte, 0, maxEagerSectionAlloc)
+	}
+	for len(buf) < encodedLength {
+		step := min(max(cap(buf)-len(buf), maxEagerSectionAlloc), encodedLength-len(buf))
+		buf = slices.Grow(buf, step)
+		chunk := buf[len(buf) : len(buf)+step]
+		if _, err := io.ReadFull(reader, chunk); err != nil {
+			return nil, svn.Wrap(svn.ErrSvndiffUnexpectedEnd, "section", normalizeEOF(err))
+		}
+		buf = buf[:len(buf)+step]
+	}
+	return buf, nil
+}
+
+func decodeSection(
+	rawScratch []byte,
+	outScratch []byte,
+	reader io.Reader,
+	encodedLength int,
+	version byte,
+	limit int,
+	ownOutput bool,
+) ([]byte, []byte, []byte, error) {
+	encoded, err := readEncodedSectionInto(rawScratch, reader, encodedLength)
+	if err != nil {
+		return nil, rawScratch, outScratch, err
 	}
 	if version == 0 {
-		return encoded, nil
+		if ownOutput && len(encoded) == 0 {
+			return nil, nil, outScratch, nil
+		}
+		return encoded, encoded, outScratch, nil
 	}
 	position := 0
 	originalLength, err := consumeVarint(encoded, &position)
 	if err != nil || limit < 0 || originalLength > uint64(limit) {
-		return nil, svn.NewError(svn.ErrSvndiffInvalidCompressedData, "invalid original section size")
+		return nil, encoded, outScratch, svn.NewError(svn.ErrSvndiffInvalidCompressedData, "invalid original section size")
 	}
 	origLen := int(originalLength) //nolint:gosec // bounded by limit check above
 	payload := encoded[position:]
 	if len(payload) == origLen {
-		return payload, nil
+		if ownOutput && origLen == 0 {
+			return nil, nil, outScratch, nil
+		}
+		return payload, encoded, outScratch, nil
 	}
 	if version == 2 {
-		decoded, err := lz4.DecodeBlock(payload, origLen)
-		if err != nil {
-			return nil, svn.Wrap(svn.ErrSvndiffInvalidCompressedData, "", err)
+		decoded, decErr := lz4.DecodeBlock(payload, origLen)
+		if decErr != nil {
+			return nil, encoded, outScratch, svn.Wrap(svn.ErrSvndiffInvalidCompressedData, "", decErr)
 		}
-		return decoded, nil
+		return decoded, encoded, outScratch, nil
 	}
-	return decodeZlibPayload(payload, origLen)
+	decoded, err := decodeZlibPayloadInto(outScratch, payload, origLen, ownOutput)
+	if err != nil {
+		return nil, encoded, outScratch, err
+	}
+	if !ownOutput {
+		outScratch = decoded
+	}
+	return decoded, encoded, outScratch, nil
 }
 
-func decodeZlibPayload(payload []byte, origLen int) ([]byte, error) {
+func decodeZlibPayloadInto(dst, payload []byte, origLen int, ownOutput bool) ([]byte, error) {
 	entry, err := acquireZlibReader(payload)
 	if err != nil {
 		return nil, svn.Wrap(svn.ErrSvndiffInvalidCompressedData, "", normalizeEOF(err))
 	}
-	decoded := make([]byte, origLen)
+	var decoded []byte
+	if ownOutput || cap(dst) < origLen {
+		decoded = make([]byte, origLen)
+	} else {
+		decoded = dst[:origLen]
+	}
 	_, readErr := io.ReadFull(entry.zr, decoded)
 	var extra [1]byte
 	extraN, extraErr := entry.zr.Read(extra[:])

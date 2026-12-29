@@ -309,3 +309,330 @@ func FuzzDecoder(f *testing.F) {
 		t.Fatal("decoder accepted more windows than fit in bounded input")
 	})
 }
+
+func TestDecoderSourceViewMonotonicityConformity(t *testing.T) {
+	t.Parallel()
+
+	encodeSeq := func(t *testing.T, wins ...Window) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		enc, err := NewEncoder(&buf, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range wins {
+			if err := enc.WriteWindow(w); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	// 1. Valid per svndiff.c:663: a literal-only window (SourceLength == 0,
+	// SourceOffset == 0) after a non-zero source view [100, 150), followed by a
+	// forward source view [150, 180).
+	validSeq := encodeSeq(t,
+		Window{
+			SourceOffset: 100,
+			SourceLength: 50,
+			TargetLength: 10,
+			Ops:          []Op{{Kind: OpSource, Offset: 0, Length: 10}},
+		},
+		Window{
+			SourceOffset: 0,
+			SourceLength: 0,
+			TargetLength: 5,
+			Ops:          []Op{{Kind: OpNew, Offset: 0, Length: 5}},
+			NewData:      []byte("hello"),
+		},
+		Window{
+			SourceOffset: 150,
+			SourceLength: 30,
+			TargetLength: 10,
+			Ops:          []Op{{Kind: OpSource, Offset: 0, Length: 10}},
+		},
+	)
+	dec, err := NewDecoder(bytes.NewReader(validSeq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err = dec.NextWindow(); err != nil {
+			t.Fatalf("window %d: unexpected error %v", i, err)
+		}
+	}
+	if _, err = dec.NextWindow(); !errors.Is(err, io.EOF) {
+		t.Fatalf("after 3 windows = %v, want io.EOF", err)
+	}
+
+	// 2. Invalid: empty-source window must NOT reset the high-water mark and
+	// allow a subsequent non-empty window to slide backwards ([100,150) -> [0,0) -> [80,160)).
+	smuggledBackward := encodeSeq(t,
+		Window{
+			SourceOffset: 100,
+			SourceLength: 50,
+			TargetLength: 10,
+			Ops:          []Op{{Kind: OpSource, Offset: 0, Length: 10}},
+		},
+		Window{
+			SourceOffset: 0,
+			SourceLength: 0,
+			TargetLength: 3,
+			Ops:          []Op{{Kind: OpNew, Offset: 0, Length: 3}},
+			NewData:      []byte("lit"),
+		},
+		Window{
+			SourceOffset: 80,
+			SourceLength: 80,
+			TargetLength: 10,
+			Ops:          []Op{{Kind: OpSource, Offset: 0, Length: 10}},
+		},
+	)
+	dec2, err := NewDecoder(bytes.NewReader(smuggledBackward))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err = dec2.NextWindow(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = dec2.NextWindow(); !errors.Is(err, svn.ErrSvndiffBackwardView) {
+		t.Fatalf("smuggled backward view = %v, want ErrSvndiffBackwardView", err)
+	}
+
+	// 3. Invalid per svndiff.c:664-665: start advances (10 -> 15) while right
+	// edge shrinks ([10, 60) -> [15, 55)).
+	shrinkingEnd := encodeSeq(t,
+		Window{
+			SourceOffset: 10,
+			SourceLength: 50,
+			TargetLength: 10,
+			Ops:          []Op{{Kind: OpSource, Offset: 0, Length: 10}},
+		},
+		Window{
+			SourceOffset: 15,
+			SourceLength: 40,
+			TargetLength: 10,
+			Ops:          []Op{{Kind: OpSource, Offset: 0, Length: 10}},
+		},
+	)
+	dec3, err := NewDecoder(bytes.NewReader(shrinkingEnd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = dec3.NextWindow(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = dec3.NextWindow(); !errors.Is(err, svn.ErrSvndiffBackwardView) {
+		t.Fatalf("shrinking right-edge source view = %v, want ErrSvndiffBackwardView", err)
+	}
+}
+
+func TestEncoderValidatesSequentialCompleteNewData(t *testing.T) {
+	t.Parallel()
+	invalidCases := []struct {
+		name string
+		win  Window
+	}{
+		{
+			name: "trailing unreferenced NewData bytes",
+			win: Window{
+				TargetLength: 3,
+				Ops:          []Op{{Kind: OpNew, Offset: 0, Length: 3}},
+				NewData:      []byte("abcdef"),
+			},
+		},
+		{
+			name: "non-zero first OpNew offset",
+			win: Window{
+				TargetLength: 3,
+				Ops:          []Op{{Kind: OpNew, Offset: 2, Length: 3}},
+				NewData:      []byte("abcde"),
+			},
+		},
+		{
+			name: "overlapping OpNew offsets",
+			win: Window{
+				TargetLength: 4,
+				Ops: []Op{
+					{Kind: OpNew, Offset: 0, Length: 2},
+					{Kind: OpNew, Offset: 1, Length: 2},
+				},
+				NewData: []byte("abc"),
+			},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			enc, err := NewEncoder(&out, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = enc.WriteWindow(tc.win); !errors.Is(err, svn.ErrSvndiffInvalidOps) {
+				t.Fatalf("WriteWindow(%s) = %v, want ErrSvndiffInvalidOps", tc.name, err)
+			}
+		})
+	}
+
+	// Valid interleaved OpNew + OpSource + OpNew round-trips across v0, v1, v2.
+	interleaved := Window{
+		SourceOffset: 0,
+		SourceLength: 4,
+		TargetLength: 11,
+		Ops: []Op{
+			{Kind: OpNew, Offset: 0, Length: 3},
+			{Kind: OpSource, Offset: 0, Length: 4},
+			{Kind: OpNew, Offset: 3, Length: 4},
+		},
+		NewData: []byte("prepost"),
+	}
+	for _, ver := range []int{0, 1, 2} {
+		var out bytes.Buffer
+		enc, err := NewEncoder(&out, ver)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = enc.WriteWindow(interleaved); err != nil {
+			t.Fatalf("v%d WriteWindow: %v", ver, err)
+		}
+		if err = enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dec, err := NewDecoder(&out) // exercises *bytes.Buffer svndiffInput path
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := dec.NextWindow()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ApplyWindow([]byte("SRC!"), *w)
+		if err != nil || string(got) != "preSRC!post" {
+			t.Fatalf("v%d reconstructed = (%q, %v), want %q", ver, got, err, "preSRC!post")
+		}
+	}
+}
+
+func TestSvndiffCompressionLevelsLargeInstructionStreamAndClosedEncoder(t *testing.T) {
+	t.Parallel()
+
+	// 1. Exercise CompressionLevelNone (0), Default (5), Max (9), HuffmanOnly (-2)
+	// and verify plain non-ByteScanner io.Reader fallback via io.LimitReader.
+	payload := bytes.Repeat([]byte("svndiff1-level-test-payload!"), 40)
+	win := Window{
+		TargetLength: len(payload),
+		Ops:          []Op{{Kind: OpNew, Offset: 0, Length: len(payload)}},
+		NewData:      payload,
+	}
+	for _, level := range []int{zlib.HuffmanOnly, CompressionLevelNone, CompressionLevelDefault, CompressionLevelMax} {
+		var buf bytes.Buffer
+		w := NewSvndiffWriter(&buf, 1, level)
+		if err := w.Window(&win); err != nil {
+			t.Fatalf("level %d Window: %v", level, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("level %d Close: %v", level, err)
+		}
+		// Wrap in LimitReader to exercise non-ByteScanner bufio.Reader wrapping.
+		raw := buf.Bytes()
+		dec, err := NewDecoder(io.LimitReader(bytes.NewReader(raw), int64(len(raw))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := dec.NextWindow()
+		if err != nil {
+			t.Fatalf("level %d NextWindow: %v", level, err)
+		}
+		if !bytes.Equal(decoded.NewData, payload) {
+			t.Fatalf("level %d payload mismatch", level)
+		}
+	}
+
+	// 2. Instruction section > maxEagerSectionAlloc (64 KiB): 40,000 2-byte
+	// OpSource instructions (~80 KiB) must stream incrementally across v0/v1/v2.
+	const opCount = 40_000
+	ops := make([]Op, opCount)
+	for i := range ops {
+		ops[i] = Op{Kind: OpSource, Offset: i % 16, Length: 1}
+	}
+	largeInstrWin := Window{
+		SourceLength: 16,
+		TargetLength: opCount,
+		Ops:          ops,
+	}
+	for _, ver := range []int{0, 1, 2} {
+		var buf bytes.Buffer
+		enc, err := NewEncoder(&buf, ver)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = enc.WriteWindow(largeInstrWin); err != nil {
+			t.Fatalf("v%d large instr WriteWindow: %v", ver, err)
+		}
+		// Write after Close must fail with errSvndiffEncoderClosed.
+		if err = enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err = enc.Close(); err != nil {
+			t.Fatalf("idempotent second Close = %v", err)
+		}
+		if err = enc.WriteWindow(largeInstrWin); !errors.Is(err, errSvndiffEncoderClosed) {
+			t.Fatalf("WriteWindow after Close = %v, want errSvndiffEncoderClosed", err)
+		}
+
+		dec, err := NewDecoder(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := dec.NextWindow()
+		if err != nil {
+			t.Fatalf("v%d large instr NextWindow: %v", ver, err)
+		}
+		if len(decoded.Ops) != opCount {
+			t.Fatalf("v%d decoded ops = %d, want %d", ver, len(decoded.Ops), opCount)
+		}
+	}
+
+	// 3. Truncated wire packet claiming maxInstructionSectionSize (2.15 MiB)
+	// fails cleanly with ErrSvndiffUnexpectedEnd + io.ErrUnexpectedEOF.
+	var claimHuge []byte
+	claimHuge = append(claimHuge, 'S', 'V', 'N', 1)
+	claimHuge = appendVarint(claimHuge, 0)                         // sview_offset
+	claimHuge = appendVarint(claimHuge, 1)                         // sview_len
+	claimHuge = appendVarint(claimHuge, 1)                         // tview_len
+	claimHuge = appendVarint(claimHuge, maxInstructionSectionSize) // 2.15 MiB claim
+	claimHuge = appendVarint(claimHuge, 0)                         // newlen
+	claimHuge = append(claimHuge, 1, 2, 3, 4)                      // truncated payload
+	decHuge, err := NewDecoder(bytes.NewReader(claimHuge))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = decHuge.NextWindow()
+	if !errors.Is(err, svn.ErrSvndiffUnexpectedEnd) || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated huge section = %v, want ErrSvndiffUnexpectedEnd + ErrUnexpectedEOF", err)
+	}
+
+	// 4. Oversized synthetic in-process window trims Encoder scratch buffers
+	// back instead of pinning multi-MiB slices across subsequent windows.
+	bigSynthetic := make([]byte, maxRetainedEncoderBufCap+1024)
+	var sink bytes.Buffer
+	encBig, err := NewEncoder(&sink, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = encBig.WriteWindow(Window{
+		TargetLength: len(bigSynthetic),
+		Ops:          []Op{{Kind: OpNew, Offset: 0, Length: len(bigSynthetic)}},
+		NewData:      bigSynthetic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if cap(encBig.windowBuf) > maxRetainedEncoderBufCap {
+		t.Fatalf("Encoder retained %d bytes > maxRetainedEncoderBufCap (%d)", cap(encBig.windowBuf), maxRetainedEncoderBufCap)
+	}
+}

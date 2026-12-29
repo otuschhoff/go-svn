@@ -14,11 +14,22 @@ import (
 )
 
 const (
-	minZlibCompressSize     = 512
-	initialPooledZlibBufCap = 16 << 10
-	maxPooledZlibBufCap     = MaxWindowSize * 2
-	zlibLevelCount          = zlib.BestCompression - zlib.HuffmanOnly + 1
-	svndiffWindowHeaderCap  = 5 * maxEncodedVarintLen
+	// CompressionLevelNone disables secondary zlib compression in svndiff1
+	// streams (Apache Subversion 1.15.0 SVN_DELTA_COMPRESSION_LEVEL_NONE).
+	CompressionLevelNone = 0
+	// CompressionLevelDefault is Subversion's standard svndiff1 zlib level
+	// (Apache Subversion 1.15.0 SVN_DELTA_COMPRESSION_LEVEL_DEFAULT).
+	CompressionLevelDefault = 5
+	// CompressionLevelMax is the maximum svndiff1 zlib compression level
+	// (Apache Subversion 1.15.0 SVN_DELTA_COMPRESSION_LEVEL_MAX).
+	CompressionLevelMax = 9
+
+	minZlibCompressSize      = 512
+	initialPooledZlibBufCap  = 16 << 10
+	maxPooledZlibBufCap      = MaxWindowSize * 2
+	maxRetainedEncoderBufCap = MaxWindowSize * 3
+	zlibLevelCount           = zlib.BestCompression - zlib.HuffmanOnly + 1
+	svndiffWindowHeaderCap   = 5 * maxEncodedVarintLen
 )
 
 var errSvndiffEncoderClosed = errors.New("svndiff encoder is closed")
@@ -58,7 +69,8 @@ func NewEncoder(output io.Writer, version int) (*Encoder, error) {
 	if version < 0 || version > svndiffMaxVersion {
 		return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("unsupported svndiff version %d", version))
 	}
-	if _, err := output.Write([]byte{svndiffHeaderPrefix[0], svndiffHeaderPrefix[1], svndiffHeaderPrefix[2], byte(version)}); err != nil {
+	header := [svndiffHeaderLen]byte{svndiffHeaderPrefix[0], svndiffHeaderPrefix[1], svndiffHeaderPrefix[2], byte(version)}
+	if _, err := output.Write(header[:]); err != nil {
 		return nil, fmt.Errorf("write svndiff header: %w", err)
 	}
 	return &Encoder{writer: output, version: byte(version), compression: zlib.DefaultCompression, wroteHeader: true}, nil
@@ -104,6 +116,9 @@ func (encoder *Encoder) WriteWindow(window Window) error {
 	if err := window.Validate(); err != nil {
 		return err
 	}
+	if err := validateSvndiffNewOps(window); err != nil {
+		return err
+	}
 	encoder.instructions = appendInstructions(encoder.instructions[:0], window.Ops)
 	instructions := encoder.instructions
 	newData := window.NewData
@@ -146,10 +161,53 @@ func (encoder *Encoder) WriteWindow(window Window) error {
 	frame = append(frame, instructions...)
 	frame = append(frame, newData...)
 	encoder.windowBuf = frame
-	if _, err := encoder.writer.Write(frame); err != nil {
-		return fmt.Errorf("write svndiff window: %w", err)
+	_, writeErr := encoder.writer.Write(frame)
+	encoder.trimScratchBuffers()
+	if writeErr != nil {
+		return fmt.Errorf("write svndiff window: %w", writeErr)
 	}
 	return nil
+}
+
+// validateSvndiffNewOps enforces the svndiff wire requirement (notes/svndiff,
+// svn_delta.h:198-200) that OpNew instructions consume NewData contiguously in
+// ascending order with no gaps, overlaps, or trailing unused bytes.
+func validateSvndiffNewOps(window Window) error {
+	expectedOffset := 0
+	for index, op := range window.Ops {
+		if op.Kind != OpNew {
+			continue
+		}
+		if op.Offset != expectedOffset {
+			return svn.NewError(
+				svn.ErrSvndiffInvalidOps,
+				fmt.Sprintf("new-data operation %d offset is %d, want %d", index, op.Offset, expectedOffset),
+			)
+		}
+		expectedOffset += op.Length
+	}
+	if expectedOffset != len(window.NewData) {
+		return svn.NewError(
+			svn.ErrSvndiffInvalidOps,
+			fmt.Sprintf("instructions consume %d new bytes, window has %d", expectedOffset, len(window.NewData)),
+		)
+	}
+	return nil
+}
+
+func (encoder *Encoder) trimScratchBuffers() {
+	if cap(encoder.instructions) > maxRetainedEncoderBufCap {
+		encoder.instructions = nil
+	}
+	if cap(encoder.encodedInstr) > maxRetainedEncoderBufCap {
+		encoder.encodedInstr = nil
+	}
+	if cap(encoder.encodedNew) > maxRetainedEncoderBufCap {
+		encoder.encodedNew = nil
+	}
+	if cap(encoder.windowBuf) > maxRetainedEncoderBufCap {
+		encoder.windowBuf = nil
+	}
 }
 
 // Window writes a window or closes the encoder if window is nil.
@@ -217,7 +275,11 @@ func appendZlibSection(dst, data []byte, compression int) ([]byte, error) {
 	if compression < zlib.HuffmanOnly || compression > zlib.BestCompression {
 		return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid compression level %d", compression))
 	}
-	if len(data) < minZlibCompressSize {
+	// Apache Subversion 1.15.0 subversion/libsvn_subr/compress_zlib.c:78:
+	// skip zlib setup and framing both below MIN_COMPRESS_SIZE (512) and when
+	// compression is disabled (SVN_DELTA_COMPRESSION_LEVEL_NONE == 0), where
+	// stored DEFLATE blocks would always exceed len(data).
+	if len(data) < minZlibCompressSize || compression == CompressionLevelNone {
 		dst = slices.Grow(dst[:0], maxEncodedVarintLen+len(data))
 		dst = appendVarint(dst, uint64(len(data)))
 		return append(dst, data...), nil

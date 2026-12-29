@@ -26,6 +26,9 @@ func appendVarint(destination []byte, value uint64) []byte {
 }
 
 func readVarint(reader io.ByteReader) (uint64, error) {
+	if reader == nil {
+		return 0, io.ErrUnexpectedEOF
+	}
 	var value uint64
 	for range maxEncodedVarintLen {
 		current, err := reader.ReadByte()
@@ -44,6 +47,9 @@ func readVarint(reader io.ByteReader) (uint64, error) {
 }
 
 func consumeVarint(data []byte, position *int) (uint64, error) {
+	if position == nil || *position < 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
 	var value uint64
 	for range maxEncodedVarintLen {
 		if *position >= len(data) {
