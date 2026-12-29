@@ -111,3 +111,40 @@ func TestWindowsJobObjectReapsImmediateDetachedChildBeforeStopReturns(t *testing
 		t.Fatalf("RemoveAll(%s) failed after stop() (child handle leak): %v", lockDir, rmErr)
 	}
 }
+
+func TestStopGracefulClosesWindowsJobObjectHandle(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	pidFile := filepath.Join(workDir, "child.pid")
+	lockedPath := filepath.Join(workDir, "held.lock")
+
+	t.Setenv("GO_SVN_WIN_DETACHED_ROLE", "master")
+	t.Setenv("GO_SVN_WIN_PID_FILE", pidFile)
+	t.Setenv("GO_SVN_WIN_LOCKED_FILE", lockedPath)
+
+	proc := startProcess(t, exe, "-test.run=^TestWindowsDetachedTreeHelper$")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, readErr := os.ReadFile(pidFile); readErr == nil { //nolint:gosec // test coordination file
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for detached child PID in %s", pidFile)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	g := &GosvnHTTPD{process: proc}
+	if stopErr := g.StopGraceful(2 * time.Second); stopErr != nil {
+		t.Fatalf("StopGraceful: %v", stopErr)
+	}
+	proc.tree.mu.Lock()
+	job := proc.tree.job
+	proc.tree.mu.Unlock()
+	if job != 0 {
+		t.Fatalf("Windows Job Object handle leaked after StopGraceful: job=%v", job)
+	}
+}

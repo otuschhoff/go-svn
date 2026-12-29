@@ -251,4 +251,21 @@ func TestParityPerfTrackerSingleSideTotalsAndPairedSpeedupIsolation(t *testing.T
 			t.Fatalf("mixed FormatMarkdown missing %q:\n%s", wantTotal, md)
 		}
 	})
+
+	t.Run("escapes-suite-oracle-and-target-markdown-labels", func(t *testing.T) {
+		t.Parallel()
+		tr := NewParityPerfTracker("suite`a|b\r\nc", `ora\|`+"`1", `tgt\`+"`|\n2")
+		tr.RecordPair("op", 10*time.Millisecond, 5*time.Millisecond, 0)
+
+		md := tr.FormatMarkdown()
+		if strings.Contains(md, "\r") {
+			t.Fatalf("FormatMarkdown leaked raw CR byte:\n%q", md)
+		}
+		if !strings.Contains(md, "#### Conformance Runtime & Latency — `suite'a\\|b  c`") {
+			t.Fatalf("suite label not sanitized:\n%s", md)
+		}
+		if !strings.Contains(md, "| `ora\\\\\\|'1` p50 / p95 | `tgt\\\\'\\| 2` p50 / p95 |") {
+			t.Fatalf("oracle/target labels not sanitized:\n%s", md)
+		}
+	})
 }

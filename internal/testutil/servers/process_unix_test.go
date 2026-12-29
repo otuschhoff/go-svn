@@ -52,6 +52,15 @@ func TestProcessTreeHelper(t *testing.T) {
 			t.Fatal(err)
 		}
 		verifyForcedKillEscalation(t, exe, pidFile, true)
+	case "reaper-graceful":
+		if err := enableChildSubreaper(); err != nil {
+			t.Fatalf("enableChildSubreaper: %v", err)
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		verifyGracefulTimeoutReapsProcessGroup(t, exe, pidFile, true)
 	case "master":
 		var sigTerm chan os.Signal
 		if ignoreTerm {
@@ -252,4 +261,64 @@ func TestProcessStopNilSafeConcurrentIdempotentAndTimeout(t *testing.T) {
 			t.Fatalf("concurrent proc.stop = %v, want nil", stopErr)
 		}
 	}
+}
+
+func verifyGracefulTimeoutReapsProcessGroup(t *testing.T, exe, pidFile string, reapDescendants bool) {
+	t.Helper()
+	t.Setenv("GO_SVN_PROC_TREE_ROLE", "master")
+	t.Setenv("GO_SVN_PROC_IGNORE_TERM", "1")
+	t.Setenv("GO_SVN_PROC_PID_FILE", pidFile)
+
+	proc := startProcess(t, exe, "-test.run=^TestProcessTreeHelper$")
+	pgid := proc.cmd.Process.Pid
+	workerPIDs := waitForWorkerPIDs(t, pidFile, 3)
+
+	var reapDone chan struct{}
+	if reapDescendants {
+		reapDone = make(chan struct{})
+		go func() {
+			defer close(reapDone)
+			<-proc.done
+			for _, pid := range workerPIDs {
+				reapAdoptedProcess(pid)
+			}
+		}()
+	}
+
+	g := &GosvnHTTPD{process: proc}
+	if stopErr := g.StopGraceful(100 * time.Millisecond); stopErr == nil || !strings.Contains(stopErr.Error(), "did not drain") {
+		t.Fatalf("StopGraceful(timeout) = %v, want drain timeout error", stopErr)
+	}
+	if reapDone != nil {
+		<-reapDone
+	}
+	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("process group %d still alive after StopGraceful timeout: err=%v", pgid, err)
+	}
+	for _, pid := range workerPIDs {
+		if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Fatalf("worker PID %d survived StopGraceful timeout: err=%v", pid, err)
+		}
+	}
+}
+
+func TestStopGracefulFinalizesProcessGroupOnTimeout(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "workers-graceful.pids")
+	if supportsChildSubreaper() {
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestProcessTreeHelper$") //nolint:gosec // reruns test binary as subreaper harness
+		cmd.Env = append(os.Environ(),
+			"GO_SVN_PROC_TREE_ROLE=reaper-graceful",
+			"GO_SVN_PROC_IGNORE_TERM=1",
+			"GO_SVN_PROC_PID_FILE="+pidFile,
+		)
+		if out, runErr := cmd.CombinedOutput(); runErr != nil {
+			t.Fatalf("subreaper StopGraceful timeout test failed: %v\n%s", runErr, out)
+		}
+		return
+	}
+	verifyGracefulTimeoutReapsProcessGroup(t, exe, pidFile, false)
 }

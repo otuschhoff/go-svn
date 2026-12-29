@@ -257,8 +257,10 @@ func (g *GosvnHTTPD) Output() string {
 	return g.process.output.String()
 }
 
-// StopGraceful sends SIGTERM (or terminates on Windows) and verifies that
-// gosvn-httpd drains cleanly within timeout.
+// StopGraceful sends SIGTERM (or terminates the process tree on Windows) and
+// verifies that gosvn-httpd drains cleanly within timeout, always finalizing
+// the underlying process tree (reaping child process groups on Unix and
+// closing the Job Object handle after process rundown on Windows).
 func (g *GosvnHTTPD) StopGraceful(timeout time.Duration) error {
 	if g == nil || g.process == nil {
 		return nil
@@ -267,9 +269,13 @@ func (g *GosvnHTTPD) StopGraceful(timeout time.Duration) error {
 		timeout = gracefulStopTimeout
 	}
 	t0 := time.Now()
-	var stopErr error
+	var drainErr error
 	g.process.once.Do(func() {
-		if g.process.cmd != nil && g.process.cmd.Process != nil && runtime.GOOS != "windows" {
+		if runtime.GOOS == "windows" {
+			g.process.stopErr = g.process.tree.terminate(g.process.done, g.process.cancel)
+			return
+		}
+		if g.process.cmd != nil && g.process.cmd.Process != nil {
 			_ = g.process.cmd.Process.Signal(syscall.SIGTERM)
 		} else {
 			g.process.cancel()
@@ -279,23 +285,18 @@ func (g *GosvnHTTPD) StopGraceful(timeout time.Duration) error {
 			g.process.mu.Lock()
 			procErr := g.process.err
 			g.process.mu.Unlock()
-			if procErr != nil && runtime.GOOS != "windows" {
-				stopErr = fmt.Errorf("gosvn-httpd exited with error on SIGTERM: %w (output: %s)", procErr, g.process.output.String())
+			if procErr != nil {
+				drainErr = fmt.Errorf("gosvn-httpd exited with error on SIGTERM: %w (output: %s)", procErr, g.process.output.String())
 			}
 		case <-time.After(timeout):
-			g.process.cancel()
-			if g.process.cmd != nil && g.process.cmd.Process != nil {
-				_ = g.process.cmd.Process.Kill()
-			}
-			<-g.process.done
-			stopErr = fmt.Errorf("gosvn-httpd did not drain within %s", timeout)
+			drainErr = fmt.Errorf("gosvn-httpd did not drain within %s", timeout)
 		}
-		g.process.cancel()
+		g.process.stopErr = g.process.tree.terminate(g.process.done, g.process.cancel)
 	})
 	if g.perf != nil {
 		g.perf.RecordTarget("Daemon:Shutdown", time.Since(t0), 0)
 	}
-	return stopErr
+	return errors.Join(drainErr, g.process.stopErr)
 }
 
 // Close stops gosvn-httpd if it is still running.

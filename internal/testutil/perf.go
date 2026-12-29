@@ -313,9 +313,12 @@ func (p *ParityPerfTracker) FormatMarkdown() string {
 	}
 	elapsed := time.Since(p.startedAt).Round(time.Millisecond)
 	var b strings.Builder
-	fmt.Fprintf(&b, "#### Conformance Runtime & Latency — `%s` (wall `%s`)\n\n", p.suite, elapsed)
+	suiteLabel := sanitizeMarkdownCodeCell(p.suite)
+	oracleLabel := sanitizeMarkdownCodeCell(p.oracleName)
+	targetLabel := sanitizeMarkdownCodeCell(p.targetName)
+	fmt.Fprintf(&b, "#### Conformance Runtime & Latency — `%s` (wall `%s`)\n\n", suiteLabel, elapsed)
 	fmt.Fprintf(&b, "| Category | Samples | `%s` p50 / p95 | `%s` p50 / p95 | `%s` Total | `%s` Total | `%s` ops/s | Speedup |\n",
-		p.oracleName, p.targetName, p.oracleName, p.targetName, p.targetName)
+		oracleLabel, targetLabel, oracleLabel, targetLabel, targetLabel)
 	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	var totalOracle, totalTarget, pairedOracle, pairedTarget time.Duration
 	var totalSamples, oracleSamples, targetSamples int
@@ -437,12 +440,15 @@ func formatBoldCell(val string) string {
 	return "**" + val + "**"
 }
 
+//nolint:gochecknoglobals // immutable replacer reused across Markdown perf summary cells
+var markdownCodeCellReplacer = strings.NewReplacer(
+	`\`, `\\`,
+	"`", "'",
+	"|", `\|`,
+	"\r", " ",
+	"\n", " ",
+)
+
 func sanitizeMarkdownCodeCell(s string) string {
-	return strings.NewReplacer(
-		`\`, `\\`,
-		"`", "'",
-		"|", `\|`,
-		"\r", " ",
-		"\n", " ",
-	).Replace(s)
+	return markdownCodeCellReplacer.Replace(s)
 }
