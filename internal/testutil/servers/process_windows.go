@@ -27,6 +27,15 @@ type jobBasicAccountingInfo struct {
 	TotalTerminatedProcesses  uint32
 }
 
+const maxJobSnapshotPIDs = 256
+
+// jobBasicProcessIDList matches Win32 JOBOBJECT_BASIC_PROCESS_ID_LIST.
+type jobBasicProcessIDList struct {
+	NumberOfAssignedProcesses uint32
+	NumberOfProcessIDsInList  uint32
+	ProcessIDList             [maxJobSnapshotPIDs]uintptr
+}
+
 type processTree struct {
 	cmd *exec.Cmd
 	mu  sync.Mutex
@@ -180,8 +189,62 @@ func waitForJobZeroProcesses(job windows.Handle, deadline time.Time) error {
 	}
 }
 
+func snapshotJobProcessHandles(job windows.Handle) []windows.Handle {
+	if job == 0 {
+		return nil
+	}
+	var list jobBasicProcessIDList
+	err := windows.QueryInformationJobObject(
+		job,
+		windows.JobObjectBasicProcessIdList,
+		uintptr(unsafe.Pointer(&list)), //nolint:gosec // Win32 QueryInformationJobObject writes into stack jobBasicProcessIDList
+		uint32(unsafe.Sizeof(list)),
+		nil,
+	)
+	if err != nil && !errors.Is(err, windows.ERROR_MORE_DATA) {
+		return nil
+	}
+	count := min(int(list.NumberOfProcessIDsInList), len(list.ProcessIDList))
+	handles := make([]windows.Handle, 0, count)
+	for i := range count {
+		pid := uint32(list.ProcessIDList[i]) //nolint:gosec // OS PID fits uint32 on Windows
+		if pid == 0 {
+			continue
+		}
+		if h, openErr := windows.OpenProcess(windows.SYNCHRONIZE, false, pid); openErr == nil {
+			handles = append(handles, h)
+		}
+	}
+	return handles
+}
+
+func waitAndCloseProcessHandles(handles []windows.Handle, deadline time.Time) error {
+	var firstErr error
+	for _, h := range handles {
+		remMs := max(int64(0), time.Until(deadline).Milliseconds())
+		timeoutMs := uint32(min(remMs, int64(windows.INFINITE-1)))
+		event, err := windows.WaitForSingleObject(h, timeoutMs)
+		_ = windows.CloseHandle(h)
+		if firstErr == nil && (err != nil || event != windows.WAIT_OBJECT_0) {
+			firstErr = fmt.Errorf("wait for terminated job process handle rundown (event=%d): %w", event, err)
+		}
+	}
+	return firstErr
+}
+
 func (t *processTree) terminate(done <-chan struct{}, cancel context.CancelFunc) error {
 	deadline := time.Now().Add(processKillWait)
+	var job windows.Handle
+	if t != nil {
+		t.mu.Lock()
+		job = t.job
+		t.mu.Unlock()
+	}
+	// Open SYNCHRONIZE handles before TerminateJobObject because Windows
+	// decrements JobObjectBasicAccountingInformation.ActiveProcesses before
+	// ObKillProcess finishes closing each process's kernel file-handle table,
+	// whereas EPROCESS signals strictly after handle rundown completes.
+	handles := snapshotJobProcessHandles(job)
 	var errs []error
 	if err := t.requestTerminateJob(); err != nil {
 		errs = append(errs, err)
@@ -200,13 +263,11 @@ func (t *processTree) terminate(done <-chan struct{}, cancel context.CancelFunc)
 			errs = append(errs, fmt.Errorf("process did not finish waiting within %s", processKillWait))
 		}
 	}
-	if t != nil {
-		t.mu.Lock()
-		job := t.job
-		t.mu.Unlock()
-		if err := waitForJobZeroProcesses(job, deadline); err != nil {
-			errs = append(errs, err)
-		}
+	if err := waitForJobZeroProcesses(job, deadline); err != nil {
+		errs = append(errs, err)
+	}
+	if err := waitAndCloseProcessHandles(handles, deadline); err != nil {
+		errs = append(errs, err)
 	}
 	if err := t.closeJob(); err != nil {
 		errs = append(errs, err)
