@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/bits"
 	"os"
 	"strconv"
@@ -34,9 +35,15 @@ func revShard(rev svn.Revnum, format Format) svn.Revnum {
 // libsvn_fs_fs/transaction.c:1971-2127 (shards_spanned, choose_delta_base).
 func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) (*Representation, error) {
 	fs := t.filesystem
+	if !node.newNode && (node.baseNode.Count < 0 || node.baseNode.Count == math.MaxInt64) {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "invalid predecessor count")
+	}
+	if node.newNode {
+		return nil, nil
+	}
 	count := node.baseNode.Count + 1
 	walk := count & -count
-	if node.newNode || walk <= 0 || walk > fs.config.MaxDeltificationWalk {
+	if walk <= 0 || walk > fs.config.MaxDeltificationWalk {
 		return nil, nil
 	}
 	base, jumps, err := t.walkPredecessors(ctx, node.baseNode, walk)
@@ -96,7 +103,7 @@ func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation) (*Repres
 		if shard := revShard(r.Revision, fs.format); shard != last {
 			last = shard
 			shards++
-			if shards >= maxDeltaChainShards || deltaChainShardSizeBase<<shards >= rep.ExpandedSize {
+			if shards >= maxDeltaChainShards || (rep.ExpandedSize >= 0 && uint64(deltaChainShardSizeBase)<<uint(shards) >= uint64(rep.ExpandedSize)) {
 				return nil, nil
 			}
 		}
@@ -115,20 +122,16 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 	cfg := t.filesystem.config
 	props := kind == p2lFileProperties || kind == p2lDirProperties
 	plain := props && !cfg.EnablePropsDeltification || kind == p2lDirRepresentation && !cfg.EnableDirDeltification
-	header := "PLAIN\n"
 	var base *Representation
 	var err error
 	if !plain {
-		header = "DELTA\n"
 		base, err = t.deltaBase(ctx, node, props)
 		if err != nil {
 			return nil, err
 		}
-		if base != nil {
-			header = fmt.Sprintf("DELTA %d %d %d\n", base.Revision, base.Item, base.Length)
-		}
 	}
-	if _, err = io.WriteString(out, header); err != nil {
+	var headerBuf [64]byte
+	if _, err = out.Write(formatRepHeader(headerBuf[:0], plain, base)); err != nil {
 		return nil, err
 	}
 	data := &countingWriter{writer: out}
@@ -152,11 +155,33 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 	return rep, nil
 }
 
+func formatRepHeader(dst []byte, plain bool, base *Representation) []byte {
+	if plain {
+		return append(dst, "PLAIN\n"...)
+	}
+	if base == nil {
+		return append(dst, "DELTA\n"...)
+	}
+	dst = append(dst, "DELTA "...)
+	dst = strconv.AppendInt(dst, int64(base.Revision), 10)
+	dst = append(dst, ' ')
+	dst = strconv.AppendInt(dst, base.Item, 10)
+	dst = append(dst, ' ')
+	dst = strconv.AppendInt(dst, base.Length, 10)
+	return append(dst, '\n')
+}
+
 func (t *Transaction) writeRepPayload(ctx context.Context, plain bool, base *Representation, target io.Reader, data io.Writer) (string, error) {
 	if plain {
 		h := md5.New()
-		if _, err := io.Copy(io.MultiWriter(data, h), target); err != nil {
-			return "", err
+		bufPtr, ok := fnvChecksumBufferPool.Get().(*[fnvChecksumChunkSize]byte)
+		if !ok || bufPtr == nil {
+			bufPtr = new([fnvChecksumChunkSize]byte)
+		}
+		_, copyErr := io.CopyBuffer(io.MultiWriter(data, h), target, bufPtr[:])
+		fnvChecksumBufferPool.Put(bufPtr)
+		if copyErr != nil {
+			return "", copyErr
 		}
 		var mdSum [md5.Size]byte
 		return hex.EncodeToString(h.Sum(mdSum[:0])), nil

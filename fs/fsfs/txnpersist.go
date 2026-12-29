@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"runtime"
@@ -39,6 +40,22 @@ const (
 	txnItemIdxFile = "itemidx"
 )
 
+func acquireTxnScratchBuf() *bytes.Buffer {
+	buf, _ := txnHashBufPool.Get().(*bytes.Buffer)
+	if buf == nil {
+		buf = new(bytes.Buffer)
+	}
+	buf.Reset()
+	return buf
+}
+
+func releaseTxnScratchBuf(buf *bytes.Buffer) {
+	if buf != nil && buf.Cap() <= maxPooledTxnHashCap {
+		buf.Reset()
+		txnHashBufPool.Put(buf)
+	}
+}
+
 // transaction.c: svn_fs_fs__put_node_revision, set_entry and write_change_entry.
 // Only the first mutation of a child changes its ID in the parent.
 func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *txnNode, kind fsapi.ChangeKind, text bool, propName string) error {
@@ -71,7 +88,12 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 		}
 	}
 	if t.nextNode != t.persistedNextNode || t.nextCopy != t.persistedNextCopy {
-		if err := os.WriteFile(t.path(txnNextIDsFile), []byte(strconv.FormatInt(t.nextNode, 36)+" "+strconv.FormatInt(t.nextCopy, 36)+"\n\x00"), 0o666); err != nil { //nolint:gosec // repository-internal txn file respecting umask
+		var nextBuf [48]byte
+		nextBytes := strconv.AppendInt(nextBuf[:0], t.nextNode, txnSequenceBase)
+		nextBytes = append(nextBytes, ' ')
+		nextBytes = strconv.AppendInt(nextBytes, t.nextCopy, txnSequenceBase)
+		nextBytes = append(nextBytes, '\n', 0)
+		if err := os.WriteFile(t.path(txnNextIDsFile), nextBytes, txnFileMode); err != nil {
 			return fmt.Errorf("write next transaction IDs: %w", err)
 		}
 		t.persistedNextNode = t.nextNode
@@ -81,11 +103,12 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 }
 
 func (t *Transaction) appendChange(node *txnNode, change fsapi.PathChange) error {
-	var data bytes.Buffer
+	data := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(data)
 	// tree.c:2601 uses the deleted node's own ID so prior edits fold.
 	id := t.currentNodeID(node)
 	t.rememberLegacyID(change.Path, id)
-	t.writeChange(&data, id, change)
+	t.writeChange(data, id, change)
 	if err := t.appendTxnFile(&t.changesFile, txnChangesFile, data.Bytes()); err != nil {
 		return err
 	}
@@ -116,14 +139,44 @@ func (t *Transaction) updateChild(parent, child *txnNode, deleting bool) error {
 	}
 	key := path.Base(child.createdPath)
 	file := t.nodePath(parent) + ".children"
+	buf := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(buf)
 	if deleting {
-		return appendFile(file, fmt.Appendf(nil, "D %d\n%s\n", len(key), key))
+		buf.WriteString("D ")
+		buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(len(key)), 10))
+		buf.WriteByte('\n')
+		buf.WriteString(key)
+		buf.WriteByte('\n')
+		return appendFile(file, buf.Bytes())
 	}
-	value := child.kind.String() + " " + t.txnNodeID(child)
-	return appendFile(file, fmt.Appendf(nil, "K %d\n%s\nV %d\n%s\n", len(key), key, len(value), value))
+	kindStr := child.kind.String()
+	nodeID, copyID := child.baseNode.ID.Node, child.copyID()
+	if child.newNode {
+		nodeID = child.temporaryID
+	}
+	valLen := len(kindStr) + 1 + len(nodeID) + 1 + len(copyID) + 2 + len(t.name)
+	buf.WriteString("K ")
+	buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(len(key)), 10))
+	buf.WriteByte('\n')
+	buf.WriteString(key)
+	buf.WriteString("\nV ")
+	buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(valLen), 10))
+	buf.WriteByte('\n')
+	buf.WriteString(kindStr)
+	buf.WriteByte(' ')
+	buf.WriteString(nodeID)
+	buf.WriteByte('.')
+	buf.WriteString(copyID)
+	buf.WriteString(".t")
+	buf.WriteString(t.name)
+	buf.WriteByte('\n')
+	return appendFile(file, buf.Bytes())
 }
 
 func (t *Transaction) putNode(node *txnNode, props bool) error {
+	if !node.newNode && (node.baseNode.Count < 0 || node.baseNode.Count == math.MaxInt64) {
+		return svn.NewError(svn.ErrFSCorrupt, "invalid predecessor count")
+	}
 	file := t.nodePath(node)
 	if node.kind == svn.NodeDir && node.childrenReady && !node.childrenWritten {
 		values := make(svn.Props, len(node.children))
@@ -148,14 +201,17 @@ func (t *Transaction) putNode(node *txnNode, props bool) error {
 	if node.text != nil {
 		text = node.text
 	}
-	if err := os.WriteFile(file, t.nodeRecord(node, text, properties), 0o666); err != nil { //nolint:gosec // repository-internal txn node record respecting umask
+	buf := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(buf)
+	t.writeNodeRecordInto(buf, node, text, properties)
+	if err := os.WriteFile(file, buf.Bytes(), txnFileMode); err != nil {
 		return fmt.Errorf("write txn node record: %w", err)
 	}
 	return nil
 }
 
 func appendFile(name string, data []byte) error {
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o666) //nolint:gosec // repository-internal txn append respecting umask
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, txnFileMode) //nolint:gosec // repository-internal txn append respecting umask
 	if err != nil {
 		return fmt.Errorf("open transaction file for append: %w", err)
 	}
@@ -178,7 +234,7 @@ func (t *Transaction) txnNodeID(node *txnNode) string {
 	if node.newNode {
 		nodeID = node.temporaryID
 	}
-	return fmt.Sprintf("%s.%s.t%s", nodeID, copyID, t.name)
+	return nodeID + "." + copyID + ".t" + t.name
 }
 
 func (t *Transaction) nodePath(node *txnNode) string {
@@ -190,37 +246,130 @@ func (t *Transaction) nodePath(node *txnNode) string {
 }
 
 func (t *Transaction) nodeRecord(node *txnNode, text, properties *Representation) []byte {
-	var record bytes.Buffer
-	fmt.Fprintf(&record, "id: %s\ntype: %s\n", t.txnNodeID(node), node.kind.String())
+	buf := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(buf)
+	t.writeNodeRecordInto(buf, node, text, properties)
+	return bytes.Clone(buf.Bytes())
+}
+
+func (t *Transaction) writeNodeRecordInto(record *bytes.Buffer, node *txnNode, text, properties *Representation) {
+	nodeID, copyID := node.baseNode.ID.Node, node.copyID()
+	if node.newNode {
+		nodeID = node.temporaryID
+	}
+	record.WriteString("id: ")
+	record.WriteString(nodeID)
+	record.WriteByte('.')
+	record.WriteString(copyID)
+	record.WriteString(".t")
+	record.WriteString(t.name)
+	record.WriteString("\ntype: ")
+	record.WriteString(node.kind.String())
+	record.WriteByte('\n')
 	if !node.newNode {
-		fmt.Fprintf(&record, "pred: %s\ncount: %d\n", node.baseNode.ID.String(), node.baseNode.Count+1)
+		record.WriteString("pred: ")
+		appendIDInto(record, node.baseNode.ID)
+		record.WriteString("\ncount: ")
+		record.Write(strconv.AppendInt(record.AvailableBuffer(), node.baseNode.Count+1, 10))
+		record.WriteByte('\n')
 	} else {
-		fmt.Fprintln(&record, "count: 0")
+		record.WriteString("count: 0\n")
 	}
 	if node.kind == svn.NodeDir && node.childrenReady {
-		fmt.Fprintln(&record, "text: -1")
+		record.WriteString("text: -1\n")
 	} else if text != nil {
-		fmt.Fprintf(&record, "text: %s\n", formatRepresentation(text))
+		record.WriteString("text: ")
+		appendRepresentationInto(record, text)
+		record.WriteByte('\n')
 	}
 	if (node.propsModified || node.newNode) && properties != nil {
-		fmt.Fprintln(&record, "props: -1")
+		record.WriteString("props: -1\n")
 	} else if properties != nil {
-		fmt.Fprintf(&record, "props: %s\n", formatRepresentation(properties))
+		record.WriteString("props: ")
+		appendRepresentationInto(record, properties)
+		record.WriteByte('\n')
 	}
-	fmt.Fprintf(&record, "cpath: %s\n", node.createdPath)
-	node.writeCopyHeaders(&record, svn.InvalidRevnum)
-	writeMergeinfoHeaders(&record, node.baseNode.MergeinfoCount, node.baseNode.MergeinfoHere)
-	fmt.Fprintln(&record)
-	return record.Bytes()
+	record.WriteString("cpath: ")
+	record.WriteString(node.createdPath)
+	record.WriteByte('\n')
+	appendCopyHeadersInto(record, node, svn.InvalidRevnum)
+	writeMergeinfoHeaders(record, node.baseNode.MergeinfoCount, node.baseNode.MergeinfoHere)
+	record.WriteByte('\n')
+}
+
+func appendIDInto(dst *bytes.Buffer, id ID) {
+	dst.WriteString(id.Node)
+	dst.WriteByte('.')
+	dst.WriteString(id.Copy)
+	dst.WriteString(".r")
+	dst.Write(strconv.AppendInt(dst.AvailableBuffer(), int64(id.Revision), 10))
+	dst.WriteByte('/')
+	dst.Write(strconv.AppendInt(dst.AvailableBuffer(), id.Item, 10))
+}
+
+func appendRepresentationInto(dst *bytes.Buffer, rep *Representation) {
+	const zeroMD5Hex = "00000000000000000000000000000000"
+	md5Value := rep.MD5
+	if md5Value == "" {
+		md5Value = zeroMD5Hex
+	}
+	dst.Write(strconv.AppendInt(dst.AvailableBuffer(), int64(rep.Revision), 10))
+	dst.WriteByte(' ')
+	dst.Write(strconv.AppendInt(dst.AvailableBuffer(), rep.Item, 10))
+	dst.WriteByte(' ')
+	dst.Write(strconv.AppendInt(dst.AvailableBuffer(), rep.Length, 10))
+	dst.WriteByte(' ')
+	dst.Write(strconv.AppendInt(dst.AvailableBuffer(), rep.ExpandedSize, 10))
+	dst.WriteByte(' ')
+	dst.WriteString(md5Value)
+	if rep.SHA1 == "" && rep.Uniquifier == "" {
+		return
+	}
+	dst.WriteByte(' ')
+	if rep.SHA1 == "" {
+		dst.WriteByte('-')
+	} else {
+		dst.WriteString(rep.SHA1)
+	}
+	dst.WriteByte(' ')
+	if rep.Uniquifier == "" {
+		dst.WriteByte('-')
+	} else {
+		dst.WriteString(rep.Uniquifier)
+	}
+}
+
+func appendCopyHeadersInto(record *bytes.Buffer, node *txnNode, rev svn.Revnum) {
+	if node.copyFromRev.IsValid() {
+		record.WriteString("copyfrom: ")
+		record.Write(strconv.AppendInt(record.AvailableBuffer(), int64(node.copyFromRev), 10))
+		record.WriteByte(' ')
+		record.WriteString(node.copyFromPath)
+		record.WriteByte('\n')
+		return
+	}
+	rootRev, rootPath := node.baseNode.CopyRootRev, node.baseNode.CopyRootPath
+	if !rootRev.IsValid() {
+		rootRev = rev
+	}
+	if rootRev != rev || rootPath != node.createdPath {
+		record.WriteString("copyroot: ")
+		record.Write(strconv.AppendInt(record.AvailableBuffer(), int64(rootRev), 10))
+		record.WriteByte(' ')
+		record.WriteString(rootPath)
+		record.WriteByte('\n')
+	}
 }
 
 // Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): svn_fs_fs__write_noderev.
 func writeMergeinfoHeaders(record *bytes.Buffer, count int64, here bool) {
 	if count > 0 {
-		fmt.Fprintf(record, "minfo-cnt: %d\n", count)
+		record.WriteString("minfo-cnt: ")
+		record.Write(strconv.AppendInt(record.AvailableBuffer(), count, 10))
+		record.WriteByte('\n')
 	}
 	if here {
-		fmt.Fprintln(record, "minfo-here: y")
+		record.WriteString("minfo-here: y\n")
 	}
 }
 
@@ -324,17 +473,8 @@ func openTxnHashTemp(name string, createMode os.FileMode) (*os.File, string, err
 // creation it retains standard umask permissions. Collisions with stale .t<seq>
 // files left behind by a crashed process retry automatically.
 func writeTxnHash(name string, values svn.Props) error {
-	buf, _ := txnHashBufPool.Get().(*bytes.Buffer)
-	if buf == nil {
-		buf = new(bytes.Buffer)
-	}
-	buf.Reset()
-	defer func() {
-		if buf.Cap() <= maxPooledTxnHashCap {
-			buf.Reset()
-			txnHashBufPool.Put(buf)
-		}
-	}()
+	buf := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(buf)
 	if err := hashfile.Write(buf, values); err != nil {
 		return err
 	}

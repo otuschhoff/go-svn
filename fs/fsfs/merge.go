@@ -15,7 +15,9 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rootValue, err := transaction.filesystem.RevisionRoot(ctx, revision)
+		// mergeYoungest runs under db/write-lock immediately after readCurrent
+		// observed youngest, so revisions <= youngest are already known valid.
+		rootValue, err := transaction.filesystem.revisionRootChecked(ctx, revision)
 		if err != nil {
 			return err
 		}
