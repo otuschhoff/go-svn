@@ -102,7 +102,25 @@ func nextTCPPollDelay(cur time.Duration) time.Duration {
 	return min(cur*2, maxTCPPollInterval)
 }
 
+func probeTCP(ctx context.Context, address string) bool {
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
 func (p *process) waitForTCP(address string, timeout time.Duration) error {
+	return p.waitForTCPWith(address, timeout, probeTCP, nil)
+}
+
+func (p *process) waitForTCPWith(
+	address string,
+	timeout time.Duration,
+	probe func(context.Context, string) bool,
+	sleep func(time.Duration) <-chan time.Time,
+) error {
 	if timeout <= 0 {
 		timeout = defaultStartupTimeout
 	}
@@ -110,16 +128,28 @@ func (p *process) waitForTCP(address string, timeout time.Duration) error {
 	defer cancel()
 
 	delay := minTCPPollInterval
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 
 	for {
-		connection, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
-		if err == nil {
-			_ = connection.Close()
+		if probe(ctx, address) {
 			return nil
 		}
-		timer.Reset(delay)
+		var waitCh <-chan time.Time
+		if sleep != nil {
+			waitCh = sleep(delay)
+		} else {
+			if timer == nil {
+				timer = time.NewTimer(delay)
+			} else {
+				timer.Reset(delay)
+			}
+			waitCh = timer.C
+		}
 		delay = nextTCPPollDelay(delay)
 		select {
 		case <-p.done:
@@ -132,7 +162,7 @@ func (p *process) waitForTCP(address string, timeout time.Duration) error {
 			return fmt.Errorf("process exited before listening: %w; output: %s", processErr, p.output.String())
 		case <-ctx.Done():
 			return fmt.Errorf("wait for %s: %w; output: %s", address, ctx.Err(), p.output.String())
-		case <-timer.C:
+		case <-waitCh:
 		}
 	}
 }

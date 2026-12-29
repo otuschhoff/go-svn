@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,48 @@ func TestNextTCPPollDelayExponentialBackoffAndCap(t *testing.T) {
 		if cur != w {
 			t.Fatalf("step %d: nextTCPPollDelay = %v, want %v", i, cur, w)
 		}
+	}
+}
+
+func TestWaitForTCPRetryScheduleIsDeterministic(t *testing.T) {
+	t.Parallel()
+	wantDelays := []time.Duration{
+		time.Millisecond,
+		2 * time.Millisecond,
+		4 * time.Millisecond,
+		8 * time.Millisecond,
+		16 * time.Millisecond,
+		25 * time.Millisecond,
+		25 * time.Millisecond,
+	}
+	proc := &process{
+		done:   make(chan struct{}),
+		output: &lockedBuffer{},
+	}
+	var attempts int
+	var gotDelays []time.Duration
+	fired := make(chan time.Time, 1)
+	err := proc.waitForTCPWith(
+		"127.0.0.1:1",
+		time.Minute,
+		func(_ context.Context, _ string) bool {
+			attempts++
+			return attempts > len(wantDelays)
+		},
+		func(d time.Duration) <-chan time.Time {
+			gotDelays = append(gotDelays, d)
+			fired <- time.Now()
+			return fired
+		},
+	)
+	if err != nil {
+		t.Fatalf("waitForTCPWith: %v", err)
+	}
+	if attempts != len(wantDelays)+1 {
+		t.Fatalf("dial attempts = %d, want %d", attempts, len(wantDelays)+1)
+	}
+	if !slices.Equal(gotDelays, wantDelays) {
+		t.Fatalf("waitForTCP retry delays = %v, want %v", gotDelays, wantDelays)
 	}
 }
 
