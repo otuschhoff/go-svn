@@ -176,10 +176,13 @@ graceful draining). Layer A tests that complete compiled binary end-to-end:
 - **In-repository `^/authz` two-level caching & missing repositories (`CVE-2020-17525`):**
   Unauthenticated requests to `/inrepo/<nonexistent>` challenge with `401`, while
   authenticated requests fail closed with `403 Forbidden` without leaking
-  filesystem layout. For existing repositories, `server.LoadAuthzFile` caches
-  parsed `^/` rules in a `flightlru` shard keyed by `(repoPath, UUID, rev, relPath)`
-  (0 heap allocations and 0 FSFS reads on unchanged `HEAD` revisions, matching
-  `libsvn_repos/authz.c`), backed by the content-SHA-256 `rulesets` cache when
+  filesystem layout. For existing repositories with a filesystem instance ID
+  (FSFS format 7+), `server.LoadAuthzFile` caches parsed `^/` rules in a
+  `flightlru` shard keyed by `(repoPath, UUID, instanceID, rev, relPath)`,
+  achieving 0 heap allocations and 0 FSFS reads on warm hits with an
+  already-resolved revision (while `svn.InvalidRevnum` still resolves `HEAD` via
+  `repo.Youngest` / `db/current` and skips revision-root opens, `/authz` content
+  reads, and INI parsing), backed by the content-SHA-256 `rulesets` cache when
   `HEAD` advances without modifying the authz file.
 - **Hot-reload coalescing interval:** `gosvn-httpd`'s `fileReloader` checks
   `htpasswd` and `AuthGroupFile` SHA-256 digests at most once every `2s`

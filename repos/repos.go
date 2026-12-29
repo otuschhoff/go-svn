@@ -217,6 +217,18 @@ func (repository *Repository) UUID(ctx context.Context) (string, error) {
 	return repository.fs.UUID(nonNilCoreCtx(ctx))
 }
 
+// InstanceID returns the filesystem instance identifier when supported (such as
+// FSFS format >= 7), or an empty string otherwise.
+func (repository *Repository) InstanceID() string {
+	if repository == nil || repository.fs == nil {
+		return ""
+	}
+	if inst, ok := repository.fs.(interface{ InstanceID() string }); ok {
+		return inst.InstanceID()
+	}
+	return ""
+}
+
 func (repository *Repository) applyLoadUUID(ctx context.Context, uuid string, action UUIDAction, youngest svn.Revnum) error {
 	if action == UUIDIgnore || action == UUIDDefault && youngest != 0 {
 		return nil

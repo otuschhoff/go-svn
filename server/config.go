@@ -316,10 +316,11 @@ func (p *configPool[T]) get(ctx context.Context, file, groups configData, parse 
 }
 
 type inRepoAuthzKey struct {
-	repoPath string
-	uuid     string
-	rev      svn.Revnum
-	relPath  string
+	repoPath   string
+	uuid       string
+	instanceID string
+	rev        svn.Revnum
+	relPath    string
 }
 
 //nolint:gochecknoglobals // process-wide parsed configuration, password, and authz LRU pools
@@ -545,6 +546,17 @@ func LoadAuthzFile(ctx context.Context, repo *repos.Repository, revision svn.Rev
 	})
 }
 
+func parseInRepoAuthz(ctx context.Context, repo *repos.Repository, rev svn.Revnum, name string) (*authz.Authz, error) {
+	rules, rErr := readInRepoAuthzData(ctx, repo, rev, name)
+	if rErr != nil {
+		return nil, rErr
+	}
+	defer rules.release()
+	return rulesets.get(ctx, rules, configData{}, func() (*authz.Authz, error) {
+		return authz.Parse(bytes.NewReader(rules.data), nil)
+	})
+}
+
 func loadInRepoAuthzFile(ctx context.Context, repo *repos.Repository, revision svn.Revnum, name string) (*authz.Authz, error) {
 	if repo == nil {
 		return nil, svn.ErrIncorrectParams
@@ -560,32 +572,31 @@ func loadInRepoAuthzFile(ctx context.Context, repo *repos.Repository, revision s
 			return nil, err
 		}
 	}
+	instanceID := repo.InstanceID()
+	if instanceID == "" {
+		// Pre-format-7 repositories lack a per-instance identifier; bypass the
+		// process-wide revision key so same-path, same-UUID dump/load
+		// replacements can never observe stale rules, while still reusing the
+		// content-SHA-256 rulesets cache.
+		return parseInRepoAuthz(ctx, repo, rev, name)
+	}
 	uuid, err := repo.UUID(ctx)
 	if err != nil {
 		return nil, err
 	}
 	key := inRepoAuthzKey{
-		repoPath: repo.Path(),
-		uuid:     uuid,
-		rev:      rev,
-		relPath:  name,
+		repoPath:   repo.Path(),
+		uuid:       uuid,
+		instanceID: instanceID,
+		rev:        rev,
+		relPath:    name,
 	}
 	if cached, ok := inRepoRulesets.Get(key); ok {
 		return cached, nil
 	}
-	loadAndParse := func() (*authz.Authz, error) {
-		rules, rErr := readInRepoAuthzData(ctx, repo, rev, name)
-		if rErr != nil {
-			return nil, rErr
-		}
-		defer rules.release()
-		return rulesets.get(ctx, rules, configData{}, func() (*authz.Authz, error) {
-			return authz.Parse(bytes.NewReader(rules.data), nil)
-		})
-	}
 	for range maxConfigLeaderRetries + 1 {
 		val, doErr := inRepoRulesets.DoContext(ctx, key, maxInRepoAuthzEntries, func() (*authz.Authz, int, error) {
-			parsed, pErr := loadAndParse()
+			parsed, pErr := parseInRepoAuthz(ctx, repo, rev, name)
 			if pErr != nil || parsed == nil {
 				return parsed, 0, pErr
 			}
@@ -595,7 +606,7 @@ func loadInRepoAuthzFile(ctx context.Context, repo *repos.Repository, revision s
 			return val, doErr
 		}
 	}
-	val, err := loadAndParse()
+	val, err := parseInRepoAuthz(ctx, repo, rev, name)
 	if err == nil && val != nil {
 		inRepoRulesets.Put(key, val, 1, maxInRepoAuthzEntries)
 	}

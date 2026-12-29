@@ -2,11 +2,13 @@ package server_test
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/fs/fsfs"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server"
 	"github.com/otuschhoff/go-svn/server/authz"
@@ -143,5 +145,83 @@ func TestLoadInRepoAuthzTwoLevelCacheInvalidationAndFailClosed(t *testing.T) {
 		if gotPtrs[i] == nil || gotPtrs[i] != gotPtrs[0] || !gotPtrs[i].Check("", "/trunk", "bob", authz.Write) {
 			t.Fatalf("worker %d coalesced ptr = %p, want %p with bob=rw", i, gotPtrs[i], gotPtrs[0])
 		}
+	}
+}
+
+// TestLoadInRepoAuthzSamePathSameUUIDReplacement verifies that replacing a
+// repository at the same path while preserving its UUID and revision numbers
+// (as in svnadmin dump/load --force-uuid) never serves stale grants from the
+// process-wide inRepoRulesets cache, both when /authz rules tighten and when
+// /authz is removed.
+func TestLoadInRepoAuthzSamePathSameUUIDReplacement(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	replaceDir := filepath.Join(t.TempDir(), "replaced")
+
+	// 1. Original repository at replaceDir grants bob read access at r1.
+	orig, err := repos.Create(ctx, replaceDir, repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origUUID, err := orig.UUID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1 := commitRepoFile(t, orig, "/authz", "[/]\nalice = rw\nbob = r\n", true)
+	azOrig, err := server.LoadAuthzFile(ctx, orig, r1, "^/authz")
+	if err != nil || !azOrig.Check("", "/trunk", "bob", authz.Read) {
+		t.Fatalf("original r1 authz = (%v, %v), want bob=r", azOrig, err)
+	}
+	_ = orig.Close()
+
+	recreateWithSameUUID := func() *repos.Repository {
+		t.Helper()
+		if rmErr := os.RemoveAll(replaceDir); rmErr != nil {
+			t.Fatal(rmErr)
+		}
+		tmpRepo, cErr := repos.Create(ctx, replaceDir, repos.CreateOptions{})
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		_ = tmpRepo.Close()
+		rawFS, oErr := fsfs.Open(ctx, replaceDir)
+		if oErr != nil {
+			t.Fatal(oErr)
+		}
+		if sErr := rawFS.SetUUID(ctx, origUUID); sErr != nil {
+			_ = rawFS.Close()
+			t.Fatal(sErr)
+		}
+		_ = rawFS.Close()
+		reopened, oErr := repos.Open(ctx, replaceDir)
+		if oErr != nil {
+			t.Fatal(oErr)
+		}
+		gotUUID, uErr := reopened.UUID(ctx)
+		if uErr != nil || gotUUID != origUUID {
+			_ = reopened.Close()
+			t.Fatalf("recreated repo UUID = (%q, %v), want %q", gotUUID, uErr, origUUID)
+		}
+		return reopened
+	}
+
+	// 2. Replace at the exact same path with the exact same UUID and tighten r1 /authz.
+	replaced := recreateWithSameUUID()
+	r1Replaced := commitRepoFile(t, replaced, "/authz", "[/]\nalice = rw\nbob =\n", true)
+	azReplaced, err := server.LoadAuthzFile(ctx, replaced, r1Replaced, "^/authz")
+	if err != nil {
+		t.Fatalf("replaced repo r1 authz failed: %v", err)
+	}
+	if azReplaced.Check("", "/trunk", "bob", authz.Read) {
+		t.Fatal("same-path, same-UUID replacement leaked stale bob=r grant from previous instance")
+	}
+	_ = replaced.Close()
+
+	// 3. Replace again with the same UUID and omit /authz at r1 -> must fail closed (ErrFSNotFound).
+	noAuthz := recreateWithSameUUID()
+	t.Cleanup(func() { _ = noAuthz.Close() })
+	r1NoAuthz := commitRepoFile(t, noAuthz, "/other.txt", "no authz\n", true)
+	if az, missErr := server.LoadAuthzFile(ctx, noAuthz, r1NoAuthz, "^/authz"); !errors.Is(missErr, svn.ErrFSNotFound) || az != nil {
+		t.Fatalf("replaced repo without /authz = (%v, %v), want (nil, ErrFSNotFound)", az, missErr)
 	}
 }
