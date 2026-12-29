@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -17,7 +18,8 @@ import (
 
 const (
 	repoPoolShardCount    = 16
-	maxPooledReposPerSlot = 8 // 16 * 8 = 128 max open repositories across shards
+	maxPooledReposPerSlot = 2 // per-shard LRU cap
+	maxTotalPooledRepos   = 8 // process-wide cap: <= 8 * 16 = 128 cached rev/pack FDs
 )
 
 //nolint:gochecknoglobals // process-wide lazy default read cache and bounded open-repository pool
@@ -25,8 +27,9 @@ var (
 	defaultCacheOnce = sync.OnceValue(func() *fsfs.Cache {
 		return fsfs.NewCache(fsfs.DefaultCacheConfig())
 	})
-	poolHashSeed = maphash.MakeSeed()
-	sharedRepos  [repoPoolShardCount]repoPoolShard
+	poolHashSeed     = maphash.MakeSeed()
+	sharedRepos      [repoPoolShardCount]repoPoolShard
+	totalPooledRepos atomic.Int32
 )
 
 // DefaultCache returns the process-wide shared FSFS read cache used when
@@ -129,9 +132,13 @@ type repoPoolShard struct {
 	entries []*pooledRepoEntry // MRU at index 0, capped at maxPooledReposPerSlot
 }
 
-func shardForPath(absDir string) *repoPoolShard {
+func shardIndexForPath(absDir string) int {
 	h := maphash.String(poolHashSeed, absDir)
-	return &sharedRepos[h%repoPoolShardCount]
+	return int(h % repoPoolShardCount)
+}
+
+func shardForPath(absDir string) *repoPoolShard {
+	return &sharedRepos[shardIndexForPath(absDir)]
 }
 
 func openUnpooledRepository(ctx context.Context, dir string, cache *fsfs.Cache, repCacheDriver string) (*repos.Repository, func() error, error) {
@@ -155,12 +162,24 @@ func openUnpooledRepository(ctx context.Context, dir string, cache *fsfs.Cache, 
 // returns a repository handle together with an idempotent release function.
 //
 // On POSIX platforms, open repositories (and their cached read-only revision/pack
-// file descriptors) are retained in a sharded, lease-counted LRU validated
-// against format, db/fs-type, db/format, db/uuid, and db/fsfs.conf inode,
-// mtime, and size so replaced repositories, format upgrades, or edited
-// fsfs.conf files invalidate immediately. On Windows, handles close on release
-// so open revision files never block directory removal.
+// file descriptors) are retained in a sharded, lease-counted LRU bounded by a
+// process-wide descriptor budget (maxTotalPooledRepos) and validated against
+// format, db/fs-type, db/format, db/uuid, and db/fsfs.conf inode, mtime, and
+// size. Idle handles are reclaimed before opening new repositories when at
+// budget, and all idle handles are reclaimed and retried on EMFILE/ENFILE. On
+// Windows, handles close on release so open revision files never block
+// directory removal.
 func OpenPooledRepository(ctx context.Context, dir string, cache *fsfs.Cache, repCacheDriver string) (*repos.Repository, func() error, error) {
+	return openPooledRepositoryWith(ctx, dir, cache, repCacheDriver, repos.OpenWithOptions)
+}
+
+func openPooledRepositoryWith(
+	ctx context.Context,
+	dir string,
+	cache *fsfs.Cache,
+	repCacheDriver string,
+	openFn func(context.Context, string, repos.OpenOptions) (*repos.Repository, error),
+) (*repos.Repository, func() error, error) {
 	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -175,13 +194,21 @@ func OpenPooledRepository(ctx context.Context, dir string, cache *fsfs.Cache, re
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve repository path %q: %w", dir, err)
 	}
+	maxRepos := effectiveMaxPooledRepos()
+	if maxRepos <= 0 {
+		if totalPooledRepos.Load() > 0 {
+			evictAllIdleAcrossShards()
+		}
+		return openUnpooledRepository(ctx, absDir, cache, repCacheDriver)
+	}
 	stamps, ok := readRepoDiskStamps(absDir)
 	if !ok {
 		return openUnpooledRepository(ctx, absDir, cache, repCacheDriver)
 	}
 
 	key := repoPoolKey{absDir: absDir, cache: cache, driver: repCacheDriver}
-	shard := shardForPath(absDir)
+	shardIdx := shardIndexForPath(absDir)
+	shard := &sharedRepos[shardIdx]
 	entry, staleClose := shard.acquireHit(key, stamps)
 	if staleClose != nil {
 		// Always close an evicted idle repository immediately, including when
@@ -192,10 +219,21 @@ func OpenPooledRepository(ctx context.Context, dir string, cache *fsfs.Cache, re
 		return entry.repo, shard.makeRelease(entry), nil
 	}
 
-	opened, err := repos.OpenWithOptions(ctx, absDir, repos.OpenOptions{
+	// Proactively reclaim idle handles before opening new descriptors when the
+	// target shard or process-wide pool budget is already full.
+	if idle := shard.evictIdleIfFull(); idle != nil {
+		_ = idle.Close()
+	}
+	trimPoolToBudget(shardIdx, maxRepos-1)
+
+	opts := repos.OpenOptions{
 		Cache:          cache,
 		RepCacheDriver: repCacheDriver,
-	})
+	}
+	opened, err := openFn(ctx, absDir, opts)
+	if err != nil && isDescriptorExhaustion(err) && evictAllIdleAcrossShards() > 0 {
+		opened, err = openFn(ctx, absDir, opts)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -207,7 +245,88 @@ func OpenPooledRepository(ctx context.Context, dir string, cache *fsfs.Cache, re
 		// Another goroutine inserted an identical fresh entry concurrently; close ours.
 		_ = opened.Close()
 	}
+	trimPoolToBudget(shardIdx, maxRepos)
 	return entry.repo, shard.makeRelease(entry), nil
+}
+
+func trimPoolToBudget(startIdx, maxAllowed int) {
+	for int(totalPooledRepos.Load()) > maxAllowed {
+		if !evictOneIdleAcrossShards(startIdx) {
+			return
+		}
+	}
+}
+
+func (s *repoPoolShard) removeEntryLocked(i int) *repos.Repository {
+	e := s.entries[i]
+	e.evicted = true
+	s.entries = append(s.entries[:i], s.entries[i+1:]...)
+	totalPooledRepos.Add(-1)
+	if e.leases == 0 {
+		return e.repo
+	}
+	return nil
+}
+
+func (s *repoPoolShard) evictIdleIfFull() *repos.Repository {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.entries) < maxPooledReposPerSlot {
+		return nil
+	}
+	for i, e := range slices.Backward(s.entries) {
+		if e.leases == 0 {
+			return s.removeEntryLocked(i)
+		}
+	}
+	return nil
+}
+
+func (s *repoPoolShard) evictOneIdle() *repos.Repository {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, e := range slices.Backward(s.entries) {
+		if e.leases == 0 {
+			return s.removeEntryLocked(i)
+		}
+	}
+	return nil
+}
+
+func evictOneIdleAcrossShards(startIdx int) bool {
+	for offset := range repoPoolShardCount {
+		sh := &sharedRepos[(startIdx+offset)%repoPoolShardCount]
+		if victim := sh.evictOneIdle(); victim != nil {
+			_ = victim.Close()
+			return true
+		}
+	}
+	return false
+}
+
+func evictAllIdleAcrossShards() int {
+	var toClose []*repos.Repository
+	for i := range sharedRepos {
+		sh := &sharedRepos[i]
+		sh.mu.Lock()
+		kept := sh.entries[:0]
+		for _, e := range sh.entries {
+			if e.leases == 0 {
+				e.evicted = true
+				totalPooledRepos.Add(-1)
+				toClose = append(toClose, e.repo)
+				continue
+			}
+			kept = append(kept, e)
+		}
+		clear(sh.entries[len(kept):])
+		sh.entries = kept
+		sh.mu.Unlock()
+	}
+	for _, r := range toClose {
+		_ = r.Close()
+	}
+	return len(toClose)
 }
 
 func (s *repoPoolShard) acquireHit(key repoPoolKey, stamps repoDiskStamps) (*pooledRepoEntry, *repos.Repository) {
@@ -226,13 +345,7 @@ func (s *repoPoolShard) acquireHit(key repoPoolKey, stamps repoDiskStamps) (*poo
 			return e, nil
 		}
 		// Stale (repo recreated or fsfs.conf modified): evict immediately.
-		e.evicted = true
-		s.entries = append(s.entries[:i], s.entries[i+1:]...)
-		var closeNow *repos.Repository
-		if e.leases == 0 {
-			closeNow = e.repo
-		}
-		return nil, closeNow
+		return nil, s.removeEntryLocked(i)
 	}
 	return nil, nil
 }
@@ -253,19 +366,14 @@ func (s *repoPoolShard) insertOpened(key repoPoolKey, stamps repoDiskStamps, ope
 			}
 			return e, nil
 		}
-		e.evicted = true
-		s.entries = append(s.entries[:i], s.entries[i+1:]...)
-		if e.leases == 0 {
-			toClose = append(toClose, e.repo)
+		if r := s.removeEntryLocked(i); r != nil {
+			toClose = append(toClose, r)
 		}
 		break
 	}
 	for len(s.entries) >= maxPooledReposPerSlot {
-		victim := s.entries[len(s.entries)-1]
-		s.entries = s.entries[:len(s.entries)-1]
-		victim.evicted = true
-		if victim.leases == 0 {
-			toClose = append(toClose, victim.repo)
+		if r := s.removeEntryLocked(len(s.entries) - 1); r != nil {
+			toClose = append(toClose, r)
 		}
 	}
 	fresh := &pooledRepoEntry{
@@ -277,6 +385,7 @@ func (s *repoPoolShard) insertOpened(key repoPoolKey, stamps repoDiskStamps, ope
 	s.entries = append(s.entries, nil)
 	copy(s.entries[1:], s.entries[:len(s.entries)-1])
 	s.entries[0] = fresh
+	totalPooledRepos.Add(1)
 	return fresh, toClose
 }
 
