@@ -168,15 +168,18 @@ func verifyForcedKillEscalation(t *testing.T, exe, pidFile string, reapDescendan
 	pgid := proc.cmd.Process.Pid
 	workerPIDs := waitForWorkerPIDs(t, pidFile, 3)
 
-	// When running inside a subreaper helper (Linux), reap reparented worker
-	// children as soon as the master exits so non-reaping container PID 1s
-	// cannot leave zombie workers holding the process group open.
-	var reapDone chan struct{}
+	// When running inside a subreaper helper (Linux), intentionally delay
+	// reaping reparented workers after the master exits so proc.stop() must
+	// actually wait for process-group disappearance; asserting ESRCH before
+	// joining reapDone ensures premature return fails the test.
+	const reaperDelay = 150 * time.Millisecond
 	if reapDescendants {
-		reapDone = make(chan struct{})
+		reapDone := make(chan struct{})
+		defer func() { <-reapDone }()
 		go func() {
 			defer close(reapDone)
 			<-proc.done
+			time.Sleep(reaperDelay)
 			for _, pid := range workerPIDs {
 				reapAdoptedProcess(pid)
 			}
@@ -185,9 +188,6 @@ func verifyForcedKillEscalation(t *testing.T, exe, pidFile string, reapDescendan
 
 	if err := proc.stop(); err != nil {
 		t.Fatalf("forced proc.stop: %v", err)
-	}
-	if reapDone != nil {
-		<-reapDone
 	}
 	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("SIGTERM-ignoring process group %d survived SIGKILL escalation: err=%v", pgid, err)
@@ -273,12 +273,18 @@ func verifyGracefulTimeoutReapsProcessGroup(t *testing.T, exe, pidFile string, r
 	pgid := proc.cmd.Process.Pid
 	workerPIDs := waitForWorkerPIDs(t, pidFile, 3)
 
-	var reapDone chan struct{}
+	// Delay descendant reaping on Linux so StopGraceful must wait for actual
+	// process-group disappearance before returning; checking ESRCH immediately
+	// after StopGraceful returns (before joining reapDone) catches any
+	// premature return.
+	const reaperDelay = 150 * time.Millisecond
 	if reapDescendants {
-		reapDone = make(chan struct{})
+		reapDone := make(chan struct{})
+		defer func() { <-reapDone }()
 		go func() {
 			defer close(reapDone)
 			<-proc.done
+			time.Sleep(reaperDelay)
 			for _, pid := range workerPIDs {
 				reapAdoptedProcess(pid)
 			}
@@ -288,9 +294,6 @@ func verifyGracefulTimeoutReapsProcessGroup(t *testing.T, exe, pidFile string, r
 	g := &GosvnHTTPD{process: proc}
 	if stopErr := g.StopGraceful(100 * time.Millisecond); stopErr == nil || !strings.Contains(stopErr.Error(), "did not drain") {
 		t.Fatalf("StopGraceful(timeout) = %v, want drain timeout error", stopErr)
-	}
-	if reapDone != nil {
-		<-reapDone
 	}
 	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("process group %d still alive after StopGraceful timeout: err=%v", pgid, err)
