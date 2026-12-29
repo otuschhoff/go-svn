@@ -304,6 +304,13 @@ func evictOneIdleAcrossShards(startIdx int) bool {
 	return false
 }
 
+// CloseIdleRepositories evicts and closes all currently idle (unleased)
+// repositories retained by [OpenPooledRepository], releasing their cached
+// revision/pack file descriptors immediately while leaving active leases intact.
+func CloseIdleRepositories() {
+	evictAllIdleAcrossShards()
+}
+
 func evictAllIdleAcrossShards() int {
 	var toClose []*repos.Repository
 	for i := range sharedRepos {

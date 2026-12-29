@@ -120,8 +120,15 @@ func TestRepoPoolProcessWideBudgetAndEMFILEReclamation(t *testing.T) {
 		t.Fatalf("openFn attempts = %d, want 2", attempts)
 	}
 	readSingleRevRepo(t, r)
+	// Active lease must survive CloseIdleRepositories while idle entries are evicted.
+	CloseIdleRepositories()
+	readSingleRevRepo(t, r)
 	if err = rel(); err != nil {
 		t.Fatal(err)
+	}
+	CloseIdleRepositories()
+	if got := totalPooledRepos.Load(); got != 0 {
+		t.Fatalf("totalPooledRepos after CloseIdleRepositories = %d, want 0", got)
 	}
 }
 

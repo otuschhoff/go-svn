@@ -466,6 +466,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 				}
 			}()
 			s.wg.Wait()
+			server.CloseIdleRepositories()
 		}()
 	}
 	done := s.done
