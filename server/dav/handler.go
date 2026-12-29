@@ -489,6 +489,13 @@ func (q *request) openResource() error {
 }
 
 func (q *request) serve(disableV2 bool) error {
+	// mod_dav_svn/repos.c:get_resource opens the requested revision root after
+	// authz, returning 404 + E160006 (SVN_ERR_FS_NO_SUCH_REVISION) for any
+	// revisioned special URL (!svn/rev, !svn/bln, !svn/rvr, !svn/bc, !svn/ver,
+	// or Label header) whose revision exceeds youngest, across all methods.
+	if q.rev > q.youngest {
+		return svn.ErrFSNoSuchRevision
+	}
 	if e := q.openResource(); e != nil {
 		return e
 	}
