@@ -40,6 +40,16 @@ func TestRasvnZeroAllocs(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"parseWireTimestamp_legacy", func() {
+			if _, err := parseWireTimestamp("Mon 13 May 2002 22:00:50.966679 (day 133, dst 1, gmt_off 010800)", "invalid date"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"parseWireTimestamp_legacy_negative_offset", func() {
+			if _, err := parseWireTimestamp("Sat 31 Dec 2005 18:30:00.123456 (day 365, dst 0, gmt_off -018000)", "invalid date"); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if allocs := testing.AllocsPerRun(100, tc.fn); allocs != 0 {

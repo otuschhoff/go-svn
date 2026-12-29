@@ -198,12 +198,12 @@ func parseLegacyDate(value string) (time.Time, bool, error) {
 	if !okHour || !okMin || !okSec || !okUsec || !okTail {
 		return time.Time{}, false, nil
 	}
-	loc := time.FixedZone("legacy-svn", offsetSeconds)
-	parsed, valid := validCalendarTime(year, month, day, hour, minute, sec, time.Duration(usec)*time.Microsecond, loc)
+	offset := time.Duration(usec)*time.Microsecond - time.Duration(offsetSeconds)*time.Second
+	parsed, valid := validCalendarTime(year, month, day, hour, minute, sec, offset, time.UTC)
 	if !valid {
 		return time.Time{}, true, NewError(ErrBadDate, "invalid calendar date or time")
 	}
-	return parsed.UTC(), true, nil
+	return parsed, true, nil
 }
 
 func parseLegacyTail(tail string) (int, bool) {

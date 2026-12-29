@@ -83,6 +83,15 @@ func BenchmarkParseDate(b *testing.B) {
 	}
 }
 
+func BenchmarkParseDateLegacy(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ParseDate("Mon 13 May 2002 22:00:50.966679 (day 133, dst 1, gmt_off 010800)"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func FuzzParseDate(f *testing.F) {
 	for _, seed := range []string{"2002-05-13T19:00:50.966679Z", "", "not-a-date"} {
 		f.Add(seed)
