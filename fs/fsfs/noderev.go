@@ -21,6 +21,9 @@ type Representation struct {
 	MD5          string
 	SHA1         string
 	Uniquifier   string
+	// placeholder distinguishes the bare mutable "-1" marker from a full
+	// 5-7 field mutable representation whose MD5 is an all-zero wildcard.
+	placeholder bool
 }
 
 // NodeRevision records a file or directory version and its ancestry in FSFS.
@@ -288,7 +291,7 @@ func parseRepresentation(value string) (*Representation, error) {
 
 func readRepresentationBytes(value []byte, mutable bool) (*Representation, error) {
 	if mutable && string(value) == "-1" {
-		return &Representation{Revision: svn.InvalidRevnum}, nil
+		return &Representation{Revision: svn.InvalidRevnum, placeholder: true}, nil
 	}
 	fields, fieldCount := splitRepresentationBytes(value)
 	if fieldCount < 5 || fieldCount > 7 {

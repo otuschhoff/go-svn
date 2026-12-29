@@ -324,6 +324,203 @@ func TestWildcardZeroChecksumsEndToEnd(t *testing.T) {
 	if err != nil || !bytes.Equal(copyMD5.Digest, wantMD5[:]) {
 		t.Fatalf("Root(r2).FileChecksum(/copy.txt, MD5) = (%v, %v), want %s", copyMD5, err, md5Hex)
 	}
+
+	// OpenTxn with a mutable file representation carrying an all-zero wildcard
+	// MD5 ("text: -1 <off> <len> <size> 0000...0000") must succeed and compute
+	// the real digest, whereas a bare "text: -1" placeholder on a file must
+	// still fail with ErrFSCorrupt.
+	txn3, err := reopened.BeginTxn(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr3, err := txn3.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutPayload := []byte("mutable-wildcard-md5-payload\n")
+	mutMD5 := md5.Sum(mutPayload)
+	mutMD5Hex := hex.EncodeToString(mutMD5[:])
+	if err = tr3.MakeFile(ctx, "/mut.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = tr3.ApplyText(ctx, "/mut.txt", bytes.NewReader(mutPayload)); err != nil {
+		t.Fatal(err)
+	}
+	txnDirRel := "db/transactions/" + txn3.Name() + ".txn"
+	mutNodeRel := txnDirRel + "/node._0.0"
+	rawMutNode, err := repoRoot.ReadFile(mutNodeRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patchedMutNode := bytes.ReplaceAll(rawMutNode, []byte(mutMD5Hex), []byte(zeroMD5Hex))
+	if bytes.Equal(patchedMutNode, rawMutNode) {
+		t.Fatalf("expected mutable node file to contain %s:\n%s", mutMD5Hex, rawMutNode)
+	}
+	if err = repoRoot.WriteFile(mutNodeRel, patchedMutNode, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resumed, err := reopened.OpenTxn(ctx, txn3.Name())
+	if err != nil {
+		t.Fatalf("OpenTxn(mutable wildcard MD5) = %v", err)
+	}
+	resumedRoot, err := resumed.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resumedData bytes.Buffer
+	if err = resumedRoot.FileContents(ctx, "/mut.txt", &resumedData); err != nil || !bytes.Equal(resumedData.Bytes(), mutPayload) {
+		t.Fatalf("OpenTxn FileContents = (%q, %v), want %q", resumedData.Bytes(), err, mutPayload)
+	}
+	resumedSum, err := resumedRoot.(*TxnRoot).FileChecksum(ctx, "/mut.txt", svn.ChecksumMD5)
+	if err != nil || !bytes.Equal(resumedSum.Digest, mutMD5[:]) {
+		t.Fatalf("OpenTxn FileChecksum(MD5) = (%v, %v), want %s", resumedSum, err, mutMD5Hex)
+	}
+
+	// Replace text header with bare "text: -1" placeholder on the file node -> ErrFSCorrupt.
+	lines := bytes.Split(patchedMutNode, []byte("\n"))
+	for i, l := range lines {
+		if bytes.HasPrefix(l, []byte("text: ")) {
+			lines[i] = []byte("text: -1")
+		}
+	}
+	if err = repoRoot.WriteFile(mutNodeRel, bytes.Join(lines, []byte("\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = reopened.OpenTxn(ctx, txn3.Name()); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("OpenTxn(bare text: -1 on file) = %v, want ErrFSCorrupt", err)
+	}
+	if err = txn3.Abort(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenTxnMutableWildcardAndBarePlaceholder(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	dir := filepath.Join(t.TempDir(), "repo")
+	fsys, err := Create(ctx, dir, CreateOptions{Format: 8, ShardSize: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	payload := []byte("mutable-wildcard-txn-payload\n")
+	wantMD5 := md5.Sum(payload)
+	wantSHA1 := sha1.Sum(payload)
+	md5Hex := hex.EncodeToString(wantMD5[:])
+	sha1Hex := hex.EncodeToString(wantSHA1[:])
+
+	txn, err := fsys.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txnName := txn.Name()
+	tr, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tr.MakeFile(ctx, "/mut.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = tr.ApplyText(ctx, "/mut.txt", bytes.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Locate the persisted mutable node record for /mut.txt inside db/transactions/<txnName>.txn.
+	txnRelDir := filepath.Join("db", "transactions", txnName+".txn")
+	repoRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testutil.Close(t, repoRoot) })
+	entries, err := os.ReadDir(filepath.Join(dir, txnRelDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fileNodeRel string
+	var origNodeBytes []byte
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "node.") || strings.Contains(name, ".children") || strings.Contains(name, ".props") {
+			continue
+		}
+		rel := filepath.Join(txnRelDir, name)
+		data, rErr := repoRoot.ReadFile(rel)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if bytes.Contains(data, []byte("cpath: /mut.txt\n")) {
+			fileNodeRel = rel
+			origNodeBytes = data
+			break
+		}
+	}
+	if fileNodeRel == "" {
+		t.Fatalf("could not find persisted txn node record for /mut.txt in %s", txnRelDir)
+	}
+
+	// 1) Bare "text: -1" placeholder on a file node must still be rejected by OpenTxn.
+	textStart := bytes.Index(origNodeBytes, []byte("text: "))
+	if textStart < 0 {
+		t.Fatalf("missing text header in %q", origNodeBytes)
+	}
+	textEnd := bytes.IndexByte(origNodeBytes[textStart:], '\n')
+	if textEnd < 0 {
+		t.Fatalf("unterminated text header in %q", origNodeBytes)
+	}
+	barePlaceholder := append(append([]byte(nil), origNodeBytes[:textStart]...), []byte("text: -1")...)
+	barePlaceholder = append(barePlaceholder, origNodeBytes[textStart+textEnd:]...)
+	if err = repoRoot.WriteFile(fileNodeRel, barePlaceholder, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = fsys.OpenTxn(ctx, txnName); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("OpenTxn(bare file text: -1) = %v, want ErrFSCorrupt", err)
+	}
+
+	// 2) Full mutable representation with all-zero wildcard MD5/SHA1 must restore
+	// cleanly via OpenTxn, compute real checksums, and commit without error.
+	wildcardNode := bytes.ReplaceAll(origNodeBytes, []byte(md5Hex), []byte(zeroMD5Hex))
+	wildcardNode = bytes.ReplaceAll(wildcardNode, []byte(sha1Hex), []byte("0000000000000000000000000000000000000000"))
+	if bytes.Equal(wildcardNode, origNodeBytes) {
+		t.Fatalf("expected mutable node record to contain stored MD5 %s", md5Hex)
+	}
+	if err = repoRoot.WriteFile(fileNodeRel, wildcardNode, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reopenedTxn, err := fsys.OpenTxn(ctx, txnName)
+	if err != nil {
+		t.Fatalf("OpenTxn(mutable wildcard rep) = %v", err)
+	}
+	reopenedRoot, err := reopenedTxn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txnRoot, ok := reopenedRoot.(*TxnRoot)
+	if !ok {
+		t.Fatalf("reopenedTxn.Root type = %T, want *TxnRoot", reopenedRoot)
+	}
+	gotMD5, err := txnRoot.FileChecksum(ctx, "/mut.txt", svn.ChecksumMD5)
+	if err != nil || !bytes.Equal(gotMD5.Digest, wantMD5[:]) {
+		t.Fatalf("reopened TxnRoot.FileChecksum(MD5) = (%v, %v), want %s", gotMD5, err, md5Hex)
+	}
+	gotSHA1, err := txnRoot.FileChecksum(ctx, "/mut.txt", svn.ChecksumSHA1)
+	if err != nil || !bytes.Equal(gotSHA1.Digest, wantSHA1[:]) {
+		t.Fatalf("reopened TxnRoot.FileChecksum(SHA1) = (%v, %v), want %s", gotSHA1, err, sha1Hex)
+	}
+	rev, err := reopenedTxn.Commit(ctx, nil, false)
+	if err != nil || rev != 1 {
+		t.Fatalf("Commit(reopened mutable wildcard txn) = (%d, %v), want (1, nil)", rev, err)
+	}
+	rev1, err := fsys.RevisionRoot(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotBuf bytes.Buffer
+	if err = rev1.FileContents(ctx, "/mut.txt", &gotBuf); err != nil || !bytes.Equal(gotBuf.Bytes(), payload) {
+		t.Fatalf("RevisionRoot(1).FileContents(/mut.txt) = (%q, %v), want (%q, nil)", gotBuf.Bytes(), err, payload)
+	}
 }
 
 func TestParseIDAndChangesStrictValidation(t *testing.T) {

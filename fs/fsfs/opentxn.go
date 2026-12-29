@@ -275,7 +275,7 @@ func (t *Transaction) restoreFileText(n *txnNode, rep *Representation) error {
 	if rep.Revision.IsValid() {
 		return nil
 	}
-	if rep.MD5 == "" {
+	if rep.placeholder {
 		return svn.ErrFSCorrupt
 	}
 	n.offset = rep.Item
