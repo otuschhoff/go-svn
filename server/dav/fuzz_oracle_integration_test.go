@@ -256,8 +256,6 @@ func (o *persistentFuzzOracle) runHTTPv2MutationPlan(tb testing.TB, repoName str
 		statuses := make([]int, 0, len(plan)+1)
 
 		for _, step := range plan {
-			escapedRel := (&http.Request{}).URL
-			_ = escapedRel
 			urlRel := strings.ReplaceAll(step.RelPath, " ", "%20")
 			switch step.Op {
 			case fuzzOpMkcol:

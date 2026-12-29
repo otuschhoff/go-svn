@@ -621,8 +621,31 @@ func normalizeAndValidateRunConfig(cfg *RunConfig) error {
 	if strings.TrimSpace(cfg.ServerBin) == "" || strings.TrimSpace(cfg.CmdlineDir) == "" || strings.TrimSpace(cfg.WorkDir) == "" {
 		return errors.New("server-bin, cmdline-dir, and work-dir are required")
 	}
+	absCmdline, err := filepath.Abs(cfg.CmdlineDir)
+	if err != nil {
+		return fmt.Errorf("abs cmdline-dir: %w", err)
+	}
+	cfg.CmdlineDir = absCmdline
+	absWork, err := filepath.Abs(cfg.WorkDir)
+	if err != nil {
+		return fmt.Errorf("abs work-dir: %w", err)
+	}
+	cfg.WorkDir = absWork
+	if cfg.SVNBinDir != "" {
+		absBin, binErr := filepath.Abs(cfg.SVNBinDir)
+		if binErr != nil {
+			return fmt.Errorf("abs svn-bin: %w", binErr)
+		}
+		cfg.SVNBinDir = absBin
+	}
 	if cfg.PythonBin == "" {
 		cfg.PythonBin = "python3"
+	} else if strings.ContainsAny(cfg.PythonBin, `/\`) {
+		absPy, pyErr := filepath.Abs(cfg.PythonBin)
+		if pyErr != nil {
+			return fmt.Errorf("abs python: %w", pyErr)
+		}
+		cfg.PythonBin = absPy
 	}
 	if cfg.HTTPDVersion == "" {
 		cfg.HTTPDVersion = DefaultHTTPDVersion

@@ -386,3 +386,45 @@ func TestRunSingleSuiteCancellationKillsProcessTreeAndBoundsPipes(t *testing.T) 
 		t.Fatalf("runSingleSuite hung on child pipes after cancel: %s", elapsed)
 	}
 }
+
+func TestNormalizeRunConfigResolvesRelativePathsBeforeChdir(t *testing.T) {
+	base := t.TempDir()
+	t.Chdir(base)
+
+	cfg := RunConfig{
+		Mode:       "httpd",
+		ServerBin:  "./gosvn-httpd",
+		CmdlineDir: "./subversion/tests/cmdline",
+		WorkDir:    "./work",
+		SVNBinDir:  "./local-svn/bin",
+		PythonBin:  "./venv/bin/python3",
+	}
+	if err := normalizeAndValidateRunConfig(&cfg); err != nil {
+		t.Fatalf("normalizeAndValidateRunConfig: %v", err)
+	}
+	for label, got := range map[string]string{
+		"CmdlineDir": cfg.CmdlineDir,
+		"WorkDir":    cfg.WorkDir,
+		"SVNBinDir":  cfg.SVNBinDir,
+		"PythonBin":  cfg.PythonBin,
+	} {
+		if !filepath.IsAbs(got) {
+			t.Errorf("%s = %q, want absolute path", label, got)
+		}
+	}
+
+	// Bare interpreter names (without path separators) must remain unexpanded for PATH lookup.
+	bareCfg := RunConfig{
+		Mode:       "svnserve",
+		ServerBin:  "./gosvnserve",
+		CmdlineDir: "./subversion/tests/cmdline",
+		WorkDir:    "./work",
+		PythonBin:  "python3",
+	}
+	if err := normalizeAndValidateRunConfig(&bareCfg); err != nil {
+		t.Fatalf("normalizeAndValidateRunConfig(bare python): %v", err)
+	}
+	if bareCfg.PythonBin != "python3" {
+		t.Fatalf("bare PythonBin = %q, want %q", bareCfg.PythonBin, "python3")
+	}
+}

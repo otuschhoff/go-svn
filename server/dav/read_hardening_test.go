@@ -213,7 +213,7 @@ func TestLowercaseUsernameAndPublicURIZeroAlloc(t *testing.T) {
 
 	// OPTIONS/GET/HEAD on nonexistent revisioned special URLs (> youngest)
 	// must return 404 with E160006 (matching Apache mod_dav_svn get_resource),
-	// whereas existing !svn/rev|bln revisions return 200 on OPTIONS and 409 on GET/HEAD.
+	// whereas existing !svn/rev|bln revisions return 200 on OPTIONS/HEAD and 409 on GET.
 	dir := t.TempDir()
 	revDir := filepath.Join(dir, "revcheck")
 	r, err := repos.Create(t.Context(), revDir, repos.CreateOptions{Format: 8})
