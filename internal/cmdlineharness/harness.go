@@ -35,48 +35,25 @@ const (
 	suiteWaitDelay      = 2 * time.Second
 )
 
-// DefaultHTTPDSuites returns the verified Apache Subversion 1.15.0 cmdline test
-// suites exercised against gosvn-httpd across HTTPv2 and HTTPv1.
+// DefaultHTTPDSuites returns all 50 verified Apache Subversion 1.15.0
+// RA-exercising cmdline test suites (4 HTTP/WebDAV-only suites + 46
+// protocol-agnostic RA suites) run against gosvn-httpd across HTTPv2 and
+// HTTPv1.
 func DefaultHTTPDSuites() []string {
-	return []string{
+	dav := []string{
 		"dav_tests.py",
 		"mod_dav_svn_tests.py",
 		"mod_authz_svn_tests.py",
 		"redirect_tests.py",
-		"basic_tests.py",
-		"commit_tests.py",
-		"update_tests.py",
-		"lock_tests.py",
-		"prop_tests.py",
-		"log_tests.py",
-		"copy_tests.py",
-		"stat_tests.py",
-		"diff_tests.py",
-		"switch_tests.py",
-		"authz_tests.py",
-		"merge_authz_tests.py",
-		"iprop_authz_tests.py",
-		"svnsync_authz_tests.py",
-		"iprop_tests.py",
-		"mergeinfo_tests.py",
-		"merge_reintegrate_tests.py",
-		"merge_automatic_tests.py",
-		"merge_tests.py",
-		"blame_tests.py",
-		"externals_tests.py",
-		"svnmucc_tests.py",
-		"svnsync_tests.py",
-		"svnrdump_tests.py",
-		"relocate_tests.py",
-		"depth_tests.py",
-		"move_tests.py",
-		"special_tests.py",
 	}
+	shared := DefaultSVNServeSuites()
+	out := make([]string, 0, len(dav)+len(shared))
+	out = append(out, dav...)
+	return append(out, shared...)
 }
 
-// DefaultSVNServeSuites returns the verified Apache Subversion 1.15.0 cmdline
-// test suites exercised against gosvnserve (svn://) — all 28 non-DAV suites
-// matching DefaultHTTPDSuites() minus the 4 HTTP/WebDAV-only suites.
+// DefaultSVNServeSuites returns all 46 verified Apache Subversion 1.15.0
+// protocol-agnostic RA cmdline test suites run against gosvnserve (svn://).
 func DefaultSVNServeSuites() []string {
 	return []string{
 		"basic_tests.py",
@@ -107,6 +84,60 @@ func DefaultSVNServeSuites() []string {
 		"depth_tests.py",
 		"move_tests.py",
 		"special_tests.py",
+		"store_pristine_tests.py",
+		"checkout_tests.py",
+		"export_tests.py",
+		"import_tests.py",
+		"cat_tests.py",
+		"info_tests.py",
+		"history_tests.py",
+		"merge_tree_conflict_tests.py",
+		"tree_conflict_tests.py",
+		"resolve_tests.py",
+		"revert_tests.py",
+		"trans_tests.py",
+		"autoprop_tests.py",
+		"changelist_tests.py",
+		"patch_tests.py",
+		"pegrev_parse_tests.py",
+		"input_validation_tests.py",
+		"schedule_tests.py",
+	}
+}
+
+// LocalOnlyUpstreamSuites returns the 12 remaining *_tests.py files in Apache
+// Subversion 1.15.0 subversion/tests/cmdline/ that exercise local CLI argument
+// parsing, repository administration binaries, or experimental offline WC
+// features rather than an RA server. Together with DefaultHTTPDSuites() (50),
+// this accounts for all 62 upstream suites.
+func LocalOnlyUpstreamSuites() []string {
+	return []string{
+		"entries_tests.py",
+		"getopt_tests.py",
+		"shelf_tests.py",
+		"shelf2_tests.py",
+		"svnadmin_tests.py",
+		"svnauthz_tests.py",
+		"svndumpfilter_tests.py",
+		"svnfsfs_tests.py",
+		"svnlook_tests.py",
+		"svnversion_tests.py",
+		"upgrade_tests.py",
+		"wc_tests.py",
+	}
+}
+
+// IsLocalOnlyUpstreamSuite reports whether suite is one of the 12 offline/admin
+// upstream cmdline suites that do not exercise an RA server.
+func IsLocalOnlyUpstreamSuite(suite string) bool {
+	switch filepath.Base(suite) {
+	case "entries_tests.py", "getopt_tests.py", "shelf_tests.py", "shelf2_tests.py",
+		"svnadmin_tests.py", "svnauthz_tests.py", "svndumpfilter_tests.py",
+		"svnfsfs_tests.py", "svnlook_tests.py", "svnversion_tests.py",
+		"upgrade_tests.py", "wc_tests.py":
+		return true
+	default:
+		return false
 	}
 }
 
