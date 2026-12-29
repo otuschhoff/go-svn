@@ -15,6 +15,10 @@ import (
 const (
 	defaultStartupTimeout = 10 * time.Second
 	processWaitDelay      = time.Second
+	processStopGrace      = 750 * time.Millisecond
+	processKillWait       = 5 * time.Second
+	processPollInterval   = 10 * time.Millisecond
+	tcpPollInterval       = 25 * time.Millisecond
 )
 
 type process struct {
@@ -35,6 +39,7 @@ func startProcess(t testing.TB, executable string, args ...string) *process {
 	command.Stdout = output
 	command.Stderr = output
 	command.WaitDelay = processWaitDelay
+	configureProcessGroup(command)
 	if err := command.Start(); err != nil {
 		cancel()
 		t.Fatalf("start %s: %v", executable, err)
@@ -56,16 +61,11 @@ func startProcess(t testing.TB, executable string, args ...string) *process {
 }
 
 func (p *process) stop() {
+	if p == nil {
+		return
+	}
 	p.once.Do(func() {
-		p.cancel()
-		select {
-		case <-p.done:
-		case <-time.After(5 * time.Second):
-			if p.cmd.Process != nil {
-				_ = p.cmd.Process.Kill()
-			}
-			<-p.done
-		}
+		terminateProcessTree(p.cmd, p.done, p.cancel)
 	})
 }
 
@@ -75,7 +75,7 @@ func (p *process) waitForTCP(address string, timeout time.Duration) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	ticker := time.NewTicker(25 * time.Millisecond)
+	ticker := time.NewTicker(tcpPollInterval)
 	defer ticker.Stop()
 
 	for {
