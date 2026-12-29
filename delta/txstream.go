@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -61,7 +62,8 @@ func (stream *TxDeltaStream) NextWindow() (*Window, error) {
 	}
 	if len(target) == 0 {
 		stream.done = true
-		stream.checksum = &svn.Checksum{Kind: svn.ChecksumMD5, Digest: bytes.Clone(stream.digest.Sum(nil))}
+		var sumBuf [md5.Size]byte
+		stream.checksum = &svn.Checksum{Kind: svn.ChecksumMD5, Digest: stream.digest.Sum(sumBuf[:0])}
 		return nil, io.EOF
 	}
 	sourceBuf := acquireWindowBuffer()
@@ -89,7 +91,7 @@ func (stream *TxDeltaStream) MD5() *svn.Checksum {
 // SendStream delivers the delta between source and target to handler.
 // It closes handler after the last window and returns the target checksum.
 func SendStream(source, target io.Reader, handler WindowHandler) (svn.Checksum, error) {
-	if handler == nil {
+	if isNilWindowHandler(handler) {
 		return svn.Checksum{}, svn.NewError(svn.ErrIncorrectParams, "nil delta window handler")
 	}
 	stream := newTxDeltaStream(source, target)
@@ -108,17 +110,40 @@ func SendStream(source, target io.Reader, handler WindowHandler) (svn.Checksum, 
 	if err := handler.Close(); err != nil {
 		return svn.Checksum{}, err
 	}
-	return *stream.MD5(), nil
+	return svn.Checksum{Kind: svn.ChecksumMD5, Digest: bytes.Clone(stream.checksum.Digest)}, nil
 }
 
-// SendString sends the delta between two strings and returns the target checksum.
+// SendString sends the delta between two strings without copying them to
+// intermediate byte buffers and returns the target checksum.
 func SendString(source, target string, handler WindowHandler) (svn.Checksum, error) {
-	return SendStream(bytes.NewBufferString(source), bytes.NewBufferString(target), handler)
+	return SendStream(strings.NewReader(source), strings.NewReader(target), handler)
 }
 
-// SendContents sends contents as a delta against an empty source.
+// SendContents sends contents as MaxWindowSize literal windows against an empty
+// source (matching Apache Subversion 1.15.0 libsvn_delta/text_delta.c:845
+// svn_txdelta_send_contents) without double-buffering through TxDeltaStream.
 func SendContents(contents []byte, handler WindowHandler) (svn.Checksum, error) {
-	return SendStream(nil, bytes.NewReader(contents), handler)
+	if isNilWindowHandler(handler) {
+		return svn.Checksum{}, svn.NewError(svn.ErrIncorrectParams, "nil delta window handler")
+	}
+	sum := svn.Sum(svn.ChecksumMD5, contents)
+	for rest := contents; len(rest) > 0; {
+		chunkLen := min(len(rest), MaxWindowSize)
+		chunk := bytes.Clone(rest[:chunkLen])
+		rest = rest[chunkLen:]
+		window := Window{
+			TargetLength: chunkLen,
+			Ops:          []Op{{Kind: OpNew, Offset: 0, Length: chunkLen}},
+			NewData:      chunk,
+		}
+		if err := handler.Window(&window); err != nil {
+			return svn.Checksum{}, err
+		}
+	}
+	if err := handler.Close(); err != nil {
+		return svn.Checksum{}, err
+	}
+	return sum, nil
 }
 
 //nolint:gochecknoglobals // share scratch buffers across streams without retaining two full windows per reader

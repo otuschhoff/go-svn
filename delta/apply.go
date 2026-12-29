@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -25,15 +26,36 @@ type WindowHandler interface {
 type WindowHandlerFunc func(*Window) error
 
 // Window passes a delta window to the function.
-func (handler WindowHandlerFunc) Window(window *Window) error { return handler(window) }
+func (handler WindowHandlerFunc) Window(window *Window) error {
+	if handler == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "nil delta window handler")
+	}
+	return handler(window)
+}
 
 // Close signals the end of the delta by passing nil to the function.
-func (handler WindowHandlerFunc) Close() error { return handler(nil) }
+func (handler WindowHandlerFunc) Close() error {
+	if handler == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "nil delta window handler")
+	}
+	return handler(nil)
+}
+
+func isNilWindowHandler(handler WindowHandler) bool {
+	if handler == nil {
+		return true
+	}
+	fn, ok := handler.(WindowHandlerFunc)
+	return ok && fn == nil
+}
 
 // Apply streams reconstructed target data to target and returns its MD5.
 func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expectedMD5 *svn.Checksum) (svn.Checksum, error) {
 	if windows == nil {
 		return svn.Checksum{}, svn.NewError(svn.ErrIncorrectParams, "nil window reader")
+	}
+	if expectedMD5 != nil && expectedMD5.Kind != svn.ChecksumMD5 {
+		return svn.Checksum{}, svn.NewError(svn.ErrBadChecksumKind, expectedMD5.Kind.String())
 	}
 	if source == nil {
 		source = bytes.NewReader(nil)
@@ -47,6 +69,7 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 	targetBuf := acquireWindowBuffer()
 	defer windowBuffers.Put(targetBuf)
 
+	srcState := sourceViewState{buf: sourceBuf[:]}
 	for {
 		window, err := windows.NextWindow()
 		if errors.Is(err, io.EOF) {
@@ -55,7 +78,7 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 		if err != nil {
 			return svn.Checksum{}, err
 		}
-		sourceView, err := readSourceView(source, sourceBuf[:], window)
+		sourceView, err := srcState.readView(source, window)
 		if err != nil {
 			return svn.Checksum{}, err
 		}
@@ -69,38 +92,101 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 		_, _ = digest.Write(targetView)
 	}
 
-	actual := svn.Checksum{Kind: svn.ChecksumMD5, Digest: digest.Sum(nil)}
+	var sumBuf [md5.Size]byte
+	actual := svn.Checksum{Kind: svn.ChecksumMD5, Digest: digest.Sum(sumBuf[:0])}
 	if expectedMD5 != nil && !actual.Equal(*expectedMD5) {
 		return actual, svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("expected %s, got %s", expectedMD5.Hex(), actual.Hex()))
 	}
 	return actual, nil
 }
 
-func readSourceView(source io.ReadSeeker, buffer []byte, window *Window) ([]byte, error) {
+type sourceViewState struct {
+	buf    []byte
+	offset int64
+	length int
+	cursor int64
+	seeked bool
+}
+
+func validateApplyWindowBounds(window *Window) error {
 	if window == nil {
-		return nil, svn.NewError(svn.ErrSvndiffCorruptWindow, "nil window before end of stream")
+		return svn.NewError(svn.ErrSvndiffCorruptWindow, "nil window before end of stream")
 	}
 	if window.SourceOffset < 0 || window.SourceLength < 0 || window.TargetLength < 0 {
-		return nil, invalidOps("negative window offset or length")
+		return svn.NewError(svn.ErrSvndiffInvalidOps, "negative window offset or length")
 	}
 	if window.SourceLength > MaxWindowSize || window.TargetLength > MaxWindowSize {
-		return nil, svn.NewError(svn.ErrSvndiffCorruptWindow, fmt.Sprintf("window view exceeds maximum size %d", MaxWindowSize))
+		return svn.NewError(svn.ErrSvndiffCorruptWindow, fmt.Sprintf("window view exceeds maximum size %d", MaxWindowSize))
 	}
-	if cap(buffer) < window.SourceLength {
-		buffer = make([]byte, window.SourceLength)
-	} else {
-		buffer = buffer[:window.SourceLength]
+	if window.SourceOffset > math.MaxInt64-int64(window.SourceLength) {
+		return svn.NewError(svn.ErrSvndiffInvalidOps, "source view offset and length overflow int64")
 	}
-	if len(buffer) == 0 {
-		return buffer, nil
+	return nil
+}
+
+func (s *sourceViewState) readView(source io.ReadSeeker, window *Window) ([]byte, error) {
+	if err := validateApplyWindowBounds(window); err != nil {
+		return nil, err
 	}
-	if _, err := source.Seek(window.SourceOffset, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("seek source view: %w", err)
+	if window.SourceLength == 0 {
+		return s.buf[:0], nil
 	}
-	if _, err := io.ReadFull(source, buffer); err != nil {
-		return nil, fmt.Errorf("read source view: %w", err)
+
+	// Apache Subversion 1.15.0 subversion/libsvn_delta/text_delta.c:650-686:
+	// non-empty source views must advance monotonically in both start and end
+	// offset, and overlapping prefixes already buffered in s.buf are reused
+	// in place without re-seeking or re-reading from source.
+	lastEnd := s.offset + int64(s.length)
+	if s.length > 0 && (window.SourceOffset < s.offset || window.SourceOffset+int64(window.SourceLength) < lastEnd) {
+		return nil, svn.NewError(
+			svn.ErrSvndiffBackwardView,
+			fmt.Sprintf(
+				"source view [%d,%d) slides backward from [%d,%d)",
+				window.SourceOffset,
+				window.SourceOffset+int64(window.SourceLength),
+				s.offset,
+				lastEnd,
+			),
+		)
 	}
-	return buffer, nil
+
+	keep, err := s.prepareViewPrefix(source, window.SourceOffset, lastEnd)
+	if err != nil {
+		return nil, err
+	}
+	view := s.buf[:window.SourceLength]
+	if keep < window.SourceLength {
+		n, readErr := io.ReadFull(source, view[keep:])
+		s.cursor += int64(n)
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return nil, svn.Wrap(svn.ErrIncompleteData, "delta source ended unexpectedly", io.ErrUnexpectedEOF)
+			}
+			return nil, fmt.Errorf("read source view: %w", readErr)
+		}
+	}
+	s.offset = window.SourceOffset
+	s.length = window.SourceLength
+	return view, nil
+}
+
+func (s *sourceViewState) prepareViewPrefix(source io.ReadSeeker, wantOffset, lastEnd int64) (int, error) {
+	if s.length > 0 && wantOffset < lastEnd {
+		shift := int(wantOffset - s.offset)
+		keep := s.length - shift
+		if shift > 0 {
+			copy(s.buf[:keep], s.buf[shift:s.length])
+		}
+		return keep, nil
+	}
+	if !s.seeked || s.cursor != wantOffset {
+		if _, err := source.Seek(wantOffset, io.SeekStart); err != nil {
+			return 0, fmt.Errorf("seek source view: %w", err)
+		}
+		s.seeked = true
+		s.cursor = wantOffset
+	}
+	return 0, nil
 }
 
 type sliceWindowReader struct {
@@ -114,7 +200,7 @@ func Windows(windows ...Window) WindowReader {
 }
 
 func (reader *sliceWindowReader) NextWindow() (*Window, error) {
-	if reader.index == len(reader.windows) {
+	if reader == nil || reader.index >= len(reader.windows) {
 		return nil, io.EOF
 	}
 	window := &reader.windows[reader.index]

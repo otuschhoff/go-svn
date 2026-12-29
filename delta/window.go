@@ -1,4 +1,3 @@
-// Package delta implements Subversion text delta windows and editors.
 package delta
 
 import (
@@ -42,6 +41,7 @@ func ApplyWindow(source []byte, window Window) ([]byte, error) {
 
 // ApplyWindowInto applies one delta window into dst (reusing dst's backing
 // array when cap(dst) >= window.TargetLength) and returns the populated slice.
+// Callers must ensure dst does not alias source or window.NewData.
 func ApplyWindowInto(dst, source []byte, window Window) ([]byte, error) {
 	if err := window.Validate(); err != nil {
 		return nil, err
@@ -85,10 +85,10 @@ func ApplyWindowInto(dst, source []byte, window Window) ([]byte, error) {
 // windows, whereas in-process Encoder callers may write larger synthetic windows.
 func (window Window) Validate() error {
 	if window.SourceOffset < 0 || window.SourceLength < 0 || window.TargetLength < 0 {
-		return invalidOps("negative window offset or length")
+		return svn.NewError(svn.ErrSvndiffInvalidOps, "negative window offset or length")
 	}
 	if window.SourceOffset > math.MaxInt64-int64(window.SourceLength) {
-		return invalidOps("source view offset and length overflow int64")
+		return svn.NewError(svn.ErrSvndiffInvalidOps, "source view offset and length overflow int64")
 	}
 	produced := 0
 	for index, operation := range window.Ops {

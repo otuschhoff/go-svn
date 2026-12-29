@@ -184,9 +184,53 @@ func TestNilGuardsAndZeroProgressReader(t *testing.T) {
 	if _, err := SendStream(nil, bytes.NewReader([]byte("x")), nil); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Fatalf("SendStream(nil handler) = %v, want ErrIncorrectParams", err)
 	}
+	var nilHandlerFn WindowHandlerFunc
+	if err := nilHandlerFn.Window(&Window{}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil WindowHandlerFunc.Window = %v, want ErrIncorrectParams", err)
+	}
+	if err := nilHandlerFn.Close(); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil WindowHandlerFunc.Close = %v, want ErrIncorrectParams", err)
+	}
+	if _, err := SendStream(nil, nil, nilHandlerFn); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("SendStream(typed-nil WindowHandlerFunc) = %v, want ErrIncorrectParams", err)
+	}
+	if _, err := SendString("a", "b", nilHandlerFn); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("SendString(typed-nil WindowHandlerFunc) = %v, want ErrIncorrectParams", err)
+	}
+	if _, err := SendContents([]byte("x"), nilHandlerFn); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("SendContents(typed-nil WindowHandlerFunc) = %v, want ErrIncorrectParams", err)
+	}
+	if _, err := SendContents(nil, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("SendContents(nil) = %v, want ErrIncorrectParams", err)
+	}
 	stream := NewTxDeltaStream(nil, zeroProgressReader{})
 	if _, err := stream.NextWindow(); !errors.Is(err, io.ErrNoProgress) {
 		t.Fatalf("zero-progress NextWindow = %v, want io.ErrNoProgress", err)
+	}
+
+	// SendContents: empty input emits 0 windows and still closes handler;
+	// multi-window input splits at MaxWindowSize and isolates NewData from
+	// subsequent caller mutations.
+	var emptyWins []Window
+	emptyClosed := false
+	emptySum, err := SendContents(nil, &recordingWindowHandler{windows: &emptyWins, closed: &emptyClosed})
+	if err != nil || !emptyClosed || len(emptyWins) != 0 || !emptySum.Equal(svn.EmptyMD5) {
+		t.Fatalf("SendContents(nil) = (%s, wins=%d, closed=%v, err=%v)", emptySum.Hex(), len(emptyWins), emptyClosed, err)
+	}
+
+	multi := bytes.Repeat([]byte("M"), MaxWindowSize*2+17)
+	expectedMulti := bytes.Clone(multi)
+	var multiWins []Window
+	multiClosed := false
+	multiSum, err := SendContents(multi, &recordingWindowHandler{windows: &multiWins, closed: &multiClosed})
+	if err != nil || !multiClosed || len(multiWins) != 3 {
+		t.Fatalf("SendContents(multi) = (wins=%d, closed=%v, err=%v), want 3 windows", len(multiWins), multiClosed, err)
+	}
+	clear(multi) // mutate caller slice after SendContents
+	var rebuilt bytes.Buffer
+	appliedSum, err := Apply(nil, &rebuilt, Windows(multiWins...), &multiSum)
+	if err != nil || !appliedSum.Equal(multiSum) || !bytes.Equal(rebuilt.Bytes(), expectedMulti) {
+		t.Fatalf("rebuilt multi mismatch: err=%v, len=%d", err, rebuilt.Len())
 	}
 }
 

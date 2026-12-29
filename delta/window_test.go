@@ -3,6 +3,7 @@ package delta
 import (
 	"bytes"
 	"errors"
+	"io"
 	"math"
 	"testing"
 
@@ -212,5 +213,120 @@ func TestXdeltaRollingHashMatchesAfterNonMatchAndJump(t *testing.T) {
 	}
 	if sourceCopies < 500 {
 		t.Fatalf("expected rolling hash to copy at least 500 source bytes, got %d (ops: %+v)", sourceCopies, window.Ops)
+	}
+}
+
+type countingReadSeeker struct {
+	r         *bytes.Reader
+	seeks     int
+	bytesRead int
+}
+
+func (c *countingReadSeeker) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.bytesRead += n
+	return n, err
+}
+
+func (c *countingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	c.seeks++
+	return c.r.Seek(offset, whence)
+}
+
+type nilWindowReader struct{}
+
+func (nilWindowReader) NextWindow() (*Window, error) { return nil, nil }
+
+func TestApplyConformityBackwardViewIncompleteSourceAndBufferReuse(t *testing.T) {
+	t.Parallel()
+
+	// 1. Non-MD5 expectedMD5 is rejected upfront with ErrBadChecksumKind.
+	if _, err := Apply(nil, nil, Windows(), &svn.EmptySHA1); !errors.Is(err, svn.ErrBadChecksumKind) {
+		t.Fatalf("Apply(SHA1 expected) = %v, want ErrBadChecksumKind", err)
+	}
+
+	// 2. Nil *Window from a buggy WindowReader before io.EOF returns ErrSvndiffCorruptWindow;
+	// nil *sliceWindowReader returns io.EOF cleanly.
+	if _, err := Apply(nil, nil, nilWindowReader{}, nil); !errors.Is(err, svn.ErrSvndiffCorruptWindow) {
+		t.Fatalf("Apply(nilWindowReader) = %v, want ErrSvndiffCorruptWindow", err)
+	}
+	var nilSliceReader *sliceWindowReader
+	if w, err := nilSliceReader.NextWindow(); w != nil || !errors.Is(err, io.EOF) {
+		t.Fatalf("nil sliceWindowReader.NextWindow() = (%v, %v), want (nil, io.EOF)", w, err)
+	}
+
+	// 3. Truncated source (both 0-byte immediate EOF and mid-window short read)
+	// returns ErrIncompleteData + io.ErrUnexpectedEOF and never matches io.EOF.
+	winNeed10 := Window{
+		SourceOffset: 0,
+		SourceLength: 10,
+		TargetLength: 10,
+		Ops:          []Op{{Kind: OpSource, Offset: 0, Length: 10}},
+	}
+	for _, src := range [][]byte{nil, []byte("short")} {
+		_, err := Apply(bytes.NewReader(src), io.Discard, Windows(winNeed10), nil)
+		if !errors.Is(err, svn.ErrIncompleteData) || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("Apply(len=%d) = %v, want ErrIncompleteData + ErrUnexpectedEOF", len(src), err)
+		}
+		if errors.Is(err, io.EOF) {
+			t.Fatalf("truncated source error must not match io.EOF: %v", err)
+		}
+	}
+
+	// 4. Backward-sliding source views (start moves left, right edge shrinks, or
+	// smuggled backward after SourceLength == 0) fail with ErrSvndiffBackwardView.
+	fullSrc := bytes.Repeat([]byte("abcdefghij"), 10)
+	backwardCases := [][]Window{
+		{
+			{SourceOffset: 20, SourceLength: 10, TargetLength: 5, Ops: []Op{{Kind: OpSource, Length: 5}}},
+			{SourceOffset: 15, SourceLength: 20, TargetLength: 5, Ops: []Op{{Kind: OpSource, Length: 5}}},
+		},
+		{
+			{SourceOffset: 20, SourceLength: 20, TargetLength: 5, Ops: []Op{{Kind: OpSource, Length: 5}}},
+			{SourceOffset: 25, SourceLength: 10, TargetLength: 5, Ops: []Op{{Kind: OpSource, Length: 5}}},
+		},
+		{
+			{SourceOffset: 20, SourceLength: 20, TargetLength: 5, Ops: []Op{{Kind: OpSource, Length: 5}}},
+			{SourceOffset: 0, SourceLength: 0, TargetLength: 3, Ops: []Op{{Kind: OpNew, Length: 3}}, NewData: []byte("lit")},
+			{SourceOffset: 10, SourceLength: 35, TargetLength: 5, Ops: []Op{{Kind: OpSource, Length: 5}}},
+		},
+	}
+	for idx, seq := range backwardCases {
+		if _, err := Apply(bytes.NewReader(fullSrc), io.Discard, Windows(seq...), nil); !errors.Is(err, svn.ErrSvndiffBackwardView) {
+			t.Fatalf("backward case %d = %v, want ErrSvndiffBackwardView", idx, err)
+		}
+	}
+
+	// 5. Overlapping, repeated, literal-interleaved, and contiguous forward
+	// windows reuse buffered source bytes without redundant Seek/Read calls,
+	// even when source starts pre-seeked away from 0.
+	raw := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	br := bytes.NewReader(raw)
+	_, _ = br.Seek(30, io.SeekStart)
+	counted := &countingReadSeeker{r: br}
+	var out bytes.Buffer
+	seq := Windows(
+		// [0, 10) -> initial seek to 0 + read 10 bytes
+		Window{SourceOffset: 0, SourceLength: 10, TargetLength: 4, Ops: []Op{{Kind: OpSource, Offset: 6, Length: 4}}},
+		// [4, 14) -> overlaps [4, 10), reads only 4 new bytes [10, 14), 0 seeks
+		Window{SourceOffset: 4, SourceLength: 10, TargetLength: 4, Ops: []Op{{Kind: OpSource, Offset: 6, Length: 4}}},
+		// [4, 14) -> identical view, 0 reads, 0 seeks
+		Window{SourceOffset: 4, SourceLength: 10, TargetLength: 2, Ops: []Op{{Kind: OpSource, Offset: 0, Length: 2}}},
+		// literal-only window -> 0 reads, 0 seeks
+		Window{SourceOffset: 0, SourceLength: 0, TargetLength: 1, Ops: []Op{{Kind: OpNew, Length: 1}}, NewData: []byte("-")},
+		// [14, 18) -> contiguous with cursor 14, reads 4 bytes, 0 seeks
+		Window{SourceOffset: 14, SourceLength: 4, TargetLength: 4, Ops: []Op{{Kind: OpSource, Offset: 0, Length: 4}}},
+	)
+	wantOut := "6789ABCD45-EFGH"
+	wantSum := svn.Sum(svn.ChecksumMD5, []byte(wantOut))
+	gotSum, err := Apply(counted, &out, seq, &wantSum)
+	if err != nil {
+		t.Fatalf("Apply(overlapping reuse): %v", err)
+	}
+	if out.String() != wantOut || !gotSum.Equal(wantSum) {
+		t.Fatalf("Apply output = (%q, %s), want (%q, %s)", out.String(), gotSum.Hex(), wantOut, wantSum.Hex())
+	}
+	if counted.seeks != 1 || counted.bytesRead != 18 {
+		t.Fatalf("source I/O = (seeks=%d, bytesRead=%d), want (seeks=1, bytesRead=18)", counted.seeks, counted.bytesRead)
 	}
 }

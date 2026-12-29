@@ -2,6 +2,7 @@ package delta
 
 import (
 	"bytes"
+	"math"
 	"sync"
 )
 
@@ -99,13 +100,16 @@ func (idx *xdeltaIndex) insert(hash uint32, position int) {
 
 func buildWindow(source, target []byte, sourceOffset int64) Window {
 	window := Window{SourceOffset: sourceOffset, SourceLength: len(source), TargetLength: len(target)}
+	if len(target) == 0 {
+		return window
+	}
 	// libsvn_delta/text_delta.c:156 and xdelta.c:383-395. Imports and
 	// unchanged windows need neither a match table nor a rolling scan.
 	if len(source) == 0 {
 		appendLiteral(&window, target)
 		return window
 	}
-	if len(target) > 0 && bytes.HasPrefix(source, target) {
+	if bytes.HasPrefix(source, target) {
 		window.Ops = []Op{{Kind: OpSource, Length: len(target)}}
 		return window
 	}
@@ -115,7 +119,7 @@ func buildWindow(source, target []byte, sourceOffset int64) Window {
 		position++
 	}
 	if position > xdeltaMinCopyLen {
-		window.Ops = append(window.Ops, Op{Kind: OpSource, Length: position})
+		appendSourceOp(&window, 0, position)
 	} else {
 		position = 0
 	}
@@ -130,17 +134,18 @@ func buildWindow(source, target []byte, sourceOffset int64) Window {
 	}
 	appendLiteral(&window, target[literalStart:len(target)-end])
 	if end != 0 {
-		window.Ops = append(window.Ops, Op{Kind: OpSource, Offset: len(source) - end, Length: end})
+		appendSourceOp(&window, len(source)-end, end)
 	}
 	return window
 }
 
 func appendSourceMatches(window *Window, source, target []byte, position int) int {
-	if len(source) < xdeltaBlockSize || len(target)-position < xdeltaBlockSize {
+	indexedSource := source[:min(len(source), math.MaxInt32)]
+	if len(indexedSource) < xdeltaBlockSize || len(target)-position < xdeltaBlockSize {
 		return position
 	}
 	literalStart := position
-	index := acquireSourceIndex(source)
+	index := acquireSourceIndex(indexedSource)
 	defer releaseSourceIndex(index)
 	// Maintain the rolling hash in O(1) across non-matching byte steps and
 	// only recompute from scratch after jumping past a matched span.
@@ -154,8 +159,16 @@ func appendSourceMatches(window *Window, source, target []byte, position int) in
 			}
 			continue
 		}
+		// Apache Subversion 1.15.0 subversion/libsvn_delta/xdelta.c:309-315:
+		// extend a matched block backwards into any pending literal bytes
+		// (e.g. when earlier positions hit a full hash-bucket chain).
+		for matchOffset > 0 && position > literalStart && source[matchOffset-1] == target[position-1] {
+			matchOffset--
+			position--
+			matchLength++
+		}
 		appendLiteral(window, target[literalStart:position])
-		window.Ops = append(window.Ops, Op{Kind: OpSource, Offset: matchOffset, Length: matchLength})
+		appendSourceOp(window, matchOffset, matchLength)
 		position += matchLength
 		literalStart = position
 		if position+xdeltaBlockSize <= len(target) {
@@ -201,12 +214,35 @@ func extendMatch(source, target []byte) int {
 	return length
 }
 
+// appendSourceOp appends an OpSource, coalescing contiguous source copies to
+// match Apache Subversion 1.15.0 subversion/libsvn_delta/text_delta.c:214-228.
+func appendSourceOp(window *Window, offset, length int) {
+	if length <= 0 {
+		return
+	}
+	if n := len(window.Ops); n > 0 {
+		last := &window.Ops[n-1]
+		if last.Kind == OpSource && last.Offset+last.Length == offset {
+			last.Length += length
+			return
+		}
+	}
+	window.Ops = append(window.Ops, Op{Kind: OpSource, Offset: offset, Length: length})
+}
+
 func appendLiteral(window *Window, literal []byte) {
 	if len(literal) == 0 {
 		return
 	}
 	offset := len(window.NewData)
 	window.NewData = append(window.NewData, literal...)
+	if n := len(window.Ops); n > 0 {
+		last := &window.Ops[n-1]
+		if last.Kind == OpNew && last.Offset+last.Length == offset {
+			last.Length += len(literal)
+			return
+		}
+	}
 	window.Ops = append(window.Ops, Op{Kind: OpNew, Offset: offset, Length: len(literal)})
 }
 
