@@ -189,6 +189,27 @@ func waitForJobZeroProcesses(job windows.Handle, deadline time.Time) error {
 	}
 }
 
+func freezeJobSpawns(job windows.Handle) error {
+	if job == 0 {
+		return nil
+	}
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
+		BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
+			LimitFlags:         windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+			ActiveProcessLimit: 1,
+		},
+	}
+	if _, err := windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)), //nolint:gosec // Win32 SetInformationJobObject requires address of stack JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+		uint32(unsafe.Sizeof(info)),
+	); err != nil {
+		return fmt.Errorf("freeze job process creation: %w", err)
+	}
+	return nil
+}
+
 func snapshotJobProcessHandles(job windows.Handle) []windows.Handle {
 	if job == 0 {
 		return nil
@@ -240,12 +261,14 @@ func (t *processTree) terminate(done <-chan struct{}, cancel context.CancelFunc)
 		job = t.job
 		t.mu.Unlock()
 	}
-	// Open SYNCHRONIZE handles before TerminateJobObject because Windows
-	// decrements JobObjectBasicAccountingInformation.ActiveProcesses before
-	// ObKillProcess finishes closing each process's kernel file-handle table,
-	// whereas EPROCESS signals strictly after handle rundown completes.
-	handles := snapshotJobProcessHandles(job)
+	// Freeze further process creation in the job before snapshotting SYNCHRONIZE
+	// handles so no worker can be spawned between snapshotJobProcessHandles and
+	// TerminateJobObject.
 	var errs []error
+	if err := freezeJobSpawns(job); err != nil {
+		errs = append(errs, err)
+	}
+	handles := snapshotJobProcessHandles(job)
 	if err := t.requestTerminateJob(); err != nil {
 		errs = append(errs, err)
 	}
