@@ -821,7 +821,11 @@ func (node *txnNode) copyID() string {
 // Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): svn_fs_fs__write_noderev.
 func (node *txnNode) writeCopyHeaders(record *bytes.Buffer, rev svn.Revnum) {
 	if node.copyFromRev.IsValid() {
-		fmt.Fprintf(record, "copyfrom: %d %s\n", node.copyFromRev, node.copyFromPath)
+		record.WriteString("copyfrom: ")
+		record.Write(strconv.AppendInt(record.AvailableBuffer(), int64(node.copyFromRev), 10))
+		record.WriteByte(' ')
+		record.WriteString(node.copyFromPath)
+		record.WriteByte('\n')
 		return // An explicit copy is its own implicit copyroot.
 	}
 	rootRev, rootPath := node.baseNode.CopyRootRev, node.baseNode.CopyRootPath
@@ -829,7 +833,11 @@ func (node *txnNode) writeCopyHeaders(record *bytes.Buffer, rev svn.Revnum) {
 		rootRev = rev
 	}
 	if rootRev != rev || rootPath != node.createdPath {
-		fmt.Fprintf(record, "copyroot: %d %s\n", rootRev, rootPath)
+		record.WriteString("copyroot: ")
+		record.Write(strconv.AppendInt(record.AvailableBuffer(), int64(rootRev), 10))
+		record.WriteByte(' ')
+		record.WriteString(rootPath)
+		record.WriteByte('\n')
 	}
 }
 

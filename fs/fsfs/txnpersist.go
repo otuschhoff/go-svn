@@ -292,7 +292,7 @@ func (t *Transaction) writeNodeRecordInto(record *bytes.Buffer, node *txnNode, t
 	record.WriteString("cpath: ")
 	record.WriteString(node.createdPath)
 	record.WriteByte('\n')
-	appendCopyHeadersInto(record, node, svn.InvalidRevnum)
+	node.writeCopyHeaders(record, svn.InvalidRevnum)
 	writeMergeinfoHeaders(record, node.baseNode.MergeinfoCount, node.baseNode.MergeinfoHere)
 	record.WriteByte('\n')
 }
@@ -308,7 +308,6 @@ func appendIDInto(dst *bytes.Buffer, id ID) {
 }
 
 func appendRepresentationInto(dst *bytes.Buffer, rep *Representation) {
-	const zeroMD5Hex = "00000000000000000000000000000000"
 	md5Value := rep.MD5
 	if md5Value == "" {
 		md5Value = zeroMD5Hex
@@ -336,28 +335,6 @@ func appendRepresentationInto(dst *bytes.Buffer, rep *Representation) {
 		dst.WriteByte('-')
 	} else {
 		dst.WriteString(rep.Uniquifier)
-	}
-}
-
-func appendCopyHeadersInto(record *bytes.Buffer, node *txnNode, rev svn.Revnum) {
-	if node.copyFromRev.IsValid() {
-		record.WriteString("copyfrom: ")
-		record.Write(strconv.AppendInt(record.AvailableBuffer(), int64(node.copyFromRev), 10))
-		record.WriteByte(' ')
-		record.WriteString(node.copyFromPath)
-		record.WriteByte('\n')
-		return
-	}
-	rootRev, rootPath := node.baseNode.CopyRootRev, node.baseNode.CopyRootPath
-	if !rootRev.IsValid() {
-		rootRev = rev
-	}
-	if rootRev != rev || rootPath != node.createdPath {
-		record.WriteString("copyroot: ")
-		record.Write(strconv.AppendInt(record.AvailableBuffer(), int64(rootRev), 10))
-		record.WriteByte(' ')
-		record.WriteString(rootPath)
-		record.WriteByte('\n')
 	}
 }
 

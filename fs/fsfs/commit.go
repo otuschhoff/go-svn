@@ -573,40 +573,35 @@ func (builder *commitBuilder) nodeRecord(node *txnNode, info *commitNode) []byte
 		fmt.Fprintln(&record, "count: 0")
 	}
 	if info.text != nil {
-		fmt.Fprintf(&record, "text: %s\n", formatRepresentation(info.text))
+		record.WriteString("text: ")
+		appendRepresentationInto(&record, info.text)
+		record.WriteByte('\n')
 	}
 	if info.properties != nil {
 		props := *info.properties
 		if builder.transaction.filesystem.format.Number >= 8 {
 			props.SHA1 = ""
 		}
-		fmt.Fprintf(&record, "props: %s\n", formatRepresentation(&props))
+		record.WriteString("props: ")
+		appendRepresentationInto(&record, &props)
+		record.WriteByte('\n')
 	}
-	fmt.Fprintf(&record, "cpath: %s\n", node.createdPath)
+	record.WriteString("cpath: ")
+	record.WriteString(node.createdPath)
+	record.WriteByte('\n')
 	node.writeCopyHeaders(&record, info.id.Revision)
 	writeMergeinfoHeaders(&record, info.mergeinfoCount, info.mergeinfoHere)
-	fmt.Fprintln(&record)
+	record.WriteByte('\n')
 	return record.Bytes()
 }
 
 const zeroMD5Hex = "00000000000000000000000000000000"
 
 func formatRepresentation(representation *Representation) string {
-	md5Value := representation.MD5
-	if md5Value == "" {
-		md5Value = zeroMD5Hex
-	}
-	if representation.SHA1 == "" && representation.Uniquifier == "" {
-		return fmt.Sprintf("%d %d %d %d %s", representation.Revision, representation.Item, representation.Length, representation.ExpandedSize, md5Value)
-	}
-	sha1Value, uniquifier := representation.SHA1, representation.Uniquifier
-	if sha1Value == "" {
-		sha1Value = "-"
-	}
-	if uniquifier == "" {
-		uniquifier = "-"
-	}
-	return fmt.Sprintf("%d %d %d %d %s %s %s", representation.Revision, representation.Item, representation.Length, representation.ExpandedSize, md5Value, sha1Value, uniquifier)
+	buf := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(buf)
+	appendRepresentationInto(buf, representation)
+	return buf.String()
 }
 
 func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
