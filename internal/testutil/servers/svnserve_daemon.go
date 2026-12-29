@@ -111,10 +111,12 @@ func BuildGosvnserveBinary(t testing.TB) string {
 	return outPath
 }
 
-// WriteSvnserveTunnelScript writes an executable SVN_SSH tunnel script that
+// WriteSvnserveTunnelScript writes an executable SVN_SSH tunnel helper that
 // runs binaryPath in -t tunnel mode rooted at repositoryRoot, returning an
 // SVN_SSH-formatted command string (forward-slash normalized for cmdsplit and
-// APR argv tokenization on Windows and Unix).
+// APR argv tokenization). On Windows it compiles a small native .exe wrapper
+// so Go's exec.Command (which does not invoke cmd.exe for .cmd files) and APR
+// both launch the tunnel directly.
 func WriteSvnserveTunnelScript(t testing.TB, binaryPath, repositoryRoot, tunnelUser string, readOnly bool) string {
 	t.Helper()
 	repositoryRoot = absoluteDirectory(t, repositoryRoot)
@@ -127,17 +129,7 @@ func WriteSvnserveTunnelScript(t testing.TB, binaryPath, repositoryRoot, tunnelU
 	}
 
 	if runtime.GOOS == "windows" {
-		scriptPath := filepath.Join(t.TempDir(), "svnserve-tunnel.cmd")
-		var line strings.Builder
-		fmt.Fprintf(&line, "@echo off\r\n\"%s\" -t", escapeBatch(binaryPath))
-		for _, f := range extraFlags {
-			fmt.Fprintf(&line, " \"%s\"", escapeBatch(f))
-		}
-		fmt.Fprintf(&line, " -r \"%s\"\r\n", escapeBatch(repositoryRoot))
-		if err := os.WriteFile(scriptPath, []byte(line.String()), 0o700); err != nil { //nolint:gosec // executable tunnel wrapper
-			t.Fatalf("write Windows tunnel script: %v", err)
-		}
-		return formatSVNSSHPath(scriptPath)
+		return buildWindowsTunnelLauncher(t, binaryPath, repositoryRoot, extraFlags)
 	}
 
 	scriptPath := filepath.Join(t.TempDir(), "svnserve-tunnel.sh")
@@ -151,6 +143,35 @@ func WriteSvnserveTunnelScript(t testing.TB, binaryPath, repositoryRoot, tunnelU
 		t.Fatalf("write Unix tunnel script: %v", err)
 	}
 	return formatSVNSSHPath(scriptPath)
+}
+
+func buildWindowsTunnelLauncher(t testing.TB, binaryPath, repositoryRoot string, extraFlags []string) string {
+	t.Helper()
+	goBin := testutil.RequireTool(t, "go", "GOSVN_GO")
+	fixedArgs := append([]string{"-t"}, extraFlags...)
+	fixedArgs = append(fixedArgs, "-r", repositoryRoot)
+
+	var src strings.Builder
+	src.WriteString("package main\nimport (\n\t\"errors\"\n\t\"os\"\n\t\"os/exec\"\n)\nfunc main() {\n")
+	fmt.Fprintf(&src, "\tcmd := exec.Command(%q", binaryPath)
+	for _, a := range fixedArgs {
+		fmt.Fprintf(&src, ", %q", a)
+	}
+	src.WriteString(")\n\tcmd.Stdin = os.Stdin\n\tcmd.Stdout = os.Stdout\n\tcmd.Stderr = os.Stderr\n")
+	src.WriteString("\tif err := cmd.Run(); err != nil {\n\t\tvar exitErr *exec.ExitError\n\t\tif errors.As(err, &exitErr) {\n\t\t\tos.Exit(exitErr.ExitCode())\n\t\t}\n\t\tos.Exit(1)\n\t}\n}\n")
+
+	workDir := t.TempDir()
+	srcPath := filepath.Join(workDir, "main.go")
+	if err := os.WriteFile(srcPath, []byte(src.String()), 0o600); err != nil {
+		t.Fatalf("write Windows tunnel launcher source: %v", err)
+	}
+	exePath := filepath.Join(workDir, "svnserve-tunnel.exe")
+	cmd := exec.CommandContext(t.Context(), goBin, "build", "-o", exePath, srcPath) //nolint:gosec // compiles local test tunnel wrapper
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build Windows tunnel launcher: %v\n%s", err, out)
+	}
+	return formatSVNSSHPath(exePath)
 }
 
 func formatSVNSSHPath(path string) string {
@@ -205,7 +226,7 @@ func validateSvnserveSuiteOptions(opts SvnserveSuiteOptions) error {
 
 func validateSvnserveUsers(users map[string]string) error {
 	for u, pw := range users {
-		if u == "" || strings.TrimSpace(u) != u || strings.ContainsAny(u, "\x00\r\n=[]#;") {
+		if u == "" || strings.TrimSpace(u) != u || strings.ContainsAny(u, "\x00\r\n \t:=[]#;") {
 			return fmt.Errorf("invalid svnserve username %q", u)
 		}
 		if strings.ContainsAny(pw, "\x00\r\n") {

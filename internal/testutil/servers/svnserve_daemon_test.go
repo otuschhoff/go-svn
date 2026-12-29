@@ -130,6 +130,8 @@ func TestSvnserveSuiteOptionsValidationRejectsInvalidSpecs(t *testing.T) {
 		{"empty_username", SvnserveSuiteOptions{Users: map[string]string{"": "secret"}}},
 		{"ini_section_in_username", SvnserveSuiteOptions{Users: map[string]string{"[general]": "secret"}}},
 		{"equals_in_username", SvnserveSuiteOptions{Users: map[string]string{"a=b": "secret"}}},
+		{"colon_in_username", SvnserveSuiteOptions{Users: map[string]string{"alice:extra": "secret"}}},
+		{"space_in_username", SvnserveSuiteOptions{Users: map[string]string{"alice bob": "secret"}}},
 		{"newline_in_password", SvnserveSuiteOptions{Users: map[string]string{"alice": "sec\nret"}}},
 		{"compression_below_min", SvnserveSuiteOptions{CompressionLevel: &badCompLow}},
 		{"compression_above_max", SvnserveSuiteOptions{CompressionLevel: &badCompHigh}},

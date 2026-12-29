@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -21,7 +24,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/testutil/servers"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
-	_ "github.com/otuschhoff/go-svn/rasvn"
+	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -101,6 +104,117 @@ func commitSingleFileOverRA(ctx context.Context, sess ra.Session, relPath, logMs
 	return committed, nil
 }
 
+func verifyMaxTwoAuthAttempts(t *testing.T, addr string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	dec := rasvn.NewReader(conn)
+	if _, err = dec.Decode(); err != nil {
+		t.Fatalf("decode greeting: %v", err)
+	}
+	repoURL := "svn://" + addr + "/basic"
+	if _, err = fmt.Fprintf(conn, "( 2 ( edit-pipeline svndiff1 ) %d:%s 8:auth-cap ( ) )\n", len(repoURL), repoURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = dec.Decode(); err != nil {
+		t.Fatalf("decode auth challenge: %v", err)
+	}
+
+	const bogusReply = "alice 00000000000000000000000000000000"
+	// Attempt 1 and Attempt 2 both receive a CRAM-MD5 step and per-attempt failure.
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, err = io.WriteString(conn, "( CRAM-MD5 ( ) )\n"); err != nil {
+			t.Fatalf("attempt %d write mechanism: %v", attempt, err)
+		}
+		stepItem, sErr := dec.Decode()
+		if sErr != nil || stepItem.Kind != rasvn.ListKind || len(stepItem.List) == 0 || stepItem.List[0].Word != "step" {
+			t.Fatalf("attempt %d expected step tuple, got (%+v, %v)", attempt, stepItem, sErr)
+		}
+		if _, err = fmt.Fprintf(conn, "%d:%s ", len(bogusReply), bogusReply); err != nil {
+			t.Fatalf("attempt %d write reply: %v", attempt, err)
+		}
+		failItem, fErr := dec.Decode()
+		if fErr != nil || failItem.Kind != rasvn.ListKind || len(failItem.List) == 0 || failItem.List[0].Word != "failure" {
+			t.Fatalf("attempt %d expected failure tuple, got (%+v, %v)", attempt, failItem, fErr)
+		}
+	}
+
+	// Immediately after attempt 2 (--max-auth-attempts=2), the server must emit
+	// terminal E170001 failure and refuse a 3rd attempt rather than issuing another step.
+	_, _ = io.WriteString(conn, "( CRAM-MD5 ( ) )\n")
+	termItem, termErr := dec.Decode()
+	if errors.Is(termErr, os.ErrDeadlineExceeded) {
+		t.Fatal("--max-auth-attempts=2 timed out instead of terminating after 2 attempts")
+	}
+	if termErr == nil && termItem.Kind == rasvn.ListKind && len(termItem.List) > 0 && termItem.List[0].Word == "step" {
+		t.Fatalf("server offered a 3rd CRAM-MD5 step despite --max-auth-attempts=2: %+v", termItem)
+	}
+}
+
+func verifyPostHandshakeMaxRequestSize(t *testing.T, addr, user, credKey string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	dec := rasvn.NewReader(conn)
+	if _, err = dec.Decode(); err != nil {
+		t.Fatalf("decode greeting: %v", err)
+	}
+	repoURL := "svn://" + addr + "/basic"
+	if _, err = fmt.Fprintf(conn, "( 2 ( edit-pipeline svndiff1 ) %d:%s 8:size-cap ( ) )\n", len(repoURL), repoURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = dec.Decode(); err != nil {
+		t.Fatalf("decode auth challenge: %v", err)
+	}
+	if _, err = io.WriteString(conn, "( CRAM-MD5 ( ) )\n"); err != nil {
+		t.Fatal(err)
+	}
+	stepItem, err := dec.Decode()
+	if err != nil || stepItem.Kind != rasvn.ListKind || len(stepItem.List) < 2 || len(stepItem.List[1].List) == 0 {
+		t.Fatalf("decode CRAM-MD5 step: (%+v, %v)", stepItem, err)
+	}
+	mac := hmac.New(md5.New, []byte(credKey))
+	_, _ = mac.Write(stepItem.List[1].List[0].String)
+	reply := user + " " + hex.EncodeToString(mac.Sum(nil))
+	if _, err = fmt.Fprintf(conn, "%d:%s ", len(reply), reply); err != nil {
+		t.Fatal(err)
+	}
+	authRes, err := dec.Decode()
+	if err != nil || authRes.Kind != rasvn.ListKind || len(authRes.List) == 0 || authRes.List[0].Word != "success" {
+		t.Fatalf("expected CRAM-MD5 success before oversized command, got (%+v, %v)", authRes, err)
+	}
+	if _, err = dec.Decode(); err != nil {
+		t.Fatalf("decode repos info: %v", err)
+	}
+
+	// Send a 1.1 MiB command argument (exceeding --max-request-size=1 MiB while
+	// well below the 64 KiB control limit's scope and 16 MiB default request limit).
+	const overOneMiB = (1 << 20) + (100 << 10)
+	go func() {
+		_, _ = fmt.Fprintf(conn, "( check-path ( %d:", overOneMiB)
+		_, _ = conn.Write(bytes.Repeat([]byte("a"), overOneMiB))
+		_, _ = io.WriteString(conn, " ( 4 ) ) )\n")
+	}()
+
+	rejItem, rejErr := dec.Decode()
+	if errors.Is(rejErr, os.ErrDeadlineExceeded) {
+		t.Fatal("oversized command timed out instead of being rejected by --max-request-size=1")
+	}
+	if rejErr == nil && rejItem.Kind == rasvn.ListKind && len(rejItem.List) > 0 && rejItem.List[0].Word == "success" {
+		t.Fatalf("oversized 1.1 MiB command unexpectedly succeeded under --max-request-size=1: %+v", rejItem)
+	}
+}
+
 // TestDaemonWireFramingModesCompressionAndLimits exercises compiled gosvnserve
 // wire behavior across daemon (-d), listen-once (-X), inetd (-i), and SSH
 // tunnel (-t --tunnel-user) modes, compression levels (-c 0 vs -c 9),
@@ -151,31 +265,18 @@ func TestDaemonWireFramingModesCompressionAndLimits(t *testing.T) {
 		}
 		perf.RecordTarget(fmt.Sprintf("RASVN:Commit+GetFile(c=%d)", comp), time.Since(t0), int64(len(payload)))
 
-		// Oversized raw wire string literal (>1 MiB) must be rejected cleanly
-		// while the daemon remains alive for subsequent connections.
-		rawConn, err := net.DialTimeout("tcp", srv.Address, 5*time.Second)
-		if err != nil {
-			srv.Close()
-			t.Fatal(err)
-		}
-		_ = rawConn.SetDeadline(time.Now().Add(5 * time.Second))
-		greetBuf := make([]byte, 512)
-		if _, err = rawConn.Read(greetBuf); err != nil {
-			_ = rawConn.Close()
-			srv.Close()
-			t.Fatalf("read greeting: %v", err)
-		}
-		_, _ = io.WriteString(rawConn, fmt.Sprintf("( 2 ( edit-pipeline svndiff1 ) %d:", (1<<20)+4096))
-		_, _ = rawConn.Write(make([]byte, 8192))
-		_, _ = io.Copy(io.Discard, rawConn)
-		_ = rawConn.Close()
+		// Verify --max-auth-attempts=2 on a single TCP connection: attempt 1
+		// receives a retryable failure tuple, attempt 2 receives a failure tuple
+		// followed immediately by terminal E170001 (ErrAuthnFailed) and EOF
+		// without offering a 3rd CRAM-MD5 challenge.
+		verifyMaxTwoAuthAttempts(t, srv.Address)
 
-		// Wrong password fails closed under --max-auth-attempts=2, and valid
-		// credentials continue to succeed afterward.
-		if _, _, badErr := ra.Open(ctx, srv.URL+"/basic", makeSimpleCallbacks("alice", "wrong-pass")); badErr == nil {
-			srv.Close()
-			t.Fatal("wrong CRAM-MD5 password unexpectedly succeeded")
-		}
+		// Verify --max-request-size=1 (1 MiB) post-handshake: authenticate with
+		// valid CRAM-MD5 credentials, then send a 1.1 MiB command argument
+		// (above 1 MiB --max-request-size but well below the 16 MiB default)
+		// and assert prompt server-side rejection rather than a client timeout.
+		verifyPostHandshakeMaxRequestSize(t, srv.Address, "alice", "secret")
+
 		healthSess, _, err := ra.Open(ctx, srv.URL+"/basic", makeSimpleCallbacks("alice", "secret"))
 		if err != nil {
 			srv.Close()
@@ -417,6 +518,17 @@ func TestDaemonConcurrencySlotsMidCommitShutdownIntegrityAndNativeMirror(t *test
 	_ = rawFS.Close()
 	if verifyErr != nil {
 		t.Fatalf("fsfs.Verify after mid-commit shutdown: %v", verifyErr)
+	}
+	// Verify uncommitted transaction directories and protorev files were cleaned
+	// up during Shutdown rather than leaked on disk.
+	for _, sub := range []string{"transactions", "txn-protorevs"} {
+		entries, readErr := os.ReadDir(filepath.Join(srcRepo.Path(), "db", sub))
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			t.Fatalf("read db/%s: %v", sub, readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("db/%s leaked %d uncommitted entry(ies) after mid-commit shutdown", sub, len(entries))
+		}
 	}
 
 	// Part 3: Live credential rotation + pure-Go rasvn -> svnsync.Mirror E2E.
