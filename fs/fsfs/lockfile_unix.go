@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 
 	"golang.org/x/sys/unix"
 )
@@ -13,13 +14,17 @@ import (
 // On macOS, Apache svnmucc blocks on either fcntl or flock; unlike Linux,
 // fcntl alone suffices to serialize with APR there.
 func lockFile(file *os.File) error {
+	fd := file.Fd()
+	defer runtime.KeepAlive(file)
 	return waitLock(func() error {
-		return unix.FcntlFlock(file.Fd(), unix.F_SETLKW, &unix.Flock_t{Type: unix.F_WRLCK})
+		return unix.FcntlFlock(fd, unix.F_SETLKW, &unix.Flock_t{Type: unix.F_WRLCK})
 	})
 }
 
 func tryLockFile(file *os.File) error {
-	if err := unix.FcntlFlock(file.Fd(), unix.F_SETLK, &unix.Flock_t{Type: unix.F_WRLCK}); err != nil {
+	fd := file.Fd()
+	defer runtime.KeepAlive(file)
+	if err := unix.FcntlFlock(fd, unix.F_SETLK, &unix.Flock_t{Type: unix.F_WRLCK}); err != nil {
 		return fmt.Errorf("try record lock on %s: %w", file.Name(), err)
 	}
 	return nil
@@ -30,7 +35,9 @@ func lockBusy(err error) bool {
 }
 
 func unlockFile(file *os.File) error {
-	if err := unix.FcntlFlock(file.Fd(), unix.F_SETLK, &unix.Flock_t{Type: unix.F_UNLCK, Whence: 0, Start: 0, Len: 0}); err != nil {
+	fd := file.Fd()
+	defer runtime.KeepAlive(file)
+	if err := unix.FcntlFlock(fd, unix.F_SETLK, &unix.Flock_t{Type: unix.F_UNLCK, Whence: 0, Start: 0, Len: 0}); err != nil {
 		return fmt.Errorf("release record lock on %s: %w", file.Name(), err)
 	}
 	return nil

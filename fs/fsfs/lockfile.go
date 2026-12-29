@@ -7,8 +7,16 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/otuschhoff/go-svn/svn"
+)
+
+const (
+	lockDirPerm     = 0o755
+	lockFilePerm    = 0o666
+	initialLockPoll = 1 * time.Millisecond
+	maxLockPoll     = 25 * time.Millisecond
 )
 
 // POSIX record locks are process-wide. Count holders and waiters alike.
@@ -28,31 +36,42 @@ func (filesystem *FS) withDBLock(ctx context.Context, base string, action func()
 }
 
 func (filesystem *FS) withRepoLock(ctx context.Context, base string, try bool, action func() error) error {
-	// UUID changes must not split the gate for an open repository.
-	key := filesystem.instanceID
-	if key == "" {
-		var err error
-		key, err = filepath.Abs(filesystem.path)
-		if err == nil {
-			key, err = filepath.EvalSymlinks(key)
-		}
-		if err != nil {
-			return fmt.Errorf("resolve repository lock key: %w", err)
-		}
+	// Key by the canonical physical repository directory rather than bare
+	// instanceID: cloned repositories (cp -a) share db/uuid's instanceID and
+	// must not block one another, while symlink aliases to the same directory
+	// must share one gate so POSIX F_SETLK never drops a sibling goroutine's lock.
+	repoDir, err := canonicalLockPath(filesystem.path)
+	if err != nil {
+		return fmt.Errorf("resolve repository lock key: %w", err)
 	}
-	key += ":" + base
+	key := repoDir + ":" + base
 	return withKeyedLock(ctx, key, filepath.Join(filesystem.path, "db", base), try, action)
 }
 
 func withWriteLock(ctx context.Context, name string, action func() error) error {
-	key, err := filepath.Abs(name)
+	key, err := canonicalLockPath(name)
 	if err != nil {
 		return fmt.Errorf("resolve write lock path: %w", err)
 	}
 	return withKeyedLock(ctx, key, name, false, action)
 }
 
+func canonicalLockPath(name string) (string, error) {
+	abs, err := filepath.Abs(name)
+	if err != nil {
+		return "", fmt.Errorf("abs %q: %w", name, err)
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+		return resolved, nil
+	}
+	if resolvedDir, evalErr := filepath.EvalSymlinks(filepath.Dir(abs)); evalErr == nil {
+		return filepath.Join(resolvedDir, filepath.Base(abs)), nil
+	}
+	return abs, nil
+}
+
 func withKeyedLock(ctx context.Context, key, name string, try bool, action func() error) error {
+	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -93,11 +112,11 @@ func withFileLock(ctx context.Context, name string, try bool, action func() erro
 	flags := os.O_RDWR
 	if !try {
 		flags |= os.O_CREATE
-		if mkdirErr := os.MkdirAll(filepath.Dir(name), 0o755); mkdirErr != nil { //nolint:gosec // FSFS directories use 0755 subject to umask.
+		if mkdirErr := os.MkdirAll(filepath.Dir(name), lockDirPerm); mkdirErr != nil {
 			return fmt.Errorf("create repository lock directory: %w", mkdirErr)
 		}
 	}
-	file, err := os.OpenFile(name, flags, 0o666) //nolint:gosec // Repository-internal lock shared with native SVN writers.
+	file, err := os.OpenFile(name, flags, lockFilePerm) //nolint:gosec // Repository-internal lock shared with native SVN writers.
 	if try && errors.Is(err, os.ErrNotExist) {
 		return svn.ErrFSNoSuchTransaction
 	}
@@ -109,7 +128,7 @@ func withFileLock(ctx context.Context, name string, try bool, action func() erro
 			err = fmt.Errorf("close repository lock: %w", closeErr)
 		}
 	}()
-	if err = acquireFileLock(file, try); err != nil {
+	if err = acquireFileLock(ctx, file, try); err != nil {
 		return err
 	}
 	defer func() {
@@ -123,13 +142,43 @@ func withFileLock(ctx context.Context, name string, try bool, action func() erro
 	return action()
 }
 
-func acquireFileLock(file *os.File, try bool) error {
-	if !try {
+func acquireFileLock(ctx context.Context, file *os.File, try bool) error {
+	if try {
+		err := tryLockFile(file)
+		if lockBusy(err) {
+			return svn.ErrFSRepBeingWritten
+		}
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// When the context cannot be canceled, block in the kernel without polling.
+	if ctx.Done() == nil {
 		return lockFile(file)
 	}
 	err := tryLockFile(file)
-	if lockBusy(err) {
-		return svn.ErrFSRepBeingWritten
+	if err == nil || !lockBusy(err) {
+		return err
 	}
-	return err
+	return pollFileLock(ctx, file)
+}
+
+func pollFileLock(ctx context.Context, file *os.File) error {
+	delay := initialLockPoll
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+		err := tryLockFile(file)
+		if err == nil || !lockBusy(err) {
+			return err
+		}
+		delay = min(delay*2, maxLockPoll)
+		timer.Reset(delay)
+	}
 }
