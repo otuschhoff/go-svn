@@ -57,9 +57,9 @@ runs:
         # embedded rpath so the cached tree has no libtool build-dir wrappers.
         CFLAGS=(-O2 -I"$DEST_DIR/include/subversion-1" -I/usr/include/apr-1.0 -Isubversion -Isubversion/include)
         LDFLAGS=("-L$DEST_DIR/lib" "-Wl,-rpath,$DEST_DIR/lib")
-        gcc "${CFLAGS[@]}" "$CMDLINE_DIR/entries-dump.c" -o "$CMDLINE_DIR/entries-dump" "${LDFLAGS[@]}" -lsvn_wc-1 -lsvn_subr-1 -lapr-1
-        gcc "${CFLAGS[@]}" "$CMDLINE_DIR/lock-helper.c" -o "$CMDLINE_DIR/lock-helper" "${LDFLAGS[@]}" -lsvn_fs-1 -lsvn_subr-1 -lapr-1
-        gcc "${CFLAGS[@]}" "$CMDLINE_DIR/atomic-ra-revprop-change.c" -o "$CMDLINE_DIR/atomic-ra-revprop-change" "${LDFLAGS[@]}" -lsvn_ra-1 -lsvn_subr-1 -lapr-1
+        gcc "${CFLAGS[@]}" subversion/tests/cmdline/entries-dump.c -o "$CMDLINE_DIR/entries-dump" "${LDFLAGS[@]}" -lsvn_wc-1 -lsvn_subr-1 -lapr-1
+        gcc "${CFLAGS[@]}" subversion/tests/cmdline/lock-helper.c -o "$CMDLINE_DIR/lock-helper" "${LDFLAGS[@]}" -lsvn_fs-1 -lsvn_subr-1 -lapr-1
+        gcc "${CFLAGS[@]}" subversion/tests/cmdline/atomic-ra-revprop-change.c -o "$CMDLINE_DIR/atomic-ra-revprop-change" "${LDFLAGS[@]}" -lsvn_ra-1 -lsvn_subr-1 -lapr-1
         gcc "${CFLAGS[@]}" subversion/tests/libsvn_wc/wc-lock-tester.c -o "$WCTEST_DIR/wc-lock-tester" "${LDFLAGS[@]}" -lsvn_wc-1 -lsvn_subr-1 -lapr-1
         gcc "${CFLAGS[@]}" subversion/tests/libsvn_wc/wc-incomplete-tester.c -o "$WCTEST_DIR/wc-incomplete-tester" "${LDFLAGS[@]}" -lsvn_wc-1 -lsvn_subr-1 -lapr-1
 
