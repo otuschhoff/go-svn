@@ -310,15 +310,19 @@ func readRepresentationBytes(value []byte, mutable bool) (*Representation, error
 		Item:         numbers[1],
 		Length:       numbers[2],
 		ExpandedSize: numbers[3],
-		MD5:          string(fields[4]),
+	}
+	// Apache Subversion 1.15.0 libsvn_subr/checksum.c:218-246 treats an
+	// all-zero hex digest as NULL (unknown/wildcard checksum); normalizing
+	// all-zero MD5 and SHA1 to "" prevents Root/TxnRoot.FileChecksum,
+	// repos/dump shortcuts, and rep-cache from returning or indexing fake
+	// all-zero digests.
+	if !isAllZeroHexBytes(fields[4]) {
+		representation.MD5 = string(fields[4])
 	}
 	if fieldCount > 5 && string(fields[5]) != "-" {
 		if !validHexDigestBytes(fields[5], sha1.Size) {
 			return nil, invalidField(svn.ErrFSCorrupt, "representation SHA1", string(fields[5]))
 		}
-		// Apache Subversion 1.15.0 libsvn_subr/checksum.c:218-246 treats an
-		// all-zero hex digest as NULL (unknown/wildcard checksum); normalizing
-		// all-zero SHA1 to "" prevents rep-cache poisoning and mismatch errors.
 		if !isAllZeroHexBytes(fields[5]) {
 			representation.SHA1 = string(fields[5])
 		}

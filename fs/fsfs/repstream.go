@@ -236,14 +236,15 @@ func (r *baseStream) next(w *delta.Window) error {
 	// multi-op windows reuse r.target across windows of the same stream.
 	if len(w.Ops) == 1 && w.Ops[0].Kind == delta.OpNew {
 		op := w.Ops[0]
-		if op.Offset >= 0 && op.Length == w.TargetLength && op.Offset+op.Length <= len(w.NewData) {
+		if op.Offset >= 0 && op.Length > 0 && op.Length == w.TargetLength && op.Length <= len(w.NewData) && op.Offset <= len(w.NewData)-op.Length {
 			r.pending = w.NewData[op.Offset : op.Offset+op.Length]
 			return nil
 		}
 	}
 	if len(w.Ops) == 1 && w.Ops[0].Kind == delta.OpSource {
 		op := w.Ops[0]
-		if op.Offset >= 0 && op.Length == w.TargetLength && op.Offset+op.Length <= w.SourceLength && op.Offset+op.Length <= len(r.view) {
+		limit := min(w.SourceLength, len(r.view))
+		if op.Offset >= 0 && op.Length > 0 && op.Length == w.TargetLength && op.Length <= limit && op.Offset <= limit-op.Length {
 			r.pending = r.view[op.Offset : op.Offset+op.Length]
 			return nil
 		}

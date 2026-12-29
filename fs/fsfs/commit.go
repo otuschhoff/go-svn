@@ -589,9 +589,15 @@ func (builder *commitBuilder) nodeRecord(node *txnNode, info *commitNode) []byte
 	return record.Bytes()
 }
 
+const zeroMD5Hex = "00000000000000000000000000000000"
+
 func formatRepresentation(representation *Representation) string {
+	md5Value := representation.MD5
+	if md5Value == "" {
+		md5Value = zeroMD5Hex
+	}
 	if representation.SHA1 == "" && representation.Uniquifier == "" {
-		return fmt.Sprintf("%d %d %d %d %s", representation.Revision, representation.Item, representation.Length, representation.ExpandedSize, representation.MD5)
+		return fmt.Sprintf("%d %d %d %d %s", representation.Revision, representation.Item, representation.Length, representation.ExpandedSize, md5Value)
 	}
 	sha1Value, uniquifier := representation.SHA1, representation.Uniquifier
 	if sha1Value == "" {
@@ -600,7 +606,7 @@ func formatRepresentation(representation *Representation) string {
 	if uniquifier == "" {
 		uniquifier = "-"
 	}
-	return fmt.Sprintf("%d %d %d %d %s %s %s", representation.Revision, representation.Item, representation.Length, representation.ExpandedSize, representation.MD5, sha1Value, uniquifier)
+	return fmt.Sprintf("%d %d %d %d %s %s %s", representation.Revision, representation.Item, representation.Length, representation.ExpandedSize, md5Value, sha1Value, uniquifier)
 }
 
 func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
