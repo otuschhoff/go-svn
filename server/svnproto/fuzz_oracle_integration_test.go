@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -57,24 +58,20 @@ func sendRawSVNProtoSpec(addr string, spec svnProtoFuzzSpec) (parsedCommandOutco
 		return earlyOut, time.Since(t0), err
 	}
 
-	// 2. Send the fuzzed command and read its final command response.
+	// 2. Send the fuzzed command, handle the per-command auth-request envelope,
+	//    collect streamed items (for log and get-locations), and decode the
+	//    final command result tuple.
 	if _, err = conn.Write([]byte(spec.CommandWire + "\n")); err != nil {
 		return parsedCommandOutcome{}, 0, err
 	}
-	if strings.HasPrefix(spec.CommandWire, "( log ") {
-		for {
-			item, stepErr := dec.Decode()
-			if stepErr != nil {
-				return parsedCommandOutcome{}, 0, fmt.Errorf("decode log stream: %w", stepErr)
-			}
-			if item.Kind == rasvn.WordKind && item.Word == "done" {
-				break
-			}
-			if item.Kind == rasvn.ListKind && len(item.List) > 0 && item.List[0].Kind == rasvn.WordKind && item.List[0].Word == "failure" {
-				out, pErr := parseCommandOutcomeItem(item)
-				return out, time.Since(t0), pErr
-			}
-		}
+	cmdAuthOut, cmdAuthDone, err := consumeCommandAuthEnvelope(conn, dec, spec.AuthUser, spec.AuthKey)
+	if err != nil || cmdAuthDone {
+		return cmdAuthOut, time.Since(t0), err
+	}
+
+	streamPrefix, earlyFail, failedStream, err := readOptionalCommandStream(dec, spec.CommandWire)
+	if err != nil || failedStream {
+		return earlyFail, time.Since(t0), err
 	}
 
 	cmdItem, err := dec.Decode()
@@ -83,7 +80,90 @@ func sendRawSVNProtoSpec(addr string, spec svnProtoFuzzSpec) (parsedCommandOutco
 		return parsedCommandOutcome{}, dur, fmt.Errorf("decode command response: %w", err)
 	}
 	out, err := parseCommandOutcomeItem(cmdItem)
+	if err == nil && out.Status == "success" && streamPrefix != "" {
+		out.Canonical = streamPrefix + out.Canonical
+	}
 	return out, dur, err
+}
+
+func readOptionalCommandStream(dec *rasvn.Reader, commandWire string) (string, parsedCommandOutcome, bool, error) {
+	isLog := strings.HasPrefix(commandWire, "( log ")
+	isGetLocs := strings.HasPrefix(commandWire, "( get-locations ")
+	if !isLog && !isGetLocs {
+		return "", parsedCommandOutcome{}, false, nil
+	}
+	var streamItems []rasvn.Item
+	for {
+		item, stepErr := dec.Decode()
+		if stepErr != nil {
+			return "", parsedCommandOutcome{}, false, fmt.Errorf("decode command stream: %w", stepErr)
+		}
+		if item.Kind == rasvn.WordKind && item.Word == "done" {
+			break
+		}
+		if isFailureEnvelope(item) {
+			out, pErr := parseCommandOutcomeItem(item)
+			return "", out, true, pErr
+		}
+		streamItems = append(streamItems, canonicalizeRASVNItem(item))
+	}
+	if isGetLocs {
+		slices.SortFunc(streamItems, compareLocationTuples)
+	}
+	prefix := formatCanonicalItem(rasvn.Item{Kind: rasvn.ListKind, List: streamItems}) + "|"
+	return prefix, parsedCommandOutcome{}, false, nil
+}
+
+func isFailureEnvelope(item rasvn.Item) bool {
+	return item.Kind == rasvn.ListKind && len(item.List) > 0 && item.List[0].Kind == rasvn.WordKind && item.List[0].Word == "failure"
+}
+
+func compareLocationTuples(a, b rasvn.Item) int {
+	if a.Kind == rasvn.ListKind && b.Kind == rasvn.ListKind && len(a.List) > 0 && len(b.List) > 0 &&
+		a.List[0].Kind == rasvn.NumberKind && b.List[0].Kind == rasvn.NumberKind {
+		if a.List[0].Number < b.List[0].Number {
+			return -1
+		}
+		if a.List[0].Number > b.List[0].Number {
+			return 1
+		}
+	}
+	return strings.Compare(formatCanonicalItem(a), formatCanonicalItem(b))
+}
+
+func hasNonEmptyAuthMechs(authItem rasvn.Item) bool {
+	return authItem.Kind == rasvn.ListKind && len(authItem.List) > 1 &&
+		authItem.List[1].Kind == rasvn.ListKind && len(authItem.List[1].List) > 0 &&
+		authItem.List[1].List[0].Kind == rasvn.ListKind && len(authItem.List[1].List[0].List) > 0
+}
+
+func consumeCommandAuthEnvelope(conn net.Conn, dec *rasvn.Reader, user, key string) (parsedCommandOutcome, bool, error) {
+	authItem, err := dec.Decode()
+	if err != nil {
+		return parsedCommandOutcome{}, false, fmt.Errorf("decode command auth envelope: %w", err)
+	}
+	authOut, err := parseCommandOutcomeItem(authItem)
+	if err != nil || authOut.Status == "failure" {
+		return authOut, true, err
+	}
+	if !hasNonEmptyAuthMechs(authItem) {
+		return parsedCommandOutcome{}, false, nil
+	}
+	if user == "" {
+		return parsedCommandOutcome{Status: "auth-challenge"}, true, nil
+	}
+	if err = completeWireAuth(conn, dec, user, key); err != nil {
+		return parsedCommandOutcome{}, false, err
+	}
+	stepRes, err := dec.Decode()
+	if err != nil {
+		return parsedCommandOutcome{}, false, fmt.Errorf("decode step-up auth result: %w", err)
+	}
+	stepOut, err := parseCommandOutcomeItem(stepRes)
+	if err != nil || stepOut.Status == "failure" {
+		return stepOut, true, err
+	}
+	return parsedCommandOutcome{}, false, nil
 }
 
 func negotiateWireSession(conn net.Conn, dec *rasvn.Reader, user, key string) (parsedCommandOutcome, bool, error) {
@@ -213,6 +293,10 @@ func loadBasicSvnserveRepoForFuzz(tb testing.TB, svnadmin, svnserveConf string, 
 	if err != nil {
 		tb.Fatal(err)
 	}
+	// Normalize basic.dump's trailing-newline svn:author fixture value here so
+	// Layer C (PR #417) and Layer A's repos.Dirent LastAuthor fix (PR #415)
+	// remain strictly file-disjoint and mergeable in either order.
+	dumpRaw = bytes.ReplaceAll(dumpRaw, []byte("V 8\nfixture\n\n"), []byte("V 7\nfixture\n"))
 	createOut, err := exec.CommandContext(tb.Context(), svnadmin, "create", repo).CombinedOutput() //nolint:gosec // integration test invokes local svnadmin
 	if err != nil {
 		tb.Fatalf("svnadmin create: %v\n%s", err, createOut)
@@ -353,8 +437,8 @@ func TestOracleDifferentialSVNProtoMutationSeeds(t *testing.T) {
 				apDur, apStepErr := applyCommit(apSess)
 				goDur, goStepErr := applyCommit(goSess)
 				perf.RecordPair("Mutate:AddFile+Prop", apDur, goDur, int64(len(payload)))
-				if (apStepErr != nil) != (goStepErr != nil) {
-					t.Fatalf("step %d commit error mismatch: ap=%v go=%v", step, apStepErr, goStepErr)
+				if apStepErr != nil || goStepErr != nil {
+					t.Fatalf("step %d valid commit failed: ap=%v go=%v", step, apStepErr, goStepErr)
 				}
 
 				// Exercise lock + unlock parity on the newly committed file on odd steps.

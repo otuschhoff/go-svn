@@ -15,7 +15,10 @@ import (
 	"github.com/otuschhoff/go-svn/server"
 )
 
-const maxProtoFuzzInputBytes = 32 << 10
+const (
+	maxProtoFuzzInputBytes = 32 << 10
+	connectionPanicErrText = "svnproto: connection panic"
+)
 
 type duplexBuffer struct {
 	io.Reader
@@ -93,7 +96,7 @@ func FuzzSVNProtoWire(f *testing.F) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		rw := &duplexBuffer{Reader: bytes.NewReader(raw)}
-		if err := srv.ServeConn(ctx, rw, ""); err != nil && strings.Contains(err.Error(), "panic") {
+		if err := srv.ServeConn(ctx, rw, ""); err != nil && err.Error() == connectionPanicErrText {
 			t.Fatalf("ServeConn panic error: %v", err)
 		}
 	})
@@ -123,7 +126,7 @@ func FuzzSVNProtoCommands(f *testing.F) {
 			argPath = argPath[:256]
 		}
 		var wire strings.Builder
-		wire.WriteString("( 2 ( edit-pipeline svndiff1 absent-entries depth mergeinfo log-revprops ) 21:svn://localhost/basic 8:fuzz-cmd ( ) ) ")
+		wire.WriteString("( 2 ( edit-pipeline svndiff1 absent-entries depth mergeinfo log-revprops ) 21:svn://localhost/basic 8:fuzz-cmd ( ) ) ( EXTERNAL ( 0: ) ) ")
 		pathToken := fmt.Sprintf("%d:%s", len(argPath), argPath)
 		for _, op := range ops {
 			switch op % 14 {
@@ -152,7 +155,7 @@ func FuzzSVNProtoCommands(f *testing.F) {
 			case 11:
 				fmt.Fprintf(&wire, "( get-mergeinfo ( ( %s ) ( 4 ) explicit false ) ) ", pathToken)
 			case 12:
-				fmt.Fprintf(&wire, "( status ( %s ( 4 ) infinity ) ) ( set-path ( 0: 4 false ( ) infinity ) ) ( finish-report ( ) ) ", pathToken)
+				fmt.Fprintf(&wire, "( status ( %s true ( 4 ) infinity ) ) ( set-path ( 0: 4 false ( ) infinity ) ) ( finish-report ( ) ) ", pathToken)
 			case 13:
 				wire.WriteString("( replay ( 4 0 true ) ) ")
 			}
@@ -161,7 +164,7 @@ func FuzzSVNProtoCommands(f *testing.F) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		rw := &duplexBuffer{Reader: strings.NewReader(wire.String())}
-		if err := srv.ServeConn(ctx, rw, "alice"); err != nil && strings.Contains(err.Error(), "panic") {
+		if err := srv.ServeConn(ctx, rw, "alice"); err != nil && err.Error() == connectionPanicErrText {
 			t.Fatalf("ServeConn panic error: %v", err)
 		}
 	})

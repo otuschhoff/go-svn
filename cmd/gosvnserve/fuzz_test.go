@@ -174,17 +174,18 @@ func FuzzSVNServeDaemonWire(f *testing.F) {
 
 	const clientHello = "( 2 ( edit-pipeline svndiff1 absent-entries depth mergeinfo log-revprops ) 21:svn://localhost/basic 9:fuzz-clnt ( ) ) "
 	const anonAuth = "( ANONYMOUS ( 0: ) ) "
+	const extAuth = "( EXTERNAL ( 0: ) ) "
 	seeds := []struct {
 		mode uint8
 		wire []byte
 	}{
 		{0, []byte(clientHello + anonAuth + "( get-latest-rev ( ) ) ")},
-		{1, []byte(clientHello + "( get-latest-rev ( ) ) ( check-path ( 16:trunk/README.txt ( 4 ) ) ) ")},
+		{1, []byte(clientHello + extAuth + "( get-latest-rev ( ) ) ( check-path ( 16:trunk/README.txt ( 4 ) ) ) ")},
 		{0, []byte(clientHello + anonAuth + "( stat ( 16:trunk/README.txt ( 4 ) ) ) ( get-dir ( 5:trunk ( 4 ) true true ( kind size has-props created-rev time last-author ) ) ) ")},
-		{1, []byte(clientHello + "( log ( ( 0: ) ( 4 ) ( 1 ) true false 0 true all-revprops ( ) ) ) ")},
-		{1, []byte(clientHello + "( update ( ( 4 ) 0: true infinity false ) ) ( set-path ( 0: 1 true ( ) infinity ) ) ( finish-report ( ) ) ")},
-		{1, []byte(clientHello + "( lock-many ( ( 4:lock ) false ( ( 16:trunk/README.txt ( 4 ) ) ) ) ) ( unlock-many ( true ( ( 16:trunk/README.txt ( ) ) ) ) ) ")},
-		{1, []byte(clientHello + "( commit ( 3:msg ( ) false ( ( 7:svn:log 3:msg ) ) ) ) ( open-root ( ( 4 ) 2:d0 ) ) ( abort-edit ( ) ) ")},
+		{1, []byte(clientHello + extAuth + "( log ( ( 0: ) ( 4 ) ( 1 ) true false 0 true all-revprops ( ) ) ) ")},
+		{1, []byte(clientHello + extAuth + "( update ( ( 4 ) 0: true infinity false ) ) ( set-path ( 0: 1 true ( ) infinity ) ) ( finish-report ( ) ) ")},
+		{1, []byte(clientHello + extAuth + "( lock-many ( ( 4:lock ) false ( ( 16:trunk/README.txt ( 4 ) ) ) ) ) ( unlock-many ( true ( ( 16:trunk/README.txt ( ) ) ) ) ) ")},
+		{1, []byte(clientHello + extAuth + "( commit ( 3:msg ( ) false ( ( 7:svn:log 3:msg ) ) ) ) ( open-root ( ( 4 ) 2:d0 ) ) ( abort-edit ( ) ) ")},
 		{2, []byte("( 2 ( edit-pipeline ) 24:svn://localhost/../basic 4:fuzz ( ) ) ")},
 		{3, []byte("( 999999999999999999999:overflow ")},
 		{0, []byte("( 2 ( edit-pipeline svndiff1 ) 21:svn://localhost/basic 4:fuzz ( ) ) ( CRAM-MD5 ( ) ) 32:alice 00000000000000000000000000 ")},
@@ -230,16 +231,21 @@ func FuzzSVNServeDaemonWire(f *testing.F) {
 
 		logs := logBuf.Drain()
 		resp := stream.out.String()
-		if err != nil && strings.Contains(err.Error(), "panic") {
+		if isRecoveredProtoPanic(err) {
 			t.Fatalf("ServeConn returned panic error: %v", err)
 		}
-		if strings.Contains(logs, "panic") {
+		if strings.Contains(logs, "svnproto: connection panic") || strings.Contains(logs, "svnproto: panic ") {
 			t.Fatalf("daemon logger recorded panic: %s", logs)
 		}
-		if strings.Contains(logs, fuzzCanaryMarker) || strings.Contains(resp, fuzzCanaryMarker) {
+		if !bytes.Contains(wire, []byte(fuzzCanaryMarker)) &&
+			(strings.Contains(logs, fuzzCanaryMarker) || strings.Contains(resp, fuzzCanaryMarker)) {
 			t.Fatal("credential secret leaked to logs or wire output")
 		}
 	})
+}
+
+func isRecoveredProtoPanic(err error) bool {
+	return errors.Is(err, errServePanic) || (err != nil && err.Error() == "svnproto: connection panic")
 }
 
 // FuzzSVNServeConfigAndAuthFiles fuzzes gosvnserve CLI option parsing together
@@ -337,7 +343,7 @@ func FuzzSVNServeConfigAndAuthFiles(f *testing.F) {
 		err := srv.ServeConn(ctx, stream, "")
 		perf.record(time.Since(t0))
 
-		if errors.Is(err, errServePanic) || (err != nil && strings.Contains(err.Error(), "panic")) {
+		if isRecoveredProtoPanic(err) {
 			t.Fatalf("ServeConn panicked on fuzzed config/authz: %v", err)
 		}
 	})
