@@ -7,7 +7,6 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"path"
-	"strconv"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -40,75 +39,113 @@ type NodeRevision struct {
 	MergeinfoCount    int64
 	MergeinfoHere     bool
 	HasMergeinfoCount bool
+	IsFreshTxnRoot    bool
 }
 
 func invalidField(code svn.Code, field, value string) error {
 	return svn.NewError(code, fmt.Sprintf("%s: invalid %s %q", code, field, value))
 }
 
-const maxNodeRevisionLineBytes = 16 << 20
+const (
+	maxNodeRevisionLineBytes = 16 << 20
+	maxUnknownNodeRevHeaders = 64
+)
+
+const (
+	nrSeenID uint16 = 1 << iota
+	nrSeenKind
+	nrSeenCPath
+	nrSeenPred
+	nrSeenCount
+	nrSeenText
+	nrSeenProps
+	nrSeenCopyroot
+	nrSeenCopyfrom
+	nrSeenMinfoCnt
+	nrSeenMinfoHere
+	nrSeenFreshTxnRoot
+)
 
 type nodeRevFields struct {
-	id           string
-	kind         string
-	cpath        string
-	pred         string
-	count        string
-	text         string
-	props        string
-	copyroot     string
-	copyfrom     string
-	minfoCnt     string
-	hasMinfoHere bool
-	extra        map[string]string
+	id        []byte
+	kind      []byte
+	cpath     []byte
+	pred      []byte
+	count     []byte
+	text      []byte
+	props     []byte
+	copyroot  []byte
+	copyfrom  []byte
+	minfoCnt  []byte
+	seenMask  uint16
+	seenExtra map[string]struct{}
+}
+
+func (f *nodeRevFields) markSeen(flag uint16) bool {
+	if f.seenMask&flag != 0 {
+		return false
+	}
+	f.seenMask |= flag
+	return true
 }
 
 func (f *nodeRevFields) set(nameBytes, valBytes []byte) bool {
-	var slot *string
+	if len(nameBytes) == 0 {
+		return false
+	}
 	// Switch on string(nameBytes) directly so Go compares against ASCII literals
 	// on the stack without allocating a heap string for every header key.
 	switch string(nameBytes) {
 	case "id":
-		slot = &f.id
+		f.id = valBytes
+		return f.markSeen(nrSeenID)
 	case "type":
-		slot = &f.kind
+		f.kind = valBytes
+		return f.markSeen(nrSeenKind)
 	case "cpath":
-		slot = &f.cpath
+		f.cpath = valBytes
+		return f.markSeen(nrSeenCPath)
 	case "pred":
-		slot = &f.pred
+		f.pred = valBytes
+		return f.markSeen(nrSeenPred)
 	case "count":
-		slot = &f.count
+		f.count = valBytes
+		return f.markSeen(nrSeenCount)
 	case "text":
-		slot = &f.text
+		f.text = valBytes
+		return f.markSeen(nrSeenText)
 	case "props":
-		slot = &f.props
+		f.props = valBytes
+		return f.markSeen(nrSeenProps)
 	case "copyroot":
-		slot = &f.copyroot
+		f.copyroot = valBytes
+		return f.markSeen(nrSeenCopyroot)
 	case "copyfrom":
-		slot = &f.copyfrom
+		f.copyfrom = valBytes
+		return f.markSeen(nrSeenCopyfrom)
 	case "minfo-cnt":
-		slot = &f.minfoCnt
+		f.minfoCnt = valBytes
+		return f.markSeen(nrSeenMinfoCnt)
 	case "minfo-here":
-		if f.hasMinfoHere && len(valBytes) != 0 {
-			return false
-		}
-		f.hasMinfoHere = true
-		return true
+		return f.markSeen(nrSeenMinfoHere)
+	case "is-fresh-txn-root":
+		return f.markSeen(nrSeenFreshTxnRoot)
 	default:
-		if f.extra == nil {
-			f.extra = make(map[string]string, 2)
-		}
-		name := string(nameBytes)
-		if f.extra[name] != "" {
-			return false
-		}
-		f.extra[name] = string(valBytes)
-		return true
+		return f.recordExtraHeader(nameBytes)
 	}
-	if *slot != "" {
+}
+
+func (f *nodeRevFields) recordExtraHeader(nameBytes []byte) bool {
+	if len(f.seenExtra) >= maxUnknownNodeRevHeaders {
 		return false
 	}
-	*slot = string(valBytes)
+	if f.seenExtra == nil {
+		f.seenExtra = make(map[string]struct{}, 2)
+	}
+	if _, exists := f.seenExtra[string(nameBytes)]; exists {
+		return false
+	}
+	f.seenExtra[string(nameBytes)] = struct{}{}
 	return true
 }
 
@@ -122,6 +159,9 @@ func (f *nodeRevFields) parse(data []byte) error {
 		}
 		if !hasNL {
 			return svn.NewError(svn.ErrFSCorrupt, "truncated node-revision header")
+		}
+		if bytes.IndexByte(rawLine, 0) >= 0 {
+			return svn.NewError(svn.ErrFSCorrupt, "node-revision header contains NUL")
 		}
 		rawLine = bytes.TrimSuffix(rawLine, []byte{'\r'})
 		if len(rawLine) == 0 {
@@ -152,14 +192,14 @@ func readNodeRevision(data []byte, txn string) (NodeRevision, error) {
 	if err != nil {
 		return NodeRevision{}, err
 	}
-	if fields.text != "" {
-		node.Text, err = readRepresentationField(fields.text, txn != "")
+	if fields.seenMask&nrSeenText != 0 {
+		node.Text, err = readRepresentationBytes(fields.text, txn != "")
 		if err != nil {
 			return NodeRevision{}, err
 		}
 	}
-	if fields.props != "" {
-		node.Properties, err = readRepresentationField(fields.props, txn != "")
+	if fields.seenMask&nrSeenProps != 0 {
+		node.Properties, err = readRepresentationBytes(fields.props, txn != "")
 		if err != nil {
 			return NodeRevision{}, err
 		}
@@ -171,35 +211,45 @@ func readNodeRevision(data []byte, txn string) (NodeRevision, error) {
 }
 
 func parseNodeHeader(fields *nodeRevFields, txn string) (NodeRevision, error) {
-	id, err := parseNodeID(fields.id, txn)
+	var (
+		id  ID
+		err error
+	)
+	if txn == "" {
+		id, err = parseIDBytes(fields.id)
+	} else {
+		id, err = parseNodeID(string(fields.id), txn)
+	}
 	if err != nil {
 		return NodeRevision{}, err
 	}
 	// Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): svn_fs_fs__read_noderev.
-	node := NodeRevision{ID: id, CreatedPath: fields.cpath, CopyFromRev: svn.InvalidRevnum}
+	cpath := internCommonPathBytes(fields.cpath)
+	node := NodeRevision{ID: id, CreatedPath: cpath, CopyFromRev: svn.InvalidRevnum}
 	node.CopyRootRev, node.CopyRootPath = id.Revision, node.CreatedPath
 	if node.CreatedPath == "" || !canonicalAbsolutePath(node.CreatedPath) {
 		return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "created path", node.CreatedPath)
 	}
-	switch fields.kind {
+	switch string(fields.kind) {
 	case "file":
 		node.Kind = svn.NodeFile
 	case "dir":
 		node.Kind = svn.NodeDir
 	default:
-		return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "node kind", fields.kind)
+		return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "node kind", string(fields.kind))
 	}
-	if fields.pred != "" {
-		predecessor, parseErr := ParseID(fields.pred)
+	if fields.seenMask&nrSeenPred != 0 {
+		predecessor, parseErr := parseIDBytes(fields.pred)
 		if parseErr != nil {
 			return NodeRevision{}, parseErr
 		}
 		node.Predecessor = &predecessor
 	}
-	if fields.count != "" {
-		node.Count, err = strconv.ParseInt(fields.count, 10, 64)
-		if err != nil || node.Count < 0 {
-			return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "predecessor count", fields.count)
+	if fields.seenMask&nrSeenCount != 0 {
+		var ok bool
+		node.Count, ok = parseNonNegInt64Bytes(fields.count)
+		if !ok {
+			return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "predecessor count", string(fields.count))
 		}
 	}
 	return node, nil
@@ -207,111 +257,164 @@ func parseNodeHeader(fields *nodeRevFields, txn string) (NodeRevision, error) {
 
 func (node *NodeRevision) readCopyAndMergeinfo(fields *nodeRevFields, mutable bool) error {
 	var err error
-	if fields.copyroot != "" {
-		node.CopyRootRev, node.CopyRootPath, err = readRevisionPath(fields.copyroot, mutable)
+	if fields.seenMask&nrSeenCopyroot != 0 {
+		node.CopyRootRev, node.CopyRootPath, err = readRevisionPathBytes(fields.copyroot, mutable, node.CreatedPath)
 		if err != nil {
 			return err
 		}
 	}
-	if fields.copyfrom != "" {
-		node.CopyFromRev, node.CopyFromPath, err = parseRevisionPath(fields.copyfrom)
+	if fields.seenMask&nrSeenCopyfrom != 0 {
+		node.CopyFromRev, node.CopyFromPath, err = readRevisionPathBytes(fields.copyfrom, false, "")
 		if err != nil {
 			return err
 		}
 	}
-	if fields.minfoCnt != "" {
+	if fields.seenMask&nrSeenMinfoCnt != 0 {
+		var ok bool
 		node.HasMergeinfoCount = true
-		node.MergeinfoCount, err = strconv.ParseInt(fields.minfoCnt, 10, 64)
-		if err != nil || node.MergeinfoCount < 0 {
-			return invalidField(svn.ErrFSCorrupt, "mergeinfo count", fields.minfoCnt)
+		node.MergeinfoCount, ok = parseNonNegInt64Bytes(fields.minfoCnt)
+		if !ok {
+			return invalidField(svn.ErrFSCorrupt, "mergeinfo count", string(fields.minfoCnt))
 		}
 	}
-	node.MergeinfoHere = fields.hasMinfoHere
+	node.MergeinfoHere = fields.seenMask&nrSeenMinfoHere != 0
+	node.IsFreshTxnRoot = fields.seenMask&nrSeenFreshTxnRoot != 0
 	return nil
 }
 
 func parseRepresentation(value string) (*Representation, error) {
-	return readRepresentationField(value, false)
+	return readRepresentationBytes([]byte(value), false)
 }
 
-func readRepresentationField(value string, mutable bool) (*Representation, error) {
-	if mutable && value == "-1" {
+func readRepresentationBytes(value []byte, mutable bool) (*Representation, error) {
+	if mutable && string(value) == "-1" {
 		return &Representation{Revision: svn.InvalidRevnum}, nil
 	}
-	fields, fieldCount := splitRepresentation(value)
+	fields, fieldCount := splitRepresentationBytes(value)
 	if fieldCount < 5 || fieldCount > 7 {
-		return nil, invalidField(svn.ErrFSCorrupt, "representation", value)
+		return nil, invalidField(svn.ErrFSCorrupt, "representation", string(value))
 	}
 	var numbers [4]int64
 	for index := range numbers {
-		parsed, err := strconv.ParseInt(fields[index], 10, 64)
-		if err != nil || !validRepNumber(parsed, index, mutable) {
-			return nil, invalidField(svn.ErrFSCorrupt, "representation", value)
+		parsed, ok := parseRepNumberBytes(fields[index], index, mutable)
+		if !ok {
+			return nil, invalidField(svn.ErrFSCorrupt, "representation", string(value))
 		}
 		numbers[index] = parsed
 	}
-	representation := &Representation{Revision: svn.Revnum(numbers[0]), Item: numbers[1], Length: numbers[2], ExpandedSize: numbers[3], MD5: fields[4]}
-	if !validHexDigest(representation.MD5, md5.Size) {
-		return nil, invalidField(svn.ErrFSCorrupt, "representation MD5", representation.MD5)
+	if !validHexDigestBytes(fields[4], md5.Size) {
+		return nil, invalidField(svn.ErrFSCorrupt, "representation MD5", string(fields[4]))
 	}
-	if fieldCount > 5 && fields[5] != "-" {
-		representation.SHA1 = fields[5]
-		if !validHexDigest(representation.SHA1, sha1.Size) {
-			return nil, invalidField(svn.ErrFSCorrupt, "representation SHA1", representation.SHA1)
+	representation := &Representation{
+		Revision:     svn.Revnum(numbers[0]),
+		Item:         numbers[1],
+		Length:       numbers[2],
+		ExpandedSize: numbers[3],
+		MD5:          string(fields[4]),
+	}
+	if fieldCount > 5 && string(fields[5]) != "-" {
+		if !validHexDigestBytes(fields[5], sha1.Size) {
+			return nil, invalidField(svn.ErrFSCorrupt, "representation SHA1", string(fields[5]))
+		}
+		// Apache Subversion 1.15.0 libsvn_subr/checksum.c:218-246 treats an
+		// all-zero hex digest as NULL (unknown/wildcard checksum); normalizing
+		// all-zero SHA1 to "" prevents rep-cache poisoning and mismatch errors.
+		if !isAllZeroHexBytes(fields[5]) {
+			representation.SHA1 = string(fields[5])
 		}
 	}
-	if fieldCount > 6 && fields[6] != "-" {
-		representation.Uniquifier = fields[6]
+	if fieldCount > 6 && string(fields[6]) != "-" {
+		representation.Uniquifier = string(fields[6])
 	}
 	return representation, nil
 }
 
-// splitRepresentation avoids allocating a slice and stops at one field more than is valid.
-func splitRepresentation(value string) ([8]string, int) {
-	var fields [8]string
+// splitRepresentationBytes avoids allocating a slice and stops at one field more than is valid.
+func splitRepresentationBytes(value []byte) ([8][]byte, int) {
+	var fields [8][]byte
 	count := 0
-	for field := range strings.FieldsSeq(value) {
-		fields[count] = field
-		count++
-		if count == len(fields) {
+	for rest := value; count < len(fields); {
+		field, tail := nextASCIIField(rest)
+		if len(field) == 0 {
 			break
 		}
+		fields[count] = field
+		count++
+		rest = tail
 	}
 	return fields, count
 }
 
 // Only a transaction representation may use -1 in the revision slot.
-func validRepNumber(value int64, index int, mutable bool) bool {
-	return value >= 0 || (mutable && index == 0 && value == -1)
+func parseRepNumberBytes(field []byte, index int, mutable bool) (int64, bool) {
+	if mutable && index == 0 && string(field) == "-1" {
+		return -1, true
+	}
+	return parseNonNegInt64Bytes(field)
 }
 
-func parseRevisionPath(value string) (svn.Revnum, string, error) {
-	return readRevisionPath(value, false)
-}
-
-func readRevisionPath(value string, mutable bool) (svn.Revnum, string, error) {
-	revisionText, path, ok := strings.Cut(value, " ")
+func readRevisionPathBytes(value []byte, mutable bool, reusePath string) (svn.Revnum, string, error) {
+	revBytes, pathBytes, ok := bytes.Cut(value, []byte{' '})
 	if !ok {
-		return svn.InvalidRevnum, "", invalidField(svn.ErrFSCorrupt, "revision path", value)
+		return svn.InvalidRevnum, "", invalidField(svn.ErrFSCorrupt, "revision path", string(value))
 	}
-	revision, err := strconv.ParseInt(revisionText, 10, 64)
-	if err != nil || revision < 0 && (!mutable || revision != -1) || !canonicalAbsolutePath(path) {
-		return svn.InvalidRevnum, "", invalidField(svn.ErrFSCorrupt, "revision path", value)
+	revision, revOK := parseRepNumberBytes(revBytes, 0, mutable)
+	if !revOK {
+		return svn.InvalidRevnum, "", invalidField(svn.ErrFSCorrupt, "revision path", string(value))
 	}
-	return svn.Revnum(revision), path, nil
+	var p string
+	if reusePath != "" && string(pathBytes) == reusePath {
+		p = reusePath
+	} else {
+		p = internCommonPathBytes(pathBytes)
+	}
+	if !canonicalAbsolutePath(p) {
+		return svn.InvalidRevnum, "", invalidField(svn.ErrFSCorrupt, "revision path", string(value))
+	}
+	return svn.Revnum(revision), p, nil
 }
 
-func validHexDigest(value string, size int) bool {
+func internCommonPathBytes(b []byte) string {
+	if string(b) == "/" {
+		return "/"
+	}
+	return string(b)
+}
+
+func validHexDigestBytes(value []byte, size int) bool {
 	if len(value) != size*2 {
 		return false
 	}
-	for i := range len(value) {
-		b := value[i]
+	for _, b := range value {
 		if (b < '0' || b > '9') && (b < 'a' || b > 'f') && (b < 'A' || b > 'F') {
 			return false
 		}
 	}
 	return true
+}
+
+func isAllZeroHexBytes(value []byte) bool {
+	if len(value) == 0 {
+		return false
+	}
+	for _, b := range value {
+		if b != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+func hasKnownDigest(hexDigest string) bool {
+	if hexDigest == "" {
+		return false
+	}
+	for i := range len(hexDigest) {
+		if hexDigest[i] != '0' {
+			return true
+		}
+	}
+	return false
 }
 
 func canonicalAbsolutePath(value string) bool {

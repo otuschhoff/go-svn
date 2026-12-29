@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"io"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/fs"
@@ -62,12 +61,17 @@ func parseChanges(data []byte) (map[string]fs.PathChange, error) {
 }
 
 func readChanges(data []byte, root *TxnRoot) (map[string]fs.PathChange, error) {
-	return scanChanges(bytes.NewReader(data), root)
+	hint := 0
+	if root == nil && len(data) > 0 {
+		hint = min(bytes.Count(data, []byte{'\n'})/2, maxInitialChangesMapCap)
+	}
+	return scanChangesWithHint(bytes.NewReader(data), root, hint)
 }
 
 const (
-	changesScannerInitBuf = 4 << 10
-	maxChangesLineBytes   = 16 << 20
+	changesScannerInitBuf   = 4 << 10
+	maxChangesLineBytes     = 16 << 20
+	maxInitialChangesMapCap = 256
 )
 
 //nolint:gochecknoglobals // process-wide sync.Pool reusing 4 KiB changed-paths scanner buffers
@@ -76,9 +80,13 @@ var changesScannerBufPool = sync.Pool{
 }
 
 func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, error) {
+	return scanChangesWithHint(reader, root, 0)
+}
+
+func scanChangesWithHint(reader io.Reader, root *TxnRoot, mapCapHint int) (map[string]fs.PathChange, error) {
 	var result map[string]fs.PathChange
 	if root == nil {
-		result = make(map[string]fs.PathChange)
+		result = make(map[string]fs.PathChange, mapCapHint)
 	}
 	bufPtr, ok := changesScannerBufPool.Get().(*[changesScannerInitBuf]byte)
 	if !ok || bufPtr == nil {
@@ -87,16 +95,17 @@ func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, err
 	defer changesScannerBufPool.Put(bufPtr)
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(bufPtr[:], maxChangesLineBytes)
+	recordLegacyID := root != nil && root.transaction.filesystem.format.Number < 4
 	for scanner.Scan() {
-		line := scanner.Text()
+		lineBytes := scanner.Bytes()
 		// low_level.c:313: a blank first line terminates the changes item.
-		if line == "" && root == nil {
+		if len(lineBytes) == 0 && root == nil {
 			break
 		}
-		if line == "" {
+		if len(lineBytes) == 0 {
 			continue
 		}
-		id, change, err := readChange(scanner, line)
+		id, change, err := readChangeBytes(scanner, lineBytes, recordLegacyID)
 		if err != nil {
 			return nil, err
 		}
@@ -107,7 +116,9 @@ func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, err
 			delete(root.transaction.changes, change.Path)
 			delete(root.deletions, change.Path)
 		default:
-			root.transaction.rememberLegacyID(change.Path, id)
+			if recordLegacyID {
+				root.transaction.rememberLegacyID(change.Path, id)
+			}
 			root.recordChange(change)
 		}
 	}
@@ -118,35 +129,55 @@ func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, err
 }
 
 // A change occupies two lines, even when the copy source is empty.
-func readChange(scanner *bufio.Scanner, line string) (string, fs.PathChange, error) {
-	id, rest, ok1 := strings.Cut(line, " ")
-	actionField, rest, ok2 := strings.Cut(rest, " ")
-	textField, rest, ok3 := strings.Cut(rest, " ")
-	propField, name, ok4 := strings.Cut(rest, " ")
-	if !ok1 || !ok2 || !ok3 || !ok4 {
-		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path", line)
+func readChangeBytes(scanner *bufio.Scanner, line []byte, keepID bool) (string, fs.PathChange, error) {
+	if bytes.IndexByte(line, 0) >= 0 {
+		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path", string(line))
 	}
-	action, kind, err := parseChangeAction(actionField)
+	idBytes, rest, ok1 := bytes.Cut(line, []byte{' '})
+	actionBytes, rest, ok2 := bytes.Cut(rest, []byte{' '})
+	textBytes, rest, ok3 := bytes.Cut(rest, []byte{' '})
+	propBytes, nameBytes, ok4 := bytes.Cut(rest, []byte{' '})
+	if !ok1 || !ok2 || !ok3 || !ok4 || !validIDTokenBytes(idBytes) {
+		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path", string(line))
+	}
+	action, kind, err := parseChangeActionBytes(actionBytes)
 	if err != nil {
 		return "", fs.PathChange{}, err
 	}
-	mergeinfoField := "false"
-	if !strings.HasPrefix(name, "/") {
-		flag, remainder, ok := strings.Cut(name, " ")
-		if !ok || !validChangeFlag(flag) {
-			return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "mergeinfo flag", line)
+	mergeinfoModified := false
+	if len(nameBytes) == 0 || nameBytes[0] != '/' {
+		flagBytes, remainder, ok := bytes.Cut(nameBytes, []byte{' '})
+		if !ok || !validChangeFlagBytes(flagBytes) {
+			return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "mergeinfo flag", string(line))
 		}
-		mergeinfoField, name = flag, remainder
+		mergeinfoModified = string(flagBytes) == "true"
+		nameBytes = remainder
 	}
-	if !canonicalAbsolutePath(name) || !validChangeFlag(textField) || !validChangeFlag(propField) {
-		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path flags", line)
+	if !validChangeFlagBytes(textBytes) || !validChangeFlagBytes(propBytes) {
+		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path flags", string(line))
 	}
-	change := fs.PathChange{Path: name, Kind: action, NodeKind: kind, TextModified: textField == "true", PropsModified: propField == "true", MergeinfoModified: mergeinfoField == "true", CopyFromRev: svn.InvalidRevnum}
+	name := internCommonPathBytes(nameBytes)
+	if !canonicalAbsolutePath(name) {
+		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path flags", string(line))
+	}
+	var id string
+	if keepID {
+		id = string(idBytes)
+	}
+	change := fs.PathChange{
+		Path:              name,
+		Kind:              action,
+		NodeKind:          kind,
+		TextModified:      string(textBytes) == "true",
+		PropsModified:     string(propBytes) == "true",
+		MergeinfoModified: mergeinfoModified,
+		CopyFromRev:       svn.InvalidRevnum,
+	}
 	if !scanner.Scan() {
 		return "", fs.PathChange{}, svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.Error()+": changed path copyfrom line is missing")
 	}
-	if copyfrom := scanner.Text(); copyfrom != "" {
-		change.CopyFromRev, change.CopyFromPath, err = parseRevisionPath(copyfrom)
+	if copyfrom := scanner.Bytes(); len(copyfrom) != 0 {
+		change.CopyFromRev, change.CopyFromPath, err = readRevisionPathBytes(copyfrom, false, "")
 		if err != nil {
 			return "", fs.PathChange{}, err
 		}
@@ -154,27 +185,35 @@ func readChange(scanner *bufio.Scanner, line string) (string, fs.PathChange, err
 	return id, change, nil
 }
 
-func validChangeFlag(value string) bool {
-	return value == "true" || value == "false"
+func validChangeFlagBytes(value []byte) bool {
+	return string(value) == "true" || string(value) == "false"
 }
 
-func parseChangeAction(value string) (fs.ChangeKind, svn.NodeKind, error) {
-	action, suffix, found := strings.Cut(value, "-")
+func parseChangeActionBytes(value []byte) (fs.ChangeKind, svn.NodeKind, error) {
+	actionBytes, suffixBytes, found := bytes.Cut(value, []byte{'-'})
 	kind := svn.NodeUnknown
 	if found {
-		switch suffix {
+		switch string(suffixBytes) {
 		case "file":
 			kind = svn.NodeFile
 		case "dir":
 			kind = svn.NodeDir
 		default:
-			return "", svn.NodeUnknown, invalidField(svn.ErrFSCorrupt, "changed path kind", suffix)
+			return "", svn.NodeUnknown, invalidField(svn.ErrFSCorrupt, "changed path kind", string(suffixBytes))
 		}
 	}
-	switch change := fs.ChangeKind(action); change {
-	case fs.ChangeAdd, fs.ChangeDelete, fs.ChangeModify, fs.ChangeReplace, fs.ChangeReset:
-		return change, kind, nil
+	switch string(actionBytes) {
+	case string(fs.ChangeAdd):
+		return fs.ChangeAdd, kind, nil
+	case string(fs.ChangeDelete):
+		return fs.ChangeDelete, kind, nil
+	case string(fs.ChangeModify):
+		return fs.ChangeModify, kind, nil
+	case string(fs.ChangeReplace):
+		return fs.ChangeReplace, kind, nil
+	case string(fs.ChangeReset):
+		return fs.ChangeReset, kind, nil
 	default:
-		return "", svn.NodeUnknown, invalidField(svn.ErrFSCorrupt, "change action", action)
+		return "", svn.NodeUnknown, invalidField(svn.ErrFSCorrupt, "change action", string(actionBytes))
 	}
 }
