@@ -996,25 +996,48 @@ func cloneNode(n NodeRevision) NodeRevision {
 // while historical pre-1.2 control bytes (such as '\t', SVN Issue #1954) remain
 // readable and deletable.
 func cleanPath(value string) (string, error) {
-	if strings.IndexByte(value, 0) >= 0 {
+	if strings.IndexByte(value, 0) >= 0 || escapesFSRoot(value) {
 		return "", svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("invalid filesystem path %q", value))
 	}
-	cleaned := path.Clean("/" + strings.TrimPrefix(value, "/"))
-	if cleaned == "/.." || strings.HasPrefix(cleaned, "/../") {
-		return "", svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("invalid filesystem path %q", value))
+	return path.Clean("/" + strings.TrimPrefix(value, "/")), nil
+}
+
+func escapesFSRoot(value string) bool {
+	depth := 0
+	for seg := range strings.SplitSeq(value, "/") {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			depth--
+			if depth < 0 {
+				return true
+			}
+		default:
+			depth++
+		}
 	}
-	return cleaned, nil
+	return false
 }
 
 // cleanValidNewPath enforces Apache Subversion 1.15.0
 // libsvn_fs/fs-loader.c:path_valid on newly created entries and locks,
-// rejecting invalid UTF-8 and ASCII control characters (0x00..0x1f, 0x7f)
-// before path.Clean can collapse segments.
+// rejecting invalid UTF-8, ASCII control characters (0x00..0x1f, 0x7f), and
+// "." / ".." segments before path.Clean can collapse them.
 func cleanValidNewPath(value string) (string, error) {
-	if !utf8.ValidString(value) || hasASCIIControl(value) {
+	if !utf8.ValidString(value) || hasASCIIControl(value) || hasDotSegment(value) {
 		return "", svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("invalid filesystem path %q", value))
 	}
 	return cleanPath(value)
+}
+
+func hasDotSegment(value string) bool {
+	for seg := range strings.SplitSeq(value, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func hasASCIIControl(value string) bool {
