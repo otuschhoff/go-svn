@@ -210,4 +210,33 @@ func TestLowercaseUsernameAndPublicURIZeroAlloc(t *testing.T) {
 	if st2 != http.StatusBadRequest || msg2 != "fallback" {
 		t.Fatalf("refineDAVErrorMessage(REPORT typed-nil) = (%d, %q), want (400, 'fallback')", st2, msg2)
 	}
+
+	// GET/HEAD on nonexistent !svn/rev/<rev> and !svn/bln/<rev> (> youngest)
+	// must return 404 Not Found (matching Apache mod_dav_svn prep_baseline),
+	// whereas existing revisions return 409 Conflict.
+	dir := t.TempDir()
+	revDir := filepath.Join(dir, "revcheck")
+	r, err := repos.Create(t.Context(), revDir, repos.CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	revHandler := &Handler{RootPath: revDir, MountPath: "/revcheck"}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, tc := range []struct {
+			path string
+			want int
+		}{
+			{"/revcheck/!svn/rev/99", http.StatusNotFound},
+			{"/revcheck/!svn/bln/99", http.StatusNotFound},
+			{"/revcheck/!svn/rev/0", http.StatusConflict},
+			{"/revcheck/!svn/bln/0", http.StatusConflict},
+		} {
+			w := httptest.NewRecorder()
+			revHandler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), method, tc.path, nil))
+			if w.Code != tc.want {
+				t.Fatalf("%s %s status = %d, want %d", method, tc.path, w.Code, tc.want)
+			}
+		}
+	}
 }

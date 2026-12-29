@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -210,9 +212,20 @@ func FuzzHTTPDDaemonWire(f *testing.F) {
 	perf := newDaemonFuzzPerf("FuzzHTTPDDaemonWire")
 	perf.registerCleanup(f)
 
+	// Persistent HTTP server used for HEAD inputs so net/http's real wire
+	// framing suppresses handler-written bodies (e.g. http.NotFound on /plain)
+	// rather than tripping false failures on ResponseRecorder bytes.
+	headSrv := httptest.NewServer(handler)
+	f.Cleanup(headSrv.Close)
+	headClient := headSrv.Client()
+	headClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
 	f.Add("OPTIONS", "/svn/basic", "example.org:8080", "Basic YWxpY2U6cGFzc3dvcmQ=", "", "", []byte(`<D:options xmlns:D="DAV:"><D:activity-collection-set/></D:options>`))
 	f.Add("GET", "/svn/basic/tags/", "example.org", "", "", "", []byte{})
 	f.Add("HEAD", "/svn/basic/tags/", "example.org", "", "", "", []byte{})
+	f.Add("HEAD", "/plain", "example.org", "", "", "", []byte{})
 	f.Add("GET", "/mixed/basic/trunk/README.txt", "[::1]:8080", "", "", "", []byte{})
 	f.Add("GET", "/group/basic/tags/", "example.org", "Basic Ym9iOnBhc3N3b3Jk", "", "", []byte{})
 	f.Add("GET", "/any/basic/trunk/README.txt", "example.org", "", "1", "", []byte{})
@@ -233,20 +246,44 @@ func FuzzHTTPDDaemonWire(f *testing.F) {
 		if len(body) > maxFuzzWireBodyBytes {
 			body = body[:maxFuzzWireBodyBytes]
 		}
-		req, ok := buildFuzzDaemonRequest(t, method, rawTarget, hostHdr, authHdr, allowHdr, depthHdr, body)
+		baseOrigin := "http://fuzz.local"
+		if method == http.MethodHead {
+			baseOrigin = headSrv.URL
+		}
+		req, ok := buildFuzzDaemonRequest(t, baseOrigin, method, rawTarget, hostHdr, authHdr, allowHdr, depthHdr, body)
 		if !ok {
 			return
 		}
 
 		t0 := time.Now()
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		var status int
+		var hdr http.Header
+		var respBody []byte
+		if method == http.MethodHead {
+			resp, doErr := headClient.Do(req)
+			if doErr != nil {
+				// Fuzz-mutated Host/header values rejected by net/http's client
+				// serializer before reaching the daemon are not daemon bugs.
+				return
+			}
+			var readErr error
+			respBody, readErr = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				t.Fatalf("HEAD %q wire body read failed: %v", rawTarget, readErr)
+			}
+			status, hdr = resp.StatusCode, resp.Header
+		} else {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			status, hdr, respBody = rec.Code, rec.Header(), rec.Body.Bytes()
+		}
 		iter := perf.record(time.Since(t0))
 		if iter&fuzzTxnSweepMask == 0 {
 			sweepEphemeralRepoDirs(repoDir)
 		}
 
-		assertDaemonFuzzInvariants(t, method, rawTarget, rec, stderrLog.Drain())
+		assertDaemonFuzzInvariants(t, method, rawTarget, status, hdr, respBody, stderrLog.Drain())
 	})
 }
 
@@ -262,7 +299,7 @@ func isFuzzValidToken(s string) bool {
 	return true
 }
 
-func buildFuzzDaemonRequest(t *testing.T, method, rawTarget, hostHdr, authHdr, allowHdr, depthHdr string, body []byte) (*http.Request, bool) {
+func buildFuzzDaemonRequest(t *testing.T, baseOrigin, method, rawTarget, hostHdr, authHdr, allowHdr, depthHdr string, body []byte) (*http.Request, bool) {
 	if !strings.HasPrefix(rawTarget, "/") {
 		rawTarget = "/" + rawTarget
 	}
@@ -270,11 +307,13 @@ func buildFuzzDaemonRequest(t *testing.T, method, rawTarget, hostHdr, authHdr, a
 		u := &url.URL{Path: rawTarget}
 		rawTarget = u.EscapedPath()
 	}
-	req, err := http.NewRequestWithContext(t.Context(), method, "http://fuzz.local"+rawTarget, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(t.Context(), method, baseOrigin+rawTarget, bytes.NewReader(body))
 	if err != nil {
 		return nil, false
 	}
-	req.Host = hostHdr
+	if hostHdr != "" {
+		req.Host = hostHdr
+	}
 	if authHdr != "" {
 		if first, second, multi := strings.Cut(authHdr, "\n"); multi {
 			req.Header.Add("Authorization", strings.TrimRight(first, "\r"))
@@ -292,49 +331,54 @@ func buildFuzzDaemonRequest(t *testing.T, method, rawTarget, hostHdr, authHdr, a
 	return req, true
 }
 
-func assertDaemonFuzzInvariants(t *testing.T, method, rawTarget string, rec *httptest.ResponseRecorder, logs string) {
+func assertDaemonFuzzInvariants(t *testing.T, method, rawTarget string, status int, hdr http.Header, respBody []byte, logs string) {
 	t.Helper()
 	// Invariant 1 & 2: Never panic and never emit 500 Internal Server Error.
-	if strings.Contains(logs, "request panic") {
+	if strings.Contains(logs, "request panic") || strings.Contains(logs, "stream panic") {
 		t.Fatalf("%s %q triggered daemon panic: %s", method, rawTarget, logs)
 	}
-	if rec.Code == http.StatusInternalServerError {
-		t.Fatalf("%s %q returned 500: %s", method, rawTarget, rec.Body.String())
+	if status == http.StatusInternalServerError {
+		t.Fatalf("%s %q returned 500: %s", method, rawTarget, string(respBody))
 	}
-	// Invariant 3: HEAD responses must carry an empty body.
-	if method == http.MethodHead && rec.Body.Len() != 0 {
-		t.Fatalf("HEAD %q returned %d-byte body (status=%d): %q", rawTarget, rec.Body.Len(), rec.Code, rec.Body.String())
+	// Invariant 3: HEAD responses must carry an empty body on the wire.
+	if method == http.MethodHead && len(respBody) != 0 {
+		t.Fatalf("HEAD %q returned %d-byte body (status=%d): %q", rawTarget, len(respBody), status, string(respBody))
 	}
 	// Invariant 4: 401 responses must advertise WWW-Authenticate and never leak a 403 body.
-	if rec.Code == http.StatusUnauthorized {
-		if rec.Header().Get("WWW-Authenticate") == "" {
+	if status == http.StatusUnauthorized {
+		if hdr.Get("WWW-Authenticate") == "" {
 			t.Fatalf("%s %q returned 401 without WWW-Authenticate header", method, rawTarget)
 		}
-		if strings.Contains(rec.Body.String(), "403 Forbidden") {
-			t.Fatalf("%s %q returned 401 with mismatched 403 HTML body: %q", method, rawTarget, rec.Body.String())
+		if bytes.Contains(respBody, []byte("403 Forbidden")) {
+			t.Fatalf("%s %q returned 401 with mismatched 403 HTML body: %q", method, rawTarget, string(respBody))
 		}
 	}
 	// Invariant 5: Redirects must never emit protocol-relative // or unparseable Location URLs.
-	if rec.Code >= 300 && rec.Code < 400 && rec.Code != http.StatusNotModified {
-		loc := rec.Header().Get("Location")
+	if status >= 300 && status < 400 && status != http.StatusNotModified {
+		loc := hdr.Get("Location")
 		if loc == "" || strings.HasPrefix(loc, "//") {
-			t.Fatalf("%s %q status=%d unsafe Location=%q", method, rawTarget, rec.Code, loc)
+			t.Fatalf("%s %q status=%d unsafe Location=%q", method, rawTarget, status, loc)
 		}
 		if _, err := url.Parse(loc); err != nil {
-			t.Fatalf("%s %q status=%d invalid Location=%q: %v", method, rawTarget, rec.Code, loc, err)
+			t.Fatalf("%s %q status=%d invalid Location=%q: %v", method, rawTarget, status, loc, err)
 		}
 	}
-	// Invariant 6: Sanitized daemon logs must never contain raw control bytes or plaintext passwords.
+	// Invariant 6: Sanitized daemon logs must never contain raw control bytes or credentials.
 	for i := range len(logs) {
 		b := logs[i]
 		if (b < ' ' && b != '\n') || b == 0x7f {
 			t.Fatalf("unsanitized control byte 0x%02x in daemon log: %q", b, logs)
 		}
 	}
-	if strings.Contains(logs, "password") && strings.Contains(logs, "YWxpY2U6cGFzc3dvcmQ=") {
+	if strings.Contains(logs, "password") || strings.Contains(logs, "YWxpY2U6cGFzc3dvcmQ=") || strings.Contains(logs, "Ym9iOnBhc3N3b3Jk") {
 		t.Fatalf("daemon log leaked credentials: %q", logs)
 	}
 }
+
+const (
+	fuzzRepoPlaceholder  = "__REPOS__"
+	fuzzGroupPlaceholder = "__GROUPS__"
+)
 
 // FuzzHTTPDConfigAndAuthFiles fuzzes Apache AuthGroupFile documents, htpasswd
 // entries, and --locations JSON files alongside live request evaluation to
@@ -360,10 +404,10 @@ func FuzzHTTPDConfigAndAuthFiles(f *testing.F) {
 	perf := newDaemonFuzzPerf("FuzzHTTPDConfigAndAuthFiles")
 	perf.registerCleanup(f)
 
-	pSlash := filepath.ToSlash(repoParent)
-	gSlash := filepath.ToSlash(groupPath)
+	// Use portable placeholders in corpus entries and resolve them to each
+	// worker's local fixture paths inside the callback.
 	f.Add(
-		[]byte(`{"Locations":[{"Prefix":"/pub","Parent":"`+pSlash+`","Mode":"mixed"},{"Prefix":"/grp","Parent":"`+pSlash+`","Mode":"group","GroupFile":"`+gSlash+`","Group":"devs"}],"Redirects":[{"From":"/old/","To":"/pub/","Status":301}]}`),
+		[]byte(`{"Locations":[{"Prefix":"/pub","Parent":"`+fuzzRepoPlaceholder+`","Mode":"mixed"},{"Prefix":"/grp","Parent":"`+fuzzRepoPlaceholder+`","Mode":"group","GroupFile":"`+fuzzGroupPlaceholder+`","Group":"devs"}],"Redirects":[{"From":"/old/","To":"/pub/","Status":301}]}`),
 		[]byte("# group file\ndevs: \"alice\" \\\n  'bob'\n"),
 		[]byte("alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\nbob:$apr1$salt1234$k8N2yX1qO4mR9zP0vB5cD/\n"),
 		"alice", "password", "/grp/r",
@@ -374,6 +418,11 @@ func FuzzHTTPDConfigAndAuthFiles(f *testing.F) {
 		[]byte(":bad\x00line\n"),
 		"", "", "/plain",
 	)
+
+	pSlash := filepath.ToSlash(repoParent)
+	gSlash := filepath.ToSlash(groupPath)
+	logBuf := &lockedLogBuffer{}
+	logger := slog.New(slog.NewTextHandler(logBuf, nil))
 
 	f.Fuzz(func(t *testing.T, locJSON, groupBytes, htpasswdBytes []byte, user, pass, reqPath string) {
 		if len(locJSON) > maxFuzzConfigFileBytes {
@@ -409,10 +458,12 @@ func FuzzHTTPDConfigAndAuthFiles(f *testing.F) {
 		_ = wrapSafeVerifier(verify)(user, pass)
 
 		// 3. --locations JSON + live request dispatch when configuration is valid.
+		resolvedLocJSON := bytes.ReplaceAll(locJSON, []byte(fuzzRepoPlaceholder), []byte(pSlash))
+		resolvedLocJSON = bytes.ReplaceAll(resolvedLocJSON, []byte(fuzzGroupPlaceholder), []byte(gSlash))
 		if err := os.WriteFile(groupPath, groupBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(locPath, locJSON, 0o600); err != nil {
+		if err := os.WriteFile(locPath, resolvedLocJSON, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		mux := http.NewServeMux()
@@ -420,7 +471,7 @@ func FuzzHTTPDConfigAndAuthFiles(f *testing.F) {
 		mount := func(prefix string, next http.Handler) error {
 			return mountUniquePrefix(mux, seen, prefix, next)
 		}
-		h, err := configureWithVerifier(locPath, dav.Handler{AuthzFile: authzFile, MaxRequestSize: maxFuzzWireBodyBytes}, string(htpasswdBytes), verify, mount, mux)
+		h, err := configureWithVerifier(locPath, dav.Handler{AuthzFile: authzFile, MaxRequestSize: maxFuzzWireBodyBytes, Logger: logger}, string(htpasswdBytes), verify, mount, mux)
 		if err != nil {
 			return
 		}
@@ -436,7 +487,14 @@ func FuzzHTTPDConfigAndAuthFiles(f *testing.F) {
 			req.SetBasicAuth(user, pass)
 		}
 		rec := httptest.NewRecorder()
-		recoverMiddleware(nil, h).ServeHTTP(rec, req)
+		recoverMiddleware(logger, h).ServeHTTP(rec, req)
+		logs := logBuf.Drain()
+		if strings.Contains(logs, "request panic") || strings.Contains(logs, "stream panic") {
+			t.Fatalf("config fuzz dispatch triggered recovered panic: %s", logs)
+		}
+		if rec.Code == http.StatusInternalServerError {
+			t.Fatalf("config fuzz dispatch returned 500: body=%q logs=%q", rec.Body.String(), logs)
+		}
 	})
 }
 

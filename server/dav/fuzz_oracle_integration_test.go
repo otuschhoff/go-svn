@@ -82,8 +82,15 @@ func startPersistentFuzzOracle(tb testing.TB, label string, disableV2 bool) *per
 		goBase:     goSrv.URL,
 		user:       user,
 		pass:       pass,
-		client:     &http.Client{Transport: tr},
-		perf:       perf,
+		client: &http.Client{
+			Transport: tr,
+			// Compare the initial wire response (matching the emitted curl
+			// reproducer) rather than silently hiding 301 vs 200 divergences.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		perf: perf,
 	}
 }
 
@@ -226,7 +233,10 @@ func (o *persistentFuzzOracle) runHTTPv2MutationPlan(tb testing.TB, repoName str
 				tb.Fatalf("%s %s%s: %v", method, baseURL, path, err)
 			}
 			defer func() { _ = resp.Body.Close() }()
-			raw, _ := io.ReadAll(resp.Body)
+			raw, readErr := io.ReadAll(resp.Body)
+			if readErr != nil {
+				tb.Fatalf("read %s %s%s body: %v", method, baseURL, path, readErr)
+			}
 			return resp.StatusCode, resp.Header, raw
 		}
 

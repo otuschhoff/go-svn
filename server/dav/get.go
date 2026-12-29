@@ -545,7 +545,16 @@ func skipEntityTagElement(candidate string) (string, bool) {
 // repos.c: set_headers, deliver and deliver_directory.
 func (q *request) get() error {
 	switch q.kind {
-	case "me", "vcc", "rev", "bln":
+	case "rev", "bln":
+		// mod_dav_svn/repos.c:prep_baseline sets exists=FALSE when rev > youngest,
+		// causing mod_dav's dav_method_get to answer 404 Not Found; existing
+		// baseline/rev resources cannot be delivered and answer 409 Conflict.
+		if q.rev > q.youngest {
+			return httpError(http.StatusNotFound)
+		}
+		q.w.WriteHeader(http.StatusConflict)
+		return nil
+	case "me", "vcc":
 		q.w.WriteHeader(http.StatusConflict)
 		return nil
 	}
