@@ -2,6 +2,7 @@ package cmdlineharness
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net"
 	"os"
@@ -354,5 +355,34 @@ func TestLockedBufferConcurrentWriteAndSnapshot(t *testing.T) {
 	wg.Wait()
 	if got := strings.Count(buf.String(), "daemon log line\n"); got != 800 {
 		t.Fatalf("lockedBuffer line count = %d, want 800", got)
+	}
+}
+
+func TestRunSingleSuiteCancellationKillsProcessTreeAndBoundsPipes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX background child holding inherited pipe")
+	}
+	workDir := t.TempDir()
+	hangPy := filepath.Join(workDir, "hang-tree.sh")
+	// Spawn a background descendant holding stdout/stderr open and sleeping 60s;
+	// process-group SIGKILL + WaitDelay must return promptly on cancellation.
+	script := "#!/bin/sh\n(sleep 60) &\nsleep 60\n"
+	if err := os.WriteFile(hangPy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+
+	t0 := time.Now()
+	metric, _ := runSingleSuite(ctx, RunConfig{
+		CmdlineDir: workDir,
+		PythonBin:  hangPy,
+	}, "http://127.0.0.1:18080", "basic_tests.py")
+	elapsed := time.Since(t0)
+	if metric.OK() {
+		t.Fatalf("expected canceled suite to report non-OK metric: %+v", metric)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("runSingleSuite hung on child pipes after cancel: %s", elapsed)
 	}
 }

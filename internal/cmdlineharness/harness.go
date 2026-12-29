@@ -32,6 +32,7 @@ const (
 	readinessTimeout    = 10 * time.Second
 	readinessPoll       = 100 * time.Millisecond
 	shutdownWait        = 5 * time.Second
+	suiteWaitDelay      = 2 * time.Second
 )
 
 // DefaultHTTPDSuites returns the verified Apache Subversion 1.15.0 cmdline test
@@ -756,6 +757,8 @@ func spawnDaemon(parent context.Context, bin string, args ...string) (*runningDa
 	procCtx, cancel := context.WithCancel(parent)
 	d := &runningDaemon{cancel: cancel, done: make(chan struct{})}
 	cmd := exec.CommandContext(procCtx, bin, args...) //nolint:gosec // launches explicit target server binary
+	configureProcessGroupCleanup(cmd)
+	cmd.WaitDelay = suiteWaitDelay
 	cmd.Stdout = &d.logBuf
 	cmd.Stderr = &d.logBuf
 	if err := cmd.Start(); err != nil {
@@ -824,6 +827,8 @@ func runSingleSuite(ctx context.Context, cfg RunConfig, baseURL, suite string) (
 	args := BuildSuiteArgs(suite, baseURL, cfg.SVNBinDir, cfg.HTTPDVersion)
 	cmd := exec.CommandContext(ctx, cfg.PythonBin, args...) //nolint:gosec // invokes python3 on upstream test script
 	cmd.Dir = cfg.CmdlineDir
+	configureProcessGroupCleanup(cmd)
+	cmd.WaitDelay = suiteWaitDelay
 	t0 := time.Now()
 	out, err := cmd.CombinedOutput()
 	dur := time.Since(t0)
