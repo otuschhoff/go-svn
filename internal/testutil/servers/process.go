@@ -6,10 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/otuschhoff/go-svn/internal/testutil"
 )
 
 const (
@@ -18,7 +23,8 @@ const (
 	processStopGrace      = 750 * time.Millisecond
 	processKillWait       = 5 * time.Second
 	processPollInterval   = 10 * time.Millisecond
-	tcpPollInterval       = 25 * time.Millisecond
+	minTCPPollInterval    = time.Millisecond
+	maxTCPPollInterval    = 25 * time.Millisecond
 )
 
 type process struct {
@@ -89,14 +95,23 @@ func (p *process) stop() error {
 	return p.stopErr
 }
 
+func nextTCPPollDelay(cur time.Duration) time.Duration {
+	if cur <= 0 {
+		return minTCPPollInterval
+	}
+	return min(cur*2, maxTCPPollInterval)
+}
+
 func (p *process) waitForTCP(address string, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = defaultStartupTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	ticker := time.NewTicker(tcpPollInterval)
-	defer ticker.Stop()
+
+	delay := minTCPPollInterval
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 
 	for {
 		connection, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
@@ -104,6 +119,8 @@ func (p *process) waitForTCP(address string, timeout time.Duration) error {
 			_ = connection.Close()
 			return nil
 		}
+		timer.Reset(delay)
+		delay = nextTCPPollDelay(delay)
 		select {
 		case <-p.done:
 			p.mu.Lock()
@@ -115,9 +132,34 @@ func (p *process) waitForTCP(address string, timeout time.Duration) error {
 			return fmt.Errorf("process exited before listening: %w; output: %s", processErr, p.output.String())
 		case <-ctx.Done():
 			return fmt.Errorf("wait for %s: %w; output: %s", address, ctx.Err(), p.output.String())
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
+}
+
+// buildDaemonBinary compiles pkgPath with CGO_ENABLED=0 into t.TempDir() and
+// runs a one-shot "--version" check so OS code-signing caches (such as macOS
+// amfid CDHash validation on newly linked Mach-O binaries) are warm before
+// Daemon:Startup latency is measured against pre-installed reference binaries.
+func buildDaemonBinary(t testing.TB, pkgPath, exeBase string) string {
+	t.Helper()
+	goBin := testutil.RequireTool(t, "go", "GOSVN_GO")
+	root := locateModuleRoot(t)
+	exe := exeBase
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	outPath := filepath.Join(t.TempDir(), exe)
+	cmd := exec.CommandContext(t.Context(), goBin, "build", "-o", outPath, pkgPath) //nolint:gosec // test helper compiles local package
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build %s: %v\n%s", exeBase, err, out)
+	}
+	if out, err := exec.CommandContext(t.Context(), outPath, "--version").CombinedOutput(); err != nil { //nolint:gosec // warms freshly built test binary
+		t.Fatalf("verify %s --version: %v\n%s", exeBase, err, out)
+	}
+	return outPath
 }
 
 func reserveAddress(host string) (string, string, error) {

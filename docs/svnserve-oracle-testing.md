@@ -113,6 +113,13 @@ special cases.
   character inside `SVN_SSH`; `servers.WriteSvnserveTunnelScript` normalizes
   Windows script paths to `/` (`filepath.ToSlash`) so `svn+ssh://` interop tests
   run identically on Windows, Linux, and macOS.
+- **Sub-millisecond exponential readiness polling & pre-warmed code-signing cache:**
+  `servers.BuildGosvnserveBinary` (and `BuildGosvnHTTPDBinary`) executes a
+  one-shot `--version` probe during build setup so OS binary verification
+  caches (such as macOS `amfid` CDHash hashing on freshly linked Mach-O
+  binaries) do not skew `Daemon:Startup` measurements against pre-installed
+  Apache binaries, and `waitForTCP` polls with `1ms..25ms` exponential backoff
+  rather than a fixed `25ms` sleep floor.
 - **Verbatim `svn:author` preservation in `Repository.Dirent`:** Matching
   `svn_repos_stat` (`libsvn_repos/fs-wrap.c`), `repos.Repository.Dirent`
   populates `Dirent.LastAuthor` verbatim from `svn:author` without trimming

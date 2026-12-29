@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -161,22 +160,11 @@ type DualHTTPDDaemons struct {
 
 // BuildGosvnHTTPDBinary compiles ./cmd/gosvn-httpd with CGO_ENABLED=0 into a
 // temporary executable for subprocess E2E conformance tests.
+// BuildGosvnHTTPDBinary compiles ./cmd/gosvn-httpd with CGO_ENABLED=0 into a
+// temporary executable for subprocess E2E conformance tests.
 func BuildGosvnHTTPDBinary(t testing.TB) string {
 	t.Helper()
-	goBin := testutil.RequireTool(t, "go", "GOSVN_GO")
-	root := locateModuleRoot(t)
-	exe := "gosvn-httpd"
-	if runtime.GOOS == "windows" {
-		exe += ".exe"
-	}
-	outPath := filepath.Join(t.TempDir(), exe)
-	cmd := exec.CommandContext(t.Context(), goBin, "build", "-o", outPath, "./cmd/gosvn-httpd") //nolint:gosec // test helper compiles local package
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build gosvn-httpd: %v\n%s", err, out)
-	}
-	return outPath
+	return buildDaemonBinary(t, "./cmd/gosvn-httpd", "gosvn-httpd")
 }
 
 func locateModuleRoot(t testing.TB) string {

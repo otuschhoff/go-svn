@@ -95,20 +95,7 @@ type DualSvnserveDaemons struct {
 // temporary executable for subprocess E2E conformance tests.
 func BuildGosvnserveBinary(t testing.TB) string {
 	t.Helper()
-	goBin := testutil.RequireTool(t, "go", "GOSVN_GO")
-	root := locateModuleRoot(t)
-	exe := "gosvnserve"
-	if runtime.GOOS == "windows" {
-		exe += ".exe"
-	}
-	outPath := filepath.Join(t.TempDir(), exe)
-	cmd := exec.CommandContext(t.Context(), goBin, "build", "-o", outPath, "./cmd/gosvnserve") //nolint:gosec // test helper compiles local package
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build gosvnserve: %v\n%s", err, out)
-	}
-	return outPath
+	return buildDaemonBinary(t, "./cmd/gosvnserve", "gosvnserve")
 }
 
 // WriteSvnserveTunnelScript writes an executable SVN_SSH tunnel helper that
