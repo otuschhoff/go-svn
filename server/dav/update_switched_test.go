@@ -372,10 +372,10 @@ func TestHTTPv1SwitchedTargetSVNCLIConformance(t *testing.T) {
 
 	wc1 := filepath.Join(t.TempDir(), "wc1")
 	runSVN("co", url, wc1)
-	if err := os.MkdirAll(filepath.Join(wc1, "A", "B", "E"), 0o750); err != nil {
+	if err = os.MkdirAll(filepath.Join(wc1, "A", "B", "E"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(wc1, "A", "D", "G"), 0o750); err != nil {
+	if err = os.MkdirAll(filepath.Join(wc1, "A", "D", "G"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	filesR1 := map[string]string{
@@ -384,7 +384,7 @@ func TestHTTPv1SwitchedTargetSVNCLIConformance(t *testing.T) {
 		filepath.Join(wc1, "A", "D", "G", "pi"): "This is the file 'pi'.\n",
 	}
 	for p, content := range filesR1 {
-		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		if err = os.WriteFile(p, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -396,28 +396,34 @@ func TestHTTPv1SwitchedTargetSVNCLIConformance(t *testing.T) {
 	runSVN("switch", "--ignore-ancestry", url+"/A/D/gamma", filepath.Join(wc2, "iota"))
 	runSVN("switch", "--ignore-ancestry", url+"/A/D/G", filepath.Join(wc2, "A", "B"))
 
-	if err := os.WriteFile(filepath.Join(wc1, "A", "D", "gamma"), []byte("Gamma updated in r2.\n"), 0o600); err != nil {
+	if err = os.WriteFile(filepath.Join(wc1, "A", "D", "gamma"), []byte("Gamma updated in r2.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(wc1, "A", "D", "G", "pi"), []byte("Pi updated in r2.\n"), 0o600); err != nil {
+	if err = os.WriteFile(filepath.Join(wc1, "A", "D", "G", "pi"), []byte("Pi updated in r2.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runSVN("ci", "-m", "r2", wc1)
 
+	wc2Root, err := os.OpenRoot(wc2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = wc2Root.Close() })
+
 	// Reproduce switch_tests.py #5: forward update of switched dir + switched file to HEAD over HTTPv1.
 	runSVN("up", filepath.Join(wc2, "A", "B"), filepath.Join(wc2, "iota"))
-	gotIota, err := os.ReadFile(filepath.Join(wc2, "iota"))
+	gotIota, err := wc2Root.ReadFile("iota")
 	if err != nil || string(gotIota) != "Gamma updated in r2.\n" {
 		t.Fatalf("wc2/iota after r2 up = (%q, %v), want %q", gotIota, err, "Gamma updated in r2.\n")
 	}
-	gotPi, err := os.ReadFile(filepath.Join(wc2, "A", "B", "pi"))
+	gotPi, err := wc2Root.ReadFile(filepath.Join("A", "B", "pi"))
 	if err != nil || string(gotPi) != "Pi updated in r2.\n" {
 		t.Fatalf("wc2/A/B/pi after r2 up = (%q, %v), want %q", gotPi, err, "Pi updated in r2.\n")
 	}
 
 	// Reproduce switch_tests.py #6: reverse update of switched dir + switched file back to r1 over HTTPv1.
 	runSVN("up", "-r", "1", filepath.Join(wc2, "A", "B"), filepath.Join(wc2, "iota"))
-	gotIota, err = os.ReadFile(filepath.Join(wc2, "iota"))
+	gotIota, err = wc2Root.ReadFile("iota")
 	if err != nil || string(gotIota) != "This is the file 'gamma'.\n" {
 		t.Fatalf("wc2/iota after -r1 up = (%q, %v), want %q", gotIota, err, "This is the file 'gamma'.\n")
 	}
