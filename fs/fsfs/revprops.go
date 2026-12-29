@@ -287,8 +287,43 @@ func (filesystem *FS) revpropManifestOffset(manifest []string, old string, start
 // ratio would exceed maxExpansion (decodePackedString's limit) are stored
 // uncompressed so roundtrip reads never fail and len(payload) == origLen
 // remains unambiguous.
+const (
+	maxPooledRevpropBufCap    = 256 << 10
+	revpropHeaderDigitsPerInt = 12
+)
+
+//nolint:gochecknoglobals // process-wide sync.Pool reusing temporary packed-revprop buffers
+var revpropBufPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
+
+func acquireRevpropBuf(capHint int) *bytes.Buffer {
+	buf, ok := revpropBufPool.Get().(*bytes.Buffer)
+	if !ok || buf == nil {
+		buf = new(bytes.Buffer)
+	}
+	buf.Reset()
+	if capHint > 0 && capHint <= maxPooledRevpropBufCap {
+		buf.Grow(capHint)
+	}
+	return buf
+}
+
+func releaseRevpropBuf(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > maxPooledRevpropBufCap {
+		return
+	}
+	buf.Reset()
+	revpropBufPool.Put(buf)
+}
+
 func encodeRevpropPack(start int64, values [][]byte, compress bool, maxExpansion uint64) ([]byte, error) {
-	var result bytes.Buffer
+	rawHint := (len(values) + 3) * revpropHeaderDigitsPerInt
+	for _, v := range values {
+		rawHint += len(v)
+	}
+	result := acquireRevpropBuf(rawHint)
+	defer releaseRevpropBuf(result)
 	result.Write(strconv.AppendInt(result.AvailableBuffer(), start, 10))
 	result.WriteByte('\n')
 	result.Write(strconv.AppendInt(result.AvailableBuffer(), int64(len(values)), 10))
@@ -304,45 +339,48 @@ func encodeRevpropPack(start int64, values [][]byte, compress bool, maxExpansion
 	data := result.Bytes()
 	prefix := encodePackedUint(uint64(len(data)))
 	if compress && len(data) >= minCompressedRevpropBytes && maxExpansion > 0 {
-		compressed, err := deflatePackedRevprops(data)
-		if err != nil {
+		compressedBuf := acquireRevpropBuf(len(data)/2 + 64)
+		defer releaseRevpropBuf(compressedBuf)
+		if err := deflatePackedRevpropsInto(compressedBuf, data); err != nil {
 			return nil, err
 		}
+		compressed := compressedBuf.Bytes()
 		encodedLen := uint64(len(prefix)) + uint64(len(compressed))
 		if len(compressed) < len(data) && (uint64(len(data))-1)/maxExpansion < encodedLen {
-			out := make([]byte, 0, len(prefix)+len(compressed))
-			out = append(out, prefix...)
-			return append(out, compressed...), nil
+			out := make([]byte, len(prefix)+len(compressed))
+			copy(out, prefix)
+			copy(out[len(prefix):], compressed)
+			return out, nil
 		}
 	}
-	out := make([]byte, 0, len(prefix)+len(data))
-	out = append(out, prefix...)
-	return append(out, data...), nil
+	out := make([]byte, len(prefix)+len(data))
+	copy(out, prefix)
+	copy(out[len(prefix):], data)
+	return out, nil
 }
 
-func deflatePackedRevprops(data []byte) ([]byte, error) {
-	var compressed bytes.Buffer
+func deflatePackedRevpropsInto(dst *bytes.Buffer, data []byte) error {
 	zw, ok := revpropZlibWriterPool.Get().(*zlib.Writer)
 	if !ok || zw == nil {
 		var err error
-		zw, err = zlib.NewWriterLevel(&compressed, defaultZlibLevel)
+		zw, err = zlib.NewWriterLevel(dst, defaultZlibLevel)
 		if err != nil {
-			return nil, fmt.Errorf("create packed revprop compressor: %w", err)
+			return fmt.Errorf("create packed revprop compressor: %w", err)
 		}
 	} else {
-		zw.Reset(&compressed)
+		zw.Reset(dst)
 	}
 	_, writeErr := zw.Write(data)
 	closeErr := zw.Close()
 	zw.Reset(io.Discard)
 	revpropZlibWriterPool.Put(zw)
 	if writeErr != nil {
-		return nil, fmt.Errorf("compress packed revprops: %w", writeErr)
+		return fmt.Errorf("compress packed revprops: %w", writeErr)
 	}
 	if closeErr != nil {
-		return nil, fmt.Errorf("finish packed revprop compression: %w", closeErr)
+		return fmt.Errorf("finish packed revprop compression: %w", closeErr)
 	}
-	return compressed.Bytes(), nil
+	return nil
 }
 
 func encodePackedUint(value uint64) []byte {

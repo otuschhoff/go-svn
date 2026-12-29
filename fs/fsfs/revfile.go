@@ -823,12 +823,27 @@ func parseLogicalFooter(data []byte) (logicalFooter, error) {
 
 func checkMD5(reader io.Reader, want, name string) error {
 	digest := md5.New()
-	if _, err := io.Copy(digest, reader); err != nil {
+	bufPtr, ok := fnvChecksumBufferPool.Get().(*[fnvChecksumChunkSize]byte)
+	if !ok || bufPtr == nil {
+		bufPtr = new([fnvChecksumChunkSize]byte)
+	}
+	_, err := io.CopyBuffer(digest, reader, bufPtr[:])
+	fnvChecksumBufferPool.Put(bufPtr)
+	if err != nil {
 		return err
 	}
 	var sum [md5.Size]byte
+	return verifyMD5Digest(digest.Sum(sum[:0]), want, name)
+}
+
+func checkMD5Bytes(data []byte, want, name string) error {
+	sum := md5.Sum(data)
+	return verifyMD5Digest(sum[:], want, name)
+}
+
+func verifyMD5Digest(sum []byte, want, name string) error {
 	var got [md5.Size * 2]byte
-	hex.Encode(got[:], digest.Sum(sum[:0]))
+	hex.Encode(got[:], sum)
 	if !strings.EqualFold(string(got[:]), want) {
 		return svn.NewError(svn.ErrFSCorrupt, name+" checksum mismatch")
 	}

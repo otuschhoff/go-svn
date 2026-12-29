@@ -41,6 +41,13 @@ func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*R
 	if revision < 0 || revision > youngest {
 		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
+	return filesystem.revisionRootChecked(ctx, revision)
+}
+
+func (filesystem *FS) revisionRootChecked(ctx context.Context, revision svn.Revnum) (*Root, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	file, err := filesystem.openRevision(ctx, revision)
 	if err != nil {
 		return nil, err
@@ -58,18 +65,63 @@ func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*R
 	if offset < 0 || offset >= file.size {
 		return nil, corruptIndex("invalid root node offset")
 	}
-	data, err := file.recordData(ctx, offset)
+	node, err := filesystem.readRootNodeAt(ctx, file, offset, revision)
 	if err != nil {
 		return nil, err
-	}
-	node, err := parseNodeRevision(data)
-	if err != nil {
-		return nil, err
-	}
-	if node.Kind != svn.NodeDir || node.ID.Revision != revision {
-		return nil, corruptIndex("revision root is invalid")
 	}
 	return &Root{filesystem: filesystem, revision: revision, root: node}, nil
+}
+
+func (filesystem *FS) readRootNodeAt(ctx context.Context, file *revisionFile, offset int64, revision svn.Revnum) (NodeRevision, error) {
+	if file.index == nil {
+		data, err := file.recordData(ctx, offset)
+		if err != nil {
+			return NodeRevision{}, err
+		}
+		node, err := parseNodeRevision(data)
+		if err != nil {
+			return NodeRevision{}, err
+		}
+		if node.Kind != svn.NodeDir || node.ID.Revision != revision {
+			return NodeRevision{}, corruptIndex("revision root is invalid")
+		}
+		return node, nil
+	}
+	key := pageKey{file.index.generation, offset}
+	if cached, ok := filesystem.nodes.get(key); ok && cached.Kind == svn.NodeDir && cached.ID.Revision == revision {
+		return cloneNode(cached), nil
+	}
+	node, err := filesystem.nodes.getOrLoad(ctx, key, func(loadCtx context.Context) (NodeRevision, int, error) {
+		data, readErr := file.recordData(loadCtx, offset)
+		if readErr != nil {
+			return NodeRevision{}, 0, readErr
+		}
+		parsed, parseErr := parseNodeRevision(data)
+		if parseErr != nil {
+			return NodeRevision{}, 0, parseErr
+		}
+		if parsed.Kind != svn.NodeDir || parsed.ID.Revision != revision {
+			return NodeRevision{}, 0, corruptIndex("revision root is invalid")
+		}
+		return parsed, nodeRevCacheBaseCost + len(data), nil
+	})
+	if err != nil {
+		return NodeRevision{}, err
+	}
+	if node.Kind != svn.NodeDir || node.ID.Revision != revision {
+		return NodeRevision{}, corruptIndex("revision root is invalid")
+	}
+	return cloneNode(node), nil
+}
+
+func (root *Root) ancestorRoot(ctx context.Context, revision svn.Revnum) (*Root, error) {
+	if revision == root.revision {
+		return root, nil
+	}
+	if revision >= 0 && revision < root.revision {
+		return root.filesystem.revisionRootChecked(ctx, revision)
+	}
+	return root.filesystem.revisionRoot(ctx, revision)
 }
 
 // Revision returns the revision number of this snapshot.

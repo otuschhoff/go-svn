@@ -24,10 +24,11 @@ import (
 )
 
 const (
-	propEntryCacheCost       = 96
-	nodeRevCacheBaseCost     = 640
-	maxCachedFulltextBytes   = 128 << 10
-	maxFulltextBudgetDivisor = 8
+	propEntryCacheCost             = 96
+	nodeRevCacheBaseCost           = 640
+	maxCachedFulltextBytes         = 128 << 10
+	maxFulltextBudgetDivisor       = 8
+	maxInitialHistoryCap     int64 = 256
 )
 
 // CheckPath returns the node kind, or svn.NodeNone if the path is absent.
@@ -222,7 +223,7 @@ func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.Ch
 		value = node.Text.SHA1
 	case svn.ChecksumFNV1a32:
 	}
-	if value != "" {
+	if value != "" && !isAllZeroDigest(value) {
 		checksum, parseErr := svn.ParseChecksumHex(kind, value)
 		return &checksum, parseErr
 	}
@@ -235,6 +236,18 @@ func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.Ch
 	}
 	checksum := svn.Checksum{Kind: kind, Digest: digest.Sum(nil)}
 	return &checksum, nil
+}
+
+func isAllZeroDigest(hexDigest string) bool {
+	if hexDigest == "" {
+		return false
+	}
+	for i := range len(hexDigest) {
+		if hexDigest[i] != '0' {
+			return false
+		}
+	}
+	return true
 }
 
 func checksumHash(kind svn.ChecksumKind) (hash.Hash, error) {
@@ -272,7 +285,7 @@ func (root *Root) PathsChanged(ctx context.Context) (map[string]fsapi.PathChange
 		if change.Kind == fsapi.ChangeDelete {
 			var rev svn.Revnum
 			rev, checkPath = root.deletedPathSource(name, changes)
-			checkRoot, err = root.filesystem.revisionRoot(ctx, rev)
+			checkRoot, err = root.ancestorRoot(ctx, rev)
 			if err != nil {
 				return nil, err
 			}
@@ -394,36 +407,69 @@ func (root *Root) ClosestCopy(ctx context.Context, nodePath string) (string, svn
 	if err != nil {
 		return "", svn.InvalidRevnum, err
 	}
-	var nodeID string
+	_, closestPath, closestRev, err := root.walkClosestCopy(ctx, cleaned, nodePath)
+	return closestPath, closestRev, err
+}
+
+// walkClosestCopy resolves cleaned in a single O(depth) top-down walk while
+// tracking the youngest ancestor copyroot (instead of walking from "/" once
+// per ancestor depth).
+func (root *Root) walkClosestCopy(ctx context.Context, cleaned, rawPath string) (NodeRevision, string, svn.Revnum, error) {
+	if err := ctx.Err(); err != nil {
+		return NodeRevision{}, "", svn.InvalidRevnum, err
+	}
+	node := root.root
 	closestPath := ""
 	closestRevision := svn.InvalidRevnum
-	for current := cleaned; ; current = path.Dir(current) {
-		node, nodeErr := root.nodeAt(ctx, current)
-		if nodeErr != nil {
-			return "", svn.InvalidRevnum, nodeErr
+	if node.CopyRootRev > closestRevision && node.CopyRootRev > 0 {
+		closestPath, closestRevision = node.CopyRootPath, node.CopyRootRev
+	}
+	if cleaned != "/" {
+		var err error
+		node, closestPath, closestRevision, err = root.descendClosestCopy(ctx, node, cleaned, rawPath, closestPath, closestRevision)
+		if err != nil {
+			return NodeRevision{}, "", svn.InvalidRevnum, err
 		}
-		if current == cleaned {
-			nodeID = node.ID.Node
+	}
+	if !closestRevision.IsValid() {
+		return node, "", svn.InvalidRevnum, nil
+	}
+	dst, err := root.ancestorRoot(ctx, closestRevision)
+	if err != nil {
+		return NodeRevision{}, "", svn.InvalidRevnum, err
+	}
+	copied, err := dst.wasCopied(ctx, cleaned, node.ID.Node)
+	if err != nil || !copied {
+		return node, "", svn.InvalidRevnum, err
+	}
+	return node, closestPath, closestRevision, nil
+}
+
+func (root *Root) descendClosestCopy(ctx context.Context, node NodeRevision, cleaned, rawPath, closestPath string, closestRevision svn.Revnum) (NodeRevision, string, svn.Revnum, error) {
+	for name := range strings.SplitSeq(strings.TrimPrefix(cleaned, "/"), "/") {
+		if err := ctx.Err(); err != nil {
+			return NodeRevision{}, "", svn.InvalidRevnum, err
+		}
+		if node.Kind != svn.NodeDir {
+			return NodeRevision{}, "", svn.InvalidRevnum, svn.NewError(svn.ErrFSNotDirectory, rawPath)
+		}
+		entries, err := root.directoryEntries(ctx, node)
+		if err != nil {
+			return NodeRevision{}, "", svn.InvalidRevnum, err
+		}
+		entry, ok := entries[name]
+		if !ok {
+			return NodeRevision{}, "", svn.InvalidRevnum, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("File not found: revision %d, path '/%s'", root.revision, strings.Trim(rawPath, "/")))
+		}
+		node, err = root.filesystem.readNode(ctx, entry.id)
+		if err != nil {
+			return NodeRevision{}, "", svn.InvalidRevnum, err
 		}
 		if node.CopyRootRev > closestRevision && node.CopyRootRev > 0 {
 			closestPath, closestRevision = node.CopyRootPath, node.CopyRootRev
 		}
-		if current == "/" {
-			break
-		}
 	}
-	if !closestRevision.IsValid() {
-		return "", svn.InvalidRevnum, nil
-	}
-	dst, err := root.filesystem.revisionRoot(ctx, closestRevision)
-	if err != nil {
-		return "", svn.InvalidRevnum, err
-	}
-	copied, err := dst.wasCopied(ctx, cleaned, nodeID)
-	if err != nil || !copied {
-		return "", svn.InvalidRevnum, err
-	}
-	return closestPath, closestRevision, nil
+	return node, closestPath, closestRevision, nil
 }
 
 // Exclude later additions, replacements and children created alongside the copy.
@@ -449,11 +495,7 @@ func (root *Root) NodeHistory(ctx context.Context, nodePath string, crossCopies 
 }
 
 func (root *Root) nodeHistory(ctx context.Context, nodePath string, crossCopies bool, seen map[ID]struct{}) ([]fsapi.HistoryEntry, error) {
-	node, err := root.nodeAt(ctx, nodePath)
-	if err != nil {
-		return nil, err
-	}
-	copyPath, copyRevision, err := root.ClosestCopy(ctx, nodePath)
+	node, copyPath, copyRevision, err := root.walkClosestCopy(ctx, nodePath, nodePath)
 	if err != nil {
 		return nil, err
 	}
@@ -468,7 +510,7 @@ func (root *Root) nodeHistory(ctx context.Context, nodePath string, crossCopies 
 	if !crossCopies {
 		return history, nil
 	}
-	copyRoot, err := root.filesystem.revisionRoot(ctx, copyRevision)
+	copyRoot, err := root.ancestorRoot(ctx, copyRevision)
 	if err != nil {
 		return nil, err
 	}
@@ -485,7 +527,7 @@ func (root *Root) nodeHistory(ctx context.Context, nodePath string, crossCopies 
 	}
 	suffix := strings.TrimPrefix(strings.TrimPrefix(nodePath, copyPath), "/")
 	sourcePath := path.Join(change.CopyFromPath, suffix)
-	sourceRoot, err := root.filesystem.revisionRoot(ctx, change.CopyFromRev)
+	sourceRoot, err := root.ancestorRoot(ctx, change.CopyFromRev)
 	if err != nil {
 		return nil, err
 	}
@@ -497,7 +539,10 @@ func (root *Root) nodeHistory(ctx context.Context, nodePath string, crossCopies 
 }
 
 func (root *Root) historySinceCopy(ctx context.Context, node NodeRevision, copyRevision svn.Revnum, seen map[ID]struct{}) ([]fsapi.HistoryEntry, error) {
-	history := make([]fsapi.HistoryEntry, 0, node.Count+1)
+	// Clamp node.Count before +1 so corrupt MaxInt64/MinInt64 "count:" headers
+	// on disk cannot overflow int64+1 or trigger an out-of-memory allocation.
+	initCap := int(min(max(node.Count, 0), maxInitialHistoryCap-1) + 1)
+	history := make([]fsapi.HistoryEntry, 0, initCap)
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -727,7 +772,11 @@ type directoryEntry struct {
 // NodeRevisionAt returns read-only metadata for comparing node-revision and
 // representation identities. NodeID alone identifies only the lineage.
 func (root *Root) NodeRevisionAt(ctx context.Context, nodePath string) (NodeRevision, error) {
-	return root.nodeAt(ctx, nodePath)
+	node, err := root.nodeAt(ctx, nodePath)
+	if err != nil {
+		return NodeRevision{}, err
+	}
+	return cloneNode(node), nil
 }
 
 func (root *Root) nodeAt(ctx context.Context, nodePath string) (NodeRevision, error) {

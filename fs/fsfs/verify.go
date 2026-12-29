@@ -1,7 +1,6 @@
 package fsfs
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -85,7 +84,7 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 	if _, readErr := io.ReadFull(io.NewSectionReader(reader, f.p2lOffset, p2lLen), p2l); readErr != nil {
 		return fmt.Errorf("read P2L section: %w", readErr)
 	}
-	if err = checkMD5(bytes.NewReader(p2l), f.p2lDigest, "P2L"); err != nil {
+	if err = checkMD5Bytes(p2l, f.p2lDigest, "P2L"); err != nil {
 		return err
 	}
 	entries, err := parseP2L(ctx, p2l, f.l2pOffset, first)
@@ -103,6 +102,22 @@ func (h *l2pHeader) readLocations(ctx context.Context, reader io.ReaderAt) (map[
 	locations := make(map[svn.Revnum][]int64, len(h.revisions))
 	for i, group := range h.revisions {
 		rev := h.first + svn.Revnum(i)
+		if len(group) == 1 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			items, err := h.readPage(ctx, reader, group[0])
+			if err != nil {
+				return nil, err
+			}
+			locations[rev] = items
+			continue
+		}
+		var totalEntries int64
+		for _, p := range group {
+			totalEntries += p.entries
+		}
+		combined := make([]int64, 0, min(totalEntries, maxL2PInitialCap))
 		for _, p := range group {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -111,8 +126,9 @@ func (h *l2pHeader) readLocations(ctx context.Context, reader io.ReaderAt) (map[
 			if err != nil {
 				return nil, err
 			}
-			locations[rev] = append(locations[rev], items...)
+			combined = append(combined, items...)
 		}
+		locations[rev] = combined
 	}
 	return locations, nil
 }
