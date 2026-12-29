@@ -186,26 +186,140 @@ func TestClonedRepositoriesSharingInstanceIDDoNotCollideAndSymlinksShareGate(t *
 		t.Fatalf("Commit on cloned repoB = (%d, %v), want (1, nil)", rev, commitErr)
 	}
 
-	// Opening repoA through a symlink must share the SAME in-process lockGate
-	// while fsA holds write-lock so POSIX F_SETLK cannot be split across handles.
-	symlinkPath := filepath.Join(baseTmp, "repoA-link")
-	if symErr := os.Symlink(repoADir, symlinkPath); symErr == nil {
-		fsLink, openErr := Open(ctx, symlinkPath)
-		if openErr != nil {
-			close(releaseA)
-			t.Fatalf("Open(symlink): %v", openErr)
-		}
-		t.Cleanup(func() { testutil.Close(t, fsLink) })
-		tryErr := fsLink.withRepoLock(ctx, "write-lock", true, func() error { return nil })
-		if !errors.Is(tryErr, svn.ErrFSRepBeingWritten) {
-			close(releaseA)
-			t.Fatalf("symlink handle did not share lockGate with real handle: %v", tryErr)
-		}
+	// Direct gate-identity checks:
+	// 1. Cloned repoB has a distinct physical lock key from repoA despite identical instanceID.
+	keyA, err := lockTargetKey(filepath.Join(repoADir, "db", "write-lock"), true)
+	if err != nil {
+		close(releaseA)
+		t.Fatal(err)
 	}
+	keyB, err := lockTargetKey(filepath.Join(repoBDir, "db", "write-lock"), true)
+	if err != nil || keyA == keyB {
+		close(releaseA)
+		t.Fatalf("expected distinct physical lock keys for clones: keyA=%q keyB=%q err=%v", keyA, keyB, err)
+	}
+
+	// 2. Repo-root symlink, shared db-directory symlinks, and case-varied paths
+	// on case-insensitive volumes must all resolve to the exact same gate keyA.
+	verifySymlinkAndCaseGateAliases(ctx, t, baseTmp, repoADir, keyA)
 
 	close(releaseA)
 	if lockErr := <-errACh; lockErr != nil {
 		t.Fatalf("repoA lock holder: %v", lockErr)
+	}
+}
+
+func verifySymlinkAndCaseGateAliases(ctx context.Context, t *testing.T, baseTmp, repoADir, keyA string) {
+	t.Helper()
+
+	// Case-insensitive volume check (e.g. default macOS APFS / Windows NTFS):
+	caseAltDir := filepath.Join(baseTmp, "REPOA")
+	if infoOrig, err1 := os.Stat(repoADir); err1 == nil {
+		if infoAlt, err2 := os.Stat(caseAltDir); err2 == nil && os.SameFile(infoOrig, infoAlt) {
+			keyCase, keyErr := lockTargetKey(filepath.Join(caseAltDir, "db", "write-lock"), true)
+			if keyErr != nil || keyCase != keyA {
+				t.Fatalf("case-folded alias key = (%q, %v), want %q", keyCase, keyErr, keyA)
+			}
+		}
+	}
+
+	symlinkPath := filepath.Join(baseTmp, "repoA-link")
+	if symErr := os.Symlink(repoADir, symlinkPath); symErr != nil {
+		return // Symlinks unavailable (e.g. unprivileged Windows runner).
+	}
+	keyLink, err := lockTargetKey(filepath.Join(symlinkPath, "db", "write-lock"), true)
+	if err != nil || keyLink != keyA {
+		t.Fatalf("repo-symlink lock key = (%q, %v), want %q", keyLink, err, keyA)
+	}
+
+	// Two distinct repo root directories whose db/ subdirectories both symlink
+	// to repoA's db/ must also share keyA (review comment 5089555849).
+	for _, aliasName := range []string{"db-alias-1", "db-alias-2"} {
+		aliasRoot := filepath.Join(baseTmp, aliasName)
+		if mkErr := os.MkdirAll(aliasRoot, 0o755); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		if dbSymErr := os.Symlink(filepath.Join(repoADir, "db"), filepath.Join(aliasRoot, "db")); dbSymErr != nil {
+			t.Fatal(dbSymErr)
+		}
+		aliasKey, keyErr := lockTargetKey(filepath.Join(aliasRoot, "db", "write-lock"), true)
+		if keyErr != nil || aliasKey != keyA {
+			t.Fatalf("%s lock key = (%q, %v), want %q", aliasName, aliasKey, keyErr, keyA)
+		}
+	}
+
+	// While fsA holds write-lock (refs == 1 on lockGates[keyA]), verify in-process
+	// lockGates[keyA] directly and verify withWriteLock through a directory symlink
+	// increments refs on the SAME gate entry (review comment 5089555921).
+	gatesMu.Lock()
+	gateA := lockGates[keyA]
+	refsWhileHeld := 0
+	if gateA != nil {
+		refsWhileHeld = gateA.refs
+	}
+	gatesMu.Unlock()
+	if gateA == nil || refsWhileHeld != 1 {
+		t.Fatalf("expected active lockGates[%q] with refs=1, got (%v, refs=%d)", keyA, gateA, refsWhileHeld)
+	}
+
+	wlRealDir := filepath.Join(baseTmp, "wl-real")
+	wlLinkDir := filepath.Join(baseTmp, "wl-link")
+	if mkErr := os.MkdirAll(wlRealDir, 0o755); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	if symErr := os.Symlink(wlRealDir, wlLinkDir); symErr != nil {
+		t.Fatal(symErr)
+	}
+	wlRealFile := filepath.Join(wlRealDir, "custom-lock")
+	wlLinkFile := filepath.Join(wlLinkDir, "custom-lock")
+
+	wlEntered := make(chan struct{})
+	wlRelease := make(chan struct{})
+	wlDone := make(chan error, 1)
+	go func() {
+		wlDone <- withWriteLock(ctx, wlRealFile, func() error {
+			close(wlEntered)
+			<-wlRelease
+			return nil
+		})
+	}()
+	<-wlEntered
+
+	wlKey, err := lockTargetKey(wlLinkFile, true)
+	if err != nil {
+		close(wlRelease)
+		t.Fatal(err)
+	}
+	waiterDone := make(chan error, 1)
+	go func() {
+		waiterDone <- withWriteLock(ctx, wlLinkFile, func() error { return nil })
+	}()
+
+	// Poll briefly until the symlink waiter registers on lockGates[wlKey] (refs == 2),
+	// proving both paths share the exact same in-process lockGate rather than
+	// relying on OS-level flock contention.
+	deadline := time.Now().Add(2 * time.Second)
+	sharedRefs := 0
+	for time.Now().Before(deadline) {
+		gatesMu.Lock()
+		if g := lockGates[wlKey]; g != nil {
+			sharedRefs = g.refs
+		}
+		gatesMu.Unlock()
+		if sharedRefs == 2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(wlRelease)
+	if err1 := <-wlDone; err1 != nil {
+		t.Fatal(err1)
+	}
+	if err2 := <-waiterDone; err2 != nil {
+		t.Fatal(err2)
+	}
+	if sharedRefs != 2 {
+		t.Fatalf("withWriteLock symlink waiter did not share lockGates[%q]: max refs=%d, want 2", wlKey, sharedRefs)
 	}
 }
 

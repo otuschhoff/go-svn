@@ -36,38 +36,53 @@ func (filesystem *FS) withDBLock(ctx context.Context, base string, action func()
 }
 
 func (filesystem *FS) withRepoLock(ctx context.Context, base string, try bool, action func() error) error {
-	// Key by the canonical physical repository directory rather than bare
-	// instanceID: cloned repositories (cp -a) share db/uuid's instanceID and
-	// must not block one another, while symlink aliases to the same directory
-	// must share one gate so POSIX F_SETLK never drops a sibling goroutine's lock.
-	repoDir, err := canonicalLockPath(filesystem.path)
+	target := filepath.Join(filesystem.path, "db", base)
+	key, err := lockTargetKey(target, try)
 	if err != nil {
-		return fmt.Errorf("resolve repository lock key: %w", err)
+		return err
 	}
-	key := repoDir + ":" + base
-	return withKeyedLock(ctx, key, filepath.Join(filesystem.path, "db", base), try, action)
+	return withKeyedLock(ctx, key, target, try, action)
 }
 
 func withWriteLock(ctx context.Context, name string, action func() error) error {
-	key, err := canonicalLockPath(name)
+	key, err := lockTargetKey(name, false)
 	if err != nil {
-		return fmt.Errorf("resolve write lock path: %w", err)
+		return err
 	}
 	return withKeyedLock(ctx, key, name, false, action)
 }
 
-func canonicalLockPath(name string) (string, error) {
-	abs, err := filepath.Abs(name)
+// lockTargetKey resolves the physical identity (device+inode on Unix,
+// volume+file-index on Windows) of the lock file without opening/closing an
+// existing descriptor on POSIX (which would drop process-owned F_SETLK locks).
+// When !try and the lock file does not yet exist, O_CREATE|O_EXCL materializes
+// the brand-new inode safely because no lock can exist on a file prior to its
+// creation, and EEXIST fails in the kernel without opening a descriptor.
+func lockTargetKey(name string, try bool) (string, error) {
+	if key, err := physicalLockIdentity(name); err == nil {
+		return key, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("resolve repository lock key %q: %w", name, err)
+	}
+	if try {
+		return "", svn.ErrFSNoSuchTransaction
+	}
+	if mkdirErr := os.MkdirAll(filepath.Dir(name), lockDirPerm); mkdirErr != nil {
+		return "", fmt.Errorf("create repository lock directory: %w", mkdirErr)
+	}
+	f, createErr := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, lockFilePerm) //nolint:gosec // repository-internal advisory lock file
+	if createErr == nil {
+		if closeErr := f.Close(); closeErr != nil {
+			return "", fmt.Errorf("close newly created lock file: %w", closeErr)
+		}
+	} else if !errors.Is(createErr, os.ErrExist) {
+		return "", fmt.Errorf("create repository lock: %w", createErr)
+	}
+	key, err := physicalLockIdentity(name)
 	if err != nil {
-		return "", fmt.Errorf("abs %q: %w", name, err)
+		return "", fmt.Errorf("resolve repository lock key %q: %w", name, err)
 	}
-	if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
-		return resolved, nil
-	}
-	if resolvedDir, evalErr := filepath.EvalSymlinks(filepath.Dir(abs)); evalErr == nil {
-		return filepath.Join(resolvedDir, filepath.Base(abs)), nil
-	}
-	return abs, nil
+	return key, nil
 }
 
 func withKeyedLock(ctx context.Context, key, name string, try bool, action func() error) error {
