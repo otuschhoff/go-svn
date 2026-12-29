@@ -459,10 +459,10 @@ func updateLockIndexBatch(name string, childDigests []string, add bool, perm os.
 
 // writeLockFile writes a lock or parent-index digest file via atomic temp-file
 // rename without fsync, matching subversion/libsvn_fs_fs/lock.c:59-75
-// (write_digest_file -> svn_io_file_rename2(..., flush_to_disk=FALSE)).
-// It opens the temp file directly in the shard directory and creates the shard
-// directory only on ENOENT, avoiding redundant Stat/Chmod/Remove syscalls on
-// the hot path.
+// (write_digest_file -> svn_io_file_rename2(..., flush_to_disk=FALSE) +
+// svn_io_copy_perms). It creates the shard directory only on ENOENT and applies
+// tmp.Chmod(perm) before closing so published permissions match db/current
+// regardless of the process umask.
 func writeLockFile(name string, values svn.Props, perm os.FileMode) error {
 	var data bytes.Buffer
 	if err := hashfile.Write(&data, values); err != nil {
@@ -481,10 +481,18 @@ func writeLockFile(name string, values svn.Props, perm os.FileMode) error {
 		return fmt.Errorf("create lock temp file %s: %w", tmpName, err)
 	}
 	_, writeErr := tmp.Write(data.Bytes())
+	var chmodErr error
+	if writeErr == nil && perm != 0 {
+		chmodErr = tmp.Chmod(perm)
+	}
 	closeErr := tmp.Close()
 	if writeErr != nil {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("write lock temp file %s: %w", tmpName, writeErr)
+	}
+	if chmodErr != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("chmod lock temp file %s: %w", tmpName, chmodErr)
 	}
 	if closeErr != nil {
 		_ = os.Remove(tmpName)
