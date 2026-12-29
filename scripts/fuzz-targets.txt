@@ -1,5 +1,7 @@
 ./cmd/gosvn-httpd FuzzHTTPDConfigAndAuthFiles
 ./cmd/gosvn-httpd FuzzHTTPDDaemonWire
+./cmd/gosvnserve FuzzSVNServeConfigAndAuthFiles
+./cmd/gosvnserve FuzzSVNServeDaemonWire
 ./config FuzzParse
 ./delta FuzzDecoder
 ./delta FuzzTxDeltaRoundTrip
@@ -14,6 +16,8 @@
 ./server/authz FuzzParse
 ./server/dav FuzzDAVControlXML
 ./server/dav FuzzDAVHandler
+./server/svnproto FuzzSVNProtoCommands
+./server/svnproto FuzzSVNProtoWire
 ./server/userdb FuzzVerifyCRAM
 ./svn/hashfile FuzzRead
 ./svn/path FuzzRelpathAndFspathCanonicalize

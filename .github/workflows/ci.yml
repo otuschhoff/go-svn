@@ -264,7 +264,7 @@ jobs:
         if: github.event_name == 'push' || github.event_name == 'pull_request'
         run: |
           go test -tags integration -count=1 -v ./internal/testutil/servers
-          go test -tags integration -count=1 -v -run '^(TestOracle|FuzzHTTPD)' ./server/dav ./cmd/gosvn-httpd
+          go test -tags integration -count=1 -v -run '^(TestOracle|FuzzHTTPD|FuzzOracle|FuzzSVNServe)' ./server/dav ./cmd/gosvn-httpd ./server/svnproto ./cmd/gosvnserve
       - name: Run full integration suite (scheduled / manual)
         if: github.event_name != 'push' && github.event_name != 'pull_request'
         run: go test -tags integration -count=1 -timeout 20m ./...
@@ -280,6 +280,8 @@ jobs:
         include:
           - { package: ./cmd/gosvn-httpd, target: FuzzHTTPDConfigAndAuthFiles }
           - { package: ./cmd/gosvn-httpd, target: FuzzHTTPDDaemonWire }
+          - { package: ./cmd/gosvnserve, target: FuzzSVNServeConfigAndAuthFiles }
+          - { package: ./cmd/gosvnserve, target: FuzzSVNServeDaemonWire }
           - { package: ./config, target: FuzzParse }
           - { package: ./delta, target: FuzzDecoder }
           - { package: ./delta, target: FuzzTxDeltaRoundTrip }
@@ -294,6 +296,8 @@ jobs:
           - { package: ./server/authz, target: FuzzParse }
           - { package: ./server/dav, target: FuzzDAVControlXML }
           - { package: ./server/dav, target: FuzzDAVHandler }
+          - { package: ./server/svnproto, target: FuzzSVNProtoCommands }
+          - { package: ./server/svnproto, target: FuzzSVNProtoWire }
           - { package: ./server/userdb, target: FuzzVerifyCRAM }
           - { package: ./svn/hashfile, target: FuzzRead }
           - { package: ./svn/path, target: FuzzRelpathAndFspathCanonicalize }
