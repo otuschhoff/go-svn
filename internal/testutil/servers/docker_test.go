@@ -96,10 +96,14 @@ func TestStartDockerServersUsesEphemeralZeroPortsAndCleansUp(t *testing.T) {
 	defer httpSrv.Close()
 	_, httpPort, _ := net.SplitHostPort(strings.TrimPrefix(httpSrv.URL, "http://"))
 
-	logFile := filepath.Join(t.TempDir(), "docker-calls.log")
-	mockDocker := filepath.Join(t.TempDir(), "mock-docker.sh")
+	spaceDir := filepath.Join(t.TempDir(), "dir with space")
+	if err = os.MkdirAll(spaceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(spaceDir, "docker-calls.log")
+	mockDocker := filepath.Join(spaceDir, "mock-docker.sh")
 	script := "#!/bin/sh\n" +
-		"echo \"$* | SVN=${GOSVN_SVNSERVE_PORT:-} | HTTP=${GOSVN_HTTPD_PORT:-}\" >> " + logFile + "\n" +
+		"echo \"$* | SVN=${GOSVN_SVNSERVE_PORT:-} | HTTP=${GOSVN_HTTPD_PORT:-}\" >> " + shellQuote(logFile) + "\n" +
 		"case \"$1\" in\n" +
 		"  info) echo '27.0.0'; exit 0 ;;\n" +
 		"  compose)\n" +
@@ -107,6 +111,7 @@ func TestStartDockerServersUsesEphemeralZeroPortsAndCleansUp(t *testing.T) {
 		"    case \"$1\" in\n" +
 		"      up|down|exec|logs) exit 0 ;;\n" +
 		"      port)\n" +
+		"        echo 'WARNING: Error loading config file' >&2\n" +
 		"        if [ \"$2\" = 'svnserve' ]; then echo \"127.0.0.1:" + svnPort + "\"; else echo \"127.0.0.1:" + httpPort + "\"; fi\n" +
 		"        exit 0 ;;\n" +
 		"    esac ;;\n" +

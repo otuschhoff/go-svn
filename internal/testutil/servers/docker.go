@@ -2,6 +2,7 @@
 package servers
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -224,11 +225,17 @@ func startDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 func queryComposePublishedPort(docker string, composeArgs, env []string, service, containerPort string) (string, error) {
 	cmd := exec.Command(docker, append(composeArgs, "port", service, containerPort)...) //nolint:gosec // Runs the docker client selected for the tests.
 	cmd.Env = env
-	out, err := cmd.CombinedOutput()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("docker compose port %s %s: %w (%s)", service, containerPort, err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("docker compose port %s %s: %w (%s)", service, containerPort, err, strings.TrimSpace(stderr.String()))
 	}
-	return parseComposePublishedPort(string(out))
+	port, err := parseComposePublishedPort(string(out))
+	if err != nil && stderr.Len() > 0 {
+		return "", fmt.Errorf("%w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return port, err
 }
 
 func parseComposePublishedPort(raw string) (string, error) {
