@@ -240,7 +240,7 @@ func TestParityPerfTrackerSingleSideTotalsAndPairedSpeedupIsolation(t *testing.T
 		tr.RecordTarget("Lifecycle:graceful-drain", 500*time.Millisecond, 0)
 
 		md := tr.FormatMarkdown()
-		if !strings.Contains(md, `| `+"`"+`DAV\\\|PROPFIND'v2  line2 line3`+"`"+` | 1 |`) {
+		if !strings.Contains(md, `| `+"`"+`DAV\\|PROPFIND'v2  line2 line3`+"`"+` | 1 |`) {
 			t.Fatalf("expected escaped single-line Markdown category cell:\n%s", md)
 		}
 		if strings.Contains(md, "\r") {
@@ -254,18 +254,20 @@ func TestParityPerfTrackerSingleSideTotalsAndPairedSpeedupIsolation(t *testing.T
 
 	t.Run("escapes-suite-oracle-and-target-markdown-labels", func(t *testing.T) {
 		t.Parallel()
-		tr := NewParityPerfTracker("suite`a|b\r\nc", `ora\|`+"`1", `tgt\`+"`|\n2")
+		tr := NewParityPerfTracker(`suite`+"`"+`a|b\c`+"\r\nd", `ora\|`+"`1", `tgt\`+"`|\n2")
 		tr.RecordPair("op", 10*time.Millisecond, 5*time.Millisecond, 0)
 
 		md := tr.FormatMarkdown()
 		if strings.Contains(md, "\r") {
 			t.Fatalf("FormatMarkdown leaked raw CR byte:\n%q", md)
 		}
-		if !strings.Contains(md, "#### Conformance Runtime & Latency — `suite'a\\|b  c`") {
-			t.Fatalf("suite label not sanitized:\n%s", md)
+		// Heading code spans preserve literal pipes and backslashes without escaping.
+		if !strings.Contains(md, "#### Conformance Runtime & Latency — `suite'a|b\\c  d`") {
+			t.Fatalf("suite label not sanitized as heading code span:\n%s", md)
 		}
-		if !strings.Contains(md, "| `ora\\\\\\|'1` p50 / p95 | `tgt\\\\'\\| 2` p50 / p95 |") {
-			t.Fatalf("oracle/target labels not sanitized:\n%s", md)
+		// Table-cell code spans escape pipes for GFM §4.10 while preserving literal backslashes.
+		if !strings.Contains(md, "| `ora\\\\|'1` p50 / p95 | `tgt\\'\\| 2` p50 / p95 |") {
+			t.Fatalf("oracle/target labels not sanitized for table cells:\n%s", md)
 		}
 	})
 }

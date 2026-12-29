@@ -313,7 +313,7 @@ func (p *ParityPerfTracker) FormatMarkdown() string {
 	}
 	elapsed := time.Since(p.startedAt).Round(time.Millisecond)
 	var b strings.Builder
-	suiteLabel := sanitizeMarkdownCodeCell(p.suite)
+	suiteLabel := sanitizeMarkdownHeadingCode(p.suite)
 	oracleLabel := sanitizeMarkdownCodeCell(p.oracleName)
 	targetLabel := sanitizeMarkdownCodeCell(p.targetName)
 	fmt.Fprintf(&b, "#### Conformance Runtime & Latency — `%s` (wall `%s`)\n\n", suiteLabel, elapsed)
@@ -440,14 +440,29 @@ func formatBoldCell(val string) string {
 	return "**" + val + "**"
 }
 
-//nolint:gochecknoglobals // immutable replacer reused across Markdown perf summary cells
-var markdownCodeCellReplacer = strings.NewReplacer(
-	`\`, `\\`,
-	"`", "'",
-	"|", `\|`,
-	"\r", " ",
-	"\n", " ",
+//nolint:gochecknoglobals // immutable replacers reused across Markdown perf summary formatting
+var (
+	// Heading code spans are outside Markdown tables: pipes and backslashes are
+	// already literal, so only backticks and line breaks need sanitization.
+	markdownHeadingCodeReplacer = strings.NewReplacer(
+		"`", "'",
+		"\r", " ",
+		"\n", " ",
+	)
+	// Per GFM §4.10, table cell splitting unescapes `\|` to `|` before code-span
+	// parsing while leaving all other backslashes literal, so table-cell code
+	// spans escape `|` without doubling `\`.
+	markdownCodeCellReplacer = strings.NewReplacer(
+		"`", "'",
+		"|", `\|`,
+		"\r", " ",
+		"\n", " ",
+	)
 )
+
+func sanitizeMarkdownHeadingCode(s string) string {
+	return markdownHeadingCodeReplacer.Replace(s)
+}
 
 func sanitizeMarkdownCodeCell(s string) string {
 	return markdownCodeCellReplacer.Replace(s)
