@@ -37,6 +37,7 @@ const (
 	packedUintMask                              = 0x7f
 	packedUintContBit                           = 0x80
 	minCompressedRevpropBytes                   = 32 // MIN_COMPRESS_SIZE in libsvn_subr/compress_zlib.c
+	maxRevpropPackInitialCap                    = 4096
 )
 
 // emptyZlibStream is a valid 8-byte zlib stream (empty deflate block + Adler-32)
@@ -81,16 +82,16 @@ func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnu
 		} else {
 			properties[name] = bytes.Clone(value)
 		}
-		return filesystem.writeRevisionProps(revision, properties)
+		return filesystem.writeRevisionProps(ctx, revision, properties)
 	})
 }
 
-func (filesystem *FS) writeRevisionProps(revision svn.Revnum, properties svn.Props) error {
+func (filesystem *FS) writeRevisionProps(ctx context.Context, revision svn.Revnum, properties svn.Props) error {
 	var encoded bytes.Buffer
 	if err := hashfile.Write(&encoded, properties); err != nil {
 		return err
 	}
-	filename, manifest, err := filesystem.revpropPath(revision)
+	filename, manifest, err := filesystem.revpropPathResolved(ctx, revision, true)
 	if err != nil {
 		return err
 	}
@@ -114,17 +115,35 @@ func (filesystem *FS) writeRevisionProps(revision svn.Revnum, properties svn.Pro
 	}
 	values = slices.Clone(values)
 	values[index] = encoded.Bytes()
-	return filesystem.writeRevpropPack(filename, manifest, start, values, index)
+	manifest = slices.Clone(manifest)
+	if err := filesystem.writeRevpropPack(filename, manifest, start, values, index); err != nil {
+		return err
+	}
+	if filesystem.Cache != nil {
+		filesystem.revpropManifests.remove(filepath.Join(filepath.Dir(filename), "manifest"))
+	}
+	return nil
 }
 
 func (filesystem *FS) revpropPath(revision svn.Revnum) (string, []string, error) {
+	return filesystem.revpropPathResolved(context.Background(), revision, true)
+}
+
+func (filesystem *FS) revpropPathResolved(ctx context.Context, revision svn.Revnum, forceDisk bool) (string, []string, error) {
 	base := filepath.Join(filesystem.path, "db", "revprops")
 	if filesystem.format.Layout == LayoutLinear {
 		return filepath.Join(base, strconv.FormatInt(int64(revision), 10)), nil, nil
 	}
 	shard := int64(revision) / filesystem.format.ShardSize
-	minimum := int64(0)
-	if filesystem.format.Number >= 6 {
+	shardStr := strconv.FormatInt(shard, 10)
+	// Revision 0 is never packed in FSFS (revprops.c:325), so skip db/min-unpacked-rev.
+	if revision == 0 || filesystem.format.Number < 6 {
+		return filepath.Join(base, shardStr, strconv.FormatInt(int64(revision), 10)), nil, nil
+	}
+	// db/min-unpacked-rev is monotonically non-decreasing; only refresh from disk
+	// when forceDisk is requested or revision is not yet known to be packed.
+	minimum := filesystem.minUnpackedRev.Load()
+	if forceDisk || int64(revision) >= minimum {
 		var err error
 		minimum, err = readMinUnpackedRev(filesystem.path, filesystem.format)
 		if err != nil {
@@ -134,33 +153,76 @@ func (filesystem *FS) revpropPath(revision svn.Revnum) (string, []string, error)
 			filesystem.advanceMinUnpackedRev(minimum)
 		}
 	}
-	if revision == 0 || int64(revision) >= minimum {
-		return filepath.Join(base, strconv.FormatInt(shard, 10), strconv.FormatInt(int64(revision), 10)), nil, nil
+	if int64(revision) >= minimum {
+		return filepath.Join(base, shardStr, strconv.FormatInt(int64(revision), 10)), nil, nil
 	}
-	packDirectory := filepath.Join(base, strconv.FormatInt(shard, 10)+".pack")
-	manifest, err := svnio.ReadFileLimit(filepath.Join(packDirectory, "manifest"), maxPackManifestBytes)
+	packDirectory := filepath.Join(base, shardStr+".pack")
+	manifestPath := filepath.Join(packDirectory, "manifest")
+	files, err := filesystem.loadRevpropManifest(ctx, manifestPath, forceDisk)
 	if err != nil {
-		return "", nil, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, err), err)
+		return "", nil, err
 	}
-	files := strings.Fields(string(manifest))
-	firstPacked := shard * filesystem.format.ShardSize
-	if firstPacked == 0 {
-		firstPacked = 1
-	}
+	firstPacked := max(shard*filesystem.format.ShardSize, 1)
 	index := int64(revision) - firstPacked
 	if index < 0 || index >= int64(len(files)) {
 		return "", nil, svn.NewError(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: revision %d is missing", svn.ErrFSCorruptRevpropManifest, revision))
 	}
-	for _, file := range files {
-		first, tag, _ := strings.Cut(file, ".")
-		if _, err := strconv.ParseUint(first, 10, 63); err != nil {
-			return "", nil, svn.ErrFSCorruptRevpropManifest
+	return filepath.Join(packDirectory, files[index]), files, nil
+}
+
+func (filesystem *FS) loadRevpropManifest(ctx context.Context, manifestPath string, forceDisk bool) ([]string, error) {
+	if forceDisk || filesystem.Cache == nil || filesystem.revpropManifests.budget <= 0 {
+		files, _, err := readRevpropManifestFromDisk(manifestPath)
+		return files, err
+	}
+	info, statErr := os.Stat(manifestPath)
+	if statErr != nil {
+		return nil, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, statErr), statErr)
+	}
+	if cached, ok := filesystem.revpropManifests.get(manifestPath); ok {
+		if cached.matches(info) {
+			return cached.files, nil
 		}
-		if _, err := strconv.ParseUint(tag, 10, 63); err != nil {
-			return "", nil, svn.ErrFSCorruptRevpropManifest
+		filesystem.revpropManifests.remove(manifestPath)
+	}
+	loaded, err := filesystem.revpropManifests.getOrLoad(ctx, manifestPath, func(context.Context) (cachedRevpropManifest, int, error) {
+		files, byteCost, readErr := readRevpropManifestFromDisk(manifestPath)
+		if readErr != nil {
+			return cachedRevpropManifest{}, 0, readErr
+		}
+		freshInfo, freshStatErr := os.Stat(manifestPath)
+		if freshStatErr != nil {
+			return cachedRevpropManifest{}, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, freshStatErr), freshStatErr)
+		}
+		entry := cachedRevpropManifest{info: freshInfo, files: files}
+		cost := manifestBaseCost + len(manifestPath) + byteCost + revpropManifestEntryCost*cap(files)
+		return entry, cost, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return loaded.files, nil
+}
+
+func readRevpropManifestFromDisk(manifestPath string) ([]string, int, error) {
+	manifest, err := svnio.ReadFileLimit(manifestPath, maxPackManifestBytes)
+	if err != nil {
+		return nil, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, err), err)
+	}
+	files := strings.Fields(string(manifest))
+	for _, file := range files {
+		first, tag, ok := strings.Cut(file, ".")
+		if !ok || strings.IndexByte(tag, '.') >= 0 {
+			return nil, 0, svn.ErrFSCorruptRevpropManifest
+		}
+		if _, firstOK := parseNonNegInt64String(first); !firstOK {
+			return nil, 0, svn.ErrFSCorruptRevpropManifest
+		}
+		if _, tagOK := parseNonNegInt64String(tag); !tagOK {
+			return nil, 0, svn.ErrFSCorruptRevpropManifest
 		}
 	}
-	return filepath.Join(packDirectory, files[index]), files, nil
+	return files, len(manifest), nil
 }
 
 type propPack struct {
@@ -423,15 +485,15 @@ func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (s
 }
 
 func (filesystem *FS) revisionPropData(ctx context.Context, revision svn.Revnum) ([]byte, error) {
-	// Always consult revpropPath (which refreshes db/min-unpacked-rev) before
-	// reading a loose file: Apache publishes min-unpacked-rev before deleting
-	// loose shards, so interrupted cleanup can leave obsolete loose files behind.
-	// A concurrent split may also unlink the file selected by a previous manifest.
+	// Always consult revpropPathResolved before reading a loose file: Apache
+	// publishes min-unpacked-rev before deleting loose shards, so interrupted
+	// cleanup can leave obsolete loose files behind. Retries force a fresh
+	// disk manifest read if a concurrent pack split unlinked the previous pack.
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		name, manifest, err := filesystem.revpropPath(revision)
+		name, manifest, err := filesystem.revpropPathResolved(ctx, revision, attempt > 0)
 		if err != nil {
 			return nil, err
 		}
@@ -541,12 +603,15 @@ func parseRevpropPack(data []byte, revision svn.Revnum) (int64, [][]byte, error)
 	if err != nil || start < 1 || count <= 0 || revision < svn.Revnum(start) || int64(revision)-start >= count {
 		return 0, nil, packedRevpropError("invalid packed revprop revision range")
 	}
-	if count > int64(len(data)) {
+	// Each header entry requires at least two bytes ("0\n"), so count cannot
+	// exceed len(data)/2; bound initial capacity so a forged huge count header
+	// fails on the first truncated line instead of allocating hundreds of MiB.
+	if count > int64(len(data))/2 {
 		return 0, nil, packedRevpropError("invalid packed revprop count")
 	}
-	sizes := make([]int, count)
+	sizes := make([]int, 0, int(min(count, maxRevpropPackInitialCap)))
 	var total int
-	for index := range sizes {
+	for range count {
 		rawSize, readErr := readContainerNumber(reader)
 		if readErr != nil || rawSize < 0 || rawSize > math.MaxInt32 {
 			return 0, nil, packedRevpropError("invalid packed revprop size")
@@ -555,7 +620,7 @@ func parseRevpropPack(data []byte, revision svn.Revnum) (int64, [][]byte, error)
 		if n > len(data)-total {
 			return 0, nil, packedRevpropError("invalid packed revprop size")
 		}
-		sizes[index] = n
+		sizes = append(sizes, n)
 		total += n
 	}
 	separator, err := reader.ReadByte()

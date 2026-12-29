@@ -5,10 +5,37 @@ import (
 	"crypto/sha256"
 	"errors"
 	"hash/maphash"
+	"os"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/svn"
+)
+
+const (
+	defaultCacheSizeMiB      = 16
+	fallbackCacheSizeMiB     = 4
+	bytesPerMiBShift         = 20
+	cacheBudgetTotalUnits    = 16
+	headersBudgetUnits       = 2
+	pagesBudgetUnits         = 1
+	directoriesBudgetUnits   = 3
+	deltasBudgetUnits        = 3
+	textsBudgetUnits         = 2
+	propsBudgetUnits         = 1
+	revpropsBudgetUnits      = 1
+	blocksBudgetUnits        = 1
+	nodePoolBudgetUnits      = cacheBudgetTotalUnits - headersBudgetUnits - pagesBudgetUnits - directoriesBudgetUnits
+	repoMetaCacheBudget      = 64 << 10
+	cachedEntryBaseCost      = 512
+	l2pHeaderBaseCost        = 512
+	l2pHeaderSliceEntryCost  = 24
+	cachedSliceEntryOverhead = 192
+	manifestBaseCost         = 128
+	manifestOffsetCost       = 8
+	revpropManifestEntryCost = 24
+	dirEntryCost             = 160
+	maxLargeDirEntries       = 2
 )
 
 // CacheConfig controls an FSFS read cache. Size is in MiB.
@@ -19,37 +46,38 @@ type CacheConfig struct {
 
 // DefaultCacheConfig matches svnserve.c:292-341,746-750 and cache_config.c:43.
 func DefaultCacheConfig() CacheConfig {
-	return CacheConfig{Size: 16, TxDeltas: true, Fulltexts: true, NodeProps: true}
+	return CacheConfig{Size: defaultCacheSizeMiB, TxDeltas: true, Fulltexts: true, NodeProps: true}
 }
 
-const (
-	repoMetaCacheBudget      = 64 << 10
-	cachedEntryBaseCost      = 512
-	l2pHeaderBaseCost        = 512
-	l2pHeaderSliceEntryCost  = 24
-	cachedSliceEntryOverhead = 192
-	manifestBaseCost         = 128
-	manifestOffsetCost       = 8
-	dirEntryCost             = 160
-	maxLargeDirEntries       = 2
-)
+type cachedRevpropManifest struct {
+	info  os.FileInfo
+	files []string
+}
+
+func (m cachedRevpropManifest) matches(info os.FileInfo) bool {
+	return m.info != nil && info != nil &&
+		m.info.Size() == info.Size() &&
+		m.info.ModTime().Equal(info.ModTime()) &&
+		os.SameFile(m.info, info)
+}
 
 // Cache is a bounded, concurrency-safe set of FSFS read caches that may be
 // shared across multiple *FS handles opened with OpenWithCache.
 type Cache struct {
-	repos       readCache[string, cachedRepoMeta]
-	manifests   readCache[string, []int64]
-	repBases    readCache[repBaseKey, cachedRepBase]
-	headers     readCache[string, *l2pHeader]
-	pages       readCache[pageKey, []int64]
-	directories readCache[repKey, map[string]directoryEntry]
-	largeDirs   flightlru.Shard[repKey, map[string]directoryEntry]
-	nodes       readCache[pageKey, NodeRevision]
-	deltas      readCache[pageKey, []byte]
-	texts       readCache[repKey, []byte]
-	props       readCache[repKey, svn.Props]
-	revprops    readCache[[sha256.Size]byte, propPack]
-	blocks      readCache[pageKey, []byte]
+	repos            readCache[string, cachedRepoMeta]
+	manifests        readCache[string, []int64]
+	revpropManifests readCache[string, cachedRevpropManifest]
+	repBases         readCache[repBaseKey, cachedRepBase]
+	headers          readCache[string, *l2pHeader]
+	pages            readCache[pageKey, []int64]
+	directories      readCache[repKey, map[string]directoryEntry]
+	largeDirs        flightlru.Shard[repKey, map[string]directoryEntry]
+	nodes            readCache[pageKey, NodeRevision]
+	deltas           readCache[pageKey, []byte]
+	texts            readCache[repKey, []byte]
+	props            readCache[repKey, svn.Props]
+	revprops         readCache[[sha256.Size]byte, propPack]
+	blocks           readCache[pageKey, []byte]
 }
 
 type repBaseKey struct {
@@ -76,35 +104,37 @@ func (k repKey) cost() int { return cachedEntryBaseCost + len(k.repo) + len(k.re
 func NewCache(cfg CacheConfig) *Cache {
 	size := cfg.Size
 	if size <= 0 {
-		size = 4
+		size = fallbackCacheSizeMiB
 	}
 	// Separate LRUs keep sequential text reads from evicting indexes and nodes
 	// (libsvn_fs_fs/caching.c:442,474,519,534,628,681).
 	c := new(Cache)
 	c.repos.budget = repoMetaCacheBudget
 	c.manifests.budget = repoMetaCacheBudget
+	c.revpropManifests.budget = repoMetaCacheBudget
 	c.repBases.budget = repoMetaCacheBudget
-	unit := min(size, int(^uint(0)>>1)>>20) << 20 / 16
-	c.headers.budget = 2 * unit
-	c.pages.budget = unit
-	c.directories.budget = 3 * unit
+	maxMiB := int(^uint(0)>>1) >> bytesPerMiBShift
+	unit := (min(size, maxMiB) << bytesPerMiBShift) / cacheBudgetTotalUnits
+	c.headers.budget = headersBudgetUnits * unit
+	c.pages.budget = pagesBudgetUnits * unit
+	c.directories.budget = directoriesBudgetUnits * unit
 
 	if cfg.TxDeltas {
-		c.deltas.budget = 3 * unit
+		c.deltas.budget = deltasBudgetUnits * unit
 	}
 	if cfg.Fulltexts {
-		c.texts.budget = 2 * unit
+		c.texts.budget = textsBudgetUnits * unit
 	}
 	if cfg.NodeProps {
-		c.props.budget = unit
+		c.props.budget = propsBudgetUnits * unit
 	}
 	if cfg.RevProps {
-		c.revprops.budget = unit
+		c.revprops.budget = revpropsBudgetUnits * unit
 	}
 	if cfg.BlockRead {
-		c.blocks.budget = unit
+		c.blocks.budget = blocksBudgetUnits * unit
 	}
-	c.nodes.budget = 10*unit - c.deltas.budget - c.texts.budget - c.props.budget - c.revprops.budget - c.blocks.budget
+	c.nodes.budget = nodePoolBudgetUnits*unit - c.deltas.budget - c.texts.budget - c.props.budget - c.revprops.budget - c.blocks.budget
 	return c
 }
 
