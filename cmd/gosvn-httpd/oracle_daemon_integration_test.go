@@ -464,9 +464,14 @@ func TestOracleDaemonFourClientInteropMatrix(t *testing.T) {
 				cDur := time.Since(tC)
 
 				tG := time.Now()
+				goCfgDir := t.TempDir()
+				serversCfg := "[global]\nssl-authority-files = " + daemons.Apache.CertificatePath + ";" + daemons.Gosvn.CertificatePath + "\n"
+				if err := os.WriteFile(filepath.Join(goCfgDir, "servers"), []byte(serversCfg), 0o600); err != nil {
+					t.Fatal(err)
+				}
 				goFlags := []string{
 					"--non-interactive",
-					"--trust-server-cert-failures=unknown-ca,cn-mismatch",
+					"--config-dir", goCfgDir,
 					"--sync-username", "alice", "--sync-password", "secret",
 					"--source-username", "alice", "--source-password", "secret",
 				}

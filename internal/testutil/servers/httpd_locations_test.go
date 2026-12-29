@@ -23,19 +23,22 @@ func TestCompileDualDaemonConfigsAllModesAndRedirects(t *testing.T) {
 	goRepos := t.TempDir()
 
 	opts := DaemonSuiteOptions{
-		Host:           "127.0.0.1",
-		Realm:          "Subversion Repository",
-		MountPrefix:    "/svn",
-		RequireUser:    false,
-		DisableV2:      true,
-		TLS:            true,
-		BulkUpdates:    BulkUpdatesOff,
-		MaxRequestMiB:  4,
-		MaxConcurrent:  16,
-		AuthzContent:   "[/]\n$anonymous = r\nalice = rw\n",
-		Users:          map[string]string{"alice": "secret", "ALICE": "secret", "bob": "pass2"},
-		Groups:         map[string][]string{"readers": {"alice", "bob"}},
-		ExtraMounts:    []ExtraMountSpec{{Prefix: "/single", Kind: ExtraMountRepo, Dir: filepath.Join(goRepos, "basic")}},
+		Host:          "127.0.0.1",
+		Realm:         "Subversion Repository",
+		MountPrefix:   "/svn",
+		RequireUser:   false,
+		DisableV2:     true,
+		TLS:           true,
+		BulkUpdates:   BulkUpdatesOff,
+		MaxRequestMiB: 4,
+		MaxConcurrent: 16,
+		AuthzContent:  "[/]\n$anonymous = r\nalice = rw\n",
+		Users:         map[string]string{"alice": "secret", "ALICE": "secret", "bob": "pass2"},
+		Groups:        map[string][]string{"readers": {"alice", "bob"}},
+		ExtraMounts: []ExtraMountSpec{
+			{Prefix: "/single", Kind: ExtraMountRepo, Dir: "basic"},
+			{Prefix: "/extra-parent", Kind: ExtraMountParent, ApacheDir: apacheRepos, GoDir: goRepos},
+		},
 		StartupTimeout: 5 * time.Second,
 		Locations: []DaemonLocationSpec{
 			{Prefix: "/anon", Mode: LocationModeAnonymous, ListParentPath: true},
@@ -74,7 +77,9 @@ func TestCompileDualDaemonConfigsAllModesAndRedirects(t *testing.T) {
 		"SVNAdvertiseV2Protocol Off",
 		"SVNAllowBulkUpdates Off",
 		"<LimitExcept GET PROPFIND OPTIONS REPORT>",
-		"SVNPath ",
+		`SVNPath "` + filepath.Join(apacheRepos, "basic") + `"`,
+		"SVNListParentPath Off",
+		"SVNListParentPath On",
 		"Satisfy Any",
 		`AuthzSVNAccessFile "^/authz"`,
 		"AuthzSVNNoAuthWhenAnonymousAllowed On",
@@ -99,6 +104,15 @@ func TestCompileDualDaemonConfigsAllModesAndRedirects(t *testing.T) {
 	}
 	if strings.Contains(artifacts.ApacheConfig, "AuthzSVNReposRelativeAccessFile") {
 		t.Errorf("ApacheConfig must use AuthzSVNAccessFile (not AuthzSVNReposRelativeAccessFile) for ^/authz:\n%s", artifacts.ApacheConfig)
+	}
+	if strings.Contains(artifacts.ApacheConfig, goRepos) {
+		t.Errorf("ApacheConfig leaked goRepos path %q:\n%s", goRepos, artifacts.ApacheConfig)
+	}
+	joinedGoArgs := strings.Join(artifacts.GoArgs, " ")
+	if !strings.Contains(joinedGoArgs, "/single=repo:"+filepath.Join(goRepos, "basic")) ||
+		!strings.Contains(joinedGoArgs, "/extra-parent=parent:"+goRepos) ||
+		strings.Contains(joinedGoArgs, apacheRepos) {
+		t.Errorf("unexpected side-isolated ExtraMounts in GoArgs: %v", artifacts.GoArgs)
 	}
 
 	// Single-repo primary mount (--root-path / SVNPath) with RequireUser=true.
@@ -147,7 +161,9 @@ func TestDaemonSuiteOptionsValidationRejectsInvalidSpecs(t *testing.T) {
 		{"empty username", DaemonSuiteOptions{Users: map[string]string{"": "pw"}}},
 		{"colon in group name", DaemonSuiteOptions{Groups: map[string][]string{"bad:grp": {"alice"}}}},
 		{"space in group member", DaemonSuiteOptions{Groups: map[string][]string{"grp": {"alice bob"}}}},
-		{"bad extra mount", DaemonSuiteOptions{ExtraMounts: []ExtraMountSpec{{Prefix: "rel", Kind: ExtraMountRepo, Dir: "/tmp"}}}},
+		{"bad extra mount", DaemonSuiteOptions{ExtraMounts: []ExtraMountSpec{{Prefix: "rel", Kind: ExtraMountRepo, Dir: "basic"}}}},
+		{"shared absolute extra mount", DaemonSuiteOptions{ExtraMounts: []ExtraMountSpec{{Prefix: "/shared", Kind: ExtraMountRepo, Dir: t.TempDir()}}}},
+		{"partial side-specific extra mount", DaemonSuiteOptions{ExtraMounts: []ExtraMountSpec{{Prefix: "/half", Kind: ExtraMountRepo, ApacheDir: t.TempDir()}}}},
 		{"user mode without users", DaemonSuiteOptions{Locations: []DaemonLocationSpec{{Prefix: "/u", Mode: LocationModeUser}}}},
 		{"group mode without group", DaemonSuiteOptions{
 			Users:     map[string]string{"a": "b"},

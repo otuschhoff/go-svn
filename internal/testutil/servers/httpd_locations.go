@@ -52,10 +52,22 @@ const (
 
 // ExtraMountSpec describes a repeatable --location /prefix=parent:DIR or
 // /prefix=repo:DIR CLI mount and its corresponding Apache <Location> block.
+// Relative Dir paths resolve independently against each side's repositories
+// root (apacheReposRoot vs goReposRoot); ApacheDir and GoDir may also be
+// provided explicitly when side-specific absolute paths are required.
 type ExtraMountSpec struct {
-	Prefix string
-	Kind   ExtraMountKind
-	Dir    string
+	Prefix    string
+	Kind      ExtraMountKind
+	Dir       string
+	ApacheDir string
+	GoDir     string
+}
+
+func (em ExtraMountSpec) resolveDir(reposRoot, explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	return filepath.Join(reposRoot, em.Dir)
 }
 
 // DaemonLocationSpec describes one multi-location entry in gosvn-httpd's
@@ -324,7 +336,12 @@ func (opts DaemonSuiteOptions) validate() error {
 		return err
 	}
 	for _, em := range opts.ExtraMounts {
-		if !strings.HasPrefix(em.Prefix, "/") || (em.Kind != ExtraMountParent && em.Kind != ExtraMountRepo) || em.Dir == "" {
+		validSideDirs := em.ApacheDir != "" && em.GoDir != ""
+		validRelDir := em.Dir != "" && !filepath.IsAbs(em.Dir) && em.ApacheDir == "" && em.GoDir == ""
+		if !strings.HasPrefix(em.Prefix, "/") ||
+			strings.ContainsAny(em.Prefix+em.Dir+em.ApacheDir+em.GoDir, "\r\n\"") ||
+			(em.Kind != ExtraMountParent && em.Kind != ExtraMountRepo) ||
+			(!validSideDirs && !validRelDir) {
 			return fmt.Errorf("invalid extra mount %+v", em)
 		}
 	}
@@ -560,7 +577,7 @@ func buildGosvnBaseCLIArgs(goReposRoot, passwdPath, authzPath string, opts Daemo
 		}
 	}
 	for _, em := range opts.ExtraMounts {
-		args = append(args, "--location", fmt.Sprintf("%s=%s:%s", em.Prefix, em.Kind, em.Dir))
+		args = append(args, "--location", fmt.Sprintf("%s=%s:%s", em.Prefix, em.Kind, em.resolveDir(goReposRoot, em.GoDir)))
 	}
 	if passwdPath != "" {
 		args = append(args, "--password-file", passwdPath)
@@ -649,7 +666,7 @@ func renderDualApacheConfig(
 		writeApachePrimaryMount(&b, opts.MountPrefix, reposRoot, passwdPath, authzPath, opts)
 	}
 	for _, em := range opts.ExtraMounts {
-		writeApacheExtraMount(&b, em, passwdPath, authzPath, opts)
+		writeApacheExtraMount(&b, em, reposRoot, passwdPath, authzPath, opts)
 	}
 	hasPlain := false
 	for _, loc := range opts.Locations {
@@ -676,20 +693,24 @@ func writeApachePrimaryMount(b *strings.Builder, prefix, reposRoot, passwdPath, 
 	if opts.SingleRepoName != "" {
 		fmt.Fprintf(b, "  SVNPath %s\n", directiveQuote(filepath.Join(reposRoot, opts.SingleRepoName)))
 	} else {
-		fmt.Fprintf(b, "  SVNParentPath %s\n  SVNListParentPath On\n", directiveQuote(reposRoot))
+		// CLI --parent-path leaves ListParentPath false in gosvn-httpd; keep
+		// Apache aligned and use JSON Locations with ListParentPath: true for
+		// listing-enabled comparisons.
+		fmt.Fprintf(b, "  SVNParentPath %s\n  SVNListParentPath Off\n", directiveQuote(reposRoot))
 	}
 	fmt.Fprintf(b, "  SVNAllowBulkUpdates %s\n", opts.BulkUpdates)
 	writeApacheCLIAuthDirectives(b, passwdPath, opts.Realm, opts.RequireUser)
 	b.WriteString("</Location>\n")
 }
 
-func writeApacheExtraMount(b *strings.Builder, em ExtraMountSpec, passwdPath, authzPath string, opts DaemonSuiteOptions) {
+func writeApacheExtraMount(b *strings.Builder, em ExtraMountSpec, reposRoot, passwdPath, authzPath string, opts DaemonSuiteOptions) {
 	fmt.Fprintf(b, "<Location %s>\n  DAV svn\n", em.Prefix)
 	b.WriteString(davDirectives(opts.DisableV2, authzPath))
+	dir := em.resolveDir(reposRoot, em.ApacheDir)
 	if em.Kind == ExtraMountRepo {
-		fmt.Fprintf(b, "  SVNPath %s\n", directiveQuote(em.Dir))
+		fmt.Fprintf(b, "  SVNPath %s\n", directiveQuote(dir))
 	} else {
-		fmt.Fprintf(b, "  SVNParentPath %s\n  SVNListParentPath On\n", directiveQuote(em.Dir))
+		fmt.Fprintf(b, "  SVNParentPath %s\n  SVNListParentPath Off\n", directiveQuote(dir))
 	}
 	fmt.Fprintf(b, "  SVNAllowBulkUpdates %s\n", opts.BulkUpdates)
 	writeApacheCLIAuthDirectives(b, passwdPath, opts.Realm, opts.RequireUser)
