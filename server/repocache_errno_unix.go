@@ -15,10 +15,10 @@ func isDescriptorExhaustion(err error) bool {
 
 func effectiveMaxPooledRepos() int {
 	var lim syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil || lim.Cur == 0 {
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil || lim.Cur <= 0 {
 		return maxTotalPooledRepos
 	}
-	if lim.Cur >= uint64(maxTotalPooledRepos*fdPerPooledRepoBudget) {
+	if lim.Cur >= maxTotalPooledRepos*fdPerPooledRepoBudget {
 		return maxTotalPooledRepos
 	}
 	return int(lim.Cur / fdPerPooledRepoBudget)

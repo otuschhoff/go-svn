@@ -27,9 +27,9 @@ var (
 	defaultCacheOnce = sync.OnceValue(func() *fsfs.Cache {
 		return fsfs.NewCache(fsfs.DefaultCacheConfig())
 	})
-	poolHashSeed     = maphash.MakeSeed()
-	sharedRepos      [repoPoolShardCount]repoPoolShard
-	totalPooledRepos atomic.Int32
+	poolHashSeed    = maphash.MakeSeed()
+	sharedRepos     [repoPoolShardCount]repoPoolShard
+	idlePooledRepos atomic.Int32
 )
 
 // DefaultCache returns the process-wide shared FSFS read cache used when
@@ -196,7 +196,7 @@ func openPooledRepositoryWith(
 	}
 	maxRepos := effectiveMaxPooledRepos()
 	if maxRepos <= 0 {
-		if totalPooledRepos.Load() > 0 {
+		if idlePooledRepos.Load() > 0 {
 			evictAllIdleAcrossShards()
 		}
 		return openUnpooledRepository(ctx, absDir, cache, repCacheDriver)
@@ -216,7 +216,8 @@ func openPooledRepositoryWith(
 		_ = staleClose.Close()
 	}
 	if entry != nil {
-		return entry.repo, shard.makeRelease(entry), nil
+		trimIdlePoolToBudget(shardIdx, maxRepos)
+		return entry.repo, shard.makeRelease(shardIdx, entry), nil
 	}
 
 	// Proactively reclaim idle handles before opening new descriptors when the
@@ -224,7 +225,7 @@ func openPooledRepositoryWith(
 	if idle := shard.evictIdleIfFull(); idle != nil {
 		_ = idle.Close()
 	}
-	trimPoolToBudget(shardIdx, maxRepos-1)
+	trimIdlePoolToBudget(shardIdx, maxRepos-1)
 
 	opts := repos.OpenOptions{
 		Cache:          cache,
@@ -245,13 +246,13 @@ func openPooledRepositoryWith(
 		// Another goroutine inserted an identical fresh entry concurrently; close ours.
 		_ = opened.Close()
 	}
-	trimPoolToBudget(shardIdx, maxRepos)
-	return entry.repo, shard.makeRelease(entry), nil
+	trimIdlePoolToBudget(shardIdx, maxRepos)
+	return entry.repo, shard.makeRelease(shardIdx, entry), nil
 }
 
-func trimPoolToBudget(startIdx, maxAllowed int) {
-	for int(totalPooledRepos.Load()) > maxAllowed {
-		if !evictOneIdleAcrossShards(startIdx) && !unlinkOneLeasedAcrossShards(startIdx) {
+func trimIdlePoolToBudget(startIdx, maxAllowed int) {
+	for int(idlePooledRepos.Load()) > maxAllowed {
+		if !evictOneIdleAcrossShards(startIdx) {
 			return
 		}
 	}
@@ -261,8 +262,8 @@ func (s *repoPoolShard) removeEntryLocked(i int) *repos.Repository {
 	e := s.entries[i]
 	e.evicted = true
 	s.entries = append(s.entries[:i], s.entries[i+1:]...)
-	totalPooledRepos.Add(-1)
 	if e.leases == 0 {
+		idlePooledRepos.Add(-1)
 		return e.repo
 	}
 	return nil
@@ -304,24 +305,6 @@ func evictOneIdleAcrossShards(startIdx int) bool {
 	return false
 }
 
-func unlinkOneLeasedAcrossShards(startIdx int) bool {
-	for offset := range repoPoolShardCount {
-		sh := &sharedRepos[(startIdx+offset)%repoPoolShardCount]
-		sh.mu.Lock()
-		if len(sh.entries) > 0 {
-			if r := sh.removeEntryLocked(len(sh.entries) - 1); r != nil {
-				sh.mu.Unlock()
-				_ = r.Close()
-				return true
-			}
-			sh.mu.Unlock()
-			return true
-		}
-		sh.mu.Unlock()
-	}
-	return false
-}
-
 // CloseIdleRepositories evicts and closes all currently idle (unleased)
 // repositories retained by [OpenPooledRepository], releasing their cached
 // revision/pack file descriptors immediately while leaving active leases intact.
@@ -338,7 +321,7 @@ func evictAllIdleAcrossShards() int {
 		for _, e := range sh.entries {
 			if e.leases == 0 {
 				e.evicted = true
-				totalPooledRepos.Add(-1)
+				idlePooledRepos.Add(-1)
 				toClose = append(toClose, e.repo)
 				continue
 			}
@@ -362,6 +345,9 @@ func (s *repoPoolShard) acquireHit(key repoPoolKey, stamps repoDiskStamps) (*poo
 			continue
 		}
 		if e.stamps.matches(stamps) {
+			if e.leases == 0 {
+				idlePooledRepos.Add(-1)
+			}
 			e.leases++
 			if i > 0 {
 				copy(s.entries[1:i+1], s.entries[0:i])
@@ -384,6 +370,9 @@ func (s *repoPoolShard) insertOpened(key repoPoolKey, stamps repoDiskStamps, ope
 			continue
 		}
 		if e.stamps.matches(stamps) {
+			if e.leases == 0 {
+				idlePooledRepos.Add(-1)
+			}
 			e.leases++
 			if i > 0 {
 				copy(s.entries[1:i+1], s.entries[0:i])
@@ -410,11 +399,10 @@ func (s *repoPoolShard) insertOpened(key repoPoolKey, stamps repoDiskStamps, ope
 	s.entries = append(s.entries, nil)
 	copy(s.entries[1:], s.entries[:len(s.entries)-1])
 	s.entries[0] = fresh
-	totalPooledRepos.Add(1)
 	return fresh, toClose
 }
 
-func (s *repoPoolShard) makeRelease(entry *pooledRepoEntry) func() error {
+func (s *repoPoolShard) makeRelease(shardIdx int, entry *pooledRepoEntry) func() error {
 	var released atomic.Bool
 	return func() error {
 		if !released.CompareAndSwap(false, true) {
@@ -423,14 +411,22 @@ func (s *repoPoolShard) makeRelease(entry *pooledRepoEntry) func() error {
 		var closeNow *repos.Repository
 		s.mu.Lock()
 		entry.leases--
-		if entry.evicted && entry.leases <= 0 {
-			closeNow = entry.repo
+		if entry.evicted {
+			if entry.leases <= 0 {
+				closeNow = entry.repo
+			}
+		} else if entry.leases == 0 {
+			idlePooledRepos.Add(1)
 		}
 		s.mu.Unlock()
+		var closeErr error
 		if closeNow != nil {
-			return closeNow.Close()
+			closeErr = closeNow.Close()
 		}
-		return nil
+		if maxRepos := effectiveMaxPooledRepos(); int(idlePooledRepos.Load()) > maxRepos {
+			trimIdlePoolToBudget(shardIdx, maxRepos)
+		}
+		return closeErr
 	}
 }
 

@@ -99,9 +99,44 @@ func TestRepoPoolProcessWideBudgetAndEMFILEReclamation(t *testing.T) {
 		if err = rel(); err != nil {
 			t.Fatal(err)
 		}
-		if got := int(totalPooledRepos.Load()); got > maxTotalPooledRepos {
-			t.Fatalf("totalPooledRepos = %d, exceeds maxTotalPooledRepos (%d)", got, maxTotalPooledRepos)
+		if got := countIdlePooledRepos(); got > maxTotalPooledRepos {
+			t.Fatalf("idle pooled repos = %d, exceeds maxTotalPooledRepos (%d)", got, maxTotalPooledRepos)
 		}
+	}
+
+	// Overlapping burst: acquire maxTotalPooledRepos + 4 repositories across
+	// distinct shards BEFORE releasing any, then verify release trims idle
+	// handles back down to maxTotalPooledRepos.
+	const overlapWant = maxTotalPooledRepos + 4
+	overlapRoot := t.TempDir()
+	usedShards := make(map[int]bool, overlapWant)
+	overlapReleases := make([]func() error, 0, overlapWant)
+	for i := 0; len(overlapReleases) < overlapWant; i++ {
+		cand := filepath.Join(overlapRoot, fmt.Sprintf("overlap-%04d", i))
+		absCand, err := filepath.Abs(cand)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx := shardIndexForPath(absCand)
+		if usedShards[idx] {
+			continue
+		}
+		usedShards[idx] = true
+		createSingleRevRepo(t, absCand)
+		r, rel, err := OpenPooledRepository(ctx, absCand, cache, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		readSingleRevRepo(t, r)
+		overlapReleases = append(overlapReleases, rel)
+	}
+	for _, rel := range overlapReleases {
+		if err := rel(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := countIdlePooledRepos(); got > maxTotalPooledRepos {
+		t.Fatalf("idle pooled repos after overlapping burst release = %d, want <= %d", got, maxTotalPooledRepos)
 	}
 
 	if countIdlePooledRepos() == 0 {
@@ -172,13 +207,16 @@ func TestRepoPoolLowDescriptorLimitSubprocess(t *testing.T) {
 	}
 }
 
-func clampSoftNofile(t *testing.T, target uint64) {
+func clampSoftNofile(t *testing.T, desired syscall.Rlimit) {
 	t.Helper()
 	var orig syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &orig); err != nil {
 		t.Fatal(err)
 	}
-	cur := min(target, orig.Max)
+	cur := desired.Cur
+	if orig.Max > 0 && cur > orig.Max {
+		cur = orig.Max
+	}
 	// Darwin rejects Setrlimit when Max == RLIM_INFINITY; cap Max to cur as well.
 	lim := syscall.Rlimit{Cur: cur, Max: cur}
 	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
@@ -205,13 +243,13 @@ func runLowDescriptorChild(t *testing.T, mode string) {
 	case "tiny-rlimit":
 		// Clamp soft RLIMIT_NOFILE below fdPerPooledRepoBudget (64) so
 		// effectiveMaxPooledRepos() == 0 and handles close on release.
-		clampSoftNofile(t, 48)
+		clampSoftNofile(t, syscall.Rlimit{Cur: 48})
 	case "emfile-exhaust":
 		// Cap soft RLIMIT_NOFILE at 256 (effectiveMaxPooledRepos == 4), then
 		// fill all but 4 descriptors with /dev/null handles so the 4th repo
 		// deterministically hits real kernel EMFILE while 3 idle repos hold
 		// cached revision FDs, forcing evictAllIdleAcrossShards + retry.
-		clampSoftNofile(t, 256)
+		clampSoftNofile(t, syscall.Rlimit{Cur: 256})
 		for {
 			f, openErr := os.Open(os.DevNull)
 			if openErr != nil {
