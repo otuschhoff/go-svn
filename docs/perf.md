@@ -43,3 +43,12 @@ The checkout benchmark remains syscall-heavy and is the clearest optimization
 target. Future work should be profile-driven: prepared statement caching and
 bounded work-queue batching are candidates, but must preserve WC transaction and
 crash-recovery semantics.
+
+FSFS lock and parent-index digest writes (`db/locks/<3-hex>/<md5>`) match
+Apache Subversion `libsvn_fs_fs/lock.c:write_digest_file` by publishing via
+atomic temp-file write + close + rename without `fsync` (`flush = false`, since
+FSFS locks are advisory metadata outside immutable revision history), avoiding
+error-formatting allocations on `os.ErrNotExist` probes, and coalescing
+multi-path `LockMany` / `UnlockMany` batches (`fs.BatchLocker`) under a single
+`write-lock` acquisition, shared `HEAD` root snapshot, and deduplicated
+per-ancestor index update (`O(N)` instead of `O(N^2)` index rewrites).

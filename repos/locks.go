@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -210,6 +211,12 @@ func (batch *lockBatch) prepare(ctx context.Context, targets []lockTarget, flag 
 }
 
 func (batch *lockBatch) apply(ctx context.Context, ready []lockTarget, expiration time.Time, force, checkRevision bool) []byte {
+	if len(ready) == 0 {
+		return nil
+	}
+	if bl, ok := batch.repo.fs.(fs.BatchLocker); ok && len(ready) > 1 {
+		return batch.applyCoalesced(ctx, bl, ready, expiration, force, checkRevision)
+	}
 	var paths []byte
 	for _, target := range ready {
 		if err := ctx.Err(); err != nil {
@@ -222,6 +229,57 @@ func (batch *lockBatch) apply(ctx context.Context, ready []lockTarget, expiratio
 			paths = append(paths, '\n')
 		}
 		batch.report(target.name, lock, err)
+	}
+	return paths
+}
+
+func (batch *lockBatch) applyCoalesced(ctx context.Context, bl fs.BatchLocker, ready []lockTarget, expiration time.Time, force, checkRevision bool) []byte {
+	var paths []byte
+	if batch.unlock {
+		ut := make([]fs.BatchUnlockTarget, len(ready))
+		for i, t := range ready {
+			ut[i] = fs.BatchUnlockTarget{Path: t.path, Token: t.token}
+		}
+		errs, fatalErr := bl.UnlockBatch(ctx, ut, force)
+		if fatalErr != nil {
+			for _, t := range ready {
+				batch.report(t.name, nil, fatalErr)
+			}
+			return nil
+		}
+		for i, t := range ready {
+			if errs[i] == nil {
+				paths = append(paths, t.path...)
+				paths = append(paths, '\n')
+			}
+			batch.report(t.name, nil, errs[i])
+		}
+		return paths
+	}
+	inherited, _ := fsaccess.GetLockTarget(ctx)
+	lt := make([]fs.BatchLockTarget, len(ready))
+	for i, t := range ready {
+		lt[i] = fs.BatchLockTarget{
+			Path:          t.path,
+			Token:         t.token,
+			Revision:      t.revision,
+			CheckRevision: checkRevision,
+			DAVComment:    inherited.DAVComment,
+		}
+	}
+	results, fatalErr := bl.LockBatch(ctx, lt, batch.user, batch.comment, expiration, force)
+	if fatalErr != nil {
+		for _, t := range ready {
+			batch.report(t.name, nil, fatalErr)
+		}
+		return nil
+	}
+	for i, t := range ready {
+		if results[i].Err == nil {
+			paths = append(paths, t.path...)
+			paths = append(paths, '\n')
+		}
+		batch.report(t.name, results[i].Lock, results[i].Err)
 	}
 	return paths
 }

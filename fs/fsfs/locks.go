@@ -14,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -67,46 +69,147 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 		return nil, svn.ErrIncorrectParams
 	}
 	ctx = nonNilContext(ctx)
-	canonical, err := cleanPath(nodePath)
+	target, check := fsaccess.GetLockTarget(ctx)
+	results, err := filesystem.LockBatch(ctx, []fsapi.BatchLockTarget{{
+		Path:          nodePath,
+		Token:         token,
+		Revision:      target.Revision,
+		CheckRevision: check,
+		DAVComment:    target.DAVComment,
+	}}, owner, comment, expiration, steal)
 	if err != nil {
 		return nil, err
 	}
-	if canonical == "/" || !validLockToken(token) || owner == "" || strings.IndexByte(owner, 0) >= 0 || strings.IndexByte(comment, 0) >= 0 {
+	return results[0].Lock, results[0].Err
+}
+
+// LockBatch acquires locks across targets under a single repository write-lock
+// acquisition, sharing one HEAD RevisionRoot snapshot and coalescing dirty
+// ancestor lock-index rewrites per directory (porting libsvn_fs_fs/lock.c:lock_body).
+func (filesystem *FS) LockBatch(ctx context.Context, targets []fsapi.BatchLockTarget, owner, comment string, expiration time.Time, steal bool) ([]fsapi.BatchLockResult, error) {
+	if filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	if owner == "" || strings.IndexByte(owner, 0) >= 0 || strings.IndexByte(comment, 0) >= 0 {
 		return nil, lockError(svn.ErrIncorrectParams, "invalid lock parameters")
 	}
-	var result *svn.Lock
-	err = filesystem.withDBLock(ctx, "write-lock", func() error {
-		target, check := fsaccess.GetLockTarget(ctx)
-		if check {
-			if checkErr := filesystem.checkLockTarget(ctx, canonical, target.Revision); checkErr != nil {
-				return checkErr
+	results := make([]fsapi.BatchLockResult, len(targets))
+	err := filesystem.withDBLock(ctx, "write-lock", func() error {
+		head, root, rootErr := filesystem.openBatchLockRoot(ctx, targets)
+		if rootErr != nil {
+			return rootErr
+		}
+		perm := filesystem.lockReferencePerm()
+		now := time.Now().UTC()
+		var dirty map[string][]string
+		for i, t := range targets {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				results[i].Err = ctxErr
+				continue
 			}
+			lk, digest, stepErr := filesystem.lockOneUnderLock(ctx, t, head, root, owner, comment, now, expiration, steal, perm)
+			if stepErr != nil {
+				results[i].Err = stepErr
+				continue
+			}
+			results[i].Lock = lk
+			if dirty == nil {
+				dirty = make(map[string][]string)
+			}
+			scheduleLockAncestors(dirty, lk.Path, digest)
 		}
-		existing, getLockErr := filesystem.GetLock(ctx, canonical)
-		if getLockErr != nil {
-			return getLockErr
-		}
-		if existing != nil && !steal {
-			return svn.NewError(svn.ErrFSPathAlreadyLocked, fmt.Sprintf("Path '%s' is already locked by user '%s' in filesystem '%s'", canonical, existing.Owner, filesystem.currentUUID()))
-		}
-		result = &svn.Lock{Path: canonical, Token: token, Owner: owner, Comment: comment, IsDAVComment: target.DAVComment, CreationDate: time.Now().UTC(), ExpirationDate: expiration}
-		return filesystem.writeLock(result)
+		return filesystem.applyLockIndexUpdates(dirty, true, perm)
 	})
-	return result, err
+	if err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (filesystem *FS) openBatchLockRoot(ctx context.Context, targets []fsapi.BatchLockTarget) (svn.Revnum, fsapi.Root, error) {
+	needRoot := false
+	for _, t := range targets {
+		if t.CheckRevision {
+			needRoot = true
+			break
+		}
+	}
+	if !needRoot {
+		return svn.InvalidRevnum, nil, nil
+	}
+	head, err := filesystem.YoungestRevision(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	root, err := filesystem.RevisionRoot(ctx, head)
+	if err != nil {
+		return 0, nil, err
+	}
+	return head, root, nil
+}
+
+func (filesystem *FS) lockOneUnderLock(
+	ctx context.Context,
+	t fsapi.BatchLockTarget,
+	head svn.Revnum,
+	root fsapi.Root,
+	owner, comment string,
+	now, expiration time.Time,
+	steal bool,
+	perm os.FileMode,
+) (*svn.Lock, string, error) {
+	canonical, err := cleanPath(t.Path)
+	if err != nil {
+		return nil, "", err
+	}
+	if canonical == "/" || !validLockToken(t.Token) {
+		return nil, "", lockError(svn.ErrIncorrectParams, "invalid lock parameters")
+	}
+	if t.CheckRevision {
+		if checkErr := filesystem.checkLockTargetWithRoot(ctx, head, root, canonical, t.Revision); checkErr != nil {
+			return nil, "", checkErr
+		}
+	}
+	digest := lockDigest(canonical)
+	existing, children, err := readLockFile(filesystem.lockPath(digest))
+	if err != nil {
+		return nil, "", err
+	}
+	if existing != nil && existing.Path != canonical {
+		return nil, "", lockError(svn.ErrFSCorrupt, "lock path digest mismatch")
+	}
+	if existing != nil && !existing.ExpirationDate.IsZero() && now.After(existing.ExpirationDate) {
+		existing = nil
+	}
+	if existing != nil && !steal {
+		return nil, "", svn.NewError(svn.ErrFSPathAlreadyLocked, fmt.Sprintf("Path '%s' is already locked by user '%s' in filesystem '%s'", canonical, existing.Owner, filesystem.currentUUID()))
+	}
+	lock := &svn.Lock{
+		Path:           canonical,
+		Token:          t.Token,
+		Owner:          owner,
+		Comment:        comment,
+		IsDAVComment:   t.DAVComment,
+		CreationDate:   now,
+		ExpirationDate: expiration,
+	}
+	if err := filesystem.writeLockLeaf(digest, lock, children, perm); err != nil {
+		return nil, "", err
+	}
+	return lock, digest, nil
 }
 
 // Check HEAD under the same write lock as publication.
 //
 // Ported from subversion/libsvn_fs_fs/lock.c (1.15.0): check_lock.
-func (filesystem *FS) checkLockTarget(ctx context.Context, canonical string, revision svn.Revnum) error {
-	head, err := filesystem.YoungestRevision(ctx)
-	if err != nil {
-		return err
-	}
-	root, err := filesystem.RevisionRoot(ctx, head)
-	if err != nil {
-		return err
-	}
+func (filesystem *FS) checkLockTargetWithRoot(ctx context.Context, head svn.Revnum, root fsapi.Root, canonical string, revision svn.Revnum) error {
 	kind, err := root.CheckPath(ctx, canonical)
 	if err != nil {
 		return err
@@ -137,7 +240,7 @@ func (filesystem *FS) checkLockTarget(ctx context.Context, canonical string, rev
 	return nil
 }
 
-func (filesystem *FS) writeLock(lock *svn.Lock) error {
+func (filesystem *FS) writeLockLeaf(digest string, lock *svn.Lock, children []string, perm os.FileMode) error {
 	values := svn.Props{
 		"path":           []byte(lock.Path),
 		"token":          []byte(lock.Token),
@@ -152,11 +255,10 @@ func (filesystem *FS) writeLock(lock *svn.Lock) error {
 	if !lock.ExpirationDate.IsZero() {
 		values["expiration_date"] = []byte(svn.FormatDate(lock.ExpirationDate.UTC()))
 	}
-	digest := lockDigest(lock.Path)
-	if err := writeLockFile(filesystem.lockPath(digest), values); err != nil {
-		return err
+	if len(children) > 0 {
+		values["children"] = []byte(strings.Join(children, "\n") + "\n")
 	}
-	return filesystem.updateLockParents(lock.Path, digest, true)
+	return writeLockFile(filesystem.lockPath(digest), values, perm)
 }
 
 // Unlock removes a lock after checking its token and owner unless breakLock is set.
@@ -164,43 +266,127 @@ func (filesystem *FS) Unlock(ctx context.Context, nodePath, token string, breakL
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
 	}
-	ctx = nonNilContext(ctx)
-	canonical, err := cleanPath(nodePath)
+	errs, err := filesystem.UnlockBatch(ctx, []fsapi.BatchUnlockTarget{{Path: nodePath, Token: token}}, breakLock)
 	if err != nil {
 		return err
 	}
-	return filesystem.withDBLock(ctx, "write-lock", func() error {
-		lock, err := filesystem.GetLock(ctx, canonical)
-		if err != nil {
-			return err
-		}
-		if lock == nil || !breakLock && token != lock.Token {
-			return svn.NewError(svn.ErrFSNoSuchLock, fmt.Sprintf("No lock on path '%s' in filesystem '%s'", canonical, filesystem.currentUUID()))
-		}
-		if !breakLock {
-			if err := fsaccess.CheckUnlockOwner(ctx, lock, filesystem.currentUUID()); err != nil {
-				return err
+	return errs[0]
+}
+
+// UnlockBatch removes locks across targets under a single repository write-lock
+// acquisition and coalesces ancestor lock-index updates per directory
+// (porting libsvn_fs_fs/lock.c:unlock_body).
+func (filesystem *FS) UnlockBatch(ctx context.Context, targets []fsapi.BatchUnlockTarget, breakLock bool) ([]error, error) {
+	if filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	errs := make([]error, len(targets))
+	err := filesystem.withDBLock(ctx, "write-lock", func() error {
+		perm := filesystem.lockReferencePerm()
+		now := time.Now()
+		var dirty map[string][]string
+		for i, t := range targets {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				errs[i] = ctxErr
+				continue
 			}
+			canonical, digest, stepErr := filesystem.unlockOneUnderLock(ctx, t, now, breakLock, perm)
+			if stepErr != nil {
+				errs[i] = stepErr
+				continue
+			}
+			if dirty == nil {
+				dirty = make(map[string][]string)
+			}
+			scheduleLockAncestors(dirty, canonical, digest)
 		}
-		digest := lockDigest(canonical)
-		if err := removeLockFile(filesystem.lockPath(digest)); err != nil {
+		return filesystem.applyLockIndexUpdates(dirty, false, perm)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return errs, nil
+}
+
+func (filesystem *FS) unlockOneUnderLock(
+	ctx context.Context,
+	t fsapi.BatchUnlockTarget,
+	now time.Time,
+	breakLock bool,
+	perm os.FileMode,
+) (string, string, error) {
+	canonical, err := cleanPath(t.Path)
+	if err != nil {
+		return "", "", err
+	}
+	digest := lockDigest(canonical)
+	filePath := filesystem.lockPath(digest)
+	lock, children, err := readLockFile(filePath)
+	if err != nil {
+		return "", "", err
+	}
+	if lock != nil && lock.Path != canonical {
+		return "", "", lockError(svn.ErrFSCorrupt, "lock path digest mismatch")
+	}
+	if lock != nil && !lock.ExpirationDate.IsZero() && now.After(lock.ExpirationDate) {
+		lock = nil
+	}
+	if lock == nil || (!breakLock && t.Token != lock.Token) {
+		return "", "", svn.NewError(svn.ErrFSNoSuchLock, fmt.Sprintf("No lock on path '%s' in filesystem '%s'", canonical, filesystem.currentUUID()))
+	}
+	if !breakLock {
+		if ownerErr := fsaccess.CheckUnlockOwner(ctx, lock, filesystem.currentUUID()); ownerErr != nil {
+			return "", "", ownerErr
+		}
+	}
+	if len(children) > 0 {
+		if writeErr := writeLockFile(filePath, svn.Props{"children": []byte(strings.Join(children, "\n") + "\n")}, perm); writeErr != nil {
+			return "", "", writeErr
+		}
+	} else if rmErr := removeLockFile(filePath); rmErr != nil {
+		return "", "", rmErr
+	}
+	return canonical, digest, nil
+}
+
+// scheduleLockAncestors records childDigest on every ancestor directory of
+// nodePath up to "/" (matching libsvn_fs_fs/lock.c:schedule_index_update).
+func scheduleLockAncestors(dirty map[string][]string, nodePath, childDigest string) {
+	for parent := path.Dir(nodePath); ; parent = path.Dir(parent) {
+		dirty[parent] = append(dirty[parent], childDigest)
+		if parent == "/" {
+			return
+		}
+	}
+}
+
+func (filesystem *FS) applyLockIndexUpdates(dirty map[string][]string, add bool, perm os.FileMode) error {
+	for parent, digests := range dirty {
+		if err := updateLockIndexBatch(filesystem.lockPath(lockDigest(parent)), digests, add, perm); err != nil {
 			return err
 		}
-		return filesystem.updateLockParents(canonical, digest, false)
-	})
+	}
+	return nil
 }
 
 func (filesystem *FS) updateLockParents(nodePath, childDigest string, add bool) error {
-	// Repository paths are always '/'-separated; use path.Dir rather than
-	// filepath.Dir so Windows volume/UNC rules never alter repository paths.
-	for parent := path.Dir(nodePath); ; parent = path.Dir(parent) {
-		if err := updateLockIndex(filesystem.lockPath(lockDigest(parent)), childDigest, add); err != nil {
-			return err
-		}
-		if parent == "/" {
-			return nil
-		}
+	dirty := make(map[string][]string)
+	scheduleLockAncestors(dirty, nodePath, childDigest)
+	return filesystem.applyLockIndexUpdates(dirty, add, filesystem.lockReferencePerm())
+}
+
+func (filesystem *FS) lockReferencePerm() os.FileMode {
+	if info, err := os.Stat(filepath.Join(filesystem.path, "db", "current")); err == nil {
+		return info.Mode().Perm()
 	}
+	return txnHashFileMode
 }
 
 const (
@@ -211,47 +397,104 @@ const (
 	lockShardPrefixLen       = 3
 )
 
-func updateLockIndex(name, childDigest string, add bool) error {
-	values := make(svn.Props)
-	data, err := readBoundedFile(name, maxLockFileBytes)
+func readLockBytes(name string) ([]byte, error) {
+	data, err := svnio.ReadFileLimit(name, maxLockFileBytes)
 	if err == nil {
-		values, err = hashfile.Read(bytes.NewReader(data))
-		if err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		if errors.Is(err, svn.ErrFSCorrupt) {
-			return err
-		}
-		return fmt.Errorf("read parent lock index: %w", err)
+		return data, nil
 	}
-	children := strings.Fields(string(values["children"]))
-	set := make(map[string]bool, len(children)+1)
-	for _, child := range children {
-		set[child] = true
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
-	if add {
-		set[childDigest] = true
-	} else {
-		delete(set, childDigest)
+	if errors.Is(err, svnio.ErrFileTooLarge) {
+		return nil, corruptIndex("metadata file exceeds maximum size")
 	}
-	children = children[:0]
-	for child := range set {
-		children = append(children, child)
-	}
-	slices.Sort(children)
-	if len(children) == 0 {
-		return removeLockFile(name)
-	}
-	values["children"] = []byte(strings.Join(children, "\n") + "\n")
-	return writeLockFile(name, values)
+	return nil, fmt.Errorf("read lock file %q: %w", name, err)
 }
 
-func writeLockFile(name string, values svn.Props) error {
-	if err := os.MkdirAll(filepath.Dir(name), lockShardDirPerm); err != nil {
-		return fmt.Errorf("create lock shard: %w", err)
+func updateLockIndexBatch(name string, childDigests []string, add bool, perm os.FileMode) error {
+	values := make(svn.Props)
+	data, err := readLockBytes(name)
+	if err != nil {
+		return err
 	}
-	return writeHashAtomic(name, values)
+	if data != nil {
+		values, err = hashfile.Read(bytes.NewReader(data))
+		if err != nil {
+			return svn.Wrap(svn.ErrFSCorrupt, fmt.Sprintf("%s: parse lock file: %s", svn.ErrFSCorrupt, err), err)
+		}
+	}
+	existingChildren := strings.Fields(string(values["children"]))
+	set := make(map[string]struct{}, len(existingChildren)+len(childDigests))
+	for _, child := range existingChildren {
+		set[child] = struct{}{}
+	}
+	origCount := len(set)
+	for _, d := range childDigests {
+		if add {
+			set[d] = struct{}{}
+		} else {
+			delete(set, d)
+		}
+	}
+	// Matching lock.c:add_to_digest, skip rewriting unchanged parent indexes
+	// (e.g. when stealing an already-indexed lock).
+	if add && len(set) == origCount {
+		return nil
+	}
+	if len(set) == 0 && len(values["path"]) == 0 {
+		return removeLockFile(name)
+	}
+	if len(set) == 0 {
+		delete(values, "children")
+	} else {
+		children := make([]string, 0, len(set))
+		for child := range set {
+			children = append(children, child)
+		}
+		slices.Sort(children)
+		values["children"] = []byte(strings.Join(children, "\n") + "\n")
+	}
+	return writeLockFile(name, values, perm)
+}
+
+// writeLockFile writes a lock or parent-index digest file via atomic temp-file
+// rename without fsync, matching subversion/libsvn_fs_fs/lock.c:59-75
+// (write_digest_file -> svn_io_file_rename2(..., flush_to_disk=FALSE)).
+// It opens the temp file directly in the shard directory and creates the shard
+// directory only on ENOENT, avoiding redundant Stat/Chmod/Remove syscalls on
+// the hot path.
+func writeLockFile(name string, values svn.Props, perm os.FileMode) error {
+	var data bytes.Buffer
+	if err := hashfile.Write(&data, values); err != nil {
+		return fmt.Errorf("encode lock hashfile %s: %w", name, err)
+	}
+	dir := filepath.Dir(name)
+	tmpName := filepath.Join(dir, ".tmp-"+randomUUID())
+	tmp, err := os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) //nolint:gosec // repository-internal lock shard temp file
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(dir, lockShardDirPerm); mkErr != nil {
+			return fmt.Errorf("create lock shard: %w", mkErr)
+		}
+		tmp, err = os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) //nolint:gosec // repository-internal lock shard temp file
+	}
+	if err != nil {
+		return fmt.Errorf("create lock temp file %s: %w", tmpName, err)
+	}
+	_, writeErr := tmp.Write(data.Bytes())
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("write lock temp file %s: %w", tmpName, writeErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("close lock temp file %s: %w", tmpName, closeErr)
+	}
+	if err := svnio.Rename(tmpName, name); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("publish lock file %s: %w", name, err)
+	}
+	return nil
 }
 
 func removeLockFile(name string) error {
@@ -336,15 +579,9 @@ func (filesystem *FS) collectLock(digest, canonical string, depth svn.Depth, res
 }
 
 func readLockFile(name string) (*svn.Lock, []string, error) {
-	data, err := readBoundedFile(name, maxLockFileBytes)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil, nil
-	}
-	if err != nil {
-		if errors.Is(err, svn.ErrFSCorrupt) {
-			return nil, nil, err
-		}
-		return nil, nil, fmt.Errorf("read lock file: %w", err)
+	data, err := readLockBytes(name)
+	if err != nil || data == nil {
+		return nil, nil, err
 	}
 	values, err := hashfile.Read(bytes.NewReader(data))
 	if err != nil {

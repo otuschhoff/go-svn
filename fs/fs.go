@@ -140,6 +140,35 @@ type TxnOpener interface {
 	OpenTxn(context.Context, string) (Txn, error)
 }
 
+// BatchLockTarget describes one file to lock in a coalesced batch.
+type BatchLockTarget struct {
+	Path          string
+	Token         string
+	Revision      svn.Revnum
+	CheckRevision bool
+	DAVComment    bool
+}
+
+// BatchLockResult holds the per-target outcome of [BatchLocker.LockBatch].
+type BatchLockResult struct {
+	Lock *svn.Lock
+	Err  error
+}
+
+// BatchUnlockTarget describes one path to unlock in a coalesced batch.
+type BatchUnlockTarget struct {
+	Path  string
+	Token string
+}
+
+// BatchLocker is implemented by filesystems that execute multi-path lock and
+// unlock batches under a single write lock with deduplicated ancestor-index
+// updates (matching libsvn_fs_fs/lock.c:lock_body and unlock_body).
+type BatchLocker interface {
+	LockBatch(ctx context.Context, targets []BatchLockTarget, owner, comment string, expiration time.Time, steal bool) ([]BatchLockResult, error)
+	UnlockBatch(ctx context.Context, targets []BatchUnlockTarget, breakLock bool) ([]error, error)
+}
+
 // Txn collects edits against a base revision until commit or abort.
 type Txn interface { //nolint:interfacebloat // BeginTxn and OpenTxn return the same public transaction lifecycle and property API.
 	Name() string
