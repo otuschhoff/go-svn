@@ -1025,6 +1025,9 @@ func parseDirectoryEntries(data []byte) (map[string]directoryEntry, error) {
 func directoryValues(values svn.Props, txn string) (map[string]directoryEntry, error) {
 	entries := make(map[string]directoryEntry, len(values))
 	for name, value := range values {
+		if name == "" || name == "." || name == ".." || strings.IndexByte(name, '/') >= 0 || strings.IndexByte(name, 0) >= 0 {
+			return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid directory entry name %q", name))
+		}
 		kindBytes, idBytes, ok := bytes.Cut(value, []byte{' '})
 		if !ok {
 			return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid directory entry %q", value))

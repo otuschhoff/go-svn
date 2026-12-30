@@ -234,4 +234,12 @@ func TestMergeinfoDAGPruningLinearUpgradeFallbackAndTxnFileLengthConformity(t *t
 	if cErr := r1.(*Root).collectChildrenMergeinfo(ctx, "/trunk", trunkNode, true, 5, nil, make(map[string]mergeinfo.Mergeinfo), 0); !errors.Is(cErr, svn.ErrFSCorrupt) {
 		t.Fatalf("collectChildrenMergeinfo(inflated parent count) = %v, want ErrFSCorrupt", cErr)
 	}
+
+	// 4. directoryValues rejects empty, ".", "..", slash-containing, and NUL-containing
+	// child names on disk with ErrFSCorrupt before any ID traversal.
+	for _, badName := range []string{"", ".", "..", "a/b", "../sibling", "bad\x00name"} {
+		if _, dErr := directoryValues(svn.Props{badName: []byte("file 0-1.0.r1/3")}, ""); !errors.Is(dErr, svn.ErrFSCorrupt) {
+			t.Fatalf("directoryValues(%q) = %v, want ErrFSCorrupt", badName, dErr)
+		}
+	}
 }
