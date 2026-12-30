@@ -136,6 +136,15 @@ func TestMergeinfoForPathsModesAdjustmentIssue3896AndLinearFallbackConformity(t 
 		t.Fatalf("legacy Root.Mergeinfo(/masked, true) = %v, want ErrMergeinfoParseError", legacyErr)
 	}
 
+	// Nearest-ancestor walk skips loading target properties while still populating targetNode.
+	nearestSt, err := snap.walkMergeinfoAncestry(ctx, "/copy/f", mergeinfo.InheritanceNearestAncestor, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nearestSt.hasTarget || nearestSt.targetRaw != nil || nearestSt.targetNode.Kind != svn.NodeFile || !nearestSt.hasNearest || nearestSt.nearestPath != "/copy" {
+		t.Fatalf("walkMergeinfoAncestry(NearestAncestor, /copy/f) = %+v, want target props skipped and targetNode/nearest populated", nearestSt)
+	}
+
 	// 3. Linear upgraded repository (LayoutLinear without minfo-cnt/minfo-here)
 	// resolves inherited mergeinfo accurately via !trustCounts fallback.
 	linDir := filepath.Join(t.TempDir(), "linear")
@@ -191,5 +200,16 @@ func TestMergeinfoForPathsModesAdjustmentIssue3896AndLinearFallbackConformity(t 
 	}
 	if got := formatCatalogStrings(upCat); !maps.Equal(got, map[string]string{"branch/sub": "/trunk/sub:1-2"}) {
 		t.Fatalf("upgraded linear MergeinfoForPaths = %v", got)
+	}
+
+	// Explicit mode on LayoutLinear does not load ancestor property representations.
+	corruptRootCopy := *upR1
+	corruptRootCopy.root.Properties = &Representation{Revision: 99, Item: 99, Length: 99, ExpandedSize: 99}
+	expCat, err := corruptRootCopy.MergeinfoForPaths(ctx, []string{"/branch"}, mergeinfo.InheritanceExplicit, false, true)
+	if err != nil {
+		t.Fatalf("linear InheritanceExplicit with unreadable root props = %v, want nil", err)
+	}
+	if got := formatCatalogStrings(expCat); !maps.Equal(got, map[string]string{"branch": "/trunk:1-2"}) {
+		t.Fatalf("linear InheritanceExplicit(/branch) = %v", got)
 	}
 }

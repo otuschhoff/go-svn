@@ -651,7 +651,12 @@ func (root *Root) stepMergeinfoChild(ctx context.Context, parent NodeRevision, n
 	return child, nil
 }
 
-func (root *Root) walkMergeinfoAncestry(ctx context.Context, cleaned string, trustCounts bool) (mergeinfoWalkState, error) {
+func (root *Root) walkMergeinfoAncestry(
+	ctx context.Context,
+	cleaned string,
+	inheritance mergeinfo.Inheritance,
+	trustCounts bool,
+) (mergeinfoWalkState, error) {
 	var st mergeinfoWalkState
 	node := root.root
 	if trustCounts && !validNodeMergeinfoCounts(node) {
@@ -664,7 +669,7 @@ func (root *Root) walkMergeinfoAncestry(ctx context.Context, cleaned string, tru
 			return st, err
 		}
 		curPath := cleaned[:max(1, len(cleaned)-len(rest)-1)]
-		if err := root.recordAncestorMergeinfo(ctx, node, curPath, trustCounts, &st); err != nil {
+		if err := root.recordAncestorMergeinfo(ctx, node, curPath, inheritance, trustCounts, &st); err != nil {
 			return st, err
 		}
 		var name string
@@ -675,15 +680,28 @@ func (root *Root) walkMergeinfoAncestry(ctx context.Context, cleaned string, tru
 			return st, stepErr
 		}
 	}
-	raw, found, err := root.loadExplicitMergeinfoRaw(ctx, node, trustCounts)
-	if err != nil {
-		return st, err
+	st.targetNode = node
+	if inheritance != mergeinfo.InheritanceNearestAncestor {
+		raw, found, err := root.loadExplicitMergeinfoRaw(ctx, node, trustCounts)
+		if err != nil {
+			return st, err
+		}
+		st.targetRaw, st.hasTarget = raw, found
 	}
-	st.targetNode, st.targetRaw, st.hasTarget = node, raw, found
 	return st, nil
 }
 
-func (root *Root) recordAncestorMergeinfo(ctx context.Context, node NodeRevision, curPath string, trustCounts bool, st *mergeinfoWalkState) error {
+func (root *Root) recordAncestorMergeinfo(
+	ctx context.Context,
+	node NodeRevision,
+	curPath string,
+	inheritance mergeinfo.Inheritance,
+	trustCounts bool,
+	st *mergeinfoWalkState,
+) error {
+	if inheritance == mergeinfo.InheritanceExplicit {
+		return nil
+	}
 	if trustCounts {
 		if node.MergeinfoHere {
 			st.nearestNode, st.nearestPath, st.hasNearest = node, curPath, true
@@ -782,7 +800,7 @@ func (root *Root) MergeinfoForPaths(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		st, err := root.walkMergeinfoAncestry(ctx, cleaned, trustCounts)
+		st, err := root.walkMergeinfoAncestry(ctx, cleaned, inheritance, trustCounts)
 		if err != nil {
 			return nil, err
 		}
