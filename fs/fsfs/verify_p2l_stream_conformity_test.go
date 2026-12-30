@@ -136,4 +136,33 @@ func TestVerifyStreamingP2LAndAddressableIndexBounds(t *testing.T) {
 	if _, locErr := overflowHdr.readLocations(ctx, bytes.NewReader([]byte{0, 0})); !errors.Is(locErr, svn.ErrFSCorrupt) {
 		t.Fatalf("readLocations(overflowing totalEntries) = %v, want ErrFSCorrupt", locErr)
 	}
+
+	// 6. Non-EOF I/O errors during parseP2LSection (marker read and varint read)
+	// propagate the underlying I/O error rather than masking it as ErrFSCorrupt.
+	errDiskIO := errors.New("injected disk read failure")
+	if _, ioErr := parseP2LSection(ctx, failingReader{err: errDiskIO}, 64, 8, 0); !errors.Is(ioErr, errDiskIO) || errors.Is(ioErr, svn.ErrFSCorrupt) {
+		t.Fatalf("parseP2LSection(marker I/O error) = %v, want %v without ErrFSCorrupt", ioErr, errDiskIO)
+	}
+	prefixThenFail := &prefixThenErrReader{prefix: []byte(p2lIndexMarker), err: errDiskIO}
+	if _, ioErr := parseP2LSection(ctx, prefixThenFail, 64, 8, 0); !errors.Is(ioErr, errDiskIO) || errors.Is(ioErr, svn.ErrFSCorrupt) {
+		t.Fatalf("parseP2LSection(varint I/O error) = %v, want %v without ErrFSCorrupt", ioErr, errDiskIO)
+	}
+}
+
+type failingReader struct{ err error }
+
+func (f failingReader) Read([]byte) (int, error) { return 0, f.err }
+
+type prefixThenErrReader struct {
+	prefix []byte
+	err    error
+}
+
+func (p *prefixThenErrReader) Read(dst []byte) (int, error) {
+	if len(p.prefix) == 0 {
+		return 0, p.err
+	}
+	n := copy(dst, p.prefix)
+	p.prefix = p.prefix[n:]
+	return n, nil
 }

@@ -860,7 +860,10 @@ func parseP2LSection(ctx context.Context, section io.Reader, sectionLen, fileSiz
 	br := acquireRepBufReader(section)
 	defer releaseRepBufReader(br)
 	var prefix [len(p2lIndexMarker)]byte
-	if _, err := io.ReadFull(br, prefix[:]); err != nil || string(prefix[:]) != p2lIndexMarker {
+	if _, err := io.ReadFull(br, prefix[:]); err != nil {
+		return nil, p2lReadOrCorruptError(err, "missing P2L index marker")
+	}
+	if string(prefix[:]) != p2lIndexMarker {
 		return nil, corruptIndex("missing P2L index marker")
 	}
 	stream := varintReader{r: br, limit: sectionLen - int64(len(p2lIndexMarker))}
@@ -938,25 +941,32 @@ func sortAndDeduplicateP2L(entries []p2lEntry) ([]p2lEntry, error) {
 	return out, nil
 }
 
+func p2lReadOrCorruptError(err error, detail string) error {
+	if err != nil && !errors.Is(err, svn.ErrFSCorrupt) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return err
+	}
+	return corruptIndex(detail)
+}
+
 func (reader *varintReader) readP2LHeader(ctx context.Context, fileSize int64, first svn.Revnum) ([]int64, int64, error) {
 	firstRevision, err := reader.unsigned()
 	if err != nil || first < 0 || firstRevision != uint64(first) {
-		return nil, 0, corruptIndex("invalid P2L first revision")
+		return nil, 0, p2lReadOrCorruptError(err, "invalid P2L first revision")
 	}
 	declaredSize, err := reader.unsigned()
 	if err != nil || fileSize < 0 || declaredSize != uint64(fileSize) {
-		return nil, 0, corruptIndex("P2L file size mismatch")
+		return nil, 0, p2lReadOrCorruptError(err, "P2L file size mismatch")
 	}
 	pageSize, err := reader.unsigned()
 	if err != nil || !powerOfTwoUnsigned(pageSize) || pageSize > uint64(math.MaxInt) {
-		return nil, 0, corruptIndex("invalid P2L page size")
+		return nil, 0, p2lReadOrCorruptError(err, "invalid P2L page size")
 	}
 	pageCount, err := reader.unsigned()
 	wantPages := (declaredSize-1)/pageSize + 1
 	maxPageSlices := uint64(math.MaxInt) / 8
 	rem := reader.remaining()
 	if err != nil || declaredSize == 0 || pageCount != wantPages || pageCount > maxPageSlices || int64(pageCount) > rem {
-		return nil, 0, corruptIndex("invalid P2L page count")
+		return nil, 0, p2lReadOrCorruptError(err, "invalid P2L page count")
 	}
 	pageSizes := make([]int64, 0, min(pageCount, maxP2LInitialEntries))
 	for range pageCount {
@@ -965,7 +975,7 @@ func (reader *varintReader) readP2LHeader(ctx context.Context, fileSize int64, f
 		}
 		sz, readErr := reader.unsigned()
 		if readErr != nil || sz > math.MaxInt64 {
-			return nil, 0, corruptIndex("invalid P2L page size")
+			return nil, 0, p2lReadOrCorruptError(readErr, "invalid P2L page size")
 		}
 		pageSizes = append(pageSizes, int64(sz))
 	}
@@ -1000,7 +1010,7 @@ func appendP2LEntry(entries []p2lEntry, entry p2lEntry) ([]p2lEntry, bool, error
 func (page *p2lPageReader) readEntries(ctx context.Context, fileSize, indexedSize int64, entries []p2lEntry) ([]p2lEntry, bool, error) {
 	start, err := page.unsigned()
 	if err != nil || start > math.MaxInt64 || int64(start) > fileSize {
-		return nil, false, corruptIndex("invalid P2L item offset")
+		return nil, false, p2lReadOrCorruptError(err, "invalid P2L item offset")
 	}
 	offset := int64(start)
 	ordered := true
@@ -1030,7 +1040,7 @@ func (page *p2lPageReader) readEntries(ctx context.Context, fileSize, indexedSiz
 func (page *p2lPageReader) readEntry(offset, indexedSize int64) (p2lEntry, error) {
 	size, err := page.unsigned()
 	if err != nil || size > math.MaxInt64 || offset > indexedSize-int64(size) {
-		return p2lEntry{}, corruptIndex("invalid P2L item size")
+		return p2lEntry{}, p2lReadOrCorruptError(err, "invalid P2L item size")
 	}
 	page.compound, err = page.readDelta(page.compound, "item")
 	if err != nil {
@@ -1045,7 +1055,7 @@ func (page *p2lPageReader) readEntry(offset, indexedSize int64) (p2lEntry, error
 	}
 	checksum, err := page.unsigned()
 	if err != nil || checksum > math.MaxUint32 || page.revision < 0 {
-		return p2lEntry{}, corruptIndex("invalid P2L entry")
+		return p2lEntry{}, p2lReadOrCorruptError(err, "invalid P2L entry")
 	}
 	return p2lEntry{
 		offset: offset, size: int64(size), kind: uint64(page.compound & p2lTypeMask),
@@ -1104,7 +1114,10 @@ func (reader *varintReader) unsigned() (uint64, error) {
 		}
 		current, err := reader.r.ReadByte()
 		if err != nil {
-			return 0, corruptIndex("truncated index integer")
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return 0, corruptIndex("truncated index integer")
+			}
+			return 0, fmt.Errorf("read index byte: %w", err)
 		}
 		reader.read++
 		if shift == 63 && current > 1 {
