@@ -657,21 +657,22 @@ func (root *Root) walkMergeinfoAncestry(ctx context.Context, cleaned string, tru
 	if trustCounts && !validNodeMergeinfoCounts(node) {
 		return st, svn.NewError(svn.ErrFSCorrupt, "inconsistent mergeinfo count in node-revision")
 	}
-	if cleaned != "/" {
-		curPath := "/"
-		for name := range strings.SplitSeq(strings.TrimPrefix(cleaned, "/"), "/") {
-			if err := ctx.Err(); err != nil {
-				return st, err
-			}
-			if err := root.recordAncestorMergeinfo(ctx, node, curPath, trustCounts, &st); err != nil {
-				return st, err
-			}
-			var stepErr error
-			node, stepErr = root.stepMergeinfoChild(ctx, node, name, cleaned, trustCounts)
-			if stepErr != nil {
-				return st, stepErr
-			}
-			curPath = path.Join(curPath, name)
+	// Slice prefixes of cleaned directly instead of rebuilding curPath with
+	// path.Join on every depth step (avoiding O(depth^2) string copying).
+	for rest := cleaned[1:]; rest != ""; {
+		if err := ctx.Err(); err != nil {
+			return st, err
+		}
+		curPath := cleaned[:max(1, len(cleaned)-len(rest)-1)]
+		if err := root.recordAncestorMergeinfo(ctx, node, curPath, trustCounts, &st); err != nil {
+			return st, err
+		}
+		var name string
+		name, rest, _ = strings.Cut(rest, "/")
+		var stepErr error
+		node, stepErr = root.stepMergeinfoChild(ctx, node, name, cleaned, trustCounts)
+		if stepErr != nil {
+			return st, stepErr
 		}
 	}
 	raw, found, err := root.loadExplicitMergeinfoRaw(ctx, node, trustCounts)
@@ -818,7 +819,10 @@ func (root *Root) collectTargetDescendantsMergeinfo(
 			return nil
 		}
 	}
-	return root.collectChildrenMergeinfo(ctx, cleaned, targetNode, trustCounts, remaining, nil, catalog, 0)
+	// Apache Subversion 1.15.0 libsvn_fs_fs/tree.c:crawl_directory_dag_for_mergeinfo
+	// suppresses SVN_ERR_MERGEINFO_PARSE_ERROR per descendant node (Issue #3896)
+	// while continuing to collect valid siblings and deeper descendants.
+	return root.collectChildrenMergeinfo(ctx, cleaned, targetNode, trustCounts, true, remaining, nil, catalog, 0)
 }
 
 // Mergeinfo returns explicit mergeinfo on nodePath and, when descendants is true, on its descendants.
@@ -854,7 +858,7 @@ func (root *Root) MergeinfoFiltered(ctx context.Context, nodePath string, descen
 	// without scanning every node on every merge/log -g query). Linear repositories
 	// fall back to full scanning so pre-upgrade format 1/2 revisions work too.
 	trustCounts := root.filesystem.format.Number >= minMergeinfoFormat && root.filesystem.format.Layout == LayoutSharded
-	if err := root.collectMergeinfoDAG(ctx, cleaned, node, descendants, trustCounts, readable, result, 0); err != nil {
+	if err := root.collectMergeinfoDAG(ctx, cleaned, node, descendants, trustCounts, false, readable, result, 0); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -893,7 +897,7 @@ func (root *Root) collectMergeinfoDAG(
 	ctx context.Context,
 	nodePath string,
 	node NodeRevision,
-	descendants, trustCounts bool,
+	descendants, trustCounts, ignoreParseErr bool,
 	readable func(context.Context, string) (bool, error),
 	result map[string]mergeinfo.Mergeinfo,
 	depth int,
@@ -913,7 +917,7 @@ func (root *Root) collectMergeinfoDAG(
 		}
 	}
 	if node.Properties != nil && (!trustCounts || node.MergeinfoHere) {
-		if propErr := root.collectNodeMergeinfo(ctx, nodePath, node, readable, result); propErr != nil {
+		if propErr := root.collectNodeMergeinfo(ctx, nodePath, node, ignoreParseErr, readable, result); propErr != nil {
 			return propErr
 		}
 	}
@@ -929,14 +933,14 @@ func (root *Root) collectMergeinfoDAG(
 			return nil
 		}
 	}
-	return root.collectChildrenMergeinfo(ctx, nodePath, node, trustCounts, remaining, readable, result, depth)
+	return root.collectChildrenMergeinfo(ctx, nodePath, node, trustCounts, ignoreParseErr, remaining, readable, result, depth)
 }
 
 func (root *Root) collectChildrenMergeinfo(
 	ctx context.Context,
 	nodePath string,
 	node NodeRevision,
-	trustCounts bool,
+	trustCounts, ignoreParseErr bool,
 	remaining int64,
 	readable func(context.Context, string) (bool, error),
 	result map[string]mergeinfo.Mergeinfo,
@@ -962,7 +966,7 @@ func (root *Root) collectChildrenMergeinfo(
 		if skip {
 			continue
 		}
-		if stepErr := root.collectMergeinfoDAG(ctx, path.Join(nodePath, name), child, true, trustCounts, readable, result, depth+1); stepErr != nil {
+		if stepErr := root.collectMergeinfoDAG(ctx, path.Join(nodePath, name), child, true, trustCounts, ignoreParseErr, readable, result, depth+1); stepErr != nil {
 			return stepErr
 		}
 		if trustCounts {
@@ -988,7 +992,7 @@ func checkChildMergeinfoStep(child NodeRevision, trustCounts bool, remaining int
 	return child.MergeinfoCount == 0, nil
 }
 
-func (root *Root) collectNodeMergeinfo(ctx context.Context, nodePath string, node NodeRevision, readable func(context.Context, string) (bool, error), result map[string]mergeinfo.Mergeinfo) error {
+func (root *Root) collectNodeMergeinfo(ctx context.Context, nodePath string, node NodeRevision, ignoreParseErr bool, readable func(context.Context, string) (bool, error), result map[string]mergeinfo.Mergeinfo) error {
 	relPath := strings.TrimPrefix(nodePath, "/")
 	if readable != nil {
 		ok, err := readable(ctx, relPath)
@@ -1006,6 +1010,9 @@ func (root *Root) collectNodeMergeinfo(ctx context.Context, nodePath string, nod
 	}
 	parsed, err := mergeinfo.Parse(string(raw))
 	if err != nil {
+		if ignoreParseErr && errors.Is(err, svn.ErrMergeinfoParseError) {
+			return nil
+		}
 		return err
 	}
 	result[relPath] = parsed

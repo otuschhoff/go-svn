@@ -50,7 +50,7 @@ func TestMergeinfoForPathsModesAdjustmentIssue3896AndLinearFallbackConformity(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range []string{"/old", "/copy", "/noninh", "/noninh/sub", "/masked", "/masked/child"} {
+	for _, d := range []string{"/old", "/copy", "/noninh", "/noninh/sub", "/masked", "/masked/child", "/masked/child/grand", "/masked/sibling"} {
 		if err = txRoot.MakeDir(ctx, d); err != nil {
 			t.Fatal(err)
 		}
@@ -64,12 +64,14 @@ func TestMergeinfoForPathsModesAdjustmentIssue3896AndLinearFallbackConformity(t 
 		}
 	}
 	for p, raw := range map[string]string{
-		"/":             "/src:1,2*",
-		"/copy":         "/other:3-4,5*",
-		"/copy/f":       "/file:6",
-		"/noninh":       "/trunk:9*",
-		"/masked":       "/valid:1-3",
-		"/masked/child": "not-valid-mergeinfo",
+		"/":                   "/src:1,2*",
+		"/copy":               "/other:3-4,5*",
+		"/copy/f":             "/file:6",
+		"/noninh":             "/trunk:9*",
+		"/masked":             "/valid:1-3",
+		"/masked/child":       "not-valid-mergeinfo",
+		"/masked/child/grand": "/grand:7",
+		"/masked/sibling":     "/sib:8",
 	} {
 		if err = txRoot.ChangeNodeProp(ctx, p, props.Mergeinfo, []byte(raw)); err != nil {
 			t.Fatal(err)
@@ -113,6 +115,11 @@ func TestMergeinfoForPathsModesAdjustmentIssue3896AndLinearFallbackConformity(t 
 		{"nearest_ancestor_with_desc", "copy", mergeinfo.InheritanceNearestAncestor, true, true, map[string]string{"copy": "/src/copy:1", "copy/f": "/file:6"}},
 		{"non_inheritable_only_ancestor", "noninh/sub", mergeinfo.InheritanceInherited, false, true, map[string]string{"noninh/sub": ""}},
 		{"issue_3896_masks_ancestor", "masked/child", mergeinfo.InheritanceInherited, false, true, nil},
+		{"issue_3896_descendants_skip_malformed_and_keep_siblings_and_grandchildren", "masked", mergeinfo.InheritanceExplicit, true, true, map[string]string{
+			"masked":             "/valid:1-3",
+			"masked/child/grand": "/grand:7",
+			"masked/sibling":     "/sib:8",
+		}},
 	} {
 		cat, mErr := snap.MergeinfoForPaths(ctx, []string{tc.path}, tc.mode, tc.descendants, tc.adjust)
 		if mErr != nil {
@@ -122,6 +129,11 @@ func TestMergeinfoForPathsModesAdjustmentIssue3896AndLinearFallbackConformity(t 
 		if !maps.Equal(got, tc.want) {
 			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
+	}
+
+	// Legacy Root.Mergeinfo contract still surfaces ErrMergeinfoParseError on malformed descendants.
+	if _, legacyErr := snap.Mergeinfo(ctx, "/masked", true); !errors.Is(legacyErr, svn.ErrMergeinfoParseError) {
+		t.Fatalf("legacy Root.Mergeinfo(/masked, true) = %v, want ErrMergeinfoParseError", legacyErr)
 	}
 
 	// 3. Linear upgraded repository (LayoutLinear without minfo-cnt/minfo-here)

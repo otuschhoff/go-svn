@@ -401,7 +401,18 @@ func (repository *Repository) collectReadableNodeMergeinfo(ctx context.Context, 
 	return nil
 }
 
+type inheritedMergeinfoRoot interface {
+	MergeinfoForPaths(ctx context.Context, paths []string, inheritance mergeinfo.Inheritance, includeDescendants, adjustInherited bool) (mergeinfo.Catalog, error)
+}
+
 func mergeinfoForPath(ctx context.Context, root fs.Root, target string, inheritance mergeinfo.Inheritance) (mergeinfo.Mergeinfo, error) {
+	if fast, ok := root.(inheritedMergeinfoRoot); ok {
+		cat, err := fast.MergeinfoForPaths(ctx, []string{target}, inheritance, false, true)
+		if err != nil {
+			return nil, err
+		}
+		return cat[target], nil
+	}
 	targetFS := "/"
 	if target != "" {
 		targetFS = "/" + target
