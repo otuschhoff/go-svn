@@ -81,15 +81,6 @@ func conflictPath(changes map[string]fsapi.PathChange, parents map[string]bool, 
 			return name
 		}
 	}
-	// Apache Subversion 1.15.0 libsvn_fs_fs/tree.c:merge + compare_dir_structure
-	// (Issues #418, #2751): directory property changes require an unchanged
-	// direct child set (no additions, deletions, or replacements).
-	if name != "/" && (upstream.Kind == fsapi.ChangeAdd || upstream.Kind == fsapi.ChangeDelete || upstream.Kind == fsapi.ChangeReplace) {
-		parentDir := path.Dir(name)
-		if parentChange, ok := changes[parentDir]; ok && parentChange.Kind == fsapi.ChangeModify && parentChange.PropsModified {
-			return parentDir
-		}
-	}
 	for name != "/" {
 		name = path.Dir(name)
 		switch changes[name].Kind {

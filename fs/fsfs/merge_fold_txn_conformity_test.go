@@ -186,7 +186,54 @@ func TestMergeApacheFileAndDirStructureConflictConformity(t *testing.T) {
 		t.Fatalf("dir propchange vs upstream child add Commit = %v, want ErrFSConflict at '/dir'", err)
 	}
 
-	// 2c. Empty transaction opened at r1 rebases cleanly onto HEAD (r7) and commits r8.
+	// 2c. Directory propchange when an intermediate revision adds /dir/tmp and
+	// a later revision deletes /dir/tmp SUCCEEDS because HEAD's child structure
+	// matches the base revision (Apache tree.c:merge compares ancestor vs HEAD).
+	dirPropTransientTxn, err := f.BeginTxn(ctx, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirPropTransientRoot, err := dirPropTransientTxn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = dirPropTransientRoot.ChangeNodeProp(ctx, "/dir", "dir:transient-ok", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	addTmpTxn, err := f.BeginTxn(ctx, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addTmpRoot, err := addTmpTxn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = addTmpRoot.MakeFile(ctx, "/dir/tmp.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = addTmpTxn.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	delTmpTxn, err := f.BeginTxn(ctx, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delTmpRoot, err := delTmpTxn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = delTmpRoot.Delete(ctx, "/dir/tmp.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = delTmpTxn.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	rev10, err := dirPropTransientTxn.Commit(ctx, nil, false)
+	if err != nil || rev10 != 10 {
+		t.Fatalf("dir propchange after transient add+delete Commit = (%d, %v), want (10, nil)", rev10, err)
+	}
+
+	// 2d. Empty transaction opened at r1 rebases cleanly onto HEAD (r10) and commits r11.
 	emptyTxn, err := f.BeginTxn(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -194,16 +241,16 @@ func TestMergeApacheFileAndDirStructureConflictConformity(t *testing.T) {
 	if err = emptyTxn.ChangeProperty(ctx, "svn:log", []byte("empty rebase")); err != nil {
 		t.Fatal(err)
 	}
-	rev8, err := emptyTxn.Commit(ctx, nil, false)
-	if err != nil || rev8 != 8 {
-		t.Fatalf("empty txn rebase Commit = (%d, %v), want (8, nil)", rev8, err)
+	rev11, err := emptyTxn.Commit(ctx, nil, false)
+	if err != nil || rev11 != 11 {
+		t.Fatalf("empty txn rebase Commit = (%d, %v), want (11, nil)", rev11, err)
 	}
-	r8, err := f.RevisionRoot(ctx, 8)
+	r11, err := f.RevisionRoot(ctx, 11)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if kind, cErr := r8.CheckPath(ctx, "/dir/added.txt"); cErr != nil || kind != svn.NodeFile {
-		t.Fatalf("r8 CheckPath(/dir/added.txt) = (%v, %v), want (NodeFile, nil)", kind, cErr)
+	if kind, cErr := r11.CheckPath(ctx, "/dir/added.txt"); cErr != nil || kind != svn.NodeFile {
+		t.Fatalf("r11 CheckPath(/dir/added.txt) = (%v, %v), want (NodeFile, nil)", kind, cErr)
 	}
 	if svnadmin, lookErr := exec.LookPath("svnadmin"); lookErr == nil {
 		if out, vErr := svnCommand(t, svnadmin, "verify", "-q", repoDir).CombinedOutput(); vErr != nil {
@@ -273,13 +320,17 @@ func TestFoldChangeOrderingResetReplaceAndTxnSequenceBounds(t *testing.T) {
 		t.Fatalf("parseChanges(add + reset) = (%v, %v), want empty map", parsed, err)
 	}
 
-	// 2. Transaction nextNode/nextCopy sequence overflow guards and OpenTxn checks.
-	overflowTxn := &Transaction{nextNode: math.MaxInt64, nextCopy: math.MaxInt64}
-	if _, nErr := overflowTxn.nextTempNodeID(); !errors.Is(nErr, svn.ErrFSCorrupt) {
-		t.Fatalf("nextTempNodeID(MaxInt64) = %v, want ErrFSCorrupt", nErr)
-	}
-	if _, cErr := overflowTxn.nextTempCopyID(); !errors.Is(cErr, svn.ErrFSCorrupt) {
-		t.Fatalf("nextTempCopyID(MaxInt64) = %v, want ErrFSCorrupt", cErr)
+	// 2. Transaction nextNode/nextCopy sequence overflow guards and OpenTxn checks:
+	// both MaxInt64 and MaxInt64-1 are rejected before incrementing so a committed
+	// next-ids or mutable copy ID never reaches MaxInt64.
+	for _, ceiling := range []int64{math.MaxInt64 - 1, math.MaxInt64} {
+		overflowTxn := &Transaction{nextNode: ceiling, nextCopy: ceiling}
+		if _, nErr := overflowTxn.nextTempNodeID(); !errors.Is(nErr, svn.ErrFSCorrupt) {
+			t.Fatalf("nextTempNodeID(%d) = %v, want ErrFSCorrupt", ceiling, nErr)
+		}
+		if _, cErr := overflowTxn.nextTempCopyID(); !errors.Is(cErr, svn.ErrFSCorrupt) {
+			t.Fatalf("nextTempCopyID(%d) = %v, want ErrFSCorrupt", ceiling, cErr)
+		}
 	}
 
 	// OpenTxn rejects mutable node with copyfrom but missing pred, and rejects
