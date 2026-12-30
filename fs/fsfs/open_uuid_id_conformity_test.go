@@ -40,6 +40,8 @@ func TestOpenVersionLineUUIDLineDelimitersPermissionAndIDHelpersConformity(t *te
 	for _, validRepoFmt := range []string{
 		"5\n",
 		"5\r\n",
+		"5\r",
+		"5\rcomment\n",
 		"5\n# trailing comment line\n",
 	} {
 		if err = os.WriteFile(repoFmtPath, []byte(validRepoFmt), 0o600); err != nil {
@@ -113,7 +115,6 @@ func TestOpenVersionLineUUIDLineDelimitersPermissionAndIDHelpersConformity(t *te
 	for _, badUUID := range []string{
 		"11111111-2222-3333-4444-555555555555 66666666-7777-8888-9999-aaaaaaaaaaaa\n",
 		"\n11111111-2222-3333-4444-555555555555\n",
-		"11111111-2222-3333-4444-555555555555\n\n",
 		"11111111-2222-3333-4444-555555555555\n\n66666666-7777-8888-9999-aaaaaaaaaaaa\n",
 	} {
 		if err = os.WriteFile(uuidPath, []byte(badUUID), 0o600); err != nil {
@@ -123,8 +124,19 @@ func TestOpenVersionLineUUIDLineDelimitersPermissionAndIDHelpersConformity(t *te
 			t.Fatalf("Open(db/uuid=%q) = %v, want ErrFSCorrupt", badUUID, openErr)
 		}
 	}
-	if err = os.WriteFile(uuidPath, []byte("11111111-2222-3333-4444-555555555555\r\n66666666-7777-8888-9999-aaaaaaaaaaaa\r\n"), 0o600); err != nil {
-		t.Fatal(err)
+	for _, validUUID := range []string{
+		"11111111-2222-3333-4444-555555555555\n\n",
+		"11111111-2222-3333-4444-555555555555\n66666666-7777-8888-9999-aaaaaaaaaaaa\n\n",
+		"11111111-2222-3333-4444-555555555555\r\n66666666-7777-8888-9999-aaaaaaaaaaaa\r\n",
+	} {
+		if err = os.WriteFile(uuidPath, []byte(validUUID), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fValid, openErr := Open(ctx, baseDir)
+		if openErr != nil {
+			t.Fatalf("Open(db/uuid=%q): %v", validUUID, openErr)
+		}
+		testutil.Close(t, fValid)
 	}
 	fCRLF, err := Open(ctx, baseDir)
 	if err != nil {

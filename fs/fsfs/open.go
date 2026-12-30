@@ -298,8 +298,8 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 }
 
 // readVersionNumber parses an Apache Subversion version file
-// (libsvn_subr/io.c:svn_io_read_version_file): the first '\n'-delimited line
-// (after optional '\r') must consist solely of unsigned ASCII digits.
+// (libsvn_subr/io.c:svn_io_read_version_file): the first CR- or LF-delimited
+// line must consist solely of unsigned ASCII digits.
 func readVersionNumber(path string) (int64, error) {
 	data, err := svnio.ReadFileLimit(path, maxSmallMetadataBytes)
 	if err != nil {
@@ -308,8 +308,10 @@ func readVersionNumber(path string) (int64, error) {
 	if len(data) == 0 {
 		return 0, errEmptyFile
 	}
-	firstLine, _, _ := bytes.Cut(data, []byte{'\n'})
-	firstLine = bytes.TrimSuffix(firstLine, []byte{'\r'})
+	firstLine := data
+	if idx := bytes.IndexAny(data, "\r\n"); idx >= 0 {
+		firstLine = data[:idx]
+	}
 	n, ok := parseNonNegInt64Bytes(firstLine)
 	if !ok {
 		return 0, fmt.Errorf("parse number in %s: %w", path, &strconv.NumError{Func: "ParseInt", Num: string(firstLine), Err: strconv.ErrSyntax})
@@ -373,8 +375,9 @@ func readMinUnpackedRev(absolute string, format Format) (int64, error) {
 
 // readUUIDLines parses db/uuid line-by-line (matching libsvn_fs_fs/fs_fs.c:open_fs
 // via svn_io_read_length_line): line 1 is the repository UUID and optional
-// line 2 is the format >= 7 instance ID. Space-separated tokens on one line or
-// blank leading/intervening lines are rejected with svn.ErrFSCorrupt.
+// line 2 is the format >= 7 instance ID. Trailing newlines are permitted, while
+// space-separated tokens on one line, blank leading/intervening lines, or extra
+// non-empty lines are rejected with svn.ErrFSCorrupt.
 func readUUIDLines(absolute string) ([]byte, []string, error) {
 	uuidData, err := svnio.ReadFileLimit(filepath.Join(absolute, "db", "uuid"), maxSmallMetadataBytes)
 	if err != nil {
@@ -383,7 +386,7 @@ func readUUIDLines(absolute string) ([]byte, []string, error) {
 	if bytes.IndexByte(uuidData, 0) >= 0 {
 		return nil, nil, svn.NewError(svn.ErrFSCorrupt, "repository UUID contains NUL")
 	}
-	trimmed := bytes.TrimSuffix(uuidData, []byte{'\n'})
+	trimmed := bytes.TrimRight(uuidData, "\r\n")
 	if len(trimmed) == 0 {
 		return nil, nil, svn.NewError(svn.ErrFSCorrupt, "invalid repository UUID file")
 	}
