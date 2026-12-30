@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -486,17 +487,38 @@ func readLockBytes(name string) ([]byte, error) {
 	return nil, fmt.Errorf("read lock file %q: %w", name, err)
 }
 
-func updateLockIndexBatch(name string, childDigests []string, add bool, perm os.FileMode) error {
-	values := make(svn.Props)
-	data, err := readLockBytes(name)
+func readLockHash(data []byte) (svn.Props, error) {
+	if data == nil {
+		return make(svn.Props), nil
+	}
+	var src bytes.Reader
+	src.Reset(data)
+	reader := acquireRepBufReader(&src)
+	defer releaseRepBufReader(reader)
+	values, err := hashfile.Read(reader)
 	if err != nil {
+		return nil, svn.Wrap(svn.ErrFSCorrupt, fmt.Sprintf("%s: parse lock file: %s", svn.ErrFSCorrupt, err), err)
+	}
+	return values, nil
+}
+
+func formatSortedLockChildren(set map[string]struct{}) []byte {
+	children := make([]string, 0, len(set))
+	for child := range set {
+		children = append(children, child)
+	}
+	slices.Sort(children)
+	return []byte(strings.Join(children, "\n") + "\n")
+}
+
+func updateLockIndexBatch(name string, childDigests []string, add bool, perm os.FileMode) error {
+	data, err := readLockBytes(name)
+	if err != nil || (!add && data == nil) {
 		return err
 	}
-	if data != nil {
-		values, err = hashfile.Read(bytes.NewReader(data))
-		if err != nil {
-			return svn.Wrap(svn.ErrFSCorrupt, fmt.Sprintf("%s: parse lock file: %s", svn.ErrFSCorrupt, err), err)
-		}
+	values, err := readLockHash(data)
+	if err != nil {
+		return err
 	}
 	existingChildren := strings.Fields(string(values["children"]))
 	set := make(map[string]struct{}, len(existingChildren)+len(childDigests))
@@ -511,9 +533,9 @@ func updateLockIndexBatch(name string, childDigests []string, add bool, perm os.
 			delete(set, d)
 		}
 	}
-	// Matching lock.c:add_to_digest, skip rewriting unchanged parent indexes
-	// (e.g. when stealing an already-indexed lock).
-	if add && len(set) == origCount {
+	// Matching lock.c:add_to_digest / remove_from_digest, skip rewriting
+	// unchanged parent indexes while still cleaning up empty orphan files.
+	if len(set) == origCount && (add || len(set) > 0 || len(values["path"]) > 0) {
 		return nil
 	}
 	if len(set) == 0 && len(values["path"]) == 0 {
@@ -522,14 +544,38 @@ func updateLockIndexBatch(name string, childDigests []string, add bool, perm os.
 	if len(set) == 0 {
 		delete(values, "children")
 	} else {
-		children := make([]string, 0, len(set))
-		for child := range set {
-			children = append(children, child)
-		}
-		slices.Sort(children)
-		values["children"] = []byte(strings.Join(children, "\n") + "\n")
+		values["children"] = formatSortedLockChildren(set)
 	}
 	return writeLockFile(name, values, perm)
+}
+
+func openLockTempFile(dir string, perm os.FileMode) (*os.File, string, error) {
+	prefix := filepath.Join(dir, ".tmp-")
+	var suffix [16]byte
+	createdShard := false
+	for range maxTxnTempRetries {
+		tmpName := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		tmp, err := os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) //nolint:gosec // repository-internal lock shard temp file
+		if errors.Is(err, os.ErrNotExist) && !createdShard {
+			if mkErr := os.MkdirAll(dir, lockShardDirPerm); mkErr != nil {
+				return nil, tmpName, fmt.Errorf("create lock shard: %w", mkErr)
+			}
+			createdShard = true
+			tmp, err = os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) //nolint:gosec // repository-internal lock shard temp file
+		}
+		if err == nil {
+			return tmp, tmpName, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, tmpName, fmt.Errorf("create lock temp file %s: %w", tmpName, err)
+		}
+	}
+	tmpName := prefix + randomUUID()
+	tmp, err := os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) //nolint:gosec // repository-internal lock shard temp file
+	if err != nil {
+		return nil, tmpName, fmt.Errorf("create lock temp file %s: %w", tmpName, err)
+	}
+	return tmp, tmpName, nil
 }
 
 // writeLockFile writes a lock or parent-index digest file via atomic temp-file
@@ -539,21 +585,14 @@ func updateLockIndexBatch(name string, childDigests []string, add bool, perm os.
 // tmp.Chmod(perm) before closing so published permissions match db/current
 // regardless of the process umask.
 func writeLockFile(name string, values svn.Props, perm os.FileMode) error {
-	var data bytes.Buffer
-	if err := hashfile.Write(&data, values); err != nil {
+	data := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(data)
+	if err := hashfile.Write(data, values); err != nil {
 		return fmt.Errorf("encode lock hashfile %s: %w", name, err)
 	}
-	dir := filepath.Dir(name)
-	tmpName := filepath.Join(dir, ".tmp-"+randomUUID())
-	tmp, err := os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) //nolint:gosec // repository-internal lock shard temp file
-	if errors.Is(err, os.ErrNotExist) {
-		if mkErr := os.MkdirAll(dir, lockShardDirPerm); mkErr != nil {
-			return fmt.Errorf("create lock shard: %w", mkErr)
-		}
-		tmp, err = os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) //nolint:gosec // repository-internal lock shard temp file
-	}
+	tmp, tmpName, err := openLockTempFile(filepath.Dir(name), perm)
 	if err != nil {
-		return fmt.Errorf("create lock temp file %s: %w", tmpName, err)
+		return err
 	}
 	_, writeErr := tmp.Write(data.Bytes())
 	var chmodErr error
@@ -667,9 +706,9 @@ func readLockFile(name string) (*svn.Lock, []string, error) {
 	if err != nil || data == nil {
 		return nil, nil, err
 	}
-	values, err := hashfile.Read(bytes.NewReader(data))
+	values, err := readLockHash(data)
 	if err != nil {
-		return nil, nil, svn.Wrap(svn.ErrFSCorrupt, fmt.Sprintf("%s: parse lock file: %s", svn.ErrFSCorrupt, err), err)
+		return nil, nil, err
 	}
 	lock, err := parseLock(values)
 	return lock, strings.Fields(string(values["children"])), err
@@ -691,8 +730,15 @@ func parseLock(values svn.Props) (*svn.Lock, error) {
 		Comment:      string(values["comment"]),
 		IsDAVComment: davComment == "1",
 	}
-	if lock.Token == "" || lock.Owner == "" || len(values["is_dav_comment"]) == 0 || len(values["creation_date"]) == 0 {
-		return nil, lockError(svn.ErrFSCorrupt, "incomplete lock for "+lock.Path)
+	canonicalPath, pathErr := cleanPath(lock.Path)
+	if pathErr != nil || canonicalPath == "/" || canonicalPath != lock.Path {
+		return nil, lockError(svn.ErrFSCorrupt, "invalid path in lock file")
+	}
+	if !validLockToken(lock.Token) || lock.Owner == "" || len(values["creation_date"]) == 0 {
+		return nil, lockError(svn.ErrFSCorrupt, "incomplete or invalid lock for "+lock.Path)
+	}
+	if strings.IndexByte(lock.Owner, 0) >= 0 || strings.IndexByte(lock.Comment, 0) >= 0 {
+		return nil, lockError(svn.ErrFSCorrupt, "NUL byte in lock file")
 	}
 	lock.CreationDate, err = svn.ParseDate(string(values["creation_date"]))
 	if err != nil {
