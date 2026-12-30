@@ -109,6 +109,18 @@ func TestDeepMergeTxnNodeAutoMergeKindConflictDepthAndLockGateCleanup(t *testing
 	if kind, kErr := snap3.CheckPath(ctx, cur+"/del.txt"); kErr != nil || kind != svn.NodeNone {
 		t.Fatalf("deleted sibling = (%v, %v), want NodeNone", kind, kErr)
 	}
+	for _, wantLeaf := range []struct {
+		path string
+		body string
+	}{
+		{cur + "/left.txt", "left-edit\n"},
+		{cur + "/right.txt", "right-edit\n"},
+	} {
+		var buf bytes.Buffer
+		if fErr := snap3.FileContents(ctx, wantLeaf.path, &buf); fErr != nil || buf.String() != wantLeaf.body {
+			t.Fatalf("FileContents(%s) = (%q, %v), want %q", wantLeaf.path, buf.String(), fErr, wantLeaf.body)
+		}
+	}
 
 	// 2. mergeTxnNode rejects kind mismatch with ErrFSConflict and excessive depth with ErrFSCorrupt.
 	s3 := snap3.(*Root)
