@@ -11,7 +11,9 @@ func TestFoldChanges(t *testing.T) {
 	t.Parallel()
 	r := TxnRoot{transaction: &Transaction{changes: map[string]fsapi.PathChange{}}}
 	add := func(p string, k fsapi.ChangeKind, n svn.NodeKind, text, props bool) {
-		r.recordChange(fsapi.PathChange{Path: p, Kind: k, NodeKind: n, TextModified: text, PropsModified: props, CopyFromRev: svn.InvalidRevnum})
+		if err := r.recordChange(fsapi.PathChange{Path: p, Kind: k, NodeKind: n, TextModified: text, PropsModified: props, CopyFromRev: svn.InvalidRevnum}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	add("/f", fsapi.ChangeModify, svn.NodeFile, true, false)
 	add("/f", fsapi.ChangeModify, svn.NodeFile, false, true)

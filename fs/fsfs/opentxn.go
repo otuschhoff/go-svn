@@ -239,6 +239,9 @@ func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest 
 	}
 	seen[r.ID] = true
 	if r.CopyFromRev.IsValid() {
+		if r.Predecessor == nil {
+			return nil, svn.ErrFSCorrupt
+		}
 		v, err := t.filesystem.revisionRoot(ctx, r.CopyFromRev)
 		if err != nil {
 			return nil, err
@@ -283,7 +286,7 @@ func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 			return svn.ErrFSCorrupt
 		}
 		id, err := strconv.ParseInt(r.ID.Copy[1:], txnSequenceBase, 64)
-		if err != nil || id < 0 || id == math.MaxInt64 {
+		if err != nil || id < 0 || id >= math.MaxInt64-1 {
 			return svn.ErrFSCorrupt
 		}
 		// Older Go transactions shared the node and copy sequence.

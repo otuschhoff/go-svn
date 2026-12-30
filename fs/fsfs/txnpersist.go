@@ -91,7 +91,9 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 	if err := t.assignCopyIDs(ctx, nodes); err != nil {
 		return err
 	}
-	root.recordChange(change)
+	if err := root.recordChange(change); err != nil {
+		return err
+	}
 	update := !node.dirty || kind != fsapi.ChangeModify
 	if kind != fsapi.ChangeDelete {
 		node.dirty = true

@@ -10,6 +10,15 @@ import (
 )
 
 func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.Revnum) error {
+	if !transaction.root.node.dirty && len(transaction.changes) == 0 {
+		latest, err := transaction.filesystem.revisionRootChecked(ctx, youngest)
+		if err != nil {
+			return err
+		}
+		*transaction.root.node = *newTxnNode(latest, "/", latest.root)
+		transaction.base = youngest
+		return nil
+	}
 	parents := changedParents(transaction.changes)
 	for revision := transaction.base + 1; revision <= youngest; revision++ {
 		if err := ctx.Err(); err != nil {
@@ -27,7 +36,7 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 		}
 		for name, change := range upstream {
 			if conflict := conflictPath(transaction.changes, parents, name, change); conflict != "" {
-				return svn.NewError(svn.ErrFSConflict, fmt.Sprintf("Conflict at '%s'", conflict))
+				return mergeConflictError(conflict)
 			}
 		}
 	}
@@ -40,6 +49,10 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 	}
 	transaction.base = youngest
 	return nil
+}
+
+func mergeConflictError(nodePath string) error {
+	return svn.NewError(svn.ErrFSConflict, fmt.Sprintf("Conflict at '%s'", nodePath))
 }
 
 // Changes are keyed by canonical absolute paths. Index proper ancestors once
@@ -68,6 +81,15 @@ func conflictPath(changes map[string]fsapi.PathChange, parents map[string]bool, 
 			return name
 		}
 	}
+	// Apache Subversion 1.15.0 libsvn_fs_fs/tree.c:merge + compare_dir_structure
+	// (Issues #418, #2751): directory property changes require an unchanged
+	// direct child set (no additions, deletions, or replacements).
+	if name != "/" && (upstream.Kind == fsapi.ChangeAdd || upstream.Kind == fsapi.ChangeDelete || upstream.Kind == fsapi.ChangeReplace) {
+		parentDir := path.Dir(name)
+		if parentChange, ok := changes[parentDir]; ok && parentChange.Kind == fsapi.ChangeModify && parentChange.PropsModified {
+			return parentDir
+		}
+	}
 	for name != "/" {
 		name = path.Dir(name)
 		switch changes[name].Kind {
@@ -88,7 +110,7 @@ func mergeTxnNode(ctx context.Context, node *txnNode, latest *Root, latestNode N
 		return svn.NewError(svn.ErrFSCorrupt, "transaction merge directory nesting exceeds maximum depth")
 	}
 	if node.kind != latestNode.Kind {
-		return svn.NewError(svn.ErrFSConflict, "node kind changed at "+nodePath)
+		return mergeConflictError(nodePath)
 	}
 	if node.kind == svn.NodeDir {
 		if err := node.loadChildren(ctx); err != nil {
@@ -115,37 +137,99 @@ func mergeTxnNode(ctx context.Context, node *txnNode, latest *Root, latestNode N
 	return nil
 }
 
+func dirStructureChanged(ancestor, latest map[string]directoryEntry) bool {
+	if len(ancestor) != len(latest) {
+		return true
+	}
+	for name, old := range ancestor {
+		cur, ok := latest[name]
+		if !ok || cur.id.Node != old.id.Node || cur.id.Copy != old.id.Copy {
+			return true
+		}
+	}
+	return false
+}
+
 func mergeTxnChildren(ctx context.Context, node *txnNode, latest *Root, entries map[string]directoryEntry, nodePath string, depth int) error {
 	ancestor, err := node.base.directoryEntries(ctx, node.baseNode)
 	if err != nil {
 		return err
 	}
-	// tree.c:merge leaves the target alone when the source ID is unchanged.
-	for name := range ancestor {
-		if _, exists := entries[name]; !exists {
-			delete(node.children, name)
-		}
+	if node.propsModified && dirStructureChanged(ancestor, entries) {
+		return mergeConflictError(nodePath)
+	}
+	if err := pruneUpstreamDeletedChildren(node, ancestor, entries, nodePath); err != nil {
+		return err
 	}
 	for name, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if old, exists := ancestor[name]; exists && entry.id == old.id {
-			continue
+		if err := applyUpstreamChildEntry(ctx, node, ancestor, latest, name, entry, nodePath, depth); err != nil {
+			return err
 		}
-		childPath := path.Join(nodePath, name)
-		if child := node.children[name]; child != nil && child.dirty {
-			latestChild, readErr := latest.filesystem.readNode(ctx, entry.id)
-			if readErr != nil {
-				return readErr
-			}
-			if err := mergeTxnNode(ctx, child, latest, latestChild, childPath, depth+1); err != nil {
-				return err
-			}
-			continue
-		}
-		node.children[name] = newTxnNode(latest, childPath, NodeRevision{ID: entry.id, Kind: entry.kind})
-		node.children[name].lazy = true
 	}
 	return nil
+}
+
+func pruneUpstreamDeletedChildren(node *txnNode, ancestor, entries map[string]directoryEntry, nodePath string) error {
+	for name := range ancestor {
+		if _, exists := entries[name]; exists {
+			continue
+		}
+		child := node.children[name]
+		if child == nil || child.dirty || child.newNode {
+			return mergeConflictError(path.Join(nodePath, name))
+		}
+		delete(node.children, name)
+	}
+	return nil
+}
+
+func applyUpstreamChildEntry(
+	ctx context.Context,
+	node *txnNode,
+	ancestor map[string]directoryEntry,
+	latest *Root,
+	name string,
+	entry directoryEntry,
+	nodePath string,
+	depth int,
+) error {
+	old, exists := ancestor[name]
+	// tree.c:merge leaves the target alone when the source ID is unchanged.
+	if exists && entry.id == old.id {
+		return nil
+	}
+	childPath := path.Join(nodePath, name)
+	if !exists {
+		if node.children[name] != nil {
+			return mergeConflictError(childPath)
+		}
+		node.children[name] = newLazyMergedChild(latest, childPath, entry)
+		return nil
+	}
+	if child := node.children[name]; child != nil && child.dirty {
+		return mergeModifiedChild(ctx, child, old, entry, latest, childPath, depth+1)
+	}
+	node.children[name] = newLazyMergedChild(latest, childPath, entry)
+	return nil
+}
+
+func newLazyMergedChild(latest *Root, childPath string, entry directoryEntry) *txnNode {
+	n := newTxnNode(latest, childPath, NodeRevision{ID: entry.id, Kind: entry.kind})
+	n.lazy = true
+	return n
+}
+
+func mergeModifiedChild(ctx context.Context, child *txnNode, old, entry directoryEntry, latest *Root, childPath string, depth int) error {
+	if child.newNode || entry.kind != child.kind ||
+		old.id.Node != entry.id.Node || old.id.Copy != entry.id.Copy || child.baseNode.ID.Node != old.id.Node {
+		return mergeConflictError(childPath)
+	}
+	latestChild, err := latest.filesystem.readNode(ctx, entry.id)
+	if err != nil {
+		return err
+	}
+	return mergeTxnNode(ctx, child, latest, latestChild, childPath, depth)
 }

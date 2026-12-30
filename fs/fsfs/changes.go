@@ -109,23 +109,29 @@ func scanChangesWithHint(reader io.Reader, root *TxnRoot, mapCapHint int) (map[s
 		if err != nil {
 			return nil, err
 		}
-		switch {
-		case root == nil:
-			result[change.Path] = change
-		case change.Kind == fs.ChangeReset:
-			delete(root.transaction.changes, change.Path)
-			delete(root.deletions, change.Path)
-		default:
-			if recordLegacyID {
-				root.transaction.rememberLegacyID(change.Path, id)
-			}
-			root.recordChange(change)
+		if err = applyScannedChange(result, root, recordLegacyID, id, change); err != nil {
+			return nil, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, svn.Wrap(svn.ErrFSCorrupt, "scan changed paths: "+err.Error(), err)
 	}
 	return result, nil
+}
+
+func applyScannedChange(result map[string]fs.PathChange, root *TxnRoot, recordLegacyID bool, id string, change fs.PathChange) error {
+	if root == nil {
+		if change.Kind == fs.ChangeReset {
+			delete(result, change.Path)
+		} else {
+			result[change.Path] = change
+		}
+		return nil
+	}
+	if recordLegacyID && change.Kind != fs.ChangeReset {
+		root.transaction.rememberLegacyID(change.Path, id)
+	}
+	return root.recordChange(change)
 }
 
 // A change occupies two lines, even when the copy source is empty.

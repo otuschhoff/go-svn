@@ -155,10 +155,13 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 	}
 	rep := &Representation{Revision: svn.InvalidRevnum, Length: data.count, ExpandedSize: expanded.count, MD5: digest}
 	if kind != p2lDirRepresentation && t.filesystem.format.Number >= 4 {
+		uniq, uniqErr := t.nextTempNodeID()
+		if uniqErr != nil {
+			return nil, uniqErr
+		}
 		var shaSum [sha1.Size]byte
 		rep.SHA1 = hex.EncodeToString(sha.Sum(shaSum[:0]))
-		rep.Uniquifier = t.name + "/_" + strconv.FormatInt(t.nextNode, 36)
-		t.nextNode++
+		rep.Uniquifier = t.name + "/" + uniq
 	}
 	return rep, nil
 }
@@ -250,6 +253,9 @@ func (t *Transaction) writeText(ctx context.Context, f *os.File, node *txnNode, 
 	}
 	if err = ctx.Err(); err != nil {
 		return err
+	}
+	if out.count < 0 || start > math.MaxInt64-out.count {
+		return svn.NewError(svn.ErrFSCorrupt, "protorev offset overflow")
 	}
 	fresh := repCandidate{rep: rep, offset: start, end: start + out.count}
 	var old repCandidate
