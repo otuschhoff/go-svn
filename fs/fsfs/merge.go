@@ -35,7 +35,7 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 	if err != nil {
 		return err
 	}
-	if err := mergeTxnDirectory(ctx, transaction.root.node, latest, "/", 0); err != nil {
+	if err := mergeTxnNode(ctx, transaction.root.node, latest, latest.root, "/", 0); err != nil {
 		return err
 	}
 	transaction.base = youngest
@@ -80,16 +80,12 @@ func conflictPath(changes map[string]fsapi.PathChange, parents map[string]bool, 
 	return ""
 }
 
-func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePath string, depth int) error {
+func mergeTxnNode(ctx context.Context, node *txnNode, latest *Root, latestNode NodeRevision, nodePath string, depth int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if depth > maxTxnTreeDepth {
 		return svn.NewError(svn.ErrFSCorrupt, "transaction merge directory nesting exceeds maximum depth")
-	}
-	latestNode, err := latest.nodeAt(ctx, nodePath)
-	if err != nil {
-		return err
 	}
 	if node.kind != latestNode.Kind {
 		return svn.NewError(svn.ErrFSConflict, "node kind changed at "+nodePath)
@@ -139,7 +135,11 @@ func mergeTxnChildren(ctx context.Context, node *txnNode, latest *Root, entries 
 		}
 		childPath := path.Join(nodePath, name)
 		if child := node.children[name]; child != nil && child.dirty {
-			if err := mergeTxnDirectory(ctx, child, latest, childPath, depth+1); err != nil {
+			latestChild, readErr := latest.filesystem.readNode(ctx, entry.id)
+			if readErr != nil {
+				return readErr
+			}
+			if err := mergeTxnNode(ctx, child, latest, latestChild, childPath, depth+1); err != nil {
 				return err
 			}
 			continue

@@ -111,13 +111,17 @@ func registerWriteLockGate(name string) (string, *lockGate, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("resolve write lock key %q: %w", name, err)
 	}
+	return key, acquireGateLocked(key), nil
+}
+
+func acquireGateLocked(key string) *lockGate {
 	gate := lockGates[key]
 	if gate == nil {
 		gate = &lockGate{busy: make(chan struct{}, 1)}
 		lockGates[key] = gate
 	}
 	gate.refs++
-	return key, gate, nil
+	return gate
 }
 
 func createLockFileIfMissing(name string) error {
@@ -152,21 +156,9 @@ func withKeyedLock(ctx context.Context, key, name string, try bool, action func(
 		return err
 	}
 	gatesMu.Lock()
-	gate := lockGates[key]
-	if gate == nil {
-		gate = &lockGate{busy: make(chan struct{}, 1)}
-		lockGates[key] = gate
-	}
-	gate.refs++
+	gate := acquireGateLocked(key)
 	gatesMu.Unlock()
-	defer func() {
-		gatesMu.Lock()
-		gate.refs--
-		if gate.refs == 0 {
-			delete(lockGates, key)
-		}
-		gatesMu.Unlock()
-	}()
+	defer releaseGateRef(key, gate)
 	if try {
 		select {
 		case gate.busy <- struct{}{}:
