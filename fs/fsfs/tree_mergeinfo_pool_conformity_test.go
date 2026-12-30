@@ -215,4 +215,23 @@ func TestMergeinfoDAGPruningLinearUpgradeFallbackAndTxnFileLengthConformity(t *t
 	if cErr := r1.(*Root).collectMergeinfoDAG(ctx, "/f", NodeRevision{Kind: svn.NodeFile, MergeinfoHere: false, MergeinfoCount: 1}, true, true, nil, make(map[string]mergeinfo.Mergeinfo), 0); !errors.Is(cErr, svn.ErrFSCorrupt) {
 		t.Fatalf("collectMergeinfoDAG(file without MergeinfoHere but count 1) = %v, want ErrFSCorrupt", cErr)
 	}
+	if cErr := r1.(*Root).collectMergeinfoDAG(ctx, "/f", NodeRevision{Kind: svn.NodeFile, MergeinfoHere: true, MergeinfoCount: 2}, true, true, nil, make(map[string]mergeinfo.Mergeinfo), 0); !errors.Is(cErr, svn.ErrFSCorrupt) {
+		t.Fatalf("collectMergeinfoDAG(file with MergeinfoHere and count 2) = %v, want ErrFSCorrupt", cErr)
+	}
+	// Recursive child validation catches child with MergeinfoHere && MergeinfoCount == 0
+	// AND catches parent remaining != 0 when children sum to less than parent's count.
+	if _, sErr := checkChildMergeinfoStep(NodeRevision{Kind: svn.NodeDir, MergeinfoHere: true, MergeinfoCount: 0}, true, 1); !errors.Is(sErr, svn.ErrFSCorrupt) {
+		t.Fatalf("checkChildMergeinfoStep(child MergeinfoHere with count 0) = %v, want ErrFSCorrupt", sErr)
+	}
+	if _, sErr := checkChildMergeinfoStep(NodeRevision{Kind: svn.NodeFile, MergeinfoHere: true, MergeinfoCount: 2}, true, 2); !errors.Is(sErr, svn.ErrFSCorrupt) {
+		t.Fatalf("checkChildMergeinfoStep(file MergeinfoHere with count 2) = %v, want ErrFSCorrupt", sErr)
+	}
+	// Parent claiming remaining=5 on empty /trunk directory returns ErrFSCorrupt.
+	trunkNode, err := r1.(*Root).nodeAt(ctx, "/trunk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cErr := r1.(*Root).collectChildrenMergeinfo(ctx, "/trunk", trunkNode, true, 5, nil, make(map[string]mergeinfo.Mergeinfo), 0); !errors.Is(cErr, svn.ErrFSCorrupt) {
+		t.Fatalf("collectChildrenMergeinfo(inflated parent count) = %v, want ErrFSCorrupt", cErr)
+	}
 }

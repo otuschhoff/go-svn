@@ -646,10 +646,16 @@ func sortedDirectoryNames(entries map[string]directoryEntry, scratch *[stackSort
 }
 
 func validNodeMergeinfoCounts(node NodeRevision) bool {
-	if node.MergeinfoHere && node.MergeinfoCount <= 0 {
+	if node.MergeinfoCount < 0 {
 		return false
 	}
-	return node.Kind == svn.NodeDir || node.MergeinfoHere || node.MergeinfoCount <= 0
+	if node.Kind != svn.NodeDir {
+		if node.MergeinfoHere {
+			return node.MergeinfoCount == 1
+		}
+		return node.MergeinfoCount == 0
+	}
+	return !node.MergeinfoHere || node.MergeinfoCount >= 1
 }
 
 func (root *Root) collectMergeinfoDAG(
@@ -706,7 +712,7 @@ func (root *Root) collectChildrenMergeinfo(
 	depth int,
 ) error {
 	entries, err := root.directoryEntries(ctx, node)
-	if err != nil || len(entries) == 0 {
+	if err != nil {
 		return err
 	}
 	var scratch [stackSortedDirKeySlots]string
@@ -718,7 +724,11 @@ func (root *Root) collectChildrenMergeinfo(
 		if readErr != nil {
 			return readErr
 		}
-		if trustCounts && child.MergeinfoCount <= 0 {
+		skip, countErr := checkChildMergeinfoStep(child, trustCounts, remaining)
+		if countErr != nil {
+			return countErr
+		}
+		if skip {
 			continue
 		}
 		if stepErr := root.collectMergeinfoDAG(ctx, path.Join(nodePath, name), child, true, trustCounts, readable, result, depth+1); stepErr != nil {
@@ -726,12 +736,25 @@ func (root *Root) collectChildrenMergeinfo(
 		}
 		if trustCounts {
 			remaining -= child.MergeinfoCount
-			if remaining <= 0 {
+			if remaining == 0 {
 				break
 			}
 		}
 	}
+	if trustCounts && remaining != 0 {
+		return svn.NewError(svn.ErrFSCorrupt, "inconsistent mergeinfo count in node-revision")
+	}
 	return nil
+}
+
+func checkChildMergeinfoStep(child NodeRevision, trustCounts bool, remaining int64) (bool, error) {
+	if !trustCounts {
+		return false, nil
+	}
+	if !validNodeMergeinfoCounts(child) || child.MergeinfoCount > remaining {
+		return false, svn.NewError(svn.ErrFSCorrupt, "inconsistent mergeinfo count in node-revision")
+	}
+	return child.MergeinfoCount == 0, nil
 }
 
 func (root *Root) collectNodeMergeinfo(ctx context.Context, nodePath string, node NodeRevision, readable func(context.Context, string) (bool, error), result map[string]mergeinfo.Mergeinfo) error {
