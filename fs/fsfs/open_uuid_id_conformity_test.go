@@ -63,8 +63,8 @@ func TestOpenVersionLineUUIDLineDelimitersPermissionAndIDHelpersConformity(t *te
 		if err = os.WriteFile(repoFmtPath, []byte(invalidRepoFmt), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, openErr := Open(ctx, baseDir); openErr == nil {
-			t.Fatalf("Open(repo format %q) = nil, want error", invalidRepoFmt)
+		if _, openErr := Open(ctx, baseDir); !errors.Is(openErr, svn.ErrBadVersionFileFormat) {
+			t.Fatalf("Open(repo format %q) = %v, want ErrBadVersionFileFormat", invalidRepoFmt, openErr)
 		}
 	}
 	if err = os.WriteFile(repoFmtPath, []byte("5\n"), 0o600); err != nil {

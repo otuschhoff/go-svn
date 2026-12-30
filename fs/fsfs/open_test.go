@@ -25,8 +25,8 @@ func TestOpenInvalidRepositoryFormatNumber(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := Open(t.Context(), dir)
-	if !errors.Is(err, svn.ErrFSNotFound) || !errors.Is(err, strconv.ErrSyntax) || !strings.Contains(err.Error(), path) {
-		t.Fatalf("expected repository format error with path and parse cause, got %v", err)
+	if !errors.Is(err, svn.ErrBadVersionFileFormat) || !errors.Is(err, strconv.ErrSyntax) || !strings.Contains(err.Error(), path) {
+		t.Fatalf("expected ErrBadVersionFileFormat with path and parse cause, got %v", err)
 	}
 }
 

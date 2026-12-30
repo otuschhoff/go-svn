@@ -299,14 +299,18 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 
 // readVersionNumber parses an Apache Subversion version file
 // (libsvn_subr/io.c:svn_io_read_version_file): the first CR- or LF-delimited
-// line must consist solely of unsigned ASCII digits.
+// line must consist solely of unsigned ASCII digits; malformed version files
+// return svn.ErrBadVersionFileFormat (E125006).
 func readVersionNumber(path string) (int64, error) {
 	data, err := svnio.ReadFileLimit(path, maxSmallMetadataBytes)
 	if err != nil {
+		if errors.Is(err, svnio.ErrFileTooLarge) {
+			return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("version file %q exceeds maximum size", path), err)
+		}
 		return 0, err
 	}
 	if len(data) == 0 {
-		return 0, errEmptyFile
+		return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("empty version file %q", path), errEmptyFile)
 	}
 	firstLine := data
 	if idx := bytes.IndexAny(data, "\r\n"); idx >= 0 {
@@ -314,7 +318,8 @@ func readVersionNumber(path string) (int64, error) {
 	}
 	n, ok := parseNonNegInt64Bytes(firstLine)
 	if !ok {
-		return 0, fmt.Errorf("parse number in %s: %w", path, &strconv.NumError{Func: "ParseInt", Num: string(firstLine), Err: strconv.ErrSyntax})
+		numErr := &strconv.NumError{Func: "ParseInt", Num: string(firstLine), Err: strconv.ErrSyntax}
+		return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("First line of %q contains non-digit", path), numErr)
 	}
 	return n, nil
 }
@@ -322,6 +327,9 @@ func readVersionNumber(path string) (int64, error) {
 func readFSFSFormat(absolute string) (Format, error) {
 	repositoryFormat, err := readVersionNumber(filepath.Join(absolute, "format"))
 	if err != nil {
+		if errors.Is(err, svn.ErrBadVersionFileFormat) {
+			return Format{}, err
+		}
 		if errors.Is(err, os.ErrPermission) {
 			return Format{}, fmt.Errorf("repository format: %w", err)
 		}
