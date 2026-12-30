@@ -76,7 +76,7 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 		return err
 	}
 	f := h.footer
-	if err = checkMD5(io.NewSectionReader(reader, f.l2pOffset, f.p2lOffset-f.l2pOffset), f.l2pDigest, "L2P"); err != nil {
+	if err = checkMD5(ctx, io.NewSectionReader(reader, f.l2pOffset, f.p2lOffset-f.l2pOffset), f.l2pDigest, "L2P"); err != nil {
 		return err
 	}
 	if err = ctx.Err(); err != nil {
@@ -86,7 +86,7 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 	if p2lLen <= 0 {
 		return corruptIndex("invalid P2L index section size")
 	}
-	if err = checkMD5(io.NewSectionReader(reader, f.p2lOffset, p2lLen), f.p2lDigest, "P2L"); err != nil {
+	if err = checkMD5(ctx, io.NewSectionReader(reader, f.p2lOffset, p2lLen), f.p2lDigest, "P2L"); err != nil {
 		return err
 	}
 	if err = ctx.Err(); err != nil {

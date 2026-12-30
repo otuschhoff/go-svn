@@ -829,16 +829,28 @@ func parseLogicalFooter(data []byte) (logicalFooter, error) {
 	return parseLogicalFooterAt(data[len(data)-footerLength-1:], int64(len(data)-footerLength-1))
 }
 
-func checkMD5(reader io.Reader, want, name string) error {
+func checkMD5(ctx context.Context, reader io.Reader, want, name string) error {
 	digest := md5.New()
 	bufPtr, ok := fnvChecksumBufferPool.Get().(*[fnvChecksumChunkSize]byte)
 	if !ok || bufPtr == nil {
 		bufPtr = new([fnvChecksumChunkSize]byte)
 	}
-	_, err := io.CopyBuffer(digest, reader, bufPtr[:])
-	fnvChecksumBufferPool.Put(bufPtr)
-	if err != nil {
-		return err
+	defer fnvChecksumBufferPool.Put(bufPtr)
+	buf := bufPtr[:]
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, readErr := reader.Read(buf)
+		if n > 0 {
+			digest.Write(buf[:n])
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return readErr
+		}
 	}
 	var sum [md5.Size]byte
 	return verifyMD5Digest(digest.Sum(sum[:0]), want, name)

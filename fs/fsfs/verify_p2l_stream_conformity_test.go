@@ -2,13 +2,16 @@ package fsfs
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
@@ -97,7 +100,8 @@ func TestVerifyStreamingP2LAndAddressableIndexBounds(t *testing.T) {
 		t.Fatalf("readP2LHeader(pageSize=1<<63) = %v, want ErrFSCorrupt", hErr)
 	}
 
-	// 4. L2P readHeader rejects pageSize > uint64(math.MaxInt)/l2pEntrySizeBytes with ErrFSCorrupt.
+	// 4. L2P readHeader rejects pageSize > uint64(math.MaxInt)/l2pEntrySizeBytes
+	// on an otherwise complete, valid 1-entry L2P section.
 	var l2pSec bytes.Buffer
 	l2pSec.WriteString(l2pIndexMarker)
 	l2pSec.Write(tmp[:binary.PutUvarint(tmp[:], 0)])     // start rev = 0
@@ -105,6 +109,9 @@ func TestVerifyStreamingP2LAndAddressableIndexBounds(t *testing.T) {
 	l2pSec.Write(tmp[:binary.PutUvarint(tmp[:], 1)])     // revisions = 1
 	l2pSec.Write(tmp[:binary.PutUvarint(tmp[:], 1)])     // pages = 1
 	l2pSec.Write(tmp[:binary.PutUvarint(tmp[:], 1)])     // rev 0 page count = 1
+	l2pSec.Write(tmp[:binary.PutUvarint(tmp[:], 1)])     // page 0 size in bytes = 1
+	l2pSec.Write(tmp[:binary.PutUvarint(tmp[:], 1)])     // page 0 entry count = 1
+	l2pSec.WriteByte(0)                                  // page 0 payload: 1-byte signed varint delta 0
 	l2pDigest := md5.Sum(l2pSec.Bytes())
 	p2lDummy := []byte("P2L-INDEX\n")
 	p2lDigest := md5.Sum(p2lDummy)
@@ -120,8 +127,16 @@ func TestVerifyStreamingP2LAndAddressableIndexBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, lErr := readHeader(ctx, bytes.NewReader(revBytes), int64(len(revBytes)), 0, 1); !errors.Is(lErr, svn.ErrFSCorrupt) {
-		t.Fatalf("readHeader(L2P pageSize=1<<62) = %v, want ErrFSCorrupt", lErr)
+	if _, lErr := readHeader(ctx, bytes.NewReader(revBytes), int64(len(revBytes)), 0, 1); !errors.Is(lErr, svn.ErrFSCorrupt) || !strings.Contains(lErr.Error(), "invalid L2P page size") {
+		t.Fatalf("readHeader(L2P pageSize=1<<62) = %v, want ErrFSCorrupt('invalid L2P page size')", lErr)
+	}
+
+	// checkMD5 stops reading subsequent 64 KiB chunks promptly when ctx is canceled.
+	chunkCancelCtx, chunkCancel := context.WithCancel(ctx)
+	defer chunkCancel()
+	multiChunk := &cancelOnFirstChunkReader{total: fnvChecksumChunkSize * 3, cancel: chunkCancel}
+	if mdErr := checkMD5(chunkCancelCtx, multiChunk, "00000000000000000000000000000000", "P2L"); !errors.Is(mdErr, context.Canceled) || multiChunk.reads != 1 {
+		t.Fatalf("checkMD5(canceled after 1st chunk) = (%v, reads=%d), want (context.Canceled, 1)", mdErr, multiChunk.reads)
 	}
 
 	// 5. l2pHeader.readLocations rejects overflowing multi-page entry sums before allocation.
@@ -152,6 +167,24 @@ func TestVerifyStreamingP2LAndAddressableIndexBounds(t *testing.T) {
 type failingReader struct{ err error }
 
 func (f failingReader) Read([]byte) (int, error) { return 0, f.err }
+
+type cancelOnFirstChunkReader struct {
+	total  int
+	reads  int
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnFirstChunkReader) Read(dst []byte) (int, error) {
+	if c.total <= 0 {
+		return 0, io.EOF
+	}
+	c.reads++
+	n := min(len(dst), c.total)
+	clear(dst[:n])
+	c.total -= n
+	c.cancel()
+	return n, nil
+}
 
 type prefixThenErrReader struct {
 	prefix []byte
