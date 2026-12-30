@@ -86,7 +86,11 @@ type OpenOptions struct {
 
 func init() {
 	fsapi.RegisterOpener(func(ctx context.Context, path string) (fsapi.FS, error) {
-		return Open(ctx, path)
+		f, err := Open(ctx, path)
+		if err != nil || f == nil {
+			return nil, err
+		}
+		return f, nil
 	})
 }
 
@@ -236,8 +240,8 @@ func readRepoMetaFromDisk(absolute string, stamps repoMetaStamps) (cachedRepoMet
 // trigger unbounded allocations during Open or YoungestRevision.
 const maxSmallMetadataBytes int64 = 64 << 10
 
-func validUUIDToken(value string) bool {
-	if value == "" {
+func validVisibleASCIIToken[S ~string | ~[]byte](value S) bool {
+	if len(value) == 0 {
 		return false
 	}
 	for i := range len(value) {
@@ -246,6 +250,10 @@ func validUUIDToken(value string) bool {
 		}
 	}
 	return true
+}
+
+func validUUIDToken(value string) bool {
+	return validVisibleASCIIToken(value)
 }
 
 // OpenWithOptions opens an FSFS repository with explicit cache and rep-cache
@@ -289,9 +297,32 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 	return filesystem, nil
 }
 
-func readFSFSFormat(absolute string) (Format, error) {
-	repositoryFormat, err := readNumber(filepath.Join(absolute, "format"))
+// readVersionNumber parses an Apache Subversion version file
+// (libsvn_subr/io.c:svn_io_read_version_file): the first '\n'-delimited line
+// (after optional '\r') must consist solely of unsigned ASCII digits.
+func readVersionNumber(path string) (int64, error) {
+	data, err := svnio.ReadFileLimit(path, maxSmallMetadataBytes)
 	if err != nil {
+		return 0, err
+	}
+	if len(data) == 0 {
+		return 0, errEmptyFile
+	}
+	firstLine, _, _ := bytes.Cut(data, []byte{'\n'})
+	firstLine = bytes.TrimSuffix(firstLine, []byte{'\r'})
+	n, ok := parseNonNegInt64Bytes(firstLine)
+	if !ok {
+		return 0, fmt.Errorf("parse number in %s: %w", path, &strconv.NumError{Func: "ParseInt", Num: string(firstLine), Err: strconv.ErrSyntax})
+	}
+	return n, nil
+}
+
+func readFSFSFormat(absolute string) (Format, error) {
+	repositoryFormat, err := readVersionNumber(filepath.Join(absolute, "format"))
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return Format{}, fmt.Errorf("repository format: %w", err)
+		}
 		return Format{}, svn.Wrap(svn.ErrFSNotFound, "repository format: "+err.Error(), err)
 	}
 	if repositoryFormat != repoFormatV5 && repositoryFormat != repoFormatV3 {
@@ -299,7 +330,16 @@ func readFSFSFormat(absolute string) (Format, error) {
 	}
 	fsType, err := svnio.ReadFileLimit(filepath.Join(absolute, "db", "fs-type"), maxSmallMetadataBytes)
 	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return Format{}, fmt.Errorf("read fs-type: %w", err)
+		}
+		if errors.Is(err, svnio.ErrFileTooLarge) {
+			return Format{}, svn.NewError(svn.ErrFSCorrupt, "fs-type exceeds maximum size")
+		}
 		return Format{}, svn.Wrap(svn.ErrFSNotFound, "read fs-type: "+err.Error(), err)
+	}
+	if bytes.IndexByte(fsType, 0) >= 0 {
+		return Format{}, svn.NewError(svn.ErrFSCorrupt, "fs-type contains NUL byte")
 	}
 	if strings.TrimSpace(string(fsType)) != fsTypeFSFS {
 		return Format{}, formatError("filesystem type is not fsfs")
@@ -309,7 +349,10 @@ func readFSFSFormat(absolute string) (Format, error) {
 		data, err = []byte("1\n"), nil
 	}
 	if err != nil {
-		return Format{}, svn.Wrap(svn.ErrFSNotFound, "read FSFS format: "+err.Error(), err)
+		if errors.Is(err, svnio.ErrFileTooLarge) {
+			return Format{}, svn.NewError(svn.ErrFSCorrupt, "db/format exceeds maximum size")
+		}
+		return Format{}, fmt.Errorf("read FSFS format: %w", err)
 	}
 	return parseFormat(data)
 }
@@ -328,6 +371,10 @@ func readMinUnpackedRev(absolute string, format Format) (int64, error) {
 	return minimum, nil
 }
 
+// readUUIDLines parses db/uuid line-by-line (matching libsvn_fs_fs/fs_fs.c:open_fs
+// via svn_io_read_length_line): line 1 is the repository UUID and optional
+// line 2 is the format >= 7 instance ID. Space-separated tokens on one line or
+// blank leading/intervening lines are rejected with svn.ErrFSCorrupt.
 func readUUIDLines(absolute string) ([]byte, []string, error) {
 	uuidData, err := svnio.ReadFileLimit(filepath.Join(absolute, "db", "uuid"), maxSmallMetadataBytes)
 	if err != nil {
@@ -336,14 +383,17 @@ func readUUIDLines(absolute string) ([]byte, []string, error) {
 	if bytes.IndexByte(uuidData, 0) >= 0 {
 		return nil, nil, svn.NewError(svn.ErrFSCorrupt, "repository UUID contains NUL")
 	}
-	uuidLines := strings.Fields(string(uuidData))
-	if len(uuidLines) == 0 || len(uuidLines) > 2 {
+	trimmed := bytes.TrimSuffix(uuidData, []byte{'\n'})
+	if len(trimmed) == 0 {
 		return nil, nil, svn.NewError(svn.ErrFSCorrupt, "invalid repository UUID file")
 	}
-	for _, token := range uuidLines {
-		if !validUUIDToken(token) {
-			return nil, nil, svn.NewError(svn.ErrFSCorrupt, "invalid repository UUID token")
+	var uuidLines []string
+	for rawLine := range bytes.SplitSeq(trimmed, []byte{'\n'}) {
+		line := string(bytes.TrimSuffix(rawLine, []byte{'\r'}))
+		if !validUUIDToken(line) || len(uuidLines) >= 2 {
+			return nil, nil, svn.NewError(svn.ErrFSCorrupt, "invalid repository UUID file")
 		}
+		uuidLines = append(uuidLines, line)
 	}
 	return uuidData, uuidLines, nil
 }

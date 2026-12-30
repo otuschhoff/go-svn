@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"sync"
 
@@ -270,21 +269,7 @@ func nextASCIIField(data []byte) ([]byte, []byte) {
 }
 
 func parseNonNegInt64Bytes(field []byte) (int64, bool) {
-	if len(field) == 0 {
-		return 0, false
-	}
-	var n uint64
-	for _, b := range field {
-		if b < '0' || b > '9' {
-			return 0, false
-		}
-		digit := uint64(b - '0')
-		if n > (uint64(math.MaxInt64)-digit)/10 {
-			return 0, false
-		}
-		n = n*10 + digit
-	}
-	return int64(n), true
+	return parseNonNegInt64(field)
 }
 
 func parseRepresentationHeader(data []byte) (representationHeader, error) {
