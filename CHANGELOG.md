@@ -8,9 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-28
+## [0.3.0] - 2026-12-31
 
 ### Added
+- **Backend-neutral `fs` capability interfaces & FSFS APIs:**
+  - `fs.BatchLocker` (`fs.BatchLockTarget`, `fs.BatchLockResult`, `fs.BatchUnlockTarget`) implemented by `(*fsfs.FS).LockBatch` / `UnlockBatch` for single-lock coalesced multi-path lock batches (`#427`).
+  - `fs.UUIDSetter`, `fs.InstanceIdentifier`, `fs.Verifier`, `fs.FilteredMergeinfoRoot`, `fs.InheritedMergeinfoRoot`, `fs.OptimalDirOrderRoot`, and `fs.TxnRootInspector`, plus `fs.ChangeKind.Valid` / `String` (`#461`, `#465`, `#469`, `#474`).
+  - `(*fsfs.Root).MergeinfoForPaths` (`svn_fs_get_mergeinfo2`), `(*fsfs.Root).OptimalDirOrder` (`svn_fs_dir_optimal_order`), `(*fsfs.TxnRoot).FileLength`, `fsfs.CacheConfig` / `fsfs.DefaultCacheConfig`, and enum validators `fsfs.Layout.Valid`, `fsfs.Addressing.Valid`, and `fsfs.Compression.Valid` (`#431`, `#458`, `#465`, `#470`, `#474`).
+- **Server, repository, delta & client APIs:**
+  - `server.DefaultCache`, `server.OpenPooledRepository`, and `server.CloseIdleRepositories` for pooled repository handles and shared default FSFS read caches across `gosvn-httpd` and `gosvnserve` (`#431`).
+  - `repos.ValidateNodeWriteProp` and `(*repos.Repository).InstanceID` (`#401`, `#444`).
+  - `(*delta.TreeNode).Clone` (`#443`), `client.DiffOptions.RequireSameRepository` (`#438`), and `svn/path.DirentIsCanonical` (`#395`).
 - **Networking & diagnostic URL helpers:**
   - `ra.Callbacks.DialContext` for caller-supplied TCP dialers on `svn://` sessions (`#331`).
   - `ra.RedactURL`, `ra.SanitizeURL`, and `server.HasAmbiguousUserinfo` for stripping credentials, queries, and fragments from URL diagnostics (`#333`, `#334`, `#340`).
@@ -22,46 +30,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Bounded DAV XML property helpers (`radav/davxml`):**
   - `UnescapeLocal`, `ValidPropertyTag`, and `ValidPropertyTagSyntax` for reversible escaping and validation of multi-colon and Unicode DAV property names (`#340`).
   - Stream/tag limits `MaxPropertyDecoderOutputBytes` (`64 MiB`), `MaxPropertyTagRawBytes` (`256 KiB`), `MaxPropertyDecoderTagBytes` (`2 MiB`), `ErrPropertyXMLTooLarge`, and `ErrPropertyTagTooLarge` (`#340`).
-- **Oracle, fuzz & release-assurance tooling:**
+- **Apache 1.15.0 daemon conformance, fuzz & release-assurance tooling:**
+  - Full Layers A–C Apache Subversion `1.15.0` dual-daemon E2E harnesses, differential daemon fuzzers, and **100% official Apache `1.15.0` cmdline suite coverage** across all **62 HTTP (`gosvn-httpd`)** and **58 `svnserve` (`gosvnserve`)** test suites with per-category timing telemetry (`#406`–`#408`, `#412`–`#418`, `#421`, `#433`).
   - Differential Apache Subversion oracles (`mod_dav_svn`, `svnserve` authz/locks, TLS, `svnsync`, FSFS format/pack/verify, WC-NG hand-off) and multi-WC / DAV wire fuzzers (`#297`, `#298`).
   - CI quality gates: full-tree integration lint, `deadcode`, `benchstat`, diff coverage, SBOM attestation, Cosign release signing, PR release dry-runs, and weekly NilAway audits (`#309`, `#312`, `#317`–`#319`).
 
 ### Changed
-- **Storage & repository performance (`fs/fsfs`, `repos`):**
-  - `fs/fsfs`: cached directories exceeding a single cache shard (`#303`), coalesced `readNode` and canceled-leader cache retries (`#376`, `#377`), fast-pathed unpacked revprops, reduced `revfile` / `Verify` allocations (`#378`), and streamlined repository open paths.
-  - `repos`: added inline `reportStream` scratch buffers and right-sized `Replay`/`Report` maps (`#375`), pooled dump/load writers with fast-path checksums (`#368`), coalesced `hooks-env` caching (`#366`), bounded the report rev-info cache, and added zero-alloc prefix / `reportKeys` fast paths (`#367`).
-- **Server & protocol streaming (`server/dav`, `server/authz`, `server/svnproto`, `cmd/gosvn-httpd`):**
-  - Streamed `PROPFIND Depth:1` and directory `GET` responses in `O(1)` buffer memory (`#352`) and pooled `PROPFIND`/`PUT` buffers (`#361`).
-  - Eliminated suffix-glob allocations in `server/authz.Authz.Check` (`#360`).
-  - Pooled `svnproto` `get-file` chunks and removed avoidable wire slice copies (`#323`, `#362`).
-  - Deduplicated `gosvn-httpd` hot-reloaders and added zero-alloc HTTP `Host` validation (`#347`, `#348`).
+- **Storage & FSFS performance (`fs/fsfs`):**
+  - Implemented single-pass `O(depth)` `MergeinfoForPaths` (`-89.31%` time/op, `-88.95%` B/op, `-88.98%` allocs/op at depth 16), pruned `Mergeinfo` DAG crawls via `minfo-cnt` / `minfo-here`, and added sharded `Cache.changes` (`PathsChanged`) with singleflight coalescing (`-90.14%` time/op, `48` → `4` allocs/op) and zero-`cloneNode` internal `readNode` / `readRootNodeAt` cache hits (`#463`, `#470`, `#474`, `#475`).
+  - Streamed `(*FS).Verify` `P2L-INDEX` verification through pooled 64 KiB `checkMD5` and 4 KiB `bufio.Reader` (`4 allocs/op`, eliminating up to `256 MiB` heap buffers), slab-encoded directory entries, replaced `O(depth²)` auto-merge `nodeAt` re-walks, and eliminated duplicate packed-revprop reads in `ChangeRevisionProp` (`-28.57%` allocs/op) (`#464`, `#466`, `#472`, `#477`).
+  - Cached directories exceeding a single cache shard (`#303`), coalesced `readNode` and canceled-leader cache retries (`#376`, `#377`), added `O(depth)` `ClosestCopy`, stamp-validated revprop manifest caching, zero-copy `noderev` / `changes` parsing, pooled txn/commit/revprop/lock/tree scratch buffers, retained `rep-cache.db` SQLite handles, and non-fsync lock digest writes with coalesced ancestor-index updates (`#378`, `#427`, `#430`, `#445`, `#446`, `#450`, `#451`, `#454`, `#457`, `#459`).
+- **Repository & server performance (`repos`, `server`, `server/dav`, `server/authz`, `server/svnproto`, `cmd/gosvn-httpd`):**
+  - Pooled open repositories across `gosvn-httpd` and `gosvnserve` with a shared default FSFS cache (`#431`, `#434`), added 2-level `(path, UUID, rev)` caching for in-repository `^/authz` rules with 0 allocs on hits (`#432`), and decoupled `repos` from concrete `*fsfs.FS` / `*fsfs.Root` types via `fs` capability interfaces (`#473`, `#474`).
+  - Cut allocations across `repos` Dump/Load codecs, `hooks-env`, `Log` target scratch, canonical ancestor walks, `reportStream` / `reportKeys`, and `Replay`/`Report` maps (`#366`–`#368`, `#375`, `#402`–`#405`).
+  - Streamed `PROPFIND Depth:1` and directory `GET` responses in `O(1)` buffer memory (`#352`), pooled `PROPFIND`/`PUT`, `authz`, and `svnproto` `get-file` buffers, eliminated suffix-glob allocations in `server/authz.Authz.Check`, deduplicated `gosvn-httpd` hot-reloaders, and trimmed DAV / `svnproto` wire allocations (`#323`, `#347`, `#348`, `#360`–`#362`, `#387`, `#388`, `#390`, `#396`, `#397`, `#399`).
 - **Core hot paths & internal cleanup:**
-  - Added rolling `xdelta` hashing and double-copy RLE in `delta`, zero-alloc hot paths in `wc`, `svnsync`, `props`, `mergeinfo`, and `ra.RedactURL`, bounded `ralocal` `entryRevProps` caching, and cached OS user / lock hostnames (`#328`, `#329`, `#332`, `#334`).
-  - Isolated legacy Apache `{SHA}` htpasswd verification in `server/userdb/htpasswd_legacy_sha.go` (`#341`) and consolidated typed-nil, context, and mode helpers across `fs/fsfs`, `repos`, `server`, and `cmd/gosvn-httpd` (`#350`, `#357`, `#372`, `#380`).
+  - Added rolling `xdelta` hashing, double-copy RLE, and reused decode scratch in `delta`, zero-alloc hot paths in `wc`, `svnsync`, `props`, `mergeinfo`, `svn` (`ParseDate`, `hashfile`, `skel`), and `ra.RedactURL`, bounded `ralocal` `entryRevProps` caching, and cached OS user / lock hostnames (`#328`, `#329`, `#332`, `#334`, `#393`, `#394`, `#420`, `#435`, `#440`).
+  - Isolated legacy Apache `{SHA}` htpasswd verification in `server/userdb/htpasswd_legacy_sha.go` (`#341`) and consolidated typed-nil, context, hex-digest, and mode helpers across `fs/fsfs`, `repos`, `server`, and `cmd/gosvn-httpd` (`#350`, `#357`, `#372`, `#380`, `#467`, `#473`, `#477`).
 
 ### Fixed
 - **Working copy & externals parity (`#273`–`#371`):**
   - Hardened externals across `checkout`, `update`, `switch`, `export`, `status`, and `mv`: dropped/locked/moved/edited external recovery, atomic unregistration, `txGate` serialization, and scoped workqueue replay (`#276`, `#286`, `#290`, `#316`, `#335`, `#336`, `#339`, `#363`).
   - Fixed BASE-node locking (`#275`, `#278`), `--set-depth` local cropping (`#274`), non-merging `import` (`#273`), directory-before-child `update` and edit-order `export` (`#279`, `#280`), cross-client WC lock respect (`#292`, `#300`), and `-r HEAD` moves (`#338`).
   - Aligned status, diff, copy, move & revert edge cases: unversioned/case-folded/below-file status (`#307`, `#349`), changelist-filtered revert and copied/moved child changelists (`#325`, `#337`), move-deleted listing & copied-delete diffing (`#326`, `#327`), kind obstructions, missing-disk copies, missing-parent update restoration, symlink-parent guards, and `svn`-compatible diagnostics (`#281`–`#284`, `#287`, `#291`, `#293`, `#313`, `#342`, `#344`, `#353`, `#358`, `#371`).
-- **Client CLI & URLs (`#289`, `#343`, `#364`, `#369`, `#370`):**
-  - Fixed repository-path URL quoting (`#289`), percent-encoded peg separators (`#364`), target-before-source mergeinfo & peg preservation in `ResolveRevision` (`#343`), literal revprop read targets (`#369`), and `blame` on missing unmodified working files (`#370`).
-- **FSFS, repository & `svnsync` (`#285`–`#379`):**
-  - Honored `zlib` compression levels on create (`#285`), `CompressPackedRevProps` (`#378`), `VerifyBeforeCommit`, and linear delta-chain shards (`#379`); allowed literal backslashes in FSFS/report paths (`#294`).
-  - Aligned `GetInheritedProps` / `GetMergeinfo` and FSFS mergeinfo filtering (`#372`), dump/load v1 & concatenated streams (`#368`), `Text-copy-source-md5`, and wildcard all-zero checksums (`#373`, `#374`).
-  - Stripped non-leading `r0` mergeinfo and rejected self-sync in `svnsync` (`#329`); fixed `zlibcompat` `maxDist` boundary (`#322`) and `diff`/`diff3` conflict-marker newlines.
-- **Server & daemon conformity (`#294`–`#361`):**
-  - Added HTTPv1 VCC `CHECKOUT` support (`#294`), RFC 9110 `If-None-Match` and `Host` validation (`#361`), and `gosvnserve` on-request client limits / negative `MaxConnections` rejection (`#304`, `#356`).
+- **Client CLI, URLs & dates (`#289`, `#343`, `#364`, `#369`, `#370`, `#393`, `#420`, `#422`, `#424`–`#426`, `#428`, `#429`, `#436`–`#439`):**
+  - Aligned `gosvn` CLI parity with Apache `1.15.0` across `diff --summarize` (text & incremental XML, cross-repo UUID/root checks, credential masking, literal `@`, and `{DATE}` revisions), `status` XML/warnings/ignores, `diff -x` grouped switches, `blame` ranges, `log` revision/option validation, `cat`/`list` error continuation, `info` items, property XML encoding, and node/revprop peg handling (`#422`, `#424`–`#426`, `#428`, `#429`, `#436`–`#439`).
+  - Aligned `svn.ParseDate` Apache `{DATE}` formats, integer-microsecond arithmetic, `Z`-stop handling, `dated-rev-report`, and RA wire timestamps (`#393`, `#409`, `#420`), plus repository-path URL quoting (`#289`), percent-encoded peg separators (`#364`), target-before-source mergeinfo in `ResolveRevision` (`#343`), literal revprop read targets (`#369`), and `blame` on missing unmodified working files (`#370`).
+- **FSFS, `fs`, `delta`, `repos` & `svnsync` (`#285`–`#379`, `#382`–`#385`, `#391`, `#395`, `#401`, `#435`, `#440`, `#442`–`#444`, `#447`–`#449`, `#452`, `#453`, `#455`, `#456`, `#458`, `#460`–`#462`, `#468`, `#471`, `#476`, `#478`):**
+  - Aligned FSFS concurrent transaction auto-merge (`dirStructureChanged`, atomic staged rollback), `fold_change` / `process_changes` ordering and descendant pruning, `fsfs.conf` / `db/format` / `db/uuid` parsing (`instanceID` gated to format >= 7), `OpenTxn` teardown & legacy dir-delete locks, crash-safe `LockBatch` index ordering, `rep-cache` fail-stop, and `fs.Open` 3-tier error ranking (`#444`, `#447`–`#449`, `#452`, `#453`, `#458`, `#461`, `#462`, `#468`, `#476`).
+  - Honored `zlib` compression levels on create (`#285`), `CompressPackedRevProps` (`#378`), `VerifyBeforeCommit`, and linear delta-chain shards (`#379`); allowed literal backslashes in FSFS/report paths (`#294`); hardened `delta` `svndiff`, `Apply`, `WindowHandlerFunc`, `DepthFilter`/`PathDriver`/`Trace`/`Compose`/`Cancel`, and `TreeBuilder` conformance (`#435`, `#440`, `#442`, `#443`).
+  - Consolidated commit `svn:mergeinfo` validation across `repos`, `server/dav`, and `server/svnproto`, preserved `r0` revprops on non-empty `Load`, enforced Apache `hooks-env` syntax/continuations, fixed `DatedRevision`/`MergeinfoChanges`/`Log` authz & `HEAD` handling, aligned `GetInheritedProps`/`GetMergeinfo`, `Text-copy-source-md5`, wildcard all-zero checksums, Windows drive-relative paths in `svn/path`, `svnsync` `r0` mergeinfo stripping, `zlibcompat` `maxDist`, and `diff`/`diff3` conflict-marker newlines (`#322`, `#329`, `#368`, `#372`–`#374`, `#382`–`#385`, `#391`, `#395`, `#401`).
+- **Server & daemon conformity (`#294`–`#361`, `#388`–`#390`, `#397`, `#398`, `#410`, `#411`, `#416`, `#419`):**
+  - Aligned `server/dav` multi-header `X-SVN-Options` / `Accept-Encoding` qvalues, wildcard & fulltext `PUT` base MD5 checks without `spillbuf`, HTTPv1 VCC `CHECKOUT` and skelta switched-target `linkpath` mapping, RFC 9110 `HEAD` `Vary` / `If-None-Match` / `Host` validation, and closing `file-revs` deltas (`#294`, `#361`, `#388`, `#389`, `#397`, `#398`, `#410`, `#411`).
+  - Aligned `server/svnproto` `get-dir` / `stat` / `list` dirent date semantics, `E160037` diagnostics, commit `svn:mergeinfo` validation, `file-rev` delta closing, and `gosvnserve` connection limits (`#304`, `#356`, `#390`, `#416`, `#419`).
   - Aligned `gosvn-httpd` with Apache `httpd`: Basic auth `<LimitExcept>`, 401 HTML challenges, `Authorization` cardinality, `ServeMux` mount prefixes, `307`/`308` redirects, TLS 1.2+, graceful shutdown, and SHA-256 htpasswd reloads (`#305`, `#333`, `#345`, `#346`, `#348`, `#359`).
 
 ### Security
-- **Path & URL confinement (`ra`, `radav`, `ra/ralocal`, `server/dav`):**
+- **Path & URL confinement (`ra`, `radav`, `ra/ralocal`, `server/dav`, `fs/fsfs`):**
   - Confined `radav` and `ralocal` relative paths and untrusted server update/replay/PROPFIND child entries against cross-origin hrefs, `..`, `.`, `//`, `%2f`, and NUL traversal (`#334`, `#340`).
-  - Validated advertised `SVN-Repository-Root` and HTTPv2 DAV stubs anchored to the immutable `OPTIONS` discovery URL, rejected bare `?` / `#` on `file://`/`http://`/`https://` URLs, and redacted credentials across malformed URLs, error chains, and HTTP `Location` redirects (`#333`, `#334`, `#340`).
-- **Bounded parsing, auth & injection hardening:**
+  - Validated advertised `SVN-Repository-Root` and HTTPv2 DAV stubs anchored to the immutable `OPTIONS` discovery URL, rejected bare `?` / `#` on `file://`/`http://`/`https://` URLs, and redacted credentials across malformed URLs, error chains, CLI summaries, and HTTP `Location` redirects (`#333`, `#334`, `#340`, `#438`).
+  - Enforced Apache `path_valid` UTF-8/control-byte checks on FSFS writes and locks, canonicalized physical lock-gate keys, and rejected `OpenTxn` copyfrom nodes missing predecessors (`#449`, `#456`, `#476`).
+- **Bounded parsing, cycle/overflow hardening & auth safety:**
+  - Added stack-first `repChainTracker` immediate delta-chain cycle/forward-base rejection, predecessor monotonicity checks, `SVN_MAX_OBJECT_SIZE` L2P/P2L index bounds, 32-bit/`js/wasm` revprop pack/manifest offset guards, `int64` overflow checks across mergeinfo counts, txn/copy/protorev sequences, and commit L2P/P2L tables, and bounded `OpenTxn` / `recordData` / `rep-cache` / `svndiff` section reads (`#435`, `#454`–`#456`, `#460`, `#471`, `#472`, `#476`–`#478`).
   - Replaced `davxml.PropertyDecoder`'s 16-pass regex loop with a 64 MiB-bounded `O(N)` streaming reader, guarded `(nil, nil)` skelta delta handlers, and capped `GetDir` preallocation (`#340`).
-  - Enforced fail-closed zero-value `server/authz.Authz` (`#324`), INI injection guards and context-aware Windows `svnio.RenameContext` (`#332`), UTF-8/NUL/external validation and 1024 B MIME sniff cap (`#328`), `rasvn` credential-buffer zeroing and SSH/SASL bounds (`#330`), and bounded `svnproto`/`dav`/`authz`/`userdb` streams (`#323`, `#324`, `#355`, `#360`).
-  - Eliminated 12 NilAway nil-dereference findings (`#320`), sanitized structured `slog` attributes against log injection (`#321`, `#362`), and added typed-nil `context.Context` / interface guards across core packages (`#351`, `#359`, `#365`, `#376`–`#380`).
+  - Enforced fail-closed zero-value `server/authz.Authz` (`#324`), validated htpasswd APR1 digests (`#396`), added INI injection guards and context-aware Windows `svnio.RenameContext` (`#332`), UTF-8/NUL/external validation and 1024 B MIME sniff cap (`#328`), `rasvn` credential-buffer zeroing and SSH/SASL bounds (`#330`), and bounded `svnproto`/`dav`/`authz`/`userdb` streams (`#323`, `#324`, `#355`, `#360`).
+  - Recovered `fs.Opener` panics and closed leaked error handles (`#465`, `#469`), eliminated 12 NilAway nil-dereference findings (`#320`), sanitized structured `slog` attributes against log injection (`#321`, `#362`), and added typed-nil `context.Context` / error / interface guards across core packages (`#351`, `#359`, `#365`, `#376`–`#380`, `#387`, `#392`, `#394`, `#397`, `#399`, `#461`).
 
 ## [0.2.4] - 2026-12-25
 
