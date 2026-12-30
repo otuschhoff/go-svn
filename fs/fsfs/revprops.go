@@ -52,6 +52,80 @@ var revpropZlibReaderPool = sync.Pool{}
 //nolint:gochecknoglobals // process-wide sync.Pool reusing default-level zlib writers for packed revprops
 var revpropZlibWriterPool = sync.Pool{}
 
+type revpropEditState struct {
+	filename   string
+	manifest   []string
+	start      int64
+	values     [][]byte
+	index      int
+	properties svn.Props
+}
+
+func readLooseRevpropBytes(filename string) ([]byte, error) {
+	raw, err := svnio.ReadFileLimit(filename, maxLooseRevpropBytes)
+	if err == nil {
+		return raw, nil
+	}
+	code := svn.ErrFSNoSuchRevision
+	if errors.Is(err, svnio.ErrFileTooLarge) {
+		code = svn.ErrFSCorrupt
+	}
+	return nil, svn.Wrap(code, fmt.Sprintf("%s: %s", code, err), err)
+}
+
+func (filesystem *FS) readPackedRevpropSlice(filename string, revision svn.Revnum) (int64, [][]byte, int, error) {
+	packed, err := svnio.ReadFileLimit(filename, maxPackedRevpropFileBytes)
+	if err != nil {
+		if errors.Is(err, svnio.ErrFileTooLarge) {
+			return 0, nil, 0, packedRevpropError("packed revprop file exceeds size limit")
+		}
+		return 0, nil, 0, svn.Wrap(svn.ErrFSPackedRevpropReadFailure, fmt.Sprintf("%s: %s", svn.ErrFSPackedRevpropReadFailure, err), err)
+	}
+	start, values, err := filesystem.decodeRevpropPack(packed, revision)
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	delta := int64(revision) - start
+	if delta < 0 || delta >= int64(len(values)) {
+		return 0, nil, 0, svn.ErrFSCorruptRevpropManifest
+	}
+	return start, values, int(delta), nil
+}
+
+func (filesystem *FS) loadRevpropStateUnderLock(ctx context.Context, revision svn.Revnum) (revpropEditState, error) {
+	youngest, err := filesystem.YoungestRevision(ctx)
+	if err != nil {
+		return revpropEditState{}, err
+	}
+	if revision > youngest {
+		return revpropEditState{}, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("%s: revision %d", svn.ErrFSNoSuchRevision, revision))
+	}
+	filename, manifest, err := filesystem.revpropPathResolved(ctx, revision, true)
+	if err != nil {
+		return revpropEditState{}, err
+	}
+	state := revpropEditState{filename: filename, manifest: manifest}
+	var rawProp []byte
+	if manifest == nil {
+		rawProp, err = readLooseRevpropBytes(filename)
+	} else {
+		state.start, state.values, state.index, err = filesystem.readPackedRevpropSlice(filename, revision)
+		if err == nil {
+			rawProp = state.values[state.index]
+		}
+	}
+	if err != nil {
+		return revpropEditState{}, err
+	}
+	var src bytes.Reader
+	src.Reset(rawProp)
+	state.properties, err = hashfile.Read(&src)
+	if err != nil {
+		return revpropEditState{}, svn.Wrap(svn.ErrFSCorrupt, fmt.Sprintf("%s: revision %d properties: %s", svn.ErrFSCorrupt, revision, err), err)
+	}
+	return state, nil
+}
+
 // ChangeRevisionProp sets or deletes a revision property under the write lock.
 // Unless dontCare is set, oldValue must match; nil means the property must be absent.
 func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
@@ -69,59 +143,40 @@ func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnu
 		return svn.NewError(svn.ErrIncorrectParams, svn.ErrIncorrectParams.Error()+": invalid revision property name")
 	}
 	return filesystem.withDBLock(ctx, "write-lock", func() error {
-		properties, err := filesystem.RevisionProps(ctx, revision)
+		state, err := filesystem.loadRevpropStateUnderLock(ctx, revision)
 		if err != nil {
 			return err
 		}
-		actual, found := properties[name]
+		actual, found := state.properties[name]
 		if !dontCare && (oldValue == nil && found || oldValue != nil && (!found || !bytes.Equal(actual, oldValue))) {
 			return svn.NewError(svn.ErrFSPropBasevalueMismatch, svn.ErrFSPropBasevalueMismatch.Error()+": "+name)
 		}
 		if value == nil {
-			delete(properties, name)
+			delete(state.properties, name)
 		} else {
-			properties[name] = bytes.Clone(value)
+			state.properties[name] = bytes.Clone(value)
 		}
-		return filesystem.writeRevisionProps(ctx, revision, properties)
+		return filesystem.writeLoadedRevisionProps(state)
 	})
 }
 
-func (filesystem *FS) writeRevisionProps(ctx context.Context, revision svn.Revnum, properties svn.Props) error {
+func (filesystem *FS) writeLoadedRevisionProps(state revpropEditState) error {
 	encoded := acquireTxnScratchBuf()
 	defer releaseTxnScratchBuf(encoded)
-	if err := hashfile.Write(encoded, properties); err != nil {
+	if err := hashfile.Write(encoded, state.properties); err != nil {
 		return err
 	}
-	filename, manifest, err := filesystem.revpropPathResolved(ctx, revision, true)
-	if err != nil {
-		return err
+	if state.manifest == nil {
+		return writeFileAtomic(state.filename, encoded.Bytes(), revpropFileMode)
 	}
-	if manifest == nil {
-		return writeFileAtomic(filename, encoded.Bytes(), revpropFileMode)
-	}
-	packed, err := svnio.ReadFileLimit(filename, maxPackedRevpropFileBytes)
-	if err != nil {
-		if errors.Is(err, svnio.ErrFileTooLarge) {
-			return packedRevpropError("packed revprop file exceeds size limit")
-		}
-		return err
-	}
-	start, values, err := filesystem.decodeRevpropPack(packed, revision)
-	if err != nil {
-		return err
-	}
-	index := int(int64(revision) - start)
-	if index < 0 || index >= len(values) {
-		return svn.ErrFSCorruptRevpropManifest
-	}
-	values = slices.Clone(values)
-	values[index] = encoded.Bytes()
-	manifest = slices.Clone(manifest)
-	if err := filesystem.writeRevpropPack(filename, manifest, start, values, index); err != nil {
+	values := slices.Clone(state.values)
+	values[state.index] = encoded.Bytes()
+	manifest := slices.Clone(state.manifest)
+	if err := filesystem.writeRevpropPack(state.filename, manifest, state.start, values, state.index); err != nil {
 		return err
 	}
 	if filesystem.Cache != nil {
-		filesystem.revpropManifests.remove(filepath.Join(filepath.Dir(filename), "manifest"))
+		filesystem.revpropManifests.remove(filepath.Join(filepath.Dir(state.filename), "manifest"))
 	}
 	return nil
 }
@@ -330,10 +385,14 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 // A split may replace only the contiguous run of manifest entries for the old pack.
 func (filesystem *FS) revpropManifestOffset(manifest []string, old string, start int64, count int) (int, error) {
 	shard := filesystem.format.ShardSize
-	offset := int(start - max(1, start/shard*shard))
-	if offset < 0 || offset+count > len(manifest) {
+	if shard <= 0 || start < 0 || count < 0 || count > len(manifest) {
 		return 0, svn.ErrFSCorruptRevpropManifest
 	}
+	offset64 := start - max(1, start/shard*shard)
+	if offset64 < 0 || offset64 > int64(len(manifest)-count) {
+		return 0, svn.ErrFSCorruptRevpropManifest
+	}
+	offset := int(offset64)
 	for i, file := range manifest {
 		if (file == old) != (i >= offset && i < offset+count) {
 			return 0, svn.ErrFSCorruptRevpropManifest
