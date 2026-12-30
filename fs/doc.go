@@ -6,9 +6,11 @@
 // during package initialization. Callers that want backend auto-detection
 // import the desired backend package (for side effects or directly) and call
 // [Open]. When multiple backends are registered, [Open] probes them in order,
-// aborts immediately on context cancellation/timeout, and prefers a concrete
-// backend failure (such as [svn.ErrFSCorrupt]) over generic format-miss errors
-// ([svn.ErrFSUnsupportedFormat], [svn.ErrFSNotFound]).
+// aborts immediately on context cancellation/timeout, and ranks failures by
+// specificity: concrete backend errors (such as [svn.ErrFSCorrupt] or OS
+// permission errors) take precedence over unsupported-format errors
+// ([svn.ErrFSUnsupportedFormat], [svn.ErrFSUnknownFSType]), which in turn take
+// precedence over generic missing-backend errors ([svn.ErrFSNotFound]).
 //
 // # Snapshots, Transactions, and Concurrency
 //

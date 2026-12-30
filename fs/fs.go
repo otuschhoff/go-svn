@@ -15,22 +15,36 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const inlineOpenerSlots = 4
+const (
+	inlineOpenerSlots = 4
+
+	openRankNotFound = iota + 1
+	openRankUnsupported
+	openRankConcrete
+)
+
+func isNilFSValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch rv := reflect.ValueOf(v); rv.Kind() { //nolint:exhaustive // only pointer/interface/func/slice/map/chan values can be nil inside a non-nil interface
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Slice, reflect.Map, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
 
 func nonNilFSContext(ctx context.Context) context.Context {
-	if ctx == nil {
+	if isNilFSValue(ctx) {
 		return context.Background()
-	}
-	switch v := reflect.ValueOf(ctx); v.Kind() { //nolint:exhaustive // only pointer/interface/func/slice/map/chan values can be nil inside a non-nil interface
-	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Slice, reflect.Map, reflect.Chan:
-		if v.IsNil() {
-			return context.Background()
-		}
 	}
 	return ctx
 }
 
 // Opener attempts to open a repository at path with one filesystem backend.
+// Implementations must return a non-nil [FS] when err is nil; a typed-nil [FS]
+// returned alongside a nil error is rejected by [Open] with [svn.ErrFSGeneral].
 type Opener func(ctx context.Context, path string) (FS, error)
 
 var registry struct { //nolint:gochecknoglobals // Backends register once at package initialization for all callers of Open.
@@ -48,15 +62,35 @@ func RegisterOpener(opener Opener) {
 	registry.mu.Unlock()
 }
 
-func isBackendFormatMiss(err error) bool {
-	return errors.Is(err, svn.ErrFSUnsupportedFormat) || errors.Is(err, svn.ErrFSNotFound)
+func openErrorRank(err error) int {
+	switch {
+	case errors.Is(err, svn.ErrFSNotFound):
+		return openRankNotFound
+	case errors.Is(err, svn.ErrFSUnsupportedFormat), errors.Is(err, svn.ErrFSUnknownFSType):
+		return openRankUnsupported
+	default:
+		return openRankConcrete
+	}
+}
+
+func snapshotOpeners(inline *[inlineOpenerSlots]Opener) []Opener {
+	registry.mu.RLock()
+	defer registry.mu.RUnlock()
+	if len(registry.openers) <= len(inline) {
+		return inline[:copy(inline[:], registry.openers)]
+	}
+	return slices.Clone(registry.openers)
 }
 
 // Open tries registered backends in registration order and returns the first
 // matching filesystem. Context cancellation or deadline errors abort probing
-// immediately. When all backends fail, Open prefers the first concrete backend
-// failure (such as [svn.ErrFSCorrupt] or an OS permission error) over generic
-// backend-miss errors ([svn.ErrFSUnsupportedFormat] or [svn.ErrFSNotFound]).
+// immediately.
+//
+// When all backends fail, Open selects the highest-specificity error (preserving
+// registration order on ties):
+//  1. Concrete backend failures (such as [svn.ErrFSCorrupt] or OS permission errors).
+//  2. Unsupported format/backend errors ([svn.ErrFSUnsupportedFormat], [svn.ErrFSUnknownFSType]).
+//  3. Generic missing-backend errors ([svn.ErrFSNotFound]).
 func Open(ctx context.Context, path string) (FS, error) {
 	ctx = nonNilFSContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -66,24 +100,21 @@ func Open(ctx context.Context, path string) (FS, error) {
 		return nil, svn.NewError(svn.ErrFSPathSyntax, "invalid repository path")
 	}
 	var inline [inlineOpenerSlots]Opener
-	registry.mu.RLock()
-	var registered []Opener
-	if n := len(registry.openers); n <= len(inline) {
-		registered = inline[:copy(inline[:], registry.openers)]
-	} else {
-		registered = slices.Clone(registry.openers)
-	}
-	registry.mu.RUnlock()
+	registered := snapshotOpeners(&inline)
 	if len(registered) == 0 {
 		return nil, svn.NewError(svn.ErrFSUnsupportedFormat, "no filesystem backend registered")
 	}
 	var bestErr error
+	bestRank := 0
 	for _, opener := range registered {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		filesystem, err := opener(ctx, path)
 		if err == nil {
+			if filesystem != nil && isNilFSValue(filesystem) {
+				return nil, svn.NewError(svn.ErrFSGeneral, "filesystem opener returned typed-nil handle")
+			}
 			return filesystem, nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -92,8 +123,8 @@ func Open(ctx context.Context, path string) (FS, error) {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
-		if bestErr == nil || (isBackendFormatMiss(bestErr) && !isBackendFormatMiss(err)) {
-			bestErr = err
+		if rank := openErrorRank(err); bestErr == nil || rank > bestRank {
+			bestErr, bestRank = err, rank
 		}
 	}
 	return nil, bestErr

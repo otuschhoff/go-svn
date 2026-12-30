@@ -42,6 +42,10 @@ func (typedNilChanFSCtx) Done() <-chan struct{}        { return nil }
 func (typedNilChanFSCtx) Err() error                   { return nil }
 func (typedNilChanFSCtx) Value(any) any                { return nil }
 
+type stubFSHandle struct {
+	FS
+}
+
 func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 	registry.mu.Lock()
 	origOpeners := registry.openers
@@ -139,18 +143,38 @@ func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 		t.Fatalf("Open(mid-canceled) = (%v, secondCalled=%v), want (context.Canceled, false)", err, secondCalled)
 	}
 
-	// Inline opener snapshot does 0 heap allocations on a successful backend hit.
-	registry.mu.Lock()
-	registry.openers = []Opener{func(context.Context, string) (FS, error) { return nil, nil }}
-	registry.mu.Unlock()
-	ctx := t.Context()
-	allocs := testing.AllocsPerRun(50, func() {
-		if _, err := Open(ctx, "/repo"); err != nil {
-			t.Fatal(err)
+	// Inline opener snapshot does 0 heap allocations on a successful backend hit
+	// for both untyped nil stubs and concrete *FS pointers.
+	stub := &stubFSHandle{}
+	for _, hitOpener := range []Opener{
+		func(context.Context, string) (FS, error) { return nil, nil },
+		func(context.Context, string) (FS, error) { return stub, nil },
+	} {
+		registry.mu.Lock()
+		registry.openers = []Opener{hitOpener}
+		registry.mu.Unlock()
+		ctx := t.Context()
+		allocs := testing.AllocsPerRun(50, func() {
+			if _, err := Open(ctx, "/repo"); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("Open(hit) allocs/op = %v, want 0", allocs)
 		}
-	})
-	if allocs != 0 {
-		t.Fatalf("Open(hit) allocs/op = %v, want 0", allocs)
+	}
+
+	// A buggy Opener returning a typed-nil FS alongside a nil error is rejected
+	// proactively with ErrFSGeneral rather than leaking a non-nil FS interface
+	// wrapping a nil pointer.
+	var typedNilFS *stubFSHandle
+	registry.mu.Lock()
+	registry.openers = []Opener{
+		func(context.Context, string) (FS, error) { return typedNilFS, nil },
+	}
+	registry.mu.Unlock()
+	if got, err := Open(t.Context(), "/repo"); got != nil || !errors.Is(err, svn.ErrFSGeneral) {
+		t.Fatalf("Open(typed-nil FS) = (%#v, %v), want (nil, ErrFSGeneral)", got, err)
 	}
 }
 
@@ -208,6 +232,38 @@ func TestOpenErrorPriorityDeadlineShortCircuitOverflowSliceAndChangeKind(t *test
 	registry.mu.Unlock()
 	if _, err := Open(t.Context(), "/repo"); err != firstMiss { //nolint:errorlint // verifying exact first-miss preservation
 		t.Fatalf("Open(all format misses) = %v, want exact %v", err, firstMiss)
+	}
+
+	// 2b. ErrFSUnsupportedFormat and ErrFSUnknownFSType beat a prior opener's
+	// ErrFSNotFound regardless of registration order, while ties keep the first.
+	unsupportedFmtErr := svn.NewError(svn.ErrFSUnsupportedFormat, "unsupported FSFS format 99")
+	unknownTypeErr := svn.NewError(svn.ErrFSUnknownFSType, "unknown FS type 'bdb'")
+	registry.mu.Lock()
+	registry.openers = []Opener{
+		func(context.Context, string) (FS, error) {
+			return nil, svn.NewError(svn.ErrFSNotFound, "missing backend 1")
+		},
+		func(context.Context, string) (FS, error) { return nil, unsupportedFmtErr },
+		func(context.Context, string) (FS, error) { return nil, unknownTypeErr },
+		func(context.Context, string) (FS, error) {
+			return nil, svn.NewError(svn.ErrFSNotFound, "missing backend 4")
+		},
+	}
+	registry.mu.Unlock()
+	if _, err := Open(t.Context(), "/repo"); err != unsupportedFmtErr { //nolint:errorlint // verifying exact specificity winner
+		t.Fatalf("Open(NotFound then UnsupportedFormat) = %v, want exact %v", err, unsupportedFmtErr)
+	}
+
+	registry.mu.Lock()
+	registry.openers = []Opener{
+		func(context.Context, string) (FS, error) {
+			return nil, svn.NewError(svn.ErrFSNotFound, "missing backend 1")
+		},
+		func(context.Context, string) (FS, error) { return nil, unknownTypeErr },
+	}
+	registry.mu.Unlock()
+	if _, err := Open(t.Context(), "/repo"); err != unknownTypeErr { //nolint:errorlint // verifying exact specificity winner
+		t.Fatalf("Open(NotFound then UnknownFSType) = %v, want exact %v", err, unknownTypeErr)
 	}
 
 	// 3. An opener returning context.DeadlineExceeded (e.g. from an internal

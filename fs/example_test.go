@@ -188,3 +188,8 @@ func ExampleRoot() {
 	fmt.Printf("kind=%s valid=%v history=%d\n", ch.Kind, ch.Kind.Valid(), len(history))
 	// Output: kind=add valid=true history=1
 }
+
+func ExampleChangeKind_Valid() {
+	fmt.Println(fs.ChangeModify.Valid(), fs.ChangeKind("unknown").Valid())
+	// Output: true false
+}
