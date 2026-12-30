@@ -181,10 +181,6 @@ func (filesystem *FS) writeLoadedRevisionProps(state revpropEditState) error {
 	return nil
 }
 
-func (filesystem *FS) revpropPath(revision svn.Revnum) (string, []string, error) {
-	return filesystem.revpropPathResolved(context.Background(), revision, true)
-}
-
 func (filesystem *FS) revpropPathResolved(ctx context.Context, revision svn.Revnum, forceDisk bool) (string, []string, error) {
 	base := filepath.Join(filesystem.path, "db", "revprops")
 	if filesystem.format.Layout == LayoutLinear {

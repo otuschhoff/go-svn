@@ -5,11 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
-
-const maxVerifyP2LBytes = 256 << 20
 
 // Verify checks FSFS logical indexes and the data they cover in the inclusive
 // range start..end. It checks entire intersecting packs. Physical addressing
@@ -84,20 +83,16 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 		return err
 	}
 	p2lLen := f.endOffset - f.p2lOffset
-	if p2lLen < 0 || p2lLen > maxVerifyP2LBytes {
-		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid P2L index section size %d", p2lLen))
+	if p2lLen <= 0 {
+		return corruptIndex("invalid P2L index section size")
 	}
-	p2l := make([]byte, int(p2lLen))
-	if _, readErr := io.ReadFull(io.NewSectionReader(reader, f.p2lOffset, p2lLen), p2l); readErr != nil {
-		return fmt.Errorf("read P2L section: %w", readErr)
-	}
-	if err = checkMD5Bytes(p2l, f.p2lDigest, "P2L"); err != nil {
+	if err = checkMD5(io.NewSectionReader(reader, f.p2lOffset, p2lLen), f.p2lDigest, "P2L"); err != nil {
 		return err
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	entries, err := parseP2L(ctx, p2l, f.l2pOffset, first)
+	entries, err := parseP2LSection(ctx, io.NewSectionReader(reader, f.p2lOffset, p2lLen), p2lLen, f.l2pOffset, first)
 	if err != nil {
 		return err
 	}
@@ -111,34 +106,40 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 func (h *l2pHeader) readLocations(ctx context.Context, reader io.ReaderAt) (map[svn.Revnum][]int64, error) {
 	locations := make(map[svn.Revnum][]int64, len(h.revisions))
 	for i, group := range h.revisions {
-		rev := h.first + svn.Revnum(i)
-		if len(group) == 1 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			items, err := h.readPage(ctx, reader, group[0])
-			if err != nil {
-				return nil, err
-			}
-			locations[rev] = items
-			continue
+		items, err := h.readGroupLocations(ctx, reader, group)
+		if err != nil {
+			return nil, err
 		}
-		var totalEntries int64
-		for _, p := range group {
-			totalEntries += p.entries
-		}
-		combined := make([]int64, 0, min(totalEntries, maxL2PInitialCap))
-		for _, p := range group {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			items, err := h.readPage(ctx, reader, p)
-			if err != nil {
-				return nil, err
-			}
-			combined = append(combined, items...)
-		}
-		locations[rev] = combined
+		locations[h.first+svn.Revnum(i)] = items
 	}
 	return locations, nil
+}
+
+func (h *l2pHeader) readGroupLocations(ctx context.Context, reader io.ReaderAt, group []l2pPage) ([]int64, error) {
+	if len(group) == 1 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return h.readPage(ctx, reader, group[0])
+	}
+	maxAddressableEntries := int64(math.MaxInt) / l2pEntrySizeBytes
+	var totalEntries int64
+	for _, p := range group {
+		if p.entries < 0 || totalEntries > maxAddressableEntries-p.entries {
+			return nil, corruptIndex("overflowing L2P entry count")
+		}
+		totalEntries += p.entries
+	}
+	combined := make([]int64, 0, min(totalEntries, maxL2PInitialCap))
+	for _, p := range group {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		items, err := h.readPage(ctx, reader, p)
+		if err != nil {
+			return nil, err
+		}
+		combined = append(combined, items...)
+	}
+	return combined, nil
 }

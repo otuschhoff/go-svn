@@ -453,12 +453,6 @@ func (filesystem *FS) applyLockIndexUpdates(dirty map[string][]string, add bool,
 	return nil
 }
 
-func (filesystem *FS) updateLockParents(nodePath, childDigest string, add bool) error {
-	dirty := make(map[string][]string)
-	scheduleLockAncestors(dirty, nodePath, childDigest)
-	return filesystem.applyLockIndexUpdates(dirty, add, filesystem.lockReferencePerm())
-}
-
 func (filesystem *FS) lockReferencePerm() os.FileMode {
 	if info, err := os.Stat(filepath.Join(filesystem.path, "db", "current")); err == nil {
 		return info.Mode().Perm()

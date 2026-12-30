@@ -283,13 +283,13 @@ func TestVerifyCancellationAndNilGuards(t *testing.T) {
 	p2lHdr.Write(tmp[:binary.PutUvarint(tmp[:], 4)]) // pageSize = 4 (2 pages)
 	p2lHdr.Write(tmp[:binary.PutUvarint(tmp[:], 2)]) // pageCount = 2
 	p2lHdr.Write([]byte{1, 1})
-	p2lReader := varintReader{data: p2lHdr.Bytes()}
+	p2lReader := newSliceVarintReader(p2lHdr.Bytes())
 	if _, _, err = p2lReader.readP2LHeader(canceled, 8, 0); err != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
 		t.Fatalf("readP2LHeader(pre-canceled) = %v, want context.Canceled", err)
 	}
 
 	// P2L p2lPageReader.readEntries checks ctx inside the per-entry loop.
-	page := p2lPageReader{varintReader: varintReader{data: []byte{0, 4, 0, 0, 0}}}
+	page := p2lPageReader{varintReader: newSliceVarintReader([]byte{0, 4, 0, 0, 0})}
 	if _, _, err = page.readEntries(canceled, 8, 8, nil); err != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
 		t.Fatalf("readEntries(pre-canceled) = %v, want context.Canceled", err)
 	}

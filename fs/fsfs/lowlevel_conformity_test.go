@@ -93,9 +93,9 @@ func TestWildcardZeroChecksumsAndRepStreamWindowBounds(t *testing.T) {
 		zeroMD5  = "00000000000000000000000000000000"
 		zeroSHA1 = "0000000000000000000000000000000000000000"
 	)
-	rep, err := parseRepresentation("1 2 5 5 " + zeroMD5 + " " + zeroSHA1 + " 1-0/_2")
+	rep, err := readRepresentationBytes([]byte("1 2 5 5 "+zeroMD5+" "+zeroSHA1+" 1-0/_2"), false)
 	if err != nil {
-		t.Fatalf("parseRepresentation(all-zero digests) = %v", err)
+		t.Fatalf("readRepresentationBytes(all-zero digests) = %v", err)
 	}
 	if rep.MD5 != "" || rep.SHA1 != "" || rep.Uniquifier != "1-0/_2" {
 		t.Fatalf("parsed wildcard rep = %+v, want empty MD5/SHA1 and uniquifier 1-0/_2", rep)

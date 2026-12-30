@@ -212,7 +212,9 @@ func writeTestLock(t *testing.T, filesystem *FS, lock svn.Lock) {
 	if err := hashfile.Write(&data, properties); err != nil {
 		t.Fatal(err)
 	}
-	if err := filesystem.updateLockParents(lock.Path, name, true); err != nil {
+	dirty := make(map[string][]string)
+	scheduleLockAncestors(dirty, lock.Path, name)
+	if err := filesystem.applyLockIndexUpdates(dirty, true, filesystem.lockReferencePerm()); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(directory, name), data.Bytes(), 0o644); err != nil {
@@ -317,7 +319,7 @@ func FuzzLowLevelParsers(f *testing.F) {
 		_, _ = ParseID(string(data))
 		_, _ = parseFormat(data)
 		_, _ = parseNodeRevision(data)
-		_, _ = parseRepresentation(string(data))
+		_, _ = readRepresentationBytes(data, false)
 		_, _ = parseRepresentationHeader(data)
 		_, _ = parseChanges(data)
 		_, _ = parseDirectoryEntries(data)

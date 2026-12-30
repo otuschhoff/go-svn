@@ -84,7 +84,7 @@ func readHeader(ctx context.Context, reader io.ReaderAt, size int64, first svn.R
 		return nil, corruptIndex("invalid L2P first revision")
 	}
 	pageSize, err := binary.ReadUvarint(r)
-	if err != nil || !powerOfTwoUnsigned(pageSize) {
+	if err != nil || !powerOfTwoUnsigned(pageSize) || pageSize > uint64(math.MaxInt)/l2pEntrySizeBytes {
 		return nil, corruptIndex("invalid L2P page size")
 	}
 	counts, err := readL2PCounts(ctx, r, count, length)

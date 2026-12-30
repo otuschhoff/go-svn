@@ -285,10 +285,6 @@ func (node *NodeRevision) readCopyAndMergeinfo(fields *nodeRevFields, mutable bo
 	return nil
 }
 
-func parseRepresentation(value string) (*Representation, error) {
-	return readRepresentationBytes([]byte(value), false)
-}
-
 func readRepresentationBytes(value []byte, mutable bool) (*Representation, error) {
 	if mutable && string(value) == "-1" {
 		return &Representation{Revision: svn.InvalidRevnum, placeholder: true}, nil

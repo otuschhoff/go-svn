@@ -156,7 +156,7 @@ func TestRevisionPropsErrorChain(t *testing.T) {
 	t.Parallel()
 	f := concurrentRepo(t)
 	defer func() { txnOK(t, f.Close()) }()
-	name, _, err := f.revpropPath(0)
+	name, _, err := f.revpropPathResolved(t.Context(), 0, true)
 	txnOK(t, err)
 	txnOK(t, os.Remove(name))
 	_, err = f.RevisionProps(t.Context(), 0)

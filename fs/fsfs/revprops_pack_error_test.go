@@ -14,7 +14,7 @@ func TestRevisionPropsCorruptPack(t *testing.T) {
 	f, err := Open(t.Context(), extractFixture(t, 8))
 	txnOK(t, err)
 	defer func() { txnOK(t, f.Close()) }()
-	name, _, err := f.revpropPath(1)
+	name, _, err := f.revpropPathResolved(t.Context(), 1, true)
 	txnOK(t, err)
 	txnOK(t, os.Remove(name))
 	_, err = f.RevisionProps(t.Context(), 1)

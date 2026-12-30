@@ -123,7 +123,7 @@ func TestCommitConfiguredPages(t *testing.T) {
 	footer := file.index.footer
 	raw, err := file.readRange(ctx, footer.p2lOffset, footer.p2lOffset+32)
 	txnOK(t, err)
-	v := varintReader{data: raw[len("P2L-INDEX\n"):]}
+	v := newSliceVarintReader(raw[len("P2L-INDEX\n"):])
 	_, err = v.unsigned()
 	txnOK(t, err)
 	_, err = v.unsigned()
