@@ -612,7 +612,6 @@ func (builder *commitBuilder) nodeID(node *txnNode) ID {
 
 func (builder *commitBuilder) nodeRecord(node *txnNode, info *commitNode) []byte {
 	record := acquireTxnScratchBuf()
-	defer releaseTxnScratchBuf(record)
 	record.WriteString("id: ")
 	appendIDInto(record, info.id)
 	record.WriteString("\ntype: ")
@@ -647,7 +646,7 @@ func (builder *commitBuilder) nodeRecord(node *txnNode, info *commitNode) []byte
 	node.writeCopyHeaders(record, info.id.Revision)
 	writeMergeinfoHeaders(record, info.mergeinfoCount, info.mergeinfoHere)
 	record.WriteByte('\n')
-	return bytes.Clone(record.Bytes())
+	return detachTxnScratchBytes(record)
 }
 
 const zeroMD5Hex = "00000000000000000000000000000000"
@@ -666,7 +665,6 @@ func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
 	}
 	slices.Sort(paths)
 	data := acquireTxnScratchBuf()
-	defer releaseTxnScratchBuf(data)
 	for _, nodePath := range paths {
 		change := builder.transaction.changes[nodePath]
 		id := builder.transaction.legacyIDs[nodePath]
@@ -679,7 +677,7 @@ func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
 		builder.transaction.writeChange(data, id, change)
 	}
 	data.WriteByte('\n')
-	return bytes.Clone(data.Bytes())
+	return detachTxnScratchBytes(data)
 }
 
 func (builder *commitBuilder) revisionSuffix() ([]byte, error) {

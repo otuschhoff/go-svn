@@ -115,7 +115,7 @@ func (filesystem *FS) writeRevisionProps(ctx context.Context, revision svn.Revnu
 		return svn.ErrFSCorruptRevpropManifest
 	}
 	values = slices.Clone(values)
-	values[index] = bytes.Clone(encoded.Bytes())
+	values[index] = encoded.Bytes()
 	manifest = slices.Clone(manifest)
 	if err := filesystem.writeRevpropPack(filename, manifest, start, values, index); err != nil {
 		return err

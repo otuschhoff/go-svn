@@ -309,21 +309,23 @@ func (t *Transaction) fileContents(ctx context.Context, node *txnNode, w io.Writ
 
 func (b *commitBuilder) container(ctx context.Context, node *txnNode, kind uint64, content []byte) (*Representation, error) {
 	buf := acquireTxnScratchBuf()
-	defer releaseTxnScratchBuf(buf)
 	rep, err := b.transaction.encodeRep(ctx, node, kind, bytes.NewReader(content), buf)
 	if err != nil {
+		releaseTxnScratchBuf(buf)
 		return nil, err
 	}
 	if b.props != nil && kind != p2lDirRepresentation {
 		fresh := repCandidate{rep: rep, props: content}
 		old, err := b.transaction.sharedRep(ctx, fresh, b.props)
 		if err != nil {
+			releaseTxnScratchBuf(buf)
 			return nil, err
 		}
 		if old.rep != nil && !old.rep.Revision.IsValid() {
 			old.rep.Revision = b.revision
 		}
 		if old.rep != nil {
+			releaseTxnScratchBuf(buf)
 			return old.rep, nil
 		}
 		fresh.props = bytes.Clone(content)
@@ -331,6 +333,6 @@ func (b *commitBuilder) container(ctx context.Context, node *txnNode, kind uint6
 	}
 	rep.Revision = b.revision
 	rep.Item = b.nextNumber()
-	b.addItem(rep.Item, kind, bytes.Clone(buf.Bytes()))
+	b.addItem(rep.Item, kind, detachTxnScratchBytes(buf))
 	return rep, nil
 }

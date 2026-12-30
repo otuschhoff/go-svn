@@ -59,6 +59,20 @@ func releaseTxnScratchBuf(buf *bytes.Buffer) {
 	}
 }
 
+// detachTxnScratchBytes returns an owned slice of buf's contents. Buffers within
+// maxPooledTxnHashCap are cloned and returned to txnHashBufPool; oversized
+// buffers (> 64 KiB) would be discarded by releaseTxnScratchBuf anyway, so their
+// backing slice is transferred directly without a second allocation or copy.
+func detachTxnScratchBytes(buf *bytes.Buffer) []byte {
+	raw := buf.Bytes()
+	if buf.Cap() > maxPooledTxnHashCap {
+		return slices.Clip(raw)
+	}
+	out := bytes.Clone(raw)
+	releaseTxnScratchBuf(buf)
+	return out
+}
+
 // transaction.c: svn_fs_fs__put_node_revision, set_entry and write_change_entry.
 // Only the first mutation of a child changes its ID in the parent.
 func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *txnNode, kind fsapi.ChangeKind, text bool, propName string) error {

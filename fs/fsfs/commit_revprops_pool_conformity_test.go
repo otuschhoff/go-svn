@@ -117,4 +117,22 @@ func TestCommitSlabDirEncodingSharedPropsAndRevpropUpdateConformity(t *testing.T
 	if err != nil || string(revProps["svn:log"]) != "updated log message" {
 		t.Fatalf("RevisionProps(2) = (%v, %v)", revProps, err)
 	}
+
+	// 4. detachTxnScratchBytes clones small buffers for pool reuse and transfers
+	// oversized (> maxPooledTxnHashCap) backing arrays without copying.
+	small := acquireTxnScratchBuf()
+	small.WriteString("hello")
+	smallRaw := small.Bytes()
+	smallDetached := detachTxnScratchBytes(small)
+	if string(smallDetached) != "hello" || &smallDetached[0] == &smallRaw[0] {
+		t.Fatal("expected small detachTxnScratchBytes to clone before returning buf to pool")
+	}
+
+	large := acquireTxnScratchBuf()
+	large.Write(bytes.Repeat([]byte("x"), maxPooledTxnHashCap+128))
+	largeFirst := &large.Bytes()[0]
+	largeDetached := detachTxnScratchBytes(large)
+	if len(largeDetached) != maxPooledTxnHashCap+128 || &largeDetached[0] != largeFirst || cap(largeDetached) != len(largeDetached) {
+		t.Fatal("expected oversized detachTxnScratchBytes to transfer clipped slice without copying")
+	}
 }
