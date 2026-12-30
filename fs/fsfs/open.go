@@ -305,12 +305,12 @@ func readVersionNumber(path string) (int64, error) {
 	data, err := svnio.ReadFileLimit(path, maxSmallMetadataBytes)
 	if err != nil {
 		if errors.Is(err, svnio.ErrFileTooLarge) {
-			return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("version file %q exceeds maximum size", path), err)
+			return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("version file '%s' exceeds maximum size", path), err)
 		}
 		return 0, err
 	}
 	if len(data) == 0 {
-		return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("empty version file %q", path), errEmptyFile)
+		return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("empty version file '%s'", path), errEmptyFile)
 	}
 	firstLine := data
 	if idx := bytes.IndexAny(data, "\r\n"); idx >= 0 {
@@ -319,7 +319,7 @@ func readVersionNumber(path string) (int64, error) {
 	n, ok := parseNonNegInt64Bytes(firstLine)
 	if !ok {
 		numErr := &strconv.NumError{Func: "ParseInt", Num: string(firstLine), Err: strconv.ErrSyntax}
-		return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("First line of %q contains non-digit", path), numErr)
+		return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("First line of '%s' contains non-digit", path), numErr)
 	}
 	return n, nil
 }
