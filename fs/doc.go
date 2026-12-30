@@ -1,8 +1,9 @@
 // Package fs defines the backend-neutral Apache Subversion repository
 // filesystem contract ([FS], [Root], [Txn], [TxnRoot]) alongside optional
 // capability interfaces ([TxnOpener], [BatchLocker], [UUIDSetter],
-// [InstanceIdentifier], [Verifier], [FilteredMergeinfoRoot], and
-// [TxnRootInspector]) and the backend opener registry ([RegisterOpener], [Open]).
+// [InstanceIdentifier], [Verifier], [FilteredMergeinfoRoot],
+// [InheritedMergeinfoRoot], and [TxnRootInspector]) and the backend opener
+// registry ([RegisterOpener], [Open]).
 //
 // Backends such as [github.com/otuschhoff/go-svn/fs/fsfs] register an [Opener]
 // during package initialization. Callers that want backend auto-detection
@@ -35,9 +36,10 @@
 //     a concrete storage package: [BatchLocker] for coalesced lock/unlock
 //     batches, [TxnOpener] for multi-request transaction resumption,
 //     [UUIDSetter] and [InstanceIdentifier] for repository/instance identity,
-//     [Verifier] for index verification, [FilteredMergeinfoRoot] for
-//     authz-filtered mergeinfo queries, and [TxnRootInspector] for transaction
-//     file lengths, checksums, and base-node comparisons.
+//     [Verifier] for index verification, [FilteredMergeinfoRoot] and
+//     [InheritedMergeinfoRoot] for authz-filtered and inherited mergeinfo
+//     queries, and [TxnRootInspector] for transaction file lengths, checksums,
+//     and base-node comparisons.
 //   - Domain failures carry [svn.Code] sentinels inspectable via [errors.Is],
 //     including [svn.ErrFSNotFound], [svn.ErrFSAlreadyExists],
 //     [svn.ErrFSConflict], [svn.ErrFSPathAlreadyLocked], [svn.ErrFSNoSuchLock],

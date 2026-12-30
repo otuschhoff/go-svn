@@ -44,6 +44,12 @@ func (typedNilChanFSCtx) Value(any) any                { return nil }
 
 type stubFSHandle struct {
 	FS
+	closed bool
+}
+
+func (s *stubFSHandle) Close() error {
+	s.closed = true
+	return nil
 }
 
 func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
@@ -199,6 +205,22 @@ func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 	registry.mu.Unlock()
 	if got, err := Open(t.Context(), "/repo"); err != nil || got != stub {
 		t.Fatalf("Open(panicking opener followed by hit) = (%#v, %v), want (stub, nil)", got, err)
+	}
+
+	// panic(nil) (Go 1.21+ *runtime.PanicNilError) and leaked io.Closer handles
+	// returned alongside a non-nil error are both handled cleanly.
+	leaked := &stubFSHandle{}
+	registry.mu.Lock()
+	registry.openers = []Opener{
+		func(context.Context, string) (FS, error) { return leaked, svn.ErrFSNotFound },
+		func(context.Context, string) (FS, error) { panic(nil) }, //nolint:govet // intentionally testing Go 1.21+ panic(nil) recovery
+	}
+	registry.mu.Unlock()
+	if got, err := Open(t.Context(), "/repo"); got != nil || !errors.Is(err, svn.ErrFSGeneral) {
+		t.Fatalf("Open(leaked closer + panic(nil)) = (%#v, %v), want (nil, ErrFSGeneral)", got, err)
+	}
+	if !leaked.closed {
+		t.Fatal("expected non-nil io.Closer returned alongside opener error to be closed")
 	}
 }
 

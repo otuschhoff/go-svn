@@ -94,6 +94,11 @@ func callOpener(ctx context.Context, opener Opener, path string) (_ FS, err erro
 	}()
 	filesystem, openErr := opener(ctx, path)
 	if openErr != nil {
+		if filesystem != nil && !isNilFSValue(filesystem) {
+			if closer, ok := filesystem.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
 		return nil, openErr
 	}
 	if filesystem != nil && isNilFSValue(filesystem) {
@@ -287,6 +292,18 @@ type Verifier interface {
 // readable descendants beneath unreadable directories).
 type FilteredMergeinfoRoot interface {
 	MergeinfoFiltered(ctx context.Context, path string, includeDescendants bool, readable func(ctx context.Context, path string) (bool, error)) (map[string]mergeinfo.Mergeinfo, error)
+}
+
+// InheritedMergeinfoRoot is implemented by [Root] values that resolve explicit,
+// inherited, or nearest-ancestor mergeinfo across one or more target paths in a
+// single backend pass (mirroring Apache Subversion's svn_fs_get_mergeinfo2).
+//
+// When adjustInherited is true, mergeinfo inherited from a proper ancestor has
+// non-inheritable ranges stripped and the relative child suffix appended to
+// each merge-source path. Returned catalog keys use the same "/"-trimmed
+// canonical path form as [Root.Mergeinfo] ("" for "/", "trunk/sub" for "/trunk/sub").
+type InheritedMergeinfoRoot interface {
+	MergeinfoForPaths(ctx context.Context, paths []string, inheritance mergeinfo.Inheritance, includeDescendants, adjustInherited bool) (mergeinfo.Catalog, error)
 }
 
 // TxnRootInspector is implemented by [TxnRoot] values that expose file sizes,
