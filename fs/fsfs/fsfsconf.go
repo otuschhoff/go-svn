@@ -1,8 +1,10 @@
 package fsfs
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"strconv"
@@ -21,6 +23,23 @@ const (
 	CompressionZlib Compression = "zlib"
 	CompressionLZ4  Compression = "lz4"
 )
+
+// Valid reports whether c is a canonical FSFS compression token accepted by
+// CreateOptions ("none", "zlib", "zlib-1".."zlib-9", or "lz4").
+func (c Compression) Valid() bool {
+	switch c {
+	case CompressionNone, CompressionZlib, CompressionLZ4:
+		return true
+	default:
+		if after, ok := strings.CutPrefix(string(c), "zlib-"); ok {
+			return len(after) == 1 && after[0] >= '1' && after[0] <= '9'
+		}
+		return false
+	}
+}
+
+// String returns the compression token for c.
+func (c Compression) String() string { return string(c) }
 
 // Config combines the defaults for an FSFS format with overrides from db/fsfs.conf.
 type Config struct {
@@ -114,13 +133,23 @@ func readConfig(path string, format int) (Config, error) {
 		_ = file.Close()
 		return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf exceeds maximum size")
 	}
-	document, parseErr := config.Parse(file)
+	raw, readErr := io.ReadAll(io.LimitReader(file, maxFSFSConfBytes+1))
 	closeErr := file.Close()
-	if parseErr != nil {
-		return Config{}, svn.Wrap(svn.ErrFSCorrupt, "parse fsfs.conf: "+parseErr.Error(), parseErr)
+	if readErr != nil {
+		return Config{}, fmt.Errorf("read fsfs.conf: %w", readErr)
 	}
 	if closeErr != nil {
 		return Config{}, fmt.Errorf("close fsfs.conf: %w", closeErr)
+	}
+	if int64(len(raw)) > maxFSFSConfBytes {
+		return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf exceeds maximum size")
+	}
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf contains NUL byte")
+	}
+	document, parseErr := config.Parse(bytes.NewReader(raw))
+	if parseErr != nil {
+		return Config{}, svn.Wrap(svn.ErrFSCorrupt, "parse fsfs.conf: "+parseErr.Error(), parseErr)
 	}
 	if result.FailStop, err = configBool(document, "caches", "fail-stop", result.FailStop); err != nil {
 		return Config{}, err
@@ -271,12 +300,14 @@ func parseCompression(document *config.Document, format int, result *Config) err
 	case "zlib":
 		result.Compression, result.CompressionLevel = CompressionZlib, defaultZlibLevel
 	case "lz4":
-		if format < 8 {
+		if format < minLZ4Format {
 			return svn.NewError(svn.ErrFSUnsupportedFormat, "lz4 compression requires FSFS format 8")
 		}
 		result.Compression, result.CompressionLevel = CompressionLZ4, 0
 	default:
 		if after, ok := strings.CutPrefix(value, "zlib-"); ok {
+			// Apache Subversion 1.15.0 fs_fs.c:899-915 parses the level suffix
+			// via svn_cstring_atoi (strtol), accepting forms like zlib-05/zlib-+5.
 			level, err := strconv.Atoi(after)
 			if err == nil && level >= 1 && level <= maxZlibLevel {
 				result.Compression, result.CompressionLevel = CompressionZlib, level
