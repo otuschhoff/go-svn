@@ -46,12 +46,12 @@ func ParseID(value string) (ID, error) {
 
 func parseIDBytes(value []byte) (ID, error) {
 	dot1 := bytes.IndexByte(value, '.')
-	if dot1 <= 0 || !validIDTokenBytes(value[:dot1]) {
+	if dot1 <= 0 || !validVisibleASCIIToken(value[:dot1]) {
 		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision ID", string(value))
 	}
 	rest := value[dot1+1:]
 	dot2 := bytes.IndexByte(rest, '.')
-	if dot2 <= 0 || !validIDTokenBytes(rest[:dot2]) {
+	if dot2 <= 0 || !validVisibleASCIIToken(rest[:dot2]) {
 		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision ID", string(value))
 	}
 	revPart := rest[dot2+1:]
@@ -81,10 +81,6 @@ func parseIDBytes(value []byte) (ID, error) {
 		Revision: svn.Revnum(revision),
 		Item:     item,
 	}, nil
-}
-
-func validIDTokenBytes(b []byte) bool {
-	return validVisibleASCIIToken(b)
 }
 
 func internCommonIDToken(s string) string {
@@ -118,10 +114,6 @@ func parseNonNegInt64[S ~string | ~[]byte](field S) (int64, bool) {
 		n = n*10 + digit
 	}
 	return int64(n), true
-}
-
-func parseNonNegInt64String(s string) (int64, bool) {
-	return parseNonNegInt64(s)
 }
 
 func (id ID) String() string {

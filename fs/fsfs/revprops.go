@@ -215,10 +215,10 @@ func readRevpropManifestFromDisk(manifestPath string) ([]string, os.FileInfo, in
 		if !ok || strings.IndexByte(tag, '.') >= 0 {
 			return nil, nil, 0, svn.ErrFSCorruptRevpropManifest
 		}
-		if _, firstOK := parseNonNegInt64String(first); !firstOK {
+		if _, firstOK := parseNonNegInt64(first); !firstOK {
 			return nil, nil, 0, svn.ErrFSCorruptRevpropManifest
 		}
-		if _, tagOK := parseNonNegInt64String(tag); !tagOK {
+		if _, tagOK := parseNonNegInt64(tag); !tagOK {
 			return nil, nil, 0, svn.ErrFSCorruptRevpropManifest
 		}
 	}

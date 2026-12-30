@@ -268,10 +268,6 @@ func nextASCIIField(data []byte) ([]byte, []byte) {
 	return data[start:i], data[i:]
 }
 
-func parseNonNegInt64Bytes(field []byte) (int64, bool) {
-	return parseNonNegInt64(field)
-}
-
 func parseRepresentationHeader(data []byte) (representationHeader, error) {
 	first, rest := nextASCIIField(data)
 	second, rest := nextASCIIField(rest)
@@ -289,15 +285,15 @@ func parseRepresentationHeader(data []byte) (representationHeader, error) {
 	if string(first) != "DELTA" || len(fourth) == 0 || len(extra) != 0 {
 		return representationHeader{}, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid representation header %q", data))
 	}
-	revision, ok := parseNonNegInt64Bytes(second)
+	revision, ok := parseNonNegInt64(second)
 	if !ok {
 		return representationHeader{}, corruptIndex("invalid delta base revision")
 	}
-	item, ok := parseNonNegInt64Bytes(third)
+	item, ok := parseNonNegInt64(third)
 	if !ok {
 		return representationHeader{}, corruptIndex("invalid delta base item")
 	}
-	length, ok := parseNonNegInt64Bytes(fourth)
+	length, ok := parseNonNegInt64(fourth)
 	if !ok {
 		return representationHeader{}, corruptIndex("invalid delta base length")
 	}

@@ -18,8 +18,11 @@ import (
 )
 
 const (
-	emptySHA1Hex       = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
-	repCompareChunkLen = 32 << 10
+	emptySHA1Hex            = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+	repCompareChunkLen      = 32 << 10
+	defaultSQLiteDriverName = "sqlite"
+	repCacheSchemaV1        = "1"
+	repCacheSchemaV2        = "2"
 )
 
 type repCompareScratch struct {
@@ -54,9 +57,11 @@ func ensureRepCacheFile(dir, path string) error {
 	chmodErr := f.Chmod(current.Mode().Perm())
 	closeErr := f.Close()
 	if chmodErr != nil {
+		_ = os.Remove(path)
 		return fmt.Errorf("chmod rep-cache.db: %w", chmodErr)
 	}
 	if closeErr != nil {
+		_ = os.Remove(path)
 		return fmt.Errorf("close rep-cache.db: %w", closeErr)
 	}
 	return nil
@@ -64,7 +69,7 @@ func ensureRepCacheFile(dir, path string) error {
 
 func resolveRepCacheDriver(name string) (string, error) {
 	if name == "" {
-		name = "sqlite"
+		name = defaultSQLiteDriverName
 	}
 	if !slices.Contains(sql.Drivers(), name) {
 		return "", svn.NewError(svn.ErrSQLiteError, fmt.Sprintf("SQLite driver %q for rep-cache.db is not registered", name))
@@ -106,9 +111,9 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 		err = db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version)
 	}
 	if err == nil && version <= 0 {
-		suffix := "; PRAGMA user_version=1;"
-		if fs.format.Number >= 8 {
-			suffix = " WITHOUT ROWID; PRAGMA user_version=2;"
+		suffix := "; PRAGMA user_version=" + repCacheSchemaV1 + ";"
+		if fs.format.Number >= minLZ4Format {
+			suffix = " WITHOUT ROWID; PRAGMA user_version=" + repCacheSchemaV2 + ";"
 		}
 		_, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS rep_cache (
  hash TEXT NOT NULL PRIMARY KEY, revision INTEGER NOT NULL, offset INTEGER NOT NULL,

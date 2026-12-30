@@ -137,7 +137,7 @@ func readChangeBytes(scanner *bufio.Scanner, line []byte, keepID bool) (string, 
 	actionBytes, rest, ok2 := bytes.Cut(rest, []byte{' '})
 	textBytes, rest, ok3 := bytes.Cut(rest, []byte{' '})
 	propBytes, nameBytes, ok4 := bytes.Cut(rest, []byte{' '})
-	if !ok1 || !ok2 || !ok3 || !ok4 || !validIDTokenBytes(idBytes) {
+	if !ok1 || !ok2 || !ok3 || !ok4 || !validVisibleASCIIToken(idBytes) {
 		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path", string(line))
 	}
 	action, kind, err := parseChangeActionBytes(actionBytes)

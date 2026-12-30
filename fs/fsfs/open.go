@@ -252,10 +252,6 @@ func validVisibleASCIIToken[S ~string | ~[]byte](value S) bool {
 	return true
 }
 
-func validUUIDToken(value string) bool {
-	return validVisibleASCIIToken(value)
-}
-
 // OpenWithOptions opens an FSFS repository with explicit cache and rep-cache
 // driver settings.
 func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, error) {
@@ -316,7 +312,7 @@ func readVersionNumber(path string) (int64, error) {
 	if idx := bytes.IndexAny(data, "\r\n"); idx >= 0 {
 		firstLine = data[:idx]
 	}
-	n, ok := parseNonNegInt64Bytes(firstLine)
+	n, ok := parseNonNegInt64(firstLine)
 	if !ok {
 		numErr := &strconv.NumError{Func: "ParseInt", Num: string(firstLine), Err: strconv.ErrSyntax}
 		return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("First line of '%s' contains non-digit", path), numErr)
@@ -401,7 +397,7 @@ func readUUIDLines(absolute string) ([]byte, []string, error) {
 	var uuidLines []string
 	for rawLine := range bytes.SplitSeq(trimmed, []byte{'\n'}) {
 		line := string(bytes.TrimSuffix(rawLine, []byte{'\r'}))
-		if !validUUIDToken(line) || len(uuidLines) >= 2 {
+		if !validVisibleASCIIToken(line) || len(uuidLines) >= 2 {
 			return nil, nil, svn.NewError(svn.ErrFSCorrupt, "invalid repository UUID file")
 		}
 		uuidLines = append(uuidLines, line)
@@ -484,7 +480,7 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 	// readUUIDLines parses db/uuid with strings.Fields (token 0 = UUID, token 1 =
 	// instanceID) and separates cachePrefix with NUL, so reject empty, whitespace,
 	// NUL, and ASCII control bytes.
-	if !validUUIDToken(uuid) {
+	if !validVisibleASCIIToken(uuid) {
 		return svn.NewError(svn.ErrIncorrectParams, "invalid repository UUID")
 	}
 	return filesystem.withDBLock(ctx, "write-lock", func() error {
@@ -546,7 +542,7 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 	if !ok1 || !ok2 || bytes.IndexByte(copyBytes, ' ') >= 0 {
 		return svn.InvalidRevnum, 0, 0, svn.ErrFSCorrupt
 	}
-	rev, revOK := parseNonNegInt64Bytes(revBytes)
+	rev, revOK := parseNonNegInt64(revBytes)
 	node, nodeOK := parseUintBytes(nodeBytes, 36)
 	copyID, copyOK := parseUintBytes(copyBytes, 36)
 	if !revOK || !nodeOK || !copyOK || node == 0 || copyID == 0 {
@@ -599,7 +595,7 @@ func parseLeadingInt64(data []byte) (int64, error) {
 	if trimmed[0] == '+' {
 		return 0, strconv.ErrSyntax
 	}
-	if n, ok := parseNonNegInt64Bytes(trimmed); ok {
+	if n, ok := parseNonNegInt64(trimmed); ok {
 		return n, nil
 	}
 	return strconv.ParseInt(string(trimmed), 10, 64) //nolint:wrapcheck // caller readNumber wraps with file path context

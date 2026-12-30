@@ -250,7 +250,7 @@ func parseNodeHeader(fields *nodeRevFields, txn string) (NodeRevision, error) {
 	}
 	if fields.seenMask&nrSeenCount != 0 {
 		var ok bool
-		node.Count, ok = parseNonNegInt64Bytes(fields.count)
+		node.Count, ok = parseNonNegInt64(fields.count)
 		if !ok {
 			return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "predecessor count", string(fields.count))
 		}
@@ -275,7 +275,7 @@ func (node *NodeRevision) readCopyAndMergeinfo(fields *nodeRevFields, mutable bo
 	if fields.seenMask&nrSeenMinfoCnt != 0 {
 		var ok bool
 		node.HasMergeinfoCount = true
-		node.MergeinfoCount, ok = parseNonNegInt64Bytes(fields.minfoCnt)
+		node.MergeinfoCount, ok = parseNonNegInt64(fields.minfoCnt)
 		if !ok {
 			return invalidField(svn.ErrFSCorrupt, "mergeinfo count", string(fields.minfoCnt))
 		}
@@ -357,7 +357,7 @@ func parseRepNumberBytes(field []byte, index int, mutable bool) (int64, bool) {
 	if mutable && index == 0 && string(field) == "-1" {
 		return -1, true
 	}
-	return parseNonNegInt64Bytes(field)
+	return parseNonNegInt64(field)
 }
 
 func readRevisionPathBytes(value []byte, mutable bool, reusePath string) (svn.Revnum, string, error) {

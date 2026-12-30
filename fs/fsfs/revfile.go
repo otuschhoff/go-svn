@@ -366,6 +366,9 @@ func (filesystem *FS) attachBlockCache(file *revisionFile) {
 }
 
 func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*revisionFile, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if revision < 0 {
 		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
@@ -439,6 +442,10 @@ func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum)
 		if statErr != nil {
 			_ = reader.Close()
 			return nil, nil, fmt.Errorf("stat revision file: %w", statErr)
+		}
+		if !info.Mode().IsRegular() {
+			_ = reader.Close()
+			return nil, nil, corruptIndex("revision file is not a regular file")
 		}
 		if end == revEndToEOF {
 			end = info.Size()
@@ -566,7 +573,7 @@ func parsePackManifestOffsets(manifest []byte, shardSize int64) ([]int64, error)
 		if shardSize > 0 && int64(len(offsets)) >= shardSize {
 			return nil, corruptIndex("pack manifest exceeds shard size")
 		}
-		parsed, ok := parseNonNegInt64Bytes(field)
+		parsed, ok := parseNonNegInt64(field)
 		if !ok || (len(offsets) > 0 && parsed < offsets[len(offsets)-1]) {
 			return nil, corruptIndex("invalid pack manifest")
 		}
@@ -591,11 +598,11 @@ func (file *revisionFile) physicalTrailer(ctx context.Context) (int64, int64, er
 		return 0, 0, corruptIndex("invalid physical revision trailer")
 	}
 	span := file.end - file.start
-	root, ok := parseNonNegInt64Bytes(first)
+	root, ok := parseNonNegInt64(first)
 	if !ok || root > span {
 		return 0, 0, corruptIndex("invalid root offset")
 	}
-	changes, ok := parseNonNegInt64Bytes(second)
+	changes, ok := parseNonNegInt64(second)
 	if !ok || changes > span {
 		return 0, 0, corruptIndex("invalid changes offset")
 	}
@@ -783,15 +790,6 @@ func checksumRange(reader io.ReaderAt, offset, size int64, buffer []byte) (uint3
 	return fnvFinalize(hashes, tail), nil
 }
 
-func isHexBytes(s []byte) bool {
-	for _, c := range s {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
-			return false
-		}
-	}
-	return len(s)%2 == 0
-}
-
 func parseLogicalFooterAt(data []byte, base int64) (logicalFooter, error) {
 	f0, rest := nextASCIIField(data[:len(data)-1])
 	f1, rest := nextASCIIField(rest)
@@ -801,18 +799,18 @@ func parseLogicalFooterAt(data []byte, base int64) (logicalFooter, error) {
 	if len(f0) == 0 || len(f1) != md5.Size*2 || len(f2) == 0 || len(f3) != md5.Size*2 || len(extra) != 0 {
 		return logicalFooter{}, corruptIndex("invalid logical revision footer")
 	}
-	l2pOffset, ok := parseNonNegInt64Bytes(f0)
+	l2pOffset, ok := parseNonNegInt64(f0)
 	if !ok || l2pOffset >= base {
 		return logicalFooter{}, corruptIndex("invalid L2P offset")
 	}
-	p2lOffset, ok := parseNonNegInt64Bytes(f2)
+	p2lOffset, ok := parseNonNegInt64(f2)
 	if !ok || p2lOffset <= l2pOffset || p2lOffset >= base {
 		return logicalFooter{}, corruptIndex("invalid P2L offset")
 	}
-	if !isHexBytes(f1) {
+	if !validHexDigestBytes(f1, md5.Size) {
 		return logicalFooter{}, corruptIndex("invalid L2P checksum")
 	}
-	if !isHexBytes(f3) {
+	if !validHexDigestBytes(f3, md5.Size) {
 		return logicalFooter{}, corruptIndex("invalid P2L checksum")
 	}
 	return logicalFooter{l2pOffset: l2pOffset, p2lOffset: p2lOffset, endOffset: base, l2pDigest: string(f1), p2lDigest: string(f3)}, nil
