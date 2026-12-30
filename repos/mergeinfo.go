@@ -320,10 +320,6 @@ func (repository *Repository) GetMergeinfo(ctx context.Context, paths []string, 
 	return result, nil
 }
 
-type filteredMergeinfoRoot interface {
-	MergeinfoFiltered(ctx context.Context, nodePath string, descendants bool, readable func(context.Context, string) (bool, error)) (map[string]mergeinfo.Mergeinfo, error)
-}
-
 func (repository *Repository) copyReadableDescendantMergeinfo(ctx context.Context, root fs.Root, target string, dst map[string]mergeinfo.Mergeinfo) error {
 	if repository.readHistory == nil {
 		catalog, err := root.Mergeinfo(ctx, target, true)
@@ -340,7 +336,7 @@ func (repository *Repository) copyReadableDescendantMergeinfo(ctx context.Contex
 		}
 		return repository.readable(checkCtx, relPath)
 	}
-	if filtered, ok := root.(filteredMergeinfoRoot); ok {
+	if filtered, ok := root.(fs.FilteredMergeinfoRoot); ok {
 		catalog, err := filtered.MergeinfoFiltered(ctx, target, true, descReadable)
 		if err != nil {
 			return err
@@ -401,12 +397,8 @@ func (repository *Repository) collectReadableNodeMergeinfo(ctx context.Context, 
 	return nil
 }
 
-type inheritedMergeinfoRoot interface {
-	MergeinfoForPaths(ctx context.Context, paths []string, inheritance mergeinfo.Inheritance, includeDescendants, adjustInherited bool) (mergeinfo.Catalog, error)
-}
-
 func mergeinfoForPath(ctx context.Context, root fs.Root, target string, inheritance mergeinfo.Inheritance) (mergeinfo.Mergeinfo, error) {
-	if fast, ok := root.(inheritedMergeinfoRoot); ok {
+	if fast, ok := root.(fs.InheritedMergeinfoRoot); ok {
 		cat, err := fast.MergeinfoForPaths(ctx, []string{target}, inheritance, false, true)
 		if err != nil {
 			return nil, err

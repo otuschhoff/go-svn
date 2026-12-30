@@ -640,19 +640,6 @@ func (filesystem *FS) lockPath(digest string) string {
 	return filepath.Join(filesystem.path, "db", "locks", prefix, digest)
 }
 
-func validHexDigestString(value string, size int) bool {
-	if len(value) != size*2 {
-		return false
-	}
-	for i := range len(value) {
-		b := value[i]
-		if (b < '0' || b > '9') && (b < 'a' || b > 'f') && (b < 'A' || b > 'F') {
-			return false
-		}
-	}
-	return true
-}
-
 // GetLocks lists active locks at and below nodePath within the requested depth.
 func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.Depth) (map[string]*svn.Lock, error) {
 	if filesystem == nil {
@@ -684,7 +671,7 @@ func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.D
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		if !validHexDigestString(child, md5.Size) {
+		if !validHexDigest(child, md5.Size) {
 			return nil, lockError(svn.ErrFSCorrupt, "invalid lock digest")
 		}
 		if _, err := filesystem.collectLock(child, canonical, depth, now, result); err != nil {

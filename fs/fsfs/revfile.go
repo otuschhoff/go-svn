@@ -809,10 +809,10 @@ func parseLogicalFooterAt(data []byte, base int64) (logicalFooter, error) {
 	if !ok || p2lOffset <= l2pOffset || p2lOffset >= base {
 		return logicalFooter{}, corruptIndex("invalid P2L offset")
 	}
-	if !validHexDigestBytes(f1, md5.Size) {
+	if !validHexDigest(f1, md5.Size) {
 		return logicalFooter{}, corruptIndex("invalid L2P checksum")
 	}
-	if !validHexDigestBytes(f3, md5.Size) {
+	if !validHexDigest(f3, md5.Size) {
 		return logicalFooter{}, corruptIndex("invalid P2L checksum")
 	}
 	return logicalFooter{l2pOffset: l2pOffset, p2lOffset: p2lOffset, endOffset: base, l2pDigest: string(f1), p2lDigest: string(f3)}, nil

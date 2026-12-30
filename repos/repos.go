@@ -223,7 +223,7 @@ func (repository *Repository) InstanceID() string {
 	if repository == nil || repository.fs == nil {
 		return ""
 	}
-	if inst, ok := repository.fs.(interface{ InstanceID() string }); ok {
+	if inst, ok := repository.fs.(fs.InstanceIdentifier); ok {
 		return inst.InstanceID()
 	}
 	return ""

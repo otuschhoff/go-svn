@@ -305,7 +305,7 @@ func readRepresentationBytes(value []byte, mutable bool) (*Representation, error
 		}
 		numbers[index] = parsed
 	}
-	if !validHexDigestBytes(fields[4], md5.Size) {
+	if !validHexDigest(fields[4], md5.Size) {
 		return nil, invalidField(svn.ErrFSCorrupt, "representation MD5", string(fields[4]))
 	}
 	representation := &Representation{
@@ -323,7 +323,7 @@ func readRepresentationBytes(value []byte, mutable bool) (*Representation, error
 		representation.MD5 = string(fields[4])
 	}
 	if fieldCount > 5 && string(fields[5]) != "-" {
-		if !validHexDigestBytes(fields[5], sha1.Size) {
+		if !validHexDigest(fields[5], sha1.Size) {
 			return nil, invalidField(svn.ErrFSCorrupt, "representation SHA1", string(fields[5]))
 		}
 		if !isAllZeroHexBytes(fields[5]) {
@@ -388,11 +388,12 @@ func internCommonPathBytes(b []byte) string {
 	return string(b)
 }
 
-func validHexDigestBytes(value []byte, size int) bool {
+func validHexDigest[S ~string | ~[]byte](value S, size int) bool {
 	if len(value) != size*2 {
 		return false
 	}
-	for _, b := range value {
+	for i := range len(value) {
+		b := value[i]
 		if (b < '0' || b > '9') && (b < 'a' || b > 'f') && (b < 'A' || b > 'F') {
 			return false
 		}
