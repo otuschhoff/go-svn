@@ -590,6 +590,237 @@ func (root *Root) historySinceCopy(ctx context.Context, node NodeRevision, copyR
 	return history, nil
 }
 
+func projectInheritedMergeinfo(info mergeinfo.Mergeinfo, suffix string) mergeinfo.Mergeinfo {
+	projected := make(mergeinfo.Mergeinfo)
+	for source, ranges := range mergeinfo.InheritableMergeinfo(info) {
+		projected[path.Join(source, suffix)] = ranges
+	}
+	return projected
+}
+
+type mergeinfoWalkState struct {
+	nearestNode NodeRevision
+	nearestPath string
+	nearestRaw  []byte
+	hasNearest  bool
+	targetNode  NodeRevision
+	targetRaw   []byte
+	hasTarget   bool
+}
+
+func (root *Root) loadExplicitMergeinfoRaw(ctx context.Context, node NodeRevision, trustCounts bool) ([]byte, bool, error) {
+	if trustCounts && !node.MergeinfoHere {
+		return nil, false, nil
+	}
+	if node.Properties == nil {
+		if trustCounts {
+			return nil, false, svn.NewError(svn.ErrFSCorrupt, "missing properties on minfo-here node")
+		}
+		return nil, false, nil
+	}
+	props, err := root.rawNodeProps(ctx, node)
+	if err != nil {
+		return nil, false, err
+	}
+	raw, found := props[svnprops.Mergeinfo]
+	if !found && trustCounts {
+		return nil, false, svn.NewError(svn.ErrFSCorrupt, "missing svn:mergeinfo on minfo-here node")
+	}
+	return raw, found, nil
+}
+
+func (root *Root) stepMergeinfoChild(ctx context.Context, parent NodeRevision, name, cleaned string, trustCounts bool) (NodeRevision, error) {
+	if parent.Kind != svn.NodeDir {
+		return NodeRevision{}, svn.NewError(svn.ErrFSNotDirectory, cleaned)
+	}
+	entries, err := root.directoryEntries(ctx, parent)
+	if err != nil {
+		return NodeRevision{}, err
+	}
+	entry, ok := entries[name]
+	if !ok {
+		return NodeRevision{}, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("File not found: revision %d, path '%s'", root.revision, cleaned))
+	}
+	child, err := root.filesystem.readNode(ctx, entry.id)
+	if err != nil {
+		return NodeRevision{}, err
+	}
+	if trustCounts && !validNodeMergeinfoCounts(child) {
+		return NodeRevision{}, svn.NewError(svn.ErrFSCorrupt, "inconsistent mergeinfo count in node-revision")
+	}
+	return child, nil
+}
+
+func (root *Root) walkMergeinfoAncestry(ctx context.Context, cleaned string, trustCounts bool) (mergeinfoWalkState, error) {
+	var st mergeinfoWalkState
+	node := root.root
+	if trustCounts && !validNodeMergeinfoCounts(node) {
+		return st, svn.NewError(svn.ErrFSCorrupt, "inconsistent mergeinfo count in node-revision")
+	}
+	if cleaned != "/" {
+		curPath := "/"
+		for name := range strings.SplitSeq(strings.TrimPrefix(cleaned, "/"), "/") {
+			if err := ctx.Err(); err != nil {
+				return st, err
+			}
+			if err := root.recordAncestorMergeinfo(ctx, node, curPath, trustCounts, &st); err != nil {
+				return st, err
+			}
+			var stepErr error
+			node, stepErr = root.stepMergeinfoChild(ctx, node, name, cleaned, trustCounts)
+			if stepErr != nil {
+				return st, stepErr
+			}
+			curPath = path.Join(curPath, name)
+		}
+	}
+	raw, found, err := root.loadExplicitMergeinfoRaw(ctx, node, trustCounts)
+	if err != nil {
+		return st, err
+	}
+	st.targetNode, st.targetRaw, st.hasTarget = node, raw, found
+	return st, nil
+}
+
+func (root *Root) recordAncestorMergeinfo(ctx context.Context, node NodeRevision, curPath string, trustCounts bool, st *mergeinfoWalkState) error {
+	if trustCounts {
+		if node.MergeinfoHere {
+			st.nearestNode, st.nearestPath, st.hasNearest = node, curPath, true
+		}
+		return nil
+	}
+	raw, found, err := root.loadExplicitMergeinfoRaw(ctx, node, false)
+	if err != nil {
+		return err
+	}
+	if found {
+		st.nearestNode, st.nearestPath, st.nearestRaw, st.hasNearest = node, curPath, raw, true
+	}
+	return nil
+}
+
+func (root *Root) selectWalkedMergeinfo(
+	ctx context.Context,
+	cleaned string,
+	st mergeinfoWalkState,
+	inheritance mergeinfo.Inheritance,
+	adjustInherited, trustCounts bool,
+) (mergeinfo.Mergeinfo, error) {
+	useTarget := false
+	useNearest := false
+	switch inheritance {
+	case mergeinfo.InheritanceExplicit:
+		useTarget = st.hasTarget
+	case mergeinfo.InheritanceInherited:
+		if st.hasTarget {
+			useTarget = true
+		} else {
+			useNearest = st.hasNearest
+		}
+	case mergeinfo.InheritanceNearestAncestor:
+		useNearest = st.hasNearest
+	}
+	if !useTarget && !useNearest {
+		return nil, nil
+	}
+	raw := st.targetRaw
+	chosenPath := cleaned
+	if useNearest {
+		chosenPath = st.nearestPath
+		raw = st.nearestRaw
+		if trustCounts {
+			var found bool
+			var err error
+			raw, found, err = root.loadExplicitMergeinfoRaw(ctx, st.nearestNode, true)
+			if err != nil || !found {
+				return nil, err
+			}
+		}
+	}
+	parsed, err := mergeinfo.Parse(string(raw))
+	if errors.Is(err, svn.ErrMergeinfoParseError) {
+		return nil, nil // Subversion Issue #3896: malformed mergeinfo masks ancestors.
+	}
+	if err != nil {
+		return nil, err
+	}
+	if chosenPath != cleaned && adjustInherited {
+		suffix := strings.TrimPrefix(strings.TrimPrefix(cleaned, chosenPath), "/")
+		return projectInheritedMergeinfo(parsed, suffix), nil
+	}
+	return parsed, nil
+}
+
+// MergeinfoForPaths resolves explicit, inherited, or nearest-ancestor mergeinfo
+// across paths in a single O(depth) top-down DAG pass per target (porting
+// Apache Subversion 1.15.0 libsvn_fs_fs/tree.c:svn_fs_fs__get_mergeinfo).
+func (root *Root) MergeinfoForPaths(
+	ctx context.Context,
+	paths []string,
+	inheritance mergeinfo.Inheritance,
+	includeDescendants, adjustInherited bool,
+) (mergeinfo.Catalog, error) {
+	if root == nil || root.filesystem == nil || inheritance > mergeinfo.InheritanceNearestAncestor {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cleanedPaths := make([]string, len(paths))
+	for i, p := range paths {
+		cleaned, err := cleanPath(p)
+		if err != nil {
+			return nil, err
+		}
+		cleanedPaths[i] = cleaned
+	}
+	trustCounts := root.filesystem.format.Number >= minMergeinfoFormat && root.filesystem.format.Layout == LayoutSharded
+	catalog := make(mergeinfo.Catalog)
+	for _, cleaned := range cleanedPaths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		st, err := root.walkMergeinfoAncestry(ctx, cleaned, trustCounts)
+		if err != nil {
+			return nil, err
+		}
+		info, err := root.selectWalkedMergeinfo(ctx, cleaned, st, inheritance, adjustInherited, trustCounts)
+		if err != nil {
+			return nil, err
+		}
+		if info != nil {
+			catalog[strings.TrimPrefix(cleaned, "/")] = info
+		}
+		if err = root.collectTargetDescendantsMergeinfo(ctx, cleaned, st.targetNode, includeDescendants, trustCounts, catalog); err != nil {
+			return nil, err
+		}
+	}
+	return catalog, nil
+}
+
+func (root *Root) collectTargetDescendantsMergeinfo(
+	ctx context.Context,
+	cleaned string,
+	targetNode NodeRevision,
+	includeDescendants, trustCounts bool,
+	catalog mergeinfo.Catalog,
+) error {
+	if !includeDescendants || targetNode.Kind != svn.NodeDir {
+		return nil
+	}
+	remaining := targetNode.MergeinfoCount
+	if trustCounts {
+		if targetNode.MergeinfoHere {
+			remaining--
+		}
+		if remaining <= 0 {
+			return nil
+		}
+	}
+	return root.collectChildrenMergeinfo(ctx, cleaned, targetNode, trustCounts, remaining, nil, catalog, 0)
+}
+
 // Mergeinfo returns explicit mergeinfo on nodePath and, when descendants is true, on its descendants.
 func (root *Root) Mergeinfo(ctx context.Context, nodePath string, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
 	return root.MergeinfoFiltered(ctx, nodePath, descendants, nil)
