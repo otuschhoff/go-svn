@@ -413,15 +413,7 @@ func isAllZeroHexBytes(value []byte) bool {
 }
 
 func hasKnownDigest(hexDigest string) bool {
-	if hexDigest == "" {
-		return false
-	}
-	for i := range len(hexDigest) {
-		if hexDigest[i] != '0' {
-			return true
-		}
-	}
-	return false
+	return hexDigest != "" && !isAllZeroDigest(hexDigest)
 }
 
 func canonicalAbsolutePath(value string) bool {

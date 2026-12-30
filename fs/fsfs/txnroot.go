@@ -2,6 +2,7 @@ package fsfs
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -204,8 +206,36 @@ func (root *TxnRoot) DirEntries(ctx context.Context, nodePath string) ([]fsapi.D
 	for name, child := range node.children {
 		entries = append(entries, fsapi.DirEntry{Name: name, Kind: child.kind})
 	}
-	slices.SortFunc(entries, func(left, right fsapi.DirEntry) int { return strings.Compare(left.Name, right.Name) })
+	slices.SortFunc(entries, func(left, right fsapi.DirEntry) int { return cmp.Compare(left.Name, right.Name) })
 	return entries, nil
+}
+
+// FileLength returns the expanded size of nodePath in the transaction in bytes.
+func (root *TxnRoot) FileLength(ctx context.Context, nodePath string) (int64, error) {
+	if !root.valid() {
+		return 0, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	root.transaction.mu.Lock()
+	defer root.transaction.mu.Unlock()
+	node, _, err := root.require(ctx, nodePath)
+	if err != nil {
+		return 0, err
+	}
+	if node.kind != svn.NodeFile {
+		return 0, svn.NewError(svn.ErrFSNotFile, nodePath)
+	}
+	rep := node.text
+	if rep == nil {
+		rep = node.baseNode.Text
+	}
+	if rep == nil {
+		return 0, nil
+	}
+	return rep.ExpandedSize, nil
 }
 
 // FileContents writes the current full text of a file to writer.
@@ -261,7 +291,7 @@ func (root *TxnRoot) FileChecksum(ctx context.Context, nodePath string, kind svn
 	case svn.ChecksumSHA1:
 		hexValue = rep.SHA1
 	}
-	if hexValue != "" && !allZeroASCIIHex(hexValue) {
+	if hexValue != "" && !isAllZeroDigest(hexValue) {
 		sum, parseErr := svn.ParseChecksumHex(kind, hexValue)
 		return &sum, parseErr
 	}
@@ -277,10 +307,10 @@ func (t *Transaction) streamNodeForChecksum(ctx context.Context, node *txnNode, 
 		return t.fileContents(ctx, node, dst)
 	}
 	cleanRep := *rep
-	if allZeroASCIIHex(cleanRep.MD5) {
+	if isAllZeroDigest(cleanRep.MD5) {
 		cleanRep.MD5 = ""
 	}
-	if allZeroASCIIHex(cleanRep.SHA1) {
+	if isAllZeroDigest(cleanRep.SHA1) {
 		cleanRep.SHA1 = ""
 	}
 	return t.filesystem.writeRepresentation(ctx, &cleanRep, dst)
@@ -412,18 +442,6 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 	})
 }
 
-func allZeroASCIIHex(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := range len(s) {
-		if s[i] != '0' {
-			return false
-		}
-	}
-	return true
-}
-
 // ChangeNodeProp sets a node property or deletes it when value is nil.
 func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, value []byte) error {
 	if !root.valid() {
@@ -478,6 +496,27 @@ func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.R
 
 const deltaTargetFilePerm = 0o600
 
+func openTxnDeltaTargetFile(dir string) (*os.File, string, error) {
+	prefix := filepath.Join(dir, "delta-")
+	var suffix [16]byte
+	for range maxTxnTempRetries {
+		target := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		f, err := os.OpenFile(target, os.O_RDWR|os.O_CREATE|os.O_EXCL, deltaTargetFilePerm) //nolint:gosec // repository-internal txn delta target file
+		if err == nil {
+			return f, target, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, target, fmt.Errorf("create delta target: %w", err)
+		}
+	}
+	target := prefix + randomUUID()
+	f, err := os.OpenFile(target, os.O_RDWR|os.O_CREATE|os.O_EXCL, deltaTargetFilePerm) //nolint:gosec // repository-internal txn delta target file
+	if err != nil {
+		return nil, target, fmt.Errorf("create delta target: %w", err)
+	}
+	return f, target, nil
+}
+
 // ApplyTextDelta checks the optional base checksum and stages windows in the transaction directory.
 // The handler owns the base descriptor until completion or a window error.
 func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checksum *svn.Checksum) (_ delta.WindowHandler, err error) {
@@ -499,17 +538,18 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	if err != nil {
 		return nil, err
 	}
-	h := &txnWindowHandler{root: root, ctx: ctx, base: base, size: size, path: nodePath, target: t.path("delta-" + randomUUID())}
+	h := &txnWindowHandler{root: root, ctx: ctx, base: base, size: size, path: nodePath}
 	ready := false
 	defer func() {
 		if !ready {
 			err = h.removeFiles(err)
 		}
 	}()
-	targetFile, err := os.OpenFile(h.target, os.O_RDWR|os.O_CREATE|os.O_TRUNC, deltaTargetFilePerm)
+	targetFile, targetPath, err := openTxnDeltaTargetFile(t.directory())
 	if err != nil {
-		return nil, fmt.Errorf("create delta target: %w", err)
+		return nil, err
 	}
+	h.target = targetPath
 	h.targetFile = targetFile
 	if t.deltaBases == nil {
 		t.deltaBases = make(map[*os.File]struct{})
