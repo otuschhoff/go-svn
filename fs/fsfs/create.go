@@ -252,6 +252,10 @@ func randomUUID() string {
 	if _, err := rand.Read(value[:]); err != nil {
 		binary.BigEndian.PutUint64(value[8:], uint64(time.Now().UnixNano()))
 	}
+	return formatUUIDv4(value)
+}
+
+func formatUUIDv4(value [16]byte) string {
 	value[6] = value[6]&0x0f | 0x40
 	value[8] = value[8]&0x3f | 0x80
 	var out [36]byte

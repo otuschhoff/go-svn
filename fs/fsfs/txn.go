@@ -535,7 +535,12 @@ func replaceFileAtomicWith(name string, data []byte, mode os.FileMode, hooks com
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.Remove(temporaryName) }()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(temporaryName)
+		}
+	}()
 	_, err = temporary.Write(data)
 	if err == nil && info != nil {
 		err = temporary.Chmod(info.Mode().Perm())
@@ -552,6 +557,7 @@ func replaceFileAtomicWith(name string, data []byte, mode os.FileMode, hooks com
 	if err := renameFn(temporaryName, name); err != nil {
 		return fmt.Errorf("replace %s: %w", name, err)
 	}
+	cleanup = false
 	return nil
 }
 

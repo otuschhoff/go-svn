@@ -10,14 +10,92 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-func TestTxnTier1UnwrappedCtxErrTxnCurrentBoundsAndUUIDv4Format(t *testing.T) {
-	if allocs := testing.AllocsPerRun(100, func() { _ = randomUUID() }); allocs > 1 {
-		t.Fatalf("randomUUID() allocs = %v, want <= 1", allocs)
+type recreateTempAfterRenameIO struct {
+	recreatedPath string
+}
+
+func (h *recreateTempAfterRenameIO) SyncFile(f *os.File) error {
+	return syncFile(f)
+}
+
+func (h *recreateTempAfterRenameIO) Rename(oldpath, newpath string) error {
+	if err := svnio.Rename(oldpath, newpath); err != nil {
+		return err
 	}
+	h.recreatedPath = oldpath
+	return os.WriteFile(oldpath, []byte("other-writer-staging"), 0o600)
+}
+
+func TestAtomicTempStagingCollisionFallbackAndPostRenamePreservation(t *testing.T) {
+	var sample [16]byte
+	if allocs := testing.AllocsPerRun(100, func() { _ = formatUUIDv4(sample) }); allocs > 1 {
+		t.Fatalf("formatUUIDv4() allocs = %v, want <= 1", allocs)
+	}
+	// On Linux under -race, Go's tsan instrumentation of unix.GetRandom adds 1
+	// heap escape for the [16]byte entropy buffer (2 allocs vs 1 in pure Go).
+	if allocs := testing.AllocsPerRun(100, func() { _ = randomUUID() }); allocs > 2 {
+		t.Fatalf("randomUUID() allocs = %v, want <= 2", allocs)
+	}
+
+	// 1. Single occupied .tmp-<seq> slot retries cleanly without touching stale file.
+	tmpDir := t.TempDir()
+	target := filepath.Join(tmpDir, "current")
+	firstStale := filepath.Join(tmpDir, ".tmp-"+strconv.FormatUint(txnHashTmpSeq.Load()+1, txnSequenceBase))
+	if err := os.WriteFile(firstStale, []byte("stale-single"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceFileAtomicWith(target, []byte("1\n"), 0o600, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(firstStale); err != nil || string(got) != "stale-single" { //nolint:gosec // test temp dir
+		t.Fatalf("single stale file = (%q, %v), want preserved \"stale-single\"", got, err)
+	}
+
+	// 2. Exhausting maxTxnTempRetries falls back to randomUUID() without leaving staging files.
+	nextSeq := txnHashTmpSeq.Load() + 1
+	staleFiles := make([]string, 0, maxTxnTempRetries+1)
+	staleFiles = append(staleFiles, firstStale)
+	for i := range maxTxnTempRetries {
+		stale := filepath.Join(tmpDir, ".tmp-"+strconv.FormatUint(nextSeq+uint64(i), txnSequenceBase))
+		if err := os.WriteFile(stale, []byte("stale-batch"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		staleFiles = append(staleFiles, stale)
+	}
+	if err := replaceFileAtomicWith(target, []byte("2\n"), 0o600, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, stale := range staleFiles[1:] {
+		if got, err := os.ReadFile(stale); err != nil || string(got) != "stale-batch" { //nolint:gosec // test temp dir
+			t.Fatalf("stale file %s = (%q, %v), want preserved \"stale-batch\"", stale, got, err)
+		}
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1+len(staleFiles) {
+		t.Fatalf("entries count = %d, want %d (no leaked staging file)", len(entries), 1+len(staleFiles))
+	}
+
+	// 3. Another process recreating the same .tmp-<seq> pathname immediately after
+	// rename must NOT have its staging file unlinked by deferred cleanup.
+	raceDir := t.TempDir()
+	hook := &recreateTempAfterRenameIO{}
+	if err = replaceFileAtomicWith(filepath.Join(raceDir, "txn-current"), []byte("a\n"), 0o600, hook); err != nil {
+		t.Fatal(err)
+	}
+	if got, rErr := os.ReadFile(hook.recreatedPath); rErr != nil || string(got) != "other-writer-staging" {
+		t.Fatalf("recreated staging file %s = (%q, %v), want preserved \"other-writer-staging\"", hook.recreatedPath, got, rErr)
+	}
+}
+
+func TestTxnTier1UnwrappedCtxErrTxnCurrentBoundsAndUUIDv4Format(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
@@ -34,19 +112,6 @@ func TestTxnTier1UnwrappedCtxErrTxnCurrentBoundsAndUUIDv4Format(t *testing.T) {
 		}
 		seen[u] = struct{}{}
 	}
-
-	// openAtomicTempFile skips pre-existing .tmp-<seq> collisions cleanly.
-	tmpDir := t.TempDir()
-	nextSeq := strconv.FormatUint(txnHashTmpSeq.Load()+1, txnSequenceBase)
-	if err := os.WriteFile(filepath.Join(tmpDir, ".tmp-"+nextSeq), []byte("stale"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	staged, stagedName, err := openAtomicTempFile(tmpDir, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = staged.Close()
-	_ = os.Remove(stagedName)
 
 	// 2. BeginTxn, Transaction.Root, Transaction.Properties, and legacy createDirectory
 	// pass context.Canceled / context.DeadlineExceeded through unwrapped (Tier 1).
