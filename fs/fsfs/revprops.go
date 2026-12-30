@@ -87,8 +87,9 @@ func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnu
 }
 
 func (filesystem *FS) writeRevisionProps(ctx context.Context, revision svn.Revnum, properties svn.Props) error {
-	var encoded bytes.Buffer
-	if err := hashfile.Write(&encoded, properties); err != nil {
+	encoded := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(encoded)
+	if err := hashfile.Write(encoded, properties); err != nil {
 		return err
 	}
 	filename, manifest, err := filesystem.revpropPathResolved(ctx, revision, true)
@@ -114,7 +115,7 @@ func (filesystem *FS) writeRevisionProps(ctx context.Context, revision svn.Revnu
 		return svn.ErrFSCorruptRevpropManifest
 	}
 	values = slices.Clone(values)
-	values[index] = encoded.Bytes()
+	values[index] = bytes.Clone(encoded.Bytes())
 	manifest = slices.Clone(manifest)
 	if err := filesystem.writeRevpropPack(filename, manifest, start, values, index); err != nil {
 		return err
@@ -304,7 +305,7 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 			continue
 		}
 		first := start + int64(from)
-		file := fmt.Sprintf("%d.%d", first, tag+1)
+		file := strconv.FormatInt(first, 10) + "." + strconv.FormatUint(tag+1, 10)
 		if slices.Contains(manifest, file) {
 			return svn.ErrFSCorruptRevpropManifest
 		}

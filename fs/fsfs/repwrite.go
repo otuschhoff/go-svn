@@ -308,8 +308,9 @@ func (t *Transaction) fileContents(ctx context.Context, node *txnNode, w io.Writ
 }
 
 func (b *commitBuilder) container(ctx context.Context, node *txnNode, kind uint64, content []byte) (*Representation, error) {
-	var buf bytes.Buffer
-	rep, err := b.transaction.encodeRep(ctx, node, kind, bytes.NewReader(content), &buf)
+	buf := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(buf)
+	rep, err := b.transaction.encodeRep(ctx, node, kind, bytes.NewReader(content), buf)
 	if err != nil {
 		return nil, err
 	}
@@ -325,10 +326,11 @@ func (b *commitBuilder) container(ctx context.Context, node *txnNode, kind uint6
 		if old.rep != nil {
 			return old.rep, nil
 		}
+		fresh.props = bytes.Clone(content)
 		b.props[rep.SHA1] = fresh
 	}
 	rep.Revision = b.revision
 	rep.Item = b.nextNumber()
-	b.addItem(rep.Item, kind, buf.Bytes())
+	b.addItem(rep.Item, kind, bytes.Clone(buf.Bytes()))
 	return rep, nil
 }

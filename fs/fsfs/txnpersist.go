@@ -22,7 +22,10 @@ import (
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
-const maxPooledTxnHashCap = 64 << 10
+const (
+	maxPooledTxnHashCap       = 64 << 10
+	dirEntrySlabBytesPerChild = 28
+)
 
 //nolint:gochecknoglobals // reusable encoding buffer pool and monotonic temp suffix for writeTxnHash
 var (
@@ -180,8 +183,13 @@ func (t *Transaction) putNode(node *txnNode, props bool) error {
 	file := t.nodePath(node)
 	if node.kind == svn.NodeDir && node.childrenReady && !node.childrenWritten {
 		values := make(svn.Props, len(node.children))
+		slab := make([]byte, 0, len(node.children)*dirEntrySlabBytesPerChild)
 		for name, child := range node.children {
-			values[name] = []byte(child.kind.String() + " " + t.currentNodeID(child))
+			start := len(slab)
+			slab = append(slab, child.kind.String()...)
+			slab = append(slab, ' ')
+			slab = t.appendCurrentNodeID(slab, child)
+			values[name] = slab[start:len(slab):len(slab)]
 		}
 		if err := writeTxnHash(file+".children", values); err != nil {
 			return err
@@ -297,14 +305,33 @@ func (t *Transaction) writeNodeRecordInto(record *bytes.Buffer, node *txnNode, t
 	record.WriteByte('\n')
 }
 
+func appendCommittedID(dst []byte, id ID) []byte {
+	dst = append(dst, id.Node...)
+	dst = append(dst, '.')
+	dst = append(dst, id.Copy...)
+	dst = append(dst, '.', 'r')
+	dst = strconv.AppendInt(dst, int64(id.Revision), 10)
+	dst = append(dst, '/')
+	return strconv.AppendInt(dst, id.Item, 10)
+}
+
+func (t *Transaction) appendCurrentNodeID(dst []byte, node *txnNode) []byte {
+	if !node.dirty {
+		return appendCommittedID(dst, node.baseNode.ID)
+	}
+	nodeID := node.baseNode.ID.Node
+	if node.newNode {
+		nodeID = node.temporaryID
+	}
+	dst = append(dst, nodeID...)
+	dst = append(dst, '.')
+	dst = append(dst, node.copyID()...)
+	dst = append(dst, '.', 't')
+	return append(dst, t.name...)
+}
+
 func appendIDInto(dst *bytes.Buffer, id ID) {
-	dst.WriteString(id.Node)
-	dst.WriteByte('.')
-	dst.WriteString(id.Copy)
-	dst.WriteString(".r")
-	dst.Write(strconv.AppendInt(dst.AvailableBuffer(), int64(id.Revision), 10))
-	dst.WriteByte('/')
-	dst.Write(strconv.AppendInt(dst.AvailableBuffer(), id.Item, 10))
+	dst.Write(appendCommittedID(dst.AvailableBuffer(), id))
 }
 
 func appendRepresentationInto(dst *bytes.Buffer, rep *Representation) {

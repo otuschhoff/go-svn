@@ -570,12 +570,18 @@ func (builder *commitBuilder) buildDirectory(ctx context.Context, node *txnNode)
 			return nil, err
 		}
 	}
-	var directory bytes.Buffer
+	directory := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(directory)
 	values := make(svn.Props, len(node.children))
+	slab := make([]byte, 0, len(node.children)*dirEntrySlabBytesPerChild)
 	for name, child := range node.children {
-		values[name] = []byte(child.kind.String() + " " + builder.nodeID(child).String())
+		start := len(slab)
+		slab = append(slab, child.kind.String()...)
+		slab = append(slab, ' ')
+		slab = appendCommittedID(slab, builder.nodeID(child))
+		values[name] = slab[start:len(slab):len(slab)]
 	}
-	if err := hashfile.Write(&directory, values); err != nil {
+	if err := hashfile.Write(directory, values); err != nil {
 		return nil, err
 	}
 	return builder.container(ctx, node, p2lDirRepresentation, directory.Bytes())
@@ -585,8 +591,9 @@ func (builder *commitBuilder) buildProperties(ctx context.Context, node *txnNode
 	if len(node.properties) == 0 {
 		return nil, nil
 	}
-	var properties bytes.Buffer
-	if err := hashfile.Write(&properties, node.properties); err != nil {
+	properties := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(properties)
+	if err := hashfile.Write(properties, node.properties); err != nil {
 		return nil, err
 	}
 	kind := uint64(p2lFileProperties)
@@ -658,7 +665,8 @@ func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
 		paths = append(paths, nodePath)
 	}
 	slices.Sort(paths)
-	var data bytes.Buffer
+	data := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(data)
 	for _, nodePath := range paths {
 		change := builder.transaction.changes[nodePath]
 		id := builder.transaction.legacyIDs[nodePath]
@@ -668,10 +676,10 @@ func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
 				id = builder.nodeID(node).String()
 			}
 		}
-		builder.transaction.writeChange(&data, id, change)
+		builder.transaction.writeChange(data, id, change)
 	}
 	data.WriteByte('\n')
-	return data.Bytes()
+	return bytes.Clone(data.Bytes())
 }
 
 func (builder *commitBuilder) revisionSuffix() ([]byte, error) {
