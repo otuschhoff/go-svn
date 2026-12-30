@@ -64,8 +64,8 @@ func TestVerifyStreamingP2LAndAddressableIndexBounds(t *testing.T) {
 	}
 
 	// 2. parseP2LSection rejects short markers, truncated page bodies, and trailing bytes.
-	if _, pErr := parseP2LSection(ctx, bytes.NewReader([]byte("P2L")), 3, 8, 0); !errors.Is(pErr, svn.ErrFSCorrupt) {
-		t.Fatalf("parseP2LSection(short marker) = %v, want ErrFSCorrupt", pErr)
+	if _, pErr := parseP2LSection(ctx, bytes.NewReader([]byte("P2L")), 3, 8, 0); !errors.Is(pErr, svn.ErrFSCorrupt) || !strings.Contains(pErr.Error(), "missing P2L index marker") {
+		t.Fatalf("parseP2LSection(short marker) = %v, want ErrFSCorrupt('missing P2L index marker')", pErr)
 	}
 
 	var tmp [binary.MaxVarintLen64]byte
@@ -81,23 +81,25 @@ func TestVerifyStreamingP2LAndAddressableIndexBounds(t *testing.T) {
 		return b.Bytes()
 	}
 	truncP2L := buildP2L(10, []byte{0, 8, 0, 0, 0})
-	if _, pErr := parseP2LSection(ctx, bytes.NewReader(truncP2L), int64(len(truncP2L)), 8, 0); !errors.Is(pErr, svn.ErrFSCorrupt) {
-		t.Fatalf("parseP2LSection(truncated page) = %v, want ErrFSCorrupt", pErr)
+	if _, pErr := parseP2LSection(ctx, bytes.NewReader(truncP2L), int64(len(truncP2L)), 8, 0); !errors.Is(pErr, svn.ErrFSCorrupt) || !strings.Contains(pErr.Error(), "truncated P2L page") {
+		t.Fatalf("parseP2LSection(truncated page) = %v, want ErrFSCorrupt('truncated P2L page')", pErr)
 	}
 	extraP2L := buildP2L(5, []byte{0, 8, 0, 0, 0, 0xff})
-	if _, pErr := parseP2LSection(ctx, bytes.NewReader(extraP2L), int64(len(extraP2L)), 8, 0); !errors.Is(pErr, svn.ErrFSCorrupt) {
-		t.Fatalf("parseP2LSection(trailing byte) = %v, want ErrFSCorrupt", pErr)
+	if _, pErr := parseP2LSection(ctx, bytes.NewReader(extraP2L), int64(len(extraP2L)), 8, 0); !errors.Is(pErr, svn.ErrFSCorrupt) || !strings.Contains(pErr.Error(), "P2L page size mismatch") {
+		t.Fatalf("parseP2LSection(trailing byte) = %v, want ErrFSCorrupt('P2L page size mismatch')", pErr)
 	}
 
-	// 3. P2L header rejects pageSize > math.MaxInt (1<<63) with ErrFSCorrupt.
+	// 3. P2L header rejects pageSize > math.MaxInt (1<<63) on an otherwise
+	// complete 1-page header (including its encoded page-size entry).
 	var hugeP2L bytes.Buffer
-	hugeP2L.Write(tmp[:binary.PutUvarint(tmp[:], 0)])
-	hugeP2L.Write(tmp[:binary.PutUvarint(tmp[:], 8)])
-	hugeP2L.Write(tmp[:binary.PutUvarint(tmp[:], 1<<63)])
-	hugeP2L.Write(tmp[:binary.PutUvarint(tmp[:], 1)])
+	hugeP2L.Write(tmp[:binary.PutUvarint(tmp[:], 0)])     // firstRevision = 0
+	hugeP2L.Write(tmp[:binary.PutUvarint(tmp[:], 8)])     // declaredSize = 8
+	hugeP2L.Write(tmp[:binary.PutUvarint(tmp[:], 1<<63)]) // pageSize > math.MaxInt
+	hugeP2L.Write(tmp[:binary.PutUvarint(tmp[:], 1)])     // pageCount = 1
+	hugeP2L.WriteByte(0)                                  // page 0 encoded size = 0
 	hugeReader := newSliceVarintReader(hugeP2L.Bytes())
-	if _, _, hErr := hugeReader.readP2LHeader(ctx, 8, 0); !errors.Is(hErr, svn.ErrFSCorrupt) {
-		t.Fatalf("readP2LHeader(pageSize=1<<63) = %v, want ErrFSCorrupt", hErr)
+	if _, _, hErr := hugeReader.readP2LHeader(ctx, 8, 0); !errors.Is(hErr, svn.ErrFSCorrupt) || !strings.Contains(hErr.Error(), "invalid P2L page size") {
+		t.Fatalf("readP2LHeader(pageSize=1<<63) = %v, want ErrFSCorrupt('invalid P2L page size')", hErr)
 	}
 
 	// 4. L2P readHeader rejects pageSize > uint64(math.MaxInt)/l2pEntrySizeBytes
@@ -148,8 +150,8 @@ func TestVerifyStreamingP2LAndAddressableIndexBounds(t *testing.T) {
 			{offset: 1, size: 1, entries: 8},
 		}},
 	}
-	if _, locErr := overflowHdr.readLocations(ctx, bytes.NewReader([]byte{0, 0})); !errors.Is(locErr, svn.ErrFSCorrupt) {
-		t.Fatalf("readLocations(overflowing totalEntries) = %v, want ErrFSCorrupt", locErr)
+	if _, locErr := overflowHdr.readLocations(ctx, bytes.NewReader([]byte{0, 0})); !errors.Is(locErr, svn.ErrFSCorrupt) || !strings.Contains(locErr.Error(), "overflowing L2P entry count") {
+		t.Fatalf("readLocations(overflowing totalEntries) = %v, want ErrFSCorrupt('overflowing L2P entry count')", locErr)
 	}
 
 	// 6. Non-EOF I/O errors during parseP2LSection (marker read and varint read)
