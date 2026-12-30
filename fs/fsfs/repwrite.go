@@ -75,8 +75,12 @@ func (t *Transaction) walkPredecessors(ctx context.Context, base NodeRevision, w
 			if base.Predecessor == nil {
 				return NodeRevision{}, 0, svn.NewError(svn.ErrFSCorrupt, "missing predecessor for "+base.ID.String())
 			}
+			predID := *base.Predecessor
+			if !predID.Revision.IsValid() || predID.Revision >= base.ID.Revision {
+				return NodeRevision{}, 0, svn.NewError(svn.ErrFSCorrupt, "cyclic or future node predecessor "+predID.String())
+			}
 			var err error
-			base, err = t.filesystem.readNode(ctx, *base.Predecessor)
+			base, err = t.filesystem.readNode(ctx, predID)
 			if err != nil {
 				return NodeRevision{}, 0, err
 			}
@@ -91,10 +95,14 @@ func (t *Transaction) walkPredecessors(ctx context.Context, base NodeRevision, w
 
 // Shared representations can have a different chain than the noderev.
 func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation) (*Representation, error) {
+	var tracker repChainTracker
 	shards := 1
 	last := revShard(rep.Revision, fs.format)
 	for r, n := rep, int64(1); r != nil; n++ {
 		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := tracker.visit(r); err != nil {
 			return nil, err
 		}
 		if n >= 2*fs.config.MaxLinearDeltification+2 || n >= maxRepresentationDepth {

@@ -442,8 +442,18 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 	return builder.addNode(node, info)
 }
 
+func addCheckedMergeinfoCount(total, addend int64) (int64, error) {
+	if addend < 0 || total > math.MaxInt64-addend {
+		return 0, svn.NewError(svn.ErrFSCorrupt, "invalid or overflowing mergeinfo count")
+	}
+	return total + addend, nil
+}
+
 // countMergeinfo applies the changes of node and its children to the count of the predecessor.
 func (builder *commitBuilder) countMergeinfo(ctx context.Context, node *txnNode, info *commitNode) error {
+	if node.baseNode.MergeinfoCount < 0 {
+		return svn.NewError(svn.ErrFSCorrupt, "invalid negative mergeinfo count")
+	}
 	count := node.baseNode.MergeinfoCount
 	info.mergeinfoHere = node.baseNode.MergeinfoHere
 	if info.mergeinfoHere {
@@ -453,37 +463,44 @@ func (builder *commitBuilder) countMergeinfo(ctx context.Context, node *txnNode,
 		_, info.mergeinfoHere = node.properties[svnprops.Mergeinfo]
 	}
 	if node.kind == svn.NodeDir && node.childrenWritten {
-		change, err := builder.childMergeinfoChange(ctx, node)
+		added, removed, err := builder.childMergeinfoDelta(ctx, node)
 		if err != nil {
 			return err
 		}
-		count += change
+		// Earlier Go versions did not maintain the counts, so removed may exceed count.
+		baseAfterRemove := max(count-removed, 0)
+		if baseAfterRemove > math.MaxInt64-added {
+			return svn.NewError(svn.ErrFSCorrupt, "overflowing mergeinfo count")
+		}
+		count = baseAfterRemove + added
 	}
-	// Earlier Go versions did not maintain the counts, so a change may exceed the old value.
 	info.mergeinfoCount = max(count, 0)
 	if info.mergeinfoHere {
+		if info.mergeinfoCount == math.MaxInt64 {
+			return svn.NewError(svn.ErrFSCorrupt, "overflowing mergeinfo count")
+		}
 		info.mergeinfoCount++
 	}
 	return nil
 }
 
-func (builder *commitBuilder) childMergeinfoChange(ctx context.Context, node *txnNode) (int64, error) {
+func (builder *commitBuilder) childMergeinfoDelta(ctx context.Context, node *txnNode) (int64, int64, error) {
 	var previous map[string]directoryEntry
 	if !node.newNode {
 		var err error
 		if previous, err = node.base.directoryEntries(ctx, node.baseNode); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 	}
 	added, err := builder.addedChildMergeinfo(ctx, node.children, previous)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	removed, err := removedChildMergeinfo(ctx, node, previous)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return added - removed, nil
+	return added, removed, nil
 }
 
 func (builder *commitBuilder) addedChildMergeinfo(ctx context.Context, children map[string]*txnNode, previous map[string]directoryEntry) (int64, error) {
@@ -495,14 +512,18 @@ func (builder *commitBuilder) addedChildMergeinfo(ctx context.Context, children 
 		if old, found := previous[name]; found && !child.dirty && child.baseNode.ID == old.id {
 			continue
 		}
+		var err error
 		if info := builder.nodes[child]; info != nil {
-			total += info.mergeinfoCount
-			continue
+			total, err = addCheckedMergeinfoCount(total, info.mergeinfoCount)
+		} else {
+			if loadErr := child.loadBaseNode(ctx); loadErr != nil {
+				return 0, loadErr
+			}
+			total, err = addCheckedMergeinfoCount(total, child.baseNode.MergeinfoCount)
 		}
-		if err := child.loadBaseNode(ctx); err != nil {
+		if err != nil {
 			return 0, err
 		}
-		total += child.baseNode.MergeinfoCount
 	}
 	return total, nil
 }
@@ -515,7 +536,11 @@ func removedChildMergeinfo(ctx context.Context, node *txnNode, previous map[stri
 		}
 		if child := node.children[name]; child != nil && child.baseNode.ID == old.id {
 			if child.dirty {
-				total += child.baseNode.MergeinfoCount
+				var err error
+				total, err = addCheckedMergeinfoCount(total, child.baseNode.MergeinfoCount)
+				if err != nil {
+					return 0, err
+				}
 			}
 			continue
 		}
@@ -523,7 +548,10 @@ func removedChildMergeinfo(ctx context.Context, node *txnNode, previous map[stri
 		if err != nil {
 			return 0, err
 		}
-		total += replaced.MergeinfoCount
+		total, err = addCheckedMergeinfoCount(total, replaced.MergeinfoCount)
+		if err != nil {
+			return 0, err
+		}
 	}
 	return total, nil
 }

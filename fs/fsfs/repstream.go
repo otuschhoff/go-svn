@@ -31,6 +31,54 @@ type baseStream struct {
 	count                 int64
 }
 
+const inlineRepChainSlots = 8
+
+type repChainLoc struct {
+	rev  svn.Revnum
+	item int64
+}
+
+type repChainTracker struct {
+	inline  [inlineRepChainSlots]repChainLoc
+	count   int
+	spill   map[repChainLoc]struct{}
+	lastRev svn.Revnum
+	hasLast bool
+}
+
+func (t *repChainTracker) visit(rep *Representation) error {
+	if !rep.Revision.IsValid() || (t.hasLast && rep.Revision > t.lastRev) {
+		return corruptIndex("invalid delta base revision")
+	}
+	loc := repChainLoc{rev: rep.Revision, item: rep.Item}
+	for i := range min(t.count, len(t.inline)) {
+		if t.inline[i] == loc {
+			return corruptIndex("cyclic delta representation chain")
+		}
+	}
+	if t.spill != nil {
+		if _, dup := t.spill[loc]; dup {
+			return corruptIndex("cyclic delta representation chain")
+		}
+		t.spill[loc] = struct{}{}
+		t.lastRev, t.hasLast = rep.Revision, true
+		return nil
+	}
+	if t.count < len(t.inline) {
+		t.inline[t.count] = loc
+		t.count++
+		t.lastRev, t.hasLast = rep.Revision, true
+		return nil
+	}
+	t.spill = make(map[repChainLoc]struct{}, len(t.inline)+4)
+	for _, existing := range t.inline {
+		t.spill[existing] = struct{}{}
+	}
+	t.spill[loc] = struct{}{}
+	t.lastRev, t.hasLast = rep.Revision, true
+	return nil
+}
+
 func (fs *FS) openBase(ctx context.Context, rep *Representation) (*baseStream, error) {
 	if rep == nil {
 		return nil, nil
@@ -39,7 +87,14 @@ func (fs *FS) openBase(ctx context.Context, rep *Representation) (*baseStream, e
 	if err != nil {
 		return nil, err
 	}
-	stream, err := fs.openStream(ctx, h)
+	var tracker repChainTracker
+	if rep.Revision.IsValid() {
+		if err = tracker.visit(rep); err != nil {
+			_ = h.close()
+			return nil, err
+		}
+	}
+	stream, err := fs.openStreamTracked(ctx, h, &tracker)
 	if err == nil {
 		stream.verify(rep)
 	}
@@ -47,6 +102,11 @@ func (fs *FS) openBase(ctx context.Context, rep *Representation) (*baseStream, e
 }
 
 func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStream, error) {
+	var tracker repChainTracker
+	return fs.openStreamTracked(ctx, h, &tracker)
+}
+
+func (fs *FS) openStreamTracked(ctx context.Context, h representationHeader, tracker *repChainTracker) (*baseStream, error) {
 	var top, last *baseStream
 	var err error
 	for depth := 0; ; depth++ {
@@ -71,6 +131,10 @@ func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStre
 		}
 		if h.base == nil {
 			break
+		}
+		if err = tracker.visit(h.base); err != nil {
+			top.close()
+			return nil, err
 		}
 		if err = ctx.Err(); err != nil {
 			top.close()
