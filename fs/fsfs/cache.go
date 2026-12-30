@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync"
 
+	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -27,7 +28,9 @@ const (
 	blocksBudgetUnits        = 1
 	nodePoolBudgetUnits      = cacheBudgetTotalUnits - headersBudgetUnits - pagesBudgetUnits - directoriesBudgetUnits
 	repoMetaCacheBudget      = 64 << 10
+	changesCacheBudget       = 512 << 10
 	cachedEntryBaseCost      = 512
+	pathChangeEntryCost      = 96
 	l2pHeaderBaseCost        = 512
 	l2pHeaderSliceEntryCost  = 24
 	cachedSliceEntryOverhead = 192
@@ -68,6 +71,7 @@ type Cache struct {
 	manifests        readCache[string, []int64]
 	revpropManifests readCache[string, cachedRevpropManifest]
 	repBases         readCache[repBaseKey, cachedRepBase]
+	changes          readCache[revCacheKey, []fsapi.PathChange]
 	headers          readCache[string, *l2pHeader]
 	pages            readCache[pageKey, []int64]
 	directories      readCache[repKey, map[string]directoryEntry]
@@ -85,6 +89,11 @@ type repBaseKey struct {
 	rev    svn.Revnum
 	item   int64
 	length int64
+}
+
+type revCacheKey struct {
+	repo string
+	rev  svn.Revnum
 }
 
 type cachedRepBase struct {
@@ -113,6 +122,7 @@ func NewCache(cfg CacheConfig) *Cache {
 	c.manifests.budget = repoMetaCacheBudget
 	c.revpropManifests.budget = repoMetaCacheBudget
 	c.repBases.budget = repoMetaCacheBudget
+	c.changes.budget = changesCacheBudget
 	maxMiB := int(^uint(0)>>1) >> bytesPerMiBShift
 	unit := (min(size, maxMiB) << bytesPerMiBShift) / cacheBudgetTotalUnits
 	c.headers.budget = headersBudgetUnits * unit

@@ -123,16 +123,16 @@ func (root *Root) SortDirEntries(ctx context.Context, nodePath string, names []s
 	if err != nil {
 		return err
 	}
+	if node.Kind != svn.NodeDir {
+		return svn.NewError(svn.ErrFSNotDirectory, nodePath+" is not a directory")
+	}
 	entries, err := root.directoryEntries(ctx, node)
 	if err != nil {
 		return err
 	}
 	slices.SortFunc(names, func(x, y string) int {
 		a, b := entries[x].id, entries[y].id
-		if a.Revision != b.Revision {
-			return cmp.Compare(b.Revision, a.Revision)
-		}
-		return cmp.Compare(a.Item, b.Item)
+		return cmp.Or(cmp.Compare(b.Revision, a.Revision), cmp.Compare(a.Item, b.Item), cmp.Compare(x, y))
 	})
 	return nil
 }
@@ -296,34 +296,78 @@ func (root *Root) PathsChanged(ctx context.Context) (map[string]fsapi.PathChange
 		return nil, svn.ErrIncorrectParams
 	}
 	ctx = nonNilContext(ctx)
-	changes, err := root.readChangedPaths(ctx)
+	list, err := root.cachedChangedPathSlice(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// libsvn_repos/log.c:299-334: pre-1.6 changes omit node kinds, even after upgrade.
-	for name, change := range changes {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		if change.NodeKind != svn.NodeUnknown {
-			continue
-		}
-		checkRoot, checkPath := root, name
-		if change.Kind == fsapi.ChangeDelete {
-			var rev svn.Revnum
-			rev, checkPath = root.deletedPathSource(name, changes)
-			checkRoot, err = root.ancestorRoot(ctx, rev)
-			if err != nil {
-				return nil, err
-			}
-		}
-		change.NodeKind, err = checkRoot.CheckPath(ctx, checkPath)
-		if err != nil {
-			return nil, err
-		}
-		changes[name] = change
+	changes := make(map[string]fsapi.PathChange, len(list))
+	for _, change := range list {
+		changes[change.Path] = change
 	}
 	return changes, nil
+}
+
+func (root *Root) cachedChangedPathSlice(ctx context.Context) ([]fsapi.PathChange, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := revCacheKey{repo: root.filesystem.cachePrefix, rev: root.revision}
+	return root.filesystem.changes.getOrLoad(ctx, key, root.loadChangedPathSlice)
+}
+
+func (root *Root) loadChangedPathSlice(ctx context.Context) ([]fsapi.PathChange, int, error) {
+	changes, err := root.readChangedPaths(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	// libsvn_repos/log.c:299-334: pre-1.6 changes omit node kinds, even after upgrade.
+	list := make([]fsapi.PathChange, 0, len(changes))
+	cost := cachedSliceEntryOverhead + len(root.filesystem.cachePrefix) + pathChangeEntryCost*len(changes)
+	for name, change := range changes {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, 0, ctxErr
+		}
+		if change.NodeKind == svn.NodeUnknown {
+			change.NodeKind, err = root.resolveUnknownChangeKind(ctx, name, change, changes)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		list = append(list, change)
+		cost += len(change.Path) + len(change.CopyFromPath)
+	}
+	return list, cost, nil
+}
+
+func (root *Root) resolveUnknownChangeKind(ctx context.Context, name string, change fsapi.PathChange, changes map[string]fsapi.PathChange) (svn.NodeKind, error) {
+	if change.Kind != fsapi.ChangeDelete {
+		return root.CheckPath(ctx, name)
+	}
+	rev, checkPath := root.deletedPathSource(name, changes)
+	checkRoot, err := root.ancestorRoot(ctx, rev)
+	if err != nil {
+		return svn.NodeUnknown, err
+	}
+	return checkRoot.CheckPath(ctx, checkPath)
+}
+
+func (root *Root) findChangedPath(ctx context.Context, target string) (fsapi.PathChange, bool, error) {
+	list, err := root.cachedChangedPathSlice(ctx)
+	if err != nil {
+		return fsapi.PathChange{}, false, err
+	}
+	trimmed := strings.TrimPrefix(target, "/")
+	var fallback fsapi.PathChange
+	hasFallback := false
+	for _, ch := range list {
+		if ch.Path == target {
+			return ch, true, nil
+		}
+		if !hasFallback && ch.Path == trimmed {
+			fallback, hasFallback = ch, true
+		}
+	}
+	return fallback, hasFallback, nil
 }
 
 // A deletion below a directory copied in this revision refers to the copy source.
@@ -541,13 +585,9 @@ func (root *Root) nodeHistory(ctx context.Context, nodePath string, crossCopies 
 	if err != nil {
 		return nil, err
 	}
-	changes, err := copyRoot.readChangedPaths(ctx)
+	change, found, err := copyRoot.findChangedPath(ctx, copyPath)
 	if err != nil {
 		return nil, err
-	}
-	change, found := changes[copyPath]
-	if !found {
-		change, found = changes[strings.TrimPrefix(copyPath, "/")]
 	}
 	if !found || !change.CopyFromRev.IsValid() || change.CopyFromPath == "" {
 		return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("copyroot %s@%d has no copy source", copyPath, copyRevision))
@@ -1330,9 +1370,12 @@ func (filesystem *FS) readNode(ctx context.Context, id ID) (NodeRevision, error)
 	if file.index == nil {
 		return readNodeUncached(ctx, file, offset, id)
 	}
+	// Cached NodeRevision sub-pointers (Text, Properties, Predecessor) are
+	// treated as immutable inside fsfs; exported NodeRevisionAt clones before
+	// returning externally.
 	key := pageKey{file.index.generation, offset}
 	if node, ok := filesystem.nodes.get(key); ok && node.ID == id {
-		return cloneNode(node), nil
+		return node, nil
 	}
 	node, err := filesystem.nodes.getOrLoad(ctx, key, func(loadCtx context.Context) (NodeRevision, int, error) {
 		data, readErr := file.recordData(loadCtx, offset)
@@ -1351,7 +1394,7 @@ func (filesystem *FS) readNode(ctx context.Context, id ID) (NodeRevision, error)
 	if node.ID != id {
 		return NodeRevision{}, corruptIndex("node-revision ID mismatch")
 	}
-	return cloneNode(node), nil
+	return node, nil
 }
 
 func readNodeUncached(ctx context.Context, file *revisionFile, offset int64, id ID) (NodeRevision, error) {

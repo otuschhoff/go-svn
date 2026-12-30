@@ -22,9 +22,9 @@
 //
 //   - [Cache] partitions memory across independent, 16-way sharded
 //     cost-bounded LRUs (headers, L2P pages, directories, node revisions,
-//     txdeltas, fulltexts, node properties, content-hashed revprop packs, and
-//     read blocks) with singleflight miss coalescing. Multiple [FS] handles may
-//     share one [Cache] via [OpenWithCache].
+//     changed-path lists, txdeltas, fulltexts, node properties, content-hashed
+//     revprop packs, and read blocks) with singleflight miss coalescing.
+//     Multiple [FS] handles may share one [Cache] via [OpenWithCache].
 //   - On POSIX platforms, each [FS] caches open immutable revision/pack file
 //     descriptors with reference-counted eviction; [FS.Close] releases idle
 //     descriptors and `rep-cache.db` immediately. Setting
