@@ -193,3 +193,61 @@ func ExampleChangeKind_Valid() {
 	fmt.Println(fs.ChangeModify.Valid(), fs.ChangeKind("unknown").Valid())
 	// Output: true false
 }
+
+func ExampleTxnRootInspector() {
+	ctx := context.Background()
+	directory, err := os.MkdirTemp("", "go-svn-fs-caps-")
+	if err != nil {
+		return
+	}
+	defer func() { _ = os.RemoveAll(directory) }()
+
+	repository, err := repos.Create(ctx, filepath.Join(directory, "repo"), repos.CreateOptions{})
+	if err != nil {
+		return
+	}
+	defer func() { _ = repository.Close() }()
+
+	filesystem, err := fs.Open(ctx, repository.Path())
+	if err != nil {
+		return
+	}
+	if closer, ok := filesystem.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
+	}
+
+	_, hasUUIDSetter := filesystem.(fs.UUIDSetter)
+	inst, hasInstance := filesystem.(fs.InstanceIdentifier)
+	verifier, hasVerifier := filesystem.(fs.Verifier)
+
+	txn, err := filesystem.BeginTxn(ctx, 0)
+	if err != nil {
+		return
+	}
+	defer func() { _ = txn.Abort(ctx) }()
+	txnRoot, err := txn.Root(ctx)
+	if err != nil {
+		return
+	}
+	if err = txnRoot.MakeFile(ctx, "/doc.txt"); err != nil {
+		return
+	}
+	if err = txnRoot.ApplyText(ctx, "/doc.txt", bytes.NewReader([]byte("hello\n"))); err != nil {
+		return
+	}
+	inspector := txnRoot.(fs.TxnRootInspector)
+	length, err := inspector.FileLength(ctx, "/doc.txt")
+	if err != nil {
+		return
+	}
+
+	r0, err := filesystem.RevisionRoot(ctx, 0)
+	if err != nil {
+		return
+	}
+	_, hasFilteredMergeinfo := r0.(fs.FilteredMergeinfoRoot)
+	verifyErr := verifier.Verify(ctx, 0, 0)
+	fmt.Printf("uuid=%v instance=%v verify=%v filtered=%v len=%d\n",
+		hasUUIDSetter, hasInstance && inst.InstanceID() != "", hasVerifier && verifyErr == nil, hasFilteredMergeinfo, length)
+	// Output: uuid=true instance=true verify=true filtered=true len=6
+}

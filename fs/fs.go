@@ -3,6 +3,7 @@ package fs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"slices"
@@ -35,6 +36,8 @@ func isNilFSValue(v any) bool {
 	}
 }
 
+// nonNilFSContext normalizes nil and typed-nil Context values via a helper so
+// contextcheck does not flag fallback context.Background() construction in Open.
 func nonNilFSContext(ctx context.Context) context.Context {
 	if isNilFSValue(ctx) {
 		return context.Background()
@@ -44,7 +47,8 @@ func nonNilFSContext(ctx context.Context) context.Context {
 
 // Opener attempts to open a repository at path with one filesystem backend.
 // Implementations must return a non-nil [FS] when err is nil; a typed-nil [FS]
-// returned alongside a nil error is rejected by [Open] with [svn.ErrFSGeneral].
+// returned alongside a nil error or an unexpected panic inside an Opener is
+// converted by [Open] into [svn.ErrFSGeneral].
 type Opener func(ctx context.Context, path string) (FS, error)
 
 var registry struct { //nolint:gochecknoglobals // Backends register once at package initialization for all callers of Open.
@@ -82,13 +86,29 @@ func snapshotOpeners(inline *[inlineOpenerSlots]Opener) []Opener {
 	return slices.Clone(registry.openers)
 }
 
+func callOpener(ctx context.Context, opener Opener, path string) (_ FS, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = svn.NewError(svn.ErrFSGeneral, fmt.Sprintf("filesystem opener panic: %v", r))
+		}
+	}()
+	filesystem, openErr := opener(ctx, path)
+	if openErr != nil {
+		return nil, openErr
+	}
+	if filesystem != nil && isNilFSValue(filesystem) {
+		return nil, svn.NewError(svn.ErrFSGeneral, "filesystem opener returned typed-nil handle")
+	}
+	return filesystem, nil
+}
+
 // Open tries registered backends in registration order and returns the first
 // matching filesystem. Context cancellation or deadline errors abort probing
 // immediately.
 //
 // When all backends fail, Open selects the highest-specificity error (preserving
 // registration order on ties):
-//  1. Concrete backend failures (such as [svn.ErrFSCorrupt] or OS permission errors).
+//  1. Concrete backend failures (such as [svn.ErrFSCorrupt], [svn.ErrBadVersionFileFormat], OS permission errors, or recovered opener panics).
 //  2. Unsupported format/backend errors ([svn.ErrFSUnsupportedFormat], [svn.ErrFSUnknownFSType]).
 //  3. Generic missing-backend errors ([svn.ErrFSNotFound]).
 func Open(ctx context.Context, path string) (FS, error) {
@@ -110,11 +130,8 @@ func Open(ctx context.Context, path string) (FS, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		filesystem, err := opener(ctx, path)
+		filesystem, err := callOpener(ctx, opener, path)
 		if err == nil {
-			if filesystem != nil && isNilFSValue(filesystem) {
-				return nil, svn.NewError(svn.ErrFSGeneral, "filesystem opener returned typed-nil handle")
-			}
 			return filesystem, nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -243,6 +260,44 @@ type BatchUnlockTarget struct {
 type BatchLocker interface {
 	LockBatch(ctx context.Context, targets []BatchLockTarget, owner, comment string, expiration time.Time, steal bool) ([]BatchLockResult, error)
 	UnlockBatch(ctx context.Context, targets []BatchUnlockTarget, breakLock bool) ([]error, error)
+}
+
+// UUIDSetter is implemented by filesystems that support replacing the
+// repository UUID without altering any per-instance identifier.
+type UUIDSetter interface {
+	SetUUID(ctx context.Context, uuid string) error
+}
+
+// InstanceIdentifier is implemented by filesystems that maintain a unique
+// per-instance identifier (such as FSFS format >= 7 db/uuid line 2) to
+// distinguish independent clones sharing a repository UUID.
+type InstanceIdentifier interface {
+	InstanceID() string
+}
+
+// Verifier is implemented by filesystems that support on-disk structural/index
+// integrity checks over an inclusive revision range start..end.
+type Verifier interface {
+	Verify(ctx context.Context, start, end svn.Revnum) error
+}
+
+// FilteredMergeinfoRoot is implemented by [Root] values that filter mergeinfo
+// collection through a per-path read-authorization predicate before loading or
+// parsing node properties (omitting unreadable nodes while still discovering
+// readable descendants beneath unreadable directories).
+type FilteredMergeinfoRoot interface {
+	MergeinfoFiltered(ctx context.Context, path string, includeDescendants bool, readable func(ctx context.Context, path string) (bool, error)) (map[string]mergeinfo.Mergeinfo, error)
+}
+
+// TxnRootInspector is implemented by [TxnRoot] values that expose file sizes,
+// stored/streaming checksums, working-resource created revisions, and
+// node-revision identity comparisons without requiring callers to depend on a
+// concrete backend type.
+type TxnRootInspector interface {
+	FileLength(ctx context.Context, path string) (int64, error)
+	FileChecksum(ctx context.Context, path string, kind svn.ChecksumKind) (*svn.Checksum, error)
+	NodeCreatedRevision(ctx context.Context, path string) (svn.Revnum, error)
+	BaseNodeUnchanged(ctx context.Context, path string, rev svn.Revnum) (bool, error)
 }
 
 // Txn collects edits against a base revision until commit or abort.

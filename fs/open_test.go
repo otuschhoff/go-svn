@@ -101,8 +101,8 @@ func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 		typedNilMapFSCtx(nil),
 		typedNilChanFSCtx(nil),
 	} {
-		if norm := nonNilFSContext(tc); norm != context.Background() {
-			t.Fatalf("nonNilFSContext(%T nil) = %#v, want context.Background()", tc, norm)
+		if !isNilFSValue(tc) {
+			t.Fatalf("isNilFSValue(%T nil) = false, want true", tc)
 		}
 		gotBackground = false
 		if _, err := Open(tc, "/repo"); !errors.Is(err, errFirst) {
@@ -118,8 +118,8 @@ func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 		typedNilMapFSCtx{"k": 1},
 		make(typedNilChanFSCtx),
 	} {
-		if norm := nonNilFSContext(nonNil); norm == context.Background() {
-			t.Fatalf("nonNilFSContext(%T non-nil) unexpectedly replaced valid ctx with context.Background()", nonNil)
+		if isNilFSValue(nonNil) {
+			t.Fatalf("isNilFSValue(%T non-nil) = true, want false", nonNil)
 		}
 	}
 
@@ -175,6 +175,30 @@ func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 	registry.mu.Unlock()
 	if got, err := Open(t.Context(), "/repo"); got != nil || !errors.Is(err, svn.ErrFSGeneral) {
 		t.Fatalf("Open(typed-nil FS) = (%#v, %v), want (nil, ErrFSGeneral)", got, err)
+	}
+
+	// An unexpected panic inside a registered Opener is recovered into a
+	// concrete ErrFSGeneral failure rather than crashing the caller, while a
+	// subsequent matching backend still succeeds.
+	registry.mu.Lock()
+	registry.openers = []Opener{
+		func(context.Context, string) (FS, error) { return nil, svn.ErrFSNotFound },
+		func(context.Context, string) (FS, error) { panic("corrupt plugin state") },
+		func(context.Context, string) (FS, error) { return nil, svn.ErrFSUnsupportedFormat },
+	}
+	registry.mu.Unlock()
+	if got, err := Open(t.Context(), "/repo"); got != nil || !errors.Is(err, svn.ErrFSGeneral) {
+		t.Fatalf("Open(panicking opener, all fail) = (%#v, %v), want (nil, ErrFSGeneral)", got, err)
+	}
+
+	registry.mu.Lock()
+	registry.openers = []Opener{
+		func(context.Context, string) (FS, error) { panic("first backend crashed") },
+		func(context.Context, string) (FS, error) { return stub, nil },
+	}
+	registry.mu.Unlock()
+	if got, err := Open(t.Context(), "/repo"); err != nil || got != stub {
+		t.Fatalf("Open(panicking opener followed by hit) = (%#v, %v), want (stub, nil)", got, err)
 	}
 }
 

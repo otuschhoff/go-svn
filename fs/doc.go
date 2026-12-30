@@ -1,6 +1,8 @@
 // Package fs defines the backend-neutral Apache Subversion repository
-// filesystem contract ([FS], [Root], [Txn], [TxnRoot], [TxnOpener], and
-// [BatchLocker]) and backend opener registry ([RegisterOpener], [Open]).
+// filesystem contract ([FS], [Root], [Txn], [TxnRoot]) alongside optional
+// capability interfaces ([TxnOpener], [BatchLocker], [UUIDSetter],
+// [InstanceIdentifier], [Verifier], [FilteredMergeinfoRoot], and
+// [TxnRootInspector]) and the backend opener registry ([RegisterOpener], [Open]).
 //
 // Backends such as [github.com/otuschhoff/go-svn/fs/fsfs] register an [Opener]
 // during package initialization. Callers that want backend auto-detection
@@ -24,14 +26,18 @@
 //     POSIX-style '/'-separated UTF-8 paths; NUL bytes are rejected with
 //     [svn.ErrFSPathSyntax].
 //
-// # Lifecycle, Batch Locking, and Errors
+// # Lifecycle, Optional Capabilities, and Errors
 //
 //   - Backends that cache open revision or representation-cache descriptors
 //     implement [io.Closer]; callers should close opened [FS] handles when
 //     finished to release file descriptors deterministically.
-//   - Multi-path lock and unlock operations should type-assert [BatchLocker]
-//     when available to acquire the repository write lock once and coalesce
-//     ancestor lock-index updates across targets.
+//   - Callers can type-assert optional backend capabilities without importing
+//     a concrete storage package: [BatchLocker] for coalesced lock/unlock
+//     batches, [TxnOpener] for multi-request transaction resumption,
+//     [UUIDSetter] and [InstanceIdentifier] for repository/instance identity,
+//     [Verifier] for index verification, [FilteredMergeinfoRoot] for
+//     authz-filtered mergeinfo queries, and [TxnRootInspector] for transaction
+//     file lengths, checksums, and base-node comparisons.
 //   - Domain failures carry [svn.Code] sentinels inspectable via [errors.Is],
 //     including [svn.ErrFSNotFound], [svn.ErrFSAlreadyExists],
 //     [svn.ErrFSConflict], [svn.ErrFSPathAlreadyLocked], [svn.ErrFSNoSuchLock],
