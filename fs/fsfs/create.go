@@ -1,7 +1,6 @@
 package fsfs
 
 import (
-	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/rand"
@@ -13,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -87,11 +87,14 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 	if err := validateCreateCompression(options.Format, options.Compression); err != nil {
 		return nil, err
 	}
+	if options.ShardSize < 0 || options.ShardSize > math.MaxInt32 {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid shard size")
+	}
+	if options.Format < legacyTxnFormatCutoff && options.ShardSize != 0 {
+		return nil, svn.NewError(svn.ErrFSUnsupportedFormat, fmt.Sprintf("FSFS format %d does not support sharded layout", options.Format))
+	}
 	if options.ShardSize == 0 {
 		options.ShardSize = defaultShardSize
-	}
-	if options.ShardSize < 1 || options.ShardSize > math.MaxInt32 {
-		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid shard size")
 	}
 	absolute, err := filepath.Abs(repositoryPath)
 	if err != nil {
@@ -119,11 +122,11 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 func initializeRepository(absolute string, options CreateOptions) error {
 	// fs_fs.c:1827-1906: before format 3, r0 is a file directly under revs.
 	revs, revprops := "db/revs", "db/revprops"
-	formatData := fmt.Sprintf("%d\n", options.Format)
+	formatData := strconv.Itoa(options.Format) + "\n"
 	directories := []string{"conf", "hooks", "locks", "db/transactions", "db/locks", "db/node-origins"}
-	if options.Format >= 3 {
+	if options.Format >= legacyTxnFormatCutoff {
 		revs, revprops = revs+"/0", revprops+"/0"
-		formatData += fmt.Sprintf("layout sharded %d\n", options.ShardSize)
+		formatData += "layout sharded " + strconv.FormatInt(options.ShardSize, 10) + "\n"
 		directories = append(directories, "db/txn-protorevs")
 	}
 	directories = append(directories, revs, revprops)
@@ -132,7 +135,7 @@ func initializeRepository(absolute string, options CreateOptions) error {
 			return fmt.Errorf("create repository subdirectory: %w", err)
 		}
 	}
-	if options.Format >= 7 {
+	if options.Format >= minLogAddressingFormat {
 		formatData += "addressing logical\n"
 	}
 	if err := writeRepositoryMetadata(absolute, options, formatData); err != nil {
@@ -149,8 +152,9 @@ func initializeRepository(absolute string, options CreateOptions) error {
 	if err = os.WriteFile(filepath.Join(absolute, revs, "0"), revisionData, publishedRevMode); err != nil {
 		return fmt.Errorf("write revision zero: %w", err)
 	}
-	var props bytes.Buffer
-	if err = writeInitialRevprops(&props); err != nil {
+	props := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(props)
+	if err = hashfile.Write(props, svn.Props{svnprops.Date: []byte(svn.FormatDate(time.Now().UTC()))}); err != nil {
 		return err
 	}
 	if err = os.WriteFile(filepath.Join(absolute, revprops, "0"), props.Bytes(), publishedRevMode); err != nil {
@@ -162,7 +166,7 @@ func initializeRepository(absolute string, options CreateOptions) error {
 func writeRepositoryMetadata(absolute string, options CreateOptions, formatData string) error {
 	uuid := randomUUID()
 	uuidData := uuid + "\n"
-	if options.Format >= 7 {
+	if options.Format >= minLogAddressingFormat {
 		uuidData += randomUUID() + "\n"
 	}
 	files := map[string]string{
@@ -192,13 +196,13 @@ func writeRepositoryMetadata(absolute string, options CreateOptions, formatData 
 	if options.Format == 1 {
 		files["format"] = "3\n"
 	}
-	if options.Format < 3 {
+	if options.Format < legacyTxnFormatCutoff {
 		files["db/current"] = "0 1 1\n"
 	} else {
 		files["db/txn-current"] = "0\n"
 		files["db/txn-current-lock"] = ""
 	}
-	if options.Format >= 4 {
+	if options.Format >= minDeltificationFormat {
 		files["db/min-unpacked-rev"] = "0\n"
 		files["db/fsfs.conf"] = createFSFSConfig(options)
 	}
@@ -214,30 +218,46 @@ func writeRepositoryMetadata(absolute string, options CreateOptions, formatData 
 	return nil
 }
 
+const (
+	emptyDirHashBody = "END\n"
+	emptyDirRepBody  = "PLAIN\n" + emptyDirHashBody + repTrailer
+)
+
 func initialRevision(format Format) ([]byte, error) {
-	content := []byte("END\n")
-	digest := md5.Sum(content)
-	representation := &Representation{Revision: 0, Length: int64(len(content)), ExpandedSize: int64(len(content)), MD5: hex.EncodeToString(digest[:])}
-	representationData := append(append([]byte("PLAIN\n"), content...), []byte("ENDREP\n")...)
+	digest := md5.Sum([]byte(emptyDirHashBody))
+	representation := &Representation{
+		Revision:     0,
+		Length:       int64(len(emptyDirHashBody)),
+		ExpandedSize: int64(len(emptyDirHashBody)),
+		MD5:          hex.EncodeToString(digest[:]),
+	}
+	representationData := []byte(emptyDirRepBody)
 	if format.Addressing == AddressingPhysical {
 		representation.Item = 0
 		rootOffset := int64(len(representationData))
-		record := fmt.Sprintf("id: 0.0.r0/%d\ntype: dir\ncount: 0\ntext: %s\ncpath: /\n\n", rootOffset, formatRepresentation(representation))
-		changesOffset := rootOffset + int64(len(record))
-		return fmt.Appendf(nil, "%s%s\n%d %d\n", representationData, record, rootOffset, changesOffset), nil
+		buf := acquireTxnScratchBuf()
+		buf.Write(representationData)
+		buf.WriteString("id: 0.0.r0/")
+		buf.Write(strconv.AppendInt(buf.AvailableBuffer(), rootOffset, 10))
+		buf.WriteString("\ntype: dir\ncount: 0\ntext: ")
+		appendRepresentationInto(buf, representation)
+		buf.WriteString("\ncpath: /\n\n")
+		changesOffset := int64(buf.Len())
+		buf.WriteByte('\n')
+		buf.Write(strconv.AppendInt(buf.AvailableBuffer(), rootOffset, 10))
+		buf.WriteByte(' ')
+		buf.Write(strconv.AppendInt(buf.AvailableBuffer(), changesOffset, 10))
+		buf.WriteByte('\n')
+		return detachTxnScratchBytes(buf), nil
 	}
-	representation.Item = 3
+	representation.Item = protoFirstDynamicItem
 	record := []byte("id: 0.0.r0/2\ntype: dir\ncount: 0\ntext: " + formatRepresentation(representation) + "\ncpath: /\n\n")
 	builder := &commitBuilder{revision: 0, items: []*revisionItem{
-		{number: 3, kind: p2lDirRepresentation, data: representationData},
-		{number: 2, kind: p2lNodeRevision, data: record},
-		{number: 1, kind: p2lChanges, data: []byte("\n")},
+		{number: protoFirstDynamicItem, kind: p2lDirRepresentation, data: representationData},
+		{number: logicalRootNodeItem, kind: p2lNodeRevision, data: record},
+		{number: logicalChangesItem, kind: p2lChanges, data: []byte("\n")},
 	}}
 	return builder.revisionSuffix()
-}
-
-func writeInitialRevprops(buffer *bytes.Buffer) error {
-	return hashfile.Write(buffer, svn.Props{svnprops.Date: []byte(svn.FormatDate(time.Now().UTC()))})
 }
 
 func createFSFSConfig(options CreateOptions) string {

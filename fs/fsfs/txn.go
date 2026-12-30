@@ -334,8 +334,9 @@ func (transaction *Transaction) create(ctx context.Context) error {
 		return dirErr
 	}
 	properties := svn.Props{svnprops.Date: []byte(svn.FormatDate(time.Now().UTC()))}
-	var propBuf bytes.Buffer
-	if propErr := hashfile.Write(&propBuf, properties); propErr != nil {
+	propBuf := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(propBuf)
+	if propErr := hashfile.Write(propBuf, properties); propErr != nil {
 		_ = transaction.remove()
 		return propErr
 	}

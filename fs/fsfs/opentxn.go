@@ -115,6 +115,9 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 	}
 	if f.format.Number < legacyTxnFormatCutoff {
 		t.legacyChanges, err = os.Stat(t.path("changes"))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, svn.NewError(svn.ErrFSNoSuchTransaction, fmt.Sprintf("No such transaction '%s'", name))
+		}
 		if err != nil {
 			return nil, fmt.Errorf("identify legacy transaction changes: %w", err)
 		}
@@ -276,7 +279,10 @@ func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 	n.baseNode.CopyRootRev, n.baseNode.CopyRootPath = r.CopyRootRev, r.CopyRootPath
 	n.copyFromRev, n.copyFromPath = r.CopyFromRev, r.CopyFromPath
 	if strings.HasPrefix(r.ID.Copy, "_") {
-		id, err := strconv.ParseInt(r.ID.Copy[1:], 36, 64)
+		if !isLowerBase36(r.ID.Copy[1:]) {
+			return svn.ErrFSCorrupt
+		}
+		id, err := strconv.ParseInt(r.ID.Copy[1:], txnSequenceBase, 64)
 		if err != nil || id < 0 || id == math.MaxInt64 {
 			return svn.ErrFSCorrupt
 		}
@@ -284,8 +290,11 @@ func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 		t.nextCopy = max(t.nextCopy, id+1)
 	}
 	if r.Predecessor == nil {
-		id, err := strconv.ParseInt(strings.TrimPrefix(r.ID.Node, "_"), 36, 64)
-		if !strings.HasPrefix(r.ID.Node, "_") || err != nil || id < 0 || id >= t.nextNode {
+		if !strings.HasPrefix(r.ID.Node, "_") || !isLowerBase36(r.ID.Node[1:]) {
+			return svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.DefaultMessage()+": invalid new node ID "+r.ID.Node)
+		}
+		id, err := strconv.ParseInt(r.ID.Node[1:], txnSequenceBase, 64)
+		if err != nil || id < 0 || id >= t.nextNode {
 			return svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.DefaultMessage()+": invalid new node ID "+r.ID.Node)
 		}
 		n.newNode = true
@@ -298,7 +307,9 @@ func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 		if err != nil {
 			return err
 		}
-		n.properties, err = hashfile.Read(bytes.NewReader(rawProps))
+		var propSrc bytes.Reader
+		propSrc.Reset(rawProps)
+		n.properties, err = hashfile.Read(&propSrc)
 		if err != nil {
 			return err
 		}
@@ -420,6 +431,9 @@ func (t *Transaction) loadIndexes() error {
 	info, err := os.Stat(t.protorevPath())
 	if err != nil {
 		return fmt.Errorf("stat transaction protorevision: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return svn.ErrFSCorrupt
 	}
 	t.protoSize = info.Size()
 	if t.filesystem.format.Addressing == AddressingPhysical {
