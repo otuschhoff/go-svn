@@ -341,3 +341,30 @@ func TestOpenErrorPriorityDeadlineShortCircuitOverflowSliceAndChangeKind(t *test
 		}
 	}
 }
+
+type stubOptimalDirOrderRoot struct {
+	Root
+}
+
+func (*stubOptimalDirOrderRoot) OptimalDirOrder(_ context.Context, _ string, names []string) error {
+	for i, j := 0, len(names)-1; i < j; i, j = i+1, j-1 {
+		names[i], names[j] = names[j], names[i]
+	}
+	return nil
+}
+
+func TestOptimalDirOrderRootCapability(t *testing.T) {
+	t.Parallel()
+	var rootIface Root = &stubOptimalDirOrderRoot{}
+	opt, ok := rootIface.(OptimalDirOrderRoot)
+	if !ok {
+		t.Fatal("expected stubOptimalDirOrderRoot to implement OptimalDirOrderRoot")
+	}
+	names := []string{"alpha", "beta", "gamma"}
+	if err := opt.OptimalDirOrder(t.Context(), "/", names); err != nil {
+		t.Fatal(err)
+	}
+	if names[0] != "gamma" || names[1] != "beta" || names[2] != "alpha" {
+		t.Fatalf("OptimalDirOrder reordered names = %v, want [gamma beta alpha]", names)
+	}
+}

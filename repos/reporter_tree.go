@@ -271,21 +271,13 @@ func (b *Report) optimalOrderNames(ctx context.Context, to string, names []strin
 	if len(names) <= 1 {
 		return names, nil
 	}
-	// libsvn_fs_fs: compare_dir_entries_format7 sorts logical entries by
-	// name; compare_dir_entries_format6 sorts physical entries by location.
-	store, ok := b.repo.fs.(*fsfs.FS)
-	if !ok || store.Format().Addressing == fsfs.AddressingLogical {
-		slices.Sort(names)
+	if opt, ok := b.root.(fs.OptimalDirOrderRoot); ok {
+		if err := opt.OptimalDirOrder(ctx, to, names); err != nil {
+			return nil, fmt.Errorf("sort dir entries: %w", err)
+		}
 		return names, nil
 	}
-	fsRoot, ok := b.root.(*fsfs.Root)
-	if !ok {
-		slices.Sort(names)
-		return names, nil
-	}
-	if err := fsRoot.SortDirEntries(ctx, to, names); err != nil {
-		return nil, fmt.Errorf("sort dir entries: %w", err)
-	}
+	slices.Sort(names)
 	return names, nil
 }
 

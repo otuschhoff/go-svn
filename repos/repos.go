@@ -223,7 +223,7 @@ func (repository *Repository) InstanceID() string {
 	if repository == nil || repository.fs == nil {
 		return ""
 	}
-	if inst, ok := repository.fs.(interface{ InstanceID() string }); ok {
+	if inst, ok := repository.fs.(fs.InstanceIdentifier); ok {
 		return inst.InstanceID()
 	}
 	return ""
@@ -233,8 +233,8 @@ func (repository *Repository) applyLoadUUID(ctx context.Context, uuid string, ac
 	if action == UUIDIgnore || action == UUIDDefault && youngest != 0 {
 		return nil
 	}
-	if filesystem, ok := repository.fs.(*fsfs.FS); ok {
-		return filesystem.SetUUID(ctx, uuid)
+	if setter, ok := repository.fs.(fs.UUIDSetter); ok {
+		return setter.SetUUID(ctx, uuid)
 	}
 	return svn.NewError(svn.ErrFSUnsupportedFormat, "filesystem does not support changing UUID")
 }

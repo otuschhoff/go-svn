@@ -2,8 +2,8 @@
 // filesystem contract ([FS], [Root], [Txn], [TxnRoot]) alongside optional
 // capability interfaces ([TxnOpener], [BatchLocker], [UUIDSetter],
 // [InstanceIdentifier], [Verifier], [FilteredMergeinfoRoot],
-// [InheritedMergeinfoRoot], and [TxnRootInspector]) and the backend opener
-// registry ([RegisterOpener], [Open]).
+// [InheritedMergeinfoRoot], [OptimalDirOrderRoot], and [TxnRootInspector]) and
+// the backend opener registry ([RegisterOpener], [Open]).
 //
 // Backends such as [github.com/otuschhoff/go-svn/fs/fsfs] register an [Opener]
 // during package initialization. Callers that want backend auto-detection
@@ -38,7 +38,8 @@
 //     [UUIDSetter] and [InstanceIdentifier] for repository/instance identity,
 //     [Verifier] for index verification, [FilteredMergeinfoRoot] and
 //     [InheritedMergeinfoRoot] for authz-filtered and inherited mergeinfo
-//     queries, and [TxnRootInspector] for transaction file lengths, checksums,
+//     queries, [OptimalDirOrderRoot] for sequential directory entry ordering,
+//     and [TxnRootInspector] for transaction file lengths, checksums,
 //     and base-node comparisons.
 //   - Domain failures carry [svn.Code] sentinels inspectable via [errors.Is],
 //     including [svn.ErrFSNotFound], [svn.ErrFSAlreadyExists],

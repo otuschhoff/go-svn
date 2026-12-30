@@ -306,6 +306,15 @@ type InheritedMergeinfoRoot interface {
 	MergeinfoForPaths(ctx context.Context, paths []string, inheritance mergeinfo.Inheritance, includeDescendants, adjustInherited bool) (mergeinfo.Catalog, error)
 }
 
+// OptimalDirOrderRoot is implemented by [Root] values that reorder child entry
+// names under path for optimal sequential backend reads (mirroring Apache
+// Subversion's svn_fs_dir_optimal_order: descending revision and ascending
+// physical offset on physical-addressed storage, or lexicographical name order
+// on logical-addressed storage).
+type OptimalDirOrderRoot interface {
+	OptimalDirOrder(ctx context.Context, path string, names []string) error
+}
+
 // TxnRootInspector is implemented by [TxnRoot] values that expose file sizes,
 // stored/streaming checksums, working-resource created revisions, and
 // node-revision identity comparisons without requiring callers to depend on a
