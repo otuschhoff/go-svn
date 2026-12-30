@@ -9,6 +9,8 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const maxVerifyP2LBytes = 256 << 20
+
 // Verify checks FSFS logical indexes and the data they cover in the inclusive
 // range start..end. It checks entire intersecting packs. Physical addressing
 // has no such indexes. This is not a tree, revprop or rep-cache verification.
@@ -71,11 +73,16 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 	if err != nil {
 		return err
 	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	f := h.footer
 	if err = checkMD5(io.NewSectionReader(reader, f.l2pOffset, f.p2lOffset-f.l2pOffset), f.l2pDigest, "L2P"); err != nil {
 		return err
 	}
-	const maxVerifyP2LBytes = 256 << 20
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	p2lLen := f.endOffset - f.p2lOffset
 	if p2lLen < 0 || p2lLen > maxVerifyP2LBytes {
 		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid P2L index section size %d", p2lLen))
@@ -85,6 +92,9 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 		return fmt.Errorf("read P2L section: %w", readErr)
 	}
 	if err = checkMD5Bytes(p2l, f.p2lDigest, "P2L"); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	entries, err := parseP2L(ctx, p2l, f.l2pOffset, first)

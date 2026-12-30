@@ -31,7 +31,7 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 			}
 		}
 	}
-	latest, err := transaction.filesystem.revisionRoot(ctx, youngest)
+	latest, err := transaction.filesystem.revisionRootChecked(ctx, youngest)
 	if err != nil {
 		return err
 	}

@@ -312,6 +312,9 @@ func (t *Transaction) lookupRepCache(ctx context.Context, hash string, propertie
 	if !r.Revision.IsValid() {
 		return repCandidate{}, svn.NewError(svn.ErrFSCorrupt, "checksum "+hash+" in rep-cache is beyond HEAD")
 	}
+	if r.Item < 0 || r.Length < 0 || r.ExpandedSize < 0 {
+		return repCandidate{}, svn.NewError(svn.ErrFSCorrupt, "invalid negative entry in rep-cache for "+hash)
+	}
 	// Any revision <= t.base is guaranteed <= HEAD without re-reading db/current.
 	if r.Revision > t.base {
 		head, headErr := fs.YoungestRevision(ctx)
@@ -330,6 +333,9 @@ func (t *Transaction) lookupRepCache(ctx context.Context, hash string, propertie
 }
 
 func compareRepContents(ctx context.Context, previous, current io.Reader, left int64, hash string) error {
+	if left < 0 {
+		return svn.NewError(svn.ErrFSCorrupt, "negative representation expanded size")
+	}
 	// Compare fulltexts, not just digests: a corrupt cache or a SHA1 collision
 	// must never turn into a noderev pointing at different contents.
 	scratch, _ := repComparePool.Get().(*repCompareScratch)
