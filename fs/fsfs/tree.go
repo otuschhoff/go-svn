@@ -615,9 +615,13 @@ func (root *Root) MergeinfoFiltered(ctx context.Context, nodePath string, descen
 	}
 	result := make(map[string]mergeinfo.Mergeinfo)
 	// Sharded repositories are always created at format >= 3 (in-place upgrades
-	// from format 1/2 preserve LayoutLinear), so every noderev carries accurate
-	// minfo-cnt and minfo-here headers (libsvn_fs_fs/tree.c:3835-3960). Linear
-	// repositories fall back to full scanning so pre-upgrade revisions work too.
+	// from format 1/2 preserve LayoutLinear), where FSFS requires accurate
+	// minfo-cnt and minfo-here headers on every noderev (enforced by Apache
+	// verify.c E160004 and relied on unconditionally by libsvn_fs_fs/tree.c:3835-3960;
+	// because low_level.c omits minfo-cnt when count == 0, zero-mergeinfo trees
+	// have no minfo-cnt header on root and cannot fall back to O(N) full scans
+	// without scanning every node on every merge/log -g query). Linear repositories
+	// fall back to full scanning so pre-upgrade format 1/2 revisions work too.
 	trustCounts := root.filesystem.format.Number >= minMergeinfoFormat && root.filesystem.format.Layout == LayoutSharded
 	if err := root.collectMergeinfoDAG(ctx, cleaned, node, descendants, trustCounts, readable, result, 0); err != nil {
 		return nil, err
@@ -641,6 +645,13 @@ func sortedDirectoryNames(entries map[string]directoryEntry, scratch *[stackSort
 	return names
 }
 
+func validNodeMergeinfoCounts(node NodeRevision) bool {
+	if node.MergeinfoHere && node.MergeinfoCount <= 0 {
+		return false
+	}
+	return node.Kind == svn.NodeDir || node.MergeinfoHere || node.MergeinfoCount <= 0
+}
+
 func (root *Root) collectMergeinfoDAG(
 	ctx context.Context,
 	nodePath string,
@@ -656,8 +667,13 @@ func (root *Root) collectMergeinfoDAG(
 	if depth > maxTxnTreeDepth {
 		return svn.NewError(svn.ErrFSCorrupt, "mergeinfo traversal exceeds maximum directory depth")
 	}
-	if trustCounts && node.MergeinfoCount <= 0 {
-		return nil
+	if trustCounts {
+		if !validNodeMergeinfoCounts(node) {
+			return svn.NewError(svn.ErrFSCorrupt, "inconsistent mergeinfo count in node-revision")
+		}
+		if node.MergeinfoCount <= 0 {
+			return nil
+		}
 	}
 	if node.Properties != nil && (!trustCounts || node.MergeinfoHere) {
 		if propErr := root.collectNodeMergeinfo(ctx, nodePath, node, readable, result); propErr != nil {

@@ -205,8 +205,14 @@ func TestMergeinfoDAGPruningLinearUpgradeFallbackAndTxnFileLengthConformity(t *t
 		t.Fatalf("upgraded linear Mergeinfo(/) = (%v, %v), want branch mergeinfo", upMinfo, err)
 	}
 
-	// 3. Depth guard rejects cyclic/over-deep traversal cleanly with ErrFSCorrupt.
+	// 3. Depth and inconsistent minfo-cnt/minfo-here guards reject corrupt DAGs with ErrFSCorrupt.
 	if dErr := r1.(*Root).collectMergeinfoDAG(ctx, "/", NodeRevision{MergeinfoCount: 1}, true, true, nil, make(map[string]mergeinfo.Mergeinfo), maxTxnTreeDepth+1); !errors.Is(dErr, svn.ErrFSCorrupt) {
 		t.Fatalf("collectMergeinfoDAG(maxTxnTreeDepth+1) = %v, want ErrFSCorrupt", dErr)
+	}
+	if cErr := r1.(*Root).collectMergeinfoDAG(ctx, "/", NodeRevision{Kind: svn.NodeDir, MergeinfoHere: true, MergeinfoCount: 0}, true, true, nil, make(map[string]mergeinfo.Mergeinfo), 0); !errors.Is(cErr, svn.ErrFSCorrupt) {
+		t.Fatalf("collectMergeinfoDAG(MergeinfoHere with count 0) = %v, want ErrFSCorrupt", cErr)
+	}
+	if cErr := r1.(*Root).collectMergeinfoDAG(ctx, "/f", NodeRevision{Kind: svn.NodeFile, MergeinfoHere: false, MergeinfoCount: 1}, true, true, nil, make(map[string]mergeinfo.Mergeinfo), 0); !errors.Is(cErr, svn.ErrFSCorrupt) {
+		t.Fatalf("collectMergeinfoDAG(file without MergeinfoHere but count 1) = %v, want ErrFSCorrupt", cErr)
 	}
 }
