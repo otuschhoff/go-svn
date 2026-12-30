@@ -72,7 +72,7 @@ func (filesystem *FS) writeRepresentation(ctx context.Context, representation *R
 }
 
 func (filesystem *FS) expand(ctx context.Context, rep *Representation, h representationHeader, writer io.Writer) error {
-	stream, err := filesystem.openStream(ctx, h)
+	stream, err := filesystem.openStream(ctx, rep, h)
 	if err != nil {
 		return err
 	}

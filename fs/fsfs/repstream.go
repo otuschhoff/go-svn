@@ -87,22 +87,21 @@ func (fs *FS) openBase(ctx context.Context, rep *Representation) (*baseStream, e
 	if err != nil {
 		return nil, err
 	}
-	var tracker repChainTracker
-	if rep.Revision.IsValid() {
-		if err = tracker.visit(rep); err != nil {
-			_ = h.close()
-			return nil, err
-		}
-	}
-	stream, err := fs.openStreamTracked(ctx, h, &tracker)
+	stream, err := fs.openStream(ctx, rep, h)
 	if err == nil {
 		stream.verify(rep)
 	}
 	return stream, err
 }
 
-func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStream, error) {
+func (fs *FS) openStream(ctx context.Context, rep *Representation, h representationHeader) (*baseStream, error) {
 	var tracker repChainTracker
+	if rep != nil && rep.Revision.IsValid() {
+		if err := tracker.visit(rep); err != nil {
+			_ = h.close()
+			return nil, err
+		}
+	}
 	return fs.openStreamTracked(ctx, h, &tracker)
 }
 

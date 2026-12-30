@@ -109,7 +109,7 @@ func TestFSFSSlice2HardeningAndConformity(t *testing.T) {
 		close:  func() error { return nil },
 		finish: func() error { return nil },
 	}
-	if _, err = f.openStream(canceled, h); !errors.Is(err, context.Canceled) {
+	if _, err = f.openStream(canceled, nil, h); !errors.Is(err, context.Canceled) {
 		t.Fatalf("openStream(canceled) = %v, want context.Canceled", err)
 	}
 }

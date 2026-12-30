@@ -92,6 +92,19 @@ func TestRepChainCycleFutureBaseWalkPredecessorsAndMergeinfoOverflowConformity(t
 		t.Fatalf("openStreamTracked(self-cycle) = (%v, closed=%v), want (ErrFSCorrupt, true)", streamErr, closed)
 	}
 
+	// Reader-level expand() rejects an r1 representation whose first DELTA edge
+	// points forward to an r2 PLAIN base.
+	var dst bytes.Buffer
+	fwdClosed := false
+	fwdErr := fsys.expand(ctx, &Representation{Revision: 1, Item: 3, Length: 10, ExpandedSize: 4}, representationHeader{
+		data:  bytes.NewReader([]byte("SVN\x00")),
+		base:  &Representation{Revision: 2, Item: 3, Length: 4, ExpandedSize: 4},
+		close: func() error { fwdClosed = true; return nil },
+	}, &dst)
+	if !errors.Is(fwdErr, svn.ErrFSCorrupt) || !fwdClosed {
+		t.Fatalf("expand(r1 -> r2 forward base) = (%v, closed=%v), want (ErrFSCorrupt, true)", fwdErr, fwdClosed)
+	}
+
 	// Seed repBases cache with a 2-step cycle (r2/3 -> r1/3 -> r1/3) and verify checkDeltaChain catches it.
 	r2Rep := &Representation{Revision: 2, Item: 3, Length: 20, ExpandedSize: 256}
 	r1Rep := &Representation{Revision: 1, Item: 3, Length: 20, ExpandedSize: 256}

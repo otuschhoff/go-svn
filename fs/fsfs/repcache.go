@@ -386,7 +386,7 @@ func (t *Transaction) repReader(ctx context.Context, c repCandidate) (io.Reader,
 	if err != nil {
 		return nil, nil, err
 	}
-	stream, err := t.filesystem.openStream(ctx, h)
+	stream, err := t.filesystem.openStream(ctx, c.rep, h)
 	if err != nil {
 		return nil, nil, err
 	}
