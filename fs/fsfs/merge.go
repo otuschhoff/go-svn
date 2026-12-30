@@ -3,6 +3,7 @@ package fsfs
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
@@ -51,6 +52,30 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 	return nil
 }
 
+type stagedNodeMerge struct {
+	node       *txnNode
+	latest     *Root
+	latestNode NodeRevision
+	nodePath   string
+	children   map[string]*txnNode
+}
+
+func (s stagedNodeMerge) commit() {
+	if s.children != nil {
+		s.node.children = s.children
+	}
+	if !s.node.newNode {
+		s.node.base, s.node.baseNode, s.node.basePath = s.latest, s.latestNode, s.nodePath
+		// If upstream modified properties on this node (permitted when our txn
+		// modified only text or children), drop any cached pre-merge properties
+		// so subsequent NodeProps calls reload from the merged baseNode.
+		if !s.node.propsModified {
+			s.node.propsReady = false
+			s.node.properties = nil
+		}
+	}
+}
+
 func mergeConflictError(nodePath string) error {
 	return svn.NewError(svn.ErrFSConflict, fmt.Sprintf("Conflict at '%s'", nodePath))
 }
@@ -93,7 +118,21 @@ func conflictPath(changes map[string]fsapi.PathChange, parents map[string]bool, 
 	return ""
 }
 
+// mergeTxnNode stages all directory child-map and base-node updates and applies
+// them only after the entire subtree merge succeeds, so a mid-merge conflict,
+// I/O error, or context cancellation leaves the in-memory tree untouched.
 func mergeTxnNode(ctx context.Context, node *txnNode, latest *Root, latestNode NodeRevision, nodePath string, depth int) error {
+	var staged []stagedNodeMerge
+	if err := stageMergeTxnNode(ctx, node, latest, latestNode, nodePath, depth, &staged); err != nil {
+		return err
+	}
+	for _, s := range staged {
+		s.commit()
+	}
+	return nil
+}
+
+func stageMergeTxnNode(ctx context.Context, node *txnNode, latest *Root, latestNode NodeRevision, nodePath string, depth int, staged *[]stagedNodeMerge) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -103,6 +142,7 @@ func mergeTxnNode(ctx context.Context, node *txnNode, latest *Root, latestNode N
 	if node.kind != latestNode.Kind {
 		return mergeConflictError(nodePath)
 	}
+	var mergedChildren map[string]*txnNode
 	if node.kind == svn.NodeDir {
 		if err := node.loadChildren(ctx); err != nil {
 			return err
@@ -111,20 +151,18 @@ func mergeTxnNode(ctx context.Context, node *txnNode, latest *Root, latestNode N
 		if err != nil {
 			return err
 		}
-		if err := mergeTxnChildren(ctx, node, latest, entries, nodePath, depth); err != nil {
+		mergedChildren, err = mergeTxnChildren(ctx, node, latest, entries, nodePath, depth, staged)
+		if err != nil {
 			return err
 		}
 	}
-	if !node.newNode {
-		node.base, node.baseNode, node.basePath = latest, latestNode, nodePath
-		// If upstream modified properties on this node (permitted when our txn
-		// modified only text or children), drop any cached pre-merge properties
-		// so subsequent NodeProps calls reload from the merged baseNode.
-		if !node.propsModified {
-			node.propsReady = false
-			node.properties = nil
-		}
-	}
+	*staged = append(*staged, stagedNodeMerge{
+		node:       node,
+		latest:     latest,
+		latestNode: latestNode,
+		nodePath:   nodePath,
+		children:   mergedChildren,
+	})
 	return nil
 }
 
@@ -141,51 +179,64 @@ func dirStructureChanged(ancestor, latest map[string]directoryEntry) bool {
 	return false
 }
 
-func mergeTxnChildren(ctx context.Context, node *txnNode, latest *Root, entries map[string]directoryEntry, nodePath string, depth int) error {
+func mergeTxnChildren(
+	ctx context.Context,
+	node *txnNode,
+	latest *Root,
+	entries map[string]directoryEntry,
+	nodePath string,
+	depth int,
+	staged *[]stagedNodeMerge,
+) (map[string]*txnNode, error) {
 	ancestor, err := node.base.directoryEntries(ctx, node.baseNode)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if node.propsModified && dirStructureChanged(ancestor, entries) {
-		return mergeConflictError(nodePath)
+		return nil, mergeConflictError(nodePath)
 	}
-	if err := pruneUpstreamDeletedChildren(node, ancestor, entries, nodePath); err != nil {
-		return err
+	merged := maps.Clone(node.children)
+	if merged == nil {
+		merged = make(map[string]*txnNode, len(entries))
+	}
+	if err := pruneUpstreamDeletedChildren(merged, ancestor, entries, nodePath); err != nil {
+		return nil, err
 	}
 	for name, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
-		if err := applyUpstreamChildEntry(ctx, node, ancestor, latest, name, entry, nodePath, depth); err != nil {
-			return err
+		if err := applyUpstreamChildEntry(ctx, merged, ancestor, latest, name, entry, nodePath, depth, staged); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	return merged, nil
 }
 
-func pruneUpstreamDeletedChildren(node *txnNode, ancestor, entries map[string]directoryEntry, nodePath string) error {
+func pruneUpstreamDeletedChildren(merged map[string]*txnNode, ancestor, entries map[string]directoryEntry, nodePath string) error {
 	for name := range ancestor {
 		if _, exists := entries[name]; exists {
 			continue
 		}
-		child := node.children[name]
+		child := merged[name]
 		if child == nil || child.dirty || child.newNode {
 			return mergeConflictError(path.Join(nodePath, name))
 		}
-		delete(node.children, name)
+		delete(merged, name)
 	}
 	return nil
 }
 
 func applyUpstreamChildEntry(
 	ctx context.Context,
-	node *txnNode,
+	merged map[string]*txnNode,
 	ancestor map[string]directoryEntry,
 	latest *Root,
 	name string,
 	entry directoryEntry,
 	nodePath string,
 	depth int,
+	staged *[]stagedNodeMerge,
 ) error {
 	old, exists := ancestor[name]
 	// tree.c:merge leaves the target alone when the source ID is unchanged.
@@ -194,16 +245,16 @@ func applyUpstreamChildEntry(
 	}
 	childPath := path.Join(nodePath, name)
 	if !exists {
-		if node.children[name] != nil {
+		if merged[name] != nil {
 			return mergeConflictError(childPath)
 		}
-		node.children[name] = newLazyMergedChild(latest, childPath, entry)
+		merged[name] = newLazyMergedChild(latest, childPath, entry)
 		return nil
 	}
-	if child := node.children[name]; child != nil && child.dirty {
-		return mergeModifiedChild(ctx, child, old, entry, latest, childPath, depth+1)
+	if child := merged[name]; child != nil && child.dirty {
+		return mergeModifiedChild(ctx, child, old, entry, latest, childPath, depth+1, staged)
 	}
-	node.children[name] = newLazyMergedChild(latest, childPath, entry)
+	merged[name] = newLazyMergedChild(latest, childPath, entry)
 	return nil
 }
 
@@ -213,7 +264,7 @@ func newLazyMergedChild(latest *Root, childPath string, entry directoryEntry) *t
 	return n
 }
 
-func mergeModifiedChild(ctx context.Context, child *txnNode, old, entry directoryEntry, latest *Root, childPath string, depth int) error {
+func mergeModifiedChild(ctx context.Context, child *txnNode, old, entry directoryEntry, latest *Root, childPath string, depth int, staged *[]stagedNodeMerge) error {
 	if child.newNode || entry.kind != child.kind ||
 		old.id.Node != entry.id.Node || old.id.Copy != entry.id.Copy || child.baseNode.ID.Node != old.id.Node {
 		return mergeConflictError(childPath)
@@ -222,5 +273,5 @@ func mergeModifiedChild(ctx context.Context, child *txnNode, old, entry director
 	if err != nil {
 		return err
 	}
-	return mergeTxnNode(ctx, child, latest, latestChild, childPath, depth)
+	return stageMergeTxnNode(ctx, child, latest, latestChild, childPath, depth, staged)
 }

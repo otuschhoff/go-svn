@@ -1,6 +1,7 @@
 package fsfs
 
 import (
+	"context"
 	"errors"
 	"math"
 	"os"
@@ -252,6 +253,99 @@ func TestMergeApacheFileAndDirStructureConflictConformity(t *testing.T) {
 	if kind, cErr := r11.CheckPath(ctx, "/dir/added.txt"); cErr != nil || kind != svn.NodeFile {
 		t.Fatalf("r11 CheckPath(/dir/added.txt) = (%v, %v), want (NodeFile, nil)", kind, cErr)
 	}
+
+	// 2e. Mid-merge cancellation after upstream both deletes an existing child
+	// (/dir/added.txt) and adds a new child (/dir/new-up.txt) while local txn
+	// adds /dir/local-retry.txt AND modifies a later sibling /zz-sub/leaf.txt
+	// leaves the transaction untouched so a retry Commit with a live ctx succeeds.
+	setupZTxn, err := f.BeginTxn(ctx, 11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	szRoot, err := setupZTxn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = szRoot.MakeDir(ctx, "/zz-sub"); err != nil {
+		t.Fatal(err)
+	}
+	if err = szRoot.MakeFile(ctx, "/zz-sub/leaf.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = setupZTxn.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	retryTxn, err := f.BeginTxn(ctx, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryRoot, err := retryTxn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = retryRoot.MakeFile(ctx, "/dir/local-retry.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = retryRoot.ApplyText(ctx, "/zz-sub/leaf.txt", strings.NewReader("local-z\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	upDelAddTxn, err := f.BeginTxn(ctx, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upDelAddRoot, err := upDelAddTxn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = upDelAddRoot.Delete(ctx, "/dir/added.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = upDelAddRoot.MakeFile(ctx, "/dir/new-up.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = upDelAddRoot.MakeFile(ctx, "/zz-sub/up-sibling.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = upDelAddTxn.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate mergeTxnNode failing/canceling in /zz-sub AFTER /dir's deletions
+	// and additions have already been processed by mergeTxnChildren.
+	latest13, err := f.revisionRootChecked(ctx, 13)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepCtx := &nthErrContext{Context: ctx, failAt: 5}
+	if mErr := mergeTxnNode(stepCtx, retryTxn.(*Transaction).root.node, latest13, latest13.root, "/", 0); !errors.Is(mErr, context.Canceled) {
+		t.Fatalf("canceled mergeTxnNode = %v, want context.Canceled", mErr)
+	}
+	canceledSubCtx, cancelSub := context.WithCancel(ctx)
+	cancelSub()
+	if subErr := mergeTxnNode(canceledSubCtx, retryTxn.(*Transaction).root.node.children["zz-sub"], latest13, latest13.root, "/zz-sub", 1); !errors.Is(subErr, context.Canceled) {
+		t.Fatalf("canceled subdir mergeTxnNode = %v, want context.Canceled", subErr)
+	}
+
+	// Retrying Commit with a live context succeeds without false ErrFSConflict
+	// on /dir/added.txt (deleted upstream) or /dir/new-up.txt (added upstream).
+	rev14, err := retryTxn.Commit(ctx, nil, false)
+	if err != nil || rev14 != 14 {
+		t.Fatalf("retry Commit after canceled merge = (%d, %v), want (14, nil)", rev14, err)
+	}
+	r14, err := f.RevisionRoot(ctx, 14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kind, cErr := r14.CheckPath(ctx, "/dir/added.txt"); cErr != nil || kind != svn.NodeNone {
+		t.Fatalf("r14 /dir/added.txt = (%v, %v), want (NodeNone, nil)", kind, cErr)
+	}
+	for _, present := range []string{"/dir/new-up.txt", "/dir/local-retry.txt", "/zz-sub/up-sibling.txt"} {
+		if kind, cErr := r14.CheckPath(ctx, present); cErr != nil || kind != svn.NodeFile {
+			t.Fatalf("r14 %s = (%v, %v), want (NodeFile, nil)", present, kind, cErr)
+		}
+	}
 	if svnadmin, lookErr := exec.LookPath("svnadmin"); lookErr == nil {
 		if out, vErr := svnCommand(t, svnadmin, "verify", "-q", repoDir).CombinedOutput(); vErr != nil {
 			t.Fatalf("svnadmin verify after merges: %v\n%s", vErr, out)
@@ -390,4 +484,18 @@ func TestFoldChangeOrderingResetReplaceAndTxnSequenceBounds(t *testing.T) {
 	if !errors.Is(metaErr, svn.ErrFSCorrupt) {
 		t.Fatalf("restoreNodeMetadata(copy=%s) = %v, want ErrFSCorrupt", maxMinusOneBase36, metaErr)
 	}
+}
+
+type nthErrContext struct {
+	context.Context //nolint:containedctx // deterministic step-counting cancellation test helper
+	calls           int
+	failAt          int
+}
+
+func (c *nthErrContext) Err() error {
+	c.calls++
+	if c.calls >= c.failAt {
+		return context.Canceled
+	}
+	return c.Context.Err()
 }
