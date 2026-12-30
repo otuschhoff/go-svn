@@ -430,7 +430,9 @@ func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum)
 			return nil, nil, err
 		}
 		// Keep this descriptor through index and payload reads: pack may unlink path.
-		reader, openErr := os.Open(path) //nolint:gosec // repository-internal revision file path
+		// openRevFileFlags includes O_NONBLOCK on Unix so a writerless FIFO cannot
+		// block open(2) before the regular-file check below.
+		reader, openErr := os.OpenFile(path, openRevFileFlags, 0) //nolint:gosec // repository-internal revision file path
 		if openErr != nil {
 			retry, retryErr := filesystem.shouldRetryPackedOpen(revision, minimum, attempt, openErr)
 			if retry {
