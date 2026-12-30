@@ -99,7 +99,7 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 	}
 	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("begin txn: %w", err)
+		return nil, err
 	}
 	if filesystem.config.EnableRepSharing {
 		if _, err := resolveRepCacheDriver(filesystem.repCacheDriver); err != nil {
@@ -131,17 +131,23 @@ func (filesystem *FS) beginSequencedTxn(ctx context.Context, base svn.Revnum) (*
 		if readErr != nil {
 			return fmt.Errorf("read txn-current: %w", readErr)
 		}
-		sequence, parseErr := strconv.ParseInt(string(bytes.Trim(data, " \n\r\t")), txnSequenceBase, 64)
-		if parseErr != nil || sequence < 0 || sequence == math.MaxInt64 {
+		trimmed := bytes.Trim(data, " \n\r\t")
+		if !isLowerBase36Bytes(trimmed) {
 			return svn.NewError(svn.ErrFSCorrupt, "invalid transaction sequence")
 		}
+		seqVal, ok := parseUintBytes(trimmed, txnSequenceBase)
+		if !ok || seqVal >= uint64(math.MaxInt64) {
+			return svn.NewError(svn.ErrFSCorrupt, "invalid transaction sequence")
+		}
+		sequence := int64(seqVal)
 		var next int64
 		var allocErr error
 		transaction, next, allocErr = filesystem.allocateSequencedTxn(ctx, base, sequence)
 		if allocErr != nil {
 			return allocErr
 		}
-		nextSeq := []byte(strconv.FormatInt(next, txnSequenceBase) + "\n")
+		var nextBuf [24]byte
+		nextSeq := append(strconv.AppendInt(nextBuf[:0], next, txnSequenceBase), '\n')
 		// Sync both the staging file and db/ directory (matching Apache
 		// transaction.c:svn_io_write_atomic2 flush_to_disk=TRUE) so power loss
 		// can never reuse a previously returned transaction name; allocateSequencedTxn
@@ -153,6 +159,18 @@ func (filesystem *FS) beginSequencedTxn(ctx context.Context, base svn.Revnum) (*
 		return nil
 	})
 	return transaction, err
+}
+
+func isLowerBase36Bytes(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'z') {
+			return false
+		}
+	}
+	return true
 }
 
 // allocateSequencedTxn creates <base>-<seq>.txn, self-healing past any orphaned
@@ -205,7 +223,7 @@ func (transaction *Transaction) Root(ctx context.Context) (fsapi.TxnRoot, error)
 	}
 	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("txn root: %w", err)
+		return nil, err
 	}
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
@@ -222,14 +240,16 @@ func (transaction *Transaction) Properties(ctx context.Context) (svn.Props, erro
 	}
 	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("txn properties: %w", err)
+		return nil, err
 	}
 	file, err := os.Open(transaction.path("props"))
 	if err != nil {
 		return nil, fmt.Errorf("open txn props: %w", err)
 	}
 	defer func() { _ = file.Close() }()
-	props, err := hashfile.Read(file)
+	reader := acquireRepBufReader(file)
+	defer releaseRepBufReader(reader)
+	props, err := hashfile.Read(reader)
 	if err != nil {
 		return nil, fmt.Errorf("read txn props: %w", err)
 	}
@@ -284,11 +304,12 @@ func (transaction *Transaction) createDirectory(ctx context.Context) error {
 		return nil
 	}
 	// transaction.c:1093: mkdir reserves a decimal suffix, not a base-36 sequence.
+	basePrefix := strconv.FormatInt(int64(transaction.base), 10) + "-"
 	for i := 1; i <= maxLegacyTxnSuffix; i++ {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("create legacy txn directory: %w", err)
+			return err
 		}
-		transaction.name = fmt.Sprintf("%d-%d", transaction.base, i)
+		transaction.name = basePrefix + strconv.Itoa(i)
 		err := os.Mkdir(transaction.directory(), txnDirMode)
 		if errors.Is(err, os.ErrExist) {
 			continue
@@ -459,8 +480,9 @@ func (transaction *Transaction) protoRelative() string {
 }
 
 func writeHashAtomic(name string, properties svn.Props) error {
-	var data bytes.Buffer
-	if err := hashfile.Write(&data, properties); err != nil {
+	data := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(data)
+	if err := hashfile.Write(data, properties); err != nil {
 		return fmt.Errorf("encode hashfile %s: %w", name, err)
 	}
 	return writeFileAtomic(name, data.Bytes(), txnHashFileMode)
@@ -471,6 +493,27 @@ func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	return syncDirectory(filepath.Dir(name))
+}
+
+func openAtomicTempFile(dir string, mode os.FileMode) (*os.File, string, error) {
+	prefix := filepath.Join(dir, ".tmp-")
+	var suffix [16]byte
+	for range maxTxnTempRetries {
+		tmpName := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		f, err := os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode) //nolint:gosec // atomic temp file in repository dir
+		if err == nil {
+			return f, tmpName, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, tmpName, fmt.Errorf("create temp file %s: %w", tmpName, err)
+		}
+	}
+	tmpName := prefix + randomUUID()
+	f, err := os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode) //nolint:gosec // atomic temp file in repository dir
+	if err != nil {
+		return nil, tmpName, fmt.Errorf("create temp file %s: %w", tmpName, err)
+	}
+	return f, tmpName, nil
 }
 
 func replaceFileAtomicWith(name string, data []byte, mode os.FileMode, hooks commitIO) error {
@@ -488,10 +531,9 @@ func replaceFileAtomicWith(name string, data []byte, mode os.FileMode, hooks com
 	if info != nil {
 		mode = txnTempFileMode
 	}
-	temporaryName := filepath.Join(dir, ".tmp-"+randomUUID())
-	temporary, err := os.OpenFile(temporaryName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode) //nolint:gosec // atomic temp file in repository dir
+	temporary, temporaryName, err := openAtomicTempFile(dir, mode)
 	if err != nil {
-		return fmt.Errorf("create temp file %s: %w", temporaryName, err)
+		return err
 	}
 	defer func() { _ = os.Remove(temporaryName) }()
 	_, err = temporary.Write(data)
