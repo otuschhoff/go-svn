@@ -14,16 +14,31 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-type cancelOnOffsetReaderAt struct {
-	file      *os.File
-	triggerAt int64
-	cancel    context.CancelFunc
+type stageTrackingReaderAt struct {
+	file           *os.File
+	l2pOffset      int64
+	p2lOffset      int64
+	endOffset      int64
+	cancelOnL2P2nd bool
+	cancelOnP2L    bool
+	cancel         context.CancelFunc
+	l2pStartReads  int
+	p2lReads       int
 }
 
-func (r *cancelOnOffsetReaderAt) ReadAt(p []byte, off int64) (int, error) {
+func (r *stageTrackingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	n, err := r.file.ReadAt(p, off)
-	if off >= r.triggerAt {
-		r.cancel()
+	if off == r.l2pOffset {
+		r.l2pStartReads++
+		if r.cancelOnL2P2nd && r.l2pStartReads >= 2 {
+			r.cancel()
+		}
+	}
+	if off >= r.p2lOffset && off < r.endOffset {
+		r.p2lReads++
+		if r.cancelOnP2L {
+			r.cancel()
+		}
 	}
 	return n, err
 }
@@ -77,7 +92,9 @@ func TestRepCacheNegativeBoundsVerifyCancelAndMergeYoungestConformity(t *testing
 		t.Fatalf("tx2.Commit = (%d, %v), want (2, nil)", rev2, cErr)
 	}
 
-	// 3. verifyIndexes honors mid-stage context cancellation unwrapped (Tier 1).
+	// 3. verifyIndexes honors mid-stage context cancellation AFTER readHeader
+	// finishes: cancelling during L2P MD5 verification stops before reading P2L,
+	// and cancelling during P2L read stops before parseP2L/readLocations.
 	r0File, err := os.Open(mergeFS.unpackedRevisionPath(0))
 	if err != nil {
 		t.Fatal(err)
@@ -87,17 +104,47 @@ func TestRepCacheNegativeBoundsVerifyCancelAndMergeYoungestConformity(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	cancelCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	vErr := verifyIndexes(cancelCtx, &cancelOnOffsetReaderAt{
-		file:      r0File,
-		triggerAt: 0,
-		cancel:    cancel,
-	}, r0Info.Size(), 0, 1)
-	if vErr != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
-		t.Fatalf("verifyIndexes(canceled mid-stage) = %v, want exact context.Canceled", vErr)
+	hdr, err := readHeader(ctx, r0File, r0Info.Size(), 0, 1)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var _ io.ReaderAt = (*cancelOnOffsetReaderAt)(nil)
+
+	l2pCancelCtx, l2pCancel := context.WithCancel(ctx)
+	defer l2pCancel()
+	l2pTracker := &stageTrackingReaderAt{
+		file:           r0File,
+		l2pOffset:      hdr.footer.l2pOffset,
+		p2lOffset:      hdr.footer.p2lOffset,
+		endOffset:      hdr.footer.endOffset,
+		cancelOnL2P2nd: true,
+		cancel:         l2pCancel,
+	}
+	vErr := verifyIndexes(l2pCancelCtx, l2pTracker, r0Info.Size(), 0, 1)
+	if vErr != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
+		t.Fatalf("verifyIndexes(canceled after L2P MD5) = %v, want exact context.Canceled", vErr)
+	}
+	if l2pTracker.l2pStartReads < 2 || l2pTracker.p2lReads != 0 {
+		t.Fatalf("after-L2P cancel tracker = (l2pReads=%d, p2lReads=%d), want (l2pReads>=2, p2lReads=0)", l2pTracker.l2pStartReads, l2pTracker.p2lReads)
+	}
+
+	p2lCancelCtx, p2lCancel := context.WithCancel(ctx)
+	defer p2lCancel()
+	p2lTracker := &stageTrackingReaderAt{
+		file:        r0File,
+		l2pOffset:   hdr.footer.l2pOffset,
+		p2lOffset:   hdr.footer.p2lOffset,
+		endOffset:   hdr.footer.endOffset,
+		cancelOnP2L: true,
+		cancel:      p2lCancel,
+	}
+	vErr = verifyIndexes(p2lCancelCtx, p2lTracker, r0Info.Size(), 0, 1)
+	if vErr != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
+		t.Fatalf("verifyIndexes(canceled after P2L read) = %v, want exact context.Canceled", vErr)
+	}
+	if p2lTracker.p2lReads == 0 {
+		t.Fatal("expected P2L section read before pre-parseP2L cancellation check")
+	}
+	var _ io.ReaderAt = (*stageTrackingReaderAt)(nil)
 
 	// 4. lookupRepCache rejects corrupt negative offset, size, or expanded_size
 	// columns in rep-cache.db with ErrFSCorrupt.
