@@ -25,8 +25,8 @@ func normalizeSQLiteURIPath(name string) string {
 // their own database/sql driver, and repCacheConnector applies pre/post
 // os.OpenRoot.Lstat + os.SameFile checks around Connect and before BeginTx
 // (see OpenOptions.RepCacheDriver).
-func registerRepCacheTarget(_ *url.URL, driverName, _, _ string, _ os.FileInfo) (string, func(), error) {
-	return "driver:" + driverName, func() {}, nil
+func registerRepCacheTarget(_ *url.URL, driverName, _, _ string, _ os.FileInfo) (string, func() error, error) {
+	return "driver:" + driverName, func() error { return nil }, nil
 }
 
 func migrateWALRepCacheLocked(_ context.Context, _ url.URL, _, _ string, _ os.FileInfo) error {

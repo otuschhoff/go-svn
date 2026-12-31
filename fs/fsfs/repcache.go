@@ -132,10 +132,10 @@ type repCacheConnector struct {
 	dsn       string
 	path      string
 	initMu    *sync.Mutex
-	onCloseFn func()
+	onCloseFn func() error
 }
 
-func newRepCacheConnector(driverName, dsn, path string, initMu *sync.Mutex, onCloseFn func()) (*repCacheConnector, error) {
+func newRepCacheConnector(driverName, dsn, path string, initMu *sync.Mutex, onCloseFn func() error) (*repCacheConnector, error) {
 	probe, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("resolve representation cache driver %q: %w", driverName, err)
@@ -156,15 +156,16 @@ func newRepCacheConnector(driverName, dsn, path string, initMu *sync.Mutex, onCl
 func (c *repCacheConnector) Driver() driver.Driver { return c.drv }
 
 func (c *repCacheConnector) Close() error {
-	if c.onCloseFn != nil {
-		c.onCloseFn()
-	}
+	var closeErr error
 	if closer, ok := c.inner.(io.Closer); ok {
 		if err := closer.Close(); err != nil {
-			return fmt.Errorf("close representation cache connector: %w", err)
+			closeErr = fmt.Errorf("close representation cache connector: %w", err)
 		}
 	}
-	return nil
+	if c.onCloseFn != nil {
+		closeErr = errors.Join(closeErr, c.onCloseFn())
+	}
+	return closeErr
 }
 
 func (c *repCacheConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -335,13 +336,18 @@ func openConfinedRepCacheDB(ctx context.Context, driverName, rawDir string) (*sq
 	}
 	modeEntry, releaseMode, err := acquireRepCacheMode(dbID, modeTag)
 	if err != nil {
-		releaseVFS()
+		_ = releaseVFS()
 		return nil, "", err
 	}
-	releaseAll := sync.OnceFunc(func() {
-		releaseVFS()
-		releaseMode()
-	})
+	var releaseOnce sync.Once
+	var releaseErr error
+	releaseAll := func() error {
+		releaseOnce.Do(func() {
+			releaseErr = releaseVFS()
+			releaseMode()
+		})
+		return releaseErr
+	}
 	// Serialize missing-file creation, WAL->TRUNCATE migration, and descriptor
 	// closes with competing Connect calls per physical <repo>/db so closing a
 	// setup fd can never drop POSIX F_SETLK record locks held by another *FS handle.
@@ -352,12 +358,12 @@ func openConfinedRepCacheDB(ctx context.Context, driverName, rawDir string) (*sq
 	}
 	modeEntry.initMu.Unlock()
 	if ensureErr != nil {
-		releaseAll()
+		_ = releaseAll()
 		return nil, "", ensureErr
 	}
 	conn, err := newRepCacheConnector(driverName, u.String(), path, &modeEntry.initMu, releaseAll)
 	if err != nil {
-		releaseAll()
+		_ = releaseAll()
 		return nil, "", err
 	}
 	db := sql.OpenDB(conn)

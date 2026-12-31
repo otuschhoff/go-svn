@@ -82,9 +82,5 @@ func (l *repCachePosixLocker) CheckReserved() (bool, error) {
 }
 
 func (l *repCachePosixLocker) Close() error {
-	err := l.set(syscall.F_UNLCK, 0, 0)
-	l.v.mu.Lock()
-	l.d.locker = false
-	l.v.mu.Unlock()
-	return errors.Join(err, l.v.releaseMainDB(l.d))
+	return l.v.finishLockerClose(l.d, l.set(syscall.F_UNLCK, 0, 0))
 }

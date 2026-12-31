@@ -199,9 +199,5 @@ func (l *repCacheWinLocker) CheckReserved() (bool, error) {
 }
 
 func (l *repCacheWinLocker) Close() error {
-	err := l.unlockAll()
-	l.v.mu.Lock()
-	l.d.locker = false
-	l.v.mu.Unlock()
-	return errors.Join(err, l.v.releaseMainDB(l.d))
+	return l.v.finishLockerClose(l.d, l.unlockAll())
 }

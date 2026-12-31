@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -713,5 +714,123 @@ func verifyColdInitParentSwap(ctx context.Context, t *testing.T, coldFS *FS, col
 	}
 	if _, statErr := outsideRoot.Lstat("rep-cache.db"); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("outsideDir/rep-cache.db created despite parent db swap: err=%v", statErr)
+	}
+}
+
+func TestRepCacheVFSInUseRetainedAndQuarantinedLockerLifecycle(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	canonDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	dirInfo, err := os.Stat(canonDir)
+	if err != nil {
+		t.Fatalf("Stat(canonDir): %v", err)
+	}
+	dbID := "test-lifecycle-uuid:" + canonDir
+	inst, err := acquireRepoVFS(canonDir, dbID, dirInfo)
+	if err != nil {
+		t.Fatalf("acquireRepoVFS: %v", err)
+	}
+	defer func() { _ = releaseRepoVFS(inst) }()
+
+	// Hold a live SQLite connection on inst.vfsName so vfsHandle.Close() sees an
+	// active vfs.File and returns vfs.ErrInUse when releaseRepoVFS drops regRefs to 0.
+	dbPath := filepath.Join(canonDir, "rep-cache.db")
+	slashPath := filepath.ToSlash(dbPath)
+	if slashPath[0] != '/' {
+		slashPath = "/" + slashPath
+	}
+	u := url.URL{Scheme: "file", Path: slashPath, RawQuery: "vfs=" + inst.vfsName}
+	liveDB, err := sql.Open(defaultSQLiteDriverName, u.String())
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	liveConn, err := liveDB.Conn(ctx)
+	if err != nil {
+		_ = liveDB.Close()
+		t.Fatalf("liveDB.Conn: %v", err)
+	}
+	if _, err = liveConn.ExecContext(ctx, "CREATE TABLE t(x INTEGER)"); err != nil {
+		_ = liveConn.Close()
+		_ = liveDB.Close()
+		t.Fatalf("CREATE TABLE on confined VFS: %v", err)
+	}
+	if closeErr := releaseRepoVFS(inst); !errors.Is(closeErr, vfs.ErrInUse) {
+		_ = liveConn.Close()
+		_ = liveDB.Close()
+		t.Fatalf("releaseRepoVFS with open SQLite conn = %v, want vfs.ErrInUse", closeErr)
+	}
+	reused, err := acquireRepoVFS(canonDir, dbID, dirInfo)
+	if err != nil {
+		_ = liveConn.Close()
+		_ = liveDB.Close()
+		t.Fatalf("acquireRepoVFS after ErrInUse: %v", err)
+	}
+	if reused != inst {
+		_ = liveConn.Close()
+		_ = liveDB.Close()
+		_ = releaseRepoVFS(reused)
+		t.Fatalf("acquireRepoVFS returned %p after ErrInUse, want retained %p", reused, inst)
+	}
+	_ = liveConn.Close()
+	if err = liveDB.Close(); err != nil {
+		t.Fatalf("liveDB.Close: %v", err)
+	}
+
+	// Simulate an unlock failure on Locker.Close() while fsFile still holds a
+	// reference to the shared repCacheHostDB: d must stay quarantined until
+	// fsFile closes, then allow fresh Open + OpenLock once d.f.Close() completes.
+	fsFile, _, err := inst.Open(dbPath, vfs.OpenMainDB|vfs.OpenReadWrite|vfs.OpenCreate)
+	if err != nil {
+		t.Fatalf("inst.Open: %v", err)
+	}
+	inst.mu.Lock()
+	hostDB := inst.dbs[filepath.Clean(dbPath)]
+	if hostDB == nil {
+		inst.mu.Unlock()
+		_ = fsFile.Close()
+		t.Fatal("missing hostDB entry for open vfs.File")
+	}
+	hostDB.refs++
+	hostDB.locker = true
+	inst.mu.Unlock()
+
+	simErr := errors.New("simulated unlock failure")
+	if err = inst.finishLockerClose(hostDB, simErr); !errors.Is(err, simErr) {
+		_ = fsFile.Close()
+		t.Fatalf("finishLockerClose = %v, want simulated unlock failure", err)
+	}
+	if _, err = inst.OpenLock(dbPath); err == nil {
+		_ = fsFile.Close()
+		t.Fatal("OpenLock succeeded on quarantined repCacheHostDB")
+	}
+	if _, _, err = inst.Open(dbPath, vfs.OpenMainDB|vfs.OpenReadWrite); err == nil {
+		_ = fsFile.Close()
+		t.Fatal("Open succeeded while repCacheHostDB was quarantined")
+	}
+	if err = fsFile.Close(); err != nil {
+		t.Fatalf("fsFile.Close: %v", err)
+	}
+
+	freshFile, _, err := inst.Open(dbPath, vfs.OpenMainDB|vfs.OpenReadWrite)
+	if err != nil {
+		t.Fatalf("Open after quarantined descriptor closed: %v", err)
+	}
+	locker, err := inst.OpenLock(dbPath)
+	if err != nil {
+		_ = freshFile.Close()
+		t.Fatalf("OpenLock after quarantined descriptor closed: %v", err)
+	}
+	if err = locker.Close(); err != nil {
+		_ = freshFile.Close()
+		t.Fatalf("locker.Close: %v", err)
+	}
+	if err = freshFile.Close(); err != nil {
+		t.Fatalf("freshFile.Close: %v", err)
+	}
+	if err = releaseRepoVFS(reused); err != nil {
+		t.Fatalf("final releaseRepoVFS: %v", err)
 	}
 }

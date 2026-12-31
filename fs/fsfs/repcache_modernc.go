@@ -49,16 +49,22 @@ func activeRepCacheVFSForRepo(canonDir string) *repCacheRootVFS {
 // connections so a crafted super-journal in repository A cannot reference
 // repository B's db directory; custom database/sql drivers accept only plain
 // file: URIs without modernc's ?vfs= parameter (see OpenOptions.RepCacheDriver).
-func registerRepCacheTarget(u *url.URL, driverName, canonDir, dbID string, dirInfo os.FileInfo) (string, func(), error) {
+func registerRepCacheTarget(u *url.URL, driverName, canonDir, dbID string, dirInfo os.FileInfo) (string, func() error, error) {
 	if driverName != defaultSQLiteDriverName {
-		return "driver:" + driverName, func() {}, nil
+		return "driver:" + driverName, func() error { return nil }, nil
 	}
 	inst, err := acquireRepoVFS(canonDir, dbID, dirInfo)
 	if err != nil {
-		return "", func() {}, err
+		return "", func() error { return nil }, err
 	}
 	u.RawQuery = "vfs=" + inst.vfsName
-	return "vfs:modernc", sync.OnceFunc(func() { releaseRepoVFS(inst) }), nil
+	var once sync.Once
+	var relErr error
+	release := func() error {
+		once.Do(func() { relErr = releaseRepoVFS(inst) })
+		return relErr
+	}
+	return "vfs:modernc", release, nil
 }
 
 // hasWALRepCacheLocked inspects rep-cache.db's 20-byte SQLite header and -wal
@@ -145,7 +151,7 @@ func acquireRepoVFS(canonDir, dbID string, dirInfo os.FileInfo) (*repCacheRootVF
 		return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache db directory replaced while in use")
 	}
 	if existing := repCacheVFSByDBID[dbID]; existing != nil {
-		if !os.SameFile(existing.dirInfo, dirInfo) {
+		if existing.canonDir != canonDir || !os.SameFile(existing.dirInfo, dirInfo) {
 			return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache db directory identity changed while in use")
 		}
 		existing.regRefs++
@@ -170,23 +176,29 @@ func acquireRepoVFS(canonDir, dbID string, dirInfo os.FileInfo) (*repCacheRootVF
 	return inst, nil
 }
 
-func releaseRepoVFS(inst *repCacheRootVFS) {
-	var toClose *vfs.FS
+func releaseRepoVFS(inst *repCacheRootVFS) error {
 	repCacheVFSRegistryMu.Lock()
-	inst.regRefs--
-	if inst.regRefs <= 0 {
-		if repCacheVFSByDBID[inst.dbID] == inst {
-			delete(repCacheVFSByDBID, inst.dbID)
-		}
-		if repCacheVFSByPath[inst.canonDir] == inst {
-			delete(repCacheVFSByPath, inst.canonDir)
-		}
-		toClose = inst.vfsHandle
+	defer repCacheVFSRegistryMu.Unlock()
+	if inst.regRefs > 0 {
+		inst.regRefs--
 	}
-	repCacheVFSRegistryMu.Unlock()
-	if toClose != nil {
-		_ = toClose.Close()
+	if inst.regRefs > 0 {
+		return nil
 	}
+	// Close the VFS before removing registry entries; if an open SQLite handle
+	// causes vfs.FS.Close to return vfs.ErrInUse, retain inst in both maps so
+	// subsequent opens reuse the same VFS and lockState rather than registering
+	// a second conflicting VFS for the repository.
+	if err := inst.vfsHandle.Close(); err != nil {
+		return fmt.Errorf("close rep-cache SQLite VFS %s: %w", inst.vfsName, err)
+	}
+	if repCacheVFSByDBID[inst.dbID] == inst {
+		delete(repCacheVFSByDBID, inst.dbID)
+	}
+	if repCacheVFSByPath[inst.canonDir] == inst {
+		delete(repCacheVFSByPath, inst.canonDir)
+	}
+	return nil
 }
 
 func validRepCacheFileBase(base string) bool {
@@ -214,10 +226,11 @@ func splitConfinedRepCachePath(name string) (string, string, error) {
 }
 
 type repCacheHostDB struct {
-	name   string
-	f      *os.File
-	refs   int
-	locker bool
+	name        string
+	f           *os.File
+	refs        int
+	locker      bool
+	quarantined bool
 }
 
 type repCacheRootVFS struct {
@@ -274,7 +287,7 @@ func (v *repCacheRootVFS) openInRepCacheRoot(dir, base string, flag int) (*os.Fi
 		return nil, err
 	}
 	defer func() { _ = dbRoot.Close() }()
-	perm := os.FileMode(txnHashFileMode)
+	perm := os.FileMode(txnTempFileMode)
 	if cur, curErr := dbRoot.Stat("current"); curErr == nil {
 		perm = cur.Mode().Perm()
 	}
@@ -328,22 +341,26 @@ func verifyOpenedRepCacheHandle(f *os.File, base string, lstatInfo os.FileInfo) 
 	return f, nil
 }
 
-// acquireMainDB serializes initial descriptor creation per cleanName via
-// v.opening so concurrent first opens never open and close a duplicate
-// descriptor while POSIX process-owned F_SETLK locks are active.
+// acquireMainDB serializes initial descriptor creation and final descriptor
+// close per cleanName via v.opening so concurrent opens never open or close a
+// duplicate descriptor while POSIX process-owned F_SETLK locks are active.
 func (v *repCacheRootVFS) acquireMainDB(cleanName, dir, base string, create bool) (*repCacheHostDB, error) {
 	v.mu.Lock()
 	for {
-		if existing := v.dbs[cleanName]; existing != nil {
-			existing.refs++
-			v.mu.Unlock()
-			return existing, nil
-		}
 		if waitCh := v.opening[cleanName]; waitCh != nil {
 			v.mu.Unlock()
 			<-waitCh
 			v.mu.Lock()
 			continue
+		}
+		if existing := v.dbs[cleanName]; existing != nil {
+			if existing.quarantined {
+				v.mu.Unlock()
+				return nil, errors.New("rep-cache database lock state is quarantined pending descriptor close")
+			}
+			existing.refs++
+			v.mu.Unlock()
+			return existing, nil
 		}
 		waitCh := make(chan struct{})
 		v.opening[cleanName] = waitCh
@@ -377,12 +394,38 @@ func (v *repCacheRootVFS) releaseMainDB(d *repCacheHostDB) error {
 		v.mu.Unlock()
 		return nil
 	}
+	// Block concurrent acquireMainDB callers via v.opening until d.f.Close()
+	// completes so closing the retiring descriptor cannot release POSIX F_SETLK
+	// locks placed on a newly opened descriptor for the same database.
+	closeCh := make(chan struct{})
+	v.opening[d.name] = closeCh
 	delete(v.dbs, d.name)
 	v.mu.Unlock()
-	if err := d.f.Close(); err != nil {
-		return fmt.Errorf("close rep-cache handle: %w", err)
+
+	closeErr := d.f.Close()
+
+	v.mu.Lock()
+	delete(v.opening, d.name)
+	close(closeCh)
+	v.mu.Unlock()
+
+	if closeErr != nil {
+		return fmt.Errorf("close rep-cache handle: %w", closeErr)
 	}
 	return nil
+}
+
+func (v *repCacheRootVFS) finishLockerClose(d *repCacheHostDB, unlockErr error) error {
+	v.mu.Lock()
+	if unlockErr != nil {
+		// Leave d.locker = true and quarantine d until all references release and
+		// d.f.Close() clears OS locks at the kernel level (see vfs.Locker contract).
+		d.quarantined = true
+	} else {
+		d.locker = false
+	}
+	v.mu.Unlock()
+	return errors.Join(unlockErr, v.releaseMainDB(d))
 }
 
 //nolint:ireturn // required by modernc.org/sqlite/vfs.VFS
@@ -491,10 +534,9 @@ func (v *repCacheRootVFS) OpenLock(name string) (vfs.Locker, error) {
 		return nil, err
 	}
 	v.mu.Lock()
-	if d.locker {
-		d.refs--
+	if d.locker || d.quarantined {
 		v.mu.Unlock()
-		return nil, errors.New("rep-cache database lock already open in this VFS")
+		return nil, errors.Join(errors.New("rep-cache database lock already open in this VFS"), v.releaseMainDB(d))
 	}
 	d.locker = true
 	v.mu.Unlock()
