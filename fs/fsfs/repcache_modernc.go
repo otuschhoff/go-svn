@@ -81,10 +81,25 @@ func registerRepCacheTarget(u *url.URL, driverName, canonDir, dbID string, dirIn
 		return "", func() error { return nil }, err
 	}
 	u.RawQuery = "vfs=" + inst.vfsName
-	var once sync.Once
-	var relErr error
+	var relMu sync.Mutex
+	decremented := false
+	closed := false
 	release := func() error {
-		once.Do(func() { relErr = releaseRepoVFS(inst) })
+		relMu.Lock()
+		defer relMu.Unlock()
+		if closed {
+			return nil
+		}
+		var relErr error
+		if !decremented {
+			decremented = true
+			relErr = releaseRepoVFS(inst)
+		} else {
+			relErr = retryCloseIdleRepoVFS(inst)
+		}
+		if relErr == nil {
+			closed = true
+		}
 		return relErr
 	}
 	return "vfs:modernc", release, nil
@@ -175,51 +190,83 @@ func migrateWALRepCacheLocked(ctx context.Context, baseURL url.URL, driverName, 
 }
 
 func acquireRepoVFS(canonDir, dbID string, dirInfo os.FileInfo) (*repCacheRootVFS, error) {
+	// Pin the "vfs:modernc" mode reservation (and its initMu) for the full
+	// registered lifetime of inst, including when releaseRepoVFS retains inst
+	// at regRefs == 0 on vfs.ErrInUse. Acquire outside repCacheVFSRegistryMu so
+	// repCacheModeMu and repCacheVFSRegistryMu never nest.
+	_, unpinMode, err := acquireRepCacheMode(dbID, "vfs:modernc")
+	if err != nil {
+		return nil, err
+	}
 	repCacheVFSRegistryMu.Lock()
-	defer repCacheVFSRegistryMu.Unlock()
 	if byPath := repCacheVFSByPath[canonDir]; byPath != nil && !os.SameFile(byPath.dirInfo, dirInfo) {
+		repCacheVFSRegistryMu.Unlock()
+		unpinMode()
 		return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache db directory replaced while in use")
 	}
 	if existing := repCacheVFSByDBID[dbID]; existing != nil {
 		if existing.canonDir != canonDir || !os.SameFile(existing.dirInfo, dirInfo) {
+			repCacheVFSRegistryMu.Unlock()
+			unpinMode()
 			return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache db directory identity changed while in use")
 		}
 		existing.regRefs++
+		repCacheVFSRegistryMu.Unlock()
+		unpinMode()
 		return existing, nil
 	}
 	inst := &repCacheRootVFS{
-		canonDir: canonDir,
-		dbID:     dbID,
-		dirInfo:  dirInfo,
-		regRefs:  1,
-		dbs:      make(map[string]*repCacheHostDB),
-		opening:  make(map[string]chan struct{}),
+		canonDir:          canonDir,
+		dbID:              dbID,
+		dirInfo:           dirInfo,
+		regRefs:           1,
+		releasePinnedMode: unpinMode,
+		dbs:               make(map[string]*repCacheHostDB),
+		opening:           make(map[string]chan struct{}),
 	}
 	vfsName, vfsHandle, err := vfs.Register(inst)
 	if err != nil {
+		repCacheVFSRegistryMu.Unlock()
+		unpinMode()
 		return nil, fmt.Errorf("register confined rep-cache SQLite VFS: %w", err)
 	}
 	inst.vfsName = vfsName
 	inst.vfsHandle = vfsHandle
 	repCacheVFSByDBID[dbID] = inst
 	repCacheVFSByPath[canonDir] = inst
+	repCacheVFSRegistryMu.Unlock()
 	return inst, nil
 }
 
 func releaseRepoVFS(inst *repCacheRootVFS) error {
 	repCacheVFSRegistryMu.Lock()
-	defer repCacheVFSRegistryMu.Unlock()
 	if inst.regRefs > 0 {
 		inst.regRefs--
 	}
 	if inst.regRefs > 0 {
+		repCacheVFSRegistryMu.Unlock()
 		return nil
 	}
-	// Close the VFS before removing registry entries; if an open SQLite handle
-	// causes vfs.FS.Close to return vfs.ErrInUse, retain inst in both maps so
-	// subsequent opens reuse the same VFS and lockState rather than registering
-	// a second conflicting VFS for the repository.
+	return closeIdleRepoVFSLocked(inst)
+}
+
+func retryCloseIdleRepoVFS(inst *repCacheRootVFS) error {
+	repCacheVFSRegistryMu.Lock()
+	if inst.regRefs > 0 || repCacheVFSByDBID[inst.dbID] != inst {
+		repCacheVFSRegistryMu.Unlock()
+		return nil
+	}
+	return closeIdleRepoVFSLocked(inst)
+}
+
+// closeIdleRepoVFSLocked requires repCacheVFSRegistryMu held and always unlocks it.
+func closeIdleRepoVFSLocked(inst *repCacheRootVFS) error {
+	// Close the VFS before removing registry entries or unpinning mode; if an
+	// open SQLite handle causes vfs.FS.Close to return vfs.ErrInUse, retain
+	// inst and its "vfs:modernc" mode reservation so custom-driver opens stay
+	// blocked and built-in opens reuse the same VFS and initMu.
 	if err := inst.vfsHandle.Close(); err != nil {
+		repCacheVFSRegistryMu.Unlock()
 		return fmt.Errorf("close rep-cache SQLite VFS %s: %w", inst.vfsName, err)
 	}
 	if repCacheVFSByDBID[inst.dbID] == inst {
@@ -227,6 +274,12 @@ func releaseRepoVFS(inst *repCacheRootVFS) error {
 	}
 	if repCacheVFSByPath[inst.canonDir] == inst {
 		delete(repCacheVFSByPath, inst.canonDir)
+	}
+	unpinMode := inst.releasePinnedMode
+	inst.releasePinnedMode = nil
+	repCacheVFSRegistryMu.Unlock()
+	if unpinMode != nil {
+		unpinMode()
 	}
 	return nil
 }
@@ -264,12 +317,13 @@ type repCacheHostDB struct {
 }
 
 type repCacheRootVFS struct {
-	canonDir  string
-	dbID      string
-	dirInfo   os.FileInfo
-	vfsName   string
-	vfsHandle *vfs.FS
-	regRefs   int
+	canonDir          string
+	dbID              string
+	dirInfo           os.FileInfo
+	vfsName           string
+	vfsHandle         *vfs.FS
+	regRefs           int
+	releasePinnedMode func()
 
 	mu      sync.Mutex
 	dbs     map[string]*repCacheHostDB

@@ -758,10 +758,35 @@ func TestRepCacheVFSInUseRetainedAndQuarantinedLockerLifecycle(t *testing.T) {
 		_ = liveDB.Close()
 		t.Fatalf("CREATE TABLE on confined VFS: %v", err)
 	}
+	initialMode, releaseInitialMode, err := acquireRepCacheMode(dbID, "vfs:modernc")
+	if err != nil {
+		t.Fatalf("acquireRepCacheMode(initial): %v", err)
+	}
+	releaseInitialMode()
+
 	if closeErr := releaseRepoVFS(inst); !errors.Is(closeErr, vfs.ErrInUse) {
 		_ = liveConn.Close()
 		_ = liveDB.Close()
 		t.Fatalf("releaseRepoVFS with open SQLite conn = %v, want vfs.ErrInUse", closeErr)
+	}
+	// While inst remains retained at regRefs == 0 on vfs.ErrInUse, a custom
+	// driver must still be blocked and built-in opens must share initialMode.initMu.
+	if _, _, modeErr := acquireRepCacheMode(dbID, "driver:custom"); !errors.Is(modeErr, svn.ErrSQLiteError) {
+		_ = liveConn.Close()
+		_ = liveDB.Close()
+		t.Fatalf("acquireRepCacheMode(custom) during retained VFS = %v, want ErrSQLiteError", modeErr)
+	}
+	reusedMode, releaseReusedMode, err := acquireRepCacheMode(dbID, "vfs:modernc")
+	if err != nil {
+		_ = liveConn.Close()
+		_ = liveDB.Close()
+		t.Fatalf("acquireRepCacheMode(reused): %v", err)
+	}
+	releaseReusedMode()
+	if reusedMode != initialMode {
+		_ = liveConn.Close()
+		_ = liveDB.Close()
+		t.Fatalf("acquireRepCacheMode after ErrInUse returned %p, want retained %p", reusedMode, initialMode)
 	}
 	reused, err := acquireRepoVFS(canonDir, dbID, dirInfo)
 	if err != nil {
@@ -839,6 +864,11 @@ func TestRepCacheVFSInUseRetainedAndQuarantinedLockerLifecycle(t *testing.T) {
 	if err = releaseRepoVFS(reused); err != nil {
 		t.Fatalf("final releaseRepoVFS: %v", err)
 	}
+	_, releaseCustomMode, err := acquireRepCacheMode(dbID, "driver:custom")
+	if err != nil {
+		t.Fatalf("acquireRepCacheMode(custom) after VFS fully closed: %v", err)
+	}
+	releaseCustomMode()
 }
 
 func TestRepCacheVFSOpenExclusiveRejectsExistingFiles(t *testing.T) {

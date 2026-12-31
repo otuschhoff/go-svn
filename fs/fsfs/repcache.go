@@ -339,14 +339,11 @@ func openConfinedRepCacheDB(ctx context.Context, driverName, rawDir string) (*sq
 		_ = releaseVFS()
 		return nil, "", err
 	}
-	var releaseOnce sync.Once
-	var releaseErr error
+	releaseCallerMode := sync.OnceFunc(releaseMode)
 	releaseAll := func() error {
-		releaseOnce.Do(func() {
-			releaseErr = releaseVFS()
-			releaseMode()
-		})
-		return releaseErr
+		relErr := releaseVFS()
+		releaseCallerMode()
+		return relErr
 	}
 	// Serialize missing-file creation, WAL->TRUNCATE migration, and descriptor
 	// closes with competing Connect calls per physical <repo>/db so closing a
