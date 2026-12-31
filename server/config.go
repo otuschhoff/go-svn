@@ -616,11 +616,10 @@ func loadInRepoAuthzFile(ctx context.Context, repo *repos.Repository, revision s
 // validRepoRelpath validates an FSFS repository-relative path (after "^/").
 // FSFS uses '/' separators exclusively and treats backslashes and drive-like
 // prefixes (e.g. "C:policy", `policy\..\rules`) as literal filename characters.
+// Leading, trailing, and empty '/' segments yield part == "" in SplitSeq and
+// are rejected alongside "." and "..".
 func validRepoRelpath(name string) bool {
 	if name == "" || !utf8.ValidString(name) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
-		return false
-	}
-	if strings.HasPrefix(name, "/") {
 		return false
 	}
 	for part := range strings.SplitSeq(name, "/") {
