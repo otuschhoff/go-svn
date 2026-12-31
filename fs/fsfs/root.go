@@ -269,7 +269,8 @@ func (root *Root) StoredFileInfo(ctx context.Context, nodePath string) (*svn.Che
 		return nil, nil, 0, false, svn.NewError(svn.ErrFSNotFile, nodePath+" is not a file")
 	}
 	if node.Text == nil {
-		md5Empty, sha1Empty := svn.EmptyMD5, svn.EmptySHA1
+		md5Empty := svn.Sum(svn.ChecksumMD5, nil)
+		sha1Empty := svn.Sum(svn.ChecksumSHA1, nil)
 		return &md5Empty, &sha1Empty, 0, true, nil
 	}
 	if !hasKnownDigest(node.Text.MD5) || !hasKnownDigest(node.Text.SHA1) {

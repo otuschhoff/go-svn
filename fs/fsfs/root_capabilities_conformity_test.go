@@ -153,6 +153,13 @@ func TestRootCopiedFromCompareNodeAndStoredFileInfoConformity(t *testing.T) {
 	if err != nil || !complete || size != 0 || md5Sum == nil || sha1Sum == nil || !bytes.Equal(md5Sum.Digest, svn.EmptyMD5.Digest) || !bytes.Equal(sha1Sum.Digest, svn.EmptySHA1.Digest) {
 		t.Fatalf("StoredFileInfo(/empty.txt) = (%v, %v, %d, %v, %v)", md5Sum, sha1Sum, size, complete, err)
 	}
+	// Mutating returned empty-file digest slices must never alias svn.EmptyMD5 / svn.EmptySHA1.
+	md5Sum.Digest[0] ^= 0xff
+	sha1Sum.Digest[0] ^= 0xff
+	md5Again, sha1Again, _, _, err := r1.StoredFileInfo(ctx, "/empty.txt")
+	if err != nil || md5Again.Digest[0] == md5Sum.Digest[0] || sha1Again.Digest[0] == sha1Sum.Digest[0] {
+		t.Fatalf("StoredFileInfo(/empty.txt) aliased global empty digest backing array: (%v, %v, %v)", md5Again, sha1Again, err)
+	}
 	md5Sum, sha1Sum, size, complete, err = r1.StoredFileInfo(ctx, "/src.txt")
 	if err != nil || !complete || size != 8 || md5Sum == nil || sha1Sum == nil {
 		t.Fatalf("StoredFileInfo(/src.txt) = (%v, %v, %d, %v, %v)", md5Sum, sha1Sum, size, complete, err)
