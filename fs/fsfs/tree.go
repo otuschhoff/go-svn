@@ -734,6 +734,21 @@ func openOriginTempInRoot(dbRoot *os.Root, originsName string, mode os.FileMode)
 	return f, tmpRel, nil
 }
 
+func renameOriginInRootWithRetry(dbRoot *os.Root, tmpRel, relShard string) error {
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		err := dbRoot.Rename(tmpRel, relShard)
+		if err == nil {
+			return nil
+		}
+		if !shouldRetryConfinedOpen(err, retries) {
+			return fmt.Errorf("publish node-origins %s: %w", relShard, err)
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, winMetadataMaxDelay)
+	}
+}
+
 func writeNodeOriginAtomicInRoot(dbRoot *os.Root, originsName, relShard string, values svn.Props) error {
 	buf := acquireTxnScratchBuf()
 	defer releaseTxnScratchBuf(buf)
@@ -748,11 +763,16 @@ func writeNodeOriginAtomicInRoot(dbRoot *os.Root, originsName, relShard string, 
 		if !dstInfo.Mode().IsRegular() {
 			return svn.NewError(svn.ErrFSCorrupt, "node-origins file is not a regular file")
 		}
-		if dstInfo.Mode().Perm()&0o200 == 0 {
-			_ = dbRoot.Chmod(relShard, dstInfo.Mode().Perm()|0o200)
+		mode = dstInfo.Mode().Perm()
+		if mode&0o200 == 0 {
+			_ = dbRoot.Chmod(relShard, mode|0o200)
 		}
 	}
-	tmp, tmpRel, err := openOriginTempInRoot(dbRoot, originsName, mode)
+	openMode := mode
+	if openMode&0o200 == 0 {
+		openMode |= 0o200
+	}
+	tmp, tmpRel, err := openOriginTempInRoot(dbRoot, originsName, openMode)
 	if err != nil {
 		return err
 	}
@@ -774,9 +794,9 @@ func writeNodeOriginAtomicInRoot(dbRoot *os.Root, originsName, relShard string, 
 		_ = dbRoot.Remove(tmpRel)
 		return fmt.Errorf("close node-origins temp file %s: %w", tmpRel, closeErr)
 	}
-	if renameErr := dbRoot.Rename(tmpRel, relShard); renameErr != nil {
+	if renameErr := renameOriginInRootWithRetry(dbRoot, tmpRel, relShard); renameErr != nil {
 		_ = dbRoot.Remove(tmpRel)
-		return fmt.Errorf("publish node-origins %s: %w", relShard, renameErr)
+		return renameErr
 	}
 	return nil
 }

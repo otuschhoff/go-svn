@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -303,6 +304,39 @@ func TestNodeOriginsConfinementAndRevisionRootCreatedPathValidation(t *testing.T
 	t.Cleanup(func() { testutil.Close(t, reopened) })
 	if _, err = reopened.RevisionRoot(ctx, 0); !errors.Is(err, svn.ErrFSCorrupt) {
 		t.Fatalf("RevisionRoot(cpath=/x) = %v, want ErrFSCorrupt", err)
+	}
+
+	// 3. Updating an existing 0o600 node-origins shard preserves 0o600 even when db/current is 0o644.
+	if runtime.GOOS == "windows" {
+		return
+	}
+	permDir := filepath.Join(t.TempDir(), "perm-db")
+	if err = os.MkdirAll(filepath.Join(permDir, "node-origins"), 0o750); err != nil {
+		t.Fatalf("MkdirAll(perm-db): %v", err)
+	}
+	permRoot, pErr := os.OpenRoot(permDir)
+	if pErr != nil {
+		t.Fatalf("OpenRoot(permDir): %v", pErr)
+	}
+	if err = permRoot.WriteFile("current", []byte("1\n"), 0o644); err != nil {
+		_ = permRoot.Close()
+		t.Fatalf("WriteFile(current): %v", err)
+	}
+	if err = permRoot.WriteFile(filepath.Join("node-origins", "0"), []byte("END\n"), 0o600); err != nil {
+		_ = permRoot.Close()
+		t.Fatalf("WriteFile(node-origins/0): %v", err)
+	}
+	_ = permRoot.Close()
+	shardFile := filepath.Join(permDir, "node-origins", "0")
+	if err = os.Chmod(shardFile, 0o600); err != nil {
+		t.Fatalf("Chmod(0600): %v", err)
+	}
+	if err = persistNodeOriginToFile(shardFile, "1", "1.0.r1/10"); err != nil {
+		t.Fatalf("persistNodeOriginToFile(0600 shard): %v", err)
+	}
+	st, err := os.Stat(shardFile)
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("updated shard mode = %o (err=%v), want 0600", st.Mode().Perm(), err)
 	}
 }
 
