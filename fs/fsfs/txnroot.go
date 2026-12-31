@@ -894,6 +894,9 @@ func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*
 }
 
 func (root *TxnRoot) lookupWithAncestors(ctx context.Context, nodePath string, needAncestors bool) (*txnNode, []*txnNode, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if err := root.transaction.checkFresh(); err != nil {
 		return nil, nil, err
 	}

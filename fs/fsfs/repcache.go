@@ -34,34 +34,65 @@ var repComparePool = sync.Pool{
 	New: func() any { return new(repCompareScratch) },
 }
 
-func ensureRepCacheFile(dir, path string) error {
-	if info, statErr := os.Stat(path); statErr == nil {
-		if !info.Mode().IsRegular() {
-			return svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is not a regular file")
-		}
-		return nil
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("stat rep-cache.db: %w", statErr)
+func checkRegularRepCacheInRoot(targetRoot *os.Root, relName string) (bool, error) {
+	info, err := targetRoot.Lstat(relName)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	current, err := os.Stat(filepath.Join(dir, "current"))
 	if err != nil {
-		return fmt.Errorf("stat current: %w", err)
+		return false, fmt.Errorf("stat rep-cache.db: %w", err)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, current.Mode().Perm()) //nolint:gosec // repository-internal rep-cache.db path
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false, svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is not a regular file")
+	}
+	return true, nil
+}
+
+func readCurrentPermInRoot(dir string) (os.FileMode, error) {
+	dbRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, fmt.Errorf("open repository db root: %w", err)
+	}
+	current, statErr := dbRoot.Stat("current")
+	_ = dbRoot.Close()
+	if statErr != nil {
+		return 0, fmt.Errorf("stat current: %w", statErr)
+	}
+	return current.Mode().Perm(), nil
+}
+
+func ensureRepCacheFile(dir, path string) error {
+	cleanPath := filepath.Clean(path)
+	targetRoot, err := os.OpenRoot(filepath.Dir(cleanPath))
+	if err != nil {
+		return fmt.Errorf("open rep-cache parent root: %w", err)
+	}
+	defer func() { _ = targetRoot.Close() }()
+	relName := filepath.Base(cleanPath)
+	exists, err := checkRegularRepCacheInRoot(targetRoot, relName)
+	if err != nil || exists {
+		return err
+	}
+	perm, err := readCurrentPermInRoot(dir)
+	if err != nil {
+		return err
+	}
+	f, err := targetRoot.OpenFile(relName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 	if errors.Is(err, os.ErrExist) {
-		return nil
+		_, checkErr := checkRegularRepCacheInRoot(targetRoot, relName)
+		return checkErr
 	}
 	if err != nil {
 		return fmt.Errorf("create rep-cache.db: %w", err)
 	}
-	chmodErr := f.Chmod(current.Mode().Perm())
+	chmodErr := f.Chmod(perm)
 	closeErr := f.Close()
 	if chmodErr != nil {
-		_ = os.Remove(path)
+		_ = targetRoot.Remove(relName)
 		return fmt.Errorf("chmod rep-cache.db: %w", chmodErr)
 	}
 	if closeErr != nil {
-		_ = os.Remove(path)
+		_ = targetRoot.Remove(relName)
 		return fmt.Errorf("close rep-cache.db: %w", closeErr)
 	}
 	return nil
@@ -386,11 +417,7 @@ func (t *Transaction) repReader(ctx context.Context, c repCandidate) (io.Reader,
 	if c.rep.Revision.IsValid() {
 		h, err = t.filesystem.readRepresentation(ctx, c.rep)
 	} else {
-		f, errOpen := os.Open(t.protorevPath())
-		if errOpen != nil {
-			return nil, nil, fmt.Errorf("open protorev for comparison: %w", errOpen)
-		}
-		h, err = headerAt(f, f.Close, c.offset, c.end, c.rep)
+		h, err = t.openProtorevHeaderAt(c.offset, c.end, c.rep)
 	}
 	if err != nil {
 		return nil, nil, err

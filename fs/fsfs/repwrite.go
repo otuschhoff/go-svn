@@ -412,6 +412,23 @@ func (t *Transaction) recordText(f *os.File, node *txnNode, fresh repCandidate) 
 	return nil
 }
 
+func (t *Transaction) openProtorevHeaderAt(offset, end int64, rep *Representation) (representationHeader, error) {
+	f, err := t.openProtorevReadOnly()
+	if err != nil {
+		return representationHeader{}, err
+	}
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return representationHeader{}, fmt.Errorf("stat transaction protorevision: %w", statErr)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return representationHeader{}, svn.ErrFSCorrupt
+	}
+	return headerAt(f, f.Close, offset, end, rep)
+}
+
 func (t *Transaction) fileContents(ctx context.Context, node *txnNode, w io.Writer) error {
 	if node.text == nil {
 		return t.filesystem.writeRepresentation(ctx, node.baseNode.Text, w)
@@ -419,11 +436,7 @@ func (t *Transaction) fileContents(ctx context.Context, node *txnNode, w io.Writ
 	if node.text.Revision.IsValid() {
 		return t.filesystem.writeRepresentation(ctx, node.text, w)
 	}
-	f, err := os.Open(t.protorevPath())
-	if err != nil {
-		return fmt.Errorf("open protorev for reading: %w", err)
-	}
-	h, err := headerAt(f, f.Close, node.offset, t.protoSize, node.text)
+	h, err := t.openProtorevHeaderAt(node.offset, t.protoSize, node.text)
 	if err != nil {
 		return err
 	}
