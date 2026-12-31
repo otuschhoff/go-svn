@@ -2,6 +2,7 @@ package fsfs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
@@ -211,6 +213,23 @@ func TestCommitChangesPhysicalLogicalDeltaPoolAndConcurrentTxnPropsConformity(t 
 		t.Fatalf("ChangeProperty(within limit plus svn:date reservation) = %v, want nil", err)
 	}
 	rawTxn.maxTxnProps = 0
+
+	// Canceled ctx aborts both readPropertiesUnlocked and buildChanges cleanly.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, rErr := rawTxn.readPropertiesUnlocked(canceledCtx); !errors.Is(rErr, context.Canceled) {
+		t.Fatalf("readPropertiesUnlocked(canceled) = %v, want context.Canceled", rErr)
+	}
+	cb := &commitBuilder{
+		transaction: rawTxn,
+		revision:    1,
+		nodes:       map[*txnNode]*commitNode{rawTxn.root.node: {id: ID{Node: "0", Copy: "0", Revision: 1, Item: 2}}},
+	}
+	rawTxn.changes["/nonexistent"] = fsapi.PathChange{Path: "/nonexistent", Kind: fsapi.ChangeAdd, NodeKind: svn.NodeFile, CopyFromRev: svn.InvalidRevnum}
+	if _, bErr := cb.buildChanges(canceledCtx); !errors.Is(bErr, context.Canceled) {
+		t.Fatalf("buildChanges(canceled) = %v, want context.Canceled", bErr)
+	}
+	delete(rawTxn.changes, "/nonexistent")
 
 	var wg sync.WaitGroup
 	for g := range 8 {

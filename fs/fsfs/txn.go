@@ -246,7 +246,7 @@ func (transaction *Transaction) Properties(ctx context.Context) (svn.Props, erro
 	}
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
-	return transaction.readPropertiesUnlocked()
+	return transaction.readPropertiesUnlocked(ctx)
 }
 
 func (transaction *Transaction) propsByteLimit() int64 {
@@ -256,7 +256,10 @@ func (transaction *Transaction) propsByteLimit() int64 {
 	return maxLooseRevpropBytes
 }
 
-func (transaction *Transaction) readPropertiesUnlocked() (svn.Props, error) {
+func (transaction *Transaction) readPropertiesUnlocked(ctx context.Context) (svn.Props, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	limit := transaction.propsByteLimit()
 	file, err := os.Open(transaction.path("props"))
 	if err != nil {
@@ -297,7 +300,7 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 		return svn.NewError(svn.ErrIncorrectParams, "invalid transaction property name")
 	}
 	return transaction.withLock(ctx, func() error {
-		properties, err := transaction.readPropertiesUnlocked()
+		properties, err := transaction.readPropertiesUnlocked(ctx)
 		if err != nil {
 			return err
 		}

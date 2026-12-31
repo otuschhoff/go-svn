@@ -116,9 +116,9 @@ func BenchmarkBuildChangesAndApplyTextDeltaPool(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			encoded := cb.buildChanges(ctx)
-			if len(encoded) == 0 {
-				b.Fatal("empty buildChanges output")
+			encoded, cErr := cb.buildChanges(ctx)
+			if cErr != nil || len(encoded) == 0 {
+				b.Fatalf("buildChanges = (%d, %v)", len(encoded), cErr)
 			}
 		}
 	})
