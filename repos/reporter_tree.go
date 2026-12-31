@@ -8,7 +8,6 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
-	"github.com/otuschhoff/go-svn/fs/fsfs"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -33,11 +32,11 @@ func below(depth svn.Depth) svn.Depth {
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): update_entry (svn_fs_compare_ids and the unchanged-file fast path)
 func (b *Report) compareNodes(ctx context.Context, src fs.Root, from, to string) (bool, bool, error) {
-	// FSFS "changed" compares representation identity, not just file bytes.
-	s, sok := src.(*fsfs.Root)
-	t, tok := b.root.(*fsfs.Root)
-	if sok && tok {
-		return b.compareFSFSNodes(ctx, s, from, t, to)
+	if srcComp, ok := src.(fs.NodeComparatorRoot); ok {
+		related, unchanged, matched, err := srcComp.CompareNode(ctx, from, b.root, to, !b.ignore)
+		if err != nil || matched {
+			return related || b.ignore, unchanged, err
+		}
 	}
 	a, err := src.NodeID(ctx, from)
 	if err != nil {
@@ -48,32 +47,6 @@ func (b *Report) compareNodes(ctx context.Context, src fs.Root, from, to string)
 		return false, false, err
 	}
 	return a == c || b.ignore, src.Revision() == b.revision && from == to, nil
-}
-
-func (b *Report) compareFSFSNodes(ctx context.Context, src *fsfs.Root, from string, target *fsfs.Root, to string) (bool, bool, error) {
-	a, err := src.NodeRevisionAt(ctx, from)
-	if err != nil {
-		return false, false, err
-	}
-	c, err := target.NodeRevisionAt(ctx, to)
-	if err != nil {
-		return false, false, err
-	}
-	if a.ID == c.ID {
-		return true, true, nil
-	}
-	related := a.ID.Node == c.ID.Node
-	unchanged := false
-	if related && !b.ignore && a.Kind == svn.NodeFile {
-		unchanged = sameRepKey(a.Properties, c.Properties) && sameRepKey(a.Text, c.Text)
-	}
-	return related || b.ignore, unchanged, nil
-}
-
-// fs_fs.c: svn_fs_fs__noderev_same_rep_key distinguishes writes sharing storage.
-func sameRepKey(x, y *fsfs.Representation) bool {
-	return x == y || x != nil && y != nil && x.Revision == y.Revision &&
-		x.Item == y.Item && x.Uniquifier == y.Uniquifier
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): update_entry, delta_dirs (delete_entry)

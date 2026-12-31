@@ -10,7 +10,12 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-var _ fsapi.OptimalDirOrderRoot = (*Root)(nil)
+var (
+	_ fsapi.OptimalDirOrderRoot = (*Root)(nil)
+	_ fsapi.CopiedFromRoot      = (*Root)(nil)
+	_ fsapi.NodeComparatorRoot  = (*Root)(nil)
+	_ fsapi.StoredFileInfoRoot  = (*Root)(nil)
+)
 
 // Logical item numbers matching SVN_FS_FS__ITEM_INDEX_* in libsvn_fs_fs/index.h.
 const (
@@ -175,4 +180,108 @@ func (root *Root) Revision() svn.Revnum {
 		return svn.InvalidRevnum
 	}
 	return root.revision
+}
+
+// CopiedFrom returns the direct copyfrom revision and path recorded on
+// nodePath's node-revision (porting Apache Subversion 1.15.0
+// libsvn_fs_fs/tree.c:fs_copied_from), or (svn.InvalidRevnum, "", nil) when
+// nodePath's node-revision has no copyfrom header.
+func (root *Root) CopiedFrom(ctx context.Context, nodePath string) (svn.Revnum, string, error) {
+	if root == nil || root.filesystem == nil {
+		return svn.InvalidRevnum, "", svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return svn.InvalidRevnum, "", err
+	}
+	node, err := root.nodeAt(ctx, nodePath)
+	if err != nil {
+		return svn.InvalidRevnum, "", err
+	}
+	if !node.CopyFromRev.IsValid() || node.CopyFromPath == "" {
+		return svn.InvalidRevnum, "", nil
+	}
+	return node.CopyFromRev, node.CopyFromPath, nil
+}
+
+// CompareNode compares nodePath in root against otherPath in other within the
+// same *FS instance without cloning cached NodeRevision pointers (porting
+// libsvn_repos/reporter.c:update_entry + svn_fs_fs__noderev_same_rep_key).
+func (root *Root) CompareNode(
+	ctx context.Context,
+	nodePath string,
+	other fsapi.Root,
+	otherPath string,
+	checkRepKeys bool,
+) (bool, bool, bool, error) {
+	if root == nil || root.filesystem == nil {
+		return false, false, false, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, false, false, err
+	}
+	otherRoot, ok := other.(*Root)
+	if !ok || otherRoot == nil || otherRoot.filesystem != root.filesystem {
+		return false, false, false, nil
+	}
+	a, err := root.nodeAt(ctx, nodePath)
+	if err != nil {
+		return false, false, true, err
+	}
+	c, err := otherRoot.nodeAt(ctx, otherPath)
+	if err != nil {
+		return false, false, true, err
+	}
+	if a.ID == c.ID {
+		return true, true, true, nil
+	}
+	related := a.ID.Node == c.ID.Node
+	unchanged := false
+	if related && checkRepKeys && a.Kind == svn.NodeFile && c.Kind == svn.NodeFile {
+		unchanged = sameRepresentationKey(a.Properties, c.Properties) && sameRepresentationKey(a.Text, c.Text)
+	}
+	return related, unchanged, true, nil
+}
+
+// sameRepresentationKey ports fs_fs.c:svn_fs_fs__noderev_same_rep_key,
+// distinguishing distinct writes that share representation storage via uniquifiers.
+func sameRepresentationKey(x, y *Representation) bool {
+	return x == y || x != nil && y != nil && x.Revision == y.Revision &&
+		x.Item == y.Item && x.Uniquifier == y.Uniquifier
+}
+
+// StoredFileInfo resolves a file's stored MD5, SHA-1, and expanded size from a
+// single nodeAt lookup without cloning NodeRevision pointers or streaming data.
+func (root *Root) StoredFileInfo(ctx context.Context, nodePath string) (*svn.Checksum, *svn.Checksum, int64, bool, error) {
+	if root == nil || root.filesystem == nil {
+		return nil, nil, 0, false, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, 0, false, err
+	}
+	node, err := root.nodeAt(ctx, nodePath)
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	if node.Kind != svn.NodeFile {
+		return nil, nil, 0, false, svn.NewError(svn.ErrFSNotFile, nodePath+" is not a file")
+	}
+	if node.Text == nil {
+		md5Empty, sha1Empty := svn.EmptyMD5, svn.EmptySHA1
+		return &md5Empty, &sha1Empty, 0, true, nil
+	}
+	if !hasKnownDigest(node.Text.MD5) || !hasKnownDigest(node.Text.SHA1) {
+		return nil, nil, -1, false, nil
+	}
+	md5Sum, err := svn.ParseChecksumHex(svn.ChecksumMD5, node.Text.MD5)
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	sha1Sum, err := svn.ParseChecksumHex(svn.ChecksumSHA1, node.Text.SHA1)
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	return &md5Sum, &sha1Sum, node.Text.ExpandedSize, true, nil
 }

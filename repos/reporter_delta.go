@@ -11,7 +11,6 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
-	"github.com/otuschhoff/go-svn/fs/fsfs"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -303,12 +302,12 @@ func (b *Report) fileCopySource(ctx context.Context, to string) (*delta.CopySour
 		return nil, err
 	}
 	var source delta.CopySource
-	if r, ok := root.(*fsfs.Root); ok {
-		node, nodeErr := r.NodeRevisionAt(ctx, copied)
-		if nodeErr != nil {
-			return nil, nodeErr
+	if cfRoot, ok := root.(fs.CopiedFromRoot); ok {
+		srcRev, srcPath, cfErr := cfRoot.CopiedFrom(ctx, copied)
+		if cfErr != nil {
+			return nil, cfErr
 		}
-		source.Path, source.Rev = node.CopyFromPath, node.CopyFromRev
+		source.Path, source.Rev = srcPath, srcRev
 	} else {
 		changes, changesErr := root.PathsChanged(ctx)
 		if changesErr != nil {

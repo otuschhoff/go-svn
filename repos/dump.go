@@ -14,7 +14,6 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
-	"github.com/otuschhoff/go-svn/fs/fsfs"
 	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -345,38 +344,18 @@ func (repository *Repository) prepareDumpFileText(ctx context.Context, writer io
 	}, md5Sum, sha1Sum, nil
 }
 
-// dumpFileMetadata resolves MD5, SHA-1, and (when stored on an FSFS node-rev)
-// expanded size in a single tree lookup instead of three separate nodeAt walks.
+// dumpFileMetadata resolves MD5, SHA-1, and (when stored on the backend
+// node-revision) expanded size in a single tree lookup instead of three
+// separate node walks.
 func dumpFileMetadata(ctx context.Context, root fs.Root, nodePath string) (*svn.Checksum, *svn.Checksum, int64, error) {
-	fsRoot, ok := root.(*fsfs.Root)
-	if !ok {
-		md5Sum, sha1Sum, err := fileChecksums(ctx, root, nodePath)
-		return md5Sum, sha1Sum, -1, err
+	if infoRoot, ok := root.(fs.StoredFileInfoRoot); ok {
+		md5Sum, sha1Sum, size, complete, err := infoRoot.StoredFileInfo(ctx, nodePath)
+		if err != nil || complete {
+			return md5Sum, sha1Sum, size, err
+		}
 	}
-	node, err := fsRoot.NodeRevisionAt(ctx, nodePath)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	if node.Kind != svn.NodeFile {
-		return nil, nil, 0, svn.NewError(svn.ErrFSNotFile, nodePath+" is not a file")
-	}
-	if node.Text == nil {
-		md5Empty, sha1Empty := svn.EmptyMD5, svn.EmptySHA1
-		return &md5Empty, &sha1Empty, 0, nil
-	}
-	if node.Text.MD5 == "" || node.Text.SHA1 == "" {
-		md5Sum, sha1Sum, sumErr := fileChecksums(ctx, root, nodePath)
-		return md5Sum, sha1Sum, -1, sumErr
-	}
-	md5Sum, err := svn.ParseChecksumHex(svn.ChecksumMD5, node.Text.MD5)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	sha1Sum, err := svn.ParseChecksumHex(svn.ChecksumSHA1, node.Text.SHA1)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	return &md5Sum, &sha1Sum, node.Text.ExpandedSize, nil
+	md5Sum, sha1Sum, err := fileChecksums(ctx, root, nodePath)
+	return md5Sum, sha1Sum, -1, err
 }
 
 func fileChecksums(ctx context.Context, root fs.Root, nodePath string) (*svn.Checksum, *svn.Checksum, error) {
