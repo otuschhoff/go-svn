@@ -6,7 +6,6 @@ import (
 	"crypto/md5"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -759,12 +758,7 @@ func lockDigest(nodePath string) string {
 		n := copy(stack[:], nodePath)
 		digest = md5.Sum(stack[:n])
 	} else {
-		var slowDigest [md5.Size]byte
-		h := acquireRepHash(&repMD5Pool, md5.New)
-		_, _ = io.WriteString(h, nodePath)
-		copy(digest[:], h.Sum(slowDigest[:0]))
-		h.Reset()
-		repMD5Pool.Put(h)
+		digest = lockDigestLong(nodePath)
 	}
 	var hexBuf [md5.Size * 2]byte
 	for i, b := range digest {
@@ -772,6 +766,25 @@ func lockDigest(nodePath string) string {
 		hexBuf[i*2+1] = lowerHexDigits[b&0x0f]
 	}
 	return string(hexBuf[:])
+}
+
+func lockDigestLong(nodePath string) [md5.Size]byte {
+	bufPtr, ok := fnvChecksumBufferPool.Get().(*[fnvChecksumChunkSize]byte)
+	if !ok || bufPtr == nil {
+		bufPtr = new([fnvChecksumChunkSize]byte)
+	}
+	defer fnvChecksumBufferPool.Put(bufPtr)
+	h := acquireRepHash(&repMD5Pool, md5.New)
+	defer releasePooledMD5(h)
+	buf := bufPtr[:]
+	for off := 0; off < len(nodePath); {
+		n := copy(buf, nodePath[off:])
+		_, _ = h.Write(buf[:n])
+		off += n
+	}
+	var digest [md5.Size]byte
+	copy(digest[:], h.Sum(buf[:0]))
+	return digest
 }
 
 type visitedLockDigests struct {

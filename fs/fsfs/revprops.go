@@ -412,7 +412,7 @@ func formatRevpropManifestBytes(manifest []string) []byte {
 
 func cleanupSplitRevpropPacks(paths []string) {
 	for _, p := range paths {
-		_ = os.Remove(p)
+		_ = removeIfExists(p)
 	}
 }
 

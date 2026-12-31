@@ -59,10 +59,21 @@ func BenchmarkLockUnlockSingle(b *testing.B) {
 
 func BenchmarkLockDigestLongPath(b *testing.B) {
 	const longPath = "/trunk/services/authentication/internal/middleware/token_validator_conformity_test.go"
-	b.ReportAllocs()
-	for b.Loop() {
-		if d := lockDigest(longPath); len(d) != 32 {
-			b.Fatal(d)
+	b.Run("WithinStack256B", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if d := lockDigest(longPath); len(d) != 32 {
+				b.Fatal(d)
+			}
 		}
-	}
+	})
+	over256 := "/" + strings.Repeat("segment-0123456789/", 20) + "leaf.txt"
+	b.Run("OverStack256B", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if d := lockDigest(over256); len(d) != 32 {
+				b.Fatal(d)
+			}
+		}
+	})
 }

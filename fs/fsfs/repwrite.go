@@ -129,7 +129,6 @@ func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation) (*Repres
 }
 
 const (
-	repWriteHexDigits    = "0123456789abcdef"
 	maxRepDigestByteSize = sha1.Size
 	uniquifierBufBytes   = 64
 )
@@ -154,8 +153,8 @@ func formatHashLowerHex(h hash.Hash, digestBytes int) string {
 	var hexBuf [maxRepDigestByteSize * 2]byte
 	for i := range digestBytes {
 		b := sum[i]
-		hexBuf[i*2] = repWriteHexDigits[b>>4]
-		hexBuf[i*2+1] = repWriteHexDigits[b&0x0f]
+		hexBuf[i*2] = lowerHexDigits[b>>4]
+		hexBuf[i*2+1] = lowerHexDigits[b&0x0f]
 	}
 	return string(hexBuf[:digestBytes*2])
 }

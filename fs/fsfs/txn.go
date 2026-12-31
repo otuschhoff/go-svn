@@ -541,6 +541,10 @@ func (transaction *Transaction) removeData() error {
 
 func removeIfExists(name string) error {
 	err := os.Remove(name)
+	if err != nil && runtime.GOOS == "windows" && !errors.Is(err, os.ErrNotExist) {
+		_ = os.Chmod(name, txnTempFileMode)
+		err = os.Remove(name)
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
