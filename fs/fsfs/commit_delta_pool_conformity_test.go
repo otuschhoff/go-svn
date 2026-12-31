@@ -13,6 +13,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
 func TestCommitChangesPhysicalLogicalDeltaPoolAndConcurrentTxnPropsConformity(t *testing.T) {
@@ -164,18 +165,41 @@ func TestCommitChangesPhysicalLogicalDeltaPoolAndConcurrentTxnPropsConformity(t 
 		t.Fatal("expected no-op ChangeProperty to skip rewriting .txn/props")
 	}
 
-	// 2b. Oversized ChangeProperty (> maxLooseRevpropBytes) is rejected BEFORE
-	// replacing .txn/props so subsequent Properties and ChangeProperty calls remain healthy.
-	halfLimit := bytes.Repeat([]byte("a"), int(maxLooseRevpropBytes/2)+1024)
-	if err = txn.ChangeProperty(ctx, "big:one", halfLimit); err != nil {
+	// 2b. serializedPropsBytes matches hashfile.Write byte-for-byte, and exact
+	// boundary updates (== limit) remain readable while limit+1 is rejected
+	// BEFORE replacing .txn/props (tested with a small limit so parallel
+	// TestStorageScale's process-wide HeapAlloc check is unaffected).
+	sampleProps := svn.Props{"alpha": []byte("one"), "beta": []byte("0123456789")}
+	var encodedSample bytes.Buffer
+	if err = hashfile.Write(&encodedSample, sampleProps); err != nil {
 		t.Fatal(err)
 	}
-	if overErr := txn.ChangeProperty(ctx, "big:two", halfLimit); !errors.Is(overErr, svn.ErrIncorrectParams) {
-		t.Fatalf("ChangeProperty(aggregate > maxLooseRevpropBytes) = %v, want ErrIncorrectParams", overErr)
+	if got, want := serializedPropsBytes(sampleProps), int64(encodedSample.Len()); got != want {
+		t.Fatalf("serializedPropsBytes = %d, want exact hashfile length %d", got, want)
 	}
-	if err = txn.ChangeProperty(ctx, "big:one", nil); err != nil {
-		t.Fatalf("expected deleting big:one after rejected oversized update to succeed: %v", err)
+
+	rawTxn := txn.(*Transaction)
+	curProps, err := txn.Properties(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
+	curProps["exact:fit"] = []byte("0123456789")
+	exactLimit := serializedPropsBytes(curProps)
+	rawTxn.maxTxnProps = exactLimit
+
+	if err = txn.ChangeProperty(ctx, "exact:fit", []byte("0123456789")); err != nil {
+		t.Fatalf("ChangeProperty(exact limit=%d) = %v, want nil", exactLimit, err)
+	}
+	if readBack, rErr := txn.Properties(ctx); rErr != nil || string(readBack["exact:fit"]) != "0123456789" {
+		t.Fatalf("Properties(at exact limit) = (%v, %v)", readBack, rErr)
+	}
+	if overErr := txn.ChangeProperty(ctx, "exact:fit", []byte("0123456789X")); !errors.Is(overErr, svn.ErrIncorrectParams) {
+		t.Fatalf("ChangeProperty(exact limit + 1) = %v, want ErrIncorrectParams", overErr)
+	}
+	if err = txn.ChangeProperty(ctx, "exact:fit", nil); err != nil {
+		t.Fatalf("expected deleting exact:fit after rejected limit+1 update to succeed: %v", err)
+	}
+	rawTxn.maxTxnProps = 0
 
 	var wg sync.WaitGroup
 	for g := range 8 {

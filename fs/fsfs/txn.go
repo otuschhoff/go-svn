@@ -62,6 +62,7 @@ type Transaction struct {
 
 	syncCurrentDir func(string) error // test override for the sync after renaming current
 	io             commitIO           // optional test fault-injection hook for Sync/Rename
+	maxTxnProps    int64              // optional test override for maxLooseRevpropBytes on .txn/props
 }
 
 type commitIO interface {
@@ -248,7 +249,15 @@ func (transaction *Transaction) Properties(ctx context.Context) (svn.Props, erro
 	return transaction.readPropertiesUnlocked()
 }
 
+func (transaction *Transaction) propsByteLimit() int64 {
+	if transaction.maxTxnProps > 0 {
+		return transaction.maxTxnProps
+	}
+	return maxLooseRevpropBytes
+}
+
 func (transaction *Transaction) readPropertiesUnlocked() (svn.Props, error) {
+	limit := transaction.propsByteLimit()
 	file, err := os.Open(transaction.path("props"))
 	if err != nil {
 		return nil, fmt.Errorf("open txn props: %w", err)
@@ -261,10 +270,10 @@ func (transaction *Transaction) readPropertiesUnlocked() (svn.Props, error) {
 	if !info.Mode().IsRegular() {
 		return nil, svn.NewError(svn.ErrFSCorrupt, "txn props is not a regular file")
 	}
-	if info.Size() > maxLooseRevpropBytes {
+	if info.Size() > limit {
 		return nil, svn.NewError(svn.ErrFSCorrupt, "txn props exceeds maximum size")
 	}
-	reader := acquireRepBufReader(io.LimitReader(file, maxLooseRevpropBytes+1))
+	reader := acquireRepBufReader(io.LimitReader(file, limit+1))
 	defer releaseRepBufReader(reader)
 	props, err := hashfile.Read(reader)
 	if err != nil {
@@ -301,18 +310,20 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 		} else {
 			properties[name] = value
 		}
-		if serializedPropsBytes(properties) > maxLooseRevpropBytes {
+		if serializedPropsBytes(properties) > transaction.propsByteLimit() {
 			return svn.NewError(svn.ErrIncorrectParams, "transaction properties exceed maximum size")
 		}
 		return writeTxnHash(transaction.path("props"), properties)
 	})
 }
 
+const hashPairFixedOverhead = int64(len("K \n\nV \n\n")) // 8 structural bytes per key/value pair
+
 func serializedPropsBytes(properties svn.Props) int64 {
 	total := int64(len("END\n"))
 	for k, v := range properties {
 		// "K <digits>\n<k>\nV <digits>\n<v>\n"
-		entry := int64(6) + decimalDigits(len(k)) + int64(len(k)) + decimalDigits(len(v)) + int64(len(v))
+		entry := hashPairFixedOverhead + decimalDigits(len(k)) + int64(len(k)) + decimalDigits(len(v)) + int64(len(v))
 		if total > math.MaxInt64-entry {
 			return math.MaxInt64
 		}
