@@ -261,12 +261,20 @@ func (t *Transaction) txnNodeID(node *txnNode) string {
 	return nodeID + "." + copyID + ".t" + t.name
 }
 
-func (t *Transaction) nodePath(node *txnNode) string {
+func (t *Transaction) nodeFileName(node *txnNode) string {
 	nodeID := node.baseNode.ID.Node
 	if node.newNode {
 		nodeID = node.temporaryID
 	}
-	return t.path("node." + nodeID + "." + node.copyID())
+	return "node." + nodeID + "." + node.copyID()
+}
+
+func (t *Transaction) nodeRelative(node *txnNode) string {
+	return t.txnFileRelative(t.nodeFileName(node))
+}
+
+func (t *Transaction) nodePath(node *txnNode) string {
+	return t.path(t.nodeFileName(node))
 }
 
 func (t *Transaction) nodeRecord(node *txnNode, text, properties *Representation) []byte {

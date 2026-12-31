@@ -554,12 +554,20 @@ func removeIfExists(name string) error {
 	return nil
 }
 
+func (transaction *Transaction) txnRelative() string {
+	return filepath.Join("transactions", transaction.name+".txn")
+}
+
+func (transaction *Transaction) txnFileRelative(name string) string {
+	return filepath.Join(transaction.txnRelative(), name)
+}
+
 func (transaction *Transaction) directory() string {
-	return filepath.Join(transaction.filesystem.path, "db", "transactions", transaction.name+".txn")
+	return filepath.Join(transaction.filesystem.path, "db", transaction.txnRelative())
 }
 
 func (transaction *Transaction) path(name string) string {
-	return filepath.Join(transaction.directory(), name)
+	return filepath.Join(transaction.filesystem.path, "db", transaction.txnFileRelative(name))
 }
 
 func (transaction *Transaction) protorevPath() string {

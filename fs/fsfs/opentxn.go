@@ -86,13 +86,41 @@ func isLowerBase36(s string) bool {
 	return true
 }
 
-func readTxnFile(op, filePath string, limit int64) ([]byte, error) {
-	data, err := readBoundedFile(filePath, limit)
+func (t *Transaction) readTxnFile(op, rel string, limit int64) ([]byte, error) {
+	f, err := t.openDBRelative(rel)
 	if err != nil {
-		if errors.Is(err, svn.ErrFSCorrupt) {
-			return nil, err
+		if st, stErr := t.lstatDBRelative(rel); stErr == nil && st.Mode()&os.ModeSymlink == 0 && !st.Mode().IsRegular() {
+			return nil, corruptIndex("transaction metadata file is not a regular file")
 		}
 		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s: %w", op, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, corruptIndex("transaction metadata file is not a regular file")
+	}
+	if limit > 0 && info.Size() > limit {
+		_ = f.Close()
+		return nil, corruptIndex("transaction metadata file exceeds maximum size")
+	}
+	var reader io.Reader = f
+	if limit > 0 && limit < math.MaxInt64 {
+		reader = io.LimitReader(f, limit+1)
+	}
+	data, readErr := io.ReadAll(reader)
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("%s: %w", op, readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("%s: %w", op, closeErr)
+	}
+	if limit > 0 && int64(len(data)) > limit {
+		return nil, corruptIndex("transaction metadata file exceeds maximum size")
 	}
 	return data, nil
 }
@@ -113,7 +141,7 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 		return nil, svn.ErrFSMalformedTxnID
 	}
 	t := &Transaction{filesystem: f, name: name, changes: make(map[string]fs.PathChange)}
-	info, err := os.Stat(t.directory())
+	info, err := t.statDBRelative(t.txnRelative())
 	if errors.Is(err, os.ErrNotExist) || err == nil && !info.IsDir() {
 		return nil, svn.NewError(svn.ErrFSNoSuchTransaction, fmt.Sprintf("No such transaction '%s'", name))
 	}
@@ -121,7 +149,7 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 		return nil, fmt.Errorf("inspect transaction directory: %w", err)
 	}
 	if f.format.Number < legacyTxnFormatCutoff {
-		t.legacyChanges, err = os.Stat(t.path("changes"))
+		t.legacyChanges, err = t.statDBRelative(t.txnFileRelative("changes"))
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, svn.NewError(svn.ErrFSNoSuchTransaction, fmt.Sprintf("No such transaction '%s'", name))
 		}
@@ -136,10 +164,45 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 	return t, nil
 }
 
+// statDBRelative, lstatDBRelative, and openDBRelative confine transaction and
+// protorev inspection/opens under os.OpenRoot(<repo>/db) with openRevFileFlags
+// (O_NONBLOCK on Unix so FIFOs cannot stall callers), closing the root handle
+// immediately so Windows directory removals are never blocked while still
+// allowing <repo> and <repo>/db themselves to be symlinks.
+func (t *Transaction) statDBRelative(rel string) (os.FileInfo, error) {
+	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
+	if err != nil {
+		return nil, err
+	}
+	info, statErr := dbRoot.Stat(rel)
+	_ = dbRoot.Close()
+	return info, statErr
+}
+
+func (t *Transaction) lstatDBRelative(rel string) (os.FileInfo, error) {
+	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
+	if err != nil {
+		return nil, err
+	}
+	info, statErr := dbRoot.Lstat(rel)
+	_ = dbRoot.Close()
+	return info, statErr
+}
+
+func (t *Transaction) openDBRelative(rel string) (*os.File, error) {
+	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
+	if err != nil {
+		return nil, err
+	}
+	f, openErr := dbRoot.OpenFile(rel, openRevFileFlags, 0)
+	_ = dbRoot.Close()
+	return f, openErr
+}
+
 // The changes log is append-only (transaction.c:1693-1733). Every successful
 // tree edit appends a record, even when folding will cancel the change.
 func (t *Transaction) statChanges() (os.FileInfo, error) {
-	info, err := os.Stat(t.path("changes"))
+	info, err := t.statDBRelative(t.txnFileRelative("changes"))
 	if errors.Is(err, os.ErrNotExist) || err == nil && t.legacyChanges != nil && !os.SameFile(t.legacyChanges, info) {
 		return nil, svn.ErrFSNoSuchTransaction
 	}
@@ -174,7 +237,7 @@ func (t *Transaction) load(ctx context.Context) error {
 		return err
 	}
 	// transaction.c:1354-1422 reserves node and copy IDs independently.
-	data, err := readTxnFile("read next transaction IDs", t.path("next-ids"), maxTxnSmallFileBytes)
+	data, err := t.readTxnFile("read next transaction IDs", t.txnFileRelative("next-ids"), maxTxnSmallFileBytes)
 	if err != nil {
 		return err
 	}
@@ -197,7 +260,7 @@ func (t *Transaction) load(ctx context.Context) error {
 		return err
 	}
 	t.root = &TxnRoot{transaction: t}
-	data, err = readTxnFile("read transaction changes", t.path("changes"), maxTxnChangesBytes)
+	data, err = t.readTxnFile("read transaction changes", t.txnFileRelative("changes"), maxTxnChangesBytes)
 	if err != nil {
 		return err
 	}
@@ -220,14 +283,9 @@ func (t *Transaction) load(ctx context.Context) error {
 }
 
 func (t *Transaction) openProtorevReadOnly() (*os.File, error) {
-	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
+	f, err := t.openDBRelative(t.protoRelative())
 	if err != nil {
-		return nil, fmt.Errorf("open repository db root: %w", err)
-	}
-	f, openErr := dbRoot.Open(t.protoRelative())
-	_ = dbRoot.Close()
-	if openErr != nil {
-		return nil, fmt.Errorf("open transaction protorevision: %w", openErr)
+		return nil, fmt.Errorf("open transaction protorevision: %w", err)
 	}
 	return f, nil
 }
@@ -249,7 +307,7 @@ func parseNodeID(value, txn string) (ID, error) {
 }
 
 func (t *Transaction) readMutable(id ID) (NodeRevision, error) {
-	data, err := readTxnFile("read mutable node revision", t.path("node."+id.Node+"."+id.Copy), maxTxnNodeFileBytes)
+	data, err := t.readTxnFile("read mutable node revision", t.txnFileRelative("node."+id.Node+"."+id.Copy), maxTxnNodeFileBytes)
 	if err != nil {
 		return NodeRevision{}, err
 	}
@@ -369,7 +427,7 @@ func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 		n.properties = make(svn.Props)
 	}
 	if r.Properties != nil && !r.Properties.Revision.IsValid() {
-		rawProps, err := readTxnFile("read transaction node properties", t.nodePath(n)+".props", maxTxnNodeFileBytes)
+		rawProps, err := t.readTxnFile("read transaction node properties", t.nodeRelative(n)+".props", maxTxnNodeFileBytes)
 		if err != nil {
 			return err
 		}
@@ -517,7 +575,7 @@ func (t *Transaction) readChildren(n *txnNode) (_ map[string]directoryEntry, err
 	// byte cap: updateChild appends incremental K/D records without compaction,
 	// so a long add/delete history can exceed maxTxnNodeFileBytes while its live
 	// map stays tiny, and hashfile bounds individual key/value record sizes.
-	f, err := os.Open(t.nodePath(n) + ".children")
+	f, err := t.openDBRelative(t.nodeRelative(n) + ".children")
 	if err != nil {
 		return nil, fmt.Errorf("open transaction directory entries: %w", err)
 	}
@@ -554,7 +612,7 @@ func (t *Transaction) readChildren(n *txnNode) (_ map[string]directoryEntry, err
 // index.c:746,1836; transaction.c:1787-1839. Proto indexes contain fixed
 // width records, not the packed varints of a committed revision.
 func (t *Transaction) loadIndexes() error {
-	info, err := os.Stat(t.protorevPath())
+	info, err := t.statDBRelative(t.protoRelative())
 	if err != nil {
 		return fmt.Errorf("stat transaction protorevision: %w", err)
 	}
@@ -565,7 +623,7 @@ func (t *Transaction) loadIndexes() error {
 	if t.filesystem.format.Addressing == AddressingPhysical {
 		return nil
 	}
-	p, err := readTxnFile("read physical-to-logical transaction index", t.path("index.p2l"), maxTxnIndexBytes)
+	p, err := t.readTxnFile("read physical-to-logical transaction index", t.txnFileRelative("index.p2l"), maxTxnIndexBytes)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -573,13 +631,20 @@ func (t *Transaction) loadIndexes() error {
 		t.protoSize = 0
 		return nil
 	}
-	l, err := readTxnFile("read logical-to-physical transaction index", t.path("index.l2p"), maxTxnIndexBytes)
+	l, err := t.readTxnFile("read logical-to-physical transaction index", t.txnFileRelative("index.l2p"), maxTxnIndexBytes)
 	if err != nil {
 		return err
 	}
-	next, err := readNumber(t.path("itemidx"))
+	rawItemIdx, err := t.readTxnFile("read transaction item index", t.txnFileRelative(txnItemIdxFile), maxSmallMetadataBytes)
 	if err != nil {
 		return err
+	}
+	next, err := parseLeadingInt64(rawItemIdx)
+	if err != nil {
+		if errors.Is(err, errEmptyFile) {
+			return err
+		}
+		return fmt.Errorf("parse number in %s: %w", t.txnFileRelative(txnItemIdxFile), err)
 	}
 	if len(l)%protoL2PEntrySize != 0 || next != protoFirstDynamicItem+int64(len(l)/protoL2PEntrySize) {
 		return svn.ErrFSCorrupt

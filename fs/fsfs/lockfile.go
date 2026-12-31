@@ -40,7 +40,7 @@ func (filesystem *FS) withRepoLock(ctx context.Context, base string, try bool, a
 	if err != nil {
 		return err
 	}
-	return withKeyedLock(ctx, key, filepath.Join(filesystem.path, "db", base), try, action)
+	return withKeyedDBLock(ctx, key, filepath.Join(filesystem.path, "db"), base, try, action)
 }
 
 // repoLockKey keys repository locks by the physical identity (device+inode on
@@ -150,7 +150,10 @@ func releaseGateRef(key string, gate *lockGate) {
 	gatesMu.Unlock()
 }
 
-func withKeyedLock(ctx context.Context, key, name string, try bool, action func() error) error {
+// withKeyedDBLock serializes in-process goroutines on key and confines all
+// advisory lock directory/file operations under os.OpenRoot(dbDir) while still
+// allowing <repo> and <repo>/db themselves to be symlinks.
+func withKeyedDBLock(ctx context.Context, key, dbDir, relName string, try bool, action func() error) error {
 	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -173,10 +176,33 @@ func withKeyedLock(ctx context.Context, key, name string, try bool, action func(
 		}
 	}
 	defer func() { <-gate.busy }()
-	return withFileLock(ctx, name, try, action)
+	return withDBFileLock(ctx, dbDir, relName, try, action)
 }
 
-func withFileLock(ctx context.Context, name string, try bool, action func() error) (err error) {
+func withDBFileLock(ctx context.Context, dbDir, relName string, try bool, action func() error) error {
+	dbRoot, err := os.OpenRoot(dbDir)
+	if try && errors.Is(err, os.ErrNotExist) {
+		return svn.ErrFSNoSuchTransaction
+	}
+	if err != nil {
+		return fmt.Errorf("open repository db root: %w", err)
+	}
+	flags := os.O_RDWR
+	if !try {
+		flags |= os.O_CREATE
+		if dir := filepath.Dir(relName); dir != "." && dir != "" {
+			if mkdirErr := dbRoot.MkdirAll(dir, lockDirPerm); mkdirErr != nil {
+				_ = dbRoot.Close()
+				return fmt.Errorf("create repository lock directory: %w", mkdirErr)
+			}
+		}
+	}
+	file, openErr := dbRoot.OpenFile(relName, flags, lockFilePerm)
+	_ = dbRoot.Close()
+	return lockOpenFile(ctx, file, openErr, try, action)
+}
+
+func withFileLock(ctx context.Context, name string, try bool, action func() error) error {
 	flags := os.O_RDWR
 	if !try {
 		flags |= os.O_CREATE
@@ -184,12 +210,16 @@ func withFileLock(ctx context.Context, name string, try bool, action func() erro
 			return fmt.Errorf("create repository lock directory: %w", mkdirErr)
 		}
 	}
-	file, err := os.OpenFile(name, flags, lockFilePerm) //nolint:gosec // Repository-internal lock shared with native SVN writers.
-	if try && errors.Is(err, os.ErrNotExist) {
+	file, openErr := os.OpenFile(name, flags, lockFilePerm) //nolint:gosec // Repository-internal lock shared with native SVN writers.
+	return lockOpenFile(ctx, file, openErr, try, action)
+}
+
+func lockOpenFile(ctx context.Context, file *os.File, openErr error, try bool, action func() error) (err error) {
+	if try && errors.Is(openErr, os.ErrNotExist) {
 		return svn.ErrFSNoSuchTransaction
 	}
-	if err != nil {
-		return fmt.Errorf("open repository lock: %w", err)
+	if openErr != nil {
+		return fmt.Errorf("open repository lock: %w", openErr)
 	}
 	defer func() {
 		if closeErr := file.Close(); closeErr != nil && err == nil {
