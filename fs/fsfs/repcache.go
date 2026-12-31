@@ -217,6 +217,9 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 		name = "/" + name
 	}
 	u := url.URL{Scheme: "file", Path: name}
+	if err = applyDefaultRepCacheVFS(&u, fs.repCacheDriver); err != nil {
+		return err
+	}
 	conn, err := newRepCacheConnector(driverName, u.String(), path)
 	if err != nil {
 		return err

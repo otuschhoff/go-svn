@@ -232,8 +232,9 @@ func TestRepCachePostValidationSwapAndPoolReopenConfinement(t *testing.T) {
 		t.Fatalf("Commit(2) on post-validation symlink reopen = %v, want ErrFSCorrupt", commitErr)
 	}
 
-	// 2. Restore regular rep-cache.db, reopen, keep idle connection warm, and plant
-	// a symlinked rep-cache.db-journal sidecar: cacheReps must reject before BeginTx.
+	// 2. Restore regular rep-cache.db, warm the retained connection with a clean
+	// commit, assert fsys.cache has an idle connection, and then plant a symlinked
+	// rep-cache.db-journal sidecar: cacheReps must reject before BeginTx.
 	if err = os.Remove(repCachePath); err != nil {
 		_ = outsideRoot.Close()
 		t.Fatalf("Remove(rep-cache symlink): %v", err)
@@ -250,13 +251,43 @@ func TestRepCachePostValidationSwapAndPoolReopenConfinement(t *testing.T) {
 	}
 	_ = dbRoot.Close()
 
+	txWarm, err := fsys.BeginTxn(ctx, 2)
+	if err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("BeginTxn(warm): %v", err)
+	}
+	rWarm, err := txWarm.Root(ctx)
+	if err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("Root(warm): %v", err)
+	}
+	if err = rWarm.MakeFile(ctx, "/warm-conn.txt"); err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("MakeFile(warm): %v", err)
+	}
+	if err = rWarm.ApplyText(ctx, "/warm-conn.txt", strings.NewReader("warm connection\n")); err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("ApplyText(warm): %v", err)
+	}
+	if _, err = txWarm.Commit(ctx, nil, false); err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("Commit(warm): %v", err)
+	}
+	fsys.cacheMu.Lock()
+	hasWarmIdle := fsys.cache != nil && fsys.cache.Stats().Idle == 1
+	fsys.cacheMu.Unlock()
+	if !hasWarmIdle {
+		_ = outsideRoot.Close()
+		t.Fatal("expected retained warm idle rep-cache connection before journal swap")
+	}
+
 	journalPath := repCachePath + "-journal"
 	_ = os.Remove(journalPath)
 	if err = os.Symlink(filepath.Join(outsideDir, "swapped.db"), journalPath); err != nil {
 		_ = outsideRoot.Close()
 		t.Fatalf("Symlink(journal): %v", err)
 	}
-	tx3, err := fsys.BeginTxn(ctx, 2)
+	tx3, err := fsys.BeginTxn(ctx, 3)
 	if err != nil {
 		_ = outsideRoot.Close()
 		t.Fatalf("BeginTxn(3): %v", err)
@@ -283,6 +314,87 @@ func TestRepCachePostValidationSwapAndPoolReopenConfinement(t *testing.T) {
 	_ = outsideRoot.Close()
 	if err != nil || string(gotSentinel) != sentinel {
 		t.Fatalf("external target after reopen/journal tests = %q (err=%v), want %q", gotSentinel, err, sentinel)
+	}
+}
+
+func TestRepCacheMidOpenSwapAndRestoreWindowConfinement(t *testing.T) {
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	outsideDir := t.TempDir()
+	outsideRoot, err := os.OpenRoot(outsideDir)
+	if err != nil {
+		t.Fatalf("OpenRoot(outsideDir): %v", err)
+	}
+	defer func() { _ = outsideRoot.Close() }()
+	const sentinel = "mid-open-swap-sentinel"
+	if err = outsideRoot.WriteFile("external.db", []byte(sentinel), 0o600); err != nil {
+		t.Fatalf("WriteFile(external.db): %v", err)
+	}
+
+	repCachePath := filepath.Join(repoDir, "db", "rep-cache.db")
+	outsideDB := filepath.Join(outsideDir, "external.db")
+	swapped := false
+	skipSymlink := false
+
+	// Swap rep-cache.db for an external symlink inside EVERY driver VFS Open call
+	// (after ensureRepCacheFile and pre-Connect checks, covering both lookupRepCache
+	// during ApplyText and cacheReps during Commit) and restore immediately after Open returns.
+	repCacheVFSTestHook = func(cleanName string, isMainDB bool) func() {
+		if !isMainDB || cleanName != filepath.Clean(repCachePath) {
+			return nil
+		}
+		backup := repCachePath + ".orig-test"
+		if rErr := os.Rename(repCachePath, backup); rErr != nil {
+			return nil
+		}
+		if sErr := os.Symlink(outsideDB, repCachePath); sErr != nil {
+			_ = os.Rename(backup, repCachePath)
+			skipSymlink = true
+			return nil
+		}
+		swapped = true
+		return func() {
+			_ = os.Remove(repCachePath)
+			_ = os.Rename(backup, repCachePath)
+		}
+	}
+	defer func() { repCacheVFSTestHook = nil }()
+
+	tx, err := fsys.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	txRoot, err := tx.Root(ctx)
+	if err != nil {
+		t.Fatalf("Root: %v", err)
+	}
+	if err = txRoot.MakeFile(ctx, "/race.txt"); err != nil {
+		t.Fatalf("MakeFile: %v", err)
+	}
+	if err = txRoot.ApplyText(ctx, "/race.txt", strings.NewReader("mid-open swap test\n")); err != nil {
+		t.Fatalf("ApplyText: %v", err)
+	}
+	_, commitErr := tx.Commit(ctx, nil, false)
+	if skipSymlink {
+		t.Skip("symlinks unavailable in test environment")
+	}
+	if !swapped {
+		// Built with -tags gosvn_no_modernc (no default SQLite VFS active).
+		return
+	}
+	if commitErr == nil {
+		t.Fatal("Commit succeeded despite mid-Open symlink swap+restore")
+	}
+	gotSentinel, err := outsideRoot.ReadFile("external.db")
+	if err != nil || string(gotSentinel) != sentinel {
+		t.Fatalf("external.db after mid-Open swap = %q (err=%v), want %q", gotSentinel, err, sentinel)
 	}
 }
 
