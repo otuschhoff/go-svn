@@ -83,4 +83,18 @@ func TestMetadataSpecialFiles(t *testing.T) {
 	if !errors.Is(sockCurErr, svn.ErrFSCorrupt) || !strings.Contains(sockCurErr.Error(), "not a regular file") {
 		t.Fatalf("YoungestRevision(Unix socket symlink at db/current) = %v, want ErrFSCorrupt not a regular file", sockCurErr)
 	}
+
+	// Unix socket symlinked into a ".."-named directory ("r..b/format") must
+	// also report ErrBadVersionFileFormat ("not a regular file").
+	dotsSockRepo := filepath.Join(t.TempDir(), "r..b")
+	if err = os.MkdirAll(dotsSockRepo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(sockFormatPath, filepath.Join(dotsSockRepo, "format")); err != nil {
+		t.Fatal(err)
+	}
+	_, dotsSockErr := Open(ctx, dotsSockRepo)
+	if !errors.Is(dotsSockErr, svn.ErrBadVersionFileFormat) || !strings.Contains(dotsSockErr.Error(), "is not a regular file") {
+		t.Fatalf("Open(Unix socket symlink in r..b/format) = %v, want ErrBadVersionFileFormat not a regular file", dotsSockErr)
+	}
 }

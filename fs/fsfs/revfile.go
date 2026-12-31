@@ -561,11 +561,21 @@ func openMetadataOnce(cleanName string) (*os.File, error) {
 	if !strings.Contains(cleanName, "..") {
 		return openMetadataPath(cleanName)
 	}
-	dirRoot, rootErr := os.OpenRoot(filepath.Dir(cleanName))
+	// Resolve symlinks before confining with os.OpenRoot so valid absolute or
+	// "../" symlinks inside ".."-named directories (e.g. "repo..backup") never
+	// fail with "path escapes from parent".
+	resolved, evalErr := filepath.EvalSymlinks(cleanName)
+	if evalErr != nil {
+		return nil, evalErr //nolint:wrapcheck // caller classifies ErrNotExist and non-regular entries
+	}
+	if !strings.Contains(resolved, "..") {
+		return openMetadataPath(resolved)
+	}
+	dirRoot, rootErr := os.OpenRoot(filepath.Dir(resolved))
 	if rootErr != nil {
 		return nil, rootErr //nolint:wrapcheck // caller classifies ErrNotExist and retries on Windows
 	}
-	f, openErr := dirRoot.OpenFile(filepath.Base(cleanName), openRevFileFlags, 0)
+	f, openErr := dirRoot.OpenFile(filepath.Base(resolved), openRevFileFlags, 0)
 	_ = dirRoot.Close()
 	return f, openErr //nolint:wrapcheck // caller classifies ErrNotExist and retries on Windows
 }

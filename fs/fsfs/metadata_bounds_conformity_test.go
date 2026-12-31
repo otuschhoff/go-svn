@@ -185,6 +185,7 @@ func verifyMetadataNonRegularAndErrorChains(t *testing.T) {
 	if rev, yErr := reopenedDots.YoungestRevision(ctx); yErr != nil || rev != 0 {
 		t.Fatalf("YoungestRevision(repo..backup) = (%d, %v), want (0, nil)", rev, yErr)
 	}
+	verifyMetadataSymlinkBehavior(t, reopenedDots, dotsDir, filepath.Join(dotsDir, "db", "current"))
 }
 
 func verifyMetadataSymlinkBehavior(t *testing.T, v8FS *FS, v8Dir, currentPath string) {
@@ -192,6 +193,7 @@ func verifyMetadataSymlinkBehavior(t *testing.T, v8FS *FS, v8Dir, currentPath st
 	if runtime.GOOS == "windows" {
 		return
 	}
+	_ = os.Remove(currentPath)
 	ctx := t.Context()
 
 	// Readable character device symlink (/dev/null) fails with ErrFSCorrupt ("not a regular file").

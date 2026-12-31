@@ -15,18 +15,26 @@ func checkPlatformMetadataOpenError(cleanName string, openErr error, _ int) (boo
 	if errors.Is(openErr, os.ErrNotExist) {
 		return false, openErr
 	}
-	if !strings.Contains(cleanName, "..") {
+	target := cleanName
+	if strings.Contains(target, "..") {
+		resolved, evalErr := filepath.EvalSymlinks(target)
+		if evalErr != nil {
+			return false, openErr
+		}
+		target = resolved
+	}
+	if !strings.Contains(target, "..") {
 		var st unix.Stat_t
-		if unix.Stat(cleanName, &st) == nil && st.Mode&unix.S_IFMT != unix.S_IFREG {
+		if unix.Stat(target, &st) == nil && st.Mode&unix.S_IFMT != unix.S_IFREG {
 			return false, errNotRegularMetadataFile
 		}
 		return false, openErr
 	}
-	dirRoot, rErr := os.OpenRoot(filepath.Dir(cleanName))
+	dirRoot, rErr := os.OpenRoot(filepath.Dir(target))
 	if rErr != nil {
 		return false, openErr
 	}
-	st, stErr := dirRoot.Stat(filepath.Base(cleanName))
+	st, stErr := dirRoot.Stat(filepath.Base(target))
 	_ = dirRoot.Close()
 	if stErr == nil && !st.Mode().IsRegular() {
 		return false, errNotRegularMetadataFile
