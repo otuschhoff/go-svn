@@ -37,6 +37,7 @@ var (
 	repCacheVFSInitErr  error
 	repCacheVFSInstance = &repCacheRootVFS{
 		dbs:         make(map[string]*repCacheHostDB),
+		opening:     make(map[string]chan struct{}),
 		allowedDirs: make(map[string]*allowedRepCacheDir),
 	}
 	repCacheVFSTestHook func(cleanName string, isMainDB bool) func()
@@ -97,6 +98,7 @@ type repCacheHostDB struct {
 type repCacheRootVFS struct {
 	mu          sync.Mutex
 	dbs         map[string]*repCacheHostDB
+	opening     map[string]chan struct{}
 	allowedDirs map[string]*allowedRepCacheDir
 }
 
@@ -141,8 +143,9 @@ func (v *repCacheRootVFS) resolveAllowedTarget(name string) (string, string, err
 	}
 	v.mu.Lock()
 	entry := v.allowedDirs[canonDir]
+	allowed := entry != nil && entry.refs > 0
 	v.mu.Unlock()
-	if entry == nil || entry.refs <= 0 {
+	if !allowed {
 		return "", "", svn.NewError(svn.ErrFSCorrupt, "rep-cache VFS path escapes allowed repository db directory")
 	}
 	return canonDir, base, nil
@@ -210,35 +213,46 @@ func (v *repCacheRootVFS) openInRepCacheRoot(dir, base string, flag int) (*os.Fi
 	return f, nil
 }
 
+// acquireMainDB serializes initial descriptor creation per cleanName via
+// v.opening so concurrent first opens never open and close a duplicate
+// descriptor while POSIX process-owned F_SETLK locks are active.
 func (v *repCacheRootVFS) acquireMainDB(cleanName, dir, base string, create bool) (*repCacheHostDB, error) {
 	v.mu.Lock()
-	if existing := v.dbs[cleanName]; existing != nil {
-		existing.refs++
+	for {
+		if existing := v.dbs[cleanName]; existing != nil {
+			existing.refs++
+			v.mu.Unlock()
+			return existing, nil
+		}
+		if waitCh := v.opening[cleanName]; waitCh != nil {
+			v.mu.Unlock()
+			<-waitCh
+			v.mu.Lock()
+			continue
+		}
+		waitCh := make(chan struct{})
+		v.opening[cleanName] = waitCh
 		v.mu.Unlock()
-		return existing, nil
-	}
-	v.mu.Unlock()
 
-	flag := os.O_RDWR
-	if create {
-		flag |= os.O_CREATE
-	}
-	f, err := v.openInRepCacheRoot(dir, base, flag)
-	if err != nil {
-		return nil, err
-	}
+		flag := os.O_RDWR
+		if create {
+			flag |= os.O_CREATE
+		}
+		f, err := v.openInRepCacheRoot(dir, base, flag)
 
-	v.mu.Lock()
-	if existing := v.dbs[cleanName]; existing != nil {
-		existing.refs++
+		v.mu.Lock()
+		delete(v.opening, cleanName)
+		if err != nil {
+			close(waitCh)
+			v.mu.Unlock()
+			return nil, err
+		}
+		d := &repCacheHostDB{name: cleanName, f: f, refs: 1}
+		v.dbs[cleanName] = d
+		close(waitCh)
 		v.mu.Unlock()
-		_ = f.Close()
-		return existing, nil
+		return d, nil
 	}
-	d := &repCacheHostDB{name: cleanName, f: f, refs: 1}
-	v.dbs[cleanName] = d
-	v.mu.Unlock()
-	return d, nil
 }
 
 func (v *repCacheRootVFS) releaseMainDB(d *repCacheHostDB) error {
