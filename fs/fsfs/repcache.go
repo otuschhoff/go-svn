@@ -184,7 +184,7 @@ func (c *repCacheConnector) Connect(ctx context.Context) (driver.Conn, error) {
 		conn, err = c.drv.Open(c.dsn)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("connect representation cache %s: %w", c.path, err)
+		return nil, classifyRepCacheConnectErr(c.path, err)
 	}
 	afterInfo, verifyErr := verifyRepCacheFilesInRoot(c.path)
 	if verifyErr != nil {
@@ -410,6 +410,10 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 	if err == nil {
 		insert, err = db.PrepareContext(ctx, `INSERT OR IGNORE INTO rep_cache (hash,revision,offset,size,expanded_size) VALUES (?,?,?,?,?)`)
 	}
+	var cacheInfo os.FileInfo
+	if err == nil {
+		cacheInfo, err = verifyRepCacheFilesInRoot(path)
+	}
 	if err != nil {
 		if lookup != nil {
 			_ = lookup.Close()
@@ -423,6 +427,7 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 		return fmt.Errorf("initialize representation cache %s: %w", path, err)
 	}
 	fs.cache = db
+	fs.cacheInfo = cacheInfo
 	fs.cacheLookup = lookup
 	fs.cacheInsert = insert
 	// Older FS callers have no Close method in their interface.
@@ -477,6 +482,7 @@ func (fs *FS) closeRepCache() error {
 	fs.cacheCleanup.Stop()
 	db := fs.cache
 	fs.cache = nil
+	fs.cacheInfo = nil
 	if err := db.Close(); err != nil {
 		return fmt.Errorf("close representation cache: %w", err)
 	}
@@ -495,7 +501,11 @@ func (t *Transaction) cacheReps(ctx context.Context, reps []*Representation) (er
 	if len(reps) == 0 {
 		return nil
 	}
-	if _, verifyErr := verifyRepCacheFilesInRoot(filepath.Join(fs.path, "db", "rep-cache.db")); verifyErr != nil {
+	curInfo, verifyErr := verifyRepCacheFilesInRoot(filepath.Join(fs.path, "db", "rep-cache.db"))
+	if verifyErr == nil && fs.cacheInfo != nil && !os.SameFile(fs.cacheInfo, curInfo) {
+		verifyErr = svn.NewError(svn.ErrFSCorrupt, "rep-cache.db changed while open")
+	}
+	if verifyErr != nil {
 		_ = fs.closeRepCache()
 		return verifyErr
 	}

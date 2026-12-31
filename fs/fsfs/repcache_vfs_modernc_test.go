@@ -3,6 +3,7 @@
 package fsfs
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -1240,4 +1241,121 @@ func (v *simWinAdapterVFS) OpenLock(string) (vfs.Locker, error) {
 		return v.kernel.openHandle(true), nil
 	}
 	return lk, nil
+}
+
+func TestRepCacheLiveConnectionRegularFileReplacementRejected(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	fs1, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	testutil.Close(t, fs1)
+
+	fs1, err = OpenWithOptions(ctx, repoDir, OpenOptions{KeepRepCacheOpen: true})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(fs1): %v", err)
+	}
+	defer func() { _ = fs1.Close() }()
+
+	commitSingleFile := func(f *FS, base svn.Revnum, name, content string) error {
+		tx, bErr := f.BeginTxn(ctx, base)
+		if bErr != nil {
+			return bErr
+		}
+		defer func() { _ = tx.Abort(ctx) }()
+		root, rErr := tx.Root(ctx)
+		if rErr != nil {
+			return rErr
+		}
+		if mErr := root.MakeFile(ctx, name); mErr != nil {
+			return mErr
+		}
+		if aErr := root.ApplyText(ctx, name, strings.NewReader(content)); aErr != nil {
+			return aErr
+		}
+		_, cErr := tx.Commit(ctx, nil, false)
+		return cErr
+	}
+
+	if err = commitSingleFile(fs1, 0, "/r1.txt", "first revision\n"); err != nil {
+		t.Fatalf("commit r1 on fs1: %v", err)
+	}
+
+	// Build a distinct valid regular SQLite file and atomically replace rep-cache.db
+	// while fs1 retains its live pooled rep-cache connection.
+	donorRepo := filepath.Join(t.TempDir(), "donor")
+	donorFS, err := Create(ctx, donorRepo, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(donor): %v", err)
+	}
+	if err = commitSingleFile(donorFS, 0, "/donor.txt", "donor\n"); err != nil {
+		testutil.Close(t, donorFS)
+		t.Fatalf("commit donor: %v", err)
+	}
+	testutil.Close(t, donorFS)
+	donorRoot, err := os.OpenRoot(filepath.Join(donorRepo, "db"))
+	if err != nil {
+		t.Fatalf("OpenRoot(donor): %v", err)
+	}
+	replacementBytes, err := donorRoot.ReadFile("rep-cache.db")
+	_ = donorRoot.Close()
+	if err != nil {
+		t.Fatalf("ReadFile(donor rep-cache.db): %v", err)
+	}
+
+	dbRoot, err := os.OpenRoot(filepath.Join(repoDir, "db"))
+	if err != nil {
+		t.Fatalf("OpenRoot(repo db): %v", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+	if err = dbRoot.WriteFile("rep-cache.db.new", replacementBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile(rep-cache.db.new): %v", err)
+	}
+	if err = dbRoot.Rename("rep-cache.db.new", "rep-cache.db"); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("platform disallows renaming over open rep-cache.db: %v", err)
+		}
+		t.Fatalf("Rename replacement over live rep-cache.db: %v", err)
+	}
+
+	// Second FS handle must reject reusing fs1's detached descriptor rather than
+	// pairing the unlinked database inode with the replacement's journal path.
+	fs2, err := OpenWithOptions(ctx, repoDir, OpenOptions{KeepRepCacheOpen: true})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(fs2): %v", err)
+	}
+	defer func() { _ = fs2.Close() }()
+
+	if err = commitSingleFile(fs2, 1, "/r2.txt", "second revision\n"); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("fs2 Commit after regular-file replacement = %v, want ErrFSCorrupt", err)
+	}
+	afterFS2Bytes, err := dbRoot.ReadFile("rep-cache.db")
+	if err != nil || !bytes.Equal(afterFS2Bytes, replacementBytes) {
+		t.Fatalf("replacement rep-cache.db mutated after rejected fs2 reuse (err=%v)", err)
+	}
+	// Note: commitSingleFile published r2 before post-commit cacheReps returned ErrFSCorrupt;
+	// verify fs1's retained connection also detects the replacement on r3.
+	if err = commitSingleFile(fs1, 2, "/r3.txt", "third revision\n"); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("fs1 Commit after regular-file replacement = %v, want ErrFSCorrupt", err)
+	}
+
+	if err = fs1.Close(); err != nil {
+		t.Fatalf("fs1.Close: %v", err)
+	}
+	if err = fs2.Close(); err != nil {
+		t.Fatalf("fs2.Close: %v", err)
+	}
+
+	// Once all handles to the detached inode are closed, a fresh FS opens the
+	// replacement regular file cleanly.
+	fs3, err := Open(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("Open(fs3): %v", err)
+	}
+	defer func() { _ = fs3.Close() }()
+	if err = commitSingleFile(fs3, 3, "/r4.txt", "fourth revision\n"); err != nil {
+		t.Fatalf("fs3 Commit on replacement rep-cache.db: %v", err)
+	}
 }

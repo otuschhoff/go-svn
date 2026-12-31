@@ -4,6 +4,7 @@ package fsfs
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"os"
 )
@@ -31,4 +32,8 @@ func registerRepCacheTarget(_ *url.URL, driverName, _, _ string, _ os.FileInfo) 
 
 func migrateWALRepCacheLocked(_ context.Context, _ url.URL, _, _ string, _ os.FileInfo) error {
 	return nil
+}
+
+func classifyRepCacheConnectErr(path string, connectErr error) error {
+	return fmt.Errorf("connect representation cache %s: %w", path, connectErr)
 }

@@ -44,6 +44,29 @@ func activeRepCacheVFSForRepo(canonDir string) *repCacheRootVFS {
 	return repCacheVFSByPath[canonDir]
 }
 
+func classifyRepCacheConnectErr(path string, connectErr error) error {
+	cleanPath := filepath.Clean(path)
+	dir, base := filepath.Dir(cleanPath), filepath.Base(cleanPath)
+	inst := activeRepCacheVFSForRepo(dir)
+	if inst == nil {
+		return fmt.Errorf("connect representation cache %s: %w", path, connectErr)
+	}
+	inst.mu.Lock()
+	existing := inst.dbs[cleanPath]
+	if existing != nil {
+		existing.refs++
+	}
+	inst.mu.Unlock()
+	if existing != nil {
+		verifyErr := inst.verifyExistingMainDB(dir, base, existing.f)
+		_ = inst.releaseMainDB(existing)
+		if errors.Is(verifyErr, svn.ErrFSCorrupt) {
+			return errors.Join(verifyErr, connectErr)
+		}
+	}
+	return fmt.Errorf("connect representation cache %s: %w", path, connectErr)
+}
+
 // registerRepCacheTarget binds each physical <repo>/db directory to its own
 // dedicated modernc.org/sqlite/vfs registration for built-in "sqlite"
 // connections so a crafted super-journal in repository A cannot reference
@@ -351,6 +374,35 @@ func verifyOpenedRepCacheHandle(f *os.File, base string, lstatInfo os.FileInfo) 
 	return f, nil
 }
 
+// verifyExistingMainDB checks that dir still resolves to the authorized dbRoot
+// and that base on disk still refers to the exact file backing existing f
+// without opening a second database descriptor (preserving POSIX F_SETLK locks).
+func (v *repCacheRootVFS) verifyExistingMainDB(dir, base string, f *os.File) error {
+	dbRoot, err := v.openVerifiedAllowedRoot(dir)
+	if err != nil {
+		return err
+	}
+	onDiskInfo, lstatErr := dbRoot.Lstat(base)
+	_ = dbRoot.Close()
+	if lstatErr != nil {
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is missing")
+		}
+		return fmt.Errorf("stat %s: %w", base, lstatErr)
+	}
+	if onDiskInfo.Mode()&os.ModeSymlink != 0 || !onDiskInfo.Mode().IsRegular() {
+		return svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is not a regular file")
+	}
+	openInfo, fstatErr := f.Stat()
+	if fstatErr != nil {
+		return fmt.Errorf("stat open %s: %w", base, fstatErr)
+	}
+	if !os.SameFile(onDiskInfo, openInfo) {
+		return svn.NewError(svn.ErrFSCorrupt, "rep-cache.db changed while open")
+	}
+	return nil
+}
+
 // acquireMainDB serializes initial descriptor creation and final descriptor
 // close per cleanName via v.opening so concurrent opens never open or close a
 // duplicate descriptor while POSIX process-owned F_SETLK locks are active.
@@ -375,6 +427,9 @@ func (v *repCacheRootVFS) acquireMainDB(cleanName, dir, base string, openFlags i
 			}
 			existing.refs++
 			v.mu.Unlock()
+			if err := v.verifyExistingMainDB(dir, base, existing.f); err != nil {
+				return nil, errors.Join(err, v.releaseMainDB(existing))
+			}
 			return existing, nil
 		}
 		waitCh := make(chan struct{})

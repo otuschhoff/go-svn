@@ -37,6 +37,7 @@ type FS struct {
 	minUnpackedRev   atomic.Int64
 	cacheMu          sync.Mutex
 	cache            *sql.DB
+	cacheInfo        os.FileInfo
 	cacheLookup      *sql.Stmt
 	cacheInsert      *sql.Stmt
 	cacheCleanup     runtime.Cleanup
