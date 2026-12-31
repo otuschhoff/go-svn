@@ -56,3 +56,13 @@ func BenchmarkLockUnlockSingle(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkLockDigestLongPath(b *testing.B) {
+	const longPath = "/trunk/services/authentication/internal/middleware/token_validator_conformity_test.go"
+	b.ReportAllocs()
+	for b.Loop() {
+		if d := lockDigest(longPath); len(d) != 32 {
+			b.Fatal(d)
+		}
+	}
+}

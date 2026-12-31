@@ -2,9 +2,12 @@ package fsfs
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -365,6 +368,206 @@ func TestLockBatchConcurrentContention(t *testing.T) {
 	for i, w := range wins {
 		if w != 1 {
 			t.Fatalf("file %d had %d lock winners, want 1", i, w)
+		}
+	}
+}
+
+func TestLockAutoTokenNegativeExpirationAndIndexCorruptionConformity(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	filesystem, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = filesystem.Close() })
+
+	seedLockConformityFiles(t, filesystem, 12)
+	verifyLockTokenAndExpirationRules(t, filesystem, repoDir)
+	verifyLockIndexAndFileCorruptionGuards(t, filesystem)
+	verifyLongPathLockDigestParity(t)
+}
+
+func seedLockConformityFiles(t *testing.T, filesystem *FS, count int) {
+	t.Helper()
+	ctx := t.Context()
+	txn, err := filesystem.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = root.MakeDir(ctx, "/trunk"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range count {
+		p := fmt.Sprintf("/trunk/f%02d.txt", i)
+		if err = root.MakeFile(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		if err = root.ApplyText(ctx, p, strings.NewReader("data\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = txn.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func verifyLockTokenAndExpirationRules(t *testing.T, filesystem *FS, repoDir string) {
+	t.Helper()
+	ctx := t.Context()
+
+	// 1. Pre-epoch negative expiration timestamps fail upfront with ErrIncorrectParams
+	// (subversion/libsvn_fs/fs-loader.c:svn_fs_lock_many) without touching db/locks.
+	for _, negExp := range []time.Time{
+		time.Unix(-1, 0).UTC(),
+		time.Date(1969, 12, 31, 23, 59, 59, 999999000, time.UTC),
+	} {
+		if _, err := filesystem.Lock(ctx, "/trunk/f00.txt", "opaquelocktoken:neg", "alice", "", negExp, false); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Fatalf("Lock(expiration=%v) = %v, want ErrIncorrectParams", negExp, err)
+		}
+	}
+	if got, err := filesystem.GetLock(ctx, "/trunk/f00.txt"); err != nil || got != nil {
+		t.Fatalf("GetLock after rejected negative expiration = (%+v, %v), want (nil, nil)", got, err)
+	}
+
+	// 2. Non-ASCII and ASCII control characters are rejected at Lock entry,
+	// whereas printable ASCII space (0x20) is permitted per fs-loader.c:1383.
+	for _, badToken := range []string{
+		"opaquelocktoken:ctrl\x1fhere",
+		"opaquelocktoken:tab\there",
+		"opaquelocktoken:ümlaut",
+		"opaquelocktoken:\x80high",
+	} {
+		if _, err := filesystem.Lock(ctx, "/trunk/f00.txt", badToken, "alice", "", time.Time{}, false); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Fatalf("Lock(token=%q) = %v, want ErrIncorrectParams", badToken, err)
+		}
+	}
+
+	// 3. Empty token auto-generates distinct opaquelocktoken:<uuid> URIs
+	// (subversion/libsvn_fs_fs/lock.c:lock_body -> svn_fs_fs__generate_lock_token).
+	lk0, err := filesystem.Lock(ctx, "/trunk/f00.txt", "", "alice", "auto single", time.Time{}, false)
+	if err != nil || lk0 == nil || !strings.HasPrefix(lk0.Token, "opaquelocktoken:") {
+		t.Fatalf("Lock(empty token) = (%+v, %v), want generated opaquelocktoken", lk0, err)
+	}
+	batchRes, err := filesystem.LockBatch(ctx, []fsapi.BatchLockTarget{
+		{Path: "/trunk/f01.txt"},
+		{Path: "/trunk/f02.txt"},
+	}, "alice", "auto batch", time.Time{}, false)
+	if err != nil || batchRes[0].Err != nil || batchRes[1].Err != nil {
+		t.Fatalf("LockBatch(empty tokens) = (%+v, %v)", batchRes, err)
+	}
+	if !strings.HasPrefix(batchRes[0].Lock.Token, "opaquelocktoken:") ||
+		!strings.HasPrefix(batchRes[1].Lock.Token, "opaquelocktoken:") ||
+		batchRes[0].Lock.Token == batchRes[1].Lock.Token {
+		t.Fatalf("generated tokens not unique opaquelocktoken URIs: %q vs %q", batchRes[0].Lock.Token, batchRes[1].Lock.Token)
+	}
+
+	// Native svnadmin lslocks interoperability check when installed.
+	if svnadmin, lookErr := exec.LookPath("svnadmin"); lookErr == nil {
+		out, cmdErr := exec.CommandContext(ctx, svnadmin, "lslocks", repoDir).CombinedOutput() //nolint:gosec // test binary invocation on t.TempDir()
+		if cmdErr != nil {
+			t.Fatalf("svnadmin lslocks failed: %v\n%s", cmdErr, out)
+		}
+		if !strings.Contains(string(out), lk0.Token) || !strings.Contains(string(out), batchRes[0].Lock.Token) {
+			t.Fatalf("svnadmin lslocks missing generated tokens:\n%s", out)
+		}
+	}
+}
+
+func verifyLockIndexAndFileCorruptionGuards(t *testing.T, filesystem *FS) {
+	t.Helper()
+	ctx := t.Context()
+
+	// Lock 10 files so GetLocks exercises visitedLockDigests spill (>8 entries)
+	// and deduplicates repeated child digests injected into the parent index.
+	targets := make([]fsapi.BatchLockTarget, 9)
+	for i := range targets {
+		targets[i] = fsapi.BatchLockTarget{Path: fmt.Sprintf("/trunk/f%02d.txt", i+3)}
+	}
+	if _, err := filesystem.LockBatch(ctx, targets, "alice", "spill", time.Time{}, true); err != nil {
+		t.Fatal(err)
+	}
+	trunkIdx := filesystem.lockPath(lockDigest("/trunk"))
+	dupDigest := lockDigest("/trunk/f03.txt")
+	var childrenList strings.Builder
+	for i := range 12 {
+		childrenList.WriteString(lockDigest(fmt.Sprintf("/trunk/f%02d.txt", i)))
+		childrenList.WriteByte('\n')
+	}
+	// Append duplicate leaf digests at the end.
+	childrenList.WriteString(dupDigest + "\n" + dupDigest + "\n")
+	if err := writeLockFile(trunkIdx, svn.Props{"children": []byte(childrenList.String())}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	locks, err := filesystem.GetLocks(ctx, "/trunk", svn.DepthInfinity)
+	if err != nil || len(locks) != 12 {
+		t.Fatalf("GetLocks(/trunk) with duplicate index entries = (%d, %v), want 12", len(locks), err)
+	}
+
+	// Inject a corrupt non-MD5 child token into /trunk's index: both GetLocks and
+	// updateLockIndexBatch (via Lock/Unlock) must fail with ErrFSCorrupt.
+	if err = writeLockFile(trunkIdx, svn.Props{"children": []byte("not-a-valid-md5-digest\n")}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = filesystem.GetLocks(ctx, "/trunk", svn.DepthInfinity); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("GetLocks(corrupt child digest) = %v, want ErrFSCorrupt", err)
+	}
+	if err = filesystem.Unlock(ctx, "/trunk/f00.txt", "", true); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("Unlock(corrupt parent index child digest) = %v, want ErrFSCorrupt", err)
+	}
+
+	// Replace a lock file path with a directory: readLockBytes must report ErrFSCorrupt.
+	badLockPath := filesystem.lockPath(lockDigest("/trunk/nonregular.txt"))
+	if err = os.MkdirAll(badLockPath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = filesystem.GetLock(ctx, "/trunk/nonregular.txt"); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("GetLock(directory at lock path) = %v, want ErrFSCorrupt", err)
+	}
+
+	// On-disk lock files with control/non-ASCII tokens or control-char paths fail with ErrFSCorrupt.
+	for _, badProps := range []svn.Props{
+		{
+			"path":           []byte("/trunk/f01.txt"),
+			"token":          []byte("opaquelocktoken:with\x1fctrl"),
+			"owner":          []byte("alice"),
+			"is_dav_comment": []byte("0"),
+			"creation_date":  []byte("2026-01-01T00:00:00.000000Z"),
+		},
+		{
+			"path":           []byte("/trunk/f01.txt"),
+			"token":          []byte("opaquelocktoken:\x80nonascii"),
+			"owner":          []byte("alice"),
+			"is_dav_comment": []byte("0"),
+			"creation_date":  []byte("2026-01-01T00:00:00.000000Z"),
+		},
+		{
+			"path":           []byte("/trunk/bad\x01name.txt"),
+			"token":          []byte("opaquelocktoken:ctrlpath"),
+			"owner":          []byte("alice"),
+			"is_dav_comment": []byte("0"),
+			"creation_date":  []byte("2026-01-01T00:00:00.000000Z"),
+		},
+	} {
+		if _, parseErr := parseLock(badProps); !errors.Is(parseErr, svn.ErrFSCorrupt) {
+			t.Fatalf("parseLock(%v) = %v, want ErrFSCorrupt", badProps, parseErr)
+		}
+	}
+}
+
+func verifyLongPathLockDigestParity(t *testing.T) {
+	t.Helper()
+	for _, n := range []int{48, 256, 257, 600} {
+		longPath := "/" + strings.Repeat("a", n-1)
+		sum := md5.Sum([]byte(longPath))
+		want := hex.EncodeToString(sum[:])
+		if got := lockDigest(longPath); got != want {
+			t.Fatalf("lockDigest(len=%d) = %q, want %q", n, got, want)
 		}
 	}
 }

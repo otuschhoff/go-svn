@@ -4,11 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -22,16 +21,33 @@ import (
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
+const (
+	opaqueLockScheme      = "opaquelocktoken:"
+	lockDigestStackBytes  = 256
+	inlineVisitedLocksCap = 8
+	asciiSpace            = ' '
+	asciiDEL              = 0x7f
+)
+
+//nolint:gochecknoglobals // read-only 1-byte slices reused when serializing lock hashfiles
+var (
+	lockDAVFalseBytes = []byte("0")
+	lockDAVTrueBytes  = []byte("1")
+)
+
 func lockError(code svn.Code, detail string) *svn.Error {
 	return svn.NewError(code, code.DefaultMessage()+": "+detail)
 }
 
+// validLockToken enforces non-empty printable 7-bit ASCII bytes without
+// control characters (0x20..0x7e, matching subversion/libsvn_fs/fs-loader.c:svn_fs_lock_many
+// svn_ctype_isascii && !svn_ctype_iscntrl and repos.validateLockToken).
 func validLockToken(value string) bool {
 	if value == "" {
 		return false
 	}
 	for i := range len(value) {
-		if b := value[i]; b < ' ' || b == 0x7f {
+		if b := value[i]; b < asciiSpace || b >= asciiDEL {
 			return false
 		}
 	}
@@ -75,7 +91,10 @@ func (filesystem *FS) GetLock(ctx context.Context, nodePath string) (*svn.Lock, 
 	return lock, nil
 }
 
-// Lock publishes a lock on nodePath, replacing any active lock only when steal is set.
+// Lock publishes a lock on nodePath, replacing any active lock only when steal
+// is set. When token is empty, Lock generates a fresh "opaquelocktoken:<uuid>"
+// URI (matching subversion/libsvn_fs_fs/lock.c:lock_body). Non-zero expiration
+// timestamps before the Unix epoch fail with [svn.ErrIncorrectParams].
 func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment string, expiration time.Time, steal bool) (*svn.Lock, error) {
 	if filesystem == nil {
 		return nil, svn.ErrIncorrectParams
@@ -98,6 +117,9 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 // LockBatch acquires locks across targets under a single repository write-lock
 // acquisition, sharing one HEAD RevisionRoot snapshot and coalescing dirty
 // ancestor lock-index rewrites per directory (porting libsvn_fs_fs/lock.c:lock_body).
+// Targets with an empty Token receive a generated "opaquelocktoken:<uuid>" URI;
+// non-zero expiration timestamps prior to the Unix epoch fail upfront with
+// [svn.ErrIncorrectParams] (matching libsvn_fs/fs-loader.c:svn_fs_lock_many).
 func (filesystem *FS) LockBatch(ctx context.Context, targets []fsapi.BatchLockTarget, owner, comment string, expiration time.Time, steal bool) ([]fsapi.BatchLockResult, error) {
 	if filesystem == nil {
 		return nil, svn.ErrIncorrectParams
@@ -111,6 +133,11 @@ func (filesystem *FS) LockBatch(ctx context.Context, targets []fsapi.BatchLockTa
 	}
 	if owner == "" || strings.IndexByte(owner, 0) >= 0 || strings.IndexByte(comment, 0) >= 0 {
 		return nil, lockError(svn.ErrIncorrectParams, "invalid lock parameters")
+	}
+	// Apache Subversion 1.15.0 libsvn_fs/fs-loader.c:svn_fs_lock_many rejects
+	// negative apr_time_t expiration timestamps (before 1970-01-01T00:00:00Z).
+	if !expiration.IsZero() && expiration.UnixMicro() < 0 {
+		return nil, lockError(svn.ErrIncorrectParams, "negative lock expiration date")
 	}
 	results := make([]fsapi.BatchLockResult, len(targets))
 	err := filesystem.withDBLock(ctx, "write-lock", func() error {
@@ -246,7 +273,15 @@ func (filesystem *FS) prepareLockUnderLock(
 	if err != nil {
 		return nil, "", nil, err
 	}
-	if canonical == "/" || !validLockToken(t.Token) {
+	if canonical == "/" {
+		return nil, "", nil, lockError(svn.ErrIncorrectParams, "invalid lock parameters")
+	}
+	// Apache Subversion 1.15.0 libsvn_fs_fs/lock.c:lock_body generates a fresh
+	// opaquelocktoken:<uuid> when the caller omits target->token.
+	token := t.Token
+	if token == "" {
+		token = opaqueLockScheme + randomUUID()
+	} else if !validLockToken(token) {
 		return nil, "", nil, lockError(svn.ErrIncorrectParams, "invalid lock parameters")
 	}
 	if t.CheckRevision {
@@ -273,7 +308,7 @@ func (filesystem *FS) prepareLockUnderLock(
 	}
 	lock := &svn.Lock{
 		Path:           canonical,
-		Token:          t.Token,
+		Token:          token,
 		Owner:          owner,
 		Comment:        comment,
 		IsDAVComment:   t.DAVComment,
@@ -318,22 +353,23 @@ func (filesystem *FS) checkLockTargetWithRoot(ctx context.Context, head svn.Revn
 }
 
 func (filesystem *FS) writeLockLeaf(digest string, lock *svn.Lock, children []string, perm os.FileMode) error {
+	davFlag := lockDAVFalseBytes
+	if lock.IsDAVComment {
+		davFlag = lockDAVTrueBytes
+	}
 	values := svn.Props{
 		"path":           []byte(lock.Path),
 		"token":          []byte(lock.Token),
 		"owner":          []byte(lock.Owner),
 		"comment":        []byte(lock.Comment),
-		"is_dav_comment": []byte("0"),
+		"is_dav_comment": davFlag,
 		"creation_date":  []byte(svn.FormatDate(lock.CreationDate)),
-	}
-	if lock.IsDAVComment {
-		values["is_dav_comment"] = []byte("1")
 	}
 	if !lock.ExpirationDate.IsZero() {
 		values["expiration_date"] = []byte(svn.FormatDate(lock.ExpirationDate.UTC()))
 	}
 	if len(children) > 0 {
-		values["children"] = []byte(strings.Join(children, "\n") + "\n")
+		values["children"] = formatLockChildrenSlice(children)
 	}
 	return writeLockFile(filesystem.lockPath(digest), values, perm)
 }
@@ -424,7 +460,7 @@ func (filesystem *FS) unlockOneUnderLock(
 		}
 	}
 	if len(children) > 0 {
-		if writeErr := writeLockFile(filePath, svn.Props{"children": []byte(strings.Join(children, "\n") + "\n")}, perm); writeErr != nil {
+		if writeErr := writeLockFile(filePath, svn.Props{"children": formatLockChildrenSlice(children)}, perm); writeErr != nil {
 			return "", "", writeErr
 		}
 	} else if rmErr := removeLockFile(filePath); rmErr != nil {
@@ -434,13 +470,17 @@ func (filesystem *FS) unlockOneUnderLock(
 }
 
 // scheduleLockAncestors records childDigest on every ancestor directory of
-// nodePath up to "/" (matching libsvn_fs_fs/lock.c:schedule_index_update).
+// canonical nodePath up to "/" (matching libsvn_fs_fs/lock.c:schedule_index_update)
+// using prefix slicing without repeated path.Clean allocations.
 func scheduleLockAncestors(dirty map[string][]string, nodePath, childDigest string) {
-	for parent := path.Dir(nodePath); ; parent = path.Dir(parent) {
-		dirty[parent] = append(dirty[parent], childDigest)
-		if parent == "/" {
-			return
+	for cur := nodePath; cur != "/"; {
+		slash := strings.LastIndexByte(cur, '/')
+		parent := "/"
+		if slash > 0 {
+			parent = cur[:slash]
 		}
+		dirty[parent] = append(dirty[parent], childDigest)
+		cur = parent
 	}
 }
 
@@ -479,6 +519,9 @@ func readLockBytes(name string) ([]byte, error) {
 	if errors.Is(err, svnio.ErrFileTooLarge) {
 		return nil, corruptIndex("metadata file exceeds maximum size")
 	}
+	if statInfo, statErr := os.Stat(name); statErr == nil && !statInfo.Mode().IsRegular() {
+		return nil, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
+	}
 	return nil, fmt.Errorf("read lock file %q: %w", name, err)
 }
 
@@ -497,13 +540,71 @@ func readLockHash(data []byte) (svn.Props, error) {
 	return values, nil
 }
 
+func parseLockChildrenBytes(raw []byte) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var children []string
+	for rest := raw; ; {
+		field, after := nextASCIIField(rest)
+		if len(field) == 0 {
+			return children
+		}
+		children = append(children, string(field))
+		rest = after
+	}
+}
+
+func formatLockChildrenSlice(children []string) []byte {
+	total := 0
+	for _, child := range children {
+		total += len(child) + 1
+	}
+	out := make([]byte, 0, total)
+	for _, child := range children {
+		out = append(out, child...)
+		out = append(out, '\n')
+	}
+	return out
+}
+
 func formatSortedLockChildren(set map[string]struct{}) []byte {
 	children := make([]string, 0, len(set))
 	for child := range set {
 		children = append(children, child)
 	}
 	slices.Sort(children)
-	return []byte(strings.Join(children, "\n") + "\n")
+	return formatLockChildrenSlice(children)
+}
+
+func buildUpdatedLockChildren(raw []byte, childDigests []string, add bool) (map[string]struct{}, int, error) {
+	var set map[string]struct{}
+	for rest := raw; ; {
+		field, after := nextASCIIField(rest)
+		if len(field) == 0 {
+			break
+		}
+		rest = after
+		if !validHexDigest(field, md5.Size) {
+			return nil, 0, lockError(svn.ErrFSCorrupt, "invalid lock digest")
+		}
+		if set == nil {
+			set = make(map[string]struct{}, len(childDigests)+4)
+		}
+		set[string(field)] = struct{}{}
+	}
+	origCount := len(set)
+	if add && set == nil && len(childDigests) > 0 {
+		set = make(map[string]struct{}, len(childDigests))
+	}
+	for _, d := range childDigests {
+		if add {
+			set[d] = struct{}{}
+		} else {
+			delete(set, d)
+		}
+	}
+	return set, origCount, nil
 }
 
 func updateLockIndexBatch(name string, childDigests []string, add bool, perm os.FileMode) error {
@@ -511,22 +612,16 @@ func updateLockIndexBatch(name string, childDigests []string, add bool, perm os.
 	if err != nil || (!add && data == nil) {
 		return err
 	}
+	if data == nil && len(childDigests) == 1 {
+		return writeLockFile(name, svn.Props{"children": formatLockChildrenSlice(childDigests)}, perm)
+	}
 	values, err := readLockHash(data)
 	if err != nil {
 		return err
 	}
-	existingChildren := strings.Fields(string(values["children"]))
-	set := make(map[string]struct{}, len(existingChildren)+len(childDigests))
-	for _, child := range existingChildren {
-		set[child] = struct{}{}
-	}
-	origCount := len(set)
-	for _, d := range childDigests {
-		if add {
-			set[d] = struct{}{}
-		} else {
-			delete(set, d)
-		}
+	set, origCount, err := buildUpdatedLockChildren(values["children"], childDigests, add)
+	if err != nil {
+		return err
 	}
 	// Matching lock.c:add_to_digest / remove_from_digest, skip rewriting
 	// unchanged parent indexes while still cleaning up empty orphan files.
@@ -621,9 +716,60 @@ func removeLockFile(name string) error {
 	return nil
 }
 
+const lowerHexDigits = "0123456789abcdef"
+
 func lockDigest(nodePath string) string {
-	digest := md5.Sum([]byte(nodePath))
-	return hex.EncodeToString(digest[:])
+	var digest [md5.Size]byte
+	if len(nodePath) <= lockDigestStackBytes {
+		var stack [lockDigestStackBytes]byte
+		n := copy(stack[:], nodePath)
+		digest = md5.Sum(stack[:n])
+	} else {
+		var slowDigest [md5.Size]byte
+		h := acquireRepHash(&repMD5Pool, md5.New)
+		_, _ = io.WriteString(h, nodePath)
+		copy(digest[:], h.Sum(slowDigest[:0]))
+		h.Reset()
+		repMD5Pool.Put(h)
+	}
+	var hexBuf [md5.Size * 2]byte
+	for i, b := range digest {
+		hexBuf[i*2] = lowerHexDigits[b>>4]
+		hexBuf[i*2+1] = lowerHexDigits[b&0x0f]
+	}
+	return string(hexBuf[:])
+}
+
+type visitedLockDigests struct {
+	inline [inlineVisitedLocksCap]string
+	count  int
+	spill  map[string]struct{}
+}
+
+func (v *visitedLockDigests) mark(digest string) bool {
+	for i := range min(v.count, len(v.inline)) {
+		if v.inline[i] == digest {
+			return false
+		}
+	}
+	if v.spill != nil {
+		if _, exists := v.spill[digest]; exists {
+			return false
+		}
+		v.spill[digest] = struct{}{}
+		return true
+	}
+	if v.count < len(v.inline) {
+		v.inline[v.count] = digest
+		v.count++
+		return true
+	}
+	v.spill = make(map[string]struct{}, len(v.inline)+4)
+	for _, existing := range v.inline {
+		v.spill[existing] = struct{}{}
+	}
+	v.spill[digest] = struct{}{}
+	return true
 }
 
 func (filesystem *FS) lockPath(digest string) string {
@@ -655,18 +801,20 @@ func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.D
 	}
 	now := time.Now()
 	children, err := filesystem.collectLock(digest, canonical, depth, now, result)
-	if err != nil {
-		return nil, err
+	if err != nil || depth == svn.DepthEmpty || len(children) == 0 {
+		return result, err
 	}
-	if depth == svn.DepthEmpty {
-		return result, nil
-	}
+	var visited visitedLockDigests
+	visited.mark(digest)
 	for _, child := range children {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
 		if !validHexDigest(child, md5.Size) {
 			return nil, lockError(svn.ErrFSCorrupt, "invalid lock digest")
+		}
+		if !visited.mark(child) {
+			continue
 		}
 		if _, err := filesystem.collectLock(child, canonical, depth, now, result); err != nil {
 			return nil, err
@@ -702,7 +850,7 @@ func readLockFile(name string) (*svn.Lock, []string, error) {
 		return nil, nil, err
 	}
 	lock, err := parseLock(values)
-	return lock, strings.Fields(string(values["children"])), err
+	return lock, parseLockChildrenBytes(values["children"]), err
 }
 
 func parseLock(values svn.Props) (*svn.Lock, error) {
@@ -710,8 +858,8 @@ func parseLock(values svn.Props) (*svn.Lock, error) {
 	if len(values["path"]) == 0 {
 		return nil, nil
 	}
-	davComment := string(values["is_dav_comment"])
-	if davComment != "0" && davComment != "1" {
+	davComment := values["is_dav_comment"]
+	if len(davComment) != 1 || (davComment[0] != '0' && davComment[0] != '1') {
 		return nil, lockError(svn.ErrFSCorrupt, "invalid is_dav_comment in lock file")
 	}
 	lock := &svn.Lock{
@@ -719,10 +867,9 @@ func parseLock(values svn.Props) (*svn.Lock, error) {
 		Token:        string(values["token"]),
 		Owner:        string(values["owner"]),
 		Comment:      string(values["comment"]),
-		IsDAVComment: davComment == "1",
+		IsDAVComment: davComment[0] == '1',
 	}
-	canonicalPath, pathErr := cleanPath(lock.Path)
-	if pathErr != nil || canonicalPath == "/" || canonicalPath != lock.Path {
+	if !isCanonicalLockPath(lock.Path) {
 		return nil, lockError(svn.ErrFSCorrupt, "invalid path in lock file")
 	}
 	if !validLockToken(lock.Token) || lock.Owner == "" || len(values["creation_date"]) == 0 {
@@ -742,6 +889,18 @@ func parseLock(values svn.Props) (*svn.Lock, error) {
 		}
 	}
 	return lock, nil
+}
+
+func isCanonicalLockPath(value string) bool {
+	if len(value) <= 1 || value[0] != '/' || value[len(value)-1] == '/' || hasASCIIControl(value) {
+		return false
+	}
+	for seg := range strings.SplitSeq(value[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func lockWithinDepth(parent, child string, depth svn.Depth) bool {
