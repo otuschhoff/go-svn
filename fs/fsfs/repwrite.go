@@ -105,11 +105,11 @@ func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation) (*Repres
 		if err := tracker.visit(r); err != nil {
 			return nil, err
 		}
-		// Guard 2*MaxLinearDeltification+2 against signed int64 overflow when a
-		// caller configures a huge MaxLinearDeltification threshold; maxRepresentationDepth
-		// already caps the absolute chain walk.
-		if n >= maxRepresentationDepth ||
-			(fs.config.MaxLinearDeltification >= 0 && fs.config.MaxLinearDeltification < maxRepresentationDepth && n >= 2*fs.config.MaxLinearDeltification+2) {
+		// Preserve negative MaxLinearDeltification rejection (2*neg+2 <= 0) while
+		// guarding 2*MaxLinearDeltification+2 against signed int64 overflow on
+		// large positive configurations; maxRepresentationDepth caps the walk.
+		if fs.config.MaxLinearDeltification < 0 || n >= maxRepresentationDepth ||
+			(fs.config.MaxLinearDeltification < maxRepresentationDepth && n >= 2*fs.config.MaxLinearDeltification+2) {
 			return nil, nil
 		}
 		if shard := revShard(r.Revision, fs.format); shard != last {

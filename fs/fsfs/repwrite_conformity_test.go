@@ -105,6 +105,32 @@ func TestCheckDeltaChainMaxLinearDeltificationOverflowConformity(t *testing.T) {
 		}
 	}
 
+	// Negative MaxLinearDeltification (accepted by fsfs.conf down to math.MinInt32)
+	// must continue rejecting delta bases cleanly rather than bypassing the limit.
+	for _, negLimit := range []int64{-1, math.MinInt32} {
+		fsys.config.MaxLinearDeltification = negLimit
+		txNegIface, bErr := fsys.BeginTxn(ctx, 1)
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		txNeg := txNegIface.(*Transaction)
+		rNegIface, rErr := txNeg.Root(ctx)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		node, _, reqErr := rNegIface.(*TxnRoot).require(ctx, "/big.txt")
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		if baseRep, dErr := txNeg.deltaBase(ctx, node, false); dErr != nil || baseRep != nil {
+			t.Fatalf("deltaBase(MaxLinearDeltification=%d) = (%+v, %v), want (nil, nil)", negLimit, baseRep, dErr)
+		}
+		if aErr := txNeg.Abort(ctx); aErr != nil {
+			t.Fatal(aErr)
+		}
+	}
+	fsys.config.MaxLinearDeltification = math.MaxInt64
+
 	// Commit r2 under MaxLinearDeltification = math.MaxInt64 and verify roundtrip + svnadmin verify.
 	txCommit, err := fsys.BeginTxn(ctx, 1)
 	if err != nil {
