@@ -441,7 +441,7 @@ func (root *Root) readChangedPaths(ctx context.Context) (map[string]fsapi.PathCh
 		if err != nil {
 			return nil, err
 		}
-		return scanChanges(io.NewSectionReader(file.reader, offset, file.index.footer.l2pOffset-offset), nil)
+		return scanChanges(ctx, io.NewSectionReader(file.reader, offset, file.index.footer.l2pOffset-offset))
 	}
 	_, offset, trailerErr := file.physicalTrailer(ctx)
 	if trailerErr != nil {
@@ -456,7 +456,7 @@ func (root *Root) readChangedPaths(ctx context.Context) (map[string]fsapi.PathCh
 	if end < 0 {
 		return nil, svn.NewError(svn.ErrFSCorrupt, "invalid changed paths range")
 	}
-	return parseChanges(trimmed[:end])
+	return readChanges(ctx, trimmed[:end], nil)
 }
 
 // NodeCreatedRevision returns the revision that created the current node version.
@@ -593,22 +593,53 @@ func readLegacyNodeOriginOnDisk(originsDir, shardName, canonicalKey string, curr
 	return readNodeOriginFromFile(filepath.Join(originsDir, canonicalKey), canonicalKey, current)
 }
 
-func readNodeOriginFromFile(shardPath, canonicalKey string, current ID) (svn.Revnum, bool, error) {
+func readNodeOriginBytes(shardPath string) ([]byte, error) {
+	info, statErr := os.Stat(shardPath)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return nil, nil
+	}
+	if statErr != nil {
+		return nil, fmt.Errorf("stat node-origins %q: %w", shardPath, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "node-origins file is not a regular file")
+	}
+	if info.Size() > maxLockFileBytes {
+		return nil, corruptIndex("node-origins file exceeds maximum size")
+	}
 	raw, err := svnio.ReadFileLimit(shardPath, maxLockFileBytes)
 	if errors.Is(err, os.ErrNotExist) {
-		return svn.InvalidRevnum, false, nil
+		return nil, nil
 	}
 	if err != nil {
 		if errors.Is(err, svnio.ErrFileTooLarge) {
-			return svn.InvalidRevnum, false, corruptIndex("node-origins file exceeds maximum size")
+			return nil, corruptIndex("node-origins file exceeds maximum size")
 		}
-		return svn.InvalidRevnum, false, fmt.Errorf("read node-origins %q: %w", shardPath, err)
+		return nil, fmt.Errorf("read node-origins %q: %w", shardPath, err)
 	}
+	return raw, nil
+}
+
+func parseNodeOriginHash(raw []byte) (svn.Props, error) {
 	var src bytes.Reader
 	src.Reset(raw)
-	values, err := hashfile.Read(&src)
+	reader := acquireRepBufReader(&src)
+	defer releaseRepBufReader(reader)
+	values, err := hashfile.Read(reader)
 	if err != nil {
-		return svn.InvalidRevnum, false, svn.Wrap(svn.ErrFSCorrupt, "malformed node origin data: "+err.Error(), err)
+		return nil, svn.Wrap(svn.ErrFSCorrupt, "malformed node origin data: "+err.Error(), err)
+	}
+	return values, nil
+}
+
+func readNodeOriginFromFile(shardPath, canonicalKey string, current ID) (svn.Revnum, bool, error) {
+	raw, err := readNodeOriginBytes(shardPath)
+	if err != nil || raw == nil {
+		return svn.InvalidRevnum, false, err
+	}
+	values, err := parseNodeOriginHash(raw)
+	if err != nil {
+		return svn.InvalidRevnum, false, err
 	}
 	entry, ok := values[canonicalKey]
 	if !ok {
@@ -643,20 +674,16 @@ func persistNodeOriginToFile(shardPath, canonicalKey, originIDStr string) error 
 		}
 		return fmt.Errorf("create node-origins directory: %w", mkErr)
 	}
+	raw, err := readNodeOriginBytes(shardPath)
+	if err != nil {
+		return err
+	}
 	var values svn.Props
-	raw, err := svnio.ReadFileLimit(shardPath, maxLockFileBytes)
-	if err == nil {
-		var src bytes.Reader
-		src.Reset(raw)
-		values, err = hashfile.Read(&src)
+	if raw != nil {
+		values, err = parseNodeOriginHash(raw)
 		if err != nil {
-			return svn.Wrap(svn.ErrFSCorrupt, "malformed node origin data: "+err.Error(), err)
+			return err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		if errors.Is(err, svnio.ErrFileTooLarge) {
-			return corruptIndex("node-origins file exceeds maximum size")
-		}
-		return fmt.Errorf("read node-origins %q: %w", shardPath, err)
 	}
 	if values == nil {
 		values = make(svn.Props, 1)

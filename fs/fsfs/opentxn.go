@@ -202,7 +202,7 @@ func (t *Transaction) load(ctx context.Context) error {
 		return err
 	}
 	t.changeSize = int64(len(data))
-	if _, err = readChanges(data, t.root); err != nil {
+	if _, err = readChanges(ctx, data, t.root); err != nil {
 		return err
 	}
 	seen := make(map[ID]bool)

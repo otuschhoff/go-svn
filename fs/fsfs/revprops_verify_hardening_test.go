@@ -268,7 +268,7 @@ func TestVerifyCancellationAndNilGuards(t *testing.T) {
 		tableBuf.Write(tmp[:binary.PutUvarint(tmp[:], 4)])
 	}
 	// Cancel right after reading the first page by using a canceling reader.
-	cancelingTable := bufio.NewReaderSize(&cancelAfterReadBytes{data: tableBuf.Bytes(), after: 2, cancel: midCancel}, 1)
+	cancelingTable := &varintReader{r: bufio.NewReaderSize(&cancelAfterReadBytes{data: tableBuf.Bytes(), after: 2, cancel: midCancel}, 1), limit: 64}
 	if _, err = h.readPageTable(midCtx, cancelingTable, []uint64{2}, 64); err != context.Canceled { //nolint:errorlint // verifying Tier-1 unwrapped context.Canceled identity
 		t.Fatalf("readPageTable(mid-cancel inner page loop) = %v, want context.Canceled", err)
 	}

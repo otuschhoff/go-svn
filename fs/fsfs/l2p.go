@@ -1,9 +1,8 @@
 package fsfs
 
 import (
-	"bufio"
 	"context"
-	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -60,6 +59,13 @@ func (filesystem *FS) readIndex(ctx context.Context, file *revisionFile, path st
 	return nil
 }
 
+func l2pReadOrCorruptError(err error, detail string) error {
+	if err != nil && !errors.Is(err, svn.ErrFSCorrupt) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("read L2P index: %w", err)
+	}
+	return corruptIndex(detail)
+}
+
 func readHeader(ctx context.Context, reader io.ReaderAt, size int64, first svn.Revnum, count int64) (*l2pHeader, error) {
 	if reader == nil {
 		return nil, svn.ErrIncorrectParams
@@ -72,32 +78,35 @@ func readHeader(ctx context.Context, reader io.ReaderAt, size int64, first svn.R
 		return nil, err
 	}
 	length := footer.p2lOffset - footer.l2pOffset
+	if length < int64(len(l2pIndexMarker)) {
+		return nil, corruptIndex("missing L2P index marker")
+	}
 	section := io.NewSectionReader(reader, footer.l2pOffset, length)
 	r := acquireRepBufReader(section)
 	defer releaseRepBufReader(r)
 	var prefix [len(l2pIndexMarker)]byte
 	if _, err = io.ReadFull(r, prefix[:]); err != nil || string(prefix[:]) != l2pIndexMarker {
-		return nil, corruptIndex("missing L2P index marker")
+		return nil, l2pReadOrCorruptError(err, "missing L2P index marker")
 	}
-	start, err := binary.ReadUvarint(r)
+	stream := varintReader{r: r, limit: length - int64(len(l2pIndexMarker))}
+	start, err := stream.unsigned()
 	if err != nil || first < 0 || start != uint64(first) {
-		return nil, corruptIndex("invalid L2P first revision")
+		return nil, l2pReadOrCorruptError(err, "invalid L2P first revision")
 	}
-	pageSize, err := binary.ReadUvarint(r)
+	pageSize, err := stream.unsigned()
 	if err != nil || !powerOfTwoUnsigned(pageSize) || pageSize > uint64(math.MaxInt)/l2pEntrySizeBytes {
-		return nil, corruptIndex("invalid L2P page size")
+		return nil, l2pReadOrCorruptError(err, "invalid L2P page size")
 	}
-	counts, err := readL2PCounts(ctx, r, count, length)
+	counts, err := readL2PCounts(ctx, &stream, count, length)
 	if err != nil {
 		return nil, err
 	}
 	h := &l2pHeader{footer: footer, first: first, pageSize: pageSize}
-	total, err := h.readPageTable(ctx, r, counts, length)
+	total, err := h.readPageTable(ctx, &stream, counts, length)
 	if err != nil {
 		return nil, err
 	}
-	pos, err := section.Seek(0, io.SeekCurrent)
-	if err != nil || pos-int64(r.Buffered()) != length-total {
+	if stream.remaining() != total {
 		return nil, corruptIndex("incomplete L2P index")
 	}
 	for _, group := range h.revisions {
@@ -113,23 +122,23 @@ const (
 	maxL2PInitialCap = 4096
 )
 
-func readL2PCounts(ctx context.Context, r *bufio.Reader, count, length int64) ([]uint64, error) {
-	revisions, err := binary.ReadUvarint(r)
+func readL2PCounts(ctx context.Context, stream *varintReader, count, length int64) ([]uint64, error) {
+	revisions, err := stream.unsigned()
 	if err != nil || count <= 0 || count > length || revisions != uint64(count) {
-		return nil, corruptIndex("invalid L2P revision count")
+		return nil, l2pReadOrCorruptError(err, "invalid L2P revision count")
 	}
-	pages, err := binary.ReadUvarint(r)
+	pages, err := stream.unsigned()
 	if err != nil || pages < revisions || pages > math.MaxInt64 || int64(pages) > length/2 {
-		return nil, corruptIndex("invalid L2P page count")
+		return nil, l2pReadOrCorruptError(err, "invalid L2P page count")
 	}
 	counts := make([]uint64, 0, min(revisions, maxL2PInitialCap))
 	for range revisions {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		n, readErr := binary.ReadUvarint(r)
+		n, readErr := stream.unsigned()
 		if readErr != nil || n == 0 || n > pages {
-			return nil, corruptIndex("invalid L2P revision page count")
+			return nil, l2pReadOrCorruptError(readErr, "invalid L2P revision page count")
 		}
 		pages -= n
 		counts = append(counts, n)
@@ -141,7 +150,7 @@ func readL2PCounts(ctx context.Context, r *bufio.Reader, count, length int64) ([
 }
 
 // The table stores sizes; offsets stay relative until the total payload size is known.
-func (h *l2pHeader) readPageTable(ctx context.Context, r *bufio.Reader, counts []uint64, length int64) (int64, error) {
+func (h *l2pHeader) readPageTable(ctx context.Context, stream *varintReader, counts []uint64, length int64) (int64, error) {
 	h.revisions = make([][]l2pPage, 0, len(counts))
 	var total int64
 	for _, n := range counts {
@@ -153,13 +162,13 @@ func (h *l2pHeader) readPageTable(ctx context.Context, r *bufio.Reader, counts [
 			if err := ctx.Err(); err != nil {
 				return 0, err
 			}
-			bytes, err := binary.ReadUvarint(r)
+			bytes, err := stream.unsigned()
 			if err != nil || bytes == 0 || bytes > math.MaxInt64 || int64(bytes) > length-total {
-				return 0, corruptIndex("invalid L2P page size")
+				return 0, l2pReadOrCorruptError(err, "invalid L2P page size")
 			}
-			entries, err := binary.ReadUvarint(r)
+			entries, err := stream.unsigned()
 			if err != nil || entries == 0 || entries > math.MaxInt64 || entries > h.pageSize || entries > bytes || i < n-1 && entries != h.pageSize {
-				return 0, corruptIndex("invalid L2P page header")
+				return 0, l2pReadOrCorruptError(err, "invalid L2P page header")
 			}
 			group = append(group, l2pPage{total, int64(bytes), int64(entries)})
 			total += int64(bytes)
@@ -172,20 +181,21 @@ func (h *l2pHeader) readPageTable(ctx context.Context, r *bufio.Reader, counts [
 func (h *l2pHeader) readPage(ctx context.Context, reader io.ReaderAt, p l2pPage) ([]int64, error) {
 	r := acquireRepBufReader(io.NewSectionReader(reader, p.offset, p.size))
 	defer releaseRepBufReader(r)
+	stream := varintReader{r: r, limit: p.size}
 	offsets := make([]int64, 0, min(maxL2PInitialCap, p.entries))
 	var offset int64
 	for range p.entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		delta, err := binary.ReadVarint(r)
+		delta, err := stream.signed()
 		if err != nil || delta < -offset || delta > h.footer.l2pOffset-offset {
-			return nil, corruptIndex("invalid L2P offset")
+			return nil, l2pReadOrCorruptError(err, "invalid L2P offset")
 		}
 		offset += delta
 		offsets = append(offsets, offset-1)
 	}
-	if _, err := r.ReadByte(); err != io.EOF {
+	if stream.remaining() != 0 {
 		return nil, corruptIndex("L2P page size mismatch")
 	}
 	return offsets, nil

@@ -3,6 +3,9 @@ package fsfs
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"io"
 	"strconv"
 	"sync"
@@ -61,15 +64,91 @@ func (t *Transaction) rememberLegacyID(path, id string) {
 }
 
 func parseChanges(data []byte) (map[string]fs.PathChange, error) {
-	return readChanges(data, nil)
+	return readChanges(context.Background(), data, nil)
 }
 
-func readChanges(data []byte, root *TxnRoot) (map[string]fs.PathChange, error) {
-	hint := 0
-	if root == nil && len(data) > 0 {
-		hint = min(bytes.Count(data, []byte{'\n'})/2, maxInitialChangesMapCap)
+func initialChangesMap(data []byte, root *TxnRoot) map[string]fs.PathChange {
+	if root != nil {
+		return nil
 	}
-	return scanChangesWithHint(bytes.NewReader(data), root, hint)
+	hint := 0
+	if len(data) > 0 {
+		sample := data[:min(len(data), 32<<10)]
+		hint = min(bytes.Count(sample, []byte{'\n'})/2, maxInitialChangesMapCap)
+	}
+	return make(map[string]fs.PathChange, hint)
+}
+
+func readChanges(ctx context.Context, data []byte, root *TxnRoot) (map[string]fs.PathChange, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := initialChangesMap(data, root)
+	recordLegacyID := root != nil && root.transaction.filesystem.format.Number < 4
+	cursor := sliceChangeCursor{rest: data}
+	for step := 0; ; step++ {
+		if step&63 == 63 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		lineBytes, copyfromBytes, ok, err := cursor.nextRecord(root == nil)
+		if err != nil || !ok {
+			return result, err
+		}
+		id, change, err := decodeChangeRecordBytes(lineBytes, copyfromBytes, recordLegacyID)
+		if err != nil {
+			return nil, err
+		}
+		if err = applyScannedChange(result, root, recordLegacyID, id, change); err != nil {
+			return nil, err
+		}
+	}
+}
+
+type sliceChangeCursor struct {
+	rest []byte
+}
+
+func (c *sliceChangeCursor) nextRecord(stopAtBlank bool) ([]byte, []byte, bool, error) {
+	for {
+		lineBytes, ok, err := c.nextLine()
+		if err != nil || !ok {
+			return nil, nil, false, err
+		}
+		// low_level.c:313: a blank first line terminates a committed changes item.
+		if len(lineBytes) == 0 {
+			if stopAtBlank {
+				return nil, nil, false, nil
+			}
+			continue
+		}
+		copyfromBytes, hasCopyfrom, copyErr := c.nextLine()
+		if copyErr != nil {
+			return nil, nil, false, copyErr
+		}
+		if !hasCopyfrom {
+			return nil, nil, false, svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.Error()+": changed path copyfrom line is missing")
+		}
+		return lineBytes, copyfromBytes, true, nil
+	}
+}
+
+func (c *sliceChangeCursor) nextLine() ([]byte, bool, error) {
+	if len(c.rest) == 0 {
+		return nil, false, nil
+	}
+	line, after, hasNL := bytes.Cut(c.rest, []byte{'\n'})
+	if hasNL {
+		c.rest = after
+	} else {
+		c.rest = nil
+	}
+	line = bytes.TrimSuffix(line, []byte{'\r'})
+	if len(line) >= maxChangesLineBytes {
+		return nil, false, svn.Wrap(svn.ErrFSCorrupt, "scan changed paths: "+bufio.ErrTooLong.Error(), bufio.ErrTooLong)
+	}
+	return line, true, nil
 }
 
 const (
@@ -83,15 +162,15 @@ var changesScannerBufPool = sync.Pool{
 	New: func() any { return new([changesScannerInitBuf]byte) },
 }
 
-func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, error) {
-	return scanChangesWithHint(reader, root, 0)
+func wrapChangesScanError(err error) error {
+	if errors.Is(err, bufio.ErrTooLong) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return svn.Wrap(svn.ErrFSCorrupt, "scan changed paths: "+err.Error(), err)
+	}
+	return fmt.Errorf("scan changed paths: %w", err)
 }
 
-func scanChangesWithHint(reader io.Reader, root *TxnRoot, mapCapHint int) (map[string]fs.PathChange, error) {
-	var result map[string]fs.PathChange
-	if root == nil {
-		result = make(map[string]fs.PathChange, mapCapHint)
-	}
+func scanChanges(ctx context.Context, reader io.Reader) (map[string]fs.PathChange, error) {
+	result := make(map[string]fs.PathChange)
 	bufPtr, ok := changesScannerBufPool.Get().(*[changesScannerInitBuf]byte)
 	if !ok || bufPtr == nil {
 		bufPtr = new([changesScannerInitBuf]byte)
@@ -99,26 +178,27 @@ func scanChangesWithHint(reader io.Reader, root *TxnRoot, mapCapHint int) (map[s
 	defer changesScannerBufPool.Put(bufPtr)
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(bufPtr[:], maxChangesLineBytes)
-	recordLegacyID := root != nil && root.transaction.filesystem.format.Number < 4
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		lineBytes := scanner.Bytes()
 		// low_level.c:313: a blank first line terminates the changes item.
-		if len(lineBytes) == 0 && root == nil {
+		if len(lineBytes) == 0 {
 			break
 		}
-		if len(lineBytes) == 0 {
-			continue
-		}
-		id, change, err := readChangeBytes(scanner, lineBytes, recordLegacyID)
+		_, change, err := readChangeBytes(scanner, lineBytes, false)
 		if err != nil {
 			return nil, err
 		}
-		if err = applyScannedChange(result, root, recordLegacyID, id, change); err != nil {
-			return nil, err
+		if change.Kind == fs.ChangeReset {
+			delete(result, change.Path)
+		} else {
+			result[change.Path] = change
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, svn.Wrap(svn.ErrFSCorrupt, "scan changed paths: "+err.Error(), err)
+		return nil, wrapChangesScanError(err)
 	}
 	return result, nil
 }
@@ -140,6 +220,42 @@ func applyScannedChange(result map[string]fs.PathChange, root *TxnRoot, recordLe
 
 // A change occupies two lines, even when the copy source is empty.
 func readChangeBytes(scanner *bufio.Scanner, line []byte, keepID bool) (string, fs.PathChange, error) {
+	// Parse line before advancing scanner onto the copyfrom line, which reuses
+	// scanner's internal buffer.
+	id, change, err := parseChangeFirstLineBytes(line, keepID)
+	if err != nil {
+		return "", fs.PathChange{}, err
+	}
+	if !scanner.Scan() {
+		if scanErr := scanner.Err(); scanErr != nil {
+			return "", fs.PathChange{}, wrapChangesScanError(scanErr)
+		}
+		return "", fs.PathChange{}, svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.Error()+": changed path copyfrom line is missing")
+	}
+	if copyfrom := scanner.Bytes(); len(copyfrom) != 0 {
+		change.CopyFromRev, change.CopyFromPath, err = readRevisionPathBytes(copyfrom, false, "")
+		if err != nil {
+			return "", fs.PathChange{}, err
+		}
+	}
+	return id, change, nil
+}
+
+func decodeChangeRecordBytes(line, copyfrom []byte, keepID bool) (string, fs.PathChange, error) {
+	id, change, err := parseChangeFirstLineBytes(line, keepID)
+	if err != nil {
+		return "", fs.PathChange{}, err
+	}
+	if len(copyfrom) != 0 {
+		change.CopyFromRev, change.CopyFromPath, err = readRevisionPathBytes(copyfrom, false, "")
+		if err != nil {
+			return "", fs.PathChange{}, err
+		}
+	}
+	return id, change, nil
+}
+
+func parseChangeFirstLineBytes(line []byte, keepID bool) (string, fs.PathChange, error) {
 	if bytes.IndexByte(line, 0) >= 0 {
 		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path", string(line))
 	}
@@ -174,7 +290,7 @@ func readChangeBytes(scanner *bufio.Scanner, line []byte, keepID bool) (string, 
 	if keepID {
 		id = string(idBytes)
 	}
-	change := fs.PathChange{
+	return id, fs.PathChange{
 		Path:              name,
 		Kind:              action,
 		NodeKind:          kind,
@@ -182,17 +298,7 @@ func readChangeBytes(scanner *bufio.Scanner, line []byte, keepID bool) (string, 
 		PropsModified:     string(propBytes) == "true",
 		MergeinfoModified: mergeinfoModified,
 		CopyFromRev:       svn.InvalidRevnum,
-	}
-	if !scanner.Scan() {
-		return "", fs.PathChange{}, svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.Error()+": changed path copyfrom line is missing")
-	}
-	if copyfrom := scanner.Bytes(); len(copyfrom) != 0 {
-		change.CopyFromRev, change.CopyFromPath, err = readRevisionPathBytes(copyfrom, false, "")
-		if err != nil {
-			return "", fs.PathChange{}, err
-		}
-	}
-	return id, change, nil
+	}, nil
 }
 
 func validChangeFlagBytes(value []byte) bool {
