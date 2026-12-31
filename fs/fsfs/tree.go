@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -521,7 +522,7 @@ func (root *Root) resolveLegacyNodeOrigin(ctx context.Context, cleaned string, n
 		return svn.InvalidRevnum, err
 	}
 	if hasShard {
-		if persistErr := persistNodeOriginToFile(shardPath, canonicalKey, originNode.ID.String()); persistErr != nil {
+		if persistErr := root.filesystem.persistNodeOriginLocked(ctx, shardPath, canonicalKey, originNode.ID.String()); persistErr != nil {
 			return svn.InvalidRevnum, persistErr
 		}
 	}
@@ -556,11 +557,27 @@ func readNodeOriginFromFile(shardPath, canonicalKey string, current ID) (svn.Rev
 	return originID.Revision, true, nil
 }
 
+func isReadOnlyOriginCacheError(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EROFS)
+}
+
+func (filesystem *FS) persistNodeOriginLocked(ctx context.Context, shardPath, canonicalKey, originIDStr string) error {
+	err := filesystem.withDBLock(ctx, "write-lock", func() error {
+		return persistNodeOriginToFile(shardPath, canonicalKey, originIDStr)
+	})
+	if err != nil && isReadOnlyOriginCacheError(err) {
+		return nil
+	}
+	return err
+}
+
 func persistNodeOriginToFile(shardPath, canonicalKey, originIDStr string) error {
 	originsDir := filepath.Dir(shardPath)
 	if mkErr := os.MkdirAll(originsDir, repoDirMode); mkErr != nil {
-		// Read-only repositories ignore EACCES/EROFS cache-write failures (fs_fs.c:svn_fs_fs__set_node_origin).
-		return nil //nolint:nilerr // node-origins is a best-effort reconstructible cache on read-only mounts
+		if isReadOnlyOriginCacheError(mkErr) {
+			return nil
+		}
+		return fmt.Errorf("create node-origins directory: %w", mkErr)
 	}
 	var values svn.Props
 	raw, err := svnio.ReadFileLimit(shardPath, maxLockFileBytes)
@@ -575,7 +592,7 @@ func persistNodeOriginToFile(shardPath, canonicalKey, originIDStr string) error 
 		if errors.Is(err, svnio.ErrFileTooLarge) {
 			return corruptIndex("node-origins file exceeds maximum size")
 		}
-		return nil
+		return fmt.Errorf("read node-origins %q: %w", shardPath, err)
 	}
 	if values == nil {
 		values = make(svn.Props, 1)
@@ -586,16 +603,18 @@ func persistNodeOriginToFile(shardPath, canonicalKey, originIDStr string) error 
 		return nil
 	}
 	values[canonicalKey] = []byte(originIDStr)
-	_ = writeTxnHash(shardPath, values)
+	if writeErr := writeTxnHash(shardPath, values); writeErr != nil && !isReadOnlyOriginCacheError(writeErr) {
+		return writeErr
+	}
 	return nil
 }
 
 func (root *Root) walkLegacyOriginNode(ctx context.Context, curPath string, startNode NodeRevision) (NodeRevision, error) {
 	curRoot := root
 	node := startNode
-	for seenCopies := 0; ; seenCopies++ {
-		if seenCopies > maxRepresentationDepth {
-			return NodeRevision{}, svn.NewError(svn.ErrFSCorrupt, "cyclic copy history")
+	for {
+		if err := ctx.Err(); err != nil {
+			return NodeRevision{}, err
 		}
 		nextRoot, nextPath, nextNode, stepped, err := curRoot.stepOriginCopySource(ctx, curPath)
 		if err != nil {
@@ -625,6 +644,9 @@ func (root *Root) stepOriginCopySource(ctx context.Context, curPath string) (*Ro
 	if err != nil || !copyRev.IsValid() {
 		return nil, "", NodeRevision{}, false, err
 	}
+	if copyRev > root.revision {
+		return nil, "", NodeRevision{}, false, svn.NewError(svn.ErrFSCorrupt, "future closest-copy revision")
+	}
 	copyRoot, err := root.ancestorRoot(ctx, copyRev)
 	if err != nil {
 		return nil, "", NodeRevision{}, false, err
@@ -633,8 +655,8 @@ func (root *Root) stepOriginCopySource(ctx context.Context, curPath string) (*Ro
 	if err != nil {
 		return nil, "", NodeRevision{}, false, err
 	}
-	if !found || !change.CopyFromRev.IsValid() || change.CopyFromPath == "" {
-		return nil, "", NodeRevision{}, false, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("copyroot %s@%d has no copy source", copyPath, copyRev))
+	if !found || !change.CopyFromRev.IsValid() || change.CopyFromPath == "" || change.CopyFromRev >= copyRev {
+		return nil, "", NodeRevision{}, false, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("copyroot %s@%d has invalid copy source", copyPath, copyRev))
 	}
 	suffix := strings.TrimPrefix(strings.TrimPrefix(curPath, copyPath), "/")
 	srcPath := path.Join(change.CopyFromPath, suffix)
