@@ -134,6 +134,7 @@ func verifyMetadataNonRegularAndErrorChains(t *testing.T) {
 	if err = os.Remove(currentPath); err != nil {
 		t.Fatal(err)
 	}
+	verifyMetadataSymlinkBehavior(t, v8FS, v8Dir, currentPath)
 
 	// Restore valid db/current and test POSIX permission preservation.
 	if err = os.WriteFile(currentPath, []byte("0\n"), 0o600); err != nil {
@@ -166,6 +167,42 @@ func verifyMetadataNonRegularAndErrorChains(t *testing.T) {
 	}
 	if _, v2Err := v2FS.YoungestRevision(ctx); !errors.Is(v2Err, svn.ErrFSCorrupt) || !strings.Contains(v2Err.Error(), "not a regular file") {
 		t.Fatalf("Format 2 YoungestRevision(directory at db/current) = %v, want ErrFSCorrupt not a regular file", v2Err)
+	}
+}
+
+func verifyMetadataSymlinkBehavior(t *testing.T, v8FS *FS, v8Dir, currentPath string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	ctx := t.Context()
+
+	// Readable character device symlink (/dev/null) fails with ErrFSCorrupt ("not a regular file").
+	if err := os.Symlink("/dev/null", currentPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, devErr := v8FS.YoungestRevision(ctx); !errors.Is(devErr, svn.ErrFSCorrupt) || !strings.Contains(devErr.Error(), "not a regular file") {
+		t.Fatalf("YoungestRevision(/dev/null at db/current) = %v, want ErrFSCorrupt not a regular file", devErr)
+	}
+	if err := os.Remove(currentPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both absolute and "../" symlinks to regular metadata files remain readable.
+	sharedCurrent := filepath.Join(v8Dir, "shared-current")
+	if err := os.WriteFile(sharedCurrent, []byte("0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{sharedCurrent, "../shared-current"} {
+		if err := os.Symlink(target, currentPath); err != nil {
+			t.Fatal(err)
+		}
+		if rev, symErr := v8FS.YoungestRevision(ctx); symErr != nil || rev != 0 {
+			t.Fatalf("YoungestRevision(symlink -> %q) = (%d, %v), want (0, nil)", target, rev, symErr)
+		}
+		if err := os.Remove(currentPath); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

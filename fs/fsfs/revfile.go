@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -532,8 +533,9 @@ const (
 )
 
 const (
-	winMetadataOpenRetries = 5
-	winMetadataMaxDelay    = 16 * time.Millisecond
+	// Match internal/svnio/rename_windows.go transient sharing retry window (~12s).
+	winMetadataOpenRetries = 100
+	winMetadataMaxDelay    = 125 * time.Millisecond
 )
 
 var errNotRegularMetadataFile = errors.New("metadata file is not a regular file")
@@ -551,32 +553,22 @@ func statRegularMetadataHandle(f *os.File) (os.FileInfo, error) {
 	return info, nil
 }
 
-func checkWindowsMetadataRetry(dirRoot *os.Root, base string, openErr error, retries int) (bool, error) {
-	if runtime.GOOS != "windows" || errors.Is(openErr, os.ErrNotExist) {
-		return false, openErr
-	}
-	if st, stErr := dirRoot.Stat(base); stErr == nil && !st.Mode().IsRegular() {
-		return false, errNotRegularMetadataFile
-	}
-	if retries >= winMetadataOpenRetries {
-		return false, openErr
-	}
-	return true, nil
+func openMetadataPath(p string) (*os.File, error) {
+	return os.OpenFile(p, openRevFileFlags, 0) //nolint:gosec,wrapcheck // repository metadata path cleaned by openMetadataDescriptor
 }
 
-// openMetadataDescriptor opens name inside an os.Root with openRevFileFlags
-// (including O_NONBLOCK on Unix so writerless FIFOs cannot block open) and
-// verifies f.Stat().Mode().IsRegular() on that exact descriptor.
+// openMetadataDescriptor opens name with openRevFileFlags (including O_NONBLOCK
+// on Unix so writerless FIFOs cannot block open), preserving absolute and
+// relative symlinks while verifying f.Stat().Mode().IsRegular() on that exact
+// open descriptor.
 func openMetadataDescriptor(name string) (*os.File, os.FileInfo, error) {
-	dirRoot, rootErr := os.OpenRoot(filepath.Dir(name))
-	if rootErr != nil {
-		return nil, nil, rootErr //nolint:wrapcheck // callers classify ErrNotExist and ErrPermission directly
+	cleanName := filepath.Clean(name)
+	if strings.Contains(cleanName, "..") {
+		return nil, nil, svn.ErrFSPathSyntax
 	}
-	defer func() { _ = dirRoot.Close() }()
-	base := filepath.Base(name)
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
-		f, openErr := dirRoot.OpenFile(base, openRevFileFlags, 0)
+		f, openErr := openMetadataPath(cleanName)
 		if openErr == nil {
 			info, statErr := statRegularMetadataHandle(f)
 			if statErr != nil {
@@ -584,7 +576,7 @@ func openMetadataDescriptor(name string) (*os.File, os.FileInfo, error) {
 			}
 			return f, info, nil
 		}
-		retry, finalErr := checkWindowsMetadataRetry(dirRoot, base, openErr, retries)
+		retry, finalErr := checkWindowsMetadataRetry(cleanName, openErr, retries)
 		if !retry {
 			return nil, nil, finalErr
 		}
