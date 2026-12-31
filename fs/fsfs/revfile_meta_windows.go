@@ -20,7 +20,7 @@ func isWindowsDirectoryEntry(cleanName string) bool {
 	return stErr == nil && st.IsDir()
 }
 
-func checkWindowsMetadataRetry(cleanName string, openErr error, retries int) (bool, error) {
+func checkPlatformMetadataOpenError(cleanName string, openErr error, retries int) (bool, error) {
 	if errors.Is(openErr, os.ErrNotExist) {
 		return false, openErr
 	}

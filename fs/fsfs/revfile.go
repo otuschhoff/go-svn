@@ -576,7 +576,7 @@ func openMetadataDescriptor(name string) (*os.File, os.FileInfo, error) {
 			}
 			return f, info, nil
 		}
-		retry, finalErr := checkWindowsMetadataRetry(cleanName, openErr, retries)
+		retry, finalErr := checkPlatformMetadataOpenError(cleanName, openErr, retries)
 		if !retry {
 			return nil, nil, finalErr
 		}
