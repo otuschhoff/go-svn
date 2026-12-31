@@ -49,25 +49,22 @@ func TestOpenTxnApacheEmptyDirConformity(t *testing.T) {
 	// Rewrite both new-dir noderevs into Apache dag.c:make_entry on-disk form:
 	// omit "text: -1" and remove their .children files.
 	rawTx := tx.(*Transaction)
-	txnDir, err := os.OpenRoot(rawTx.directory())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = txnDir.Close() }()
-	for _, id := range []string{"_0", "_1"} {
-		nodeName := "node." + id + ".0"
-		data, readErr := txnDir.ReadFile(nodeName)
-		if readErr != nil {
-			t.Fatal(readErr)
+	withOpenRoot(t, rawTx.directory(), func(txnDir *os.Root) {
+		for _, id := range []string{"_0", "_1"} {
+			nodeName := "node." + id + ".0"
+			data, readErr := txnDir.ReadFile(nodeName)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			stripped := strings.ReplaceAll(string(data), "text: -1\n", "")
+			if writeErr := txnDir.WriteFile(nodeName, []byte(stripped), 0o600); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			if rmErr := txnDir.Remove(nodeName + ".children"); rmErr != nil {
+				t.Fatal(rmErr)
+			}
 		}
-		stripped := strings.ReplaceAll(string(data), "text: -1\n", "")
-		if writeErr := txnDir.WriteFile(nodeName, []byte(stripped), 0o600); writeErr != nil {
-			t.Fatal(writeErr)
-		}
-		if rmErr := txnDir.Remove(nodeName + ".children"); rmErr != nil {
-			t.Fatal(rmErr)
-		}
-	}
+	})
 
 	resumed, err := fsys.OpenTxn(ctx, tx.Name())
 	if err != nil {
@@ -464,10 +461,160 @@ func TestOpenTxnProtorevEntryAndFramingBoundsConformity(t *testing.T) {
 	// 3. restoreChildren checks ctx.Err() across directory entries.
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	seen := make(map[ID]bool)
-	if err = rawLogTx.restoreChildren(canceledCtx, rawLogTx.root.node, seen, 1); !errors.Is(err, context.Canceled) {
+	state := &txnRestoreState{seen: make(map[ID]bool)}
+	if err = rawLogTx.restoreChildren(canceledCtx, rawLogTx.root.node, state, 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("restoreChildren(canceled) = %v, want context.Canceled", err)
 	}
+
+	verifyBasedDeltaAndPaddedPlainHeaderBounds(t)
+}
+
+func withOpenRoot(t *testing.T, dir string, fn func(*os.Root)) {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+	}()
+	fn(root)
+}
+
+func verifyBasedDeltaAndPaddedPlainHeaderBounds(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+
+	// A. Based DELTA header ("DELTA 1 <item> <len>\n", > 6 bytes) on logical addressing:
+	// inflating rep.Length by 1 byte stays <= entry.size - 13 (so a fixed 13-byte
+	// check would miss it), yet actualHeaderLen + rep.Length + 7 > entry.size must
+	// fail OpenTxn with ErrFSCorrupt.
+	deltaDir := filepath.Join(t.TempDir(), "based-delta-repo")
+	deltaFS, err := Create(ctx, deltaDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testutil.Close(t, deltaFS) })
+
+	tx1, err := deltaFS.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, err := tx1.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseBody := strings.Repeat("deltifiable-committed-base-line\n", 8)
+	if err = r1.MakeFile(ctx, "/based.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = r1.ApplyText(ctx, "/based.txt", strings.NewReader(baseBody)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx1.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	tx2, err := deltaFS.BeginTxn(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := tx2.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r2.ApplyText(ctx, "/based.txt", strings.NewReader(baseBody+"delta-edit\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err = r2.MakeFile(ctx, "/trailing.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = r2.ApplyText(ctx, "/trailing.txt", strings.NewReader(strings.Repeat("trailing\n", 6))); err != nil {
+		t.Fatal(err)
+	}
+	rawTx2 := tx2.(*Transaction)
+	basedNodeName := "node." + findChildMutableFile(t, rawTx2.directory(), "/based.txt")
+	withOpenRoot(t, rawTx2.directory(), func(txnDir *os.Root) {
+		origBased, rErr := txnDir.ReadFile(basedNodeName)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		origLen := extractNodeTextLength(t, string(origBased))
+		// +1 byte still satisfies origLen+1 <= entry.size - 13 because "DELTA 1 ..." > 6 bytes!
+		if wErr := txnDir.WriteFile(basedNodeName, []byte(replaceNodeTextLength(t, string(origBased), origLen+1)), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+	})
+	if _, err = deltaFS.OpenTxn(ctx, tx2.Name()); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("OpenTxn(based DELTA +1 byte length overrun) = %v, want ErrFSCorrupt", err)
+	}
+
+	// B. Padded PLAIN header ("PLAIN      \n", 12 bytes) on physical addressing:
+	// rep.Length = protoSize - 14 satisfies rep.Length <= protoSize - 13, yet
+	// 12 + rep.Length + 7 > protoSize must fail OpenTxn with ErrFSCorrupt.
+	padDir := filepath.Join(t.TempDir(), "padded-plain-repo")
+	padFS, err := Create(ctx, padDir, CreateOptions{Format: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testutil.Close(t, padFS) })
+
+	padTx, err := padFS.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padRoot, err := padTx.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = padRoot.MakeFile(ctx, "/pad.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = padRoot.ApplyText(ctx, "/pad.txt", strings.NewReader("0123456789abcdef\n")); err != nil {
+		t.Fatal(err)
+	}
+	rawPadTx := padTx.(*Transaction)
+	paddedContainer := []byte("PLAIN      \n0123456789abcdef\nENDREP\n")
+	if err = os.WriteFile(rawPadTx.protorevPath(), paddedContainer, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	padNodeName := "node." + findChildMutableFile(t, rawPadTx.directory(), "/pad.txt")
+	// Set rep.Length = len(paddedContainer) - 14 (<= protoSize - 13, but > protoSize - 12 - 7).
+	sneakyLen := int64(len(paddedContainer)) - 14
+	withOpenRoot(t, rawPadTx.directory(), func(txnDir *os.Root) {
+		origPad, rErr := txnDir.ReadFile(padNodeName)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if wErr := txnDir.WriteFile(padNodeName, []byte(replaceNodeTextLength(t, string(origPad), sneakyLen)), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+	})
+	if _, err = padFS.OpenTxn(ctx, padTx.Name()); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("OpenTxn(padded PLAIN framing overrun len=%d, protoSize=%d) = %v, want ErrFSCorrupt",
+			sneakyLen, len(paddedContainer), err)
+	}
+}
+
+func extractNodeTextLength(t *testing.T, record string) int64 {
+	t.Helper()
+	for line := range strings.SplitSeq(record, "\n") {
+		if after, ok := strings.CutPrefix(line, "text: "); ok {
+			fields := strings.Fields(after)
+			if len(fields) < 5 {
+				t.Fatalf("unexpected text line: %q", line)
+			}
+			n, err := strconv.ParseInt(fields[2], 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+	}
+	t.Fatalf("missing text: header in:\n%s", record)
+	return 0
 }
 
 func replaceNodeTextLength(t *testing.T, record string, newLength int64) string {
