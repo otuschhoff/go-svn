@@ -36,6 +36,9 @@ const (
 	protoP2LChecksumOffset       = 24
 	protoP2LItemOffset           = 40
 	protoL2PItemOffset           = 8
+	// minProtorevRepFraming is the smallest valid FSFS representation container
+	// overhead in protorev ("PLAIN\n" or "DELTA\n" header + "ENDREP\n" trailer).
+	minProtorevRepFraming = int64(len("PLAIN\n") + len(repTrailer))
 )
 
 // validTxnName matches ^[0-9]+-[0-9a-z]+$ without regex overhead.
@@ -92,8 +95,10 @@ func readTxnFile(op, filePath string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-// OpenTxn resumes a transaction from its FSFS files, not from a process cache.
-// libsvn_fs_fs/transaction.c:4065-4104,1295-1315; tree.c:538-557.
+// OpenTxn resumes a transaction from its FSFS files, not from a process cache,
+// validating mutable node-revision representation invariants, logical/physical
+// protorev container bounds, and Apache dag.c:make_entry empty directories
+// (libsvn_fs_fs/transaction.c:4065-4104,1295-1315; tree.c:538-557).
 func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 	if f == nil {
 		return nil, svn.ErrIncorrectParams
@@ -264,16 +269,45 @@ func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest 
 	if err = t.restoreNodeMetadata(n, &r); err != nil {
 		return nil, err
 	}
-	switch {
-	case n.kind == svn.NodeFile:
+	if n.kind == svn.NodeFile {
 		err = t.restoreFileText(n, r.Text)
-	case r.Text != nil && !r.Text.Revision.IsValid():
-		err = t.restoreChildren(ctx, n, seen, depth+1)
+	} else {
+		err = t.restoreDirText(ctx, n, r.Text, seen, depth+1)
 	}
 	if err != nil {
 		return nil, err
 	}
 	return n, nil
+}
+
+func sameCommittedRep(a, b *Representation) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Revision == b.Revision && a.Item == b.Item && a.Length == b.Length &&
+		a.ExpandedSize == b.ExpandedSize && strings.EqualFold(a.MD5, b.MD5) && strings.EqualFold(a.SHA1, b.SHA1)
+}
+
+func (t *Transaction) restoreDirText(ctx context.Context, n *txnNode, rep *Representation, seen map[ID]bool, depth int) error {
+	switch {
+	case rep == nil:
+		// Apache Subversion 1.15.0 libsvn_fs_fs/dag.c:make_entry leaves
+		// data_rep == NULL on newly created empty directories until the first
+		// set_entry call; an unmodified empty predecessor also has Text == nil.
+		if !n.newNode && n.baseNode.Text != nil {
+			return svn.ErrFSCorrupt
+		}
+		n.children = make(map[string]*txnNode)
+		n.childrenReady = true
+		return nil
+	case !rep.Revision.IsValid():
+		return t.restoreChildren(ctx, n, seen, depth)
+	default:
+		if n.newNode || !sameCommittedRep(rep, n.baseNode.Text) {
+			return svn.ErrFSCorrupt
+		}
+		return nil
+	}
 }
 
 func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
@@ -317,12 +351,19 @@ func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 			return err
 		}
 		n.propsReady, n.propsModified = true, true
+		return nil
+	}
+	if !sameCommittedRep(r.Properties, n.baseNode.Properties) {
+		return svn.ErrFSCorrupt
 	}
 	return nil
 }
 
 func (t *Transaction) restoreFileText(n *txnNode, rep *Representation) error {
 	if rep == nil {
+		if !n.newNode && n.baseNode.Text != nil {
+			return svn.ErrFSCorrupt
+		}
 		return nil
 	}
 	if previous := n.baseNode.Text; previous == nil || *rep != *previous || t.changes[n.createdPath].TextModified {
@@ -335,22 +376,27 @@ func (t *Transaction) restoreFileText(n *txnNode, rep *Representation) error {
 		return svn.ErrFSCorrupt
 	}
 	n.offset = rep.Item
+	repEnd := t.protoSize
 	if t.filesystem.format.Addressing == AddressingLogical {
 		if rep.Item < protoFirstDynamicItem || rep.Item-protoFirstDynamicItem >= int64(len(t.entries)) {
 			return svn.ErrFSCorrupt
 		}
-		n.offset = t.entries[rep.Item-protoFirstDynamicItem].offset
+		entry := t.entries[rep.Item-protoFirstDynamicItem]
+		n.offset = entry.offset
+		repEnd = entry.offset + entry.size
 	}
-	// Guard negative offset/length before subtracting from protoSize so physical
-	// addressing with corrupt negative rep.Item cannot wrap int64 subtraction.
-	if n.offset < 0 || rep.Length < 0 || n.offset >= t.protoSize || rep.Length > t.protoSize-n.offset {
+	// Guard negative offset/length and enforce both the enclosing container end
+	// (the p2lEntry span on logical addressing, or protoSize on physical
+	// addressing) and minimum header+ENDREP framing bytes.
+	if n.offset < 0 || rep.Length < 0 || repEnd > t.protoSize || n.offset >= repEnd ||
+		repEnd-n.offset < minProtorevRepFraming || rep.Length > repEnd-n.offset-minProtorevRepFraming {
 		return svn.ErrFSCorrupt
 	}
 	if rep.SHA1 != "" && t.filesystem.config.EnableRepSharing {
 		if t.textReps == nil {
 			t.textReps = make(map[string]repCandidate)
 		}
-		t.textReps[rep.SHA1] = repCandidate{rep: rep, offset: n.offset, end: t.protoSize}
+		t.textReps[rep.SHA1] = repCandidate{rep: rep, offset: n.offset, end: repEnd}
 	}
 	return nil
 }
@@ -363,6 +409,9 @@ func (t *Transaction) restoreChildren(ctx context.Context, n *txnNode, seen map[
 	n.children = make(map[string]*txnNode, len(entries))
 	n.childrenReady, n.childrenWritten = true, true
 	for name, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if name == "" || name == "." || name == ".." || strings.IndexByte(name, '/') >= 0 || strings.IndexByte(name, 0) >= 0 {
 			return svn.ErrFSCorrupt
 		}

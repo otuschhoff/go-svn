@@ -469,7 +469,7 @@ const maxTxnTempRetries = 16
 func openTxnHashTemp(name string, createMode os.FileMode) (*os.File, string, error) {
 	var suffix [16]byte
 	for range maxTxnTempRetries {
-		tmpName := name + ".t" + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), 36))
+		tmpName := name + ".t" + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
 		f, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode) //nolint:gosec // repository-internal txn staging file
 		if err == nil {
 			return f, tmpName, nil
