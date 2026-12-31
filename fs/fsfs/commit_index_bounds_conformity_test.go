@@ -159,4 +159,16 @@ func verifyRevisionSuffixOffsetOverflowGuards(t *testing.T) {
 	if _, err := cbOv.revisionSuffix(); !errors.Is(err, svn.ErrFSCorrupt) {
 		t.Fatalf("revisionSuffix(protoSize+itemBytes overflow) = %v, want ErrFSCorrupt", err)
 	}
+
+	// start = math.MaxInt64 - 2 passes totalItemBytes when itemBytes == 1, yet
+	// start + int64(data.Len()) overflows after L2P is appended; must fail closed.
+	l2pOvTxn := &Transaction{protoSize: math.MaxInt64 - 2}
+	cbL2POv := &commitBuilder{
+		transaction: l2pOvTxn,
+		revision:    1,
+		items:       []revisionItem{{number: 1, kind: p2lChanges, data: []byte("\n")}},
+	}
+	if _, err := cbL2POv.revisionSuffix(); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("revisionSuffix(p2lOffset overflow) = %v, want ErrFSCorrupt", err)
+	}
 }

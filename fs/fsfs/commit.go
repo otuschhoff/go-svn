@@ -757,7 +757,7 @@ func (builder *commitBuilder) revisionSuffix() ([]byte, error) {
 	}
 	data.Grow(int(itemBytes) + indexFooterEstimatedBytes)
 	config := defaultConfig(defaultFSFSFormat)
-	if builder.transaction != nil {
+	if builder.transaction != nil && builder.transaction.filesystem != nil {
 		config = builder.transaction.filesystem.config
 	}
 	entries, l2pDigest, err := builder.appendLogicalItemsAndL2P(&data, start, config.L2PPageSize)
@@ -765,10 +765,16 @@ func (builder *commitBuilder) revisionSuffix() ([]byte, error) {
 		return nil, err
 	}
 	l2pOffset := start + itemBytes
+	if start > math.MaxInt64-int64(data.Len()) {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "revision offset overflow")
+	}
 	p2lOffset := start + int64(data.Len())
 	p2lDigest, err := appendEncodedP2L(&data, builder.revision, l2pOffset, entries, config.P2LPageSize)
 	if err != nil {
 		return nil, err
+	}
+	if start > math.MaxInt64-int64(data.Len()) {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "revision offset overflow")
 	}
 	return appendLogicalFooter(&data, l2pOffset, l2pDigest, p2lOffset, p2lDigest)
 }
