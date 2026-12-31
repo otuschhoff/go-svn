@@ -22,11 +22,12 @@ import (
 )
 
 const (
-	opaqueLockScheme      = "opaquelocktoken:"
-	lockDigestStackBytes  = 256
-	inlineVisitedLocksCap = 8
-	asciiSpace            = ' '
-	asciiDEL              = 0x7f
+	opaqueLockScheme          = "opaquelocktoken:"
+	lockDigestStackBytes      = 256
+	inlineVisitedLocksCap     = 8
+	maxInitialLockChildrenCap = 256
+	asciiSpace                = ' '
+	asciiDEL                  = 0x7f
 )
 
 //nolint:gochecknoglobals // read-only 1-byte slices reused when serializing lock hashfiles
@@ -567,11 +568,17 @@ func parseLockChildrenBytes(raw []byte) []string {
 		return nil
 	}
 	shared := string(raw)
-	children := make([]string, 0, bytes.Count(raw, []byte{'\n'})+1)
+	// Bound initial slice capacity by valid 33-byte MD5 digest lines and a small
+	// ceiling so whitespace/newline padding cannot amplify allocations.
+	initCap := min(len(raw)/(md5.Size*2+1)+1, maxInitialLockChildrenCap)
+	var children []string
 	for rest := shared; ; {
 		field, after := nextASCIIFieldString(rest)
 		if field == "" {
 			return children
+		}
+		if children == nil {
+			children = make([]string, 0, initCap)
 		}
 		children = append(children, field)
 		rest = after
@@ -604,6 +611,7 @@ func buildUpdatedLockChildren(raw []byte, childDigests []string, add bool) (map[
 	var set map[string]struct{}
 	if len(raw) > 0 {
 		shared := string(raw)
+		initCap := min(len(raw)/(md5.Size*2+1)+1, maxInitialLockChildrenCap) + len(childDigests)
 		for rest := shared; ; {
 			field, after := nextASCIIFieldString(rest)
 			if field == "" {
@@ -614,7 +622,7 @@ func buildUpdatedLockChildren(raw []byte, childDigests []string, add bool) (map[
 				return nil, 0, lockError(svn.ErrFSCorrupt, "invalid lock digest")
 			}
 			if set == nil {
-				set = make(map[string]struct{}, bytes.Count(raw, []byte{'\n'})+len(childDigests)+1)
+				set = make(map[string]struct{}, initCap)
 			}
 			set[field] = struct{}{}
 		}
