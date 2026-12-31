@@ -20,6 +20,13 @@ func isWindowsDirectoryEntry(cleanName string) bool {
 	return stErr == nil && st.IsDir()
 }
 
+func shouldRetryConfinedOpen(openErr error, retries int) bool {
+	if retries >= winMetadataOpenRetries {
+		return false
+	}
+	return errors.Is(openErr, windows.ERROR_ACCESS_DENIED) || errors.Is(openErr, windows.ERROR_SHARING_VIOLATION)
+}
+
 func checkPlatformMetadataOpenError(cleanName string, openErr error, retries int) (bool, error) {
 	if errors.Is(openErr, os.ErrNotExist) {
 		return false, openErr
@@ -27,10 +34,7 @@ func checkPlatformMetadataOpenError(cleanName string, openErr error, retries int
 	if isWindowsDirectoryEntry(cleanName) {
 		return false, errNotRegularMetadataFile
 	}
-	if retries >= winMetadataOpenRetries {
-		return false, openErr
-	}
-	if !errors.Is(openErr, windows.ERROR_ACCESS_DENIED) && !errors.Is(openErr, windows.ERROR_SHARING_VIOLATION) {
+	if !shouldRetryConfinedOpen(openErr, retries) {
 		return false, openErr
 	}
 	return true, nil

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/svn"
@@ -89,7 +90,7 @@ func isLowerBase36(s string) bool {
 func (t *Transaction) readTxnFile(op, rel string, limit int64) ([]byte, error) {
 	f, err := t.openDBRelative(rel)
 	if err != nil {
-		if st, stErr := t.lstatDBRelative(rel); stErr == nil && st.Mode()&os.ModeSymlink == 0 && !st.Mode().IsRegular() {
+		if errors.Is(err, errNotRegularMetadataFile) {
 			return nil, corruptIndex("transaction metadata file is not a regular file")
 		}
 		return nil, fmt.Errorf("%s: %w", op, err)
@@ -164,11 +165,12 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 	return t, nil
 }
 
-// statDBRelative, lstatDBRelative, and openDBRelative confine transaction and
-// protorev inspection/opens under os.OpenRoot(<repo>/db) with openRevFileFlags
-// (O_NONBLOCK on Unix so FIFOs cannot stall callers), closing the root handle
-// immediately so Windows directory removals are never blocked while still
-// allowing <repo> and <repo>/db themselves to be symlinks.
+// statDBRelative and openDBRelative confine transaction and protorev
+// inspection/opens under os.OpenRoot(<repo>/db) with openRevFileFlags
+// (O_NONBLOCK on Unix so FIFOs cannot stall callers) and bounded Windows
+// sharing-violation retries, closing the root handle immediately so Windows
+// directory removals are never blocked while still allowing <repo> and
+// <repo>/db themselves to be symlinks.
 func (t *Transaction) statDBRelative(rel string) (os.FileInfo, error) {
 	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
 	if err != nil {
@@ -182,30 +184,39 @@ func (t *Transaction) statDBRelative(rel string) (os.FileInfo, error) {
 	return info, nil
 }
 
-func (t *Transaction) lstatDBRelative(rel string) (os.FileInfo, error) {
-	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
-	if err != nil {
-		return nil, fmt.Errorf("open repository db root: %w", err)
+func (t *Transaction) openDBRelative(rel string) (*os.File, error) {
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		f, retry, err := t.openDBRelativeOnce(rel, retries)
+		if !retry {
+			return f, err
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, winMetadataMaxDelay)
 	}
-	info, statErr := dbRoot.Lstat(rel)
-	_ = dbRoot.Close()
-	if statErr != nil {
-		return nil, fmt.Errorf("lstat %q in repository db: %w", rel, statErr)
-	}
-	return info, nil
 }
 
-func (t *Transaction) openDBRelative(rel string) (*os.File, error) {
+func (t *Transaction) openDBRelativeOnce(rel string, retries int) (*os.File, bool, error) {
 	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
 	if err != nil {
-		return nil, fmt.Errorf("open repository db root: %w", err)
+		return nil, false, fmt.Errorf("open repository db root: %w", err)
 	}
 	f, openErr := dbRoot.OpenFile(rel, openRevFileFlags, 0)
-	_ = dbRoot.Close()
-	if openErr != nil {
-		return nil, fmt.Errorf("open %q in repository db: %w", rel, openErr)
+	if openErr == nil {
+		_ = dbRoot.Close()
+		return f, false, nil
 	}
-	return f, nil
+	if !errors.Is(openErr, os.ErrNotExist) {
+		if st, stErr := dbRoot.Lstat(rel); stErr == nil && st.Mode()&os.ModeSymlink == 0 && !st.Mode().IsRegular() {
+			_ = dbRoot.Close()
+			return nil, false, errNotRegularMetadataFile
+		}
+	}
+	_ = dbRoot.Close()
+	if shouldRetryConfinedOpen(openErr, retries) {
+		return nil, true, nil
+	}
+	return nil, false, fmt.Errorf("open %q in repository db: %w", rel, openErr)
 }
 
 // The changes log is append-only (transaction.c:1693-1733). Every successful
@@ -294,6 +305,9 @@ func (t *Transaction) load(ctx context.Context) error {
 func (t *Transaction) openProtorevReadOnly() (*os.File, error) {
 	f, err := t.openDBRelative(t.protoRelative())
 	if err != nil {
+		if errors.Is(err, errNotRegularMetadataFile) {
+			return nil, svn.ErrFSCorrupt
+		}
 		return nil, fmt.Errorf("open transaction protorevision: %w", err)
 	}
 	return f, nil
@@ -586,6 +600,9 @@ func (t *Transaction) readChildren(n *txnNode) (_ map[string]directoryEntry, err
 	// map stays tiny, and hashfile bounds individual key/value record sizes.
 	f, err := t.openDBRelative(t.nodeRelative(n) + ".children")
 	if err != nil {
+		if errors.Is(err, errNotRegularMetadataFile) {
+			return nil, svn.ErrFSCorrupt
+		}
 		return nil, fmt.Errorf("open transaction directory entries: %w", err)
 	}
 	defer func() {

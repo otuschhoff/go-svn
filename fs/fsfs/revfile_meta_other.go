@@ -11,6 +11,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func shouldRetryConfinedOpen(_ error, _ int) bool { return false }
+
 func checkPlatformMetadataOpenError(cleanName string, openErr error, _ int) (bool, error) {
 	if errors.Is(openErr, os.ErrNotExist) {
 		return false, openErr
