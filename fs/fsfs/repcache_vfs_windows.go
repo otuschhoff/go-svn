@@ -5,6 +5,8 @@ package fsfs
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 
 	"golang.org/x/sys/windows"
@@ -21,14 +23,35 @@ type repCacheWinLocker struct {
 
 func newPlatformRepCacheLocker(v *repCacheRootVFS, d *repCacheHostDB) *repCacheWinLocker {
 	l := &repCacheWinLocker{v: v, d: d}
-	l.lockFn = l.lockRange
-	l.unlockFn = l.unlockRange
+	l.lockFn = func(exclusive bool, offset, length uint32) error {
+		return lockWinFileRange(l.d.f, exclusive, offset, length)
+	}
+	l.unlockFn = func(offset, length uint32) error {
+		return unlockWinFileRange(l.d.f, offset, length)
+	}
+	l.openProbeFn = l.openReservedProbe
 	return l
 }
 
-func (l *repCacheWinLocker) lockRange(exclusive bool, offset, length uint32) error {
-	h := windows.Handle(l.d.f.Fd())
-	defer runtime.KeepAlive(l.d.f)
+func (l *repCacheWinLocker) openReservedProbe() (sqliteRangeProbe, error) {
+	f, err := l.v.openInRepCacheRoot(filepath.Dir(l.d.name), filepath.Base(l.d.name), os.O_RDONLY)
+	if err != nil {
+		return sqliteRangeProbe{}, err
+	}
+	return sqliteRangeProbe{
+		lockFn: func(exclusive bool, offset, length uint32) error {
+			return lockWinFileRange(f, exclusive, offset, length)
+		},
+		unlockFn: func(offset, length uint32) error {
+			return unlockWinFileRange(f, offset, length)
+		},
+		closeFn: f.Close,
+	}, nil
+}
+
+func lockWinFileRange(f *os.File, exclusive bool, offset, length uint32) error {
+	h := windows.Handle(f.Fd())
+	defer runtime.KeepAlive(f)
 	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
 	if exclusive {
 		flags |= windows.LOCKFILE_EXCLUSIVE_LOCK
@@ -44,9 +67,9 @@ func (l *repCacheWinLocker) lockRange(exclusive bool, offset, length uint32) err
 	return nil
 }
 
-func (l *repCacheWinLocker) unlockRange(offset, length uint32) error {
-	h := windows.Handle(l.d.f.Fd())
-	defer runtime.KeepAlive(l.d.f)
+func unlockWinFileRange(f *os.File, offset, length uint32) error {
+	h := windows.Handle(f.Fd())
+	defer runtime.KeepAlive(f)
 	ov := windows.Overlapped{Offset: offset}
 	if err := windows.UnlockFileEx(h, 0, length, 0, &ov); err != nil {
 		return fmt.Errorf("UnlockFileEx rep-cache: %w", err)

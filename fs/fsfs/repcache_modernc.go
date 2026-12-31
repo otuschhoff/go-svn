@@ -615,19 +615,28 @@ func nonBusyLockErr(op string, err error) error {
 	return fmt.Errorf("%s: %w", op, err)
 }
 
+type sqliteRangeProbe struct {
+	lockFn   func(exclusive bool, offset, length uint32) error
+	unlockFn func(offset, length uint32) error
+	closeFn  func() error
+}
+
 // sqliteRangeLockState implements SQLite's 5-state byte-range locking protocol
 // (os_win.c winLock/winUnlock) over explicit per-handle lockFn/unlockFn
 // primitives where kernel locks do not coalesce across shared/exclusive modes.
 // Every acquired range is recorded before the next fallible operation and
 // cleared only after unlockFn succeeds so Unlock(LockNone) / Close can always
-// retry releasing any remaining kernel locks.
+// retry releasing any remaining kernel locks. CheckReserved probes via a
+// short-lived handle closed on every exit path so a failed probe release never
+// strands sqliteReservedByte on the retained database handle.
 type sqliteRangeLockState struct {
-	lockFn    func(exclusive bool, offset, length uint32) error
-	unlockFn  func(offset, length uint32) error
-	shared    bool
-	reserved  bool
-	pending   bool
-	exclusive bool
+	lockFn      func(exclusive bool, offset, length uint32) error
+	unlockFn    func(offset, length uint32) error
+	openProbeFn func() (sqliteRangeProbe, error)
+	shared      bool
+	reserved    bool
+	pending     bool
+	exclusive   bool
 }
 
 func (l *sqliteRangeLockState) Lock(level vfs.LockLevel) error {
@@ -793,17 +802,28 @@ func (l *sqliteRangeLockState) CheckReserved() (bool, error) {
 	if l.reserved || l.pending || l.exclusive {
 		return false, nil
 	}
-	err := l.lockFn(true, sqliteReservedByte, 1)
-	if errors.Is(err, vfs.ErrBusy) {
-		return true, nil
-	}
+	probe, err := l.openProbeFn()
 	if err != nil {
 		return false, err
 	}
-	l.reserved = true
-	if uerr := l.unlockFn(sqliteReservedByte, 1); uerr != nil {
-		return false, nonBusyLockErr("release probed reserved rep-cache lock", uerr)
+	lockErr := probe.lockFn(true, sqliteReservedByte, 1)
+	var unlockErr error
+	if lockErr == nil {
+		unlockErr = probe.unlockFn(sqliteReservedByte, 1)
 	}
-	l.reserved = false
+	// Closing the disposable probe handle releases any per-handle Windows
+	// LockFileEx range lock at the kernel level even if unlockFn failed, so
+	// modernc's reserved() adapter returning SQLITE_IOERR_CHECKRESERVEDLOCK
+	// without marking lockState unsure cannot strand sqliteReservedByte.
+	closeErr := probe.closeFn()
+	if errors.Is(lockErr, vfs.ErrBusy) {
+		return true, nil
+	}
+	if lockErr != nil {
+		return false, lockErr
+	}
+	if err = errors.Join(unlockErr, closeErr); err != nil {
+		return false, nonBusyLockErr("release probed reserved rep-cache lock", err)
+	}
 	return false, nil
 }

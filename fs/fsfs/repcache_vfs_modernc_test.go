@@ -823,6 +823,11 @@ func TestRepCacheVFSInUseRetainedAndQuarantinedLockerLifecycle(t *testing.T) {
 		_ = freshFile.Close()
 		t.Fatalf("OpenLock after quarantined descriptor closed: %v", err)
 	}
+	if reserved, crErr := locker.CheckReserved(); crErr != nil || reserved {
+		_ = locker.Close()
+		_ = freshFile.Close()
+		t.Fatalf("locker.CheckReserved() = (%v, %v), want (false, nil)", reserved, crErr)
+	}
 	if err = locker.Close(); err != nil {
 		_ = freshFile.Close()
 		t.Fatalf("locker.Close: %v", err)
@@ -1031,21 +1036,208 @@ func verifyExclusiveRollbackRestoreFailure(t *testing.T) {
 
 func verifyCheckReservedUnlockFailure(t *testing.T) {
 	t.Helper()
-	k, st := newMockRangeKernel()
-	k.unlock = func(offset, _ uint32) error {
-		if offset == sqliteReservedByte {
-			return errors.New("reserved probe unlock failure")
-		}
-		return nil
+	// Exercise CheckReserved through modernc.org/sqlite/vfs's real
+	// rwCheckReservedLock -> reserved() adapter via two independent VFS
+	// registrations sharing a simulated Windows per-handle LockFileEx table.
+	ctx := t.Context()
+	dir := t.TempDir()
+	canonDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	if _, err := st.CheckReserved(); err == nil {
-		t.Fatal("CheckReserved succeeded despite probe unlock failure")
+	dirInfo, err := os.Stat(canonDir)
+	if err != nil {
+		t.Fatalf("Stat(canonDir): %v", err)
 	}
-	if !st.reserved {
-		t.Fatal("expected st.reserved = true after failed probe unlock")
+	baseVFS := &repCacheRootVFS{
+		canonDir: canonDir,
+		dbID:     "test-adapter-probe:" + canonDir,
+		dirInfo:  dirInfo,
+		dbs:      make(map[string]*repCacheHostDB),
+		opening:  make(map[string]chan struct{}),
 	}
-	k.unlock = nil
-	if err := st.Unlock(vfs.LockNone); err != nil || len(k.held) != 0 {
-		t.Fatalf("Unlock(LockNone) after CheckReserved failure: err=%v held=%v", err, k.held)
+	kernel := newSimWinLockTable()
+
+	vfsAName, vfsAHandle, err := vfs.Register(&simWinAdapterVFS{repCacheRootVFS: baseVFS, kernel: kernel})
+	if err != nil {
+		t.Fatalf("vfs.Register(A): %v", err)
 	}
+	defer func() { _ = vfsAHandle.Close() }()
+
+	vfsBName, vfsBHandle, err := vfs.Register(&simWinAdapterVFS{repCacheRootVFS: baseVFS, kernel: kernel})
+	if err != nil {
+		t.Fatalf("vfs.Register(B): %v", err)
+	}
+	defer func() { _ = vfsBHandle.Close() }()
+
+	dbPath := filepath.Join(canonDir, "rep-cache.db")
+	slashPath := filepath.ToSlash(dbPath)
+	if slashPath[0] != '/' {
+		slashPath = "/" + slashPath
+	}
+	dsnA := (&url.URL{Scheme: "file", Path: slashPath, RawQuery: "vfs=" + vfsAName}).String()
+	dsnB := (&url.URL{Scheme: "file", Path: slashPath, RawQuery: "vfs=" + vfsBName}).String()
+
+	dbA, err := sql.Open(defaultSQLiteDriverName, dsnA)
+	if err != nil {
+		t.Fatalf("sql.Open(A): %v", err)
+	}
+	defer func() { _ = dbA.Close() }()
+
+	if _, err = dbA.ExecContext(ctx, "CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1)"); err != nil {
+		t.Fatalf("seed table on dbA: %v", err)
+	}
+
+	// Keep connA0 holding LockShared on vfsA (ls.shared >= 1) while planting a
+	// rollback journal file so connA1's SELECT calls modernc's reserved() ->
+	// CheckReserved() AND connA1's error cleanup never reaches Unlock(LockNone).
+	txA0, err := dbA.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginTx(txA0): %v", err)
+	}
+	defer func() { _ = txA0.Rollback() }()
+	var got int
+	if err = txA0.QueryRowContext(ctx, "SELECT x FROM t").Scan(&got); err != nil {
+		t.Fatalf("txA0 SELECT: %v", err)
+	}
+
+	dbRoot, err := os.OpenRoot(canonDir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+	// Non-empty header triggers SQLite pager's hot-journal xCheckReservedLock check.
+	if err = dbRoot.WriteFile("rep-cache.db-journal", make([]byte, 512), 0o600); err != nil {
+		t.Fatalf("plant journal: %v", err)
+	}
+
+	kernel.failProbeUnlock.Store(true)
+	connA1, err := dbA.Conn(ctx)
+	if err != nil {
+		t.Fatalf("dbA.Conn(connA1): %v", err)
+	}
+	defer func() { _ = connA1.Close() }()
+	if err = connA1.QueryRowContext(ctx, "SELECT x FROM t").Scan(&got); err == nil {
+		t.Fatal("connA1 SELECT succeeded despite injected CheckReserved probe unlock failure")
+	}
+	if !kernel.probeUnlockFailed.Load() {
+		t.Fatal("expected CheckReserved probe unlock fault to fire through modernc adapter")
+	}
+	kernel.failProbeUnlock.Store(false)
+	_ = dbRoot.Remove("rep-cache.db-journal")
+
+	// While txA0 STILL holds LockShared on vfsA (so Unlock(LockNone) has NOT run
+	// on vfsA), a writer on vfsB must be able to acquire LockReserved via BEGIN
+	// IMMEDIATE, proving the closed probe handle did not strand sqliteReservedByte.
+	dbB, err := sql.Open(defaultSQLiteDriverName, dsnB)
+	if err != nil {
+		t.Fatalf("sql.Open(B): %v", err)
+	}
+	defer func() { _ = dbB.Close() }()
+	connB, err := dbB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("dbB.Conn: %v", err)
+	}
+	defer func() { _ = connB.Close() }()
+	if _, err = connB.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("dbB BEGIN IMMEDIATE blocked after CheckReserved probe unlock failure: %v", err)
+	}
+	_ = txA0.Rollback()
+	if _, err = connB.ExecContext(ctx, "INSERT INTO t VALUES (2); COMMIT"); err != nil {
+		t.Fatalf("dbB COMMIT: %v", err)
+	}
+}
+
+type simWinRangeHold struct {
+	handleID  int64
+	exclusive bool
+}
+
+type simWinLockTable struct {
+	mu                sync.Mutex
+	nextHandleID      int64
+	locks             map[uint32][]simWinRangeHold
+	failProbeUnlock   atomic.Bool
+	probeUnlockFailed atomic.Bool
+}
+
+func newSimWinLockTable() *simWinLockTable {
+	return &simWinLockTable{locks: make(map[uint32][]simWinRangeHold)}
+}
+
+func (t *simWinLockTable) openHandle(isProbe bool) sqliteRangeProbe {
+	t.mu.Lock()
+	t.nextHandleID++
+	id := t.nextHandleID
+	t.mu.Unlock()
+
+	return sqliteRangeProbe{
+		lockFn: func(exclusive bool, offset, _ uint32) error {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			for _, h := range t.locks[offset] {
+				if h.handleID != id && (exclusive || h.exclusive) {
+					return vfs.ErrBusy
+				}
+			}
+			t.locks[offset] = append(t.locks[offset], simWinRangeHold{handleID: id, exclusive: exclusive})
+			return nil
+		},
+		unlockFn: func(offset, _ uint32) error {
+			if isProbe && offset == sqliteReservedByte && t.failProbeUnlock.Load() {
+				t.probeUnlockFailed.Store(true)
+				return errors.New("simulated UnlockFileEx failure on reserved probe handle")
+			}
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			cur := t.locks[offset]
+			for i, h := range cur {
+				if h.handleID == id {
+					t.locks[offset] = append(cur[:i], cur[i+1:]...)
+					return nil
+				}
+			}
+			return errors.New("range not locked by handle")
+		},
+		closeFn: func() error {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			for off, cur := range t.locks {
+				kept := cur[:0]
+				for _, h := range cur {
+					if h.handleID != id {
+						kept = append(kept, h)
+					}
+				}
+				t.locks[off] = kept
+			}
+			return nil
+		},
+	}
+}
+
+type simWinAdapterVFS struct {
+	*repCacheRootVFS
+	kernel *simWinLockTable
+}
+
+type simWinAdapterLocker struct {
+	sqliteRangeLockState
+	closeHandle func() error
+}
+
+func (l *simWinAdapterLocker) Close() error {
+	return errors.Join(l.unlockAll(), l.closeHandle())
+}
+
+//nolint:ireturn // required by modernc.org/sqlite/vfs.LockOpener
+func (v *simWinAdapterVFS) OpenLock(string) (vfs.Locker, error) {
+	mainHandle := v.kernel.openHandle(false)
+	lk := &simWinAdapterLocker{closeHandle: mainHandle.closeFn}
+	lk.lockFn = mainHandle.lockFn
+	lk.unlockFn = mainHandle.unlockFn
+	lk.openProbeFn = func() (sqliteRangeProbe, error) {
+		return v.kernel.openHandle(true), nil
+	}
+	return lk, nil
 }
