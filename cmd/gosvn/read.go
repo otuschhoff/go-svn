@@ -268,13 +268,16 @@ func (l *logRun) checkTarget(targets []string) error {
 	if err != nil {
 		return err
 	}
-	local := func(r svn.Revision) bool {
-		return r.Kind == svn.RevisionBase || r.Kind == svn.RevisionPrevious || r.Kind == svn.RevisionCommitted
-	}
-	if local(peg) || slices.ContainsFunc(l.options.Ranges, func(r svn.RevisionRange) bool { return local(r.Start) || local(r.End) }) {
+	if isWCRevision(peg) || slices.ContainsFunc(l.options.Ranges, func(r svn.RevisionRange) bool {
+		return isWCRevision(r.Start) || isWCRevision(r.End)
+	}) {
 		return svn.NewError(svn.ErrClientBadRevision, "PREV, BASE, or COMMITTED revision keywords are invalid for URL")
 	}
 	return nil
+}
+
+func isWCRevision(r svn.Revision) bool {
+	return r.Kind == svn.RevisionBase || r.Kind == svn.RevisionPrevious || r.Kind == svn.RevisionCommitted
 }
 
 func (l *logRun) entry(ctx context.Context, target string, entry *svn.LogEntry) error {
@@ -915,10 +918,8 @@ func (d *diffRun) singleSource(target string) (client.DiffTarget, client.DiffTar
 	if err != nil {
 		return left, right, err
 	}
-	for _, r := range []svn.Revision{d.left, d.right, peg} {
-		if r.Kind == svn.RevisionBase || r.Kind == svn.RevisionPrevious || r.Kind == svn.RevisionCommitted {
-			return left, right, svn.NewError(svn.ErrClientBadRevision, invalidURLRevision)
-		}
+	if isWCRevision(d.left) || isWCRevision(d.right) || isWCRevision(peg) {
+		return left, right, svn.NewError(svn.ErrClientBadRevision, invalidURLRevision)
 	}
 	if right.Revision.Kind == svn.RevisionUnspecified {
 		right.Revision.Kind = svn.RevisionHead

@@ -51,30 +51,31 @@ func (cmd *command) mergeinfo(ctx context.Context, args []string) error {
 	if err := f.Parse(args); err != nil {
 		return fmt.Errorf("parse mergeinfo flags: %w", err)
 	}
-	if f.NArg() == 0 {
-		return svn.NewError(svn.ErrCLArgParsingError, "Not enough arguments given")
+	if err := validateMergeinfoTargets(f.Args()); err != nil {
+		return err
 	}
-	if f.NArg() > 2 {
-		return svn.NewError(svn.ErrCLArgParsingError, "Too many arguments given")
-	}
-	if !*log && (*verbose || *quiet || *incremental) {
-		return svn.ErrCLArgParsingError
+	switch {
+	case !*log && *quiet:
+		return svn.NewError(svn.ErrCLArgParsingError, "--quiet (-q) option valid only with --log option")
+	case !*log && *verbose:
+		return svn.NewError(svn.ErrCLArgParsingError, "--verbose (-v) option valid only with --log option")
+	case !*log && *incremental:
+		return svn.NewError(svn.ErrCLArgParsingError, "--incremental option valid only with --log option")
+	case *show == "" && *r != "":
+		return svn.NewError(svn.ErrCLArgParsingError, "--revision (-r) option valid only with --show-revs option")
+	case *show == "" && *depth != svn.DepthUnknown:
+		return svn.NewError(svn.ErrCLArgParsingError, "Depth specification options valid only with --show-revs option")
+	case *show == "" && *log:
+		return svn.NewError(svn.ErrCLArgParsingError, "--log option valid only with --show-revs option")
+	case *depth == svn.DepthFiles || *depth == svn.DepthImmediates:
+		return svn.NewError(svn.ErrUnsupportedFeature, "Only depths 'infinity' and 'empty' are currently supported")
 	}
 	source, target := f.Arg(0), "."
 	if f.NArg() == 2 {
 		target = f.Arg(1)
 	}
 	if *show == "" {
-		if *log {
-			return svn.NewError(svn.ErrCLArgParsingError, "--log option valid only with --show-revs option")
-		}
-		if *r != "" || *depth != svn.DepthUnknown {
-			return svn.ErrCLArgParsingError
-		}
 		return cmd.printMergeSummary(ctx, source, target)
-	}
-	if *depth == svn.DepthFiles || *depth == svn.DepthImmediates || *show != "merged" && *show != "eligible" {
-		return svn.ErrCLArgParsingError
 	}
 	entries, err := cmd.mergeinfoEntries(ctx, source, target, *show == "merged", *r, *depth)
 	if err != nil {
@@ -85,6 +86,22 @@ func (cmd *command) mergeinfo(ctx context.Context, args []string) error {
 		return nil
 	}
 	cmd.printMergeinfoRevisions(entries)
+	return nil
+}
+
+func validateMergeinfoTargets(targets []string) error {
+	if len(targets) == 0 {
+		return svn.NewError(svn.ErrCLArgParsingError, "Not enough arguments given")
+	}
+	if len(targets) > 2 {
+		return svn.NewError(svn.ErrCLArgParsingError, "Too many arguments given")
+	}
+	rules := targetRules{parsePeg: true, noWorking: true}
+	for _, target := range targets {
+		if _, err := rules.trimPeg(target); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -139,6 +156,9 @@ func (cmd *command) resolveRange(ctx context.Context, target, r string) (svn.Rev
 	a, b, err := parseRevisionRange(r)
 	if err != nil {
 		return svn.InvalidRevnum, svn.InvalidRevnum, err
+	}
+	if isWCRevision(a) || isWCRevision(b) {
+		return svn.InvalidRevnum, svn.InvalidRevnum, svn.ErrClientBadRevision
 	}
 	start, err := cmd.client.ResolveRevision(ctx, target, a)
 	if err != nil || b.Kind == svn.RevisionUnspecified {

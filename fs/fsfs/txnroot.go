@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/delta"
 	fsapi "github.com/otuschhoff/go-svn/fs"
@@ -519,25 +520,53 @@ func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.R
 	})
 }
 
-const deltaTargetFilePerm = 0o600
+const (
+	deltaTargetFilePerm     = 0o600
+	maxPooledDeltaWindowCap = 2 * delta.MaxWindowSize
+)
 
-func openTxnDeltaTargetFile(dir string) (*os.File, string, error) {
-	prefix := filepath.Join(dir, "delta-")
+//nolint:gochecknoglobals // process-wide sync.Pool reusing <=200 KiB ApplyTextDelta window buffers
+var txnDeltaWindowBufPool = sync.Pool{}
+
+func acquireDeltaWindowBuf(minCap int) []byte {
+	if minCap <= 0 {
+		return nil
+	}
+	if minCap <= maxPooledDeltaWindowCap {
+		if ptr, ok := txnDeltaWindowBufPool.Get().(*[]byte); ok && ptr != nil && cap(*ptr) >= minCap {
+			return (*ptr)[:minCap]
+		}
+		allocCap := max(minCap, delta.MaxWindowSize)
+		return make([]byte, minCap, allocCap)
+	}
+	return make([]byte, minCap)
+}
+
+func releaseDeltaWindowBuf(buf []byte) {
+	if buf == nil || cap(buf) == 0 || cap(buf) > maxPooledDeltaWindowCap {
+		return
+	}
+	reset := buf[:0]
+	txnDeltaWindowBufPool.Put(&reset)
+}
+
+func openTxnStageTempFile(dir, prefix string) (*os.File, string, error) {
+	basePrefix := filepath.Join(dir, prefix)
 	var suffix [16]byte
 	for range maxTxnTempRetries {
-		target := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
-		f, err := os.OpenFile(target, os.O_RDWR|os.O_CREATE|os.O_EXCL, deltaTargetFilePerm) //nolint:gosec // repository-internal txn delta target file
+		target := basePrefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		f, err := os.OpenFile(target, os.O_RDWR|os.O_CREATE|os.O_EXCL, deltaTargetFilePerm) //nolint:gosec // repository-internal txn delta staging file
 		if err == nil {
 			return f, target, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
-			return nil, target, fmt.Errorf("create delta target: %w", err)
+			return nil, target, fmt.Errorf("create %sfile: %w", prefix, err)
 		}
 	}
-	target := prefix + randomUUID()
-	f, err := os.OpenFile(target, os.O_RDWR|os.O_CREATE|os.O_EXCL, deltaTargetFilePerm) //nolint:gosec // repository-internal txn delta target file
+	target := basePrefix + randomUUID()
+	f, err := os.OpenFile(target, os.O_RDWR|os.O_CREATE|os.O_EXCL, deltaTargetFilePerm) //nolint:gosec // repository-internal txn delta staging file
 	if err != nil {
-		return nil, target, fmt.Errorf("create delta target: %w", err)
+		return nil, target, fmt.Errorf("create %sfile: %w", prefix, err)
 	}
 	return f, target, nil
 }
@@ -570,7 +599,7 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 			err = h.removeFiles(err)
 		}
 	}()
-	targetFile, targetPath, err := openTxnDeltaTargetFile(t.directory())
+	targetFile, targetPath, err := openTxnStageTempFile(t.directory(), "delta-")
 	if err != nil {
 		return nil, err
 	}
@@ -608,9 +637,9 @@ func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksu
 		}
 		return nil, 0, nil
 	}
-	base, err := os.CreateTemp(t.directory(), "source-")
+	base, baseName, err := openTxnStageTempFile(t.directory(), "source-")
 	if err != nil {
-		return nil, 0, fmt.Errorf("create delta source: %w", err)
+		return nil, 0, err
 	}
 	var out io.Writer = base
 	if digest != nil {
@@ -621,7 +650,6 @@ func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksu
 		err = svn.NewError(svn.ErrChecksumMismatch, "base checksum")
 	}
 	if err != nil {
-		baseName := base.Name()
 		_ = base.Close()
 		_ = removeIfExists(baseName)
 		return nil, 0, err
@@ -655,6 +683,10 @@ func (h *txnWindowHandler) cleanup(err error) error {
 
 func (h *txnWindowHandler) removeFiles(err error) error {
 	h.closed = true
+	releaseDeltaWindowBuf(h.sourceBuf)
+	h.sourceBuf = nil
+	releaseDeltaWindowBuf(h.targetBuf)
+	h.targetBuf = nil
 	var closeErr, targetCloseErr, baseErr, targetErr error
 	if h.base != nil {
 		baseName := h.base.Name()
@@ -709,7 +741,11 @@ func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
 	if err != nil {
 		return err
 	}
-	data, err := delta.ApplyWindowInto(h.targetBuf, source, *w)
+	if cap(h.targetBuf) < w.TargetLength {
+		releaseDeltaWindowBuf(h.targetBuf)
+		h.targetBuf = acquireDeltaWindowBuf(w.TargetLength)[:0]
+	}
+	data, err := delta.ApplyWindowInto(h.targetBuf[:0], source, *w)
 	if err != nil {
 		return err
 	}
@@ -740,8 +776,9 @@ func (h *txnWindowHandler) loadSourceWindow(offset int64, length int) ([]byte, e
 		}
 	}
 	if cap(h.sourceBuf) < length {
-		grown := make([]byte, length)
+		grown := acquireDeltaWindowBuf(length)
 		copy(grown, h.sourceBuf[:overlap])
+		releaseDeltaWindowBuf(h.sourceBuf)
 		h.sourceBuf = grown
 	}
 	source := h.sourceBuf[:length]
@@ -768,6 +805,37 @@ func (h *txnWindowHandler) Close() (err error) {
 		return fmt.Errorf("seek delta target: %w", err)
 	}
 	return h.root.ApplyText(h.ctx, h.path, h.targetFile)
+}
+
+// findNodeNoStat resolves an already-canonical path inside a locked commit
+// without re-statting the transaction changes file or allocating an ancestors
+// slice.
+func (root *TxnRoot) findNodeNoStat(ctx context.Context, cleaned string) (*txnNode, error) {
+	current := root.node
+	if cleaned == "/" || current == nil {
+		return current, nil
+	}
+	for rest := cleaned[1:]; rest != ""; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if current.kind != svn.NodeDir {
+			return nil, svn.ErrFSNotDirectory
+		}
+		if err := current.loadChildren(ctx); err != nil {
+			return nil, err
+		}
+		var name string
+		name, rest, _ = strings.Cut(rest, "/")
+		current = current.children[name]
+		if current == nil {
+			return nil, nil
+		}
+		if err := current.loadBaseNode(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return current, nil
 }
 
 func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*txnNode, error) {

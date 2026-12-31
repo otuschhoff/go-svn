@@ -147,17 +147,30 @@ func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnu
 		if err != nil {
 			return err
 		}
-		actual, found := state.properties[name]
-		if !dontCare && (oldValue == nil && found || oldValue != nil && (!found || !bytes.Equal(actual, oldValue))) {
-			return svn.NewError(svn.ErrFSPropBasevalueMismatch, svn.ErrFSPropBasevalueMismatch.Error()+": "+name)
-		}
-		if value == nil {
-			delete(state.properties, name)
-		} else {
-			state.properties[name] = bytes.Clone(value)
+		changed, err := applyRevpropMutation(state.properties, name, value, oldValue, dontCare)
+		if err != nil || !changed {
+			return err
 		}
 		return filesystem.writeLoadedRevisionProps(state)
 	})
+}
+
+func applyRevpropMutation(properties svn.Props, name string, value, oldValue []byte, dontCare bool) (bool, error) {
+	actual, found := properties[name]
+	if !dontCare && (oldValue == nil && found || oldValue != nil && (!found || !bytes.Equal(actual, oldValue))) {
+		return false, svn.NewError(svn.ErrFSPropBasevalueMismatch, svn.ErrFSPropBasevalueMismatch.Error()+": "+name)
+	}
+	// Apache Subversion 1.15.0 libsvn_fs_fs/fs_fs.c:change_rev_prop_body
+	// skips rewriting/fsyncing the revprop file or pack when the edit is a no-op.
+	if (!found && value == nil) || (found && value != nil && bytes.Equal(actual, value)) {
+		return false, nil
+	}
+	if value == nil {
+		delete(properties, name)
+	} else {
+		properties[name] = bytes.Clone(value)
+	}
+	return true, nil
 }
 
 func (filesystem *FS) writeLoadedRevisionProps(state revpropEditState) error {
@@ -532,7 +545,9 @@ func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (s
 	if err != nil {
 		return nil, err
 	}
-	properties, err := hashfile.Read(bytes.NewReader(data))
+	var src bytes.Reader
+	src.Reset(data)
+	properties, err := hashfile.Read(&src)
 	if err != nil {
 		return nil, svn.Wrap(svn.ErrFSCorrupt, fmt.Sprintf("%s: revision %d properties: %s", svn.ErrFSCorrupt, revision, err), err)
 	}

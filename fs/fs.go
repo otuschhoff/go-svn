@@ -315,6 +315,38 @@ type OptimalDirOrderRoot interface {
 	OptimalDirOrder(ctx context.Context, path string, names []string) error
 }
 
+// CopiedFromRoot is implemented by [Root] values that return the direct
+// copyfrom source revision and path recorded on path's node-revision without
+// loading the revision's changed-paths table (mirroring Apache Subversion's
+// svn_fs_copied_from). When path has no direct copyfrom header on its
+// node-revision, it returns ([svn.InvalidRevnum], "", nil).
+type CopiedFromRoot interface {
+	CopiedFrom(ctx context.Context, path string) (svn.Revnum, string, error)
+}
+
+// NodeComparatorRoot is implemented by [Root] values that compare path in this
+// root against otherPath in other within the same filesystem instance,
+// reporting whether the two nodes share node-ID lineage (related, mirroring
+// svn_fs_compare_ids != -1) and whether both their properties and file text
+// are unchanged (unchanged: identical node-revision ID, or when checkRepKeys
+// is true on related files, identical property and text representation keys).
+// When other belongs to a different backend or filesystem instance,
+// CompareNode returns matched == false with a nil error so callers can fall
+// back to generic [Root.NodeID] comparisons.
+type NodeComparatorRoot interface {
+	CompareNode(ctx context.Context, path string, other Root, otherPath string, checkRepKeys bool) (related, unchanged, matched bool, err error)
+}
+
+// StoredFileInfoRoot is implemented by [Root] values that return a file's
+// stored MD5, SHA-1, and expanded byte length from a single node-revision
+// lookup without reading or hashing the file payload when both digests are
+// recorded on disk. When a non-empty file representation omits either MD5 or
+// SHA-1 (for example in pre-1.6 FSFS formats), StoredFileInfo returns
+// complete == false with a nil error so callers can compute missing digests.
+type StoredFileInfoRoot interface {
+	StoredFileInfo(ctx context.Context, path string) (md5Sum, sha1Sum *svn.Checksum, length int64, complete bool, err error)
+}
+
 // TxnRootInspector is implemented by [TxnRoot] values that expose file sizes,
 // stored/streaming checksums, working-resource created revisions, and
 // node-revision identity comparisons without requiring callers to depend on a

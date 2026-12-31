@@ -217,9 +217,9 @@ func (builder *commitBuilder) publish(ctx context.Context, currentPath string, s
 	if err := builder.buildNode(ctx, transaction.root.node); err != nil {
 		return err
 	}
-	changes := builder.buildChanges(ctx)
-	if builder.physical {
-		changes = fmt.Appendf(changes, "%d %d\n", builder.nodes[transaction.root.node].id.Item, builder.offset)
+	changes, err := builder.buildChanges(ctx)
+	if err != nil {
+		return err
 	}
 	builder.addItem(logicalChangesItem, p2lChanges, changes)
 	revisionData, err := builder.revisionSuffix()
@@ -237,7 +237,7 @@ func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revn
 	if err := os.MkdirAll(filepath.Dir(revisionPath), revShardDirPerm); err != nil {
 		return fmt.Errorf("create revision shard: %w", err)
 	}
-	properties, err := transaction.Properties(ctx)
+	properties, err := transaction.readPropertiesUnlocked(ctx)
 	if err != nil {
 		return err
 	}
@@ -686,7 +686,7 @@ func formatRepresentation(representation *Representation) string {
 	return buf.String()
 }
 
-func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
+func (builder *commitBuilder) buildChanges(ctx context.Context) ([]byte, error) {
 	paths := make([]string, 0, len(builder.transaction.changes))
 	for nodePath := range builder.transaction.changes {
 		paths = append(paths, nodePath)
@@ -694,18 +694,42 @@ func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
 	slices.Sort(paths)
 	data := acquireTxnScratchBuf()
 	for _, nodePath := range paths {
-		change := builder.transaction.changes[nodePath]
-		id := builder.transaction.legacyIDs[nodePath]
-		if id == "" {
-			id = defaultRootNodeID
-			if node, _, err := builder.transaction.root.lookup(ctx, nodePath); err == nil && node != nil {
-				id = builder.nodeID(node).String()
-			}
+		if err := ctx.Err(); err != nil {
+			releaseTxnScratchBuf(data)
+			return nil, err
 		}
-		builder.transaction.writeChange(data, id, change)
+		change := builder.transaction.changes[nodePath]
+		if err := builder.appendChangedPathID(ctx, data, nodePath); err != nil {
+			releaseTxnScratchBuf(data)
+			return nil, err
+		}
+		builder.transaction.writeChangeRest(data, change)
 	}
 	data.WriteByte('\n')
-	return detachTxnScratchBytes(data)
+	if builder.physical {
+		data.Write(strconv.AppendInt(data.AvailableBuffer(), builder.nodes[builder.transaction.root.node].id.Item, 10))
+		data.WriteByte(' ')
+		data.Write(strconv.AppendInt(data.AvailableBuffer(), builder.offset, 10))
+		data.WriteByte('\n')
+	}
+	return detachTxnScratchBytes(data), nil
+}
+
+func (builder *commitBuilder) appendChangedPathID(ctx context.Context, data *bytes.Buffer, nodePath string) error {
+	if legacyID := builder.transaction.legacyIDs[nodePath]; legacyID != "" {
+		data.WriteString(legacyID)
+		return nil
+	}
+	node, err := builder.transaction.root.findNodeNoStat(ctx, nodePath)
+	if err != nil {
+		return err
+	}
+	if node == nil {
+		data.WriteString(defaultRootNodeID)
+		return nil
+	}
+	appendIDInto(data, builder.nodeID(node))
+	return nil
 }
 
 func (builder *commitBuilder) revisionSuffix() ([]byte, error) {

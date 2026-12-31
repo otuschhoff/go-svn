@@ -368,3 +368,44 @@ func TestOptimalDirOrderRootCapability(t *testing.T) {
 		t.Fatalf("OptimalDirOrder reordered names = %v, want [gamma beta alpha]", names)
 	}
 }
+
+type stubMetadataRoot struct {
+	Root
+}
+
+func (*stubMetadataRoot) CopiedFrom(context.Context, string) (svn.Revnum, string, error) {
+	return 3, "/trunk/a.txt", nil
+}
+
+func (*stubMetadataRoot) CompareNode(_ context.Context, _ string, other Root, _ string, checkRepKeys bool) (bool, bool, bool, error) {
+	if _, ok := other.(*stubMetadataRoot); !ok {
+		return false, false, false, nil
+	}
+	return true, checkRepKeys, true, nil
+}
+
+func (*stubMetadataRoot) StoredFileInfo(context.Context, string) (*svn.Checksum, *svn.Checksum, int64, bool, error) {
+	md5Empty, sha1Empty := svn.EmptyMD5, svn.EmptySHA1
+	return &md5Empty, &sha1Empty, 0, true, nil
+}
+
+func TestNodeMetadataRootCapabilities(t *testing.T) {
+	t.Parallel()
+	var rootIface Root = &stubMetadataRoot{}
+	rev, src, err := rootIface.(CopiedFromRoot).CopiedFrom(t.Context(), "/branch/a.txt")
+	if err != nil || rev != 3 || src != "/trunk/a.txt" {
+		t.Fatalf("CopiedFrom = (%d, %q, %v)", rev, src, err)
+	}
+	related, unchanged, matched, err := rootIface.(NodeComparatorRoot).CompareNode(t.Context(), "/a", &stubMetadataRoot{}, "/a", true)
+	if err != nil || !matched || !related || !unchanged {
+		t.Fatalf("CompareNode(same backend) = (%v, %v, %v, %v)", related, unchanged, matched, err)
+	}
+	_, _, matched, err = rootIface.(NodeComparatorRoot).CompareNode(t.Context(), "/a", &stubOptimalDirOrderRoot{}, "/a", true)
+	if err != nil || matched {
+		t.Fatalf("CompareNode(foreign backend) = (matched=%v, err=%v), want (false, nil)", matched, err)
+	}
+	md5Sum, sha1Sum, size, complete, err := rootIface.(StoredFileInfoRoot).StoredFileInfo(t.Context(), "/empty")
+	if err != nil || !complete || size != 0 || md5Sum == nil || sha1Sum == nil {
+		t.Fatalf("StoredFileInfo = (%v, %v, %d, %v, %v)", md5Sum, sha1Sum, size, complete, err)
+	}
+}

@@ -120,3 +120,31 @@ func TestMergeinfoMissingSourceAndRange(t *testing.T) {
 		check("E160013", "--show-revs=merged", r, u+"/br", u+"/a@b@")
 	}
 }
+
+func TestMergeinfoValidation(t *testing.T) {
+	for _, tc := range []struct {
+		args string
+		want string
+	}{
+		{"-q bad@peg a b", "E205000: Too many arguments given"},
+		{"-q a@bad b@worse", "E205000: Syntax error parsing peg revision 'bad'"},
+		{"--show-revs=merged a b@WORKING", "E205000: Syntax error parsing peg revision 'WORKING'"},
+		{"-qv --incremental a", "E205000: --quiet (-q) option valid only with --log option"},
+		{"-v --incremental -r1 a", "E205000: --verbose (-v) option valid only with --log option"},
+		{"--show-revs=merged --incremental a", "E205000: --incremental option valid only with --log option"},
+		{"-r1 -R --log a", "E205000: --revision (-r) option valid only with --show-revs option"},
+		{"-R --log a", "E205000: Depth specification options valid only with --show-revs option"},
+		{"--log a", "E205000: --log option valid only with --show-revs option"},
+		{"--show-revs=eligible --depth=files -rBASE a", "E200007: Only depths 'infinity' and 'empty' are currently supported"},
+		{"--show-revs=merged --depth=immediates a", "E200007: Only depths 'infinity' and 'empty' are currently supported"},
+		{"--show-revs=merged -rBASE a", "E195002: Bogus revision information given"},
+		{"--show-revs=eligible -r1:PREV a", "E195002: Bogus revision information given"},
+		{"--show-revs=eligible -rCOMMITTED:HEAD a", "E195002: Bogus revision information given"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), strings.Fields("mergeinfo "+tc.args), nil, &stdout, &stderr)
+		if code != 1 || stdout.Len() != 0 || !strings.HasSuffix(stderr.String(), tc.want+"\n") {
+			t.Errorf("mergeinfo %s: exit %d, stdout %q, stderr %q, want %q", tc.args, code, stdout.String(), stderr.String(), tc.want)
+		}
+	}
+}

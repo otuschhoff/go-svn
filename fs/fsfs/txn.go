@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -61,6 +62,7 @@ type Transaction struct {
 
 	syncCurrentDir func(string) error // test override for the sync after renaming current
 	io             commitIO           // optional test fault-injection hook for Sync/Rename
+	maxTxnProps    int64              // optional test override for maxLooseRevpropBytes on .txn/props
 }
 
 type commitIO interface {
@@ -242,12 +244,39 @@ func (transaction *Transaction) Properties(ctx context.Context) (svn.Props, erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	transaction.mu.Lock()
+	defer transaction.mu.Unlock()
+	return transaction.readPropertiesUnlocked(ctx)
+}
+
+func (transaction *Transaction) propsByteLimit() int64 {
+	if transaction.maxTxnProps > 0 {
+		return transaction.maxTxnProps
+	}
+	return maxLooseRevpropBytes
+}
+
+func (transaction *Transaction) readPropertiesUnlocked(ctx context.Context) (svn.Props, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	limit := transaction.propsByteLimit()
 	file, err := os.Open(transaction.path("props"))
 	if err != nil {
 		return nil, fmt.Errorf("open txn props: %w", err)
 	}
 	defer func() { _ = file.Close() }()
-	reader := acquireRepBufReader(file)
+	info, statErr := file.Stat()
+	if statErr != nil {
+		return nil, fmt.Errorf("stat txn props: %w", statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "txn props is not a regular file")
+	}
+	if info.Size() > limit {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "txn props exceeds maximum size")
+	}
+	reader := acquireRepBufReader(io.LimitReader(file, limit+1))
 	defer releaseRepBufReader(reader)
 	props, err := hashfile.Read(reader)
 	if err != nil {
@@ -271,17 +300,77 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 		return svn.NewError(svn.ErrIncorrectParams, "invalid transaction property name")
 	}
 	return transaction.withLock(ctx, func() error {
-		properties, err := transaction.Properties(ctx)
+		properties, err := transaction.readPropertiesUnlocked(ctx)
 		if err != nil {
 			return err
+		}
+		existing, found := properties[name]
+		if (!found && value == nil) || (found && value != nil && bytes.Equal(existing, value)) {
+			return nil
 		}
 		if value == nil {
 			delete(properties, name)
 		} else {
-			properties[name] = bytes.Clone(value)
+			properties[name] = value
+		}
+		if maxPostCommitPropsBytes(properties) > transaction.propsByteLimit() {
+			return svn.NewError(svn.ErrIncorrectParams, "transaction properties exceed maximum size")
 		}
 		return writeTxnHash(transaction.path("props"), properties)
 	})
+}
+
+const (
+	hashPairFixedOverhead = int64(len("K \n\nV \n\n")) // 8 structural bytes per key/value pair
+	svnDateFormatLen      = len("2006-01-02T15:04:05.000000Z")
+	svnDatePairBytes      = hashPairFixedOverhead + 1 + int64(len(svnprops.Date)) + 2 + int64(svnDateFormatLen)
+)
+
+// maxPostCommitPropsBytes bounds both the immediate .txn/props file and the
+// published revision-properties file after writeRevision stamps svn:date.
+func maxPostCommitPropsBytes(properties svn.Props) int64 {
+	raw := serializedPropsBytes(properties)
+	if raw == math.MaxInt64 {
+		return math.MaxInt64
+	}
+	if string(properties["svn:client-date"]) == "1" {
+		return raw
+	}
+	dateVal, hasDate := properties[svnprops.Date]
+	var curDateBytes int64
+	if hasDate {
+		curDateBytes = hashPairFixedOverhead + 1 + int64(len(svnprops.Date)) + decimalDigits(len(dateVal)) + int64(len(dateVal))
+	}
+	if curDateBytes >= svnDatePairBytes {
+		return raw
+	}
+	extra := svnDatePairBytes - curDateBytes
+	if raw > math.MaxInt64-extra {
+		return math.MaxInt64
+	}
+	return raw + extra
+}
+
+func serializedPropsBytes(properties svn.Props) int64 {
+	total := int64(len("END\n"))
+	for k, v := range properties {
+		// "K <digits>\n<k>\nV <digits>\n<v>\n"
+		entry := hashPairFixedOverhead + decimalDigits(len(k)) + int64(len(k)) + decimalDigits(len(v)) + int64(len(v))
+		if total > math.MaxInt64-entry {
+			return math.MaxInt64
+		}
+		total += entry
+	}
+	return total
+}
+
+func decimalDigits(n int) int64 {
+	var digits int64 = 1
+	for n >= 10 {
+		n /= 10
+		digits++
+	}
+	return digits
 }
 
 // Abort discards the transaction and removes its on-disk state.

@@ -165,10 +165,10 @@ func (filesystem *FS) tryReadCachedDelta(ctx context.Context, file *revisionFile
 }
 
 func loadCachedDeltaBytes(ctx context.Context, file *revisionFile, cache *readCache[pageKey, []byte], key pageKey, offset, readEnd int64, length int) ([]byte, error) {
-	if file.blocks != nil {
-		if raw, hit := cache.get(key); hit {
-			return raw, nil
-		}
+	// Single-block ranges are already served from file.blocks without pinning a
+	// 64 KiB block backing array inside cache; cross-block ranges bypass
+	// file.blocks in readRange and therefore populate cache with singleflight.
+	if size := file.blockSize; size > 0 && file.blocks != nil && offset < readEnd && offset/size == (readEnd-1)/size {
 		return file.readRange(ctx, offset, readEnd)
 	}
 	return cache.getOrLoad(ctx, key, func(loadCtx context.Context) ([]byte, int, error) {
