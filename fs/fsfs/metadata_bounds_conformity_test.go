@@ -168,6 +168,23 @@ func verifyMetadataNonRegularAndErrorChains(t *testing.T) {
 	if _, v2Err := v2FS.YoungestRevision(ctx); !errors.Is(v2Err, svn.ErrFSCorrupt) || !strings.Contains(v2Err.Error(), "not a regular file") {
 		t.Fatalf("Format 2 YoungestRevision(directory at db/current) = %v, want ErrFSCorrupt not a regular file", v2Err)
 	}
+
+	// 4. Repository directories containing ".." inside a filename component
+	// (such as "repo..backup") must succeed across Create, Open, and YoungestRevision.
+	dotsDir := filepath.Join(t.TempDir(), "repo..backup")
+	dotsFS, err := Create(ctx, dotsDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(repo..backup) = %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, dotsFS) })
+	reopenedDots, err := Open(ctx, dotsDir)
+	if err != nil {
+		t.Fatalf("Open(repo..backup) = %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, reopenedDots) })
+	if rev, yErr := reopenedDots.YoungestRevision(ctx); yErr != nil || rev != 0 {
+		t.Fatalf("YoungestRevision(repo..backup) = (%d, %v), want (0, nil)", rev, yErr)
+	}
 }
 
 func verifyMetadataSymlinkBehavior(t *testing.T, v8FS *FS, v8Dir, currentPath string) {

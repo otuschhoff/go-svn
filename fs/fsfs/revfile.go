@@ -557,18 +557,28 @@ func openMetadataPath(p string) (*os.File, error) {
 	return os.OpenFile(p, openRevFileFlags, 0) //nolint:gosec,wrapcheck // repository metadata path cleaned by openMetadataDescriptor
 }
 
+func openMetadataOnce(cleanName string) (*os.File, error) {
+	if !strings.Contains(cleanName, "..") {
+		return openMetadataPath(cleanName)
+	}
+	dirRoot, rootErr := os.OpenRoot(filepath.Dir(cleanName))
+	if rootErr != nil {
+		return nil, rootErr //nolint:wrapcheck // caller classifies ErrNotExist and retries on Windows
+	}
+	f, openErr := dirRoot.OpenFile(filepath.Base(cleanName), openRevFileFlags, 0)
+	_ = dirRoot.Close()
+	return f, openErr //nolint:wrapcheck // caller classifies ErrNotExist and retries on Windows
+}
+
 // openMetadataDescriptor opens name with openRevFileFlags (including O_NONBLOCK
-// on Unix so writerless FIFOs cannot block open), preserving absolute and
-// relative symlinks while verifying f.Stat().Mode().IsRegular() on that exact
-// open descriptor.
+// on Unix so writerless FIFOs cannot block open), preserving symlinks and
+// repository directory names containing ".." (e.g. "repo..backup") while
+// verifying f.Stat().Mode().IsRegular() on that exact open descriptor.
 func openMetadataDescriptor(name string) (*os.File, os.FileInfo, error) {
 	cleanName := filepath.Clean(name)
-	if strings.Contains(cleanName, "..") {
-		return nil, nil, svn.ErrFSPathSyntax
-	}
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
-		f, openErr := openMetadataPath(cleanName)
+		f, openErr := openMetadataOnce(cleanName)
 		if openErr == nil {
 			info, statErr := statRegularMetadataHandle(f)
 			if statErr != nil {
