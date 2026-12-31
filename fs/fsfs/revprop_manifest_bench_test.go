@@ -101,3 +101,18 @@ func BenchmarkRevisionPropsPackedShard64(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkReadRevpropManifestShard1000(b *testing.B) {
+	manifestPath := filepath.Join(b.TempDir(), "manifest")
+	content := strings.Repeat("1.0\n", 999)
+	if err := os.WriteFile(manifestPath, []byte(content), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		files, _, _, err := readRevpropManifestFromDisk(manifestPath)
+		if err != nil || len(files) != 999 {
+			b.Fatalf("readRevpropManifestFromDisk = (%d, %v)", len(files), err)
+		}
+	}
+}
