@@ -5,12 +5,40 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func mustReadRootFile(t *testing.T, dir, rel string) []byte {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot(%q): %v", dir, err)
+	}
+	data, readErr := root.ReadFile(rel)
+	_ = root.Close()
+	if readErr != nil {
+		t.Fatalf("ReadFile(%q/%q): %v", dir, rel, readErr)
+	}
+	return data
+}
+
+func mustWriteRootFile(t *testing.T, dir, rel string, data []byte, perm os.FileMode) {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot(%q): %v", dir, err)
+	}
+	writeErr := root.WriteFile(rel, data, perm)
+	_ = root.Close()
+	if writeErr != nil {
+		t.Fatalf("WriteFile(%q/%q): %v", dir, rel, writeErr)
+	}
+}
 
 func TestOpenTxnAndRepoLockConfinementSymlinkEscapeRejected(t *testing.T) {
 	t.Parallel()
@@ -52,24 +80,20 @@ func TestOpenTxnAndRepoLockConfinementSymlinkEscapeRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir txn: %v", err)
 	}
-	var childrenFile string
+	var childrenName string
 	for _, entry := range entries {
 		if strings.HasSuffix(entry.Name(), ".children") {
-			childrenFile = filepath.Join(txnImpl.directory(), entry.Name())
+			childrenName = entry.Name()
 			break
 		}
 	}
-	if childrenFile == "" {
+	if childrenName == "" {
 		t.Fatal("expected at least one .children file in transaction directory")
 	}
-	savedChildren, err := os.ReadFile(childrenFile)
-	if err != nil {
-		t.Fatalf("ReadFile children: %v", err)
-	}
+	childrenFile := filepath.Join(txnImpl.directory(), childrenName)
+	savedChildren := mustReadRootFile(t, txnImpl.directory(), childrenName)
 	outsideChildren := filepath.Join(outsideDir, "outside.children")
-	if err = os.WriteFile(outsideChildren, savedChildren, 0o644); err != nil {
-		t.Fatalf("WriteFile outsideChildren: %v", err)
-	}
+	mustWriteRootFile(t, outsideDir, "outside.children", savedChildren, 0o600)
 	if err = os.Remove(childrenFile); err != nil {
 		t.Fatalf("Remove childrenFile: %v", err)
 	}
@@ -82,20 +106,14 @@ func TestOpenTxnAndRepoLockConfinementSymlinkEscapeRejected(t *testing.T) {
 	if err = os.Remove(childrenFile); err != nil {
 		t.Fatalf("Remove children symlink: %v", err)
 	}
-	if err = os.WriteFile(childrenFile, savedChildren, 0o644); err != nil {
-		t.Fatalf("restore childrenFile: %v", err)
-	}
+	mustWriteRootFile(t, txnImpl.directory(), childrenName, savedChildren, 0o600)
 
 	// Case 2: symlinked protorev file inside <repo>/db/txn-protorevs must be rejected.
 	protoPath := txnImpl.protorevPath()
-	savedProto, err := os.ReadFile(protoPath)
-	if err != nil {
-		t.Fatalf("ReadFile proto: %v", err)
-	}
+	dbDir := filepath.Join(repoDir, "db")
+	savedProto := mustReadRootFile(t, dbDir, txnImpl.protoRelative())
 	outsideProto := filepath.Join(outsideDir, "outside.rev")
-	if err = os.WriteFile(outsideProto, savedProto, 0o644); err != nil {
-		t.Fatalf("WriteFile outsideProto: %v", err)
-	}
+	mustWriteRootFile(t, outsideDir, "outside.rev", savedProto, 0o600)
 	if err = os.Remove(protoPath); err != nil {
 		t.Fatalf("Remove protoPath: %v", err)
 	}
@@ -108,9 +126,7 @@ func TestOpenTxnAndRepoLockConfinementSymlinkEscapeRejected(t *testing.T) {
 	if err = os.Remove(protoPath); err != nil {
 		t.Fatalf("Remove proto symlink: %v", err)
 	}
-	if err = os.WriteFile(protoPath, savedProto, 0o644); err != nil {
-		t.Fatalf("restore protoPath: %v", err)
-	}
+	mustWriteRootFile(t, dbDir, txnImpl.protoRelative(), savedProto, 0o600)
 
 	// Case 3: symlinked changes file inside <repo>/db/transactions/<name>.txn must be rejected
 	// both by OpenTxn and by checkFresh/statChanges on an already-resumed handle.
@@ -123,14 +139,9 @@ func TestOpenTxnAndRepoLockConfinementSymlinkEscapeRejected(t *testing.T) {
 		t.Fatalf("resumed.Root before changes symlink: %v", err)
 	}
 	changesPath := txnImpl.path("changes")
-	savedChanges, err := os.ReadFile(changesPath)
-	if err != nil {
-		t.Fatalf("ReadFile changes: %v", err)
-	}
+	savedChanges := mustReadRootFile(t, txnImpl.directory(), "changes")
 	outsideChanges := filepath.Join(outsideDir, "outside.changes")
-	if err = os.WriteFile(outsideChanges, savedChanges, 0o644); err != nil {
-		t.Fatalf("WriteFile outsideChanges: %v", err)
-	}
+	mustWriteRootFile(t, outsideDir, "outside.changes", savedChanges, 0o600)
 	if err = os.Remove(changesPath); err != nil {
 		t.Fatalf("Remove changesPath: %v", err)
 	}
@@ -149,17 +160,13 @@ func TestOpenTxnAndRepoLockConfinementSymlinkEscapeRejected(t *testing.T) {
 	if err = os.Remove(changesPath); err != nil {
 		t.Fatalf("Remove changes symlink: %v", err)
 	}
-	if err = os.WriteFile(changesPath, savedChanges, 0o644); err != nil {
-		t.Fatalf("restore changesPath: %v", err)
-	}
+	mustWriteRootFile(t, txnImpl.directory(), "changes", savedChanges, 0o600)
 
 	// Case 4: symlinked advisory lock files (<name>.rev-lock, txn-current-lock, write-lock)
 	// must all be rejected without touching the external target.
 	protoLockPath := protoPath + "-lock"
 	outsideLock := filepath.Join(outsideDir, "outside.lock")
-	if err = os.WriteFile(outsideLock, []byte("untouched"), 0o644); err != nil {
-		t.Fatalf("WriteFile outsideLock: %v", err)
-	}
+	mustWriteRootFile(t, outsideDir, "outside.lock", []byte("untouched"), 0o600)
 	_ = os.Remove(protoLockPath)
 	if err = os.Symlink(outsideLock, protoLockPath); err != nil {
 		t.Fatalf("Symlink protoLockPath: %v", err)
@@ -170,9 +177,7 @@ func TestOpenTxnAndRepoLockConfinementSymlinkEscapeRejected(t *testing.T) {
 	if err = os.Remove(protoLockPath); err != nil {
 		t.Fatalf("Remove protoLock symlink: %v", err)
 	}
-	if err = os.WriteFile(protoLockPath, nil, 0o666); err != nil {
-		t.Fatalf("restore protoLockPath: %v", err)
-	}
+	mustWriteRootFile(t, dbDir, txnImpl.protoRelative()+"-lock", nil, 0o600)
 
 	txnCurrentLockPath := filepath.Join(repoDir, "db", "txn-current-lock")
 	_ = os.Remove(txnCurrentLockPath)
@@ -194,9 +199,9 @@ func TestOpenTxnAndRepoLockConfinementSymlinkEscapeRejected(t *testing.T) {
 	if _, commitErr := tx.Commit(ctx, nil, false); commitErr == nil {
 		t.Fatal("Commit succeeded with symlinked db/write-lock escaping <repo>/db")
 	}
-	gotOutside, err := os.ReadFile(outsideLock)
-	if err != nil || string(gotOutside) != "untouched" {
-		t.Fatalf("outside lock target = %q, err=%v; want untouched", gotOutside, err)
+	gotOutside := mustReadRootFile(t, outsideDir, "outside.lock")
+	if string(gotOutside) != "untouched" {
+		t.Fatalf("outside lock target = %q; want untouched", gotOutside)
 	}
 	if err = os.Remove(writeLockPath); err != nil {
 		t.Fatalf("Remove writeLock symlink: %v", err)
@@ -233,14 +238,11 @@ func TestOpenTxnNonRegularMetadataAndMissingDBRoot(t *testing.T) {
 
 	// Replace next-ids with a directory: readTxnFile must classify as ErrFSCorrupt on all OSes.
 	nextIDsPath := txnImpl.path("next-ids")
-	savedNextIDs, err := os.ReadFile(nextIDsPath)
-	if err != nil {
-		t.Fatalf("ReadFile next-ids: %v", err)
-	}
+	savedNextIDs := mustReadRootFile(t, txnImpl.directory(), "next-ids")
 	if err = os.Remove(nextIDsPath); err != nil {
 		t.Fatalf("Remove next-ids: %v", err)
 	}
-	if err = os.Mkdir(nextIDsPath, 0o755); err != nil {
+	if err = os.Mkdir(nextIDsPath, 0o750); err != nil {
 		t.Fatalf("Mkdir next-ids: %v", err)
 	}
 	if _, openErr := fsys.OpenTxn(ctx, tx.Name()); !errors.Is(openErr, svn.ErrFSCorrupt) {
@@ -249,9 +251,7 @@ func TestOpenTxnNonRegularMetadataAndMissingDBRoot(t *testing.T) {
 	if err = os.Remove(nextIDsPath); err != nil {
 		t.Fatalf("Remove directory next-ids: %v", err)
 	}
-	if err = os.WriteFile(nextIDsPath, savedNextIDs, 0o644); err != nil {
-		t.Fatalf("restore next-ids: %v", err)
-	}
+	mustWriteRootFile(t, txnImpl.directory(), "next-ids", savedNextIDs, 0o600)
 
 	// Missing <repo>/db directory maps cleanly to ErrFSNoSuchTransaction on OpenTxn and try-locks.
 	dbMoved := filepath.Join(t.TempDir(), "moved-db")
@@ -268,7 +268,7 @@ func TestOpenTxnAllowsSymlinkedRepoAndDBRootsAcrossFormats(t *testing.T) {
 	ctx := t.Context()
 
 	for _, format := range []int{2, 8} {
-		t.Run(filepath.Join("format", string(rune('0'+format))), func(t *testing.T) {
+		t.Run("format_"+strconv.Itoa(format), func(t *testing.T) {
 			t.Parallel()
 			baseTmp := t.TempDir()
 			realRepo := filepath.Join(baseTmp, "real..repo")
@@ -291,16 +291,11 @@ func TestOpenTxnAllowsSymlinkedRepoAndDBRootsAcrossFormats(t *testing.T) {
 
 			// 2. Second view where <repo>/db itself is a symlink to realRepo/db.
 			splitRepo := filepath.Join(baseTmp, "split-repo")
-			if err = os.MkdirAll(splitRepo, 0o755); err != nil {
+			if err = os.MkdirAll(splitRepo, 0o750); err != nil {
 				t.Fatalf("MkdirAll(splitRepo): %v", err)
 			}
-			formatBytes, err := os.ReadFile(filepath.Join(realRepo, "format"))
-			if err != nil {
-				t.Fatalf("ReadFile(format): %v", err)
-			}
-			if err = os.WriteFile(filepath.Join(splitRepo, "format"), formatBytes, 0o644); err != nil {
-				t.Fatalf("WriteFile(splitRepo/format): %v", err)
-			}
+			formatBytes := mustReadRootFile(t, realRepo, "format")
+			mustWriteRootFile(t, splitRepo, "format", formatBytes, 0o600)
 			if err = os.Symlink(filepath.Join(realRepo, "db"), filepath.Join(splitRepo, "db")); err != nil {
 				t.Fatalf("Symlink(splitRepo/db): %v", err)
 			}

@@ -172,31 +172,40 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 func (t *Transaction) statDBRelative(rel string) (os.FileInfo, error) {
 	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open repository db root: %w", err)
 	}
 	info, statErr := dbRoot.Stat(rel)
 	_ = dbRoot.Close()
-	return info, statErr
+	if statErr != nil {
+		return nil, fmt.Errorf("stat %q in repository db: %w", rel, statErr)
+	}
+	return info, nil
 }
 
 func (t *Transaction) lstatDBRelative(rel string) (os.FileInfo, error) {
 	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open repository db root: %w", err)
 	}
 	info, statErr := dbRoot.Lstat(rel)
 	_ = dbRoot.Close()
-	return info, statErr
+	if statErr != nil {
+		return nil, fmt.Errorf("lstat %q in repository db: %w", rel, statErr)
+	}
+	return info, nil
 }
 
 func (t *Transaction) openDBRelative(rel string) (*os.File, error) {
 	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open repository db root: %w", err)
 	}
 	f, openErr := dbRoot.OpenFile(rel, openRevFileFlags, 0)
 	_ = dbRoot.Close()
-	return f, openErr
+	if openErr != nil {
+		return nil, fmt.Errorf("open %q in repository db: %w", rel, openErr)
+	}
+	return f, nil
 }
 
 // The changes log is append-only (transaction.c:1693-1733). Every successful
