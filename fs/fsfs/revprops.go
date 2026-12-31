@@ -464,8 +464,14 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 		}
 		from = end
 	}
-	if err := writeFileAtomic(filepath.Join(dir, "manifest"), formatRevpropManifestBytes(manifest), revpropFileMode); err != nil {
+	manifestPath := filepath.Join(dir, "manifest")
+	if err := replaceFileAtomicWith(manifestPath, formatRevpropManifestBytes(manifest), revpropFileMode, nil); err != nil {
 		cleanupSplitRevpropPacks(created)
+		return err
+	}
+	// Once manifest has been atomically renamed, new split packs are live and
+	// must never be deleted even if syncing the parent directory fails.
+	if err := syncDirectory(dir); err != nil {
 		return err
 	}
 	return removeIfExists(name)
@@ -497,10 +503,7 @@ func (filesystem *FS) revpropManifestOffset(manifest []string, old string, start
 // ratio would exceed maxExpansion (decodePackedString's limit) are stored
 // uncompressed so roundtrip reads never fail and len(payload) == origLen
 // remains unambiguous.
-const (
-	maxPooledRevpropBufCap    = 256 << 10
-	revpropHeaderDigitsPerInt = 12
-)
+const maxPooledRevpropBufCap = 256 << 10
 
 //nolint:gochecknoglobals // process-wide sync.Pool reusing temporary packed-revprop buffers
 var revpropBufPool = sync.Pool{
@@ -527,19 +530,42 @@ func releaseRevpropBuf(buf *bytes.Buffer) {
 	revpropBufPool.Put(buf)
 }
 
+func decimalDigitsInt64(n int64) int64 {
+	if n < 0 {
+		var stack [24]byte
+		return int64(len(strconv.AppendInt(stack[:0], n, 10)))
+	}
+	var digits int64 = 1
+	for n >= 10 {
+		n /= 10
+		digits++
+	}
+	return digits
+}
+
+func exactRevpropPackBytes(start int64, values [][]byte) int64 {
+	// "<start>\n<count>\n" + "<len(v)>\n"... + "\n" + payload bytes.
+	total := decimalDigitsInt64(start) + 1 + decimalDigits(len(values)) + 2
+	for _, v := range values {
+		entry := decimalDigits(len(v)) + 1 + int64(len(v))
+		if total > math.MaxInt64-entry {
+			return math.MaxInt64
+		}
+		total += entry
+	}
+	return total
+}
+
 func encodeRevpropPack(start int64, values [][]byte, compress bool, maxExpansion uint64) ([]byte, error) {
 	return encodeRevpropPackWithLimit(start, values, compress, maxExpansion, maxPackedRevpropBytes)
 }
 
 func encodeRevpropPackWithLimit(start int64, values [][]byte, compress bool, maxExpansion uint64, maxPackBytes int64) ([]byte, error) {
-	rawHint64 := int64(len(values)+3) * revpropHeaderDigitsPerInt
-	for _, v := range values {
-		rawHint64 += int64(len(v))
-		if rawHint64 > maxPackBytes+maxPooledRevpropBufCap {
-			return nil, svn.NewError(svn.ErrIncorrectParams, svn.ErrIncorrectParams.Error()+": packed revision properties exceed maximum size")
-		}
+	exactBytes := exactRevpropPackBytes(start, values)
+	if exactBytes > maxPackBytes {
+		return nil, svn.NewError(svn.ErrIncorrectParams, svn.ErrIncorrectParams.Error()+": packed revision properties exceed maximum size")
 	}
-	rawHint := int(min(rawHint64, int64(maxPooledRevpropBufCap)))
+	rawHint := int(min(exactBytes, int64(maxPooledRevpropBufCap)))
 	result := acquireRevpropBuf(rawHint)
 	defer releaseRevpropBuf(result)
 	result.Write(strconv.AppendInt(result.AvailableBuffer(), start, 10))
@@ -555,9 +581,6 @@ func encodeRevpropPackWithLimit(start int64, values [][]byte, compress bool, max
 		result.Write(v)
 	}
 	data := result.Bytes()
-	if int64(len(data)) > maxPackBytes {
-		return nil, svn.NewError(svn.ErrIncorrectParams, svn.ErrIncorrectParams.Error()+": packed revision properties exceed maximum size")
-	}
 	prefix := encodePackedUint(uint64(len(data)))
 	if compress && len(data) >= minCompressedRevpropBytes && maxExpansion > 0 {
 		compressedBuf := acquireRevpropBuf(len(data)/2 + 64)

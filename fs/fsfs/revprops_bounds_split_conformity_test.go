@@ -128,6 +128,23 @@ func verifyPackedSplitCleanupAndPackBounds(t *testing.T, fsys *FS, repoDir strin
 	if start, vals, pErr := parseRevpropPack(shard1Raw, 4); pErr != nil || start != 4 || len(vals) != 1 {
 		t.Fatalf("parseRevpropPack(start=4) = (%d, %d, %v)", start, len(vals), pErr)
 	}
+
+	// Verify exactRevpropPackBytes has zero header overestimation across thousands
+	// of entries (where a 12-byte-per-entry heuristic would exceed +256 KiB):
+	// an exact-limit pack of 30,000 entries (>256 KiB header) must succeed, while
+	// exactLimit-1 fails with ErrIncorrectParams.
+	manyEntries := make([][]byte, 30000)
+	sampleEntry := []byte("END\n")
+	for i := range manyEntries {
+		manyEntries[i] = sampleEntry
+	}
+	exactManyBytes := exactRevpropPackBytes(1, manyEntries)
+	if _, manyErr := encodeRevpropPackWithLimit(1, manyEntries, false, maxPackedRevpropExpansionFactor, exactManyBytes); manyErr != nil {
+		t.Fatalf("encodeRevpropPackWithLimit(30k entries at exact %d bytes) = %v", exactManyBytes, manyErr)
+	}
+	if _, manyErr := encodeRevpropPackWithLimit(1, manyEntries, false, maxPackedRevpropExpansionFactor, exactManyBytes-1); !errors.Is(manyErr, svn.ErrIncorrectParams) {
+		t.Fatalf("encodeRevpropPackWithLimit(30k entries at exact-1) = %v, want ErrIncorrectParams", manyErr)
+	}
 	if err = packRoot.WriteFile("1.0", encoded, 0o600); err != nil {
 		t.Fatal(err)
 	}
