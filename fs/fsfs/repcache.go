@@ -278,7 +278,7 @@ func openConfinedRepCacheDB(driverName, rawDir string) (*sql.DB, string, error) 
 		name = "/" + name
 	}
 	u := url.URL{Scheme: "file", Path: name}
-	modeTag, releaseVFS, err := registerRepCacheTarget(&u, driverName, canonDir)
+	modeTag, releaseVFS, err := registerRepCacheTarget(&u, driverName, canonDir, dbID)
 	if err != nil {
 		return nil, "", err
 	}

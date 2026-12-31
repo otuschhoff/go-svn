@@ -58,6 +58,15 @@ func TestRepCacheVFSSuperJournalAllowlistAliasAndMixedDriverGuards(t *testing.T)
 		t.Fatalf("Commit(init): %v", err)
 	}
 
+	canonRealDB, err := canonicalizeRepCacheDir(filepath.Join(realRepo, "db"))
+	if err != nil {
+		t.Fatalf("canonicalizeRepCacheDir(realRepo): %v", err)
+	}
+	repoAVFS := activeRepCacheVFSForRepo(canonRealDB)
+	if repoAVFS == nil {
+		t.Fatal("expected active per-repository VFS for realRepo")
+	}
+
 	outsideDir := t.TempDir()
 	outsideRoot, err := os.OpenRoot(outsideDir)
 	if err != nil {
@@ -70,13 +79,13 @@ func TestRepCacheVFSSuperJournalAllowlistAliasAndMixedDriverGuards(t *testing.T)
 	}
 	externalSuperJournal := filepath.Join(outsideDir, mjName)
 
-	if _, _, oErr := repCacheVFSInstance.Open(externalSuperJournal, vfs.OpenReadOnly); !errors.Is(oErr, svn.ErrFSCorrupt) {
+	if _, _, oErr := repoAVFS.Open(externalSuperJournal, vfs.OpenReadOnly); !errors.Is(oErr, svn.ErrFSCorrupt) {
 		t.Fatalf("VFS.Open(external super-journal) = %v, want ErrFSCorrupt", oErr)
 	}
-	if _, aErr := repCacheVFSInstance.Access(externalSuperJournal, vfs.AccessExists); !errors.Is(aErr, svn.ErrFSCorrupt) {
+	if _, aErr := repoAVFS.Access(externalSuperJournal, vfs.AccessExists); !errors.Is(aErr, svn.ErrFSCorrupt) {
 		t.Fatalf("VFS.Access(external super-journal) = %v, want ErrFSCorrupt", aErr)
 	}
-	if dErr := repCacheVFSInstance.Delete(externalSuperJournal, false); !errors.Is(dErr, svn.ErrFSCorrupt) {
+	if dErr := repoAVFS.Delete(externalSuperJournal, false); !errors.Is(dErr, svn.ErrFSCorrupt) {
 		t.Fatalf("VFS.Delete(external super-journal) = %v, want ErrFSCorrupt", dErr)
 	}
 	gotKeep, err := outsideRoot.ReadFile(mjName)
@@ -84,9 +93,13 @@ func TestRepCacheVFSSuperJournalAllowlistAliasAndMixedDriverGuards(t *testing.T)
 		t.Fatalf("external super-journal after Delete = %q (err=%v), want 'keep'", gotKeep, err)
 	}
 
+	// 1b. Two-active-repository isolation: with repoB also open, repoA's VFS
+	// rejects super-journal paths inside repoB's db directory.
+	verifyTwoActiveReposSuperJournalIsolation(ctx, t, repoAVFS, filepath.Join(baseTmp, "second-repo"))
+
 	// 2. Concurrent commits via real path and symlinked repository alias resolve to
 	// the same canonical FullPathname and serialize cleanly without F_SETLK clobbering.
-	verifyRepCacheAliasConcurrentCommits(ctx, t, fsReal, realRepo, filepath.Join(baseTmp, "alias-repo"))
+	verifyRepCacheAliasConcurrentCommits(ctx, t, fsReal, repoAVFS, realRepo, filepath.Join(baseTmp, "alias-repo"))
 
 	// 3. Mixed concurrent access between the default confined VFS and a custom
 	// SQLite driver wrapper on the same physical repository is rejected cleanly.
@@ -123,13 +136,54 @@ func TestRepCacheVFSSuperJournalAllowlistAliasAndMixedDriverGuards(t *testing.T)
 	}
 	testutil.Close(t, fsMixed)
 
-	// 4. Renaming <repo>/db and replacing it with a symlink to outsideDir after
-	// allowDir registration is caught by openVerifiedAllowedRoot's fstatat(".")
-	// os.SameFile check before Open/Delete/Access can touch outsideDir.
-	verifyRepCacheParentDBSwapRejected(t, realRepo, outsideDir, outsideRoot)
+	// 4. Renaming <repo>/db and replacing it with a symlink or new directory while
+	// active is rejected by both openVerifiedAllowedRoot and acquireRepoVFS.
+	verifyRepCacheParentDBSwapRejected(t, repoAVFS, realRepo, outsideDir, outsideRoot)
 }
 
-func verifyRepCacheParentDBSwapRejected(t *testing.T, realRepo, outsideDir string, outsideRoot *os.Root) {
+func verifyTwoActiveReposSuperJournalIsolation(ctx context.Context, t *testing.T, repoAVFS *repCacheRootVFS, repoBDir string) {
+	t.Helper()
+	createdB, err := Create(ctx, repoBDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(repoB): %v", err)
+	}
+	testutil.Close(t, createdB)
+
+	fsB, err := OpenWithOptions(ctx, repoBDir, OpenOptions{KeepRepCacheOpen: true})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(repoB): %v", err)
+	}
+	defer testutil.Close(t, fsB)
+	if cErr := commitSingleAliasFile(ctx, fsB, 99); cErr != nil {
+		t.Fatalf("commit(repoB): %v", cErr)
+	}
+
+	dbBRoot, err := os.OpenRoot(filepath.Join(repoBDir, "db"))
+	if err != nil {
+		t.Fatalf("OpenRoot(repoB/db): %v", err)
+	}
+	defer func() { _ = dbBRoot.Close() }()
+	const crossMJ = "rep-cache.db-mj999999999"
+	if err = dbBRoot.WriteFile(crossMJ, []byte("repoB-keep"), 0o600); err != nil {
+		t.Fatalf("WriteFile(repoB mj): %v", err)
+	}
+	crossPath := filepath.Join(repoBDir, "db", crossMJ)
+	if _, _, oErr := repoAVFS.Open(crossPath, vfs.OpenReadOnly); !errors.Is(oErr, svn.ErrFSCorrupt) {
+		t.Fatalf("repoA VFS.Open(repoB super-journal) = %v, want ErrFSCorrupt", oErr)
+	}
+	if _, aErr := repoAVFS.Access(crossPath, vfs.AccessExists); !errors.Is(aErr, svn.ErrFSCorrupt) {
+		t.Fatalf("repoA VFS.Access(repoB super-journal) = %v, want ErrFSCorrupt", aErr)
+	}
+	if dErr := repoAVFS.Delete(crossPath, false); !errors.Is(dErr, svn.ErrFSCorrupt) {
+		t.Fatalf("repoA VFS.Delete(repoB super-journal) = %v, want ErrFSCorrupt", dErr)
+	}
+	gotB, err := dbBRoot.ReadFile(crossMJ)
+	if err != nil || string(gotB) != "repoB-keep" {
+		t.Fatalf("repoB super-journal after cross-repo Delete = %q (err=%v)", gotB, err)
+	}
+}
+
+func verifyRepCacheParentDBSwapRejected(t *testing.T, repoAVFS *repCacheRootVFS, realRepo, outsideDir string, outsideRoot *os.Root) {
 	t.Helper()
 	if err := outsideRoot.WriteFile("rep-cache.db-journal", []byte("do-not-delete"), 0o600); err != nil {
 		t.Fatalf("WriteFile(outside journal): %v", err)
@@ -144,17 +198,37 @@ func verifyRepCacheParentDBSwapRejected(t *testing.T, realRepo, outsideDir strin
 		t.Fatalf("Rename(db): %v", err)
 	}
 	defer func() {
-		_ = os.Remove(canonDB)
+		_ = os.RemoveAll(canonDB)
 		_ = os.Rename(movedDB, canonDB)
 	}()
+
+	// Replacing <repo>/db with a fresh real directory while repoAVFS still holds
+	// active references must fail acquireRepoVFS rather than overwriting dirInfo.
+	if err = os.MkdirAll(canonDB, 0o750); err != nil {
+		t.Fatalf("MkdirAll(replacement db): %v", err)
+	}
+	repRoot, err := os.OpenRoot(canonDB)
+	if err != nil {
+		t.Fatalf("OpenRoot(replacement db): %v", err)
+	}
+	repInfo, statErr := repRoot.Stat(".")
+	_ = repRoot.Close()
+	if statErr != nil {
+		t.Fatalf("Stat(replacement db): %v", statErr)
+	}
+	if _, acqErr := acquireRepoVFS(canonDB, "replacement-id", repInfo); !errors.Is(acqErr, svn.ErrFSCorrupt) {
+		t.Fatalf("acquireRepoVFS(replaced db while active) = %v, want ErrFSCorrupt", acqErr)
+	}
+	_ = os.RemoveAll(canonDB)
+
 	if symErr := os.Symlink(outsideDir, canonDB); symErr != nil {
 		return
 	}
 	swappedJournal := filepath.Join(canonDB, "rep-cache.db-journal")
-	if _, _, oErr := repCacheVFSInstance.Open(swappedJournal, vfs.OpenReadOnly); !errors.Is(oErr, svn.ErrFSCorrupt) {
+	if _, _, oErr := repoAVFS.Open(swappedJournal, vfs.OpenReadOnly); !errors.Is(oErr, svn.ErrFSCorrupt) {
 		t.Fatalf("VFS.Open after <repo>/db swap = %v, want ErrFSCorrupt", oErr)
 	}
-	if dErr := repCacheVFSInstance.Delete(swappedJournal, false); !errors.Is(dErr, svn.ErrFSCorrupt) {
+	if dErr := repoAVFS.Delete(swappedJournal, false); !errors.Is(dErr, svn.ErrFSCorrupt) {
 		t.Fatalf("VFS.Delete after <repo>/db swap = %v, want ErrFSCorrupt", dErr)
 	}
 	gotJournal, err := outsideRoot.ReadFile("rep-cache.db-journal")
@@ -163,7 +237,7 @@ func verifyRepCacheParentDBSwapRejected(t *testing.T, realRepo, outsideDir strin
 	}
 }
 
-func verifyRepCacheAliasConcurrentCommits(ctx context.Context, t *testing.T, fsReal *FS, realRepo, aliasRepo string) {
+func verifyRepCacheAliasConcurrentCommits(ctx context.Context, t *testing.T, fsReal *FS, repoAVFS *repCacheRootVFS, realRepo, aliasRepo string) {
 	t.Helper()
 	if symErr := os.Symlink(realRepo, aliasRepo); symErr != nil {
 		return
@@ -174,8 +248,8 @@ func verifyRepCacheAliasConcurrentCommits(ctx context.Context, t *testing.T, fsR
 	}
 	t.Cleanup(func() { testutil.Close(t, fsAlias) })
 
-	pReal, fErr1 := repCacheVFSInstance.FullPathname(filepath.Join(realRepo, "db", "rep-cache.db"))
-	pAlias, fErr2 := repCacheVFSInstance.FullPathname(filepath.Join(aliasRepo, "db", "rep-cache.db"))
+	pReal, fErr1 := repoAVFS.FullPathname(filepath.Join(realRepo, "db", "rep-cache.db"))
+	pAlias, fErr2 := repoAVFS.FullPathname(filepath.Join(aliasRepo, "db", "rep-cache.db"))
 	if fErr1 != nil || fErr2 != nil || pReal != pAlias {
 		t.Fatalf("FullPathname mismatch: real=(%q,%v) alias=(%q,%v)", pReal, fErr1, pAlias, fErr2)
 	}
