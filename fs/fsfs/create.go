@@ -251,8 +251,12 @@ func initialRevision(format Format) ([]byte, error) {
 		return detachTxnScratchBytes(buf), nil
 	}
 	representation.Item = protoFirstDynamicItem
-	record := []byte("id: 0.0.r0/2\ntype: dir\ncount: 0\ntext: " + formatRepresentation(representation) + "\ncpath: /\n\n")
-	builder := &commitBuilder{revision: 0, items: []*revisionItem{
+	recordBuf := acquireTxnScratchBuf()
+	recordBuf.WriteString("id: 0.0.r0/2\ntype: dir\ncount: 0\ntext: ")
+	appendRepresentationInto(recordBuf, representation)
+	recordBuf.WriteString("\ncpath: /\n\n")
+	record := detachTxnScratchBytes(recordBuf)
+	builder := &commitBuilder{revision: 0, items: []revisionItem{
 		{number: protoFirstDynamicItem, kind: p2lDirRepresentation, data: representationData},
 		{number: logicalRootNodeItem, kind: p2lNodeRevision, data: record},
 		{number: logicalChangesItem, kind: p2lChanges, data: []byte("\n")},

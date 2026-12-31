@@ -61,7 +61,7 @@ type commitBuilder struct {
 	revision    svn.Revnum
 	nextItem    int64
 	nodes       map[*txnNode]*commitNode
-	items       []*revisionItem
+	items       []revisionItem
 	offset      int64
 	physical    bool
 	startNode   uint64
@@ -321,7 +321,7 @@ func (filesystem *FS) releaseCommittedLocks(locked map[string]*svn.Lock) {
 		}
 		var cleanErr error
 		if len(children) > 0 {
-			cleanErr = writeLockFile(filePath, svn.Props{"children": []byte(strings.Join(children, "\n") + "\n")}, perm)
+			cleanErr = writeLockFile(filePath, svn.Props{"children": formatLockChildrenSlice(children)}, perm)
 		} else {
 			cleanErr = removeLockFile(filePath)
 		}
@@ -402,7 +402,7 @@ func (builder *commitBuilder) nextNumber() int64 {
 }
 
 func (builder *commitBuilder) addItem(number int64, kind uint64, data []byte) {
-	builder.items = append(builder.items, &revisionItem{number: number, kind: kind, data: data})
+	builder.items = append(builder.items, revisionItem{number: number, kind: kind, data: data})
 	builder.offset += int64(len(data))
 }
 
@@ -732,34 +732,92 @@ func (builder *commitBuilder) appendChangedPathID(ctx context.Context, data *byt
 	return nil
 }
 
+const maxDenseL2PItems = 1 << 20
+
 func (builder *commitBuilder) revisionSuffix() ([]byte, error) {
 	var start int64
-	var baseEntryCount int
 	if builder.transaction != nil {
 		start = builder.transaction.protoSize
-		baseEntryCount = len(builder.transaction.entries)
 	}
-	var itemBytes int
-	for _, item := range builder.items {
-		itemBytes += len(item.data)
+	if start < 0 {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "invalid negative protorevision size")
+	}
+	itemBytes, err := builder.totalItemBytes(start)
+	if err != nil {
+		return nil, err
 	}
 	var data bytes.Buffer
 	if builder.physical {
-		data.Grow(itemBytes)
+		data.Grow(int(itemBytes))
 		for _, item := range builder.items {
 			data.Write(item.data)
 		}
 		return data.Bytes(), nil
 	}
-	data.Grow(itemBytes + indexFooterEstimatedBytes)
+	data.Grow(int(itemBytes) + indexFooterEstimatedBytes)
+	config := defaultConfig(defaultFSFSFormat)
+	if builder.transaction != nil {
+		config = builder.transaction.filesystem.config
+	}
+	entries, l2pDigest, err := builder.appendLogicalItemsAndL2P(&data, start, config.L2PPageSize)
+	if err != nil {
+		return nil, err
+	}
+	l2pOffset := start + itemBytes
+	p2lOffset := start + int64(data.Len())
+	p2lDigest, err := appendEncodedP2L(&data, builder.revision, l2pOffset, entries, config.P2LPageSize)
+	if err != nil {
+		return nil, err
+	}
+	return appendLogicalFooter(&data, l2pOffset, l2pDigest, p2lOffset, p2lDigest)
+}
+
+func (builder *commitBuilder) totalItemBytes(start int64) (int64, error) {
+	var itemBytes int64
+	for _, item := range builder.items {
+		if itemBytes > math.MaxInt64-int64(len(item.data)) {
+			return 0, svn.NewError(svn.ErrFSCorrupt, "revision suffix size overflow")
+		}
+		itemBytes += int64(len(item.data))
+	}
+	if start > math.MaxInt64-itemBytes || itemBytes > int64(math.MaxInt)-indexFooterEstimatedBytes {
+		return 0, svn.NewError(svn.ErrFSCorrupt, "revision offset overflow")
+	}
+	return itemBytes, nil
+}
+
+func (builder *commitBuilder) maxRevisionItem(entries []p2lEntry) int64 {
+	maxItem := int64(0)
+	for i := range entries {
+		entries[i].revision = builder.revision
+		if entries[i].item > maxItem {
+			maxItem = entries[i].item
+		}
+	}
+	for _, item := range builder.items {
+		if item.number > maxItem {
+			maxItem = item.number
+		}
+	}
+	return maxItem
+}
+
+func (builder *commitBuilder) appendLogicalItemsAndL2P(data *bytes.Buffer, start, l2pPageSize int64) ([]p2lEntry, [md5.Size]byte, error) {
+	var baseEntryCount int
+	if builder.transaction != nil {
+		baseEntryCount = len(builder.transaction.entries)
+	}
 	// Reserve +1 slot for encodeP2L's trailing page-padding entry.
 	entries := make([]p2lEntry, 0, baseEntryCount+len(builder.items)+1)
 	if builder.transaction != nil {
 		entries = append(entries, builder.transaction.entries...)
 	}
+	maxItem := builder.maxRevisionItem(entries)
+	if maxItem >= 0 && maxItem <= maxDenseL2PItems {
+		return builder.appendDenseL2PItems(data, start, entries, maxItem, l2pPageSize)
+	}
 	locations := make(map[int64]int64, len(entries)+len(builder.items))
 	for i := range entries {
-		entries[i].revision = builder.revision
 		locations[entries[i].item] = entries[i].offset
 	}
 	for _, item := range builder.items {
@@ -768,21 +826,29 @@ func (builder *commitBuilder) revisionSuffix() ([]byte, error) {
 		locations[item.number] = offset
 		entries = append(entries, p2lEntry{offset: offset, size: int64(len(item.data)), kind: item.kind, checksum: fnv1a32x4(item.data), revision: builder.revision, item: item.number})
 	}
-	l2pOffset := start + int64(data.Len())
-	config := defaultConfig(defaultFSFSFormat)
-	if builder.transaction != nil {
-		config = builder.transaction.filesystem.config
+	digest, err := appendEncodedL2P(data, builder.revision, locations, l2pPageSize)
+	return entries, digest, err
+}
+
+func (builder *commitBuilder) appendDenseL2PItems(data *bytes.Buffer, start int64, entries []p2lEntry, maxItem, l2pPageSize int64) ([]p2lEntry, [md5.Size]byte, error) {
+	dense := make([]int64, maxItem+1)
+	for i := range entries {
+		if entries[i].item < 0 || entries[i].offset < 0 || entries[i].offset == math.MaxInt64 {
+			return nil, [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "invalid L2P entry")
+		}
+		dense[entries[i].item] = entries[i].offset + 1
 	}
-	l2pDigest, err := appendEncodedL2P(&data, builder.revision, locations, config.L2PPageSize)
-	if err != nil {
-		return nil, err
+	for _, item := range builder.items {
+		if item.number < 0 {
+			return nil, [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "invalid L2P item number")
+		}
+		offset := start + int64(data.Len())
+		data.Write(item.data)
+		dense[item.number] = offset + 1
+		entries = append(entries, p2lEntry{offset: offset, size: int64(len(item.data)), kind: item.kind, checksum: fnv1a32x4(item.data), revision: builder.revision, item: item.number})
 	}
-	p2lOffset := start + int64(data.Len())
-	p2lDigest, err := appendEncodedP2L(&data, builder.revision, l2pOffset, entries, config.P2LPageSize)
-	if err != nil {
-		return nil, err
-	}
-	return appendLogicalFooter(&data, l2pOffset, l2pDigest, p2lOffset, p2lDigest)
+	digest, err := appendEncodedL2PDense(data, builder.revision, dense, l2pPageSize)
+	return entries, digest, err
 }
 
 func appendLogicalFooter(data *bytes.Buffer, l2pOffset int64, l2pDigest [md5.Size]byte, p2lOffset int64, p2lDigest [md5.Size]byte) ([]byte, error) {
@@ -806,12 +872,54 @@ func appendLogicalFooter(data *bytes.Buffer, l2pOffset int64, l2pDigest [md5.Siz
 	return data.Bytes(), nil
 }
 
+func validL2PPageSize(pageSize int64) bool {
+	return powerOfTwo(pageSize) && pageSize <= int64(math.MaxInt)/l2pEntrySizeBytes
+}
+
+func appendEncodedL2PDense(dst *bytes.Buffer, revision svn.Revnum, offsetsPlusOne []int64, pageSize int64) ([md5.Size]byte, error) {
+	if !validL2PPageSize(pageSize) {
+		return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "invalid L2P page size")
+	}
+	maximum := int64(max(len(offsetsPlusOne)-1, 0))
+	pages := maximum/pageSize + 1
+	page := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(page)
+	beforeLen := dst.Len()
+	dst.WriteString("L2P-INDEX\n")
+	writeUnsigned(dst, int64(revision))
+	writeUnsigned(dst, pageSize)
+	writeUnsigned(dst, 1)
+	writeUnsigned(dst, pages)
+	writeUnsigned(dst, pages)
+	for p := range pages {
+		first := p * pageSize
+		size := min(pageSize, maximum-first+1)
+		start := page.Len()
+		var previous int64
+		for item := first; item < first+size; item++ {
+			var current int64
+			if int(item) < len(offsetsPlusOne) {
+				current = offsetsPlusOne[item]
+			}
+			writeSigned(page, current-previous)
+			previous = current
+		}
+		writeUnsigned(dst, int64(page.Len()-start))
+		writeUnsigned(dst, size)
+	}
+	dst.Write(page.Bytes())
+	return md5.Sum(dst.Bytes()[beforeLen:]), nil
+}
+
 func appendEncodedL2P(dst *bytes.Buffer, revision svn.Revnum, locations map[int64]int64, pageSize int64) ([md5.Size]byte, error) {
-	if pageSize <= 0 {
+	if !validL2PPageSize(pageSize) {
 		return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "invalid L2P page size")
 	}
 	maximum := int64(0)
-	for item := range locations {
+	for item, offset := range locations {
+		if item < 0 || offset < 0 || offset == math.MaxInt64 {
+			return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "invalid L2P entry")
+		}
 		if item > maximum {
 			maximum = item
 		}
@@ -827,8 +935,9 @@ func appendEncodedL2P(dst *bytes.Buffer, revision svn.Revnum, locations map[int6
 	writeUnsigned(dst, 1)
 	writeUnsigned(dst, pages)
 	writeUnsigned(dst, pages)
-	for first := int64(0); first <= maximum; first += pageSize {
-		size := min(pageSize, maximum+1-first)
+	for p := range pages {
+		first := p * pageSize
+		size := min(pageSize, maximum-first+1)
 		start := page.Len()
 		var previous int64
 		for item := first; item < first+size; item++ {
@@ -847,13 +956,17 @@ func appendEncodedL2P(dst *bytes.Buffer, revision svn.Revnum, locations map[int6
 }
 
 func appendEncodedP2L(dst *bytes.Buffer, revision svn.Revnum, dataSize int64, entries []p2lEntry, pageSize int64) ([md5.Size]byte, error) {
-	if pageSize <= 0 || dataSize < 0 {
+	if !powerOfTwo(pageSize) || pageSize > int64(math.MaxInt) || dataSize < 0 {
 		return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "invalid P2L parameters")
 	}
 	// Apache Subversion 1.15.0 libsvn_fs_fs/index.c:2007 ensures at least one
 	// P2L page even when dataSize == 0 (where (0-1)/1 + 1 would underflow to 0).
 	pages := (max(dataSize, 1)-1)/pageSize + 1
-	entries = append(entries, p2lEntry{offset: dataSize, size: pages*pageSize - dataSize, revision: revision})
+	if pages > math.MaxInt64/pageSize {
+		return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "overflowing P2L index size")
+	}
+	indexedSize := pages * pageSize
+	entries = append(entries, p2lEntry{offset: dataSize, size: indexedSize - dataSize, revision: revision})
 	page := acquireTxnScratchBuf()
 	defer releaseTxnScratchBuf(page)
 	beforeLen := dst.Len()
@@ -868,6 +981,9 @@ func appendEncodedP2L(dst *bytes.Buffer, revision svn.Revnum, dataSize int64, en
 	for _, entry := range entries {
 		if entry.item < 0 || entry.item > maxShiftableItem || entry.kind > p2lChanges {
 			return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "P2L item number out of range")
+		}
+		if entry.offset < 0 || entry.size < 0 || entry.offset > indexedSize-entry.size {
+			return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "P2L entry range out of bounds")
 		}
 		// index.c:2043-2063: an item belongs to the page where it ends.
 		for entry.offset+entry.size > end {
