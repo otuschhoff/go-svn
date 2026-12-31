@@ -302,18 +302,6 @@ func parseRepresentationHeader(data []byte) (representationHeader, error) {
 	}, nil
 }
 
-type contextWriter struct {
-	ctx    context.Context
-	writer io.Writer
-}
-
-func (writer *contextWriter) Write(data []byte) (int, error) {
-	if err := writer.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return writer.writer.Write(data)
-}
-
 type countingWriter struct {
 	writer io.Writer
 	count  int64

@@ -289,12 +289,15 @@ func (t *Transaction) sharedRep(ctx context.Context, fresh repCandidate, props m
 }
 
 func (t *Transaction) lookupRepCache(ctx context.Context, hash string, properties bool) (repCandidate, error) {
-	r := &Representation{SHA1: hash}
+	var row struct {
+		revision                 svn.Revnum
+		item, length, expandedSz int64
+	}
 	fs := t.filesystem
 	fs.cacheMu.Lock()
 	err := fs.openRepCache(ctx)
 	if err == nil {
-		err = fs.cacheLookup.QueryRowContext(ctx, hash).Scan(&r.Revision, &r.Item, &r.Length, &r.ExpandedSize)
+		err = fs.cacheLookup.QueryRowContext(ctx, hash).Scan(&row.revision, &row.item, &row.length, &row.expandedSz)
 	}
 	// Property lookups always run inside Commit, even on a resumed txn.
 	if !t.batchReps && !properties && !fs.keepRepCacheOpen {
@@ -314,27 +317,33 @@ func (t *Transaction) lookupRepCache(ctx context.Context, hash string, propertie
 		// transaction.c:get_shared_rep treats SQLite lookup errors as cache misses when fail-stop is false.
 		return repCandidate{}, nil
 	}
-	if !r.Revision.IsValid() {
+	if !row.revision.IsValid() {
 		return repCandidate{}, svn.NewError(svn.ErrFSCorrupt, "checksum "+hash+" in rep-cache is beyond HEAD")
 	}
-	if r.Item < 0 || r.Length < 0 || r.ExpandedSize < 0 {
+	if row.item < 0 || row.length < 0 || row.expandedSz < 0 {
 		return repCandidate{}, svn.NewError(svn.ErrFSCorrupt, "invalid negative entry in rep-cache for "+hash)
 	}
 	// Any revision <= t.base is guaranteed <= HEAD without re-reading db/current.
-	if r.Revision > t.base {
+	if row.revision > t.base {
 		head, headErr := fs.YoungestRevision(ctx)
 		if headErr != nil {
 			return repCandidate{}, headErr
 		}
-		if r.Revision > head {
+		if row.revision > head {
 			return repCandidate{}, svn.NewError(svn.ErrFSCorrupt, "checksum "+hash+" in rep-cache is beyond HEAD")
 		}
 	}
 	// Legacy PLAIN reps used zero to denote an uncompressed payload.
-	if r.ExpandedSize == 0 && hash != emptySHA1Hex {
-		r.ExpandedSize = r.Length
+	if row.expandedSz == 0 && hash != emptySHA1Hex {
+		row.expandedSz = row.length
 	}
-	return repCandidate{rep: r}, nil
+	return repCandidate{rep: &Representation{
+		SHA1:         hash,
+		Revision:     row.revision,
+		Item:         row.item,
+		Length:       row.length,
+		ExpandedSize: row.expandedSz,
+	}}, nil
 }
 
 func compareRepContents(ctx context.Context, previous, current io.Reader, left int64, hash string) error {

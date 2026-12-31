@@ -5,9 +5,9 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"math"
 	"math/bits"
@@ -105,7 +105,11 @@ func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation) (*Repres
 		if err := tracker.visit(r); err != nil {
 			return nil, err
 		}
-		if n >= 2*fs.config.MaxLinearDeltification+2 || n >= maxRepresentationDepth {
+		// Guard 2*MaxLinearDeltification+2 against signed int64 overflow when a
+		// caller configures a huge MaxLinearDeltification threshold; maxRepresentationDepth
+		// already caps the absolute chain walk.
+		if n >= maxRepresentationDepth ||
+			(fs.config.MaxLinearDeltification >= 0 && fs.config.MaxLinearDeltification < maxRepresentationDepth && n >= 2*fs.config.MaxLinearDeltification+2) {
 			return nil, nil
 		}
 		if shard := revShard(r.Revision, fs.format); shard != last {
@@ -122,6 +126,72 @@ func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation) (*Repres
 		r = nextBase
 	}
 	return rep, nil
+}
+
+const (
+	repWriteHexDigits    = "0123456789abcdef"
+	maxRepDigestByteSize = sha1.Size
+	uniquifierBufBytes   = 64
+)
+
+func releasePooledMD5(h hash.Hash) {
+	if h != nil {
+		h.Reset()
+		repMD5Pool.Put(h)
+	}
+}
+
+func releasePooledSHA1(h hash.Hash) {
+	if h != nil {
+		h.Reset()
+		repSHA1Pool.Put(h)
+	}
+}
+
+func formatHashLowerHex(h hash.Hash, digestBytes int) string {
+	var sumBuf [maxRepDigestByteSize]byte
+	sum := h.Sum(sumBuf[:0])
+	var hexBuf [maxRepDigestByteSize * 2]byte
+	for i := range digestBytes {
+		b := sum[i]
+		hexBuf[i*2] = repWriteHexDigits[b>>4]
+		hexBuf[i*2+1] = repWriteHexDigits[b&0x0f]
+	}
+	return string(hexBuf[:digestBytes*2])
+}
+
+func (t *Transaction) nextRepUniquifier() (string, error) {
+	if t.nextNode < 0 || t.nextNode >= math.MaxInt64-1 {
+		return "", svn.NewError(svn.ErrFSCorrupt, "transaction node sequence overflow")
+	}
+	seq := t.nextNode
+	t.nextNode++
+	var stack [uniquifierBufBytes]byte
+	buf := append(stack[:0], t.name...)
+	buf = append(buf, '/', '_')
+	buf = strconv.AppendInt(buf, seq, txnSequenceBase)
+	return string(buf), nil
+}
+
+type repSourceTap struct {
+	ctx      context.Context
+	src      io.Reader
+	sha      hash.Hash
+	expanded int64
+}
+
+func (r *repSourceTap) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := r.src.Read(p)
+	if n > 0 {
+		r.expanded += int64(n)
+		if r.sha != nil {
+			_, _ = r.sha.Write(p[:n])
+		}
+	}
+	return n, err
 }
 
 // libsvn_fs_fs/transaction.c: txdelta_to_svndiff, rep_write_get_baton,
@@ -142,26 +212,38 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 	if _, err = out.Write(formatRepHeader(headerBuf[:0], plain, base)); err != nil {
 		return nil, err
 	}
-	data := &countingWriter{writer: out}
-	sha := sha1.New()
-	expanded := &countingWriter{writer: &contextWriter{ctx: ctx, writer: sha}}
-	target := io.TeeReader(src, expanded)
-	digest, err := t.writeRepPayload(ctx, plain, base, target, data)
+	// Apache Subversion 1.15.0 libsvn_fs_fs/transaction.c:digests_final omits
+	// SHA-1 on directory representations and pre-format-4 repositories.
+	needSHA1 := kind != p2lDirRepresentation && t.filesystem.format.Number >= 4
+	var sha hash.Hash
+	if needSHA1 {
+		sha = acquireRepHash(&repSHA1Pool, sha1.New)
+		defer releasePooledSHA1(sha)
+	}
+	var (
+		digest       string
+		payloadBytes int64
+		expandedSize int64
+	)
+	if plain {
+		digest, payloadBytes, expandedSize, err = writePlainRepPayload(ctx, src, out, sha)
+	} else {
+		digest, payloadBytes, expandedSize, err = t.writeDeltaRepPayload(ctx, base, src, out, sha)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if _, err = io.WriteString(out, repTrailer); err != nil {
 		return nil, err
 	}
-	rep := &Representation{Revision: svn.InvalidRevnum, Length: data.count, ExpandedSize: expanded.count, MD5: digest}
-	if kind != p2lDirRepresentation && t.filesystem.format.Number >= 4 {
-		uniq, uniqErr := t.nextTempNodeID()
+	rep := &Representation{Revision: svn.InvalidRevnum, Length: payloadBytes, ExpandedSize: expandedSize, MD5: digest}
+	if needSHA1 {
+		uniq, uniqErr := t.nextRepUniquifier()
 		if uniqErr != nil {
 			return nil, uniqErr
 		}
-		var shaSum [sha1.Size]byte
-		rep.SHA1 = hex.EncodeToString(sha.Sum(shaSum[:0]))
-		rep.Uniquifier = t.name + "/" + uniq
+		rep.SHA1 = formatHashLowerHex(sha, sha1.Size)
+		rep.Uniquifier = uniq
 	}
 	return rep, nil
 }
@@ -182,21 +264,47 @@ func formatRepHeader(dst []byte, plain bool, base *Representation) []byte {
 	return append(dst, '\n')
 }
 
-func (t *Transaction) writeRepPayload(ctx context.Context, plain bool, base *Representation, target io.Reader, data io.Writer) (string, error) {
-	if plain {
-		h := md5.New()
-		bufPtr, ok := fnvChecksumBufferPool.Get().(*[fnvChecksumChunkSize]byte)
-		if !ok || bufPtr == nil {
-			bufPtr = new([fnvChecksumChunkSize]byte)
-		}
-		_, copyErr := io.CopyBuffer(io.MultiWriter(data, h), target, bufPtr[:])
-		fnvChecksumBufferPool.Put(bufPtr)
-		if copyErr != nil {
-			return "", copyErr
-		}
-		var mdSum [md5.Size]byte
-		return hex.EncodeToString(h.Sum(mdSum[:0])), nil
+func writePlainRepPayload(ctx context.Context, src io.Reader, out io.Writer, sha hash.Hash) (string, int64, int64, error) {
+	md := acquireRepHash(&repMD5Pool, md5.New)
+	defer releasePooledMD5(md)
+	bufPtr, ok := fnvChecksumBufferPool.Get().(*[fnvChecksumChunkSize]byte)
+	if !ok || bufPtr == nil {
+		bufPtr = new([fnvChecksumChunkSize]byte)
 	}
+	defer fnvChecksumBufferPool.Put(bufPtr)
+	buf := bufPtr[:]
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", 0, 0, err
+		}
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			_, _ = md.Write(chunk)
+			if sha != nil {
+				_, _ = sha.Write(chunk)
+			}
+			nw, writeErr := out.Write(chunk)
+			written += int64(nw)
+			if writeErr != nil {
+				return "", 0, 0, writeErr
+			}
+			if nw != n {
+				return "", 0, 0, io.ErrShortWrite
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return "", 0, 0, readErr
+		}
+	}
+	return formatHashLowerHex(md, md5.Size), written, written, nil
+}
+
+func (t *Transaction) writeDeltaRepPayload(ctx context.Context, base *Representation, src io.Reader, out io.Writer, sha hash.Hash) (string, int64, int64, error) {
 	cfg := t.filesystem.config
 	var version int
 	switch cfg.Compression {
@@ -207,11 +315,13 @@ func (t *Transaction) writeRepPayload(ctx context.Context, plain bool, base *Rep
 	case CompressionLZ4:
 		version = 2
 	}
-	sum, err := t.sendDelta(ctx, base, target, delta.NewSvndiffWriter(data, version, cfg.CompressionLevel))
+	tap := &repSourceTap{ctx: ctx, src: src, sha: sha}
+	data := &countingWriter{writer: out}
+	sum, err := t.sendDelta(ctx, base, tap, delta.NewSvndiffWriter(data, version, cfg.CompressionLevel))
 	if err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
-	return sum.Hex(), nil
+	return sum.Hex(), data.count, tap.expanded, nil
 }
 
 func (t *Transaction) appendText(ctx context.Context, node *txnNode, src io.Reader) (err error) {
@@ -323,7 +433,9 @@ func (t *Transaction) fileContents(ctx context.Context, node *txnNode, w io.Writ
 
 func (b *commitBuilder) container(ctx context.Context, node *txnNode, kind uint64, content []byte) (*Representation, error) {
 	buf := acquireTxnScratchBuf()
-	rep, err := b.transaction.encodeRep(ctx, node, kind, bytes.NewReader(content), buf)
+	var src bytes.Reader
+	src.Reset(content)
+	rep, err := b.transaction.encodeRep(ctx, node, kind, &src, buf)
 	if err != nil {
 		releaseTxnScratchBuf(buf)
 		return nil, err
