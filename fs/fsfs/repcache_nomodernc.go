@@ -16,4 +16,6 @@ func normalizeSQLiteURIPath(name string) string {
 	return name
 }
 
-func applyDefaultRepCacheVFS(_ *url.URL, _ string) error { return nil }
+func registerRepCacheTarget(_ *url.URL, driverName, _ string) (string, func(), error) {
+	return "driver:" + driverName, func() {}, nil
+}

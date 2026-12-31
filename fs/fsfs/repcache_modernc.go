@@ -30,22 +30,26 @@ var (
 	repCacheVFSOnce     sync.Once
 	repCacheVFSName     string
 	repCacheVFSInitErr  error
-	repCacheVFSInstance = &repCacheRootVFS{dbs: make(map[string]*repCacheHostDB)}
+	repCacheVFSInstance = &repCacheRootVFS{
+		dbs:         make(map[string]*repCacheHostDB),
+		allowedDirs: make(map[string]int),
+	}
 	repCacheVFSTestHook func(cleanName string, isMainDB bool) func()
 )
 
-func applyDefaultRepCacheVFS(u *url.URL, customDriver string) error {
-	if customDriver != "" {
-		return nil
+func registerRepCacheTarget(u *url.URL, driverName, canonDir string) (string, func(), error) {
+	if driverName != defaultSQLiteDriverName {
+		return "driver:" + driverName, func() {}, nil
 	}
 	repCacheVFSOnce.Do(func() {
 		repCacheVFSName, _, repCacheVFSInitErr = vfs.Register(repCacheVFSInstance)
 	})
 	if repCacheVFSInitErr != nil {
-		return fmt.Errorf("register confined rep-cache SQLite VFS: %w", repCacheVFSInitErr)
+		return "", func() {}, fmt.Errorf("register confined rep-cache SQLite VFS: %w", repCacheVFSInitErr)
 	}
+	releaseDir := repCacheVFSInstance.allowDir(canonDir)
 	u.RawQuery = "vfs=" + repCacheVFSName
-	return nil
+	return "vfs:" + repCacheVFSName, releaseDir, nil
 }
 
 func validRepCacheFileBase(base string) bool {
@@ -80,8 +84,41 @@ type repCacheHostDB struct {
 }
 
 type repCacheRootVFS struct {
-	mu  sync.Mutex
-	dbs map[string]*repCacheHostDB
+	mu          sync.Mutex
+	dbs         map[string]*repCacheHostDB
+	allowedDirs map[string]int
+}
+
+func (v *repCacheRootVFS) allowDir(canonDir string) func() {
+	v.mu.Lock()
+	v.allowedDirs[canonDir]++
+	v.mu.Unlock()
+	return sync.OnceFunc(func() {
+		v.mu.Lock()
+		v.allowedDirs[canonDir]--
+		if v.allowedDirs[canonDir] <= 0 {
+			delete(v.allowedDirs, canonDir)
+		}
+		v.mu.Unlock()
+	})
+}
+
+func (v *repCacheRootVFS) resolveAllowedTarget(name string) (string, string, error) {
+	rawDir, base, err := splitConfinedRepCachePath(name)
+	if err != nil {
+		return "", "", err
+	}
+	canonDir, err := canonicalizeRepCacheDir(rawDir)
+	if err != nil {
+		return "", "", err
+	}
+	v.mu.Lock()
+	allowed := v.allowedDirs[canonDir] > 0
+	v.mu.Unlock()
+	if !allowed {
+		return "", "", svn.NewError(svn.ErrFSCorrupt, "rep-cache VFS path escapes allowed repository db directory")
+	}
+	return canonDir, base, nil
 }
 
 func openInRepCacheRoot(dir, base string, flag int) (*os.File, error) {
@@ -156,7 +193,7 @@ func (v *repCacheRootVFS) releaseMainDB(d *repCacheHostDB) error {
 
 //nolint:ireturn // required by modernc.org/sqlite/vfs.VFS
 func (v *repCacheRootVFS) Open(name string, flags vfs.OpenFlag) (vfs.File, vfs.OpenFlag, error) {
-	dir, base, err := splitConfinedRepCachePath(name)
+	dir, base, err := v.resolveAllowedTarget(name)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -195,7 +232,7 @@ func (v *repCacheRootVFS) Open(name string, flags vfs.OpenFlag) (vfs.File, vfs.O
 }
 
 func (v *repCacheRootVFS) Delete(name string, syncDir bool) error {
-	dir, base, err := splitConfinedRepCachePath(name)
+	dir, base, err := v.resolveAllowedTarget(name)
 	if err != nil {
 		return err
 	}
@@ -215,7 +252,7 @@ func (v *repCacheRootVFS) Delete(name string, syncDir bool) error {
 }
 
 func (v *repCacheRootVFS) Access(name string, _ vfs.AccessFlag) (bool, error) {
-	dir, base, err := splitConfinedRepCachePath(name)
+	dir, base, err := v.resolveAllowedTarget(name)
 	if err != nil {
 		return false, err
 	}
@@ -241,11 +278,7 @@ func (v *repCacheRootVFS) Access(name string, _ vfs.AccessFlag) (bool, error) {
 }
 
 func (v *repCacheRootVFS) FullPathname(name string) (string, error) {
-	abs, err := filepath.Abs(normalizeSQLiteURIPath(name))
-	if err != nil {
-		return "", fmt.Errorf("abs rep-cache path: %w", err)
-	}
-	dir, base, err := splitConfinedRepCachePath(abs)
+	dir, base, err := v.resolveAllowedTarget(name)
 	if err != nil {
 		return "", err
 	}
@@ -254,7 +287,7 @@ func (v *repCacheRootVFS) FullPathname(name string) (string, error) {
 
 //nolint:ireturn // required by modernc.org/sqlite/vfs.LockOpener
 func (v *repCacheRootVFS) OpenLock(name string) (vfs.Locker, error) {
-	dir, base, err := splitConfinedRepCachePath(name)
+	dir, base, err := v.resolveAllowedTarget(name)
 	if err != nil {
 		return nil, err
 	}

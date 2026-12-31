@@ -338,16 +338,29 @@ func TestRepCacheMidOpenSwapAndRestoreWindowConfinement(t *testing.T) {
 		t.Fatalf("WriteFile(external.db): %v", err)
 	}
 
-	repCachePath := filepath.Join(repoDir, "db", "rep-cache.db")
+	canonDBDir, err := canonicalizeRepCacheDir(filepath.Join(repoDir, "db"))
+	if err != nil {
+		t.Fatalf("canonicalizeRepCacheDir: %v", err)
+	}
+	repCachePath := filepath.Join(canonDBDir, "rep-cache.db")
 	outsideDB := filepath.Join(outsideDir, "external.db")
 	swapped := false
 	skipSymlink := false
+
+	// Explicitly exercise OpenOptions{RepCacheDriver: "sqlite"} as well as "" to
+	// ensure both route through the confined VFS.
+	testutil.Close(t, fsys)
+	fsys, err = OpenWithOptions(ctx, repoDir, OpenOptions{RepCacheDriver: "sqlite"})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(sqlite): %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
 
 	// Swap rep-cache.db for an external symlink inside EVERY driver VFS Open call
 	// (after ensureRepCacheFile and pre-Connect checks, covering both lookupRepCache
 	// during ApplyText and cacheReps during Commit) and restore immediately after Open returns.
 	repCacheVFSTestHook = func(cleanName string, isMainDB bool) func() {
-		if !isMainDB || cleanName != filepath.Clean(repCachePath) {
+		if !isMainDB || cleanName != repCachePath {
 			return nil
 		}
 		backup := repCachePath + ".orig-test"

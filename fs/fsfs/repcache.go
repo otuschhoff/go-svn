@@ -79,21 +79,66 @@ func verifyRepCacheFilesInRoot(path string) (os.FileInfo, error) {
 	return info, nil
 }
 
-type repCacheConnector struct {
-	drv   driver.Driver
-	inner driver.Connector
-	dsn   string
-	path  string
+//nolint:gochecknoglobals // process-wide guard preventing mixed SQLite VFS/custom-driver F_SETLK clobbering on one repository
+var (
+	repCacheModeMu      sync.Mutex
+	repCacheActiveModes = make(map[string]*activeRepCacheMode)
+)
+
+type activeRepCacheMode struct {
+	mode string
+	refs int
 }
 
-func newRepCacheConnector(driverName, dsn, path string) (*repCacheConnector, error) {
+func acquireRepCacheMode(dbID, mode string) (func(), error) {
+	repCacheModeMu.Lock()
+	defer repCacheModeMu.Unlock()
+	cur := repCacheActiveModes[dbID]
+	if cur != nil && cur.mode != mode {
+		return nil, svn.NewError(svn.ErrSQLiteError, fmt.Sprintf("conflicting representation cache driver modes (%s vs %s) on repository", cur.mode, mode))
+	}
+	if cur == nil {
+		cur = &activeRepCacheMode{mode: mode}
+		repCacheActiveModes[dbID] = cur
+	}
+	cur.refs++
+	return sync.OnceFunc(func() {
+		repCacheModeMu.Lock()
+		cur.refs--
+		if cur.refs <= 0 {
+			delete(repCacheActiveModes, dbID)
+		}
+		repCacheModeMu.Unlock()
+	}), nil
+}
+
+func canonicalizeRepCacheDir(dir string) (string, error) {
+	abs, err := filepath.Abs(normalizeSQLiteURIPath(dir))
+	if err != nil {
+		return "", fmt.Errorf("resolve rep-cache directory %q: %w", dir, err)
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+		return filepath.Clean(resolved), nil
+	}
+	return filepath.Clean(abs), nil
+}
+
+type repCacheConnector struct {
+	drv       driver.Driver
+	inner     driver.Connector
+	dsn       string
+	path      string
+	onCloseFn func()
+}
+
+func newRepCacheConnector(driverName, dsn, path string, onCloseFn func()) (*repCacheConnector, error) {
 	probe, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("resolve representation cache driver %q: %w", driverName, err)
 	}
 	drv := probe.Driver()
 	_ = probe.Close()
-	c := &repCacheConnector{drv: drv, dsn: dsn, path: path}
+	c := &repCacheConnector{drv: drv, dsn: dsn, path: path, onCloseFn: onCloseFn}
 	if dctx, ok := drv.(driver.DriverContext); ok {
 		inner, connErr := dctx.OpenConnector(dsn)
 		if connErr != nil {
@@ -105,6 +150,18 @@ func newRepCacheConnector(driverName, dsn, path string) (*repCacheConnector, err
 }
 
 func (c *repCacheConnector) Driver() driver.Driver { return c.drv }
+
+func (c *repCacheConnector) Close() error {
+	if c.onCloseFn != nil {
+		c.onCloseFn()
+	}
+	if closer, ok := c.inner.(io.Closer); ok {
+		if err := closer.Close(); err != nil {
+			return fmt.Errorf("close representation cache connector: %w", err)
+		}
+	}
+	return nil
+}
 
 func (c *repCacheConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	beforeInfo, err := verifyRepCacheFilesInRoot(c.path)
@@ -198,6 +255,48 @@ func resolveRepCacheDriver(name string) (string, error) {
 	return name, nil
 }
 
+func openConfinedRepCacheDB(driverName, rawDir string) (*sql.DB, string, error) {
+	canonDir, err := canonicalizeRepCacheDir(rawDir)
+	if err != nil {
+		return nil, "", err
+	}
+	path := filepath.Join(canonDir, "rep-cache.db")
+	if err = ensureRepCacheFile(canonDir, path); err != nil {
+		return nil, "", err
+	}
+	dbID, err := physicalLockIdentity(canonDir)
+	if err != nil {
+		return nil, "", fmt.Errorf("identify representation cache directory: %w", err)
+	}
+	name := filepath.ToSlash(path)
+	if name[0] != '/' {
+		name = "/" + name
+	}
+	u := url.URL{Scheme: "file", Path: name}
+	modeTag, releaseVFS, err := registerRepCacheTarget(&u, driverName, canonDir)
+	if err != nil {
+		return nil, "", err
+	}
+	releaseMode, err := acquireRepCacheMode(dbID, modeTag)
+	if err != nil {
+		releaseVFS()
+		return nil, "", err
+	}
+	releaseAll := sync.OnceFunc(func() {
+		releaseVFS()
+		releaseMode()
+	})
+	conn, err := newRepCacheConnector(driverName, u.String(), path, releaseAll)
+	if err != nil {
+		releaseAll()
+		return nil, "", err
+	}
+	db := sql.OpenDB(conn)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	return db, path, nil
+}
+
 // rep-cache.c:123. Caller holds cacheMu through the SQLite operation.
 func (fs *FS) openRepCache(ctx context.Context) error {
 	if fs.cache != nil {
@@ -207,26 +306,10 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(fs.path, "db")
-	path := filepath.Join(dir, "rep-cache.db")
-	if err = ensureRepCacheFile(dir, path); err != nil {
-		return err
-	}
-	name := filepath.ToSlash(path)
-	if name[0] != '/' {
-		name = "/" + name
-	}
-	u := url.URL{Scheme: "file", Path: name}
-	if err = applyDefaultRepCacheVFS(&u, fs.repCacheDriver); err != nil {
-		return err
-	}
-	conn, err := newRepCacheConnector(driverName, u.String(), path)
+	db, path, err := openConfinedRepCacheDB(driverName, filepath.Join(fs.path, "db"))
 	if err != nil {
 		return err
 	}
-	db := sql.OpenDB(conn)
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
 	// libsvn_subr/sqlite.c: svn_sqlite__open.
 	_, err = db.ExecContext(ctx, `PRAGMA busy_timeout=10000; PRAGMA case_sensitive_like=1;
  PRAGMA synchronous=OFF; PRAGMA recursive_triggers=ON; PRAGMA foreign_keys=OFF;
