@@ -199,7 +199,7 @@ func acquireRepoVFS(canonDir, dbID string, dirInfo os.FileInfo) (*repCacheRootVF
 		return nil, err
 	}
 	repCacheVFSRegistryMu.Lock()
-	if byPath := repCacheVFSByPath[canonDir]; byPath != nil && !os.SameFile(byPath.dirInfo, dirInfo) {
+	if byPath := repCacheVFSByPath[canonDir]; byPath != nil && (byPath.dbID != dbID || !os.SameFile(byPath.dirInfo, dirInfo)) {
 		repCacheVFSRegistryMu.Unlock()
 		unpinMode()
 		return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache db directory replaced while in use")

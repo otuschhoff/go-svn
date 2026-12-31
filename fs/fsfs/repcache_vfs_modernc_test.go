@@ -1389,3 +1389,110 @@ func TestRepCacheLiveConnectionRegularFileReplacementRejected(t *testing.T) {
 		t.Fatalf("fs3 Commit on replacement rep-cache.db: %v", err)
 	}
 }
+
+func TestRepCacheIdentitySwapAndRestoreCannotSplitVFS(t *testing.T) {
+	// Not parallel: exercises package-level repCacheAfterOpenDirRootHook and
+	// repCacheAfterRegisterVFSHook around openConfinedRepCacheDB.
+	ctx := t.Context()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	fs1, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	testutil.Close(t, fs1)
+
+	fs1, err = OpenWithOptions(ctx, repoDir, OpenOptions{KeepRepCacheOpen: true})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(fs1): %v", err)
+	}
+	defer func() { _ = fs1.Close() }()
+
+	tx1, err := fs1.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatalf("BeginTxn(fs1): %v", err)
+	}
+	r1, err := tx1.Root(ctx)
+	if err != nil {
+		t.Fatalf("Root(fs1): %v", err)
+	}
+	if err = r1.MakeFile(ctx, "/r1.txt"); err != nil {
+		t.Fatalf("MakeFile(fs1): %v", err)
+	}
+	if err = r1.ApplyText(ctx, "/r1.txt", strings.NewReader("r1\n")); err != nil {
+		t.Fatalf("ApplyText(fs1): %v", err)
+	}
+	if _, err = tx1.Commit(ctx, nil, false); err != nil {
+		t.Fatalf("Commit(fs1): %v", err)
+	}
+
+	canonDB, err := canonicalizeRepCacheDir(filepath.Join(repoDir, "db"))
+	if err != nil {
+		t.Fatalf("canonicalizeRepCacheDir: %v", err)
+	}
+	origVFS := activeRepCacheVFSForRepo(canonDB)
+	if origVFS == nil {
+		t.Fatal("expected active repCacheRootVFS after fs1 commit")
+	}
+	// Direct guard: conflicting dbID with matching dirInfo on an active path is rejected.
+	if _, acqErr := acquireRepoVFS(canonDB, origVFS.dbID+":foreign", origVFS.dirInfo); !errors.Is(acqErr, svn.ErrFSCorrupt) {
+		t.Fatalf("acquireRepoVFS(conflicting dbID) = %v, want ErrFSCorrupt", acqErr)
+	}
+
+	// End-to-end swap-and-restore between opening dbRoot and VFS registration:
+	// deriving dirInfo and dbID from the same dbRoot must keep fs2 bound to origVFS.
+	movedDB := filepath.Join(filepath.Dir(canonDB), "db-moved")
+	decoyDir := t.TempDir()
+	swapped := false
+	restoreDB := func() {
+		if swapped {
+			_ = os.Remove(canonDB)
+			_ = os.Rename(movedDB, canonDB)
+			swapped = false
+		}
+	}
+	repCacheAfterOpenDirRootHook = func() {
+		if swapped {
+			return
+		}
+		if rErr := os.Rename(canonDB, movedDB); rErr != nil {
+			return
+		}
+		if sErr := os.Symlink(decoyDir, canonDB); sErr != nil {
+			_ = os.Rename(movedDB, canonDB)
+			return
+		}
+		swapped = true
+	}
+	repCacheAfterRegisterVFSHook = restoreDB
+	defer func() {
+		repCacheAfterOpenDirRootHook = nil
+		repCacheAfterRegisterVFSHook = nil
+		restoreDB()
+	}()
+
+	fs2, err := OpenWithOptions(ctx, repoDir, OpenOptions{KeepRepCacheOpen: true})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(fs2): %v", err)
+	}
+	defer func() { _ = fs2.Close() }()
+	tx2, err := fs2.BeginTxn(ctx, 1)
+	if err != nil {
+		t.Fatalf("BeginTxn(fs2): %v", err)
+	}
+	r2, err := tx2.Root(ctx)
+	if err != nil {
+		t.Fatalf("Root(fs2): %v", err)
+	}
+	if err = r2.MakeFile(ctx, "/r2.txt"); err != nil {
+		t.Fatalf("MakeFile(fs2): %v", err)
+	}
+	if err = r2.ApplyText(ctx, "/r2.txt", strings.NewReader("r2\n")); err != nil {
+		t.Fatalf("ApplyText(fs2): %v", err)
+	}
+	if _, err = tx2.Commit(ctx, nil, false); err != nil {
+		t.Fatalf("Commit(fs2) across swap-and-restore: %v", err)
+	}
+	if gotVFS := activeRepCacheVFSForRepo(canonDB); gotVFS != origVFS {
+		t.Fatalf("activeRepCacheVFSForRepo after swap-and-restore = %p, want %p", gotVFS, origVFS)
+	}
+}

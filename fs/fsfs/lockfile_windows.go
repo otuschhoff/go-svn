@@ -69,11 +69,35 @@ func physicalLockIdentity(name string) (string, error) {
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
 		return "", fmt.Errorf("query lock file info: %w", err)
 	}
+	return formatWindowsFileIdentity(info), nil
+}
+
+func statDirHandleIdentity(_ string, dbRoot *os.Root) (os.FileInfo, string, error) {
+	dirFile, err := dbRoot.Open(".")
+	if err != nil {
+		return nil, "", err //nolint:wrapcheck // caller wraps open error
+	}
+	defer func() { _ = dirFile.Close() }()
+	dirInfo, err := dirFile.Stat()
+	if err != nil {
+		return nil, "", err //nolint:wrapcheck // caller wraps stat error
+	}
+	var info windows.ByHandleFileInformation
+	h := windows.Handle(dirFile.Fd())
+	err = windows.GetFileInformationByHandle(h, &info)
+	runtime.KeepAlive(dirFile)
+	if err != nil {
+		return nil, "", fmt.Errorf("query lock file info: %w", err)
+	}
+	return dirInfo, formatWindowsFileIdentity(info), nil
+}
+
+func formatWindowsFileIdentity(info windows.ByHandleFileInformation) string {
 	var buf [64]byte
 	out := append(buf[:0], "win:"...)
 	out = strconv.AppendUint(out, uint64(info.VolumeSerialNumber), 10)
 	out = append(out, ':')
 	idx := (uint64(info.FileIndexHigh) << 32) | uint64(info.FileIndexLow)
 	out = strconv.AppendUint(out, idx, 10)
-	return string(out), nil
+	return string(out)
 }

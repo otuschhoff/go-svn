@@ -26,3 +26,11 @@ func physicalLockIdentity(name string) (string, error) {
 	}
 	return abs, nil
 }
+
+func statDirHandleIdentity(canonDir string, dbRoot *os.Root) (os.FileInfo, string, error) {
+	dirInfo, err := dbRoot.Stat(".")
+	if err != nil {
+		return nil, "", err //nolint:wrapcheck // caller wraps stat error
+	}
+	return dirInfo, canonDir, nil
+}

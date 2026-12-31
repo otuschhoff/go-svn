@@ -84,6 +84,7 @@ var (
 	repCacheModeMu                sync.Mutex
 	repCacheActiveModes           = make(map[string]*activeRepCacheMode)
 	repCacheCreateCloseWindowHook func() func()
+	repCacheAfterOpenDirRootHook  func()
 	repCacheAfterRegisterVFSHook  func()
 )
 
@@ -280,17 +281,20 @@ func ensureRepCacheFileInVerifiedRoot(dir, path string, wantDirInfo os.FileInfo)
 	return nil
 }
 
-func statRepCacheDirRoot(canonDir string) (os.FileInfo, error) {
+func statRepCacheDirIdentity(canonDir string) (os.FileInfo, string, error) {
 	dbRoot, err := os.OpenRoot(canonDir)
 	if err != nil {
-		return nil, fmt.Errorf("open rep-cache db root: %w", err)
+		return nil, "", fmt.Errorf("open rep-cache db root: %w", err)
 	}
-	dirInfo, statErr := dbRoot.Stat(".")
+	if hook := repCacheAfterOpenDirRootHook; hook != nil {
+		hook()
+	}
+	dirInfo, dbID, statErr := statDirHandleIdentity(canonDir, dbRoot)
 	_ = dbRoot.Close()
 	if statErr != nil {
-		return nil, fmt.Errorf("stat rep-cache db root: %w", statErr)
+		return nil, "", fmt.Errorf("stat rep-cache db root: %w", statErr)
 	}
-	return dirInfo, nil
+	return dirInfo, dbID, nil
 }
 
 func resolveRepCacheDriver(name string) (string, error) {
@@ -313,13 +317,9 @@ func openConfinedRepCacheDB(ctx context.Context, driverName, rawDir string) (*sq
 	if err != nil {
 		return nil, "", err
 	}
-	dirInfo, err := statRepCacheDirRoot(canonDir)
+	dirInfo, dbID, err := statRepCacheDirIdentity(canonDir)
 	if err != nil {
 		return nil, "", err
-	}
-	dbID, err := physicalLockIdentity(canonDir)
-	if err != nil {
-		return nil, "", fmt.Errorf("identify representation cache directory: %w", err)
 	}
 	path := filepath.Join(canonDir, "rep-cache.db")
 	name := filepath.ToSlash(path)
