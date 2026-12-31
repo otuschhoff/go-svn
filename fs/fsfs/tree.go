@@ -12,13 +12,17 @@ import (
 	"hash/fnv"
 	"io"
 	"maps"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/delta"
 	fsapi "github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
@@ -439,27 +443,216 @@ func (root *Root) NodeCreatedPath(ctx context.Context, nodePath string) (string,
 	return node.CreatedPath, nil
 }
 
-// NodeOrigin follows predecessors to the oldest revision in the node's lineage.
+// NodeOrigin returns the revision in which nodePath's lineage originated
+// (porting Apache Subversion 1.15.0 libsvn_fs_fs/tree.c:fs_node_origin_rev and
+// fs_fs.c:svn_fs_fs__get_node_origin / svn_fs_fs__set_node_origin).
+//
+// Format >= 3 new-style node IDs ("<counter>-<rev>") encode the origin revision
+// directly in O(1); legacy format 1–2 node IDs consult Cache.origins and
+// db/node-origins/<shard> before walking closest-copy and predecessor links.
 func (root *Root) NodeOrigin(ctx context.Context, nodePath string) (svn.Revnum, error) {
+	if root == nil || root.filesystem == nil {
+		return svn.InvalidRevnum, svn.ErrIncorrectParams
+	}
 	ctx = nonNilContext(ctx)
-	node, err := root.nodeAt(ctx, nodePath)
+	cleaned, err := cleanPath(nodePath)
 	if err != nil {
 		return svn.InvalidRevnum, err
+	}
+	node, err := root.nodeAt(ctx, cleaned)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	if node.ID.Node == "0" {
+		return 0, nil
+	}
+	if counter, revText, hasDash := strings.Cut(node.ID.Node, "-"); hasDash {
+		originRev, ok := parseNonNegInt64(revText)
+		if !ok || !validVisibleASCIIToken(counter) || originRev <= 0 || svn.Revnum(originRev) > node.ID.Revision {
+			return svn.InvalidRevnum, svn.NewError(svn.ErrFSCorrupt, "invalid node-ID origin revision")
+		}
+		return svn.Revnum(originRev), nil
+	}
+	key := nodeOriginKey{repo: root.filesystem.cachePrefix, nodeID: node.ID.Node}
+	cost := nodeOriginCacheEntryCost + len(key.repo) + len(key.nodeID)
+	return root.filesystem.origins.getOrLoad(ctx, key, func(loadCtx context.Context) (svn.Revnum, int, error) {
+		origin, loadErr := root.resolveLegacyNodeOrigin(loadCtx, cleaned, node)
+		if loadErr != nil {
+			return svn.InvalidRevnum, 0, loadErr
+		}
+		return origin, cost, nil
+	})
+}
+
+func legacyNodeOriginShard(nodeID string) (string, string, bool) {
+	if nodeID == "" {
+		return "", "", false
+	}
+	for i := range len(nodeID) {
+		c := nodeID[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return "", "", false
+		}
+	}
+	num, err := strconv.ParseUint(nodeID, txnSequenceBase, 64)
+	if err != nil {
+		return "", "", false
+	}
+	canonical := strconv.FormatUint(num, txnSequenceBase)
+	shard := canonical
+	if len(shard) > 1 {
+		shard = shard[:len(shard)-1]
+	}
+	return canonical, shard, true
+}
+
+func (root *Root) resolveLegacyNodeOrigin(ctx context.Context, cleaned string, node NodeRevision) (svn.Revnum, error) {
+	canonicalKey, shardName, hasShard := legacyNodeOriginShard(node.ID.Node)
+	var shardPath string
+	if hasShard {
+		shardPath = filepath.Join(root.filesystem.path, "db", "node-origins", shardName)
+		cachedOrigin, found, diskErr := readNodeOriginFromFile(shardPath, canonicalKey, node.ID)
+		if diskErr != nil || found {
+			return cachedOrigin, diskErr
+		}
+	}
+	originNode, err := root.walkLegacyOriginNode(ctx, cleaned, node)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	if hasShard {
+		if persistErr := persistNodeOriginToFile(shardPath, canonicalKey, originNode.ID.String()); persistErr != nil {
+			return svn.InvalidRevnum, persistErr
+		}
+	}
+	return originNode.ID.Revision, nil
+}
+
+func readNodeOriginFromFile(shardPath, canonicalKey string, current ID) (svn.Revnum, bool, error) {
+	raw, err := svnio.ReadFileLimit(shardPath, maxLockFileBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return svn.InvalidRevnum, false, nil
+	}
+	if err != nil {
+		if errors.Is(err, svnio.ErrFileTooLarge) {
+			return svn.InvalidRevnum, false, corruptIndex("node-origins file exceeds maximum size")
+		}
+		return svn.InvalidRevnum, false, fmt.Errorf("read node-origins %q: %w", shardPath, err)
+	}
+	var src bytes.Reader
+	src.Reset(raw)
+	values, err := hashfile.Read(&src)
+	if err != nil {
+		return svn.InvalidRevnum, false, svn.Wrap(svn.ErrFSCorrupt, "malformed node origin data: "+err.Error(), err)
+	}
+	entry, ok := values[canonicalKey]
+	if !ok {
+		return svn.InvalidRevnum, false, nil
+	}
+	originID, err := ParseID(string(entry))
+	if err != nil || originID.Node != current.Node || !originID.Revision.IsValid() || originID.Revision > current.Revision {
+		return svn.InvalidRevnum, false, svn.NewError(svn.ErrFSCorrupt, "invalid cached node origin "+string(entry))
+	}
+	return originID.Revision, true, nil
+}
+
+func persistNodeOriginToFile(shardPath, canonicalKey, originIDStr string) error {
+	originsDir := filepath.Dir(shardPath)
+	if mkErr := os.MkdirAll(originsDir, repoDirMode); mkErr != nil {
+		// Read-only repositories ignore EACCES/EROFS cache-write failures (fs_fs.c:svn_fs_fs__set_node_origin).
+		return nil //nolint:nilerr // node-origins is a best-effort reconstructible cache on read-only mounts
+	}
+	var values svn.Props
+	raw, err := svnio.ReadFileLimit(shardPath, maxLockFileBytes)
+	if err == nil {
+		var src bytes.Reader
+		src.Reset(raw)
+		values, err = hashfile.Read(&src)
+		if err != nil {
+			return svn.Wrap(svn.ErrFSCorrupt, "malformed node origin data: "+err.Error(), err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, svnio.ErrFileTooLarge) {
+			return corruptIndex("node-origins file exceeds maximum size")
+		}
+		return nil
+	}
+	if values == nil {
+		values = make(svn.Props, 1)
+	} else if existing, ok := values[canonicalKey]; ok {
+		if string(existing) != originIDStr {
+			return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("node origin for '%s' exists with conflicting value %q vs %q", canonicalKey, existing, originIDStr))
+		}
+		return nil
+	}
+	values[canonicalKey] = []byte(originIDStr)
+	_ = writeTxnHash(shardPath, values)
+	return nil
+}
+
+func (root *Root) walkLegacyOriginNode(ctx context.Context, curPath string, startNode NodeRevision) (NodeRevision, error) {
+	curRoot := root
+	node := startNode
+	for seenCopies := 0; ; seenCopies++ {
+		if seenCopies > maxRepresentationDepth {
+			return NodeRevision{}, svn.NewError(svn.ErrFSCorrupt, "cyclic copy history")
+		}
+		nextRoot, nextPath, nextNode, stepped, err := curRoot.stepOriginCopySource(ctx, curPath)
+		if err != nil {
+			return NodeRevision{}, err
+		}
+		if !stepped {
+			break
+		}
+		curRoot, curPath, node = nextRoot, nextPath, nextNode
 	}
 	seen := make(map[ID]struct{})
 	for node.Predecessor != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return svn.InvalidRevnum, ctxErr
+			return NodeRevision{}, ctxErr
 		}
-		node, err = root.filesystem.readPredecessor(ctx, *node.Predecessor, seen)
+		var err error
+		node, err = root.filesystem.readPredecessor(ctx, node.ID.Revision, *node.Predecessor, seen)
 		if err != nil {
-			return svn.InvalidRevnum, err
+			return NodeRevision{}, err
 		}
 	}
-	return node.ID.Revision, nil
+	return node, nil
 }
 
-func (filesystem *FS) readPredecessor(ctx context.Context, id ID, seen map[ID]struct{}) (NodeRevision, error) {
+func (root *Root) stepOriginCopySource(ctx context.Context, curPath string) (*Root, string, NodeRevision, bool, error) {
+	_, copyPath, copyRev, err := root.walkClosestCopy(ctx, curPath, curPath)
+	if err != nil || !copyRev.IsValid() {
+		return nil, "", NodeRevision{}, false, err
+	}
+	copyRoot, err := root.ancestorRoot(ctx, copyRev)
+	if err != nil {
+		return nil, "", NodeRevision{}, false, err
+	}
+	change, found, err := copyRoot.findChangedPath(ctx, copyPath)
+	if err != nil {
+		return nil, "", NodeRevision{}, false, err
+	}
+	if !found || !change.CopyFromRev.IsValid() || change.CopyFromPath == "" {
+		return nil, "", NodeRevision{}, false, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("copyroot %s@%d has no copy source", copyPath, copyRev))
+	}
+	suffix := strings.TrimPrefix(strings.TrimPrefix(curPath, copyPath), "/")
+	srcPath := path.Join(change.CopyFromPath, suffix)
+	srcRoot, err := root.ancestorRoot(ctx, change.CopyFromRev)
+	if err != nil {
+		return nil, "", NodeRevision{}, false, err
+	}
+	srcNode, err := srcRoot.nodeAt(ctx, srcPath)
+	if err != nil {
+		return nil, "", NodeRevision{}, false, err
+	}
+	return srcRoot, srcPath, srcNode, true, nil
+}
+
+func (filesystem *FS) readPredecessor(ctx context.Context, curRev svn.Revnum, id ID, seen map[ID]struct{}) (NodeRevision, error) {
+	if !id.Revision.IsValid() || id.Revision >= curRev {
+		return NodeRevision{}, svn.NewError(svn.ErrFSCorrupt, "cyclic or future node predecessor "+id.String())
+	}
 	if _, duplicate := seen[id]; duplicate {
 		return NodeRevision{}, svn.NewError(svn.ErrFSCorrupt, "cyclic node predecessor chain")
 	}
@@ -622,7 +815,7 @@ func (root *Root) historySinceCopy(ctx context.Context, node NodeRevision, copyR
 			break
 		}
 		var err error
-		node, err = root.filesystem.readPredecessor(ctx, *node.Predecessor, seen)
+		node, err = root.filesystem.readPredecessor(ctx, node.ID.Revision, *node.Predecessor, seen)
 		if err != nil {
 			return nil, err
 		}

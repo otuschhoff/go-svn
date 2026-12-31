@@ -28,8 +28,10 @@ const (
 	blocksBudgetUnits        = 1
 	nodePoolBudgetUnits      = cacheBudgetTotalUnits - headersBudgetUnits - pagesBudgetUnits - directoriesBudgetUnits
 	repoMetaCacheBudget      = 64 << 10
+	nodeOriginsCacheBudget   = 64 << 10
 	changesCacheBudget       = 512 << 10
 	cachedEntryBaseCost      = 512
+	nodeOriginCacheEntryCost = 64
 	pathChangeEntryCost      = 96
 	l2pHeaderBaseCost        = 512
 	l2pHeaderSliceEntryCost  = 24
@@ -71,6 +73,7 @@ type Cache struct {
 	manifests        readCache[string, []int64]
 	revpropManifests readCache[string, cachedRevpropManifest]
 	repBases         readCache[repBaseKey, cachedRepBase]
+	origins          readCache[nodeOriginKey, svn.Revnum]
 	changes          readCache[revCacheKey, []fsapi.PathChange]
 	headers          readCache[string, *l2pHeader]
 	pages            readCache[pageKey, []int64]
@@ -94,6 +97,11 @@ type repBaseKey struct {
 type revCacheKey struct {
 	repo string
 	rev  svn.Revnum
+}
+
+type nodeOriginKey struct {
+	repo   string
+	nodeID string
 }
 
 type cachedRepBase struct {
@@ -122,6 +130,7 @@ func NewCache(cfg CacheConfig) *Cache {
 	c.manifests.budget = repoMetaCacheBudget
 	c.revpropManifests.budget = repoMetaCacheBudget
 	c.repBases.budget = repoMetaCacheBudget
+	c.origins.budget = nodeOriginsCacheBudget
 	c.changes.budget = changesCacheBudget
 	maxMiB := int(^uint(0)>>1) >> bytesPerMiBShift
 	unit := (min(size, maxMiB) << bytesPerMiBShift) / cacheBudgetTotalUnits
