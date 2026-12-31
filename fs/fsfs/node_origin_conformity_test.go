@@ -73,7 +73,17 @@ func TestNodeOriginO1NewStyleAndLegacyNodeOriginsCacheConformity(t *testing.T) {
 		t.Fatalf("NodeOrigin(/branch/a.txt) = (%d, %v), want (1, nil)", origBranch, bErr)
 	}
 
-	// Corrupt new-style node ID with future origin revision (> node.ID.Revision) returns ErrFSCorrupt.
+	// Corrupt new-style node IDs (future origin > node.ID.Revision, zero,
+	// non-numeric, empty counter, or int64 overflow) are rejected by NodeOrigin.
+	for _, badNodeID := range []string{"0-6", "0-0", "0-abc", "-1", " -1", "0-99999999999999999999999"} {
+		corruptRoot := *r5.(*Root)
+		corruptRoot.root.ID = ID{Node: badNodeID, Copy: "0", Revision: 5, Item: 2}
+		if _, nErr := corruptRoot.NodeOrigin(ctx, "/"); !errors.Is(nErr, svn.ErrFSCorrupt) || !strings.Contains(nErr.Error(), "invalid node-ID origin revision") {
+			t.Fatalf("NodeOrigin(bad ID %q) = %v, want ErrFSCorrupt('invalid node-ID origin revision')", badNodeID, nErr)
+		}
+	}
+
+	// readPredecessor rejects equal/future predecessor revisions independently.
 	if _, badErr := r5.(*Root).filesystem.readPredecessor(ctx, 2, ID{Node: "0-1", Copy: "0", Revision: 2, Item: 4}, make(map[ID]struct{})); !errors.Is(badErr, svn.ErrFSCorrupt) {
 		t.Fatalf("readPredecessor(same/future rev) = %v, want ErrFSCorrupt", badErr)
 	}
