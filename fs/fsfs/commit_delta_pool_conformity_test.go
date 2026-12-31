@@ -199,6 +199,17 @@ func TestCommitChangesPhysicalLogicalDeltaPoolAndConcurrentTxnPropsConformity(t 
 	if err = txn.ChangeProperty(ctx, "exact:fit", nil); err != nil {
 		t.Fatalf("expected deleting exact:fit after rejected limit+1 update to succeed: %v", err)
 	}
+	// Deleting svn:date still reserves its 27-byte post-commit slot so Commit
+	// cannot write a revprop file exceeding the limit.
+	if err = txn.ChangeProperty(ctx, "svn:date", nil); err != nil {
+		t.Fatal(err)
+	}
+	if stealDateErr := txn.ChangeProperty(ctx, "exact:fit", []byte("0123456789X")); !errors.Is(stealDateErr, svn.ErrIncorrectParams) {
+		t.Fatalf("ChangeProperty(consuming deleted svn:date reservation) = %v, want ErrIncorrectParams", stealDateErr)
+	}
+	if err = txn.ChangeProperty(ctx, "exact:fit", []byte("0123456789")); err != nil {
+		t.Fatalf("ChangeProperty(within limit plus svn:date reservation) = %v, want nil", err)
+	}
 	rawTxn.maxTxnProps = 0
 
 	var wg sync.WaitGroup

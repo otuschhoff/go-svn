@@ -310,14 +310,43 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 		} else {
 			properties[name] = value
 		}
-		if serializedPropsBytes(properties) > transaction.propsByteLimit() {
+		if maxPostCommitPropsBytes(properties) > transaction.propsByteLimit() {
 			return svn.NewError(svn.ErrIncorrectParams, "transaction properties exceed maximum size")
 		}
 		return writeTxnHash(transaction.path("props"), properties)
 	})
 }
 
-const hashPairFixedOverhead = int64(len("K \n\nV \n\n")) // 8 structural bytes per key/value pair
+const (
+	hashPairFixedOverhead = int64(len("K \n\nV \n\n")) // 8 structural bytes per key/value pair
+	svnDateFormatLen      = len("2006-01-02T15:04:05.000000Z")
+	svnDatePairBytes      = hashPairFixedOverhead + 1 + int64(len(svnprops.Date)) + 2 + int64(svnDateFormatLen)
+)
+
+// maxPostCommitPropsBytes bounds both the immediate .txn/props file and the
+// published revision-properties file after writeRevision stamps svn:date.
+func maxPostCommitPropsBytes(properties svn.Props) int64 {
+	raw := serializedPropsBytes(properties)
+	if raw == math.MaxInt64 {
+		return math.MaxInt64
+	}
+	if string(properties["svn:client-date"]) == "1" {
+		return raw
+	}
+	dateVal, hasDate := properties[svnprops.Date]
+	var curDateBytes int64
+	if hasDate {
+		curDateBytes = hashPairFixedOverhead + 1 + int64(len(svnprops.Date)) + decimalDigits(len(dateVal)) + int64(len(dateVal))
+	}
+	if curDateBytes >= svnDatePairBytes {
+		return raw
+	}
+	extra := svnDatePairBytes - curDateBytes
+	if raw > math.MaxInt64-extra {
+		return math.MaxInt64
+	}
+	return raw + extra
+}
 
 func serializedPropsBytes(properties svn.Props) int64 {
 	total := int64(len("END\n"))
