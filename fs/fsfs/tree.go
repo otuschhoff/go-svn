@@ -4,14 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/md5"
-	"crypto/sha1"
 	"errors"
 	"fmt"
-	"hash"
-	"hash/fnv"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,11 +16,11 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/delta"
 	fsapi "github.com/otuschhoff/go-svn/fs"
-	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
@@ -131,6 +128,9 @@ func (root *Root) SortDirEntries(ctx context.Context, nodePath string, names []s
 	if node.Kind != svn.NodeDir {
 		return svn.NewError(svn.ErrFSNotDirectory, nodePath+" is not a directory")
 	}
+	if len(names) <= 1 {
+		return nil
+	}
 	entries, err := root.directoryEntries(ctx, node)
 	if err != nil {
 		return err
@@ -172,7 +172,10 @@ func (root *Root) FileContents(ctx context.Context, nodePath string, writer io.W
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	_, err = writer.Write(data)
+	n, err := writer.Write(data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
@@ -244,14 +247,15 @@ func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.Ch
 		value = node.Text.SHA1
 	case svn.ChecksumFNV1a32:
 	}
-	if value != "" && !isAllZeroDigest(value) {
+	if hasKnownDigest(value) {
 		checksum, parseErr := svn.ParseChecksumHex(kind, value)
 		return &checksum, parseErr
 	}
-	digest, err := checksumHash(kind)
+	digest, releaseDigest, err := acquireTxnChecksumHash(kind)
 	if err != nil {
 		return nil, err
 	}
+	defer releaseDigest()
 	rep := node.Text
 	if isAllZeroDigest(rep.MD5) || isAllZeroDigest(rep.SHA1) {
 		copied := *rep
@@ -280,19 +284,6 @@ func isAllZeroDigest(hexDigest string) bool {
 		}
 	}
 	return true
-}
-
-func checksumHash(kind svn.ChecksumKind) (hash.Hash, error) {
-	switch kind {
-	case svn.ChecksumMD5:
-		return md5.New(), nil
-	case svn.ChecksumSHA1:
-		return sha1.New(), nil
-	case svn.ChecksumFNV1a32:
-		return fnv.New32a(), nil
-	default:
-		return nil, svn.NewError(svn.ErrBadChecksumKind, kind.String())
-	}
 }
 
 // PathsChanged returns this revision's path changes, including node kinds for legacy revisions.
@@ -593,29 +584,82 @@ func readLegacyNodeOriginOnDisk(originsDir, shardName, canonicalKey string, curr
 	return readNodeOriginFromFile(filepath.Join(originsDir, canonicalKey), canonicalKey, current)
 }
 
-func readNodeOriginBytes(shardPath string) ([]byte, error) {
-	info, statErr := os.Stat(shardPath)
-	if errors.Is(statErr, os.ErrNotExist) {
-		return nil, nil
+func openNodeOriginFileOnce(dbDir, relShard string, retries int) (*os.File, bool, error) {
+	dbRoot, err := os.OpenRoot(dbDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
 	}
+	if err != nil {
+		return nil, false, fmt.Errorf("open repository db root: %w", err)
+	}
+	f, openErr := dbRoot.OpenFile(relShard, openRevFileFlags, 0)
+	if openErr == nil {
+		_ = dbRoot.Close()
+		return f, false, nil
+	}
+	if errors.Is(openErr, os.ErrNotExist) {
+		_ = dbRoot.Close()
+		return nil, false, nil
+	}
+	if st, stErr := dbRoot.Lstat(relShard); stErr == nil && !st.Mode().IsRegular() {
+		_ = dbRoot.Close()
+		return nil, false, svn.NewError(svn.ErrFSCorrupt, "node-origins file is not a regular file")
+	}
+	_ = dbRoot.Close()
+	if shouldRetryConfinedOpen(openErr, retries) {
+		return nil, true, nil
+	}
+	return nil, false, fmt.Errorf("open node-origins %q: %w", relShard, openErr)
+}
+
+func openNodeOriginFile(shardPath string) (*os.File, error) {
+	cleanPath := filepath.Clean(shardPath)
+	originsDir := filepath.Dir(cleanPath)
+	dbDir := filepath.Dir(originsDir)
+	relShard := filepath.Join(filepath.Base(originsDir), filepath.Base(cleanPath))
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		f, retry, err := openNodeOriginFileOnce(dbDir, relShard, retries)
+		if !retry {
+			return f, err
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, winMetadataMaxDelay)
+	}
+}
+
+func readNodeOriginBytes(shardPath string) ([]byte, error) {
+	f, err := openNodeOriginFile(shardPath)
+	if err != nil || f == nil {
+		return nil, err
+	}
+	info, statErr := f.Stat()
 	if statErr != nil {
+		_ = f.Close()
 		return nil, fmt.Errorf("stat node-origins %q: %w", shardPath, statErr)
 	}
 	if !info.Mode().IsRegular() {
+		_ = f.Close()
 		return nil, svn.NewError(svn.ErrFSCorrupt, "node-origins file is not a regular file")
 	}
 	if info.Size() > maxLockFileBytes {
+		_ = f.Close()
 		return nil, corruptIndex("node-origins file exceeds maximum size")
 	}
-	raw, err := svnio.ReadFileLimit(shardPath, maxLockFileBytes)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+	var reader io.Reader = f
+	if maxLockFileBytes < math.MaxInt64 {
+		reader = io.LimitReader(f, maxLockFileBytes+1)
 	}
-	if err != nil {
-		if errors.Is(err, svnio.ErrFileTooLarge) {
-			return nil, corruptIndex("node-origins file exceeds maximum size")
-		}
-		return nil, fmt.Errorf("read node-origins %q: %w", shardPath, err)
+	raw, readErr := io.ReadAll(reader)
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read node-origins %q: %w", shardPath, readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close node-origins %q: %w", shardPath, closeErr)
+	}
+	if int64(len(raw)) > maxLockFileBytes {
+		return nil, corruptIndex("node-origins file exceeds maximum size")
 	}
 	return raw, nil
 }
@@ -667,8 +711,20 @@ func (filesystem *FS) persistNodeOriginLocked(ctx context.Context, shardPath, ca
 }
 
 func persistNodeOriginToFile(shardPath, canonicalKey, originIDStr string) error {
-	originsDir := filepath.Dir(shardPath)
-	if mkErr := os.MkdirAll(originsDir, repoDirMode); mkErr != nil {
+	cleanShard := filepath.Clean(shardPath)
+	originsDir := filepath.Dir(cleanShard)
+	dbDir := filepath.Dir(originsDir)
+	originsName := filepath.Base(originsDir)
+	dbRoot, rootErr := os.OpenRoot(dbDir)
+	if rootErr != nil {
+		if isReadOnlyOriginCacheError(rootErr) {
+			return nil
+		}
+		return fmt.Errorf("open repository db root: %w", rootErr)
+	}
+	mkErr := dbRoot.MkdirAll(originsName, repoDirMode)
+	_ = dbRoot.Close()
+	if mkErr != nil {
 		if isReadOnlyOriginCacheError(mkErr) {
 			return nil
 		}
@@ -1643,11 +1699,14 @@ func directoryValues(values svn.Props, txn string) (map[string]directoryEntry, e
 		)
 		if txn == "" {
 			id, err = parseIDBytes(idBytes)
+			if err != nil {
+				return nil, invalidField(svn.ErrFSCorrupt, "directory entry ID", string(idBytes))
+			}
 		} else {
 			id, err = parseNodeID(string(idBytes), txn)
-		}
-		if err != nil {
-			return nil, err
+			if err != nil {
+				return nil, err
+			}
 		}
 		entries[name] = directoryEntry{kind: kind, id: id}
 	}

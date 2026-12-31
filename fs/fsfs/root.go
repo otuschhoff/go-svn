@@ -81,6 +81,10 @@ func (filesystem *FS) revisionRootChecked(ctx context.Context, revision svn.Revn
 	return &Root{filesystem: filesystem, revision: revision, root: node}, nil
 }
 
+func validRevisionRootNode(node NodeRevision, revision svn.Revnum) bool {
+	return node.Kind == svn.NodeDir && node.ID.Revision == revision && node.CreatedPath == "/"
+}
+
 func (filesystem *FS) readRootNodeAt(ctx context.Context, file *revisionFile, offset int64, revision svn.Revnum) (NodeRevision, error) {
 	if file.index == nil {
 		data, err := file.recordData(ctx, offset)
@@ -91,7 +95,7 @@ func (filesystem *FS) readRootNodeAt(ctx context.Context, file *revisionFile, of
 		if err != nil {
 			return NodeRevision{}, err
 		}
-		if node.Kind != svn.NodeDir || node.ID.Revision != revision {
+		if !validRevisionRootNode(node, revision) {
 			return NodeRevision{}, corruptIndex("revision root is invalid")
 		}
 		return node, nil
@@ -99,7 +103,7 @@ func (filesystem *FS) readRootNodeAt(ctx context.Context, file *revisionFile, of
 	// Cached NodeRevision sub-pointers (Text, Properties, Predecessor) are
 	// read-only inside fsfs; exported NodeRevisionAt clones before returning.
 	key := pageKey{file.index.generation, offset}
-	if cached, ok := filesystem.nodes.get(key); ok && cached.Kind == svn.NodeDir && cached.ID.Revision == revision {
+	if cached, ok := filesystem.nodes.get(key); ok && validRevisionRootNode(cached, revision) {
 		return cached, nil
 	}
 	node, err := filesystem.nodes.getOrLoad(ctx, key, func(loadCtx context.Context) (NodeRevision, int, error) {
@@ -111,7 +115,7 @@ func (filesystem *FS) readRootNodeAt(ctx context.Context, file *revisionFile, of
 		if parseErr != nil {
 			return NodeRevision{}, 0, parseErr
 		}
-		if parsed.Kind != svn.NodeDir || parsed.ID.Revision != revision {
+		if !validRevisionRootNode(parsed, revision) {
 			return NodeRevision{}, 0, corruptIndex("revision root is invalid")
 		}
 		return parsed, nodeRevCacheBaseCost + len(data), nil
@@ -119,7 +123,7 @@ func (filesystem *FS) readRootNodeAt(ctx context.Context, file *revisionFile, of
 	if err != nil {
 		return NodeRevision{}, err
 	}
-	if node.Kind != svn.NodeDir || node.ID.Revision != revision {
+	if !validRevisionRootNode(node, revision) {
 		return NodeRevision{}, corruptIndex("revision root is invalid")
 	}
 	return node, nil
