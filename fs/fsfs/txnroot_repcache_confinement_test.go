@@ -138,6 +138,154 @@ func TestRepCacheSymlinkRejectedWithoutTouchingExternalTarget(t *testing.T) {
 	}
 }
 
+func TestRepCachePostValidationSwapAndPoolReopenConfinement(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// 1. KeepRepCacheOpen=true: open and initialize a valid rep-cache.db, force
+	// database/sql to drop its idle connection (SetMaxIdleConns(0)) so the next
+	// query/commit triggers a pool reopen via repCacheConnector.Connect, then
+	// swap db/rep-cache.db for an external symlink AFTER ensureRepCacheFile ran.
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	created, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	testutil.Close(t, created)
+
+	fsys, err := OpenWithOptions(ctx, repoDir, OpenOptions{KeepRepCacheOpen: true})
+	if err != nil {
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	tx1, err := fsys.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatalf("BeginTxn(1): %v", err)
+	}
+	r1, err := tx1.Root(ctx)
+	if err != nil {
+		t.Fatalf("Root(1): %v", err)
+	}
+	if err = r1.MakeFile(ctx, "/seed.txt"); err != nil {
+		t.Fatalf("MakeFile(seed): %v", err)
+	}
+	if err = r1.ApplyText(ctx, "/seed.txt", strings.NewReader("seed content\n")); err != nil {
+		t.Fatalf("ApplyText(seed): %v", err)
+	}
+	if _, err = tx1.Commit(ctx, nil, false); err != nil {
+		t.Fatalf("Commit(1): %v", err)
+	}
+
+	// Evict idle connections from sql.DB while keeping fsys.cache non-nil so
+	// ensureRepCacheFile is bypassed and database/sql must call Connect on reopen.
+	fsys.cacheMu.Lock()
+	fsys.cache.SetMaxIdleConns(0)
+	fsys.cacheMu.Unlock()
+
+	outsideDir := t.TempDir()
+	outsideRoot, err := os.OpenRoot(outsideDir)
+	if err != nil {
+		t.Fatalf("OpenRoot(outsideDir): %v", err)
+	}
+	const sentinel = "untouched-post-validation-target"
+	if err = outsideRoot.WriteFile("swapped.db", []byte(sentinel), 0o600); err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("WriteFile(swapped.db): %v", err)
+	}
+
+	repCachePath := filepath.Join(repoDir, "db", "rep-cache.db")
+	savedRepCache, err := os.ReadFile(repCachePath) //nolint:gosec // test temp repository path
+	if err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("ReadFile(rep-cache.db): %v", err)
+	}
+	if err = os.Remove(repCachePath); err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("Remove(rep-cache.db): %v", err)
+	}
+	if symErr := os.Symlink(filepath.Join(outsideDir, "swapped.db"), repCachePath); symErr != nil {
+		_ = outsideRoot.Close()
+		t.Skipf("symlinks unavailable in test environment: %v", symErr)
+	}
+
+	tx2, err := fsys.BeginTxn(ctx, 1)
+	if err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("BeginTxn(2): %v", err)
+	}
+	r2, err := tx2.Root(ctx)
+	if err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("Root(2): %v", err)
+	}
+	if err = r2.MakeFile(ctx, "/second.txt"); err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("MakeFile(second): %v", err)
+	}
+	if err = r2.ApplyText(ctx, "/second.txt", strings.NewReader("second content\n")); err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("ApplyText(second): %v", err)
+	}
+	if _, commitErr := tx2.Commit(ctx, nil, false); !errors.Is(commitErr, svn.ErrFSCorrupt) {
+		_ = outsideRoot.Close()
+		t.Fatalf("Commit(2) on post-validation symlink reopen = %v, want ErrFSCorrupt", commitErr)
+	}
+
+	// 2. Restore regular rep-cache.db, reopen, keep idle connection warm, and plant
+	// a symlinked rep-cache.db-journal sidecar: cacheReps must reject before BeginTx.
+	if err = os.Remove(repCachePath); err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("Remove(rep-cache symlink): %v", err)
+	}
+	dbRoot, err := os.OpenRoot(filepath.Join(repoDir, "db"))
+	if err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("OpenRoot(db): %v", err)
+	}
+	if err = dbRoot.WriteFile("rep-cache.db", savedRepCache, 0o600); err != nil {
+		_ = dbRoot.Close()
+		_ = outsideRoot.Close()
+		t.Fatalf("restore rep-cache.db: %v", err)
+	}
+	_ = dbRoot.Close()
+
+	journalPath := repCachePath + "-journal"
+	_ = os.Remove(journalPath)
+	if err = os.Symlink(filepath.Join(outsideDir, "swapped.db"), journalPath); err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("Symlink(journal): %v", err)
+	}
+	tx3, err := fsys.BeginTxn(ctx, 2)
+	if err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("BeginTxn(3): %v", err)
+	}
+	r3, err := tx3.Root(ctx)
+	if err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("Root(3): %v", err)
+	}
+	if err = r3.MakeFile(ctx, "/third.txt"); err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("MakeFile(third): %v", err)
+	}
+	if err = r3.ApplyText(ctx, "/third.txt", strings.NewReader("third content\n")); err != nil {
+		_ = outsideRoot.Close()
+		t.Fatalf("ApplyText(third): %v", err)
+	}
+	if _, commitErr := tx3.Commit(ctx, nil, false); !errors.Is(commitErr, svn.ErrFSCorrupt) {
+		_ = outsideRoot.Close()
+		t.Fatalf("Commit(3) with symlinked -journal = %v, want ErrFSCorrupt", commitErr)
+	}
+
+	gotSentinel, err := outsideRoot.ReadFile("swapped.db")
+	_ = outsideRoot.Close()
+	if err != nil || string(gotSentinel) != sentinel {
+		t.Fatalf("external target after reopen/journal tests = %q (err=%v), want %q", gotSentinel, err, sentinel)
+	}
+}
+
 func TestTxnFileContentsAndRepReaderConfineProtorevUnderDBRoot(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
