@@ -2,6 +2,7 @@ package fsfs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -255,16 +256,7 @@ func TestNodeOriginsConfinementAndRevisionRootCreatedPathValidation(t *testing.T
 
 	shard0 := filepath.Join(f2Dir, "db", "node-origins", "0")
 	_ = os.Remove(shard0)
-	if symErr := os.Symlink(filepath.Join(outsideDir, "stolen-origins"), shard0); symErr == nil {
-		r1, rErr := f2.RevisionRoot(ctx, rev)
-		if rErr != nil {
-			t.Fatalf("RevisionRoot: %v", rErr)
-		}
-		if _, originErr := r1.NodeOrigin(ctx, "/origin.txt"); originErr == nil {
-			t.Fatal("NodeOrigin succeeded with symlinked db/node-origins/0 escaping <repo>/db")
-		}
-		_ = os.Remove(shard0)
-	}
+	verifyNodeOriginsSymlinkConfinement(ctx, t, f2, f2Dir, outsideDir, shard0, rev)
 
 	// 2. Revision root whose CreatedPath != "/" must fail RevisionRoot with ErrFSCorrupt.
 	badRootRepo := filepath.Join(t.TempDir(), "badroot")
@@ -311,5 +303,40 @@ func TestNodeOriginsConfinementAndRevisionRootCreatedPathValidation(t *testing.T
 	t.Cleanup(func() { testutil.Close(t, reopened) })
 	if _, err = reopened.RevisionRoot(ctx, 0); !errors.Is(err, svn.ErrFSCorrupt) {
 		t.Fatalf("RevisionRoot(cpath=/x) = %v, want ErrFSCorrupt", err)
+	}
+}
+
+func verifyNodeOriginsSymlinkConfinement(
+	ctx context.Context,
+	t *testing.T,
+	f2 *FS,
+	f2Dir, outsideDir, shard0 string,
+	rev svn.Revnum,
+) {
+	t.Helper()
+	if symErr := os.Symlink(filepath.Join(outsideDir, "stolen-origins"), shard0); symErr != nil {
+		return
+	}
+	r1, err := f2.RevisionRoot(ctx, rev)
+	if err != nil {
+		t.Fatalf("RevisionRoot: %v", err)
+	}
+	if _, originErr := r1.NodeOrigin(ctx, "/origin.txt"); originErr == nil {
+		t.Fatal("NodeOrigin succeeded with symlinked db/node-origins/0 escaping <repo>/db")
+	}
+	_ = os.Remove(shard0)
+
+	originsDir := filepath.Join(f2Dir, "db", "node-origins")
+	if err = os.RemoveAll(originsDir); err != nil {
+		t.Fatalf("RemoveAll(node-origins): %v", err)
+	}
+	if err = os.Symlink(outsideDir, originsDir); err != nil {
+		t.Fatalf("Symlink(node-origins -> outsideDir): %v", err)
+	}
+	if persistErr := persistNodeOriginToFile(filepath.Join(originsDir, "0"), "1", "1.0.r1/10"); persistErr == nil {
+		t.Fatal("persistNodeOriginToFile succeeded with symlinked db/node-origins escaping <repo>/db")
+	}
+	if _, statOutside := os.Stat(filepath.Join(outsideDir, "0")); !errors.Is(statOutside, os.ErrNotExist) {
+		t.Fatalf("outsideDir/0 created through symlinked db/node-origins: err=%v", statOutside)
 	}
 }

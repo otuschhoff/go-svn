@@ -584,59 +584,45 @@ func readLegacyNodeOriginOnDisk(originsDir, shardName, canonicalKey string, curr
 	return readNodeOriginFromFile(filepath.Join(originsDir, canonicalKey), canonicalKey, current)
 }
 
-func openNodeOriginFileOnce(dbDir, relShard string, retries int) (*os.File, bool, error) {
-	dbRoot, err := os.OpenRoot(dbDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, fmt.Errorf("open repository db root: %w", err)
-	}
+func openNodeOriginInDBRoot(dbRoot *os.Root, relShard string, retries int) (*os.File, bool, error) {
 	f, openErr := dbRoot.OpenFile(relShard, openRevFileFlags, 0)
 	if openErr == nil {
-		_ = dbRoot.Close()
 		return f, false, nil
 	}
 	if errors.Is(openErr, os.ErrNotExist) {
-		_ = dbRoot.Close()
 		return nil, false, nil
 	}
 	if st, stErr := dbRoot.Lstat(relShard); stErr == nil && !st.Mode().IsRegular() {
-		_ = dbRoot.Close()
 		return nil, false, svn.NewError(svn.ErrFSCorrupt, "node-origins file is not a regular file")
 	}
-	_ = dbRoot.Close()
 	if shouldRetryConfinedOpen(openErr, retries) {
 		return nil, true, nil
 	}
 	return nil, false, fmt.Errorf("open node-origins %q: %w", relShard, openErr)
 }
 
-func openNodeOriginFile(shardPath string) (*os.File, error) {
-	cleanPath := filepath.Clean(shardPath)
-	originsDir := filepath.Dir(cleanPath)
-	dbDir := filepath.Dir(originsDir)
-	relShard := filepath.Join(filepath.Base(originsDir), filepath.Base(cleanPath))
+func readNodeOriginBytesFromRoot(dbRoot *os.Root, relShard, label string) ([]byte, error) {
 	delay := time.Millisecond
+	var (
+		f   *os.File
+		err error
+	)
 	for retries := 0; ; retries++ {
-		f, retry, err := openNodeOriginFileOnce(dbDir, relShard, retries)
+		var retry bool
+		f, retry, err = openNodeOriginInDBRoot(dbRoot, relShard, retries)
 		if !retry {
-			return f, err
+			break
 		}
 		time.Sleep(delay)
 		delay = min(2*delay, winMetadataMaxDelay)
 	}
-}
-
-func readNodeOriginBytes(shardPath string) ([]byte, error) {
-	f, err := openNodeOriginFile(shardPath)
 	if err != nil || f == nil {
 		return nil, err
 	}
 	info, statErr := f.Stat()
 	if statErr != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("stat node-origins %q: %w", shardPath, statErr)
+		return nil, fmt.Errorf("stat node-origins %q: %w", label, statErr)
 	}
 	if !info.Mode().IsRegular() {
 		_ = f.Close()
@@ -653,15 +639,32 @@ func readNodeOriginBytes(shardPath string) ([]byte, error) {
 	raw, readErr := io.ReadAll(reader)
 	closeErr := f.Close()
 	if readErr != nil {
-		return nil, fmt.Errorf("read node-origins %q: %w", shardPath, readErr)
+		return nil, fmt.Errorf("read node-origins %q: %w", label, readErr)
 	}
 	if closeErr != nil {
-		return nil, fmt.Errorf("close node-origins %q: %w", shardPath, closeErr)
+		return nil, fmt.Errorf("close node-origins %q: %w", label, closeErr)
 	}
 	if int64(len(raw)) > maxLockFileBytes {
 		return nil, corruptIndex("node-origins file exceeds maximum size")
 	}
 	return raw, nil
+}
+
+func readNodeOriginBytes(shardPath string) ([]byte, error) {
+	cleanPath := filepath.Clean(shardPath)
+	originsDir := filepath.Dir(cleanPath)
+	dbDir := filepath.Dir(originsDir)
+	relShard := filepath.Join(filepath.Base(originsDir), filepath.Base(cleanPath))
+	dbRoot, err := os.OpenRoot(dbDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open repository db root: %w", err)
+	}
+	data, readErr := readNodeOriginBytesFromRoot(dbRoot, relShard, shardPath)
+	_ = dbRoot.Close()
+	return data, readErr
 }
 
 func parseNodeOriginHash(raw []byte) (svn.Props, error) {
@@ -710,11 +713,80 @@ func (filesystem *FS) persistNodeOriginLocked(ctx context.Context, shardPath, ca
 	return err
 }
 
+func openOriginTempInRoot(dbRoot *os.Root, originsName string, mode os.FileMode) (*os.File, string, error) {
+	prefix := filepath.Join(originsName, ".tmp-")
+	var suffix [16]byte
+	for range maxTxnTempRetries {
+		tmpRel := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		f, err := dbRoot.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		if err == nil {
+			return f, tmpRel, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, tmpRel, fmt.Errorf("create node-origins temp file %s: %w", tmpRel, err)
+		}
+	}
+	tmpRel := prefix + randomUUID()
+	f, err := dbRoot.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return nil, tmpRel, fmt.Errorf("create node-origins temp file %s: %w", tmpRel, err)
+	}
+	return f, tmpRel, nil
+}
+
+func writeNodeOriginAtomicInRoot(dbRoot *os.Root, originsName, relShard string, values svn.Props) error {
+	buf := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(buf)
+	if err := hashfile.Write(buf, values); err != nil {
+		return fmt.Errorf("encode node-origins %s: %w", relShard, err)
+	}
+	mode := os.FileMode(txnHashFileMode)
+	if curInfo, statErr := dbRoot.Stat("current"); statErr == nil {
+		mode = curInfo.Mode().Perm()
+	}
+	if dstInfo, statErr := dbRoot.Lstat(relShard); statErr == nil {
+		if !dstInfo.Mode().IsRegular() {
+			return svn.NewError(svn.ErrFSCorrupt, "node-origins file is not a regular file")
+		}
+		if dstInfo.Mode().Perm()&0o200 == 0 {
+			_ = dbRoot.Chmod(relShard, dstInfo.Mode().Perm()|0o200)
+		}
+	}
+	tmp, tmpRel, err := openOriginTempInRoot(dbRoot, originsName, mode)
+	if err != nil {
+		return err
+	}
+	_, writeErr := tmp.Write(buf.Bytes())
+	var chmodErr error
+	if writeErr == nil && mode != 0 {
+		chmodErr = tmp.Chmod(mode)
+	}
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		_ = dbRoot.Remove(tmpRel)
+		return fmt.Errorf("write node-origins temp file %s: %w", tmpRel, writeErr)
+	}
+	if chmodErr != nil {
+		_ = dbRoot.Remove(tmpRel)
+		return fmt.Errorf("chmod node-origins temp file %s: %w", tmpRel, chmodErr)
+	}
+	if closeErr != nil {
+		_ = dbRoot.Remove(tmpRel)
+		return fmt.Errorf("close node-origins temp file %s: %w", tmpRel, closeErr)
+	}
+	if renameErr := dbRoot.Rename(tmpRel, relShard); renameErr != nil {
+		_ = dbRoot.Remove(tmpRel)
+		return fmt.Errorf("publish node-origins %s: %w", relShard, renameErr)
+	}
+	return nil
+}
+
 func persistNodeOriginToFile(shardPath, canonicalKey, originIDStr string) error {
 	cleanShard := filepath.Clean(shardPath)
 	originsDir := filepath.Dir(cleanShard)
 	dbDir := filepath.Dir(originsDir)
 	originsName := filepath.Base(originsDir)
+	relShard := filepath.Join(originsName, filepath.Base(cleanShard))
 	dbRoot, rootErr := os.OpenRoot(dbDir)
 	if rootErr != nil {
 		if isReadOnlyOriginCacheError(rootErr) {
@@ -722,15 +794,14 @@ func persistNodeOriginToFile(shardPath, canonicalKey, originIDStr string) error 
 		}
 		return fmt.Errorf("open repository db root: %w", rootErr)
 	}
-	mkErr := dbRoot.MkdirAll(originsName, repoDirMode)
-	_ = dbRoot.Close()
-	if mkErr != nil {
+	defer func() { _ = dbRoot.Close() }()
+	if mkErr := dbRoot.MkdirAll(originsName, repoDirMode); mkErr != nil {
 		if isReadOnlyOriginCacheError(mkErr) {
 			return nil
 		}
 		return fmt.Errorf("create node-origins directory: %w", mkErr)
 	}
-	raw, err := readNodeOriginBytes(shardPath)
+	raw, err := readNodeOriginBytesFromRoot(dbRoot, relShard, shardPath)
 	if err != nil {
 		return err
 	}
@@ -750,7 +821,7 @@ func persistNodeOriginToFile(shardPath, canonicalKey, originIDStr string) error 
 		return nil
 	}
 	values[canonicalKey] = []byte(originIDStr)
-	if writeErr := writeTxnHash(shardPath, values); writeErr != nil && !isReadOnlyOriginCacheError(writeErr) {
+	if writeErr := writeNodeOriginAtomicInRoot(dbRoot, originsName, relShard, values); writeErr != nil && !isReadOnlyOriginCacheError(writeErr) {
 		return writeErr
 	}
 	return nil
