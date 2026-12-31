@@ -3,8 +3,11 @@
 package fsfs
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"os"
@@ -19,10 +22,12 @@ import (
 )
 
 const (
-	sqlitePendingByte     = 0x40000000
-	sqliteReservedByte    = sqlitePendingByte + 1
-	sqliteSharedFirstByte = sqlitePendingByte + 2
-	sqliteSharedSize      = 510
+	sqlitePendingByte      = 0x40000000
+	sqliteReservedByte     = sqlitePendingByte + 1
+	sqliteSharedFirstByte  = sqlitePendingByte + 2
+	sqliteSharedSize       = 510
+	sqliteHeaderProbeBytes = 20
+	sqliteHeaderVersionWAL = 2
 )
 
 //nolint:gochecknoglobals // per-repository VFS registry and test race-window hook for db/rep-cache.db
@@ -63,6 +68,77 @@ func registerRepCacheTarget(u *url.URL, driverName, canonDir, dbID string) (stri
 	}
 	u.RawQuery = "vfs=" + inst.vfsName
 	return "vfs:modernc", sync.OnceFunc(func() { releaseRepoVFS(inst) }), nil
+}
+
+// hasWALRepCacheLocked inspects rep-cache.db's 20-byte SQLite header and -wal
+// sidecar under os.OpenRoot while the caller holds modeEntry.initMu (before any
+// SQLite connection opens on canonDir, so closing the probe fd cannot touch
+// active F_SETLK locks).
+func hasWALRepCacheLocked(canonDir string) (bool, error) {
+	if inst := activeRepCacheVFSForRepo(canonDir); inst != nil {
+		cleanDB := filepath.Join(canonDir, "rep-cache.db")
+		inst.mu.Lock()
+		alreadyOpen := inst.dbs[cleanDB] != nil
+		inst.mu.Unlock()
+		if alreadyOpen {
+			return false, nil
+		}
+	}
+	dbRoot, err := os.OpenRoot(canonDir)
+	if err != nil {
+		return false, fmt.Errorf("open rep-cache db root: %w", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+	if walInfo, walErr := dbRoot.Lstat("rep-cache.db-wal"); walErr == nil {
+		if walInfo.Mode()&os.ModeSymlink != 0 || !walInfo.Mode().IsRegular() {
+			return false, svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is not a regular file")
+		}
+		return true, nil
+	} else if !errors.Is(walErr, os.ErrNotExist) {
+		return false, fmt.Errorf("stat rep-cache.db-wal: %w", walErr)
+	}
+	f, openErr := dbRoot.OpenFile("rep-cache.db", openRevFileFlags, 0)
+	if openErr != nil {
+		return false, fmt.Errorf("open rep-cache.db header: %w", openErr)
+	}
+	var hdr [sqliteHeaderProbeBytes]byte
+	n, _ := io.ReadFull(f, hdr[:])
+	_ = f.Close()
+	if n == sqliteHeaderProbeBytes && (hdr[18] == sqliteHeaderVersionWAL || hdr[19] == sqliteHeaderVersionWAL) {
+		return true, nil
+	}
+	return false, nil
+}
+
+// migrateWALRepCacheLocked converts a pre-existing WAL-mode rep-cache.db to
+// Subversion's TRUNCATE journal mode through the confined VFS using
+// locking_mode=EXCLUSIVE in the DSN (required by modernc.org/sqlite/vfs to open
+// a WAL database without -shm shared memory) before normal locking_mode=NORMAL
+// connections open. Caller holds modeEntry.initMu.
+func migrateWALRepCacheLocked(ctx context.Context, baseURL url.URL, driverName, canonDir string) error {
+	if driverName != defaultSQLiteDriverName {
+		return nil
+	}
+	isWAL, err := hasWALRepCacheLocked(canonDir)
+	if err != nil || !isWAL {
+		return err
+	}
+	walURL := baseURL
+	walURL.RawQuery = baseURL.RawQuery + "&_pragma=busy_timeout(10000)&_pragma=locking_mode(EXCLUSIVE)"
+	migDB, err := sql.Open(defaultSQLiteDriverName, walURL.String())
+	if err != nil {
+		return fmt.Errorf("open WAL representation cache for migration: %w", err)
+	}
+	migDB.SetMaxOpenConns(1)
+	_, execErr := migDB.ExecContext(ctx, `PRAGMA journal_mode=TRUNCATE;`)
+	closeErr := migDB.Close()
+	if execErr != nil {
+		return fmt.Errorf("migrate WAL representation cache to TRUNCATE: %w", execErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close migrated representation cache: %w", closeErr)
+	}
+	return nil
 }
 
 func acquireRepoVFS(canonDir, dbID string, dirInfo os.FileInfo) (*repCacheRootVFS, error) {

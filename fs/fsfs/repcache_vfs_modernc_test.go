@@ -394,3 +394,104 @@ func TestRepCacheConcurrentMissingInitSerializesCreationClose(t *testing.T) {
 		t.Fatal("competing *FS handle opened rep-cache.db before creator closed its O_CREATE|O_EXCL descriptor")
 	}
 }
+
+func TestRepCacheExistingWALDatabaseMigratedConfined(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "wal-repo")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	const sharedPayload = "wal-mode shared representation payload\n"
+	tx1, err := fsys.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatalf("BeginTxn(1): %v", err)
+	}
+	r1, err := tx1.Root(ctx)
+	if err != nil {
+		t.Fatalf("Root(1): %v", err)
+	}
+	if err = r1.MakeFile(ctx, "/first.txt"); err != nil {
+		t.Fatalf("MakeFile(first): %v", err)
+	}
+	if err = r1.ApplyText(ctx, "/first.txt", strings.NewReader(sharedPayload)); err != nil {
+		t.Fatalf("ApplyText(first): %v", err)
+	}
+	if _, err = tx1.Commit(ctx, nil, false); err != nil {
+		t.Fatalf("Commit(1): %v", err)
+	}
+	testutil.Close(t, fsys)
+
+	// Convert db/rep-cache.db to WAL mode using standard SQLite VFS and leave
+	// an uncheckpointed WAL transaction on disk before reopening through fsfs.
+	repCachePath := filepath.Join(repoDir, "db", "rep-cache.db")
+	rawDB, err := sql.Open("sqlite", repCachePath)
+	if err != nil {
+		t.Fatalf("sql.Open(raw): %v", err)
+	}
+	rawDB.SetMaxOpenConns(1)
+	var journalMode string
+	if err = rawDB.QueryRowContext(ctx, "PRAGMA journal_mode=WAL;").Scan(&journalMode); err != nil || !strings.EqualFold(journalMode, "wal") {
+		_ = rawDB.Close()
+		t.Fatalf("PRAGMA journal_mode=WAL = (%q, %v)", journalMode, err)
+	}
+	if _, err = rawDB.ExecContext(ctx, "PRAGMA wal_autocheckpoint=0;"); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("PRAGMA wal_autocheckpoint=0: %v", err)
+	}
+	if err = rawDB.Close(); err != nil {
+		t.Fatalf("rawDB.Close: %v", err)
+	}
+	// Remove -shm if SQLite left one after clean close; header bytes 18/19 remain 2 (WAL).
+	_ = os.Remove(repCachePath + "-shm")
+
+	reopened, err := OpenWithOptions(ctx, repoDir, OpenOptions{KeepRepCacheOpen: true})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(WAL repo): %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, reopened) })
+
+	tx2, err := reopened.BeginTxn(ctx, 1)
+	if err != nil {
+		t.Fatalf("BeginTxn(2): %v", err)
+	}
+	r2, err := tx2.Root(ctx)
+	if err != nil {
+		t.Fatalf("Root(2): %v", err)
+	}
+	if err = r2.MakeFile(ctx, "/dup.txt"); err != nil {
+		t.Fatalf("MakeFile(dup): %v", err)
+	}
+	if err = r2.ApplyText(ctx, "/dup.txt", strings.NewReader(sharedPayload)); err != nil {
+		t.Fatalf("ApplyText(dup): %v", err)
+	}
+	if err = r2.MakeFile(ctx, "/fresh.txt"); err != nil {
+		t.Fatalf("MakeFile(fresh): %v", err)
+	}
+	if err = r2.ApplyText(ctx, "/fresh.txt", strings.NewReader("post-wal fresh content\n")); err != nil {
+		t.Fatalf("ApplyText(fresh): %v", err)
+	}
+	if _, err = tx2.Commit(ctx, nil, false); err != nil {
+		t.Fatalf("Commit(2) on migrated WAL rep-cache: %v", err)
+	}
+
+	// Verify /dup.txt reused r1's representation from the migrated rep-cache.db.
+	rev2Iface, err := reopened.RevisionRoot(ctx, 2)
+	if err != nil {
+		t.Fatalf("RevisionRoot(2): %v", err)
+	}
+	rev2 := rev2Iface.(*Root)
+	nFirst, err := rev2.NodeRevisionAt(ctx, "/first.txt")
+	if err != nil {
+		t.Fatalf("NodeRevisionAt(/first.txt): %v", err)
+	}
+	nDup, err := rev2.NodeRevisionAt(ctx, "/dup.txt")
+	if err != nil {
+		t.Fatalf("NodeRevisionAt(/dup.txt): %v", err)
+	}
+	if nDup.Text == nil || nFirst.Text == nil || nDup.Text.Revision != nFirst.Text.Revision || nDup.Text.Item != nFirst.Text.Item {
+		t.Fatalf("expected /dup.txt to share /first.txt representation: first=%+v dup=%+v", nFirst.Text, nDup.Text)
+	}
+}

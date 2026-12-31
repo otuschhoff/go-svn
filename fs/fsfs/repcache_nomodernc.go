@@ -2,7 +2,10 @@
 
 package fsfs
 
-import "net/url"
+import (
+	"context"
+	"net/url"
+)
 
 //nolint:gochecknoglobals // stub test hook when built without modernc.org/sqlite
 var repCacheVFSTestHook func(cleanName string, isMainDB bool) func()
@@ -24,3 +27,5 @@ func normalizeSQLiteURIPath(name string) string {
 func registerRepCacheTarget(_ *url.URL, driverName, _, _ string) (string, func(), error) {
 	return "driver:" + driverName, func() {}, nil
 }
+
+func migrateWALRepCacheLocked(_ context.Context, _ url.URL, _, _ string) error { return nil }

@@ -274,7 +274,7 @@ func resolveRepCacheDriver(name string) (string, error) {
 // drivers or -tags gosvn_no_modernc builds (where driver.Driver takes only a
 // DSN string), repCacheConnector enforces best-effort pre/post os.OpenRoot.Lstat
 // and os.SameFile checks around Connect and before BeginTx.
-func openConfinedRepCacheDB(driverName, rawDir string) (*sql.DB, string, error) {
+func openConfinedRepCacheDB(ctx context.Context, driverName, rawDir string) (*sql.DB, string, error) {
 	canonDir, err := canonicalizeRepCacheDir(rawDir)
 	if err != nil {
 		return nil, "", err
@@ -302,11 +302,14 @@ func openConfinedRepCacheDB(driverName, rawDir string) (*sql.DB, string, error) 
 		releaseVFS()
 		releaseMode()
 	})
-	// Serialize missing-file creation + descriptor close with competing Connect
-	// calls per physical <repo>/db so closing the O_CREATE|O_EXCL fd can never
-	// drop POSIX F_SETLK record locks held by another *FS handle.
+	// Serialize missing-file creation, WAL->TRUNCATE migration, and descriptor
+	// closes with competing Connect calls per physical <repo>/db so closing a
+	// setup fd can never drop POSIX F_SETLK record locks held by another *FS handle.
 	modeEntry.initMu.Lock()
 	ensureErr := ensureRepCacheFile(canonDir, path)
+	if ensureErr == nil {
+		ensureErr = migrateWALRepCacheLocked(ctx, u, driverName, canonDir)
+	}
 	modeEntry.initMu.Unlock()
 	if ensureErr != nil {
 		releaseAll()
@@ -332,7 +335,7 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	db, path, err := openConfinedRepCacheDB(driverName, filepath.Join(fs.path, "db"))
+	db, path, err := openConfinedRepCacheDB(ctx, driverName, filepath.Join(fs.path, "db"))
 	if err != nil {
 		return err
 	}
