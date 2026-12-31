@@ -100,13 +100,20 @@ func hasWALRepCacheLocked(canonDir string, wantDirInfo os.FileInfo) (bool, error
 	} else if !errors.Is(walErr, os.ErrNotExist) {
 		return false, fmt.Errorf("stat rep-cache.db-wal: %w", walErr)
 	}
-	f, openErr := dbRoot.OpenFile("rep-cache.db", os.O_RDONLY|repCacheOpenExtraFlags, 0)
+	dbInfo, dbStatErr := dbRoot.Lstat("rep-cache.db")
+	if dbStatErr != nil {
+		return false, fmt.Errorf("stat rep-cache.db: %w", dbStatErr)
+	}
+	f, openErr := openExistingRepCacheEntry(dbRoot, "rep-cache.db", dbInfo, os.O_RDONLY, 0)
 	if openErr != nil {
-		return false, fmt.Errorf("open rep-cache.db header: %w", openErr)
+		return false, openErr
 	}
 	var hdr [sqliteHeaderProbeBytes]byte
-	n, _ := io.ReadFull(f, hdr[:])
+	n, readErr := io.ReadFull(f, hdr[:])
 	_ = f.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return false, fmt.Errorf("read rep-cache.db header: %w", readErr)
+	}
 	if n == sqliteHeaderProbeBytes && (hdr[18] == sqliteHeaderVersionWAL || hdr[19] == sqliteHeaderVersionWAL) {
 		return true, nil
 	}
