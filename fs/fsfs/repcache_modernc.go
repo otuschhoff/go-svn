@@ -62,7 +62,7 @@ func registerRepCacheTarget(u *url.URL, driverName, canonDir, dbID string) (stri
 		return "", func() {}, err
 	}
 	u.RawQuery = "vfs=" + inst.vfsName
-	return "vfs:" + inst.vfsName, sync.OnceFunc(func() { releaseRepoVFS(inst) }), nil
+	return "vfs:modernc", sync.OnceFunc(func() { releaseRepoVFS(inst) }), nil
 }
 
 func acquireRepoVFS(canonDir, dbID string, dirInfo os.FileInfo) (*repCacheRootVFS, error) {
@@ -213,7 +213,8 @@ func (v *repCacheRootVFS) openInRepCacheRoot(dir, base string, flag int) (*os.Fi
 	if cur, curErr := dbRoot.Stat("current"); curErr == nil {
 		perm = cur.Mode().Perm()
 	}
-	f, openErr := dbRoot.OpenFile(base, flag, perm)
+	nonBlockFlag := openRevFileFlags &^ os.O_RDONLY
+	f, openErr := dbRoot.OpenFile(base, flag|nonBlockFlag, perm)
 	_ = dbRoot.Close()
 	if openErr != nil {
 		return nil, fmt.Errorf("open %s: %w", base, openErr)

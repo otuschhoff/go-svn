@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -193,33 +194,28 @@ func verifyRepCacheParentDBSwapRejected(t *testing.T, repoAVFS *repCacheRootVFS,
 	if err != nil {
 		t.Fatalf("canonicalizeRepCacheDir: %v", err)
 	}
+	// Passing a different directory identity at canonDB while repoAVFS still holds
+	// active references must fail acquireRepoVFS on every OS rather than overwriting dirInfo.
+	outDirInfo, err := outsideRoot.Stat(".")
+	if err != nil {
+		t.Fatalf("Stat(outsideRoot): %v", err)
+	}
+	if _, acqErr := acquireRepoVFS(canonDB, "replacement-id", outDirInfo); !errors.Is(acqErr, svn.ErrFSCorrupt) {
+		t.Fatalf("acquireRepoVFS(replaced db while active) = %v, want ErrFSCorrupt", acqErr)
+	}
+
 	movedDB := filepath.Join(filepath.Dir(canonDB), "db-moved")
 	if err = os.Rename(canonDB, movedDB); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission) {
+			// Windows NTFS blocks renaming a parent directory while an open file handle exists inside it.
+			return
+		}
 		t.Fatalf("Rename(db): %v", err)
 	}
 	defer func() {
 		_ = os.RemoveAll(canonDB)
 		_ = os.Rename(movedDB, canonDB)
 	}()
-
-	// Replacing <repo>/db with a fresh real directory while repoAVFS still holds
-	// active references must fail acquireRepoVFS rather than overwriting dirInfo.
-	if err = os.MkdirAll(canonDB, 0o750); err != nil {
-		t.Fatalf("MkdirAll(replacement db): %v", err)
-	}
-	repRoot, err := os.OpenRoot(canonDB)
-	if err != nil {
-		t.Fatalf("OpenRoot(replacement db): %v", err)
-	}
-	repInfo, statErr := repRoot.Stat(".")
-	_ = repRoot.Close()
-	if statErr != nil {
-		t.Fatalf("Stat(replacement db): %v", statErr)
-	}
-	if _, acqErr := acquireRepoVFS(canonDB, "replacement-id", repInfo); !errors.Is(acqErr, svn.ErrFSCorrupt) {
-		t.Fatalf("acquireRepoVFS(replaced db while active) = %v, want ErrFSCorrupt", acqErr)
-	}
-	_ = os.RemoveAll(canonDB)
 
 	if symErr := os.Symlink(outsideDir, canonDB); symErr != nil {
 		return
