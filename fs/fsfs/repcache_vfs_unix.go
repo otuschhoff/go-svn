@@ -12,6 +12,8 @@ import (
 	"modernc.org/sqlite/vfs"
 )
 
+const repCacheOpenExtraFlags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+
 type repCachePosixLocker struct {
 	v *repCacheRootVFS
 	d *repCacheHostDB

@@ -5,6 +5,7 @@ package fsfs
 import (
 	"context"
 	"net/url"
+	"os"
 )
 
 //nolint:gochecknoglobals // stub test hook when built without modernc.org/sqlite
@@ -24,8 +25,10 @@ func normalizeSQLiteURIPath(name string) string {
 // their own database/sql driver, and repCacheConnector applies pre/post
 // os.OpenRoot.Lstat + os.SameFile checks around Connect and before BeginTx
 // (see OpenOptions.RepCacheDriver).
-func registerRepCacheTarget(_ *url.URL, driverName, _, _ string) (string, func(), error) {
+func registerRepCacheTarget(_ *url.URL, driverName, _, _ string, _ os.FileInfo) (string, func(), error) {
 	return "driver:" + driverName, func() {}, nil
 }
 
-func migrateWALRepCacheLocked(_ context.Context, _ url.URL, _, _ string) error { return nil }
+func migrateWALRepCacheLocked(_ context.Context, _ url.URL, _, _ string, _ os.FileInfo) error {
+	return nil
+}

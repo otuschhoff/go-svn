@@ -11,6 +11,8 @@ import (
 	"modernc.org/sqlite/vfs"
 )
 
+const repCacheOpenExtraFlags = 0
+
 type repCacheWinLocker struct {
 	v         *repCacheRootVFS
 	d         *repCacheHostDB
@@ -152,20 +154,32 @@ func (l *repCacheWinLocker) Unlock(level vfs.LockLevel) error {
 func (l *repCacheWinLocker) unlockAll() error {
 	var firstErr error
 	if l.exclusive {
-		firstErr = errors.Join(firstErr, l.unlockRange(sqliteSharedFirstByte, sqliteSharedSize))
-		l.exclusive = false
+		if err := l.unlockRange(sqliteSharedFirstByte, sqliteSharedSize); err != nil {
+			firstErr = errors.Join(firstErr, err)
+		} else {
+			l.exclusive = false
+		}
 	}
 	if l.shared {
-		firstErr = errors.Join(firstErr, l.unlockRange(sqliteSharedFirstByte, sqliteSharedSize))
-		l.shared = false
+		if err := l.unlockRange(sqliteSharedFirstByte, sqliteSharedSize); err != nil {
+			firstErr = errors.Join(firstErr, err)
+		} else {
+			l.shared = false
+		}
 	}
 	if l.pending {
-		firstErr = errors.Join(firstErr, l.unlockRange(sqlitePendingByte, 1))
-		l.pending = false
+		if err := l.unlockRange(sqlitePendingByte, 1); err != nil {
+			firstErr = errors.Join(firstErr, err)
+		} else {
+			l.pending = false
+		}
 	}
 	if l.reserved {
-		firstErr = errors.Join(firstErr, l.unlockRange(sqliteReservedByte, 1))
-		l.reserved = false
+		if err := l.unlockRange(sqliteReservedByte, 1); err != nil {
+			firstErr = errors.Join(firstErr, err)
+		} else {
+			l.reserved = false
+		}
 	}
 	return firstErr
 }

@@ -84,6 +84,7 @@ var (
 	repCacheModeMu                sync.Mutex
 	repCacheActiveModes           = make(map[string]*activeRepCacheMode)
 	repCacheCreateCloseWindowHook func() func()
+	repCacheAfterRegisterVFSHook  func()
 )
 
 type activeRepCacheMode struct {
@@ -196,7 +197,14 @@ func (c *repCacheConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	return conn, nil
 }
 
-func readCurrentPermInRoot(dir string) (os.FileMode, error) {
+func readCurrentPermFromRoots(dir string, sameDir bool, targetRoot *os.Root) (os.FileMode, error) {
+	if sameDir {
+		current, err := targetRoot.Stat("current")
+		if err != nil {
+			return 0, fmt.Errorf("stat current: %w", err)
+		}
+		return current.Mode().Perm(), nil
+	}
 	dbRoot, err := os.OpenRoot(dir)
 	if err != nil {
 		return 0, fmt.Errorf("open repository db root: %w", err)
@@ -210,12 +218,24 @@ func readCurrentPermInRoot(dir string) (os.FileMode, error) {
 }
 
 func ensureRepCacheFile(dir, path string) error {
+	return ensureRepCacheFileInVerifiedRoot(dir, path, nil)
+}
+
+func ensureRepCacheFileInVerifiedRoot(dir, path string, wantDirInfo os.FileInfo) error {
 	cleanPath := filepath.Clean(path)
-	targetRoot, err := os.OpenRoot(filepath.Dir(cleanPath))
+	parentDir := filepath.Dir(cleanPath)
+	targetRoot, err := os.OpenRoot(parentDir)
 	if err != nil {
 		return fmt.Errorf("open rep-cache parent root: %w", err)
 	}
 	defer func() { _ = targetRoot.Close() }()
+	sameDir := filepath.Clean(dir) == parentDir
+	if wantDirInfo != nil && sameDir {
+		curDirInfo, statErr := targetRoot.Stat(".")
+		if statErr != nil || !os.SameFile(wantDirInfo, curDirInfo) {
+			return svn.NewError(svn.ErrFSCorrupt, "rep-cache db directory changed during initialization")
+		}
+	}
 	relName := filepath.Base(cleanPath)
 	_, exists, err := lstatRegularInRoot(targetRoot, relName)
 	if err != nil {
@@ -227,7 +247,7 @@ func ensureRepCacheFile(dir, path string) error {
 	if exists {
 		return nil
 	}
-	perm, err := readCurrentPermInRoot(dir)
+	perm, err := readCurrentPermFromRoots(dir, sameDir, targetRoot)
 	if err != nil {
 		return err
 	}
@@ -259,6 +279,19 @@ func ensureRepCacheFile(dir, path string) error {
 	return nil
 }
 
+func statRepCacheDirRoot(canonDir string) (os.FileInfo, error) {
+	dbRoot, err := os.OpenRoot(canonDir)
+	if err != nil {
+		return nil, fmt.Errorf("open rep-cache db root: %w", err)
+	}
+	dirInfo, statErr := dbRoot.Stat(".")
+	_ = dbRoot.Close()
+	if statErr != nil {
+		return nil, fmt.Errorf("stat rep-cache db root: %w", statErr)
+	}
+	return dirInfo, nil
+}
+
 func resolveRepCacheDriver(name string) (string, error) {
 	if name == "" {
 		name = defaultSQLiteDriverName
@@ -279,6 +312,10 @@ func openConfinedRepCacheDB(ctx context.Context, driverName, rawDir string) (*sq
 	if err != nil {
 		return nil, "", err
 	}
+	dirInfo, err := statRepCacheDirRoot(canonDir)
+	if err != nil {
+		return nil, "", err
+	}
 	dbID, err := physicalLockIdentity(canonDir)
 	if err != nil {
 		return nil, "", fmt.Errorf("identify representation cache directory: %w", err)
@@ -289,9 +326,12 @@ func openConfinedRepCacheDB(ctx context.Context, driverName, rawDir string) (*sq
 		name = "/" + name
 	}
 	u := url.URL{Scheme: "file", Path: name}
-	modeTag, releaseVFS, err := registerRepCacheTarget(&u, driverName, canonDir, dbID)
+	modeTag, releaseVFS, err := registerRepCacheTarget(&u, driverName, canonDir, dbID, dirInfo)
 	if err != nil {
 		return nil, "", err
+	}
+	if hook := repCacheAfterRegisterVFSHook; hook != nil {
+		hook()
 	}
 	modeEntry, releaseMode, err := acquireRepCacheMode(dbID, modeTag)
 	if err != nil {
@@ -306,9 +346,9 @@ func openConfinedRepCacheDB(ctx context.Context, driverName, rawDir string) (*sq
 	// closes with competing Connect calls per physical <repo>/db so closing a
 	// setup fd can never drop POSIX F_SETLK record locks held by another *FS handle.
 	modeEntry.initMu.Lock()
-	ensureErr := ensureRepCacheFile(canonDir, path)
+	ensureErr := ensureRepCacheFileInVerifiedRoot(canonDir, path, dirInfo)
 	if ensureErr == nil {
-		ensureErr = migrateWALRepCacheLocked(ctx, u, driverName, canonDir)
+		ensureErr = migrateWALRepCacheLocked(ctx, u, driverName, canonDir, dirInfo)
 	}
 	modeEntry.initMu.Unlock()
 	if ensureErr != nil {

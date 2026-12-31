@@ -422,30 +422,25 @@ func TestRepCacheExistingWALDatabaseMigratedConfined(t *testing.T) {
 	if _, err = tx1.Commit(ctx, nil, false); err != nil {
 		t.Fatalf("Commit(1): %v", err)
 	}
+	r1RootIface, err := fsys.RevisionRoot(ctx, 1)
+	if err != nil {
+		t.Fatalf("RevisionRoot(1): %v", err)
+	}
+	nFirstR1, err := r1RootIface.(*Root).NodeRevisionAt(ctx, "/first.txt")
+	if err != nil {
+		t.Fatalf("NodeRevisionAt(r1 /first.txt): %v", err)
+	}
 	testutil.Close(t, fsys)
 
-	// Convert db/rep-cache.db to WAL mode using standard SQLite VFS and leave
-	// an uncheckpointed WAL transaction on disk before reopening through fsfs.
-	repCachePath := filepath.Join(repoDir, "db", "rep-cache.db")
-	rawDB, err := sql.Open("sqlite", repCachePath)
-	if err != nil {
-		t.Fatalf("sql.Open(raw): %v", err)
+	// Stage a WAL-mode database in a separate directory, commit r1's entry with
+	// wal_autocheckpoint=0 so the row lives ONLY in the non-empty -wal sidecar,
+	// and snapshot both files while rawDB remains open.
+	stageWalSnapshotIntoRepo(ctx, t, filepath.Join(repoDir, "db"), nFirstR1.Text)
+
+	walInfo, err := os.Stat(filepath.Join(repoDir, "db", "rep-cache.db-wal"))
+	if err != nil || walInfo.Size() == 0 {
+		t.Fatalf("expected non-empty rep-cache.db-wal sidecar before reopen: info=%v err=%v", walInfo, err)
 	}
-	rawDB.SetMaxOpenConns(1)
-	var journalMode string
-	if err = rawDB.QueryRowContext(ctx, "PRAGMA journal_mode=WAL;").Scan(&journalMode); err != nil || !strings.EqualFold(journalMode, "wal") {
-		_ = rawDB.Close()
-		t.Fatalf("PRAGMA journal_mode=WAL = (%q, %v)", journalMode, err)
-	}
-	if _, err = rawDB.ExecContext(ctx, "PRAGMA wal_autocheckpoint=0;"); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("PRAGMA wal_autocheckpoint=0: %v", err)
-	}
-	if err = rawDB.Close(); err != nil {
-		t.Fatalf("rawDB.Close: %v", err)
-	}
-	// Remove -shm if SQLite left one after clean close; header bytes 18/19 remain 2 (WAL).
-	_ = os.Remove(repCachePath + "-shm")
 
 	reopened, err := OpenWithOptions(ctx, repoDir, OpenOptions{KeepRepCacheOpen: true})
 	if err != nil {
@@ -477,7 +472,7 @@ func TestRepCacheExistingWALDatabaseMigratedConfined(t *testing.T) {
 		t.Fatalf("Commit(2) on migrated WAL rep-cache: %v", err)
 	}
 
-	// Verify /dup.txt reused r1's representation from the migrated rep-cache.db.
+	// Verify /dup.txt reused r1's WAL-only representation from the migrated rep-cache.db.
 	rev2Iface, err := reopened.RevisionRoot(ctx, 2)
 	if err != nil {
 		t.Fatalf("RevisionRoot(2): %v", err)
@@ -492,6 +487,231 @@ func TestRepCacheExistingWALDatabaseMigratedConfined(t *testing.T) {
 		t.Fatalf("NodeRevisionAt(/dup.txt): %v", err)
 	}
 	if nDup.Text == nil || nFirst.Text == nil || nDup.Text.Revision != nFirst.Text.Revision || nDup.Text.Item != nFirst.Text.Item {
-		t.Fatalf("expected /dup.txt to share /first.txt representation: first=%+v dup=%+v", nFirst.Text, nDup.Text)
+		t.Fatalf("expected /dup.txt to share WAL-replayed /first.txt representation: first=%+v dup=%+v", nFirst.Text, nDup.Text)
+	}
+}
+
+func stageWalSnapshotIntoRepo(ctx context.Context, t *testing.T, repoDBDir string, rep *Representation) {
+	t.Helper()
+	stageDir := t.TempDir()
+	stageDBPath := filepath.Join(stageDir, "stage.db")
+	rawDB, err := sql.Open("sqlite", stageDBPath)
+	if err != nil {
+		t.Fatalf("sql.Open(stage): %v", err)
+	}
+	defer func() { _ = rawDB.Close() }()
+	rawDB.SetMaxOpenConns(1)
+
+	if _, err = rawDB.ExecContext(ctx, `CREATE TABLE rep_cache (
+ hash TEXT NOT NULL PRIMARY KEY, revision INTEGER NOT NULL, offset INTEGER NOT NULL,
+ size INTEGER NOT NULL, expanded_size INTEGER NOT NULL) WITHOUT ROWID; PRAGMA user_version=2;`); err != nil {
+		t.Fatalf("create stage schema: %v", err)
+	}
+	var mode string
+	if err = rawDB.QueryRowContext(ctx, "PRAGMA journal_mode=WAL;").Scan(&mode); err != nil || !strings.EqualFold(mode, "wal") {
+		t.Fatalf("PRAGMA journal_mode=WAL = (%q, %v)", mode, err)
+	}
+	if _, err = rawDB.ExecContext(ctx, "PRAGMA wal_autocheckpoint=0;"); err != nil {
+		t.Fatalf("PRAGMA wal_autocheckpoint=0: %v", err)
+	}
+	if _, err = rawDB.ExecContext(ctx,
+		`INSERT INTO rep_cache (hash,revision,offset,size,expanded_size) VALUES (?,?,?,?,?)`,
+		rep.SHA1, rep.Revision, rep.Item, rep.Length, rep.ExpandedSize,
+	); err != nil {
+		t.Fatalf("insert WAL-only row: %v", err)
+	}
+
+	stageRoot, err := os.OpenRoot(stageDir)
+	if err != nil {
+		t.Fatalf("OpenRoot(stageDir): %v", err)
+	}
+	defer func() { _ = stageRoot.Close() }()
+	dbBytes, err := stageRoot.ReadFile("stage.db")
+	if err != nil {
+		t.Fatalf("ReadFile(stage.db): %v", err)
+	}
+	walBytes, err := stageRoot.ReadFile("stage.db-wal")
+	if err != nil || len(walBytes) == 0 {
+		t.Fatalf("ReadFile(stage.db-wal) len=%d err=%v, want non-empty WAL", len(walBytes), err)
+	}
+
+	repoRoot, err := os.OpenRoot(repoDBDir)
+	if err != nil {
+		t.Fatalf("OpenRoot(repoDBDir): %v", err)
+	}
+	defer func() { _ = repoRoot.Close() }()
+	_ = repoRoot.Remove("rep-cache.db")
+	_ = repoRoot.Remove("rep-cache.db-journal")
+	_ = repoRoot.Remove("rep-cache.db-wal")
+	_ = repoRoot.Remove("rep-cache.db-shm")
+	if err = repoRoot.WriteFile("rep-cache.db", dbBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile(rep-cache.db): %v", err)
+	}
+	if err = repoRoot.WriteFile("rep-cache.db-wal", walBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile(rep-cache.db-wal): %v", err)
+	}
+}
+
+func TestRepCacheColdInitParentSwapAndInRootSidecarSymlinkRejected(t *testing.T) {
+	ctx := t.Context()
+
+	// Part 1: Cold-cache parent <repo>/db swap after VFS registration must fail
+	// ensureRepCacheFileInVerifiedRoot before creating an external rep-cache.db.
+	coldRepo := filepath.Join(t.TempDir(), "cold-swap-repo")
+	created, err := Create(ctx, coldRepo, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(coldRepo): %v", err)
+	}
+	testutil.Close(t, created)
+
+	outsideDir := t.TempDir()
+	outsideRoot, err := os.OpenRoot(outsideDir)
+	if err != nil {
+		t.Fatalf("OpenRoot(outsideDir): %v", err)
+	}
+	defer func() { _ = outsideRoot.Close() }()
+	if err = outsideRoot.WriteFile("current", []byte("0\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(outside current): %v", err)
+	}
+
+	coldFS, err := Open(ctx, coldRepo)
+	if err != nil {
+		t.Fatalf("Open(coldRepo): %v", err)
+	}
+	coldFS.config.FailStop = true
+	t.Cleanup(func() { testutil.Close(t, coldFS) })
+
+	verifyColdInitParentSwap(ctx, t, coldFS, coldRepo, outsideDir, outsideRoot)
+
+	// Part 2: In-root relative symlink swap on sidecar (rep-cache.db-journal -> current)
+	// must be rejected at VFS Open without corrupting or truncating db/current.
+	sidecarRepo := filepath.Join(t.TempDir(), "sidecar-repo")
+	sideFS, err := Create(ctx, sidecarRepo, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(sidecarRepo): %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, sideFS) })
+	if err = commitSingleAliasFile(ctx, sideFS, 1); err != nil {
+		t.Fatalf("seed commit: %v", err)
+	}
+
+	canonSideDB, err := canonicalizeRepCacheDir(filepath.Join(sidecarRepo, "db"))
+	if err != nil {
+		t.Fatalf("canonicalizeRepCacheDir(sidecar): %v", err)
+	}
+	journalTarget := filepath.Join(canonSideDB, "rep-cache.db-journal")
+	sidecarSwapped := false
+	sidecarSkip := false
+
+	repCacheVFSTestHook = func(cleanName string, isMainDB bool) func() {
+		if isMainDB || cleanName != journalTarget {
+			return nil
+		}
+		_ = os.Remove(journalTarget)
+		if sErr := os.Symlink("current", journalTarget); sErr != nil {
+			sidecarSkip = true
+			return nil
+		}
+		sidecarSwapped = true
+		return func() {
+			_ = os.Remove(journalTarget)
+		}
+	}
+	defer func() { repCacheVFSTestHook = nil }()
+
+	txSide, err := sideFS.BeginTxn(ctx, 1)
+	if err != nil {
+		t.Fatalf("BeginTxn(side): %v", err)
+	}
+	rSide, err := txSide.Root(ctx)
+	if err != nil {
+		t.Fatalf("Root(side): %v", err)
+	}
+	if err = rSide.MakeFile(ctx, "/sidecar.txt"); err != nil {
+		t.Fatalf("MakeFile(side): %v", err)
+	}
+	if err = rSide.ApplyText(ctx, "/sidecar.txt", strings.NewReader("sidecar test\n")); err != nil {
+		t.Fatalf("ApplyText(side): %v", err)
+	}
+	_, sideCommitErr := txSide.Commit(ctx, nil, false)
+	if sidecarSkip {
+		t.Skip("symlinks unavailable in test environment")
+	}
+	if !sidecarSwapped {
+		t.Fatal("expected repCacheVFSTestHook to intercept rep-cache.db-journal open")
+	}
+	if sideCommitErr == nil {
+		t.Fatal("Commit succeeded despite rep-cache.db-journal -> current in-root symlink")
+	}
+	sideDBRoot, err := os.OpenRoot(canonSideDB)
+	if err != nil {
+		t.Fatalf("OpenRoot(canonSideDB): %v", err)
+	}
+	curBytes, err := sideDBRoot.ReadFile("current")
+	_ = sideDBRoot.Close()
+	if err != nil || string(curBytes) != "2\n" {
+		t.Fatalf("db/current after in-root journal symlink attempt = %q (err=%v), want \"2\\n\"", curBytes, err)
+	}
+}
+
+func verifyColdInitParentSwap(ctx context.Context, t *testing.T, coldFS *FS, coldRepo, outsideDir string, outsideRoot *os.Root) {
+	t.Helper()
+	canonColdDB, err := canonicalizeRepCacheDir(filepath.Join(coldRepo, "db"))
+	if err != nil {
+		t.Fatalf("canonicalizeRepCacheDir(cold): %v", err)
+	}
+	movedDB := filepath.Join(filepath.Dir(canonColdDB), "cold-db-moved")
+	swappedParent := false
+	skipSym := false
+
+	tx, err := coldFS.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatalf("BeginTxn(cold): %v", err)
+	}
+	txRoot, err := tx.Root(ctx)
+	if err != nil {
+		t.Fatalf("Root(cold): %v", err)
+	}
+	if err = txRoot.MakeFile(ctx, "/cold.txt"); err != nil {
+		t.Fatalf("MakeFile(cold): %v", err)
+	}
+
+	repCacheAfterRegisterVFSHook = func() {
+		if swappedParent {
+			return
+		}
+		if rErr := os.Rename(canonColdDB, movedDB); rErr != nil {
+			skipSym = true
+			return
+		}
+		if sErr := os.Symlink(outsideDir, canonColdDB); sErr != nil {
+			_ = os.Rename(movedDB, canonColdDB)
+			skipSym = true
+			return
+		}
+		swappedParent = true
+	}
+	defer func() {
+		repCacheAfterRegisterVFSHook = nil
+		if swappedParent {
+			_ = os.Remove(canonColdDB)
+			_ = os.Rename(movedDB, canonColdDB)
+		}
+	}()
+
+	applyErr := txRoot.ApplyText(ctx, "/cold.txt", strings.NewReader("cold swap payload\n"))
+	if swappedParent {
+		_ = os.Remove(canonColdDB)
+		_ = os.Rename(movedDB, canonColdDB)
+		swappedParent = false
+	}
+	if skipSym {
+		return
+	}
+	if !errors.Is(applyErr, svn.ErrFSCorrupt) {
+		t.Fatalf("ApplyText during cold parent db swap = %v, want ErrFSCorrupt", applyErr)
+	}
+	if _, statErr := outsideRoot.Lstat("rep-cache.db"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("outsideDir/rep-cache.db created despite parent db swap: err=%v", statErr)
 	}
 }

@@ -49,18 +49,9 @@ func activeRepCacheVFSForRepo(canonDir string) *repCacheRootVFS {
 // connections so a crafted super-journal in repository A cannot reference
 // repository B's db directory; custom database/sql drivers accept only plain
 // file: URIs without modernc's ?vfs= parameter (see OpenOptions.RepCacheDriver).
-func registerRepCacheTarget(u *url.URL, driverName, canonDir, dbID string) (string, func(), error) {
+func registerRepCacheTarget(u *url.URL, driverName, canonDir, dbID string, dirInfo os.FileInfo) (string, func(), error) {
 	if driverName != defaultSQLiteDriverName {
 		return "driver:" + driverName, func() {}, nil
-	}
-	dbRoot, err := os.OpenRoot(canonDir)
-	if err != nil {
-		return "", func() {}, fmt.Errorf("open rep-cache db root: %w", err)
-	}
-	dirInfo, statErr := dbRoot.Stat(".")
-	_ = dbRoot.Close()
-	if statErr != nil {
-		return "", func() {}, fmt.Errorf("stat rep-cache db root: %w", statErr)
 	}
 	inst, err := acquireRepoVFS(canonDir, dbID, dirInfo)
 	if err != nil {
@@ -74,7 +65,7 @@ func registerRepCacheTarget(u *url.URL, driverName, canonDir, dbID string) (stri
 // sidecar under os.OpenRoot while the caller holds modeEntry.initMu (before any
 // SQLite connection opens on canonDir, so closing the probe fd cannot touch
 // active F_SETLK locks).
-func hasWALRepCacheLocked(canonDir string) (bool, error) {
+func hasWALRepCacheLocked(canonDir string, wantDirInfo os.FileInfo) (bool, error) {
 	if inst := activeRepCacheVFSForRepo(canonDir); inst != nil {
 		cleanDB := filepath.Join(canonDir, "rep-cache.db")
 		inst.mu.Lock()
@@ -89,6 +80,12 @@ func hasWALRepCacheLocked(canonDir string) (bool, error) {
 		return false, fmt.Errorf("open rep-cache db root: %w", err)
 	}
 	defer func() { _ = dbRoot.Close() }()
+	if wantDirInfo != nil {
+		curInfo, statErr := dbRoot.Stat(".")
+		if statErr != nil || !os.SameFile(wantDirInfo, curInfo) {
+			return false, svn.NewError(svn.ErrFSCorrupt, "rep-cache db directory changed during initialization")
+		}
+	}
 	if walInfo, walErr := dbRoot.Lstat("rep-cache.db-wal"); walErr == nil {
 		if walInfo.Mode()&os.ModeSymlink != 0 || !walInfo.Mode().IsRegular() {
 			return false, svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is not a regular file")
@@ -97,7 +94,7 @@ func hasWALRepCacheLocked(canonDir string) (bool, error) {
 	} else if !errors.Is(walErr, os.ErrNotExist) {
 		return false, fmt.Errorf("stat rep-cache.db-wal: %w", walErr)
 	}
-	f, openErr := dbRoot.OpenFile("rep-cache.db", openRevFileFlags, 0)
+	f, openErr := dbRoot.OpenFile("rep-cache.db", os.O_RDONLY|repCacheOpenExtraFlags, 0)
 	if openErr != nil {
 		return false, fmt.Errorf("open rep-cache.db header: %w", openErr)
 	}
@@ -115,11 +112,11 @@ func hasWALRepCacheLocked(canonDir string) (bool, error) {
 // locking_mode=EXCLUSIVE in the DSN (required by modernc.org/sqlite/vfs to open
 // a WAL database without -shm shared memory) before normal locking_mode=NORMAL
 // connections open. Caller holds modeEntry.initMu.
-func migrateWALRepCacheLocked(ctx context.Context, baseURL url.URL, driverName, canonDir string) error {
+func migrateWALRepCacheLocked(ctx context.Context, baseURL url.URL, driverName, canonDir string, wantDirInfo os.FileInfo) error {
 	if driverName != defaultSQLiteDriverName {
 		return nil
 	}
-	isWAL, err := hasWALRepCacheLocked(canonDir)
+	isWAL, err := hasWALRepCacheLocked(canonDir, wantDirInfo)
 	if err != nil || !isWAL {
 		return err
 	}
@@ -276,31 +273,55 @@ func (v *repCacheRootVFS) openInRepCacheRoot(dir, base string, flag int) (*os.Fi
 	if err != nil {
 		return nil, err
 	}
-	if st, stErr := dbRoot.Lstat(base); stErr == nil {
-		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
-			_ = dbRoot.Close()
-			return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is not a regular file")
-		}
-	} else if !errors.Is(stErr, os.ErrNotExist) {
-		_ = dbRoot.Close()
-		return nil, fmt.Errorf("stat %s: %w", base, stErr)
-	}
+	defer func() { _ = dbRoot.Close() }()
 	perm := os.FileMode(txnHashFileMode)
 	if cur, curErr := dbRoot.Stat("current"); curErr == nil {
 		perm = cur.Mode().Perm()
 	}
-	nonBlockFlag := openRevFileFlags &^ os.O_RDONLY
-	f, openErr := dbRoot.OpenFile(base, flag|nonBlockFlag, perm)
-	_ = dbRoot.Close()
+	for range 2 {
+		st, stErr := dbRoot.Lstat(base)
+		if stErr == nil {
+			return openExistingRepCacheEntry(dbRoot, base, st, flag, perm)
+		}
+		if !errors.Is(stErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat %s: %w", base, stErr)
+		}
+		if flag&os.O_CREATE == 0 {
+			return nil, fmt.Errorf("open %s: %w", base, stErr)
+		}
+		// Always include O_EXCL when creating so neither Unix nor Windows follows
+		// an in-root symlink (e.g. rep-cache.db-journal -> current) planted after Lstat.
+		f, openErr := dbRoot.OpenFile(base, flag|os.O_EXCL|repCacheOpenExtraFlags, perm)
+		if errors.Is(openErr, os.ErrExist) && flag&os.O_EXCL == 0 {
+			continue
+		}
+		if openErr != nil {
+			return nil, fmt.Errorf("open %s: %w", base, openErr)
+		}
+		return verifyOpenedRepCacheHandle(f, base, nil)
+	}
+	return nil, svn.NewError(svn.ErrFSCorrupt, "concurrent replacement of "+base)
+}
+
+func openExistingRepCacheEntry(dbRoot *os.Root, base string, lstatInfo os.FileInfo, flag int, perm os.FileMode) (*os.File, error) {
+	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is not a regular file")
+	}
+	openFlags := (flag &^ (os.O_CREATE | os.O_TRUNC)) | repCacheOpenExtraFlags
+	f, openErr := dbRoot.OpenFile(base, openFlags, perm)
 	if openErr != nil {
 		return nil, fmt.Errorf("open %s: %w", base, openErr)
 	}
+	return verifyOpenedRepCacheHandle(f, base, lstatInfo)
+}
+
+func verifyOpenedRepCacheHandle(f *os.File, base string, lstatInfo os.FileInfo) (*os.File, error) {
 	info, statErr := f.Stat()
 	if statErr != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("stat open %s: %w", base, statErr)
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || (lstatInfo != nil && !os.SameFile(lstatInfo, info)) {
 		_ = f.Close()
 		return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is not a regular file")
 	}
