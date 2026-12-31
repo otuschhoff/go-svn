@@ -367,14 +367,15 @@ func (root *Root) copySourceAt(ctx context.Context, copyPath string) (svn.Revnum
 	if err != nil {
 		return svn.InvalidRevnum, "", err
 	}
-	if copyNode.CopyFromRev.IsValid() && copyNode.CopyFromPath != "" {
-		return copyNode.CopyFromRev, copyNode.CopyFromPath, nil
+	if copyNode.CopyFromRev.IsValid() || copyNode.CopyFromPath != "" {
+		return validateCopySourcePair(copyPath, root.revision, copyNode.CopyFromRev, copyNode.CopyFromPath)
 	}
 	if cached, ok := root.filesystem.changes.get(revCacheKey{repo: root.filesystem.cachePrefix, rev: root.revision}); ok {
-		if ch, found := matchChangedPathSlice(cached, copyPath); found && ch.CopyFromRev.IsValid() && ch.CopyFromPath != "" {
-			return ch.CopyFromRev, ch.CopyFromPath, nil
+		ch, found := matchChangedPathSlice(cached, copyPath)
+		if !found {
+			return svn.InvalidRevnum, "", invalidCopySourceError(copyPath, root.revision)
 		}
-		return svn.InvalidRevnum, "", svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("copyroot %s@%d has no copy source", copyPath, root.revision))
+		return validateCopySourcePair(copyPath, root.revision, ch.CopyFromRev, ch.CopyFromPath)
 	}
 	rawChanges, err := root.readChangedPaths(ctx)
 	if err != nil {
@@ -384,10 +385,21 @@ func (root *Root) copySourceAt(ctx context.Context, copyPath string) (svn.Revnum
 	if !found {
 		change, found = rawChanges[strings.TrimPrefix(copyPath, "/")]
 	}
-	if !found || !change.CopyFromRev.IsValid() || change.CopyFromPath == "" {
-		return svn.InvalidRevnum, "", svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("copyroot %s@%d has no copy source", copyPath, root.revision))
+	if !found {
+		return svn.InvalidRevnum, "", invalidCopySourceError(copyPath, root.revision)
 	}
-	return change.CopyFromRev, change.CopyFromPath, nil
+	return validateCopySourcePair(copyPath, root.revision, change.CopyFromRev, change.CopyFromPath)
+}
+
+func validateCopySourcePair(copyPath string, copyRev, srcRev svn.Revnum, srcPath string) (svn.Revnum, string, error) {
+	if !srcRev.IsValid() || srcRev >= copyRev || srcPath == "" {
+		return svn.InvalidRevnum, "", invalidCopySourceError(copyPath, copyRev)
+	}
+	return srcRev, srcPath, nil
+}
+
+func invalidCopySourceError(copyPath string, copyRev svn.Revnum) error {
+	return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("copyroot %s@%d has invalid copy source", copyPath, copyRev))
 }
 
 func matchChangedPathSlice(list []fsapi.PathChange, target string) (fsapi.PathChange, bool) {
@@ -706,9 +718,6 @@ func (root *Root) stepOriginCopySource(ctx context.Context, curPath string) (*Ro
 	srcRev, srcRootPath, err := copyRoot.copySourceAt(ctx, copyPath)
 	if err != nil {
 		return nil, "", NodeRevision{}, false, err
-	}
-	if srcRev >= copyRev {
-		return nil, "", NodeRevision{}, false, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("copyroot %s@%d has invalid copy source", copyPath, copyRev))
 	}
 	suffix := strings.TrimPrefix(strings.TrimPrefix(curPath, copyPath), "/")
 	srcPath := path.Join(srcRootPath, suffix)

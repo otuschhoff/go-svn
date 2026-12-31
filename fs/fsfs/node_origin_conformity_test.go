@@ -461,4 +461,37 @@ func TestNodeOriginO1NewStyleAndLegacyNodeOriginsCacheConformity(t *testing.T) {
 	if err != nil || len(ncHist) != 2 || ncHist[1].Path != "/orig.txt" {
 		t.Fatalf("NodeHistory(/copy.txt, true) with corrupted r2 changes = (%v, %v)", ncHist, err)
 	}
+
+	// 5. Self-referencing copyfrom header ("copyfrom: 2 /orig.txt" on /copy.txt@2,
+	// same byte length as "copyfrom: 1 /orig.txt") is rejected with ErrFSCorrupt
+	// by BOTH NodeHistory(..., true) and cold NodeOrigin without recursing infinitely.
+	testutil.Close(t, coldNC)
+	selfCopyBytes := bytes.Replace(rev2Bytes, []byte("copyfrom: 1 /orig.txt\n"), []byte("copyfrom: 2 /orig.txt\n"), 1)
+	if bytes.Equal(selfCopyBytes, rev2Bytes) {
+		t.Fatal("expected to patch copyfrom: 1 /orig.txt in r2 noderev")
+	}
+	if err = ncOSRoot.Chmod(rev2Rel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = ncOSRoot.WriteFile(rev2Rel, selfCopyBytes, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.RemoveAll(filepath.Join(noChangesDir, "db", "node-origins")); err != nil {
+		t.Fatal(err)
+	}
+	selfCopyFS, err := Open(ctx, noChangesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testutil.Close(t, selfCopyFS) })
+	scR2, err := selfCopyFS.RevisionRoot(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hErr := scR2.NodeHistory(ctx, "/copy.txt", true); !errors.Is(hErr, svn.ErrFSCorrupt) || !strings.Contains(hErr.Error(), "invalid copy source") {
+		t.Fatalf("NodeHistory(self-referencing copyfrom) = %v, want ErrFSCorrupt('invalid copy source')", hErr)
+	}
+	if _, oErr := scR2.NodeOrigin(ctx, "/copy.txt"); !errors.Is(oErr, svn.ErrFSCorrupt) || !strings.Contains(oErr.Error(), "invalid copy source") {
+		t.Fatalf("NodeOrigin(self-referencing copyfrom) = %v, want ErrFSCorrupt('invalid copy source')", oErr)
+	}
 }
