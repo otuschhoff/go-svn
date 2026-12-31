@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
@@ -596,6 +597,36 @@ func verifyBasedDeltaAndPaddedPlainHeaderBounds(t *testing.T) {
 		t.Fatalf("OpenTxn(padded PLAIN framing overrun len=%d, protoSize=%d) = %v, want ErrFSCorrupt",
 			sneakyLen, len(paddedContainer), err)
 	}
+
+	// C. Concurrent OpenTxn calls across transactions with protorev headers must
+	// not race on pooled repBufReaders buffers.
+	var txnNames [8]string
+	for i := range txnNames {
+		cTx, bErr := deltaFS.BeginTxn(ctx, 1)
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		cRoot, rErr := cTx.Root(ctx)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if aErr := cRoot.ApplyText(ctx, "/based.txt", strings.NewReader(baseBody+strconv.Itoa(i)+"\n")); aErr != nil {
+			t.Fatal(aErr)
+		}
+		txnNames[i] = cTx.Name()
+	}
+	var wg sync.WaitGroup
+	for _, name := range txnNames {
+		wg.Go(func() {
+			for range 4 {
+				if _, oErr := deltaFS.OpenTxn(ctx, name); oErr != nil {
+					t.Errorf("concurrent OpenTxn(%s) = %v", name, oErr)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func extractNodeTextLength(t *testing.T, record string) int64 {

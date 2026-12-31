@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -207,15 +208,28 @@ func (t *Transaction) load(ctx context.Context) error {
 	seen := make(map[ID]bool)
 	var protoFile *os.File
 	if t.protoSize > 0 {
-		protoFile, err = os.Open(t.protorevPath())
+		protoFile, err = t.openProtorevReadOnly()
 		if err != nil {
-			return fmt.Errorf("open transaction protorevision: %w", err)
+			return err
 		}
 		defer func() { _ = protoFile.Close() }()
 	}
 	state := &txnRestoreState{seen: seen, protoFile: protoFile}
 	t.root.node, err = t.restoreNode(ctx, base, "/", "/", root, state, 0)
 	return err
+}
+
+func (t *Transaction) openProtorevReadOnly() (*os.File, error) {
+	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
+	if err != nil {
+		return nil, fmt.Errorf("open repository db root: %w", err)
+	}
+	f, openErr := dbRoot.Open(t.protoRelative())
+	_ = dbRoot.Close()
+	if openErr != nil {
+		return nil, fmt.Errorf("open transaction protorevision: %w", openErr)
+	}
+	return f, nil
 }
 
 type txnRestoreState struct {
@@ -428,9 +442,11 @@ func validateProtorevRep(protoFile *os.File, offset, repEnd, protoSize int64, re
 	headerWindow := min(repEnd-offset, maxRepHeaderLineBytes)
 	section := io.NewSectionReader(protoFile, offset, headerWindow)
 	buffered := acquireRepBufReader(section)
+	defer func() { releaseRepBufReader(buffered) }()
 	line, err := buffered.ReadSlice('\n')
-	releaseRepBufReader(buffered)
 	if errors.Is(err, bufio.ErrBufferFull) {
+		releaseRepBufReader(buffered)
+		buffered = nil
 		if _, seekErr := section.Seek(0, io.SeekStart); seekErr == nil {
 			wide := bufio.NewReaderSize(section, maxRepHeaderLineBytes)
 			line, err = wide.ReadSlice('\n')
