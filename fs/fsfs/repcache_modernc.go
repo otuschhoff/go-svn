@@ -52,8 +52,19 @@ func validRepCacheFileBase(base string) bool {
 	return base == "rep-cache.db" || strings.HasPrefix(base, "rep-cache.db-")
 }
 
+func normalizeSQLiteURIPath(name string) string {
+	// SQLite's sqlite3ParseUri leaves the third slash of "file:///D:/..." on zFile
+	// for xFullPathname to strip (matching os_win.c:winFullPathname).
+	if len(name) >= 3 && (name[0] == '/' || name[0] == '\\') &&
+		((name[1] >= 'A' && name[1] <= 'Z') || (name[1] >= 'a' && name[1] <= 'z')) &&
+		name[2] == ':' {
+		return name[1:]
+	}
+	return name
+}
+
 func splitConfinedRepCachePath(name string) (string, string, error) {
-	cleanName := filepath.Clean(name)
+	cleanName := filepath.Clean(normalizeSQLiteURIPath(name))
 	base := filepath.Base(cleanName)
 	if !validRepCacheFileBase(base) {
 		return "", "", svn.NewError(svn.ErrFSCorrupt, "invalid rep-cache VFS target "+base)
@@ -230,7 +241,7 @@ func (v *repCacheRootVFS) Access(name string, _ vfs.AccessFlag) (bool, error) {
 }
 
 func (v *repCacheRootVFS) FullPathname(name string) (string, error) {
-	abs, err := filepath.Abs(name)
+	abs, err := filepath.Abs(normalizeSQLiteURIPath(name))
 	if err != nil {
 		return "", fmt.Errorf("abs rep-cache path: %w", err)
 	}

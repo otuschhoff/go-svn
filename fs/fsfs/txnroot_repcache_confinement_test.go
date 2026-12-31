@@ -398,6 +398,23 @@ func TestRepCacheMidOpenSwapAndRestoreWindowConfinement(t *testing.T) {
 	}
 }
 
+func TestNormalizeSQLiteURIPathWindowsDrivePrefix(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		in, want string
+	}{
+		{in: "/D:/a/_temp/repo/db/rep-cache.db", want: "D:/a/_temp/repo/db/rep-cache.db"},
+		{in: `\c:\repo\db\rep-cache.db`, want: `c:\repo\db\rep-cache.db`},
+		{in: "D:/a/_temp/repo/db/rep-cache.db", want: "D:/a/_temp/repo/db/rep-cache.db"},
+		{in: "/tmp/repo/db/rep-cache.db", want: "/tmp/repo/db/rep-cache.db"},
+	}
+	for _, tc := range cases {
+		if got := normalizeSQLiteURIPath(tc.in); got != tc.want {
+			t.Fatalf("normalizeSQLiteURIPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestTxnFileContentsAndRepReaderConfineProtorevUnderDBRoot(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

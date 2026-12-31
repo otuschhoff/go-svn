@@ -7,4 +7,13 @@ import "net/url"
 //nolint:gochecknoglobals // stub test hook when built without modernc.org/sqlite
 var repCacheVFSTestHook func(cleanName string, isMainDB bool) func()
 
+func normalizeSQLiteURIPath(name string) string {
+	if len(name) >= 3 && (name[0] == '/' || name[0] == '\\') &&
+		((name[1] >= 'A' && name[1] <= 'Z') || (name[1] >= 'a' && name[1] <= 'z')) &&
+		name[2] == ':' {
+		return name[1:]
+	}
+	return name
+}
+
 func applyDefaultRepCacheVFS(_ *url.URL, _ string) error { return nil }
