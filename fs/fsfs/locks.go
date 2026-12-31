@@ -509,6 +509,19 @@ const (
 )
 
 func readLockBytes(name string) ([]byte, error) {
+	info, statErr := os.Stat(name)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return nil, nil
+	}
+	if statErr != nil {
+		return nil, fmt.Errorf("stat lock file %q: %w", name, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
+	}
+	if info.Size() > maxLockFileBytes {
+		return nil, corruptIndex("metadata file exceeds maximum size")
+	}
 	data, err := svnio.ReadFileLimit(name, maxLockFileBytes)
 	if err == nil {
 		return data, nil
@@ -518,9 +531,6 @@ func readLockBytes(name string) ([]byte, error) {
 	}
 	if errors.Is(err, svnio.ErrFileTooLarge) {
 		return nil, corruptIndex("metadata file exceeds maximum size")
-	}
-	if statInfo, statErr := os.Stat(name); statErr == nil && !statInfo.Mode().IsRegular() {
-		return nil, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
 	}
 	return nil, fmt.Errorf("read lock file %q: %w", name, err)
 }
@@ -540,17 +550,30 @@ func readLockHash(data []byte) (svn.Props, error) {
 	return values, nil
 }
 
+func nextASCIIFieldString(data string) (string, string) {
+	i := 0
+	for i < len(data) && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+		i++
+	}
+	start := i
+	for i < len(data) && data[i] != ' ' && data[i] != '\t' && data[i] != '\r' && data[i] != '\n' {
+		i++
+	}
+	return data[start:i], data[i:]
+}
+
 func parseLockChildrenBytes(raw []byte) []string {
 	if len(raw) == 0 {
 		return nil
 	}
-	var children []string
-	for rest := raw; ; {
-		field, after := nextASCIIField(rest)
-		if len(field) == 0 {
+	shared := string(raw)
+	children := make([]string, 0, bytes.Count(raw, []byte{'\n'})+1)
+	for rest := shared; ; {
+		field, after := nextASCIIFieldString(rest)
+		if field == "" {
 			return children
 		}
-		children = append(children, string(field))
+		children = append(children, field)
 		rest = after
 	}
 }
@@ -579,19 +602,22 @@ func formatSortedLockChildren(set map[string]struct{}) []byte {
 
 func buildUpdatedLockChildren(raw []byte, childDigests []string, add bool) (map[string]struct{}, int, error) {
 	var set map[string]struct{}
-	for rest := raw; ; {
-		field, after := nextASCIIField(rest)
-		if len(field) == 0 {
-			break
+	if len(raw) > 0 {
+		shared := string(raw)
+		for rest := shared; ; {
+			field, after := nextASCIIFieldString(rest)
+			if field == "" {
+				break
+			}
+			rest = after
+			if !validHexDigest(field, md5.Size) {
+				return nil, 0, lockError(svn.ErrFSCorrupt, "invalid lock digest")
+			}
+			if set == nil {
+				set = make(map[string]struct{}, bytes.Count(raw, []byte{'\n'})+len(childDigests)+1)
+			}
+			set[field] = struct{}{}
 		}
-		rest = after
-		if !validHexDigest(field, md5.Size) {
-			return nil, 0, lockError(svn.ErrFSCorrupt, "invalid lock digest")
-		}
-		if set == nil {
-			set = make(map[string]struct{}, len(childDigests)+4)
-		}
-		set[string(field)] = struct{}{}
 	}
 	origCount := len(set)
 	if add && set == nil && len(childDigests) > 0 {

@@ -521,13 +521,27 @@ func verifyLockIndexAndFileCorruptionGuards(t *testing.T, filesystem *FS) {
 		t.Fatalf("Unlock(corrupt parent index child digest) = %v, want ErrFSCorrupt", err)
 	}
 
-	// Replace a lock file path with a directory: readLockBytes must report ErrFSCorrupt.
+	// Replace a lock file path with a directory (and on POSIX, a readable character
+	// device symlink /dev/null that would succeed under ReadFileLimit if not checked
+	// up front): readLockBytes must report ErrFSCorrupt ("lock file is not a regular file").
 	badLockPath := filesystem.lockPath(lockDigest("/trunk/nonregular.txt"))
 	if err = os.MkdirAll(badLockPath, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = filesystem.GetLock(ctx, "/trunk/nonregular.txt"); !errors.Is(err, svn.ErrFSCorrupt) {
-		t.Fatalf("GetLock(directory at lock path) = %v, want ErrFSCorrupt", err)
+	if _, err = filesystem.GetLock(ctx, "/trunk/nonregular.txt"); !errors.Is(err, svn.ErrFSCorrupt) || !strings.Contains(err.Error(), "lock file is not a regular file") {
+		t.Fatalf("GetLock(directory at lock path) = %v, want ErrFSCorrupt not a regular file", err)
+	}
+	if runtime.GOOS != "windows" {
+		devLockPath := filesystem.lockPath(lockDigest("/trunk/devnull.txt"))
+		if err = os.MkdirAll(filepath.Dir(devLockPath), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Symlink("/dev/null", devLockPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = filesystem.GetLock(ctx, "/trunk/devnull.txt"); !errors.Is(err, svn.ErrFSCorrupt) || !strings.Contains(err.Error(), "lock file is not a regular file") {
+			t.Fatalf("GetLock(/dev/null symlink at lock path) = %v, want ErrFSCorrupt not a regular file", err)
+		}
 	}
 
 	// On-disk lock files with control/non-ASCII tokens or control-char paths fail with ErrFSCorrupt.
