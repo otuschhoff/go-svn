@@ -54,11 +54,9 @@ func verifyL2PPageBoundsAndDenseParity(t *testing.T) {
 	t.Helper()
 
 	maxValidL2P := int64(math.MaxInt) / l2pEntrySizeBytes
-	for _, badPageSize := range []int64{-8, 0, 3, 1000, maxValidL2P * 2} {
-		if badPageSize <= 0 && badPageSize != -8 && badPageSize != 0 {
-			// Skip if maxValidL2P*2 wrapped negative on 32-bit platforms; handled separately below.
-			continue
-		}
+	// maxValidL2P+1 is an exact power of two (2^60 on 64-bit, 2^28 on 32-bit)
+	// immediately above the addressable L2P page limit.
+	for _, badPageSize := range []int64{-8, 0, 3, 1000, maxValidL2P + 1} {
 		var dst bytes.Buffer
 		if _, err := appendEncodedL2P(&dst, 1, map[int64]int64{1: 0}, badPageSize); !errors.Is(err, svn.ErrFSCorrupt) {
 			t.Fatalf("appendEncodedL2P(pageSize=%d) = %v, want ErrFSCorrupt", badPageSize, err)
@@ -68,14 +66,17 @@ func verifyL2PPageBoundsAndDenseParity(t *testing.T) {
 		}
 	}
 
-	// Negative item, negative offset, and math.MaxInt64 offset fail with ErrFSCorrupt.
+	// Negative item, overflowing item (math.MaxInt64 with pageSize=1), negative
+	// offset, and math.MaxInt64 offset fail with ErrFSCorrupt.
 	for _, badLocs := range []map[int64]int64{
 		{-1: 0},
+		{math.MaxInt64: 0},
+		{maxShiftableP2LItem + 1: 0},
 		{1: -1},
 		{1: math.MaxInt64},
 	} {
 		var dst bytes.Buffer
-		if _, err := appendEncodedL2P(&dst, 1, badLocs, 4); !errors.Is(err, svn.ErrFSCorrupt) {
+		if _, err := appendEncodedL2P(&dst, 1, badLocs, 1); !errors.Is(err, svn.ErrFSCorrupt) {
 			t.Fatalf("appendEncodedL2P(%v) = %v, want ErrFSCorrupt", badLocs, err)
 		}
 	}

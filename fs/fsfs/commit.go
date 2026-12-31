@@ -39,6 +39,7 @@ const (
 	logicalFooterBufBytes     = 128
 	defaultRootNodeID         = "0.0.r0/2"
 	indexFooterEstimatedBytes = 256
+	maxShiftableP2LItem       = math.MaxInt64 >> p2lItemShift
 )
 
 type revisionItem struct {
@@ -881,6 +882,9 @@ func appendEncodedL2PDense(dst *bytes.Buffer, revision svn.Revnum, offsetsPlusOn
 		return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "invalid L2P page size")
 	}
 	maximum := int64(max(len(offsetsPlusOne)-1, 0))
+	if maximum > maxShiftableP2LItem {
+		return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "L2P item number out of range")
+	}
 	pages := maximum/pageSize + 1
 	page := acquireTxnScratchBuf()
 	defer releaseTxnScratchBuf(page)
@@ -917,7 +921,7 @@ func appendEncodedL2P(dst *bytes.Buffer, revision svn.Revnum, locations map[int6
 	}
 	maximum := int64(0)
 	for item, offset := range locations {
-		if item < 0 || offset < 0 || offset == math.MaxInt64 {
+		if item < 0 || item > maxShiftableP2LItem || offset < 0 || offset == math.MaxInt64 {
 			return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "invalid L2P entry")
 		}
 		if item > maximum {
@@ -977,9 +981,8 @@ func appendEncodedP2L(dst *bytes.Buffer, revision svn.Revnum, dataSize int64, en
 	writeUnsigned(dst, pages)
 	start, end := 0, pageSize
 	lastCompound, lastRevision := int64(0), int64(revision)
-	const maxShiftableItem = math.MaxInt64 >> p2lItemShift
 	for _, entry := range entries {
-		if entry.item < 0 || entry.item > maxShiftableItem || entry.kind > p2lChanges {
+		if entry.item < 0 || entry.item > maxShiftableP2LItem || entry.kind > p2lChanges {
 			return [md5.Size]byte{}, svn.NewError(svn.ErrFSCorrupt, "P2L item number out of range")
 		}
 		if entry.offset < 0 || entry.size < 0 || entry.offset > indexedSize-entry.size {
