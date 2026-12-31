@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
@@ -530,23 +531,101 @@ const (
 	physicalTrailerTailBytes int64 = 4096
 )
 
-func statMetadataFile(name string) (os.FileInfo, error) {
-	return os.Stat(name) //nolint:wrapcheck // callers classify ErrNotExist and ErrPermission directly
+const (
+	winMetadataOpenRetries = 5
+	winMetadataMaxDelay    = 16 * time.Millisecond
+)
+
+var errNotRegularMetadataFile = errors.New("metadata file is not a regular file")
+
+func statRegularMetadataHandle(f *os.File) (os.FileInfo, error) {
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return nil, statErr //nolint:wrapcheck // callers classify ErrPermission directly
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, errNotRegularMetadataFile
+	}
+	return info, nil
+}
+
+func checkWindowsMetadataRetry(dirRoot *os.Root, base string, openErr error, retries int) (bool, error) {
+	if runtime.GOOS != "windows" || errors.Is(openErr, os.ErrNotExist) {
+		return false, openErr
+	}
+	if st, stErr := dirRoot.Stat(base); stErr == nil && !st.Mode().IsRegular() {
+		return false, errNotRegularMetadataFile
+	}
+	if retries >= winMetadataOpenRetries {
+		return false, openErr
+	}
+	return true, nil
+}
+
+// openMetadataDescriptor opens name inside an os.Root with openRevFileFlags
+// (including O_NONBLOCK on Unix so writerless FIFOs cannot block open) and
+// verifies f.Stat().Mode().IsRegular() on that exact descriptor.
+func openMetadataDescriptor(name string) (*os.File, os.FileInfo, error) {
+	dirRoot, rootErr := os.OpenRoot(filepath.Dir(name))
+	if rootErr != nil {
+		return nil, nil, rootErr //nolint:wrapcheck // callers classify ErrNotExist and ErrPermission directly
+	}
+	defer func() { _ = dirRoot.Close() }()
+	base := filepath.Base(name)
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		f, openErr := dirRoot.OpenFile(base, openRevFileFlags, 0)
+		if openErr == nil {
+			info, statErr := statRegularMetadataHandle(f)
+			if statErr != nil {
+				return nil, nil, statErr
+			}
+			return f, info, nil
+		}
+		retry, finalErr := checkWindowsMetadataRetry(dirRoot, base, openErr, retries)
+		if !retry {
+			return nil, nil, finalErr
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, winMetadataMaxDelay)
+	}
+}
+
+func readRegularFileBounded(name string, limit int64) ([]byte, error) {
+	f, info, err := openMetadataDescriptor(name)
+	if err != nil {
+		return nil, err
+	}
+	if limit > 0 && info.Size() > limit {
+		_ = f.Close()
+		return nil, svnio.ErrFileTooLarge
+	}
+	var reader io.Reader = f
+	if limit > 0 && limit < math.MaxInt64 {
+		reader = io.LimitReader(f, limit+1)
+	}
+	data, readErr := io.ReadAll(reader)
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr //nolint:wrapcheck // callers wrap with operation and path context
+	}
+	if limit > 0 && int64(len(data)) > limit {
+		return nil, svnio.ErrFileTooLarge
+	}
+	return data, nil
 }
 
 func readBoundedFile(name string, limit int64) ([]byte, error) {
-	info, statErr := statMetadataFile(name)
-	if statErr != nil {
-		return nil, fmt.Errorf("read metadata file %q: %w", name, statErr)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, corruptIndex("metadata file is not a regular file")
-	}
-	if limit > 0 && info.Size() > limit {
-		return nil, corruptIndex("metadata file exceeds maximum size")
-	}
-	data, err := svnio.ReadFileLimit(name, limit)
+	data, err := readRegularFileBounded(name, limit)
 	if err != nil {
+		if errors.Is(err, errNotRegularMetadataFile) {
+			return nil, corruptIndex("metadata file is not a regular file")
+		}
 		if errors.Is(err, svnio.ErrFileTooLarge) {
 			return nil, corruptIndex("metadata file exceeds maximum size")
 		}

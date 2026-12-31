@@ -298,18 +298,11 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 // line must consist solely of unsigned ASCII digits; malformed version files
 // return svn.ErrBadVersionFileFormat (E125006).
 func readVersionNumber(path string) (int64, error) {
-	info, statErr := statMetadataFile(path)
-	if statErr != nil {
-		return 0, statErr
-	}
-	if !info.Mode().IsRegular() {
-		return 0, svn.NewError(svn.ErrBadVersionFileFormat, fmt.Sprintf("version file '%s' is not a regular file", path))
-	}
-	if info.Size() > maxSmallMetadataBytes {
-		return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("version file '%s' exceeds maximum size", path), svnio.ErrFileTooLarge)
-	}
-	data, err := svnio.ReadFileLimit(path, maxSmallMetadataBytes)
+	data, err := readRegularFileBounded(path, maxSmallMetadataBytes)
 	if err != nil {
+		if errors.Is(err, errNotRegularMetadataFile) {
+			return 0, svn.NewError(svn.ErrBadVersionFileFormat, fmt.Sprintf("version file '%s' is not a regular file", path))
+		}
 		if errors.Is(err, svnio.ErrFileTooLarge) {
 			return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("version file '%s' exceeds maximum size", path), err)
 		}

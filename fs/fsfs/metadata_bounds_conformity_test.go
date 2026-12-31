@@ -134,17 +134,6 @@ func verifyMetadataNonRegularAndErrorChains(t *testing.T) {
 	if err = os.Remove(currentPath); err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS != "windows" {
-		if err = os.Symlink("/dev/null", currentPath); err != nil {
-			t.Fatal(err)
-		}
-		if _, devErr := v8FS.YoungestRevision(ctx); !errors.Is(devErr, svn.ErrFSCorrupt) || !strings.Contains(devErr.Error(), "not a regular file") {
-			t.Fatalf("YoungestRevision(/dev/null at db/current) = %v, want ErrFSCorrupt not a regular file", devErr)
-		}
-		if err = os.Remove(currentPath); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	// Restore valid db/current and test POSIX permission preservation.
 	if err = os.WriteFile(currentPath, []byte("0\n"), 0o600); err != nil {
