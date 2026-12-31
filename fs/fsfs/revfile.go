@@ -255,7 +255,7 @@ type p2lEntry struct {
 }
 
 func (file *revisionFile) readRange(ctx context.Context, start, end int64) ([]byte, error) {
-	if start < 0 || end < start || end > file.size || end-start > int64(^uint(0)>>1) {
+	if start < 0 || end < start || end > file.size || end-start > int64(math.MaxInt) {
 		return nil, corruptIndex("invalid revision file range")
 	}
 	if size := file.blockSize; size > 0 && file.blocks != nil && file.index != nil && start < end && start/size == (end-1)/size {
@@ -1071,7 +1071,7 @@ func (reader *varintReader) readP2LHeader(ctx context.Context, fileSize int64, f
 		return nil, 0, p2lReadOrCorruptError(err, "invalid P2L first revision")
 	}
 	declaredSize, err := reader.unsigned()
-	if err != nil || fileSize < 0 || declaredSize != uint64(fileSize) {
+	if err != nil || fileSize <= 0 || declaredSize == 0 || declaredSize != uint64(fileSize) {
 		return nil, 0, p2lReadOrCorruptError(err, "P2L file size mismatch")
 	}
 	pageSize, err := reader.unsigned()
@@ -1082,7 +1082,7 @@ func (reader *varintReader) readP2LHeader(ctx context.Context, fileSize int64, f
 	wantPages := (declaredSize-1)/pageSize + 1
 	maxPageSlices := uint64(math.MaxInt) / 8
 	rem := reader.remaining()
-	if err != nil || declaredSize == 0 || pageCount != wantPages || pageCount > maxPageSlices || int64(pageCount) > rem {
+	if err != nil || pageCount != wantPages || pageCount > maxPageSlices || int64(pageCount) > rem {
 		return nil, 0, p2lReadOrCorruptError(err, "invalid P2L page count")
 	}
 	pageSizes := make([]int64, 0, min(pageCount, maxP2LInitialEntries))

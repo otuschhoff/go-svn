@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"hash/maphash"
+	"math"
 	"os"
 	"sync"
 
@@ -132,7 +133,7 @@ func NewCache(cfg CacheConfig) *Cache {
 	c.repBases.budget = repoMetaCacheBudget
 	c.origins.budget = nodeOriginsCacheBudget
 	c.changes.budget = changesCacheBudget
-	maxMiB := int(^uint(0)>>1) >> bytesPerMiBShift
+	maxMiB := math.MaxInt >> bytesPerMiBShift
 	unit := (min(size, maxMiB) << bytesPerMiBShift) / cacheBudgetTotalUnits
 	c.headers.budget = headersBudgetUnits * unit
 	c.pages.budget = pagesBudgetUnits * unit
