@@ -178,8 +178,27 @@ func verifyChangesIOErrorContextAndParity(t *testing.T) {
 	if _, cErr := readChanges(canceledCtx, blankTxnChanges, &TxnRoot{transaction: dummyTxn}); !errors.Is(cErr, context.Canceled) {
 		t.Fatalf("readChanges(canceled blank txn lines) = %v, want context.Canceled", cErr)
 	}
-	// Verify ErrTooLong sentinel contract on sliceChangeCursor via synthetic line check.
-	_ = bufio.ErrTooLong
+	// CRLF line-length boundary parity: with maxLine=48, a CRLF line of 47 content
+	// bytes (49 raw bytes with "\r\n") must fail with bufio.ErrTooLong in BOTH
+	// readChangesWithMaxLine and scanChangesWithMaxLine, whereas 46 content bytes
+	// (48 raw bytes with "\r\n") must succeed in BOTH.
+	const testMaxLine = 48
+	prefix := "0.0.r1/4 add-file true false /"
+	okPathLen := testMaxLine - 2 - len(prefix) // + "\r\n" == 48 raw bytes
+	okCRLF := []byte(prefix + strings.Repeat("a", okPathLen) + "\r\n\r\n\r\n")
+	if _, bErr := readChangesWithMaxLine(ctx, okCRLF, nil, testMaxLine); bErr != nil {
+		t.Fatalf("readChangesWithMaxLine(exact CRLF boundary) = %v", bErr)
+	}
+	if _, bErr := scanChangesWithMaxLine(ctx, bytes.NewReader(okCRLF), testMaxLine); bErr != nil {
+		t.Fatalf("scanChangesWithMaxLine(exact CRLF boundary) = %v", bErr)
+	}
+	overCRLF := []byte(prefix + strings.Repeat("a", okPathLen+1) + "\r\n\r\n\r\n")
+	if _, oErr := readChangesWithMaxLine(ctx, overCRLF, nil, testMaxLine); !errors.Is(oErr, svn.ErrFSCorrupt) || !errors.Is(oErr, bufio.ErrTooLong) {
+		t.Fatalf("readChangesWithMaxLine(CRLF maxLine-1 content) = %v, want ErrFSCorrupt+ErrTooLong", oErr)
+	}
+	if _, oErr := scanChangesWithMaxLine(ctx, bytes.NewReader(overCRLF), testMaxLine); !errors.Is(oErr, svn.ErrFSCorrupt) || !errors.Is(oErr, bufio.ErrTooLong) {
+		t.Fatalf("scanChangesWithMaxLine(CRLF maxLine-1 content) = %v, want ErrFSCorrupt+ErrTooLong", oErr)
+	}
 }
 
 func verifyNodeOriginsNonRegularGuards(t *testing.T) {

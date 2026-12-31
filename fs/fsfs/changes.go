@@ -80,12 +80,16 @@ func initialChangesMap(data []byte, root *TxnRoot) map[string]fs.PathChange {
 }
 
 func readChanges(ctx context.Context, data []byte, root *TxnRoot) (map[string]fs.PathChange, error) {
+	return readChangesWithMaxLine(ctx, data, root, maxChangesLineBytes)
+}
+
+func readChangesWithMaxLine(ctx context.Context, data []byte, root *TxnRoot, maxLineBytes int) (map[string]fs.PathChange, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	result := initialChangesMap(data, root)
 	recordLegacyID := root != nil && root.transaction.filesystem.format.Number < 4
-	cursor := sliceChangeCursor{rest: data}
+	cursor := sliceChangeCursor{rest: data, maxLine: maxLineBytes}
 	for {
 		lineBytes, copyfromBytes, ok, err := cursor.nextRecord(ctx, root == nil)
 		if err != nil || !ok {
@@ -102,8 +106,9 @@ func readChanges(ctx context.Context, data []byte, root *TxnRoot) (map[string]fs
 }
 
 type sliceChangeCursor struct {
-	rest []byte
-	step int
+	rest    []byte
+	step    int
+	maxLine int
 }
 
 func (c *sliceChangeCursor) nextRecord(ctx context.Context, stopAtBlank bool) ([]byte, []byte, bool, error) {
@@ -147,11 +152,12 @@ func (c *sliceChangeCursor) nextLine() ([]byte, bool, error) {
 	} else {
 		c.rest = nil
 	}
-	line = bytes.TrimSuffix(line, []byte{'\r'})
-	if len(line) >= maxChangesLineBytes {
+	// Check untrimmed length before stripping '\r' so CRLF lines match
+	// bufio.Scanner's buffer limit byte-for-byte.
+	if len(line) >= c.maxLine {
 		return nil, false, svn.Wrap(svn.ErrFSCorrupt, "scan changed paths: "+bufio.ErrTooLong.Error(), bufio.ErrTooLong)
 	}
-	return line, true, nil
+	return bytes.TrimSuffix(line, []byte{'\r'}), true, nil
 }
 
 const (
@@ -173,6 +179,10 @@ func wrapChangesScanError(err error) error {
 }
 
 func scanChanges(ctx context.Context, reader io.Reader) (map[string]fs.PathChange, error) {
+	return scanChangesWithMaxLine(ctx, reader, maxChangesLineBytes)
+}
+
+func scanChangesWithMaxLine(ctx context.Context, reader io.Reader, maxLineBytes int) (map[string]fs.PathChange, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -183,7 +193,11 @@ func scanChanges(ctx context.Context, reader io.Reader) (map[string]fs.PathChang
 	}
 	defer changesScannerBufPool.Put(bufPtr)
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(bufPtr[:], maxChangesLineBytes)
+	initBuf := bufPtr[:]
+	if maxLineBytes < len(initBuf) {
+		initBuf = initBuf[:maxLineBytes:maxLineBytes]
+	}
+	scanner.Buffer(initBuf, maxLineBytes)
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
