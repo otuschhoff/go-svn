@@ -1,10 +1,8 @@
 package fsfs
 
 import (
-	"bytes"
 	"math"
 	"strconv"
-	"strings"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -21,80 +19,72 @@ type ID struct {
 
 // ParseID decodes a committed FSFS node-revision ID of the form node.copy.rREV/ITEM.
 func ParseID(value string) (ID, error) {
-	node, rest, ok := strings.Cut(value, ".")
-	if !ok || !validVisibleASCIIToken(node) {
-		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision ID", value)
-	}
-	copyID, revPart, ok := strings.Cut(rest, ".")
-	if !ok || !validVisibleASCIIToken(copyID) || strings.IndexByte(revPart, '.') >= 0 || !strings.HasPrefix(revPart, "r") {
-		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision ID", value)
-	}
-	revText, itemText, ok := strings.Cut(revPart[1:], "/")
-	if !ok || strings.IndexByte(itemText, '/') >= 0 {
-		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision location", value)
-	}
-	revision, ok := parseNonNegInt64(revText)
-	if !ok {
-		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision revision", value)
-	}
-	item, ok := parseNonNegInt64(itemText)
-	if !ok {
-		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision item", value)
-	}
-	return ID{Node: internCommonIDToken(node), Copy: internCommonIDToken(copyID), Revision: svn.Revnum(revision), Item: item}, nil
+	return parseIDWithCode(value, svn.ErrFSGeneral)
 }
 
 func parseIDBytes(value []byte) (ID, error) {
-	dot1 := bytes.IndexByte(value, '.')
+	return parseIDWithCode(value, svn.ErrFSGeneral)
+}
+
+// parseDiskIDBytes decodes an on-disk FSFS node-revision ID, classifying
+// malformed headers as svn.ErrFSCorrupt (matching libsvn_fs_fs/low_level.c).
+func parseDiskIDBytes(value []byte) (ID, error) {
+	return parseIDWithCode(value, svn.ErrFSCorrupt)
+}
+
+func indexByteSeq[S ~string | ~[]byte](s S, c byte) int {
+	for i := range len(s) {
+		if s[i] == c {
+			return i
+		}
+	}
+	return -1
+}
+
+func internIDComponent[S ~string | ~[]byte](s S) string {
+	if len(s) == 1 && s[0] == '0' {
+		return "0"
+	}
+	return string(s)
+}
+
+func parseIDWithCode[S ~string | ~[]byte](value S, errCode svn.Code) (ID, error) {
+	dot1 := indexByteSeq(value, '.')
 	if dot1 <= 0 || !validVisibleASCIIToken(value[:dot1]) {
-		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision ID", string(value))
+		return ID{}, invalidField(errCode, "node-revision ID", string(value))
 	}
 	rest := value[dot1+1:]
-	dot2 := bytes.IndexByte(rest, '.')
+	dot2 := indexByteSeq(rest, '.')
 	if dot2 <= 0 || !validVisibleASCIIToken(rest[:dot2]) {
-		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision ID", string(value))
+		return ID{}, invalidField(errCode, "node-revision ID", string(value))
 	}
 	revPart := rest[dot2+1:]
-	if len(revPart) < 4 || revPart[0] != 'r' || bytes.IndexByte(revPart, '.') >= 0 {
-		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision ID", string(value))
+	if len(revPart) < 4 || revPart[0] != 'r' || indexByteSeq(revPart, '.') >= 0 {
+		return ID{}, invalidField(errCode, "node-revision ID", string(value))
 	}
-	slash := bytes.IndexByte(revPart[1:], '/')
+	slash := indexByteSeq(revPart[1:], '/')
 	if slash <= 0 {
-		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision location", string(value))
+		return ID{}, invalidField(errCode, "node-revision location", string(value))
 	}
-	revBytes := revPart[1 : 1+slash]
-	itemBytes := revPart[2+slash:]
-	if bytes.IndexByte(itemBytes, '/') >= 0 {
-		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision location", string(value))
+	revSeq := revPart[1 : 1+slash]
+	itemSeq := revPart[2+slash:]
+	if indexByteSeq(itemSeq, '/') >= 0 {
+		return ID{}, invalidField(errCode, "node-revision location", string(value))
 	}
-	revision, ok := parseNonNegInt64(revBytes)
+	revision, ok := parseNonNegInt64(revSeq)
 	if !ok {
-		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision revision", string(value))
+		return ID{}, invalidField(errCode, "node-revision revision", string(value))
 	}
-	item, ok := parseNonNegInt64(itemBytes)
+	item, ok := parseNonNegInt64(itemSeq)
 	if !ok {
-		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision item", string(value))
+		return ID{}, invalidField(errCode, "node-revision item", string(value))
 	}
 	return ID{
-		Node:     internCommonIDBytes(value[:dot1]),
-		Copy:     internCommonIDBytes(rest[:dot2]),
+		Node:     internIDComponent(value[:dot1]),
+		Copy:     internIDComponent(rest[:dot2]),
 		Revision: svn.Revnum(revision),
 		Item:     item,
 	}, nil
-}
-
-func internCommonIDToken(s string) string {
-	if s == "0" {
-		return "0"
-	}
-	return s
-}
-
-func internCommonIDBytes(b []byte) string {
-	if string(b) == "0" {
-		return "0"
-	}
-	return string(b)
 }
 
 func parseNonNegInt64[S ~string | ~[]byte](field S) (int64, bool) {

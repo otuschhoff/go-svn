@@ -6,8 +6,6 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"fmt"
-	"path"
-	"strings"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -219,9 +217,12 @@ func parseNodeHeader(fields *nodeRevFields, txn string) (NodeRevision, error) {
 		err error
 	)
 	if txn == "" {
-		id, err = parseIDBytes(fields.id)
+		id, err = parseDiskIDBytes(fields.id)
 	} else {
 		id, err = parseNodeID(string(fields.id), txn)
+		if err != nil {
+			return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "node-revision ID", string(fields.id))
+		}
 	}
 	if err != nil {
 		return NodeRevision{}, err
@@ -242,7 +243,7 @@ func parseNodeHeader(fields *nodeRevFields, txn string) (NodeRevision, error) {
 		return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "node kind", string(fields.kind))
 	}
 	if fields.seenMask&nrSeenPred != 0 {
-		predecessor, parseErr := parseIDBytes(fields.pred)
+		predecessor, parseErr := parseDiskIDBytes(fields.pred)
 		if parseErr != nil {
 			return NodeRevision{}, parseErr
 		}
@@ -311,22 +312,25 @@ func readRepresentationBytes(value []byte, mutable bool) (*Representation, error
 		ExpandedSize: numbers[3],
 	}
 	// Apache Subversion 1.15.0 libsvn_subr/checksum.c:218-246 treats an
-	// all-zero hex digest as NULL (unknown/wildcard checksum); normalizing
-	// all-zero MD5 and SHA1 to "" prevents Root/TxnRoot.FileChecksum,
-	// repos/dump shortcuts, and rep-cache from returning or indexing fake
-	// all-zero digests.
+	// all-zero hex digest as NULL (unknown/wildcard checksum) and parses hex
+	// into binary bytes formatted as canonical lowercase hex; normalizing both
+	// all-zero digests to "" and uppercase 'A'..'F' to lowercase prevents
+	// case-sensitive Cache repKey and rep-cache.db lookups from missing.
 	if !isAllZeroHexBytes(fields[4]) {
-		representation.MD5 = string(fields[4])
+		representation.MD5 = canonicalLowerHexBytes(fields[4])
 	}
 	if fieldCount > 5 && string(fields[5]) != "-" {
 		if !validHexDigest(fields[5], sha1.Size) {
 			return nil, invalidField(svn.ErrFSCorrupt, "representation SHA1", string(fields[5]))
 		}
 		if !isAllZeroHexBytes(fields[5]) {
-			representation.SHA1 = string(fields[5])
+			representation.SHA1 = canonicalLowerHexBytes(fields[5])
 		}
 	}
 	if fieldCount > 6 && string(fields[6]) != "-" {
+		if !validVisibleASCIIToken(fields[6]) {
+			return nil, invalidField(svn.ErrFSCorrupt, "representation uniquifier", string(fields[6]))
+		}
 		representation.Uniquifier = string(fields[6])
 	}
 	return representation, nil
@@ -409,10 +413,45 @@ func isAllZeroHexBytes(value []byte) bool {
 	return true
 }
 
+func canonicalLowerHexBytes(b []byte) string {
+	for i, c := range b {
+		if c >= 'A' && c <= 'F' {
+			var lower [sha1.Size * 2]byte
+			copy(lower[:], b)
+			for j := i; j < len(b); j++ {
+				if lower[j] >= 'A' && lower[j] <= 'F' {
+					lower[j] += 'a' - 'A'
+				}
+			}
+			return string(lower[:len(b)])
+		}
+	}
+	return string(b)
+}
+
 func hasKnownDigest(hexDigest string) bool {
 	return hexDigest != "" && !isAllZeroDigest(hexDigest)
 }
 
 func canonicalAbsolutePath(value string) bool {
-	return strings.HasPrefix(value, "/") && strings.IndexByte(value, 0) < 0 && !strings.Contains(value, "//") && value == path.Clean(value)
+	if value == "" || value[0] != '/' {
+		return false
+	}
+	if value == "/" {
+		return true
+	}
+	segStart := 1
+	for i := 1; i <= len(value); i++ {
+		if i < len(value) && value[i] == 0 {
+			return false
+		}
+		if i == len(value) || value[i] == '/' {
+			seg := value[segStart:i]
+			if seg == "" || seg == "." || seg == ".." {
+				return false
+			}
+			segStart = i + 1
+		}
+	}
+	return true
 }
