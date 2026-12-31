@@ -327,7 +327,10 @@ func openExistingRepCacheEntry(dbRoot *os.Root, base string, lstatInfo os.FileIn
 	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
 		return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is not a regular file")
 	}
-	openFlags := (flag &^ (os.O_CREATE | os.O_TRUNC)) | repCacheOpenExtraFlags
+	if flag&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL {
+		return nil, fmt.Errorf("open %s: %w", base, os.ErrExist)
+	}
+	openFlags := (flag &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)) | repCacheOpenExtraFlags
 	f, openErr := dbRoot.OpenFile(base, openFlags, perm)
 	if openErr != nil {
 		return nil, fmt.Errorf("open %s: %w", base, openErr)
@@ -351,7 +354,8 @@ func verifyOpenedRepCacheHandle(f *os.File, base string, lstatInfo os.FileInfo) 
 // acquireMainDB serializes initial descriptor creation and final descriptor
 // close per cleanName via v.opening so concurrent opens never open or close a
 // duplicate descriptor while POSIX process-owned F_SETLK locks are active.
-func (v *repCacheRootVFS) acquireMainDB(cleanName, dir, base string, create bool) (*repCacheHostDB, error) {
+func (v *repCacheRootVFS) acquireMainDB(cleanName, dir, base string, openFlags int) (*repCacheHostDB, error) {
+	exclCreate := openFlags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL
 	v.mu.Lock()
 	for {
 		if waitCh := v.opening[cleanName]; waitCh != nil {
@@ -365,6 +369,10 @@ func (v *repCacheRootVFS) acquireMainDB(cleanName, dir, base string, create bool
 				v.mu.Unlock()
 				return nil, errors.New("rep-cache database lock state is quarantined pending descriptor close")
 			}
+			if exclCreate {
+				v.mu.Unlock()
+				return nil, fmt.Errorf("open %s: %w", base, os.ErrExist)
+			}
 			existing.refs++
 			v.mu.Unlock()
 			return existing, nil
@@ -373,11 +381,7 @@ func (v *repCacheRootVFS) acquireMainDB(cleanName, dir, base string, create bool
 		v.opening[cleanName] = waitCh
 		v.mu.Unlock()
 
-		flag := os.O_RDWR
-		if create {
-			flag |= os.O_CREATE
-		}
-		f, err := v.openInRepCacheRoot(dir, base, flag)
+		f, err := v.openInRepCacheRoot(dir, base, os.O_RDWR|openFlags)
 
 		v.mu.Lock()
 		delete(v.opening, cleanName)
@@ -447,22 +451,23 @@ func (v *repCacheRootVFS) Open(name string, flags vfs.OpenFlag) (vfs.File, vfs.O
 			defer restore()
 		}
 	}
+	var createFlags int
+	if flags&vfs.OpenCreate != 0 {
+		createFlags |= os.O_CREATE
+	}
+	if flags&vfs.OpenExclusive != 0 {
+		createFlags |= os.O_EXCL
+	}
 	if flags&vfs.OpenMainDB != 0 {
-		d, dbErr := v.acquireMainDB(cleanName, dir, base, flags&vfs.OpenCreate != 0)
+		d, dbErr := v.acquireMainDB(cleanName, dir, base, createFlags)
 		if dbErr != nil {
 			return nil, 0, dbErr
 		}
 		return &repCacheVFSFile{v: v, d: d, f: d.f}, flags, nil
 	}
-	flag := os.O_RDWR
+	flag := os.O_RDWR | createFlags
 	if flags&vfs.OpenReadOnly != 0 {
-		flag = os.O_RDONLY
-	}
-	if flags&vfs.OpenCreate != 0 {
-		flag |= os.O_CREATE
-	}
-	if flags&vfs.OpenExclusive != 0 {
-		flag |= os.O_EXCL
+		flag = os.O_RDONLY | createFlags
 	}
 	f, openErr := v.openInRepCacheRoot(dir, base, flag)
 	if openErr != nil {
@@ -536,7 +541,7 @@ func (v *repCacheRootVFS) OpenLock(name string) (vfs.Locker, error) {
 		return nil, err
 	}
 	cleanName := filepath.Join(dir, base)
-	d, err := v.acquireMainDB(cleanName, dir, base, false)
+	d, err := v.acquireMainDB(cleanName, dir, base, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -597,4 +602,208 @@ func (f *repCacheVFSFile) Close() error {
 		return fmt.Errorf("close rep-cache sidecar: %w", closeErr)
 	}
 	return nil
+}
+
+// nonBusyLockErr wraps err without exposing vfs.ErrBusy to errors.Is so
+// modernc.org/sqlite/vfs treats partial lock-transition or rollback failures as
+// unknown-state I/O errors (triggering Unlock(LockNone) recovery) rather than
+// clean contention refusals.
+func nonBusyLockErr(op string, err error) error {
+	if errors.Is(err, vfs.ErrBusy) {
+		return errors.New(op + ": lock busy during rollback")
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+
+// sqliteRangeLockState implements SQLite's 5-state byte-range locking protocol
+// (os_win.c winLock/winUnlock) over explicit per-handle lockFn/unlockFn
+// primitives where kernel locks do not coalesce across shared/exclusive modes.
+// Every acquired range is recorded before the next fallible operation and
+// cleared only after unlockFn succeeds so Unlock(LockNone) / Close can always
+// retry releasing any remaining kernel locks.
+type sqliteRangeLockState struct {
+	lockFn    func(exclusive bool, offset, length uint32) error
+	unlockFn  func(offset, length uint32) error
+	shared    bool
+	reserved  bool
+	pending   bool
+	exclusive bool
+}
+
+func (l *sqliteRangeLockState) Lock(level vfs.LockLevel) error {
+	switch level {
+	case vfs.LockNone:
+		return nil
+	case vfs.LockShared:
+		return l.lockShared()
+	case vfs.LockReserved:
+		if l.reserved || l.pending || l.exclusive {
+			return nil
+		}
+		if err := l.lockFn(true, sqliteReservedByte, 1); err != nil {
+			return err
+		}
+		l.reserved = true
+		return nil
+	case vfs.LockPending:
+		if l.pending || l.exclusive {
+			return nil
+		}
+		if err := l.lockFn(true, sqlitePendingByte, 1); err != nil {
+			return err
+		}
+		l.pending = true
+		return nil
+	case vfs.LockExclusive:
+		if l.exclusive {
+			return nil
+		}
+		return l.upgradeExclusive()
+	default:
+		return fmt.Errorf("unsupported SQLite lock level %d", level)
+	}
+}
+
+func (l *sqliteRangeLockState) lockShared() error {
+	if l.shared || l.exclusive {
+		return nil
+	}
+	if err := l.lockFn(false, sqlitePendingByte, 1); err != nil {
+		return err
+	}
+	l.pending = true
+	err := l.lockFn(false, sqliteSharedFirstByte, sqliteSharedSize)
+	if err == nil {
+		l.shared = true
+	}
+	if uerr := l.unlockFn(sqlitePendingByte, 1); uerr != nil {
+		return nonBusyLockErr("release temporary pending rep-cache lock", uerr)
+	}
+	l.pending = false
+	return err
+}
+
+func (l *sqliteRangeLockState) releaseTempPending(took bool) error {
+	if !took {
+		return nil
+	}
+	if err := l.unlockFn(sqlitePendingByte, 1); err != nil {
+		return nonBusyLockErr("release temporary pending rep-cache lock", err)
+	}
+	l.pending = false
+	return nil
+}
+
+func (l *sqliteRangeLockState) upgradeExclusive() error {
+	tookTempPending := false
+	if !l.pending {
+		if err := l.lockFn(true, sqlitePendingByte, 1); err != nil {
+			return err
+		}
+		l.pending = true
+		tookTempPending = true
+	}
+	if l.shared {
+		if err := l.unlockFn(sqliteSharedFirstByte, sqliteSharedSize); err != nil {
+			return errors.Join(nonBusyLockErr("release shared rep-cache lock for exclusive upgrade", err), l.releaseTempPending(tookTempPending))
+		}
+		l.shared = false
+	}
+	err := l.lockFn(true, sqliteSharedFirstByte, sqliteSharedSize)
+	if err == nil {
+		l.exclusive = true
+		return nil
+	}
+	var cleanupErr error
+	if rErr := l.lockFn(false, sqliteSharedFirstByte, sqliteSharedSize); rErr == nil {
+		l.shared = true
+	} else {
+		cleanupErr = nonBusyLockErr("restore shared rep-cache lock", rErr)
+	}
+	cleanupErr = errors.Join(cleanupErr, l.releaseTempPending(tookTempPending))
+	if cleanupErr != nil {
+		return cleanupErr
+	}
+	return err
+}
+
+func (l *sqliteRangeLockState) Unlock(level vfs.LockLevel) error {
+	if level == vfs.LockNone {
+		return l.unlockAll()
+	}
+	if l.exclusive {
+		if err := l.unlockFn(sqliteSharedFirstByte, sqliteSharedSize); err != nil {
+			return nonBusyLockErr("release exclusive rep-cache lock", err)
+		}
+		l.exclusive = false
+		if err := l.lockFn(false, sqliteSharedFirstByte, sqliteSharedSize); err != nil {
+			return nonBusyLockErr("downgrade exclusive rep-cache lock to shared", err)
+		}
+		l.shared = true
+	}
+	if l.pending {
+		if err := l.unlockFn(sqlitePendingByte, 1); err != nil {
+			return nonBusyLockErr("release pending rep-cache lock", err)
+		}
+		l.pending = false
+	}
+	if l.reserved {
+		if err := l.unlockFn(sqliteReservedByte, 1); err != nil {
+			return nonBusyLockErr("release reserved rep-cache lock", err)
+		}
+		l.reserved = false
+	}
+	return nil
+}
+
+func (l *sqliteRangeLockState) unlockAll() error {
+	var firstErr error
+	if l.exclusive {
+		if err := l.unlockFn(sqliteSharedFirstByte, sqliteSharedSize); err != nil {
+			firstErr = errors.Join(firstErr, err)
+		} else {
+			l.exclusive = false
+		}
+	}
+	if l.shared {
+		if err := l.unlockFn(sqliteSharedFirstByte, sqliteSharedSize); err != nil {
+			firstErr = errors.Join(firstErr, err)
+		} else {
+			l.shared = false
+		}
+	}
+	if l.pending {
+		if err := l.unlockFn(sqlitePendingByte, 1); err != nil {
+			firstErr = errors.Join(firstErr, err)
+		} else {
+			l.pending = false
+		}
+	}
+	if l.reserved {
+		if err := l.unlockFn(sqliteReservedByte, 1); err != nil {
+			firstErr = errors.Join(firstErr, err)
+		} else {
+			l.reserved = false
+		}
+	}
+	return firstErr
+}
+
+func (l *sqliteRangeLockState) CheckReserved() (bool, error) {
+	if l.reserved || l.pending || l.exclusive {
+		return false, nil
+	}
+	err := l.lockFn(true, sqliteReservedByte, 1)
+	if errors.Is(err, vfs.ErrBusy) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	l.reserved = true
+	if uerr := l.unlockFn(sqliteReservedByte, 1); uerr != nil {
+		return false, nonBusyLockErr("release probed reserved rep-cache lock", uerr)
+	}
+	l.reserved = false
+	return false, nil
 }

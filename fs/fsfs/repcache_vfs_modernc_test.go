@@ -834,3 +834,218 @@ func TestRepCacheVFSInUseRetainedAndQuarantinedLockerLifecycle(t *testing.T) {
 		t.Fatalf("final releaseRepoVFS: %v", err)
 	}
 }
+
+func TestRepCacheVFSOpenExclusiveRejectsExistingFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	canonDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	dirInfo, err := os.Stat(canonDir)
+	if err != nil {
+		t.Fatalf("Stat(canonDir): %v", err)
+	}
+	inst, err := acquireRepoVFS(canonDir, "test-excl-uuid:"+canonDir, dirInfo)
+	if err != nil {
+		t.Fatalf("acquireRepoVFS: %v", err)
+	}
+	defer func() { _ = releaseRepoVFS(inst) }()
+
+	mjPath := filepath.Join(canonDir, "rep-cache.db-mj123456789")
+	exclFlags := vfs.OpenSuperJournal | vfs.OpenReadWrite | vfs.OpenCreate | vfs.OpenExclusive
+	f, _, err := inst.Open(mjPath, exclFlags)
+	if err != nil {
+		t.Fatalf("initial exclusive Open(super-journal): %v", err)
+	}
+	if _, err = f.WriteAt([]byte("original-super-journal"), 0); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt(super-journal): %v", err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatalf("Close(super-journal): %v", err)
+	}
+	if _, _, err = inst.Open(mjPath, exclFlags); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("second exclusive Open(super-journal) = %v, want os.ErrExist", err)
+	}
+	dbRoot, err := os.OpenRoot(canonDir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+	gotBytes, err := dbRoot.ReadFile("rep-cache.db-mj123456789")
+	if err != nil || string(gotBytes) != "original-super-journal" {
+		t.Fatalf("super-journal contents = %q (err=%v), want original-super-journal", gotBytes, err)
+	}
+
+	dbPath := filepath.Join(canonDir, "rep-cache.db")
+	mainExcl := vfs.OpenMainDB | vfs.OpenReadWrite | vfs.OpenCreate | vfs.OpenExclusive
+	dbFile, _, err := inst.Open(dbPath, mainExcl)
+	if err != nil {
+		t.Fatalf("initial exclusive Open(main DB): %v", err)
+	}
+	if _, _, err = inst.Open(dbPath, mainExcl); !errors.Is(err, os.ErrExist) {
+		_ = dbFile.Close()
+		t.Fatalf("second exclusive Open(active main DB) = %v, want os.ErrExist", err)
+	}
+	if err = dbFile.Close(); err != nil {
+		t.Fatalf("Close(main DB): %v", err)
+	}
+	if _, _, err = inst.Open(dbPath, mainExcl); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("exclusive Open(on-disk main DB) = %v, want os.ErrExist", err)
+	}
+}
+
+type mockRangeKernel struct {
+	held   map[uint32]bool
+	lock   func(exclusive bool, offset, length uint32) error
+	unlock func(offset, length uint32) error
+}
+
+func newMockRangeKernel() (*mockRangeKernel, *sqliteRangeLockState) {
+	k := &mockRangeKernel{held: make(map[uint32]bool)}
+	st := &sqliteRangeLockState{
+		lockFn: func(exclusive bool, offset, length uint32) error {
+			if k.lock != nil {
+				if err := k.lock(exclusive, offset, length); err != nil {
+					return err
+				}
+			}
+			k.held[offset] = true
+			return nil
+		},
+		unlockFn: func(offset, length uint32) error {
+			if k.unlock != nil {
+				if err := k.unlock(offset, length); err != nil {
+					return err
+				}
+			}
+			delete(k.held, offset)
+			return nil
+		},
+	}
+	return k, st
+}
+
+func TestSQLiteRangeLockStatePartialFailureAndRollbackRecovery(t *testing.T) {
+	t.Parallel()
+	verifySharedLockPendingUnlockFailure(t)
+	verifyExclusiveRollbackRestoreFailure(t)
+	verifyCheckReservedUnlockFailure(t)
+}
+
+func verifySharedLockPendingUnlockFailure(t *testing.T) {
+	t.Helper()
+	// Case 1: shared-range lock succeeds, releasing temporary pending byte fails.
+	k, st := newMockRangeKernel()
+	k.unlock = func(offset, _ uint32) error {
+		if offset == sqlitePendingByte {
+			return errors.New("injected pending unlock failure")
+		}
+		return nil
+	}
+	err := st.Lock(vfs.LockShared)
+	if err == nil || errors.Is(err, vfs.ErrBusy) {
+		t.Fatalf("Lock(LockShared) on pending-unlock failure = %v, want non-ErrBusy error", err)
+	}
+	if !st.pending || !st.shared {
+		t.Fatalf("state after pending-unlock failure: pending=%v shared=%v, want true/true", st.pending, st.shared)
+	}
+	k.unlock = nil
+	if err = st.Unlock(vfs.LockNone); err != nil {
+		t.Fatalf("Unlock(LockNone) recovery: %v", err)
+	}
+	if len(k.held) != 0 || st.pending || st.shared {
+		t.Fatalf("leaked kernel locks after recovery: held=%v state=%+v", k.held, st)
+	}
+
+	// Case 2: shared-range lock returns ErrBusy AND releasing pending byte fails.
+	k.lock = func(_ bool, offset, _ uint32) error {
+		if offset == sqliteSharedFirstByte {
+			return vfs.ErrBusy
+		}
+		return nil
+	}
+	k.unlock = func(offset, _ uint32) error {
+		if offset == sqlitePendingByte {
+			return errors.New("injected pending unlock failure")
+		}
+		return nil
+	}
+	err = st.Lock(vfs.LockShared)
+	if err == nil || errors.Is(err, vfs.ErrBusy) {
+		t.Fatalf("Lock(LockShared) busy+unlock failure = %v, want non-ErrBusy error", err)
+	}
+	k.lock, k.unlock = nil, nil
+	if err = st.Unlock(vfs.LockNone); err != nil || len(k.held) != 0 {
+		t.Fatalf("Unlock(LockNone) after busy+unlock failure: err=%v held=%v", err, k.held)
+	}
+}
+
+func verifyExclusiveRollbackRestoreFailure(t *testing.T) {
+	t.Helper()
+	k, st := newMockRangeKernel()
+	if err := st.Lock(vfs.LockShared); err != nil {
+		t.Fatalf("Lock(LockShared): %v", err)
+	}
+	// Clean ErrBusy contention preserves shared lock and releases temp pending.
+	k.lock = func(exclusive bool, offset, _ uint32) error {
+		if exclusive && offset == sqliteSharedFirstByte {
+			return vfs.ErrBusy
+		}
+		return nil
+	}
+	if err := st.Lock(vfs.LockExclusive); !errors.Is(err, vfs.ErrBusy) {
+		t.Fatalf("Lock(LockExclusive) clean contention = %v, want ErrBusy", err)
+	}
+	if !st.shared || st.pending || !k.held[sqliteSharedFirstByte] || k.held[sqlitePendingByte] {
+		t.Fatalf("unexpected state after clean ErrBusy: held=%v state=%+v", k.held, st)
+	}
+
+	// Exclusive fails with ErrBusy AND restoring shared range ALSO fails (even
+	// with ErrBusy) plus temp-pending unlock fails: must surface non-ErrBusy!
+	k.lock = func(_ bool, offset, _ uint32) error {
+		if offset == sqliteSharedFirstByte {
+			return vfs.ErrBusy
+		}
+		return nil
+	}
+	k.unlock = func(offset, _ uint32) error {
+		if offset == sqlitePendingByte {
+			return errors.New("temp pending unlock failure")
+		}
+		return nil
+	}
+	err := st.Lock(vfs.LockExclusive)
+	if err == nil || errors.Is(err, vfs.ErrBusy) {
+		t.Fatalf("Lock(LockExclusive) failed shared restore = %v, want non-ErrBusy error", err)
+	}
+	if st.shared || !st.pending {
+		t.Fatalf("state after failed shared restore: shared=%v pending=%v, want false/true", st.shared, st.pending)
+	}
+	k.lock, k.unlock = nil, nil
+	if err = st.Unlock(vfs.LockNone); err != nil || len(k.held) != 0 {
+		t.Fatalf("Unlock(LockNone) recovery: err=%v held=%v", err, k.held)
+	}
+}
+
+func verifyCheckReservedUnlockFailure(t *testing.T) {
+	t.Helper()
+	k, st := newMockRangeKernel()
+	k.unlock = func(offset, _ uint32) error {
+		if offset == sqliteReservedByte {
+			return errors.New("reserved probe unlock failure")
+		}
+		return nil
+	}
+	if _, err := st.CheckReserved(); err == nil {
+		t.Fatal("CheckReserved succeeded despite probe unlock failure")
+	}
+	if !st.reserved {
+		t.Fatal("expected st.reserved = true after failed probe unlock")
+	}
+	k.unlock = nil
+	if err := st.Unlock(vfs.LockNone); err != nil || len(k.held) != 0 {
+		t.Fatalf("Unlock(LockNone) after CheckReserved failure: err=%v held=%v", err, k.held)
+	}
+}
