@@ -416,6 +416,53 @@ func cleanupSplitRevpropPacks(paths []string) {
 	}
 }
 
+func stageSplitRevpropChunks(
+	dir string,
+	manifest []string,
+	offset int,
+	start int64,
+	tag uint64,
+	values [][]byte,
+	ends []int,
+	compress bool,
+	maxPackBytes int64,
+) (_ []string, err error) {
+	created := make([]string, 0, len(ends))
+	defer func() {
+		if err != nil {
+			cleanupSplitRevpropPacks(created)
+		}
+	}()
+	from := 0
+	for _, end := range ends {
+		if from == end {
+			continue
+		}
+		first := start + int64(from)
+		file := strconv.FormatInt(first, 10) + "." + strconv.FormatUint(tag+1, 10)
+		if slices.Contains(manifest, file) {
+			return nil, svn.ErrFSCorruptRevpropManifest
+		}
+		encoded, encodeErr := encodeRevpropPackWithLimit(first, values[from:end], compress, maxPackedRevpropExpansionFactor, maxPackBytes)
+		if encodeErr != nil {
+			return nil, encodeErr
+		}
+		splitPath := filepath.Join(dir, file)
+		if err = replaceFileAtomicWith(splitPath, encoded, revpropFileMode, nil); err != nil {
+			return nil, err
+		}
+		created = append(created, splitPath)
+		if err = syncDirectory(dir); err != nil {
+			return nil, err
+		}
+		for i := from; i < end; i++ {
+			manifest[offset+i] = file
+		}
+		from = end
+	}
+	return created, nil
+}
+
 func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int64, values [][]byte, changed int, maxPackBytes int64) error {
 	compress := filesystem.config.CompressPackedRevProps
 	ends := packEnds(values, changed, filesystem.config.RevPropPackSize)
@@ -436,33 +483,9 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 	if err != nil {
 		return err
 	}
-	created := make([]string, 0, len(ends))
-	from := 0
-	for _, end := range ends {
-		if from == end {
-			continue
-		}
-		first := start + int64(from)
-		file := strconv.FormatInt(first, 10) + "." + strconv.FormatUint(tag+1, 10)
-		if slices.Contains(manifest, file) {
-			cleanupSplitRevpropPacks(created)
-			return svn.ErrFSCorruptRevpropManifest
-		}
-		encoded, encodeErr := encodeRevpropPackWithLimit(first, values[from:end], compress, maxPackedRevpropExpansionFactor, maxPackBytes)
-		if encodeErr != nil {
-			cleanupSplitRevpropPacks(created)
-			return encodeErr
-		}
-		splitPath := filepath.Join(dir, file)
-		if err := writeFileAtomic(splitPath, encoded, revpropFileMode); err != nil {
-			cleanupSplitRevpropPacks(created)
-			return err
-		}
-		created = append(created, splitPath)
-		for i := from; i < end; i++ {
-			manifest[offset+i] = file
-		}
-		from = end
+	created, err := stageSplitRevpropChunks(dir, manifest, offset, start, tag, values, ends, compress, maxPackBytes)
+	if err != nil {
+		return err
 	}
 	manifestPath := filepath.Join(dir, "manifest")
 	if err := replaceFileAtomicWith(manifestPath, formatRevpropManifestBytes(manifest), revpropFileMode, nil); err != nil {
