@@ -165,8 +165,18 @@ func TestNodeOriginO1NewStyleAndLegacyNodeOriginsCacheConformity(t *testing.T) {
 		}
 	}
 
-	// Verify Apache shard layout: 1-char node ID "1" -> db/node-origins/1,
-	// 2-char node ID "13" -> db/node-origins/1 (prefix[:-1]).
+	// Verify Apache shard layout: 1-char node IDs ("0"–"z", e.g. f-0.txt) map to
+	// db/node-origins/0 (fs_fs.c:path_node_origin), while 2-char node IDs ("10"–"1z",
+	// e.g. f-38.txt) map to db/node-origins/1 without colliding!
+	n0, err := f2R3.(*Root).NodeRevisionAt(ctx, "/copied-0.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	canon0, shard0, ok0 := legacyNodeOriginShard(n0.ID.Node)
+	if !ok0 || len(canon0) != 1 || shard0 != "0" {
+		t.Fatalf("legacyNodeOriginShard(%q) = (%q, %q, %v), want 1-char ID in shard '0'", n0.ID.Node, canon0, shard0, ok0)
+	}
+
 	n38, err := f2R3.(*Root).NodeRevisionAt(ctx, "/copied-38.txt")
 	if err != nil {
 		t.Fatal(err)
@@ -181,6 +191,16 @@ func TestNodeOriginO1NewStyleAndLegacyNodeOriginsCacheConformity(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = repoOSRoot.Close() })
+
+	rawShard0, err := repoOSRoot.ReadFile(filepath.Join("db", "node-origins", "0"))
+	if err != nil {
+		t.Fatalf("expected persisted db/node-origins/0 for 1-char ID %q: %v", canon0, err)
+	}
+	parsedShard0, err := hashfile.Read(bytes.NewReader(rawShard0))
+	if err != nil || !strings.HasPrefix(string(parsedShard0[canon0]), n0.ID.Node+".") {
+		t.Fatalf("unexpected db/node-origins/0 contents: (%v, %v)", parsedShard0, err)
+	}
+
 	rawShard, err := repoOSRoot.ReadFile(filepath.Join("db", "node-origins", shard38))
 	if err != nil {
 		t.Fatalf("expected persisted db/node-origins/%s: %v", shard38, err)
@@ -188,6 +208,32 @@ func TestNodeOriginO1NewStyleAndLegacyNodeOriginsCacheConformity(t *testing.T) {
 	parsedShard, err := hashfile.Read(bytes.NewReader(rawShard))
 	if err != nil || !strings.HasPrefix(string(parsedShard[canon38]), n38.ID.Node+".") {
 		t.Fatalf("unexpected db/node-origins/%s contents: (%v, %v)", shard38, parsedShard, err)
+	}
+	if _, collided := parsedShard[canon0]; collided {
+		t.Fatalf("1-char ID %q must not be written into 2-char shard db/node-origins/%s: %v", canon0, shard38, parsedShard)
+	}
+
+	// Subversion 1.9+ util.c compatibility: if an external svn 1.9+ binary wrote
+	// a 1-char key into db/node-origins/<c> when db/node-origins/0 is absent,
+	// readLegacyNodeOriginOnDisk still finds it without re-walking history.
+	n1, err := f2R3.(*Root).NodeRevisionAt(ctx, "/f-1.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	canon1, _, ok1 := legacyNodeOriginShard(n1.ID.Node)
+	if !ok1 || len(canon1) != 1 || canon1 == "0" {
+		t.Fatalf("expected non-zero 1-char ID for /f-1.txt, got %q", n1.ID.Node)
+	}
+	var svn19Buf bytes.Buffer
+	if err = hashfile.Write(&svn19Buf, svn.Props{canon1: []byte(n1.ID.String())}); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(f2Dir, "db", "node-origins", canon1), svn19Buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotRev, gotFound, err := readLegacyNodeOriginOnDisk(filepath.Join(f2Dir, "db", "node-origins"), "0", canon1, n1.ID)
+	if err != nil || !gotFound || gotRev != 1 {
+		t.Fatalf("readLegacyNodeOriginOnDisk(svn 1.9+ shard %q) = (%d, %v, %v), want (1, true, nil)", canon1, gotRev, gotFound, err)
 	}
 
 	// Reopening with a fresh Cache reads directly from db/node-origins/<shard>.
@@ -321,5 +367,98 @@ func TestNodeOriginO1NewStyleAndLegacyNodeOriginsCacheConformity(t *testing.T) {
 	chainOrigin, err := chainHead.NodeOrigin(ctx, "/hop-"+strconv.Itoa(copyHops))
 	if err != nil || chainOrigin != 1 {
 		t.Fatalf("NodeOrigin(%d copy hops) = (%d, %v), want (1, nil)", copyHops, chainOrigin, err)
+	}
+
+	// 4. Cold-cache stepOriginCopySource resolves CopyFromRev/CopyFromPath directly
+	// from copyRoot.nodeAt(copyPath) in O(depth) WITHOUT reading the copy revision's
+	// changed-paths block (verified by corrupting r2's changed-paths payload while
+	// keeping r2's noderevs and physical trailer intact).
+	noChangesDir := filepath.Join(t.TempDir(), "no-changes-scan")
+	ncFS, err := Create(ctx, noChangesDir, CreateOptions{Format: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	txA, err := ncFS.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rATx, err := txA.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = rATx.MakeFile(ctx, "/orig.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = txA.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	txB, err := ncFS.BeginTxn(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rBTx, err := txB.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = rBTx.Copy(ctx, 1, "/orig.txt", "/copy.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = rBTx.MakeFile(ctx, "/unrelated.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = txB.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	testutil.Close(t, ncFS)
+
+	// Corrupt the changed-paths section in db/revs/2 (at changesOffset) while
+	// preserving all noderevs and the final "<root-offset> <changes-offset>\n" line.
+	rev2Rel := filepath.Join("db", "revs", "2")
+	ncOSRoot, err := os.OpenRoot(noChangesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ncOSRoot.Close() })
+	rev2Bytes, err := ncOSRoot.ReadFile(rev2Rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmedRev2 := bytes.TrimSuffix(rev2Bytes, []byte("\n"))
+	trailerIdx := bytes.LastIndexByte(trimmedRev2, '\n') + 1
+	_, chOffBytes, _ := bytes.Cut(trimmedRev2[trailerIdx:], []byte(" "))
+	chOff, okOff := parseNonNegInt64(chOffBytes)
+	if !okOff || chOff <= 0 || int(chOff)+5 >= trailerIdx {
+		t.Fatalf("unexpected r2 trailer %q", trimmedRev2[trailerIdx:])
+	}
+	copy(rev2Bytes[chOff:int(chOff)+5], "\x00BAD!")
+	if err = ncOSRoot.Chmod(rev2Rel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = ncOSRoot.WriteFile(rev2Rel, rev2Bytes, 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	coldNC, err := Open(ctx, noChangesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testutil.Close(t, coldNC) })
+	ncR2, err := coldNC.RevisionRoot(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Confirm reading changed-paths on r2 WOULD fail with ErrFSCorrupt...
+	if _, pErr := ncR2.PathsChanged(ctx); !errors.Is(pErr, svn.ErrFSCorrupt) {
+		t.Fatalf("expected corrupted r2 PathsChanged to fail with ErrFSCorrupt, got %v", pErr)
+	}
+	// ...yet cold-cache NodeOrigin(/copy.txt) and NodeHistory(/copy.txt, true)
+	// succeed in O(depth) via copyNode.CopyFromRev/CopyFromPath without reading changes!
+	ncOrigin, err := ncR2.NodeOrigin(ctx, "/copy.txt")
+	if err != nil || ncOrigin != 1 {
+		t.Fatalf("cold NodeOrigin(/copy.txt) with corrupted r2 changes = (%d, %v), want (1, nil)", ncOrigin, err)
+	}
+	ncHist, err := ncR2.NodeHistory(ctx, "/copy.txt", true)
+	if err != nil || len(ncHist) != 2 || ncHist[1].Path != "/orig.txt" {
+		t.Fatalf("NodeHistory(/copy.txt, true) with corrupted r2 changes = (%v, %v)", ncHist, err)
 	}
 }
