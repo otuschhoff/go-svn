@@ -22,8 +22,12 @@ func writeBoolWord(data *bytes.Buffer, v bool) {
 // Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): read_change.
 // low_level.c:636-639: both change lists use the same format gates.
 func (t *Transaction) writeChange(data *bytes.Buffer, id string, change fs.PathChange) {
-	format := t.filesystem.format.Number
 	data.WriteString(id)
+	t.writeChangeRest(data, change)
+}
+
+func (t *Transaction) writeChangeRest(data *bytes.Buffer, change fs.PathChange) {
+	format := t.filesystem.format.Number
 	data.WriteByte(' ')
 	data.WriteString(string(change.Kind))
 	if format >= 4 {

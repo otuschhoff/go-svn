@@ -217,11 +217,7 @@ func (builder *commitBuilder) publish(ctx context.Context, currentPath string, s
 	if err := builder.buildNode(ctx, transaction.root.node); err != nil {
 		return err
 	}
-	changes := builder.buildChanges(ctx)
-	if builder.physical {
-		changes = fmt.Appendf(changes, "%d %d\n", builder.nodes[transaction.root.node].id.Item, builder.offset)
-	}
-	builder.addItem(logicalChangesItem, p2lChanges, changes)
+	builder.addItem(logicalChangesItem, p2lChanges, builder.buildChanges(ctx))
 	revisionData, err := builder.revisionSuffix()
 	if err != nil {
 		return err
@@ -237,7 +233,7 @@ func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revn
 	if err := os.MkdirAll(filepath.Dir(revisionPath), revShardDirPerm); err != nil {
 		return fmt.Errorf("create revision shard: %w", err)
 	}
-	properties, err := transaction.Properties(ctx)
+	properties, err := transaction.readPropertiesUnlocked()
 	if err != nil {
 		return err
 	}
@@ -687,24 +683,26 @@ func formatRepresentation(representation *Representation) string {
 }
 
 func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
-	paths := make([]string, 0, len(builder.transaction.changes))
-	for nodePath := range builder.transaction.changes {
-		paths = append(paths, nodePath)
-	}
-	slices.Sort(paths)
+	paths := slices.Sorted(maps.Keys(builder.transaction.changes))
 	data := acquireTxnScratchBuf()
 	for _, nodePath := range paths {
 		change := builder.transaction.changes[nodePath]
-		id := builder.transaction.legacyIDs[nodePath]
-		if id == "" {
-			id = defaultRootNodeID
-			if node, _, err := builder.transaction.root.lookup(ctx, nodePath); err == nil && node != nil {
-				id = builder.nodeID(node).String()
-			}
+		if legacyID := builder.transaction.legacyIDs[nodePath]; legacyID != "" {
+			data.WriteString(legacyID)
+		} else if node, err := builder.transaction.root.findNodeNoStat(ctx, nodePath); err == nil && node != nil {
+			appendIDInto(data, builder.nodeID(node))
+		} else {
+			data.WriteString(defaultRootNodeID)
 		}
-		builder.transaction.writeChange(data, id, change)
+		builder.transaction.writeChangeRest(data, change)
 	}
 	data.WriteByte('\n')
+	if builder.physical {
+		data.Write(strconv.AppendInt(data.AvailableBuffer(), builder.nodes[builder.transaction.root.node].id.Item, 10))
+		data.WriteByte(' ')
+		data.Write(strconv.AppendInt(data.AvailableBuffer(), builder.offset, 10))
+		data.WriteByte('\n')
+	}
 	return detachTxnScratchBytes(data)
 }
 

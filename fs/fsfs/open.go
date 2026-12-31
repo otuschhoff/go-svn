@@ -477,7 +477,7 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// readUUIDLines parses db/uuid with strings.Fields (token 0 = UUID, token 1 =
+	// readUUIDLines parses db/uuid line-by-line (line 1 = UUID, line 2 =
 	// instanceID) and separates cachePrefix with NUL, so reject empty, whitespace,
 	// NUL, and ASCII control bytes.
 	if !validVisibleASCIIToken(uuid) {

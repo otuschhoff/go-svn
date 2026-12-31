@@ -28,7 +28,7 @@ func TestOpenTxnDeltaTargetFileCollisionRetryAndFallback(t *testing.T) {
 	if err = dirRoot.WriteFile(firstRel, []byte("stale-delta"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	f1, p1, err := openTxnDeltaTargetFile(dir)
+	f1, p1, err := openTxnStageTempFile(dir, "delta-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestOpenTxnDeltaTargetFileCollisionRetryAndFallback(t *testing.T) {
 		}
 		staleRels = append(staleRels, rel)
 	}
-	f2, p2, err := openTxnDeltaTargetFile(dir)
+	f2, p2, err := openTxnStageTempFile(dir, "delta-")
 	if err != nil {
 		t.Fatal(err)
 	}
