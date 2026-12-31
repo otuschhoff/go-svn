@@ -245,7 +245,7 @@ func validVisibleASCIIToken[S ~string | ~[]byte](value S) bool {
 		return false
 	}
 	for i := range len(value) {
-		if b := value[i]; b <= ' ' || b == 0x7f {
+		if b := value[i]; b <= asciiSpace || b >= asciiDEL {
 			return false
 		}
 	}
@@ -298,6 +298,16 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 // line must consist solely of unsigned ASCII digits; malformed version files
 // return svn.ErrBadVersionFileFormat (E125006).
 func readVersionNumber(path string) (int64, error) {
+	info, statErr := statMetadataFile(path)
+	if statErr != nil {
+		return 0, statErr
+	}
+	if !info.Mode().IsRegular() {
+		return 0, svn.NewError(svn.ErrBadVersionFileFormat, fmt.Sprintf("version file '%s' is not a regular file", path))
+	}
+	if info.Size() > maxSmallMetadataBytes {
+		return 0, svn.Wrap(svn.ErrBadVersionFileFormat, fmt.Sprintf("version file '%s' exceeds maximum size", path), svnio.ErrFileTooLarge)
+	}
 	data, err := svnio.ReadFileLimit(path, maxSmallMetadataBytes)
 	if err != nil {
 		if errors.Is(err, svnio.ErrFileTooLarge) {
@@ -383,8 +393,11 @@ func readMinUnpackedRev(absolute string, format Format) (int64, error) {
 // space-separated tokens on one line, blank leading/intervening lines, or extra
 // non-empty lines are rejected with svn.ErrFSCorrupt.
 func readUUIDLines(absolute string) ([]byte, []string, error) {
-	uuidData, err := svnio.ReadFileLimit(filepath.Join(absolute, "db", "uuid"), maxSmallMetadataBytes)
+	uuidData, err := readBoundedFile(filepath.Join(absolute, "db", "uuid"), maxSmallMetadataBytes)
 	if err != nil {
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return nil, nil, err
+		}
 		return nil, nil, svn.Wrap(svn.ErrFSCorrupt, "read UUID: "+err.Error(), err)
 	}
 	if bytes.IndexByte(uuidData, 0) >= 0 {
@@ -510,6 +523,20 @@ func (filesystem *FS) YoungestRevision(ctx context.Context) (svn.Revnum, error) 
 	return rev, err
 }
 
+func readSimpleCurrent(path string) (svn.Revnum, error) {
+	number, err := readNumber(path)
+	if err != nil {
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return svn.InvalidRevnum, err
+		}
+		return svn.InvalidRevnum, svn.Wrap(svn.ErrFSCorrupt, "invalid current revision: "+err.Error(), err)
+	}
+	if number < 0 {
+		return svn.InvalidRevnum, svn.NewError(svn.ErrFSCorrupt, "invalid current revision")
+	}
+	return svn.Revnum(number), nil
+}
+
 // util.c:460-490: upgrades may leave old IDs after the revision number.
 // Only formats 1 and 2 need those counters to allocate the next revision.
 func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint64, error) {
@@ -522,14 +549,14 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 	}
 	path := filepath.Join(filesystem.path, "db", "current")
 	if filesystem.format.Number >= fsfsFormatCurrentSimple {
-		number, err := readNumber(path)
-		if err != nil || number < 0 {
-			return svn.InvalidRevnum, 0, 0, svn.NewError(svn.ErrFSCorrupt, "invalid current revision")
-		}
-		return svn.Revnum(number), 0, 0, nil
+		rev, err := readSimpleCurrent(path)
+		return rev, 0, 0, err
 	}
-	data, err := svnio.ReadFileLimit(path, maxSmallMetadataBytes)
+	data, err := readBoundedFile(path, maxSmallMetadataBytes)
 	if err != nil {
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return svn.InvalidRevnum, 0, 0, err
+		}
 		return svn.InvalidRevnum, 0, 0, fmt.Errorf("read legacy current file: %w", err)
 	}
 	line, ok := bytes.CutSuffix(data, []byte{'\n'})
@@ -602,7 +629,7 @@ func parseLeadingInt64(data []byte) (int64, error) {
 }
 
 func readNumber(path string) (int64, error) {
-	data, err := svnio.ReadFileLimit(path, maxSmallMetadataBytes)
+	data, err := readBoundedFile(path, maxSmallMetadataBytes)
 	if err != nil {
 		return 0, err
 	}

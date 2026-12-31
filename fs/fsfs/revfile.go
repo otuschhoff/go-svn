@@ -16,7 +16,6 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/internal/svnio"
@@ -531,7 +530,21 @@ const (
 	physicalTrailerTailBytes int64 = 4096
 )
 
+func statMetadataFile(name string) (os.FileInfo, error) {
+	return os.Stat(name) //nolint:wrapcheck // callers classify ErrNotExist and ErrPermission directly
+}
+
 func readBoundedFile(name string, limit int64) ([]byte, error) {
+	info, statErr := statMetadataFile(name)
+	if statErr != nil {
+		return nil, fmt.Errorf("read metadata file %q: %w", name, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, corruptIndex("metadata file is not a regular file")
+	}
+	if limit > 0 && info.Size() > limit {
+		return nil, corruptIndex("metadata file exceeds maximum size")
+	}
 	data, err := svnio.ReadFileLimit(name, limit)
 	if err != nil {
 		if errors.Is(err, svnio.ErrFileTooLarge) {
@@ -830,7 +843,8 @@ func parseLogicalFooter(data []byte) (logicalFooter, error) {
 }
 
 func checkMD5(ctx context.Context, reader io.Reader, want, name string) error {
-	digest := md5.New()
+	digest := acquireRepHash(&repMD5Pool, md5.New)
+	defer releasePooledMD5(digest)
 	bufPtr, ok := fnvChecksumBufferPool.Get().(*[fnvChecksumChunkSize]byte)
 	if !ok || bufPtr == nil {
 		bufPtr = new([fnvChecksumChunkSize]byte)
@@ -843,7 +857,7 @@ func checkMD5(ctx context.Context, reader io.Reader, want, name string) error {
 		}
 		n, readErr := reader.Read(buf)
 		if n > 0 {
-			digest.Write(buf[:n])
+			_, _ = digest.Write(buf[:n])
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
@@ -859,7 +873,7 @@ func checkMD5(ctx context.Context, reader io.Reader, want, name string) error {
 func verifyMD5Digest(sum []byte, want, name string) error {
 	var got [md5.Size * 2]byte
 	hex.Encode(got[:], sum)
-	if !strings.EqualFold(string(got[:]), want) {
+	if !equalLowerHexFold(got[:], want) {
 		return svn.NewError(svn.ErrFSCorrupt, name+" checksum mismatch")
 	}
 	return nil
