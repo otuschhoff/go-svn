@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"syscall"
 
@@ -83,4 +84,14 @@ func (l *repCachePosixLocker) CheckReserved() (bool, error) {
 
 func (l *repCachePosixLocker) Close() error {
 	return l.v.finishLockerClose(l.d, l.set(syscall.F_UNLCK, 0, 0))
+}
+
+func syncRepCacheRootDir(dbRoot *os.Root) error {
+	dirFile, err := dbRoot.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open rep-cache directory for sync: %w", err)
+	}
+	syncErr := syncFile(dirFile)
+	closeErr := dirFile.Close()
+	return errors.Join(syncErr, closeErr)
 }

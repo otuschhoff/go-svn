@@ -80,3 +80,5 @@ func unlockWinFileRange(f *os.File, offset, length uint32) error {
 func (l *repCacheWinLocker) Close() error {
 	return l.v.finishLockerClose(l.d, l.unlockAll())
 }
+
+func syncRepCacheRootDir(*os.Root) error { return nil }

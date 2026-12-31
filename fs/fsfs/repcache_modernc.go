@@ -598,13 +598,12 @@ func (v *repCacheRootVFS) Delete(name string, syncDir bool) error {
 	if err != nil {
 		return err
 	}
-	remErr := dbRoot.Remove(base)
-	_ = dbRoot.Close()
-	if remErr != nil {
+	defer func() { _ = dbRoot.Close() }()
+	if remErr := dbRoot.Remove(base); remErr != nil {
 		return fmt.Errorf("remove %s: %w", base, remErr)
 	}
 	if syncDir {
-		return syncDirectory(dir)
+		return syncRepCacheRootDir(dbRoot)
 	}
 	return nil
 }
