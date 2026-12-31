@@ -86,13 +86,8 @@ func readChanges(ctx context.Context, data []byte, root *TxnRoot) (map[string]fs
 	result := initialChangesMap(data, root)
 	recordLegacyID := root != nil && root.transaction.filesystem.format.Number < 4
 	cursor := sliceChangeCursor{rest: data}
-	for step := 0; ; step++ {
-		if step&63 == 63 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		lineBytes, copyfromBytes, ok, err := cursor.nextRecord(root == nil)
+	for {
+		lineBytes, copyfromBytes, ok, err := cursor.nextRecord(ctx, root == nil)
 		if err != nil || !ok {
 			return result, err
 		}
@@ -108,15 +103,23 @@ func readChanges(ctx context.Context, data []byte, root *TxnRoot) (map[string]fs
 
 type sliceChangeCursor struct {
 	rest []byte
+	step int
 }
 
-func (c *sliceChangeCursor) nextRecord(stopAtBlank bool) ([]byte, []byte, bool, error) {
+func (c *sliceChangeCursor) nextRecord(ctx context.Context, stopAtBlank bool) ([]byte, []byte, bool, error) {
 	for {
+		c.step++
+		if c.step&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, false, err
+			}
+		}
 		lineBytes, ok, err := c.nextLine()
 		if err != nil || !ok {
 			return nil, nil, false, err
 		}
-		// low_level.c:313: a blank first line terminates a committed changes item.
+		// low_level.c:313: a blank first line terminates a committed changes item;
+		// transaction changes skip blank lines while checking ctx periodically above.
 		if len(lineBytes) == 0 {
 			if stopAtBlank {
 				return nil, nil, false, nil
@@ -170,6 +173,9 @@ func wrapChangesScanError(err error) error {
 }
 
 func scanChanges(ctx context.Context, reader io.Reader) (map[string]fs.PathChange, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	result := make(map[string]fs.PathChange)
 	bufPtr, ok := changesScannerBufPool.Get().(*[changesScannerInitBuf]byte)
 	if !ok || bufPtr == nil {
@@ -181,6 +187,9 @@ func scanChanges(ctx context.Context, reader io.Reader) (map[string]fs.PathChang
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if scanErr := scanner.Err(); scanErr != nil {
+			return nil, wrapChangesScanError(scanErr)
 		}
 		lineBytes := scanner.Bytes()
 		// low_level.c:313: a blank first line terminates the changes item.
@@ -231,6 +240,9 @@ func readChangeBytes(scanner *bufio.Scanner, line []byte, keepID bool) (string, 
 			return "", fs.PathChange{}, wrapChangesScanError(scanErr)
 		}
 		return "", fs.PathChange{}, svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.Error()+": changed path copyfrom line is missing")
+	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		return "", fs.PathChange{}, wrapChangesScanError(scanErr)
 	}
 	if copyfrom := scanner.Bytes(); len(copyfrom) != 0 {
 		change.CopyFromRev, change.CopyFromPath, err = readRevisionPathBytes(copyfrom, false, "")

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -145,26 +146,37 @@ func verifyChangesIOErrorContextAndParity(t *testing.T) {
 		t.Fatalf("scanChanges(missing copyfrom) = %v, want ErrFSCorrupt", rErr)
 	}
 
-	// I/O failure on line 1 and on line 2 (copyfrom) in scanChanges preserves errSyntheticDiskIO.
-	for _, failAt := range []int{0, len("0.0.r1/4 add-file true false /a.txt\n")} {
+	// I/O failure at start, mid-header token ("0.0"), start of copyfrom, and
+	// mid-copyfrom token ("1") in scanChanges all preserve errSyntheticDiskIO.
+	line1Len := len("0.0.r1/4 add-file true false false /a.txt\r\n\r\n0.0.r1/5 modify-file true true true /b.txt\r\n")
+	for _, failAt := range []int{0, 3, len("0.0.r1/4 add-file true false false /a.txt\r\n"), line1Len + 1} {
 		_, ioErr := scanChanges(ctx, &failAfterBytesReader{data: sample, fail: failAt})
 		if !errors.Is(ioErr, errSyntheticDiskIO) || errors.Is(ioErr, svn.ErrFSCorrupt) {
 			t.Fatalf("scanChanges(failAt=%d) = %v, want errSyntheticDiskIO without ErrFSCorrupt", failAt, ioErr)
 		}
 	}
 
-	// Oversized line in readChanges returns ErrFSCorrupt wrapping bufio.ErrTooLong (using a tiny sub-test slice check via nextLine).
+	// Canceled context fails on empty reader, non-empty stream, and blank-line txn changes.
 	var manyBuf bytes.Buffer
 	for i := range 80 {
 		manyBuf.WriteString("0.0.r1/4 add-file true false /f" + strconv.Itoa(i) + "\n\n")
 	}
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
+	if _, cErr := scanChanges(canceledCtx, bytes.NewReader(nil)); !errors.Is(cErr, context.Canceled) {
+		t.Fatalf("scanChanges(canceled empty reader) = %v, want context.Canceled", cErr)
+	}
 	if _, cErr := readChanges(canceledCtx, manyBuf.Bytes(), nil); !errors.Is(cErr, context.Canceled) {
 		t.Fatalf("readChanges(canceled) = %v, want context.Canceled", cErr)
 	}
 	if _, cErr := scanChanges(canceledCtx, bytes.NewReader(manyBuf.Bytes())); !errors.Is(cErr, context.Canceled) {
 		t.Fatalf("scanChanges(canceled) = %v, want context.Canceled", cErr)
+	}
+	// Cancel mid-scan across blank lines when root != nil (transaction changes).
+	blankTxnChanges := bytes.Repeat([]byte("\n"), 128)
+	dummyTxn := &Transaction{filesystem: &FS{format: Format{Number: 8}}, changes: make(map[string]fs.PathChange)}
+	if _, cErr := readChanges(canceledCtx, blankTxnChanges, &TxnRoot{transaction: dummyTxn}); !errors.Is(cErr, context.Canceled) {
+		t.Fatalf("readChanges(canceled blank txn lines) = %v, want context.Canceled", cErr)
 	}
 	// Verify ErrTooLong sentinel contract on sliceChangeCursor via synthetic line check.
 	_ = bufio.ErrTooLong
