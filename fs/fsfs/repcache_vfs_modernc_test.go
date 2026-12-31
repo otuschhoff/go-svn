@@ -13,7 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"modernc.org/sqlite/vfs"
 
@@ -314,4 +316,81 @@ func registerOnceTestSQLiteWrapper() {
 		_ = probe.Close()
 		sql.Register(testWrappedSQLiteDriverName, passthroughSQLiteDriver{inner: drv})
 	})
+}
+
+func TestRepCacheConcurrentMissingInitSerializesCreationClose(t *testing.T) {
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "cold-repo")
+	created, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	testutil.Close(t, created)
+
+	canonDB, err := canonicalizeRepCacheDir(filepath.Join(repoDir, "db"))
+	if err != nil {
+		t.Fatalf("canonicalizeRepCacheDir: %v", err)
+	}
+	targetPath := filepath.Join(canonDB, "rep-cache.db")
+	if _, statErr := os.Stat(targetPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected missing initial rep-cache.db, got err=%v", statErr)
+	}
+
+	fsA, err := OpenWithOptions(ctx, repoDir, OpenOptions{KeepRepCacheOpen: true})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(A): %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsA) })
+
+	fsB, err := OpenWithOptions(ctx, repoDir, OpenOptions{KeepRepCacheOpen: true})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(B): %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsB) })
+
+	var (
+		creationFDStillOpen atomic.Bool
+		prematureVFSOpen    atomic.Bool
+		hookTriggered       atomic.Bool
+		bDone               = make(chan error, 1)
+	)
+
+	repCacheCreateCloseWindowHook = func() func() {
+		if !hookTriggered.CompareAndSwap(false, true) {
+			return nil
+		}
+		creationFDStillOpen.Store(true)
+		go func() {
+			bDone <- commitSingleAliasFile(ctx, fsB, 2)
+		}()
+		// Hold the creation fd open briefly while fsB races to initialize/connect.
+		time.Sleep(30 * time.Millisecond)
+		return func() {
+			creationFDStillOpen.Store(false)
+		}
+	}
+	repCacheVFSTestHook = func(cleanName string, isMainDB bool) func() {
+		if isMainDB && cleanName == targetPath && creationFDStillOpen.Load() {
+			prematureVFSOpen.Store(true)
+		}
+		return nil
+	}
+	defer func() {
+		repCacheCreateCloseWindowHook = nil
+		repCacheVFSTestHook = nil
+	}()
+
+	if err = commitSingleAliasFile(ctx, fsA, 1); err != nil {
+		t.Fatalf("commit(fsA): %v", err)
+	}
+	if !hookTriggered.Load() {
+		t.Fatal("expected repCacheCreateCloseWindowHook to trigger on cold rep-cache.db creation")
+	}
+	if bErr := <-bDone; bErr != nil {
+		t.Fatalf("commit(fsB): %v", bErr)
+	}
+	if prematureVFSOpen.Load() {
+		t.Fatal("competing *FS handle opened rep-cache.db before creator closed its O_CREATE|O_EXCL descriptor")
+	}
 }

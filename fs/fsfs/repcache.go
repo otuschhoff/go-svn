@@ -79,33 +79,35 @@ func verifyRepCacheFilesInRoot(path string) (os.FileInfo, error) {
 	return info, nil
 }
 
-//nolint:gochecknoglobals // process-wide guard preventing mixed SQLite VFS/custom-driver F_SETLK clobbering on one repository
+//nolint:gochecknoglobals // process-wide guard preventing mixed SQLite VFS/custom-driver and creation-fd F_SETLK clobbering
 var (
-	repCacheModeMu      sync.Mutex
-	repCacheActiveModes = make(map[string]*activeRepCacheMode)
+	repCacheModeMu                sync.Mutex
+	repCacheActiveModes           = make(map[string]*activeRepCacheMode)
+	repCacheCreateCloseWindowHook func() func()
 )
 
 type activeRepCacheMode struct {
-	mode string
-	refs int
+	initMu sync.Mutex
+	mode   string
+	refs   int
 }
 
-func acquireRepCacheMode(dbID, mode string) (func(), error) {
+func acquireRepCacheMode(dbID, mode string) (*activeRepCacheMode, func(), error) {
 	repCacheModeMu.Lock()
 	defer repCacheModeMu.Unlock()
 	cur := repCacheActiveModes[dbID]
 	if cur != nil && cur.mode != mode {
-		return nil, svn.NewError(svn.ErrSQLiteError, fmt.Sprintf("conflicting representation cache driver modes (%s vs %s) on repository", cur.mode, mode))
+		return nil, nil, svn.NewError(svn.ErrSQLiteError, fmt.Sprintf("conflicting representation cache driver modes (%s vs %s) on repository", cur.mode, mode))
 	}
 	if cur == nil {
 		cur = &activeRepCacheMode{mode: mode}
 		repCacheActiveModes[dbID] = cur
 	}
 	cur.refs++
-	return sync.OnceFunc(func() {
+	return cur, sync.OnceFunc(func() {
 		repCacheModeMu.Lock()
 		cur.refs--
-		if cur.refs <= 0 {
+		if cur.refs <= 0 && repCacheActiveModes[dbID] == cur {
 			delete(repCacheActiveModes, dbID)
 		}
 		repCacheModeMu.Unlock()
@@ -128,17 +130,18 @@ type repCacheConnector struct {
 	inner     driver.Connector
 	dsn       string
 	path      string
+	initMu    *sync.Mutex
 	onCloseFn func()
 }
 
-func newRepCacheConnector(driverName, dsn, path string, onCloseFn func()) (*repCacheConnector, error) {
+func newRepCacheConnector(driverName, dsn, path string, initMu *sync.Mutex, onCloseFn func()) (*repCacheConnector, error) {
 	probe, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("resolve representation cache driver %q: %w", driverName, err)
 	}
 	drv := probe.Driver()
 	_ = probe.Close()
-	c := &repCacheConnector{drv: drv, dsn: dsn, path: path, onCloseFn: onCloseFn}
+	c := &repCacheConnector{drv: drv, dsn: dsn, path: path, initMu: initMu, onCloseFn: onCloseFn}
 	if dctx, ok := drv.(driver.DriverContext); ok {
 		inner, connErr := dctx.OpenConnector(dsn)
 		if connErr != nil {
@@ -164,6 +167,10 @@ func (c *repCacheConnector) Close() error {
 }
 
 func (c *repCacheConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	if c.initMu != nil {
+		c.initMu.Lock()
+		defer c.initMu.Unlock()
+	}
 	beforeInfo, err := verifyRepCacheFilesInRoot(c.path)
 	if err != nil {
 		return nil, err
@@ -233,7 +240,14 @@ func ensureRepCacheFile(dir, path string) error {
 		return fmt.Errorf("create rep-cache.db: %w", err)
 	}
 	chmodErr := f.Chmod(perm)
+	var afterClose func()
+	if hook := repCacheCreateCloseWindowHook; hook != nil {
+		afterClose = hook()
+	}
 	closeErr := f.Close()
+	if afterClose != nil {
+		afterClose()
+	}
 	if chmodErr != nil {
 		_ = targetRoot.Remove(relName)
 		return fmt.Errorf("chmod rep-cache.db: %w", chmodErr)
@@ -265,14 +279,11 @@ func openConfinedRepCacheDB(driverName, rawDir string) (*sql.DB, string, error) 
 	if err != nil {
 		return nil, "", err
 	}
-	path := filepath.Join(canonDir, "rep-cache.db")
-	if err = ensureRepCacheFile(canonDir, path); err != nil {
-		return nil, "", err
-	}
 	dbID, err := physicalLockIdentity(canonDir)
 	if err != nil {
 		return nil, "", fmt.Errorf("identify representation cache directory: %w", err)
 	}
+	path := filepath.Join(canonDir, "rep-cache.db")
 	name := filepath.ToSlash(path)
 	if name[0] != '/' {
 		name = "/" + name
@@ -282,7 +293,7 @@ func openConfinedRepCacheDB(driverName, rawDir string) (*sql.DB, string, error) 
 	if err != nil {
 		return nil, "", err
 	}
-	releaseMode, err := acquireRepCacheMode(dbID, modeTag)
+	modeEntry, releaseMode, err := acquireRepCacheMode(dbID, modeTag)
 	if err != nil {
 		releaseVFS()
 		return nil, "", err
@@ -291,7 +302,17 @@ func openConfinedRepCacheDB(driverName, rawDir string) (*sql.DB, string, error) 
 		releaseVFS()
 		releaseMode()
 	})
-	conn, err := newRepCacheConnector(driverName, u.String(), path, releaseAll)
+	// Serialize missing-file creation + descriptor close with competing Connect
+	// calls per physical <repo>/db so closing the O_CREATE|O_EXCL fd can never
+	// drop POSIX F_SETLK record locks held by another *FS handle.
+	modeEntry.initMu.Lock()
+	ensureErr := ensureRepCacheFile(canonDir, path)
+	modeEntry.initMu.Unlock()
+	if ensureErr != nil {
+		releaseAll()
+		return nil, "", ensureErr
+	}
+	conn, err := newRepCacheConnector(driverName, u.String(), path, &modeEntry.initMu, releaseAll)
 	if err != nil {
 		releaseAll()
 		return nil, "", err
