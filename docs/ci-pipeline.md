@@ -93,6 +93,18 @@ Notable special cases documented inline in workflows:
 - **Windows Defender exclusion & `RUNNER_TEMP` SSD redirection:** The Windows `pure-go` leg excludes runner/temp directories from Defender and redirects `TEMP`/`TMP` to `RUNNER_TEMP` to avoid slow network-attached `C:\` temp I/O.
 - **Process-group daemon teardown (`internal/testutil/servers` & `internal/cmdlineharness`):** Apache `httpd -DFOREGROUND` (`mpm_event` / `mpm_worker`) forks child `apache2` worker processes that outlive a bare root-PID `SIGKILL`. Test server harnesses isolate spawned daemons in dedicated process groups (`Setpgid: true` on Unix; Job Objects with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject` on Windows), send graceful `SIGTERM` to `-pgid`, verify `ESRCH` across the entire process group, and escalate to `SIGKILL` on `-pgid` if any worker outlives the grace window so CI runners never accumulate orphaned `apache2` workers.
 
+## Code Scanning & Scorecard Posture
+
+See [`SECURITY.md`](../SECURITY.md) for full operational security details. Key static-analysis and supply-chain conventions reflected in GitHub Code Scanning:
+
+- **CodeQL (`security-extended` via Default Setup)**: Runs automatically on every PR, push to `main`, and scheduled scan across Go, GitHub Actions, and Python.
+  - **Filesystem path confinement (`go/path-injection`)**: FSFS transaction, protorev, advisory lock, and metadata operations confine relative lookups under `<repo>/db` via `os.OpenRoot`, blocking symlink escapes inside `db/` while preserving symlinked `<repo>` and `<repo>/db` roots.
+  - **Protocol-mandated digests (`go/weak-sensitive-data-hashing`)**: Alerts on `MD5`, `SHA-1`, `CRAM-MD5`, RFC 7616 HTTP Digest `MD5`, and legacy Apache `htpasswd` `$apr1$`/`{SHA}` verifiers are dismissed as required for wire/on-disk Apache Subversion compatibility; [`SECURITY.md`](../SECURITY.md) documents `bcrypt` (`htpasswd -B`) and TLS/`svn+ssh://` deployment guidance.
+- **OpenSSF Scorecard (`scorecard.yml`)**: Four informational/governance checks remain open by design or upstream tool limitation:
+  - `Branch-Protection` (`#45`) & `Code-Review` (`#47`): Enforced via the `Protect main` GitHub Repository Ruleset (0 bypass actors, required status checks, resolved review threads) + automated Copilot PR review; Scorecard only inspects legacy branch protection rules (`ossf/scorecard#3067`) and human multi-reviewer counts.
+  - `SAST` (`#46`): Enforced via GitHub's managed CodeQL Default Setup rather than a checked-in CodeQL workflow file.
+  - `CII-Best-Practices` (`#48`): Deferred while `go-svn` remains pre-1.0.
+
 ## Go Toolchain Policy
 
 CI uses the newest patch release of one minor Go release below the latest stable

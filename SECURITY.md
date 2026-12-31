@@ -26,4 +26,29 @@ We aim to acknowledge reports within 72 hours and coordinate a fix and disclosur
 - **Plaintext credential storage**: `gosvn` defaults to `store-plaintext-passwords = ask` and does not persist plaintext credentials non-interactively. Enabling plaintext storage writes unencrypted secrets to the Subversion config directory; protect directory permissions accordingly.
 - **Unencrypted protocols**: `svn://` is not encrypted; use `svn+ssh://` or TLS (`https://`) for untrusted networks.
 - **Server binaries**: Review the security and limit flags in [`cmd/gosvnserve/README.md`](cmd/gosvnserve/README.md) and [`cmd/gosvn-httpd/README.md`](cmd/gosvn-httpd/README.md) before exposing servers beyond isolated environments.
-- **Continuous fuzzing & scanning**: CI runs `govulncheck` on every push/PR and runs 14 decoder/parser fuzz targets nightly.
+- **Continuous fuzzing & scanning**: CI runs `govulncheck` and CodeQL (`security-extended`) on every push/PR and runs all 27 fuzz targets in [`scripts/fuzz-targets.txt`](scripts/fuzz-targets.txt) on schedule.
+
+### Repository Filesystem Confinement
+
+- **Kernel-confined `<repo>/db` access (`os.OpenRoot`)**: `fs/fsfs` confines transaction, protorev, advisory lock (`write-lock`, `txn-current-lock`, `*.rev-lock`), lock-digest, and metadata file lookups within `<repo>/db` (and `<repo>` for top-level `format`/`uuid`) using `os.OpenRoot`. Symlinks planted *inside* `<repo>/db` that attempt to escape the repository directory are rejected, while `<repo>` and `<repo>/db` themselves may still be administrator-managed symlinks (for example, placing `db/` on dedicated storage).
+- **Non-blocking regular-file verification**: Repository and transaction metadata readers open descriptors with `O_NONBLOCK` on Unix and verify `FileMode.IsRegular()` + strict byte caps on the open handle so named pipes (FIFOs), sockets, device nodes, or oversized inputs cannot stall server workers or exhaust memory.
+
+### Protocol-Mandated Cryptographic Primitives
+
+Wire and on-disk compatibility with Apache Subversion requires several legacy cryptographic algorithms that static analyzers (such as CodeQL `go/weak-sensitive-data-hashing`) flag if used for modern password storage. Their scope and compensating controls in `go-svn` are:
+
+| Surface | Algorithm | Why Required | Operator Guidance |
+| --- | --- | --- | --- |
+| FSFS representations, `rep-cache.db`, lock path digests, WC-NG pristines, wire checksums | `MD5`, `SHA-1` | Mandated by Apache Subversion FSFS/WC-NG formats and `ra_svn` / WebDAV integrity headers (`libsvn_fs_fs`, `libsvn_wc`). | Integrity/addressing digests only — never used for password hashing. |
+| `svn://` SASL/auth (`internal/crammd5`) | `CRAM-MD5` (RFC 2195) | Native challenge-response mechanism implemented by stock `svnserve` and `svn` clients when SASL is not used. | Prefer **`svn+ssh://`** over `svn://` on untrusted networks. |
+| HTTP Digest authentication (`radav`, `server/dav`) | `MD5`, `MD5-sess`, `SHA-256`, `SHA-256-sess` (RFC 7616) | Interoperability with Apache `mod_auth_digest` and Subversion HTTP clients. | Serve over **`https://` (TLS)** and configure `SHA-256` where supported by clients. |
+| Apache `htpasswd` verifiers (`server/userdb`) | `bcrypt` (`$2y$`/`$2a$`), `$apr1$` (APR1-MD5), `{SHA}` | Read-only compatibility with existing Apache `htpasswd` files migrated from `httpd`. | Always provision **`bcrypt` (`htpasswd -B`)** entries; plaintext `htpasswd` entries are rejected. |
+
+### OpenSSF Scorecard & Code Scanning Posture
+
+Weekly OpenSSF Scorecard scans ([`.github/workflows/scorecard.yml`](.github/workflows/scorecard.yml)) upload supply-chain findings to GitHub Code Scanning. Four recurring alerts reflect GitHub platform detection limits or current pre-1.0 project stage rather than code defects:
+
+- **`Branch-Protection` & `Code-Review` (`alerts #45, #47`)**: `main` is protected by a **GitHub Repository Ruleset** (`Protect main`) enforcing PR-only merges with zero bypass actors (including repository owners/admins), 18 required CI checks, and resolved review threads. Scorecard queries the legacy `/branches/main/protection` API rather than the Rulesets API ([`ossf/scorecard#3067`](https://github.com/ossf/scorecard/issues/3067)), and solo-maintainer PRs rely on automated GitHub Copilot review plus full CI/oracle verification rather than multi-maintainer human approvals.
+- **`SAST` (`alert #46`)**: CodeQL runs on every pull request, push to `main`, and scheduled scan via **GitHub's managed Default Setup** (`security-extended` query suite) instead of a checked-in `.github/workflows/codeql.yml` workflow; Scorecard only credits workflow-based SAST definitions.
+- **`CII-Best-Practices` (`alert #48`)**: `go-svn` is pre-1.0 and has not yet registered for an external OpenSSF Best Practices badge.
+
