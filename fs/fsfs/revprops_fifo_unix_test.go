@@ -123,4 +123,32 @@ func TestRevpropsRejectWriterlessFIFOsWithoutBlocking(t *testing.T) {
 		t.Fatalf("Remove(manifest FIFO): %v", err)
 	}
 	mustWriteInRootW12(t, dbDir, manifestRel, savedManifest, 0o600)
+
+	// 4. Relative symlink inside <repo>/db pointing through an unreadable directory
+	// preserves errors.Is(err, os.ErrPermission) on both RevisionProps and ChangeRevisionProp.
+	if os.Geteuid() == 0 {
+		return
+	}
+	lockedSub := filepath.Join(dbDir, "revprops", "locked-sub")
+	if err := os.MkdirAll(lockedSub, 0o700); err != nil {
+		t.Fatalf("MkdirAll(lockedSub): %v", err)
+	}
+	mustWriteInRootW12(t, lockedSub, "target", savedR0, 0o600)
+	if err := os.Chmod(lockedSub, 0o000); err != nil {
+		t.Fatalf("Chmod(0000): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedSub, 0o700) })
+
+	if err := os.Remove(r0Full); err != nil {
+		t.Fatalf("Remove(r0): %v", err)
+	}
+	if err := os.Symlink(filepath.Join("..", "locked-sub", "target"), r0Full); err != nil {
+		t.Fatalf("Symlink(relative r0): %v", err)
+	}
+	if _, err := fsys.RevisionProps(ctx, 0); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("RevisionProps(unreadable relative symlink) = %v, want os.ErrPermission", err)
+	}
+	if err := fsys.ChangeRevisionProp(ctx, 0, "svn:log", []byte("x"), nil, true); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("ChangeRevisionProp(unreadable relative symlink) = %v, want os.ErrPermission", err)
+	}
 }

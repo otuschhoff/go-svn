@@ -73,7 +73,7 @@ func openDBRevpropOnce(dbDir, relPath string, retries int) (*os.File, bool, erro
 		_ = dbRoot.Close()
 		return f, false, nil
 	}
-	if !errors.Is(openErr, os.ErrNotExist) {
+	if !errors.Is(openErr, os.ErrNotExist) && !errors.Is(openErr, os.ErrPermission) {
 		if st, stErr := dbRoot.Lstat(relPath); stErr == nil && !st.Mode().IsRegular() {
 			_ = dbRoot.Close()
 			return nil, false, errNotRegularMetadataFile
@@ -142,7 +142,7 @@ func (filesystem *FS) statDBRevpropFile(relPath string) (os.FileInfo, error) {
 	}
 	info, statErr := dbRoot.Stat(relPath)
 	if statErr != nil {
-		if !errors.Is(statErr, os.ErrNotExist) {
+		if !errors.Is(statErr, os.ErrNotExist) && !errors.Is(statErr, os.ErrPermission) {
 			if lstat, lErr := dbRoot.Lstat(relPath); lErr == nil && !lstat.Mode().IsRegular() {
 				_ = dbRoot.Close()
 				return nil, errNotRegularMetadataFile
