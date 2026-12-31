@@ -299,10 +299,35 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 		if value == nil {
 			delete(properties, name)
 		} else {
-			properties[name] = bytes.Clone(value)
+			properties[name] = value
+		}
+		if serializedPropsBytes(properties) > maxLooseRevpropBytes {
+			return svn.NewError(svn.ErrIncorrectParams, "transaction properties exceed maximum size")
 		}
 		return writeTxnHash(transaction.path("props"), properties)
 	})
+}
+
+func serializedPropsBytes(properties svn.Props) int64 {
+	total := int64(len("END\n"))
+	for k, v := range properties {
+		// "K <digits>\n<k>\nV <digits>\n<v>\n"
+		entry := int64(6) + decimalDigits(len(k)) + int64(len(k)) + decimalDigits(len(v)) + int64(len(v))
+		if total > math.MaxInt64-entry {
+			return math.MaxInt64
+		}
+		total += entry
+	}
+	return total
+}
+
+func decimalDigits(n int) int64 {
+	var digits int64 = 1
+	for n >= 10 {
+		n /= 10
+		digits++
+	}
+	return digits
 }
 
 // Abort discards the transaction and removes its on-disk state.

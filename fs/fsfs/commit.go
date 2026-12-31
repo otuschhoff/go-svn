@@ -683,7 +683,11 @@ func formatRepresentation(representation *Representation) string {
 }
 
 func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
-	paths := slices.Sorted(maps.Keys(builder.transaction.changes))
+	paths := make([]string, 0, len(builder.transaction.changes))
+	for nodePath := range builder.transaction.changes {
+		paths = append(paths, nodePath)
+	}
+	slices.Sort(paths)
 	data := acquireTxnScratchBuf()
 	for _, nodePath := range paths {
 		change := builder.transaction.changes[nodePath]

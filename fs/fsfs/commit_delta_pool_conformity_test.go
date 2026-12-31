@@ -164,6 +164,19 @@ func TestCommitChangesPhysicalLogicalDeltaPoolAndConcurrentTxnPropsConformity(t 
 		t.Fatal("expected no-op ChangeProperty to skip rewriting .txn/props")
 	}
 
+	// 2b. Oversized ChangeProperty (> maxLooseRevpropBytes) is rejected BEFORE
+	// replacing .txn/props so subsequent Properties and ChangeProperty calls remain healthy.
+	halfLimit := bytes.Repeat([]byte("a"), int(maxLooseRevpropBytes/2)+1024)
+	if err = txn.ChangeProperty(ctx, "big:one", halfLimit); err != nil {
+		t.Fatal(err)
+	}
+	if overErr := txn.ChangeProperty(ctx, "big:two", halfLimit); !errors.Is(overErr, svn.ErrIncorrectParams) {
+		t.Fatalf("ChangeProperty(aggregate > maxLooseRevpropBytes) = %v, want ErrIncorrectParams", overErr)
+	}
+	if err = txn.ChangeProperty(ctx, "big:one", nil); err != nil {
+		t.Fatalf("expected deleting big:one after rejected oversized update to succeed: %v", err)
+	}
+
 	var wg sync.WaitGroup
 	for g := range 8 {
 		wg.Go(func() {
