@@ -121,6 +121,46 @@ func TestRepCacheVFSSuperJournalAllowlistAliasAndMixedDriverGuards(t *testing.T)
 	if _, mixErr := txMix.Commit(ctx, nil, false); !errors.Is(mixErr, svn.ErrSQLiteError) {
 		t.Fatalf("Commit with conflicting concurrent driver mode = %v, want ErrSQLiteError", mixErr)
 	}
+	testutil.Close(t, fsMixed)
+
+	// 4. Renaming <repo>/db and replacing it with a symlink to outsideDir after
+	// allowDir registration is caught by openVerifiedAllowedRoot's fstatat(".")
+	// os.SameFile check before Open/Delete/Access can touch outsideDir.
+	verifyRepCacheParentDBSwapRejected(t, realRepo, outsideDir, outsideRoot)
+}
+
+func verifyRepCacheParentDBSwapRejected(t *testing.T, realRepo, outsideDir string, outsideRoot *os.Root) {
+	t.Helper()
+	if err := outsideRoot.WriteFile("rep-cache.db-journal", []byte("do-not-delete"), 0o600); err != nil {
+		t.Fatalf("WriteFile(outside journal): %v", err)
+	}
+	dbDir := filepath.Join(realRepo, "db")
+	canonDB, err := canonicalizeRepCacheDir(dbDir)
+	if err != nil {
+		t.Fatalf("canonicalizeRepCacheDir: %v", err)
+	}
+	movedDB := filepath.Join(filepath.Dir(canonDB), "db-moved")
+	if err = os.Rename(canonDB, movedDB); err != nil {
+		t.Fatalf("Rename(db): %v", err)
+	}
+	defer func() {
+		_ = os.Remove(canonDB)
+		_ = os.Rename(movedDB, canonDB)
+	}()
+	if symErr := os.Symlink(outsideDir, canonDB); symErr != nil {
+		return
+	}
+	swappedJournal := filepath.Join(canonDB, "rep-cache.db-journal")
+	if _, _, oErr := repCacheVFSInstance.Open(swappedJournal, vfs.OpenReadOnly); !errors.Is(oErr, svn.ErrFSCorrupt) {
+		t.Fatalf("VFS.Open after <repo>/db swap = %v, want ErrFSCorrupt", oErr)
+	}
+	if dErr := repCacheVFSInstance.Delete(swappedJournal, false); !errors.Is(dErr, svn.ErrFSCorrupt) {
+		t.Fatalf("VFS.Delete after <repo>/db swap = %v, want ErrFSCorrupt", dErr)
+	}
+	gotJournal, err := outsideRoot.ReadFile("rep-cache.db-journal")
+	if err != nil || string(gotJournal) != "do-not-delete" {
+		t.Fatalf("outside journal after <repo>/db swap = %q (err=%v)", gotJournal, err)
+	}
 }
 
 func verifyRepCacheAliasConcurrentCommits(ctx context.Context, t *testing.T, fsReal *FS, realRepo, aliasRepo string) {

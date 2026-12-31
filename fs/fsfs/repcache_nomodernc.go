@@ -16,6 +16,11 @@ func normalizeSQLiteURIPath(name string) string {
 	return name
 }
 
+// registerRepCacheTarget is used when built with -tags gosvn_no_modernc or on
+// js/wasip1 targets where modernc.org/sqlite/vfs is unavailable; callers supply
+// their own database/sql driver, and repCacheConnector applies pre/post
+// os.OpenRoot.Lstat + os.SameFile checks around Connect and before BeginTx
+// (see OpenOptions.RepCacheDriver).
 func registerRepCacheTarget(_ *url.URL, driverName, _ string) (string, func(), error) {
 	return "driver:" + driverName, func() {}, nil
 }

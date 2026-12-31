@@ -25,6 +25,11 @@ const (
 	sqliteSharedSize      = 510
 )
 
+type allowedRepCacheDir struct {
+	info os.FileInfo
+	refs int
+}
+
 //nolint:gochecknoglobals // process-wide VFS registration and test race-window hook for db/rep-cache.db
 var (
 	repCacheVFSOnce     sync.Once
@@ -32,11 +37,14 @@ var (
 	repCacheVFSInitErr  error
 	repCacheVFSInstance = &repCacheRootVFS{
 		dbs:         make(map[string]*repCacheHostDB),
-		allowedDirs: make(map[string]int),
+		allowedDirs: make(map[string]*allowedRepCacheDir),
 	}
 	repCacheVFSTestHook func(cleanName string, isMainDB bool) func()
 )
 
+// registerRepCacheTarget attaches the os.OpenRoot-confined VFS to built-in
+// "sqlite" connections; custom database/sql drivers accept only plain file:
+// URIs without modernc's ?vfs= parameter (see OpenOptions.RepCacheDriver).
 func registerRepCacheTarget(u *url.URL, driverName, canonDir string) (string, func(), error) {
 	if driverName != defaultSQLiteDriverName {
 		return "driver:" + driverName, func() {}, nil
@@ -47,7 +55,10 @@ func registerRepCacheTarget(u *url.URL, driverName, canonDir string) (string, fu
 	if repCacheVFSInitErr != nil {
 		return "", func() {}, fmt.Errorf("register confined rep-cache SQLite VFS: %w", repCacheVFSInitErr)
 	}
-	releaseDir := repCacheVFSInstance.allowDir(canonDir)
+	releaseDir, err := repCacheVFSInstance.allowDir(canonDir)
+	if err != nil {
+		return "", func() {}, err
+	}
 	u.RawQuery = "vfs=" + repCacheVFSName
 	return "vfs:" + repCacheVFSName, releaseDir, nil
 }
@@ -86,21 +97,37 @@ type repCacheHostDB struct {
 type repCacheRootVFS struct {
 	mu          sync.Mutex
 	dbs         map[string]*repCacheHostDB
-	allowedDirs map[string]int
+	allowedDirs map[string]*allowedRepCacheDir
 }
 
-func (v *repCacheRootVFS) allowDir(canonDir string) func() {
+func (v *repCacheRootVFS) allowDir(canonDir string) (func(), error) {
+	dbRoot, err := os.OpenRoot(canonDir)
+	if err != nil {
+		return nil, fmt.Errorf("open rep-cache db root: %w", err)
+	}
+	dirInfo, statErr := dbRoot.Stat(".")
+	_ = dbRoot.Close()
+	if statErr != nil {
+		return nil, fmt.Errorf("stat rep-cache db root: %w", statErr)
+	}
 	v.mu.Lock()
-	v.allowedDirs[canonDir]++
+	entry := v.allowedDirs[canonDir]
+	if entry == nil {
+		entry = &allowedRepCacheDir{info: dirInfo}
+		v.allowedDirs[canonDir] = entry
+	} else {
+		entry.info = dirInfo
+	}
+	entry.refs++
 	v.mu.Unlock()
 	return sync.OnceFunc(func() {
 		v.mu.Lock()
-		v.allowedDirs[canonDir]--
-		if v.allowedDirs[canonDir] <= 0 {
+		entry.refs--
+		if entry.refs <= 0 && v.allowedDirs[canonDir] == entry {
 			delete(v.allowedDirs, canonDir)
 		}
 		v.mu.Unlock()
-	})
+	}), nil
 }
 
 func (v *repCacheRootVFS) resolveAllowedTarget(name string) (string, string, error) {
@@ -113,18 +140,45 @@ func (v *repCacheRootVFS) resolveAllowedTarget(name string) (string, string, err
 		return "", "", err
 	}
 	v.mu.Lock()
-	allowed := v.allowedDirs[canonDir] > 0
+	entry := v.allowedDirs[canonDir]
 	v.mu.Unlock()
-	if !allowed {
+	if entry == nil || entry.refs <= 0 {
 		return "", "", svn.NewError(svn.ErrFSCorrupt, "rep-cache VFS path escapes allowed repository db directory")
 	}
 	return canonDir, base, nil
 }
 
-func openInRepCacheRoot(dir, base string, flag int) (*os.File, error) {
+// openVerifiedAllowedRoot opens dir via os.OpenRoot and verifies via fstatat(".")
+// on that open root descriptor that its physical directory identity still matches
+// the directory authorized at allowDir time, defeating post-validation <repo>/db
+// directory-rename/symlink swaps.
+func (v *repCacheRootVFS) openVerifiedAllowedRoot(dir string) (*os.Root, error) {
+	v.mu.Lock()
+	entry := v.allowedDirs[dir]
+	var wantInfo os.FileInfo
+	if entry != nil && entry.refs > 0 {
+		wantInfo = entry.info
+	}
+	v.mu.Unlock()
+	if wantInfo == nil {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache VFS path escapes allowed repository db directory")
+	}
 	dbRoot, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, fmt.Errorf("open rep-cache db root: %w", err)
+	}
+	curInfo, statErr := dbRoot.Stat(".")
+	if statErr != nil || !os.SameFile(wantInfo, curInfo) {
+		_ = dbRoot.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache db directory changed during open")
+	}
+	return dbRoot, nil
+}
+
+func (v *repCacheRootVFS) openInRepCacheRoot(dir, base string, flag int) (*os.File, error) {
+	dbRoot, err := v.openVerifiedAllowedRoot(dir)
+	if err != nil {
+		return nil, err
 	}
 	if st, stErr := dbRoot.Lstat(base); stErr == nil {
 		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
@@ -158,21 +212,32 @@ func openInRepCacheRoot(dir, base string, flag int) (*os.File, error) {
 
 func (v *repCacheRootVFS) acquireMainDB(cleanName, dir, base string, create bool) (*repCacheHostDB, error) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	d := v.dbs[cleanName]
-	if d == nil {
-		flag := os.O_RDWR
-		if create {
-			flag |= os.O_CREATE
-		}
-		f, err := openInRepCacheRoot(dir, base, flag)
-		if err != nil {
-			return nil, err
-		}
-		d = &repCacheHostDB{name: cleanName, f: f}
-		v.dbs[cleanName] = d
+	if existing := v.dbs[cleanName]; existing != nil {
+		existing.refs++
+		v.mu.Unlock()
+		return existing, nil
 	}
-	d.refs++
+	v.mu.Unlock()
+
+	flag := os.O_RDWR
+	if create {
+		flag |= os.O_CREATE
+	}
+	f, err := v.openInRepCacheRoot(dir, base, flag)
+	if err != nil {
+		return nil, err
+	}
+
+	v.mu.Lock()
+	if existing := v.dbs[cleanName]; existing != nil {
+		existing.refs++
+		v.mu.Unlock()
+		_ = f.Close()
+		return existing, nil
+	}
+	d := &repCacheHostDB{name: cleanName, f: f, refs: 1}
+	v.dbs[cleanName] = d
+	v.mu.Unlock()
 	return d, nil
 }
 
@@ -220,7 +285,7 @@ func (v *repCacheRootVFS) Open(name string, flags vfs.OpenFlag) (vfs.File, vfs.O
 	if flags&vfs.OpenExclusive != 0 {
 		flag |= os.O_EXCL
 	}
-	f, openErr := openInRepCacheRoot(dir, base, flag)
+	f, openErr := v.openInRepCacheRoot(dir, base, flag)
 	if openErr != nil {
 		return nil, 0, openErr
 	}
@@ -236,9 +301,9 @@ func (v *repCacheRootVFS) Delete(name string, syncDir bool) error {
 	if err != nil {
 		return err
 	}
-	dbRoot, err := os.OpenRoot(dir)
+	dbRoot, err := v.openVerifiedAllowedRoot(dir)
 	if err != nil {
-		return fmt.Errorf("open rep-cache db root: %w", err)
+		return err
 	}
 	remErr := dbRoot.Remove(base)
 	_ = dbRoot.Close()
@@ -256,12 +321,12 @@ func (v *repCacheRootVFS) Access(name string, _ vfs.AccessFlag) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	dbRoot, err := os.OpenRoot(dir)
+	dbRoot, err := v.openVerifiedAllowedRoot(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("open rep-cache db root: %w", err)
+		return false, err
 	}
 	info, statErr := dbRoot.Lstat(base)
 	_ = dbRoot.Close()
@@ -345,7 +410,7 @@ func (f *repCacheVFSFile) Close() error {
 	}
 	closeErr := f.f.Close()
 	if f.deleteBase != "" {
-		if dbRoot, rErr := os.OpenRoot(f.deleteDir); rErr == nil {
+		if dbRoot, rErr := f.v.openVerifiedAllowedRoot(f.deleteDir); rErr == nil {
 			_ = dbRoot.Remove(f.deleteBase)
 			_ = dbRoot.Close()
 		}

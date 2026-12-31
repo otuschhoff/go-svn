@@ -75,6 +75,13 @@ type OpenOptions struct {
 	// foreign_keys, locking_mode, journal_mode, temp_store, user_version),
 	// multi-statement ExecContext calls without arguments, WITHOUT ROWID
 	// tables (format 8), and SetMaxOpenConns(1).
+	//
+	// Security note: default builds using the built-in "sqlite" driver enforce
+	// os.OpenRoot confinement at the SQLite VFS open/delete/access boundary.
+	// Because database/sql's driver.Driver interface accepts only a DSN string,
+	// custom RepCacheDriver implementations and -tags gosvn_no_modernc builds
+	// receive pre/post os.OpenRoot.Lstat + os.SameFile validation around Connect
+	// and before BeginTx while delegating actual VFS file opens to the caller's driver.
 	RepCacheDriver string
 
 	// KeepRepCacheOpen retains the open db/rep-cache.db SQLite handle and its

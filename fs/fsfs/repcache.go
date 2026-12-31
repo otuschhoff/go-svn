@@ -255,6 +255,11 @@ func resolveRepCacheDriver(name string) (string, error) {
 	return name, nil
 }
 
+// openConfinedRepCacheDB wires the os.OpenRoot-backed SQLite VFS when using the
+// built-in modernc "sqlite" driver; for caller-supplied custom database/sql
+// drivers or -tags gosvn_no_modernc builds (where driver.Driver takes only a
+// DSN string), repCacheConnector enforces best-effort pre/post os.OpenRoot.Lstat
+// and os.SameFile checks around Connect and before BeginTx.
 func openConfinedRepCacheDB(driverName, rawDir string) (*sql.DB, string, error) {
 	canonDir, err := canonicalizeRepCacheDir(rawDir)
 	if err != nil {
