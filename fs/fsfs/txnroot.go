@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"hash/fnv"
 	"io"
 	"math"
 	"os"
@@ -23,6 +24,8 @@ import (
 	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+var _ fsapi.TxnRootInspector = (*TxnRoot)(nil)
 
 // TxnRoot provides a mutable view of the tree in an open FSFS transaction.
 type TxnRoot struct {
@@ -97,7 +100,7 @@ func (root *TxnRoot) CheckPath(ctx context.Context, nodePath string) (svn.NodeKi
 	ctx = nonNilContext(ctx)
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
-	node, _, err := root.lookup(ctx, nodePath)
+	node, _, err := root.lookupWithAncestors(ctx, nodePath, false)
 	if errors.Is(err, svn.ErrFSNotDirectory) {
 		return svn.NodeNone, nil
 	}
@@ -119,7 +122,7 @@ func (root *TxnRoot) NodeCreatedRevision(ctx context.Context, nodePath string) (
 	ctx = nonNilContext(ctx)
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
-	node, _, err := root.require(ctx, nodePath)
+	node, err := root.requireNode(ctx, nodePath)
 	if err != nil || node.dirty {
 		return svn.InvalidRevnum, err
 	}
@@ -177,7 +180,7 @@ func (root *TxnRoot) NodeProps(ctx context.Context, nodePath string) (svn.Props,
 	ctx = nonNilContext(ctx)
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
-	node, _, err := root.require(ctx, nodePath)
+	node, err := root.requireNode(ctx, nodePath)
 	if err != nil {
 		return nil, err
 	}
@@ -187,15 +190,18 @@ func (root *TxnRoot) NodeProps(ctx context.Context, nodePath string) (svn.Props,
 	return node.properties.Clone(), nil
 }
 
-// DirEntries lists immediate children in name order.
+// DirEntries lists immediate children in name order, including each entry's
+// committed or mutable transaction node-revision ID (matching Root.DirEntries
+// and subversion/libsvn_fs_fs/tree.c:fs_dir_entries).
 func (root *TxnRoot) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirEntry, error) {
 	if !root.valid() {
 		return nil, svn.ErrIncorrectParams
 	}
 	ctx = nonNilContext(ctx)
-	root.transaction.mu.Lock()
-	defer root.transaction.mu.Unlock()
-	node, _, err := root.require(ctx, nodePath)
+	t := root.transaction
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	node, err := root.requireNode(ctx, nodePath)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +213,11 @@ func (root *TxnRoot) DirEntries(ctx context.Context, nodePath string) ([]fsapi.D
 	}
 	entries := make([]fsapi.DirEntry, 0, len(node.children))
 	for name, child := range node.children {
-		entries = append(entries, fsapi.DirEntry{Name: name, Kind: child.kind})
+		entries = append(entries, fsapi.DirEntry{
+			Name: name,
+			Kind: child.kind,
+			ID:   t.currentNodeID(child),
+		})
 	}
 	slices.SortFunc(entries, func(left, right fsapi.DirEntry) int { return cmp.Compare(left.Name, right.Name) })
 	return entries, nil
@@ -224,7 +234,7 @@ func (root *TxnRoot) FileLength(ctx context.Context, nodePath string) (int64, er
 	}
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
-	node, _, err := root.require(ctx, nodePath)
+	node, err := root.requireNode(ctx, nodePath)
 	if err != nil {
 		return 0, err
 	}
@@ -249,7 +259,7 @@ func (root *TxnRoot) FileContents(ctx context.Context, nodePath string, writer i
 	ctx = nonNilContext(ctx)
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
-	node, _, err := root.require(ctx, nodePath)
+	node, err := root.requireNode(ctx, nodePath)
 	if err != nil {
 		return err
 	}
@@ -259,20 +269,37 @@ func (root *TxnRoot) FileContents(ctx context.Context, nodePath string, writer i
 	return root.transaction.fileContents(ctx, node, writer)
 }
 
+func acquireTxnChecksumHash(kind svn.ChecksumKind) (hash.Hash, func(), error) {
+	switch kind {
+	case svn.ChecksumMD5:
+		h := acquireRepHash(&repMD5Pool, md5.New)
+		return h, func() { releasePooledMD5(h) }, nil
+	case svn.ChecksumSHA1:
+		h := acquireRepHash(&repSHA1Pool, sha1.New)
+		return h, func() { releasePooledSHA1(h) }, nil
+	case svn.ChecksumFNV1a32:
+		return fnv.New32a(), func() {}, nil
+	default:
+		return nil, func() {}, svn.NewError(svn.ErrBadChecksumKind, kind.String())
+	}
+}
+
 // FileChecksum returns the stored or computed checksum of a file in the
-// transaction without re-reading protorev when MD5/SHA-1 is already recorded.
+// transaction without re-reading protorev or allocating a hasher when MD5/SHA-1
+// is already recorded.
 func (root *TxnRoot) FileChecksum(ctx context.Context, nodePath string, kind svn.ChecksumKind) (*svn.Checksum, error) {
 	if !root.valid() {
 		return nil, svn.ErrIncorrectParams
 	}
 	ctx = nonNilContext(ctx)
-	digest, err := checksumHash(kind)
-	if err != nil {
-		return nil, err
+	switch kind {
+	case svn.ChecksumMD5, svn.ChecksumSHA1, svn.ChecksumFNV1a32:
+	default:
+		return nil, svn.NewError(svn.ErrBadChecksumKind, kind.String())
 	}
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
-	node, _, err := root.require(ctx, nodePath)
+	node, err := root.requireNode(ctx, nodePath)
 	if err != nil {
 		return nil, err
 	}
@@ -298,6 +325,11 @@ func (root *TxnRoot) FileChecksum(ctx context.Context, nodePath string, kind svn
 		sum, parseErr := svn.ParseChecksumHex(kind, hexValue)
 		return &sum, parseErr
 	}
+	digest, releaseDigest, err := acquireTxnChecksumHash(kind)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseDigest()
 	if err := root.transaction.streamNodeForChecksum(ctx, node, rep, digest); err != nil {
 		return nil, err
 	}
@@ -581,7 +613,7 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	t := root.transaction
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	node, _, err := root.require(ctx, nodePath)
+	node, err := root.requireNode(ctx, nodePath)
 	if err != nil {
 		return nil, err
 	}
@@ -616,16 +648,38 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	return h, nil
 }
 
+type deltaBaseStageWriter struct {
+	file  *os.File
+	hash  hash.Hash
+	count int64
+}
+
+func (w *deltaBaseStageWriter) Write(p []byte) (int, error) {
+	n, err := w.file.Write(p)
+	w.count += int64(n)
+	if n > 0 && w.hash != nil {
+		_, _ = w.hash.Write(p[:n])
+	}
+	if err != nil {
+		return n, fmt.Errorf("write staged delta base: %w", err)
+	}
+	return n, nil
+}
+
 // stageDeltaBase materializes a seekable base file only when the file already
 // has content, avoiding temporary source-* file creation on newly added files.
 func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksum *svn.Checksum) (*os.File, int64, error) {
-	var digest hash.Hash
+	var (
+		digest        hash.Hash
+		releaseDigest func()
+	)
 	if checksum != nil {
 		var err error
-		digest, err = checksumHash(checksum.Kind)
+		digest, releaseDigest, err = acquireTxnChecksumHash(checksum.Kind)
 		if err != nil {
 			return nil, 0, svn.ErrChecksumMismatch
 		}
+		defer releaseDigest()
 		if isWildcardTxnChecksum(checksum) {
 			digest = nil
 			checksum = nil
@@ -641,12 +695,9 @@ func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksu
 	if err != nil {
 		return nil, 0, err
 	}
-	var out io.Writer = base
-	if digest != nil {
-		out = io.MultiWriter(base, digest)
-	}
-	counted := &countingWriter{writer: out}
-	if err = t.fileContents(ctx, node, counted); err == nil && digest != nil && checksum != nil && !bytes.Equal(digest.Sum(nil), checksum.Digest) {
+	stage := deltaBaseStageWriter{file: base, hash: digest}
+	var sumBuf [sha1.Size]byte
+	if err = t.fileContents(ctx, node, &stage); err == nil && digest != nil && checksum != nil && !bytes.Equal(digest.Sum(sumBuf[:0]), checksum.Digest) {
 		err = svn.NewError(svn.ErrChecksumMismatch, "base checksum")
 	}
 	if err != nil {
@@ -654,7 +705,7 @@ func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksu
 		_ = removeIfExists(baseName)
 		return nil, 0, err
 	}
-	return base, counted.count, nil
+	return base, stage.count, nil
 }
 
 type txnWindowHandler struct {
@@ -839,6 +890,10 @@ func (root *TxnRoot) findNodeNoStat(ctx context.Context, cleaned string) (*txnNo
 }
 
 func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*txnNode, error) {
+	return root.lookupWithAncestors(ctx, nodePath, true)
+}
+
+func (root *TxnRoot) lookupWithAncestors(ctx context.Context, nodePath string, needAncestors bool) (*txnNode, []*txnNode, error) {
 	if err := root.transaction.checkFresh(); err != nil {
 		return nil, nil, err
 	}
@@ -850,7 +905,10 @@ func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*
 	if cleaned == "/" {
 		return current, nil, nil
 	}
-	ancestors := make([]*txnNode, 0, strings.Count(cleaned, "/"))
+	var ancestors []*txnNode
+	if needAncestors {
+		ancestors = make([]*txnNode, 0, strings.Count(cleaned, "/"))
+	}
 	for name := range strings.SplitSeq(strings.TrimPrefix(cleaned, "/"), "/") {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -861,7 +919,9 @@ func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*
 		if err := current.loadChildren(ctx); err != nil {
 			return nil, nil, err
 		}
-		ancestors = append(ancestors, current)
+		if needAncestors {
+			ancestors = append(ancestors, current)
+		}
 		current = current.children[name]
 		if current == nil {
 			return nil, ancestors, nil
@@ -888,8 +948,16 @@ func (node *txnNode) loadBaseNode(ctx context.Context) error {
 	return nil
 }
 
+func (root *TxnRoot) requireNode(ctx context.Context, nodePath string) (*txnNode, error) {
+	node, _, err := root.lookupWithAncestors(ctx, nodePath, false)
+	if err == nil && node == nil {
+		err = svn.NewError(svn.ErrFSNotFound, nodePath)
+	}
+	return node, err
+}
+
 func (root *TxnRoot) require(ctx context.Context, nodePath string) (*txnNode, []*txnNode, error) {
-	node, ancestors, err := root.lookup(ctx, nodePath)
+	node, ancestors, err := root.lookupWithAncestors(ctx, nodePath, true)
 	if err == nil && node == nil {
 		err = svn.NewError(svn.ErrFSNotFound, nodePath)
 	}
@@ -1032,13 +1100,21 @@ func (root *TxnRoot) recordChange(change fsapi.PathChange) error {
 	return nil
 }
 
+func parentCanonicalPath(p string) string {
+	slash := strings.LastIndexByte(p, '/')
+	if slash <= 0 {
+		return "/"
+	}
+	return p[:slash]
+}
+
 func (root *TxnRoot) putChange(nodePath string, change fsapi.PathChange) {
 	if _, exists := root.transaction.changes[nodePath]; !exists {
 		if root.descendantCounts == nil {
 			root.descendantCounts = make(map[string]int)
 		}
 		for p := nodePath; p != "/" && p != "." && p != ""; {
-			p = path.Dir(p)
+			p = parentCanonicalPath(p)
 			root.descendantCounts[p]++
 		}
 	}
@@ -1051,7 +1127,7 @@ func (root *TxnRoot) removeChange(nodePath string) {
 	}
 	delete(root.transaction.changes, nodePath)
 	for p := nodePath; p != "/" && p != "." && p != ""; {
-		p = path.Dir(p)
+		p = parentCanonicalPath(p)
 		if n := root.descendantCounts[p] - 1; n <= 0 {
 			delete(root.descendantCounts, p)
 		} else {
