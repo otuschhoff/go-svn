@@ -10,11 +10,29 @@ import (
 	"hash"
 	"io"
 	"slices"
-	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+//nolint:gochecknoglobals // process-wide sync.Pools reusing MD5 and SHA-1 hashers across representation reads
+var (
+	repMD5Pool = sync.Pool{
+		New: func() any { return md5.New() },
+	}
+	repSHA1Pool = sync.Pool{
+		New: func() any { return sha1.New() },
+	}
+)
+
+func acquireRepHash(pool *sync.Pool, fallback func() hash.Hash) hash.Hash {
+	if h, ok := pool.Get().(hash.Hash); ok && h != nil {
+		h.Reset()
+		return h
+	}
+	return fallback()
+}
 
 // Like libsvn_fs_fs/cached_data.c: get_contents, pull one window per
 // delta level. Do not materialize each predecessor as a full temporary file.
@@ -150,24 +168,55 @@ func (fs *FS) openStreamTracked(ctx context.Context, h representationHeader, tra
 
 func (r *baseStream) close() {
 	for ; r != nil; r = r.parent {
+		r.releaseHashes()
 		_ = r.header.close()
 	}
 }
 
+func (r *baseStream) releaseHashes() {
+	if r.md != nil {
+		r.md.Reset()
+		repMD5Pool.Put(r.md)
+		r.md = nil
+	}
+	if r.sha != nil {
+		r.sha.Reset()
+		repSHA1Pool.Put(r.sha)
+		r.sha = nil
+	}
+}
+
 func (r *baseStream) verify(rep *Representation) {
-	r.rep, r.md, r.sha = rep, md5.New(), sha1.New()
+	r.releaseHashes()
+	r.rep = rep
+	if rep == nil {
+		return
+	}
+	// Directories, format-8 node properties, and pre-format-4 files omit SHA-1;
+	// allocate/hash only the digests actually stored on the representation.
+	if hasKnownDigest(rep.MD5) {
+		r.md = acquireRepHash(&repMD5Pool, md5.New)
+	}
+	if hasKnownDigest(rep.SHA1) {
+		r.sha = acquireRepHash(&repSHA1Pool, sha1.New)
+	}
 }
 
 func (r *baseStream) record(p []byte) {
 	if r.rep != nil {
 		r.count += int64(len(p))
-		r.md.Write(p)
-		r.sha.Write(p)
+		if r.md != nil {
+			r.md.Write(p)
+		}
+		if r.sha != nil {
+			r.sha.Write(p)
+		}
 	}
 }
 
 func (r *baseStream) finish() error {
 	r.done = true
+	defer r.releaseHashes()
 	if err := r.header.finish(); err != nil {
 		return err
 	}
@@ -191,23 +240,39 @@ func (r *baseStream) checkContent() error {
 	if rep.ExpandedSize >= 0 && r.count != rep.ExpandedSize {
 		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded to %d bytes, want %d", r.count, rep.ExpandedSize))
 	}
-	if hasKnownDigest(rep.MD5) {
+	if r.md != nil {
 		var mdSum [md5.Size]byte
 		var mdHex [md5.Size * 2]byte
 		hex.Encode(mdHex[:], r.md.Sum(mdSum[:0]))
-		if !strings.EqualFold(string(mdHex[:]), rep.MD5) {
+		if !equalLowerHexFold(mdHex[:], rep.MD5) {
 			return svn.NewError(svn.ErrChecksumMismatch, "representation MD5 mismatch")
 		}
 	}
-	if hasKnownDigest(rep.SHA1) {
+	if r.sha != nil {
 		var shaSum [sha1.Size]byte
 		var shaHex [sha1.Size * 2]byte
 		hex.Encode(shaHex[:], r.sha.Sum(shaSum[:0]))
-		if !strings.EqualFold(string(shaHex[:]), rep.SHA1) {
+		if !equalLowerHexFold(shaHex[:], rep.SHA1) {
 			return svn.NewError(svn.ErrChecksumMismatch, "representation SHA1 mismatch")
 		}
 	}
 	return nil
+}
+
+func equalLowerHexFold(lowerHex []byte, want string) bool {
+	if len(lowerHex) != len(want) {
+		return false
+	}
+	for i, b := range lowerHex {
+		w := want[i]
+		if w >= 'A' && w <= 'F' {
+			w += 'a' - 'A'
+		}
+		if b != w {
+			return false
+		}
+	}
+	return true
 }
 
 // NextWindow passes stored instructions through while checking their fulltext.
