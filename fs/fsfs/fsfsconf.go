@@ -288,8 +288,19 @@ func parseCompression(document *config.Document, format int, result *Config) err
 			return svn.NewError(svn.ErrFSCorrupt, "compression and compression-level are mutually exclusive")
 		}
 		level, err := configInt(document, "deltification", "compression-level", defaultZlibLevel, math.MinInt32)
-		result.Compression, result.CompressionLevel = CompressionZlib, int(max(0, min(maxZlibLevel, level)))
-		return err
+		if err != nil {
+			return err
+		}
+		result.Compression = CompressionZlib
+		switch {
+		case level <= 0:
+			result.CompressionLevel = 0
+		case level >= maxZlibLevel:
+			result.CompressionLevel = maxZlibLevel
+		default:
+			result.CompressionLevel = int(level)
+		}
+		return nil
 	}
 	if value == "" {
 		return nil
