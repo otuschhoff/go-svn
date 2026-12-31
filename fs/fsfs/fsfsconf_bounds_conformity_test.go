@@ -2,8 +2,8 @@ package fsfs
 
 import (
 	"errors"
-	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -19,7 +19,7 @@ func TestParseCompressionLevelBoundsAndErrorIsolation(t *testing.T) {
 		rawLevel  string
 		wantLevel int
 	}{
-		{name: "min_int32_clamped_to_zero", rawLevel: fmt.Sprintf("%d", math.MinInt32), wantLevel: 0},
+		{name: "min_int32_clamped_to_zero", rawLevel: strconv.Itoa(math.MinInt32), wantLevel: 0},
 		{name: "negative_one_clamped_to_zero", rawLevel: "-1", wantLevel: 0},
 		{name: "zero", rawLevel: "0", wantLevel: 0},
 		{name: "level_1", rawLevel: "1", wantLevel: 1},
@@ -27,7 +27,7 @@ func TestParseCompressionLevelBoundsAndErrorIsolation(t *testing.T) {
 		{name: "level_8", rawLevel: "8", wantLevel: 8},
 		{name: "max_zlib_9", rawLevel: "9", wantLevel: 9},
 		{name: "above_max_clamped_to_9", rawLevel: "42", wantLevel: 9},
-		{name: "max_int32_clamped_to_9", rawLevel: fmt.Sprintf("%d", math.MaxInt32), wantLevel: 9},
+		{name: "max_int32_clamped_to_9", rawLevel: strconv.Itoa(math.MaxInt32), wantLevel: 9},
 	}
 
 	for _, tc := range validCases {
@@ -48,8 +48,8 @@ func TestParseCompressionLevelBoundsAndErrorIsolation(t *testing.T) {
 	}
 
 	invalidLevels := []string{
-		fmt.Sprintf("%d", int64(math.MaxInt32)+1),
-		fmt.Sprintf("%d", int64(math.MinInt32)-1),
+		strconv.FormatInt(int64(math.MaxInt32)+1, 10),
+		strconv.FormatInt(int64(math.MinInt32)-1, 10),
 		"9223372036854775807",
 		"-9223372036854775808",
 		"not-an-int",
