@@ -1626,10 +1626,39 @@ func checkExternalDeltaSource(ctx context.Context, source fsapi.Root, sourcePath
 
 var errSourceStreamPanic = errors.New("fsfs: source stream panic")
 
-func pipeFileContents(ctx context.Context, source fsapi.Root, sourcePath string) *io.PipeReader {
+type ctxPipeReader struct {
+	ctxErr func() error
+	pr     *io.PipeReader
+	stop   func() bool
+}
+
+func (r *ctxPipeReader) Read(p []byte) (int, error) {
+	if r.ctxErr != nil {
+		if ctxErr := r.ctxErr(); ctxErr != nil {
+			return 0, ctxErr
+		}
+	}
+	n, err := r.pr.Read(p)
+	if errors.Is(err, io.ErrClosedPipe) && r.ctxErr != nil {
+		if ctxErr := r.ctxErr(); ctxErr != nil {
+			return n, ctxErr
+		}
+	}
+	return n, err
+}
+
+func (r *ctxPipeReader) Close() error {
+	if r.stop != nil {
+		r.stop()
+	}
+	return r.pr.Close()
+}
+
+func pipeFileContents(ctx context.Context, source fsapi.Root, sourcePath string) io.ReadCloser {
 	pr, pw := io.Pipe()
-	// Unblock pw.Write immediately if ctx is canceled before a reader drains pr,
-	// preventing background goroutine leaks on abandoned streams.
+	// pr.CloseWithError closes the pipe's shared done channel, waking both any
+	// blocked pw.Write (with ctx.Err()) and any blocked pr.Read immediately;
+	// ctxPipeReader translates pr.Read's io.ErrClosedPipe back to ctx.Err().
 	stop := context.AfterFunc(ctx, func() {
 		_ = pr.CloseWithError(ctx.Err())
 	})
@@ -1644,7 +1673,7 @@ func pipeFileContents(ctx context.Context, source fsapi.Root, sourcePath string)
 		}()
 		pipeErr = source.FileContents(ctx, sourcePath, pw)
 	}()
-	return pr
+	return &ctxPipeReader{ctxErr: ctx.Err, pr: pr, stop: stop}
 }
 
 type cleanupWindowReader struct {
@@ -1705,7 +1734,7 @@ func (reader *cleanupWindowReader) Close() error {
 	switch s := reader.source.(type) {
 	case *baseStream:
 		s.close()
-	case *io.PipeReader:
+	case io.Closer:
 		_ = s.Close()
 	}
 	reader.source = nil

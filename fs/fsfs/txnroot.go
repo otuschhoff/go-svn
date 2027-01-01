@@ -514,19 +514,13 @@ func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, 
 		if err := node.loadProperties(ctx); err != nil {
 			return err
 		}
-		prevVal, hadPrev := node.properties[name]
+		if value != nil && serializedPropsBytesAfterEdit(node.properties, name, value) > root.transaction.nodePropsByteLimit() {
+			return svn.NewError(svn.ErrIncorrectParams, "node properties exceed maximum size")
+		}
 		if value == nil {
 			delete(node.properties, name)
 		} else {
 			node.properties[name] = bytes.Clone(value)
-		}
-		if serializedPropsBytes(node.properties) > root.transaction.nodePropsByteLimit() {
-			if hadPrev {
-				node.properties[name] = prevVal
-			} else {
-				delete(node.properties, name)
-			}
-			return svn.NewError(svn.ErrIncorrectParams, "node properties exceed maximum size")
 		}
 		node.propsModified = true
 		return root.persist(ctx, ancestors, node, fsapi.ChangeModify, false, name)

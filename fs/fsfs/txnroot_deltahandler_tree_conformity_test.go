@@ -25,6 +25,7 @@ type externalDeltaTestRoot struct {
 	kind       svn.NodeKind
 	checkErr   error
 	payload    []byte
+	blockUntil <-chan struct{}
 	writeDone  chan error
 	writeStart chan struct{}
 }
@@ -39,8 +40,12 @@ func (r *externalDeltaTestRoot) FileContents(_ context.Context, _ string, dst io
 	if r.writeStart != nil {
 		close(r.writeStart)
 	}
+	if r.blockUntil != nil {
+		<-r.blockUntil
+	}
 	// Intentionally ignore ctx here to prove pipeFileContents's AfterFunc
-	// closes pr and unblocks dst.Write even for context-oblivious writers.
+	// closes pr/pw and unblocks both dst.Write and NextWindow even for
+	// context-oblivious external sources.
 	_, err := dst.Write(r.payload)
 	if r.writeDone != nil {
 		r.writeDone <- err
@@ -89,7 +94,7 @@ func (*externalDeltaTestRoot) Mergeinfo(context.Context, string, bool) (map[stri
 }
 
 func TestChangeNodePropBoundsAndLargeOpenTxnParity(t *testing.T) {
-	t.Parallel()
+	// Not parallel: exercises testing.AllocsPerRun to prove oversized values are rejected before cloning.
 	ctx := t.Context()
 
 	repoDir := filepath.Join(t.TempDir(), "nodeprop-bounds")
@@ -116,12 +121,24 @@ func TestChangeNodePropBoundsAndLargeOpenTxnParity(t *testing.T) {
 	if err = tr.ChangeNodeProp(ctx, "/f.txt", "k1", []byte("small-ok")); err != nil {
 		t.Fatalf("ChangeNodeProp(within limit): %v", err)
 	}
-	// Oversized update fails with ErrIncorrectParams and preserves previous value k1="small-ok".
-	if err = tr.ChangeNodeProp(ctx, "/f.txt", "k1", bytes.Repeat([]byte("x"), 200)); !errors.Is(err, svn.ErrIncorrectParams) {
+	// Oversized update fails with ErrIncorrectParams BEFORE cloning value and
+	// preserves previous value k1="small-ok".
+	oversizedSlice := bytes.Repeat([]byte("x"), 1<<20)
+	if err = tr.ChangeNodeProp(ctx, "/f.txt", "k1", oversizedSlice); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Fatalf("ChangeNodeProp(exceeding limit on existing key) = %v, want ErrIncorrectParams", err)
 	}
-	if err = tr.ChangeNodeProp(ctx, "/f.txt", "k2", bytes.Repeat([]byte("y"), 200)); !errors.Is(err, svn.ErrIncorrectParams) {
+	if err = tr.ChangeNodeProp(ctx, "/f.txt", "k2", oversizedSlice); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Fatalf("ChangeNodeProp(exceeding limit on new key) = %v, want ErrIncorrectParams", err)
+	}
+	var beforeMem, afterMem runtime.MemStats
+	runtime.ReadMemStats(&beforeMem)
+	allocs := testing.AllocsPerRun(10, func() {
+		_ = tr.ChangeNodeProp(ctx, "/f.txt", "k1", oversizedSlice)
+	})
+	runtime.ReadMemStats(&afterMem)
+	// 11 runs (1 warmup + 10 measured) with a 1 MiB slice would allocate >11 MiB if cloned.
+	if deltaBytes := afterMem.TotalAlloc - beforeMem.TotalAlloc; deltaBytes >= 256<<10 {
+		t.Fatalf("rejected ChangeNodeProp allocated %d bytes across 11 calls, want < 256 KiB (no value clone); allocs=%.1f", deltaBytes, allocs)
 	}
 	gotProps, err := tr.NodeProps(ctx, "/f.txt")
 	if err != nil || len(gotProps) != 1 || string(gotProps["k1"]) != "small-ok" {
@@ -350,7 +367,50 @@ func verifyExternalGetFileDeltaCheckAndCancel(t *testing.T, fsys *FS) {
 		_ = wr.(io.Closer).Close()
 		t.Fatal("pipeFileContents goroutine remained blocked after ctx cancel")
 	}
+	if _, nwErr := wr.NextWindow(); !errors.Is(nwErr, context.Canceled) {
+		t.Fatalf("NextWindow() after writer-blocked cancel = %v, want context.Canceled", nwErr)
+	}
 	_ = wr.(io.Closer).Close()
+
+	// Also verify when NextWindow() is actively blocked waiting for a stalled
+	// external source and the context deadline expires: NextWindow() wakes via
+	// AfterFunc and returns context.DeadlineExceeded (not io.ErrClosedPipe),
+	// and a subsequent producer Write fails with context.DeadlineExceeded.
+	dCtx, dCancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer dCancel()
+	stalledStart := make(chan struct{})
+	stalledRelease := make(chan struct{})
+	stalledDone := make(chan error, 1)
+	stalledSrc := &externalDeltaTestRoot{
+		kind:       svn.NodeFile,
+		payload:    []byte("late"),
+		blockUntil: stalledRelease,
+		writeStart: stalledStart,
+		writeDone:  stalledDone,
+	}
+	wrStalled, err := r1.GetFileDelta(dCtx, stalledSrc, "/stalled.txt", "/target.txt")
+	if err != nil {
+		close(stalledRelease)
+		t.Fatalf("GetFileDelta(stalledSrc): %v", err)
+	}
+	<-stalledStart
+	nwErr := func() error {
+		_, e := wrStalled.NextWindow()
+		return e
+	}()
+	close(stalledRelease)
+	if !errors.Is(nwErr, context.DeadlineExceeded) {
+		t.Fatalf("NextWindow() on deadline-canceled external source = %v, want context.DeadlineExceeded", nwErr)
+	}
+	select {
+	case prodErr := <-stalledDone:
+		if !errors.Is(prodErr, context.DeadlineExceeded) && !errors.Is(prodErr, io.ErrClosedPipe) {
+			t.Fatalf("stalled producer Write err = %v, want DeadlineExceeded or ErrClosedPipe", prodErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled producer goroutine did not exit after deadline cancellation")
+	}
+	_ = wrStalled.(io.Closer).Close()
 }
 
 func verifySymlinkDBCacheAndUUIDOriginConfinement(t *testing.T) {

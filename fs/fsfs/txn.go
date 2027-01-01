@@ -437,10 +437,24 @@ func maxPostCommitPropsBytes(properties svn.Props) int64 {
 }
 
 func serializedPropsBytes(properties svn.Props) int64 {
+	return serializedPropsBytesAfterEdit(properties, "", nil)
+}
+
+func serializedPropsBytesAfterEdit(properties svn.Props, name string, value []byte) int64 {
 	total := int64(len("END\n"))
 	for k, v := range properties {
+		if name != "" && k == name {
+			continue
+		}
 		// "K <digits>\n<k>\nV <digits>\n<v>\n"
 		entry := hashPairFixedOverhead + decimalDigits(len(k)) + int64(len(k)) + decimalDigits(len(v)) + int64(len(v))
+		if total > math.MaxInt64-entry {
+			return math.MaxInt64
+		}
+		total += entry
+	}
+	if name != "" && value != nil {
+		entry := hashPairFixedOverhead + decimalDigits(len(name)) + int64(len(name)) + decimalDigits(len(value)) + int64(len(value))
 		if total > math.MaxInt64-entry {
 			return math.MaxInt64
 		}
