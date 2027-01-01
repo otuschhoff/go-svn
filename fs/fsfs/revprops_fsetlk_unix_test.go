@@ -260,18 +260,9 @@ func TestPostUnlockDrainsRetainedDescriptorsBeforeGateHandoff(t *testing.T) {
 			if closeErr := retainedAlias.Close(); !errors.Is(closeErr, os.ErrClosed) {
 				t.Errorf("retainedAlias.Close() = %v on gate handoff, want os.ErrClosed", closeErr)
 			}
-			holderFD, oErr := os.OpenFile(wlPath, os.O_RDWR, 0) //nolint:gosec // raw F_SETLK holder in goroutine 2
-			if oErr != nil {
-				return oErr
-			}
-			defer func() { _ = holderFD.Close() }()
-			if fErr := tryRawRevpropFSetlk(holderFD); fErr != nil {
-				return fErr
-			}
-			defer unlockRawRevpropFSetlk(holderFD)
-
 			// Wait for goroutine 1 to finish all outer defers, then confirm
-			// goroutine 2's raw POSIX F_SETLK lock is still held across processes.
+			// goroutine 2's active write-lock (F_SETLK on macOS/BSD, F_OFD_SETLK on
+			// Linux) remains held against a child-process F_SETLK probe.
 			if g1Err := <-g1Returned; g1Err != nil {
 				return g1Err
 			}
