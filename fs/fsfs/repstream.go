@@ -384,12 +384,12 @@ func (r *baseStream) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// wrapDeltaBaseReadErr converts only premature EOF sentinels on a delta base
-// into svn.ErrFSCorrupt ("short delta base") while preserving cancellation,
-// checksum mismatches, existing domain errors, and underlying OS I/O errors.
+// wrapDeltaBaseReadErr converts only bare premature EOF sentinels on a delta
+// base into svn.ErrFSCorrupt ("short delta base") while preserving wrapped
+// domain errors (such as ErrSvndiffUnexpectedEnd), cancellation, checksum
+// mismatches, and underlying OS I/O errors.
 func wrapDeltaBaseReadErr(err error) error {
-	if (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) &&
-		!errors.Is(err, svn.ErrFSCorrupt) && !errors.Is(err, svn.ErrChecksumMismatch) {
+	if err == io.EOF || err == io.ErrUnexpectedEOF { //nolint:errorlint // bare sentinel match preserves wrapped domain errors
 		return svn.Wrap(svn.ErrFSCorrupt, "short delta base", err)
 	}
 	return err

@@ -171,6 +171,22 @@ func TestNodeRevisionCausalityAndCopiedFromConformity(t *testing.T) {
 	if _, err = tx2.Commit(ctx, nil, false); err != nil {
 		t.Fatalf("Commit(r2): %v", err)
 	}
+
+	// Commit an unrelated r3 so /copy.txt@r3 still resolves to the r2 noderev.
+	tx3, err := fsys.BeginTxn(ctx, 2)
+	if err != nil {
+		t.Fatalf("BeginTxn(r3): %v", err)
+	}
+	tr3, err := tx3.Root(ctx)
+	if err != nil {
+		t.Fatalf("Root(r3): %v", err)
+	}
+	if err = tr3.MakeFile(ctx, "/unrelated.txt"); err != nil {
+		t.Fatalf("MakeFile(r3): %v", err)
+	}
+	if _, err = tx3.Commit(ctx, nil, false); err != nil {
+		t.Fatalf("Commit(r3): %v", err)
+	}
 	testutil.Close(t, fsys)
 
 	// Patch "copyfrom: 1 /orig.txt" -> "copyfrom: 2 /orig.txt" (same byte length).
@@ -192,12 +208,14 @@ func TestNodeRevisionCausalityAndCopiedFromConformity(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() { testutil.Close(t, reopened) })
-	r2Root, err := reopened.RevisionRoot(ctx, 2)
-	if err != nil {
-		t.Fatalf("RevisionRoot(2): %v", err)
-	}
-	if _, _, cpErr := r2Root.(*Root).CopiedFrom(ctx, "/copy.txt"); !errors.Is(cpErr, svn.ErrFSCorrupt) {
-		t.Fatalf("CopiedFrom(self-copy r2) = %v, want ErrFSCorrupt", cpErr)
+	for _, snapRev := range []svn.Revnum{2, 3} {
+		snapRoot, rErr := reopened.RevisionRoot(ctx, snapRev)
+		if rErr != nil {
+			t.Fatalf("RevisionRoot(%d): %v", snapRev, rErr)
+		}
+		if _, _, cpErr := snapRoot.(*Root).CopiedFrom(ctx, "/copy.txt"); !errors.Is(cpErr, svn.ErrFSCorrupt) {
+			t.Fatalf("CopiedFrom(self-copy r2 via snapshot r%d) = %v, want ErrFSCorrupt", snapRev, cpErr)
+		}
 	}
 }
 
@@ -249,6 +267,7 @@ func TestBaseStreamBoundsCancelPreservationAndHeaderAtIOErrors(t *testing.T) {
 	}{
 		{"eof-is-short-base", io.EOF, svn.ErrFSCorrupt, true},
 		{"unexpected-eof-is-short-base", io.ErrUnexpectedEOF, svn.ErrFSCorrupt, true},
+		{"svndiff-unexpected-end-preserved", svn.Wrap(svn.ErrSvndiffUnexpectedEnd, "truncated svndiff", io.ErrUnexpectedEOF), svn.ErrSvndiffUnexpectedEnd, false},
 		{"canceled-preserved", context.Canceled, context.Canceled, false},
 		{"deadline-preserved", context.DeadlineExceeded, context.DeadlineExceeded, false},
 		{"checksum-mismatch-preserved", svn.NewError(svn.ErrChecksumMismatch, "base MD5 mismatch"), svn.ErrChecksumMismatch, false},
@@ -276,6 +295,23 @@ func TestBaseStreamBoundsCancelPreservationAndHeaderAtIOErrors(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	// Real truncated svndiff parent stream preserves ErrSvndiffUnexpectedEnd as svn.ErrorCode.
+	truncDec, err := delta.NewDecoder(bytes.NewReader([]byte{'S', 'V', 'N', 0, 0x81}))
+	if err != nil {
+		t.Fatalf("NewDecoder(truncated svndiff): %v", err)
+	}
+	truncParent := &baseStream{
+		ctx:     ctx,
+		header:  representationHeader{close: func() error { return nil }, finish: func() error { return nil }},
+		windows: truncDec,
+		limit:   -1,
+	}
+	truncChild := &baseStream{ctx: ctx, parent: truncParent, limit: -1}
+	truncErr := truncChild.readSource(&delta.Window{SourceOffset: 0, SourceLength: 4, TargetLength: 4})
+	if code, ok := svn.ErrorCode(truncErr); !ok || code != svn.ErrSvndiffUnexpectedEnd || errors.Is(truncErr, svn.ErrFSCorrupt) {
+		t.Fatalf("readSource(truncated delta parent) = %v (code=%v, ok=%v), want ErrSvndiffUnexpectedEnd without ErrFSCorrupt", truncErr, code, ok)
 	}
 
 	// 4. headerAt preserves underlying OS / closed-descriptor errors instead of
