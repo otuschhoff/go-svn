@@ -12,7 +12,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -464,26 +463,21 @@ func (root *Root) readChangedPaths(ctx context.Context) (map[string]fsapi.PathCh
 	}
 	defer func() { _ = file.close() }()
 	if root.filesystem.format.Addressing == AddressingLogical {
-		offset, err := file.itemOffset(ctx, root.revision, logicalChangesItem)
-		if err != nil {
-			return nil, err
+		offset, itemErr := file.itemOffset(ctx, root.revision, logicalChangesItem)
+		if itemErr != nil {
+			return nil, itemErr
 		}
-		return scanChanges(ctx, io.NewSectionReader(file.reader, offset, file.index.footer.l2pOffset-offset))
+		endOffset := file.index.footer.l2pOffset
+		if offset < 0 || offset >= endOffset {
+			return nil, corruptIndex("invalid changed paths offset")
+		}
+		return scanChanges(ctx, io.NewSectionReader(file.reader, offset, endOffset-offset))
 	}
-	_, offset, trailerErr := file.physicalTrailer(ctx)
+	_, offset, trailerOffset, trailerErr := file.physicalTrailerBounds(ctx)
 	if trailerErr != nil {
 		return nil, trailerErr
 	}
-	remaining, readErr := file.readRange(ctx, offset, file.end)
-	if readErr != nil {
-		return nil, readErr
-	}
-	trimmed := bytes.TrimSuffix(remaining, []byte("\n"))
-	end := bytes.LastIndexByte(trimmed, '\n')
-	if end < 0 {
-		return nil, svn.NewError(svn.ErrFSCorrupt, "invalid changed paths range")
-	}
-	return readChanges(ctx, trimmed[:end], nil)
+	return scanChanges(ctx, io.NewSectionReader(file.reader, offset, trailerOffset-offset))
 }
 
 // NodeCreatedRevision returns the revision that created the current node version.
@@ -595,7 +589,7 @@ func (root *Root) resolveLegacyNodeOrigin(ctx context.Context, cleaned string, n
 	if hasShard {
 		originsDir = filepath.Join(root.filesystem.path, "db", "node-origins")
 		shardPath = filepath.Join(originsDir, shardName)
-		cachedOrigin, found, diskErr := readLegacyNodeOriginOnDisk(originsDir, shardName, canonicalKey, node.ID)
+		cachedOrigin, found, diskErr := readLegacyNodeOriginOnDiskWithCtx(ctx.Done(), ctx.Err, originsDir, shardName, canonicalKey, node.ID)
 		if diskErr != nil || found {
 			return cachedOrigin, diskErr
 		}
@@ -613,20 +607,27 @@ func (root *Root) resolveLegacyNodeOrigin(ctx context.Context, cleaned string, n
 }
 
 func readLegacyNodeOriginOnDisk(originsDir, shardName, canonicalKey string, current ID) (svn.Revnum, bool, error) {
-	originRev, found, err := readNodeOriginFromFile(filepath.Join(originsDir, shardName), canonicalKey, current)
+	return readLegacyNodeOriginOnDiskWithCtx(nil, nil, originsDir, shardName, canonicalKey, current)
+}
+
+func readLegacyNodeOriginOnDiskWithCtx(done <-chan struct{}, ctxErr func() error, originsDir, shardName, canonicalKey string, current ID) (svn.Revnum, bool, error) {
+	originRev, found, err := readNodeOriginFromFile(done, ctxErr, filepath.Join(originsDir, shardName), canonicalKey, current)
 	if err != nil || found || len(canonicalKey) != 1 || canonicalKey == shardName {
 		return originRev, found, err
 	}
-	return readNodeOriginFromFile(filepath.Join(originsDir, canonicalKey), canonicalKey, current)
+	return readNodeOriginFromFile(done, ctxErr, filepath.Join(originsDir, canonicalKey), canonicalKey, current)
 }
 
 func openNodeOriginInDBRoot(dbRoot *os.Root, relShard string, retries int) (*os.File, bool, error) {
-	f, openErr := dbRoot.OpenFile(relShard, openRevFileFlags, 0)
+	f, openErr := openNoFollowInRoot(dbRoot, relShard, os.O_RDONLY)
 	if openErr == nil {
 		return f, false, nil
 	}
 	if errors.Is(openErr, os.ErrNotExist) {
 		return nil, false, nil
+	}
+	if errors.Is(openErr, svn.ErrFSCorrupt) {
+		return nil, false, svn.NewError(svn.ErrFSCorrupt, "node-origins file is not a regular file")
 	}
 	if st, stErr := dbRoot.Lstat(relShard); stErr == nil && !st.Mode().IsRegular() {
 		return nil, false, svn.NewError(svn.ErrFSCorrupt, "node-origins file is not a regular file")
@@ -637,21 +638,32 @@ func openNodeOriginInDBRoot(dbRoot *os.Root, relShard string, retries int) (*os.
 	return nil, false, fmt.Errorf("open node-origins %q: %w", relShard, openErr)
 }
 
-func readNodeOriginBytesFromRoot(dbRoot *os.Root, relShard, label string) ([]byte, error) {
+func openNodeOriginWithRetryInRoot(done <-chan struct{}, ctxErr func() error, dbRoot *os.Root, relShard string) (*os.File, error) {
 	delay := time.Millisecond
-	var (
-		f   *os.File
-		err error
-	)
-	for retries := 0; ; retries++ {
-		var retry bool
-		f, retry, err = openNodeOriginInDBRoot(dbRoot, relShard, retries)
-		if !retry {
-			break
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
 		}
-		time.Sleep(delay)
-		delay = min(2*delay, winMetadataMaxDelay)
+	}()
+	for retries := 0; ; retries++ {
+		if ctxErr != nil {
+			if cErr := ctxErr(); cErr != nil {
+				return nil, cErr
+			}
+		}
+		f, retry, err := openNodeOriginInDBRoot(dbRoot, relShard, retries)
+		if !retry {
+			return f, err
+		}
+		if sleepErr := sleepMetadataRetry(done, ctxErr, &timer, &delay); sleepErr != nil {
+			return nil, sleepErr
+		}
 	}
+}
+
+func readNodeOriginBytesFromRoot(done <-chan struct{}, ctxErr func() error, dbRoot *os.Root, relShard, label string) ([]byte, error) {
+	f, err := openNodeOriginWithRetryInRoot(done, ctxErr, dbRoot, relShard)
 	if err != nil || f == nil {
 		return nil, err
 	}
@@ -686,7 +698,7 @@ func readNodeOriginBytesFromRoot(dbRoot *os.Root, relShard, label string) ([]byt
 	return raw, nil
 }
 
-func readNodeOriginBytes(shardPath string) ([]byte, error) {
+func readNodeOriginBytes(done <-chan struct{}, ctxErr func() error, shardPath string) ([]byte, error) {
 	cleanPath := filepath.Clean(shardPath)
 	originsDir := filepath.Dir(cleanPath)
 	dbDir := filepath.Dir(originsDir)
@@ -698,7 +710,7 @@ func readNodeOriginBytes(shardPath string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open repository db root: %w", err)
 	}
-	data, readErr := readNodeOriginBytesFromRoot(dbRoot, relShard, shardPath)
+	data, readErr := readNodeOriginBytesFromRoot(done, ctxErr, dbRoot, relShard, shardPath)
 	_ = dbRoot.Close()
 	return data, readErr
 }
@@ -715,8 +727,8 @@ func parseNodeOriginHash(raw []byte) (svn.Props, error) {
 	return values, nil
 }
 
-func readNodeOriginFromFile(shardPath, canonicalKey string, current ID) (svn.Revnum, bool, error) {
-	raw, err := readNodeOriginBytes(shardPath)
+func readNodeOriginFromFile(done <-chan struct{}, ctxErr func() error, shardPath, canonicalKey string, current ID) (svn.Revnum, bool, error) {
+	raw, err := readNodeOriginBytes(done, ctxErr, shardPath)
 	if err != nil || raw == nil {
 		return svn.InvalidRevnum, false, err
 	}
@@ -741,7 +753,7 @@ func isReadOnlyOriginCacheError(err error) bool {
 
 func (filesystem *FS) persistNodeOriginLocked(ctx context.Context, shardPath, canonicalKey, originIDStr string) error {
 	err := filesystem.withDBLock(ctx, "write-lock", func() error {
-		return persistNodeOriginToFile(shardPath, canonicalKey, originIDStr)
+		return persistNodeOriginWithCtx(ctx.Done(), ctx.Err, shardPath, canonicalKey, originIDStr)
 	})
 	if err != nil && isReadOnlyOriginCacheError(err) {
 		return nil
@@ -754,7 +766,7 @@ func stageNodeOriginTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileIn
 	if err == nil {
 		_, err = tmp.Write(data)
 	}
-	if err == nil && perm != 0 && runtime.GOOS != "windows" {
+	if err == nil && perm != 0 {
 		err = tmp.Chmod(perm)
 	}
 	if err != nil {
@@ -764,7 +776,7 @@ func stageNodeOriginTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileIn
 	return tmpInfo, nil
 }
 
-func publishPinnedNodeOriginInRoot(dbRoot *os.Root, tmpRel, relShard string, tmp *os.File, tmpInfo os.FileInfo, perm os.FileMode) error {
+func publishPinnedNodeOriginInRoot(dbRoot *os.Root, tmpRel, relShard string, tmp *os.File, tmpInfo os.FileInfo) error {
 	const corruptMsg = "staged node-origins file changed during publication"
 	pin, err := preparePinnedForRename(dbRoot, tmpRel, tmp, tmpInfo, corruptMsg)
 	if err != nil {
@@ -786,11 +798,7 @@ func publishPinnedNodeOriginInRoot(dbRoot *os.Root, tmpRel, relShard string, tmp
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return err
 	}
-	closeErr := pin.Close()
-	if closeErr == nil && runtime.GOOS == "windows" && perm != 0 && perm&0o200 == 0 {
-		_, closeErr = setWindowsReadOnlyInRoot(dbRoot, relShard, tmpInfo, true)
-	}
-	if closeErr != nil {
+	if closeErr := pin.Close(); closeErr != nil {
 		return fmt.Errorf("finalize node-origins %s: %w", relShard, closeErr)
 	}
 	return nil
@@ -827,10 +835,14 @@ func writeNodeOriginAtomicInRoot(dbRoot *os.Root, originsName, relShard string, 
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return err
 	}
-	return publishPinnedNodeOriginInRoot(dbRoot, tmpRel, relShard, tmp, tmpInfo, mode)
+	return publishPinnedNodeOriginInRoot(dbRoot, tmpRel, relShard, tmp, tmpInfo)
 }
 
 func persistNodeOriginToFile(shardPath, canonicalKey, originIDStr string) error {
+	return persistNodeOriginWithCtx(nil, nil, shardPath, canonicalKey, originIDStr)
+}
+
+func persistNodeOriginWithCtx(done <-chan struct{}, ctxErr func() error, shardPath, canonicalKey, originIDStr string) error {
 	cleanShard := filepath.Clean(shardPath)
 	originsDir := filepath.Dir(cleanShard)
 	dbDir := filepath.Dir(originsDir)
@@ -850,7 +862,7 @@ func persistNodeOriginToFile(shardPath, canonicalKey, originIDStr string) error 
 		}
 		return fmt.Errorf("create node-origins directory: %w", mkErr)
 	}
-	raw, err := readNodeOriginBytesFromRoot(dbRoot, relShard, shardPath)
+	raw, err := readNodeOriginBytesFromRoot(done, ctxErr, dbRoot, relShard, shardPath)
 	if err != nil {
 		return err
 	}
@@ -969,6 +981,9 @@ func (root *Root) walkClosestCopy(ctx context.Context, cleaned, rawPath string) 
 		return NodeRevision{}, "", svn.InvalidRevnum, err
 	}
 	node := root.root
+	if node.CopyRootRev > root.revision || node.CopyRootRev > node.ID.Revision {
+		return NodeRevision{}, "", svn.InvalidRevnum, svn.NewError(svn.ErrFSCorrupt, "future closest-copy revision")
+	}
 	closestPath := ""
 	closestRevision := svn.InvalidRevnum
 	if node.CopyRootRev > closestRevision && node.CopyRootRev > 0 {
@@ -1014,6 +1029,9 @@ func (root *Root) descendClosestCopy(ctx context.Context, node NodeRevision, cle
 		node, err = root.filesystem.readNode(ctx, entry.id)
 		if err != nil {
 			return NodeRevision{}, "", svn.InvalidRevnum, err
+		}
+		if node.CopyRootRev > root.revision || node.CopyRootRev > node.ID.Revision {
+			return NodeRevision{}, "", svn.InvalidRevnum, svn.NewError(svn.ErrFSCorrupt, "future closest-copy revision")
 		}
 		if node.CopyRootRev >= closestRevision && node.CopyRootRev > 0 {
 			closestPath, closestRevision = node.CopyRootPath, node.CopyRootRev

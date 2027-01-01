@@ -172,6 +172,12 @@ var changesScannerBufPool = sync.Pool{
 }
 
 func wrapChangesScanError(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if _, ok := errors.AsType[*svn.Error](err); ok {
+		return err
+	}
 	if errors.Is(err, bufio.ErrTooLong) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return svn.Wrap(svn.ErrFSCorrupt, "scan changed paths: "+err.Error(), err)
 	}
@@ -186,6 +192,9 @@ func scanChangesWithMaxLine(ctx context.Context, reader io.Reader, maxLineBytes 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if maxLineBytes <= 0 {
+		return nil, svn.ErrIncorrectParams
+	}
 	result := make(map[string]fs.PathChange)
 	bufPtr, ok := changesScannerBufPool.Get().(*[changesScannerInitBuf]byte)
 	if !ok || bufPtr == nil {
@@ -198,6 +207,7 @@ func scanChangesWithMaxLine(ctx context.Context, reader io.Reader, maxLineBytes 
 		initBuf = initBuf[:maxLineBytes:maxLineBytes]
 	}
 	scanner.Buffer(initBuf, maxLineBytes)
+	terminated := false
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -206,8 +216,9 @@ func scanChangesWithMaxLine(ctx context.Context, reader io.Reader, maxLineBytes 
 			return nil, wrapChangesScanError(scanErr)
 		}
 		lineBytes := scanner.Bytes()
-		// low_level.c:313: a blank first line terminates the changes item.
+		// low_level.c:313: a blank first line terminates a committed changes item.
 		if len(lineBytes) == 0 {
+			terminated = true
 			break
 		}
 		_, change, err := readChangeBytes(scanner, lineBytes, false)
@@ -222,6 +233,9 @@ func scanChangesWithMaxLine(ctx context.Context, reader io.Reader, maxLineBytes 
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, wrapChangesScanError(err)
+	}
+	if !terminated {
+		return nil, svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.Error()+": unterminated changed paths list")
 	}
 	return result, nil
 }

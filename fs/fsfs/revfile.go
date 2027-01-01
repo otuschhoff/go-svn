@@ -771,31 +771,48 @@ func parsePackManifestOffsets(manifest []byte, shardSize int64) ([]int64, error)
 }
 
 func (file *revisionFile) physicalTrailer(ctx context.Context) (int64, int64, error) {
-	if file.start < 0 || file.end < file.start {
-		return 0, 0, corruptIndex("invalid physical revision range")
+	root, changes, _, err := file.physicalTrailerBounds(ctx)
+	return root, changes, err
+}
+
+// physicalTrailerBounds parses the final "<root-offset> <changes-offset>\n"
+// line of a physical-addressed revision (matching Apache Subversion 1.15.0
+// libsvn_fs_fs/low_level.c:svn_fs_fs__parse_revision_trailer), requiring a
+// trailing '\n' and bounding both offsets strictly before the trailer line.
+func (file *revisionFile) physicalTrailerBounds(ctx context.Context) (int64, int64, int64, error) {
+	if file.start < 0 || file.end <= file.start {
+		return 0, 0, 0, corruptIndex("invalid physical revision range")
 	}
-	data, err := file.readRange(ctx, max(file.start, file.end-physicalTrailerTailBytes), file.end)
+	readStart := max(file.start, file.end-physicalTrailerTailBytes)
+	data, err := file.readRange(ctx, readStart, file.end)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
-	data = bytes.TrimSuffix(data, []byte("\n"))
-	lineStart := bytes.LastIndexByte(data, '\n') + 1
-	first, rest := nextASCIIField(data[lineStart:])
-	second, rest := nextASCIIField(rest)
-	extra, _ := nextASCIIField(rest)
-	if len(first) == 0 || len(second) == 0 || len(extra) != 0 {
-		return 0, 0, corruptIndex("invalid physical revision trailer")
+	if len(data) == 0 || data[len(data)-1] != '\n' {
+		return 0, 0, 0, corruptIndex("revision file lacks trailing newline")
 	}
-	span := file.end - file.start
+	withoutFinalLF := data[:len(data)-1]
+	prevNL := bytes.LastIndexByte(withoutFinalLF, '\n')
+	if prevNL < 0 && readStart == file.start {
+		return 0, 0, 0, corruptIndex("invalid physical revision trailer")
+	}
+	lineStart := prevNL + 1
+	trailerLine := bytes.TrimSuffix(withoutFinalLF[lineStart:], []byte{'\r'})
+	first, second, ok := bytes.Cut(trailerLine, []byte{' '})
+	if !ok {
+		return 0, 0, 0, corruptIndex("invalid physical revision trailer")
+	}
+	trailerOffset := readStart + int64(lineStart)
+	maxRelOffset := trailerOffset - file.start
 	root, ok := parseNonNegInt64(first)
-	if !ok || root > span {
-		return 0, 0, corruptIndex("invalid root offset")
+	if !ok || root >= maxRelOffset {
+		return 0, 0, 0, corruptIndex("invalid root offset")
 	}
 	changes, ok := parseNonNegInt64(second)
-	if !ok || changes > span {
-		return 0, 0, corruptIndex("invalid changes offset")
+	if !ok || changes >= maxRelOffset {
+		return 0, 0, 0, corruptIndex("invalid changes offset")
 	}
-	return file.start + root, file.start + changes, nil
+	return file.start + root, file.start + changes, trailerOffset, nil
 }
 
 func readFooter(reader io.ReaderAt, size int64) (logicalFooter, error) {
@@ -1052,6 +1069,9 @@ func checkMD5(ctx context.Context, reader io.Reader, want, name string) error {
 			return err
 		}
 		n, readErr := reader.Read(buf)
+		if n < 0 || n > len(buf) {
+			return errInvalidReaderCount
+		}
 		if n > 0 {
 			_, _ = digest.Write(buf[:n])
 		}
