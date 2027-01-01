@@ -149,8 +149,12 @@ func openDBRootFileOnce(filesystem *FS, rel string, flag int, retries int) (*os.
 	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
 		return nil, nil, false, errNotRegularMetadataFile
 	}
-	f, openErr := dbRoot.OpenFile(rel, (flag&^(os.O_CREATE|os.O_TRUNC))|openRevFileFlags, 0)
+	accessMode := flag & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR | os.O_APPEND)
+	f, openErr := openNoFollowInRoot(dbRoot, rel, accessMode)
 	if openErr != nil {
+		if errors.Is(openErr, svn.ErrFSCorrupt) {
+			return nil, nil, false, errNotRegularMetadataFile
+		}
 		if shouldRetryConfinedOpen(openErr, retries) {
 			return nil, nil, true, nil
 		}
@@ -168,19 +172,35 @@ func openDBRootFileOnce(filesystem *FS, rel string, flag int, retries int) (*os.
 }
 
 func openDBRootFileNonBlock(filesystem *FS, rel string, flag int) (*os.File, os.FileInfo, error) {
+	return openDBRootFileWithRetry(nil, nil, filesystem, rel, flag)
+}
+
+func openDBRootFileWithRetry(done <-chan struct{}, ctxErr func() error, filesystem *FS, rel string, flag int) (*os.File, os.FileInfo, error) {
 	delay := time.Millisecond
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for retries := 0; ; retries++ {
+		if ctxErr != nil {
+			if cErr := ctxErr(); cErr != nil {
+				return nil, nil, cErr
+			}
+		}
 		f, info, retry, err := openDBRootFileOnce(filesystem, rel, flag, retries)
 		if !retry {
 			return f, info, err
 		}
-		time.Sleep(delay)
-		delay = min(2*delay, winMetadataMaxDelay)
+		if sleepErr := sleepMetadataRetry(done, ctxErr, &timer, &delay); sleepErr != nil {
+			return nil, nil, sleepErr
+		}
 	}
 }
 
-func (filesystem *FS) readDBSmallMetadata(rel string) ([]byte, error) {
-	f, info, err := openDBRootFileNonBlock(filesystem, rel, os.O_RDONLY)
+func (filesystem *FS) readDBSmallMetadata(done <-chan struct{}, ctxErr func() error, rel string) ([]byte, error) {
+	f, info, err := openDBRootFileWithRetry(done, ctxErr, filesystem, rel, os.O_RDONLY)
 	if err != nil {
 		if errors.Is(err, errNotRegularMetadataFile) {
 			return nil, svn.NewError(svn.ErrFSCorrupt, rel+" is not a regular file")
@@ -208,9 +228,9 @@ func (filesystem *FS) readDBSmallMetadata(rel string) ([]byte, error) {
 func (filesystem *FS) beginSequencedTxn(ctx context.Context, base svn.Revnum) (*Transaction, error) {
 	var transaction *Transaction
 	err := filesystem.withDBLock(ctx, "txn-current-lock", func() error {
-		data, readErr := filesystem.readDBSmallMetadata("txn-current")
+		data, readErr := filesystem.readDBSmallMetadata(ctx.Done(), ctx.Err, "txn-current")
 		if readErr != nil {
-			if errors.Is(readErr, svn.ErrFSCorrupt) {
+			if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) || errors.Is(readErr, svn.ErrFSCorrupt) {
 				return readErr
 			}
 			return fmt.Errorf("read txn-current: %w", readErr)
@@ -350,8 +370,11 @@ func (transaction *Transaction) readPropertiesUnlocked(ctx context.Context) (svn
 		return nil, err
 	}
 	limit := transaction.propsByteLimit()
-	file, info, err := openDBRootFileNonBlock(transaction.filesystem, transaction.txnFileRelative("props"), os.O_RDONLY)
+	file, info, err := openDBRootFileWithRetry(ctx.Done(), ctx.Err, transaction.filesystem, transaction.txnFileRelative("props"), os.O_RDONLY)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		if errors.Is(err, errNotRegularMetadataFile) {
 			return nil, svn.NewError(svn.ErrFSCorrupt, "txn props is not a regular file")
 		}
@@ -919,9 +942,9 @@ func stageDBTemp(tmp *os.File, tmpRel string, data []byte, dstInfo os.FileInfo, 
 }
 
 func openPinHandleInRoot(root *os.Root, rel string, expectedInfo os.FileInfo, corruptMsg string) (*os.File, error) {
-	pin, err := root.OpenFile(rel, os.O_RDONLY|openRevFileFlags, 0)
+	pin, err := openNoFollowInRoot(root, rel, os.O_RDONLY)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, svn.ErrFSCorrupt) {
 			return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
 		}
 		return nil, fmt.Errorf("pin %s: %w", rel, err)

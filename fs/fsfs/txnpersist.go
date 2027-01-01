@@ -517,9 +517,13 @@ func openExistingTxnHandleInRoot(dbRoot *os.Root, rel string, lstatInfo os.FileI
 	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
 		return nil, svn.NewError(svn.ErrFSCorrupt, "transaction file "+rel+" is not a regular file")
 	}
-	f, err := dbRoot.OpenFile(rel, baseFlag, txnFileMode)
+	mode := baseFlag & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR | os.O_APPEND)
+	f, err := openNoFollowInRoot(dbRoot, rel, mode)
 	if err != nil {
-		return nil, err //nolint:wrapcheck // callers wrap with transaction file role
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return nil, svn.NewError(svn.ErrFSCorrupt, "transaction file "+rel+" is not a regular file")
+		}
+		return nil, err
 	}
 	info, statErr := statRegularMetadataHandle(f)
 	if statErr != nil {

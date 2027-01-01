@@ -125,6 +125,9 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 		if err != nil {
 			return err
 		}
+		if !youngest.IsValid() || youngest == math.MaxInt64 {
+			return svn.NewError(svn.ErrFSCorrupt, "revision number overflow")
+		}
 		if youngest != transaction.base {
 			if err = transaction.mergeYoungest(ctx, youngest); err != nil {
 				return err
@@ -133,6 +136,9 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 		locked, err := transaction.commitLocks(ctx, lockTokens)
 		if err != nil {
 			return err
+		}
+		if int64(len(transaction.entries)) > math.MaxInt64-protoFirstDynamicItem {
+			return svn.NewError(svn.ErrFSCorrupt, "logical item number overflow")
 		}
 		builder := &commitBuilder{
 			transaction: transaction, revision: youngest + 1, nextItem: protoFirstDynamicItem + int64(len(transaction.entries)),
@@ -299,8 +305,11 @@ func (transaction *Transaction) verifyStagedRevision(ctx context.Context, revRel
 	if !transaction.filesystem.config.VerifyBeforeCommit || transaction.filesystem.format.Addressing != AddressingLogical {
 		return nil
 	}
-	f, info, err := openDBRootFileNonBlock(transaction.filesystem, revRel, os.O_RDONLY)
+	f, info, err := openDBRootFileWithRetry(ctx.Done(), ctx.Err, transaction.filesystem, revRel, os.O_RDONLY)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		if errors.Is(err, errNotRegularMetadataFile) {
 			return svn.NewError(svn.ErrFSCorrupt, "staged revision is not a regular file")
 		}
@@ -344,26 +353,53 @@ func (transaction *Transaction) finishCommit(currentPath string, locked map[stri
 }
 
 func (filesystem *FS) releaseCommittedLocks(locked map[string]*svn.Lock) {
-	perm := filesystem.lockReferencePerm()
+	dbRoot, err := filesystem.openOptionalDBRoot()
+	if err != nil || dbRoot == nil {
+		return
+	}
+	defer func() { _ = dbRoot.Close() }()
+	perm := lockReferencePermInRoot(dbRoot)
 	dirty := make(map[string][]string)
 	for _, nodePath := range slices.Sorted(maps.Keys(locked)) {
 		digest := lockDigest(nodePath)
-		filePath := filesystem.lockPath(digest)
-		_, children, readErr := readLockFile(filePath)
+		relPath := lockRelPath(digest)
+		label := filesystem.lockPathFromRel(relPath)
+		_, children, readErr := readLockFileInRoot(nil, nil, dbRoot, relPath, label)
 		if readErr != nil {
 			continue
 		}
 		var cleanErr error
 		if len(children) > 0 {
-			cleanErr = writeLockFile(filePath, svn.Props{"children": formatLockChildrenSlice(children)}, perm)
+			cleanErr = writeLockFileInRoot(dbRoot, relPath, label, svn.Props{"children": formatLockChildrenSlice(children)}, perm)
 		} else {
-			cleanErr = removeLockFile(filePath)
+			cleanErr = removeLockFileInRoot(dbRoot, relPath)
 		}
 		if cleanErr == nil {
 			scheduleLockAncestors(dirty, nodePath, digest)
 		}
 	}
-	_ = filesystem.applyLockIndexUpdates(dirty, false, perm)
+	_ = filesystem.applyLockIndexUpdatesInRoot(nil, nil, dbRoot, dirty, false, perm)
+}
+
+func (filesystem *FS) statPreviousRevPerm(ref string) (os.FileMode, error) {
+	dbDir := filepath.Join(filesystem.path, "db")
+	relRef, err := filepath.Rel(dbDir, ref)
+	if err != nil {
+		return 0, fmt.Errorf("resolve previous revision path: %w", err)
+	}
+	dbRoot, err := filesystem.openDBRoot()
+	if err != nil {
+		return 0, err
+	}
+	info, statErr := dbRoot.Stat(relRef)
+	_ = dbRoot.Close()
+	if statErr != nil {
+		return 0, fmt.Errorf("stat previous revision: %w", statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return 0, svn.NewError(svn.ErrFSCorrupt, "previous revision is not a regular file")
+	}
+	return info.Mode().Perm(), nil
 }
 
 // transaction.c: write_final_rev. Append only metadata and publish the
@@ -374,9 +410,9 @@ func (transaction *Transaction) finalize(ctx context.Context, destRel string, su
 	if err != nil {
 		return err
 	}
-	perms, err := os.Stat(ref)
+	prevPerm, err := transaction.filesystem.statPreviousRevPerm(ref)
 	if err != nil {
-		return fmt.Errorf("stat previous revision: %w", err)
+		return err
 	}
 	protoRel := transaction.protoRelative()
 	f, info, err := transaction.openProtorevWritable(os.O_WRONLY | os.O_APPEND)
@@ -389,14 +425,14 @@ func (transaction *Transaction) finalize(ctx context.Context, destRel string, su
 	if err = transaction.prepareProto(f, info.Size()); err != nil {
 		return closeProto(f, err)
 	}
-	if err = transaction.writeAndSyncProtoSuffix(f, suffix, perms.Mode().Perm()); err != nil {
+	if err = transaction.writeAndSyncProtoSuffix(f, suffix, prevPerm); err != nil {
 		rollbackProtorevDescriptor(f, info, transaction.protoSize)
 		return closeProto(f, err)
 	}
 	if runtime.GOOS != "windows" {
 		return transaction.finalizePinnedPOSIX(f, info, protoRel, destRel)
 	}
-	return transaction.finalizePinnedWindows(f, info, protoRel, destRel, perms.Mode().Perm())
+	return transaction.finalizePinnedWindows(f, info, protoRel, destRel)
 }
 
 func (transaction *Transaction) writeAndSyncProtoSuffix(f *os.File, suffix []byte, targetPerm os.FileMode) error {
@@ -407,10 +443,8 @@ func (transaction *Transaction) writeAndSyncProtoSuffix(f *os.File, suffix []byt
 	if _, err := f.Write(suffix); err != nil {
 		return fmt.Errorf("append revision metadata: %w", err)
 	}
-	if runtime.GOOS != "windows" {
-		if err := f.Chmod(targetPerm); err != nil {
-			return fmt.Errorf("set revision permissions: %w", err)
-		}
+	if err := f.Chmod(targetPerm); err != nil {
+		return fmt.Errorf("set revision permissions: %w", err)
 	}
 	return syncFn(f)
 }
@@ -438,7 +472,7 @@ func (transaction *Transaction) finalizePinnedPOSIX(f *os.File, info os.FileInfo
 	return syncDirInDBRoot(dbRoot, filepath.Dir(destRel))
 }
 
-func (transaction *Transaction) finalizePinnedWindows(f *os.File, info os.FileInfo, protoRel, destRel string, targetPerm os.FileMode) error {
+func (transaction *Transaction) finalizePinnedWindows(f *os.File, info os.FileInfo, protoRel, destRel string) error {
 	const corruptMsg = "prototype revision changed during finalization"
 	dbRoot, rootErr := transaction.filesystem.openDBRoot()
 	if rootErr != nil {
@@ -456,32 +490,7 @@ func (transaction *Transaction) finalizePinnedWindows(f *os.File, info os.FileIn
 		transaction.rollbackProtorevDescriptorInRoot(dbRoot, protoRel, info)
 		return err
 	}
-	if err = applyPermOnVerifiedDescriptorInRoot(dbRoot, destRel, info, targetPerm); err != nil {
-		_ = removeInDBRootIfExists(dbRoot, destRel)
-		return err
-	}
 	return syncDirInDBRoot(dbRoot, filepath.Dir(destRel))
-}
-
-func applyPermOnVerifiedDescriptorInRoot(dbRoot *os.Root, rel string, origInfo os.FileInfo, perm os.FileMode) error {
-	df, err := dbRoot.OpenFile(rel, os.O_WRONLY|openRevFileFlags, 0)
-	if err != nil {
-		return fmt.Errorf("open published revision: %w", err)
-	}
-	dfInfo, statErr := df.Stat()
-	if statErr != nil || !dfInfo.Mode().IsRegular() || !os.SameFile(origInfo, dfInfo) {
-		_ = df.Close()
-		return svn.NewError(svn.ErrFSCorrupt, "prototype revision changed during finalization")
-	}
-	chmodErr := df.Chmod(perm)
-	closeErr := df.Close()
-	if chmodErr != nil {
-		return fmt.Errorf("set revision permissions: %w", chmodErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close published revision: %w", closeErr)
-	}
-	return nil
 }
 
 func (transaction *Transaction) publishProtorevInRoot(dbRoot *os.Root, protoRel, destRel string, origInfo os.FileInfo) error {
@@ -508,7 +517,10 @@ func (transaction *Transaction) renameFinalProtorevInRoot(dbRoot *os.Root, proto
 }
 
 func (transaction *Transaction) rollbackProtorevDescriptorInRoot(dbRoot *os.Root, protoRel string, origInfo os.FileInfo) {
-	rf, oErr := dbRoot.OpenFile(protoRel, os.O_WRONLY|openRevFileFlags, 0)
+	if origInfo != nil && origInfo.Mode().Perm()&0o200 != 0 {
+		_, _ = setWindowsReadOnlyInRoot(dbRoot, protoRel, origInfo, false)
+	}
+	rf, oErr := openNoFollowInRoot(dbRoot, protoRel, os.O_WRONLY)
 	if oErr != nil {
 		return
 	}

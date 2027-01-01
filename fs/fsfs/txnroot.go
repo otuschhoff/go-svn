@@ -1065,6 +1065,13 @@ func (node *txnNode) immutableChild(name string, entry directoryEntry) *txnNode 
 	return n
 }
 
+func (node *txnNode) resolveCopyRoot(ctx context.Context, fallback *FS) (*Root, error) {
+	if node.base != nil {
+		return node.base.ancestorRoot(ctx, node.baseNode.CopyRootRev)
+	}
+	return fallback.revisionRoot(ctx, node.baseNode.CopyRootRev)
+}
+
 // libsvn_fs_fs/tree.c:720-795,1205-1250. Compare IDs before cloning
 // ancestors, but reserve new IDs in parent-to-child order.
 func (t *Transaction) assignCopyIDs(ctx context.Context, nodes []*txnNode) error {
@@ -1078,7 +1085,7 @@ func (t *Transaction) assignCopyIDs(ctx context.Context, nodes []*txnNode) error
 	base := &child.baseNode
 	branch := child.copyFromRev.IsValid()
 	if !branch && !child.newNode {
-		root, err := t.filesystem.revisionRoot(ctx, base.CopyRootRev)
+		root, err := child.resolveCopyRoot(ctx, t.filesystem)
 		if err != nil {
 			return err
 		}

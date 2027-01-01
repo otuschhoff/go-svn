@@ -87,9 +87,12 @@ func isLowerBase36(s string) bool {
 	return true
 }
 
-func (t *Transaction) readTxnFile(op, rel string, limit int64) ([]byte, error) {
-	f, err := t.openDBRelative(rel)
+func (t *Transaction) readTxnFile(done <-chan struct{}, ctxErr func() error, op, rel string, limit int64) ([]byte, error) {
+	f, err := t.openDBRelativeWithCtx(done, ctxErr, rel)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		if errors.Is(err, errNotRegularMetadataFile) {
 			return nil, corruptIndex("transaction metadata file is not a regular file")
 		}
@@ -184,15 +187,27 @@ func (t *Transaction) statDBRelative(rel string) (os.FileInfo, error) {
 	return info, nil
 }
 
-func (t *Transaction) openDBRelative(rel string) (*os.File, error) {
+func (t *Transaction) openDBRelativeWithCtx(done <-chan struct{}, ctxErr func() error, rel string) (*os.File, error) {
 	delay := time.Millisecond
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for retries := 0; ; retries++ {
+		if ctxErr != nil {
+			if cErr := ctxErr(); cErr != nil {
+				return nil, cErr
+			}
+		}
 		f, retry, err := t.openDBRelativeOnce(rel, retries)
 		if !retry {
 			return f, err
 		}
-		time.Sleep(delay)
-		delay = min(2*delay, winMetadataMaxDelay)
+		if sleepErr := sleepMetadataRetry(done, ctxErr, &timer, &delay); sleepErr != nil {
+			return nil, sleepErr
+		}
 	}
 }
 
@@ -201,10 +216,14 @@ func (t *Transaction) openDBRelativeOnce(rel string, retries int) (*os.File, boo
 	if err != nil {
 		return nil, false, fmt.Errorf("open repository db root: %w", err)
 	}
-	f, openErr := dbRoot.OpenFile(rel, openRevFileFlags, 0)
+	f, openErr := openNoFollowInRoot(dbRoot, rel, os.O_RDONLY)
 	if openErr == nil {
 		_ = dbRoot.Close()
 		return f, false, nil
+	}
+	if errors.Is(openErr, svn.ErrFSCorrupt) {
+		_ = dbRoot.Close()
+		return nil, false, errNotRegularMetadataFile
 	}
 	if !errors.Is(openErr, os.ErrNotExist) {
 		if st, stErr := dbRoot.Lstat(rel); stErr == nil && st.Mode()&os.ModeSymlink == 0 && !st.Mode().IsRegular() {
@@ -244,7 +263,7 @@ func (t *Transaction) checkFresh() error {
 }
 
 func (t *Transaction) load(ctx context.Context) error {
-	root, err := t.readMutable(ID{Node: "0", Copy: "0", Revision: svn.InvalidRevnum})
+	root, err := t.readMutable(ctx.Done(), ctx.Err, ID{Node: "0", Copy: "0", Revision: svn.InvalidRevnum})
 	if err != nil {
 		return err
 	}
@@ -257,7 +276,7 @@ func (t *Transaction) load(ctx context.Context) error {
 		return err
 	}
 	// transaction.c:1354-1422 reserves node and copy IDs independently.
-	data, err := t.readTxnFile("read next transaction IDs", t.txnFileRelative("next-ids"), maxTxnSmallFileBytes)
+	data, err := t.readTxnFile(ctx.Done(), ctx.Err, "read next transaction IDs", t.txnFileRelative("next-ids"), maxTxnSmallFileBytes)
 	if err != nil {
 		return err
 	}
@@ -276,11 +295,11 @@ func (t *Transaction) load(ctx context.Context) error {
 	}
 	t.persistedNextNode = t.nextNode
 	t.persistedNextCopy = t.nextCopy
-	if err = t.loadIndexes(); err != nil {
+	if err = t.loadIndexesWithCtx(ctx.Done(), ctx.Err); err != nil {
 		return err
 	}
 	t.root = &TxnRoot{transaction: t}
-	data, err = t.readTxnFile("read transaction changes", t.txnFileRelative("changes"), maxTxnChangesBytes)
+	data, err = t.readTxnFile(ctx.Done(), ctx.Err, "read transaction changes", t.txnFileRelative("changes"), maxTxnChangesBytes)
 	if err != nil {
 		return err
 	}
@@ -291,7 +310,7 @@ func (t *Transaction) load(ctx context.Context) error {
 	seen := make(map[ID]bool)
 	var protoFile *os.File
 	if t.protoSize > 0 {
-		protoFile, err = t.openProtorevReadOnly()
+		protoFile, err = t.openProtorevReadOnlyWithCtx(ctx.Done(), ctx.Err)
 		if err != nil {
 			return err
 		}
@@ -303,8 +322,15 @@ func (t *Transaction) load(ctx context.Context) error {
 }
 
 func (t *Transaction) openProtorevReadOnly() (*os.File, error) {
-	f, err := t.openDBRelative(t.protoRelative())
+	return t.openProtorevReadOnlyWithCtx(nil, nil)
+}
+
+func (t *Transaction) openProtorevReadOnlyWithCtx(done <-chan struct{}, ctxErr func() error) (*os.File, error) {
+	f, err := t.openDBRelativeWithCtx(done, ctxErr, t.protoRelative())
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		if errors.Is(err, errNotRegularMetadataFile) {
 			return nil, svn.ErrFSCorrupt
 		}
@@ -329,8 +355,8 @@ func parseNodeID(value, txn string) (ID, error) {
 	return ParseID(value)
 }
 
-func (t *Transaction) readMutable(id ID) (NodeRevision, error) {
-	data, err := t.readTxnFile("read mutable node revision", t.txnFileRelative("node."+id.Node+"."+id.Copy), maxTxnNodeFileBytes)
+func (t *Transaction) readMutable(done <-chan struct{}, ctxErr func() error, id ID) (NodeRevision, error) {
+	data, err := t.readTxnFile(done, ctxErr, "read mutable node revision", t.txnFileRelative("node."+id.Node+"."+id.Copy), maxTxnNodeFileBytes)
 	if err != nil {
 		return NodeRevision{}, err
 	}
@@ -376,7 +402,7 @@ func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest 
 	}
 	n := newTxnNode(base, source, pred)
 	n.kind, n.createdPath, n.dirty = r.Kind, dest, true
-	if err = t.restoreNodeMetadata(n, &r); err != nil {
+	if err = t.restoreNodeMetadataWithCtx(ctx.Done(), ctx.Err, n, &r); err != nil {
 		return nil, err
 	}
 	if n.kind == svn.NodeFile {
@@ -421,6 +447,10 @@ func (t *Transaction) restoreDirText(ctx context.Context, n *txnNode, rep *Repre
 }
 
 func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
+	return t.restoreNodeMetadataWithCtx(nil, nil, n, r)
+}
+
+func (t *Transaction) restoreNodeMetadataWithCtx(done <-chan struct{}, ctxErr func() error, n *txnNode, r *NodeRevision) error {
 	// tree.c:1208-1255: the clone may have its own copy ID even without copyfrom.
 	n.mutableCopy = r.ID.Copy
 	n.baseNode.CopyRootRev, n.baseNode.CopyRootPath = r.CopyRootRev, r.CopyRootPath
@@ -450,7 +480,7 @@ func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 		n.properties = make(svn.Props)
 	}
 	if r.Properties != nil && !r.Properties.Revision.IsValid() {
-		rawProps, err := t.readTxnFile("read transaction node properties", t.nodeRelative(n)+".props", t.nodePropsByteLimit())
+		rawProps, err := t.readTxnFile(done, ctxErr, "read transaction node properties", t.nodeRelative(n)+".props", t.nodePropsByteLimit())
 		if err != nil {
 			return err
 		}
@@ -557,7 +587,7 @@ func validateProtorevRep(protoFile *os.File, offset, repEnd, protoSize int64, re
 }
 
 func (t *Transaction) restoreChildren(ctx context.Context, n *txnNode, state *txnRestoreState, depth int) error {
-	entries, err := t.readChildren(n)
+	entries, err := t.readChildren(ctx.Done(), ctx.Err, n)
 	if err != nil {
 		return err
 	}
@@ -586,20 +616,23 @@ func (t *Transaction) restoreChild(ctx context.Context, parent *txnNode, name st
 	if entry.id.Revision.IsValid() {
 		return parent.immutableChild(name, entry), nil
 	}
-	rev, err := t.readMutable(entry.id)
+	rev, err := t.readMutable(ctx.Done(), ctx.Err, entry.id)
 	if err != nil {
 		return nil, err
 	}
 	return t.restoreNode(ctx, parent.base, path.Join(parent.basePath, name), path.Join(parent.createdPath, name), rev, state, depth)
 }
 
-func (t *Transaction) readChildren(n *txnNode) (_ map[string]directoryEntry, err error) {
+func (t *Transaction) readChildren(done <-chan struct{}, ctxErr func() error, n *txnNode) (_ map[string]directoryEntry, err error) {
 	// Stream directly from the open descriptor rather than imposing a whole-file
 	// byte cap: updateChild appends incremental K/D records without compaction,
 	// so a long add/delete history can exceed maxTxnNodeFileBytes while its live
 	// map stays tiny, and hashfile bounds individual key/value record sizes.
-	f, err := t.openDBRelative(t.nodeRelative(n) + ".children")
+	f, err := t.openDBRelativeWithCtx(done, ctxErr, t.nodeRelative(n)+".children")
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		if errors.Is(err, errNotRegularMetadataFile) {
 			return nil, svn.ErrFSCorrupt
 		}
@@ -638,6 +671,10 @@ func (t *Transaction) readChildren(n *txnNode) (_ map[string]directoryEntry, err
 // index.c:746,1836; transaction.c:1787-1839. Proto indexes contain fixed
 // width records, not the packed varints of a committed revision.
 func (t *Transaction) loadIndexes() error {
+	return t.loadIndexesWithCtx(nil, nil)
+}
+
+func (t *Transaction) loadIndexesWithCtx(done <-chan struct{}, ctxErr func() error) error {
 	info, err := t.statDBRelative(t.protoRelative())
 	if err != nil {
 		return fmt.Errorf("stat transaction protorevision: %w", err)
@@ -649,7 +686,7 @@ func (t *Transaction) loadIndexes() error {
 	if t.filesystem.format.Addressing == AddressingPhysical {
 		return nil
 	}
-	p, err := t.readTxnFile("read physical-to-logical transaction index", t.txnFileRelative("index.p2l"), maxTxnIndexBytes)
+	p, err := t.readTxnFile(done, ctxErr, "read physical-to-logical transaction index", t.txnFileRelative("index.p2l"), maxTxnIndexBytes)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -657,11 +694,11 @@ func (t *Transaction) loadIndexes() error {
 		t.protoSize = 0
 		return nil
 	}
-	l, err := t.readTxnFile("read logical-to-physical transaction index", t.txnFileRelative("index.l2p"), maxTxnIndexBytes)
+	l, err := t.readTxnFile(done, ctxErr, "read logical-to-physical transaction index", t.txnFileRelative("index.l2p"), maxTxnIndexBytes)
 	if err != nil {
 		return err
 	}
-	rawItemIdx, err := t.readTxnFile("read transaction item index", t.txnFileRelative(txnItemIdxFile), maxSmallMetadataBytes)
+	rawItemIdx, err := t.readTxnFile(done, ctxErr, "read transaction item index", t.txnFileRelative(txnItemIdxFile), maxSmallMetadataBytes)
 	if err != nil {
 		return err
 	}
