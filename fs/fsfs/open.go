@@ -667,15 +667,15 @@ func stageUUIDTemp(tmp *os.File, data []byte, targetPerm os.FileMode, hasExplici
 	return tmpInfo, nil
 }
 
-// linkUUIDBackupInRoot creates a temporary hard-link entry inside dbRoot
-// pointing to the existing db/uuid inode via linkat(..., 0) without opening or
-// closing any file descriptor, so POSIX process-owned F_SETLK locks on any
-// aliased inode (in-repo or cross-repo) can never be released.
-func linkUUIDBackupInRoot(dbRoot *os.Root, dstInfo os.FileInfo, corruptMsg string) (string, error) {
+// linkNamedBackupInRoot creates a temporary hard-link entry inside dbRoot
+// pointing to srcRel's inode via linkat(..., 0) without opening or closing any
+// file descriptor, so POSIX process-owned F_SETLK locks on any aliased inode
+// (in-repo or cross-repo) can never be released.
+func linkNamedBackupInRoot(dbRoot *os.Root, srcRel, prefix string, dstInfo os.FileInfo, corruptMsg string) (string, error) {
 	var suffix [16]byte
 	for range maxTxnTempRetries {
-		bakRel := ".uuid-bak-" + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
-		done, err := tryLinkUUIDBackupOnce(dbRoot, bakRel, dstInfo, corruptMsg)
+		bakRel := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		done, err := tryLinkBackupOnce(dbRoot, srcRel, bakRel, dstInfo, corruptMsg)
 		if done {
 			return bakRel, err
 		}
@@ -684,15 +684,15 @@ func linkUUIDBackupInRoot(dbRoot *os.Root, dstInfo os.FileInfo, corruptMsg strin
 	if err != nil {
 		return "", err
 	}
-	bakRel := ".uuid-bak-" + fallbackID
-	if _, err = tryLinkUUIDBackupOnce(dbRoot, bakRel, dstInfo, corruptMsg); err != nil {
+	bakRel := prefix + fallbackID
+	if _, err = tryLinkBackupOnce(dbRoot, srcRel, bakRel, dstInfo, corruptMsg); err != nil {
 		return "", err
 	}
 	return bakRel, nil
 }
 
-func tryLinkUUIDBackupOnce(dbRoot *os.Root, bakRel string, dstInfo os.FileInfo, corruptMsg string) (bool, error) {
-	err := dbRoot.Link("uuid", bakRel)
+func tryLinkBackupOnce(dbRoot *os.Root, srcRel, bakRel string, dstInfo os.FileInfo, corruptMsg string) (bool, error) {
+	err := dbRoot.Link(srcRel, bakRel)
 	if errors.Is(err, os.ErrExist) {
 		return false, fmt.Errorf("link db/uuid backup: %w", err)
 	}
@@ -748,7 +748,7 @@ func prepareUUIDBackupInRoot(dbRoot *os.Root, dstInfo os.FileInfo, corruptMsg st
 		fb, err := prepareUUIDWindowsBackup(dbRoot, dstInfo, corruptMsg)
 		return uuidBackup{fallback: fb}, err
 	}
-	linkRel, err := linkUUIDBackupInRoot(dbRoot, dstInfo, corruptMsg)
+	linkRel, err := linkNamedBackupInRoot(dbRoot, "uuid", ".uuid-bak-", dstInfo, corruptMsg)
 	if err == nil {
 		return uuidBackup{linkRel: linkRel}, nil
 	}
@@ -758,17 +758,35 @@ func prepareUUIDBackupInRoot(dbRoot *os.Root, dstInfo os.FileInfo, corruptMsg st
 	return uuidBackup{}, err
 }
 
-func cleanupUUIDBackupInRoot(dbRoot *os.Root, bak *uuidBackup, dstInfo os.FileInfo) {
-	if bak.linkRel != "" {
-		if info, err := dbRoot.Lstat(bak.linkRel); err == nil && info.Mode()&os.ModeSymlink == 0 && dstInfo != nil && os.SameFile(info, dstInfo) {
-			_ = dbRoot.Remove(bak.linkRel)
-		}
-		bak.linkRel = ""
+func removeVerifiedLinkInRoot(dbRoot *os.Root, rel string, dstInfo os.FileInfo) {
+	if rel == "" || dstInfo == nil {
+		return
 	}
+	if info, err := dbRoot.Lstat(rel); err == nil && info.Mode()&os.ModeSymlink == 0 && os.SameFile(info, dstInfo) {
+		_ = dbRoot.Remove(rel)
+	}
+}
+
+func cleanupUUIDBackupInRoot(dbRoot *os.Root, bak *uuidBackup, dstInfo os.FileInfo) {
+	removeVerifiedLinkInRoot(dbRoot, bak.linkRel, dstInfo)
+	bak.linkRel = ""
 	bak.fallback.close()
 }
 
-func restoreUUIDLinkBackupInRoot(ctx context.Context, dbRoot *os.Root, bak *uuidBackup, dstInfo os.FileInfo, corruptMsg string) error {
+func preserveUUIDBackupErr(dbRoot *os.Root, bak *uuidBackup, cause error) error {
+	preservedPath := filepath.Join(dbRoot.Name(), bak.linkRel)
+	bak.linkRel = ""
+	return fmt.Errorf("restore db/uuid (backup preserved at %s): %w", preservedPath, cause)
+}
+
+func restoreUUIDLinkBackupInRoot(
+	ctx context.Context,
+	dbRoot *os.Root,
+	bak *uuidBackup,
+	dstInfo os.FileInfo,
+	corruptMsg string,
+	afterRestoreRename func(),
+) error {
 	if curInfo, err := dbRoot.Lstat("uuid"); err == nil && curInfo.Mode()&os.ModeSymlink == 0 && curInfo.Mode().IsRegular() && dstInfo != nil && os.SameFile(dstInfo, curInfo) {
 		return nil
 	}
@@ -776,22 +794,32 @@ func restoreUUIDLinkBackupInRoot(ctx context.Context, dbRoot *os.Root, bak *uuid
 	if err != nil || bakInfo.Mode()&os.ModeSymlink != 0 || !bakInfo.Mode().IsRegular() || dstInfo == nil || !os.SameFile(dstInfo, bakInfo) {
 		return svn.NewError(svn.ErrFSCorrupt, corruptMsg)
 	}
+	// Stage rollback through a separate hard-link entry so bak.linkRel remains
+	// intact on disk unless both the rename and post-restore verification succeed.
+	restoreRel, err := linkNamedBackupInRoot(dbRoot, bak.linkRel, ".uuid-restore-", dstInfo, corruptMsg)
+	if err != nil {
+		return preserveUUIDBackupErr(dbRoot, bak, err)
+	}
 	if cur, cErr := dbRoot.Lstat("uuid"); cErr == nil && (cur.Mode()&os.ModeSymlink != 0 || cur.IsDir()) {
 		_ = dbRoot.Remove("uuid")
 	}
-	if err = renameInRootWithRetry(context.WithoutCancel(ctx), dbRoot, bak.linkRel, "uuid"); err != nil {
-		preservedPath := filepath.Join(dbRoot.Name(), bak.linkRel)
-		bak.linkRel = ""
-		return fmt.Errorf("restore db/uuid (backup preserved at %s): %w", preservedPath, err)
+	if err = renameInRootWithRetry(context.WithoutCancel(ctx), dbRoot, restoreRel, "uuid"); err != nil {
+		removeVerifiedLinkInRoot(dbRoot, restoreRel, dstInfo)
+		return preserveUUIDBackupErr(dbRoot, bak, err)
 	}
-	bak.linkRel = ""
-	return verifyStagedEntryInRoot(dbRoot, "uuid", dstInfo, corruptMsg)
+	if afterRestoreRename != nil {
+		afterRestoreRename()
+	}
+	if err = verifyStagedEntryInRoot(dbRoot, "uuid", dstInfo, corruptMsg); err != nil {
+		return preserveUUIDBackupErr(dbRoot, bak, err)
+	}
+	return nil
 }
 
 func restoreUUIDBackupInRoot(ctx context.Context, dbRoot *os.Root, bak *uuidBackup, dstInfo os.FileInfo, corruptMsg string) error {
 	defer cleanupUUIDBackupInRoot(dbRoot, bak, dstInfo)
 	if bak.linkRel != "" {
-		return restoreUUIDLinkBackupInRoot(ctx, dbRoot, bak, dstInfo, corruptMsg)
+		return restoreUUIDLinkBackupInRoot(ctx, dbRoot, bak, dstInfo, corruptMsg, nil)
 	}
 	return restorePinnedBackupInRoot(dbRoot, "uuid", &bak.fallback, dstInfo, corruptMsg)
 }

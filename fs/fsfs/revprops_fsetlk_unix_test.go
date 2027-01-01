@@ -332,4 +332,50 @@ func TestUUIDRollbackFailurePreservesHardLinkBackup(t *testing.T) {
 	if !bytes.Equal(foundBackup, origUUIDBytes) {
 		t.Fatalf("preserved backup = %q, want original %q", foundBackup, origUUIDBytes)
 	}
+
+	// Also verify post-restore-rename substitution preserves the .uuid-bak-* entry:
+	// restoreUUIDLinkBackupInRoot stages through a separate .uuid-restore-* link,
+	// so even if "uuid" is substituted again before verification, .uuid-bak-* survives.
+	repoDir2 := filepath.Join(t.TempDir(), "uuid-preserve-after-restore-sub")
+	fsys2, err := Create(ctx, repoDir2, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(repo2): %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys2) })
+
+	dbDir2 := filepath.Join(repoDir2, "db")
+	orig2 := testutil.ReadFile(t, filepath.Join(dbDir2, "uuid"))
+	dbRoot2, err := os.OpenRoot(dbDir2)
+	if err != nil {
+		t.Fatalf("OpenRoot(db2): %v", err)
+	}
+	defer func() { _ = dbRoot2.Close() }()
+
+	dstInfo2, _, _, err := resolveUUIDTargetPerm(dbRoot2)
+	if err != nil {
+		t.Fatalf("resolveUUIDTargetPerm(2): %v", err)
+	}
+	bak2, err := prepareUUIDBackupInRoot(dbRoot2, dstInfo2, "corrupt")
+	if err != nil {
+		t.Fatalf("prepareUUIDBackupInRoot(2): %v", err)
+	}
+	savedBakRel := bak2.linkRel
+	// Replace uuid with a distinct inode so restoreUUIDLinkBackupInRoot runs,
+	// then substitute uuid again right after the restore rename before verification.
+	_ = dbRoot2.Remove("uuid")
+	if err = dbRoot2.WriteFile("uuid", []byte("corrupt1\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(corrupt1): %v", err)
+	}
+	restoreErr := restoreUUIDLinkBackupInRoot(ctx, dbRoot2, &bak2, dstInfo2, "corrupt", func() {
+		_ = dbRoot2.Remove("uuid")
+		_ = dbRoot2.WriteFile("uuid", []byte("corrupt2\n"), 0o600)
+	})
+	cleanupUUIDBackupInRoot(dbRoot2, &bak2, dstInfo2)
+	if !errors.Is(restoreErr, svn.ErrFSCorrupt) || !strings.Contains(restoreErr.Error(), savedBakRel) {
+		t.Fatalf("restoreUUIDLinkBackupInRoot(post-restore substitution) = %v, want ErrFSCorrupt mentioning %s", restoreErr, savedBakRel)
+	}
+	preserved2 := testutil.ReadFile(t, filepath.Join(dbDir2, savedBakRel))
+	if !bytes.Equal(preserved2, orig2) {
+		t.Fatalf("preserved2 = %q, want %q", preserved2, orig2)
+	}
 }
