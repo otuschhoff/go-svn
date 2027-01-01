@@ -650,7 +650,9 @@ func (t *Transaction) lookupRepCache(ctx context.Context, hash string, propertie
 }
 
 func nonEOFReadCause(err error) error {
-	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	// Suppress only bare EOF sentinels returned directly by io.ReadFull so
+	// corruption errors wrapping io.EOF (e.g. short delta base) stay intact.
+	if err == nil || err == io.EOF || err == io.ErrUnexpectedEOF { //nolint:errorlint // bare sentinel match preserves wrapped domain errors
 		return nil
 	}
 	return err
@@ -669,7 +671,7 @@ func checkRepCompareCancel(ctx context.Context, e, f error) error {
 	return nil
 }
 
-func ambiguousRepCompareErr(previous io.Reader, e, f error, atEnd bool, hash string) error {
+func ambiguousRepCompareErr(ctx context.Context, previous io.Reader, e, f error, atEnd bool, hash string) error {
 	cause := nonEOFReadCause(e)
 	if cause == nil {
 		cause = nonEOFReadCause(f)
@@ -680,6 +682,9 @@ func ambiguousRepCompareErr(previous io.Reader, e, f error, atEnd bool, hash str
 		// (matching Subversion 1.15.0 E160067 wrapping E160004/E200014).
 		var probe [1]byte
 		_, probeErr := previous.Read(probe[:])
+		if cancelErr := checkRepCompareCancel(ctx, probeErr, nil); cancelErr != nil {
+			return cancelErr
+		}
 		cause = nonEOFReadCause(probeErr)
 	}
 	if cause != nil {
@@ -713,7 +718,7 @@ func compareRepContents(ctx context.Context, previous, current io.Reader, left i
 			return nil
 		}
 		if left == 0 || e != nil || f != nil || !bytes.Equal(scratch.a[:size], scratch.b[:size]) {
-			return ambiguousRepCompareErr(previous, e, f, left == size, hash)
+			return ambiguousRepCompareErr(ctx, previous, e, f, left == size, hash)
 		}
 		left -= size
 	}

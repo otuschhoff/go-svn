@@ -395,6 +395,46 @@ func verifyRepCacheShortCircuitAndBitrotChain(t *testing.T) {
 	if !errors.Is(bitrotErr, svn.ErrFSAmbiguousChecksumRep) || !errors.Is(bitrotErr, svn.ErrChecksumMismatch) {
 		t.Fatalf("ApplyText(bit-rotted shared rep) = %v, want ErrFSAmbiguousChecksumRep wrapping ErrChecksumMismatch", bitrotErr)
 	}
+
+	// Corruption errors wrapping io.EOF / io.ErrUnexpectedEOF (e.g. short delta base)
+	// must be retained in the ErrFSAmbiguousChecksumRep chain rather than suppressed.
+	for _, wrapped := range []error{
+		svn.Wrap(svn.ErrFSCorrupt, "short delta base", io.EOF),
+		svn.Wrap(svn.ErrFSCorrupt, "short delta base", io.ErrUnexpectedEOF),
+	} {
+		cmpErr := compareRepContents(ctx, errReaderOnce{err: wrapped}, bytes.NewReader([]byte("abcd")), 4, shaHex)
+		if !errors.Is(cmpErr, svn.ErrFSAmbiguousChecksumRep) || !errors.Is(cmpErr, svn.ErrFSCorrupt) {
+			t.Fatalf("compareRepContents(wrapped %v) = %v, want ErrFSAmbiguousChecksumRep wrapping ErrFSCorrupt", wrapped, cmpErr)
+		}
+	}
+
+	// Cancellation from the final-chunk trailing probe must propagate as cancellation,
+	// never wrapped as ErrFSAmbiguousChecksumRep repository corruption.
+	for _, cancelCause := range []error{context.Canceled, context.DeadlineExceeded} {
+		probeReader := &chunkThenErrReader{data: []byte("abcd"), err: cancelCause}
+		cmpErr := compareRepContents(ctx, probeReader, bytes.NewReader([]byte("abce")), 4, shaHex)
+		if !errors.Is(cmpErr, cancelCause) || errors.Is(cmpErr, svn.ErrFSAmbiguousChecksumRep) {
+			t.Fatalf("compareRepContents(probe %v) = %v, want %v without ErrFSAmbiguousChecksumRep", cancelCause, cmpErr, cancelCause)
+		}
+	}
+}
+
+type errReaderOnce struct{ err error }
+
+func (r errReaderOnce) Read([]byte) (int, error) { return 0, r.err }
+
+type chunkThenErrReader struct {
+	data []byte
+	err  error
+}
+
+func (r *chunkThenErrReader) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	return 0, r.err
 }
 
 func verifyRepCacheInitWithReadOnlyCurrent(t *testing.T) {
