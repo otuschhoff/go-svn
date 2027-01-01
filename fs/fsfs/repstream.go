@@ -49,6 +49,7 @@ type baseStream struct {
 	md, sha               hash.Hash
 	count                 int64
 	limit                 int64
+	initErr               error
 }
 
 const inlineRepChainSlots = 8
@@ -102,6 +103,9 @@ func (t *repChainTracker) visit(rep *Representation) error {
 func (fs *FS) openBase(ctx context.Context, rep *Representation) (*baseStream, error) {
 	if rep == nil {
 		return nil, nil
+	}
+	if _, err := validateStreamRepExpandedSize(rep); err != nil {
+		return nil, err
 	}
 	h, err := fs.readRepresentation(ctx, rep)
 	if err != nil {
@@ -188,22 +192,22 @@ func (r *baseStream) releaseHashes() {
 	}
 }
 
-// expectedRepExpandedSize resolves the exact fulltext byte count expected from
-// rep when streaming: negative ExpandedSize marks an internal delta-base header
-// whose expanded length is verified by its consumer, while non-negative values
-// follow rep.logicalExpandedSize() (including Subversion 1.1–1.6 Issue #3654).
-func expectedRepExpandedSize(rep *Representation) int64 {
+// validateStreamRepExpandedSize resolves the exact fulltext byte count expected
+// from rep when streaming while preserving negative ExpandedSize (-1) on
+// internal delta-base headers and rejecting inconsistent zero-expanded digest
+// pairs with ErrFSCorrupt before any payload bytes are read.
+func validateStreamRepExpandedSize(rep *Representation) (int64, error) {
 	if rep == nil || rep.ExpandedSize < 0 {
-		return -1
+		return -1, nil
 	}
-	return rep.logicalExpandedSize()
+	return resolveRepExpandedSize(rep)
 }
 
 func (r *baseStream) verify(rep *Representation) {
 	r.releaseHashes()
 	r.rep = rep
-	r.limit = expectedRepExpandedSize(rep)
-	if rep == nil {
+	r.limit, r.initErr = validateStreamRepExpandedSize(rep)
+	if rep == nil || r.initErr != nil {
 		return
 	}
 	// Directories, format-8 node properties, and pre-format-4 files omit SHA-1;
@@ -303,6 +307,10 @@ func (r *baseStream) NextWindow() (*delta.Window, error) {
 	if r.done {
 		return nil, io.EOF
 	}
+	if r.initErr != nil {
+		r.done = true
+		return nil, r.initErr
+	}
 	if err := r.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -312,6 +320,15 @@ func (r *baseStream) NextWindow() (*delta.Window, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if w.TargetLength < 0 || w.TargetLength > delta.MaxWindowSize {
+		return nil, svn.NewError(svn.ErrSvndiffCorruptWindow, "window sizes exceed limits")
+	}
+	// Reject windows whose TargetLength already exceeds remaining r.limit before
+	// r.next(w) -> r.readSource(w) expands or skips bytes from the delta base.
+	if r.rep != nil && r.limit >= 0 && int64(w.TargetLength) > r.limit-r.count {
+		r.done = true
+		return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded beyond %d bytes", r.limit))
 	}
 	if err = r.next(w); err != nil {
 		return nil, err
@@ -325,6 +342,10 @@ func (r *baseStream) NextWindow() (*delta.Window, error) {
 }
 
 func (r *baseStream) readPlain(p []byte) (int, error) {
+	if r.initErr != nil {
+		r.done = true
+		return 0, r.initErr
+	}
 	if err := r.ctx.Err(); err != nil {
 		return 0, err
 	}

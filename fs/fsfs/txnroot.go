@@ -245,10 +245,7 @@ func (root *TxnRoot) FileLength(ctx context.Context, nodePath string) (int64, er
 	if rep == nil {
 		rep = node.baseNode.Text
 	}
-	if rep == nil {
-		return 0, nil
-	}
-	return rep.ExpandedSize, nil
+	return resolveRepExpandedSize(rep)
 }
 
 // FileContents writes the current full text of a file to writer.

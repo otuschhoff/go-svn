@@ -65,6 +65,9 @@ func (filesystem *FS) writeRepresentation(ctx context.Context, representation *R
 	if representation == nil {
 		return nil
 	}
+	if _, err := validateStreamRepExpandedSize(representation); err != nil {
+		return err
+	}
 	header, err := filesystem.readRepresentation(ctx, representation)
 	if err != nil {
 		return err
@@ -73,6 +76,10 @@ func (filesystem *FS) writeRepresentation(ctx context.Context, representation *R
 }
 
 func (filesystem *FS) expand(ctx context.Context, rep *Representation, h representationHeader, writer io.Writer) error {
+	if _, err := validateStreamRepExpandedSize(rep); err != nil {
+		_ = h.close()
+		return err
+	}
 	stream, err := filesystem.openStream(ctx, rep, h)
 	if err != nil {
 		return err

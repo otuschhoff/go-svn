@@ -1639,6 +1639,9 @@ func (reader *cleanupWindowReader) openDeltaSource(ctx context.Context, src *Roo
 	target := reader.target
 	if target != nil && target.parent != nil && src.filesystem == targetFS {
 		if b := target.header.base; b.Revision == base.Revision && b.Item == base.Item && b.Length == base.Length {
+			if _, vErr := validateStreamRepExpandedSize(base); vErr != nil {
+				return vErr
+			}
 			target.parent.verify(base)
 			reader.WindowReader = target
 			return nil

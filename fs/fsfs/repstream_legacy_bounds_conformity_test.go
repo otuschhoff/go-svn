@@ -55,7 +55,7 @@ func TestLegacyZeroExpandedSizePlainAndDeltaConformity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RevisionRoot(1): %v", err)
 	}
-	verifyLegacyZeroExpandedRootReads(t, r1)
+	verifyLegacyZeroExpandedRootReads(t, fsys, r1)
 	verifyLegacyZeroExpandedCorruptDigests(t, fsys, r1.(*Root))
 }
 
@@ -170,7 +170,7 @@ func verifyLegacyZeroExpandedWithStockSVN(t *testing.T, repoDir string) {
 	}
 }
 
-func verifyLegacyZeroExpandedRootReads(t *testing.T, r1 fsapi.Root) {
+func verifyLegacyZeroExpandedRootReads(t *testing.T, fsys *FS, r1 fsapi.Root) {
 	t.Helper()
 	ctx := t.Context()
 
@@ -182,6 +182,17 @@ func verifyLegacyZeroExpandedRootReads(t *testing.T, r1 fsapi.Root) {
 	if err != nil || string(props["x"]) != "y" {
 		t.Fatalf("NodeProps(/A/f) = (%v, %v), want x=y", props, err)
 	}
+
+	tx, err := fsys.BeginTxn(ctx, 1)
+	if err != nil {
+		t.Fatalf("BeginTxn(1): %v", err)
+	}
+	defer func() { _ = tx.Abort(ctx) }()
+	txRoot, err := tx.Root(ctx)
+	if err != nil {
+		t.Fatalf("tx.Root: %v", err)
+	}
+	txInsp := txRoot.(fsapi.TxnRootInspector)
 
 	for _, tc := range []struct {
 		path string
@@ -195,6 +206,10 @@ func verifyLegacyZeroExpandedRootReads(t *testing.T, r1 fsapi.Root) {
 		gotLen, lenErr := r1.FileLength(ctx, tc.path)
 		if lenErr != nil || gotLen != int64(len(tc.body)) {
 			t.Fatalf("FileLength(%s) = (%d, %v), want (%d, nil)", tc.path, gotLen, lenErr, len(tc.body))
+		}
+		gotTxnLen, txLenErr := txInsp.FileLength(ctx, tc.path)
+		if txLenErr != nil || gotTxnLen != int64(len(tc.body)) {
+			t.Fatalf("TxnRoot.FileLength(%s) = (%d, %v), want (%d, nil)", tc.path, gotTxnLen, txLenErr, len(tc.body))
 		}
 		var buf bytes.Buffer
 		if cErr := r1.FileContents(ctx, tc.path, &buf); cErr != nil || buf.String() != tc.body {
@@ -222,12 +237,23 @@ func verifyLegacyZeroExpandedCorruptDigests(t *testing.T, fsys *FS, r1 *Root) {
 	nonEmptySHA1 := sha1.Sum([]byte("abcd"))
 	nonEmptySHA1Hex := hex.EncodeToString(nonEmptySHA1[:])
 
-	// 1. Inconsistent empty MD5 paired with non-empty SHA-1 fails with ErrFSCorrupt.
-	if _, err := resolveRepExpandedSize(&Representation{
+	// 1. Inconsistent empty MD5 paired with non-empty SHA-1 fails with ErrFSCorrupt
+	// across resolveRepExpandedSize AND streaming expand before writing any PLAIN bytes.
+	inconsistentRep := &Representation{
 		Revision: 1, Item: 0, Length: 4, ExpandedSize: 0,
 		MD5: emptyMD5Hex, SHA1: nonEmptySHA1Hex,
-	}); !errors.Is(err, svn.ErrFSCorrupt) {
+	}
+	if _, err := resolveRepExpandedSize(inconsistentRep); !errors.Is(err, svn.ErrFSCorrupt) {
 		t.Fatalf("resolveRepExpandedSize(empty MD5 + non-empty SHA1) = %v, want ErrFSCorrupt", err)
+	}
+	var streamed bytes.Buffer
+	if err := fsys.expand(ctx, inconsistentRep, representationHeader{
+		plain:  true,
+		data:   bytes.NewReader([]byte("abcd")),
+		close:  func() error { return nil },
+		finish: func() error { return nil },
+	}, &streamed); !errors.Is(err, svn.ErrFSCorrupt) || streamed.Len() != 0 {
+		t.Fatalf("expand(inconsistent digests) = (%d bytes, %v), want (0 bytes, ErrFSCorrupt)", streamed.Len(), err)
 	}
 
 	// 2. DELTA representation with ExpandedSize == 0 claiming non-empty MD5 fails
@@ -298,7 +324,57 @@ func TestBaseStreamAbortsMidStreamOnDeltaBombAndOversizedPlain(t *testing.T) {
 	if written.Len() != 0 {
 		t.Fatalf("expand(oversized PLAIN) wrote %d bytes, want 0", written.Len())
 	}
+
+	// Oversized TargetLength must fail BEFORE NextWindow calls r.next(w) -> readSource
+	// to skip/expand bytes from r.parent.
+	parentReads := 0
+	parent := &baseStream{
+		ctx: ctx,
+		header: representationHeader{
+			plain:  true,
+			data:   readTrackReader{fn: func(p []byte) (int, error) { parentReads++; clear(p); return len(p), nil }},
+			close:  func() error { return nil },
+			finish: func() error { return nil },
+		},
+		limit: -1,
+	}
+	var srcSvndiff bytes.Buffer
+	srcEnc := delta.NewSvndiffWriter(&srcSvndiff, 0, 0)
+	if err = srcEnc.Window(&delta.Window{
+		SourceOffset: 64 << 10,
+		SourceLength: 1024,
+		TargetLength: 1024,
+		Ops:          []delta.Op{{Kind: delta.OpSource, Offset: 0, Length: 1024}},
+	}); err != nil {
+		t.Fatalf("encode source window: %v", err)
+	}
+	if err = srcEnc.Close(); err != nil {
+		t.Fatalf("close source svndiff: %v", err)
+	}
+	dec, err := delta.NewDecoder(bytes.NewReader(srcSvndiff.Bytes()))
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	top := &baseStream{
+		ctx:     ctx,
+		header:  representationHeader{close: func() error { return nil }, finish: func() error { return nil }},
+		windows: dec,
+		parent:  parent,
+	}
+	top.verify(&Representation{Revision: 1, Item: 2, Length: int64(srcSvndiff.Len()), ExpandedSize: 16})
+	if _, err = top.NextWindow(); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("NextWindow(oversized TargetLength) = %v, want ErrFSCorrupt", err)
+	}
+	if parentReads != 0 {
+		t.Fatalf("oversized TargetLength triggered %d parent base reads before limit check, want 0", parentReads)
+	}
 }
+
+type readTrackReader struct {
+	fn func([]byte) (int, error)
+}
+
+func (r readTrackReader) Read(p []byte) (int, error) { return r.fn(p) }
 
 func TestTreeDirectoryAndNodePropsSizeCeilingsAndDeletedPathSourceGuards(t *testing.T) {
 	t.Parallel()
