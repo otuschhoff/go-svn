@@ -12,7 +12,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -439,7 +438,7 @@ func (transaction *Transaction) rollbackProtorevInRoot(dbRoot *os.Root, protoRel
 		return
 	}
 	origPerm := origInfo.Mode().Perm()
-	if runtime.GOOS == "windows" && curInfo.Mode().Perm()&0o200 == 0 {
+	if curInfo.Mode().Perm()&0o200 == 0 {
 		_ = dbRoot.Chmod(protoRel, origPerm|0o200)
 	}
 	rf, oErr := dbRoot.OpenFile(protoRel, os.O_WRONLY|openRevFileFlags, 0)
