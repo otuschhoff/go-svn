@@ -77,8 +77,40 @@ func TestParseCompressionLevelBoundsAndErrorIsolation(t *testing.T) {
 func TestParsePackedRevpropPackSizeAddressableBounds(t *testing.T) {
 	t.Parallel()
 
+	// Exercise the 32-bit addressable limit branch directly even on 64-bit hosts,
+	// setting compress-packed-revprops = true so partial Config mutation on error
+	// is caught immediately.
+	const max32KiB = int64(math.MaxInt32) / bytesPerKiB
+	valid32Doc, err := config.Parse(strings.NewReader("[packed-revprops]\ncompress-packed-revprops = true\nrevprop-pack-size = " + strconv.FormatInt(max32KiB, 10) + "\n"))
+	if err != nil {
+		t.Fatalf("config.Parse(max32KiB): %v", err)
+	}
+	cfg32 := defaultConfig(8)
+	if err = parsePackedRevpropSettingsWithLimit(valid32Doc, 8, &cfg32, math.MaxInt32); err != nil {
+		t.Fatalf("parsePackedRevpropSettingsWithLimit(%d KiB, MaxInt32): %v", max32KiB, err)
+	}
+	if !cfg32.CompressPackedRevProps || cfg32.RevPropPackSize != max32KiB*bytesPerKiB {
+		t.Fatalf("cfg32 = (%v, %d), want (true, %d)", cfg32.CompressPackedRevProps, cfg32.RevPropPackSize, max32KiB*bytesPerKiB)
+	}
+
+	overflow32Doc, err := config.Parse(strings.NewReader("[packed-revprops]\ncompress-packed-revprops = true\nrevprop-pack-size = " + strconv.FormatInt(max32KiB+1, 10) + "\n"))
+	if err != nil {
+		t.Fatalf("config.Parse(overflow32): %v", err)
+	}
+	overflow32Cfg := defaultConfig(8)
+	before32 := overflow32Cfg
+	if err = parsePackedRevpropSettingsWithLimit(overflow32Doc, 8, &overflow32Cfg, math.MaxInt32); !errors.Is(err, svn.ErrFSCorrupt) || !strings.Contains(err.Error(), "exceeds addressable limit") {
+		t.Fatalf("parsePackedRevpropSettingsWithLimit(%d KiB, MaxInt32) = %v, want ErrFSCorrupt('exceeds addressable limit')", max32KiB+1, err)
+	}
+	if overflow32Cfg != before32 {
+		t.Fatalf("parsePackedRevpropSettingsWithLimit mutated Config on error: got %+v, want %+v", overflow32Cfg, before32)
+	}
+
+	// Verify the platform parsePackedRevpropSettings ceiling (configInt's MaxInt32
+	// bound on 64-bit, math.MaxInt/bytesPerKiB on 32-bit) with opposite boolean
+	// input to confirm full error isolation.
 	maxAllowedKiB := min(int64(math.MaxInt32), int64(math.MaxInt)/bytesPerKiB)
-	validDoc, err := config.Parse(strings.NewReader("[packed-revprops]\nrevprop-pack-size = " + strconv.FormatInt(maxAllowedKiB, 10) + "\n"))
+	validDoc, err := config.Parse(strings.NewReader("[packed-revprops]\ncompress-packed-revprops = true\nrevprop-pack-size = " + strconv.FormatInt(maxAllowedKiB, 10) + "\n"))
 	if err != nil {
 		t.Fatalf("config.Parse(maxAllowedKiB): %v", err)
 	}
@@ -86,11 +118,11 @@ func TestParsePackedRevpropPackSizeAddressableBounds(t *testing.T) {
 	if err = parsePackedRevpropSettings(validDoc, 8, &cfg); err != nil {
 		t.Fatalf("parsePackedRevpropSettings(%d KiB): %v", maxAllowedKiB, err)
 	}
-	if cfg.RevPropPackSize != maxAllowedKiB*bytesPerKiB {
-		t.Fatalf("RevPropPackSize = %d, want %d", cfg.RevPropPackSize, maxAllowedKiB*bytesPerKiB)
+	if !cfg.CompressPackedRevProps || cfg.RevPropPackSize != maxAllowedKiB*bytesPerKiB {
+		t.Fatalf("cfg = (%v, %d), want (true, %d)", cfg.CompressPackedRevProps, cfg.RevPropPackSize, maxAllowedKiB*bytesPerKiB)
 	}
 
-	overflowDoc, err := config.Parse(strings.NewReader("[packed-revprops]\nrevprop-pack-size = " + strconv.FormatInt(maxAllowedKiB+1, 10) + "\n"))
+	overflowDoc, err := config.Parse(strings.NewReader("[packed-revprops]\ncompress-packed-revprops = true\nrevprop-pack-size = " + strconv.FormatInt(maxAllowedKiB+1, 10) + "\n"))
 	if err != nil {
 		t.Fatalf("config.Parse(overflow): %v", err)
 	}

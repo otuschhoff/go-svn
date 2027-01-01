@@ -156,24 +156,29 @@ func readConfig(path string, format int) (Config, error) {
 // format >= 6, and revprop-pack-size defaults to 64 KiB when compression is
 // enabled vs 16 KiB otherwise.
 func parsePackedRevpropSettings(document *config.Document, format int, result *Config) error {
+	return parsePackedRevpropSettingsWithLimit(document, format, result, int64(math.MaxInt))
+}
+
+func parsePackedRevpropSettingsWithLimit(document *config.Document, format int, result *Config, maxAddressableBytes int64) error {
 	if format < minPackedRevpropFormat {
 		return nil
 	}
-	var err error
-	if result.CompressPackedRevProps, err = configBool(document, "packed-revprops", "compress-packed-revprops", false); err != nil {
+	compress, err := configBool(document, "packed-revprops", "compress-packed-revprops", false)
+	if err != nil {
 		return err
 	}
 	defaultKiB := int64(defaultUncompressedRevpropPackKiB)
-	if result.CompressPackedRevProps {
+	if compress {
 		defaultKiB = defaultCompressedRevpropPackKiB
 	}
 	packKiB, err := configInt(document, "packed-revprops", "revprop-pack-size", defaultKiB, 1)
 	if err != nil {
 		return err
 	}
-	if packKiB > int64(math.MaxInt)/bytesPerKiB {
+	if maxAddressableBytes < bytesPerKiB || packKiB > maxAddressableBytes/bytesPerKiB {
 		return svn.NewError(svn.ErrFSCorrupt, "FSFS revprop pack size exceeds addressable limit")
 	}
+	result.CompressPackedRevProps = compress
 	result.RevPropPackSize = packKiB * bytesPerKiB
 	return nil
 }
