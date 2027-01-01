@@ -532,12 +532,21 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 	if !validVisibleASCIIToken(uuid) {
 		return svn.NewError(svn.ErrIncorrectParams, "invalid repository UUID")
 	}
+	// Retain any opened backup descriptor until after withDBLock releases
+	// write-lock so a hard-link alias cannot drop a process-owned POSIX F_SETLK
+	// lock inside the critical section.
+	var deferredCloses []*os.File
+	defer func() {
+		for _, f := range deferredCloses {
+			_ = f.Close()
+		}
+	}()
 	return filesystem.withDBLock(ctx, "write-lock", func() error {
 		data := uuid + "\n"
 		if filesystem.instanceID != "" {
 			data += filesystem.instanceID + "\n"
 		}
-		if err := writeUUIDInDBRoot(ctx, filepath.Join(filesystem.path, "db"), []byte(data)); err != nil {
+		if err := writeUUIDInDBRoot(ctx, filepath.Join(filesystem.path, "db"), []byte(data), &deferredCloses); err != nil {
 			return err
 		}
 		filesystem.uuidMu.Lock()
@@ -574,7 +583,36 @@ func openDBRootTempFile(dbRoot *os.Root, prefix string, mode os.FileMode) (*os.F
 	return f, tmpRel, nil
 }
 
-func writeUUIDInDBRoot(ctx context.Context, dbDir string, data []byte) error {
+func aliasesDBLockFile(dbRoot *os.Root, info os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
+	for _, lockName := range [...]string{
+		"write-lock",
+		"txn-current-lock",
+		"pack-lock",
+		"rev-prop-atomicsMutex",
+		"locks/write-lock",
+	} {
+		if lockInfo, err := dbRoot.Lstat(lockName); err == nil && os.SameFile(info, lockInfo) {
+			return true
+		}
+	}
+	return false
+}
+
+func closeOrRetainUUIDHandle(f *os.File, deferClose *[]*os.File) error {
+	if runtime.GOOS != "windows" && deferClose != nil {
+		*deferClose = append(*deferClose, f)
+		return nil
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close db/uuid backup: %w", err)
+	}
+	return nil
+}
+
+func writeUUIDInDBRoot(ctx context.Context, dbDir string, data []byte, deferClose *[]*os.File) error {
 	dbRoot, err := os.OpenRoot(dbDir)
 	if err != nil {
 		return fmt.Errorf("open repository db root: %w", err)
@@ -597,7 +635,7 @@ func writeUUIDInDBRoot(ctx context.Context, dbDir string, data []byte) error {
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return err
 	}
-	if err = publishPinnedUUIDInRoot(ctx, dbRoot, tmpRel, tmp, tmpInfo, dstInfo, nil); err != nil {
+	if err = publishPinnedUUIDInRoot(ctx, dbRoot, tmpRel, tmp, tmpInfo, dstInfo, deferClose, nil); err != nil {
 		return err
 	}
 	return syncDirInDBRoot(dbRoot, ".")
@@ -611,7 +649,7 @@ func resolveUUIDTargetPerm(dbRoot *os.Root) (os.FileInfo, os.FileMode, bool, err
 	}
 	dstInfo, statErr := dbRoot.Lstat("uuid")
 	if statErr == nil {
-		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
+		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() || aliasesDBLockFile(dbRoot, dstInfo) {
 			return nil, 0, false, svn.NewError(svn.ErrFSCorrupt, "db/uuid is not a regular file")
 		}
 		return dstInfo, dstInfo.Mode().Perm(), true, nil
@@ -640,9 +678,13 @@ func stageUUIDTemp(tmp *os.File, data []byte, targetPerm os.FileMode, hasExplici
 	return tmpInfo, nil
 }
 
-func prepareUUIDBackupInRoot(dbRoot *os.Root, dstInfo os.FileInfo, corruptMsg string) (destBackup, error) {
+func prepareUUIDBackupInRoot(dbRoot *os.Root, dstInfo os.FileInfo, corruptMsg string, deferClose *[]*os.File) (destBackup, error) {
 	if dstInfo == nil {
 		return destBackup{}, nil
+	}
+	curInfo, lErr := dbRoot.Lstat("uuid")
+	if lErr != nil || curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.Mode().IsRegular() || !os.SameFile(dstInfo, curInfo) || aliasesDBLockFile(dbRoot, curInfo) {
+		return destBackup{}, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
 	}
 	src, err := openNoFollowInRoot(dbRoot, "uuid", os.O_RDONLY)
 	if err != nil {
@@ -652,20 +694,17 @@ func prepareUUIDBackupInRoot(dbRoot *os.Root, dstInfo os.FileInfo, corruptMsg st
 		return destBackup{}, fmt.Errorf("open db/uuid backup: %w", err)
 	}
 	srcInfo, sErr := src.Stat()
-	if sErr != nil || !srcInfo.Mode().IsRegular() || !os.SameFile(dstInfo, srcInfo) {
-		_ = src.Close()
+	if sErr != nil || !srcInfo.Mode().IsRegular() || !os.SameFile(dstInfo, srcInfo) || aliasesDBLockFile(dbRoot, srcInfo) {
+		_ = closeOrRetainUUIDHandle(src, deferClose)
 		return destBackup{}, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
 	}
-	if runtime.GOOS != "windows" {
-		return destBackup{hasPrev: true, perm: dstInfo.Mode().Perm(), prevPin: src}, nil
-	}
 	data, readErr := io.ReadAll(io.LimitReader(src, maxSmallMetadataBytes+1))
-	closeErr := src.Close()
+	closeErr := closeOrRetainUUIDHandle(src, deferClose)
 	if readErr != nil {
 		return destBackup{}, fmt.Errorf("read db/uuid backup: %w", readErr)
 	}
 	if closeErr != nil {
-		return destBackup{}, fmt.Errorf("close db/uuid backup: %w", closeErr)
+		return destBackup{}, closeErr
 	}
 	if int64(len(data)) > maxSmallMetadataBytes {
 		return destBackup{}, svn.NewError(svn.ErrFSCorrupt, "db/uuid exceeds maximum size")
@@ -679,6 +718,7 @@ func publishPinnedUUIDInRoot(
 	tmpRel string,
 	tmp *os.File,
 	tmpInfo, dstInfo os.FileInfo,
+	deferClose *[]*os.File,
 	afterRename func(),
 ) error {
 	const corruptMsg = "staged db/uuid changed during publication"
@@ -692,7 +732,7 @@ func publishPinnedUUIDInRoot(
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return err
 	}
-	bak, err := prepareUUIDBackupInRoot(dbRoot, dstInfo, corruptMsg)
+	bak, err := prepareUUIDBackupInRoot(dbRoot, dstInfo, corruptMsg, deferClose)
 	if err != nil {
 		_ = pin.Close()
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)

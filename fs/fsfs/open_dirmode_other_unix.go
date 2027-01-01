@@ -8,4 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const openNoFollowDirMode = os.O_RDONLY | unix.O_DIRECTORY
+const (
+	openNoFollowDirMode       = os.O_RDONLY | unix.O_DIRECTORY
+	supportsSearchOnlyDirOpen = false
+)

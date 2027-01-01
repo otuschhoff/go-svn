@@ -90,7 +90,7 @@ func TestRevpropsAndUUIDBackupNoFollowPreserveRawPOSIXFSetlk(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openDBRoot: %v", err)
 	}
-	if _, bakErr := prepareUUIDBackupInRoot(dbRoot, savedUUIDInfo, "corrupt"); !errors.Is(bakErr, svn.ErrFSCorrupt) {
+	if _, bakErr := prepareUUIDBackupInRoot(dbRoot, savedUUIDInfo, "corrupt", nil); !errors.Is(bakErr, svn.ErrFSCorrupt) {
 		_ = dbRoot.Close()
 		t.Fatalf("prepareUUIDBackupInRoot(uuid -> write-lock) = %v, want ErrFSCorrupt", bakErr)
 	}
@@ -107,7 +107,102 @@ func TestRevpropsAndUUIDBackupNoFollowPreserveRawPOSIXFSetlk(t *testing.T) {
 	}
 }
 
+func TestUUIDHardLinkToWriteLockPreservesRawPOSIXFSetlk(t *testing.T) {
+	if probePath := os.Getenv("GOSVN_PROBE_UUID_HARDLINK_FSETLK"); probePath != "" {
+		f, err := os.OpenFile(probePath, os.O_RDWR, 0) //nolint:gosec // child process probes parent's raw F_SETLK lock
+		if err != nil {
+			t.Fatalf("probe OpenFile: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+		if lockErr := tryRawRevpropFSetlk(f); !lockBusy(lockErr) {
+			t.Fatalf("expected parent process-wide F_SETLK lock to remain busy, got %v", lockErr)
+		}
+		return
+	}
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "uuid-hardlink-fsetlk")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	uuidPath := filepath.Join(dbDir, "uuid")
+	wlPath := filepath.Join(dbDir, "write-lock")
+	if err = os.Remove(uuidPath); err != nil {
+		t.Fatalf("Remove(uuid): %v", err)
+	}
+	if err = os.Link(wlPath, uuidPath); err != nil {
+		t.Fatalf("Link(write-lock -> uuid): %v", err)
+	}
+
+	wlFile, err := os.OpenFile(wlPath, os.O_RDWR, 0) //nolint:gosec // test lock target
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	defer func() { _ = wlFile.Close() }()
+	if err = tryRawRevpropFSetlk(wlFile); err != nil {
+		t.Fatalf("tryRawRevpropFSetlk(parent): %v", err)
+	}
+	defer unlockRawRevpropFSetlk(wlFile)
+
+	var deferredCloses []*os.File
+	defer func() {
+		for _, f := range deferredCloses {
+			_ = f.Close()
+		}
+	}()
+	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n"), &deferredCloses); !errors.Is(wErr, svn.ErrFSCorrupt) {
+		t.Fatalf("writeUUIDInDBRoot(uuid hard-linked to write-lock) = %v, want ErrFSCorrupt", wErr)
+	}
+
+	// Also verify deferred retention when db/uuid is hard-linked to an arbitrary
+	// external lock file held via raw POSIX F_SETLK: backup read must not close
+	// the descriptor before deferredCloses runs after the critical section.
+	extLockPath := filepath.Join(dbDir, "external-fsetlk-target")
+	if err = os.WriteFile(extLockPath, []byte("11111111-2222-3333-4444-555555555555\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(external-fsetlk-target): %v", err)
+	}
+	if err = os.Remove(uuidPath); err != nil {
+		t.Fatalf("Remove(hard-linked uuid): %v", err)
+	}
+	if err = os.Link(extLockPath, uuidPath); err != nil {
+		t.Fatalf("Link(external-fsetlk-target -> uuid): %v", err)
+	}
+	extFile, err := os.OpenFile(extLockPath, os.O_RDWR, 0) //nolint:gosec // test external F_SETLK target
+	if err != nil {
+		t.Fatalf("OpenFile(external-fsetlk-target): %v", err)
+	}
+	defer func() { _ = extFile.Close() }()
+	if err = tryRawRevpropFSetlk(extFile); err != nil {
+		t.Fatalf("tryRawRevpropFSetlk(extFile): %v", err)
+	}
+	defer unlockRawRevpropFSetlk(extFile)
+
+	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n"), &deferredCloses); wErr != nil {
+		t.Fatalf("writeUUIDInDBRoot(uuid hard-linked to external file): %v", wErr)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable: %v", err)
+	}
+	for _, lockedPath := range []string{wlPath, extLockPath} {
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestUUIDHardLinkToWriteLockPreservesRawPOSIXFSetlk$") //nolint:gosec // self-exec test binary
+		cmd.Env = append(os.Environ(), "GOSVN_PROBE_UUID_HARDLINK_FSETLK="+lockedPath)
+		if out, cErr := cmd.CombinedOutput(); cErr != nil {
+			t.Fatalf("child raw F_SETLK probe for %s failed (%v):\n%s", lockedPath, cErr, out)
+		}
+	}
+}
+
 func TestRevpropsReadableUnderSearchOnlyShard(t *testing.T) {
+	if !supportsSearchOnlyDirOpen {
+		t.Skip("platform lacks O_SEARCH/O_PATH search-only directory descriptors")
+	}
 	t.Parallel()
 	ctx := t.Context()
 

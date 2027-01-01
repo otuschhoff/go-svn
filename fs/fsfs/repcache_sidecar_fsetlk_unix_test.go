@@ -82,8 +82,29 @@ func TestOpenExistingRepCacheEntryNoFollowPreservesRawPOSIXFSetlk(t *testing.T) 
 	if out, cErr := cmd.CombinedOutput(); cErr != nil {
 		t.Fatalf("child raw F_SETLK probe failed (%v):\n%s", cErr, out)
 	}
+}
 
-	// Verify openExistingRepCacheEntry also succeeds when db itself is search-only (mode 0111).
+func TestOpenExistingRepCacheEntrySearchOnlyDB(t *testing.T) {
+	if !supportsSearchOnlyDirOpen {
+		t.Skip("platform lacks O_SEARCH/O_PATH search-only directory descriptors")
+	}
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "repcache-search-only-db")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	dbRoot, err := fsys.openDBRoot()
+	if err != nil {
+		t.Fatalf("openDBRoot: %v", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+
 	regularSidecar := filepath.Join(dbDir, "rep-cache.db-shm")
 	if err = os.WriteFile(regularSidecar, []byte("shm"), 0o600); err != nil {
 		t.Fatalf("WriteFile(shm): %v", err)
@@ -96,6 +117,7 @@ func TestOpenExistingRepCacheEntryNoFollowPreservesRawPOSIXFSetlk(t *testing.T) 
 		t.Fatalf("Chmod(db 0111): %v", err)
 	}
 	defer func() { _ = os.Chmod(dbDir, 0o700) }()
+
 	shmFile, err := openExistingRepCacheEntry(dbRoot, "rep-cache.db-shm", shmInfo, os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatalf("openExistingRepCacheEntry under mode 0111 db: %v", err)
