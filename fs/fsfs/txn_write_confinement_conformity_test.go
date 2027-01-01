@@ -35,6 +35,7 @@ func TestTxnWriteAndProtorevConfinementAndReadOnlyReplace(t *testing.T) {
 	verifyStaleReadOnlyRevisionReplacedOnCommit(t)
 	if runtime.GOOS != "windows" {
 		verifyTxnAndProtorevSymlinkConfinement(t)
+		verifyFinalizeRollbackProtorevSwapGuard(t)
 	}
 }
 
@@ -191,5 +192,100 @@ func verifyTxnAndProtorevSymlinkConfinement(t *testing.T) {
 	gotSecret, err := outsideRoot.ReadFile("secret")
 	if err != nil || string(gotSecret) != "do-not-touch\n" {
 		t.Fatalf("outside secret = %q (err=%v), want do-not-touch", gotSecret, err)
+	}
+}
+
+func verifyFinalizeRollbackProtorevSwapGuard(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	injected := errors.New("injected finalize fault after protorev swap")
+
+	for _, phase := range []string{"sync", "rename"} {
+		repoDir := filepath.Join(t.TempDir(), "rollback-"+phase)
+		fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+		if err != nil {
+			t.Fatalf("Create(%s): %v", phase, err)
+		}
+		t.Cleanup(func() { testutil.Close(t, fsys) })
+
+		// Seed r1 so db/current is "1\n" (2 bytes > empty fresh protorev protoSize == 0).
+		seedTx, err := fsys.BeginTxn(ctx, 0)
+		if err != nil {
+			t.Fatalf("BeginTxn(seed): %v", err)
+		}
+		seedRoot, err := seedTx.Root(ctx)
+		if err != nil {
+			t.Fatalf("Root(seed): %v", err)
+		}
+		if err = seedRoot.MakeDir(ctx, "/seed"); err != nil {
+			t.Fatalf("MakeDir(seed): %v", err)
+		}
+		if _, err = seedTx.Commit(ctx, nil, false); err != nil {
+			t.Fatalf("Commit(seed): %v", err)
+		}
+
+		dbRoot, err := os.OpenRoot(filepath.Join(repoDir, "db"))
+		if err != nil {
+			t.Fatalf("OpenRoot(db): %v", err)
+		}
+		if err = dbRoot.Chmod("current", 0o640); err != nil {
+			_ = dbRoot.Close()
+			t.Fatalf("Chmod(current): %v", err)
+		}
+
+		tx, err := fsys.BeginTxn(ctx, 1)
+		if err != nil {
+			_ = dbRoot.Close()
+			t.Fatalf("BeginTxn(r2): %v", err)
+		}
+		tr, err := tx.Root(ctx)
+		if err != nil {
+			_ = dbRoot.Close()
+			t.Fatalf("Root(r2): %v", err)
+		}
+		if err = tr.MakeDir(ctx, "/dir-only"); err != nil {
+			_ = dbRoot.Close()
+			t.Fatalf("MakeDir(r2): %v", err)
+		}
+
+		txImpl := tx.(*Transaction)
+		protoPath := txImpl.protorevPath()
+		swapToCurrent := func() {
+			_ = os.Remove(protoPath)
+			_ = os.Symlink("../current", protoPath)
+		}
+		hooks := &faultCommitIO{err: injected}
+		if phase == "sync" {
+			hooks.failSync = func(p string) bool {
+				if strings.HasSuffix(p, ".rev") {
+					swapToCurrent()
+					return true
+				}
+				return false
+			}
+		} else {
+			hooks.failRename = func(_, dst string) bool {
+				if strings.Contains(filepath.ToSlash(dst), "/revs/") {
+					swapToCurrent()
+					return true
+				}
+				return false
+			}
+		}
+		txImpl.io = hooks
+
+		if _, cErr := tx.Commit(ctx, nil, false); !errors.Is(cErr, injected) {
+			_ = dbRoot.Close()
+			t.Fatalf("Commit(%s) = %v, want %v", phase, cErr, injected)
+		}
+		curBytes, rErr := dbRoot.ReadFile("current")
+		curInfo, sErr := dbRoot.Stat("current")
+		_ = dbRoot.Close()
+		if rErr != nil || string(curBytes) != "1\n" {
+			t.Fatalf("db/current after %s rollback = %q (err=%v), want \"1\\n\"", phase, curBytes, rErr)
+		}
+		if sErr != nil || curInfo.Mode().Perm() != 0o640 {
+			t.Fatalf("db/current mode after %s rollback = %04o (err=%v), want 0640", phase, curInfo.Mode().Perm(), sErr)
+		}
 	}
 }

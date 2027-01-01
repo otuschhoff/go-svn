@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -399,7 +400,16 @@ func (transaction *Transaction) finalize(ctx context.Context, destRel string, su
 	} else {
 		err = syncFn(f)
 	}
+	rolledBackOnHandle := false
+	if err != nil {
+		_ = f.Chmod(info.Mode().Perm())
+		_ = f.Truncate(transaction.protoSize)
+		rolledBackOnHandle = true
+	}
 	err = closeProto(f, err)
+	if err != nil && rolledBackOnHandle {
+		return err
+	}
 	dbRoot, rootErr := transaction.filesystem.openDBRoot()
 	if rootErr != nil {
 		return errors.Join(err, rootErr)
@@ -409,7 +419,7 @@ func (transaction *Transaction) finalize(ctx context.Context, destRel string, su
 		err = transaction.renameFinalProtorevInRoot(dbRoot, protoRel, destRel)
 	}
 	if err != nil {
-		transaction.rollbackProtorevInRoot(dbRoot, protoRel, info.Mode().Perm())
+		transaction.rollbackProtorevInRoot(dbRoot, protoRel, info)
 		return err
 	}
 	return syncDirInDBRoot(dbRoot, filepath.Dir(destRel))
@@ -423,12 +433,24 @@ func (transaction *Transaction) renameFinalProtorevInRoot(dbRoot *os.Root, proto
 	return renameInDBRootRetry(dbRoot, protoRel, destRel)
 }
 
-func (transaction *Transaction) rollbackProtorevInRoot(dbRoot *os.Root, protoRel string, origPerm os.FileMode) {
-	_ = dbRoot.Chmod(protoRel, origPerm)
-	if rf, oErr := dbRoot.OpenFile(protoRel, os.O_WRONLY|openRevFileFlags, 0); oErr == nil {
-		_ = rf.Truncate(transaction.protoSize)
-		_ = rf.Close()
+func (transaction *Transaction) rollbackProtorevInRoot(dbRoot *os.Root, protoRel string, origInfo os.FileInfo) {
+	curInfo, stErr := dbRoot.Lstat(protoRel)
+	if stErr != nil || curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.Mode().IsRegular() || !os.SameFile(origInfo, curInfo) {
+		return
 	}
+	origPerm := origInfo.Mode().Perm()
+	if runtime.GOOS == "windows" && curInfo.Mode().Perm()&0o200 == 0 {
+		_ = dbRoot.Chmod(protoRel, origPerm|0o200)
+	}
+	rf, oErr := dbRoot.OpenFile(protoRel, os.O_WRONLY|openRevFileFlags, 0)
+	if oErr != nil {
+		return
+	}
+	if rfInfo, rStatErr := rf.Stat(); rStatErr == nil && rfInfo.Mode().IsRegular() && os.SameFile(origInfo, rfInfo) {
+		_ = rf.Truncate(transaction.protoSize)
+		_ = rf.Chmod(origPerm)
+	}
+	_ = rf.Close()
 }
 
 func closeProto(f *os.File, err error) error {
