@@ -533,9 +533,11 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 		return svn.NewError(svn.ErrIncorrectParams, "invalid repository UUID")
 	}
 	return filesystem.withDBLock(ctx, "write-lock", func() error {
-		data := formatUUIDData(uuid, filesystem.instanceID)
-		prevData := formatUUIDData(filesystem.currentUUID(), filesystem.instanceID)
-		if err := writeUUIDInDBRoot(ctx, filepath.Join(filesystem.path, "db"), data, prevData); err != nil {
+		data := uuid + "\n"
+		if filesystem.instanceID != "" {
+			data += filesystem.instanceID + "\n"
+		}
+		if err := writeUUIDInDBRoot(ctx, filepath.Join(filesystem.path, "db"), []byte(data)); err != nil {
 			return err
 		}
 		filesystem.uuidMu.Lock()
@@ -546,16 +548,6 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 		}
 		return nil
 	})
-}
-
-func formatUUIDData(uuid, instanceID string) []byte {
-	if uuid == "" {
-		return nil
-	}
-	if instanceID == "" {
-		return []byte(uuid + "\n")
-	}
-	return []byte(uuid + "\n" + instanceID + "\n")
 }
 
 func openDBRootTempFile(dbRoot *os.Root, prefix string, mode os.FileMode) (*os.File, string, error) {
@@ -609,7 +601,7 @@ type uuidBackup struct {
 	fallback destBackup
 }
 
-func writeUUIDInDBRoot(ctx context.Context, dbDir string, data, fallbackPrev []byte) error {
+func writeUUIDInDBRoot(ctx context.Context, dbDir string, data []byte) error {
 	dbRoot, err := os.OpenRoot(dbDir)
 	if err != nil {
 		return fmt.Errorf("open repository db root: %w", err)
@@ -632,7 +624,7 @@ func writeUUIDInDBRoot(ctx context.Context, dbDir string, data, fallbackPrev []b
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return err
 	}
-	if err = publishPinnedUUIDInRoot(ctx, dbRoot, tmpRel, tmp, tmpInfo, dstInfo, fallbackPrev, nil); err != nil {
+	if err = publishPinnedUUIDInRoot(ctx, dbRoot, tmpRel, tmp, tmpInfo, dstInfo, nil); err != nil {
 		return err
 	}
 	return syncDirInDBRoot(dbRoot, ".")
@@ -744,7 +736,7 @@ func prepareUUIDWindowsBackup(dbRoot *os.Root, dstInfo os.FileInfo, corruptMsg s
 	return destBackup{hasPrev: true, perm: dstInfo.Mode().Perm(), prevBytes: data}, nil
 }
 
-func prepareUUIDBackupInRoot(dbRoot *os.Root, dstInfo os.FileInfo, fallbackPrev []byte, corruptMsg string) (uuidBackup, error) {
+func prepareUUIDBackupInRoot(dbRoot *os.Root, dstInfo os.FileInfo, corruptMsg string) (uuidBackup, error) {
 	if dstInfo == nil {
 		return uuidBackup{}, nil
 	}
@@ -762,9 +754,6 @@ func prepareUUIDBackupInRoot(dbRoot *os.Root, dstInfo os.FileInfo, fallbackPrev 
 	}
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, svn.ErrFSCorrupt) {
 		return uuidBackup{}, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
-	}
-	if len(fallbackPrev) > 0 {
-		return uuidBackup{fallback: destBackup{hasPrev: true, perm: dstInfo.Mode().Perm(), prevBytes: fallbackPrev}}, nil
 	}
 	return uuidBackup{}, err
 }
@@ -791,7 +780,9 @@ func restoreUUIDLinkBackupInRoot(ctx context.Context, dbRoot *os.Root, bak *uuid
 		_ = dbRoot.Remove("uuid")
 	}
 	if err = renameInRootWithRetry(context.WithoutCancel(ctx), dbRoot, bak.linkRel, "uuid"); err != nil {
-		return err
+		preservedPath := filepath.Join(dbRoot.Name(), bak.linkRel)
+		bak.linkRel = ""
+		return fmt.Errorf("restore db/uuid (backup preserved at %s): %w", preservedPath, err)
 	}
 	bak.linkRel = ""
 	return verifyStagedEntryInRoot(dbRoot, "uuid", dstInfo, corruptMsg)
@@ -811,7 +802,6 @@ func publishPinnedUUIDInRoot(
 	tmpRel string,
 	tmp *os.File,
 	tmpInfo, dstInfo os.FileInfo,
-	fallbackPrev []byte,
 	afterRename func(),
 ) error {
 	const corruptMsg = "staged db/uuid changed during publication"
@@ -825,7 +815,7 @@ func publishPinnedUUIDInRoot(
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return err
 	}
-	bak, err := prepareUUIDBackupInRoot(dbRoot, dstInfo, fallbackPrev, corruptMsg)
+	bak, err := prepareUUIDBackupInRoot(dbRoot, dstInfo, corruptMsg)
 	if err != nil {
 		_ = pin.Close()
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)

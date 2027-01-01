@@ -61,7 +61,7 @@ func TestSetUUIDPostRenameRollbackPreservesUUIDAndInstanceID(t *testing.T) {
 		t.Fatalf("stageUUIDTemp: %v", err)
 	}
 
-	pubErr := publishPinnedUUIDInRoot(ctx, dbRoot, tmpRel, tmp, tmpInfo, dstInfo, nil, func() {
+	pubErr := publishPinnedUUIDInRoot(ctx, dbRoot, tmpRel, tmp, tmpInfo, dstInfo, func() {
 		_ = dbRoot.Remove("uuid")
 		_ = dbRoot.WriteFile("uuid", []byte("corrupt-substituted-uuid\n"), 0o600)
 	})

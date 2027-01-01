@@ -3,11 +3,13 @@
 package fsfs
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -90,7 +92,7 @@ func TestRevpropsAndUUIDBackupNoFollowPreserveRawPOSIXFSetlk(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openDBRoot: %v", err)
 	}
-	if _, bakErr := prepareUUIDBackupInRoot(dbRoot, savedUUIDInfo, nil, "corrupt"); !errors.Is(bakErr, svn.ErrFSCorrupt) {
+	if _, bakErr := prepareUUIDBackupInRoot(dbRoot, savedUUIDInfo, "corrupt"); !errors.Is(bakErr, svn.ErrFSCorrupt) {
 		_ = dbRoot.Close()
 		t.Fatalf("prepareUUIDBackupInRoot(uuid -> write-lock) = %v, want ErrFSCorrupt", bakErr)
 	}
@@ -160,7 +162,7 @@ func TestUUIDHardLinksPreserveWriteTxnAndExternalPOSIXFSetlk(t *testing.T) {
 	if err = os.Link(wlPath, uuidPath); err != nil {
 		t.Fatalf("Link(write-lock -> uuid): %v", err)
 	}
-	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n"), nil); !errors.Is(wErr, svn.ErrFSCorrupt) {
+	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n")); !errors.Is(wErr, svn.ErrFSCorrupt) {
 		t.Fatalf("writeUUIDInDBRoot(uuid -> write-lock) = %v, want ErrFSCorrupt", wErr)
 	}
 
@@ -186,7 +188,7 @@ func TestUUIDHardLinksPreserveWriteTxnAndExternalPOSIXFSetlk(t *testing.T) {
 		close(releaseTxn)
 		t.Fatalf("Link(txn-current-lock -> uuid): %v", err)
 	}
-	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n"), nil); !errors.Is(wErr, svn.ErrFSCorrupt) {
+	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n")); !errors.Is(wErr, svn.ErrFSCorrupt) {
 		close(releaseTxn)
 		t.Fatalf("writeUUIDInDBRoot(uuid -> txn-current-lock) = %v, want ErrFSCorrupt", wErr)
 	}
@@ -219,7 +221,7 @@ func TestUUIDHardLinksPreserveWriteTxnAndExternalPOSIXFSetlk(t *testing.T) {
 		close(releaseTxn)
 		t.Fatalf("Link(external-fsetlk-target -> uuid): %v", err)
 	}
-	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n"), nil); wErr != nil {
+	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n")); wErr != nil {
 		close(releaseTxn)
 		t.Fatalf("writeUUIDInDBRoot(uuid -> external-fsetlk-target): %v", wErr)
 	}
@@ -273,5 +275,61 @@ func TestRevpropsReadableUnderSearchOnlyShard(t *testing.T) {
 	}
 	if len(props["svn:date"]) == 0 {
 		t.Fatalf("expected svn:date in RevisionProps(0), got %v", props)
+	}
+}
+
+func TestUUIDRollbackFailurePreservesHardLinkBackup(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "uuid-preserve-backup")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	origUUIDBytes := testutil.ReadFile(t, filepath.Join(dbDir, "uuid"))
+
+	dbRoot, err := os.OpenRoot(dbDir)
+	if err != nil {
+		t.Fatalf("OpenRoot(db): %v", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+
+	dstInfo, targetPerm, hasExplicit, err := resolveUUIDTargetPerm(dbRoot)
+	if err != nil {
+		t.Fatalf("resolveUUIDTargetPerm: %v", err)
+	}
+	tmp, tmpRel, err := openDBRootTempFile(dbRoot, ".uuid-tmp-", txnTempFileMode)
+	if err != nil {
+		t.Fatalf("openDBRootTempFile: %v", err)
+	}
+	tmpInfo, err := stageUUIDTemp(tmp, []byte("ffffffff-eeee-4ddd-8ccc-bbbbbbbbbbbb\n"), targetPerm, hasExplicit)
+	if err != nil {
+		t.Fatalf("stageUUIDTemp: %v", err)
+	}
+
+	pubErr := publishPinnedUUIDInRoot(ctx, dbRoot, tmpRel, tmp, tmpInfo, dstInfo, func() {
+		_ = os.Remove(filepath.Join(dbDir, "uuid"))
+		_ = os.Mkdir(filepath.Join(dbDir, "uuid"), 0o700)
+		_ = os.WriteFile(filepath.Join(dbDir, "uuid", "occupant"), []byte("busy"), 0o600)
+	})
+	if !errors.Is(pubErr, svn.ErrFSCorrupt) || !strings.Contains(pubErr.Error(), ".uuid-bak-") {
+		t.Fatalf("publishPinnedUUIDInRoot(nonempty dir) = %v, want ErrFSCorrupt mentioning preserved .uuid-bak-* path", pubErr)
+	}
+	entries, err := os.ReadDir(dbDir)
+	if err != nil {
+		t.Fatalf("ReadDir(db): %v", err)
+	}
+	var foundBackup []byte
+	for _, ent := range entries {
+		if strings.HasPrefix(ent.Name(), ".uuid-bak-") {
+			foundBackup = testutil.ReadFile(t, filepath.Join(dbDir, ent.Name()))
+		}
+	}
+	if !bytes.Equal(foundBackup, origUUIDBytes) {
+		t.Fatalf("preserved backup = %q, want original %q", foundBackup, origUUIDBytes)
 	}
 }
