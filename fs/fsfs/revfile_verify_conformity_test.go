@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
@@ -30,6 +31,7 @@ func TestPackManifestLineFormatExactShardSizeAndRootConfinement(t *testing.T) {
 	for _, bad := range []string{
 		"",
 		"0\n120\n",
+		"0\n120\n240\n360\n\n",
 		"0\n120\n240\n360\n480\n",
 		"0 120\n240\n360\n",
 		"0\n\n120\n240\n",
@@ -89,16 +91,42 @@ func verifyPhysicalPackTruncatedAndSymlinkManifestRejected(t *testing.T) {
 	if err = dbRoot.WriteFile("revs/0.pack/pack", append(bytes.Clone(r0Bytes), r1Bytes...), 0o600); err != nil {
 		t.Fatalf("write pack: %v", err)
 	}
+	// First verify that the valid two-entry manifest opens both r0 and r1 cleanly
+	// and that a concurrent minUnpackedRev advance after resolving a loose path retries onto 0.pack/pack.
+	validManifest := []byte("0\n" + strconv.Itoa(len(r0Bytes)) + "\n")
+	if err = dbRoot.WriteFile("revs/0.pack/manifest", validManifest, 0o600); err != nil {
+		t.Fatalf("write valid manifest: %v", err)
+	}
+	if err = dbRoot.WriteFile("min-unpacked-rev", []byte("2\n"), 0o600); err != nil {
+		t.Fatalf("write min-unpacked-rev: %v", err)
+	}
+	_ = dbRoot.RemoveAll("revs/0")
+
+	validFS, err := Open(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("Open(validFS): %v", err)
+	}
+	for _, rev := range []svn.Revnum{0, 1} {
+		if _, rErr := validFS.RevisionRoot(ctx, rev); rErr != nil {
+			testutil.Close(t, validFS)
+			t.Fatalf("RevisionRoot(%d) on valid packed fixture: %v", rev, rErr)
+		}
+	}
+	staleLoosePath := formatRevisionFilePath(validFS.path, 0, 1, true, false)
+	retriedFile, _, retryErr := validFS.openRevisionDataAt(ctx, 1, 0, staleLoosePath, 0, revEndToEOF)
+	if retryErr != nil {
+		testutil.Close(t, validFS)
+		t.Fatalf("openRevisionDataAt(concurrent minUnpackedRev advance) = %v, want nil", retryErr)
+	}
+	_ = retriedFile.close()
+	testutil.Close(t, validFS)
+
 	// Truncate manifest to 1 line ("0\n") instead of 2: reading r0 must fail with
 	// ErrFSCorrupt rather than extending r0's range to EOF (which holds r1's trailer).
 	manifestPath := filepath.Join(repoDir, "db", "revs", "0.pack", "manifest")
 	if err = dbRoot.WriteFile("revs/0.pack/manifest", []byte("0\n"), 0o600); err != nil {
 		t.Fatalf("write truncated manifest: %v", err)
 	}
-	if err = dbRoot.WriteFile("min-unpacked-rev", []byte("2\n"), 0o600); err != nil {
-		t.Fatalf("write min-unpacked-rev: %v", err)
-	}
-	_ = dbRoot.RemoveAll("revs/0")
 
 	reopened, err := Open(ctx, repoDir)
 	if err != nil {
@@ -112,10 +140,16 @@ func verifyPhysicalPackTruncatedAndSymlinkManifestRejected(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		return
 	}
-	outsideFile := filepath.Join(t.TempDir(), "outside-manifest")
-	if err = os.WriteFile(outsideFile, []byte("0\n120\n"), 0o600); err != nil {
+	outsideDir := t.TempDir()
+	outsideRoot, err := os.OpenRoot(outsideDir)
+	if err != nil {
+		t.Fatalf("OpenRoot(outside): %v", err)
+	}
+	defer func() { _ = outsideRoot.Close() }()
+	if err = outsideRoot.WriteFile("outside-manifest", validManifest, 0o600); err != nil {
 		t.Fatalf("write outside manifest: %v", err)
 	}
+	outsideFile := filepath.Join(outsideDir, "outside-manifest")
 	_ = os.Remove(manifestPath)
 	if symErr := os.Symlink(outsideFile, manifestPath); symErr != nil {
 		t.Fatalf("Symlink(manifest): %v", symErr)
@@ -125,6 +159,9 @@ func verifyPhysicalPackTruncatedAndSymlinkManifestRejected(t *testing.T) {
 		t.Fatalf("Open(fresh): %v", err)
 	}
 	defer testutil.Close(t, fresh)
+	if _, err = fresh.loadPackManifest(ctx, "0", filepath.Join("revs", "0.pack", "manifest")); err == nil {
+		t.Fatal("loadPackManifest succeeded across escaping pack manifest symlink")
+	}
 	if _, err = fresh.RevisionRoot(ctx, 0); err == nil {
 		t.Fatal("RevisionRoot(0) succeeded across escaping pack manifest symlink")
 	}

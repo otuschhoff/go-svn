@@ -369,7 +369,8 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 	if revision < 0 {
 		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
-	path, start, end, err := filesystem.revisionPath(ctx, revision)
+	minimum := filesystem.MinUnpackedRevision()
+	path, start, end, err := filesystem.revisionPathWithMin(ctx, revision, minimum)
 	if err != nil {
 		return nil, err
 	}
@@ -377,14 +378,14 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 	// cleanup and external packing when callers omit FS.Close(). Keep revfile
 	// handle caching enabled on POSIX platforms only.
 	if runtime.GOOS == "windows" {
-		file, _, openErr := filesystem.openRevisionUncachedAt(ctx, revision, path, start, end)
+		file, _, openErr := filesystem.openRevisionUncachedAt(ctx, revision, minimum, path, start, end)
 		return file, openErr
 	}
 	pool := filesystem.ensureRevFileCache()
 	if cached := filesystem.cachedRevisionFileAt(pool, path, start, end); cached != nil {
 		return cached, nil
 	}
-	file, info, err := filesystem.openRevisionUncachedAt(ctx, revision, path, start, end)
+	file, info, err := filesystem.openRevisionUncachedAt(ctx, revision, minimum, path, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -405,8 +406,8 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 	return file, nil
 }
 
-func (filesystem *FS) openRevisionUncachedAt(ctx context.Context, revision svn.Revnum, path string, start, end int64) (*revisionFile, os.FileInfo, error) {
-	file, info, err := filesystem.openRevisionDataAt(ctx, revision, path, start, end)
+func (filesystem *FS) openRevisionUncachedAt(ctx context.Context, revision, initialMin svn.Revnum, path string, start, end int64) (*revisionFile, os.FileInfo, error) {
+	file, info, err := filesystem.openRevisionDataAt(ctx, revision, initialMin, path, start, end)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -424,20 +425,22 @@ func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum)
 	if revision < 0 {
 		return nil, nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
-	path, start, end, err := filesystem.revisionPath(ctx, revision)
+	minimum := filesystem.MinUnpackedRevision()
+	path, start, end, err := filesystem.revisionPathWithMin(ctx, revision, minimum)
 	if err != nil {
 		return nil, nil, err
 	}
-	return filesystem.openRevisionDataAt(ctx, revision, path, start, end)
+	return filesystem.openRevisionDataAt(ctx, revision, minimum, path, start, end)
 }
 
-func (filesystem *FS) openRevisionDataAt(ctx context.Context, revision svn.Revnum, initialPath string, initialStart, initialEnd int64) (*revisionFile, os.FileInfo, error) {
+func (filesystem *FS) openRevisionDataAt(ctx context.Context, revision, initialMin svn.Revnum, initialPath string, initialStart, initialEnd int64) (*revisionFile, os.FileInfo, error) {
+	minimum := initialMin
 	path, start, end := initialPath, initialStart, initialEnd
 	for attempt := range 2 {
-		minimum := filesystem.MinUnpackedRevision()
 		if attempt > 0 {
+			minimum = filesystem.MinUnpackedRevision()
 			var err error
-			path, start, end, err = filesystem.revisionPath(ctx, revision)
+			path, start, end, err = filesystem.revisionPathWithMin(ctx, revision, minimum)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -531,11 +534,15 @@ func formatRevisionFilePath(repoPath string, shard int64, revision svn.Revnum, s
 }
 
 func (filesystem *FS) revisionPath(ctx context.Context, revision svn.Revnum) (string, int64, int64, error) {
+	return filesystem.revisionPathWithMin(ctx, revision, filesystem.MinUnpackedRevision())
+}
+
+func (filesystem *FS) revisionPathWithMin(ctx context.Context, revision, minimum svn.Revnum) (string, int64, int64, error) {
 	if filesystem.format.Layout == LayoutLinear {
 		return formatRevisionFilePath(filesystem.path, 0, revision, false, false), 0, revEndToEOF, nil
 	}
 	shard := int64(revision) / filesystem.format.ShardSize
-	if revision >= filesystem.MinUnpackedRevision() {
+	if revision >= minimum {
 		return formatRevisionFilePath(filesystem.path, shard, revision, true, false), 0, revEndToEOF, nil
 	}
 	pack := formatRevisionFilePath(filesystem.path, shard, revision, true, true)
@@ -722,9 +729,6 @@ func parsePackManifestOffsets(manifest []byte, shardSize int64) ([]int64, error)
 		rawLine, after, _ := bytes.Cut(rest, []byte{'\n'})
 		rest = after
 		rawLine = bytes.TrimSuffix(rawLine, []byte{'\r'})
-		if len(rawLine) == 0 && len(rest) == 0 {
-			break
-		}
 		if shardSize > 0 && int64(len(offsets)) >= shardSize {
 			return nil, corruptIndex("pack manifest exceeds shard size")
 		}
