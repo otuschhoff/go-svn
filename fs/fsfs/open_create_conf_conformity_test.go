@@ -73,8 +73,11 @@ func verifyConfinedSetUUIDAndPermissions(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" {
 		info, statErr := os.Stat(uuidPath)
-		if statErr != nil || info.Mode().Perm() != 0o600 {
-			t.Fatalf("db/uuid mode after SetUUID = %v (err=%v), want 0600", info.Mode().Perm(), statErr)
+		if statErr != nil {
+			t.Fatalf("Stat(db/uuid) after SetUUID: %v", statErr)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("db/uuid mode after SetUUID = %v, want 0600", info.Mode().Perm())
 		}
 	}
 	reopened, err := Open(ctx, repoDir)
