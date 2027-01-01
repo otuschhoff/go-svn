@@ -1,0 +1,226 @@
+package fsfs
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"testing"
+	"time"
+
+	fsapi "github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/testutil"
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+func TestAdvisoryAndPathLockRegularFileConfinementAndReadOnlyReplace(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// 1. Directory at db/write-lock or db/txn-current-lock fails with ErrFSCorrupt.
+	repoDir := filepath.Join(t.TempDir(), "lock-dir-corrupt")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	writeLock := filepath.Join(repoDir, "db", "write-lock")
+	_ = os.Remove(writeLock)
+	if err = os.Mkdir(writeLock, 0o750); err != nil {
+		t.Fatalf("Mkdir(write-lock): %v", err)
+	}
+	if _, err = fsys.Lock(ctx, "/f.txt", "", "alice", "", time.Time{}, false); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("Lock(directory at db/write-lock) = %v, want ErrFSCorrupt", err)
+	}
+	if err = os.Remove(writeLock); err != nil {
+		t.Fatalf("Remove(write-lock dir): %v", err)
+	}
+
+	// Missing db/write-lock is recreated exclusively via O_EXCL and Lock succeeds.
+	lk, err := fsys.Lock(ctx, "/f.txt", "", "alice", "created lockfile", time.Time{}, false)
+	if err != nil || lk == nil {
+		t.Fatalf("Lock(after missing db/write-lock) = (%v, %v)", lk, err)
+	}
+
+	// 2. Read-only (0444) lock files and parent indexes can be stolen, updated,
+	// read via GetLock/GetLocks, and removed via UnlockBatch on both Windows and POSIX.
+	verifyReadOnlyBatchLocksLifecycle(t)
+
+	// 3. In-root symlinks at db/write-lock, db/txn-current-lock, protorev-lock,
+	// and db/locks/<shard>/<digest> are rejected with ErrFSCorrupt without
+	// placing advisory locks on or mutating db/current.
+	if runtime.GOOS != "windows" {
+		verifyInRootSymlinkLockRejection(t)
+	}
+}
+
+func verifyReadOnlyBatchLocksLifecycle(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	repoDir := filepath.Join(t.TempDir(), "ro-batch-locks")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	// Set db/current to 0444 so lockReferencePermInRoot produces read-only 0444 lock files.
+	if err = os.Chmod(filepath.Join(repoDir, "db", "current"), 0o444); err != nil {
+		t.Fatalf("Chmod(current 0444): %v", err)
+	}
+
+	const count = 12
+	targets := make([]fsapi.BatchLockTarget, count)
+	for i := range count {
+		targets[i] = fsapi.BatchLockTarget{Path: "/dir/sub/f" + strconv.Itoa(i) + ".txt"}
+	}
+	res, err := fsys.LockBatch(ctx, targets, "alice", "ro-batch", time.Time{}, false)
+	if err != nil {
+		t.Fatalf("LockBatch(initial 0444): %v", err)
+	}
+	for i, r := range res {
+		if r.Err != nil || r.Lock == nil {
+			t.Fatalf("LockBatch[%d] = (%v, %v)", i, r.Lock, r.Err)
+		}
+	}
+
+	// Steal all 12 read-only 0444 locks in one LockBatch (exercising Windows
+	// handle-verified read-only destination replacement).
+	stolen, err := fsys.LockBatch(ctx, targets, "bob", "stolen-ro", time.Time{}, true)
+	if err != nil {
+		t.Fatalf("LockBatch(steal 0444): %v", err)
+	}
+	unlockTargets := make([]fsapi.BatchUnlockTarget, count)
+	for i, r := range stolen {
+		if r.Err != nil || r.Lock == nil || r.Lock.Owner != "bob" {
+			t.Fatalf("stolen[%d] = (%v, %v)", i, r.Lock, r.Err)
+		}
+		unlockTargets[i] = fsapi.BatchUnlockTarget{Path: r.Lock.Path, Token: r.Lock.Token}
+	}
+
+	gotLocks, err := fsys.GetLocks(ctx, "/dir", svn.DepthInfinity)
+	if err != nil || len(gotLocks) != count {
+		t.Fatalf("GetLocks(/dir) = (%d, %v), want %d", len(gotLocks), err, count)
+	}
+	single, err := fsys.GetLock(ctx, "/dir/sub/f0.txt")
+	if err != nil || single == nil || single.Owner != "bob" {
+		t.Fatalf("GetLock(f0.txt) = (%v, %v), want bob", single, err)
+	}
+
+	// Unlock all 12 read-only 0444 locks and clean up read-only 0444 parent indexes.
+	uErrs, err := fsys.UnlockBatch(ctx, unlockTargets, false)
+	if err != nil {
+		t.Fatalf("UnlockBatch(0444): %v", err)
+	}
+	for i, uErr := range uErrs {
+		if uErr != nil {
+			t.Fatalf("UnlockBatch[%d] = %v", i, uErr)
+		}
+	}
+	afterLocks, err := fsys.GetLocks(ctx, "/", svn.DepthInfinity)
+	if err != nil || len(afterLocks) != 0 {
+		t.Fatalf("GetLocks(after UnlockBatch) = (%v, %v), want empty", afterLocks, err)
+	}
+
+	// GetLock and GetLocks on a repository whose db/ directory is absent return empty/nil cleanly.
+	ghost := &FS{path: filepath.Join(t.TempDir(), "missing-repo")}
+	if lk, gErr := ghost.GetLock(ctx, "/x"); gErr != nil || lk != nil {
+		t.Fatalf("ghost.GetLock = (%v, %v), want (nil, nil)", lk, gErr)
+	}
+	if lks, gErr := ghost.GetLocks(ctx, "/", svn.DepthInfinity); gErr != nil || len(lks) != 0 {
+		t.Fatalf("ghost.GetLocks = (%v, %v), want (empty, nil)", lks, gErr)
+	}
+
+	// sleepLockRetry honors immediate context cancellation.
+	cCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	var timer *time.Timer
+	delay := time.Millisecond
+	if sErr := sleepLockRetry(cCtx.Done(), cCtx.Err, &timer, &delay); !errors.Is(sErr, context.Canceled) {
+		t.Fatalf("sleepLockRetry(canceled) = %v, want context.Canceled", sErr)
+	}
+}
+
+func verifyInRootSymlinkLockRejection(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	repoDir := filepath.Join(t.TempDir(), "inroot-symlink-locks")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	curPath := filepath.Join(repoDir, "db", "current")
+	if err = os.Chmod(curPath, 0o640); err != nil {
+		t.Fatalf("Chmod(current 0640): %v", err)
+	}
+
+	// 1. In-root symlink db/write-lock -> current fails with ErrFSCorrupt.
+	writeLockPath := filepath.Join(repoDir, "db", "write-lock")
+	_ = os.Remove(writeLockPath)
+	if err = os.Symlink("current", writeLockPath); err != nil {
+		t.Fatalf("Symlink(write-lock -> current): %v", err)
+	}
+	if _, err = fsys.Lock(ctx, "/a.txt", "", "alice", "", time.Time{}, false); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("Lock(write-lock -> current) = %v, want ErrFSCorrupt", err)
+	}
+	_ = os.Remove(writeLockPath)
+
+	// 2. In-root symlink db/txn-current-lock -> current fails BeginTxn with ErrFSCorrupt.
+	txnCurLockPath := filepath.Join(repoDir, "db", "txn-current-lock")
+	_ = os.Remove(txnCurLockPath)
+	if err = os.Symlink("current", txnCurLockPath); err != nil {
+		t.Fatalf("Symlink(txn-current-lock -> current): %v", err)
+	}
+	if _, err = fsys.BeginTxn(ctx, 0); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("BeginTxn(txn-current-lock -> current) = %v, want ErrFSCorrupt", err)
+	}
+	_ = os.Remove(txnCurLockPath)
+
+	// 3. In-root symlink protorev-lock -> ../current fails OpenTxn with ErrFSCorrupt.
+	tx, err := fsys.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	txImpl := tx.(*Transaction)
+	protoLockPath := txImpl.protorevPath() + "-lock"
+	_ = os.Remove(protoLockPath)
+	if err = os.Symlink("../current", protoLockPath); err != nil {
+		t.Fatalf("Symlink(protorev-lock -> ../current): %v", err)
+	}
+	if _, err = fsys.OpenTxn(ctx, tx.Name()); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("OpenTxn(protorev-lock -> ../current) = %v, want ErrFSCorrupt", err)
+	}
+	_ = os.Remove(protoLockPath)
+	if err = os.WriteFile(protoLockPath, nil, 0o600); err != nil {
+		t.Fatalf("restore protorev-lock: %v", err)
+	}
+	_ = tx.Abort(ctx)
+
+	// 4. In-root symlink at db/locks/<shard>/<digest> -> ../../current is rejected
+	// by writeLockFile and removeLockFile without altering db/current's mode or contents.
+	leafTarget := fsys.lockPath(lockDigest("/sym.txt"))
+	if err = os.MkdirAll(filepath.Dir(leafTarget), 0o750); err != nil {
+		t.Fatalf("MkdirAll(lock shard): %v", err)
+	}
+	if err = os.Symlink("../../current", leafTarget); err != nil {
+		t.Fatalf("Symlink(leafTarget -> ../../current): %v", err)
+	}
+	if err = writeLockFile(leafTarget, svn.Props{"path": []byte("/sym.txt")}, 0o444); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("writeLockFile(in-root symlink) = %v, want ErrFSCorrupt", err)
+	}
+	if err = removeLockFile(leafTarget); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("removeLockFile(in-root symlink) = %v, want ErrFSCorrupt", err)
+	}
+	curInfo, err := os.Stat(curPath)
+	if err != nil || curInfo.Mode().Perm() != 0o640 {
+		t.Fatalf("db/current mode = (%v, %v), want 0640", curInfo, err)
+	}
+	if gotCur := string(testutil.ReadFile(t, curPath)); gotCur != "0\n" {
+		t.Fatalf("db/current = %q, want \"0\\n\"", gotCur)
+	}
+}

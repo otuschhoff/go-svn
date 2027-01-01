@@ -67,6 +67,14 @@ type preparedBatchLock struct {
 	children []string
 }
 
+func (filesystem *FS) openOptionalDBRoot() (*os.Root, error) {
+	dbRoot, err := filesystem.openDBRoot()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return dbRoot, err
+}
+
 // GetLock returns the active lock on nodePath, or nil if there is none.
 func (filesystem *FS) GetLock(ctx context.Context, nodePath string) (*svn.Lock, error) {
 	if filesystem == nil {
@@ -80,7 +88,13 @@ func (filesystem *FS) GetLock(ctx context.Context, nodePath string) (*svn.Lock, 
 	if err != nil {
 		return nil, err
 	}
-	lock, _, err := readLockFile(filesystem.lockPath(lockDigest(canonical)))
+	dbRoot, err := filesystem.openOptionalDBRoot()
+	if err != nil || dbRoot == nil {
+		return nil, err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	relPath := lockRelPath(lockDigest(canonical))
+	lock, _, err := readLockFileInRoot(ctx.Done(), ctx.Err, dbRoot, relPath, filesystem.lockPathFromRel(relPath))
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +177,12 @@ func (filesystem *FS) lockBatchUnderLock(
 	if err != nil {
 		return err
 	}
-	perm := filesystem.lockReferencePerm()
+	dbRoot, err := filesystem.openDBRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	perm := lockReferencePermInRoot(dbRoot)
 	now := time.Now().UTC()
 	var (
 		dirty      map[string][]string
@@ -175,7 +194,7 @@ func (filesystem *FS) lockBatchUnderLock(
 			results[i].Err = ctxErr
 			continue
 		}
-		lk, digest, children, stepErr := filesystem.prepareLockUnderLock(ctx, t, head, root, owner, comment, now, expiration, steal, inBatchMap)
+		lk, digest, children, stepErr := filesystem.prepareLockUnderLock(ctx, dbRoot, t, head, root, owner, comment, now, expiration, steal, inBatchMap)
 		if stepErr != nil {
 			results[i].Err = stepErr
 			continue
@@ -191,15 +210,43 @@ func (filesystem *FS) lockBatchUnderLock(
 	// Apache Subversion 1.15.0 libsvn_fs_fs/lock.c:697-714 updates ancestor
 	// digest indexes BEFORE publishing leaf lock files so an interrupted
 	// batch never leaves unindexed leaf locks invisible to GetLocks/Delete.
-	if err = filesystem.applyLockIndexUpdates(dirty, true, perm); err != nil {
+	if err = filesystem.applyLockIndexUpdatesInRoot(ctx.Done(), ctx.Err, dbRoot, dirty, true, perm); err != nil {
 		return err
 	}
-	filesystem.publishBatchLockLeaves(ctx, prepared, dirty, perm, results)
+	filesystem.publishBatchLockLeavesInRoot(ctx, dbRoot, prepared, dirty, perm, results)
 	return nil
 }
 
 func (filesystem *FS) publishBatchLockLeaves(
 	ctx context.Context,
+	prepared []preparedBatchLock,
+	dirty map[string][]string,
+	perm os.FileMode,
+	results []fsapi.BatchLockResult,
+) {
+	if len(prepared) == 0 {
+		return
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		for _, p := range prepared {
+			results[p.index].Err = ctxErr
+		}
+		return
+	}
+	dbRoot, err := filesystem.openDBRoot()
+	if err != nil {
+		for _, p := range prepared {
+			results[p.index].Err = err
+		}
+		return
+	}
+	defer func() { _ = dbRoot.Close() }()
+	filesystem.publishBatchLockLeavesInRoot(ctx, dbRoot, prepared, dirty, perm, results)
+}
+
+func (filesystem *FS) publishBatchLockLeavesInRoot(
+	ctx context.Context,
+	dbRoot *os.Root,
 	prepared []preparedBatchLock,
 	dirty map[string][]string,
 	perm os.FileMode,
@@ -211,7 +258,7 @@ func (filesystem *FS) publishBatchLockLeaves(
 			continue
 		}
 		children := mergeLockChildren(p.children, dirty[p.lock.Path])
-		if writeErr := filesystem.writeLockLeaf(p.digest, p.lock, children, perm); writeErr != nil {
+		if writeErr := filesystem.writeLockLeafInRoot(dbRoot, p.digest, p.lock, children, perm); writeErr != nil {
 			results[p.index].Err = writeErr
 			continue
 		}
@@ -263,6 +310,7 @@ func (filesystem *FS) openBatchLockRoot(ctx context.Context, targets []fsapi.Bat
 
 func (filesystem *FS) prepareLockUnderLock(
 	ctx context.Context,
+	dbRoot *os.Root,
 	t fsapi.BatchLockTarget,
 	head svn.Revnum,
 	root fsapi.Root,
@@ -292,7 +340,8 @@ func (filesystem *FS) prepareLockUnderLock(
 		}
 	}
 	digest := lockDigest(canonical)
-	existing, children, err := readLockFile(filesystem.lockPath(digest))
+	relPath := lockRelPath(digest)
+	existing, children, err := readLockFileInRoot(ctx.Done(), ctx.Err, dbRoot, relPath, filesystem.lockPathFromRel(relPath))
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -354,7 +403,7 @@ func (filesystem *FS) checkLockTargetWithRoot(ctx context.Context, head svn.Revn
 	return nil
 }
 
-func (filesystem *FS) writeLockLeaf(digest string, lock *svn.Lock, children []string, perm os.FileMode) error {
+func (filesystem *FS) writeLockLeafInRoot(dbRoot *os.Root, digest string, lock *svn.Lock, children []string, perm os.FileMode) error {
 	davFlag := lockDAVFalseBytes
 	if lock.IsDAVComment {
 		davFlag = lockDAVTrueBytes
@@ -373,7 +422,8 @@ func (filesystem *FS) writeLockLeaf(digest string, lock *svn.Lock, children []st
 	if len(children) > 0 {
 		values["children"] = formatLockChildrenSlice(children)
 	}
-	return writeLockFile(filesystem.lockPath(digest), values, perm)
+	relPath := lockRelPath(digest)
+	return writeLockFileInRoot(dbRoot, relPath, filesystem.lockPathFromRel(relPath), values, perm)
 }
 
 // Unlock removes a lock after checking its token and owner unless breakLock is set.
@@ -404,7 +454,12 @@ func (filesystem *FS) UnlockBatch(ctx context.Context, targets []fsapi.BatchUnlo
 	}
 	errs := make([]error, len(targets))
 	err := filesystem.withDBLock(ctx, "write-lock", func() error {
-		perm := filesystem.lockReferencePerm()
+		dbRoot, err := filesystem.openDBRoot()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = dbRoot.Close() }()
+		perm := lockReferencePermInRoot(dbRoot)
 		now := time.Now()
 		var dirty map[string][]string
 		for i, t := range targets {
@@ -412,7 +467,7 @@ func (filesystem *FS) UnlockBatch(ctx context.Context, targets []fsapi.BatchUnlo
 				errs[i] = ctxErr
 				continue
 			}
-			canonical, digest, stepErr := filesystem.unlockOneUnderLock(ctx, t, now, breakLock, perm)
+			canonical, digest, stepErr := filesystem.unlockOneUnderLock(ctx, dbRoot, t, now, breakLock, perm)
 			if stepErr != nil {
 				errs[i] = stepErr
 				continue
@@ -422,7 +477,7 @@ func (filesystem *FS) UnlockBatch(ctx context.Context, targets []fsapi.BatchUnlo
 			}
 			scheduleLockAncestors(dirty, canonical, digest)
 		}
-		return filesystem.applyLockIndexUpdates(dirty, false, perm)
+		return filesystem.applyLockIndexUpdatesInRoot(ctx.Done(), ctx.Err, dbRoot, dirty, false, perm)
 	})
 	if err != nil {
 		return nil, err
@@ -432,6 +487,7 @@ func (filesystem *FS) UnlockBatch(ctx context.Context, targets []fsapi.BatchUnlo
 
 func (filesystem *FS) unlockOneUnderLock(
 	ctx context.Context,
+	dbRoot *os.Root,
 	t fsapi.BatchUnlockTarget,
 	now time.Time,
 	breakLock bool,
@@ -442,8 +498,9 @@ func (filesystem *FS) unlockOneUnderLock(
 		return "", "", err
 	}
 	digest := lockDigest(canonical)
-	filePath := filesystem.lockPath(digest)
-	lock, children, err := readLockFile(filePath)
+	relPath := lockRelPath(digest)
+	label := filesystem.lockPathFromRel(relPath)
+	lock, children, err := readLockFileInRoot(ctx.Done(), ctx.Err, dbRoot, relPath, label)
 	if err != nil {
 		return "", "", err
 	}
@@ -462,10 +519,10 @@ func (filesystem *FS) unlockOneUnderLock(
 		}
 	}
 	if len(children) > 0 {
-		if writeErr := writeLockFile(filePath, svn.Props{"children": formatLockChildrenSlice(children)}, perm); writeErr != nil {
+		if writeErr := writeLockFileInRoot(dbRoot, relPath, label, svn.Props{"children": formatLockChildrenSlice(children)}, perm); writeErr != nil {
 			return "", "", writeErr
 		}
-	} else if rmErr := removeLockFile(filePath); rmErr != nil {
+	} else if rmErr := removeLockFileInRoot(dbRoot, relPath); rmErr != nil {
 		return "", "", rmErr
 	}
 	return canonical, digest, nil
@@ -490,30 +547,47 @@ func (filesystem *FS) applyLockIndexUpdates(dirty map[string][]string, add bool,
 	if len(dirty) == 0 {
 		return nil
 	}
+	dbRoot, err := filesystem.openDBRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	return filesystem.applyLockIndexUpdatesInRoot(nil, nil, dbRoot, dirty, add, perm)
+}
+
+func (filesystem *FS) applyLockIndexUpdatesInRoot(done <-chan struct{}, ctxErr func() error, dbRoot *os.Root, dirty map[string][]string, add bool, perm os.FileMode) error {
+	if len(dirty) == 0 {
+		return nil
+	}
 	parents := make([]string, 0, len(dirty))
 	for parent := range dirty {
 		parents = append(parents, parent)
 	}
 	slices.Sort(parents)
 	for _, parent := range parents {
-		if err := updateLockIndexBatch(filesystem.lockPath(lockDigest(parent)), dirty[parent], add, perm); err != nil {
+		relPath := lockRelPath(lockDigest(parent))
+		if err := updateLockIndexBatchInRoot(done, ctxErr, dbRoot, relPath, filesystem.lockPathFromRel(relPath), dirty[parent], add, perm); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (filesystem *FS) lockReferencePerm() os.FileMode {
-	dbRoot, err := os.OpenRoot(filepath.Join(filesystem.path, "db"))
-	if err != nil {
-		return txnHashFileMode
-	}
-	info, statErr := dbRoot.Stat("current")
-	_ = dbRoot.Close()
-	if statErr == nil {
+func lockReferencePermInRoot(dbRoot *os.Root) os.FileMode {
+	if info, statErr := dbRoot.Stat("current"); statErr == nil {
 		return info.Mode().Perm()
 	}
 	return txnHashFileMode
+}
+
+func (filesystem *FS) lockReferencePerm() os.FileMode {
+	dbRoot, err := filesystem.openDBRoot()
+	if err != nil {
+		return txnHashFileMode
+	}
+	perm := lockReferencePermInRoot(dbRoot)
+	_ = dbRoot.Close()
+	return perm
 }
 
 const (
@@ -543,63 +617,97 @@ func hasNonDirLockAncestorInRoot(root *os.Root, relPath string) bool {
 	return false
 }
 
-func openLockInRootOnce(rootDir, relPath string, retries int) (*os.File, bool, error) {
-	root, err := os.OpenRoot(rootDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, fmt.Errorf("open lock root %q: %w", rootDir, err)
-	}
+func openLockFileInRootOnce(root *os.Root, relPath string, retries int) (*os.File, bool, error) {
 	f, openErr := root.OpenFile(relPath, openRevFileFlags, 0)
 	if openErr == nil {
-		_ = root.Close()
 		return f, false, nil
 	}
 	if errors.Is(openErr, os.ErrNotExist) {
-		_ = root.Close()
 		return nil, false, nil
 	}
 	if !errors.Is(openErr, os.ErrPermission) {
 		if st, stErr := root.Lstat(relPath); stErr == nil && !st.Mode().IsRegular() {
-			_ = root.Close()
 			return nil, false, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
 		}
 		if hasNonDirLockAncestorInRoot(root, relPath) {
-			_ = root.Close()
 			return nil, false, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
 		}
 	}
-	_ = root.Close()
 	if shouldRetryConfinedOpen(openErr, retries) {
 		return nil, true, nil
 	}
 	return nil, false, fmt.Errorf("open lock file %q: %w", relPath, openErr)
 }
 
+func sleepLockRetry(done <-chan struct{}, ctxErr func() error, timer **time.Timer, delay *time.Duration) error {
+	if done == nil || ctxErr == nil {
+		time.Sleep(*delay)
+		*delay = min(2*(*delay), winMetadataMaxDelay)
+		return nil
+	}
+	if err := ctxErr(); err != nil {
+		return err
+	}
+	if *timer == nil {
+		*timer = time.NewTimer(*delay)
+	} else {
+		(*timer).Reset(*delay)
+	}
+	select {
+	case <-done:
+		return ctxErr()
+	case <-(*timer).C:
+	}
+	*delay = min(2*(*delay), winMetadataMaxDelay)
+	return nil
+}
+
 func readLockBytes(name string) ([]byte, error) {
 	rootDir, relPath := splitLockConfinementRoot(name)
-	delay := time.Millisecond
-	var (
-		f   *os.File
-		err error
-	)
-	for retries := 0; ; retries++ {
-		var retry bool
-		f, retry, err = openLockInRootOnce(rootDir, relPath, retries)
-		if !retry {
-			break
-		}
-		time.Sleep(delay)
-		delay = min(2*delay, winMetadataMaxDelay)
+	root, err := os.OpenRoot(rootDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
+	if err != nil {
+		return nil, fmt.Errorf("open lock root %q: %w", rootDir, err)
+	}
+	defer func() { _ = root.Close() }()
+	return readLockBytesInRoot(nil, nil, root, relPath, name)
+}
+
+func openLockWithRetryInRoot(done <-chan struct{}, ctxErr func() error, root *os.Root, relPath string) (*os.File, error) {
+	delay := time.Millisecond
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for retries := 0; ; retries++ {
+		if ctxErr != nil {
+			if cErr := ctxErr(); cErr != nil {
+				return nil, cErr
+			}
+		}
+		f, retry, err := openLockFileInRootOnce(root, relPath, retries)
+		if !retry {
+			return f, err
+		}
+		if sleepErr := sleepLockRetry(done, ctxErr, &timer, &delay); sleepErr != nil {
+			return nil, sleepErr
+		}
+	}
+}
+
+func readLockBytesInRoot(done <-chan struct{}, ctxErr func() error, root *os.Root, relPath, label string) ([]byte, error) {
+	f, err := openLockWithRetryInRoot(done, ctxErr, root, relPath)
 	if err != nil || f == nil {
 		return nil, err
 	}
 	info, statErr := f.Stat()
 	if statErr != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("stat lock file %q: %w", name, statErr)
+		return nil, fmt.Errorf("stat lock file %q: %w", label, statErr)
 	}
 	if !info.Mode().IsRegular() {
 		_ = f.Close()
@@ -616,10 +724,10 @@ func readLockBytes(name string) ([]byte, error) {
 	data, readErr := io.ReadAll(reader)
 	closeErr := f.Close()
 	if readErr != nil {
-		return nil, fmt.Errorf("read lock file %q: %w", name, readErr)
+		return nil, fmt.Errorf("read lock file %q: %w", label, readErr)
 	}
 	if closeErr != nil {
-		return nil, fmt.Errorf("close lock file %q: %w", name, closeErr)
+		return nil, fmt.Errorf("close lock file %q: %w", label, closeErr)
 	}
 	if int64(len(data)) > maxLockFileBytes {
 		return nil, corruptIndex("metadata file exceeds maximum size")
@@ -733,12 +841,25 @@ func buildUpdatedLockChildren(raw []byte, childDigests []string, add bool) (map[
 }
 
 func updateLockIndexBatch(name string, childDigests []string, add bool, perm os.FileMode) error {
-	data, err := readLockBytes(name)
+	rootDir, relPath := splitLockConfinementRoot(name)
+	root, err := os.OpenRoot(rootDir)
+	if errors.Is(err, os.ErrNotExist) && !add {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open lock root %q: %w", rootDir, err)
+	}
+	defer func() { _ = root.Close() }()
+	return updateLockIndexBatchInRoot(nil, nil, root, relPath, name, childDigests, add, perm)
+}
+
+func updateLockIndexBatchInRoot(done <-chan struct{}, ctxErr func() error, root *os.Root, relPath, label string, childDigests []string, add bool, perm os.FileMode) error {
+	data, err := readLockBytesInRoot(done, ctxErr, root, relPath, label)
 	if err != nil || (!add && data == nil) {
 		return err
 	}
 	if data == nil && len(childDigests) == 1 {
-		return writeLockFile(name, svn.Props{"children": formatLockChildrenSlice(childDigests)}, perm)
+		return writeLockFileInRoot(root, relPath, label, svn.Props{"children": formatLockChildrenSlice(childDigests)}, perm)
 	}
 	values, err := readLockHash(data)
 	if err != nil {
@@ -754,14 +875,14 @@ func updateLockIndexBatch(name string, childDigests []string, add bool, perm os.
 		return nil
 	}
 	if len(set) == 0 && len(values["path"]) == 0 {
-		return removeLockFile(name)
+		return removeLockFileInRoot(root, relPath)
 	}
 	if len(set) == 0 {
 		delete(values, "children")
 	} else {
 		values["children"] = formatSortedLockChildren(set)
 	}
-	return writeLockFile(name, values, perm)
+	return writeLockFileInRoot(root, relPath, label, values, perm)
 }
 
 func openLockTempFileInRoot(root *os.Root, relDir string, perm os.FileMode) (*os.File, string, error) {
@@ -796,46 +917,49 @@ func openLockTempFileInRoot(root *os.Root, relDir string, perm os.FileMode) (*os
 	return tmp, tmpRel, nil
 }
 
-func renameLockInRootWithRetry(root *os.Root, tmpRel, relPath string) error {
-	delay := time.Millisecond
-	for retries := 0; ; retries++ {
-		err := root.Rename(tmpRel, relPath)
-		if err == nil {
-			return nil
-		}
-		if !shouldRetryConfinedOpen(err, retries) {
-			return fmt.Errorf("publish lock file %s: %w", relPath, err)
-		}
-		time.Sleep(delay)
-		delay = min(2*delay, winMetadataMaxDelay)
-	}
-}
-
-func writeAndCloseLockTemp(tmp *os.File, data []byte, perm os.FileMode) error {
-	_, err := tmp.Write(data)
+func stageLockTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileInfo, error) {
+	tmpInfo, err := tmp.Stat()
 	if err == nil {
+		_, err = tmp.Write(data)
+	}
+	if err == nil && runtime.GOOS != "windows" {
 		err = tmp.Chmod(perm)
 	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
 	if err != nil {
-		return fmt.Errorf("write lock temp file: %w", err)
+		_ = tmp.Close()
+		return tmpInfo, fmt.Errorf("write lock temp file: %w", err)
 	}
-	return nil
+	return tmpInfo, nil
 }
 
-func replaceStagedLockInRoot(root *os.Root, tmpRel, relPath string, dstPerm os.FileMode, readOnlyDst bool) error {
-	if runtime.GOOS == "windows" && readOnlyDst {
-		if chmodErr := root.Chmod(relPath, dstPerm|0o200); chmodErr != nil {
-			return fmt.Errorf("make lock file %s writable for replacement: %w", relPath, chmodErr)
-		}
-	}
-	if err := renameLockInRootWithRetry(root, tmpRel, relPath); err != nil {
-		if runtime.GOOS == "windows" && readOnlyDst {
-			_ = root.Chmod(relPath, dstPerm)
-		}
+func publishPinnedLockInRoot(root *os.Root, tmpRel, relPath string, tmp *os.File, tmpInfo os.FileInfo, perm os.FileMode) error {
+	const corruptMsg = "staged lock file changed during publication"
+	pin, err := preparePinnedForRename(root, tmpRel, tmp, tmpInfo, corruptMsg)
+	if err != nil {
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
 		return err
+	}
+	if err = verifyStagedEntryInRoot(root, tmpRel, tmpInfo, corruptMsg); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		return err
+	}
+	if err = renameInDBRootRetry(root, tmpRel, relPath); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		return err
+	}
+	if err = verifyStagedEntryInRoot(root, relPath, tmpInfo, corruptMsg); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		return err
+	}
+	closeErr := pin.Close()
+	if closeErr == nil && runtime.GOOS == "windows" && perm&0o200 == 0 {
+		_, closeErr = setWindowsReadOnlyInRoot(root, relPath, tmpInfo, true)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("finalize lock file %s: %w", relPath, closeErr)
 	}
 	return nil
 }
@@ -844,31 +968,32 @@ func replaceStagedLockInRoot(root *os.Root, tmpRel, relPath string, dstPerm os.F
 // rename without fsync confined under os.OpenRoot(<repo>/db), matching
 // subversion/libsvn_fs_fs/lock.c:59-75 (write_digest_file ->
 // svn_io_file_rename2(..., flush_to_disk=FALSE) + svn_io_copy_perms). It
-// creates the shard directory only on ENOENT and applies tmp.Chmod(perm) before
-// closing so published permissions match db/current regardless of the process umask.
+// creates the shard directory only on ENOENT, pins staged identity across
+// publication, and updates Windows read-only destination attributes strictly
+// through verified handles rather than pathname Root.Chmod.
 func writeLockFile(name string, values svn.Props, perm os.FileMode) error {
-	data := acquireTxnScratchBuf()
-	defer releaseTxnScratchBuf(data)
-	if err := hashfile.Write(data, values); err != nil {
-		return fmt.Errorf("encode lock hashfile %s: %w", name, err)
-	}
 	rootDir, relPath := splitLockConfinementRoot(name)
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return fmt.Errorf("open lock root %q: %w", rootDir, err)
 	}
 	defer func() { _ = root.Close() }()
+	return writeLockFileInRoot(root, relPath, name, values, perm)
+}
+
+func writeLockFileInRoot(root *os.Root, relPath, label string, values svn.Props, perm os.FileMode) error {
+	data := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(data)
+	if err := hashfile.Write(data, values); err != nil {
+		return fmt.Errorf("encode lock hashfile %s: %w", label, err)
+	}
 	if hasNonDirLockAncestorInRoot(root, relPath) {
 		return lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
 	}
-	var dstPerm os.FileMode
-	readOnlyDst := false
 	if dstInfo, statErr := root.Lstat(relPath); statErr == nil {
-		if !dstInfo.Mode().IsRegular() {
+		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
 			return lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
 		}
-		dstPerm = dstInfo.Mode().Perm()
-		readOnlyDst = dstPerm&0o200 == 0
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("stat lock file %s: %w", relPath, statErr)
 	}
@@ -880,15 +1005,12 @@ func writeLockFile(name string, values svn.Props, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if err = writeAndCloseLockTemp(tmp, data.Bytes(), perm); err != nil {
-		_ = root.Remove(tmpRel)
+	tmpInfo, err := stageLockTemp(tmp, data.Bytes(), perm)
+	if err != nil {
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
 		return err
 	}
-	if err := replaceStagedLockInRoot(root, tmpRel, relPath, dstPerm, readOnlyDst); err != nil {
-		_ = root.Remove(tmpRel)
-		return err
-	}
-	return nil
+	return publishPinnedLockInRoot(root, tmpRel, relPath, tmp, tmpInfo, perm)
 }
 
 func removeLockFile(name string) error {
@@ -901,24 +1023,17 @@ func removeLockFile(name string) error {
 		return fmt.Errorf("open lock root %q: %w", rootDir, err)
 	}
 	defer func() { _ = root.Close() }()
+	return removeLockFileInRoot(root, relPath)
+}
+
+func removeLockFileInRoot(root *os.Root, relPath string) error {
 	if hasNonDirLockAncestorInRoot(root, relPath) {
 		return lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
 	}
-	if st, stErr := root.Lstat(relPath); stErr == nil && !st.Mode().IsRegular() {
+	if st, stErr := root.Lstat(relPath); stErr == nil && (st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular()) {
 		return lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
 	}
-	rmErr := root.Remove(relPath)
-	if rmErr != nil && runtime.GOOS == "windows" && !errors.Is(rmErr, os.ErrNotExist) {
-		_ = root.Chmod(relPath, txnTempFileMode)
-		rmErr = root.Remove(relPath)
-	}
-	if errors.Is(rmErr, os.ErrNotExist) {
-		return nil
-	}
-	if rmErr != nil {
-		return fmt.Errorf("remove lock file: %w", rmErr)
-	}
-	return nil
+	return removeInDBRootIfExists(root, relPath)
 }
 
 const lowerHexDigits = "0123456789abcdef"
@@ -991,12 +1106,20 @@ func (v *visitedLockDigests) mark(digest string) bool {
 	return true
 }
 
-func (filesystem *FS) lockPath(digest string) string {
+func lockRelPath(digest string) string {
 	prefix := digest
 	if len(prefix) > lockShardPrefixLen {
 		prefix = prefix[:lockShardPrefixLen]
 	}
-	return filepath.Join(filesystem.path, "db", "locks", prefix, digest)
+	return "locks" + string(filepath.Separator) + prefix + string(filepath.Separator) + digest
+}
+
+func (filesystem *FS) lockPathFromRel(relPath string) string {
+	return filesystem.path + string(filepath.Separator) + "db" + string(filepath.Separator) + relPath
+}
+
+func (filesystem *FS) lockPath(digest string) string {
+	return filesystem.lockPathFromRel(lockRelPath(digest))
 }
 
 // GetLocks lists active locks at and below nodePath within the requested depth.
@@ -1018,8 +1141,13 @@ func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.D
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
+	dbRoot, err := filesystem.openOptionalDBRoot()
+	if err != nil || dbRoot == nil {
+		return result, err
+	}
+	defer func() { _ = dbRoot.Close() }()
 	now := time.Now()
-	children, err := filesystem.collectLock(digest, canonical, depth, now, result)
+	children, err := filesystem.collectLockInRoot(ctx, dbRoot, digest, canonical, depth, now, result)
 	if err != nil || depth == svn.DepthEmpty || len(children) == 0 {
 		return result, err
 	}
@@ -1035,15 +1163,16 @@ func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.D
 		if !visited.mark(child) {
 			continue
 		}
-		if _, err := filesystem.collectLock(child, canonical, depth, now, result); err != nil {
+		if _, err := filesystem.collectLockInRoot(ctx, dbRoot, child, canonical, depth, now, result); err != nil {
 			return nil, err
 		}
 	}
 	return result, nil
 }
 
-func (filesystem *FS) collectLock(digest, canonical string, depth svn.Depth, now time.Time, result map[string]*svn.Lock) ([]string, error) {
-	lock, children, err := readLockFile(filesystem.lockPath(digest))
+func (filesystem *FS) collectLockInRoot(ctx context.Context, dbRoot *os.Root, digest, canonical string, depth svn.Depth, now time.Time, result map[string]*svn.Lock) ([]string, error) {
+	relPath := lockRelPath(digest)
+	lock, children, err := readLockFileInRoot(ctx.Done(), ctx.Err, dbRoot, relPath, filesystem.lockPathFromRel(relPath))
 	if err != nil {
 		return nil, err
 	}
@@ -1061,6 +1190,19 @@ func (filesystem *FS) collectLock(digest, canonical string, depth svn.Depth, now
 
 func readLockFile(name string) (*svn.Lock, []string, error) {
 	data, err := readLockBytes(name)
+	if err != nil || data == nil {
+		return nil, nil, err
+	}
+	values, err := readLockHash(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	lock, err := parseLock(values)
+	return lock, parseLockChildrenBytes(values["children"]), err
+}
+
+func readLockFileInRoot(done <-chan struct{}, ctxErr func() error, root *os.Root, relPath, label string) (*svn.Lock, []string, error) {
+	data, err := readLockBytesInRoot(done, ctxErr, root, relPath, label)
 	if err != nil || data == nil {
 		return nil, nil, err
 	}

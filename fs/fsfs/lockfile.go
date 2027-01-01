@@ -128,12 +128,18 @@ func createLockFileIfMissing(name string) error {
 	if mkdirErr := os.MkdirAll(filepath.Dir(name), lockDirPerm); mkdirErr != nil {
 		return fmt.Errorf("create repository lock directory: %w", mkdirErr)
 	}
-	f, createErr := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, lockFilePerm) //nolint:gosec // repository-internal advisory lock file
+	f, createErr := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|openRevFileFlags, lockFilePerm) //nolint:gosec // repository-internal advisory lock file
 	if errors.Is(createErr, os.ErrExist) {
 		return nil
 	}
 	if createErr != nil {
 		return fmt.Errorf("create repository lock: %w", createErr)
+	}
+	if _, statErr := statRegularMetadataHandle(f); statErr != nil {
+		if errors.Is(statErr, errNotRegularMetadataFile) {
+			return svn.NewError(svn.ErrFSCorrupt, "repository lock file is not a regular file")
+		}
+		return fmt.Errorf("stat newly created lock file: %w", statErr)
 	}
 	if closeErr := f.Close(); closeErr != nil {
 		return fmt.Errorf("close newly created lock file: %w", closeErr)
@@ -187,23 +193,86 @@ func withDBFileLock(ctx context.Context, dbDir, relName string, try bool, action
 	if err != nil {
 		return fmt.Errorf("open repository db root: %w", err)
 	}
-	flags := os.O_RDWR
-	if !try {
-		flags |= os.O_CREATE
-		if dir := filepath.Dir(relName); dir != "." && dir != "" {
-			if mkdirErr := dbRoot.MkdirAll(dir, lockDirPerm); mkdirErr != nil {
-				_ = dbRoot.Close()
-				return fmt.Errorf("create repository lock directory: %w", mkdirErr)
-			}
-		}
-	}
-	file, openErr := dbRoot.OpenFile(relName, flags, lockFilePerm)
+	file, openErr := openRegularDBLockFile(dbRoot, relName, try)
 	_ = dbRoot.Close()
 	return lockOpenFile(ctx, file, openErr, try, action)
 }
 
+func openRegularDBLockFile(dbRoot *os.Root, relName string, try bool) (*os.File, error) {
+	if !try {
+		if dir := filepath.Dir(relName); dir != "." && dir != "" {
+			if mkdirErr := dbRoot.MkdirAll(dir, lockDirPerm); mkdirErr != nil {
+				return nil, fmt.Errorf("create repository lock directory: %w", mkdirErr)
+			}
+		}
+	}
+	for range 2 {
+		lstatInfo, stErr := dbRoot.Lstat(relName)
+		if stErr == nil {
+			f, retry, openErr := openExistingDBLockInRoot(dbRoot, relName, lstatInfo, try)
+			if !retry {
+				return f, openErr
+			}
+			continue
+		}
+		if !errors.Is(stErr, os.ErrNotExist) || try {
+			return nil, fmt.Errorf("stat %s: %w", relName, stErr)
+		}
+		f, retry, createErr := createExclusiveDBLockInRoot(dbRoot, relName)
+		if !retry {
+			return f, createErr
+		}
+	}
+	return nil, svn.NewError(svn.ErrFSCorrupt, "concurrent replacement of "+relName)
+}
+
+func createExclusiveDBLockInRoot(dbRoot *os.Root, relName string) (*os.File, bool, error) {
+	f, createErr := dbRoot.OpenFile(relName, os.O_RDWR|os.O_CREATE|os.O_EXCL|openRevFileFlags, lockFilePerm)
+	if errors.Is(createErr, os.ErrExist) {
+		return nil, true, nil
+	}
+	if createErr != nil {
+		return nil, false, fmt.Errorf("create %s: %w", relName, createErr)
+	}
+	if _, statErr := statRegularMetadataHandle(f); statErr != nil {
+		if errors.Is(statErr, errNotRegularMetadataFile) {
+			return nil, false, svn.NewError(svn.ErrFSCorrupt, "repository lock file "+relName+" is not a regular file")
+		}
+		return nil, false, fmt.Errorf("stat %s: %w", relName, statErr)
+	}
+	return f, false, nil
+}
+
+func openExistingDBLockInRoot(dbRoot *os.Root, relName string, lstatInfo os.FileInfo, try bool) (*os.File, bool, error) {
+	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
+		return nil, false, svn.NewError(svn.ErrFSCorrupt, "repository lock file "+relName+" is not a regular file")
+	}
+	f, err := dbRoot.OpenFile(relName, os.O_RDWR|openRevFileFlags, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		if try {
+			return nil, false, fmt.Errorf("open %s: %w", relName, err)
+		}
+		return nil, true, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("open %s: %w", relName, err)
+	}
+	fInfo, statErr := statRegularMetadataHandle(f)
+	if statErr != nil {
+		if errors.Is(statErr, errNotRegularMetadataFile) {
+			return nil, false, svn.NewError(svn.ErrFSCorrupt, "repository lock file "+relName+" is not a regular file")
+		}
+		return nil, false, fmt.Errorf("stat %s: %w", relName, statErr)
+	}
+	if !os.SameFile(lstatInfo, fInfo) {
+		_ = f.Close()
+		return nil, false, svn.NewError(svn.ErrFSCorrupt, "repository lock file "+relName+" is not a regular file")
+	}
+	return f, false, nil
+}
+
 func withFileLock(ctx context.Context, name string, try bool, action func() error) error {
-	flags := os.O_RDWR
+	flags := os.O_RDWR | openRevFileFlags
 	if !try {
 		flags |= os.O_CREATE
 		if mkdirErr := os.MkdirAll(filepath.Dir(name), lockDirPerm); mkdirErr != nil {
@@ -218,8 +287,17 @@ func lockOpenFile(ctx context.Context, file *os.File, openErr error, try bool, a
 	if try && errors.Is(openErr, os.ErrNotExist) {
 		return svn.ErrFSNoSuchTransaction
 	}
+	if errors.Is(openErr, svn.ErrFSCorrupt) {
+		return openErr
+	}
 	if openErr != nil {
 		return fmt.Errorf("open repository lock: %w", openErr)
+	}
+	if _, statErr := statRegularMetadataHandle(file); statErr != nil {
+		if errors.Is(statErr, errNotRegularMetadataFile) {
+			return svn.NewError(svn.ErrFSCorrupt, "repository lock file is not a regular file")
+		}
+		return fmt.Errorf("stat repository lock: %w", statErr)
 	}
 	defer func() {
 		if closeErr := file.Close(); closeErr != nil && err == nil {
