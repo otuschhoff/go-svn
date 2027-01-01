@@ -651,29 +651,6 @@ func openLockFileInRootOnce(root *os.Root, relPath string, retries int) (*os.Fil
 	return nil, false, fmt.Errorf("open lock file %q: %w", relPath, openErr)
 }
 
-func sleepLockRetry(done <-chan struct{}, ctxErr func() error, timer **time.Timer, delay *time.Duration) error {
-	if done == nil || ctxErr == nil {
-		time.Sleep(*delay)
-		*delay = min(2*(*delay), winMetadataMaxDelay)
-		return nil
-	}
-	if err := ctxErr(); err != nil {
-		return err
-	}
-	if *timer == nil {
-		*timer = time.NewTimer(*delay)
-	} else {
-		(*timer).Reset(*delay)
-	}
-	select {
-	case <-done:
-		return ctxErr()
-	case <-(*timer).C:
-	}
-	*delay = min(2*(*delay), winMetadataMaxDelay)
-	return nil
-}
-
 func readLockBytes(name string) ([]byte, error) {
 	rootDir, relPath := splitLockConfinementRoot(name)
 	root, err := os.OpenRoot(rootDir)
@@ -705,7 +682,7 @@ func openLockWithRetryInRoot(done <-chan struct{}, ctxErr func() error, root *os
 		if !retry {
 			return f, err
 		}
-		if sleepErr := sleepLockRetry(done, ctxErr, &timer, &delay); sleepErr != nil {
+		if sleepErr := sleepMetadataRetry(done, ctxErr, &timer, &delay); sleepErr != nil {
 			return nil, sleepErr
 		}
 	}

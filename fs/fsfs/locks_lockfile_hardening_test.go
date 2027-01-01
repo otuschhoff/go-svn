@@ -134,13 +134,13 @@ func verifyReadOnlyBatchLocksLifecycle(t *testing.T) {
 		t.Fatalf("ghost.GetLocks = (%v, %v), want (empty, nil)", lks, gErr)
 	}
 
-	// sleepLockRetry honors immediate context cancellation.
+	// sleepMetadataRetry honors immediate context cancellation.
 	cCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	var timer *time.Timer
 	delay := time.Millisecond
-	if sErr := sleepLockRetry(cCtx.Done(), cCtx.Err, &timer, &delay); !errors.Is(sErr, context.Canceled) {
-		t.Fatalf("sleepLockRetry(canceled) = %v, want context.Canceled", sErr)
+	if sErr := sleepMetadataRetry(cCtx.Done(), cCtx.Err, &timer, &delay); !errors.Is(sErr, context.Canceled) {
+		t.Fatalf("sleepMetadataRetry(canceled) = %v, want context.Canceled", sErr)
 	}
 
 	// Closing error on the writable temp handle aborts publishPinnedLockInRoot

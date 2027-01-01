@@ -584,6 +584,29 @@ const (
 
 var errNotRegularMetadataFile = errors.New("metadata file is not a regular file")
 
+func sleepMetadataRetry(done <-chan struct{}, ctxErr func() error, timer **time.Timer, delay *time.Duration) error {
+	if done == nil || ctxErr == nil {
+		time.Sleep(*delay)
+		*delay = min(2*(*delay), winMetadataMaxDelay)
+		return nil
+	}
+	if err := ctxErr(); err != nil {
+		return err
+	}
+	if *timer == nil {
+		*timer = time.NewTimer(*delay)
+	} else {
+		(*timer).Reset(*delay)
+	}
+	select {
+	case <-done:
+		return ctxErr()
+	case <-(*timer).C:
+	}
+	*delay = min(2*(*delay), winMetadataMaxDelay)
+	return nil
+}
+
 func statRegularMetadataHandle(f *os.File) (os.FileInfo, error) {
 	info, statErr := f.Stat()
 	if statErr != nil {

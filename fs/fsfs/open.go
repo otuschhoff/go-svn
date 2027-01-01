@@ -730,17 +730,9 @@ func renameInRootWithRetry(ctx context.Context, dbRoot *os.Root, srcRel, dstRel 
 		if err == nil || !shouldRetryConfinedOpen(err, retries) {
 			return err
 		}
-		if timer == nil {
-			timer = time.NewTimer(delay)
-		} else {
-			timer.Reset(delay)
+		if sleepErr := sleepMetadataRetry(ctx.Done(), ctx.Err, &timer, &delay); sleepErr != nil {
+			return sleepErr
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-		}
-		delay = min(2*delay, winMetadataMaxDelay)
 	}
 }
 

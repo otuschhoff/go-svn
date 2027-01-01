@@ -153,13 +153,13 @@ func TestPinnedRevpropWriteCacheHeaderIsolationAndRootNodeVerify(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
-	// 1. sleepRevpropRetry honors immediate context cancellation.
+	// 1. sleepMetadataRetry honors immediate context cancellation.
 	cCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	var timer *time.Timer
 	delay := time.Millisecond
-	if err := sleepRevpropRetry(cCtx.Done(), cCtx.Err, &timer, &delay); !errors.Is(err, context.Canceled) {
-		t.Fatalf("sleepRevpropRetry(canceled) = %v, want context.Canceled", err)
+	if err := sleepMetadataRetry(cCtx.Done(), cCtx.Err, &timer, &delay); !errors.Is(err, context.Canceled) {
+		t.Fatalf("sleepMetadataRetry(canceled) = %v, want context.Canceled", err)
 	}
 
 	// 2. Cache.headers isolates cached l2pHeader entries by cachePrefix (UUID +

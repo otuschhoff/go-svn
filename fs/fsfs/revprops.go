@@ -110,29 +110,6 @@ func readBoundedRegularHandle(f *os.File, info os.FileInfo, limit int64) ([]byte
 	return data, info, nil
 }
 
-func sleepRevpropRetry(done <-chan struct{}, ctxErr func() error, timer **time.Timer, delay *time.Duration) error {
-	if done == nil || ctxErr == nil {
-		time.Sleep(*delay)
-		*delay = min(2*(*delay), winMetadataMaxDelay)
-		return nil
-	}
-	if err := ctxErr(); err != nil {
-		return err
-	}
-	if *timer == nil {
-		*timer = time.NewTimer(*delay)
-	} else {
-		(*timer).Reset(*delay)
-	}
-	select {
-	case <-done:
-		return ctxErr()
-	case <-(*timer).C:
-	}
-	*delay = min(2*(*delay), winMetadataMaxDelay)
-	return nil
-}
-
 func (filesystem *FS) openDBRevpropWithRetry(done <-chan struct{}, ctxErr func() error, relPath string) (*os.File, error) {
 	dbDir := filepath.Join(filesystem.path, "db")
 	delay := time.Millisecond
@@ -152,7 +129,7 @@ func (filesystem *FS) openDBRevpropWithRetry(done <-chan struct{}, ctxErr func()
 		if !retry {
 			return f, err
 		}
-		if sleepErr := sleepRevpropRetry(done, ctxErr, &timer, &delay); sleepErr != nil {
+		if sleepErr := sleepMetadataRetry(done, ctxErr, &timer, &delay); sleepErr != nil {
 			return nil, sleepErr
 		}
 	}
