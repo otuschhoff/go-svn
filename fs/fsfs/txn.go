@@ -171,10 +171,6 @@ func openDBRootFileOnce(filesystem *FS, rel string, flag int, retries int) (*os.
 	return f, info, false, nil
 }
 
-func openDBRootFileNonBlock(filesystem *FS, rel string, flag int) (*os.File, os.FileInfo, error) {
-	return openDBRootFileWithRetry(nil, nil, filesystem, rel, flag)
-}
-
 func openDBRootFileWithRetry(done <-chan struct{}, ctxErr func() error, filesystem *FS, rel string, flag int) (*os.File, os.FileInfo, error) {
 	delay := time.Millisecond
 	var timer *time.Timer

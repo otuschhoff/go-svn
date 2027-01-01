@@ -415,9 +415,9 @@ func (transaction *Transaction) finalize(ctx context.Context, destRel string, su
 		return err
 	}
 	protoRel := transaction.protoRelative()
-	f, info, err := transaction.openProtorevWritable(os.O_WRONLY | os.O_APPEND)
+	f, info, err := transaction.openProtorevWritable(ctx, os.O_WRONLY|os.O_APPEND)
 	if err != nil {
-		if errors.Is(err, svn.ErrFSCorrupt) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, svn.ErrFSCorrupt) {
 			return err
 		}
 		return fmt.Errorf("open prototype revision: %w", err)

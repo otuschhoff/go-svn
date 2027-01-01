@@ -222,4 +222,10 @@ func TestTxnOpenRetryCanceledContext(t *testing.T) {
 	if _, _, cErr := openDBRootFileWithRetry(cCtx.Done(), cCtx.Err, fsys, "txn-current", os.O_RDONLY); !errors.Is(cErr, context.Canceled) {
 		t.Fatalf("openDBRootFileWithRetry(canceled) = %v, want context.Canceled", cErr)
 	}
+	if _, _, cErr := tx.openProtorevWritable(cCtx, os.O_RDWR); !errors.Is(cErr, context.Canceled) {
+		t.Fatalf("openProtorevWritable(canceled) = %v, want context.Canceled", cErr)
+	}
+	if cErr := tx.appendText(cCtx, &txnNode{}, strings.NewReader("x")); !errors.Is(cErr, context.Canceled) {
+		t.Fatalf("appendText(canceled) = %v, want context.Canceled", cErr)
+	}
 }
