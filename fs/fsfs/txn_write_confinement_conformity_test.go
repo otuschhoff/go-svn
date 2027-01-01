@@ -602,10 +602,134 @@ func verifyRootedPinnedTxnHashAndDescriptorRollback(t *testing.T, fsys *FS, repo
 		t.Fatalf("props content after restore = (%q, %v), want %q", gotBytes, rErr, propsBeforeBytes)
 	}
 
+	verifyCopyBackupFallbackAndDestSwapGuard(t, dbRoot, repoDir, propsRel, propsBeforeBytes)
+
 	if runtime.GOOS == "windows" {
 		return
 	}
+	propsInfo, err = dbRoot.Lstat(propsRel)
+	if err != nil {
+		t.Fatalf("Lstat(refreshed props): %v", err)
+	}
+	propsBeforeBytes, err = dbRoot.ReadFile(propsRel)
+	if err != nil {
+		t.Fatalf("ReadFile(refreshed props): %v", err)
+	}
 	verifyPOSIXSymlinkSwapAfterInitialGuard(t, dbRoot, txImpl, repoDir, propsRel, propsInfo, propsBeforeBytes)
+}
+
+func verifyCopyBackupFallbackAndDestSwapGuard(
+	t *testing.T,
+	dbRoot *os.Root,
+	repoDir, propsRel string,
+	propsBeforeBytes []byte,
+) {
+	t.Helper()
+	noHardlinks := func(_, _ string) error { return errors.New("hardlinks unsupported") }
+	renameSwapHook := &faultCommitIO{
+		failRename: func(src, _ string) bool {
+			_ = os.Remove(src)
+			_ = os.WriteFile(src, []byte("END\n"), 0o600)
+			return false
+		},
+	}
+
+	// 1. Copy-backup fallback when hardlinks fail restores props contents on post-rename mismatch.
+	propsInfo, err := dbRoot.Lstat(propsRel)
+	if err != nil {
+		t.Fatalf("Lstat(props for copy fallback): %v", err)
+	}
+	hf, hTmpRel, err := openTxnHashTempInRoot(dbRoot, propsRel, txnTempFileMode)
+	if err != nil {
+		t.Fatalf("openTxnHashTempInRoot(copy fallback): %v", err)
+	}
+	hTmpInfo, err := stageTxnHashTemp(hf, hTmpRel, []byte("END\n"), propsInfo)
+	if err != nil {
+		t.Fatalf("stageTxnHashTemp(copy fallback): %v", err)
+	}
+	err = publishPinnedWithBackupLinkInRoot(
+		dbRoot,
+		filepath.Join(repoDir, "db"),
+		hTmpRel,
+		propsRel,
+		hf,
+		hTmpInfo,
+		propsInfo,
+		renameSwapHook,
+		noHardlinks,
+		"staged transaction hashfile changed during publication",
+	)
+	if !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("publishPinnedWithBackupLinkInRoot(copy fallback) = %v, want ErrFSCorrupt", err)
+	}
+	if gotBytes, rErr := dbRoot.ReadFile(propsRel); rErr != nil || string(gotBytes) != string(propsBeforeBytes) {
+		t.Fatalf("props content after copy-backup restore = (%q, %v), want %q", gotBytes, rErr, propsBeforeBytes)
+	}
+
+	// 2. If destination changes before backup can be staged (hardlinks unavailable),
+	// publication aborts BEFORE Rename runs so the destination is never overwritten.
+	hf2, hTmpRel2, err := openTxnHashTempInRoot(dbRoot, propsRel, txnTempFileMode)
+	if err != nil {
+		t.Fatalf("openTxnHashTempInRoot(backup abort): %v", err)
+	}
+	hTmpInfo2, err := stageTxnHashTemp(hf2, hTmpRel2, []byte("END\n"), propsInfo)
+	if err != nil {
+		t.Fatalf("stageTxnHashTemp(backup abort): %v", err)
+	}
+	// Replace props with a fresh inode ("replaced-props") so dstInfo (propsInfo) no longer matches.
+	if err = writeTxnHashInRoot(dbRoot, propsRel, svn.Props{"custom:key": []byte("preserved-v1")}); err != nil {
+		_ = hf2.Close()
+		t.Fatalf("writeTxnHashInRoot(refresh inode): %v", err)
+	}
+	renameCalled := false
+	trackRename := &faultCommitIO{
+		failRename: func(_, _ string) bool {
+			renameCalled = true
+			return false
+		},
+	}
+	err = publishPinnedWithBackupLinkInRoot(
+		dbRoot,
+		filepath.Join(repoDir, "db"),
+		hTmpRel2,
+		propsRel,
+		hf2,
+		hTmpInfo2,
+		propsInfo,
+		trackRename,
+		noHardlinks,
+		"staged transaction hashfile changed during publication",
+	)
+	if !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("publishPinnedWithBackupLinkInRoot(stale dstInfo) = %v, want ErrFSCorrupt", err)
+	}
+	if renameCalled {
+		t.Fatal("Rename ran despite failed destination backup verification")
+	}
+
+	// 3. Windows read-only destination attribute helper rejects swapped destination
+	// without clearing read-only attributes on the replacement target.
+	if err = dbRoot.WriteFile("ro-dst", []byte("orig"), 0o444); err != nil {
+		t.Fatalf("WriteFile(ro-dst): %v", err)
+	}
+	roDstInfo, err := dbRoot.Lstat("ro-dst")
+	if err != nil {
+		t.Fatalf("Lstat(ro-dst): %v", err)
+	}
+	_ = dbRoot.Remove("ro-dst")
+	if err = dbRoot.WriteFile("ro-dst", []byte("swapped-ro"), 0o444); err != nil {
+		t.Fatalf("WriteFile(swapped ro-dst): %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		if _, attrErr := setWindowsReadOnlyInRoot(dbRoot, "ro-dst", roDstInfo, false); !errors.Is(attrErr, svn.ErrFSCorrupt) {
+			t.Fatalf("setWindowsReadOnlyInRoot(swapped regular) = %v, want ErrFSCorrupt", attrErr)
+		}
+		afterRO, stErr := dbRoot.Lstat("ro-dst")
+		if stErr != nil || afterRO.Mode().Perm()&0o200 != 0 {
+			t.Fatalf("swapped ro-dst mode = (%v, %v), want read-only preserved", afterRO, stErr)
+		}
+	}
+	_ = dbRoot.Remove("ro-dst")
 }
 
 func verifyPOSIXSymlinkSwapAfterInitialGuard(
