@@ -366,15 +366,18 @@ func openRevpropTempInRoot(dbRoot *os.Root, relDir string) (*os.File, string, er
 	return f, tmpRel, nil
 }
 
-func replaceRevpropInRoot(dbRoot *os.Root, relPath string, data []byte, defaultPerm os.FileMode) error {
+func replaceRevpropInRoot(dbRoot *os.Root, relPath string, data []byte, defaultPerm os.FileMode, preserveDstPerm bool) error {
 	targetPerm := defaultPerm
+	var dstPerm os.FileMode
+	readOnlyDst := false
 	if dstInfo, statErr := dbRoot.Lstat(relPath); statErr == nil {
 		if !dstInfo.Mode().IsRegular() {
 			return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("%s: revprop target %q is not a regular file", svn.ErrFSCorrupt, relPath))
 		}
-		targetPerm = dstInfo.Mode().Perm()
-		if runtime.GOOS == "windows" && targetPerm&0o200 == 0 {
-			_ = dbRoot.Chmod(relPath, targetPerm|0o200)
+		dstPerm = dstInfo.Mode().Perm()
+		readOnlyDst = dstPerm&0o200 == 0
+		if preserveDstPerm {
+			targetPerm = dstPerm
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("stat revprop target %s: %w", relPath, statErr)
@@ -387,8 +390,23 @@ func replaceRevpropInRoot(dbRoot *os.Root, relPath string, data []byte, defaultP
 		_ = dbRoot.Remove(tmpRel)
 		return err
 	}
-	if err = renameRevpropInRootWithRetry(dbRoot, tmpRel, relPath); err != nil {
+	if err = replaceStagedRevpropInRoot(dbRoot, tmpRel, relPath, dstPerm, readOnlyDst); err != nil {
 		_ = dbRoot.Remove(tmpRel)
+		return err
+	}
+	return nil
+}
+
+func replaceStagedRevpropInRoot(dbRoot *os.Root, tmpRel, relPath string, dstPerm os.FileMode, readOnlyDst bool) error {
+	if runtime.GOOS == "windows" && readOnlyDst {
+		if chmodErr := dbRoot.Chmod(relPath, dstPerm|0o200); chmodErr != nil {
+			return fmt.Errorf("make revprop %s writable for replacement: %w", relPath, chmodErr)
+		}
+	}
+	if err := renameRevpropInRootWithRetry(dbRoot, tmpRel, relPath); err != nil {
+		if runtime.GOOS == "windows" && readOnlyDst {
+			_ = dbRoot.Chmod(relPath, dstPerm)
+		}
 		return err
 	}
 	return nil
@@ -396,7 +414,7 @@ func replaceRevpropInRoot(dbRoot *os.Root, relPath string, data []byte, defaultP
 
 func writeAndSyncRevpropTemp(tmp *os.File, data []byte, perm os.FileMode) error {
 	_, err := tmp.Write(data)
-	if err == nil && perm != 0 {
+	if err == nil {
 		err = tmp.Chmod(perm)
 	}
 	if err == nil {
@@ -430,9 +448,18 @@ func syncRevpropDirInRoot(dbRoot *os.Root, relDir string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	dirFile, err := dbRoot.Open(relDir)
+	dirFile, err := dbRoot.OpenFile(relDir, os.O_RDONLY|openRevFileFlags, 0)
 	if err != nil {
 		return fmt.Errorf("open revprop directory %s for sync: %w", relDir, err)
+	}
+	info, statErr := dirFile.Stat()
+	if statErr != nil {
+		_ = dirFile.Close()
+		return fmt.Errorf("stat revprop directory %s for sync: %w", relDir, statErr)
+	}
+	if !info.IsDir() {
+		_ = dirFile.Close()
+		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("%s: revprop directory %q is not a directory", svn.ErrFSCorrupt, relDir))
 	}
 	syncErr := syncFile(dirFile)
 	closeErr := dirFile.Close()
@@ -440,7 +467,7 @@ func syncRevpropDirInRoot(dbRoot *os.Root, relDir string) error {
 }
 
 func writeRevpropFileAtomicInRoot(dbRoot *os.Root, relPath string, data []byte, defaultPerm os.FileMode) error {
-	if err := replaceRevpropInRoot(dbRoot, relPath, data, defaultPerm); err != nil {
+	if err := replaceRevpropInRoot(dbRoot, relPath, data, defaultPerm, true); err != nil {
 		return err
 	}
 	return syncRevpropDirInRoot(dbRoot, filepath.Dir(relPath))
@@ -729,7 +756,9 @@ func stageSplitRevpropChunksInRoot(
 			return nil, encodeErr
 		}
 		splitRel := filepath.Join(relDir, file)
-		if err = replaceRevpropInRoot(dbRoot, splitRel, encoded, defaultPerm); err != nil {
+		// Apply the source pack / db/current permission unconditionally rather than
+		// preserving any mode left on an unreferenced orphan split chunk.
+		if err = replaceRevpropInRoot(dbRoot, splitRel, encoded, defaultPerm, false); err != nil {
 			return nil, err
 		}
 		created = append(created, splitRel)
@@ -775,17 +804,23 @@ func (filesystem *FS) writeRevpropPackInRoot(
 		return err
 	}
 	// Copy the replaced pack file's permissions (or db/current fallback) onto
-	// newly created split pack chunks, matching svn_fs_fs__move_into_place.
+	// newly created split pack chunks, matching svn_fs_fs__move_into_place, and
+	// reject non-regular source entries (including in-root symlinks).
 	packPerm := defaultPerm
-	if oldInfo, statErr := dbRoot.Lstat(relName); statErr == nil && oldInfo.Mode().IsRegular() {
+	if oldInfo, statErr := dbRoot.Lstat(relName); statErr == nil {
+		if !oldInfo.Mode().IsRegular() {
+			return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("%s: packed revprop %q is not a regular file", svn.ErrFSCorrupt, relName))
+		}
 		packPerm = oldInfo.Mode().Perm()
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat packed revprop %s: %w", relName, statErr)
 	}
 	created, err := stageSplitRevpropChunksInRoot(ctx, dbRoot, relDir, manifest, offset, start, tag, values, ends, compress, packPerm, maxPackBytes)
 	if err != nil {
 		return err
 	}
 	manifestRel := filepath.Join(relDir, "manifest")
-	if err := replaceRevpropInRoot(dbRoot, manifestRel, formatRevpropManifestBytes(manifest), defaultPerm); err != nil {
+	if err := replaceRevpropInRoot(dbRoot, manifestRel, formatRevpropManifestBytes(manifest), defaultPerm, true); err != nil {
 		cleanupSplitRevpropPacksInRoot(dbRoot, created)
 		return err
 	}

@@ -72,14 +72,7 @@ func TestRevpropSplitPreservesPrivatePermissionsAndConfinesWrites(t *testing.T) 
 	if err = dbRoot.WriteFile("min-unpacked-rev", []byte("4\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile(min-unpacked-rev): %v", err)
 	}
-	if runtime.GOOS != "windows" {
-		if err = dbRoot.Chmod("current", 0o640); err != nil {
-			t.Fatalf("Chmod(current): %v", err)
-		}
-		if err = dbRoot.Chmod("revprops/0.pack/1.0", 0o600); err != nil {
-			t.Fatalf("Chmod(1.0): %v", err)
-		}
-	}
+	seedRevpropSplitFixturePerms(t, dbRoot)
 
 	// Trigger a 3-way split on r2 (> 16 KiB uncompressed RevPropPackSize).
 	largeLog := bytes.Repeat([]byte("private-log-line\n"), 1200)
@@ -104,6 +97,7 @@ func TestRevpropSplitPreservesPrivatePermissionsAndConfinesWrites(t *testing.T) 
 	if _, splitManifest, rErr := fsys.revpropPathResolved(ctx, 2, true); rErr != nil || len(splitManifest) != 3 || splitManifest[1] != "2.1" {
 		t.Fatalf("revpropPathResolved(2) = (%v, %v), want [1.1 2.1 3.1]", splitManifest, rErr)
 	}
+	verifyZeroModeAndInRootPackSymlinkGuards(t, fsys, repoDir, dbRoot)
 
 	verifyRevpropAndLockSymlinkConfinement(t, fsys, repoDir)
 
@@ -116,6 +110,28 @@ func TestRevpropSplitPreservesPrivatePermissionsAndConfinesWrites(t *testing.T) 
 	})
 	if allocs != 0 {
 		t.Fatalf("encodePackedUintInto allocated %.1f objects/op, want 0", allocs)
+	}
+}
+
+func seedRevpropSplitFixturePerms(t *testing.T, dbRoot *os.Root) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if err := dbRoot.Chmod("current", 0o640); err != nil {
+		t.Fatalf("Chmod(current): %v", err)
+	}
+	if err := dbRoot.Chmod("revprops/0.pack/1.0", 0o600); err != nil {
+		t.Fatalf("Chmod(1.0): %v", err)
+	}
+	// Pre-seed an unreferenced world-readable 0444 orphan 1.1 chunk from a
+	// simulated interrupted split: splitting 1.0 (0600) must overwrite 1.1
+	// with 0600 rather than preserving the orphan's 0444 mode.
+	if err := dbRoot.WriteFile("revprops/0.pack/1.1", []byte("orphan"), 0o444); err != nil {
+		t.Fatalf("WriteFile(orphan 1.1): %v", err)
+	}
+	if err := dbRoot.Chmod("revprops/0.pack/1.1", 0o444); err != nil {
+		t.Fatalf("Chmod(orphan 1.1): %v", err)
 	}
 }
 
@@ -177,5 +193,57 @@ func verifyRevpropAndLockSymlinkConfinement(t *testing.T, fsys *FS, repoDir stri
 	gotSecret, err := outsideRoot.ReadFile("secret")
 	if err != nil || string(gotSecret) != "untouched\n" {
 		t.Fatalf("outside secret = %q (err=%v), want untouched", gotSecret, err)
+	}
+}
+
+func verifyZeroModeAndInRootPackSymlinkGuards(t *testing.T, fsys *FS, repoDir string, dbRoot *os.Root) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	ctx := t.Context()
+
+	// 1. Explicit 0000 mode is applied by both writeLockFile and replaceRevpropInRoot.
+	zeroDir := t.TempDir()
+	zeroLock := filepath.Join(zeroDir, "locks", "abc", "abcdef0123456789abcdef0123456789")
+	if err := writeLockFile(zeroLock, svn.Props{"children": []byte("0123456789abcdef0123456789abcdef\n")}, 0); err != nil {
+		t.Fatalf("writeLockFile(perm=0): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(zeroLock, 0o600) })
+	if st, err := os.Stat(zeroLock); err != nil || st.Mode().Perm() != 0 {
+		t.Fatalf("writeLockFile(perm=0) mode = %04o (err=%v), want 0000", st.Mode().Perm(), err)
+	}
+
+	zeroRoot, err := os.OpenRoot(zeroDir)
+	if err != nil {
+		t.Fatalf("OpenRoot(zeroDir): %v", err)
+	}
+	defer func() { _ = zeroRoot.Close() }()
+	if err = replaceRevpropInRoot(zeroRoot, "zero-revprop", []byte("END\n"), 0, false); err != nil {
+		t.Fatalf("replaceRevpropInRoot(perm=0): %v", err)
+	}
+	t.Cleanup(func() { _ = zeroRoot.Chmod("zero-revprop", 0o600) })
+	if st, sErr := zeroRoot.Stat("zero-revprop"); sErr != nil || st.Mode().Perm() != 0 {
+		t.Fatalf("replaceRevpropInRoot(perm=0) mode = %04o (err=%v), want 0000", st.Mode().Perm(), sErr)
+	}
+
+	// 2. In-root symlinked pack file is rejected with ErrFSCorrupt on split rather than falling back to db/current mode.
+	real11, err := dbRoot.ReadFile("revprops/0.pack/1.1")
+	if err != nil {
+		t.Fatalf("ReadFile(1.1): %v", err)
+	}
+	if err = dbRoot.WriteFile("revprops/0.pack/backing-1.1", real11, 0o600); err != nil {
+		t.Fatalf("WriteFile(backing-1.1): %v", err)
+	}
+	_ = dbRoot.Remove("revprops/0.pack/1.1")
+	if err = os.Symlink("backing-1.1", filepath.Join(repoDir, "db", "revprops", "0.pack", "1.1")); err != nil {
+		t.Fatalf("Symlink(in-root 1.1): %v", err)
+	}
+	if err = fsys.ChangeRevisionProp(ctx, 1, "svn:log", bytes.Repeat([]byte("x"), 20<<10), nil, true); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("ChangeRevisionProp(in-root symlinked pack) = %v, want ErrFSCorrupt", err)
+	}
+	_ = dbRoot.Remove("revprops/0.pack/1.1")
+	if err = dbRoot.WriteFile("revprops/0.pack/1.1", real11, 0o600); err != nil {
+		t.Fatalf("restore 1.1: %v", err)
 	}
 }

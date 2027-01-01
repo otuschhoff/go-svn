@@ -813,7 +813,7 @@ func renameLockInRootWithRetry(root *os.Root, tmpRel, relPath string) error {
 
 func writeAndCloseLockTemp(tmp *os.File, data []byte, perm os.FileMode) error {
 	_, err := tmp.Write(data)
-	if err == nil && perm != 0 {
+	if err == nil {
 		err = tmp.Chmod(perm)
 	}
 	if closeErr := tmp.Close(); err == nil {
@@ -821,6 +821,21 @@ func writeAndCloseLockTemp(tmp *os.File, data []byte, perm os.FileMode) error {
 	}
 	if err != nil {
 		return fmt.Errorf("write lock temp file: %w", err)
+	}
+	return nil
+}
+
+func replaceStagedLockInRoot(root *os.Root, tmpRel, relPath string, dstPerm os.FileMode, readOnlyDst bool) error {
+	if runtime.GOOS == "windows" && readOnlyDst {
+		if chmodErr := root.Chmod(relPath, dstPerm|0o200); chmodErr != nil {
+			return fmt.Errorf("make lock file %s writable for replacement: %w", relPath, chmodErr)
+		}
+	}
+	if err := renameLockInRootWithRetry(root, tmpRel, relPath); err != nil {
+		if runtime.GOOS == "windows" && readOnlyDst {
+			_ = root.Chmod(relPath, dstPerm)
+		}
+		return err
 	}
 	return nil
 }
@@ -846,13 +861,16 @@ func writeLockFile(name string, values svn.Props, perm os.FileMode) error {
 	if hasNonDirLockAncestorInRoot(root, relPath) {
 		return lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
 	}
+	var dstPerm os.FileMode
+	readOnlyDst := false
 	if dstInfo, statErr := root.Lstat(relPath); statErr == nil {
 		if !dstInfo.Mode().IsRegular() {
 			return lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
 		}
-		if runtime.GOOS == "windows" && dstInfo.Mode().Perm()&0o200 == 0 {
-			_ = root.Chmod(relPath, dstInfo.Mode().Perm()|0o200)
-		}
+		dstPerm = dstInfo.Mode().Perm()
+		readOnlyDst = dstPerm&0o200 == 0
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat lock file %s: %w", relPath, statErr)
 	}
 	openMode := perm
 	if openMode&0o200 == 0 {
@@ -866,7 +884,7 @@ func writeLockFile(name string, values svn.Props, perm os.FileMode) error {
 		_ = root.Remove(tmpRel)
 		return err
 	}
-	if err := renameLockInRootWithRetry(root, tmpRel, relPath); err != nil {
+	if err := replaceStagedLockInRoot(root, tmpRel, relPath, dstPerm, readOnlyDst); err != nil {
 		_ = root.Remove(tmpRel)
 		return err
 	}

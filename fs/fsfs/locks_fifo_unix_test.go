@@ -77,4 +77,21 @@ func TestLocksRejectWriterlessFIFOOnGetLockGetLocksLockAndUnlock(t *testing.T) {
 	runBounded("Unlock", func() error {
 		return fsys.Unlock(ctx, "/fifo.txt", "", true)
 	})
+
+	// syncRevpropDirInRoot must also reject a writerless FIFO promptly via O_NONBLOCK.
+	fifoDirRoot, err := os.OpenRoot(filepath.Dir(lockTarget))
+	if err != nil {
+		t.Fatalf("OpenRoot(shard): %v", err)
+	}
+	defer func() { _ = fifoDirRoot.Close() }()
+	done := make(chan error, 1)
+	go func() { done <- syncRevpropDirInRoot(fifoDirRoot, filepath.Base(lockTarget)) }()
+	select {
+	case syncErr := <-done:
+		if !errors.Is(syncErr, svn.ErrFSCorrupt) {
+			t.Fatalf("syncRevpropDirInRoot(FIFO) = %v, want ErrFSCorrupt", syncErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("syncRevpropDirInRoot hung on writerless FIFO")
+	}
 }
