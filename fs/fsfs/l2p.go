@@ -214,7 +214,9 @@ func (file *revisionFile) itemOffset(ctx context.Context, revision svn.Revnum, i
 		return file.start + item, nil
 	}
 	rev := revision - h.first
-	if item < 0 || rev < 0 || int64(rev) >= int64(len(h.revisions)) {
+	// Logical item 0 is SVN_FS_FS__ITEM_INDEX_UNUSED (libsvn_fs_fs/index.h) and
+	// is never a valid addressed item.
+	if item <= 0 || rev < 0 || int64(rev) >= int64(len(h.revisions)) {
 		return 0, missingItemError(revision, item)
 	}
 	page := uint64(item) / h.pageSize

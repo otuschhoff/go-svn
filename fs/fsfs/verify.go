@@ -28,6 +28,14 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 	if filesystem.format.Addressing != AddressingLogical {
 		return nil
 	}
+	// Refresh min-unpacked-rev from disk upfront (matching libsvn_fs_fs/verify.c)
+	// so Verify inspects newly published pack files even if an external pack left
+	// obsolete loose revision files behind before unlinking them.
+	minimum, err := readMinUnpackedRev(filesystem.path, filesystem.format)
+	if err != nil {
+		return err
+	}
+	filesystem.advanceMinUnpackedRev(minimum)
 	// libsvn_fs_fs/verify.c:820-849. Never trust cached data during verification.
 	for rev := start; ; {
 		if err := ctx.Err(); err != nil {

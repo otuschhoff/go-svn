@@ -324,11 +324,7 @@ func (filesystem *FS) ensureRevFileCache() *revFileCache {
 	return filesystem.revFiles
 }
 
-func (filesystem *FS) cachedRevisionFile(ctx context.Context, pool *revFileCache, revision svn.Revnum) *revisionFile {
-	path, start, end, err := filesystem.revisionPath(ctx, revision)
-	if err != nil {
-		return nil
-	}
+func (filesystem *FS) cachedRevisionFileAt(pool *revFileCache, path string, start, end int64) *revisionFile {
 	entry := pool.get(path)
 	if entry == nil {
 		return nil
@@ -373,18 +369,22 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 	if revision < 0 {
 		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
+	path, start, end, err := filesystem.revisionPath(ctx, revision)
+	if err != nil {
+		return nil, err
+	}
 	// Windows forbids unlinking files with open handles, which breaks temp-dir
 	// cleanup and external packing when callers omit FS.Close(). Keep revfile
 	// handle caching enabled on POSIX platforms only.
 	if runtime.GOOS == "windows" {
-		file, _, err := filesystem.openRevisionUncached(ctx, revision)
-		return file, err
+		file, _, openErr := filesystem.openRevisionUncachedAt(ctx, revision, path, start, end)
+		return file, openErr
 	}
 	pool := filesystem.ensureRevFileCache()
-	if cached := filesystem.cachedRevisionFile(ctx, pool, revision); cached != nil {
+	if cached := filesystem.cachedRevisionFileAt(pool, path, start, end); cached != nil {
 		return cached, nil
 	}
-	file, info, err := filesystem.openRevisionUncached(ctx, revision)
+	file, info, err := filesystem.openRevisionUncachedAt(ctx, revision, path, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -405,8 +405,8 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 	return file, nil
 }
 
-func (filesystem *FS) openRevisionUncached(ctx context.Context, revision svn.Revnum) (*revisionFile, os.FileInfo, error) {
-	file, info, err := filesystem.openRevisionData(ctx, revision)
+func (filesystem *FS) openRevisionUncachedAt(ctx context.Context, revision svn.Revnum, path string, start, end int64) (*revisionFile, os.FileInfo, error) {
+	file, info, err := filesystem.openRevisionDataAt(ctx, revision, path, start, end)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -424,11 +424,23 @@ func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum)
 	if revision < 0 {
 		return nil, nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
+	path, start, end, err := filesystem.revisionPath(ctx, revision)
+	if err != nil {
+		return nil, nil, err
+	}
+	return filesystem.openRevisionDataAt(ctx, revision, path, start, end)
+}
+
+func (filesystem *FS) openRevisionDataAt(ctx context.Context, revision svn.Revnum, initialPath string, initialStart, initialEnd int64) (*revisionFile, os.FileInfo, error) {
+	path, start, end := initialPath, initialStart, initialEnd
 	for attempt := range 2 {
 		minimum := filesystem.MinUnpackedRevision()
-		path, start, end, err := filesystem.revisionPath(ctx, revision)
-		if err != nil {
-			return nil, nil, err
+		if attempt > 0 {
+			var err error
+			path, start, end, err = filesystem.revisionPath(ctx, revision)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 		// Keep this descriptor through index and payload reads: pack may unlink path.
 		// openRevFileFlags includes O_NONBLOCK on Unix so a writerless FIFO cannot
@@ -441,30 +453,34 @@ func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum)
 			}
 			return nil, nil, retryErr
 		}
-		info, statErr := reader.Stat()
-		if statErr != nil {
-			_ = reader.Close()
-			return nil, nil, fmt.Errorf("stat revision file: %w", statErr)
-		}
-		if !info.Mode().IsRegular() {
-			_ = reader.Close()
-			return nil, nil, corruptIndex("revision file is not a regular file")
-		}
-		if end == revEndToEOF {
-			end = info.Size()
-		}
-		if start < 0 || end < start || end > info.Size() {
-			_ = reader.Close()
-			return nil, nil, corruptIndex("invalid pack manifest offset")
-		}
-		file := &revisionFile{reader: reader, size: info.Size(), start: start, end: end, first: revision, count: 1}
-		if filepath.Base(path) == "pack" {
-			file.count = filesystem.format.ShardSize
-			file.first = revision - revision%svn.Revnum(file.count)
-		}
-		return file, info, nil
+		return validateOpenedRevisionHandle(reader, revision, path, filesystem.format.ShardSize, start, end)
 	}
 	return nil, nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
+}
+
+func validateOpenedRevisionHandle(reader *os.File, revision svn.Revnum, path string, shardSize, start, end int64) (*revisionFile, os.FileInfo, error) {
+	info, statErr := reader.Stat()
+	if statErr != nil {
+		_ = reader.Close()
+		return nil, nil, fmt.Errorf("stat revision file: %w", statErr)
+	}
+	if !info.Mode().IsRegular() {
+		_ = reader.Close()
+		return nil, nil, corruptIndex("revision file is not a regular file")
+	}
+	if end == revEndToEOF {
+		end = info.Size()
+	}
+	if start < 0 || end < start || end > info.Size() {
+		_ = reader.Close()
+		return nil, nil, corruptIndex("invalid pack manifest offset")
+	}
+	file := &revisionFile{reader: reader, size: info.Size(), start: start, end: end, first: revision, count: 1}
+	if filepath.Base(path) == "pack" {
+		file.count = shardSize
+		file.first = revision - revision%svn.Revnum(file.count)
+	}
+	return file, info, nil
 }
 
 func (filesystem *FS) shouldRetryPackedOpen(revision, minimum svn.Revnum, attempt int, openErr error) (bool, error) {
@@ -493,22 +509,43 @@ func (filesystem *FS) advanceMinUnpackedRev(next int64) {
 	}
 }
 
+func formatRevisionFilePath(repoPath string, shard int64, revision svn.Revnum, sharded, packed bool) string {
+	const sep = string(filepath.Separator)
+	var b strings.Builder
+	var numBuf [24]byte
+	b.Grow(len(repoPath) + 32)
+	b.WriteString(repoPath)
+	b.WriteString(sep + "db" + sep + "revs" + sep)
+	if !sharded {
+		b.Write(strconv.AppendInt(numBuf[:0], int64(revision), 10))
+		return b.String()
+	}
+	b.Write(strconv.AppendInt(numBuf[:0], shard, 10))
+	if packed {
+		b.WriteString(".pack" + sep + "pack")
+		return b.String()
+	}
+	b.WriteByte(filepath.Separator)
+	b.Write(strconv.AppendInt(numBuf[:0], int64(revision), 10))
+	return b.String()
+}
+
 func (filesystem *FS) revisionPath(ctx context.Context, revision svn.Revnum) (string, int64, int64, error) {
-	base := filepath.Join(filesystem.path, "db", "revs")
 	if filesystem.format.Layout == LayoutLinear {
-		return filepath.Join(base, strconv.FormatInt(int64(revision), 10)), 0, revEndToEOF, nil
+		return formatRevisionFilePath(filesystem.path, 0, revision, false, false), 0, revEndToEOF, nil
 	}
 	shard := int64(revision) / filesystem.format.ShardSize
-	shardText := strconv.FormatInt(shard, 10)
 	if revision >= filesystem.MinUnpackedRevision() {
-		return filepath.Join(base, shardText, strconv.FormatInt(int64(revision), 10)), 0, revEndToEOF, nil
+		return formatRevisionFilePath(filesystem.path, shard, revision, true, false), 0, revEndToEOF, nil
 	}
-	packDir := filepath.Join(base, shardText+".pack")
-	pack := filepath.Join(packDir, "pack")
+	pack := formatRevisionFilePath(filesystem.path, shard, revision, true, true)
 	if filesystem.format.Addressing == AddressingLogical {
 		return pack, 0, revEndToEOF, nil
 	}
-	offsets, err := filesystem.loadPackManifest(ctx, shardText, filepath.Join(packDir, "manifest"))
+	var shardBuf [24]byte
+	shardText := string(strconv.AppendInt(shardBuf[:0], shard, 10))
+	relManifest := filepath.Join("revs", shardText+".pack", "manifest")
+	offsets, err := filesystem.loadPackManifest(ctx, shardText, relManifest)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -646,13 +683,16 @@ func readBoundedFile(name string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func (filesystem *FS) loadPackManifest(ctx context.Context, shardText, manifestPath string) ([]int64, error) {
+func (filesystem *FS) loadPackManifest(ctx context.Context, shardText, relManifest string) ([]int64, error) {
 	key := filesystem.cachePrefix + ":" + shardText
 	return filesystem.manifests.getOrLoad(ctx, key, func(context.Context) ([]int64, int, error) {
-		manifest, err := readBoundedFile(manifestPath, maxPackManifestBytes)
+		manifest, _, err := filesystem.readDBRevpropBoundedWithInfo(relManifest, maxPackManifestBytes)
 		if err != nil {
-			if errors.Is(err, svn.ErrFSCorrupt) {
-				return nil, 0, err
+			if errors.Is(err, errNotRegularMetadataFile) {
+				return nil, 0, corruptIndex("pack manifest is not a regular file")
+			}
+			if errors.Is(err, svnio.ErrFileTooLarge) {
+				return nil, 0, corruptIndex("pack manifest exceeds maximum size")
 			}
 			return nil, 0, fmt.Errorf("read pack manifest: %w", err)
 		}
@@ -664,27 +704,40 @@ func (filesystem *FS) loadPackManifest(ctx context.Context, shardText, manifestP
 	})
 }
 
+// parsePackManifestOffsets parses db/revs/<shard>.pack/manifest per Apache
+// Subversion 1.15.0 libsvn_fs_fs/cached_data.c:read_manifest: each line must
+// contain a single non-decreasing unsigned ASCII decimal byte offset, and a
+// packed shard must record exactly shardSize entries so a truncated manifest
+// can never extend an earlier revision's end offset to EOF.
 func parsePackManifestOffsets(manifest []byte, shardSize int64) ([]int64, error) {
+	if bytes.IndexByte(manifest, 0) >= 0 {
+		return nil, corruptIndex("pack manifest contains NUL byte")
+	}
 	initCap := maxL2PInitialCap
 	if shardSize > 0 && shardSize < int64(initCap) {
 		initCap = int(shardSize)
 	}
 	offsets := make([]int64, 0, initCap)
-	for rest := manifest; ; {
-		field, after := nextASCIIField(rest)
-		if len(field) == 0 {
-			return offsets, nil
-		}
+	for rest := manifest; len(rest) > 0; {
+		rawLine, after, _ := bytes.Cut(rest, []byte{'\n'})
 		rest = after
+		rawLine = bytes.TrimSuffix(rawLine, []byte{'\r'})
+		if len(rawLine) == 0 && len(rest) == 0 {
+			break
+		}
 		if shardSize > 0 && int64(len(offsets)) >= shardSize {
 			return nil, corruptIndex("pack manifest exceeds shard size")
 		}
-		parsed, ok := parseNonNegInt64(field)
+		parsed, ok := parseNonNegInt64(rawLine)
 		if !ok || (len(offsets) > 0 && parsed < offsets[len(offsets)-1]) {
 			return nil, corruptIndex("invalid pack manifest")
 		}
 		offsets = append(offsets, parsed)
 	}
+	if shardSize > 0 && int64(len(offsets)) != shardSize {
+		return nil, corruptIndex("truncated pack manifest")
+	}
+	return offsets, nil
 }
 
 func (file *revisionFile) physicalTrailer(ctx context.Context) (int64, int64, error) {
@@ -747,6 +800,11 @@ func validateLogicalIndexesReader(ctx context.Context, reader io.ReaderAt, dataS
 	}
 	defer fnvChecksumBufferPool.Put(bufPtr)
 	buffer := bufPtr[:]
+	for _, items := range locations {
+		if len(items) > 0 && items[0] >= 0 {
+			return corruptIndex("L2P unused item 0 has non-empty offset")
+		}
+	}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -782,6 +840,9 @@ func (entry p2lEntry) validate(ctx context.Context, reader io.ReaderAt, start, d
 	if entry.kind == 0 {
 		return entry.validateUnused(ctx, reader, dataSize, buffer)
 	}
+	if entry.item == 0 {
+		return corruptIndex("invalid unused item number on P2L entry")
+	}
 	if entry.offset+entry.size > dataSize {
 		return corruptIndex("P2L item extends beyond revision data")
 	}
@@ -791,7 +852,7 @@ func (entry p2lEntry) validate(ctx context.Context, reader io.ReaderAt, start, d
 	}
 	// Consume only verified mappings; any left over fail the reverse check.
 	items[entry.item] = -1
-	checksum, err := checksumRange(reader, entry.offset, entry.size, buffer)
+	checksum, err := checksumRangeCheck(reader, entry.offset, entry.size, buffer, ctx.Err)
 	if err != nil {
 		return err
 	}
@@ -847,7 +908,7 @@ func fnv1a32x4Reader(reader io.ReaderAt, offset, size int64) (uint32, error) {
 		buf = new([fnvChecksumChunkSize]byte)
 	}
 	defer fnvChecksumBufferPool.Put(buf)
-	return checksumRange(reader, offset, size, buf[:])
+	return checksumRangeCheck(reader, offset, size, buf[:], nil)
 }
 
 func fnvFourLaneStep(hashes *[4]uint32, chunk []byte) {
@@ -871,13 +932,18 @@ func fnvFinalize(hashes [4]uint32, tail []byte) uint32 {
 	return result
 }
 
-func checksumRange(reader io.ReaderAt, offset, size int64, buffer []byte) (uint32, error) {
+func checksumRangeCheck(reader io.ReaderAt, offset, size int64, buffer []byte, checkCancel func() error) (uint32, error) {
 	if offset < 0 || size < 0 || offset > math.MaxInt64-size {
 		return 0, corruptIndex("invalid checksum range")
 	}
 	hashes := [4]uint32{fnv32Basis, fnv32Basis, fnv32Basis, fnv32Basis}
 	complete := size &^ 3
 	for read := int64(0); read < complete; {
+		if checkCancel != nil {
+			if err := checkCancel(); err != nil {
+				return 0, err
+			}
+		}
 		length := int(min(complete-read, int64(len(buffer)))) &^ 3
 		if _, err := reader.ReadAt(buffer[:length], offset+read); err != nil {
 			return 0, err
@@ -885,13 +951,19 @@ func checksumRange(reader io.ReaderAt, offset, size int64, buffer []byte) (uint3
 		fnvFourLaneStep(&hashes, buffer[:length])
 		read += int64(length)
 	}
-	var tailBuf [3]byte
-	var tail []byte
-	if remainder := int(size - complete); remainder != 0 {
-		tail = tailBuf[:remainder]
-		if _, err := reader.ReadAt(tail, offset+complete); err != nil {
+	remainder := int(size - complete)
+	if remainder == 0 {
+		return fnvFinalize(hashes, nil), nil
+	}
+	if checkCancel != nil {
+		if err := checkCancel(); err != nil {
 			return 0, err
 		}
+	}
+	var tailBuf [3]byte
+	tail := tailBuf[:remainder]
+	if _, err := reader.ReadAt(tail, offset+complete); err != nil {
+		return 0, err
 	}
 	return fnvFinalize(hashes, tail), nil
 }
