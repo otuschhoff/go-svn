@@ -183,6 +183,7 @@ func verifyInRootSymlinkLockRejection(t *testing.T) {
 	if err = withWriteLock(ctx, filepath.Join(parentLink, "write-lock"), func() error { return nil }); err != nil {
 		t.Fatalf("withWriteLock(db-link/write-lock regular) = %v, want nil", err)
 	}
+	verifyReplacedWriteLockWaiterPreservesActiveLock(t, writeLockPath)
 
 	// 2. In-root symlink db/txn-current-lock -> current fails BeginTxn with ErrFSCorrupt.
 	txnCurLockPath := filepath.Join(repoDir, "db", "txn-current-lock")
@@ -237,4 +238,104 @@ func verifyInRootSymlinkLockRejection(t *testing.T) {
 	if gotCur := string(testutil.ReadFile(t, curPath)); gotCur != "0\n" {
 		t.Fatalf("db/current = %q, want \"0\\n\"", gotCur)
 	}
+}
+
+func verifyReplacedWriteLockWaiterPreservesActiveLock(t *testing.T, writeLockPath string) {
+	t.Helper()
+	ctx := t.Context()
+
+	h1Entered := make(chan struct{})
+	h1Release := make(chan struct{})
+	h1Done := make(chan error, 1)
+	go func() {
+		h1Done <- withWriteLock(ctx, writeLockPath, func() error {
+			close(h1Entered)
+			<-h1Release
+			return nil
+		})
+	}()
+	<-h1Entered
+
+	keyA, err := physicalLockIdentity(writeLockPath)
+	if err != nil {
+		close(h1Release)
+		t.Fatalf("physicalLockIdentity(A): %v", err)
+	}
+
+	w1Entered := make(chan struct{})
+	w1Done := make(chan error, 1)
+	go func() {
+		w1Done <- withWriteLock(ctx, writeLockPath, func() error {
+			close(w1Entered)
+			return nil
+		})
+	}()
+	waitForGateRefs(t, keyA, 2)
+
+	// Unlink inode A and have H2 create & lock replacement inode B while W1 is
+	// still parked on inode A's gate.
+	if err = os.Remove(writeLockPath); err != nil {
+		close(h1Release)
+		t.Fatalf("Remove(inode A): %v", err)
+	}
+	h2Entered := make(chan struct{})
+	h2Release := make(chan struct{})
+	h2Done := make(chan error, 1)
+	go func() {
+		h2Done <- withWriteLock(ctx, writeLockPath, func() error {
+			close(h2Entered)
+			<-h2Release
+			return nil
+		})
+	}()
+	<-h2Entered
+
+	keyB, err := physicalLockIdentity(writeLockPath)
+	if err != nil {
+		close(h1Release)
+		close(h2Release)
+		t.Fatalf("physicalLockIdentity(B): %v", err)
+	}
+
+	// Release H1: W1 wakes on inode A's gate, observes inode B via pre-open Lstat
+	// without opening/closing inode B, and parks on inode B's gate behind H2.
+	close(h1Release)
+	if h1Err := <-h1Done; h1Err != nil {
+		close(h2Release)
+		t.Fatalf("H1 withWriteLock: %v", h1Err)
+	}
+	waitForGateRefs(t, keyB, 2)
+	select {
+	case <-w1Entered:
+		close(h2Release)
+		t.Fatal("W1 entered critical section before H2 released replacement inode B")
+	default:
+	}
+
+	close(h2Release)
+	if h2Err := <-h2Done; h2Err != nil {
+		t.Fatalf("H2 withWriteLock: %v", h2Err)
+	}
+	if w1Err := <-w1Done; w1Err != nil {
+		t.Fatalf("W1 withWriteLock: %v", w1Err)
+	}
+}
+
+func waitForGateRefs(t *testing.T, key string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		gatesMu.Lock()
+		g := lockGates[key]
+		refs := 0
+		if g != nil {
+			refs = g.refs
+		}
+		gatesMu.Unlock()
+		if refs >= want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for lockGates[%q].refs >= %d", key, want)
 }
