@@ -571,9 +571,11 @@ const (
 	// maxPackManifestBytes caps repository pack manifest reads so a corrupt
 	// manifest file cannot cause unbounded memory allocation.
 	maxPackManifestBytes int64 = 16 << 20
-	// physicalTrailerTailBytes is the tail window scanned for the physical
-	// revision file trailer line ("<root-offset> <changes-offset>\n").
-	physicalTrailerTailBytes int64 = 4096
+	// physicalTrailerTailBytes matches Apache Subversion 1.15.0
+	// libsvn_fs_fs/low_level.c:svn_fs_fs__parse_revision_trailer (char buf[64]):
+	// the final line (including trailing '\n') must be preceded by '\n' within
+	// the last 64 bytes (maximum 63-byte trailer line).
+	physicalTrailerTailBytes int64 = 64
 )
 
 const (
@@ -778,22 +780,30 @@ func (file *revisionFile) physicalTrailer(ctx context.Context) (int64, int64, er
 // physicalTrailerBounds parses the final "<root-offset> <changes-offset>\n"
 // line of a physical-addressed revision (matching Apache Subversion 1.15.0
 // libsvn_fs_fs/low_level.c:svn_fs_fs__parse_revision_trailer), requiring a
-// trailing '\n' and bounding both offsets strictly before the trailer line.
+// preceding '\n' within the 64-byte tail window, a trailing '\n', and both
+// offsets strictly before the trailer line.
 func (file *revisionFile) physicalTrailerBounds(ctx context.Context) (int64, int64, int64, error) {
-	if file.start < 0 || file.end <= file.start {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, 0, err
+	}
+	if file.start < 0 || file.end <= file.start || file.end > file.size {
 		return 0, 0, 0, corruptIndex("invalid physical revision range")
 	}
 	readStart := max(file.start, file.end-physicalTrailerTailBytes)
-	data, err := file.readRange(ctx, readStart, file.end)
-	if err != nil {
-		return 0, 0, 0, err
+	var buf [physicalTrailerTailBytes]byte
+	data := buf[:file.end-readStart]
+	if _, err := file.reader.ReadAt(data, readStart); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return 0, 0, 0, corruptIndex("truncated physical revision trailer")
+		}
+		return 0, 0, 0, fmt.Errorf("read physical revision trailer at offset %d: %w", readStart, err)
 	}
 	if len(data) == 0 || data[len(data)-1] != '\n' {
 		return 0, 0, 0, corruptIndex("revision file lacks trailing newline")
 	}
 	withoutFinalLF := data[:len(data)-1]
 	prevNL := bytes.LastIndexByte(withoutFinalLF, '\n')
-	if prevNL < 0 && readStart == file.start {
+	if prevNL < 0 {
 		return 0, 0, 0, corruptIndex("invalid physical revision trailer")
 	}
 	lineStart := prevNL + 1

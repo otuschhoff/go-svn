@@ -46,6 +46,8 @@ func TestPhysicalTrailerStreamingChangesAndTerminatorConformity(t *testing.T) {
 		{"trailing-space-offset", "PLAIN\nEND\nENDREP\n\n0 17 \n"},
 		{"root-offset-at-trailer", "PLAIN\nEND\nENDREP\n\n18 17\n"},
 		{"changes-offset-at-trailer", "PLAIN\nEND\nENDREP\n\n0 18\n"},
+		{"trailer-64-bytes-incl-lf", "PLAIN\nEND\nENDREP\n\n" + strings.Repeat("0", 59) + "0 17\n"},
+		{"trailer-gt-4kib-truncated-overflow", "PLAIN\nEND\nENDREP\n\n1" + strings.Repeat("0", 4096) + " 17\n"},
 	}
 	for _, tc := range badTrailers {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,6 +64,22 @@ func TestPhysicalTrailerStreamingChangesAndTerminatorConformity(t *testing.T) {
 				t.Fatalf("physicalTrailerBounds(%s) = %v, want ErrFSCorrupt", tc.name, tErr)
 			}
 		})
+	}
+
+	// Exactly 63-byte trailer line (including trailing '\n') is accepted, matching
+	// Subversion 1.15.0's 64-byte tail buffer (1 preceding '\n' + 63-byte trailer).
+	valid63Body := "PLAIN\nEND\nENDREP\n\n" + strings.Repeat("0", 58) + "0 17\n"
+	if wErr := tmpRoot.WriteFile("valid-63-trailer", []byte(valid63Body), 0o600); wErr != nil {
+		t.Fatalf("WriteFile(valid-63-trailer): %v", wErr)
+	}
+	valid63File, err := tmpRoot.Open("valid-63-trailer")
+	if err != nil {
+		t.Fatalf("Open(valid-63-trailer): %v", err)
+	}
+	defer func() { _ = valid63File.Close() }()
+	valid63RF := &revisionFile{reader: valid63File, size: int64(len(valid63Body)), start: 0, end: int64(len(valid63Body))}
+	if rootOff, chgOff, trOff, tErr := valid63RF.physicalTrailerBounds(ctx); tErr != nil || rootOff != 0 || chgOff != 17 || trOff != 18 {
+		t.Fatalf("physicalTrailerBounds(63-byte) = (%d, %d, %d, %v), want (0, 17, 18, nil)", rootOff, chgOff, trOff, tErr)
 	}
 
 	// 2. scanChanges requires the blank terminating line (low_level.c:read_change),
