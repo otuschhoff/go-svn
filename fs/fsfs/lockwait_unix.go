@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -48,24 +49,70 @@ func lstatRegularLockIdentity(name string) (os.FileInfo, string, error) {
 	return info, string(fmt.Appendf(buf[:0], "ino:%d:%d", st.Dev, st.Ino)), nil
 }
 
+func openatNoFollowEINTR(dirFD int, name string, extraFlags int) (int, error) {
+	flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK | extraFlags
+	for {
+		fd, err := unix.Openat(dirFD, name, flags, 0)
+		if !errors.Is(err, unix.EINTR) {
+			if err != nil {
+				return -1, fmt.Errorf("openat %s: %w", name, err)
+			}
+			return fd, nil
+		}
+	}
+}
+
+func openNoFollowSubdir(rootFD int, relDir, corruptMsg string) (int, func(), error) {
+	cleanDir := filepath.ToSlash(filepath.Clean(relDir))
+	if cleanDir == "." || cleanDir == "" {
+		return rootFD, func() {}, nil
+	}
+	curFD := rootFD
+	ownCur := false
+	for seg := range strings.SplitSeq(cleanDir, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if ownCur {
+				_ = unix.Close(curFD)
+			}
+			return -1, nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+		}
+		nextFD, err := openatNoFollowEINTR(curFD, seg, unix.O_DIRECTORY)
+		if ownCur {
+			_ = unix.Close(curFD)
+		}
+		if err != nil {
+			return -1, nil, svn.Wrap(svn.ErrFSCorrupt, corruptMsg, err)
+		}
+		curFD = nextFD
+		ownCur = true
+	}
+	if !ownCur {
+		return rootFD, func() {}, nil
+	}
+	return curFD, func() { _ = unix.Close(curFD) }, nil
+}
+
 func openReadOnlyPinNoFollow(root *os.Root, tmpRel string, tmpInfo os.FileInfo, corruptMsg string) (*os.File, error) {
 	if err := verifyStagedEntryInRoot(root, tmpRel, tmpInfo, corruptMsg); err != nil {
 		return nil, err
 	}
-	dirFile, err := root.Open(filepath.Dir(tmpRel))
+	rootDirFile, err := root.OpenFile(".", os.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, fmt.Errorf("open staged lock parent: %w", err)
+		return nil, fmt.Errorf("open staged lock root: %w", err)
 	}
-	defer func() { _ = dirFile.Close() }()
+	defer func() { _ = rootDirFile.Close() }()
+	curFD, closeCur, err := openNoFollowSubdir(int(rootDirFile.Fd()), filepath.Dir(tmpRel), corruptMsg)
+	if err != nil {
+		runtime.KeepAlive(rootDirFile)
+		return nil, err
+	}
+	defer closeCur()
 	base := filepath.Base(tmpRel)
-	var fd int
-	for {
-		fd, err = unix.Openat(int(dirFile.Fd()), base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
-		if !errors.Is(err, unix.EINTR) {
-			break
-		}
-	}
-	runtime.KeepAlive(dirFile)
+	fd, err := openatNoFollowEINTR(curFD, base, 0)
+	runtime.KeepAlive(rootDirFile)
 	if err != nil {
 		return nil, svn.Wrap(svn.ErrFSCorrupt, corruptMsg, err)
 	}

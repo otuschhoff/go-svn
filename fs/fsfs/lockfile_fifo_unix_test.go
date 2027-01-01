@@ -146,11 +146,37 @@ func TestStagedLockSymlinkSwapDoesNotReleaseActivePOSIXWriteLock(t *testing.T) {
 		}
 		pubErr := publishPinnedLockInRoot(dbRoot, tmpRel, dstRel, tmp, tmpInfo, 0o444)
 		if !errors.Is(pubErr, svn.ErrFSCorrupt) {
-			t.Fatalf("publishPinnedLockInRoot(swapped symlink) = %v, want ErrFSCorrupt", pubErr)
+			t.Fatalf("publishPinnedLockInRoot(swapped leaf symlink) = %v, want ErrFSCorrupt", pubErr)
+		}
+
+		// Also verify parent-shard swaps (symlink ../write-lock and writerless FIFO)
+		// inside openNoFollowSubdir never open write-lock or block.
+		rootDirFile, rErr := dbRoot.OpenFile(".", os.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK, 0)
+		if rErr != nil {
+			t.Fatalf("OpenFile(.): %v", rErr)
+		}
+		defer func() { _ = rootDirFile.Close() }()
+
+		shardPath := filepath.Join(dbDir, "locks", "abc")
+		if rmErr := os.RemoveAll(shardPath); rmErr != nil {
+			t.Fatalf("RemoveAll(locks/abc): %v", rmErr)
+		}
+		if symErr := os.Symlink("../write-lock", shardPath); symErr != nil {
+			t.Fatalf("Symlink(locks/abc -> ../write-lock): %v", symErr)
+		}
+		if _, _, subErr := openNoFollowSubdir(int(rootDirFile.Fd()), "locks/abc", "corrupt"); !errors.Is(subErr, svn.ErrFSCorrupt) {
+			t.Fatalf("openNoFollowSubdir(parent symlink -> ../write-lock) = %v, want ErrFSCorrupt", subErr)
+		}
+		_ = os.Remove(shardPath)
+		if fifoErr := unix.Mkfifo(shardPath, 0o600); fifoErr != nil {
+			t.Fatalf("Mkfifo(locks/abc): %v", fifoErr)
+		}
+		if _, _, subErr := openNoFollowSubdir(int(rootDirFile.Fd()), "locks/abc", "corrupt"); !errors.Is(subErr, svn.ErrFSCorrupt) {
+			t.Fatalf("openNoFollowSubdir(parent FIFO) = %v, want ErrFSCorrupt", subErr)
 		}
 
 		// Spawn a child process to prove the parent's F_SETLK lock on write-lock
-		// is STILL held (was never opened and closed via the symlink).
+		// is STILL held (was never opened and closed via leaf or parent symlink).
 		exe, exErr := os.Executable()
 		if exErr != nil {
 			t.Fatalf("Executable: %v", exErr)
