@@ -142,6 +142,43 @@ func verifyReadOnlyBatchLocksLifecycle(t *testing.T) {
 	if sErr := sleepLockRetry(cCtx.Done(), cCtx.Err, &timer, &delay); !errors.Is(sErr, context.Canceled) {
 		t.Fatalf("sleepLockRetry(canceled) = %v, want context.Canceled", sErr)
 	}
+
+	// Closing error on the writable temp handle aborts publishPinnedLockInRoot
+	// BEFORE renaming over an existing lock file, leaving the destination intact
+	// and cleaning up the staged temp file.
+	lockRootDir := t.TempDir()
+	lockRoot, rErr := os.OpenRoot(lockRootDir)
+	if rErr != nil {
+		t.Fatalf("OpenRoot(lockRootDir): %v", rErr)
+	}
+	defer func() { _ = lockRoot.Close() }()
+	const dstRel = "locks/abc/abcdef0123456789abcdef0123456789"
+	if err = lockRoot.MkdirAll(filepath.Dir(dstRel), 0o750); err != nil {
+		t.Fatalf("MkdirAll(locks/abc): %v", err)
+	}
+	if err = lockRoot.WriteFile(dstRel, []byte("existing-valid-lock\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(existing lock): %v", err)
+	}
+	tmp, tmpRel, err := openLockTempFileInRoot(lockRoot, filepath.Dir(dstRel), 0o600)
+	if err != nil {
+		t.Fatalf("openLockTempFileInRoot: %v", err)
+	}
+	tmpInfo, err := stageLockTemp(tmp, []byte("incomplete-new-lock\n"), 0o444)
+	if err != nil {
+		t.Fatalf("stageLockTemp: %v", err)
+	}
+	// Pre-close tmp so tmp.Close() inside pinLockTempBeforeClose fails before rename.
+	_ = tmp.Close()
+	pubErr := publishPinnedLockInRoot(lockRoot, tmpRel, dstRel, tmp, tmpInfo, 0o444)
+	if pubErr == nil {
+		t.Fatal("expected publishPinnedLockInRoot error when writable temp handle Close fails")
+	}
+	if gotDst, readErr := lockRoot.ReadFile(dstRel); readErr != nil || string(gotDst) != "existing-valid-lock\n" {
+		t.Fatalf("existing lock after failed writable Close = (%q, %v), want (\"existing-valid-lock\\n\", nil)", gotDst, readErr)
+	}
+	if _, stErr := lockRoot.Stat(tmpRel); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("Stat(tmpRel after failed writable Close) = %v, want os.ErrNotExist", stErr)
+	}
 }
 
 func verifyInRootSymlinkLockRejection(t *testing.T) {

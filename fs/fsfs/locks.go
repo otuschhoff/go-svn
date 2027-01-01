@@ -922,7 +922,7 @@ func stageLockTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileInfo, er
 	if err == nil {
 		_, err = tmp.Write(data)
 	}
-	if err == nil && runtime.GOOS != "windows" {
+	if err == nil && runtime.GOOS != "windows" && perm&0o400 != 0 {
 		err = tmp.Chmod(perm)
 	}
 	if err != nil {
@@ -932,34 +932,77 @@ func stageLockTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileInfo, er
 	return tmpInfo, nil
 }
 
+func pinLockTempBeforeClose(root *os.Root, tmpRel string, tmp *os.File, tmpInfo os.FileInfo, perm os.FileMode, corruptMsg string) (*os.File, error) {
+	if runtime.GOOS == "windows" {
+		if closeErr := tmp.Close(); closeErr != nil {
+			return nil, fmt.Errorf("close lock temp file: %w", closeErr)
+		}
+		return nil, nil //nolint:nilnil // Windows closes all handles before rename so replacement succeeds
+	}
+	// Open a separate read-only descriptor to keep the staged inode pinned
+	// across pre-rename and post-rename SameFile checks, then close and check
+	// the writable tmp handle BEFORE renaming so delayed writeback errors
+	// (e.g. NFS close-to-open flush) abort without overwriting an existing lock.
+	pin, err := root.OpenFile(tmpRel, os.O_RDONLY|openRevFileFlags, 0)
+	if err != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("pin lock temp file: %w", err)
+	}
+	pinInfo, statErr := statRegularMetadataHandle(pin)
+	if statErr != nil {
+		_ = tmp.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	if !os.SameFile(tmpInfo, pinInfo) {
+		_ = pin.Close()
+		_ = tmp.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	if perm&0o400 == 0 {
+		if chmodErr := tmp.Chmod(perm); chmodErr != nil {
+			_ = pin.Close()
+			_ = tmp.Close()
+			return nil, fmt.Errorf("chmod lock temp file: %w", chmodErr)
+		}
+	}
+	if closeErr := tmp.Close(); closeErr != nil {
+		_ = pin.Close()
+		return nil, fmt.Errorf("close lock temp file: %w", closeErr)
+	}
+	return pin, nil
+}
+
 func publishPinnedLockInRoot(root *os.Root, tmpRel, relPath string, tmp *os.File, tmpInfo os.FileInfo, perm os.FileMode) error {
 	const corruptMsg = "staged lock file changed during publication"
-	pin, err := preparePinnedForRename(root, tmpRel, tmp, tmpInfo, corruptMsg)
+	pin, err := pinLockTempBeforeClose(root, tmpRel, tmp, tmpInfo, perm, corruptMsg)
 	if err != nil {
 		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
 		return err
 	}
+	closePin := func() {
+		if pin != nil {
+			_ = pin.Close()
+		}
+	}
 	if err = verifyStagedEntryInRoot(root, tmpRel, tmpInfo, corruptMsg); err != nil {
-		_ = pin.Close()
+		closePin()
 		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
 		return err
 	}
 	if err = renameInDBRootRetry(root, tmpRel, relPath); err != nil {
-		_ = pin.Close()
+		closePin()
 		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
 		return err
 	}
 	if err = verifyStagedEntryInRoot(root, relPath, tmpInfo, corruptMsg); err != nil {
-		_ = pin.Close()
-		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		closePin()
 		return err
 	}
-	closeErr := pin.Close()
-	if closeErr == nil && runtime.GOOS == "windows" && perm&0o200 == 0 {
-		_, closeErr = setWindowsReadOnlyInRoot(root, relPath, tmpInfo, true)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("finalize lock file %s: %w", relPath, closeErr)
+	closePin()
+	if runtime.GOOS == "windows" && perm&0o200 == 0 {
+		if _, attrErr := setWindowsReadOnlyInRoot(root, relPath, tmpInfo, true); attrErr != nil {
+			return fmt.Errorf("finalize lock file %s: %w", relPath, attrErr)
+		}
 	}
 	return nil
 }
@@ -997,10 +1040,7 @@ func writeLockFileInRoot(root *os.Root, relPath, label string, values svn.Props,
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("stat lock file %s: %w", relPath, statErr)
 	}
-	openMode := perm
-	if openMode&0o200 == 0 {
-		openMode |= 0o200
-	}
+	openMode := perm | 0o600
 	tmp, tmpRel, err := openLockTempFileInRoot(root, filepath.Dir(relPath), openMode)
 	if err != nil {
 		return err
