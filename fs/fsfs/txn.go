@@ -17,7 +17,6 @@ import (
 	"time"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
-	"github.com/otuschhoff/go-svn/internal/svnio"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
@@ -752,70 +751,14 @@ func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
 	return syncDirectory(filepath.Dir(name))
 }
 
-func openAtomicTempFile(dir string, mode os.FileMode) (*os.File, string, error) {
-	prefix := filepath.Join(dir, ".tmp-")
-	var suffix [16]byte
-	for range maxTxnTempRetries {
-		tmpName := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
-		f, err := os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode) //nolint:gosec // atomic temp file in repository dir
-		if err == nil {
-			return f, tmpName, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, tmpName, fmt.Errorf("create temp file %s: %w", tmpName, err)
-		}
-	}
-	tmpName := prefix + randomUUID()
-	f, err := os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode) //nolint:gosec // atomic temp file in repository dir
-	if err != nil {
-		return nil, tmpName, fmt.Errorf("create temp file %s: %w", tmpName, err)
-	}
-	return f, tmpName, nil
-}
-
 func replaceFileAtomicWith(name string, data []byte, mode os.FileMode, hooks commitIO) error {
-	syncFn := syncFile
-	renameFn := svnio.Rename
-	if hooks != nil {
-		syncFn = hooks.SyncFile
-		renameFn = hooks.Rename
-	}
 	dir := filepath.Dir(name)
-	info, err := os.Stat(name)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat %s: %w", name, err)
-	}
-	if info != nil {
-		mode = txnTempFileMode
-	}
-	temporary, temporaryName, err := openAtomicTempFile(dir, mode)
+	dirRoot, err := os.OpenRoot(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("open directory root %s: %w", dir, err)
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(temporaryName)
-		}
-	}()
-	_, err = temporary.Write(data)
-	if err == nil && info != nil {
-		err = temporary.Chmod(info.Mode().Perm())
-	}
-	if err == nil {
-		err = syncFn(temporary)
-	}
-	if closeErr := temporary.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return fmt.Errorf("write temp file %s: %w", temporaryName, err)
-	}
-	if err := renameFn(temporaryName, name); err != nil {
-		return fmt.Errorf("replace %s: %w", name, err)
-	}
-	cleanup = false
-	return nil
+	defer func() { _ = dirRoot.Close() }()
+	return replaceInRootAtomicWith(dirRoot, dir, filepath.Base(name), data, mode, hooks)
 }
 
 func syncDirectory(dir string) error {
@@ -922,8 +865,11 @@ func syncDirInDBRoot(dbRoot *os.Root, relDir string) error {
 	return errors.Join(syncErr, closeErr)
 }
 
-func writeAndSyncDBTemp(tmp *os.File, tmpRel string, data []byte, dstInfo os.FileInfo, syncFn func(*os.File) error) error {
-	_, err := tmp.Write(data)
+func writeAndSyncDBTemp(tmp *os.File, tmpRel string, data []byte, dstInfo os.FileInfo, syncFn func(*os.File) error) (os.FileInfo, error) {
+	tmpInfo, err := tmp.Stat()
+	if err == nil {
+		_, err = tmp.Write(data)
+	}
 	if err == nil && dstInfo != nil {
 		err = tmp.Chmod(dstInfo.Mode().Perm())
 	}
@@ -934,22 +880,75 @@ func writeAndSyncDBTemp(tmp *os.File, tmpRel string, data []byte, dstInfo os.Fil
 		err = closeErr
 	}
 	if err != nil {
-		return fmt.Errorf("write temp file %s: %w", tmpRel, err)
+		return tmpInfo, fmt.Errorf("write temp file %s: %w", tmpRel, err)
+	}
+	return tmpInfo, nil
+}
+
+func verifyStagedEntryInRoot(root *os.Root, rel string, origInfo os.FileInfo, corruptMsg string) error {
+	curInfo, err := root.Lstat(rel)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", rel, err)
+	}
+	if curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.Mode().IsRegular() || !os.SameFile(origInfo, curInfo) {
+		return svn.NewError(svn.ErrFSCorrupt, corruptMsg)
 	}
 	return nil
 }
 
-func (filesystem *FS) replaceDBFileAtomicWith(rel string, data []byte, mode os.FileMode, hooks commitIO) error {
-	dbRoot, err := filesystem.openDBRoot()
+func cleanupStagedTempInRoot(root *os.Root, tmpRel string, origInfo os.FileInfo) {
+	curInfo, err := root.Lstat(tmpRel)
 	if err != nil {
+		return
+	}
+	if curInfo.Mode()&os.ModeSymlink != 0 || (origInfo != nil && os.SameFile(origInfo, curInfo)) {
+		_ = root.Remove(tmpRel)
+	}
+}
+
+func cleanupSubstitutedTargetInRoot(root *os.Root, rel string, prevInfo os.FileInfo) {
+	curInfo, err := root.Lstat(rel)
+	if err != nil {
+		return
+	}
+	if prevInfo != nil && curInfo.Mode()&os.ModeSymlink == 0 && curInfo.Mode().IsRegular() && os.SameFile(prevInfo, curInfo) {
+		return
+	}
+	_ = root.Remove(rel)
+}
+
+func publishStagedInRoot(root *os.Root, rootPath, tmpRel, rel string, tmpInfo, dstInfo os.FileInfo, hooks commitIO, corruptMsg string) error {
+	if err := verifyStagedEntryInRoot(root, tmpRel, tmpInfo, corruptMsg); err != nil {
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
 		return err
 	}
-	defer func() { _ = dbRoot.Close() }()
+	var renameErr error
+	if hooks != nil {
+		renameErr = hooks.Rename(filepath.Join(rootPath, tmpRel), filepath.Join(rootPath, rel))
+		if renameErr != nil {
+			renameErr = fmt.Errorf("replace %s: %w", rel, renameErr)
+		}
+	} else {
+		renameErr = renameInDBRootRetry(root, tmpRel, rel)
+	}
+	if renameErr != nil {
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		return renameErr
+	}
+	if err := verifyStagedEntryInRoot(root, rel, tmpInfo, corruptMsg); err != nil {
+		cleanupSubstitutedTargetInRoot(root, rel, dstInfo)
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		return err
+	}
+	return nil
+}
+
+func replaceInRootAtomicWith(root *os.Root, rootPath, rel string, data []byte, mode os.FileMode, hooks commitIO) error {
 	syncFn := syncFile
 	if hooks != nil {
 		syncFn = hooks.SyncFile
 	}
-	dstInfo, statErr := dbRoot.Lstat(rel)
+	dstInfo, statErr := root.Lstat(rel)
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("stat %s: %w", rel, statErr)
 	}
@@ -959,27 +958,25 @@ func (filesystem *FS) replaceDBFileAtomicWith(rel string, data []byte, mode os.F
 		}
 		mode = txnTempFileMode
 	}
-	tmp, tmpRel, err := openTempInDBRoot(dbRoot, filepath.Dir(rel), mode)
+	tmp, tmpRel, err := openTempInDBRoot(root, filepath.Dir(rel), mode)
 	if err != nil {
 		return err
 	}
-	if err = writeAndSyncDBTemp(tmp, tmpRel, data, dstInfo, syncFn); err != nil {
-		_ = dbRoot.Remove(tmpRel)
+	tmpInfo, err := writeAndSyncDBTemp(tmp, tmpRel, data, dstInfo, syncFn)
+	if err != nil {
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
 		return err
 	}
-	if hooks != nil {
-		dbDir := filepath.Join(filesystem.path, "db")
-		if err = hooks.Rename(filepath.Join(dbDir, tmpRel), filepath.Join(dbDir, rel)); err != nil {
-			_ = dbRoot.Remove(tmpRel)
-			return fmt.Errorf("replace %s: %w", rel, err)
-		}
-		return nil
-	}
-	if err = renameInDBRootRetry(dbRoot, tmpRel, rel); err != nil {
-		_ = dbRoot.Remove(tmpRel)
+	return publishStagedInRoot(root, rootPath, tmpRel, rel, tmpInfo, dstInfo, hooks, "staged metadata file changed during publication")
+}
+
+func (filesystem *FS) replaceDBFileAtomicWith(rel string, data []byte, mode os.FileMode, hooks commitIO) error {
+	dbRoot, err := filesystem.openDBRoot()
+	if err != nil {
 		return err
 	}
-	return nil
+	defer func() { _ = dbRoot.Close() }()
+	return replaceInRootAtomicWith(dbRoot, filepath.Join(filesystem.path, "db"), rel, data, mode, hooks)
 }
 
 func (filesystem *FS) writeDBFileAtomic(rel string, data []byte, mode os.FileMode) error {

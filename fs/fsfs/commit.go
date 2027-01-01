@@ -425,26 +425,16 @@ func (transaction *Transaction) finalize(ctx context.Context, destRel string, su
 }
 
 func (transaction *Transaction) publishProtorevInRoot(dbRoot *os.Root, protoRel, destRel string, origInfo os.FileInfo) error {
-	if err := verifyProtorevEntryInRoot(dbRoot, protoRel, origInfo); err != nil {
+	const corruptMsg = "prototype revision changed during finalization"
+	if err := verifyStagedEntryInRoot(dbRoot, protoRel, origInfo, corruptMsg); err != nil {
 		return err
 	}
 	if err := transaction.renameFinalProtorevInRoot(dbRoot, protoRel, destRel); err != nil {
 		return err
 	}
-	if err := verifyProtorevEntryInRoot(dbRoot, destRel, origInfo); err != nil {
+	if err := verifyStagedEntryInRoot(dbRoot, destRel, origInfo, corruptMsg); err != nil {
 		_ = removeInDBRootIfExists(dbRoot, destRel)
 		return err
-	}
-	return nil
-}
-
-func verifyProtorevEntryInRoot(dbRoot *os.Root, rel string, origInfo os.FileInfo) error {
-	curInfo, err := dbRoot.Lstat(rel)
-	if err != nil {
-		return fmt.Errorf("stat %s: %w", rel, err)
-	}
-	if curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.Mode().IsRegular() || !os.SameFile(origInfo, curInfo) {
-		return svn.NewError(svn.ErrFSCorrupt, "prototype revision changed during finalization")
 	}
 	return nil
 }

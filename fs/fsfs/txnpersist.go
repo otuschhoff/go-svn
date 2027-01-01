@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -16,7 +17,6 @@ import (
 	"sync/atomic"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
-	"github.com/otuschhoff/go-svn/internal/svnio"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
@@ -580,18 +580,30 @@ func openTxnHashTempInRoot(dbRoot *os.Root, relTarget string, createMode os.File
 	return f, tmpRel, nil
 }
 
-func (t *Transaction) writeTxnHashInDB(rel string, values svn.Props) error {
+func writeAndCloseTxnHashTemp(f *os.File, tmpRel string, payload []byte, dstInfo os.FileInfo) (os.FileInfo, error) {
+	tmpInfo, err := f.Stat()
+	if err == nil {
+		_, err = f.Write(payload)
+	}
+	if err == nil && dstInfo != nil {
+		err = f.Chmod(dstInfo.Mode().Perm())
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return tmpInfo, fmt.Errorf("write txn temp %s: %w", tmpRel, err)
+	}
+	return tmpInfo, nil
+}
+
+func writeTxnHashInRoot(root *os.Root, rel string, values svn.Props) error {
 	buf := acquireTxnScratchBuf()
 	defer releaseTxnScratchBuf(buf)
 	if err := hashfile.Write(buf, values); err != nil {
 		return err
 	}
-	dbRoot, err := t.filesystem.openDBRoot()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dbRoot.Close() }()
-	info, statErr := dbRoot.Lstat(rel)
+	info, statErr := root.Lstat(rel)
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("stat txn hash %s: %w", rel, statErr)
 	}
@@ -602,49 +614,28 @@ func (t *Transaction) writeTxnHashInDB(rel string, values svn.Props) error {
 		}
 		createMode = txnTempFileMode
 	}
-	f, tmpRel, err := openTxnHashTempInRoot(dbRoot, rel, createMode)
+	f, tmpRel, err := openTxnHashTempInRoot(root, rel, createMode)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(buf.Bytes())
-	if err == nil && info != nil {
-		err = f.Chmod(info.Mode().Perm())
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
+	tmpInfo, err := writeAndCloseTxnHashTemp(f, tmpRel, buf.Bytes(), info)
 	if err != nil {
-		_ = dbRoot.Remove(tmpRel)
-		return fmt.Errorf("write txn temp %s: %w", tmpRel, err)
-	}
-	if err := renameInDBRootRetry(dbRoot, tmpRel, rel); err != nil {
-		_ = dbRoot.Remove(tmpRel)
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
 		return err
 	}
-	return nil
+	return publishStagedInRoot(root, "", tmpRel, rel, tmpInfo, info, nil, "staged transaction hashfile changed during publication")
+}
+
+func (t *Transaction) writeTxnHashInDB(rel string, values svn.Props) error {
+	dbRoot, err := t.filesystem.openDBRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	return writeTxnHashInRoot(dbRoot, rel, values)
 }
 
 const maxTxnTempRetries = 16
-
-func openTxnHashTemp(name string, createMode os.FileMode) (*os.File, string, error) {
-	var suffix [16]byte
-	for range maxTxnTempRetries {
-		tmpName := name + ".t" + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
-		f, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode) //nolint:gosec // repository-internal txn staging file
-		if err == nil {
-			return f, tmpName, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, tmpName, fmt.Errorf("open txn temp %s: %w", tmpName, err)
-		}
-	}
-	tmpName := name + ".t" + randomUUID()
-	f, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode) //nolint:gosec // repository-internal txn staging file
-	if err != nil {
-		return nil, tmpName, fmt.Errorf("open txn temp %s: %w", tmpName, err)
-	}
-	return f, tmpName, nil
-}
 
 // writeTxnHash atomically replaces an uncommitted transaction hashfile without
 // fsync (transaction.c:1214). When replacing an existing file it stages with
@@ -653,44 +644,11 @@ func openTxnHashTemp(name string, createMode os.FileMode) (*os.File, string, err
 // creation it retains standard umask permissions. Collisions with stale .t<seq>
 // files left behind by a crashed process retry automatically.
 func writeTxnHash(name string, values svn.Props) error {
-	buf := acquireTxnScratchBuf()
-	defer releaseTxnScratchBuf(buf)
-	if err := hashfile.Write(buf, values); err != nil {
-		return err
-	}
-	info, statErr := os.Stat(name)
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("stat txn hash %s: %w", name, statErr)
-	}
-	createMode := os.FileMode(txnFileMode)
-	if info != nil {
-		createMode = txnTempFileMode
-	}
-	f, tmpName, err := openTxnHashTemp(name, createMode)
+	dir := filepath.Dir(name)
+	dirRoot, err := os.OpenRoot(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("open txn hash directory %s: %w", dir, err)
 	}
-	_, writeErr := f.Write(buf.Bytes())
-	var chmodErr error
-	if writeErr == nil && info != nil {
-		chmodErr = f.Chmod(info.Mode().Perm())
-	}
-	closeErr := f.Close()
-	if writeErr != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("write txn temp %s: %w", tmpName, writeErr)
-	}
-	if chmodErr != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("chmod txn temp %s: %w", tmpName, chmodErr)
-	}
-	if closeErr != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("close txn temp %s: %w", tmpName, closeErr)
-	}
-	if err := svnio.Rename(tmpName, name); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("replace txn hash %s: %w", name, err)
-	}
-	return nil
+	defer func() { _ = dirRoot.Close() }()
+	return writeTxnHashInRoot(dirRoot, filepath.Base(name), values)
 }
