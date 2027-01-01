@@ -1,8 +1,6 @@
 package fsfs
 
 import (
-	"crypto/md5"
-	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,12 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-func TestTxnWriteAndProtorevConfinementAndLegacyTxnFileLength(t *testing.T) {
+func TestTxnWriteAndProtorevConfinementAndReadOnlyReplace(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
@@ -35,61 +32,51 @@ func TestTxnWriteAndProtorevConfinementAndLegacyTxnFileLength(t *testing.T) {
 		t.Fatalf("BeginTxn(directory at db/txn-current) = %v, want ErrFSCorrupt", err)
 	}
 
-	verifyTxnRootLegacyZeroExpandedFileLength(t)
+	verifyStaleReadOnlyRevisionReplacedOnCommit(t)
 	if runtime.GOOS != "windows" {
 		verifyTxnAndProtorevSymlinkConfinement(t)
 	}
 }
 
-func verifyTxnRootLegacyZeroExpandedFileLength(t *testing.T) {
+func verifyStaleReadOnlyRevisionReplacedOnCommit(t *testing.T) {
 	t.Helper()
 	ctx := t.Context()
-	repoDir := filepath.Join(t.TempDir(), "txn-filelen")
+	repoDir := filepath.Join(t.TempDir(), "stale-ro-rev")
 	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	t.Cleanup(func() { testutil.Close(t, fsys) })
 
+	// Pre-plant a read-only (0444) unpublished revision file at db/revs/0/1 (simulating
+	// an earlier commit that crashed after finalize before updating db/current): the
+	// next Commit must replace it cleanly on both POSIX and Windows.
+	dbRoot, err := os.OpenRoot(filepath.Join(repoDir, "db"))
+	if err != nil {
+		t.Fatalf("OpenRoot(db): %v", err)
+	}
+	if err = dbRoot.WriteFile("revs/0/1", []byte("stale-unpublished"), 0o444); err != nil {
+		_ = dbRoot.Close()
+		t.Fatalf("WriteFile(stale r1): %v", err)
+	}
+	_ = dbRoot.Close()
+
 	tx, err := fsys.BeginTxn(ctx, 0)
 	if err != nil {
 		t.Fatalf("BeginTxn: %v", err)
 	}
-	defer func() { _ = tx.Abort(ctx) }()
-	trIface, err := tx.Root(ctx)
+	tr, err := tx.Root(ctx)
 	if err != nil {
 		t.Fatalf("Root: %v", err)
 	}
-	if err = trIface.MakeFile(ctx, "/legacy-plain.txt"); err != nil {
+	if err = tr.MakeFile(ctx, "/published.txt"); err != nil {
 		t.Fatalf("MakeFile: %v", err)
 	}
-	if err = trIface.MakeFile(ctx, "/empty-delta.txt"); err != nil {
-		t.Fatalf("MakeFile(empty): %v", err)
+	if err = tr.ApplyText(ctx, "/published.txt", strings.NewReader("fresh\n")); err != nil {
+		t.Fatalf("ApplyText: %v", err)
 	}
-	tr := trIface.(*TxnRoot)
-	sum := md5.Sum([]byte("twelve-bytes"))
-	tr.node.children["legacy-plain.txt"].text = &Representation{
-		Revision:     0,
-		Item:         0,
-		Length:       12,
-		ExpandedSize: 0,
-		MD5:          hex.EncodeToString(sum[:]),
-	}
-	tr.node.children["empty-delta.txt"].text = &Representation{
-		Revision:     0,
-		Item:         0,
-		Length:       4,
-		ExpandedSize: 0,
-		MD5:          "d41d8cd98f00b204e9800998ecf8427e",
-		SHA1:         emptySHA1Hex,
-	}
-
-	insp := trIface.(fsapi.TxnRootInspector)
-	if n, fErr := insp.FileLength(ctx, "/legacy-plain.txt"); fErr != nil || n != 12 {
-		t.Fatalf("TxnRoot.FileLength(legacy PLAIN ExpandedSize=0) = (%d, %v), want (12, nil)", n, fErr)
-	}
-	if n, fErr := insp.FileLength(ctx, "/empty-delta.txt"); fErr != nil || n != 0 {
-		t.Fatalf("TxnRoot.FileLength(empty DELTA ExpandedSize=0) = (%d, %v), want (0, nil)", n, fErr)
+	if rev, cErr := tx.Commit(ctx, nil, false); cErr != nil || rev != 1 {
+		t.Fatalf("Commit over read-only stale r1 = (%d, %v), want (1, nil)", rev, cErr)
 	}
 }
 
@@ -157,8 +144,39 @@ func verifyTxnAndProtorevSymlinkConfinement(t *testing.T) {
 		t.Fatalf("restore props: %v", err)
 	}
 
-	// 2. Symlinked protorev is rejected by ApplyText() and Commit() without touching external target.
+	// 2. Symlinked protorev (both escaping AND in-root "../current") and in-root
+	// symlinked .txn/next-ids -> "../../current" are rejected without truncating db/current.
+	nextIDsRel := txImpl.txnFileRelative("next-ids")
+	nextIDsPath := txImpl.path("next-ids")
+	origNextIDs, err := dbRoot.ReadFile(nextIDsRel)
+	if err != nil {
+		t.Fatalf("ReadFile(next-ids): %v", err)
+	}
+	_ = dbRoot.Remove(nextIDsRel)
+	if err = os.Symlink("../../current", nextIDsPath); err != nil {
+		t.Fatalf("Symlink(in-root next-ids -> ../../current): %v", err)
+	}
+	if err = tr.MakeFile(ctx, "/inroot-nextids.txt"); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("MakeFile(in-root next-ids symlink) = %v, want ErrFSCorrupt", err)
+	}
+	_ = os.Remove(nextIDsPath)
+	if err = dbRoot.WriteFile(nextIDsRel, origNextIDs, 0o600); err != nil {
+		t.Fatalf("restore next-ids: %v", err)
+	}
+
 	protoPath := txImpl.protorevPath()
+	_ = os.Remove(protoPath)
+	if err = os.Symlink("../current", protoPath); err != nil {
+		t.Fatalf("Symlink(in-root protorev -> ../current): %v", err)
+	}
+	if err = tr.ApplyText(ctx, "/f.txt", strings.NewReader("payload\n")); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("ApplyText(in-root protorev -> ../current) = %v, want ErrFSCorrupt", err)
+	}
+	curBytes, err := dbRoot.ReadFile("current")
+	if err != nil || string(curBytes) != "0\n" {
+		t.Fatalf("db/current after rejected in-root symlinks = %q (err=%v), want \"0\\n\"", curBytes, err)
+	}
+
 	_ = os.Remove(protoPath)
 	if err = os.Symlink(secretPath, protoPath); err != nil {
 		t.Fatalf("Symlink(protorev): %v", err)

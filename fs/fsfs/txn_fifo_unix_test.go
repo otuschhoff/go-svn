@@ -29,7 +29,12 @@ func TestTxnCurrentPropsAndProtorevRejectWriterlessFIFOs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginTxn: %v", err)
 	}
-	defer func() { _ = tx.Abort(ctx) }()
+	timedOut := false
+	defer func() {
+		if !timedOut {
+			_ = tx.Abort(ctx)
+		}
+	}()
 	tr, err := tx.Root(ctx)
 	if err != nil {
 		t.Fatalf("Root: %v", err)
@@ -38,27 +43,44 @@ func TestTxnCurrentPropsAndProtorevRejectWriterlessFIFOs(t *testing.T) {
 		t.Fatalf("MakeFile: %v", err)
 	}
 
-	runBounded := func(label string, fn func() error) {
-		t.Helper()
-		done := make(chan error, 1)
-		go func() { done <- fn() }()
-		select {
-		case gotErr := <-done:
-			if !errors.Is(gotErr, svn.ErrFSCorrupt) {
-				t.Fatalf("%s on writerless FIFO = %v, want ErrFSCorrupt", label, gotErr)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatalf("%s hung on writerless FIFO", label)
-		}
-	}
-
-	txImpl := tx.(*Transaction)
-
 	dbRoot, err := os.OpenRoot(filepath.Join(repoDir, "db"))
 	if err != nil {
 		t.Fatalf("OpenRoot(db): %v", err)
 	}
 	defer func() { _ = dbRoot.Close() }()
+
+	// runBounded wakes any blocked open(2) on fifoRel via O_RDWR|O_NONBLOCK and
+	// skips deferred tx.Abort on timeout so a regression never hangs on transaction.mu.
+	runBounded := func(label, fifoRel string, wantCode svn.Code, fn func() error) {
+		t.Helper()
+		var gotErr error
+		done := make(chan struct{})
+		go func() {
+			gotErr = fn()
+			close(done)
+		}()
+		select {
+		case <-done:
+			if wantCode != 0 && !errors.Is(gotErr, wantCode) {
+				t.Fatalf("%s on writerless FIFO = %v, want %v", label, gotErr, wantCode)
+			}
+			if wantCode == 0 && gotErr == nil {
+				t.Fatalf("%s succeeded on writerless FIFO", label)
+			}
+		case <-time.After(3 * time.Second):
+			timedOut = true
+			if wake, wErr := dbRoot.OpenFile(fifoRel, os.O_RDWR|syscall.O_NONBLOCK, 0); wErr == nil {
+				select {
+				case <-done:
+				case <-time.After(250 * time.Millisecond):
+				}
+				_ = wake.Close()
+			}
+			t.Fatalf("%s hung on writerless FIFO %s", label, fifoRel)
+		}
+	}
+
+	txImpl := tx.(*Transaction)
 
 	// 1. Writerless FIFO at .txn/props fails Properties() and ChangeProperty() promptly with ErrFSCorrupt.
 	propsRel := txImpl.txnFileRelative("props")
@@ -71,11 +93,11 @@ func TestTxnCurrentPropsAndProtorevRejectWriterlessFIFOs(t *testing.T) {
 	if err = syscall.Mkfifo(propsPath, 0o600); err != nil {
 		t.Skipf("mkfifo unsupported on temp fs: %v", err)
 	}
-	runBounded("Properties", func() error {
+	runBounded("Properties", propsRel, svn.ErrFSCorrupt, func() error {
 		_, pErr := tx.Properties(ctx)
 		return pErr
 	})
-	runBounded("ChangeProperty", func() error {
+	runBounded("ChangeProperty", propsRel, svn.ErrFSCorrupt, func() error {
 		return tx.ChangeProperty(ctx, "svn:log", []byte("msg"))
 	})
 	_ = os.Remove(propsPath)
@@ -84,26 +106,58 @@ func TestTxnCurrentPropsAndProtorevRejectWriterlessFIFOs(t *testing.T) {
 	}
 
 	// 2. Writerless FIFO at protorev fails ApplyText() and Commit() promptly with ErrFSCorrupt.
+	protoRel := txImpl.protoRelative()
 	protoPath := txImpl.protorevPath()
 	_ = os.Remove(protoPath)
 	if err = syscall.Mkfifo(protoPath, 0o600); err != nil {
 		t.Fatalf("Mkfifo(protorev): %v", err)
 	}
-	runBounded("ApplyText", func() error {
+	runBounded("ApplyText", protoRel, svn.ErrFSCorrupt, func() error {
 		return tr.ApplyText(ctx, "/fifo.txt", strings.NewReader("body\n"))
 	})
-	runBounded("Commit", func() error {
+	runBounded("Commit", protoRel, svn.ErrFSCorrupt, func() error {
 		_, cErr := tx.Commit(ctx, nil, false)
 		return cErr
 	})
 
-	// 3. Writerless FIFO at db/txn-current fails BeginTxn() promptly with ErrFSCorrupt.
+	// 3. Pre-existing writerless FIFOs at next transaction's .rev and .rev-lock
+	// are rejected exclusively without blocking BeginTxn while holding txn-current-lock.
+	for i, suffix := range []string{"", "-lock"} {
+		nextSeqName := "0-" + string(rune('1'+i))
+		fifoRel := filepath.Join("txn-protorevs", nextSeqName+".rev"+suffix)
+		if err = syscall.Mkfifo(filepath.Join(repoDir, "db", fifoRel), 0o600); err != nil {
+			t.Fatalf("Mkfifo(%s): %v", fifoRel, err)
+		}
+		probeTxn := &Transaction{filesystem: fsys, name: nextSeqName, base: 0}
+		runBounded("create("+fifoRel+")", fifoRel, 0, func() error {
+			return probeTxn.create(ctx)
+		})
+	}
+	// BeginTxn skips past those pre-existing .rev/.rev-lock FIFOs via O_EXCL without blocking.
+	doneBegin := make(chan error, 1)
+	go func() {
+		nextTx, bErr := fsys.BeginTxn(ctx, 0)
+		if nextTx != nil {
+			_ = nextTx.Abort(ctx)
+		}
+		doneBegin <- bErr
+	}()
+	select {
+	case bErr := <-doneBegin:
+		if bErr != nil {
+			t.Fatalf("BeginTxn self-heal past .rev/.rev-lock FIFOs: %v", bErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("BeginTxn hung on pre-existing .rev/.rev-lock FIFOs")
+	}
+
+	// 4. Writerless FIFO at db/txn-current fails BeginTxn() promptly with ErrFSCorrupt.
 	txnCurPath := filepath.Join(repoDir, "db", "txn-current")
 	_ = os.Remove(txnCurPath)
 	if err = syscall.Mkfifo(txnCurPath, 0o600); err != nil {
 		t.Fatalf("Mkfifo(txn-current): %v", err)
 	}
-	runBounded("BeginTxn", func() error {
+	runBounded("BeginTxn", "txn-current", svn.ErrFSCorrupt, func() error {
 		_, bErr := fsys.BeginTxn(ctx, 0)
 		return bErr
 	})

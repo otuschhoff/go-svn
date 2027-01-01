@@ -133,31 +133,46 @@ func (filesystem *FS) openDBRoot() (*os.Root, error) {
 	return dbRoot, nil
 }
 
+func openDBRootFileOnce(filesystem *FS, rel string, flag int, retries int) (*os.File, os.FileInfo, bool, error) {
+	dbRoot, err := filesystem.openDBRoot()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	lstatInfo, stErr := dbRoot.Lstat(rel)
+	if stErr != nil {
+		if shouldRetryConfinedOpen(stErr, retries) {
+			return nil, nil, true, nil
+		}
+		return nil, nil, false, fmt.Errorf("open %q in repository db: %w", rel, stErr)
+	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
+		return nil, nil, false, errNotRegularMetadataFile
+	}
+	f, openErr := dbRoot.OpenFile(rel, (flag&^(os.O_CREATE|os.O_TRUNC))|openRevFileFlags, 0)
+	if openErr != nil {
+		if shouldRetryConfinedOpen(openErr, retries) {
+			return nil, nil, true, nil
+		}
+		return nil, nil, false, fmt.Errorf("open %q in repository db: %w", rel, openErr)
+	}
+	info, statErr := statRegularMetadataHandle(f)
+	if statErr != nil {
+		return nil, nil, false, statErr
+	}
+	if !os.SameFile(lstatInfo, info) {
+		_ = f.Close()
+		return nil, nil, false, errNotRegularMetadataFile
+	}
+	return f, info, false, nil
+}
+
 func openDBRootFileNonBlock(filesystem *FS, rel string, flag int) (*os.File, os.FileInfo, error) {
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
-		dbRoot, err := filesystem.openDBRoot()
-		if err != nil {
-			return nil, nil, err
-		}
-		f, openErr := dbRoot.OpenFile(rel, flag|openRevFileFlags, 0)
-		if openErr == nil {
-			_ = dbRoot.Close()
-			info, statErr := statRegularMetadataHandle(f)
-			if statErr != nil {
-				return nil, nil, statErr
-			}
-			return f, info, nil
-		}
-		if !errors.Is(openErr, os.ErrNotExist) && !errors.Is(openErr, os.ErrPermission) {
-			if st, stErr := dbRoot.Lstat(rel); stErr == nil && !st.Mode().IsRegular() {
-				_ = dbRoot.Close()
-				return nil, nil, errNotRegularMetadataFile
-			}
-		}
-		_ = dbRoot.Close()
-		if !shouldRetryConfinedOpen(openErr, retries) {
-			return nil, nil, fmt.Errorf("open %q in repository db: %w", rel, openErr)
+		f, info, retry, err := openDBRootFileOnce(filesystem, rel, flag, retries)
+		if !retry {
+			return f, info, err
 		}
 		time.Sleep(delay)
 		delay = min(2*delay, winMetadataMaxDelay)
@@ -506,7 +521,7 @@ func (transaction *Transaction) create(ctx context.Context) error {
 		_ = transaction.removeInRoot(dbRoot)
 		return propErr
 	}
-	if propErr := writeNewFileInDBRoot(dbRoot, transaction.txnFileRelative("props"), propBuf.Bytes(), txnFileMode); propErr != nil {
+	if propErr := writeNewFileInDBRoot(dbRoot, transaction.txnFileRelative("props"), propBuf.Bytes()); propErr != nil {
 		_ = transaction.removeInRoot(dbRoot)
 		return fmt.Errorf("write initial txn props: %w", propErr)
 	}
@@ -520,8 +535,8 @@ func (transaction *Transaction) create(ctx context.Context) error {
 	return nil
 }
 
-func writeNewFileInDBRoot(dbRoot *os.Root, rel string, data []byte, perm os.FileMode) error {
-	f, err := dbRoot.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL|openRevFileFlags, perm)
+func writeNewFileInDBRoot(dbRoot *os.Root, rel string, data []byte) error {
+	f, err := dbRoot.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL|openRevFileFlags, txnFileMode)
 	if err != nil {
 		return err //nolint:wrapcheck // callers wrap with file role context
 	}
@@ -544,7 +559,7 @@ func (transaction *Transaction) writeInitialFiles(dbRoot *os.Root, node *txnNode
 		{"next-ids", []byte("0 0\n\x00")},
 	}
 	for _, f := range initialFiles {
-		if err := writeNewFileInDBRoot(dbRoot, transaction.txnFileRelative(f.name), f.data, txnFileMode); err != nil {
+		if err := writeNewFileInDBRoot(dbRoot, transaction.txnFileRelative(f.name), f.data); err != nil {
 			return fmt.Errorf("write txn %s: %w", f.name, err)
 		}
 	}
@@ -556,10 +571,10 @@ func (transaction *Transaction) writeInitialFiles(dbRoot *os.Root, node *txnNode
 		transaction.legacyChanges = info
 	}
 	protoRel := transaction.protoRelative()
-	if err := dbRoot.WriteFile(protoRel, nil, txnFileMode); err != nil {
+	if err := writeNewFileInDBRoot(dbRoot, protoRel, nil); err != nil {
 		return fmt.Errorf("create protorev: %w", err)
 	}
-	if err := dbRoot.WriteFile(protoRel+"-lock", nil, txnFileMode); err != nil {
+	if err := writeNewFileInDBRoot(dbRoot, protoRel+"-lock", nil); err != nil {
 		return fmt.Errorf("create protorev lock: %w", err)
 	}
 	return nil
@@ -839,14 +854,45 @@ func openTempInDBRoot(dbRoot *os.Root, relDir string, mode os.FileMode) (*os.Fil
 	return f, tmpRel, nil
 }
 
+func prepareWindowsRenameDstInRoot(dbRoot *os.Root, dstRel string) (os.FileMode, bool, error) {
+	if runtime.GOOS != "windows" {
+		return 0, false, nil
+	}
+	dstInfo, stErr := dbRoot.Lstat(dstRel)
+	if errors.Is(stErr, os.ErrNotExist) {
+		return 0, false, nil
+	}
+	if stErr != nil {
+		return 0, false, fmt.Errorf("stat %s: %w", dstRel, stErr)
+	}
+	if !dstInfo.Mode().IsRegular() {
+		return 0, false, svn.NewError(svn.ErrFSCorrupt, dstRel+" is not a regular file")
+	}
+	dstPerm := dstInfo.Mode().Perm()
+	if dstPerm&0o200 != 0 {
+		return dstPerm, false, nil
+	}
+	if chmodErr := dbRoot.Chmod(dstRel, dstPerm|0o200); chmodErr != nil {
+		return 0, false, fmt.Errorf("make %s writable for replacement: %w", dstRel, chmodErr)
+	}
+	return dstPerm, true, nil
+}
+
 func renameInDBRootRetry(dbRoot *os.Root, srcRel, dstRel string) error {
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
+		origPerm, clearedRO, prepErr := prepareWindowsRenameDstInRoot(dbRoot, dstRel)
+		if prepErr != nil {
+			return prepErr
+		}
 		err := dbRoot.Rename(srcRel, dstRel)
 		if err == nil {
 			return nil
 		}
 		if !shouldRetryConfinedOpen(err, retries) {
+			if clearedRO {
+				_ = dbRoot.Chmod(dstRel, origPerm)
+			}
 			return fmt.Errorf("replace %s: %w", dstRel, err)
 		}
 		time.Sleep(delay)
@@ -858,9 +904,18 @@ func syncDirInDBRoot(dbRoot *os.Root, relDir string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	dirFile, err := dbRoot.Open(relDir)
+	dirFile, err := dbRoot.OpenFile(relDir, os.O_RDONLY|openRevFileFlags, 0)
 	if err != nil {
 		return fmt.Errorf("open directory %s for sync: %w", relDir, err)
+	}
+	info, statErr := dirFile.Stat()
+	if statErr != nil {
+		_ = dirFile.Close()
+		return fmt.Errorf("stat directory %s for sync: %w", relDir, statErr)
+	}
+	if !info.IsDir() {
+		_ = dirFile.Close()
+		return svn.NewError(svn.ErrFSCorrupt, relDir+" is not a directory")
 	}
 	syncErr := syncFile(dirFile)
 	closeErr := dirFile.Close()
@@ -901,9 +956,6 @@ func (filesystem *FS) replaceDBFileAtomicWith(rel string, data []byte, mode os.F
 	if dstInfo != nil {
 		if !dstInfo.Mode().IsRegular() {
 			return svn.NewError(svn.ErrFSCorrupt, rel+" is not a regular file")
-		}
-		if runtime.GOOS == "windows" && dstInfo.Mode().Perm()&0o200 == 0 {
-			_ = dbRoot.Chmod(rel, dstInfo.Mode().Perm()|0o200)
 		}
 		mode = txnTempFileMode
 	}

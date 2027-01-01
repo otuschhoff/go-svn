@@ -248,13 +248,6 @@ func (root *TxnRoot) FileLength(ctx context.Context, nodePath string) (int64, er
 	if rep == nil {
 		return 0, nil
 	}
-	if rep.ExpandedSize == 0 {
-		const emptyPlainMD5Hex = "d41d8cd98f00b204e9800998ecf8427e"
-		if (hasKnownDigest(rep.MD5) && rep.MD5 != emptyPlainMD5Hex) ||
-			(hasKnownDigest(rep.SHA1) && rep.SHA1 != emptySHA1Hex) {
-			return rep.Length, nil
-		}
-	}
 	return rep.ExpandedSize, nil
 }
 

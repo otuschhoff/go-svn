@@ -436,7 +436,7 @@ func (t *Transaction) appendTxnFile(slot **os.File, name string, data []byte) er
 		return t.appendInDB(rel, data)
 	}
 	if *slot == nil {
-		f, err := t.openTxnWriteHandleInDB(rel, os.O_CREATE|os.O_WRONLY|os.O_APPEND)
+		f, err := t.openTxnWriteHandleInDB(rel, true)
 		if err != nil {
 			return fmt.Errorf("open txn %s: %w", name, err)
 		}
@@ -459,7 +459,7 @@ func (t *Transaction) writeItemIdx(next int64) error {
 		return nil
 	}
 	if t.itemIdxFile == nil {
-		f, err := t.openTxnWriteHandleInDB(rel, os.O_CREATE|os.O_WRONLY)
+		f, err := t.openTxnWriteHandleInDB(rel, false)
 		if err != nil {
 			return fmt.Errorf("open txn itemidx: %w", err)
 		}
@@ -474,39 +474,82 @@ func (t *Transaction) writeItemIdx(next int64) error {
 	return nil
 }
 
-func (t *Transaction) openTxnWriteHandleInDB(rel string, flag int) (*os.File, error) {
+// openTxnWriteHandleInDB opens an existing regular transaction file without
+// O_TRUNC (verifying os.SameFile against Lstat so an in-root symlink planted
+// after Lstat can never truncate db/current) or creates a missing file with O_EXCL.
+func (t *Transaction) openTxnWriteHandleInDB(rel string, appendMode bool) (*os.File, error) {
 	dbRoot, err := t.filesystem.openDBRoot()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = dbRoot.Close() }()
-	if st, stErr := dbRoot.Lstat(rel); stErr == nil && !st.Mode().IsRegular() {
+	baseFlag := os.O_WRONLY | openRevFileFlags
+	if appendMode {
+		baseFlag |= os.O_APPEND
+	}
+	for range 2 {
+		lstatInfo, stErr := dbRoot.Lstat(rel)
+		if stErr == nil {
+			return openExistingTxnHandleInRoot(dbRoot, rel, lstatInfo, baseFlag)
+		}
+		if !errors.Is(stErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat %s: %w", rel, stErr)
+		}
+		f, openErr := dbRoot.OpenFile(rel, baseFlag|os.O_CREATE|os.O_EXCL, txnFileMode)
+		if errors.Is(openErr, os.ErrExist) {
+			continue
+		}
+		if openErr != nil {
+			return nil, openErr //nolint:wrapcheck // callers wrap with transaction file role
+		}
+		if _, statErr := statRegularMetadataHandle(f); statErr != nil {
+			if errors.Is(statErr, errNotRegularMetadataFile) {
+				return nil, svn.NewError(svn.ErrFSCorrupt, "transaction file "+rel+" is not a regular file")
+			}
+			return nil, statErr
+		}
+		return f, nil
+	}
+	return nil, svn.NewError(svn.ErrFSCorrupt, "concurrent replacement of "+rel)
+}
+
+func openExistingTxnHandleInRoot(dbRoot *os.Root, rel string, lstatInfo os.FileInfo, baseFlag int) (*os.File, error) {
+	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
 		return nil, svn.NewError(svn.ErrFSCorrupt, "transaction file "+rel+" is not a regular file")
 	}
-	f, err := dbRoot.OpenFile(rel, flag|openRevFileFlags, txnFileMode)
+	f, err := dbRoot.OpenFile(rel, baseFlag, txnFileMode)
 	if err != nil {
 		return nil, err //nolint:wrapcheck // callers wrap with transaction file role
 	}
-	if _, statErr := statRegularMetadataHandle(f); statErr != nil {
+	info, statErr := statRegularMetadataHandle(f)
+	if statErr != nil {
 		if errors.Is(statErr, errNotRegularMetadataFile) {
 			return nil, svn.NewError(svn.ErrFSCorrupt, "transaction file "+rel+" is not a regular file")
 		}
 		return nil, statErr
 	}
+	if !os.SameFile(lstatInfo, info) {
+		_ = f.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, "transaction file "+rel+" is not a regular file")
+	}
 	return f, nil
 }
 
 func (t *Transaction) overwriteTxnFileInDB(rel string, data []byte) error {
-	f, err := t.openTxnWriteHandleInDB(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
+	f, err := t.openTxnWriteHandleInDB(rel, false)
 	if err != nil {
 		return err
+	}
+	if truncErr := f.Truncate(0); truncErr != nil {
+		_ = f.Close()
+		return fmt.Errorf("truncate %s: %w", rel, truncErr)
 	}
 	_, writeErr := f.Write(data)
 	return errors.Join(writeErr, f.Close())
 }
 
 func (t *Transaction) appendInDB(rel string, data []byte) error {
-	f, err := t.openTxnWriteHandleInDB(rel, os.O_CREATE|os.O_WRONLY|os.O_APPEND)
+	f, err := t.openTxnWriteHandleInDB(rel, true)
 	if err != nil {
 		return fmt.Errorf("open transaction file for append: %w", err)
 	}
