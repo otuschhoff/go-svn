@@ -708,7 +708,8 @@ func verifyCopyBackupFallbackAndDestSwapGuard(
 	}
 
 	// 3. Windows read-only destination attribute helper rejects swapped destination
-	// without clearing read-only attributes on the replacement target.
+	// without clearing read-only attributes on the replacement target. Keep origHold
+	// open across removal/recreate so file-ID/inode reuse cannot defeat SameFile.
 	if err = dbRoot.WriteFile("ro-dst", []byte("orig"), 0o444); err != nil {
 		t.Fatalf("WriteFile(ro-dst): %v", err)
 	}
@@ -716,7 +717,17 @@ func verifyCopyBackupFallbackAndDestSwapGuard(
 	if err != nil {
 		t.Fatalf("Lstat(ro-dst): %v", err)
 	}
-	_ = dbRoot.Remove("ro-dst")
+	origHold, err := dbRoot.Open("ro-dst")
+	if err != nil {
+		t.Fatalf("Open(ro-dst pin): %v", err)
+	}
+	defer func() { _ = origHold.Close() }()
+	if _, err = setWindowsReadOnlyInRoot(dbRoot, "ro-dst", roDstInfo, false); err != nil {
+		t.Fatalf("clear ro-dst before removal: %v", err)
+	}
+	if err = dbRoot.Remove("ro-dst"); err != nil {
+		t.Fatalf("Remove(ro-dst): %v", err)
+	}
 	if err = dbRoot.WriteFile("ro-dst", []byte("swapped-ro"), 0o444); err != nil {
 		t.Fatalf("WriteFile(swapped ro-dst): %v", err)
 	}
@@ -729,7 +740,95 @@ func verifyCopyBackupFallbackAndDestSwapGuard(
 			t.Fatalf("swapped ro-dst mode = (%v, %v), want read-only preserved", afterRO, stErr)
 		}
 	}
-	_ = dbRoot.Remove("ro-dst")
+	_ = origHold.Close()
+	if err = removeInDBRootIfExists(dbRoot, "ro-dst"); err != nil {
+		t.Fatalf("removeInDBRootIfExists(ro-dst): %v", err)
+	}
+
+	verifyReadOnlyCopyBackupCleanupAndFailedRestorePreservation(t)
+}
+
+func verifyReadOnlyCopyBackupCleanupAndFailedRestorePreservation(t *testing.T) {
+	t.Helper()
+	noHardlinks := func(_, _ string) error { return errors.New("hardlinks unsupported") }
+	subDir := filepath.Join(t.TempDir(), "ro-copy-bak")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	dirRoot, err := os.OpenRoot(subDir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = dirRoot.Close() }()
+
+	// 1. Successful replacement of a 0444 read-only file with copy-backup fallback
+	// removes the 0444 copy-backup .tmp-* cleanly (zero leaked temp files).
+	if err = dirRoot.WriteFile("revprop", []byte("old-ro\n"), 0o444); err != nil {
+		t.Fatalf("WriteFile(revprop): %v", err)
+	}
+	dstInfo, err := dirRoot.Lstat("revprop")
+	if err != nil {
+		t.Fatalf("Lstat(revprop): %v", err)
+	}
+	tmp, tmpRel, err := openTempInDBRoot(dirRoot, ".", txnTempFileMode)
+	if err != nil {
+		t.Fatalf("openTempInDBRoot: %v", err)
+	}
+	tmpInfo, err := stageDBTemp(tmp, tmpRel, []byte("new-ro\n"), dstInfo, syncFile)
+	if err != nil {
+		t.Fatalf("stageDBTemp: %v", err)
+	}
+	if err = publishPinnedWithBackupLinkInRoot(dirRoot, subDir, tmpRel, "revprop", tmp, tmpInfo, dstInfo, nil, noHardlinks, "corrupt"); err != nil {
+		t.Fatalf("publishPinnedWithBackupLinkInRoot(0444 success): %v", err)
+	}
+	entries, err := os.ReadDir(subDir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "revprop" {
+		t.Fatalf("entries after 0444 copy-backup success = (%v, %v), want only [revprop]", entries, err)
+	}
+
+	// 2. If backup restoration itself cannot overwrite rel (e.g. rel replaced by a
+	// non-empty directory), the verified backup file is preserved on disk and the
+	// restoration error is joined into the returned error.
+	dstInfo2, err := dirRoot.Lstat("revprop")
+	if err != nil {
+		t.Fatalf("Lstat(revprop2): %v", err)
+	}
+	tmp2, tmpRel2, err := openTempInDBRoot(dirRoot, ".", txnTempFileMode)
+	if err != nil {
+		t.Fatalf("openTempInDBRoot2: %v", err)
+	}
+	tmpInfo2, err := stageDBTemp(tmp2, tmpRel2, []byte("unreached\n"), dstInfo2, syncFile)
+	if err != nil {
+		t.Fatalf("stageDBTemp2: %v", err)
+	}
+	dirBlockHook := &faultCommitIO{
+		failRename: func(src, dst string) bool {
+			_ = removeIfExists(src)
+			_ = removeIfExists(dst)
+			_ = os.MkdirAll(filepath.Join(dst, "blocker"), 0o750)
+			return false
+		},
+	}
+	pubErr := publishPinnedWithBackupLinkInRoot(dirRoot, subDir, tmpRel2, "revprop", tmp2, tmpInfo2, dstInfo2, dirBlockHook, noHardlinks, "corrupt")
+	if pubErr == nil || !strings.Contains(pubErr.Error(), "restore backup") {
+		t.Fatalf("publishPinnedWithBackupLinkInRoot(blocked restore) = %v, want joined restore backup error", pubErr)
+	}
+	foundBackup := false
+	afterEntries, err := os.ReadDir(subDir)
+	if err != nil {
+		t.Fatalf("ReadDir(after blocked restore): %v", err)
+	}
+	for _, e := range afterEntries {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			if got, rErr := dirRoot.ReadFile(e.Name()); rErr == nil && string(got) == "new-ro\n" {
+				foundBackup = true
+			}
+			_ = removeInDBRootIfExists(dirRoot, e.Name())
+		}
+	}
+	if !foundBackup {
+		t.Fatal("expected verified backup copy of revprop to be preserved when restoration failed")
+	}
 }
 
 func verifyPOSIXSymlinkSwapAfterInitialGuard(

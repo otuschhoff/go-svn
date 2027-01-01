@@ -679,10 +679,19 @@ func (transaction *Transaction) removeDataInRoot(dbRoot *os.Root) error {
 }
 
 func removeInDBRootIfExists(dbRoot *os.Root, rel string) error {
+	origInfo, stErr := dbRoot.Lstat(rel)
+	if errors.Is(stErr, os.ErrNotExist) {
+		return nil
+	}
+	if stErr != nil {
+		return fmt.Errorf("stat %s: %w", rel, stErr)
+	}
 	err := dbRoot.Remove(rel)
-	if err != nil && runtime.GOOS == "windows" && !errors.Is(err, os.ErrNotExist) {
-		_ = dbRoot.Chmod(rel, txnTempFileMode)
-		err = dbRoot.Remove(rel)
+	if err != nil && runtime.GOOS == "windows" && !errors.Is(err, os.ErrNotExist) &&
+		origInfo.Mode()&os.ModeSymlink == 0 && origInfo.Mode().IsRegular() && origInfo.Mode().Perm()&0o200 == 0 {
+		if _, attrErr := setWindowsReadOnlyInRoot(dbRoot, rel, origInfo, false); attrErr == nil {
+			err = dbRoot.Remove(rel)
+		}
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -694,18 +703,16 @@ func removeInDBRootIfExists(dbRoot *os.Root, rel string) error {
 }
 
 func removeIfExists(name string) error {
-	err := os.Remove(name)
-	if err != nil && runtime.GOOS == "windows" && !errors.Is(err, os.ErrNotExist) {
-		_ = os.Chmod(name, txnTempFileMode)
-		err = os.Remove(name)
-	}
+	dir := filepath.Dir(name)
+	dirRoot, err := os.OpenRoot(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("remove %s: %w", name, err)
+		return fmt.Errorf("open directory root %s: %w", dir, err)
 	}
-	return nil
+	defer func() { _ = dirRoot.Close() }()
+	return removeInDBRootIfExists(dirRoot, filepath.Base(name))
 }
 
 func (transaction *Transaction) txnRelative() string {
@@ -887,23 +894,30 @@ func stageDBTemp(tmp *os.File, tmpRel string, data []byte, dstInfo os.FileInfo, 
 	return tmpInfo, nil
 }
 
-func preparePinnedForRename(root *os.Root, rel string, stagedFile *os.File, origInfo os.FileInfo, corruptMsg string) (*os.File, error) {
-	if runtime.GOOS != "windows" {
-		return stagedFile, nil
-	}
+func openPinHandleInRoot(root *os.Root, rel string, expectedInfo os.FileInfo, corruptMsg string) (*os.File, error) {
 	pin, err := root.OpenFile(rel, os.O_RDONLY|openRevFileFlags, 0)
 	if err != nil {
-		_ = stagedFile.Close()
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
 		}
 		return nil, fmt.Errorf("pin %s: %w", rel, err)
 	}
 	pinInfo, statErr := pin.Stat()
-	if statErr != nil || !pinInfo.Mode().IsRegular() || !os.SameFile(origInfo, pinInfo) {
+	if statErr != nil || !pinInfo.Mode().IsRegular() || !os.SameFile(expectedInfo, pinInfo) {
 		_ = pin.Close()
-		_ = stagedFile.Close()
 		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	return pin, nil
+}
+
+func preparePinnedForRename(root *os.Root, rel string, stagedFile *os.File, origInfo os.FileInfo, corruptMsg string) (*os.File, error) {
+	if runtime.GOOS != "windows" {
+		return stagedFile, nil
+	}
+	pin, err := openPinHandleInRoot(root, rel, origInfo, corruptMsg)
+	if err != nil {
+		_ = stagedFile.Close()
+		return nil, err
 	}
 	if closeErr := stagedFile.Close(); closeErr != nil {
 		_ = pin.Close()
@@ -923,19 +937,46 @@ func verifyStagedEntryInRoot(root *os.Root, rel string, origInfo os.FileInfo, co
 	return nil
 }
 
-func cleanupStagedTempInRoot(root *os.Root, tmpRel string, origInfo os.FileInfo) {
+func cleanupVerifiedTempInRoot(root *os.Root, tmpRel string, origInfo os.FileInfo) error {
 	curInfo, err := root.Lstat(tmpRel)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		return
+		return fmt.Errorf("stat temp %s: %w", tmpRel, err)
 	}
-	if curInfo.Mode()&os.ModeSymlink != 0 || (origInfo != nil && os.SameFile(origInfo, curInfo)) {
-		_ = root.Remove(tmpRel)
+	if curInfo.Mode()&os.ModeSymlink != 0 {
+		if rmErr := root.Remove(tmpRel); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove temp symlink %s: %w", tmpRel, rmErr)
+		}
+		return nil
 	}
+	if origInfo == nil || !curInfo.Mode().IsRegular() || !os.SameFile(origInfo, curInfo) {
+		return nil
+	}
+	rmErr := root.Remove(tmpRel)
+	if rmErr != nil && runtime.GOOS == "windows" && !errors.Is(rmErr, os.ErrNotExist) && curInfo.Mode().Perm()&0o200 == 0 {
+		if _, attrErr := setWindowsReadOnlyInRoot(root, tmpRel, origInfo, false); attrErr == nil {
+			rmErr = root.Remove(tmpRel)
+		}
+	}
+	if errors.Is(rmErr, os.ErrNotExist) {
+		return nil
+	}
+	if rmErr != nil {
+		return fmt.Errorf("remove temp %s: %w", tmpRel, rmErr)
+	}
+	return nil
+}
+
+func cleanupStagedTempInRoot(root *os.Root, tmpRel string, origInfo os.FileInfo) {
+	_ = cleanupVerifiedTempInRoot(root, tmpRel, origInfo)
 }
 
 type destBackup struct {
 	rel  string
 	info os.FileInfo
+	pin  *os.File
 }
 
 func prepareDestinationBackupInRoot(
@@ -987,10 +1028,15 @@ func tryHardlinkBackupInRoot(
 			return destBackup{}, fmt.Errorf("stat backup %s: %w", bakRel, stErr)
 		}
 		if bakInfo.Mode()&os.ModeSymlink != 0 || !bakInfo.Mode().IsRegular() || !os.SameFile(dstInfo, bakInfo) {
-			_ = root.Remove(bakRel)
+			_ = cleanupVerifiedTempInRoot(root, bakRel, bakInfo)
 			return destBackup{}, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
 		}
-		return destBackup{rel: bakRel, info: bakInfo}, nil
+		pin, pinErr := openPinHandleInRoot(root, bakRel, bakInfo, corruptMsg)
+		if pinErr != nil {
+			_ = cleanupVerifiedTempInRoot(root, bakRel, bakInfo)
+			return destBackup{}, pinErr
+		}
+		return destBackup{rel: bakRel, info: bakInfo, pin: pin}, nil
 	}
 	return destBackup{}, fmt.Errorf("link backup %s: %w", rel, lastErr)
 }
@@ -1013,16 +1059,22 @@ func stageCopyBackupInRoot(root *os.Root, rel string, dstInfo os.FileInfo, corru
 		_ = src.Close()
 		return destBackup{}, err
 	}
-	bakInfo, copyErr := copyAndSyncBackupTemp(bakFile, src, dstInfo.Mode().Perm())
+	bakInfo, copyErr := stageCopyBackupTemp(bakFile, src, dstInfo.Mode().Perm())
 	_ = src.Close()
 	if copyErr != nil {
-		cleanupStagedTempInRoot(root, bakRel, bakInfo)
+		_ = bakFile.Close()
+		_ = cleanupVerifiedTempInRoot(root, bakRel, bakInfo)
 		return destBackup{}, fmt.Errorf("stage backup %s: %w", bakRel, copyErr)
 	}
-	return destBackup{rel: bakRel, info: bakInfo}, nil
+	pin, pinErr := preparePinnedForRename(root, bakRel, bakFile, bakInfo, corruptMsg)
+	if pinErr != nil {
+		_ = cleanupVerifiedTempInRoot(root, bakRel, bakInfo)
+		return destBackup{}, pinErr
+	}
+	return destBackup{rel: bakRel, info: bakInfo, pin: pin}, nil
 }
 
-func copyAndSyncBackupTemp(bakFile, src *os.File, perm os.FileMode) (os.FileInfo, error) {
+func stageCopyBackupTemp(bakFile, src *os.File, perm os.FileMode) (os.FileInfo, error) {
 	bakInfo, err := bakFile.Stat()
 	if err == nil {
 		_, err = io.Copy(bakFile, src)
@@ -1033,49 +1085,83 @@ func copyAndSyncBackupTemp(bakFile, src *os.File, perm os.FileMode) (os.FileInfo
 	if err == nil {
 		err = syncFile(bakFile)
 	}
-	if closeErr := bakFile.Close(); err == nil {
-		err = closeErr
-	}
 	return bakInfo, err
 }
 
-func cleanupBackupInRoot(root *os.Root, bak destBackup) {
-	if bak.rel == "" {
-		return
+func cleanupBackupInRoot(root *os.Root, bak *destBackup) error {
+	if bak.pin != nil {
+		_ = bak.pin.Close()
+		bak.pin = nil
 	}
-	cleanupStagedTempInRoot(root, bak.rel, bak.info)
+	if bak.rel == "" {
+		return nil
+	}
+	rel := bak.rel
+	bak.rel = ""
+	return cleanupVerifiedTempInRoot(root, rel, bak.info)
 }
 
-func restoreBackupOrCleanupInRoot(root *os.Root, rel string, bak destBackup, prevInfo os.FileInfo) {
+func restorePinnedBackupInRoot(root *os.Root, rel string, bak *destBackup, prevInfo os.FileInfo, corruptMsg string) error {
 	if prevInfo == nil {
-		if _, err := root.Lstat(rel); err == nil {
-			_ = root.Remove(rel)
-		}
-		return
+		return removeSubstitutedWhenNoPrevInRoot(root, rel)
 	}
 	if curInfo, err := root.Lstat(rel); err == nil && curInfo.Mode()&os.ModeSymlink == 0 && curInfo.Mode().IsRegular() && os.SameFile(prevInfo, curInfo) {
-		cleanupBackupInRoot(root, bak)
-		return
+		return cleanupBackupInRoot(root, bak)
 	}
-	if bak.rel != "" && tryRestoreBackupLink(root, rel, bak.rel, bak.info) {
-		return
+	if bak.rel == "" || bak.pin == nil {
+		return svn.NewError(svn.ErrFSCorrupt, corruptMsg)
 	}
-	cleanupBackupInRoot(root, bak)
-	if curInfo, err := root.Lstat(rel); err == nil && curInfo.Mode()&os.ModeSymlink != 0 {
-		_ = root.Remove(rel)
-	}
+	return movePinnedBackupOverTargetInRoot(root, rel, bak, corruptMsg)
 }
 
-func tryRestoreBackupLink(root *os.Root, rel, bakRel string, expectedInfo os.FileInfo) bool {
-	bakInfo, err := root.Lstat(bakRel)
-	if err != nil || bakInfo.Mode()&os.ModeSymlink != 0 || !bakInfo.Mode().IsRegular() || !os.SameFile(expectedInfo, bakInfo) {
-		return false
+func removeSubstitutedWhenNoPrevInRoot(root *os.Root, rel string) error {
+	curInfo, err := root.Lstat(rel)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	if renameInDBRootRetry(root, bakRel, rel) == nil {
-		return true
+	if err != nil {
+		return fmt.Errorf("stat %s during rollback: %w", rel, err)
 	}
-	_ = root.Remove(rel)
-	return renameInDBRootRetry(root, bakRel, rel) == nil
+	if curInfo.Mode()&os.ModeSymlink != 0 {
+		if rmErr := root.Remove(rel); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove substituted %s: %w", rel, rmErr)
+		}
+		return nil
+	}
+	return removeInDBRootIfExists(root, rel)
+}
+
+func movePinnedBackupOverTargetInRoot(root *os.Root, rel string, bak *destBackup, corruptMsg string) error {
+	defer func() {
+		if bak.pin != nil {
+			_ = bak.pin.Close()
+			bak.pin = nil
+		}
+	}()
+	if err := verifyStagedEntryInRoot(root, bak.rel, bak.info, corruptMsg); err != nil {
+		return err
+	}
+	renameErr := renameInDBRootRetry(root, bak.rel, rel)
+	if renameErr != nil {
+		if curInfo, stErr := root.Lstat(rel); stErr == nil && curInfo.Mode()&os.ModeSymlink != 0 {
+			_ = root.Remove(rel)
+			renameErr = renameInDBRootRetry(root, bak.rel, rel)
+		}
+	}
+	if renameErr != nil {
+		// Leave bak.rel on disk as the only verified recoverable copy of the destination.
+		return fmt.Errorf("restore backup %s to %s: %w", bak.rel, rel, renameErr)
+	}
+	if err := verifyStagedEntryInRoot(root, rel, bak.info, corruptMsg); err != nil {
+		return err
+	}
+	closeErr := bak.pin.Close()
+	bak.pin = nil
+	bak.rel = ""
+	if closeErr != nil {
+		return fmt.Errorf("close restored backup %s: %w", rel, closeErr)
+	}
+	return nil
 }
 
 func renameStagedInRoot(root *os.Root, rootPath, tmpRel, rel string, hooks commitIO) error {
@@ -1118,23 +1204,22 @@ func publishPinnedWithBackupLinkInRoot(
 		return err
 	}
 	if err = renameStagedInRoot(root, rootPath, tmpRel, rel, hooks); err != nil {
-		cleanupBackupInRoot(root, bak)
 		_ = pin.Close()
-		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
-		return err
+		restoreErr := restorePinnedBackupInRoot(root, rel, &bak, dstInfo, corruptMsg)
+		cleanErr := cleanupVerifiedTempInRoot(root, tmpRel, tmpInfo)
+		return errors.Join(err, restoreErr, cleanErr)
 	}
 	if err = verifyStagedEntryInRoot(root, rel, tmpInfo, corruptMsg); err != nil {
 		_ = pin.Close()
-		restoreBackupOrCleanupInRoot(root, rel, bak, dstInfo)
-		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
-		return err
+		restoreErr := restorePinnedBackupInRoot(root, rel, &bak, dstInfo, corruptMsg)
+		cleanErr := cleanupVerifiedTempInRoot(root, tmpRel, tmpInfo)
+		return errors.Join(err, restoreErr, cleanErr)
 	}
 	if closeErr := pin.Close(); closeErr != nil {
-		restoreBackupOrCleanupInRoot(root, rel, bak, dstInfo)
-		return fmt.Errorf("close staged %s: %w", rel, closeErr)
+		restoreErr := restorePinnedBackupInRoot(root, rel, &bak, dstInfo, corruptMsg)
+		return errors.Join(fmt.Errorf("close staged %s: %w", rel, closeErr), restoreErr)
 	}
-	cleanupBackupInRoot(root, bak)
-	return nil
+	return cleanupBackupInRoot(root, &bak)
 }
 
 func replaceInRootAtomicWith(root *os.Root, rootPath, rel string, data []byte, mode os.FileMode, hooks commitIO) error {

@@ -3,7 +3,6 @@
 package fsfs
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -13,8 +12,6 @@ import (
 
 	"github.com/otuschhoff/go-svn/svn"
 )
-
-const winFileBasicInfoSize = 40
 
 //nolint:gochecknoglobals // Win32 kernel32.dll lazy proc binding matching x/sys/windows conventions.
 var procReOpenFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
@@ -64,28 +61,22 @@ func updateReadOnlyOnOpenFile(f *os.File, rel string, readOnly bool) (bool, erro
 	if wh == windows.InvalidHandle {
 		return false, fmt.Errorf("reopen %s for attribute update: %w", rel, callErr)
 	}
-	defer func() { _ = windows.CloseHandle(wh) }()
-
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(wh, &info); err != nil {
-		return false, fmt.Errorf("query attributes for %s: %w", rel, err)
+	wf := os.NewFile(uintptr(wh), rel)
+	if wf == nil {
+		_ = windows.CloseHandle(wh)
+		return false, fmt.Errorf("wrap reopened handle for %s", rel)
 	}
-	attrs := info.FileAttributes
+	mode := os.FileMode(0o666)
 	if readOnly {
-		attrs |= windows.FILE_ATTRIBUTE_READONLY
-	} else {
-		attrs &^= windows.FILE_ATTRIBUTE_READONLY
-		if attrs == 0 {
-			attrs = windows.FILE_ATTRIBUTE_NORMAL
-		}
+		mode = 0o444
 	}
-	if attrs == info.FileAttributes {
-		return false, nil
+	chmodErr := wf.Chmod(mode)
+	closeErr := wf.Close()
+	if chmodErr != nil {
+		return false, fmt.Errorf("set attributes for %s: %w", rel, chmodErr)
 	}
-	var fbi [winFileBasicInfoSize]byte
-	binary.LittleEndian.PutUint32(fbi[32:36], attrs)
-	if err := windows.SetFileInformationByHandle(wh, windows.FileBasicInfo, &fbi[0], uint32(len(fbi))); err != nil {
-		return false, fmt.Errorf("set attributes for %s: %w", rel, err)
+	if closeErr != nil {
+		return false, fmt.Errorf("close attribute handle for %s: %w", rel, closeErr)
 	}
 	return true, nil
 }
