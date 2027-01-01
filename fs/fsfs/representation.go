@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sync"
 
@@ -347,6 +348,11 @@ func parseRepresentationHeader(data []byte) (representationHeader, error) {
 	}, nil
 }
 
+var (
+	errInvalidReaderCount = errors.New("fsfs: io.Reader returned invalid byte count")
+	errInvalidWriterCount = errors.New("fsfs: io.Writer returned invalid byte count")
+)
+
 type countingWriter struct {
 	writer io.Writer
 	count  int64
@@ -354,6 +360,12 @@ type countingWriter struct {
 
 func (writer *countingWriter) Write(data []byte) (int, error) {
 	written, err := writer.writer.Write(data)
+	if written < 0 || written > len(data) {
+		return 0, errInvalidWriterCount
+	}
+	if writer.count > math.MaxInt64-int64(written) {
+		return written, svn.NewError(svn.ErrFSCorrupt, "representation size overflow")
+	}
 	writer.count += int64(written)
 	return written, err
 }

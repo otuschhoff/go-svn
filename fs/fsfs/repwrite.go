@@ -57,7 +57,10 @@ func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) 
 	if props {
 		rep = base.Properties
 	}
-	if rep == nil || rep.ExpandedSize < minDeltaBaseExpandedSize {
+	// Resolve pre-1.7 PLAIN representations whose on-disk expanded_size == 0
+	// encodes rep.Length (Issue #3654, low_level.c:read_rep_offsets_body) so
+	// choose_delta_base deltifies edits against legacy PLAIN bases >= 64 bytes.
+	if rep == nil || rep.logicalExpandedSize() < minDeltaBaseExpandedSize {
 		return nil, nil
 	}
 	return fs.checkDeltaChain(ctx, rep)
@@ -98,6 +101,7 @@ func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation) (*Repres
 	var tracker repChainTracker
 	shards := 1
 	last := revShard(rep.Revision, fs.format)
+	expandedSize := rep.logicalExpandedSize()
 	for r, n := rep, int64(1); r != nil; n++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -115,7 +119,7 @@ func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation) (*Repres
 		if shard := revShard(r.Revision, fs.format); shard != last {
 			last = shard
 			shards++
-			if shards >= maxDeltaChainShards || (rep.ExpandedSize >= 0 && uint64(deltaChainShardSizeBase)<<uint(shards) >= uint64(rep.ExpandedSize)) {
+			if shards >= maxDeltaChainShards || (expandedSize >= 0 && uint64(deltaChainShardSizeBase)<<uint(shards) >= uint64(expandedSize)) {
 				return nil, nil
 			}
 		}
@@ -184,7 +188,13 @@ func (r *repSourceTap) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	n, err := r.src.Read(p)
+	if n < 0 || n > len(p) {
+		return 0, errInvalidReaderCount
+	}
 	if n > 0 {
+		if r.expanded > math.MaxInt64-int64(n) {
+			return 0, svn.NewError(svn.ErrFSCorrupt, "representation expanded size overflow")
+		}
 		r.expanded += int64(n)
 		if r.sha != nil {
 			_, _ = r.sha.Write(p[:n])
@@ -278,19 +288,12 @@ func writePlainRepPayload(ctx context.Context, src io.Reader, out io.Writer, sha
 			return "", 0, 0, err
 		}
 		n, readErr := src.Read(buf)
+		if n < 0 || n > len(buf) {
+			return "", 0, 0, errInvalidReaderCount
+		}
 		if n > 0 {
-			chunk := buf[:n]
-			_, _ = md.Write(chunk)
-			if sha != nil {
-				_, _ = sha.Write(chunk)
-			}
-			nw, writeErr := out.Write(chunk)
-			written += int64(nw)
-			if writeErr != nil {
-				return "", 0, 0, writeErr
-			}
-			if nw != n {
-				return "", 0, 0, io.ErrShortWrite
+			if err := appendPlainRepChunk(buf[:n], out, md, sha, &written); err != nil {
+				return "", 0, 0, err
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -301,6 +304,28 @@ func writePlainRepPayload(ctx context.Context, src io.Reader, out io.Writer, sha
 		}
 	}
 	return formatHashLowerHex(md, md5.Size), written, written, nil
+}
+
+func appendPlainRepChunk(chunk []byte, out io.Writer, md, sha hash.Hash, written *int64) error {
+	_, _ = md.Write(chunk)
+	if sha != nil {
+		_, _ = sha.Write(chunk)
+	}
+	nw, writeErr := out.Write(chunk)
+	if nw < 0 || nw > len(chunk) {
+		return errInvalidWriterCount
+	}
+	if *written > math.MaxInt64-int64(nw) {
+		return svn.NewError(svn.ErrFSCorrupt, "representation size overflow")
+	}
+	*written += int64(nw)
+	if writeErr != nil {
+		return writeErr
+	}
+	if nw != len(chunk) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 func (t *Transaction) writeDeltaRepPayload(ctx context.Context, base *Representation, src io.Reader, out io.Writer, sha hash.Hash) (string, int64, int64, error) {

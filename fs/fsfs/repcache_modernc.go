@@ -374,6 +374,9 @@ func (v *repCacheRootVFS) openInRepCacheRoot(dir, base string, flag int) (*os.Fi
 	perm := os.FileMode(txnTempFileMode)
 	if cur, curErr := dbRoot.Stat("current"); curErr == nil {
 		perm = cur.Mode().Perm()
+		if perm != 0 {
+			perm |= 0o200
+		}
 	}
 	for range 2 {
 		st, stErr := dbRoot.Lstat(base)
