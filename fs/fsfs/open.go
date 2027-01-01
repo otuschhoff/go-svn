@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -639,6 +640,39 @@ func stageUUIDTemp(tmp *os.File, data []byte, targetPerm os.FileMode, hasExplici
 	return tmpInfo, nil
 }
 
+func prepareUUIDBackupInRoot(dbRoot *os.Root, dstInfo os.FileInfo, corruptMsg string) (destBackup, error) {
+	if dstInfo == nil {
+		return destBackup{}, nil
+	}
+	src, err := openNoFollowInRoot(dbRoot, "uuid", os.O_RDONLY)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, svn.ErrFSCorrupt) {
+			return destBackup{}, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+		}
+		return destBackup{}, fmt.Errorf("open db/uuid backup: %w", err)
+	}
+	srcInfo, sErr := src.Stat()
+	if sErr != nil || !srcInfo.Mode().IsRegular() || !os.SameFile(dstInfo, srcInfo) {
+		_ = src.Close()
+		return destBackup{}, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	if runtime.GOOS != "windows" {
+		return destBackup{hasPrev: true, perm: dstInfo.Mode().Perm(), prevPin: src}, nil
+	}
+	data, readErr := io.ReadAll(io.LimitReader(src, maxSmallMetadataBytes+1))
+	closeErr := src.Close()
+	if readErr != nil {
+		return destBackup{}, fmt.Errorf("read db/uuid backup: %w", readErr)
+	}
+	if closeErr != nil {
+		return destBackup{}, fmt.Errorf("close db/uuid backup: %w", closeErr)
+	}
+	if int64(len(data)) > maxSmallMetadataBytes {
+		return destBackup{}, svn.NewError(svn.ErrFSCorrupt, "db/uuid exceeds maximum size")
+	}
+	return destBackup{hasPrev: true, perm: dstInfo.Mode().Perm(), prevBytes: data}, nil
+}
+
 func publishPinnedUUIDInRoot(
 	ctx context.Context,
 	dbRoot *os.Root,
@@ -658,7 +692,7 @@ func publishPinnedUUIDInRoot(
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return err
 	}
-	bak, err := prepareDestinationBackupInRoot(dbRoot, "uuid", dstInfo, corruptMsg)
+	bak, err := prepareUUIDBackupInRoot(dbRoot, dstInfo, corruptMsg)
 	if err != nil {
 		_ = pin.Close()
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)

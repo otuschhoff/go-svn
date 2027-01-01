@@ -1,0 +1,85 @@
+//go:build !gosvn_no_modernc && !windows && !js && !wasip1
+
+package fsfs
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/otuschhoff/go-svn/internal/testutil"
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+func TestOpenExistingRepCacheEntryNoFollowPreservesRawPOSIXFSetlk(t *testing.T) {
+	if probePath := os.Getenv("GOSVN_PROBE_REPCACHE_RAW_FSETLK"); probePath != "" {
+		f, err := os.OpenFile(probePath, os.O_RDWR, 0) //nolint:gosec // child process probes parent's raw F_SETLK lock
+		if err != nil {
+			t.Fatalf("probe OpenFile: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+		if lockErr := tryRawRevpropFSetlk(f); !lockBusy(lockErr) {
+			t.Fatalf("expected parent process-wide F_SETLK lock to remain busy, got %v", lockErr)
+		}
+		return
+	}
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "repcache-sidecar-fsetlk")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	dbRoot, err := fsys.openDBRoot()
+	if err != nil {
+		t.Fatalf("openDBRoot: %v", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+
+	// Capture a regular sidecar's FileInfo, then replace the pathname with an
+	// in-root symlink to write-lock before calling openExistingRepCacheEntry.
+	if err = dbRoot.WriteFile("rep-cache.db-journal", []byte("regular-sidecar"), 0o600); err != nil {
+		t.Fatalf("WriteFile(sidecar): %v", err)
+	}
+	savedSidecarInfo, err := dbRoot.Lstat("rep-cache.db-journal")
+	if err != nil {
+		t.Fatalf("Lstat(sidecar): %v", err)
+	}
+	if err = dbRoot.Remove("rep-cache.db-journal"); err != nil {
+		t.Fatalf("Remove(sidecar): %v", err)
+	}
+	if err = os.Symlink("write-lock", filepath.Join(dbDir, "rep-cache.db-journal")); err != nil {
+		t.Fatalf("Symlink(sidecar -> write-lock): %v", err)
+	}
+
+	wlPath := filepath.Join(dbDir, "write-lock")
+	wlFile, err := os.OpenFile(wlPath, os.O_RDWR, 0) //nolint:gosec // test lock target
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	defer func() { _ = wlFile.Close() }()
+	if err = tryRawRevpropFSetlk(wlFile); err != nil {
+		t.Fatalf("tryRawRevpropFSetlk(parent): %v", err)
+	}
+	defer unlockRawRevpropFSetlk(wlFile)
+
+	if _, oErr := openExistingRepCacheEntry(dbRoot, "rep-cache.db-journal", savedSidecarInfo, os.O_RDWR, 0o600); !errors.Is(oErr, svn.ErrFSCorrupt) {
+		t.Fatalf("openExistingRepCacheEntry(swapped symlink -> write-lock) = %v, want ErrFSCorrupt", oErr)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable: %v", err)
+	}
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestOpenExistingRepCacheEntryNoFollowPreservesRawPOSIXFSetlk$") //nolint:gosec // self-exec test binary
+	cmd.Env = append(os.Environ(), "GOSVN_PROBE_REPCACHE_RAW_FSETLK="+wlPath)
+	if out, cErr := cmd.CombinedOutput(); cErr != nil {
+		t.Fatalf("child raw F_SETLK probe failed (%v):\n%s", cErr, out)
+	}
+}
