@@ -6,8 +6,11 @@ import (
 	"crypto/md5"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,7 +18,6 @@ import (
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
-	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -485,8 +487,16 @@ func scheduleLockAncestors(dirty map[string][]string, nodePath, childDigest stri
 }
 
 func (filesystem *FS) applyLockIndexUpdates(dirty map[string][]string, add bool, perm os.FileMode) error {
-	for parent, digests := range dirty {
-		if err := updateLockIndexBatch(filesystem.lockPath(lockDigest(parent)), digests, add, perm); err != nil {
+	if len(dirty) == 0 {
+		return nil
+	}
+	parents := make([]string, 0, len(dirty))
+	for parent := range dirty {
+		parents = append(parents, parent)
+	}
+	slices.Sort(parents)
+	for _, parent := range parents {
+		if err := updateLockIndexBatch(filesystem.lockPath(lockDigest(parent)), dirty[parent], add, perm); err != nil {
 			return err
 		}
 	}
@@ -494,7 +504,13 @@ func (filesystem *FS) applyLockIndexUpdates(dirty map[string][]string, add bool,
 }
 
 func (filesystem *FS) lockReferencePerm() os.FileMode {
-	if info, err := os.Stat(filepath.Join(filesystem.path, "db", "current")); err == nil {
+	dbRoot, err := os.OpenRoot(filepath.Join(filesystem.path, "db"))
+	if err != nil {
+		return txnHashFileMode
+	}
+	info, statErr := dbRoot.Stat("current")
+	_ = dbRoot.Close()
+	if statErr == nil {
 		return info.Mode().Perm()
 	}
 	return txnHashFileMode
@@ -508,31 +524,107 @@ const (
 	lockShardPrefixLen       = 3
 )
 
-func readLockBytes(name string) ([]byte, error) {
-	info, statErr := os.Stat(name)
-	if errors.Is(statErr, os.ErrNotExist) {
-		return nil, nil
+func splitLockConfinementRoot(name string) (string, string) {
+	cleanPath := filepath.Clean(name)
+	shardDir := filepath.Dir(cleanPath)
+	locksDir := filepath.Dir(shardDir)
+	if filepath.Base(locksDir) == "locks" {
+		return filepath.Dir(locksDir), filepath.Join("locks", filepath.Base(shardDir), filepath.Base(cleanPath))
 	}
+	return shardDir, filepath.Base(cleanPath)
+}
+
+func hasNonDirLockAncestorInRoot(root *os.Root, relPath string) bool {
+	for dir := filepath.Dir(relPath); dir != "." && dir != ""; dir = filepath.Dir(dir) {
+		if st, err := root.Lstat(dir); err == nil && !st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func openLockInRootOnce(rootDir, relPath string, retries int) (*os.File, bool, error) {
+	root, err := os.OpenRoot(rootDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("open lock root %q: %w", rootDir, err)
+	}
+	f, openErr := root.OpenFile(relPath, openRevFileFlags, 0)
+	if openErr == nil {
+		_ = root.Close()
+		return f, false, nil
+	}
+	if errors.Is(openErr, os.ErrNotExist) {
+		_ = root.Close()
+		return nil, false, nil
+	}
+	if !errors.Is(openErr, os.ErrPermission) {
+		if st, stErr := root.Lstat(relPath); stErr == nil && !st.Mode().IsRegular() {
+			_ = root.Close()
+			return nil, false, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
+		}
+		if hasNonDirLockAncestorInRoot(root, relPath) {
+			_ = root.Close()
+			return nil, false, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
+		}
+	}
+	_ = root.Close()
+	if shouldRetryConfinedOpen(openErr, retries) {
+		return nil, true, nil
+	}
+	return nil, false, fmt.Errorf("open lock file %q: %w", relPath, openErr)
+}
+
+func readLockBytes(name string) ([]byte, error) {
+	rootDir, relPath := splitLockConfinementRoot(name)
+	delay := time.Millisecond
+	var (
+		f   *os.File
+		err error
+	)
+	for retries := 0; ; retries++ {
+		var retry bool
+		f, retry, err = openLockInRootOnce(rootDir, relPath, retries)
+		if !retry {
+			break
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, winMetadataMaxDelay)
+	}
+	if err != nil || f == nil {
+		return nil, err
+	}
+	info, statErr := f.Stat()
 	if statErr != nil {
+		_ = f.Close()
 		return nil, fmt.Errorf("stat lock file %q: %w", name, statErr)
 	}
 	if !info.Mode().IsRegular() {
+		_ = f.Close()
 		return nil, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
 	}
 	if info.Size() > maxLockFileBytes {
+		_ = f.Close()
 		return nil, corruptIndex("metadata file exceeds maximum size")
 	}
-	data, err := svnio.ReadFileLimit(name, maxLockFileBytes)
-	if err == nil {
-		return data, nil
+	var reader io.Reader = f
+	if maxLockFileBytes < math.MaxInt64 {
+		reader = io.LimitReader(f, maxLockFileBytes+1)
 	}
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+	data, readErr := io.ReadAll(reader)
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read lock file %q: %w", name, readErr)
 	}
-	if errors.Is(err, svnio.ErrFileTooLarge) {
+	if closeErr != nil {
+		return nil, fmt.Errorf("close lock file %q: %w", name, closeErr)
+	}
+	if int64(len(data)) > maxLockFileBytes {
 		return nil, corruptIndex("metadata file exceeds maximum size")
 	}
-	return nil, fmt.Errorf("read lock file %q: %w", name, err)
+	return data, nil
 }
 
 func readLockHash(data []byte) (svn.Props, error) {
@@ -672,79 +764,141 @@ func updateLockIndexBatch(name string, childDigests []string, add bool, perm os.
 	return writeLockFile(name, values, perm)
 }
 
-func openLockTempFile(dir string, perm os.FileMode) (*os.File, string, error) {
-	prefix := filepath.Join(dir, ".tmp-")
+func openLockTempFileInRoot(root *os.Root, relDir string, perm os.FileMode) (*os.File, string, error) {
+	prefix := ".tmp-"
+	if relDir != "." && relDir != "" {
+		prefix = filepath.Join(relDir, ".tmp-")
+	}
 	var suffix [16]byte
 	createdShard := false
 	for range maxTxnTempRetries {
-		tmpName := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
-		tmp, err := os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) //nolint:gosec // repository-internal lock shard temp file
-		if errors.Is(err, os.ErrNotExist) && !createdShard {
-			if mkErr := os.MkdirAll(dir, lockShardDirPerm); mkErr != nil {
-				return nil, tmpName, fmt.Errorf("create lock shard: %w", mkErr)
+		tmpRel := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		tmp, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+		if errors.Is(err, os.ErrNotExist) && !createdShard && relDir != "." && relDir != "" {
+			if mkErr := root.MkdirAll(relDir, lockShardDirPerm); mkErr != nil {
+				return nil, tmpRel, fmt.Errorf("create lock shard: %w", mkErr)
 			}
 			createdShard = true
-			tmp, err = os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) //nolint:gosec // repository-internal lock shard temp file
+			tmp, err = root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 		}
 		if err == nil {
-			return tmp, tmpName, nil
+			return tmp, tmpRel, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
-			return nil, tmpName, fmt.Errorf("create lock temp file %s: %w", tmpName, err)
+			return nil, tmpRel, fmt.Errorf("create lock temp file %s: %w", tmpRel, err)
 		}
 	}
-	tmpName := prefix + randomUUID()
-	tmp, err := os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) //nolint:gosec // repository-internal lock shard temp file
+	tmpRel := prefix + randomUUID()
+	tmp, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 	if err != nil {
-		return nil, tmpName, fmt.Errorf("create lock temp file %s: %w", tmpName, err)
+		return nil, tmpRel, fmt.Errorf("create lock temp file %s: %w", tmpRel, err)
 	}
-	return tmp, tmpName, nil
+	return tmp, tmpRel, nil
+}
+
+func renameLockInRootWithRetry(root *os.Root, tmpRel, relPath string) error {
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		err := root.Rename(tmpRel, relPath)
+		if err == nil {
+			return nil
+		}
+		if !shouldRetryConfinedOpen(err, retries) {
+			return fmt.Errorf("publish lock file %s: %w", relPath, err)
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, winMetadataMaxDelay)
+	}
+}
+
+func writeAndCloseLockTemp(tmp *os.File, data []byte, perm os.FileMode) error {
+	_, err := tmp.Write(data)
+	if err == nil && perm != 0 {
+		err = tmp.Chmod(perm)
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("write lock temp file: %w", err)
+	}
+	return nil
 }
 
 // writeLockFile writes a lock or parent-index digest file via atomic temp-file
-// rename without fsync, matching subversion/libsvn_fs_fs/lock.c:59-75
-// (write_digest_file -> svn_io_file_rename2(..., flush_to_disk=FALSE) +
-// svn_io_copy_perms). It creates the shard directory only on ENOENT and applies
-// tmp.Chmod(perm) before closing so published permissions match db/current
-// regardless of the process umask.
+// rename without fsync confined under os.OpenRoot(<repo>/db), matching
+// subversion/libsvn_fs_fs/lock.c:59-75 (write_digest_file ->
+// svn_io_file_rename2(..., flush_to_disk=FALSE) + svn_io_copy_perms). It
+// creates the shard directory only on ENOENT and applies tmp.Chmod(perm) before
+// closing so published permissions match db/current regardless of the process umask.
 func writeLockFile(name string, values svn.Props, perm os.FileMode) error {
 	data := acquireTxnScratchBuf()
 	defer releaseTxnScratchBuf(data)
 	if err := hashfile.Write(data, values); err != nil {
 		return fmt.Errorf("encode lock hashfile %s: %w", name, err)
 	}
-	tmp, tmpName, err := openLockTempFile(filepath.Dir(name), perm)
+	rootDir, relPath := splitLockConfinementRoot(name)
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return fmt.Errorf("open lock root %q: %w", rootDir, err)
+	}
+	defer func() { _ = root.Close() }()
+	if hasNonDirLockAncestorInRoot(root, relPath) {
+		return lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
+	}
+	if dstInfo, statErr := root.Lstat(relPath); statErr == nil {
+		if !dstInfo.Mode().IsRegular() {
+			return lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
+		}
+		if runtime.GOOS == "windows" && dstInfo.Mode().Perm()&0o200 == 0 {
+			_ = root.Chmod(relPath, dstInfo.Mode().Perm()|0o200)
+		}
+	}
+	openMode := perm
+	if openMode&0o200 == 0 {
+		openMode |= 0o200
+	}
+	tmp, tmpRel, err := openLockTempFileInRoot(root, filepath.Dir(relPath), openMode)
 	if err != nil {
 		return err
 	}
-	_, writeErr := tmp.Write(data.Bytes())
-	var chmodErr error
-	if writeErr == nil && perm != 0 {
-		chmodErr = tmp.Chmod(perm)
+	if err = writeAndCloseLockTemp(tmp, data.Bytes(), perm); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
 	}
-	closeErr := tmp.Close()
-	if writeErr != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("write lock temp file %s: %w", tmpName, writeErr)
-	}
-	if chmodErr != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("chmod lock temp file %s: %w", tmpName, chmodErr)
-	}
-	if closeErr != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("close lock temp file %s: %w", tmpName, closeErr)
-	}
-	if err := svnio.Rename(tmpName, name); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("publish lock file %s: %w", name, err)
+	if err := renameLockInRootWithRetry(root, tmpRel, relPath); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
 	}
 	return nil
 }
 
 func removeLockFile(name string) error {
-	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove lock file: %w", err)
+	rootDir, relPath := splitLockConfinementRoot(name)
+	root, err := os.OpenRoot(rootDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open lock root %q: %w", rootDir, err)
+	}
+	defer func() { _ = root.Close() }()
+	if hasNonDirLockAncestorInRoot(root, relPath) {
+		return lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
+	}
+	if st, stErr := root.Lstat(relPath); stErr == nil && !st.Mode().IsRegular() {
+		return lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
+	}
+	rmErr := root.Remove(relPath)
+	if rmErr != nil && runtime.GOOS == "windows" && !errors.Is(rmErr, os.ErrNotExist) {
+		_ = root.Chmod(relPath, txnTempFileMode)
+		rmErr = root.Remove(relPath)
+	}
+	if errors.Is(rmErr, os.ErrNotExist) {
+		return nil
+	}
+	if rmErr != nil {
+		return fmt.Errorf("remove lock file: %w", rmErr)
 	}
 	return nil
 }

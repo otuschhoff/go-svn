@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -54,7 +55,7 @@ var revpropZlibReaderPool = sync.Pool{}
 var revpropZlibWriterPool = sync.Pool{}
 
 type revpropEditState struct {
-	filename   string
+	relPath    string
 	shardStr   string
 	manifest   []string
 	start      int64
@@ -213,20 +214,16 @@ func (filesystem *FS) loadRevpropStateUnderLock(ctx context.Context, revision sv
 	if revision > youngest {
 		return revpropEditState{}, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("%s: revision %d", svn.ErrFSNoSuchRevision, revision))
 	}
-	filename, manifest, err := filesystem.revpropPathResolved(ctx, revision, true)
+	relPath, manifest, err := filesystem.revpropRelPathResolved(ctx, revision, true)
 	if err != nil {
 		return revpropEditState{}, err
-	}
-	relPath, relErr := filepath.Rel(filepath.Join(filesystem.path, "db"), filename)
-	if relErr != nil {
-		return revpropEditState{}, fmt.Errorf("resolve revprop relative path: %w", relErr)
 	}
 	var shardStr string
 	if filesystem.format.Layout == LayoutSharded && filesystem.format.ShardSize > 0 {
 		shardStr = strconv.FormatInt(int64(revision)/filesystem.format.ShardSize, 10)
 	}
 	state := revpropEditState{
-		filename: filename,
+		relPath:  relPath,
 		shardStr: shardStr,
 		manifest: manifest,
 	}
@@ -292,7 +289,7 @@ func (filesystem *FS) changeRevisionPropWithLimits(
 		if serializedPropsBytes(state.properties) > maxLooseBytes {
 			return svn.NewError(svn.ErrIncorrectParams, svn.ErrIncorrectParams.Error()+": revision properties exceed maximum size")
 		}
-		return filesystem.writeLoadedRevisionProps(state, maxPackBytes)
+		return filesystem.writeLoadedRevisionProps(ctx, state, maxPackBytes)
 	})
 }
 
@@ -314,23 +311,152 @@ func applyRevpropMutation(properties svn.Props, name string, value, oldValue []b
 	return true, nil
 }
 
-func (filesystem *FS) writeLoadedRevisionProps(state revpropEditState, maxPackBytes int64) error {
+func (filesystem *FS) writeLoadedRevisionProps(ctx context.Context, state revpropEditState, maxPackBytes int64) error {
 	encoded := acquireTxnScratchBuf()
 	defer releaseTxnScratchBuf(encoded)
 	if err := hashfile.Write(encoded, state.properties); err != nil {
 		return err
 	}
+	dbRoot, err := os.OpenRoot(filepath.Join(filesystem.path, "db"))
+	if err != nil {
+		return fmt.Errorf("open repository db root: %w", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+	basePerm := resolveRevpropBasePerm(dbRoot)
 	if state.manifest == nil {
-		return writeFileAtomic(state.filename, encoded.Bytes(), revpropFileMode)
+		return writeRevpropFileAtomicInRoot(dbRoot, state.relPath, encoded.Bytes(), basePerm)
 	}
 	values := slices.Clone(state.values)
 	values[state.index] = encoded.Bytes()
 	manifest := slices.Clone(state.manifest)
-	if err := filesystem.writeRevpropPack(state.filename, manifest, state.start, values, state.index, maxPackBytes); err != nil {
+	if err := filesystem.writeRevpropPackInRoot(ctx, dbRoot, state.relPath, manifest, state.start, values, state.index, basePerm, maxPackBytes); err != nil {
 		return err
 	}
 	if filesystem.Cache != nil {
 		filesystem.revpropManifests.remove(filesystem.revpropManifestCacheKey(state.shardStr))
+	}
+	return nil
+}
+
+func resolveRevpropBasePerm(dbRoot *os.Root) os.FileMode {
+	if curInfo, err := dbRoot.Stat("current"); err == nil {
+		return curInfo.Mode().Perm()
+	}
+	return revpropFileMode
+}
+
+func openRevpropTempInRoot(dbRoot *os.Root, relDir string) (*os.File, string, error) {
+	prefix := filepath.Join(relDir, ".tmp-")
+	var suffix [16]byte
+	for range maxTxnTempRetries {
+		tmpRel := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		f, err := dbRoot.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, txnTempFileMode)
+		if err == nil {
+			return f, tmpRel, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, tmpRel, fmt.Errorf("create revprop temp file %s: %w", tmpRel, err)
+		}
+	}
+	tmpRel := prefix + randomUUID()
+	f, err := dbRoot.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, txnTempFileMode)
+	if err != nil {
+		return nil, tmpRel, fmt.Errorf("create revprop temp file %s: %w", tmpRel, err)
+	}
+	return f, tmpRel, nil
+}
+
+func replaceRevpropInRoot(dbRoot *os.Root, relPath string, data []byte, defaultPerm os.FileMode) error {
+	targetPerm := defaultPerm
+	if dstInfo, statErr := dbRoot.Lstat(relPath); statErr == nil {
+		if !dstInfo.Mode().IsRegular() {
+			return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("%s: revprop target %q is not a regular file", svn.ErrFSCorrupt, relPath))
+		}
+		targetPerm = dstInfo.Mode().Perm()
+		if runtime.GOOS == "windows" && targetPerm&0o200 == 0 {
+			_ = dbRoot.Chmod(relPath, targetPerm|0o200)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat revprop target %s: %w", relPath, statErr)
+	}
+	tmp, tmpRel, err := openRevpropTempInRoot(dbRoot, filepath.Dir(relPath))
+	if err != nil {
+		return err
+	}
+	if err = writeAndSyncRevpropTemp(tmp, data, targetPerm); err != nil {
+		_ = dbRoot.Remove(tmpRel)
+		return err
+	}
+	if err = renameRevpropInRootWithRetry(dbRoot, tmpRel, relPath); err != nil {
+		_ = dbRoot.Remove(tmpRel)
+		return err
+	}
+	return nil
+}
+
+func writeAndSyncRevpropTemp(tmp *os.File, data []byte, perm os.FileMode) error {
+	_, err := tmp.Write(data)
+	if err == nil && perm != 0 {
+		err = tmp.Chmod(perm)
+	}
+	if err == nil {
+		err = syncFile(tmp)
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("write revprop temp file: %w", err)
+	}
+	return nil
+}
+
+func renameRevpropInRootWithRetry(dbRoot *os.Root, srcRel, dstRel string) error {
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		err := dbRoot.Rename(srcRel, dstRel)
+		if err == nil {
+			return nil
+		}
+		if !shouldRetryConfinedOpen(err, retries) {
+			return fmt.Errorf("replace revprop %s: %w", dstRel, err)
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, winMetadataMaxDelay)
+	}
+}
+
+func syncRevpropDirInRoot(dbRoot *os.Root, relDir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dirFile, err := dbRoot.Open(relDir)
+	if err != nil {
+		return fmt.Errorf("open revprop directory %s for sync: %w", relDir, err)
+	}
+	syncErr := syncFile(dirFile)
+	closeErr := dirFile.Close()
+	return errors.Join(syncErr, closeErr)
+}
+
+func writeRevpropFileAtomicInRoot(dbRoot *os.Root, relPath string, data []byte, defaultPerm os.FileMode) error {
+	if err := replaceRevpropInRoot(dbRoot, relPath, data, defaultPerm); err != nil {
+		return err
+	}
+	return syncRevpropDirInRoot(dbRoot, filepath.Dir(relPath))
+}
+
+func removeRevpropInRootIfExists(dbRoot *os.Root, relPath string) error {
+	err := dbRoot.Remove(relPath)
+	if err != nil && runtime.GOOS == "windows" && !errors.Is(err, os.ErrNotExist) {
+		_ = dbRoot.Chmod(relPath, txnTempFileMode)
+		err = dbRoot.Remove(relPath)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("remove %s: %w", relPath, err)
 	}
 	return nil
 }
@@ -559,14 +685,16 @@ func formatRevpropManifestBytes(manifest []string) []byte {
 	return out
 }
 
-func cleanupSplitRevpropPacks(paths []string) {
-	for _, p := range paths {
-		_ = removeIfExists(p)
+func cleanupSplitRevpropPacksInRoot(dbRoot *os.Root, relPaths []string) {
+	for _, p := range relPaths {
+		_ = removeRevpropInRootIfExists(dbRoot, p)
 	}
 }
 
-func stageSplitRevpropChunks(
-	dir string,
+func stageSplitRevpropChunksInRoot(
+	ctx context.Context,
+	dbRoot *os.Root,
+	relDir string,
 	manifest []string,
 	offset int,
 	start int64,
@@ -574,16 +702,20 @@ func stageSplitRevpropChunks(
 	values [][]byte,
 	ends []int,
 	compress bool,
+	defaultPerm os.FileMode,
 	maxPackBytes int64,
 ) (_ []string, err error) {
 	created := make([]string, 0, len(ends))
 	defer func() {
 		if err != nil {
-			cleanupSplitRevpropPacks(created)
+			cleanupSplitRevpropPacksInRoot(dbRoot, created)
 		}
 	}()
 	from := 0
 	for _, end := range ends {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
 		if from == end {
 			continue
 		}
@@ -596,12 +728,12 @@ func stageSplitRevpropChunks(
 		if encodeErr != nil {
 			return nil, encodeErr
 		}
-		splitPath := filepath.Join(dir, file)
-		if err = replaceFileAtomicWith(splitPath, encoded, revpropFileMode, nil); err != nil {
+		splitRel := filepath.Join(relDir, file)
+		if err = replaceRevpropInRoot(dbRoot, splitRel, encoded, defaultPerm); err != nil {
 			return nil, err
 		}
-		created = append(created, splitPath)
-		if err = syncDirectory(dir); err != nil {
+		created = append(created, splitRel)
+		if err = syncRevpropDirInRoot(dbRoot, relDir); err != nil {
 			return nil, err
 		}
 		for i := from; i < end; i++ {
@@ -612,7 +744,17 @@ func stageSplitRevpropChunks(
 	return created, nil
 }
 
-func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int64, values [][]byte, changed int, maxPackBytes int64) error {
+func (filesystem *FS) writeRevpropPackInRoot(
+	ctx context.Context,
+	dbRoot *os.Root,
+	relName string,
+	manifest []string,
+	start int64,
+	values [][]byte,
+	changed int,
+	defaultPerm os.FileMode,
+	maxPackBytes int64,
+) error {
 	compress := filesystem.config.CompressPackedRevProps
 	ends := packEnds(values, changed, filesystem.config.RevPropPackSize)
 	if len(ends) == 1 {
@@ -620,9 +762,9 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 		if err != nil {
 			return err
 		}
-		return writeFileAtomic(name, encoded, revpropFileMode)
+		return writeRevpropFileAtomicInRoot(dbRoot, relName, encoded, defaultPerm)
 	}
-	dir, old := filepath.Dir(name), filepath.Base(name)
+	relDir, old := filepath.Dir(relName), filepath.Base(relName)
 	_, suffix, _ := strings.Cut(old, ".")
 	tag, err := strconv.ParseUint(suffix, 10, 63)
 	if err != nil || tag == math.MaxInt64 {
@@ -632,21 +774,27 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 	if err != nil {
 		return err
 	}
-	created, err := stageSplitRevpropChunks(dir, manifest, offset, start, tag, values, ends, compress, maxPackBytes)
+	// Copy the replaced pack file's permissions (or db/current fallback) onto
+	// newly created split pack chunks, matching svn_fs_fs__move_into_place.
+	packPerm := defaultPerm
+	if oldInfo, statErr := dbRoot.Lstat(relName); statErr == nil && oldInfo.Mode().IsRegular() {
+		packPerm = oldInfo.Mode().Perm()
+	}
+	created, err := stageSplitRevpropChunksInRoot(ctx, dbRoot, relDir, manifest, offset, start, tag, values, ends, compress, packPerm, maxPackBytes)
 	if err != nil {
 		return err
 	}
-	manifestPath := filepath.Join(dir, "manifest")
-	if err := replaceFileAtomicWith(manifestPath, formatRevpropManifestBytes(manifest), revpropFileMode, nil); err != nil {
-		cleanupSplitRevpropPacks(created)
+	manifestRel := filepath.Join(relDir, "manifest")
+	if err := replaceRevpropInRoot(dbRoot, manifestRel, formatRevpropManifestBytes(manifest), defaultPerm); err != nil {
+		cleanupSplitRevpropPacksInRoot(dbRoot, created)
 		return err
 	}
 	// Once manifest has been atomically renamed, new split packs are live and
 	// must never be deleted even if syncing the parent directory fails.
-	if err := syncDirectory(dir); err != nil {
+	if err := syncRevpropDirInRoot(dbRoot, relDir); err != nil {
 		return err
 	}
-	return removeIfExists(name)
+	return removeRevpropInRootIfExists(dbRoot, relName)
 }
 
 // A split may replace only the contiguous run of manifest entries for the old pack.
@@ -753,7 +901,8 @@ func encodeRevpropPackWithLimit(start int64, values [][]byte, compress bool, max
 		result.Write(v)
 	}
 	data := result.Bytes()
-	prefix := encodePackedUint(uint64(len(data)))
+	var prefixBuf [packedUintMaxBytes]byte
+	prefix := encodePackedUintInto(&prefixBuf, uint64(len(data)))
 	if compress && len(data) >= minCompressedRevpropBytes && maxExpansion > 0 {
 		compressedBuf := acquireRevpropBuf(len(data)/2 + 64)
 		defer releaseRevpropBuf(compressedBuf)
@@ -799,8 +948,7 @@ func deflatePackedRevpropsInto(dst *bytes.Buffer, data []byte) error {
 	return nil
 }
 
-func encodePackedUint(value uint64) []byte {
-	var encoded [packedUintMaxBytes]byte
+func encodePackedUintInto(encoded *[packedUintMaxBytes]byte, value uint64) []byte {
 	index := len(encoded)
 	index--
 	encoded[index] = byte(value & packedUintMask)
