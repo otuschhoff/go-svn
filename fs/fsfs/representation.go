@@ -21,6 +21,7 @@ const (
 	cachedDeltaHeaderSlack    = 128
 	repBaseCacheEntryOverhead = 128
 	repTrailer                = "ENDREP\n"
+	emptyMD5Hex               = "d41d8cd98f00b204e9800998ecf8427e"
 )
 
 //nolint:gochecknoglobals // immutable zero-length io.Reader used to detach pooled bufio.Readers
@@ -114,6 +115,43 @@ func (filesystem *FS) representationBase(ctx context.Context, rep *Representatio
 	}
 	_ = h.close()
 	return h.base, nil
+}
+
+// logicalExpandedSize ports Apache Subversion 1.15.0
+// libsvn_fs_fs/low_level.c:read_rep_offsets_body (Issue #3654): Subversion
+// 1.1–1.6 wrote expanded_size == 0 on non-empty PLAIN representations, where a
+// known non-empty digest distinguishes pre-1.7 PLAIN payloads (size == Length)
+// from genuinely empty 0-byte representations.
+func (rep *Representation) logicalExpandedSize() int64 {
+	if rep == nil {
+		return 0
+	}
+	if rep.ExpandedSize != 0 {
+		return rep.ExpandedSize
+	}
+	if (hasKnownDigest(rep.MD5) && rep.MD5 != emptyMD5Hex) ||
+		(hasKnownDigest(rep.SHA1) && rep.SHA1 != emptySHA1Hex) {
+		return rep.Length
+	}
+	return 0
+}
+
+func resolveRepExpandedSize(rep *Representation) (int64, error) {
+	if rep == nil {
+		return 0, nil
+	}
+	if rep.ExpandedSize < 0 || rep.Length < 0 {
+		return 0, svn.NewError(svn.ErrFSCorrupt, "negative representation size")
+	}
+	if rep.ExpandedSize == 0 {
+		hasEmptyMD5 := rep.MD5 == emptyMD5Hex
+		hasEmptySHA1 := rep.SHA1 == emptySHA1Hex
+		if (hasEmptyMD5 && hasKnownDigest(rep.SHA1) && !hasEmptySHA1) ||
+			(hasEmptySHA1 && hasKnownDigest(rep.MD5) && !hasEmptyMD5) {
+			return 0, svn.NewError(svn.ErrFSCorrupt, "inconsistent empty representation digests")
+		}
+	}
+	return rep.logicalExpandedSize(), nil
 }
 
 func (filesystem *FS) readRepresentation(ctx context.Context, representation *Representation) (representationHeader, error) {
@@ -226,7 +264,7 @@ func headerAt(reader *os.File, closeFn func() error, offset, size int64, represe
 		_ = closeFn()
 		return representationHeader{}, corruptIndex("representation header is incomplete")
 	}
-	if representation.Length < 0 || offset+int64(len(line)) > size || representation.Length > size-offset-int64(len(line)) {
+	if representation.Length < 0 || int64(len(line)) > size-offset || representation.Length > size-offset-int64(len(line)) {
 		releaseRepBufReader(buffered)
 		_ = closeFn()
 		return representationHeader{}, corruptIndex("representation data is truncated")

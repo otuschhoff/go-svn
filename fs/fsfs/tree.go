@@ -33,8 +33,24 @@ const (
 	maxCachedFulltextBytes         = 128 << 10
 	maxFulltextBudgetDivisor       = 8
 	maxInitialHistoryCap     int64 = 256
+	maxNodePropsBytes        int64 = 64 << 20
+	maxDirectoryRepBytes     int64 = 256 << 20
 	stackSortedDirKeySlots         = 16
 )
+
+type boundedBufferWriter struct {
+	buf    *bytes.Buffer
+	limit  int64
+	errMsg string
+}
+
+func (w *boundedBufferWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.limit-int64(w.buf.Len()) {
+		return 0, svn.NewError(svn.ErrFSCorrupt, w.errMsg)
+	}
+	_, _ = w.buf.Write(p)
+	return len(p), nil
+}
 
 // CheckPath returns the node kind, or svn.NodeNone if the path is absent.
 func (root *Root) CheckPath(ctx context.Context, nodePath string) (svn.NodeKind, error) {
@@ -75,12 +91,16 @@ func (root *Root) rawNodeProps(ctx context.Context, node NodeRevision) (svn.Prop
 	if node.Properties == nil {
 		return nil, nil
 	}
+	if node.Properties.logicalExpandedSize() > maxNodePropsBytes {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "node properties exceed maximum size")
+	}
 	cache := &root.filesystem.props
 	key := repKey{root.filesystem.cachePrefix, *node.Properties}
 	return cache.getOrLoad(ctx, key, func(loadCtx context.Context) (svn.Props, int, error) {
 		data := acquireTxnScratchBuf()
 		defer releaseTxnScratchBuf(data)
-		if writeErr := root.filesystem.writeRepresentation(loadCtx, node.Properties, data); writeErr != nil {
+		dst := boundedBufferWriter{buf: data, limit: maxNodePropsBytes, errMsg: "node properties exceed maximum size"}
+		if writeErr := root.filesystem.writeRepresentation(loadCtx, node.Properties, &dst); writeErr != nil {
 			return nil, 0, writeErr
 		}
 		cost := key.cost() + data.Len()
@@ -153,12 +173,13 @@ func (root *Root) FileContents(ctx context.Context, nodePath string, writer io.W
 		return err
 	}
 	cache := &root.filesystem.texts
-	if rep == nil || rep.ExpandedSize <= 0 || rep.ExpandedSize > min(maxCachedFulltextBytes, int64(cache.budget)/maxFulltextBudgetDivisor) {
+	expandedSize := rep.logicalExpandedSize()
+	if rep == nil || expandedSize <= 0 || expandedSize > min(maxCachedFulltextBytes, int64(cache.budget)/maxFulltextBudgetDivisor) {
 		return root.filesystem.writeRepresentation(ctx, rep, writer)
 	}
 	key := repKey{root.filesystem.cachePrefix, *rep}
 	data, err := cache.getOrLoad(ctx, key, func(loadCtx context.Context) ([]byte, int, error) {
-		buf := make([]byte, rep.ExpandedSize)
+		buf := make([]byte, expandedSize)
 		dst := textBuffer(buf)
 		if writeErr := root.filesystem.writeRepresentation(loadCtx, rep, &dst); writeErr != nil {
 			return nil, 0, writeErr
@@ -204,6 +225,7 @@ func (root *Root) fileRep(ctx context.Context, nodePath string) (*Representation
 
 // FileLength returns the expanded file size in bytes.
 func (root *Root) FileLength(ctx context.Context, nodePath string) (int64, error) {
+	ctx = nonNilContext(ctx)
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
 		return 0, err
@@ -211,10 +233,7 @@ func (root *Root) FileLength(ctx context.Context, nodePath string) (int64, error
 	if node.Kind != svn.NodeFile {
 		return 0, svn.NewError(svn.ErrFSNotFile, nodePath+" is not a file")
 	}
-	if node.Text == nil {
-		return 0, nil
-	}
-	return node.Text.ExpandedSize, nil
+	return resolveRepExpandedSize(node.Text)
 }
 
 // FileChecksum returns a stored checksum when available or computes one from the file contents.
@@ -339,7 +358,10 @@ func (root *Root) resolveUnknownChangeKind(ctx context.Context, name string, cha
 	if change.Kind != fsapi.ChangeDelete {
 		return root.CheckPath(ctx, name)
 	}
-	rev, checkPath := root.deletedPathSource(name, changes)
+	rev, checkPath, err := root.deletedPathSource(name, changes)
+	if err != nil {
+		return svn.NodeUnknown, err
+	}
 	checkRoot, err := root.ancestorRoot(ctx, rev)
 	if err != nil {
 		return svn.NodeUnknown, err
@@ -409,13 +431,26 @@ func matchChangedPathSlice(list []fsapi.PathChange, target string) (fsapi.PathCh
 }
 
 // A deletion below a directory copied in this revision refers to the copy source.
-func (root *Root) deletedPathSource(name string, changes map[string]fsapi.PathChange) (svn.Revnum, string) {
+func (root *Root) deletedPathSource(name string, changes map[string]fsapi.PathChange) (svn.Revnum, string, error) {
 	for parent := path.Dir(name); parent != "/"; parent = path.Dir(parent) {
-		if src := changes[parent]; src.CopyFromPath != "" {
-			return src.CopyFromRev, path.Join(src.CopyFromPath, strings.TrimPrefix(name, parent))
+		src, found := changes[parent]
+		if !found {
+			continue
+		}
+		if src.CopyFromPath != "" || src.CopyFromRev.IsValid() {
+			if !src.CopyFromRev.IsValid() || src.CopyFromRev >= root.revision || src.CopyFromPath == "" {
+				return svn.InvalidRevnum, "", invalidCopySourceError(parent, root.revision)
+			}
+			return src.CopyFromRev, path.Join(src.CopyFromPath, strings.TrimPrefix(name, parent)), nil
+		}
+		if src.Kind == fsapi.ChangeAdd || src.Kind == fsapi.ChangeReplace {
+			break
 		}
 	}
-	return root.revision - 1, name
+	if root.revision <= 0 {
+		return svn.InvalidRevnum, "", svn.NewError(svn.ErrFSCorrupt, "delete change in revision 0")
+	}
+	return root.revision - 1, name, nil
 }
 
 func (root *Root) readChangedPaths(ctx context.Context) (map[string]fsapi.PathChange, error) {
@@ -1723,6 +1758,9 @@ func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[
 	if node.Text == nil {
 		return nil, nil
 	}
+	if node.Text.logicalExpandedSize() > maxDirectoryRepBytes {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "directory representation exceeds maximum size")
+	}
 	// libsvn_fs_fs/cached_data.c:2829-2833: immutable directory representation.
 	key := repKey{root.filesystem.cachePrefix, *node.Text}
 	cache := &root.filesystem.directories
@@ -1734,7 +1772,8 @@ func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[
 	return cache.getOrLoad(ctx, key, func(loadCtx context.Context) (map[string]directoryEntry, int, error) {
 		data := acquireTxnScratchBuf()
 		defer releaseTxnScratchBuf(data)
-		if err := root.filesystem.writeRepresentation(loadCtx, node.Text, data); err != nil {
+		dst := boundedBufferWriter{buf: data, limit: maxDirectoryRepBytes, errMsg: "directory representation exceeds maximum size"}
+		if err := root.filesystem.writeRepresentation(loadCtx, node.Text, &dst); err != nil {
 			return nil, 0, err
 		}
 		entries, err := parseDirectoryEntries(data.Bytes())
@@ -1886,10 +1925,16 @@ func cloneNode(n NodeRevision) NodeRevision {
 // while historical pre-1.2 control bytes (such as '\t', SVN Issue #1954) remain
 // readable and deletable.
 func cleanPath(value string) (string, error) {
+	if canonicalAbsolutePath(value) {
+		return value, nil
+	}
 	if strings.IndexByte(value, 0) >= 0 || escapesFSRoot(value) {
 		return "", svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("invalid filesystem path %q", value))
 	}
-	return path.Clean("/" + strings.TrimPrefix(value, "/")), nil
+	if value != "" && value[0] == '/' {
+		return path.Clean(value), nil
+	}
+	return path.Clean("/" + value), nil
 }
 
 func escapesFSRoot(value string) bool {

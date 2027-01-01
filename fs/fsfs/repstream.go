@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"slices"
 	"sync"
 
@@ -47,6 +48,7 @@ type baseStream struct {
 	rep                   *Representation
 	md, sha               hash.Hash
 	count                 int64
+	limit                 int64
 }
 
 const inlineRepChainSlots = 8
@@ -132,7 +134,7 @@ func (fs *FS) openStreamTracked(ctx context.Context, h representationHeader, tra
 			top.close()
 			return nil, corruptIndex("excessive delta depth")
 		}
-		r := &baseStream{ctx: ctx, header: h}
+		r := &baseStream{ctx: ctx, header: h, limit: -1}
 		if last == nil {
 			top = r
 		} else {
@@ -186,9 +188,21 @@ func (r *baseStream) releaseHashes() {
 	}
 }
 
+// expectedRepExpandedSize resolves the exact fulltext byte count expected from
+// rep when streaming: negative ExpandedSize marks an internal delta-base header
+// whose expanded length is verified by its consumer, while non-negative values
+// follow rep.logicalExpandedSize() (including Subversion 1.1–1.6 Issue #3654).
+func expectedRepExpandedSize(rep *Representation) int64 {
+	if rep == nil || rep.ExpandedSize < 0 {
+		return -1
+	}
+	return rep.logicalExpandedSize()
+}
+
 func (r *baseStream) verify(rep *Representation) {
 	r.releaseHashes()
 	r.rep = rep
+	r.limit = expectedRepExpandedSize(rep)
 	if rep == nil {
 		return
 	}
@@ -202,16 +216,25 @@ func (r *baseStream) verify(rep *Representation) {
 	}
 }
 
-func (r *baseStream) record(p []byte) {
-	if r.rep != nil {
-		r.count += int64(len(p))
-		if r.md != nil {
-			r.md.Write(p)
-		}
-		if r.sha != nil {
-			r.sha.Write(p)
-		}
+func (r *baseStream) record(p []byte) error {
+	if r.rep == nil {
+		return nil
 	}
+	n := int64(len(p))
+	if r.count > math.MaxInt64-n {
+		return svn.NewError(svn.ErrFSCorrupt, "representation expanded size overflow")
+	}
+	if r.limit >= 0 && n > r.limit-r.count {
+		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded beyond %d bytes", r.limit))
+	}
+	r.count += n
+	if r.md != nil {
+		_, _ = r.md.Write(p)
+	}
+	if r.sha != nil {
+		_, _ = r.sha.Write(p)
+	}
+	return nil
 }
 
 func (r *baseStream) finish() error {
@@ -237,8 +260,8 @@ func (r *baseStream) checkContent() error {
 	if rep == nil {
 		return nil
 	}
-	if rep.ExpandedSize >= 0 && r.count != rep.ExpandedSize {
-		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded to %d bytes, want %d", r.count, rep.ExpandedSize))
+	if r.limit >= 0 && r.count != r.limit {
+		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded to %d bytes, want %d", r.count, r.limit))
 	}
 	if r.md != nil {
 		var mdSum [md5.Size]byte
@@ -293,8 +316,30 @@ func (r *baseStream) NextWindow() (*delta.Window, error) {
 	if err = r.next(w); err != nil {
 		return nil, err
 	}
-	r.record(r.pending)
+	if err = r.record(r.pending); err != nil {
+		r.pending = nil
+		r.done = true
+		return nil, err
+	}
 	return w, nil
+}
+
+func (r *baseStream) readPlain(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := r.header.data.Read(p)
+	if recErr := r.record(p[:n]); recErr != nil {
+		r.done = true
+		return 0, recErr
+	}
+	if !errors.Is(err, io.EOF) {
+		return n, err
+	}
+	if n > 0 {
+		return n, nil
+	}
+	return 0, r.finish()
 }
 
 func (r *baseStream) Read(p []byte) (int, error) {
@@ -302,18 +347,7 @@ func (r *baseStream) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	if r.header.plain {
-		if err := r.ctx.Err(); err != nil {
-			return 0, err
-		}
-		n, err := r.header.data.Read(p)
-		r.record(p[:n])
-		if !errors.Is(err, io.EOF) {
-			return n, err
-		}
-		if n > 0 {
-			return n, nil
-		}
-		return n, r.finish()
+		return r.readPlain(p)
 	}
 	for len(r.pending) == 0 {
 		if _, err := r.NextWindow(); err != nil {

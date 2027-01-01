@@ -280,6 +280,10 @@ func (root *Root) StoredFileInfo(ctx context.Context, nodePath string) (*svn.Che
 	if !hasKnownDigest(node.Text.MD5) || !hasKnownDigest(node.Text.SHA1) {
 		return nil, nil, -1, false, nil
 	}
+	expandedSize, err := resolveRepExpandedSize(node.Text)
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
 	md5Sum, err := svn.ParseChecksumHex(svn.ChecksumMD5, node.Text.MD5)
 	if err != nil {
 		return nil, nil, 0, false, err
@@ -288,5 +292,5 @@ func (root *Root) StoredFileInfo(ctx context.Context, nodePath string) (*svn.Che
 	if err != nil {
 		return nil, nil, 0, false, err
 	}
-	return &md5Sum, &sha1Sum, node.Text.ExpandedSize, true, nil
+	return &md5Sum, &sha1Sum, expandedSize, true, nil
 }
