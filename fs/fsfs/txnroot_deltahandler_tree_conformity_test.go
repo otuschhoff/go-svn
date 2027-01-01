@@ -373,11 +373,11 @@ func verifyExternalGetFileDeltaCheckAndCancel(t *testing.T, fsys *FS) {
 	_ = wr.(io.Closer).Close()
 
 	// Also verify when NextWindow() is actively blocked waiting for a stalled
-	// external source and the context deadline expires: NextWindow() wakes via
-	// AfterFunc and returns context.DeadlineExceeded (not io.ErrClosedPipe),
-	// and a subsequent producer Write fails with context.DeadlineExceeded.
-	dCtx, dCancel := context.WithTimeout(ctx, 25*time.Millisecond)
-	defer dCancel()
+	// external source and the context deadline expires AFTER GetFileDelta setup
+	// and producer startup: NextWindow() wakes via AfterFunc and returns
+	// context.DeadlineExceeded (not io.ErrClosedPipe), and a subsequent producer
+	// Write fails with context.DeadlineExceeded.
+	dCtx := newManualDeadlineContext(ctx)
 	stalledStart := make(chan struct{})
 	stalledRelease := make(chan struct{})
 	stalledDone := make(chan error, 1)
@@ -394,10 +394,17 @@ func verifyExternalGetFileDeltaCheckAndCancel(t *testing.T, fsys *FS) {
 		t.Fatalf("GetFileDelta(stalledSrc): %v", err)
 	}
 	<-stalledStart
-	nwErr := func() error {
+	nwCalled := make(chan struct{})
+	nwErrCh := make(chan error, 1)
+	go func() {
+		close(nwCalled)
 		_, e := wrStalled.NextWindow()
-		return e
+		nwErrCh <- e
 	}()
+	<-nwCalled
+	time.Sleep(10 * time.Millisecond)
+	dCtx.expire()
+	nwErr := <-nwErrCh
 	close(stalledRelease)
 	if !errors.Is(nwErr, context.DeadlineExceeded) {
 		t.Fatalf("NextWindow() on deadline-canceled external source = %v, want context.DeadlineExceeded", nwErr)
@@ -411,6 +418,41 @@ func verifyExternalGetFileDeltaCheckAndCancel(t *testing.T, fsys *FS) {
 		t.Fatal("stalled producer goroutine did not exit after deadline cancellation")
 	}
 	_ = wrStalled.(io.Closer).Close()
+}
+
+type manualDeadlineContext struct {
+	context.Context
+	mu      sync.Mutex
+	expired bool
+	done    chan struct{}
+}
+
+func newManualDeadlineContext(parent context.Context) *manualDeadlineContext {
+	return &manualDeadlineContext{
+		Context: parent,
+		done:    make(chan struct{}),
+	}
+}
+
+func (c *manualDeadlineContext) Done() <-chan struct{} { return c.done }
+
+func (c *manualDeadlineContext) Err() error {
+	c.mu.Lock()
+	expired := c.expired
+	c.mu.Unlock()
+	if expired {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
+}
+
+func (c *manualDeadlineContext) expire() {
+	c.mu.Lock()
+	if !c.expired {
+		c.expired = true
+		close(c.done)
+	}
+	c.mu.Unlock()
 }
 
 func verifySymlinkDBCacheAndUUIDOriginConfinement(t *testing.T) {
