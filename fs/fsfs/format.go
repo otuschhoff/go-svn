@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"math"
-	"strconv"
-	"strings"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -62,25 +60,22 @@ func parseFormat(data []byte) (Format, error) {
 		return Format{}, formatError("FSFS format contains NUL byte")
 	}
 	firstLine, rest, _ := bytes.Cut(data, []byte{'\n'})
-	firstText := string(bytes.TrimSpace(firstLine))
+	firstBytes := bytes.TrimSuffix(firstLine, []byte{'\r'})
 	// Apache Subversion 1.15.0 libsvn_fs_fs/fs_fs.c:read_format requires
-	// unsigned ASCII digits (rejecting '+' prefixes with E125006).
-	if !isASCIIDigits(firstText) {
-		return Format{}, formatError("unsupported FSFS format %q", firstText)
+	// unsigned ASCII digits with no leading/trailing spaces or '+' prefix.
+	number64, ok := parseNonNegInt64(firstBytes)
+	if !ok || number64 < 1 || number64 == 5 || number64 > 8 {
+		return Format{}, formatError("unsupported FSFS format %q", firstBytes)
 	}
-	number, err := strconv.Atoi(firstText)
-	if err != nil || number < 1 || number == 5 || number > 8 {
-		return Format{}, formatError("unsupported FSFS format %q", firstText)
-	}
-	format := Format{Number: number, Layout: LayoutLinear, Addressing: AddressingPhysical}
+	format := Format{Number: int(number64), Layout: LayoutLinear, Addressing: AddressingPhysical}
 	for len(rest) > 0 {
 		rawLine, after, _ := bytes.Cut(rest, []byte{'\n'})
 		rest = after
 		rawLine = bytes.TrimSuffix(rawLine, []byte{'\r'})
-		if len(bytes.TrimSpace(rawLine)) == 0 {
+		if len(rawLine) == 0 {
 			continue
 		}
-		if err = format.parseOption(string(rawLine)); err != nil {
+		if err := format.parseOption(rawLine); err != nil {
 			return Format{}, err
 		}
 	}
@@ -91,44 +86,53 @@ func parseFormat(data []byte) (Format, error) {
 	return format, nil
 }
 
-func (format *Format) parseOption(line string) error {
-	fields := strings.Fields(line)
-	if len(fields) == 0 {
-		return nil
-	}
-	switch fields[0] {
-	case "layout":
-		return format.parseLayout(line, fields)
-	case "addressing":
+// parseOption matches Apache Subversion 1.15.0 libsvn_fs_fs/fs_fs.c:read_format:
+// options use exact single-ASCII-space prefixes ("layout linear",
+// "layout sharded <digits>", "addressing physical", "addressing logical")
+// without tabs, leading/trailing spaces, or multi-space runs, with zero heap
+// allocations on valid db/format inputs.
+func (format *Format) parseOption(line []byte) error {
+	switch {
+	case string(line) == "layout" || bytes.HasPrefix(line, []byte("layout ")):
+		return format.parseLayout(line)
+	case string(line) == "addressing" || bytes.HasPrefix(line, []byte("addressing ")):
 		if format.Number < 7 {
 			return formatError("FSFS format %d does not support addressing options", format.Number)
 		}
-		if len(fields) != 2 || fields[1] != string(AddressingPhysical) && fields[1] != string(AddressingLogical) {
+		arg, ok := bytes.CutPrefix(line, []byte("addressing "))
+		if !ok {
 			return formatError("invalid addressing %q", line)
 		}
-		format.Addressing = Addressing(fields[1])
-		return nil
+		switch string(arg) {
+		case string(AddressingPhysical):
+			format.Addressing = AddressingPhysical
+			return nil
+		case string(AddressingLogical):
+			format.Addressing = AddressingLogical
+			return nil
+		default:
+			return formatError("invalid addressing %q", line)
+		}
 	default:
-		return formatError("unknown FSFS format option %q", fields[0])
+		key, _, _ := bytes.Cut(line, []byte{' '})
+		return formatError("unknown FSFS format option %q", key)
 	}
 }
 
-func (format *Format) parseLayout(line string, fields []string) error {
+func (format *Format) parseLayout(line []byte) error {
 	if format.Number < 3 {
 		return formatError("FSFS format %d does not support layout options", format.Number)
 	}
 	switch {
-	case len(fields) == 2 && fields[1] == string(LayoutLinear):
+	case string(line) == "layout linear":
 		format.Layout, format.ShardSize = LayoutLinear, 0
-	case len(fields) == 3 && fields[1] == string(LayoutSharded):
+	case bytes.HasPrefix(line, []byte("layout sharded ")):
 		// Apache Subversion 1.15.0 libsvn_fs_fs/fs_fs.c:553 parses shard size as
 		// unsigned ASCII digits bounded to a positive 32-bit signed int (rejecting
-		// '+' prefixes with E125006).
-		if !isASCIIDigits(fields[2]) {
-			return formatError("invalid sharded layout %q", line)
-		}
-		shardSize, err := strconv.ParseInt(fields[2], 10, 64)
-		if err != nil || shardSize <= 0 || shardSize > math.MaxInt32 {
+		// '+' prefixes and extra/trailing spaces with E125006).
+		rawShard := line[len("layout sharded "):]
+		shardSize, ok := parseNonNegInt64(rawShard)
+		if !ok || shardSize <= 0 || shardSize > math.MaxInt32 {
 			return formatError("invalid sharded layout %q", line)
 		}
 		format.Layout, format.ShardSize = LayoutSharded, shardSize

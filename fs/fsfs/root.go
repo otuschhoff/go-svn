@@ -202,10 +202,10 @@ func (root *Root) CopiedFrom(ctx context.Context, nodePath string) (svn.Revnum, 
 	if err != nil {
 		return svn.InvalidRevnum, "", err
 	}
-	if !node.CopyFromRev.IsValid() || node.CopyFromPath == "" {
+	if !node.CopyFromRev.IsValid() && node.CopyFromPath == "" {
 		return svn.InvalidRevnum, "", nil
 	}
-	return node.CopyFromRev, node.CopyFromPath, nil
+	return validateCopySourcePair(nodePath, root.revision, node.CopyFromRev, node.CopyFromPath)
 }
 
 // CompareNode compares nodePath in root against otherPath in other within the

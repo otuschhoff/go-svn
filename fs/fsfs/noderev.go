@@ -247,6 +247,9 @@ func parseNodeHeader(fields *nodeRevFields, txn string) (NodeRevision, error) {
 		if parseErr != nil {
 			return NodeRevision{}, parseErr
 		}
+		if txn == "" && predecessor.Revision >= id.Revision {
+			return NodeRevision{}, invalidField(svn.ErrFSCorrupt, "predecessor revision", string(fields.pred))
+		}
 		node.Predecessor = &predecessor
 	}
 	if fields.seenMask&nrSeenCount != 0 {
@@ -265,6 +268,9 @@ func (node *NodeRevision) readCopyAndMergeinfo(fields *nodeRevFields, mutable bo
 		node.CopyRootRev, node.CopyRootPath, err = readRevisionPathBytes(fields.copyroot, mutable, node.CreatedPath)
 		if err != nil {
 			return err
+		}
+		if !mutable && (!node.CopyRootRev.IsValid() || node.CopyRootRev > node.ID.Revision) {
+			return invalidField(svn.ErrFSCorrupt, "copyroot revision", string(fields.copyroot))
 		}
 	}
 	if fields.seenMask&nrSeenCopyfrom != 0 {

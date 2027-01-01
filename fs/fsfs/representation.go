@@ -251,6 +251,14 @@ func cachedDelta(raw []byte, n int) (representationHeader, bool) {
 	return h, true
 }
 
+func repReadOrCorruptError(err error, op, detail string) error {
+	if err != nil && !errors.Is(err, svn.ErrFSCorrupt) && !errors.Is(err, io.EOF) &&
+		!errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, bufio.ErrBufferFull) {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	return corruptIndex(detail)
+}
+
 func headerAt(reader *os.File, closeFn func() error, offset, size int64, representation *Representation) (representationHeader, error) {
 	if offset < 0 || offset >= size {
 		_ = closeFn()
@@ -261,6 +269,7 @@ func headerAt(reader *os.File, closeFn func() error, offset, size int64, represe
 	line, err := buffered.ReadSlice('\n')
 	if errors.Is(err, bufio.ErrBufferFull) {
 		releaseRepBufReader(buffered)
+		buffered = nil
 		// Preserve the 64 KiB header limit without paying for it per small file.
 		if _, seekErr := section.Seek(0, io.SeekStart); seekErr == nil {
 			buffered = bufio.NewReaderSize(section, maxRepHeaderLineBytes)
@@ -270,7 +279,7 @@ func headerAt(reader *os.File, closeFn func() error, offset, size int64, represe
 	if err != nil {
 		releaseRepBufReader(buffered)
 		_ = closeFn()
-		return representationHeader{}, corruptIndex("representation header is incomplete")
+		return representationHeader{}, repReadOrCorruptError(err, "read representation header", "representation header is incomplete")
 	}
 	if representation.Length < 0 || int64(len(line)) > size-offset || representation.Length > size-offset-int64(len(line)) {
 		releaseRepBufReader(buffered)
@@ -294,8 +303,8 @@ func headerAt(reader *os.File, closeFn func() error, offset, size int64, represe
 			return corruptIndex("representation payload was not fully consumed")
 		}
 		var trailer [len(repTrailer)]byte
-		if _, err := io.ReadFull(buffered, trailer[:]); err != nil || string(trailer[:]) != repTrailer {
-			return corruptIndex("representation trailer is missing")
+		if _, tErr := io.ReadFull(buffered, trailer[:]); tErr != nil || string(trailer[:]) != repTrailer {
+			return repReadOrCorruptError(tErr, "read representation trailer", "representation trailer is missing")
 		}
 		return nil
 	}

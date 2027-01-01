@@ -350,6 +350,10 @@ func (r *baseStream) readPlain(p []byte) (int, error) {
 		return 0, err
 	}
 	n, err := r.header.data.Read(p)
+	if n < 0 || n > len(p) {
+		r.done = true
+		return 0, errInvalidReaderCount
+	}
 	if recErr := r.record(p[:n]); recErr != nil {
 		r.done = true
 		return 0, recErr
@@ -380,7 +384,21 @@ func (r *baseStream) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// wrapDeltaBaseReadErr converts only premature EOF sentinels on a delta base
+// into svn.ErrFSCorrupt ("short delta base") while preserving cancellation,
+// checksum mismatches, existing domain errors, and underlying OS I/O errors.
+func wrapDeltaBaseReadErr(err error) error {
+	if (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) &&
+		!errors.Is(err, svn.ErrFSCorrupt) && !errors.Is(err, svn.ErrChecksumMismatch) {
+		return svn.Wrap(svn.ErrFSCorrupt, "short delta base", err)
+	}
+	return err
+}
+
 func (r *baseStream) readSource(w *delta.Window) error {
+	if w.SourceOffset < 0 || w.SourceOffset > math.MaxInt64-int64(w.SourceLength) {
+		return svn.NewError(svn.ErrSvndiffCorruptWindow, "window source view overflows offset")
+	}
 	if r.parent == nil || w.SourceOffset < r.offset {
 		return svn.NewError(svn.ErrFSCorrupt, "missing delta source")
 	}
@@ -388,7 +406,7 @@ func (r *baseStream) readSource(w *delta.Window) error {
 	skip := w.SourceOffset - r.offset
 	if skip > int64(len(r.view)) {
 		if _, err := io.CopyN(io.Discard, r.parent, skip-int64(len(r.view))); err != nil {
-			return svn.Wrap(svn.ErrFSCorrupt, "short delta base", err)
+			return wrapDeltaBaseReadErr(err)
 		}
 		r.view = r.view[:0]
 	} else {
@@ -399,7 +417,7 @@ func (r *baseStream) readSource(w *delta.Window) error {
 		n := len(r.view)
 		r.view = slices.Grow(r.view, extra)[:n+extra]
 		if _, err := io.ReadFull(r.parent, r.view[n:]); err != nil {
-			return svn.Wrap(svn.ErrFSCorrupt, "short delta base", err)
+			return wrapDeltaBaseReadErr(err)
 		}
 	}
 	return nil
