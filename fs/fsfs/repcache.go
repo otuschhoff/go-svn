@@ -671,21 +671,42 @@ func checkRepCompareCancel(ctx context.Context, e, f error) error {
 	return nil
 }
 
-func ambiguousRepCompareErr(ctx context.Context, previous io.Reader, e, f error, atEnd bool, hash string) error {
+func drainPreviousForVerify(ctx context.Context, previous io.Reader, scratch []byte, remaining int64) (bool, error) {
+	// Drain remaining + 1 bytes so a verified baseStream reaches EOF and runs
+	// its trailer/digest validation even when an earlier chunk differed.
+	for rem := remaining + 1; rem > 0; {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		step := int(min(int64(len(scratch)), rem))
+		n, rErr := previous.Read(scratch[:step])
+		if cancelErr := checkRepCompareCancel(ctx, rErr, nil); cancelErr != nil {
+			return true, cancelErr
+		}
+		if n > 0 {
+			rem -= int64(n)
+		}
+		if rErr != nil {
+			return false, nonEOFReadCause(rErr)
+		}
+		if n <= 0 {
+			return false, nil
+		}
+	}
+	return false, nil
+}
+
+func ambiguousRepCompareErr(ctx context.Context, previous io.Reader, scratch []byte, e, f error, remaining int64, hash string) error {
 	cause := nonEOFReadCause(e)
 	if cause == nil {
 		cause = nonEOFReadCause(f)
 	}
-	if cause == nil && atEnd && e == nil {
-		// Probe 1 byte past the final chunk so a verified baseStream finishes
-		// trailer/digest validation and surfaces any underlying corruption
-		// (matching Subversion 1.15.0 E160067 wrapping E160004/E200014).
-		var probe [1]byte
-		_, probeErr := previous.Read(probe[:])
-		if cancelErr := checkRepCompareCancel(ctx, probeErr, nil); cancelErr != nil {
-			return cancelErr
+	if cause == nil && e == nil && remaining >= 0 {
+		var canceled bool
+		canceled, cause = drainPreviousForVerify(ctx, previous, scratch, remaining)
+		if canceled {
+			return cause
 		}
-		cause = nonEOFReadCause(probeErr)
 	}
 	if cause != nil {
 		return svn.Wrap(svn.ErrFSAmbiguousChecksumRep, "SHA1 "+hash+" matches but contents differ: "+cause.Error(), cause)
@@ -718,7 +739,11 @@ func compareRepContents(ctx context.Context, previous, current io.Reader, left i
 			return nil
 		}
 		if left == 0 || e != nil || f != nil || !bytes.Equal(scratch.a[:size], scratch.b[:size]) {
-			return ambiguousRepCompareErr(ctx, previous, e, f, left == size, hash)
+			remaining := int64(-1)
+			if left > 0 {
+				remaining = left - size
+			}
+			return ambiguousRepCompareErr(ctx, previous, scratch.a[:], e, f, remaining, hash)
 		}
 		left -= size
 	}

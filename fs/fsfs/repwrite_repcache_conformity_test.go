@@ -63,6 +63,7 @@ func TestLegacyZeroExpandedDeltaBaseSelectionAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	fsys.config.EnableRepSharing = false
 	t.Cleanup(func() { testutil.Close(t, fsys) })
 
 	// Seed r1 with a 4 KiB file, then rewrite r1 on disk into a Subversion 1.4-1.6
@@ -93,6 +94,7 @@ func TestLegacyZeroExpandedDeltaBaseSelectionAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(reopened): %v", err)
 	}
+	reopened.config.EnableRepSharing = false
 	t.Cleanup(func() { testutil.Close(t, reopened) })
 
 	// Modify 5 bytes at the end of the 4 KiB file in r2: deltaBase must recognize
@@ -203,6 +205,7 @@ func TestReaderWriterOutOfBoundsAndOverflowGuards(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Create: %v", err)
 			}
+			fsys.config.EnableRepSharing = false
 			t.Cleanup(func() { testutil.Close(t, fsys) })
 			if tc.plain {
 				var out bytes.Buffer
@@ -267,9 +270,46 @@ func TestRepCacheSizeMismatchShortCircuitBitrotErrorChainAndReadOnlyCurrent(t *t
 		t.Fatalf("compareRepContents(canceled) = %v, want unwrapped context.Canceled", cancelErr)
 	}
 
+	// Corruption errors wrapping io.EOF / io.ErrUnexpectedEOF (e.g. short delta base)
+	// must be retained in the ErrFSAmbiguousChecksumRep chain rather than suppressed.
+	for _, wrapped := range []error{
+		svn.Wrap(svn.ErrFSCorrupt, "short delta base", io.EOF),
+		svn.Wrap(svn.ErrFSCorrupt, "short delta base", io.ErrUnexpectedEOF),
+	} {
+		cmpErr := compareRepContents(ctx, errReaderOnce{err: wrapped}, bytes.NewReader([]byte("abcd")), 4, "deadbeef")
+		if !errors.Is(cmpErr, svn.ErrFSAmbiguousChecksumRep) || !errors.Is(cmpErr, svn.ErrFSCorrupt) {
+			t.Fatalf("compareRepContents(wrapped %v) = %v, want ErrFSAmbiguousChecksumRep wrapping ErrFSCorrupt", wrapped, cmpErr)
+		}
+	}
+
+	// Cancellation during trailing drain (both final-chunk and multi-chunk early
+	// mismatch) must propagate as cancellation, never ErrFSAmbiguousChecksumRep.
+	multiCur := bytes.Repeat([]byte("A"), 64*1024)
+	multiPrev := bytes.Clone(multiCur)
+	multiPrev[0] = 'B'
+	for _, cancelCause := range []error{context.Canceled, context.DeadlineExceeded} {
+		probeReader := &chunkThenErrReader{data: []byte("abcd"), err: cancelCause}
+		cmpErr := compareRepContents(ctx, probeReader, bytes.NewReader([]byte("abce")), 4, "deadbeef")
+		if !errors.Is(cmpErr, cancelCause) || errors.Is(cmpErr, svn.ErrFSAmbiguousChecksumRep) {
+			t.Fatalf("compareRepContents(probe %v) = %v, want %v without ErrFSAmbiguousChecksumRep", cancelCause, cmpErr, cancelCause)
+		}
+		multiDrainReader := &chunkThenErrReader{data: multiPrev[:40*1024], err: cancelCause}
+		multiCancelErr := compareRepContents(ctx, multiDrainReader, bytes.NewReader(multiCur), int64(len(multiCur)), "deadbeef")
+		if !errors.Is(multiCancelErr, cancelCause) || errors.Is(multiCancelErr, svn.ErrFSAmbiguousChecksumRep) {
+			t.Fatalf("compareRepContents(multi-chunk drain %v) = %v, want %v without ErrFSAmbiguousChecksumRep", cancelCause, multiCancelErr, cancelCause)
+		}
+	}
+
+	// SQLite-backed rep-cache.db checks require the default sqlite driver
+	// (skipped under -tags gosvn_no_modernc and js/wasip1 builds).
+	if _, dErr := resolveRepCacheDriver(""); dErr != nil {
+		return
+	}
+
 	// 2. Size mismatch in rep-cache.db short-circuits BEFORE opening old's revision/item
 	// (even if offset in rep-cache.db points to non-existent item 999999), and bitrot
-	// in a matching-size committed rep wraps ErrChecksumMismatch inside ErrFSAmbiguousChecksumRep.
+	// in byte 0 of a multi-chunk (64 KiB > 32 KiB scratch) committed rep drains through
+	// trailer/digest validation to wrap ErrChecksumMismatch inside ErrFSAmbiguousChecksumRep.
 	verifyRepCacheShortCircuitAndBitrotChain(t)
 
 	// 3. Read-only db/current (0444 / 0440) does not prevent lazy rep-cache.db
@@ -297,7 +337,10 @@ func verifyRepCacheShortCircuitAndBitrotChain(t *testing.T) {
 	}
 	t.Cleanup(func() { testutil.Close(t, fsys) })
 
-	payload := bytes.Repeat([]byte("X"), 128)
+	// Use 64 KiB (2x the 32 KiB comparison buffer) and corrupt the very first
+	// byte so chunk 0 mismatches while chunk 1 still needs to be drained to
+	// trigger baseStream checksum verification.
+	payload := bytes.Repeat([]byte("X"), 64*1024)
 	shaSum := sha1.Sum(payload)
 	shaHex := hex.EncodeToString(shaSum[:])
 
@@ -393,29 +436,7 @@ func verifyRepCacheShortCircuitAndBitrotChain(t *testing.T) {
 	}
 	bitrotErr := r3.ApplyText(ctx, "/f3.txt", bytes.NewReader(payload))
 	if !errors.Is(bitrotErr, svn.ErrFSAmbiguousChecksumRep) || !errors.Is(bitrotErr, svn.ErrChecksumMismatch) {
-		t.Fatalf("ApplyText(bit-rotted shared rep) = %v, want ErrFSAmbiguousChecksumRep wrapping ErrChecksumMismatch", bitrotErr)
-	}
-
-	// Corruption errors wrapping io.EOF / io.ErrUnexpectedEOF (e.g. short delta base)
-	// must be retained in the ErrFSAmbiguousChecksumRep chain rather than suppressed.
-	for _, wrapped := range []error{
-		svn.Wrap(svn.ErrFSCorrupt, "short delta base", io.EOF),
-		svn.Wrap(svn.ErrFSCorrupt, "short delta base", io.ErrUnexpectedEOF),
-	} {
-		cmpErr := compareRepContents(ctx, errReaderOnce{err: wrapped}, bytes.NewReader([]byte("abcd")), 4, shaHex)
-		if !errors.Is(cmpErr, svn.ErrFSAmbiguousChecksumRep) || !errors.Is(cmpErr, svn.ErrFSCorrupt) {
-			t.Fatalf("compareRepContents(wrapped %v) = %v, want ErrFSAmbiguousChecksumRep wrapping ErrFSCorrupt", wrapped, cmpErr)
-		}
-	}
-
-	// Cancellation from the final-chunk trailing probe must propagate as cancellation,
-	// never wrapped as ErrFSAmbiguousChecksumRep repository corruption.
-	for _, cancelCause := range []error{context.Canceled, context.DeadlineExceeded} {
-		probeReader := &chunkThenErrReader{data: []byte("abcd"), err: cancelCause}
-		cmpErr := compareRepContents(ctx, probeReader, bytes.NewReader([]byte("abce")), 4, shaHex)
-		if !errors.Is(cmpErr, cancelCause) || errors.Is(cmpErr, svn.ErrFSAmbiguousChecksumRep) {
-			t.Fatalf("compareRepContents(probe %v) = %v, want %v without ErrFSAmbiguousChecksumRep", cancelCause, cmpErr, cancelCause)
-		}
+		t.Fatalf("ApplyText(bit-rotted multi-chunk shared rep) = %v, want ErrFSAmbiguousChecksumRep wrapping ErrChecksumMismatch", bitrotErr)
 	}
 }
 
