@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -388,40 +389,99 @@ func (transaction *Transaction) finalize(ctx context.Context, destRel string, su
 	if err = transaction.prepareProto(f, info.Size()); err != nil {
 		return closeProto(f, err)
 	}
+	if err = transaction.writeAndSyncProtoSuffix(f, suffix, perms.Mode().Perm()); err != nil {
+		rollbackProtorevDescriptor(f, info, transaction.protoSize)
+		return closeProto(f, err)
+	}
+	if runtime.GOOS != "windows" {
+		return transaction.finalizePinnedPOSIX(f, info, protoRel, destRel)
+	}
+	return transaction.finalizePinnedWindows(f, info, protoRel, destRel, perms.Mode().Perm())
+}
+
+func (transaction *Transaction) writeAndSyncProtoSuffix(f *os.File, suffix []byte, targetPerm os.FileMode) error {
 	syncFn := syncFile
 	if transaction.io != nil {
 		syncFn = transaction.io.SyncFile
 	}
-	if _, err = f.Write(suffix); err != nil {
-		err = fmt.Errorf("append revision metadata: %w", err)
-	} else if err = f.Chmod(perms.Mode().Perm()); err != nil {
-		err = fmt.Errorf("set revision permissions: %w", err)
-	} else {
-		err = syncFn(f)
+	if _, err := f.Write(suffix); err != nil {
+		return fmt.Errorf("append revision metadata: %w", err)
 	}
-	rolledBackOnHandle := false
-	if err != nil {
-		_ = f.Chmod(info.Mode().Perm())
-		_ = f.Truncate(transaction.protoSize)
-		rolledBackOnHandle = true
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(targetPerm); err != nil {
+			return fmt.Errorf("set revision permissions: %w", err)
+		}
 	}
-	err = closeProto(f, err)
-	if err != nil && rolledBackOnHandle {
-		return err
-	}
+	return syncFn(f)
+}
+
+func rollbackProtorevDescriptor(f *os.File, origInfo os.FileInfo, protoSize int64) {
+	_ = f.Chmod(origInfo.Mode().Perm())
+	_ = f.Truncate(protoSize)
+}
+
+func (transaction *Transaction) finalizePinnedPOSIX(f *os.File, info os.FileInfo, protoRel, destRel string) error {
 	dbRoot, rootErr := transaction.filesystem.openDBRoot()
 	if rootErr != nil {
-		return errors.Join(err, rootErr)
+		rollbackProtorevDescriptor(f, info, transaction.protoSize)
+		return closeProto(f, rootErr)
 	}
 	defer func() { _ = dbRoot.Close() }()
-	if err == nil {
-		err = transaction.publishProtorevInRoot(dbRoot, protoRel, destRel, info)
+	if err := transaction.publishProtorevInRoot(dbRoot, protoRel, destRel, info); err != nil {
+		rollbackProtorevDescriptor(f, info, transaction.protoSize)
+		return closeProto(f, err)
 	}
-	if err != nil {
-		transaction.rollbackProtorevInRoot(dbRoot, protoRel, info)
+	if err := closeProto(f, nil); err != nil {
+		_ = removeInDBRootIfExists(dbRoot, destRel)
 		return err
 	}
 	return syncDirInDBRoot(dbRoot, filepath.Dir(destRel))
+}
+
+func (transaction *Transaction) finalizePinnedWindows(f *os.File, info os.FileInfo, protoRel, destRel string, targetPerm os.FileMode) error {
+	const corruptMsg = "prototype revision changed during finalization"
+	dbRoot, rootErr := transaction.filesystem.openDBRoot()
+	if rootErr != nil {
+		rollbackProtorevDescriptor(f, info, transaction.protoSize)
+		return closeProto(f, rootErr)
+	}
+	defer func() { _ = dbRoot.Close() }()
+	pin, err := preparePinnedForRename(dbRoot, protoRel, f, info, corruptMsg)
+	if err != nil {
+		transaction.rollbackProtorevDescriptorInRoot(dbRoot, protoRel, info)
+		return err
+	}
+	defer func() { _ = pin.Close() }()
+	if err = transaction.publishProtorevInRoot(dbRoot, protoRel, destRel, info); err != nil {
+		transaction.rollbackProtorevDescriptorInRoot(dbRoot, protoRel, info)
+		return err
+	}
+	if err = applyPermOnVerifiedDescriptorInRoot(dbRoot, destRel, info, targetPerm); err != nil {
+		_ = removeInDBRootIfExists(dbRoot, destRel)
+		return err
+	}
+	return syncDirInDBRoot(dbRoot, filepath.Dir(destRel))
+}
+
+func applyPermOnVerifiedDescriptorInRoot(dbRoot *os.Root, rel string, origInfo os.FileInfo, perm os.FileMode) error {
+	df, err := dbRoot.OpenFile(rel, os.O_WRONLY|openRevFileFlags, 0)
+	if err != nil {
+		return fmt.Errorf("open published revision: %w", err)
+	}
+	dfInfo, statErr := df.Stat()
+	if statErr != nil || !dfInfo.Mode().IsRegular() || !os.SameFile(origInfo, dfInfo) {
+		_ = df.Close()
+		return svn.NewError(svn.ErrFSCorrupt, "prototype revision changed during finalization")
+	}
+	chmodErr := df.Chmod(perm)
+	closeErr := df.Close()
+	if chmodErr != nil {
+		return fmt.Errorf("set revision permissions: %w", chmodErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close published revision: %w", closeErr)
+	}
+	return nil
 }
 
 func (transaction *Transaction) publishProtorevInRoot(dbRoot *os.Root, protoRel, destRel string, origInfo os.FileInfo) error {
@@ -447,22 +507,14 @@ func (transaction *Transaction) renameFinalProtorevInRoot(dbRoot *os.Root, proto
 	return renameInDBRootRetry(dbRoot, protoRel, destRel)
 }
 
-func (transaction *Transaction) rollbackProtorevInRoot(dbRoot *os.Root, protoRel string, origInfo os.FileInfo) {
-	curInfo, stErr := dbRoot.Lstat(protoRel)
-	if stErr != nil || curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.Mode().IsRegular() || !os.SameFile(origInfo, curInfo) {
-		return
-	}
-	origPerm := origInfo.Mode().Perm()
-	if curInfo.Mode().Perm()&0o200 == 0 {
-		_ = dbRoot.Chmod(protoRel, origPerm|0o200)
-	}
+func (transaction *Transaction) rollbackProtorevDescriptorInRoot(dbRoot *os.Root, protoRel string, origInfo os.FileInfo) {
 	rf, oErr := dbRoot.OpenFile(protoRel, os.O_WRONLY|openRevFileFlags, 0)
 	if oErr != nil {
 		return
 	}
 	if rfInfo, rStatErr := rf.Stat(); rStatErr == nil && rfInfo.Mode().IsRegular() && os.SameFile(origInfo, rfInfo) {
 		_ = rf.Truncate(transaction.protoSize)
-		_ = rf.Chmod(origPerm)
+		_ = rf.Chmod(origInfo.Mode().Perm())
 	}
 	_ = rf.Close()
 }

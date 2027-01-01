@@ -865,7 +865,7 @@ func syncDirInDBRoot(dbRoot *os.Root, relDir string) error {
 	return errors.Join(syncErr, closeErr)
 }
 
-func writeAndSyncDBTemp(tmp *os.File, tmpRel string, data []byte, dstInfo os.FileInfo, syncFn func(*os.File) error) (os.FileInfo, error) {
+func stageDBTemp(tmp *os.File, tmpRel string, data []byte, dstInfo os.FileInfo, syncFn func(*os.File) error) (os.FileInfo, error) {
 	tmpInfo, err := tmp.Stat()
 	if err == nil {
 		_, err = tmp.Write(data)
@@ -876,13 +876,36 @@ func writeAndSyncDBTemp(tmp *os.File, tmpRel string, data []byte, dstInfo os.Fil
 	if err == nil {
 		err = syncFn(tmp)
 	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
 	if err != nil {
+		_ = tmp.Close()
 		return tmpInfo, fmt.Errorf("write temp file %s: %w", tmpRel, err)
 	}
 	return tmpInfo, nil
+}
+
+func preparePinnedForRename(root *os.Root, rel string, stagedFile *os.File, origInfo os.FileInfo, corruptMsg string) (*os.File, error) {
+	if runtime.GOOS != "windows" {
+		return stagedFile, nil
+	}
+	pin, err := root.OpenFile(rel, os.O_RDONLY|openRevFileFlags, 0)
+	if err != nil {
+		_ = stagedFile.Close()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+		}
+		return nil, fmt.Errorf("pin %s: %w", rel, err)
+	}
+	pinInfo, statErr := pin.Stat()
+	if statErr != nil || !pinInfo.Mode().IsRegular() || !os.SameFile(origInfo, pinInfo) {
+		_ = pin.Close()
+		_ = stagedFile.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	if closeErr := stagedFile.Close(); closeErr != nil {
+		_ = pin.Close()
+		return nil, fmt.Errorf("close %s: %w", rel, closeErr)
+	}
+	return pin, nil
 }
 
 func verifyStagedEntryInRoot(root *os.Root, rel string, origInfo os.FileInfo, corruptMsg string) error {
@@ -906,39 +929,93 @@ func cleanupStagedTempInRoot(root *os.Root, tmpRel string, origInfo os.FileInfo)
 	}
 }
 
-func cleanupSubstitutedTargetInRoot(root *os.Root, rel string, prevInfo os.FileInfo) {
-	curInfo, err := root.Lstat(rel)
-	if err != nil {
-		return
+func createBackupLinkInRoot(root *os.Root, rel string, dstInfo os.FileInfo) string {
+	if dstInfo == nil {
+		return ""
 	}
-	if prevInfo != nil && curInfo.Mode()&os.ModeSymlink == 0 && curInfo.Mode().IsRegular() && os.SameFile(prevInfo, curInfo) {
-		return
+	var suffix [16]byte
+	for range maxTxnTempRetries {
+		bakRel := rel + ".bak-" + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		if err := root.Link(rel, bakRel); err == nil {
+			return bakRel
+		}
 	}
-	_ = root.Remove(rel)
+	return ""
 }
 
-func publishStagedInRoot(root *os.Root, rootPath, tmpRel, rel string, tmpInfo, dstInfo os.FileInfo, hooks commitIO, corruptMsg string) error {
-	if err := verifyStagedEntryInRoot(root, tmpRel, tmpInfo, corruptMsg); err != nil {
-		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
-		return err
-	}
-	var renameErr error
-	if hooks != nil {
-		renameErr = hooks.Rename(filepath.Join(rootPath, tmpRel), filepath.Join(rootPath, rel))
-		if renameErr != nil {
-			renameErr = fmt.Errorf("replace %s: %w", rel, renameErr)
+func restoreBackupOrCleanupInRoot(root *os.Root, rel, bakRel string, prevInfo os.FileInfo) {
+	curInfo, err := root.Lstat(rel)
+	if err == nil && prevInfo != nil && curInfo.Mode()&os.ModeSymlink == 0 && curInfo.Mode().IsRegular() && os.SameFile(prevInfo, curInfo) {
+		if bakRel != "" {
+			_ = root.Remove(bakRel)
 		}
-	} else {
-		renameErr = renameInDBRootRetry(root, tmpRel, rel)
+		return
 	}
-	if renameErr != nil {
-		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
-		return renameErr
+	if bakRel != "" {
+		if tryRestoreBackupLink(root, rel, bakRel, prevInfo) {
+			return
+		}
+		_ = root.Remove(bakRel)
 	}
-	if err := verifyStagedEntryInRoot(root, rel, tmpInfo, corruptMsg); err != nil {
-		cleanupSubstitutedTargetInRoot(root, rel, dstInfo)
+	if err == nil {
+		_ = root.Remove(rel)
+	}
+}
+
+func tryRestoreBackupLink(root *os.Root, rel, bakRel string, prevInfo os.FileInfo) bool {
+	bakInfo, err := root.Lstat(bakRel)
+	if err != nil || bakInfo.Mode()&os.ModeSymlink != 0 || !bakInfo.Mode().IsRegular() || !os.SameFile(prevInfo, bakInfo) {
+		return false
+	}
+	if renameInDBRootRetry(root, bakRel, rel) == nil {
+		return true
+	}
+	_ = root.Remove(rel)
+	return renameInDBRootRetry(root, bakRel, rel) == nil
+}
+
+func renameStagedInRoot(root *os.Root, rootPath, tmpRel, rel string, hooks commitIO) error {
+	if hooks != nil {
+		if err := hooks.Rename(filepath.Join(rootPath, tmpRel), filepath.Join(rootPath, rel)); err != nil {
+			return fmt.Errorf("replace %s: %w", rel, err)
+		}
+		return nil
+	}
+	return renameInDBRootRetry(root, tmpRel, rel)
+}
+
+func publishPinnedInRoot(root *os.Root, rootPath, tmpRel, rel string, stagedFile *os.File, tmpInfo, dstInfo os.FileInfo, hooks commitIO, corruptMsg string) error {
+	pin, err := preparePinnedForRename(root, tmpRel, stagedFile, tmpInfo, corruptMsg)
+	if err != nil {
 		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
 		return err
+	}
+	if err = verifyStagedEntryInRoot(root, tmpRel, tmpInfo, corruptMsg); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		return err
+	}
+	bakRel := createBackupLinkInRoot(root, rel, dstInfo)
+	if err = renameStagedInRoot(root, rootPath, tmpRel, rel, hooks); err != nil {
+		if bakRel != "" {
+			_ = root.Remove(bakRel)
+		}
+		_ = pin.Close()
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		return err
+	}
+	if err = verifyStagedEntryInRoot(root, rel, tmpInfo, corruptMsg); err != nil {
+		_ = pin.Close()
+		restoreBackupOrCleanupInRoot(root, rel, bakRel, dstInfo)
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		return err
+	}
+	if closeErr := pin.Close(); closeErr != nil {
+		restoreBackupOrCleanupInRoot(root, rel, bakRel, dstInfo)
+		return fmt.Errorf("close staged %s: %w", rel, closeErr)
+	}
+	if bakRel != "" {
+		_ = root.Remove(bakRel)
 	}
 	return nil
 }
@@ -962,12 +1039,12 @@ func replaceInRootAtomicWith(root *os.Root, rootPath, rel string, data []byte, m
 	if err != nil {
 		return err
 	}
-	tmpInfo, err := writeAndSyncDBTemp(tmp, tmpRel, data, dstInfo, syncFn)
+	tmpInfo, err := stageDBTemp(tmp, tmpRel, data, dstInfo, syncFn)
 	if err != nil {
 		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
 		return err
 	}
-	return publishStagedInRoot(root, rootPath, tmpRel, rel, tmpInfo, dstInfo, hooks, "staged metadata file changed during publication")
+	return publishPinnedInRoot(root, rootPath, tmpRel, rel, tmp, tmpInfo, dstInfo, hooks, "staged metadata file changed during publication")
 }
 
 func (filesystem *FS) replaceDBFileAtomicWith(rel string, data []byte, mode os.FileMode, hooks commitIO) error {

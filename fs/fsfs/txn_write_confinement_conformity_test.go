@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -348,6 +349,41 @@ func verifyFinalizePublishProtorevSwapGuard(t *testing.T) {
 				}
 			},
 		},
+		{
+			name:  "inode-reuse-spray-pinned-across-publication",
+			posix: false,
+			makeHook: func(protoPath string) *faultCommitIO {
+				return &faultCommitIO{
+					failRename: func(_, dst string) bool {
+						if !strings.Contains(filepath.ToSlash(dst), "/revs/") {
+							return false
+						}
+						origInfo, stErr := os.Lstat(protoPath)
+						if stErr != nil {
+							t.Errorf("Lstat(orig proto): %v", stErr)
+							return false
+						}
+						_ = os.Chmod(protoPath, 0o600)
+						_ = os.Remove(protoPath)
+						parent := filepath.Dir(protoPath)
+						for i := range 32 {
+							probe := filepath.Join(parent, "reuse-probe-"+strconv.Itoa(i))
+							if wErr := os.WriteFile(probe, []byte("forged\n"), 0o600); wErr == nil {
+								if pInfo, pErr := os.Lstat(probe); pErr == nil && os.SameFile(origInfo, pInfo) {
+									t.Errorf("probe %d reused pinned protorev inode while finalize was active", i)
+								}
+								_ = os.Remove(probe)
+							}
+						}
+						_ = os.WriteFile(protoPath, []byte("forged-same-slot\n"), 0o444)
+						if fInfo, fErr := os.Lstat(protoPath); fErr == nil && os.SameFile(origInfo, fInfo) {
+							t.Error("replacement protorev reused pinned inode while finalize was active")
+						}
+						return false
+					},
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -446,8 +482,9 @@ func verifyStagedMetadataAndTxnHashSwapGuard(t *testing.T) {
 		}
 	}
 
-	// 2. Fault-injection Rename swapping .tmp-* after tmp.Close() rejects post-rename
-	// and unlinks the substituted target entry (works on both Windows and POSIX).
+	// 2. Fault-injection Rename swapping .tmp-* rejects post-rename:
+	//    - when replacing an existing file (txn-current), the previous regular file ("0\n") is preserved;
+	//    - when creating a brand-new file (new-meta), the substituted target is removed.
 	renameSwapHook := &faultCommitIO{
 		failRename: func(src, _ string) bool {
 			_ = os.Remove(src)
@@ -455,26 +492,45 @@ func verifyStagedMetadataAndTxnHashSwapGuard(t *testing.T) {
 			return false
 		},
 	}
+	origTxnCurInfo, err := os.Lstat(filepath.Join(repoDir, "db", "txn-current"))
+	if err != nil {
+		t.Fatalf("Lstat(orig txn-current): %v", err)
+	}
 	err = fsys.replaceDBFileAtomicWith("txn-current", []byte("1\n"), txnFileMode, renameSwapHook)
 	if !errors.Is(err, svn.ErrFSCorrupt) {
-		t.Fatalf("replaceDBFileAtomicWith(rename swap) = %v, want ErrFSCorrupt", err)
+		t.Fatalf("replaceDBFileAtomicWith(rename swap existing) = %v, want ErrFSCorrupt", err)
 	}
-	if _, statErr := os.Lstat(filepath.Join(repoDir, "db", "txn-current")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("Lstat(txn-current after substituted rename) = %v, want ErrNotExist", statErr)
+	afterTxnCurInfo, err := os.Lstat(filepath.Join(repoDir, "db", "txn-current"))
+	if err != nil || !os.SameFile(origTxnCurInfo, afterTxnCurInfo) {
+		t.Fatalf("txn-current inode after substituted rename = (%v, %v), want preserved original inode", afterTxnCurInfo, err)
 	}
-	// Restore valid txn-current for subsequent rooted checks.
-	if err = fsys.writeDBFileAtomic("txn-current", []byte("0\n"), txnFileMode); err != nil {
-		t.Fatalf("restore txn-current: %v", err)
+	if got := string(testutil.ReadFile(t, filepath.Join(repoDir, "db", "txn-current"))); got != "0\n" {
+		t.Fatalf("txn-current content after substituted rename = %q, want \"0\\n\"", got)
 	}
 
-	// 3. Rooted (hooks == nil) publishStagedInRoot rejects substituted .tmp-* and .t*
-	// entries (foreign regular file and, on POSIX, symlink) without touching target.
+	err = fsys.replaceDBFileAtomicWith("new-meta", []byte("1\n"), txnFileMode, renameSwapHook)
+	if !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("replaceDBFileAtomicWith(rename swap new) = %v, want ErrFSCorrupt", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(repoDir, "db", "new-meta")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Lstat(new-meta after substituted rename) = %v, want ErrNotExist", statErr)
+	}
+
+	verifyRootedPinnedTxnHashAndDescriptorRollback(t, fsys, repoDir)
+}
+
+func verifyRootedPinnedTxnHashAndDescriptorRollback(t *testing.T, fsys *FS, repoDir string) {
+	t.Helper()
+	ctx := t.Context()
+
 	dbRoot, err := fsys.openDBRoot()
 	if err != nil {
 		t.Fatalf("openDBRoot: %v", err)
 	}
 	defer func() { _ = dbRoot.Close() }()
 
+	// 1. Rooted (hooks == nil) publishPinnedInRoot rejects substituted .tmp-*
+	// while keeping the staged file pinned so inode reuse cannot occur.
 	dstInfo, err := dbRoot.Lstat("txn-current")
 	if err != nil {
 		t.Fatalf("Lstat(txn-current): %v", err)
@@ -483,55 +539,137 @@ func verifyStagedMetadataAndTxnHashSwapGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openTempInDBRoot: %v", err)
 	}
-	tmpInfo, err := writeAndSyncDBTemp(tmp, tmpRel, []byte("5\n"), dstInfo, syncFile)
+	tmpInfo, err := stageDBTemp(tmp, tmpRel, []byte("5\n"), dstInfo, syncFile)
 	if err != nil {
-		t.Fatalf("writeAndSyncDBTemp: %v", err)
+		t.Fatalf("stageDBTemp: %v", err)
 	}
 	_ = dbRoot.Remove(tmpRel)
 	if err = dbRoot.WriteFile(tmpRel, []byte("forged\n"), txnTempFileMode); err != nil {
+		_ = tmp.Close()
 		t.Fatalf("WriteFile(forged tmp): %v", err)
 	}
-	if err = publishStagedInRoot(dbRoot, "", tmpRel, "txn-current", tmpInfo, dstInfo, nil, "staged metadata file changed during publication"); !errors.Is(err, svn.ErrFSCorrupt) {
-		t.Fatalf("publishStagedInRoot(rooted foreign file) = %v, want ErrFSCorrupt", err)
+	if err = publishPinnedInRoot(dbRoot, "", tmpRel, "txn-current", tmp, tmpInfo, dstInfo, nil, "staged metadata file changed during publication"); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("publishPinnedInRoot(rooted foreign file) = %v, want ErrFSCorrupt", err)
 	}
 	_ = dbRoot.Remove(tmpRel)
 	if got, rErr := dbRoot.ReadFile("txn-current"); rErr != nil || string(got) != "0\n" {
 		t.Fatalf("txn-current after rooted swap = (%q, %v), want \"0\\n\"", got, rErr)
 	}
 
-	if runtime.GOOS == "windows" {
-		return
+	// 2. Transaction hashfile (.txn/props): verify both pre-rename .t* swap and
+	// post-rename destination swap preserve the previous hashfile content and inode.
+	tx, err := fsys.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
 	}
-	tx, bErr := fsys.BeginTxn(ctx, 0)
-	if bErr != nil {
-		t.Fatalf("BeginTxn: %v", bErr)
+	if err = tx.ChangeProperty(ctx, "custom:key", []byte("preserved-v1")); err != nil {
+		t.Fatalf("ChangeProperty: %v", err)
 	}
 	txImpl := tx.(*Transaction)
 	propsRel := filepath.Join("transactions", txImpl.name+".txn", "props")
-	propsInfo, lErr := dbRoot.Lstat(propsRel)
-	if lErr != nil {
-		t.Fatalf("Lstat(props): %v", lErr)
+	propsBeforeBytes, err := dbRoot.ReadFile(propsRel)
+	if err != nil {
+		t.Fatalf("ReadFile(props before): %v", err)
 	}
-	hf, hTmpRel, oErr := openTxnHashTempInRoot(dbRoot, propsRel, txnTempFileMode)
-	if oErr != nil {
-		t.Fatalf("openTxnHashTempInRoot: %v", oErr)
+	propsInfo, err := dbRoot.Lstat(propsRel)
+	if err != nil {
+		t.Fatalf("Lstat(props): %v", err)
 	}
-	hTmpInfo, wErr := writeAndCloseTxnHashTemp(hf, hTmpRel, []byte("END\n"), propsInfo)
-	if wErr != nil {
-		t.Fatalf("writeAndCloseTxnHashTemp: %v", wErr)
+	hf, hTmpRel, err := openTxnHashTempInRoot(dbRoot, propsRel, txnTempFileMode)
+	if err != nil {
+		t.Fatalf("openTxnHashTempInRoot: %v", err)
+	}
+	hTmpInfo, err := stageTxnHashTemp(hf, hTmpRel, []byte("END\n"), propsInfo)
+	if err != nil {
+		t.Fatalf("stageTxnHashTemp: %v", err)
+	}
+	renameSwapHook := &faultCommitIO{
+		failRename: func(src, _ string) bool {
+			_ = os.Remove(src)
+			_ = os.WriteFile(src, []byte("END\n"), 0o600)
+			return false
+		},
+	}
+	err = publishPinnedInRoot(dbRoot, filepath.Join(repoDir, "db"), hTmpRel, propsRel, hf, hTmpInfo, propsInfo, renameSwapHook, "staged transaction hashfile changed during publication")
+	if !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("publishPinnedInRoot(props post-rename swap) = %v, want ErrFSCorrupt", err)
+	}
+	propsAfterInfo, err := dbRoot.Lstat(propsRel)
+	if err != nil || !os.SameFile(propsInfo, propsAfterInfo) {
+		t.Fatalf("Lstat(props after restore) = (%v, %v), want preserved inode", propsAfterInfo, err)
+	}
+	if gotBytes, rErr := dbRoot.ReadFile(propsRel); rErr != nil || string(gotBytes) != string(propsBeforeBytes) {
+		t.Fatalf("props content after restore = (%q, %v), want %q", gotBytes, rErr, propsBeforeBytes)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	verifyPOSIXSymlinkSwapAfterInitialGuard(t, dbRoot, txImpl, repoDir, propsRel, propsInfo, propsBeforeBytes)
+}
+
+func verifyPOSIXSymlinkSwapAfterInitialGuard(
+	t *testing.T,
+	dbRoot *os.Root,
+	txImpl *Transaction,
+	repoDir, propsRel string,
+	propsInfo os.FileInfo,
+	propsBeforeBytes []byte,
+) {
+	t.Helper()
+
+	// 1. Pre-rename symlink swap on props.t* while hf is pinned rejects and preserves props.
+	hf, hTmpRel, err := openTxnHashTempInRoot(dbRoot, propsRel, txnTempFileMode)
+	if err != nil {
+		t.Fatalf("openTxnHashTempInRoot(symlink): %v", err)
+	}
+	hTmpInfo, err := stageTxnHashTemp(hf, hTmpRel, []byte("END\n"), propsInfo)
+	if err != nil {
+		t.Fatalf("stageTxnHashTemp(symlink): %v", err)
 	}
 	hTmpAbs := filepath.Join(repoDir, "db", hTmpRel)
 	_ = os.Remove(hTmpAbs)
-	if sErr := os.Symlink("../../current", hTmpAbs); sErr != nil {
-		t.Fatalf("Symlink(props.t*): %v", sErr)
+	if err = os.Symlink("../../current", hTmpAbs); err != nil {
+		_ = hf.Close()
+		t.Fatalf("Symlink(props.t*): %v", err)
 	}
-	if pErr := publishStagedInRoot(dbRoot, "", hTmpRel, propsRel, hTmpInfo, propsInfo, nil, "staged transaction hashfile changed during publication"); !errors.Is(pErr, svn.ErrFSCorrupt) {
-		t.Fatalf("publishStagedInRoot(props.t* symlink) = %v, want ErrFSCorrupt", pErr)
+	if err = publishPinnedInRoot(dbRoot, "", hTmpRel, propsRel, hf, hTmpInfo, propsInfo, nil, "staged transaction hashfile changed during publication"); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("publishPinnedInRoot(props.t* symlink) = %v, want ErrFSCorrupt", err)
 	}
-	if afterInfo, aErr := dbRoot.Lstat(propsRel); aErr != nil || !afterInfo.Mode().IsRegular() {
-		t.Fatalf("Lstat(props after symlink swap) = (%v, %v), want regular file", afterInfo, aErr)
+	if gotBytes, rErr := dbRoot.ReadFile(propsRel); rErr != nil || string(gotBytes) != string(propsBeforeBytes) {
+		t.Fatalf("props after symlink swap = (%q, %v), want preserved", gotBytes, rErr)
 	}
 	if _, leftErr := dbRoot.Lstat(hTmpRel); !errors.Is(leftErr, os.ErrNotExist) {
 		t.Fatalf("Lstat(props.t* after cleanup) = %v, want ErrNotExist", leftErr)
+	}
+
+	// 2. Direct rollbackProtorevDescriptorInRoot after initial origInfo capture:
+	// replacing a 0444 protorev with a symlink to ../current (0640) must NOT alter
+	// db/current's permissions or contents (no path-based dbRoot.Chmod).
+	if err = dbRoot.Chmod("current", 0o640); err != nil {
+		t.Fatalf("Chmod(current 0640): %v", err)
+	}
+	protoRel := txImpl.protoRelative()
+	if err = dbRoot.Chmod(protoRel, 0o444); err != nil {
+		t.Fatalf("Chmod(protoRel 0444): %v", err)
+	}
+	origProtoInfo, err := dbRoot.Lstat(protoRel)
+	if err != nil {
+		t.Fatalf("Lstat(protoRel): %v", err)
+	}
+	protoAbs := txImpl.protorevPath()
+	_ = os.Chmod(protoAbs, 0o600)
+	_ = os.Remove(protoAbs)
+	if err = os.Symlink("../current", protoAbs); err != nil {
+		t.Fatalf("Symlink(protoAbs -> ../current): %v", err)
+	}
+	txImpl.rollbackProtorevDescriptorInRoot(dbRoot, protoRel, origProtoInfo)
+
+	curInfo, err := dbRoot.Stat("current")
+	if err != nil || curInfo.Mode().Perm() != 0o640 {
+		t.Fatalf("db/current mode after descriptor rollback guard = (%v, %v), want 0640", curInfo, err)
+	}
+	if curBytes, rErr := dbRoot.ReadFile("current"); rErr != nil || string(curBytes) != "0\n" {
+		t.Fatalf("db/current content after descriptor rollback guard = (%q, %v), want \"0\\n\"", curBytes, rErr)
 	}
 }

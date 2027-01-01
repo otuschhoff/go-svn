@@ -580,7 +580,7 @@ func openTxnHashTempInRoot(dbRoot *os.Root, relTarget string, createMode os.File
 	return f, tmpRel, nil
 }
 
-func writeAndCloseTxnHashTemp(f *os.File, tmpRel string, payload []byte, dstInfo os.FileInfo) (os.FileInfo, error) {
+func stageTxnHashTemp(f *os.File, tmpRel string, payload []byte, dstInfo os.FileInfo) (os.FileInfo, error) {
 	tmpInfo, err := f.Stat()
 	if err == nil {
 		_, err = f.Write(payload)
@@ -588,10 +588,8 @@ func writeAndCloseTxnHashTemp(f *os.File, tmpRel string, payload []byte, dstInfo
 	if err == nil && dstInfo != nil {
 		err = f.Chmod(dstInfo.Mode().Perm())
 	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
 	if err != nil {
+		_ = f.Close()
 		return tmpInfo, fmt.Errorf("write txn temp %s: %w", tmpRel, err)
 	}
 	return tmpInfo, nil
@@ -618,12 +616,12 @@ func writeTxnHashInRoot(root *os.Root, rel string, values svn.Props) error {
 	if err != nil {
 		return err
 	}
-	tmpInfo, err := writeAndCloseTxnHashTemp(f, tmpRel, buf.Bytes(), info)
+	tmpInfo, err := stageTxnHashTemp(f, tmpRel, buf.Bytes(), info)
 	if err != nil {
 		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
 		return err
 	}
-	return publishStagedInRoot(root, "", tmpRel, rel, tmpInfo, info, nil, "staged transaction hashfile changed during publication")
+	return publishPinnedInRoot(root, "", tmpRel, rel, f, tmpInfo, info, nil, "staged transaction hashfile changed during publication")
 }
 
 func (t *Transaction) writeTxnHashInDB(rel string, values svn.Props) error {
