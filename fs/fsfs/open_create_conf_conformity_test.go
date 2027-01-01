@@ -224,6 +224,47 @@ func TestCreateCompressionMatrixCancelAndZeroAllocConfigBool(t *testing.T) {
 	}
 
 	verifyMidReadMutationSkipsCaching(t)
+	verifyUUIDEntropyFailureAndRenameContextCancel(t)
+}
+
+type failingEntropyReader struct{ err error }
+
+func (r failingEntropyReader) Read([]byte) (int, error) { return 0, r.err }
+
+func verifyUUIDEntropyFailureAndRenameContextCancel(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+
+	origReader := uuidEntropyReader
+	simErr := errors.New("simulated CSPRNG failure")
+	uuidEntropyReader = failingEntropyReader{err: simErr}
+	defer func() { uuidEntropyReader = origReader }()
+
+	failRepo := filepath.Join(t.TempDir(), "entropy-fail")
+	if _, err := Create(ctx, failRepo, CreateOptions{Format: 8}); !errors.Is(err, simErr) {
+		t.Fatalf("Create(failing entropy) = %v, want %v", err, simErr)
+	}
+	if _, statErr := os.Stat(failRepo); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("failRepo left behind on entropy failure: %v", statErr)
+	}
+	// Monotonic fallback in randomUUID never emits duplicate zeroed UUIDs.
+	u1, u2 := randomUUID(), randomUUID()
+	if u1 == u2 {
+		t.Fatalf("randomUUID fallback produced duplicate UUID %q", u1)
+	}
+	uuidEntropyReader = origReader
+
+	rootDir := t.TempDir()
+	dbRoot, err := os.OpenRoot(rootDir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+	cCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err = renameInRootWithRetry(cCtx, dbRoot, "src", "dst"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("renameInRootWithRetry(canceled) = %v, want context.Canceled", err)
+	}
 }
 
 func verifyMidReadMutationSkipsCaching(t *testing.T) {

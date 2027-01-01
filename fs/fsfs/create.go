@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -210,9 +212,17 @@ func writeRepositoryMetadata(ctx context.Context, repoRoot *os.Root, options Cre
 	if options.Format == 1 {
 		repoFmt = "3\n"
 	}
-	uuidData := randomUUID() + "\n"
+	repoUUID, err := generateUUID()
+	if err != nil {
+		return err
+	}
+	uuidData := repoUUID + "\n"
 	if options.Format >= minLogAddressingFormat {
-		uuidData += randomUUID() + "\n"
+		instUUID, instErr := generateUUID()
+		if instErr != nil {
+			return instErr
+		}
+		uuidData += instUUID + "\n"
 	}
 	currentData := "0\n"
 	if options.Format < legacyTxnFormatCutoff {
@@ -293,9 +303,26 @@ func createFSFSConfig(options CreateOptions) string {
 	return "[deltification]\ncompression = " + string(options.Compression) + "\n"
 }
 
-func randomUUID() string {
+//nolint:gochecknoglobals // overridable CSPRNG reader for deterministic entropy-failure tests
+var uuidEntropyReader = rand.Reader
+
+func generateUUID() (string, error) {
 	var value [16]byte
-	_, _ = rand.Read(value[:])
+	if _, err := io.ReadFull(uuidEntropyReader, value[:]); err != nil {
+		return "", fmt.Errorf("read random UUID entropy: %w", err)
+	}
+	return formatUUIDv4(value), nil
+}
+
+func randomUUID() string {
+	if id, err := generateUUID(); err == nil {
+		return id
+	}
+	// Non-repeating monotonic fallback for callers whose signature cannot return
+	// an entropy error (e.g. temp-file collision suffixes).
+	var value [16]byte
+	binary.BigEndian.PutUint64(value[:8], uint64(time.Now().UnixNano()))
+	binary.BigEndian.PutUint64(value[8:], txnHashTmpSeq.Add(1))
 	return formatUUIDv4(value)
 }
 
