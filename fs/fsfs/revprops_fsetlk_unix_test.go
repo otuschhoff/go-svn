@@ -199,6 +199,105 @@ func TestUUIDHardLinkToWriteLockPreservesRawPOSIXFSetlk(t *testing.T) {
 	}
 }
 
+func TestPostUnlockDrainsRetainedDescriptorsBeforeGateHandoff(t *testing.T) {
+	if probePath := os.Getenv("GOSVN_PROBE_HANDOFF_RAW_FSETLK"); probePath != "" {
+		f, err := os.OpenFile(probePath, os.O_RDWR, 0) //nolint:gosec // child process probes second holder's raw F_SETLK lock
+		if err != nil {
+			t.Fatalf("probe OpenFile: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+		if lockErr := tryRawRevpropFSetlk(f); !lockBusy(lockErr) {
+			t.Fatalf("expected second holder's process-wide F_SETLK lock to remain busy, got %v", lockErr)
+		}
+		return
+	}
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "uuid-gate-handoff")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	wlPath := filepath.Join(repoDir, "db", "write-lock")
+	g1Entered := make(chan struct{})
+	releaseG1 := make(chan struct{})
+	g1Returned := make(chan error, 1)
+	var retainedAlias *os.File
+
+	go func() {
+		var deferredCloses []*os.File
+		drainDeferred := func() {
+			for _, f := range deferredCloses {
+				_ = f.Close()
+			}
+			deferredCloses = nil
+		}
+		defer drainDeferred()
+		lErr := fsys.withWriteLockPostUnlock(ctx, drainDeferred, func() error {
+			dup, oErr := os.OpenFile(wlPath, os.O_RDONLY, 0) //nolint:gosec // simulated retained mismatch descriptor to write-lock
+			if oErr != nil {
+				return oErr
+			}
+			retainedAlias = dup
+			deferredCloses = append(deferredCloses, dup)
+			close(g1Entered)
+			<-releaseG1
+			return nil
+		})
+		g1Returned <- lErr
+	}()
+
+	<-g1Entered
+	g2Done := make(chan error, 1)
+	go func() {
+		g2Done <- fsys.withDBLock(ctx, "write-lock", func() error {
+			// By the time goroutine 2 acquires gate.busy, goroutine 1's postUnlock
+			// must already have closed retainedAlias so it cannot release goroutine 2's
+			// process-owned F_SETLK lock after handoff.
+			if closeErr := retainedAlias.Close(); !errors.Is(closeErr, os.ErrClosed) {
+				t.Errorf("retainedAlias.Close() = %v on gate handoff, want os.ErrClosed", closeErr)
+			}
+			holderFD, oErr := os.OpenFile(wlPath, os.O_RDWR, 0) //nolint:gosec // raw F_SETLK holder in goroutine 2
+			if oErr != nil {
+				return oErr
+			}
+			defer func() { _ = holderFD.Close() }()
+			if fErr := tryRawRevpropFSetlk(holderFD); fErr != nil {
+				return fErr
+			}
+			defer unlockRawRevpropFSetlk(holderFD)
+
+			// Wait for goroutine 1 to finish all outer defers, then confirm
+			// goroutine 2's raw POSIX F_SETLK lock is still held across processes.
+			if g1Err := <-g1Returned; g1Err != nil {
+				return g1Err
+			}
+			exe, exErr := os.Executable()
+			if exErr != nil {
+				return exErr
+			}
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestPostUnlockDrainsRetainedDescriptorsBeforeGateHandoff$") //nolint:gosec // self-exec test binary
+			cmd.Env = append(os.Environ(), "GOSVN_PROBE_HANDOFF_RAW_FSETLK="+wlPath)
+			if out, cErr := cmd.CombinedOutput(); cErr != nil {
+				t.Errorf("child raw F_SETLK probe after handoff failed (%v):\n%s", cErr, out)
+			}
+			return nil
+		})
+	}()
+
+	// Give goroutine 2 a moment to queue on gate.busy, then release goroutine 1.
+	if err = fsys.withRepoLock(ctx, "write-lock", true, func() error { return nil }); !errors.Is(err, svn.ErrFSRepBeingWritten) {
+		t.Fatalf("expected gate.busy to be held by goroutine 1, got %v", err)
+	}
+	close(releaseG1)
+	if err = <-g2Done; err != nil {
+		t.Fatalf("goroutine 2 withDBLock: %v", err)
+	}
+}
+
 func TestRevpropsReadableUnderSearchOnlyShard(t *testing.T) {
 	if !supportsSearchOnlyDirOpen {
 		t.Skip("platform lacks O_SEARCH/O_PATH search-only directory descriptors")

@@ -532,16 +532,19 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 	if !validVisibleASCIIToken(uuid) {
 		return svn.NewError(svn.ErrIncorrectParams, "invalid repository UUID")
 	}
-	// Retain any opened backup descriptor until after withDBLock releases
-	// write-lock so a hard-link alias cannot drop a process-owned POSIX F_SETLK
-	// lock inside the critical section.
+	// Retain any opened backup descriptor across action() so a hard-link alias
+	// cannot drop a process-owned POSIX F_SETLK lock mid-action, then drain it
+	// inside withDBLockPostUnlock after unlocking write-lock and before releasing
+	// the in-process lock gate to the next goroutine.
 	var deferredCloses []*os.File
-	defer func() {
+	drainDeferred := func() {
 		for _, f := range deferredCloses {
 			_ = f.Close()
 		}
-	}()
-	return filesystem.withDBLock(ctx, "write-lock", func() error {
+		deferredCloses = nil
+	}
+	defer drainDeferred()
+	return filesystem.withWriteLockPostUnlock(ctx, drainDeferred, func() error {
 		data := uuid + "\n"
 		if filesystem.instanceID != "" {
 			data += filesystem.instanceID + "\n"
