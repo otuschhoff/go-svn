@@ -222,4 +222,59 @@ func TestCreateCompressionMatrixCancelAndZeroAllocConfigBool(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("configBool allocated %.1f objects/op, want 0", allocs)
 	}
+
+	verifyMidReadMutationSkipsCaching(t)
+}
+
+func verifyMidReadMutationSkipsCaching(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	repoDir := filepath.Join(t.TempDir(), "deterministic-torn-stamp")
+	seed, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	defer testutil.Close(t, seed)
+
+	absRepo, err := filepath.Abs(repoDir)
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	cache := NewCache(DefaultCacheConfig())
+	const mutatedUUID = "77777777-6666-4555-8444-333333333333"
+	mutated := false
+	repoMetaAfterReadHook = func() {
+		if mutated {
+			return
+		}
+		mutated = true
+		if sErr := seed.SetUUID(ctx, mutatedUUID); sErr != nil {
+			t.Errorf("SetUUID inside repoMetaAfterReadHook: %v", sErr)
+		}
+	}
+	defer func() { repoMetaAfterReadHook = nil }()
+
+	opened, err := OpenWithCache(ctx, absRepo, cache)
+	if err != nil {
+		t.Fatalf("OpenWithCache during mid-read mutation: %v", err)
+	}
+	_ = opened.Close()
+	if !mutated {
+		t.Fatal("expected repoMetaAfterReadHook to fire during cold OpenWithCache")
+	}
+	if _, ok := cache.repos.get(absRepo); ok || cache.repos.entryCount() != 0 {
+		t.Fatalf("torn loadRepoMeta inserted entry into cache.repos (count=%d), want 0", cache.repos.entryCount())
+	}
+
+	// Subsequent uncontended OpenWithCache populates cache.repos with mutatedUUID.
+	repoMetaAfterReadHook = nil
+	settled, err := OpenWithCache(ctx, absRepo, cache)
+	if err != nil {
+		t.Fatalf("OpenWithCache(settled): %v", err)
+	}
+	defer testutil.Close(t, settled)
+	gotUUID, err := settled.UUID(ctx)
+	if err != nil || gotUUID != mutatedUUID || cache.repos.entryCount() != 1 {
+		t.Fatalf("settled OpenWithCache = (uuid=%q, count=%d, err=%v), want (%q, 1, nil)", gotUUID, cache.repos.entryCount(), err, mutatedUUID)
+	}
 }

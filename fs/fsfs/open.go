@@ -195,6 +195,9 @@ func readRepoMetaStamps(absolute string) (repoMetaStamps, bool) {
 	return s, true
 }
 
+//nolint:gochecknoglobals // test hook injecting a deterministic metadata mutation during loadRepoMeta
+var repoMetaAfterReadHook func()
+
 func loadRepoMeta(ctx context.Context, absolute string, cache *Cache) (cachedRepoMeta, error) {
 	if cache == nil {
 		return readRepoMetaFromDisk(absolute, repoMetaStamps{})
@@ -214,6 +217,9 @@ func loadRepoMeta(ctx context.Context, absolute string, cache *Cache) (cachedRep
 		meta, err := readRepoMetaFromDisk(absolute, before)
 		if err != nil {
 			return cachedRepoMeta{}, 0, err
+		}
+		if hook := repoMetaAfterReadHook; hook != nil {
+			hook()
 		}
 		after, afterOK := readRepoMetaStamps(absolute)
 		if !beforeOK || !afterOK || !before.matches(after) {
@@ -562,7 +568,7 @@ func writeUUIDInDBRoot(dbDir string, data []byte) error {
 		return fmt.Errorf("open repository db root: %w", err)
 	}
 	defer func() { _ = dbRoot.Close() }()
-	targetPerm, hasExplicitPerm, err := resolveUUIDTargetPerm(dbRoot)
+	targetPerm, hasExplicitPerm, readOnlyDst, err := resolveUUIDTargetPerm(dbRoot)
 	if err != nil {
 		return err
 	}
@@ -578,14 +584,29 @@ func writeUUIDInDBRoot(dbDir string, data []byte) error {
 		_ = dbRoot.Remove(tmpRel)
 		return err
 	}
-	if err = renameInRootWithRetry(dbRoot, tmpRel, "uuid"); err != nil {
+	if err = replaceStagedUUIDInRoot(dbRoot, tmpRel, targetPerm, readOnlyDst); err != nil {
 		_ = dbRoot.Remove(tmpRel)
 		return err
 	}
 	return syncOpenedDBRoot(dbRoot)
 }
 
-func resolveUUIDTargetPerm(dbRoot *os.Root) (os.FileMode, bool, error) {
+func replaceStagedUUIDInRoot(dbRoot *os.Root, tmpRel string, targetPerm os.FileMode, readOnlyDst bool) error {
+	if runtime.GOOS == "windows" && readOnlyDst {
+		if chmodErr := dbRoot.Chmod("uuid", targetPerm|0o200); chmodErr != nil {
+			return fmt.Errorf("make db/uuid writable for replacement: %w", chmodErr)
+		}
+	}
+	if err := renameInRootWithRetry(dbRoot, tmpRel, "uuid"); err != nil {
+		if runtime.GOOS == "windows" && readOnlyDst {
+			_ = dbRoot.Chmod("uuid", targetPerm)
+		}
+		return err
+	}
+	return nil
+}
+
+func resolveUUIDTargetPerm(dbRoot *os.Root) (os.FileMode, bool, bool, error) {
 	var perm os.FileMode
 	hasExplicit := false
 	if curInfo, curErr := dbRoot.Stat("current"); curErr == nil {
@@ -594,18 +615,15 @@ func resolveUUIDTargetPerm(dbRoot *os.Root) (os.FileMode, bool, error) {
 	dstInfo, statErr := dbRoot.Lstat("uuid")
 	if statErr == nil {
 		if !dstInfo.Mode().IsRegular() {
-			return 0, false, svn.NewError(svn.ErrFSCorrupt, "db/uuid is not a regular file")
+			return 0, false, false, svn.NewError(svn.ErrFSCorrupt, "db/uuid is not a regular file")
 		}
-		perm, hasExplicit = dstInfo.Mode().Perm(), true
-		if runtime.GOOS == "windows" && perm&0o200 == 0 {
-			_ = dbRoot.Chmod("uuid", perm|0o200)
-		}
-		return perm, hasExplicit, nil
+		perm = dstInfo.Mode().Perm()
+		return perm, true, perm&0o200 == 0, nil
 	}
 	if !errors.Is(statErr, os.ErrNotExist) {
-		return 0, false, fmt.Errorf("stat db/uuid: %w", statErr)
+		return 0, false, false, fmt.Errorf("stat db/uuid: %w", statErr)
 	}
-	return perm, hasExplicit, nil
+	return perm, hasExplicit, false, nil
 }
 
 func writeAndSyncTempUUID(tmp *os.File, data []byte, targetPerm os.FileMode, hasExplicitPerm bool) error {
