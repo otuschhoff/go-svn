@@ -169,7 +169,13 @@ func verifyReadOnlyBatchLocksLifecycle(t *testing.T) {
 	}
 	// Pre-close tmp so tmp.Close() inside pinLockTempBeforeClose fails before rename.
 	_ = tmp.Close()
-	pubErr := publishPinnedLockInRoot(lockRoot, tmpRel, dstRel, tmp, tmpInfo, 0o444)
+	pubErr := publishPinnedLockInRoot(lockRoot, &lockPublishState{
+		tmpRel:  tmpRel,
+		relPath: dstRel,
+		tmp:     tmp,
+		tmpInfo: tmpInfo,
+		perm:    0o444,
+	})
 	if pubErr == nil {
 		t.Fatal("expected publishPinnedLockInRoot error when writable temp handle Close fails")
 	}
@@ -178,6 +184,76 @@ func verifyReadOnlyBatchLocksLifecycle(t *testing.T) {
 	}
 	if _, stErr := lockRoot.Stat(tmpRel); !errors.Is(stErr, os.ErrNotExist) {
 		t.Fatalf("Stat(tmpRel after failed writable Close) = %v, want os.ErrNotExist", stErr)
+	}
+
+	verifyPostRenameLockRollback(t, lockRoot, dstRel)
+}
+
+func verifyPostRenameLockRollback(t *testing.T, lockRoot *os.Root, dstRel string) {
+	t.Helper()
+
+	// 1. Existing destination lock is restored if relPath is substituted before
+	// post-rename SameFile verification completes.
+	prevInfo, bak, err := prepareLockBackupInRoot(lockRoot, dstRel)
+	if err != nil {
+		t.Fatalf("prepareLockBackupInRoot(existing): %v", err)
+	}
+	tmp1, tmpRel1, err := openLockTempFileInRoot(lockRoot, filepath.Dir(dstRel), 0o600)
+	if err != nil {
+		bak.close()
+		t.Fatalf("openLockTempFileInRoot(1): %v", err)
+	}
+	tmpInfo1, err := stageLockTemp(tmp1, []byte("new-stolen-lock\n"), 0o600)
+	if err != nil {
+		bak.close()
+		t.Fatalf("stageLockTemp(1): %v", err)
+	}
+	rbErr1 := publishPinnedLockInRoot(lockRoot, &lockPublishState{
+		tmpRel:   tmpRel1,
+		relPath:  dstRel,
+		tmp:      tmp1,
+		tmpInfo:  tmpInfo1,
+		perm:     0o600,
+		prevInfo: prevInfo,
+		bak:      bak,
+		afterRename: func() {
+			_ = lockRoot.Remove(dstRel)
+			_ = lockRoot.WriteFile(dstRel, []byte("substituted-corrupt-lock\n"), 0o600)
+		},
+	})
+	if !errors.Is(rbErr1, svn.ErrFSCorrupt) {
+		t.Fatalf("publishPinnedLockInRoot(post-rename substitution with prev) = %v, want ErrFSCorrupt", rbErr1)
+	}
+	if gotDst, readErr := lockRoot.ReadFile(dstRel); readErr != nil || string(gotDst) != "existing-valid-lock\n" {
+		t.Fatalf("restored lock after post-rename substitution = (%q, %v), want \"existing-valid-lock\\n\"", gotDst, readErr)
+	}
+
+	// 2. When no destination existed beforehand, a post-rename substitution is removed.
+	const freshRel = "locks/abc/11111111111111111111111111111111"
+	tmp2, tmpRel2, err := openLockTempFileInRoot(lockRoot, filepath.Dir(freshRel), 0o600)
+	if err != nil {
+		t.Fatalf("openLockTempFileInRoot(2): %v", err)
+	}
+	tmpInfo2, err := stageLockTemp(tmp2, []byte("fresh-lock\n"), 0o600)
+	if err != nil {
+		t.Fatalf("stageLockTemp(2): %v", err)
+	}
+	rbErr2 := publishPinnedLockInRoot(lockRoot, &lockPublishState{
+		tmpRel:  tmpRel2,
+		relPath: freshRel,
+		tmp:     tmp2,
+		tmpInfo: tmpInfo2,
+		perm:    0o600,
+		afterRename: func() {
+			_ = lockRoot.Remove(freshRel)
+			_ = lockRoot.WriteFile(freshRel, []byte("substituted-fresh\n"), 0o600)
+		},
+	})
+	if !errors.Is(rbErr2, svn.ErrFSCorrupt) {
+		t.Fatalf("publishPinnedLockInRoot(post-rename substitution without prev) = %v, want ErrFSCorrupt", rbErr2)
+	}
+	if _, stErr := lockRoot.Stat(freshRel); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("Stat(freshRel after rollback) = %v, want os.ErrNotExist", stErr)
 	}
 }
 

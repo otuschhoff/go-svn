@@ -986,11 +986,66 @@ func pinLockTempBeforeClose(root *os.Root, tmpRel string, tmp *os.File, tmpInfo 
 	return pin, nil
 }
 
-func publishPinnedLockInRoot(root *os.Root, tmpRel, relPath string, tmp *os.File, tmpInfo os.FileInfo, perm os.FileMode) error {
-	const corruptMsg = "staged lock file changed during publication"
-	pin, err := pinLockTempBeforeClose(root, tmpRel, tmp, tmpInfo, perm, corruptMsg)
+func prepareLockBackupInRoot(root *os.Root, relPath string) (os.FileInfo, destBackup, error) {
+	dstInfo, statErr := root.Lstat(relPath)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return nil, destBackup{}, nil
+	}
+	if statErr != nil {
+		return nil, destBackup{}, fmt.Errorf("stat lock file %s: %w", relPath, statErr)
+	}
+	if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
+		return nil, destBackup{}, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
+	}
+	src, err := openNoFollowInRoot(root, relPath, os.O_RDONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, destBackup{}, nil
+	}
+	if errors.Is(err, svn.ErrFSCorrupt) {
+		return nil, destBackup{}, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
+	}
 	if err != nil {
-		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		return nil, destBackup{}, fmt.Errorf("open lock backup %s: %w", relPath, err)
+	}
+	srcInfo, sErr := src.Stat()
+	if sErr != nil || !srcInfo.Mode().IsRegular() || !os.SameFile(dstInfo, srcInfo) {
+		_ = src.Close()
+		return nil, destBackup{}, lockError(svn.ErrFSCorrupt, "lock file changed before replacement")
+	}
+	if runtime.GOOS != "windows" {
+		return srcInfo, destBackup{hasPrev: true, perm: srcInfo.Mode().Perm(), prevPin: src}, nil
+	}
+	data, readErr := io.ReadAll(io.LimitReader(src, maxLockFileBytes+1))
+	closeErr := src.Close()
+	if readErr != nil {
+		return nil, destBackup{}, fmt.Errorf("read lock backup %s: %w", relPath, readErr)
+	}
+	if closeErr != nil {
+		return nil, destBackup{}, fmt.Errorf("close lock backup %s: %w", relPath, closeErr)
+	}
+	if int64(len(data)) > maxLockFileBytes {
+		return nil, destBackup{}, corruptIndex("metadata file exceeds maximum size")
+	}
+	return srcInfo, destBackup{hasPrev: true, perm: srcInfo.Mode().Perm(), prevBytes: data}, nil
+}
+
+type lockPublishState struct {
+	tmpRel      string
+	relPath     string
+	tmp         *os.File
+	tmpInfo     os.FileInfo
+	perm        os.FileMode
+	prevInfo    os.FileInfo
+	bak         destBackup
+	afterRename func()
+}
+
+func publishPinnedLockInRoot(root *os.Root, st *lockPublishState) error {
+	const corruptMsg = "staged lock file changed during publication"
+	defer st.bak.close()
+	pin, err := pinLockTempBeforeClose(root, st.tmpRel, st.tmp, st.tmpInfo, st.perm, corruptMsg)
+	if err != nil {
+		cleanupStagedTempInRoot(root, st.tmpRel, st.tmpInfo)
 		return err
 	}
 	closePin := func() {
@@ -998,19 +1053,22 @@ func publishPinnedLockInRoot(root *os.Root, tmpRel, relPath string, tmp *os.File
 			_ = pin.Close()
 		}
 	}
-	if err = verifyStagedEntryInRoot(root, tmpRel, tmpInfo, corruptMsg); err != nil {
+	if err = verifyStagedEntryInRoot(root, st.tmpRel, st.tmpInfo, corruptMsg); err != nil {
 		closePin()
-		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		cleanupStagedTempInRoot(root, st.tmpRel, st.tmpInfo)
 		return err
 	}
-	if err = renameInDBRootRetry(root, tmpRel, relPath); err != nil {
+	if err = renameInDBRootRetry(root, st.tmpRel, st.relPath); err != nil {
 		closePin()
-		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		cleanupStagedTempInRoot(root, st.tmpRel, st.tmpInfo)
 		return err
 	}
-	if err = verifyStagedEntryInRoot(root, relPath, tmpInfo, corruptMsg); err != nil {
+	if st.afterRename != nil {
+		st.afterRename()
+	}
+	if err = verifyStagedEntryInRoot(root, st.relPath, st.tmpInfo, corruptMsg); err != nil {
 		closePin()
-		return err
+		return errors.Join(err, restorePinnedBackupInRoot(root, st.relPath, &st.bak, st.prevInfo, corruptMsg))
 	}
 	closePin()
 	return nil
@@ -1021,8 +1079,8 @@ func publishPinnedLockInRoot(root *os.Root, tmpRel, relPath string, tmp *os.File
 // subversion/libsvn_fs_fs/lock.c:59-75 (write_digest_file ->
 // svn_io_file_rename2(..., flush_to_disk=FALSE) + svn_io_copy_perms). It
 // creates the shard directory only on ENOENT, pins staged identity across
-// publication, and updates Windows read-only destination attributes strictly
-// through verified handles rather than pathname Root.Chmod.
+// publication, and rolls back to the verified prior destination on post-rename
+// verification failure.
 func writeLockFile(name string, values svn.Props, perm os.FileMode) error {
 	rootDir, relPath := splitLockConfinementRoot(name)
 	root, err := os.OpenRoot(rootDir)
@@ -1042,24 +1100,31 @@ func writeLockFileInRoot(root *os.Root, relPath, label string, values svn.Props,
 	if hasNonDirLockAncestorInRoot(root, relPath) {
 		return lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
 	}
-	if dstInfo, statErr := root.Lstat(relPath); statErr == nil {
-		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
-			return lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("stat lock file %s: %w", relPath, statErr)
+	prevInfo, bak, err := prepareLockBackupInRoot(root, relPath)
+	if err != nil {
+		return err
 	}
 	openMode := perm | 0o600
 	tmp, tmpRel, err := openLockTempFileInRoot(root, filepath.Dir(relPath), openMode)
 	if err != nil {
+		bak.close()
 		return err
 	}
 	tmpInfo, err := stageLockTemp(tmp, data.Bytes(), perm)
 	if err != nil {
+		bak.close()
 		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
 		return err
 	}
-	return publishPinnedLockInRoot(root, tmpRel, relPath, tmp, tmpInfo, perm)
+	return publishPinnedLockInRoot(root, &lockPublishState{
+		tmpRel:   tmpRel,
+		relPath:  relPath,
+		tmp:      tmp,
+		tmpInfo:  tmpInfo,
+		perm:     perm,
+		prevInfo: prevInfo,
+		bak:      bak,
+	})
 }
 
 func removeLockFile(name string) error {

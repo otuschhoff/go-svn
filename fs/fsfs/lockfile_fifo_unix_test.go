@@ -144,7 +144,13 @@ func TestStagedLockSymlinkSwapDoesNotReleaseActivePOSIXWriteLock(t *testing.T) {
 			_ = tmp.Close()
 			t.Fatalf("Symlink(tmpRel -> ../../write-lock): %v", symErr)
 		}
-		pubErr := publishPinnedLockInRoot(dbRoot, tmpRel, dstRel, tmp, tmpInfo, 0o444)
+		pubErr := publishPinnedLockInRoot(dbRoot, &lockPublishState{
+			tmpRel:  tmpRel,
+			relPath: dstRel,
+			tmp:     tmp,
+			tmpInfo: tmpInfo,
+			perm:    0o444,
+		})
 		if !errors.Is(pubErr, svn.ErrFSCorrupt) {
 			t.Fatalf("publishPinnedLockInRoot(swapped leaf symlink) = %v, want ErrFSCorrupt", pubErr)
 		}
