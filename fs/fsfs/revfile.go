@@ -692,9 +692,12 @@ func readBoundedFile(name string, limit int64) ([]byte, error) {
 
 func (filesystem *FS) loadPackManifest(ctx context.Context, shardText, relManifest string) ([]int64, error) {
 	key := filesystem.cachePrefix + ":" + shardText
-	return filesystem.manifests.getOrLoad(ctx, key, func(context.Context) ([]int64, int, error) {
-		manifest, _, err := filesystem.readDBRevpropBoundedWithInfo(relManifest, maxPackManifestBytes)
+	return filesystem.manifests.getOrLoad(ctx, key, func(loadCtx context.Context) ([]int64, int, error) {
+		manifest, _, err := filesystem.readDBRevpropBoundedWithInfo(loadCtx.Done(), loadCtx.Err, relManifest, maxPackManifestBytes)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, 0, err
+			}
 			if errors.Is(err, errNotRegularMetadataFile) {
 				return nil, 0, corruptIndex("pack manifest is not a regular file")
 			}
@@ -832,8 +835,11 @@ func validateLogicalIndexesReader(ctx context.Context, reader io.ReaderAt, dataS
 }
 
 func (entry p2lEntry) validate(ctx context.Context, reader io.ReaderAt, start, dataSize int64, locations map[svn.Revnum][]int64, buffer []byte) error {
-	if (entry.kind == p2lChanges) != (entry.item == 1) {
+	if (entry.kind == p2lChanges) != (entry.item == logicalChangesItem) {
 		return corruptIndex("invalid changes item type")
+	}
+	if entry.item == logicalRootNodeItem && entry.kind != p2lNodeRevision {
+		return corruptIndex("invalid root node item type")
 	}
 	if entry.offset != start {
 		return corruptIndex("P2L entries do not cover the revision data")

@@ -259,7 +259,7 @@ func TestRevpropNonRegularPermissionAndManifestDedupConformity(t *testing.T) {
 	if err = os.MkdirAll(filepath.Join(packDir, "1.0"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(filepath.Join(packDir, "manifest"), []byte("1.0\n"), 0o600); err != nil {
+	if err = os.WriteFile(filepath.Join(packDir, "manifest"), []byte("1.0\n1.0\n1.0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(filepath.Join(repoDir, "db", "min-unpacked-rev"), []byte("2\n"), 0o600); err != nil {

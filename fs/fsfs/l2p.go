@@ -19,19 +19,23 @@ type pageKey struct {
 }
 
 type l2pHeader struct {
-	info       os.FileInfo
-	generation *byte
-	footer     logicalFooter
-	first      svn.Revnum
-	pageSize   uint64
-	revisions  [][]l2pPage
+	cachePrefix string
+	info        os.FileInfo
+	generation  *byte
+	footer      logicalFooter
+	first       svn.Revnum
+	pageSize    uint64
+	revisions   [][]l2pPage
 }
 
 type l2pPage struct{ offset, size, entries int64 }
 
 func (filesystem *FS) readIndex(ctx context.Context, file *revisionFile, path string, info os.FileInfo) error {
 	if cached, ok := filesystem.headers.get(path); ok {
-		if cached.info.Size() == info.Size() && cached.info.ModTime().Equal(info.ModTime()) && os.SameFile(cached.info, info) {
+		if cached.cachePrefix == filesystem.cachePrefix &&
+			cached.info.Size() == info.Size() &&
+			cached.info.ModTime().Equal(info.ModTime()) &&
+			os.SameFile(cached.info, info) {
 			file.index = cached
 			file.pages = &filesystem.pages
 			return nil
@@ -43,9 +47,10 @@ func (filesystem *FS) readIndex(ctx context.Context, file *revisionFile, path st
 		if loadErr != nil {
 			return nil, 0, loadErr
 		}
+		loaded.cachePrefix = filesystem.cachePrefix
 		loaded.info = info
 		loaded.generation = new(byte)
-		cost := l2pHeaderBaseCost + len(path) + l2pHeaderSliceEntryCost*len(loaded.revisions)
+		cost := l2pHeaderBaseCost + len(path) + len(filesystem.cachePrefix) + l2pHeaderSliceEntryCost*len(loaded.revisions)
 		for _, pages := range loaded.revisions {
 			cost += l2pHeaderSliceEntryCost * cap(pages)
 		}

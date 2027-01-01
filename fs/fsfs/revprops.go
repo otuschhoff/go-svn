@@ -110,22 +110,56 @@ func readBoundedRegularHandle(f *os.File, info os.FileInfo, limit int64) ([]byte
 	return data, info, nil
 }
 
-func (filesystem *FS) readDBRevpropBoundedWithInfo(relPath string, limit int64) ([]byte, os.FileInfo, error) {
+func sleepRevpropRetry(done <-chan struct{}, ctxErr func() error, timer **time.Timer, delay *time.Duration) error {
+	if done == nil || ctxErr == nil {
+		time.Sleep(*delay)
+		*delay = min(2*(*delay), winMetadataMaxDelay)
+		return nil
+	}
+	if err := ctxErr(); err != nil {
+		return err
+	}
+	if *timer == nil {
+		*timer = time.NewTimer(*delay)
+	} else {
+		(*timer).Reset(*delay)
+	}
+	select {
+	case <-done:
+		return ctxErr()
+	case <-(*timer).C:
+	}
+	*delay = min(2*(*delay), winMetadataMaxDelay)
+	return nil
+}
+
+func (filesystem *FS) openDBRevpropWithRetry(done <-chan struct{}, ctxErr func() error, relPath string) (*os.File, error) {
 	dbDir := filepath.Join(filesystem.path, "db")
 	delay := time.Millisecond
-	var (
-		f   *os.File
-		err error
-	)
-	for retries := 0; ; retries++ {
-		var retry bool
-		f, retry, err = openDBRevpropOnce(dbDir, relPath, retries)
-		if !retry {
-			break
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
 		}
-		time.Sleep(delay)
-		delay = min(2*delay, winMetadataMaxDelay)
+	}()
+	for retries := 0; ; retries++ {
+		if ctxErr != nil {
+			if cErr := ctxErr(); cErr != nil {
+				return nil, cErr
+			}
+		}
+		f, retry, err := openDBRevpropOnce(dbDir, relPath, retries)
+		if !retry {
+			return f, err
+		}
+		if sleepErr := sleepRevpropRetry(done, ctxErr, &timer, &delay); sleepErr != nil {
+			return nil, sleepErr
+		}
 	}
+}
+
+func (filesystem *FS) readDBRevpropBoundedWithInfo(done <-chan struct{}, ctxErr func() error, relPath string, limit int64) ([]byte, os.FileInfo, error) {
+	f, err := filesystem.openDBRevpropWithRetry(done, ctxErr, relPath)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -160,6 +194,9 @@ func (filesystem *FS) statDBRevpropFile(relPath string) (os.FileInfo, error) {
 }
 
 func classifyLooseRevpropError(revision svn.Revnum, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return svn.Wrap(svn.ErrFSNoSuchRevision, fmt.Sprintf("%s: %s", svn.ErrFSNoSuchRevision, err), err)
 	}
@@ -173,6 +210,9 @@ func classifyLooseRevpropError(revision svn.Revnum, err error) error {
 }
 
 func classifyPackedRevpropError(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
 	if errors.Is(err, svnio.ErrFileTooLarge) {
 		return packedRevpropError("packed revprop file exceeds size limit")
 	}
@@ -182,16 +222,16 @@ func classifyPackedRevpropError(err error) error {
 	return svn.Wrap(svn.ErrFSPackedRevpropReadFailure, fmt.Sprintf("%s: %s", svn.ErrFSPackedRevpropReadFailure, err), err)
 }
 
-func (filesystem *FS) readLooseRevpropBytes(relPath string, revision svn.Revnum) ([]byte, error) {
-	raw, _, err := filesystem.readDBRevpropBoundedWithInfo(relPath, maxLooseRevpropBytes)
+func (filesystem *FS) readLooseRevpropBytes(ctx context.Context, relPath string, revision svn.Revnum) ([]byte, error) {
+	raw, _, err := filesystem.readDBRevpropBoundedWithInfo(ctx.Done(), ctx.Err, relPath, maxLooseRevpropBytes)
 	if err == nil {
 		return raw, nil
 	}
 	return nil, classifyLooseRevpropError(revision, err)
 }
 
-func (filesystem *FS) readPackedRevpropSlice(relPath string, revision svn.Revnum) (int64, [][]byte, int, error) {
-	packed, _, err := filesystem.readDBRevpropBoundedWithInfo(relPath, maxPackedRevpropFileBytes)
+func (filesystem *FS) readPackedRevpropSlice(ctx context.Context, relPath string, revision svn.Revnum) (int64, [][]byte, int, error) {
+	packed, _, err := filesystem.readDBRevpropBoundedWithInfo(ctx.Done(), ctx.Err, relPath, maxPackedRevpropFileBytes)
 	if err != nil {
 		return 0, nil, 0, classifyPackedRevpropError(err)
 	}
@@ -229,9 +269,9 @@ func (filesystem *FS) loadRevpropStateUnderLock(ctx context.Context, revision sv
 	}
 	var rawProp []byte
 	if manifest == nil {
-		rawProp, err = filesystem.readLooseRevpropBytes(relPath, revision)
+		rawProp, err = filesystem.readLooseRevpropBytes(ctx, relPath, revision)
 	} else {
-		state.start, state.values, state.index, err = filesystem.readPackedRevpropSlice(relPath, revision)
+		state.start, state.values, state.index, err = filesystem.readPackedRevpropSlice(ctx, relPath, revision)
 		if err == nil {
 			rawProp = state.values[state.index]
 		}
@@ -345,147 +385,85 @@ func resolveRevpropBasePerm(dbRoot *os.Root) os.FileMode {
 	return revpropFileMode
 }
 
-func openRevpropTempInRoot(dbRoot *os.Root, relDir string) (*os.File, string, error) {
-	prefix := filepath.Join(relDir, ".tmp-")
-	var suffix [16]byte
-	for range maxTxnTempRetries {
-		tmpRel := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
-		f, err := dbRoot.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, txnTempFileMode)
-		if err == nil {
-			return f, tmpRel, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, tmpRel, fmt.Errorf("create revprop temp file %s: %w", tmpRel, err)
-		}
-	}
-	tmpRel := prefix + randomUUID()
-	f, err := dbRoot.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, txnTempFileMode)
-	if err != nil {
-		return nil, tmpRel, fmt.Errorf("create revprop temp file %s: %w", tmpRel, err)
-	}
-	return f, tmpRel, nil
-}
-
 func replaceRevpropInRoot(dbRoot *os.Root, relPath string, data []byte, defaultPerm os.FileMode, preserveDstPerm bool) error {
 	targetPerm := defaultPerm
-	var dstPerm os.FileMode
-	readOnlyDst := false
 	if dstInfo, statErr := dbRoot.Lstat(relPath); statErr == nil {
-		if !dstInfo.Mode().IsRegular() {
+		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
 			return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("%s: revprop target %q is not a regular file", svn.ErrFSCorrupt, relPath))
 		}
-		dstPerm = dstInfo.Mode().Perm()
-		readOnlyDst = dstPerm&0o200 == 0
 		if preserveDstPerm {
-			targetPerm = dstPerm
+			targetPerm = dstInfo.Mode().Perm()
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("stat revprop target %s: %w", relPath, statErr)
 	}
-	tmp, tmpRel, err := openRevpropTempInRoot(dbRoot, filepath.Dir(relPath))
+	tmp, tmpRel, err := openTempInDBRoot(dbRoot, filepath.Dir(relPath), txnTempFileMode)
 	if err != nil {
 		return err
 	}
-	if err = writeAndSyncRevpropTemp(tmp, data, targetPerm); err != nil {
-		_ = dbRoot.Remove(tmpRel)
+	tmpInfo, err := stageRevpropTemp(tmp, data, targetPerm)
+	if err != nil {
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return err
 	}
-	if err = replaceStagedRevpropInRoot(dbRoot, tmpRel, relPath, dstPerm, readOnlyDst); err != nil {
-		_ = dbRoot.Remove(tmpRel)
-		return err
-	}
-	return nil
+	return publishPinnedRevpropInRoot(dbRoot, tmpRel, relPath, tmp, tmpInfo, targetPerm)
 }
 
-func replaceStagedRevpropInRoot(dbRoot *os.Root, tmpRel, relPath string, dstPerm os.FileMode, readOnlyDst bool) error {
-	if runtime.GOOS == "windows" && readOnlyDst {
-		if chmodErr := dbRoot.Chmod(relPath, dstPerm|0o200); chmodErr != nil {
-			return fmt.Errorf("make revprop %s writable for replacement: %w", relPath, chmodErr)
-		}
-	}
-	if err := renameRevpropInRootWithRetry(dbRoot, tmpRel, relPath); err != nil {
-		if runtime.GOOS == "windows" && readOnlyDst {
-			_ = dbRoot.Chmod(relPath, dstPerm)
-		}
-		return err
-	}
-	return nil
-}
-
-func writeAndSyncRevpropTemp(tmp *os.File, data []byte, perm os.FileMode) error {
-	_, err := tmp.Write(data)
+func stageRevpropTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileInfo, error) {
+	tmpInfo, err := tmp.Stat()
 	if err == nil {
+		_, err = tmp.Write(data)
+	}
+	if err == nil && runtime.GOOS != "windows" {
 		err = tmp.Chmod(perm)
 	}
 	if err == nil {
 		err = syncFile(tmp)
 	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
 	if err != nil {
-		return fmt.Errorf("write revprop temp file: %w", err)
+		_ = tmp.Close()
+		return tmpInfo, fmt.Errorf("write revprop temp file: %w", err)
+	}
+	return tmpInfo, nil
+}
+
+func publishPinnedRevpropInRoot(dbRoot *os.Root, tmpRel, relPath string, tmp *os.File, tmpInfo os.FileInfo, perm os.FileMode) error {
+	const corruptMsg = "staged revprop file changed during publication"
+	pin, err := preparePinnedForRename(dbRoot, tmpRel, tmp, tmpInfo, corruptMsg)
+	if err != nil {
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
+	}
+	if err = verifyStagedEntryInRoot(dbRoot, tmpRel, tmpInfo, corruptMsg); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
+	}
+	if err = renameInDBRootRetry(dbRoot, tmpRel, relPath); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
+	}
+	if err = verifyStagedEntryInRoot(dbRoot, relPath, tmpInfo, corruptMsg); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
+	}
+	closeErr := pin.Close()
+	if closeErr == nil && runtime.GOOS == "windows" && perm&0o200 == 0 {
+		_, closeErr = setWindowsReadOnlyInRoot(dbRoot, relPath, tmpInfo, true)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("finalize revprop %s: %w", relPath, closeErr)
 	}
 	return nil
-}
-
-func renameRevpropInRootWithRetry(dbRoot *os.Root, srcRel, dstRel string) error {
-	delay := time.Millisecond
-	for retries := 0; ; retries++ {
-		err := dbRoot.Rename(srcRel, dstRel)
-		if err == nil {
-			return nil
-		}
-		if !shouldRetryConfinedOpen(err, retries) {
-			return fmt.Errorf("replace revprop %s: %w", dstRel, err)
-		}
-		time.Sleep(delay)
-		delay = min(2*delay, winMetadataMaxDelay)
-	}
-}
-
-func syncRevpropDirInRoot(dbRoot *os.Root, relDir string) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	dirFile, err := dbRoot.OpenFile(relDir, os.O_RDONLY|openRevFileFlags, 0)
-	if err != nil {
-		return fmt.Errorf("open revprop directory %s for sync: %w", relDir, err)
-	}
-	info, statErr := dirFile.Stat()
-	if statErr != nil {
-		_ = dirFile.Close()
-		return fmt.Errorf("stat revprop directory %s for sync: %w", relDir, statErr)
-	}
-	if !info.IsDir() {
-		_ = dirFile.Close()
-		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("%s: revprop directory %q is not a directory", svn.ErrFSCorrupt, relDir))
-	}
-	syncErr := syncFile(dirFile)
-	closeErr := dirFile.Close()
-	return errors.Join(syncErr, closeErr)
 }
 
 func writeRevpropFileAtomicInRoot(dbRoot *os.Root, relPath string, data []byte, defaultPerm os.FileMode) error {
 	if err := replaceRevpropInRoot(dbRoot, relPath, data, defaultPerm, true); err != nil {
 		return err
 	}
-	return syncRevpropDirInRoot(dbRoot, filepath.Dir(relPath))
-}
-
-func removeRevpropInRootIfExists(dbRoot *os.Root, relPath string) error {
-	err := dbRoot.Remove(relPath)
-	if err != nil && runtime.GOOS == "windows" && !errors.Is(err, os.ErrNotExist) {
-		_ = dbRoot.Chmod(relPath, txnTempFileMode)
-		err = dbRoot.Remove(relPath)
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("remove %s: %w", relPath, err)
-	}
-	return nil
+	return syncDirInDBRoot(dbRoot, filepath.Dir(relPath))
 }
 
 func (filesystem *FS) revpropManifestCacheKey(shardStr string) string {
@@ -527,11 +505,15 @@ func (filesystem *FS) revpropRelPathResolved(ctx context.Context, revision svn.R
 		return filepath.Join("revprops", shardStr, strconv.FormatInt(int64(revision), 10)), nil, nil
 	}
 	packRelDir := filepath.Join("revprops", shardStr+".pack")
-	files, err := filesystem.loadRevpropManifest(ctx, shardStr, packRelDir, forceDisk)
+	firstPacked := max(shard*filesystem.format.ShardSize, 1)
+	expectedEntries := (shard+1)*filesystem.format.ShardSize - firstPacked
+	if expectedEntries <= 0 || expectedEntries > int64(math.MaxInt) {
+		return "", nil, svn.ErrFSCorruptRevpropManifest
+	}
+	files, err := filesystem.loadRevpropManifest(ctx, shardStr, packRelDir, int(expectedEntries), forceDisk)
 	if err != nil {
 		return "", nil, err
 	}
-	firstPacked := max(shard*filesystem.format.ShardSize, 1)
 	index := int64(revision) - firstPacked
 	if index < 0 || index >= int64(len(files)) {
 		return "", nil, svn.NewError(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: revision %d is missing", svn.ErrFSCorruptRevpropManifest, revision))
@@ -539,10 +521,10 @@ func (filesystem *FS) revpropRelPathResolved(ctx context.Context, revision svn.R
 	return filepath.Join(packRelDir, files[index]), files, nil
 }
 
-func (filesystem *FS) loadRevpropManifest(ctx context.Context, shardStr, packRelDir string, forceDisk bool) ([]string, error) {
+func (filesystem *FS) loadRevpropManifest(ctx context.Context, shardStr, packRelDir string, expectedCount int, forceDisk bool) ([]string, error) {
 	relManifest := filepath.Join(packRelDir, "manifest")
 	if forceDisk || filesystem.Cache == nil || filesystem.revpropManifests.budget <= 0 {
-		files, _, _, err := filesystem.readRevpropManifestInDB(relManifest)
+		files, _, _, err := filesystem.readRevpropManifestInDB(ctx, relManifest, expectedCount)
 		return files, err
 	}
 	info, statErr := filesystem.statDBRevpropFile(relManifest)
@@ -554,13 +536,13 @@ func (filesystem *FS) loadRevpropManifest(ctx context.Context, shardStr, packRel
 	}
 	cacheKey := filesystem.revpropManifestCacheKey(shardStr)
 	if cached, ok := filesystem.revpropManifests.get(cacheKey); ok {
-		if cached.matches(info) {
+		if cached.matches(info) && (expectedCount <= 0 || len(cached.files) == expectedCount) {
 			return cached.files, nil
 		}
 		filesystem.revpropManifests.remove(cacheKey)
 	}
-	loaded, err := filesystem.revpropManifests.getOrLoad(ctx, cacheKey, func(context.Context) (cachedRevpropManifest, int, error) {
-		files, fdInfo, byteCost, readErr := filesystem.readRevpropManifestInDB(relManifest)
+	loaded, err := filesystem.revpropManifests.getOrLoad(ctx, cacheKey, func(loadCtx context.Context) (cachedRevpropManifest, int, error) {
+		files, fdInfo, byteCost, readErr := filesystem.readRevpropManifestInDB(loadCtx, relManifest, expectedCount)
 		if readErr != nil {
 			return cachedRevpropManifest{}, 0, readErr
 		}
@@ -579,24 +561,40 @@ func validRevpropManifestEntryBytes(field []byte) bool {
 	if dot <= 0 || dot >= len(field)-1 || bytes.IndexByte(field[dot+1:], '.') >= 0 {
 		return false
 	}
-	_, firstOK := parseNonNegInt64(field[:dot])
+	firstRev, firstOK := parseNonNegInt64(field[:dot])
 	_, tagOK := parseNonNegInt64(field[dot+1:])
-	return firstOK && tagOK
+	// Revision 0 is never packed in FSFS (revprops.c:325), so pack start >= 1.
+	return firstOK && firstRev >= 1 && tagOK
 }
 
-func parseRevpropManifestBytes(manifest []byte) ([]string, int, error) {
-	initCap := min(bytes.Count(manifest, []byte{'\n'})+1, maxRevpropPackInitialCap)
+// parseRevpropManifestBytes parses db/revprops/<shard>.pack/manifest per Apache
+// Subversion 1.15.0 libsvn_fs_fs/revprops.c:read_pack_manifest: each entry must
+// occupy its own newline-terminated "<first_rev>.<tag>" line (first_rev >= 1),
+// and when expectedCount > 0 the manifest must contain exactly expectedCount
+// entries (ShardSize-1 for shard 0, ShardSize for shards > 0).
+func parseRevpropManifestBytes(manifest []byte, expectedCount int) ([]string, int, error) {
+	if len(manifest) == 0 || bytes.IndexByte(manifest, 0) >= 0 {
+		return nil, 0, svn.ErrFSCorruptRevpropManifest
+	}
+	initCap := min(bytes.Count(manifest, []byte{'\n'}), maxRevpropPackInitialCap)
+	if expectedCount > 0 && expectedCount < initCap {
+		initCap = expectedCount
+	}
 	files := make([]string, 0, initCap)
 	var (
 		prevEntry string
 		byteCost  int
 	)
-	for rest := manifest; ; {
-		field, after := nextASCIIField(rest)
-		if len(field) == 0 {
-			break
+	for rest := manifest; len(rest) > 0; {
+		rawLine, after, hasNL := bytes.Cut(rest, []byte{'\n'})
+		if !hasNL {
+			return nil, 0, svn.ErrFSCorruptRevpropManifest
 		}
 		rest = after
+		field := bytes.TrimSuffix(rawLine, []byte{'\r'})
+		if expectedCount > 0 && len(files) >= expectedCount {
+			return nil, 0, svn.ErrFSCorruptRevpropManifest
+		}
 		if !validRevpropManifestEntryBytes(field) {
 			return nil, 0, svn.ErrFSCorruptRevpropManifest
 		}
@@ -608,18 +606,24 @@ func parseRevpropManifestBytes(manifest []byte) ([]string, int, error) {
 		}
 		files = append(files, entry)
 	}
+	if expectedCount > 0 && len(files) != expectedCount {
+		return nil, 0, svn.ErrFSCorruptRevpropManifest
+	}
 	return files, byteCost, nil
 }
 
-func (filesystem *FS) readRevpropManifestInDB(relManifest string) ([]string, os.FileInfo, int, error) {
-	manifest, info, err := filesystem.readDBRevpropBoundedWithInfo(relManifest, maxPackManifestBytes)
+func (filesystem *FS) readRevpropManifestInDB(ctx context.Context, relManifest string, expectedCount int) ([]string, os.FileInfo, int, error) {
+	manifest, info, err := filesystem.readDBRevpropBoundedWithInfo(ctx.Done(), ctx.Err, relManifest, maxPackManifestBytes)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, 0, err
+		}
 		if errors.Is(err, errNotRegularMetadataFile) {
 			return nil, nil, 0, svn.NewError(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: invalid revprop manifest file", svn.ErrFSCorruptRevpropManifest))
 		}
 		return nil, nil, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, err), err)
 	}
-	files, byteCost, err := parseRevpropManifestBytes(manifest)
+	files, byteCost, err := parseRevpropManifestBytes(manifest, expectedCount)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -638,7 +642,7 @@ func readRevpropManifestFromDisk(manifestPath string) ([]string, os.FileInfo, in
 	if err != nil {
 		return nil, nil, 0, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, err), err)
 	}
-	files, byteCost, err := parseRevpropManifestBytes(manifest)
+	files, byteCost, err := parseRevpropManifestBytes(manifest, 0)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -714,7 +718,7 @@ func formatRevpropManifestBytes(manifest []string) []byte {
 
 func cleanupSplitRevpropPacksInRoot(dbRoot *os.Root, relPaths []string) {
 	for _, p := range relPaths {
-		_ = removeRevpropInRootIfExists(dbRoot, p)
+		_ = removeInDBRootIfExists(dbRoot, p)
 	}
 }
 
@@ -762,7 +766,7 @@ func stageSplitRevpropChunksInRoot(
 			return nil, err
 		}
 		created = append(created, splitRel)
-		if err = syncRevpropDirInRoot(dbRoot, relDir); err != nil {
+		if err = syncDirInDBRoot(dbRoot, relDir); err != nil {
 			return nil, err
 		}
 		for i := from; i < end; i++ {
@@ -826,10 +830,10 @@ func (filesystem *FS) writeRevpropPackInRoot(
 	}
 	// Once manifest has been atomically renamed, new split packs are live and
 	// must never be deleted even if syncing the parent directory fails.
-	if err := syncRevpropDirInRoot(dbRoot, relDir); err != nil {
+	if err := syncDirInDBRoot(dbRoot, relDir); err != nil {
 		return err
 	}
-	return removeRevpropInRootIfExists(dbRoot, relName)
+	return removeInDBRootIfExists(dbRoot, relName)
 }
 
 // A split may replace only the contiguous run of manifest entries for the old pack.
@@ -1040,7 +1044,7 @@ func (filesystem *FS) revisionPropData(ctx context.Context, revision svn.Revnum)
 		if manifest != nil {
 			retries, limit = packedRevpropReadRetries, maxPackedRevpropFileBytes
 		}
-		data, _, err := filesystem.readDBRevpropBoundedWithInfo(relPath, limit)
+		data, _, err := filesystem.readDBRevpropBoundedWithInfo(ctx.Done(), ctx.Err, relPath, limit)
 		if errors.Is(err, os.ErrNotExist) && attempt < retries {
 			continue
 		}
