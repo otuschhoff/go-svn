@@ -171,25 +171,32 @@ func statFileStamp(root *os.Root, rel string) (fileStamp, error) {
 }
 
 func readRepoMetaStamps(absolute string) (repoMetaStamps, bool) {
-	root, err := os.OpenRoot(absolute)
+	repoRoot, err := os.OpenRoot(absolute)
 	if err != nil {
 		return repoMetaStamps{}, false
 	}
-	defer func() { _ = root.Close() }()
+	defer func() { _ = repoRoot.Close() }()
 	var s repoMetaStamps
-	if s.repoFormat, err = statFileStamp(root, "format"); err != nil || !s.repoFormat.exists {
+	if s.repoFormat, err = statFileStamp(repoRoot, "format"); err != nil || !s.repoFormat.exists {
 		return repoMetaStamps{}, false
 	}
-	if s.fsType, err = statFileStamp(root, "db/fs-type"); err != nil || !s.fsType.exists {
+	// Open <repo>/db as its own root so administrator-provisioned <repo>/db
+	// symlinks cache cleanly in Cache.repos while confining entries beneath db/.
+	dbRoot, err := os.OpenRoot(filepath.Join(absolute, "db"))
+	if err != nil {
 		return repoMetaStamps{}, false
 	}
-	if s.dbFormat, err = statFileStamp(root, "db/format"); err != nil {
+	defer func() { _ = dbRoot.Close() }()
+	if s.fsType, err = statFileStamp(dbRoot, "fs-type"); err != nil || !s.fsType.exists {
 		return repoMetaStamps{}, false
 	}
-	if s.fsfsConf, err = statFileStamp(root, "db/fsfs.conf"); err != nil {
+	if s.dbFormat, err = statFileStamp(dbRoot, "format"); err != nil {
 		return repoMetaStamps{}, false
 	}
-	if s.uuid, err = statFileStamp(root, "db/uuid"); err != nil || !s.uuid.exists {
+	if s.fsfsConf, err = statFileStamp(dbRoot, "fsfs.conf"); err != nil {
+		return repoMetaStamps{}, false
+	}
+	if s.uuid, err = statFileStamp(dbRoot, "uuid"); err != nil || !s.uuid.exists {
 		return repoMetaStamps{}, false
 	}
 	return s, true
@@ -572,7 +579,7 @@ func writeUUIDInDBRoot(ctx context.Context, dbDir string, data []byte) error {
 		return fmt.Errorf("open repository db root: %w", err)
 	}
 	defer func() { _ = dbRoot.Close() }()
-	targetPerm, hasExplicitPerm, readOnlyDst, err := resolveUUIDTargetPerm(dbRoot)
+	targetPerm, hasExplicitPerm, err := resolveUUIDTargetPerm(dbRoot)
 	if err != nil {
 		return err
 	}
@@ -584,33 +591,18 @@ func writeUUIDInDBRoot(ctx context.Context, dbDir string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err = writeAndSyncTempUUID(tmp, data, targetPerm, hasExplicitPerm); err != nil {
-		_ = dbRoot.Remove(tmpRel)
+	tmpInfo, err := stageUUIDTemp(tmp, data, targetPerm, hasExplicitPerm)
+	if err != nil {
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return err
 	}
-	if err = replaceStagedUUIDInRoot(ctx, dbRoot, tmpRel, targetPerm, readOnlyDst); err != nil {
-		_ = dbRoot.Remove(tmpRel)
+	if err = publishPinnedUUIDInRoot(ctx, dbRoot, tmpRel, tmp, tmpInfo, targetPerm, hasExplicitPerm); err != nil {
 		return err
 	}
-	return syncOpenedDBRoot(dbRoot)
+	return syncDirInDBRoot(dbRoot, ".")
 }
 
-func replaceStagedUUIDInRoot(ctx context.Context, dbRoot *os.Root, tmpRel string, targetPerm os.FileMode, readOnlyDst bool) error {
-	if runtime.GOOS == "windows" && readOnlyDst {
-		if chmodErr := dbRoot.Chmod("uuid", targetPerm|0o200); chmodErr != nil {
-			return fmt.Errorf("make db/uuid writable for replacement: %w", chmodErr)
-		}
-	}
-	if err := renameInRootWithRetry(ctx, dbRoot, tmpRel, "uuid"); err != nil {
-		if runtime.GOOS == "windows" && readOnlyDst {
-			_ = dbRoot.Chmod("uuid", targetPerm)
-		}
-		return err
-	}
-	return nil
-}
-
-func resolveUUIDTargetPerm(dbRoot *os.Root) (os.FileMode, bool, bool, error) {
+func resolveUUIDTargetPerm(dbRoot *os.Root) (os.FileMode, bool, error) {
 	var perm os.FileMode
 	hasExplicit := false
 	if curInfo, curErr := dbRoot.Stat("current"); curErr == nil {
@@ -618,36 +610,108 @@ func resolveUUIDTargetPerm(dbRoot *os.Root) (os.FileMode, bool, bool, error) {
 	}
 	dstInfo, statErr := dbRoot.Lstat("uuid")
 	if statErr == nil {
-		if !dstInfo.Mode().IsRegular() {
-			return 0, false, false, svn.NewError(svn.ErrFSCorrupt, "db/uuid is not a regular file")
+		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
+			return 0, false, svn.NewError(svn.ErrFSCorrupt, "db/uuid is not a regular file")
 		}
-		perm = dstInfo.Mode().Perm()
-		return perm, true, perm&0o200 == 0, nil
+		return dstInfo.Mode().Perm(), true, nil
 	}
 	if !errors.Is(statErr, os.ErrNotExist) {
-		return 0, false, false, fmt.Errorf("stat db/uuid: %w", statErr)
+		return 0, false, fmt.Errorf("stat db/uuid: %w", statErr)
 	}
-	return perm, hasExplicit, false, nil
+	return perm, hasExplicit, nil
 }
 
-func writeAndSyncTempUUID(tmp *os.File, data []byte, targetPerm os.FileMode, hasExplicitPerm bool) error {
-	_, err := tmp.Write(data)
-	if err == nil && hasExplicitPerm {
+func stageUUIDTemp(tmp *os.File, data []byte, targetPerm os.FileMode, hasExplicitPerm bool) (os.FileInfo, error) {
+	tmpInfo, err := tmp.Stat()
+	if err == nil {
+		_, err = tmp.Write(data)
+	}
+	if err == nil && hasExplicitPerm && runtime.GOOS != "windows" {
 		err = tmp.Chmod(targetPerm)
 	}
 	if err == nil {
 		err = syncFile(tmp)
 	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
 	if err != nil {
-		return fmt.Errorf("write db/uuid temp file: %w", err)
+		_ = tmp.Close()
+		return tmpInfo, fmt.Errorf("write db/uuid temp file: %w", err)
+	}
+	return tmpInfo, nil
+}
+
+func publishPinnedUUIDInRoot(
+	ctx context.Context,
+	dbRoot *os.Root,
+	tmpRel string,
+	tmp *os.File,
+	tmpInfo os.FileInfo,
+	targetPerm os.FileMode,
+	hasExplicitPerm bool,
+) error {
+	const corruptMsg = "staged db/uuid changed during publication"
+	pin, err := preparePinnedForRename(dbRoot, tmpRel, tmp, tmpInfo, corruptMsg)
+	if err != nil {
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
+	}
+	if err = verifyStagedEntryInRoot(dbRoot, tmpRel, tmpInfo, corruptMsg); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
+	}
+	if err = renameInRootWithRetry(ctx, dbRoot, tmpRel, "uuid"); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
+	}
+	if err = verifyStagedEntryInRoot(dbRoot, "uuid", tmpInfo, corruptMsg); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
+	}
+	closeErr := pin.Close()
+	if closeErr == nil && runtime.GOOS == "windows" && hasExplicitPerm && targetPerm&0o200 == 0 {
+		_, closeErr = setWindowsReadOnlyInRoot(dbRoot, "uuid", tmpInfo, true)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("finalize db/uuid: %w", closeErr)
 	}
 	return nil
 }
 
-func renameInRootWithRetry(ctx context.Context, dbRoot *os.Root, srcRel, dstRel string) error {
+func tryRenameOnceInRoot(dbRoot *os.Root, srcRel, dstRel string, dstInfo os.FileInfo, clearedRO *bool) (error, error) {
+	err := dbRoot.Rename(srcRel, dstRel)
+	if err == nil {
+		return nil, nil
+	}
+	if dstInfo == nil || dstInfo.Mode().Perm()&0o200 != 0 || *clearedRO {
+		return fmt.Errorf("replace %s: %w", dstRel, err), nil
+	}
+	changed, attrErr := setWindowsReadOnlyInRoot(dbRoot, dstRel, dstInfo, false)
+	if attrErr != nil {
+		return nil, attrErr
+	}
+	if !changed {
+		return fmt.Errorf("replace %s: %w", dstRel, err), nil
+	}
+	*clearedRO = true
+	if err = dbRoot.Rename(srcRel, dstRel); err != nil {
+		return fmt.Errorf("replace %s: %w", dstRel, err), nil
+	}
+	return nil, nil
+}
+
+func renameInRootWithRetry(ctx context.Context, dbRoot *os.Root, srcRel, dstRel string) (retErr error) {
+	dstInfo, prepErr := inspectWindowsRenameDstInRoot(dbRoot, dstRel)
+	if prepErr != nil {
+		return prepErr
+	}
+	clearedRO := false
+	defer func() {
+		if clearedRO && retErr != nil {
+			_, _ = setWindowsReadOnlyInRoot(dbRoot, dstRel, dstInfo, true)
+		}
+	}()
 	delay := time.Millisecond
 	var timer *time.Timer
 	defer func() {
@@ -659,12 +723,12 @@ func renameInRootWithRetry(ctx context.Context, dbRoot *os.Root, srcRel, dstRel 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := dbRoot.Rename(srcRel, dstRel)
-		if err == nil {
-			return nil
+		err, attrErr := tryRenameOnceInRoot(dbRoot, srcRel, dstRel, dstInfo, &clearedRO)
+		if attrErr != nil {
+			return attrErr
 		}
-		if !shouldRetryConfinedOpen(err, retries) {
-			return fmt.Errorf("replace %s: %w", dstRel, err)
+		if err == nil || !shouldRetryConfinedOpen(err, retries) {
+			return err
 		}
 		if timer == nil {
 			timer = time.NewTimer(delay)
@@ -678,28 +742,6 @@ func renameInRootWithRetry(ctx context.Context, dbRoot *os.Root, srcRel, dstRel 
 		}
 		delay = min(2*delay, winMetadataMaxDelay)
 	}
-}
-
-func syncOpenedDBRoot(dbRoot *os.Root) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	dirFile, err := dbRoot.OpenFile(".", os.O_RDONLY|openRevFileFlags, 0)
-	if err != nil {
-		return fmt.Errorf("open db directory for sync: %w", err)
-	}
-	info, statErr := dirFile.Stat()
-	if statErr != nil {
-		_ = dirFile.Close()
-		return fmt.Errorf("stat db directory for sync: %w", statErr)
-	}
-	if !info.IsDir() {
-		_ = dirFile.Close()
-		return svn.NewError(svn.ErrFSCorrupt, "db root is not a directory")
-	}
-	syncErr := syncFile(dirFile)
-	closeErr := dirFile.Close()
-	return errors.Join(syncErr, closeErr)
 }
 
 // YoungestRevision reads the most recently published revision number.

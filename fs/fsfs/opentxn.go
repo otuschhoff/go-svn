@@ -450,7 +450,7 @@ func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 		n.properties = make(svn.Props)
 	}
 	if r.Properties != nil && !r.Properties.Revision.IsValid() {
-		rawProps, err := t.readTxnFile("read transaction node properties", t.nodeRelative(n)+".props", maxTxnNodeFileBytes)
+		rawProps, err := t.readTxnFile("read transaction node properties", t.nodeRelative(n)+".props", t.nodePropsByteLimit())
 		if err != nil {
 			return err
 		}

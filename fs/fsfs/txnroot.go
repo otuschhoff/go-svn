@@ -514,10 +514,19 @@ func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, 
 		if err := node.loadProperties(ctx); err != nil {
 			return err
 		}
+		prevVal, hadPrev := node.properties[name]
 		if value == nil {
 			delete(node.properties, name)
 		} else {
 			node.properties[name] = bytes.Clone(value)
+		}
+		if serializedPropsBytes(node.properties) > root.transaction.nodePropsByteLimit() {
+			if hadPrev {
+				node.properties[name] = prevVal
+			} else {
+				delete(node.properties, name)
+			}
+			return svn.NewError(svn.ErrIncorrectParams, "node properties exceed maximum size")
 		}
 		node.propsModified = true
 		return root.persist(ctx, ancestors, node, fsapi.ChangeModify, false, name)
@@ -531,7 +540,19 @@ func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.R
 	}
 	ctx = nonNilContext(ctx)
 	t := root.transaction
-	return root.transaction.withLock(ctx, func() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return root.applyTextLocked(ctx, nodePath, reader)
+}
+
+func (root *TxnRoot) applyTextLocked(ctx context.Context, nodePath string, reader io.Reader) error {
+	t := root.transaction
+	return t.filesystem.withRepoLock(ctx, t.protoRelative()+"-lock", true, func() error {
+		if t.legacyChanges != nil {
+			if _, err := t.statChanges(); err != nil {
+				return err
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -676,13 +697,10 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	}
 	h.target = targetRel
 	h.targetFile = targetFile
-	if t.deltaBases == nil {
-		t.deltaBases = make(map[*os.File]struct{})
+	if t.deltaHandlers == nil {
+		t.deltaHandlers = make(map[*txnWindowHandler]struct{})
 	}
-	if base != nil {
-		t.deltaBases[base] = struct{}{}
-	}
-	t.deltaBases[targetFile] = struct{}{}
+	t.deltaHandlers[h] = struct{}{}
 	ready = true
 	return h, nil
 }
@@ -695,6 +713,12 @@ type deltaBaseStageWriter struct {
 
 func (w *deltaBaseStageWriter) Write(p []byte) (int, error) {
 	n, err := w.file.Write(p)
+	if n < 0 || n > len(p) {
+		return 0, errors.New("fsfs: delta base stage writer returned invalid byte count")
+	}
+	if w.count > math.MaxInt64-int64(n) {
+		return n, svn.NewError(svn.ErrFSCorrupt, "staged delta base size overflow")
+	}
 	w.count += int64(n)
 	if n > 0 && w.hash != nil {
 		_, _ = w.hash.Write(p[:n])
@@ -757,18 +781,16 @@ type txnWindowHandler struct {
 	baseRel          string
 	target, path     string
 	size             int64
+	writtenBytes     int64
 	lastSourceOffset int64
 	lastSourceLen    int
 	hasView          bool
 	closed           bool
+	filesClosed      bool
 }
 
-func (h *txnWindowHandler) cleanup(err error) error {
-	t := h.root.transaction
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	delete(t.deltaBases, h.base)
-	delete(t.deltaBases, h.targetFile)
+func (h *txnWindowHandler) cleanupLocked(err error) error {
+	delete(h.root.transaction.deltaHandlers, h)
 	return h.removeFiles(err)
 }
 
@@ -778,13 +800,16 @@ func (h *txnWindowHandler) removeFiles(err error) error {
 	h.sourceBuf = nil
 	releaseDeltaWindowBuf(h.targetBuf)
 	h.targetBuf = nil
+	if h.filesClosed {
+		return err
+	}
+	h.filesClosed = true
 	var closeErr, targetCloseErr, baseErr, targetErr error
 	t := h.root.transaction
 	if h.base != nil {
 		if cErr := h.base.Close(); cErr != nil {
 			closeErr = fmt.Errorf("close delta source: %w", cErr)
 		}
-		h.base = nil
 	}
 	if h.baseRel != "" {
 		baseErr = t.removeTxnStageTempInDB(h.baseRel)
@@ -794,7 +819,6 @@ func (h *txnWindowHandler) removeFiles(err error) error {
 		if cErr := h.targetFile.Close(); cErr != nil {
 			targetCloseErr = fmt.Errorf("close delta target: %w", cErr)
 		}
-		h.targetFile = nil
 	}
 	if h.target != "" {
 		targetErr = t.removeTxnStageTempInDB(h.target)
@@ -812,18 +836,21 @@ var (
 )
 
 func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
-	if h == nil || h.root == nil {
+	if h == nil || !h.root.valid() {
 		return svn.ErrIncorrectParams
 	}
 	if w == nil {
 		return h.Close()
 	}
+	t := h.root.transaction
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if h.closed {
 		return errDeltaClosed
 	}
 	defer func() {
 		if err != nil {
-			err = h.cleanup(err)
+			err = h.cleanupLocked(err)
 		}
 	}()
 	if err = h.ctx.Err(); err != nil {
@@ -845,6 +872,10 @@ func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
 		return err
 	}
 	h.targetBuf = data
+	if h.writtenBytes > math.MaxInt64-int64(len(data)) {
+		return svn.NewError(svn.ErrFSCorrupt, "delta target size overflow")
+	}
+	h.writtenBytes += int64(len(data))
 	if _, err = h.targetFile.Write(data); err != nil {
 		return fmt.Errorf("write delta target: %w", err)
 	}
@@ -889,17 +920,20 @@ func (h *txnWindowHandler) loadSourceWindow(offset int64, length int) ([]byte, e
 }
 
 func (h *txnWindowHandler) Close() (err error) {
-	if h == nil || h.root == nil {
+	if h == nil || !h.root.valid() {
 		return svn.ErrIncorrectParams
 	}
+	t := h.root.transaction
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if h.closed {
 		return errDeltaAlreadyClosed
 	}
-	defer func() { err = h.cleanup(err) }()
+	defer func() { err = h.cleanupLocked(err) }()
 	if _, err = h.targetFile.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("seek delta target: %w", err)
 	}
-	return h.root.ApplyText(h.ctx, h.path, h.targetFile)
+	return h.root.applyTextLocked(h.ctx, h.path, h.targetFile)
 }
 
 // findNodeNoStat resolves an already-canonical path inside a locked commit

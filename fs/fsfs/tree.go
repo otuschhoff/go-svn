@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -748,40 +749,51 @@ func (filesystem *FS) persistNodeOriginLocked(ctx context.Context, shardPath, ca
 	return err
 }
 
-func openOriginTempInRoot(dbRoot *os.Root, originsName string, mode os.FileMode) (*os.File, string, error) {
-	prefix := filepath.Join(originsName, ".tmp-")
-	var suffix [16]byte
-	for range maxTxnTempRetries {
-		tmpRel := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
-		f, err := dbRoot.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
-		if err == nil {
-			return f, tmpRel, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, tmpRel, fmt.Errorf("create node-origins temp file %s: %w", tmpRel, err)
-		}
+func stageNodeOriginTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileInfo, error) {
+	tmpInfo, err := tmp.Stat()
+	if err == nil {
+		_, err = tmp.Write(data)
 	}
-	tmpRel := prefix + randomUUID()
-	f, err := dbRoot.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err == nil && perm != 0 && runtime.GOOS != "windows" {
+		err = tmp.Chmod(perm)
+	}
 	if err != nil {
-		return nil, tmpRel, fmt.Errorf("create node-origins temp file %s: %w", tmpRel, err)
+		_ = tmp.Close()
+		return tmpInfo, fmt.Errorf("write node-origins temp file: %w", err)
 	}
-	return f, tmpRel, nil
+	return tmpInfo, nil
 }
 
-func renameOriginInRootWithRetry(dbRoot *os.Root, tmpRel, relShard string) error {
-	delay := time.Millisecond
-	for retries := 0; ; retries++ {
-		err := dbRoot.Rename(tmpRel, relShard)
-		if err == nil {
-			return nil
-		}
-		if !shouldRetryConfinedOpen(err, retries) {
-			return fmt.Errorf("publish node-origins %s: %w", relShard, err)
-		}
-		time.Sleep(delay)
-		delay = min(2*delay, winMetadataMaxDelay)
+func publishPinnedNodeOriginInRoot(dbRoot *os.Root, tmpRel, relShard string, tmp *os.File, tmpInfo os.FileInfo, perm os.FileMode) error {
+	const corruptMsg = "staged node-origins file changed during publication"
+	pin, err := preparePinnedForRename(dbRoot, tmpRel, tmp, tmpInfo, corruptMsg)
+	if err != nil {
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
 	}
+	if err = verifyStagedEntryInRoot(dbRoot, tmpRel, tmpInfo, corruptMsg); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
+	}
+	if err = renameInDBRootRetry(dbRoot, tmpRel, relShard); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
+	}
+	if err = verifyStagedEntryInRoot(dbRoot, relShard, tmpInfo, corruptMsg); err != nil {
+		_ = pin.Close()
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
+	}
+	closeErr := pin.Close()
+	if closeErr == nil && runtime.GOOS == "windows" && perm != 0 && perm&0o200 == 0 {
+		_, closeErr = setWindowsReadOnlyInRoot(dbRoot, relShard, tmpInfo, true)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("finalize node-origins %s: %w", relShard, closeErr)
+	}
+	return nil
 }
 
 func writeNodeOriginAtomicInRoot(dbRoot *os.Root, originsName, relShard string, values svn.Props) error {
@@ -795,45 +807,27 @@ func writeNodeOriginAtomicInRoot(dbRoot *os.Root, originsName, relShard string, 
 		mode = curInfo.Mode().Perm()
 	}
 	if dstInfo, statErr := dbRoot.Lstat(relShard); statErr == nil {
-		if !dstInfo.Mode().IsRegular() {
+		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
 			return svn.NewError(svn.ErrFSCorrupt, "node-origins file is not a regular file")
 		}
 		mode = dstInfo.Mode().Perm()
-		if mode&0o200 == 0 {
-			_ = dbRoot.Chmod(relShard, mode|0o200)
-		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat node-origins %s: %w", relShard, statErr)
 	}
 	openMode := mode
 	if openMode&0o200 == 0 {
 		openMode |= 0o200
 	}
-	tmp, tmpRel, err := openOriginTempInRoot(dbRoot, originsName, openMode)
+	tmp, tmpRel, err := openTempInDBRoot(dbRoot, originsName, openMode)
 	if err != nil {
 		return err
 	}
-	_, writeErr := tmp.Write(buf.Bytes())
-	var chmodErr error
-	if writeErr == nil && mode != 0 {
-		chmodErr = tmp.Chmod(mode)
+	tmpInfo, err := stageNodeOriginTemp(tmp, buf.Bytes(), mode)
+	if err != nil {
+		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
+		return err
 	}
-	closeErr := tmp.Close()
-	if writeErr != nil {
-		_ = dbRoot.Remove(tmpRel)
-		return fmt.Errorf("write node-origins temp file %s: %w", tmpRel, writeErr)
-	}
-	if chmodErr != nil {
-		_ = dbRoot.Remove(tmpRel)
-		return fmt.Errorf("chmod node-origins temp file %s: %w", tmpRel, chmodErr)
-	}
-	if closeErr != nil {
-		_ = dbRoot.Remove(tmpRel)
-		return fmt.Errorf("close node-origins temp file %s: %w", tmpRel, closeErr)
-	}
-	if renameErr := renameOriginInRootWithRetry(dbRoot, tmpRel, relShard); renameErr != nil {
-		_ = dbRoot.Remove(tmpRel)
-		return renameErr
-	}
-	return nil
+	return publishPinnedNodeOriginInRoot(dbRoot, tmpRel, relShard, tmp, tmpInfo, mode)
 }
 
 func persistNodeOriginToFile(shardPath, canonicalKey, originIDStr string) error {
@@ -1592,28 +1586,57 @@ func (root *Root) GetFileDelta(ctx context.Context, source fsapi.Root, sourcePat
 		}
 		dest = target
 	}
-	if src, ok := source.(*Root); ok {
-		if err = reader.openDeltaSource(ctx, src, sourcePath, root.filesystem); err != nil {
+	if source != nil {
+		if err = reader.attachDeltaSource(ctx, source, sourcePath, root.filesystem); err != nil {
 			target.close()
 			return nil, err
 		}
 		if reader.WindowReader != nil {
 			return reader, nil
 		}
-	} else if source != nil {
-		reader.source = pipeFileContents(ctx, source, sourcePath)
 	}
 	reader.WindowReader = delta.NewTxDeltaStream(reader.source, dest)
 	return reader, nil
+}
+
+func (reader *cleanupWindowReader) attachDeltaSource(ctx context.Context, source fsapi.Root, sourcePath string, targetFS *FS) error {
+	if src, ok := source.(*Root); ok {
+		return reader.openDeltaSource(ctx, src, sourcePath, targetFS)
+	}
+	if err := checkExternalDeltaSource(ctx, source, sourcePath); err != nil {
+		return err
+	}
+	reader.source = pipeFileContents(ctx, source, sourcePath)
+	return nil
+}
+
+func checkExternalDeltaSource(ctx context.Context, source fsapi.Root, sourcePath string) error {
+	kind, err := source.CheckPath(ctx, sourcePath)
+	if err != nil {
+		return err
+	}
+	if kind == svn.NodeNone {
+		return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("File not found: path '%s'", sourcePath))
+	}
+	if kind != svn.NodeFile {
+		return svn.NewError(svn.ErrFSNotFile, sourcePath+" is not a file")
+	}
+	return nil
 }
 
 var errSourceStreamPanic = errors.New("fsfs: source stream panic")
 
 func pipeFileContents(ctx context.Context, source fsapi.Root, sourcePath string) *io.PipeReader {
 	pr, pw := io.Pipe()
+	// Unblock pw.Write immediately if ctx is canceled before a reader drains pr,
+	// preventing background goroutine leaks on abandoned streams.
+	stop := context.AfterFunc(ctx, func() {
+		_ = pr.CloseWithError(ctx.Err())
+	})
 	go func() {
 		var pipeErr error
 		defer func() {
+			stop()
 			if recover() != nil {
 				pipeErr = errSourceStreamPanic
 			}
