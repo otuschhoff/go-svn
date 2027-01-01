@@ -934,8 +934,16 @@ func stageLockTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileInfo, er
 	if err == nil {
 		_, err = tmp.Write(data)
 	}
-	if err == nil && runtime.GOOS != "windows" {
-		err = tmp.Chmod(perm | 0o400)
+	if err == nil {
+		// Apply final read-only/permission attributes directly on the open staged
+		// handle BEFORE closing or renaming so any attribute error leaves an
+		// existing destination lock untouched; on POSIX keep owner-read (0400)
+		// until pinLockTempBeforeClose opens the separate O_RDONLY pin.
+		stagePerm := perm
+		if runtime.GOOS != "windows" {
+			stagePerm |= 0o400
+		}
+		err = tmp.Chmod(stagePerm)
 	}
 	if err != nil {
 		_ = tmp.Close()
@@ -1005,11 +1013,6 @@ func publishPinnedLockInRoot(root *os.Root, tmpRel, relPath string, tmp *os.File
 		return err
 	}
 	closePin()
-	if runtime.GOOS == "windows" && perm&0o200 == 0 {
-		if _, attrErr := setWindowsReadOnlyInRoot(root, relPath, tmpInfo, true); attrErr != nil {
-			return fmt.Errorf("finalize lock file %s: %w", relPath, attrErr)
-		}
-	}
 	return nil
 }
 

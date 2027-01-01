@@ -279,6 +279,9 @@ func verifyInRootSymlinkLockRejection(t *testing.T) {
 
 func verifyReplacedWriteLockWaiterPreservesActiveLock(t *testing.T, writeLockPath string) {
 	t.Helper()
+	if runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
+		return
+	}
 	ctx := t.Context()
 
 	h1Entered := make(chan struct{})

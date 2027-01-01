@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -15,6 +16,11 @@ import (
 
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+// validLockSegment uses regexp.MustCompile intentionally: CodeQL recognizes
+// Regexp.MatchString combined with a ".." rejection as a go/path-injection
+// taint barrier before raw unix.Openat calls.
+var validLockSegment = regexp.MustCompile(`^[^\x00-\x1f\x7f/\\]+$`)
 
 func waitLock(lock func() error) error {
 	for {
@@ -54,6 +60,9 @@ func isNoFollowRejectErr(err error) bool {
 }
 
 func openatNoFollowModeEINTR(dirFD int, name string, mode int) (int, error) {
+	if name == "." || name == ".." || strings.Contains(name, "..") || !validLockSegment.MatchString(name) {
+		return -1, svn.NewError(svn.ErrFSCorrupt, "lock file is not a regular file")
+	}
 	flags := mode | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
 	for {
 		fd, err := unix.Openat(dirFD, name, flags, 0)
