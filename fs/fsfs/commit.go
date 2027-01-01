@@ -415,13 +415,38 @@ func (transaction *Transaction) finalize(ctx context.Context, destRel string, su
 	}
 	defer func() { _ = dbRoot.Close() }()
 	if err == nil {
-		err = transaction.renameFinalProtorevInRoot(dbRoot, protoRel, destRel)
+		err = transaction.publishProtorevInRoot(dbRoot, protoRel, destRel, info)
 	}
 	if err != nil {
 		transaction.rollbackProtorevInRoot(dbRoot, protoRel, info)
 		return err
 	}
 	return syncDirInDBRoot(dbRoot, filepath.Dir(destRel))
+}
+
+func (transaction *Transaction) publishProtorevInRoot(dbRoot *os.Root, protoRel, destRel string, origInfo os.FileInfo) error {
+	if err := verifyProtorevEntryInRoot(dbRoot, protoRel, origInfo); err != nil {
+		return err
+	}
+	if err := transaction.renameFinalProtorevInRoot(dbRoot, protoRel, destRel); err != nil {
+		return err
+	}
+	if err := verifyProtorevEntryInRoot(dbRoot, destRel, origInfo); err != nil {
+		_ = removeInDBRootIfExists(dbRoot, destRel)
+		return err
+	}
+	return nil
+}
+
+func verifyProtorevEntryInRoot(dbRoot *os.Root, rel string, origInfo os.FileInfo) error {
+	curInfo, err := dbRoot.Lstat(rel)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", rel, err)
+	}
+	if curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.Mode().IsRegular() || !os.SameFile(origInfo, curInfo) {
+		return svn.NewError(svn.ErrFSCorrupt, "prototype revision changed during finalization")
+	}
+	return nil
 }
 
 func (transaction *Transaction) renameFinalProtorevInRoot(dbRoot *os.Root, protoRel, destRel string) error {

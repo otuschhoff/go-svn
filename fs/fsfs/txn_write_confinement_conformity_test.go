@@ -33,6 +33,7 @@ func TestTxnWriteAndProtorevConfinementAndReadOnlyReplace(t *testing.T) {
 	}
 
 	verifyStaleReadOnlyRevisionReplacedOnCommit(t)
+	verifyFinalizePublishProtorevSwapGuard(t)
 	if runtime.GOOS != "windows" {
 		verifyTxnAndProtorevSymlinkConfinement(t)
 		verifyFinalizeRollbackProtorevSwapGuard(t)
@@ -286,6 +287,128 @@ func verifyFinalizeRollbackProtorevSwapGuard(t *testing.T) {
 		}
 		if sErr != nil || curInfo.Mode().Perm() != 0o640 {
 			t.Fatalf("db/current mode after %s rollback = %04o (err=%v), want 0640", phase, curInfo.Mode().Perm(), sErr)
+		}
+	}
+}
+
+func verifyFinalizePublishProtorevSwapGuard(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+
+	type swapCase struct {
+		name     string
+		posix    bool
+		makeHook func(protoPath string) *faultCommitIO
+	}
+	cases := []swapCase{
+		{
+			name:  "sync-success-swaps-symlink",
+			posix: true,
+			makeHook: func(protoPath string) *faultCommitIO {
+				return &faultCommitIO{
+					failSync: func(p string) bool {
+						if strings.HasSuffix(p, ".rev") {
+							_ = os.Remove(protoPath)
+							_ = os.Symlink("../current", protoPath)
+						}
+						return false
+					},
+				}
+			},
+		},
+		{
+			name:  "sync-success-swaps-regular-file",
+			posix: true,
+			makeHook: func(protoPath string) *faultCommitIO {
+				return &faultCommitIO{
+					failSync: func(p string) bool {
+						if strings.HasSuffix(p, ".rev") {
+							_ = os.Remove(protoPath)
+							_ = os.WriteFile(protoPath, []byte("forged-revision\n"), 0o444)
+						}
+						return false
+					},
+				}
+			},
+		},
+		{
+			name:  "rename-prehook-swaps-regular-file",
+			posix: false,
+			makeHook: func(protoPath string) *faultCommitIO {
+				return &faultCommitIO{
+					failRename: func(_, dst string) bool {
+						if strings.Contains(filepath.ToSlash(dst), "/revs/") {
+							_ = os.Chmod(protoPath, 0o600)
+							_ = os.Remove(protoPath)
+							_ = os.WriteFile(protoPath, []byte("forged-revision\n"), 0o444)
+						}
+						return false
+					},
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		if tc.posix && runtime.GOOS == "windows" {
+			continue
+		}
+		repoDir := filepath.Join(t.TempDir(), tc.name)
+		fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+		if err != nil {
+			t.Fatalf("Create(%s): %v", tc.name, err)
+		}
+		t.Cleanup(func() { testutil.Close(t, fsys) })
+		if fsys.config.VerifyBeforeCommit {
+			t.Fatalf("VerifyBeforeCommit(%s) = true, want default false", tc.name)
+		}
+
+		seedTx, err := fsys.BeginTxn(ctx, 0)
+		if err != nil {
+			t.Fatalf("BeginTxn(seed %s): %v", tc.name, err)
+		}
+		seedRoot, err := seedTx.Root(ctx)
+		if err != nil {
+			t.Fatalf("Root(seed %s): %v", tc.name, err)
+		}
+		if err = seedRoot.MakeDir(ctx, "/seed"); err != nil {
+			t.Fatalf("MakeDir(seed %s): %v", tc.name, err)
+		}
+		if _, err = seedTx.Commit(ctx, nil, false); err != nil {
+			t.Fatalf("Commit(seed %s): %v", tc.name, err)
+		}
+
+		tx, err := fsys.BeginTxn(ctx, 1)
+		if err != nil {
+			t.Fatalf("BeginTxn(r2 %s): %v", tc.name, err)
+		}
+		tr, err := tx.Root(ctx)
+		if err != nil {
+			t.Fatalf("Root(r2 %s): %v", tc.name, err)
+		}
+		if err = tr.MakeDir(ctx, "/swapped"); err != nil {
+			t.Fatalf("MakeDir(r2 %s): %v", tc.name, err)
+		}
+
+		txImpl := tx.(*Transaction)
+		txImpl.io = tc.makeHook(txImpl.protorevPath())
+
+		if _, cErr := tx.Commit(ctx, nil, false); !errors.Is(cErr, svn.ErrFSCorrupt) {
+			t.Fatalf("Commit(%s) = %v, want ErrFSCorrupt", tc.name, cErr)
+		}
+
+		dbRoot, err := os.OpenRoot(filepath.Join(repoDir, "db"))
+		if err != nil {
+			t.Fatalf("OpenRoot(db %s): %v", tc.name, err)
+		}
+		curBytes, rErr := dbRoot.ReadFile("current")
+		_, revStatErr := dbRoot.Lstat("revs/0/2")
+		_ = dbRoot.Close()
+		if rErr != nil || string(curBytes) != "1\n" {
+			t.Fatalf("db/current(%s) = %q (err=%v), want \"1\\n\"", tc.name, curBytes, rErr)
+		}
+		if !errors.Is(revStatErr, os.ErrNotExist) {
+			t.Fatalf("Lstat(revs/0/2 %s) err = %v, want ErrNotExist", tc.name, revStatErr)
 		}
 	}
 }
