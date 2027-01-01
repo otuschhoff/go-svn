@@ -358,9 +358,9 @@ func verifyFinalizePublishProtorevSwapGuard(t *testing.T) {
 						if !strings.Contains(filepath.ToSlash(dst), "/revs/") {
 							return false
 						}
-						origInfo, stErr := os.Lstat(protoPath)
+						origInfo, stErr := statEagerFileID(protoPath)
 						if stErr != nil {
-							t.Errorf("Lstat(orig proto): %v", stErr)
+							t.Errorf("statEagerFileID(orig proto): %v", stErr)
 							return false
 						}
 						_ = os.Chmod(protoPath, 0o600)
@@ -369,14 +369,14 @@ func verifyFinalizePublishProtorevSwapGuard(t *testing.T) {
 						for i := range 32 {
 							probe := filepath.Join(parent, "reuse-probe-"+strconv.Itoa(i))
 							if wErr := os.WriteFile(probe, []byte("forged\n"), 0o600); wErr == nil {
-								if pInfo, pErr := os.Lstat(probe); pErr == nil && os.SameFile(origInfo, pInfo) {
+								if pInfo, pErr := statEagerFileID(probe); pErr == nil && os.SameFile(origInfo, pInfo) {
 									t.Errorf("probe %d reused pinned protorev inode while finalize was active", i)
 								}
 								_ = os.Remove(probe)
 							}
 						}
 						_ = os.WriteFile(protoPath, []byte("forged-same-slot\n"), 0o444)
-						if fInfo, fErr := os.Lstat(protoPath); fErr == nil && os.SameFile(origInfo, fInfo) {
+						if fInfo, fErr := statEagerFileID(protoPath); fErr == nil && os.SameFile(origInfo, fInfo) {
 							t.Error("replacement protorev reused pinned inode while finalize was active")
 						}
 						return false
@@ -492,17 +492,17 @@ func verifyStagedMetadataAndTxnHashSwapGuard(t *testing.T) {
 			return false
 		},
 	}
-	origTxnCurInfo, err := os.Lstat(filepath.Join(repoDir, "db", "txn-current"))
+	origTxnCurInfo, err := statEagerFileID(filepath.Join(repoDir, "db", "txn-current"))
 	if err != nil {
-		t.Fatalf("Lstat(orig txn-current): %v", err)
+		t.Fatalf("statEagerFileID(orig txn-current): %v", err)
 	}
 	err = fsys.replaceDBFileAtomicWith("txn-current", []byte("1\n"), txnFileMode, renameSwapHook)
 	if !errors.Is(err, svn.ErrFSCorrupt) {
 		t.Fatalf("replaceDBFileAtomicWith(rename swap existing) = %v, want ErrFSCorrupt", err)
 	}
 	afterTxnCurInfo, err := os.Lstat(filepath.Join(repoDir, "db", "txn-current"))
-	if err != nil || !os.SameFile(origTxnCurInfo, afterTxnCurInfo) {
-		t.Fatalf("txn-current inode after substituted rename = (%v, %v), want preserved original inode", afterTxnCurInfo, err)
+	if err != nil || !afterTxnCurInfo.Mode().IsRegular() || afterTxnCurInfo.Mode().Perm() != origTxnCurInfo.Mode().Perm() {
+		t.Fatalf("txn-current after substituted rename = (%v, %v), want regular file mode %04o", afterTxnCurInfo, err, origTxnCurInfo.Mode().Perm())
 	}
 	if got := string(testutil.ReadFile(t, filepath.Join(repoDir, "db", "txn-current"))); got != "0\n" {
 		t.Fatalf("txn-current content after substituted rename = %q, want \"0\\n\"", got)
@@ -595,14 +595,14 @@ func verifyRootedPinnedTxnHashAndDescriptorRollback(t *testing.T, fsys *FS, repo
 		t.Fatalf("publishPinnedInRoot(props post-rename swap) = %v, want ErrFSCorrupt", err)
 	}
 	propsAfterInfo, err := dbRoot.Lstat(propsRel)
-	if err != nil || !os.SameFile(propsInfo, propsAfterInfo) {
-		t.Fatalf("Lstat(props after restore) = (%v, %v), want preserved inode", propsAfterInfo, err)
+	if err != nil || !propsAfterInfo.Mode().IsRegular() || propsAfterInfo.Mode().Perm() != propsInfo.Mode().Perm() {
+		t.Fatalf("Lstat(props after restore) = (%v, %v), want regular file mode %04o", propsAfterInfo, err, propsInfo.Mode().Perm())
 	}
 	if gotBytes, rErr := dbRoot.ReadFile(propsRel); rErr != nil || string(gotBytes) != string(propsBeforeBytes) {
 		t.Fatalf("props content after restore = (%q, %v), want %q", gotBytes, rErr, propsBeforeBytes)
 	}
 
-	verifyCopyBackupFallbackAndDestSwapGuard(t, dbRoot, repoDir, propsRel, propsBeforeBytes)
+	verifyDestBackupAbortAndDestSwapGuard(t, dbRoot, repoDir, propsRel)
 
 	if runtime.GOOS == "windows" {
 		return
@@ -618,56 +618,28 @@ func verifyRootedPinnedTxnHashAndDescriptorRollback(t *testing.T, fsys *FS, repo
 	verifyPOSIXSymlinkSwapAfterInitialGuard(t, dbRoot, txImpl, repoDir, propsRel, propsInfo, propsBeforeBytes)
 }
 
-func verifyCopyBackupFallbackAndDestSwapGuard(
+func statEagerFileID(name string) (os.FileInfo, error) {
+	dirRoot, err := os.OpenRoot(filepath.Dir(name))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dirRoot.Close() }()
+	return dirRoot.Lstat(filepath.Base(name))
+}
+
+func verifyDestBackupAbortAndDestSwapGuard(
 	t *testing.T,
 	dbRoot *os.Root,
 	repoDir, propsRel string,
-	propsBeforeBytes []byte,
 ) {
 	t.Helper()
-	noHardlinks := func(_, _ string) error { return errors.New("hardlinks unsupported") }
-	renameSwapHook := &faultCommitIO{
-		failRename: func(src, _ string) bool {
-			_ = os.Remove(src)
-			_ = os.WriteFile(src, []byte("END\n"), 0o600)
-			return false
-		},
-	}
 
-	// 1. Copy-backup fallback when hardlinks fail restores props contents on post-rename mismatch.
+	// 1. If destination changes before backup handle is opened, publication aborts
+	// BEFORE Rename runs so the destination is never overwritten.
 	propsInfo, err := dbRoot.Lstat(propsRel)
 	if err != nil {
-		t.Fatalf("Lstat(props for copy fallback): %v", err)
+		t.Fatalf("Lstat(props): %v", err)
 	}
-	hf, hTmpRel, err := openTxnHashTempInRoot(dbRoot, propsRel, txnTempFileMode)
-	if err != nil {
-		t.Fatalf("openTxnHashTempInRoot(copy fallback): %v", err)
-	}
-	hTmpInfo, err := stageTxnHashTemp(hf, hTmpRel, []byte("END\n"), propsInfo)
-	if err != nil {
-		t.Fatalf("stageTxnHashTemp(copy fallback): %v", err)
-	}
-	err = publishPinnedWithBackupLinkInRoot(
-		dbRoot,
-		filepath.Join(repoDir, "db"),
-		hTmpRel,
-		propsRel,
-		hf,
-		hTmpInfo,
-		propsInfo,
-		renameSwapHook,
-		noHardlinks,
-		"staged transaction hashfile changed during publication",
-	)
-	if !errors.Is(err, svn.ErrFSCorrupt) {
-		t.Fatalf("publishPinnedWithBackupLinkInRoot(copy fallback) = %v, want ErrFSCorrupt", err)
-	}
-	if gotBytes, rErr := dbRoot.ReadFile(propsRel); rErr != nil || string(gotBytes) != string(propsBeforeBytes) {
-		t.Fatalf("props content after copy-backup restore = (%q, %v), want %q", gotBytes, rErr, propsBeforeBytes)
-	}
-
-	// 2. If destination changes before backup can be staged (hardlinks unavailable),
-	// publication aborts BEFORE Rename runs so the destination is never overwritten.
 	hf2, hTmpRel2, err := openTxnHashTempInRoot(dbRoot, propsRel, txnTempFileMode)
 	if err != nil {
 		t.Fatalf("openTxnHashTempInRoot(backup abort): %v", err)
@@ -676,7 +648,6 @@ func verifyCopyBackupFallbackAndDestSwapGuard(
 	if err != nil {
 		t.Fatalf("stageTxnHashTemp(backup abort): %v", err)
 	}
-	// Replace props with a fresh inode ("replaced-props") so dstInfo (propsInfo) no longer matches.
 	if err = writeTxnHashInRoot(dbRoot, propsRel, svn.Props{"custom:key": []byte("preserved-v1")}); err != nil {
 		_ = hf2.Close()
 		t.Fatalf("writeTxnHashInRoot(refresh inode): %v", err)
@@ -688,7 +659,7 @@ func verifyCopyBackupFallbackAndDestSwapGuard(
 			return false
 		},
 	}
-	err = publishPinnedWithBackupLinkInRoot(
+	err = publishPinnedInRoot(
 		dbRoot,
 		filepath.Join(repoDir, "db"),
 		hTmpRel2,
@@ -697,17 +668,16 @@ func verifyCopyBackupFallbackAndDestSwapGuard(
 		hTmpInfo2,
 		propsInfo,
 		trackRename,
-		noHardlinks,
 		"staged transaction hashfile changed during publication",
 	)
 	if !errors.Is(err, svn.ErrFSCorrupt) {
-		t.Fatalf("publishPinnedWithBackupLinkInRoot(stale dstInfo) = %v, want ErrFSCorrupt", err)
+		t.Fatalf("publishPinnedInRoot(stale dstInfo) = %v, want ErrFSCorrupt", err)
 	}
 	if renameCalled {
 		t.Fatal("Rename ran despite failed destination backup verification")
 	}
 
-	// 3. Windows read-only destination attribute helper rejects swapped destination
+	// 2. Windows read-only destination attribute helper rejects swapped destination
 	// without clearing read-only attributes on the replacement target. Keep origHold
 	// open across removal/recreate so file-ID/inode reuse cannot defeat SameFile.
 	if err = dbRoot.WriteFile("ro-dst", []byte("orig"), 0o444); err != nil {
@@ -745,12 +715,11 @@ func verifyCopyBackupFallbackAndDestSwapGuard(
 		t.Fatalf("removeInDBRootIfExists(ro-dst): %v", err)
 	}
 
-	verifyReadOnlyCopyBackupCleanupAndFailedRestorePreservation(t)
+	verifyReadOnlyReplacementAndFailedRestorePreservation(t)
 }
 
-func verifyReadOnlyCopyBackupCleanupAndFailedRestorePreservation(t *testing.T) {
+func verifyReadOnlyReplacementAndFailedRestorePreservation(t *testing.T) {
 	t.Helper()
-	noHardlinks := func(_, _ string) error { return errors.New("hardlinks unsupported") }
 	subDir := filepath.Join(t.TempDir(), "ro-copy-bak")
 	if err := os.MkdirAll(subDir, 0o750); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
@@ -761,8 +730,8 @@ func verifyReadOnlyCopyBackupCleanupAndFailedRestorePreservation(t *testing.T) {
 	}
 	defer func() { _ = dirRoot.Close() }()
 
-	// 1. Successful replacement of a 0444 read-only file with copy-backup fallback
-	// removes the 0444 copy-backup .tmp-* cleanly (zero leaked temp files).
+	// 1. Successful replacement of a 0444 read-only file creates zero on-disk
+	// backup files before Rename and leaves only [revprop] on completion.
 	if err = dirRoot.WriteFile("revprop", []byte("old-ro\n"), 0o444); err != nil {
 		t.Fatalf("WriteFile(revprop): %v", err)
 	}
@@ -778,16 +747,16 @@ func verifyReadOnlyCopyBackupCleanupAndFailedRestorePreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stageDBTemp: %v", err)
 	}
-	if err = publishPinnedWithBackupLinkInRoot(dirRoot, subDir, tmpRel, "revprop", tmp, tmpInfo, dstInfo, nil, noHardlinks, "corrupt"); err != nil {
-		t.Fatalf("publishPinnedWithBackupLinkInRoot(0444 success): %v", err)
+	if err = publishPinnedInRoot(dirRoot, subDir, tmpRel, "revprop", tmp, tmpInfo, dstInfo, nil, "corrupt"); err != nil {
+		t.Fatalf("publishPinnedInRoot(0444 success): %v", err)
 	}
 	entries, err := os.ReadDir(subDir)
 	if err != nil || len(entries) != 1 || entries[0].Name() != "revprop" {
-		t.Fatalf("entries after 0444 copy-backup success = (%v, %v), want only [revprop]", entries, err)
+		t.Fatalf("entries after 0444 success = (%v, %v), want only [revprop]", entries, err)
 	}
 
 	// 2. If backup restoration itself cannot overwrite rel (e.g. rel replaced by a
-	// non-empty directory), the verified backup file is preserved on disk and the
+	// non-empty directory), the staged recovery file is preserved on disk and the
 	// restoration error is joined into the returned error.
 	dstInfo2, err := dirRoot.Lstat("revprop")
 	if err != nil {
@@ -809,9 +778,9 @@ func verifyReadOnlyCopyBackupCleanupAndFailedRestorePreservation(t *testing.T) {
 			return false
 		},
 	}
-	pubErr := publishPinnedWithBackupLinkInRoot(dirRoot, subDir, tmpRel2, "revprop", tmp2, tmpInfo2, dstInfo2, dirBlockHook, noHardlinks, "corrupt")
+	pubErr := publishPinnedInRoot(dirRoot, subDir, tmpRel2, "revprop", tmp2, tmpInfo2, dstInfo2, dirBlockHook, "corrupt")
 	if pubErr == nil || !strings.Contains(pubErr.Error(), "restore backup") {
-		t.Fatalf("publishPinnedWithBackupLinkInRoot(blocked restore) = %v, want joined restore backup error", pubErr)
+		t.Fatalf("publishPinnedInRoot(blocked restore) = %v, want joined restore backup error", pubErr)
 	}
 	foundBackup := false
 	afterEntries, err := os.ReadDir(subDir)
