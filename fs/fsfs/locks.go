@@ -939,34 +939,28 @@ func pinLockTempBeforeClose(root *os.Root, tmpRel string, tmp *os.File, tmpInfo 
 		}
 		return nil, nil //nolint:nilnil // Windows closes all handles before rename so replacement succeeds
 	}
-	// Open a separate read-only descriptor to keep the staged inode pinned
-	// across pre-rename and post-rename SameFile checks, then close and check
-	// the writable tmp handle BEFORE renaming so delayed writeback errors
-	// (e.g. NFS close-to-open flush) abort without overwriting an existing lock.
-	pin, err := root.OpenFile(tmpRel, os.O_RDONLY|openRevFileFlags, 0)
+	// Open a separate read-only descriptor with kernel O_NOFOLLOW (never
+	// traversing even an in-root symlink such as ../../write-lock), then close
+	// and check the writable tmp handle BEFORE renaming so delayed writeback
+	// errors abort without overwriting an existing lock.
+	pin, err := openReadOnlyPinNoFollow(root, tmpRel, tmpInfo, corruptMsg)
 	if err != nil {
 		_ = tmp.Close()
-		return nil, fmt.Errorf("pin lock temp file: %w", err)
-	}
-	pinInfo, statErr := statRegularMetadataHandle(pin)
-	if statErr != nil {
-		_ = tmp.Close()
-		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
-	}
-	if !os.SameFile(tmpInfo, pinInfo) {
-		_ = pin.Close()
-		_ = tmp.Close()
-		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+		return nil, err
 	}
 	if perm&0o400 == 0 {
 		if chmodErr := tmp.Chmod(perm); chmodErr != nil {
-			_ = pin.Close()
+			if pin != nil {
+				_ = pin.Close()
+			}
 			_ = tmp.Close()
 			return nil, fmt.Errorf("chmod lock temp file: %w", chmodErr)
 		}
 	}
 	if closeErr := tmp.Close(); closeErr != nil {
-		_ = pin.Close()
+		if pin != nil {
+			_ = pin.Close()
+		}
 		return nil, fmt.Errorf("close lock temp file: %w", closeErr)
 	}
 	return pin, nil

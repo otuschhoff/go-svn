@@ -54,3 +54,22 @@ func statDirHandleIdentity(canonDir string, dbRoot *os.Root) (os.FileInfo, strin
 	}
 	return dirInfo, canonDir, nil
 }
+
+func openReadOnlyPinNoFollow(root *os.Root, tmpRel string, tmpInfo os.FileInfo, corruptMsg string) (*os.File, error) {
+	if err := verifyStagedEntryInRoot(root, tmpRel, tmpInfo, corruptMsg); err != nil {
+		return nil, err
+	}
+	pin, err := root.OpenFile(tmpRel, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, svn.Wrap(svn.ErrFSCorrupt, corruptMsg, err)
+	}
+	pinInfo, statErr := statRegularMetadataHandle(pin)
+	if statErr != nil {
+		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	if !os.SameFile(tmpInfo, pinInfo) {
+		_ = pin.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	return pin, nil
+}

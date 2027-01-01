@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -45,6 +46,39 @@ func lstatRegularLockIdentity(name string) (os.FileInfo, string, error) {
 	}
 	var buf [48]byte
 	return info, string(fmt.Appendf(buf[:0], "ino:%d:%d", st.Dev, st.Ino)), nil
+}
+
+func openReadOnlyPinNoFollow(root *os.Root, tmpRel string, tmpInfo os.FileInfo, corruptMsg string) (*os.File, error) {
+	if err := verifyStagedEntryInRoot(root, tmpRel, tmpInfo, corruptMsg); err != nil {
+		return nil, err
+	}
+	dirFile, err := root.Open(filepath.Dir(tmpRel))
+	if err != nil {
+		return nil, fmt.Errorf("open staged lock parent: %w", err)
+	}
+	defer func() { _ = dirFile.Close() }()
+	base := filepath.Base(tmpRel)
+	var fd int
+	for {
+		fd, err = unix.Openat(int(dirFile.Fd()), base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	runtime.KeepAlive(dirFile)
+	if err != nil {
+		return nil, svn.Wrap(svn.ErrFSCorrupt, corruptMsg, err)
+	}
+	pin := os.NewFile(uintptr(fd), base)
+	pinInfo, statErr := statRegularMetadataHandle(pin)
+	if statErr != nil {
+		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	if !os.SameFile(tmpInfo, pinInfo) {
+		_ = pin.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	return pin, nil
 }
 
 func statDirHandleIdentity(_ string, dbRoot *os.Root) (os.FileInfo, string, error) {

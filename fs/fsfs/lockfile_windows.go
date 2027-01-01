@@ -141,3 +141,7 @@ func formatWindowsFileIdentity(info windows.ByHandleFileInformation) string {
 	out = strconv.AppendUint(out, idx, 10)
 	return string(out)
 }
+
+func openReadOnlyPinNoFollow(*os.Root, string, os.FileInfo, string) (*os.File, error) {
+	return nil, nil //nolint:nilnil // Windows closes all handles before rename
+}

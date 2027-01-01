@@ -5,6 +5,7 @@ package fsfs
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -92,5 +93,76 @@ func TestWriteLockFileZeroPermUnderOwnerMaskingUmask(t *testing.T) {
 	st, err := os.Stat(zeroLock)
 	if err != nil || st.Mode().Perm() != 0 {
 		t.Fatalf("Stat(zeroLock) mode = (%v, %v), want 0000", st, err)
+	}
+}
+
+func TestStagedLockSymlinkSwapDoesNotReleaseActivePOSIXWriteLock(t *testing.T) {
+	if probePath := os.Getenv("GOSVN_PROBE_WRITELOCK_PATH"); probePath != "" {
+		f, err := os.OpenFile(probePath, os.O_RDWR, 0) //nolint:gosec // test child probes parent's advisory lock
+		if err != nil {
+			t.Fatalf("probe OpenFile: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+		if lockErr := tryLockFile(f); !lockBusy(lockErr) {
+			t.Fatalf("expected parent F_SETLK write-lock to remain busy, got tryLockFile=%v", lockErr)
+		}
+		return
+	}
+	t.Parallel()
+	ctx := t.Context()
+
+	dbDir := t.TempDir()
+	dbRoot, err := os.OpenRoot(dbDir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+
+	wlPath := filepath.Join(dbDir, "write-lock")
+	if err = os.WriteFile(wlPath, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile(write-lock): %v", err)
+	}
+
+	// Hold an active POSIX F_SETLK exclusive lock on db/write-lock while
+	// swapping a staged lock temp file for an in-root symlink ../../write-lock.
+	err = withWriteLock(ctx, wlPath, func() error {
+		const dstRel = "locks/abc/abcdef0123456789abcdef0123456789"
+		tmp, tmpRel, oErr := openLockTempFileInRoot(dbRoot, filepath.Dir(dstRel), 0o600)
+		if oErr != nil {
+			t.Fatalf("openLockTempFileInRoot: %v", oErr)
+		}
+		tmpInfo, sErr := stageLockTemp(tmp, []byte("staged\n"), 0o444)
+		if sErr != nil {
+			t.Fatalf("stageLockTemp: %v", sErr)
+		}
+		// Replace the staged pathname with an in-root symlink to ../../write-lock.
+		if rErr := dbRoot.Remove(tmpRel); rErr != nil {
+			_ = tmp.Close()
+			t.Fatalf("Remove(tmpRel): %v", rErr)
+		}
+		if symErr := os.Symlink("../../write-lock", filepath.Join(dbDir, tmpRel)); symErr != nil {
+			_ = tmp.Close()
+			t.Fatalf("Symlink(tmpRel -> ../../write-lock): %v", symErr)
+		}
+		pubErr := publishPinnedLockInRoot(dbRoot, tmpRel, dstRel, tmp, tmpInfo, 0o444)
+		if !errors.Is(pubErr, svn.ErrFSCorrupt) {
+			t.Fatalf("publishPinnedLockInRoot(swapped symlink) = %v, want ErrFSCorrupt", pubErr)
+		}
+
+		// Spawn a child process to prove the parent's F_SETLK lock on write-lock
+		// is STILL held (was never opened and closed via the symlink).
+		exe, exErr := os.Executable()
+		if exErr != nil {
+			t.Fatalf("Executable: %v", exErr)
+		}
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestStagedLockSymlinkSwapDoesNotReleaseActivePOSIXWriteLock$") //nolint:gosec // self-exec test binary
+		cmd.Env = append(os.Environ(), "GOSVN_PROBE_WRITELOCK_PATH="+wlPath)
+		if out, cErr := cmd.CombinedOutput(); cErr != nil {
+			t.Fatalf("child F_SETLK probe failed (%v):\n%s", cErr, out)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("withWriteLock: %v", err)
 	}
 }
