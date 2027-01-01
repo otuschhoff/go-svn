@@ -922,8 +922,8 @@ func stageLockTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileInfo, er
 	if err == nil {
 		_, err = tmp.Write(data)
 	}
-	if err == nil && runtime.GOOS != "windows" && perm&0o400 != 0 {
-		err = tmp.Chmod(perm)
+	if err == nil && runtime.GOOS != "windows" {
+		err = tmp.Chmod(perm | 0o400)
 	}
 	if err != nil {
 		_ = tmp.Close()

@@ -72,3 +72,25 @@ func TestAdvisoryLocksRejectWriterlessFIFOsWithoutBlocking(t *testing.T) {
 		t.Fatalf("withWriteLock(FIFO) = %v, want ErrFSCorrupt", wErr)
 	}
 }
+
+// Not parallel because unix.Umask is process-wide.
+func TestWriteLockFileZeroPermUnderOwnerMaskingUmask(t *testing.T) {
+	dir := t.TempDir()
+	zeroLock := filepath.Join(dir, "locks", "abc", "abcdef0123456789abcdef0123456789")
+	if err := os.MkdirAll(filepath.Dir(zeroLock), 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	oldMask := unix.Umask(0o477)
+	err := writeLockFile(zeroLock, svn.Props{"path": []byte("/umask-zero.txt")}, 0)
+	unix.Umask(oldMask)
+	if err != nil {
+		t.Fatalf("writeLockFile(perm=0, umask=0477): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(zeroLock, 0o600) })
+
+	st, err := os.Stat(zeroLock)
+	if err != nil || st.Mode().Perm() != 0 {
+		t.Fatalf("Stat(zeroLock) mode = (%v, %v), want 0000", st, err)
+	}
+}
