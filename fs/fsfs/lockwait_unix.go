@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 func waitLock(lock func() error) error {
@@ -26,6 +29,22 @@ func physicalLockIdentity(name string) (string, error) {
 	}
 	var buf [48]byte
 	return string(fmt.Appendf(buf[:0], "ino:%d:%d", st.Dev, st.Ino)), nil
+}
+
+func lstatRegularLockIdentity(name string) (os.FileInfo, string, error) {
+	info, err := os.Lstat(name)
+	if err != nil {
+		return nil, "", err //nolint:wrapcheck // caller inspects os.ErrNotExist / wraps
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, "", svn.NewError(svn.ErrFSCorrupt, "repository lock file "+filepath.Base(name)+" is not a regular file")
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return nil, "", errors.New("missing unix stat_t on lock file")
+	}
+	var buf [48]byte
+	return info, string(fmt.Appendf(buf[:0], "ino:%d:%d", st.Dev, st.Ino)), nil
 }
 
 func statDirHandleIdentity(_ string, dbRoot *os.Root) (os.FileInfo, string, error) {

@@ -145,47 +145,26 @@ func openRegisteredWriteLock(name string, regInfo os.FileInfo) (*os.File, bool, 
 }
 
 // registerWriteLockGate holds gatesMu across O_CREATE|O_EXCL creation, close,
-// Lstat regular-file validation, identity lookup, and gate ref registration so
-// leaf symlinks/FIFOs are rejected immediately and no sibling goroutine can
-// acquire the gate or place an F_SETLK lock before the creation fd is closed.
+// single-snapshot regular-file identity lookup, and gate ref registration so
+// leaf symlinks/FIFOs are rejected immediately and key + regInfo always come
+// from the exact same file metadata snapshot.
 func registerWriteLockGate(name string) (string, *lockGate, os.FileInfo, error) {
 	gatesMu.Lock()
 	defer gatesMu.Unlock()
-	for range 2 {
-		lstatInfo, err := lstatRegularLockLeaf(name)
-		if errors.Is(err, os.ErrNotExist) {
-			if createErr := createLockFileIfMissing(name); createErr != nil {
-				return "", nil, nil, createErr
-			}
-			lstatInfo, err = lstatRegularLockLeaf(name)
+	lstatInfo, key, err := lstatRegularLockIdentity(name)
+	if errors.Is(err, os.ErrNotExist) {
+		if createErr := createLockFileIfMissing(name); createErr != nil {
+			return "", nil, nil, createErr
 		}
-		if err != nil {
-			if errors.Is(err, svn.ErrFSCorrupt) {
-				return "", nil, nil, err
-			}
-			return "", nil, nil, fmt.Errorf("resolve write lock key %q: %w", name, err)
-		}
-		key, keyErr := physicalLockIdentity(name)
-		curInfo, curErr := lstatRegularLockLeaf(name)
-		if keyErr == nil && curErr == nil && os.SameFile(lstatInfo, curInfo) {
-			return key, acquireGateLocked(key), lstatInfo, nil
-		}
-		if errors.Is(curErr, svn.ErrFSCorrupt) {
-			return "", nil, nil, curErr
-		}
+		lstatInfo, key, err = lstatRegularLockIdentity(name)
 	}
-	return "", nil, nil, svn.NewError(svn.ErrFSCorrupt, "concurrent replacement of "+filepath.Base(name))
-}
-
-func lstatRegularLockLeaf(name string) (os.FileInfo, error) {
-	info, err := os.Lstat(name)
 	if err != nil {
-		return nil, err //nolint:wrapcheck // caller inspects os.ErrNotExist / wraps
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return "", nil, nil, err
+		}
+		return "", nil, nil, fmt.Errorf("resolve write lock key %q: %w", name, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, svn.NewError(svn.ErrFSCorrupt, "repository lock file "+filepath.Base(name)+" is not a regular file")
-	}
-	return info, nil
+	return key, acquireGateLocked(key), lstatInfo, nil
 }
 
 func acquireGateLocked(key string) *lockGate {

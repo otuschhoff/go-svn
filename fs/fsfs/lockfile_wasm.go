@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 // Single-process WebAssembly hosts rely on withKeyedLock's in-process
@@ -25,6 +27,24 @@ func physicalLockIdentity(name string) (string, error) {
 		return resolved, nil
 	}
 	return abs, nil
+}
+
+func lstatRegularLockIdentity(name string) (os.FileInfo, string, error) {
+	info, err := os.Lstat(name)
+	if err != nil {
+		return nil, "", err //nolint:wrapcheck // caller inspects os.ErrNotExist / wraps
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, "", svn.NewError(svn.ErrFSCorrupt, "repository lock file "+filepath.Base(name)+" is not a regular file")
+	}
+	dirAbs, err := filepath.Abs(filepath.Dir(name))
+	if err != nil {
+		return nil, "", fmt.Errorf("abs %q: %w", name, err)
+	}
+	if resolvedDir, evalErr := filepath.EvalSymlinks(dirAbs); evalErr == nil {
+		dirAbs = resolvedDir
+	}
+	return info, filepath.Join(dirAbs, filepath.Base(name)), nil
 }
 
 func statDirHandleIdentity(canonDir string, dbRoot *os.Root) (os.FileInfo, string, error) {
