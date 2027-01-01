@@ -124,3 +124,101 @@ func TestOpenExistingRepCacheEntrySearchOnlyDB(t *testing.T) {
 	}
 	_ = shmFile.Close()
 }
+
+func TestUUIDHardLinkToRepCachePreservesActiveSQLiteFSetlk(t *testing.T) {
+	if probePath := os.Getenv("GOSVN_PROBE_REPCACHE_HARDLINK_FSETLK"); probePath != "" {
+		f, err := os.OpenFile(probePath, os.O_RDWR, 0) //nolint:gosec // child process probes parent's SQLite F_SETLK lock
+		if err != nil {
+			t.Fatalf("probe OpenFile: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+		if lockErr := tryRawRevpropFSetlk(f); !lockBusy(lockErr) {
+			t.Fatalf("expected parent rep-cache.db F_SETLK lock to remain busy, got %v", lockErr)
+		}
+		return
+	}
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "uuid-repcache-hardlink")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	// Open rep-cache.db via the repository VFS so an active repCacheHostDB owns the inode.
+	fsys.cacheMu.Lock()
+	err = fsys.openRepCache(ctx)
+	fsys.cacheMu.Unlock()
+	if err != nil {
+		t.Fatalf("openRepCache: %v", err)
+	}
+
+	dbDir := filepath.Join(repoDir, "db")
+	repCachePath := filepath.Join(dbDir, "rep-cache.db")
+	uuidPath := filepath.Join(dbDir, "uuid")
+
+	// Acquire a raw process-owned POSIX F_SETLK write lock on rep-cache.db via
+	// the active VFS descriptor (without opening a disposable fd).
+	canonDir, err := canonicalizeRepCacheDir(dbDir)
+	if err != nil {
+		t.Fatalf("canonicalizeRepCacheDir: %v", err)
+	}
+	inst := activeRepCacheVFSForRepo(canonDir)
+	if inst == nil {
+		t.Fatal("expected active repCacheRootVFS instance")
+	}
+	inst.mu.Lock()
+	hostDB := inst.dbs[filepath.Join(canonDir, "rep-cache.db")]
+	inst.mu.Unlock()
+	if hostDB == nil {
+		t.Fatal("expected active repCacheHostDB entry")
+	}
+	if err = tryRawRevpropFSetlk(hostDB.f); err != nil {
+		t.Fatalf("tryRawRevpropFSetlk(rep-cache.db): %v", err)
+	}
+	defer unlockRawRevpropFSetlk(hostDB.f)
+
+	// 1. Pre-existing hard link db/uuid -> rep-cache.db is rejected by SetUUID
+	// without opening or closing rep-cache.db.
+	if err = os.Remove(uuidPath); err != nil {
+		t.Fatalf("Remove(uuid): %v", err)
+	}
+	if err = os.Link(repCachePath, uuidPath); err != nil {
+		t.Fatalf("Link(rep-cache.db -> uuid): %v", err)
+	}
+	if setErr := fsys.SetUUID(ctx, "22222222-3333-4444-5555-666666666666"); !errors.Is(setErr, svn.ErrFSCorrupt) {
+		t.Fatalf("SetUUID(uuid hard-linked to rep-cache.db) = %v, want ErrFSCorrupt", setErr)
+	}
+
+	// 2. Even if a raced descriptor opened rep-cache.db, closeRetainedDBHandle
+	// transfers it to hostDB.extraPins while hostDB.refs > 0 instead of closing
+	// it and dropping active SQLite F_SETLK locks.
+	racedDup, err := os.OpenFile(repCachePath, os.O_RDONLY, 0) //nolint:gosec // simulated raced alias descriptor
+	if err != nil {
+		t.Fatalf("OpenFile(racedDup): %v", err)
+	}
+	if err = closeRetainedDBHandle(dbDir, racedDup); err != nil {
+		t.Fatalf("closeRetainedDBHandle: %v", err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable: %v", err)
+	}
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestUUIDHardLinkToRepCachePreservesActiveSQLiteFSetlk$") //nolint:gosec // self-exec test binary
+	cmd.Env = append(os.Environ(), "GOSVN_PROBE_REPCACHE_HARDLINK_FSETLK="+repCachePath)
+	if out, cErr := cmd.CombinedOutput(); cErr != nil {
+		t.Fatalf("child rep-cache.db F_SETLK probe failed (%v):\n%s", cErr, out)
+	}
+
+	// Closing the repository retires hostDB and closes extraPins cleanly.
+	unlockRawRevpropFSetlk(hostDB.f)
+	if err = fsys.Close(); err != nil {
+		t.Fatalf("fsys.Close: %v", err)
+	}
+	if closeErr := racedDup.Close(); !errors.Is(closeErr, os.ErrClosed) {
+		t.Fatalf("racedDup.Close() after fsys.Close() = %v, want os.ErrClosed", closeErr)
+	}
+}

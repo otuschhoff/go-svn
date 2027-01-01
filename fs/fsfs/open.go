@@ -534,14 +534,22 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 	}
 	// Retain any opened backup descriptor across action() so a hard-link alias
 	// cannot drop a process-owned POSIX F_SETLK lock mid-action, then drain it
-	// inside withDBLockPostUnlock after unlocking write-lock and before releasing
-	// the in-process lock gate to the next goroutine.
+	// inside withWriteLockPostUnlock (after unlocking write-lock and before
+	// releasing gate.busy) under cacheMu and repCacheRootVFS ownership so an
+	// active rep-cache.db lookup never loses its SQLite F_SETLK locks.
+	dbDir := filepath.Join(filesystem.path, "db")
 	var deferredCloses []*os.File
 	drainDeferred := func() {
-		for _, f := range deferredCloses {
-			_ = f.Close()
+		if len(deferredCloses) == 0 {
+			return
 		}
+		filesystem.cacheMu.Lock()
+		pending := deferredCloses
 		deferredCloses = nil
+		for _, f := range pending {
+			_ = closeRetainedDBHandle(dbDir, f)
+		}
+		filesystem.cacheMu.Unlock()
 	}
 	defer drainDeferred()
 	return filesystem.withWriteLockPostUnlock(ctx, drainDeferred, func() error {
@@ -549,7 +557,7 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 		if filesystem.instanceID != "" {
 			data += filesystem.instanceID + "\n"
 		}
-		if err := writeUUIDInDBRoot(ctx, filepath.Join(filesystem.path, "db"), []byte(data), &deferredCloses); err != nil {
+		if err := writeUUIDInDBRoot(ctx, dbDir, []byte(data), &deferredCloses); err != nil {
 			return err
 		}
 		filesystem.uuidMu.Lock()
@@ -596,6 +604,10 @@ func aliasesDBLockFile(dbRoot *os.Root, info os.FileInfo) bool {
 		"pack-lock",
 		"rev-prop-atomicsMutex",
 		"locks/write-lock",
+		"rep-cache.db",
+		"rep-cache.db-journal",
+		"rep-cache.db-wal",
+		"rep-cache.db-shm",
 	} {
 		if lockInfo, err := dbRoot.Lstat(lockName); err == nil && os.SameFile(info, lockInfo) {
 			return true

@@ -311,6 +311,7 @@ func splitConfinedRepCachePath(name string) (string, string, error) {
 type repCacheHostDB struct {
 	name        string
 	f           *os.File
+	extraPins   []*os.File
 	refs        int
 	locker      bool
 	quarantined bool
@@ -525,10 +526,17 @@ func (v *repCacheRootVFS) releaseMainDB(d *repCacheHostDB) error {
 	// locks placed on a newly opened descriptor for the same database.
 	closeCh := make(chan struct{})
 	v.opening[d.name] = closeCh
+	extraPins := d.extraPins
+	d.extraPins = nil
 	delete(v.dbs, d.name)
 	v.mu.Unlock()
 
 	closeErr := d.f.Close()
+	for _, pin := range extraPins {
+		if pErr := pin.Close(); pErr != nil && closeErr == nil {
+			closeErr = pErr
+		}
+	}
 
 	v.mu.Lock()
 	delete(v.opening, d.name)
@@ -537,6 +545,54 @@ func (v *repCacheRootVFS) releaseMainDB(d *repCacheHostDB) error {
 
 	if closeErr != nil {
 		return fmt.Errorf("close rep-cache handle: %w", closeErr)
+	}
+	return nil
+}
+
+// closeRetainedDBHandle transfers f to the active repCacheHostDB's extraPins
+// when f aliases an open rep-cache.db inode so closing f cannot release active
+// SQLite POSIX F_SETLK record locks while any connection holds the database;
+// otherwise it closes f under the rep-cache opening barrier.
+func closeRetainedDBHandle(dbDir string, f *os.File) error {
+	fInfo, statErr := f.Stat()
+	canonDir, dirErr := canonicalizeRepCacheDir(dbDir)
+	inst := (*repCacheRootVFS)(nil)
+	if statErr == nil && dirErr == nil {
+		inst = activeRepCacheVFSForRepo(canonDir)
+	}
+	if inst == nil {
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("close retained db handle: %w", err)
+		}
+		return nil
+	}
+	cleanDB := filepath.Join(canonDir, "rep-cache.db")
+	inst.mu.Lock()
+	for waitCh := inst.opening[cleanDB]; waitCh != nil; waitCh = inst.opening[cleanDB] {
+		inst.mu.Unlock()
+		<-waitCh
+		inst.mu.Lock()
+	}
+	if existing := inst.dbs[cleanDB]; existing != nil {
+		if exInfo, exErr := existing.f.Stat(); exErr == nil && os.SameFile(fInfo, exInfo) {
+			existing.extraPins = append(existing.extraPins, f)
+			inst.mu.Unlock()
+			return nil
+		}
+	}
+	closeCh := make(chan struct{})
+	inst.opening[cleanDB] = closeCh
+	inst.mu.Unlock()
+
+	closeErr := f.Close()
+
+	inst.mu.Lock()
+	delete(inst.opening, cleanDB)
+	close(closeCh)
+	inst.mu.Unlock()
+
+	if closeErr != nil {
+		return fmt.Errorf("close retained db handle: %w", closeErr)
 	}
 	return nil
 }
