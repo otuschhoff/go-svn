@@ -149,6 +149,15 @@ func TestStagedLockSymlinkSwapDoesNotReleaseActivePOSIXWriteLock(t *testing.T) {
 			t.Fatalf("publishPinnedLockInRoot(swapped leaf symlink) = %v, want ErrFSCorrupt", pubErr)
 		}
 
+		// Also verify reading an in-root leaf symlink (locks/abc/<digest> -> ../../write-lock)
+		// via readLockBytesInRoot rejects with ErrFSCorrupt WITHOUT opening/closing write-lock.
+		if symErr := os.Symlink("../../write-lock", filepath.Join(dbDir, dstRel)); symErr != nil {
+			t.Fatalf("Symlink(dstRel -> ../../write-lock): %v", symErr)
+		}
+		if _, rdErr := readLockBytesInRoot(nil, nil, dbRoot, dstRel, dstRel); !errors.Is(rdErr, svn.ErrFSCorrupt) {
+			t.Fatalf("readLockBytesInRoot(leaf symlink -> ../../write-lock) = %v, want ErrFSCorrupt", rdErr)
+		}
+
 		// Also verify parent-shard swaps (symlink ../write-lock and writerless FIFO)
 		// inside openNoFollowSubdir never open write-lock or block.
 		rootDirFile, rErr := dbRoot.OpenFile(".", os.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK, 0)

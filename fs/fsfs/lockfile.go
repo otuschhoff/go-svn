@@ -122,19 +122,20 @@ func openRegisteredWriteLock(name string, regInfo os.FileInfo) (*os.File, bool, 
 		gatesMu.Unlock()
 		return nil, true, nil
 	}
-	f, openErr := dirRoot.OpenFile(base, os.O_RDWR|openRevFileFlags, 0)
+	f, openErr := openNoFollowInRoot(dirRoot, base, os.O_RDWR)
 	gatesMu.Unlock()
 	if errors.Is(openErr, os.ErrNotExist) {
 		return nil, true, nil
 	}
+	if errors.Is(openErr, svn.ErrFSCorrupt) {
+		return nil, false, svn.NewError(svn.ErrFSCorrupt, "repository lock file "+base+" is not a regular file")
+	}
 	if openErr != nil {
 		return nil, false, fmt.Errorf("open %s: %w", base, openErr)
 	}
-	fInfo, fStatErr := statRegularMetadataHandle(f)
+	fInfo, fStatErr := f.Stat()
 	if fStatErr != nil {
-		if errors.Is(fStatErr, errNotRegularMetadataFile) {
-			return nil, false, svn.NewError(svn.ErrFSCorrupt, "repository lock file "+base+" is not a regular file")
-		}
+		_ = f.Close()
 		return nil, false, fmt.Errorf("stat %s: %w", base, fStatErr)
 	}
 	if !os.SameFile(regInfo, fInfo) {
@@ -300,21 +301,22 @@ func openExistingDBLockInRoot(dbRoot *os.Root, relName string, lstatInfo os.File
 	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
 		return nil, false, svn.NewError(svn.ErrFSCorrupt, "repository lock file "+relName+" is not a regular file")
 	}
-	f, err := dbRoot.OpenFile(relName, os.O_RDWR|openRevFileFlags, 0)
+	f, err := openNoFollowInRoot(dbRoot, relName, os.O_RDWR)
 	if errors.Is(err, os.ErrNotExist) {
 		if try {
 			return nil, false, fmt.Errorf("open %s: %w", relName, err)
 		}
 		return nil, true, nil
 	}
+	if errors.Is(err, svn.ErrFSCorrupt) {
+		return nil, false, svn.NewError(svn.ErrFSCorrupt, "repository lock file "+relName+" is not a regular file")
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("open %s: %w", relName, err)
 	}
-	fInfo, statErr := statRegularMetadataHandle(f)
+	fInfo, statErr := f.Stat()
 	if statErr != nil {
-		if errors.Is(statErr, errNotRegularMetadataFile) {
-			return nil, false, svn.NewError(svn.ErrFSCorrupt, "repository lock file "+relName+" is not a regular file")
-		}
+		_ = f.Close()
 		return nil, false, fmt.Errorf("stat %s: %w", relName, statErr)
 	}
 	if !os.SameFile(lstatInfo, fInfo) {

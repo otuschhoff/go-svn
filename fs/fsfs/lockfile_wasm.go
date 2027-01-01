@@ -59,12 +59,13 @@ func openReadOnlyPinNoFollow(root *os.Root, tmpRel string, tmpInfo os.FileInfo, 
 	if err := verifyStagedEntryInRoot(root, tmpRel, tmpInfo, corruptMsg); err != nil {
 		return nil, err
 	}
-	pin, err := root.OpenFile(tmpRel, os.O_RDONLY, 0)
+	pin, err := openNoFollowInRoot(root, tmpRel, os.O_RDONLY)
 	if err != nil {
 		return nil, svn.Wrap(svn.ErrFSCorrupt, corruptMsg, err)
 	}
-	pinInfo, statErr := statRegularMetadataHandle(pin)
+	pinInfo, statErr := pin.Stat()
 	if statErr != nil {
+		_ = pin.Close()
 		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
 	}
 	if !os.SameFile(tmpInfo, pinInfo) {

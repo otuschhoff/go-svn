@@ -618,12 +618,24 @@ func hasNonDirLockAncestorInRoot(root *os.Root, relPath string) bool {
 }
 
 func openLockFileInRootOnce(root *os.Root, relPath string, retries int) (*os.File, bool, error) {
-	f, openErr := root.OpenFile(relPath, openRevFileFlags, 0)
+	f, openErr := openNoFollowInRoot(root, relPath, os.O_RDONLY)
 	if openErr == nil {
 		return f, false, nil
 	}
 	if errors.Is(openErr, os.ErrNotExist) {
 		return nil, false, nil
+	}
+	if errors.Is(openErr, svn.ErrFSCorrupt) {
+		// Preserve ENOENT semantics for an in-root dangling leaf symlink via
+		// metadata-only fstatat (never opening/closing any target fd that could
+		// release F_SETLK), while rejecting symlinked ancestors, live in-root
+		// symlinks (e.g. ../../write-lock), and escaping symlinks.
+		if !hasNonDirLockAncestorInRoot(root, relPath) {
+			if _, statErr := root.Stat(relPath); errors.Is(statErr, os.ErrNotExist) {
+				return nil, false, nil
+			}
+		}
+		return nil, false, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
 	}
 	if !errors.Is(openErr, os.ErrPermission) {
 		if st, stErr := root.Lstat(relPath); stErr == nil && !st.Mode().IsRegular() {
