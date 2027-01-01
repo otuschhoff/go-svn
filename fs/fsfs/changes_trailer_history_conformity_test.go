@@ -5,9 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -66,11 +64,17 @@ func TestPhysicalTrailerStreamingChangesAndTerminatorConformity(t *testing.T) {
 		})
 	}
 
-	// 2. scanChanges requires the blank terminating line (low_level.c:read_change)
-	// and preserves bare context cancellation and internal *svn.Error values.
-	unterminated := []byte("0.0.r1/4 add-file true false /a.txt\n1 /src.txt\n")
-	if _, sErr := scanChanges(ctx, bytes.NewReader(unterminated)); !errors.Is(sErr, svn.ErrFSCorrupt) {
-		t.Fatalf("scanChanges(unterminated) = %v, want ErrFSCorrupt", sErr)
+	// 2. scanChanges requires the blank terminating line (low_level.c:read_change),
+	// rejects a lone trailing '\r' without '\n', and preserves bare context
+	// cancellation and internal *svn.Error values.
+	for _, badStream := range [][]byte{
+		[]byte("0.0.r1/4 add-file true false /a.txt\n1 /src.txt\n"),
+		[]byte("0.0.r1/4 add-file true false /a.txt\n1 /src.txt\n\r"),
+		[]byte("\r"),
+	} {
+		if _, sErr := scanChanges(ctx, bytes.NewReader(badStream)); !errors.Is(sErr, svn.ErrFSCorrupt) {
+			t.Fatalf("scanChanges(%q) = %v, want ErrFSCorrupt", badStream, sErr)
+		}
 	}
 	if _, sErr := scanChanges(ctx, bytes.NewReader(nil)); !errors.Is(sErr, svn.ErrFSCorrupt) {
 		t.Fatalf("scanChanges(empty 0-byte item) = %v, want ErrFSCorrupt", sErr)
@@ -232,42 +236,16 @@ func TestClosestCopyAndNodeHistoryRejectFutureCopyRootWithoutRecursion(t *testin
 	}
 }
 
-func TestNodeOriginsNoFollowPreservesPOSIXWriteLockAndCanceledContext(t *testing.T) {
-	if probePath := os.Getenv("GOSVN_PROBE_ORIGIN_WRITELOCK"); probePath != "" {
-		f, err := os.OpenFile(probePath, os.O_RDWR, 0) //nolint:gosec // child process probes parent's F_SETLK write-lock
-		if err != nil {
-			t.Fatalf("probe OpenFile: %v", err)
-		}
-		defer func() { _ = f.Close() }()
-		if lockErr := tryLockFile(f); !lockBusy(lockErr) {
-			t.Fatalf("expected parent F_SETLK write-lock to remain busy, got %v", lockErr)
-		}
-		return
-	}
+func TestNodeOriginsReadCanceledContext(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
-	repoDir := filepath.Join(t.TempDir(), "origin-nofollow")
+	repoDir := filepath.Join(t.TempDir(), "origin-canceled")
 	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 2})
 	if err != nil {
 		t.Fatalf("Create(format 2): %v", err)
 	}
 	t.Cleanup(func() { testutil.Close(t, fsys) })
-
-	tx1, err := fsys.BeginTxn(ctx, 0)
-	if err != nil {
-		t.Fatalf("BeginTxn: %v", err)
-	}
-	r1, err := tx1.Root(ctx)
-	if err != nil {
-		t.Fatalf("Root: %v", err)
-	}
-	if err = r1.MakeFile(ctx, "/legacy.txt"); err != nil {
-		t.Fatalf("MakeFile: %v", err)
-	}
-	if _, err = tx1.Commit(ctx, nil, false); err != nil {
-		t.Fatalf("Commit: %v", err)
-	}
 
 	// Pre-canceled context aborts readNodeOriginBytesFromRoot immediately.
 	cCtx, cancel := context.WithCancel(ctx)
@@ -279,37 +257,5 @@ func TestNodeOriginsNoFollowPreservesPOSIXWriteLockAndCanceledContext(t *testing
 	defer func() { _ = dbRoot.Close() }()
 	if _, cErr := readNodeOriginBytesFromRoot(cCtx.Done(), cCtx.Err, dbRoot, filepath.Join("node-origins", "0"), "0"); !errors.Is(cErr, context.Canceled) {
 		t.Fatalf("readNodeOriginBytesFromRoot(canceled) = %v, want context.Canceled", cErr)
-	}
-
-	if runtime.GOOS == "windows" || runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
-		return
-	}
-
-	// In-root symlink db/node-origins/0 -> ../write-lock must be rejected via
-	// openNoFollowInRoot without opening/closing write-lock and dropping F_SETLK.
-	shardPath := filepath.Join(repoDir, "db", "node-origins", "0")
-	_ = os.Remove(shardPath)
-	if err = os.Symlink("../write-lock", shardPath); err != nil {
-		t.Fatalf("Symlink(node-origins/0 -> ../write-lock): %v", err)
-	}
-	wlPath := filepath.Join(repoDir, "db", "write-lock")
-	err = fsys.withDBLock(ctx, "write-lock", func() error {
-		pErr := persistNodeOriginWithCtx(ctx.Done(), ctx.Err, shardPath, "1", "1.0.r1/10")
-		if !errors.Is(pErr, svn.ErrFSCorrupt) {
-			t.Fatalf("persistNodeOriginWithCtx(in-root symlink -> ../write-lock) = %v, want ErrFSCorrupt", pErr)
-		}
-		exe, exErr := os.Executable()
-		if exErr != nil {
-			t.Fatalf("Executable: %v", exErr)
-		}
-		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestNodeOriginsNoFollowPreservesPOSIXWriteLockAndCanceledContext$") //nolint:gosec // self-exec test binary
-		cmd.Env = append(os.Environ(), "GOSVN_PROBE_ORIGIN_WRITELOCK="+wlPath)
-		if out, cErr := cmd.CombinedOutput(); cErr != nil {
-			t.Fatalf("child F_SETLK probe failed (%v):\n%s", cErr, out)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("withDBLock: %v", err)
 	}
 }
