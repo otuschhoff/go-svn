@@ -12,7 +12,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -64,15 +63,37 @@ type revpropEditState struct {
 	properties svn.Props
 }
 
+var errInRootSymlinkMetadata = errors.New("in-root symlink metadata file")
+
+func classifyNoFollowRevpropErr(dbRoot *os.Root, relPath string) error {
+	lstat, lErr := dbRoot.Lstat(relPath)
+	if lErr != nil || lstat.Mode()&os.ModeSymlink == 0 {
+		return errNotRegularMetadataFile
+	}
+	_, stErr := dbRoot.Stat(relPath)
+	if stErr == nil {
+		return errors.Join(errNotRegularMetadataFile, errInRootSymlinkMetadata)
+	}
+	if errors.Is(stErr, os.ErrPermission) {
+		return fmt.Errorf("open %q in repository db: %w", relPath, stErr)
+	}
+	return errNotRegularMetadataFile
+}
+
 func openDBRevpropOnce(dbDir, relPath string, retries int) (*os.File, bool, error) {
 	dbRoot, err := os.OpenRoot(dbDir)
 	if err != nil {
 		return nil, false, fmt.Errorf("open repository db root: %w", err)
 	}
-	f, openErr := dbRoot.OpenFile(relPath, openRevFileFlags, 0)
+	f, openErr := openNoFollowInRoot(dbRoot, relPath, os.O_RDONLY)
 	if openErr == nil {
 		_ = dbRoot.Close()
 		return f, false, nil
+	}
+	if errors.Is(openErr, svn.ErrFSCorrupt) {
+		classified := classifyNoFollowRevpropErr(dbRoot, relPath)
+		_ = dbRoot.Close()
+		return nil, false, classified
 	}
 	if !errors.Is(openErr, os.ErrNotExist) && !errors.Is(openErr, os.ErrPermission) {
 		if st, stErr := dbRoot.Lstat(relPath); stErr == nil && !st.Mode().IsRegular() {
@@ -194,7 +215,7 @@ func classifyPackedRevpropError(err error) error {
 		return packedRevpropError("packed revprop file exceeds size limit")
 	}
 	if errors.Is(err, errNotRegularMetadataFile) {
-		return packedRevpropError("packed revprop file is not a regular file")
+		return svn.Wrap(svn.ErrFSPackedRevpropReadFailure, svn.ErrFSPackedRevpropReadFailure.Error()+": packed revprop file is not a regular file", err)
 	}
 	return svn.Wrap(svn.ErrFSPackedRevpropReadFailure, fmt.Sprintf("%s: %s", svn.ErrFSPackedRevpropReadFailure, err), err)
 }
@@ -249,6 +270,9 @@ func (filesystem *FS) loadRevpropStateUnderLock(ctx context.Context, revision sv
 		rawProp, err = filesystem.readLooseRevpropBytes(ctx, relPath, revision)
 	} else {
 		state.start, state.values, state.index, err = filesystem.readPackedRevpropSlice(ctx, relPath, revision)
+		if errors.Is(err, errInRootSymlinkMetadata) {
+			err = svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("%s: packed revprop %q is not a regular file", svn.ErrFSCorrupt, relPath))
+		}
 		if err == nil {
 			rawProp = state.values[state.index]
 		}
@@ -383,7 +407,7 @@ func replaceRevpropInRoot(dbRoot *os.Root, relPath string, data []byte, defaultP
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return false, err
 	}
-	return publishPinnedRevpropInRoot(dbRoot, tmpRel, relPath, tmp, tmpInfo, targetPerm)
+	return publishPinnedRevpropInRoot(dbRoot, tmpRel, relPath, tmp, tmpInfo)
 }
 
 func stageRevpropTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileInfo, error) {
@@ -391,7 +415,7 @@ func stageRevpropTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileInfo,
 	if err == nil {
 		_, err = tmp.Write(data)
 	}
-	if err == nil && runtime.GOOS != "windows" {
+	if err == nil {
 		err = tmp.Chmod(perm)
 	}
 	if err == nil {
@@ -406,8 +430,8 @@ func stageRevpropTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileInfo,
 
 // publishPinnedRevpropInRoot returns published=true once renameInDBRootRetry
 // commits the atomic destination replacement so callers never delete newly
-// referenced split packs on post-rename verification/close/attribute errors.
-func publishPinnedRevpropInRoot(dbRoot *os.Root, tmpRel, relPath string, tmp *os.File, tmpInfo os.FileInfo, perm os.FileMode) (bool, error) {
+// referenced split packs on post-rename verification/close errors.
+func publishPinnedRevpropInRoot(dbRoot *os.Root, tmpRel, relPath string, tmp *os.File, tmpInfo os.FileInfo) (bool, error) {
 	const corruptMsg = "staged revprop file changed during publication"
 	pin, err := preparePinnedForRename(dbRoot, tmpRel, tmp, tmpInfo, corruptMsg)
 	if err != nil {
@@ -428,11 +452,7 @@ func publishPinnedRevpropInRoot(dbRoot *os.Root, tmpRel, relPath string, tmp *os
 		_ = pin.Close()
 		return true, err
 	}
-	closeErr := pin.Close()
-	if closeErr == nil && runtime.GOOS == "windows" && perm&0o200 == 0 {
-		_, closeErr = setWindowsReadOnlyInRoot(dbRoot, relPath, tmpInfo, true)
-	}
-	if closeErr != nil {
+	if closeErr := pin.Close(); closeErr != nil {
 		return true, fmt.Errorf("finalize revprop %s: %w", relPath, closeErr)
 	}
 	return true, nil

@@ -591,11 +591,13 @@ func (t *Transaction) sharedRep(ctx context.Context, fresh repCandidate, props m
 	return old, nil
 }
 
-func (t *Transaction) lookupRepCache(ctx context.Context, hash string, properties bool) (repCandidate, error) {
-	var row struct {
-		revision                 svn.Revnum
-		item, length, expandedSz int64
-	}
+type repCacheRow struct {
+	revision                 svn.Revnum
+	item, length, expandedSz int64
+}
+
+func (t *Transaction) queryRepCacheRow(ctx context.Context, hash string, properties bool) (repCacheRow, error) {
+	var row repCacheRow
 	fs := t.filesystem
 	fs.cacheMu.Lock()
 	err := fs.openRepCache(ctx)
@@ -607,18 +609,37 @@ func (t *Transaction) lookupRepCache(ctx context.Context, hash string, propertie
 		_ = fs.closeRepCache()
 	}
 	fs.cacheMu.Unlock()
+	return row, err //nolint:wrapcheck // caller classifyRepCacheLookupErr inspects sql.ErrNoRows and cancellation
+}
+
+func classifyRepCacheLookupErr(ctx context.Context, failStop bool, err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	if failStop {
+		return svn.Wrap(svn.ErrSQLiteError, "lookup representation cache: "+err.Error(), err)
+	}
+	// transaction.c:get_shared_rep treats SQLite lookup errors as cache misses when fail-stop is false.
+	return nil
+}
+
+func (t *Transaction) lookupRepCache(ctx context.Context, hash string, properties bool) (repCandidate, error) {
+	if err := ctx.Err(); err != nil {
+		return repCandidate{}, err
+	}
+	fs := t.filesystem
+	row, err := t.queryRepCacheRow(ctx, hash, properties)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return repCandidate{}, nil
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return repCandidate{}, ctxErr
-		}
-		if fs.config.FailStop {
-			return repCandidate{}, svn.Wrap(svn.ErrSQLiteError, "lookup representation cache: "+err.Error(), err)
-		}
-		// transaction.c:get_shared_rep treats SQLite lookup errors as cache misses when fail-stop is false.
-		return repCandidate{}, nil
+		return repCandidate{}, classifyRepCacheLookupErr(ctx, fs.config.FailStop, err)
 	}
 	if !row.revision.IsValid() {
 		return repCandidate{}, svn.NewError(svn.ErrFSCorrupt, "checksum "+hash+" in rep-cache is beyond HEAD")

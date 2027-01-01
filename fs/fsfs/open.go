@@ -579,7 +579,7 @@ func writeUUIDInDBRoot(ctx context.Context, dbDir string, data []byte) error {
 		return fmt.Errorf("open repository db root: %w", err)
 	}
 	defer func() { _ = dbRoot.Close() }()
-	targetPerm, hasExplicitPerm, err := resolveUUIDTargetPerm(dbRoot)
+	dstInfo, targetPerm, hasExplicitPerm, err := resolveUUIDTargetPerm(dbRoot)
 	if err != nil {
 		return err
 	}
@@ -596,13 +596,13 @@ func writeUUIDInDBRoot(ctx context.Context, dbDir string, data []byte) error {
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return err
 	}
-	if err = publishPinnedUUIDInRoot(ctx, dbRoot, tmpRel, tmp, tmpInfo, targetPerm, hasExplicitPerm); err != nil {
+	if err = publishPinnedUUIDInRoot(ctx, dbRoot, tmpRel, tmp, tmpInfo, dstInfo, nil); err != nil {
 		return err
 	}
 	return syncDirInDBRoot(dbRoot, ".")
 }
 
-func resolveUUIDTargetPerm(dbRoot *os.Root) (os.FileMode, bool, error) {
+func resolveUUIDTargetPerm(dbRoot *os.Root) (os.FileInfo, os.FileMode, bool, error) {
 	var perm os.FileMode
 	hasExplicit := false
 	if curInfo, curErr := dbRoot.Stat("current"); curErr == nil {
@@ -611,14 +611,14 @@ func resolveUUIDTargetPerm(dbRoot *os.Root) (os.FileMode, bool, error) {
 	dstInfo, statErr := dbRoot.Lstat("uuid")
 	if statErr == nil {
 		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
-			return 0, false, svn.NewError(svn.ErrFSCorrupt, "db/uuid is not a regular file")
+			return nil, 0, false, svn.NewError(svn.ErrFSCorrupt, "db/uuid is not a regular file")
 		}
-		return dstInfo.Mode().Perm(), true, nil
+		return dstInfo, dstInfo.Mode().Perm(), true, nil
 	}
 	if !errors.Is(statErr, os.ErrNotExist) {
-		return 0, false, fmt.Errorf("stat db/uuid: %w", statErr)
+		return nil, 0, false, fmt.Errorf("stat db/uuid: %w", statErr)
 	}
-	return perm, hasExplicit, nil
+	return nil, perm, hasExplicit, nil
 }
 
 func stageUUIDTemp(tmp *os.File, data []byte, targetPerm os.FileMode, hasExplicitPerm bool) (os.FileInfo, error) {
@@ -626,7 +626,7 @@ func stageUUIDTemp(tmp *os.File, data []byte, targetPerm os.FileMode, hasExplici
 	if err == nil {
 		_, err = tmp.Write(data)
 	}
-	if err == nil && hasExplicitPerm && runtime.GOOS != "windows" {
+	if err == nil && hasExplicitPerm {
 		err = tmp.Chmod(targetPerm)
 	}
 	if err == nil {
@@ -644,9 +644,8 @@ func publishPinnedUUIDInRoot(
 	dbRoot *os.Root,
 	tmpRel string,
 	tmp *os.File,
-	tmpInfo os.FileInfo,
-	targetPerm os.FileMode,
-	hasExplicitPerm bool,
+	tmpInfo, dstInfo os.FileInfo,
+	afterRename func(),
 ) error {
 	const corruptMsg = "staged db/uuid changed during publication"
 	pin, err := preparePinnedForRename(dbRoot, tmpRel, tmp, tmpInfo, corruptMsg)
@@ -659,22 +658,26 @@ func publishPinnedUUIDInRoot(
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return err
 	}
-	if err = renameInRootWithRetry(ctx, dbRoot, tmpRel, "uuid"); err != nil {
+	bak, err := prepareDestinationBackupInRoot(dbRoot, "uuid", dstInfo, corruptMsg)
+	if err != nil {
 		_ = pin.Close()
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
 		return err
+	}
+	defer bak.close()
+	if err = renameInRootWithRetry(ctx, dbRoot, tmpRel, "uuid"); err != nil {
+		_ = pin.Close()
+		return errors.Join(err, restorePinnedBackupInRoot(dbRoot, "uuid", &bak, dstInfo, corruptMsg), cleanupVerifiedTempInRoot(dbRoot, tmpRel, tmpInfo))
+	}
+	if afterRename != nil {
+		afterRename()
 	}
 	if err = verifyStagedEntryInRoot(dbRoot, "uuid", tmpInfo, corruptMsg); err != nil {
 		_ = pin.Close()
-		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
-		return err
+		return errors.Join(err, restorePinnedBackupInRoot(dbRoot, "uuid", &bak, dstInfo, corruptMsg), cleanupVerifiedTempInRoot(dbRoot, tmpRel, tmpInfo))
 	}
-	closeErr := pin.Close()
-	if closeErr == nil && runtime.GOOS == "windows" && hasExplicitPerm && targetPerm&0o200 == 0 {
-		_, closeErr = setWindowsReadOnlyInRoot(dbRoot, "uuid", tmpInfo, true)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("finalize db/uuid: %w", closeErr)
+	if closeErr := pin.Close(); closeErr != nil {
+		return errors.Join(fmt.Errorf("finalize db/uuid: %w", closeErr), restorePinnedBackupInRoot(dbRoot, "uuid", &bak, dstInfo, corruptMsg))
 	}
 	return nil
 }

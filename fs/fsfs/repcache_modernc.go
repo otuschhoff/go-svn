@@ -403,16 +403,19 @@ func (v *repCacheRootVFS) openInRepCacheRoot(dir, base string, flag int) (*os.Fi
 	return nil, svn.NewError(svn.ErrFSCorrupt, "concurrent replacement of "+base)
 }
 
-func openExistingRepCacheEntry(dbRoot *os.Root, base string, lstatInfo os.FileInfo, flag int, perm os.FileMode) (*os.File, error) {
+func openExistingRepCacheEntry(dbRoot *os.Root, base string, lstatInfo os.FileInfo, flag int, _ os.FileMode) (*os.File, error) {
 	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
 		return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is not a regular file")
 	}
 	if flag&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL {
 		return nil, fmt.Errorf("open %s: %w", base, os.ErrExist)
 	}
-	openFlags := (flag &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)) | repCacheOpenExtraFlags
-	f, openErr := dbRoot.OpenFile(base, openFlags, perm)
+	accessMode := flag & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
+	f, openErr := openNoFollowInRoot(dbRoot, base, accessMode)
 	if openErr != nil {
+		if errors.Is(openErr, svn.ErrFSCorrupt) {
+			return nil, svn.NewError(svn.ErrFSCorrupt, "rep-cache.db is not a regular file")
+		}
 		return nil, fmt.Errorf("open %s: %w", base, openErr)
 	}
 	return verifyOpenedRepCacheHandle(f, base, lstatInfo)
