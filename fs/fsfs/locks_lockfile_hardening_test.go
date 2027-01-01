@@ -159,7 +159,8 @@ func verifyInRootSymlinkLockRejection(t *testing.T) {
 		t.Fatalf("Chmod(current 0640): %v", err)
 	}
 
-	// 1. In-root symlink db/write-lock -> current fails with ErrFSCorrupt.
+	// 1. In-root symlink db/write-lock -> current fails both FS.Lock and direct
+	// withWriteLock with ErrFSCorrupt, while symlinked parent directories still work.
 	writeLockPath := filepath.Join(repoDir, "db", "write-lock")
 	_ = os.Remove(writeLockPath)
 	if err = os.Symlink("current", writeLockPath); err != nil {
@@ -168,7 +169,20 @@ func verifyInRootSymlinkLockRejection(t *testing.T) {
 	if _, err = fsys.Lock(ctx, "/a.txt", "", "alice", "", time.Time{}, false); !errors.Is(err, svn.ErrFSCorrupt) {
 		t.Fatalf("Lock(write-lock -> current) = %v, want ErrFSCorrupt", err)
 	}
+	if err = withWriteLock(ctx, writeLockPath, func() error { return nil }); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("withWriteLock(write-lock -> current) = %v, want ErrFSCorrupt", err)
+	}
+	parentLink := filepath.Join(t.TempDir(), "db-link")
+	if err = os.Symlink(filepath.Join(repoDir, "db"), parentLink); err != nil {
+		t.Fatalf("Symlink(db-link -> db): %v", err)
+	}
+	if err = withWriteLock(ctx, filepath.Join(parentLink, "write-lock"), func() error { return nil }); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("withWriteLock(db-link/write-lock -> current) = %v, want ErrFSCorrupt", err)
+	}
 	_ = os.Remove(writeLockPath)
+	if err = withWriteLock(ctx, filepath.Join(parentLink, "write-lock"), func() error { return nil }); err != nil {
+		t.Fatalf("withWriteLock(db-link/write-lock regular) = %v, want nil", err)
+	}
 
 	// 2. In-root symlink db/txn-current-lock -> current fails BeginTxn with ErrFSCorrupt.
 	txnCurLockPath := filepath.Join(repoDir, "db", "txn-current-lock")

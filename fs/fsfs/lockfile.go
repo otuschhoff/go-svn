@@ -74,7 +74,7 @@ func tryWriteLockOnce(ctx context.Context, name string, action func() error) (bo
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	key, gate, err := registerWriteLockGate(name)
+	key, gate, regInfo, err := registerWriteLockGate(name)
 	if err != nil {
 		return false, err
 	}
@@ -85,33 +85,78 @@ func tryWriteLockOnce(ctx context.Context, name string, action func() error) (bo
 		return false, ctx.Err()
 	}
 	defer func() { <-gate.busy }()
-	// Re-verify under gate.busy that name still resolves to key before opening
-	// a descriptor so an unlinked/recreated lock file retries on the
-	// replacement inode's gate without touching an active F_SETLK fd.
-	curKey, statErr := physicalLockIdentity(name)
-	if statErr != nil || curKey != key {
+	// Confine the leaf open under os.OpenRoot(filepath.Dir(name)) so symlinked
+	// parent directories keep working while leaf symlinks/FIFOs are rejected,
+	// and re-verify SameFile against regInfo so an unlinked/recreated regular
+	// lock file retries on the replacement inode's gate before placing F_SETLK.
+	dirRoot, rootErr := os.OpenRoot(filepath.Dir(name))
+	if errors.Is(rootErr, os.ErrNotExist) {
 		return true, nil
 	}
-	return false, withFileLock(ctx, name, false, action)
+	if rootErr != nil {
+		return false, fmt.Errorf("open repository lock directory: %w", rootErr)
+	}
+	file, openErr := openRegularDBLockFile(dirRoot, filepath.Base(name), false)
+	_ = dirRoot.Close()
+	if openErr != nil {
+		return false, openErr
+	}
+	fInfo, statErr := statRegularMetadataHandle(file)
+	if statErr != nil {
+		if errors.Is(statErr, errNotRegularMetadataFile) {
+			return false, svn.NewError(svn.ErrFSCorrupt, "repository lock file is not a regular file")
+		}
+		return false, fmt.Errorf("stat repository lock: %w", statErr)
+	}
+	if !os.SameFile(regInfo, fInfo) {
+		_ = file.Close()
+		return true, nil
+	}
+	return false, lockOpenFile(ctx, file, nil, false, action)
 }
 
 // registerWriteLockGate holds gatesMu across O_CREATE|O_EXCL creation, close,
-// identity lookup, and gate ref registration so no sibling goroutine can
+// Lstat regular-file validation, identity lookup, and gate ref registration so
+// leaf symlinks/FIFOs are rejected immediately and no sibling goroutine can
 // acquire the gate or place an F_SETLK lock before the creation fd is closed.
-func registerWriteLockGate(name string) (string, *lockGate, error) {
+func registerWriteLockGate(name string) (string, *lockGate, os.FileInfo, error) {
 	gatesMu.Lock()
 	defer gatesMu.Unlock()
-	key, err := physicalLockIdentity(name)
-	if errors.Is(err, os.ErrNotExist) {
-		if createErr := createLockFileIfMissing(name); createErr != nil {
-			return "", nil, createErr
+	for range 2 {
+		lstatInfo, err := lstatRegularLockLeaf(name)
+		if errors.Is(err, os.ErrNotExist) {
+			if createErr := createLockFileIfMissing(name); createErr != nil {
+				return "", nil, nil, createErr
+			}
+			lstatInfo, err = lstatRegularLockLeaf(name)
 		}
-		key, err = physicalLockIdentity(name)
+		if err != nil {
+			if errors.Is(err, svn.ErrFSCorrupt) {
+				return "", nil, nil, err
+			}
+			return "", nil, nil, fmt.Errorf("resolve write lock key %q: %w", name, err)
+		}
+		key, keyErr := physicalLockIdentity(name)
+		curInfo, curErr := lstatRegularLockLeaf(name)
+		if keyErr == nil && curErr == nil && os.SameFile(lstatInfo, curInfo) {
+			return key, acquireGateLocked(key), lstatInfo, nil
+		}
+		if errors.Is(curErr, svn.ErrFSCorrupt) {
+			return "", nil, nil, curErr
+		}
 	}
+	return "", nil, nil, svn.NewError(svn.ErrFSCorrupt, "concurrent replacement of "+filepath.Base(name))
+}
+
+func lstatRegularLockLeaf(name string) (os.FileInfo, error) {
+	info, err := os.Lstat(name)
 	if err != nil {
-		return "", nil, fmt.Errorf("resolve write lock key %q: %w", name, err)
+		return nil, err //nolint:wrapcheck // caller inspects os.ErrNotExist / wraps
 	}
-	return key, acquireGateLocked(key), nil
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "repository lock file "+filepath.Base(name)+" is not a regular file")
+	}
+	return info, nil
 }
 
 func acquireGateLocked(key string) *lockGate {
@@ -125,21 +170,21 @@ func acquireGateLocked(key string) *lockGate {
 }
 
 func createLockFileIfMissing(name string) error {
-	if mkdirErr := os.MkdirAll(filepath.Dir(name), lockDirPerm); mkdirErr != nil {
+	dir := filepath.Dir(name)
+	if mkdirErr := os.MkdirAll(dir, lockDirPerm); mkdirErr != nil {
 		return fmt.Errorf("create repository lock directory: %w", mkdirErr)
 	}
-	f, createErr := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|openRevFileFlags, lockFilePerm) //nolint:gosec // repository-internal advisory lock file
-	if errors.Is(createErr, os.ErrExist) {
-		return nil
+	dirRoot, rootErr := os.OpenRoot(dir)
+	if rootErr != nil {
+		return fmt.Errorf("open repository lock directory: %w", rootErr)
 	}
+	f, _, createErr := createExclusiveDBLockInRoot(dirRoot, filepath.Base(name))
+	_ = dirRoot.Close()
 	if createErr != nil {
-		return fmt.Errorf("create repository lock: %w", createErr)
+		return createErr
 	}
-	if _, statErr := statRegularMetadataHandle(f); statErr != nil {
-		if errors.Is(statErr, errNotRegularMetadataFile) {
-			return svn.NewError(svn.ErrFSCorrupt, "repository lock file is not a regular file")
-		}
-		return fmt.Errorf("stat newly created lock file: %w", statErr)
+	if f == nil {
+		return nil
 	}
 	if closeErr := f.Close(); closeErr != nil {
 		return fmt.Errorf("close newly created lock file: %w", closeErr)
@@ -269,18 +314,6 @@ func openExistingDBLockInRoot(dbRoot *os.Root, relName string, lstatInfo os.File
 		return nil, false, svn.NewError(svn.ErrFSCorrupt, "repository lock file "+relName+" is not a regular file")
 	}
 	return f, false, nil
-}
-
-func withFileLock(ctx context.Context, name string, try bool, action func() error) error {
-	flags := os.O_RDWR | openRevFileFlags
-	if !try {
-		flags |= os.O_CREATE
-		if mkdirErr := os.MkdirAll(filepath.Dir(name), lockDirPerm); mkdirErr != nil {
-			return fmt.Errorf("create repository lock directory: %w", mkdirErr)
-		}
-	}
-	file, openErr := os.OpenFile(name, flags, lockFilePerm) //nolint:gosec // Repository-internal lock shared with native SVN writers.
-	return lockOpenFile(ctx, file, openErr, try, action)
 }
 
 func lockOpenFile(ctx context.Context, file *os.File, openErr error, try bool, action func() error) (err error) {
