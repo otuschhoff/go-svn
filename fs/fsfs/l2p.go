@@ -19,35 +19,33 @@ type pageKey struct {
 }
 
 type l2pHeader struct {
-	cachePrefix string
-	info        os.FileInfo
-	generation  *byte
-	footer      logicalFooter
-	first       svn.Revnum
-	pageSize    uint64
-	revisions   [][]l2pPage
+	info       os.FileInfo
+	generation *byte
+	footer     logicalFooter
+	first      svn.Revnum
+	pageSize   uint64
+	revisions  [][]l2pPage
 }
 
 type l2pPage struct{ offset, size, entries int64 }
 
 func (filesystem *FS) readIndex(ctx context.Context, file *revisionFile, path string, info os.FileInfo) error {
-	if cached, ok := filesystem.headers.get(path); ok {
-		if cached.cachePrefix == filesystem.cachePrefix &&
-			cached.info.Size() == info.Size() &&
+	key := headerCacheKey{repo: filesystem.cachePrefix, path: path}
+	if cached, ok := filesystem.headers.get(key); ok {
+		if cached.info.Size() == info.Size() &&
 			cached.info.ModTime().Equal(info.ModTime()) &&
 			os.SameFile(cached.info, info) {
 			file.index = cached
 			file.pages = &filesystem.pages
 			return nil
 		}
-		filesystem.headers.remove(path)
+		filesystem.headers.remove(key)
 	}
-	h, err := filesystem.headers.getOrLoad(ctx, path, func(loadCtx context.Context) (*l2pHeader, int, error) {
+	h, err := filesystem.headers.getOrLoad(ctx, key, func(loadCtx context.Context) (*l2pHeader, int, error) {
 		loaded, loadErr := readHeader(loadCtx, file.reader, info.Size(), file.first, file.count)
 		if loadErr != nil {
 			return nil, 0, loadErr
 		}
-		loaded.cachePrefix = filesystem.cachePrefix
 		loaded.info = info
 		loaded.generation = new(byte)
 		cost := l2pHeaderBaseCost + len(path) + len(filesystem.cachePrefix) + l2pHeaderSliceEntryCost*len(loaded.revisions)

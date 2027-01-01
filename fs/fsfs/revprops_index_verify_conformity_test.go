@@ -180,7 +180,7 @@ func TestPinnedRevpropWriteCacheHeaderIsolationAndRootNodeVerify(t *testing.T) {
 		t.Fatalf("fs1 RevisionRoot(0): %v", err)
 	}
 	r0Path := fs1Cached.unpackedRevisionPath(0)
-	hdr1, ok := sharedCache.headers.get(r0Path)
+	hdr1, ok := sharedCache.headers.get(headerCacheKey{repo: fs1Cached.cachePrefix, path: r0Path})
 	if !ok || hdr1 == nil {
 		t.Fatal("expected fs1 r0 header in sharedCache.headers")
 	}
@@ -209,10 +209,12 @@ func TestPinnedRevpropWriteCacheHeaderIsolationAndRootNodeVerify(t *testing.T) {
 	if _, err = fs2Cached.RevisionRoot(ctx, 0); err != nil {
 		t.Fatalf("fs2 RevisionRoot(0): %v", err)
 	}
-	hdr2, ok := sharedCache.headers.get(r0Path)
-	if !ok || hdr2 == nil || hdr2.generation == gen1 || hdr2.cachePrefix != fs2Cached.cachePrefix {
+	hdr2, ok := sharedCache.headers.get(headerCacheKey{repo: fs2Cached.cachePrefix, path: r0Path})
+	if !ok || hdr2 == nil || hdr2.generation == gen1 {
 		t.Fatalf("sharedCache.headers reused stale fs1 l2pHeader across recreated instance")
 	}
+	verifyOverlappingReadIndexLoadsIsolated(t, fs2Cached, r0Path, r0Info2, sharedCache)
+	verifySplitManifestPublishCleanupSemantics(t)
 
 	// 3. In-root symlink at loose revprop target is rejected on replaceRevpropInRoot
 	// without altering db/current permissions or contents.
@@ -274,10 +276,10 @@ func verifyInRootLooseRevpropSymlinkGuard(t *testing.T, fsys *FS, repoDir string
 	if err != nil {
 		t.Fatalf("openDBRoot: %v", err)
 	}
-	repErr := replaceRevpropInRoot(dbRoot, filepath.Join("revprops", "0", "0"), []byte("END\n"), 0o444, true)
+	published, repErr := replaceRevpropInRoot(dbRoot, filepath.Join("revprops", "0", "0"), []byte("END\n"), 0o444, true)
 	_ = dbRoot.Close()
-	if !errors.Is(repErr, svn.ErrFSCorrupt) {
-		t.Fatalf("replaceRevpropInRoot(in-root symlink) = %v, want ErrFSCorrupt", repErr)
+	if published || !errors.Is(repErr, svn.ErrFSCorrupt) {
+		t.Fatalf("replaceRevpropInRoot(in-root symlink) = (%v, %v), want (false, ErrFSCorrupt)", published, repErr)
 	}
 	_ = os.Remove(r0Prop)
 	if err = os.WriteFile(r0Prop, origR0, 0o444); err != nil {
@@ -286,5 +288,118 @@ func verifyInRootLooseRevpropSymlinkGuard(t *testing.T, fsys *FS, repoDir string
 	curInfo, err := os.Stat(curPath)
 	if err != nil || curInfo.Mode().Perm() != 0o640 || string(testutil.ReadFile(t, curPath)) != "0\n" {
 		t.Fatalf("db/current mutated after symlink revprop write: info=%v err=%v", curInfo, err)
+	}
+}
+
+func verifyOverlappingReadIndexLoadsIsolated(t *testing.T, tmpl *FS, r0Path string, info os.FileInfo, sharedCache *Cache) {
+	t.Helper()
+	ctx := t.Context()
+
+	const (
+		oldPrefix = "old-instance-prefix"
+		newPrefix = "new-instance-prefix"
+	)
+	newFS := &FS{Cache: sharedCache, cachePrefix: newPrefix}
+
+	dbRoot, err := tmpl.openDBRoot()
+	if err != nil {
+		t.Fatalf("openDBRoot: %v", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+	fNew, err := dbRoot.Open(filepath.Join("revs", "0", "0"))
+	if err != nil {
+		t.Fatalf("dbRoot.Open(revs/0/0): %v", err)
+	}
+	defer func() { _ = fNew.Close() }()
+	newFile := &revisionFile{
+		reader: fNew,
+		size:   info.Size(),
+		first:  0,
+		count:  1,
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	oldHdr := &l2pHeader{info: info, generation: new(byte)}
+	oldErrCh := make(chan error, 1)
+	go func() {
+		_, loadErr := sharedCache.headers.getOrLoad(ctx, headerCacheKey{repo: oldPrefix, path: r0Path}, func(context.Context) (*l2pHeader, int, error) {
+			close(entered)
+			<-release
+			return oldHdr, l2pHeaderBaseCost, nil
+		})
+		oldErrCh <- loadErr
+	}()
+	<-entered
+
+	// If headers were keyed by path alone, newFS.readIndex would block on release
+	// and coalesce onto oldHdr. With headerCacheKey{repo, path}, newFS completes
+	// independently with its own loaded l2pHeader while oldFS's load is still blocked.
+	doneNew := make(chan error, 1)
+	go func() {
+		doneNew <- newFS.readIndex(ctx, newFile, r0Path, info)
+	}()
+	select {
+	case rErr := <-doneNew:
+		if rErr != nil {
+			close(release)
+			t.Fatalf("newFS.readIndex during overlapping oldFS load: %v", rErr)
+		}
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("newFS.readIndex coalesced/blocked on overlapping oldFS load")
+	}
+	close(release)
+	if err = <-oldErrCh; err != nil {
+		t.Fatalf("oldFS getOrLoad: %v", err)
+	}
+	if newFile.index == nil || newFile.index == oldHdr || newFile.index.generation == oldHdr.generation {
+		t.Fatalf("overlapping readIndex reused oldHdr: got %p, old %p", newFile.index, oldHdr)
+	}
+}
+
+func verifySplitManifestPublishCleanupSemantics(t *testing.T) {
+	t.Helper()
+	rootDir := t.TempDir()
+	dbRoot, err := os.OpenRoot(rootDir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+	if err = dbRoot.MkdirAll("revprops/0.pack", 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	// Pre-publication failure (published == false) deletes newly staged split packs.
+	preChunk := "revprops/0.pack/1.1"
+	if err = dbRoot.WriteFile(preChunk, []byte("chunk"), 0o600); err != nil {
+		t.Fatalf("WriteFile(preChunk): %v", err)
+	}
+	preErr := publishSplitRevpropManifest(dbRoot, "revprops/0.pack/manifest", []byte("1.1\n"), 0o600, []string{preChunk}, func(*os.Root, string, []byte, os.FileMode) (bool, error) {
+		return false, errors.New("pre-rename failure")
+	})
+	if preErr == nil {
+		t.Fatal("expected pre-rename publishSplitRevpropManifest error")
+	}
+	if _, stErr := dbRoot.Stat(preChunk); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("Stat(preChunk after pre-publication failure) = %v, want os.ErrNotExist", stErr)
+	}
+
+	// Post-publication failure (published == true) retains newly referenced split packs.
+	postChunk := "revprops/0.pack/2.1"
+	if err = dbRoot.WriteFile(postChunk, []byte("live-chunk"), 0o600); err != nil {
+		t.Fatalf("WriteFile(postChunk): %v", err)
+	}
+	postErr := publishSplitRevpropManifest(dbRoot, "revprops/0.pack/manifest", []byte("2.1\n"), 0o600, []string{postChunk}, func(r *os.Root, mRel string, data []byte, perm os.FileMode) (bool, error) {
+		if wErr := r.WriteFile(mRel, data, perm); wErr != nil {
+			return false, wErr
+		}
+		return true, errors.New("post-rename finalize failure")
+	})
+	if postErr == nil {
+		t.Fatal("expected post-rename publishSplitRevpropManifest error")
+	}
+	if got, rErr := dbRoot.ReadFile(postChunk); rErr != nil || string(got) != "live-chunk" {
+		t.Fatalf("ReadFile(postChunk after post-publication failure) = (%q, %v), want (\"live-chunk\", nil)", got, rErr)
 	}
 }

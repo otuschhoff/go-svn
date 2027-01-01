@@ -219,7 +219,7 @@ func verifyZeroModeAndInRootPackSymlinkGuards(t *testing.T, fsys *FS, repoDir st
 		t.Fatalf("OpenRoot(zeroDir): %v", err)
 	}
 	defer func() { _ = zeroRoot.Close() }()
-	if err = replaceRevpropInRoot(zeroRoot, "zero-revprop", []byte("END\n"), 0, false); err != nil {
+	if _, err = replaceRevpropInRoot(zeroRoot, "zero-revprop", []byte("END\n"), 0, false); err != nil {
 		t.Fatalf("replaceRevpropInRoot(perm=0): %v", err)
 	}
 	t.Cleanup(func() { _ = zeroRoot.Chmod("zero-revprop", 0o600) })

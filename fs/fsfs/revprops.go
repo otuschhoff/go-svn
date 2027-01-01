@@ -385,26 +385,26 @@ func resolveRevpropBasePerm(dbRoot *os.Root) os.FileMode {
 	return revpropFileMode
 }
 
-func replaceRevpropInRoot(dbRoot *os.Root, relPath string, data []byte, defaultPerm os.FileMode, preserveDstPerm bool) error {
+func replaceRevpropInRoot(dbRoot *os.Root, relPath string, data []byte, defaultPerm os.FileMode, preserveDstPerm bool) (bool, error) {
 	targetPerm := defaultPerm
 	if dstInfo, statErr := dbRoot.Lstat(relPath); statErr == nil {
 		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
-			return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("%s: revprop target %q is not a regular file", svn.ErrFSCorrupt, relPath))
+			return false, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("%s: revprop target %q is not a regular file", svn.ErrFSCorrupt, relPath))
 		}
 		if preserveDstPerm {
 			targetPerm = dstInfo.Mode().Perm()
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("stat revprop target %s: %w", relPath, statErr)
+		return false, fmt.Errorf("stat revprop target %s: %w", relPath, statErr)
 	}
 	tmp, tmpRel, err := openTempInDBRoot(dbRoot, filepath.Dir(relPath), txnTempFileMode)
 	if err != nil {
-		return err
+		return false, err
 	}
 	tmpInfo, err := stageRevpropTemp(tmp, data, targetPerm)
 	if err != nil {
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
-		return err
+		return false, err
 	}
 	return publishPinnedRevpropInRoot(dbRoot, tmpRel, relPath, tmp, tmpInfo, targetPerm)
 }
@@ -427,40 +427,42 @@ func stageRevpropTemp(tmp *os.File, data []byte, perm os.FileMode) (os.FileInfo,
 	return tmpInfo, nil
 }
 
-func publishPinnedRevpropInRoot(dbRoot *os.Root, tmpRel, relPath string, tmp *os.File, tmpInfo os.FileInfo, perm os.FileMode) error {
+// publishPinnedRevpropInRoot returns published=true once renameInDBRootRetry
+// commits the atomic destination replacement so callers never delete newly
+// referenced split packs on post-rename verification/close/attribute errors.
+func publishPinnedRevpropInRoot(dbRoot *os.Root, tmpRel, relPath string, tmp *os.File, tmpInfo os.FileInfo, perm os.FileMode) (bool, error) {
 	const corruptMsg = "staged revprop file changed during publication"
 	pin, err := preparePinnedForRename(dbRoot, tmpRel, tmp, tmpInfo, corruptMsg)
 	if err != nil {
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
-		return err
+		return false, err
 	}
 	if err = verifyStagedEntryInRoot(dbRoot, tmpRel, tmpInfo, corruptMsg); err != nil {
 		_ = pin.Close()
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
-		return err
+		return false, err
 	}
 	if err = renameInDBRootRetry(dbRoot, tmpRel, relPath); err != nil {
 		_ = pin.Close()
 		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
-		return err
+		return false, err
 	}
 	if err = verifyStagedEntryInRoot(dbRoot, relPath, tmpInfo, corruptMsg); err != nil {
 		_ = pin.Close()
-		cleanupStagedTempInRoot(dbRoot, tmpRel, tmpInfo)
-		return err
+		return true, err
 	}
 	closeErr := pin.Close()
 	if closeErr == nil && runtime.GOOS == "windows" && perm&0o200 == 0 {
 		_, closeErr = setWindowsReadOnlyInRoot(dbRoot, relPath, tmpInfo, true)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("finalize revprop %s: %w", relPath, closeErr)
+		return true, fmt.Errorf("finalize revprop %s: %w", relPath, closeErr)
 	}
-	return nil
+	return true, nil
 }
 
 func writeRevpropFileAtomicInRoot(dbRoot *os.Root, relPath string, data []byte, defaultPerm os.FileMode) error {
-	if err := replaceRevpropInRoot(dbRoot, relPath, data, defaultPerm, true); err != nil {
+	if _, err := replaceRevpropInRoot(dbRoot, relPath, data, defaultPerm, true); err != nil {
 		return err
 	}
 	return syncDirInDBRoot(dbRoot, filepath.Dir(relPath))
@@ -762,10 +764,14 @@ func stageSplitRevpropChunksInRoot(
 		splitRel := filepath.Join(relDir, file)
 		// Apply the source pack / db/current permission unconditionally rather than
 		// preserving any mode left on an unreferenced orphan split chunk.
-		if err = replaceRevpropInRoot(dbRoot, splitRel, encoded, defaultPerm, false); err != nil {
+		var placed bool
+		placed, err = replaceRevpropInRoot(dbRoot, splitRel, encoded, defaultPerm, false)
+		if placed {
+			created = append(created, splitRel)
+		}
+		if err != nil {
 			return nil, err
 		}
-		created = append(created, splitRel)
 		if err = syncDirInDBRoot(dbRoot, relDir); err != nil {
 			return nil, err
 		}
@@ -824,8 +830,9 @@ func (filesystem *FS) writeRevpropPackInRoot(
 		return err
 	}
 	manifestRel := filepath.Join(relDir, "manifest")
-	if err := replaceRevpropInRoot(dbRoot, manifestRel, formatRevpropManifestBytes(manifest), defaultPerm, true); err != nil {
-		cleanupSplitRevpropPacksInRoot(dbRoot, created)
+	if err := publishSplitRevpropManifest(dbRoot, manifestRel, formatRevpropManifestBytes(manifest), defaultPerm, created, func(mRoot *os.Root, mRel string, data []byte, perm os.FileMode) (bool, error) {
+		return replaceRevpropInRoot(mRoot, mRel, data, perm, true)
+	}); err != nil {
 		return err
 	}
 	// Once manifest has been atomically renamed, new split packs are live and
@@ -834,6 +841,24 @@ func (filesystem *FS) writeRevpropPackInRoot(
 		return err
 	}
 	return removeInDBRootIfExists(dbRoot, relName)
+}
+
+func publishSplitRevpropManifest(
+	dbRoot *os.Root,
+	manifestRel string,
+	manifestBytes []byte,
+	defaultPerm os.FileMode,
+	created []string,
+	publish func(*os.Root, string, []byte, os.FileMode) (bool, error),
+) error {
+	published, err := publish(dbRoot, manifestRel, manifestBytes, defaultPerm)
+	if err != nil {
+		if !published {
+			cleanupSplitRevpropPacksInRoot(dbRoot, created)
+		}
+		return err
+	}
+	return nil
 }
 
 // A split may replace only the contiguous run of manifest entries for the old pack.

@@ -76,7 +76,7 @@ type Cache struct {
 	repBases         readCache[repBaseKey, cachedRepBase]
 	origins          readCache[nodeOriginKey, svn.Revnum]
 	changes          readCache[revCacheKey, []fsapi.PathChange]
-	headers          readCache[string, *l2pHeader]
+	headers          readCache[headerCacheKey, *l2pHeader]
 	pages            readCache[pageKey, []int64]
 	directories      readCache[repKey, map[string]directoryEntry]
 	largeDirs        flightlru.Shard[repKey, map[string]directoryEntry]
@@ -98,6 +98,11 @@ type repBaseKey struct {
 type revCacheKey struct {
 	repo string
 	rev  svn.Revnum
+}
+
+type headerCacheKey struct {
+	repo string
+	path string
 }
 
 type nodeOriginKey struct {

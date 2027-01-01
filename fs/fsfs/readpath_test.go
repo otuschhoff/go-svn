@@ -186,7 +186,7 @@ func TestCheckoutReusesIndex(t *testing.T) {
 	if !ok || &before[0] != &after[0] {
 		t.Fatal("reparsed L2P during checkout")
 	}
-	h, ok := f.headers.get(file.reader.Name())
+	h, ok := f.headers.get(headerCacheKey{repo: f.cachePrefix, path: file.reader.Name()})
 	if !ok || h != file.index {
 		t.Fatal("reparsed header during checkout")
 	}
