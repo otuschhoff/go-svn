@@ -4,14 +4,11 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -38,35 +35,28 @@ type CreateOptions struct {
 }
 
 func validateCreateCompression(format int, compression Compression) error {
-	switch compression {
-	case "":
+	if compression == "" {
 		return nil
-	case CompressionNone:
-		if format >= 2 && format < minDeltificationFormat {
-			return svn.NewError(svn.ErrFSUnsupportedFormat, fmt.Sprintf("compression override %q requires FSFS format 4", compression))
-		}
-		return nil
-	case CompressionZlib, "zlib-5":
-		if format < 2 {
-			return svn.NewError(svn.ErrFSUnsupportedFormat, "zlib compression requires FSFS format 2")
-		}
-		if format < minDeltificationFormat && compression != CompressionZlib {
-			return svn.NewError(svn.ErrFSUnsupportedFormat, fmt.Sprintf("compression override %q requires FSFS format 4", compression))
-		}
-		return nil
-	case "zlib-1", "zlib-2", "zlib-3", "zlib-4", "zlib-6", "zlib-7", "zlib-8", "zlib-9":
-		if format < minDeltificationFormat {
-			return svn.NewError(svn.ErrFSUnsupportedFormat, fmt.Sprintf("compression override %q requires FSFS format 4", compression))
-		}
-		return nil
-	case CompressionLZ4:
+	}
+	if !compression.Valid() {
+		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid compression %q", compression))
+	}
+	if compression == CompressionLZ4 {
 		if format < defaultFSFSFormat {
 			return svn.NewError(svn.ErrFSUnsupportedFormat, "lz4 compression requires FSFS format 8")
 		}
 		return nil
-	default:
-		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid compression %q", compression))
 	}
+	if compression != CompressionNone && format < 2 {
+		return svn.NewError(svn.ErrFSUnsupportedFormat, "zlib compression requires FSFS format 2")
+	}
+	if format < minDeltificationFormat {
+		isDefault := (format == 1 && compression == CompressionNone) || (format >= 2 && compression == CompressionZlib)
+		if !isDefault {
+			return svn.NewError(svn.ErrFSUnsupportedFormat, fmt.Sprintf("compression override %q requires FSFS format 4", compression))
+		}
+	}
+	return nil
 }
 
 // Create initializes a new repository directory with an empty revision zero.
@@ -109,7 +99,7 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 			_ = os.RemoveAll(absolute)
 		}
 	}()
-	if err = initializeRepository(absolute, options); err != nil {
+	if err = initializeRepository(ctx, absolute, options); err != nil {
 		return nil, err
 	}
 	if err = ctx.Err(); err != nil {
@@ -119,7 +109,41 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 	return Open(ctx, absolute)
 }
 
-func initializeRepository(absolute string, options CreateOptions) error {
+type repoSeedFile struct {
+	rel     string
+	content string
+	mode    os.FileMode
+}
+
+//nolint:gochecknoglobals // immutable seed files written once per Create without map/sort churn
+var staticRepoSeedFiles = [...]repoSeedFile{
+	{"README.txt", "This is a Subversion repository; use the 'svnadmin' tool to examine it.\n", txnFileMode},
+	{"conf/authz", "[aliases]\n[groups]\n", txnFileMode},
+	{"conf/hooks-env.tmpl", "[default]\n", txnFileMode},
+	{"conf/passwd", "[users]\n", txnFileMode},
+	{"conf/svnserve.conf", "[general]\n", txnFileMode},
+	{"db/fs-type", "fsfs\n", txnFileMode},
+	{"db/write-lock", "", txnFileMode},
+	{"hooks/post-commit.tmpl", "#!/bin/sh\nexit 0\n", hookTmplMode},
+	{"hooks/post-lock.tmpl", "#!/bin/sh\nexit 0\n", hookTmplMode},
+	{"hooks/post-revprop-change.tmpl", "#!/bin/sh\nexit 0\n", hookTmplMode},
+	{"hooks/post-unlock.tmpl", "#!/bin/sh\nexit 0\n", hookTmplMode},
+	{"hooks/pre-commit.tmpl", "#!/bin/sh\nexit 0\n", hookTmplMode},
+	{"hooks/pre-lock.tmpl", "#!/bin/sh\nexit 0\n", hookTmplMode},
+	{"hooks/pre-revprop-change.tmpl", "#!/bin/sh\nexit 0\n", hookTmplMode},
+	{"hooks/pre-unlock.tmpl", "#!/bin/sh\nexit 0\n", hookTmplMode},
+	{"hooks/start-commit.tmpl", "#!/bin/sh\nexit 0\n", hookTmplMode},
+	{"locks/db-logs.lock", "", txnFileMode},
+	{"locks/db.lock", "", txnFileMode},
+}
+
+func initializeRepository(ctx context.Context, absolute string, options CreateOptions) error {
+	repoRoot, err := os.OpenRoot(absolute)
+	if err != nil {
+		return fmt.Errorf("open new repository root: %w", err)
+	}
+	defer func() { _ = repoRoot.Close() }()
+
 	// fs_fs.c:1827-1906: before format 3, r0 is a file directly under revs.
 	revs, revprops := "db/revs", "db/revprops"
 	formatData := strconv.Itoa(options.Format) + "\n"
@@ -131,14 +155,17 @@ func initializeRepository(absolute string, options CreateOptions) error {
 	}
 	directories = append(directories, revs, revprops)
 	for _, directory := range directories {
-		if err := os.MkdirAll(filepath.Join(absolute, directory), repoDirMode); err != nil {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = repoRoot.MkdirAll(directory, repoDirMode); err != nil {
 			return fmt.Errorf("create repository subdirectory: %w", err)
 		}
 	}
 	if options.Format >= minLogAddressingFormat {
 		formatData += "addressing logical\n"
 	}
-	if err := writeRepositoryMetadata(absolute, options, formatData); err != nil {
+	if err = writeRepositoryMetadata(ctx, repoRoot, options, formatData); err != nil {
 		return err
 	}
 	format, err := parseFormat([]byte(formatData))
@@ -149,7 +176,7 @@ func initializeRepository(absolute string, options CreateOptions) error {
 	if err != nil {
 		return err
 	}
-	if err = os.WriteFile(filepath.Join(absolute, revs, "0"), revisionData, publishedRevMode); err != nil {
+	if err = repoRoot.WriteFile(revs+"/0", revisionData, publishedRevMode); err != nil {
 		return fmt.Errorf("write revision zero: %w", err)
 	}
 	props := acquireTxnScratchBuf()
@@ -157,65 +184,60 @@ func initializeRepository(absolute string, options CreateOptions) error {
 	if err = hashfile.Write(props, svn.Props{svnprops.Date: []byte(svn.FormatDate(time.Now().UTC()))}); err != nil {
 		return err
 	}
-	if err = os.WriteFile(filepath.Join(absolute, revprops, "0"), props.Bytes(), publishedRevMode); err != nil {
+	if err = repoRoot.WriteFile(revprops+"/0", props.Bytes(), publishedRevMode); err != nil {
 		return fmt.Errorf("write revision zero properties: %w", err)
 	}
 	return nil
 }
 
-func writeRepositoryMetadata(absolute string, options CreateOptions, formatData string) error {
-	uuid := randomUUID()
-	uuidData := uuid + "\n"
-	if options.Format >= minLogAddressingFormat {
-		uuidData += randomUUID() + "\n"
-	}
-	files := map[string]string{
-		"format":                         "5\n",
-		"README.txt":                     "This is a Subversion repository; use the 'svnadmin' tool to examine it.\n",
-		"db/format":                      formatData,
-		"db/fs-type":                     "fsfs\n",
-		"db/current":                     "0\n",
-		"db/uuid":                        uuidData,
-		"db/write-lock":                  "",
-		"locks/db.lock":                  "",
-		"locks/db-logs.lock":             "",
-		"conf/svnserve.conf":             "[general]\n",
-		"conf/passwd":                    "[users]\n",
-		"conf/authz":                     "[aliases]\n[groups]\n",
-		"conf/hooks-env.tmpl":            "[default]\n",
-		"hooks/start-commit.tmpl":        "#!/bin/sh\nexit 0\n",
-		"hooks/pre-commit.tmpl":          "#!/bin/sh\nexit 0\n",
-		"hooks/post-commit.tmpl":         "#!/bin/sh\nexit 0\n",
-		"hooks/pre-lock.tmpl":            "#!/bin/sh\nexit 0\n",
-		"hooks/post-lock.tmpl":           "#!/bin/sh\nexit 0\n",
-		"hooks/pre-unlock.tmpl":          "#!/bin/sh\nexit 0\n",
-		"hooks/post-unlock.tmpl":         "#!/bin/sh\nexit 0\n",
-		"hooks/pre-revprop-change.tmpl":  "#!/bin/sh\nexit 0\n",
-		"hooks/post-revprop-change.tmpl": "#!/bin/sh\nexit 0\n",
-	}
-	if options.Format == 1 {
-		files["format"] = "3\n"
-	}
-	if options.Format < legacyTxnFormatCutoff {
-		files["db/current"] = "0 1 1\n"
-	} else {
-		files["db/txn-current"] = "0\n"
-		files["db/txn-current-lock"] = ""
-	}
-	if options.Format >= minDeltificationFormat {
-		files["db/min-unpacked-rev"] = "0\n"
-		files["db/fsfs.conf"] = createFSFSConfig(options)
-	}
-	for _, name := range slices.Sorted(maps.Keys(files)) {
-		mode := os.FileMode(txnFileMode)
-		if strings.HasPrefix(name, "hooks/") && strings.HasSuffix(name, ".tmpl") {
-			mode = hookTmplMode
+func writeSeedFiles(ctx context.Context, repoRoot *os.Root, items []repoSeedFile) error {
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if err := os.WriteFile(filepath.Join(absolute, name), []byte(files[name]), mode); err != nil {
+		if err := repoRoot.WriteFile(item.rel, []byte(item.content), item.mode); err != nil {
 			return fmt.Errorf("write repository metadata: %w", err)
 		}
 	}
 	return nil
+}
+
+func writeRepositoryMetadata(ctx context.Context, repoRoot *os.Root, options CreateOptions, formatData string) error {
+	if err := writeSeedFiles(ctx, repoRoot, staticRepoSeedFiles[:]); err != nil {
+		return err
+	}
+	repoFmt := "5\n"
+	if options.Format == 1 {
+		repoFmt = "3\n"
+	}
+	uuidData := randomUUID() + "\n"
+	if options.Format >= minLogAddressingFormat {
+		uuidData += randomUUID() + "\n"
+	}
+	currentData := "0\n"
+	if options.Format < legacyTxnFormatCutoff {
+		currentData = "0 1 1\n"
+	}
+	dynamic := make([]repoSeedFile, 0, 8)
+	dynamic = append(dynamic,
+		repoSeedFile{"format", repoFmt, txnFileMode},
+		repoSeedFile{"db/format", formatData, txnFileMode},
+		repoSeedFile{"db/uuid", uuidData, txnFileMode},
+		repoSeedFile{"db/current", currentData, txnFileMode},
+	)
+	if options.Format >= legacyTxnFormatCutoff {
+		dynamic = append(dynamic,
+			repoSeedFile{"db/txn-current", "0\n", txnFileMode},
+			repoSeedFile{"db/txn-current-lock", "", txnFileMode},
+		)
+	}
+	if options.Format >= minDeltificationFormat {
+		dynamic = append(dynamic,
+			repoSeedFile{"db/min-unpacked-rev", "0\n", txnFileMode},
+			repoSeedFile{"db/fsfs.conf", createFSFSConfig(options), txnFileMode},
+		)
+	}
+	return writeSeedFiles(ctx, repoRoot, dynamic)
 }
 
 const (
@@ -273,9 +295,7 @@ func createFSFSConfig(options CreateOptions) string {
 
 func randomUUID() string {
 	var value [16]byte
-	if _, err := rand.Read(value[:]); err != nil {
-		binary.BigEndian.PutUint64(value[8:], uint64(time.Now().UnixNano()))
-	}
+	_, _ = rand.Read(value[:])
 	return formatUUIDv4(value)
 }
 

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/svnio"
@@ -209,9 +210,16 @@ func loadRepoMeta(ctx context.Context, absolute string, cache *Cache) (cachedRep
 		cache.repos.remove(absolute)
 	}
 	return cache.repos.getOrLoad(ctx, absolute, func(context.Context) (cachedRepoMeta, int, error) {
-		meta, err := readRepoMetaFromDisk(absolute, stamps)
+		before, beforeOK := readRepoMetaStamps(absolute)
+		meta, err := readRepoMetaFromDisk(absolute, before)
 		if err != nil {
 			return cachedRepoMeta{}, 0, err
+		}
+		after, afterOK := readRepoMetaStamps(absolute)
+		if !beforeOK || !afterOK || !before.matches(after) {
+			// Concurrent metadata update raced with readRepoMetaFromDisk; return
+			// the loaded metadata without caching a potentially torn stamp pair.
+			return meta, 0, nil
 		}
 		return meta, cachedEntryBaseCost + len(absolute) + len(meta.cachePrefix), nil
 	})
@@ -331,6 +339,29 @@ func readVersionNumber(path string) (int64, error) {
 	return n, nil
 }
 
+func verifyFSTypeFile(absolute string) error {
+	fsType, err := readRegularFileBounded(filepath.Join(absolute, "db", "fs-type"), maxSmallMetadataBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return fmt.Errorf("read fs-type: %w", err)
+		}
+		if errors.Is(err, errNotRegularMetadataFile) {
+			return svn.NewError(svn.ErrFSCorrupt, "fs-type is not a regular file")
+		}
+		if errors.Is(err, svnio.ErrFileTooLarge) {
+			return svn.NewError(svn.ErrFSCorrupt, "fs-type exceeds maximum size")
+		}
+		return svn.Wrap(svn.ErrFSNotFound, "read fs-type: "+err.Error(), err)
+	}
+	if bytes.IndexByte(fsType, 0) >= 0 {
+		return svn.NewError(svn.ErrFSCorrupt, "fs-type contains NUL byte")
+	}
+	if strings.TrimSpace(string(fsType)) != fsTypeFSFS {
+		return formatError("filesystem type is not fsfs")
+	}
+	return nil
+}
+
 func readFSFSFormat(absolute string) (Format, error) {
 	repositoryFormat, err := readVersionNumber(filepath.Join(absolute, "format"))
 	if err != nil {
@@ -345,27 +376,17 @@ func readFSFSFormat(absolute string) (Format, error) {
 	if repositoryFormat != repoFormatV5 && repositoryFormat != repoFormatV3 {
 		return Format{}, formatError("unsupported repository format %d", repositoryFormat)
 	}
-	fsType, err := svnio.ReadFileLimit(filepath.Join(absolute, "db", "fs-type"), maxSmallMetadataBytes)
-	if err != nil {
-		if errors.Is(err, os.ErrPermission) {
-			return Format{}, fmt.Errorf("read fs-type: %w", err)
-		}
-		if errors.Is(err, svnio.ErrFileTooLarge) {
-			return Format{}, svn.NewError(svn.ErrFSCorrupt, "fs-type exceeds maximum size")
-		}
-		return Format{}, svn.Wrap(svn.ErrFSNotFound, "read fs-type: "+err.Error(), err)
+	if err = verifyFSTypeFile(absolute); err != nil {
+		return Format{}, err
 	}
-	if bytes.IndexByte(fsType, 0) >= 0 {
-		return Format{}, svn.NewError(svn.ErrFSCorrupt, "fs-type contains NUL byte")
-	}
-	if strings.TrimSpace(string(fsType)) != fsTypeFSFS {
-		return Format{}, formatError("filesystem type is not fsfs")
-	}
-	data, err := svnio.ReadFileLimit(filepath.Join(absolute, "db", "format"), maxSmallMetadataBytes)
+	data, err := readRegularFileBounded(filepath.Join(absolute, "db", "format"), maxSmallMetadataBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		data, err = []byte("1\n"), nil
 	}
 	if err != nil {
+		if errors.Is(err, errNotRegularMetadataFile) {
+			return Format{}, svn.NewError(svn.ErrFSCorrupt, "db/format is not a regular file")
+		}
 		if errors.Is(err, svnio.ErrFileTooLarge) {
 			return Format{}, svn.NewError(svn.ErrFSCorrupt, "db/format exceeds maximum size")
 		}
@@ -502,7 +523,7 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 		if filesystem.instanceID != "" {
 			data += filesystem.instanceID + "\n"
 		}
-		if err := writeFileAtomic(filepath.Join(filesystem.path, "db", "uuid"), []byte(data), uuidFilePerm); err != nil {
+		if err := writeUUIDInDBRoot(filepath.Join(filesystem.path, "db"), []byte(data)); err != nil {
 			return err
 		}
 		filesystem.uuidMu.Lock()
@@ -513,6 +534,123 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 		}
 		return nil
 	})
+}
+
+func openDBRootTempFile(dbRoot *os.Root, prefix string, mode os.FileMode) (*os.File, string, error) {
+	var suffix [16]byte
+	for range maxTxnTempRetries {
+		tmpRel := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		f, err := dbRoot.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		if err == nil {
+			return f, tmpRel, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, tmpRel, fmt.Errorf("create temp file %s: %w", tmpRel, err)
+		}
+	}
+	tmpRel := prefix + randomUUID()
+	f, err := dbRoot.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return nil, tmpRel, fmt.Errorf("create temp file %s: %w", tmpRel, err)
+	}
+	return f, tmpRel, nil
+}
+
+func writeUUIDInDBRoot(dbDir string, data []byte) error {
+	dbRoot, err := os.OpenRoot(dbDir)
+	if err != nil {
+		return fmt.Errorf("open repository db root: %w", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+	targetPerm, hasExplicitPerm, err := resolveUUIDTargetPerm(dbRoot)
+	if err != nil {
+		return err
+	}
+	stageMode := os.FileMode(uuidFilePerm)
+	if hasExplicitPerm {
+		stageMode = txnTempFileMode
+	}
+	tmp, tmpRel, err := openDBRootTempFile(dbRoot, ".uuid-tmp-", stageMode)
+	if err != nil {
+		return err
+	}
+	if err = writeAndSyncTempUUID(tmp, data, targetPerm, hasExplicitPerm); err != nil {
+		_ = dbRoot.Remove(tmpRel)
+		return err
+	}
+	if err = renameInRootWithRetry(dbRoot, tmpRel, "uuid"); err != nil {
+		_ = dbRoot.Remove(tmpRel)
+		return err
+	}
+	return syncOpenedDBRoot(dbRoot)
+}
+
+func resolveUUIDTargetPerm(dbRoot *os.Root) (os.FileMode, bool, error) {
+	var perm os.FileMode
+	hasExplicit := false
+	if curInfo, curErr := dbRoot.Stat("current"); curErr == nil {
+		perm, hasExplicit = curInfo.Mode().Perm(), true
+	}
+	dstInfo, statErr := dbRoot.Lstat("uuid")
+	if statErr == nil {
+		if !dstInfo.Mode().IsRegular() {
+			return 0, false, svn.NewError(svn.ErrFSCorrupt, "db/uuid is not a regular file")
+		}
+		perm, hasExplicit = dstInfo.Mode().Perm(), true
+		if runtime.GOOS == "windows" && perm&0o200 == 0 {
+			_ = dbRoot.Chmod("uuid", perm|0o200)
+		}
+		return perm, hasExplicit, nil
+	}
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return 0, false, fmt.Errorf("stat db/uuid: %w", statErr)
+	}
+	return perm, hasExplicit, nil
+}
+
+func writeAndSyncTempUUID(tmp *os.File, data []byte, targetPerm os.FileMode, hasExplicitPerm bool) error {
+	_, err := tmp.Write(data)
+	if err == nil && hasExplicitPerm {
+		err = tmp.Chmod(targetPerm)
+	}
+	if err == nil {
+		err = syncFile(tmp)
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("write db/uuid temp file: %w", err)
+	}
+	return nil
+}
+
+func renameInRootWithRetry(dbRoot *os.Root, srcRel, dstRel string) error {
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		err := dbRoot.Rename(srcRel, dstRel)
+		if err == nil {
+			return nil
+		}
+		if !shouldRetryConfinedOpen(err, retries) {
+			return fmt.Errorf("replace %s: %w", dstRel, err)
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, winMetadataMaxDelay)
+	}
+}
+
+func syncOpenedDBRoot(dbRoot *os.Root) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dirFile, err := dbRoot.Open(".")
+	if err != nil {
+		return fmt.Errorf("open db directory for sync: %w", err)
+	}
+	syncErr := syncFile(dirFile)
+	closeErr := dirFile.Close()
+	return errors.Join(syncErr, closeErr)
 }
 
 // YoungestRevision reads the most recently published revision number.

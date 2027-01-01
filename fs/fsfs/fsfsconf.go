@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"strconv"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -113,36 +113,18 @@ func defaultConfig(format int) Config {
 
 func readConfig(path string, format int) (Config, error) {
 	result := defaultConfig(format)
-	file, err := os.Open(path) //nolint:gosec // Only db/fsfs.conf under the selected repository is opened.
+	raw, err := readRegularFileBounded(path, maxFSFSConfBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
 	}
 	if err != nil {
-		return Config{}, fmt.Errorf("open fsfs.conf: %w", err)
-	}
-	info, statErr := file.Stat()
-	if statErr != nil {
-		_ = file.Close()
-		return Config{}, fmt.Errorf("stat fsfs.conf: %w", statErr)
-	}
-	if !info.Mode().IsRegular() {
-		_ = file.Close()
-		return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf is not a regular file")
-	}
-	if info.Size() > maxFSFSConfBytes {
-		_ = file.Close()
-		return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf exceeds maximum size")
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(file, maxFSFSConfBytes+1))
-	closeErr := file.Close()
-	if readErr != nil {
-		return Config{}, fmt.Errorf("read fsfs.conf: %w", readErr)
-	}
-	if closeErr != nil {
-		return Config{}, fmt.Errorf("close fsfs.conf: %w", closeErr)
-	}
-	if int64(len(raw)) > maxFSFSConfBytes {
-		return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf exceeds maximum size")
+		if errors.Is(err, errNotRegularMetadataFile) {
+			return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf is not a regular file")
+		}
+		if errors.Is(err, svnio.ErrFileTooLarge) {
+			return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf exceeds maximum size")
+		}
+		return Config{}, fmt.Errorf("read fsfs.conf: %w", err)
 	}
 	if bytes.IndexByte(raw, 0) >= 0 {
 		return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf contains NUL byte")
@@ -188,6 +170,9 @@ func parsePackedRevpropSettings(document *config.Document, format int, result *C
 	packKiB, err := configInt(document, "packed-revprops", "revprop-pack-size", defaultKiB, 1)
 	if err != nil {
 		return err
+	}
+	if packKiB > int64(math.MaxInt)/bytesPerKiB {
+		return svn.NewError(svn.ErrFSCorrupt, "FSFS revprop pack size exceeds addressable limit")
 	}
 	result.RevPropPackSize = packKiB * bytesPerKiB
 	return nil
@@ -250,14 +235,14 @@ func parseRepSettings(document *config.Document, format int, result *Config) err
 }
 
 func configBool(document *config.Document, section, option string, fallback bool) (bool, error) {
-	value := strings.ToLower(strings.TrimSpace(document.Get(section, option, "")))
+	value := strings.TrimSpace(document.Get(section, option, ""))
 	if value == "" {
 		return fallback, nil
 	}
-	switch value {
-	case "yes", "true", "on", "1":
+	switch {
+	case strings.EqualFold(value, "yes"), strings.EqualFold(value, "true"), strings.EqualFold(value, "on"), value == "1":
 		return true, nil
-	case "no", "false", "off", "0":
+	case strings.EqualFold(value, "no"), strings.EqualFold(value, "false"), strings.EqualFold(value, "off"), value == "0":
 		return false, nil
 	default:
 		return fallback, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid boolean %q for [%s] %s", value, section, option))
