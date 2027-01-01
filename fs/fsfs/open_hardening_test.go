@@ -145,10 +145,14 @@ func TestOpenTypedNilCtxUUIDNULFormatCRLFAndCompressionWhitespace(t *testing.T) 
 		t.Fatalf("Open(NUL db/uuid) = %v, want ErrFSCorrupt", err)
 	}
 
-	// parseFormat handles CRLF, blank lines, and empty input without bufio.Scanner allocations.
-	fmtParsed, err := parseFormat([]byte("8\r\n\r\nlayout sharded 1000\r\naddressing logical\r\n"))
+	// parseFormat stops reading options at the first empty line, rejects CRLF
+	// and empty input, and allocates zero heap objects (fs_fs.c:502-528).
+	fmtParsed, err := parseFormat([]byte("8\nlayout sharded 1000\naddressing logical\n\n   \n"))
 	if err != nil || fmtParsed.Number != 8 || fmtParsed.ShardSize != 1000 || fmtParsed.Addressing != AddressingLogical {
-		t.Fatalf("parseFormat(CRLF) = (%+v, %v)", fmtParsed, err)
+		t.Fatalf("parseFormat(LF + empty terminator) = (%+v, %v)", fmtParsed, err)
+	}
+	if _, err = parseFormat([]byte("8\r\nlayout sharded 1000\r\n")); !errors.Is(err, svn.ErrFSUnsupportedFormat) {
+		t.Fatalf("parseFormat(CRLF) = %v, want ErrFSUnsupportedFormat", err)
 	}
 	if _, err = parseFormat(nil); !errors.Is(err, svn.ErrFSUnsupportedFormat) {
 		t.Fatalf("parseFormat(nil) = %v, want ErrFSUnsupportedFormat", err)

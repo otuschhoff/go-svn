@@ -60,20 +60,19 @@ func parseFormat(data []byte) (Format, error) {
 		return Format{}, formatError("FSFS format contains NUL byte")
 	}
 	firstLine, rest, _ := bytes.Cut(data, []byte{'\n'})
-	firstBytes := bytes.TrimSuffix(firstLine, []byte{'\r'})
-	// Apache Subversion 1.15.0 libsvn_fs_fs/fs_fs.c:read_format requires
-	// unsigned ASCII digits with no leading/trailing spaces or '+' prefix.
-	number64, ok := parseNonNegInt64(firstBytes)
+	// Apache Subversion 1.15.0 libsvn_fs_fs/fs_fs.c:502-528 reads LF-delimited
+	// lines (rejecting '\r', spaces, tabs, and '+' prefixes with E125006) and
+	// stops reading options at the first empty line.
+	number64, ok := parseNonNegInt64(firstLine)
 	if !ok || number64 < 1 || number64 == 5 || number64 > 8 {
-		return Format{}, formatError("unsupported FSFS format %q", firstBytes)
+		return Format{}, formatError("unsupported FSFS format %q", firstLine)
 	}
 	format := Format{Number: int(number64), Layout: LayoutLinear, Addressing: AddressingPhysical}
 	for len(rest) > 0 {
 		rawLine, after, _ := bytes.Cut(rest, []byte{'\n'})
 		rest = after
-		rawLine = bytes.TrimSuffix(rawLine, []byte{'\r'})
 		if len(rawLine) == 0 {
-			continue
+			break
 		}
 		if err := format.parseOption(rawLine); err != nil {
 			return Format{}, err

@@ -29,8 +29,8 @@ func TestParseFormatSingleSpaceGrammarAndZeroAllocConformity(t *testing.T) {
 			want: Format{Number: 8, Layout: LayoutSharded, ShardSize: 1000, Addressing: AddressingLogical},
 		},
 		{
-			name: "format8-crlf-blank-lines",
-			raw:  "8\r\n\r\nlayout sharded 4\r\naddressing physical\r\n",
+			name: "format8-empty-line-stops-options",
+			raw:  "8\nlayout sharded 4\naddressing physical\n\n   \nlayout linear\naddressing logical\n",
 			want: Format{Number: 8, Layout: LayoutSharded, ShardSize: 4, Addressing: AddressingPhysical},
 		},
 		{
@@ -61,6 +61,8 @@ func TestParseFormatSingleSpaceGrammarAndZeroAllocConformity(t *testing.T) {
 	}{
 		{"leading-space-version", " 8\nlayout sharded 1000\naddressing logical\n"},
 		{"trailing-space-version", "8 \nlayout sharded 1000\naddressing logical\n"},
+		{"crlf-version", "8\r\nlayout sharded 1000\naddressing logical\n"},
+		{"crlf-option", "8\nlayout sharded 1000\r\naddressing logical\n"},
 		{"tab-version", "\t8\n"},
 		{"tab-layout-tokens", "8\nlayout\tsharded\t1000\naddressing logical\n"},
 		{"double-space-layout", "8\nlayout  sharded 1000\naddressing logical\n"},
