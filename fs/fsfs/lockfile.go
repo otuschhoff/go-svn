@@ -35,20 +35,12 @@ func (filesystem *FS) withDBLock(ctx context.Context, base string, action func()
 	return filesystem.withRepoLock(ctx, base, false, action)
 }
 
-func (filesystem *FS) withWriteLockPostUnlock(ctx context.Context, postUnlock func(), action func() error) error {
-	key, err := repoLockKey(filesystem.path, "write-lock")
-	if err != nil {
-		return err
-	}
-	return withKeyedDBLockPostUnlock(ctx, key, filepath.Join(filesystem.path, "db"), "write-lock", false, postUnlock, action)
-}
-
 func (filesystem *FS) withRepoLock(ctx context.Context, base string, try bool, action func() error) error {
 	key, err := repoLockKey(filesystem.path, base)
 	if err != nil {
 		return err
 	}
-	return withKeyedDBLockPostUnlock(ctx, key, filepath.Join(filesystem.path, "db"), base, try, nil, action)
+	return withKeyedDBLock(ctx, key, filepath.Join(filesystem.path, "db"), base, try, action)
 }
 
 // repoLockKey keys repository locks by the physical identity (device+inode on
@@ -221,7 +213,7 @@ func releaseGateRef(key string, gate *lockGate) {
 // withKeyedDBLock serializes in-process goroutines on key and confines all
 // advisory lock directory/file operations under os.OpenRoot(dbDir) while still
 // allowing <repo> and <repo>/db themselves to be symlinks.
-func withKeyedDBLockPostUnlock(ctx context.Context, key, dbDir, relName string, try bool, postUnlock func(), action func() error) error {
+func withKeyedDBLock(ctx context.Context, key, dbDir, relName string, try bool, action func() error) error {
 	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -244,11 +236,6 @@ func withKeyedDBLockPostUnlock(ctx context.Context, key, dbDir, relName string, 
 		}
 	}
 	defer func() { <-gate.busy }()
-	if postUnlock != nil {
-		// Drain retained descriptors after withDBFileLock releases the OS lock
-		// and strictly before releasing gate.busy to the next waiting goroutine.
-		defer postUnlock()
-	}
 	return withDBFileLock(ctx, dbDir, relName, try, action)
 }
 

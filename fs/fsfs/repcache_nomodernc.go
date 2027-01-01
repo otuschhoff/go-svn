@@ -37,10 +37,3 @@ func migrateWALRepCacheLocked(_ context.Context, _ url.URL, _, _ string, _ os.Fi
 func classifyRepCacheConnectErr(path string, connectErr error) error {
 	return fmt.Errorf("connect representation cache %s: %w", path, connectErr)
 }
-
-func closeRetainedDBHandle(_ string, f *os.File) error {
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close retained db handle: %w", err)
-	}
-	return nil
-}

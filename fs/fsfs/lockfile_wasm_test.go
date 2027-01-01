@@ -13,9 +13,9 @@ func TestWasmLock(t *testing.T) {
 	dir := t.TempDir()
 	key := filepath.Join(dir, "lock")
 	try := func() error {
-		return withKeyedDBLockPostUnlock(t.Context(), key, dir, "lock", true, nil, func() error { return nil })
+		return withKeyedDBLock(t.Context(), key, dir, "lock", true, func() error { return nil })
 	}
-	err := withKeyedDBLockPostUnlock(t.Context(), key, dir, "lock", false, nil, try)
+	err := withKeyedDBLock(t.Context(), key, dir, "lock", false, try)
 	if !errors.Is(err, svn.ErrFSRepBeingWritten) {
 		t.Fatalf("contended lock: %v", err)
 	}

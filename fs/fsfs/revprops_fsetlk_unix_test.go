@@ -90,7 +90,7 @@ func TestRevpropsAndUUIDBackupNoFollowPreserveRawPOSIXFSetlk(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openDBRoot: %v", err)
 	}
-	if _, bakErr := prepareUUIDBackupInRoot(dbRoot, savedUUIDInfo, "corrupt", nil); !errors.Is(bakErr, svn.ErrFSCorrupt) {
+	if _, bakErr := prepareUUIDBackupInRoot(dbRoot, savedUUIDInfo, nil, "corrupt"); !errors.Is(bakErr, svn.ErrFSCorrupt) {
 		_ = dbRoot.Close()
 		t.Fatalf("prepareUUIDBackupInRoot(uuid -> write-lock) = %v, want ErrFSCorrupt", bakErr)
 	}
@@ -107,7 +107,7 @@ func TestRevpropsAndUUIDBackupNoFollowPreserveRawPOSIXFSetlk(t *testing.T) {
 	}
 }
 
-func TestUUIDHardLinkToWriteLockPreservesRawPOSIXFSetlk(t *testing.T) {
+func TestUUIDHardLinksPreserveWriteTxnAndExternalPOSIXFSetlk(t *testing.T) {
 	if probePath := os.Getenv("GOSVN_PROBE_UUID_HARDLINK_FSETLK"); probePath != "" {
 		f, err := os.OpenFile(probePath, os.O_RDWR, 0) //nolint:gosec // child process probes parent's raw F_SETLK lock
 		if err != nil {
@@ -132,12 +132,16 @@ func TestUUIDHardLinkToWriteLockPreservesRawPOSIXFSetlk(t *testing.T) {
 	dbDir := filepath.Join(repoDir, "db")
 	uuidPath := filepath.Join(dbDir, "uuid")
 	wlPath := filepath.Join(dbDir, "write-lock")
-	if err = os.Remove(uuidPath); err != nil {
-		t.Fatalf("Remove(uuid): %v", err)
+
+	// Start a real BeginTxn first so txn-current-lock exists on disk, then abort it.
+	tx0, err := fsys.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatalf("BeginTxn(setup): %v", err)
 	}
-	if err = os.Link(wlPath, uuidPath); err != nil {
-		t.Fatalf("Link(write-lock -> uuid): %v", err)
+	if err = tx0.Abort(ctx); err != nil {
+		t.Fatalf("Abort(setup): %v", err)
 	}
+	txnLockPath := filepath.Join(dbDir, "txn-current-lock")
 
 	wlFile, err := os.OpenFile(wlPath, os.O_RDWR, 0) //nolint:gosec // test lock target
 	if err != nil {
@@ -145,147 +149,97 @@ func TestUUIDHardLinkToWriteLockPreservesRawPOSIXFSetlk(t *testing.T) {
 	}
 	defer func() { _ = wlFile.Close() }()
 	if err = tryRawRevpropFSetlk(wlFile); err != nil {
-		t.Fatalf("tryRawRevpropFSetlk(parent): %v", err)
+		t.Fatalf("tryRawRevpropFSetlk(write-lock): %v", err)
 	}
 	defer unlockRawRevpropFSetlk(wlFile)
 
-	var deferredCloses []*os.File
-	defer func() {
-		for _, f := range deferredCloses {
-			_ = f.Close()
-		}
-	}()
-	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n"), &deferredCloses); !errors.Is(wErr, svn.ErrFSCorrupt) {
-		t.Fatalf("writeUUIDInDBRoot(uuid hard-linked to write-lock) = %v, want ErrFSCorrupt", wErr)
+	// 1. Hard link db/uuid -> write-lock rejected without opening/closing write-lock.
+	if err = os.Remove(uuidPath); err != nil {
+		t.Fatalf("Remove(uuid): %v", err)
+	}
+	if err = os.Link(wlPath, uuidPath); err != nil {
+		t.Fatalf("Link(write-lock -> uuid): %v", err)
+	}
+	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n"), nil); !errors.Is(wErr, svn.ErrFSCorrupt) {
+		t.Fatalf("writeUUIDInDBRoot(uuid -> write-lock) = %v, want ErrFSCorrupt", wErr)
 	}
 
-	// Also verify deferred retention when db/uuid is hard-linked to an arbitrary
-	// external lock file held via raw POSIX F_SETLK: backup read must not close
-	// the descriptor before deferredCloses runs after the critical section.
+	// 2. Overlapping BeginTxn holding txn-current-lock while SetUUID runs against
+	// a raced/pre-existing hard link to txn-current-lock preserves txn-current-lock's F_SETLK.
+	txnEntered := make(chan struct{})
+	releaseTxn := make(chan struct{})
+	txnDone := make(chan error, 1)
+	go func() {
+		txnDone <- fsys.withDBLock(ctx, "txn-current-lock", func() error {
+			close(txnEntered)
+			<-releaseTxn
+			return nil
+		})
+	}()
+	<-txnEntered
+
+	if err = os.Remove(uuidPath); err != nil {
+		close(releaseTxn)
+		t.Fatalf("Remove(uuid for txn-current-lock): %v", err)
+	}
+	if err = os.Link(txnLockPath, uuidPath); err != nil {
+		close(releaseTxn)
+		t.Fatalf("Link(txn-current-lock -> uuid): %v", err)
+	}
+	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n"), nil); !errors.Is(wErr, svn.ErrFSCorrupt) {
+		close(releaseTxn)
+		t.Fatalf("writeUUIDInDBRoot(uuid -> txn-current-lock) = %v, want ErrFSCorrupt", wErr)
+	}
+
+	// 3. Hard link db/uuid -> arbitrary external file holding raw F_SETLK:
+	// linkat-based backup opens and closes zero descriptors on the old inode, so
+	// writeUUIDInDBRoot succeeds while external F_SETLK stays busy!
 	extLockPath := filepath.Join(dbDir, "external-fsetlk-target")
 	if err = os.WriteFile(extLockPath, []byte("11111111-2222-3333-4444-555555555555\n"), 0o600); err != nil {
+		close(releaseTxn)
 		t.Fatalf("WriteFile(external-fsetlk-target): %v", err)
-	}
-	if err = os.Remove(uuidPath); err != nil {
-		t.Fatalf("Remove(hard-linked uuid): %v", err)
-	}
-	if err = os.Link(extLockPath, uuidPath); err != nil {
-		t.Fatalf("Link(external-fsetlk-target -> uuid): %v", err)
 	}
 	extFile, err := os.OpenFile(extLockPath, os.O_RDWR, 0) //nolint:gosec // test external F_SETLK target
 	if err != nil {
+		close(releaseTxn)
 		t.Fatalf("OpenFile(external-fsetlk-target): %v", err)
 	}
 	defer func() { _ = extFile.Close() }()
 	if err = tryRawRevpropFSetlk(extFile); err != nil {
+		close(releaseTxn)
 		t.Fatalf("tryRawRevpropFSetlk(extFile): %v", err)
 	}
 	defer unlockRawRevpropFSetlk(extFile)
 
-	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n"), &deferredCloses); wErr != nil {
-		t.Fatalf("writeUUIDInDBRoot(uuid hard-linked to external file): %v", wErr)
+	if err = os.Remove(uuidPath); err != nil {
+		close(releaseTxn)
+		t.Fatalf("Remove(uuid for extLockPath): %v", err)
+	}
+	if err = os.Link(extLockPath, uuidPath); err != nil {
+		close(releaseTxn)
+		t.Fatalf("Link(external-fsetlk-target -> uuid): %v", err)
+	}
+	if wErr := writeUUIDInDBRoot(ctx, dbDir, []byte("22222222-3333-4444-5555-666666666666\n"), nil); wErr != nil {
+		close(releaseTxn)
+		t.Fatalf("writeUUIDInDBRoot(uuid -> external-fsetlk-target): %v", wErr)
 	}
 
 	exe, err := os.Executable()
 	if err != nil {
+		close(releaseTxn)
 		t.Fatalf("Executable: %v", err)
 	}
-	for _, lockedPath := range []string{wlPath, extLockPath} {
-		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestUUIDHardLinkToWriteLockPreservesRawPOSIXFSetlk$") //nolint:gosec // self-exec test binary
+	for _, lockedPath := range []string{wlPath, txnLockPath, extLockPath} {
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestUUIDHardLinksPreserveWriteTxnAndExternalPOSIXFSetlk$") //nolint:gosec // self-exec test binary
 		cmd.Env = append(os.Environ(), "GOSVN_PROBE_UUID_HARDLINK_FSETLK="+lockedPath)
 		if out, cErr := cmd.CombinedOutput(); cErr != nil {
+			close(releaseTxn)
 			t.Fatalf("child raw F_SETLK probe for %s failed (%v):\n%s", lockedPath, cErr, out)
 		}
 	}
-}
-
-func TestPostUnlockDrainsRetainedDescriptorsBeforeGateHandoff(t *testing.T) {
-	if probePath := os.Getenv("GOSVN_PROBE_HANDOFF_RAW_FSETLK"); probePath != "" {
-		f, err := os.OpenFile(probePath, os.O_RDWR, 0) //nolint:gosec // child process probes second holder's raw F_SETLK lock
-		if err != nil {
-			t.Fatalf("probe OpenFile: %v", err)
-		}
-		defer func() { _ = f.Close() }()
-		if lockErr := tryRawRevpropFSetlk(f); !lockBusy(lockErr) {
-			t.Fatalf("expected second holder's process-wide F_SETLK lock to remain busy, got %v", lockErr)
-		}
-		return
-	}
-	t.Parallel()
-	ctx := t.Context()
-
-	repoDir := filepath.Join(t.TempDir(), "uuid-gate-handoff")
-	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	t.Cleanup(func() { testutil.Close(t, fsys) })
-
-	wlPath := filepath.Join(repoDir, "db", "write-lock")
-	g1Entered := make(chan struct{})
-	releaseG1 := make(chan struct{})
-	g1Returned := make(chan error, 1)
-	var retainedAlias *os.File
-
-	go func() {
-		var deferredCloses []*os.File
-		drainDeferred := func() {
-			for _, f := range deferredCloses {
-				_ = f.Close()
-			}
-			deferredCloses = nil
-		}
-		defer drainDeferred()
-		lErr := fsys.withWriteLockPostUnlock(ctx, drainDeferred, func() error {
-			dup, oErr := os.OpenFile(wlPath, os.O_RDONLY, 0) //nolint:gosec // simulated retained mismatch descriptor to write-lock
-			if oErr != nil {
-				return oErr
-			}
-			retainedAlias = dup
-			deferredCloses = append(deferredCloses, dup)
-			close(g1Entered)
-			<-releaseG1
-			return nil
-		})
-		g1Returned <- lErr
-	}()
-
-	<-g1Entered
-	g2Done := make(chan error, 1)
-	go func() {
-		g2Done <- fsys.withDBLock(ctx, "write-lock", func() error {
-			// By the time goroutine 2 acquires gate.busy, goroutine 1's postUnlock
-			// must already have closed retainedAlias so it cannot release goroutine 2's
-			// process-owned F_SETLK lock after handoff.
-			if closeErr := retainedAlias.Close(); !errors.Is(closeErr, os.ErrClosed) {
-				t.Errorf("retainedAlias.Close() = %v on gate handoff, want os.ErrClosed", closeErr)
-			}
-			// Wait for goroutine 1 to finish all outer defers, then confirm
-			// goroutine 2's active write-lock (F_SETLK on macOS/BSD, F_OFD_SETLK on
-			// Linux) remains held against a child-process F_SETLK probe.
-			if g1Err := <-g1Returned; g1Err != nil {
-				return g1Err
-			}
-			exe, exErr := os.Executable()
-			if exErr != nil {
-				return exErr
-			}
-			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestPostUnlockDrainsRetainedDescriptorsBeforeGateHandoff$") //nolint:gosec // self-exec test binary
-			cmd.Env = append(os.Environ(), "GOSVN_PROBE_HANDOFF_RAW_FSETLK="+wlPath)
-			if out, cErr := cmd.CombinedOutput(); cErr != nil {
-				t.Errorf("child raw F_SETLK probe after handoff failed (%v):\n%s", cErr, out)
-			}
-			return nil
-		})
-	}()
-
-	// Give goroutine 2 a moment to queue on gate.busy, then release goroutine 1.
-	if err = fsys.withRepoLock(ctx, "write-lock", true, func() error { return nil }); !errors.Is(err, svn.ErrFSRepBeingWritten) {
-		t.Fatalf("expected gate.busy to be held by goroutine 1, got %v", err)
-	}
-	close(releaseG1)
-	if err = <-g2Done; err != nil {
-		t.Fatalf("goroutine 2 withDBLock: %v", err)
+	close(releaseTxn)
+	if err = <-txnDone; err != nil {
+		t.Fatalf("concurrent txn-current-lock holder: %v", err)
 	}
 }
 
