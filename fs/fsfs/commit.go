@@ -19,7 +19,6 @@ import (
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
-	"github.com/otuschhoff/go-svn/internal/svnio"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
@@ -140,7 +139,7 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 			physical: transaction.filesystem.format.Addressing == AddressingPhysical,
 		}
 		currentPath := filepath.Join(transaction.filesystem.path, "db", "current")
-		if err = builder.publish(ctx, currentPath, startNode, startCopy); err != nil {
+		if err = builder.publish(ctx, startNode, startCopy); err != nil {
 			return err
 		}
 		// libsvn_fs_fs/transaction.c:3916-3926. The rename publishes the revision,
@@ -197,7 +196,7 @@ func validateCommitLocks(ctx context.Context, locked map[string]*svn.Lock, lockT
 	return nil
 }
 
-func (builder *commitBuilder) publish(ctx context.Context, currentPath string, startNode, startCopy uint64) error {
+func (builder *commitBuilder) publish(ctx context.Context, startNode, startCopy uint64) error {
 	transaction := builder.transaction
 	current := strconv.FormatInt(int64(builder.revision), 10) + "\n"
 	if transaction.filesystem.format.Number < legacyTxnFormatCutoff {
@@ -230,14 +229,26 @@ func (builder *commitBuilder) publish(ctx context.Context, currentPath string, s
 	if err := transaction.writeRevision(ctx, builder.revision, revisionData); err != nil {
 		return err
 	}
-	return replaceFileAtomicWith(currentPath, []byte(current), txnFileMode, transaction.io)
+	return transaction.filesystem.replaceDBFileAtomicWith("current", []byte(current), txnFileMode, transaction.io)
 }
 
 func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revnum, revisionData []byte) error {
-	revisionPath := transaction.filesystem.unpackedRevisionPath(next)
-	if err := os.MkdirAll(filepath.Dir(revisionPath), revShardDirPerm); err != nil {
-		return fmt.Errorf("create revision shard: %w", err)
+	revRel := transaction.filesystem.unpackedShardRelative("revs", next)
+	revpropRel := transaction.filesystem.unpackedShardRelative("revprops", next)
+	dbRoot, err := transaction.filesystem.openDBRoot()
+	if err != nil {
+		return err
 	}
+	if mkErr := dbRoot.MkdirAll(filepath.Dir(revRel), revShardDirPerm); mkErr != nil {
+		_ = dbRoot.Close()
+		return fmt.Errorf("create revision shard: %w", mkErr)
+	}
+	if mkErr := dbRoot.MkdirAll(filepath.Dir(revpropRel), revpropShardDirPerm); mkErr != nil {
+		_ = dbRoot.Close()
+		return fmt.Errorf("create revision property shard: %w", mkErr)
+	}
+	_ = dbRoot.Close()
+
 	properties, err := transaction.readPropertiesUnlocked(ctx)
 	if err != nil {
 		return err
@@ -249,40 +260,52 @@ func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revn
 		properties[svnprops.Date] = []byte(svn.FormatDate(time.Now().UTC()))
 	}
 	delete(properties, "svn:client-date")
-	revpropPath := transaction.filesystem.unpackedRevpropPath(next)
-	if err := os.MkdirAll(filepath.Dir(revpropPath), revpropShardDirPerm); err != nil {
-		return fmt.Errorf("create revision property shard: %w", err)
+	propBuf := acquireTxnScratchBuf()
+	if err = hashfile.Write(propBuf, properties); err != nil {
+		releaseTxnScratchBuf(propBuf)
+		return fmt.Errorf("encode revision properties: %w", err)
 	}
-	if err := writeHashAtomic(revpropPath, properties); err != nil {
+	err = transaction.filesystem.writeDBFileAtomic(revpropRel, propBuf.Bytes(), txnHashFileMode)
+	releaseTxnScratchBuf(propBuf)
+	if err != nil {
 		return err
 	}
-	if err := transaction.finalize(ctx, revisionPath, revisionData, next-1); err != nil {
-		_ = os.Remove(revpropPath)
+	if err := transaction.finalize(ctx, revRel, revisionData, next-1); err != nil {
+		transaction.cleanupUnpublishedInDB(revpropRel)
 		return err
 	}
-	if err := transaction.verifyStagedRevision(ctx, revisionPath, next); err != nil {
-		_ = os.Remove(revisionPath)
-		_ = os.Remove(revpropPath)
+	if err := transaction.verifyStagedRevision(ctx, revRel, next); err != nil {
+		transaction.cleanupUnpublishedInDB(revRel, revpropRel)
 		return err
 	}
 	return nil
 }
 
+func (transaction *Transaction) cleanupUnpublishedInDB(rels ...string) {
+	dbRoot, err := transaction.filesystem.openDBRoot()
+	if err != nil {
+		return
+	}
+	for _, rel := range rels {
+		_ = removeInDBRootIfExists(dbRoot, rel)
+	}
+	_ = dbRoot.Close()
+}
+
 // verifyStagedRevision enforces [debug] verify-before-commit on logical-addressed
 // repositories before db/current is replaced (libsvn_fs_fs/transaction.c:3908).
-func (transaction *Transaction) verifyStagedRevision(ctx context.Context, revisionPath string, next svn.Revnum) error {
+func (transaction *Transaction) verifyStagedRevision(ctx context.Context, revRel string, next svn.Revnum) error {
 	if !transaction.filesystem.config.VerifyBeforeCommit || transaction.filesystem.format.Addressing != AddressingLogical {
 		return nil
 	}
-	f, err := os.Open(revisionPath) //nolint:gosec // staged revision file inside db/revs
+	f, info, err := openDBRootFileNonBlock(transaction.filesystem, revRel, os.O_RDONLY)
 	if err != nil {
+		if errors.Is(err, errNotRegularMetadataFile) {
+			return svn.NewError(svn.ErrFSCorrupt, "staged revision is not a regular file")
+		}
 		return fmt.Errorf("open staged revision r%d for verification: %w", next, err)
 	}
 	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat staged revision r%d for verification: %w", next, err)
-	}
 	if err = verifyIndexes(ctx, f, info.Size(), next, 1); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
@@ -292,12 +315,21 @@ func (transaction *Transaction) verifyStagedRevision(ctx context.Context, revisi
 	return nil
 }
 
-func (transaction *Transaction) finishCommit(currentPath string, locked map[string]*svn.Lock, keepLocks bool) error {
-	syncDir := transaction.syncCurrentDir
-	if syncDir == nil {
-		syncDir = syncDirectory
+func (transaction *Transaction) syncCommittedCurrentDir(currentPath string) error {
+	if transaction.syncCurrentDir != nil {
+		return transaction.syncCurrentDir(filepath.Dir(currentPath))
 	}
-	if err := syncDir(filepath.Dir(currentPath)); err != nil {
+	dbRoot, err := transaction.filesystem.openDBRoot()
+	if err != nil {
+		return err
+	}
+	syncErr := syncDirInDBRoot(dbRoot, ".")
+	_ = dbRoot.Close()
+	return syncErr
+}
+
+func (transaction *Transaction) finishCommit(currentPath string, locked map[string]*svn.Lock, keepLocks bool) error {
+	if err := transaction.syncCommittedCurrentDir(currentPath); err != nil {
 		return err
 	}
 	if !keepLocks && len(locked) > 0 {
@@ -335,7 +367,7 @@ func (filesystem *FS) releaseCommittedLocks(locked map[string]*svn.Lock) {
 
 // transaction.c: write_final_rev. Append only metadata and publish the
 // synced protorev before advancing current.
-func (transaction *Transaction) finalize(ctx context.Context, dest string, suffix []byte, previous svn.Revnum) error {
+func (transaction *Transaction) finalize(ctx context.Context, destRel string, suffix []byte, previous svn.Revnum) error {
 	// libsvn_fs_fs/transaction.c:3890-3895, util.c:631: inherit the previous revision (possibly packed).
 	ref, _, _, err := transaction.filesystem.revisionPath(ctx, previous)
 	if err != nil {
@@ -345,23 +377,20 @@ func (transaction *Transaction) finalize(ctx context.Context, dest string, suffi
 	if err != nil {
 		return fmt.Errorf("stat previous revision: %w", err)
 	}
-	name := transaction.protorevPath()
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0) //nolint:gosec // protorevPath derives this path from the repository and transaction ID.
+	protoRel := transaction.protoRelative()
+	f, info, err := transaction.openProtorevWritable(os.O_WRONLY | os.O_APPEND)
 	if err != nil {
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return err
+		}
 		return fmt.Errorf("open prototype revision: %w", err)
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return closeProto(f, fmt.Errorf("stat prototype revision: %w", err))
 	}
 	if err = transaction.prepareProto(f, info.Size()); err != nil {
 		return closeProto(f, err)
 	}
 	syncFn := syncFile
-	renameFn := svnio.Rename
 	if transaction.io != nil {
 		syncFn = transaction.io.SyncFile
-		renameFn = transaction.io.Rename
 	}
 	if _, err = f.Write(suffix); err != nil {
 		err = fmt.Errorf("append revision metadata: %w", err)
@@ -370,15 +399,36 @@ func (transaction *Transaction) finalize(ctx context.Context, dest string, suffi
 	} else {
 		err = syncFn(f)
 	}
-	if err = closeProto(f, err); err == nil {
-		err = renameFn(name, dest)
+	err = closeProto(f, err)
+	dbRoot, rootErr := transaction.filesystem.openDBRoot()
+	if rootErr != nil {
+		return errors.Join(err, rootErr)
+	}
+	defer func() { _ = dbRoot.Close() }()
+	if err == nil {
+		err = transaction.renameFinalProtorevInRoot(dbRoot, protoRel, destRel)
 	}
 	if err != nil {
-		_ = os.Chmod(name, info.Mode().Perm())
-		_ = os.Truncate(name, transaction.protoSize)
+		transaction.rollbackProtorevInRoot(dbRoot, protoRel, info.Mode().Perm())
 		return err
 	}
-	return syncDirectory(filepath.Dir(dest))
+	return syncDirInDBRoot(dbRoot, filepath.Dir(destRel))
+}
+
+func (transaction *Transaction) renameFinalProtorevInRoot(dbRoot *os.Root, protoRel, destRel string) error {
+	if transaction.io != nil {
+		dbDir := filepath.Join(transaction.filesystem.path, "db")
+		return transaction.io.Rename(filepath.Join(dbDir, protoRel), filepath.Join(dbDir, destRel))
+	}
+	return renameInDBRootRetry(dbRoot, protoRel, destRel)
+}
+
+func (transaction *Transaction) rollbackProtorevInRoot(dbRoot *os.Root, protoRel string, origPerm os.FileMode) {
+	_ = dbRoot.Chmod(protoRel, origPerm)
+	if rf, oErr := dbRoot.OpenFile(protoRel, os.O_WRONLY|openRevFileFlags, 0); oErr == nil {
+		_ = rf.Truncate(transaction.protoSize)
+		_ = rf.Close()
+	}
 }
 
 func closeProto(f *os.File, err error) error {
@@ -1051,18 +1101,17 @@ func (builder *commitBuilder) permanentIDPart(temporary string, start uint64) (s
 }
 
 func (filesystem *FS) unpackedRevisionPath(revision svn.Revnum) string {
-	return filesystem.unpackedShardPath("revs", revision)
+	return filepath.Join(filesystem.path, "db", filesystem.unpackedShardRelative("revs", revision))
 }
 
 func (filesystem *FS) unpackedRevpropPath(revision svn.Revnum) string {
-	return filesystem.unpackedShardPath("revprops", revision)
+	return filepath.Join(filesystem.path, "db", filesystem.unpackedShardRelative("revprops", revision))
 }
 
-func (filesystem *FS) unpackedShardPath(subdir string, revision svn.Revnum) string {
-	base := filepath.Join(filesystem.path, "db", subdir)
+func (filesystem *FS) unpackedShardRelative(subdir string, revision svn.Revnum) string {
 	revStr := strconv.FormatInt(int64(revision), 10)
 	if filesystem.format.Layout == LayoutLinear {
-		return filepath.Join(base, revStr)
+		return filepath.Join(subdir, revStr)
 	}
-	return filepath.Join(base, strconv.FormatInt(int64(revision)/filesystem.format.ShardSize, 10), revStr)
+	return filepath.Join(subdir, strconv.FormatInt(int64(revision)/filesystem.format.ShardSize, 10), revStr)
 }

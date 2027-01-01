@@ -125,12 +125,79 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 	return filesystem.beginSequencedTxn(ctx, base)
 }
 
+func (filesystem *FS) openDBRoot() (*os.Root, error) {
+	dbRoot, err := os.OpenRoot(filepath.Join(filesystem.path, "db"))
+	if err != nil {
+		return nil, fmt.Errorf("open repository db root: %w", err)
+	}
+	return dbRoot, nil
+}
+
+func openDBRootFileNonBlock(filesystem *FS, rel string, flag int) (*os.File, os.FileInfo, error) {
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		dbRoot, err := filesystem.openDBRoot()
+		if err != nil {
+			return nil, nil, err
+		}
+		f, openErr := dbRoot.OpenFile(rel, flag|openRevFileFlags, 0)
+		if openErr == nil {
+			_ = dbRoot.Close()
+			info, statErr := statRegularMetadataHandle(f)
+			if statErr != nil {
+				return nil, nil, statErr
+			}
+			return f, info, nil
+		}
+		if !errors.Is(openErr, os.ErrNotExist) && !errors.Is(openErr, os.ErrPermission) {
+			if st, stErr := dbRoot.Lstat(rel); stErr == nil && !st.Mode().IsRegular() {
+				_ = dbRoot.Close()
+				return nil, nil, errNotRegularMetadataFile
+			}
+		}
+		_ = dbRoot.Close()
+		if !shouldRetryConfinedOpen(openErr, retries) {
+			return nil, nil, fmt.Errorf("open %q in repository db: %w", rel, openErr)
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, winMetadataMaxDelay)
+	}
+}
+
+func (filesystem *FS) readDBSmallMetadata(rel string) ([]byte, error) {
+	f, info, err := openDBRootFileNonBlock(filesystem, rel, os.O_RDONLY)
+	if err != nil {
+		if errors.Is(err, errNotRegularMetadataFile) {
+			return nil, svn.NewError(svn.ErrFSCorrupt, rel+" is not a regular file")
+		}
+		return nil, err
+	}
+	if info.Size() > maxSmallMetadataBytes {
+		_ = f.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, rel+" exceeds maximum size")
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, maxSmallMetadataBytes+1))
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read %s: %w", rel, readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close %s: %w", rel, closeErr)
+	}
+	if int64(len(data)) > maxSmallMetadataBytes {
+		return nil, svn.NewError(svn.ErrFSCorrupt, rel+" exceeds maximum size")
+	}
+	return data, nil
+}
+
 func (filesystem *FS) beginSequencedTxn(ctx context.Context, base svn.Revnum) (*Transaction, error) {
 	var transaction *Transaction
 	err := filesystem.withDBLock(ctx, "txn-current-lock", func() error {
-		currentPath := filepath.Join(filesystem.path, "db", "txn-current")
-		data, readErr := svnio.ReadFileLimit(currentPath, maxSmallMetadataBytes)
+		data, readErr := filesystem.readDBSmallMetadata("txn-current")
 		if readErr != nil {
+			if errors.Is(readErr, svn.ErrFSCorrupt) {
+				return readErr
+			}
 			return fmt.Errorf("read txn-current: %w", readErr)
 		}
 		trimmed := bytes.Trim(data, " \n\r\t")
@@ -154,7 +221,7 @@ func (filesystem *FS) beginSequencedTxn(ctx context.Context, base svn.Revnum) (*
 		// transaction.c:svn_io_write_atomic2 flush_to_disk=TRUE) so power loss
 		// can never reuse a previously returned transaction name; allocateSequencedTxn
 		// still self-heals past any pre-existing orphaned .txn directories.
-		if writeErr := writeFileAtomic(currentPath, nextSeq, txnFileMode); writeErr != nil {
+		if writeErr := filesystem.writeDBFileAtomic("txn-current", nextSeq, txnFileMode); writeErr != nil {
 			_ = transaction.remove()
 			return writeErr
 		}
@@ -261,18 +328,14 @@ func (transaction *Transaction) readPropertiesUnlocked(ctx context.Context) (svn
 		return nil, err
 	}
 	limit := transaction.propsByteLimit()
-	file, err := os.Open(transaction.path("props"))
+	file, info, err := openDBRootFileNonBlock(transaction.filesystem, transaction.txnFileRelative("props"), os.O_RDONLY)
 	if err != nil {
+		if errors.Is(err, errNotRegularMetadataFile) {
+			return nil, svn.NewError(svn.ErrFSCorrupt, "txn props is not a regular file")
+		}
 		return nil, fmt.Errorf("open txn props: %w", err)
 	}
 	defer func() { _ = file.Close() }()
-	info, statErr := file.Stat()
-	if statErr != nil {
-		return nil, fmt.Errorf("stat txn props: %w", statErr)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, svn.NewError(svn.ErrFSCorrupt, "txn props is not a regular file")
-	}
 	if info.Size() > limit {
 		return nil, svn.NewError(svn.ErrFSCorrupt, "txn props exceeds maximum size")
 	}
@@ -316,7 +379,7 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 		if maxPostCommitPropsBytes(properties) > transaction.propsByteLimit() {
 			return svn.NewError(svn.ErrIncorrectParams, "transaction properties exceed maximum size")
 		}
-		return writeTxnHash(transaction.path("props"), properties)
+		return transaction.writeTxnHashInDB(transaction.txnFileRelative("props"), properties)
 	})
 }
 
@@ -386,8 +449,17 @@ func (transaction *Transaction) Abort(ctx context.Context) error {
 }
 
 func (transaction *Transaction) createDirectory(ctx context.Context) error {
+	dbRoot, err := transaction.filesystem.openDBRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	return transaction.createDirectoryInRoot(ctx, dbRoot)
+}
+
+func (transaction *Transaction) createDirectoryInRoot(ctx context.Context, dbRoot *os.Root) error {
 	if transaction.filesystem.format.Number >= legacyTxnFormatCutoff {
-		if err := os.Mkdir(transaction.directory(), txnDirMode); err != nil {
+		if err := dbRoot.Mkdir(transaction.txnRelative(), txnDirMode); err != nil {
 			return fmt.Errorf("create txn directory: %w", err)
 		}
 		return nil
@@ -399,7 +471,7 @@ func (transaction *Transaction) createDirectory(ctx context.Context) error {
 			return err
 		}
 		transaction.name = basePrefix + strconv.Itoa(i)
-		err := os.Mkdir(transaction.directory(), txnDirMode)
+		err := dbRoot.Mkdir(transaction.txnRelative(), txnDirMode)
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}
@@ -416,34 +488,53 @@ func (transaction *Transaction) create(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dbRoot, err := transaction.filesystem.openDBRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbRoot.Close() }()
 	node := newTxnNode(revisionRoot, "/", revisionRoot.root)
 	transaction.root = &TxnRoot{transaction: transaction, node: node}
 	transaction.changes = make(map[string]fsapi.PathChange)
-	if dirErr := transaction.createDirectory(ctx); dirErr != nil {
+	if dirErr := transaction.createDirectoryInRoot(ctx, dbRoot); dirErr != nil {
 		return dirErr
 	}
 	properties := svn.Props{svnprops.Date: []byte(svn.FormatDate(time.Now().UTC()))}
 	propBuf := acquireTxnScratchBuf()
 	defer releaseTxnScratchBuf(propBuf)
 	if propErr := hashfile.Write(propBuf, properties); propErr != nil {
-		_ = transaction.remove()
+		_ = transaction.removeInRoot(dbRoot)
 		return propErr
 	}
-	if propErr := os.WriteFile(transaction.path("props"), propBuf.Bytes(), txnFileMode); propErr != nil {
-		_ = transaction.remove()
+	if propErr := writeNewFileInDBRoot(dbRoot, transaction.txnFileRelative("props"), propBuf.Bytes(), txnFileMode); propErr != nil {
+		_ = transaction.removeInRoot(dbRoot)
 		return fmt.Errorf("write initial txn props: %w", propErr)
 	}
-	if initErr := transaction.writeInitialFiles(node); initErr != nil {
-		_ = transaction.remove()
+	if initErr := transaction.writeInitialFiles(dbRoot, node); initErr != nil {
+		_ = transaction.removeInRoot(dbRoot)
 		return initErr
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return errors.Join(ctxErr, transaction.remove())
+		return errors.Join(ctxErr, transaction.removeInRoot(dbRoot))
 	}
 	return nil
 }
 
-func (transaction *Transaction) writeInitialFiles(node *txnNode) error {
+func writeNewFileInDBRoot(dbRoot *os.Root, rel string, data []byte, perm os.FileMode) error {
+	f, err := dbRoot.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL|openRevFileFlags, perm)
+	if err != nil {
+		return err //nolint:wrapcheck // callers wrap with file role context
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		_ = dbRoot.Remove(rel)
+		return writeErr //nolint:wrapcheck // callers wrap with file role context
+	}
+	return closeErr //nolint:wrapcheck // callers wrap with file role context
+}
+
+func (transaction *Transaction) writeInitialFiles(dbRoot *os.Root, node *txnNode) error {
 	initialFiles := [...]struct {
 		name string
 		data []byte
@@ -453,22 +544,22 @@ func (transaction *Transaction) writeInitialFiles(node *txnNode) error {
 		{"next-ids", []byte("0 0\n\x00")},
 	}
 	for _, f := range initialFiles {
-		if err := os.WriteFile(transaction.path(f.name), f.data, txnFileMode); err != nil {
+		if err := writeNewFileInDBRoot(dbRoot, transaction.txnFileRelative(f.name), f.data, txnFileMode); err != nil {
 			return fmt.Errorf("write txn %s: %w", f.name, err)
 		}
 	}
 	if transaction.filesystem.format.Number < legacyTxnFormatCutoff {
-		info, err := os.Stat(transaction.path("changes"))
+		info, err := dbRoot.Stat(transaction.txnFileRelative("changes"))
 		if err != nil {
 			return fmt.Errorf("stat legacy txn changes: %w", err)
 		}
 		transaction.legacyChanges = info
 	}
-	protorev := transaction.protorevPath()
-	if err := os.WriteFile(protorev, nil, txnFileMode); err != nil {
+	protoRel := transaction.protoRelative()
+	if err := dbRoot.WriteFile(protoRel, nil, txnFileMode); err != nil {
 		return fmt.Errorf("create protorev: %w", err)
 	}
-	if err := os.WriteFile(protorev+"-lock", nil, txnFileMode); err != nil {
+	if err := dbRoot.WriteFile(protoRel+"-lock", nil, txnFileMode); err != nil {
 		return fmt.Errorf("create protorev lock: %w", err)
 	}
 	return nil
@@ -489,22 +580,43 @@ func (transaction *Transaction) withLock(ctx context.Context, action func() erro
 }
 
 func (transaction *Transaction) remove() error {
+	dbRoot, err := transaction.filesystem.openDBRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	return transaction.removeInRoot(dbRoot)
+}
+
+func (transaction *Transaction) removeInRoot(dbRoot *os.Root) error {
 	if transaction.filesystem.format.Number >= legacyTxnFormatCutoff {
-		if err := transaction.removeData(); err != nil {
+		if err := transaction.removeDataInRoot(dbRoot); err != nil {
 			return err
 		}
 	}
-	return transaction.finishRemoval()
+	return transaction.finishRemovalInRoot(dbRoot)
 }
 
 func (transaction *Transaction) finishRemoval() error {
+	dbRoot, err := transaction.filesystem.openDBRoot()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	return transaction.finishRemovalInRoot(dbRoot)
+}
+
+func (transaction *Transaction) finishRemovalInRoot(dbRoot *os.Root) error {
 	if transaction.filesystem.format.Number < legacyTxnFormatCutoff {
-		if err := os.RemoveAll(transaction.directory()); err != nil {
+		if err := dbRoot.RemoveAll(transaction.txnRelative()); err != nil {
 			return fmt.Errorf("remove legacy txn directory: %w", err)
 		}
 		return nil
 	}
-	return removeIfExists(transaction.protorevPath() + "-lock")
+	return removeInDBRootIfExists(dbRoot, transaction.protoRelative()+"-lock")
 }
 
 func (transaction *Transaction) closeTxnFiles() {
@@ -517,6 +629,19 @@ func (transaction *Transaction) closeTxnFiles() {
 }
 
 func (transaction *Transaction) removeData() error {
+	dbRoot, err := transaction.filesystem.openDBRoot()
+	if errors.Is(err, os.ErrNotExist) {
+		transaction.closeTxnFiles()
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	return transaction.removeDataInRoot(dbRoot)
+}
+
+func (transaction *Transaction) removeDataInRoot(dbRoot *os.Root) error {
 	transaction.closeTxnFiles()
 	// A failed edit may abandon a window handler without calling Close.
 	for base := range transaction.deltaBases {
@@ -525,18 +650,33 @@ func (transaction *Transaction) removeData() error {
 	transaction.deltaBases = nil
 	if transaction.filesystem.format.Number < legacyTxnFormatCutoff {
 		// Invalidate under lock; Windows needs rev-lock closed before removing the directory.
-		if err := os.Remove(transaction.path("changes")); err != nil {
+		if err := dbRoot.Remove(transaction.txnFileRelative("changes")); err != nil {
 			return fmt.Errorf("remove legacy txn changes: %w", err)
 		}
 		return nil
 	}
 	var result error
-	for _, name := range []string{transaction.directory(), transaction.protorevPath()} {
-		if err := os.RemoveAll(name); err != nil && !errors.Is(err, os.ErrNotExist) && result == nil {
-			result = fmt.Errorf("remove txn artifact %s: %w", name, err)
+	for _, rel := range []string{transaction.txnRelative(), transaction.protoRelative()} {
+		if err := dbRoot.RemoveAll(rel); err != nil && !errors.Is(err, os.ErrNotExist) && result == nil {
+			result = fmt.Errorf("remove txn artifact %s: %w", rel, err)
 		}
 	}
 	return result
+}
+
+func removeInDBRootIfExists(dbRoot *os.Root, rel string) error {
+	err := dbRoot.Remove(rel)
+	if err != nil && runtime.GOOS == "windows" && !errors.Is(err, os.ErrNotExist) {
+		_ = dbRoot.Chmod(rel, txnTempFileMode)
+		err = dbRoot.Remove(rel)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("remove %s: %w", rel, err)
+	}
+	return nil
 }
 
 func removeIfExists(name string) error {
@@ -673,4 +813,132 @@ func syncDirectory(dir string) error {
 	}
 	defer func() { _ = parent.Close() }()
 	return syncFile(parent)
+}
+
+func openTempInDBRoot(dbRoot *os.Root, relDir string, mode os.FileMode) (*os.File, string, error) {
+	prefix := ".tmp-"
+	if relDir != "." && relDir != "" {
+		prefix = filepath.Join(relDir, ".tmp-")
+	}
+	var suffix [16]byte
+	for range maxTxnTempRetries {
+		tmpRel := prefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		f, err := dbRoot.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		if err == nil {
+			return f, tmpRel, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, tmpRel, fmt.Errorf("create temp file %s: %w", tmpRel, err)
+		}
+	}
+	tmpRel := prefix + randomUUID()
+	f, err := dbRoot.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return nil, tmpRel, fmt.Errorf("create temp file %s: %w", tmpRel, err)
+	}
+	return f, tmpRel, nil
+}
+
+func renameInDBRootRetry(dbRoot *os.Root, srcRel, dstRel string) error {
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		err := dbRoot.Rename(srcRel, dstRel)
+		if err == nil {
+			return nil
+		}
+		if !shouldRetryConfinedOpen(err, retries) {
+			return fmt.Errorf("replace %s: %w", dstRel, err)
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, winMetadataMaxDelay)
+	}
+}
+
+func syncDirInDBRoot(dbRoot *os.Root, relDir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dirFile, err := dbRoot.Open(relDir)
+	if err != nil {
+		return fmt.Errorf("open directory %s for sync: %w", relDir, err)
+	}
+	syncErr := syncFile(dirFile)
+	closeErr := dirFile.Close()
+	return errors.Join(syncErr, closeErr)
+}
+
+func writeAndSyncDBTemp(tmp *os.File, tmpRel string, data []byte, dstInfo os.FileInfo, syncFn func(*os.File) error) error {
+	_, err := tmp.Write(data)
+	if err == nil && dstInfo != nil {
+		err = tmp.Chmod(dstInfo.Mode().Perm())
+	}
+	if err == nil {
+		err = syncFn(tmp)
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("write temp file %s: %w", tmpRel, err)
+	}
+	return nil
+}
+
+func (filesystem *FS) replaceDBFileAtomicWith(rel string, data []byte, mode os.FileMode, hooks commitIO) error {
+	dbRoot, err := filesystem.openDBRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	syncFn := syncFile
+	if hooks != nil {
+		syncFn = hooks.SyncFile
+	}
+	dstInfo, statErr := dbRoot.Lstat(rel)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", rel, statErr)
+	}
+	if dstInfo != nil {
+		if !dstInfo.Mode().IsRegular() {
+			return svn.NewError(svn.ErrFSCorrupt, rel+" is not a regular file")
+		}
+		if runtime.GOOS == "windows" && dstInfo.Mode().Perm()&0o200 == 0 {
+			_ = dbRoot.Chmod(rel, dstInfo.Mode().Perm()|0o200)
+		}
+		mode = txnTempFileMode
+	}
+	tmp, tmpRel, err := openTempInDBRoot(dbRoot, filepath.Dir(rel), mode)
+	if err != nil {
+		return err
+	}
+	if err = writeAndSyncDBTemp(tmp, tmpRel, data, dstInfo, syncFn); err != nil {
+		_ = dbRoot.Remove(tmpRel)
+		return err
+	}
+	if hooks != nil {
+		dbDir := filepath.Join(filesystem.path, "db")
+		if err = hooks.Rename(filepath.Join(dbDir, tmpRel), filepath.Join(dbDir, rel)); err != nil {
+			_ = dbRoot.Remove(tmpRel)
+			return fmt.Errorf("replace %s: %w", rel, err)
+		}
+		return nil
+	}
+	if err = renameInDBRootRetry(dbRoot, tmpRel, rel); err != nil {
+		_ = dbRoot.Remove(tmpRel)
+		return err
+	}
+	return nil
+}
+
+func (filesystem *FS) writeDBFileAtomic(rel string, data []byte, mode os.FileMode) error {
+	if err := filesystem.replaceDBFileAtomicWith(rel, data, mode, nil); err != nil {
+		return err
+	}
+	dbRoot, err := filesystem.openDBRoot()
+	if err != nil {
+		return err
+	}
+	syncErr := syncDirInDBRoot(dbRoot, filepath.Dir(rel))
+	_ = dbRoot.Close()
+	return syncErr
 }

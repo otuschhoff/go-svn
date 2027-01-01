@@ -323,9 +323,23 @@ func (t *Transaction) writeDeltaRepPayload(ctx context.Context, base *Representa
 	return sum.Hex(), data.count, tap.expanded, nil
 }
 
-func (t *Transaction) appendText(ctx context.Context, node *txnNode, src io.Reader) (err error) {
-	f, err := os.OpenFile(t.protorevPath(), os.O_RDWR, 0)
+func (t *Transaction) openProtorevWritable(flag int) (*os.File, os.FileInfo, error) {
+	f, info, err := openDBRootFileNonBlock(t.filesystem, t.protoRelative(), flag)
 	if err != nil {
+		if errors.Is(err, errNotRegularMetadataFile) {
+			return nil, nil, svn.NewError(svn.ErrFSCorrupt, "transaction protorevision is not a regular file")
+		}
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+func (t *Transaction) appendText(ctx context.Context, node *txnNode, src io.Reader) (err error) {
+	f, info, err := t.openProtorevWritable(os.O_RDWR)
+	if err != nil {
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return err
+		}
 		return fmt.Errorf("open protorev for append: %w", err)
 	}
 	defer func() {
@@ -333,10 +347,6 @@ func (t *Transaction) appendText(ctx context.Context, node *txnNode, src io.Read
 			err = errors.Join(err, fmt.Errorf("close protorev: %w", closeErr))
 		}
 	}()
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat protorev: %w", err)
-	}
 	if err = t.prepareProto(f, info.Size()); err != nil {
 		return err
 	}

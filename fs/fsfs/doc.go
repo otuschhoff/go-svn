@@ -41,12 +41,15 @@
 //     past any orphaned `<base>-<seq>.txn` directories).
 //   - Writes serialize across goroutines and native Subversion processes using
 //     both in-process keyed gates and OS advisory locks (`db/write-lock`,
-//     `db/txn-current-lock`, and per-transaction `protorev-lock`).
+//     `db/txn-current-lock`, and per-transaction `protorev-lock`), confining
+//     transaction, `protorev`, `rep-cache.db`, revision-property, `node-origins`,
+//     and advisory-lock operations under `os.OpenRoot(<repo>/db)` while keeping
+//     `<repo>` and `<repo>/db` symlink-addressable.
 //
 // # Pure-Go SQLite Build Tag
 //
-// Representation sharing (`db/rep-cache.db`) uses `modernc.org/sqlite` by
-// default; build with `-tags gosvn_no_modernc` and set
-// [OpenOptions.RepCacheDriver] to supply an alternative `database/sql` driver
-// or operate read-only without bundling SQLite.
+// Representation sharing (`db/rep-cache.db`) uses `modernc.org/sqlite` over a
+// per-repository `os.OpenRoot`-confined `sqlite/vfs.VFS` by default; build with
+// `-tags gosvn_no_modernc` and set [OpenOptions.RepCacheDriver] to supply an
+// alternative `database/sql` driver or operate read-only without bundling SQLite.
 package fsfs

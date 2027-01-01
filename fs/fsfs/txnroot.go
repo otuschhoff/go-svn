@@ -248,6 +248,13 @@ func (root *TxnRoot) FileLength(ctx context.Context, nodePath string) (int64, er
 	if rep == nil {
 		return 0, nil
 	}
+	if rep.ExpandedSize == 0 {
+		const emptyPlainMD5Hex = "d41d8cd98f00b204e9800998ecf8427e"
+		if (hasKnownDigest(rep.MD5) && rep.MD5 != emptyPlainMD5Hex) ||
+			(hasKnownDigest(rep.SHA1) && rep.SHA1 != emptySHA1Hex) {
+			return rep.Length, nil
+		}
+	}
 	return rep.ExpandedSize, nil
 }
 
@@ -603,6 +610,48 @@ func openTxnStageTempFile(dir, prefix string) (*os.File, string, error) {
 	return f, target, nil
 }
 
+func (t *Transaction) openTxnStageTempInDB(prefix string) (*os.File, string, error) {
+	dbRoot, err := t.filesystem.openDBRoot()
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	basePrefix := filepath.Join(t.txnRelative(), prefix)
+	var suffix [16]byte
+	for range maxTxnTempRetries {
+		relTarget := basePrefix + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		f, openErr := dbRoot.OpenFile(relTarget, os.O_RDWR|os.O_CREATE|os.O_EXCL, deltaTargetFilePerm)
+		if openErr == nil {
+			return f, relTarget, nil
+		}
+		if !errors.Is(openErr, os.ErrExist) {
+			return nil, relTarget, fmt.Errorf("create %sfile: %w", prefix, openErr)
+		}
+	}
+	relTarget := basePrefix + randomUUID()
+	f, openErr := dbRoot.OpenFile(relTarget, os.O_RDWR|os.O_CREATE|os.O_EXCL, deltaTargetFilePerm)
+	if openErr != nil {
+		return nil, relTarget, fmt.Errorf("create %sfile: %w", prefix, openErr)
+	}
+	return f, relTarget, nil
+}
+
+func (t *Transaction) removeTxnStageTempInDB(relTarget string) error {
+	if relTarget == "" {
+		return nil
+	}
+	dbRoot, err := t.filesystem.openDBRoot()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	rmErr := removeInDBRootIfExists(dbRoot, relTarget)
+	_ = dbRoot.Close()
+	return rmErr
+}
+
 // ApplyTextDelta checks the optional base checksum and stages windows in the transaction directory.
 // The handler owns the base descriptor until completion or a window error.
 func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checksum *svn.Checksum) (_ delta.WindowHandler, err error) {
@@ -620,22 +669,22 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	if node.kind != svn.NodeFile {
 		return nil, svn.NewError(svn.ErrFSNotFile, nodePath)
 	}
-	base, size, err := t.stageDeltaBase(ctx, node, checksum)
+	base, baseRel, size, err := t.stageDeltaBase(ctx, node, checksum)
 	if err != nil {
 		return nil, err
 	}
-	h := &txnWindowHandler{root: root, ctx: ctx, base: base, size: size, path: nodePath}
+	h := &txnWindowHandler{root: root, ctx: ctx, base: base, baseRel: baseRel, size: size, path: nodePath}
 	ready := false
 	defer func() {
 		if !ready {
 			err = h.removeFiles(err)
 		}
 	}()
-	targetFile, targetPath, err := openTxnStageTempFile(t.directory(), "delta-")
+	targetFile, targetRel, err := t.openTxnStageTempInDB("delta-")
 	if err != nil {
 		return nil, err
 	}
-	h.target = targetPath
+	h.target = targetRel
 	h.targetFile = targetFile
 	if t.deltaBases == nil {
 		t.deltaBases = make(map[*os.File]struct{})
@@ -668,7 +717,7 @@ func (w *deltaBaseStageWriter) Write(p []byte) (int, error) {
 
 // stageDeltaBase materializes a seekable base file only when the file already
 // has content, avoiding temporary source-* file creation on newly added files.
-func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksum *svn.Checksum) (*os.File, int64, error) {
+func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksum *svn.Checksum) (*os.File, string, int64, error) {
 	var (
 		digest        hash.Hash
 		releaseDigest func()
@@ -677,7 +726,7 @@ func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksu
 		var err error
 		digest, releaseDigest, err = acquireTxnChecksumHash(checksum.Kind)
 		if err != nil {
-			return nil, 0, svn.ErrChecksumMismatch
+			return nil, "", 0, svn.ErrChecksumMismatch
 		}
 		defer releaseDigest()
 		if isWildcardTxnChecksum(checksum) {
@@ -687,13 +736,13 @@ func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksu
 	}
 	if node.text == nil && node.baseNode.Text == nil {
 		if checksum != nil && !checksum.IsEmpty() {
-			return nil, 0, svn.NewError(svn.ErrChecksumMismatch, "base checksum")
+			return nil, "", 0, svn.NewError(svn.ErrChecksumMismatch, "base checksum")
 		}
-		return nil, 0, nil
+		return nil, "", 0, nil
 	}
-	base, baseName, err := openTxnStageTempFile(t.directory(), "source-")
+	base, baseRel, err := t.openTxnStageTempInDB("source-")
 	if err != nil {
-		return nil, 0, err
+		return nil, "", 0, err
 	}
 	stage := deltaBaseStageWriter{file: base, hash: digest}
 	var sumBuf [sha1.Size]byte
@@ -702,10 +751,10 @@ func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksu
 	}
 	if err != nil {
 		_ = base.Close()
-		_ = removeIfExists(baseName)
-		return nil, 0, err
+		_ = t.removeTxnStageTempInDB(baseRel)
+		return nil, "", 0, err
 	}
-	return base, stage.count, nil
+	return base, baseRel, stage.count, nil
 }
 
 type txnWindowHandler struct {
@@ -715,6 +764,7 @@ type txnWindowHandler struct {
 	targetFile       *os.File
 	sourceBuf        []byte
 	targetBuf        []byte
+	baseRel          string
 	target, path     string
 	size             int64
 	lastSourceOffset int64
@@ -739,13 +789,16 @@ func (h *txnWindowHandler) removeFiles(err error) error {
 	releaseDeltaWindowBuf(h.targetBuf)
 	h.targetBuf = nil
 	var closeErr, targetCloseErr, baseErr, targetErr error
+	t := h.root.transaction
 	if h.base != nil {
-		baseName := h.base.Name()
 		if cErr := h.base.Close(); cErr != nil {
 			closeErr = fmt.Errorf("close delta source: %w", cErr)
 		}
 		h.base = nil
-		baseErr = removeIfExists(baseName)
+	}
+	if h.baseRel != "" {
+		baseErr = t.removeTxnStageTempInDB(h.baseRel)
+		h.baseRel = ""
 	}
 	if h.targetFile != nil {
 		if cErr := h.targetFile.Close(); cErr != nil {
@@ -754,7 +807,8 @@ func (h *txnWindowHandler) removeFiles(err error) error {
 		h.targetFile = nil
 	}
 	if h.target != "" {
-		targetErr = removeIfExists(h.target)
+		targetErr = t.removeTxnStageTempInDB(h.target)
+		h.target = ""
 	}
 	if closeErr != nil || targetCloseErr != nil || baseErr != nil || targetErr != nil {
 		return errors.Join(err, closeErr, targetCloseErr, baseErr, targetErr)
