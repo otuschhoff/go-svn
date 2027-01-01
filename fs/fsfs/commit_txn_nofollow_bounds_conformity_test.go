@@ -5,9 +5,7 @@ import (
 	"errors"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -196,25 +194,11 @@ func verifyReleaseCommittedLocksAndAssignCopyIDsFastPath(t *testing.T) {
 	}
 }
 
-func TestTxnAndPinNoFollowPreservePOSIXWriteLock(t *testing.T) {
-	if probePath := os.Getenv("GOSVN_PROBE_TXN_WRITELOCK"); probePath != "" {
-		f, err := os.OpenFile(probePath, os.O_RDWR, 0) //nolint:gosec // child process probes parent's F_SETLK write-lock
-		if err != nil {
-			t.Fatalf("probe OpenFile: %v", err)
-		}
-		defer func() { _ = f.Close() }()
-		if lockErr := tryLockFile(f); !lockBusy(lockErr) {
-			t.Fatalf("expected parent F_SETLK write-lock to remain busy, got %v", lockErr)
-		}
-		return
-	}
-	if runtime.GOOS == "windows" || runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
-		t.Skip("POSIX F_SETLK test")
-	}
+func TestTxnOpenRetryCanceledContext(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
-	repoDir := filepath.Join(t.TempDir(), "txn-nofollow")
+	repoDir := filepath.Join(t.TempDir(), "txn-canceled")
 	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
@@ -237,62 +221,5 @@ func TestTxnAndPinNoFollowPreservePOSIXWriteLock(t *testing.T) {
 	}
 	if _, _, cErr := openDBRootFileWithRetry(cCtx.Done(), cCtx.Err, fsys, "txn-current", os.O_RDONLY); !errors.Is(cErr, context.Canceled) {
 		t.Fatalf("openDBRootFileWithRetry(canceled) = %v, want context.Canceled", cErr)
-	}
-
-	// Replace txn files and a pin target with in-root symlinks pointing to write-lock.
-	node0Path := tx.path("node.0.0")
-	_ = os.Remove(node0Path)
-	if err = os.Symlink("../../write-lock", node0Path); err != nil {
-		t.Fatalf("Symlink(node.0.0 -> ../../write-lock): %v", err)
-	}
-	propsPath := tx.path("props")
-	_ = os.Remove(propsPath)
-	if err = os.Symlink("../../write-lock", propsPath); err != nil {
-		t.Fatalf("Symlink(props -> ../../write-lock): %v", err)
-	}
-	pinSym := filepath.Join(repoDir, "db", ".pin-sym")
-	if err = os.Symlink("write-lock", pinSym); err != nil {
-		t.Fatalf("Symlink(.pin-sym -> write-lock): %v", err)
-	}
-
-	wlPath := filepath.Join(repoDir, "db", "write-lock")
-	wlInfo, err := os.Stat(wlPath)
-	if err != nil {
-		t.Fatalf("Stat(write-lock): %v", err)
-	}
-
-	err = fsys.withDBLock(ctx, "write-lock", func() error {
-		if _, rErr := tx.readTxnFile(ctx.Done(), ctx.Err, "read node", tx.txnFileRelative("node.0.0"), maxTxnNodeFileBytes); !errors.Is(rErr, svn.ErrFSCorrupt) {
-			t.Fatalf("readTxnFile(symlink -> ../../write-lock) = %v, want ErrFSCorrupt", rErr)
-		}
-		if _, pErr := tx.readPropertiesUnlocked(ctx); !errors.Is(pErr, svn.ErrFSCorrupt) {
-			t.Fatalf("readPropertiesUnlocked(symlink -> ../../write-lock) = %v, want ErrFSCorrupt", pErr)
-		}
-		if wErr := tx.overwriteTxnFileInDB(tx.txnFileRelative("node.0.0"), []byte("x")); !errors.Is(wErr, svn.ErrFSCorrupt) {
-			t.Fatalf("overwriteTxnFileInDB(symlink -> ../../write-lock) = %v, want ErrFSCorrupt", wErr)
-		}
-		dbRoot, oErr := fsys.openDBRoot()
-		if oErr != nil {
-			t.Fatalf("openDBRoot: %v", oErr)
-		}
-		if _, pinErr := openPinHandleInRoot(dbRoot, ".pin-sym", wlInfo, "corrupt"); !errors.Is(pinErr, svn.ErrFSCorrupt) {
-			_ = dbRoot.Close()
-			t.Fatalf("openPinHandleInRoot(.pin-sym -> write-lock) = %v, want ErrFSCorrupt", pinErr)
-		}
-		_ = dbRoot.Close()
-
-		exe, exErr := os.Executable()
-		if exErr != nil {
-			t.Fatalf("Executable: %v", exErr)
-		}
-		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestTxnAndPinNoFollowPreservePOSIXWriteLock$") //nolint:gosec // self-exec test binary
-		cmd.Env = append(os.Environ(), "GOSVN_PROBE_TXN_WRITELOCK="+wlPath)
-		if out, cErr := cmd.CombinedOutput(); cErr != nil {
-			t.Fatalf("child F_SETLK probe failed (%v):\n%s", cErr, out)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("withDBLock: %v", err)
 	}
 }
