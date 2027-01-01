@@ -82,4 +82,23 @@ func TestOpenExistingRepCacheEntryNoFollowPreservesRawPOSIXFSetlk(t *testing.T) 
 	if out, cErr := cmd.CombinedOutput(); cErr != nil {
 		t.Fatalf("child raw F_SETLK probe failed (%v):\n%s", cErr, out)
 	}
+
+	// Verify openExistingRepCacheEntry also succeeds when db itself is search-only (mode 0111).
+	regularSidecar := filepath.Join(dbDir, "rep-cache.db-shm")
+	if err = os.WriteFile(regularSidecar, []byte("shm"), 0o600); err != nil {
+		t.Fatalf("WriteFile(shm): %v", err)
+	}
+	shmInfo, err := os.Lstat(regularSidecar)
+	if err != nil {
+		t.Fatalf("Lstat(shm): %v", err)
+	}
+	if err = os.Chmod(dbDir, 0o111); err != nil {
+		t.Fatalf("Chmod(db 0111): %v", err)
+	}
+	defer func() { _ = os.Chmod(dbDir, 0o700) }()
+	shmFile, err := openExistingRepCacheEntry(dbRoot, "rep-cache.db-shm", shmInfo, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("openExistingRepCacheEntry under mode 0111 db: %v", err)
+	}
+	_ = shmFile.Close()
 }

@@ -63,7 +63,10 @@ func openatNoFollowModeEINTR(dirFD int, name string, mode int) (int, error) {
 	if name == "." || name == ".." || strings.Contains(name, "..") || !validLockSegment.MatchString(name) {
 		return -1, svn.NewError(svn.ErrFSCorrupt, "lock file is not a regular file")
 	}
-	flags := mode | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+	flags := mode | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	if mode&unix.O_DIRECTORY == 0 {
+		flags |= unix.O_NONBLOCK
+	}
 	for {
 		fd, err := unix.Openat(dirFD, name, flags, 0)
 		if !errors.Is(err, unix.EINTR) {
@@ -95,7 +98,7 @@ func openNoFollowSubdir(rootFD int, relDir, corruptMsg string) (int, func(), err
 			}
 			return -1, nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
 		}
-		nextFD, err := openatNoFollowModeEINTR(curFD, seg, os.O_RDONLY|unix.O_DIRECTORY)
+		nextFD, err := openatNoFollowModeEINTR(curFD, seg, openNoFollowDirMode)
 		if ownCur {
 			_ = unix.Close(curFD)
 		}
@@ -116,7 +119,7 @@ func openNoFollowSubdir(rootFD int, relDir, corruptMsg string) (int, func(), err
 
 func openNoFollowInRoot(root *os.Root, relPath string, mode int) (*os.File, error) {
 	const corruptMsg = "lock file is not a regular file"
-	rootDirFile, err := root.OpenFile(".", os.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK, 0)
+	rootDirFile, err := root.OpenFile(".", openNoFollowDirMode, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open lock root: %w", err)
 	}

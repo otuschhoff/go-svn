@@ -106,3 +106,33 @@ func TestRevpropsAndUUIDBackupNoFollowPreserveRawPOSIXFSetlk(t *testing.T) {
 		t.Fatalf("child raw F_SETLK probe failed (%v):\n%s", cErr, out)
 	}
 }
+
+func TestRevpropsReadableUnderSearchOnlyShard(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "revprop-search-only-shard")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	shardDir := filepath.Join(repoDir, "db", "revprops", "0")
+	r0PropPath := fsys.unpackedRevpropPath(0)
+	if err = os.Chmod(r0PropPath, 0o444); err != nil {
+		t.Fatalf("Chmod(r0 revprop 0444): %v", err)
+	}
+	if err = os.Chmod(shardDir, 0o111); err != nil {
+		t.Fatalf("Chmod(revprops/0 0111): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(shardDir, 0o700) })
+
+	props, err := fsys.RevisionProps(ctx, 0)
+	if err != nil {
+		t.Fatalf("RevisionProps(0) under mode 0111 shard: %v", err)
+	}
+	if len(props["svn:date"]) == 0 {
+		t.Fatalf("expected svn:date in RevisionProps(0), got %v", props)
+	}
+}
