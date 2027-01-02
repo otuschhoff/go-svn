@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -334,6 +335,8 @@ func TestRepoNamedDBFormatAliasPreservesRawPOSIXFSetlk(t *testing.T) {
 func drainTestQuarantineTail(origParkedLen, origParkedFilesLen int) {
 	_ = reclaimUnlockedQuarantineFDs()
 	_ = reclaimUnlockedQuarantineFiles()
+	racedAliasQuarantine.reclaimMu.Lock()
+	defer racedAliasQuarantine.reclaimMu.Unlock()
 	racedAliasQuarantine.mu.Lock()
 	var extraFDs []parkedFDEntry
 	if origParkedLen < len(racedAliasQuarantine.parked) {
@@ -1641,4 +1644,90 @@ func TestOrdinaryCurrentReplacementNoQuarantineLeakAndLockedRenameFullRetryLifec
 	if gotParkedAfterUnlock != origParkedLen {
 		t.Fatalf("parked count after lock holder closed = %d, want %d", gotParkedAfterUnlock, origParkedLen)
 	}
+}
+
+func TestLoweredRlimitLockHolderAndConcurrentReclaimSerialization(t *testing.T) {
+	// Not parallel: temporarily adjusts soft RLIMIT_NOFILE and exercises reclaimers.
+	ctx := t.Context()
+	racedAliasQuarantine.mu.Lock()
+	origParkedLen := len(racedAliasQuarantine.parked)
+	origParkedFilesLen := len(racedAliasQuarantine.parkedFiles)
+	racedAliasQuarantine.mu.Unlock()
+	t.Cleanup(func() {
+		drainTestQuarantineTail(origParkedLen, origParkedFilesLen)
+	})
+
+	tmpDir := t.TempDir()
+	repoDir := filepath.Join(tmpDir, "lowered-rlimit-lock")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	wlPath := filepath.Join(dbDir, "write-lock")
+	lowF, err := os.OpenFile(wlPath, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	highFD, err := unix.FcntlInt(lowF.Fd(), unix.F_DUPFD_CLOEXEC, 96)
+	_ = lowF.Close()
+	if err != nil {
+		t.Fatalf("F_DUPFD_CLOEXEC(>=96): %v", err)
+	}
+	defer func() {
+		_ = unix.FcntlFlock(uintptr(highFD), unix.F_SETLK, &unix.Flock_t{Type: unix.F_UNLCK})
+		_ = unix.Close(highFD)
+	}()
+	if err = unix.FcntlFlock(uintptr(highFD), unix.F_SETLK, &unix.Flock_t{Type: unix.F_WRLCK}); err != nil {
+		t.Fatalf("FcntlFlock(highFD): %v", err)
+	}
+
+	var wlStat unix.Stat_t
+	if err = unix.Fstat(highFD, &wlStat); err != nil {
+		t.Fatalf("Fstat(highFD): %v", err)
+	}
+
+	// Lower soft RLIMIT_NOFILE below highFD (e.g. Cur = 48 < 96) while highFD
+	// remains open and holds F_SETLK.
+	var origRlim unix.Rlimit
+	if err = unix.Getrlimit(unix.RLIMIT_NOFILE, &origRlim); err != nil {
+		t.Fatalf("Getrlimit: %v", err)
+	}
+	lowered := origRlim
+	if lowered.Max >= 64 {
+		lowered.Cur = 48
+		if sErr := unix.Setrlimit(unix.RLIMIT_NOFILE, &lowered); sErr == nil {
+			if !processMayHoldLockOnInode(-1, statU64(wlStat.Dev), statU64(wlStat.Ino)) {
+				_ = unix.Setrlimit(unix.RLIMIT_NOFILE, &origRlim)
+				t.Fatalf("processMayHoldLockOnInode returned false for highFD=%d above lowered Cur=%d", highFD, lowered.Cur)
+			}
+			_ = unix.Setrlimit(unix.RLIMIT_NOFILE, &origRlim)
+		}
+	}
+
+	// Park an alias FD for wlPath and hammer concurrent reclaimers while highFD
+	// holds F_SETLK: none may close or drop the lock.
+	dupAliasFD, err := unix.Open(wlPath, os.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Open(wlPath alias): %v", err)
+	}
+	if !reserveAliasQuarantineSlot() {
+		_ = unix.Close(dupAliasFD)
+		t.Fatal("reserveAliasQuarantineSlot failed")
+	}
+	commitAliasQuarantineSlot(dupAliasFD, statU64(wlStat.Dev), statU64(wlStat.Ino))
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 8 {
+				_ = reclaimUnlockedQuarantineFDs()
+				_ = reclaimUnlockedQuarantineFiles()
+			}
+		})
+	}
+	wg.Wait()
+	assertChildRawFSetlkStillHeld(t, wlPath)
 }

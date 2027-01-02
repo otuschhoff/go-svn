@@ -34,12 +34,14 @@ var (
 )
 
 type parkedFDEntry struct {
+	seq uint64
 	fd  int
 	dev uint64
 	ino uint64
 }
 
 type parkedFileEntry struct {
+	seq  uint64
 	file *os.File
 	dev  uint64
 	ino  uint64
@@ -54,7 +56,9 @@ var metadataAfterPreStatHook func(cleanName string)
 
 //nolint:gochecknoglobals // bounded quarantine reserving capacity before readable/cached opens and retaining aliased *os.File handles so neither close(2) nor GC finalizers drop POSIX F_SETLK locks
 var racedAliasQuarantine struct {
+	reclaimMu      sync.Mutex
 	mu             sync.Mutex
+	nextSeq        uint64
 	parked         []parkedFDEntry
 	parkedFiles    []parkedFileEntry
 	quarantinedFDs map[int]struct{}
@@ -98,69 +102,80 @@ func externalFDMatchesStat(candFD, ignoreFD int, dev, ino uint64) bool {
 	return unix.Fstat(candFD, &st) == nil && statU64(st.Dev) == dev && statU64(st.Ino) == ino
 }
 
+func inspectProcessFDDir(fdDir string, ignoreFD int, dev, ino uint64) (bool, bool) {
+	dirFD, err := waitOpenEINTR(func() (int, error) {
+		return unix.Open(fdDir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	})
+	if err != nil {
+		return false, false
+	}
+	dirFile := os.NewFile(uintptr(dirFD), fdDir)
+	names, rErr := dirFile.Readdirnames(-1)
+	_ = dirFile.Close()
+	if rErr != nil || !slices.Contains(names, strconv.Itoa(dirFD)) {
+		return false, false
+	}
+	for _, name := range names {
+		candFD, pErr := strconv.Atoi(name)
+		if pErr == nil && candFD != dirFD && externalFDMatchesStat(candFD, ignoreFD, dev, ino) {
+			return true, true
+		}
+	}
+	return false, true
+}
+
 // processMayHoldLockOnInode reports whether the current process holds any open
 // descriptor outside go-svn's own reader/quarantine tables that refers to
-// (dev, ino). In POSIX, a process can own an F_SETLK lock on an inode only
-// while at least one descriptor to that inode remains open in the process.
+// (dev, ino). A bounded Getrlimit scan checks common low descriptors first
+// without allocating an FD; if no match is found, actual descriptor enumeration
+// (/proc/self/fd or /dev/fd) catches descriptors above a lowered RLIMIT_NOFILE
+// soft limit, failing closed if complete inspection is unavailable.
 func processMayHoldLockOnInode(ignoreFD int, dev, ino uint64) bool {
 	if dev == 0 && ino == 0 {
 		return true
 	}
 	var rlim unix.Rlimit
-	if unix.Getrlimit(unix.RLIMIT_NOFILE, &rlim) == nil && rlim.Cur > 0 && rlim.Cur <= maxDirectRlimitFDScan {
-		limit := int(rlim.Cur)
+	if unix.Getrlimit(unix.RLIMIT_NOFILE, &rlim) == nil && rlim.Cur > 0 {
+		limit := int(min(statU64(rlim.Cur), uint64(maxDirectRlimitFDScan)))
 		for candFD := range limit {
 			if externalFDMatchesStat(candFD, ignoreFD, dev, ino) {
 				return true
 			}
 		}
-		return false
 	}
 	for _, fdDir := range [...]string{"/proc/self/fd", "/dev/fd"} {
-		dirFD, err := waitOpenEINTR(func() (int, error) {
-			return unix.Open(fdDir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		})
-		if err != nil {
-			continue
+		if matched, complete := inspectProcessFDDir(fdDir, ignoreFD, dev, ino); complete {
+			return matched
 		}
-		dirFile := os.NewFile(uintptr(dirFD), fdDir)
-		names, rErr := dirFile.Readdirnames(-1)
-		_ = dirFile.Close()
-		if rErr != nil {
-			continue
-		}
-		for _, name := range names {
-			candFD, pErr := strconv.Atoi(name)
-			if pErr == nil && candFD != dirFD && externalFDMatchesStat(candFD, ignoreFD, dev, ino) {
-				return true
-			}
-		}
-		return false
 	}
 	return true
 }
 
 func reclaimUnlockedQuarantineFDs() bool {
+	racedAliasQuarantine.reclaimMu.Lock()
+	defer racedAliasQuarantine.reclaimMu.Unlock()
+
 	racedAliasQuarantine.mu.Lock()
 	snap := slices.Clone(racedAliasQuarantine.parked)
 	racedAliasQuarantine.mu.Unlock()
-	var reclaim []int
+
+	var reclaimSeqs []uint64
 	for _, e := range snap {
 		if !processMayHoldLockOnInode(-1, e.dev, e.ino) {
-			reclaim = append(reclaim, e.fd)
+			reclaimSeqs = append(reclaimSeqs, e.seq)
 		}
 	}
-	if len(reclaim) == 0 {
+	if len(reclaimSeqs) == 0 {
 		return false
 	}
-	reclaimSet := make(map[int]struct{}, len(reclaim))
-	for _, fd := range reclaim {
-		reclaimSet[fd] = struct{}{}
+	reclaimSet := make(map[uint64]struct{}, len(reclaimSeqs))
+	for _, seq := range reclaimSeqs {
+		reclaimSet[seq] = struct{}{}
 	}
 	var toClose []int
 	racedAliasQuarantine.mu.Lock()
 	racedAliasQuarantine.parked = slices.DeleteFunc(racedAliasQuarantine.parked, func(e parkedFDEntry) bool {
-		if _, ok := reclaimSet[e.fd]; ok {
+		if _, ok := reclaimSet[e.seq]; ok {
 			delete(racedAliasQuarantine.quarantinedFDs, e.fd)
 			toClose = append(toClose, e.fd)
 			return true
@@ -175,26 +190,30 @@ func reclaimUnlockedQuarantineFDs() bool {
 }
 
 func reclaimUnlockedQuarantineFiles() bool {
+	racedAliasQuarantine.reclaimMu.Lock()
+	defer racedAliasQuarantine.reclaimMu.Unlock()
+
 	racedAliasQuarantine.mu.Lock()
 	snap := slices.Clone(racedAliasQuarantine.parkedFiles)
 	racedAliasQuarantine.mu.Unlock()
-	var reclaim []*os.File
+
+	var reclaimSeqs []uint64
 	for _, e := range snap {
 		if e.file != nil && !processMayHoldLockOnInode(-1, e.dev, e.ino) {
-			reclaim = append(reclaim, e.file)
+			reclaimSeqs = append(reclaimSeqs, e.seq)
 		}
 	}
-	if len(reclaim) == 0 {
+	if len(reclaimSeqs) == 0 {
 		return false
 	}
-	reclaimSet := make(map[*os.File]struct{}, len(reclaim))
-	for _, f := range reclaim {
-		reclaimSet[f] = struct{}{}
+	reclaimSet := make(map[uint64]struct{}, len(reclaimSeqs))
+	for _, seq := range reclaimSeqs {
+		reclaimSet[seq] = struct{}{}
 	}
 	var toClose []*os.File
 	racedAliasQuarantine.mu.Lock()
 	racedAliasQuarantine.parkedFiles = slices.DeleteFunc(racedAliasQuarantine.parkedFiles, func(e parkedFileEntry) bool {
-		if _, ok := reclaimSet[e.file]; ok {
+		if _, ok := reclaimSet[e.seq]; ok {
 			if e.file != nil {
 				delete(racedAliasQuarantine.quarantinedFDs, int(e.file.Fd()))
 				toClose = append(toClose, e.file)
@@ -316,11 +335,13 @@ func releaseAliasQuarantineSlot() {
 func commitAliasQuarantineSlot(fd int, dev, ino uint64) {
 	racedAliasQuarantine.mu.Lock()
 	racedAliasQuarantine.inFlight--
+	racedAliasQuarantine.nextSeq++
+	seq := racedAliasQuarantine.nextSeq
 	if racedAliasQuarantine.quarantinedFDs == nil {
 		racedAliasQuarantine.quarantinedFDs = make(map[int]struct{}, 16)
 	}
 	racedAliasQuarantine.quarantinedFDs[fd] = struct{}{}
-	racedAliasQuarantine.parked = append(racedAliasQuarantine.parked, parkedFDEntry{fd: fd, dev: dev, ino: ino})
+	racedAliasQuarantine.parked = append(racedAliasQuarantine.parked, parkedFDEntry{seq: seq, fd: fd, dev: dev, ino: ino})
 	racedAliasQuarantine.mu.Unlock()
 }
 
@@ -342,6 +363,8 @@ func commitRevRetentionFile(f *os.File, dev, ino uint64, hasSlot bool) {
 	if hasSlot {
 		racedAliasQuarantine.openRevSlots--
 	}
+	racedAliasQuarantine.nextSeq++
+	seq := racedAliasQuarantine.nextSeq
 	if rawFD >= 0 {
 		delete(racedAliasQuarantine.ownReaderFDs, rawFD)
 		if racedAliasQuarantine.quarantinedFDs == nil {
@@ -349,7 +372,7 @@ func commitRevRetentionFile(f *os.File, dev, ino uint64, hasSlot bool) {
 		}
 		racedAliasQuarantine.quarantinedFDs[rawFD] = struct{}{}
 	}
-	racedAliasQuarantine.parkedFiles = append(racedAliasQuarantine.parkedFiles, parkedFileEntry{file: f, dev: dev, ino: ino})
+	racedAliasQuarantine.parkedFiles = append(racedAliasQuarantine.parkedFiles, parkedFileEntry{seq: seq, file: f, dev: dev, ino: ino})
 	racedAliasQuarantine.mu.Unlock()
 }
 
