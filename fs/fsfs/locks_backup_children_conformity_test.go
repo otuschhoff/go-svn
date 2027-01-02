@@ -84,23 +84,45 @@ func TestLockChildrenDigestValidationAndUppercaseCanonicalization(t *testing.T) 
 	}
 
 	// 2. Uppercase MD5 hex in parent index children is canonicalized to lowercase
-	// without creating duplicate entries when locking a sibling or unlocking.
+	// on disk without creating duplicate entries when locking a sibling or unlocking.
 	dirDigest := lockDigest("/dir")
+	siblingDigest := lockDigest("/dir/b.txt")
 	dirIdxPath := fsys.lockPath(dirDigest)
 	if err = writeLockFile(dirIdxPath, svn.Props{
-		"children": []byte(strings.ToUpper(leafDigest) + "\n"),
+		"children": []byte(strings.ToUpper(leafDigest) + "\n" + leafDigest + "\n"),
 	}, 0o600); err != nil {
-		t.Fatalf("writeLockFile(uppercase child): %v", err)
+		t.Fatalf("writeLockFile(mixed-case duplicate child): %v", err)
 	}
 	if _, err = fsys.Lock(ctx, "/dir/b.txt", "", "alice", "lock-b", time.Time{}, false); err != nil {
 		t.Fatalf("Lock(/dir/b.txt): %v", err)
 	}
-	_, childrenAfter, err := readLockFile(dirIdxPath)
-	if err != nil || len(childrenAfter) != 2 {
-		t.Fatalf("readLockFile(dirIdx) = (%v, %v), want 2 deduplicated lowercase digests", childrenAfter, err)
+	rawDirAfterLock, err := readLockHash(testutil.ReadFile(t, dirIdxPath))
+	if err != nil {
+		t.Fatalf("readLockHash(dirIdx after Lock): %v", err)
+	}
+	gotStoredAfterLock := string(rawDirAfterLock["children"])
+	if gotStoredAfterLock != strings.ToLower(gotStoredAfterLock) ||
+		strings.Count(gotStoredAfterLock, leafDigest) != 1 ||
+		strings.Count(gotStoredAfterLock, siblingDigest) != 1 {
+		t.Fatalf("raw stored children after Lock = %q, want deduplicated lowercase {%s, %s}", gotStoredAfterLock, leafDigest, siblingDigest)
+	}
+
+	// Reseed uppercase leafDigest alongside siblingDigest and verify Unlock removes
+	// leafDigest cleanly on disk while leaving only lowercase siblingDigest.
+	if err = writeLockFile(dirIdxPath, svn.Props{
+		"children": []byte(strings.ToUpper(leafDigest) + "\n" + strings.ToUpper(siblingDigest) + "\n"),
+	}, 0o600); err != nil {
+		t.Fatalf("writeLockFile(uppercase before Unlock): %v", err)
 	}
 	if err = fsys.Unlock(ctx, "/dir/a.txt", lk.Token, true); err != nil {
 		t.Fatalf("Unlock(/dir/a.txt): %v", err)
+	}
+	rawDirAfterUnlock, err := readLockHash(testutil.ReadFile(t, dirIdxPath))
+	if err != nil {
+		t.Fatalf("readLockHash(dirIdx after Unlock): %v", err)
+	}
+	if gotAfterUnlock, wantAfterUnlock := string(rawDirAfterUnlock["children"]), siblingDigest+"\n"; gotAfterUnlock != wantAfterUnlock {
+		t.Fatalf("raw stored children after Unlock = %q, want %q", gotAfterUnlock, wantAfterUnlock)
 	}
 
 	// 3. In-root symlink at db/current is not followed by lockReferencePermInRoot
