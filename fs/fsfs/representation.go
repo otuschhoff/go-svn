@@ -252,6 +252,9 @@ func cachedDelta(raw []byte, n int) (representationHeader, bool) {
 }
 
 func repReadOrCorruptError(err error, op, detail string) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
 	if err != nil && !errors.Is(err, svn.ErrFSCorrupt) && !errors.Is(err, io.EOF) &&
 		!errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, bufio.ErrBufferFull) {
 		return fmt.Errorf("%s: %w", op, err)
@@ -271,7 +274,9 @@ func headerAt(reader *os.File, closeFn func() error, offset, size int64, represe
 		releaseRepBufReader(buffered)
 		buffered = nil
 		// Preserve the 64 KiB header limit without paying for it per small file.
-		if _, seekErr := section.Seek(0, io.SeekStart); seekErr == nil {
+		if _, seekErr := section.Seek(0, io.SeekStart); seekErr != nil {
+			err = seekErr
+		} else {
 			buffered = bufio.NewReaderSize(section, maxRepHeaderLineBytes)
 			line, err = buffered.ReadSlice('\n')
 		}
@@ -281,7 +286,9 @@ func headerAt(reader *os.File, closeFn func() error, offset, size int64, represe
 		_ = closeFn()
 		return representationHeader{}, repReadOrCorruptError(err, "read representation header", "representation header is incomplete")
 	}
-	if representation.Length < 0 || int64(len(line)) > size-offset || representation.Length > size-offset-int64(len(line)) {
+	rem := size - offset - int64(len(line))
+	trailerLen := int64(len(repTrailer))
+	if representation.Length < 0 || rem < trailerLen || representation.Length > rem-trailerLen {
 		releaseRepBufReader(buffered)
 		_ = closeFn()
 		return representationHeader{}, corruptIndex("representation data is truncated")

@@ -10,14 +10,15 @@ import (
 	"hash"
 	"io"
 	"math"
-	"slices"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-//nolint:gochecknoglobals // process-wide sync.Pools reusing MD5 and SHA-1 hashers across representation reads
+const maxPooledRepWindowCap = 2 * delta.MaxWindowSize
+
+//nolint:gochecknoglobals // process-wide sync.Pools reusing MD5, SHA-1, and <=200 KiB delta window buffers across representation reads
 var (
 	repMD5Pool = sync.Pool{
 		New: func() any { return md5.New() },
@@ -25,7 +26,29 @@ var (
 	repSHA1Pool = sync.Pool{
 		New: func() any { return sha1.New() },
 	}
+	repWindowBufPool = sync.Pool{}
 )
+
+func acquireRepWindowBuf(minCap int) []byte {
+	if minCap <= 0 {
+		return nil
+	}
+	if minCap <= maxPooledRepWindowCap {
+		if ptr, ok := repWindowBufPool.Get().(*[]byte); ok && ptr != nil && cap(*ptr) >= minCap {
+			return (*ptr)[:minCap]
+		}
+		return make([]byte, minCap, max(minCap, delta.MaxWindowSize))
+	}
+	return make([]byte, minCap)
+}
+
+func releaseRepWindowBuf(buf []byte) {
+	if buf == nil || cap(buf) == 0 || cap(buf) > maxPooledRepWindowCap {
+		return
+	}
+	reset := buf[:0]
+	repWindowBufPool.Put(&reset)
+}
 
 func acquireRepHash(pool *sync.Pool, fallback func() hash.Hash) hash.Hash {
 	if h, ok := pool.Get().(hash.Hash); ok && h != nil {
@@ -174,6 +197,11 @@ func (fs *FS) openStreamTracked(ctx context.Context, h representationHeader, tra
 
 func (r *baseStream) close() {
 	for ; r != nil; r = r.parent {
+		r.pending = nil
+		releaseRepWindowBuf(r.view)
+		r.view = nil
+		releaseRepWindowBuf(r.target)
+		r.target = nil
 		r.releaseHashes()
 		_ = r.header.close()
 	}
@@ -415,7 +443,15 @@ func (r *baseStream) readSource(w *delta.Window) error {
 	r.offset = w.SourceOffset
 	if extra := w.SourceLength - len(r.view); extra > 0 {
 		n := len(r.view)
-		r.view = slices.Grow(r.view, extra)[:n+extra]
+		need := n + extra
+		if cap(r.view) < need {
+			grown := acquireRepWindowBuf(need)
+			copy(grown, r.view)
+			releaseRepWindowBuf(r.view)
+			r.view = grown
+		} else {
+			r.view = r.view[:need]
+		}
 		if _, err := io.ReadFull(r.parent, r.view[n:]); err != nil {
 			return wrapDeltaBaseReadErr(err)
 		}
@@ -449,6 +485,10 @@ func (r *baseStream) next(w *delta.Window) error {
 			r.pending = r.view[op.Offset : op.Offset+op.Length]
 			return nil
 		}
+	}
+	if cap(r.target) < w.TargetLength {
+		releaseRepWindowBuf(r.target)
+		r.target = acquireRepWindowBuf(w.TargetLength)[:0]
 	}
 	var err error
 	r.target, err = delta.ApplyWindowInto(r.target[:0], r.view[:w.SourceLength], *w)

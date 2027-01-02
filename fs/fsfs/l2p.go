@@ -24,6 +24,7 @@ type l2pHeader struct {
 	footer     logicalFooter
 	first      svn.Revnum
 	pageSize   uint64
+	pageCap    int
 	revisions  [][]l2pPage
 }
 
@@ -48,10 +49,9 @@ func (filesystem *FS) readIndex(ctx context.Context, file *revisionFile, path st
 		}
 		loaded.info = info
 		loaded.generation = new(byte)
-		cost := l2pHeaderBaseCost + len(path) + len(filesystem.cachePrefix) + l2pHeaderSliceEntryCost*len(loaded.revisions)
-		for _, pages := range loaded.revisions {
-			cost += l2pHeaderSliceEntryCost * cap(pages)
-		}
+		cost := l2pHeaderBaseCost + len(path) + len(filesystem.cachePrefix) +
+			l2pHeaderSliceEntryCost*cap(loaded.revisions) +
+			l2pPageStructBytes*loaded.pageCap
 		return loaded, cost, nil
 	})
 	if err != nil {
@@ -63,6 +63,9 @@ func (filesystem *FS) readIndex(ctx context.Context, file *revisionFile, path st
 }
 
 func l2pReadOrCorruptError(err error, detail string) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
 	if err != nil && !errors.Is(err, svn.ErrFSCorrupt) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return fmt.Errorf("read L2P index: %w", err)
 	}
@@ -100,7 +103,8 @@ func readHeader(ctx context.Context, reader io.ReaderAt, size int64, first svn.R
 	if err != nil || !powerOfTwoUnsigned(pageSize) || pageSize > uint64(math.MaxInt)/l2pEntrySizeBytes {
 		return nil, l2pReadOrCorruptError(err, "invalid L2P page size")
 	}
-	counts, err := readL2PCounts(ctx, &stream, count, length)
+	var countScratch [stackL2PRevCountSlots]uint64
+	counts, err := readL2PCounts(ctx, &stream, count, length, countScratch[:0])
 	if err != nil {
 		return nil, err
 	}
@@ -112,29 +116,39 @@ func readHeader(ctx context.Context, reader io.ReaderAt, size int64, first svn.R
 	if stream.remaining() != total {
 		return nil, corruptIndex("incomplete L2P index")
 	}
+	baseOffset := footer.p2lOffset - total
 	for _, group := range h.revisions {
 		for i := range group {
-			group[i].offset += footer.p2lOffset - total
+			group[i].offset += baseOffset
 		}
 	}
 	return h, nil
 }
 
 const (
-	l2pIndexMarker   = "L2P-INDEX\n"
-	maxL2PInitialCap = 4096
+	l2pIndexMarker        = "L2P-INDEX\n"
+	maxL2PInitialCap      = 4096
+	l2pPageStructBytes    = 24
+	stackL2PRevCountSlots = 16
 )
 
-func readL2PCounts(ctx context.Context, stream *varintReader, count, length int64) ([]uint64, error) {
+func readL2PCounts(ctx context.Context, stream *varintReader, count, length int64, scratch []uint64) ([]uint64, error) {
 	revisions, err := stream.unsigned()
-	if err != nil || count <= 0 || count > length || revisions != uint64(count) {
+	maxAddressableRevs := uint64(math.MaxInt) / l2pHeaderSliceEntryCost
+	if err != nil || count <= 0 || count > length || revisions != uint64(count) || revisions > maxAddressableRevs {
 		return nil, l2pReadOrCorruptError(err, "invalid L2P revision count")
 	}
 	pages, err := stream.unsigned()
-	if err != nil || pages < revisions || pages > math.MaxInt64 || int64(pages) > length/2 {
+	maxAddressablePages := uint64(math.MaxInt) / l2pPageStructBytes
+	if err != nil || pages < revisions || pages > math.MaxInt64 || pages > maxAddressablePages || int64(pages) > length/2 {
 		return nil, l2pReadOrCorruptError(err, "invalid L2P page count")
 	}
-	counts := make([]uint64, 0, min(revisions, maxL2PInitialCap))
+	var counts []uint64
+	if revisions <= uint64(cap(scratch)) {
+		counts = scratch[:0]
+	} else {
+		counts = make([]uint64, 0, min(revisions, maxL2PInitialCap))
+	}
 	for range revisions {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -152,15 +166,31 @@ func readL2PCounts(ctx context.Context, stream *varintReader, count, length int6
 	return counts, nil
 }
 
-// The table stores sizes; offsets stay relative until the total payload size is known.
+func sumL2PPages(counts []uint64) (uint64, error) {
+	maxAddressablePages := uint64(math.MaxInt) / l2pPageStructBytes
+	var totalPages uint64
+	for _, n := range counts {
+		if n == 0 || n > maxAddressablePages-totalPages {
+			return 0, corruptIndex("invalid L2P page count")
+		}
+		totalPages += n
+	}
+	return totalPages, nil
+}
+
+// readPageTable decodes all revision page descriptors into a single contiguous
+// []l2pPage backing slice; offsets stay relative until total payload size is known.
 func (h *l2pHeader) readPageTable(ctx context.Context, stream *varintReader, counts []uint64, length int64) (int64, error) {
-	h.revisions = make([][]l2pPage, 0, len(counts))
+	totalPages, err := sumL2PPages(counts)
+	if err != nil {
+		return 0, err
+	}
+	allPages := make([]l2pPage, 0, min(totalPages, maxL2PInitialCap))
 	var total int64
 	for _, n := range counts {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		group := make([]l2pPage, 0, min(n, maxL2PInitialCap))
 		for i := range n {
 			if err := ctx.Err(); err != nil {
 				return 0, err
@@ -173,10 +203,17 @@ func (h *l2pHeader) readPageTable(ctx context.Context, stream *varintReader, cou
 			if err != nil || entries == 0 || entries > math.MaxInt64 || entries > h.pageSize || entries > bytes || i < n-1 && entries != h.pageSize {
 				return 0, l2pReadOrCorruptError(err, "invalid L2P page header")
 			}
-			group = append(group, l2pPage{total, int64(bytes), int64(entries)})
+			allPages = append(allPages, l2pPage{total, int64(bytes), int64(entries)})
 			total += int64(bytes)
 		}
-		h.revisions = append(h.revisions, group)
+	}
+	h.pageCap = cap(allPages)
+	h.revisions = make([][]l2pPage, len(counts))
+	var pos uint64
+	for rIdx, n := range counts {
+		end := pos + n
+		h.revisions[rIdx] = allPages[pos:end:end]
+		pos = end
 	}
 	return total, nil
 }
