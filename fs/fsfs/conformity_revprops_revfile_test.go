@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1995,4 +1996,59 @@ func verifyZeroModeAndInRootPackSymlinkGuards(t *testing.T, fsys *FS, repoDir st
 	if err = dbRoot.WriteFile("revprops/0.pack/1.1", real11, 0o600); err != nil {
 		t.Fatalf("restore 1.1: %v", err)
 	}
+}
+
+func TestRevFileCacheConcurrentGetAndEvictionRaceSafety(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fsys.Close() })
+
+	// Commit > maxCachedRevFiles revisions so concurrent readers continually
+	// trigger LRU evictions in revFileCache.put while revFileCache.get runs
+	// revFileCheckPlatform outside c.mu.
+	const totalRevs = maxCachedRevFiles + 8
+	for i := 1; i <= totalRevs; i++ {
+		tx, bErr := fsys.BeginTxn(ctx, svn.Revnum(i-1))
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		root, rErr := tx.Root(ctx)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		name := "/f" + strconv.Itoa(i) + ".txt"
+		if mErr := root.MakeFile(ctx, name); mErr != nil {
+			t.Fatal(mErr)
+		}
+		if aErr := root.ApplyText(ctx, name, strings.NewReader("x\n")); aErr != nil {
+			t.Fatal(aErr)
+		}
+		if _, cErr := tx.Commit(ctx, nil, false); cErr != nil {
+			t.Fatal(cErr)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for worker := range 8 {
+		wg.Go(func() {
+			for iter := range 128 {
+				rev := svn.Revnum((worker*13+iter)%totalRevs + 1)
+				rf, oErr := fsys.openRevision(ctx, rev)
+				if oErr != nil {
+					t.Errorf("openRevision(%d): %v", rev, oErr)
+					return
+				}
+				if cErr := rf.close(); cErr != nil {
+					t.Errorf("close(%d): %v", rev, cErr)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
