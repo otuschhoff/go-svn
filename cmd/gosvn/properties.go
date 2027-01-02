@@ -109,6 +109,14 @@ func (cmd *command) parseReadProps(args []string, get bool) (*propReader, []stri
 	if err := f.Parse(args); err != nil {
 		return nil, nil, fmt.Errorf("parse %s flags: %w", command, err)
 	}
+	var err error
+	o.rev, err = parseRevision(o.revision)
+	if err != nil {
+		return nil, nil, err
+	}
+	if get && o.verbose && (o.raw || o.revprop || o.xml) {
+		return nil, nil, svn.NewError(svn.ErrCLMutuallyExclusiveArgs, "--verbose cannot be used with --revprop or --no-newline or --xml")
+	}
 	o.depth = *depth
 	targets := f.Args()
 	if get {
@@ -122,18 +130,10 @@ func (cmd *command) parseReadProps(args []string, get bool) (*propReader, []stri
 	}
 	targets = defaultTargets(targets)
 	if o.inherit && o.revprop {
-		return nil, nil, svn.ErrCLMutuallyExclusiveArgs
+		return nil, nil, svn.NewError(svn.ErrCLArgParsingError, "--show-inherited-props can't be used with --revprop")
 	}
-	o.multi = len(targets) > 1 || o.depth > svn.DepthEmpty || o.inherit
-	if get && o.verbose && (o.raw || o.revprop || o.xml) {
-		return nil, nil, svn.NewError(svn.ErrCLMutuallyExclusiveArgs, "--verbose cannot be used with --revprop or --no-newline or --xml")
-	}
-	if o.raw && o.multi {
-		return nil, nil, svn.ErrCLArgParsingError
-	}
-	var err error
-	o.rev, err = parseRevision(o.revision)
-	return o, targets, err
+	o.multi = !o.revprop && (len(targets) > 1 || o.depth > svn.DepthEmpty || o.inherit)
+	return o, targets, nil
 }
 
 func (cmd *command) readProps(ctx context.Context, args []string, get bool) error {
@@ -153,6 +153,9 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		if _, err = io.WriteString(cmd.stdout, xml.Header+"<properties>\n"); err != nil {
 			return err
 		}
+	}
+	if o.raw && o.multi {
+		return svn.NewError(svn.ErrCLArgParsingError, "--no-newline is only available for single-target, non-recursive propget operations")
 	}
 	return o.readTargets(ctx, targets)
 }
@@ -408,7 +411,7 @@ func (o *propReader) printProperty(key string, value []byte) {
 
 func (o *propReader) printValue(target, key string, value []byte) error {
 	out := o.cmd.stdout
-	if o.multi && !o.revprop {
+	if o.multi {
 		fmt.Fprintf(out, "%s - ", target)
 	}
 	if strings.HasPrefix(key, "svn:") && bytes.ContainsRune(value, '\r') {

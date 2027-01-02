@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `gosvn patch` reads `--strip` in decimal even with leading zeroes and reports invalid counts before inspecting patch targets.
 - `gosvn lock` and `unlock` now process repeated targets once, report mixed paths and URLs like Apache SVN, and check working copy nodes and required unlock tokens before changing any locks. Embedders can use `client.Client.PrepareLockTargets` for the same checks.
+- `gosvn propget` accepts `--no-newline` on a single revision property even with depth options. Property reads now report incompatible options in Subversion order.
 
 ## [0.3.0] - 2026-12-31
 

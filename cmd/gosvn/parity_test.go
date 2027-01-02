@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -108,6 +109,9 @@ func TestRevpropLiteralTarget(t *testing.T) {
 	if got := runCLI(t, "pg", "--revprop", "-r1", "svn:log", dir+"@1"); got != "seed\n" {
 		t.Fatal(got)
 	}
+	if got := runCLI(t, "pg", "--revprop", "-r1", "-R", "--no-newline", "svn:log", repo.URL()); got != "seed" {
+		t.Fatalf("raw revision property: %q", got)
+	}
 	if got := runCLI(t, "pl", "--revprop", "-v", "-rHEAD", repo.URL()); !strings.Contains(got, "removed") {
 		t.Fatal(got)
 	}
@@ -172,6 +176,9 @@ func TestParityPropertyDepth(t *testing.T) {
 	runCLI(t, "co", url, dir)
 	runCLI(t, "ps", "-R", "test", "before", dir)
 	runCLI(t, "ps", "--depth=immediates", "test", "after", dir)
+	if value := runCLI(t, "pg", "--no-newline", "--depth=empty", "test", dir); value != "after" {
+		t.Fatalf("raw node property: %q", value)
+	}
 	got := runCLI(t, "pg", "-R", "test", dir)
 	if strings.Count(got, " - after\n") != 2 || strings.Count(got, " - before\n") != 1 {
 		t.Fatal(got)
@@ -274,4 +281,31 @@ func TestParityOptions(t *testing.T) {
 		}
 		runCLI(t, "switch", "--ignore-ancestry", b, working)
 	})
+}
+
+func TestPropertyReadOptions(t *testing.T) {
+	t.Parallel()
+	const (
+		single    = "--no-newline is only available for single-target, non-recursive propget operations"
+		inherited = "--show-inherited-props can't be used with --revprop"
+	)
+	get := "E205000: Try '" + programName() + " help propget' for more information\ngosvn: E205000: "
+	list := "E205000: Try '" + programName() + " help proplist' for more information\ngosvn: E205000: "
+	for _, tc := range []struct{ args, out, diagnostic string }{
+		{"pg p --strict a b", "", get + single},
+		{"pg p --no-newline --depth files a", "", get + single},
+		{"pg p --no-newline --show-inherited-props a", "", get + single},
+		{"pg p --xml --no-newline -R", xml.Header + "<properties>\n", get + single},
+		{"pg p --revprop --no-newline -r1 a b", "", get + "Wrong number of targets specified"},
+		{"pg p --revprop --show-inherited-props", "", get + inherited},
+		{"pl --revprop --show-inherited-props", "", list + inherited},
+		{"pg --revprop --show-inherited-props -v bad!", "", "E205002: --verbose cannot be used with --revprop or --no-newline or --xml"},
+		{"pg --no-newline --xml -r1:2 p a b", "", "E195008: Revision range is not allowed"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), strings.Fields(tc.args), nil, &stdout, &stderr)
+		if code != 1 || stdout.String() != tc.out || stderr.String() != "gosvn: "+tc.diagnostic+"\n" {
+			t.Errorf("%s: exit %d, stdout %q, stderr %q, want %q and %q", tc.args, code, stdout.String(), stderr.String(), tc.out, tc.diagnostic)
+		}
+	}
 }
