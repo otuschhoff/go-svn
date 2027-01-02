@@ -285,3 +285,121 @@ func TestExternalMetadataSymlinkSkipsUnreadableTxnDirsWhenSingleLink(t *testing.
 		t.Fatalf("YoungestRevision(single-link external symlink with unreadable txn dirs) = (%d, %v), want (0, nil)", rev, err)
 	}
 }
+
+func TestSymlinkedTxnDirsRejectMetadataSymlinkToLock(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	cases := []struct {
+		name     string
+		txnDir   string
+		lockRel  string
+		linkPath string
+	}{
+		{
+			name:     "symlinked_txn_protorevs",
+			txnDir:   "txn-protorevs",
+			lockRel:  "1-1.rev-lock",
+			linkPath: filepath.Join("txn-protorevs", "1-1.rev-lock"),
+		},
+		{
+			name:     "symlinked_transactions",
+			txnDir:   "transactions",
+			lockRel:  filepath.Join("1-1.txn", "rev-lock"),
+			linkPath: filepath.Join("transactions", "1-1.txn", "rev-lock"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			repoDir := filepath.Join(tmpDir, "repo")
+			fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			t.Cleanup(func() { testutil.Close(t, fsys) })
+
+			extDir := filepath.Join(tmpDir, "ext-"+tc.txnDir)
+			lockFile := filepath.Join(extDir, tc.lockRel)
+			if err = os.MkdirAll(filepath.Dir(lockFile), 0o700); err != nil {
+				t.Fatalf("MkdirAll(lockFile): %v", err)
+			}
+			if err = os.WriteFile(lockFile, []byte("0\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile(lockFile): %v", err)
+			}
+
+			dbTxnDir := filepath.Join(repoDir, "db", tc.txnDir)
+			_ = os.RemoveAll(dbTxnDir)
+			if err = os.Symlink(extDir, dbTxnDir); err != nil {
+				t.Fatalf("Symlink(%s): %v", tc.txnDir, err)
+			}
+			currentPath := filepath.Join(repoDir, "db", "current")
+			if err = os.Remove(currentPath); err != nil {
+				t.Fatalf("Remove(current): %v", err)
+			}
+			if err = os.Symlink(tc.linkPath, currentPath); err != nil {
+				t.Fatalf("Symlink(current -> %s): %v", tc.linkPath, err)
+			}
+
+			if _, yErr := fsys.YoungestRevision(ctx); !errors.Is(yErr, svn.ErrFSCorrupt) {
+				t.Fatalf("YoungestRevision(%s) = %v, want ErrFSCorrupt", tc.name, yErr)
+			}
+		})
+	}
+}
+
+func TestExternalMetadataSymlinkMovedToTxnLockBetweenOpenAndVerify(t *testing.T) {
+	// Not parallel: installs package-level metadataAfterOpenHook.
+	ctx := t.Context()
+
+	tmpDir := t.TempDir()
+	repoDir := filepath.Join(tmpDir, "moved-to-lock")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	sharedCurrent := filepath.Join(tmpDir, "shared-current")
+	if err = os.WriteFile(sharedCurrent, []byte("0\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(sharedCurrent): %v", err)
+	}
+	currentPath := filepath.Join(repoDir, "db", "current")
+	if err = os.Remove(currentPath); err != nil {
+		t.Fatalf("Remove(current): %v", err)
+	}
+	if err = os.Symlink(sharedCurrent, currentPath); err != nil {
+		t.Fatalf("Symlink(current -> sharedCurrent): %v", err)
+	}
+	protoDir := filepath.Join(repoDir, "db", "txn-protorevs")
+	if err = os.MkdirAll(protoDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(protoDir): %v", err)
+	}
+	movedLock := filepath.Join(protoDir, "9-9.rev-lock")
+
+	moved := false
+	metadataAfterOpenHook = func() {
+		if moved {
+			return
+		}
+		moved = true
+		if rErr := os.Rename(sharedCurrent, movedLock); rErr != nil {
+			t.Errorf("Rename(sharedCurrent -> movedLock): %v", rErr)
+			return
+		}
+		_ = os.Remove(currentPath)
+		if sErr := os.Symlink(filepath.Join("txn-protorevs", "9-9.rev-lock"), currentPath); sErr != nil {
+			t.Errorf("Symlink(current -> movedLock): %v", sErr)
+		}
+	}
+	t.Cleanup(func() { metadataAfterOpenHook = nil })
+
+	if _, yErr := fsys.YoungestRevision(ctx); !errors.Is(yErr, svn.ErrFSCorrupt) {
+		t.Fatalf("YoungestRevision(moved to txn lock mid-open) = %v, want ErrFSCorrupt", yErr)
+	}
+	if !moved {
+		t.Fatal("expected metadataAfterOpenHook to fire")
+	}
+}

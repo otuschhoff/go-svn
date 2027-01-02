@@ -28,6 +28,9 @@ var (
 	errMetadataReplacedRetry = errors.New("metadata file replaced during open")
 )
 
+//nolint:gochecknoglobals // test hook injecting a rename between openat and verifyAfterOpen
+var metadataAfterOpenHook func()
+
 func isProcessLockedFileInfoPlatform(info os.FileInfo) bool {
 	if info == nil {
 		return false
@@ -515,6 +518,55 @@ func revFileCheckPlatform(dbDir, relKey string, entry *cachedRevFile) bool {
 	return ok && statMatchesCachedEntry(&st, &liveSt, entry)
 }
 
+func verifyTxnDirsNotSymlinksInFD(dbFD int) error {
+	for _, dirName := range [...]string{"txn-protorevs", "transactions"} {
+		var st unix.Stat_t
+		fErr := fstatatNoFollowChecked(dbFD, dirName, &st)
+		if errors.Is(fErr, os.ErrNotExist) {
+			continue
+		}
+		if fErr != nil {
+			return fmt.Errorf("inspect %s: %w", dirName, fErr)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			return errNotRegularMetadataFile
+		}
+	}
+	return nil
+}
+
+func verifyTxnDirsNotSymlinks(dbRealDir string, dbStat *unix.Stat_t) error {
+	dbFD, err := reopenSameDBFD(dbRealDir, dbStat, errDBRootSwitched)
+	if err != nil {
+		return err
+	}
+	err = verifyTxnDirsNotSymlinksInFD(dbFD)
+	_ = unix.Close(dbFD)
+	return err
+}
+
+func verifyResolvedTargetStillPinned(dbRealDir, resolvedPath string, postSt *unix.Stat_t) error {
+	if resolvedPath == "" {
+		return nil
+	}
+	reResolved, evalErr := filepath.EvalSymlinks(resolvedPath)
+	if evalErr != nil || resolvedInsideDBTxnDirs(dbRealDir, reResolved) {
+		return errMetadataReplacedRetry
+	}
+	parentFD, err := openDirSearchUnix(filepath.Dir(reResolved))
+	if err != nil {
+		return errMetadataReplacedRetry
+	}
+	var curSt unix.Stat_t
+	fErr := fstatatNoFollowChecked(parentFD, filepath.Base(reResolved), &curSt)
+	_ = unix.Close(parentFD)
+	if fErr != nil || curSt.Mode&unix.S_IFMT != unix.S_IFREG ||
+		curSt.Dev != postSt.Dev || curSt.Ino != postSt.Ino || curSt.Nlink != 1 {
+		return errMetadataReplacedRetry
+	}
+	return nil
+}
+
 func rescanPostPinReserved(ctxErr func() error, dbRealDir string, dbStat, postSt *unix.Stat_t, includeTxnLocks bool) error {
 	reDBFD, reStat, fresh, rErr := openPinnedDBFixedReserved(dbRealDir)
 	if rErr != nil {
@@ -523,10 +575,17 @@ func rescanPostPinReserved(ctxErr func() error, dbRealDir string, dbStat, postSt
 	if reDBFD < 0 {
 		return errDBRootSwitched
 	}
-	_ = unix.Close(reDBFD)
 	if reStat.Dev != dbStat.Dev || reStat.Ino != dbStat.Ino {
+		_ = unix.Close(reDBFD)
 		return errDBRootSwitched
 	}
+	if !includeTxnLocks {
+		if tDirErr := verifyTxnDirsNotSymlinksInFD(reDBFD); tDirErr != nil {
+			_ = unix.Close(reDBFD)
+			return tDirErr
+		}
+	}
+	_ = unix.Close(reDBFD)
 	if fresh.containsStat(postSt) {
 		return errNotRegularMetadataFile
 	}
@@ -689,7 +748,10 @@ type metadataDBPinContext struct {
 	dbStat    unix.Stat_t
 }
 
-func (m *metadataDBPinContext) verifyAfterOpen(viaSymlink bool, preSt, postSt *unix.Stat_t) error {
+func (m *metadataDBPinContext) verifyAfterOpen(viaSymlink bool, resolvedPath string, preSt, postSt *unix.Stat_t) error {
+	if hook := metadataAfterOpenHook; hook != nil {
+		hook()
+	}
 	if !dbDirStillMatches(m.dbDir, m.hasDB, &m.dbStat) {
 		return errDBRootSwitched
 	}
@@ -699,13 +761,18 @@ func (m *metadataDBPinContext) verifyAfterOpen(viaSymlink bool, preSt, postSt *u
 	if !viaSymlink && preSt.Nlink == 1 && postSt.Nlink == 1 {
 		return nil
 	}
-	// An external symlink already verified outside db/txn-protorevs and
-	// db/transactions via resolvedInsideDBTxnDirs can only alias a txn lock if
-	// it has >1 hard link; gate the private txn-dir scan on Nlink > 1 so
-	// read-only users can still open single-link symlinked metadata files.
+	// When skipping the private txn-dir enumeration for a single-link external
+	// symlink, verify both that db/txn-protorevs and db/transactions are not
+	// symlinks (inside rescanPostPinReserved) and that resolvedPath still pins
+	// this exact single-link inode outside those directories.
 	includeTxnLocks := preSt.Nlink > 1 || postSt.Nlink > 1
 	if err := rescanPostPinReserved(m.ctxErr, m.dbRealDir, &m.dbStat, postSt, includeTxnLocks); err != nil {
 		return err
+	}
+	if !includeTxnLocks {
+		if err := verifyResolvedTargetStillPinned(m.dbRealDir, resolvedPath, postSt); err != nil {
+			return err
+		}
 	}
 	if !dbDirStillMatches(m.dbDir, m.hasDB, &m.dbStat) {
 		return errDBRootSwitched
@@ -758,16 +825,22 @@ func openResolvedMetadataTarget(
 		_ = unix.Close(parentFD)
 		return nil, nil, false, errNotRegularMetadataFile
 	}
-	if pinCtx.hasDB && preSt.Nlink > 1 {
-		_ = unix.Close(parentFD)
-		if tErr := scanTxnLocksIntoReserved(pinCtx.ctxErr, pinCtx.dbRealDir, &pinCtx.dbStat, reserved); tErr != nil {
-			retry, finalErr := classifyMetadataLeafErr(cleanName, tErr, retries)
-			return nil, nil, retry, finalErr
-		}
-		var reopenErr error
-		parentFD, reopenErr = openDirSearchUnix(resolvedDir)
-		if reopenErr != nil {
-			retry, finalErr := classifyMetadataLeafErr(cleanName, reopenErr, retries)
+	if pinCtx.hasDB {
+		if preSt.Nlink > 1 {
+			_ = unix.Close(parentFD)
+			if tErr := scanTxnLocksIntoReserved(pinCtx.ctxErr, pinCtx.dbRealDir, &pinCtx.dbStat, reserved); tErr != nil {
+				retry, finalErr := classifyMetadataLeafErr(cleanName, tErr, retries)
+				return nil, nil, retry, finalErr
+			}
+			var reopenErr error
+			parentFD, reopenErr = openDirSearchUnix(resolvedDir)
+			if reopenErr != nil {
+				retry, finalErr := classifyMetadataLeafErr(cleanName, reopenErr, retries)
+				return nil, nil, retry, finalErr
+			}
+		} else if tDirErr := verifyTxnDirsNotSymlinks(pinCtx.dbRealDir, &pinCtx.dbStat); tDirErr != nil {
+			_ = unix.Close(parentFD)
+			retry, finalErr := classifyMetadataLeafErr(cleanName, tDirErr, retries)
 			return nil, nil, retry, finalErr
 		}
 	}
@@ -776,7 +849,7 @@ func openResolvedMetadataTarget(
 		return nil, nil, false, errNotRegularMetadataFile
 	}
 	verifyAfterOpen := func(postSt *unix.Stat_t) error {
-		return pinCtx.verifyAfterOpen(viaSymlink, &preSt, postSt)
+		return pinCtx.verifyAfterOpen(viaSymlink, resolved, &preSt, postSt)
 	}
 	f, info, openErr := openVerifiedLeafUnix(parentFD, base, cleanName, &preSt, reserved, true, verifyAfterOpen)
 	if openErr != nil {
@@ -830,7 +903,7 @@ func openMetadataInPinnedDB(
 		return nil, nil, false, errNotRegularMetadataFile
 	}
 	verifyAfterOpen := func(postSt *unix.Stat_t) error {
-		return pinCtx.verifyAfterOpen(false, &preSt, postSt)
+		return pinCtx.verifyAfterOpen(false, "", &preSt, postSt)
 	}
 	f, info, openErr := openVerifiedLeafUnix(dbFD, base, cleanName, &preSt, reserved, true, verifyAfterOpen)
 	if openErr != nil {
