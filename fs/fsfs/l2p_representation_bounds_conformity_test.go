@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,17 +33,17 @@ func TestL2PContiguousPagesCancelPassthroughAndHeaderAtTrailerBounds(t *testing.
 	// 2. readL2PCounts uses caller-supplied stack scratch (0 heap allocations)
 	// for unpacked revisions and shards up to stackL2PRevCountSlots (16), and
 	// spills cleanly to the heap at 17 revisions.
-	encodeL2PCountStream := func(revCount int) []byte {
+	encodeL2PCountStream := func(revCount uint64) []byte {
 		var buf bytes.Buffer
 		var tmp [binary.MaxVarintLen64]byte
 		totalPages := uint64(0)
 		for i := range revCount {
-			totalPages += uint64((i % 3) + 1)
+			totalPages += (i % 3) + 1
 		}
-		buf.Write(tmp[:binary.PutUvarint(tmp[:], uint64(revCount))])
+		buf.Write(tmp[:binary.PutUvarint(tmp[:], revCount)])
 		buf.Write(tmp[:binary.PutUvarint(tmp[:], totalPages)])
 		for i := range revCount {
-			buf.Write(tmp[:binary.PutUvarint(tmp[:], uint64((i%3)+1))])
+			buf.Write(tmp[:binary.PutUvarint(tmp[:], (i%3)+1)])
 		}
 		return buf.Bytes()
 	}
@@ -77,6 +78,38 @@ func TestL2PContiguousPagesCancelPassthroughAndHeaderAtTrailerBounds(t *testing.
 		if want := uint64((i % 3) + 1); got != want {
 			t.Fatalf("counts17[%d] = %d, want %d", i, got, want)
 		}
+	}
+
+	// Verify maxAddressableRevs+1, maxAddressablePages+1, and sumL2PPages
+	// aggregate overflow fail with ErrFSCorrupt before any slice allocation.
+	var varintTmp [2 * binary.MaxVarintLen64]byte
+	maxAddressableRevs := uint64(math.MaxInt) / l2pHeaderSliceEntryCost
+	badRevs := maxAddressableRevs + 1
+	nBadRevs := binary.PutUvarint(varintTmp[:], badRevs)
+	countReader.Reset(varintTmp[:nBadRevs])
+	vrBadRevs := varintReader{r: &countReader, limit: math.MaxInt64}
+	if _, bErr := readL2PCounts(ctx, &vrBadRevs, int64(badRevs), math.MaxInt64, countScratch[:0]); !errors.Is(bErr, svn.ErrFSCorrupt) {
+		t.Fatalf("readL2PCounts(maxAddressableRevs+1) = %v, want ErrFSCorrupt", bErr)
+	}
+
+	maxAddressablePages := uint64(math.MaxInt) / l2pPageStructBytes
+	badPages := maxAddressablePages + 1
+	off := binary.PutUvarint(varintTmp[:], 1)
+	off += binary.PutUvarint(varintTmp[off:], badPages)
+	countReader.Reset(varintTmp[:off])
+	vrBadPages := varintReader{r: &countReader, limit: math.MaxInt64}
+	if _, bErr := readL2PCounts(ctx, &vrBadPages, 1, math.MaxInt64, countScratch[:0]); !errors.Is(bErr, svn.ErrFSCorrupt) {
+		t.Fatalf("readL2PCounts(maxAddressablePages+1) = %v, want ErrFSCorrupt", bErr)
+	}
+
+	if _, sErr := sumL2PPages([]uint64{maxAddressablePages, 1}); !errors.Is(sErr, svn.ErrFSCorrupt) {
+		t.Fatalf("sumL2PPages(maxAddressablePages + 1) = %v, want ErrFSCorrupt", sErr)
+	}
+	var dummyHdr l2pHeader
+	countReader.Reset(nil)
+	vrEmpty := varintReader{r: &countReader, limit: math.MaxInt64}
+	if _, pErr := dummyHdr.readPageTable(ctx, &vrEmpty, []uint64{maxAddressablePages, 1}, math.MaxInt64); !errors.Is(pErr, svn.ErrFSCorrupt) {
+		t.Fatalf("readPageTable(overflowing counts) = %v, want ErrFSCorrupt", pErr)
 	}
 
 	// 3. headerAt rejects truncated representations whose remaining file range
