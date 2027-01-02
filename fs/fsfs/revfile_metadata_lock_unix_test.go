@@ -239,3 +239,49 @@ func TestSearchOnlyShardAndRelocatedSymlinkShardUnix(t *testing.T) {
 	_ = os.Remove(shardDir)
 	_ = os.Rename(relocShard, shardDir)
 }
+
+func TestExternalMetadataSymlinkSkipsUnreadableTxnDirsWhenSingleLink(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	ctx := t.Context()
+
+	tmpDir := t.TempDir()
+	repoDir := filepath.Join(tmpDir, "symlink-meta-ro-txn")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	// Point db/current at a single-link regular file outside db/ while making
+	// db/txn-protorevs and db/transactions unreadable (simulating a read-only
+	// repository reader whose ACL excludes private transaction directories).
+	sharedCurrent := filepath.Join(tmpDir, "shared-current")
+	if err = os.WriteFile(sharedCurrent, []byte("0\n"), 0o444); err != nil {
+		t.Fatalf("WriteFile(sharedCurrent): %v", err)
+	}
+	currentPath := filepath.Join(repoDir, "db", "current")
+	if err = os.Remove(currentPath); err != nil {
+		t.Fatalf("Remove(current): %v", err)
+	}
+	if err = os.Symlink(sharedCurrent, currentPath); err != nil {
+		t.Fatalf("Symlink(current -> sharedCurrent): %v", err)
+	}
+	for _, dirName := range []string{"txn-protorevs", "transactions"} {
+		dirPath := filepath.Join(repoDir, "db", dirName)
+		if err = os.MkdirAll(dirPath, 0o700); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", dirName, err)
+		}
+		if err = os.Chmod(dirPath, 0o000); err != nil {
+			t.Fatalf("Chmod(%s, 0000): %v", dirName, err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dirPath, 0o700) })
+	}
+
+	rev, err := fsys.YoungestRevision(ctx)
+	if err != nil || rev != 0 {
+		t.Fatalf("YoungestRevision(single-link external symlink with unreadable txn dirs) = (%d, %v), want (0, nil)", rev, err)
+	}
+}

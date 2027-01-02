@@ -699,7 +699,12 @@ func (m *metadataDBPinContext) verifyAfterOpen(viaSymlink bool, preSt, postSt *u
 	if !viaSymlink && preSt.Nlink == 1 && postSt.Nlink == 1 {
 		return nil
 	}
-	if err := rescanPostPinReserved(m.ctxErr, m.dbRealDir, &m.dbStat, postSt, true); err != nil {
+	// An external symlink already verified outside db/txn-protorevs and
+	// db/transactions via resolvedInsideDBTxnDirs can only alias a txn lock if
+	// it has >1 hard link; gate the private txn-dir scan on Nlink > 1 so
+	// read-only users can still open single-link symlinked metadata files.
+	includeTxnLocks := preSt.Nlink > 1 || postSt.Nlink > 1
+	if err := rescanPostPinReserved(m.ctxErr, m.dbRealDir, &m.dbStat, postSt, includeTxnLocks); err != nil {
 		return err
 	}
 	if !dbDirStillMatches(m.dbDir, m.hasDB, &m.dbStat) {
@@ -753,7 +758,7 @@ func openResolvedMetadataTarget(
 		_ = unix.Close(parentFD)
 		return nil, nil, false, errNotRegularMetadataFile
 	}
-	if pinCtx.hasDB && (viaSymlink || preSt.Nlink > 1) {
+	if pinCtx.hasDB && preSt.Nlink > 1 {
 		_ = unix.Close(parentFD)
 		if tErr := scanTxnLocksIntoReserved(pinCtx.ctxErr, pinCtx.dbRealDir, &pinCtx.dbStat, reserved); tErr != nil {
 			retry, finalErr := classifyMetadataLeafErr(cleanName, tErr, retries)
