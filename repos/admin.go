@@ -704,27 +704,22 @@ func wrapperDirPermFromSource(srcRoot *os.Root, dir string) (os.FileMode, bool) 
 }
 
 func ensureRegularDirInRoot(root *os.Root, name, label string, perm os.FileMode, enforcePerm bool) error {
-	writablePerm := repoWrapperDirMode
+	writablePerm := os.FileMode(repoWrapperDirMode)
 	if enforcePerm {
 		writablePerm = perm | 0o700
 	}
 	info, err := root.Lstat(name)
-	if err == nil {
+	switch {
+	case err == nil:
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return svn.NewError(svn.ErrFSCorrupt, "destination "+label+" is not a regular directory")
 		}
-		if enforcePerm && runtime.GOOS != "windows" {
-			if cErr := root.Chmod(name, writablePerm); cErr != nil {
-				return fmt.Errorf("chmod destination %s: %w", label, cErr)
-			}
+	case errors.Is(err, os.ErrNotExist):
+		if mkErr := root.Mkdir(name, writablePerm); mkErr != nil {
+			return fmt.Errorf("create destination %s: %w", label, mkErr)
 		}
-		return nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
+	default:
 		return fmt.Errorf("stat destination %s: %w", label, err)
-	}
-	if mkErr := root.Mkdir(name, writablePerm); mkErr != nil {
-		return fmt.Errorf("create destination %s: %w", label, mkErr)
 	}
 	if enforcePerm && runtime.GOOS != "windows" {
 		if cErr := root.Chmod(name, writablePerm); cErr != nil {

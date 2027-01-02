@@ -671,10 +671,13 @@ func assertHotcopySymlinkRejectedOnUnix(t *testing.T, repo *Repository, srcDir, 
 	if err := os.Chmod(filepath.Join(srcDir, "conf", "extra"), 0o500); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(filepath.Join(srcDir, "conf", "extra"), 0o700) })
 	freshFailDst := filepath.Join(t.TempDir(), "fresh-fail")
 	if err := repo.Hotcopy(ctx, freshFailDst, HotcopyOptions{}); !errors.Is(err, svn.ErrFSCorrupt) {
+		_ = os.Chmod(filepath.Join(srcDir, "conf", "extra"), 0o700)
 		t.Fatalf("Hotcopy with hook symlink = %v, want ErrFSCorrupt", err)
+	}
+	if err := os.Chmod(filepath.Join(srcDir, "conf", "extra"), 0o700); err != nil {
+		t.Fatal(err)
 	}
 	if _, statErr := os.Lstat(freshFailDst); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("failed fresh Hotcopy left %s behind (statErr=%v)", freshFailDst, statErr)
