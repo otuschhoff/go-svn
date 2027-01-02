@@ -585,21 +585,72 @@ func (repository *Repository) Hotcopy(ctx context.Context, dstPath string, opts 
 	if repository.path == "" {
 		return nil
 	}
-	completed := false
-	defer func() {
+	if err = syncReposWrapperInRoot(ctx, repository.path, dstAbs); err != nil {
 		// Only remove dstAbs when !opts.Incremental: in non-incremental mode
 		// hc.Hotcopy atomically created dstAbs via os.Mkdir, whereas in
 		// incremental mode dstAbs may be a pre-existing or concurrently created
 		// backup whose committed db/ state must never be deleted on wrapper error.
-		if !completed && !opts.Incremental {
-			_ = os.RemoveAll(dstAbs)
+		if !opts.Incremental {
+			return errors.Join(err, removeOwnedHotcopyDir(dstAbs))
 		}
-	}()
-	if err = syncReposWrapperInRoot(ctx, repository.path, dstAbs); err != nil {
 		return err
 	}
-	completed = true
 	return nil
+}
+
+func removeOwnedHotcopyDir(dstAbs string) error {
+	root, err := os.OpenRoot(dstAbs)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open failed hotcopy destination for cleanup: %w", err)
+	}
+	makeErr := makeOwnedSubtreeRemovableInRoot(root, 0)
+	_ = root.Close()
+	if rmErr := os.RemoveAll(dstAbs); rmErr != nil {
+		return errors.Join(makeErr, fmt.Errorf("remove failed hotcopy destination: %w", rmErr))
+	}
+	return makeErr
+}
+
+func makeOwnedSubtreeRemovableInRoot(root *os.Root, depth int) error {
+	if depth > maxHotcopySubtreeDepth+4 {
+		return nil
+	}
+	dirF, err := root.Open(".")
+	if err != nil {
+		return fmt.Errorf("read failed hotcopy directory: %w", err)
+	}
+	names, rErr := dirF.Readdirnames(-1)
+	_ = dirF.Close()
+	if rErr != nil {
+		return fmt.Errorf("scan failed hotcopy directory: %w", rErr)
+	}
+	for _, name := range names {
+		makeOwnedChildRemovableInRoot(root, name, depth)
+	}
+	return nil
+}
+
+func makeOwnedChildRemovableInRoot(root *os.Root, name string, depth int) {
+	info, err := root.Lstat(name)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	if info.IsDir() {
+		_ = root.Chmod(name, info.Mode().Perm()|0o700)
+		child, oErr := root.OpenRoot(name)
+		if oErr != nil {
+			return
+		}
+		_ = makeOwnedSubtreeRemovableInRoot(child, depth+1)
+		_ = child.Close()
+		return
+	}
+	if info.Mode().Perm()&ownerWritePerm == 0 {
+		_ = root.Chmod(name, info.Mode().Perm()|ownerWritePerm)
+	}
 }
 
 func syncReposWrapperInRoot(ctx context.Context, srcPath, dstAbs string) error {
@@ -616,14 +667,14 @@ func syncReposWrapperInRoot(ctx context.Context, srcPath, dstAbs string) error {
 	defer func() { _ = dstRoot.Close() }()
 
 	// Match Apache Subversion svn_io_dir_make (0755 under process umask) for
-	// absent skeleton dirs while preserving restrictive source dir permissions
-	// on conf/ and hooks/ before populating their contents.
+	// absent skeleton dirs while enforcing exact source dir permissions (including
+	// 0700 or 0000) on conf/ and hooks/ before populating their contents.
 	for _, dir := range [...]string{repoConfDir, repoHooksDir, repoLocksDir} {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		perm := wrapperDirPermFromSource(srcRoot, dir)
-		if err = ensureRegularDirInRoot(dstRoot, dir, dir, perm); err != nil {
+		perm, enforce := wrapperDirPermFromSource(srcRoot, dir)
+		if err = ensureRegularDirInRoot(dstRoot, dir, dir, perm, enforce); err != nil {
 			return err
 		}
 	}
@@ -641,29 +692,31 @@ func syncReposWrapperInRoot(ctx context.Context, srcPath, dstAbs string) error {
 	return copyOptionalSubtreeInRoot(ctx, srcRoot, dstRoot, repoHooksDir)
 }
 
-func wrapperDirPermFromSource(srcRoot *os.Root, dir string) os.FileMode {
+func wrapperDirPermFromSource(srcRoot *os.Root, dir string) (os.FileMode, bool) {
 	if dir == repoLocksDir {
-		return repoWrapperDirMode
+		return repoWrapperDirMode, false
 	}
 	srcInfo, err := srcRoot.Lstat(dir)
 	if err == nil && srcInfo.IsDir() && srcInfo.Mode()&os.ModeSymlink == 0 {
-		return srcInfo.Mode().Perm()
+		return srcInfo.Mode().Perm(), true
 	}
-	return repoWrapperDirMode
+	return repoWrapperDirMode, false
 }
 
-func ensureRegularDirInRoot(root *os.Root, name, label string, perm os.FileMode) error {
-	writablePerm := perm | 0o700
-	if perm == 0 {
-		writablePerm = repoWrapperDirMode
+func ensureRegularDirInRoot(root *os.Root, name, label string, perm os.FileMode, enforcePerm bool) error {
+	writablePerm := repoWrapperDirMode
+	if enforcePerm {
+		writablePerm = perm | 0o700
 	}
 	info, err := root.Lstat(name)
 	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return svn.NewError(svn.ErrFSCorrupt, "destination "+label+" is not a regular directory")
 		}
-		if perm != 0 && runtime.GOOS != "windows" {
-			_ = root.Chmod(name, writablePerm)
+		if enforcePerm && runtime.GOOS != "windows" {
+			if cErr := root.Chmod(name, writablePerm); cErr != nil {
+				return fmt.Errorf("chmod destination %s: %w", label, cErr)
+			}
 		}
 		return nil
 	}
@@ -673,8 +726,10 @@ func ensureRegularDirInRoot(root *os.Root, name, label string, perm os.FileMode)
 	if mkErr := root.Mkdir(name, writablePerm); mkErr != nil {
 		return fmt.Errorf("create destination %s: %w", label, mkErr)
 	}
-	if perm != 0 && perm != writablePerm && runtime.GOOS != "windows" {
-		_ = root.Chmod(name, writablePerm)
+	if enforcePerm && runtime.GOOS != "windows" {
+		if cErr := root.Chmod(name, writablePerm); cErr != nil {
+			return fmt.Errorf("chmod destination %s: %w", label, cErr)
+		}
 	}
 	return nil
 }
@@ -743,8 +798,10 @@ func copyOptionalSubtreeInRoot(ctx context.Context, srcRoot, dstRoot *os.Root, d
 	if err := copyDirEntriesInSubRoot(ctx, srcSub, dstSub, dirName, 0); err != nil {
 		return err
 	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0 {
-		_ = dstRoot.Chmod(dirName, info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		if cErr := dstRoot.Chmod(dirName, info.Mode().Perm()); cErr != nil {
+			return fmt.Errorf("chmod destination %s: %w", dirName, cErr)
+		}
 	}
 	return nil
 }
@@ -809,7 +866,7 @@ func copyChildSubtreeInSubRoot(
 	subPerm os.FileMode,
 	depth int,
 ) error {
-	if err := ensureRegularDirInRoot(dstSub, name, entryLabel, subPerm); err != nil {
+	if err := ensureRegularDirInRoot(dstSub, name, entryLabel, subPerm, true); err != nil {
 		return err
 	}
 	childSrc, err := srcSub.OpenRoot(name)
@@ -825,8 +882,10 @@ func copyChildSubtreeInSubRoot(
 	if err = copyDirEntriesInSubRoot(ctx, childSrc, childDst, entryLabel, depth+1); err != nil {
 		return err
 	}
-	if runtime.GOOS != "windows" && subPerm != 0 {
-		_ = dstSub.Chmod(name, subPerm)
+	if runtime.GOOS != "windows" {
+		if cErr := dstSub.Chmod(name, subPerm); cErr != nil {
+			return fmt.Errorf("chmod destination %s: %w", entryLabel, cErr)
+		}
 	}
 	return nil
 }

@@ -667,7 +667,11 @@ func assertHotcopySymlinkRejectedOnUnix(t *testing.T, repo *Repository, srcDir, 
 	if err := os.Symlink(outsideSecret, evilLink); err != nil {
 		return
 	}
-	// 1. Fresh hotcopy must reject symlink and remove newly created destination directory.
+	// 1. Fresh hotcopy with read-only 0500 conf/extra + hook symlink must reject symlink and remove destination cleanly.
+	if err := os.Chmod(filepath.Join(srcDir, "conf", "extra"), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(srcDir, "conf", "extra"), 0o700) })
 	freshFailDst := filepath.Join(t.TempDir(), "fresh-fail")
 	if err := repo.Hotcopy(ctx, freshFailDst, HotcopyOptions{}); !errors.Is(err, svn.ErrFSCorrupt) {
 		t.Fatalf("Hotcopy with hook symlink = %v, want ErrFSCorrupt", err)
