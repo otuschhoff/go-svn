@@ -3,6 +3,7 @@ package fsfs
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"os"
@@ -29,19 +30,53 @@ func TestL2PContiguousPagesCancelPassthroughAndHeaderAtTrailerBounds(t *testing.
 	}
 
 	// 2. readL2PCounts uses caller-supplied stack scratch (0 heap allocations)
-	// for unpacked revisions and shards up to stackL2PRevCountSlots.
-	countPayload := []byte{1, 1, 1} // revisions=1, pages=1, count[0]=1
+	// for unpacked revisions and shards up to stackL2PRevCountSlots (16), and
+	// spills cleanly to the heap at 17 revisions.
+	encodeL2PCountStream := func(revCount int) []byte {
+		var buf bytes.Buffer
+		var tmp [binary.MaxVarintLen64]byte
+		totalPages := uint64(0)
+		for i := range revCount {
+			totalPages += uint64((i % 3) + 1)
+		}
+		buf.Write(tmp[:binary.PutUvarint(tmp[:], uint64(revCount))])
+		buf.Write(tmp[:binary.PutUvarint(tmp[:], totalPages)])
+		for i := range revCount {
+			buf.Write(tmp[:binary.PutUvarint(tmp[:], uint64((i%3)+1))])
+		}
+		return buf.Bytes()
+	}
+
+	payload16 := encodeL2PCountStream(stackL2PRevCountSlots)
 	var countScratch [stackL2PRevCountSlots]uint64
 	var countReader bytes.Reader
 	if allocs := testing.AllocsPerRun(50, func() {
-		countReader.Reset(countPayload)
-		vr := varintReader{r: &countReader, limit: int64(len(countPayload))}
-		counts, cErr := readL2PCounts(ctx, &vr, 1, 64, countScratch[:0])
-		if cErr != nil || len(counts) != 1 || counts[0] != 1 {
-			t.Fatalf("readL2PCounts = (%v, %v), want ([1], nil)", counts, cErr)
+		countReader.Reset(payload16)
+		vr := varintReader{r: &countReader, limit: int64(len(payload16))}
+		counts, cErr := readL2PCounts(ctx, &vr, stackL2PRevCountSlots, 256, countScratch[:0])
+		if cErr != nil || len(counts) != stackL2PRevCountSlots || &counts[0] != &countScratch[0] {
+			t.Fatalf("readL2PCounts(16) = (%v, %v), want scratch-backed len 16", counts, cErr)
+		}
+		for i, got := range counts {
+			if want := uint64((i % 3) + 1); got != want {
+				t.Fatalf("counts[%d] = %d, want %d", i, got, want)
+			}
 		}
 	}); allocs != 0 {
-		t.Fatalf("readL2PCounts allocated %.1f objects/op, want 0", allocs)
+		t.Fatalf("readL2PCounts(16) allocated %.1f objects/op, want 0", allocs)
+	}
+
+	payload17 := encodeL2PCountStream(stackL2PRevCountSlots + 1)
+	countReader.Reset(payload17)
+	vr17 := varintReader{r: &countReader, limit: int64(len(payload17))}
+	counts17, err := readL2PCounts(ctx, &vr17, stackL2PRevCountSlots+1, 256, countScratch[:0])
+	if err != nil || len(counts17) != stackL2PRevCountSlots+1 || &counts17[0] == &countScratch[0] {
+		t.Fatalf("readL2PCounts(17) = (%v, %v), want heap-spilled len 17", counts17, err)
+	}
+	for i, got := range counts17 {
+		if want := uint64((i % 3) + 1); got != want {
+			t.Fatalf("counts17[%d] = %d, want %d", i, got, want)
+		}
 	}
 
 	// 3. headerAt rejects truncated representations whose remaining file range
@@ -99,9 +134,8 @@ func TestL2PContiguousPagesCancelPassthroughAndHeaderAtTrailerBounds(t *testing.
 	}
 	_ = hdr.close()
 
-	// 4. Multi-revision delta-chain round-trip exercises both >16-revision L2P
-	// counts (spilling past stackL2PRevCountSlots when packed or reading unpacked)
-	// and pooled baseStream view/target window buffers without data aliasing.
+	// 4. Multi-revision delta-chain round-trip exercises pooled baseStream
+	// view/target window buffers across repeated reads without data aliasing.
 	repoDir := filepath.Join(t.TempDir(), "delta-pool-integrity")
 	cache := NewCache(CacheConfig{Size: 8, TxDeltas: true, Fulltexts: false, NodeProps: true})
 	created, err := Create(ctx, repoDir, CreateOptions{Format: 8, ShardSize: 4})

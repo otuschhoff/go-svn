@@ -28,14 +28,11 @@ func BenchmarkRepStreamDeltaChainRead(b *testing.B) {
 
 	payload := bytes.Repeat([]byte("subversion-delta-window-benchmark-line-0123456789abcdef\n"), 1200) // ~67 KiB
 	for rev := range 6 {
-		tx, bErr := fsys.BeginTxn(ctx, fsys.MinUnpackedRevision())
-		if rev > 0 {
-			head, yErr := fsys.YoungestRevision(ctx)
-			if yErr != nil {
-				b.Fatalf("YoungestRevision: %v", yErr)
-			}
-			tx, bErr = fsys.BeginTxn(ctx, head)
+		head, yErr := fsys.YoungestRevision(ctx)
+		if yErr != nil {
+			b.Fatalf("YoungestRevision: %v", yErr)
 		}
+		tx, bErr := fsys.BeginTxn(ctx, head)
 		if bErr != nil {
 			b.Fatalf("BeginTxn(%d): %v", rev, bErr)
 		}
