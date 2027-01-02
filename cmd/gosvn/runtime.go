@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -304,7 +303,8 @@ func (p *optionParser) apply(command, flag string, stdin io.Reader) error {
 		_, err := parseLogLimit(value)
 		return err
 	case "--strip":
-		return checkNumber(value, fmt.Sprintf("Invalid strip count '%s'", value))
+		_, err := parseStripCount(value)
+		return err
 	case "--editor-cmd":
 		p.options.editor = value
 	case "--encoding":
@@ -334,13 +334,6 @@ func checkDepth(value string, exclude bool) error {
 		first = "'exclude', "
 	}
 	return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid depth; try %s'empty', 'files', 'immediates', or 'infinity'", value, first))
-}
-
-func checkNumber(value, message string) error {
-	if _, err := strconv.Atoi(value); err != nil {
-		return svn.Wrap(svn.ErrCLArgParsingError, message, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("Could not convert '%s' into a number", value)))
-	}
-	return nil
 }
 
 func (p *optionParser) readTargets(stdin io.Reader, name string) error {

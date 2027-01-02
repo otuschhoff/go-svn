@@ -10,10 +10,25 @@ import (
 	"github.com/otuschhoff/go-svn/svn/notify"
 )
 
+func parseStripCount(value string) (int, error) {
+	n, err := parseOptionInt(value)
+	if err != nil {
+		return 0, svn.Wrap(svn.ErrCLArgParsingError, fmt.Sprintf("Invalid strip count '%s'", value), err)
+	}
+	if n < 0 {
+		return 0, svn.NewError(svn.ErrIncorrectParams, "Argument to --strip must be positive")
+	}
+	return n, nil
+}
+
 func (cmd *command) patch(ctx context.Context, args []string) error {
 	flags := newFlagSet("patch", cmd.stderr)
 	var o client.PatchOptions
-	flags.IntVar(&o.Strip, "strip", 0, "strip leading path components")
+	flags.Func("strip", "strip leading path components", func(value string) error {
+		var err error
+		o.Strip, err = parseStripCount(value)
+		return err
+	})
 	flags.BoolVar(&o.DryRun, "dry-run", false, "do not modify the working copy")
 	flags.BoolVar(&o.ReverseDiff, "reverse-diff", false, "apply in reverse")
 	flags.BoolVar(&o.IgnoreWhitespace, "ignore-whitespace", false, "ignore whitespace when matching")
