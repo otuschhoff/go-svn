@@ -167,7 +167,7 @@ func ExampleFS_LockBatch() {
 		{Path: "/a.txt", Revision: youngest, CheckRevision: true},
 		{Path: "/b.txt", Revision: youngest, CheckRevision: true},
 	}, "alice", "batch lock", time.Time{}, false)
-	if err != nil {
+	if err != nil || len(results) == 0 || results[0].Err != nil || results[0].Lock == nil {
 		return
 	}
 

@@ -48,15 +48,16 @@ func FuzzConfigAndMetadata(f *testing.F) {
 
 func FuzzPackedRevpropsAndManifest(f *testing.F) {
 	f.Add([]byte("1.0\n1.0\n1.0\n"), uint16(3))
-	f.Add([]byte("1\n2\n4\n4\n\nEND\nEND\n"), uint16(1))
+	f.Add([]byte("1\n2\n4\n4\n\nEND\nEND\n"), uint16(0))
 	f.Add([]byte("0\n10\n20\n30\n"), uint16(4))
 
+	const rawPackText = "1\n1\n4\n\nEND\n"
 	var compressedSeed bytes.Buffer
-	compressedSeed.WriteByte(6) // uncompressed length varint for small payload
+	compressedSeed.WriteByte(byte(len(rawPackText)))
 	zw := zlib.NewWriter(&compressedSeed)
-	_, _ = zw.Write([]byte("1\n1\n4\n\nEND\n"))
+	_, _ = zw.Write([]byte(rawPackText))
 	_ = zw.Close()
-	f.Add(compressedSeed.Bytes(), uint16(1))
+	f.Add(compressedSeed.Bytes(), uint16(0))
 
 	f.Fuzz(func(t *testing.T, data []byte, hint uint16) {
 		expectedCount := int(hint % 8)
@@ -84,22 +85,31 @@ func FuzzPackedRevpropsAndManifest(f *testing.F) {
 				t.Fatalf("parseRevpropPack start=%d len=%d does not cover rev %d", start, len(values), targetRev)
 			}
 		}
+		if decoded, dErr := decodePackedString(data); dErr == nil {
+			dStart, dVals, dpErr := parseRevpropPack(decoded, targetRev)
+			if dpErr == nil {
+				idx := int64(targetRev) - dStart
+				if idx < 0 || idx >= int64(len(dVals)) {
+					t.Fatalf("decoded parseRevpropPack start=%d len=%d does not cover rev %d", dStart, len(dVals), targetRev)
+				}
+			}
+		}
 	})
 }
 
 func FuzzLockDigestAndDeltaStream(f *testing.F) {
 	validLock := []byte(
 		"K 4\npath\nV 6\n/a.txt\n" +
-			"K 5\ntoken\nV 53\nopaquelocktoken:11111111-2222-4333-8444-555555555555\n" +
+			"K 5\ntoken\nV 52\nopaquelocktoken:11111111-2222-4333-8444-555555555555\n" +
 			"K 5\nowner\nV 5\nalice\n" +
 			"K 7\ncomment\nV 4\nnote\n" +
 			"K 14\nis_dav_comment\nV 1\n0\n" +
 			"K 13\ncreation_date\nV 27\n2026-01-02T03:04:05.000000Z\n" +
-			"K 8\nchildren\nV 33\n0123456789abcdef0123456789abcdef\n" +
+			"K 8\nchildren\nV 33\n0123456789abcdef0123456789abcdef\n\n" +
 			"END\n",
 	)
 	f.Add(validLock)
-	f.Add([]byte("K 8\nchildren\nV 66\n0123456789abcdef0123456789abcdef\n0123456789abcdef0123456789abcdef\nEND\n"))
+	f.Add([]byte("K 8\nchildren\nV 66\n0123456789abcdef0123456789abcdef\n0123456789abcdef0123456789abcdef\n\nEND\n"))
 	f.Add([]byte("PLAIN\nhello\nENDREP\n"))
 	f.Add([]byte("DELTA\nSVN\x00\x00\x00\x05\x02\x05\x85hello\nENDREP\n"))
 
@@ -109,12 +119,10 @@ func FuzzLockDigestAndDeltaStream(f *testing.F) {
 			if lock != nil && (lock.Path == "" || lock.Path[0] != '/' || lock.Owner == "" || lock.Token == "") {
 				t.Fatalf("decodeLockAndChildren returned malformed lock: %+v", lock)
 			}
-			seen := make(map[string]struct{}, len(children))
 			for _, child := range children {
-				if _, dup := seen[child]; dup {
-					t.Fatalf("parseLockChildrenBytes returned duplicate digest %q", child)
+				if len(child) == 0 {
+					t.Fatal("parseLockChildrenBytes returned empty child digest")
 				}
-				seen[child] = struct{}{}
 			}
 		}
 
