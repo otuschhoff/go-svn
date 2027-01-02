@@ -935,3 +935,179 @@ func TestReservedOverflowRetentionBudgetAndFailedScanRetirement(t *testing.T) {
 	runtime.GC()
 	assertChildRawFSetlkStillHeld(t, wlPath)
 }
+
+func TestSlotReleaseSameInodeLinkGrowthAndSwitchedDBOldLockPreservation(t *testing.T) {
+	// Not parallel: inspects process-wide racedAliasQuarantine.openRevSlots and parkedFiles.
+	ctx := t.Context()
+	racedAliasQuarantine.mu.Lock()
+	origParkedLen := len(racedAliasQuarantine.parked)
+	origParkedFilesLen := len(racedAliasQuarantine.parkedFiles)
+	racedAliasQuarantine.mu.Unlock()
+
+	tmpDir := t.TempDir()
+	repoDir := filepath.Join(tmpDir, "slot-and-link-growth")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	readOpenSlots := func() int {
+		racedAliasQuarantine.mu.Lock()
+		defer racedAliasQuarantine.mu.Unlock()
+		return racedAliasQuarantine.openRevSlots
+	}
+
+	// 1. Verify (verifyPack) releases its retention slot on completion.
+	slotsBeforeVerify := readOpenSlots()
+	if err = fsys.Verify(ctx, 0, 0); err != nil {
+		t.Fatalf("Verify(0, 0): %v", err)
+	}
+	if got := readOpenSlots(); got != slotsBeforeVerify {
+		t.Fatalf("openRevSlots after Verify = %d, want %d", got, slotsBeforeVerify)
+	}
+
+	// 2. openRevisionUncachedAt readIndex failure releases its retention slot.
+	r0Path := filepath.Join(repoDir, "db", "revs", "0", "0")
+	r0Orig := testutil.ReadFile(t, r0Path)
+	_ = os.Chmod(r0Path, 0o600)
+	if err = os.WriteFile(r0Path, []byte("corrupt-revision-no-footer\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(corrupt r0): %v", err)
+	}
+	slotsBeforeBadOpen := readOpenSlots()
+	if _, err = fsys.RevisionRoot(ctx, 0); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("RevisionRoot(corrupt r0) = %v, want ErrFSCorrupt", err)
+	}
+	if got := readOpenSlots(); got != slotsBeforeBadOpen {
+		t.Fatalf("openRevSlots after readIndex failure = %d, want %d", got, slotsBeforeBadOpen)
+	}
+	if err = os.WriteFile(r0Path, r0Orig, 0o600); err != nil {
+		t.Fatalf("restore r0: %v", err)
+	}
+	testutil.Close(t, fsys)
+
+	// 3. Same-inode link-count growth between preSt (Nlink == 1) and pinning
+	// (e.g. write-lock hard-linked to current after preSt) is rejected without
+	// releasing the new write-lock's F_SETLK.
+	dbDir := filepath.Join(repoDir, "db")
+	curPath := filepath.Join(dbDir, "current")
+	var preStSingle unix.Stat_t
+	if err = unix.Stat(curPath, &preStSingle); err != nil {
+		t.Fatalf("Stat(current): %v", err)
+	}
+	wlPath := filepath.Join(dbDir, "write-lock")
+	_ = os.Remove(wlPath)
+	if err = os.Link(curPath, wlPath); err != nil {
+		t.Fatalf("Link(current -> write-lock): %v", err)
+	}
+	wlF, err := os.OpenFile(wlPath, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	t.Cleanup(func() {
+		racedAliasQuarantine.mu.Lock()
+		extraFDs := append([]int(nil), racedAliasQuarantine.parked[origParkedLen:]...)
+		racedAliasQuarantine.parked = racedAliasQuarantine.parked[:origParkedLen]
+		extraFiles := append([]*os.File(nil), racedAliasQuarantine.parkedFiles[origParkedFilesLen:]...)
+		racedAliasQuarantine.parkedFiles = racedAliasQuarantine.parkedFiles[:origParkedFilesLen]
+		racedAliasQuarantine.mu.Unlock()
+		for _, fd := range extraFDs {
+			_ = unix.Close(fd)
+		}
+		for _, pf := range extraFiles {
+			_ = pf.Close()
+		}
+	})
+	defer func() { _ = wlF.Close() }()
+	if err = tryRawRevMetaFSetlk(wlF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(write-lock): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(wlF)
+
+	var emptyReserved reservedInodeSet
+	for _, allowSingle := range []bool{false, true} {
+		pFD1, oErr := openDirSearchUnix(dbDir)
+		if oErr != nil {
+			t.Fatalf("openDirSearchUnix: %v", oErr)
+		}
+		if _, _, rErr := openPinnedLeafReadOnly(pFD1, "current", curPath, &preStSingle, &emptyReserved, allowSingle, nil); !errors.Is(rErr, errNotRegularMetadataFile) {
+			t.Fatalf("openPinnedLeafReadOnly(Nlink growth, allowSingle=%v) = %v, want errNotRegularMetadataFile", allowSingle, rErr)
+		}
+		assertChildRawFSetlkStillHeld(t, wlPath)
+
+		pFD2, oErr := openDirSearchUnix(dbDir)
+		if oErr != nil {
+			t.Fatalf("openDirSearchUnix: %v", oErr)
+		}
+		if _, _, rErr := openPinnedLeafDirectUnix(pFD2, "current", curPath, &preStSingle, &emptyReserved, allowSingle, nil); !errors.Is(rErr, errNotRegularMetadataFile) {
+			t.Fatalf("openPinnedLeafDirectUnix(Nlink growth, allowSingle=%v) = %v, want errNotRegularMetadataFile", allowSingle, rErr)
+		}
+		assertChildRawFSetlkStillHeld(t, wlPath)
+	}
+
+	// 4. Cached revision in db-A hard-linked to db-A/write-lock BEFORE <repo>/db
+	// switches to an unrelated valid db-B retains the db-A handle on eviction/Close
+	// without releasing db-A/write-lock's F_SETLK.
+	switchRepo := filepath.Join(tmpDir, "switch-old-lock-repo")
+	sFS, err := Create(ctx, switchRepo, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(switchRepo): %v", err)
+	}
+	testutil.Close(t, sFS)
+	otherRepo := filepath.Join(tmpDir, "other-valid-repo")
+	oFS, err := Create(ctx, otherRepo, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(otherRepo): %v", err)
+	}
+	testutil.Close(t, oFS)
+
+	dbA := filepath.Join(tmpDir, "old-db-A")
+	dbB := filepath.Join(otherRepo, "db")
+	dbLink := filepath.Join(switchRepo, "db")
+	if err = os.Rename(dbLink, dbA); err != nil {
+		t.Fatalf("Rename(db -> dbA): %v", err)
+	}
+	if err = os.Symlink(dbA, dbLink); err != nil {
+		t.Fatalf("Symlink(db -> dbA): %v", err)
+	}
+	sFS, err = Open(ctx, switchRepo)
+	if err != nil {
+		t.Fatalf("Open(switchRepo): %v", err)
+	}
+	if _, err = sFS.RevisionRoot(ctx, 0); err != nil {
+		t.Fatalf("RevisionRoot(0) warm dbA: %v", err)
+	}
+
+	aR0 := filepath.Join(dbA, "revs", "0", "0")
+	aWL := filepath.Join(dbA, "write-lock")
+	_ = os.Chmod(aR0, 0o600)
+	_ = os.Remove(aWL)
+	if err = os.Link(aR0, aWL); err != nil {
+		t.Fatalf("Link(aR0 -> aWL): %v", err)
+	}
+	aWLF, err := os.OpenFile(aWL, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(aWL): %v", err)
+	}
+	defer func() { _ = aWLF.Close() }()
+	if err = tryRawRevMetaFSetlk(aWLF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(aWL): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(aWLF)
+
+	nextLink := filepath.Join(switchRepo, "db.next")
+	if err = os.Symlink(dbB, nextLink); err != nil {
+		t.Fatalf("Symlink(db.next -> dbB): %v", err)
+	}
+	if err = os.Rename(nextLink, dbLink); err != nil {
+		t.Fatalf("Rename(db.next -> db): %v", err)
+	}
+	if _, err = sFS.RevisionRoot(ctx, 0); err != nil {
+		t.Fatalf("RevisionRoot(0) on valid dbB after switch: %v", err)
+	}
+	if err = sFS.Close(); err != nil {
+		t.Fatalf("Close(sFS): %v", err)
+	}
+	runtime.GC()
+	runtime.GC()
+	assertChildRawFSetlkStillHeld(t, aWL)
+}

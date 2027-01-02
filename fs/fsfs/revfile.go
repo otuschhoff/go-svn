@@ -447,7 +447,7 @@ func (filesystem *FS) openRevisionUncachedAt(ctx context.Context, revision, init
 		filesystem.attachBlockCache(file)
 		fullPath := filepath.Join(filesystem.path, "db", actualRel)
 		if err := filesystem.readIndex(ctx, file, fullPath, info); err != nil {
-			_ = file.reader.Close()
+			_ = file.close()
 			return nil, nil, "", err
 		}
 	}

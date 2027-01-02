@@ -459,7 +459,7 @@ func validPinnedStat(postSt, preSt *unix.Stat_t, reserved *reservedInodeSet, all
 		return false
 	}
 	if postSt.Dev == preSt.Dev && postSt.Ino == preSt.Ino {
-		return true
+		return postSt.Nlink <= preSt.Nlink
 	}
 	return allowSingleLinkReplace && postSt.Nlink == 1
 }
@@ -549,13 +549,21 @@ func provablyUnaliasedSingleLinkRev(dbDir, relKey string, dbDev, dbIno uint64, l
 	return ok && st.Dev == liveSt.Dev && st.Ino == liveSt.Ino
 }
 
+func dbStatDiffersFromExpected(dbStat *unix.Stat_t, wantDBDev, wantDBIno uint64) bool {
+	return (wantDBDev != 0 || wantDBIno != 0) && (statU64(dbStat.Dev) != wantDBDev || statU64(dbStat.Ino) != wantDBIno)
+}
+
 func revFileCheckSlowUnix(dbRealDir, relKey string, entry *cachedRevFile, liveSt *unix.Stat_t) (bool, bool) {
 	dbFD, dbStat, reserved, resErr := openPinnedDBFixedReserved(dbRealDir)
 	if resErr != nil {
-		return false, liveSt.Nlink > 1 || statU64(dbStat.Dev) != entry.dbDev || statU64(dbStat.Ino) != entry.dbIno
+		return false, liveSt.Nlink > 1 || entry.dbDev != 0 || entry.dbIno != 0
 	}
 	if dbFD < 0 {
-		return false, false
+		return false, entry.dbDev != 0 || entry.dbIno != 0
+	}
+	if dbStatDiffersFromExpected(&dbStat, entry.dbDev, entry.dbIno) {
+		_ = unix.Close(dbFD)
+		return false, true
 	}
 	entryDev, entryIno := statU64(liveSt.Dev), statU64(liveSt.Ino)
 	if reserved.containsDevIno(entryDev, entryIno) {
@@ -606,9 +614,9 @@ func revFileCheckPlatform(dbDir, relKey string, entry *cachedRevFile) (bool, boo
 	return revFileCheckSlowUnix(resolvePinnedDBPath(dbDir), relKey, entry, &liveSt)
 }
 
-func checkRevFileAliasesReservedUnix(dbDir string, liveSt *unix.Stat_t) (bool, error) {
+func checkRevFileAliasesReservedUnix(dbDir string, wantDBDev, wantDBIno uint64, liveSt *unix.Stat_t) (bool, error) {
 	if dbDir == "" {
-		return false, nil
+		return wantDBDev != 0 || wantDBIno != 0, nil
 	}
 	dbRealDir := resolvePinnedDBPath(dbDir)
 	dbFD, dbStat, reserved, err := openPinnedDBFixedReserved(dbRealDir)
@@ -616,9 +624,12 @@ func checkRevFileAliasesReservedUnix(dbDir string, liveSt *unix.Stat_t) (bool, e
 		return false, err
 	}
 	if dbFD < 0 {
-		return false, nil
+		return wantDBDev != 0 || wantDBIno != 0, nil
 	}
 	_ = unix.Close(dbFD)
+	if dbStatDiffersFromExpected(&dbStat, wantDBDev, wantDBIno) {
+		return true, nil
+	}
 	if liveSt.Nlink > 1 {
 		if tErr := scanTxnLocksIntoReserved(dbRealDir, &dbStat, &reserved); tErr != nil {
 			return false, tErr
@@ -638,7 +649,7 @@ func shouldRetainRevFileOnClose(dbDir, relKey string, dbDev, dbIno uint64, f *os
 	if provablyUnaliasedSingleLinkRev(dbDir, relKey, dbDev, dbIno, &liveSt) {
 		return false
 	}
-	aliased, scanErr := checkRevFileAliasesReservedUnix(dbDir, &liveSt)
+	aliased, scanErr := checkRevFileAliasesReservedUnix(dbDir, dbDev, dbIno, &liveSt)
 	return scanErr != nil || aliased
 }
 

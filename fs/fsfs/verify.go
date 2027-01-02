@@ -64,8 +64,8 @@ func (filesystem *FS) verifyPack(ctx context.Context, rev svn.Revnum) (svn.Revnu
 		return 0, 0, err
 	}
 	err = verifyIndexes(ctx, file.reader, file.size, file.first, file.count)
-	if closeErr := file.reader.Close(); closeErr != nil && err == nil {
-		err = fmt.Errorf("close revision file: %w", closeErr)
+	if closeErr := file.close(); closeErr != nil && err == nil {
+		err = closeErr
 	}
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		err = fmt.Errorf("r%d: %w", rev, err)
