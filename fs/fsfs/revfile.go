@@ -541,8 +541,7 @@ func (filesystem *FS) openRevisionDataRelAt(ctx context.Context, revision, initi
 		}
 		file, info, valErr := validateOpenedRevisionHandle(reader, revision, relPath, filesystem.format.ShardSize, start, end)
 		if valErr != nil {
-			// validateOpenedRevisionHandle already closed reader (which was just verified unaliased).
-			releaseRevRetentionSlotPlatform(hasSlot)
+			_ = retireRevFileHandlePlatform(dbDir, relPath, dbDev, dbIno, reader, false, hasSlot)
 			return nil, nil, "", valErr
 		}
 		file.dbDir = dbDir
@@ -558,24 +557,20 @@ func (filesystem *FS) openRevisionDataRelAt(ctx context.Context, revision, initi
 func validateOpenedRevisionHandle(reader *os.File, revision svn.Revnum, relPath string, shardSize, start, end int64) (*revisionFile, os.FileInfo, error) {
 	info, statErr := reader.Stat()
 	if statErr != nil {
-		_ = reader.Close()
 		return nil, nil, fmt.Errorf("stat revision file: %w", statErr)
 	}
 	if !info.Mode().IsRegular() {
-		_ = reader.Close()
 		return nil, nil, corruptIndex("revision file is not a regular file")
 	}
 	if end == revEndToEOF {
 		end = info.Size()
 	}
 	if start < 0 || end < start || end > info.Size() {
-		_ = reader.Close()
 		return nil, nil, corruptIndex("invalid pack manifest offset")
 	}
 	file := &revisionFile{reader: reader, size: info.Size(), start: start, end: end, first: revision, count: 1}
 	if filepath.Base(relPath) == "pack" {
 		if shardSize <= 0 {
-			_ = reader.Close()
 			return nil, nil, corruptIndex("invalid pack shard size")
 		}
 		file.count = shardSize
@@ -736,16 +731,17 @@ func statRegularMetadataHandle(f *os.File) (os.FileInfo, error) {
 }
 
 func openMetadataDescriptor(name string) (*os.File, os.FileInfo, error) {
-	return openMetadataDescriptorInDB(nil, nil, "", name)
+	f, info, _, err := openMetadataDescriptorInDB(nil, nil, "", name)
+	return f, info, err
 }
 
 // openMetadataDescriptorInDB opens name with openRevFileFlags (including
 // O_NONBLOCK on Unix so writerless FIFOs cannot block open), preserving
 // regular-file symlinks (e.g. "../shared-current" or "../shared..current") and
 // repository directory names containing ".." (e.g. "repo..backup") while
-// rejecting repository lock/rep-cache inode aliases under dbDir before open(2)
-// and respecting ctx on retries.
-func openMetadataDescriptorInDB(done <-chan struct{}, ctxErr func() error, dbDir, name string) (*os.File, os.FileInfo, error) {
+// rejecting repository lock/rep-cache inode aliases under dbDir before open(2),
+// returning an alias-aware close callback, and respecting ctx on retries.
+func openMetadataDescriptorInDB(done <-chan struct{}, ctxErr func() error, dbDir, name string) (*os.File, os.FileInfo, func() error, error) {
 	cleanName := filepath.Clean(name)
 	delay := time.Millisecond
 	var timer *time.Timer
@@ -757,26 +753,26 @@ func openMetadataDescriptorInDB(done <-chan struct{}, ctxErr func() error, dbDir
 	for retries := 0; ; retries++ {
 		if ctxErr != nil {
 			if cErr := ctxErr(); cErr != nil {
-				return nil, nil, cErr
+				return nil, nil, nil, cErr
 			}
 		}
-		f, info, retry, err := openVerifiedMetadataPlatformOnce(dbDir, cleanName, retries)
+		f, info, closeFn, retry, err := openVerifiedMetadataPlatformOnce(dbDir, cleanName, retries)
 		if !retry {
-			return f, info, err
+			return f, info, closeFn, err
 		}
 		if sleepErr := sleepMetadataRetry(done, ctxErr, &timer, &delay); sleepErr != nil {
-			return nil, nil, sleepErr
+			return nil, nil, nil, sleepErr
 		}
 	}
 }
 
 func readRegularFileBoundedInDB(done <-chan struct{}, ctxErr func() error, dbDir, name string, limit int64) ([]byte, error) {
-	f, info, err := openMetadataDescriptorInDB(done, ctxErr, dbDir, name)
+	f, info, closeFn, err := openMetadataDescriptorInDB(done, ctxErr, dbDir, name)
 	if err != nil {
 		return nil, err
 	}
 	if limit > 0 && info.Size() > limit {
-		_ = f.Close()
+		_ = closeFn()
 		return nil, svnio.ErrFileTooLarge
 	}
 	var reader io.Reader = f
@@ -784,18 +780,24 @@ func readRegularFileBoundedInDB(done <-chan struct{}, ctxErr func() error, dbDir
 		reader = io.LimitReader(f, limit+1)
 	}
 	data, readErr := io.ReadAll(reader)
-	closeErr := f.Close()
+	if hook := metadataBeforeCloseHook; hook != nil {
+		hook(name, f)
+	}
+	closeErr := closeFn()
 	if readErr != nil {
 		return nil, readErr
 	}
 	if closeErr != nil {
-		return nil, closeErr //nolint:wrapcheck // callers wrap with operation and path context
+		return nil, closeErr
 	}
 	if limit > 0 && int64(len(data)) > limit {
 		return nil, svnio.ErrFileTooLarge
 	}
 	return data, nil
 }
+
+//nolint:gochecknoglobals // test hook exercising post-open / pre-close metadata hard-link mutations
+var metadataBeforeCloseHook func(name string, f *os.File)
 
 func readBoundedFile(name string, limit int64) ([]byte, error) {
 	return readBoundedDBFileWithCtx(nil, nil, "", name, limit)

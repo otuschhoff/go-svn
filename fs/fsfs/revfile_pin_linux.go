@@ -39,6 +39,7 @@ func openPinnedLeafReadOnly(
 	reserved *reservedInodeSet,
 	allowSingleLinkReplace bool,
 	verifyAfterPin func() bool,
+	hasSlot *bool,
 ) (*os.File, os.FileInfo, error) {
 	if !validSingleSegmentName(base) {
 		_ = unix.Close(parentFD)
@@ -79,9 +80,5 @@ func openPinnedLeafReadOnly(
 		return nil, nil, fmt.Errorf("reopen verified %s: %w", base, rErr)
 	}
 	f := os.NewFile(uintptr(readFD), displayName)
-	info, sErr := statRegularMetadataHandle(f)
-	if sErr != nil {
-		return nil, nil, sErr
-	}
-	return f, info, nil
+	return statPinnedUnixFile(f, hasSlot)
 }

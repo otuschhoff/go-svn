@@ -374,7 +374,7 @@ func TestAliasQuarantineExhaustionFailsBeforeOpenAndPreservesLock(t *testing.T) 
 	}()
 
 	var emptyReserved reservedInodeSet
-	_, _, openErr := openPinnedLeafDirectUnix(parentFD, "write-lock", wlPath, &wlStat, &emptyReserved, false, nil)
+	_, _, openErr := openPinnedLeafDirectUnix(parentFD, "write-lock", wlPath, &wlStat, &emptyReserved, false, nil, nil)
 	if !errors.Is(openErr, errAliasQuarantineFull) {
 		t.Fatalf("openPinnedLeafDirectUnix(quarantine full) = %v, want errAliasQuarantineFull", openErr)
 	}
@@ -452,7 +452,7 @@ func TestStalePreStatPinningAndQuarantinePreservesFSetlk(t *testing.T) {
 
 	type leafOpener struct {
 		name string
-		fn   func(int, string, string, *unix.Stat_t, *reservedInodeSet, bool, func() bool) (*os.File, os.FileInfo, error)
+		fn   func(int, string, string, *unix.Stat_t, *reservedInodeSet, bool, func() bool, *bool) (*os.File, os.FileInfo, error)
 	}
 	openers := []leafOpener{
 		{name: "pinnedReadOnly", fn: openPinnedLeafReadOnly},
@@ -471,7 +471,7 @@ func TestStalePreStatPinningAndQuarantinePreservesFSetlk(t *testing.T) {
 			if oErr != nil {
 				t.Fatalf("openDirSearchUnix: %v", oErr)
 			}
-			_, _, rErr := op.fn(pFD, "raced-leaf", slotPath, &stalePreSt, &reserved, allowSingle, nil)
+			_, _, rErr := op.fn(pFD, "raced-leaf", slotPath, &stalePreSt, &reserved, allowSingle, nil, nil)
 			if !errors.Is(rErr, errNotRegularMetadataFile) {
 				t.Fatalf("%s(reserved swap, allowSingle=%v) = %v, want errNotRegularMetadataFile", op.name, allowSingle, rErr)
 			}
@@ -488,7 +488,7 @@ func TestStalePreStatPinningAndQuarantinePreservesFSetlk(t *testing.T) {
 			if oErr != nil {
 				t.Fatalf("openDirSearchUnix: %v", oErr)
 			}
-			_, _, rErr := op.fn(pFD, "raced-leaf", slotPath, &stalePreSt, &reserved, allowSingle, nil)
+			_, _, rErr := op.fn(pFD, "raced-leaf", slotPath, &stalePreSt, &reserved, allowSingle, nil, nil)
 			if !errors.Is(rErr, errNotRegularMetadataFile) {
 				t.Fatalf("%s(multi-link swap, allowSingle=%v) = %v, want errNotRegularMetadataFile", op.name, allowSingle, rErr)
 			}
@@ -505,7 +505,7 @@ func TestStalePreStatPinningAndQuarantinePreservesFSetlk(t *testing.T) {
 		if oErr != nil {
 			t.Fatalf("openDirSearchUnix: %v", oErr)
 		}
-		if _, _, rErr := op.fn(pFDFalse, "raced-leaf", slotPath, &stalePreSt, &reserved, false, nil); !errors.Is(rErr, errNotRegularMetadataFile) {
+		if _, _, rErr := op.fn(pFDFalse, "raced-leaf", slotPath, &stalePreSt, &reserved, false, nil, nil); !errors.Is(rErr, errNotRegularMetadataFile) {
 			t.Fatalf("%s(single-link swap, allowSingle=false) = %v, want errNotRegularMetadataFile", op.name, rErr)
 		}
 
@@ -513,7 +513,7 @@ func TestStalePreStatPinningAndQuarantinePreservesFSetlk(t *testing.T) {
 		if oErr != nil {
 			t.Fatalf("openDirSearchUnix: %v", oErr)
 		}
-		f, _, rErr := op.fn(pFDTrue, "raced-leaf", slotPath, &stalePreSt, &reserved, true, nil)
+		f, _, rErr := op.fn(pFDTrue, "raced-leaf", slotPath, &stalePreSt, &reserved, true, nil, nil)
 		if rErr != nil {
 			t.Fatalf("%s(single-link swap, allowSingle=true): %v", op.name, rErr)
 		}
@@ -1029,7 +1029,7 @@ func TestSlotReleaseSameInodeLinkGrowthAndSwitchedDBOldLockPreservation(t *testi
 		if oErr != nil {
 			t.Fatalf("openDirSearchUnix: %v", oErr)
 		}
-		if _, _, rErr := openPinnedLeafReadOnly(pFD1, "current", curPath, &preStSingle, &emptyReserved, allowSingle, nil); !errors.Is(rErr, errNotRegularMetadataFile) {
+		if _, _, rErr := openPinnedLeafReadOnly(pFD1, "current", curPath, &preStSingle, &emptyReserved, allowSingle, nil, nil); !errors.Is(rErr, errNotRegularMetadataFile) {
 			t.Fatalf("openPinnedLeafReadOnly(Nlink growth, allowSingle=%v) = %v, want errNotRegularMetadataFile", allowSingle, rErr)
 		}
 		assertChildRawFSetlkStillHeld(t, wlPath)
@@ -1038,7 +1038,7 @@ func TestSlotReleaseSameInodeLinkGrowthAndSwitchedDBOldLockPreservation(t *testi
 		if oErr != nil {
 			t.Fatalf("openDirSearchUnix: %v", oErr)
 		}
-		if _, _, rErr := openPinnedLeafDirectUnix(pFD2, "current", curPath, &preStSingle, &emptyReserved, allowSingle, nil); !errors.Is(rErr, errNotRegularMetadataFile) {
+		if _, _, rErr := openPinnedLeafDirectUnix(pFD2, "current", curPath, &preStSingle, &emptyReserved, allowSingle, nil, nil); !errors.Is(rErr, errNotRegularMetadataFile) {
 			t.Fatalf("openPinnedLeafDirectUnix(Nlink growth, allowSingle=%v) = %v, want errNotRegularMetadataFile", allowSingle, rErr)
 		}
 		assertChildRawFSetlkStillHeld(t, wlPath)
@@ -1110,4 +1110,162 @@ func TestSlotReleaseSameInodeLinkGrowthAndSwitchedDBOldLockPreservation(t *testi
 	runtime.GC()
 	runtime.GC()
 	assertChildRawFSetlkStillHeld(t, aWL)
+}
+
+func TestValidationFailureMetadataMidReadAndLookupLinkGrowthPreserveFSetlk(t *testing.T) {
+	// Not parallel: installs metadataBeforeCloseHook and cleans up parkedFiles.
+	ctx := t.Context()
+	racedAliasQuarantine.mu.Lock()
+	origParkedFilesLen := len(racedAliasQuarantine.parkedFiles)
+	racedAliasQuarantine.mu.Unlock()
+
+	tmpDir := t.TempDir()
+	repoDir := filepath.Join(tmpDir, "val-meta-lookup-race")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+
+	// 1. provablyUnaliasedSingleLinkRev rejects Nlink growth between the initial
+	// Fstat snapshot (liveSt.Nlink == 1) and lookupRelKeyStatNoFollow (st.Nlink == 2).
+	var dbStat unix.Stat_t
+	if err = unix.Stat(dbDir, &dbStat); err != nil {
+		t.Fatalf("Stat(db): %v", err)
+	}
+	r0Path := filepath.Join(dbDir, "revs", "0", "0")
+	_ = os.Chmod(r0Path, 0o600)
+	var preGrowthLiveSt unix.Stat_t
+	if err = unix.Stat(r0Path, &preGrowthLiveSt); err != nil || preGrowthLiveSt.Nlink != 1 {
+		t.Fatalf("Stat(r0 before link) = (Nlink=%d, err=%v), want Nlink=1", preGrowthLiveSt.Nlink, err)
+	}
+	protoLock := filepath.Join(dbDir, "txn-protorevs", "9-9.rev-lock")
+	if err = os.Link(r0Path, protoLock); err != nil {
+		t.Fatalf("Link(r0 -> protoLock): %v", err)
+	}
+	protoF, err := os.OpenFile(protoLock, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(protoLock): %v", err)
+	}
+	t.Cleanup(func() {
+		racedAliasQuarantine.mu.Lock()
+		extra := append([]*os.File(nil), racedAliasQuarantine.parkedFiles[origParkedFilesLen:]...)
+		racedAliasQuarantine.parkedFiles = racedAliasQuarantine.parkedFiles[:origParkedFilesLen]
+		racedAliasQuarantine.mu.Unlock()
+		for _, pf := range extra {
+			_ = pf.Close()
+		}
+	})
+	defer func() { _ = protoF.Close() }()
+	if err = tryRawRevMetaFSetlk(protoF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(protoLock): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(protoF)
+
+	if provablyUnaliasedSingleLinkRev(dbDir, filepath.Join("revs", "0", "0"), statU64(dbStat.Dev), statU64(dbStat.Ino), &preGrowthLiveSt) {
+		t.Fatal("provablyUnaliasedSingleLinkRev returned true despite disk Nlink growing to 2")
+	}
+
+	// 2. Post-open hard link + lock BEFORE validateOpenedRevisionHandle fails
+	// (e.g. out-of-bounds manifest start offset) retires via retireRevFileHandlePlatform
+	// instead of closing raw reader and dropping F_SETLK.
+	_ = os.Remove(protoLock)
+	reader, rDBDev, rDBIno, rHasSlot, rErr := fsys.openRevisionHandleInDB(ctx, filepath.Join("revs", "0", "0"))
+	if rErr != nil {
+		t.Fatalf("openRevisionHandleInDB: %v", rErr)
+	}
+	wlPath := filepath.Join(dbDir, "write-lock")
+	_ = os.Remove(wlPath)
+	if err = os.Link(r0Path, wlPath); err != nil {
+		t.Fatalf("Link(r0 -> write-lock): %v", err)
+	}
+	wlF, err := os.OpenFile(wlPath, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	defer func() { _ = wlF.Close() }()
+	if err = tryRawRevMetaFSetlk(wlF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(write-lock): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(wlF)
+
+	if _, _, vErr := validateOpenedRevisionHandle(reader, 0, filepath.Join("revs", "0", "0"), 1000, 1<<30, 1<<30+10); !errors.Is(vErr, svn.ErrFSCorrupt) {
+		t.Fatalf("validateOpenedRevisionHandle(bad offset) = %v, want ErrFSCorrupt", vErr)
+	}
+	if err = retireRevFileHandlePlatform(dbDir, filepath.Join("revs", "0", "0"), rDBDev, rDBIno, reader, false, rHasSlot); err != nil {
+		t.Fatalf("retireRevFileHandlePlatform: %v", err)
+	}
+	runtime.GC()
+	assertChildRawFSetlkStillHeld(t, wlPath)
+
+	// 3. Metadata inode hard-linked to txn-current-lock and locked AFTER pin
+	// validation (both mid-read and oversized exit) retains the handle on close
+	// without dropping F_SETLK.
+	curPath := filepath.Join(dbDir, "current")
+	txnLockPath := filepath.Join(dbDir, "txn-current-lock")
+	var midReadFile *os.File
+	metadataBeforeCloseHook = func(_ string, _ *os.File) {
+		_ = os.Remove(txnLockPath)
+		if lErr := os.Link(curPath, txnLockPath); lErr != nil {
+			t.Errorf("Link(current -> txn-current-lock): %v", lErr)
+			return
+		}
+		var oErr error
+		midReadFile, oErr = os.OpenFile(txnLockPath, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+		if oErr != nil {
+			t.Errorf("OpenFile(txn-current-lock): %v", oErr)
+			return
+		}
+		if kErr := tryRawRevMetaFSetlk(midReadFile); kErr != nil {
+			t.Errorf("tryRawRevMetaFSetlk(txn-current-lock): %v", kErr)
+		}
+	}
+	defer func() {
+		metadataBeforeCloseHook = nil
+		if midReadFile != nil {
+			unlockRawRevMetaFSetlk(midReadFile)
+			_ = midReadFile.Close()
+		}
+	}()
+
+	rev, err := fsys.YoungestRevision(ctx)
+	metadataBeforeCloseHook = nil
+	if err != nil || rev != 0 {
+		t.Fatalf("YoungestRevision(mid-read link+lock) = (%d, %v), want (0, nil)", rev, err)
+	}
+	runtime.GC()
+	assertChildRawFSetlkStillHeld(t, txnLockPath)
+
+	// Also verify oversized metadata exit path (limit=1 on "0\n") when hard-linked
+	// to pack-lock after openMetadataDescriptorInDB returns.
+	bigMeta := filepath.Join(dbDir, "oversized-meta")
+	if err = os.WriteFile(bigMeta, []byte("0123456789\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(oversized-meta): %v", err)
+	}
+	metaF, metaInfo, metaClose, err := openMetadataDescriptorInDB(ctx.Done(), ctx.Err, dbDir, bigMeta)
+	if err != nil || metaF == nil || metaInfo.Size() <= 1 {
+		t.Fatalf("openMetadataDescriptorInDB(oversized-meta) = (%v, %v, %v)", metaF, metaInfo, err)
+	}
+	packLockPath := filepath.Join(dbDir, "pack-lock")
+	_ = os.Remove(packLockPath)
+	if err = os.Link(bigMeta, packLockPath); err != nil {
+		t.Fatalf("Link(oversized-meta -> pack-lock): %v", err)
+	}
+	packF, err := os.OpenFile(packLockPath, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(pack-lock): %v", err)
+	}
+	defer func() { _ = packF.Close() }()
+	if err = tryRawRevMetaFSetlk(packF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(pack-lock): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(packF)
+
+	if err = metaClose(); err != nil {
+		t.Fatalf("metaClose(oversized aliased): %v", err)
+	}
+	runtime.GC()
+	assertChildRawFSetlkStillHeld(t, packLockPath)
 }

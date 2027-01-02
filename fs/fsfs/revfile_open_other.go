@@ -159,8 +159,6 @@ func aliasesTxnLocksPlatform(dbRoot *os.Root, info os.FileInfo) bool {
 	return aliasesProtorevLocksInRootOther(dbRoot, info) || aliasesLegacyTxnLocksInRootOther(dbRoot, info)
 }
 
-func releaseRevRetentionSlotPlatform(_ bool) {}
-
 func retireRevFileHandlePlatform(_ string, _ string, _, _ uint64, f *os.File, _ bool, _ bool) error {
 	if f == nil {
 		return nil
@@ -257,30 +255,30 @@ func checkMetadataTargetBeforeOpenOther(dbDir, cleanName string) error {
 	return nil
 }
 
-func openVerifiedMetadataPlatformOnce(dbDir, cleanName string, retries int) (*os.File, os.FileInfo, bool, error) {
+func openVerifiedMetadataPlatformOnce(dbDir, cleanName string, retries int) (*os.File, os.FileInfo, func() error, bool, error) {
 	if preErr := checkMetadataTargetBeforeOpenOther(dbDir, cleanName); preErr != nil {
 		if shouldRetryConfinedOpen(preErr, retries) {
-			return nil, nil, true, nil
+			return nil, nil, nil, true, nil
 		}
-		return nil, nil, false, preErr
+		return nil, nil, nil, false, preErr
 	}
 	f, openErr := openMetadataOnce(cleanName)
 	if openErr != nil {
 		retry, finalErr := checkPlatformMetadataOpenError(cleanName, openErr, retries)
-		return nil, nil, retry, finalErr
+		return nil, nil, nil, retry, finalErr
 	}
 	info, statErr := statRegularMetadataHandle(f)
 	if statErr != nil {
-		return nil, nil, false, statErr
+		return nil, nil, nil, false, statErr
 	}
 	aliased, aErr := aliasesMetadataLockOther(dbDir, info)
 	if aErr != nil {
 		_ = f.Close()
-		return nil, nil, false, aErr
+		return nil, nil, nil, false, aErr
 	}
 	if aliased {
 		_ = f.Close()
-		return nil, nil, false, errNotRegularMetadataFile
+		return nil, nil, nil, false, errNotRegularMetadataFile
 	}
-	return f, info, false, nil
+	return f, info, f.Close, false, nil
 }
