@@ -24,6 +24,7 @@ const (
 	minHotcopyPackedFormat = 4
 	hotcopyBufBytes        = 64 << 10
 	hotcopyDirScanSize     = 256
+	maxHotcopyPackRetries  = 4
 )
 
 func collectTxnBatchInRoot(txnsRoot *os.Root, batch []string, legacy bool, dst []string) ([]string, error) {
@@ -115,37 +116,102 @@ func isValidListedTxnName(name string, legacy bool) bool {
 	return validTxnName(name) || (legacy && isLowerBase36(name))
 }
 
-// PurgeTransactions aborts each named transaction in names, removing both its
-// db/transactions/<name>.txn directory and any db/txn-protorevs/<name>.rev*
-// staging files under os.OpenRoot confinement.
+// PurgeTransactions removes each named transaction's db/transactions/<name>.txn
+// directory and any db/txn-protorevs/<name>.rev* staging files under
+// os.OpenRoot confinement, including incomplete/crashed transactions whose
+// internal metadata files were never finished.
 func (filesystem *FS) PurgeTransactions(ctx context.Context, names []string) error {
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
 	}
 	ctx = nonNilContext(ctx)
+	legacy := filesystem.format.Number < legacyTxnFormatCutoff
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		tx, err := filesystem.OpenTxn(ctx, name)
-		if err != nil {
-			return err
-		}
-		if err = tx.Abort(ctx); err != nil {
+		if err := filesystem.purgeOneTransaction(ctx, name, legacy); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// Hotcopy copies a consistent snapshot of filesystem to dstPath (matching
-// Apache Subversion 1.15.0 libsvn_fs_fs/hotcopy.c:svn_fs_fs__hotcopy).
+func (filesystem *FS) purgeOneTransaction(ctx context.Context, name string, legacy bool) error {
+	if !isValidListedTxnName(name, legacy) {
+		return svn.NewError(svn.ErrFSNoSuchTransaction, "no such transaction "+name)
+	}
+	dbRoot, err := filesystem.openDBRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbRoot.Close() }()
+
+	txnRel := filepath.Join("transactions", name+".txn")
+	tInfo, lErr := dbRoot.Lstat(txnRel)
+	if errors.Is(lErr, os.ErrNotExist) {
+		return svn.NewError(svn.ErrFSNoSuchTransaction, "no such transaction "+name)
+	}
+	if lErr != nil {
+		return fmt.Errorf("stat %s: %w", txnRel, lErr)
+	}
+	if tInfo.Mode()&os.ModeSymlink != 0 || !tInfo.IsDir() {
+		return svn.NewError(svn.ErrFSCorrupt, txnRel+" is not a regular directory")
+	}
+	removeArtifacts := func() error {
+		if rmErr := removeTreeRecursiveInRoot(dbRoot, txnRel); rmErr != nil {
+			return rmErr
+		}
+		if !legacy {
+			for _, pRel := range [...]string{
+				filepath.Join("txn-protorevs", name+".rev"),
+				filepath.Join("txn-protorevs", name+".rev-lock"),
+			} {
+				if err := removeIfRegularInRoot(dbRoot, pRel); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if !legacy {
+		lockRel := filepath.Join("txn-protorevs", name+".rev-lock")
+		if _, pErr := dbRoot.Lstat(lockRel); pErr == nil {
+			return filesystem.withRepoLock(ctx, lockRel, true, removeArtifacts)
+		}
+	}
+	return removeArtifacts()
+}
+
+func removeIfRegularInRoot(root *os.Root, rel string) error {
+	info, err := root.Lstat(rel)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", rel, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return svn.NewError(svn.ErrFSCorrupt, rel+" is not a regular file")
+	}
+	_, _ = setWindowsReadOnlyInRoot(root, rel, info, false)
+	if err = root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", rel, err)
+	}
+	return nil
+}
+
+// Hotcopy copies a consistent snapshot of the FSFS filesystem layer (db/ and
+// top-level format, matching Apache Subversion 1.15.0 libsvn_fs_fs/hotcopy.c:
+// svn_fs_fs__hotcopy; repository-level hooks/ and conf/ belong to the repos
+// layer) to dstPath.
 //
-// When opts.Incremental is true and dstPath already exists, Hotcopy verifies
-// matching FSFS format and repository UUID and copies only newly packed shards,
-// revisions above destination HEAD, revprops, locks, node-origins, and
-// rep-cache rows <= source snapshot HEAD before atomically advancing
-// destination min-unpacked-rev and current.
+// When opts.Incremental is true and dstPath already exists, Hotcopy locks the
+// destination, verifies matching FSFS format and repository UUID, copies newly
+// packed shards and revisions above destination HEAD, refreshes mutable
+// revprops through snapshot HEAD, and copies locks, node-origins, and new
+// rep-cache rows before atomically advancing destination min-unpacked-rev and
+// current.
 func (filesystem *FS) Hotcopy(ctx context.Context, dstPath string, opts fs.HotcopyOptions) error {
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
@@ -169,22 +235,15 @@ func (filesystem *FS) Hotcopy(ctx context.Context, dstPath string, opts fs.Hotco
 	if err != nil {
 		return err
 	}
-	minUnpackedRaw, err := readMinUnpackedRevWithCtx(ctx.Done(), ctx.Err, filesystem.path, filesystem.format)
-	if err != nil {
-		return err
-	}
-	minUnpacked := svn.Revnum(minUnpackedRaw)
-
 	if dstInfo, statErr := os.Stat(dstAbs); statErr == nil {
 		if !opts.Incremental || !dstInfo.IsDir() {
 			return os.ErrExist
 		}
-		return filesystem.hotcopyIncremental(ctx, dstAbs, youngest, minUnpacked, srcCurrentBytes)
+		return filesystem.hotcopyIncremental(ctx, dstAbs, youngest, srcCurrentBytes)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("stat hotcopy destination: %w", statErr)
 	}
-
-	return filesystem.hotcopyFresh(ctx, dstAbs, youngest, minUnpacked, srcCurrentBytes)
+	return filesystem.hotcopyFresh(ctx, dstAbs, youngest, srcCurrentBytes)
 }
 
 func sameRepoDirectory(a, b string) bool {
@@ -215,10 +274,10 @@ func (filesystem *FS) snapshotHotcopyCurrent(ctx context.Context) ([]byte, svn.R
 func (filesystem *FS) hotcopyFresh(
 	ctx context.Context,
 	dstAbs string,
-	youngest, minUnpacked svn.Revnum,
+	youngest svn.Revnum,
 	srcCurrentBytes []byte,
 ) error {
-	if err := os.Mkdir(dstAbs, repoDirMode); err != nil { //nolint:gosec // G301: matches Create repository mode under process umask
+	if err := os.Mkdir(dstAbs, repoDirMode); err != nil {
 		return err //nolint:wrapcheck // preserve *os.PathError
 	}
 	ok := false
@@ -230,7 +289,7 @@ func (filesystem *FS) hotcopyFresh(
 	if err := filesystem.seedHotcopySkeleton(ctx, dstAbs); err != nil {
 		return err
 	}
-	if err := filesystem.copyHotcopyPayload(ctx, dstAbs, 0, youngest, 0, minUnpacked, srcCurrentBytes); err != nil {
+	if err := filesystem.copyHotcopyPayloadWithRetry(ctx, dstAbs, 0, youngest, 0, srcCurrentBytes); err != nil {
 		return err
 	}
 	ok = true
@@ -240,30 +299,68 @@ func (filesystem *FS) hotcopyFresh(
 func (filesystem *FS) hotcopyIncremental(
 	ctx context.Context,
 	dstAbs string,
-	youngest, minUnpacked svn.Revnum,
+	youngest svn.Revnum,
 	srcCurrentBytes []byte,
 ) error {
 	dstFS, err := Open(ctx, dstAbs)
 	if err != nil {
 		return err
 	}
-	dstFmt := dstFS.Format()
-	dstUUID := dstFS.uuid
-	dstInstance := dstFS.instanceID
-	dstMin := dstFS.MinUnpackedRevision()
-	dstYoungest, yErr := dstFS.YoungestRevision(ctx)
-	_ = dstFS.Close()
-	if yErr != nil {
-		return yErr
-	}
-	if dstFmt != filesystem.format || dstUUID != filesystem.uuid || (filesystem.format.Number >= minLogAddressingFormat && dstInstance != filesystem.instanceID) {
+	defer func() { _ = dstFS.Close() }()
+
+	if dstFS.Format() != filesystem.format || dstFS.currentUUID() != filesystem.currentUUID() ||
+		(filesystem.format.Number >= minLogAddressingFormat && dstFS.instanceID != filesystem.instanceID) {
 		return svn.NewError(svn.ErrIncorrectParams, "incremental hotcopy destination does not match source format/UUID")
 	}
-	if dstYoungest > youngest {
-		return svn.NewError(svn.ErrIncorrectParams, "incremental hotcopy destination is newer than source")
+	withLocks := func(fn func() error) error {
+		if dstFS.format.Number >= minHotcopyPackedFormat && dstFS.format.Layout == LayoutSharded {
+			return dstFS.withDBLock(ctx, "pack-lock", func() error {
+				return dstFS.withDBLock(ctx, "write-lock", fn)
+			})
+		}
+		return dstFS.withDBLock(ctx, "write-lock", fn)
 	}
-	startRev := dstYoungest + 1
-	return filesystem.copyHotcopyPayload(ctx, dstAbs, startRev, youngest, dstMin, minUnpacked, srcCurrentBytes)
+	return withLocks(func() error {
+		dstYoungest, yErr := dstFS.YoungestRevision(ctx)
+		if yErr != nil {
+			return yErr
+		}
+		if dstYoungest > youngest {
+			return svn.NewError(svn.ErrIncorrectParams, "incremental hotcopy destination is newer than source")
+		}
+		dstMinRaw, mErr := readMinUnpackedRevWithCtx(ctx.Done(), ctx.Err, dstAbs, dstFS.format)
+		if mErr != nil {
+			return mErr
+		}
+		return filesystem.copyHotcopyPayloadWithRetry(ctx, dstAbs, dstYoungest+1, youngest, svn.Revnum(dstMinRaw), srcCurrentBytes)
+	})
+}
+
+func (filesystem *FS) copyHotcopyPayloadWithRetry(
+	ctx context.Context,
+	dstAbs string,
+	startRev, youngest, dstMinUnpacked svn.Revnum,
+	srcCurrentBytes []byte,
+) error {
+	var lastMin svn.Revnum = -1
+	for range maxHotcopyPackRetries {
+		minRaw, err := readMinUnpackedRevWithCtx(ctx.Done(), ctx.Err, filesystem.path, filesystem.format)
+		if err != nil {
+			return err
+		}
+		srcMin := svn.Revnum(minRaw)
+		copyErr := filesystem.copyHotcopyPayload(ctx, dstAbs, startRev, youngest, dstMinUnpacked, srcMin, srcCurrentBytes)
+		if copyErr == nil {
+			return nil
+		}
+		// If a concurrent Pack packed a shard while copying loose files, re-read
+		// min-unpacked-rev and retry once it has advanced.
+		if !errors.Is(copyErr, os.ErrNotExist) || srcMin == lastMin {
+			return copyErr
+		}
+		lastMin = srcMin
+	}
+	return svn.NewError(svn.ErrFSCorrupt, "concurrent source shard packing prevented consistent hotcopy")
 }
 
 func createHotcopyDirsInRoot(dstRepoRoot *os.Root, formatNum int) error {
@@ -373,7 +470,7 @@ func (filesystem *FS) copyHotcopyPayload(
 			return err
 		}
 	}
-	if err = filesystem.copyHotcopyRepCache(ctx, dstAbs, youngest); err != nil {
+	if err = filesystem.copyHotcopyRepCache(ctx, dstAbs, startRev, youngest); err != nil {
 		return err
 	}
 	if filesystem.format.Number >= minHotcopyPackedFormat && filesystem.format.Layout == LayoutSharded {
@@ -447,21 +544,129 @@ func (filesystem *FS) copyHotcopyPackedShards(
 	dstMinUnpacked, srcMinUnpacked svn.Revnum,
 ) error {
 	shardSize := filesystem.format.ShardSize
-	if filesystem.format.Layout != LayoutSharded || shardSize <= 0 || srcMinUnpacked <= dstMinUnpacked {
+	if filesystem.format.Layout != LayoutSharded || shardSize <= 0 {
 		return nil
 	}
+	// Immutable revision packs only need copying for newly packed shards.
 	for first := dstMinUnpacked; first < srcMinUnpacked; first += svn.Revnum(shardSize) {
 		shard := strconv.FormatInt(int64(first)/shardSize, 10)
 		if err := copyFlatDirInRoots(ctx, srcDBRoot, dstDBRoot, filepath.Join("revs", shard+".pack"), true); err != nil {
 			return err
 		}
-		if filesystem.format.Number >= minPackedRevpropFormat && (first > 0 || shardSize > 1) {
-			if err := copyFlatDirInRoots(ctx, srcDBRoot, dstDBRoot, filepath.Join("revprops", shard+".pack"), true); err != nil {
-				return err
-			}
+	}
+	// Mutable revprop packs are refreshed across all packed shards [0 .. srcMinUnpacked)
+	// via manifest-guided snapshots so revprop edits on older revisions are preserved.
+	if filesystem.format.Number < minPackedRevpropFormat {
+		return nil
+	}
+	for first := svn.Revnum(0); first < srcMinUnpacked; first += svn.Revnum(shardSize) {
+		if first == 0 && shardSize <= 1 {
+			continue
+		}
+		shard := strconv.FormatInt(int64(first)/shardSize, 10)
+		if err := copyRevpropPackShardSnapshot(ctx, srcDBRoot, dstDBRoot, filepath.Join("revprops", shard+".pack"), int(shardSize), first == 0); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func copyUniqueManifestChunksInRoots(ctx context.Context, srcDBRoot, dstDBRoot *os.Root, packRel string, entries []string) (bool, error) {
+	seen := make(map[string]struct{}, 4)
+	for _, chunkName := range entries {
+		if _, ok := seen[chunkName]; ok {
+			continue
+		}
+		seen[chunkName] = struct{}{}
+		cErr := copyRegularInRoots(ctx, srcDBRoot, filepath.Join(packRel, chunkName), dstDBRoot, filepath.Join(packRel, chunkName), txnFileMode, true)
+		if errors.Is(cErr, os.ErrNotExist) {
+			return true, nil
+		}
+		if cErr != nil {
+			return false, cErr
+		}
+	}
+	return false, nil
+}
+
+func attemptRevpropPackShardSnapshot(
+	ctx context.Context,
+	srcDBRoot, dstDBRoot *os.Root,
+	packRel, manifestRel string,
+	expectedCount int,
+) (bool, error) {
+	manifestRaw, err := readRegularInRootBounded(srcDBRoot, manifestRel, maxPackManifestBytes)
+	if err != nil {
+		return false, err
+	}
+	entries, _, err := parseRevpropManifestBytes(manifestRaw, expectedCount)
+	if err != nil {
+		return false, err
+	}
+	if err = removeTreeRecursiveInRoot(dstDBRoot, packRel); err != nil {
+		return false, err
+	}
+	if err = dstDBRoot.MkdirAll(packRel, repoDirMode); err != nil {
+		return false, fmt.Errorf("mkdir %s: %w", packRel, err)
+	}
+	retrySplit, cErr := copyUniqueManifestChunksInRoots(ctx, srcDBRoot, dstDBRoot, packRel, entries)
+	if cErr != nil || retrySplit {
+		return retrySplit, cErr
+	}
+	manifestAfter, err := readRegularInRootBounded(srcDBRoot, manifestRel, maxPackManifestBytes)
+	if err != nil {
+		return false, err
+	}
+	if string(manifestAfter) != string(manifestRaw) {
+		return true, nil
+	}
+	if err = writeAtomicSyncedInRoot(dstDBRoot, manifestRel, manifestRaw, txnFileMode); err != nil {
+		return false, err
+	}
+	return false, syncDirInDBRoot(dstDBRoot, packRel)
+}
+
+func copyRevpropPackShardSnapshot(
+	ctx context.Context,
+	srcDBRoot, dstDBRoot *os.Root,
+	packRel string,
+	shardSize int,
+	isShardZero bool,
+) error {
+	expectedCount := shardSize
+	if isShardZero {
+		expectedCount = shardSize - 1
+	}
+	manifestRel := filepath.Join(packRel, "manifest")
+	for range maxHotcopyPackRetries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		retrySplit, err := attemptRevpropPackShardSnapshot(ctx, srcDBRoot, dstDBRoot, packRel, manifestRel, expectedCount)
+		if err != nil {
+			return err
+		}
+		if !retrySplit {
+			return nil
+		}
+	}
+	return svn.NewError(svn.ErrFSCorrupt, "concurrent revprop pack split prevented consistent hotcopy of "+packRel)
+}
+
+func readRegularInRootBounded(root *os.Root, rel string, limit int64) ([]byte, error) {
+	info, err := root.Lstat(rel)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // caller inspects os.ErrNotExist
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, svn.NewError(svn.ErrFSCorrupt, rel+" is not a regular file")
+	}
+	f, err := openNoFollowInRoot(root, rel, openRevFileFlags)
+	if err != nil {
+		return nil, err
+	}
+	data, _, readErr := readBoundedRegularHandle(f, info, limit)
+	return data, readErr
 }
 
 func (filesystem *FS) copyHotcopyRevsAndRevprops(
@@ -472,11 +677,11 @@ func (filesystem *FS) copyHotcopyRevsAndRevprops(
 	if err := filesystem.copyHotcopyPackedShards(ctx, srcDBRoot, dstDBRoot, dstMinUnpacked, srcMinUnpacked); err != nil {
 		return err
 	}
-	if startRev == 0 {
-		r0PropRel := filesystem.unpackedShardRelative("revprops", 0)
-		if err := copyRegularWithDirsInRoots(ctx, srcDBRoot, r0PropRel, dstDBRoot, r0PropRel, txnFileMode); err != nil {
-			return err
-		}
+	// Always refresh unpacked r0 revprop (even on incremental hotcopy) so
+	// mutable r0 property edits are reflected in the destination.
+	r0PropRel := filesystem.unpackedShardRelative("revprops", 0)
+	if err := copyRegularWithDirsInRoots(ctx, srcDBRoot, r0PropRel, dstDBRoot, r0PropRel, txnFileMode); err != nil {
+		return err
 	}
 	for rev := max(startRev, srcMinUnpacked); rev <= youngest; rev++ {
 		if err := ctx.Err(); err != nil {
@@ -487,11 +692,13 @@ func (filesystem *FS) copyHotcopyRevsAndRevprops(
 			return err
 		}
 	}
-	propStart := startRev
+	// Refresh all unpacked revprops [propStart .. youngest] regardless of
+	// startRev because revprops on previously hotcopied revisions are mutable.
+	propStart := svn.Revnum(1)
 	if filesystem.format.Number >= minPackedRevpropFormat && filesystem.format.Layout == LayoutSharded {
-		propStart = max(propStart, max(srcMinUnpacked, 1))
+		propStart = max(srcMinUnpacked, 1)
 	}
-	for rev := max(propStart, 1); rev <= youngest; rev++ {
+	for rev := propStart; rev <= youngest; rev++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -504,9 +711,18 @@ func (filesystem *FS) copyHotcopyRevsAndRevprops(
 }
 
 func copyRegularWithDirsInRoots(ctx context.Context, srcRoot *os.Root, srcRel string, dstRoot *os.Root, dstRel string, perm os.FileMode) error {
-	if dir := filepath.Dir(dstRel); dir != "." && dir != "" {
-		if err := dstRoot.MkdirAll(dir, repoDirMode); err != nil {
-			return fmt.Errorf("mkdir %s: %w", dir, err)
+	parentDir := filepath.Dir(dstRel)
+	if parentDir == "." || parentDir == "" {
+		return copyRegularInRoots(ctx, srcRoot, srcRel, dstRoot, dstRel, perm, true)
+	}
+	_, lErr := dstRoot.Lstat(parentDir)
+	createdDir := errors.Is(lErr, os.ErrNotExist)
+	if err := dstRoot.MkdirAll(parentDir, repoDirMode); err != nil {
+		return fmt.Errorf("mkdir %s: %w", parentDir, err)
+	}
+	if createdDir {
+		if err := syncDirInDBRoot(dstRoot, filepath.Dir(parentDir)); err != nil {
+			return err
 		}
 	}
 	return copyRegularInRoots(ctx, srcRoot, srcRel, dstRoot, dstRel, perm, true)
@@ -666,6 +882,25 @@ func copyTreeRecursiveInRoots(ctx context.Context, srcRoot, dstRoot *os.Root, re
 	return syncDirInDBRoot(dstRoot, relDir)
 }
 
+func createExclusiveHotcopyTemp(root *os.Root, dstRel string, perm os.FileMode) (*os.File, string, error) {
+	for range 16 {
+		id, uErr := generateUUID()
+		if uErr != nil {
+			return nil, "", uErr
+		}
+		tmpRel := dstRel + ".hc-" + id + ".tmp"
+		f, err := root.OpenFile(tmpRel, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", fmt.Errorf("create %s: %w", tmpRel, err)
+		}
+		return f, tmpRel, nil
+	}
+	return nil, "", svn.NewError(svn.ErrFSCorrupt, "exhausted hotcopy staging names for "+dstRel)
+}
+
 func copyRegularInRoots(
 	ctx context.Context,
 	srcRoot *os.Root,
@@ -683,24 +918,23 @@ func copyRegularInRoots(
 		return nil
 	}
 	if lErr != nil {
-		return fmt.Errorf("stat %s: %w", srcRel, lErr)
+		return lErr //nolint:wrapcheck // caller inspects os.ErrNotExist for concurrent pack retry
 	}
 	if srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.Mode().IsRegular() {
 		return svn.NewError(svn.ErrFSCorrupt, srcRel+" is not a regular file")
 	}
 	srcF, err := openNoFollowInRoot(srcRoot, srcRel, openRevFileFlags)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", srcRel, err)
+		return err
 	}
 	defer func() { _ = closeReaderPreservingProcessLocks(srcF) }()
 
-	tmpRel := dstRel + ".hotcopy.tmp"
 	if prevInfo, pErr := dstRoot.Lstat(dstRel); pErr == nil && prevInfo.Mode().IsRegular() {
 		_, _ = setWindowsReadOnlyInRoot(dstRoot, dstRel, prevInfo, false)
 	}
-	dstF, err := dstRoot.OpenFile(tmpRel, os.O_RDWR|os.O_CREATE|os.O_TRUNC, txnFileMode)
+	dstF, tmpRel, err := createExclusiveHotcopyTemp(dstRoot, dstRel, txnFileMode)
 	if err != nil {
-		return fmt.Errorf("create %s: %w", tmpRel, err)
+		return err
 	}
 	buf := make([]byte, hotcopyBufBytes)
 	_, copyErr := copyWithCtx(ctx, dstF, srcF, buf)
@@ -723,7 +957,7 @@ func copyRegularInRoots(
 		_ = dstRoot.Remove(tmpRel)
 		return fmt.Errorf("publish %s: %w", dstRel, err)
 	}
-	return nil
+	return syncDirInDBRoot(dstRoot, filepath.Dir(dstRel))
 }
 
 func copyWithCtx(ctx context.Context, dst io.Writer, src io.Reader, buf []byte) (int64, error) {
@@ -750,28 +984,26 @@ func copyWithCtx(ctx context.Context, dst io.Writer, src io.Reader, buf []byte) 
 }
 
 func writeSyncedFileInRoot(root *os.Root, rel string, data []byte, perm os.FileMode) error {
-	f, err := root.OpenFile(rel, os.O_RDWR|os.O_CREATE|os.O_TRUNC, perm)
-	if err != nil {
-		return fmt.Errorf("create %s: %w", rel, err)
-	}
-	if _, err = f.Write(data); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("write %s: %w", rel, err)
-	}
-	if err = syncFile(f); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("sync %s: %w", rel, err)
-	}
-	if err = f.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", rel, err)
-	}
-	return nil
+	return writeAtomicSyncedInRoot(root, rel, data, perm)
 }
 
 func writeAtomicSyncedInRoot(root *os.Root, rel string, data []byte, perm os.FileMode) error {
-	tmpRel := rel + ".hotcopy.tmp"
-	if err := writeSyncedFileInRoot(root, tmpRel, data, perm); err != nil {
+	f, tmpRel, err := createExclusiveHotcopyTemp(root, rel, perm)
+	if err != nil {
 		return err
+	}
+	_, wErr := f.Write(data)
+	if wErr == nil {
+		wErr = syncFile(f)
+	}
+	cErr := f.Close()
+	if wErr != nil {
+		_ = root.Remove(tmpRel)
+		return fmt.Errorf("write %s: %w", tmpRel, wErr)
+	}
+	if cErr != nil {
+		_ = root.Remove(tmpRel)
+		return fmt.Errorf("close %s: %w", tmpRel, cErr)
 	}
 	if prevInfo, pErr := root.Lstat(rel); pErr == nil && prevInfo.Mode().IsRegular() {
 		_, _ = setWindowsReadOnlyInRoot(root, rel, prevInfo, false)
@@ -783,20 +1015,17 @@ func writeAtomicSyncedInRoot(root *os.Root, rel string, data []byte, perm os.Fil
 	return syncDirInDBRoot(root, filepath.Dir(rel))
 }
 
-func (filesystem *FS) copyHotcopyRepCache(ctx context.Context, dstAbs string, youngest svn.Revnum) error {
+func (filesystem *FS) copyHotcopyRepCache(ctx context.Context, dstAbs string, startRev, youngest svn.Revnum) error {
+	if startRev > youngest {
+		return nil
+	}
 	exists, err := filesystem.repCachePresentOnDisk()
 	if err != nil || !exists {
 		return err
 	}
-	if _, dErr := resolveRepCacheDriver(filesystem.repCacheDriver); dErr != nil {
+	if !hasRegisteredRepCacheDriver(filesystem.repCacheDriver) {
 		return nil
 	}
-	rows, closeSrc, err := filesystem.queryRepCacheRangeRows(ctx, 0, youngest)
-	if err != nil {
-		return err
-	}
-	defer closeSrc()
-
 	dstFS := &FS{
 		path:           dstAbs,
 		format:         filesystem.format,
@@ -810,13 +1039,19 @@ func (filesystem *FS) copyHotcopyRepCache(ctx context.Context, dstAbs string, yo
 	if err = dstFS.openRepCache(ctx); err != nil {
 		return err
 	}
+	return filesystem.walkRepCacheRangeBatches(ctx, startRev, youngest, func(batch []verifiedRepCacheEntry) error {
+		return insertHotcopyRepCacheBatch(ctx, dstFS, batch)
+	})
+}
+
+func insertHotcopyRepCacheBatch(ctx context.Context, dstFS *FS, batch []verifiedRepCacheEntry) error {
 	sqlTx, err := dstFS.cache.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin destination rep-cache transaction: %w", err)
 	}
 	stmt := sqlTx.StmtContext(ctx, dstFS.cacheInsert)
 	defer func() { _ = stmt.Close() }()
-	for _, row := range rows {
+	for _, row := range batch {
 		if err = ctx.Err(); err != nil {
 			_ = sqlTx.Rollback()
 			return err

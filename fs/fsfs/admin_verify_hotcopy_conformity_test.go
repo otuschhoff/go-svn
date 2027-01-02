@@ -139,6 +139,14 @@ func TestPhysicalVerifyAndVerifyWithOptionsDeepCorruptionChecks(t *testing.T) {
 	fs8 := seedAdminTestRepo(ctx, t, repo8Dir, 8)
 	t.Cleanup(func() { testutil.Close(t, fs8) })
 
+	var nilCtx context.Context
+	if err := fs8.VerifyWithOptions(nilCtx, 0, 1, fs.VerifyOptions{
+		MetadataOnly: true,
+		Notify:       func(_ svn.Revnum) error { return nil },
+	}); err != nil {
+		t.Fatalf("VerifyWithOptions(nilCtx, MetadataOnly+Notify): %v", err)
+	}
+
 	var notified []svn.Revnum
 	if err := fs8.VerifyWithOptions(ctx, 0, 3, fs.VerifyOptions{
 		Notify: func(rev svn.Revnum) error {
@@ -249,6 +257,27 @@ func TestListAndPurgeTransactionsConformity(t *testing.T) {
 	if _, err := symFS.ListTransactions(ctx); !errors.Is(err, svn.ErrFSCorrupt) {
 		t.Fatalf("ListTransactions(symlinked .txn) = %v, want ErrFSCorrupt", err)
 	}
+
+	// Incomplete/crashed transaction directory (missing node.0.0/props/next-ids)
+	// is still listed by ListTransactions and cleanly removed by PurgeTransactions.
+	crashedTxnDir := filepath.Join(symRepo, "db", "transactions", "3-z.txn")
+	_ = os.Remove(filepath.Join(symRepo, "db", "transactions", "0-9.txn"))
+	if err := os.MkdirAll(crashedTxnDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(crashedTxnDir): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(symRepo, "db", "txn-protorevs", "3-z.rev"), []byte("partial"), 0o600); err != nil {
+		t.Fatalf("WriteFile(3-z.rev): %v", err)
+	}
+	crashedList, err := symFS.ListTransactions(ctx)
+	if err != nil || !slices.Equal(crashedList, []string{"3-z"}) {
+		t.Fatalf("ListTransactions(crashed) = (%v, %v), want [3-z]", crashedList, err)
+	}
+	if err = symFS.PurgeTransactions(ctx, crashedList); err != nil {
+		t.Fatalf("PurgeTransactions(crashed): %v", err)
+	}
+	if afterCrashed, lErr := symFS.ListTransactions(ctx); lErr != nil || len(afterCrashed) != 0 {
+		t.Fatalf("ListTransactions after crashed purge = (%v, %v), want empty", afterCrashed, lErr)
+	}
 }
 
 func TestHotcopyFreshIncrementalLocksAndSVNAdminInterop(t *testing.T) {
@@ -287,7 +316,12 @@ func TestHotcopyFreshIncrementalLocksAndSVNAdminInterop(t *testing.T) {
 		t.Fatalf("Hotcopy(existing non-incremental) = %v, want ErrExist", err)
 	}
 
-	// Commit 2 more revisions in srcFS and run incremental hotcopy -> dstDir advances to r5!
+	// Edit revprop on an already-hotcopied revision (r1) AND commit 2 new
+	// revisions in srcFS; incremental Hotcopy must refresh r1's revprop and
+	// advance dstDir to r5.
+	if err = srcFS.ChangeRevisionProp(ctx, 1, "svn:log", []byte("updated-r1-log"), nil, true); err != nil {
+		t.Fatalf("ChangeRevisionProp(r1): %v", err)
+	}
 	for i := range 2 {
 		base, _ := srcFS.YoungestRevision(ctx)
 		tx, bErr := srcFS.BeginTxn(ctx, base)
@@ -326,6 +360,10 @@ func TestHotcopyFreshIncrementalLocksAndSVNAdminInterop(t *testing.T) {
 	locks, err := dstFS.GetLocks(ctx, "/src", svn.DepthInfinity)
 	if err != nil || locks["/src/file-0.txt"] == nil || locks["/src/file-0.txt"].Owner != "alice" {
 		t.Fatalf("dstFS.GetLocks = (%v, %v), want alice lock on /src/file-0.txt", locks, err)
+	}
+	r1Props, err := dstFS.RevisionProps(ctx, 1)
+	if err != nil || string(r1Props["svn:log"]) != "updated-r1-log" {
+		t.Fatalf("dstFS.RevisionProps(1) = (%q, %v), want updated-r1-log", r1Props["svn:log"], err)
 	}
 
 	if _, lookErr := exec.LookPath("svnadmin"); lookErr == nil {

@@ -47,8 +47,10 @@ type HotcopyOptions struct {
 }
 
 // Hotcopier is implemented by filesystems that support live snapshot copying
-// of a repository to dstPath without blocking concurrent readers or writers
-// beyond normal atomic metadata snapshots (matching svnadmin hotcopy).
+// of the repository filesystem layer (db/ and top-level format, matching
+// Apache Subversion's svn_fs_hotcopy3; repository-level hooks/ and conf/
+// belong to the repos wrapper layer) to dstPath without blocking concurrent
+// readers or writers beyond normal atomic metadata snapshots.
 type Hotcopier interface {
 	Hotcopy(ctx context.Context, dstPath string, opts HotcopyOptions) error
 }

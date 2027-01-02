@@ -59,13 +59,22 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 }
 
 func (filesystem *FS) verifyPhysicalRange(ctx context.Context, start, end svn.Revnum) error {
+	uncached, err := OpenWithOptions(ctx, filesystem.path, OpenOptions{
+		Cache:          NewCache(CacheConfig{}),
+		RepCacheDriver: filesystem.repCacheDriver,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = uncached.Close() }()
+
 	for rev := start; rev <= end; rev++ {
-		if err := ctx.Err(); err != nil {
+		if err = ctx.Err(); err != nil {
 			return err
 		}
-		file, _, err := filesystem.openRevisionData(ctx, rev)
-		if err != nil {
-			return err
+		file, _, openErr := uncached.openRevisionData(ctx, rev)
+		if openErr != nil {
+			return openErr
 		}
 		_, _, tErr := file.physicalTrailer(ctx)
 		if closeErr := file.close(); closeErr != nil && tErr == nil {

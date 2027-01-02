@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+const repCacheBatchLimit = 512
 
 var _ fs.FullVerifier = (*FS)(nil)
 
@@ -26,13 +29,13 @@ var _ fs.FullVerifier = (*FS)(nil)
 // revision, full representation delta-chain/MD5/SHA-1 streams, and (unless
 // opts.SkipRepCache is set) db/rep-cache.db entries in start..end.
 func (filesystem *FS) VerifyWithOptions(ctx context.Context, start, end svn.Revnum, opts fs.VerifyOptions) error {
+	ctx = nonNilContext(ctx)
 	if err := filesystem.Verify(ctx, start, end); err != nil {
 		return err
 	}
 	if opts.MetadataOnly {
 		return emitVerifyRangeNotify(ctx, start, end, opts.Notify)
 	}
-	ctx = nonNilContext(ctx)
 	uncached, err := OpenWithOptions(ctx, filesystem.path, OpenOptions{
 		Cache:          NewCache(CacheConfig{}),
 		RepCacheDriver: filesystem.repCacheDriver,
@@ -139,19 +142,39 @@ func (filesystem *FS) verifyModifiedSubtree(
 		return err
 	}
 	for name, entry := range entries {
+		childNode, nErr := verifyImmediateDirChild(ctx, rRoot.filesystem, curPath, name, entry, targetRev)
+		if nErr != nil {
+			return nErr
+		}
 		if entry.id.Revision != targetRev {
 			continue
 		}
 		childPath := path.Join(curPath, name)
-		childNode, nErr := rRoot.filesystem.readNode(ctx, entry.id)
-		if nErr != nil {
-			return nErr
-		}
 		if err = filesystem.verifyModifiedSubtree(ctx, rRoot, childPath, childNode, targetRev, depth+1); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func verifyImmediateDirChild(
+	ctx context.Context,
+	fsys *FS,
+	parentPath, name string,
+	entry directoryEntry,
+	targetRev svn.Revnum,
+) (NodeRevision, error) {
+	if !entry.id.Revision.IsValid() || entry.id.Revision > targetRev {
+		return NodeRevision{}, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("directory %s entry %q references invalid revision %d", parentPath, name, entry.id.Revision))
+	}
+	childNode, err := fsys.readNode(ctx, entry.id)
+	if err != nil {
+		return NodeRevision{}, err
+	}
+	if childNode.Kind != entry.kind {
+		return NodeRevision{}, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("directory %s entry %q kind mismatch", parentPath, name))
+	}
+	return childNode, nil
 }
 
 func (filesystem *FS) repCachePresentOnDisk() (bool, error) {
@@ -173,28 +196,57 @@ func (filesystem *FS) repCachePresentOnDisk() (bool, error) {
 }
 
 func (filesystem *FS) verifyRepCacheRange(ctx context.Context, start, end, youngest svn.Revnum) error {
+	return filesystem.walkRepCacheRangeBatches(ctx, start, end, func(batch []verifiedRepCacheEntry) error {
+		for _, entry := range batch {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := filesystem.verifyOneRepCacheEntry(ctx, entry, youngest); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func hasRegisteredRepCacheDriver(driverName string) bool {
+	_, err := resolveRepCacheDriver(driverName)
+	return err == nil
+}
+
+func (filesystem *FS) walkRepCacheRangeBatches(
+	ctx context.Context,
+	start, end svn.Revnum,
+	fn func([]verifiedRepCacheEntry) error,
+) error {
 	exists, err := filesystem.repCachePresentOnDisk()
 	if err != nil || !exists {
 		return err
 	}
-	if _, dErr := resolveRepCacheDriver(filesystem.repCacheDriver); dErr != nil {
+	if !hasRegisteredRepCacheDriver(filesystem.repCacheDriver) {
 		// Built with -tags gosvn_no_modernc without custom driver: skip SQLite walk.
 		return nil
 	}
-	rows, closeDB, err := filesystem.queryRepCacheRangeRows(ctx, start, end)
-	if err != nil {
-		return err
-	}
-	defer closeDB()
-	for _, entry := range rows {
+	var afterHash string
+	for {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		if err = filesystem.verifyOneRepCacheEntry(ctx, entry, youngest); err != nil {
+		batch, err := filesystem.queryRepCacheBatch(ctx, start, end, afterHash, repCacheBatchLimit)
+		if err != nil {
 			return err
 		}
+		if len(batch) == 0 {
+			return nil
+		}
+		if err = fn(batch); err != nil {
+			return err
+		}
+		if len(batch) < repCacheBatchLimit {
+			return nil
+		}
+		afterHash = batch[len(batch)-1].hash
 	}
-	return nil
 }
 
 type verifiedRepCacheEntry struct {
@@ -227,47 +279,43 @@ func scanVerifiedRepCacheRows(sqlRows *sql.Rows) ([]verifiedRepCacheEntry, error
 	return out, nil
 }
 
-func (filesystem *FS) queryRepCacheRangeRows(ctx context.Context, start, end svn.Revnum) ([]verifiedRepCacheEntry, func(), error) {
+func (filesystem *FS) queryRepCacheBatch(ctx context.Context, start, end svn.Revnum, afterHash string, limit int) ([]verifiedRepCacheEntry, error) {
 	filesystem.cacheMu.Lock()
 	if err := filesystem.openRepCache(ctx); err != nil {
 		filesystem.cacheMu.Unlock()
-		return nil, func() {}, svn.Wrap(svn.ErrFSCorrupt, "open rep-cache.db for verification: "+err.Error(), err)
+		return nil, svn.Wrap(svn.ErrFSCorrupt, "open rep-cache.db: "+err.Error(), err)
 	}
 	sqlRows, qErr := filesystem.cache.QueryContext(
 		ctx,
-		`SELECT hash, revision, offset, size, expanded_size FROM rep_cache WHERE revision >= ? AND revision <= ?`,
+		`SELECT hash, revision, offset, size, expanded_size FROM rep_cache WHERE revision >= ? AND revision <= ? AND hash > ? ORDER BY hash ASC LIMIT ?`,
 		int64(start),
 		int64(end),
+		afterHash,
+		limit,
 	)
 	if qErr != nil {
-		_ = filesystem.closeRepCache()
-		filesystem.cacheMu.Unlock()
-		if errors.Is(qErr, context.Canceled) {
-			return nil, func() {}, context.Canceled
-		}
-		if errors.Is(qErr, context.DeadlineExceeded) {
-			return nil, func() {}, context.DeadlineExceeded
-		}
-		return nil, func() {}, svn.Wrap(svn.ErrFSCorrupt, "query rep-cache.db: "+qErr.Error(), qErr)
-	}
-	out, scanErr := scanVerifiedRepCacheRows(sqlRows)
-	closeFn := func() {
-		filesystem.cacheMu.Lock()
 		if !filesystem.keepRepCacheOpen {
 			_ = filesystem.closeRepCache()
 		}
 		filesystem.cacheMu.Unlock()
+		if errors.Is(qErr, context.Canceled) {
+			return nil, context.Canceled
+		}
+		if errors.Is(qErr, context.DeadlineExceeded) {
+			return nil, context.DeadlineExceeded
+		}
+		return nil, svn.Wrap(svn.ErrFSCorrupt, "query rep-cache.db: "+qErr.Error(), qErr)
+	}
+	out, scanErr := scanVerifiedRepCacheRows(sqlRows)
+	if !filesystem.keepRepCacheOpen {
+		_ = filesystem.closeRepCache()
 	}
 	filesystem.cacheMu.Unlock()
-	if scanErr != nil {
-		closeFn()
-		return nil, func() {}, scanErr
-	}
-	return out, closeFn, nil
+	return out, scanErr
 }
 
 func (filesystem *FS) verifyOneRepCacheEntry(ctx context.Context, e verifiedRepCacheEntry, youngest svn.Revnum) error {
-	if !validLowerHexDigest(e.hash, sha1.Size) {
+	if !validLowerHexDigest(e.hash, sha1.Size) || isAllZeroDigest(e.hash) {
 		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("malformed SHA-1 hash %q in rep-cache.db", e.hash))
 	}
 	if !e.revision.IsValid() || e.revision > youngest {
@@ -294,7 +342,8 @@ func (filesystem *FS) verifyOneRepCacheEntry(ctx context.Context, e verifiedRepC
 		}
 		return svn.Wrap(svn.ErrFSCorrupt, fmt.Sprintf("verify rep-cache entry %s (r%d): %v", e.hash, e.revision, err), err)
 	}
-	n, copyErr := io.Copy(io.Discard, stream)
+	h := sha1.New()
+	n, copyErr := io.Copy(h, stream)
 	stream.close()
 	if copyErr != nil {
 		if errors.Is(copyErr, context.Canceled) || errors.Is(copyErr, context.DeadlineExceeded) {
@@ -302,8 +351,11 @@ func (filesystem *FS) verifyOneRepCacheEntry(ctx context.Context, e verifiedRepC
 		}
 		return svn.Wrap(svn.ErrFSCorrupt, fmt.Sprintf("verify rep-cache stream %s: %v", e.hash, copyErr), copyErr)
 	}
-	if n != expSz {
-		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("rep-cache entry %s expanded to %d bytes, want %d", e.hash, n, expSz))
+	var sumBuf [sha1.Size * 2]byte
+	sum := h.Sum(nil)
+	hex.Encode(sumBuf[:], sum)
+	if n != expSz || string(sumBuf[:]) != e.hash {
+		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("rep-cache entry %s content mismatch (got %d bytes, sha1 %s)", e.hash, n, sumBuf))
 	}
 	return nil
 }
