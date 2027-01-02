@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -368,5 +369,37 @@ func TestPackRevpropChunkSplittingCancellationAndNotifyAbort(t *testing.T) {
 	}
 	if pErr := badIdxFS.Pack(ctx, nil); !errors.Is(pErr, svn.ErrFSCorrupt) {
 		t.Fatalf("Pack(corrupt loose index MD5) = %v, want ErrFSCorrupt", pErr)
+	}
+
+	verifyPrivateShardPermPreservation(ctx, t)
+}
+
+func verifyPrivateShardPermPreservation(ctx context.Context, t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	privDir := filepath.Join(t.TempDir(), "pack-private-perms")
+	privFS, cErr := Create(ctx, privDir, CreateOptions{Format: 8, ShardSize: 2})
+	if cErr != nil {
+		t.Fatalf("Create(privFS): %v", cErr)
+	}
+	t.Cleanup(func() { testutil.Close(t, privFS) })
+	commitSampleRevisions(ctx, t, privFS, 2, 32)
+	_ = os.Chmod(filepath.Join(privDir, "db", "revs", "0"), 0o700)
+	_ = os.Chmod(filepath.Join(privDir, "db", "revs", "0", "0"), 0o400)
+	_ = os.Chmod(filepath.Join(privDir, "db", "revs", "0", "1"), 0o400)
+	_ = os.Chmod(filepath.Join(privDir, "db", "revprops", "0"), 0o700)
+	_ = os.Chmod(filepath.Join(privDir, "db", "revprops", "0", "1"), 0o600)
+	if pErr := privFS.Pack(ctx, nil); pErr != nil {
+		t.Fatalf("Pack(private perms): %v", pErr)
+	}
+	packStat, sErr := os.Stat(filepath.Join(privDir, "db", "revs", "0.pack", "pack"))
+	if sErr != nil || packStat.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("0.pack/pack mode = (%v, %v), want no group/other bits", packStat.Mode().Perm(), sErr)
+	}
+	rpStat, sErr := os.Stat(filepath.Join(privDir, "db", "revprops", "0.pack", "1.0"))
+	if sErr != nil || rpStat.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("revprops/0.pack/1.0 mode = (%v, %v), want no group/other bits", rpStat.Mode().Perm(), sErr)
 	}
 }

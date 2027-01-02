@@ -166,12 +166,34 @@ func (filesystem *FS) publishPackedShardUnderWriteLock(
 	})
 }
 
-func resetPackDirInRoot(dbRoot *os.Root, packDirRel string) error {
+func resolveSourcePackModesInRoot(dbRoot *os.Root, srcShardRel, sampleFileRel string, readOnlyFile bool) (os.FileMode, os.FileMode) {
+	dirMode := os.FileMode(packWritableDirMode)
+	if dInfo, err := dbRoot.Lstat(srcShardRel); err == nil && dInfo.IsDir() {
+		dirMode = dInfo.Mode() & (os.ModePerm | os.ModeSetgid)
+	}
+	fileMode := os.FileMode(txnFileMode)
+	if readOnlyFile {
+		fileMode = packFileMode
+	}
+	if fInfo, err := dbRoot.Lstat(sampleFileRel); err == nil && fInfo.Mode().IsRegular() {
+		fileMode = fInfo.Mode().Perm()
+		if readOnlyFile {
+			fileMode &^= 0o222
+		}
+	}
+	return dirMode, fileMode
+}
+
+func resetPackDirInRoot(dbRoot *os.Root, packDirRel string, dirMode os.FileMode) error {
 	if err := removeAllInRoot(dbRoot, packDirRel); err != nil {
 		return fmt.Errorf("clean stale %s: %w", packDirRel, err)
 	}
-	if err := dbRoot.MkdirAll(packDirRel, packWritableDirMode); err != nil {
+	stageDirMode := (dirMode & os.ModePerm) | 0o700
+	if err := dbRoot.MkdirAll(packDirRel, stageDirMode); err != nil {
 		return fmt.Errorf("create %s: %w", packDirRel, err)
+	}
+	if dirMode != stageDirMode {
+		_ = dbRoot.Chmod(packDirRel, dirMode|0o700)
 	}
 	return nil
 }
@@ -229,12 +251,17 @@ func (filesystem *FS) stageRevisionPackShard(
 	firstRev svn.Revnum,
 	shardSize int64,
 ) error {
-	packDirRel := filepath.Join("revs", strconv.FormatInt(shard, 10)+".pack")
-	if err := resetPackDirInRoot(dbRoot, packDirRel); err != nil {
+	shardStr := strconv.FormatInt(shard, 10)
+	srcShardRel := filepath.Join("revs", shardStr)
+	sampleRel := formatRevisionRelPath(shard, firstRev, true, false)
+	dirMode, fileMode := resolveSourcePackModesInRoot(dbRoot, srcShardRel, sampleRel, true)
+
+	packDirRel := filepath.Join("revs", shardStr+".pack")
+	if err := resetPackDirInRoot(dbRoot, packDirRel, dirMode); err != nil {
 		return err
 	}
 	packFileRel := filepath.Join(packDirRel, "pack")
-	packFile, err := dbRoot.OpenFile(packFileRel, os.O_RDWR|os.O_CREATE|os.O_TRUNC, txnFileMode)
+	packFile, err := dbRoot.OpenFile(packFileRel, os.O_RDWR|os.O_CREATE|os.O_TRUNC, fileMode|0o200)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", packFileRel, err)
 	}
@@ -246,7 +273,7 @@ func (filesystem *FS) stageRevisionPackShard(
 		}
 	}()
 	if filesystem.format.Addressing == AddressingPhysical {
-		if err = filesystem.writePhysicalRevisionPack(ctx, dbRoot, packDirRel, packFile, shard, firstRev, shardSize); err != nil {
+		if err = filesystem.writePhysicalRevisionPack(ctx, dbRoot, packDirRel, packFile, shard, firstRev, shardSize, fileMode); err != nil {
 			return err
 		}
 	} else {
@@ -257,11 +284,16 @@ func (filesystem *FS) stageRevisionPackShard(
 	if err = syncFile(packFile); err != nil {
 		return fmt.Errorf("sync %s: %w", packFileRel, err)
 	}
-	_ = packFile.Chmod(packFileMode)
+	if err = packFile.Chmod(fileMode); err != nil {
+		return fmt.Errorf("chmod %s: %w", packFileRel, err)
+	}
 	if err = packFile.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", packFileRel, err)
 	}
 	packOK = true
+	if dirMode&0o700 != 0o700 {
+		_ = dbRoot.Chmod(packDirRel, dirMode)
+	}
 	if err = syncDirInDBRoot(dbRoot, packDirRel); err != nil {
 		return err
 	}
@@ -312,6 +344,7 @@ func (filesystem *FS) writePhysicalRevisionPack(
 	shard int64,
 	firstRev svn.Revnum,
 	shardSize int64,
+	fileMode os.FileMode,
 ) error {
 	copyBuf := make([]byte, packCopyBufBytes)
 	var manifestBuf bytes.Buffer
@@ -346,11 +379,11 @@ func (filesystem *FS) writePhysicalRevisionPack(
 		packOffset += revSize
 	}
 	manifestRel := filepath.Join(packDirRel, "manifest")
-	return writeAndSyncReadOnlyInRoot(dbRoot, manifestRel, manifestBuf.Bytes())
+	return writeAndSyncModeInRoot(dbRoot, manifestRel, manifestBuf.Bytes(), fileMode)
 }
 
-func writeAndSyncReadOnlyInRoot(dbRoot *os.Root, rel string, data []byte) error {
-	f, err := dbRoot.OpenFile(rel, os.O_RDWR|os.O_CREATE|os.O_TRUNC, txnFileMode)
+func writeAndSyncModeInRoot(dbRoot *os.Root, rel string, data []byte, fileMode os.FileMode) error {
+	f, err := dbRoot.OpenFile(rel, os.O_RDWR|os.O_CREATE|os.O_TRUNC, fileMode|0o200)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", rel, err)
 	}
@@ -362,7 +395,10 @@ func writeAndSyncReadOnlyInRoot(dbRoot *os.Root, rel string, data []byte) error 
 		_ = f.Close()
 		return fmt.Errorf("sync %s: %w", rel, err)
 	}
-	_ = f.Chmod(packFileMode)
+	if err = f.Chmod(fileMode); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("chmod %s: %w", rel, err)
+	}
 	if err = f.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", rel, err)
 	}
@@ -497,6 +533,9 @@ func appendEncodedMultiRevL2P(dst *bytes.Buffer, firstRev svn.Revnum, perRevLocs
 	return md5.Sum(dst.Bytes()[beforeLen:]), nil
 }
 
+// writeLogicalRevisionPack copies each loose revision's item payload and merges
+// per-revision L2P and P2L indexes in memory for standard FSFS shard sizes
+// (defaultShardSize = 1000, matching commitBuilder's in-memory index assembly).
 func (filesystem *FS) writeLogicalRevisionPack(
 	ctx context.Context,
 	packFile *os.File,
@@ -563,6 +602,7 @@ func flushRevpropPackChunkInRoot(
 	chunkStart int64,
 	chunk [][]byte,
 	compress bool,
+	fileMode os.FileMode,
 	manifest *bytes.Buffer,
 ) error {
 	packName := strconv.FormatInt(chunkStart, 10) + ".0"
@@ -570,7 +610,7 @@ func flushRevpropPackChunkInRoot(
 	if err != nil {
 		return err
 	}
-	if err = writeAndSyncReadOnlyInRoot(dbRoot, filepath.Join(packDirRel, packName), encoded); err != nil {
+	if err = writeAndSyncModeInRoot(dbRoot, filepath.Join(packDirRel, packName), encoded, fileMode); err != nil {
 		return err
 	}
 	for range len(chunk) {
@@ -594,23 +634,43 @@ func (filesystem *FS) packRevpropShardInRoot(
 		startRev = 1
 		count = shardSize - 1
 	}
-	packDirRel := filepath.Join("revprops", strconv.FormatInt(shard, 10)+".pack")
-	if err := resetPackDirInRoot(dbRoot, packDirRel); err != nil {
+	shardStr := strconv.FormatInt(shard, 10)
+	srcShardRel := filepath.Join("revprops", shardStr)
+	sampleRel := filepath.Join(srcShardRel, strconv.FormatInt(int64(startRev), 10))
+	dirMode, fileMode := resolveSourcePackModesInRoot(dbRoot, srcShardRel, sampleRel, false)
+
+	packDirRel := filepath.Join("revprops", shardStr+".pack")
+	if err := resetPackDirInRoot(dbRoot, packDirRel, dirMode); err != nil {
 		return err
 	}
-	manifestBytes, err := filesystem.streamRevpropPackChunksInRoot(ctx, dbRoot, packDirRel, shard, startRev, count)
+	manifestBytes, err := filesystem.streamRevpropPackChunksInRoot(ctx, dbRoot, packDirRel, shard, startRev, count, fileMode)
 	if err != nil {
 		_ = removeAllInRoot(dbRoot, packDirRel)
 		return err
 	}
-	if err = writeAndSyncReadOnlyInRoot(dbRoot, filepath.Join(packDirRel, "manifest"), manifestBytes); err != nil {
+	if err = writeAndSyncModeInRoot(dbRoot, filepath.Join(packDirRel, "manifest"), manifestBytes, fileMode); err != nil {
 		_ = removeAllInRoot(dbRoot, packDirRel)
 		return err
+	}
+	if dirMode&0o700 != 0o700 {
+		_ = dbRoot.Chmod(packDirRel, dirMode)
 	}
 	if err = syncDirInDBRoot(dbRoot, packDirRel); err != nil {
 		return err
 	}
 	return syncDirInDBRoot(dbRoot, "revprops")
+}
+
+func revpropEntryCost(raw []byte) int64 {
+	return decimalDigits(len(raw)) + 1 + int64(len(raw))
+}
+
+func totalRevpropChunkBytes(chunkStart int64, count int, entriesBytes int64) int64 {
+	header := decimalDigitsInt64(chunkStart) + 1 + decimalDigits(count) + 2
+	if entriesBytes > math.MaxInt64-header {
+		return math.MaxInt64
+	}
+	return header + entriesBytes
 }
 
 func (filesystem *FS) streamRevpropPackChunksInRoot(
@@ -620,14 +680,16 @@ func (filesystem *FS) streamRevpropPackChunksInRoot(
 	shard int64,
 	startRev svn.Revnum,
 	count int64,
+	fileMode os.FileMode,
 ) ([]byte, error) {
 	effectiveLimit := min(max(filesystem.config.RevPropPackSize, 1), int64(maxPackedRevpropBytes))
 	compress := filesystem.config.CompressPackedRevProps
 	shardStr := strconv.FormatInt(shard, 10)
 	var (
-		manifest   bytes.Buffer
-		chunk      [][]byte
-		chunkStart = int64(startRev)
+		manifest     bytes.Buffer
+		chunk        [][]byte
+		entriesBytes int64
+		chunkStart   = int64(startRev)
 	)
 	for i := range count {
 		if err := ctx.Err(); err != nil {
@@ -639,18 +701,21 @@ func (filesystem *FS) streamRevpropPackChunksInRoot(
 		if err != nil {
 			return nil, err
 		}
-		if len(chunk) > 0 && exactRevpropPackBytes(chunkStart, append(chunk, raw)) > effectiveLimit {
-			if err = flushRevpropPackChunkInRoot(dbRoot, packDirRel, chunkStart, chunk, compress, &manifest); err != nil {
+		cost := revpropEntryCost(raw)
+		if len(chunk) > 0 && (cost > math.MaxInt64-entriesBytes || totalRevpropChunkBytes(chunkStart, len(chunk)+1, entriesBytes+cost) > effectiveLimit) {
+			if err = flushRevpropPackChunkInRoot(dbRoot, packDirRel, chunkStart, chunk, compress, fileMode, &manifest); err != nil {
 				return nil, err
 			}
 			clear(chunk)
 			chunk = chunk[:0]
+			entriesBytes = 0
 			chunkStart = int64(rev)
 		}
 		chunk = append(chunk, raw)
+		entriesBytes += cost
 	}
 	if len(chunk) > 0 {
-		if err := flushRevpropPackChunkInRoot(dbRoot, packDirRel, chunkStart, chunk, compress, &manifest); err != nil {
+		if err := flushRevpropPackChunkInRoot(dbRoot, packDirRel, chunkStart, chunk, compress, fileMode, &manifest); err != nil {
 			return nil, err
 		}
 	}
