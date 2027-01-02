@@ -199,24 +199,28 @@ func (c *repCacheConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	return conn, nil
 }
 
+func lstatRegularCurrentPerm(root *os.Root) (os.FileMode, error) {
+	current, err := root.Lstat("current")
+	if err != nil {
+		return 0, fmt.Errorf("stat current: %w", err)
+	}
+	if current.Mode()&os.ModeSymlink != 0 || !current.Mode().IsRegular() {
+		return 0, svn.NewError(svn.ErrFSCorrupt, "db/current is not a regular file")
+	}
+	return current.Mode().Perm(), nil
+}
+
 func readCurrentPermFromRoots(dir string, sameDir bool, targetRoot *os.Root) (os.FileMode, error) {
 	if sameDir {
-		current, err := targetRoot.Stat("current")
-		if err != nil {
-			return 0, fmt.Errorf("stat current: %w", err)
-		}
-		return current.Mode().Perm(), nil
+		return lstatRegularCurrentPerm(targetRoot)
 	}
 	dbRoot, err := os.OpenRoot(dir)
 	if err != nil {
 		return 0, fmt.Errorf("open repository db root: %w", err)
 	}
-	current, statErr := dbRoot.Stat("current")
+	perm, statErr := lstatRegularCurrentPerm(dbRoot)
 	_ = dbRoot.Close()
-	if statErr != nil {
-		return 0, fmt.Errorf("stat current: %w", statErr)
-	}
-	return current.Mode().Perm(), nil
+	return perm, statErr
 }
 
 func ensureRepCacheFile(dir, path string) error {

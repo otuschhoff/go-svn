@@ -574,7 +574,7 @@ func (filesystem *FS) applyLockIndexUpdatesInRoot(done <-chan struct{}, ctxErr f
 }
 
 func lockReferencePermInRoot(dbRoot *os.Root) os.FileMode {
-	if info, statErr := dbRoot.Stat("current"); statErr == nil {
+	if info, statErr := dbRoot.Lstat("current"); statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
 		return info.Mode().Perm()
 	}
 	return txnHashFileMode
@@ -751,9 +751,26 @@ func nextASCIIFieldString(data string) (string, string) {
 	return data[start:i], data[i:]
 }
 
-func parseLockChildrenBytes(raw []byte) []string {
+func canonicalLowerHexString(s string) string {
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'F' {
+			var lower [md5.Size * 2]byte
+			copy(lower[:], s)
+			for j := i; j < len(s); j++ {
+				if lower[j] >= 'A' && lower[j] <= 'F' {
+					lower[j] += 'a' - 'A'
+				}
+			}
+			return string(lower[:len(s)])
+		}
+	}
+	return s
+}
+
+func parseLockChildrenBytes(raw []byte) ([]string, error) {
 	if len(raw) == 0 {
-		return nil
+		return nil, nil
 	}
 	shared := string(raw)
 	// Bound initial slice capacity by valid 33-byte MD5 digest lines and a small
@@ -763,12 +780,15 @@ func parseLockChildrenBytes(raw []byte) []string {
 	for rest := shared; ; {
 		field, after := nextASCIIFieldString(rest)
 		if field == "" {
-			return children
+			return children, nil
+		}
+		if !validHexDigest(field, md5.Size) {
+			return nil, lockError(svn.ErrFSCorrupt, "invalid lock digest")
 		}
 		if children == nil {
 			children = make([]string, 0, initCap)
 		}
-		children = append(children, field)
+		children = append(children, canonicalLowerHexString(field))
 		rest = after
 	}
 }
@@ -812,7 +832,7 @@ func buildUpdatedLockChildren(raw []byte, childDigests []string, add bool) (map[
 			if set == nil {
 				set = make(map[string]struct{}, initCap)
 			}
-			set[field] = struct{}{}
+			set[canonicalLowerHexString(field)] = struct{}{}
 		}
 	}
 	origCount := len(set)
@@ -820,10 +840,11 @@ func buildUpdatedLockChildren(raw []byte, childDigests []string, add bool) (map[
 		set = make(map[string]struct{}, len(childDigests))
 	}
 	for _, d := range childDigests {
+		canon := canonicalLowerHexString(d)
 		if add {
-			set[d] = struct{}{}
+			set[canon] = struct{}{}
 		} else {
-			delete(set, d)
+			delete(set, canon)
 		}
 	}
 	return set, origCount, nil
@@ -963,17 +984,30 @@ func pinLockTempBeforeClose(root *os.Root, tmpRel string, tmp *os.File, tmpInfo 
 	return pin, nil
 }
 
-func prepareLockBackupInRoot(root *os.Root, relPath string) (os.FileInfo, destBackup, error) {
-	dstInfo, statErr := root.Lstat(relPath)
-	if errors.Is(statErr, os.ErrNotExist) {
-		return nil, destBackup{}, nil
+type lockBackup struct {
+	root     *os.Root
+	prevInfo os.FileInfo
+	linkRel  string
+	fallback destBackup
+}
+
+func (b *lockBackup) close() {
+	if b.linkRel != "" && b.root != nil {
+		removeVerifiedLinkInRoot(b.root, b.linkRel, b.prevInfo)
 	}
-	if statErr != nil {
-		return nil, destBackup{}, fmt.Errorf("stat lock file %s: %w", relPath, statErr)
+	b.linkRel = ""
+	b.fallback.close()
+}
+
+func lockBackupTempPrefix(relPath, base string) string {
+	relDir := filepath.Dir(relPath)
+	if relDir == "." || relDir == "" {
+		return base
 	}
-	if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
-		return nil, destBackup{}, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
-	}
+	return filepath.Join(relDir, base)
+}
+
+func prepareLockWindowsBackup(root *os.Root, relPath string, dstInfo os.FileInfo) (os.FileInfo, destBackup, error) {
 	src, err := openNoFollowInRoot(root, relPath, os.O_RDONLY)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, destBackup{}, nil
@@ -985,12 +1019,9 @@ func prepareLockBackupInRoot(root *os.Root, relPath string) (os.FileInfo, destBa
 		return nil, destBackup{}, fmt.Errorf("open lock backup %s: %w", relPath, err)
 	}
 	srcInfo, sErr := src.Stat()
-	if sErr != nil || !srcInfo.Mode().IsRegular() || !os.SameFile(dstInfo, srcInfo) {
+	if sErr != nil || !srcInfo.Mode().IsRegular() || !os.SameFile(dstInfo, srcInfo) || aliasesDBLockFile(root, srcInfo) {
 		_ = src.Close()
 		return nil, destBackup{}, lockError(svn.ErrFSCorrupt, "lock file changed before replacement")
-	}
-	if runtime.GOOS != "windows" {
-		return srcInfo, destBackup{hasPrev: true, perm: srcInfo.Mode().Perm(), prevPin: src}, nil
 	}
 	data, readErr := io.ReadAll(io.LimitReader(src, maxLockFileBytes+1))
 	closeErr := src.Close()
@@ -1006,6 +1037,80 @@ func prepareLockBackupInRoot(root *os.Root, relPath string) (os.FileInfo, destBa
 	return srcInfo, destBackup{hasPrev: true, perm: srcInfo.Mode().Perm(), prevBytes: data}, nil
 }
 
+func prepareLockBackupInRoot(root *os.Root, relPath string) (os.FileInfo, lockBackup, error) {
+	dstInfo, statErr := root.Lstat(relPath)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return nil, lockBackup{}, nil
+	}
+	if statErr != nil {
+		return nil, lockBackup{}, fmt.Errorf("stat lock file %s: %w", relPath, statErr)
+	}
+	if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() || aliasesDBLockFile(root, dstInfo) {
+		return nil, lockBackup{}, lockError(svn.ErrFSCorrupt, "lock file is not a regular file")
+	}
+	if runtime.GOOS == "windows" {
+		srcInfo, fb, err := prepareLockWindowsBackup(root, relPath, dstInfo)
+		return srcInfo, lockBackup{root: root, prevInfo: srcInfo, fallback: fb}, err
+	}
+	// On POSIX, back up the existing lock entry via linkat(..., 0) without
+	// opening or closing any file descriptor, so hard-link aliases (in-repo or
+	// cross-repo) can never release process-owned POSIX F_SETLK locks during
+	// LockBatch, UnlockBatch, or Commit.
+	linkRel, err := linkNamedBackupInRoot(root, relPath, lockBackupTempPrefix(relPath, ".lock-bak-"), dstInfo, "lock file changed before replacement")
+	if err == nil {
+		return dstInfo, lockBackup{root: root, prevInfo: dstInfo, linkRel: linkRel}, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, lockBackup{}, nil
+	}
+	if errors.Is(err, svn.ErrFSCorrupt) {
+		return nil, lockBackup{}, lockError(svn.ErrFSCorrupt, "lock file changed before replacement")
+	}
+	return nil, lockBackup{}, err
+}
+
+func preserveLockBackupErr(root *os.Root, bak *lockBackup, relPath string, cause error) error {
+	preservedPath := filepath.Join(root.Name(), bak.linkRel)
+	bak.linkRel = ""
+	return fmt.Errorf("restore %s (backup preserved at %s): %w", relPath, preservedPath, cause)
+}
+
+func restoreLockLinkBackupInRoot(root *os.Root, relPath string, bak *lockBackup, prevInfo os.FileInfo, corruptMsg string, afterRestoreRename func()) error {
+	if curInfo, err := root.Lstat(relPath); err == nil && curInfo.Mode()&os.ModeSymlink == 0 && curInfo.Mode().IsRegular() && prevInfo != nil && os.SameFile(prevInfo, curInfo) {
+		return nil
+	}
+	bakInfo, err := root.Lstat(bak.linkRel)
+	if err != nil || bakInfo.Mode()&os.ModeSymlink != 0 || !bakInfo.Mode().IsRegular() || prevInfo == nil || !os.SameFile(prevInfo, bakInfo) {
+		return svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	restoreRel, err := linkNamedBackupInRoot(root, bak.linkRel, lockBackupTempPrefix(relPath, ".lock-restore-"), prevInfo, corruptMsg)
+	if err != nil {
+		return preserveLockBackupErr(root, bak, relPath, err)
+	}
+	if cur, cErr := root.Lstat(relPath); cErr == nil && (cur.Mode()&os.ModeSymlink != 0 || cur.IsDir()) {
+		_ = root.Remove(relPath)
+	}
+	if err = renameInDBRootRetry(root, restoreRel, relPath); err != nil {
+		removeVerifiedLinkInRoot(root, restoreRel, prevInfo)
+		return preserveLockBackupErr(root, bak, relPath, err)
+	}
+	if afterRestoreRename != nil {
+		afterRestoreRename()
+	}
+	if err = verifyStagedEntryInRoot(root, relPath, prevInfo, corruptMsg); err != nil {
+		return preserveLockBackupErr(root, bak, relPath, err)
+	}
+	return nil
+}
+
+func restoreLockBackupInRoot(root *os.Root, relPath string, bak *lockBackup, prevInfo os.FileInfo, corruptMsg string) error {
+	defer bak.close()
+	if bak.linkRel != "" {
+		return restoreLockLinkBackupInRoot(root, relPath, bak, prevInfo, corruptMsg, nil)
+	}
+	return restorePinnedBackupInRoot(root, relPath, &bak.fallback, prevInfo, corruptMsg)
+}
+
 type lockPublishState struct {
 	tmpRel      string
 	relPath     string
@@ -1013,7 +1118,7 @@ type lockPublishState struct {
 	tmpInfo     os.FileInfo
 	perm        os.FileMode
 	prevInfo    os.FileInfo
-	bak         destBackup
+	bak         lockBackup
 	afterRename func()
 }
 
@@ -1037,17 +1142,20 @@ func publishPinnedLockInRoot(root *os.Root, st *lockPublishState) error {
 	}
 	if err = renameInDBRootRetry(root, st.tmpRel, st.relPath); err != nil {
 		closePin()
-		cleanupStagedTempInRoot(root, st.tmpRel, st.tmpInfo)
-		return err
+		return errors.Join(err, restoreLockBackupInRoot(root, st.relPath, &st.bak, st.prevInfo, corruptMsg), cleanupVerifiedTempInRoot(root, st.tmpRel, st.tmpInfo))
 	}
 	if st.afterRename != nil {
 		st.afterRename()
 	}
 	if err = verifyStagedEntryInRoot(root, st.relPath, st.tmpInfo, corruptMsg); err != nil {
 		closePin()
-		return errors.Join(err, restorePinnedBackupInRoot(root, st.relPath, &st.bak, st.prevInfo, corruptMsg))
+		return errors.Join(err, restoreLockBackupInRoot(root, st.relPath, &st.bak, st.prevInfo, corruptMsg), cleanupVerifiedTempInRoot(root, st.tmpRel, st.tmpInfo))
 	}
-	closePin()
+	if pin != nil {
+		if closeErr := pin.Close(); closeErr != nil {
+			return errors.Join(fmt.Errorf("finalize lock file %s: %w", st.relPath, closeErr), restoreLockBackupInRoot(root, st.relPath, &st.bak, st.prevInfo, corruptMsg))
+		}
+	}
 	return nil
 }
 
@@ -1284,12 +1392,7 @@ func readLockFile(name string) (*svn.Lock, []string, error) {
 	if err != nil || data == nil {
 		return nil, nil, err
 	}
-	values, err := readLockHash(data)
-	if err != nil {
-		return nil, nil, err
-	}
-	lock, err := parseLock(values)
-	return lock, parseLockChildrenBytes(values["children"]), err
+	return decodeLockAndChildren(data)
 }
 
 func readLockFileInRoot(done <-chan struct{}, ctxErr func() error, root *os.Root, relPath, label string) (*svn.Lock, []string, error) {
@@ -1297,12 +1400,23 @@ func readLockFileInRoot(done <-chan struct{}, ctxErr func() error, root *os.Root
 	if err != nil || data == nil {
 		return nil, nil, err
 	}
+	return decodeLockAndChildren(data)
+}
+
+func decodeLockAndChildren(data []byte) (*svn.Lock, []string, error) {
 	values, err := readLockHash(data)
 	if err != nil {
 		return nil, nil, err
 	}
 	lock, err := parseLock(values)
-	return lock, parseLockChildrenBytes(values["children"]), err
+	if err != nil {
+		return nil, nil, err
+	}
+	children, err := parseLockChildrenBytes(values["children"])
+	if err != nil {
+		return nil, nil, err
+	}
+	return lock, children, nil
 }
 
 func parseLock(values svn.Props) (*svn.Lock, error) {
