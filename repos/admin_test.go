@@ -191,8 +191,15 @@ func TestAdminNilReceiverCanceledCtxAndUnsupportedBackend(t *testing.T) {
 
 	vOnly := &stubVerifierOnlyFS{}
 	vRepo := &Repository{fs: vOnly}
-	if err = vRepo.Verify(ctx, 0, 0, VerifyOptions{MetadataOnly: true}); err != nil || !vOnly.verifyCalled {
-		t.Fatalf("Verifier-only MetadataOnly Verify = %v (called=%v)", err, vOnly.verifyCalled)
+	var fallbackNotified []svn.Revnum
+	if err = vRepo.Verify(ctx, 0, 0, VerifyOptions{
+		MetadataOnly: true,
+		Notify: func(r svn.Revnum) error {
+			fallbackNotified = append(fallbackNotified, r)
+			return nil
+		},
+	}); err != nil || !vOnly.verifyCalled || !slices.Equal(fallbackNotified, []svn.Revnum{0}) {
+		t.Fatalf("Verifier-only MetadataOnly Verify = %v (called=%v notified=%v)", err, vOnly.verifyCalled, fallbackNotified)
 	}
 
 	canceled, cancel := context.WithCancel(ctx)
@@ -553,7 +560,10 @@ func TestHotcopyWrapperHooksConfAndSymlinkConfinement(t *testing.T) {
 	if err = os.WriteFile(hookPath, []byte(hookScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.MkdirAll(filepath.Join(srcDir, "conf", "extra"), 0o755); err != nil {
+	if err = os.MkdirAll(filepath.Join(srcDir, "conf", "extra"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(filepath.Join(srcDir, "conf", "extra"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(filepath.Join(srcDir, "conf", "extra", "custom.conf"), []byte("k = v1\n"), 0o600); err != nil {
@@ -591,6 +601,10 @@ func TestHotcopyWrapperHooksConfAndSymlinkConfinement(t *testing.T) {
 		pwSt, pErr := dstOSRoot.Stat(filepath.Join("conf", "passwd"))
 		if pErr != nil || pwSt.Mode().Perm() != 0o400 {
 			t.Fatalf("expected 0400 conf/passwd in hotcopy, got mode=%o err=%v", pwSt.Mode().Perm(), pErr)
+		}
+		dirSt, dErr := dstOSRoot.Stat(filepath.Join("conf", "extra"))
+		if dErr != nil || dirSt.Mode().Perm() != 0o700 {
+			t.Fatalf("expected 0700 conf/extra in hotcopy, got mode=%o err=%v", dirSt.Mode().Perm(), dErr)
 		}
 	}
 	copiedExtra, err := dstOSRoot.ReadFile(filepath.Join("conf", "extra", "custom.conf"))

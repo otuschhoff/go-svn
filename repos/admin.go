@@ -169,10 +169,25 @@ func (repository *Repository) Verify(ctx context.Context, start, end svn.Revnum,
 	}
 	if opts.MetadataOnly {
 		if v, ok := repository.fs.(fs.Verifier); ok {
-			return v.Verify(ctx, start, end)
+			return verifyMetadataFallback(ctx, v, start, end, opts.Notify)
 		}
 	}
 	return svn.NewError(svn.ErrFSUnsupportedFormat, "filesystem does not support verification")
+}
+
+func verifyMetadataFallback(ctx context.Context, v fs.Verifier, start, end svn.Revnum, notify func(svn.Revnum) error) error {
+	if notify == nil {
+		return v.Verify(ctx, start, end)
+	}
+	for r := start; r <= end; r++ {
+		if err := v.Verify(ctx, r, r); err != nil {
+			return err
+		}
+		if err := notify(r); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ListTransactions returns the sorted names of all uncommitted transactions in
@@ -540,7 +555,10 @@ func Hotcopy(ctx context.Context, srcPath, dstPath string, opts HotcopyOptions) 
 // [svn.ErrFSCorrupt] rather than followed or materialized into the destination,
 // preventing arbitrary host file exfiltration through tampered hook/config
 // trees. Destination locks/db.lock and locks/db-logs.lock are recreated cleanly
-// without copying held source lock descriptors.
+// without copying held source lock descriptors. Administrator-managed wrapper
+// files outside db/ (conf/, hooks/, README.txt, format) are assumed not to be
+// hard-linked onto db/write-lock or db/pack-lock (accepted POSIX F_SETLK
+// boundary; see DESIGN.md §6.3).
 func (repository *Repository) Hotcopy(ctx context.Context, dstPath string, opts HotcopyOptions) error {
 	if repository == nil || repository.fs == nil {
 		return svn.ErrIncorrectParams
@@ -560,8 +578,6 @@ func (repository *Repository) Hotcopy(ctx context.Context, dstPath string, opts 
 	if err != nil {
 		return fmt.Errorf("resolve hotcopy destination %q: %w", dstPath, err)
 	}
-	_, preStatErr := os.Lstat(dstAbs)
-	createdFresh := errors.Is(preStatErr, os.ErrNotExist)
 
 	if err = hc.Hotcopy(ctx, dstAbs, fs.HotcopyOptions{Incremental: opts.Incremental}); err != nil {
 		return err
@@ -571,7 +587,11 @@ func (repository *Repository) Hotcopy(ctx context.Context, dstPath string, opts 
 	}
 	completed := false
 	defer func() {
-		if !completed && createdFresh {
+		// Only remove dstAbs when !opts.Incremental: in non-incremental mode
+		// hc.Hotcopy atomically created dstAbs via os.Mkdir, whereas in
+		// incremental mode dstAbs may be a pre-existing or concurrently created
+		// backup whose committed db/ state must never be deleted on wrapper error.
+		if !completed && !opts.Incremental {
 			_ = os.RemoveAll(dstAbs)
 		}
 	}()
@@ -595,13 +615,15 @@ func syncReposWrapperInRoot(ctx context.Context, srcPath, dstAbs string) error {
 	}
 	defer func() { _ = dstRoot.Close() }()
 
-	// Match Apache Subversion svn_io_dir_make (0755 under process umask) while
-	// rejecting pre-existing symlinks or files on incremental destinations.
+	// Match Apache Subversion svn_io_dir_make (0755 under process umask) for
+	// absent skeleton dirs while preserving restrictive source dir permissions
+	// on conf/ and hooks/ before populating their contents.
 	for _, dir := range [...]string{repoConfDir, repoHooksDir, repoLocksDir} {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		if err = ensureRegularDirInRoot(dstRoot, dir, dir); err != nil {
+		perm := wrapperDirPermFromSource(srcRoot, dir)
+		if err = ensureRegularDirInRoot(dstRoot, dir, dir, perm); err != nil {
 			return err
 		}
 	}
@@ -619,19 +641,40 @@ func syncReposWrapperInRoot(ctx context.Context, srcPath, dstAbs string) error {
 	return copyOptionalSubtreeInRoot(ctx, srcRoot, dstRoot, repoHooksDir)
 }
 
-func ensureRegularDirInRoot(root *os.Root, name, label string) error {
+func wrapperDirPermFromSource(srcRoot *os.Root, dir string) os.FileMode {
+	if dir == repoLocksDir {
+		return repoWrapperDirMode
+	}
+	srcInfo, err := srcRoot.Lstat(dir)
+	if err == nil && srcInfo.IsDir() && srcInfo.Mode()&os.ModeSymlink == 0 {
+		return srcInfo.Mode().Perm()
+	}
+	return repoWrapperDirMode
+}
+
+func ensureRegularDirInRoot(root *os.Root, name, label string, perm os.FileMode) error {
+	writablePerm := perm | 0o700
+	if perm == 0 {
+		writablePerm = repoWrapperDirMode
+	}
 	info, err := root.Lstat(name)
 	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return svn.NewError(svn.ErrFSCorrupt, "destination "+label+" is not a regular directory")
+		}
+		if perm != 0 && runtime.GOOS != "windows" {
+			_ = root.Chmod(name, writablePerm)
 		}
 		return nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stat destination %s: %w", label, err)
 	}
-	if mkErr := root.Mkdir(name, repoWrapperDirMode); mkErr != nil {
+	if mkErr := root.Mkdir(name, writablePerm); mkErr != nil {
 		return fmt.Errorf("create destination %s: %w", label, mkErr)
+	}
+	if perm != 0 && perm != writablePerm && runtime.GOOS != "windows" {
+		_ = root.Chmod(name, writablePerm)
 	}
 	return nil
 }
@@ -697,7 +740,13 @@ func copyOptionalSubtreeInRoot(ctx context.Context, srcRoot, dstRoot *os.Root, d
 	}
 	defer func() { _ = dstSub.Close() }()
 
-	return copyDirEntriesInSubRoot(ctx, srcSub, dstSub, dirName, 0)
+	if err := copyDirEntriesInSubRoot(ctx, srcSub, dstSub, dirName, 0); err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0 {
+		_ = dstRoot.Chmod(dirName, info.Mode().Perm())
+	}
+	return nil
 }
 
 func copyDirEntriesInSubRoot(ctx context.Context, srcSub, dstSub *os.Root, label string, depth int) error {
@@ -745,25 +794,41 @@ func copyOneSubtreeEntry(ctx context.Context, srcSub, dstSub *os.Root, parentLab
 		return svn.NewError(svn.ErrFSCorrupt, "source "+entryLabel+" is a symbolic link")
 	}
 	if info.IsDir() {
-		if err = ensureRegularDirInRoot(dstSub, name, entryLabel); err != nil {
-			return err
-		}
-		childSrc, oErr := srcSub.OpenRoot(name)
-		if oErr != nil {
-			return fmt.Errorf("open source %s: %w", entryLabel, oErr)
-		}
-		defer func() { _ = childSrc.Close() }()
-		childDst, dErr := dstSub.OpenRoot(name)
-		if dErr != nil {
-			return fmt.Errorf("open destination %s: %w", entryLabel, dErr)
-		}
-		defer func() { _ = childDst.Close() }()
-		return copyDirEntriesInSubRoot(ctx, childSrc, childDst, entryLabel, depth+1)
+		return copyChildSubtreeInSubRoot(ctx, srcSub, dstSub, entryLabel, name, info.Mode().Perm(), depth)
 	}
 	if !info.Mode().IsRegular() {
 		return svn.NewError(svn.ErrFSCorrupt, "source "+entryLabel+" is not a regular file")
 	}
 	return copyRegularAtomicInSubRoot(ctx, srcSub, dstSub, name, info.Mode().Perm())
+}
+
+func copyChildSubtreeInSubRoot(
+	ctx context.Context,
+	srcSub, dstSub *os.Root,
+	entryLabel, name string,
+	subPerm os.FileMode,
+	depth int,
+) error {
+	if err := ensureRegularDirInRoot(dstSub, name, entryLabel, subPerm); err != nil {
+		return err
+	}
+	childSrc, err := srcSub.OpenRoot(name)
+	if err != nil {
+		return fmt.Errorf("open source %s: %w", entryLabel, err)
+	}
+	defer func() { _ = childSrc.Close() }()
+	childDst, err := dstSub.OpenRoot(name)
+	if err != nil {
+		return fmt.Errorf("open destination %s: %w", entryLabel, err)
+	}
+	defer func() { _ = childDst.Close() }()
+	if err = copyDirEntriesInSubRoot(ctx, childSrc, childDst, entryLabel, depth+1); err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" && subPerm != 0 {
+		_ = dstSub.Chmod(name, subPerm)
+	}
+	return nil
 }
 
 func copyRegularAtomicInSubRoot(ctx context.Context, srcSub, dstSub *os.Root, name string, perm os.FileMode) error {

@@ -372,13 +372,32 @@ func runListTxns(ctx context.Context, args []string, o *cliOptions, stdout io.Wr
 			return err
 		}
 		if maxBase.IsValid() {
-			if txn, openErr := repo.OpenTxn(ctx, name); openErr == nil && txn.BaseRevision() > maxBase {
+			keep, filterErr := txnMatchesMaxBase(ctx, repo, name, maxBase)
+			if filterErr != nil {
+				return filterErr
+			}
+			if !keep {
 				continue
 			}
 		}
 		fmt.Fprintln(stdout, name)
 	}
 	return nil
+}
+
+func txnMatchesMaxBase(ctx context.Context, repo *repos.Repository, name string, maxBase svn.Revnum) (bool, error) {
+	txn, err := repo.OpenTxn(ctx, name)
+	if err == nil {
+		return txn.BaseRevision() <= maxBase, nil
+	}
+	// Incomplete/crashed modern FSFS transactions encode "<base>-<seq>" in their
+	// directory name even when internal transaction metadata was never finished.
+	if baseStr, _, hasDash := strings.Cut(name, "-"); hasDash {
+		if baseNum, pErr := strconv.ParseInt(baseStr, 10, 64); pErr == nil && baseNum >= 0 {
+			return svn.Revnum(baseNum) <= maxBase, nil
+		}
+	}
+	return false, err
 }
 
 func runRemoveTxns(ctx context.Context, args []string, o *cliOptions, stdout io.Writer) error {
@@ -448,8 +467,8 @@ func runDump(ctx context.Context, args []string, o *cliOptions, stdout, stderr i
 	var notify func(svn.Revnum) error
 	if !o.quiet {
 		notify = func(rev svn.Revnum) error {
-			fmt.Fprintf(stderr, "* Dumped revision %d.\n", rev)
-			return nil
+			_, wErr := fmt.Fprintf(stderr, "* Dumped revision %d.\n", rev)
+			return wErr
 		}
 	}
 	dumpErr := repo.Dump(ctx, dst, repos.DumpOptions{
@@ -520,8 +539,8 @@ func runLoad(ctx context.Context, args []string, o *cliOptions, stdin io.Reader,
 	var notify func(svn.Revnum, svn.Revnum) error
 	if !o.quiet {
 		notify = func(orig, committed svn.Revnum) error {
-			fmt.Fprintf(stdout, "<<< Started new transaction, based on original revision %d\n\n------- Committed revision %d >>>\n\n", orig, committed)
-			return nil
+			_, wErr := fmt.Fprintf(stdout, "<<< Started new transaction, based on original revision %d\n\n------- Committed revision %d >>>\n\n", orig, committed)
+			return wErr
 		}
 	}
 	return repo.Load(ctx, src, repos.LoadOptions{

@@ -29,8 +29,13 @@ const (
 )
 
 func main() {
+	// Restore default signal disposition immediately once the first signal cancels
+	// ctx so a second interrupt terminates even if stdin is blocked in a POSIX
+	// read(2) syscall (accepted synchronous os.Stdin boundary, matching gosvnsync).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	stopAfter := context.AfterFunc(ctx, stop)
 	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	stopAfter()
 	stop()
 	os.Exit(code)
 }

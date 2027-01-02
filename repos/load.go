@@ -202,16 +202,15 @@ func (repository *Repository) Load(ctx context.Context, input io.Reader, options
 }
 
 type loadState struct {
-	repo         *Repository
-	parentDir    string
-	options      LoadOptions
-	youngest     svn.Revnum
-	version      int
-	current      *loadRevision
-	skipCurrent  bool
-	hasRevOffset bool
-	revOffset    svn.Revnum
-	revisionMap  map[svn.Revnum]svn.Revnum
+	repo        *Repository
+	parentDir   string
+	options     LoadOptions
+	youngest    svn.Revnum
+	version     int
+	current     *loadRevision
+	skipCurrent bool
+	revOffset   svn.Revnum
+	revisionMap map[svn.Revnum]svn.Revnum
 }
 
 func (s *loadState) revisionOutOfRange(rev svn.Revnum) bool {
@@ -250,7 +249,6 @@ func (s *loadState) handleRecord(ctx context.Context, record dumpRecord) error {
 			return svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("unsupported dump format %q", value))
 		}
 		s.version = version
-		s.hasRevOffset = false
 		s.revOffset = 0
 		return nil
 	}
@@ -309,13 +307,11 @@ func (s *loadState) beginRevision(ctx context.Context, record dumpRecord) error 
 		s.revisionMap[0] = 0
 		return nil
 	}
-	if !s.hasRevOffset {
-		// Ported from libsvn_repos/load-fs-vtable.c:new_revision_record:
-		// record rev_offset on the first loaded non-zero revision so copyfrom
-		// references to earlier skipped revisions map into shifted histories.
-		s.revOffset = rev - (s.youngest + 1)
-		s.hasRevOffset = true
-	}
+	// Ported from libsvn_repos/load-fs-vtable.c:new_revision_record (line 821):
+	// recompute rev_offset before each non-zero revision against current youngest
+	// so both shifted continuations and gapped dump streams map unmapped copyfrom
+	// revisions accurately.
+	s.revOffset = rev - (s.youngest + 1)
 	return s.openLoadTransaction(ctx, properties)
 }
 
@@ -806,14 +802,12 @@ func (repository *Repository) finishLoadRevisionWithOptions(ctx context.Context,
 		return abortLoad(ctx, revision, err)
 	}
 	revisions[revision.number] = committed
+	var postPubErr error
 	if (options == nil || !options.IgnoreDates) && revision.properties[svnprops.Date] != nil {
-		if propErr := repository.fs.ChangeRevisionProp(ctx, committed, svnprops.Date, revision.properties[svnprops.Date], nil, true); propErr != nil {
-			return propErr
-		}
+		postPubErr = repository.fs.ChangeRevisionProp(ctx, committed, svnprops.Date, revision.properties[svnprops.Date], nil, true)
 	}
-	var notifyErr error
-	if options != nil && options.Notify != nil {
-		notifyErr = options.Notify(revision.number, committed)
+	if postPubErr == nil && options != nil && options.Notify != nil {
+		postPubErr = options.Notify(revision.number, committed)
 	}
 	if options != nil && options.UsePostCommitHook {
 		postCtx, cancelPost := postHookContext(ctx)
@@ -821,13 +815,13 @@ func (repository *Repository) finishLoadRevisionWithOptions(ctx context.Context,
 		cancelPost()
 		if postErr != nil {
 			wrappedPostErr := svn.Wrap(svn.ErrReposPostCommitHookFailed, "Commit succeeded, but post-commit hook failed", postErr)
-			if notifyErr != nil {
-				return errors.Join(wrappedPostErr, notifyErr)
+			if postPubErr != nil {
+				return errors.Join(wrappedPostErr, postPubErr)
 			}
 			return wrappedPostErr
 		}
 	}
-	return notifyErr
+	return postPubErr
 }
 
 func abortLoad(ctx context.Context, revision *loadRevision, err error) error {

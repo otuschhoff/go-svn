@@ -221,6 +221,17 @@ func TestTxnsLocksUUIDRevpropsDumpLoadAndHotcopyWorkflow(t *testing.T) {
 	}
 	_ = opened.Close()
 
+	// Incomplete/crashed modern txn "2-z.txn" must be excluded by "lstxns -r 0".
+	repoRoot, err := os.OpenRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = repoRoot.MkdirAll(filepath.Join("db", "transactions", "2-z.txn"), 0o755); err != nil {
+		_ = repoRoot.Close()
+		t.Fatal(err)
+	}
+	_ = repoRoot.Close()
+
 	code, out, _ := execCLI(t, "", "lstxns", "-r", "0", repoDir)
 	if code != 0 || strings.TrimSpace(out) != t0.Name() {
 		t.Fatalf("lstxns -r 0 = (%d, %q), want only %s", code, out, t0.Name())
@@ -235,7 +246,7 @@ func TestTxnsLocksUUIDRevpropsDumpLoadAndHotcopyWorkflow(t *testing.T) {
 		t.Fatalf("delrevprop -t: %s", errOut)
 	}
 
-	code, out, errOut = execCLI(t, "", "rmtxns", repoDir, t0.Name(), t2.Name())
+	code, out, errOut = execCLI(t, "", "rmtxns", repoDir, t0.Name(), t2.Name(), "2-z")
 	if code != 0 || !strings.Contains(out, "Transaction '"+t0.Name()+"' removed.") {
 		t.Fatalf("rmtxns = (%d, %q, %q)", code, out, errOut)
 	}
@@ -327,13 +338,29 @@ func TestTxnsLocksUUIDRevpropsDumpLoadAndHotcopyWorkflow(t *testing.T) {
 	}
 	_ = hcOpened.Close()
 
-	// Failing stdout writer (e.g. ENOSPC on redirected output) must return exit code 1 across read commands.
+	// Failing stdout writer (e.g. ENOSPC on redirected output) must return exit code 1 across read commands,
+	// and failing progress writers must abort dump (stderr) and load (stdout) at the first revision boundary.
 	for _, subArgs := range [][]string{{"--version"}, {"help"}, {"info", hcDir}, {"lstxns", hcDir}, {"lslocks", hcDir}} {
 		var errBuf bytes.Buffer
 		rc := run(ctx, subArgs, strings.NewReader(""), failingStdoutWriter{}, &errBuf)
 		if rc == 0 || errBuf.Len() == 0 {
 			t.Fatalf("run(%v) with failing stdout = (rc=%d, stderr=%q), want non-zero exit", subArgs, rc, errBuf.String())
 		}
+	}
+	var dumpOut bytes.Buffer
+	if rc := run(ctx, []string{"dump", hcDir}, strings.NewReader(""), &dumpOut, failingStdoutWriter{}); rc == 0 {
+		t.Fatal("expected dump with failing stderr progress writer to return non-zero exit")
+	}
+	stopLoadDir := filepath.Join(t.TempDir(), "stop-load")
+	if code, _, errOut = execCLI(t, "", "create", stopLoadDir); code != 0 {
+		t.Fatalf("create stopLoadDir: %s", errOut)
+	}
+	var loadErrBuf bytes.Buffer
+	if rc := run(ctx, []string{"load", "-F", dumpPath, stopLoadDir}, strings.NewReader(""), failingStdoutWriter{}, &loadErrBuf); rc == 0 {
+		t.Fatal("expected load with failing stdout progress writer to return non-zero exit")
+	}
+	if code, out, _ = execCLI(t, "", "info", stopLoadDir); code != 0 || !strings.Contains(out, "Revisions: 1\n") {
+		t.Fatalf("expected load to stop after r1 on stdout write failure, got info:\n%s", out)
 	}
 }
 
