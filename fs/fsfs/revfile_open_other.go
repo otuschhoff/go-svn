@@ -14,30 +14,6 @@ import (
 
 const openRevFileFlags = os.O_RDONLY
 
-func openMetadataPath(p string) (*os.File, error) {
-	return os.OpenFile(p, openRevFileFlags, 0) //nolint:gosec,wrapcheck // repository metadata path cleaned by openMetadataDescriptor
-}
-
-func openMetadataOnce(cleanName string) (*os.File, error) {
-	if !strings.Contains(cleanName, "..") {
-		return openMetadataPath(cleanName)
-	}
-	resolved, evalErr := filepath.EvalSymlinks(cleanName)
-	if evalErr != nil {
-		return nil, evalErr //nolint:wrapcheck // caller classifies ErrNotExist and non-regular entries
-	}
-	if !strings.Contains(resolved, "..") {
-		return openMetadataPath(resolved)
-	}
-	dirRoot, rootErr := os.OpenRoot(filepath.Dir(resolved))
-	if rootErr != nil {
-		return nil, rootErr //nolint:wrapcheck // caller classifies ErrNotExist and retries on Windows
-	}
-	f, openErr := dirRoot.OpenFile(filepath.Base(resolved), openRevFileFlags, 0)
-	_ = dirRoot.Close()
-	return f, openErr //nolint:wrapcheck // caller classifies ErrNotExist and retries on Windows
-}
-
 func lstatRegularRevInRoot(dbRoot *os.Root, relPath string) (os.FileInfo, error) {
 	for dir := filepath.Dir(relPath); dir != "." && dir != ""; dir = filepath.Dir(dir) {
 		dInfo, dErr := dbRoot.Lstat(dir)
@@ -58,26 +34,23 @@ func lstatRegularRevInRoot(dbRoot *os.Root, relPath string) (os.FileInfo, error)
 	return info, nil
 }
 
-func revFileCheckPlatform(dbDir, relKey string, entry *cachedRevFile) (bool, bool) {
+func revFileCheckPlatform(dbDir, relKey string, entry *cachedRevFile) bool {
 	if entry == nil || entry.info == nil {
-		return false, false
+		return false
 	}
 	dbRoot, err := os.OpenRoot(dbDir)
 	if err != nil {
-		return false, false
+		return false
 	}
 	diskInfo, statErr := lstatRegularRevInRoot(dbRoot, relKey)
 	if !revFileMatchesDisk(entry, diskInfo, statErr) {
 		_ = dbRoot.Close()
-		return false, false
+		return false
 	}
 	singleLink := rootEntryHasSingleHardLinkPlatform(dbRoot, relKey, diskInfo)
 	aliased, aErr := aliasesDBLockWithErrOther(dbRoot, diskInfo, !singleLink)
 	_ = dbRoot.Close()
-	if aErr != nil || aliased {
-		return false, false
-	}
-	return true, false
+	return aErr == nil && !aliased
 }
 
 func hasSingleHardLinkPlatform(_ os.FileInfo) bool {
@@ -222,17 +195,6 @@ func aliasesTxnLocksPlatform(dbRoot *os.Root, info os.FileInfo) bool {
 	return lErr != nil || lAliased
 }
 
-func registerRevFileCachePlatform(_ *revFileCache) {}
-
-func registerOwnReaderFilePlatform(_ *os.File) {}
-
-func retireRevFileHandlePlatform(_ string, _ string, _, _ uint64, f *os.File, _ bool, _ bool) error {
-	if f == nil {
-		return nil
-	}
-	return f.Close() //nolint:wrapcheck // caller wraps if needed
-}
-
 func checkRevAliasInDBRootOther(dbRoot *os.Root, info os.FileInfo, includeTxnDirs bool, retries int) (bool, error) {
 	aliased, err := aliasesDBLockWithErrOther(dbRoot, info, includeTxnDirs)
 	if err != nil {
@@ -267,61 +229,41 @@ func verifyOpenedRevHandleOther(dbRoot *os.Root, f *os.File, lstatInfo os.FileIn
 	return f, false, nil
 }
 
-func openRevisionPlatformOnce(dbDir, relPath string, retries int) (*os.File, uint64, uint64, bool, bool, error) {
+func openRevisionPlatformOnce(dbDir, relPath string, retries int) (*os.File, uint64, uint64, bool, error) {
 	dbRoot, rootErr := os.OpenRoot(dbDir)
 	if rootErr != nil {
 		if shouldRetryConfinedOpen(rootErr, retries) {
-			return nil, 0, 0, false, true, nil
+			return nil, 0, 0, true, nil
 		}
-		return nil, 0, 0, false, false, fmt.Errorf("open repository db root: %w", rootErr)
+		return nil, 0, 0, false, fmt.Errorf("open repository db root: %w", rootErr)
 	}
 	defer func() { _ = dbRoot.Close() }()
 	lstatInfo, lErr := lstatRegularRevInRoot(dbRoot, relPath)
 	if lErr != nil {
 		if errors.Is(lErr, errNotRegularMetadataFile) {
-			return nil, 0, 0, false, false, corruptIndex("revision file is not a regular file")
+			return nil, 0, 0, false, corruptIndex("revision file is not a regular file")
 		}
 		if shouldRetryConfinedOpen(lErr, retries) {
-			return nil, 0, 0, false, true, nil
+			return nil, 0, 0, true, nil
 		}
-		return nil, 0, 0, false, false, lErr
+		return nil, 0, 0, false, lErr
 	}
 	preSingle := rootEntryHasSingleHardLinkPlatform(dbRoot, relPath, lstatInfo)
 	if retry, aErr := checkRevAliasInDBRootOther(dbRoot, lstatInfo, !preSingle, retries); retry || aErr != nil {
-		return nil, 0, 0, false, retry, aErr
+		return nil, 0, 0, retry, aErr
 	}
 	f, openErr := openNoFollowInRoot(dbRoot, relPath, os.O_RDONLY)
 	if openErr != nil {
 		if errors.Is(openErr, svn.ErrFSCorrupt) {
-			return nil, 0, 0, false, false, corruptIndex("revision file is not a regular file")
+			return nil, 0, 0, false, corruptIndex("revision file is not a regular file")
 		}
 		if shouldRetryConfinedOpen(openErr, retries) {
-			return nil, 0, 0, false, true, nil
+			return nil, 0, 0, true, nil
 		}
-		return nil, 0, 0, false, false, openErr
+		return nil, 0, 0, false, openErr
 	}
 	verified, retry, vErr := verifyOpenedRevHandleOther(dbRoot, f, lstatInfo, retries)
-	return verified, 0, 0, false, retry, vErr
-}
-
-func resolvedInsideDBTxnDirs(dbDir, targetPath string) bool {
-	if dbDir == "" || targetPath == "" {
-		return false
-	}
-	dbReal := dbDir
-	if r, err := filepath.EvalSymlinks(dbDir); err == nil {
-		dbReal = r
-	}
-	targetReal := targetPath
-	if r, err := filepath.EvalSymlinks(targetPath); err == nil {
-		targetReal = r
-	}
-	rel, err := filepath.Rel(dbReal, targetReal)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return false
-	}
-	first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
-	return strings.EqualFold(first, "txn-protorevs") || strings.EqualFold(first, "transactions")
+	return verified, 0, 0, retry, vErr
 }
 
 func aliasesMetadataLockOther(dbDir string, info os.FileInfo, includeTxnDirs bool) (bool, error) {
@@ -340,69 +282,77 @@ func aliasesMetadataLockOther(dbDir string, info os.FileInfo, includeTxnDirs boo
 	return aliased, aErr
 }
 
-func checkMetadataTargetBeforeOpenOther(dbDir, cleanName string) error {
-	resolved, evalErr := filepath.EvalSymlinks(cleanName)
-	if evalErr != nil {
-		return nil //nolint:nilerr // defer openMetadataOnce error classification
-	}
+func openPinnedResolvedMetadataOther(dbDir, cleanName, resolved string, retries int) (*os.File, os.FileInfo, bool, error) {
 	if resolvedInsideDBTxnDirs(dbDir, resolved) {
-		return errNotRegularMetadataFile
+		return nil, nil, false, errNotRegularMetadataFile
 	}
 	dirRoot, rootErr := os.OpenRoot(filepath.Dir(resolved))
 	if rootErr != nil {
-		return nil //nolint:nilerr // defer openMetadataOnce error classification
+		retry, finalErr := checkPlatformMetadataOpenError(cleanName, rootErr, retries)
+		return nil, nil, retry, finalErr
 	}
-	info, statErr := dirRoot.Stat(filepath.Base(resolved))
-	_ = dirRoot.Close()
+	defer func() { _ = dirRoot.Close() }()
+	base := filepath.Base(resolved)
+	preInfo, statErr := dirRoot.Lstat(base)
 	if statErr != nil {
-		return nil //nolint:nilerr // defer openMetadataOnce error classification
+		retry, finalErr := checkPlatformMetadataOpenError(cleanName, statErr, retries)
+		return nil, nil, retry, finalErr
 	}
-	if !info.Mode().IsRegular() {
-		return errNotRegularMetadataFile
+	if preInfo.Mode()&os.ModeSymlink != 0 || !preInfo.Mode().IsRegular() {
+		return nil, nil, false, errNotRegularMetadataFile
 	}
 	preSingle := pathHasSingleHardLinkPlatform(resolved)
-	aliased, aErr := aliasesMetadataLockOther(dbDir, info, !preSingle)
+	aliased, aErr := aliasesMetadataLockOther(dbDir, preInfo, !preSingle)
 	if aErr != nil {
-		return aErr
+		if shouldRetryConfinedOpen(aErr, retries) {
+			return nil, nil, true, nil
+		}
+		return nil, nil, false, errNotRegularMetadataFile
 	}
 	if aliased {
-		return errNotRegularMetadataFile
+		return nil, nil, false, errNotRegularMetadataFile
 	}
-	return nil
+	f, openErr := openNoFollowInRoot(dirRoot, base, openRevFileFlags)
+	if openErr != nil {
+		if errors.Is(openErr, svn.ErrFSCorrupt) {
+			return nil, nil, retries < winMetadataOpenRetries, errNotRegularMetadataFile
+		}
+		retry, finalErr := checkPlatformMetadataOpenError(cleanName, openErr, retries)
+		return nil, nil, retry, finalErr
+	}
+	postSingle := fileHandleHasSingleHardLinkPlatform(f)
+	info, fStatErr := statRegularMetadataHandle(f)
+	if fStatErr != nil {
+		return nil, nil, false, fStatErr
+	}
+	if !os.SameFile(preInfo, info) {
+		_ = f.Close()
+		return nil, nil, retries < winMetadataOpenRetries, errNotRegularMetadataFile
+	}
+	postAliased, postAErr := aliasesMetadataLockOther(dbDir, info, !postSingle)
+	if postAErr != nil {
+		_ = f.Close()
+		if shouldRetryConfinedOpen(postAErr, retries) {
+			return nil, nil, true, nil
+		}
+		return nil, nil, false, errNotRegularMetadataFile
+	}
+	if postAliased {
+		_ = f.Close()
+		return nil, nil, false, errNotRegularMetadataFile
+	}
+	return f, info, false, nil
 }
 
 func openVerifiedMetadataPlatformOnce(dbDir, cleanName string, retries int) (*os.File, os.FileInfo, func() error, bool, error) {
-	if preErr := checkMetadataTargetBeforeOpenOther(dbDir, cleanName); preErr != nil {
-		if shouldRetryConfinedOpen(preErr, retries) {
-			return nil, nil, nil, true, nil
-		}
-		return nil, nil, nil, false, errNotRegularMetadataFile
-	}
-	f, openErr := openMetadataOnce(cleanName)
-	if openErr != nil {
-		retry, finalErr := checkPlatformMetadataOpenError(cleanName, openErr, retries)
+	resolved, evalErr := filepath.EvalSymlinks(cleanName)
+	if evalErr != nil {
+		retry, finalErr := checkPlatformMetadataOpenError(cleanName, evalErr, retries)
 		return nil, nil, nil, retry, finalErr
 	}
-	if resolvedInsideDBTxnDirs(dbDir, cleanName) {
-		_ = f.Close()
-		return nil, nil, nil, false, errNotRegularMetadataFile
-	}
-	postSingle := fileHandleHasSingleHardLinkPlatform(f)
-	info, statErr := statRegularMetadataHandle(f)
-	if statErr != nil {
-		return nil, nil, nil, false, statErr
-	}
-	aliased, aErr := aliasesMetadataLockOther(dbDir, info, !postSingle)
-	if aErr != nil {
-		_ = f.Close()
-		if shouldRetryConfinedOpen(aErr, retries) {
-			return nil, nil, nil, true, nil
-		}
-		return nil, nil, nil, false, errNotRegularMetadataFile
-	}
-	if aliased {
-		_ = f.Close()
-		return nil, nil, nil, false, errNotRegularMetadataFile
+	f, info, retry, err := openPinnedResolvedMetadataOther(dbDir, cleanName, resolved, retries)
+	if err != nil || retry || f == nil {
+		return nil, nil, nil, retry, err
 	}
 	return f, info, f.Close, false, nil
 }

@@ -37,6 +37,13 @@ func tryLockFile(file *os.File) error {
 
 func lockBusy(err error) bool { return errors.Is(err, windows.ERROR_LOCK_VIOLATION) }
 
+func closeReaderPreservingProcessLocks(f *os.File) error {
+	if f == nil {
+		return nil
+	}
+	return f.Close() //nolint:wrapcheck // caller wraps if needed
+}
+
 func unlockFile(file *os.File) error {
 	handle := windows.Handle(file.Fd())
 	defer runtime.KeepAlive(file)
