@@ -162,6 +162,12 @@ func (repository *Repository) validateLoadOptions(ctx context.Context, options *
 // Text-copy-source-md5 headers are verified against target or copy-source
 // content; valid-length all-zero hex digests act as Subversion wildcard
 // sentinels (libsvn_subr/checksum.c:svn_checksum_parse_hex).
+//
+// Intentional boundary: Load remaps Node-copyfrom-rev headers across loaded and
+// shifted histories, while preserving node property payloads (including raw
+// svn:mergeinfo bytes) verbatim as recorded in the dumpstream without rewriting
+// mergeinfo revision numbers or paths across shifted, selective (-r), or
+// ParentDir imports.
 func (repository *Repository) Load(ctx context.Context, input io.Reader, options LoadOptions) error {
 	if repository == nil || repository.fs == nil || isNilReportArg(input) {
 		return svn.ErrIncorrectParams
