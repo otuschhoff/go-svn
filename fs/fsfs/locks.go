@@ -1080,7 +1080,10 @@ func restoreLockLinkBackupInRoot(root *os.Root, relPath string, bak *lockBackup,
 		return nil
 	}
 	bakInfo, err := root.Lstat(bak.linkRel)
-	if err != nil || bakInfo.Mode()&os.ModeSymlink != 0 || !bakInfo.Mode().IsRegular() || prevInfo == nil || !os.SameFile(prevInfo, bakInfo) {
+	if err != nil {
+		return preserveLockBackupErr(root, bak, relPath, fmt.Errorf("stat lock backup: %w", err))
+	}
+	if bakInfo.Mode()&os.ModeSymlink != 0 || !bakInfo.Mode().IsRegular() || prevInfo == nil || !os.SameFile(prevInfo, bakInfo) {
 		return svn.NewError(svn.ErrFSCorrupt, corruptMsg)
 	}
 	restoreRel, err := linkNamedBackupInRoot(root, bak.linkRel, lockBackupTempPrefix(relPath, ".lock-restore-"), prevInfo, corruptMsg)

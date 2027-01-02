@@ -169,4 +169,11 @@ func TestLockBackupLinkatPreservesRawPOSIXFSetlkAndPreservesOnRollbackFailure(t 
 	if !bytes.Equal(testutil.ReadFile(t, filepath.Join(dbDir, savedBakRel2)), origLockBytes) {
 		t.Fatal("preserved2 lock backup mismatch")
 	}
+
+	// Missing/inaccessible .lock-bak-* during rollback still names bak.linkRel in the error.
+	missingBak := lockBackup{root: dbRoot, linkRel: filepath.Join(filepath.Dir(relLock), ".lock-bak-missing")}
+	missingErr := restoreLockLinkBackupInRoot(dbRoot, relLock, &missingBak, prevInfo2, "corrupt", nil)
+	if missingErr == nil || !strings.Contains(missingErr.Error(), missingBak.linkRel) {
+		t.Fatalf("restoreLockLinkBackupInRoot(missing backup) = %v, want error mentioning %s", missingErr, missingBak.linkRel)
+	}
 }
