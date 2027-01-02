@@ -84,10 +84,21 @@ func TestLockChildrenDigestValidationAndUppercaseCanonicalization(t *testing.T) 
 	}
 
 	// 2. Uppercase MD5 hex in parent index children is canonicalized to lowercase
-	// on disk without creating duplicate entries when locking a sibling or unlocking.
+	// on read (GetLocks, even on case-sensitive filesystems when only uppercase is
+	// present) and on disk without creating duplicate entries when locking a
+	// sibling or unlocking.
 	dirDigest := lockDigest("/dir")
 	siblingDigest := lockDigest("/dir/b.txt")
 	dirIdxPath := fsys.lockPath(dirDigest)
+	if err = writeLockFile(dirIdxPath, svn.Props{
+		"children": []byte(strings.ToUpper(leafDigest) + "\n"),
+	}, 0o600); err != nil {
+		t.Fatalf("writeLockFile(uppercase child): %v", err)
+	}
+	locksBeforeMutate, err := fsys.GetLocks(ctx, "/dir", svn.DepthInfinity)
+	if err != nil || len(locksBeforeMutate) != 1 || locksBeforeMutate["/dir/a.txt"] == nil || locksBeforeMutate["/dir/a.txt"].Token != lk.Token {
+		t.Fatalf("GetLocks(uppercase-only parent index before mutate) = (%v, %v), want {/dir/a.txt: %q}", locksBeforeMutate, err, lk.Token)
+	}
 	if err = writeLockFile(dirIdxPath, svn.Props{
 		"children": []byte(strings.ToUpper(leafDigest) + "\n" + leafDigest + "\n"),
 	}, 0o600); err != nil {
