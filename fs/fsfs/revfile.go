@@ -41,15 +41,17 @@ const (
 )
 
 type cachedRevFile struct {
-	key    string
-	file   *os.File
-	info   os.FileInfo
-	size   int64
-	first  svn.Revnum
-	count  int64
-	index  *l2pHeader
-	refs   int
-	closed bool
+	dbDir   string
+	key     string
+	file    *os.File
+	info    os.FileInfo
+	size    int64
+	first   svn.Revnum
+	count   int64
+	index   *l2pHeader
+	refs    int
+	closed  bool
+	aliased bool
 }
 
 // revFileCache holds up to maxCachedRevFiles open immutable revision/pack file
@@ -95,20 +97,23 @@ func (c *revFileCache) get(dbDir, key string) *cachedRevFile {
 	if candidate == nil {
 		return nil
 	}
-	stillMatches := revFileStillMatchesPlatform(dbDir, key, candidate)
-	var stale *os.File
+	stillMatches, aliased := revFileCheckPlatform(dbDir, key, candidate)
+	var stale *cachedRevFile
 	c.mu.Lock()
 	for i, e := range c.entries {
 		if e.key != key {
 			continue
 		}
-		if e != candidate || !stillMatches {
+		if e == candidate && aliased {
+			e.aliased = true
+		}
+		if e != candidate || !stillMatches || aliased {
 			copy(c.entries[i:], c.entries[i+1:])
 			c.entries[len(c.entries)-1] = nil
 			c.entries = c.entries[:len(c.entries)-1]
 			e.closed = true
 			if e.refs == 0 {
-				stale = e.file
+				stale = e
 			}
 			break
 		}
@@ -122,13 +127,13 @@ func (c *revFileCache) get(dbDir, key string) *cachedRevFile {
 	}
 	c.mu.Unlock()
 	if stale != nil {
-		_ = stale.Close()
+		_ = retireCachedRevFilePlatform(stale.dbDir, stale.file, stale.info, stale.aliased)
 	}
 	return nil
 }
 
 func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
-	var toClose *os.File
+	var toRetire *cachedRevFile
 	c.mu.Lock()
 	if c.closed {
 		// Pool was closed concurrently before this late open finished: keep the
@@ -156,14 +161,14 @@ func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
 		// favor of the newly opened handle.
 		existing.closed = true
 		if existing.refs == 0 {
-			toClose = existing.file
+			toRetire = existing
 		}
 		entry.refs = 1
 		copy(c.entries[1:i+1], c.entries[:i])
 		c.entries[0] = entry
 		c.mu.Unlock()
-		if toClose != nil {
-			_ = toClose.Close()
+		if toRetire != nil {
+			_ = retireCachedRevFilePlatform(toRetire.dbDir, toRetire.file, toRetire.info, toRetire.aliased)
 		}
 		return entry
 	}
@@ -177,26 +182,26 @@ func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
 		c.entries = c.entries[:len(c.entries)-1]
 		victim.closed = true
 		if victim.refs == 0 {
-			toClose = victim.file
+			toRetire = victim
 		}
 	}
 	c.mu.Unlock()
-	if toClose != nil {
-		_ = toClose.Close()
+	if toRetire != nil {
+		_ = retireCachedRevFilePlatform(toRetire.dbDir, toRetire.file, toRetire.info, toRetire.aliased)
 	}
 	return entry
 }
 
 func (c *revFileCache) release(entry *cachedRevFile) error {
-	var toClose *os.File
+	var toRetire *cachedRevFile
 	c.mu.Lock()
 	entry.refs--
 	if entry.closed && entry.refs == 0 {
-		toClose = entry.file
+		toRetire = entry
 	}
 	c.mu.Unlock()
-	if toClose != nil {
-		if err := toClose.Close(); err != nil {
+	if toRetire != nil {
+		if err := retireCachedRevFilePlatform(toRetire.dbDir, toRetire.file, toRetire.info, toRetire.aliased); err != nil {
 			return fmt.Errorf("close evicted revision file: %w", err)
 		}
 	}
@@ -204,19 +209,19 @@ func (c *revFileCache) release(entry *cachedRevFile) error {
 }
 
 func (c *revFileCache) closeAll() {
-	var toClose []*os.File
+	var toRetire []*cachedRevFile
 	c.mu.Lock()
 	c.closed = true
 	for _, e := range c.entries {
 		e.closed = true
 		if e.refs == 0 {
-			toClose = append(toClose, e.file)
+			toRetire = append(toRetire, e)
 		}
 	}
 	c.entries = nil
 	c.mu.Unlock()
-	for _, f := range toClose {
-		_ = f.Close()
+	for _, e := range toRetire {
+		_ = retireCachedRevFilePlatform(e.dbDir, e.file, e.info, e.aliased)
 	}
 }
 
@@ -402,6 +407,7 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 		return nil, err
 	}
 	entry := pool.put(&cachedRevFile{
+		dbDir: filepath.Join(filesystem.path, "db"),
 		key:   actualRel,
 		file:  file.reader,
 		info:  info,

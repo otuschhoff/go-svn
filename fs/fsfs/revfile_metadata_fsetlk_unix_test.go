@@ -523,3 +523,177 @@ func TestStalePreStatPinningAndQuarantinePreservesFSetlk(t *testing.T) {
 		}
 	}
 }
+
+func TestTxnLockAliasesPreserveRawPOSIXFSetlk(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "txn-lock-alias-fsetlk")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	protoLock := filepath.Join(dbDir, "txn-protorevs", "0-1.rev-lock")
+	legacyTxnDir := filepath.Join(dbDir, "transactions", "0-2.txn")
+	if err = os.MkdirAll(legacyTxnDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(legacyTxnDir): %v", err)
+	}
+	legacyLock := filepath.Join(legacyTxnDir, "rev-lock")
+
+	for _, lkPath := range []string{protoLock, legacyLock} {
+		f, oErr := os.OpenFile(lkPath, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+		if oErr != nil {
+			t.Fatalf("OpenFile(%s): %v", lkPath, oErr)
+		}
+		defer func(f *os.File) { _ = f.Close() }(f)
+		if lErr := tryRawRevMetaFSetlk(f); lErr != nil {
+			t.Fatalf("tryRawRevMetaFSetlk(%s): %v", lkPath, lErr)
+		}
+		defer unlockRawRevMetaFSetlk(f)
+	}
+
+	curPath := filepath.Join(dbDir, "current")
+	curOrig := testutil.ReadFile(t, curPath)
+	r0Path := filepath.Join(dbDir, "revs", "0", "0")
+	r0Orig := testutil.ReadFile(t, r0Path)
+	_ = os.Chmod(r0Path, 0o600)
+
+	for _, lkPath := range []string{protoLock, legacyLock} {
+		// Metadata symlink and hard link to transaction lock must fail before open.
+		_ = os.Remove(curPath)
+		if err = os.Symlink(lkPath, curPath); err != nil {
+			t.Fatalf("Symlink(current -> %s): %v", lkPath, err)
+		}
+		if _, err = fsys.YoungestRevision(ctx); !errors.Is(err, svn.ErrFSCorrupt) {
+			t.Fatalf("YoungestRevision(symlink -> %s) = %v, want ErrFSCorrupt", lkPath, err)
+		}
+		assertChildRawFSetlkStillHeld(t, lkPath)
+
+		_ = os.Remove(curPath)
+		if err = os.Link(lkPath, curPath); err != nil {
+			t.Fatalf("Link(%s -> current): %v", lkPath, err)
+		}
+		if _, err = fsys.YoungestRevision(ctx); !errors.Is(err, svn.ErrFSCorrupt) {
+			t.Fatalf("YoungestRevision(hardlink -> %s) = %v, want ErrFSCorrupt", lkPath, err)
+		}
+		assertChildRawFSetlkStillHeld(t, lkPath)
+
+		// Revision hard link to transaction lock must also fail before open.
+		_ = os.Remove(r0Path)
+		if err = os.Link(lkPath, r0Path); err != nil {
+			t.Fatalf("Link(%s -> revs/0/0): %v", lkPath, err)
+		}
+		if _, err = fsys.RevisionRoot(ctx, 0); !errors.Is(err, svn.ErrFSCorrupt) {
+			t.Fatalf("RevisionRoot(hardlink -> %s) = %v, want ErrFSCorrupt", lkPath, err)
+		}
+		assertChildRawFSetlkStillHeld(t, lkPath)
+		_ = os.Remove(r0Path)
+		if err = os.WriteFile(r0Path, r0Orig, 0o600); err != nil {
+			t.Fatalf("restore r0: %v", err)
+		}
+	}
+	_ = os.Remove(curPath)
+	if err = os.WriteFile(curPath, curOrig, 0o600); err != nil {
+		t.Fatalf("restore current: %v", err)
+	}
+}
+
+func TestRevFileCacheRevalidationRetiresSwitchedDBLockAliasWithoutClosing(t *testing.T) {
+	// Not parallel: cleans up parkedFiles entry after child lock verification.
+	ctx := t.Context()
+	racedAliasQuarantine.mu.Lock()
+	origParkedFilesLen := len(racedAliasQuarantine.parkedFiles)
+	racedAliasQuarantine.mu.Unlock()
+
+	tmpDir := t.TempDir()
+	repoDir := filepath.Join(tmpDir, "switched-db-repo")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	testutil.Close(t, fsys)
+
+	dbA := filepath.Join(tmpDir, "db-A")
+	dbLink := filepath.Join(repoDir, "db")
+	if err = os.Rename(dbLink, dbA); err != nil {
+		t.Fatalf("Rename(db -> db-A): %v", err)
+	}
+	if err = os.Symlink(dbA, dbLink); err != nil {
+		t.Fatalf("Symlink(db -> db-A): %v", err)
+	}
+
+	fsys, err = Open(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("Open(db -> db-A): %v", err)
+	}
+
+	// Warm revFileCache with db-A/revs/0/0.
+	if _, err = fsys.RevisionRoot(ctx, 0); err != nil {
+		t.Fatalf("RevisionRoot(0) warm: %v", err)
+	}
+
+	// Build db-B whose revs/0/0 AND write-lock are hard links to db-A/revs/0/0's
+	// exact inode (preserving Dev, Ino, Size, and ModTime), and acquire raw F_SETLK.
+	dbB := filepath.Join(tmpDir, "db-B")
+	if err = os.MkdirAll(filepath.Join(dbB, "revs", "0"), 0o700); err != nil {
+		t.Fatalf("MkdirAll(db-B/revs/0): %v", err)
+	}
+	srcR0 := filepath.Join(dbA, "revs", "0", "0")
+	srcStat, err := os.Stat(srcR0)
+	if err != nil {
+		t.Fatalf("Stat(srcR0): %v", err)
+	}
+	_ = os.Chmod(srcR0, 0o600)
+	if err = os.Chtimes(srcR0, srcStat.ModTime(), srcStat.ModTime()); err != nil {
+		t.Fatalf("Chtimes(srcR0): %v", err)
+	}
+	bR0 := filepath.Join(dbB, "revs", "0", "0")
+	bWL := filepath.Join(dbB, "write-lock")
+	if err = os.Link(srcR0, bR0); err != nil {
+		t.Fatalf("Link(srcR0 -> db-B/revs/0/0): %v", err)
+	}
+	if err = os.Link(srcR0, bWL); err != nil {
+		t.Fatalf("Link(srcR0 -> db-B/write-lock): %v", err)
+	}
+
+	wlFile, err := os.OpenFile(bWL, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(db-B/write-lock): %v", err)
+	}
+	t.Cleanup(func() {
+		racedAliasQuarantine.mu.Lock()
+		extra := append([]*os.File(nil), racedAliasQuarantine.parkedFiles[origParkedFilesLen:]...)
+		racedAliasQuarantine.parkedFiles = racedAliasQuarantine.parkedFiles[:origParkedFilesLen]
+		racedAliasQuarantine.mu.Unlock()
+		for _, pf := range extra {
+			_ = pf.Close()
+		}
+	})
+	defer func() { _ = wlFile.Close() }()
+	if err = tryRawRevMetaFSetlk(wlFile); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(db-B/write-lock): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(wlFile)
+
+	// Atomically switch <repo>/db from db-A to db-B.
+	dbTmpLink := filepath.Join(repoDir, "db.next")
+	if err = os.Symlink(dbB, dbTmpLink); err != nil {
+		t.Fatalf("Symlink(db.next -> db-B): %v", err)
+	}
+	if err = os.Rename(dbTmpLink, dbLink); err != nil {
+		t.Fatalf("Rename(db.next -> db): %v", err)
+	}
+
+	if _, err = fsys.RevisionRoot(ctx, 0); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("RevisionRoot(0) after db switch to locked alias = %v, want ErrFSCorrupt", err)
+	}
+	if err = fsys.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runtime.GC()
+	runtime.GC()
+	assertChildRawFSetlkStillHeld(t, bWL)
+}

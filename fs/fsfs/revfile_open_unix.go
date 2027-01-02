@@ -20,6 +20,7 @@ import (
 const (
 	openRevFileFlags       = os.O_RDONLY | unix.O_NONBLOCK
 	maxParkedRacedAliasFDs = 128
+	maxParkedAliasedFiles  = 1024
 )
 
 var (
@@ -28,17 +29,18 @@ var (
 	errDBRootSwitched      = errors.New("repository db directory changed during open")
 )
 
-//nolint:gochecknoglobals // bounded quarantine reserving capacity before readable opens so TOCTOU-swapped hard-link aliases never call close(2) and drop POSIX F_SETLK locks
+//nolint:gochecknoglobals // bounded quarantine reserving capacity before readable opens and retaining aliased *os.File handles so neither close(2) nor GC finalizers drop POSIX F_SETLK locks
 var racedAliasQuarantine struct {
-	mu       sync.Mutex
-	parked   []int
-	inFlight int
+	mu          sync.Mutex
+	parked      []int
+	parkedFiles []*os.File
+	inFlight    int
 }
 
 func reserveAliasQuarantineSlot() bool {
 	racedAliasQuarantine.mu.Lock()
 	defer racedAliasQuarantine.mu.Unlock()
-	if len(racedAliasQuarantine.parked)+racedAliasQuarantine.inFlight >= maxParkedRacedAliasFDs {
+	if len(racedAliasQuarantine.parked)+len(racedAliasQuarantine.parkedFiles)+racedAliasQuarantine.inFlight >= maxParkedRacedAliasFDs {
 		return false
 	}
 	racedAliasQuarantine.inFlight++
@@ -58,6 +60,14 @@ func commitAliasQuarantineSlot(fd int) {
 	racedAliasQuarantine.mu.Unlock()
 }
 
+func parkAliasedOSFile(f *os.File) {
+	racedAliasQuarantine.mu.Lock()
+	if len(racedAliasQuarantine.parkedFiles) < maxParkedAliasedFiles {
+		racedAliasQuarantine.parkedFiles = append(racedAliasQuarantine.parkedFiles, f)
+	}
+	racedAliasQuarantine.mu.Unlock()
+}
+
 func statU64[T ~int32 | ~int64 | ~uint32 | ~uint64](v T) uint64 {
 	return uint64(v)
 }
@@ -72,27 +82,40 @@ type unixFileID struct {
 }
 
 type reservedInodeSet struct {
-	items [12]unixFileID
-	count int
+	inline   [16]unixFileID
+	count    int
+	overflow []unixFileID
 }
 
 func (s *reservedInodeSet) addStat(st *unix.Stat_t) {
 	dev, ino := statU64(st.Dev), statU64(st.Ino)
-	if s.containsStat(st) || s.count >= len(s.items) {
+	if s.containsDevIno(dev, ino) {
 		return
 	}
-	s.items[s.count] = unixFileID{dev: dev, ino: ino}
-	s.count++
+	if s.count < len(s.inline) {
+		s.inline[s.count] = unixFileID{dev: dev, ino: ino}
+		s.count++
+		return
+	}
+	s.overflow = append(s.overflow, unixFileID{dev: dev, ino: ino})
 }
 
-func (s *reservedInodeSet) containsStat(st *unix.Stat_t) bool {
-	dev, ino := statU64(st.Dev), statU64(st.Ino)
+func (s *reservedInodeSet) containsDevIno(dev, ino uint64) bool {
 	for i := range s.count {
-		if s.items[i].dev == dev && s.items[i].ino == ino {
+		if s.inline[i].dev == dev && s.inline[i].ino == ino {
+			return true
+		}
+	}
+	for _, id := range s.overflow {
+		if id.dev == dev && id.ino == ino {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *reservedInodeSet) containsStat(st *unix.Stat_t) bool {
+	return s.containsDevIno(statU64(st.Dev), statU64(st.Ino))
 }
 
 func waitOpenEINTR(fn func() (int, error)) (int, error) {
@@ -119,28 +142,7 @@ func fstatatNoFollowChecked(dirFD int, base string, st *unix.Stat_t) error {
 	})
 }
 
-func recordReservedInDirFD(dbFD int, set *reservedInodeSet) error {
-	for _, name := range [...]string{
-		"write-lock",
-		"txn-current-lock",
-		"pack-lock",
-		"rev-prop-atomicsMutex",
-		"rep-cache.db",
-		"rep-cache.db-journal",
-		"rep-cache.db-wal",
-		"rep-cache.db-shm",
-	} {
-		var st unix.Stat_t
-		err := fstatatNoFollowChecked(dbFD, name, &st)
-		if err == nil {
-			set.addStat(&st)
-			continue
-		}
-		if errors.Is(err, os.ErrNotExist) || isNoFollowRejectErr(err) {
-			continue
-		}
-		return fmt.Errorf("inspect %s: %w", name, err)
-	}
+func recordLocksSubdirInDirFD(dbFD int, set *reservedInodeSet) error {
 	locksFD, lErr := openatNoFollowModeEINTR(dbFD, "locks", openNoFollowDirMode)
 	if lErr != nil {
 		if errors.Is(lErr, os.ErrNotExist) || errors.Is(lErr, svn.ErrFSCorrupt) {
@@ -161,9 +163,131 @@ func recordReservedInDirFD(dbFD int, set *reservedInodeSet) error {
 	return fmt.Errorf("inspect locks/write-lock: %w", stErr)
 }
 
+func recordProtorevLocksInDirFD(dbFD int, set *reservedInodeSet) error {
+	fd, err := openatNoFollowModeEINTR(dbFD, "txn-protorevs", os.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, svn.ErrFSCorrupt) {
+			return nil
+		}
+		return fmt.Errorf("open txn-protorevs directory: %w", err)
+	}
+	dirFile := os.NewFile(uintptr(fd), "txn-protorevs")
+	names, rErr := dirFile.Readdirnames(-1)
+	if rErr == nil {
+		rawFD := int(dirFile.Fd())
+		for _, name := range names {
+			if !strings.HasSuffix(name, ".rev-lock") {
+				continue
+			}
+			var st unix.Stat_t
+			if sErr := fstatatNoFollowChecked(rawFD, name, &st); sErr == nil {
+				set.addStat(&st)
+			} else if !errors.Is(sErr, os.ErrNotExist) && !isNoFollowRejectErr(sErr) && !errors.Is(sErr, svn.ErrFSCorrupt) {
+				rErr = fmt.Errorf("inspect txn-protorevs/%s: %w", name, sErr)
+				break
+			}
+		}
+	}
+	_ = dirFile.Close()
+	if rErr != nil {
+		return fmt.Errorf("scan txn-protorevs: %w", rErr)
+	}
+	return nil
+}
+
+func listLegacyTxnDirsInDirFD(dbFD int) ([]string, error) {
+	fd, err := openatNoFollowModeEINTR(dbFD, "transactions", os.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, svn.ErrFSCorrupt) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("open transactions directory: %w", err)
+	}
+	dirFile := os.NewFile(uintptr(fd), "transactions")
+	names, rErr := dirFile.Readdirnames(-1)
+	_ = dirFile.Close()
+	if rErr != nil {
+		return nil, fmt.Errorf("scan transactions: %w", rErr)
+	}
+	var txnDirs []string
+	for _, name := range names {
+		if strings.HasSuffix(name, ".txn") {
+			txnDirs = append(txnDirs, name)
+		}
+	}
+	return txnDirs, nil
+}
+
+func recordLegacyTxnLocksLowFD(dbDir string, dbStat *unix.Stat_t, txnDirs []string, set *reservedInodeSet) (int, error) {
+	reDBFD, err := reopenSameDBFD(dbDir, dbStat, svn.NewError(svn.ErrFSCorrupt, "repository db changed during scan"))
+	if err != nil {
+		return -1, err
+	}
+	txnsFD, tErr := openatNoFollowModeEINTR(reDBFD, "transactions", openNoFollowDirMode)
+	_ = unix.Close(reDBFD)
+	if tErr != nil {
+		if errors.Is(tErr, os.ErrNotExist) || errors.Is(tErr, svn.ErrFSCorrupt) {
+			return reopenSameDBFD(dbDir, dbStat, svn.NewError(svn.ErrFSCorrupt, "repository db changed during scan"))
+		}
+		return -1, fmt.Errorf("open transactions directory: %w", tErr)
+	}
+	for _, txnName := range txnDirs {
+		txnFD, oErr := openatNoFollowModeEINTR(txnsFD, txnName, openNoFollowDirMode)
+		if oErr != nil {
+			if errors.Is(oErr, os.ErrNotExist) || errors.Is(oErr, svn.ErrFSCorrupt) {
+				continue
+			}
+			_ = unix.Close(txnsFD)
+			return -1, fmt.Errorf("open transactions/%s: %w", txnName, oErr)
+		}
+		var lkSt unix.Stat_t
+		sErr := fstatatNoFollowChecked(txnFD, "rev-lock", &lkSt)
+		_ = unix.Close(txnFD)
+		if sErr == nil {
+			set.addStat(&lkSt)
+		} else if !errors.Is(sErr, os.ErrNotExist) && !isNoFollowRejectErr(sErr) && !errors.Is(sErr, svn.ErrFSCorrupt) {
+			_ = unix.Close(txnsFD)
+			return -1, fmt.Errorf("inspect transactions/%s/rev-lock: %w", txnName, sErr)
+		}
+	}
+	_ = unix.Close(txnsFD)
+	return reopenSameDBFD(dbDir, dbStat, svn.NewError(svn.ErrFSCorrupt, "repository db changed during scan"))
+}
+
+func recordReservedInDirFD(dbFD int, set *reservedInodeSet) ([]string, error) {
+	for _, name := range [...]string{
+		"write-lock",
+		"txn-current-lock",
+		"pack-lock",
+		"rev-prop-atomicsMutex",
+		"rep-cache.db",
+		"rep-cache.db-journal",
+		"rep-cache.db-wal",
+		"rep-cache.db-shm",
+	} {
+		var st unix.Stat_t
+		err := fstatatNoFollowChecked(dbFD, name, &st)
+		if err == nil {
+			set.addStat(&st)
+			continue
+		}
+		if errors.Is(err, os.ErrNotExist) || isNoFollowRejectErr(err) {
+			continue
+		}
+		return nil, fmt.Errorf("inspect %s: %w", name, err)
+	}
+	if err := recordLocksSubdirInDirFD(dbFD, set); err != nil {
+		return nil, err
+	}
+	if err := recordProtorevLocksInDirFD(dbFD, set); err != nil {
+		return nil, err
+	}
+	return listLegacyTxnDirsInDirFD(dbFD)
+}
+
 // openPinnedDBReserved opens dbDir with a search-only descriptor, records its
-// directory Stat_t and reserved lock/rep-cache inodes (peak <= 2 FDs), and
-// returns the open dbFD (-1 when dbDir does not exist) so callers bind
+// directory Stat_t and reserved lock/rep-cache/txn-lock inodes (peak <= 2 FDs),
+// and returns the open dbFD (-1 when dbDir does not exist) so callers bind
 // subsequent opens to the exact scanned db directory.
 func openPinnedDBReserved(dbDir string) (int, unix.Stat_t, reservedInodeSet, error) {
 	if dbDir == "" {
@@ -182,9 +306,18 @@ func openPinnedDBReserved(dbDir string) (int, unix.Stat_t, reservedInodeSet, err
 		return -1, unix.Stat_t{}, reservedInodeSet{}, fmt.Errorf("fstat repository db: %w", fErr)
 	}
 	var set reservedInodeSet
-	if recErr := recordReservedInDirFD(dbFD, &set); recErr != nil {
+	txnDirs, recErr := recordReservedInDirFD(dbFD, &set)
+	if recErr != nil {
 		_ = unix.Close(dbFD)
 		return -1, unix.Stat_t{}, reservedInodeSet{}, recErr
+	}
+	if len(txnDirs) > 0 {
+		_ = unix.Close(dbFD)
+		var lErr error
+		dbFD, lErr = recordLegacyTxnLocksLowFD(dbDir, &dbStat, txnDirs, &set)
+		if lErr != nil {
+			return -1, unix.Stat_t{}, reservedInodeSet{}, lErr
+		}
 	}
 	return dbFD, dbStat, set, nil
 }
@@ -241,14 +374,6 @@ func stepFromDirFDNoFollow(curFD int, relDir, corruptMsg string) (int, error) {
 		curFD = nextFD
 	}
 	return curFD, nil
-}
-
-func stepToNoFollowParentUnix(startDir, relDir, corruptMsg string) (int, error) {
-	curFD, err := openDirSearchUnix(startDir)
-	if err != nil {
-		return -1, fmt.Errorf("open directory %s: %w", startDir, err)
-	}
-	return stepFromDirFDNoFollow(curFD, relDir, corruptMsg)
 }
 
 func isTooManyOpenFiles(err error) bool {
@@ -308,28 +433,68 @@ func openPinnedLeafDirectUnix(
 	return f, info, nil
 }
 
-func revFileStillMatchesPlatform(dbDir, relKey string, entry *cachedRevFile) bool {
+func revFileCheckPlatform(dbDir, relKey string, entry *cachedRevFile) (bool, bool) {
 	if entry == nil || entry.info == nil {
-		return false
+		return false, false
 	}
 	entrySt, ok := entry.info.Sys().(*syscall.Stat_t)
 	if !ok || entrySt == nil {
-		return false
+		return false, false
 	}
-	parentFD, err := stepToNoFollowParentUnix(dbDir, filepath.Dir(relKey), "revision file is not a regular file")
+	dbFD, _, reserved, resErr := openPinnedDBReserved(dbDir)
+	if resErr != nil || dbFD < 0 {
+		return false, false
+	}
+	entryDev, entryIno := statU64(entrySt.Dev), statU64(entrySt.Ino)
+	if reserved.containsDevIno(entryDev, entryIno) {
+		_ = unix.Close(dbFD)
+		return false, true
+	}
+	parentFD, err := stepFromDirFDNoFollow(dbFD, filepath.Dir(relKey), "revision file is not a regular file")
 	if err != nil {
-		return false
+		return false, false
 	}
 	var st unix.Stat_t
 	stErr := fstatatNoFollowChecked(parentFD, filepath.Base(relKey), &st)
 	_ = unix.Close(parentFD)
 	if stErr != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return false
+		return false, false
 	}
-	return statU64(st.Dev) == statU64(entrySt.Dev) &&
-		statU64(st.Ino) == statU64(entrySt.Ino) &&
+	if reserved.containsStat(&st) {
+		return false, statU64(st.Dev) == entryDev && statU64(st.Ino) == entryIno
+	}
+	matches := statU64(st.Dev) == entryDev &&
+		statU64(st.Ino) == entryIno &&
 		st.Size == entry.size &&
 		time.Unix(statI64(st.Mtim.Sec), statI64(st.Mtim.Nsec)).Equal(entry.info.ModTime())
+	return matches, false
+}
+
+func revFileAliasesReservedUnix(dbDir string, info os.FileInfo) bool {
+	if dbDir == "" || info == nil {
+		return false
+	}
+	entrySt, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || entrySt == nil {
+		return false
+	}
+	dbFD, _, reserved, err := openPinnedDBReserved(dbDir)
+	if err != nil || dbFD < 0 {
+		return false
+	}
+	_ = unix.Close(dbFD)
+	return reserved.containsDevIno(statU64(entrySt.Dev), statU64(entrySt.Ino))
+}
+
+func retireCachedRevFilePlatform(dbDir string, f *os.File, info os.FileInfo, knownAliased bool) error {
+	if f == nil {
+		return nil
+	}
+	if knownAliased || revFileAliasesReservedUnix(dbDir, info) {
+		parkAliasedOSFile(f)
+		return nil
+	}
+	return f.Close() //nolint:wrapcheck // caller wraps if needed
 }
 
 func openVerifiedLeafWithFallback(

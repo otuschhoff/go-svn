@@ -58,17 +58,34 @@ func lstatRegularRevInRoot(dbRoot *os.Root, relPath string) (os.FileInfo, error)
 	return info, nil
 }
 
-func revFileStillMatchesPlatform(dbDir, relKey string, entry *cachedRevFile) bool {
+func revFileCheckPlatform(dbDir, relKey string, entry *cachedRevFile) (bool, bool) {
 	if entry == nil || entry.info == nil {
-		return false
+		return false, false
 	}
 	dbRoot, err := os.OpenRoot(dbDir)
 	if err != nil {
-		return false
+		return false, false
 	}
-	diskInfo, statErr := lstatRegularRevInRoot(dbRoot, relKey)
+	aliased := aliasesDBLockFile(dbRoot, entry.info)
+	var (
+		diskInfo os.FileInfo
+		statErr  error
+	)
+	if !aliased {
+		diskInfo, statErr = lstatRegularRevInRoot(dbRoot, relKey)
+	}
 	_ = dbRoot.Close()
-	return revFileMatchesDisk(entry, diskInfo, statErr)
+	if aliased {
+		return false, false
+	}
+	return revFileMatchesDisk(entry, diskInfo, statErr), false
+}
+
+func retireCachedRevFilePlatform(_ string, f *os.File, _ os.FileInfo, _ bool) error {
+	if f == nil {
+		return nil
+	}
+	return f.Close() //nolint:wrapcheck // caller wraps if needed
 }
 
 func openRevisionPlatformOnce(dbDir, relPath string, retries int) (*os.File, bool, error) {

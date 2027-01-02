@@ -600,6 +600,46 @@ func openDBRootTempFile(dbRoot *os.Root, prefix string, mode os.FileMode) (*os.F
 	return f, tmpRel, nil
 }
 
+func aliasesProtorevLockFile(dbRoot *os.Root, info os.FileInfo) bool {
+	protoDir, err := dbRoot.Open("txn-protorevs")
+	if err != nil {
+		return false
+	}
+	names, _ := protoDir.Readdirnames(-1)
+	_ = protoDir.Close()
+	for _, name := range names {
+		if !strings.HasSuffix(name, ".rev-lock") {
+			continue
+		}
+		if lockInfo, lErr := dbRoot.Lstat("txn-protorevs/" + name); lErr == nil && os.SameFile(info, lockInfo) {
+			return true
+		}
+	}
+	return false
+}
+
+func aliasesLegacyTxnLockFile(dbRoot *os.Root, info os.FileInfo) bool {
+	txnsDir, err := dbRoot.Open("transactions")
+	if err != nil {
+		return false
+	}
+	names, _ := txnsDir.Readdirnames(-1)
+	_ = txnsDir.Close()
+	for _, name := range names {
+		if !strings.HasSuffix(name, ".txn") {
+			continue
+		}
+		dInfo, dErr := dbRoot.Lstat("transactions/" + name)
+		if dErr != nil || dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
+			continue
+		}
+		if lockInfo, lErr := dbRoot.Lstat("transactions/" + name + "/rev-lock"); lErr == nil && os.SameFile(info, lockInfo) {
+			return true
+		}
+	}
+	return false
+}
+
 func aliasesDBLockFile(dbRoot *os.Root, info os.FileInfo) bool {
 	if info == nil {
 		return false
@@ -619,7 +659,7 @@ func aliasesDBLockFile(dbRoot *os.Root, info os.FileInfo) bool {
 			return true
 		}
 	}
-	return false
+	return aliasesProtorevLockFile(dbRoot, info) || aliasesLegacyTxnLockFile(dbRoot, info)
 }
 
 type uuidBackup struct {
