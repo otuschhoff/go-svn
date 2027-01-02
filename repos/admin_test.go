@@ -768,8 +768,13 @@ func TestDumpExplicitRangeZeroAndLoadRangeHooksIgnoreDates(t *testing.T) {
 	t.Cleanup(func() { _ = dst.Close() })
 
 	var hooksCalled []string
-	hookedDst := dst.WithHookRunner(func(_ context.Context, name string, _ []string, _ []byte) (string, error) {
+	hookedDst := dst.WithHookRunner(func(hCtx context.Context, name string, args []string, _ []byte) (string, error) {
 		hooksCalled = append(hooksCalled, name)
+		if name == "pre-commit" && len(args) >= 2 {
+			if tx, openErr := dst.OpenTxn(hCtx, args[1]); openErr == nil {
+				_ = tx.ChangeProperty(hCtx, "svn:txn-user-agent", []byte("hook-agent"))
+			}
+		}
 		return "", nil
 	})
 	var loadedPairs [][2]svn.Revnum
@@ -799,6 +804,9 @@ func TestDumpExplicitRangeZeroAndLoadRangeHooksIgnoreDates(t *testing.T) {
 	}
 	if string(props[svnprops.Date]) == oldDate {
 		t.Fatalf("IgnoreDates preserved old dump timestamp %q", oldDate)
+	}
+	if _, leaked := props["svn:txn-user-agent"]; leaked {
+		t.Fatal("expected ephemeral svn:txn-user-agent property added by pre-commit hook to be stripped before commit")
 	}
 
 	// Pre-commit hook veto aborts Load cleanly without advancing HEAD.

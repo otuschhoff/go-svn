@@ -802,6 +802,9 @@ func (repository *Repository) finishLoadRevisionWithOptions(ctx context.Context,
 			return abortLoad(ctx, revision, hookErr)
 		}
 	}
+	if _, stripErr := stripTxnProperties(ctx, revision.transaction); stripErr != nil {
+		return abortLoad(ctx, revision, stripErr)
+	}
 	committed, err := revision.transaction.Commit(ctx, nil, false)
 	// libsvn_repos/load-fs-vtable.c:1120-1137 clears post-publication errors.
 	if !committed.IsValid() {
