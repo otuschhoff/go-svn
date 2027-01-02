@@ -9,12 +9,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/repos"
 )
+
+var lockTargetTestSchemeSeq atomic.Uint64
 
 func TestPrepareLockTargetsWithoutAuthority(t *testing.T) {
 	t.Parallel()
@@ -23,9 +26,10 @@ func TestPrepareLockTargetsWithoutAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = repo.Close() })
 	root := repo.URL()
 	local := strings.Replace(root, "file://", "file:", 1)
-	scheme := fmt.Sprintf("locktest%p", repo)
+	scheme := fmt.Sprintf("locktest%d", lockTargetTestSchemeSeq.Add(1))
 	ra.Register(scheme, func(ctx context.Context, u *url.URL, cb *ra.Callbacks) (ra.Session, string, error) {
 		return ra.Open(ctx, root+"/"+u.Opaque, cb)
 	})
