@@ -92,7 +92,10 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 	if err != nil {
 		return nil, fmt.Errorf("resolve new repository path %q: %w", repositoryPath, err)
 	}
-	if err = os.Mkdir(absolute, repoDirMode); err != nil {
+	// Match Apache Subversion svn_io_dir_make(..., APR_OS_DEFAULT, ...): pass
+	// 0755 (repoDirMode) so the caller's process umask governs group/world bits
+	// for shared file://, svnserve, and httpd repository layouts.
+	if err = os.Mkdir(absolute, repoDirMode); err != nil { //nolint:gosec // G301: 0755 intentionally defers group/world restriction to process umask per Subversion
 		return nil, err //nolint:wrapcheck // Preserve *os.PathError for callers using os.IsExist on an existing destination.
 	}
 	cleanup := true

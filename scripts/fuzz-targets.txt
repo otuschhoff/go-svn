@@ -5,7 +5,10 @@
 ./config FuzzParse
 ./delta FuzzDecoder
 ./delta FuzzTxDeltaRoundTrip
+./fs/fsfs FuzzConfigAndMetadata
+./fs/fsfs FuzzLockDigestAndDeltaStream
 ./fs/fsfs FuzzLowLevelParsers
+./fs/fsfs FuzzPackedRevpropsAndManifest
 ./internal/lz4 FuzzDecodeBlock
 ./mergeinfo FuzzParse
 ./props FuzzTranslateRoundTrip

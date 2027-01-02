@@ -126,10 +126,9 @@ func readConfigWithCtx(done <-chan struct{}, ctxErr func() error, path string, f
 }
 
 func readConfigInDBWithCtx(done <-chan struct{}, ctxErr func() error, dbDir, path string, format int) (Config, error) {
-	result := defaultConfig(format)
 	raw, err := readRegularFileBoundedInDB(done, ctxErr, dbDir, path, maxFSFSConfBytes)
 	if errors.Is(err, os.ErrNotExist) {
-		return result, nil
+		return defaultConfig(format), nil
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -143,6 +142,10 @@ func readConfigInDBWithCtx(done <-chan struct{}, ctxErr func() error, dbDir, pat
 		}
 		return Config{}, fmt.Errorf("read fsfs.conf: %w", err)
 	}
+	return parseConfigBytes(raw, format)
+}
+
+func parseConfigBytes(raw []byte, format int) (Config, error) {
 	if bytes.IndexByte(raw, 0) >= 0 {
 		return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf contains NUL byte")
 	}
@@ -150,6 +153,8 @@ func readConfigInDBWithCtx(done <-chan struct{}, ctxErr func() error, dbDir, pat
 	if parseErr != nil {
 		return Config{}, svn.Wrap(svn.ErrFSCorrupt, "parse fsfs.conf: "+parseErr.Error(), parseErr)
 	}
+	result := defaultConfig(format)
+	var err error
 	if result.FailStop, err = configBool(document, "caches", "fail-stop", result.FailStop); err != nil {
 		return Config{}, err
 	}

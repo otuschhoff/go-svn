@@ -285,7 +285,10 @@ jobs:
           - { package: ./config, target: FuzzParse }
           - { package: ./delta, target: FuzzDecoder }
           - { package: ./delta, target: FuzzTxDeltaRoundTrip }
+          - { package: ./fs/fsfs, target: FuzzConfigAndMetadata }
+          - { package: ./fs/fsfs, target: FuzzLockDigestAndDeltaStream }
           - { package: ./fs/fsfs, target: FuzzLowLevelParsers }
+          - { package: ./fs/fsfs, target: FuzzPackedRevpropsAndManifest }
           - { package: ./internal/lz4, target: FuzzDecodeBlock }
           - { package: ./mergeinfo, target: FuzzParse }
           - { package: ./props, target: FuzzTranslateRoundTrip }
