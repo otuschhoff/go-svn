@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,9 +34,11 @@ const (
 	repoConfigRel          = "db/fsfs.conf"
 	repoWrapperDirMode     = 0o755
 	repoLockSeedMode       = 0o666
-	repoWritableClearMode  = 0o666
+	hotcopyStagingMode     = 0o600
+	ownerWritePerm         = 0o200
 	defaultRepoFormatNum   = 5
 	legacyRepoFormatNum    = 3
+	maxRepoFormatNum       = 1000
 	minMergeinfoRepoFormat = 5
 	minMergeinfoFSFormat   = 3
 	hotcopyCopyBufBytes    = 64 << 10
@@ -421,7 +424,7 @@ func openOptionalInfoRoot(repoPath string) (*os.Root, int, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("open repository root: %w", err)
 	}
-	if parsedFmt, ok := readOptionalSmallIntInRoot(repoRoot, repoFormatFile); ok {
+	if parsedFmt, ok := readOptionalSmallIntInRoot(repoRoot, repoFormatFile); ok && parsedFmt <= maxRepoFormatNum {
 		return repoRoot, int(parsedFmt), nil
 	}
 	return repoRoot, defaultRepoFormatNum, nil
@@ -592,13 +595,14 @@ func syncReposWrapperInRoot(ctx context.Context, srcPath, dstAbs string) error {
 	}
 	defer func() { _ = dstRoot.Close() }()
 
-	// Match Apache Subversion svn_io_dir_make (0755 under process umask).
+	// Match Apache Subversion svn_io_dir_make (0755 under process umask) while
+	// rejecting pre-existing symlinks or files on incremental destinations.
 	for _, dir := range [...]string{repoConfDir, repoHooksDir, repoLocksDir} {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		if err = dstRoot.MkdirAll(dir, repoWrapperDirMode); err != nil {
-			return fmt.Errorf("create destination %s: %w", dir, err)
+		if err = ensureRegularDirInRoot(dstRoot, dir, dir); err != nil {
+			return err
 		}
 	}
 	for _, lockRel := range [...]string{repoDBLockFile, repoDBLogsLockFile} {
@@ -613,6 +617,23 @@ func syncReposWrapperInRoot(ctx context.Context, srcPath, dstAbs string) error {
 		return err
 	}
 	return copyOptionalSubtreeInRoot(ctx, srcRoot, dstRoot, repoHooksDir)
+}
+
+func ensureRegularDirInRoot(root *os.Root, name, label string) error {
+	info, err := root.Lstat(name)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return svn.NewError(svn.ErrFSCorrupt, "destination "+label+" is not a regular directory")
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat destination %s: %w", label, err)
+	}
+	if mkErr := root.Mkdir(name, repoWrapperDirMode); mkErr != nil {
+		return fmt.Errorf("create destination %s: %w", label, mkErr)
+	}
+	return nil
 }
 
 func ensureHotcopyLockSeedInRoot(dstRoot *os.Root, rel string) error {
@@ -724,8 +745,8 @@ func copyOneSubtreeEntry(ctx context.Context, srcSub, dstSub *os.Root, parentLab
 		return svn.NewError(svn.ErrFSCorrupt, "source "+entryLabel+" is a symbolic link")
 	}
 	if info.IsDir() {
-		if err = dstSub.MkdirAll(name, repoWrapperDirMode); err != nil {
-			return fmt.Errorf("create destination %s: %w", entryLabel, err)
+		if err = ensureRegularDirInRoot(dstSub, name, entryLabel); err != nil {
+			return err
 		}
 		childSrc, oErr := srcSub.OpenRoot(name)
 		if oErr != nil {
@@ -746,6 +767,13 @@ func copyOneSubtreeEntry(ctx context.Context, srcSub, dstSub *os.Root, parentLab
 }
 
 func copyRegularAtomicInSubRoot(ctx context.Context, srcSub, dstSub *os.Root, name string, perm os.FileMode) error {
+	if dstInfo, dstErr := dstSub.Lstat(name); dstErr == nil {
+		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
+			return svn.NewError(svn.ErrFSCorrupt, "destination "+name+" is not a regular file")
+		}
+	} else if !errors.Is(dstErr, os.ErrNotExist) {
+		return fmt.Errorf("stat destination %s: %w", name, dstErr)
+	}
 	inF, err := srcSub.Open(name)
 	if err != nil {
 		return fmt.Errorf("open source %s: %w", name, err)
@@ -778,7 +806,7 @@ func copyRegularAtomicInSubRoot(ctx context.Context, srcSub, dstSub *os.Root, na
 	if err = outF.Close(); err != nil {
 		return fmt.Errorf("close staged %s: %w", name, err)
 	}
-	clearReadOnlyBeforeReplaceInRoot(dstSub, name)
+	clearWindowsReadOnlyBeforeReplaceInRoot(dstSub, name)
 	if err = dstSub.Rename(tmpName, name); err != nil {
 		return fmt.Errorf("publish %s: %w", name, err)
 	}
@@ -786,12 +814,15 @@ func copyRegularAtomicInSubRoot(ctx context.Context, srcSub, dstSub *os.Root, na
 	return nil
 }
 
-func clearReadOnlyBeforeReplaceInRoot(dstSub *os.Root, name string) {
-	info, err := dstSub.Lstat(name)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o200 != 0 {
+func clearWindowsReadOnlyBeforeReplaceInRoot(dstSub *os.Root, name string) {
+	if runtime.GOOS != "windows" {
 		return
 	}
-	_ = dstSub.Chmod(name, repoWritableClearMode)
+	info, err := dstSub.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&ownerWritePerm != 0 {
+		return
+	}
+	_ = dstSub.Chmod(name, info.Mode().Perm()|ownerWritePerm)
 }
 
 func createHotcopyTempInRoot(dstSub *os.Root) (*os.File, string, error) {
@@ -799,7 +830,9 @@ func createHotcopyTempInRoot(dstSub *os.Root) (*os.File, string, error) {
 	for range maxHotcopyTempRetries {
 		seq := strconv.AppendUint(numBuf[:0], reposTmpSeq.Add(1), 36)
 		tmpName := ".gosvn-hc-tmp-" + string(seq)
-		f, err := dstSub.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, repoLockSeedMode)
+		// Stage with owner-only 0600 permissions so restricted config files such
+		// as conf/passwd are never world-readable while copying before Chmod.
+		f, err := dstSub.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, hotcopyStagingMode)
 		if err == nil {
 			return f, tmpName, nil
 		}

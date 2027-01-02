@@ -153,6 +153,37 @@ func (o *cliOptions) flagSet() *flag.FlagSet {
 	return f
 }
 
+type adminErrWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (ew *adminErrWriter) Write(p []byte) (int, error) {
+	if ew.err != nil {
+		return 0, ew.err
+	}
+	n, err := ew.w.Write(p)
+	if err != nil {
+		ew.err = err
+	}
+	return n, err
+}
+
+func flagTakesSeparateValue(tok string) bool {
+	if strings.Contains(tok, "=") {
+		return false
+	}
+	name := strings.TrimLeft(tok, "-")
+	switch name {
+	case "r", "revision", "t", "transaction", "F", "file", "M", "memory-cache-size",
+		"fs-type", "compatible-version", "parent-dir",
+		"cache-txdeltas", "cache-fulltexts", "cache-revprops", "cache-nodeprops", "block-read":
+		return true
+	default:
+		return false
+	}
+}
+
 func expandCompactShortArg(arg string) string {
 	for _, short := range [...]string{"-r", "-t", "-F", "-M"} {
 		if strings.HasPrefix(arg, short) && len(arg) > len(short) && arg[len(short)] != '=' {
@@ -162,14 +193,37 @@ func expandCompactShortArg(arg string) string {
 	return arg
 }
 
+func normalizeFlagTokensOnly(args []string) {
+	expectValue := false
+	for i, tok := range args {
+		if expectValue {
+			expectValue = false
+			continue
+		}
+		if tok == "--" {
+			return
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			continue
+		}
+		expanded := expandCompactShortArg(tok)
+		args[i] = expanded
+		expectValue = flagTakesSeparateValue(expanded)
+	}
+}
+
+func markVisitedCacheFlags(f *flag.FlagSet, o *cliOptions) {
+	f.Visit(func(fl *flag.Flag) {
+		switch fl.Name {
+		case "M", "memory-cache-size", "cache-txdeltas", "cache-fulltexts", "cache-revprops", "cache-nodeprops", "block-read":
+			o.cacheFlagSet = true
+		}
+	})
+}
+
 func parseInterleavedArgs(f *flag.FlagSet, o *cliOptions, rawArgs []string) ([]string, error) {
 	args := slices.Clone(rawArgs)
-	for i, tok := range args {
-		if tok == "--" {
-			break
-		}
-		args[i] = expandCompactShortArg(tok)
-	}
+	normalizeFlagTokensOnly(args)
 	var positional []string
 	for len(args) > 0 {
 		if args[0] == "--" {
@@ -179,14 +233,9 @@ func parseInterleavedArgs(f *flag.FlagSet, o *cliOptions, rawArgs []string) ([]s
 		if err := f.Parse(args); err != nil {
 			return nil, svn.NewError(svn.ErrCLArgParsingError, err.Error())
 		}
+		markVisitedCacheFlags(f, o)
 		remaining := f.Args()
 		consumed := len(args) - len(remaining)
-		for _, tok := range args[:consumed] {
-			if strings.HasPrefix(tok, "-M") || strings.HasPrefix(tok, "--memory-cache-size") ||
-				strings.HasPrefix(tok, "--cache-") || strings.HasPrefix(tok, "--block-read") {
-				o.cacheFlagSet = true
-			}
-		}
 		if consumed > 0 && args[consumed-1] == "--" {
 			positional = append(positional, remaining...)
 			break
@@ -215,6 +264,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if stderr == nil {
 		stderr = io.Discard
 	}
+	outW := &adminErrWriter{w: stdout}
 	var opts cliOptions
 	f := opts.flagSet()
 	positional, err := parseInterleavedArgs(f, &opts, args)
@@ -222,7 +272,11 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		reportAdminError(stderr, err)
 		return exitErr
 	}
-	if code, handled := handleMetaFlags(&opts, positional, stdout, stderr); handled {
+	if code, handled := handleMetaFlags(&opts, positional, outW, stderr); handled {
+		if code == exitOK && outW.err != nil {
+			reportAdminError(stderr, outW.err)
+			return exitErr
+		}
 		return code
 	}
 	if len(positional) == 0 {
@@ -238,8 +292,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		reportAdminError(stderr, err)
 		return exitErr
 	}
-	if err = executeSubcommand(ctx, sub, positional[1:], &opts, stdin, stdout, stderr); err != nil {
+	if err = executeSubcommand(ctx, sub, positional[1:], &opts, stdin, outW, stderr); err != nil {
 		reportAdminError(stderr, err)
+		return exitErr
+	}
+	if outW.err != nil {
+		reportAdminError(stderr, outW.err)
 		return exitErr
 	}
 	return exitOK

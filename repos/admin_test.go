@@ -556,7 +556,10 @@ func TestHotcopyWrapperHooksConfAndSymlinkConfinement(t *testing.T) {
 	if err = os.MkdirAll(filepath.Join(srcDir, "conf", "extra"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(filepath.Join(srcDir, "conf", "extra", "custom.conf"), []byte("k = v1\n"), 0o644); err != nil {
+	if err = os.WriteFile(filepath.Join(srcDir, "conf", "extra", "custom.conf"), []byte("k = v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(filepath.Join(srcDir, "conf", "passwd"), 0o400); err != nil {
 		t.Fatal(err)
 	}
 	commitSimpleFile(t, repo, "/doc.txt", "v1\n", "r1")
@@ -584,6 +587,10 @@ func TestHotcopyWrapperHooksConfAndSymlinkConfinement(t *testing.T) {
 		st, sErr := dstOSRoot.Stat(filepath.Join("hooks", "pre-commit"))
 		if sErr != nil || st.Mode().Perm()&0o111 == 0 {
 			t.Fatalf("expected executable hook in hotcopy, got mode=%v err=%v", st.Mode(), sErr)
+		}
+		pwSt, pErr := dstOSRoot.Stat(filepath.Join("conf", "passwd"))
+		if pErr != nil || pwSt.Mode().Perm() != 0o400 {
+			t.Fatalf("expected 0400 conf/passwd in hotcopy, got mode=%o err=%v", pwSt.Mode().Perm(), pErr)
 		}
 	}
 	copiedExtra, err := dstOSRoot.ReadFile(filepath.Join("conf", "extra", "custom.conf"))
@@ -654,12 +661,24 @@ func assertHotcopySymlinkRejectedOnUnix(t *testing.T, repo *Repository, srcDir, 
 	if _, statErr := os.Lstat(freshFailDst); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("failed fresh Hotcopy left %s behind (statErr=%v)", freshFailDst, statErr)
 	}
-	// 2. Incremental hotcopy onto existing backup must reject symlink WITHOUT deleting existing backup.
+	// 2. Incremental hotcopy onto existing backup must reject source symlink WITHOUT deleting existing backup.
 	if err := repo.Hotcopy(ctx, dstDir, HotcopyOptions{Incremental: true}); !errors.Is(err, svn.ErrFSCorrupt) {
 		t.Fatalf("incremental Hotcopy with hook symlink = %v, want ErrFSCorrupt", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(dstDir, "db", "current")); statErr != nil {
 		t.Fatalf("failed incremental Hotcopy damaged existing backup: %v", statErr)
+	}
+	_ = os.Remove(evilLink)
+
+	// 3. Destination internal symlink (e.g. dst/conf -> db) must be rejected before opening or writing.
+	if err := os.RemoveAll(filepath.Join(dstDir, "conf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("db", filepath.Join(dstDir, "conf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Hotcopy(ctx, dstDir, HotcopyOptions{Incremental: true}); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("incremental Hotcopy with dst conf->db symlink = %v, want ErrFSCorrupt", err)
 	}
 }
 
@@ -772,6 +791,85 @@ func TestDumpExplicitRangeZeroAndLoadRangeHooksIgnoreDates(t *testing.T) {
 	}
 	if txns, _ := dst.ListTransactions(ctx); len(txns) != 0 {
 		t.Fatalf("leaked transactions after vetoed Load: %v", txns)
+	}
+
+	// Post-commit hook MUST still execute when Notify returns an error after commit publication.
+	notifyBoom := errors.New("notify failed")
+	postRan := false
+	postAfterNotifyDst := dst.WithHookRunner(func(_ context.Context, name string, _ []string, _ []byte) (string, error) {
+		if name == "post-commit" {
+			postRan = true
+		}
+		return "", nil
+	})
+	if err = postAfterNotifyDst.Load(ctx, bytes.NewReader(fullDump.Bytes()), LoadOptions{
+		StartRevision:     3,
+		EndRevision:       3,
+		ExplicitRange:     true,
+		UsePostCommitHook: true,
+		Notify: func(_, _ svn.Revnum) error {
+			return notifyBoom
+		},
+	}); !errors.Is(err, notifyBoom) || !postRan {
+		t.Fatalf("Load with Notify error = %v (postRan=%v), want notifyBoom & postRan=true", err, postRan)
+	}
+
+	// Selective continuation with shifted copyfrom history:
+	// commit r4 in src copying /r2.txt@2 -> /copied-from-r2.txt, load r1..r2 into
+	// a non-empty shifted repo (landing as r4..r5), then selectively load r4..r4
+	// (after r3) and verify /copied-from-r2.txt resolves copyfrom r2 -> r5!
+	txnCopy, err := src.fs.BeginTxn(ctx, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyRoot, err := txnCopy.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = copyRoot.Copy(ctx, 2, "/r2.txt", "/copied-from-r2.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = txnCopy.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	var copyDump bytes.Buffer
+	if err = src.Dump(ctx, &copyDump, DumpOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	shiftedDir := filepath.Join(t.TempDir(), "shifted")
+	shifted, err := Create(ctx, shiftedDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = shifted.Close() })
+	// Seed 3 unrelated revisions so loaded r1..r2 land at r4..r5.
+	commitSimpleFile(t, shifted, "/seed1", "s1\n", "s1")
+	commitSimpleFile(t, shifted, "/seed2", "s2\n", "s2")
+	commitSimpleFile(t, shifted, "/seed3", "s3\n", "s3")
+	if err = shifted.Load(ctx, bytes.NewReader(copyDump.Bytes()), LoadOptions{
+		StartRevision: 1,
+		EndRevision:   2,
+		ExplicitRange: true,
+		UUID:          UUIDIgnore,
+	}); err != nil {
+		t.Fatalf("shifted Load r1..r2: %v", err)
+	}
+	if err = shifted.Load(ctx, bytes.NewReader(copyDump.Bytes()), LoadOptions{
+		StartRevision: 3,
+		EndRevision:   4,
+		ExplicitRange: true,
+		UUID:          UUIDIgnore,
+	}); err != nil {
+		t.Fatalf("shifted continuation Load r3..r4: %v", err)
+	}
+	r7Root, _, err := shifted.Root(ctx, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copiedBytes, err := ReadFile(ctx, r7Root, "/copied-from-r2.txt")
+	if err != nil || string(copiedBytes) != "two\n" {
+		t.Fatalf("copied-from-r2.txt in shifted r7 = (%q, %v), want %q", copiedBytes, err, "two\n")
 	}
 	_ = fsfs.CompressionZlib
 }

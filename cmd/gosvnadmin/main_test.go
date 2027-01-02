@@ -313,6 +313,50 @@ func TestTxnsLocksUUIDRevpropsDumpLoadAndHotcopyWorkflow(t *testing.T) {
 	if code, out, _ = execCLI(t, "", "info", hcDir); code != 0 || !strings.Contains(out, "Revisions: 3") || !strings.Contains(out, "UUID: "+customUUID) {
 		t.Fatalf("hotcopy info = (%d, %q)", code, out)
 	}
+
+	// Seed an uncommitted txn and a lock on hcDir so lstxns and lslocks emit non-empty stdout.
+	hcOpened, err := repos.Open(ctx, hcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = hcOpened.BeginTxnForCommit(ctx, repos.CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = hcOpened.WithUser("alice").Lock(ctx, "/c.txt", "", "alice", "lk", time.Time{}, false); err != nil {
+		t.Fatal(err)
+	}
+	_ = hcOpened.Close()
+
+	// Failing stdout writer (e.g. ENOSPC on redirected output) must return exit code 1 across read commands.
+	for _, subArgs := range [][]string{{"--version"}, {"help"}, {"info", hcDir}, {"lstxns", hcDir}, {"lslocks", hcDir}} {
+		var errBuf bytes.Buffer
+		rc := run(ctx, subArgs, strings.NewReader(""), failingStdoutWriter{}, &errBuf)
+		if rc == 0 || errBuf.Len() == 0 {
+			t.Fatalf("run(%v) with failing stdout = (rc=%d, stderr=%q), want non-zero exit", subArgs, rc, errBuf.String())
+		}
+	}
+}
+
+type failingStdoutWriter struct{}
+
+func (failingStdoutWriter) Write([]byte) (int, error) {
+	return 0, os.ErrClosed
+}
+
+func TestDashPrefixedFlagValueNotRewritten(t *testing.T) {
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+	repoDir := filepath.Join(workDir, "repo")
+	if code, _, errOut := execCLI(t, "", "create", repoDir); code != 0 {
+		t.Fatalf("create: %s", errOut)
+	}
+	code, out, errOut := execCLI(t, "", "dump", "-q", "--file", "-report.dump", repoDir)
+	if code != 0 || out != "" || errOut != "" {
+		t.Fatalf("dump --file -report.dump = (%d, %q, %q)", code, out, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "-report.dump")); err != nil {
+		t.Fatalf("expected literal -report.dump file: %v", err)
+	}
 }
 
 func TestParityWithReferenceSvnadmin(t *testing.T) {
