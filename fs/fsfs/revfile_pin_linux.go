@@ -3,6 +3,7 @@
 package fsfs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -11,11 +12,26 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+//nolint:gochecknoglobals // overridable in tests to verify procfs-less chroot fallback
+var procSelfFDPrefix = "/proc/self/fd/"
+
+func isProcFSUnavailable(rErr error) bool {
+	if errors.Is(rErr, os.ErrNotExist) || errors.Is(rErr, unix.ENOTDIR) || errors.Is(rErr, unix.ENOSYS) {
+		return true
+	}
+	if errors.Is(rErr, os.ErrPermission) {
+		var st unix.Stat_t
+		return unix.Stat(strings.TrimSuffix(procSelfFDPrefix, "/"), &st) != nil
+	}
+	return false
+}
+
 // openPinnedLeafReadOnly pins base inside parentFD using an O_PATH|O_NOFOLLOW
 // descriptor (whose close never triggers locks_remove_posix in Linux filp_close),
 // validates its regular-file type and inode identity, and then reopens that
-// exact verified inode read-only through /proc/self/fd/<N>. parentFD is always
-// closed before returning, keeping simultaneous transient descriptors <= 2.
+// exact verified inode read-only through /proc/self/fd/<N>. If procfs is not
+// mounted (e.g. a minimal chroot), it returns errProcFSUnavailable so the
+// caller falls back to quarantine-slot-protected openPinnedLeafDirectUnix.
 func openPinnedLeafReadOnly(
 	parentFD int,
 	base, displayName string,
@@ -23,7 +39,7 @@ func openPinnedLeafReadOnly(
 	reserved *reservedInodeSet,
 	allowSingleLinkReplace bool,
 ) (*os.File, os.FileInfo, error) {
-	if base == "." || base == ".." || strings.Contains(base, "..") || !validLockSegment.MatchString(base) {
+	if !validSingleSegmentName(base) {
 		_ = unix.Close(parentFD)
 		return nil, nil, errNotRegularMetadataFile
 	}
@@ -46,12 +62,15 @@ func openPinnedLeafReadOnly(
 		_ = unix.Close(pathFD)
 		return nil, nil, errNotRegularMetadataFile
 	}
-	procPath := "/proc/self/fd/" + strconv.Itoa(pathFD)
+	procPath := procSelfFDPrefix + strconv.Itoa(pathFD)
 	readFD, rErr := waitOpenEINTR(func() (int, error) {
 		return unix.Open(procPath, os.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	})
 	_ = unix.Close(pathFD)
 	if rErr != nil {
+		if isProcFSUnavailable(rErr) {
+			return nil, nil, errProcFSUnavailable
+		}
 		return nil, nil, fmt.Errorf("reopen verified %s: %w", base, rErr)
 	}
 	f := os.NewFile(uintptr(readFD), displayName)

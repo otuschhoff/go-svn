@@ -710,27 +710,17 @@ func statRegularMetadataHandle(f *os.File) (os.FileInfo, error) {
 	return info, nil
 }
 
-func metadataCandidateDBDir(cleanName string) string {
-	parent := filepath.Dir(cleanName)
-	if filepath.Base(parent) == "db" {
-		return parent
-	}
-	if filepath.Base(cleanName) == "format" {
-		return filepath.Join(parent, "db")
-	}
-	return ""
-}
-
 func openMetadataDescriptor(name string) (*os.File, os.FileInfo, error) {
-	return openMetadataDescriptorWithCtx(nil, nil, name)
+	return openMetadataDescriptorInDB(nil, nil, "", name)
 }
 
-// openMetadataDescriptorWithCtx opens name with openRevFileFlags (including
+// openMetadataDescriptorInDB opens name with openRevFileFlags (including
 // O_NONBLOCK on Unix so writerless FIFOs cannot block open), preserving
-// regular-file symlinks (e.g. "../shared-current") and repository directory
-// names containing ".." (e.g. "repo..backup") while rejecting repository
-// lock/rep-cache inode aliases before open(2) and respecting ctx on retries.
-func openMetadataDescriptorWithCtx(done <-chan struct{}, ctxErr func() error, name string) (*os.File, os.FileInfo, error) {
+// regular-file symlinks (e.g. "../shared-current" or "../shared..current") and
+// repository directory names containing ".." (e.g. "repo..backup") while
+// rejecting repository lock/rep-cache inode aliases under dbDir before open(2)
+// and respecting ctx on retries.
+func openMetadataDescriptorInDB(done <-chan struct{}, ctxErr func() error, dbDir, name string) (*os.File, os.FileInfo, error) {
 	cleanName := filepath.Clean(name)
 	delay := time.Millisecond
 	var timer *time.Timer
@@ -745,7 +735,7 @@ func openMetadataDescriptorWithCtx(done <-chan struct{}, ctxErr func() error, na
 				return nil, nil, cErr
 			}
 		}
-		f, info, retry, err := openVerifiedMetadataPlatformOnce(cleanName, retries)
+		f, info, retry, err := openVerifiedMetadataPlatformOnce(dbDir, cleanName, retries)
 		if !retry {
 			return f, info, err
 		}
@@ -755,8 +745,8 @@ func openMetadataDescriptorWithCtx(done <-chan struct{}, ctxErr func() error, na
 	}
 }
 
-func readRegularFileBoundedWithCtx(done <-chan struct{}, ctxErr func() error, name string, limit int64) ([]byte, error) {
-	f, info, err := openMetadataDescriptorWithCtx(done, ctxErr, name)
+func readRegularFileBoundedInDB(done <-chan struct{}, ctxErr func() error, dbDir, name string, limit int64) ([]byte, error) {
+	f, info, err := openMetadataDescriptorInDB(done, ctxErr, dbDir, name)
 	if err != nil {
 		return nil, err
 	}
@@ -783,11 +773,11 @@ func readRegularFileBoundedWithCtx(done <-chan struct{}, ctxErr func() error, na
 }
 
 func readBoundedFile(name string, limit int64) ([]byte, error) {
-	return readBoundedFileWithCtx(nil, nil, name, limit)
+	return readBoundedDBFileWithCtx(nil, nil, "", name, limit)
 }
 
-func readBoundedFileWithCtx(done <-chan struct{}, ctxErr func() error, name string, limit int64) ([]byte, error) {
-	data, err := readRegularFileBoundedWithCtx(done, ctxErr, name, limit)
+func readBoundedDBFileWithCtx(done <-chan struct{}, ctxErr func() error, dbDir, name string, limit int64) ([]byte, error) {
+	data, err := readRegularFileBoundedInDB(done, ctxErr, dbDir, name, limit)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err

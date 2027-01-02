@@ -117,12 +117,8 @@ func openRevisionPlatformOnce(dbDir, relPath string, retries int) (*os.File, boo
 	return f, false, nil
 }
 
-func aliasesMetadataLockOther(cleanName string, info os.FileInfo) (bool, error) {
-	if info == nil {
-		return false, nil
-	}
-	dbDir := metadataCandidateDBDir(cleanName)
-	if dbDir == "" {
+func aliasesMetadataLockOther(dbDir string, info os.FileInfo) (bool, error) {
+	if info == nil || dbDir == "" {
 		return false, nil
 	}
 	dbRoot, err := os.OpenRoot(dbDir)
@@ -137,7 +133,7 @@ func aliasesMetadataLockOther(cleanName string, info os.FileInfo) (bool, error) 
 	return aliased, nil
 }
 
-func checkMetadataTargetBeforeOpenOther(cleanName string) error {
+func checkMetadataTargetBeforeOpenOther(dbDir, cleanName string) error {
 	resolved, evalErr := filepath.EvalSymlinks(cleanName)
 	if evalErr != nil {
 		return nil //nolint:nilerr // defer openMetadataOnce error classification
@@ -154,7 +150,7 @@ func checkMetadataTargetBeforeOpenOther(cleanName string) error {
 	if !info.Mode().IsRegular() {
 		return errNotRegularMetadataFile
 	}
-	aliased, aErr := aliasesMetadataLockOther(cleanName, info)
+	aliased, aErr := aliasesMetadataLockOther(dbDir, info)
 	if aErr != nil {
 		return aErr
 	}
@@ -164,8 +160,8 @@ func checkMetadataTargetBeforeOpenOther(cleanName string) error {
 	return nil
 }
 
-func openVerifiedMetadataPlatformOnce(cleanName string, retries int) (*os.File, os.FileInfo, bool, error) {
-	if preErr := checkMetadataTargetBeforeOpenOther(cleanName); preErr != nil {
+func openVerifiedMetadataPlatformOnce(dbDir, cleanName string, retries int) (*os.File, os.FileInfo, bool, error) {
+	if preErr := checkMetadataTargetBeforeOpenOther(dbDir, cleanName); preErr != nil {
 		if shouldRetryConfinedOpen(preErr, retries) {
 			return nil, nil, true, nil
 		}
@@ -180,7 +176,7 @@ func openVerifiedMetadataPlatformOnce(cleanName string, retries int) (*os.File, 
 	if statErr != nil {
 		return nil, nil, false, statErr
 	}
-	aliased, aErr := aliasesMetadataLockOther(cleanName, info)
+	aliased, aErr := aliasesMetadataLockOther(dbDir, info)
 	if aErr != nil {
 		_ = f.Close()
 		return nil, nil, false, aErr

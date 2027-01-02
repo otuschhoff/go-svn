@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -117,8 +118,16 @@ func readConfig(path string, format int) (Config, error) {
 }
 
 func readConfigWithCtx(done <-chan struct{}, ctxErr func() error, path string, format int) (Config, error) {
+	var dbDir string
+	if parent := filepath.Dir(filepath.Clean(path)); filepath.Base(parent) == "db" {
+		dbDir = parent
+	}
+	return readConfigInDBWithCtx(done, ctxErr, dbDir, path, format)
+}
+
+func readConfigInDBWithCtx(done <-chan struct{}, ctxErr func() error, dbDir, path string, format int) (Config, error) {
 	result := defaultConfig(format)
-	raw, err := readRegularFileBoundedWithCtx(done, ctxErr, path, maxFSFSConfBytes)
+	raw, err := readRegularFileBoundedInDB(done, ctxErr, dbDir, path, maxFSFSConfBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
 	}

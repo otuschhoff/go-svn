@@ -175,3 +175,35 @@ func TestRevfileConfinementShardBoundsAndContextCancellation(t *testing.T) {
 		t.Fatalf("RevisionRoot(symlinked shard dir) = %v, want ErrFSCorrupt", err)
 	}
 }
+
+func TestCurrentSymlinkToDoubleDotBasename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink test")
+	}
+	t.Parallel()
+	ctx := t.Context()
+
+	baseDir := t.TempDir()
+	repoDir := filepath.Join(baseDir, "repo..main")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	extCurrent := filepath.Join(repoDir, "shared..current")
+	if err = os.WriteFile(extCurrent, []byte("0\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(shared..current): %v", err)
+	}
+	curPath := filepath.Join(repoDir, "db", "current")
+	if err = os.Remove(curPath); err != nil {
+		t.Fatalf("Remove(db/current): %v", err)
+	}
+	if err = os.Symlink(filepath.Join("..", "shared..current"), curPath); err != nil {
+		t.Fatalf("Symlink(db/current -> ../shared..current): %v", err)
+	}
+	rev, err := fsys.YoungestRevision(ctx)
+	if err != nil || rev != 0 {
+		t.Fatalf("YoungestRevision(db/current -> ../shared..current) = (%d, %v), want (0, nil)", rev, err)
+	}
+}

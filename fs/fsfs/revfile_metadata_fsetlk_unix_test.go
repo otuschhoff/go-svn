@@ -177,6 +177,9 @@ func assertChildRawFSetlkStillHeld(t *testing.T, wlPath string) {
 }
 
 func TestSearchOnlyShardHardLinkAliasPreservesRawPOSIXFSetlk(t *testing.T) {
+	if !supportsSearchOnlyDirOpen {
+		t.Skip("platform lacks O_SEARCH/O_PATH search-only directory descriptors")
+	}
 	t.Parallel()
 	ctx := t.Context()
 
@@ -220,6 +223,9 @@ func TestSearchOnlyShardHardLinkAliasPreservesRawPOSIXFSetlk(t *testing.T) {
 }
 
 func TestSearchOnlyDBMetadataHardLinkAliasPreservesRawPOSIXFSetlk(t *testing.T) {
+	if !supportsSearchOnlyDirOpen {
+		t.Skip("platform lacks O_SEARCH/O_PATH search-only directory descriptors")
+	}
 	t.Parallel()
 	ctx := t.Context()
 
@@ -281,8 +287,97 @@ func TestUnsearchableDBMetadataAliasCheckPropagatesPermissionError(t *testing.T)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dbDir, 0o700) })
 
-	_, err = readBoundedFile(filepath.Join(repoDir, "format"), 64)
+	_, err = Open(ctx, repoDir)
 	if !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("readBoundedFile(format) with mode 0000 db = %v, want os.ErrPermission", err)
+		t.Fatalf("Open(repo) with mode 0000 db = %v, want os.ErrPermission", err)
 	}
+}
+
+func TestRepoNamedDBFormatAliasPreservesRawPOSIXFSetlk(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Repository directory itself is named "db" (e.g. /srv/db): top-level
+	// <repo>/format must still inspect <repo>/db/write-lock rather than <repo>.
+	repoDir := filepath.Join(t.TempDir(), "db")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	wlPath := filepath.Join(repoDir, "db", "write-lock")
+	lockF, err := os.OpenFile(wlPath, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	defer func() { _ = lockF.Close() }()
+	if err = tryRawRevMetaFSetlk(lockF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk: %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(lockF)
+
+	topFormat := filepath.Join(repoDir, "format")
+	if err = os.Remove(topFormat); err != nil {
+		t.Fatalf("Remove(format): %v", err)
+	}
+	if err = os.Link(wlPath, topFormat); err != nil {
+		t.Fatalf("Link(write-lock -> format): %v", err)
+	}
+	if _, err = Open(ctx, repoDir); !errors.Is(err, svn.ErrBadVersionFileFormat) {
+		t.Fatalf("Open(repo named db with format -> db/write-lock) = %v, want ErrBadVersionFileFormat", err)
+	}
+	assertChildRawFSetlkStillHeld(t, wlPath)
+}
+
+func TestAliasQuarantineExhaustionFailsBeforeOpenAndPreservesLock(t *testing.T) {
+	// Not parallel: temporarily fills racedAliasQuarantine.parked.
+	ctx := t.Context()
+	repoDir := filepath.Join(t.TempDir(), "quarantine-full-fsetlk")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	wlPath := filepath.Join(dbDir, "write-lock")
+	lockF, err := os.OpenFile(wlPath, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	defer func() { _ = lockF.Close() }()
+	if err = tryRawRevMetaFSetlk(lockF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk: %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(lockF)
+
+	var wlStat unix.Stat_t
+	if err = unix.Stat(wlPath, &wlStat); err != nil {
+		t.Fatalf("Stat(write-lock): %v", err)
+	}
+	parentFD, err := openDirSearchUnix(dbDir)
+	if err != nil {
+		t.Fatalf("openDirSearchUnix: %v", err)
+	}
+
+	racedAliasQuarantine.mu.Lock()
+	origParked := racedAliasQuarantine.parked
+	racedAliasQuarantine.parked = make([]int, maxParkedRacedAliasFDs)
+	racedAliasQuarantine.mu.Unlock()
+	defer func() {
+		racedAliasQuarantine.mu.Lock()
+		racedAliasQuarantine.parked = origParked
+		if racedAliasQuarantine.cond != nil {
+			racedAliasQuarantine.cond.Broadcast()
+		}
+		racedAliasQuarantine.mu.Unlock()
+	}()
+
+	var emptyReserved reservedInodeSet
+	_, _, openErr := openPinnedLeafDirectUnix(parentFD, "write-lock", wlPath, &wlStat, &emptyReserved, false)
+	if !errors.Is(openErr, errAliasQuarantineFull) {
+		t.Fatalf("openPinnedLeafDirectUnix(quarantine full) = %v, want errAliasQuarantineFull", openErr)
+	}
+	assertChildRawFSetlkStillHeld(t, wlPath)
 }

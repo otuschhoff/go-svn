@@ -248,7 +248,8 @@ func readRepoMetaFromDisk(ctx context.Context, absolute string, stamps repoMetaS
 	if err != nil {
 		return cachedRepoMeta{}, err
 	}
-	configuration, err := readConfigWithCtx(done, ctxErr, filepath.Join(absolute, "db", "fsfs.conf"), format.Number)
+	dbDir := filepath.Join(absolute, "db")
+	configuration, err := readConfigInDBWithCtx(done, ctxErr, dbDir, filepath.Join(dbDir, "fsfs.conf"), format.Number)
 	if err != nil {
 		return cachedRepoMeta{}, err
 	}
@@ -331,8 +332,8 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 // (libsvn_subr/io.c:svn_io_read_version_file): the first CR- or LF-delimited
 // line must consist solely of unsigned ASCII digits; malformed version files
 // return svn.ErrBadVersionFileFormat (E125006).
-func readVersionNumberWithCtx(done <-chan struct{}, ctxErr func() error, path string) (int64, error) {
-	data, err := readRegularFileBoundedWithCtx(done, ctxErr, path, maxSmallMetadataBytes)
+func readVersionNumberWithCtx(done <-chan struct{}, ctxErr func() error, dbDir, path string) (int64, error) {
+	data, err := readRegularFileBoundedInDB(done, ctxErr, dbDir, path, maxSmallMetadataBytes)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return 0, err
@@ -361,7 +362,8 @@ func readVersionNumberWithCtx(done <-chan struct{}, ctxErr func() error, path st
 }
 
 func verifyFSTypeFileWithCtx(done <-chan struct{}, ctxErr func() error, absolute string) error {
-	fsType, err := readRegularFileBoundedWithCtx(done, ctxErr, filepath.Join(absolute, "db", "fs-type"), maxSmallMetadataBytes)
+	dbDir := filepath.Join(absolute, "db")
+	fsType, err := readRegularFileBoundedInDB(done, ctxErr, dbDir, filepath.Join(dbDir, "fs-type"), maxSmallMetadataBytes)
 	switch {
 	case err == nil:
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -385,7 +387,8 @@ func verifyFSTypeFileWithCtx(done <-chan struct{}, ctxErr func() error, absolute
 }
 
 func readFSFSFormatWithCtx(done <-chan struct{}, ctxErr func() error, absolute string) (Format, error) {
-	repositoryFormat, err := readVersionNumberWithCtx(done, ctxErr, filepath.Join(absolute, "format"))
+	dbDir := filepath.Join(absolute, "db")
+	repositoryFormat, err := readVersionNumberWithCtx(done, ctxErr, dbDir, filepath.Join(absolute, "format"))
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, svn.ErrBadVersionFileFormat) {
 			return Format{}, err
@@ -401,7 +404,7 @@ func readFSFSFormatWithCtx(done <-chan struct{}, ctxErr func() error, absolute s
 	if err = verifyFSTypeFileWithCtx(done, ctxErr, absolute); err != nil {
 		return Format{}, err
 	}
-	data, err := readRegularFileBoundedWithCtx(done, ctxErr, filepath.Join(absolute, "db", "format"), maxSmallMetadataBytes)
+	data, err := readRegularFileBoundedInDB(done, ctxErr, dbDir, filepath.Join(dbDir, "format"), maxSmallMetadataBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		data, err = []byte("1\n"), nil
 	}
@@ -431,7 +434,8 @@ func readMinUnpackedRevWithCtx(done <-chan struct{}, ctxErr func() error, absolu
 	if format.ShardSize <= 0 {
 		return 0, svn.NewError(svn.ErrFSCorrupt, "invalid min-unpacked-rev")
 	}
-	minimum, err := readNumberWithCtx(done, ctxErr, filepath.Join(absolute, "db", "min-unpacked-rev"))
+	dbDir := filepath.Join(absolute, "db")
+	minimum, err := readNumberInDBWithCtx(done, ctxErr, dbDir, filepath.Join(dbDir, "min-unpacked-rev"))
 	if errors.Is(err, os.ErrNotExist) && format.Number < fsfsFormatMinUnpackedRequired {
 		return 0, nil
 	}
@@ -450,7 +454,8 @@ func readMinUnpackedRevWithCtx(done <-chan struct{}, ctxErr func() error, absolu
 // space-separated tokens on one line, blank leading/intervening lines, or extra
 // non-empty lines are rejected with svn.ErrFSCorrupt.
 func readUUIDLinesWithCtx(done <-chan struct{}, ctxErr func() error, absolute string) ([]byte, []string, error) {
-	uuidData, err := readBoundedFileWithCtx(done, ctxErr, filepath.Join(absolute, "db", "uuid"), maxSmallMetadataBytes)
+	dbDir := filepath.Join(absolute, "db")
+	uuidData, err := readBoundedDBFileWithCtx(done, ctxErr, dbDir, filepath.Join(dbDir, "uuid"), maxSmallMetadataBytes)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, svn.ErrFSCorrupt) {
 			return nil, nil, err
@@ -954,8 +959,8 @@ func (filesystem *FS) YoungestRevision(ctx context.Context) (svn.Revnum, error) 
 	return rev, err
 }
 
-func readSimpleCurrentWithCtx(done <-chan struct{}, ctxErr func() error, path string) (svn.Revnum, error) {
-	number, err := readNumberWithCtx(done, ctxErr, path)
+func readSimpleCurrentWithCtx(done <-chan struct{}, ctxErr func() error, dbDir, path string) (svn.Revnum, error) {
+	number, err := readNumberInDBWithCtx(done, ctxErr, dbDir, path)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, svn.ErrFSCorrupt) {
 			return svn.InvalidRevnum, err
@@ -978,12 +983,13 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 	if err := ctx.Err(); err != nil {
 		return svn.InvalidRevnum, 0, 0, err
 	}
-	path := filepath.Join(filesystem.path, "db", "current")
+	dbDir := filepath.Join(filesystem.path, "db")
+	path := filepath.Join(dbDir, "current")
 	if filesystem.format.Number >= fsfsFormatCurrentSimple {
-		rev, err := readSimpleCurrentWithCtx(ctx.Done(), ctx.Err, path)
+		rev, err := readSimpleCurrentWithCtx(ctx.Done(), ctx.Err, dbDir, path)
 		return rev, 0, 0, err
 	}
-	data, err := readBoundedFileWithCtx(ctx.Done(), ctx.Err, path, maxSmallMetadataBytes)
+	data, err := readBoundedDBFileWithCtx(ctx.Done(), ctx.Err, dbDir, path, maxSmallMetadataBytes)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, svn.ErrFSCorrupt) {
 			return svn.InvalidRevnum, 0, 0, err
@@ -1059,8 +1065,8 @@ func parseLeadingInt64(data []byte) (int64, error) {
 	return strconv.ParseInt(string(trimmed), 10, 64) //nolint:wrapcheck // caller readNumber wraps with file path context
 }
 
-func readNumberWithCtx(done <-chan struct{}, ctxErr func() error, path string) (int64, error) {
-	data, err := readBoundedFileWithCtx(done, ctxErr, path, maxSmallMetadataBytes)
+func readNumberInDBWithCtx(done <-chan struct{}, ctxErr func() error, dbDir, path string) (int64, error) {
+	data, err := readBoundedDBFileWithCtx(done, ctxErr, dbDir, path, maxSmallMetadataBytes)
 	if err != nil {
 		return 0, err
 	}
