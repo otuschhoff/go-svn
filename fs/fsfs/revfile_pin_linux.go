@@ -37,7 +37,6 @@ func openPinnedLeafReadOnly(
 	base, displayName string,
 	preSt *unix.Stat_t,
 	reserved *reservedInodeSet,
-	rejected *reservedInodeSet,
 	retryOnReplace bool,
 	verifyAfterPin func(*unix.Stat_t) error,
 	hasSlot *bool,
@@ -63,9 +62,7 @@ func openPinnedLeafReadOnly(
 	}
 	if pErr := checkPinnedStat(&postSt, preSt, reserved, retryOnReplace); pErr != nil {
 		if errors.Is(pErr, errMetadataReplacedRetry) && processMayHoldLockOnInode(pathFD, statU64(postSt.Dev), statU64(postSt.Ino)) {
-			if rejected != nil {
-				rejected.addStat(&postSt)
-			}
+			recordRejectedLockAliasStat(&postSt)
 			pErr = errNotRegularMetadataFile
 		}
 		_ = unix.Close(pathFD)

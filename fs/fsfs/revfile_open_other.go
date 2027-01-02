@@ -90,7 +90,10 @@ func openPinnedSubRootOther(root *os.Root, relDir string) (*os.Root, bool, error
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
 	}
-	if err != nil || dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
+	if err != nil {
+		return nil, false, err //nolint:wrapcheck // caller inspects Windows sharing/access errors for retry
+	}
+	if dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
 		return nil, false, errNotRegularMetadataFile
 	}
 	subRoot, err := root.OpenRoot(relDir)
@@ -98,28 +101,25 @@ func openPinnedSubRootOther(root *os.Root, relDir string) (*os.Root, bool, error
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, err //nolint:wrapcheck // caller treats any error as fail-closed
+		return nil, false, err //nolint:wrapcheck // caller inspects Windows sharing/access errors for retry
 	}
 	return subRoot, true, nil
 }
 
-func aliasesProtorevLocksInRootOther(dbRoot *os.Root, info os.FileInfo) bool {
+func aliasesProtorevLocksInRootOther(dbRoot *os.Root, info os.FileInfo) (bool, error) {
 	protoRoot, present, pErr := openPinnedSubRootOther(dbRoot, "txn-protorevs")
-	if pErr != nil {
-		return true
-	}
-	if !present {
-		return false
+	if pErr != nil || !present {
+		return false, pErr
 	}
 	defer func() { _ = protoRoot.Close() }()
 	dirFile, err := protoRoot.Open(".")
 	if err != nil {
-		return true
+		return false, err //nolint:wrapcheck // caller classifies retry vs fail-closed
 	}
 	names, rErr := dirFile.Readdirnames(-1)
 	_ = dirFile.Close()
 	if rErr != nil {
-		return true
+		return false, rErr //nolint:wrapcheck // caller classifies retry vs fail-closed
 	}
 	for _, name := range names {
 		if !strings.HasSuffix(name, ".rev-lock") {
@@ -127,35 +127,32 @@ func aliasesProtorevLocksInRootOther(dbRoot *os.Root, info os.FileInfo) bool {
 		}
 		lockInfo, lErr := protoRoot.Lstat(name)
 		if lErr != nil {
-			if !errors.Is(lErr, os.ErrNotExist) {
-				return true
+			if errors.Is(lErr, os.ErrNotExist) {
+				continue
 			}
-			continue
+			return false, lErr //nolint:wrapcheck // caller classifies retry vs fail-closed
 		}
 		if os.SameFile(info, lockInfo) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
-func aliasesLegacyTxnLocksInRootOther(dbRoot *os.Root, info os.FileInfo) bool {
+func aliasesLegacyTxnLocksInRootOther(dbRoot *os.Root, info os.FileInfo) (bool, error) {
 	txnsRoot, present, tErr := openPinnedSubRootOther(dbRoot, "transactions")
-	if tErr != nil {
-		return true
-	}
-	if !present {
-		return false
+	if tErr != nil || !present {
+		return false, tErr
 	}
 	defer func() { _ = txnsRoot.Close() }()
 	dirFile, err := txnsRoot.Open(".")
 	if err != nil {
-		return true
+		return false, err //nolint:wrapcheck // caller classifies retry vs fail-closed
 	}
 	names, rErr := dirFile.Readdirnames(-1)
 	_ = dirFile.Close()
 	if rErr != nil {
-		return true
+		return false, rErr //nolint:wrapcheck // caller classifies retry vs fail-closed
 	}
 	for _, name := range names {
 		if !strings.HasSuffix(name, ".txn") {
@@ -163,7 +160,7 @@ func aliasesLegacyTxnLocksInRootOther(dbRoot *os.Root, info os.FileInfo) bool {
 		}
 		txnRoot, txnPresent, subErr := openPinnedSubRootOther(txnsRoot, name)
 		if subErr != nil {
-			return true
+			return false, subErr
 		}
 		if !txnPresent {
 			continue
@@ -171,23 +168,57 @@ func aliasesLegacyTxnLocksInRootOther(dbRoot *os.Root, info os.FileInfo) bool {
 		lockInfo, lErr := txnRoot.Lstat("rev-lock")
 		_ = txnRoot.Close()
 		if lErr != nil {
-			if !errors.Is(lErr, os.ErrNotExist) {
-				return true
+			if errors.Is(lErr, os.ErrNotExist) {
+				continue
 			}
-			continue
+			return false, lErr //nolint:wrapcheck // caller classifies retry vs fail-closed
 		}
 		if os.SameFile(info, lockInfo) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
+}
+
+func aliasesDBLockWithErrOther(dbRoot *os.Root, info os.FileInfo) (bool, error) {
+	if info == nil {
+		return false, nil
+	}
+	for _, lockName := range [...]string{
+		"write-lock",
+		"txn-current-lock",
+		"pack-lock",
+		"rev-prop-atomicsMutex",
+		"locks/write-lock",
+		"rep-cache.db",
+		"rep-cache.db-journal",
+		"rep-cache.db-wal",
+		"rep-cache.db-shm",
+	} {
+		lockInfo, err := dbRoot.Lstat(lockName)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return false, err //nolint:wrapcheck // caller classifies retry vs fail-closed
+		}
+		if os.SameFile(info, lockInfo) {
+			return true, nil
+		}
+	}
+	if aliased, err := aliasesProtorevLocksInRootOther(dbRoot, info); aliased || err != nil {
+		return aliased, err
+	}
+	return aliasesLegacyTxnLocksInRootOther(dbRoot, info)
 }
 
 func aliasesTxnLocksPlatform(dbRoot *os.Root, info os.FileInfo) bool {
-	return aliasesProtorevLocksInRootOther(dbRoot, info) || aliasesLegacyTxnLocksInRootOther(dbRoot, info)
+	if pAliased, pErr := aliasesProtorevLocksInRootOther(dbRoot, info); pErr != nil || pAliased {
+		return true
+	}
+	lAliased, lErr := aliasesLegacyTxnLocksInRootOther(dbRoot, info)
+	return lErr != nil || lAliased
 }
-
-type metadataRetryState struct{}
 
 func registerRevFileCachePlatform(_ *revFileCache) {}
 
@@ -196,6 +227,39 @@ func retireRevFileHandlePlatform(_ string, _ string, _, _ uint64, f *os.File, _ 
 		return nil
 	}
 	return f.Close() //nolint:wrapcheck // caller wraps if needed
+}
+
+func checkRevAliasInDBRootOther(dbRoot *os.Root, info os.FileInfo, retries int) (bool, error) {
+	aliased, err := aliasesDBLockWithErrOther(dbRoot, info)
+	if err != nil {
+		if shouldRetryConfinedOpen(err, retries) {
+			return true, nil
+		}
+		return false, corruptIndex("revision file is not a regular file")
+	}
+	if aliased {
+		return false, corruptIndex("revision file is not a regular file")
+	}
+	return false, nil
+}
+
+func verifyOpenedRevHandleOther(dbRoot *os.Root, f *os.File, lstatInfo os.FileInfo, retries int) (*os.File, bool, error) {
+	fInfo, statErr := statRegularMetadataHandle(f)
+	if statErr != nil {
+		if errors.Is(statErr, errNotRegularMetadataFile) {
+			return nil, false, corruptIndex("revision file is not a regular file")
+		}
+		return nil, false, statErr
+	}
+	if !os.SameFile(lstatInfo, fInfo) {
+		_ = f.Close()
+		return nil, false, corruptIndex("revision file is not a regular file")
+	}
+	if retry, aErr := checkRevAliasInDBRootOther(dbRoot, fInfo, retries); retry || aErr != nil {
+		_ = f.Close()
+		return nil, retry, aErr
+	}
+	return f, false, nil
 }
 
 func openRevisionPlatformOnce(dbDir, relPath string, retries int) (*os.File, uint64, uint64, bool, bool, error) {
@@ -217,8 +281,8 @@ func openRevisionPlatformOnce(dbDir, relPath string, retries int) (*os.File, uin
 		}
 		return nil, 0, 0, false, false, lErr
 	}
-	if aliasesDBLockFile(dbRoot, lstatInfo) {
-		return nil, 0, 0, false, false, corruptIndex("revision file is not a regular file")
+	if retry, aErr := checkRevAliasInDBRootOther(dbRoot, lstatInfo, retries); retry || aErr != nil {
+		return nil, 0, 0, false, retry, aErr
 	}
 	f, openErr := openNoFollowInRoot(dbRoot, relPath, os.O_RDONLY)
 	if openErr != nil {
@@ -230,18 +294,8 @@ func openRevisionPlatformOnce(dbDir, relPath string, retries int) (*os.File, uin
 		}
 		return nil, 0, 0, false, false, openErr
 	}
-	fInfo, statErr := statRegularMetadataHandle(f)
-	if statErr != nil {
-		if errors.Is(statErr, errNotRegularMetadataFile) {
-			return nil, 0, 0, false, false, corruptIndex("revision file is not a regular file")
-		}
-		return nil, 0, 0, false, false, statErr
-	}
-	if !os.SameFile(lstatInfo, fInfo) || aliasesDBLockFile(dbRoot, fInfo) {
-		_ = f.Close()
-		return nil, 0, 0, false, false, corruptIndex("revision file is not a regular file")
-	}
-	return f, 0, 0, false, false, nil
+	verified, retry, vErr := verifyOpenedRevHandleOther(dbRoot, f, lstatInfo, retries)
+	return verified, 0, 0, false, retry, vErr
 }
 
 func aliasesMetadataLockOther(dbDir string, info os.FileInfo) (bool, error) {
@@ -255,9 +309,9 @@ func aliasesMetadataLockOther(dbDir string, info os.FileInfo) (bool, error) {
 		}
 		return false, fmt.Errorf("open repository db root: %w", err)
 	}
-	aliased := aliasesDBLockFile(dbRoot, info)
+	aliased, aErr := aliasesDBLockWithErrOther(dbRoot, info)
 	_ = dbRoot.Close()
-	return aliased, nil
+	return aliased, aErr
 }
 
 func checkMetadataTargetBeforeOpenOther(dbDir, cleanName string) error {
@@ -287,12 +341,12 @@ func checkMetadataTargetBeforeOpenOther(dbDir, cleanName string) error {
 	return nil
 }
 
-func openVerifiedMetadataPlatformOnce(dbDir, cleanName string, _ *metadataRetryState, retries int) (*os.File, os.FileInfo, func() error, bool, error) {
+func openVerifiedMetadataPlatformOnce(dbDir, cleanName string, retries int) (*os.File, os.FileInfo, func() error, bool, error) {
 	if preErr := checkMetadataTargetBeforeOpenOther(dbDir, cleanName); preErr != nil {
 		if shouldRetryConfinedOpen(preErr, retries) {
 			return nil, nil, nil, true, nil
 		}
-		return nil, nil, nil, false, preErr
+		return nil, nil, nil, false, errNotRegularMetadataFile
 	}
 	f, openErr := openMetadataOnce(cleanName)
 	if openErr != nil {
@@ -306,7 +360,10 @@ func openVerifiedMetadataPlatformOnce(dbDir, cleanName string, _ *metadataRetryS
 	aliased, aErr := aliasesMetadataLockOther(dbDir, info)
 	if aErr != nil {
 		_ = f.Close()
-		return nil, nil, nil, false, aErr
+		if shouldRetryConfinedOpen(aErr, retries) {
+			return nil, nil, nil, true, nil
+		}
+		return nil, nil, nil, false, errNotRegularMetadataFile
 	}
 	if aliased {
 		_ = f.Close()

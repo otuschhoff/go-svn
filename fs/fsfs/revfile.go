@@ -743,7 +743,6 @@ func openMetadataDescriptor(name string) (*os.File, os.FileInfo, error) {
 // returning an alias-aware close callback, and respecting ctx on retries.
 func openMetadataDescriptorInDB(done <-chan struct{}, ctxErr func() error, dbDir, name string) (*os.File, os.FileInfo, func() error, error) {
 	cleanName := filepath.Clean(name)
-	var retryState metadataRetryState
 	delay := time.Millisecond
 	var timer *time.Timer
 	defer func() {
@@ -757,7 +756,7 @@ func openMetadataDescriptorInDB(done <-chan struct{}, ctxErr func() error, dbDir
 				return nil, nil, nil, cErr
 			}
 		}
-		f, info, closeFn, retry, err := openVerifiedMetadataPlatformOnce(dbDir, cleanName, &retryState, retries)
+		f, info, closeFn, retry, err := openVerifiedMetadataPlatformOnce(dbDir, cleanName, retries)
 		if !retry {
 			return f, info, closeFn, err
 		}
