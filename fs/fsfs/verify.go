@@ -31,7 +31,7 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 	// Refresh min-unpacked-rev from disk upfront (matching libsvn_fs_fs/verify.c)
 	// so Verify inspects newly published pack files even if an external pack left
 	// obsolete loose revision files behind before unlinking them.
-	minimum, err := readMinUnpackedRev(filesystem.path, filesystem.format)
+	minimum, err := readMinUnpackedRevWithCtx(ctx.Done(), ctx.Err, filesystem.path, filesystem.format)
 	if err != nil {
 		return err
 	}

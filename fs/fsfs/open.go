@@ -188,16 +188,19 @@ func readRepoMetaStamps(absolute string) (repoMetaStamps, bool) {
 		return repoMetaStamps{}, false
 	}
 	defer func() { _ = dbRoot.Close() }()
-	if s.fsType, err = statFileStamp(dbRoot, "fs-type"); err != nil || !s.fsType.exists {
+	if aliasesDBLockFile(dbRoot, s.repoFormat.info) {
 		return repoMetaStamps{}, false
 	}
-	if s.dbFormat, err = statFileStamp(dbRoot, "format"); err != nil {
+	if s.fsType, err = statFileStamp(dbRoot, "fs-type"); err != nil || !s.fsType.exists || aliasesDBLockFile(dbRoot, s.fsType.info) {
 		return repoMetaStamps{}, false
 	}
-	if s.fsfsConf, err = statFileStamp(dbRoot, "fsfs.conf"); err != nil {
+	if s.dbFormat, err = statFileStamp(dbRoot, "format"); err != nil || aliasesDBLockFile(dbRoot, s.dbFormat.info) {
 		return repoMetaStamps{}, false
 	}
-	if s.uuid, err = statFileStamp(dbRoot, "uuid"); err != nil || !s.uuid.exists {
+	if s.fsfsConf, err = statFileStamp(dbRoot, "fsfs.conf"); err != nil || aliasesDBLockFile(dbRoot, s.fsfsConf.info) {
+		return repoMetaStamps{}, false
+	}
+	if s.uuid, err = statFileStamp(dbRoot, "uuid"); err != nil || !s.uuid.exists || aliasesDBLockFile(dbRoot, s.uuid.info) {
 		return repoMetaStamps{}, false
 	}
 	return s, true
@@ -208,11 +211,11 @@ var repoMetaAfterReadHook func()
 
 func loadRepoMeta(ctx context.Context, absolute string, cache *Cache) (cachedRepoMeta, error) {
 	if cache == nil {
-		return readRepoMetaFromDisk(absolute, repoMetaStamps{})
+		return readRepoMetaFromDisk(ctx, absolute, repoMetaStamps{})
 	}
 	stamps, haveStamps := readRepoMetaStamps(absolute)
 	if !haveStamps {
-		return readRepoMetaFromDisk(absolute, repoMetaStamps{})
+		return readRepoMetaFromDisk(ctx, absolute, repoMetaStamps{})
 	}
 	if meta, ok := cache.repos.get(absolute); ok {
 		if meta.stamps.matches(stamps) {
@@ -220,9 +223,9 @@ func loadRepoMeta(ctx context.Context, absolute string, cache *Cache) (cachedRep
 		}
 		cache.repos.remove(absolute)
 	}
-	return cache.repos.getOrLoad(ctx, absolute, func(context.Context) (cachedRepoMeta, int, error) {
+	return cache.repos.getOrLoad(ctx, absolute, func(loadCtx context.Context) (cachedRepoMeta, int, error) {
 		before, beforeOK := readRepoMetaStamps(absolute)
-		meta, err := readRepoMetaFromDisk(absolute, before)
+		meta, err := readRepoMetaFromDisk(loadCtx, absolute, before)
 		if err != nil {
 			return cachedRepoMeta{}, 0, err
 		}
@@ -239,16 +242,17 @@ func loadRepoMeta(ctx context.Context, absolute string, cache *Cache) (cachedRep
 	})
 }
 
-func readRepoMetaFromDisk(absolute string, stamps repoMetaStamps) (cachedRepoMeta, error) {
-	format, err := readFSFSFormat(absolute)
+func readRepoMetaFromDisk(ctx context.Context, absolute string, stamps repoMetaStamps) (cachedRepoMeta, error) {
+	done, ctxErr := ctx.Done(), ctx.Err
+	format, err := readFSFSFormatWithCtx(done, ctxErr, absolute)
 	if err != nil {
 		return cachedRepoMeta{}, err
 	}
-	configuration, err := readConfig(filepath.Join(absolute, "db", "fsfs.conf"), format.Number)
+	configuration, err := readConfigWithCtx(done, ctxErr, filepath.Join(absolute, "db", "fsfs.conf"), format.Number)
 	if err != nil {
 		return cachedRepoMeta{}, err
 	}
-	uuidData, uuidLines, err := readUUIDLines(absolute)
+	uuidData, uuidLines, err := readUUIDLinesWithCtx(done, ctxErr, absolute)
 	if err != nil {
 		return cachedRepoMeta{}, err
 	}
@@ -300,7 +304,7 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 	if err != nil {
 		return nil, err
 	}
-	minimum, err := readMinUnpackedRev(absolute, meta.format)
+	minimum, err := readMinUnpackedRevWithCtx(ctx.Done(), ctx.Err, absolute, meta.format)
 	if err != nil {
 		return nil, err
 	}
@@ -327,9 +331,12 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 // (libsvn_subr/io.c:svn_io_read_version_file): the first CR- or LF-delimited
 // line must consist solely of unsigned ASCII digits; malformed version files
 // return svn.ErrBadVersionFileFormat (E125006).
-func readVersionNumber(path string) (int64, error) {
-	data, err := readRegularFileBounded(path, maxSmallMetadataBytes)
+func readVersionNumberWithCtx(done <-chan struct{}, ctxErr func() error, path string) (int64, error) {
+	data, err := readRegularFileBoundedWithCtx(done, ctxErr, path, maxSmallMetadataBytes)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return 0, err
+		}
 		if errors.Is(err, errNotRegularMetadataFile) {
 			return 0, svn.NewError(svn.ErrBadVersionFileFormat, fmt.Sprintf("version file '%s' is not a regular file", path))
 		}
@@ -353,18 +360,19 @@ func readVersionNumber(path string) (int64, error) {
 	return n, nil
 }
 
-func verifyFSTypeFile(absolute string) error {
-	fsType, err := readRegularFileBounded(filepath.Join(absolute, "db", "fs-type"), maxSmallMetadataBytes)
-	if err != nil {
-		if errors.Is(err, os.ErrPermission) {
-			return fmt.Errorf("read fs-type: %w", err)
-		}
-		if errors.Is(err, errNotRegularMetadataFile) {
-			return svn.NewError(svn.ErrFSCorrupt, "fs-type is not a regular file")
-		}
-		if errors.Is(err, svnio.ErrFileTooLarge) {
-			return svn.NewError(svn.ErrFSCorrupt, "fs-type exceeds maximum size")
-		}
+func verifyFSTypeFileWithCtx(done <-chan struct{}, ctxErr func() error, absolute string) error {
+	fsType, err := readRegularFileBoundedWithCtx(done, ctxErr, filepath.Join(absolute, "db", "fs-type"), maxSmallMetadataBytes)
+	switch {
+	case err == nil:
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return err
+	case errors.Is(err, os.ErrPermission):
+		return fmt.Errorf("read fs-type: %w", err)
+	case errors.Is(err, errNotRegularMetadataFile):
+		return svn.NewError(svn.ErrFSCorrupt, "fs-type is not a regular file")
+	case errors.Is(err, svnio.ErrFileTooLarge):
+		return svn.NewError(svn.ErrFSCorrupt, "fs-type exceeds maximum size")
+	default:
 		return svn.Wrap(svn.ErrFSNotFound, "read fs-type: "+err.Error(), err)
 	}
 	if bytes.IndexByte(fsType, 0) >= 0 {
@@ -376,10 +384,10 @@ func verifyFSTypeFile(absolute string) error {
 	return nil
 }
 
-func readFSFSFormat(absolute string) (Format, error) {
-	repositoryFormat, err := readVersionNumber(filepath.Join(absolute, "format"))
+func readFSFSFormatWithCtx(done <-chan struct{}, ctxErr func() error, absolute string) (Format, error) {
+	repositoryFormat, err := readVersionNumberWithCtx(done, ctxErr, filepath.Join(absolute, "format"))
 	if err != nil {
-		if errors.Is(err, svn.ErrBadVersionFileFormat) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, svn.ErrBadVersionFileFormat) {
 			return Format{}, err
 		}
 		if errors.Is(err, os.ErrPermission) {
@@ -390,14 +398,17 @@ func readFSFSFormat(absolute string) (Format, error) {
 	if repositoryFormat != repoFormatV5 && repositoryFormat != repoFormatV3 {
 		return Format{}, formatError("unsupported repository format %d", repositoryFormat)
 	}
-	if err = verifyFSTypeFile(absolute); err != nil {
+	if err = verifyFSTypeFileWithCtx(done, ctxErr, absolute); err != nil {
 		return Format{}, err
 	}
-	data, err := readRegularFileBounded(filepath.Join(absolute, "db", "format"), maxSmallMetadataBytes)
+	data, err := readRegularFileBoundedWithCtx(done, ctxErr, filepath.Join(absolute, "db", "format"), maxSmallMetadataBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		data, err = []byte("1\n"), nil
 	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Format{}, err
+		}
 		if errors.Is(err, errNotRegularMetadataFile) {
 			return Format{}, svn.NewError(svn.ErrFSCorrupt, "db/format is not a regular file")
 		}
@@ -410,12 +421,22 @@ func readFSFSFormat(absolute string) (Format, error) {
 }
 
 func readMinUnpackedRev(absolute string, format Format) (int64, error) {
+	return readMinUnpackedRevWithCtx(nil, nil, absolute, format)
+}
+
+func readMinUnpackedRevWithCtx(done <-chan struct{}, ctxErr func() error, absolute string, format Format) (int64, error) {
 	if format.Layout != LayoutSharded {
 		return 0, nil
 	}
-	minimum, err := readNumber(filepath.Join(absolute, "db", "min-unpacked-rev"))
+	if format.ShardSize <= 0 {
+		return 0, svn.NewError(svn.ErrFSCorrupt, "invalid min-unpacked-rev")
+	}
+	minimum, err := readNumberWithCtx(done, ctxErr, filepath.Join(absolute, "db", "min-unpacked-rev"))
 	if errors.Is(err, os.ErrNotExist) && format.Number < fsfsFormatMinUnpackedRequired {
 		return 0, nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return 0, err
 	}
 	if err != nil || minimum < 0 || minimum%format.ShardSize != 0 {
 		return 0, svn.NewError(svn.ErrFSCorrupt, "invalid min-unpacked-rev")
@@ -428,10 +449,10 @@ func readMinUnpackedRev(absolute string, format Format) (int64, error) {
 // line 2 is the format >= 7 instance ID. Trailing newlines are permitted, while
 // space-separated tokens on one line, blank leading/intervening lines, or extra
 // non-empty lines are rejected with svn.ErrFSCorrupt.
-func readUUIDLines(absolute string) ([]byte, []string, error) {
-	uuidData, err := readBoundedFile(filepath.Join(absolute, "db", "uuid"), maxSmallMetadataBytes)
+func readUUIDLinesWithCtx(done <-chan struct{}, ctxErr func() error, absolute string) ([]byte, []string, error) {
+	uuidData, err := readBoundedFileWithCtx(done, ctxErr, filepath.Join(absolute, "db", "uuid"), maxSmallMetadataBytes)
 	if err != nil {
-		if errors.Is(err, svn.ErrFSCorrupt) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, svn.ErrFSCorrupt) {
 			return nil, nil, err
 		}
 		return nil, nil, svn.Wrap(svn.ErrFSCorrupt, "read UUID: "+err.Error(), err)
@@ -633,7 +654,7 @@ func writeUUIDInDBRoot(ctx context.Context, dbDir string, data []byte) error {
 func resolveUUIDTargetPerm(dbRoot *os.Root) (os.FileInfo, os.FileMode, bool, error) {
 	var perm os.FileMode
 	hasExplicit := false
-	if curInfo, curErr := dbRoot.Stat("current"); curErr == nil {
+	if curInfo, curErr := dbRoot.Lstat("current"); curErr == nil && curInfo.Mode()&os.ModeSymlink == 0 && curInfo.Mode().IsRegular() {
 		perm, hasExplicit = curInfo.Mode().Perm(), true
 	}
 	dstInfo, statErr := dbRoot.Lstat("uuid")
@@ -933,10 +954,10 @@ func (filesystem *FS) YoungestRevision(ctx context.Context) (svn.Revnum, error) 
 	return rev, err
 }
 
-func readSimpleCurrent(path string) (svn.Revnum, error) {
-	number, err := readNumber(path)
+func readSimpleCurrentWithCtx(done <-chan struct{}, ctxErr func() error, path string) (svn.Revnum, error) {
+	number, err := readNumberWithCtx(done, ctxErr, path)
 	if err != nil {
-		if errors.Is(err, svn.ErrFSCorrupt) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, svn.ErrFSCorrupt) {
 			return svn.InvalidRevnum, err
 		}
 		return svn.InvalidRevnum, svn.Wrap(svn.ErrFSCorrupt, "invalid current revision: "+err.Error(), err)
@@ -959,12 +980,12 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 	}
 	path := filepath.Join(filesystem.path, "db", "current")
 	if filesystem.format.Number >= fsfsFormatCurrentSimple {
-		rev, err := readSimpleCurrent(path)
+		rev, err := readSimpleCurrentWithCtx(ctx.Done(), ctx.Err, path)
 		return rev, 0, 0, err
 	}
-	data, err := readBoundedFile(path, maxSmallMetadataBytes)
+	data, err := readBoundedFileWithCtx(ctx.Done(), ctx.Err, path, maxSmallMetadataBytes)
 	if err != nil {
-		if errors.Is(err, svn.ErrFSCorrupt) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, svn.ErrFSCorrupt) {
 			return svn.InvalidRevnum, 0, 0, err
 		}
 		return svn.InvalidRevnum, 0, 0, fmt.Errorf("read legacy current file: %w", err)
@@ -1038,8 +1059,8 @@ func parseLeadingInt64(data []byte) (int64, error) {
 	return strconv.ParseInt(string(trimmed), 10, 64) //nolint:wrapcheck // caller readNumber wraps with file path context
 }
 
-func readNumber(path string) (int64, error) {
-	data, err := readBoundedFile(path, maxSmallMetadataBytes)
+func readNumberWithCtx(done <-chan struct{}, ctxErr func() error, path string) (int64, error) {
+	data, err := readBoundedFileWithCtx(done, ctxErr, path, maxSmallMetadataBytes)
 	if err != nil {
 		return 0, err
 	}

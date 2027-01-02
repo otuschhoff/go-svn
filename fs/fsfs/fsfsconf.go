@@ -2,6 +2,7 @@ package fsfs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -112,12 +113,19 @@ func defaultConfig(format int) Config {
 }
 
 func readConfig(path string, format int) (Config, error) {
+	return readConfigWithCtx(nil, nil, path, format)
+}
+
+func readConfigWithCtx(done <-chan struct{}, ctxErr func() error, path string, format int) (Config, error) {
 	result := defaultConfig(format)
-	raw, err := readRegularFileBounded(path, maxFSFSConfBytes)
+	raw, err := readRegularFileBoundedWithCtx(done, ctxErr, path, maxFSFSConfBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
 	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Config{}, err
+		}
 		if errors.Is(err, errNotRegularMetadataFile) {
 			return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf is not a regular file")
 		}
