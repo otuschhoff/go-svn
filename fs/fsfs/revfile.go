@@ -78,49 +78,31 @@ func (c *revFileCache) hasKey(key string) bool {
 	return false
 }
 
-func lstatRegularRevInRoot(dbRoot *os.Root, relPath string) (os.FileInfo, error) {
-	for dir := filepath.Dir(relPath); dir != "." && dir != ""; dir = filepath.Dir(dir) {
-		dInfo, dErr := dbRoot.Lstat(dir)
-		if dErr != nil {
-			return nil, dErr //nolint:wrapcheck // caller revFileMatchesDisk inspects statErr != nil
-		}
-		if dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
-			return nil, errNotRegularMetadataFile
-		}
-	}
-	info, err := dbRoot.Lstat(relPath)
-	if err != nil {
-		return nil, err //nolint:wrapcheck // caller revFileMatchesDisk inspects statErr != nil
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, errNotRegularMetadataFile
-	}
-	return info, nil
-}
-
 func (c *revFileCache) get(dbDir, key string) *cachedRevFile {
-	// Skip the os.OpenRoot + Lstat syscalls completely on cache misses.
+	// Skip filesystem revalidation completely on cache misses.
 	if !c.hasKey(key) {
 		return nil
 	}
-	var (
-		diskInfo os.FileInfo
-		statErr  error
-	)
-	dbRoot, rootErr := os.OpenRoot(dbDir)
-	if rootErr != nil {
-		statErr = rootErr
-	} else {
-		diskInfo, statErr = lstatRegularRevInRoot(dbRoot, key)
-		_ = dbRoot.Close()
+	var candidate *cachedRevFile
+	c.mu.Lock()
+	for _, e := range c.entries {
+		if e.key == key {
+			candidate = e
+			break
+		}
 	}
+	c.mu.Unlock()
+	if candidate == nil {
+		return nil
+	}
+	stillMatches := revFileStillMatchesPlatform(dbDir, key, candidate)
 	var stale *os.File
 	c.mu.Lock()
 	for i, e := range c.entries {
 		if e.key != key {
 			continue
 		}
-		if !revFileMatchesDisk(e, diskInfo, statErr) {
+		if e != candidate || !stillMatches {
 			copy(c.entries[i:], c.entries[i+1:])
 			c.entries[len(c.entries)-1] = nil
 			c.entries = c.entries[:len(c.entries)-1]
@@ -490,59 +472,8 @@ func (filesystem *FS) openRevisionDataAt(ctx context.Context, revision, initialM
 	return file, info, err
 }
 
-func openVerifiedRegularRevInRoot(dbRoot *os.Root, relPath string, lstatInfo os.FileInfo, retries int) (*os.File, bool, error) {
-	if aliasesDBLockFile(dbRoot, lstatInfo) {
-		return nil, false, corruptIndex("revision file is not a regular file")
-	}
-	f, openErr := dbRoot.OpenFile(relPath, os.O_RDONLY|openRevFileFlags, 0)
-	if openErr != nil {
-		if shouldRetryConfinedOpen(openErr, retries) {
-			return nil, true, nil
-		}
-		return nil, false, fmt.Errorf("open revision %s: %w", relPath, openErr)
-	}
-	fInfo, statErr := statRegularMetadataHandle(f)
-	if statErr != nil {
-		if errors.Is(statErr, errNotRegularMetadataFile) {
-			return nil, false, corruptIndex("revision file is not a regular file")
-		}
-		return nil, false, statErr
-	}
-	if !os.SameFile(lstatInfo, fInfo) || aliasesDBLockFile(dbRoot, fInfo) {
-		_ = f.Close()
-		return nil, false, corruptIndex("revision file is not a regular file")
-	}
-	return f, false, nil
-}
-
-func openRevisionInDBRootOnce(dbRoot *os.Root, relPath string, retries int) (*os.File, bool, error) {
-	lstatInfo, lErr := lstatRegularRevInRoot(dbRoot, relPath)
-	if lErr == nil {
-		return openVerifiedRegularRevInRoot(dbRoot, relPath, lstatInfo, retries)
-	}
-	if errors.Is(lErr, errNotRegularMetadataFile) {
-		return nil, false, corruptIndex("revision file is not a regular file")
-	}
-	if !errors.Is(lErr, os.ErrPermission) {
-		if shouldRetryConfinedOpen(lErr, retries) {
-			return nil, true, nil
-		}
-		return nil, false, lErr
-	}
-	// Fallback for search-only (mode 0111) shard directories on platforms where
-	// os.Root.Lstat requires directory read permission while openNoFollowInRoot
-	// traverses via O_SEARCH / O_PATH.
-	f, openErr := openNoFollowInRoot(dbRoot, relPath, os.O_RDONLY)
-	if openErr == nil {
-		return f, false, nil
-	}
-	if errors.Is(openErr, svn.ErrFSCorrupt) {
-		return nil, false, corruptIndex("revision file is not a regular file")
-	}
-	return nil, false, openErr
-}
-
 func (filesystem *FS) openRevisionHandleInDB(ctx context.Context, relPath string) (*os.File, error) {
+	dbDir := filepath.Join(filesystem.path, "db")
 	delay := time.Millisecond
 	var timer *time.Timer
 	defer func() {
@@ -554,12 +485,7 @@ func (filesystem *FS) openRevisionHandleInDB(ctx context.Context, relPath string
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		dbRoot, rootErr := filesystem.openDBRoot()
-		if rootErr != nil {
-			return nil, rootErr
-		}
-		f, retry, openErr := openRevisionInDBRootOnce(dbRoot, relPath, retries)
-		_ = dbRoot.Close()
+		f, retry, openErr := openRevisionPlatformOnce(dbDir, relPath, retries)
 		if !retry {
 			return f, openErr
 		}
@@ -784,33 +710,6 @@ func statRegularMetadataHandle(f *os.File) (os.FileInfo, error) {
 	return info, nil
 }
 
-func openMetadataPath(p string) (*os.File, error) {
-	return os.OpenFile(p, openRevFileFlags, 0) //nolint:gosec,wrapcheck // repository metadata path cleaned by openMetadataDescriptor
-}
-
-func openMetadataOnce(cleanName string) (*os.File, error) {
-	if !strings.Contains(cleanName, "..") {
-		return openMetadataPath(cleanName)
-	}
-	// Resolve symlinks before confining with os.OpenRoot so valid absolute or
-	// "../" symlinks inside ".."-named directories (e.g. "repo..backup") never
-	// fail with "path escapes from parent".
-	resolved, evalErr := filepath.EvalSymlinks(cleanName)
-	if evalErr != nil {
-		return nil, evalErr //nolint:wrapcheck // caller classifies ErrNotExist and non-regular entries
-	}
-	if !strings.Contains(resolved, "..") {
-		return openMetadataPath(resolved)
-	}
-	dirRoot, rootErr := os.OpenRoot(filepath.Dir(resolved))
-	if rootErr != nil {
-		return nil, rootErr //nolint:wrapcheck // caller classifies ErrNotExist and retries on Windows
-	}
-	f, openErr := dirRoot.OpenFile(filepath.Base(resolved), openRevFileFlags, 0)
-	_ = dirRoot.Close()
-	return f, openErr //nolint:wrapcheck // caller classifies ErrNotExist and retries on Windows
-}
-
 func metadataCandidateDBDir(cleanName string) string {
 	parent := filepath.Dir(cleanName)
 	if filepath.Base(parent) == "db" {
@@ -822,65 +721,8 @@ func metadataCandidateDBDir(cleanName string) string {
 	return ""
 }
 
-func aliasesMetadataLockOrCache(cleanName string, info os.FileInfo) bool {
-	if info == nil {
-		return false
-	}
-	dbDir := metadataCandidateDBDir(cleanName)
-	if dbDir == "" {
-		return false
-	}
-	dbRoot, err := os.OpenRoot(dbDir)
-	if err != nil {
-		return false
-	}
-	aliased := aliasesDBLockFile(dbRoot, info)
-	_ = dbRoot.Close()
-	return aliased
-}
-
-func checkMetadataTargetBeforeOpen(cleanName string) error {
-	resolved, evalErr := filepath.EvalSymlinks(cleanName)
-	if evalErr != nil {
-		return nil //nolint:nilerr // defer openMetadataOnce error classification
-	}
-	dirRoot, rootErr := os.OpenRoot(filepath.Dir(resolved))
-	if rootErr != nil {
-		return nil //nolint:nilerr // defer openMetadataOnce error classification
-	}
-	info, statErr := dirRoot.Stat(filepath.Base(resolved))
-	_ = dirRoot.Close()
-	if statErr != nil {
-		return nil //nolint:nilerr // defer openMetadataOnce error classification
-	}
-	if !info.Mode().IsRegular() || aliasesMetadataLockOrCache(cleanName, info) {
-		return errNotRegularMetadataFile
-	}
-	return nil
-}
-
 func openMetadataDescriptor(name string) (*os.File, os.FileInfo, error) {
 	return openMetadataDescriptorWithCtx(nil, nil, name)
-}
-
-func tryOpenVerifiedMetadataOnce(cleanName string, retries int) (*os.File, os.FileInfo, bool, error) {
-	if preErr := checkMetadataTargetBeforeOpen(cleanName); preErr != nil {
-		return nil, nil, false, preErr
-	}
-	f, openErr := openMetadataOnce(cleanName)
-	if openErr != nil {
-		retry, finalErr := checkPlatformMetadataOpenError(cleanName, openErr, retries)
-		return nil, nil, retry, finalErr
-	}
-	info, statErr := statRegularMetadataHandle(f)
-	if statErr != nil {
-		return nil, nil, false, statErr
-	}
-	if aliasesMetadataLockOrCache(cleanName, info) {
-		_ = f.Close()
-		return nil, nil, false, errNotRegularMetadataFile
-	}
-	return f, info, false, nil
 }
 
 // openMetadataDescriptorWithCtx opens name with openRevFileFlags (including
@@ -903,7 +745,7 @@ func openMetadataDescriptorWithCtx(done <-chan struct{}, ctxErr func() error, na
 				return nil, nil, cErr
 			}
 		}
-		f, info, retry, err := tryOpenVerifiedMetadataOnce(cleanName, retries)
+		f, info, retry, err := openVerifiedMetadataPlatformOnce(cleanName, retries)
 		if !retry {
 			return f, info, err
 		}

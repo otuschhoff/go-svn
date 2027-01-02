@@ -162,3 +162,127 @@ func TestRevfileReadableUnderSearchOnlyShard(t *testing.T) {
 		}
 	}
 }
+
+func assertChildRawFSetlkStillHeld(t *testing.T, wlPath string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable: %v", err)
+	}
+	cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestRevfileAndMetadataAliasesPreserveRawPOSIXFSetlk$") //nolint:gosec // self-exec test binary
+	cmd.Env = append(os.Environ(), "GOSVN_PROBE_REVMETA_RAW_FSETLK="+wlPath)
+	if out, cErr := cmd.CombinedOutput(); cErr != nil {
+		t.Fatalf("child raw F_SETLK probe failed (%v):\n%s", cErr, out)
+	}
+}
+
+func TestSearchOnlyShardHardLinkAliasPreservesRawPOSIXFSetlk(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "revfile-0111-hardlink-fsetlk")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	wlPath := filepath.Join(dbDir, "write-lock")
+	lockF, err := os.OpenFile(wlPath, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	defer func() { _ = lockF.Close() }()
+	if err = tryRawRevMetaFSetlk(lockF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk: %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(lockF)
+
+	rev0Path := filepath.Join(dbDir, "revs", "0", "0")
+	_ = os.Chmod(rev0Path, 0o600)
+	if err = os.Remove(rev0Path); err != nil {
+		t.Fatalf("Remove(revs/0/0): %v", err)
+	}
+	if err = os.Link(wlPath, rev0Path); err != nil {
+		t.Fatalf("Link(write-lock -> revs/0/0): %v", err)
+	}
+	shardDir := filepath.Join(dbDir, "revs", "0")
+	if err = os.Chmod(shardDir, 0o111); err != nil {
+		t.Fatalf("Chmod(revs/0 0111): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(shardDir, 0o700) })
+
+	if _, err = fsys.RevisionRoot(ctx, 0); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("RevisionRoot(0) under mode 0111 shard hard-linked to write-lock = %v, want ErrFSCorrupt", err)
+	}
+	assertChildRawFSetlkStillHeld(t, wlPath)
+}
+
+func TestSearchOnlyDBMetadataHardLinkAliasPreservesRawPOSIXFSetlk(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "metadata-0111-hardlink-fsetlk")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	wlPath := filepath.Join(dbDir, "write-lock")
+	lockF, err := os.OpenFile(wlPath, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	defer func() { _ = lockF.Close() }()
+	if err = tryRawRevMetaFSetlk(lockF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk: %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(lockF)
+
+	curPath := filepath.Join(dbDir, "current")
+	if err = os.Remove(curPath); err != nil {
+		t.Fatalf("Remove(current): %v", err)
+	}
+	if err = os.Link(wlPath, curPath); err != nil {
+		t.Fatalf("Link(write-lock -> current): %v", err)
+	}
+	if err = os.Chmod(dbDir, 0o111); err != nil {
+		t.Fatalf("Chmod(db 0111): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dbDir, 0o700) })
+
+	if _, err = fsys.YoungestRevision(ctx); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("YoungestRevision under mode 0111 db hard-linked to write-lock = %v, want ErrFSCorrupt", err)
+	}
+	_ = os.Chmod(dbDir, 0o700)
+	assertChildRawFSetlkStillHeld(t, wlPath)
+}
+
+func TestUnsearchableDBMetadataAliasCheckPropagatesPermissionError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses mode 0000 directory permissions")
+	}
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "metadata-0000-db-perm")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	if err = os.Chmod(dbDir, 0o000); err != nil {
+		t.Fatalf("Chmod(db 0000): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dbDir, 0o700) })
+
+	_, err = readBoundedFile(filepath.Join(repoDir, "format"), 64)
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("readBoundedFile(format) with mode 0000 db = %v, want os.ErrPermission", err)
+	}
+}
