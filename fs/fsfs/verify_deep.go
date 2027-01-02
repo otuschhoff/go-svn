@@ -109,6 +109,23 @@ func (filesystem *FS) verifySingleRevisionDeep(ctx context.Context, rev svn.Revn
 	return filesystem.verifyModifiedSubtree(ctx, rRoot, "/", rRoot.root, rev, 0)
 }
 
+func verifyNodeMetadataCausality(ctx context.Context, fsys *FS, node NodeRevision) error {
+	if (node.Text != nil && (!node.Text.Revision.IsValid() || node.Text.Revision > node.ID.Revision)) ||
+		(node.Properties != nil && (!node.Properties.Revision.IsValid() || node.Properties.Revision > node.ID.Revision)) {
+		return svn.NewError(svn.ErrFSCorrupt, "node representation revision exceeds node revision")
+	}
+	if node.Predecessor != nil {
+		pred := *node.Predecessor
+		if !pred.Revision.IsValid() || pred.Revision >= node.ID.Revision {
+			return svn.NewError(svn.ErrFSCorrupt, "invalid node predecessor "+pred.String())
+		}
+		if _, err := fsys.readNode(ctx, pred); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (filesystem *FS) verifyModifiedSubtree(
 	ctx context.Context,
 	rRoot *Root,
@@ -127,6 +144,9 @@ func (filesystem *FS) verifyModifiedSubtree(
 	// creation revision (matching verify.c:verify_walker).
 	if node.ID.Revision != targetRev {
 		return nil
+	}
+	if err := verifyNodeMetadataCausality(ctx, rRoot.filesystem, node); err != nil {
+		return err
 	}
 	if _, err := rRoot.NodeProps(ctx, curPath); err != nil {
 		return err
@@ -227,12 +247,15 @@ func (filesystem *FS) walkRepCacheRangeBatches(
 		// Built with -tags gosvn_no_modernc without custom driver: skip SQLite walk.
 		return nil
 	}
-	var afterHash string
+	var (
+		afterHash string
+		hasCursor bool
+	)
 	for {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		batch, err := filesystem.queryRepCacheBatch(ctx, start, end, afterHash, repCacheBatchLimit)
+		batch, err := filesystem.queryRepCacheBatch(ctx, start, end, afterHash, hasCursor, repCacheBatchLimit)
 		if err != nil {
 			return err
 		}
@@ -246,6 +269,7 @@ func (filesystem *FS) walkRepCacheRangeBatches(
 			return nil
 		}
 		afterHash = batch[len(batch)-1].hash
+		hasCursor = true
 	}
 }
 
@@ -279,20 +303,29 @@ func scanVerifiedRepCacheRows(sqlRows *sql.Rows) ([]verifiedRepCacheEntry, error
 	return out, nil
 }
 
-func (filesystem *FS) queryRepCacheBatch(ctx context.Context, start, end svn.Revnum, afterHash string, limit int) ([]verifiedRepCacheEntry, error) {
+func (filesystem *FS) queryRepCacheBatch(ctx context.Context, start, end svn.Revnum, afterHash string, hasCursor bool, limit int) ([]verifiedRepCacheEntry, error) {
 	filesystem.cacheMu.Lock()
 	if err := filesystem.openRepCache(ctx); err != nil {
 		filesystem.cacheMu.Unlock()
 		return nil, svn.Wrap(svn.ErrFSCorrupt, "open rep-cache.db: "+err.Error(), err)
 	}
-	sqlRows, qErr := filesystem.cache.QueryContext(
-		ctx,
-		`SELECT hash, revision, offset, size, expanded_size FROM rep_cache WHERE revision >= ? AND revision <= ? AND hash > ? ORDER BY hash ASC LIMIT ?`,
-		int64(start),
-		int64(end),
-		afterHash,
-		limit,
+	var (
+		sqlRows *sql.Rows
+		qErr    error
 	)
+	if hasCursor {
+		sqlRows, qErr = filesystem.cache.QueryContext(
+			ctx,
+			`SELECT hash, revision, offset, size, expanded_size FROM rep_cache WHERE revision >= ? AND revision <= ? AND hash > ? ORDER BY hash ASC LIMIT ?`,
+			int64(start), int64(end), afterHash, limit,
+		)
+	} else {
+		sqlRows, qErr = filesystem.cache.QueryContext(
+			ctx,
+			`SELECT hash, revision, offset, size, expanded_size FROM rep_cache WHERE revision >= ? AND revision <= ? ORDER BY hash ASC LIMIT ?`,
+			int64(start), int64(end), limit,
+		)
+	}
 	if qErr != nil {
 		if !filesystem.keepRepCacheOpen {
 			_ = filesystem.closeRepCache()

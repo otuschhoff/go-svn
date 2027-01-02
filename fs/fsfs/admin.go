@@ -158,29 +158,68 @@ func (filesystem *FS) purgeOneTransaction(ctx context.Context, name string, lega
 	if tInfo.Mode()&os.ModeSymlink != 0 || !tInfo.IsDir() {
 		return svn.NewError(svn.ErrFSCorrupt, txnRel+" is not a regular directory")
 	}
-	removeArtifacts := func() error {
-		if rmErr := removeTreeRecursiveInRoot(dbRoot, txnRel); rmErr != nil {
-			return rmErr
-		}
-		if !legacy {
-			for _, pRel := range [...]string{
-				filepath.Join("txn-protorevs", name+".rev"),
-				filepath.Join("txn-protorevs", name+".rev-lock"),
-			} {
-				if err := removeIfRegularInRoot(dbRoot, pRel); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+	if legacy {
+		return filesystem.purgeLegacyTransactionInRoot(ctx, dbRoot, txnRel)
 	}
-	if !legacy {
-		lockRel := filepath.Join("txn-protorevs", name+".rev-lock")
-		if _, pErr := dbRoot.Lstat(lockRel); pErr == nil {
-			return filesystem.withRepoLock(ctx, lockRel, true, removeArtifacts)
+	return filesystem.purgeModernTransactionInRoot(ctx, dbRoot, name, txnRel)
+}
+
+func (filesystem *FS) purgeLegacyTransactionInRoot(ctx context.Context, dbRoot *os.Root, txnRel string) error {
+	lockRel := filepath.Join(txnRel, "rev-lock")
+	if _, err := dbRoot.Lstat(lockRel); err == nil {
+		// Invalidate transaction files inside the try-lock, then close the lock
+		// handle before removing rev-lock and txnRel (Windows open-handle rule).
+		if lErr := filesystem.withRepoLock(ctx, lockRel, true, func() error {
+			return removeTxnChildrenExceptLockInRoot(dbRoot, txnRel)
+		}); lErr != nil {
+			return lErr
 		}
 	}
-	return removeArtifacts()
+	return removeTreeRecursiveInRoot(dbRoot, txnRel)
+}
+
+func removeTxnChildrenExceptLockInRoot(dbRoot *os.Root, txnRel string) error {
+	sub, err := dbRoot.OpenRoot(txnRel)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", txnRel, err)
+	}
+	defer func() { _ = sub.Close() }()
+	dirF, err := sub.Open(".")
+	if err != nil {
+		return fmt.Errorf("read %s: %w", txnRel, err)
+	}
+	names, rErr := dirF.Readdirnames(-1)
+	_ = dirF.Close()
+	if rErr != nil {
+		return fmt.Errorf("scan %s: %w", txnRel, rErr)
+	}
+	for _, n := range names {
+		if n == "rev-lock" {
+			continue
+		}
+		if err = removeTreeRecursiveInRoot(sub, n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (filesystem *FS) purgeModernTransactionInRoot(ctx context.Context, dbRoot *os.Root, name, txnRel string) error {
+	protoRel := filepath.Join("txn-protorevs", name+".rev")
+	lockRel := filepath.Join("txn-protorevs", name+".rev-lock")
+	removeCore := func() error {
+		if err := removeTreeRecursiveInRoot(dbRoot, txnRel); err != nil {
+			return err
+		}
+		return removeIfRegularInRoot(dbRoot, protoRel)
+	}
+	if _, err := dbRoot.Lstat(lockRel); err == nil {
+		if lErr := filesystem.withRepoLock(ctx, lockRel, true, removeCore); lErr != nil {
+			return lErr
+		}
+		return removeIfRegularInRoot(dbRoot, lockRel)
+	}
+	return removeCore()
 }
 
 func removeIfRegularInRoot(root *os.Root, rel string) error {
@@ -343,13 +382,26 @@ func (filesystem *FS) copyHotcopyPayloadWithRetry(
 	srcCurrentBytes []byte,
 ) error {
 	var lastMin svn.Revnum = -1
+	curBytes, curYoungest := srcCurrentBytes, youngest
 	for range maxHotcopyPackRetries {
 		minRaw, err := readMinUnpackedRevWithCtx(ctx.Done(), ctx.Err, filesystem.path, filesystem.format)
 		if err != nil {
 			return err
 		}
 		srcMin := svn.Revnum(minRaw)
-		copyErr := filesystem.copyHotcopyPayload(ctx, dstAbs, startRev, youngest, dstMinUnpacked, srcMin, srcCurrentBytes)
+		if srcMin < dstMinUnpacked {
+			return svn.NewError(svn.ErrIncorrectParams, "incremental hotcopy destination is packed further than source")
+		}
+		if srcMin > curYoungest+1 {
+			curBytes, curYoungest, err = filesystem.snapshotHotcopyCurrent(ctx)
+			if err != nil {
+				return err
+			}
+			if srcMin > curYoungest+1 {
+				return svn.NewError(svn.ErrFSCorrupt, "source db/min-unpacked-rev exceeds HEAD+1")
+			}
+		}
+		copyErr := filesystem.copyHotcopyPayload(ctx, dstAbs, startRev, curYoungest, dstMinUnpacked, srcMin, curBytes)
 		if copyErr == nil {
 			return nil
 		}
@@ -419,7 +471,7 @@ func (filesystem *FS) seedHotcopyDBMetadata(ctx context.Context, srcDBRoot, dstD
 		required bool
 	}{
 		{"fs-type", true},
-		{"format", true},
+		{"format", filesystem.format.Number > 1},
 		{"uuid", true},
 		{"fsfs.conf", false},
 	} {
@@ -465,6 +517,9 @@ func (filesystem *FS) copyHotcopyPayload(
 	if err = filesystem.copyHotcopyRevsAndRevprops(ctx, srcDBRoot, dstDBRoot, startRev, youngest, dstMinUnpacked, srcMinUnpacked); err != nil {
 		return err
 	}
+	// Copy node-origins and locks without acquiring source db/write-lock
+	// (matching Apache Subversion libsvn_fs_fs/hotcopy.c so read-only source
+	// mounts remain hotcopyable without write permission on the source repo).
 	for _, optionalTree := range []string{"node-origins", "locks"} {
 		if err = copyOptionalTreeInRoots(ctx, srcDBRoot, dstDBRoot, optionalTree); err != nil {
 			return err
@@ -571,7 +626,7 @@ func (filesystem *FS) copyHotcopyPackedShards(
 	return nil
 }
 
-func copyUniqueManifestChunksInRoots(ctx context.Context, srcDBRoot, dstDBRoot *os.Root, packRel string, entries []string) (bool, error) {
+func copyUniqueManifestChunksInRoots(ctx context.Context, srcDBRoot, dstDBRoot *os.Root, packRel string, entries []string) (map[string]struct{}, bool, error) {
 	seen := make(map[string]struct{}, 4)
 	for _, chunkName := range entries {
 		if _, ok := seen[chunkName]; ok {
@@ -580,13 +635,36 @@ func copyUniqueManifestChunksInRoots(ctx context.Context, srcDBRoot, dstDBRoot *
 		seen[chunkName] = struct{}{}
 		cErr := copyRegularInRoots(ctx, srcDBRoot, filepath.Join(packRel, chunkName), dstDBRoot, filepath.Join(packRel, chunkName), txnFileMode, true)
 		if errors.Is(cErr, os.ErrNotExist) {
-			return true, nil
+			return nil, true, nil
 		}
 		if cErr != nil {
-			return false, cErr
+			return nil, false, cErr
 		}
 	}
-	return false, nil
+	return seen, false, nil
+}
+
+func pruneUnreferencedRevpropChunks(dstDBRoot *os.Root, packRel string, keep map[string]struct{}) {
+	sub, err := dstDBRoot.OpenRoot(packRel)
+	if err != nil {
+		return
+	}
+	defer func() { _ = sub.Close() }()
+	dirF, err := sub.Open(".")
+	if err != nil {
+		return
+	}
+	names, _ := dirF.Readdirnames(-1)
+	_ = dirF.Close()
+	for _, name := range names {
+		if name == "manifest" {
+			continue
+		}
+		if _, ok := keep[name]; ok {
+			continue
+		}
+		_ = removeIfRegularInRoot(sub, name)
+	}
 }
 
 func attemptRevpropPackShardSnapshot(
@@ -603,13 +681,10 @@ func attemptRevpropPackShardSnapshot(
 	if err != nil {
 		return false, err
 	}
-	if err = removeTreeRecursiveInRoot(dstDBRoot, packRel); err != nil {
-		return false, err
-	}
 	if err = dstDBRoot.MkdirAll(packRel, repoDirMode); err != nil {
 		return false, fmt.Errorf("mkdir %s: %w", packRel, err)
 	}
-	retrySplit, cErr := copyUniqueManifestChunksInRoots(ctx, srcDBRoot, dstDBRoot, packRel, entries)
+	keepChunks, retrySplit, cErr := copyUniqueManifestChunksInRoots(ctx, srcDBRoot, dstDBRoot, packRel, entries)
 	if cErr != nil || retrySplit {
 		return retrySplit, cErr
 	}
@@ -623,6 +698,7 @@ func attemptRevpropPackShardSnapshot(
 	if err = writeAtomicSyncedInRoot(dstDBRoot, manifestRel, manifestRaw, txnFileMode); err != nil {
 		return false, err
 	}
+	pruneUnreferencedRevpropChunks(dstDBRoot, packRel, keepChunks)
 	return false, syncDirInDBRoot(dstDBRoot, packRel)
 }
 
