@@ -6,7 +6,7 @@ before:
   hooks:
     - go mod verify
 
-# Shared build defaults keep all four binaries pure-Go, stripped, and
+# Shared build defaults keep all five binaries pure-Go, stripped, and
 # bit-for-bit reproducible (mod_timestamp + -trimpath).
 builds:
   - &build_defaults
@@ -27,6 +27,11 @@ builds:
     ldflags:
       - -s -w -X github.com/otuschhoff/go-svn/internal/buildinfo.Version={{.Version}}
     mod_timestamp: "{{ .CommitTimestamp }}"
+
+  - <<: *build_defaults
+    id: gosvnadmin
+    main: ./cmd/gosvnadmin
+    binary: gosvnadmin
 
   - <<: *build_defaults
     id: gosvnsync

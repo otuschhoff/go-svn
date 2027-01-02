@@ -1,6 +1,6 @@
 # go-svn
 
-> Pure-Go (`CGO_ENABLED=0`) Apache Subversion implementation: embeddable Go libraries plus standalone CLI and server binaries (`gosvn`, `gosvnsync`, `gosvnserve`, `gosvn-httpd`), wire- and on-disk-compatible with Apache Subversion.
+> Pure-Go (`CGO_ENABLED=0`) Apache Subversion implementation: embeddable Go libraries plus standalone CLI and server binaries (`gosvn`, `gosvnadmin`, `gosvnsync`, `gosvnserve`, `gosvn-httpd`), wire- and on-disk-compatible with Apache Subversion.
 
 ## Architecture & Core Docs
 
@@ -25,7 +25,7 @@
 - L2 Storage: `fs`, `fs/fsfs`
 - L3 Repository & Access: `repos`, `ra`, `ra/ralocal`, `ra/inmem`, `radav`, `rasvn`
 - L4 Working Copy & Servers: `wc`, `server/authz`, `server/dav`, `server/svnserve`
-- L5 High-Level & CLI: `client`, `svnsync`, `cmd/gosvn`, `cmd/gosvnsync`, `cmd/gosvnserve`, `cmd/gosvn-httpd`
+- L5 High-Level & CLI: `client`, `svnsync`, `cmd/gosvn`, `cmd/gosvnadmin`, `cmd/gosvnsync`, `cmd/gosvnserve`, `cmd/gosvn-httpd`
 
 ## Build & Verification
 

@@ -1,8 +1,8 @@
 # Design: full Subversion server support
 
 Status: **implemented** for core `svn://` and HTTP(S) WebDAV/DeltaV servers,
-path-based `authz`, `passwd`/`htpasswd`, FSFS read caching, Windows SCM, and
-`gosvnsync` (Phases P1–P5 and core P7); **proposed** for `gosvnadmin` (P0) and
+path-based `authz`, `passwd`/`htpasswd`, FSFS read caching, Windows SCM,
+`gosvnsync`, and `gosvnadmin` (Phases P0–P5 and core P7); **proposed** for
 enterprise authentication/authorization (P6, specified in
 [design-auth.md](./design-auth.md)). Supersedes the `Server implementations
 (svnserve, mod_dav_svn)` non-goal in [DESIGN.md](../DESIGN.md) §1.2.

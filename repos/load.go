@@ -74,8 +74,16 @@ const (
 
 // LoadOptions configures Subversion dumpfile loading.
 type LoadOptions struct {
-	ParentDir string
-	UUID      UUIDAction
+	ParentDir         string
+	UUID              UUIDAction
+	StartRevision     svn.Revnum
+	EndRevision       svn.Revnum
+	ExplicitRange     bool
+	IgnoreDates       bool
+	UsePreCommitHook  bool
+	UsePostCommitHook bool
+	// Notify, if non-nil, is invoked after each committed dump revision.
+	Notify func(originalRev, committedRev svn.Revnum) error
 }
 
 type dumpRecord struct {
@@ -98,7 +106,26 @@ func Load(ctx context.Context, repository *Repository, reader io.Reader, options
 	return repository.Load(ctx, reader, options)
 }
 
+func normalizeLoadRange(options *LoadOptions) error {
+	if !options.ExplicitRange {
+		return nil
+	}
+	if options.StartRevision < svn.InvalidRevnum || options.EndRevision < svn.InvalidRevnum {
+		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid load revision range %d:%d", options.StartRevision, options.EndRevision))
+	}
+	if options.StartRevision == svn.InvalidRevnum {
+		options.StartRevision = 0
+	}
+	if options.EndRevision != svn.InvalidRevnum && options.StartRevision > options.EndRevision {
+		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid load revision range %d:%d", options.StartRevision, options.EndRevision))
+	}
+	return nil
+}
+
 func (repository *Repository) validateLoadOptions(ctx context.Context, options *LoadOptions) (string, svn.Revnum, error) {
+	if err := normalizeLoadRange(options); err != nil {
+		return "", svn.InvalidRevnum, err
+	}
 	parentDir := cleanCommitPath(options.ParentDir)
 	if options.ParentDir == "" {
 		parentDir = "/"
@@ -147,7 +174,7 @@ func (repository *Repository) Load(ctx context.Context, input io.Reader, options
 	state := loadState{
 		repo:        repository,
 		parentDir:   parentDir,
-		uuidAction:  options.UUID,
+		options:     options,
 		youngest:    youngest,
 		revisionMap: make(map[svn.Revnum]svn.Revnum),
 	}
@@ -169,7 +196,7 @@ func (repository *Repository) Load(ctx context.Context, input io.Reader, options
 		}
 	}
 	if state.current != nil && state.current.transaction != nil {
-		return repository.finishLoadRevision(ctx, state.current, state.revisionMap)
+		return repository.finishLoadRevisionWithOptions(ctx, state.current, state.revisionMap, &state.options)
 	}
 	return nil
 }
@@ -177,18 +204,30 @@ func (repository *Repository) Load(ctx context.Context, input io.Reader, options
 type loadState struct {
 	repo        *Repository
 	parentDir   string
-	uuidAction  UUIDAction
+	options     LoadOptions
 	youngest    svn.Revnum
 	version     int
 	current     *loadRevision
+	skipCurrent bool
 	revisionMap map[svn.Revnum]svn.Revnum
 }
 
+func (s *loadState) revisionOutOfRange(rev svn.Revnum) bool {
+	if !s.options.ExplicitRange {
+		return false
+	}
+	if rev < s.options.StartRevision {
+		return true
+	}
+	return s.options.EndRevision != svn.InvalidRevnum && rev > s.options.EndRevision
+}
+
 func (s *loadState) flushCurrent(ctx context.Context) error {
+	s.skipCurrent = false
 	if s.current == nil {
 		return nil
 	}
-	if err := s.repo.finishLoadRevision(ctx, s.current, s.revisionMap); err != nil {
+	if err := s.repo.finishLoadRevisionWithOptions(ctx, s.current, s.revisionMap, &s.options); err != nil {
 		return err
 	}
 	s.current = nil
@@ -216,10 +255,13 @@ func (s *loadState) handleRecord(ctx context.Context, record dumpRecord) error {
 	}
 	switch {
 	case record.headers[dumpHeaderUUID] != "":
-		return s.repo.applyLoadUUID(ctx, record.headers[dumpHeaderUUID], s.uuidAction, s.youngest)
+		return s.repo.applyLoadUUID(ctx, record.headers[dumpHeaderUUID], s.options.UUID, s.youngest)
 	case record.headers[dumpHeaderRevisionNumber] != "":
 		return s.beginRevision(ctx, record)
 	case record.headers[dumpHeaderNodePath] != "":
+		if s.skipCurrent {
+			return nil
+		}
 		if s.current == nil || s.current.transaction == nil {
 			return svn.NewError(svn.ErrMalformedFile, "node record outside a revision")
 		}
@@ -238,17 +280,25 @@ func (s *loadState) beginRevision(ctx context.Context, record dumpRecord) error 
 	if parseErr != nil || number < 0 {
 		return svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid revision number %q", value))
 	}
+	rev := svn.Revnum(number)
+	if s.revisionOutOfRange(rev) {
+		s.skipCurrent = true
+		return nil
+	}
 	properties, err := parseDumpProperties(record.content, false, nil)
 	if err != nil {
 		return err
 	}
-	s.current = &loadRevision{number: svn.Revnum(number), properties: properties}
+	if s.options.IgnoreDates {
+		delete(properties, svnprops.Date)
+	}
+	s.current = &loadRevision{number: rev, properties: properties}
 	if number == 0 {
 		// libsvn_repos/load-fs-vtable.c:set_revision_property applies r0
 		// revprops only when the destination repository is empty (youngest == 0),
 		// preserving existing r0 revprops (svn:date, svnsync:*, etc.) on imports.
 		if s.youngest == 0 {
-			if propErr := s.repo.replaceRevisionProperties(ctx, 0, properties); propErr != nil {
+			if propErr := s.repo.replaceRevisionProperties(ctx, 0, properties, s.options.IgnoreDates); propErr != nil {
 				return propErr
 			}
 		}
@@ -313,10 +363,16 @@ func reconcileLoadedProps(ctx context.Context, current, desired svn.Props, apply
 	return nil
 }
 
-func (repository *Repository) replaceRevisionProperties(ctx context.Context, revision svn.Revnum, properties svn.Props) error {
+func (repository *Repository) replaceRevisionProperties(ctx context.Context, revision svn.Revnum, properties svn.Props, keepExistingDate bool) error {
 	current, err := repository.fs.RevisionProps(ctx, revision)
 	if err != nil {
 		return fmt.Errorf("read rev %d props: %w", revision, err)
+	}
+	if keepExistingDate {
+		if existingDate, ok := current[svnprops.Date]; ok {
+			properties = properties.Clone()
+			properties[svnprops.Date] = existingDate
+		}
 	}
 	return reconcileLoadedProps(ctx, current, properties, func(name string, value []byte) error {
 		if changeErr := repository.fs.ChangeRevisionProp(ctx, revision, name, value, nil, true); changeErr != nil {
@@ -713,8 +769,18 @@ func verifyStoredLoadChecksums(
 }
 
 func (repository *Repository) finishLoadRevision(ctx context.Context, revision *loadRevision, revisions map[svn.Revnum]svn.Revnum) error {
+	return repository.finishLoadRevisionWithOptions(ctx, revision, revisions, nil)
+}
+
+func (repository *Repository) finishLoadRevisionWithOptions(ctx context.Context, revision *loadRevision, revisions map[svn.Revnum]svn.Revnum, options *LoadOptions) error {
 	if revision.transaction == nil {
 		return nil
+	}
+	txnName := revision.transaction.Name()
+	if options != nil && options.UsePreCommitHook {
+		if _, hookErr := repository.RunHook(ctx, commitHookPre, []string{repository.path, txnName}, nil); hookErr != nil {
+			return abortLoad(ctx, revision, hookErr)
+		}
 	}
 	committed, err := revision.transaction.Commit(ctx, nil, false)
 	// libsvn_repos/load-fs-vtable.c:1120-1137 clears post-publication errors.
@@ -722,8 +788,23 @@ func (repository *Repository) finishLoadRevision(ctx context.Context, revision *
 		return abortLoad(ctx, revision, err)
 	}
 	revisions[revision.number] = committed
-	if date, exists := revision.properties[svnprops.Date]; exists {
-		return repository.fs.ChangeRevisionProp(ctx, committed, svnprops.Date, date, nil, true)
+	if (options == nil || !options.IgnoreDates) && revision.properties[svnprops.Date] != nil {
+		if propErr := repository.fs.ChangeRevisionProp(ctx, committed, svnprops.Date, revision.properties[svnprops.Date], nil, true); propErr != nil {
+			return propErr
+		}
+	}
+	if options != nil && options.Notify != nil {
+		if notifyErr := options.Notify(revision.number, committed); notifyErr != nil {
+			return notifyErr
+		}
+	}
+	if options != nil && options.UsePostCommitHook {
+		postCtx, cancelPost := postHookContext(ctx)
+		_, postErr := repository.RunHook(postCtx, commitHookPost, []string{repository.path, strconv.FormatInt(int64(committed), 10), txnName}, nil)
+		cancelPost()
+		if postErr != nil {
+			return svn.Wrap(svn.ErrReposPostCommitHookFailed, "Commit succeeded, but post-commit hook failed", postErr)
+		}
 	}
 	return nil
 }

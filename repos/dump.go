@@ -91,8 +91,14 @@ func releaseDumpWriter(bw *bufio.Writer) {
 type DumpOptions struct {
 	StartRevision svn.Revnum
 	EndRevision   svn.Revnum
+	// ExplicitRange preserves an explicit StartRevision..EndRevision selection
+	// (such as 0..0 for "-r 0") instead of treating zero StartRevision and
+	// EndRevision as the default 0..HEAD range.
+	ExplicitRange bool
 	Incremental   bool
 	UseDeltas     bool
+	// Notify, if non-nil, is called after each revision is written to the stream.
+	Notify func(revision svn.Revnum) error
 }
 
 // Dump writes a Subversion dumpfile stream for repository to writer.
@@ -101,6 +107,33 @@ func Dump(ctx context.Context, repository *Repository, writer io.Writer, options
 		return svn.ErrIncorrectParams
 	}
 	return repository.Dump(ctx, writer, options)
+}
+
+func resolveDumpBounds(youngest svn.Revnum, options DumpOptions) (svn.Revnum, svn.Revnum, error) {
+	start, end := options.StartRevision, options.EndRevision
+	if !options.ExplicitRange && start == 0 && end == 0 {
+		end = youngest
+	}
+	start = max(start, 0)
+	if end < 0 {
+		end = youngest
+	}
+	if start > end || end > youngest {
+		return 0, 0, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid dump revision range %d:%d", start, end))
+	}
+	return start, end, nil
+}
+
+func notifyDumpedRevision(flushBuf *bufio.Writer, notify func(svn.Revnum) error, revision svn.Revnum) error {
+	if notify == nil {
+		return nil
+	}
+	if flushBuf != nil {
+		if err := flushBuf.Flush(); err != nil {
+			return err
+		}
+	}
+	return notify(revision)
 }
 
 // Dump writes the requested revision range, starting with a complete snapshot
@@ -114,16 +147,9 @@ func (repository *Repository) Dump(ctx context.Context, writer io.Writer, option
 	if err != nil {
 		return err
 	}
-	start, end := options.StartRevision, options.EndRevision
-	if start == 0 && end == 0 {
-		end = youngest
-	}
-	start = max(start, 0)
-	if end < 0 {
-		end = youngest
-	}
-	if start > end || end > youngest {
-		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid dump revision range %d:%d", start, end))
+	start, end, err := resolveDumpBounds(youngest, options)
+	if err != nil {
+		return err
 	}
 	version := dumpFormatV2
 	if options.UseDeltas {
@@ -143,6 +169,9 @@ func (repository *Repository) Dump(ctx context.Context, writer io.Writer, option
 			return err
 		}
 		if err := repository.dumpRevision(ctx, out, revision, revision == start && !options.Incremental, options.UseDeltas); err != nil {
+			return err
+		}
+		if err := notifyDumpedRevision(flushBuf, options.Notify, revision); err != nil {
 			return err
 		}
 		if revision == end {

@@ -27,6 +27,7 @@ Go 1.26 or newer is required. All binaries and libraries build without cgo
 | Binary | Role | Documentation |
 | --- | --- | --- |
 | `gosvn` | Subversion-compatible CLI client (`checkout`, `update`, `commit`, `merge`, `diff`, `log`, `blame`, `status`, `patch`, `auth`) | `gosvn help` |
+| `gosvnadmin` | Repository administration CLI (`create`, `pack`, `verify`, `hotcopy`, `dump`, `load`, `lstxns`, `rmtxns`, `lslocks`, `rmlocks`, `setuuid`, `setrevprop`, `delrevprop`, `info`) | [cmd/gosvnadmin/README.md](cmd/gosvnadmin/README.md) |
 | `gosvnsync` | Repository mirroring CLI (`init`, `sync`, `copy-revprops`) | [cmd/gosvnsync](cmd/gosvnsync) |
 | `gosvnserve` | `svn://` and `svn+ssh://` server daemon (TCP, inetd/tunnel, Windows SCM) | [cmd/gosvnserve/README.md](cmd/gosvnserve/README.md) |
 | `gosvn-httpd` | HTTP/HTTPS WebDAV/DeltaV HTTPv2 server with multi-location mounts | [cmd/gosvn-httpd/README.md](cmd/gosvn-httpd/README.md) |
@@ -37,6 +38,7 @@ go install github.com/otuschhoff/go-svn/cmd/gosvn@latest
 
 # Build any binary from source without cgo
 CGO_ENABLED=0 go build ./cmd/gosvn
+CGO_ENABLED=0 go build ./cmd/gosvnadmin
 CGO_ENABLED=0 go build ./cmd/gosvnsync
 CGO_ENABLED=0 go build ./cmd/gosvnserve
 CGO_ENABLED=0 go build ./cmd/gosvn-httpd
