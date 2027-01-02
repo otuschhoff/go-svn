@@ -135,6 +135,7 @@ func (c *revFileCache) get(dbDir, key string) *cachedRevFile {
 }
 
 func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
+	registerOwnReaderFilePlatform(entry.file)
 	var toRetire *cachedRevFile
 	c.mu.Lock()
 	if c.closed {

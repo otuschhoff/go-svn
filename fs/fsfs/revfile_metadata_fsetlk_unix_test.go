@@ -31,6 +31,12 @@ func unlockRawRevMetaFSetlk(f *os.File) {
 }
 
 func TestRevfileAndMetadataAliasesPreserveRawPOSIXFSetlk(t *testing.T) {
+	if os.Getenv("GOSVN_PROBE_REVMETA_RAW_FSETLK_FD3") == "1" {
+		if lockErr := unix.FcntlFlock(3, unix.F_SETLK, &unix.Flock_t{Type: unix.F_WRLCK}); !lockBusy(lockErr) {
+			t.Fatalf("expected parent process-wide F_SETLK lock on inherited fd 3 to remain busy, got %v", lockErr)
+		}
+		return
+	}
 	if probePath := os.Getenv("GOSVN_PROBE_REVMETA_RAW_FSETLK"); probePath != "" {
 		f, err := os.OpenFile(probePath, os.O_RDWR, 0) //nolint:gosec // child process probes parent's raw F_SETLK lock
 		if err != nil {
@@ -175,6 +181,20 @@ func assertChildRawFSetlkStillHeld(t *testing.T, wlPath string) {
 	cmd.Env = append(os.Environ(), "GOSVN_PROBE_REVMETA_RAW_FSETLK="+wlPath)
 	if out, cErr := cmd.CombinedOutput(); cErr != nil {
 		t.Fatalf("child raw F_SETLK probe failed (%v):\n%s", cErr, out)
+	}
+}
+
+func assertChildInheritedFD3FSetlkStillHeld(t *testing.T, f *os.File) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable: %v", err)
+	}
+	cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestRevfileAndMetadataAliasesPreserveRawPOSIXFSetlk$") //nolint:gosec // self-exec test binary
+	cmd.Env = append(os.Environ(), "GOSVN_PROBE_REVMETA_RAW_FSETLK_FD3=1")
+	cmd.ExtraFiles = []*os.File{f}
+	if out, cErr := cmd.CombinedOutput(); cErr != nil {
+		t.Fatalf("child inherited-fd3 F_SETLK probe failed (%v):\n%s", cErr, out)
 	}
 }
 
@@ -1168,6 +1188,8 @@ func TestValidationFailureMetadataMidReadAndLookupLinkGrowthPreserveFSetlk(t *te
 	// 2. Post-open hard link + lock BEFORE validateOpenedRevisionHandle fails
 	// (e.g. out-of-bounds manifest start offset) retires via retireRevFileHandlePlatform
 	// instead of closing raw reader and dropping F_SETLK.
+	unlockRawRevMetaFSetlk(protoF)
+	_ = protoF.Close()
 	_ = os.Remove(protoLock)
 	reader, rDBDev, rDBIno, rHasSlot, rErr := fsys.openRevisionHandleInDB(ctx, filepath.Join("revs", "0", "0"))
 	if rErr != nil {
@@ -1659,12 +1681,19 @@ func TestOrdinaryCurrentReplacementNoQuarantineLeakAndLockedRenameFullRetryLifec
 	assertChildRawFSetlkStillHeld(t, curPath)
 
 	// 3. Once the lock holder closes its descriptor AND the unlinked inode has
-	// Nlink == 0 (cannot be reopened by raw callers), reclaimUnlockedQuarantineFDs
-	// safely closes and reclaims all quarantined descriptors.
+	// Nlink == 0 (cannot be reopened by raw callers), newly created files on the
+	// same filesystem (including LIFO inode-reusing Linux tmpfs) remain readable
+	// and reclaimUnlockedQuarantineFDs safely closes all quarantined descriptors.
 	unlockRawRevMetaFSetlk(txnF)
 	_ = txnF.Close()
 	closedTxnF = true
 	_ = os.Remove(curPath)
+	if err = os.WriteFile(curPath, []byte("0\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(restored current): %v", err)
+	}
+	if rev, yErr := fsys.YoungestRevision(ctx); yErr != nil || rev != 0 {
+		t.Fatalf("YoungestRevision(after rejected-inode unlink+recreate) = (%d, %v), want (0, nil)", rev, yErr)
+	}
 	_ = reclaimUnlockedQuarantineFDs()
 	racedAliasQuarantine.mu.Lock()
 	gotParkedAfterUnlock := len(racedAliasQuarantine.parked)
@@ -1672,6 +1701,12 @@ func TestOrdinaryCurrentReplacementNoQuarantineLeakAndLockedRenameFullRetryLifec
 	if gotParkedAfterUnlock != origParkedLen {
 		t.Fatalf("parked count after unlink + lock holder closed = %d, want %d", gotParkedAfterUnlock, origParkedLen)
 	}
+	freshRepoAfterReject := filepath.Join(tmpDir, "fresh-repo-after-reject")
+	freshFS, cErr := Create(ctx, freshRepoAfterReject, CreateOptions{Format: 8})
+	if cErr != nil {
+		t.Fatalf("Create(fresh-repo-after-reject): %v", cErr)
+	}
+	_ = freshFS.Close()
 }
 
 func TestLoweredRlimitLockHolderAndConcurrentReclaimSerialization(t *testing.T) {
@@ -1758,4 +1793,240 @@ func TestLoweredRlimitLockHolderAndConcurrentReclaimSerialization(t *testing.T) 
 	}
 	wg.Wait()
 	assertChildRawFSetlkStillHeld(t, wlPath)
+}
+
+func TestUnlinkedCloseRenameBackAndPreStatLockedTxnPreserveFSetlk(t *testing.T) {
+	ctx := t.Context()
+	racedAliasQuarantine.mu.Lock()
+	origParkedLen := len(racedAliasQuarantine.parked)
+	origParkedFilesLen := len(racedAliasQuarantine.parkedFiles)
+	racedAliasQuarantine.mu.Unlock()
+	t.Cleanup(func() {
+		drainTestQuarantineTail(origParkedLen, origParkedFilesLen)
+	})
+
+	tmpDir := t.TempDir()
+
+	// 1. Closing a cached revision reader or open metadata handle whose inode has
+	// already been unlinked (Nlink == 0) while an open lock descriptor in this
+	// process still holds F_SETLK on that inode must retain the handle without
+	// calling close(2).
+	unlinkRepo := filepath.Join(tmpDir, "unlinked-close-repo")
+	unlinkFS, err := Create(ctx, unlinkRepo, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(unlinked-close-repo): %v", err)
+	}
+	if _, err = unlinkFS.RevisionRoot(ctx, 0); err != nil {
+		t.Fatalf("RevisionRoot(0) warm: %v", err)
+	}
+	unlinkDB := filepath.Join(unlinkRepo, "db")
+	unlinkR0 := filepath.Join(unlinkDB, "revs", "0", "0")
+	_ = os.Chmod(unlinkR0, 0o600)
+	unlinkRevLockF, err := os.OpenFile(unlinkR0, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(unlinkR0): %v", err)
+	}
+	defer func() {
+		unlockRawRevMetaFSetlk(unlinkRevLockF)
+		_ = unlinkRevLockF.Close()
+	}()
+	if err = tryRawRevMetaFSetlk(unlinkRevLockF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(unlinkR0): %v", err)
+	}
+	if err = os.Remove(unlinkR0); err != nil {
+		t.Fatalf("Remove(unlinkR0): %v", err)
+	}
+
+	unlinkCur := filepath.Join(unlinkDB, "current")
+	metaF, _, metaCloseFn, _, err := openVerifiedMetadataPlatformOnce(unlinkDB, unlinkCur, 0)
+	if err != nil {
+		t.Fatalf("openVerifiedMetadataPlatformOnce(unlinkCur): %v", err)
+	}
+	_ = metaF
+	unlinkCurLockF, err := os.OpenFile(unlinkCur, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(unlinkCur): %v", err)
+	}
+	defer func() {
+		unlockRawRevMetaFSetlk(unlinkCurLockF)
+		_ = unlinkCurLockF.Close()
+	}()
+	if err = tryRawRevMetaFSetlk(unlinkCurLockF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(unlinkCur): %v", err)
+	}
+	if err = os.Remove(unlinkCur); err != nil {
+		t.Fatalf("Remove(unlinkCur): %v", err)
+	}
+
+	if err = unlinkFS.Close(); err != nil {
+		t.Fatalf("unlinkFS.Close: %v", err)
+	}
+	if err = metaCloseFn(); err != nil {
+		t.Fatalf("metaCloseFn(unlinked current): %v", err)
+	}
+	runtime.GC()
+	assertChildInheritedFD3FSetlkStillHeld(t, unlinkRevLockF)
+	assertChildInheritedFD3FSetlkStillHeld(t, unlinkCurLockF)
+
+	// 2. Rename-to-txn-lock, acquire F_SETLK, and rename BACK to original single-link
+	// revision/metadata path (Nlink == 1 at canonical path): closing the cached
+	// revision or open metadata handle must retain it rather than taking the
+	// single-link close fast path.
+	rbRepo := filepath.Join(tmpDir, "rename-back-repo")
+	rbFS, err := Create(ctx, rbRepo, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(rename-back-repo): %v", err)
+	}
+	if _, err = rbFS.RevisionRoot(ctx, 0); err != nil {
+		t.Fatalf("RevisionRoot(0) warm: %v", err)
+	}
+	rbDB := filepath.Join(rbRepo, "db")
+	rbR0 := filepath.Join(rbDB, "revs", "0", "0")
+	_ = os.Chmod(rbR0, 0o600)
+	rbCur := filepath.Join(rbDB, "current")
+	rbMetaF, _, rbMetaClose, _, err := openVerifiedMetadataPlatformOnce(rbDB, rbCur, 0)
+	if err != nil {
+		t.Fatalf("openVerifiedMetadataPlatformOnce(rbCur): %v", err)
+	}
+	_ = rbMetaF
+
+	rbRevTxn := filepath.Join(rbDB, "txn-protorevs", "21-21.rev-lock")
+	if err = os.Rename(rbR0, rbRevTxn); err != nil {
+		t.Fatalf("Rename(r0 -> 21-21.rev-lock): %v", err)
+	}
+	rbRevLockF, err := os.OpenFile(rbRevTxn, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(21-21.rev-lock): %v", err)
+	}
+	defer func() {
+		unlockRawRevMetaFSetlk(rbRevLockF)
+		_ = rbRevLockF.Close()
+	}()
+	if err = tryRawRevMetaFSetlk(rbRevLockF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(21-21.rev-lock): %v", err)
+	}
+	if err = os.Rename(rbRevTxn, rbR0); err != nil {
+		t.Fatalf("Rename(21-21.rev-lock -> r0): %v", err)
+	}
+
+	rbCurTxn := filepath.Join(rbDB, "txn-protorevs", "22-22.rev-lock")
+	if err = os.Rename(rbCur, rbCurTxn); err != nil {
+		t.Fatalf("Rename(current -> 22-22.rev-lock): %v", err)
+	}
+	rbCurLockF, err := os.OpenFile(rbCurTxn, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(22-22.rev-lock): %v", err)
+	}
+	defer func() {
+		unlockRawRevMetaFSetlk(rbCurLockF)
+		_ = rbCurLockF.Close()
+	}()
+	if err = tryRawRevMetaFSetlk(rbCurLockF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(22-22.rev-lock): %v", err)
+	}
+	if err = os.Rename(rbCurTxn, rbCur); err != nil {
+		t.Fatalf("Rename(22-22.rev-lock -> current): %v", err)
+	}
+
+	if err = rbFS.Close(); err != nil {
+		t.Fatalf("rbFS.Close: %v", err)
+	}
+	if err = rbMetaClose(); err != nil {
+		t.Fatalf("rbMetaClose: %v", err)
+	}
+	runtime.GC()
+	assertChildRawFSetlkStillHeld(t, rbR0)
+	assertChildRawFSetlkStillHeld(t, rbCur)
+
+	// 3. Locked single-link transaction file renamed onto a revision path, in-db
+	// metadata path, or symlinked external metadata target BEFORE preSt (leaving
+	// *.rev-lock absent and Nlink == 1) must be rejected before open/close.
+	preRepo := filepath.Join(tmpDir, "prestat-locked-rename-repo")
+	preFS, err := Create(ctx, preRepo, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(prestat-locked-rename-repo): %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, preFS) })
+
+	preDB := filepath.Join(preRepo, "db")
+	preR0 := filepath.Join(preDB, "revs", "0", "0")
+	r0Bytes, err := os.ReadFile(preR0) //nolint:gosec // test fixture
+	if err != nil {
+		t.Fatalf("ReadFile(preR0): %v", err)
+	}
+	preRevTxn := filepath.Join(preDB, "txn-protorevs", "31-31.rev-lock")
+	if err = os.WriteFile(preRevTxn, r0Bytes, 0o600); err != nil { //nolint:gosec // test fixture
+		t.Fatalf("WriteFile(31-31.rev-lock): %v", err)
+	}
+	preRevLockF, err := os.OpenFile(preRevTxn, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(31-31.rev-lock): %v", err)
+	}
+	defer func() {
+		unlockRawRevMetaFSetlk(preRevLockF)
+		_ = preRevLockF.Close()
+	}()
+	if err = tryRawRevMetaFSetlk(preRevLockF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(31-31.rev-lock): %v", err)
+	}
+	_ = os.Chmod(preR0, 0o600)
+	if err = os.Rename(preRevTxn, preR0); err != nil {
+		t.Fatalf("Rename(31-31.rev-lock -> preR0): %v", err)
+	}
+	if _, err = preFS.RevisionRoot(ctx, 0); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("RevisionRoot(pre-renamed locked txn on r0) = %v, want ErrFSCorrupt", err)
+	}
+	assertChildRawFSetlkStillHeld(t, preR0)
+
+	preCur := filepath.Join(preDB, "current")
+	preCurTxn := filepath.Join(preDB, "txn-protorevs", "32-32.rev-lock")
+	if err = os.WriteFile(preCurTxn, []byte("0\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(32-32.rev-lock): %v", err)
+	}
+	preCurLockF, err := os.OpenFile(preCurTxn, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(32-32.rev-lock): %v", err)
+	}
+	defer func() {
+		unlockRawRevMetaFSetlk(preCurLockF)
+		_ = preCurLockF.Close()
+	}()
+	if err = tryRawRevMetaFSetlk(preCurLockF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(32-32.rev-lock): %v", err)
+	}
+	if err = os.Rename(preCurTxn, preCur); err != nil {
+		t.Fatalf("Rename(32-32.rev-lock -> preCur): %v", err)
+	}
+	if _, err = preFS.YoungestRevision(ctx); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("YoungestRevision(pre-renamed locked txn on current) = %v, want ErrFSCorrupt", err)
+	}
+	assertChildRawFSetlkStillHeld(t, preCur)
+
+	sharedCur := filepath.Join(tmpDir, "shared-current")
+	preExtTxn := filepath.Join(preDB, "txn-protorevs", "33-33.rev-lock")
+	if err = os.WriteFile(preExtTxn, []byte("0\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(33-33.rev-lock): %v", err)
+	}
+	preExtLockF, err := os.OpenFile(preExtTxn, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(33-33.rev-lock): %v", err)
+	}
+	defer func() {
+		unlockRawRevMetaFSetlk(preExtLockF)
+		_ = preExtLockF.Close()
+	}()
+	if err = tryRawRevMetaFSetlk(preExtLockF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(33-33.rev-lock): %v", err)
+	}
+	if err = os.Rename(preExtTxn, sharedCur); err != nil {
+		t.Fatalf("Rename(33-33.rev-lock -> shared-current): %v", err)
+	}
+	_ = os.Remove(preCur)
+	if err = os.Symlink(sharedCur, preCur); err != nil {
+		t.Fatalf("Symlink(current -> shared-current): %v", err)
+	}
+	if _, err = preFS.YoungestRevision(ctx); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("YoungestRevision(pre-renamed locked txn on symlinked shared-current) = %v, want ErrFSCorrupt", err)
+	}
+	assertChildRawFSetlkStillHeld(t, sharedCur)
 }

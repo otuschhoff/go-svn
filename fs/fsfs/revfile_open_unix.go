@@ -52,45 +52,22 @@ var metadataAfterPreStatHook func(cleanName string)
 //nolint:gochecknoglobals // bounded quarantine reserving capacity before readable/cached opens and retaining aliased *os.File handles so neither close(2) nor GC finalizers drop POSIX F_SETLK locks
 var racedAliasQuarantine struct {
 	reclaimMu      sync.Mutex
+	openScanMu     sync.RWMutex
 	mu             sync.Mutex
 	nextSeq        uint64
 	parked         []parkedFDEntry
 	parkedFiles    []parkedFileEntry
 	quarantinedFDs map[int]struct{}
 	ownReaderFDs   map[int]struct{}
-	rejectedInodes map[unixFileID]struct{}
 	caches         []weak.Pointer[revFileCache]
 	inFlight       int
 	openRevSlots   int
 }
 
-func recordRejectedLockAliasStat(st *unix.Stat_t) {
-	id := unixFileID{dev: statU64(st.Dev), ino: statU64(st.Ino)}
-	racedAliasQuarantine.mu.Lock()
-	if racedAliasQuarantine.rejectedInodes == nil {
-		racedAliasQuarantine.rejectedInodes = make(map[unixFileID]struct{}, 8)
+func registerOwnReaderFilePlatform(f *os.File) {
+	if f != nil {
+		registerOwnReaderFD(int(f.Fd()))
 	}
-	racedAliasQuarantine.rejectedInodes[id] = struct{}{}
-	racedAliasQuarantine.mu.Unlock()
-}
-
-func isRejectedLockAliasStat(st *unix.Stat_t) bool {
-	id := unixFileID{dev: statU64(st.Dev), ino: statU64(st.Ino)}
-	racedAliasQuarantine.mu.Lock()
-	_, exists := racedAliasQuarantine.rejectedInodes[id]
-	racedAliasQuarantine.mu.Unlock()
-	if !exists {
-		return false
-	}
-	if processMayHoldLockOnInode(-1, id.dev, id.ino) {
-		return true
-	}
-	if st.Nlink == 0 {
-		racedAliasQuarantine.mu.Lock()
-		delete(racedAliasQuarantine.rejectedInodes, id)
-		racedAliasQuarantine.mu.Unlock()
-	}
-	return false
 }
 
 func registerOwnReaderFD(fd int) {
@@ -100,6 +77,14 @@ func registerOwnReaderFD(fd int) {
 	}
 	racedAliasQuarantine.ownReaderFDs[fd] = struct{}{}
 	racedAliasQuarantine.mu.Unlock()
+}
+
+func closeOwnReaderFile(f *os.File) error {
+	racedAliasQuarantine.openScanMu.RLock()
+	unregisterOwnReaderFD(int(f.Fd()))
+	err := f.Close()
+	racedAliasQuarantine.openScanMu.RUnlock()
+	return err //nolint:wrapcheck // caller wraps if needed
 }
 
 func unregisterOwnReaderFD(fd int) {
@@ -127,26 +112,62 @@ func externalFDMatchesStat(candFD, ignoreFD int, dev, ino uint64) bool {
 	return unix.Fstat(candFD, &st) == nil && statU64(st.Dev) == dev && statU64(st.Ino) == ino
 }
 
-func inspectProcessFDDir(fdDir string, ignoreFD int, dev, ino uint64) (bool, bool) {
+func inspectProcessFDDir(fdDir string, ignoreFD int, dev, ino uint64) (bool, bool, error) {
+	racedAliasQuarantine.openScanMu.Lock()
+	defer racedAliasQuarantine.openScanMu.Unlock()
+
 	dirFD, err := waitOpenEINTR(func() (int, error) {
 		return unix.Open(fdDir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	})
 	if err != nil {
-		return false, false
+		if isTooManyOpenFiles(err) {
+			return false, false, err
+		}
+		return false, false, nil
 	}
 	dirFile := os.NewFile(uintptr(dirFD), fdDir)
 	names, rErr := dirFile.Readdirnames(-1)
 	_ = dirFile.Close()
-	if rErr != nil || !slices.Contains(names, strconv.Itoa(dirFD)) {
-		return false, false
+	if rErr != nil {
+		if isTooManyOpenFiles(rErr) {
+			return false, false, rErr //nolint:wrapcheck // caller inspects EMFILE/ENFILE directly
+		}
+		return false, false, nil
+	}
+	if !slices.Contains(names, strconv.Itoa(dirFD)) {
+		return false, false, nil
 	}
 	for _, name := range names {
 		candFD, pErr := strconv.Atoi(name)
 		if pErr == nil && candFD != dirFD && externalFDMatchesStat(candFD, ignoreFD, dev, ino) {
-			return true, true
+			return true, true, nil
 		}
 	}
-	return false, true
+	return false, true, nil
+}
+
+// checkExternalHolderForOpen inspects open descriptors in this process for an
+// external handle on (dev, ino), propagating EMFILE/ENFILE so callers can
+// reclaim idle cached descriptors and retry, while failing closed when neither
+// process descriptor directory is mounted.
+func checkExternalHolderForOpen(ignoreFD int, dev, ino uint64) (bool, error) {
+	if dev == 0 && ino == 0 {
+		return true, nil
+	}
+	var lastEMFILE error
+	for _, fdDir := range [...]string{"/proc/self/fd", "/dev/fd"} {
+		matched, complete, fdErr := inspectProcessFDDir(fdDir, ignoreFD, dev, ino)
+		if complete {
+			return matched, nil
+		}
+		if fdErr != nil {
+			lastEMFILE = fdErr
+		}
+	}
+	if lastEMFILE != nil {
+		return false, lastEMFILE
+	}
+	return true, nil
 }
 
 // processMayHoldLockOnInode reports whether the current process holds any open
@@ -154,15 +175,8 @@ func inspectProcessFDDir(fdDir string, ignoreFD int, dev, ino uint64) (bool, boo
 // (dev, ino), enumerating verified process descriptor directories first and
 // failing closed when complete inspection is unavailable.
 func processMayHoldLockOnInode(ignoreFD int, dev, ino uint64) bool {
-	if dev == 0 && ino == 0 {
-		return true
-	}
-	for _, fdDir := range [...]string{"/proc/self/fd", "/dev/fd"} {
-		if matched, complete := inspectProcessFDDir(fdDir, ignoreFD, dev, ino); complete {
-			return matched
-		}
-	}
-	return true
+	matched, err := checkExternalHolderForOpen(ignoreFD, dev, ino)
+	return err != nil || matched
 }
 
 func canSafelyCloseQuarantinedFD(rawFD int, dev, ino uint64) bool {
@@ -205,7 +219,6 @@ func reclaimUnlockedQuarantineFDs() bool {
 	racedAliasQuarantine.parked = slices.DeleteFunc(racedAliasQuarantine.parked, func(e parkedFDEntry) bool {
 		if _, ok := reclaimSet[e.seq]; ok {
 			delete(racedAliasQuarantine.quarantinedFDs, e.fd)
-			delete(racedAliasQuarantine.rejectedInodes, unixFileID{dev: e.dev, ino: e.ino})
 			toClose = append(toClose, e.fd)
 			return true
 		}
@@ -245,7 +258,6 @@ func reclaimUnlockedQuarantineFiles() bool {
 		if _, ok := reclaimSet[e.seq]; ok {
 			if e.file != nil {
 				delete(racedAliasQuarantine.quarantinedFDs, int(e.file.Fd()))
-				delete(racedAliasQuarantine.rejectedInodes, unixFileID{dev: e.dev, ino: e.ino})
 				toClose = append(toClose, e.file)
 			}
 			return true
@@ -767,17 +779,17 @@ func isTooManyOpenFiles(err error) bool {
 	return errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE)
 }
 
-func checkPinnedStat(postSt, preSt *unix.Stat_t, reserved *reservedInodeSet, retryOnReplace bool) error {
-	if postSt.Mode&unix.S_IFMT != unix.S_IFREG || reserved.containsStat(postSt) || isRejectedLockAliasStat(postSt) {
+func checkPinnedStat(postSt, preSt *unix.Stat_t, reserved *reservedInodeSet, retryOnReplace, hasVerifyAfterPin bool) error {
+	if postSt.Mode&unix.S_IFMT != unix.S_IFREG || reserved.containsStat(postSt) {
 		return errNotRegularMetadataFile
 	}
 	if postSt.Dev == preSt.Dev && postSt.Ino == preSt.Ino {
-		if postSt.Nlink <= preSt.Nlink {
+		if postSt.Nlink <= preSt.Nlink || hasVerifyAfterPin {
 			return nil
 		}
 		return errNotRegularMetadataFile
 	}
-	if retryOnReplace && postSt.Nlink == 1 {
+	if retryOnReplace {
 		return errMetadataReplacedRetry
 	}
 	return errNotRegularMetadataFile
@@ -807,21 +819,41 @@ func statPinnedUnixFile(f *os.File, postSt *unix.Stat_t, hasSlot *bool) (*os.Fil
 	return f, info, nil
 }
 
-func handleDirectPinCheckError(fd int, postSt *unix.Stat_t, pErr error) error {
-	dev, ino := statU64(postSt.Dev), statU64(postSt.Ino)
-	commitAliasQuarantineSlot(fd, dev, ino)
-	if !errors.Is(pErr, errMetadataReplacedRetry) {
+func parkDirectPinErr(fd int, postSt *unix.Stat_t, pErr error) error {
+	racedAliasQuarantine.openScanMu.RLock()
+	unregisterOwnReaderFD(fd)
+	commitAliasQuarantineSlot(fd, statU64(postSt.Dev), statU64(postSt.Ino))
+	racedAliasQuarantine.openScanMu.RUnlock()
+	return pErr
+}
+
+func verifyPinnedLeafStat(
+	pinFD int,
+	postSt, preSt *unix.Stat_t,
+	reserved *reservedInodeSet,
+	retryOnReplace bool,
+	verifyAfterPin func(*unix.Stat_t) error,
+	hasSlot *bool,
+) error {
+	if pErr := checkPinnedStat(postSt, preSt, reserved, retryOnReplace, verifyAfterPin != nil); pErr != nil {
+		if hasSlot == nil && errors.Is(pErr, errMetadataReplacedRetry) && processMayHoldLockOnInode(pinFD, statU64(postSt.Dev), statU64(postSt.Ino)) {
+			return errNotRegularMetadataFile
+		}
 		return pErr
 	}
-	if processMayHoldLockOnInode(fd, dev, ino) {
-		recordRejectedLockAliasStat(postSt)
-		return errNotRegularMetadataFile
+	if hasSlot != nil && *hasSlot {
+		held, hErr := checkExternalHolderForOpen(pinFD, statU64(postSt.Dev), statU64(postSt.Ino))
+		if hErr != nil {
+			return hErr
+		}
+		if held {
+			return errMetadataReplacedRetry
+		}
 	}
-	// Retain the replaced single-link descriptor in quarantine while it remains
-	// linked on disk (so no raw-lock caller can race between scan and close);
-	// once a later atomic update unlinks it (Nlink == 0), reclaimUnlockedQuarantineFDs
-	// safely closes and reclaims the slot.
-	return errMetadataReplacedRetry
+	if verifyAfterPin != nil {
+		return verifyAfterPin(postSt)
+	}
+	return nil
 }
 
 // openPinnedLeafDirectUnix reserves a quarantine slot before opening base
@@ -841,29 +873,23 @@ func openPinnedLeafDirectUnix(
 		_ = unix.Close(parentFD)
 		return nil, nil, errAliasQuarantineFull
 	}
+	racedAliasQuarantine.openScanMu.RLock()
 	fd, err := openatNoFollowModeEINTR(parentFD, base, openRevFileFlags)
+	if err == nil {
+		registerOwnReaderFD(fd)
+	}
+	racedAliasQuarantine.openScanMu.RUnlock()
 	_ = unix.Close(parentFD)
 	if err != nil {
 		releaseAliasQuarantineSlot()
 		return nil, nil, err
 	}
-	registerOwnReaderFD(fd)
 	var postSt unix.Stat_t
 	if fErr := waitLock(func() error { return unix.Fstat(fd, &postSt) }); fErr != nil {
-		unregisterOwnReaderFD(fd)
-		commitAliasQuarantineSlot(fd, 0, 0)
-		return nil, nil, errNotRegularMetadataFile
+		return nil, nil, parkDirectPinErr(fd, &unix.Stat_t{}, errNotRegularMetadataFile)
 	}
-	if pErr := checkPinnedStat(&postSt, preSt, reserved, retryOnReplace); pErr != nil {
-		unregisterOwnReaderFD(fd)
-		return nil, nil, handleDirectPinCheckError(fd, &postSt, pErr)
-	}
-	if verifyAfterPin != nil {
-		if vErr := verifyAfterPin(&postSt); vErr != nil {
-			unregisterOwnReaderFD(fd)
-			commitAliasQuarantineSlot(fd, statU64(postSt.Dev), statU64(postSt.Ino))
-			return nil, nil, vErr
-		}
+	if vErr := verifyPinnedLeafStat(fd, &postSt, preSt, reserved, retryOnReplace, verifyAfterPin, hasSlot); vErr != nil {
+		return nil, nil, parkDirectPinErr(fd, &postSt, vErr)
 	}
 	releaseAliasQuarantineSlot()
 	f := os.NewFile(uintptr(fd), displayName)
@@ -1032,12 +1058,15 @@ func revFileCheckPlatform(dbDir, relKey string, entry *cachedRevFile) (bool, boo
 }
 
 func checkRevFileAliasesReservedUnix(dbDir string, wantDBDev, wantDBIno uint64, f *os.File) (bool, error) {
-	if dbDir == "" {
-		return wantDBDev != 0 || wantDBIno != 0, nil
-	}
 	var freshSt unix.Stat_t
 	if fErr := waitLock(func() error { return unix.Fstat(int(f.Fd()), &freshSt) }); fErr != nil {
 		return true, fErr
+	}
+	if processMayHoldLockOnInode(int(f.Fd()), statU64(freshSt.Dev), statU64(freshSt.Ino)) {
+		return true, nil
+	}
+	if dbDir == "" {
+		return wantDBDev != 0 || wantDBIno != 0, nil
 	}
 	dbRealDir := resolvePinnedDBPath(dbDir)
 	dbFD, dbStat, reserved, err := openPinnedDBFixedReserved(dbRealDir)
@@ -1065,7 +1094,7 @@ func shouldRetainRevFileOnClose(dbDir, relKey string, dbDev, dbIno uint64, f *os
 		return true, 0, 0
 	}
 	dev, ino := statU64(liveSt.Dev), statU64(liveSt.Ino)
-	if knownAliased {
+	if knownAliased || processMayHoldLockOnInode(int(f.Fd()), dev, ino) {
 		return true, dev, ino
 	}
 	if provablyUnaliasedSingleLinkRevClose(dbDir, relKey, dbDev, dbIno, &liveSt) {
@@ -1085,9 +1114,8 @@ func retireRevFileHandlePlatform(dbDir, relKey string, dbDev, dbIno uint64, f *o
 		commitRevRetentionFile(f, dev, ino, hasSlot)
 		return nil
 	}
-	unregisterOwnReaderFD(int(f.Fd()))
 	releaseRevRetentionSlotPlatform(hasSlot)
-	return f.Close() //nolint:wrapcheck // caller wraps if needed
+	return closeOwnReaderFile(f)
 }
 
 func provablyUnaliasedSingleLinkMetadata(dbDir, cleanName string, hasDB bool, dbDev, dbIno uint64, liveSt *unix.Stat_t) bool {
@@ -1112,6 +1140,9 @@ func provablyUnaliasedSingleLinkMetadata(dbDir, cleanName string, hasDB bool, db
 func checkMetadataAliasesReservedUnix(dbDir string, hasDB bool, dbDev, dbIno uint64, f *os.File) bool {
 	var freshSt unix.Stat_t
 	if waitLock(func() error { return unix.Fstat(int(f.Fd()), &freshSt) }) != nil {
+		return true
+	}
+	if processMayHoldLockOnInode(int(f.Fd()), statU64(freshSt.Dev), statU64(freshSt.Ino)) {
 		return true
 	}
 	dbRealDir := resolvePinnedDBPath(dbDir)
@@ -1142,14 +1173,17 @@ func checkMetadataAliasesReservedUnix(dbDir string, hasDB bool, dbDev, dbIno uin
 }
 
 func shouldRetainMetadataOnClose(dbDir, cleanName string, hasDB bool, dbDev, dbIno uint64, f *os.File) (bool, uint64, uint64) {
-	if dbDir == "" {
-		return false, 0, 0
-	}
 	var liveSt unix.Stat_t
 	if waitLock(func() error { return unix.Fstat(int(f.Fd()), &liveSt) }) != nil {
 		return true, 0, 0
 	}
 	dev, ino := statU64(liveSt.Dev), statU64(liveSt.Ino)
+	if dbDir == "" {
+		return false, dev, ino
+	}
+	if processMayHoldLockOnInode(int(f.Fd()), dev, ino) {
+		return true, dev, ino
+	}
 	if provablyUnaliasedSingleLinkMetadata(dbDir, cleanName, hasDB, dbDev, dbIno, &liveSt) {
 		return false, dev, ino
 	}
@@ -1166,9 +1200,8 @@ func retireMetadataHandleUnix(dbDir, cleanName string, hasDB bool, dbDev, dbIno 
 		commitRevRetentionFile(f, dev, ino, hasSlot)
 		return nil
 	}
-	unregisterOwnReaderFD(int(f.Fd()))
 	releaseRevRetentionSlotPlatform(hasSlot)
-	return f.Close() //nolint:wrapcheck // caller wraps if needed
+	return closeOwnReaderFile(f)
 }
 
 func openVerifiedLeafWithFallback(
@@ -1253,7 +1286,7 @@ func classifyRevOpenErr(err error) error {
 	return err
 }
 
-func openRevisionPlatformOnce(dbDir, relPath string, _ int) (*os.File, uint64, uint64, bool, bool, error) {
+func openRevisionPlatformOnce(dbDir, relPath string, retries int) (*os.File, uint64, uint64, bool, bool, error) {
 	if !reserveRevRetentionSlot() {
 		return nil, 0, 0, false, false, errAliasQuarantineFull
 	}
@@ -1295,7 +1328,18 @@ func openRevisionPlatformOnce(dbDir, relPath string, _ int) (*os.File, uint64, u
 		releaseRevRetentionSlotPlatform(hasSlot)
 		return nil, 0, 0, false, false, classifyRevOpenErr(err)
 	}
-	if reserved.containsStat(&preSt) || isRejectedLockAliasStat(&preSt) {
+	held, hErr := checkExternalHolderForOpen(-1, statU64(preSt.Dev), statU64(preSt.Ino))
+	if hErr != nil {
+		_ = unix.Close(parentFD)
+		releaseRevRetentionSlotPlatform(hasSlot)
+		return nil, 0, 0, false, false, classifyRevOpenErr(hErr)
+	}
+	if held {
+		_ = unix.Close(parentFD)
+		releaseRevRetentionSlotPlatform(hasSlot)
+		return nil, 0, 0, false, retries < winMetadataOpenRetries, corruptIndex(revNotRegularMsg)
+	}
+	if reserved.containsStat(&preSt) {
 		_ = unix.Close(parentFD)
 		releaseRevRetentionSlotPlatform(hasSlot)
 		return nil, 0, 0, false, false, corruptIndex(revNotRegularMsg)
@@ -1307,6 +1351,9 @@ func openRevisionPlatformOnce(dbDir, relPath string, _ int) (*os.File, uint64, u
 	f, _, openErr := openVerifiedLeafWithFallback(reopenParent, parentFD, base, fullPath, &preSt, &reserved, false, verifyAfterPin, &hasSlot)
 	if openErr != nil {
 		releaseRevRetentionSlotPlatform(hasSlot)
+		if errors.Is(openErr, errMetadataReplacedRetry) {
+			return nil, 0, 0, false, retries < winMetadataOpenRetries, corruptIndex(revNotRegularMsg)
+		}
 		return nil, 0, 0, false, false, classifyRevOpenErr(openErr)
 	}
 	return f, statU64(dbStat.Dev), statU64(dbStat.Ino), hasSlot, false, nil
@@ -1390,7 +1437,19 @@ func openResolvedMetadataTarget(
 			return nil, nil, retry, finalErr
 		}
 	}
-	if reserved.containsStat(&preSt) || isRejectedLockAliasStat(&preSt) {
+	if pinCtx.hasDB {
+		held, hErr := checkExternalHolderForOpen(-1, statU64(preSt.Dev), statU64(preSt.Ino))
+		if hErr != nil {
+			_ = unix.Close(parentFD)
+			retry, finalErr := classifyMetadataLeafErr(cleanName, hErr, retries)
+			return nil, nil, retry, finalErr
+		}
+		if held {
+			_ = unix.Close(parentFD)
+			return nil, nil, retries < winMetadataOpenRetries, errNotRegularMetadataFile
+		}
+	}
+	if reserved.containsStat(&preSt) {
 		_ = unix.Close(parentFD)
 		return nil, nil, false, errNotRegularMetadataFile
 	}
@@ -1449,7 +1508,17 @@ func openMetadataInPinnedDB(
 		retry, finalErr := classifyMetadataLeafErr(cleanName, scanErr, retries)
 		return nil, nil, retry, finalErr
 	}
-	if reserved.containsStat(&preSt) || isRejectedLockAliasStat(&preSt) {
+	held, hErr := checkExternalHolderForOpen(-1, statU64(preSt.Dev), statU64(preSt.Ino))
+	if hErr != nil {
+		_ = unix.Close(dbFD)
+		retry, finalErr := classifyMetadataLeafErr(cleanName, hErr, retries)
+		return nil, nil, retry, finalErr
+	}
+	if held {
+		_ = unix.Close(dbFD)
+		return nil, nil, retries < winMetadataOpenRetries, errNotRegularMetadataFile
+	}
+	if reserved.containsStat(&preSt) {
 		_ = unix.Close(dbFD)
 		return nil, nil, false, errNotRegularMetadataFile
 	}
@@ -1510,9 +1579,8 @@ func wrapMetadataOpenResult(
 		return nil, nil, nil, retry, err
 	}
 	if dbDir == "" {
-		unregisterOwnReaderFD(int(f.Fd()))
 		releaseRevRetentionSlotPlatform(hasSlot)
-		return f, info, f.Close, false, nil
+		return f, info, func() error { return closeOwnReaderFile(f) }, false, nil
 	}
 	var dbDev, dbIno uint64
 	if hasDB {

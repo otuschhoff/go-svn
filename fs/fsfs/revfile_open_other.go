@@ -222,6 +222,8 @@ func aliasesTxnLocksPlatform(dbRoot *os.Root, info os.FileInfo) bool {
 
 func registerRevFileCachePlatform(_ *revFileCache) {}
 
+func registerOwnReaderFilePlatform(_ *os.File) {}
+
 func retireRevFileHandlePlatform(_ string, _ string, _, _ uint64, f *os.File, _ bool, _ bool) error {
 	if f == nil {
 		return nil

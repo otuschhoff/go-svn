@@ -15,6 +15,13 @@ import (
 //nolint:gochecknoglobals // overridable in tests to verify procfs-less chroot fallback
 var procSelfFDPrefix = "/proc/self/fd/"
 
+func closeOwnReaderFD(fd int) {
+	racedAliasQuarantine.openScanMu.RLock()
+	unregisterOwnReaderFD(fd)
+	_ = unix.Close(fd)
+	racedAliasQuarantine.openScanMu.RUnlock()
+}
+
 func isProcFSUnavailable(rErr error) bool {
 	if errors.Is(rErr, os.ErrNotExist) || errors.Is(rErr, unix.ENOTDIR) || errors.Is(rErr, unix.ENOSYS) {
 		return true
@@ -45,9 +52,14 @@ func openPinnedLeafReadOnly(
 		_ = unix.Close(parentFD)
 		return nil, nil, errNotRegularMetadataFile
 	}
+	racedAliasQuarantine.openScanMu.RLock()
 	pathFD, err := waitOpenEINTR(func() (int, error) {
 		return unix.Openat(parentFD, base, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	})
+	if err == nil {
+		registerOwnReaderFD(pathFD)
+	}
+	racedAliasQuarantine.openScanMu.RUnlock()
 	_ = unix.Close(parentFD)
 	if err != nil {
 		if isNoFollowRejectErr(err) {
@@ -57,35 +69,29 @@ func openPinnedLeafReadOnly(
 	}
 	var postSt unix.Stat_t
 	if fErr := waitLock(func() error { return unix.Fstat(pathFD, &postSt) }); fErr != nil {
-		_ = unix.Close(pathFD)
+		closeOwnReaderFD(pathFD)
 		return nil, nil, fmt.Errorf("fstat %s: %w", base, fErr)
 	}
-	if pErr := checkPinnedStat(&postSt, preSt, reserved, retryOnReplace); pErr != nil {
-		if errors.Is(pErr, errMetadataReplacedRetry) && processMayHoldLockOnInode(pathFD, statU64(postSt.Dev), statU64(postSt.Ino)) {
-			recordRejectedLockAliasStat(&postSt)
-			pErr = errNotRegularMetadataFile
-		}
-		_ = unix.Close(pathFD)
-		return nil, nil, pErr
-	}
-	if verifyAfterPin != nil {
-		if vErr := verifyAfterPin(&postSt); vErr != nil {
-			_ = unix.Close(pathFD)
-			return nil, nil, vErr
-		}
+	if vErr := verifyPinnedLeafStat(pathFD, &postSt, preSt, reserved, retryOnReplace, verifyAfterPin, hasSlot); vErr != nil {
+		closeOwnReaderFD(pathFD)
+		return nil, nil, vErr
 	}
 	procPath := procSelfFDPrefix + strconv.Itoa(pathFD)
+	racedAliasQuarantine.openScanMu.RLock()
 	readFD, rErr := waitOpenEINTR(func() (int, error) {
 		return unix.Open(procPath, os.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	})
-	_ = unix.Close(pathFD)
+	if rErr == nil {
+		registerOwnReaderFD(readFD)
+	}
+	racedAliasQuarantine.openScanMu.RUnlock()
+	closeOwnReaderFD(pathFD)
 	if rErr != nil {
 		if isProcFSUnavailable(rErr) {
 			return nil, nil, errProcFSUnavailable
 		}
 		return nil, nil, fmt.Errorf("reopen verified %s: %w", base, rErr)
 	}
-	registerOwnReaderFD(readFD)
 	f := os.NewFile(uintptr(readFD), displayName)
 	return statPinnedUnixFile(f, &postSt, hasSlot)
 }
