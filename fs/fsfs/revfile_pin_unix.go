@@ -13,9 +13,10 @@ func openPinnedLeafReadOnly(
 	base, displayName string,
 	preSt *unix.Stat_t,
 	reserved *reservedInodeSet,
+	rejected *reservedInodeSet,
 	retryOnReplace bool,
 	verifyAfterPin func(*unix.Stat_t) error,
 	hasSlot *bool,
 ) (*os.File, os.FileInfo, error) {
-	return openPinnedLeafDirectUnix(parentFD, base, displayName, preSt, reserved, retryOnReplace, verifyAfterPin, hasSlot)
+	return openPinnedLeafDirectUnix(parentFD, base, displayName, preSt, reserved, rejected, retryOnReplace, verifyAfterPin, hasSlot)
 }

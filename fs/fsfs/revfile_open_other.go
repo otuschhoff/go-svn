@@ -187,6 +187,8 @@ func aliasesTxnLocksPlatform(dbRoot *os.Root, info os.FileInfo) bool {
 	return aliasesProtorevLocksInRootOther(dbRoot, info) || aliasesLegacyTxnLocksInRootOther(dbRoot, info)
 }
 
+type metadataRetryState struct{}
+
 func registerRevFileCachePlatform(_ *revFileCache) {}
 
 func retireRevFileHandlePlatform(_ string, _ string, _, _ uint64, f *os.File, _ bool, _ bool) error {
@@ -285,7 +287,7 @@ func checkMetadataTargetBeforeOpenOther(dbDir, cleanName string) error {
 	return nil
 }
 
-func openVerifiedMetadataPlatformOnce(dbDir, cleanName string, retries int) (*os.File, os.FileInfo, func() error, bool, error) {
+func openVerifiedMetadataPlatformOnce(dbDir, cleanName string, _ *metadataRetryState, retries int) (*os.File, os.FileInfo, func() error, bool, error) {
 	if preErr := checkMetadataTargetBeforeOpenOther(dbDir, cleanName); preErr != nil {
 		if shouldRetryConfinedOpen(preErr, retries) {
 			return nil, nil, nil, true, nil
