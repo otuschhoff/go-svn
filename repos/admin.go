@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -578,6 +579,9 @@ func (repository *Repository) Hotcopy(ctx context.Context, dstPath string, opts 
 	if err != nil {
 		return fmt.Errorf("resolve hotcopy destination %q: %w", dstPath, err)
 	}
+	if repository.path != "" && isDestinationInsideSource(repository.path, dstAbs) {
+		return svn.NewError(svn.ErrIncorrectParams, "hotcopy destination cannot be the same as or inside source repository")
+	}
 
 	if err = hc.Hotcopy(ctx, dstAbs, fs.HotcopyOptions{Incremental: opts.Incremental}); err != nil {
 		return err
@@ -596,6 +600,50 @@ func (repository *Repository) Hotcopy(ctx context.Context, dstPath string, opts 
 		return err
 	}
 	return nil
+}
+
+func isDestinationInsideSource(srcPath, dstAbs string) bool {
+	srcAbs, err := filepath.Abs(srcPath)
+	if err != nil {
+		srcAbs = filepath.Clean(srcPath)
+	}
+	if isSameOrSubpath(srcAbs, dstAbs) {
+		return true
+	}
+	resolvedSrc, okSrc := resolveExistingPathPrefix(srcAbs)
+	resolvedDst, okDst := resolveExistingPathPrefix(dstAbs)
+	return okSrc && okDst && isSameOrSubpath(resolvedSrc, resolvedDst)
+}
+
+func isSameOrSubpath(parent, candidate string) bool {
+	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(candidate))
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func resolveExistingPathPrefix(target string) (string, bool) {
+	cur := filepath.Clean(target)
+	var suffix []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for _, part := range slices.Backward(suffix) {
+				resolved = filepath.Join(resolved, part)
+			}
+			return filepath.Clean(resolved), true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func removeOwnedHotcopyDir(dstAbs string) error {
@@ -764,7 +812,7 @@ func copyOptionalRegularInRoot(ctx context.Context, srcRoot, dstRoot *os.Root, n
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return svn.NewError(svn.ErrFSCorrupt, "source "+name+" is not a regular file")
 	}
-	return copyRegularAtomicInSubRoot(ctx, srcRoot, dstRoot, name, info.Mode().Perm())
+	return copyRegularAtomicInSubRoot(ctx, srcRoot, dstRoot, name, info)
 }
 
 func copyOptionalSubtreeInRoot(ctx context.Context, srcRoot, dstRoot *os.Root, dirName string) error {
@@ -851,7 +899,7 @@ func copyOneSubtreeEntry(ctx context.Context, srcSub, dstSub *os.Root, parentLab
 	if !info.Mode().IsRegular() {
 		return svn.NewError(svn.ErrFSCorrupt, "source "+entryLabel+" is not a regular file")
 	}
-	return copyRegularAtomicInSubRoot(ctx, srcSub, dstSub, name, info.Mode().Perm())
+	return copyRegularAtomicInSubRoot(ctx, srcSub, dstSub, name, info)
 }
 
 func copyChildSubtreeInSubRoot(
@@ -885,7 +933,7 @@ func copyChildSubtreeInSubRoot(
 	return nil
 }
 
-func copyRegularAtomicInSubRoot(ctx context.Context, srcSub, dstSub *os.Root, name string, perm os.FileMode) error {
+func copyRegularAtomicInSubRoot(ctx context.Context, srcSub, dstSub *os.Root, name string, lstatInfo os.FileInfo) error {
 	if dstInfo, dstErr := dstSub.Lstat(name); dstErr == nil {
 		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
 			return svn.NewError(svn.ErrFSCorrupt, "destination "+name+" is not a regular file")
@@ -898,6 +946,15 @@ func copyRegularAtomicInSubRoot(ctx context.Context, srcSub, dstSub *os.Root, na
 		return fmt.Errorf("open source %s: %w", name, err)
 	}
 	defer func() { _ = inF.Close() }()
+
+	openInfo, err := inF.Stat()
+	if err != nil {
+		return fmt.Errorf("stat opened source %s: %w", name, err)
+	}
+	if !openInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, openInfo) {
+		return svn.NewError(svn.ErrFSCorrupt, "source "+name+" changed or resolved through symlink during hotcopy")
+	}
+	perm := openInfo.Mode().Perm()
 
 	outF, tmpName, err := createHotcopyTempInRoot(dstSub)
 	if err != nil {
@@ -914,7 +971,7 @@ func copyRegularAtomicInSubRoot(ctx context.Context, srcSub, dstSub *os.Root, na
 	if err = streamWithContext(ctx, outF, inF); err != nil {
 		return err
 	}
-	if perm != 0 {
+	if runtime.GOOS != "windows" || perm != 0 {
 		if err = outF.Chmod(perm); err != nil {
 			return fmt.Errorf("chmod staged %s: %w", name, err)
 		}

@@ -579,6 +579,15 @@ func TestHotcopyWrapperHooksConfAndSymlinkConfinement(t *testing.T) {
 	}
 
 	dstDir := filepath.Join(t.TempDir(), "backup")
+	// Reject destinations nested inside the source repository before creating anything.
+	nestedDst := filepath.Join(srcDir, "conf", "nested-backup")
+	if err = repo.Hotcopy(ctx, nestedDst, HotcopyOptions{}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Hotcopy into nested source path = %v, want ErrIncorrectParams", err)
+	}
+	if _, statErr := os.Lstat(nestedDst); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("nested Hotcopy created %s", nestedDst)
+	}
+
 	if err = Hotcopy(ctx, srcDir, dstDir, HotcopyOptions{}); err != nil {
 		t.Fatalf("fresh Hotcopy: %v", err)
 	}
