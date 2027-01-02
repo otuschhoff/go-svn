@@ -4,6 +4,7 @@ package fsfs
 
 import (
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -368,16 +369,157 @@ func TestAliasQuarantineExhaustionFailsBeforeOpenAndPreservesLock(t *testing.T) 
 	defer func() {
 		racedAliasQuarantine.mu.Lock()
 		racedAliasQuarantine.parked = origParked
-		if racedAliasQuarantine.cond != nil {
-			racedAliasQuarantine.cond.Broadcast()
-		}
 		racedAliasQuarantine.mu.Unlock()
 	}()
 
 	var emptyReserved reservedInodeSet
-	_, _, openErr := openPinnedLeafDirectUnix(parentFD, "write-lock", wlPath, &wlStat, &emptyReserved, false)
+	_, _, openErr := openPinnedLeafDirectUnix(parentFD, "write-lock", wlPath, &wlStat, &emptyReserved, false, nil)
 	if !errors.Is(openErr, errAliasQuarantineFull) {
 		t.Fatalf("openPinnedLeafDirectUnix(quarantine full) = %v, want errAliasQuarantineFull", openErr)
 	}
 	assertChildRawFSetlkStillHeld(t, wlPath)
+}
+
+func TestStalePreStatPinningAndQuarantinePreservesFSetlk(t *testing.T) {
+	// Exercises post-preSt replacement handling across both openPinnedLeafReadOnly
+	// (Linux O_PATH pinning) and openPinnedLeafDirectUnix (slot-reserved quarantine):
+	//   1. Reserved inode replacement is rejected without releasing F_SETLK.
+	//   2. Multi-link non-reserved replacement is rejected without releasing F_SETLK.
+	//   3. Single-link replacement is rejected when allowSingleLinkReplace=false
+	//      (revisions) and accepted when allowSingleLinkReplace=true (metadata).
+	ctx := t.Context()
+	racedAliasQuarantine.mu.Lock()
+	origParkedLen := len(racedAliasQuarantine.parked)
+	racedAliasQuarantine.mu.Unlock()
+	t.Cleanup(func() {
+		racedAliasQuarantine.mu.Lock()
+		extra := append([]int(nil), racedAliasQuarantine.parked[origParkedLen:]...)
+		racedAliasQuarantine.parked = racedAliasQuarantine.parked[:origParkedLen]
+		racedAliasQuarantine.mu.Unlock()
+		for _, fd := range extra {
+			_ = unix.Close(fd)
+		}
+	})
+	tmpDir := t.TempDir()
+	repoDir := filepath.Join(tmpDir, "stale-prest-repo")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	wlPath := filepath.Join(dbDir, "write-lock")
+	wlFile, err := os.OpenFile(wlPath, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	defer func() { _ = wlFile.Close() }()
+	if err = tryRawRevMetaFSetlk(wlFile); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(write-lock): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(wlFile)
+
+	extLockPath := filepath.Join(tmpDir, "external-locked")
+	if err = os.WriteFile(extLockPath, []byte("locked\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(external-locked): %v", err)
+	}
+	extFile, err := os.OpenFile(extLockPath, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(external-locked): %v", err)
+	}
+	defer func() { _ = extFile.Close() }()
+	if err = tryRawRevMetaFSetlk(extFile); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(external-locked): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(extFile)
+
+	dbFD, _, reserved, err := openPinnedDBReserved(dbDir)
+	if err != nil {
+		t.Fatalf("openPinnedDBReserved: %v", err)
+	}
+	_ = unix.Close(dbFD)
+
+	seedPath := filepath.Join(tmpDir, "seed-regular")
+	if err = os.WriteFile(seedPath, []byte("seed\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(seed): %v", err)
+	}
+	var stalePreSt unix.Stat_t
+	if err = unix.Stat(seedPath, &stalePreSt); err != nil {
+		t.Fatalf("Stat(seed): %v", err)
+	}
+
+	type leafOpener struct {
+		name string
+		fn   func(int, string, string, *unix.Stat_t, *reservedInodeSet, bool, func() bool) (*os.File, os.FileInfo, error)
+	}
+	openers := []leafOpener{
+		{name: "pinnedReadOnly", fn: openPinnedLeafReadOnly},
+		{name: "directQuarantine", fn: openPinnedLeafDirectUnix},
+	}
+
+	slotPath := filepath.Join(dbDir, "raced-leaf")
+	for _, op := range openers {
+		// 1. Swapped to reserved write-lock (both allowSingleLinkReplace modes reject).
+		_ = os.Remove(slotPath)
+		if err = os.Link(wlPath, slotPath); err != nil {
+			t.Fatalf("Link(write-lock): %v", err)
+		}
+		for _, allowSingle := range []bool{false, true} {
+			pFD, oErr := openDirSearchUnix(dbDir)
+			if oErr != nil {
+				t.Fatalf("openDirSearchUnix: %v", oErr)
+			}
+			_, _, rErr := op.fn(pFD, "raced-leaf", slotPath, &stalePreSt, &reserved, allowSingle, nil)
+			if !errors.Is(rErr, errNotRegularMetadataFile) {
+				t.Fatalf("%s(reserved swap, allowSingle=%v) = %v, want errNotRegularMetadataFile", op.name, allowSingle, rErr)
+			}
+			assertChildRawFSetlkStillHeld(t, wlPath)
+		}
+
+		// 2. Swapped to multi-link non-reserved locked file (Nlink == 2 -> both modes reject).
+		_ = os.Remove(slotPath)
+		if err = os.Link(extLockPath, slotPath); err != nil {
+			t.Fatalf("Link(extLockPath): %v", err)
+		}
+		for _, allowSingle := range []bool{false, true} {
+			pFD, oErr := openDirSearchUnix(dbDir)
+			if oErr != nil {
+				t.Fatalf("openDirSearchUnix: %v", oErr)
+			}
+			_, _, rErr := op.fn(pFD, "raced-leaf", slotPath, &stalePreSt, &reserved, allowSingle, nil)
+			if !errors.Is(rErr, errNotRegularMetadataFile) {
+				t.Fatalf("%s(multi-link swap, allowSingle=%v) = %v, want errNotRegularMetadataFile", op.name, allowSingle, rErr)
+			}
+			assertChildRawFSetlkStillHeld(t, extLockPath)
+		}
+
+		// 3. Swapped to single-link non-reserved regular file (Nlink == 1):
+		// rejected for revisions (allowSingle=false), accepted for metadata (allowSingle=true).
+		_ = os.Remove(slotPath)
+		if err = os.WriteFile(slotPath, []byte("fresh\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(fresh): %v", err)
+		}
+		pFDFalse, oErr := openDirSearchUnix(dbDir)
+		if oErr != nil {
+			t.Fatalf("openDirSearchUnix: %v", oErr)
+		}
+		if _, _, rErr := op.fn(pFDFalse, "raced-leaf", slotPath, &stalePreSt, &reserved, false, nil); !errors.Is(rErr, errNotRegularMetadataFile) {
+			t.Fatalf("%s(single-link swap, allowSingle=false) = %v, want errNotRegularMetadataFile", op.name, rErr)
+		}
+
+		pFDTrue, oErr := openDirSearchUnix(dbDir)
+		if oErr != nil {
+			t.Fatalf("openDirSearchUnix: %v", oErr)
+		}
+		f, _, rErr := op.fn(pFDTrue, "raced-leaf", slotPath, &stalePreSt, &reserved, true, nil)
+		if rErr != nil {
+			t.Fatalf("%s(single-link swap, allowSingle=true): %v", op.name, rErr)
+		}
+		gotBytes, readErr := io.ReadAll(f)
+		_ = f.Close()
+		if readErr != nil || string(gotBytes) != "fresh\n" {
+			t.Fatalf("%s(single-link read) = (%q, %v), want (\"fresh\\n\", nil)", op.name, gotBytes, readErr)
+		}
+	}
 }

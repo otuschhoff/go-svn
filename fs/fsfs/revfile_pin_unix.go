@@ -14,6 +14,7 @@ func openPinnedLeafReadOnly(
 	preSt *unix.Stat_t,
 	reserved *reservedInodeSet,
 	allowSingleLinkReplace bool,
+	verifyAfterPin func() bool,
 ) (*os.File, os.FileInfo, error) {
-	return openPinnedLeafDirectUnix(parentFD, base, displayName, preSt, reserved, allowSingleLinkReplace)
+	return openPinnedLeafDirectUnix(parentFD, base, displayName, preSt, reserved, allowSingleLinkReplace, verifyAfterPin)
 }
