@@ -282,7 +282,9 @@ go-svn/
 │       ├── lockfile_windows.go # LockFileEx via x/sys (optional) or best-effort
 │       ├── repcache.go         # optional rep-cache.db (SQLite) read/write; disabled when driver absent
 │       ├── create.go           # create new repository (format 8 by default)
-│       └── verify.go           # verify (checksums, index consistency) – used in tests
+│       ├── admin.go            # ListTransactions, PurgeTransactions, Hotcopy (full & incremental)
+│       ├── verify.go           # index & physical-trailer verification (formats 1–8)
+│       └── verify_deep.go      # uncached tree, representation stream, revprop, and rep-cache verification
 │
 ├── repos/                      # L3 repository wrapper: hooks (os/exec), Open/Create, dump & load (svn dump format v3), authz (stretch), reporter/commit glue used by ralocal
 │
