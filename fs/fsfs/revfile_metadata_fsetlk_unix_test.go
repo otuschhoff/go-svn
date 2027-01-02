@@ -4,6 +4,7 @@ package fsfs
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -434,9 +435,9 @@ func TestStalePreStatPinningAndQuarantinePreservesFSetlk(t *testing.T) {
 	}
 	defer unlockRawRevMetaFSetlk(extFile)
 
-	dbFD, _, reserved, err := openPinnedDBReserved(dbDir)
+	dbFD, _, reserved, err := openPinnedDBFixedReserved(dbDir)
 	if err != nil {
-		t.Fatalf("openPinnedDBReserved: %v", err)
+		t.Fatalf("openPinnedDBFixedReserved: %v", err)
 	}
 	_ = unix.Close(dbFD)
 
@@ -696,4 +697,241 @@ func TestRevFileCacheRevalidationRetiresSwitchedDBLockAliasWithoutClosing(t *tes
 	runtime.GC()
 	runtime.GC()
 	assertChildRawFSetlkStillHeld(t, bWL)
+}
+
+func TestPrivateTxnDirsReadOnlyAndRepoStampHardLinkSafety(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses mode 0000 directory permissions")
+	}
+	t.Parallel()
+	ctx := t.Context()
+
+	repoDir := filepath.Join(t.TempDir(), "private-txn-dirs")
+	sharedCache := NewCache(DefaultCacheConfig())
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	testutil.Close(t, fsys)
+
+	dbDir := filepath.Join(repoDir, "db")
+	protoDir := filepath.Join(dbDir, "txn-protorevs")
+	txnsDir := filepath.Join(dbDir, "transactions")
+	protoLock := filepath.Join(protoDir, "0-1.rev-lock")
+	protoF, err := os.OpenFile(protoLock, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(protoLock): %v", err)
+	}
+	defer func() { _ = protoF.Close() }()
+	if err = tryRawRevMetaFSetlk(protoF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(protoLock): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(protoF)
+
+	// Make both transaction directories completely inaccessible (mode 0000).
+	for _, d := range []string{protoDir, txnsDir} {
+		if cErr := os.Chmod(d, 0o000); cErr != nil {
+			t.Fatalf("Chmod(%s, 0000): %v", d, cErr)
+		}
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(protoDir, 0o700)
+		_ = os.Chmod(txnsDir, 0o700)
+	})
+
+	// Ordinary Open (including shared Cache stamp checks), YoungestRevision,
+	// committed RevisionRoot reads (cold + revFileCache hit), and Close succeed.
+	roFS, err := OpenWithOptions(ctx, repoDir, OpenOptions{Cache: sharedCache})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(private txn dirs): %v", err)
+	}
+	if _, oErr := OpenWithOptions(ctx, repoDir, OpenOptions{Cache: sharedCache}); oErr != nil {
+		t.Fatalf("OpenWithOptions(warm shared cache, private txn dirs): %v", oErr)
+	}
+	if rev, yErr := roFS.YoungestRevision(ctx); yErr != nil || rev != 0 {
+		t.Fatalf("YoungestRevision = (%d, %v), want (0, nil)", rev, yErr)
+	}
+	for range 2 {
+		if _, rErr := roFS.RevisionRoot(ctx, 0); rErr != nil {
+			t.Fatalf("RevisionRoot(0) with private txn dirs: %v", rErr)
+		}
+	}
+	if err = roFS.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Alias-capable candidate (symlink at db/current) fails closed when
+	// transaction directories cannot be enumerated, preserving F_SETLK.
+	curPath := filepath.Join(dbDir, "current")
+	curOrig := testutil.ReadFile(t, curPath)
+	_ = os.Remove(curPath)
+	if err = os.Symlink(protoLock, curPath); err != nil {
+		t.Fatalf("Symlink(current -> protoLock): %v", err)
+	}
+	if _, err = OpenWithOptions(ctx, repoDir, OpenOptions{Cache: sharedCache}); err != nil {
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	roFS2, err := Open(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, roFS2) })
+	if _, err = roFS2.YoungestRevision(ctx); err == nil {
+		t.Fatal("YoungestRevision(symlink current with mode 0000 txn-protorevs) succeeded, want error")
+	}
+	_ = os.Remove(curPath)
+	if err = os.WriteFile(curPath, curOrig, 0o600); err != nil {
+		t.Fatalf("restore current: %v", err)
+	}
+	_ = os.Chmod(protoDir, 0o700)
+	_ = os.Chmod(txnsDir, 0o700)
+	assertChildRawFSetlkStillHeld(t, protoLock)
+
+	// Replacing txn-protorevs with a hard link to write-lock while validating
+	// an alias-capable stamp must also preserve F_SETLK on write-lock.
+	wlPath := filepath.Join(dbDir, "write-lock")
+	wlF, err := os.OpenFile(wlPath, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	defer func() { _ = wlF.Close() }()
+	if err = tryRawRevMetaFSetlk(wlF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(write-lock): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(wlF)
+
+	_ = os.RemoveAll(protoDir)
+	if err = os.Link(wlPath, protoDir); err != nil {
+		t.Fatalf("Link(write-lock -> txn-protorevs): %v", err)
+	}
+	extUUID := filepath.Join(repoDir, "ext-uuid")
+	if err = os.WriteFile(extUUID, testutil.ReadFile(t, filepath.Join(dbDir, "uuid")), 0o600); err != nil {
+		t.Fatalf("WriteFile(ext-uuid): %v", err)
+	}
+	_ = os.Remove(filepath.Join(dbDir, "uuid"))
+	if err = os.Symlink(filepath.Join("..", "ext-uuid"), filepath.Join(dbDir, "uuid")); err != nil {
+		t.Fatalf("Symlink(db/uuid -> ../ext-uuid): %v", err)
+	}
+	f3, err := OpenWithOptions(ctx, repoDir, OpenOptions{Cache: sharedCache})
+	if err == nil {
+		testutil.Close(t, f3)
+	}
+	assertChildRawFSetlkStillHeld(t, wlPath)
+}
+
+func TestReservedOverflowRetentionBudgetAndFailedScanRetirement(t *testing.T) {
+	// Not parallel: exercises racedAliasQuarantine retention slots and parkedFiles.
+	ctx := t.Context()
+	racedAliasQuarantine.mu.Lock()
+	origParkedFilesLen := len(racedAliasQuarantine.parkedFiles)
+	origOpenSlots := racedAliasQuarantine.openRevSlots
+	racedAliasQuarantine.mu.Unlock()
+
+	tmpDir := t.TempDir()
+	repoDir := filepath.Join(tmpDir, "overflow-and-retire")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	dbDir := filepath.Join(repoDir, "db")
+	// 1. Populate 24 distinct .rev-lock files (> 16 inline capacity) to exercise
+	// O(1) hashed overflow deduplication and membership checks.
+	var lastLock string
+	var lastLockFile *os.File
+	for i := range 24 {
+		lk := filepath.Join(dbDir, "txn-protorevs", fmt.Sprintf("0-%d.rev-lock", i+1))
+		f, oErr := os.OpenFile(lk, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+		if oErr != nil {
+			t.Fatalf("OpenFile(%s): %v", lk, oErr)
+		}
+		if i == 23 {
+			lastLock = lk
+			lastLockFile = f
+			if lErr := tryRawRevMetaFSetlk(f); lErr != nil {
+				_ = f.Close()
+				t.Fatalf("tryRawRevMetaFSetlk(lastLock): %v", lErr)
+			}
+		} else {
+			_ = f.Close()
+		}
+	}
+	t.Cleanup(func() {
+		racedAliasQuarantine.mu.Lock()
+		extra := append([]*os.File(nil), racedAliasQuarantine.parkedFiles[origParkedFilesLen:]...)
+		racedAliasQuarantine.parkedFiles = racedAliasQuarantine.parkedFiles[:origParkedFilesLen]
+		racedAliasQuarantine.openRevSlots = origOpenSlots
+		racedAliasQuarantine.mu.Unlock()
+		for _, pf := range extra {
+			_ = pf.Close()
+		}
+	})
+	defer func() { _ = lastLockFile.Close() }()
+	defer unlockRawRevMetaFSetlk(lastLockFile)
+
+	curPath := filepath.Join(dbDir, "current")
+	curOrig := testutil.ReadFile(t, curPath)
+	_ = os.Remove(curPath)
+	if err = os.Link(lastLock, curPath); err != nil {
+		t.Fatalf("Link(lastLock -> current): %v", err)
+	}
+	if _, err = fsys.YoungestRevision(ctx); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("YoungestRevision(24th overflow txn lock) = %v, want ErrFSCorrupt", err)
+	}
+	assertChildRawFSetlkStillHeld(t, lastLock)
+	_ = os.Remove(curPath)
+	if err = os.WriteFile(curPath, curOrig, 0o600); err != nil {
+		t.Fatalf("restore current: %v", err)
+	}
+
+	// 2. Exhausting openRevSlots fails openRevisionPlatformOnce BEFORE opening
+	// on both Linux (O_PATH) and non-Linux Unix.
+	racedAliasQuarantine.mu.Lock()
+	savedSlots := racedAliasQuarantine.openRevSlots
+	racedAliasQuarantine.openRevSlots = maxParkedAliasedFiles
+	racedAliasQuarantine.mu.Unlock()
+	_, _, _, _, _, exErr := openRevisionPlatformOnce(dbDir, filepath.Join("revs", "0", "0"), 0)
+	racedAliasQuarantine.mu.Lock()
+	racedAliasQuarantine.openRevSlots = savedSlots
+	racedAliasQuarantine.mu.Unlock()
+	if !errors.Is(exErr, errAliasQuarantineFull) {
+		t.Fatalf("openRevisionPlatformOnce(retention full) = %v, want errAliasQuarantineFull", exErr)
+	}
+
+	// 3. Failed reserved-inode scan during retirement (e.g. cached revfile now has
+	// Nlink == 2 aliasing write-lock while txn-protorevs is mode 0000) retains
+	// the handle instead of closing it, preserving F_SETLK.
+	if _, err = fsys.RevisionRoot(ctx, 0); err != nil {
+		t.Fatalf("RevisionRoot(0) warm: %v", err)
+	}
+	r0Path := filepath.Join(dbDir, "revs", "0", "0")
+	_ = os.Chmod(r0Path, 0o600)
+	wlPath := filepath.Join(dbDir, "write-lock")
+	_ = os.Remove(wlPath)
+	if err = os.Link(r0Path, wlPath); err != nil {
+		t.Fatalf("Link(r0 -> write-lock): %v", err)
+	}
+	wlF, err := os.OpenFile(wlPath, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	defer func() { _ = wlF.Close() }()
+	if err = tryRawRevMetaFSetlk(wlF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(write-lock): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(wlF)
+
+	protoDir := filepath.Join(dbDir, "txn-protorevs")
+	if os.Geteuid() != 0 {
+		if err = os.Chmod(protoDir, 0o000); err != nil {
+			t.Fatalf("Chmod(txn-protorevs, 0000): %v", err)
+		}
+		defer func() { _ = os.Chmod(protoDir, 0o700) }()
+	}
+	if err = fsys.Close(); err != nil {
+		t.Fatalf("Close(with aliased revfile + unreadable txn-protorevs): %v", err)
+	}
+	runtime.GC()
+	runtime.GC()
+	assertChildRawFSetlkStillHeld(t, wlPath)
 }

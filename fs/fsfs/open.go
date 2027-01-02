@@ -116,10 +116,11 @@ func OpenWithCache(ctx context.Context, path string, cache *Cache) (*FS, error) 
 }
 
 type fileStamp struct {
-	info    os.FileInfo
-	exists  bool
-	modTime int64
-	size    int64
+	info       os.FileInfo
+	exists     bool
+	viaSymlink bool
+	modTime    int64
+	size       int64
 }
 
 func (a fileStamp) matches(b fileStamp) bool {
@@ -129,7 +130,7 @@ func (a fileStamp) matches(b fileStamp) bool {
 	if !a.exists {
 		return true
 	}
-	return a.modTime == b.modTime && a.size == b.size && os.SameFile(a.info, b.info)
+	return a.viaSymlink == b.viaSymlink && a.modTime == b.modTime && a.size == b.size && os.SameFile(a.info, b.info)
 }
 
 type repoMetaStamps struct {
@@ -158,6 +159,19 @@ type cachedRepoMeta struct {
 }
 
 func statFileStamp(root *os.Root, rel string) (fileStamp, error) {
+	lstatInfo, err := root.Lstat(rel)
+	if errors.Is(err, os.ErrNotExist) {
+		return fileStamp{}, nil
+	}
+	if err != nil {
+		return fileStamp{}, fmt.Errorf("lstat %s: %w", rel, err)
+	}
+	if lstatInfo.Mode()&os.ModeSymlink == 0 {
+		if !lstatInfo.Mode().IsRegular() {
+			return fileStamp{}, fmt.Errorf("stat %s: not a regular file", rel)
+		}
+		return fileStamp{info: lstatInfo, exists: true, modTime: lstatInfo.ModTime().UnixNano(), size: lstatInfo.Size()}, nil
+	}
 	info, err := root.Stat(rel)
 	if errors.Is(err, os.ErrNotExist) {
 		return fileStamp{}, nil
@@ -168,7 +182,17 @@ func statFileStamp(root *os.Root, rel string) (fileStamp, error) {
 	if !info.Mode().IsRegular() {
 		return fileStamp{}, fmt.Errorf("stat %s: not a regular file", rel)
 	}
-	return fileStamp{info: info, exists: true, modTime: info.ModTime().UnixNano(), size: info.Size()}, nil
+	return fileStamp{info: info, exists: true, viaSymlink: true, modTime: info.ModTime().UnixNano(), size: info.Size()}, nil
+}
+
+func stampMayAliasDBLock(dbRoot *os.Root, s fileStamp) bool {
+	if !s.exists || s.info == nil {
+		return false
+	}
+	if !s.viaSymlink && hasSingleHardLinkPlatform(s.info) {
+		return false
+	}
+	return aliasesDBLockFile(dbRoot, s.info)
 }
 
 func readRepoMetaStamps(absolute string) (repoMetaStamps, bool) {
@@ -188,19 +212,19 @@ func readRepoMetaStamps(absolute string) (repoMetaStamps, bool) {
 		return repoMetaStamps{}, false
 	}
 	defer func() { _ = dbRoot.Close() }()
-	if aliasesDBLockFile(dbRoot, s.repoFormat.info) {
+	if stampMayAliasDBLock(dbRoot, s.repoFormat) {
 		return repoMetaStamps{}, false
 	}
-	if s.fsType, err = statFileStamp(dbRoot, "fs-type"); err != nil || !s.fsType.exists || aliasesDBLockFile(dbRoot, s.fsType.info) {
+	if s.fsType, err = statFileStamp(dbRoot, "fs-type"); err != nil || !s.fsType.exists || stampMayAliasDBLock(dbRoot, s.fsType) {
 		return repoMetaStamps{}, false
 	}
-	if s.dbFormat, err = statFileStamp(dbRoot, "format"); err != nil || aliasesDBLockFile(dbRoot, s.dbFormat.info) {
+	if s.dbFormat, err = statFileStamp(dbRoot, "format"); err != nil || stampMayAliasDBLock(dbRoot, s.dbFormat) {
 		return repoMetaStamps{}, false
 	}
-	if s.fsfsConf, err = statFileStamp(dbRoot, "fsfs.conf"); err != nil || aliasesDBLockFile(dbRoot, s.fsfsConf.info) {
+	if s.fsfsConf, err = statFileStamp(dbRoot, "fsfs.conf"); err != nil || stampMayAliasDBLock(dbRoot, s.fsfsConf) {
 		return repoMetaStamps{}, false
 	}
-	if s.uuid, err = statFileStamp(dbRoot, "uuid"); err != nil || !s.uuid.exists || aliasesDBLockFile(dbRoot, s.uuid.info) {
+	if s.uuid, err = statFileStamp(dbRoot, "uuid"); err != nil || !s.uuid.exists || stampMayAliasDBLock(dbRoot, s.uuid) {
 		return repoMetaStamps{}, false
 	}
 	return s, true
@@ -600,46 +624,6 @@ func openDBRootTempFile(dbRoot *os.Root, prefix string, mode os.FileMode) (*os.F
 	return f, tmpRel, nil
 }
 
-func aliasesProtorevLockFile(dbRoot *os.Root, info os.FileInfo) bool {
-	protoDir, err := dbRoot.Open("txn-protorevs")
-	if err != nil {
-		return false
-	}
-	names, _ := protoDir.Readdirnames(-1)
-	_ = protoDir.Close()
-	for _, name := range names {
-		if !strings.HasSuffix(name, ".rev-lock") {
-			continue
-		}
-		if lockInfo, lErr := dbRoot.Lstat("txn-protorevs/" + name); lErr == nil && os.SameFile(info, lockInfo) {
-			return true
-		}
-	}
-	return false
-}
-
-func aliasesLegacyTxnLockFile(dbRoot *os.Root, info os.FileInfo) bool {
-	txnsDir, err := dbRoot.Open("transactions")
-	if err != nil {
-		return false
-	}
-	names, _ := txnsDir.Readdirnames(-1)
-	_ = txnsDir.Close()
-	for _, name := range names {
-		if !strings.HasSuffix(name, ".txn") {
-			continue
-		}
-		dInfo, dErr := dbRoot.Lstat("transactions/" + name)
-		if dErr != nil || dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
-			continue
-		}
-		if lockInfo, lErr := dbRoot.Lstat("transactions/" + name + "/rev-lock"); lErr == nil && os.SameFile(info, lockInfo) {
-			return true
-		}
-	}
-	return false
-}
-
 func aliasesDBLockFile(dbRoot *os.Root, info os.FileInfo) bool {
 	if info == nil {
 		return false
@@ -659,7 +643,7 @@ func aliasesDBLockFile(dbRoot *os.Root, info os.FileInfo) bool {
 			return true
 		}
 	}
-	return aliasesProtorevLockFile(dbRoot, info) || aliasesLegacyTxnLockFile(dbRoot, info)
+	return aliasesTxnLocksPlatform(dbRoot, info)
 }
 
 type uuidBackup struct {

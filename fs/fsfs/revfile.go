@@ -42,6 +42,8 @@ const (
 
 type cachedRevFile struct {
 	dbDir   string
+	dbDev   uint64
+	dbIno   uint64
 	key     string
 	file    *os.File
 	info    os.FileInfo
@@ -52,6 +54,7 @@ type cachedRevFile struct {
 	refs    int
 	closed  bool
 	aliased bool
+	hasSlot bool
 }
 
 // revFileCache holds up to maxCachedRevFiles open immutable revision/pack file
@@ -127,7 +130,7 @@ func (c *revFileCache) get(dbDir, key string) *cachedRevFile {
 	}
 	c.mu.Unlock()
 	if stale != nil {
-		_ = retireCachedRevFilePlatform(stale.dbDir, stale.file, stale.info, stale.aliased)
+		_ = retireRevFileHandlePlatform(stale.dbDir, stale.key, stale.dbDev, stale.dbIno, stale.file, stale.aliased, stale.hasSlot)
 	}
 	return nil
 }
@@ -137,7 +140,7 @@ func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
 	c.mu.Lock()
 	if c.closed {
 		// Pool was closed concurrently before this late open finished: keep the
-		// entry detached and mark it closed so release closes the descriptor.
+		// entry detached and mark it closed so release retires the descriptor.
 		entry.refs = 1
 		entry.closed = true
 		c.mu.Unlock()
@@ -154,7 +157,7 @@ func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
 			}
 			existing.refs++
 			c.mu.Unlock()
-			_ = entry.file.Close()
+			_ = retireRevFileHandlePlatform(entry.dbDir, entry.key, entry.dbDev, entry.dbIno, entry.file, false, entry.hasSlot)
 			return existing
 		}
 		// Existing entry was replaced on disk while readers raced; evict it in
@@ -168,7 +171,7 @@ func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
 		c.entries[0] = entry
 		c.mu.Unlock()
 		if toRetire != nil {
-			_ = retireCachedRevFilePlatform(toRetire.dbDir, toRetire.file, toRetire.info, toRetire.aliased)
+			_ = retireRevFileHandlePlatform(toRetire.dbDir, toRetire.key, toRetire.dbDev, toRetire.dbIno, toRetire.file, toRetire.aliased, toRetire.hasSlot)
 		}
 		return entry
 	}
@@ -187,7 +190,7 @@ func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
 	}
 	c.mu.Unlock()
 	if toRetire != nil {
-		_ = retireCachedRevFilePlatform(toRetire.dbDir, toRetire.file, toRetire.info, toRetire.aliased)
+		_ = retireRevFileHandlePlatform(toRetire.dbDir, toRetire.key, toRetire.dbDev, toRetire.dbIno, toRetire.file, toRetire.aliased, toRetire.hasSlot)
 	}
 	return entry
 }
@@ -201,7 +204,7 @@ func (c *revFileCache) release(entry *cachedRevFile) error {
 	}
 	c.mu.Unlock()
 	if toRetire != nil {
-		if err := retireCachedRevFilePlatform(toRetire.dbDir, toRetire.file, toRetire.info, toRetire.aliased); err != nil {
+		if err := retireRevFileHandlePlatform(toRetire.dbDir, toRetire.key, toRetire.dbDev, toRetire.dbIno, toRetire.file, toRetire.aliased, toRetire.hasSlot); err != nil {
 			return fmt.Errorf("close evicted revision file: %w", err)
 		}
 	}
@@ -221,12 +224,17 @@ func (c *revFileCache) closeAll() {
 	c.entries = nil
 	c.mu.Unlock()
 	for _, e := range toRetire {
-		_ = retireCachedRevFilePlatform(e.dbDir, e.file, e.info, e.aliased)
+		_ = retireRevFileHandlePlatform(e.dbDir, e.key, e.dbDev, e.dbIno, e.file, e.aliased, e.hasSlot)
 	}
 }
 
 type revisionFile struct {
 	reader    *os.File
+	dbDir     string
+	relKey    string
+	dbDev     uint64
+	dbIno     uint64
+	hasSlot   bool
 	size      int64
 	start     int64
 	end       int64
@@ -247,7 +255,9 @@ func (file *revisionFile) close() error {
 		return file.pool.release(cached)
 	}
 	if file.reader != nil {
-		if err := file.reader.Close(); err != nil {
+		f := file.reader
+		file.reader = nil
+		if err := retireRevFileHandlePlatform(file.dbDir, file.relKey, file.dbDev, file.dbIno, f, false, file.hasSlot); err != nil {
 			return fmt.Errorf("close revision file: %w", err)
 		}
 	}
@@ -407,15 +417,19 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 		return nil, err
 	}
 	entry := pool.put(&cachedRevFile{
-		dbDir: filepath.Join(filesystem.path, "db"),
-		key:   actualRel,
-		file:  file.reader,
-		info:  info,
-		size:  file.size,
-		first: file.first,
-		count: file.count,
-		index: file.index,
+		dbDir:   file.dbDir,
+		dbDev:   file.dbDev,
+		dbIno:   file.dbIno,
+		key:     actualRel,
+		file:    file.reader,
+		info:    info,
+		size:    file.size,
+		first:   file.first,
+		count:   file.count,
+		index:   file.index,
+		hasSlot: file.hasSlot,
 	})
+	file.hasSlot = false
 	file.reader = entry.file
 	file.size = entry.size
 	file.index = entry.index
@@ -478,7 +492,7 @@ func (filesystem *FS) openRevisionDataAt(ctx context.Context, revision, initialM
 	return file, info, err
 }
 
-func (filesystem *FS) openRevisionHandleInDB(ctx context.Context, relPath string) (*os.File, error) {
+func (filesystem *FS) openRevisionHandleInDB(ctx context.Context, relPath string) (*os.File, uint64, uint64, bool, error) {
 	dbDir := filepath.Join(filesystem.path, "db")
 	delay := time.Millisecond
 	var timer *time.Timer
@@ -489,14 +503,14 @@ func (filesystem *FS) openRevisionHandleInDB(ctx context.Context, relPath string
 	}()
 	for retries := 0; ; retries++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, 0, false, err
 		}
-		f, retry, openErr := openRevisionPlatformOnce(dbDir, relPath, retries)
+		f, dbDev, dbIno, hasSlot, retry, openErr := openRevisionPlatformOnce(dbDir, relPath, retries)
 		if !retry {
-			return f, openErr
+			return f, dbDev, dbIno, hasSlot, openErr
 		}
 		if sleepErr := sleepMetadataRetry(ctx.Done(), ctx.Err, &timer, &delay); sleepErr != nil {
-			return nil, sleepErr
+			return nil, 0, 0, false, sleepErr
 		}
 	}
 }
@@ -504,6 +518,7 @@ func (filesystem *FS) openRevisionHandleInDB(ctx context.Context, relPath string
 func (filesystem *FS) openRevisionDataRelAt(ctx context.Context, revision, initialMin svn.Revnum, initialRel string, initialStart, initialEnd int64) (*revisionFile, os.FileInfo, string, error) {
 	minimum := initialMin
 	relPath, start, end := initialRel, initialStart, initialEnd
+	dbDir := filepath.Join(filesystem.path, "db")
 	for attempt := range 2 {
 		if attempt > 0 {
 			minimum = filesystem.MinUnpackedRevision()
@@ -513,10 +528,7 @@ func (filesystem *FS) openRevisionDataRelAt(ctx context.Context, revision, initi
 				return nil, nil, "", err
 			}
 		}
-		// Confine revision/pack opens under os.OpenRoot(<repo>/db) with O_NOFOLLOW
-		// so escaping symlinks and in-root symlinks to lock/rep-cache files are
-		// rejected before opening any target inode.
-		reader, openErr := filesystem.openRevisionHandleInDB(ctx, relPath)
+		reader, dbDev, dbIno, hasSlot, openErr := filesystem.openRevisionHandleInDB(ctx, relPath)
 		if openErr != nil {
 			if errors.Is(openErr, context.Canceled) || errors.Is(openErr, context.DeadlineExceeded) || errors.Is(openErr, svn.ErrFSCorrupt) {
 				return nil, nil, "", openErr
@@ -529,8 +541,15 @@ func (filesystem *FS) openRevisionDataRelAt(ctx context.Context, revision, initi
 		}
 		file, info, valErr := validateOpenedRevisionHandle(reader, revision, relPath, filesystem.format.ShardSize, start, end)
 		if valErr != nil {
+			// validateOpenedRevisionHandle already closed reader (which was just verified unaliased).
+			releaseRevRetentionSlotPlatform(hasSlot)
 			return nil, nil, "", valErr
 		}
+		file.dbDir = dbDir
+		file.relKey = relPath
+		file.dbDev = dbDev
+		file.dbIno = dbIno
+		file.hasSlot = hasSlot
 		return file, info, relPath, nil
 	}
 	return nil, nil, "", svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
