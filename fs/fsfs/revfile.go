@@ -495,7 +495,7 @@ func (filesystem *FS) openRevisionHandleInDB(ctx context.Context, relPath string
 		if err := ctx.Err(); err != nil {
 			return nil, 0, 0, err
 		}
-		f, dbDev, dbIno, retry, openErr := openRevisionPlatformOnce(dbDir, relPath, retries)
+		f, dbDev, dbIno, retry, openErr := openRevisionPlatformOnce(ctx.Err, dbDir, relPath, retries)
 		if !retry {
 			return f, dbDev, dbIno, openErr
 		}
@@ -749,6 +749,26 @@ func openMetadataDescriptor(name string) (*os.File, os.FileInfo, error) {
 // repository directory names containing ".." (e.g. "repo..backup") while
 // rejecting repository lock/rep-cache inode aliases under dbDir before open(2),
 // returning an alias-aware close callback, and respecting ctx on retries.
+func finalizeMetadataOpenResult(ctxErr func() error, f *os.File, info os.FileInfo, closeFn func() error, err error) (*os.File, os.FileInfo, func() error, error) {
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if cErr := checkMetadataOpenCtx(ctxErr); cErr != nil {
+		if closeFn != nil {
+			_ = closeFn()
+		}
+		return nil, nil, nil, cErr
+	}
+	return f, info, closeFn, nil
+}
+
+func checkMetadataOpenCtx(ctxErr func() error) error {
+	if ctxErr != nil {
+		return ctxErr()
+	}
+	return nil
+}
+
 func openMetadataDescriptorInDB(done <-chan struct{}, ctxErr func() error, dbDir, name string) (*os.File, os.FileInfo, func() error, error) {
 	cleanName := filepath.Clean(name)
 	delay := time.Millisecond
@@ -759,14 +779,12 @@ func openMetadataDescriptorInDB(done <-chan struct{}, ctxErr func() error, dbDir
 		}
 	}()
 	for retries := 0; ; retries++ {
-		if ctxErr != nil {
-			if cErr := ctxErr(); cErr != nil {
-				return nil, nil, nil, cErr
-			}
+		if cErr := checkMetadataOpenCtx(ctxErr); cErr != nil {
+			return nil, nil, nil, cErr
 		}
-		f, info, closeFn, retry, err := openVerifiedMetadataPlatformOnce(dbDir, cleanName, retries)
+		f, info, closeFn, retry, err := openVerifiedMetadataPlatformOnce(ctxErr, dbDir, cleanName, retries)
 		if !retry {
-			return f, info, closeFn, err
+			return finalizeMetadataOpenResult(ctxErr, f, info, closeFn, err)
 		}
 		if sleepErr := sleepMetadataRetry(done, ctxErr, &timer, &delay); sleepErr != nil {
 			return nil, nil, nil, sleepErr

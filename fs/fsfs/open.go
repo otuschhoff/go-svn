@@ -196,6 +196,9 @@ func stampMayAliasDBLock(dbRoot *os.Root, s fileStamp) bool {
 	if !s.exists || s.info == nil {
 		return false
 	}
+	if isProcessLockedFileInfoPlatform(s.info) {
+		return true
+	}
 	if !s.viaSymlink && (s.singleLink || hasSingleHardLinkPlatform(s.info)) {
 		return false
 	}

@@ -61,7 +61,7 @@ func TestUnixRepoLocksPreservedAcrossReaderOpensAndCloses(t *testing.T) {
 	}
 	dbDir := filepath.Join(repoDir, "db")
 	curPath := filepath.Join(dbDir, "current")
-	metaF, _, metaClose, _, err := openVerifiedMetadataPlatformOnce(dbDir, curPath, 0)
+	metaF, _, metaClose, _, err := openVerifiedMetadataPlatformOnce(ctx.Err, dbDir, curPath, 0)
 	if err != nil {
 		t.Fatalf("openVerifiedMetadataPlatformOnce(current): %v", err)
 	}
@@ -134,12 +134,82 @@ func TestUnixRepoLocksPreservedAcrossReaderOpensAndCloses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("withDBLock(protoRel): %v", err)
 	}
+
+	// 3. Warm Cache.repos, move db/uuid to a transaction lock path, acquire a
+	// go-svn lock there, and rename back to db/uuid while held: OpenWithCache
+	// must reject the active lock inode rather than serving the cached stamp.
+	cache := NewCache(DefaultCacheConfig())
+	repo3Dir := filepath.Join(tmpDir, "cached-stamp-rename-back")
+	fs3, err := Create(ctx, repo3Dir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(repo3): %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fs3) })
+	warmFS, err := OpenWithCache(ctx, repo3Dir, cache)
+	if err != nil {
+		t.Fatalf("OpenWithCache(warm): %v", err)
+	}
+	_ = warmFS.Close()
+
+	db3 := filepath.Join(repo3Dir, "db")
+	uuidPath := filepath.Join(db3, "uuid")
+	uuidTxnRel := filepath.Join("txn-protorevs", "10-10.rev-lock")
+	uuidTxnAbs := filepath.Join(db3, uuidTxnRel)
+	if err = os.Rename(uuidPath, uuidTxnAbs); err != nil {
+		t.Fatalf("Rename(uuid -> 10-10.rev-lock): %v", err)
+	}
+	err = fs3.withDBLock(ctx, uuidTxnRel, func() error {
+		if rErr := os.Rename(uuidTxnAbs, uuidPath); rErr != nil {
+			t.Fatalf("Rename(10-10.rev-lock -> uuid): %v", rErr)
+		}
+		if _, oErr := OpenWithCache(ctx, repo3Dir, cache); !errors.Is(oErr, svn.ErrFSCorrupt) {
+			t.Fatalf("OpenWithCache(active lock renamed back onto uuid) = %v, want ErrFSCorrupt", oErr)
+		}
+		assertChildRepoLockStillHeld(ctx, t, uuidPath)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("withDBLock(uuidTxnRel): %v", err)
+	}
+
+	// 4. Multi-link metadata open propagates context cancellation directly.
+	extraLink := filepath.Join(db3, "uuid-extra")
+	if err = os.Link(uuidPath, extraLink); err != nil {
+		t.Fatalf("Link(uuid -> uuid-extra): %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, _, cErr := openMetadataDescriptorInDB(canceledCtx.Done(), canceledCtx.Err, db3, uuidPath); !errors.Is(cErr, context.Canceled) {
+		t.Fatalf("openMetadataDescriptorInDB(canceled) = %v, want context.Canceled", cErr)
+	}
+	_ = os.Remove(extraLink)
+}
+
+func verifyWarmRevisionUnderSearchOnlyShard(ctx context.Context, t *testing.T, fsys *FS, shardDir string) {
+	t.Helper()
+	if !supportsSearchOnlyDirOpen || os.Geteuid() == 0 {
+		if _, err := fsys.RevisionRoot(ctx, 0); err != nil {
+			t.Fatalf("RevisionRoot(0) warm: %v", err)
+		}
+		return
+	}
+	if err := os.Chmod(shardDir, 0o111); err != nil {
+		t.Fatalf("Chmod(revs/0 0111): %v", err)
+	}
+	defer func() { _ = os.Chmod(shardDir, 0o700) }()
+	for range 2 {
+		root, rErr := fsys.RevisionRoot(ctx, 0)
+		if rErr != nil {
+			t.Fatalf("RevisionRoot(0) under mode 0111 shard: %v", rErr)
+		}
+		entries, dErr := root.DirEntries(ctx, "/")
+		if dErr != nil || len(entries) != 0 {
+			t.Fatalf("DirEntries(/) under mode 0111 shard = (%v, %v), want empty", entries, dErr)
+		}
+	}
 }
 
 func TestSearchOnlyShardAndRelocatedSymlinkShardUnix(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root bypasses 0111 directory read permission checks")
-	}
 	t.Parallel()
 	ctx := t.Context()
 
@@ -152,22 +222,7 @@ func TestSearchOnlyShardAndRelocatedSymlinkShardUnix(t *testing.T) {
 	t.Cleanup(func() { testutil.Close(t, fsys) })
 
 	shardDir := filepath.Join(repoDir, "db", "revs", "0")
-	if err = os.Chmod(shardDir, 0o111); err != nil {
-		t.Fatalf("Chmod(revs/0 0111): %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(shardDir, 0o700) })
-
-	for range 2 {
-		root, rErr := fsys.RevisionRoot(ctx, 0)
-		if rErr != nil {
-			t.Fatalf("RevisionRoot(0) under mode 0111 shard: %v", rErr)
-		}
-		entries, dErr := root.DirEntries(ctx, "/")
-		if dErr != nil || len(entries) != 0 {
-			t.Fatalf("DirEntries(/) under mode 0111 shard = (%v, %v), want empty", entries, dErr)
-		}
-	}
-	_ = os.Chmod(shardDir, 0o700)
+	verifyWarmRevisionUnderSearchOnlyShard(ctx, t, fsys, shardDir)
 
 	// Relocating a warm cached shard outside db/ and replacing db/revs/0 with a
 	// symlink must fail revFileCache revalidation with ErrFSCorrupt.
