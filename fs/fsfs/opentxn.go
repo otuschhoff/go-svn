@@ -189,17 +189,56 @@ func (t *Transaction) statLegacyTxnChangesIfNeeded(name string) error {
 // sharing-violation retries, closing the root handle immediately so Windows
 // directory removals are never blocked while still allowing <repo> and
 // <repo>/db themselves to be symlinks.
-func lstatNoFollowDBRelative(dbRoot *os.Root, rel string) (os.FileInfo, error) {
-	for dir := filepath.Dir(rel); dir != "." && dir != ""; dir = filepath.Dir(dir) {
-		dInfo, dErr := dbRoot.Lstat(dir)
-		if dErr != nil {
-			return nil, fmt.Errorf("stat %q in repository db: %w", rel, dErr)
+func stepNoFollowSubRoot(cur *os.Root, seg, rel string) (*os.Root, error) {
+	st, lErr := cur.Lstat(seg)
+	if lErr != nil {
+		return nil, fmt.Errorf("stat %q in repository db: %w", rel, lErr)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "transaction path "+rel+" has non-directory ancestor")
+	}
+	next, oErr := cur.OpenRoot(seg)
+	if oErr != nil {
+		if errors.Is(oErr, os.ErrNotExist) || errors.Is(oErr, os.ErrPermission) {
+			return nil, fmt.Errorf("stat %q in repository db: %w", rel, oErr)
 		}
-		if dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
+		return nil, svn.Wrap(svn.ErrFSCorrupt, "transaction path "+rel+" has non-directory ancestor", oErr)
+	}
+	nextInfo, sErr := next.Stat(".")
+	if sErr != nil || !nextInfo.IsDir() || !os.SameFile(st, nextInfo) {
+		_ = next.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, "transaction path "+rel+" has non-directory ancestor")
+	}
+	return next, nil
+}
+
+func lstatNoFollowDBRelative(dbRoot *os.Root, rel string) (os.FileInfo, error) {
+	cleanRel := filepath.Clean(rel)
+	cur := dbRoot
+	ownCur := false
+	defer func() {
+		if ownCur {
+			_ = cur.Close()
+		}
+	}()
+	for seg := range strings.SplitSeq(filepath.ToSlash(filepath.Dir(cleanRel)), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
 			return nil, svn.NewError(svn.ErrFSCorrupt, "transaction path "+rel+" has non-directory ancestor")
 		}
+		next, err := stepNoFollowSubRoot(cur, seg, rel)
+		if err != nil {
+			return nil, err
+		}
+		if ownCur {
+			_ = cur.Close()
+		}
+		cur = next
+		ownCur = true
 	}
-	info, statErr := dbRoot.Lstat(rel)
+	info, statErr := cur.Lstat(filepath.Base(cleanRel))
 	if statErr != nil {
 		return nil, fmt.Errorf("stat %q in repository db: %w", rel, statErr)
 	}

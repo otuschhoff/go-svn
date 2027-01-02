@@ -188,4 +188,24 @@ func TestNodeRevCopyFromCausalityNextIDsZeroAllocAndOpenTxnNoFollow(t *testing.T
 	if _, oErr := fsys.OpenTxn(ctx, tx.Name()); !errors.Is(oErr, svn.ErrFSCorrupt) {
 		t.Fatalf("OpenTxn(in-root symlink txnDir) = %v, want ErrFSCorrupt", oErr)
 	}
+
+	// Symlinked db/transactions pointing to an empty in-root directory must also
+	// report ErrFSCorrupt (not ErrFSNoSuchTransaction) across both OpenTxn and Root.
+	txnsDir := filepath.Join(repoDir, "db", "transactions")
+	emptyTxns := filepath.Join(repoDir, "db", "empty-txns")
+	if err = os.MkdirAll(emptyTxns, 0o755); err != nil {
+		t.Fatalf("MkdirAll(emptyTxns): %v", err)
+	}
+	if err = os.RemoveAll(txnsDir); err != nil {
+		t.Fatalf("RemoveAll(txnsDir): %v", err)
+	}
+	if err = os.Symlink("empty-txns", txnsDir); err != nil {
+		t.Fatalf("Symlink(transactions -> empty-txns): %v", err)
+	}
+	if _, oErr := fsys.OpenTxn(ctx, tx.Name()); !errors.Is(oErr, svn.ErrFSCorrupt) {
+		t.Fatalf("OpenTxn(symlinked transactions -> empty-txns) = %v, want ErrFSCorrupt", oErr)
+	}
+	if _, rErr := tx.Root(ctx); !errors.Is(rErr, svn.ErrFSCorrupt) {
+		t.Fatalf("tx.Root(symlinked transactions -> empty-txns) = %v, want ErrFSCorrupt", rErr)
+	}
 }
