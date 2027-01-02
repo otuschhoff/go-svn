@@ -10,9 +10,10 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-// Verify checks FSFS logical indexes and the data they cover in the inclusive
-// range start..end. It checks entire intersecting packs. Physical addressing
-// has no such indexes. This is not a tree, revprop or rep-cache verification.
+// Verify checks FSFS revision metadata/indexes over the inclusive range
+// start..end (L2P/P2L logical indexes for formats 7–8; physical trailers and
+// pack manifests for formats 1–6). Use [FS.VerifyWithOptions] for full uncached
+// tree, representation, revprop, and rep-cache verification.
 func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
@@ -25,9 +26,6 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 	if start < 0 || end < start || end > youngest {
 		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision range %d:%d", start, end))
 	}
-	if filesystem.format.Addressing != AddressingLogical {
-		return nil
-	}
 	// Refresh min-unpacked-rev from disk upfront (matching libsvn_fs_fs/verify.c)
 	// so Verify inspects newly published pack files even if an external pack left
 	// obsolete loose revision files behind before unlinking them.
@@ -36,6 +34,9 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 		return err
 	}
 	filesystem.advanceMinUnpackedRev(minimum)
+	if filesystem.format.Addressing != AddressingLogical {
+		return filesystem.verifyPhysicalRange(ctx, start, end)
+	}
 	// libsvn_fs_fs/verify.c:820-849. Never trust cached data during verification.
 	for rev := start; ; {
 		if err := ctx.Err(); err != nil {
@@ -55,6 +56,38 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 		}
 		rev = first + count
 	}
+}
+
+func (filesystem *FS) verifyPhysicalRange(ctx context.Context, start, end svn.Revnum) error {
+	uncached, err := OpenWithOptions(ctx, filesystem.path, OpenOptions{
+		Cache:          NewCache(CacheConfig{}),
+		RepCacheDriver: filesystem.repCacheDriver,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = uncached.Close() }()
+
+	for rev := start; rev <= end; rev++ {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		file, _, openErr := uncached.openRevisionData(ctx, rev)
+		if openErr != nil {
+			return openErr
+		}
+		_, _, tErr := file.physicalTrailer(ctx)
+		if closeErr := file.close(); closeErr != nil && tErr == nil {
+			tErr = closeErr
+		}
+		if tErr != nil {
+			if errors.Is(tErr, context.Canceled) || errors.Is(tErr, context.DeadlineExceeded) {
+				return tErr
+			}
+			return fmt.Errorf("r%d: %w", rev, tErr)
+		}
+	}
+	return nil
 }
 
 // verifyPack checks the file that contains rev. It returns the file's first revision and their number.
