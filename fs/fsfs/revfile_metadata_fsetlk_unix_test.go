@@ -2030,3 +2030,117 @@ func TestUnlinkedCloseRenameBackAndPreStatLockedTxnPreserveFSetlk(t *testing.T) 
 	}
 	assertChildRawFSetlkStillHeld(t, sharedCur)
 }
+
+func TestStandaloneMetadataUnregistersOwnReaderFDAndMissingDescriptorDirsFallback(t *testing.T) {
+	// Not parallel: overrides processFDDirs to simulate a chroot lacking both
+	// /proc/self/fd and /dev/fd.
+	ctx := t.Context()
+	racedAliasQuarantine.mu.Lock()
+	origParkedLen := len(racedAliasQuarantine.parked)
+	origParkedFilesLen := len(racedAliasQuarantine.parkedFiles)
+	racedAliasQuarantine.mu.Unlock()
+	t.Cleanup(func() {
+		drainTestQuarantineTail(origParkedLen, origParkedFilesLen)
+	})
+
+	tmpDir := t.TempDir()
+
+	// 1. Standalone openMetadataDescriptor / readRevpropManifestFromDisk (dbDir == "")
+	// must NOT leave its closed FD registered in ownReaderFDs; if the kernel
+	// reuses that FD number for a raw F_SETLK lock holder, holder scans must
+	// still detect it.
+	manifestFile := filepath.Join(tmpDir, "manifest")
+	if err := os.WriteFile(manifestFile, []byte("1.0\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(manifest): %v", err)
+	}
+	mf, mfInfo, err := openMetadataDescriptor(manifestFile)
+	if err != nil {
+		t.Fatalf("openMetadataDescriptor: %v", err)
+	}
+	manifestFD := int(mf.Fd())
+	racedAliasQuarantine.mu.Lock()
+	_, leakedBeforeClose := racedAliasQuarantine.ownReaderFDs[manifestFD]
+	racedAliasQuarantine.mu.Unlock()
+	if leakedBeforeClose {
+		_ = mf.Close()
+		t.Fatalf("standalone openMetadataDescriptor left fd %d in ownReaderFDs", manifestFD)
+	}
+	if _, _, err = readBoundedRegularHandle(mf, mfInfo, maxPackManifestBytes); err != nil {
+		t.Fatalf("readBoundedRegularHandle(manifest): %v", err)
+	}
+	if _, _, _, err = readRevpropManifestFromDisk(manifestFile); err != nil {
+		t.Fatalf("readRevpropManifestFromDisk: %v", err)
+	}
+	reusedLockPath := filepath.Join(tmpDir, "reused-fd.lock")
+	reusedF, err := os.OpenFile(reusedLockPath, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(reused-fd.lock): %v", err)
+	}
+	var reusedSt unix.Stat_t
+	if err = unix.Fstat(int(reusedF.Fd()), &reusedSt); err != nil {
+		_ = reusedF.Close()
+		t.Fatalf("Fstat(reused-fd.lock): %v", err)
+	}
+	if !processMayHoldLockOnInode(-1, statU64(reusedSt.Dev), statU64(reusedSt.Ino)) {
+		_ = reusedF.Close()
+		t.Fatal("processMayHoldLockOnInode failed to detect reused descriptor after standalone manifest close")
+	}
+	_ = reusedF.Close()
+
+	// 2. When BOTH /proc/self/fd and /dev/fd are unavailable (minimal chroot),
+	// normal repository Open, YoungestRevision, and RevisionRoot still succeed
+	// while named lock-file aliases still fail closed without dropping F_SETLK.
+	origFDDirs := processFDDirs
+	processFDDirs = []string{
+		filepath.Join(tmpDir, "no-proc-self-fd"),
+		filepath.Join(tmpDir, "no-dev-fd"),
+	}
+	defer func() { processFDDirs = origFDDirs }()
+
+	repoDir := filepath.Join(tmpDir, "chroot-no-fddirs")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(chroot-no-fddirs): %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	reopened, err := Open(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("Open without descriptor dirs: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, reopened) })
+
+	youngest, err := reopened.YoungestRevision(ctx)
+	if err != nil || youngest != 0 {
+		t.Fatalf("YoungestRevision without descriptor dirs = (%d, %v), want (0, nil)", youngest, err)
+	}
+	root, err := reopened.RevisionRoot(ctx, 0)
+	if err != nil {
+		t.Fatalf("RevisionRoot(0) without descriptor dirs: %v", err)
+	}
+	if entries, dErr := root.DirEntries(ctx, "/"); dErr != nil || len(entries) != 0 {
+		t.Fatalf("DirEntries(/) without descriptor dirs = (%v, %v), want empty", entries, dErr)
+	}
+
+	dbDir := filepath.Join(repoDir, "db")
+	wlPath := filepath.Join(dbDir, "write-lock")
+	wlF, err := os.OpenFile(wlPath, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	defer func() { _ = wlF.Close() }()
+	if err = tryRawRevMetaFSetlk(wlF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk: %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(wlF)
+
+	curPath := filepath.Join(dbDir, "current")
+	_ = os.Remove(curPath)
+	if err = os.Link(wlPath, curPath); err != nil {
+		t.Fatalf("Link(write-lock -> current): %v", err)
+	}
+	if _, err = reopened.YoungestRevision(ctx); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("YoungestRevision(hardlink -> write-lock without descriptor dirs) = %v, want ErrFSCorrupt", err)
+	}
+	assertChildRawFSetlkStillHeld(t, wlPath)
+}

@@ -119,6 +119,7 @@ type fileStamp struct {
 	info       os.FileInfo
 	exists     bool
 	viaSymlink bool
+	singleLink bool
 	modTime    int64
 	size       int64
 }
@@ -170,7 +171,13 @@ func statFileStamp(root *os.Root, rel string) (fileStamp, error) {
 		if !lstatInfo.Mode().IsRegular() {
 			return fileStamp{}, fmt.Errorf("stat %s: not a regular file", rel)
 		}
-		return fileStamp{info: lstatInfo, exists: true, modTime: lstatInfo.ModTime().UnixNano(), size: lstatInfo.Size()}, nil
+		return fileStamp{
+			info:       lstatInfo,
+			exists:     true,
+			singleLink: rootEntryHasSingleHardLinkPlatform(root, rel, lstatInfo),
+			modTime:    lstatInfo.ModTime().UnixNano(),
+			size:       lstatInfo.Size(),
+		}, nil
 	}
 	info, err := root.Stat(rel)
 	if errors.Is(err, os.ErrNotExist) {
@@ -189,7 +196,7 @@ func stampMayAliasDBLock(dbRoot *os.Root, s fileStamp) bool {
 	if !s.exists || s.info == nil {
 		return false
 	}
-	if !s.viaSymlink && hasSingleHardLinkPlatform(s.info) {
+	if !s.viaSymlink && (s.singleLink || hasSingleHardLinkPlatform(s.info)) {
 		return false
 	}
 	return aliasesDBLockFile(dbRoot, s.info)

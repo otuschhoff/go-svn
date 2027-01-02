@@ -66,19 +66,18 @@ func revFileCheckPlatform(dbDir, relKey string, entry *cachedRevFile) (bool, boo
 	if err != nil {
 		return false, false
 	}
-	aliased := aliasesDBLockFile(dbRoot, entry.info)
-	var (
-		diskInfo os.FileInfo
-		statErr  error
-	)
-	if !aliased {
-		diskInfo, statErr = lstatRegularRevInRoot(dbRoot, relKey)
-	}
-	_ = dbRoot.Close()
-	if aliased {
+	diskInfo, statErr := lstatRegularRevInRoot(dbRoot, relKey)
+	if !revFileMatchesDisk(entry, diskInfo, statErr) {
+		_ = dbRoot.Close()
 		return false, false
 	}
-	return revFileMatchesDisk(entry, diskInfo, statErr), false
+	singleLink := rootEntryHasSingleHardLinkPlatform(dbRoot, relKey, diskInfo)
+	aliased, aErr := aliasesDBLockWithErrOther(dbRoot, diskInfo, !singleLink)
+	_ = dbRoot.Close()
+	if aErr != nil || aliased {
+		return false, false
+	}
+	return true, false
 }
 
 func hasSingleHardLinkPlatform(_ os.FileInfo) bool {
@@ -180,7 +179,7 @@ func aliasesLegacyTxnLocksInRootOther(dbRoot *os.Root, info os.FileInfo) (bool, 
 	return false, nil
 }
 
-func aliasesDBLockWithErrOther(dbRoot *os.Root, info os.FileInfo) (bool, error) {
+func aliasesDBLockWithErrOther(dbRoot *os.Root, info os.FileInfo, includeTxnDirs bool) (bool, error) {
 	if info == nil {
 		return false, nil
 	}
@@ -205,6 +204,9 @@ func aliasesDBLockWithErrOther(dbRoot *os.Root, info os.FileInfo) (bool, error) 
 		if os.SameFile(info, lockInfo) {
 			return true, nil
 		}
+	}
+	if !includeTxnDirs {
+		return false, nil
 	}
 	if aliased, err := aliasesProtorevLocksInRootOther(dbRoot, info); aliased || err != nil {
 		return aliased, err
@@ -231,8 +233,8 @@ func retireRevFileHandlePlatform(_ string, _ string, _, _ uint64, f *os.File, _ 
 	return f.Close() //nolint:wrapcheck // caller wraps if needed
 }
 
-func checkRevAliasInDBRootOther(dbRoot *os.Root, info os.FileInfo, retries int) (bool, error) {
-	aliased, err := aliasesDBLockWithErrOther(dbRoot, info)
+func checkRevAliasInDBRootOther(dbRoot *os.Root, info os.FileInfo, includeTxnDirs bool, retries int) (bool, error) {
+	aliased, err := aliasesDBLockWithErrOther(dbRoot, info, includeTxnDirs)
 	if err != nil {
 		if shouldRetryConfinedOpen(err, retries) {
 			return true, nil
@@ -257,7 +259,8 @@ func verifyOpenedRevHandleOther(dbRoot *os.Root, f *os.File, lstatInfo os.FileIn
 		_ = f.Close()
 		return nil, false, corruptIndex("revision file is not a regular file")
 	}
-	if retry, aErr := checkRevAliasInDBRootOther(dbRoot, fInfo, retries); retry || aErr != nil {
+	postSingle := fileHandleHasSingleHardLinkPlatform(f)
+	if retry, aErr := checkRevAliasInDBRootOther(dbRoot, fInfo, !postSingle, retries); retry || aErr != nil {
 		_ = f.Close()
 		return nil, retry, aErr
 	}
@@ -283,7 +286,8 @@ func openRevisionPlatformOnce(dbDir, relPath string, retries int) (*os.File, uin
 		}
 		return nil, 0, 0, false, false, lErr
 	}
-	if retry, aErr := checkRevAliasInDBRootOther(dbRoot, lstatInfo, retries); retry || aErr != nil {
+	preSingle := rootEntryHasSingleHardLinkPlatform(dbRoot, relPath, lstatInfo)
+	if retry, aErr := checkRevAliasInDBRootOther(dbRoot, lstatInfo, !preSingle, retries); retry || aErr != nil {
 		return nil, 0, 0, false, retry, aErr
 	}
 	f, openErr := openNoFollowInRoot(dbRoot, relPath, os.O_RDONLY)
@@ -300,7 +304,27 @@ func openRevisionPlatformOnce(dbDir, relPath string, retries int) (*os.File, uin
 	return verified, 0, 0, false, retry, vErr
 }
 
-func aliasesMetadataLockOther(dbDir string, info os.FileInfo) (bool, error) {
+func resolvedInsideDBTxnDirs(dbDir, targetPath string) bool {
+	if dbDir == "" || targetPath == "" {
+		return false
+	}
+	dbReal := dbDir
+	if r, err := filepath.EvalSymlinks(dbDir); err == nil {
+		dbReal = r
+	}
+	targetReal := targetPath
+	if r, err := filepath.EvalSymlinks(targetPath); err == nil {
+		targetReal = r
+	}
+	rel, err := filepath.Rel(dbReal, targetReal)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	return strings.EqualFold(first, "txn-protorevs") || strings.EqualFold(first, "transactions")
+}
+
+func aliasesMetadataLockOther(dbDir string, info os.FileInfo, includeTxnDirs bool) (bool, error) {
 	if info == nil || dbDir == "" {
 		return false, nil
 	}
@@ -311,7 +335,7 @@ func aliasesMetadataLockOther(dbDir string, info os.FileInfo) (bool, error) {
 		}
 		return false, fmt.Errorf("open repository db root: %w", err)
 	}
-	aliased, aErr := aliasesDBLockWithErrOther(dbRoot, info)
+	aliased, aErr := aliasesDBLockWithErrOther(dbRoot, info, includeTxnDirs)
 	_ = dbRoot.Close()
 	return aliased, aErr
 }
@@ -320,6 +344,9 @@ func checkMetadataTargetBeforeOpenOther(dbDir, cleanName string) error {
 	resolved, evalErr := filepath.EvalSymlinks(cleanName)
 	if evalErr != nil {
 		return nil //nolint:nilerr // defer openMetadataOnce error classification
+	}
+	if resolvedInsideDBTxnDirs(dbDir, resolved) {
+		return errNotRegularMetadataFile
 	}
 	dirRoot, rootErr := os.OpenRoot(filepath.Dir(resolved))
 	if rootErr != nil {
@@ -333,7 +360,8 @@ func checkMetadataTargetBeforeOpenOther(dbDir, cleanName string) error {
 	if !info.Mode().IsRegular() {
 		return errNotRegularMetadataFile
 	}
-	aliased, aErr := aliasesMetadataLockOther(dbDir, info)
+	preSingle := pathHasSingleHardLinkPlatform(resolved)
+	aliased, aErr := aliasesMetadataLockOther(dbDir, info, !preSingle)
 	if aErr != nil {
 		return aErr
 	}
@@ -355,11 +383,16 @@ func openVerifiedMetadataPlatformOnce(dbDir, cleanName string, retries int) (*os
 		retry, finalErr := checkPlatformMetadataOpenError(cleanName, openErr, retries)
 		return nil, nil, nil, retry, finalErr
 	}
+	if resolvedInsideDBTxnDirs(dbDir, cleanName) {
+		_ = f.Close()
+		return nil, nil, nil, false, errNotRegularMetadataFile
+	}
+	postSingle := fileHandleHasSingleHardLinkPlatform(f)
 	info, statErr := statRegularMetadataHandle(f)
 	if statErr != nil {
 		return nil, nil, nil, false, statErr
 	}
-	aliased, aErr := aliasesMetadataLockOther(dbDir, info)
+	aliased, aErr := aliasesMetadataLockOther(dbDir, info, !postSingle)
 	if aErr != nil {
 		_ = f.Close()
 		if shouldRetryConfinedOpen(aErr, retries) {

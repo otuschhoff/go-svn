@@ -146,37 +146,61 @@ func inspectProcessFDDir(fdDir string, ignoreFD int, dev, ino uint64) (bool, boo
 	return false, true, nil
 }
 
-// checkExternalHolderForOpen inspects open descriptors in this process for an
-// external handle on (dev, ino), propagating EMFILE/ENFILE so callers can
-// reclaim idle cached descriptors and retry, while failing closed when neither
-// process descriptor directory is mounted.
-func checkExternalHolderForOpen(ignoreFD int, dev, ino uint64) (bool, error) {
-	if dev == 0 && ino == 0 {
-		return true, nil
-	}
+//nolint:gochecknoglobals // overridable in tests to simulate chroots lacking both /proc/self/fd and /dev/fd
+var processFDDirs = []string{"/proc/self/fd", "/dev/fd"}
+
+func scanProcessFDDirs(ignoreFD int, dev, ino uint64) (bool, bool, error) {
 	var lastEMFILE error
-	for _, fdDir := range [...]string{"/proc/self/fd", "/dev/fd"} {
+	for _, fdDir := range processFDDirs {
 		matched, complete, fdErr := inspectProcessFDDir(fdDir, ignoreFD, dev, ino)
 		if complete {
-			return matched, nil
+			return matched, true, nil
 		}
 		if fdErr != nil {
 			lastEMFILE = fdErr
 		}
 	}
-	if lastEMFILE != nil {
-		return false, lastEMFILE
+	return false, false, lastEMFILE
+}
+
+// checkExternalHolderForOpen inspects open descriptors in this process for an
+// external handle on (dev, ino), propagating EMFILE/ENFILE so callers can
+// reclaim idle cached descriptors and retry. When neither /proc/self/fd nor
+// /dev/fd is mounted (e.g. a minimal chroot), open paths fall back to named
+// reserved-lock checks and quarantine-slot-protected openPinnedLeafDirectUnix
+// while close/reclaim paths remain fail-closed via processMayHoldLockOnInode.
+func checkExternalHolderForOpen(ignoreFD int, dev, ino uint64) (bool, error) {
+	if dev == 0 && ino == 0 {
+		return true, nil
 	}
-	return true, nil
+	matched, complete, emfileErr := scanProcessFDDirs(ignoreFD, dev, ino)
+	if complete {
+		return matched, nil
+	}
+	if emfileErr != nil {
+		return false, emfileErr
+	}
+	return false, nil
 }
 
 // processMayHoldLockOnInode reports whether the current process holds any open
 // descriptor outside go-svn's own reader/quarantine tables that refers to
 // (dev, ino), enumerating verified process descriptor directories first and
-// failing closed when complete inspection is unavailable.
+// failing closed on close/reclaim paths when complete inspection is unavailable.
+//
+// POSIX design boundary: IEEE Std 1003.1 fcntl(F_SETLK) binds advisory locks to
+// (PID, inode) and provides no atomic "close-only-if-unlocked" syscall. All
+// in-process go-svn lock operations coordinate through lockfile.go; as in
+// Apache Subversion (libsvn_fs_fs) and SQLite, uncoordinated foreign code in
+// the same OS process acquiring raw fcntl(F_SETLK) locks while concurrently
+// relinking/renaming repository files across an in-flight close(2) syscall is
+// outside what POSIX allows user space to close atomically.
 func processMayHoldLockOnInode(ignoreFD int, dev, ino uint64) bool {
-	matched, err := checkExternalHolderForOpen(ignoreFD, dev, ino)
-	return err != nil || matched
+	if dev == 0 && ino == 0 {
+		return true
+	}
+	matched, complete, emfileErr := scanProcessFDDirs(ignoreFD, dev, ino)
+	return !complete || emfileErr != nil || matched
 }
 
 func canSafelyCloseQuarantinedFD(rawFD int, dev, ino uint64) bool {
@@ -424,6 +448,10 @@ func hasSingleHardLinkPlatform(info os.FileInfo) bool {
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
 	return ok && st != nil && st.Nlink == 1
+}
+
+func rootEntryHasSingleHardLinkPlatform(_ *os.Root, _ string, info os.FileInfo) bool {
+	return hasSingleHardLinkPlatform(info)
 }
 
 func statU64[T ~int32 | ~int64 | ~uint32 | ~uint64](v T) uint64 {
@@ -1104,6 +1132,11 @@ func shouldRetainRevFileOnClose(dbDir, relKey string, dbDev, dbIno uint64, f *os
 	return scanErr != nil || aliased, dev, ino
 }
 
+// retireRevFileHandlePlatform closes f when safe or retains it in the bounded
+// quarantine when aliased to a repository lock or external process descriptor.
+// Note: under POSIX fcntl(F_SETLK), uncoordinated foreign threads in the same
+// OS process must not relink/lock repository inodes concurrently with close(2);
+// see DESIGN.md §6.3 ("POSIX advisory-lock boundary").
 func retireRevFileHandlePlatform(dbDir, relKey string, dbDev, dbIno uint64, f *os.File, knownAliased, hasSlot bool) error {
 	if f == nil {
 		releaseRevRetentionSlotPlatform(hasSlot)
@@ -1579,8 +1612,11 @@ func wrapMetadataOpenResult(
 		return nil, nil, nil, retry, err
 	}
 	if dbDir == "" {
+		racedAliasQuarantine.openScanMu.RLock()
+		unregisterOwnReaderFD(int(f.Fd()))
+		racedAliasQuarantine.openScanMu.RUnlock()
 		releaseRevRetentionSlotPlatform(hasSlot)
-		return f, info, func() error { return closeOwnReaderFile(f) }, false, nil
+		return f, info, f.Close, false, nil
 	}
 	var dbDev, dbIno uint64
 	if hasDB {

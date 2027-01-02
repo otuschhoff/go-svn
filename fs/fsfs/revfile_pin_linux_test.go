@@ -17,8 +17,16 @@ func TestLinuxProcFSUnavailableFallbackReadsAndPreservesFSetlk(t *testing.T) {
 	ctx := t.Context()
 
 	origPrefix := procSelfFDPrefix
+	origFDDirs := processFDDirs
 	procSelfFDPrefix = filepath.Join(t.TempDir(), "missing-proc", "self", "fd") + "/"
-	defer func() { procSelfFDPrefix = origPrefix }()
+	processFDDirs = []string{
+		filepath.Join(t.TempDir(), "missing-proc", "self", "fd"),
+		filepath.Join(t.TempDir(), "missing-dev", "fd"),
+	}
+	defer func() {
+		procSelfFDPrefix = origPrefix
+		processFDDirs = origFDDirs
+	}()
 
 	repoDir := filepath.Join(t.TempDir(), "linux-no-procfs")
 	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
