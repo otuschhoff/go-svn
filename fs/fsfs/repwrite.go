@@ -203,6 +203,20 @@ func (r *repSourceTap) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func writeExactBytes(out io.Writer, data []byte) error {
+	nw, err := out.Write(data)
+	if nw < 0 || nw > len(data) {
+		return errInvalidWriterCount
+	}
+	if err != nil {
+		return err
+	}
+	if nw != len(data) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
 // libsvn_fs_fs/transaction.c: txdelta_to_svndiff, rep_write_get_baton,
 // rep_write_contents_close and write_container_delta_rep.
 func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64, src io.Reader, out io.Writer) (*Representation, error) {
@@ -218,7 +232,7 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 		}
 	}
 	var headerBuf [64]byte
-	if _, err = out.Write(formatRepHeader(headerBuf[:0], plain, base)); err != nil {
+	if err = writeExactBytes(out, formatRepHeader(headerBuf[:0], plain, base)); err != nil {
 		return nil, err
 	}
 	// Apache Subversion 1.15.0 libsvn_fs_fs/transaction.c:digests_final omits
@@ -242,7 +256,7 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 	if err != nil {
 		return nil, err
 	}
-	if _, err = io.WriteString(out, repTrailer); err != nil {
+	if err = writeExactBytes(out, []byte(repTrailer)); err != nil {
 		return nil, err
 	}
 	rep := &Representation{Revision: svn.InvalidRevnum, Length: payloadBytes, ExpandedSize: expandedSize, MD5: digest}
@@ -372,7 +386,7 @@ func (t *Transaction) appendText(ctx context.Context, node *txnNode, src io.Read
 			err = errors.Join(err, fmt.Errorf("close protorev: %w", closeErr))
 		}
 	}()
-	if err = t.prepareProto(f, info.Size()); err != nil {
+	if err = t.prepareProtoWithCtx(ctx.Done(), ctx.Err, f, info.Size()); err != nil {
 		return err
 	}
 	start := t.protoSize
@@ -423,6 +437,9 @@ func (t *Transaction) writeText(ctx context.Context, f *os.File, node *txnNode, 
 func (t *Transaction) recordText(f *os.File, node *txnNode, fresh repCandidate) error {
 	fresh.rep.Item = fresh.offset
 	if t.filesystem.format.Addressing == AddressingLogical {
+		if int64(len(t.entries)) > math.MaxInt64-protoFirstDynamicItem {
+			return svn.NewError(svn.ErrFSCorrupt, "protorev item index overflow")
+		}
 		fresh.rep.Item = int64(len(t.entries)) + protoFirstDynamicItem
 		size := fresh.end - fresh.offset
 		checksum, err := fnv1a32x4Reader(f, fresh.offset, size)
@@ -448,7 +465,11 @@ func (t *Transaction) recordText(f *os.File, node *txnNode, fresh repCandidate) 
 }
 
 func (t *Transaction) openProtorevHeaderAt(offset, end int64, rep *Representation) (representationHeader, error) {
-	f, err := t.openProtorevReadOnly()
+	return t.openProtorevHeaderAtWithCtx(nil, nil, offset, end, rep)
+}
+
+func (t *Transaction) openProtorevHeaderAtWithCtx(done <-chan struct{}, ctxErr func() error, offset, end int64, rep *Representation) (representationHeader, error) {
+	f, err := t.openProtorevReadOnlyWithCtx(done, ctxErr)
 	if err != nil {
 		return representationHeader{}, err
 	}
@@ -471,7 +492,7 @@ func (t *Transaction) fileContents(ctx context.Context, node *txnNode, w io.Writ
 	if node.text.Revision.IsValid() {
 		return t.filesystem.writeRepresentation(ctx, node.text, w)
 	}
-	h, err := t.openProtorevHeaderAt(node.offset, t.protoSize, node.text)
+	h, err := t.openProtorevHeaderAtWithCtx(ctx.Done(), ctx.Err, node.offset, t.protoSize, node.text)
 	if err != nil {
 		return err
 	}

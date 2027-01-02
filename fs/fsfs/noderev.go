@@ -278,6 +278,9 @@ func (node *NodeRevision) readCopyAndMergeinfo(fields *nodeRevFields, mutable bo
 		if err != nil {
 			return err
 		}
+		if !mutable && (!node.CopyFromRev.IsValid() || node.CopyFromRev >= node.ID.Revision) {
+			return invalidField(svn.ErrFSCorrupt, "copy source", string(fields.copyfrom))
+		}
 	}
 	if fields.seenMask&nrSeenMinfoCnt != 0 {
 		var ok bool

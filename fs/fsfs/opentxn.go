@@ -150,16 +150,13 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 		return nil, svn.NewError(svn.ErrFSNoSuchTransaction, fmt.Sprintf("No such transaction '%s'", name))
 	}
 	if err != nil {
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("inspect transaction directory: %w", err)
 	}
-	if f.format.Number < legacyTxnFormatCutoff {
-		t.legacyChanges, err = t.statDBRelative(t.txnFileRelative("changes"))
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, svn.NewError(svn.ErrFSNoSuchTransaction, fmt.Sprintf("No such transaction '%s'", name))
-		}
-		if err != nil {
-			return nil, fmt.Errorf("identify legacy transaction changes: %w", err)
-		}
+	if err = t.statLegacyTxnChangesIfNeeded(name); err != nil {
+		return nil, err
 	}
 	err = t.withLock(ctx, func() error { return t.load(ctx) })
 	if err != nil {
@@ -168,23 +165,58 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 	return t, nil
 }
 
+func (t *Transaction) statLegacyTxnChangesIfNeeded(name string) error {
+	if t.filesystem.format.Number >= legacyTxnFormatCutoff {
+		return nil
+	}
+	info, err := t.statDBRelative(t.txnFileRelative("changes"))
+	if errors.Is(err, os.ErrNotExist) {
+		return svn.NewError(svn.ErrFSNoSuchTransaction, fmt.Sprintf("No such transaction '%s'", name))
+	}
+	if errors.Is(err, svn.ErrFSCorrupt) {
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("identify legacy transaction changes: %w", err)
+	}
+	t.legacyChanges = info
+	return nil
+}
+
 // statDBRelative and openDBRelative confine transaction and protorev
 // inspection/opens under os.OpenRoot(<repo>/db) with openRevFileFlags
 // (O_NONBLOCK on Unix so FIFOs cannot stall callers) and bounded Windows
 // sharing-violation retries, closing the root handle immediately so Windows
 // directory removals are never blocked while still allowing <repo> and
 // <repo>/db themselves to be symlinks.
+func lstatNoFollowDBRelative(dbRoot *os.Root, rel string) (os.FileInfo, error) {
+	for dir := filepath.Dir(rel); dir != "." && dir != ""; dir = filepath.Dir(dir) {
+		dInfo, dErr := dbRoot.Lstat(dir)
+		if dErr != nil {
+			return nil, fmt.Errorf("stat %q in repository db: %w", rel, dErr)
+		}
+		if dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
+			return nil, svn.NewError(svn.ErrFSCorrupt, "transaction path "+rel+" has non-directory ancestor")
+		}
+	}
+	info, statErr := dbRoot.Lstat(rel)
+	if statErr != nil {
+		return nil, fmt.Errorf("stat %q in repository db: %w", rel, statErr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "transaction path "+rel+" is a symlink")
+	}
+	return info, nil
+}
+
 func (t *Transaction) statDBRelative(rel string) (os.FileInfo, error) {
 	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
 	if err != nil {
 		return nil, fmt.Errorf("open repository db root: %w", err)
 	}
-	info, statErr := dbRoot.Stat(rel)
+	info, statErr := lstatNoFollowDBRelative(dbRoot, rel)
 	_ = dbRoot.Close()
-	if statErr != nil {
-		return nil, fmt.Errorf("stat %q in repository db: %w", rel, statErr)
-	}
-	return info, nil
+	return info, statErr
 }
 
 func (t *Transaction) openDBRelativeWithCtx(done <-chan struct{}, ctxErr func() error, rel string) (*os.File, error) {
@@ -246,6 +278,9 @@ func (t *Transaction) statChanges() (os.FileInfo, error) {
 		return nil, svn.ErrFSNoSuchTransaction
 	}
 	if err != nil {
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("stat transaction changes: %w", err)
 	}
 	return info, nil
@@ -260,6 +295,51 @@ func (t *Transaction) checkFresh() error {
 		return svn.NewError(svn.ErrFSTxnOutOfDate, svn.ErrFSTxnOutOfDate.DefaultMessage()+": reopen transaction "+t.name)
 	}
 	return nil
+}
+
+func parseBase36SeqMaxExclusive(field []byte) (int64, bool) {
+	if len(field) == 0 {
+		return 0, false
+	}
+	const maxSeq = uint64(math.MaxInt64 - 1)
+	var n uint64
+	for _, b := range field {
+		var digit uint64
+		switch {
+		case b >= '0' && b <= '9':
+			digit = uint64(b - '0')
+		case b >= 'a' && b <= 'z':
+			digit = uint64(b-'a') + 10
+		default:
+			return 0, false
+		}
+		if n > (maxSeq-digit)/txnSequenceBase {
+			return 0, false
+		}
+		n = n*txnSequenceBase + digit
+	}
+	return int64(n), true
+}
+
+// parseNextIDsBytes parses "<node_id> <copy_id>\n" (with an optional trailing
+// NUL byte written by Subversion's svn_fs_fs__write_next_ids) in 0 heap
+// allocations, matching Apache Subversion 1.15.0 libsvn_fs_fs/transaction.c:read_next_ids.
+func parseNextIDsBytes(data []byte) (int64, int64, error) {
+	trimmed := bytes.TrimSuffix(data, []byte{0})
+	line, ok := bytes.CutSuffix(trimmed, []byte{'\n'})
+	if !ok || bytes.IndexByte(line, 0) >= 0 || bytes.IndexByte(line, '\n') >= 0 {
+		return 0, 0, svn.ErrFSCorrupt
+	}
+	nodeBytes, copyBytes, ok := bytes.Cut(line, []byte{' '})
+	if !ok {
+		return 0, 0, svn.ErrFSCorrupt
+	}
+	nextNode, nodeOK := parseBase36SeqMaxExclusive(nodeBytes)
+	nextCopy, copyOK := parseBase36SeqMaxExclusive(copyBytes)
+	if !nodeOK || !copyOK {
+		return 0, 0, svn.ErrFSCorrupt
+	}
+	return nextNode, nextCopy, nil
 }
 
 func (t *Transaction) load(ctx context.Context) error {
@@ -280,18 +360,8 @@ func (t *Transaction) load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ids := strings.Fields(strings.TrimSuffix(string(data), "\x00"))
-	if len(ids) != 2 {
-		return svn.ErrFSCorrupt
-	}
-	for i, num := range [...]*int64{&t.nextNode, &t.nextCopy} {
-		if !isLowerBase36(ids[i]) {
-			return svn.ErrFSCorrupt
-		}
-		*num, err = strconv.ParseInt(ids[i], txnSequenceBase, 64)
-		if err != nil || *num < 0 || *num == math.MaxInt64 {
-			return svn.ErrFSCorrupt
-		}
+	if t.nextNode, t.nextCopy, err = parseNextIDsBytes(data); err != nil {
+		return err
 	}
 	t.persistedNextNode = t.nextNode
 	t.persistedNextCopy = t.nextCopy
@@ -319,10 +389,6 @@ func (t *Transaction) load(ctx context.Context) error {
 	state := &txnRestoreState{seen: seen, protoFile: protoFile}
 	t.root.node, err = t.restoreNode(ctx, base, "/", "/", root, state, 0)
 	return err
-}
-
-func (t *Transaction) openProtorevReadOnly() (*os.File, error) {
-	return t.openProtorevReadOnlyWithCtx(nil, nil)
 }
 
 func (t *Transaction) openProtorevReadOnlyWithCtx(done <-chan struct{}, ctxErr func() error) (*os.File, error) {
@@ -670,13 +736,12 @@ func (t *Transaction) readChildren(done <-chan struct{}, ctxErr func() error, n 
 
 // index.c:746,1836; transaction.c:1787-1839. Proto indexes contain fixed
 // width records, not the packed varints of a committed revision.
-func (t *Transaction) loadIndexes() error {
-	return t.loadIndexesWithCtx(nil, nil)
-}
-
 func (t *Transaction) loadIndexesWithCtx(done <-chan struct{}, ctxErr func() error) error {
 	info, err := t.statDBRelative(t.protoRelative())
 	if err != nil {
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return err
+		}
 		return fmt.Errorf("stat transaction protorevision: %w", err)
 	}
 	if !info.Mode().IsRegular() {
@@ -704,10 +769,7 @@ func (t *Transaction) loadIndexesWithCtx(done <-chan struct{}, ctxErr func() err
 	}
 	next, err := parseLeadingInt64(rawItemIdx)
 	if err != nil {
-		if errors.Is(err, errEmptyFile) {
-			return err
-		}
-		return fmt.Errorf("parse number in %s: %w", t.txnFileRelative(txnItemIdxFile), err)
+		return svn.Wrap(svn.ErrFSCorrupt, "invalid transaction item index", err)
 	}
 	if len(l)%protoL2PEntrySize != 0 || next != protoFirstDynamicItem+int64(len(l)/protoL2PEntrySize) {
 		return svn.ErrFSCorrupt
@@ -765,6 +827,10 @@ func (t *Transaction) decodeProtoIndexes(p, l []byte) error {
 // transaction.c:371-414: trim an interrupted, unindexed append only on
 // acquiring a writable protorev. Recheck the index under the writer lock.
 func (t *Transaction) prepareProto(file *os.File, actual int64) error {
+	return t.prepareProtoWithCtx(nil, nil, file, actual)
+}
+
+func (t *Transaction) prepareProtoWithCtx(done <-chan struct{}, ctxErr func() error, file *os.File, actual int64) error {
 	if actual == t.protoSize {
 		return nil
 	}
@@ -772,7 +838,7 @@ func (t *Transaction) prepareProto(file *os.File, actual int64) error {
 		return svn.ErrFSIndexInconsistent
 	}
 	current := Transaction{filesystem: t.filesystem, name: t.name}
-	if err := current.loadIndexes(); err != nil {
+	if err := current.loadIndexesWithCtx(done, ctxErr); err != nil {
 		return err
 	}
 	if current.protoSize != t.protoSize {

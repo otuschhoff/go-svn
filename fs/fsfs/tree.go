@@ -811,7 +811,7 @@ func writeNodeOriginAtomicInRoot(dbRoot *os.Root, originsName, relShard string, 
 		return fmt.Errorf("encode node-origins %s: %w", relShard, err)
 	}
 	mode := os.FileMode(txnHashFileMode)
-	if curInfo, statErr := dbRoot.Stat("current"); statErr == nil {
+	if curInfo, statErr := dbRoot.Lstat("current"); statErr == nil && curInfo.Mode()&os.ModeSymlink == 0 && curInfo.Mode().IsRegular() {
 		mode = curInfo.Mode().Perm()
 	}
 	if dstInfo, statErr := dbRoot.Lstat(relShard); statErr == nil {
@@ -1901,9 +1901,9 @@ func directoryValues(values svn.Props, txn string) (map[string]directoryEntry, e
 			err error
 		)
 		if txn == "" {
-			id, err = parseIDBytes(idBytes)
+			id, err = parseDiskIDBytes(idBytes)
 			if err != nil {
-				return nil, invalidField(svn.ErrFSCorrupt, "directory entry ID", string(idBytes))
+				return nil, err
 			}
 		} else {
 			id, err = parseNodeID(string(idBytes), txn)
