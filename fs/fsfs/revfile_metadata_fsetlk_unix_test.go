@@ -452,7 +452,7 @@ func TestStalePreStatPinningAndQuarantinePreservesFSetlk(t *testing.T) {
 
 	type leafOpener struct {
 		name string
-		fn   func(int, string, string, *unix.Stat_t, *reservedInodeSet, bool, func() bool, *bool) (*os.File, os.FileInfo, error)
+		fn   func(int, string, string, *unix.Stat_t, *reservedInodeSet, bool, func(*unix.Stat_t) error, *bool) (*os.File, os.FileInfo, error)
 	}
 	openers := []leafOpener{
 		{name: "pinnedReadOnly", fn: openPinnedLeafReadOnly},
@@ -1268,4 +1268,193 @@ func TestValidationFailureMetadataMidReadAndLookupLinkGrowthPreserveFSetlk(t *te
 	}
 	runtime.GC()
 	assertChildRawFSetlkStillHeld(t, packLockPath)
+}
+
+func TestConstantNlinkSwapTxnRenameSymlinkLocksAndCacheRace(t *testing.T) {
+	// Not parallel: exercises racedAliasQuarantine parked FDs.
+	ctx := t.Context()
+	racedAliasQuarantine.mu.Lock()
+	origParkedLen := len(racedAliasQuarantine.parked)
+	origParkedFilesLen := len(racedAliasQuarantine.parkedFiles)
+	racedAliasQuarantine.mu.Unlock()
+
+	tmpDir := t.TempDir()
+	repoDir := filepath.Join(tmpDir, "const-nlink-and-rename")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	var dbStat unix.Stat_t
+	if err = unix.Stat(dbDir, &dbStat); err != nil {
+		t.Fatalf("Stat(db): %v", err)
+	}
+
+	t.Cleanup(func() {
+		racedAliasQuarantine.mu.Lock()
+		extraFDs := append([]int(nil), racedAliasQuarantine.parked[origParkedLen:]...)
+		racedAliasQuarantine.parked = racedAliasQuarantine.parked[:origParkedLen]
+		extraFiles := append([]*os.File(nil), racedAliasQuarantine.parkedFiles[origParkedFilesLen:]...)
+		racedAliasQuarantine.parkedFiles = racedAliasQuarantine.parkedFiles[:origParkedFilesLen]
+		racedAliasQuarantine.mu.Unlock()
+		for _, fd := range extraFDs {
+			_ = unix.Close(fd)
+		}
+		for _, pf := range extraFiles {
+			_ = pf.Close()
+		}
+	})
+
+	// 1. Same-inode swap keeping Nlink == 2 unchanged (remove second link, hard-link
+	// write-lock, lock before post-pin check) is rejected via post-pin re-scan.
+	r0Path := filepath.Join(dbDir, "revs", "0", "0")
+	_ = os.Chmod(r0Path, 0o600)
+	spareLink := filepath.Join(tmpDir, "r0-second-link")
+	if err = os.Link(r0Path, spareLink); err != nil {
+		t.Fatalf("Link(r0 -> spareLink): %v", err)
+	}
+	var preStTwo unix.Stat_t
+	if err = unix.Stat(r0Path, &preStTwo); err != nil || preStTwo.Nlink != 2 {
+		t.Fatalf("Stat(r0 two-link) = (Nlink=%d, err=%v), want 2", preStTwo.Nlink, err)
+	}
+	// Swap second link from spareLink to write-lock (Nlink stays 2, Dev/Ino unchanged!).
+	_ = os.Remove(spareLink)
+	wlPath := filepath.Join(dbDir, "write-lock")
+	_ = os.Remove(wlPath)
+	if err = os.Link(r0Path, wlPath); err != nil {
+		t.Fatalf("Link(r0 -> write-lock): %v", err)
+	}
+	wlF, err := os.OpenFile(wlPath, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(write-lock): %v", err)
+	}
+	defer func() { _ = wlF.Close() }()
+	if err = tryRawRevMetaFSetlk(wlF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(write-lock): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(wlF)
+
+	var staleEmpty reservedInodeSet
+	verifyRev := func(postSt *unix.Stat_t) error {
+		return verifyPinnedRevisionInDB(dbDir, dbDir, filepath.Join("revs", "0", "0"), &dbStat, &preStTwo, postSt)
+	}
+	shardFD1, err := openDirSearchUnix(filepath.Join(dbDir, "revs", "0"))
+	if err != nil {
+		t.Fatalf("openDirSearchUnix(shard): %v", err)
+	}
+	if _, _, oErr := openPinnedLeafReadOnly(shardFD1, "0", r0Path, &preStTwo, &staleEmpty, false, verifyRev, nil); !errors.Is(oErr, errNotRegularMetadataFile) {
+		t.Fatalf("openPinnedLeafReadOnly(constant Nlink==2 swap) = %v, want errNotRegularMetadataFile", oErr)
+	}
+	shardFD2, err := openDirSearchUnix(filepath.Join(dbDir, "revs", "0"))
+	if err != nil {
+		t.Fatalf("openDirSearchUnix(shard): %v", err)
+	}
+	if _, _, oErr := openPinnedLeafDirectUnix(shardFD2, "0", r0Path, &preStTwo, &staleEmpty, false, verifyRev, nil); !errors.Is(oErr, errNotRegularMetadataFile) {
+		t.Fatalf("openPinnedLeafDirectUnix(constant Nlink==2 swap) = %v, want errNotRegularMetadataFile", oErr)
+	}
+	assertChildRawFSetlkStillHeld(t, wlPath)
+
+	// 2. Concurrent rename moving a single-link txn-protorevs/*.rev-lock onto
+	// db/current after preSt (preSt.Nlink == 1 -> postSt.Nlink == 1) is rejected
+	// because openVerifiedMetadataPlatformOnce pre-scanned txn locks into reserved.
+	curPath := filepath.Join(dbDir, "current")
+	var preStCur unix.Stat_t
+	if err = unix.Stat(curPath, &preStCur); err != nil {
+		t.Fatalf("Stat(current): %v", err)
+	}
+	txnLock := filepath.Join(dbDir, "txn-protorevs", "7-7.rev-lock")
+	txnF, err := os.OpenFile(txnLock, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(7-7.rev-lock): %v", err)
+	}
+	defer func() { _ = txnF.Close() }()
+	if err = tryRawRevMetaFSetlk(txnF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(7-7.rev-lock): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(txnF)
+
+	var preScanReserved reservedInodeSet
+	if err = scanTxnLocksIntoReserved(dbDir, &dbStat, &preScanReserved); err != nil {
+		t.Fatalf("scanTxnLocksIntoReserved: %v", err)
+	}
+	if err = os.Rename(txnLock, curPath); err != nil {
+		t.Fatalf("Rename(7-7.rev-lock -> current): %v", err)
+	}
+	pinCtx := metadataDBPinContext{dbDir: dbDir, dbRealDir: dbDir, hasDB: true, dbStat: dbStat}
+	verifyMeta := func(postSt *unix.Stat_t) error {
+		return pinCtx.verifyAfterPin(curPath, false, &preStCur, postSt)
+	}
+	pFD1, err := openDirSearchUnix(dbDir)
+	if err != nil {
+		t.Fatalf("openDirSearchUnix: %v", err)
+	}
+	if _, _, mErr := openPinnedLeafReadOnly(pFD1, "current", curPath, &preStCur, &preScanReserved, true, verifyMeta, nil); !errors.Is(mErr, errNotRegularMetadataFile) {
+		t.Fatalf("openPinnedLeafReadOnly(renamed txn lock) = %v, want errNotRegularMetadataFile", mErr)
+	}
+	pFD2, err := openDirSearchUnix(dbDir)
+	if err != nil {
+		t.Fatalf("openDirSearchUnix: %v", err)
+	}
+	if _, _, mErr := openPinnedLeafDirectUnix(pFD2, "current", curPath, &preStCur, &preScanReserved, true, verifyMeta, nil); !errors.Is(mErr, errNotRegularMetadataFile) {
+		t.Fatalf("openPinnedLeafDirectUnix(renamed txn lock) = %v, want errNotRegularMetadataFile", mErr)
+	}
+	assertChildRawFSetlkStillHeld(t, curPath)
+
+	// 3. Symlinked db/locks directory fails closed during reserved-inode scan.
+	realLocks := filepath.Join(tmpDir, "real-locks")
+	if err = os.MkdirAll(realLocks, 0o700); err != nil {
+		t.Fatalf("MkdirAll(real-locks): %v", err)
+	}
+	locksDir := filepath.Join(dbDir, "locks")
+	_ = os.RemoveAll(locksDir)
+	if err = os.Symlink(realLocks, locksDir); err != nil {
+		t.Fatalf("Symlink(db/locks -> real-locks): %v", err)
+	}
+	if _, err = fsys.YoungestRevision(ctx); err == nil {
+		t.Fatal("YoungestRevision with symlinked db/locks succeeded, want fail-closed error")
+	}
+
+	// 4. revFileCache.get preserves a newer entry e2 if candidate e1 was replaced
+	// concurrently while c.mu was unlocked.
+	cleanRepo := filepath.Join(tmpDir, "cache-race-repo")
+	cFS, err := Create(ctx, cleanRepo, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(cleanRepo): %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, cFS) })
+	cleanDB := filepath.Join(cleanRepo, "db")
+	cleanR0 := filepath.Join(cleanDB, "revs", "0", "0")
+	f2, err := os.Open(cleanR0) //nolint:gosec // test file
+	if err != nil {
+		t.Fatalf("Open(cleanR0): %v", err)
+	}
+	info2, err := f2.Stat()
+	if err != nil {
+		_ = f2.Close()
+		t.Fatalf("Stat(f2): %v", err)
+	}
+	var cleanDBStat unix.Stat_t
+	if err = unix.Stat(cleanDB, &cleanDBStat); err != nil {
+		_ = f2.Close()
+		t.Fatalf("Stat(cleanDB): %v", err)
+	}
+	var cache revFileCache
+	e2 := cache.put(&cachedRevFile{
+		dbDir: cleanDB,
+		dbDev: statU64(cleanDBStat.Dev),
+		dbIno: statU64(cleanDBStat.Ino),
+		key:   filepath.Join("revs", "0", "0"),
+		file:  f2,
+		info:  info2,
+		size:  info2.Size(),
+	})
+	_ = cache.release(e2)
+	got := cache.get(cleanDB, filepath.Join("revs", "0", "0"))
+	if got != e2 {
+		t.Fatalf("cache.get = %v, want %v", got, e2)
+	}
+	_ = cache.release(got)
+	cache.closeAll()
 }

@@ -38,7 +38,7 @@ func openPinnedLeafReadOnly(
 	preSt *unix.Stat_t,
 	reserved *reservedInodeSet,
 	allowSingleLinkReplace bool,
-	verifyAfterPin func() bool,
+	verifyAfterPin func(*unix.Stat_t) error,
 	hasSlot *bool,
 ) (*os.File, os.FileInfo, error) {
 	if !validSingleSegmentName(base) {
@@ -64,9 +64,11 @@ func openPinnedLeafReadOnly(
 		_ = unix.Close(pathFD)
 		return nil, nil, errNotRegularMetadataFile
 	}
-	if verifyAfterPin != nil && !verifyAfterPin() {
-		_ = unix.Close(pathFD)
-		return nil, nil, errDBRootSwitched
+	if verifyAfterPin != nil {
+		if vErr := verifyAfterPin(&postSt); vErr != nil {
+			_ = unix.Close(pathFD)
+			return nil, nil, vErr
+		}
 	}
 	procPath := procSelfFDPrefix + strconv.Itoa(pathFD)
 	readFD, rErr := waitOpenEINTR(func() (int, error) {

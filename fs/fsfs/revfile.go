@@ -72,65 +72,64 @@ func revFileMatchesDisk(entry *cachedRevFile, diskInfo os.FileInfo, statErr erro
 		entry.size == diskInfo.Size() && entry.info.ModTime().Equal(diskInfo.ModTime())
 }
 
-func (c *revFileCache) hasKey(key string) bool {
+func (c *revFileCache) findKey(key string) *cachedRevFile {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, e := range c.entries {
 		if e.key == key {
-			return true
+			return e
 		}
 	}
-	return false
+	return nil
 }
 
-func (c *revFileCache) get(dbDir, key string) *cachedRevFile {
-	// Skip filesystem revalidation completely on cache misses.
-	if !c.hasKey(key) {
-		return nil
-	}
-	var candidate *cachedRevFile
+func (c *revFileCache) applyRevalidation(key string, candidate *cachedRevFile, stillMatches, aliased bool) (*cachedRevFile, *cachedRevFile, bool) {
 	c.mu.Lock()
-	for _, e := range c.entries {
-		if e.key == key {
-			candidate = e
-			break
-		}
-	}
-	c.mu.Unlock()
-	if candidate == nil {
-		return nil
-	}
-	stillMatches, aliased := revFileCheckPlatform(dbDir, key, candidate)
-	var stale *cachedRevFile
-	c.mu.Lock()
+	defer c.mu.Unlock()
 	for i, e := range c.entries {
 		if e.key != key {
 			continue
 		}
-		if e == candidate && aliased {
+		if e != candidate {
+			return nil, nil, true
+		}
+		if aliased {
 			e.aliased = true
 		}
-		if e != candidate || !stillMatches || aliased {
+		if !stillMatches || aliased {
 			copy(c.entries[i:], c.entries[i+1:])
 			c.entries[len(c.entries)-1] = nil
 			c.entries = c.entries[:len(c.entries)-1]
 			e.closed = true
 			if e.refs == 0 {
-				stale = e
+				return nil, e, false
 			}
-			break
+			return nil, nil, false
 		}
 		if i > 0 {
 			copy(c.entries[1:i+1], c.entries[:i])
 			c.entries[0] = e
 		}
 		e.refs++
-		c.mu.Unlock()
-		return e
+		return e, nil, false
 	}
-	c.mu.Unlock()
-	if stale != nil {
-		_ = retireRevFileHandlePlatform(stale.dbDir, stale.key, stale.dbDev, stale.dbIno, stale.file, stale.aliased, stale.hasSlot)
+	return nil, nil, false
+}
+
+func (c *revFileCache) get(dbDir, key string) *cachedRevFile {
+	for range 2 {
+		candidate := c.findKey(key)
+		if candidate == nil {
+			return nil
+		}
+		stillMatches, aliased := revFileCheckPlatform(dbDir, key, candidate)
+		hit, stale, replaced := c.applyRevalidation(key, candidate, stillMatches, aliased)
+		if stale != nil {
+			_ = retireRevFileHandlePlatform(stale.dbDir, stale.key, stale.dbDev, stale.dbIno, stale.file, stale.aliased, stale.hasSlot)
+		}
+		if hit != nil || !replaced {
+			return hit
+		}
 	}
 	return nil
 }

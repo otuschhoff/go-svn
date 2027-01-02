@@ -85,21 +85,30 @@ func hasSingleHardLinkPlatform(_ os.FileInfo) bool {
 	return false
 }
 
-func openPinnedSubRootOther(root *os.Root, relDir string) (*os.Root, bool) {
+func openPinnedSubRootOther(root *os.Root, relDir string) (*os.Root, bool, error) {
 	dInfo, err := root.Lstat(relDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
 	if err != nil || dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
-		return nil, false
+		return nil, false, errNotRegularMetadataFile
 	}
 	subRoot, err := root.OpenRoot(relDir)
-	if err != nil {
-		return nil, false
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
 	}
-	return subRoot, true
+	if err != nil {
+		return nil, false, err //nolint:wrapcheck // caller treats any error as fail-closed
+	}
+	return subRoot, true, nil
 }
 
 func aliasesProtorevLocksInRootOther(dbRoot *os.Root, info os.FileInfo) bool {
-	protoRoot, ok := openPinnedSubRootOther(dbRoot, "txn-protorevs")
-	if !ok {
+	protoRoot, present, pErr := openPinnedSubRootOther(dbRoot, "txn-protorevs")
+	if pErr != nil {
+		return true
+	}
+	if !present {
 		return false
 	}
 	defer func() { _ = protoRoot.Close() }()
@@ -116,7 +125,14 @@ func aliasesProtorevLocksInRootOther(dbRoot *os.Root, info os.FileInfo) bool {
 		if !strings.HasSuffix(name, ".rev-lock") {
 			continue
 		}
-		if lockInfo, lErr := protoRoot.Lstat(name); lErr == nil && os.SameFile(info, lockInfo) {
+		lockInfo, lErr := protoRoot.Lstat(name)
+		if lErr != nil {
+			if !errors.Is(lErr, os.ErrNotExist) {
+				return true
+			}
+			continue
+		}
+		if os.SameFile(info, lockInfo) {
 			return true
 		}
 	}
@@ -124,8 +140,11 @@ func aliasesProtorevLocksInRootOther(dbRoot *os.Root, info os.FileInfo) bool {
 }
 
 func aliasesLegacyTxnLocksInRootOther(dbRoot *os.Root, info os.FileInfo) bool {
-	txnsRoot, ok := openPinnedSubRootOther(dbRoot, "transactions")
-	if !ok {
+	txnsRoot, present, tErr := openPinnedSubRootOther(dbRoot, "transactions")
+	if tErr != nil {
+		return true
+	}
+	if !present {
 		return false
 	}
 	defer func() { _ = txnsRoot.Close() }()
@@ -142,13 +161,22 @@ func aliasesLegacyTxnLocksInRootOther(dbRoot *os.Root, info os.FileInfo) bool {
 		if !strings.HasSuffix(name, ".txn") {
 			continue
 		}
-		txnRoot, txnOK := openPinnedSubRootOther(txnsRoot, name)
-		if !txnOK {
+		txnRoot, txnPresent, subErr := openPinnedSubRootOther(txnsRoot, name)
+		if subErr != nil {
+			return true
+		}
+		if !txnPresent {
 			continue
 		}
 		lockInfo, lErr := txnRoot.Lstat("rev-lock")
 		_ = txnRoot.Close()
-		if lErr == nil && os.SameFile(info, lockInfo) {
+		if lErr != nil {
+			if !errors.Is(lErr, os.ErrNotExist) {
+				return true
+			}
+			continue
+		}
+		if os.SameFile(info, lockInfo) {
 			return true
 		}
 	}
