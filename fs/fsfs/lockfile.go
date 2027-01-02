@@ -180,6 +180,9 @@ func acquireGateLocked(key string) *lockGate {
 
 func createLockFileIfMissing(name string) error {
 	dir := filepath.Dir(name)
+	// Match Apache Subversion lock-directory creation under APR_OS_DEFAULT so
+	// multi-user file:// and svn+ssh:// access follows the repository umask;
+	// advisory lock files themselves contain no secret data.
 	if mkdirErr := os.MkdirAll(dir, lockDirPerm); mkdirErr != nil {
 		return fmt.Errorf("create repository lock directory: %w", mkdirErr)
 	}
