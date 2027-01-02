@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -28,8 +29,8 @@ var (
 	errMetadataReplacedRetry = errors.New("metadata file replaced during open")
 )
 
-//nolint:gochecknoglobals // test hook injecting a rename between openat and verifyAfterOpen
-var metadataAfterOpenHook func()
+//nolint:gochecknoglobals // atomic test hook injecting a rename between openat and verifyAfterOpen
+var metadataAfterOpenHook atomic.Pointer[func(string)]
 
 func isProcessLockedFileInfoPlatform(info os.FileInfo) bool {
 	if info == nil {
@@ -749,8 +750,8 @@ type metadataDBPinContext struct {
 }
 
 func (m *metadataDBPinContext) verifyAfterOpen(viaSymlink bool, resolvedPath string, preSt, postSt *unix.Stat_t) error {
-	if hook := metadataAfterOpenHook; hook != nil {
-		hook()
+	if hook := metadataAfterOpenHook.Load(); hook != nil {
+		(*hook)(resolvedPath)
 	}
 	if !dbDirStillMatches(m.dbDir, m.hasDB, &m.dbStat) {
 		return errDBRootSwitched
@@ -793,6 +794,35 @@ func classifyMetadataLeafErr(cleanName string, err error, retries int) (bool, er
 	return checkPlatformMetadataOpenError(cleanName, err, retries)
 }
 
+func lexicalInsideDBTxnDirs(dbRealDir, targetPath string) bool {
+	if dbRealDir == "" || targetPath == "" {
+		return false
+	}
+	rel, err := filepath.Rel(dbRealDir, filepath.Clean(targetPath))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	return first == "txn-protorevs" || first == "transactions"
+}
+
+func checkResolvedMetadataTxnDirs(pinCtx *metadataDBPinContext, resolvedDir string, parentFD int, preSt *unix.Stat_t, reserved *reservedInodeSet) (int, error) {
+	if !pinCtx.hasDB {
+		return parentFD, nil
+	}
+	_ = unix.Close(parentFD)
+	if preSt.Nlink > 1 {
+		if tErr := scanTxnLocksIntoReserved(pinCtx.ctxErr, pinCtx.dbRealDir, &pinCtx.dbStat, reserved); tErr != nil {
+			return -1, tErr
+		}
+		return openDirSearchUnix(resolvedDir)
+	}
+	if tDirErr := verifyTxnDirsNotSymlinks(pinCtx.dbRealDir, &pinCtx.dbStat); tDirErr != nil {
+		return -1, tDirErr
+	}
+	return openDirSearchUnix(resolvedDir)
+}
+
 func openResolvedMetadataTarget(
 	targetPath, cleanName string,
 	viaSymlink bool,
@@ -800,6 +830,14 @@ func openResolvedMetadataTarget(
 	reserved *reservedInodeSet,
 	retries int,
 ) (*os.File, os.FileInfo, bool, error) {
+	// Reject direct lexical symlinks into db/txn-protorevs or db/transactions
+	// before EvalSymlinks (e.g. db/current -> transactions/1-1.txn/rev-lock even
+	// when 1-1.txn is itself a symlink). Multi-hop external symlink chains that
+	// bounce outside db/ and back through an administrator-tampered .txn symlink
+	// are an accepted risk when private transaction directories are not enumerated.
+	if pinCtx.hasDB && lexicalInsideDBTxnDirs(pinCtx.dbRealDir, targetPath) {
+		return nil, nil, false, errNotRegularMetadataFile
+	}
 	resolved, evalErr := filepath.EvalSymlinks(targetPath)
 	if evalErr != nil {
 		retry, finalErr := checkPlatformMetadataOpenError(cleanName, evalErr, retries)
@@ -825,24 +863,11 @@ func openResolvedMetadataTarget(
 		_ = unix.Close(parentFD)
 		return nil, nil, false, errNotRegularMetadataFile
 	}
-	if pinCtx.hasDB {
-		if preSt.Nlink > 1 {
-			_ = unix.Close(parentFD)
-			if tErr := scanTxnLocksIntoReserved(pinCtx.ctxErr, pinCtx.dbRealDir, &pinCtx.dbStat, reserved); tErr != nil {
-				retry, finalErr := classifyMetadataLeafErr(cleanName, tErr, retries)
-				return nil, nil, retry, finalErr
-			}
-			var reopenErr error
-			parentFD, reopenErr = openDirSearchUnix(resolvedDir)
-			if reopenErr != nil {
-				retry, finalErr := classifyMetadataLeafErr(cleanName, reopenErr, retries)
-				return nil, nil, retry, finalErr
-			}
-		} else if tDirErr := verifyTxnDirsNotSymlinks(pinCtx.dbRealDir, &pinCtx.dbStat); tDirErr != nil {
-			_ = unix.Close(parentFD)
-			retry, finalErr := classifyMetadataLeafErr(cleanName, tDirErr, retries)
-			return nil, nil, retry, finalErr
-		}
+	var prepErr error
+	parentFD, prepErr = checkResolvedMetadataTxnDirs(pinCtx, resolvedDir, parentFD, &preSt, reserved)
+	if prepErr != nil {
+		retry, finalErr := classifyMetadataLeafErr(cleanName, prepErr, retries)
+		return nil, nil, retry, finalErr
 	}
 	if (pinCtx.hasDB && isProcessLockedStatUnix(&preSt)) || reserved.containsStat(&preSt) {
 		_ = unix.Close(parentFD)
