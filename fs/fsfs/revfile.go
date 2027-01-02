@@ -70,15 +70,29 @@ func revFileMatchesDisk(entry *cachedRevFile, diskInfo os.FileInfo, statErr erro
 		entry.size == diskInfo.Size() && entry.info.ModTime().Equal(diskInfo.ModTime())
 }
 
-func (c *revFileCache) findKey(key string) *cachedRevFile {
+func (c *revFileCache) acquireCandidate(key string) *cachedRevFile {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
 	for _, e := range c.entries {
 		if e.key == key {
+			// Pin e.refs while revFileCheckPlatform inspects e.file outside c.mu so
+			// concurrent put/closeAll/Pack evictions cannot close the descriptor.
+			e.refs++
 			return e
 		}
 	}
 	return nil
+}
+
+func (c *revFileCache) releaseEvictedCandidate(candidate *cachedRevFile, replaced bool) (*cachedRevFile, *cachedRevFile, bool) {
+	candidate.refs--
+	if candidate.closed && candidate.refs == 0 {
+		return nil, candidate, replaced
+	}
+	return nil, nil, replaced
 }
 
 func (c *revFileCache) applyRevalidation(key string, candidate *cachedRevFile, stillMatches bool) (*cachedRevFile, *cachedRevFile, bool) {
@@ -89,31 +103,28 @@ func (c *revFileCache) applyRevalidation(key string, candidate *cachedRevFile, s
 			continue
 		}
 		if e != candidate {
-			return nil, nil, true
+			return c.releaseEvictedCandidate(candidate, true)
 		}
 		if !stillMatches {
 			copy(c.entries[i:], c.entries[i+1:])
 			c.entries[len(c.entries)-1] = nil
 			c.entries = c.entries[:len(c.entries)-1]
 			e.closed = true
-			if e.refs == 0 {
-				return nil, e, false
-			}
-			return nil, nil, false
+			return c.releaseEvictedCandidate(e, false)
 		}
 		if i > 0 {
 			copy(c.entries[1:i+1], c.entries[:i])
 			c.entries[0] = e
 		}
-		e.refs++
+		// Retain the reference already acquired in acquireCandidate.
 		return e, nil, false
 	}
-	return nil, nil, false
+	return c.releaseEvictedCandidate(candidate, false)
 }
 
 func (c *revFileCache) get(dbDir, key string) *cachedRevFile {
 	for range 2 {
-		candidate := c.findKey(key)
+		candidate := c.acquireCandidate(key)
 		if candidate == nil {
 			return nil
 		}
