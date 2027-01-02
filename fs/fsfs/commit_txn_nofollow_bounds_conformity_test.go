@@ -110,7 +110,7 @@ func verifyFinalizePreviousRevConfinement(t *testing.T) {
 	if err = os.MkdirAll(decoyShard, 0o755); err != nil {
 		t.Fatalf("MkdirAll(decoyShard): %v", err)
 	}
-	if err = os.WriteFile(filepath.Join(decoyShard, "0"), []byte("x"), 0o666); err != nil { //nolint:gosec // intentional test file for permission-bypass rejection
+	if err = os.WriteFile(filepath.Join(decoyShard, "0"), []byte("x"), 0o666); err != nil {
 		t.Fatalf("WriteFile(decoyShard/0): %v", err)
 	}
 	if err = os.RemoveAll(shard0); err != nil {

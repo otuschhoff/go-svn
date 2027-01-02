@@ -66,7 +66,37 @@ func openNoFollowInRoot(root *os.Root, relPath string, mode int) (*os.File, erro
 	return f, nil
 }
 
+func openVerifiedSubRoot(cur *os.Root, seg, corruptMsg string, beforeOpen func(string)) (*os.Root, error) {
+	st, err := cur.Lstat(seg)
+	if err != nil {
+		return nil, fmt.Errorf("stat directory %s: %w", seg, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	if beforeOpen != nil {
+		beforeOpen(seg)
+	}
+	next, err := cur.OpenRoot(seg)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+			return nil, fmt.Errorf("open directory %s: %w", seg, err)
+		}
+		return nil, svn.Wrap(svn.ErrFSCorrupt, corruptMsg, err)
+	}
+	nextInfo, statErr := next.Stat(".")
+	if statErr != nil || !nextInfo.IsDir() || !os.SameFile(st, nextInfo) {
+		_ = next.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	return next, nil
+}
+
 func lstatRegularPermNoFollowInRoot(root *os.Root, relPath, corruptMsg string) (os.FileMode, error) {
+	return lstatRegularPermViaOpenRoot(root, relPath, corruptMsg, nil)
+}
+
+func lstatRegularPermViaOpenRoot(root *os.Root, relPath, corruptMsg string, beforeOpen func(string)) (os.FileMode, error) {
 	cur := root
 	ownCur := false
 	defer func() {
@@ -81,19 +111,9 @@ func lstatRegularPermNoFollowInRoot(root *os.Root, relPath, corruptMsg string) (
 		if seg == ".." {
 			return 0, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
 		}
-		st, err := cur.Lstat(seg)
+		next, err := openVerifiedSubRoot(cur, seg, corruptMsg, beforeOpen)
 		if err != nil {
-			return 0, fmt.Errorf("stat directory %s: %w", seg, err)
-		}
-		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-			return 0, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
-		}
-		next, err := cur.OpenRoot(seg)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
-				return 0, fmt.Errorf("open directory %s: %w", seg, err)
-			}
-			return 0, svn.Wrap(svn.ErrFSCorrupt, corruptMsg, err)
+			return 0, err
 		}
 		if ownCur {
 			_ = cur.Close()
