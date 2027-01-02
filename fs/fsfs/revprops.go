@@ -67,7 +67,13 @@ var errInRootSymlinkMetadata = errors.New("in-root symlink metadata file")
 
 func classifyNoFollowRevpropErr(dbRoot *os.Root, relPath string) error {
 	lstat, lErr := dbRoot.Lstat(relPath)
-	if lErr != nil || lstat.Mode()&os.ModeSymlink == 0 {
+	if lErr != nil {
+		if errors.Is(lErr, os.ErrPermission) {
+			return fmt.Errorf("open %q in repository db: %w", relPath, lErr)
+		}
+		return errNotRegularMetadataFile
+	}
+	if lstat.Mode()&os.ModeSymlink == 0 {
 		return errNotRegularMetadataFile
 	}
 	_, stErr := dbRoot.Stat(relPath)

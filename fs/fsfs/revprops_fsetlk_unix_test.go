@@ -379,3 +379,43 @@ func TestUUIDRollbackFailurePreservesHardLinkBackup(t *testing.T) {
 		t.Fatalf("preserved2 = %q, want %q", preserved2, orig2)
 	}
 }
+
+func TestRevpropSymlinkAncestorPreservesPermissionError(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory search permissions")
+	}
+	ctx := t.Context()
+	repoDir := filepath.Join(t.TempDir(), "revprop-sym-perm")
+	fsys, err := Create(ctx, repoDir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, fsys) })
+
+	dbDir := filepath.Join(repoDir, "db")
+	lockedDir := filepath.Join(dbDir, "revprops", "unreadable-shard")
+	if err = os.MkdirAll(lockedDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(lockedDir): %v", err)
+	}
+	if err = os.WriteFile(filepath.Join(lockedDir, "0"), []byte("END\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(0): %v", err)
+	}
+	if err = os.Chmod(lockedDir, 0o000); err != nil {
+		t.Fatalf("Chmod(0000): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+
+	shard0 := filepath.Join(dbDir, "revprops", "0")
+	if err = os.RemoveAll(shard0); err != nil {
+		t.Fatalf("RemoveAll(shard0): %v", err)
+	}
+	if err = os.Symlink("unreadable-shard", shard0); err != nil {
+		t.Fatalf("Symlink(shard0): %v", err)
+	}
+
+	_, rErr := fsys.RevisionProps(ctx, 0)
+	if !errors.Is(rErr, os.ErrPermission) || errors.Is(rErr, svn.ErrFSCorrupt) {
+		t.Fatalf("RevisionProps(symlinked unreadable shard) = %v, want os.ErrPermission without ErrFSCorrupt", rErr)
+	}
+}

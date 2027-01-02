@@ -93,6 +93,17 @@ func verifyFinalizePreviousRevConfinement(t *testing.T) {
 	if _, cErr := tx.Commit(ctx, nil, false); !errors.Is(cErr, svn.ErrFSCorrupt) {
 		t.Fatalf("Commit(directory at r0) = %v, want ErrFSCorrupt", cErr)
 	}
+
+	// In-root symlink at db/revs/0/0 (pointing to another regular file inside db/)
+	// must also be rejected with ErrFSCorrupt rather than inheriting its mode.
+	if err = os.Remove(r0Path); err != nil {
+		t.Fatalf("Remove(r0 dir): %v", err)
+	}
+	if symErr := os.Symlink("../../current", r0Path); symErr == nil {
+		if _, permErr := fsys.statPreviousRevPerm(r0Path); !errors.Is(permErr, svn.ErrFSCorrupt) {
+			t.Fatalf("statPreviousRevPerm(in-root symlink r0 -> ../../current) = %v, want ErrFSCorrupt", permErr)
+		}
+	}
 }
 
 func verifyReleaseCommittedLocksAndAssignCopyIDsFastPath(t *testing.T) {
