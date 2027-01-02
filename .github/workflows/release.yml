@@ -78,7 +78,7 @@ jobs:
         run: |
           go vet ./...
           go test -timeout 20m ./...
-          go build ./cmd/gosvn ./cmd/gosvnsync ./cmd/gosvnserve ./cmd/gosvn-httpd
+          go build ./cmd/gosvn ./cmd/gosvnadmin ./cmd/gosvnsync ./cmd/gosvnserve ./cmd/gosvn-httpd
 
       - name: Install syft for SBOM generation
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4

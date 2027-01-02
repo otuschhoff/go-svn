@@ -6,9 +6,9 @@ commands for AI coding and review agents working on `github.com/otuschhoff/go-sv
 ## Project Overview
 
 `go-svn` is a pure-Go (`CGO_ENABLED=0`) Apache Subversion implementation
-(embeddable libraries + standalone binaries: `gosvn`, `gosvnsync`, `gosvnserve`,
-`gosvn-httpd`). Wire and on-disk compatibility with Apache Subversion (FSFS,
-WC-NG, `svn://`, HTTP/WebDAV HTTPv2) is mandatory.
+(embeddable libraries + standalone binaries: `gosvn`, `gosvnadmin`, `gosvnsync`,
+`gosvnserve`, `gosvn-httpd`). Wire and on-disk compatibility with Apache
+Subversion (FSFS, WC-NG, `svn://`, HTTP/WebDAV HTTPv2) is mandatory.
 
 See [DESIGN.md](DESIGN.md), [CONTRIBUTING.md](CONTRIBUTING.md),
 [docs/ci-pipeline.md](docs/ci-pipeline.md), and [docs/build-tags.md](docs/build-tags.md)

@@ -74,8 +74,16 @@ const (
 
 // LoadOptions configures Subversion dumpfile loading.
 type LoadOptions struct {
-	ParentDir string
-	UUID      UUIDAction
+	ParentDir         string
+	UUID              UUIDAction
+	StartRevision     svn.Revnum
+	EndRevision       svn.Revnum
+	ExplicitRange     bool
+	IgnoreDates       bool
+	UsePreCommitHook  bool
+	UsePostCommitHook bool
+	// Notify, if non-nil, is invoked after each committed dump revision.
+	Notify func(originalRev, committedRev svn.Revnum) error
 }
 
 type dumpRecord struct {
@@ -98,7 +106,26 @@ func Load(ctx context.Context, repository *Repository, reader io.Reader, options
 	return repository.Load(ctx, reader, options)
 }
 
+func normalizeLoadRange(options *LoadOptions) error {
+	if !options.ExplicitRange {
+		return nil
+	}
+	if options.StartRevision < svn.InvalidRevnum || options.EndRevision < svn.InvalidRevnum {
+		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid load revision range %d:%d", options.StartRevision, options.EndRevision))
+	}
+	if options.StartRevision == svn.InvalidRevnum {
+		options.StartRevision = 0
+	}
+	if options.EndRevision != svn.InvalidRevnum && options.StartRevision > options.EndRevision {
+		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid load revision range %d:%d", options.StartRevision, options.EndRevision))
+	}
+	return nil
+}
+
 func (repository *Repository) validateLoadOptions(ctx context.Context, options *LoadOptions) (string, svn.Revnum, error) {
+	if err := normalizeLoadRange(options); err != nil {
+		return "", svn.InvalidRevnum, err
+	}
 	parentDir := cleanCommitPath(options.ParentDir)
 	if options.ParentDir == "" {
 		parentDir = "/"
@@ -135,6 +162,12 @@ func (repository *Repository) validateLoadOptions(ctx context.Context, options *
 // Text-copy-source-md5 headers are verified against target or copy-source
 // content; valid-length all-zero hex digests act as Subversion wildcard
 // sentinels (libsvn_subr/checksum.c:svn_checksum_parse_hex).
+//
+// Intentional boundary: Load remaps Node-copyfrom-rev headers across loaded and
+// shifted histories, while preserving node property payloads (including raw
+// svn:mergeinfo bytes) verbatim as recorded in the dumpstream without rewriting
+// mergeinfo revision numbers or paths across shifted, selective (-r), or
+// ParentDir imports.
 func (repository *Repository) Load(ctx context.Context, input io.Reader, options LoadOptions) error {
 	if repository == nil || repository.fs == nil || isNilReportArg(input) {
 		return svn.ErrIncorrectParams
@@ -147,7 +180,7 @@ func (repository *Repository) Load(ctx context.Context, input io.Reader, options
 	state := loadState{
 		repo:        repository,
 		parentDir:   parentDir,
-		uuidAction:  options.UUID,
+		options:     options,
 		youngest:    youngest,
 		revisionMap: make(map[svn.Revnum]svn.Revnum),
 	}
@@ -169,7 +202,7 @@ func (repository *Repository) Load(ctx context.Context, input io.Reader, options
 		}
 	}
 	if state.current != nil && state.current.transaction != nil {
-		return repository.finishLoadRevision(ctx, state.current, state.revisionMap)
+		return repository.finishLoadRevisionWithOptions(ctx, state.current, state.revisionMap, &state.options)
 	}
 	return nil
 }
@@ -177,18 +210,31 @@ func (repository *Repository) Load(ctx context.Context, input io.Reader, options
 type loadState struct {
 	repo        *Repository
 	parentDir   string
-	uuidAction  UUIDAction
+	options     LoadOptions
 	youngest    svn.Revnum
 	version     int
 	current     *loadRevision
+	skipCurrent bool
+	revOffset   svn.Revnum
 	revisionMap map[svn.Revnum]svn.Revnum
 }
 
+func (s *loadState) revisionOutOfRange(rev svn.Revnum) bool {
+	if !s.options.ExplicitRange {
+		return false
+	}
+	if rev < s.options.StartRevision {
+		return true
+	}
+	return s.options.EndRevision != svn.InvalidRevnum && rev > s.options.EndRevision
+}
+
 func (s *loadState) flushCurrent(ctx context.Context) error {
+	s.skipCurrent = false
 	if s.current == nil {
 		return nil
 	}
-	if err := s.repo.finishLoadRevision(ctx, s.current, s.revisionMap); err != nil {
+	if err := s.repo.finishLoadRevisionWithOptions(ctx, s.current, s.revisionMap, &s.options); err != nil {
 		return err
 	}
 	s.current = nil
@@ -209,6 +255,7 @@ func (s *loadState) handleRecord(ctx context.Context, record dumpRecord) error {
 			return svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("unsupported dump format %q", value))
 		}
 		s.version = version
+		s.revOffset = 0
 		return nil
 	}
 	if s.version == 0 {
@@ -216,14 +263,17 @@ func (s *loadState) handleRecord(ctx context.Context, record dumpRecord) error {
 	}
 	switch {
 	case record.headers[dumpHeaderUUID] != "":
-		return s.repo.applyLoadUUID(ctx, record.headers[dumpHeaderUUID], s.uuidAction, s.youngest)
+		return s.repo.applyLoadUUID(ctx, record.headers[dumpHeaderUUID], s.options.UUID, s.youngest)
 	case record.headers[dumpHeaderRevisionNumber] != "":
 		return s.beginRevision(ctx, record)
 	case record.headers[dumpHeaderNodePath] != "":
+		if s.skipCurrent {
+			return nil
+		}
 		if s.current == nil || s.current.transaction == nil {
 			return svn.NewError(svn.ErrMalformedFile, "node record outside a revision")
 		}
-		return s.repo.applyLoadNode(ctx, s.current, record, s.version, s.parentDir, s.revisionMap)
+		return s.repo.applyLoadNode(ctx, s.current, record, s.version, s.parentDir, s.revisionMap, s.revOffset)
 	default:
 		return svn.NewError(svn.ErrMalformedFile, "unknown dump record")
 	}
@@ -238,23 +288,36 @@ func (s *loadState) beginRevision(ctx context.Context, record dumpRecord) error 
 	if parseErr != nil || number < 0 {
 		return svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid revision number %q", value))
 	}
+	rev := svn.Revnum(number)
+	if s.revisionOutOfRange(rev) {
+		s.skipCurrent = true
+		return nil
+	}
 	properties, err := parseDumpProperties(record.content, false, nil)
 	if err != nil {
 		return err
 	}
-	s.current = &loadRevision{number: svn.Revnum(number), properties: properties}
+	if s.options.IgnoreDates {
+		delete(properties, svnprops.Date)
+	}
+	s.current = &loadRevision{number: rev, properties: properties}
 	if number == 0 {
 		// libsvn_repos/load-fs-vtable.c:set_revision_property applies r0
 		// revprops only when the destination repository is empty (youngest == 0),
 		// preserving existing r0 revprops (svn:date, svnsync:*, etc.) on imports.
 		if s.youngest == 0 {
-			if propErr := s.repo.replaceRevisionProperties(ctx, 0, properties); propErr != nil {
+			if propErr := s.repo.replaceRevisionProperties(ctx, 0, properties, s.options.IgnoreDates); propErr != nil {
 				return propErr
 			}
 		}
 		s.revisionMap[0] = 0
 		return nil
 	}
+	// Ported from libsvn_repos/load-fs-vtable.c:new_revision_record (line 821):
+	// recompute rev_offset before each non-zero revision against current youngest
+	// so both shifted continuations and gapped dump streams map unmapped copyfrom
+	// revisions accurately.
+	s.revOffset = rev - (s.youngest + 1)
 	return s.openLoadTransaction(ctx, properties)
 }
 
@@ -313,10 +376,16 @@ func reconcileLoadedProps(ctx context.Context, current, desired svn.Props, apply
 	return nil
 }
 
-func (repository *Repository) replaceRevisionProperties(ctx context.Context, revision svn.Revnum, properties svn.Props) error {
+func (repository *Repository) replaceRevisionProperties(ctx context.Context, revision svn.Revnum, properties svn.Props, keepExistingDate bool) error {
 	current, err := repository.fs.RevisionProps(ctx, revision)
 	if err != nil {
 		return fmt.Errorf("read rev %d props: %w", revision, err)
+	}
+	if keepExistingDate {
+		if existingDate, ok := current[svnprops.Date]; ok {
+			properties = properties.Clone()
+			properties[svnprops.Date] = existingDate
+		}
 	}
 	return reconcileLoadedProps(ctx, current, properties, func(name string, value []byte) error {
 		if changeErr := repository.fs.ChangeRevisionProp(ctx, revision, name, value, nil, true); changeErr != nil {
@@ -329,13 +398,13 @@ func (repository *Repository) replaceRevisionProperties(ctx context.Context, rev
 	})
 }
 
-func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadRevision, record dumpRecord, formatVersion int, parentDir string, revisions map[svn.Revnum]svn.Revnum) error {
+func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadRevision, record dumpRecord, formatVersion int, parentDir string, revisions map[svn.Revnum]svn.Revnum, revOffset svn.Revnum) error {
 	nodePath, err := joinLoadPath(parentDir, record.headers[dumpHeaderNodePath])
 	if err != nil {
 		return err
 	}
 	action := record.headers[dumpHeaderNodeAction]
-	if actionErr := repository.applyLoadAction(ctx, revision, nodePath, action, record.headers, parentDir, revisions); actionErr != nil {
+	if actionErr := repository.applyLoadAction(ctx, revision, nodePath, action, record.headers, parentDir, revisions, revOffset); actionErr != nil {
 		return actionErr
 	}
 	if action == dumpActionDelete {
@@ -434,7 +503,7 @@ func skipV1HashEntry(data []byte, pos int, kind byte) (int, error) {
 	return valEnd + 1, nil
 }
 
-func (repository *Repository) applyLoadAction(ctx context.Context, revision *loadRevision, nodePath, action string, headers map[string]string, parentDir string, revisions map[svn.Revnum]svn.Revnum) error {
+func (repository *Repository) applyLoadAction(ctx context.Context, revision *loadRevision, nodePath, action string, headers map[string]string, parentDir string, revisions map[svn.Revnum]svn.Revnum, revOffset svn.Revnum) error {
 	switch action {
 	case "":
 		return svn.NewError(svn.ErrMalformedFile, "node action is missing")
@@ -446,16 +515,16 @@ func (repository *Repository) applyLoadAction(ctx context.Context, revision *loa
 		if err := revision.root.Delete(ctx, nodePath); err != nil {
 			return err
 		}
-		return repository.applyLoadAdd(ctx, revision, nodePath, headers, parentDir, revisions)
+		return repository.applyLoadAdd(ctx, revision, nodePath, headers, parentDir, revisions, revOffset)
 	case dumpActionAdd:
-		return repository.applyLoadAdd(ctx, revision, nodePath, headers, parentDir, revisions)
+		return repository.applyLoadAdd(ctx, revision, nodePath, headers, parentDir, revisions, revOffset)
 	default:
 		return svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid node action %q", action))
 	}
 }
 
-func (repository *Repository) applyLoadAdd(ctx context.Context, revision *loadRevision, nodePath string, headers map[string]string, parentDir string, revisions map[svn.Revnum]svn.Revnum) error {
-	copyRevision, copyPathValue, err := parseCopyFromHeaders(headers, revisions)
+func (repository *Repository) applyLoadAdd(ctx context.Context, revision *loadRevision, nodePath string, headers map[string]string, parentDir string, revisions map[svn.Revnum]svn.Revnum, revOffset svn.Revnum) error {
+	copyRevision, copyPathValue, err := parseCopyFromHeaders(headers, revisions, revOffset)
 	if err != nil {
 		return err
 	}
@@ -520,7 +589,7 @@ func (repository *Repository) verifyCopySourceMD5(ctx context.Context, copyRevis
 	return nil
 }
 
-func parseCopyFromHeaders(headers map[string]string, revisions map[svn.Revnum]svn.Revnum) (svn.Revnum, string, error) {
+func parseCopyFromHeaders(headers map[string]string, revisions map[svn.Revnum]svn.Revnum, revOffset svn.Revnum) (svn.Revnum, string, error) {
 	copyPathValue := headers[dumpHeaderCopyfromPath]
 	revValue := headers[dumpHeaderCopyfromRev]
 	if revValue == "" {
@@ -538,9 +607,16 @@ func parseCopyFromHeaders(headers map[string]string, revisions map[svn.Revnum]sv
 	}
 	copyRevision := svn.Revnum(parsed)
 	if mapped, found := revisions[copyRevision]; found {
-		copyRevision = mapped
+		return mapped, copyPathValue, nil
 	}
-	return copyRevision, copyPathValue, nil
+	// Ported from libsvn_repos/load-fs-vtable.c:maybe_add_with_history:
+	// adjust unmapped copyfrom revisions by revOffset when loading into a
+	// shifted destination history (such as selective -r continuations).
+	adjusted := copyRevision - revOffset
+	if adjusted < 0 {
+		return svn.InvalidRevnum, "", svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("Relative source revision %d is not available in current repository", adjusted))
+	}
+	return adjusted, copyPathValue, nil
 }
 
 func applyLoadProps(ctx context.Context, root fs.TxnRoot, nodePath string, raw []byte, deltaProps bool) error {
@@ -713,8 +789,21 @@ func verifyStoredLoadChecksums(
 }
 
 func (repository *Repository) finishLoadRevision(ctx context.Context, revision *loadRevision, revisions map[svn.Revnum]svn.Revnum) error {
+	return repository.finishLoadRevisionWithOptions(ctx, revision, revisions, nil)
+}
+
+func (repository *Repository) finishLoadRevisionWithOptions(ctx context.Context, revision *loadRevision, revisions map[svn.Revnum]svn.Revnum, options *LoadOptions) error {
 	if revision.transaction == nil {
 		return nil
+	}
+	txnName := revision.transaction.Name()
+	if options != nil && options.UsePreCommitHook {
+		if _, hookErr := repository.RunHook(ctx, commitHookPre, []string{repository.path, txnName}, nil); hookErr != nil {
+			return abortLoad(ctx, revision, hookErr)
+		}
+	}
+	if _, stripErr := stripTxnProperties(ctx, revision.transaction); stripErr != nil {
+		return abortLoad(ctx, revision, stripErr)
 	}
 	committed, err := revision.transaction.Commit(ctx, nil, false)
 	// libsvn_repos/load-fs-vtable.c:1120-1137 clears post-publication errors.
@@ -722,10 +811,26 @@ func (repository *Repository) finishLoadRevision(ctx context.Context, revision *
 		return abortLoad(ctx, revision, err)
 	}
 	revisions[revision.number] = committed
-	if date, exists := revision.properties[svnprops.Date]; exists {
-		return repository.fs.ChangeRevisionProp(ctx, committed, svnprops.Date, date, nil, true)
+	var postPubErr error
+	if (options == nil || !options.IgnoreDates) && revision.properties[svnprops.Date] != nil {
+		postPubErr = repository.fs.ChangeRevisionProp(ctx, committed, svnprops.Date, revision.properties[svnprops.Date], nil, true)
 	}
-	return nil
+	if postPubErr == nil && options != nil && options.Notify != nil {
+		postPubErr = options.Notify(revision.number, committed)
+	}
+	if options != nil && options.UsePostCommitHook {
+		postCtx, cancelPost := postHookContext(ctx)
+		_, postErr := repository.RunHook(postCtx, commitHookPost, []string{repository.path, strconv.FormatInt(int64(committed), 10), txnName}, nil)
+		cancelPost()
+		if postErr != nil {
+			wrappedPostErr := svn.Wrap(svn.ErrReposPostCommitHookFailed, "Commit succeeded, but post-commit hook failed", postErr)
+			if postPubErr != nil {
+				return errors.Join(wrappedPostErr, postPubErr)
+			}
+			return wrappedPostErr
+		}
+	}
+	return postPubErr
 }
 
 func abortLoad(ctx context.Context, revision *loadRevision, err error) error {

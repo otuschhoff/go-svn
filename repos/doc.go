@@ -41,5 +41,11 @@
 //     working-copy state reconciliation.
 //   - Dump and load streams: [Dump] and [Load] serialize and apply Subversion
 //     dumpstream versions 1, 2, and 3 (fulltext and svndiff deltas) with MD5
-//     and SHA-1 verification.
+//     and SHA-1 verification, revision-range filtering, optional commit hook
+//     dispatch, and per-revision progress notifications.
+//   - Repository administration: [Repository.Pack], [Repository.Verify],
+//     [Repository.ListTransactions], [Repository.PurgeTransactions],
+//     [Repository.ChangeTxnProp], [Repository.RemoveLocks],
+//     [Repository.SetUUID], [Repository.Info], and [Repository.Hotcopy] /
+//     [Hotcopy] expose `svnadmin`-class maintenance and live backup primitives.
 package repos

@@ -2,6 +2,7 @@
 golangci-lint-report
 /dist
 /gosvn
+/gosvnadmin
 /gosvnserve
 /gosvn-httpd
 /gosvnsync

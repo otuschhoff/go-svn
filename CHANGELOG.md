@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Standalone `gosvnadmin` CLI (`cmd/gosvnadmin`, packaged in GoReleaser) and `repos` administration APIs (`Pack`, `Verify`, `ListTransactions`, `PurgeTransactions`, `ChangeTxnProp`, `RemoveLocks`, `SetUUID`, `Info`, and `Hotcopy`), plus `fs` packing/verification/hotcopy/transaction capabilities (`fs.Packer`, `fs.FullVerifier`, `fs.TxnAdmin`, `fs.Hotcopier`) and `repos.Dump`/`Load` revision-range, hook, and progress options.
+
 ### Fixed
 - `gosvn patch` reads `--strip` in decimal even with leading zeroes and reports invalid counts before inspecting patch targets.
 - `gosvn lock` and `unlock` now process repeated targets once, report mixed paths and URLs like Apache SVN, and check working copy nodes and required unlock tokens before changing any locks. Embedders can use `client.Client.PrepareLockTargets` for the same checks.
