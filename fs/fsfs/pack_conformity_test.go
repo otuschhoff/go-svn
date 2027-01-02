@@ -334,13 +334,39 @@ func TestPackRevpropChunkSplittingCancellationAndNotifyAbort(t *testing.T) {
 	if err = os.Remove(r1Loose); err != nil {
 		t.Fatalf("Remove(r1): %v", err)
 	}
-	if err = os.Symlink("0", r1Loose); err != nil {
-		t.Fatalf("Symlink(r1 -> 0): %v", err)
+	if err = os.Symlink("0", r1Loose); err == nil {
+		if pErr := tamperFS.Pack(ctx, nil); !errors.Is(pErr, svn.ErrFSCorrupt) {
+			t.Fatalf("Pack(symlinked r1) = %v, want ErrFSCorrupt", pErr)
+		}
+		if tamperFS.MinUnpackedRevision() != 0 {
+			t.Fatalf("MinUnpackedRevision after failed Pack = %d, want 0", tamperFS.MinUnpackedRevision())
+		}
 	}
-	if pErr := tamperFS.Pack(ctx, nil); !errors.Is(pErr, svn.ErrFSCorrupt) {
-		t.Fatalf("Pack(symlinked r1) = %v, want ErrFSCorrupt", pErr)
+
+	// Corrupted loose logical index MD5 must fail Pack with ErrFSCorrupt rather
+	// than being silently re-indexed into the pack file.
+	badIdxDir := filepath.Join(t.TempDir(), "pack-corrupt-l2p")
+	badIdxFS, err := Create(ctx, badIdxDir, CreateOptions{Format: 8, ShardSize: 2})
+	if err != nil {
+		t.Fatalf("Create(badIdx): %v", err)
 	}
-	if tamperFS.MinUnpackedRevision() != 0 {
-		t.Fatalf("MinUnpackedRevision after failed Pack = %d, want 0", tamperFS.MinUnpackedRevision())
+	t.Cleanup(func() { testutil.Close(t, badIdxFS) })
+	commitSampleRevisions(ctx, t, badIdxFS, 2, 32)
+	r1Path := filepath.Join(badIdxDir, "db", "revs", "0", "1")
+	_ = os.Chmod(r1Path, 0o600)
+	r1Raw, err := os.ReadFile(r1Path) //nolint:gosec // test fixture
+	if err != nil {
+		t.Fatalf("ReadFile(r1): %v", err)
+	}
+	fParsed, err := parseLogicalFooter(r1Raw)
+	if err != nil {
+		t.Fatalf("parseLogicalFooter: %v", err)
+	}
+	r1Raw[fParsed.p2lOffset-1] ^= 0x01
+	if err = os.WriteFile(r1Path, r1Raw, 0o600); err != nil { //nolint:gosec // test fixture
+		t.Fatalf("WriteFile(corrupt r1): %v", err)
+	}
+	if pErr := badIdxFS.Pack(ctx, nil); !errors.Is(pErr, svn.ErrFSCorrupt) {
+		t.Fatalf("Pack(corrupt loose index MD5) = %v, want ErrFSCorrupt", pErr)
 	}
 }

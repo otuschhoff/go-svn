@@ -158,6 +158,9 @@ func (filesystem *FS) publishPackedShardUnderWriteLock(
 		if err = filesystem.replaceDBFileAtomicWith("min-unpacked-rev", minBytes, txnFileMode, nil); err != nil {
 			return err
 		}
+		if err = syncDirInDBRoot(dbRoot, "."); err != nil {
+			return err
+		}
 		filesystem.advanceMinUnpackedRev(int64(nextMin))
 		return nil
 	})
@@ -247,7 +250,7 @@ func (filesystem *FS) stageRevisionPackShard(
 			return err
 		}
 	} else {
-		if err = filesystem.writeLogicalRevisionPack(ctx, dbRoot, packFile, shard, firstRev, shardSize); err != nil {
+		if err = filesystem.writeLogicalRevisionPack(ctx, packFile, shard, firstRev, shardSize); err != nil {
 			return err
 		}
 	}
@@ -287,42 +290,18 @@ func copyRangeChecked(ctx context.Context, dst io.Writer, src io.ReaderAt, lengt
 	return nil
 }
 
-func openLooseRevInRoot(dbRoot *os.Root, shard int64, rev svn.Revnum) (*os.File, int64, error) {
+func (filesystem *FS) openLooseRevForPack(ctx context.Context, shard int64, rev svn.Revnum) (*os.File, int64, error) {
 	rel := formatRevisionRelPath(shard, rev, true, false)
-	info, err := lstatRegularRevInRootCommon(dbRoot, rel)
+	f, _, _, err := filesystem.openRevisionHandleInDB(ctx, rel)
 	if err != nil {
 		return nil, 0, err
 	}
-	f, err := openNoFollowInRoot(dbRoot, rel, openRevFileFlags)
-	if err != nil {
-		return nil, 0, err
+	info, statErr := f.Stat()
+	if statErr != nil || !info.Mode().IsRegular() {
+		_ = closeReaderPreservingProcessLocks(f)
+		return nil, 0, corruptIndex("loose revision is not a regular file")
 	}
-	fInfo, statErr := f.Stat()
-	if statErr != nil || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
-		_ = f.Close()
-		return nil, 0, corruptIndex("loose revision changed during pack")
-	}
-	return f, fInfo.Size(), nil
-}
-
-func lstatRegularRevInRootCommon(dbRoot *os.Root, relPath string) (os.FileInfo, error) {
-	for dir := filepath.Dir(relPath); dir != "." && dir != ""; dir = filepath.Dir(dir) {
-		dInfo, dErr := dbRoot.Lstat(dir)
-		if dErr != nil {
-			return nil, fmt.Errorf("stat %s: %w", dir, dErr)
-		}
-		if dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
-			return nil, corruptIndex("revision shard directory is not a regular directory")
-		}
-	}
-	info, err := dbRoot.Lstat(relPath)
-	if err != nil {
-		return nil, fmt.Errorf("stat %s: %w", relPath, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, corruptIndex("loose revision is not a regular file")
-	}
-	return info, nil
+	return f, info.Size(), nil
 }
 
 func (filesystem *FS) writePhysicalRevisionPack(
@@ -347,7 +326,7 @@ func (filesystem *FS) writePhysicalRevisionPack(
 		manifestBuf.Write(strconv.AppendInt(manifestBuf.AvailableBuffer(), packOffset, 10))
 		manifestBuf.WriteByte('\n')
 
-		revF, revSize, err := openLooseRevInRoot(dbRoot, shard, rev)
+		revF, revSize, err := filesystem.openLooseRevForPack(ctx, shard, rev)
 		if err != nil {
 			return err
 		}
@@ -357,7 +336,7 @@ func (filesystem *FS) writePhysicalRevisionPack(
 		if trailerErr == nil {
 			trailerErr = copyRangeChecked(ctx, packFile, revF, revSize, copyBuf)
 		}
-		_ = revF.Close()
+		_ = closeReaderPreservingProcessLocks(revF)
 		if trailerErr != nil {
 			return trailerErr
 		}
@@ -397,6 +376,9 @@ func collectLooseLogicalRev(
 	rev svn.Revnum,
 	baseOffset int64,
 ) (int64, []int64, []p2lEntry, error) {
+	if err := verifyIndexes(ctx, revF, revSize, rev, 1); err != nil {
+		return 0, nil, nil, err
+	}
 	hdr, err := readHeader(ctx, revF, revSize, rev, 1)
 	if err != nil {
 		return 0, nil, nil, err
@@ -517,7 +499,6 @@ func appendEncodedMultiRevL2P(dst *bytes.Buffer, firstRev svn.Revnum, perRevLocs
 
 func (filesystem *FS) writeLogicalRevisionPack(
 	ctx context.Context,
-	dbRoot *os.Root,
 	packFile *os.File,
 	shard int64,
 	firstRev svn.Revnum,
@@ -533,7 +514,7 @@ func (filesystem *FS) writeLogicalRevisionPack(
 			return err
 		}
 		rev := firstRev + svn.Revnum(i)
-		revF, revSize, err := openLooseRevInRoot(dbRoot, shard, rev)
+		revF, revSize, err := filesystem.openLooseRevForPack(ctx, shard, rev)
 		if err != nil {
 			return err
 		}
@@ -541,7 +522,7 @@ func (filesystem *FS) writeLogicalRevisionPack(
 		if cErr == nil {
 			cErr = copyRangeChecked(ctx, packFile, revF, dataLen, copyBuf)
 		}
-		_ = revF.Close()
+		_ = closeReaderPreservingProcessLocks(revF)
 		if cErr != nil {
 			return cErr
 		}
@@ -576,6 +557,29 @@ func (filesystem *FS) writeLogicalRevisionPack(
 	return nil
 }
 
+func flushRevpropPackChunkInRoot(
+	dbRoot *os.Root,
+	packDirRel string,
+	chunkStart int64,
+	chunk [][]byte,
+	compress bool,
+	manifest *bytes.Buffer,
+) error {
+	packName := strconv.FormatInt(chunkStart, 10) + ".0"
+	encoded, err := encodeRevpropPack(chunkStart, chunk, compress, maxPackedRevpropExpansionFactor)
+	if err != nil {
+		return err
+	}
+	if err = writeAndSyncReadOnlyInRoot(dbRoot, filepath.Join(packDirRel, packName), encoded); err != nil {
+		return err
+	}
+	for range len(chunk) {
+		manifest.WriteString(packName)
+		manifest.WriteByte('\n')
+	}
+	return nil
+}
+
 func (filesystem *FS) packRevpropShardInRoot(
 	ctx context.Context,
 	dbRoot *os.Root,
@@ -594,21 +598,7 @@ func (filesystem *FS) packRevpropShardInRoot(
 	if err := resetPackDirInRoot(dbRoot, packDirRel); err != nil {
 		return err
 	}
-	rawValues := make([][]byte, count)
-	shardStr := strconv.FormatInt(shard, 10)
-	for i := range count {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		rev := startRev + svn.Revnum(i)
-		rel := filepath.Join("revprops", shardStr, strconv.FormatInt(int64(rev), 10))
-		raw, err := readLooseRevpropBytesInRoot(dbRoot, rel)
-		if err != nil {
-			return err
-		}
-		rawValues[i] = raw
-	}
-	manifestBytes, err := filesystem.writeRevpropPackChunksInRoot(ctx, dbRoot, packDirRel, int64(startRev), rawValues)
+	manifestBytes, err := filesystem.streamRevpropPackChunksInRoot(ctx, dbRoot, packDirRel, shard, startRev, count)
 	if err != nil {
 		_ = removeAllInRoot(dbRoot, packDirRel)
 		return err
@@ -623,61 +613,46 @@ func (filesystem *FS) packRevpropShardInRoot(
 	return syncDirInDBRoot(dbRoot, "revprops")
 }
 
-func readLooseRevpropBytesInRoot(dbRoot *os.Root, rel string) ([]byte, error) {
-	f, err := openNoFollowInRoot(dbRoot, rel, openRevFileFlags)
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", rel, err)
-	}
-	info, statErr := f.Stat()
-	if statErr != nil || !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, svn.NewError(svn.ErrFSCorrupt, rel+" is not a regular file")
-	}
-	data, _, readErr := readBoundedRegularHandle(f, info, maxPackedRevpropBytes)
-	if readErr != nil {
-		return nil, fmt.Errorf("read %s: %w", rel, readErr)
-	}
-	return data, nil
-}
-
-func (filesystem *FS) writeRevpropPackChunksInRoot(
+func (filesystem *FS) streamRevpropPackChunksInRoot(
 	ctx context.Context,
 	dbRoot *os.Root,
 	packDirRel string,
-	startRev int64,
-	rawValues [][]byte,
+	shard int64,
+	startRev svn.Revnum,
+	count int64,
 ) ([]byte, error) {
-	packLimit := max(filesystem.config.RevPropPackSize, 1)
+	effectiveLimit := min(max(filesystem.config.RevPropPackSize, 1), int64(maxPackedRevpropBytes))
 	compress := filesystem.config.CompressPackedRevProps
-	var manifest bytes.Buffer
-	for i := 0; i < len(rawValues); {
+	shardStr := strconv.FormatInt(shard, 10)
+	var (
+		manifest   bytes.Buffer
+		chunk      [][]byte
+		chunkStart = int64(startRev)
+	)
+	for i := range count {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		chunkStart := startRev + int64(i)
-		end := i + 1
-		curBytes := int64(len(rawValues[i])) + 16
-		for end < len(rawValues) {
-			nextBytes := int64(len(rawValues[end])) + 8
-			if curBytes+nextBytes > packLimit {
-				break
-			}
-			curBytes += nextBytes
-			end++
-		}
-		packName := strconv.FormatInt(chunkStart, 10) + ".0"
-		encoded, err := encodeRevpropPack(chunkStart, rawValues[i:end], compress, maxPackedRevpropExpansionFactor)
+		rev := startRev + svn.Revnum(i)
+		rel := filepath.Join("revprops", shardStr, strconv.FormatInt(int64(rev), 10))
+		raw, _, err := filesystem.readDBRevpropBoundedWithInfo(ctx.Done(), ctx.Err, rel, int64(maxPackedRevpropBytes))
 		if err != nil {
 			return nil, err
 		}
-		if err = writeAndSyncReadOnlyInRoot(dbRoot, filepath.Join(packDirRel, packName), encoded); err != nil {
+		if len(chunk) > 0 && exactRevpropPackBytes(chunkStart, append(chunk, raw)) > effectiveLimit {
+			if err = flushRevpropPackChunkInRoot(dbRoot, packDirRel, chunkStart, chunk, compress, &manifest); err != nil {
+				return nil, err
+			}
+			clear(chunk)
+			chunk = chunk[:0]
+			chunkStart = int64(rev)
+		}
+		chunk = append(chunk, raw)
+	}
+	if len(chunk) > 0 {
+		if err := flushRevpropPackChunkInRoot(dbRoot, packDirRel, chunkStart, chunk, compress, &manifest); err != nil {
 			return nil, err
 		}
-		for range end - i {
-			manifest.WriteString(packName)
-			manifest.WriteByte('\n')
-		}
-		i = end
 	}
 	return manifest.Bytes(), nil
 }
@@ -714,6 +689,11 @@ func (filesystem *FS) evictLooseShardHandles(shard int64, firstRev svn.Revnum, s
 	}
 }
 
+// removePackedLooseShardFiles performs best-effort removal of superseded loose
+// shard files after db/min-unpacked-rev has been durably published, matching
+// Apache Subversion libsvn_fs_fs/pack.c (svn_error_clear around post-commit
+// shard removal so an open concurrent reader handle on Windows never causes a
+// committed pack to report failure).
 func (filesystem *FS) removePackedLooseShardFiles(
 	dbRoot *os.Root,
 	shard int64,
