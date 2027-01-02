@@ -146,6 +146,38 @@ func openNoFollowInRoot(root *os.Root, relPath string, mode int) (*os.File, erro
 	return f, nil
 }
 
+func lstatRegularPermNoFollowInRoot(root *os.Root, relPath, corruptMsg string) (os.FileMode, error) {
+	rootDirFile, err := root.OpenFile(".", openNoFollowDirMode, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open repository db root: %w", err)
+	}
+	defer func() { _ = rootDirFile.Close() }()
+	curFD, closeCur, err := openNoFollowSubdir(int(rootDirFile.Fd()), filepath.Dir(relPath), corruptMsg)
+	if err != nil {
+		runtime.KeepAlive(rootDirFile)
+		return 0, err
+	}
+	defer closeCur()
+	base := filepath.Base(relPath)
+	if base == "." || base == ".." || strings.Contains(base, "..") || !validLockSegment.MatchString(base) {
+		runtime.KeepAlive(rootDirFile)
+		return 0, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	var st unix.Stat_t
+	err = waitLock(func() error { return unix.Fstatat(curFD, base, &st, unix.AT_SYMLINK_NOFOLLOW) })
+	runtime.KeepAlive(rootDirFile)
+	if err != nil {
+		if isNoFollowRejectErr(err) {
+			return 0, svn.Wrap(svn.ErrFSCorrupt, corruptMsg, err)
+		}
+		return 0, fmt.Errorf("stat %s: %w", relPath, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return 0, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	return os.FileMode(st.Mode) & 0o777, nil
+}
+
 func openReadOnlyPinNoFollow(root *os.Root, tmpRel string, tmpInfo os.FileInfo, corruptMsg string) (*os.File, error) {
 	if err := verifyStagedEntryInRoot(root, tmpRel, tmpInfo, corruptMsg); err != nil {
 		return nil, err

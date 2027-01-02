@@ -392,35 +392,14 @@ func (filesystem *FS) statPreviousRevPerm(ref string) (os.FileMode, error) {
 		return 0, err
 	}
 	defer func() { _ = dbRoot.Close() }()
-	var prefix string
-	for seg := range strings.SplitSeq(filepath.ToSlash(filepath.Dir(relRef)), "/") {
-		if seg == "" || seg == "." {
-			continue
-		}
-		if seg == ".." {
-			return 0, svn.NewError(svn.ErrFSCorrupt, "previous revision is not a regular file")
-		}
-		if prefix == "" {
-			prefix = seg
-		} else {
-			prefix += "/" + seg
-		}
-		dirInfo, dirErr := dbRoot.Lstat(filepath.FromSlash(prefix))
-		if dirErr != nil {
-			return 0, fmt.Errorf("stat previous revision directory: %w", dirErr)
-		}
-		if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-			return 0, svn.NewError(svn.ErrFSCorrupt, "previous revision is not a regular file")
-		}
-	}
-	info, statErr := dbRoot.Lstat(relRef)
+	perm, statErr := lstatRegularPermNoFollowInRoot(dbRoot, relRef, "previous revision is not a regular file")
 	if statErr != nil {
+		if errors.Is(statErr, svn.ErrFSCorrupt) {
+			return 0, statErr
+		}
 		return 0, fmt.Errorf("stat previous revision: %w", statErr)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return 0, svn.NewError(svn.ErrFSCorrupt, "previous revision is not a regular file")
-	}
-	return info.Mode().Perm(), nil
+	return perm, nil
 }
 
 // transaction.c: write_final_rev. Append only metadata and publish the

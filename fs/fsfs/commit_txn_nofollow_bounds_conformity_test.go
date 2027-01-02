@@ -95,13 +95,30 @@ func verifyFinalizePreviousRevConfinement(t *testing.T) {
 	}
 
 	// In-root symlink at db/revs/0/0 (pointing to another regular file inside db/)
-	// must also be rejected with ErrFSCorrupt rather than inheriting its mode.
+	// and symlinked intermediate shard directory db/revs/0 must both be rejected
+	// with ErrFSCorrupt rather than inheriting a substituted file's mode.
 	if err = os.Remove(r0Path); err != nil {
 		t.Fatalf("Remove(r0 dir): %v", err)
 	}
 	if symErr := os.Symlink("../../current", r0Path); symErr == nil {
 		if _, permErr := fsys.statPreviousRevPerm(r0Path); !errors.Is(permErr, svn.ErrFSCorrupt) {
 			t.Fatalf("statPreviousRevPerm(in-root symlink r0 -> ../../current) = %v, want ErrFSCorrupt", permErr)
+		}
+	}
+	shard0 := filepath.Dir(r0Path)
+	decoyShard := filepath.Join(repoDir, "db", "revs", "decoy-shard")
+	if err = os.MkdirAll(decoyShard, 0o755); err != nil {
+		t.Fatalf("MkdirAll(decoyShard): %v", err)
+	}
+	if err = os.WriteFile(filepath.Join(decoyShard, "0"), []byte("x"), 0o666); err != nil { //nolint:gosec // intentional test file for permission-bypass rejection
+		t.Fatalf("WriteFile(decoyShard/0): %v", err)
+	}
+	if err = os.RemoveAll(shard0); err != nil {
+		t.Fatalf("RemoveAll(shard0): %v", err)
+	}
+	if symErr := os.Symlink("decoy-shard", shard0); symErr == nil {
+		if _, permErr := fsys.statPreviousRevPerm(r0Path); !errors.Is(permErr, svn.ErrFSCorrupt) {
+			t.Fatalf("statPreviousRevPerm(symlinked shard dir db/revs/0) = %v, want ErrFSCorrupt", permErr)
 		}
 	}
 }

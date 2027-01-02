@@ -4,6 +4,7 @@ package fsfs
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,4 +64,50 @@ func openNoFollowInRoot(root *os.Root, relPath string, mode int) (*os.File, erro
 		return nil, svn.NewError(svn.ErrFSCorrupt, "lock file is not a regular file")
 	}
 	return f, nil
+}
+
+func lstatRegularPermNoFollowInRoot(root *os.Root, relPath, corruptMsg string) (os.FileMode, error) {
+	cur := root
+	ownCur := false
+	defer func() {
+		if ownCur {
+			_ = cur.Close()
+		}
+	}()
+	for seg := range strings.SplitSeq(filepath.ToSlash(filepath.Dir(filepath.Clean(relPath))), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return 0, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+		}
+		st, err := cur.Lstat(seg)
+		if err != nil {
+			return 0, fmt.Errorf("stat directory %s: %w", seg, err)
+		}
+		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return 0, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+		}
+		next, err := cur.OpenRoot(seg)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+				return 0, fmt.Errorf("open directory %s: %w", seg, err)
+			}
+			return 0, svn.Wrap(svn.ErrFSCorrupt, corruptMsg, err)
+		}
+		if ownCur {
+			_ = cur.Close()
+		}
+		cur = next
+		ownCur = true
+	}
+	base := filepath.Base(relPath)
+	info, statErr := cur.Lstat(base)
+	if statErr != nil {
+		return 0, fmt.Errorf("stat %s: %w", relPath, statErr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return 0, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	return info.Mode().Perm(), nil
 }
