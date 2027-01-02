@@ -41,6 +41,9 @@ const (
 )
 
 type cachedRevFile struct {
+	dbDir  string
+	dbDev  uint64
+	dbIno  uint64
 	key    string
 	file   *os.File
 	info   os.FileInfo
@@ -67,60 +70,71 @@ func revFileMatchesDisk(entry *cachedRevFile, diskInfo os.FileInfo, statErr erro
 		entry.size == diskInfo.Size() && entry.info.ModTime().Equal(diskInfo.ModTime())
 }
 
-func (c *revFileCache) hasKey(key string) bool {
+func (c *revFileCache) findKey(key string) *cachedRevFile {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, e := range c.entries {
 		if e.key == key {
-			return true
+			return e
 		}
 	}
-	return false
+	return nil
 }
 
-func (c *revFileCache) get(key string) *cachedRevFile {
-	// Skip the os.Stat syscall completely on cache misses.
-	if !c.hasKey(key) {
-		return nil
-	}
-	diskInfo, statErr := os.Stat(key)
-	var stale *os.File
+func (c *revFileCache) applyRevalidation(key string, candidate *cachedRevFile, stillMatches bool) (*cachedRevFile, *cachedRevFile, bool) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	for i, e := range c.entries {
 		if e.key != key {
 			continue
 		}
-		if !revFileMatchesDisk(e, diskInfo, statErr) {
+		if e != candidate {
+			return nil, nil, true
+		}
+		if !stillMatches {
 			copy(c.entries[i:], c.entries[i+1:])
 			c.entries[len(c.entries)-1] = nil
 			c.entries = c.entries[:len(c.entries)-1]
 			e.closed = true
 			if e.refs == 0 {
-				stale = e.file
+				return nil, e, false
 			}
-			break
+			return nil, nil, false
 		}
 		if i > 0 {
 			copy(c.entries[1:i+1], c.entries[:i])
 			c.entries[0] = e
 		}
 		e.refs++
-		c.mu.Unlock()
-		return e
+		return e, nil, false
 	}
-	c.mu.Unlock()
-	if stale != nil {
-		_ = stale.Close()
+	return nil, nil, false
+}
+
+func (c *revFileCache) get(dbDir, key string) *cachedRevFile {
+	for range 2 {
+		candidate := c.findKey(key)
+		if candidate == nil {
+			return nil
+		}
+		stillMatches := revFileCheckPlatform(dbDir, key, candidate)
+		hit, stale, replaced := c.applyRevalidation(key, candidate, stillMatches)
+		if stale != nil {
+			_ = closeReaderPreservingProcessLocks(stale.file)
+		}
+		if hit != nil || !replaced {
+			return hit
+		}
 	}
 	return nil
 }
 
 func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
-	var toClose *os.File
+	var toRetire *cachedRevFile
 	c.mu.Lock()
 	if c.closed {
 		// Pool was closed concurrently before this late open finished: keep the
-		// entry detached and mark it closed so release closes the descriptor.
+		// entry detached and mark it closed so release retires the descriptor.
 		entry.refs = 1
 		entry.closed = true
 		c.mu.Unlock()
@@ -137,21 +151,21 @@ func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
 			}
 			existing.refs++
 			c.mu.Unlock()
-			_ = entry.file.Close()
+			_ = closeReaderPreservingProcessLocks(entry.file)
 			return existing
 		}
 		// Existing entry was replaced on disk while readers raced; evict it in
 		// favor of the newly opened handle.
 		existing.closed = true
 		if existing.refs == 0 {
-			toClose = existing.file
+			toRetire = existing
 		}
 		entry.refs = 1
 		copy(c.entries[1:i+1], c.entries[:i])
 		c.entries[0] = entry
 		c.mu.Unlock()
-		if toClose != nil {
-			_ = toClose.Close()
+		if toRetire != nil {
+			_ = closeReaderPreservingProcessLocks(toRetire.file)
 		}
 		return entry
 	}
@@ -165,26 +179,26 @@ func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
 		c.entries = c.entries[:len(c.entries)-1]
 		victim.closed = true
 		if victim.refs == 0 {
-			toClose = victim.file
+			toRetire = victim
 		}
 	}
 	c.mu.Unlock()
-	if toClose != nil {
-		_ = toClose.Close()
+	if toRetire != nil {
+		_ = closeReaderPreservingProcessLocks(toRetire.file)
 	}
 	return entry
 }
 
 func (c *revFileCache) release(entry *cachedRevFile) error {
-	var toClose *os.File
+	var toRetire *cachedRevFile
 	c.mu.Lock()
 	entry.refs--
 	if entry.closed && entry.refs == 0 {
-		toClose = entry.file
+		toRetire = entry
 	}
 	c.mu.Unlock()
-	if toClose != nil {
-		if err := toClose.Close(); err != nil {
+	if toRetire != nil {
+		if err := closeReaderPreservingProcessLocks(toRetire.file); err != nil {
 			return fmt.Errorf("close evicted revision file: %w", err)
 		}
 	}
@@ -192,24 +206,27 @@ func (c *revFileCache) release(entry *cachedRevFile) error {
 }
 
 func (c *revFileCache) closeAll() {
-	var toClose []*os.File
+	var toRetire []*cachedRevFile
 	c.mu.Lock()
 	c.closed = true
 	for _, e := range c.entries {
 		e.closed = true
 		if e.refs == 0 {
-			toClose = append(toClose, e.file)
+			toRetire = append(toRetire, e)
 		}
 	}
 	c.entries = nil
 	c.mu.Unlock()
-	for _, f := range toClose {
-		_ = f.Close()
+	for _, e := range toRetire {
+		_ = closeReaderPreservingProcessLocks(e.file)
 	}
 }
 
 type revisionFile struct {
 	reader    *os.File
+	dbDir     string
+	dbDev     uint64
+	dbIno     uint64
 	size      int64
 	start     int64
 	end       int64
@@ -230,7 +247,9 @@ func (file *revisionFile) close() error {
 		return file.pool.release(cached)
 	}
 	if file.reader != nil {
-		if err := file.reader.Close(); err != nil {
+		f := file.reader
+		file.reader = nil
+		if err := closeReaderPreservingProcessLocks(f); err != nil {
 			return fmt.Errorf("close revision file: %w", err)
 		}
 	}
@@ -324,8 +343,8 @@ func (filesystem *FS) ensureRevFileCache() *revFileCache {
 	return filesystem.revFiles
 }
 
-func (filesystem *FS) cachedRevisionFileAt(pool *revFileCache, path string, start, end int64) *revisionFile {
-	entry := pool.get(path)
+func (filesystem *FS) cachedRevisionFileAt(pool *revFileCache, relKey string, start, end int64) *revisionFile {
+	entry := pool.get(filepath.Join(filesystem.path, "db"), relKey)
 	if entry == nil {
 		return nil
 	}
@@ -370,7 +389,7 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
 	minimum := filesystem.MinUnpackedRevision()
-	path, start, end, err := filesystem.revisionPathWithMin(ctx, revision, minimum)
+	relPath, start, end, err := filesystem.revisionRelPathWithMin(ctx, revision, minimum)
 	if err != nil {
 		return nil, err
 	}
@@ -378,19 +397,22 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 	// cleanup and external packing when callers omit FS.Close(). Keep revfile
 	// handle caching enabled on POSIX platforms only.
 	if runtime.GOOS == "windows" {
-		file, _, openErr := filesystem.openRevisionUncachedAt(ctx, revision, minimum, path, start, end)
+		file, _, _, openErr := filesystem.openRevisionUncachedAt(ctx, revision, minimum, relPath, start, end)
 		return file, openErr
 	}
 	pool := filesystem.ensureRevFileCache()
-	if cached := filesystem.cachedRevisionFileAt(pool, path, start, end); cached != nil {
+	if cached := filesystem.cachedRevisionFileAt(pool, relPath, start, end); cached != nil {
 		return cached, nil
 	}
-	file, info, err := filesystem.openRevisionUncachedAt(ctx, revision, minimum, path, start, end)
+	file, info, actualRel, err := filesystem.openRevisionUncachedAt(ctx, revision, minimum, relPath, start, end)
 	if err != nil {
 		return nil, err
 	}
 	entry := pool.put(&cachedRevFile{
-		key:   file.reader.Name(),
+		dbDir: file.dbDir,
+		dbDev: file.dbDev,
+		dbIno: file.dbIno,
+		key:   actualRel,
 		file:  file.reader,
 		info:  info,
 		size:  file.size,
@@ -406,19 +428,20 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 	return file, nil
 }
 
-func (filesystem *FS) openRevisionUncachedAt(ctx context.Context, revision, initialMin svn.Revnum, path string, start, end int64) (*revisionFile, os.FileInfo, error) {
-	file, info, err := filesystem.openRevisionDataAt(ctx, revision, initialMin, path, start, end)
+func (filesystem *FS) openRevisionUncachedAt(ctx context.Context, revision, initialMin svn.Revnum, relPath string, start, end int64) (*revisionFile, os.FileInfo, string, error) {
+	file, info, actualRel, err := filesystem.openRevisionDataRelAt(ctx, revision, initialMin, relPath, start, end)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	if filesystem.format.Addressing == AddressingLogical {
 		filesystem.attachBlockCache(file)
-		if err := filesystem.readIndex(ctx, file, file.reader.Name(), info); err != nil {
-			_ = file.reader.Close()
-			return nil, nil, err
+		fullPath := filepath.Join(filesystem.path, "db", actualRel)
+		if err := filesystem.readIndex(ctx, file, fullPath, info); err != nil {
+			_ = file.close()
+			return nil, nil, "", err
 		}
 	}
-	return file, info, nil
+	return file, info, actualRel, nil
 }
 
 func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum) (*revisionFile, os.FileInfo, error) {
@@ -426,74 +449,132 @@ func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum)
 		return nil, nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
 	minimum := filesystem.MinUnpackedRevision()
-	path, start, end, err := filesystem.revisionPathWithMin(ctx, revision, minimum)
+	relPath, start, end, err := filesystem.revisionRelPathWithMin(ctx, revision, minimum)
 	if err != nil {
 		return nil, nil, err
 	}
-	return filesystem.openRevisionDataAt(ctx, revision, minimum, path, start, end)
+	file, info, _, err := filesystem.openRevisionDataRelAt(ctx, revision, minimum, relPath, start, end)
+	return file, info, err
+}
+
+func (filesystem *FS) toDBRelRevPath(pathOrRel string) (string, error) {
+	if !filepath.IsAbs(pathOrRel) {
+		cleanRel := filepath.Clean(pathOrRel)
+		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+			return "", corruptIndex("revision path escapes repository db")
+		}
+		return cleanRel, nil
+	}
+	dbDir := filepath.Join(filesystem.path, "db")
+	rel, err := filepath.Rel(dbDir, pathOrRel)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", corruptIndex("revision path escapes repository db")
+	}
+	return rel, nil
 }
 
 func (filesystem *FS) openRevisionDataAt(ctx context.Context, revision, initialMin svn.Revnum, initialPath string, initialStart, initialEnd int64) (*revisionFile, os.FileInfo, error) {
+	initialRel, err := filesystem.toDBRelRevPath(initialPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	file, info, _, err := filesystem.openRevisionDataRelAt(ctx, revision, initialMin, initialRel, initialStart, initialEnd)
+	return file, info, err
+}
+
+func (filesystem *FS) openRevisionHandleInDB(ctx context.Context, relPath string) (*os.File, uint64, uint64, error) {
+	dbDir := filepath.Join(filesystem.path, "db")
+	delay := time.Millisecond
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for retries := 0; ; retries++ {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, 0, err
+		}
+		f, dbDev, dbIno, retry, openErr := openRevisionPlatformOnce(ctx.Err, dbDir, relPath, retries)
+		if !retry {
+			return f, dbDev, dbIno, openErr
+		}
+		if sleepErr := sleepMetadataRetry(ctx.Done(), ctx.Err, &timer, &delay); sleepErr != nil {
+			return nil, 0, 0, sleepErr
+		}
+	}
+}
+
+func (filesystem *FS) openRevisionDataRelAt(ctx context.Context, revision, initialMin svn.Revnum, initialRel string, initialStart, initialEnd int64) (*revisionFile, os.FileInfo, string, error) {
 	minimum := initialMin
-	path, start, end := initialPath, initialStart, initialEnd
+	relPath, start, end := initialRel, initialStart, initialEnd
+	dbDir := filepath.Join(filesystem.path, "db")
 	for attempt := range 2 {
 		if attempt > 0 {
 			minimum = filesystem.MinUnpackedRevision()
 			var err error
-			path, start, end, err = filesystem.revisionPathWithMin(ctx, revision, minimum)
+			relPath, start, end, err = filesystem.revisionRelPathWithMin(ctx, revision, minimum)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, "", err
 			}
 		}
-		// Keep this descriptor through index and payload reads: pack may unlink path.
-		// openRevFileFlags includes O_NONBLOCK on Unix so a writerless FIFO cannot
-		// block open(2) before the regular-file check below.
-		reader, openErr := os.OpenFile(path, openRevFileFlags, 0) //nolint:gosec // repository-internal revision file path
+		reader, dbDev, dbIno, openErr := filesystem.openRevisionHandleInDB(ctx, relPath)
 		if openErr != nil {
-			retry, retryErr := filesystem.shouldRetryPackedOpen(revision, minimum, attempt, openErr)
+			if errors.Is(openErr, context.Canceled) || errors.Is(openErr, context.DeadlineExceeded) || errors.Is(openErr, svn.ErrFSCorrupt) {
+				return nil, nil, "", openErr
+			}
+			retry, retryErr := filesystem.shouldRetryPackedOpen(ctx, revision, minimum, attempt, openErr)
 			if retry {
 				continue
 			}
-			return nil, nil, retryErr
+			return nil, nil, "", retryErr
 		}
-		return validateOpenedRevisionHandle(reader, revision, path, filesystem.format.ShardSize, start, end)
+		file, info, valErr := validateOpenedRevisionHandle(reader, revision, relPath, filesystem.format.ShardSize, start, end)
+		if valErr != nil {
+			_ = closeReaderPreservingProcessLocks(reader)
+			return nil, nil, "", valErr
+		}
+		file.dbDir = dbDir
+		file.dbDev = dbDev
+		file.dbIno = dbIno
+		return file, info, relPath, nil
 	}
-	return nil, nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
+	return nil, nil, "", svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 }
 
-func validateOpenedRevisionHandle(reader *os.File, revision svn.Revnum, path string, shardSize, start, end int64) (*revisionFile, os.FileInfo, error) {
+func validateOpenedRevisionHandle(reader *os.File, revision svn.Revnum, relPath string, shardSize, start, end int64) (*revisionFile, os.FileInfo, error) {
 	info, statErr := reader.Stat()
 	if statErr != nil {
-		_ = reader.Close()
 		return nil, nil, fmt.Errorf("stat revision file: %w", statErr)
 	}
 	if !info.Mode().IsRegular() {
-		_ = reader.Close()
 		return nil, nil, corruptIndex("revision file is not a regular file")
 	}
 	if end == revEndToEOF {
 		end = info.Size()
 	}
 	if start < 0 || end < start || end > info.Size() {
-		_ = reader.Close()
 		return nil, nil, corruptIndex("invalid pack manifest offset")
 	}
 	file := &revisionFile{reader: reader, size: info.Size(), start: start, end: end, first: revision, count: 1}
-	if filepath.Base(path) == "pack" {
+	if filepath.Base(relPath) == "pack" {
+		if shardSize <= 0 {
+			return nil, nil, corruptIndex("invalid pack shard size")
+		}
 		file.count = shardSize
 		file.first = revision - revision%svn.Revnum(file.count)
 	}
 	return file, info, nil
 }
 
-func (filesystem *FS) shouldRetryPackedOpen(revision, minimum svn.Revnum, attempt int, openErr error) (bool, error) {
+func (filesystem *FS) shouldRetryPackedOpen(ctx context.Context, revision, minimum svn.Revnum, attempt int, openErr error) (bool, error) {
 	if !errors.Is(openErr, os.ErrNotExist) {
 		return false, fmt.Errorf("open revision %d: %w", revision, openErr)
 	}
 	if attempt == 0 && revision >= minimum && filesystem.format.Layout == LayoutSharded && filesystem.format.Number >= 4 {
-		n, readErr := readNumber(filepath.Join(filesystem.path, "db", "min-unpacked-rev"))
-		if readErr != nil || n < 0 || n%filesystem.format.ShardSize != 0 {
-			return false, svn.NewError(svn.ErrFSCorrupt, "invalid min-unpacked-rev")
+		n, readErr := readMinUnpackedRevWithCtx(ctx.Done(), ctx.Err, filesystem.path, filesystem.format)
+		if readErr != nil {
+			return false, readErr
 		}
 		if int64(revision) < n {
 			filesystem.advanceMinUnpackedRev(n)
@@ -512,13 +593,12 @@ func (filesystem *FS) advanceMinUnpackedRev(next int64) {
 	}
 }
 
-func formatRevisionFilePath(repoPath string, shard int64, revision svn.Revnum, sharded, packed bool) string {
+func formatRevisionRelPath(shard int64, revision svn.Revnum, sharded, packed bool) string {
 	const sep = string(filepath.Separator)
 	var b strings.Builder
 	var numBuf [24]byte
-	b.Grow(len(repoPath) + 32)
-	b.WriteString(repoPath)
-	b.WriteString(sep + "db" + sep + "revs" + sep)
+	b.Grow(32)
+	b.WriteString("revs" + sep)
 	if !sharded {
 		b.Write(strconv.AppendInt(numBuf[:0], int64(revision), 10))
 		return b.String()
@@ -533,21 +613,37 @@ func formatRevisionFilePath(repoPath string, shard int64, revision svn.Revnum, s
 	return b.String()
 }
 
+func formatRevisionFilePath(repoPath string, shard int64, revision svn.Revnum, sharded, packed bool) string {
+	const sep = string(filepath.Separator)
+	return repoPath + sep + "db" + sep + formatRevisionRelPath(shard, revision, sharded, packed)
+}
+
 func (filesystem *FS) revisionPath(ctx context.Context, revision svn.Revnum) (string, int64, int64, error) {
 	return filesystem.revisionPathWithMin(ctx, revision, filesystem.MinUnpackedRevision())
 }
 
 func (filesystem *FS) revisionPathWithMin(ctx context.Context, revision, minimum svn.Revnum) (string, int64, int64, error) {
+	relPath, start, end, err := filesystem.revisionRelPathWithMin(ctx, revision, minimum)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	return filepath.Join(filesystem.path, "db", relPath), start, end, nil
+}
+
+func (filesystem *FS) revisionRelPathWithMin(ctx context.Context, revision, minimum svn.Revnum) (string, int64, int64, error) {
 	if filesystem.format.Layout == LayoutLinear {
-		return formatRevisionFilePath(filesystem.path, 0, revision, false, false), 0, revEndToEOF, nil
+		return formatRevisionRelPath(0, revision, false, false), 0, revEndToEOF, nil
+	}
+	if filesystem.format.ShardSize <= 0 {
+		return "", 0, 0, svn.NewError(svn.ErrFSCorrupt, "invalid FSFS shard size")
 	}
 	shard := int64(revision) / filesystem.format.ShardSize
 	if revision >= minimum {
-		return formatRevisionFilePath(filesystem.path, shard, revision, true, false), 0, revEndToEOF, nil
+		return formatRevisionRelPath(shard, revision, true, false), 0, revEndToEOF, nil
 	}
-	pack := formatRevisionFilePath(filesystem.path, shard, revision, true, true)
+	packRel := formatRevisionRelPath(shard, revision, true, true)
 	if filesystem.format.Addressing == AddressingLogical {
-		return pack, 0, revEndToEOF, nil
+		return packRel, 0, revEndToEOF, nil
 	}
 	var shardBuf [24]byte
 	shardText := string(strconv.AppendInt(shardBuf[:0], shard, 10))
@@ -564,7 +660,7 @@ func (filesystem *FS) revisionPathWithMin(ctx context.Context, revision, minimum
 	if index+1 < int64(len(offsets)) {
 		end = offsets[index+1]
 	}
-	return pack, offsets[index], end, nil
+	return packRel, offsets[index], end, nil
 }
 
 const (
@@ -622,65 +718,87 @@ func statRegularMetadataHandle(f *os.File) (os.FileInfo, error) {
 	return info, nil
 }
 
-func openMetadataPath(p string) (*os.File, error) {
-	return os.OpenFile(p, openRevFileFlags, 0) //nolint:gosec,wrapcheck // repository metadata path cleaned by openMetadataDescriptor
+func resolvedInsideDBTxnDirs(dbDir, targetPath string) bool {
+	if dbDir == "" || targetPath == "" {
+		return false
+	}
+	dbReal := dbDir
+	if r, err := filepath.EvalSymlinks(dbDir); err == nil {
+		dbReal = r
+	}
+	targetReal := targetPath
+	if r, err := filepath.EvalSymlinks(targetPath); err == nil {
+		targetReal = r
+	}
+	rel, err := filepath.Rel(dbReal, targetReal)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	return strings.EqualFold(first, "txn-protorevs") || strings.EqualFold(first, "transactions")
 }
 
-func openMetadataOnce(cleanName string) (*os.File, error) {
-	if !strings.Contains(cleanName, "..") {
-		return openMetadataPath(cleanName)
-	}
-	// Resolve symlinks before confining with os.OpenRoot so valid absolute or
-	// "../" symlinks inside ".."-named directories (e.g. "repo..backup") never
-	// fail with "path escapes from parent".
-	resolved, evalErr := filepath.EvalSymlinks(cleanName)
-	if evalErr != nil {
-		return nil, evalErr //nolint:wrapcheck // caller classifies ErrNotExist and non-regular entries
-	}
-	if !strings.Contains(resolved, "..") {
-		return openMetadataPath(resolved)
-	}
-	dirRoot, rootErr := os.OpenRoot(filepath.Dir(resolved))
-	if rootErr != nil {
-		return nil, rootErr //nolint:wrapcheck // caller classifies ErrNotExist and retries on Windows
-	}
-	f, openErr := dirRoot.OpenFile(filepath.Base(resolved), openRevFileFlags, 0)
-	_ = dirRoot.Close()
-	return f, openErr //nolint:wrapcheck // caller classifies ErrNotExist and retries on Windows
-}
-
-// openMetadataDescriptor opens name with openRevFileFlags (including O_NONBLOCK
-// on Unix so writerless FIFOs cannot block open), preserving symlinks and
-// repository directory names containing ".." (e.g. "repo..backup") while
-// verifying f.Stat().Mode().IsRegular() on that exact open descriptor.
 func openMetadataDescriptor(name string) (*os.File, os.FileInfo, error) {
+	f, info, _, err := openMetadataDescriptorInDB(nil, nil, "", name)
+	return f, info, err
+}
+
+// openMetadataDescriptorInDB opens name with openRevFileFlags (including
+// O_NONBLOCK on Unix so writerless FIFOs cannot block open), preserving
+// regular-file symlinks (e.g. "../shared-current" or "../shared..current") and
+// repository directory names containing ".." (e.g. "repo..backup") while
+// rejecting repository lock/rep-cache inode aliases under dbDir before open(2),
+// returning an alias-aware close callback, and respecting ctx on retries.
+func finalizeMetadataOpenResult(ctxErr func() error, f *os.File, info os.FileInfo, closeFn func() error, err error) (*os.File, os.FileInfo, func() error, error) {
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if cErr := checkMetadataOpenCtx(ctxErr); cErr != nil {
+		if closeFn != nil {
+			_ = closeFn()
+		}
+		return nil, nil, nil, cErr
+	}
+	return f, info, closeFn, nil
+}
+
+func checkMetadataOpenCtx(ctxErr func() error) error {
+	if ctxErr != nil {
+		return ctxErr()
+	}
+	return nil
+}
+
+func openMetadataDescriptorInDB(done <-chan struct{}, ctxErr func() error, dbDir, name string) (*os.File, os.FileInfo, func() error, error) {
 	cleanName := filepath.Clean(name)
 	delay := time.Millisecond
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for retries := 0; ; retries++ {
-		f, openErr := openMetadataOnce(cleanName)
-		if openErr == nil {
-			info, statErr := statRegularMetadataHandle(f)
-			if statErr != nil {
-				return nil, nil, statErr
-			}
-			return f, info, nil
+		if cErr := checkMetadataOpenCtx(ctxErr); cErr != nil {
+			return nil, nil, nil, cErr
 		}
-		retry, finalErr := checkPlatformMetadataOpenError(cleanName, openErr, retries)
+		f, info, closeFn, retry, err := openVerifiedMetadataPlatformOnce(ctxErr, dbDir, cleanName, retries)
 		if !retry {
-			return nil, nil, finalErr
+			return finalizeMetadataOpenResult(ctxErr, f, info, closeFn, err)
 		}
-		time.Sleep(delay)
-		delay = min(2*delay, winMetadataMaxDelay)
+		if sleepErr := sleepMetadataRetry(done, ctxErr, &timer, &delay); sleepErr != nil {
+			return nil, nil, nil, sleepErr
+		}
 	}
 }
 
-func readRegularFileBounded(name string, limit int64) ([]byte, error) {
-	f, info, err := openMetadataDescriptor(name)
+func readRegularFileBoundedInDB(done <-chan struct{}, ctxErr func() error, dbDir, name string, limit int64) ([]byte, error) {
+	f, info, closeFn, err := openMetadataDescriptorInDB(done, ctxErr, dbDir, name)
 	if err != nil {
 		return nil, err
 	}
 	if limit > 0 && info.Size() > limit {
-		_ = f.Close()
+		_ = closeFn()
 		return nil, svnio.ErrFileTooLarge
 	}
 	var reader io.Reader = f
@@ -688,12 +806,12 @@ func readRegularFileBounded(name string, limit int64) ([]byte, error) {
 		reader = io.LimitReader(f, limit+1)
 	}
 	data, readErr := io.ReadAll(reader)
-	closeErr := f.Close()
+	closeErr := closeFn()
 	if readErr != nil {
 		return nil, readErr
 	}
 	if closeErr != nil {
-		return nil, closeErr //nolint:wrapcheck // callers wrap with operation and path context
+		return nil, closeErr
 	}
 	if limit > 0 && int64(len(data)) > limit {
 		return nil, svnio.ErrFileTooLarge
@@ -702,8 +820,15 @@ func readRegularFileBounded(name string, limit int64) ([]byte, error) {
 }
 
 func readBoundedFile(name string, limit int64) ([]byte, error) {
-	data, err := readRegularFileBounded(name, limit)
+	return readBoundedDBFileWithCtx(nil, nil, "", name, limit)
+}
+
+func readBoundedDBFileWithCtx(done <-chan struct{}, ctxErr func() error, dbDir, name string, limit int64) ([]byte, error) {
+	data, err := readRegularFileBoundedInDB(done, ctxErr, dbDir, name, limit)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		if errors.Is(err, errNotRegularMetadataFile) {
 			return nil, corruptIndex("metadata file is not a regular file")
 		}
@@ -1028,12 +1153,32 @@ func checksumRangeCheck(reader io.ReaderAt, offset, size int64, buffer []byte, c
 	return fnvFinalize(hashes, tail), nil
 }
 
+func nextSpaceField(data []byte) ([]byte, []byte) {
+	i := 0
+	for i < len(data) && data[i] == ' ' {
+		i++
+	}
+	start := i
+	for i < len(data) && data[i] != ' ' {
+		i++
+	}
+	return data[start:i], data[i:]
+}
+
+// parseLogicalFooterAt ports Apache Subversion 1.15.0
+// subversion/libsvn_fs_fs/footer.c:svn_fs_fs__parse_footer, which splits
+// strictly on ASCII space (' ') via svn_cstring_split(footer, " ", FALSE, pool)
+// and rejects tabs, CR/LF, and NUL bytes inside the footer tokens.
 func parseLogicalFooterAt(data []byte, base int64) (logicalFooter, error) {
-	f0, rest := nextASCIIField(data[:len(data)-1])
-	f1, rest := nextASCIIField(rest)
-	f2, rest := nextASCIIField(rest)
-	f3, rest := nextASCIIField(rest)
-	extra, _ := nextASCIIField(rest)
+	body := data[:len(data)-1]
+	if bytes.IndexByte(body, 0) >= 0 {
+		return logicalFooter{}, corruptIndex("invalid logical revision footer")
+	}
+	f0, rest := nextSpaceField(body)
+	f1, rest := nextSpaceField(rest)
+	f2, rest := nextSpaceField(rest)
+	f3, rest := nextSpaceField(rest)
+	extra, _ := nextSpaceField(rest)
 	if len(f0) == 0 || len(f1) != md5.Size*2 || len(f2) == 0 || len(f3) != md5.Size*2 || len(extra) != 0 {
 		return logicalFooter{}, corruptIndex("invalid logical revision footer")
 	}
@@ -1051,7 +1196,13 @@ func parseLogicalFooterAt(data []byte, base int64) (logicalFooter, error) {
 	if !validHexDigest(f3, md5.Size) {
 		return logicalFooter{}, corruptIndex("invalid P2L checksum")
 	}
-	return logicalFooter{l2pOffset: l2pOffset, p2lOffset: p2lOffset, endOffset: base, l2pDigest: string(f1), p2lDigest: string(f3)}, nil
+	return logicalFooter{
+		l2pOffset: l2pOffset,
+		p2lOffset: p2lOffset,
+		endOffset: base,
+		l2pDigest: canonicalLowerHexBytes(f1),
+		p2lDigest: canonicalLowerHexBytes(f3),
+	}, nil
 }
 
 func parseLogicalFooter(data []byte) (logicalFooter, error) {

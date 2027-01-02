@@ -15,6 +15,13 @@ func tryLockFile(*os.File) error { return nil }
 func lockBusy(error) bool        { return false }
 func unlockFile(*os.File) error  { return nil }
 
+func closeReaderPreservingProcessLocks(f *os.File) error {
+	if f == nil {
+		return nil
+	}
+	return f.Close() //nolint:wrapcheck // caller wraps if needed
+}
+
 func physicalLockIdentity(name string) (string, error) {
 	if _, err := os.Stat(name); err != nil {
 		return "", err //nolint:wrapcheck // caller lockTargetKey checks errors.Is(err, os.ErrNotExist)
