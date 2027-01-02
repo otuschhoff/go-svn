@@ -5,7 +5,6 @@ package fsfs
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -506,21 +505,15 @@ func TestStalePreStatPinningAndQuarantinePreservesFSetlk(t *testing.T) {
 			t.Fatalf("openDirSearchUnix: %v", oErr)
 		}
 		if _, _, rErr := op.fn(pFDFalse, "raced-leaf", slotPath, &stalePreSt, &reserved, false, nil, nil); !errors.Is(rErr, errNotRegularMetadataFile) {
-			t.Fatalf("%s(single-link swap, allowSingle=false) = %v, want errNotRegularMetadataFile", op.name, rErr)
+			t.Fatalf("%s(single-link swap, retryOnReplace=false) = %v, want errNotRegularMetadataFile", op.name, rErr)
 		}
 
 		pFDTrue, oErr := openDirSearchUnix(dbDir)
 		if oErr != nil {
 			t.Fatalf("openDirSearchUnix: %v", oErr)
 		}
-		f, _, rErr := op.fn(pFDTrue, "raced-leaf", slotPath, &stalePreSt, &reserved, true, nil, nil)
-		if rErr != nil {
-			t.Fatalf("%s(single-link swap, allowSingle=true): %v", op.name, rErr)
-		}
-		gotBytes, readErr := io.ReadAll(f)
-		_ = f.Close()
-		if readErr != nil || string(gotBytes) != "fresh\n" {
-			t.Fatalf("%s(single-link read) = (%q, %v), want (\"fresh\\n\", nil)", op.name, gotBytes, readErr)
+		if _, _, rErr := op.fn(pFDTrue, "raced-leaf", slotPath, &stalePreSt, &reserved, true, nil, nil); !errors.Is(rErr, errMetadataReplacedRetry) {
+			t.Fatalf("%s(single-link swap, retryOnReplace=true) = %v, want errMetadataReplacedRetry", op.name, rErr)
 		}
 	}
 }
@@ -1358,7 +1351,7 @@ func TestConstantNlinkSwapTxnRenameSymlinkLocksAndCacheRace(t *testing.T) {
 
 	// 2. Concurrent rename moving a single-link txn-protorevs/*.rev-lock onto
 	// db/current after preSt (preSt.Nlink == 1 -> postSt.Nlink == 1) is rejected
-	// because openVerifiedMetadataPlatformOnce pre-scanned txn locks into reserved.
+	// via errMetadataReplacedRetry without scanning txn-protorevs on ordinary reads.
 	curPath := filepath.Join(dbDir, "current")
 	var preStCur unix.Stat_t
 	if err = unix.Stat(curPath, &preStCur); err != nil {
@@ -1375,10 +1368,6 @@ func TestConstantNlinkSwapTxnRenameSymlinkLocksAndCacheRace(t *testing.T) {
 	}
 	defer unlockRawRevMetaFSetlk(txnF)
 
-	var preScanReserved reservedInodeSet
-	if err = scanTxnLocksIntoReserved(dbDir, &dbStat, &preScanReserved); err != nil {
-		t.Fatalf("scanTxnLocksIntoReserved: %v", err)
-	}
 	if err = os.Rename(txnLock, curPath); err != nil {
 		t.Fatalf("Rename(7-7.rev-lock -> current): %v", err)
 	}
@@ -1390,15 +1379,15 @@ func TestConstantNlinkSwapTxnRenameSymlinkLocksAndCacheRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openDirSearchUnix: %v", err)
 	}
-	if _, _, mErr := openPinnedLeafReadOnly(pFD1, "current", curPath, &preStCur, &preScanReserved, true, verifyMeta, nil); !errors.Is(mErr, errNotRegularMetadataFile) {
-		t.Fatalf("openPinnedLeafReadOnly(renamed txn lock) = %v, want errNotRegularMetadataFile", mErr)
+	if _, _, mErr := openPinnedLeafReadOnly(pFD1, "current", curPath, &preStCur, &staleEmpty, true, verifyMeta, nil); !errors.Is(mErr, errMetadataReplacedRetry) {
+		t.Fatalf("openPinnedLeafReadOnly(renamed txn lock) = %v, want errMetadataReplacedRetry", mErr)
 	}
 	pFD2, err := openDirSearchUnix(dbDir)
 	if err != nil {
 		t.Fatalf("openDirSearchUnix: %v", err)
 	}
-	if _, _, mErr := openPinnedLeafDirectUnix(pFD2, "current", curPath, &preStCur, &preScanReserved, true, verifyMeta, nil); !errors.Is(mErr, errNotRegularMetadataFile) {
-		t.Fatalf("openPinnedLeafDirectUnix(renamed txn lock) = %v, want errNotRegularMetadataFile", mErr)
+	if _, _, mErr := openPinnedLeafDirectUnix(pFD2, "current", curPath, &preStCur, &staleEmpty, true, verifyMeta, nil); !errors.Is(mErr, errMetadataReplacedRetry) {
+		t.Fatalf("openPinnedLeafDirectUnix(renamed txn lock) = %v, want errMetadataReplacedRetry", mErr)
 	}
 	assertChildRawFSetlkStillHeld(t, curPath)
 
@@ -1457,4 +1446,100 @@ func TestConstantNlinkSwapTxnRenameSymlinkLocksAndCacheRace(t *testing.T) {
 	}
 	_ = cache.release(got)
 	cache.closeAll()
+}
+
+func TestRenameOpenRevToTxnLockBeforeRetireAndIdleCacheSlotReclamation(t *testing.T) {
+	// Not parallel: exercises global racedAliasQuarantine slots and parkedFiles.
+	ctx := t.Context()
+	racedAliasQuarantine.mu.Lock()
+	origParkedFilesLen := len(racedAliasQuarantine.parkedFiles)
+	origOpenSlots := racedAliasQuarantine.openRevSlots
+	racedAliasQuarantine.mu.Unlock()
+
+	tmpDir := t.TempDir()
+
+	// 1. Renaming an already-open cached revision into txn-protorevs/<id>.rev-lock
+	// (Nlink stays 1!) and locking it BEFORE FS.Close() retains the handle on
+	// retirement without releasing F_SETLK.
+	renameRepo := filepath.Join(tmpDir, "rename-rev-to-txnlock")
+	rFS, err := Create(ctx, renameRepo, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(renameRepo): %v", err)
+	}
+	if _, err = rFS.RevisionRoot(ctx, 0); err != nil {
+		t.Fatalf("RevisionRoot(0) warm: %v", err)
+	}
+	r0Path := filepath.Join(renameRepo, "db", "revs", "0", "0")
+	_ = os.Chmod(r0Path, 0o600)
+	movedTxnLock := filepath.Join(renameRepo, "db", "txn-protorevs", "8-8.rev-lock")
+	if err = os.Rename(r0Path, movedTxnLock); err != nil {
+		t.Fatalf("Rename(r0 -> 8-8.rev-lock): %v", err)
+	}
+	movedF, err := os.OpenFile(movedTxnLock, os.O_RDWR, 0o600) //nolint:gosec // test lock path
+	if err != nil {
+		t.Fatalf("OpenFile(8-8.rev-lock): %v", err)
+	}
+	t.Cleanup(func() {
+		racedAliasQuarantine.mu.Lock()
+		extra := append([]*os.File(nil), racedAliasQuarantine.parkedFiles[origParkedFilesLen:]...)
+		racedAliasQuarantine.parkedFiles = racedAliasQuarantine.parkedFiles[:origParkedFilesLen]
+		racedAliasQuarantine.openRevSlots = origOpenSlots
+		racedAliasQuarantine.mu.Unlock()
+		for _, pf := range extra {
+			_ = pf.Close()
+		}
+	})
+	defer func() { _ = movedF.Close() }()
+	if err = tryRawRevMetaFSetlk(movedF); err != nil {
+		t.Fatalf("tryRawRevMetaFSetlk(8-8.rev-lock): %v", err)
+	}
+	defer unlockRawRevMetaFSetlk(movedF)
+
+	if err = rFS.Close(); err != nil {
+		t.Fatalf("Close(rFS): %v", err)
+	}
+	runtime.GC()
+	runtime.GC()
+	assertChildRawFSetlkStillHeld(t, movedTxnLock)
+
+	// 2. Idle cached revision handles in revFileCache are automatically reclaimed
+	// when the global retention budget fills, allowing subsequent YoungestRevision
+	// and Open calls to succeed without errAliasQuarantineFull.
+	reclaimRepo := filepath.Join(tmpDir, "reclaim-idle-cache")
+	idleFS, err := Create(ctx, reclaimRepo, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(reclaimRepo): %v", err)
+	}
+	t.Cleanup(func() { testutil.Close(t, idleFS) })
+
+	// Warm 1 idle cached revision handle (refs == 0, hasSlot == true).
+	if _, err = idleFS.RevisionRoot(ctx, 0); err != nil {
+		t.Fatalf("RevisionRoot(0) warm idleFS: %v", err)
+	}
+
+	// Artificially fill the remaining budget up to maxParkedAliasedFiles so only
+	// reclaiming idleFS's cached handle frees a slot.
+	racedAliasQuarantine.mu.Lock()
+	added := maxParkedAliasedFiles - len(racedAliasQuarantine.parkedFiles) - racedAliasQuarantine.openRevSlots
+	if added > 0 {
+		racedAliasQuarantine.openRevSlots += added
+	}
+	racedAliasQuarantine.mu.Unlock()
+	defer func() {
+		if added > 0 {
+			racedAliasQuarantine.mu.Lock()
+			racedAliasQuarantine.openRevSlots -= added
+			racedAliasQuarantine.mu.Unlock()
+		}
+	}()
+
+	rev, err := idleFS.YoungestRevision(ctx)
+	if err != nil || rev != 0 {
+		t.Fatalf("YoungestRevision(after reclaiming idle revFileCache slot) = (%d, %v), want (0, nil)", rev, err)
+	}
+	reopened, err := Open(ctx, reclaimRepo)
+	if err != nil {
+		t.Fatalf("Open(after reclaiming idle revFileCache slot): %v", err)
+	}
+	testutil.Close(t, reopened)
 }

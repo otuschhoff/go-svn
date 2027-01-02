@@ -342,6 +342,7 @@ func (filesystem *FS) ensureRevFileCache() *revFileCache {
 	defer filesystem.cacheMu.Unlock()
 	if filesystem.revFiles == nil {
 		pool := &revFileCache{}
+		registerRevFileCachePlatform(pool)
 		filesystem.revFiles = pool
 		filesystem.revFileCleanup = runtime.AddCleanup(filesystem, func(c *revFileCache) {
 			c.closeAll()

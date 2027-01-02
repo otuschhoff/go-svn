@@ -187,6 +187,8 @@ func aliasesTxnLocksPlatform(dbRoot *os.Root, info os.FileInfo) bool {
 	return aliasesProtorevLocksInRootOther(dbRoot, info) || aliasesLegacyTxnLocksInRootOther(dbRoot, info)
 }
 
+func registerRevFileCachePlatform(_ *revFileCache) {}
+
 func retireRevFileHandlePlatform(_ string, _ string, _, _ uint64, f *os.File, _ bool, _ bool) error {
 	if f == nil {
 		return nil

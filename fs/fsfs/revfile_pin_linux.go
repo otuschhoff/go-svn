@@ -37,7 +37,7 @@ func openPinnedLeafReadOnly(
 	base, displayName string,
 	preSt *unix.Stat_t,
 	reserved *reservedInodeSet,
-	allowSingleLinkReplace bool,
+	retryOnReplace bool,
 	verifyAfterPin func(*unix.Stat_t) error,
 	hasSlot *bool,
 ) (*os.File, os.FileInfo, error) {
@@ -60,9 +60,9 @@ func openPinnedLeafReadOnly(
 		_ = unix.Close(pathFD)
 		return nil, nil, fmt.Errorf("fstat %s: %w", base, fErr)
 	}
-	if !validPinnedStat(&postSt, preSt, reserved, allowSingleLinkReplace) {
+	if pErr := checkPinnedStat(&postSt, preSt, reserved, retryOnReplace); pErr != nil {
 		_ = unix.Close(pathFD)
-		return nil, nil, errNotRegularMetadataFile
+		return nil, nil, pErr
 	}
 	if verifyAfterPin != nil {
 		if vErr := verifyAfterPin(&postSt); vErr != nil {
