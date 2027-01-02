@@ -515,10 +515,10 @@ func runLoad(ctx context.Context, args []string, o *cliOptions, stdin io.Reader,
 		if err != nil {
 			return err
 		}
-		if start == svn.InvalidRevnum {
+		if start == svn.InvalidRevnum || end == svn.InvalidRevnum {
 			return svn.NewError(svn.ErrCLArgParsingError, "Non-numeric revision specified")
 		}
-		if end != svn.InvalidRevnum && start > end {
+		if start > end {
 			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("First revision cannot be higher than second (%d > %d)", start, end))
 		}
 	}

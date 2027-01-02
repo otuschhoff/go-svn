@@ -301,8 +301,10 @@ func TestTxnsLocksUUIDRevpropsDumpLoadAndHotcopyWorkflow(t *testing.T) {
 	if code, _, errOut = execCLI(t, "", "create", loadedDir); code != 0 {
 		t.Fatalf("create loaded: %s", errOut)
 	}
-	if code, _, errOut = execCLI(t, "", "load", "-r", "HEAD", "-F", dumpPath, loadedDir); code == 0 || !strings.Contains(errOut, "E205000") {
-		t.Fatalf("load -r HEAD = (%d, %q), want E205000", code, errOut)
+	for _, nonNum := range []string{"HEAD", "0:HEAD"} {
+		if code, _, errOut = execCLI(t, "", "load", "-r", nonNum, "-F", dumpPath, loadedDir); code == 0 || !strings.Contains(errOut, "E205000") {
+			t.Fatalf("load -r %s = (%d, %q), want E205000", nonNum, code, errOut)
+		}
 	}
 	if code, _, errOut = execCLI(t, "", "load", "--ignore-uuid", "--force-uuid", loadedDir); code == 0 || !strings.Contains(errOut, "E205002") {
 		t.Fatalf("load --ignore-uuid --force-uuid = (%d, %q), want E205002", code, errOut)
